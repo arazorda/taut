@@ -671,6 +671,17 @@ pub export fn newly_exposed(x: Int) -> Int uses {} = { x }
           jAddField.wire_compat.some((w) => w.kind === "WireIncompatible"),
           `expected WireIncompatible for added required input field: ${JSON.stringify(jAddField.wire_compat)}`,
         );
+
+        // added required field on exported record variant (Item.Line gaining `units`)
+        const jAddVarField = diffIt(
+          { "src/A/M.tt": `${H}pub type Item = | Line { sku: Text }\npub export fn h(it: Item) -> Int = { 1 }\n` },
+          { "src/A/M.tt": `${H}pub type Item = | Line { sku: Text, units: Int }\npub export fn h(it: Item) -> Int = { 1 }\n` },
+          "add-var-field",
+        );
+        assert(
+          jAddVarField.wire_compat.some((w) => w.kind === "WireIncompatible"),
+          `expected WireIncompatible for added required record-variant field: ${JSON.stringify(jAddVarField.wire_compat)}`,
+        );
       },
     },
 
@@ -701,6 +712,131 @@ fn helper() -> Int = {
         const content = readFileSync(join(proj, "src/App/Cmt.tt"), "utf8");
         assert(content.includes("-- IMPORTANT AUDIT COMMENT: do not delete"), `check --fix deleted comment!\n${content}`);
         assert(content.includes("-- Helper comment that must survive check --fix"), `check --fix deleted helper comment!\n${content}`);
+      },
+    },
+
+    // 10. Commit 59 Neon Gate #3 Audit Soundness Regressions
+    {
+      id: "cli/audit-neon-p0-p1-regressions",
+      run: (bin, workDir) => {
+        const makeProj = (tag: string, files: Record<string, string>) => {
+          const p = join(workDir, `n59-${tag}`);
+          writeFiles(p, files);
+          return p;
+        };
+        const diffIt = (a: Record<string, string>, b: Record<string, string>, tag: string) => {
+          const proc = runTautc(bin, ["audit", "--diff", makeProj(`${tag}-a`, a), "--json", makeProj(`${tag}-b`, b)]);
+          assertEq(proc.status, 0, `audit --diff ${tag} exit`);
+          return parseJsonOut<{
+            diff: Array<{ kind: string; symbol?: string; detail?: string; rest_sites?: Array<{ fn: string }> }>;
+          }>(proc.stdout, `audit --diff ${tag}`);
+        };
+
+        // P0-2: gutting Billing.Ledger.transfer `ensures match outcome` -> MUST trigger ContractChanged
+        const ledgerOrig = readFileSync(resolve(CORES_DIR, "ledger.tt"), "utf8");
+        const ledgerGutted = ledgerOrig.replace(
+          /ensures\s+match outcome\s*\{[\s\S]*?\n\s*\}/,
+          "ensures true",
+        );
+        assert(ledgerGutted !== ledgerOrig, "failed to gut ledger ensures match outcome");
+        const jGut = diffIt(
+          { "src/Billing/Ledger.tt": ledgerOrig },
+          { "src/Billing/Ledger.tt": ledgerGutted },
+          "ledger-gut",
+        );
+        assert(
+          jGut.diff.some((d) => d.kind === "ContractChanged"),
+          `P0-2: gutting Billing.Ledger.transfer ensures match outcome missed ContractChanged: ${JSON.stringify(jGut.diff)}`,
+        );
+
+        // P0-3: omitted realm fails closed as `server`; changing to `realm shared` -> RealmWidened
+        const jRealm = diffIt(
+          { "src/App/R.tt": `module App.R\nlevel L1\npub fn f(x: Int) -> Int = { x }\n` },
+          { "src/App/R.tt": `module App.R\nlevel L1\nrealm shared\npub fn f(x: Int) -> Int = { x }\n` },
+          "omitted-realm",
+        );
+        assert(
+          jRealm.diff.some((d) => d.kind === "RealmWidened"),
+          `P0-3: omitted realm -> shared missed RealmWidened: ${JSON.stringify(jRealm.diff)}`,
+        );
+
+        // P1-2a: TopDecl.Error record variant added field -> RestPatternAffected
+        const jErrRest = diffIt(
+          { "src/App/E.tt": `module App.E\nlevel L1\nrealm server\npub error Bad =\n  | FailRec { code: Int }\npub fn h(x: Int) -> Int = { try { fail FailRec { code: x } } catch { FailRec { code, .. } => code, } }\n` },
+          { "src/App/E.tt": `module App.E\nlevel L1\nrealm server\npub error Bad =\n  | FailRec { code: Int, detail: Text }\npub fn h(x: Int) -> Int = { try { fail FailRec { code: x, detail: "d" } } catch { FailRec { code, .. } => code, } }\n` },
+          "err-rest",
+        );
+        assert(
+          jErrRest.diff.some((d) => d.kind === "RestPatternAffected"),
+          `P1-2a: TopDecl.Error record variant missed RestPatternAffected: ${JSON.stringify(jErrRest.diff)}`,
+        );
+
+        // P1-2b: Secret.expose 1 -> 1 move between functions -> detected in diff
+        const jMove = diffIt(
+          { "src/App/S.tt": `module App.S\nlevel L1\nrealm server\npub fn a(s: Secret(Text)) -> Text = { Secret.expose(s) }\npub fn b(x: Text) -> Text = { x }\n` },
+          { "src/App/S.tt": `module App.S\nlevel L1\nrealm server\npub fn a(x: Text) -> Text = { x }\npub fn b(s: Secret(Text)) -> Text = { Secret.expose(s) }\n` },
+          "secret-move",
+        );
+        assert(
+          jMove.diff.some((d) => d.kind === "ExposureIncreased" || (d.detail ?? "").includes("Secret")),
+          `P1-2b: Secret.expose 1->1 move between functions missed in diff: ${JSON.stringify(jMove.diff)}`,
+        );
+
+        // P1-2c: check --fix propagates implicit Write/NonIdempotent from foreign fn to private caller
+        const fixProj = makeProj("fix-ffi", {
+          "src/App/Pay.tt": `module App.Pay
+level L1
+realm server
+
+pub cap StripeCap in realm server
+foreign npm "stripe" as Stripe
+foreign fn Stripe.charge(cents: Int) -> Int
+  access write
+  idempotent false
+  uses { StripeCap }
+
+fn helper(c: Int) -> Int = {
+  Stripe.charge(cents: c)
+}
+`,
+        });
+        const fixProc = runTautc(bin, ["check", "--fix", "--json", fixProj]);
+        assertEq(fixProc.signal, null, "check --fix ffi signal");
+        const fixedPay = readFileSync(join(fixProj, "src/App/Pay.tt"), "utf8");
+        assert(
+          fixedPay.includes("Write") && fixedPay.includes("NonIdempotent"),
+          `P1-2c: check --fix did not propagate implicit Write/NonIdempotent:\n${fixedPay}`,
+        );
+      },
+    },
+
+    // 11. Generic type_params on pub opaque / struct / adt MUST NOT crash tautc audit (#556)
+    {
+      id: "cli/audit-generic-type-params",
+      run: (bin, workDir) => {
+        const proj = join(workDir, "audit-gen");
+        writeFiles(proj, {
+          "src/App/Gen.tt": `module App.Gen
+level L1
+realm shared
+
+pub opaque type Wrap(a) = a
+pub struct Box(a, b) { x: a, y: b }
+pub type Opt(a) =
+  | None
+  | Some(a)
+pub type Pair(a, b) =
+  | MkPair(a, b)
+
+pub export fn id_int(n: Int) -> Int uses {} = { n }
+`,
+        });
+        const proc = runTautc(bin, ["audit", "--json", proj]);
+        assertEq(proc.signal, null, "audit generic signal");
+        assertEq(proc.status, 0, `audit generic exit (out=${proc.stdout} err=${proc.stderr})`);
+        const j = parseJsonOut<{ ok: boolean; tcb: { exports_sha256: string } }>(proc.stdout, "audit generic json");
+        assertEq(j.ok, true, "audit generic ok");
+        assert(j.tcb.exports_sha256.length === 64, "audit generic exports_sha256 sha256");
       },
     },
   ];

@@ -371,6 +371,20 @@ fn find_adt_decl(ast: taut_syntax.Ast, name: view str) -> Option<taut_syntax.Adt
     Option.None
 }
 
+fn find_error_decl(ast: taut_syntax.Ast, name: view str) -> Option<taut_syntax.ErrorDecl> {
+    let i: u64 = 0u64
+    while i < ast.decls.len() {
+        match ast.decls[i] {
+            taut_syntax.TopDecl.Error(e) => {
+                if ast.idents[e.name.to_u64()].name == name { return Option.Some(e) }
+            }
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
 fn find_opaque_decl(ast: taut_syntax.Ast, name: view str) -> Option<taut_syntax.OpaqueDecl> {
     let i: u64 = 0u64
     while i < ast.decls.len() {
@@ -500,12 +514,14 @@ pub fn diff_module_asts(
         findings.push(make_finding("LevelDowngraded", mod_name, mod_name, cur_file, cur_ast.header.span.line, detail))
     }
 
-    // 2. Module realm widening (e.g., server -> shared, client -> shared).
-    if realm_rank(cur_ast.header.realm) > realm_rank(base_ast.header.realm) {
+    // 2. Module realm widening (e.g., omitted/server -> shared, client -> shared).
+    let base_realm = taut_core.effective_realm_of(base_ast.header)
+    let cur_realm = taut_core.effective_realm_of(cur_ast.header)
+    if realm_rank(cur_realm) > realm_rank(base_realm) {
         let d = std.bytes.Bytes.new()
-        d.push_str(base_ast.header.realm.as_str())
+        d.push_str(base_realm.as_str())
         d.push_str(" -> ")
-        d.push_str(cur_ast.header.realm.as_str())
+        d.push_str(cur_realm.as_str())
         let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
         findings.push(make_finding("RealmWidened", mod_name, mod_name, cur_file, cur_ast.header.span.line, detail))
     }
@@ -562,11 +578,23 @@ pub fn diff_module_asts(
                             let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
                             findings.push(make_finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, detail))
                         }
-                        if be.encode != ce.encode && be.encode == "strict" {
-                            findings.push(make_finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, "encode clause weakened"))
+                        if be.encode != ce.encode && (be.encode == "strict" || be.encode.len() > 0u64) {
+                            let d = std.bytes.Bytes.new()
+                            d.push_str("encode: ")
+                            d.push_str(be.encode)
+                            d.push_str(" -> ")
+                            d.push_str(ce.encode)
+                            let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
+                            findings.push(make_finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, detail))
                         }
-                        if be.decode != ce.decode && be.decode == "strict" {
-                            findings.push(make_finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, "decode clause weakened"))
+                        if be.decode != ce.decode && (be.decode == "strict" || be.decode.len() > 0u64) {
+                            let d = std.bytes.Bytes.new()
+                            d.push_str("decode: ")
+                            d.push_str(be.decode)
+                            d.push_str(" -> ")
+                            d.push_str(ce.decode)
+                            let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
+                            findings.push(make_finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, detail))
                         }
                         if be.cancel != ce.cancel && be.cancel.len() > 0u64 {
                             findings.push(make_finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, "cancel clause changed"))
@@ -754,6 +782,12 @@ pub fn diff_module_asts(
                                             fi = fi + 1u32
                                         }
                                         if gained {
+                                            let sd = std.bytes.Bytes.new()
+                                            sd.push_str("variant ")
+                                            sd.push_str(vname)
+                                            sd.push_str(" added required field(s)")
+                                            let sdetail = try { std.bytes.Bytes.into_str(move sd)? } catch { std.Malformed { .. } => "" }
+                                            findings.push(make_finding("SignatureChanged", mod_name, aname, cur_file, cv.span.line, sdetail))
                                             let sites = collect_all_rest_sites(all_cur_asts, all_cur_paths, aname, vname, base_ast, cur_ast, bv.record_fields, cv.record_fields)
                                             if sites.len() > 0u64 {
                                                 let d = std.bytes.Bytes.new()
@@ -775,22 +809,109 @@ pub fn diff_module_asts(
                     .None => {}
                 }
             }
+            taut_syntax.TopDecl.Error(ce) => {
+                let ename = cur_ast.idents[ce.name.to_u64()].name
+                match find_error_decl(base_ast, ename) {
+                    .Some(be) => {
+                        let vi: u32 = 0u32
+                        while vi < ce.variants.len {
+                            let cv = cur_ast.variants[(ce.variants.start + vi).to_u64()]
+                            if cv.is_record {
+                                let vname = cur_ast.idents[cv.name.to_u64()].name
+                                let bvi: u32 = 0u32
+                                while bvi < be.variants.len {
+                                    let bv = base_ast.variants[(be.variants.start + bvi).to_u64()]
+                                    if bv.is_record && base_ast.idents[bv.name.to_u64()].name == vname {
+                                        let gained: bool = false
+                                        let fi: u32 = 0u32
+                                        while fi < cv.record_fields.len {
+                                            let fname = cur_ast.idents[cur_ast.field_decls[(cv.record_fields.start + fi).to_u64()].name.to_u64()].name
+                                            if !field_decl_exists(base_ast, bv.record_fields, fname) {
+                                                gained = true
+                                            }
+                                            fi = fi + 1u32
+                                        }
+                                        if gained {
+                                            let sd = std.bytes.Bytes.new()
+                                            sd.push_str("error variant ")
+                                            sd.push_str(vname)
+                                            sd.push_str(" added required field(s)")
+                                            let sdetail = try { std.bytes.Bytes.into_str(move sd)? } catch { std.Malformed { .. } => "" }
+                                            findings.push(make_finding("SignatureChanged", mod_name, ename, cur_file, cv.span.line, sdetail))
+                                            let sites = collect_all_rest_sites(all_cur_asts, all_cur_paths, ename, vname, base_ast, cur_ast, bv.record_fields, cv.record_fields)
+                                            if sites.len() > 0u64 {
+                                                let d = std.bytes.Bytes.new()
+                                                d.push_str("error variant ")
+                                                d.push_str(vname)
+                                                d.push_str(" gained field(s) matched by `{ .. }` rest pattern")
+                                                let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
+                                                let f = make_finding("RestPatternAffected", mod_name, ename, cur_file, cv.span.line, detail)
+                                                findings.push(AuditFinding { rest_sites: sites, ..f })
+                                            }
+                                        }
+                                    }
+                                    bvi = bvi + 1u32
+                                }
+                            }
+                            vi = vi + 1u32
+                        }
+                    }
+                    .None => {}
+                }
+            }
             _ => {}
         }
         di = di + 1u64
     }
 
-    // 4. Secret.expose exposure increase check.
+    // 4. Secret.expose exposure increase check (per-function counts catch `1 -> 1` moves!).
     let btcb = collect_module_tcb(base_ast, "")
     let ctcb = collect_module_tcb(cur_ast, cur_file)
-    if ctcb.secret_expose_sites.len() > btcb.secret_expose_sites.len() {
-        let d = std.bytes.Bytes.new()
-        d.push_str("Secret.expose sites: ")
-        d.push_u64(btcb.secret_expose_sites.len())
-        d.push_str(" -> ")
-        d.push_u64(ctcb.secret_expose_sites.len())
-        let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
-        findings.push(make_finding("ExposureIncreased", mod_name, "Secret.expose", cur_file, cur_ast.header.span.line, detail))
+    let b_counts: std.Map<str, u32> = std.Map.new()
+    let bi: u64 = 0u64
+    while bi < btcb.secret_expose_sites.len() {
+        let fnm = btcb.secret_expose_sites[bi].fn_name
+        let prev: u32 = match b_counts.get_view_str(fnm) { .Some(v) => v.to_owned(), .None => 0u32 }
+        b_counts.insert(fnm.clone(), prev + 1u32)
+        bi = bi + 1u64
+    }
+    let c_counts: std.Map<str, u32> = std.Map.new()
+    let c_lines: std.Map<str, u32> = std.Map.new()
+    let c_order: Vec<str> = Vec.new()
+    let ci: u64 = 0u64
+    while ci < ctcb.secret_expose_sites.len() {
+        let site = ctcb.secret_expose_sites[ci]
+        let fnm = site.fn_name
+        match c_counts.get_view_str(fnm) {
+            .Some(v) => {
+                c_counts.insert(fnm.clone(), v.to_owned() + 1u32)
+            }
+            .None => {
+                c_counts.insert(fnm.clone(), 1u32)
+                c_lines.insert(fnm.clone(), site.line)
+                c_order.push(fnm.clone())
+            }
+        }
+        ci = ci + 1u64
+    }
+    let oi: u64 = 0u64
+    while oi < c_order.len() {
+        let fnm = c_order[oi]
+        let bc: u32 = match b_counts.get_view_str(fnm) { .Some(v) => v.to_owned(), .None => 0u32 }
+        let cc: u32 = match c_counts.get_view_str(fnm) { .Some(v) => v.to_owned(), .None => 0u32 }
+        if cc > bc {
+            let ln: u32 = match c_lines.get_view_str(fnm) { .Some(v) => v.to_owned(), .None => cur_ast.header.span.line }
+            let d = std.bytes.Bytes.new()
+            d.push_str("Secret.expose in ")
+            d.push_str(fnm)
+            d.push_str(": ")
+            d.push_u64(bc.to_u64())
+            d.push_str(" -> ")
+            d.push_u64(cc.to_u64())
+            let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
+            findings.push(make_finding("ExposureIncreased", mod_name, fnm, cur_file, ln, detail))
+        }
+        oi = oi + 1u64
     }
 
     // 5. Wire compatibility findings merged? Keep separate in `wire_compat.blood`,

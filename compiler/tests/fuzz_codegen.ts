@@ -213,7 +213,7 @@ interface GenProg {
 function genProgram(idx: number, rng: Rng): GenProg {
   const modName = `Fuzz.P${idx}`;
   const hdr = `module ${modName}\nlevel L3\nrealm shared\nimport Core.Array\nimport Core.Decimal\n\n`;
-  const fam = idx % 12;
+  const fam = idx % 14;
 
   switch (fam) {
     case 0: {
@@ -405,7 +405,7 @@ pub export fn main(n: Int) -> Int fails E uses {} = {
 `;
       return { family: "for-loop-try", modName, src, args: [vInt(n)] };
     }
-    default: {
+    case 11: {
       // Contract calling helper function with computed arg
       const n = rng.int(-3, 5);
       const src = `${hdr}fn dbl(k: Int) -> Int = { k + k }
@@ -417,6 +417,30 @@ pub export fn main(n: Int) -> Int
 }
 `;
       return { family: "contract-helper-call", modName, src, args: [vInt(n)] };
+    }
+    case 12: {
+      // Nested domain types (Array(Qty), (Qty, Int), Opt(Qty))
+      const n = rng.int(10, 80);
+      const shape = rng.int(0, 2);
+      const src = shape === 0
+        ? `${hdr}pub domain Qty = Int in 0..=100\npub export fn main(n: Int) -> Array(Qty) uses {} = {\n  let a = Qty.from_int(n)\n  [a, a + a]\n}\n`
+        : shape === 1
+          ? `${hdr}pub domain Qty = Int in 0..=100\npub export fn main(n: Int) -> (Qty, Int) uses {} = {\n  let a = Qty.from_int(n)\n  (a + a, 1)\n}\n`
+          : `${hdr}pub domain Qty = Int in 0..=100\npub type Opt(a) = | Some(a) | None\npub export fn main(n: Int) -> Opt(Qty) uses {} = {\n  let a = Qty.from_int(n)\n  Some(a + a)\n}\n`;
+      return { family: "nested-domain", modName, src, args: [vInt(n)] };
+    }
+    default: {
+      // Nested `?` inside match / tuple / short-circuit `&&`
+      const n = rng.int(-2, 3);
+      const shape = rng.int(0, 2);
+      const expr = shape === 0
+        ? `(1 / (n + 1), match n { 0 => 1, k => chk(n: k)?, })`
+        : shape === 1
+          ? `(1 / (n + 1), (chk(n: n)?, 1))`
+          : `if n > 0 && (chk(n: n)?, 1) == (1, 1) { 10 } else { 20 }`;
+      const retTy = shape === 0 ? "(Int, Int)" : shape === 1 ? "(Int, (Int, Int))" : "Int";
+      const src = `${hdr}pub error E =\n  | Bad\nfn chk(n: Int) -> Int fails E = {\n  if n < 0 { fail Bad }\n  n\n}\npub export fn main(n: Int) -> ${retTy} fails E uses {} = {\n  ${expr}\n}\n`;
+      return { family: "nested-q-order", modName, src, args: [vInt(n)] };
     }
   }
 }

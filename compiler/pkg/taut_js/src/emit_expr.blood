@@ -451,17 +451,40 @@ fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
     try { std.bytes.Bytes.into_str(move owned)? } catch { _ => "" }
 }
 
+struct SmapCheckpoint {
+    out_len: u64,
+    synced_len: u64,
+    segs_len: u64,
+    cur_gen_line: u32,
+    cur_gen_col: u32,
+}
+
+fn JsEmitCtx.smap_mark(ctx: JsEmitCtx) -> SmapCheckpoint {
+    SmapCheckpoint {
+        out_len: ctx.out.len(),
+        synced_len: ctx.smap_synced_len,
+        segs_len: ctx.smap.segs.len(),
+        cur_gen_line: ctx.smap.cur_gen_line,
+        cur_gen_col: ctx.smap.cur_gen_col,
+    }
+}
+
+fn JsEmitCtx.restore_smap(mut ctx: JsEmitCtx, cp: SmapCheckpoint) {
+    ctx.out.truncate(cp.out_len)
+    ctx.smap_synced_len = cp.synced_len
+    ctx.smap.segs.truncate(cp.segs_len)
+    ctx.smap.cur_gen_line = cp.cur_gen_line
+    ctx.smap.cur_gen_col = cp.cur_gen_col
+}
+
 fn capture_expr_js(mut ctx: JsEmitCtx, expr_id: u32) -> str {
-    let start: u64 = ctx.out.len()
+    let cp = ctx.smap_mark()
     emit_expr_js(mut ctx, expr_id)
     let end: u64 = ctx.out.len()
-    let tail_v: [u8] = ctx.out.view_of()[start..end]
+    let tail_v: [u8] = ctx.out.view_of()[cp.out_len..end]
     let b = std.bytes.Bytes.with_capacity(tail_v.len())
     b.push_bytes(tail_v)
-    ctx.out.truncate(start)
-    if ctx.smap_synced_len > start {
-        ctx.smap_synced_len = start
-    }
+    ctx.restore_smap(cp)
     try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" }
 }
 
@@ -2451,6 +2474,10 @@ pub fn emit_stmt_js(mut ctx: JsEmitCtx, stmt_id: u32) {
                 .Some(di) => !is_same_domain_ctor_call(ctx, value, ctx.type_env.domains[di.to_u64()].name),
                 .None => false,
             }
+            let need_nested_dom_chk: bool = ty != taut_syntax.NO_ID
+                && (ann_dom_idx is .None)
+                && !ctx.contract_mode
+                && ty_contains_domain(ctx.type_env, vty)
             let pn = ctx.ast.pats[pat.to_u64()]
             match pn.kind {
                 taut_syntax.PatKind.Var { name } => {
@@ -2466,6 +2493,8 @@ pub fn emit_stmt_js(mut ctx: JsEmitCtx, stmt_id: u32) {
                                     }
                                     .None => {}
                                 }
+                            } else if need_nested_dom_chk {
+                                emit_narrow_val_for_ty(mut ctx, js_nm, vty)
                             }
                             ctx.bind_local(nm, js_nm, vty, false)
                             return
@@ -2482,6 +2511,7 @@ pub fn emit_stmt_js(mut ctx: JsEmitCtx, stmt_id: u32) {
                     let nm = ctx.ast.idents[name.to_u64()].name
                     if nm == "_" {
                         let u = ctx.fresh_unused()
+                        ctx.record_stmt_span(stmt_id, "")
                         ctx.writeln("const ${u} = ${vjs};")
                         if need_let_dom_chk {
                             match ann_dom_idx {
@@ -2494,6 +2524,7 @@ pub fn emit_stmt_js(mut ctx: JsEmitCtx, stmt_id: u32) {
                         }
                     } else {
                         let js_nm = mangle_js_ident(nm)
+                        ctx.record_stmt_span(stmt_id, "")
                         ctx.writeln("const ${js_nm} = ${vjs};")
                         if need_let_dom_chk {
                             match ann_dom_idx {
@@ -2503,12 +2534,15 @@ pub fn emit_stmt_js(mut ctx: JsEmitCtx, stmt_id: u32) {
                                 }
                                 .None => {}
                             }
+                        } else if need_nested_dom_chk {
+                            emit_narrow_val_for_ty(mut ctx, js_nm, vty)
                         }
                         ctx.bind_local(nm, js_nm, vty, false)
                     }
                 }
                 taut_syntax.PatKind.Wildcard => {
                     let u = ctx.fresh_unused()
+                    ctx.record_stmt_span(stmt_id, "")
                     ctx.writeln("const ${u} = ${vjs};")
                     if need_let_dom_chk {
                         match ann_dom_idx {
@@ -2522,6 +2556,7 @@ pub fn emit_stmt_js(mut ctx: JsEmitCtx, stmt_id: u32) {
                 }
                 _ => {
                     let tmp = ctx.fresh_tmp()
+                    ctx.record_stmt_span(stmt_id, "")
                     ctx.writeln("const ${tmp} = ${vjs};")
                     emit_pat_bindings(mut ctx, pat, tmp, vty)
                 }
@@ -3231,7 +3266,7 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
             ctx.pending_stmts = std.bytes.Bytes.new()
             let saved_loop = ctx.loop_active
             ctx.loop_active = false
-            let iife_start = ctx.out.len()
+            let iife_cp = ctx.smap_mark()
             ctx.out.push_str("(() => {\n")
             ctx.indent = ctx.indent + 1u32
             emit_block_as_body(mut ctx, expr_id, true)
@@ -3241,11 +3276,10 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
             ctx.loop_active = saved_loop
             let has_fail = ctx.in_try_body || ctx.cur_fn_has_fails || expr_has_fail_or_try(ctx.ast, expr_id)
             if has_fail {
-                let tail_v: [u8] = ctx.out.view_of()[iife_start..ctx.out.len()]
+                let tail_v: [u8] = ctx.out.view_of()[iife_cp.out_len..ctx.out.len()]
                 let ib = std.bytes.Bytes.with_capacity(tail_v.len())
                 ib.push_bytes(tail_v)
-                ctx.out.truncate(iife_start)
-                if ctx.smap_synced_len > iife_start { ctx.smap_synced_len = iife_start }
+                ctx.restore_smap(iife_cp)
                 let iife_s = try { std.bytes.Bytes.into_str(move ib)? } catch { _ => "undefined" }
                 let tr = ctx.fresh_tmp()
                 ctx.pending_stmts = move saved_p
@@ -3282,7 +3316,7 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
             if !t_has_p && !e_has_p {
                 ctx.out.push_str("(${cjs} ? ${tjs} : ${ejs})")
             } else {
-                let iife_start = ctx.out.len()
+                let iife_cp = ctx.smap_mark()
                 ctx.out.push_str("(() => {\n")
                 ctx.indent = ctx.indent + 1u32
                 ctx.writeln("if (${cjs}) {")
@@ -3300,11 +3334,10 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                 ctx.write_indent()
                 ctx.out.push_str("})()")
                 if has_fail {
-                    let tail_v: [u8] = ctx.out.view_of()[iife_start..ctx.out.len()]
+                    let tail_v: [u8] = ctx.out.view_of()[iife_cp.out_len..ctx.out.len()]
                     let ib = std.bytes.Bytes.with_capacity(tail_v.len())
                     ib.push_bytes(tail_v)
-                    ctx.out.truncate(iife_start)
-                    if ctx.smap_synced_len > iife_start { ctx.smap_synced_len = iife_start }
+                    ctx.restore_smap(iife_cp)
                     let iife_s = try { std.bytes.Bytes.into_str(move ib)? } catch { _ => "undefined" }
                     let tr = ctx.fresh_tmp()
                     ctx.pending_stmts.push_str("const ${tr} = ${iife_s};\nif (${tr} && ${tr}._fail) return ${tr};\n")
@@ -3317,7 +3350,7 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
             ctx.pending_stmts = std.bytes.Bytes.new()
             let saved_loop = ctx.loop_active
             ctx.loop_active = false
-            let iife_start = ctx.out.len()
+            let iife_cp = ctx.smap_mark()
             ctx.out.push_str("(() => {\n")
             ctx.indent = ctx.indent + 1u32
             emit_block_as_body(mut ctx, expr_id, true)
@@ -3327,11 +3360,10 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
             ctx.loop_active = saved_loop
             let has_fail = ctx.in_try_body || ctx.cur_fn_has_fails || expr_has_fail_or_try(ctx.ast, expr_id)
             if has_fail {
-                let tail_v: [u8] = ctx.out.view_of()[iife_start..ctx.out.len()]
+                let tail_v: [u8] = ctx.out.view_of()[iife_cp.out_len..ctx.out.len()]
                 let ib = std.bytes.Bytes.with_capacity(tail_v.len())
                 ib.push_bytes(tail_v)
-                ctx.out.truncate(iife_start)
-                if ctx.smap_synced_len > iife_start { ctx.smap_synced_len = iife_start }
+                ctx.restore_smap(iife_cp)
                 let iife_s = try { std.bytes.Bytes.into_str(move ib)? } catch { _ => "undefined" }
                 let tr = ctx.fresh_tmp()
                 ctx.pending_stmts = move saved_p
@@ -3346,7 +3378,7 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
             ctx.pending_stmts = std.bytes.Bytes.new()
             let saved_loop = ctx.loop_active
             ctx.loop_active = false
-            let iife_start = ctx.out.len()
+            let iife_cp = ctx.smap_mark()
             ctx.out.push_str("(() => {\n")
             ctx.indent = ctx.indent + 1u32
             emit_block_as_body(mut ctx, expr_id, true)
@@ -3356,11 +3388,10 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
             ctx.loop_active = saved_loop
             let has_fail = ctx.in_try_body || ctx.cur_fn_has_fails || expr_has_fail_or_try(ctx.ast, expr_id)
             if has_fail {
-                let tail_v: [u8] = ctx.out.view_of()[iife_start..ctx.out.len()]
+                let tail_v: [u8] = ctx.out.view_of()[iife_cp.out_len..ctx.out.len()]
                 let ib = std.bytes.Bytes.with_capacity(tail_v.len())
                 ib.push_bytes(tail_v)
-                ctx.out.truncate(iife_start)
-                if ctx.smap_synced_len > iife_start { ctx.smap_synced_len = iife_start }
+                ctx.restore_smap(iife_cp)
                 let iife_s = try { std.bytes.Bytes.into_str(move ib)? } catch { _ => "undefined" }
                 let tr = ctx.fresh_tmp()
                 ctx.pending_stmts = move saved_p
@@ -3375,7 +3406,7 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
             ctx.pending_stmts = std.bytes.Bytes.new()
             let saved_loop = ctx.loop_active
             ctx.loop_active = false
-            let iife_start = ctx.out.len()
+            let iife_cp = ctx.smap_mark()
             ctx.out.push_str("(() => {\n")
             ctx.indent = ctx.indent + 1u32
             emit_block_as_body(mut ctx, expr_id, true)
@@ -3385,11 +3416,10 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
             ctx.loop_active = saved_loop
             let has_fail = ctx.in_try_body || ctx.cur_fn_has_fails || expr_has_fail_or_try(ctx.ast, expr_id)
             if has_fail {
-                let tail_v: [u8] = ctx.out.view_of()[iife_start..ctx.out.len()]
+                let tail_v: [u8] = ctx.out.view_of()[iife_cp.out_len..ctx.out.len()]
                 let ib = std.bytes.Bytes.with_capacity(tail_v.len())
                 ib.push_bytes(tail_v)
-                ctx.out.truncate(iife_start)
-                if ctx.smap_synced_len > iife_start { ctx.smap_synced_len = iife_start }
+                ctx.restore_smap(iife_cp)
                 let iife_s = try { std.bytes.Bytes.into_str(move ib)? } catch { _ => "undefined" }
                 let tr = ctx.fresh_tmp()
                 ctx.pending_stmts = move saved_p
@@ -3399,10 +3429,29 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                 ctx.pending_stmts = move saved_p
             }
         }
-        taut_syntax.ExprKind.Lambda { params, body, .. } => {
+        taut_syntax.ExprKind.Lambda { params, ret, body } => {
             let saved_loop = ctx.loop_active
+            let saved_ret_ty = ctx.cur_fn_ret_ty
+            let saved_has_fails = ctx.cur_fn_has_fails
+            let saved_in_try = ctx.in_try_body
             ctx.loop_active = false
+            ctx.in_try_body = false
+            let fn_ty = unwrap_rep_ty(ctx.type_env, ctx.expr_ty(expr_id))
+            let (p_tys, ret_ty, fn_has_fails): (taut_typecheck.TyRange, taut_typecheck.TypeId, bool) =
+                if fn_ty.raw != taut_typecheck.NO_TYPE {
+                    match ctx.type_env.pool.kind(fn_ty) {
+                        taut_typecheck.TypeKind.Fn { params: pt, ret: rt, fails: fl, .. } => {
+                            (pt, rt, fl.len > 0u32)
+                        }
+                        _ => (taut_typecheck.TyRange { start: 0u32, len: 0u32 }, js_no_type(), false),
+                    }
+                } else {
+                    (taut_typecheck.TyRange { start: 0u32, len: 0u32 }, js_no_type(), false)
+                }
+            ctx.cur_fn_ret_ty = ret_ty
+            ctx.cur_fn_has_fails = fn_has_fails
             ctx.push_scope()
+            let param_checks: Vec<(str, taut_typecheck.TypeId, Option<u32>)> = Vec.new()
             ctx.out.push_byte(40u8)
             let i: u32 = 0u32
             while i < params.len {
@@ -3410,18 +3459,79 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                 let lp = ctx.ast.lambda_params[(params.start + i).to_u64()]
                 let nm = ctx.ast.idents[lp.name.to_u64()].name
                 let js_nm = if nm == "_" { ctx.fresh_unused() } else { mangle_js_ident(nm) }
+                let p_ty: taut_typecheck.TypeId = if i < p_tys.len {
+                    ctx.type_env.pool.id_at(p_tys, i)
+                } else {
+                    js_no_type()
+                }
                 ctx.out.push_str(js_nm)
-                ctx.bind_local(nm, js_nm, js_no_type(), false)
+                ctx.bind_local(nm, js_nm, p_ty, false)
+                if !ctx.contract_mode {
+                    if p_ty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, p_ty) {
+                        param_checks.push((js_nm.clone(), p_ty, .None))
+                    } else if lp.ty != taut_syntax.NO_ID {
+                        match lookup_domain_for_ty_node(ctx, lp.ty) {
+                            .Some(di) => param_checks.push((js_nm.clone(), js_no_type(), .Some(di))),
+                            .None => {}
+                        }
+                    }
+                }
                 i = i + 1u32
             }
             ctx.out.push_str(") => {\n")
             ctx.indent = ctx.indent + 1u32
-            emit_block_as_body(mut ctx, body, true)
+            let pci: u64 = 0u64
+            while pci < param_checks.len() {
+                let (p_js, p_ty, p_di) = param_checks[pci]
+                match p_di {
+                    .Some(di) => {
+                        let dinfo: view taut_typecheck.DomainInfo = ctx.type_env.domains[di.to_u64()]
+                        emit_inline_domain_check(mut ctx, dinfo, p_js)
+                    }
+                    .None => emit_narrow_val_for_ty(mut ctx, p_js, p_ty),
+                }
+                pci = pci + 1u64
+            }
+            let need_ret_ty_narrow: bool = !ctx.contract_mode && ret_ty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, ret_ty)
+            let ret_dom_fallback: Option<u32> = if !ctx.contract_mode && !need_ret_ty_narrow && ret != taut_syntax.NO_ID {
+                lookup_domain_for_ty_node(ctx, ret)
+            } else {
+                .None
+            }
+            let need_ret_narrow: bool = need_ret_ty_narrow || !(ret_dom_fallback is .None)
+            if need_ret_narrow {
+                let lres = ctx.fresh_tmp()
+                ctx.writeln("const ${lres} = (() => {")
+                ctx.indent = ctx.indent + 1u32
+                emit_block_as_body(mut ctx, body, true)
+                ctx.indent = ctx.indent - 1u32
+                ctx.writeln("})();")
+                if fn_has_fails || expr_has_fail_or_try(ctx.ast, body) {
+                    ctx.writeln("if (${lres} && ${lres}._fail) return ${lres};")
+                }
+                if need_ret_ty_narrow {
+                    emit_narrow_val_for_ty(mut ctx, lres, ret_ty)
+                } else {
+                    match ret_dom_fallback {
+                        .Some(di) => {
+                            let dinfo: view taut_typecheck.DomainInfo = ctx.type_env.domains[di.to_u64()]
+                            emit_inline_domain_check(mut ctx, dinfo, lres)
+                        }
+                        .None => {}
+                    }
+                }
+                ctx.writeln("return ${lres};")
+            } else {
+                emit_block_as_body(mut ctx, body, true)
+            }
             ctx.indent = ctx.indent - 1u32
             ctx.write_indent()
             ctx.out.push_byte(125u8)
             ctx.pop_scope()
             ctx.loop_active = saved_loop
+            ctx.cur_fn_ret_ty = saved_ret_ty
+            ctx.cur_fn_has_fails = saved_has_fails
+            ctx.in_try_body = saved_in_try
         }
     }
 }
@@ -4545,7 +4655,25 @@ fn emit_array_fold_with_inv(
     ctx.pop_scope()
     ctx.in_contract = prev_c
     ctx.contract_mode = prev_cm
-    ctx.out.push_str("(() => { const ${arr_t} = ${arr_js}; const ${fn_t} = ${step_js}; let ${acc_js} = ${init_js}; for (let ${i_js} = 0; ${i_js} < ${arr_t}.length; ${i_js}++) { if (!(${inv_js})) _trapLoopInvariant(\"Array.fold invariant violated\"); const _fr = ${fn_t}(${acc_js}, ${arr_t}[${i_js}]); if (_fr && _fr._fail) return _fr; ${acc_js} = _fr; } const ${i_js} = ${arr_t}.length; if (!(${inv_js})) _trapLoopInvariant(\"Array.fold invariant violated\"); return ${acc_js}; })()")
+    let init_ty = ctx.expr_ty(init_expr)
+    let narrow_fr_js: str = if !ctx.contract_mode && ty_contains_domain(ctx.type_env, init_ty) {
+        let cp0 = ctx.smap_mark()
+        emit_narrow_val_for_ty(mut ctx, "_fr", init_ty)
+        let v0: [u8] = ctx.out.view_of()[cp0.out_len..ctx.out.len()]
+        let cb = std.bytes.Bytes.with_capacity(v0.len())
+        cb.push_bytes(v0)
+        ctx.restore_smap(cp0)
+        try { std.bytes.Bytes.into_str(move cb)? } catch { _ => "" }
+    } else {
+        ""
+    }
+    let step_body_id: u32 = match ctx.ast.exprs[step_expr.to_u64()].kind {
+        taut_syntax.ExprKind.Lambda { body, .. } => body,
+        _ => step_expr,
+    }
+    ctx.out.push_str("(() => { const ${arr_t} = ${arr_js}; const ${fn_t} = ${step_js}; let ${acc_js} = ${init_js}; for (let ${i_js} = 0; ${i_js} < ${arr_t}.length; ${i_js}++) { if (!(${inv_js})) _trapLoopInvariant(\"Array.fold invariant violated\"); ")
+    ctx.record_expr_span(step_body_id, "")
+    ctx.out.push_str("const _fr = ${fn_t}(${acc_js}, ${arr_t}[${i_js}]); if (_fr && _fr._fail) return _fr; ${narrow_fr_js}${acc_js} = _fr; } const ${i_js} = ${arr_t}.length; if (!(${inv_js})) _trapLoopInvariant(\"Array.fold invariant violated\"); return ${acc_js}; })()")
     true
 }
 
@@ -4554,11 +4682,61 @@ fn expr_has_fail_or_try(ast: taut_syntax.Ast, expr_id: u32) -> bool {
         return false
     }
     match ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.IntLit { .. } => false,
+        taut_syntax.ExprKind.DecLit { .. } => false,
+        taut_syntax.ExprKind.FloatLit { .. } => false,
+        taut_syntax.ExprKind.StrLit { .. } => false,
+        taut_syntax.ExprKind.MultilineStrLit { .. } => false,
+        taut_syntax.ExprKind.BoolLit { .. } => false,
+        taut_syntax.ExprKind.UnitLit => false,
+        taut_syntax.ExprKind.Unreachable => false,
+        taut_syntax.ExprKind.Var { .. } => false,
+        taut_syntax.ExprKind.PathExpr { .. } => false,
+        taut_syntax.ExprKind.Lambda { .. } => false,
         taut_syntax.ExprKind.TryProp { .. } => true,
         taut_syntax.ExprKind.Fail { .. } => true,
         taut_syntax.ExprKind.Paren { inner } => expr_has_fail_or_try(ast, inner),
+        taut_syntax.ExprKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if expr_has_fail_or_try(ast, ast.id_pool[(elems.start + i).to_u64()]) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.Array { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if expr_has_fail_or_try(ast, ast.id_pool[(elems.start + i).to_u64()]) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.RecordLit { spread, fields } => {
+            if expr_has_fail_or_try(ast, spread) { return true }
+            let i: u32 = 0u32
+            while i < fields.len {
+                if expr_has_fail_or_try(ast, ast.field_inits[(fields.start + i).to_u64()].value) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.StructLit { spread, fields, .. } => {
+            if expr_has_fail_or_try(ast, spread) { return true }
+            let i: u32 = 0u32
+            while i < fields.len {
+                if expr_has_fail_or_try(ast, ast.field_inits[(fields.start + i).to_u64()].value) { return true }
+                i = i + 1u32
+            }
+            false
+        }
         taut_syntax.ExprKind.Binary { left, right, .. } => expr_has_fail_or_try(ast, left) || expr_has_fail_or_try(ast, right),
+        taut_syntax.ExprKind.Pipe { left, right } => expr_has_fail_or_try(ast, left) || expr_has_fail_or_try(ast, right),
         taut_syntax.ExprKind.Unary { operand, .. } => expr_has_fail_or_try(ast, operand),
+        taut_syntax.ExprKind.Field { target, .. } => expr_has_fail_or_try(ast, target),
+        taut_syntax.ExprKind.TupleIndex { target, .. } => expr_has_fail_or_try(ast, target),
+        taut_syntax.ExprKind.Index { target, index } => expr_has_fail_or_try(ast, target) || expr_has_fail_or_try(ast, index),
+        taut_syntax.ExprKind.Await { target } => expr_has_fail_or_try(ast, target),
         taut_syntax.ExprKind.Block { stmts, tail, .. } => {
             let i: u32 = 0u32
             while i < stmts.len {
@@ -4582,8 +4760,298 @@ fn expr_has_fail_or_try(ast: taut_syntax.Ast, expr_id: u32) -> bool {
         taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
             expr_has_fail_or_try(ast, cond) || expr_has_fail_or_try(ast, then_blk) || expr_has_fail_or_try(ast, else_expr)
         }
+        taut_syntax.ExprKind.Match { scrutinee, arms } => {
+            if expr_has_fail_or_try(ast, scrutinee) { return true }
+            let i: u32 = 0u32
+            while i < arms.len {
+                if expr_has_fail_or_try(ast, ast.match_arms[(arms.start + i).to_u64()].body) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.For { iter, key, body, .. } => {
+            expr_has_fail_or_try(ast, iter) || expr_has_fail_or_try(ast, key) || expr_has_fail_or_try(ast, body)
+        }
+        taut_syntax.ExprKind.TryCatch { body, arms } => {
+            if expr_has_fail_or_try(ast, body) { return true }
+            let i: u32 = 0u32
+            while i < arms.len {
+                if expr_has_fail_or_try(ast, ast.match_arms[(arms.start + i).to_u64()].body) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+    }
+}
+
+fn ty_contains_domain_rec(
+    env: taut_typecheck.TypeEnv,
+    ty: taut_typecheck.TypeId,
+    mut visiting: std.Set<u32>,
+) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE { return false }
+    if visiting.contains(ty.raw) { return false }
+    visiting.insert(ty.raw)
+    let found: bool = match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Domain { .. } => true,
+        taut_typecheck.TypeKind.Array { elem } => ty_contains_domain_rec(env, elem, mut visiting),
+        taut_typecheck.TypeKind.Secret { inner } => ty_contains_domain_rec(env, inner, mut visiting),
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            let f: bool = false
+            let i: u32 = 0u32
+            while i < elems.len {
+                if ty_contains_domain_rec(env, env.pool.id_at(elems, i), mut visiting) { f = true; break }
+                i = i + 1u32
+            }
+            f
+        }
+        taut_typecheck.TypeKind.Record { fields } => {
+            let f: bool = false
+            let i: u32 = 0u32
+            while i < fields.len {
+                if ty_contains_domain_rec(env, env.pool.field_at(fields, i).ty, mut visiting) { f = true; break }
+                i = i + 1u32
+            }
+            f
+        }
+        taut_typecheck.TypeKind.Struct { def, args } => {
+            let f: bool = false
+            let ai: u32 = 0u32
+            while ai < args.len {
+                if ty_contains_domain_rec(env, env.pool.id_at(args, ai), mut visiting) { f = true; break }
+                ai = ai + 1u32
+            }
+            if !f {
+                match env.struct_by_def.get_view(def.raw) {
+                    .Some(si) => {
+                        let s = env.structs[si.to_owned().to_u64()]
+                        let fi: u64 = 0u64
+                        while fi < s.field_types.len() {
+                            if ty_contains_domain_rec(env, s.field_types[fi], mut visiting) { f = true; break }
+                            fi = fi + 1u64
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            f
+        }
+        taut_typecheck.TypeKind.Adt { def, args, .. } => {
+            let f: bool = false
+            let ai: u32 = 0u32
+            while ai < args.len {
+                if ty_contains_domain_rec(env, env.pool.id_at(args, ai), mut visiting) { f = true; break }
+                ai = ai + 1u32
+            }
+            if !f {
+                let adt_idx: Option<u64> = match env.adt_by_def.get_view(def.raw) {
+                    .Some(idx) => .Some(idx.to_owned().to_u64()),
+                    .None => {
+                        let r: Option<u64> = .None
+                        let k: u64 = 0u64
+                        while k < env.adts.len() {
+                            if env.adts[k].def.raw == def.raw { r = .Some(k); break }
+                            k = k + 1u64
+                        }
+                        r
+                    }
+                }
+                match adt_idx {
+                    .Some(idx) => {
+                        let a = env.adts[idx]
+                        let vi: u64 = 0u64
+                        while vi < a.variants.len() && !f {
+                            let v = a.variants[vi]
+                            let ti: u64 = 0u64
+                            while ti < v.tuple_types.len() {
+                                if ty_contains_domain_rec(env, v.tuple_types[ti], mut visiting) { f = true; break }
+                                ti = ti + 1u64
+                            }
+                            let fi: u64 = 0u64
+                            while !f && fi < v.field_types.len() {
+                                if ty_contains_domain_rec(env, v.field_types[fi], mut visiting) { f = true; break }
+                                fi = fi + 1u64
+                            }
+                            vi = vi + 1u64
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            f
+        }
         _ => false,
     }
+    let _ = visiting.remove(ty.raw)
+    found
+}
+
+/// Fast-path predicate: returns `true` iff `ty` is or transitively contains a `Domain`.
+pub fn ty_contains_domain(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE { return false }
+    let visiting: std.Set<u32> = std.Set.new()
+    ty_contains_domain_rec(env, ty, mut visiting)
+}
+
+fn emit_narrow_val_rec(
+    mut ctx: JsEmitCtx,
+    val_js: view str,
+    ty: taut_typecheck.TypeId,
+    depth: u32,
+) {
+    if depth > 12u32 || ty.raw == taut_typecheck.NO_TYPE || !ty_contains_domain(ctx.type_env, ty) {
+        return
+    }
+    match ctx.type_env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Domain { def, .. } => {
+            match ctx.type_env.domain_by_def.get_view(def.raw) {
+                .Some(didx_v) => {
+                    let dinfo: view taut_typecheck.DomainInfo = ctx.type_env.domains[didx_v.to_owned().to_u64()]
+                    emit_inline_domain_check(mut ctx, dinfo, val_js)
+                }
+                .None => {}
+            }
+        }
+        taut_typecheck.TypeKind.Secret { inner } => {
+            emit_narrow_val_rec(mut ctx, val_js, inner, depth + 1u32)
+        }
+        taut_typecheck.TypeKind.Array { elem } => {
+            let i_t = ctx.fresh_tmp()
+            let n_t = ctx.fresh_tmp()
+            let e_t = ctx.fresh_tmp()
+            ctx.writeln("for (let ${i_t} = 0, ${n_t} = ${val_js}.length; ${i_t} < ${n_t}; ${i_t}++) {")
+            ctx.indent = ctx.indent + 1u32
+            ctx.writeln("const ${e_t} = ${val_js}[${i_t}];")
+            emit_narrow_val_rec(mut ctx, e_t, elem, depth + 1u32)
+            ctx.indent = ctx.indent - 1u32
+            ctx.writeln("}")
+        }
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                let et = ctx.type_env.pool.id_at(elems, i)
+                if ty_contains_domain(ctx.type_env, et) {
+                    emit_narrow_val_rec(mut ctx, "${val_js}[${i}]", et, depth + 1u32)
+                }
+                i = i + 1u32
+            }
+        }
+        taut_typecheck.TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                let f = ctx.type_env.pool.field_at(fields, i)
+                if ty_contains_domain(ctx.type_env, f.ty) {
+                    let fnm = ctx.type_env.interner.resolve(f.name)
+                    let acc = std.bytes.Bytes.new()
+                    acc.push_str(val_js)
+                    push_prop_access(mut acc, fnm)
+                    let acc_s = try { std.bytes.Bytes.into_str(move acc)? } catch { _ => val_js.to_owned() }
+                    emit_narrow_val_rec(mut ctx, acc_s, f.ty, depth + 1u32)
+                }
+                i = i + 1u32
+            }
+        }
+        taut_typecheck.TypeKind.Struct { def, .. } => {
+            match ctx.type_env.struct_by_def.get_view(def.raw) {
+                .Some(si) => {
+                    let s = ctx.type_env.structs[si.to_owned().to_u64()]
+                    let fi: u64 = 0u64
+                    while fi < s.field_types.len() {
+                        let fty = subst_ty_shallow(ctx.type_env, s.field_types[fi], s.type_params.view_of(), ty)
+                        if ty_contains_domain(ctx.type_env, fty) {
+                            let acc = std.bytes.Bytes.new()
+                            acc.push_str(val_js)
+                            push_prop_access(mut acc, s.field_names[fi])
+                            let acc_s = try { std.bytes.Bytes.into_str(move acc)? } catch { _ => val_js.to_owned() }
+                            emit_narrow_val_rec(mut ctx, acc_s, fty, depth + 1u32)
+                        }
+                        fi = fi + 1u64
+                    }
+                }
+                .None => {}
+            }
+        }
+        taut_typecheck.TypeKind.Adt { def, .. } => {
+            let adt_idx: Option<u64> = match ctx.type_env.adt_by_def.get_view(def.raw) {
+                .Some(idx) => .Some(idx.to_owned().to_u64()),
+                .None => {
+                    let r: Option<u64> = .None
+                    let k: u64 = 0u64
+                    while k < ctx.type_env.adts.len() {
+                        if ctx.type_env.adts[k].def.raw == def.raw { r = .Some(k); break }
+                        k = k + 1u64
+                    }
+                    r
+                }
+            }
+            match adt_idx {
+                .Some(idx) => {
+                    let a = ctx.type_env.adts[idx]
+                    let mn = mod_name_of_idx(ctx.type_env, a.mod_idx)
+                    let vi: u64 = 0u64
+                    while vi < a.variants.len() {
+                        let v = a.variants[vi]
+                        if v.is_tuple || v.is_record {
+                            let any_dom: bool = false
+                            let ti: u64 = 0u64
+                            while ti < v.tuple_types.len() {
+                                let tt = subst_ty_shallow(ctx.type_env, v.tuple_types[ti], a.type_params.view_of(), ty)
+                                if ty_contains_domain(ctx.type_env, tt) { any_dom = true; break }
+                                ti = ti + 1u64
+                            }
+                            let fi: u64 = 0u64
+                            while !any_dom && fi < v.field_types.len() {
+                                let ft = subst_ty_shallow(ctx.type_env, v.field_types[fi], a.type_params.view_of(), ty)
+                                if ty_contains_domain(ctx.type_env, ft) { any_dom = true; break }
+                                fi = fi + 1u64
+                            }
+                            if any_dom {
+                                let cls = qualify_mod_sym(ctx, a.mod_idx, ctor_sym(mn, a.name, v.name))
+                                ctx.writeln("if (${val_js} instanceof ${cls}) {")
+                                ctx.indent = ctx.indent + 1u32
+                                if v.is_tuple {
+                                    let ti2: u64 = 0u64
+                                    while ti2 < v.tuple_types.len() {
+                                        let tt = subst_ty_shallow(ctx.type_env, v.tuple_types[ti2], a.type_params.view_of(), ty)
+                                        emit_narrow_val_rec(mut ctx, "${val_js}._${ti2}", tt, depth + 1u32)
+                                        ti2 = ti2 + 1u64
+                                    }
+                                } else {
+                                    let fi2: u64 = 0u64
+                                    while fi2 < v.field_types.len() {
+                                        let ft = subst_ty_shallow(ctx.type_env, v.field_types[fi2], a.type_params.view_of(), ty)
+                                        if ty_contains_domain(ctx.type_env, ft) {
+                                            let acc = std.bytes.Bytes.new()
+                                            acc.push_str(val_js)
+                                            push_prop_access(mut acc, v.field_names[fi2])
+                                            let acc_s = try { std.bytes.Bytes.into_str(move acc)? } catch { _ => val_js.to_owned() }
+                                            emit_narrow_val_rec(mut ctx, acc_s, ft, depth + 1u32)
+                                        }
+                                        fi2 = fi2 + 1u64
+                                    }
+                                }
+                                ctx.indent = ctx.indent - 1u32
+                                ctx.writeln("}")
+                            }
+                        }
+                        vi = vi + 1u64
+                    }
+                }
+                .None => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Emits recursive runtime domain-bound narrowing checks for `val_js` at type `ty`.
+/// Zero-overhead no-op whenever `!ty_contains_domain(ctx.type_env, ty)`.
+pub fn emit_narrow_val_for_ty(
+    mut ctx: JsEmitCtx,
+    val_js: view str,
+    ty: taut_typecheck.TypeId,
+) {
+    emit_narrow_val_rec(mut ctx, val_js, ty, 0u32)
 }
 
 /// Zero-closure inline loop lowering for `Array.fold(arr, init, step: fn(acc, x) => body)`.
@@ -4685,17 +5153,28 @@ fn emit_array_fold_inline(
             ctx.pending_stmts = move saved_p
             let dom_chk_s: str = match acc_dom_idx {
                 .Some(di) => {
-                    let s0 = ctx.out.len()
+                    let cp0 = ctx.smap_mark()
                     let dinfo: view taut_typecheck.DomainInfo = ctx.type_env.domains[di.to_u64()]
                     emit_inline_domain_check(mut ctx, dinfo, acc_js)
-                    let v0: [u8] = ctx.out.view_of()[s0..ctx.out.len()]
+                    let v0: [u8] = ctx.out.view_of()[cp0.out_len..ctx.out.len()]
                     let cb = std.bytes.Bytes.with_capacity(v0.len())
                     cb.push_bytes(v0)
-                    ctx.out.truncate(s0)
-                    if ctx.smap_synced_len > s0 { ctx.smap_synced_len = s0 }
+                    ctx.restore_smap(cp0)
                     try { std.bytes.Bytes.into_str(move cb)? } catch { _ => "" }
                 }
-                .None => ""
+                .None => {
+                    if !ctx.contract_mode && ty_contains_domain(ctx.type_env, init_ty) {
+                        let cp0 = ctx.smap_mark()
+                        emit_narrow_val_for_ty(mut ctx, acc_js, init_ty)
+                        let v0: [u8] = ctx.out.view_of()[cp0.out_len..ctx.out.len()]
+                        let cb = std.bytes.Bytes.with_capacity(v0.len())
+                        cb.push_bytes(v0)
+                        ctx.restore_smap(cp0)
+                        try { std.bytes.Bytes.into_str(move cb)? } catch { _ => "" }
+                    } else {
+                        ""
+                    }
+                }
             }
             ctx.pop_scope()
             ctx.out.push_str("(() => { ${arr_p}const ${arr_t} = ${arr_js}; ${init_p}let ${acc_js} = ${init_js}; for (let ${i_t} = 0, ${n_t} = ${arr_t}.length; ${i_t} < ${n_t}; ${i_t}++) { const ${el_js} = ${arr_t}[${i_t}]; ${body_p}${acc_js} = ${body_js}; ${dom_chk_s}} return ${acc_js}; })()")
@@ -4952,7 +5431,11 @@ fn emit_array_fold_stmt_args(
                         let dinfo: view taut_typecheck.DomainInfo = ctx.type_env.domains[di.to_u64()]
                         emit_inline_domain_check(mut ctx, dinfo, acc_tmp)
                     }
-                    .None => {}
+                    .None => {
+                        if !ctx.contract_mode && ty_contains_domain(ctx.type_env, init_ty) {
+                            emit_narrow_val_for_ty(mut ctx, acc_tmp, init_ty)
+                        }
+                    }
                 }
                 ctx.indent = ctx.indent - 1u32
                 ctx.writeln("}")

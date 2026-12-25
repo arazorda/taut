@@ -802,6 +802,84 @@ pub fn bad() -> Int
     expectErr("RetryNonIdempotent"),
   );
 
+  // --- 5. Commit 59 Neon Gate #3 Sink & FFI Soundness Regressions ---
+  const sinkBypass = (id: string, expr: string) =>
+    add(
+      id,
+      `${H1}
+pub fn bad() -> StaticText = {
+  ${expr}
+}
+`,
+      (raw) => {
+        const r = raw as L1Result;
+        if (r.ok) return `expected sink bypass rejection, got ok=true`;
+        return null;
+      },
+    );
+
+  sinkBypass("sink/html-reject-iframe-srcdoc", `Html.trusted("<iframe srcdoc='x'></iframe>")`);
+  sinkBypass("sink/html-reject-object-data", `Html.trusted("<object data='data:text/html,hi'></object>")`);
+  sinkBypass("sink/html-reject-entity-js", `Html.trusted("<a href='&#106;avascript:alert(1)'>x</a>")`);
+  sinkBypass("sink/html-reject-svg-animate", `Html.trusted("<svg><animate onbegin='x' /></svg>")`);
+  sinkBypass("sink/url-reject-trailing-crlf", `Url.parse_literal("https://example.com\\r\\n")`);
+  sinkBypass("sink/shell-reject-redirect", `Shell.arg("> /etc/passwd")`);
+  sinkBypass("sink/shell-reject-ifs-expansion", `Shell.arg("\${IFS}id")`);
+
+  add(
+    "ffi/omitted-idempotent-fails-closed-nonidempotent",
+    `${H1}
+pub cap EvCap in realm server
+foreign npm "events" as Ev
+foreign fn Ev.fire() -> Int
+  access read
+  uses { EvCap }
+pub fn bad() -> Int
+  uses { EvCap }
+= {
+  Ev.fire()
+}
+`,
+    expectErr("MissingCapability"),
+  );
+
+  add(
+    "ffi/piped-array-map-where-enforces-uses",
+    `${H1}
+import Core.Array
+pub cap Log in realm server
+fn log_id(x: a) -> a uses { Log } = { x }
+pub fn bad(xs: Array(Int)) -> Array(Int)
+  uses {}
+= {
+  xs |> Array.map(fn(x) => log_id(x: x))
+}
+`,
+    (raw) => {
+      const r = raw as L1Result;
+      if (r.ok) return `expected missing capability rejection on piped Array.map where fn, got ok=true`;
+      return null;
+    },
+  );
+
+  add(
+    "ffi/hof-schedule-retry-nonidempotent-rejected",
+    `${H1}
+import Core.Array
+pub cap EvCap in realm server
+foreign npm "events" as Ev
+foreign fn Ev.send(x: Int) -> Int
+  idempotent false
+  uses { EvCap }
+pub fn bad(xs: Array(Int)) -> Array(Int)
+  uses { EvCap, NonIdempotent }
+= {
+  Schedule.retry(fn() => Array.map(xs, fn(x) => Ev.send(x: x)))
+}
+`,
+    expectErr("RetryNonIdempotent"),
+  );
+
   return cases;
 }
 

@@ -574,12 +574,136 @@ pub fn compute(x: Int) -> Int = { Mod.A.compute(x: x) + Mod.B.compute(x: x) + 77
     buildProject(binPath, staleProj, staleOut, staleCache, false);
     assert(!existsSync(join(staleOut, "App.Drop.mjs")), "stale App.Drop.mjs must be removed after module deletion");
 
+    // 13. `@complete` / fd.attrs edit invalidates cached module cleanly (P1-3)
+    const attrProj = join(workDir, "attr-proj");
+    const attrOut = join(workDir, "attr-out");
+    const attrCache = join(workDir, "attr-cache");
+    mkdirSync(attrOut, { recursive: true });
+    mkdirSync(attrCache, { recursive: true });
+    writeFiles(attrProj, {
+      "src/App/Attr.tt": `module App.Attr\nlevel L3\nrealm shared\npub export fn f(x: Int) -> Int uses {} = { x + 1 }\n`,
+    });
+    buildProject(binPath, attrProj, attrOut, attrCache, false);
+    writeFiles(attrProj, {
+      "src/App/Attr.tt": `module App.Attr\nlevel L3\nrealm shared\n@complete\npub export fn f(x: Int) -> Int uses {} = { x + 1 }\n`,
+    });
+    const attrRes = buildProject(binPath, attrProj, attrOut, attrCache, false);
+    assertDeepEq(
+      attrRes.meta.recompiled_modules,
+      ["App.Attr"],
+      "adding @complete attr MUST invalidate App.Attr cache",
+    );
+
+    // 14. Truncated `_runtime.mjs` is automatically repaired on warm build (Commit 59)
+    const rtPath = join(coresOut, "_runtime.mjs");
+    const goodRt = readFileSync(rtPath);
+    assert(goodRt.length > 100, "expected non-trivial _runtime.mjs");
+    writeFileSync(rtPath, "// truncated");
+    buildProject(binPath, coresProj, coresOut, coresCache, false);
+    const repairedRt = readFileSync(rtPath);
+    assert(
+      repairedRt.equals(goodRt),
+      `truncated _runtime.mjs was NOT repaired on warm build (${repairedRt.length} vs ${goodRt.length} bytes)`,
+    );
+
+    // 15. Same-destination --no-cache interleaving: build(1) -> --no-cache build(2) -> build(1) MUST return 1!
+    const ilProj = join(workDir, "il-proj");
+    const ilOut = join(workDir, "il-out");
+    const ilCache = join(workDir, "il-cache");
+    mkdirSync(ilOut, { recursive: true });
+    mkdirSync(ilCache, { recursive: true });
+    writeFiles(ilProj, {
+      "src/App/Il.tt": `module App.Il\nlevel L3\nrealm shared\npub export fn val() -> Int uses {} = { 1 }\n`,
+    });
+    buildProject(binPath, ilProj, ilOut, ilCache, false);
+    writeFiles(ilProj, {
+      "src/App/Il.tt": `module App.Il\nlevel L3\nrealm shared\npub export fn val() -> Int uses {} = { 2 }\n`,
+    });
+    buildProject(binPath, ilProj, ilOut, null, false);
+    writeFiles(ilProj, {
+      "src/App/Il.tt": `module App.Il\nlevel L3\nrealm shared\npub export fn val() -> Int uses {} = { 1 }\n`,
+    });
+    buildProject(binPath, ilProj, ilOut, ilCache, false);
+    const ilRunDir = join(workDir, `il-run-${seq++}`);
+    cpSync(ilOut, ilRunDir, { recursive: true });
+    const ilMod = (await import(pathToFileURL(join(ilRunDir, "App.Il.mjs")).href)) as {
+      val: () => { ok: boolean; value: number };
+    };
+    assertEq(ilMod.val().value, 1, "interleaved --no-cache build must NOT leave stale 2 in out_dir");
+
+    // 16. Alternating destinations A/B with deleted module Old: rebuilding B then A removes Old from BOTH!
+    const abProj = join(workDir, "ab-proj");
+    const abOutA = join(workDir, "ab-out-a");
+    const abOutB = join(workDir, "ab-out-b");
+    const abCache = join(workDir, "ab-cache");
+    mkdirSync(abOutA, { recursive: true });
+    mkdirSync(abOutB, { recursive: true });
+    mkdirSync(abCache, { recursive: true });
+    writeFiles(abProj, {
+      "src/App/Keep.tt": `module App.Keep\nlevel L3\nrealm shared\npub export fn k() -> Int uses {} = { 1 }\n`,
+      "src/App/Old.tt": `module App.Old\nlevel L3\nrealm shared\npub export fn o() -> Int uses {} = { 2 }\n`,
+    });
+    buildProject(binPath, abProj, abOutA, abCache, false);
+    buildProject(binPath, abProj, abOutB, abCache, false);
+    assert(existsSync(join(abOutA, "App.Old.mjs")), "App.Old.mjs expected in A before delete");
+    assert(existsSync(join(abOutB, "App.Old.mjs")), "App.Old.mjs expected in B before delete");
+    rmSync(join(abProj, "src/App/Old.tt"), { force: true });
+    buildProject(binPath, abProj, abOutB, abCache, false);
+    buildProject(binPath, abProj, abOutA, abCache, false);
+    for (const [label, dir] of [["B", abOutB], ["A", abOutA]] as const) {
+      for (const rel of [
+        "App.Old.mjs",
+        "App.Old.d.ts",
+        "App.Old.d.mts",
+        "App.Old.mjs.map",
+        "_internal/App.Old.mjs",
+        "_internal/App.Old.mjs.map",
+      ]) {
+        assert(!existsSync(join(dir, rel)), `stale ${rel} remained in destination ${label} after delete`);
+      }
+    }
+
+    // 17. Generic type_params on pub opaque / struct / adt MUST NOT crash fingerprinting (#556)
+    const genProj = join(workDir, "gen-proj");
+    const genOut = join(workDir, "gen-out");
+    const genCache = join(workDir, "gen-cache");
+    mkdirSync(genOut, { recursive: true });
+    mkdirSync(genCache, { recursive: true });
+    writeFiles(genProj, {
+      "src/App/Gen.tt": `module App.Gen
+level L3
+realm shared
+
+pub opaque type Wrap(a) = a
+pub struct Box(a, b) { x: a, y: b }
+pub type Opt(a) =
+  | None
+  | Some(a)
+pub type Pair(a, b) =
+  | MkPair(a, b)
+
+pub export fn id_int(n: Int) -> Int uses {} = {
+  let b: Box(Int, Int) = Box { x: n, y: n }
+  let o: Opt(Int) = Some(b.x)
+  match o {
+    None => 0,
+    Some(v) => v,
+  }
+}
+`,
+    });
+    const genCold = buildProject(binPath, genProj, genOut, genCache, false);
+    assertDeepEq(genCold.meta.recompiled_modules, ["App.Gen"], "generic cold build compiles App.Gen");
+    const genWarm = buildProject(binPath, genProj, genOut, genCache, false);
+    assertDeepEq(genWarm.meta.recompiled_modules ?? [], [], "generic warm build is no-op");
+    assertEq(genWarm.meta.cache_hits, 1, "generic warm build hits cache");
+
     console.log(
       JSON.stringify(
         {
           status: "PASS",
           runtime: typeof Bun !== "undefined" ? `bun-${Bun.version}` : `node-${process.version}`,
-          tests: 12,
+          tests: 17,
           dagModules: 10,
           warmNoopMedianElapsedMs: Number(warmMedMs.toFixed(2)),
           warmNoopMedianWallMs: Number(warmWallMedMs.toFixed(2)),

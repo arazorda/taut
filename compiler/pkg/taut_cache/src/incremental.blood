@@ -225,6 +225,20 @@ fn write_bytes_atomic(path: view str, data: [u8]) needs { std.sys.Fs } fails { s
     std.sys.Fs.write_atomic(path.to_owned(), data)?
 }
 
+fn file_hash_hex(path: view str) -> str needs { std.sys.Fs } {
+    let data: Vec<u8> = try {
+        std.sys.Fs.read(path.to_owned())?
+    } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    digest_hex(taut_base.blake3_bytes(data.view_of()))
+}
+
+fn file_hash_matches(path: view str, expected_hex: view str) -> bool needs { std.sys.Fs } {
+    if expected_hex.len() != 64u64 { return false }
+    file_hash_hex(path) == expected_hex
+}
+
 fn file_size_matches(path: view str, expected_len: u64) -> bool needs { std.sys.Fs } {
     let st: std.sys.Stat = try {
         std.sys.Fs.stat(path.to_owned())?
@@ -295,8 +309,89 @@ fn digest_hex(d: [u8; 32]) -> str {
     try { taut_base.hex32(d)? } catch { std.Malformed { .. } => "" }
 }
 
-fn write_out_stamp(cache_dir: view str, out_dir: view str, stamp_map: std.Map<str, str>, mod_names: view Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn ensure_runtime_fresh(
+    out_dir: view str,
+    runtime_check_specs: bool,
+    mut out_stamp: std.Map<str, str>,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rt_path: str = "${out_dir}/_runtime.mjs"
+    let rt_flag: view str = if runtime_check_specs { "1" } else { "0" }
+    let ok: bool = false
+    match out_stamp.get_view("@runtime") {
+        .Some(v) => {
+            if v.starts_with("${rt_flag}:") {
+                let exp_hex: view str = v[2u64..v.len()]
+                if file_hash_matches(rt_path, exp_hex) {
+                    ok = true
+                }
+            }
+        },
+        .None => {},
+    }
+    if !ok {
+        let rt_js: std.bytes.Bytes = taut_js.emit_runtime_js(runtime_check_specs)
+        let rt_hex: str = digest_hex(taut_base.blake3_bytes(rt_js.view_of()))
+        write_bytes_atomic(rt_path, rt_js.view_of())?
+        out_stamp.insert("@runtime", "${rt_flag}:${rt_hex}")
+        return true
+    }
+    false
+}
+
+fn parse_out_mods(stamp_map: std.Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match stamp_map.get_view("@mods") {
+        .Some(raw) => {
+            let b: [u8] = raw
+            let ls: u64 = 0u64
+            let p: u64 = 0u64
+            while p <= b.len() {
+                if p == b.len() || b[p] == 44u8 {
+                    if p > ls { out.push(raw[ls..p].clone()) }
+                    ls = p + 1u64
+                }
+                p = p + 1u64
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+fn join_sorted_mods(mod_names: view Vec<str>) -> str {
+    let sorted: Vec<str> = clone_strs(mod_names)
+    taut_core.sort_strs(mut sorted)
     let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < sorted.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(sorted[i])
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+}
+
+fn write_out_stamp(cache_dir: view str, out_dir: view str, mut stamp_map: std.Map<str, str>, mod_names: view Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    stamp_map.insert("@mods", join_sorted_mods(mod_names))
+    let out = std.bytes.Bytes.new()
+    match stamp_map.get_view("@runtime") {
+        .Some(rv) => {
+            out.push_str("@runtime")
+            out.push_byte(9u8)
+            out.push_str(rv)
+            out.push_byte(10u8)
+        },
+        .None => (),
+    }
+    match stamp_map.get_view("@mods") {
+        .Some(mv) => {
+            out.push_str("@mods")
+            out.push_byte(9u8)
+            out.push_str(mv)
+            out.push_byte(10u8)
+        },
+        .None => (),
+    }
     let i: u64 = 0u64
     while i < mod_names.len() {
         let m: view str = mod_names[i]
@@ -342,7 +437,7 @@ fn cleanup_stale_outputs(
         }
         pmi = pmi + 1u64
     }
-    write_out_stamp(cache_dir, out_dir, out_stamp, mod_names)?
+    write_out_stamp(cache_dir, out_dir, mut out_stamp, mod_names)?
     write_cached_mod_list(cache_dir, mod_names)?
 }
 
@@ -362,13 +457,18 @@ fn write_cached_mod_list(cache_dir: view str, mod_names: view Vec<str>) needs { 
 fn make_stamp_val(
     fp_src: [u8; 32],
     fp_cg: [u8; 32],
-    js_len: u64,
-    int_len: u64,
-    dts_len: u64,
-    map_len: u64,
-    imap_len: u64,
+    js_bytes: [u8],
+    int_bytes: [u8],
+    dts_bytes: [u8],
+    map_bytes: [u8],
+    imap_bytes: [u8],
 ) -> str {
-    "${digest_hex(fp_src)}:${digest_hex(fp_cg)}:${js_len}:${int_len}:${dts_len}:${map_len}:${imap_len}"
+    let h_js: str = digest_hex(taut_base.blake3_bytes(js_bytes))
+    let h_int: str = digest_hex(taut_base.blake3_bytes(int_bytes))
+    let h_dts: str = digest_hex(taut_base.blake3_bytes(dts_bytes))
+    let h_map: str = digest_hex(taut_base.blake3_bytes(map_bytes))
+    let h_imap: str = digest_hex(taut_base.blake3_bytes(imap_bytes))
+    "${digest_hex(fp_src)}:${digest_hex(fp_cg)}:${h_js}:${h_int}:${h_dts}:${h_map}:${h_imap}"
 }
 
 fn check_out_stamp_matches(
@@ -386,27 +486,23 @@ fn check_out_stamp_matches(
     if !st_val.starts_with(expected_prefix) { return false }
     let rest: view str = st_val[expected_prefix.len()..st_val.len()]
     let rb: [u8] = rest
-    let nums: Vec<u64> = Vec.with_capacity(5u64)
-    let cur: u64 = 0u64
+    let parts: Vec<str> = Vec.with_capacity(5u64)
+    let ps: u64 = 0u64
     let p: u64 = 0u64
     while p <= rb.len() {
         if p == rb.len() || rb[p] == 58u8 {
-            nums.push(cur)
-            cur = 0u64
-        } else if rb[p] >= 48u8 && rb[p] <= 57u8 {
-            cur = cur * 10u64 + (rb[p] - 48u8).to_u64()
-        } else {
-            return false
+            parts.push(rest[ps..p].clone())
+            ps = p + 1u64
         }
         p = p + 1u64
     }
-    if nums.len() != 5u64 { return false }
-    if !file_size_matches("${out_dir}/${mname}.mjs", nums[0u64]) { return false }
-    if !file_size_matches("${out_dir}/_internal/${mname}.mjs", nums[1u64]) { return false }
-    if !file_size_matches("${out_dir}/${mname}.d.ts", nums[2u64]) { return false }
-    if !file_size_matches("${out_dir}/${mname}.d.mts", nums[2u64]) { return false }
-    if !file_size_matches("${out_dir}/${mname}.mjs.map", nums[3u64]) { return false }
-    if !file_size_matches("${out_dir}/_internal/${mname}.mjs.map", nums[4u64]) { return false }
+    if parts.len() != 5u64 { return false }
+    if !file_hash_matches("${out_dir}/${mname}.mjs", parts[0u64]) { return false }
+    if !file_hash_matches("${out_dir}/_internal/${mname}.mjs", parts[1u64]) { return false }
+    if !file_hash_matches("${out_dir}/${mname}.d.ts", parts[2u64]) { return false }
+    if !file_hash_matches("${out_dir}/${mname}.d.mts", parts[2u64]) { return false }
+    if !file_hash_matches("${out_dir}/${mname}.mjs.map", parts[3u64]) { return false }
+    if !file_hash_matches("${out_dir}/_internal/${mname}.mjs.map", parts[4u64]) { return false }
     true
 }
 
@@ -614,9 +710,12 @@ pub fn build_project_incremental(
     }
 
     // Phase 1: compute raw source digests, peek headers, load cached `.tmi`s,
-    // and validate BOTH the module-list manifest AND this `out_dir`'s per-file stamp!
-    let prev_mod_list: Vec<str> = read_cached_mod_list(cache_dir)
+    // and validate BOTH this destination's module-list manifest AND per-file BLAKE3 hashes!
     let out_stamp: std.Map<str, str> = read_out_stamp(cache_dir, out_dir)
+    let prev_mod_list: Vec<str> = parse_out_mods(out_stamp)
+    if prev_mod_list.len() == 0u64 {
+        prev_mod_list = read_cached_mod_list(cache_dir)
+    }
     let fp_sources: Vec<[u8; 32]> = Vec.with_capacity(n)
     let mod_names: Vec<str> = Vec.with_capacity(n)
     let raw_imports: Vec<Vec<str>> = Vec.with_capacity(n)
@@ -690,11 +789,8 @@ pub fn build_project_incremental(
     // Ultra-fast warm no-op path: 0 parses, 0 typechecks, 0 emits!
     if all_warm && n > 0u64 {
         std.sys.Fs.make_dir_all(out_dir.to_owned())?
-        let rt_path: str = "${out_dir}/_runtime.mjs"
-        let rt_ok: bool = std.sys.Fs.exists(rt_path)?
-        if !rt_ok {
-            let rt_js: std.bytes.Bytes = taut_js.emit_runtime_js(runtime_check_specs)
-            write_bytes_atomic(rt_path, rt_js.view_of())?
+        if ensure_runtime_fresh(out_dir, runtime_check_specs, mut out_stamp)? {
+            write_out_stamp(cache_dir, out_dir, mut out_stamp, mod_names)?
         }
         let files: Vec<taut_js.EmittedJsFile> = Vec.with_capacity(n)
         let skipped: Vec<str> = Vec.with_capacity(n)
@@ -950,10 +1046,8 @@ pub fn build_project_incremental(
     if !any_dirty && !any_need_build {
         std.sys.Fs.make_dir_all(cache_dir.to_owned())?
         std.sys.Fs.make_dir_all(out_dir.to_owned())?
-        let rt_path: str = "${out_dir}/_runtime.mjs"
-        if !std.sys.Fs.exists(rt_path)? {
-            let rt_js: std.bytes.Bytes = taut_js.emit_runtime_js(runtime_check_specs)
-            write_bytes_atomic(rt_path, rt_js.view_of())?
+        if ensure_runtime_fresh(out_dir, runtime_check_specs, mut out_stamp)? {
+            write_out_stamp(cache_dir, out_dir, mut out_stamp, mod_names)?
         }
         let files: Vec<taut_js.EmittedJsFile> = Vec.with_capacity(n)
         let skipped: Vec<str> = Vec.with_capacity(n)
@@ -1036,8 +1130,16 @@ pub fn build_project_incremental(
     // Schedule dirty modules in credit-bounded topological waves.
     let _sched: DagSchedule = schedule_waves(deps, dirty, 4u32)
 
-    // Phase 3: Compile and emit JS with full cross-module typechecking.
-    let res: taut_js.JsBuildResult = taut_js.build_js_files(paths, contents, runtime_check_specs)
+    // Phase 3: Compile and emit JS ONLY for dirty modules (with full cross-module typechecking).
+    let only_emit: std.Set<str> = std.Set.new()
+    i = 0u64
+    while i < n {
+        if dirty[i] {
+            let _ = only_emit.insert(mod_names[i].clone())
+        }
+        i = i + 1u64
+    }
+    let res: taut_js.JsBuildResult = taut_js.build_js_files_only(paths, contents, runtime_check_specs, only_emit, true)
     if !res.ok {
         return IncrementalBuildResult {
             ok: false,
@@ -1075,8 +1177,15 @@ pub fn build_project_incremental(
         i = i + 1u64
     }
     let rt_path: str = "${out_dir}/_runtime.mjs"
-    if any_flag_changed || !std.sys.Fs.exists(rt_path)? {
+    let rt_flag_s: view str = if runtime_check_specs { "1" } else { "0" }
+    let rt_hex_cur: str = digest_hex(taut_base.blake3_bytes(res.runtime_js.view_of()))
+    let rt_stamp_ok: bool = match out_stamp.get_view("@runtime") {
+        .Some(v) => v == "${rt_flag_s}:${rt_hex_cur}" && file_hash_matches(rt_path, rt_hex_cur),
+        .None => false,
+    }
+    if any_flag_changed || !rt_stamp_ok {
         write_bytes_atomic(rt_path, res.runtime_js.view_of())?
+        out_stamp.insert("@runtime", "${rt_flag_s}:${rt_hex_cur}")
     }
 
     let recompiled: Vec<str> = Vec.new()
@@ -1103,11 +1212,11 @@ pub fn build_project_incremental(
                         make_stamp_val(
                             fp_sources[i],
                             fp_codegen[i],
-                            f.js.len(),
-                            f.internal_js.len(),
-                            f.dts.len(),
-                            f.source_map.len(),
-                            f.internal_source_map.len(),
+                            f.js.view_of(),
+                            f.internal_js.view_of(),
+                            f.dts.view_of(),
+                            f.source_map.view_of(),
+                            f.internal_source_map.view_of(),
                         ),
                     )
                     let fps = ModuleFingerprints {

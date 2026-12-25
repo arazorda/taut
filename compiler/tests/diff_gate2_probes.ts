@@ -1101,48 +1101,55 @@ void sum(1, 2);
   });
 
   // ---------------------------------------------------------------------------
-  // Section D: Real AST-Span VLQ v3 Sourcemap Line Check (separate public & internal maps!)
+  // Section D: Real AST-Span VLQ v3 Sourcemap Line Check (default + specs, public + internal!)
   // ---------------------------------------------------------------------------
   add("sourcemap/invoice-real-ast-lines", async (b) => {
     const invSrc = readFileSync(resolve(CORES_DIR, "invoice.tt"), "utf8");
-    const built = await buildStdin(b, invSrc, true);
-    const intMapPath = join(built.outDir, "_internal", "Billing.Invoice.mjs.map");
-    const intJsPath = join(built.outDir, "_internal", "Billing.Invoice.mjs");
-    const mapRaw = existsSync(intMapPath) ? readFileSync(intMapPath, "utf8") : built.mapRaw;
-    const map = JSON.parse(mapRaw) as { version: number; file?: string; sourcesContent: string[]; mappings: string };
-    assertEq(map.version, 3, "sourcemap v3");
-    const srcLines = map.sourcesContent[0]!.split("\n");
-    const mappedFile = existsSync(intJsPath)
-      ? readFileSync(intJsPath, "utf8")
-      : map.file && existsSync(join(built.outDir, map.file))
-        ? readFileSync(join(built.outDir, map.file), "utf8")
-        : built.js;
-    const jsLines = mappedFile.split("\n");
+    for (const specs of [false, true]) {
+      const built = await buildStdin(b, invSrc, specs);
+      const label = specs ? "specs" : "default";
+      const intMapPath = join(built.outDir, "_internal", "Billing.Invoice.mjs.map");
+      const intJsPath = join(built.outDir, "_internal", "Billing.Invoice.mjs");
+      const mapRaw = existsSync(intMapPath) ? readFileSync(intMapPath, "utf8") : built.mapRaw;
+      const map = JSON.parse(mapRaw) as { version: number; file?: string; sourcesContent: string[]; mappings: string };
+      assertEq(map.version, 3, `${label}: sourcemap v3`);
+      const srcLines = map.sourcesContent[0]!.split("\n");
+      const mappedFile = existsSync(intJsPath)
+        ? readFileSync(intJsPath, "utf8")
+        : map.file && existsSync(join(built.outDir, map.file))
+          ? readFileSync(join(built.outDir, map.file), "utf8")
+          : built.js;
+      const jsLines = mappedFile.split("\n");
 
-    let hitNonLast = 0;
-    let totalBodyHits = 0;
-    for (let i = 0; i < jsLines.length; i++) {
-      const l = jsLines[i]!;
-      if (/let subtotal|const tax|grand_total/.test(l) && !l.trim().startsWith("//")) {
-        const srcL = findMappedSrcLine(map, i);
-        if (srcL !== null) {
-          totalBodyHits++;
-          if (srcL < srcLines.length - 1 && (srcLines[srcL] ?? "").trim().length > 0) {
-            hitNonLast++;
+      let hitNonLast = 0;
+      let totalBodyHits = 0;
+      for (let i = 0; i < jsLines.length; i++) {
+        const l = jsLines[i]!;
+        if (/let subtotal|const tax|grand_total/.test(l) && !l.trim().startsWith("//")) {
+          const srcL = findMappedSrcLine(map, i);
+          if (srcL !== null) {
+            totalBodyHits++;
+            if (srcL < srcLines.length - 1 && (srcLines[srcL] ?? "").trim().length > 0) {
+              hitNonLast++;
+            }
           }
         }
       }
-    }
-    assert(totalBodyHits > 0, `expected at least one mapped body line in ${map.file ?? "Billing.Invoice.mjs"}`);
-    assert(hitNonLast > 0, `${map.file ?? "Billing.Invoice.mjs"} body lines all collapsed to blank EOF line ${srcLines.length}!`);
+      assert(totalBodyHits > 0, `${label}: expected at least one mapped body line in ${map.file ?? "Billing.Invoice.mjs"}`);
+      assert(hitNonLast > 0, `${label}: ${map.file ?? "Billing.Invoice.mjs"} body lines all collapsed to blank EOF line ${srcLines.length}!`);
 
-    // If separate public + internal maps exist, verify public map targets Billing.Invoice.mjs
-    if (existsSync(intMapPath)) {
-      const pubMap = JSON.parse(built.mapRaw) as { file?: string };
-      assert(
-        typeof pubMap.file === "string" && pubMap.file.endsWith("Billing.Invoice.mjs") && !pubMap.file.includes("_internal"),
-        `public sourcemap should target public Billing.Invoice.mjs, got ${pubMap.file}`,
-      );
+      // Public map must target Billing.Invoice.mjs and carry real non-empty VLQ mappings
+      if (existsSync(intMapPath)) {
+        const pubMap = JSON.parse(built.mapRaw) as { file?: string; mappings?: string };
+        assert(
+          typeof pubMap.file === "string" && pubMap.file.endsWith("Billing.Invoice.mjs") && !pubMap.file.includes("_internal"),
+          `${label}: public sourcemap should target public Billing.Invoice.mjs, got ${pubMap.file}`,
+        );
+        assert(
+          typeof pubMap.mappings === "string" && pubMap.mappings.replace(/;/g, "").length > 0,
+          `${label}: public Billing.Invoice.mjs.map must contain real non-empty VLQ mappings`,
+        );
+      }
     }
   });
 
@@ -1272,6 +1279,22 @@ pub fn bounce(xs: Array(Qty)) -> Qty = Array.fold(xs, init: Qty.zero, step: fn(a
 pub fn lower(xs: Array(Int), n: Int) -> Int requires Array.len([1 / n]) > 0 && Array.len(xs) <= 1 = n
 `;
   add("gate3/astra-foldmore-bounce", (b) => run3WayCase(b, "gate3/fm-bounce", FOLDMORE_SRC, "bounce", [vArray([vDomain("FoldMore", "Qty", vInt(6))])]));
+  add("gate3/astra-foldmore-bounce-inv-specs", (b) =>
+    run3WayCase(
+      b,
+      "gate3/fm-bounce-inv",
+      `module FoldMoreInv
+level L3
+realm shared
+import Core.Array
+pub domain Qty = Int in 0..=10
+pub fn bounce(xs: Array(Qty)) -> Qty = Array.fold(xs, init: Qty.zero, invariant (i, acc) => acc >= 0, step: fn(acc, x) => if acc == Qty.zero { x + x } else { Qty.zero })
+`,
+      "bounce",
+      [vArray([vDomain("FoldMoreInv", "Qty", vInt(10)), vDomain("FoldMoreInv", "Qty", vInt(10))])],
+      { specs: true },
+    ),
+  );
   add("gate3/astra-foldmore-no-hoist-impure-len", (b) => run3WayCase(b, "gate3/fm-lower", FOLDMORE_SRC, "lower", [vArray([vInt(1), vInt(2)]), vInt(0)], { specs: true }));
 
   const MORECHECKS_SRC = `module MoreChecks
@@ -1287,11 +1310,15 @@ pub fn discard(x: Small) -> Int = { let unused = ret(x: x)
   1 }
 pub fn rec(n: Int) -> Int ensures match outcome { Ok(x) => x > 0, Fail(_) => false } = if n == 0 { 0 } else { rec(n: n - 1) }
 pub fn invoke(n: Int) -> Int = rec(n: n)
+pub fn also(n: Int) -> Int ensures match outcome { Ok(x) => n > 0, Fail(_) => false } = if n == 0 { 0 } else { also(n: n - 1) }
+pub fn frames(n: Int) -> Int ensures match outcome { Ok(x) => n != 1, Fail(_) => false } = if n == 0 { 0 } else { frames(n: n - 1) }
 `;
   add("gate3/astra-morechecks-inside", (b) => run3WayCase(b, "gate3/mc-inside", MORECHECKS_SRC, "inside", [vDomain("MoreChecks", "Small", vInt(1))], { specs: true }));
   add("gate3/astra-morechecks-wrong", (b) => run3WayCase(b, "gate3/mc-wrong", MORECHECKS_SRC, "wrong", [vDomain("MoreChecks", "Small", vInt(1))], { specs: true }));
   add("gate3/astra-morechecks-discard", (b) => run3WayCase(b, "gate3/mc-discard", MORECHECKS_SRC, "discard", [vDomain("MoreChecks", "Small", vInt(10))]));
   add("gate3/astra-morechecks-invoke", (b) => run3WayCase(b, "gate3/mc-invoke", MORECHECKS_SRC, "invoke", [vInt(2)], { specs: true }));
+  add("gate3/astra-morechecks-also", (b) => run3WayCase(b, "gate3/mc-also", MORECHECKS_SRC, "also", [vInt(2)], { specs: true }));
+  add("gate3/astra-morechecks-frames", (b) => run3WayCase(b, "gate3/mc-frames", MORECHECKS_SRC, "frames", [vInt(2)], { specs: true }));
 
   add("gate3/astra-abi-dmts-generic", async (b) => {
     const built = await buildStdin(
@@ -1348,6 +1375,55 @@ pub fn f(x: Int, c: Lib.Color) -> Int fails Lib.Err = {
     const j = JSON.parse(p.stdout.trim()) as { ok: boolean; diagnostics?: unknown[] };
     assert(j.ok, `unqualified imported variants rejected: ${JSON.stringify(j.diagnostics)}`);
   });
+
+  // ---------------------------------------------------------------------------
+  // Section F: Commit 59 Opus Freeze Probes (`tri.ts`, `tri2.ts`, `tri3.ts`)
+  // ---------------------------------------------------------------------------
+  const FQ = "pub domain Qty = Int in 0..=100\npub domain Usd = Decimal53(2) in 0.00d..=100.00d\n";
+  const FE = "pub error E =\n  | Bad\n  | Over { q: Int }\nfn chk(n: Int) -> Int fails E = {\n  if n < 0 { fail Bad }\n  n\n}\n";
+  const FA = "  let a = Qty.from_int(n)\n";
+  const opusFreeze: Array<[string, string, TautValue[], boolean?]> = [
+    ["freeze/n-tuple", `import Core.Array\n${FQ}pub export fn main(n: Int) -> (Qty, Int) = {\n${FA}  (a + a, 1)\n}`, [vInt(60)]],
+    ["freeze/n-arr", `import Core.Array\n${FQ}pub export fn main(n: Int) -> Array(Qty) = {\n${FA}  [a, a + a]\n}`, [vInt(60)]],
+    ["freeze/n-rec", `${FQ}pub export fn main(n: Int) -> { q: Qty, z: Int } = {\n${FA}  { q: a + a, z: 1 }\n}`, [vInt(60)]],
+    ["freeze/n-arr-arg", `import Core.Array\n${FQ}fn f(qs: Array(Qty)) -> Int = { (if Array.get(qs, 0) > Qty.max { 1 } else { 0 }) }\npub export fn main(n: Int) -> Int = {\n${FA}  f(qs: [a + a])\n}`, [vInt(60)]],
+    ["freeze/n-tup-arg", `${FQ}fn f(t: (Qty, Int)) -> Int = { (if t.0 > Qty.max { 1 } else { 0 }) }\npub export fn main(n: Int) -> Int = {\n${FA}  f(t: (a + a, 1))\n}`, [vInt(60)]],
+    ["freeze/n-struct-arr", `import Core.Array\n${FQ}pub struct S { qs: Array(Qty) }\npub export fn main(n: Int) -> S = {\n${FA}  S { qs: [a + a] }\n}`, [vInt(60)]],
+    ["freeze/n-var-arr", `import Core.Array\n${FQ}pub type V = | X(Array(Qty)) | Y\npub export fn main(n: Int) -> V = {\n${FA}  X([a + a])\n}`, [vInt(60)]],
+    ["freeze/n-opt", `${FQ}pub type Opt(a) = | Some(a) | None\npub export fn main(n: Int) -> Opt(Qty) = {\n${FA}  Some(a + a)\n}`, [vInt(60)]],
+    ["freeze/n-box", `${FQ}pub struct Box(a) { v: a }\npub export fn main(n: Int) -> Box(Qty) = {\n${FA}  Box { v: a + a }\n}`, [vInt(60)]],
+    ["freeze/n-map", `import Core.Array\n${FQ}pub export fn main(n: Int) -> Array(Qty) = {\n${FA}  Array.map([a, a], fn(x) => x + x)\n}`, [vInt(60)]],
+    ["freeze/n-usd-arr", `import Core.Decimal\n${FQ}pub export fn main(n: Int) -> Array(Usd) = {\n  let a = Usd.from_decimal(Decimal.mul_int(1.00d, n))\n  [a + a]\n}`, [vInt(60)]],
+    ["freeze/let-tup", `${FQ}pub export fn main(n: Int) -> Int = {\n${FA}  let t: (Qty, Int) = (a + a, 1)\n  t.1\n}`, [vInt(60)]],
+    ["freeze/let-arr", `import Core.Array\n${FQ}pub export fn main(n: Int) -> Int = {\n${FA}  let t: Array(Qty) = [a + a]\n  Array.len(t)\n}`, [vInt(60)]],
+    ["freeze/lam-param", `${FQ}pub export fn main(n: Int) -> Int = {\n${FA}  let f = fn(q: Qty) -> Int => (if q > Qty.max { 1 } else { 0 })\n  f(a + a)\n}`, [vInt(60)]],
+    ["freeze/lam-ret", `${FQ}pub export fn main(n: Int) -> Int = {\n${FA}  let f = fn(q: Qty) -> Qty => q + q\n  (if f(a) > Qty.max { 1 } else { 0 })\n}`, [vInt(60)]],
+    ["freeze/fold-nested-domain", `import Core.Array\n${FQ}pub export fn main(n: Int) -> Int = {\n${FA}  let acc: (Qty, Int) = Array.fold([1, 2], init: (a, 0), step: fn(p, x) => (p.0 + p.0, p.1 + x))\n  acc.1\n}`, [vInt(60)]],
+    ["freeze/fold-nested-domain-inline", `import Core.Array\n${FQ}pub export fn main(n: Int) -> Int = {\n${FA}  (Array.fold([1, 2], init: (a, 0), step: fn(p, x) => (p.0 + p.0, p.1 + x))).1\n}`, [vInt(60)]],
+    ["freeze/o-match", `${FE}pub export fn main(n: Int) -> (Int, Int) fails E = { (1 / (n + 1), match n { 0 => 1, k => chk(n: k)?, }) }`, [vInt(-1)]],
+    ["freeze/o-match-arr", `import Core.Array\n${FE}pub export fn main(n: Int) -> Array(Int) fails E = { [1 / (n + 1), match n { 0 => 1, k => chk(n: k)?, }] }`, [vInt(-1)]],
+    ["freeze/o-match-add", `${FE}pub export fn main(n: Int) -> Int fails E = { 1 / (n + 1) + (match n { 0 => 1, k => chk(n: k)?, }) }`, [vInt(-1)]],
+    ["freeze/o-match-struct", `${FE}pub struct S { a: Int, b: Int }\npub export fn main(n: Int) -> S fails E = { S { a: 1 / (n + 1), b: match n { 0 => 1, k => chk(n: k)?, } } }`, [vInt(-1)]],
+    ["freeze/o-if", `${FE}pub export fn main(n: Int) -> (Int, Int) fails E = { (1 / (n + 1), if n < 5 { chk(n: n)? } else { 1 }) }`, [vInt(-1)]],
+    ["freeze/o-block", `${FE}pub export fn main(n: Int) -> (Int, Int) fails E = { (1 / (n + 1), { let k = chk(n: n)?\n  k }) }`, [vInt(-1)]],
+    ["freeze/p-tup", `${FE}pub export fn main(n: Int) -> (Int, (Int, Int)) fails E = { (1 / (n + 1), (chk(n: n)?, 1)) }`, [vInt(-1)]],
+    ["freeze/p-short-match", `${FE}pub export fn main(n: Int) -> Bool fails E = { n > 0 && (match n { 0 => true, k => chk(n: k)? > 0, }) }`, [vInt(-1)]],
+    ["freeze/p-short-tup", `${FE}pub export fn main(n: Int) -> Bool fails E = { n > 0 && (chk(n: n)?, 1) == (1, 1) }`, [vInt(-1)]],
+    ["freeze/c-slice", `import Core.Array\npub export fn main(x: Int) -> Bool requires Array.len(Array.slice([1, x, 3], start: 0, end: 1)) == 1 = { true }`, [vInt(2)], true],
+    ["freeze/c-slice-oob", `import Core.Array\npub export fn main(n: Int) -> Int requires Array.len(Array.slice([1, 2], start: 0, end: n)) > 0 = { n }`, [vInt(7)], true],
+    ["freeze/c-get-oob", `import Core.Array\npub export fn main(n: Int) -> Int requires Array.get([1, 2], n) > 0 = { n }`, [vInt(7)], true],
+    ["freeze/s-over", `import Core.Array\npub export fn main(n: Int) -> Int = { Array.len(Array.slice([1, 2], start: 0, end: n)) }`, [vInt(7)]],
+    ["freeze/s-neg", `import Core.Array\npub export fn main(n: Int) -> Int = { Array.len(Array.slice([1, 2], start: n, end: 2)) }`, [vInt(-1)]],
+  ];
+  for (const [id, body, args, specs] of opusFreeze) {
+    const pascal = id
+      .split(/[^A-Za-z0-9]+/)
+      .filter((s) => s.length > 0)
+      .map((s) => s[0]!.toUpperCase() + s.slice(1))
+      .join("");
+    const src = `module F.${pascal}\nlevel L1\nrealm shared\n\n${body}\n`;
+    add(id, (b) => run3WayCase(b, id, src, "main", args, { isExport: true, specs: specs ?? true }));
+  }
 
   return cases;
 }

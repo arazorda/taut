@@ -115,3 +115,29 @@ Track every suspected compiler bug, stdlib gap/defect, ergonomics issue, or work
   error: 1 definition(s) refused
   ```
 - **Workaround Applied:** Materialized the primitive copy first via `v.to_owned().to_u64()`.
+
+### BI-005: `blood profile --static` undercounts aarch64 multi-page stack probes
+- **Kind:** `bug` / `ergonomics`
+- **Status:** `open`
+- **Blood Version:** `blood 0.0.22 (#609f4152, store vintage #97d9c993)`
+- **OS:** macOS (Darwin 27.0.1 arm64)
+- **Location in `taut`:** `compiler/pkg/taut_js/src/emit_expr.blood` (`emit_expr_js`), `compiler/pkg/taut_interp/src/eval.blood` (`Interp.eval_expr`)
+- **Minimal Standalone Reproducer:**
+  - Run `blood profile --static` on functions whose aarch64 prologue emits multi-page stack probes (e.g., `emit_expr_js` or `Interp.eval_expr`), and compare the reported frame bytes against the actual emitted assembly prologue / runtime stack overflow point.
+- **Command & Observed Output:**
+  - `blood profile --static` reported `4192 B` for `emit_expr_js` vs actual `7328 B` emitted prologue, and `0 B` for `Interp.eval_expr` vs actual `8528 B` frame (which caused `SIGSEGV` at `sum_nt(500)`).
+- **Workaround Applied:** Outlined cold `match` arms into `@inline(never)` helpers (mitigating `anomalyco/blood#4200`) and added an explicit `MAX_EVAL_DEPTH` recursion-depth guard in `Interp.eval_expr` trapping cleanly before hitting the OS stack guard.
+
+### BI-006: `blood profile --release <target> --fn ... --asm -- --version` rejects flags after `--`
+- **Kind:** `bug` / `ergonomics`
+- **Status:** `open`
+- **Blood Version:** `blood 0.0.22 (#609f4152, store vintage #97d9c993)`
+- **OS:** macOS (Darwin 27.0.1 arm64)
+- **Location in `taut`:** CLI invocation of `blood profile`
+- **Minimal Standalone Reproducer:**
+  ```text
+  $ blood profile --release taut_driver.main --fn <fn> --asm -- --version
+  ```
+- **Command & Observed Output:**
+  - Despite `blood profile`'s usage documenting `[-- ARGS...]`, flags placed after `--` are rejected by the CLI option parser.
+- **Workaround Applied:** Verified release binary behavior directly against the compiled executable outside `blood profile`, and avoided passing `--`-prefixed flags after `--` when invoking `blood profile`.

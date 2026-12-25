@@ -173,6 +173,8 @@ interface EvalCase {
   checkContracts?: boolean;
   expectStatus?: EvalResult["status"];
   expectTrapKind?: string;
+  /** When true, accepts a clean native trap (exit 0 JSON) OR matching ok value (never SIGSEGV). */
+  allowCleanStackTrap?: boolean;
 }
 
 function loadCoreSrc(name: string): string {
@@ -766,6 +768,24 @@ pub fn run(x: Int) -> Int = {
       args: [vInt(21)],
       expectStatus: "ok",
     },
+
+    // --- 10. Non-tail recursion depth guard (zero SIGSEGV; P0-7) ---
+    {
+      id: "tco/non-tail-sum-500-no-sigsegv",
+      group: "tco",
+      src: `module Tco.NonTail
+level L3
+realm shared
+
+pub fn sum_nt(n: Int) -> Int = {
+  if n == 0 { 0 } else { n + sum_nt(n: n - 1) }
+}
+`,
+      fn: "Tco.NonTail.sum_nt",
+      args: [vInt(500)],
+      expectStatus: "ok",
+      allowCleanStackTrap: true,
+    },
   ];
 }
 
@@ -900,6 +920,7 @@ function main(): void {
     let failures = 0;
     for (const tc of cases) {
       try {
+        if (tc.allowCleanStackTrap) continue;
         const o = evalOracle(tc);
         if (tc.expectStatus && o.status !== tc.expectStatus) {
           console.error(`SELF-CHECK FAIL [${tc.id}]: expected ${tc.expectStatus}, oracle got ${JSON.stringify(o)}`);
@@ -927,6 +948,19 @@ function main(): void {
   const started = performance.now();
   let mismatches = 0;
   for (const tc of cases) {
+    if (tc.allowCleanStackTrap) {
+      const r = evalTautc(binPath, tc);
+      if (!r.ok) {
+        console.error(`RUN FAIL [${tc.id}]: ${r.err}`);
+        mismatches++;
+        continue;
+      }
+      if (r.res.status === "trap" && /StackOverflow|RecursionLimit/.test(r.res.kind)) continue;
+      if (r.res.status === "ok" && JSON.stringify(r.res.value) === JSON.stringify({ k: "Int", v: "125250" })) continue;
+      console.error(`MISMATCH [${tc.id}]: expected clean StackOverflow/RecursionLimit trap or ok=125250, got ${JSON.stringify(r.res)}`);
+      mismatches++;
+      continue;
+    }
     const oracle = evalOracle(tc);
     const r = evalTautc(binPath, tc);
     if (!r.ok) {

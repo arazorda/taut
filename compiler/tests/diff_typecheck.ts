@@ -1639,6 +1639,7 @@ realm server
 
 foreign npm "stripe" as Stripe
 foreign fn Stripe.charge(amount: Int) -> Int
+  idempotent true
   uses { Http }
 
 pub fn run_charge() -> Int

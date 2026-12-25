@@ -211,25 +211,75 @@ fn emit_runtime_imports_from(mut out: std.bytes.Bytes, rt_rel: view str, reexpor
     }
 }
 
+fn count_newlines_u32(data: [u8]) -> u32 {
+    let cnt: u32 = 0u32
+    let i: u64 = 0u64
+    let n: u64 = data.len()
+    while i < n {
+        if data[i] == 10u8 { cnt = cnt + 1u32 }
+        i = i + 1u64
+    }
+    cnt
+}
+
+fn ty_needs_raw_domain_check(
+    env: taut_typecheck.TypeEnv,
+    ty: taut_typecheck.TypeId,
+    depth: u32,
+) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE || depth > 16u32 { return false }
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Domain { .. } => true,
+        taut_typecheck.TypeKind.Secret { inner } => ty_needs_raw_domain_check(env, inner, depth + 1u32),
+        taut_typecheck.TypeKind.Array { elem } => ty_needs_raw_domain_check(env, elem, depth + 1u32),
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if ty_needs_raw_domain_check(env, env.pool.id_at(elems, i), depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_typecheck.TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                if ty_needs_raw_domain_check(env, env.pool.field_at(fields, i).ty, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        // Non-generic structs already validate all field domains in `_mk$<Struct>` & facade ingress!
+        // Generic structs (e.g. `Box(Qty)`) must still be checked when any type argument needs narrowing.
+        taut_typecheck.TypeKind.Struct { args, .. } => {
+            if args.len == 0u32 { return false }
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_needs_raw_domain_check(env, env.pool.id_at(args, i), depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_typecheck.TypeKind.Adt { args, .. } => {
+            if args.len == 0u32 { return false }
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_needs_raw_domain_check(env, env.pool.id_at(args, i), depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
 fn emit_domain_check_for_ty(
     mut ctx: JsEmitCtx,
     env: taut_typecheck.TypeEnv,
     val_js: view str,
     ty: taut_typecheck.TypeId,
 ) {
-    if ty.raw == taut_typecheck.NO_TYPE { return }
-    match env.pool.kind(ty) {
-        taut_typecheck.TypeKind.Domain { def, .. } => {
-            match env.domain_by_def.get_view(def.raw) {
-                Option.Some(didx_v) => {
-                    let dinfo: view taut_typecheck.DomainInfo = env.domains[didx_v.to_owned().to_u64()]
-                    emit_inline_domain_check(mut ctx, dinfo, val_js)
-                },
-                Option.None => {},
-            }
-        },
-        _ => {},
-    }
+    if !ty_needs_raw_domain_check(env, ty, 0u32) { return }
+    emit_narrow_val_for_ty(mut ctx, val_js, ty)
 }
 
 fn emit_param_nominal_checks(
@@ -763,6 +813,7 @@ fn emit_module_js(
     // 6. Functions — raw internal fast entry (`_fn$<Mod>$<Name>$raw`) in `_internal/<Mod>.mjs`,
     //    `spec fn`s emitted in contract mode, and public facades into `<Mod>.mjs`!
     let pub_ctx: JsEmitCtx = JsEmitCtx.new(mname, env, ast, mod_idx.to_u32(), runtime_check_specs)
+    let pub_fn_spans: Vec<(u32, u32, u32, str)> = Vec.new()
     pub_ctx.expr_types = mod_expr_types.clone()
     let fi: u64 = 0u64
     while fi < m.fn_ids.len() {
@@ -861,27 +912,39 @@ fn emit_module_js(
                             pi = pi + 1u64
                         }
                         ctx.indent = 1u32
-                        let ret_is_dom: bool = match env.pool.kind(finfo.ret_type) {
-                            taut_typecheck.TypeKind.Domain { .. } => true,
-                            _ => false,
-                        }
+                        let ret_is_dom: bool = ty_needs_raw_domain_check(env, finfo.ret_type, 0u32)
                         let need_ens_wrap: bool = ctx.runtime_check_specs && fd.ens_clauses.len > 0u32
                         let need_ret_wrap: bool = ret_is_dom || need_ens_wrap
                         if is_tail_rec {
+                            if need_ens_wrap {
+                                ctx.emit_indent()
+                                ctx.emit_str("const _ensStack = [];\n")
+                            }
                             if need_ret_wrap {
+                                pi = 0u64
+                                while pi < finfo.param_names.len() {
+                                    ctx.emit_indent()
+                                    ctx.emit_str("let _lp")
+                                    ctx.out.push_u64(pi)
+                                    ctx.emit_str(" = ")
+                                    ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
+                                    ctx.emit_str(";\n")
+                                    pi = pi + 1u64
+                                }
                                 ctx.emit_indent()
                                 ctx.emit_str("const _res = (() => {\n")
                                 ctx.indent = 2u32
-                            }
-                            pi = 0u64
-                            while pi < finfo.param_names.len() {
-                                ctx.emit_indent()
-                                ctx.emit_str("let _lp")
-                                ctx.out.push_u64(pi)
-                                ctx.emit_str(" = ")
-                                ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
-                                ctx.emit_str(";\n")
-                                pi = pi + 1u64
+                            } else {
+                                pi = 0u64
+                                while pi < finfo.param_names.len() {
+                                    ctx.emit_indent()
+                                    ctx.emit_str("let _lp")
+                                    ctx.out.push_u64(pi)
+                                    ctx.emit_str(" = ")
+                                    ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
+                                    ctx.emit_str(";\n")
+                                    pi = pi + 1u64
+                                }
                             }
                             ctx.emit_indent()
                             ctx.emit_str("while (true) {\n")
@@ -890,6 +953,18 @@ fn emit_module_js(
                             while pi < finfo.param_names.len() {
                                 emit_domain_check_for_ty(mut ctx, env, "_lp${pi}", finfo.param_types[pi])
                                 pi = pi + 1u64
+                            }
+                            if need_ens_wrap {
+                                ctx.emit_indent()
+                                ctx.emit_str("_ensStack.push([")
+                                pi = 0u64
+                                while pi < finfo.param_names.len() {
+                                    if pi > 0u64 { ctx.emit_str(", ") }
+                                    ctx.emit_str("_lp")
+                                    ctx.out.push_u64(pi)
+                                    pi = pi + 1u64
+                                }
+                                ctx.emit_str("]);\n")
                             }
                             if captures_lam {
                                 pi = 0u64
@@ -927,7 +1002,33 @@ fn emit_module_js(
                                     }
                                 }
                                 if need_ens_wrap {
+                                    ctx.emit_indent()
+                                    ctx.emit_str("while (_ensStack.length > 0) {\n")
+                                    ctx.indent = 2u32
+                                    ctx.emit_indent()
+                                    ctx.emit_str("const _ef = _ensStack.pop();\n")
+                                    pi = 0u64
+                                    while pi < finfo.param_names.len() {
+                                        ctx.emit_indent()
+                                        ctx.emit_str("const _lp")
+                                        ctx.out.push_u64(pi)
+                                        ctx.emit_str(" = _ef[")
+                                        ctx.out.push_u64(pi)
+                                        ctx.emit_str("];\n")
+                                        if captures_lam {
+                                            ctx.emit_indent()
+                                            ctx.emit_str("const ")
+                                            ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
+                                            ctx.emit_str(" = _lp")
+                                            ctx.out.push_u64(pi)
+                                            ctx.emit_str(";\n")
+                                        }
+                                        pi = pi + 1u64
+                                    }
                                     emit_ensure_checks(mut ctx, fd, finfo.name, "_res")
+                                    ctx.indent = 1u32
+                                    ctx.emit_indent()
+                                    ctx.emit_str("}\n")
                                 }
                                 ctx.emit_indent()
                                 ctx.emit_str("return _res;\n")
@@ -983,6 +1084,10 @@ fn emit_module_js(
                         // - `pub fn` / private `fn` -> fast internal Taut-ABI wrapper strictly inside `_internal/<Mod>.mjs`
                         //   (Opus #9: NEVER re-export unvalidated non-`export` `pub fn`s or `_fn$...$raw` from public `<Mod>.mjs`!).
                         if finfo.is_export {
+                            let pl: u32 = count_newlines_u32(pub_ctx.out.view_of())
+                            if fd.span.line > 0u32 {
+                                pub_fn_spans.push((pl, fd.span.line, fd.span.col, finfo.name.clone()))
+                            }
                             emit_public_facade(mut pub_ctx, finfo, fd, caps.view_of(), mprefix)
                         } else {
                             if finfo.is_pub {
@@ -1027,7 +1132,17 @@ fn emit_module_js(
                                 pi = pi + 1u64
                             }
                             ctx.emit_str(");\n")
-                            emit_domain_check_for_ty(mut ctx, env, "_res", finfo.ret_type)
+                            if ctx.cur_fn_has_fails && ty_needs_raw_domain_check(env, finfo.ret_type, 0u32) {
+                                ctx.emit_indent()
+                                ctx.emit_str("if (!(_res instanceof _Fail)) {\n")
+                                ctx.indent = 2u32
+                                emit_domain_check_for_ty(mut ctx, env, "_res", finfo.ret_type)
+                                ctx.indent = 1u32
+                                ctx.emit_indent()
+                                ctx.emit_str("}\n")
+                            } else {
+                                emit_domain_check_for_ty(mut ctx, env, "_res", finfo.ret_type)
+                            }
                             emit_ensure_checks(mut ctx, fd, finfo.name, "_res")
                             ctx.emit_indent()
                             ctx.emit_str("return _res;\n")
@@ -1131,6 +1246,7 @@ fn emit_module_js(
         fac_out.push_str("};\n")
     }
     fac_out.push_str("\n")
+    let hdr_lines: u32 = count_newlines_u32(fac_out.view_of())
     fac_out.push_bytes(pub_ctx.out.view_of())
     fac_out.push_str("\n//# sourceMappingURL=")
     fac_out.push_str(map_file_name)
@@ -1138,7 +1254,7 @@ fn emit_module_js(
 
     let dts_bytes: std.bytes.Bytes = emit_module_dts(env, mod_idx, ast)
     // Separate sourcemaps: `_internal/<Mod>.mjs.map` maps internal AST spans;
-    // `<Mod>.mjs.map` maps public facade cleanly with zero bogus internal spans!
+    // `<Mod>.mjs.map` maps real public facade export declaration spans!
     let internal_map_bytes: std.bytes.Bytes = if ctx.smap.segs.len() > 0u64 {
         ctx.smap.gen_file = file_name.clone()
         ctx.smap.to_json()
@@ -1146,6 +1262,14 @@ fn emit_module_js(
         emit_module_sourcemap(mname, file_name, source_path, source_content, internal_bytes.view_of())
     }
     let pub_sm = SourceMapBuilder.new(file_name, source_path, source_content)
+    let pfsi: u64 = 0u64
+    while pfsi < pub_fn_spans.len() {
+        let (gl, sl, sc, fnm) = pub_fn_spans[pfsi]
+        let s0: u32 = if sl > 0u32 { sl - 1u32 } else { 0u32 }
+        let c0: u32 = if sc > 0u32 { sc - 1u32 } else { 0u32 }
+        pub_sm.add_mapping(hdr_lines + gl, 0u32, s0, c0, fnm)
+        pfsi = pfsi + 1u64
+    }
     let map_bytes: std.bytes.Bytes = pub_sm.to_json()
     EmittedJsFile {
         module_name: mname,
@@ -1165,10 +1289,12 @@ fn emit_module_js(
     }
 }
 
-pub fn build_js_files(
+pub fn build_js_files_only(
     rel_paths: Vec<str>,
     contents: Vec<str>,
     runtime_check_specs: bool,
+    only_emit: std.Set<str>,
+    filter_emit: bool,
 ) -> JsBuildResult {
     // 1. Single-pass parse + decls + full typecheck reusing checked ASTs!
     let src_by_path: std.Map<str, str> = std.Map.new()
@@ -1193,9 +1319,13 @@ pub fn build_js_files(
         di_idx = di_idx + 1u64
     }
     let runtime_js: std.bytes.Bytes = emit_runtime_js(runtime_check_specs)
-    let files: Vec<EmittedJsFile> = Vec.with_capacity(env.modules.len())
+    let files: Vec<EmittedJsFile> = Vec.with_capacity(if filter_emit { only_emit.len() } else { env.modules.len() })
     let mi: u64 = 0u64
     while mi < env.modules.len() {
+        if filter_emit && !only_emit.contains(env.modules[mi].name) {
+            mi = mi + 1u64
+            continue
+        }
         let mpath: view str = env.modules[mi].path
         let ast_idx: u64 = match path_to_ast.get_view(mpath.to_owned()) {
             Option.Some(v) => v.to_owned(),
@@ -1228,6 +1358,14 @@ pub fn build_js_files(
         files,
         diagnostics: Vec.new(),
     }
+}
+
+pub fn build_js_files(
+    rel_paths: Vec<str>,
+    contents: Vec<str>,
+    runtime_check_specs: bool,
+) -> JsBuildResult {
+    build_js_files_only(rel_paths, contents, runtime_check_specs, std.Set.new(), false)
 }
 
 pub fn build_js_project(

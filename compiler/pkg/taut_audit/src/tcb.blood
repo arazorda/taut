@@ -242,6 +242,86 @@ pub fn type_compact_str(ast: taut_syntax.Ast, ty_id: u32) -> str {
     try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
 }
 
+fn push_pat_compact(mut out: std.bytes.Bytes, ast: taut_syntax.Ast, pat_id: u32, depth: u32) {
+    if pat_id == taut_syntax.NO_ID || pat_id.to_u64() >= ast.pats.len() || depth > 48u32 {
+        out.push_str("_")
+        return
+    }
+    let p = ast.pats[pat_id.to_u64()]
+    match p.kind {
+        taut_syntax.PatKind.Wildcard => out.push_str("_")
+        taut_syntax.PatKind.BoolLit { val } => out.push_str(if val { "true" } else { "false" })
+        taut_syntax.PatKind.IntLit { raw, neg } => {
+            if neg { out.push_byte(45u8) }
+            out.push_str(raw)
+        }
+        taut_syntax.PatKind.DecLit { raw, neg } => {
+            if neg { out.push_byte(45u8) }
+            out.push_str(raw)
+        }
+        taut_syntax.PatKind.StrLit { val } => push_json_str(mut out, val)
+        taut_syntax.PatKind.Var { name } => out.push_str(ast.idents[name.to_u64()].name)
+        taut_syntax.PatKind.Tuple { elems } => {
+            out.push_byte(40u8)
+            let i: u32 = 0u32
+            while i < elems.len {
+                if i > 0u32 { out.push_str(",") }
+                push_pat_compact(mut out, ast, ast.id_pool[(elems.start + i).to_u64()], depth + 1u32)
+                i = i + 1u32
+            }
+            out.push_byte(41u8)
+        }
+        taut_syntax.PatKind.Record { fields, has_rest } => {
+            out.push_byte(123u8)
+            let i: u32 = 0u32
+            while i < fields.len {
+                if i > 0u32 { out.push_str(",") }
+                let fp = ast.field_pats[(fields.start + i).to_u64()]
+                out.push_str(ast.idents[fp.name.to_u64()].name)
+                out.push_byte(58u8)
+                push_pat_compact(mut out, ast, fp.pat, depth + 1u32)
+                i = i + 1u32
+            }
+            if has_rest { out.push_str(",..") }
+            out.push_byte(125u8)
+        }
+        taut_syntax.PatKind.Ctor { path, is_tuple, is_record, args, fields, has_rest } => {
+            out.push_str(ast.path_str(path))
+            if is_tuple {
+                out.push_byte(40u8)
+                let i: u32 = 0u32
+                while i < args.len {
+                    if i > 0u32 { out.push_str(",") }
+                    push_pat_compact(mut out, ast, ast.id_pool[(args.start + i).to_u64()], depth + 1u32)
+                    i = i + 1u32
+                }
+                out.push_byte(41u8)
+            } else if is_record {
+                out.push_byte(123u8)
+                let i: u32 = 0u32
+                while i < fields.len {
+                    if i > 0u32 { out.push_str(",") }
+                    let fp = ast.field_pats[(fields.start + i).to_u64()]
+                    out.push_str(ast.idents[fp.name.to_u64()].name)
+                    out.push_byte(58u8)
+                    push_pat_compact(mut out, ast, fp.pat, depth + 1u32)
+                    i = i + 1u32
+                }
+                if has_rest { out.push_str(",..") }
+                out.push_byte(125u8)
+            }
+        }
+        taut_syntax.PatKind.Or { alts } => {
+            let i: u32 = 0u32
+            while i < alts.len {
+                if i > 0u32 { out.push_str("|") }
+                push_pat_compact(mut out, ast, ast.id_pool[(alts.start + i).to_u64()], depth + 1u32)
+                i = i + 1u32
+            }
+        }
+    }
+}
+
 pub fn push_expr_compact(mut out: std.bytes.Bytes, ast: taut_syntax.Ast, expr_id: u32, depth: u32) {
     if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 48u32 {
         out.push_str("_")
@@ -394,8 +474,10 @@ pub fn push_expr_compact(mut out: std.bytes.Bytes, ast: taut_syntax.Ast, expr_id
                 if i > 0u32 { out.push_str(";") }
                 let st = ast.stmts[(stmts.start + i).to_u64()]
                 match st.kind {
-                    taut_syntax.StmtKind.Let { value, .. } => {
-                        out.push_str("let=")
+                    taut_syntax.StmtKind.Let { pat, value, .. } => {
+                        out.push_str("let ")
+                        push_pat_compact(mut out, ast, pat, depth + 1u32)
+                        out.push_str("=")
                         push_expr_compact(mut out, ast, value, depth + 1u32)
                     }
                     taut_syntax.StmtKind.Expr { expr } => {
@@ -424,12 +506,26 @@ pub fn push_expr_compact(mut out: std.bytes.Bytes, ast: taut_syntax.Ast, expr_id
             out.push_str("match ")
             push_expr_compact(mut out, ast, scrutinee, depth + 1u32)
             out.push_str("{")
-            out.push_u64(arms.len.to_u64())
+            let ai: u32 = 0u32
+            while ai < arms.len {
+                if ai > 0u32 { out.push_str(";") }
+                let arm = ast.match_arms[(arms.start + ai).to_u64()]
+                push_pat_compact(mut out, ast, arm.pat, depth + 1u32)
+                out.push_str("=>")
+                push_expr_compact(mut out, ast, arm.body, depth + 1u32)
+                ai = ai + 1u32
+            }
             out.push_str("}")
         }
-        taut_syntax.ExprKind.For { iter, body, .. } => {
+        taut_syntax.ExprKind.For { pat, iter, key, body } => {
             out.push_str("for ")
+            push_pat_compact(mut out, ast, pat, depth + 1u32)
+            out.push_str(" in ")
             push_expr_compact(mut out, ast, iter, depth + 1u32)
+            if key != taut_syntax.NO_ID {
+                out.push_str(" key ")
+                push_expr_compact(mut out, ast, key, depth + 1u32)
+            }
             out.push_str(" ")
             push_expr_compact(mut out, ast, body, depth + 1u32)
         }
@@ -437,13 +533,36 @@ pub fn push_expr_compact(mut out: std.bytes.Bytes, ast: taut_syntax.Ast, expr_id
             out.push_str("try ")
             push_expr_compact(mut out, ast, body, depth + 1u32)
             out.push_str(" catch{")
-            out.push_u64(arms.len.to_u64())
+            let ai: u32 = 0u32
+            while ai < arms.len {
+                if ai > 0u32 { out.push_str(";") }
+                let arm = ast.match_arms[(arms.start + ai).to_u64()]
+                push_pat_compact(mut out, ast, arm.pat, depth + 1u32)
+                out.push_str("=>")
+                push_expr_compact(mut out, ast, arm.body, depth + 1u32)
+                ai = ai + 1u32
+            }
             out.push_str("}")
         }
-        taut_syntax.ExprKind.Lambda { params, body, .. } => {
+        taut_syntax.ExprKind.Lambda { params, ret, body } => {
             out.push_str("fn(")
-            out.push_u64(params.len.to_u64())
-            out.push_str(")=>")
+            let pi: u32 = 0u32
+            while pi < params.len {
+                if pi > 0u32 { out.push_str(",") }
+                let lp = ast.lambda_params[(params.start + pi).to_u64()]
+                out.push_str(ast.idents[lp.name.to_u64()].name)
+                if lp.ty != taut_syntax.NO_ID {
+                    out.push_byte(58u8)
+                    push_type_compact(mut out, ast, lp.ty, depth + 1u32)
+                }
+                pi = pi + 1u32
+            }
+            out.push_str(")")
+            if ret != taut_syntax.NO_ID {
+                out.push_str("->")
+                push_type_compact(mut out, ast, ret, depth + 1u32)
+            }
+            out.push_str("=>")
             push_expr_compact(mut out, ast, body, depth + 1u32)
         }
     }
@@ -591,7 +710,7 @@ pub fn compute_exports_sha256(ast: taut_syntax.Ast) -> str {
     out.push_str(" level=")
     out.push_str(ast.header.level.as_str())
     out.push_str(" realm=")
-    out.push_str(ast.header.realm.as_str())
+    out.push_str(taut_core.effective_realm_of(ast.header).as_str())
     let di: u64 = 0u64
     while di < ast.decls.len() {
         match ast.decls[di] {
@@ -624,7 +743,7 @@ pub fn compute_exports_sha256(ast: taut_syntax.Ast) -> str {
                         let ti: u32 = 0u32
                         while ti < op.type_params.len {
                             if ti > 0u32 { out.push_str(",") }
-                            out.push_str(ast.idents[ast.id_pool[(op.type_params.start + ti).to_u64()].to_u64()].name)
+                            out.push_str(ast.idents[(op.type_params.start + ti).to_u64()].name)
                             ti = ti + 1u32
                         }
                         out.push_byte(41u8)
@@ -1105,8 +1224,45 @@ pub fn collect_module_tcb(ast: taut_syntax.Ast, file_path: view str) -> ModuleTc
                         line: fd.span.line,
                     })
                 }
+                let ri: u32 = 0u32
+                while ri < fd.req_clauses.len {
+                    scan_secret_expose(ast, fname, ast.id_pool[(fd.req_clauses.start + ri).to_u64()], 0u32, mut secret_expose_sites)
+                    ri = ri + 1u32
+                }
+                let ei: u32 = 0u32
+                while ei < fd.ens_clauses.len {
+                    scan_secret_expose(ast, fname, ast.id_pool[(fd.ens_clauses.start + ei).to_u64()], 0u32, mut secret_expose_sites)
+                    ei = ei + 1u32
+                }
+                if fd.decreases != taut_syntax.NO_ID {
+                    scan_secret_expose(ast, fname, fd.decreases, 0u32, mut secret_expose_sites)
+                }
                 if fd.body != taut_syntax.NO_ID {
                     scan_secret_expose(ast, fname, fd.body, 0u32, mut secret_expose_sites)
+                }
+            }
+            taut_syntax.TopDecl.Domain(dd) => {
+                let dname = ast.idents[dd.name.to_u64()].name
+                let ii: u32 = 0u32
+                while ii < dd.invariants.len {
+                    scan_secret_expose(ast, dname, ast.id_pool[(dd.invariants.start + ii).to_u64()], 0u32, mut secret_expose_sites)
+                    ii = ii + 1u32
+                }
+            }
+            taut_syntax.TopDecl.Opaque(op) => {
+                let oname = ast.idents[op.name.to_u64()].name
+                let ii: u32 = 0u32
+                while ii < op.invariants.len {
+                    scan_secret_expose(ast, oname, ast.id_pool[(op.invariants.start + ii).to_u64()], 0u32, mut secret_expose_sites)
+                    ii = ii + 1u32
+                }
+            }
+            taut_syntax.TopDecl.Struct(sd) => {
+                let sname = ast.idents[sd.name.to_u64()].name
+                let ii: u32 = 0u32
+                while ii < sd.invariants.len {
+                    scan_secret_expose(ast, sname, ast.id_pool[(sd.invariants.start + ii).to_u64()], 0u32, mut secret_expose_sites)
+                    ii = ii + 1u32
                 }
             }
             taut_syntax.TopDecl.View(vd) => {
@@ -1136,7 +1292,7 @@ pub fn collect_module_tcb(ast: taut_syntax.Ast, file_path: view str) -> ModuleTc
         module_name,
         file_path: file_path.to_owned(),
         level: ast.header.level.as_str(),
-        realm: ast.header.realm.as_str(),
+        realm: taut_core.effective_realm_of(ast.header).as_str(),
         contracts_sha256,
         exports_sha256,
         exported_fns,
