@@ -1,0 +1,604 @@
+namespace taut_audit
+
+// Commit 55: Single-truth `tautc run` & Pure DAG-cached `tautc test`.
+//
+// - `tautc run`: refuses to execute any module failing parse/typecheck; runs
+//   through `taut_interp.eval_files_json`.
+// - `tautc test`: refuses to execute any module failing parse/typecheck;
+//   discovers all zero-argument `test_*` functions. Strictly pure tests
+//   (`uses {}` and no transitive `foreign`/impure callee) are cached in
+//   `<cache_dir>/test_results.cache` keyed by DAG BLAKE3 hash (module `fp_ast`,
+//   `fp_exports`, `fp_deps_exports`, `COMPILER_CACHE_VERSION`, `qualified_name`).
+//   Impure tests are NEVER cached and always re-execute!
+
+pub struct TestCaseResult {
+    pub module_name: str,
+    pub fn_name: str,
+    pub qualified: str,
+    pub pure: bool,
+    pub cached: bool,
+    pub ok: bool,
+    pub status: str,
+    pub message: str,
+}
+
+pub struct TestSuiteResult {
+    pub ok: bool,
+    pub total: u32,
+    pub passed: u32,
+    pub failed: u32,
+    pub cache_hits: u32,
+    pub cache_misses: u32,
+    pub results: Vec<TestCaseResult>,
+    pub diagnostics: Vec<taut_typecheck.DeclDiag>,
+}
+
+fn load_project_files(root: view str) -> (Vec<str>, Vec<str>, Vec<taut_typecheck.DeclDiag>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let collected: Vec<str> = taut_core.collect_tt_files(root)?
+    taut_core.sort_strs(mut collected)
+    let paths: Vec<str> = Vec.with_capacity(collected.len())
+    let contents: Vec<str> = Vec.with_capacity(collected.len())
+    let diags: Vec<taut_typecheck.DeclDiag> = Vec.new()
+    let i: u64 = 0u64
+    while i < collected.len() {
+        let rel: str = collected[i].clone()
+        let full_p: str = "${root}/${rel}"
+        let text: str = try {
+            std.sys.Fs.read_text(full_p)?
+        } catch {
+            std.Malformed { .. } => {
+                diags.push(taut_typecheck.DeclDiag.new("UnexpectedChar", rel, 1u32, 1u32, "File is not valid UTF-8"))
+                i = i + 1u64
+                continue
+            },
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        paths.push(rel)
+        contents.push(text)
+        i = i + 1u64
+    }
+    (paths, contents, diags)
+}
+
+pub fn run_project_fn(
+    root: view str,
+    fn_path: view str,
+    args_json: view str,
+    check_contracts: bool,
+) -> (bool, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (paths, contents, diags) = load_project_files(root)?
+    if diags.len() > 0u64 {
+        let env = taut_typecheck.TypeEnv.new()
+        env.diagnostics = diags
+        return (false, taut_interp.dump_eval_typecheck_err_json(env))
+    }
+    taut_interp.eval_files_json(paths, contents, fn_path, args_json, check_contracts)
+}
+
+fn load_test_cache(path: view str) -> std.Map<str, (bool, str, str)> needs { std.sys.Fs } {
+    let map: std.Map<str, (bool, str, str)> = std.Map.new()
+    let raw: str = try {
+        std.sys.Fs.read_text(path.to_owned())?
+    } catch {
+        std.sys.IoError { .. } => return map,
+        std.Malformed { .. } => return map,
+    }
+    // Line format: `<key>\t<1|0>\t<status>\t<message>`
+    let b: [u8] = raw
+    let line_s: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos <= b.len() {
+        if pos == b.len() || b[pos] == 10u8 {
+            if pos > line_s {
+                let line: view str = raw[line_s..pos]
+                let lb: [u8] = line
+                let t1: u64 = line.len()
+                let t2: u64 = line.len()
+                let t3: u64 = line.len()
+                let found: u32 = 0u32
+                let k: u64 = 0u64
+                while k < lb.len() {
+                    if lb[k] == 9u8 {
+                        if found == 0u32 { t1 = k; found = 1u32 }
+                        else if found == 1u32 { t2 = k; found = 2u32 }
+                        else if found == 2u32 { t3 = k; found = 3u32; break }
+                    }
+                    k = k + 1u64
+                }
+                if found == 3u32 {
+                    let key_s: str = line[0u64..t1].clone()
+                    let ok_b: bool = line[(t1 + 1u64)..t2] == "1"
+                    let st_s: str = line[(t2 + 1u64)..t3].clone()
+                    let msg_s: str = line[(t3 + 1u64)..line.len()].clone()
+                    map.insert(key_s, (ok_b, st_s, msg_s))
+                }
+            }
+            line_s = pos + 1u64
+        }
+        pos = pos + 1u64
+    }
+    map
+}
+
+fn sanitize_tab_nl(s: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch: u8 = b[i]
+        if ch == 9u8 || ch == 10u8 || ch == 13u8 { out.push_byte(32u8) }
+        else { out.push_byte(ch) }
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+}
+
+fn save_test_cache(
+    cache_dir: view str,
+    cache_path: view str,
+    entries: view Vec<(str, bool, str, str)>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cache_dir.to_owned())?
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let (k, ok_b, st_s, msg_s) = entries[i]
+        out.push_str(k)
+        out.push_byte(9u8)
+        out.push_str(if ok_b { "1" } else { "0" })
+        out.push_byte(9u8)
+        out.push_str(sanitize_tab_nl(st_s))
+        out.push_byte(9u8)
+        out.push_str(sanitize_tab_nl(msg_s))
+        out.push_byte(10u8)
+        i = i + 1u64
+    }
+    std.sys.Fs.write_atomic(cache_path.to_owned(), out.view_of())?
+}
+
+fn compute_test_dag_key(
+    qualified: view str,
+    transitive_fp_ast: [u8; 32],
+) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("tautc-test-v2:")
+    buf.push_str(taut_cache.COMPILER_CACHE_VERSION)
+    buf.push_byte(0u8)
+    buf.push_str(qualified)
+    buf.push_byte(0u8)
+    buf.push_bytes(transitive_fp_ast)
+    let digest: [u8; 32] = taut_base.blake3_bytes(buf.view_of())
+    try { taut_base.hex32(digest)? } catch { std.Malformed { .. } => qualified.to_owned() }
+}
+
+fn compute_transitive_closure_ast_and_foreign(
+    start_idx: u64,
+    deps: view Vec<Vec<u32>>,
+    mod_names: view Vec<str>,
+    fp_ast: view Vec<[u8; 32]>,
+    mod_has_foreign: view Vec<bool>,
+) -> ([u8; 32], bool) {
+    let n: u64 = mod_names.len()
+    let visited: Vec<bool> = Vec.with_capacity(n)
+    let vi: u64 = 0u64
+    while vi < n {
+        visited.push(false)
+        vi = vi + 1u64
+    }
+    let queue: Vec<u64> = Vec.new()
+    visited[start_idx] = true
+    queue.push(start_idx)
+    let head: u64 = 0u64
+    let any_foreign: bool = false
+    while head < queue.len() {
+        let cur: u64 = queue[head]
+        head = head + 1u64
+        if cur < mod_has_foreign.len() && mod_has_foreign[cur] {
+            any_foreign = true
+        }
+        let ds: view Vec<u32> = deps[cur]
+        let j: u64 = 0u64
+        while j < ds.len() {
+            let nxt: u64 = ds[j].to_u64()
+            if nxt < n && !visited[nxt] {
+                visited[nxt] = true
+                queue.push(nxt)
+            }
+            j = j + 1u64
+        }
+    }
+    // Sort reachable module names deterministically and hash `(name, fp_ast)` pairs.
+    let reach_names: Vec<str> = Vec.with_capacity(queue.len())
+    let qi: u64 = 0u64
+    while qi < queue.len() {
+        reach_names.push(mod_names[queue[qi]].clone())
+        qi = qi + 1u64
+    }
+    taut_core.sort_strs(mut reach_names)
+    let name_to_idx: std.Map<str, u64> = std.Map.new()
+    qi = 0u64
+    while qi < queue.len() {
+        let idx: u64 = queue[qi]
+        name_to_idx.insert(mod_names[idx].clone(), idx)
+        qi = qi + 1u64
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("tautc-dag-ast-v1:")
+    let ri: u64 = 0u64
+    while ri < reach_names.len() {
+        let nm: view str = reach_names[ri]
+        buf.push_str(nm)
+        buf.push_byte(0u8)
+        match name_to_idx.get_view(nm.to_owned()) {
+            .Some(iv) => buf.push_bytes(fp_ast[iv.to_owned()]),
+            .None => (),
+        }
+        ri = ri + 1u64
+    }
+    (taut_base.blake3_bytes(buf.view_of()), any_foreign)
+}
+
+fn str_contains(haystack: view str, needle: view str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    if nb.len() == 0u64 { return true }
+    if nb.len() > hb.len() { return false }
+    let limit: u64 = hb.len() - nb.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let j: u64 = 0u64
+        let ok: bool = true
+        while j < nb.len() {
+            if hb[i + j] != nb[j] { ok = false; break }
+            j = j + 1u64
+        }
+        if ok { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn is_test_outcome_ok(ok_run: bool, st_s: view str, json_out: view str) -> bool {
+    ok_run && st_s == "ok" && !str_contains(json_out, "\"value\":{\"k\":\"Bool\",\"v\":false}")
+}
+
+fn extract_json_string_field(json: view str, key: view str) -> str {
+    let pat: str = "\"${key}\":\""
+    let jb: [u8] = json
+    let pb: [u8] = pat
+    if pb.len() > jb.len() { return "" }
+    let limit: u64 = jb.len() - pb.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let j: u64 = 0u64
+        let matched: bool = true
+        while j < pb.len() {
+            if jb[i + j] != pb[j] { matched = false; break }
+            j = j + 1u64
+        }
+        if matched {
+            let p: u64 = i + pb.len()
+            let out = std.bytes.Bytes.new()
+            while p < jb.len() && jb[p] != 34u8 {
+                if jb[p] == 92u8 && p + 1u64 < jb.len() {
+                    p = p + 1u64
+                }
+                out.push_byte(jb[p])
+                p = p + 1u64
+            }
+            return try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+        }
+        i = i + 1u64
+    }
+    ""
+}
+
+pub fn run_project_tests(
+    root: view str,
+    cache_dir: view str,
+    cache_enabled: bool,
+) -> TestSuiteResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (paths, contents, load_diags) = load_project_files(root)?
+    if load_diags.len() > 0u64 {
+        return TestSuiteResult {
+            ok: false,
+            total: 0u32,
+            passed: 0u32,
+            failed: 0u32,
+            cache_hits: 0u32,
+            cache_misses: 0u32,
+            results: Vec.new(),
+            diagnostics: load_diags,
+        }
+    }
+
+    // Single truth: typecheck the entire project first; refuse to run if any diagnostic!
+    let p_copy: Vec<str> = clone_str_vec(paths)
+    let c_copy: Vec<str> = clone_str_vec(contents)
+    let tc = taut_typecheck.check_files(p_copy, c_copy)
+    if tc.env.diagnostics.len() > 0u64 {
+        return TestSuiteResult {
+            ok: false,
+            total: 0u32,
+            passed: 0u32,
+            failed: 0u32,
+            cache_hits: 0u32,
+            cache_misses: 0u32,
+            results: Vec.new(),
+            diagnostics: tc.env.diagnostics,
+        }
+    }
+
+    // Parse all modules to compute per-module fingerprints and discover `test_*` functions.
+    let n: u64 = paths.len()
+    let mod_names: Vec<str> = Vec.with_capacity(n)
+    let asts: Vec<taut_syntax.Ast> = Vec.with_capacity(n)
+    let fp_ast: Vec<[u8; 32]> = Vec.with_capacity(n)
+    let fp_exports: Vec<[u8; 32]> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let ast: taut_syntax.Ast = try {
+            taut_syntax.parse_module(contents[i], false)?
+        } catch {
+            taut_syntax.SyntaxDiag { code, message, line, col, .. } => {
+                let d: Vec<taut_typecheck.DeclDiag> = Vec.new()
+                d.push(taut_typecheck.DeclDiag.new(taut_syntax.SyntaxCode.as_str(code), paths[i], line, col, message))
+                return TestSuiteResult {
+                    ok: false,
+                    total: 0u32,
+                    passed: 0u32,
+                    failed: 0u32,
+                    cache_hits: 0u32,
+                    cache_misses: 0u32,
+                    results: Vec.new(),
+                    diagnostics: d,
+                }
+            }
+        }
+        mod_names.push(taut_syntax.Ast.path_str(ast, ast.header.name))
+        fp_ast.push(taut_cache.compute_fp_ast(ast))
+        fp_exports.push(taut_cache.compute_fp_exports(ast))
+        asts.push(ast)
+        i = i + 1u64
+    }
+
+    let mod_idx_map: std.Map<str, u64> = std.Map.new()
+    i = 0u64
+    while i < n {
+        mod_idx_map.insert(mod_names[i].clone(), i)
+        i = i + 1u64
+    }
+
+    let deps: Vec<Vec<u32>> = Vec.with_capacity(n)
+    i = 0u64
+    while i < n {
+        let ds: Vec<u32> = Vec.new()
+        let ast: view taut_syntax.Ast = asts[i]
+        let ii: u64 = 0u64
+        while ii < ast.imports.len() {
+            let imp: str = taut_syntax.Ast.path_str(ast, ast.imports[ii].path)
+            match mod_idx_map.get_view(imp) {
+                .Some(dv) => {
+                    let di: u64 = dv.to_owned()
+                    if di != i {
+                        ds.push(di.to_u32())
+                    }
+                },
+                .None => (),
+            }
+            ii = ii + 1u64
+        }
+        deps.push(ds)
+        i = i + 1u64
+    }
+
+    // Track which modules declare any `foreign fn` (propagated transitively below).
+    let mod_has_foreign: Vec<bool> = Vec.with_capacity(n)
+    i = 0u64
+    while i < n {
+        let ast: view taut_syntax.Ast = asts[i]
+        let found_f: bool = false
+        let di: u64 = 0u64
+        while di < ast.decls.len() {
+            match ast.decls[di] {
+                taut_syntax.TopDecl.ForeignFn(_) => {
+                    found_f = true
+                },
+                _ => (),
+            }
+            di = di + 1u64
+        }
+        mod_has_foreign.push(found_f)
+        i = i + 1u64
+    }
+
+    let cache_path: str = "${cache_dir}/test_results.cache"
+    let cached_map: std.Map<str, (bool, str, str)> = if cache_enabled {
+        load_test_cache(cache_path)
+    } else {
+        std.Map.new()
+    }
+    let cache_out: Vec<(str, bool, str, str)> = Vec.new()
+
+    let results: Vec<TestCaseResult> = Vec.new()
+    let passed: u32 = 0u32
+    let failed: u32 = 0u32
+    let cache_hits: u32 = 0u32
+    let cache_misses: u32 = 0u32
+
+    i = 0u64
+    while i < n {
+        let ast: view taut_syntax.Ast = asts[i]
+        let mname: view str = mod_names[i]
+        let di: u64 = 0u64
+        while di < ast.decls.len() {
+            match ast.decls[di] {
+                taut_syntax.TopDecl.Fn(fd) => {
+                    let fnm: view str = ast.idents[fd.name.to_u64()].name
+                    if fnm.starts_with("test_") && fd.params.len == 0u32 && fd.modifier == taut_syntax.FnModifier.Fn {
+                        let qual: str = "${mname}.${fnm}"
+                        let (trans_fp_ast, trans_has_f) = compute_transitive_closure_ast_and_foreign(
+                            i,
+                            deps,
+                            mod_names,
+                            fp_ast,
+                            mod_has_foreign,
+                        )
+                        let is_pure: bool = fd.uses.len == 0u32 && !trans_has_f
+                        if is_pure && cache_enabled {
+                            let key: str = compute_test_dag_key(qual, trans_fp_ast)
+                            match cached_map.get_view(key.clone()) {
+                                .Some(entry) => {
+                                    let (ok_b, st_s, msg_s) = (entry.0, entry.1.clone(), entry.2.clone())
+                                    if ok_b { passed = passed + 1u32 } else { failed = failed + 1u32 }
+                                    cache_hits = cache_hits + 1u32
+                                    cache_out.push((key, ok_b, st_s.clone(), msg_s.clone()))
+                                    results.push(TestCaseResult {
+                                        module_name: mname.to_owned(),
+                                        fn_name: fnm.to_owned(),
+                                        qualified: qual,
+                                        pure: true,
+                                        cached: true,
+                                        ok: ok_b,
+                                        status: st_s.clone(),
+                                        message: msg_s.clone(),
+                                    })
+                                    di = di + 1u64
+                                    continue
+                                },
+                                .None => {
+                                    let (ok_run, json_out) = taut_interp.eval_files_json(
+                                        clone_str_vec(paths),
+                                        clone_str_vec(contents),
+                                        qual,
+                                        "[]",
+                                        true,
+                                    )
+                                    let st_s: str = extract_json_string_field(json_out, "status")
+                                    let msg_s: str = extract_json_string_field(json_out, "message")
+                                    let eff_ok: bool = is_test_outcome_ok(ok_run, st_s, json_out)
+                                    if eff_ok { passed = passed + 1u32 } else { failed = failed + 1u32 }
+                                    cache_misses = cache_misses + 1u32
+                                    cache_out.push((key, eff_ok, if eff_ok { st_s.clone() } else { "fail" }, msg_s.clone()))
+                                    results.push(TestCaseResult {
+                                        module_name: mname.to_owned(),
+                                        fn_name: fnm.to_owned(),
+                                        qualified: qual,
+                                        pure: true,
+                                        cached: false,
+                                        ok: eff_ok,
+                                        status: if eff_ok { st_s } else { "fail" },
+                                        message: msg_s,
+                                    })
+                                    di = di + 1u64
+                                    continue
+                                },
+                            }
+                        }
+                        // Impure test (or --no-cache): NEVER cached, always executes!
+                        let (ok_run, json_out) = taut_interp.eval_files_json(
+                            clone_str_vec(paths),
+                            clone_str_vec(contents),
+                            qual,
+                            "[]",
+                            true,
+                        )
+                        let st_s: str = extract_json_string_field(json_out, "status")
+                        let msg_s: str = extract_json_string_field(json_out, "message")
+                        let eff_ok: bool = is_test_outcome_ok(ok_run, st_s, json_out)
+                        if eff_ok { passed = passed + 1u32 } else { failed = failed + 1u32 }
+                        cache_misses = cache_misses + 1u32
+                        results.push(TestCaseResult {
+                            module_name: mname.to_owned(),
+                            fn_name: fnm.to_owned(),
+                            qualified: qual,
+                            pure: is_pure,
+                            cached: false,
+                            ok: eff_ok,
+                            status: if eff_ok { st_s } else { "fail" },
+                            message: msg_s,
+                        })
+                    }
+                },
+                _ => (),
+            }
+            di = di + 1u64
+        }
+        i = i + 1u64
+    }
+
+    if cache_enabled && cache_out.len() > 0u64 {
+        save_test_cache(cache_dir, cache_path, cache_out)?
+    }
+
+    TestSuiteResult {
+        ok: failed == 0u32,
+        total: passed + failed,
+        passed,
+        failed,
+        cache_hits,
+        cache_misses,
+        results,
+        diagnostics: Vec.new(),
+    }
+}
+
+pub fn dump_test_suite_json(res: TestSuiteResult) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":")
+    out.push_str(if res.ok { "true" } else { "false" })
+    out.push_str(",\"total\":")
+    out.push_u64(res.total.to_u64())
+    out.push_str(",\"passed\":")
+    out.push_u64(res.passed.to_u64())
+    out.push_str(",\"failed\":")
+    out.push_u64(res.failed.to_u64())
+    out.push_str(",\"cache_hits\":")
+    out.push_u64(res.cache_hits.to_u64())
+    out.push_str(",\"cache_misses\":")
+    out.push_u64(res.cache_misses.to_u64())
+    out.push_str(",\"results\":[")
+    let i: u64 = 0u64
+    while i < res.results.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let r: view TestCaseResult = res.results[i]
+        out.push_str("{\"module\":")
+        push_json_s(mut out, r.module_name)
+        out.push_str(",\"fn\":")
+        push_json_s(mut out, r.fn_name)
+        out.push_str(",\"qualified\":")
+        push_json_s(mut out, r.qualified)
+        out.push_str(",\"pure\":")
+        out.push_str(if r.pure { "true" } else { "false" })
+        out.push_str(",\"cached\":")
+        out.push_str(if r.cached { "true" } else { "false" })
+        out.push_str(",\"ok\":")
+        out.push_str(if r.ok { "true" } else { "false" })
+        out.push_str(",\"status\":")
+        push_json_s(mut out, r.status)
+        out.push_str(",\"message\":")
+        push_json_s(mut out, r.message)
+        out.push_byte(125u8)
+        i = i + 1u64
+    }
+    out.push_str("],\"diagnostics\":[")
+    i = 0u64
+    while i < res.diagnostics.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let d: view taut_typecheck.DeclDiag = res.diagnostics[i]
+        out.push_str("{\"code\":")
+        push_json_s(mut out, d.code)
+        out.push_str(",\"file\":")
+        push_json_s(mut out, d.file)
+        out.push_str(",\"line\":")
+        out.push_u64(d.line.to_u64())
+        out.push_str(",\"col\":")
+        out.push_u64(d.col.to_u64())
+        out.push_str(",\"message\":")
+        push_json_s(mut out, d.message)
+        out.push_byte(125u8)
+        i = i + 1u64
+    }
+    out.push_str("]}")
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{\"ok\":false,\"results\":[]}" }
+}

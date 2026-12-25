@@ -1,0 +1,235 @@
+namespace taut_audit
+
+// Commit 55 unit tests for TCB inventory, SHA-256 digests, AST/trust/rest-pattern diff,
+// and exact-BigInt rolling-deploy wire compatibility checks.
+
+fn parse_ok(src: view str) -> taut_syntax.Ast {
+    try { taut_syntax.parse_module(src, false)? } catch { _ => { assert false; taut_syntax.Ast.new(taut_syntax.ModuleHeader { name: 0u32, level: taut_syntax.AssuranceLevel.L0, has_realm: false, realm: taut_syntax.Realm.Shared, span: taut_syntax.NodeSpan { start: 0u32, end: 0u32, line: 1u32, col: 1u32, end_line: 1u32, end_col: 1u32 } }) } }
+}
+
+fn has_finding_kind(fs: [AuditFinding], kind: view str) -> bool {
+    let i: u64 = 0u64
+    while i < fs.len() {
+        if fs[i].kind == kind { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn has_wire_reason(ws: [WireIssue], needle: view str) -> bool {
+    let i: u64 = 0u64
+    while i < ws.len() {
+        if ws[i].reason.contains(needle) { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+test "audit_tcb_inventory_and_piped_secret_expose" {
+    let src = """
+module App.Api
+level L2
+realm server
+
+pub cap PayCap in realm server
+foreign npm "stripe" as Stripe
+foreign fn Stripe.charge(cents: Int) -> Text
+  access write
+  idempotent false
+  cancel CancelSafe
+  timeout 5000
+  encode strict
+  decode strict
+  uses { PayCap }
+
+pub fn reveal_direct(s: Secret(Text)) -> Text = {
+  Secret.expose(s)
+}
+
+pub fn reveal_piped(s: Secret(Text)) -> Text = {
+  s |> Secret.expose
+}
+
+@unchecked_export
+pub export fn ping(x: Int) -> Int
+  uses {}
+  requires x >= 0
+= {
+  x
+}
+"""
+    let ast = parse_ok(src)
+    let tcb = collect_module_tcb(ast, "src/Api.tt")
+    assert tcb.module_name == "App.Api"
+    assert tcb.level == "L2"
+    assert tcb.realm == "server"
+    assert tcb.contracts_sha256.len() == 64u64
+    assert tcb.exports_sha256.len() == 64u64
+    assert tcb.foreign_npm.len() == 1u64
+    assert tcb.foreign_npm[0].pkg_name == "stripe"
+    assert tcb.foreign_fns.len() == 1u64
+    assert tcb.foreign_fns[0].access == "write"
+    assert tcb.foreign_fns[0].idempotent == "false"
+    assert tcb.foreign_fns[0].cancel == "CancelSafe"
+    assert tcb.foreign_fns[0].encode == "strict"
+    assert tcb.foreign_fns[0].decode == "strict"
+    assert tcb.foreign_fns[0].uses.len() == 1u64
+    assert tcb.unchecked_exports.len() == 1u64
+    assert tcb.unchecked_exports[0].name == "ping"
+    assert tcb.secret_expose_sites.len() == 2u64
+    assert !tcb.secret_expose_sites[0].piped
+    assert tcb.secret_expose_sites[1].piped
+
+    let report = collect_project_tcb([ast], ["src/Api.tt"])
+    assert report.contracts_sha256.len() == 64u64
+    assert report.exports_sha256.len() == 64u64
+    let json_b = dump_tcb_json(report)
+    let json_s = try { std.bytes.Bytes.into_str(move json_b)? } catch { std.Malformed { .. } => "" }
+    assert json_s.contains("\"contracts_sha256\"")
+    assert json_s.contains("stripe")
+    assert json_s.contains("reveal_piped")
+}
+
+test "audit_diff_all_findings_and_rest_sites" {
+    let base_src = """
+module App.Svc
+level L3
+realm server
+
+pub cap PayCap in realm server
+foreign npm "pay" as Pay
+foreign fn Pay.ext_pay(cents: Int) -> Text
+  access write
+  idempotent false
+  cancel CancelSafe
+  timeout 5000
+  encode strict
+  decode strict
+  uses { PayCap }
+
+pub type Event =
+  | Created { id: Int }
+  | Deleted
+
+pub fn check_event(e: Event) -> Int = {
+  match e {
+    Created { id, .. } => id,
+    Deleted => 0,
+  }
+}
+
+pub export fn pay(x: Int) -> Int
+  uses {}
+  requires x > 0
+= {
+  x
+}
+"""
+    let cur_src = """
+module App.Svc
+level L1
+realm shared
+
+pub cap PayCap in realm server
+foreign npm "pay" as Pay
+foreign fn Pay.ext_pay(cents: Int) -> Text
+  access write
+  idempotent true
+  cancel CancelSafe
+  timeout 5000
+  encode strict
+  decode strict
+  uses { PayCap }
+
+pub type Event =
+  | Created { id: Int, source: Text }
+
+pub fn check_event(e: Event) -> Int = {
+  match e {
+    Created { id, .. } => id,
+  }
+}
+
+pub export fn pay(x: Int) -> Text
+  uses {}
+  requires x >= 0
+= {
+  "ok"
+}
+
+pub export fn newly_exposed(x: Int) -> Int uses {} = { x }
+"""
+    let base_ast = parse_ok(base_src)
+    let cur_ast = parse_ok(cur_src)
+    let fs = diff_project_asts([base_ast], [cur_ast], ["src/Svc.tt"])
+    assert has_finding_kind(fs.view_of(), "LevelDowngraded")
+    assert has_finding_kind(fs.view_of(), "RealmWidened")
+    assert has_finding_kind(fs.view_of(), "ExposureIncreased")
+    assert has_finding_kind(fs.view_of(), "TrustIncreased")
+    assert has_finding_kind(fs.view_of(), "SignatureChanged")
+    assert has_finding_kind(fs.view_of(), "ContractChanged")
+    assert has_finding_kind(fs.view_of(), "RestPatternAffected")
+
+    let saw_rest_site: bool = false
+    let i: u64 = 0u64
+    while i < fs.len() {
+        if fs[i].kind == "RestPatternAffected" {
+            assert fs[i].rest_sites.len() >= 1u64
+            assert fs[i].rest_sites[0].fn_name == "check_event"
+            saw_rest_site = true
+        }
+        i = i + 1u64
+    }
+    assert saw_rest_site
+}
+
+test "audit_wire_compat_bigint_bounds_and_scale" {
+    let base_src = """
+module App.Wire
+level L1
+realm shared
+
+pub domain HugeId = BigInt in 0..=1000000000000000000000000000000
+pub domain Price = Decimal53(2) in 0.00d..=1000.00d
+
+pub struct User {
+  id: Int,
+  email: Text,
+}
+
+pub type Event =
+  | Created { id: Int }
+  | Deleted
+
+pub export fn pay(p: Price) -> Price uses {} = { p }
+"""
+    let cur_src = """
+module App.Wire
+level L1
+realm shared
+
+pub domain HugeId = BigInt in 0..=999999999999999999999999999999
+pub domain Price = Decimal53(4) in 0.0000d..=1000.0000d
+
+pub struct User {
+  id: Int,
+}
+
+pub type Event =
+  | Created { id: Int, source: Text }
+
+pub export fn pay(p: Price) -> Int uses {} = { 0 }
+"""
+    let base_ast = parse_ok(base_src)
+    let cur_ast = parse_ok(cur_src)
+    let ws = check_project_wire_compat([base_ast], [cur_ast])
+    assert has_wire_reason(ws.view_of(), "upper bound narrowed")
+    assert has_wire_reason(ws.view_of(), "decimal scale changed")
+    assert has_wire_reason(ws.view_of(), "removed field 'email'")
+    assert has_wire_reason(ws.view_of(), "removed variant")
+    assert has_wire_reason(ws.view_of(), "pub export fn signature changed")
+
+    let wb = dump_wire_compat_json(ws.view_of())
+    let ws_json = try { std.bytes.Bytes.into_str(move wb)? } catch { std.Malformed { .. } => "" }
+    assert ws_json.contains("WireIncompatible")
+}

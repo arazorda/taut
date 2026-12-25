@@ -1,0 +1,428 @@
+namespace taut_audit
+
+// Commit 55: `tautc query <pattern> [--json] <project-root>`
+//
+// Searches all declarations (`fn`, `domain`, `opaque`, `struct`, `adt`, `error`,
+// `cap`, `let`, `foreign`) across a project by case-insensitive substring match
+// against declaration name and qualified `Module.name`, returning file, line,
+// signature, `fails`, `uses`, `realm`, `level`, and contract clauses.
+
+pub struct QueryMatch {
+    pub kind: str,
+    pub module_name: str,
+    pub name: str,
+    pub qualified: str,
+    pub file: str,
+    pub line: u32,
+    pub is_pub: bool,
+    pub is_export: bool,
+    pub signature: str,
+    pub fails: Vec<str>,
+    pub uses: Vec<str>,
+    pub realm: str,
+    pub level: str,
+    pub req_clauses: Vec<str>,
+    pub ens_clauses: Vec<str>,
+    pub invariants: Vec<str>,
+}
+
+pub struct QueryResult {
+    pub ok: bool,
+    pub pattern: str,
+    pub matches: Vec<QueryMatch>,
+    pub diagnostics: Vec<taut_typecheck.DeclDiag>,
+}
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn contains_ci(haystack: view str, needle: view str) -> bool {
+    if needle.len() == 0u64 { return true }
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    if nb.len() > hb.len() { return false }
+    let limit: u64 = hb.len() - nb.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let j: u64 = 0u64
+        let ok: bool = true
+        while j < nb.len() {
+            if ascii_lower_byte(hb[i + j]) != ascii_lower_byte(nb[j]) {
+                ok = false
+                break
+            }
+            j = j + 1u64
+        }
+        if ok { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn format_path_slice(ast: taut_syntax.Ast, r: taut_syntax.SliceRange) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(r.len.to_u64())
+    let i: u32 = 0u32
+    while i < r.len {
+        let pid: u32 = ast.id_pool[(r.start + i).to_u64()]
+        out.push(taut_syntax.Ast.path_str(ast, pid))
+        i = i + 1u32
+    }
+    out
+}
+
+fn extract_source_line(src: view str, line_1based: u32) -> str {
+    let b: [u8] = src
+    let cur: u32 = 1u32
+    let start: u64 = 0u64
+    while cur < line_1based && start < b.len() {
+        if b[start] == 10u8 {
+            cur = cur + 1u32
+        }
+        start = start + 1u64
+    }
+    let end: u64 = start
+    while end < b.len() && b[end] != 10u8 && b[end] != 13u8 {
+        end = end + 1u64
+    }
+    let s: view str = src[start..end]
+    // Trim leading/trailing ASCII whitespace and strip body after ` = {` for concise signatures.
+    let sb: [u8] = s
+    let lo: u64 = 0u64
+    while lo < sb.len() && (sb[lo] == 32u8 || sb[lo] == 9u8) { lo = lo + 1u64 }
+    let hi: u64 = sb.len()
+    while hi > lo && (sb[hi - 1u64] == 32u8 || sb[hi - 1u64] == 9u8) { hi = hi - 1u64 }
+    let trimmed: view str = s[lo..hi]
+    // Cut at `= {` if present on single line
+    let tb: [u8] = trimmed
+    let k: u64 = 0u64
+    while k + 2u64 < tb.len() {
+        if tb[k] == 61u8 && tb[k + 1u64] == 32u8 && tb[k + 2u64] == 123u8 {
+            let cut: u64 = k
+            while cut > 0u64 && (tb[cut - 1u64] == 32u8 || tb[cut - 1u64] == 9u8) { cut = cut - 1u64 }
+            return trimmed[0u64..cut]
+        }
+        k = k + 1u64
+    }
+    trimmed.to_owned()
+}
+
+fn format_expr_clauses(src: view str, ast: taut_syntax.Ast, range: taut_syntax.SliceRange) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(range.len.to_u64())
+    let i: u32 = 0u32
+    while i < range.len {
+        let eid: u32 = ast.id_pool[(range.start + i).to_u64()]
+        if eid != taut_syntax.NO_ID && eid.to_u64() < ast.exprs.len() {
+            let sp: taut_syntax.NodeSpan = ast.exprs[eid.to_u64()].span
+            let s: u64 = sp.start.to_u64()
+            let e: u64 = sp.end.to_u64()
+            if s <= e && e <= src.len() {
+                out.push(src[s..e].clone())
+            } else {
+                out.push(extract_source_line(src, sp.line))
+            }
+        }
+        i = i + 1u32
+    }
+    out
+}
+
+pub fn query_project(
+    root: view str,
+    pattern: view str,
+) -> QueryResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let collected: Vec<str> = taut_core.collect_tt_files(root)?
+    taut_core.sort_strs(mut collected)
+    let matches: Vec<QueryMatch> = Vec.new()
+    let diagnostics: Vec<taut_typecheck.DeclDiag> = Vec.new()
+
+    let i: u64 = 0u64
+    while i < collected.len() {
+        let rel: view str = collected[i]
+        let full_p: str = "${root}/${rel}"
+        let src: str = try {
+            std.sys.Fs.read_text(full_p)?
+        } catch {
+            std.Malformed { .. } => {
+                diagnostics.push(taut_typecheck.DeclDiag.new("UnexpectedChar", rel, 1u32, 1u32, "File is not valid UTF-8"))
+                i = i + 1u64
+                continue
+            },
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        let ast: taut_syntax.Ast = try {
+            taut_syntax.parse_module(src, false)?
+        } catch {
+            taut_syntax.SyntaxDiag { code, message, line, col, .. } => {
+                diagnostics.push(taut_typecheck.DeclDiag.new(taut_syntax.SyntaxCode.as_str(code), rel, line, col, message))
+                i = i + 1u64
+                continue
+            }
+        }
+        let mname: str = taut_syntax.Ast.path_str(ast, ast.header.name)
+        let level_s: str = taut_syntax.AssuranceLevel.as_str(ast.header.level)
+        let realm_s: str = taut_syntax.Realm.as_str(taut_core.effective_realm_of(ast.header))
+
+        let di: u64 = 0u64
+        while di < ast.decls.len() {
+            let d: view taut_syntax.TopDecl = ast.decls[di]
+            let nm: str = taut_syntax.Ast.decl_name_str(ast, d)
+            let qual: str = "${mname}.${nm}"
+            if contains_ci(nm, pattern) || contains_ci(qual, pattern) {
+                match d {
+                    taut_syntax.TopDecl.Fn(fd) => {
+                        matches.push(QueryMatch {
+                            kind: "fn",
+                            module_name: mname.clone(),
+                            name: nm,
+                            qualified: qual,
+                            file: rel.to_owned(),
+                            line: fd.span.line,
+                            is_pub: fd.is_pub,
+                            is_export: fd.is_export,
+                            signature: extract_source_line(src, fd.span.line),
+                            fails: format_path_slice(ast, fd.fails),
+                            uses: format_path_slice(ast, fd.uses),
+                            realm: realm_s.clone(),
+                            level: level_s.clone(),
+                            req_clauses: format_expr_clauses(src, ast, fd.req_clauses),
+                            ens_clauses: format_expr_clauses(src, ast, fd.ens_clauses),
+                            invariants: Vec.new(),
+                        })
+                    },
+                    taut_syntax.TopDecl.Domain(dd) => {
+                        matches.push(QueryMatch {
+                            kind: "domain",
+                            module_name: mname.clone(),
+                            name: nm,
+                            qualified: qual,
+                            file: rel.to_owned(),
+                            line: dd.span.line,
+                            is_pub: dd.is_pub,
+                            is_export: false,
+                            signature: extract_source_line(src, dd.span.line),
+                            fails: Vec.new(),
+                            uses: Vec.new(),
+                            realm: realm_s.clone(),
+                            level: level_s.clone(),
+                            req_clauses: Vec.new(),
+                            ens_clauses: Vec.new(),
+                            invariants: format_expr_clauses(src, ast, dd.invariants),
+                        })
+                    },
+                    taut_syntax.TopDecl.Opaque(od) => {
+                        matches.push(QueryMatch {
+                            kind: "opaque",
+                            module_name: mname.clone(),
+                            name: nm,
+                            qualified: qual,
+                            file: rel.to_owned(),
+                            line: od.span.line,
+                            is_pub: od.is_pub,
+                            is_export: false,
+                            signature: extract_source_line(src, od.span.line),
+                            fails: Vec.new(),
+                            uses: Vec.new(),
+                            realm: realm_s.clone(),
+                            level: level_s.clone(),
+                            req_clauses: Vec.new(),
+                            ens_clauses: Vec.new(),
+                            invariants: format_expr_clauses(src, ast, od.invariants),
+                        })
+                    },
+                    taut_syntax.TopDecl.Struct(sd) => {
+                        matches.push(QueryMatch {
+                            kind: "struct",
+                            module_name: mname.clone(),
+                            name: nm,
+                            qualified: qual,
+                            file: rel.to_owned(),
+                            line: sd.span.line,
+                            is_pub: sd.is_pub,
+                            is_export: false,
+                            signature: extract_source_line(src, sd.span.line),
+                            fails: Vec.new(),
+                            uses: Vec.new(),
+                            realm: realm_s.clone(),
+                            level: level_s.clone(),
+                            req_clauses: Vec.new(),
+                            ens_clauses: Vec.new(),
+                            invariants: format_expr_clauses(src, ast, sd.invariants),
+                        })
+                    },
+                    taut_syntax.TopDecl.Adt(ad) => {
+                        matches.push(QueryMatch {
+                            kind: "adt",
+                            module_name: mname.clone(),
+                            name: nm,
+                            qualified: qual,
+                            file: rel.to_owned(),
+                            line: ad.span.line,
+                            is_pub: ad.is_pub,
+                            is_export: false,
+                            signature: extract_source_line(src, ad.span.line),
+                            fails: Vec.new(),
+                            uses: Vec.new(),
+                            realm: realm_s.clone(),
+                            level: level_s.clone(),
+                            req_clauses: Vec.new(),
+                            ens_clauses: Vec.new(),
+                            invariants: Vec.new(),
+                        })
+                    },
+                    taut_syntax.TopDecl.Error(ed) => {
+                        matches.push(QueryMatch {
+                            kind: "error",
+                            module_name: mname.clone(),
+                            name: nm,
+                            qualified: qual,
+                            file: rel.to_owned(),
+                            line: ed.span.line,
+                            is_pub: ed.is_pub,
+                            is_export: false,
+                            signature: extract_source_line(src, ed.span.line),
+                            fails: Vec.new(),
+                            uses: Vec.new(),
+                            realm: realm_s.clone(),
+                            level: level_s.clone(),
+                            req_clauses: Vec.new(),
+                            ens_clauses: Vec.new(),
+                            invariants: Vec.new(),
+                        })
+                    },
+                    taut_syntax.TopDecl.Cap(cd) => {
+                        matches.push(QueryMatch {
+                            kind: "cap",
+                            module_name: mname.clone(),
+                            name: nm,
+                            qualified: qual,
+                            file: rel.to_owned(),
+                            line: cd.span.line,
+                            is_pub: cd.is_pub,
+                            is_export: false,
+                            signature: extract_source_line(src, cd.span.line),
+                            fails: Vec.new(),
+                            uses: Vec.new(),
+                            realm: realm_s.clone(),
+                            level: level_s.clone(),
+                            req_clauses: Vec.new(),
+                            ens_clauses: Vec.new(),
+                            invariants: Vec.new(),
+                        })
+                    },
+                    taut_syntax.TopDecl.Let(ld) => {
+                        matches.push(QueryMatch {
+                            kind: "let",
+                            module_name: mname.clone(),
+                            name: nm,
+                            qualified: qual,
+                            file: rel.to_owned(),
+                            line: ld.span.line,
+                            is_pub: ld.is_pub,
+                            is_export: false,
+                            signature: extract_source_line(src, ld.span.line),
+                            fails: Vec.new(),
+                            uses: Vec.new(),
+                            realm: realm_s.clone(),
+                            level: level_s.clone(),
+                            req_clauses: Vec.new(),
+                            ens_clauses: Vec.new(),
+                            invariants: Vec.new(),
+                        })
+                    },
+                    taut_syntax.TopDecl.ForeignFn(ff) => {
+                        matches.push(QueryMatch {
+                            kind: "foreign_fn",
+                            module_name: mname.clone(),
+                            name: nm,
+                            qualified: qual,
+                            file: rel.to_owned(),
+                            line: ff.span.line,
+                            is_pub: ff.is_pub,
+                            is_export: false,
+                            signature: extract_source_line(src, ff.span.line),
+                            fails: format_path_slice(ast, ff.fails),
+                            uses: format_path_slice(ast, ff.uses),
+                            realm: realm_s.clone(),
+                            level: level_s.clone(),
+                            req_clauses: Vec.new(),
+                            ens_clauses: Vec.new(),
+                            invariants: Vec.new(),
+                        })
+                    },
+                    _ => (),
+                }
+            }
+            di = di + 1u64
+        }
+        i = i + 1u64
+    }
+
+    QueryResult {
+        ok: diagnostics.len() == 0u64,
+        pattern: pattern.to_owned(),
+        matches,
+        diagnostics,
+    }
+}
+
+fn push_str_array(mut out: std.bytes.Bytes, xs: view Vec<str>) {
+    out.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_s(mut out, xs[i])
+        i = i + 1u64
+    }
+    out.push_byte(93u8)
+}
+
+pub fn dump_query_json(res: QueryResult) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":")
+    out.push_str(if res.ok { "true" } else { "false" })
+    out.push_str(",\"pattern\":")
+    push_json_s(mut out, res.pattern)
+    out.push_str(",\"matches\":[")
+    let i: u64 = 0u64
+    while i < res.matches.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let m: view QueryMatch = res.matches[i]
+        out.push_str("{\"kind\":")
+        push_json_s(mut out, m.kind)
+        out.push_str(",\"module\":")
+        push_json_s(mut out, m.module_name)
+        out.push_str(",\"name\":")
+        push_json_s(mut out, m.name)
+        out.push_str(",\"qualified\":")
+        push_json_s(mut out, m.qualified)
+        out.push_str(",\"file\":")
+        push_json_s(mut out, m.file)
+        out.push_str(",\"line\":")
+        out.push_u64(m.line.to_u64())
+        out.push_str(",\"is_pub\":")
+        out.push_str(if m.is_pub { "true" } else { "false" })
+        out.push_str(",\"is_export\":")
+        out.push_str(if m.is_export { "true" } else { "false" })
+        out.push_str(",\"signature\":")
+        push_json_s(mut out, m.signature)
+        out.push_str(",\"fails\":")
+        push_str_array(mut out, m.fails)
+        out.push_str(",\"uses\":")
+        push_str_array(mut out, m.uses)
+        out.push_str(",\"realm\":")
+        push_json_s(mut out, m.realm)
+        out.push_str(",\"level\":")
+        push_json_s(mut out, m.level)
+        out.push_str(",\"contracts\":{\"requires\":")
+        push_str_array(mut out, m.req_clauses)
+        out.push_str(",\"ensures\":")
+        push_str_array(mut out, m.ens_clauses)
+        out.push_str(",\"invariants\":")
+        push_str_array(mut out, m.invariants)
+        out.push_str("}}")
+        i = i + 1u64
+    }
+    out.push_str("]}")
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{\"ok\":false,\"matches\":[]}" }
+}

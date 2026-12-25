@@ -1,0 +1,837 @@
+namespace taut_audit
+
+// Commit 55: AST-level trust, exposure, signature, contract, and rest-pattern diff
+// (`LevelDowngraded`, `RealmWidened`, `ExposureIncreased`, `TrustIncreased`,
+// `SignatureChanged`, `ContractChanged`, `RestPatternAffected`).
+
+pub struct RestSiteRef {
+    pub module: str,
+    pub file: str,
+    pub fn_name: str,
+    pub type_name: str,
+    pub variant_name: str,
+    pub line: u32,
+}
+
+pub struct AuditFinding {
+    pub kind: str,
+    pub module: str,
+    pub symbol: str,
+    pub file: str,
+    pub line: u32,
+    pub detail: str,
+    pub rest_sites: Vec<RestSiteRef>,
+}
+
+fn make_finding(
+    kind: str,
+    module: view str,
+    symbol: view str,
+    file: view str,
+    line: u32,
+    detail: view str,
+) -> AuditFinding {
+    AuditFinding {
+        kind: kind.clone(),
+        module: module.to_owned(),
+        symbol: symbol.to_owned(),
+        file: file.to_owned(),
+        line,
+        detail: detail.to_owned(),
+        rest_sites: Vec.new(),
+    }
+}
+
+fn str_vec_contains(xs: [str], needle: view str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn parse_leading_u64(s: view str) -> Option<u64> {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    let acc: u64 = 0u64
+    let saw_digit: bool = false
+    while i < b.len() {
+        let ch = b[i]
+        if ch >= 48u8 && ch <= 57u8 {
+            saw_digit = true
+            acc = acc * 10u64 + (ch - 48u8).to_u64()
+        } else if ch == 95u8 {
+            // underscore separator
+        } else {
+            break
+        }
+        i = i + 1u64
+    }
+    if saw_digit { Option.Some(acc) } else { Option.None }
+}
+
+fn field_decl_exists(ast: taut_syntax.Ast, fields: taut_syntax.SliceRange, target: view str) -> bool {
+    let i: u32 = 0u32
+    while i < fields.len {
+        let f = ast.field_decls[(fields.start + i).to_u64()]
+        if ast.idents[f.name.to_u64()].name == target { return true }
+        i = i + 1u32
+    }
+    false
+}
+
+fn scan_pat_rest_sites(
+    ast: taut_syntax.Ast,
+    mod_name: view str,
+    file_path: view str,
+    fn_name: view str,
+    pat_id: u32,
+    type_name: view str,
+    variant_name: view str,
+    base_fields: taut_syntax.SliceRange,
+    cur_fields: taut_syntax.SliceRange,
+    base_ast: taut_syntax.Ast,
+    cur_ast: taut_syntax.Ast,
+    depth: u32,
+    mut out: Vec<RestSiteRef>,
+) {
+    if pat_id == taut_syntax.NO_ID || pat_id.to_u64() >= ast.pats.len() || depth > 48u32 {
+        return
+    }
+    let p = ast.pats[pat_id.to_u64()]
+    match p.kind {
+        taut_syntax.PatKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                scan_pat_rest_sites(ast, mod_name, file_path, fn_name, ast.id_pool[(elems.start + i).to_u64()], type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+                i = i + 1u32
+            }
+        }
+        taut_syntax.PatKind.Or { alts } => {
+            let i: u32 = 0u32
+            while i < alts.len {
+                scan_pat_rest_sites(ast, mod_name, file_path, fn_name, ast.id_pool[(alts.start + i).to_u64()], type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+                i = i + 1u32
+            }
+        }
+        taut_syntax.PatKind.Ctor { path, is_record, args, fields, has_rest, .. } => {
+            let seg = last_path_seg(ast, path)
+            let target_seg: view str = if variant_name.len() > 0u64 { variant_name } else { type_name }
+            if is_record && has_rest && seg == target_seg {
+                out.push(RestSiteRef {
+                    module: mod_name.to_owned(),
+                    file: file_path.to_owned(),
+                    fn_name: fn_name.to_owned(),
+                    type_name: type_name.to_owned(),
+                    variant_name: variant_name.to_owned(),
+                    line: p.span.line,
+                })
+            }
+            let ai: u32 = 0u32
+            while ai < args.len {
+                scan_pat_rest_sites(ast, mod_name, file_path, fn_name, ast.id_pool[(args.start + ai).to_u64()], type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+                ai = ai + 1u32
+            }
+            let fi: u32 = 0u32
+            while fi < fields.len {
+                scan_pat_rest_sites(ast, mod_name, file_path, fn_name, ast.field_pats[(fields.start + fi).to_u64()].pat, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+                fi = fi + 1u32
+            }
+        }
+        taut_syntax.PatKind.Record { fields, has_rest } => {
+            if has_rest && variant_name.len() == 0u64 && fields.len > 0u32 {
+                let all_known: bool = true
+                let matched_base: bool = false
+                let fi: u32 = 0u32
+                while fi < fields.len {
+                    let fp = ast.field_pats[(fields.start + fi).to_u64()]
+                    let fname = ast.idents[fp.name.to_u64()].name
+                    if field_decl_exists(base_ast, base_fields, fname) {
+                        matched_base = true
+                    }
+                    if !field_decl_exists(cur_ast, cur_fields, fname) {
+                        all_known = false
+                    }
+                    fi = fi + 1u32
+                }
+                if matched_base && all_known {
+                    out.push(RestSiteRef {
+                        module: mod_name.to_owned(),
+                        file: file_path.to_owned(),
+                        fn_name: fn_name.to_owned(),
+                        type_name: type_name.to_owned(),
+                        variant_name: "",
+                        line: p.span.line,
+                    })
+                }
+            }
+            let fi: u32 = 0u32
+            while fi < fields.len {
+                scan_pat_rest_sites(ast, mod_name, file_path, fn_name, ast.field_pats[(fields.start + fi).to_u64()].pat, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+                fi = fi + 1u32
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scan_expr_rest_sites(
+    ast: taut_syntax.Ast,
+    mod_name: view str,
+    file_path: view str,
+    fn_name: view str,
+    expr_id: u32,
+    type_name: view str,
+    variant_name: view str,
+    base_fields: taut_syntax.SliceRange,
+    cur_fields: taut_syntax.SliceRange,
+    base_ast: taut_syntax.Ast,
+    cur_ast: taut_syntax.Ast,
+    depth: u32,
+    mut out: Vec<RestSiteRef>,
+) {
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 96u32 {
+        return
+    }
+    let e = ast.exprs[expr_id.to_u64()]
+    match e.kind {
+        taut_syntax.ExprKind.Paren { inner } => scan_expr_rest_sites(ast, mod_name, file_path, fn_name, inner, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+        taut_syntax.ExprKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                scan_expr_rest_sites(ast, mod_name, file_path, fn_name, ast.id_pool[(elems.start + i).to_u64()], type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+                i = i + 1u32
+            }
+        }
+        taut_syntax.ExprKind.Array { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                scan_expr_rest_sites(ast, mod_name, file_path, fn_name, ast.id_pool[(elems.start + i).to_u64()], type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+                i = i + 1u32
+            }
+        }
+        taut_syntax.ExprKind.Binary { left, right, .. } => {
+            scan_expr_rest_sites(ast, mod_name, file_path, fn_name, left, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+            scan_expr_rest_sites(ast, mod_name, file_path, fn_name, right, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+        }
+        taut_syntax.ExprKind.Pipe { left, right } => {
+            scan_expr_rest_sites(ast, mod_name, file_path, fn_name, left, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+            scan_expr_rest_sites(ast, mod_name, file_path, fn_name, right, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+        }
+        taut_syntax.ExprKind.Unary { operand, .. } => scan_expr_rest_sites(ast, mod_name, file_path, fn_name, operand, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            scan_expr_rest_sites(ast, mod_name, file_path, fn_name, callee, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+            let i: u32 = 0u32
+            while i < args.len {
+                scan_expr_rest_sites(ast, mod_name, file_path, fn_name, ast.call_args[(args.start + i).to_u64()].value, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+                i = i + 1u32
+            }
+            scan_expr_rest_sites(ast, mod_name, file_path, fn_name, trailing_block, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+        }
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let i: u32 = 0u32
+            while i < stmts.len {
+                let st = ast.stmts[(stmts.start + i).to_u64()]
+                match st.kind {
+                    taut_syntax.StmtKind.Let { pat, value, .. } => {
+                        scan_pat_rest_sites(ast, mod_name, file_path, fn_name, pat, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, 0u32, mut out)
+                        scan_expr_rest_sites(ast, mod_name, file_path, fn_name, value, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+                    }
+                    taut_syntax.StmtKind.Expr { expr } => {
+                        scan_expr_rest_sites(ast, mod_name, file_path, fn_name, expr, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+                    }
+                }
+                i = i + 1u32
+            }
+            scan_expr_rest_sites(ast, mod_name, file_path, fn_name, tail, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+        }
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            scan_expr_rest_sites(ast, mod_name, file_path, fn_name, cond, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+            scan_expr_rest_sites(ast, mod_name, file_path, fn_name, then_blk, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+            scan_expr_rest_sites(ast, mod_name, file_path, fn_name, else_expr, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+        }
+        taut_syntax.ExprKind.Match { scrutinee, arms } => {
+            scan_expr_rest_sites(ast, mod_name, file_path, fn_name, scrutinee, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+            let i: u32 = 0u32
+            while i < arms.len {
+                let arm = ast.match_arms[(arms.start + i).to_u64()]
+                scan_pat_rest_sites(ast, mod_name, file_path, fn_name, arm.pat, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, 0u32, mut out)
+                scan_expr_rest_sites(ast, mod_name, file_path, fn_name, arm.body, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+                i = i + 1u32
+            }
+        }
+        taut_syntax.ExprKind.For { pat, iter, body, .. } => {
+            scan_pat_rest_sites(ast, mod_name, file_path, fn_name, pat, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, 0u32, mut out)
+            scan_expr_rest_sites(ast, mod_name, file_path, fn_name, iter, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+            scan_expr_rest_sites(ast, mod_name, file_path, fn_name, body, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+        }
+        taut_syntax.ExprKind.TryCatch { body, arms } => {
+            scan_expr_rest_sites(ast, mod_name, file_path, fn_name, body, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+            let i: u32 = 0u32
+            while i < arms.len {
+                let arm = ast.match_arms[(arms.start + i).to_u64()]
+                scan_pat_rest_sites(ast, mod_name, file_path, fn_name, arm.pat, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, 0u32, mut out)
+                scan_expr_rest_sites(ast, mod_name, file_path, fn_name, arm.body, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+                i = i + 1u32
+            }
+        }
+        taut_syntax.ExprKind.Lambda { body, .. } => {
+            scan_expr_rest_sites(ast, mod_name, file_path, fn_name, body, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, depth + 1u32, mut out)
+        }
+        _ => {}
+    }
+}
+
+fn collect_all_rest_sites(
+    all_cur_asts: [taut_syntax.Ast],
+    all_cur_paths: [str],
+    type_name: view str,
+    variant_name: view str,
+    base_ast: taut_syntax.Ast,
+    cur_ast: taut_syntax.Ast,
+    base_fields: taut_syntax.SliceRange,
+    cur_fields: taut_syntax.SliceRange,
+) -> Vec<RestSiteRef> {
+    let out: Vec<RestSiteRef> = Vec.new()
+    let ai: u64 = 0u64
+    while ai < all_cur_asts.len() {
+        let mast = all_cur_asts[ai]
+        let mname = mast.path_str(mast.header.name)
+        let fpath: view str = if ai < all_cur_paths.len() { all_cur_paths[ai] } else { "" }
+        let di: u64 = 0u64
+        while di < mast.decls.len() {
+            match mast.decls[di] {
+                taut_syntax.TopDecl.Fn(fd) => {
+                    let fname = mast.idents[fd.name.to_u64()].name
+                    if fd.body != taut_syntax.NO_ID {
+                        scan_expr_rest_sites(mast, mname, fpath, fname, fd.body, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, 0u32, mut out)
+                    }
+                }
+                taut_syntax.TopDecl.View(vd) => {
+                    let vname = mast.idents[vd.name.to_u64()].name
+                    if vd.body != taut_syntax.NO_ID {
+                        scan_expr_rest_sites(mast, mname, fpath, vname, vd.body, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, 0u32, mut out)
+                    }
+                }
+                taut_syntax.TopDecl.Let(ld) => {
+                    let lname = mast.idents[ld.name.to_u64()].name
+                    if ld.value != taut_syntax.NO_ID {
+                        scan_expr_rest_sites(mast, mname, fpath, lname, ld.value, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, 0u32, mut out)
+                    }
+                }
+                _ => {}
+            }
+            di = di + 1u64
+        }
+        ai = ai + 1u64
+    }
+    out
+}
+
+fn find_fn_decl(ast: taut_syntax.Ast, name: view str) -> Option<taut_syntax.FnDecl> {
+    let i: u64 = 0u64
+    while i < ast.decls.len() {
+        match ast.decls[i] {
+            taut_syntax.TopDecl.Fn(fd) => {
+                if ast.idents[fd.name.to_u64()].name == name { return Option.Some(fd) }
+            }
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+fn find_struct_decl(ast: taut_syntax.Ast, name: view str) -> Option<taut_syntax.StructDecl> {
+    let i: u64 = 0u64
+    while i < ast.decls.len() {
+        match ast.decls[i] {
+            taut_syntax.TopDecl.Struct(s) => {
+                if ast.idents[s.name.to_u64()].name == name { return Option.Some(s) }
+            }
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+fn find_adt_decl(ast: taut_syntax.Ast, name: view str) -> Option<taut_syntax.AdtDecl> {
+    let i: u64 = 0u64
+    while i < ast.decls.len() {
+        match ast.decls[i] {
+            taut_syntax.TopDecl.Adt(a) => {
+                if ast.idents[a.name.to_u64()].name == name { return Option.Some(a) }
+            }
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+fn find_domain_decl(ast: taut_syntax.Ast, name: view str) -> Option<taut_syntax.DomainDecl> {
+    let i: u64 = 0u64
+    while i < ast.decls.len() {
+        match ast.decls[i] {
+            taut_syntax.TopDecl.Domain(d) => {
+                if ast.idents[d.name.to_u64()].name == name { return Option.Some(d) }
+            }
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+fn find_cap_decl(ast: taut_syntax.Ast, name: view str) -> Option<taut_syntax.CapDecl> {
+    let i: u64 = 0u64
+    while i < ast.decls.len() {
+        match ast.decls[i] {
+            taut_syntax.TopDecl.Cap(c) => {
+                if ast.idents[c.name.to_u64()].name == name { return Option.Some(c) }
+            }
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+fn find_foreign_fn_decl(ast: taut_syntax.Ast, target: view str) -> Option<taut_syntax.ForeignFnDecl> {
+    let i: u64 = 0u64
+    while i < ast.decls.len() {
+        match ast.decls[i] {
+            taut_syntax.TopDecl.ForeignFn(ff) => {
+                if ast.path_str(ff.target) == target { return Option.Some(ff) }
+            }
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+fn find_foreign_npm(ast: taut_syntax.Ast, pkg: view str, binding: view str) -> bool {
+    let i: u64 = 0u64
+    while i < ast.decls.len() {
+        match ast.decls[i] {
+            taut_syntax.TopDecl.ForeignNpm(fnm) => {
+                if fnm.pkg_name == pkg && ast.idents[fnm.binding.to_u64()].name == binding {
+                    return true
+                }
+            }
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn domain_contract_str(ast: taut_syntax.Ast, d: taut_syntax.DomainDecl) -> str {
+    let out = std.bytes.Bytes.new()
+    if d.has_range {
+        out.push_str("in ")
+        push_expr_compact(mut out, ast, d.range_min, 0u32)
+        out.push_str("..=")
+        push_expr_compact(mut out, ast, d.range_max, 0u32)
+    }
+    let i: u32 = 0u32
+    while i < d.invariants.len {
+        out.push_str(" inv:")
+        push_expr_compact(mut out, ast, ast.id_pool[(d.invariants.start + i).to_u64()], 0u32)
+        i = i + 1u32
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+}
+
+fn invariants_str(ast: taut_syntax.Ast, invs: taut_syntax.SliceRange) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u32 = 0u32
+    while i < invs.len {
+        if i > 0u32 { out.push_str(";") }
+        push_expr_compact(mut out, ast, ast.id_pool[(invs.start + i).to_u64()], 0u32)
+        i = i + 1u32
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn diff_module_asts(
+    base_ast: taut_syntax.Ast,
+    cur_ast: taut_syntax.Ast,
+    all_cur_asts: [taut_syntax.Ast],
+    all_cur_paths: [str],
+) -> Vec<AuditFinding> {
+    let mod_name = cur_ast.path_str(cur_ast.header.name)
+    let cur_file: str = ""
+    let pi: u64 = 0u64
+    while pi < all_cur_asts.len() {
+        if all_cur_asts[pi].path_str(all_cur_asts[pi].header.name) == mod_name && pi < all_cur_paths.len() {
+            cur_file = all_cur_paths[pi].clone()
+            break
+        }
+        pi = pi + 1u64
+    }
+
+    let findings: Vec<AuditFinding> = Vec.new()
+
+    // 1. Module assurance level downgrade.
+    if level_rank(cur_ast.header.level) < level_rank(base_ast.header.level) {
+        let d = std.bytes.Bytes.new()
+        d.push_str(base_ast.header.level.as_str())
+        d.push_str(" -> ")
+        d.push_str(cur_ast.header.level.as_str())
+        let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
+        findings.push(make_finding("LevelDowngraded", mod_name, mod_name, cur_file, cur_ast.header.span.line, detail))
+    }
+
+    // 2. Module realm widening (e.g., server -> shared, client -> shared).
+    if realm_rank(cur_ast.header.realm) > realm_rank(base_ast.header.realm) {
+        let d = std.bytes.Bytes.new()
+        d.push_str(base_ast.header.realm.as_str())
+        d.push_str(" -> ")
+        d.push_str(cur_ast.header.realm.as_str())
+        let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
+        findings.push(make_finding("RealmWidened", mod_name, mod_name, cur_file, cur_ast.header.span.line, detail))
+    }
+
+    // 3. Scan declarations in cur_ast against base_ast.
+    let di: u64 = 0u64
+    while di < cur_ast.decls.len() {
+        match cur_ast.decls[di] {
+            taut_syntax.TopDecl.Cap(cc) => {
+                let cname = cur_ast.idents[cc.name.to_u64()].name
+                match find_cap_decl(base_ast, cname) {
+                    .Some(bc) => {
+                        let added_bits = cc.realm_mask & (bc.realm_mask ^ 0xffu8)
+                        if added_bits != 0u8 {
+                            let d = std.bytes.Bytes.new()
+                            d.push_str(taut_syntax.Realm.mask_str(bc.realm_mask))
+                            d.push_str(" -> ")
+                            d.push_str(taut_syntax.Realm.mask_str(cc.realm_mask))
+                            let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
+                            findings.push(make_finding("RealmWidened", mod_name, cname, cur_file, cc.span.line, detail))
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            taut_syntax.TopDecl.ForeignNpm(cnm) => {
+                let bname = cur_ast.idents[cnm.binding.to_u64()].name
+                if !find_foreign_npm(base_ast, cnm.pkg_name, bname) {
+                    let d = std.bytes.Bytes.new()
+                    d.push_str("added foreign npm ")
+                    d.push_str(cnm.pkg_name)
+                    let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
+                    findings.push(make_finding("ExposureIncreased", mod_name, bname, cur_file, cnm.span.line, detail))
+                }
+            }
+            taut_syntax.TopDecl.ForeignFn(cff) => {
+                let target = cur_ast.path_str(cff.target)
+                match find_foreign_fn_decl(base_ast, target) {
+                    .None => {
+                        findings.push(make_finding("ExposureIncreased", mod_name, target, cur_file, cff.span.line, "added foreign fn"))
+                    }
+                    .Some(bff) => {
+                        let be = extract_foreign_fn_entry(base_ast, bff)
+                        let ce = extract_foreign_fn_entry(cur_ast, cff)
+                        if (be.idempotent == "false" || be.idempotent == "") && ce.idempotent == "true" {
+                            findings.push(make_finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, "idempotent: false -> true"))
+                        }
+                        if (be.access == "write" || be.access == "readwrite") && (ce.access == "read" || ce.access == "readonly") {
+                            let d = std.bytes.Bytes.new()
+                            d.push_str("access: ")
+                            d.push_str(be.access)
+                            d.push_str(" -> ")
+                            d.push_str(ce.access)
+                            let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
+                            findings.push(make_finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, detail))
+                        }
+                        if be.encode != ce.encode && be.encode == "strict" {
+                            findings.push(make_finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, "encode clause weakened"))
+                        }
+                        if be.decode != ce.decode && be.decode == "strict" {
+                            findings.push(make_finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, "decode clause weakened"))
+                        }
+                        if be.cancel != ce.cancel && be.cancel.len() > 0u64 {
+                            findings.push(make_finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, "cancel clause changed"))
+                        }
+                        if be.timeout != ce.timeout && be.timeout.len() > 0u64 {
+                            match parse_leading_u64(be.timeout) {
+                                .Some(bt) => match parse_leading_u64(ce.timeout) {
+                                    .Some(ct) => {
+                                        if ct > bt {
+                                            findings.push(make_finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, "timeout widened"))
+                                        }
+                                    }
+                                    .None => findings.push(make_finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, "timeout changed")),
+                                },
+                                .None => {}
+                            }
+                        }
+                        let ui: u64 = 0u64
+                        while ui < be.uses.len() {
+                            if !str_vec_contains(ce.uses.view_of(), be.uses[ui]) {
+                                let d = std.bytes.Bytes.new()
+                                d.push_str("dropped capability from uses: ")
+                                d.push_str(be.uses[ui])
+                                let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
+                                findings.push(make_finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, detail))
+                            }
+                            ui = ui + 1u64
+                        }
+                    }
+                }
+            }
+            taut_syntax.TopDecl.Fn(cfd) => {
+                let fname = cur_ast.idents[cfd.name.to_u64()].name
+                let cur_unchecked = attr_is(cur_ast, cfd.attrs, "unchecked_export")
+                match find_fn_decl(base_ast, fname) {
+                    .None => {
+                        if cfd.is_export {
+                            findings.push(make_finding("ExposureIncreased", mod_name, fname, cur_file, cfd.span.line, "added exported fn"))
+                        }
+                        if cur_unchecked {
+                            findings.push(make_finding("ExposureIncreased", mod_name, fname, cur_file, cfd.span.line, "added @unchecked_export"))
+                        }
+                    }
+                    .Some(bfd) => {
+                        let base_unchecked = attr_is(base_ast, bfd.attrs, "unchecked_export")
+                        if !bfd.is_export && cfd.is_export {
+                            findings.push(make_finding("ExposureIncreased", mod_name, fname, cur_file, cfd.span.line, "fn became export"))
+                        }
+                        if !base_unchecked && cur_unchecked {
+                            findings.push(make_finding("ExposureIncreased", mod_name, fname, cur_file, cfd.span.line, "added @unchecked_export"))
+                        }
+                        let bsig = fn_sig_compact_str(base_ast, bfd)
+                        let csig = fn_sig_compact_str(cur_ast, cfd)
+                        if bsig != csig {
+                            let d = std.bytes.Bytes.new()
+                            d.push_str(bsig)
+                            d.push_str(" -> ")
+                            d.push_str(csig)
+                            let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
+                            findings.push(make_finding("SignatureChanged", mod_name, fname, cur_file, cfd.span.line, detail))
+                        }
+                        let bctr = fn_contracts_compact_str(base_ast, bfd)
+                        let cctr = fn_contracts_compact_str(cur_ast, cfd)
+                        if bctr != cctr {
+                            let d = std.bytes.Bytes.new()
+                            d.push_str(bctr)
+                            d.push_str(" -> ")
+                            d.push_str(cctr)
+                            let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
+                            findings.push(make_finding("ContractChanged", mod_name, fname, cur_file, cfd.span.line, detail))
+                        }
+                    }
+                }
+            }
+            taut_syntax.TopDecl.Domain(cd) => {
+                let dname = cur_ast.idents[cd.name.to_u64()].name
+                match find_domain_decl(base_ast, dname) {
+                    .Some(bd) => {
+                        let bty = type_compact_str(base_ast, bd.base_type)
+                        let cty = type_compact_str(cur_ast, cd.base_type)
+                        if bty != cty {
+                            let d = std.bytes.Bytes.new()
+                            d.push_str("base type: ")
+                            d.push_str(bty)
+                            d.push_str(" -> ")
+                            d.push_str(cty)
+                            let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
+                            findings.push(make_finding("SignatureChanged", mod_name, dname, cur_file, cd.span.line, detail))
+                        }
+                        let bc = domain_contract_str(base_ast, bd)
+                        let cc = domain_contract_str(cur_ast, cd)
+                        if bc != cc {
+                            let d = std.bytes.Bytes.new()
+                            d.push_str(bc)
+                            d.push_str(" -> ")
+                            d.push_str(cc)
+                            let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
+                            findings.push(make_finding("ContractChanged", mod_name, dname, cur_file, cd.span.line, detail))
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            taut_syntax.TopDecl.Struct(cs) => {
+                let sname = cur_ast.idents[cs.name.to_u64()].name
+                match find_struct_decl(base_ast, sname) {
+                    .Some(bs) => {
+                        let gained: bool = false
+                        let fi: u32 = 0u32
+                        while fi < cs.fields.len {
+                            let fname = cur_ast.idents[cur_ast.field_decls[(cs.fields.start + fi).to_u64()].name.to_u64()].name
+                            if !field_decl_exists(base_ast, bs.fields, fname) {
+                                gained = true
+                            }
+                            fi = fi + 1u32
+                        }
+                        if gained {
+                            let sites = collect_all_rest_sites(all_cur_asts, all_cur_paths, sname, "", base_ast, cur_ast, bs.fields, cs.fields)
+                            if sites.len() > 0u64 {
+                                let f = make_finding("RestPatternAffected", mod_name, sname, cur_file, cs.span.line, "struct gained field(s) matched by `{ .. }` rest pattern")
+                                findings.push(AuditFinding { rest_sites: sites, ..f })
+                            }
+                        }
+                        let binv = invariants_str(base_ast, bs.invariants)
+                        let cinv = invariants_str(cur_ast, cs.invariants)
+                        if binv != cinv {
+                            findings.push(make_finding("ContractChanged", mod_name, sname, cur_file, cs.span.line, "struct invariant changed"))
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            taut_syntax.TopDecl.Adt(ca) => {
+                let aname = cur_ast.idents[ca.name.to_u64()].name
+                match find_adt_decl(base_ast, aname) {
+                    .Some(ba) => {
+                        let vi: u32 = 0u32
+                        while vi < ca.variants.len {
+                            let cv = cur_ast.variants[(ca.variants.start + vi).to_u64()]
+                            if cv.is_record {
+                                let vname = cur_ast.idents[cv.name.to_u64()].name
+                                let bvi: u32 = 0u32
+                                while bvi < ba.variants.len {
+                                    let bv = base_ast.variants[(ba.variants.start + bvi).to_u64()]
+                                    if bv.is_record && base_ast.idents[bv.name.to_u64()].name == vname {
+                                        let gained: bool = false
+                                        let fi: u32 = 0u32
+                                        while fi < cv.record_fields.len {
+                                            let fname = cur_ast.idents[cur_ast.field_decls[(cv.record_fields.start + fi).to_u64()].name.to_u64()].name
+                                            if !field_decl_exists(base_ast, bv.record_fields, fname) {
+                                                gained = true
+                                            }
+                                            fi = fi + 1u32
+                                        }
+                                        if gained {
+                                            let sites = collect_all_rest_sites(all_cur_asts, all_cur_paths, aname, vname, base_ast, cur_ast, bv.record_fields, cv.record_fields)
+                                            if sites.len() > 0u64 {
+                                                let d = std.bytes.Bytes.new()
+                                                d.push_str("variant ")
+                                                d.push_str(vname)
+                                                d.push_str(" gained field(s) matched by `{ .. }` rest pattern")
+                                                let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
+                                                let f = make_finding("RestPatternAffected", mod_name, aname, cur_file, cv.span.line, detail)
+                                                findings.push(AuditFinding { rest_sites: sites, ..f })
+                                            }
+                                        }
+                                    }
+                                    bvi = bvi + 1u32
+                                }
+                            }
+                            vi = vi + 1u32
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            _ => {}
+        }
+        di = di + 1u64
+    }
+
+    // 4. Secret.expose exposure increase check.
+    let btcb = collect_module_tcb(base_ast, "")
+    let ctcb = collect_module_tcb(cur_ast, cur_file)
+    if ctcb.secret_expose_sites.len() > btcb.secret_expose_sites.len() {
+        let d = std.bytes.Bytes.new()
+        d.push_str("Secret.expose sites: ")
+        d.push_u64(btcb.secret_expose_sites.len())
+        d.push_str(" -> ")
+        d.push_u64(ctcb.secret_expose_sites.len())
+        let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
+        findings.push(make_finding("ExposureIncreased", mod_name, "Secret.expose", cur_file, cur_ast.header.span.line, detail))
+    }
+
+    // 5. Wire compatibility findings merged? Keep separate in `wire_compat.blood`,
+    //    exposed cleanly as `diff` + `wire_compat` in JSON.
+    findings
+}
+
+pub fn diff_project_asts(
+    base_asts: [taut_syntax.Ast],
+    cur_asts: [taut_syntax.Ast],
+    cur_paths: [str],
+) -> Vec<AuditFinding> {
+    let all: Vec<AuditFinding> = Vec.new()
+    let ci: u64 = 0u64
+    while ci < cur_asts.len() {
+        let cur = cur_asts[ci]
+        let mname = cur.path_str(cur.header.name)
+        let fpath: view str = if ci < cur_paths.len() { cur_paths[ci] } else { "" }
+        let matched: bool = false
+        let bi: u64 = 0u64
+        while bi < base_asts.len() {
+            let base = base_asts[bi]
+            if base.path_str(base.header.name) == mname {
+                matched = true
+                let fs = diff_module_asts(base, cur, cur_asts, cur_paths)
+                let fi: u64 = 0u64
+                while fi < fs.len() {
+                    all.push(fs[fi].clone())
+                    fi = fi + 1u64
+                }
+                break
+            }
+            bi = bi + 1u64
+        }
+        if !matched {
+            let tcb = collect_module_tcb(cur, fpath)
+            if tcb.foreign_npm.len() > 0u64 || tcb.foreign_fns.len() > 0u64 || tcb.unchecked_exports.len() > 0u64 || tcb.secret_expose_sites.len() > 0u64 || tcb.exported_fns.len() > 0u64 {
+                all.push(make_finding("ExposureIncreased", mname, mname, fpath, cur.header.span.line, "added module with external/FFI/export/secret surface"))
+            }
+        }
+        ci = ci + 1u64
+    }
+    all
+}
+
+pub fn dump_audit_diff_json(findings: [AuditFinding]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < findings.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let f = findings[i]
+        out.push_str("{\"kind\":")
+        push_json_str(mut out, f.kind)
+        out.push_str(",\"module\":")
+        push_json_str(mut out, f.module)
+        out.push_str(",\"symbol\":")
+        push_json_str(mut out, f.symbol)
+        out.push_str(",\"file\":")
+        push_json_str(mut out, f.file)
+        out.push_str(",\"line\":")
+        out.push_u64(f.line.to_u64())
+        out.push_str(",\"detail\":")
+        push_json_str(mut out, f.detail)
+        out.push_str(",\"rest_sites\":[")
+        let ri: u64 = 0u64
+        while ri < f.rest_sites.len() {
+            if ri > 0u64 { out.push_byte(44u8) }
+            let rs = f.rest_sites[ri]
+            out.push_str("{\"module\":")
+            push_json_str(mut out, rs.module)
+            out.push_str(",\"file\":")
+            push_json_str(mut out, rs.file)
+            out.push_str(",\"fn\":")
+            push_json_str(mut out, rs.fn_name)
+            out.push_str(",\"type\":")
+            push_json_str(mut out, rs.type_name)
+            out.push_str(",\"variant\":")
+            push_json_str(mut out, rs.variant_name)
+            out.push_str(",\"line\":")
+            out.push_u64(rs.line.to_u64())
+            out.push_byte(125u8)
+            ri = ri + 1u64
+        }
+        out.push_str("]}")
+        i = i + 1u64
+    }
+    out.push_byte(93u8)
+    out
+}

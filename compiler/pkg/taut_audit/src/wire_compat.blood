@@ -1,0 +1,572 @@
+namespace taut_audit
+
+// Commit 55: Rolling-deploy wire-compatibility checker (`WireIncompatible`).
+// Uses exact `taut_base.BigInt` arithmetic for domain bound narrowing comparisons.
+
+pub struct WireIssue {
+    pub kind: str,
+    pub module: str,
+    pub symbol: str,
+    pub reason: str,
+}
+
+fn make_wire_issue(module: view str, symbol: view str, reason: view str) -> WireIssue {
+    WireIssue {
+        kind: "WireIncompatible",
+        module: module.to_owned(),
+        symbol: symbol.to_owned(),
+        reason: reason.to_owned(),
+    }
+}
+
+fn strip_underscores_and_suffix(raw: view str, strip_dec_suffix: bool) -> str {
+    let b: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let end = b.len()
+    if strip_dec_suffix && end > 0u64 && (b[end - 1u64] == 100u8 || b[end - 1u64] == 68u8) {
+        end = end - 1u64
+    }
+    let i: u64 = 0u64
+    while i < end {
+        if b[i] != 95u8 {
+            out.push_byte(b[i])
+        }
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+}
+
+fn unwrap_expr_paren(ast: taut_syntax.Ast, expr_id: u32) -> u32 {
+    let cur = expr_id
+    let g: u32 = 0u32
+    while g < 16u32 && cur != taut_syntax.NO_ID && cur.to_u64() < ast.exprs.len() {
+        match ast.exprs[cur.to_u64()].kind {
+            taut_syntax.ExprKind.Paren { inner } => { cur = inner; g = g + 1u32 }
+            _ => return cur,
+        }
+    }
+    cur
+}
+
+fn parse_big_int_expr(ast: taut_syntax.Ast, expr_id: u32) -> Option<taut_base.BigInt> {
+    let id = unwrap_expr_paren(ast, expr_id)
+    if id == taut_syntax.NO_ID || id.to_u64() >= ast.exprs.len() {
+        return Option.None
+    }
+    match ast.exprs[id.to_u64()].kind {
+        taut_syntax.ExprKind.IntLit { raw } => {
+            let clean = strip_underscores_and_suffix(raw, false)
+            try { Option.Some(taut_base.BigInt.from_str(clean)?) } catch { _ => Option.None }
+        }
+        taut_syntax.ExprKind.Unary { op, operand } => {
+            match op {
+                taut_syntax.UnOp.Neg => match parse_big_int_expr(ast, operand) {
+                    .Some(v) => Option.Some(v.neg()),
+                    .None => Option.None,
+                },
+                _ => Option.None,
+            }
+        }
+        _ => Option.None,
+    }
+}
+
+fn parse_scaled_dec_str(raw: view str, target_scale: u32) -> Option<taut_base.BigInt> {
+    let clean = strip_underscores_and_suffix(raw, true)
+    let b: [u8] = clean
+    if b.len() == 0u64 { return Option.None }
+    let neg: bool = false
+    let start: u64 = 0u64
+    if b[0] == 45u8 { neg = true; start = 1u64 }
+    else if b[0] == 43u8 { start = 1u64 }
+    let dot_idx: u64 = b.len()
+    let i: u64 = start
+    while i < b.len() {
+        if b[i] == 46u8 {
+            if dot_idx != b.len() { return Option.None }
+            dot_idx = i
+        } else if b[i] < 48u8 || b[i] > 57u8 {
+            return Option.None
+        }
+        i = i + 1u64
+    }
+    let frac_len: u64 = if dot_idx < b.len() { b.len() - dot_idx - 1u64 } else { 0u64 }
+    if frac_len > target_scale.to_u64() {
+        return Option.None
+    }
+    let digits = std.bytes.Bytes.new()
+    if neg { digits.push_byte(45u8) }
+    let j: u64 = start
+    while j < dot_idx {
+        digits.push_byte(b[j])
+        j = j + 1u64
+    }
+    if dot_idx < b.len() {
+        let fj: u64 = dot_idx + 1u64
+        while fj < b.len() {
+            digits.push_byte(b[fj])
+            fj = fj + 1u64
+        }
+    }
+    let pad: u64 = target_scale.to_u64() - frac_len
+    let p: u64 = 0u64
+    while p < pad {
+        digits.push_byte(48u8)
+        p = p + 1u64
+    }
+    let s = try { std.bytes.Bytes.into_str(move digits)? } catch { std.Malformed { .. } => return Option.None }
+    try { Option.Some(taut_base.BigInt.from_str(s)?) } catch { _ => Option.None }
+}
+
+fn parse_big_dec_expr(ast: taut_syntax.Ast, expr_id: u32, target_scale: u32) -> Option<taut_base.BigInt> {
+    let id = unwrap_expr_paren(ast, expr_id)
+    if id == taut_syntax.NO_ID || id.to_u64() >= ast.exprs.len() {
+        return Option.None
+    }
+    match ast.exprs[id.to_u64()].kind {
+        taut_syntax.ExprKind.DecLit { raw } => parse_scaled_dec_str(raw, target_scale),
+        taut_syntax.ExprKind.IntLit { raw } => parse_scaled_dec_str(raw, target_scale),
+        taut_syntax.ExprKind.Unary { op, operand } => {
+            match op {
+                taut_syntax.UnOp.Neg => match parse_big_dec_expr(ast, operand, target_scale) {
+                    .Some(v) => Option.Some(v.neg()),
+                    .None => Option.None,
+                },
+                _ => Option.None,
+            }
+        }
+        _ => Option.None,
+    }
+}
+
+fn extract_decimal_scale(ast: taut_syntax.Ast, ty_id: u32) -> Option<u32> {
+    if ty_id == taut_syntax.NO_ID || ty_id.to_u64() >= ast.types.len() {
+        return Option.None
+    }
+    match ast.types[ty_id.to_u64()].kind {
+        taut_syntax.TypeKind.Named { path, args } => {
+            let nm = last_path_seg(ast, path)
+            if (nm == "Decimal53" || nm == "DecimalBig") && args.len == 1u32 {
+                let a = ast.type_args[args.start.to_u64()]
+                if a.is_int {
+                    let b: [u8] = a.int_raw
+                    let acc: u32 = 0u32
+                    let i: u64 = 0u64
+                    while i < b.len() {
+                        if b[i] >= 48u8 && b[i] <= 57u8 {
+                            acc = acc * 10u32 + (b[i] - 48u8).to_u32()
+                        } else {
+                            return Option.None
+                        }
+                        i = i + 1u64
+                    }
+                    return Option.Some(acc)
+                }
+            }
+            Option.None
+        }
+        _ => Option.None,
+    }
+}
+
+fn find_field_type(ast: taut_syntax.Ast, fields: taut_syntax.SliceRange, fname: view str) -> Option<u32> {
+    let i: u32 = 0u32
+    while i < fields.len {
+        let f = ast.field_decls[(fields.start + i).to_u64()]
+        if ast.idents[f.name.to_u64()].name == fname {
+            return Option.Some(f.ty)
+        }
+        i = i + 1u32
+    }
+    Option.None
+}
+
+fn check_variants_compat(
+    mod_name: view str,
+    type_name: view str,
+    base_ast: taut_syntax.Ast,
+    cur_ast: taut_syntax.Ast,
+    base_vars: taut_syntax.SliceRange,
+    cur_vars: taut_syntax.SliceRange,
+    mut issues: Vec<WireIssue>,
+) {
+    let bvi: u32 = 0u32
+    while bvi < base_vars.len {
+        let bv = base_ast.variants[(base_vars.start + bvi).to_u64()]
+        let vname = base_ast.idents[bv.name.to_u64()].name
+        let sym_b = std.bytes.Bytes.new()
+        sym_b.push_str(type_name)
+        sym_b.push_byte(46u8)
+        sym_b.push_str(vname)
+        let sym = try { std.bytes.Bytes.into_str(move sym_b)? } catch { std.Malformed { .. } => "" }
+
+        let found: bool = false
+        let cvi: u32 = 0u32
+        while cvi < cur_vars.len {
+            let cv = cur_ast.variants[(cur_vars.start + cvi).to_u64()]
+            if cur_ast.idents[cv.name.to_u64()].name == vname {
+                found = true
+                if bv.is_tuple != cv.is_tuple || bv.is_record != cv.is_record {
+                    issues.push(make_wire_issue(mod_name, sym, "variant payload shape changed"))
+                } else if bv.is_tuple {
+                    if bv.tuple_types.len != cv.tuple_types.len {
+                        issues.push(make_wire_issue(mod_name, sym, "variant tuple arity changed"))
+                    } else {
+                        let ti: u32 = 0u32
+                        while ti < bv.tuple_types.len {
+                            let bt = type_compact_str(base_ast, base_ast.id_pool[(bv.tuple_types.start + ti).to_u64()])
+                            let ct = type_compact_str(cur_ast, cur_ast.id_pool[(cv.tuple_types.start + ti).to_u64()])
+                            if bt != ct {
+                                issues.push(make_wire_issue(mod_name, sym, "variant tuple payload type changed"))
+                            }
+                            ti = ti + 1u32
+                        }
+                    }
+                } else if bv.is_record {
+                    let bfi: u32 = 0u32
+                    while bfi < bv.record_fields.len {
+                        let bf = base_ast.field_decls[(bv.record_fields.start + bfi).to_u64()]
+                        let fname = base_ast.idents[bf.name.to_u64()].name
+                        match find_field_type(cur_ast, cv.record_fields, fname) {
+                            .None => {
+                                let r = std.bytes.Bytes.new()
+                                r.push_str("removed field '")
+                                r.push_str(fname)
+                                r.push_byte(39u8)
+                                issues.push(make_wire_issue(mod_name, sym, try { std.bytes.Bytes.into_str(move r)? } catch { std.Malformed { .. } => "" }))
+                            }
+                            .Some(cty) => {
+                                let bt = type_compact_str(base_ast, bf.ty)
+                                let ct = type_compact_str(cur_ast, cty)
+                                if bt != ct {
+                                    let r = std.bytes.Bytes.new()
+                                    r.push_str("field '")
+                                    r.push_str(fname)
+                                    r.push_str("' type changed: ")
+                                    r.push_str(bt)
+                                    r.push_str(" -> ")
+                                    r.push_str(ct)
+                                    issues.push(make_wire_issue(mod_name, sym, try { std.bytes.Bytes.into_str(move r)? } catch { std.Malformed { .. } => "" }))
+                                }
+                            }
+                        }
+                        bfi = bfi + 1u32
+                    }
+                }
+                break
+            }
+            cvi = cvi + 1u32
+        }
+        if !found {
+            issues.push(make_wire_issue(mod_name, sym, "removed variant"))
+        }
+        bvi = bvi + 1u32
+    }
+}
+
+pub fn check_module_wire_compat(base_ast: taut_syntax.Ast, cur_ast: taut_syntax.Ast) -> Vec<WireIssue> {
+    let mod_name = cur_ast.path_str(cur_ast.header.name)
+    let issues: Vec<WireIssue> = Vec.new()
+
+    let di: u64 = 0u64
+    while di < base_ast.decls.len() {
+        match base_ast.decls[di] {
+            taut_syntax.TopDecl.Domain(bd) => {
+                if bd.is_pub {
+                    let dname = base_ast.idents[bd.name.to_u64()].name
+                    let matched: bool = false
+                    let ci: u64 = 0u64
+                    while ci < cur_ast.decls.len() {
+                        match cur_ast.decls[ci] {
+                            taut_syntax.TopDecl.Domain(cd) => {
+                                if cur_ast.idents[cd.name.to_u64()].name == dname {
+                                    matched = true
+                                    let b_scale = extract_decimal_scale(base_ast, bd.base_type)
+                                    let c_scale = extract_decimal_scale(cur_ast, cd.base_type)
+                                    let scale_changed: bool = false
+                                    match b_scale {
+                                        .Some(bs) => match c_scale {
+                                            .Some(cs) => {
+                                                if bs != cs {
+                                                    scale_changed = true
+                                                    let r = std.bytes.Bytes.new()
+                                                    r.push_str("decimal scale changed from ")
+                                                    r.push_u64(bs.to_u64())
+                                                    r.push_str(" to ")
+                                                    r.push_u64(cs.to_u64())
+                                                    issues.push(make_wire_issue(mod_name, dname, try { std.bytes.Bytes.into_str(move r)? } catch { std.Malformed { .. } => "" }))
+                                                }
+                                            }
+                                            .None => {
+                                                scale_changed = true
+                                                issues.push(make_wire_issue(mod_name, dname, "domain base type changed from Decimal"))
+                                            }
+                                        },
+                                        .None => {
+                                            let bt = type_compact_str(base_ast, bd.base_type)
+                                            let ct = type_compact_str(cur_ast, cd.base_type)
+                                            if bt != ct {
+                                                let r = std.bytes.Bytes.new()
+                                                r.push_str("domain base type changed: ")
+                                                r.push_str(bt)
+                                                r.push_str(" -> ")
+                                                r.push_str(ct)
+                                                issues.push(make_wire_issue(mod_name, dname, try { std.bytes.Bytes.into_str(move r)? } catch { std.Malformed { .. } => "" }))
+                                            }
+                                        }
+                                    }
+                                    if !scale_changed {
+                                        if !bd.has_range && cd.has_range {
+                                            issues.push(make_wire_issue(mod_name, dname, "domain range narrowed (added bound)"))
+                                        } else if bd.has_range && cd.has_range {
+                                            match b_scale {
+                                                .Some(sc) => {
+                                                    match parse_big_dec_expr(base_ast, bd.range_min, sc) {
+                                                        .Some(bmin) => match parse_big_dec_expr(cur_ast, cd.range_min, sc) {
+                                                            .Some(cmin) => {
+                                                                if cmin.cmp(bmin) > 0i32 {
+                                                                    issues.push(make_wire_issue(mod_name, dname, "domain lower bound narrowed"))
+                                                                }
+                                                            }
+                                                            .None => {}
+                                                        },
+                                                        .None => {}
+                                                    }
+                                                    match parse_big_dec_expr(base_ast, bd.range_max, sc) {
+                                                        .Some(bmax) => match parse_big_dec_expr(cur_ast, cd.range_max, sc) {
+                                                            .Some(cmax) => {
+                                                                if cmax.cmp(bmax) < 0i32 {
+                                                                    issues.push(make_wire_issue(mod_name, dname, "domain upper bound narrowed"))
+                                                                }
+                                                            }
+                                                            .None => {}
+                                                        },
+                                                        .None => {}
+                                                    }
+                                                }
+                                                .None => {
+                                                    match parse_big_int_expr(base_ast, bd.range_min) {
+                                                        .Some(bmin) => match parse_big_int_expr(cur_ast, cd.range_min) {
+                                                            .Some(cmin) => {
+                                                                if cmin.cmp(bmin) > 0i32 {
+                                                                    issues.push(make_wire_issue(mod_name, dname, "domain lower bound narrowed"))
+                                                                }
+                                                            }
+                                                            .None => {}
+                                                        },
+                                                        .None => {}
+                                                    }
+                                                    match parse_big_int_expr(base_ast, bd.range_max) {
+                                                        .Some(bmax) => match parse_big_int_expr(cur_ast, cd.range_max) {
+                                                            .Some(cmax) => {
+                                                                if cmax.cmp(bmax) < 0i32 {
+                                                                    issues.push(make_wire_issue(mod_name, dname, "domain upper bound narrowed"))
+                                                                }
+                                                            }
+                                                            .None => {}
+                                                        },
+                                                        .None => {}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    break
+                                }
+                            }
+                            _ => {}
+                        }
+                        ci = ci + 1u64
+                    }
+                    if !matched {
+                        issues.push(make_wire_issue(mod_name, dname, "removed public domain"))
+                    }
+                }
+            }
+            taut_syntax.TopDecl.Struct(bs) => {
+                if bs.is_pub {
+                    let sname = base_ast.idents[bs.name.to_u64()].name
+                    let matched: bool = false
+                    let ci: u64 = 0u64
+                    while ci < cur_ast.decls.len() {
+                        match cur_ast.decls[ci] {
+                            taut_syntax.TopDecl.Struct(cs) => {
+                                if cur_ast.idents[cs.name.to_u64()].name == sname {
+                                    matched = true
+                                    let bfi: u32 = 0u32
+                                    while bfi < bs.fields.len {
+                                        let bf = base_ast.field_decls[(bs.fields.start + bfi).to_u64()]
+                                        let fname = base_ast.idents[bf.name.to_u64()].name
+                                        match find_field_type(cur_ast, cs.fields, fname) {
+                                            .None => {
+                                                let r = std.bytes.Bytes.new()
+                                                r.push_str("removed field '")
+                                                r.push_str(fname)
+                                                r.push_byte(39u8)
+                                                issues.push(make_wire_issue(mod_name, sname, try { std.bytes.Bytes.into_str(move r)? } catch { std.Malformed { .. } => "" }))
+                                            }
+                                            .Some(cty) => {
+                                                let bt = type_compact_str(base_ast, bf.ty)
+                                                let ct = type_compact_str(cur_ast, cty)
+                                                if bt != ct {
+                                                    let r = std.bytes.Bytes.new()
+                                                    r.push_str("field '")
+                                                    r.push_str(fname)
+                                                    r.push_str("' type changed: ")
+                                                    r.push_str(bt)
+                                                    r.push_str(" -> ")
+                                                    r.push_str(ct)
+                                                    issues.push(make_wire_issue(mod_name, sname, try { std.bytes.Bytes.into_str(move r)? } catch { std.Malformed { .. } => "" }))
+                                                }
+                                            }
+                                        }
+                                        bfi = bfi + 1u32
+                                    }
+                                    break
+                                }
+                            }
+                            _ => {}
+                        }
+                        ci = ci + 1u64
+                    }
+                    if !matched {
+                        issues.push(make_wire_issue(mod_name, sname, "removed public struct"))
+                    }
+                }
+            }
+            taut_syntax.TopDecl.Adt(ba) => {
+                if ba.is_pub {
+                    let aname = base_ast.idents[ba.name.to_u64()].name
+                    let matched: bool = false
+                    let ci: u64 = 0u64
+                    while ci < cur_ast.decls.len() {
+                        match cur_ast.decls[ci] {
+                            taut_syntax.TopDecl.Adt(ca) => {
+                                if cur_ast.idents[ca.name.to_u64()].name == aname {
+                                    matched = true
+                                    check_variants_compat(mod_name, aname, base_ast, cur_ast, ba.variants, ca.variants, mut issues)
+                                    break
+                                }
+                            }
+                            _ => {}
+                        }
+                        ci = ci + 1u64
+                    }
+                    if !matched {
+                        issues.push(make_wire_issue(mod_name, aname, "removed public ADT"))
+                    }
+                }
+            }
+            taut_syntax.TopDecl.Error(be) => {
+                if be.is_pub {
+                    let ename = base_ast.idents[be.name.to_u64()].name
+                    let matched: bool = false
+                    let ci: u64 = 0u64
+                    while ci < cur_ast.decls.len() {
+                        match cur_ast.decls[ci] {
+                            taut_syntax.TopDecl.Error(ce) => {
+                                if cur_ast.idents[ce.name.to_u64()].name == ename {
+                                    matched = true
+                                    check_variants_compat(mod_name, ename, base_ast, cur_ast, be.variants, ce.variants, mut issues)
+                                    break
+                                }
+                            }
+                            _ => {}
+                        }
+                        ci = ci + 1u64
+                    }
+                    if !matched {
+                        issues.push(make_wire_issue(mod_name, ename, "removed public error type"))
+                    }
+                }
+            }
+            taut_syntax.TopDecl.Fn(bfd) => {
+                if bfd.is_pub && bfd.is_export {
+                    let fname = base_ast.idents[bfd.name.to_u64()].name
+                    let matched: bool = false
+                    let ci: u64 = 0u64
+                    while ci < cur_ast.decls.len() {
+                        match cur_ast.decls[ci] {
+                            taut_syntax.TopDecl.Fn(cfd) => {
+                                if cur_ast.idents[cfd.name.to_u64()].name == fname {
+                                    matched = true
+                                    if !cfd.is_pub || !cfd.is_export {
+                                        issues.push(make_wire_issue(mod_name, fname, "removed pub export fn"))
+                                    } else {
+                                        let bsig = fn_sig_compact_str(base_ast, bfd)
+                                        let csig = fn_sig_compact_str(cur_ast, cfd)
+                                        if bsig != csig {
+                                            let r = std.bytes.Bytes.new()
+                                            r.push_str("pub export fn signature changed: ")
+                                            r.push_str(bsig)
+                                            r.push_str(" -> ")
+                                            r.push_str(csig)
+                                            issues.push(make_wire_issue(mod_name, fname, try { std.bytes.Bytes.into_str(move r)? } catch { std.Malformed { .. } => "" }))
+                                        }
+                                    }
+                                    break
+                                }
+                            }
+                            _ => {}
+                        }
+                        ci = ci + 1u64
+                    }
+                    if !matched {
+                        issues.push(make_wire_issue(mod_name, fname, "removed pub export fn"))
+                    }
+                }
+            }
+            _ => {}
+        }
+        di = di + 1u64
+    }
+
+    issues
+}
+
+pub fn check_project_wire_compat(base_asts: [taut_syntax.Ast], cur_asts: [taut_syntax.Ast]) -> Vec<WireIssue> {
+    let all: Vec<WireIssue> = Vec.new()
+    let bi: u64 = 0u64
+    while bi < base_asts.len() {
+        let base = base_asts[bi]
+        let mname = base.path_str(base.header.name)
+        let ci: u64 = 0u64
+        while ci < cur_asts.len() {
+            let cur = cur_asts[ci]
+            if cur.path_str(cur.header.name) == mname {
+                let ws = check_module_wire_compat(base, cur)
+                let wi: u64 = 0u64
+                while wi < ws.len() {
+                    all.push(ws[wi].clone())
+                    wi = wi + 1u64
+                }
+                break
+            }
+            ci = ci + 1u64
+        }
+        bi = bi + 1u64
+    }
+    all
+}
+
+pub fn dump_wire_compat_json(issues: [WireIssue]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < issues.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let w = issues[i]
+        out.push_str("{\"kind\":")
+        push_json_str(mut out, w.kind)
+        out.push_str(",\"module\":")
+        push_json_str(mut out, w.module)
+        out.push_str(",\"symbol\":")
+        push_json_str(mut out, w.symbol)
+        out.push_str(",\"reason\":")
+        push_json_str(mut out, w.reason)
+        out.push_byte(125u8)
+        i = i + 1u64
+    }
+    out.push_byte(93u8)
+    out
+}
