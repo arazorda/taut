@@ -122,6 +122,8 @@ export type TypeErrorCode =
   | "TypeMismatch"
   | "NonEqType"
   | "NonOrdType"
+  | "NonHashType"
+  | "UnknownTrait"
   | "AmbiguousConstructor"
   | "UnknownConstructor"
   | "InvalidTupleIndex"
@@ -236,6 +238,7 @@ export interface NarrowingObligation {
   readonly expr: Expr;
   readonly targetDomain: DomainTy;
   readonly path?: string;
+  readonly role?: "param" | "return" | "value";
   readonly span: Span;
 }
 
@@ -269,6 +272,7 @@ export interface CheckedModule {
   readonly narrowings: readonly NarrowingObligation[];
   readonly opaqueObligations: readonly OpaqueObligation[];
   readonly fnSigs: ReadonlyMap<FnDecl, FnSig>;
+  readonly topLevelLetOrder?: readonly string[];
 }
 
 export interface CheckedProgram {
@@ -300,6 +304,66 @@ export function makeOutcomeTy(okTy: Ty, errTy: Ty): AdtTy {
     args: [okTy, errTy],
     isOpen: false,
   };
+}
+
+export function makeArrayBuilderTy(elemTy: Ty): OpaqueTy {
+  return {
+    kind: "Opaque",
+    moduleName: "Core.ArrayBuilder",
+    name: "ArrayBuilder",
+    args: [elemTy],
+  };
+}
+
+function isArrayBuilderTy(ty: Ty): ty is OpaqueTy & { readonly moduleName: "Core.ArrayBuilder"; readonly name: "ArrayBuilder" } {
+  return ty.kind === "Opaque" && ty.moduleName === "Core.ArrayBuilder" && ty.name === "ArrayBuilder" && ty.args.length === 1;
+}
+
+function isInferVar(ty: Ty): ty is { readonly kind: "TypeVar"; readonly name: string; readonly inference: true } {
+  return ty.kind === "TypeVar" && ty.inference === true;
+}
+
+function containsInferVar(ty: Ty, visited?: Set<Ty>): boolean {
+  switch (ty.kind) {
+    case "TypeVar":
+      return ty.inference === true;
+    case "Array":
+      return containsInferVar(ty.element, visited);
+    case "Tuple": {
+      const seen = visited ?? new Set<Ty>();
+      if (seen.has(ty)) return false;
+      seen.add(ty);
+      return ty.elements.some((e) => containsInferVar(e, seen));
+    }
+    case "Record": {
+      const seen = visited ?? new Set<Ty>();
+      if (seen.has(ty)) return false;
+      seen.add(ty);
+      for (const v of ty.fields.values()) {
+        if (containsInferVar(v, seen)) return true;
+      }
+      return false;
+    }
+    case "Opaque":
+    case "Struct":
+    case "Adt": {
+      if (ty.args.length === 0) return false;
+      const seen = visited ?? new Set<Ty>();
+      if (seen.has(ty)) return false;
+      seen.add(ty);
+      return ty.args.some((a) => containsInferVar(a, seen));
+    }
+    case "Fn": {
+      const seen = visited ?? new Set<Ty>();
+      if (seen.has(ty)) return false;
+      seen.add(ty);
+      return ty.params.some((p) => containsInferVar(p, seen)) || containsInferVar(ty.returnType, seen);
+    }
+    case "Secret":
+      return containsInferVar(ty.inner, visited);
+    default:
+      return false;
+  }
 }
 
 export function formatType(ty: Ty): string {
@@ -405,29 +469,56 @@ function substituteTy(ty: Ty, subst: ReadonlyMap<string, Ty>): Ty {
   switch (ty.kind) {
     case "TypeVar":
       return subst.get(ty.name) ?? ty;
-    case "Array":
-      return { kind: "Array", element: substituteTy(ty.element, subst) };
-    case "Tuple":
-      return { kind: "Tuple", elements: ty.elements.map((e) => substituteTy(e, subst)) };
+    case "Array": {
+      const el = substituteTy(ty.element, subst);
+      return el === ty.element ? ty : { kind: "Array", element: el };
+    }
+    case "Tuple": {
+      let changed = false;
+      const elems = ty.elements.map((e) => {
+        const ne = substituteTy(e, subst);
+        if (ne !== e) changed = true;
+        return ne;
+      });
+      return changed ? { kind: "Tuple", elements: elems } : ty;
+    }
     case "Record": {
+      let changed = false;
       const m = new Map<string, Ty>();
-      for (const [k, v] of ty.fields) m.set(k, substituteTy(v, subst));
-      return { kind: "Record", fields: m };
+      for (const [k, v] of ty.fields) {
+        const nv = substituteTy(v, subst);
+        if (nv !== v) changed = true;
+        m.set(k, nv);
+      }
+      return changed ? { kind: "Record", fields: m } : ty;
     }
     case "Opaque":
-      return { ...ty, args: ty.args.map((a) => substituteTy(a, subst)) };
     case "Struct":
-      return { ...ty, args: ty.args.map((a) => substituteTy(a, subst)) };
-    case "Adt":
-      return { ...ty, args: ty.args.map((a) => substituteTy(a, subst)) };
-    case "Fn":
-      return {
-        ...ty,
-        params: ty.params.map((p) => substituteTy(p, subst)),
-        returnType: substituteTy(ty.returnType, subst),
-      };
-    case "Secret":
-      return { kind: "Secret", inner: substituteTy(ty.inner, subst) };
+    case "Adt": {
+      if (ty.args.length === 0) return ty;
+      let changed = false;
+      const args = ty.args.map((a) => {
+        const na = substituteTy(a, subst);
+        if (na !== a) changed = true;
+        return na;
+      });
+      return changed ? { ...ty, args } : ty;
+    }
+    case "Fn": {
+      let changed = false;
+      const params = ty.params.map((p) => {
+        const np = substituteTy(p, subst);
+        if (np !== p) changed = true;
+        return np;
+      });
+      const ret = substituteTy(ty.returnType, subst);
+      if (ret !== ty.returnType) changed = true;
+      return changed ? { ...ty, params, returnType: ret } : ty;
+    }
+    case "Secret": {
+      const inner = substituteTy(ty.inner, subst);
+      return inner === ty.inner ? ty : { kind: "Secret", inner };
+    }
     default:
       return ty;
   }
@@ -436,7 +527,7 @@ function substituteTy(ty: Ty, subst: ReadonlyMap<string, Ty>): Ty {
 function collectTypeVars(ty: Ty, out: Set<string>): void {
   switch (ty.kind) {
     case "TypeVar":
-      out.add(ty.name);
+      if (!ty.inference) out.add(ty.name);
       return;
     case "Array":
       collectTypeVars(ty.element, out);
@@ -465,10 +556,25 @@ function collectTypeVars(ty: Ty, out: Set<string>): void {
 }
 
 function unifyGeneric(pattern: Ty, actual: Ty, subst: Map<string, Ty>): boolean {
+  // Never bind an inference var to another outer inference var
+  if (isInferVar(actual)) return true;
+
   if (pattern.kind === "TypeVar") {
+    // N1: ONLY inference variables may be unified; rigid TypeVars match ONLY themselves!
+    if (!pattern.inference) {
+      return actual.kind === "TypeVar" && !actual.inference && pattern.name === actual.name;
+    }
     const existing = subst.get(pattern.name);
     if (existing === undefined) {
       subst.set(pattern.name, actual);
+      return true;
+    }
+    if (existing.kind === "Never") {
+      subst.set(pattern.name, actual);
+      return true;
+    }
+    if (actual.kind === "Never") return true;
+    if (existing.kind === "Domain" && actual.kind === "Domain" && existing.moduleName === actual.moduleName && existing.name === actual.name) {
       return true;
     }
     return typeEqualsStrict(existing, actual);
@@ -476,6 +582,10 @@ function unifyGeneric(pattern: Ty, actual: Ty, subst: Map<string, Ty>): boolean 
   if (actual.kind === "Never") return true;
   if (pattern.kind !== actual.kind) return false;
   switch (pattern.kind) {
+    case "Domain": {
+      const ad = actual as DomainTy;
+      return pattern.moduleName === ad.moduleName && pattern.name === ad.name;
+    }
     case "Array":
       return unifyGeneric(pattern.element, (actual as typeof pattern).element, subst);
     case "Tuple": {
@@ -484,6 +594,16 @@ function unifyGeneric(pattern: Ty, actual: Ty, subst: Map<string, Ty>): boolean 
         pattern.elements.length === at.elements.length &&
         pattern.elements.every((e, i) => unifyGeneric(e, at.elements[i]!, subst))
       );
+    }
+    case "Record": {
+      // N3: Record unification so `{ x: a }` binds `a` and checks `where` bounds!
+      const ar = actual as typeof pattern;
+      if (pattern.fields.size !== ar.fields.size) return false;
+      for (const [k, pv] of pattern.fields) {
+        const av = ar.fields.get(k);
+        if (av === undefined || !unifyGeneric(pv, av, subst)) return false;
+      }
+      return true;
     }
     case "Adt":
     case "Struct":
@@ -736,6 +856,43 @@ function createCoreStdlibRegistry(): Map<string, ModuleInterface> {
     values: new Map([["MAX_LEN", { isPub: true, type: TY_INT }]]),
   });
 
+  // Core.ArrayBuilder (scoped builder for `Array.build`)
+  const builderA: Ty = makeArrayBuilderTy(tvA);
+  reg.set("Core.ArrayBuilder", {
+    moduleName: "Core.ArrayBuilder",
+    realm: "shared",
+    effectiveRealm: "shared",
+    domains: new Map(),
+    opaques: new Map(),
+    structs: new Map(),
+    adts: new Map(),
+    errors: new Map(),
+    fns: new Map([
+      [
+        "push",
+        makeBuiltinFn(
+          "Core.ArrayBuilder",
+          "push",
+          [
+            { name: "b", positional: true, type: builderA },
+            { name: "item", positional: true, type: tvA },
+          ],
+          TY_UNIT,
+        ),
+      ],
+      [
+        "len",
+        makeBuiltinFn(
+          "Core.ArrayBuilder",
+          "len",
+          [{ name: "b", positional: true, type: builderA }],
+          TY_INT,
+        ),
+      ],
+    ]),
+    values: new Map(),
+  });
+
   // Core.Decimal (mul_int / mul / div have specialized polymorphic scale-checking handlers)
   reg.set("Core.Decimal", {
     moduleName: "Core.Decimal",
@@ -851,9 +1008,12 @@ const BUILTIN_TYPE_NAMES: ReadonlySet<string> = new Set([
   "Never",
   "RoundingMode",
   "Array",
+  "ArrayBuilder",
   "Secret",
   "Outcome",
 ]);
+
+const VALID_TRAITS: ReadonlySet<string> = new Set(["Eq", "Ord", "Hash", "Debug"]);
 
 const BUILTIN_CAPABILITIES: ReadonlyMap<string, readonly Realm[]> = new Map<string, readonly Realm[]>([
   ["Async", ["shared", "server", "client"]],
@@ -892,6 +1052,32 @@ export function isRealmImportAllowed(importer: Realm | null, imported: Realm | n
 // Typechecker Implementation
 // ============================================================================
 
+type Variance = "Bivariant" | "Covariant" | "Contravariant" | "Invariant";
+
+function combineVariance(a: Variance, b: Variance): Variance {
+  if (a === "Bivariant") return b;
+  if (b === "Bivariant") return a;
+  if (a === b) return a;
+  return "Invariant";
+}
+
+function flipVariance(v: Variance): Variance {
+  if (v === "Covariant") return "Contravariant";
+  if (v === "Contravariant") return "Covariant";
+  return v;
+}
+
+function composeVariance(outer: Variance, inner: Variance): Variance {
+  if (outer === "Bivariant" || inner === "Bivariant") return "Bivariant";
+  if (outer === "Invariant" || inner === "Invariant") return "Invariant";
+  if (outer === "Covariant") return inner;
+  return flipVariance(inner);
+}
+
+function isArithOp(op: string): boolean {
+  return op === "+" || op === "-" || op === "*" || op === "/" || op === "%";
+}
+
 interface LocalScope {
   readonly parent: LocalScope | null;
   readonly bindings: Map<string, Ty>;
@@ -928,9 +1114,21 @@ export class ModuleTypechecker implements PatternTypeLookup {
   private readonly narrowings: NarrowingObligation[] = [];
   private readonly opaqueObligations: OpaqueObligation[] = [];
   private readonly fnSigs = new Map<FnDecl, FnSig>();
+  private topLevelLetOrder: readonly string[] = [];
+
+  /** Performance caches & inference/obligation tracking. */
+  private declsResolved = false;
+  private inferCounter = 0;
+  private readonly builderInferMap = new Map<string, Ty>();
+  private readonly variantsCache = new WeakMap<Ty, readonly ResolvedVariantInfo[] | null>();
+  private readonly structFieldsCache = new WeakMap<StructTy, ReadonlyMap<string, Ty> | null>();
+  private readonly varianceCache = new Map<string, { readonly variances: readonly Variance[]; readonly underFn: readonly boolean[] }>();
+  private readonly recordedNarrowingKeys = new WeakMap<Expr, Set<string>>();
+  private readonly recordedOpaqueKeys = new WeakMap<Expr, Set<string>>();
 
   private inContract = false;
   private currentFn: FnContext | null = null;
+  private currentTypeParams: ReadonlySet<string> = new Set();
   private currentWhereBounds: ReadonlyMap<string, ReadonlySet<string>> = new Map();
   private activeTryErrors: ErrorTy[] | null = null;
   private propagatedFailsSeen = false;
@@ -942,9 +1140,89 @@ export class ModuleTypechecker implements PatternTypeLookup {
     this.registry = registry;
   }
 
+  private freshInferVar(baseName: string): Extract<Ty, { kind: "TypeVar" }> {
+    return { kind: "TypeVar", name: `?${baseName}#${++this.inferCounter}`, inference: true };
+  }
+
+  private instantiateTypeParams(typeParams: readonly string[]): {
+    readonly paramToInfer: Map<string, Extract<Ty, { kind: "TypeVar" }>>;
+    readonly subst: Map<string, Ty>;
+  } {
+    const paramToInfer = new Map<string, Extract<Ty, { kind: "TypeVar" }>>();
+    const subst = new Map<string, Ty>();
+    for (const tp of typeParams) {
+      const iv = this.freshInferVar(tp);
+      paramToInfer.set(tp, iv);
+      subst.set(tp, iv);
+    }
+    return { paramToInfer, subst };
+  }
+
+  private resolveBuilderInfer(ty: Ty): Ty {
+    if (isInferVar(ty)) {
+      return this.builderInferMap.get(ty.name) ?? ty;
+    }
+    return ty;
+  }
+
+  private recordNarrowing(
+    expr: Expr,
+    targetDomain: DomainTy,
+    span: Span,
+    path: string | null = null,
+    role: "param" | "return" | "value" = "value",
+  ): void {
+    if (this.inContract) return;
+    let seen = this.recordedNarrowingKeys.get(expr);
+    const key = `${targetDomain.moduleName}.${targetDomain.name}|${path ?? ""}|${role}`;
+    if (seen !== undefined && seen.has(key)) return;
+    if (seen === undefined) {
+      seen = new Set();
+      this.recordedNarrowingKeys.set(expr, seen);
+    }
+    seen.add(key);
+    this.narrowings.push(
+      path !== null
+        ? { expr, targetDomain, path, role, span }
+        : { expr, targetDomain, role, span },
+    );
+  }
+
+  private recordOpaqueObligation(
+    expr: Expr,
+    targetOpaque: OpaqueTy,
+    span: Span,
+    path: string | null = null,
+  ): void {
+    if (this.inContract) return;
+    let seen = this.recordedOpaqueKeys.get(expr);
+    const key = `${targetOpaque.moduleName}.${targetOpaque.name}|${path ?? ""}`;
+    if (seen !== undefined && seen.has(key)) return;
+    if (seen === undefined) {
+      seen = new Set();
+      this.recordedOpaqueKeys.set(expr, seen);
+    }
+    seen.add(key);
+    this.opaqueObligations.push(
+      path !== null
+        ? { expr, targetOpaque, path, span }
+        : { expr, targetOpaque, span },
+    );
+  }
+
   check(): CheckedModule {
+    // N10: User modules cannot declare `module Core` or `module Core.*` (reserved stdlib namespace)
+    if (this.moduleName === "Core" || this.moduleName.startsWith("Core.")) {
+      throw new TautTypeError(
+        "DuplicateDecl",
+        `Module '${this.moduleName}' cannot use the reserved 'Core.*' standard library namespace`,
+        this.mod.header.name.span,
+      );
+    }
+
     this.resolveImports();
     this.collectDeclarations();
+    this.declsResolved = true;
     this.checkDeclarationBodies();
 
     const iface: ModuleInterface = {
@@ -968,6 +1246,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
       narrowings: this.narrowings,
       opaqueObligations: this.opaqueObligations,
       fnSigs: this.fnSigs,
+      topLevelLetOrder: this.topLevelLetOrder,
     };
   }
 
@@ -1140,6 +1419,15 @@ export class ModuleTypechecker implements PatternTypeLookup {
           break;
         }
         case "FnDecl":
+          // N6: Fail closed on `remote fn` in Phase 0A (matching `view` and `foreign`)
+          if (decl.modifier === "remote") {
+            throw new TautTypeError(
+              "UnsupportedDeclaration",
+              `Declaration 'remote fn ${decl.name.name}' is not supported in Phase 0A`,
+              decl.span,
+            );
+          }
+          break;
         case "LetDecl":
           break;
         case "ViewDecl":
@@ -1451,6 +1739,13 @@ export class ModuleTypechecker implements PatternTypeLookup {
     for (const wb of decl.whereBounds) {
       const existing = whereBounds.get(wb.typeVar.name) ?? [];
       for (const tr of wb.traits) {
+        if (!VALID_TRAITS.has(tr.name)) {
+          throw new TautTypeError(
+            "UnknownTrait",
+            `Unknown trait '${tr.name}' in \`where\` clause (valid traits: Eq, Ord, Hash, Debug)`,
+            tr.span,
+          );
+        }
         if (!existing.includes(tr.name)) existing.push(tr.name);
       }
       whereBounds.set(wb.typeVar.name, existing);
@@ -1660,6 +1955,10 @@ export class ModuleTypechecker implements PatternTypeLookup {
           const typeArgs = this.expectTypeOnlyArgs(name, 1, args, span, boundTypeParams, allowFreeTypeVars);
           return { kind: "Array", element: typeArgs[0]! };
         }
+        case "ArrayBuilder": {
+          const typeArgs = this.expectTypeOnlyArgs(name, 1, args, span, boundTypeParams, allowFreeTypeVars);
+          return makeArrayBuilderTy(typeArgs[0]!);
+        }
         case "Secret": {
           const typeArgs = this.expectTypeOnlyArgs(name, 1, args, span, boundTypeParams, allowFreeTypeVars);
           return { kind: "Secret", inner: typeArgs[0]! };
@@ -1796,15 +2095,40 @@ export class ModuleTypechecker implements PatternTypeLookup {
   // ==========================================================================
 
   private checkDeclarationBodies(): void {
-    // M5: Reject cyclic non-function top-level `let` definitions (SPEC §3.1) and sort in dep order
+    // M5 / N7 / N8: Reject direct and indirect cyclic non-function top-level `let` definitions
+    // (including cycles through local `fn`s and lambdas) and record topological init order!
     const topLets = new Map<string, LetDecl>();
+    const topFns = new Map<string, FnDecl>();
     for (const decl of this.mod.decls) {
       if (decl.kind === "LetDecl") topLets.set(decl.name.name, decl);
+      else if (decl.kind === "FnDecl") topFns.set(decl.name.name, decl);
     }
-    const letOrder = this.sortTopLevelLets(topLets);
+    const letOrder = this.sortTopLevelLets(topLets, topFns);
+    this.topLevelLetOrder = letOrder;
 
+    // Check top-level `let` values in dependency order BEFORE type invariants and function bodies
+    // so invariants referencing unannotated top-level `let` bindings resolve cleanly!
+    for (const letName of letOrder) {
+      const decl = topLets.get(letName)!;
+      const expected = this.values.get(decl.name.name)?.type ?? null;
+      const actual = this.checkExpr(decl.value, this.makeScope([]), expected);
+      if (expected !== null) {
+        this.assertAssignable(decl.value, actual, expected, decl.value.span);
+      } else {
+        this.values.set(decl.name.name, { isPub: decl.isPub, type: actual });
+      }
+    }
+
+    const hasTopSelf = this.fns.has("self") || this.values.has("self");
     for (const decl of this.mod.decls) {
       if (decl.kind === "DomainDecl") {
+        if (decl.invariants.length > 0 && hasTopSelf) {
+          throw new TautTypeError(
+            "VariableShadowingForbidden",
+            "Top-level declaration 'self' conflicts with `self` binding inside `invariant` clause",
+            decl.invariants[0]!.span,
+          );
+        }
         const def = this.domains.get(decl.name.name)!;
         const selfTy: DomainTy = {
           kind: "Domain",
@@ -1819,6 +2143,13 @@ export class ModuleTypechecker implements PatternTypeLookup {
           this.checkContractBool(inv, this.makeScope([["self", selfTy]]));
         }
       } else if (decl.kind === "OpaqueTypeDecl") {
+        if (decl.invariants.length > 0 && hasTopSelf) {
+          throw new TautTypeError(
+            "VariableShadowingForbidden",
+            "Top-level declaration 'self' conflicts with `self` binding inside `invariant` clause",
+            decl.invariants[0]!.span,
+          );
+        }
         const def = this.opaques.get(decl.name.name)!;
         const selfTy: Ty = def.baseType ?? {
           kind: "Opaque",
@@ -1830,6 +2161,13 @@ export class ModuleTypechecker implements PatternTypeLookup {
           this.checkContractBool(inv, this.makeScope([["self", selfTy]]));
         }
       } else if (decl.kind === "StructDecl") {
+        if (decl.invariants.length > 0 && hasTopSelf) {
+          throw new TautTypeError(
+            "VariableShadowingForbidden",
+            "Top-level declaration 'self' conflicts with `self` binding inside `invariant` clause",
+            decl.invariants[0]!.span,
+          );
+        }
         const def = this.structs.get(decl.name.name)!;
         const selfTy: StructTy = {
           kind: "Struct",
@@ -1843,18 +2181,6 @@ export class ModuleTypechecker implements PatternTypeLookup {
       }
     }
 
-    // Check top-level `let` values in dependency order before checking function bodies
-    for (const letName of letOrder) {
-      const decl = topLets.get(letName)!;
-      const expected = this.values.get(decl.name.name)?.type ?? null;
-      const actual = this.checkExpr(decl.value, this.makeScope([]), expected);
-      if (expected !== null) {
-        this.assertAssignable(decl.value, actual, expected, decl.value.span);
-      } else {
-        this.values.set(decl.name.name, { isPub: decl.isPub, type: actual });
-      }
-    }
-
     for (const decl of this.mod.decls) {
       if (decl.kind === "FnDecl") {
         this.checkFnDecl(decl);
@@ -1862,86 +2188,197 @@ export class ModuleTypechecker implements PatternTypeLookup {
     }
   }
 
-  private sortTopLevelLets(topLets: ReadonlyMap<string, LetDecl>): string[] {
-    const state = new Map<string, "visiting" | "visited">();
-    const order: string[] = [];
-
-    const collectDirectLetRefs = (expr: Expr, out: Set<string>): void => {
-      switch (expr.kind) {
-        case "VarExpr":
-          if (topLets.has(expr.name)) out.add(expr.name);
+  private sortTopLevelLets(
+    topLets: ReadonlyMap<string, LetDecl>,
+    topFns: ReadonlyMap<string, FnDecl>,
+  ): string[] {
+    const collectPatNames = (pat: Pattern, out: Set<string>): void => {
+      switch (pat.kind) {
+        case "VarPat":
+          out.add(pat.name.name);
           return;
-        case "LambdaExpr":
-          // Lambdas defer evaluation; only non-function value cycles are rejected
+        case "OrPat":
+          for (const a of pat.alternatives) collectPatNames(a, out);
           return;
-        case "ParenExpr":
-          collectDirectLetRefs(expr.inner, out);
+        case "TuplePat":
+          for (const e of pat.elements) collectPatNames(e, out);
           return;
-        case "UnaryExpr":
-          collectDirectLetRefs(expr.operand, out);
+        case "RecordPat":
+          for (const f of pat.fields) collectPatNames(f.pattern, out);
           return;
-        case "BinaryExpr":
-        case "PipeExpr":
-          collectDirectLetRefs(expr.left, out);
-          collectDirectLetRefs(expr.right, out);
-          return;
-        case "FieldExpr":
-        case "TupleIndexExpr":
-        case "AwaitExpr":
-        case "TryPropagateExpr":
-          collectDirectLetRefs(expr.target, out);
-          return;
-        case "IndexExpr":
-          collectDirectLetRefs(expr.target, out);
-          collectDirectLetRefs(expr.index, out);
-          return;
-        case "CallExpr":
-          collectDirectLetRefs(expr.callee, out);
-          for (const a of expr.args) {
-            if (a.kind === "FoldInvariantArg") collectDirectLetRefs(a.body, out);
-            else collectDirectLetRefs(a.value, out);
+        case "ConstructorPat":
+          if (pat.payload === null) return;
+          if (pat.payload.kind === "Tuple") {
+            for (const a of pat.payload.args) collectPatNames(a, out);
+          } else {
+            for (const f of pat.payload.fields) collectPatNames(f.pattern, out);
           }
-          return;
-        case "TupleExpr":
-        case "ArrayExpr":
-          for (const e of expr.elements) collectDirectLetRefs(e, out);
-          return;
-        case "RecordLitExpr":
-        case "StructLitExpr":
-          if (expr.spread !== null) collectDirectLetRefs(expr.spread, out);
-          for (const f of expr.fields) collectDirectLetRefs(f.value, out);
-          return;
-        case "BlockExpr":
-          for (const s of expr.stmts) {
-            collectDirectLetRefs(s.kind === "LetStmt" ? s.value : s.expr, out);
-          }
-          if (expr.tail !== null) collectDirectLetRefs(expr.tail, out);
-          return;
-        case "IfExpr":
-          collectDirectLetRefs(expr.condition, out);
-          collectDirectLetRefs(expr.thenBranch, out);
-          if (expr.elseBranch !== null) collectDirectLetRefs(expr.elseBranch, out);
-          return;
-        case "MatchExpr":
-          collectDirectLetRefs(expr.scrutinee, out);
-          for (const arm of expr.arms) collectDirectLetRefs(arm.body, out);
-          return;
-        case "TryExpr":
-          collectDirectLetRefs(expr.body, out);
-          for (const arm of expr.arms) collectDirectLetRefs(arm.body, out);
-          return;
-        case "ForExpr":
-          collectDirectLetRefs(expr.iterable, out);
-          if (expr.key !== null) collectDirectLetRefs(expr.key, out);
-          collectDirectLetRefs(expr.body, out);
-          return;
-        case "FailExpr":
-          collectDirectLetRefs(expr.error, out);
           return;
         default:
           return;
       }
     };
+
+    // Iterative worklist collector (safe on 3,000+ chained binary ops) that traces references
+    // to both top-level `let`s and local `fn`s, INCLUDING inside lambdas (IIFE / fold / etc.).
+    const collectFreeTopRefs = (
+      root: Expr,
+      initialBound: ReadonlySet<string>,
+    ): { readonly lets: Set<string>; readonly fns: Set<string> } => {
+      const lets = new Set<string>();
+      const fns = new Set<string>();
+      const stack: { readonly expr: Expr; readonly bound: ReadonlySet<string> }[] = [
+        { expr: root, bound: initialBound },
+      ];
+
+      while (stack.length > 0) {
+        const { expr, bound } = stack.pop()!;
+        switch (expr.kind) {
+          case "VarExpr":
+            if (!bound.has(expr.name)) {
+              if (topLets.has(expr.name)) lets.add(expr.name);
+              else if (topFns.has(expr.name)) fns.add(expr.name);
+            }
+            break;
+          case "LambdaExpr": {
+            const innerBound = new Set(bound);
+            for (const p of expr.params) innerBound.add(p.name.name);
+            stack.push({ expr: expr.body, bound: innerBound });
+            break;
+          }
+          case "ParenExpr":
+            stack.push({ expr: expr.inner, bound });
+            break;
+          case "UnaryExpr":
+            stack.push({ expr: expr.operand, bound });
+            break;
+          case "BinaryExpr":
+          case "PipeExpr":
+            stack.push({ expr: expr.right, bound });
+            stack.push({ expr: expr.left, bound });
+            break;
+          case "FieldExpr":
+          case "TupleIndexExpr":
+          case "AwaitExpr":
+          case "TryPropagateExpr":
+            stack.push({ expr: expr.target, bound });
+            break;
+          case "IndexExpr":
+            stack.push({ expr: expr.index, bound });
+            stack.push({ expr: expr.target, bound });
+            break;
+          case "CallExpr":
+            stack.push({ expr: expr.callee, bound });
+            for (const a of expr.args) {
+              if (a.kind === "FoldInvariantArg") {
+                const invBound = new Set(bound);
+                for (const p of a.params) invBound.add(p.name);
+                stack.push({ expr: a.body, bound: invBound });
+              } else {
+                stack.push({ expr: a.value, bound });
+              }
+            }
+            break;
+          case "TupleExpr":
+          case "ArrayExpr":
+            for (const e of expr.elements) stack.push({ expr: e, bound });
+            break;
+          case "RecordLitExpr":
+          case "StructLitExpr":
+            if (expr.spread !== null) stack.push({ expr: expr.spread, bound });
+            for (const f of expr.fields) stack.push({ expr: f.value, bound });
+            break;
+          case "BlockExpr": {
+            const blockBound = new Set(bound);
+            for (const s of expr.stmts) {
+              if (s.kind === "LetStmt") {
+                stack.push({ expr: s.value, bound: new Set(blockBound) });
+                collectPatNames(s.pattern, blockBound);
+              } else {
+                stack.push({ expr: s.expr, bound: new Set(blockBound) });
+              }
+            }
+            if (expr.tail !== null) stack.push({ expr: expr.tail, bound: blockBound });
+            break;
+          }
+          case "IfExpr":
+            stack.push({ expr: expr.condition, bound });
+            stack.push({ expr: expr.thenBranch, bound });
+            if (expr.elseBranch !== null) stack.push({ expr: expr.elseBranch, bound });
+            break;
+          case "MatchExpr":
+            stack.push({ expr: expr.scrutinee, bound });
+            for (const arm of expr.arms) {
+              const armBound = new Set(bound);
+              collectPatNames(arm.pattern, armBound);
+              stack.push({ expr: arm.body, bound: armBound });
+            }
+            break;
+          case "TryExpr":
+            stack.push({ expr: expr.body, bound });
+            for (const arm of expr.arms) {
+              const armBound = new Set(bound);
+              collectPatNames(arm.pattern, armBound);
+              stack.push({ expr: arm.body, bound: armBound });
+            }
+            break;
+          case "ForExpr": {
+            stack.push({ expr: expr.iterable, bound });
+            const loopBound = new Set(bound);
+            collectPatNames(expr.pattern, loopBound);
+            if (expr.key !== null) stack.push({ expr: expr.key, bound: loopBound });
+            stack.push({ expr: expr.body, bound: loopBound });
+            break;
+          }
+          case "FailExpr":
+            stack.push({ expr: expr.error, bound });
+            break;
+          default:
+            break;
+        }
+      }
+      return { lets, fns };
+    };
+
+    // Memoize direct refs of each local function body
+    const fnDirectRefs = new Map<string, { readonly lets: Set<string>; readonly fns: Set<string> }>();
+    const getFnRefs = (fnName: string): { readonly lets: Set<string>; readonly fns: Set<string> } => {
+      let cached = fnDirectRefs.get(fnName);
+      if (cached !== undefined) return cached;
+      const decl = topFns.get(fnName);
+      if (decl === undefined || decl.body === null) {
+        cached = { lets: new Set(), fns: new Set() };
+      } else {
+        const paramBound = new Set(decl.params.map((p) => p.name.name));
+        cached = collectFreeTopRefs(decl.body, paramBound);
+      }
+      fnDirectRefs.set(fnName, cached);
+      return cached;
+    };
+
+    // Expand every top-level `let`'s direct + indirect (through local `fn`s) `let` dependencies.
+    // Recursive `fn -> fn` calls terminate cleanly via `visitedFns` and are NOT treated as value cycles!
+    const letDeps = new Map<string, Set<string>>();
+    for (const [letName, decl] of topLets) {
+      const direct = collectFreeTopRefs(decl.value, new Set());
+      const deps = new Set<string>(direct.lets);
+      const visitedFns = new Set<string>();
+      const fnQueue: string[] = [...direct.fns];
+      while (fnQueue.length > 0) {
+        const fnName = fnQueue.pop()!;
+        if (visitedFns.has(fnName)) continue;
+        visitedFns.add(fnName);
+        const refs = getFnRefs(fnName);
+        for (const l of refs.lets) deps.add(l);
+        for (const f of refs.fns) {
+          if (!visitedFns.has(f)) fnQueue.push(f);
+        }
+      }
+      letDeps.set(letName, deps);
+    }
+
+    const state = new Map<string, "visiting" | "visited">();
+    const order: string[] = [];
 
     const visit = (name: string): void => {
       const st = state.get(name);
@@ -1955,8 +2392,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
         );
       }
       state.set(name, "visiting");
-      const deps = new Set<string>();
-      collectDirectLetRefs(decl.value, deps);
+      const deps = letDeps.get(name)!;
       for (const dep of deps) {
         visit(dep);
       }
@@ -1972,6 +2408,15 @@ export class ModuleTypechecker implements PatternTypeLookup {
 
   private checkFnDecl(decl: FnDecl): void {
     const sig = this.fnSigs.get(decl)!;
+
+    // M2: Top-level `let`/`fn` named `outcome` cannot coexist with `ensures`
+    if (decl.ensures.length > 0 && (this.fns.has("outcome") || this.values.has("outcome"))) {
+      throw new TautTypeError(
+        "VariableShadowingForbidden",
+        "Top-level declaration 'outcome' conflicts with `outcome` binding inside `ensures` clause",
+        decl.ensures[0]!.span,
+      );
+    }
 
     // M2: Parameters cannot shadow top-level functions/values, nor `outcome` when `ensures` is present
     for (let i = 0; i < sig.params.length; i++) {
@@ -1994,11 +2439,13 @@ export class ModuleTypechecker implements PatternTypeLookup {
     }
 
     const savedBounds = this.currentWhereBounds;
+    const savedTypeParams = this.currentTypeParams;
     const boundsMap = new Map<string, ReadonlySet<string>>();
     for (const [tv, traits] of sig.whereBounds) {
       boundsMap.set(tv, new Set(traits));
     }
     this.currentWhereBounds = boundsMap;
+    this.currentTypeParams = new Set(sig.typeParams);
 
     try {
       const baseEntries: [string, Ty][] = sig.params.map((p) => [p.name, p.type]);
@@ -2055,6 +2502,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
       }
     } finally {
       this.currentWhereBounds = savedBounds;
+      this.currentTypeParams = savedTypeParams;
     }
   }
 
@@ -2132,13 +2580,14 @@ export class ModuleTypechecker implements PatternTypeLookup {
     return ty;
   }
 
-  private checkExpr(expr: Expr, scope: LocalScope, expected: Ty | null): Ty {
+  private checkExpr(expr: Expr, scope: LocalScope, expected: Ty | null, hintOnly = false): Ty {
+    // Unwrap raw inference variables so expressions infer cleanly from context
+    let effectiveExpected: Ty | null = expected !== null && isInferVar(expected) ? null : expected;
     // Inside defining module, unwrap opaque expected type for literal inference
-    let effectiveExpected = expected;
     if (
-      expected !== null &&
-      expected.kind === "Opaque" &&
-      expected.moduleName === this.moduleName &&
+      effectiveExpected !== null &&
+      effectiveExpected.kind === "Opaque" &&
+      effectiveExpected.moduleName === this.moduleName &&
       (expr.kind === "IntLitExpr" ||
         expr.kind === "DecimalLitExpr" ||
         expr.kind === "FloatLitExpr" ||
@@ -2147,19 +2596,19 @@ export class ModuleTypechecker implements PatternTypeLookup {
         expr.kind === "BoolLitExpr" ||
         (expr.kind === "UnaryExpr" && expr.op === "-"))
     ) {
-      effectiveExpected = this.resolveOpaqueBase(expected) ?? expected;
+      effectiveExpected = this.resolveOpaqueBase(effectiveExpected) ?? effectiveExpected;
     }
-    const ty = this.checkExprInner(expr, scope, effectiveExpected);
+    const ty = this.checkExprInner(expr, scope, effectiveExpected, hintOnly);
     return this.record(expr, ty);
   }
 
-  private checkExprInner(expr: Expr, scope: LocalScope, expected: Ty | null): Ty {
+  private checkExprInner(expr: Expr, scope: LocalScope, expected: Ty | null, hintOnly: boolean): Ty {
     switch (expr.kind) {
       case "IntLitExpr":
-        return this.checkIntLiteral(expr, false, expected);
+        return this.checkIntLiteral(expr, false, expected, hintOnly, expr);
 
       case "DecimalLitExpr":
-        return this.checkDecimalLiteral(expr, false, expected);
+        return this.checkDecimalLiteral(expr, false, expected, hintOnly, expr);
 
       case "FloatLitExpr": {
         if (expected !== null && expected.kind === "FiniteFloat") return TY_FINITE_FLOAT;
@@ -2186,73 +2635,76 @@ export class ModuleTypechecker implements PatternTypeLookup {
         if (topVal !== undefined) return topVal.type;
         const fnSig = this.fns.get(expr.name);
         if (fnSig !== undefined) {
-          this.assertFnUsableAsFirstClassValue(fnSig, expr.span);
-          return {
-            kind: "Fn",
-            params: fnSig.params.map((p) => p.type),
-            returnType: fnSig.returnType,
-            fails: fnSig.fails,
-            uses: fnSig.uses,
-          };
+          return this.instantiateFnValue(fnSig, expected, expr.span);
         }
         throw new TautTypeError("UnknownIdentifier", `Unknown identifier '${expr.name}'`, expr.span);
       }
 
       case "PathExpr":
-        return this.checkPathExpr(expr, expected);
+        return this.checkPathExpr(expr, expected, hintOnly);
 
       case "ParenExpr":
-        return this.checkExpr(expr.inner, scope, expected);
+        return this.checkExpr(expr.inner, scope, expected, hintOnly);
 
       case "TupleExpr": {
-        const expElems = expected !== null && expected.kind === "Tuple" && expected.elements.length === expr.elements.length
-          ? expected.elements
-          : null;
+        const expElems =
+          expected !== null && expected.kind === "Tuple" && expected.elements.length === expr.elements.length
+            ? expected.elements
+            : null;
         const elemTypes = expr.elements.map((e, i) => {
           const expI = expElems ? expElems[i]! : null;
-          const actualI = this.checkExpr(e, scope, expI);
-          if (expI !== null) {
+          if (expI !== null && !hintOnly && !isInferVar(expI)) {
+            const actualI = this.checkExpr(e, scope, expI, false);
             this.assertAssignable(e, actualI, expI, e.span, true, `.${i}`);
             return expI;
           }
-          return actualI;
+          const hintI = expI !== null && !isInferVar(expI) ? this.unnarrowedHint(expI) : null;
+          return this.checkExpr(e, scope, hintI, true);
         });
         return { kind: "Tuple", elements: elemTypes };
       }
 
       case "ArrayExpr": {
-        const expElem = expected !== null && expected.kind === "Array" ? expected.element : null;
+        const rawExpElem = expected !== null && expected.kind === "Array" ? expected.element : null;
+        const concreteExpElem = rawExpElem !== null && !isInferVar(rawExpElem) ? rawExpElem : null;
         if (expr.elements.length === 0) {
-          if (expElem !== null) return { kind: "Array", element: expElem };
+          if (concreteExpElem !== null) return { kind: "Array", element: concreteExpElem };
           throw new TautTypeError(
             "TypeMismatch",
             "Cannot infer element type of empty array literal `[]` without a type annotation",
             expr.span,
           );
         }
-        let elemTy: Ty | null = expElem;
-        for (const el of expr.elements) {
-          const t = this.checkExpr(el, scope, elemTy);
-          if (elemTy === null) {
-            elemTy = t;
-          } else {
-            this.assertAssignable(el, t, elemTy, el.span);
+        if (concreteExpElem !== null && !hintOnly) {
+          // Required concrete element type: check every element uniformly against `concreteExpElem` (order-independent!)
+          for (const el of expr.elements) {
+            const t = this.checkExpr(el, scope, concreteExpElem, false);
+            this.assertAssignable(el, t, concreteExpElem, el.span);
           }
+          return { kind: "Array", element: concreteExpElem };
+        }
+        // N4: Unannotated or hint-only array literal: never force earlier element's narrowed type onto later elements!
+        const baseHint = concreteExpElem !== null ? this.unnarrowedHint(concreteExpElem) : null;
+        let elemTy: Ty | null = null;
+        for (const el of expr.elements) {
+          const elHint = elemTy !== null ? this.unnarrowedHint(elemTy) : baseHint;
+          const t = this.checkExpr(el, scope, elHint, true);
+          elemTy = elemTy === null ? t : this.joinBranchTypes(elemTy, t, el.span);
         }
         return { kind: "Array", element: elemTy! };
       }
 
       case "RecordLitExpr":
-        return this.checkRecordLitExpr(expr, scope, expected);
+        return this.checkRecordLitExpr(expr, scope, expected, hintOnly);
 
       case "StructLitExpr":
-        return this.checkStructLitExpr(expr, scope, expected);
+        return this.checkStructLitExpr(expr, scope, expected, hintOnly);
 
       case "BlockExpr":
-        return this.checkBlockExpr(expr, scope, expected);
+        return this.checkBlockExpr(expr, scope, expected, hintOnly);
 
       case "UnaryExpr":
-        return this.checkUnaryExpr(expr, scope, expected);
+        return this.checkUnaryExpr(expr, scope, expected, hintOnly);
 
       case "BinaryExpr":
         return this.checkBinaryExpr(expr, scope, expected);
@@ -2261,7 +2713,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
         return this.checkPipeExpr(expr, scope, expected);
 
       case "FieldExpr":
-        return this.checkFieldExpr(expr, scope);
+        return this.checkFieldExpr(expr, scope, expected);
 
       case "TupleIndexExpr": {
         const targetTy = this.checkExpr(expr.target, scope, null);
@@ -2297,7 +2749,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
       }
 
       case "CallExpr":
-        return this.checkCallExpr(expr, scope, expected, false, false);
+        return this.checkCallExpr(expr, scope, expected, false, false, hintOnly);
 
       case "TryPropagateExpr": {
         if (this.inContract) {
@@ -2358,16 +2810,16 @@ export class ModuleTypechecker implements PatternTypeLookup {
         return this.checkFailExpr(expr, scope);
 
       case "IfExpr":
-        return this.checkIfExpr(expr, scope, expected);
+        return this.checkIfExpr(expr, scope, expected, hintOnly);
 
       case "MatchExpr":
-        return this.checkMatchExpr(expr, scope, expected);
+        return this.checkMatchExpr(expr, scope, expected, hintOnly);
 
       case "ForExpr":
         return this.checkForExpr(expr, scope);
 
       case "TryExpr":
-        return this.checkTryExpr(expr, scope, expected);
+        return this.checkTryExpr(expr, scope, expected, hintOnly);
 
       case "LambdaExpr":
         return this.checkLambdaExpr(expr, scope, expected);
@@ -2378,10 +2830,24 @@ export class ModuleTypechecker implements PatternTypeLookup {
   // Literals & Bidirectional Domain Literal Coercion
   // ==========================================================================
 
+  private lookupDomainDef(dom: DomainTy): DomainDef | null {
+    if (dom.moduleName === this.moduleName) {
+      return this.domains.get(dom.name) ?? null;
+    }
+    return this.registry.get(dom.moduleName)?.domains.get(dom.name) ?? null;
+  }
+
+  private domainHasInvariants(dom: DomainTy): boolean {
+    const def = this.lookupDomainDef(dom);
+    return def !== null && def.decl.invariants.length > 0;
+  }
+
   private checkIntLiteral(
     expr: Extract<Expr, { kind: "IntLitExpr" }>,
     negative: boolean,
     expected: Ty | null,
+    hintOnly: boolean,
+    outerExpr: Expr,
   ): Ty {
     const rawVal = BigInt(expr.digits);
     const val = negative ? -rawVal : rawVal;
@@ -2424,14 +2890,21 @@ export class ModuleTypechecker implements PatternTypeLookup {
             );
           }
         }
-        if (!expected.unnarrowed && (val < expected.min || val > expected.max)) {
-          throw new TautTypeError(
-            "InvalidLiteralBounds",
-            `Literal ${val} is outside nominal bounds ${expected.min}..=${expected.max} of domain \`${expected.name}\``,
-            expr.span,
-          );
+        if (!hintOnly && !expected.unnarrowed) {
+          if (val < expected.min || val > expected.max) {
+            throw new TautTypeError(
+              "InvalidLiteralBounds",
+              `Literal ${val} is outside nominal bounds ${expected.min}..=${expected.max} of domain \`${expected.name}\``,
+              expr.span,
+            );
+          }
+          // N9: Domains with `invariant` clauses require a narrowing obligation even on in-range literals!
+          if (this.domainHasInvariants(expected)) {
+            this.recordNarrowing(outerExpr, expected, outerExpr.span);
+          }
+          return expected;
         }
-        return expected;
+        return expected.unnarrowed ? expected : { ...expected, unnarrowed: true };
       }
     }
 
@@ -2449,6 +2922,8 @@ export class ModuleTypechecker implements PatternTypeLookup {
     expr: Extract<Expr, { kind: "DecimalLitExpr" }>,
     negative: boolean,
     expected: Ty | null,
+    hintOnly: boolean,
+    outerExpr: Expr,
   ): Ty {
     const rawScaled = BigInt(`${expr.intPart}${expr.fracPart}`);
     const scaled = negative ? -rawScaled : rawScaled;
@@ -2497,14 +2972,21 @@ export class ModuleTypechecker implements PatternTypeLookup {
             expr.span,
           );
         }
-        if (!expected.unnarrowed && (scaled < expected.min || scaled > expected.max)) {
-          throw new TautTypeError(
-            "InvalidLiteralBounds",
-            `Decimal literal '${expr.raw}' is outside nominal bounds of domain \`${expected.name}\``,
-            expr.span,
-          );
+        if (!hintOnly && !expected.unnarrowed) {
+          if (scaled < expected.min || scaled > expected.max) {
+            throw new TautTypeError(
+              "InvalidLiteralBounds",
+              `Decimal literal '${expr.raw}' is outside nominal bounds of domain \`${expected.name}\``,
+              expr.span,
+            );
+          }
+          // N9: Domains with `invariant` clauses require a narrowing obligation even on in-range literals!
+          if (this.domainHasInvariants(expected)) {
+            this.recordNarrowing(outerExpr, expected, outerExpr.span);
+          }
+          return expected;
         }
-        return expected;
+        return expected.unnarrowed ? expected : { ...expected, unnarrowed: true };
       }
     }
 
@@ -2523,11 +3005,66 @@ export class ModuleTypechecker implements PatternTypeLookup {
     return false;
   }
 
-  private unnarrowedHint(ty: Ty): Ty {
-    if (ty.kind === "Domain") {
-      return { ...ty, unnarrowed: true };
+  // N4: Recursive `unnarrowedHint` through Domain, Array, Tuple, Record, Adt (covariant), Struct (covariant)
+  // Memoized by `Ty` object identity so shared Tuple DAGs (`x20 = (x19, x19)`) stay O(N) instead of O(2^N)!
+  private unnarrowedHint(ty: Ty, memo?: Map<Ty, Ty>): Ty {
+    switch (ty.kind) {
+      case "Domain":
+        return ty.unnarrowed ? ty : { ...ty, unnarrowed: true };
+      case "Array": {
+        const el = this.unnarrowedHint(ty.element, memo);
+        return el === ty.element ? ty : { kind: "Array", element: el };
+      }
+      case "Tuple": {
+        const cache = memo ?? new Map<Ty, Ty>();
+        const hit = cache.get(ty);
+        if (hit !== undefined) return hit;
+        let changed = false;
+        const elems = ty.elements.map((e) => {
+          const ne = this.unnarrowedHint(e, cache);
+          if (ne !== e) changed = true;
+          return ne;
+        });
+        const res: Ty = changed ? { kind: "Tuple", elements: elems } : ty;
+        cache.set(ty, res);
+        return res;
+      }
+      case "Record": {
+        const cache = memo ?? new Map<Ty, Ty>();
+        const hit = cache.get(ty);
+        if (hit !== undefined) return hit;
+        let changed = false;
+        const fields = new Map<string, Ty>();
+        for (const [k, v] of ty.fields) {
+          const nv = this.unnarrowedHint(v, cache);
+          if (nv !== v) changed = true;
+          fields.set(k, nv);
+        }
+        const res: Ty = changed ? { kind: "Record", fields } : ty;
+        cache.set(ty, res);
+        return res;
+      }
+      case "Adt":
+      case "Struct": {
+        if (ty.args.length === 0) return ty;
+        const cache = memo ?? new Map<Ty, Ty>();
+        const hit = cache.get(ty);
+        if (hit !== undefined) return hit;
+        const { variances } = this.getNominalVariance(ty.kind, ty.moduleName, ty.name, ty.args.length);
+        let changed = false;
+        const args = ty.args.map((a, i) => {
+          if (variances[i] !== "Covariant") return a;
+          const na = this.unnarrowedHint(a, cache);
+          if (na !== a) changed = true;
+          return na;
+        });
+        const res: Ty = changed ? { ...ty, args } : ty;
+        cache.set(ty, res);
+        return res;
+      }
+      default:
+        return ty;
     }
-    return ty;
   }
 
   private literalExpectedForDomain(ty: Ty): Ty | null {
@@ -2549,6 +3086,60 @@ export class ModuleTypechecker implements PatternTypeLookup {
         span,
       );
     }
+  }
+
+  /**
+   * N3: Instantiate a first-class function reference (e.g., `same`, `Array.contains`),
+   * checking any `where` trait bounds against the concrete instantiated types and rejecting
+   * uninstantiated `where`-bounded polymorphic function values!
+   */
+  private instantiateFnValue(sig: FnSig, expected: Ty | null, span: Span): Ty {
+    this.assertFnUsableAsFirstClassValue(sig, span);
+    if (sig.typeParams.length === 0) {
+      return {
+        kind: "Fn",
+        params: sig.params.map((p) => p.type),
+        returnType: sig.returnType,
+        fails: sig.fails,
+        uses: sig.uses,
+      };
+    }
+
+    const { paramToInfer, subst: tpSubst } = this.instantiateTypeParams(sig.typeParams);
+    const instFn: Extract<Ty, { kind: "Fn" }> = {
+      kind: "Fn",
+      params: sig.params.map((p) => substituteTy(p.type, tpSubst)),
+      returnType: substituteTy(sig.returnType, tpSubst),
+      fails: sig.fails,
+      uses: sig.uses,
+    };
+
+    const inferBindings = new Map<string, Ty>();
+    if (expected !== null && expected.kind === "Fn" && expected.params.length === instFn.params.length) {
+      for (let i = 0; i < instFn.params.length; i++) {
+        unifyGeneric(instFn.params[i]!, expected.params[i]!, inferBindings);
+      }
+      unifyGeneric(instFn.returnType, expected.returnType, inferBindings);
+    }
+
+    // N3: Verify EVERY `where` bound is concretely instantiated and satisfied!
+    if (sig.whereBounds.size > 0) {
+      for (const [tv, traits] of sig.whereBounds) {
+        const iv = paramToInfer.get(tv);
+        const concrete = iv !== undefined ? inferBindings.get(iv.name) : undefined;
+        if (concrete === undefined || containsInferVar(concrete)) {
+          throw new TautTypeError(
+            "TypeMismatch",
+            `Cannot reference generic function '${sig.name}' with \`where ${tv}: ${traits.join(" + ")}\` as an uninstantiated first-class value`,
+            span,
+            "Annotate its concrete function type, call it directly, or wrap it in a typed lambda.",
+          );
+        }
+        this.checkWhereTraits(concrete, traits, span);
+      }
+    }
+
+    return substituteTy(instFn, inferBindings);
   }
 
   // ==========================================================================
@@ -2640,7 +3231,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
     return this.checkExpr(expr, scope, expected);
   }
 
-  private checkUnaryExpr(expr: UnaryExpr, scope: LocalScope, expected: Ty | null): Ty {
+  private checkUnaryExpr(expr: UnaryExpr, scope: LocalScope, expected: Ty | null, hintOnly: boolean): Ty {
     if (expr.op === "!") {
       const inner = this.checkExpr(expr.operand, scope, TY_BOOL);
       this.assertAssignable(expr.operand, inner, TY_BOOL, expr.operand.span);
@@ -2649,19 +3240,22 @@ export class ModuleTypechecker implements PatternTypeLookup {
 
     // Unary `-`: handle negated literals directly for exact MIN_INT32 / domain literal bounds
     if (expr.operand.kind === "IntLitExpr") {
-      const ty = this.checkIntLiteral(expr.operand, true, expected);
+      const ty = this.checkIntLiteral(expr.operand, true, expected, hintOnly, expr);
       this.record(expr.operand, ty);
       return ty;
     }
     if (expr.operand.kind === "DecimalLitExpr") {
-      const ty = this.checkDecimalLiteral(expr.operand, true, expected);
+      const ty = this.checkDecimalLiteral(expr.operand, true, expected, hintOnly, expr);
       this.record(expr.operand, ty);
       return ty;
     }
 
-    const opTy = this.checkExpr(expr.operand, scope, expected);
+    // N4: Unary `-` on compound expression (e.g. `-(if c { a - b } else { a })`) passes an
+    // unnarrowed hint only — never prematurely narrowing the inner operand!
+    const operandHint = expected !== null ? this.unnarrowedHint(expected) : null;
+    const opTy = this.checkExpr(expr.operand, scope, operandHint, true);
     if (opTy.kind === "Domain") {
-      return { ...opTy, unnarrowed: true };
+      return opTy.unnarrowed ? opTy : { ...opTy, unnarrowed: true };
     }
     if (
       opTy.kind === "Int" ||
@@ -2678,56 +3272,17 @@ export class ModuleTypechecker implements PatternTypeLookup {
     throw new TautTypeError("TypeMismatch", `Cannot negate non-numeric type \`${formatType(opTy)}\``, expr.span);
   }
 
-  private checkBinaryExpr(expr: BinaryExpr, scope: LocalScope, expected: Ty | null): Ty {
-    const op = expr.op;
-
-    if (op === "&&" || op === "||") {
-      const l = this.checkExpr(expr.left, scope, TY_BOOL);
-      this.assertAssignable(expr.left, l, TY_BOOL, expr.left.span);
-      const r = this.checkExpr(expr.right, scope, TY_BOOL);
-      this.assertAssignable(expr.right, r, TY_BOOL, expr.right.span);
-      return TY_BOOL;
-    }
-
-    if (op === "++") {
-      const l = this.checkExpr(expr.left, scope, TY_TEXT);
-      this.assertAssignable(expr.left, l, TY_TEXT, expr.left.span);
-      const r = this.checkExpr(expr.right, scope, TY_TEXT);
-      this.assertAssignable(expr.right, r, TY_TEXT, expr.right.span);
-      return TY_TEXT;
-    }
-
-    // Equality (`==`, `!=`) & Ordering (`<`, `<=`, `>`, `>=`) — bidirectional literal typing (LHS->RHS AND RHS->LHS!)
-    if (op === "==" || op === "!=" || op === "<" || op === "<=" || op === ">" || op === ">=") {
-      const { leftTy, rightTy } = this.checkBidirectionalPair(expr.left, expr.right, scope, null, true);
-      this.ensureSameOperandFamily(leftTy, rightTy, expr.span, op);
-
-      if (op === "==" || op === "!=") {
-        // B5: Check BOTH sides so `Fail(E.Bad) == o` (where `o: Outcome(Float64, E)`) cannot bypass Eq!
-        this.assertSupportsEq(leftTy, expr.span);
-        this.assertSupportsEq(rightTy, expr.span);
-      } else {
-        this.assertSupportsOrd(leftTy, expr.span);
-        this.assertSupportsOrd(rightTy, expr.span);
-      }
-      return TY_BOOL;
-    }
-
-    // Arithmetic (`+`, `-`, `*`, `/`, `%`)
-    const arithHint = expected !== null && expected.kind === "Domain" ? { ...expected, unnarrowed: true } : expected;
-    const { leftTy, rightTy } = this.checkBidirectionalPair(expr.left, expr.right, scope, arithHint, false);
-    this.ensureSameOperandFamily(leftTy, rightTy, expr.span, op);
-
+  private arithResultType(leftTy: Ty, op: string, span: Span): Ty {
     if (leftTy.kind === "Domain") {
       if (isDecimalBase(leftTy.base) && (op === "*" || op === "/" || op === "%")) {
         throw new TautTypeError(
           "DecimalOperatorForbidden",
           `Operator '${op}' is forbidden on decimal domain \`${leftTy.name}\`; use \`Decimal.mul\`, \`Decimal.mul_int\`, or \`Decimal.div\` with explicit scale and rounding mode`,
-          expr.span,
+          span,
         );
       }
       // SPEC §3.2: Arithmetic on nominal domain D produces a D-tagged unnarrowed intermediate!
-      return { ...leftTy, unnarrowed: true };
+      return leftTy.unnarrowed ? leftTy : { ...leftTy, unnarrowed: true };
     }
 
     if (leftTy.kind === "Decimal53" || leftTy.kind === "DecimalBig") {
@@ -2735,7 +3290,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
         throw new TautTypeError(
           "DecimalOperatorForbidden",
           `Operator '${op}' is forbidden on \`${formatType(leftTy)}\`; use \`Decimal.mul\`, \`Decimal.mul_int\`, or \`Decimal.div\``,
-          expr.span,
+          span,
         );
       }
       return leftTy;
@@ -2755,8 +3310,96 @@ export class ModuleTypechecker implements PatternTypeLookup {
     throw new TautTypeError(
       "TypeMismatch",
       `Arithmetic operator '${op}' is not valid for type \`${formatType(leftTy)}\``,
-      expr.span,
+      span,
     );
+  }
+
+  private checkBinaryExpr(expr: BinaryExpr, scope: LocalScope, expected: Ty | null): Ty {
+    const op = expr.op;
+
+    // P2: Iterate left spines of deep logical chains (`&&` / `||`) to avoid RangeError at 3,000+ chained ops
+    if (op === "&&" || op === "||") {
+      const spine: BinaryExpr[] = [expr];
+      let cur: Expr = expr.left;
+      while (cur.kind === "BinaryExpr" && (cur.op === "&&" || cur.op === "||")) {
+        spine.push(cur);
+        cur = cur.left;
+      }
+      const firstTy = this.checkExpr(cur, scope, TY_BOOL);
+      this.assertAssignable(cur, firstTy, TY_BOOL, cur.span);
+      for (let i = spine.length - 1; i >= 0; i--) {
+        const node = spine[i]!;
+        const r = this.checkExpr(node.right, scope, TY_BOOL);
+        this.assertAssignable(node.right, r, TY_BOOL, node.right.span);
+        if (i > 0) this.record(node, TY_BOOL);
+      }
+      return TY_BOOL;
+    }
+
+    // P2: Iterate left spines of deep string concatenation chains (`++`)
+    if (op === "++") {
+      const spine: BinaryExpr[] = [expr];
+      let cur: Expr = expr.left;
+      while (cur.kind === "BinaryExpr" && cur.op === "++") {
+        spine.push(cur);
+        cur = cur.left;
+      }
+      const firstTy = this.checkExpr(cur, scope, TY_TEXT);
+      this.assertAssignable(cur, firstTy, TY_TEXT, cur.span);
+      for (let i = spine.length - 1; i >= 0; i--) {
+        const node = spine[i]!;
+        const r = this.checkExpr(node.right, scope, TY_TEXT);
+        this.assertAssignable(node.right, r, TY_TEXT, node.right.span);
+        if (i > 0) this.record(node, TY_TEXT);
+      }
+      return TY_TEXT;
+    }
+
+    // Equality (`==`, `!=`) & Ordering (`<`, `<=`, `>`, `>=`) — bidirectional literal typing (LHS->RHS AND RHS->LHS!)
+    if (op === "==" || op === "!=" || op === "<" || op === "<=" || op === ">" || op === ">=") {
+      const { leftTy, rightTy } = this.checkBidirectionalPair(expr.left, expr.right, scope, null);
+      this.ensureSameOperandFamily(leftTy, rightTy, expr.span, op);
+
+      if (op === "==" || op === "!=") {
+        // B5: Check BOTH sides so `Fail(E.Bad) == o` (where `o: Outcome(Float64, E)`) cannot bypass Eq!
+        this.assertSupportsEq(leftTy, expr.span);
+        this.assertSupportsEq(rightTy, expr.span);
+      } else {
+        this.assertSupportsOrd(leftTy, expr.span);
+        this.assertSupportsOrd(rightTy, expr.span);
+      }
+      return TY_BOOL;
+    }
+
+    // Arithmetic (`+`, `-`, `*`, `/`, `%`):
+    // P2: Unroll left spine iteratively so 3,000+ chained `+` uses O(1) JS call stack!
+    const arithHint = expected !== null ? this.unnarrowedHint(expected) : null;
+    const spine: BinaryExpr[] = [expr];
+    let cur: Expr = expr.left;
+    while (cur.kind === "BinaryExpr" && isArithOp(cur.op)) {
+      spine.push(cur);
+      cur = cur.left;
+    }
+
+    const innermost = spine[spine.length - 1]!;
+    const { leftTy: initLeft, rightTy: initRight } = this.checkBidirectionalPair(
+      innermost.left,
+      innermost.right,
+      scope,
+      arithHint,
+    );
+    this.ensureSameOperandFamily(initLeft, initRight, innermost.span, innermost.op);
+    let accTy = this.arithResultType(initLeft, innermost.op, innermost.span);
+    if (spine.length > 1) this.record(innermost, accTy);
+
+    for (let i = spine.length - 2; i >= 0; i--) {
+      const node = spine[i]!;
+      const rightTy = this.checkExpr(node.right, scope, this.unnarrowedHint(accTy), true);
+      this.ensureSameOperandFamily(accTy, rightTy, node.span, node.op);
+      accTy = this.arithResultType(accTy, node.op, node.span);
+      if (i > 0) this.record(node, accTy);
+    }
+    return accTy;
   }
 
   private checkBidirectionalPair(
@@ -2764,24 +3407,24 @@ export class ModuleTypechecker implements PatternTypeLookup {
     right: Expr,
     scope: LocalScope,
     outerExpected: Ty | null,
-    isComparison: boolean,
   ): { leftTy: Ty; rightTy: Ty } {
     const leftIsLit = this.isNumericLiteralExpr(left);
     const rightIsLit = this.isNumericLiteralExpr(right);
+    const outerHint = outerExpected !== null ? this.unnarrowedHint(outerExpected) : null;
 
     // RHS -> LHS propagation when LHS is a numeric literal and RHS is not (e.g. `0.00d <= acc`, `(0.00d) <= acc`)!
     if (leftIsLit && !rightIsLit) {
-      const rightTy = this.checkExpr(right, scope, outerExpected);
+      const rightTy = this.checkExpr(right, scope, outerHint, true);
       const litExp = this.literalExpectedForDomain(rightTy);
-      const leftTy = this.checkExpr(left, scope, litExp);
+      const leftTy = this.checkExpr(left, scope, litExp, true);
       return { leftTy, rightTy };
     }
 
-    // LHS -> RHS propagation (B6: comparisons pass unnarrowed domain hint so `a == if c { a - b } else { a }`
-    // never forces a spurious narrowing obligation on `a - b`!)
-    const leftTy = this.checkExpr(left, scope, outerExpected);
-    const rightExp = rightIsLit || isComparison ? this.unnarrowedHint(leftTy) : leftTy;
-    const rightTy = this.checkExpr(right, scope, rightExp);
+    // N4: ALWAYS pass unnarrowed hint with `hintOnly = true` on BOTH sides of binary ops so
+    // `a - if c { a - b } else { b }`, `(a, b) == (a - b, b)`, etc. are 100% order-independent!
+    const leftTy = this.checkExpr(left, scope, outerHint, true);
+    const rightExp = this.unnarrowedHint(leftTy);
+    const rightTy = this.checkExpr(right, scope, rightExp, true);
     return { leftTy, rightTy };
   }
 
@@ -2828,7 +3471,9 @@ export class ModuleTypechecker implements PatternTypeLookup {
   }
 
   private typesCompatibleIgnoringNarrowing(a: Ty, b: Ty): boolean {
+    if (a === b) return true;
     if (a.kind === "Never" || b.kind === "Never") return true;
+    if (isInferVar(a) || isInferVar(b)) return true;
     if (a.kind === "Domain" && b.kind === "Domain") {
       return a.moduleName === b.moduleName && a.name === b.name;
     }
@@ -2841,6 +3486,24 @@ export class ModuleTypechecker implements PatternTypeLookup {
         return (
           a.elements.length === bt.elements.length &&
           a.elements.every((e, i) => this.typesCompatibleIgnoringNarrowing(e, bt.elements[i]!))
+        );
+      }
+      case "Record": {
+        const br = b as typeof a;
+        if (a.fields.size !== br.fields.size) return false;
+        for (const [k, v] of a.fields) {
+          const bv = br.fields.get(k);
+          if (bv === undefined || !this.typesCompatibleIgnoringNarrowing(v, bv)) return false;
+        }
+        return true;
+      }
+      case "Struct": {
+        const bs = b as StructTy;
+        return (
+          a.moduleName === bs.moduleName &&
+          a.name === bs.name &&
+          a.args.length === bs.args.length &&
+          a.args.every((t, i) => this.typesCompatibleIgnoringNarrowing(t, bs.args[i]!))
         );
       }
       case "Adt": {
@@ -2857,8 +3520,21 @@ export class ModuleTypechecker implements PatternTypeLookup {
     }
   }
 
-  private assertSupportsEq(ty: Ty, span: Span, visitedCtors = new Set<string>()): void {
+  private checkWhereTraits(concrete: Ty, traits: readonly string[], span: Span): void {
+    for (const tr of traits) {
+      if (tr === "Eq") this.assertSupportsEq(concrete, span);
+      else if (tr === "Ord") this.assertSupportsOrd(concrete, span);
+      else if (tr === "Hash") this.assertSupportsHash(concrete, span);
+      else if (tr === "Debug") this.assertSupportsDebug(concrete, span);
+    }
+  }
+
+  // P1: Check `ty.args` BEFORE `visitedCtors` and do NOT delete `ctorKey` on exit -> O(N) linear on DAGs,
+  // while sibling `(Box(Int), Box(Float64))` is still rejected because `ty.args` is always checked first!
+  // Also memoize visited `Ty` object references (`visitedTys`) so shared Tuple/Record DAGs stay O(N)!
+  private assertSupportsEq(ty: Ty, span: Span, visitedCtors = new Set<string>(), visitedTys = new Set<Ty>()): void {
     if (ty.kind === "Never") return;
+    if (visitedTys.has(ty)) return;
     if (ty.kind === "Float64") {
       throw new TautTypeError(
         "NonEqType",
@@ -2872,9 +3548,12 @@ export class ModuleTypechecker implements PatternTypeLookup {
     if (ty.kind === "Fn") {
       throw new TautTypeError("NonEqType", "Function types do not implement `Eq`", span);
     }
+    if (isArrayBuilderTy(ty)) {
+      throw new TautTypeError("NonEqType", "`ArrayBuilder(a)` does not implement `Eq`", span);
+    }
     if (ty.kind === "TypeVar") {
       const bounds = this.currentWhereBounds.get(ty.name);
-      if (bounds !== undefined && (bounds.has("Eq") || bounds.has("Ord"))) {
+      if (!ty.inference && bounds !== undefined && (bounds.has("Eq") || bounds.has("Ord"))) {
         return;
       }
       throw new TautTypeError(
@@ -2883,91 +3562,267 @@ export class ModuleTypechecker implements PatternTypeLookup {
         span,
       );
     }
+    visitedTys.add(ty);
     if (ty.kind === "Tuple") {
-      for (const e of ty.elements) this.assertSupportsEq(e, span, visitedCtors);
+      for (const e of ty.elements) this.assertSupportsEq(e, span, visitedCtors, visitedTys);
       return;
     }
     if (ty.kind === "Array") {
-      this.assertSupportsEq(ty.element, span, visitedCtors);
+      this.assertSupportsEq(ty.element, span, visitedCtors, visitedTys);
       return;
     }
     if (ty.kind === "Record") {
-      for (const v of ty.fields.values()) this.assertSupportsEq(v, span, visitedCtors);
+      for (const v of ty.fields.values()) this.assertSupportsEq(v, span, visitedCtors, visitedTys);
       return;
     }
     if (ty.kind === "Error") {
       const ctorKey = `E:${ty.moduleName}.${ty.name}`;
       if (visitedCtors.has(ctorKey)) return;
       visitedCtors.add(ctorKey);
-      try {
-        const variants = this.getVariants(ty);
-        if (variants !== null) {
-          for (const v of variants) {
-            if (v.shape.kind === "Tuple") {
-              for (const t of v.shape.types) this.assertSupportsEq(t, span, visitedCtors);
-            } else if (v.shape.kind === "Record") {
-              for (const t of v.shape.fields.values()) this.assertSupportsEq(t, span, visitedCtors);
-            }
+      const variants = this.getVariants(ty);
+      if (variants !== null) {
+        for (const v of variants) {
+          if (v.shape.kind === "Tuple") {
+            for (const t of v.shape.types) this.assertSupportsEq(t, span, visitedCtors, visitedTys);
+          } else if (v.shape.kind === "Record") {
+            for (const t of v.shape.fields.values()) this.assertSupportsEq(t, span, visitedCtors, visitedTys);
           }
         }
-      } finally {
-        visitedCtors.delete(ctorKey);
       }
       return;
     }
     if (ty.kind === "ErrorSet") {
-      for (const e of ty.errors) this.assertSupportsEq(e, span, visitedCtors);
+      for (const e of ty.errors) this.assertSupportsEq(e, span, visitedCtors, visitedTys);
       return;
     }
     if (ty.kind === "Struct") {
-      // Check type arguments first, then scope recursion guard to active call stack
-      for (const a of ty.args) this.assertSupportsEq(a, span, visitedCtors);
+      for (const a of ty.args) this.assertSupportsEq(a, span, visitedCtors, visitedTys);
       const ctorKey = `S:${ty.moduleName}.${ty.name}`;
       if (visitedCtors.has(ctorKey)) return;
       visitedCtors.add(ctorKey);
-      try {
-        const fields = this.getStructFields(ty);
-        if (fields !== null) {
-          for (const v of fields.values()) this.assertSupportsEq(v, span, visitedCtors);
-        }
-      } finally {
-        visitedCtors.delete(ctorKey);
+      const fields = this.getStructFields(ty);
+      if (fields !== null) {
+        for (const v of fields.values()) this.assertSupportsEq(v, span, visitedCtors, visitedTys);
       }
       return;
     }
     if (ty.kind === "Adt") {
-      for (const a of ty.args) this.assertSupportsEq(a, span, visitedCtors);
+      for (const a of ty.args) this.assertSupportsEq(a, span, visitedCtors, visitedTys);
       const ctorKey = `A:${ty.moduleName}.${ty.name}`;
       if (visitedCtors.has(ctorKey)) return;
       visitedCtors.add(ctorKey);
-      try {
-        const variants = this.getVariants(ty);
-        if (variants !== null) {
-          for (const v of variants) {
-            if (v.shape.kind === "Tuple") {
-              for (const t of v.shape.types) this.assertSupportsEq(t, span, visitedCtors);
-            } else if (v.shape.kind === "Record") {
-              for (const t of v.shape.fields.values()) this.assertSupportsEq(t, span, visitedCtors);
-            }
+      const variants = this.getVariants(ty);
+      if (variants !== null) {
+        for (const v of variants) {
+          if (v.shape.kind === "Tuple") {
+            for (const t of v.shape.types) this.assertSupportsEq(t, span, visitedCtors, visitedTys);
+          } else if (v.shape.kind === "Record") {
+            for (const t of v.shape.fields.values()) this.assertSupportsEq(t, span, visitedCtors, visitedTys);
           }
         }
-      } finally {
-        visitedCtors.delete(ctorKey);
       }
       return;
     }
     if (ty.kind === "Opaque") {
-      for (const a of ty.args) this.assertSupportsEq(a, span, visitedCtors);
+      for (const a of ty.args) this.assertSupportsEq(a, span, visitedCtors, visitedTys);
       const ctorKey = `O:${ty.moduleName}.${ty.name}`;
       if (visitedCtors.has(ctorKey)) return;
       visitedCtors.add(ctorKey);
-      try {
-        const base = this.resolveOpaqueBase(ty);
-        if (base !== null) {
-          this.assertSupportsEq(base, span, visitedCtors);
+      const base = this.resolveOpaqueBase(ty);
+      if (base !== null) {
+        this.assertSupportsEq(base, span, visitedCtors, visitedTys);
+      }
+    }
+  }
+
+  private assertSupportsHash(ty: Ty, span: Span, visitedCtors = new Set<string>(), visitedTys = new Set<Ty>()): void {
+    if (ty.kind === "Never") return;
+    if (visitedTys.has(ty)) return;
+    if (ty.kind === "Float64") {
+      throw new TautTypeError("NonHashType", "`Float64` does not implement `Hash`", span);
+    }
+    if (ty.kind === "Secret") {
+      throw new TautTypeError("NonHashType", "`Secret(a)` does not implement `Hash`", span);
+    }
+    if (ty.kind === "Fn") {
+      throw new TautTypeError("NonHashType", "Function types do not implement `Hash`", span);
+    }
+    if (isArrayBuilderTy(ty)) {
+      throw new TautTypeError("NonHashType", "`ArrayBuilder(a)` does not implement `Hash`", span);
+    }
+    if (ty.kind === "TypeVar") {
+      const bounds = this.currentWhereBounds.get(ty.name);
+      if (!ty.inference && bounds !== undefined && bounds.has("Hash")) {
+        return;
+      }
+      throw new TautTypeError(
+        "NonHashType",
+        `Type variable '${ty.name}' does not satisfy \`Hash\` (add \`where ${ty.name}: Hash\`)`,
+        span,
+      );
+    }
+    visitedTys.add(ty);
+    if (ty.kind === "Tuple") {
+      for (const e of ty.elements) this.assertSupportsHash(e, span, visitedCtors, visitedTys);
+      return;
+    }
+    if (ty.kind === "Array") {
+      this.assertSupportsHash(ty.element, span, visitedCtors, visitedTys);
+      return;
+    }
+    if (ty.kind === "Record") {
+      for (const v of ty.fields.values()) this.assertSupportsHash(v, span, visitedCtors, visitedTys);
+      return;
+    }
+    if (ty.kind === "Error") {
+      const ctorKey = `E:${ty.moduleName}.${ty.name}`;
+      if (visitedCtors.has(ctorKey)) return;
+      visitedCtors.add(ctorKey);
+      const variants = this.getVariants(ty);
+      if (variants !== null) {
+        for (const v of variants) {
+          if (v.shape.kind === "Tuple") {
+            for (const t of v.shape.types) this.assertSupportsHash(t, span, visitedCtors, visitedTys);
+          } else if (v.shape.kind === "Record") {
+            for (const t of v.shape.fields.values()) this.assertSupportsHash(t, span, visitedCtors, visitedTys);
+          }
         }
-      } finally {
-        visitedCtors.delete(ctorKey);
+      }
+      return;
+    }
+    if (ty.kind === "ErrorSet") {
+      for (const e of ty.errors) this.assertSupportsHash(e, span, visitedCtors, visitedTys);
+      return;
+    }
+    if (ty.kind === "Struct") {
+      for (const a of ty.args) this.assertSupportsHash(a, span, visitedCtors, visitedTys);
+      const ctorKey = `S:${ty.moduleName}.${ty.name}`;
+      if (visitedCtors.has(ctorKey)) return;
+      visitedCtors.add(ctorKey);
+      const fields = this.getStructFields(ty);
+      if (fields !== null) {
+        for (const v of fields.values()) this.assertSupportsHash(v, span, visitedCtors, visitedTys);
+      }
+      return;
+    }
+    if (ty.kind === "Adt") {
+      for (const a of ty.args) this.assertSupportsHash(a, span, visitedCtors, visitedTys);
+      const ctorKey = `A:${ty.moduleName}.${ty.name}`;
+      if (visitedCtors.has(ctorKey)) return;
+      visitedCtors.add(ctorKey);
+      const variants = this.getVariants(ty);
+      if (variants !== null) {
+        for (const v of variants) {
+          if (v.shape.kind === "Tuple") {
+            for (const t of v.shape.types) this.assertSupportsHash(t, span, visitedCtors, visitedTys);
+          } else if (v.shape.kind === "Record") {
+            for (const t of v.shape.fields.values()) this.assertSupportsHash(t, span, visitedCtors, visitedTys);
+          }
+        }
+      }
+      return;
+    }
+    if (ty.kind === "Opaque") {
+      for (const a of ty.args) this.assertSupportsHash(a, span, visitedCtors, visitedTys);
+      const ctorKey = `O:${ty.moduleName}.${ty.name}`;
+      if (visitedCtors.has(ctorKey)) return;
+      visitedCtors.add(ctorKey);
+      const base = this.resolveOpaqueBase(ty);
+      if (base !== null) {
+        this.assertSupportsHash(base, span, visitedCtors, visitedTys);
+      }
+    }
+  }
+
+  private assertSupportsDebug(ty: Ty, span: Span, visitedCtors = new Set<string>(), visitedTys = new Set<Ty>()): void {
+    if (ty.kind === "Never") return;
+    if (visitedTys.has(ty)) return;
+    if (ty.kind === "Secret") {
+      throw new TautTypeError("TypeMismatch", "`Secret(a)` does not implement `Debug` (SPEC §5.1)", span);
+    }
+    if (isArrayBuilderTy(ty)) {
+      throw new TautTypeError("TypeMismatch", "`ArrayBuilder(a)` does not implement `Debug`", span);
+    }
+    if (ty.kind === "TypeVar") {
+      const bounds = this.currentWhereBounds.get(ty.name);
+      if (!ty.inference && bounds !== undefined && bounds.has("Debug")) {
+        return;
+      }
+      throw new TautTypeError(
+        "TypeMismatch",
+        `Type variable '${ty.name}' does not satisfy \`Debug\` (add \`where ${ty.name}: Debug\`)`,
+        span,
+      );
+    }
+    visitedTys.add(ty);
+    if (ty.kind === "Tuple") {
+      for (const e of ty.elements) this.assertSupportsDebug(e, span, visitedCtors, visitedTys);
+      return;
+    }
+    if (ty.kind === "Array") {
+      this.assertSupportsDebug(ty.element, span, visitedCtors, visitedTys);
+      return;
+    }
+    if (ty.kind === "Record") {
+      for (const v of ty.fields.values()) this.assertSupportsDebug(v, span, visitedCtors, visitedTys);
+      return;
+    }
+    if (ty.kind === "Error") {
+      const ctorKey = `E:${ty.moduleName}.${ty.name}`;
+      if (visitedCtors.has(ctorKey)) return;
+      visitedCtors.add(ctorKey);
+      const variants = this.getVariants(ty);
+      if (variants !== null) {
+        for (const v of variants) {
+          if (v.shape.kind === "Tuple") {
+            for (const t of v.shape.types) this.assertSupportsDebug(t, span, visitedCtors, visitedTys);
+          } else if (v.shape.kind === "Record") {
+            for (const t of v.shape.fields.values()) this.assertSupportsDebug(t, span, visitedCtors, visitedTys);
+          }
+        }
+      }
+      return;
+    }
+    if (ty.kind === "ErrorSet") {
+      for (const e of ty.errors) this.assertSupportsDebug(e, span, visitedCtors, visitedTys);
+      return;
+    }
+    if (ty.kind === "Struct") {
+      for (const a of ty.args) this.assertSupportsDebug(a, span, visitedCtors, visitedTys);
+      const ctorKey = `S:${ty.moduleName}.${ty.name}`;
+      if (visitedCtors.has(ctorKey)) return;
+      visitedCtors.add(ctorKey);
+      const fields = this.getStructFields(ty);
+      if (fields !== null) {
+        for (const v of fields.values()) this.assertSupportsDebug(v, span, visitedCtors, visitedTys);
+      }
+      return;
+    }
+    if (ty.kind === "Adt") {
+      for (const a of ty.args) this.assertSupportsDebug(a, span, visitedCtors, visitedTys);
+      const ctorKey = `A:${ty.moduleName}.${ty.name}`;
+      if (visitedCtors.has(ctorKey)) return;
+      visitedCtors.add(ctorKey);
+      const variants = this.getVariants(ty);
+      if (variants !== null) {
+        for (const v of variants) {
+          if (v.shape.kind === "Tuple") {
+            for (const t of v.shape.types) this.assertSupportsDebug(t, span, visitedCtors, visitedTys);
+          } else if (v.shape.kind === "Record") {
+            for (const t of v.shape.fields.values()) this.assertSupportsDebug(t, span, visitedCtors, visitedTys);
+          }
+        }
+      }
+      return;
+    }
+    if (ty.kind === "Opaque") {
+      for (const a of ty.args) this.assertSupportsDebug(a, span, visitedCtors, visitedTys);
+      const ctorKey = `O:${ty.moduleName}.${ty.name}`;
+      if (visitedCtors.has(ctorKey)) return;
+      visitedCtors.add(ctorKey);
+      const base = this.resolveOpaqueBase(ty);
+      if (base !== null) {
+        this.assertSupportsDebug(base, span, visitedCtors, visitedTys);
       }
     }
   }
@@ -2984,9 +3839,12 @@ export class ModuleTypechecker implements PatternTypeLookup {
     if (ty.kind === "Secret") {
       throw new TautTypeError("NonOrdType", "`Secret(a)` does not implement `Ord`", span);
     }
+    if (isArrayBuilderTy(ty)) {
+      throw new TautTypeError("NonOrdType", "`ArrayBuilder(a)` does not implement `Ord`", span);
+    }
     if (ty.kind === "TypeVar") {
       const bounds = this.currentWhereBounds.get(ty.name);
-      if (bounds !== undefined && bounds.has("Ord")) {
+      if (!ty.inference && bounds !== undefined && bounds.has("Ord")) {
         return;
       }
       throw new TautTypeError(
@@ -3004,17 +3862,14 @@ export class ModuleTypechecker implements PatternTypeLookup {
           span,
         );
       }
+      for (const a of ty.args) this.assertSupportsOrd(a, span, visitedCtors);
       const ctorKey = `O:${ty.moduleName}.${ty.name}`;
       if (visitedCtors.has(ctorKey)) return;
       visitedCtors.add(ctorKey);
-      try {
-        const base = this.resolveOpaqueBase(ty);
-        if (base !== null) {
-          this.assertSupportsOrd(base, span, visitedCtors);
-          return;
-        }
-      } finally {
-        visitedCtors.delete(ctorKey);
+      const base = this.resolveOpaqueBase(ty);
+      if (base !== null) {
+        this.assertSupportsOrd(base, span, visitedCtors);
+        return;
       }
       throw new TautTypeError("NonOrdType", `Foreign opaque type \`${formatType(ty)}\` does not support ordering`, span);
     }
@@ -3034,6 +3889,207 @@ export class ModuleTypechecker implements PatternTypeLookup {
   }
 
   // ==========================================================================
+  // N2: Variance Analysis for Nominal ADTs & Structs (Fixed-Point Lattice)
+  // ==========================================================================
+
+  private lookupAdtDef(moduleName: string, name: string): AdtDef | null {
+    if (moduleName === this.moduleName) return this.adts.get(name) ?? null;
+    return this.registry.get(moduleName)?.adts.get(name) ?? null;
+  }
+
+  private lookupStructDef(moduleName: string, name: string): StructDef | null {
+    if (moduleName === this.moduleName) return this.structs.get(name) ?? null;
+    return this.registry.get(moduleName)?.structs.get(name) ?? null;
+  }
+
+  private getNominalVariance(
+    kind: "Adt" | "Struct",
+    moduleName: string,
+    name: string,
+    arity: number,
+  ): { readonly variances: readonly Variance[]; readonly underFn: readonly boolean[] } {
+    if (arity === 0) return { variances: [], underFn: [] };
+    if (kind === "Adt" && moduleName === "Core" && name === "Outcome" && arity === 2) {
+      return { variances: ["Covariant", "Covariant"], underFn: [false, false] };
+    }
+    const rootKey = `${kind}:${moduleName}.${name}`;
+    const cached = this.varianceCache.get(rootKey);
+    if (cached !== undefined) return cached;
+
+    // Collect reachable nominal ADT/Struct defs from `rootKey`
+    interface NomEntry {
+      readonly key: string;
+      readonly kind: "Adt" | "Struct";
+      readonly typeParams: readonly string[];
+      readonly bodyTypes: readonly Ty[];
+      variances: Variance[];
+      underFn: boolean[];
+    }
+
+    const entries = new Map<string, NomEntry>();
+    const enqueue = (k: "Adt" | "Struct", mod: string, nm: string): void => {
+      const key = `${k}:${mod}.${nm}`;
+      if (entries.has(key) || this.varianceCache.has(key)) return;
+      if (k === "Adt" && mod === "Core" && nm === "Outcome") return;
+      const bodyTypes: Ty[] = [];
+      let typeParams: readonly string[] = [];
+      if (k === "Adt") {
+        const def = this.lookupAdtDef(mod, nm);
+        if (def === null) return;
+        typeParams = def.typeParams;
+        for (const shape of def.variants.values()) {
+          if (shape.kind === "Tuple") bodyTypes.push(...shape.types);
+          else if (shape.kind === "Record") bodyTypes.push(...shape.fields.values());
+        }
+      } else {
+        const def = this.lookupStructDef(mod, nm);
+        if (def === null) return;
+        typeParams = def.typeParams;
+        bodyTypes.push(...def.fields.values());
+      }
+      entries.set(key, {
+        key,
+        kind: k,
+        typeParams,
+        bodyTypes,
+        variances: typeParams.map(() => "Bivariant" as Variance),
+        underFn: typeParams.map(() => false),
+      });
+
+      const discover = (t: Ty): void => {
+        switch (t.kind) {
+          case "Array":
+            discover(t.element);
+            return;
+          case "Tuple":
+            for (const e of t.elements) discover(e);
+            return;
+          case "Record":
+            for (const v of t.fields.values()) discover(v);
+            return;
+          case "Fn":
+            for (const p of t.params) discover(p);
+            discover(t.returnType);
+            return;
+          case "Secret":
+            discover(t.inner);
+            return;
+          case "Opaque":
+            for (const a of t.args) discover(a);
+            return;
+          case "Adt":
+            enqueue("Adt", t.moduleName, t.name);
+            for (const a of t.args) discover(a);
+            return;
+          case "Struct":
+            enqueue("Struct", t.moduleName, t.name);
+            for (const a of t.args) discover(a);
+            return;
+          default:
+            return;
+        }
+      };
+      for (const bt of bodyTypes) discover(bt);
+    };
+
+    enqueue(kind, moduleName, name);
+
+    const lookupCur = (k: "Adt" | "Struct", mod: string, nm: string, len: number): { variances: readonly Variance[]; underFn: readonly boolean[] } => {
+      if (k === "Adt" && mod === "Core" && nm === "Outcome" && len === 2) {
+        return { variances: ["Covariant", "Covariant"], underFn: [false, false] };
+      }
+      const key = `${k}:${mod}.${nm}`;
+      const c = this.varianceCache.get(key);
+      if (c !== undefined) return c;
+      const e = entries.get(key);
+      if (e !== undefined) return { variances: e.variances, underFn: e.underFn };
+      return { variances: Array(len).fill("Invariant") as Variance[], underFn: Array(len).fill(true) as boolean[] };
+    };
+
+    // Fixed-point iteration (monotone on finite 4-element lattice -> converges quickly!)
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const entry of entries.values()) {
+        if (entry.typeParams.length === 0) continue;
+        const paramIdx = new Map<string, number>();
+        for (let i = 0; i < entry.typeParams.length; i++) paramIdx.set(entry.typeParams[i]!, i);
+
+        const walk = (t: Ty, polarity: Variance, inFn: boolean): void => {
+          switch (t.kind) {
+            case "TypeVar": {
+              const idx = paramIdx.get(t.name);
+              if (idx !== undefined) {
+                const nextV = combineVariance(entry.variances[idx]!, polarity);
+                if (nextV !== entry.variances[idx]) {
+                  entry.variances[idx] = nextV;
+                  changed = true;
+                }
+                if (inFn && !entry.underFn[idx]) {
+                  entry.underFn[idx] = true;
+                  changed = true;
+                }
+              }
+              return;
+            }
+            case "Array":
+              walk(t.element, polarity, inFn);
+              return;
+            case "Secret":
+              walk(t.inner, polarity, inFn);
+              return;
+            case "Tuple":
+              for (const e of t.elements) walk(e, polarity, inFn);
+              return;
+            case "Record":
+              for (const v of t.fields.values()) walk(v, polarity, inFn);
+              return;
+            case "Fn":
+              for (const p of t.params) walk(p, flipVariance(polarity), true);
+              walk(t.returnType, polarity, true);
+              return;
+            case "Opaque":
+              // Opaque types encapsulate representation -> invariant in all type args!
+              for (const a of t.args) walk(a, "Invariant", true);
+              return;
+            case "Adt":
+            case "Struct": {
+              if (t.args.length === 0) return;
+              const target = lookupCur(t.kind, t.moduleName, t.name, t.args.length);
+              for (let i = 0; i < t.args.length; i++) {
+                const tv = target.variances[i] ?? "Invariant";
+                if (tv === "Bivariant") continue;
+                walk(t.args[i]!, composeVariance(polarity, tv), inFn || (target.underFn[i] ?? false));
+              }
+              return;
+            }
+            default:
+              return;
+          }
+        };
+
+        for (const bt of entry.bodyTypes) {
+          walk(bt, "Covariant", false);
+        }
+      }
+    }
+
+    for (const entry of entries.values()) {
+      this.varianceCache.set(entry.key, {
+        variances: entry.variances,
+        underFn: entry.underFn,
+      });
+    }
+
+    return (
+      this.varianceCache.get(rootKey) ?? {
+        variances: Array(arity).fill("Invariant") as Variance[],
+        underFn: Array(arity).fill(true) as boolean[],
+      }
+    );
+  }
+
+  // ==========================================================================
   // Assignability, Domain Narrowing & Opaque Construction Obligations
   // ==========================================================================
 
@@ -3044,8 +4100,14 @@ export class ModuleTypechecker implements PatternTypeLookup {
     span: Span,
     allowOpaqueCoercion = true,
     path: string | null = null,
+    role: "param" | "return" | "value" = "value",
+    allowDomainNarrowing = true,
   ): void {
+    // P2: Identity fast path (O(1) on shared DAG types such as 20 nested tuple `let`s!)
+    if (actual === expected) return;
     if (actual.kind === "Never") return;
+    // Uninstantiated polymorphic constructor value (e.g. `None` -> `Opt(Int)`)
+    if (isInferVar(actual)) return;
 
     // Inside defining module, direct (non-container-lifted) opaque <-> base conversion is allowed (B4),
     // and every opaque construction records an `OpaqueObligation` so runtime/VC checks its invariant!
@@ -3068,14 +4130,8 @@ export class ModuleTypechecker implements PatternTypeLookup {
     ) {
       const base = this.resolveOpaqueBase(expected);
       if (base !== null) {
-        this.assertAssignable(expr, actual, base, span, false, path);
-        if (!this.inContract) {
-          this.opaqueObligations.push(
-            path !== null
-              ? { expr, targetOpaque: expected, path, span }
-              : { expr, targetOpaque: expected, span },
-          );
-        }
+        this.assertAssignable(expr, actual, base, span, false, path, role, allowDomainNarrowing);
+        this.recordOpaqueObligation(expr, expected, span, path);
         return;
       }
     }
@@ -3111,12 +4167,15 @@ export class ModuleTypechecker implements PatternTypeLookup {
           span,
         );
       }
-      if (actual.unnarrowed && !expected.unnarrowed && !this.inContract) {
-        this.narrowings.push(
-          path !== null
-            ? { expr, targetDomain: expected, path, span }
-            : { expr, targetDomain: expected, span },
-        );
+      if (actual.unnarrowed && !expected.unnarrowed) {
+        if (!allowDomainNarrowing) {
+          throw new TautTypeError(
+            "TypeMismatch",
+            `Cannot implicitly narrow \`${formatType(actual)}\` to \`${formatType(expected)}\` inside a deferred function position`,
+            span,
+          );
+        }
+        this.recordNarrowing(expr, expected, span, path, role);
       }
       return;
     }
@@ -3144,10 +4203,11 @@ export class ModuleTypechecker implements PatternTypeLookup {
           span,
         );
       }
+      const isDirectLambda = allowOpaqueCoercion && this.unwrapParens(expr).kind === "LambdaExpr";
       for (let i = 0; i < actual.params.length; i++) {
-        this.assertAssignable(expr, expected.params[i]!, actual.params[i]!, span, false, path);
+        this.assertAssignable(expr, expected.params[i]!, actual.params[i]!, span, isDirectLambda, path, "param", allowDomainNarrowing);
       }
-      this.assertAssignable(expr, actual.returnType, expected.returnType, span, false, path);
+      this.assertAssignable(expr, actual.returnType, expected.returnType, span, isDirectLambda, path, "return", allowDomainNarrowing);
       const expFails = new Set(expected.fails.map(errorKey));
       for (const e of actual.fails) {
         if (!expFails.has(errorKey(e))) {
@@ -3175,13 +4235,13 @@ export class ModuleTypechecker implements PatternTypeLookup {
     if (actual.kind === "Tuple" && expected.kind === "Tuple" && actual.elements.length === expected.elements.length) {
       for (let i = 0; i < actual.elements.length; i++) {
         const subPath = path !== null ? `${path}.${i}` : `.${i}`;
-        this.assertAssignable(expr, actual.elements[i]!, expected.elements[i]!, span, false, subPath);
+        this.assertAssignable(expr, actual.elements[i]!, expected.elements[i]!, span, false, subPath, role, allowDomainNarrowing);
       }
       return;
     }
     if (actual.kind === "Array" && expected.kind === "Array") {
       const subPath = path !== null ? `${path}[]` : "[]";
-      this.assertAssignable(expr, actual.element, expected.element, span, false, subPath);
+      this.assertAssignable(expr, actual.element, expected.element, span, false, subPath, role, allowDomainNarrowing);
       return;
     }
     if (actual.kind === "Record" && expected.kind === "Record" && actual.fields.size === expected.fields.size) {
@@ -3193,19 +4253,46 @@ export class ModuleTypechecker implements PatternTypeLookup {
           break;
         }
         const subPath = path !== null ? `${path}.${k}` : `.${k}`;
-        this.assertAssignable(expr, actV, expV, span, false, subPath);
+        this.assertAssignable(expr, actV, expV, span, false, subPath, role, allowDomainNarrowing);
       }
       if (allMatch) return;
     }
+
+    // N2 & M7: Variance-sound nominal ADT & Struct assignability (covariant / contravariant / invariant)
     if (
-      actual.kind === "Adt" &&
-      expected.kind === "Adt" &&
+      (actual.kind === "Adt" || actual.kind === "Struct") &&
+      actual.kind === expected.kind &&
       actual.moduleName === expected.moduleName &&
       actual.name === expected.name &&
       actual.args.length === expected.args.length
     ) {
+      const { variances, underFn } = this.getNominalVariance(actual.kind, actual.moduleName, actual.name, actual.args.length);
       for (let i = 0; i < actual.args.length; i++) {
-        this.assertAssignable(expr, actual.args[i]!, expected.args[i]!, span, false, path);
+        const actArg = actual.args[i]!;
+        const expArg = expected.args[i]!;
+        if (actArg === expArg || isInferVar(actArg)) continue;
+        const v = variances[i]!;
+        const subPath = path !== null ? `${path}<${i}>` : `<${i}>`;
+        if (v === "Covariant") {
+          this.assertAssignable(
+            expr,
+            actArg,
+            expArg,
+            span,
+            false,
+            subPath,
+            role,
+            allowDomainNarrowing && !(underFn[i] ?? false),
+          );
+        } else if (v === "Contravariant") {
+          this.assertAssignable(expr, expArg, actArg, span, false, subPath, role, false);
+        } else if (!typeEqualsStrict(actArg, expArg)) {
+          throw new TautTypeError(
+            "TypeMismatch",
+            `Type mismatch: expected \`${formatType(expected)}\`, got \`${formatType(actual)}\` (type parameter #${i + 1} of \`${actual.name}\` is invariant)`,
+            span,
+          );
+        }
       }
       return;
     }
@@ -3223,14 +4310,40 @@ export class ModuleTypechecker implements PatternTypeLookup {
   // Paths, Constructors, Fields, Structs & Records
   // ==========================================================================
 
-  private checkPathExpr(expr: PathExpr, expected: Ty | null): Ty {
+  private resolveBuiltinConstant(segs: readonly string[], leaf: string): Ty | null {
+    const modKey = segs.length === 1 ? segs[0]! : segs.join(".");
+    if (modKey === "Int32" || modKey === "Core.Int32") {
+      if (leaf === "MIN" || leaf === "MAX") return TY_INT32;
+    }
+    if (modKey === "Int" || modKey === "Core.Int") {
+      if (leaf === "MIN" || leaf === "MAX") return TY_INT;
+    }
+    if (modKey === "Array" || modKey === "Core.Array") {
+      if (leaf === "MAX_LEN") return TY_INT;
+    }
+    return null;
+  }
+
+  private lookupModuleOrBuiltin(segs: readonly string[], span: Span): ModuleInterface | null {
+    const imported = this.lookupModulePrefix(segs, span);
+    if (imported !== null) return imported;
+    // Allow `ArrayBuilder.*` whenever `Core.Array` is imported (or as built-in `Core.ArrayBuilder`),
+    // and allow `Core.Int32`/`Core.Int`/`Core.Array` constants cleanly.
+    const key = segs.length === 1 ? segs[0]! : segs.join(".");
+    if (key === "ArrayBuilder" || key === "Core.ArrayBuilder") {
+      return this.registry.get("Core.ArrayBuilder") ?? null;
+    }
+    return null;
+  }
+
+  private checkPathExpr(expr: PathExpr, expected: Ty | null, hintOnly = false): Ty {
     const segs = expr.path.segments.map((s) => s.name);
 
     // 1. Bare constructor resolution against expected type FIRST (SPEC §2.2.6)
     if (segs.length === 1) {
       const name = segs[0]!;
       if (expected !== null) {
-        const resolved = this.resolveNullaryVariantOnExpected(name, expected, expr.span);
+        const resolved = this.resolveNullaryVariantOnExpected(name, expected, expr.span, hintOnly);
         if (resolved !== null) return resolved;
       }
 
@@ -3255,22 +4368,36 @@ export class ModuleTypechecker implements PatternTypeLookup {
       throw new TautTypeError("UnknownConstructor", `Unknown constructor or path '${name}'`, expr.span);
     }
 
-    // 2. Qualified variant: `Type.Variant` or `Mod.Type.Variant`
-    const variantName = segs[segs.length - 1]!;
-    const ownerSegs = segs.slice(0, -1);
-    const ownerTy = this.resolveOwnerTypePath(ownerSegs, expected, expr.span);
+    // 2. Qualified module constants parsed as PathExpr because leaf is uppercase (`Int32.MIN`, `Int32.MAX`, `Array.MAX_LEN`, `Int.MIN`, `Int.MAX`)
+    const leaf = segs[segs.length - 1]!;
+    const prefixSegs = segs.slice(0, -1);
+    const modIface = this.lookupModulePrefix(prefixSegs, expr.span);
+    if (modIface !== null) {
+      const val = modIface.values.get(leaf);
+      if (val !== undefined) {
+        if (!val.isPub) {
+          throw new TautTypeError("PrivateSymbolAccess", `Value '${leaf}' is private to '${modIface.moduleName}'`, expr.span);
+        }
+        return val.type;
+      }
+    }
+    const builtinConst = this.resolveBuiltinConstant(prefixSegs, leaf);
+    if (builtinConst !== null) return builtinConst;
+
+    // 3. Qualified variant: `Type.Variant` or `Mod.Type.Variant`
+    const ownerTy = this.resolveOwnerTypePath(prefixSegs, hintOnly ? null : expected, expr.span);
     if (ownerTy !== null) {
-      const variants = this.getVariants(ownerTy);
-      const match = variants?.find((v) => v.variantName === variantName);
-      if (match === undefined) {
+      const matches = this.lookupSingleVariant(ownerTy, leaf);
+      if (matches === null || matches.length === 0) {
         throw new TautTypeError(
           "UnknownConstructor",
-          `Type \`${formatType(ownerTy)}\` has no variant '${variantName}'`,
+          `Type \`${formatType(ownerTy)}\` has no variant '${leaf}'`,
           expr.span,
         );
       }
+      const match = matches[0]!;
       if (match.shape.kind !== "Nullary") {
-        throw new TautTypeError("TypeMismatch", `Variant '${variantName}' requires a payload`, expr.span);
+        throw new TautTypeError("TypeMismatch", `Variant '${leaf}' requires a payload`, expr.span);
       }
       return ownerTy;
     }
@@ -3285,11 +4412,9 @@ export class ModuleTypechecker implements PatternTypeLookup {
     return expected;
   }
 
-  private resolveNullaryVariantOnExpected(name: string, expected: Ty, span: Span): Ty | null {
-    const variants = this.getVariants(expected);
-    if (variants === null) return null;
-    const matches = variants.filter((v) => v.variantName === name);
-    if (matches.length === 0) return null;
+  private resolveNullaryVariantOnExpected(name: string, expected: Ty, span: Span, hintOnly = false): Ty | null {
+    const matches = this.lookupSingleVariant(expected, name);
+    if (matches === null || matches.length === 0) return null;
     if (matches.length > 1) {
       throw new TautTypeError(
         "AmbiguousConstructor",
@@ -3301,14 +4426,28 @@ export class ModuleTypechecker implements PatternTypeLookup {
     if (v.shape.kind !== "Nullary") {
       throw new TautTypeError("TypeMismatch", `Constructor '${name}' requires a payload`, span);
     }
+    if (hintOnly && expected.kind === "Adt" && expected.args.length > 0) {
+      // In hint-only mode (e.g., `if c { Some(a) } else { None }`), instantiate fresh infer vars so
+      // `None` joins cleanly without prematurely locking to a narrowed domain!
+      const def = this.lookupAdtDef(expected.moduleName, expected.name);
+      if (def !== null && def.typeParams.length > 0) {
+        return {
+          kind: "Adt",
+          moduleName: def.moduleName,
+          name: def.name,
+          args: def.typeParams.map((tp) => this.freshInferVar(tp)),
+          isOpen: def.isOpen,
+        };
+      }
+    }
     return this.concreteVariantOwnerTy(expected, v);
   }
 
   private findUniqueLocalVariant(
     name: string,
     span: Span,
-  ): { ownerTy: Ty; shape: VariantShape; typeParams: readonly string[] } | null {
-    const candidates: { ownerTy: Ty; shape: VariantShape; typeParams: readonly string[] }[] = [];
+  ): { ownerTy: Ty; shape: VariantShape; typeParams: readonly string[]; inferSubst: Map<string, Ty> } | null {
+    const candidates: { ownerTy: Ty; shape: VariantShape; typeParams: readonly string[]; inferSubst: Map<string, Ty> }[] = [];
 
     for (const err of this.errors.values()) {
       const shape = err.variants.get(name);
@@ -3317,22 +4456,25 @@ export class ModuleTypechecker implements PatternTypeLookup {
           ownerTy: { kind: "Error", moduleName: err.moduleName, name: err.name },
           shape,
           typeParams: [],
+          inferSubst: new Map(),
         });
       }
     }
     for (const adt of this.adts.values()) {
       const shape = adt.variants.get(name);
       if (shape !== undefined) {
+        const { subst } = this.instantiateTypeParams(adt.typeParams);
         candidates.push({
           ownerTy: {
             kind: "Adt",
             moduleName: adt.moduleName,
             name: adt.name,
-            args: adt.typeParams.map((n) => ({ kind: "TypeVar", name: n })),
+            args: adt.typeParams.map((n) => subst.get(n)!),
             isOpen: adt.isOpen,
           },
-          shape,
+          shape: this.substVariantShape(shape, subst),
           typeParams: adt.typeParams,
+          inferSubst: subst,
         });
       }
     }
@@ -3362,7 +4504,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
           kind: "Adt",
           moduleName: adt.moduleName,
           name: adt.name,
-          args: adt.typeParams.map((n) => ({ kind: "TypeVar", name: n })),
+          args: adt.typeParams.map((n) => this.freshInferVar(n)),
           isOpen: adt.isOpen,
         };
       }
@@ -3388,14 +4530,14 @@ export class ModuleTypechecker implements PatternTypeLookup {
         kind: "Adt",
         moduleName: adt.moduleName,
         name: adt.name,
-        args: adt.typeParams.map((n) => ({ kind: "TypeVar", name: n })),
+        args: adt.typeParams.map((n) => this.freshInferVar(n)),
         isOpen: adt.isOpen,
       };
     }
     return null;
   }
 
-  private checkFieldExpr(expr: FieldExpr, scope: LocalScope): Ty {
+  private checkFieldExpr(expr: FieldExpr, scope: LocalScope, expected: Ty | null = null): Ty {
     // 1. Domain static members (`Usd.min`, `Usd.max`, `Usd.zero`, `Usd.from_decimal`, `Usd.from_int`)
     if (expr.target.kind === "PathExpr") {
       const segs = expr.target.path.segments.map((s) => s.name);
@@ -3412,6 +4554,10 @@ export class ModuleTypechecker implements PatternTypeLookup {
         };
         const field = expr.field.name;
         if (field === "min" || field === "max") {
+          // N9: Domain with `invariant` clauses requires narrowing obligation on `.min`/`.max`!
+          if (domDef.decl.invariants.length > 0) {
+            this.recordNarrowing(expr, domTy, expr.span);
+          }
           return domTy;
         }
         if (field === "zero") {
@@ -3422,6 +4568,9 @@ export class ModuleTypechecker implements PatternTypeLookup {
               expr.field.span,
               "SPEC §2.2.5: `.zero` is exposed ONLY when `0 ∈ lo..=hi`.",
             );
+          }
+          if (domDef.decl.invariants.length > 0) {
+            this.recordNarrowing(expr, domTy, expr.span);
           }
           return domTy;
         }
@@ -3445,7 +4594,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
       }
 
       // 2. Module-qualified value/function reference (`Text.is_empty`, `Array.MAX_LEN`, `Ledger.transfer`)
-      const modIface = this.lookupModulePrefix(segs, expr.target.span);
+      const modIface = this.lookupModuleOrBuiltin(segs, expr.target.span);
       if (modIface !== null) {
         const member = expr.field.name;
         const val = modIface.values.get(member);
@@ -3460,14 +4609,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
           if (!fn.isPub) {
             throw new TautTypeError("PrivateSymbolAccess", `Function '${member}' is private to '${modIface.moduleName}'`, expr.field.span);
           }
-          this.assertFnUsableAsFirstClassValue(fn, expr.span);
-          return {
-            kind: "Fn",
-            params: fn.params.map((p) => p.type),
-            returnType: fn.returnType,
-            fails: fn.fails,
-            uses: fn.uses,
-          };
+          return this.instantiateFnValue(fn, expected, expr.span);
         }
         throw new TautTypeError(
           "UnknownField",
@@ -3477,8 +4619,22 @@ export class ModuleTypechecker implements PatternTypeLookup {
       }
     }
 
-    // 3. Struct or Anonymous Record field access
+    // 3. Struct, Anonymous Record, or ArrayBuilder field/method access
     const targetTy = this.checkExpr(expr.target, scope, null);
+    if (isArrayBuilderTy(targetTy)) {
+      const elemTy = this.resolveBuilderInfer(targetTy.args[0]!);
+      if (expr.field.name === "len") {
+        return TY_INT;
+      }
+      if (expr.field.name === "push") {
+        return { kind: "Fn", params: [elemTy], returnType: TY_UNIT, fails: [], uses: [] };
+      }
+      throw new TautTypeError(
+        "UnknownField",
+        `\`ArrayBuilder\` has no member '${expr.field.name}' (valid members: \`push\`, \`len\`)`,
+        expr.field.span,
+      );
+    }
     if (targetTy.kind === "Struct") {
       const fields = this.getStructFields(targetTy);
       const fieldTy = fields?.get(expr.field.name);
@@ -3526,10 +4682,10 @@ export class ModuleTypechecker implements PatternTypeLookup {
     return dom;
   }
 
-  private checkRecordLitExpr(expr: RecordLitExpr, scope: LocalScope, expected: Ty | null): Ty {
+  private checkRecordLitExpr(expr: RecordLitExpr, scope: LocalScope, expected: Ty | null, hintOnly: boolean): Ty {
     const fields = new Map<string, Ty>();
     if (expr.spread !== null) {
-      const baseTy = this.checkExpr(expr.spread, scope, expected);
+      const baseTy = this.checkExpr(expr.spread, scope, expected, hintOnly);
       if (baseTy.kind !== "Record") {
         throw new TautTypeError(
           "TypeMismatch",
@@ -3547,47 +4703,62 @@ export class ModuleTypechecker implements PatternTypeLookup {
         throw new TautTypeError("DuplicateField", `Duplicate field '${f.name.name}' in record literal`, f.span);
       }
       seen.add(f.name.name);
-      const expF = expFields?.get(f.name.name) ?? fields.get(f.name.name) ?? null;
-      const valTy = this.checkExpr(f.value, scope, expF);
-      if (expF !== null) {
-        this.assertAssignable(f.value, valTy, expF, f.value.span);
-        fields.set(f.name.name, expF);
+      const rawExpF = expFields?.get(f.name.name) ?? fields.get(f.name.name) ?? null;
+      if (rawExpF !== null && !hintOnly && !isInferVar(rawExpF)) {
+        const valTy = this.checkExpr(f.value, scope, rawExpF, false);
+        this.assertAssignable(f.value, valTy, rawExpF, f.value.span);
+        fields.set(f.name.name, rawExpF);
       } else {
+        const hintF = rawExpF !== null && !isInferVar(rawExpF) ? this.unnarrowedHint(rawExpF) : null;
+        const valTy = this.checkExpr(f.value, scope, hintF, true);
         fields.set(f.name.name, valTy);
       }
     }
     return { kind: "Record", fields };
   }
 
-  private checkStructLitExpr(expr: StructLitExpr, scope: LocalScope, expected: Ty | null): Ty {
+  private checkStructLitExpr(expr: StructLitExpr, scope: LocalScope, expected: Ty | null, hintOnly: boolean): Ty {
     const segs = expr.path.segments.map((s) => s.name);
 
     // 1. Check if this is a nominal Struct literal / record update (`Account { ..from, balance: ... }`)
     const structDef = this.resolveStructDefPath(segs, expr.path.span);
     if (structDef !== null) {
-      const subst = new Map<string, Ty>();
-      let structTy: StructTy;
-      if (
+      const { subst: tpToInfer } = this.instantiateTypeParams(structDef.typeParams);
+      const inferBindings = new Map<string, Ty>();
+      const useExpectedArgs =
+        !hintOnly &&
+        expected?.kind === "Struct" &&
+        expected.moduleName === structDef.moduleName &&
+        expected.name === structDef.name &&
+        expected.args.length === structDef.typeParams.length;
+      const hintArgs =
         expected?.kind === "Struct" &&
         expected.moduleName === structDef.moduleName &&
         expected.name === structDef.name &&
         expected.args.length === structDef.typeParams.length
-      ) {
+          ? expected.args
+          : null;
+
+      let structTy: StructTy;
+      if (useExpectedArgs) {
         for (let i = 0; i < structDef.typeParams.length; i++) {
-          subst.set(structDef.typeParams[i]!, expected.args[i]!);
+          const iv = tpToInfer.get(structDef.typeParams[i]!)!;
+          if (!isInferVar(expected!.args[i]!)) {
+            inferBindings.set((iv as Extract<Ty, { kind: "TypeVar" }>).name, expected!.args[i]!);
+          }
         }
-        structTy = expected;
+        structTy = expected!;
       } else {
         structTy = {
           kind: "Struct",
           moduleName: structDef.moduleName,
           name: structDef.name,
-          args: structDef.typeParams.map((n) => ({ kind: "TypeVar", name: n })),
+          args: structDef.typeParams.map((n) => tpToInfer.get(n)!),
         };
       }
 
       if (expr.spread !== null) {
-        const spreadTy = this.checkExpr(expr.spread, scope, structTy);
+        const spreadTy = this.checkExpr(expr.spread, scope, structTy, hintOnly);
         if (
           spreadTy.kind !== "Struct" ||
           spreadTy.moduleName !== structDef.moduleName ||
@@ -3600,7 +4771,8 @@ export class ModuleTypechecker implements PatternTypeLookup {
           );
         }
         for (let i = 0; i < structDef.typeParams.length; i++) {
-          subst.set(structDef.typeParams[i]!, spreadTy.args[i]!);
+          const iv = tpToInfer.get(structDef.typeParams[i]!) as Extract<Ty, { kind: "TypeVar" }>;
+          inferBindings.set(iv.name, spreadTy.args[i]!);
         }
         structTy = spreadTy;
       }
@@ -3615,12 +4787,27 @@ export class ModuleTypechecker implements PatternTypeLookup {
           throw new TautTypeError("UnknownField", `Struct \`${structDef.name}\` has no field '${f.name.name}'`, f.name.span);
         }
         seen.add(f.name.name);
-        const expFieldTy = substituteTy(declFieldTy, subst);
-        const actualTy = this.checkExpr(f.value, scope, expFieldTy);
+        const instFieldTy = substituteTy(declFieldTy, tpToInfer);
+        const expFieldTy = substituteTy(instFieldTy, inferBindings);
+        const fieldHint =
+          hintOnly && hintArgs !== null
+            ? this.unnarrowedHint(
+                substituteTy(
+                  declFieldTy,
+                  new Map(structDef.typeParams.map((tp, idx) => [tp, hintArgs[idx]!])),
+                ),
+              )
+            : expFieldTy;
+        const actualTy = this.checkExpr(
+          f.value,
+          scope,
+          isInferVar(fieldHint) ? null : fieldHint,
+          hintOnly && structDef.typeParams.length > 0 && containsInferVar(expFieldTy),
+        );
         if (structDef.typeParams.length > 0) {
-          unifyGeneric(expFieldTy, actualTy, subst);
+          unifyGeneric(expFieldTy, actualTy, inferBindings);
         }
-        const finalFieldTy = substituteTy(declFieldTy, subst);
+        const finalFieldTy = substituteTy(instFieldTy, inferBindings);
         this.assertAssignable(f.value, actualTy, finalFieldTy, f.value.span);
       }
 
@@ -3640,7 +4827,10 @@ export class ModuleTypechecker implements PatternTypeLookup {
         kind: "Struct",
         moduleName: structDef.moduleName,
         name: structDef.name,
-        args: structDef.typeParams.map((p) => subst.get(p) ?? { kind: "TypeVar", name: p }),
+        args: structDef.typeParams.map((p) => {
+          const iv = tpToInfer.get(p) as Extract<Ty, { kind: "TypeVar" }>;
+          return inferBindings.get(iv.name) ?? iv;
+        }),
       };
     }
 
@@ -3653,9 +4843,9 @@ export class ModuleTypechecker implements PatternTypeLookup {
       );
     }
 
-    const variantResolved = this.resolveRecordVariantConstructor(segs, expected, expr.path.span);
+    const variantResolved = this.resolveRecordVariantConstructor(segs, expected, expr.path.span, hintOnly);
     if (variantResolved !== null) {
-      const { ownerTy, fields: declFields, subst, typeParams } = variantResolved;
+      const { ownerTy, fields: declFields, inferBindings, hasInferVars, hintFields } = variantResolved;
       const seen = new Set<string>();
       for (const f of expr.fields) {
         if (seen.has(f.name.name)) {
@@ -3670,10 +4860,16 @@ export class ModuleTypechecker implements PatternTypeLookup {
           );
         }
         seen.add(f.name.name);
-        const expTy = substituteTy(rawTy, subst);
-        const actTy = this.checkExpr(f.value, scope, expTy);
-        if (typeParams.length > 0) unifyGeneric(expTy, actTy, subst);
-        this.assertAssignable(f.value, actTy, substituteTy(rawTy, subst), f.value.span);
+        const expTy = substituteTy(rawTy, inferBindings);
+        const fHint = hintOnly && hintFields !== null ? (hintFields.get(f.name.name) ?? expTy) : expTy;
+        const actTy = this.checkExpr(
+          f.value,
+          scope,
+          isInferVar(fHint) ? null : fHint,
+          hintOnly && hasInferVars && containsInferVar(expTy),
+        );
+        if (hasInferVars) unifyGeneric(expTy, actTy, inferBindings);
+        this.assertAssignable(f.value, actTy, substituteTy(rawTy, inferBindings), f.value.span);
       }
       for (const req of declFields.keys()) {
         if (!seen.has(req)) {
@@ -3684,7 +4880,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
           );
         }
       }
-      return substituteTy(ownerTy, subst);
+      return substituteTy(ownerTy, inferBindings);
     }
 
     throw new TautTypeError(
@@ -3714,25 +4910,55 @@ export class ModuleTypechecker implements PatternTypeLookup {
     segs: readonly string[],
     expected: Ty | null,
     span: Span,
-  ): { ownerTy: Ty; fields: ReadonlyMap<string, Ty>; subst: Map<string, Ty>; typeParams: readonly string[] } | null {
+    hintOnly = false,
+  ): {
+    ownerTy: Ty;
+    fields: ReadonlyMap<string, Ty>;
+    inferBindings: Map<string, Ty>;
+    hasInferVars: boolean;
+    hintFields: ReadonlyMap<string, Ty> | null;
+  } | null {
     if (segs.length === 1) {
       const name = segs[0]!;
       if (expected !== null) {
-        const variants = this.getVariants(expected);
-        const matches = variants?.filter((v) => v.variantName === name) ?? [];
-        if (matches.length > 1) {
+        const matches = this.lookupSingleVariant(expected, name);
+        if (matches !== null && matches.length > 1) {
           throw new TautTypeError(
             "AmbiguousConstructor",
             `Ambiguous bare record constructor '${name}' in \`${formatType(expected)}\`; qualify with the owner type name`,
             span,
           );
         }
-        if (matches.length === 1 && matches[0]!.shape.kind === "Record") {
+        if (matches !== null && matches.length === 1 && matches[0]!.shape.kind === "Record") {
+          const v = matches[0]!;
+          const vShape = v.shape as Extract<VariantShape, { kind: "Record" }>;
+          if (hintOnly && expected.kind === "Adt" && expected.args.length > 0) {
+            const def = this.lookupAdtDef(expected.moduleName, expected.name);
+            const rawShape = def?.variants.get(name);
+            if (def !== null && rawShape?.kind === "Record") {
+              const { subst } = this.instantiateTypeParams(def.typeParams);
+              const instShape = this.substVariantShape(rawShape, subst) as Extract<VariantShape, { kind: "Record" }>;
+              return {
+                ownerTy: {
+                  kind: "Adt",
+                  moduleName: def.moduleName,
+                  name: def.name,
+                  args: def.typeParams.map((tp) => subst.get(tp)!),
+                  isOpen: def.isOpen,
+                },
+                fields: instShape.fields,
+                inferBindings: new Map(),
+                hasInferVars: true,
+                hintFields: vShape.fields,
+              };
+            }
+          }
           return {
-            ownerTy: this.concreteVariantOwnerTy(expected, matches[0]!),
-            fields: matches[0]!.shape.fields,
-            subst: new Map(),
-            typeParams: [],
+            ownerTy: this.concreteVariantOwnerTy(expected, v),
+            fields: vShape.fields,
+            inferBindings: new Map(),
+            hasInferVars: containsInferVar(expected),
+            hintFields: null,
           };
         }
       }
@@ -3741,18 +4967,29 @@ export class ModuleTypechecker implements PatternTypeLookup {
         if (local.shape.kind !== "Record") {
           throw new TautTypeError("TypeMismatch", `Variant '${name}' does not take record fields`, span);
         }
-        return { ownerTy: local.ownerTy, fields: local.shape.fields, subst: new Map(), typeParams: local.typeParams };
+        return {
+          ownerTy: local.ownerTy,
+          fields: local.shape.fields,
+          inferBindings: new Map(),
+          hasInferVars: local.typeParams.length > 0,
+          hintFields: null,
+        };
       }
       return null;
     }
 
     const variantName = segs[segs.length - 1]!;
-    const ownerTy = this.resolveOwnerTypePath(segs.slice(0, -1), expected, span);
+    const ownerTy = this.resolveOwnerTypePath(segs.slice(0, -1), hintOnly ? null : expected, span);
     if (ownerTy === null) return null;
-    const variants = this.getVariants(ownerTy);
-    const found = variants?.find((v) => v.variantName === variantName);
-    if (found === undefined || found.shape.kind !== "Record") return null;
-    return { ownerTy, fields: found.shape.fields, subst: new Map(), typeParams: [] };
+    const matches = this.lookupSingleVariant(ownerTy, variantName);
+    if (matches === null || matches.length === 0 || matches[0]!.shape.kind !== "Record") return null;
+    return {
+      ownerTy,
+      fields: matches[0]!.shape.fields,
+      inferBindings: new Map(),
+      hasInferVars: containsInferVar(ownerTy),
+      hintFields: null,
+    };
   }
 
   // ==========================================================================
@@ -3777,24 +5014,39 @@ export class ModuleTypechecker implements PatternTypeLookup {
     expected: Ty | null,
     propagatedWithQ: boolean,
     awaited = false,
+    hintOnly = false,
   ): Ty {
     // 1. Built-in `Ok(v)` / `Fail(e)` Outcome constructors (contracts / Outcome-returning expressions)
     if (expr.callee.kind === "PathExpr" && expr.callee.path.segments.length === 1) {
       const cname = expr.callee.path.segments[0]!.name;
       if (cname === "Ok" || cname === "Fail") {
         this.assertNoFoldInvariantArgs(expr.args);
-        return this.checkOutcomeConstructorCall(cname, expr.args, scope, expected, expr.span);
+        return this.checkOutcomeConstructorCall(cname, expr.args, scope, expected, expr.span, hintOnly);
       }
 
       // Tuple-payload ADT/error constructor call (`Some(x)`, `Point(1, 2)`)
-      const ctorResult = this.tryCheckTupleVariantCall(expr.callee.path.segments.map((s) => s.name), expr.args, scope, expected, expr.span);
+      const ctorResult = this.tryCheckTupleVariantCall(
+        expr.callee.path.segments.map((s) => s.name),
+        expr.args,
+        scope,
+        expected,
+        expr.span,
+        hintOnly,
+      );
       if (ctorResult !== null) return ctorResult;
     } else if (expr.callee.kind === "PathExpr" && expr.callee.path.segments.length > 1) {
-      const ctorResult = this.tryCheckTupleVariantCall(expr.callee.path.segments.map((s) => s.name), expr.args, scope, expected, expr.span);
+      const ctorResult = this.tryCheckTupleVariantCall(
+        expr.callee.path.segments.map((s) => s.name),
+        expr.args,
+        scope,
+        expected,
+        expr.span,
+        hintOnly,
+      );
       if (ctorResult !== null) return ctorResult;
     }
 
-    // 2. Special built-ins & Domain conversion calls (`Domain.from_decimal`, `Domain.from_int`, `Decimal.*`, `Array.fold/sum_by/prefix_sum_by`)
+    // 2. Special built-ins & Domain conversion calls (`Domain.from_decimal`, `Domain.from_int`, `Decimal.*`, `Array.fold/sum_by/prefix_sum_by/build`, `ArrayBuilder.*`)
     if (expr.callee.kind === "FieldExpr" && expr.callee.target.kind === "PathExpr") {
       const segs = expr.callee.target.path.segments.map((s) => s.name);
       const member = expr.callee.field.name;
@@ -3806,7 +5058,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
         return this.checkDomainConversionCall(domDef, member, expr.args, scope, expr.span);
       }
 
-      const modIface = this.lookupModulePrefix(segs, expr.callee.target.span);
+      const modIface = this.lookupModuleOrBuiltin(segs, expr.callee.target.span);
       if (modIface !== null) {
         if (modIface.moduleName === "Core.Decimal") {
           this.assertNoFoldInvariantArgs(expr.args);
@@ -3824,6 +5076,14 @@ export class ModuleTypechecker implements PatternTypeLookup {
             this.assertNoFoldInvariantArgs(expr.args);
             return this.checkArrayPrefixSumByCall(expr.args, scope, expected, expr.span);
           }
+          if (member === "build") {
+            this.assertNoFoldInvariantArgs(expr.args);
+            return this.checkArrayBuildCall(expr.args, scope, expected, expr.span);
+          }
+        }
+        if (modIface.moduleName === "Core.ArrayBuilder") {
+          this.assertNoFoldInvariantArgs(expr.args);
+          return this.checkArrayBuilderBuiltinCall(member, expr.args, scope, expr.span);
         }
 
         // Standard qualified function call (`Text.is_empty`, `Array.len`, `Ledger.transfer`)
@@ -3843,6 +5103,34 @@ export class ModuleTypechecker implements PatternTypeLookup {
       }
     }
 
+    // 2b. `b.push(item)` method call on `ArrayBuilder(elem)` (supports bidirectional inference when `Array.build` is unannotated!)
+    if (expr.callee.kind === "FieldExpr" && expr.callee.field.name === "push") {
+      const targetTy = this.checkExpr(expr.callee.target, scope, null);
+      if (isArrayBuilderTy(targetTy)) {
+        this.assertNoFoldInvariantArgs(expr.args);
+        if (expr.args.length !== 1 || expr.args[0]!.kind !== "PositionalArg") {
+          throw new TautTypeError("ArityMismatch", "`ArrayBuilder.push` expects 1 positional argument", expr.span);
+        }
+        const rawElem = targetTy.args[0]!;
+        const resolvedElem = this.resolveBuilderInfer(rawElem);
+        const itemArg = expr.args[0]!;
+        const itemTy = this.checkExpr(itemArg.value, scope, isInferVar(resolvedElem) ? null : resolvedElem);
+        if (isInferVar(resolvedElem)) {
+          this.builderInferMap.set(resolvedElem.name, itemTy);
+        } else {
+          this.assertAssignable(itemArg.value, itemTy, resolvedElem, itemArg.span);
+        }
+        this.record(expr.callee, {
+          kind: "Fn",
+          params: [this.resolveBuilderInfer(rawElem)],
+          returnType: TY_UNIT,
+          fails: [],
+          uses: [],
+        });
+        return TY_UNIT;
+      }
+    }
+
     // 3. Direct local function call (`transfer(...)`) with named-arg enforcement
     this.assertNoFoldInvariantArgs(expr.args);
     if (expr.callee.kind === "VarExpr") {
@@ -3852,6 +5140,68 @@ export class ModuleTypechecker implements PatternTypeLookup {
         if (localFn !== undefined) {
           return this.checkNamedFnCall(localFn, expr.args, scope, expected, expr.span, propagatedWithQ, awaited);
         }
+      }
+    }
+
+    // 3b. N3: Parenthesized polymorphic function call `(same)(x)` or `(Array.contains)(xs, x)`:
+    // enforce first-class rules (`requires`/spec/`Domain.from_*`) AND instantiate `where` bounds against args!
+    if (expr.callee.kind === "ParenExpr") {
+      const unwrappedCallee = this.unwrapParens(expr.callee);
+      const polySig = this.resolveNamedCalleeSig(unwrappedCallee, scope);
+      if (polySig !== null && polySig.typeParams.length > 0) {
+        this.assertFnUsableAsFirstClassValue(polySig, expr.callee.span);
+        if (expr.args.length !== polySig.params.length) {
+          throw new TautTypeError(
+            "ArityMismatch",
+            `Expected ${polySig.params.length} argument(s), got ${expr.args.length}`,
+            expr.span,
+          );
+        }
+        const { paramToInfer, subst: tpSubst } = this.instantiateTypeParams(polySig.typeParams);
+        const inferBindings = new Map<string, Ty>();
+        const instParams = polySig.params.map((p) => substituteTy(p.type, tpSubst));
+        const instRet = substituteTy(polySig.returnType, tpSubst);
+        if (expected !== null && !hintOnly) {
+          unifyGeneric(instRet, expected, inferBindings);
+        }
+        for (let i = 0; i < expr.args.length; i++) {
+          const arg = expr.args[i]!;
+          if (arg.kind !== "PositionalArg") {
+            throw new TautTypeError(
+              "ArgumentOrderOrLabelMismatch",
+              "First-class function values erase parameter labels; pass positional arguments",
+              arg.span,
+            );
+          }
+          const expP = substituteTy(instParams[i]!, inferBindings);
+          const actTy = this.checkExpr(arg.value, scope, isInferVar(expP) ? null : expP);
+          unifyGeneric(expP, actTy, inferBindings);
+          const finalP = substituteTy(instParams[i]!, inferBindings);
+          this.assertAssignable(arg.value, actTy, finalP, arg.span);
+        }
+        for (const [tv, traits] of polySig.whereBounds) {
+          const iv = paramToInfer.get(tv);
+          const concrete = iv !== undefined ? inferBindings.get(iv.name) : undefined;
+          if (concrete === undefined || containsInferVar(concrete)) {
+            throw new TautTypeError(
+              "TypeMismatch",
+              `Cannot resolve type parameter '${tv}' for \`where ${tv}: ${traits.join(" + ")}\` in call to '${polySig.name}'`,
+              expr.span,
+            );
+          }
+          this.checkWhereTraits(concrete, traits, expr.span);
+        }
+        const finalFnTy: Ty = {
+          kind: "Fn",
+          params: instParams.map((p) => substituteTy(p, inferBindings)),
+          returnType: substituteTy(instRet, inferBindings),
+          fails: polySig.fails,
+          uses: polySig.uses,
+        };
+        this.record(unwrappedCallee, finalFnTy);
+        this.record(expr.callee, finalFnTy);
+        this.checkCallEffects(polySig.fails, polySig.uses, expr.span, propagatedWithQ, awaited);
+        return finalFnTy.returnType;
       }
     }
 
@@ -3888,29 +5238,140 @@ export class ModuleTypechecker implements PatternTypeLookup {
     return calleeTy.returnType;
   }
 
+  private checkArrayBuildCall(
+    args: readonly CallArg[],
+    scope: LocalScope,
+    expected: Ty | null,
+    span: Span,
+  ): Ty {
+    if (this.inContract) {
+      throw new TautTypeError("ImpureContractExpr", "`Array.build` is not allowed inside contracts", span);
+    }
+    if (args.length !== 1 || args[0]!.kind !== "PositionalArg") {
+      throw new TautTypeError("ArityMismatch", "`Array.build` expects 1 positional callback argument `fn(b) => ...`", span);
+    }
+    const cbArg = args[0]!;
+    const hasExpectedElem = expected !== null && expected.kind === "Array" && !isInferVar(expected.element);
+    const elemTy: Ty = hasExpectedElem ? expected.element : this.freshInferVar("build_elem");
+    const builderTy = makeArrayBuilderTy(elemTy);
+    const cbExpected: Ty = {
+      kind: "Fn",
+      params: [builderTy],
+      returnType: TY_UNIT,
+      fails: [],
+      uses: [],
+    };
+    const cbTy = this.checkExpr(cbArg.value, scope, cbExpected);
+    const resolvedElem = this.resolveBuilderInfer(elemTy);
+    if (isInferVar(resolvedElem)) {
+      throw new TautTypeError(
+        "TypeMismatch",
+        "Cannot infer element type of `Array.build` without an expected `Array(T)` type or `push` call",
+        span,
+      );
+    }
+    const finalCbExpected: Ty = {
+      kind: "Fn",
+      params: [makeArrayBuilderTy(resolvedElem)],
+      returnType: TY_UNIT,
+      fails: [],
+      uses: [],
+    };
+    // Replace inference variable in `cbTy` params (if inline lambda was given unannotated `b`)
+    // before asserting against `finalCbExpected` so `ArrayBuilder(?build_elem)` matches `ArrayBuilder(Int)`.
+    let resolvedCbTy = cbTy;
+    if (cbTy.kind === "Fn" && cbTy.params.length === 1 && isArrayBuilderTy(cbTy.params[0]!)) {
+      const paramElem = this.resolveBuilderInfer(cbTy.params[0]!.args[0]!);
+      if (paramElem !== cbTy.params[0]!.args[0]!) {
+        resolvedCbTy = {
+          ...cbTy,
+          params: [makeArrayBuilderTy(paramElem)],
+        };
+      }
+    }
+    this.assertAssignable(cbArg.value, resolvedCbTy, finalCbExpected, cbArg.span);
+    if (cbTy.kind === "Fn") {
+      this.checkCallEffects(cbTy.fails, cbTy.uses, cbArg.span, false, false);
+    }
+    return { kind: "Array", element: resolvedElem };
+  }
+
+  private checkArrayBuilderBuiltinCall(
+    member: string,
+    args: readonly CallArg[],
+    scope: LocalScope,
+    span: Span,
+  ): Ty {
+    if (member === "push") {
+      if (args.length !== 2 || args[0]!.kind !== "PositionalArg" || args[1]!.kind !== "PositionalArg") {
+        throw new TautTypeError("ArityMismatch", "`ArrayBuilder.push` expects 2 positional arguments `(builder, item)`", span);
+      }
+      const bTy = this.checkExpr(args[0]!.value, scope, null);
+      if (!isArrayBuilderTy(bTy)) {
+        throw new TautTypeError(
+          "TypeMismatch",
+          `\`ArrayBuilder.push\` first argument must be an \`ArrayBuilder(a)\`, got \`${formatType(bTy)}\``,
+          args[0]!.span,
+        );
+      }
+      const resolvedElem = this.resolveBuilderInfer(bTy.args[0]!);
+      const itemTy = this.checkExpr(args[1]!.value, scope, isInferVar(resolvedElem) ? null : resolvedElem);
+      if (isInferVar(resolvedElem)) {
+        this.builderInferMap.set(resolvedElem.name, itemTy);
+      } else {
+        this.assertAssignable(args[1]!.value, itemTy, resolvedElem, args[1]!.span);
+      }
+      return TY_UNIT;
+    }
+    if (member === "len") {
+      if (args.length !== 1 || args[0]!.kind !== "PositionalArg") {
+        throw new TautTypeError("ArityMismatch", "`ArrayBuilder.len` expects 1 positional argument `(builder)`", span);
+      }
+      const bTy = this.checkExpr(args[0]!.value, scope, null);
+      if (!isArrayBuilderTy(bTy)) {
+        throw new TautTypeError(
+          "TypeMismatch",
+          `\`ArrayBuilder.len\` expects an \`ArrayBuilder(a)\`, got \`${formatType(bTy)}\``,
+          args[0]!.span,
+        );
+      }
+      return TY_INT;
+    }
+    throw new TautTypeError("UnknownField", `Module 'Core.ArrayBuilder' exports no function '${member}'`, span);
+  }
+
   private checkOutcomeConstructorCall(
     cname: "Ok" | "Fail",
     args: readonly CallArg[],
     scope: LocalScope,
     expected: Ty | null,
     span: Span,
+    hintOnly = false,
   ): Ty {
     if (args.length !== 1 || args[0]!.kind !== "PositionalArg") {
       throw new TautTypeError("ArityMismatch", `'${cname}' expects exactly 1 positional argument`, span);
     }
     const arg = args[0]!;
     const isExpOutcome = expected?.kind === "Adt" && expected.moduleName === "Core" && expected.name === "Outcome" && expected.args.length === 2;
-    const expOk = isExpOutcome ? expected.args[0]! : null;
-    const expErr = isExpOutcome ? expected.args[1]! : null;
+    const expOk = isExpOutcome && !isInferVar(expected.args[0]!) ? expected.args[0]! : null;
+    const expErr = isExpOutcome && !isInferVar(expected.args[1]!) ? expected.args[1]! : null;
 
     if (cname === "Ok") {
-      const valTy = this.checkExpr(arg.value, scope, expOk);
-      if (expOk !== null) this.assertAssignable(arg.value, valTy, expOk, arg.span);
-      return makeOutcomeTy(expOk ?? valTy, expErr ?? TY_NEVER);
+      if (expOk !== null && !hintOnly) {
+        const valTy = this.checkExpr(arg.value, scope, expOk, false);
+        this.assertAssignable(arg.value, valTy, expOk, arg.span);
+        return makeOutcomeTy(expOk, expErr ?? TY_NEVER);
+      }
+      const valTy = this.checkExpr(arg.value, scope, expOk !== null ? this.unnarrowedHint(expOk) : null, true);
+      return makeOutcomeTy(valTy, expErr ?? TY_NEVER);
     } else {
-      const errTy = this.checkExpr(arg.value, scope, expErr);
-      if (expErr !== null) this.assertAssignable(arg.value, errTy, expErr, arg.span);
-      return makeOutcomeTy(expOk ?? TY_NEVER, expErr ?? errTy);
+      if (expErr !== null && !hintOnly) {
+        const errTy = this.checkExpr(arg.value, scope, expErr, false);
+        this.assertAssignable(arg.value, errTy, expErr, arg.span);
+        return makeOutcomeTy(expOk ?? TY_NEVER, expErr);
+      }
+      const errTy = this.checkExpr(arg.value, scope, expErr !== null ? this.unnarrowedHint(expErr) : null, true);
+      return makeOutcomeTy(expOk ?? TY_NEVER, errTy);
     }
   }
 
@@ -3920,30 +5381,52 @@ export class ModuleTypechecker implements PatternTypeLookup {
     scope: LocalScope,
     expected: Ty | null,
     span: Span,
+    hintOnly = false,
   ): Ty | null {
     let ownerTy: Ty | null = null;
     let tupleTypes: readonly Ty[] | null = null;
-    let typeParams: readonly string[] = [];
+    let hintTupleTypes: readonly Ty[] | null = null;
+    let hasInferVars = false;
 
     if (segs.length === 1) {
       const name = segs[0]!;
       if (expected !== null) {
-        const variants = this.getVariants(expected);
-        const matches = variants?.filter((v) => v.variantName === name) ?? [];
-        if (matches.length > 1) {
+        const matches = this.lookupSingleVariant(expected, name);
+        if (matches !== null && matches.length > 1) {
           throw new TautTypeError(
             "AmbiguousConstructor",
             `Ambiguous bare tuple constructor '${name}' in \`${formatType(expected)}\`; qualify with the owner type name`,
             span,
           );
         }
-        if (matches.length === 1) {
+        if (matches !== null && matches.length === 1) {
           const v = matches[0]!;
           if (v.shape.kind !== "Tuple") {
             throw new TautTypeError("TypeMismatch", `Variant '${name}' does not take positional tuple arguments`, span);
           }
-          ownerTy = this.concreteVariantOwnerTy(expected, v);
-          tupleTypes = v.shape.types;
+          if (hintOnly && expected.kind === "Adt" && expected.args.length > 0) {
+            const def = this.lookupAdtDef(expected.moduleName, expected.name);
+            const rawShape = def?.variants.get(name);
+            if (def !== null && rawShape?.kind === "Tuple") {
+              const { subst } = this.instantiateTypeParams(def.typeParams);
+              const instShape = this.substVariantShape(rawShape, subst) as Extract<VariantShape, { kind: "Tuple" }>;
+              ownerTy = {
+                kind: "Adt",
+                moduleName: def.moduleName,
+                name: def.name,
+                args: def.typeParams.map((tp) => subst.get(tp)!),
+                isOpen: def.isOpen,
+              };
+              tupleTypes = instShape.types;
+              hintTupleTypes = v.shape.types;
+              hasInferVars = true;
+            }
+          }
+          if (ownerTy === null) {
+            ownerTy = this.concreteVariantOwnerTy(expected, v);
+            tupleTypes = v.shape.types;
+            hasInferVars = containsInferVar(ownerTy);
+          }
         }
       }
       if (ownerTy === null) {
@@ -3954,20 +5437,21 @@ export class ModuleTypechecker implements PatternTypeLookup {
         }
         ownerTy = local.ownerTy;
         tupleTypes = local.shape.types;
-        typeParams = local.typeParams;
+        hasInferVars = local.typeParams.length > 0;
       }
     } else {
       const variantName = segs[segs.length - 1]!;
-      const resolvedOwner = this.resolveOwnerTypePath(segs.slice(0, -1), expected, span);
+      const resolvedOwner = this.resolveOwnerTypePath(segs.slice(0, -1), hintOnly ? null : expected, span);
       if (resolvedOwner === null) return null;
-      const variants = this.getVariants(resolvedOwner);
-      const found = variants?.find((v) => v.variantName === variantName);
-      if (found === undefined) return null;
+      const matches = this.lookupSingleVariant(resolvedOwner, variantName);
+      if (matches === null || matches.length === 0) return null;
+      const found = matches[0]!;
       if (found.shape.kind !== "Tuple") {
         throw new TautTypeError("TypeMismatch", `Variant '${variantName}' does not take positional tuple arguments`, span);
       }
       ownerTy = resolvedOwner;
       tupleTypes = found.shape.types;
+      hasInferVars = containsInferVar(resolvedOwner);
     }
 
     this.assertNoFoldInvariantArgs(args);
@@ -3979,19 +5463,26 @@ export class ModuleTypechecker implements PatternTypeLookup {
       );
     }
 
-    const subst = new Map<string, Ty>();
+    const inferBindings = new Map<string, Ty>();
     for (let i = 0; i < args.length; i++) {
       const arg = args[i]!;
       if (arg.kind !== "PositionalArg") {
         throw new TautTypeError("ArgumentOrderOrLabelMismatch", "Tuple variant arguments must be positional", arg.span);
       }
       const rawParamTy = tupleTypes![i]!;
-      const expParamTy = substituteTy(rawParamTy, subst);
-      const actTy = this.checkExpr(arg.value, scope, expParamTy);
-      if (typeParams.length > 0) unifyGeneric(expParamTy, actTy, subst);
-      this.assertAssignable(arg.value, actTy, substituteTy(rawParamTy, subst), arg.span);
+      const expParamTy = substituteTy(rawParamTy, inferBindings);
+      const argHint =
+        hintOnly && hintTupleTypes !== null ? this.unnarrowedHint(hintTupleTypes[i]!) : expParamTy;
+      const actTy = this.checkExpr(
+        arg.value,
+        scope,
+        isInferVar(argHint) ? null : argHint,
+        hintOnly && hasInferVars && containsInferVar(expParamTy),
+      );
+      if (hasInferVars) unifyGeneric(expParamTy, actTy, inferBindings);
+      this.assertAssignable(arg.value, actTy, substituteTy(rawParamTy, inferBindings), arg.span);
     }
-    return substituteTy(ownerTy, subst);
+    return substituteTy(ownerTy, inferBindings);
   }
 
   private checkDomainConversionCall(
@@ -4289,13 +5780,8 @@ export class ModuleTypechecker implements PatternTypeLookup {
     if (stepTy.kind !== "Fn" || stepTy.params.length !== 2) {
       throw new TautTypeError("TypeMismatch", `\`Array.fold\` \`step:\` must be \`fn(${formatType(accTy)}, ${formatType(elemTy)}) -> ${formatType(accTy)}\``, stepArg.span);
     }
-    // B1: Verify callback parameter types contravariantly for non-lambda callbacks
-    // (inline LambdaExprs already check annotated params contravariantly in checkLambdaExpr without duplicating obligations)
-    if (this.unwrapParens(stepArg.value).kind !== "LambdaExpr") {
-      this.assertAssignable(stepArg.value, accTy, stepTy.params[0]!, stepArg.span);
-      this.assertAssignable(stepArg.value, elemTy, stepTy.params[1]!, stepArg.span);
-    }
-    this.assertAssignable(stepArg.value, stepTy.returnType, accTy, stepArg.value.span);
+    // N1 / B1: ALWAYS verify callback against its final instantiated `Fn` type (obligations deduplicated by expr+role)!
+    this.assertAssignable(stepArg.value, stepTy, stepExpected, stepArg.span);
     this.checkCallEffects(stepTy.fails, stepTy.uses, stepArg.span, false, false);
 
     return accTy;
@@ -4331,7 +5817,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
     const fnExpected: Ty = {
       kind: "Fn",
       params: [itemsTy.element],
-      returnType: expected ?? { kind: "TypeVar", name: "__sum" },
+      returnType: expected ?? this.freshInferVar("sum"),
       fails: [],
       uses: [],
     };
@@ -4339,10 +5825,9 @@ export class ModuleTypechecker implements PatternTypeLookup {
     if (fnTy.kind !== "Fn" || fnTy.params.length !== 1) {
       throw new TautTypeError("TypeMismatch", "`Array.sum_by` second argument must be a 1-arg function", args[1]!.span);
     }
-    // B1: Verify callback parameter accepts array element type (for non-lambda callbacks)
-    if (this.unwrapParens(args[1]!.value).kind !== "LambdaExpr") {
-      this.assertAssignable(args[1]!.value, itemsTy.element, fnTy.params[0]!, args[1]!.span);
-    }
+    // N1 / B1: ALWAYS verify callback parameter contravariantly against `itemsTy.element` (never skipping lambdas!)
+    this.assertAssignable(args[1]!.value, itemsTy.element, fnTy.params[0]!, args[1]!.span, false, null, "param");
+    this.checkCallEffects(fnTy.fails, fnTy.uses, args[1]!.span, false, false);
     if (!this.isNumericSummableTy(fnTy.returnType)) {
       throw new TautTypeError(
         "TypeMismatch",
@@ -4380,7 +5865,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
     const fnExpected: Ty = {
       kind: "Fn",
       params: [itemsTy.element],
-      returnType: expected ?? { kind: "TypeVar", name: "__sum" },
+      returnType: expected ?? this.freshInferVar("sum"),
       fails: [],
       uses: [],
     };
@@ -4388,10 +5873,9 @@ export class ModuleTypechecker implements PatternTypeLookup {
     if (fnTy.kind !== "Fn" || fnTy.params.length !== 1) {
       throw new TautTypeError("TypeMismatch", "`Array.prefix_sum_by` third argument must be a 1-arg function", args[2]!.span);
     }
-    // B1: Verify callback parameter accepts array element type (for non-lambda callbacks)
-    if (this.unwrapParens(args[2]!.value).kind !== "LambdaExpr") {
-      this.assertAssignable(args[2]!.value, itemsTy.element, fnTy.params[0]!, args[2]!.span);
-    }
+    // N1 / B1: ALWAYS verify callback parameter contravariantly against `itemsTy.element` (never skipping lambdas!)
+    this.assertAssignable(args[2]!.value, itemsTy.element, fnTy.params[0]!, args[2]!.span, false, null, "param");
+    this.checkCallEffects(fnTy.fails, fnTy.uses, args[2]!.span, false, false);
     if (!this.isNumericSummableTy(fnTy.returnType)) {
       throw new TautTypeError(
         "TypeMismatch",
@@ -4429,17 +5913,25 @@ export class ModuleTypechecker implements PatternTypeLookup {
       );
     }
 
-    const subst = new Map<string, Ty>();
-    if (expected !== null && sig.typeParams.length > 0) {
-      unifyGeneric(sig.returnType, expected, subst);
+    // N1: Instantiate callee typeParams with FRESH inference variables (strictly separate from rigid TypeVars!)
+    const hasGenerics = sig.typeParams.length > 0;
+    const { paramToInfer, subst: tpSubst } = hasGenerics
+      ? this.instantiateTypeParams(sig.typeParams)
+      : { paramToInfer: new Map<string, Extract<Ty, { kind: "TypeVar" }>>(), subst: new Map<string, Ty>() };
+    const inferBindings = new Map<string, Ty>();
+    const instReturnType = hasGenerics ? substituteTy(sig.returnType, tpSubst) : sig.returnType;
+    if (expected !== null && hasGenerics) {
+      unifyGeneric(instReturnType, expected, inferBindings);
     }
 
     let paramIdx = 0;
     if (pipedFirst !== null) {
       const p0 = sig.params[0]!;
-      const expP0 = substituteTy(p0.type, subst);
-      if (sig.typeParams.length > 0) unifyGeneric(expP0, pipedFirst.ty, subst);
-      this.assertAssignable(pipedFirst.expr, pipedFirst.ty, substituteTy(p0.type, subst), pipedFirst.expr.span);
+      const instP0 = hasGenerics ? substituteTy(p0.type, tpSubst) : p0.type;
+      const expP0 = hasGenerics ? substituteTy(instP0, inferBindings) : instP0;
+      if (hasGenerics) unifyGeneric(expP0, pipedFirst.ty, inferBindings);
+      const finalP0 = hasGenerics ? substituteTy(instP0, inferBindings) : instP0;
+      this.assertAssignable(pipedFirst.expr, pipedFirst.ty, finalP0, pipedFirst.expr.span);
       paramIdx = 1;
     }
 
@@ -4477,28 +5969,32 @@ export class ModuleTypechecker implements PatternTypeLookup {
         }
       }
 
-      const expParamTy = substituteTy(param.type, subst);
-      const actTy = this.checkExpr(arg.value, scope, expParamTy.kind === "TypeVar" ? null : expParamTy);
-      if (sig.typeParams.length > 0) {
-        unifyGeneric(expParamTy, actTy, subst);
+      const instParamTy = hasGenerics ? substituteTy(param.type, tpSubst) : param.type;
+      const expParamTy = hasGenerics ? substituteTy(instParamTy, inferBindings) : instParamTy;
+      const actTy = this.checkExpr(arg.value, scope, isInferVar(expParamTy) ? null : expParamTy);
+      if (hasGenerics) {
+        unifyGeneric(expParamTy, actTy, inferBindings);
       }
-      const finalParamTy = substituteTy(param.type, subst);
+      const finalParamTy = hasGenerics ? substituteTy(instParamTy, inferBindings) : instParamTy;
       this.assertAssignable(arg.value, actTy, finalParamTy, arg.value.span);
     }
 
-    // B5: Verify polymorphic `where` trait bounds (`Eq`, `Ord`) at the call site!
+    // N3 / B5: Verify ALL polymorphic `where` trait bounds (`Eq`, `Ord`, `Hash`, `Debug`) at the call site!
     for (const [tv, traits] of sig.whereBounds) {
-      const concrete = subst.get(tv);
-      if (concrete !== undefined) {
-        for (const tr of traits) {
-          if (tr === "Eq") this.assertSupportsEq(concrete, span);
-          else if (tr === "Ord") this.assertSupportsOrd(concrete, span);
-        }
+      const iv = paramToInfer.get(tv);
+      const concrete = iv !== undefined ? inferBindings.get(iv.name) : undefined;
+      if (concrete === undefined || containsInferVar(concrete)) {
+        throw new TautTypeError(
+          "TypeMismatch",
+          `Cannot resolve type parameter '${tv}' for \`where ${tv}: ${traits.join(" + ")}\` in call to '${sig.name}'`,
+          span,
+        );
       }
+      this.checkWhereTraits(concrete, traits, span);
     }
 
     this.checkCallEffects(sig.fails, sig.uses, span, propagatedWithQ, awaited);
-    return substituteTy(sig.returnType, subst);
+    return hasGenerics ? substituteTy(instReturnType, inferBindings) : instReturnType;
   }
 
   private checkCallEffects(
@@ -4597,7 +6093,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
       return this.checkDomainConversionCall(domDef, member, args, scope, span);
     }
 
-    const modIface = this.lookupModulePrefix(segs, callee.target.span);
+    const modIface = this.lookupModuleOrBuiltin(segs, callee.target.span);
     if (modIface !== null) {
       if (modIface.moduleName === "Core.Decimal") {
         this.assertNoFoldInvariantArgs(args);
@@ -4615,6 +6111,14 @@ export class ModuleTypechecker implements PatternTypeLookup {
           this.assertNoFoldInvariantArgs(args);
           return this.checkArrayPrefixSumByCall(args, scope, expected, span);
         }
+        if (member === "build") {
+          this.assertNoFoldInvariantArgs(args);
+          return this.checkArrayBuildCall(args, scope, expected, span);
+        }
+      }
+      if (modIface.moduleName === "Core.ArrayBuilder") {
+        this.assertNoFoldInvariantArgs(args);
+        return this.checkArrayBuilderBuiltinCall(member, args, scope, span);
       }
     }
     return null;
@@ -4763,7 +6267,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
     }
     if (callee.kind === "FieldExpr" && callee.target.kind === "PathExpr") {
       const segs = callee.target.path.segments.map((s) => s.name);
-      const iface = this.lookupModulePrefix(segs, callee.target.span);
+      const iface = this.lookupModuleOrBuiltin(segs, callee.target.span);
       if (iface === null) return null;
       const fn = iface.fns.get(callee.field.name);
       if (fn !== undefined && !fn.isPub) {
@@ -4778,13 +6282,13 @@ export class ModuleTypechecker implements PatternTypeLookup {
   // Control Flow, Blocks, Let, Match, Try, For & Lambdas
   // ==========================================================================
 
-  private checkBlockExpr(expr: BlockExpr, parentScope: LocalScope, expected: Ty | null): Ty {
+  private checkBlockExpr(expr: BlockExpr, parentScope: LocalScope, expected: Ty | null, hintOnly = false): Ty {
     const scope = this.makeScope([], parentScope);
     for (const stmt of expr.stmts) {
       if (stmt.kind === "LetStmt") {
         let annotTy: Ty | null = null;
         if (stmt.type !== null) {
-          annotTy = this.resolveTypeExpr(stmt.type, new Set());
+          annotTy = this.resolveTypeExpr(stmt.type, this.currentTypeParams);
         }
         const valTy = this.checkExpr(stmt.value, scope, annotTy);
         const finalTy = annotTy ?? valTy;
@@ -4799,8 +6303,8 @@ export class ModuleTypechecker implements PatternTypeLookup {
     if (expr.tail === null) {
       return TY_UNIT;
     }
-    const tailTy = this.checkExpr(expr.tail, scope, expected);
-    if (expected !== null) {
+    const tailTy = this.checkExpr(expr.tail, scope, expected, hintOnly);
+    if (expected !== null && !hintOnly) {
       this.assertAssignable(expr.tail, tailTy, expected, expr.tail.span);
       return expected;
     }
@@ -4961,7 +6465,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
     return TY_NEVER;
   }
 
-  private checkIfExpr(expr: IfExpr, scope: LocalScope, expected: Ty | null): Ty {
+  private checkIfExpr(expr: IfExpr, scope: LocalScope, expected: Ty | null, hintOnly = false): Ty {
     const condTy = this.checkExpr(expr.condition, scope, TY_BOOL);
     this.assertAssignable(expr.condition, condTy, TY_BOOL, expr.condition.span);
 
@@ -4971,39 +6475,94 @@ export class ModuleTypechecker implements PatternTypeLookup {
       return TY_UNIT;
     }
 
-    if (expected !== null) {
-      const thenTy = this.checkExpr(expr.thenBranch, scope, expected);
-      const elseTy = this.checkExpr(expr.elseBranch, scope, expected);
+    if (expected !== null && !hintOnly) {
+      const thenTy = this.checkExpr(expr.thenBranch, scope, expected, false);
+      const elseTy = this.checkExpr(expr.elseBranch, scope, expected, false);
       this.assertAssignable(expr.thenBranch, thenTy, expected, expr.thenBranch.span);
       this.assertAssignable(expr.elseBranch, elseTy, expected, expr.elseBranch.span);
       return expected;
     }
 
-    // B6: Unannotated `if`: never pass narrowed branch type as expected type to later branches!
-    // Pass unnarrowed hint only so bare literals/constructors infer cleanly without order-dependent narrowings.
-    const thenTy = this.checkExpr(expr.thenBranch, scope, null);
-    const elseHint = thenTy.kind === "Never" ? null : this.unnarrowedHint(thenTy);
-    const elseTy = this.checkExpr(expr.elseBranch, scope, elseHint);
+    // N4 / B6: Unannotated or hint-only `if`: pass non-binding unnarrowed hints (`hintOnly = true`)
+    // so branch order NEVER forces spurious narrowings or asymmetric opaque coercions!
+    const initHint = expected !== null ? this.unnarrowedHint(expected) : null;
+    const thenTy = this.checkExpr(expr.thenBranch, scope, initHint, true);
+    const elseHint = thenTy.kind === "Never" ? initHint : this.unnarrowedHint(thenTy);
+    const elseTy = this.checkExpr(expr.elseBranch, scope, elseHint, true);
     return this.joinBranchTypes(thenTy, elseTy, expr.span);
   }
 
   private joinBranchTypes(a: Ty, b: Ty, span: Span): Ty {
+    if (a === b) return a;
     if (a.kind === "Never") return b;
     if (b.kind === "Never") return a;
+    if (isInferVar(a)) return b;
+    if (isInferVar(b)) return a;
     if (a.kind === "Domain" && b.kind === "Domain" && a.moduleName === b.moduleName && a.name === b.name) {
-      return { ...a, unnarrowed: a.unnarrowed || b.unnarrowed };
+      const unnarrowed = a.unnarrowed || b.unnarrowed;
+      return a.unnarrowed === unnarrowed ? a : { ...a, unnarrowed };
     }
+    if (a.kind === "Array" && b.kind === "Array") {
+      const el = this.joinBranchTypes(a.element, b.element, span);
+      return el === a.element ? a : { kind: "Array", element: el };
+    }
+    if (a.kind === "Tuple" && b.kind === "Tuple" && a.elements.length === b.elements.length) {
+      let changed = false;
+      const elems = a.elements.map((ta, i) => {
+        const j = this.joinBranchTypes(ta, b.elements[i]!, span);
+        if (j !== ta) changed = true;
+        return j;
+      });
+      return changed ? { kind: "Tuple", elements: elems } : a;
+    }
+    if (a.kind === "Record" && b.kind === "Record" && a.fields.size === b.fields.size) {
+      let allPresent = true;
+      let changed = false;
+      const fields = new Map<string, Ty>();
+      for (const [k, va] of a.fields) {
+        const vb = b.fields.get(k);
+        if (vb === undefined) {
+          allPresent = false;
+          break;
+        }
+        const j = this.joinBranchTypes(va, vb, span);
+        if (j !== va) changed = true;
+        fields.set(k, j);
+      }
+      if (allPresent) return changed ? { kind: "Record", fields } : a;
+    }
+    // N2: Variance-sound nominal ADT & Struct branch joins (only covariant args join covariantly;
+    // non-covariant args require strict equality unless one side is an uninstantiated inference var!)
     if (
-      a.kind === "Adt" &&
-      b.kind === "Adt" &&
+      (a.kind === "Adt" || a.kind === "Struct") &&
+      a.kind === b.kind &&
       a.moduleName === b.moduleName &&
       a.name === b.name &&
       a.args.length === b.args.length
     ) {
-      return {
-        ...a,
-        args: a.args.map((ta, i) => this.joinBranchTypes(ta, b.args[i]!, span)),
-      };
+      const { variances } = this.getNominalVariance(a.kind, a.moduleName, a.name, a.args.length);
+      let changed = false;
+      const args = a.args.map((ta, i) => {
+        const tb = b.args[i]!;
+        if (ta === tb) return ta;
+        if (isInferVar(ta)) {
+          changed = true;
+          return tb;
+        }
+        if (isInferVar(tb)) return ta;
+        if (variances[i] === "Covariant") {
+          const j = this.joinBranchTypes(ta, tb, span);
+          if (j !== ta) changed = true;
+          return j;
+        }
+        if (typeEqualsStrict(ta, tb)) return ta;
+        throw new TautTypeError(
+          "TypeMismatch",
+          `Branch types disagree on non-covariant type parameter #${i + 1} of \`${a.name}\`: \`${formatType(a)}\` vs \`${formatType(b)}\``,
+          span,
+        );
+      });
+      return changed ? { ...a, args } : a;
     }
     if (typeEqualsStrict(a, b)) return a;
     throw new TautTypeError(
@@ -5013,23 +6572,24 @@ export class ModuleTypechecker implements PatternTypeLookup {
     );
   }
 
-  private checkMatchExpr(expr: MatchExpr, scope: LocalScope, expected: Ty | null): Ty {
+  private checkMatchExpr(expr: MatchExpr, scope: LocalScope, expected: Ty | null, hintOnly = false): Ty {
     const scrutTy = this.checkExpr(expr.scrutinee, scope, null);
     const compiled = compileMatch(scrutTy, expr.arms, expr.span, this, this.inContract);
     this.compiledMatches.set(expr, compiled);
 
-    let resultTy: Ty | null = expected;
+    const required = expected !== null && !hintOnly;
+    const baseHint = expected !== null ? this.unnarrowedHint(expected) : null;
+    let resultTy: Ty | null = required ? expected : null;
     for (let i = 0; i < expr.arms.length; i++) {
       const arm = expr.arms[i]!;
       const armScope = this.makeScope([], scope);
       for (const [name, bTy] of compiled.armBindings[i]!.bindings) {
         this.bindLocal(armScope, name, bTy, arm.pattern.span);
       }
-      // B6: When unannotated (`expected === null`), pass unnarrowed hint only so arm order never forces narrowings
-      const armExpected = expected !== null ? expected : resultTy !== null ? this.unnarrowedHint(resultTy) : null;
-      const armTy = this.checkExpr(arm.body, armScope, armExpected);
-      if (expected !== null) {
-        this.assertAssignable(arm.body, armTy, expected, arm.body.span);
+      const armExpected = required ? expected : resultTy !== null ? this.unnarrowedHint(resultTy) : baseHint;
+      const armTy = this.checkExpr(arm.body, armScope, armExpected, !required);
+      if (required) {
+        this.assertAssignable(arm.body, armTy, expected!, arm.body.span);
       } else if (resultTy === null) {
         if (armTy.kind !== "Never") resultTy = armTy;
       } else {
@@ -5039,16 +6599,18 @@ export class ModuleTypechecker implements PatternTypeLookup {
     return resultTy ?? TY_NEVER;
   }
 
-  private checkTryExpr(expr: TryExpr, scope: LocalScope, expected: Ty | null): Ty {
+  private checkTryExpr(expr: TryExpr, scope: LocalScope, expected: Ty | null, hintOnly = false): Ty {
     if (this.inContract) {
       throw new TautTypeError("ImpureContractExpr", "`try ... catch` is not allowed inside contracts", expr.span);
     }
+    const required = expected !== null && !hintOnly;
+    const baseHint = expected !== null ? this.unnarrowedHint(expected) : null;
     const caughtErrors: ErrorTy[] = [];
     const savedTry = this.activeTryErrors;
     this.activeTryErrors = caughtErrors;
     let bodyTy: Ty;
     try {
-      bodyTy = this.checkExpr(expr.body, scope, expected);
+      bodyTy = this.checkExpr(expr.body, scope, required ? expected : baseHint, !required);
     } finally {
       this.activeTryErrors = savedTry;
     }
@@ -5057,9 +6619,9 @@ export class ModuleTypechecker implements PatternTypeLookup {
     const compiled = compileMatch(errTy, expr.arms, expr.span, this, false);
     this.compiledMatches.set(expr, compiled);
 
-    let resultTy: Ty | null = expected ?? (bodyTy.kind === "Never" ? null : bodyTy);
-    if (expected !== null) {
-      this.assertAssignable(expr.body, bodyTy, expected, expr.body.span);
+    let resultTy: Ty | null = required ? expected : bodyTy.kind === "Never" ? null : bodyTy;
+    if (required) {
+      this.assertAssignable(expr.body, bodyTy, expected!, expr.body.span);
     }
 
     for (let i = 0; i < expr.arms.length; i++) {
@@ -5068,10 +6630,10 @@ export class ModuleTypechecker implements PatternTypeLookup {
       for (const [name, bTy] of compiled.armBindings[i]!.bindings) {
         this.bindLocal(armScope, name, bTy, arm.pattern.span);
       }
-      const armExpected = expected !== null ? expected : resultTy !== null ? this.unnarrowedHint(resultTy) : null;
-      const armTy = this.checkExpr(arm.body, armScope, armExpected);
-      if (expected !== null) {
-        this.assertAssignable(arm.body, armTy, expected, arm.body.span);
+      const armExpected = required ? expected : resultTy !== null ? this.unnarrowedHint(resultTy) : baseHint;
+      const armTy = this.checkExpr(arm.body, armScope, armExpected, !required);
+      if (required) {
+        this.assertAssignable(arm.body, armTy, expected!, arm.body.span);
       } else if (resultTy === null) {
         if (armTy.kind !== "Never") resultTy = armTy;
       } else {
@@ -5116,12 +6678,13 @@ export class ModuleTypechecker implements PatternTypeLookup {
       const p = expr.params[i]!;
       let pTy: Ty;
       if (p.type !== null) {
-        pTy = this.resolveTypeExpr(p.type, new Set());
-        // B2: Lambda parameter annotations are CONTRAVARIANT: supplied `expFn.params[i]` must be assignable to `pTy`!
-        if (expFn !== null && expFn.params[i]!.kind !== "TypeVar") {
-          this.assertAssignable(expr, expFn.params[i]!, pTy, p.span);
+        pTy = this.resolveTypeExpr(p.type, this.currentTypeParams);
+        // N1 / B2: Lambda parameter annotations are CONTRAVARIANT: supplied `expFn.params[i]` must be assignable to `pTy`!
+        // NEVER skip rigid TypeVars (`!containsInferVar` is true for rigid `a`, false only for inference vars)!
+        if (expFn !== null && !containsInferVar(expFn.params[i]!)) {
+          this.assertAssignable(expr, expFn.params[i]!, pTy, p.span, true, null, "param");
         }
-      } else if (expFn !== null) {
+      } else if (expFn !== null && !isInferVar(expFn.params[i]!)) {
         pTy = expFn.params[i]!;
       } else {
         throw new TautTypeError(
@@ -5136,8 +6699,8 @@ export class ModuleTypechecker implements PatternTypeLookup {
 
     let expRet: Ty | null = null;
     if (expr.returnType !== null) {
-      expRet = this.resolveTypeExpr(expr.returnType, new Set());
-    } else if (expFn !== null && expFn.returnType.kind !== "TypeVar") {
+      expRet = this.resolveTypeExpr(expr.returnType, this.currentTypeParams);
+    } else if (expFn !== null && !containsInferVar(expFn.returnType)) {
       expRet = expFn.returnType;
     }
 
@@ -5162,7 +6725,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
       this.currentFn = savedFn;
     }
     if (expRet !== null) {
-      this.assertAssignable(expr.body, bodyTy, expRet, expr.body.span);
+      this.assertAssignable(expr.body, bodyTy, expRet, expr.body.span, true, null, "return");
     }
 
     return {
@@ -5198,12 +6761,22 @@ export class ModuleTypechecker implements PatternTypeLookup {
   }
 
   getStructFields(ty: StructTy): ReadonlyMap<string, Ty> | null {
+    if (this.declsResolved) {
+      const cached = this.structFieldsCache.get(ty);
+      if (cached !== undefined) return cached;
+    }
     const def =
       ty.moduleName === this.moduleName
         ? this.structs.get(ty.name)
         : this.registry.get(ty.moduleName)?.structs.get(ty.name);
-    if (def === undefined) return null;
-    if (def.typeParams.length === 0) return def.fields;
+    if (def === undefined) {
+      if (this.declsResolved) this.structFieldsCache.set(ty, null);
+      return null;
+    }
+    if (def.typeParams.length === 0) {
+      if (this.declsResolved) this.structFieldsCache.set(ty, def.fields);
+      return def.fields;
+    }
     const subst = new Map<string, Ty>();
     for (let i = 0; i < def.typeParams.length; i++) {
       subst.set(def.typeParams[i]!, ty.args[i]!);
@@ -5212,46 +6785,48 @@ export class ModuleTypechecker implements PatternTypeLookup {
     for (const [k, v] of def.fields) {
       out.set(k, substituteTy(v, subst));
     }
+    if (this.declsResolved) this.structFieldsCache.set(ty, out);
     return out;
   }
 
-  getVariants(ty: Ty): readonly ResolvedVariantInfo[] | null {
+  /**
+   * P2: O(1) single-variant lookup for constructor expressions without instantiating all V variants.
+   */
+  private lookupSingleVariant(ty: Ty, variantName: string): ResolvedVariantInfo[] | null {
     if (ty.kind === "RoundingMode") {
-      return [
-        { ownerModule: "Core", ownerName: "RoundingMode", variantName: "HalfEven", shape: { kind: "Nullary" } },
-        { ownerModule: "Core", ownerName: "RoundingMode", variantName: "Floor", shape: { kind: "Nullary" } },
-        { ownerModule: "Core", ownerName: "RoundingMode", variantName: "Ceil", shape: { kind: "Nullary" } },
-        { ownerModule: "Core", ownerName: "RoundingMode", variantName: "Trunc", shape: { kind: "Nullary" } },
-      ];
+      if (
+        variantName === "HalfEven" ||
+        variantName === "Floor" ||
+        variantName === "Ceil" ||
+        variantName === "Trunc"
+      ) {
+        return [{ ownerModule: "Core", ownerName: "RoundingMode", variantName, shape: { kind: "Nullary" } }];
+      }
+      return [];
     }
 
     if (ty.kind === "Adt") {
-      // Built-in `Outcome(ok, err)`
       if (ty.moduleName === "Core" && ty.name === "Outcome" && ty.args.length === 2) {
-        return [
-          { ownerModule: "Core", ownerName: "Outcome", variantName: "Ok", shape: { kind: "Tuple", types: [ty.args[0]!] } },
-          { ownerModule: "Core", ownerName: "Outcome", variantName: "Fail", shape: { kind: "Tuple", types: [ty.args[1]!] } },
-        ];
+        if (variantName === "Ok") {
+          return [{ ownerModule: "Core", ownerName: "Outcome", variantName: "Ok", shape: { kind: "Tuple", types: [ty.args[0]!] } }];
+        }
+        if (variantName === "Fail") {
+          return [{ ownerModule: "Core", ownerName: "Outcome", variantName: "Fail", shape: { kind: "Tuple", types: [ty.args[1]!] } }];
+        }
+        return [];
       }
-      const def =
-        ty.moduleName === this.moduleName
-          ? this.adts.get(ty.name)
-          : this.registry.get(ty.moduleName)?.adts.get(ty.name);
-      if (def === undefined) return null;
+      const def = this.lookupAdtDef(ty.moduleName, ty.name);
+      if (def === null) return null;
+      const shape = def.variants.get(variantName);
+      if (shape === undefined) return [];
+      if (def.typeParams.length === 0) {
+        return [{ ownerModule: def.moduleName, ownerName: def.name, variantName, shape }];
+      }
       const subst = new Map<string, Ty>();
       for (let i = 0; i < def.typeParams.length; i++) {
         subst.set(def.typeParams[i]!, ty.args[i]!);
       }
-      const out: ResolvedVariantInfo[] = [];
-      for (const [vName, shape] of def.variants) {
-        out.push({
-          ownerModule: def.moduleName,
-          ownerName: def.name,
-          variantName: vName,
-          shape: this.substVariantShape(shape, subst),
-        });
-      }
-      return out;
+      return [{ ownerModule: def.moduleName, ownerName: def.name, variantName, shape: this.substVariantShape(shape, subst) }];
     }
 
     if (ty.kind === "Error") {
@@ -5260,24 +6835,90 @@ export class ModuleTypechecker implements PatternTypeLookup {
           ? this.errors.get(ty.name)
           : this.registry.get(ty.moduleName)?.errors.get(ty.name);
       if (def === undefined) return null;
-      return [...def.variants.entries()].map(([variantName, shape]) => ({
-        ownerModule: def.moduleName,
-        ownerName: def.name,
-        variantName,
-        shape,
-      }));
+      const shape = def.variants.get(variantName);
+      if (shape === undefined) return [];
+      return [{ ownerModule: def.moduleName, ownerName: def.name, variantName, shape }];
     }
 
     if (ty.kind === "ErrorSet") {
       const out: ResolvedVariantInfo[] = [];
       for (const e of ty.errors) {
-        const vs = this.getVariants(e);
-        if (vs !== null) out.push(...vs);
+        const m = this.lookupSingleVariant(e, variantName);
+        if (m !== null && m.length > 0) out.push(...m);
       }
       return out;
     }
 
     return null;
+  }
+
+  getVariants(ty: Ty): readonly ResolvedVariantInfo[] | null {
+    if (this.declsResolved) {
+      const cached = this.variantsCache.get(ty);
+      if (cached !== undefined) return cached;
+    }
+
+    let result: readonly ResolvedVariantInfo[] | null = null;
+    if (ty.kind === "RoundingMode") {
+      result = [
+        { ownerModule: "Core", ownerName: "RoundingMode", variantName: "HalfEven", shape: { kind: "Nullary" } },
+        { ownerModule: "Core", ownerName: "RoundingMode", variantName: "Floor", shape: { kind: "Nullary" } },
+        { ownerModule: "Core", ownerName: "RoundingMode", variantName: "Ceil", shape: { kind: "Nullary" } },
+        { ownerModule: "Core", ownerName: "RoundingMode", variantName: "Trunc", shape: { kind: "Nullary" } },
+      ];
+    } else if (ty.kind === "Adt") {
+      // Built-in `Outcome(ok, err)`
+      if (ty.moduleName === "Core" && ty.name === "Outcome" && ty.args.length === 2) {
+        result = [
+          { ownerModule: "Core", ownerName: "Outcome", variantName: "Ok", shape: { kind: "Tuple", types: [ty.args[0]!] } },
+          { ownerModule: "Core", ownerName: "Outcome", variantName: "Fail", shape: { kind: "Tuple", types: [ty.args[1]!] } },
+        ];
+      } else {
+        const def =
+          ty.moduleName === this.moduleName
+            ? this.adts.get(ty.name)
+            : this.registry.get(ty.moduleName)?.adts.get(ty.name);
+        if (def !== undefined) {
+          const subst = new Map<string, Ty>();
+          for (let i = 0; i < def.typeParams.length; i++) {
+            subst.set(def.typeParams[i]!, ty.args[i]!);
+          }
+          const out: ResolvedVariantInfo[] = [];
+          for (const [vName, shape] of def.variants) {
+            out.push({
+              ownerModule: def.moduleName,
+              ownerName: def.name,
+              variantName: vName,
+              shape: this.substVariantShape(shape, subst),
+            });
+          }
+          result = out;
+        }
+      }
+    } else if (ty.kind === "Error") {
+      const def =
+        ty.moduleName === this.moduleName
+          ? this.errors.get(ty.name)
+          : this.registry.get(ty.moduleName)?.errors.get(ty.name);
+      if (def !== undefined) {
+        result = [...def.variants.entries()].map(([variantName, shape]) => ({
+          ownerModule: def.moduleName,
+          ownerName: def.name,
+          variantName,
+          shape,
+        }));
+      }
+    } else if (ty.kind === "ErrorSet") {
+      const out: ResolvedVariantInfo[] = [];
+      for (const e of ty.errors) {
+        const vs = this.getVariants(e);
+        if (vs !== null) out.push(...vs);
+      }
+      result = out;
+    }
+
+    if (this.declsResolved) this.variantsCache.set(ty, result);
+    return result;
   }
 
   private substVariantShape(shape: VariantShape, subst: ReadonlyMap<string, Ty>): VariantShape {

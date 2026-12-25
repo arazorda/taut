@@ -1647,3 +1647,792 @@ pub fn bad(x: (Box(Int), Box(Float64)), y: (Box(Int), Box(Float64))) -> Bool = {
     );
   });
 });
+
+// ============================================================================
+// Re-Review Hardening (N1–N10, M2/M7/WrapInt32, Valid Programs, Built-ins & P1/P2 Perf)
+// ============================================================================
+
+describe("Re-review hardening (N1–N10, WrapInt32, Built-ins & P1/P2 perf)", () => {
+  test("N1: separates rigid type variables from inference variables (blocks universal cast via fold/sum_by/prefix_sum_by/map & pipes)", () => {
+    // Direct Array.fold universal cast
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn cast(_ xs: Array(a)) -> Int = {
+  Array.fold(xs, init: 0, step: fn(acc: Int, x: Int) => x)
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // Pipe Array.fold universal cast
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn cast_pipe(_ xs: Array(a)) -> Int = {
+  xs |> Array.fold(init: 0, step: fn(acc: Int, x: Int) => x)
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // Array.sum_by & pipe sum_by universal cast
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn cast_sum(_ xs: Array(a)) -> Int
+  ensures Array.sum_by(xs, fn(x: Int) => x) >= 0
+= { 0 }
+`),
+        ),
+      "TypeMismatch",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn cast_sum_pipe(_ xs: Array(a)) -> Int
+  ensures (xs |> Array.sum_by(fn(x: Int) => x)) >= 0
+= { 0 }
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // Array.prefix_sum_by & pipe prefix_sum_by universal cast
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn cast_psum(_ xs: Array(a)) -> Int
+  ensures Array.prefix_sum_by(xs, 0, fn(x: Int) => x) >= 0
+= { 0 }
+`),
+        ),
+      "TypeMismatch",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn cast_psum_pipe(_ xs: Array(a)) -> Int
+  ensures (xs |> Array.prefix_sum_by(0, fn(x: Int) => x)) >= 0
+= { 0 }
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // Array.map universal cast
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn cast_map(_ xs: Array(a)) -> Array(Int) = {
+  Array.map(xs, fn(x: Int) => x + 1)
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // Legitimate polymorphic fold / map with rigid `a` still succeeds!
+    checkSrc(
+      wrapModule(`
+import Core.Array
+pub fn count_elems(_ xs: Array(a)) -> Int = {
+  Array.fold(xs, init: 0, step: fn(acc: Int, x: a) => acc + 1)
+}
+pub fn id_map(_ xs: Array(a)) -> Array(a) = {
+  Array.map(xs, fn(x) => x)
+}
+`),
+    );
+  });
+
+  test("N2: enforces ADT & Struct variance in assertAssignable and joinBranchTypes", () => {
+    // Contravariant ADT `Sink(Never)` MUST NOT be assignable to `Sink(Int)`
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub type Sink(a) = | S(fn(a) -> Text)
+pub fn bad(s: Sink(Never)) -> Sink(Int) = { s }
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // Contravariant ADT branch join MUST NOT launder `Sink(Never)` into `Sink(Int)`
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub type Sink(a) = | S(fn(a) -> Text)
+pub fn bad(c: Bool, s1: Sink(Never), s2: Sink(Int)) -> Sink(Int) = {
+  if c { s1 } else { s2 }
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // Contravariant ADT MUST NOT launder Clock capability or Fail errors
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub type Sink(a) = | S(fn(a) -> Text)
+pub fn bad(s: Sink(fn() -> Int)) -> Sink(fn() -> Int uses { Clock }) = { s }
+`),
+        ),
+      "TypeMismatch",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub error E = | Boom
+pub type Sink(a) = | S(fn(a) -> Text)
+pub fn bad(s: Sink(fn() -> Int)) -> Sink(fn() -> Int fails E) = { s }
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // Contravariant Struct `SinkStruct(Never) -> SinkStruct(Int)` rejected
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub struct SinkStruct(a) { f: fn(a) -> Text, }
+pub fn bad(s: SinkStruct(Never)) -> SinkStruct(Int) = { s }
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // Invariant ADT `BoxFn(a)` and unused Phantom ADT `Phantom(a)` reject variance coercions
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub type BoxFn(a) = | BF(fn(a) -> a)
+pub fn bad(b: BoxFn(Never)) -> BoxFn(Int) = { b }
+`),
+        ),
+      "TypeMismatch",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub type Phantom(a) = | Tag
+pub fn bad(p: Phantom(Int)) -> Phantom(Text) = { p }
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // Producer(Usd~) -> Producer(Usd) MUST NOT silently skip deferred narrowing!
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+pub type Producer(a) = | P(fn() -> a)
+pub fn bad(a: Usd, b: Usd) -> Producer(Usd) = {
+  let p = P(fn() => a - b)
+  p
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // Covariant data containers `Opt(Usd~) -> Opt(Usd)` and `Box(Usd~) -> Box(Usd)` work and record M7 path `<0>`!
+    const cov = checkSrc(
+      wrapModule(`
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+pub type Opt(a) = | Some(a) | None
+pub struct Box(a) { v: a, }
+pub fn narrow_opt(a: Usd, b: Usd) -> Opt(Usd) = {
+  let o = Some(a - b)
+  o
+}
+pub fn narrow_box(a: Usd, b: Usd) -> Box(Usd) = {
+  let bx = Box { v: a - b }
+  bx
+}
+`),
+    );
+    expect(cov.narrowings.map((n) => n.path)).toEqual(["<0>", "<0>"]);
+  });
+
+  test("N3: preserves where bounds on first-class fns, Record unification, Hash enforcement & unknown trait diagnostics", () => {
+    // 1. `(same)(1.0)` rejected; `(same)(1)` accepted
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub fn same(_ x: a) -> Bool where a: Eq = { x == x }
+pub fn bad(x: Float64) -> Bool = { (same)(x) }
+`),
+        ),
+      "NonEqType",
+    );
+    checkSrc(
+      wrapModule(`
+pub fn same(_ x: a) -> Bool where a: Eq = { x == x }
+pub fn ok(x: Int) -> Bool = { (same)(x) }
+`),
+    );
+
+    // 2. `Array.map(xs, same)` rejected for Float64, accepted for Int (both call & pipe)
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn same(_ x: a) -> Bool where a: Eq = { x == x }
+pub fn bad(xs: Array(Float64)) -> Array(Bool) = { Array.map(xs, same) }
+`),
+        ),
+      "NonEqType",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn same(_ x: a) -> Bool where a: Eq = { x == x }
+pub fn bad(xs: Array(Float64)) -> Array(Bool) = { xs |> Array.map(same) }
+`),
+        ),
+      "NonEqType",
+    );
+    checkSrc(
+      wrapModule(`
+import Core.Array
+pub fn same(_ x: a) -> Bool where a: Eq = { x == x }
+pub fn ok(xs: Array(Int)) -> Array(Bool) = { Array.map(xs, same) }
+`),
+    );
+
+    // 3. Uninstantiated `let f = Array.contains` rejected; concrete Int accepted; concrete Float64 rejected
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn bad() -> Int = {
+  let f = Array.contains
+  0
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn bad() -> fn(Array(Float64), Float64) -> Bool = { Array.contains }
+`),
+        ),
+      "NonEqType",
+    );
+    checkSrc(
+      wrapModule(`
+import Core.Array
+pub fn ok() -> fn(Array(Int), Int) -> Bool = { Array.contains }
+`),
+    );
+
+    // 4. Record unification enforces `where a: Eq` on `{ x: a }`
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub fn eq_rec(r: { x: a }) -> Bool where a: Eq = { r.x == r.x }
+pub fn bad(v: Float64) -> Bool = { eq_rec(r: { x: v }) }
+`),
+        ),
+      "NonEqType",
+    );
+    checkSrc(
+      wrapModule(`
+pub fn eq_rec(r: { x: a }) -> Bool where a: Eq = { r.x == r.x }
+pub fn ok(v: Int) -> Bool = { eq_rec(r: { x: v }) }
+`),
+    );
+
+    // 5. `Hash` rejects Float64 and Secret, accepts Int
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub fn h(_ x: a) -> Int where a: Hash = { 0 }
+pub fn bad(x: Float64) -> Int = { h(x) }
+`),
+        ),
+      "NonHashType",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub fn h(_ x: a) -> Int where a: Hash = { 0 }
+pub fn bad(x: Secret(Text)) -> Int = { h(x) }
+`),
+        ),
+      "NonHashType",
+    );
+    checkSrc(
+      wrapModule(`
+pub fn h(_ x: a) -> Int where a: Hash = { 0 }
+pub fn ok(x: Int) -> Int = { h(x) }
+`),
+    );
+
+    // 6. Unknown trait name in `where` clause rejected
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub fn bad(_ x: a) -> a where a: Bogus = { x }
+`),
+        ),
+      "UnknownTrait",
+    );
+  });
+
+  test("N4: order-independent recursive hints across arrays, arithmetic, tuples, ADTs, equality, unary -, and opaque joins", () => {
+    const checked = checkSrc(
+      wrapModule(`
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+pub type Opt(a) = | Some(a) | None
+
+pub fn all_orders(c: Bool, a: Usd, b: Usd) -> Bool = {
+  let arr1 = [a, a - b]
+  let arr2 = [a - b, a]
+  let sub1 = a - if c { a - b } else { b }
+  let sub2 = a - if c { b } else { a - b }
+  let sub3 = (if c { a - b } else { b }) - a
+  let tup1 = if c { (a, 1) } else { (a - b, 2) }
+  let tup2 = if c { (a - b, 2) } else { (a, 1) }
+  let opt1 = if c { Some(a) } else { Some(a - b) }
+  let opt2 = if c { Some(a - b) } else { Some(a) }
+  let neg1 = -(if c { a } else { a - b })
+  let neg2 = -(if c { a - b } else { a })
+  let eq1 = (a, b) == (a - b, b)
+  let eq2 = (a - b, b) == (a, b)
+  arr1 == arr2 && sub1 == sub2 && sub2 == sub3 && tup1 == tup2 && opt1 == opt2 && neg1 == neg2 && eq1 && eq2
+}
+`),
+    );
+    expect(checked.narrowings).toHaveLength(0);
+
+    // Opaque / base unannotated branch joins are symmetric (both orders rejected without annotation; both accepted with annotation)
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub opaque type AccountId = Text
+pub fn bad1(c: Bool, id: AccountId, raw: Text) -> Text = {
+  let x = if c { id } else { raw }
+  x
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub opaque type AccountId = Text
+pub fn bad2(c: Bool, id: AccountId, raw: Text) -> Text = {
+  let x = if c { raw } else { id }
+  x
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+    const opqAnn = checkSrc(
+      wrapModule(`
+pub opaque type AccountId = Text
+pub fn ok1(c: Bool, id: AccountId, raw: Text) -> AccountId = {
+  if c { id } else { raw }
+}
+pub fn ok2(c: Bool, id: AccountId, raw: Text) -> AccountId = {
+  if c { raw } else { id }
+}
+`),
+    );
+    expect(opqAnn.opaqueObligations).toHaveLength(2);
+  });
+
+  test("N5: closed-sum wildcard canonicalization for (Box(Int), Box(Color)) and Some(_) on product/struct payloads", () => {
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub type Color = | Red | Blue
+pub struct Box(a) { v: a, }
+pub fn bad(p: (Box(Int), Box(Color))) -> Int = {
+  match p {
+    _ => 0,
+  }
+}
+`),
+        ),
+      "WildcardOnAdtForbidden",
+    );
+
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub type Color = | Red | Blue
+pub type Opt(a) = | Some(a) | None
+pub fn bad(o: Opt((Color, Int))) -> Int = {
+  match o {
+    Some(_) => 1,
+    None => 0,
+  }
+}
+`),
+        ),
+      "WildcardOnAdtForbidden",
+    );
+
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub type Color = | Red | Blue
+pub type Opt(a) = | Some(a) | None
+pub struct Box(a) { v: a, }
+pub fn bad(o: Opt(Box(Color))) -> Int = {
+  match o {
+    Some(_) => 1,
+    None => 0,
+  }
+}
+`),
+        ),
+      "WildcardOnAdtForbidden",
+    );
+  });
+
+  test("N6–N10: remote fn fail-closed, indirect top-level let cycles + topLevelLetOrder, domain invariant narrowings, Core.* ban", () => {
+    // N6: `remote fn` fails closed in Phase 0A
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub remote fn fetch(id: Int) -> Int = { id }
+`),
+        ),
+      "UnsupportedDeclaration",
+    );
+
+    // N7: Indirect top-level let cycle through function and through IIFE/fold lambdas
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub let a: Int = g()
+pub fn g() -> Int = { a }
+`),
+        ),
+      "CyclicTopLevelValue",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub let a: Int = (fn() => a)()
+`),
+        ),
+      "CyclicTopLevelValue",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub let a: Int = Array.fold([1], init: 0, step: fn(acc, x) => acc + b)
+pub let b: Int = a
+`),
+        ),
+      "CyclicTopLevelValue",
+    );
+
+    // N8: Valid topological `topLevelLetOrder` exported on `CheckedModule` (even through helper fn & recursive fn!)
+    const ordered = checkSrc(
+      wrapModule(`
+pub let y: Int = helper()
+pub fn helper() -> Int = { x + 1 }
+pub let x: Int = fact(n: 5)
+pub fn fact(n: Int) -> Int = {
+  if n <= 1 { 1 } else { n * fact(n: n - 1) }
+}
+`),
+    );
+    expect(ordered.topLevelLetOrder).toEqual(["x", "y"]);
+
+    // N9: Domain invariants emit narrowing obligations on in-range literals and Domain.min/max/zero
+    const domInv = checkSrc(
+      wrapModule(`
+pub domain Even = Int in 0..=9
+  invariant self % 2 == 0
+pub fn test_even() -> (Even, Even, Even) = {
+  let a: Even = 3
+  let b: Even = Even.max
+  let c: Even = Even.min
+  (a, b, c)
+}
+`),
+    );
+    expect(domInv.narrowings).toHaveLength(3);
+    expect(domInv.narrowings.every((n) => n.targetDomain.name === "Even")).toBe(true);
+
+    // N10: Reject user modules declaring `module Core.*`
+    expectTypeError(
+      () =>
+        typecheckModule(
+          parseModule(`module Core.Custom\nlevel L1\nrealm shared\npub fn x() -> Int = { 1 }\n`),
+        ),
+      "DuplicateDecl",
+    );
+    expectTypeError(
+      () =>
+        typecheckProgram([
+          parseModule(`module Core.Array\nlevel L1\nrealm shared\npub fn len() -> Int = { 0 }\n`),
+        ]),
+      "DuplicateDecl",
+    );
+  });
+
+  test("M2, B2 role, WrapInt32 pattern canonicalization, valid programs & Astra built-ins (Array.build, Int32.MIN/MAX, Array.MAX_LEN)", () => {
+    // M2: Top-level `let`/`fn` named `outcome` alongside `ensures`, or `self` alongside `invariant`
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub let outcome: Int = 1
+pub fn f(x: Int) -> Int
+  ensures true
+= { x }
+`),
+        ),
+      "VariableShadowingForbidden",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub fn self() -> Int = { 1 }
+pub domain Pos = Int in 0..=10
+  invariant self >= 0
+`),
+        ),
+      "VariableShadowingForbidden",
+    );
+
+    // B2 role tagging on lambda param vs return narrowings
+    const roleCheck = checkSrc(
+      wrapModule(`
+import Core.Array
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+pub fn f(xs: Array(Usd), a: Usd, b: Usd) -> fn(Usd) -> Usd = {
+  let _r = Array.fold(xs, init: a - b, step: fn(acc: Usd, x: Usd) => acc + x)
+  fn(u: Usd) => u + a
+}
+`),
+    );
+    expect(roleCheck.narrowings.some((n) => n.role === "param")).toBe(true);
+    expect(roleCheck.narrowings.some((n) => n.role === "return")).toBe(true);
+
+    // WrapInt32 patterns: canonicalize modulo 2^32 before overlap & SwitchTest construction
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub fn bad(w: WrapInt32) -> Int = {
+  match w {
+    -1 | 4294967295 => 1,
+    _ => 0,
+  }
+}
+`),
+        ),
+      "OverlappingOrPattern",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub fn bad(w: WrapInt32) -> Int = {
+  match w {
+    -1 => 1,
+    4294967295 => 2,
+    _ => 0,
+  }
+}
+`),
+        ),
+      "UnreachablePattern",
+    );
+    const wrapChecked = checkSrc(
+      wrapModule(`
+pub fn ok(w: WrapInt32) -> Int = {
+  match w {
+    4294967295 => 1,
+    _ => 0,
+  }
+}
+`),
+    );
+    const wrapTree = [...wrapChecked.compiledMatches.values()][0]!.tree;
+    expect(wrapTree.kind).toBe("Switch");
+    if (wrapTree.kind === "Switch") {
+      expect(wrapTree.branches[0]!.test).toEqual({ kind: "Int", value: -1n });
+    }
+
+    // Valid programs previously rejected + Astra's 3 built-in gaps
+    const validMod = checkSrc(
+      wrapModule(`
+import Core.Array
+import Core.ArrayBuilder
+
+let max_limit = 100
+pub struct Cap { n: Int, }
+  invariant self.n <= max_limit
+
+pub type Opt(a) = | Some(a) | None
+
+pub fn valid_suite(c: Bool, xs: Array(Int)) -> (Int, Bool, Int, Opt(Int), Opt(Int), Array(Int), Int32, Int32, Int) = {
+  let n1 = Array.len([1, 2])
+  let has1 = Array.contains([1, 2], 1)
+  let n2 = Array.len(Array.map(xs, fn(x) => x + 1))
+  let o1 = Opt.Some(1)
+  let o2 = if c { None } else { Some(1) }
+  let built = Array.build(fn(b) => {
+    ArrayBuilder.push(b, 10)
+    b.push(20)
+    b.push(b.len + 28)
+    let _k = ArrayBuilder.len(b)
+    ()
+  })
+  (n1, has1, n2, o1, o2, built, Int32.MIN, Int32.MAX, Array.MAX_LEN)
+}
+`),
+    );
+    expect(validMod.iface.fns.has("valid_suite")).toBe(true);
+  });
+
+  test("P1/P2 performance: 20-struct DAG Eq, 1,000-arm decimal match, 20 nested tuple lets, OrPat/tree budgets, 3,000 chained +", () => {
+    // 1. 20-struct DAG Eq (linear O(N), not O(2^N))
+    const dagDecls: string[] = [];
+    for (let i = 0; i < 20; i++) {
+      dagDecls.push(`pub struct S${i} { a: S${i + 1}, b: S${i + 1}, }`);
+    }
+    dagDecls.push(`pub struct S20 { a: Int, b: Int, }`);
+    dagDecls.push(`pub fn eq_dag(x: S0, y: S0) -> Bool = { x == y }`);
+    const tDag0 = performance.now();
+    checkSrc(wrapModule(dagDecls.join("\n")));
+    const dagMs = performance.now() - tDag0;
+    expect(dagMs).toBeLessThan(200);
+
+    // 2. 1,000-arm decimal match (O(N) bucketed with pre-parsed scaled bigint)
+    const decArms: string[] = [];
+    for (let i = 0; i < 1000; i++) {
+      decArms.push(`    ${i}.00d => ${i},`);
+    }
+    decArms.push(`    _ => -1,`);
+    const decSrc = wrapModule(`
+pub fn big_dec(x: Decimal53(2)) -> Int = {
+  match x {
+${decArms.join("\n")}
+  }
+}
+`);
+    const tDec0 = performance.now();
+    const decChecked = checkSrc(decSrc);
+    const decMs = performance.now() - tDec0;
+    expect(decMs).toBeLessThan(200);
+    const decTree = [...decChecked.compiledMatches.values()][0]!.tree;
+    expect(decTree.kind).toBe("Switch");
+    if (decTree.kind === "Switch") {
+      expect(decTree.branches).toHaveLength(1000);
+      const firstTest = decTree.branches[0]!.test;
+      expect(firstTest.kind).toBe("Decimal");
+      if (firstTest.kind === "Decimal") {
+        expect(firstTest.scaled).toBe(0n);
+      }
+    }
+
+    // 3. 20 nested tuple `let`s (O(1) identity fast path)
+    const tupLines: string[] = ["let x0 = (1, 2)"];
+    for (let i = 1; i <= 20; i++) {
+      tupLines.push(`let x${i} = (x${i - 1}, x${i - 1})`);
+    }
+    tupLines.push("x20 == x20");
+    const tTup0 = performance.now();
+    checkSrc(wrapModule(`pub fn deep_tup() -> Bool = {\n  ${tupLines.join("\n  ")}\n}`));
+    const tupMs = performance.now() - tTup0;
+    expect(tupMs).toBeLessThan(200);
+
+    // 4. Local OrPat overlap check catches `(1 | 1, true | false, ...)` immediately + 14-column OrPat hits budget cleanly
+    const cols14 = Array.from({ length: 14 }, () => "true | false").join(", ");
+    const types14 = Array.from({ length: 14 }, () => "Bool").join(", ");
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub fn bad_overlap(p: (Int, ${types14})) -> Int = {
+  match p {
+    (1 | 1, ${cols14}) => 1,
+    _ => 0,
+  }
+}
+`),
+        ),
+      "OverlappingOrPattern",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub fn bad_budget(p: (${types14})) -> Int = {
+  match p {
+    (${cols14}) => 1,
+  }
+}
+`),
+        ),
+      "PatternComplexityExceeded",
+    );
+
+    // 5. 3,000 chained `+` completes without RangeError
+    const chain3k = Array.from({ length: 3000 }, () => "1").join(" + ");
+    checkSrc(wrapModule(`pub fn sum3k() -> Int = { ${chain3k} }`));
+  });
+});

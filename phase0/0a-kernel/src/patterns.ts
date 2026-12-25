@@ -107,7 +107,7 @@ export type Ty =
       readonly fails: readonly ErrorTy[];
       readonly uses: readonly string[];
     }
-  | { readonly kind: "TypeVar"; readonly name: string }
+  | { readonly kind: "TypeVar"; readonly name: string; readonly inference?: boolean }
   | { readonly kind: "Secret"; readonly inner: Ty };
 
 export type VariantShape =
@@ -146,7 +146,8 @@ export type PatternErrorCode =
   | "DuplicatePatternField"
   | "MissingPatternField"
   | "PatternPayloadMismatch"
-  | "PatternTypeMismatch";
+  | "PatternTypeMismatch"
+  | "PatternComplexityExceeded";
 
 export class PatternCompileError extends Error {
   readonly code: PatternErrorCode;
@@ -169,6 +170,7 @@ export class PatternCompileError extends Error {
 // ============================================================================
 
 export function typeEqualsStrict(a: Ty, b: Ty): boolean {
+  if (a === b) return true;
   if (a.kind !== b.kind) return false;
   switch (a.kind) {
     case "Int":
@@ -265,8 +267,10 @@ export function typeEqualsStrict(a: Ty, b: Ty): boolean {
       if (!fnUsesEqual(a.uses, bf.uses)) return false;
       return true;
     }
-    case "TypeVar":
-      return a.name === (b as typeof a).name;
+    case "TypeVar": {
+      const bt = b as typeof a;
+      return a.name === bt.name && Boolean(a.inference) === Boolean(bt.inference);
+    }
     case "Secret":
       return typeEqualsStrict(a.inner, (b as typeof a).inner);
   }
@@ -322,36 +326,98 @@ export function isClosedSumType(ty: Ty): boolean {
   return false;
 }
 
+function canonicalTypeKey(ty: Ty): string {
+  switch (ty.kind) {
+    case "Int":
+    case "Int32":
+    case "WrapInt32":
+    case "BigInt":
+    case "Float64":
+    case "FiniteFloat":
+    case "Bool":
+    case "Text":
+    case "Unit":
+    case "Never":
+    case "RoundingMode":
+      return ty.kind;
+    case "Decimal53":
+      return `D53:${ty.scale}`;
+    case "DecimalBig":
+      return `DB:${ty.scale}`;
+    case "Domain":
+      return `Dom:${ty.moduleName}.${ty.name}:${ty.unnarrowed ? "u" : "n"}`;
+    case "Opaque":
+      return ty.args.length === 0
+        ? `O:${ty.moduleName}.${ty.name}`
+        : `O:${ty.moduleName}.${ty.name}(${ty.args.map(canonicalTypeKey).join(",")})`;
+    case "Struct":
+      return ty.args.length === 0
+        ? `S:${ty.moduleName}.${ty.name}`
+        : `S:${ty.moduleName}.${ty.name}(${ty.args.map(canonicalTypeKey).join(",")})`;
+    case "Adt":
+      return ty.args.length === 0
+        ? `A:${ty.moduleName}.${ty.name}`
+        : `A:${ty.moduleName}.${ty.name}(${ty.args.map(canonicalTypeKey).join(",")})`;
+    case "Error":
+      return `E:${ty.moduleName}.${ty.name}`;
+    case "ErrorSet":
+      return `ES:{${ty.errors.map((e) => `${e.moduleName}.${e.name}`).join(",")}}`;
+    case "Array":
+      return `Arr(${canonicalTypeKey(ty.element)})`;
+    case "Tuple":
+      return `Tup(${ty.elements.map(canonicalTypeKey).join(",")})`;
+    case "Record": {
+      const entries = [...ty.fields.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+      return `Rec{${entries.map(([k, v]) => `${k}:${canonicalTypeKey(v)}`).join(",")}}`;
+    }
+    case "Fn":
+      return `Fn(${ty.params.map(canonicalTypeKey).join(",")})->${canonicalTypeKey(ty.returnType)}`;
+    case "TypeVar":
+      return ty.inference ? `?${ty.name}` : `TV:${ty.name}`;
+    case "Secret":
+      return `Sec(${canonicalTypeKey(ty.inner)})`;
+  }
+}
+
 /**
- * M1: Returns true if `ty` IS a closed sum type or is a product container (Tuple / Record / Struct)
- * directly containing a closed sum type (without crossing into ADT variant payloads, so `Some(x)`
- * remains bindable while `match (color, n) { _ => ... }` / `(v, _)` / `p => ...` cannot bypass
- * the closed-ADT wildcard prohibition).
+ * M1 / N5: Returns true if `ty` IS a closed sum type or is a product container (Tuple / Record / Struct)
+ * directly containing a closed sum type (without crossing into ADT variant payloads).
+ * Keyed by canonical full type (including type arguments) so `(Box(Int), Box(Color))` cannot bypass `_`.
  */
 export function directlyContainsClosedSum(
   ty: Ty,
   lookup: PatternTypeLookup,
   visited = new Set<string>(),
+  activeStructDepth = new Map<string, number>(),
 ): boolean {
   if (isClosedSumType(ty)) return true;
   if (ty.kind === "Tuple") {
-    return ty.elements.some((e) => directlyContainsClosedSum(e, lookup, visited));
+    return ty.elements.some((e) => directlyContainsClosedSum(e, lookup, visited, activeStructDepth));
   }
   if (ty.kind === "Record") {
     for (const v of ty.fields.values()) {
-      if (directlyContainsClosedSum(v, lookup, visited)) return true;
+      if (directlyContainsClosedSum(v, lookup, visited, activeStructDepth)) return true;
     }
     return false;
   }
   if (ty.kind === "Struct") {
-    const key = `${ty.moduleName}.${ty.name}`;
-    if (visited.has(key)) return false;
-    visited.add(key);
-    const fields = lookup.getStructFields(ty);
-    if (fields !== null) {
-      for (const v of fields.values()) {
-        if (directlyContainsClosedSum(v, lookup, visited)) return true;
+    const fullKey = canonicalTypeKey(ty);
+    if (visited.has(fullKey)) return false;
+    const ctorKey = `${ty.moduleName}.${ty.name}`;
+    const depth = activeStructDepth.get(ctorKey) ?? 0;
+    if (depth >= 2) return false;
+    visited.add(fullKey);
+    activeStructDepth.set(ctorKey, depth + 1);
+    try {
+      const fields = lookup.getStructFields(ty);
+      if (fields !== null) {
+        for (const v of fields.values()) {
+          if (directlyContainsClosedSum(v, lookup, visited, activeStructDepth)) return true;
+        }
       }
+    } finally {
+      if (depth === 0) activeStructDepth.delete(ctorKey);
+      else activeStructDepth.set(ctorKey, depth);
     }
     return false;
   }
@@ -380,7 +446,14 @@ export type SwitchTest =
   | { readonly kind: "Ctor"; readonly ownerModule: string; readonly ownerName: string; readonly variant: string }
   | { readonly kind: "Bool"; readonly value: boolean }
   | { readonly kind: "Int"; readonly value: bigint }
-  | { readonly kind: "Decimal"; readonly raw: string; readonly scale: number; readonly negative: boolean }
+  | {
+      readonly kind: "Decimal";
+      readonly raw: string;
+      readonly scale: number;
+      readonly negative: boolean;
+      /** Pre-parsed canonical scaled integer coefficient (with `-0n` canonicalized to `0n`). */
+      readonly scaled?: bigint;
+    }
   | { readonly kind: "String"; readonly value: string };
 
 export interface DecisionBranch {
@@ -428,16 +501,24 @@ export interface CompiledMatch {
 }
 
 // ============================================================================
-// Internal Normalized (Or-Free) Typed Patterns
+// Internal Normalized (Or-Free) Typed Patterns & Complexity Budgets
 // ============================================================================
 
+const MAX_OR_EXPANSION = 1024;
+const MAX_DECISION_TREE_NODES = 20_000;
+
+interface PatIdGen {
+  next: number;
+}
+
 type NormPat =
-  | { readonly kind: "Wild"; readonly type: Ty; readonly binding: { readonly name: string; readonly span: Span } | null; readonly span: Span }
-  | { readonly kind: "Lit"; readonly test: SwitchTest; readonly type: Ty; readonly span: Span }
-  | { readonly kind: "Tuple"; readonly elems: readonly NormPat[]; readonly type: Ty; readonly span: Span }
-  | { readonly kind: "Record"; readonly fields: ReadonlyMap<string, NormPat>; readonly type: Ty; readonly span: Span }
+  | { readonly kind: "Wild"; readonly id: number; readonly type: Ty; readonly binding: { readonly name: string; readonly span: Span } | null; readonly span: Span }
+  | { readonly kind: "Lit"; readonly id: number; readonly test: SwitchTest; readonly type: Ty; readonly span: Span }
+  | { readonly kind: "Tuple"; readonly id: number; readonly elems: readonly NormPat[]; readonly type: Ty; readonly span: Span }
+  | { readonly kind: "Record"; readonly id: number; readonly fields: ReadonlyMap<string, NormPat>; readonly type: Ty; readonly span: Span }
   | {
       readonly kind: "Ctor";
+      readonly id: number;
       readonly ownerModule: string;
       readonly ownerName: string;
       readonly variant: string;
@@ -448,12 +529,40 @@ type NormPat =
       readonly span: Span;
     };
 
-function expandPatternOr(pat: Pattern): readonly Pattern[] {
+function patternContainsOr(pat: Pattern): boolean {
+  switch (pat.kind) {
+    case "OrPat":
+      return true;
+    case "WildcardPat":
+    case "VarPat":
+    case "LiteralPat":
+      return false;
+    case "TuplePat":
+      return pat.elements.some(patternContainsOr);
+    case "RecordPat":
+      return pat.fields.some((f) => patternContainsOr(f.pattern));
+    case "ConstructorPat":
+      if (pat.payload === null) return false;
+      if (pat.payload.kind === "Tuple") return pat.payload.args.some(patternContainsOr);
+      return pat.payload.fields.some((f) => patternContainsOr(f.pattern));
+  }
+}
+
+function expandPatternOr(pat: Pattern, maxBudget = MAX_OR_EXPANSION): readonly Pattern[] {
   switch (pat.kind) {
     case "OrPat": {
       const out: Pattern[] = [];
       for (const alt of pat.alternatives) {
-        out.push(...expandPatternOr(alt));
+        const sub = expandPatternOr(alt, maxBudget);
+        if (out.length + sub.length > maxBudget) {
+          throw new PatternCompileError(
+            "PatternComplexityExceeded",
+            `Or-pattern expands to more than ${maxBudget} alternatives`,
+            pat.span,
+            "Split wide nested or-patterns into separate match arms.",
+          );
+        }
+        out.push(...sub);
       }
       return out;
     }
@@ -462,8 +571,8 @@ function expandPatternOr(pat: Pattern): readonly Pattern[] {
     case "LiteralPat":
       return [pat];
     case "TuplePat": {
-      const expandedElems = pat.elements.map((e) => expandPatternOr(e));
-      return cartesian(expandedElems).map((elems) => ({
+      const expandedElems = pat.elements.map((e) => expandPatternOr(e, maxBudget));
+      return cartesianBudgeted(expandedElems, maxBudget, pat.span).map((elems) => ({
         kind: "TuplePat" as const,
         elements: elems,
         span: pat.span,
@@ -471,9 +580,9 @@ function expandPatternOr(pat: Pattern): readonly Pattern[] {
     }
     case "RecordPat": {
       const fieldLists = pat.fields.map((f) =>
-        expandPatternOr(f.pattern).map((p): FieldPat => ({ ...f, pattern: p })),
+        expandPatternOr(f.pattern, maxBudget).map((p): FieldPat => ({ ...f, pattern: p })),
       );
-      return cartesian(fieldLists).map((fields) => ({
+      return cartesianBudgeted(fieldLists, maxBudget, pat.span).map((fields) => ({
         kind: "RecordPat" as const,
         fields,
         hasRest: pat.hasRest,
@@ -484,9 +593,9 @@ function expandPatternOr(pat: Pattern): readonly Pattern[] {
     case "ConstructorPat": {
       if (pat.payload === null) return [pat];
       if (pat.payload.kind === "Tuple") {
-        const argLists = pat.payload.args.map((a) => expandPatternOr(a));
+        const argLists = pat.payload.args.map((a) => expandPatternOr(a, maxBudget));
         const payloadSpan = pat.payload.span;
-        return cartesian(argLists).map((args) => ({
+        return cartesianBudgeted(argLists, maxBudget, pat.span).map((args) => ({
           kind: "ConstructorPat" as const,
           path: pat.path,
           payload: { kind: "Tuple" as const, args, span: payloadSpan },
@@ -494,10 +603,10 @@ function expandPatternOr(pat: Pattern): readonly Pattern[] {
         }));
       }
       const fieldLists = pat.payload.fields.map((f) =>
-        expandPatternOr(f.pattern).map((p): FieldPat => ({ ...f, pattern: p })),
+        expandPatternOr(f.pattern, maxBudget).map((p): FieldPat => ({ ...f, pattern: p })),
       );
       const { hasRest, restSpan, span: payloadSpan } = pat.payload;
-      return cartesian(fieldLists).map((fields) => ({
+      return cartesianBudgeted(fieldLists, maxBudget, pat.span).map((fields) => ({
         kind: "ConstructorPat" as const,
         path: pat.path,
         payload: { kind: "Record" as const, fields, hasRest, restSpan, span: payloadSpan },
@@ -507,8 +616,20 @@ function expandPatternOr(pat: Pattern): readonly Pattern[] {
   }
 }
 
-function cartesian<T>(lists: readonly (readonly T[])[]): T[][] {
+function cartesianBudgeted<T>(lists: readonly (readonly T[])[], maxBudget: number, span: Span): T[][] {
   if (lists.length === 0) return [[]];
+  let total = 1;
+  for (const list of lists) {
+    total *= list.length;
+    if (total > maxBudget) {
+      throw new PatternCompileError(
+        "PatternComplexityExceeded",
+        `Or-pattern cartesian expansion (${total}+ alternatives) exceeds maximum budget of ${maxBudget}`,
+        span,
+        "Split wide nested or-patterns into separate match arms.",
+      );
+    }
+  }
   let acc: T[][] = [[]];
   for (const list of lists) {
     const next: T[][] = [];
@@ -522,6 +643,263 @@ function cartesian<T>(lists: readonly (readonly T[])[]): T[][] {
   return acc;
 }
 
+/**
+ * P1: Validate each `OrPat` node locally (bindings, types, and pairwise overlap) BEFORE
+ * cartesian expansion propagates upward through enclosing tuples/records/constructors.
+ */
+function validateOrPatsLocally(
+  pat: Pattern,
+  ty: Ty,
+  path: AccessPath,
+  lookup: PatternTypeLookup,
+  inContract: boolean,
+  insideAdtPayload: boolean,
+  idGen: PatIdGen,
+): void {
+  if (!patternContainsOr(pat)) return;
+
+  switch (pat.kind) {
+    case "OrPat": {
+      // Recurse bottom-up first so nested overlaps fail in O(1) before outer expansion
+      for (const alt of pat.alternatives) {
+        validateOrPatsLocally(alt, ty, path, lookup, inContract, insideAdtPayload, idGen);
+      }
+      const expanded = expandPatternOr(pat, MAX_OR_EXPANSION);
+      const normalizedAlts: { pat: NormPat; bindings: Map<string, PatBinding>; span: Span }[] = [];
+      for (const altPat of expanded) {
+        const bindingsMap = new Map<string, PatBinding>();
+        const norm = normalizeAndCheckPattern(
+          altPat,
+          ty,
+          path,
+          lookup,
+          inContract,
+          insideAdtPayload,
+          bindingsMap,
+          idGen,
+        );
+        normalizedAlts.push({ pat: norm, bindings: bindingsMap, span: altPat.span });
+      }
+      validateOrAlternatives(normalizedAlts, lookup);
+      return;
+    }
+    case "TuplePat": {
+      if (ty.kind !== "Tuple" || ty.elements.length !== pat.elements.length) return;
+      for (let i = 0; i < pat.elements.length; i++) {
+        validateOrPatsLocally(
+          pat.elements[i]!,
+          ty.elements[i]!,
+          { kind: "TupleElem", parent: path, index: i },
+          lookup,
+          inContract,
+          insideAdtPayload,
+          idGen,
+        );
+      }
+      return;
+    }
+    case "RecordPat": {
+      if (ty.kind !== "Record") return;
+      for (const fp of pat.fields) {
+        const ft = ty.fields.get(fp.name.name);
+        if (ft !== undefined) {
+          validateOrPatsLocally(
+            fp.pattern,
+            ft,
+            { kind: "RecordField", parent: path, field: fp.name.name },
+            lookup,
+            inContract,
+            insideAdtPayload,
+            idGen,
+          );
+        }
+      }
+      return;
+    }
+    case "ConstructorPat": {
+      if (pat.payload === null) return;
+      if (ty.kind === "Struct") {
+        if (pat.payload.kind !== "Record") return;
+        const fields = lookup.getStructFields(ty);
+        if (fields === null) return;
+        for (const fp of pat.payload.fields) {
+          const ft = fields.get(fp.name.name);
+          if (ft !== undefined) {
+            validateOrPatsLocally(
+              fp.pattern,
+              ft,
+              { kind: "RecordField", parent: path, field: fp.name.name },
+              lookup,
+              inContract,
+              insideAdtPayload,
+              idGen,
+            );
+          }
+        }
+        return;
+      }
+      const variants = lookup.getVariants(ty);
+      if (variants === null) return;
+      const segNames = pat.path.segments.map((s) => s.name);
+      const leaf = segNames[segNames.length - 1]!;
+      const ownerSeg = segNames.length >= 2 ? segNames[segNames.length - 2]! : null;
+      const modPrefix = segNames.length >= 3 ? segNames.slice(0, -2).join(".") : null;
+      const matching = variants.filter((v) => {
+        if (v.variantName !== leaf) return false;
+        if (ownerSeg !== null && v.ownerName !== ownerSeg) return false;
+        if (modPrefix !== null) {
+          const modLeaf = v.ownerModule.split(".").pop() ?? v.ownerModule;
+          if (v.ownerModule !== modPrefix && modLeaf !== modPrefix) return false;
+        }
+        return true;
+      });
+      if (matching.length !== 1) return;
+      const v = matching[0]!;
+      if (v.shape.kind === "Tuple" && pat.payload.kind === "Tuple" && pat.payload.args.length === v.shape.types.length) {
+        for (let i = 0; i < pat.payload.args.length; i++) {
+          validateOrPatsLocally(
+            pat.payload.args[i]!,
+            v.shape.types[i]!,
+            { kind: "CtorArg", parent: path, variant: v.variantName, index: i },
+            lookup,
+            inContract,
+            true,
+            idGen,
+          );
+        }
+      } else if (v.shape.kind === "Record" && pat.payload.kind === "Record") {
+        for (const fp of pat.payload.fields) {
+          const ft = v.shape.fields.get(fp.name.name);
+          if (ft !== undefined) {
+            validateOrPatsLocally(
+              fp.pattern,
+              ft,
+              { kind: "CtorField", parent: path, variant: v.variantName, field: fp.name.name },
+              lookup,
+              inContract,
+              true,
+              idGen,
+            );
+          }
+        }
+      }
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+function validateOrAlternatives(
+  normalizedAlts: readonly { readonly pat: NormPat; readonly bindings: Map<string, PatBinding>; readonly span: Span }[],
+  lookup: PatternTypeLookup,
+): Map<string, Ty> {
+  const canonicalBindings = new Map<string, Ty>();
+  const firstAlt = normalizedAlts[0]!;
+  for (const [name, b] of firstAlt.bindings) {
+    canonicalBindings.set(name, b.type);
+  }
+
+  if (normalizedAlts.length <= 1) return canonicalBindings;
+
+  for (let j = 1; j < normalizedAlts.length; j++) {
+    const alt = normalizedAlts[j]!;
+    for (const [name, expectedTy] of canonicalBindings) {
+      const actual = alt.bindings.get(name);
+      if (actual === undefined) {
+        throw new PatternCompileError(
+          "OrPatternBindingMismatch",
+          `Or-pattern alternative is missing variable binding '${name}' bound in another alternative`,
+          alt.span,
+          "Every alternative in an or-pattern (`A | B`) must bind identical variable names at identical declared types.",
+        );
+      }
+      if (!typeEqualsStrict(expectedTy, actual.type)) {
+        throw new PatternCompileError(
+          "OrPatternTypeMismatch",
+          `Or-pattern variable '${name}' has type \`${lookup.formatType(actual.type)}\`, which differs from \`${lookup.formatType(expectedTy)}\` in another alternative`,
+          actual.span,
+          "All alternatives of an or-pattern must bind each variable at identical declared types (never mixing narrowed and unnarrowed domains).",
+        );
+      }
+    }
+    for (const [name, actual] of alt.bindings) {
+      if (!canonicalBindings.has(name)) {
+        throw new PatternCompileError(
+          "OrPatternBindingMismatch",
+          `Or-pattern alternative binds variable '${name}' which is not bound in all alternatives`,
+          actual.span,
+        );
+      }
+    }
+  }
+
+  // Bucketed overlap check: O(k) for disjoint Ctor/Lit or-patterns
+  const altBuckets = new Map<string, { readonly pat: NormPat; readonly span: Span }[]>();
+  const unbucketed: { readonly pat: NormPat; readonly span: Span }[] = [];
+
+  for (const alt of normalizedAlts) {
+    if (alt.pat.kind === "Wild") {
+      const other = normalizedAlts.find((o) => o !== alt)!;
+      throw new PatternCompileError(
+        "OverlappingOrPattern",
+        "Overlapping alternatives within the same or-pattern arm are forbidden",
+        mergeSpan(alt.span, other.span),
+        "Make alternatives within `A | B` mutually disjoint.",
+      );
+    }
+    if (alt.pat.kind === "Ctor") {
+      const key = `C:${alt.pat.ownerModule}\0${alt.pat.ownerName}\0${alt.pat.variant}`;
+      let bucket = altBuckets.get(key);
+      if (bucket === undefined) {
+        bucket = [];
+        altBuckets.set(key, bucket);
+      }
+      bucket.push(alt);
+    } else if (alt.pat.kind === "Lit") {
+      const key = `L:${switchTestKey(alt.pat.test)}`;
+      let bucket = altBuckets.get(key);
+      if (bucket === undefined) {
+        bucket = [];
+        altBuckets.set(key, bucket);
+      }
+      bucket.push(alt);
+    } else {
+      unbucketed.push(alt);
+    }
+  }
+
+  for (const bucket of altBuckets.values()) {
+    for (let j = 0; j < bucket.length; j++) {
+      for (let k = j + 1; k < bucket.length; k++) {
+        if (patternsOverlap(bucket[j]!.pat, bucket[k]!.pat)) {
+          throw new PatternCompileError(
+            "OverlappingOrPattern",
+            "Overlapping alternatives within the same or-pattern arm are forbidden",
+            mergeSpan(bucket[j]!.span, bucket[k]!.span),
+            "Make alternatives within `A | B` mutually disjoint.",
+          );
+        }
+      }
+    }
+  }
+
+  for (let j = 0; j < unbucketed.length; j++) {
+    for (let k = j + 1; k < unbucketed.length; k++) {
+      if (patternsOverlap(unbucketed[j]!.pat, unbucketed[k]!.pat)) {
+        throw new PatternCompileError(
+          "OverlappingOrPattern",
+          "Overlapping alternatives within the same or-pattern arm are forbidden",
+          mergeSpan(unbucketed[j]!.span, unbucketed[k]!.span),
+          "Make alternatives within `A | B` mutually disjoint.",
+        );
+      }
+    }
+  }
+
+  return canonicalBindings;
+}
+
 function normalizeAndCheckPattern(
   pat: Pattern,
   ty: Ty,
@@ -530,16 +908,15 @@ function normalizeAndCheckPattern(
   inContract: boolean,
   insideAdtPayload: boolean,
   bindingsOut: Map<string, PatBinding>,
+  idGen: PatIdGen,
 ): NormPat {
   switch (pat.kind) {
     case "OrPat":
       throw new Error("Internal error: OrPat must be expanded before normalization");
 
     case "WildcardPat": {
-      if (
-        !inContract &&
-        (isClosedSumType(ty) || (!insideAdtPayload && directlyContainsClosedSum(ty, lookup)))
-      ) {
+      // N5: Always forbid `_` on closed sums or products directly containing one (including inside ADT payloads like `Some(_)`)
+      if (!inContract && directlyContainsClosedSum(ty, lookup)) {
         throw new PatternCompileError(
           "WildcardOnAdtForbidden",
           `Wildcard \`_\` is forbidden on closed ADT/error type (or product containing one) \`${lookup.formatType(ty)}\` in executable code`,
@@ -547,7 +924,7 @@ function normalizeAndCheckPattern(
           "Match every variant explicitly (or use `Variant { .. }` to ignore fields of a specific variant).",
         );
       }
-      return { kind: "Wild", type: ty, binding: null, span: pat.span };
+      return { kind: "Wild", id: 0, type: ty, binding: null, span: pat.span };
     }
 
     case "VarPat": {
@@ -578,6 +955,7 @@ function normalizeAndCheckPattern(
       });
       return {
         kind: "Wild",
+        id: 0,
         type: ty,
         binding: { name: pat.name.name, span: pat.span },
         span: pat.span,
@@ -594,7 +972,7 @@ function normalizeAndCheckPattern(
             pat.span,
           );
         }
-        return { kind: "Lit", test: { kind: "Bool", value: lit.value }, type: ty, span: pat.span };
+        return { kind: "Lit", id: ++idGen.next, test: { kind: "Bool", value: lit.value }, type: ty, span: pat.span };
       }
       if (lit.kind === "String") {
         if (ty.kind !== "Text") {
@@ -604,7 +982,7 @@ function normalizeAndCheckPattern(
             pat.span,
           );
         }
-        return { kind: "Lit", test: { kind: "String", value: lit.value }, type: ty, span: pat.span };
+        return { kind: "Lit", id: ++idGen.next, test: { kind: "String", value: lit.value }, type: ty, span: pat.span };
       }
       if (lit.kind === "Int") {
         const isIntCompatible =
@@ -622,7 +1000,7 @@ function normalizeAndCheckPattern(
           );
         }
         const rawVal = BigInt(lit.raw.replaceAll("_", ""));
-        const value = lit.negative ? -rawVal : rawVal;
+        let value = lit.negative ? -rawVal : rawVal;
         // Enforce representation & nominal bounds on integer literal patterns
         if (ty.kind === "Int" && (value < MIN_SAFE_INT_BIG || value > MAX_SAFE_INT_BIG)) {
           throw new PatternCompileError(
@@ -638,12 +1016,17 @@ function normalizeAndCheckPattern(
             pat.span,
           );
         }
-        if (ty.kind === "WrapInt32" && (value < MIN_INT32_BIG || value > 4_294_967_295n)) {
-          throw new PatternCompileError(
-            "PatternTypeMismatch",
-            `Integer literal pattern ${value} exceeds 32-bit WrapInt32 range`,
-            pat.span,
-          );
+        if (ty.kind === "WrapInt32") {
+          if (value < MIN_INT32_BIG || value > 4_294_967_295n) {
+            throw new PatternCompileError(
+              "PatternTypeMismatch",
+              `Integer literal pattern ${value} exceeds 32-bit WrapInt32 range`,
+              pat.span,
+            );
+          }
+          // Canonicalize WrapInt32 literals modulo 2^32 to signed 32-bit [-2^31, 2^31 - 1]
+          // BEFORE overlap analysis and SwitchTest construction so -1 | 4294967295 overlap!
+          value = BigInt.asIntN(32, value);
         }
         if (ty.kind === "Domain") {
           if (ty.base.kind === "Int" && (value < MIN_SAFE_INT_BIG || value > MAX_SAFE_INT_BIG)) {
@@ -668,7 +1051,7 @@ function normalizeAndCheckPattern(
             );
           }
         }
-        return { kind: "Lit", test: { kind: "Int", value }, type: ty, span: pat.span };
+        return { kind: "Lit", id: ++idGen.next, test: { kind: "Int", value }, type: ty, span: pat.span };
       }
       // Decimal literal
       const decScale =
@@ -687,7 +1070,7 @@ function normalizeAndCheckPattern(
       const withoutD = lit.raw.slice(0, -1).replaceAll("_", "");
       const [intPart, fracPart] = withoutD.split(".");
       const rawScaled = BigInt(`${intPart ?? "0"}${fracPart ?? ""}`);
-      const scaled = lit.negative ? -rawScaled : rawScaled;
+      const scaled = lit.negative && rawScaled !== 0n ? -rawScaled : rawScaled;
       if (
         (ty.kind === "Decimal53" || (ty.kind === "Domain" && ty.base.kind === "Decimal53")) &&
         (scaled < MIN_SAFE_INT_BIG || scaled > MAX_SAFE_INT_BIG)
@@ -707,7 +1090,8 @@ function normalizeAndCheckPattern(
       }
       return {
         kind: "Lit",
-        test: { kind: "Decimal", raw: lit.raw, scale: lit.scale, negative: lit.negative },
+        id: ++idGen.next,
+        test: { kind: "Decimal", raw: lit.raw, scale: lit.scale, negative: lit.negative, scaled },
         type: ty,
         span: pat.span,
       };
@@ -722,7 +1106,7 @@ function normalizeAndCheckPattern(
             pat.span,
           );
         }
-        return { kind: "Tuple", elems: [], type: ty, span: pat.span };
+        return { kind: "Tuple", id: ++idGen.next, elems: [], type: ty, span: pat.span };
       }
       if (ty.kind !== "Tuple" || ty.elements.length !== pat.elements.length) {
         throw new PatternCompileError(
@@ -740,9 +1124,10 @@ function normalizeAndCheckPattern(
           inContract,
           insideAdtPayload,
           bindingsOut,
+          idGen,
         ),
       );
-      return { kind: "Tuple", elems, type: ty, span: pat.span };
+      return { kind: "Tuple", id: ++idGen.next, elems, type: ty, span: pat.span };
     }
 
     case "RecordPat": {
@@ -763,8 +1148,9 @@ function normalizeAndCheckPattern(
         insideAdtPayload,
         bindingsOut,
         pat.span,
+        idGen,
       );
-      return { kind: "Record", fields, type: ty, span: pat.span };
+      return { kind: "Record", id: ++idGen.next, fields, type: ty, span: pat.span };
     }
 
     case "ConstructorPat": {
@@ -818,8 +1204,9 @@ function normalizeAndCheckPattern(
           insideAdtPayload,
           bindingsOut,
           pat.span,
+          idGen,
         );
-        return { kind: "Record", fields, type: ty, span: pat.span };
+        return { kind: "Record", id: ++idGen.next, fields, type: ty, span: pat.span };
       }
 
       const variants = lookup.getVariants(ty);
@@ -873,6 +1260,7 @@ function normalizeAndCheckPattern(
         }
         return {
           kind: "Ctor",
+          id: ++idGen.next,
           ownerModule: variantInfo.ownerModule,
           ownerName: variantInfo.ownerName,
           variant: variantInfo.variantName,
@@ -908,10 +1296,12 @@ function normalizeAndCheckPattern(
             inContract,
             true,
             bindingsOut,
+            idGen,
           ),
         );
         return {
           kind: "Ctor",
+          id: ++idGen.next,
           ownerModule: variantInfo.ownerModule,
           ownerName: variantInfo.ownerName,
           variant: variantInfo.variantName,
@@ -941,9 +1331,11 @@ function normalizeAndCheckPattern(
         true,
         bindingsOut,
         pat.span,
+        idGen,
       );
       return {
         kind: "Ctor",
+        id: ++idGen.next,
         ownerModule: variantInfo.ownerModule,
         ownerName: variantInfo.ownerName,
         variant: variantInfo.variantName,
@@ -967,6 +1359,7 @@ function normalizeRecordFieldPatterns(
   insideAdtPayload: boolean,
   bindingsOut: Map<string, PatBinding>,
   wholeSpan: Span,
+  idGen: PatIdGen,
 ): Map<string, NormPat> {
   const seen = new Set<string>();
   const out = new Map<string, NormPat>();
@@ -998,6 +1391,7 @@ function normalizeRecordFieldPatterns(
         inContract,
         insideAdtPayload,
         bindingsOut,
+        idGen,
       ),
     );
   }
@@ -1024,7 +1418,7 @@ function normalizeRecordFieldPatterns(
             wholeSpan,
           );
         }
-        out.set(name, { kind: "Wild", type: fieldTy, binding: null, span: wholeSpan });
+        out.set(name, { kind: "Wild", id: 0, type: fieldTy, binding: null, span: wholeSpan });
       }
     }
   }
@@ -1051,12 +1445,17 @@ function switchTestEquals(a: SwitchTest, b: SwitchTest): boolean {
       return a.value === (b as typeof a).value;
     case "Decimal": {
       const bd = b as typeof a;
-      return a.scale === bd.scale && normalizeDecimalKey(a) === normalizeDecimalKey(bd);
+      if (a.scale !== bd.scale) return false;
+      if (a.scaled !== undefined && bd.scaled !== undefined) return a.scaled === bd.scaled;
+      return normalizeDecimalKey(a) === normalizeDecimalKey(bd);
     }
   }
 }
 
-function normalizeDecimalKey(d: { raw: string; scale: number; negative: boolean }): string {
+function normalizeDecimalKey(d: { raw: string; scale: number; negative: boolean; scaled?: bigint }): string {
+  if (d.scaled !== undefined) {
+    return `${d.scaled}e-${d.scale}`;
+  }
   const withoutD = d.raw.slice(0, -1).replaceAll("_", "");
   const [intPart, fracPart] = withoutD.split(".");
   const scaled = BigInt(`${intPart ?? "0"}${fracPart ?? ""}`);
@@ -1128,6 +1527,7 @@ interface MatrixColumn {
 }
 
 interface MatrixRow {
+  readonly rowId: number;
   readonly patterns: readonly NormPat[];
   readonly armIndex: number;
   readonly altIndex: number;
@@ -1137,20 +1537,96 @@ interface MatrixRow {
   readonly altSpan: Span;
 }
 
+interface CompileMatrixCtx {
+  readonly lookup: PatternTypeLookup;
+  readonly inContract: boolean;
+  readonly matchSpan: Span;
+  readonly memo: Map<string, { readonly tree: DecisionTree; readonly reached: readonly string[] }>;
+  nodes: number;
+}
+
+function accessPathKey(p: AccessPath): string {
+  switch (p.kind) {
+    case "Root":
+      return "R";
+    case "TupleElem":
+      return `${accessPathKey(p.parent)}.${p.index}`;
+    case "CtorArg":
+      return `${accessPathKey(p.parent)}:${p.variant}[${p.index}]`;
+    case "CtorField":
+      return `${accessPathKey(p.parent)}:${p.variant}.${p.field}`;
+    case "RecordField":
+      return `${accessPathKey(p.parent)}.${p.field}`;
+  }
+}
+
+function matrixMemoKey(cols: readonly MatrixColumn[], rows: readonly MatrixRow[]): string {
+  let key = "";
+  for (let c = 0; c < cols.length; c++) {
+    if (c > 0) key += ",";
+    key += accessPathKey(cols[c]!.path);
+  }
+  key += "|";
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r]!;
+    if (r > 0) key += ";";
+    key += `${row.rowId}:`;
+    for (let c = 0; c < row.patterns.length; c++) {
+      const pid = row.patterns[c]!.id;
+      if (pid !== 0) {
+        key += `${c}=${pid},`;
+      }
+    }
+  }
+  return key;
+}
+
+function chooseSplitColumn(cols: readonly MatrixColumn[], rows: readonly MatrixRow[]): number {
+  const firstRow = rows[0]!;
+  let firstNonWild = -1;
+  // 1. Prefer any product column (Tuple/Unit/Record/Struct) that is non-wild in row 0 (free unpacking, zero branching)
+  for (let c = 0; c < cols.length; c++) {
+    if (firstRow.patterns[c]!.kind !== "Wild") {
+      if (firstNonWild === -1) firstNonWild = c;
+      const k = cols[c]!.type.kind;
+      if (k === "Tuple" || k === "Unit" || k === "Record" || k === "Struct") {
+        return c;
+      }
+    }
+  }
+  if (firstNonWild === -1) return -1;
+  if (cols.length === 1) return firstNonWild;
+
+  // 2. Maranget needed-column heuristic: among columns non-wild in row 0, pick the column
+  // with the highest number of non-wild patterns across all rows (fewest wildcards -> minimal duplication)
+  let bestCol = firstNonWild;
+  let bestScore = -1;
+  for (let c = firstNonWild; c < cols.length; c++) {
+    if (firstRow.patterns[c]!.kind === "Wild") continue;
+    let nonWildCount = 0;
+    for (let r = 0; r < rows.length; r++) {
+      if (rows[r]!.patterns[c]!.kind !== "Wild") nonWildCount += 1;
+    }
+    if (nonWildCount > bestScore) {
+      bestScore = nonWildCount;
+      bestCol = c;
+    }
+  }
+  return bestCol;
+}
+
 function compileMatrix(
   cols: readonly MatrixColumn[],
   rows: readonly MatrixRow[],
-  lookup: PatternTypeLookup,
   reachedAlts: Set<string>,
-  inContract: boolean,
+  ctx: CompileMatrixCtx,
 ): DecisionTree {
   if (rows.length === 0) {
-    return { kind: "Fail", missingWitness: cols.length === 0 ? "_" : defaultWitnessForType(cols[0]!.type, lookup) };
+    return { kind: "Fail", missingWitness: cols.length === 0 ? "_" : defaultWitnessForType(cols[0]!.type, ctx.lookup) };
   }
 
   const firstRow = rows[0]!;
-  // Find first column where the first row is non-wildcard
-  let splitCol = firstRow.patterns.findIndex((p) => p.kind !== "Wild");
+  const splitCol = chooseSplitColumn(cols, rows);
   if (splitCol === -1) {
     // First row matches unconditionally!
     reachedAlts.add(`${firstRow.armIndex}:${firstRow.altIndex}`);
@@ -1165,15 +1641,54 @@ function compileMatrix(
     };
   }
 
-  // Better heuristic: pick the leftmost column that has ANY non-wild pattern across all rows,
-  // preferring `splitCol` so earlier columns are tested left-to-right.
+  // P1: Memoize multi-column residual matrices for DAG sharing (avoiding exponential blowup)
+  const useMemo = cols.length >= 2;
+  let memoKey = "";
+  if (useMemo) {
+    memoKey = matrixMemoKey(cols, rows);
+    const cached = ctx.memo.get(memoKey);
+    if (cached !== undefined) {
+      for (const altKey of cached.reached) reachedAlts.add(altKey);
+      return cached.tree;
+    }
+  }
+
+  ctx.nodes += 1;
+  if (ctx.nodes > MAX_DECISION_TREE_NODES) {
+    throw new PatternCompileError(
+      "PatternComplexityExceeded",
+      `Match decision tree exceeded maximum complexity budget (${MAX_DECISION_TREE_NODES} nodes)`,
+      ctx.matchSpan,
+      "Simplify or split wide multi-column pattern matches into nested matches.",
+    );
+  }
+
+  const localReached = useMemo ? new Set<string>() : reachedAlts;
+  const tree = compileMatrixUncached(cols, rows, splitCol, localReached, ctx);
+
+  if (useMemo) {
+    const reachedArr = [...localReached];
+    ctx.memo.set(memoKey, { tree, reached: reachedArr });
+    for (const altKey of reachedArr) reachedAlts.add(altKey);
+  }
+  return tree;
+}
+
+function compileMatrixUncached(
+  cols: readonly MatrixColumn[],
+  rows: readonly MatrixRow[],
+  splitCol: number,
+  reachedAlts: Set<string>,
+  ctx: CompileMatrixCtx,
+): DecisionTree {
+  const { lookup, inContract } = ctx;
   const col = cols[splitCol]!;
-  const colPats = rows.map((r) => r.patterns[splitCol]!);
 
   // Enforce closed-ADT var-bypass ban on sub-columns too: if a closed ADT/error column
   // is being split on constructors, no row in executable code may catch-all with VarPat!
   if (!inContract && isClosedSumType(col.type)) {
-    for (const p of colPats) {
+    for (let r = 0; r < rows.length; r++) {
+      const p = rows[r]!.patterns[splitCol]!;
       if (p.kind === "Wild") {
         throw new PatternCompileError(
           "WildcardOnAdtForbidden",
@@ -1202,13 +1717,13 @@ function compileMatrix(
       const expanded: NormPat[] =
         p.kind === "Tuple"
           ? [...p.elems]
-          : elemTypes.map((t) => ({ kind: "Wild" as const, type: t, binding: null, span: p.span }));
+          : elemTypes.map((t) => ({ kind: "Wild" as const, id: 0, type: t, binding: null, span: p.span }));
       return {
         ...r,
         patterns: [...r.patterns.slice(0, splitCol), ...expanded, ...r.patterns.slice(splitCol + 1)],
       };
     });
-    return compileMatrix(newCols, newRows, lookup, reachedAlts, inContract);
+    return compileMatrix(newCols, newRows, reachedAlts, ctx);
   }
 
   // 2. Record / Struct decomposition (single constructor, no runtime switch needed)
@@ -1230,10 +1745,11 @@ function compileMatrix(
         p.kind === "Record"
           ? fieldEntries.map(
               ([name, t]) =>
-                p.fields.get(name) ?? { kind: "Wild" as const, type: t, binding: null, span: p.span },
+                p.fields.get(name) ?? { kind: "Wild" as const, id: 0, type: t, binding: null, span: p.span },
             )
           : fieldEntries.map(([, t]) => ({
               kind: "Wild" as const,
+              id: 0,
               type: t,
               binding: null,
               span: p.span,
@@ -1243,20 +1759,32 @@ function compileMatrix(
         patterns: [...r.patterns.slice(0, splitCol), ...expanded, ...r.patterns.slice(splitCol + 1)],
       };
     });
-    return compileMatrix(newCols, newRows, lookup, reachedAlts, inContract);
+    return compileMatrix(newCols, newRows, reachedAlts, ctx);
   }
 
-  // 3. Bool switch (complete signature: {true, false})
+  // 3. Bool switch (complete signature: {true, false}) — O(R) bucketed
   if (col.type.kind === "Bool") {
+    const trueRows: { readonly idx: number; readonly row: MatrixRow }[] = [];
+    const falseRows: { readonly idx: number; readonly row: MatrixRow }[] = [];
+    const wildRows: { readonly idx: number; readonly row: MatrixRow }[] = [];
+    for (let idx = 0; idx < rows.length; idx++) {
+      const r = rows[idx]!;
+      const p = r.patterns[splitCol]!;
+      if (p.kind === "Wild") wildRows.push({ idx, row: r });
+      else if (p.kind === "Lit" && p.test.kind === "Bool") {
+        if (p.test.value) trueRows.push({ idx, row: r });
+        else falseRows.push({ idx, row: r });
+      }
+    }
+    const specCols = [...cols.slice(0, splitCol), ...cols.slice(splitCol + 1)];
     const branches: DecisionBranch[] = [];
     for (const val of [true, false]) {
       const test: SwitchTest = { kind: "Bool", value: val };
-      const specRows = specializeLitRows(rows, splitCol, test);
-      const specCols = [...cols.slice(0, splitCol), ...cols.slice(splitCol + 1)];
+      const specRows = specializeBucketedLitRows(val ? trueRows : falseRows, wildRows, splitCol);
       const subtree =
         specRows.length === 0
           ? ({ kind: "Fail", missingWitness: String(val) } as const)
-          : compileMatrix(specCols, specRows, lookup, reachedAlts, inContract);
+          : compileMatrix(specCols, specRows, reachedAlts, ctx);
       branches.push({ test, subtree });
     }
     return {
@@ -1329,7 +1857,7 @@ function compileMatrix(
               : `${v.variantName} { .. }`;
         subtree = { kind: "Fail", missingWitness: witness };
       } else {
-        subtree = compileMatrix(specCols, specRows, lookup, reachedAlts, inContract);
+        subtree = compileMatrix(specCols, specRows, reachedAlts, ctx);
       }
       branches.push({ test, subtree });
     }
@@ -1353,7 +1881,7 @@ function compileMatrix(
     const defaultBranch: DecisionTree =
       defaultRows.length === 0
         ? { kind: "Fail", missingWitness: `_ (future variant of open type ${lookup.formatType(col.type)})` }
-        : compileMatrix(defaultCols, defaultRows, lookup, reachedAlts, inContract);
+        : compileMatrix(defaultCols, defaultRows, reachedAlts, ctx);
 
     return {
       kind: "Switch",
@@ -1365,36 +1893,43 @@ function compileMatrix(
   }
 
   // 5. Open primitive literal switch (Int, Decimal, Text, Domain over numeric)
-  const seenTests = new Map<string, SwitchTest>();
-  for (const r of rows) {
+  // P2: Pre-bucket literal rows ONCE in O(R) by switchTestKey so N-arm literal matches run in O(N), not O(N^2)!
+  const litBuckets = new Map<string, { readonly test: SwitchTest; readonly entries: { readonly idx: number; readonly row: MatrixRow }[] }>();
+  const wildRows: { readonly idx: number; readonly row: MatrixRow }[] = [];
+
+  for (let idx = 0; idx < rows.length; idx++) {
+    const r = rows[idx]!;
     const p = r.patterns[splitCol]!;
-    if (p.kind === "Lit") {
+    if (p.kind === "Wild") {
+      wildRows.push({ idx, row: r });
+    } else if (p.kind === "Lit") {
       const key = switchTestKey(p.test);
-      if (!seenTests.has(key)) {
-        seenTests.set(key, p.test);
+      let bucket = litBuckets.get(key);
+      if (bucket === undefined) {
+        bucket = { test: p.test, entries: [] };
+        litBuckets.set(key, bucket);
       }
+      bucket.entries.push({ idx, row: r });
     }
   }
 
   const nextCols = [...cols.slice(0, splitCol), ...cols.slice(splitCol + 1)];
   const branches: DecisionBranch[] = [];
-  for (const test of seenTests.values()) {
-    const specRows = specializeLitRows(rows, splitCol, test);
-    const subtree = compileMatrix(nextCols, specRows, lookup, reachedAlts, inContract);
+  for (const { test, entries } of litBuckets.values()) {
+    const specRows = specializeBucketedLitRows(entries, wildRows, splitCol);
+    const subtree = compileMatrix(nextCols, specRows, reachedAlts, ctx);
     branches.push({ test, subtree });
   }
 
-  const defaultRows = rows
-    .filter((r) => r.patterns[splitCol]!.kind === "Wild")
-    .map((r) => ({
-      ...r,
-      patterns: [...r.patterns.slice(0, splitCol), ...r.patterns.slice(splitCol + 1)],
-    }));
+  const defaultRows = wildRows.map(({ row: r }) => ({
+    ...r,
+    patterns: [...r.patterns.slice(0, splitCol), ...r.patterns.slice(splitCol + 1)],
+  }));
 
   const defaultBranch: DecisionTree =
     defaultRows.length === 0
       ? { kind: "Fail", missingWitness: defaultWitnessForType(col.type, lookup) }
-      : compileMatrix(nextCols, defaultRows, lookup, reachedAlts, inContract);
+      : compileMatrix(nextCols, defaultRows, reachedAlts, ctx);
 
   return {
     kind: "Switch",
@@ -1405,20 +1940,40 @@ function compileMatrix(
   };
 }
 
-function specializeLitRows(
-  rows: readonly MatrixRow[],
+/**
+ * P2: Two-pointer merge of bucketed literal rows and wildcard rows preserving exact row order
+ * in O(|litBucket| + |wildRows|).
+ */
+function specializeBucketedLitRows(
+  litEntries: readonly { readonly idx: number; readonly row: MatrixRow }[],
+  wildEntries: readonly { readonly idx: number; readonly row: MatrixRow }[],
   splitCol: number,
-  test: SwitchTest,
 ): MatrixRow[] {
+  if (litEntries.length === 0 && wildEntries.length === 0) return [];
   const out: MatrixRow[] = [];
-  for (const r of rows) {
-    const p = r.patterns[splitCol]!;
-    if (p.kind === "Wild" || (p.kind === "Lit" && switchTestEquals(p.test, test))) {
-      out.push({
-        ...r,
-        patterns: [...r.patterns.slice(0, splitCol), ...r.patterns.slice(splitCol + 1)],
-      });
+  const dropCol = (r: MatrixRow): MatrixRow =>
+    r.patterns.length === 1
+      ? { ...r, patterns: [] }
+      : { ...r, patterns: [...r.patterns.slice(0, splitCol), ...r.patterns.slice(splitCol + 1)] };
+
+  let li = 0;
+  let wi = 0;
+  while (li < litEntries.length && wi < wildEntries.length) {
+    if (litEntries[li]!.idx < wildEntries[wi]!.idx) {
+      out.push(dropCol(litEntries[li]!.row));
+      li += 1;
+    } else {
+      out.push(dropCol(wildEntries[wi]!.row));
+      wi += 1;
     }
+  }
+  while (li < litEntries.length) {
+    out.push(dropCol(litEntries[li]!.row));
+    li += 1;
+  }
+  while (wi < wildEntries.length) {
+    out.push(dropCol(wildEntries[wi]!.row));
+    wi += 1;
   }
   return out;
 }
@@ -1446,7 +2001,7 @@ function specializeBucketedCtorRows(
           ? [...p.tupleArgs]
           : fieldEntries.map(
               ([name, t]) =>
-                p.recordFields.get(name) ?? { kind: "Wild" as const, type: t, binding: null, span: p.span },
+                p.recordFields.get(name) ?? { kind: "Wild" as const, id: 0, type: t, binding: null, span: p.span },
             );
     out.push({
       ...r,
@@ -1460,8 +2015,8 @@ function specializeBucketedCtorRows(
       v.shape.kind === "Nullary"
         ? []
         : v.shape.kind === "Tuple"
-          ? v.shape.types.map((t) => ({ kind: "Wild" as const, type: t, binding: null, span: p.span }))
-          : fieldEntries.map(([, t]) => ({ kind: "Wild" as const, type: t, binding: null, span: p.span }));
+          ? v.shape.types.map((t) => ({ kind: "Wild" as const, id: 0, type: t, binding: null, span: p.span }))
+          : fieldEntries.map(([, t]) => ({ kind: "Wild" as const, id: 0, type: t, binding: null, span: p.span }));
     out.push({
       ...r,
       patterns: [...r.patterns.slice(0, splitCol), ...wilds, ...r.patterns.slice(splitCol + 1)],
@@ -1499,7 +2054,9 @@ function defaultWitnessForType(ty: Ty, lookup: PatternTypeLookup): string {
   return `_ (${lookup.formatType(ty)})`;
 }
 
-function collectMissingWitnesses(tree: DecisionTree, out: string[]): void {
+function collectMissingWitnesses(tree: DecisionTree, out: string[], visited = new Set<DecisionTree>()): void {
+  if (visited.has(tree)) return;
+  visited.add(tree);
   switch (tree.kind) {
     case "Fail":
       out.push(tree.missingWitness);
@@ -1508,10 +2065,10 @@ function collectMissingWitnesses(tree: DecisionTree, out: string[]): void {
       return;
     case "Switch":
       for (const b of tree.branches) {
-        collectMissingWitnesses(b.subtree, out);
+        collectMissingWitnesses(b.subtree, out, visited);
       }
       if (tree.defaultBranch !== null) {
-        collectMissingWitnesses(tree.defaultBranch, out);
+        collectMissingWitnesses(tree.defaultBranch, out, visited);
       }
   }
 }
@@ -1546,10 +2103,17 @@ export function compileMatch(
   const rows: MatrixRow[] = [];
   const armBindings: ArmBindingsInfo[] = [];
   const allAltSpans = new Map<string, Span>();
+  const idGen: PatIdGen = { next: 0 };
+  let nextRowId = 0;
 
   for (let armIndex = 0; armIndex < arms.length; armIndex++) {
     const arm = arms[armIndex]!;
-    const expanded = expandPatternOr(arm.pattern);
+    const hasOr = patternContainsOr(arm.pattern);
+    if (hasOr) {
+      // P1: Validate nested OrPats locally before cartesian expansion!
+      validateOrPatsLocally(arm.pattern, scrutineeType, { kind: "Root" }, lookup, inContract, false, idGen);
+    }
+    const expanded = hasOr ? expandPatternOr(arm.pattern, MAX_OR_EXPANSION) : [arm.pattern];
     const normalizedAlts: { pat: NormPat; bindings: Map<string, PatBinding>; span: Span }[] = [];
 
     for (let altIndex = 0; altIndex < expanded.length; altIndex++) {
@@ -1563,116 +2127,13 @@ export function compileMatch(
         inContract,
         false,
         bindingsMap,
+        idGen,
       );
       normalizedAlts.push({ pat: norm, bindings: bindingsMap, span: altPat.span });
     }
 
     // Validate or-pattern invariants across all alternatives of this arm (SPEC §2.2.6)
-    const canonicalBindings = new Map<string, Ty>();
-    const firstAlt = normalizedAlts[0]!;
-    for (const [name, b] of firstAlt.bindings) {
-      canonicalBindings.set(name, b.type);
-    }
-
-    if (normalizedAlts.length > 1) {
-      for (let j = 1; j < normalizedAlts.length; j++) {
-        const alt = normalizedAlts[j]!;
-        // 1. Exact same set of bound variable names
-        for (const [name, expectedTy] of canonicalBindings) {
-          const actual = alt.bindings.get(name);
-          if (actual === undefined) {
-            throw new PatternCompileError(
-              "OrPatternBindingMismatch",
-              `Or-pattern alternative is missing variable binding '${name}' bound in another alternative`,
-              alt.span,
-              "Every alternative in an or-pattern (`A | B`) must bind identical variable names at identical declared types.",
-            );
-          }
-          // 2. Exact identical declared types (NEVER joining narrowed vs unnarrowed domains!)
-          if (!typeEqualsStrict(expectedTy, actual.type)) {
-            throw new PatternCompileError(
-              "OrPatternTypeMismatch",
-              `Or-pattern variable '${name}' has type \`${lookup.formatType(actual.type)}\`, which differs from \`${lookup.formatType(expectedTy)}\` in another alternative`,
-              actual.span,
-              "All alternatives of an or-pattern must bind each variable at identical declared types (never mixing narrowed and unnarrowed domains).",
-            );
-          }
-        }
-        for (const [name, actual] of alt.bindings) {
-          if (!canonicalBindings.has(name)) {
-            throw new PatternCompileError(
-              "OrPatternBindingMismatch",
-              `Or-pattern alternative binds variable '${name}' which is not bound in all alternatives`,
-              actual.span,
-            );
-          }
-        }
-      }
-
-      // 3. Bucketed overlap check within the same arm: O(k) for disjoint Ctor/Lit or-patterns!
-      const altBuckets = new Map<string, { readonly pat: NormPat; readonly span: Span }[]>();
-      const unbucketed: { readonly pat: NormPat; readonly span: Span }[] = [];
-
-      for (const alt of normalizedAlts) {
-        if (alt.pat.kind === "Wild") {
-          // A wildcard overlaps with every other alternative in this arm
-          const other = normalizedAlts.find((o) => o !== alt)!;
-          throw new PatternCompileError(
-            "OverlappingOrPattern",
-            "Overlapping alternatives within the same or-pattern arm are forbidden",
-            mergeSpan(alt.span, other.span),
-            "Make alternatives within `A | B` mutually disjoint.",
-          );
-        }
-        if (alt.pat.kind === "Ctor") {
-          const key = `C:${alt.pat.ownerModule}\0${alt.pat.ownerName}\0${alt.pat.variant}`;
-          let bucket = altBuckets.get(key);
-          if (bucket === undefined) {
-            bucket = [];
-            altBuckets.set(key, bucket);
-          }
-          bucket.push(alt);
-        } else if (alt.pat.kind === "Lit") {
-          const key = `L:${switchTestKey(alt.pat.test)}`;
-          let bucket = altBuckets.get(key);
-          if (bucket === undefined) {
-            bucket = [];
-            altBuckets.set(key, bucket);
-          }
-          bucket.push(alt);
-        } else {
-          unbucketed.push(alt);
-        }
-      }
-
-      for (const bucket of altBuckets.values()) {
-        for (let j = 0; j < bucket.length; j++) {
-          for (let k = j + 1; k < bucket.length; k++) {
-            if (patternsOverlap(bucket[j]!.pat, bucket[k]!.pat)) {
-              throw new PatternCompileError(
-                "OverlappingOrPattern",
-                "Overlapping alternatives within the same or-pattern arm are forbidden",
-                mergeSpan(bucket[j]!.span, bucket[k]!.span),
-                "Make alternatives within `A | B` mutually disjoint.",
-              );
-            }
-          }
-        }
-      }
-
-      for (let j = 0; j < unbucketed.length; j++) {
-        for (let k = j + 1; k < unbucketed.length; k++) {
-          if (patternsOverlap(unbucketed[j]!.pat, unbucketed[k]!.pat)) {
-            throw new PatternCompileError(
-              "OverlappingOrPattern",
-              "Overlapping alternatives within the same or-pattern arm are forbidden",
-              mergeSpan(unbucketed[j]!.span, unbucketed[k]!.span),
-              "Make alternatives within `A | B` mutually disjoint.",
-            );
-          }
-        }
-      }
-    }
+    const canonicalBindings = validateOrAlternatives(normalizedAlts, lookup);
 
     armBindings.push({
       armIndex,
@@ -1686,6 +2147,7 @@ export function compileMatch(
       const key = `${armIndex}:${altIndex}`;
       allAltSpans.set(key, alt.span);
       rows.push({
+        rowId: ++nextRowId,
         patterns: [alt.pat],
         armIndex,
         altIndex,
@@ -1698,12 +2160,18 @@ export function compileMatch(
   }
 
   const reachedAlts = new Set<string>();
+  const ctx: CompileMatrixCtx = {
+    lookup,
+    inContract,
+    matchSpan,
+    memo: new Map(),
+    nodes: 0,
+  };
   const tree = compileMatrix(
     [{ path: { kind: "Root" }, type: scrutineeType }],
     rows,
-    lookup,
     reachedAlts,
-    inContract,
+    ctx,
   );
 
   // Exhaustiveness check
