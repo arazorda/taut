@@ -25,6 +25,7 @@ import {
   type Span,
   type StructLitExpr,
   type TryExpr,
+  type TypeExpr,
   type UnaryExpr,
 } from "../../0a-kernel/src/ast.ts";
 import {
@@ -375,14 +376,18 @@ class SmtContext {
   private readonly arrayTypes = new Map<string, ArrayTypeInfo>();
   private readonly sortNameByTyKey = new Map<string, string>();
   private readonly tyKeyCache = new WeakMap<Ty, string>();
+  private readonly semanticTyKeyCache = new WeakMap<Ty, string>();
   private readonly sortCache = new WeakMap<Ty, SmtSort>();
   private readonly wfPredicates = new Map<string, string | null>();
   private readonly wfInProgress = new Set<string>();
+  private wfInternSeq = 0;
   private sortInternSeq = 0;
   private readonly stringLiterals = new Map<string, string>();
   private readonly pureFnDecls = new Map<string, string>();
   private readonly prefixSumFns = new Map<string, string>();
   private readonly constSorts = new Map<string, SmtSort>();
+  private readonly textIsEmptyArgs = new Map<string, SmtExpr>();
+  private readonly textUtf16LenArgs = new Map<string, SmtExpr>();
   private textDeclared = false;
   private textIsEmptyDeclared = false;
   private textLenFuncs = new Set<string>();
@@ -583,6 +588,30 @@ class SmtContext {
 
   exitWf(tyKey: string): void {
     this.wfInProgress.delete(tyKey);
+  }
+
+  recordTextIsEmptyArg(arg: SmtExpr): boolean {
+    const k = serializeExpr(arg);
+    this.textIsEmptyArgs.set(k, arg);
+    return this.textUtf16LenArgs.has(k);
+  }
+
+  recordTextUtf16LenArg(arg: SmtExpr): boolean {
+    const k = serializeExpr(arg);
+    this.textUtf16LenArgs.set(k, arg);
+    return this.textIsEmptyArgs.has(k);
+  }
+
+  freshWfName(): string {
+    return `wf_${this.wfInternSeq++}`;
+  }
+
+  /**
+   * R1: Full canonical semantic `Ty` key preserving nominal domain/opaque identities,
+   * bounds, and decimal scales (NEVER collapsed to erased SMT sorts!).
+   */
+  semanticTyKey(ty: Ty): string {
+    return computeSemanticTyKey(ty, this.semanticTyKeyCache);
   }
 
   private getInternedSortName(prefix: string, tyKeyStr: string): string {
@@ -1039,8 +1068,13 @@ class FnVcGenerator {
   private activeAxiomSink: SmtExpr[] | null = null;
   /** Pure definitional SSA bindings (`bindSsa`, `ng_*`, `clet_*`) that never widen logical strength. */
   private readonly definitionalExtraDecls: SmtExpr[] = [];
-  /** Maps epoch -> end index in `extraAssumptions` when epoch started (Wait: we snapshot exact non-def indices!). */
-  private readonly extraNonDefSnapshotByEpoch = new Map<number, SmtExpr[]>();
+  /** Perf #3: Append-only list of non-definitional `extraAssumptions` and O(1) epoch prefix lengths. */
+  private readonly nonDefExtraAssumptions: SmtExpr[] = [];
+  private readonly nonDefLenByEpoch = new Map<number, number>();
+  /** R4: Deduplicates identical `(lambda, arr, count, pathCond)` prefix-sum ContractWD checks. */
+  private readonly checkedPrefixSumWds = new Set<string>();
+  /** P1b: Per-sink dedup for `Text.is_empty(x) <=> Text.utf16_len(x) == 0` ground links. */
+  private readonly textEmptyLenLinkedBySink = new WeakMap<SmtExpr[], Set<string>>();
   /** B2: Symbols known to hold fully well-formed values (params, callee returns, fold results, safe SSAs). */
   private readonly knownWfSyms = new Set<string>();
   /** Exact declared types of `knownWfSyms` so `emitContractTargetWdVcs` never skips narrowing `Int -> Score`! */
@@ -1111,6 +1145,7 @@ class FnVcGenerator {
     if (sink === null) return;
     sink.push(expr);
     if (sink === this.extraAssumptions) {
+      this.nonDefExtraAssumptions.push(expr);
       this.extraEpoch += 1;
     } else if (sink === this.reqAssumptions) {
       this.reqEpoch += 1;
@@ -1128,8 +1163,8 @@ class FnVcGenerator {
     const isReq = this.activeVcMode === "req";
     const epoch = isReq ? this.reqEpoch : this.extraEpoch;
     const assumptionsEnd = isReq ? this.reqAssumptions.length : this.extraAssumptions.length;
-    if (!isReq && !this.extraNonDefSnapshotByEpoch.has(epoch)) {
-      this.extraNonDefSnapshotByEpoch.set(epoch, [...this.extraAssumptions]);
+    if (!isReq && !this.nonDefLenByEpoch.has(epoch)) {
+      this.nonDefLenByEpoch.set(epoch, this.nonDefExtraAssumptions.length);
     }
     this.pendingVcs.push({
       id: `${this.fnDecl.name.name}::${kind}#${this.vcSeq}`,
@@ -1288,6 +1323,14 @@ class FnVcGenerator {
       this.collectValueAssumptions(pExpr, p.type, inputAssumptions);
     }
 
+    // P1a: Check that every Domain/Struct/Opaque invariant reachable from input parameters is well-defined!
+    this.activeVcMode = "req";
+    const checkedInvTypes = new Set<string>();
+    const visitedInvWalk = new Set<string>();
+    for (let i = 0; i < this.fnSig.params.length; i++) {
+      this.emitInputTypeInvariantWds(this.fnSig.params[i]!.type, checkedInvTypes, visitedInvWalk);
+    }
+
     // B4: Lower `requires` clauses sequentially — each `ContractWD` sees ONLY preceding conjuncts/clauses!
     const reqPath: SmtExpr[] = [];
     this.activeVcMode = "req";
@@ -1389,7 +1432,8 @@ class FnVcGenerator {
           p = sharedPrefix;
         } else {
           // Only non-def assumptions from epochs <= `epoch` PLUS all pure definitional bindings (conservative extension!)
-          const nonDefSnap = this.extraNonDefSnapshotByEpoch.get(epoch) ?? [];
+          const nonDefLen = this.nonDefLenByEpoch.get(epoch) ?? this.nonDefExtraAssumptions.length;
+          const nonDefSnap = this.nonDefExtraAssumptions.slice(0, nonDefLen);
           const seen = new Set<SmtExpr>(nonDefSnap);
           const merged = [...vacuityAssumptions, ...nonDefSnap];
           for (let i = 0; i < this.definitionalExtraDecls.length; i++) {
@@ -1870,14 +1914,137 @@ class FnVcGenerator {
   // ==========================================================================
 
   /**
+   * P1a: Emits `ContractWD` obligations proving each reachable `Domain`/`Struct`/`Opaque` invariant
+   * is well-defined over all values satisfying the type's bounds/fields (NOT assuming the invariant itself).
+   */
+  private emitInputTypeInvariantWds(
+    ty: Ty,
+    checkedInvTypes: Set<string>,
+    visitedWalk: Set<string>,
+  ): void {
+    const semKey = this.smt.semanticTyKey(ty);
+    if (visitedWalk.has(semKey)) return;
+    visitedWalk.add(semKey);
+
+    const prevSink = this.activeAxiomSink;
+    this.activeAxiomSink = null;
+    try {
+      switch (ty.kind) {
+        case "Domain": {
+          const domDef = this.programModules.get(ty.moduleName)?.iface.domains.get(ty.name);
+          if (domDef !== undefined && domDef.decl.invariants.length > 0 && !checkedInvTypes.has(semKey)) {
+            checkedInvTypes.add(semKey);
+            const selfName = this.smt.freshName(`inv_dom_${smtSafeId(domDef.name)}`);
+            const baseSort = this.smt.ensureSort(domDef.base);
+            this.smt.addDecl({ kind: "DeclareConst", name: selfName, sort: baseSort });
+            const selfSym = smtSym(selfName);
+            const invCond: SmtExpr[] = [smtInRange(selfSym, domDef.min, domDef.max)];
+            for (let i = 0; i < domDef.decl.invariants.length; i++) {
+              const invSmt = this.lowerContractExpr(
+                domDef.decl.invariants[i]!,
+                new Map([["self", selfSym]]),
+                invCond,
+                domDef.moduleName,
+              );
+              invCond.push(invSmt);
+            }
+          }
+          return;
+        }
+        case "Opaque": {
+          const opDef = this.programModules.get(ty.moduleName)?.iface.opaques.get(ty.name);
+          const base = this.smt.resolveOpaqueBase(ty);
+          if (base !== null) {
+            this.emitInputTypeInvariantWds(base, checkedInvTypes, visitedWalk);
+          }
+          if (opDef !== undefined && opDef.decl.invariants.length > 0 && !checkedInvTypes.has(semKey)) {
+            checkedInvTypes.add(semKey);
+            const selfName = this.smt.freshName(`inv_opq_${smtSafeId(opDef.name)}`);
+            const sort = this.smt.ensureSort(ty);
+            this.smt.addDecl({ kind: "DeclareConst", name: selfName, sort });
+            const selfSym = smtSym(selfName);
+            const invCond: SmtExpr[] = [];
+            if (base !== null) {
+              this.collectValueAssumptions(selfSym, base, invCond);
+            }
+            for (let i = 0; i < opDef.decl.invariants.length; i++) {
+              const invSmt = this.lowerContractExpr(
+                opDef.decl.invariants[i]!,
+                new Map([["self", selfSym]]),
+                invCond,
+                opDef.moduleName,
+              );
+              invCond.push(invSmt);
+            }
+          }
+          return;
+        }
+        case "Struct": {
+          const stDef = this.programModules.get(ty.moduleName)?.iface.structs.get(ty.name);
+          if (stDef === undefined) return;
+          const subst = makeTypeSubst(stDef.typeParams, ty.args);
+          for (const fName of stDef.fieldOrder) {
+            this.emitInputTypeInvariantWds(substituteTy(stDef.fields.get(fName)!, subst), checkedInvTypes, visitedWalk);
+          }
+          if (stDef.decl.invariants.length > 0 && !checkedInvTypes.has(semKey)) {
+            checkedInvTypes.add(semKey);
+            const selfName = this.smt.freshName(`inv_st_${smtSafeId(stDef.name)}`);
+            const sort = this.smt.ensureSort(ty);
+            this.smt.addDecl({ kind: "DeclareConst", name: selfName, sort });
+            const selfSym = smtSym(selfName);
+            const dt = this.smt.getDatatypeInfo(ty);
+            const ctorInfo = dt.ctors.get(stDef.name)!;
+            const invCond: SmtExpr[] = [];
+            for (let i = 0; i < stDef.fieldOrder.length; i++) {
+              const fTy = substituteTy(stDef.fields.get(stDef.fieldOrder[i]!)!, subst);
+              this.collectValueAssumptions(smtApp(ctorInfo.fieldNames[i]!, selfSym), fTy, invCond);
+            }
+            for (let i = 0; i < stDef.decl.invariants.length; i++) {
+              const invSmt = this.lowerContractExpr(
+                stDef.decl.invariants[i]!,
+                new Map([["self", selfSym]]),
+                invCond,
+                stDef.moduleName,
+              );
+              invCond.push(invSmt);
+            }
+          }
+          return;
+        }
+        case "Tuple":
+          for (const e of ty.elements) this.emitInputTypeInvariantWds(e, checkedInvTypes, visitedWalk);
+          return;
+        case "Record":
+          for (const ft of ty.fields.values()) this.emitInputTypeInvariantWds(ft, checkedInvTypes, visitedWalk);
+          return;
+        case "Array":
+          this.emitInputTypeInvariantWds(ty.element, checkedInvTypes, visitedWalk);
+          return;
+        case "Adt":
+        case "Error":
+        case "ErrorSet":
+          for (const v of this.enumerateVariants(ty)) {
+            for (const ft of v.fieldTypes) this.emitInputTypeInvariantWds(ft, checkedInvTypes, visitedWalk);
+          }
+          return;
+        default:
+          return;
+      }
+    } finally {
+      this.activeAxiomSink = prevSink;
+    }
+  }
+
+  /**
    * Perf P1: Generates a compact, reusable `(define-fun wf_... ((v Sort)) Bool ...)` predicate
    * for non-recursive, array-free composite types so deep DAG structs (e.g. `dag 10`) stay O(N)
    * instead of expanding to 2^N field assertions!
+   * R1: Keyed by `semanticTyKey(ty)` with unique interned `wf_<id>` name (never erased SMT sort!).
    */
   private ensureWfPredicate(ty: Ty): string | null {
     if (ty.kind !== "Struct" && ty.kind !== "Tuple" && ty.kind !== "Record") return null;
     if (this.tyContainsArray(ty)) return null;
-    const key = this.smt.tyKey(ty);
+    const key = this.smt.semanticTyKey(ty);
     const cached = this.smt.getWfPredicate(key);
     if (cached !== undefined) return cached;
     if (this.smt.isWfInProgress(key)) return null;
@@ -1888,7 +2055,7 @@ class FnVcGenerator {
         this.smt.setWfPredicate(key, null);
         return null;
       }
-      const wfName = `wf_${sort.name}`;
+      const wfName = this.smt.freshWfName();
       const paramSym = smtSym("__v");
       const bodyParts: SmtExpr[] = [];
       const tmpAxioms: SmtExpr[] = [];
@@ -2836,7 +3003,7 @@ class FnVcGenerator {
       }
 
       case "CallExpr":
-        return this.lowerExecCall(expr, null, env, pathCond);
+        return this.lowerExecCall(expr, null, env, pathCond, expr);
 
       case "PipeExpr": {
         const leftS = this.lowerExecExpr(expr.left, env, pathCond);
@@ -2854,6 +3021,7 @@ class FnVcGenerator {
             { expr: leftS.normalVal, ty: leftTy },
             env,
             leftS.normalGuard,
+            expr,
           );
           return {
             normalVal: callS.normalVal,
@@ -3300,7 +3468,10 @@ class FnVcGenerator {
       }
       return {
         normalVal: smtAnd([lhs.normalVal, rhs.normalVal]),
-        normalGuard: lhs.normalGuard,
+        normalGuard: this.mergeGuards(lhs.normalGuard, [
+          [...lhs.normalGuard, smtNot(lhs.normalVal)],
+          rhs.normalGuard,
+        ]),
         failBranches: allFails,
       };
     }
@@ -3318,7 +3489,10 @@ class FnVcGenerator {
       }
       return {
         normalVal: smtOr([lhs.normalVal, rhs.normalVal]),
-        normalGuard: lhs.normalGuard,
+        normalGuard: this.mergeGuards(lhs.normalGuard, [
+          [...lhs.normalGuard, lhs.normalVal],
+          rhs.normalGuard,
+        ]),
         failBranches: allFails,
       };
     }
@@ -3489,6 +3663,7 @@ class FnVcGenerator {
     pipedFirst: { readonly expr: SmtExpr; readonly ty: Ty } | null,
     env: ReadonlyMap<string, SmtExpr>,
     pathCond: readonly SmtExpr[],
+    outerExpr: Expr = expr,
   ): OutcomeStep {
     const allFails: FailBranch[] = [];
     let curGuard = pathCond;
@@ -3509,7 +3684,7 @@ class FnVcGenerator {
     if (expr.callee.kind === "PathExpr") {
       const args = evalArgs();
       if (args === null) return { normalVal: null, normalGuard: curGuard, failBranches: allFails };
-      const resTy = this.mod.exprTypes.get(expr)!;
+      const resTy = (this.mod.exprTypes.get(outerExpr) ?? this.mod.exprTypes.get(expr))!;
       const segs = expr.callee.path.segments.map((s) => s.name);
       const leaf = segs[segs.length - 1]!;
       const dt = this.smt.getDatatypeInfo(resTy);
@@ -3544,7 +3719,7 @@ class FnVcGenerator {
       if (modKey === "Array" || modKey === "Core.Array") {
         // Commit 14: `Array.fold` with inline `invariant (i, acc) => ...`!
         if (member === "fold") {
-          return this.lowerExecArrayFold(expr, pipedFirst, env, curGuard, allFails);
+          return this.lowerExecArrayFold(expr, pipedFirst, env, curGuard, allFails, outerExpr);
         }
         const args = evalArgs();
         if (args === null) return { normalVal: null, normalGuard: curGuard, failBranches: allFails };
@@ -3571,7 +3746,7 @@ class FnVcGenerator {
         };
       }
       if (modKey === "Decimal" || modKey === "Core.Decimal") {
-        return this.lowerExecDecimalBuiltin(expr, member, pipedFirst, env, curGuard, allFails);
+        return this.lowerExecDecimalBuiltin(expr, member, pipedFirst, env, curGuard, allFails, outerExpr);
       }
       if (modKey === "Int" || modKey === "Core.Int") {
         const args = evalArgs();
@@ -3589,8 +3764,8 @@ class FnVcGenerator {
         if (bvVal !== null) return { normalVal: bvVal, normalGuard: curGuard, failBranches: allFails };
       }
 
-      // Cross-module user function call
-      const targetMod = this.programModules.get(modKey);
+      // Cross-module user function call (P1d: supports imported short aliases like `Lib.h`)
+      const targetMod = resolveModuleByKey(modKey, this.mod, this.programModules);
       if (targetMod !== undefined) {
         const calleeDecl = this.findFnDeclInMod(targetMod, member);
         if (calleeDecl !== null) {
@@ -3637,10 +3812,13 @@ class FnVcGenerator {
     }
 
     // 1. Emit callee `requires` VCs (B1: snapshotted BEFORE appending callee `ensures`!)
+    // R2: Guard any nested pure-call `ensures` axioms emitted while lowering `req[i]` by `curGuard && req[0..i-1]`!
+    const reqGuard: SmtExpr[] = [...curGuard];
     for (let i = 0; i < calleeDecl.requires.length; i++) {
-      const reqSmt = this.lowerContractExprPure(
+      const reqSmt = this.lowerContractExprPureWithGuard(
         calleeDecl.requires[i]!,
         calleeEnv,
+        reqGuard,
         calleeMod.iface.moduleName,
         this.extraAssumptions,
       );
@@ -3651,6 +3829,7 @@ class FnVcGenerator {
         reqSmt,
         span,
       );
+      reqGuard.push(reqSmt);
     }
 
     // 2. Declare fresh `callOutcome` of callee's `Outcome(retTy, calleeErrTy)`
@@ -3734,6 +3913,16 @@ class FnVcGenerator {
     return this.lowerContractExprImpl(expr, env, [], false, overrideModName, axiomSink);
   }
 
+  private lowerContractExprPureWithGuard(
+    expr: Expr,
+    env: ReadonlyMap<string, SmtExpr>,
+    pathCond: readonly SmtExpr[],
+    overrideModName?: string | undefined,
+    axiomSink: SmtExpr[] | null = null,
+  ): SmtExpr {
+    return this.lowerContractExprImpl(expr, env, pathCond, false, overrideModName, axiomSink);
+  }
+
   /**
    * B6/B8/B9: Emits `ContractWD` VCs for domain bounds, domain invariants, opaque invariants,
    * struct invariants, nested compound types, and (unless `skipBaseRepBounds`) base rep bounds.
@@ -3809,6 +3998,133 @@ class FnVcGenerator {
     }
   }
 
+  private needsContractWd(ty: Ty, skipBaseRepBounds: boolean, visited = new Set<string>()): boolean {
+    const k = this.smt.semanticTyKey(ty);
+    if (visited.has(k)) return false;
+    visited.add(k);
+    switch (ty.kind) {
+      case "Int":
+      case "Int32":
+      case "Decimal53":
+        return !skipBaseRepBounds;
+      case "Domain":
+        return !ty.unnarrowed;
+      case "Opaque": {
+        const def = this.programModules.get(ty.moduleName)?.iface.opaques.get(ty.name);
+        if (def !== undefined && def.decl.invariants.length > 0) return true;
+        const base = this.smt.resolveOpaqueBase(ty);
+        return base !== null && this.needsContractWd(base, skipBaseRepBounds, visited);
+      }
+      case "Struct": {
+        const def = this.programModules.get(ty.moduleName)?.iface.structs.get(ty.name);
+        if (def === undefined) return false;
+        if (def.decl.invariants.length > 0) return true;
+        const subst = makeTypeSubst(def.typeParams, ty.args);
+        for (const fn of def.fieldOrder) {
+          if (this.needsContractWd(substituteTy(def.fields.get(fn)!, subst), skipBaseRepBounds, visited)) {
+            return true;
+          }
+        }
+        return false;
+      }
+      case "Tuple":
+        return ty.elements.some((e) => this.needsContractWd(e, skipBaseRepBounds, visited));
+      case "Record":
+        for (const ft of ty.fields.values()) {
+          if (this.needsContractWd(ft, skipBaseRepBounds, visited)) return true;
+        }
+        return false;
+      case "Array":
+        return this.needsContractWd(ty.element, skipBaseRepBounds, visited);
+      case "Adt":
+        return this.enumerateVariants(ty).some((v) =>
+          v.fieldTypes.some((ft) => this.needsContractWd(ft, skipBaseRepBounds, visited)),
+        );
+      default:
+        return false;
+    }
+  }
+
+  private resolveTypeExprFallback(te: TypeExpr, activeMod: CheckedModule): Ty | null {
+    switch (te.kind) {
+      case "NamedType": {
+        const segs = te.path.segments.map((s) => s.name);
+        if (segs.length === 1) {
+          switch (segs[0]) {
+            case "Int":
+              return { kind: "Int" };
+            case "Int32":
+              return { kind: "Int32" };
+            case "BigInt":
+              return { kind: "BigInt" };
+            case "WrapInt32":
+              return { kind: "WrapInt32" };
+            case "Bool":
+              return { kind: "Bool" };
+            case "Text":
+              return { kind: "Text" };
+            case "Unit":
+              return { kind: "Unit" };
+            case "Array":
+              if (te.args.length === 1 && te.args[0]!.kind !== "IntTypeArg") {
+                const elem = this.resolveTypeExprFallback(te.args[0]!, activeMod);
+                return elem !== null ? { kind: "Array", element: elem } : null;
+              }
+              return null;
+            default:
+              break;
+          }
+        }
+        const domDef = this.resolveDomainDef(segs, activeMod);
+        if (domDef !== null) {
+          return {
+            kind: "Domain",
+            moduleName: domDef.moduleName,
+            name: domDef.name,
+            base: domDef.base,
+            min: domDef.min,
+            max: domDef.max,
+            unnarrowed: false,
+          };
+        }
+        const modKey = segs.length > 1 ? segs.slice(0, -1).join(".") : null;
+        const leaf = segs[segs.length - 1]!;
+        const targetMod =
+          modKey !== null ? resolveModuleByKey(modKey, activeMod, this.programModules) : activeMod;
+        if (targetMod === undefined) return null;
+        const opDef = targetMod.iface.opaques.get(leaf);
+        if (opDef !== undefined) {
+          return { kind: "Opaque", moduleName: opDef.moduleName, name: opDef.name, args: [] };
+        }
+        const stDef = targetMod.iface.structs.get(leaf);
+        if (stDef !== undefined) {
+          return { kind: "Struct", moduleName: stDef.moduleName, name: stDef.name, args: [] };
+        }
+        return null;
+      }
+      case "TupleType": {
+        const elems: Ty[] = [];
+        for (const e of te.elements) {
+          const r = this.resolveTypeExprFallback(e, activeMod);
+          if (r === null) return null;
+          elems.push(r);
+        }
+        return { kind: "Tuple", elements: elems };
+      }
+      case "RecordType": {
+        const fields = new Map<string, Ty>();
+        for (const f of te.fields) {
+          const r = this.resolveTypeExprFallback(f.type, activeMod);
+          if (r === null) return null;
+          fields.set(f.name.name, r);
+        }
+        return { kind: "Record", fields };
+      }
+      default:
+        return null;
+    }
+  }
+
   private emitContractTargetWdVcs(
     val: SmtExpr,
     targetTy: Ty,
@@ -3816,12 +4132,15 @@ class FnVcGenerator {
     span: Span,
     label: string,
     skipBaseRepBounds = false,
+    visited = new Set<string>(),
   ): void {
     // Perf P1 (Sound!): Only skip when `val` is a proven well-formed symbol of the EXACT same verified type!
     if (val.kind === "Sym") {
       const knownTy = this.knownWfSymTys.get(val.name);
       if (knownTy !== undefined && this.sameVerifiedType(knownTy, targetTy)) return;
     }
+    const semKey = this.smt.semanticTyKey(targetTy);
+    if (visited.has(semKey)) return;
     switch (targetTy.kind) {
       case "Int":
         if (!skipBaseRepBounds) {
@@ -3977,8 +4296,43 @@ class FnVcGenerator {
         const litElems = this.tryExtractConstArray(val, info);
         if (litElems !== null) {
           for (let i = 0; i < litElems.length; i++) {
-            this.emitContractTargetWdVcs(litElems[i]!, targetTy.element, pathCond, span, `${label}[${i}]`, skipBaseRepBounds);
+            this.emitContractTargetWdVcs(
+              litElems[i]!,
+              targetTy.element,
+              pathCond,
+              span,
+              `${label}[${i}]`,
+              skipBaseRepBounds,
+              visited,
+            );
           }
+          return;
+        }
+        // R8: Check non-literal Array elements via fresh Skolem `0 <= k < len`!
+        if (this.needsContractWd(targetTy.element, skipBaseRepBounds, new Set(visited))) {
+          const nextVisited = new Set(visited);
+          nextVisited.add(semKey);
+          const kName = this.smt.freshName("cwd_arr_k");
+          this.smt.addDecl({ kind: "DeclareConst", name: kName, sort: SMT_INT });
+          const k = smtSym(kName);
+          const lenExpr =
+            val.kind === "App" && val.op === info.mkCtor && val.args.length === 2
+              ? val.args[0]!
+              : smtApp(info.lenField, val);
+          const dataExpr =
+            val.kind === "App" && val.op === info.mkCtor && val.args.length === 2
+              ? val.args[1]!
+              : smtApp(info.dataField, val);
+          const elem = smtSelect(dataExpr, k);
+          this.emitContractTargetWdVcs(
+            elem,
+            targetTy.element,
+            [...pathCond, smtGe(k, smtInt(0n)), smtLt(k, lenExpr)],
+            span,
+            `${label}[k]`,
+            skipBaseRepBounds,
+            nextVisited,
+          );
         }
         return;
       }
@@ -4036,78 +4390,63 @@ class FnVcGenerator {
             const valTy = activeMod.exprTypes.get(stmt.value)!;
             if (emitWd) {
               const ns = this.narrowingsByExpr.get(stmt.value);
-              let coveredDomain = false;
+              const annotTy =
+                stmt.type !== null
+                  ? activeMod.letTypes?.get(stmt) ?? this.resolveTypeExprFallback(stmt.type, activeMod)
+                  : null;
+              let coveredExactAnnot = false;
               if (ns !== undefined) {
                 for (const n of ns) {
-                  coveredDomain = true;
-                  this.emitContractTargetWdVcs(v, n.targetDomain, pathCond, n.span, `contract let '${n.targetDomain.name}'`);
+                  if (n.path === undefined && annotTy !== null && this.sameVerifiedType(n.targetDomain, annotTy)) {
+                    coveredExactAnnot = true;
+                  }
+                  this.emitContractTargetWdVcs(
+                    v,
+                    n.targetDomain,
+                    pathCond,
+                    n.span,
+                    `contract let '${n.targetDomain.name}'`,
+                  );
                 }
               }
               const os = this.opaquesByExpr.get(stmt.value);
               if (os !== undefined) {
                 for (const o of os) {
-                  this.emitContractTargetWdVcs(v, o.targetOpaque, pathCond, o.span, `contract let '${o.targetOpaque.name}'`);
+                  if (o.path === undefined && annotTy !== null && this.sameVerifiedType(o.targetOpaque, annotTy)) {
+                    coveredExactAnnot = true;
+                  }
+                  this.emitContractTargetWdVcs(
+                    v,
+                    o.targetOpaque,
+                    pathCond,
+                    o.span,
+                    `contract let '${o.targetOpaque.name}'`,
+                  );
                 }
               }
-              // B8: Enforce explicit type annotations on contract `let t: Domain = expr` / `Opaque` even when unnarrowed!
-              if (!coveredDomain && stmt.type !== null && stmt.type.kind === "NamedType") {
-                const segs = stmt.type.path.segments.map((s) => s.name);
-                const domDef = this.resolveDomainDef(segs, activeMod);
-                if (domDef !== null) {
-                  this.emitVc(
-                    "ContractWD",
-                    `contract let within domain '${domDef.name}' bounds [${domDef.min}, ${domDef.max}]`,
-                    pathCond,
-                    smtInRange(v, domDef.min, domDef.max),
-                    stmt.span,
-                  );
-                  for (let i = 0; i < domDef.decl.invariants.length; i++) {
-                    const invSmt = this.lowerContractExpr(
-                      domDef.decl.invariants[i]!,
-                      new Map([["self", v]]),
-                      pathCond,
-                      domDef.moduleName,
-                    );
-                    this.emitVc(
-                      "ContractWD",
-                      `contract let satisfies domain '${domDef.name}' invariant #${i + 1}`,
-                      pathCond,
-                      invSmt,
-                      stmt.span,
-                    );
-                  }
-                } else {
-                  const opName = segs[segs.length - 1]!;
-                  const opMod =
-                    segs.length > 1
-                      ? this.programModules.get(segs.slice(0, -1).join(".")) ?? activeMod
-                      : activeMod;
-                  const opDef = opMod.iface.opaques.get(opName);
-                  if (opDef !== undefined) {
-                    const opTy: OpaqueTy = {
-                      kind: "Opaque",
-                      moduleName: opDef.moduleName,
-                      name: opDef.name,
-                      args: [],
-                    };
-                    this.emitContractTargetWdVcs(v, opTy, pathCond, stmt.span, `contract let '${opDef.name}'`);
-                  }
-                }
+              // R8: Enforce recursive `emitContractTargetWdVcs` on ALL annotated contract `let`s
+              // (tuples, arrays, records, structs, domains, opaques)!
+              if (!coveredExactAnnot && annotTy !== null) {
+                this.emitContractTargetWdVcs(v, annotTy, pathCond, stmt.span, "contract let", true);
               }
             }
             if (stmt.pattern.kind === "VarPat" && !isAtomicSmtExpr(v)) {
-              if (emitWd) {
+              // P1c: Whenever `emitWd || axiomSink !== null` (including Determinacy!), declare `clet_*`
+              // as SSA `DeclareConst` so axioms pushed into `axiomSink` can reference it in scope!
+              if (emitWd || axiomSink !== null) {
                 const letSym = this.smt.freshName(`clet_${smtSafeId(stmt.pattern.name.name)}`);
                 const sort = this.smt.ensureSort(valTy);
                 this.smt.addDecl({ kind: "DeclareConst", name: letSym, sort });
                 const symExpr = smtSym(letSym);
                 const eq = smtEq(symExpr, v);
                 const binding = pathCond.length === 0 ? eq : smtImplies(smtAnd(pathCond), eq);
-                if (this.activeAxiomSink === this.reqAssumptions) {
+                if (axiomSink === this.reqAssumptions || (axiomSink === null && this.activeAxiomSink === this.reqAssumptions)) {
                   this.reqAssumptions.push(binding);
-                } else {
+                } else if (axiomSink === null || axiomSink === this.extraAssumptions) {
                   this.extraAssumptions.push(binding);
                   this.definitionalExtraDecls.push(binding);
+                } else {
+                  axiomSink.push(binding);
                 }
                 localEnv.set(stmt.pattern.name.name, symExpr);
               } else {
@@ -4583,8 +4922,8 @@ class FnVcGenerator {
         if (bvVal !== null) return bvVal;
       }
 
-      // M8: Cross-module qualified imported pure user function calls in contracts (`Lib.h(...)`)!
-      const targetMod = this.programModules.get(modKey);
+      // M8 + P1d: Cross-module qualified imported pure user function calls in contracts (`Lib.h(...)`)!
+      const targetMod = resolveModuleByKey(modKey, activeMod, this.programModules);
       if (targetMod !== undefined) {
         const calleeDecl = this.findFnDeclInMod(targetMod, member);
         if (calleeDecl !== null) {
@@ -4621,7 +4960,9 @@ class FnVcGenerator {
       calleeEnv.set(calleeDecl.params[i]!.name.name, args[i]!);
     }
     if (emitWd) {
-      // B8: Check nominal bounds/invariants on pure contract call arguments (skip base-rep bounds for MathInt/Decimal)!
+      // R7: Check base rep bounds on args when calling non-`spec` executable functions in contracts!
+      // (`spec fn` stays unbounded MathInt/MathDecimal.)
+      const skipArgBaseBounds = calleeSig.isContractOnly || calleeDecl.body === null;
       for (let i = 0; i < calleeSig.params.length && i < args.length; i++) {
         this.emitContractTargetWdVcs(
           args[i]!,
@@ -4629,14 +4970,17 @@ class FnVcGenerator {
           pathCond,
           span,
           `contract call '${calleeDecl.name.name}' arg '${calleeSig.params[i]!.name}'`,
-          true,
+          skipArgBaseBounds,
         );
       }
-      // B1: Emit callee precondition WD VCs BEFORE pushing callee `ensures` axiom!
+      // B1 + R2: Emit callee precondition WD VCs BEFORE pushing callee `ensures` axiom,
+      // and guard any nested pure-call `ensures` axioms by `pathCond && req[0..i-1]`!
+      const reqGuard: SmtExpr[] = [...pathCond];
       for (let i = 0; i < calleeDecl.requires.length; i++) {
-        const reqSmt = this.lowerContractExprPure(
+        const reqSmt = this.lowerContractExprPureWithGuard(
           calleeDecl.requires[i]!,
           calleeEnv,
+          reqGuard,
           calleeMod.iface.moduleName,
           axiomSink,
         );
@@ -4647,6 +4991,7 @@ class FnVcGenerator {
           reqSmt,
           span,
         );
+        reqGuard.push(reqSmt);
       }
     }
     const paramSorts = calleeSig.params.map((p) => this.smt.ensureSort(p.type));
@@ -5073,6 +5418,7 @@ class FnVcGenerator {
     env: ReadonlyMap<string, SmtExpr>,
     pathCond: readonly SmtExpr[],
     priorFails: readonly FailBranch[],
+    outerExpr: Expr = expr,
   ): OutcomeStep {
     const allFails = [...priorFails];
     let curGuard = pathCond;
@@ -5084,7 +5430,11 @@ class FnVcGenerator {
       return s.normalVal;
     };
 
-    const resTy = this.mod.exprTypes.get(expr);
+    // R5: Look up `outerExpr` (PipeExpr) before `expr`, and fail closed if result type is missing!
+    const resTy = this.mod.exprTypes.get(outerExpr) ?? this.mod.exprTypes.get(expr);
+    if (resTy === undefined) {
+      throw new Error(`VCGen: missing result type for Decimal.${member}`);
+    }
     if (member === "mul_int") {
       const nonInv = expr.args.filter(
         (a): a is Exclude<CallArg, { kind: "FoldInvariantArg" }> => a.kind !== "FoldInvariantArg",
@@ -5425,6 +5775,39 @@ class FnVcGenerator {
 
     this.emitPrefixSumBaseAxiom(ufName, arrExpr, freeVarExprs, axiomSink);
 
+    // R4: Emit ContractWD for `0 <= count <= len(arr)` on `prefix_sum_by`, AND prove the measure
+    // callback `f(arr[k])` is well-defined for a fresh Skolem `0 <= k < count`!
+    if (emitWd) {
+      if (member === "prefix_sum_by") {
+        this.emitVc(
+          "ContractWD",
+          "contract Array.prefix_sum_by count in bounds [0, len]",
+          pathCond,
+          smtAnd([smtGe(countExpr, smtInt(0n)), smtLe(countExpr, smtApp(info.lenField, arrExpr))]),
+          expr.span,
+        );
+      }
+      const wdKey = `${lamKey}::${serializeExpr(arrExpr)}::${serializeExpr(countExpr)}::${pathCond.map(serializeExpr).join("&")}`;
+      if (!this.checkedPrefixSumWds.has(wdKey)) {
+        this.checkedPrefixSumWds.add(wdKey);
+        const kName = this.smt.freshName("psum_k");
+        this.smt.addDecl({ kind: "DeclareConst", name: kName, sort: SMT_INT });
+        const k = smtSym(kName);
+        const arrData =
+          arrExpr.kind === "App" && arrExpr.op === info.mkCtor && arrExpr.args.length === 2
+            ? arrExpr.args[1]!
+            : smtApp(info.dataField, arrExpr);
+        const elemExpr = smtSelect(arrData, k);
+        const elemAxioms: SmtExpr[] = [];
+        this.instantiateArrayDataReadAxioms(arrData, k, arrTy.element, [], elemAxioms);
+        const lamEnv = new Map(env);
+        const pName = fnExpr.params[0]?.name.name;
+        if (pName !== undefined && pName !== "_") lamEnv.set(pName, elemExpr);
+        const wdPath = [...pathCond, smtGe(k, smtInt(0n)), smtLt(k, countExpr), ...elemAxioms];
+        this.lowerContractExprImpl(fnExpr.body, lamEnv, wdPath, true, overrideModName, axiomSink);
+      }
+    }
+
     if (this.activePrefixUses !== null) {
       this.activePrefixUses.push({
         ufName,
@@ -5451,6 +5834,7 @@ class FnVcGenerator {
     env: ReadonlyMap<string, SmtExpr>,
     pathCond: readonly SmtExpr[],
     priorFails: readonly FailBranch[],
+    outerExpr: Expr = expr,
   ): OutcomeStep {
     const allFails = [...priorFails];
     let curGuard = pathCond;
@@ -5507,7 +5891,10 @@ class FnVcGenerator {
       throw new Error("VCGen: Array.fold step must be a 2-parameter lambda");
     }
 
-    const foldResTy = this.mod.exprTypes.get(expr)!;
+    const foldResTy = this.mod.exprTypes.get(outerExpr) ?? this.mod.exprTypes.get(expr);
+    if (foldResTy === undefined) {
+      throw new Error("VCGen: missing result type for Array.fold");
+    }
     const accTy = foldResTy;
     const arrInfo = this.smt.ensureArrayInfo(arrTy.element);
     const lenExpr = smtApp(arrInfo.lenField, arrVal);
@@ -5552,7 +5939,13 @@ class FnVcGenerator {
       smtLt(iExpr, lenExpr),
     ];
     this.collectValueAssumptions(accExpr, accTy, stepAssumptions);
-    this.collectValueAssumptions(elemExpr, arrTy.element, stepAssumptions);
+    // R3: Only assume element well-formedness when `arrVal` is backed by a proven `knownWf` array!
+    // Never assume freshly constructed literal elements like `[x + x]` already satisfy nominal bounds.
+    const arrDataExpr =
+      arrVal.kind === "App" && arrVal.op === arrInfo.mkCtor && arrVal.args.length === 2
+        ? arrVal.args[1]!
+        : smtApp(arrInfo.dataField, arrVal);
+    this.instantiateArrayDataReadAxioms(arrDataExpr, iExpr, arrTy.element, [], stepAssumptions);
 
     const prefixUses: NonNullable<FnVcGenerator["activePrefixUses"]> = [];
     const prevCollector = this.activePrefixUses;
@@ -5615,7 +6008,13 @@ class FnVcGenerator {
               smtLt(iExpr, smtApp(useArrInfo.lenField, use.arrExpr)),
             ]);
             const termAssumptions: SmtExpr[] = [];
-            this.collectValueAssumptions(useElem, use.arrTy.element, termAssumptions);
+            const useArrData =
+              use.arrExpr.kind === "App" &&
+              use.arrExpr.op === useArrInfo.mkCtor &&
+              use.arrExpr.args.length === 2
+                ? use.arrExpr.args[1]!
+                : smtApp(useArrInfo.dataField, use.arrExpr);
+            this.instantiateArrayDataReadAxioms(useArrData, iExpr, use.arrTy.element, [], termAssumptions);
             const lamEnv = new Map<string, SmtExpr>();
             for (let fi = 0; fi < use.freeVarNames.length; fi++) {
               lamEnv.set(use.freeVarNames[fi]!, use.freeVarExprs[fi]!);
@@ -5689,20 +6088,50 @@ class FnVcGenerator {
   ): SmtExpr {
     if (member === "is_empty") {
       this.smt.ensureTextIsEmpty();
-      return smtApp("taut_text_is_empty", args[0]!);
+      const arg = args[0]!;
+      const res = smtApp("taut_text_is_empty", arg);
+      if (this.smt.recordTextIsEmptyArg(arg) && axiomSink !== null) {
+        this.emitTextEmptyLenLink(arg, pathCond, axiomSink);
+      }
+      return res;
     }
     if (member === "utf16_len" || member === "utf8_byte_len" || member === "scalar_count") {
       const fnName = `taut_text_${member}`;
       this.smt.ensureTextLenFn(fnName);
-      const res = smtApp(fnName, args[0]!);
+      const arg = args[0]!;
+      const res = smtApp(fnName, arg);
       // M3: Ground non-negativity axiom so `requires Text.utf16_len(x) < 0` is caught as Vacuous!
       if (axiomSink !== null) {
         const ax = smtGe(res, smtInt(0n));
         this.pushNonDefAssumption(pathCond.length === 0 ? ax : smtImplies(smtAnd(pathCond), ax), axiomSink);
+        if (member === "utf16_len" && this.smt.recordTextUtf16LenArg(arg)) {
+          this.emitTextEmptyLenLink(arg, pathCond, axiomSink);
+        }
       }
       return res;
     }
     throw new Error(`VCGen: unsupported Text.${member}`);
+  }
+
+  /** P1b: Assert ground `Text.is_empty(x) <=> Text.utf16_len(x) == 0` when both appear on `x`. */
+  private emitTextEmptyLenLink(
+    arg: SmtExpr,
+    pathCond: readonly SmtExpr[],
+    axiomSink: SmtExpr[],
+  ): void {
+    const key = serializeExpr(arg);
+    let seen = this.textEmptyLenLinkedBySink.get(axiomSink);
+    if (seen === undefined) {
+      seen = new Set<string>();
+      this.textEmptyLenLinkedBySink.set(axiomSink, seen);
+    }
+    if (seen.has(key)) return;
+    seen.add(key);
+    const link = smtEq(
+      smtApp("taut_text_is_empty", arg),
+      smtEq(smtApp("taut_text_utf16_len", arg), smtInt(0n)),
+    );
+    this.pushNonDefAssumption(link, axiomSink);
   }
 
   private lowerArrayBuiltin(
@@ -5984,7 +6413,7 @@ class FnVcGenerator {
       return activeMod.iface.domains.get(segs[0]!) ?? null;
     }
     const modPath = segs.slice(0, -1).join(".");
-    const targetMod = this.programModules.get(modPath);
+    const targetMod = resolveModuleByKey(modPath, activeMod, this.programModules);
     return targetMod?.iface.domains.get(segs[segs.length - 1]!) ?? null;
   }
 
@@ -6373,13 +6802,221 @@ function classifyDeterminacyDifferences(
 // B10: Call-Graph Extraction, Recursion/Termination Check, & Transitive Provenance
 // ============================================================================
 
+/** P1d: Resolves either a full module path (`Demo.Lib`) or an unambiguous imported short alias (`Lib`). */
+function resolveModuleByKey(
+  modKey: string,
+  activeMod: CheckedModule,
+  programModules: ReadonlyMap<string, CheckedModule>,
+): CheckedModule | undefined {
+  const exact = programModules.get(modKey);
+  if (exact !== undefined) return exact;
+  let found: CheckedModule | undefined;
+  for (const imp of activeMod.module.imports) {
+    const segs = imp.path.segments.map((s) => s.name);
+    if (segs.length === 0) continue;
+    const impFull = segs.join(".");
+    const impLeaf = segs[segs.length - 1]!;
+    let candidateName: string | null = null;
+    if (modKey === impLeaf) {
+      candidateName = impFull;
+    } else if (modKey.startsWith(`${impLeaf}.`)) {
+      candidateName = impFull + modKey.slice(impLeaf.length);
+    }
+    if (candidateName !== null) {
+      const candidate = programModules.get(candidateName);
+      if (candidate !== undefined) {
+        if (found !== undefined && found !== candidate) return undefined;
+        found = candidate;
+      }
+    }
+  }
+  return found;
+}
+
+/** Shared full canonical semantic `Ty` key (never erases domains or collapses generic args). */
+function computeSemanticTyKey(ty: Ty, cache?: WeakMap<Ty, string>): string {
+  if (cache !== undefined) {
+    const cached = cache.get(ty);
+    if (cached !== undefined) return cached;
+  }
+  const rec = (t: Ty): string => computeSemanticTyKey(t, cache);
+  let res: string;
+  switch (ty.kind) {
+    case "Int":
+    case "Int32":
+    case "BigInt":
+    case "WrapInt32":
+    case "Float64":
+    case "FiniteFloat":
+    case "Bool":
+    case "Text":
+    case "Unit":
+    case "Never":
+    case "RoundingMode":
+      res = ty.kind;
+      break;
+    case "Decimal53":
+      res = `Decimal53(${ty.scale})`;
+      break;
+    case "DecimalBig":
+      res = `DecimalBig(${ty.scale})`;
+      break;
+    case "Domain":
+      res = `Domain(${ty.moduleName}.${ty.name}:${ty.unnarrowed ? "u" : "n"}:${ty.min}..${ty.max})`;
+      break;
+    case "Opaque":
+      res = `Opaque(${ty.moduleName}.${ty.name}(${ty.args.map(rec).join(",")}))`;
+      break;
+    case "Struct":
+      res = `Struct(${ty.moduleName}.${ty.name}(${ty.args.map(rec).join(",")}))`;
+      break;
+    case "Adt":
+      res = `Adt(${ty.moduleName}.${ty.name}(${ty.args.map(rec).join(",")}))`;
+      break;
+    case "Error":
+      res = `Error(${ty.moduleName}.${ty.name})`;
+      break;
+    case "ErrorSet":
+      res = `ErrorSet(${ty.errors.map((e) => `${e.moduleName}.${e.name}`).sort().join("|")})`;
+      break;
+    case "Tuple":
+      res = `Tuple${ty.elements.length}(${ty.elements.map(rec).join(",")})`;
+      break;
+    case "Array":
+      res = `Array(${rec(ty.element)})`;
+      break;
+    case "Record": {
+      const keys = [...ty.fields.keys()].sort();
+      res = `Record{${keys.map((k) => `${k}:${rec(ty.fields.get(k)!)}`).join(",")}}`;
+      break;
+    }
+    default:
+      res = `Ty(${ty.kind})`;
+      break;
+  }
+  if (cache !== undefined) cache.set(ty, res);
+  return res;
+}
+
+function collectTypeInvariantCallees(
+  ty: Ty | undefined,
+  programModules: ReadonlyMap<string, CheckedModule>,
+  out: Set<string>,
+  visitedTypes: Set<string>,
+): void {
+  if (ty === undefined) return;
+  switch (ty.kind) {
+    case "Tuple":
+      for (const e of ty.elements) collectTypeInvariantCallees(e, programModules, out, visitedTypes);
+      return;
+    case "Record":
+      for (const ft of ty.fields.values()) collectTypeInvariantCallees(ft, programModules, out, visitedTypes);
+      return;
+    case "Array":
+      collectTypeInvariantCallees(ty.element, programModules, out, visitedTypes);
+      return;
+    case "ErrorSet":
+      for (const err of ty.errors) collectTypeInvariantCallees(err, programModules, out, visitedTypes);
+      return;
+    case "Domain":
+    case "Opaque":
+    case "Struct":
+    case "Adt":
+    case "Error":
+      break;
+    default:
+      return;
+  }
+  const key = computeSemanticTyKey(ty);
+  if (visitedTypes.has(key)) return;
+  visitedTypes.add(key);
+
+  if (ty.kind === "Domain") {
+    const ownerMod = programModules.get(ty.moduleName);
+    const def = ownerMod?.iface.domains.get(ty.name);
+    if (ownerMod !== undefined && def !== undefined) {
+      for (const inv of def.decl.invariants) {
+        collectExprCallees(inv, ownerMod, programModules, out, visitedTypes);
+      }
+    }
+    return;
+  }
+  if (ty.kind === "Opaque") {
+    const ownerMod = programModules.get(ty.moduleName);
+    const def = ownerMod?.iface.opaques.get(ty.name);
+    if (ownerMod !== undefined && def !== undefined) {
+      if (def.baseType !== null) {
+        const subst = makeTypeSubst(def.typeParams, ty.args);
+        collectTypeInvariantCallees(substituteTy(def.baseType, subst), programModules, out, visitedTypes);
+      }
+      for (const inv of def.decl.invariants) {
+        collectExprCallees(inv, ownerMod, programModules, out, visitedTypes);
+      }
+    }
+    return;
+  }
+  if (ty.kind === "Struct") {
+    const ownerMod = programModules.get(ty.moduleName);
+    const def = ownerMod?.iface.structs.get(ty.name);
+    if (ownerMod !== undefined && def !== undefined) {
+      const subst = makeTypeSubst(def.typeParams, ty.args);
+      for (const fName of def.fieldOrder) {
+        collectTypeInvariantCallees(
+          substituteTy(def.fields.get(fName)!, subst),
+          programModules,
+          out,
+          visitedTypes,
+        );
+      }
+      for (const inv of def.decl.invariants) {
+        collectExprCallees(inv, ownerMod, programModules, out, visitedTypes);
+      }
+    }
+    return;
+  }
+  if (ty.kind === "Adt") {
+    const ownerMod = programModules.get(ty.moduleName);
+    const def = ownerMod?.iface.adts.get(ty.name);
+    if (ownerMod !== undefined && def !== undefined) {
+      const subst = makeTypeSubst(def.typeParams, ty.args);
+      for (const v of def.variants.values()) {
+        if (v.kind === "Tuple") {
+          for (const t of v.types) {
+            collectTypeInvariantCallees(substituteTy(t, subst), programModules, out, visitedTypes);
+          }
+        } else if (v.kind === "Record") {
+          for (const t of v.fields.values()) {
+            collectTypeInvariantCallees(substituteTy(t, subst), programModules, out, visitedTypes);
+          }
+        }
+      }
+    }
+    return;
+  }
+  if (ty.kind === "Error") {
+    const ownerMod = programModules.get(ty.moduleName);
+    const def = ownerMod?.iface.errors.get(ty.name);
+    if (ownerMod !== undefined && def !== undefined) {
+      for (const v of def.variants.values()) {
+        if (v.kind === "Tuple") {
+          for (const t of v.types) collectTypeInvariantCallees(t, programModules, out, visitedTypes);
+        } else if (v.kind === "Record") {
+          for (const t of v.fields.values()) collectTypeInvariantCallees(t, programModules, out, visitedTypes);
+        }
+      }
+    }
+  }
+}
+
 function collectExprCallees(
   expr: Expr,
   mod: CheckedModule,
   programModules: ReadonlyMap<string, CheckedModule>,
   out: Set<string>,
+  visitedTypes = new Set<string>(),
 ): void {
   const visit = (node: Expr): void => {
+    collectTypeInvariantCallees(mod.exprTypes.get(node), programModules, out, visitedTypes);
     switch (node.kind) {
       case "CallExpr": {
         const callee = node.callee;
@@ -6393,7 +7030,7 @@ function collectExprCallees(
         } else if (callee.kind === "FieldExpr" && callee.target.kind === "PathExpr") {
           const modKey = callee.target.path.segments.map((s) => s.name).join(".");
           const member = callee.field.name;
-          const targetMod = programModules.get(modKey);
+          const targetMod = resolveModuleByKey(modKey, mod, programModules);
           if (targetMod !== undefined) {
             const targetDecl = targetMod.module.decls.find(
               (d): d is FnDecl => d.kind === "FnDecl" && d.name.name === member,
@@ -6489,9 +7126,20 @@ function getDirectCallees(
   programModules: ReadonlyMap<string, CheckedModule>,
 ): Set<string> {
   const out = new Set<string>();
-  for (const r of fnDecl.requires) collectExprCallees(r, mod, programModules, out);
-  for (const e of fnDecl.ensures) collectExprCallees(e, mod, programModules, out);
-  if (fnDecl.body !== null) collectExprCallees(fnDecl.body, mod, programModules, out);
+  const visitedTypes = new Set<string>();
+  const fnSig = mod.fnSigs.get(fnDecl);
+  if (fnSig !== undefined) {
+    for (const p of fnSig.params) {
+      collectTypeInvariantCallees(p.type, programModules, out, visitedTypes);
+    }
+    collectTypeInvariantCallees(fnSig.returnType, programModules, out, visitedTypes);
+    for (const f of fnSig.fails) {
+      collectTypeInvariantCallees(f, programModules, out, visitedTypes);
+    }
+  }
+  for (const r of fnDecl.requires) collectExprCallees(r, mod, programModules, out, visitedTypes);
+  for (const e of fnDecl.ensures) collectExprCallees(e, mod, programModules, out, visitedTypes);
+  if (fnDecl.body !== null) collectExprCallees(fnDecl.body, mod, programModules, out, visitedTypes);
   return out;
 }
 
@@ -6570,6 +7218,11 @@ export async function verifyFunction(
   options: VerifyOptions = {},
   extraModules: ReadonlyMap<string, CheckedModule> = new Map(),
   sharedSession?: Z3Session | undefined,
+  internalOpts?: {
+    readonly callGraph?: ReadonlyMap<string, ReadonlySet<string>>;
+    readonly skipStandaloneDepCheck?: boolean;
+    readonly localStatusMemo?: Map<string, FnVerificationStatus>;
+  },
 ): Promise<FnVerificationReport> {
   const t0 = performance.now();
   const programModules = new Map<string, CheckedModule>(extraModules);
@@ -6600,8 +7253,8 @@ export async function verifyFunction(
       return toVcCheckResult(vc, r);
     };
 
-    // B10: Check direct/mutual recursion without a proved well-founded `decreases` measure!
-    const callGraph = buildProgramCallGraph(programModules);
+    // B10 + Perf #4: Reuse precomputed call graph when provided; check direct/mutual recursion!
+    const callGraph = internalOpts?.callGraph ?? buildProgramCallGraph(programModules);
     const qualifiedName = `${checkedMod.iface.moduleName}.${fnName}`;
     const isRecursive = isFnInRecursionCycle(qualifiedName, callGraph);
 
@@ -6764,6 +7417,52 @@ export async function verifyFunction(
       status = "Underdetermined";
     }
 
+    // R9: Standalone `verifyFunction` must NEVER grant bare `Proved` if any transitive executable
+    // callee or invariant helper is unverified, external (no supplied status), or refuted!
+    let unverifiedDeps: string[] | undefined;
+    if (!internalOpts?.skipStandaloneDepCheck && status === "Proved") {
+      const deps = collectTransitiveCallees(qualifiedName, callGraph);
+      const localMemo = internalOpts?.localStatusMemo ?? new Map<string, FnVerificationStatus>();
+      localMemo.set(qualifiedName, status);
+      const badDeps: string[] = [];
+      for (const d of deps) {
+        const dotIdx = d.lastIndexOf(".");
+        if (dotIdx <= 0) continue;
+        const depModName = d.slice(0, dotIdx);
+        const depFnName = d.slice(dotIdx + 1);
+        const depMod = programModules.get(depModName);
+        const depDecl = depMod?.module.decls.find(
+          (decl): decl is FnDecl => decl.kind === "FnDecl" && decl.name.name === depFnName,
+        );
+        if (depDecl === undefined || depDecl.body === null) continue;
+        if (depModName === checkedMod.iface.moduleName) {
+          let depStatus = localMemo.get(d);
+          if (depStatus === undefined) {
+            const depReport = await verifyFunction(
+              checkedMod,
+              depFnName,
+              options,
+              extraModules,
+              session,
+              { callGraph, skipStandaloneDepCheck: true, localStatusMemo: localMemo },
+            );
+            depStatus = depReport.status;
+            localMemo.set(d, depStatus);
+          }
+          if (depStatus !== "Proved") {
+            badDeps.push(d);
+          }
+        } else {
+          badDeps.push(d);
+        }
+      }
+      if (badDeps.length > 0) {
+        badDeps.sort();
+        status = "Unknown";
+        unverifiedDeps = badDeps;
+      }
+    }
+
     return {
       moduleName: checkedMod.iface.moduleName,
       fnName,
@@ -6775,6 +7474,7 @@ export async function verifyFunction(
       okReachable,
       determinacy,
       specMirrorsBody,
+      ...(unverifiedDeps !== undefined ? { unverifiedDeps } : {}),
     };
   } finally {
     if (ownSession) {
@@ -6783,13 +7483,13 @@ export async function verifyFunction(
   }
 }
 
-/** B10: Downgrades callers whose `Proved` result transitively relied on any non-`Proved` callee. */
+/** B10 + R9 + Perf #4: Downgrades callers whose `Proved` result transitively relied on any non-`Proved` or unverified executable callee. */
 function applyTransitiveCalleeDowngrade(
   functions: FnVerificationReport[],
   programModules: ReadonlyMap<string, CheckedModule>,
   knownStatuses: Map<string, FnVerificationStatus>,
+  callGraph: ReadonlyMap<string, ReadonlySet<string>>,
 ): FnVerificationReport[] {
-  const callGraph = buildProgramCallGraph(programModules);
   for (const r of functions) {
     knownStatuses.set(`${r.moduleName}.${r.fnName}`, r.status);
   }
@@ -6805,8 +7505,21 @@ function applyTransitiveCalleeDowngrade(
       const badDeps: string[] = [];
       for (const d of deps) {
         const st = knownStatuses.get(d);
-        if (st !== undefined && st !== "Proved") {
+        if (st === "Proved") continue;
+        if (st !== undefined) {
           badDeps.push(d);
+          continue;
+        }
+        const dotIdx = d.lastIndexOf(".");
+        if (dotIdx > 0) {
+          const depMod = programModules.get(d.slice(0, dotIdx));
+          const depFnName = d.slice(dotIdx + 1);
+          const depDecl = depMod?.module.decls.find(
+            (decl): decl is FnDecl => decl.kind === "FnDecl" && decl.name.name === depFnName,
+          );
+          if (depDecl !== undefined && depDecl.body !== null) {
+            badDeps.push(d);
+          }
         }
       }
       if (badDeps.length > 0) {
@@ -6827,6 +7540,7 @@ export async function verifyModule(
   extraModules: ReadonlyMap<string, CheckedModule> = new Map(),
   sharedSession?: Z3Session | undefined,
   externalStatuses?: Map<string, FnVerificationStatus> | undefined,
+  sharedCallGraph?: ReadonlyMap<string, ReadonlySet<string>> | undefined,
 ): Promise<ModuleVerificationReport> {
   const t0 = performance.now();
   const rlimit = options.rlimit ?? 1_000_000;
@@ -6835,14 +7549,20 @@ export async function verifyModule(
   const programModules = new Map<string, CheckedModule>(extraModules);
   programModules.set(checkedMod.iface.moduleName, checkedMod);
   const statusMap = externalStatuses ?? new Map<string, FnVerificationStatus>();
+  const callGraph = sharedCallGraph ?? buildProgramCallGraph(programModules);
   try {
     let functions: FnVerificationReport[] = [];
     for (const decl of checkedMod.module.decls) {
       if (decl.kind === "FnDecl" && decl.body !== null) {
-        functions.push(await verifyFunction(checkedMod, decl.name.name, options, extraModules, session));
+        functions.push(
+          await verifyFunction(checkedMod, decl.name.name, options, extraModules, session, {
+            callGraph,
+            skipStandaloneDepCheck: true,
+          }),
+        );
       }
     }
-    functions = applyTransitiveCalleeDowngrade(functions, programModules, statusMap);
+    functions = applyTransitiveCalleeDowngrade(functions, programModules, statusMap, callGraph);
     return {
       moduleName: checkedMod.iface.moduleName,
       functions,
@@ -6856,7 +7576,7 @@ export async function verifyModule(
   }
 }
 
-/** Verifies all modules in a `CheckedProgram` using ONE shared Z3 session (P2 + B10 transitive evidence). */
+/** Verifies all modules in a `CheckedProgram` using ONE shared Z3 session (P2 + B10 transitive evidence + Perf #4 shared call graph). */
 export async function verifyProgram(
   program: CheckedProgram,
   options: VerifyOptions = {},
@@ -6865,10 +7585,14 @@ export async function verifyProgram(
   const rlimit = options.rlimit ?? 1_000_000;
   const session = new Z3Session({ ...options, defaultRlimit: rlimit });
   const statusMap = new Map<string, FnVerificationStatus>();
+  const callGraph = buildProgramCallGraph(program.modules);
   try {
     for (const modName of program.order) {
       const mod = program.modules.get(modName)!;
-      reports.set(modName, await verifyModule(mod, options, program.modules, session, statusMap));
+      reports.set(
+        modName,
+        await verifyModule(mod, options, program.modules, session, statusMap, callGraph),
+      );
     }
     return reports;
   } finally {

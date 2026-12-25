@@ -1317,4 +1317,307 @@ pub fn ud_err(x: Int) -> Int fails E
     expect(msRep.allProved).toBe(true);
     expect(performance.now() - msT0).toBeLessThan(250);
   });
+
+  test("#125 R1–R4: semantic wf_ cache, guarded nested callee axioms, fold element WF, sum_by/prefix_sum_by WD", async () => {
+    // R1: (One, Int) and (Int, Int) must NOT share the same wf_ predicate
+    const wfMod = checkSrc(`module Demo.R1
+level L3
+realm shared
+pub domain One = Int in 1..=1
+@complete
+pub fn f(a: (One, Int), b: (Int, Int)) -> Int ensures outcome == Ok(0) = 0 / b.0
+`);
+    const wfRep = (await verifyModule(wfMod)).functions.find((f) => f.fnName === "f")!;
+    expect(wfRep.status).toBe("Refuted");
+
+    const cache0Mod = checkSrc(`module Demo.R1C0
+level L3
+realm shared
+pub domain One = Int in 1..=1
+pub fn seed(x: One) -> (One, Int) = (x, 0)
+@complete
+pub fn f(x: One) -> (Int, Int) ensures match outcome { Ok(t) => t.1 == 0, Fail(_) => false } = {
+  (1, 0)
+}
+`);
+    const cache1Mod = checkSrc(`module Demo.R1C1
+level L3
+realm shared
+pub domain One = Int in 1..=1
+pub fn seed(x: One) -> (One, Int) = (x, 0)
+@complete
+pub fn f(x: One) -> (Int, Int) ensures match outcome { Ok(t) => t.1 == 0, Fail(_) => false } = {
+  let _ = seed(x: x)
+  (1, 0)
+}
+`);
+    expect((await verifyModule(cache0Mod)).functions.find((f) => f.fnName === "f")!.status).toBe("Underdetermined");
+    expect((await verifyModule(cache1Mod)).functions.find((f) => f.fnName === "f")!.status).toBe("Underdetermined");
+
+    // R2: nested pure-call ensures inside callee requires must remain guarded by active pathCond
+    const guardMod = checkSrc(`module Demo.R2G
+level L3
+realm shared
+pub fn h(x: Int) -> Int requires x > 0 ensures x > 0 && outcome == Ok(x) = x
+pub fn g(x: Int) -> Int requires x > 0 requires h(x: x) == x ensures outcome == Ok(x) = x
+@complete
+pub fn f(x: Int) -> Int ensures outcome == Ok(0) = {
+  if x > 0 { let _ = g(x: x) }
+  if x == 0 { 1 } else { 0 }
+}
+`);
+    expect((await verifyModule(guardMod)).functions.find((f) => f.fnName === "f")!.status).toBe("Refuted");
+
+    const seqMod = checkSrc(`module Demo.R2S
+level L3
+realm shared
+pub fn h(x: Int) -> Int requires x > 0 ensures x > 0 && outcome == Ok(x) = x
+pub fn g(x: Int) -> Int requires x > 0 requires h(x: x) == x ensures outcome == Ok(x) = x
+@complete
+pub fn f(x: Int) -> Int requires x <= 0 || g(x: x) == x
+requires 1 / x == 1 / x ensures outcome == Ok(0) = 0
+`);
+    expect((await verifyModule(seqMod)).functions.find((f) => f.fnName === "f")!.status).toBe("Refuted");
+
+    // R3: Array.fold must NOT assume literal [x + x] elements satisfy nominal domain bounds
+    const foldMod = checkSrc(`module Demo.R3
+level L3
+realm shared
+import Core.Array
+pub domain One = Int in 1..=1
+@complete
+pub fn f(x: One) -> Int ensures outcome == Ok(0) = Array.fold([x + x], init: 0, invariant (i, a) => a == 0, step: fn(a, n) => if n == 1 { 0 } else { 1 / 0 })
+`);
+    expect((await verifyModule(foldMod)).functions.find((f) => f.fnName === "f")!.status).toBe("Refuted");
+
+    // R4: sum_by measure callback WD, prefix_sum_by count bounds, and mutated invoice.tt
+    const sumMod = checkSrc(`module Demo.R4S
+level L3
+realm shared
+import Core.Array
+@complete
+pub fn f(xs: Array(Int)) -> Int ensures { let _ = Array.sum_by(xs, fn(x) => 1 / x)
+  outcome == Ok(0) } = 0
+`);
+    expect((await verifyModule(sumMod)).functions.find((f) => f.fnName === "f")!.status).toBe("Refuted");
+
+    const prefixMod = checkSrc(`module Demo.R4P
+level L3
+realm shared
+import Core.Array
+@complete
+pub fn f(xs: Array(Int)) -> Int ensures { let _ = Array.prefix_sum_by(xs, 2, fn(x) => x)
+  outcome == Ok(0) } = 0
+`);
+    expect((await verifyModule(prefixMod)).functions.find((f) => f.fnName === "f")!.status).toBe("Refuted");
+
+    const invoiceMutantSrc = readFileSync(resolve(CORES_DIR, "invoice.tt"), "utf8")
+      .replaceAll(
+        "InvoiceUsd.from_decimal(Decimal.mul_int(x.unit_price, x.qty))",
+        "InvoiceUsd.from_decimal(Decimal.mul_int(x.unit_price, x.qty) + Decimal.div(0.00d, divisor: x.unit_price, to: 2, round: HalfEven) - Decimal.div(0.00d, divisor: x.unit_price, to: 2, round: HalfEven))",
+      );
+    const invMutMod = checkSrc(invoiceMutantSrc);
+    const invMutRep = (await verifyModule(invMutMod)).functions.find((f) => f.fnName === "compute_totals")!;
+    expect(invMutRep.status).toBe("Refuted");
+    expect(invMutRep.vcs.some((v) => !v.passed && v.kind === "ContractWD" && v.description.includes("Decimal.div"))).toBe(true);
+  });
+
+  test("#125 R5–R9: piped Decimal overflow, short-circuit &&/||, non-spec math arg WD, contract let/array WD, invariant & standalone deps", async () => {
+    // R5: piped Decimal.mul_int must NOT miss Overflow VC
+    const pipeMod = checkSrc(`module Demo.R5
+level L3
+realm shared
+import Core.Decimal
+@complete
+pub fn f(x: Decimal53(2)) -> Int ensures outcome == Ok(0) = {
+  let _ = x |> Decimal.mul_int(2)
+  0
+}
+`);
+    const pipeRep = (await verifyModule(pipeMod)).functions.find((f) => f.fnName === "f")!;
+    expect(pipeRep.status).toBe("Refuted");
+    expect(pipeRep.vcs.some((v) => !v.passed && v.kind === "Overflow")).toBe(true);
+
+    // R6: short-circuit && must NOT drop partial RHS fail guard
+    const catchMod = checkSrc(`module Demo.R6
+level L3
+realm shared
+pub error E = | A | B
+pub error J = | C
+@complete
+pub fn f(x: Int) -> Int fails J
+  ensures match outcome { Ok(r) => x != 0 && r == 1, Fail(C) => x == 0 }
+= try {
+  let _ = true && { if x == 0 { fail A }
+    true }
+  if x == 0 { fail B }
+  1
+} catch { A => 0, B => fail C }
+`);
+    expect((await verifyModule(catchMod)).functions.find((f) => f.fnName === "f")!.status).toBe("Refuted");
+
+    // R7: calling non-spec executable fn in contract checks base rep bounds on args
+    const mathMod = checkSrc(`module Demo.R7
+level L3
+realm shared
+pub fn h(x: Int) -> Int ensures outcome == Ok(0) = if x > Int.MAX { 1 / 0 } else { 0 }
+@complete
+pub fn f(x: Int) -> Int ensures outcome == Ok(h(x: x + 1)) = 0
+`);
+    const mathRep = (await verifyModule(mathMod)).functions.find((f) => f.fnName === "f")!;
+    expect(mathRep.status).toBe("Refuted");
+    expect(mathRep.vcs.some((v) => !v.passed && v.kind === "ContractWD")).toBe(true);
+
+    // R8: annotated tuple contract let & non-literal Array(One) struct field
+    const narrowMod = checkSrc(`module Demo.R8
+level L3
+realm shared
+pub domain One = Int in 1..=1
+@complete
+pub fn f(x: One) -> Int ensures { let t: (One, One) = (x + x, x)
+  outcome == Ok(0) } = 0
+`);
+    expect((await verifyModule(narrowMod)).functions.find((f) => f.fnName === "f")!.status).toBe("Refuted");
+
+    const narrowArrMod = checkSrc(`module Demo.R8A
+level L3
+realm shared
+import Core.Array
+pub domain One = Int in 1..=1
+pub struct Bag { items: Array(One) }
+@complete
+pub fn f(xs: Array(One), x: One) -> Int ensures { let _ = Bag { items: Array.push(xs, value: x + x) }
+  outcome == Ok(0) } = 0
+`);
+    expect((await verifyModule(narrowArrMod)).functions.find((f) => f.fnName === "f")!.status).toBe("Refuted");
+
+    // R9: invariant call dependencies & standalone verifyFunction
+    const invDepMod = checkSrc(`module Demo.R9I
+level L3
+realm shared
+pub fn bad(x: Int) -> Bool ensures outcome == Ok(true) = false
+pub struct S { n: Int } invariant bad(x: self.n)
+@complete
+pub fn f(x: Int) -> S ensures outcome == Ok(S { n: x }) = S { n: x }
+`);
+    const invDepRep = (await verifyModule(invDepMod)).functions.find((f) => f.fnName === "f")!;
+    expect(invDepRep.status).toBe("Unknown");
+    expect(invDepRep.unverifiedDeps).toContain("Demo.R9I.bad");
+
+    // R9 generic wrappers: Box(Good)/Box(Bad), Wrap(Bad), OBox(Bad) must ALL downgrade to Unknown!
+    const genInvDepMod = checkSrc(`module Demo.R9G
+level L3
+realm shared
+pub fn bad(x: Int) -> Bool ensures outcome == Ok(true) = false
+pub struct Good { n: Int }
+pub struct Bad { n: Int } invariant bad(x: self.n)
+pub struct Box(a) { value: a }
+pub type Wrap(a) = | MkWrap(a)
+pub opaque type OBox(a) = Box(a)
+@complete
+pub fn f_struct_box(a: Box(Good), b: Box(Bad)) -> Int ensures outcome == Ok(0) = 0
+@complete
+pub fn f_adt_single(b: Wrap(Bad)) -> Int ensures outcome == Ok(0) = 0
+@complete
+pub fn f_adt_pair(a: Wrap(Good), b: Wrap(Bad)) -> Int ensures outcome == Ok(0) = 0
+@complete
+pub fn f_opaque_single(b: OBox(Bad)) -> Int ensures outcome == Ok(0) = 0
+@complete
+pub fn f_opaque_pair(a: OBox(Good), b: OBox(Bad)) -> Int ensures outcome == Ok(0) = 0
+`);
+    const genInvRep = await verifyModule(genInvDepMod);
+    for (const fnName of [
+      "f_struct_box",
+      "f_adt_single",
+      "f_adt_pair",
+      "f_opaque_single",
+      "f_opaque_pair",
+    ]) {
+      const fr = genInvRep.functions.find((f) => f.fnName === fnName)!;
+      expect(fr.status).toBe("Unknown");
+      expect(fr.unverifiedDeps).toContain("Demo.R9G.bad");
+    }
+
+    const standaloneMod = checkSrc(`module Demo.R9S
+level L3
+realm shared
+pub fn h(x: Int) -> Int ensures outcome == Ok(0) = 1
+@complete
+pub fn f(x: Int) -> Int ensures outcome == Ok(0) = h(x: x)
+`);
+    const saRep = await verifyFunction(standaloneMod, "f");
+    expect(saRep.status).toBe("Unknown");
+    expect(saRep.unverifiedDeps).toContain("Demo.R9S.h");
+  });
+
+  test("#125 P1a–P1d: input invariant WD, Text.is_empty<=>utf16_len, det clet_* scoping, short import alias", async () => {
+    // P1a: input parameter Domain invariant ContractWD
+    const invMod = checkSrc(`module Demo.P1A
+level L3
+realm shared
+pub domain D = Int in 0..=1 invariant 1 / self == 1 / self
+@complete
+pub fn f(x: D) -> Int ensures outcome == Ok(0) = 0
+`);
+    const invRep = (await verifyModule(invMod)).functions.find((f) => f.fnName === "f")!;
+    expect(invRep.status).toBe("Refuted");
+    expect(invRep.vcs.some((v) => !v.passed && v.kind === "ContractWD")).toBe(true);
+
+    // P1b: Text.is_empty(s) <=> Text.utf16_len(s) == 0
+    const txtMod = checkSrc(`module Demo.P1B
+level L3
+realm shared
+import Core.Text
+@complete
+pub fn ok(s: Text) -> Bool
+  requires Text.is_empty(s)
+  ensures match outcome { Ok(b) => b && Text.utf16_len(s) == 0, Fail(_) => false }
+= true
+pub fn vac(s: Text) -> Int
+  requires Text.is_empty(s) && Text.utf16_len(s) > 0
+  ensures outcome == Ok(0)
+= 0
+`);
+    const txtRep = await verifyModule(txtMod);
+    expect(txtRep.functions.find((f) => f.fnName === "ok")!.status).toBe("Proved");
+    expect(txtRep.functions.find((f) => f.fnName === "vac")!.status).toBe("Vacuous");
+
+    // P1c: clet_* scoping in determinacy queries
+    const letMod = checkSrc(`module Demo.P1C
+level L3
+realm shared
+pub fn h(x: Int) -> Int ensures outcome == Ok(x) = x
+@complete
+pub fn f(x: Int) -> Int ensures { let y = x + 0
+  outcome == Ok(h(x: y)) } = x
+`);
+    const letRep = (await verifyModule(letMod)).functions.find((f) => f.fnName === "f")!;
+    expect(letRep.status).toBe("Proved");
+    expect(letRep.determinacy.status).toBe("Complete");
+
+    // P1d: short imported module alias Lib.h after import Demo.Lib
+    const prog = typecheckProgram([
+      parseModule(`module Demo.Lib
+level L3
+realm shared
+pub fn h(x: Int) -> Int requires x >= 0 && x <= 10 ensures outcome == Ok(x + 1) = x + 1
+pub fn bad(x: Int) -> Int ensures outcome == Ok(0) = 1
+`),
+      parseModule(`module Demo.App
+level L3
+realm shared
+import Demo.Lib
+@complete
+pub fn use_ok(x: Int) -> Int requires x >= 0 && x <= 10 ensures outcome == Ok(Lib.h(x: x)) = Lib.h(x: x)
+@complete
+pub fn use_bad(x: Int) -> Int ensures outcome == Ok(0) = Lib.bad(x: x)
+`),
+    ]);
+    const progReps = await verifyProgram(prog);
+    const appRep = progReps.get("Demo.App")!;
+    expect(appRep.functions.find((f) => f.fnName === "use_ok")!.status).toBe("Proved");
+    const useBad = appRep.functions.find((f) => f.fnName === "use_bad")!;
+    expect(useBad.status).toBe("Unknown");
+    expect(useBad.unverifiedDeps).toContain("Demo.Lib.bad");
+  });
 });
