@@ -213,6 +213,7 @@ pub fn type_tag(k: TypeKind) -> u32 {
         TypeKind.Secret { .. } => 25u32,
         TypeKind.Schema { .. } => 26u32,
         TypeKind.TypeVar { .. } => 27u32,
+        TypeKind.ErrorTy => 28u32,
     }
 }
 
@@ -283,11 +284,66 @@ pub fn SubstMap.set(mut s: SubstMap, var_id: u32, ty: TypeId) {
     s.map.insert(var_id, ty.raw)
 }
 
-/// Substitutes `TypeVar` bindings from `subst` into `ty` (DAG-memoized).
+/// Cycle-safe occurs check: true iff `var_id` occurs inside `ty` (following `subst`).
+pub fn occurs_in(pool: TypePool, var_id: u32, ty: TypeId, subst: SubstMap) -> bool {
+    let seen: std.Set<u32> = std.Set.new()
+    occurs_in_rec(pool, var_id, ty, subst, mut seen)
+}
+
+fn occurs_in_range(pool: TypePool, var_id: u32, r: TyRange, subst: SubstMap, mut seen: std.Set<u32>) -> bool {
+    let i: u32 = 0u32
+    while i < r.len {
+        if occurs_in_rec(pool, var_id, pool.id_at(r, i), subst, mut seen) { return true }
+        i = i + 1u32
+    }
+    false
+}
+
+fn occurs_in_rec(pool: TypePool, var_id: u32, ty: TypeId, subst: SubstMap, mut seen: std.Set<u32>) -> bool {
+    if seen.contains(ty.raw) { return false }
+    seen.insert(ty.raw)
+    match pool.kind(ty) {
+        TypeKind.TypeVar { id, .. } => {
+            if id == var_id { return true }
+            match subst.get(id) {
+                .Some(bound) => occurs_in_rec(pool, var_id, bound, subst, mut seen),
+                .None => false,
+            }
+        }
+        TypeKind.Array { elem } => occurs_in_rec(pool, var_id, elem, subst, mut seen),
+        TypeKind.ArrayBuilder { elem, .. } => occurs_in_rec(pool, var_id, elem, subst, mut seen),
+        TypeKind.Tuple { elems } => occurs_in_range(pool, var_id, elems, subst, mut seen),
+        TypeKind.Opaque { args, .. } => occurs_in_range(pool, var_id, args, subst, mut seen),
+        TypeKind.Struct { args, .. } => occurs_in_range(pool, var_id, args, subst, mut seen),
+        TypeKind.Adt { args, .. } => occurs_in_range(pool, var_id, args, subst, mut seen),
+        TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                if occurs_in_rec(pool, var_id, pool.field_at(fields, i).ty, subst, mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        TypeKind.Fn { params, ret, .. } => {
+            occurs_in_range(pool, var_id, params, subst, mut seen)
+                || occurs_in_rec(pool, var_id, ret, subst, mut seen)
+        }
+        TypeKind.Secret { inner } => occurs_in_rec(pool, var_id, inner, subst, mut seen),
+        TypeKind.Schema { inner, rd, re } => {
+            occurs_in_rec(pool, var_id, inner, subst, mut seen)
+                || occurs_in_rec(pool, var_id, rd, subst, mut seen)
+                || occurs_in_rec(pool, var_id, re, subst, mut seen)
+        }
+        _ => false,
+    }
+}
+
+/// Substitutes `TypeVar` bindings from `subst` into `ty` (DAG-memoized + cycle-guarded).
 pub fn substitute_ty(mut pool: TypePool, ty: TypeId, subst: SubstMap) -> TypeId {
     if subst.map.len() == 0u64 { return ty }
     let memo: std.Map<u32, u32> = std.Map.new()
-    substitute_rec(mut pool, ty, subst, mut memo)
+    let in_progress: std.Set<u32> = std.Set.new()
+    substitute_rec(mut pool, ty, subst, mut memo, mut in_progress)
 }
 
 fn substitute_range(
@@ -295,13 +351,14 @@ fn substitute_range(
     r: TyRange,
     subst: SubstMap,
     mut memo: std.Map<u32, u32>,
+    mut in_progress: std.Set<u32>,
 ) -> (bool, Vec<TypeId>) {
     let changed: bool = false
     let out: Vec<TypeId> = Vec.with_capacity(r.len.to_u64())
     let i: u32 = 0u32
     while i < r.len {
         let orig = pool.id_at(r, i)
-        let sub = substitute_rec(mut pool, orig, subst, mut memo)
+        let sub = substitute_rec(mut pool, orig, subst, mut memo, mut in_progress)
         if sub.raw != orig.raw { changed = true }
         out.push(sub)
         i = i + 1u32
@@ -314,42 +371,51 @@ fn substitute_rec(
     ty: TypeId,
     subst: SubstMap,
     mut memo: std.Map<u32, u32>,
+    mut in_progress: std.Set<u32>,
 ) -> TypeId {
     match memo.get_view(ty.raw) {
         .Some(v) => return TypeId { raw: v.to_owned() },
         .None => {}
     }
+    if in_progress.contains(ty.raw) {
+        return ty
+    }
+    in_progress.insert(ty.raw)
     let res: TypeId = match pool.kind(ty) {
         TypeKind.TypeVar { id, .. } => {
             match subst.get(id) {
                 .Some(bound) => {
-                    if bound.raw == ty.raw { ty } else { substitute_rec(mut pool, bound, subst, mut memo) }
+                    if bound.raw == ty.raw || in_progress.contains(bound.raw) {
+                        ty
+                    } else {
+                        substitute_rec(mut pool, bound, subst, mut memo, mut in_progress)
+                    }
                 }
                 .None => ty,
             }
         }
         TypeKind.Array { elem } => {
-            let ne = substitute_rec(mut pool, elem, subst, mut memo)
+            let ne = substitute_rec(mut pool, elem, subst, mut memo, mut in_progress)
             if ne.raw == elem.raw { ty } else { pool.mk_array(ne) }
         }
         TypeKind.ArrayBuilder { elem, reg } => {
-            let ne = substitute_rec(mut pool, elem, subst, mut memo)
+            let ne = substitute_rec(mut pool, elem, subst, mut memo, mut in_progress)
             if ne.raw == elem.raw { ty } else { pool.mk_array_builder(ne, reg) }
         }
         TypeKind.Tuple { elems } => {
-            let (changed, next) = substitute_range(mut pool, elems, subst, mut memo)
+            let (changed, next) = substitute_range(mut pool, elems, subst, mut memo, mut in_progress)
             if !changed { ty } else { pool.mk_tuple(next.view_of()) }
         }
         TypeKind.Opaque { def, args } => {
-            let (changed, next) = substitute_range(mut pool, args, subst, mut memo)
+            let (changed, next) = substitute_range(mut pool, args, subst, mut memo, mut in_progress)
             if !changed { ty } else { pool.mk_opaque(def, next.view_of()) }
         }
         TypeKind.Struct { def, args } => {
-            let (changed, next) = substitute_range(mut pool, args, subst, mut memo)
+            let (changed, next) = substitute_range(mut pool, args, subst, mut memo, mut in_progress)
             if !changed { ty } else { pool.mk_struct(def, next.view_of()) }
         }
         TypeKind.Adt { def, args, is_open } => {
-            let (changed, next) = substitute_range(mut pool, args, subst, mut memo)
+            let (changed, next) = substitute_range(mut pool, args, subst, mut memo, mut in_progress)
             if !changed { ty } else { pool.mk_adt(def, next.view_of(), is_open) }
         }
         TypeKind.Record { fields } => {
@@ -358,7 +424,7 @@ fn substitute_rec(
             let i: u32 = 0u32
             while i < fields.len {
                 let f = pool.field_at(fields, i)
-                let nt = substitute_rec(mut pool, f.ty, subst, mut memo)
+                let nt = substitute_rec(mut pool, f.ty, subst, mut memo, mut in_progress)
                 if nt.raw != f.ty.raw { changed = true }
                 out.push(FieldEntry { name: f.name, ty: nt })
                 i = i + 1u32
@@ -366,8 +432,8 @@ fn substitute_rec(
             if !changed { ty } else { pool.mk_record(out.view_of()) }
         }
         TypeKind.Fn { params, ret, fails, uses, regions } => {
-            let (changed_p, next_p) = substitute_range(mut pool, params, subst, mut memo)
-            let nr = substitute_rec(mut pool, ret, subst, mut memo)
+            let (changed_p, next_p) = substitute_range(mut pool, params, subst, mut memo, mut in_progress)
+            let nr = substitute_rec(mut pool, ret, subst, mut memo, mut in_progress)
             if !changed_p && nr.raw == ret.raw {
                 ty
             } else {
@@ -387,13 +453,13 @@ fn substitute_rec(
             }
         }
         TypeKind.Secret { inner } => {
-            let ni = substitute_rec(mut pool, inner, subst, mut memo)
+            let ni = substitute_rec(mut pool, inner, subst, mut memo, mut in_progress)
             if ni.raw == inner.raw { ty } else { pool.mk_secret(ni) }
         }
         TypeKind.Schema { inner, rd, re } => {
-            let ni = substitute_rec(mut pool, inner, subst, mut memo)
-            let nrd = substitute_rec(mut pool, rd, subst, mut memo)
-            let nre = substitute_rec(mut pool, re, subst, mut memo)
+            let ni = substitute_rec(mut pool, inner, subst, mut memo, mut in_progress)
+            let nrd = substitute_rec(mut pool, rd, subst, mut memo, mut in_progress)
+            let nre = substitute_rec(mut pool, re, subst, mut memo, mut in_progress)
             if ni.raw == inner.raw && nrd.raw == rd.raw && nre.raw == re.raw {
                 ty
             } else {
@@ -402,23 +468,41 @@ fn substitute_rec(
         }
         _ => ty,
     }
+    in_progress.remove(ty.raw)
     memo.insert(ty.raw, res.raw)
     res
 }
 
-/// Symmetrically joins narrowed `D` over unnarrowed `D~` across compound types (S5).
+/// Symmetrically joins narrowed `D` over unnarrowed `D~` across compound types (S5, DAG-memoized).
 /// Also merges `Fn.regions` and `nominal_regions` so joins never drop builder provenance!
 pub fn join_generic_domains(mut pool: TypePool, a: TypeId, b: TypeId) -> TypeId {
+    let memo: std.Map<u64, u32> = std.Map.new()
+    join_dom_rec(mut pool, a, b, mut memo)
+}
+
+fn join_dom_rec(
+    mut pool: TypePool,
+    a: TypeId,
+    b: TypeId,
+    mut memo: std.Map<u64, u32>,
+) -> TypeId {
     if a.raw == b.raw { return a }
+    let pk: u64 = pair_key(a, b)
+    match memo.get_view(pk) {
+        .Some(v) => return TypeId { raw: v.to_owned() },
+        .None => {}
+    }
     let ka: TypeKind = pool.kind(a)
     let kb: TypeKind = pool.kind(b)
-    if type_tag(ka) != type_tag(kb) { return a }
-    match ka {
+    if type_tag(ka) != type_tag(kb) {
+        memo.insert(pk, a.raw)
+        return a
+    }
+    let res: TypeId = match ka {
         TypeKind.Domain { def, unnarrowed } => {
             match kb {
                 TypeKind.Domain { def: db, unnarrowed: ub } => {
-                    if def.raw != db.raw { return a }
-                    if unnarrowed && !ub { b } else { a }
+                    if def.raw != db.raw { a } else if unnarrowed && !ub { b } else { a }
                 }
                 _ => a,
             }
@@ -426,19 +510,22 @@ pub fn join_generic_domains(mut pool: TypePool, a: TypeId, b: TypeId) -> TypeId 
         TypeKind.Tuple { elems } => {
             match kb {
                 TypeKind.Tuple { elems: eb } => {
-                    if elems.len != eb.len { return a }
-                    let changed: bool = false
-                    let out: Vec<TypeId> = Vec.with_capacity(elems.len.to_u64())
-                    let i: u32 = 0u32
-                    while i < elems.len {
-                        let ea = pool.id_at(elems, i)
-                        let eb_i = pool.id_at(eb, i)
-                        let j = join_generic_domains(mut pool, ea, eb_i)
-                        if j.raw != ea.raw { changed = true }
-                        out.push(j)
-                        i = i + 1u32
+                    if elems.len != eb.len {
+                        a
+                    } else {
+                        let changed: bool = false
+                        let out: Vec<TypeId> = Vec.with_capacity(elems.len.to_u64())
+                        let i: u32 = 0u32
+                        while i < elems.len {
+                            let ea = pool.id_at(elems, i)
+                            let eb_i = pool.id_at(eb, i)
+                            let j = join_dom_rec(mut pool, ea, eb_i, mut memo)
+                            if j.raw != ea.raw { changed = true }
+                            out.push(j)
+                            i = i + 1u32
+                        }
+                        if !changed { a } else { pool.mk_tuple(out.view_of()) }
                     }
-                    if !changed { a } else { pool.mk_tuple(out.view_of()) }
                 }
                 _ => a,
             }
@@ -446,7 +533,7 @@ pub fn join_generic_domains(mut pool: TypePool, a: TypeId, b: TypeId) -> TypeId 
         TypeKind.Array { elem } => {
             match kb {
                 TypeKind.Array { elem: eb } => {
-                    let j = join_generic_domains(mut pool, elem, eb)
+                    let j = join_dom_rec(mut pool, elem, eb, mut memo)
                     if j.raw == elem.raw { a } else { pool.mk_array(j) }
                 }
                 _ => a,
@@ -455,20 +542,27 @@ pub fn join_generic_domains(mut pool: TypePool, a: TypeId, b: TypeId) -> TypeId 
         TypeKind.Record { fields } => {
             match kb {
                 TypeKind.Record { fields: fb } => {
-                    if fields.len != fb.len { return a }
-                    let changed: bool = false
-                    let out: Vec<FieldEntry> = Vec.with_capacity(fields.len.to_u64())
-                    let i: u32 = 0u32
-                    while i < fields.len {
-                        let fa = pool.field_at(fields, i)
-                        let fb_i = pool.field_at(fb, i)
-                        if fa.name.raw != fb_i.name.raw { return a }
-                        let j = join_generic_domains(mut pool, fa.ty, fb_i.ty)
-                        if j.raw != fa.ty.raw { changed = true }
-                        out.push(FieldEntry { name: fa.name, ty: j })
-                        i = i + 1u32
+                    if fields.len != fb.len {
+                        a
+                    } else {
+                        let changed: bool = false
+                        let out: Vec<FieldEntry> = Vec.with_capacity(fields.len.to_u64())
+                        let i: u32 = 0u32
+                        let ok: bool = true
+                        while i < fields.len {
+                            let fa = pool.field_at(fields, i)
+                            let fb_i = pool.field_at(fb, i)
+                            if fa.name.raw != fb_i.name.raw {
+                                ok = false
+                                break
+                            }
+                            let j = join_dom_rec(mut pool, fa.ty, fb_i.ty, mut memo)
+                            if j.raw != fa.ty.raw { changed = true }
+                            out.push(FieldEntry { name: fa.name, ty: j })
+                            i = i + 1u32
+                        }
+                        if !ok || !changed { a } else { pool.mk_record(out.view_of()) }
                     }
-                    if !changed { a } else { pool.mk_record(out.view_of()) }
                 }
                 _ => a,
             }
@@ -476,14 +570,17 @@ pub fn join_generic_domains(mut pool: TypePool, a: TypeId, b: TypeId) -> TypeId 
         TypeKind.Opaque { def, args } => {
             match kb {
                 TypeKind.Opaque { def: db, args: ab } => {
-                    if def.raw != db.raw || args.len != ab.len { return a }
-                    let (changed, out) = join_ranges(mut pool, args, ab)
-                    let ra = pool.get_nominal_regions(a)
-                    let rb = pool.get_nominal_regions(b)
-                    let rm = pool.union_regions(ra, rb)
-                    let res = if !changed { a } else { pool.mk_opaque(def, out.view_of()) }
-                    if rm.raw != 0u32 { pool.set_nominal_regions(res, rm) }
-                    res
+                    if def.raw != db.raw || args.len != ab.len {
+                        a
+                    } else {
+                        let (changed, out) = join_ranges(mut pool, args, ab, mut memo)
+                        let ra = pool.get_nominal_regions(a)
+                        let rb = pool.get_nominal_regions(b)
+                        let rm = pool.union_regions(ra, rb)
+                        let r_out = if !changed { a } else { pool.mk_opaque(def, out.view_of()) }
+                        if rm.raw != 0u32 { pool.set_nominal_regions(r_out, rm) }
+                        r_out
+                    }
                 }
                 _ => a,
             }
@@ -491,14 +588,17 @@ pub fn join_generic_domains(mut pool: TypePool, a: TypeId, b: TypeId) -> TypeId 
         TypeKind.Struct { def, args } => {
             match kb {
                 TypeKind.Struct { def: db, args: ab } => {
-                    if def.raw != db.raw || args.len != ab.len { return a }
-                    let (changed, out) = join_ranges(mut pool, args, ab)
-                    let ra = pool.get_nominal_regions(a)
-                    let rb = pool.get_nominal_regions(b)
-                    let rm = pool.union_regions(ra, rb)
-                    let res = if !changed { a } else { pool.mk_struct(def, out.view_of()) }
-                    if rm.raw != 0u32 { pool.set_nominal_regions(res, rm) }
-                    res
+                    if def.raw != db.raw || args.len != ab.len {
+                        a
+                    } else {
+                        let (changed, out) = join_ranges(mut pool, args, ab, mut memo)
+                        let ra = pool.get_nominal_regions(a)
+                        let rb = pool.get_nominal_regions(b)
+                        let rm = pool.union_regions(ra, rb)
+                        let r_out = if !changed { a } else { pool.mk_struct(def, out.view_of()) }
+                        if rm.raw != 0u32 { pool.set_nominal_regions(r_out, rm) }
+                        r_out
+                    }
                 }
                 _ => a,
             }
@@ -506,14 +606,17 @@ pub fn join_generic_domains(mut pool: TypePool, a: TypeId, b: TypeId) -> TypeId 
         TypeKind.Adt { def, args, is_open } => {
             match kb {
                 TypeKind.Adt { def: db, args: ab, is_open: ob } => {
-                    if def.raw != db.raw || is_open != ob || args.len != ab.len { return a }
-                    let (changed, out) = join_ranges(mut pool, args, ab)
-                    let ra = pool.get_nominal_regions(a)
-                    let rb = pool.get_nominal_regions(b)
-                    let rm = pool.union_regions(ra, rb)
-                    let res = if !changed { a } else { pool.mk_adt(def, out.view_of(), is_open) }
-                    if rm.raw != 0u32 { pool.set_nominal_regions(res, rm) }
-                    res
+                    if def.raw != db.raw || is_open != ob || args.len != ab.len {
+                        a
+                    } else {
+                        let (changed, out) = join_ranges(mut pool, args, ab, mut memo)
+                        let ra = pool.get_nominal_regions(a)
+                        let rb = pool.get_nominal_regions(b)
+                        let rm = pool.union_regions(ra, rb)
+                        let r_out = if !changed { a } else { pool.mk_adt(def, out.view_of(), is_open) }
+                        if rm.raw != 0u32 { pool.set_nominal_regions(r_out, rm) }
+                        r_out
+                    }
                 }
                 _ => a,
             }
@@ -542,16 +645,23 @@ pub fn join_generic_domains(mut pool: TypePool, a: TypeId, b: TypeId) -> TypeId 
         }
         _ => a,
     }
+    memo.insert(pk, res.raw)
+    res
 }
 
-fn join_ranges(mut pool: TypePool, a: TyRange, b: TyRange) -> (bool, Vec<TypeId>) {
+fn join_ranges(
+    mut pool: TypePool,
+    a: TyRange,
+    b: TyRange,
+    mut memo: std.Map<u64, u32>,
+) -> (bool, Vec<TypeId>) {
     let changed: bool = false
     let out: Vec<TypeId> = Vec.with_capacity(a.len.to_u64())
     let i: u32 = 0u32
     while i < a.len {
         let ea = pool.id_at(a, i)
         let eb = pool.id_at(b, i)
-        let j = join_generic_domains(mut pool, ea, eb)
+        let j = join_dom_rec(mut pool, ea, eb, mut memo)
         if j.raw != ea.raw { changed = true }
         out.push(j)
         i = i + 1u32
@@ -581,12 +691,39 @@ fn unify_rec(
 ) -> bool {
     let kp: TypeKind = pool.kind(pattern)
     let ka: TypeKind = pool.kind(actual)
+    // Fail-closed: TY_ERROR never silently unifies with other types.
+    match kp {
+        TypeKind.ErrorTy => return pattern.raw == actual.raw,
+        _ => {}
+    }
+    match ka {
+        TypeKind.ErrorTy => return false,
+        _ => {}
+    }
     match kp {
         TypeKind.TypeVar { id, .. } => {
             match subst.get(id) {
                 .None => {
-                    subst.set(id, actual)
-                    return true
+                    if pattern.raw == actual.raw {
+                        return true
+                    }
+                    // Bare mutual var equality `g(x: y, y: x)`: avoid writing a cyclic binding!
+                    match ka {
+                        TypeKind.TypeVar { id: aid, .. } => {
+                            if occurs_in(pool, id, actual, subst) {
+                                return true
+                            }
+                            subst.set(id, actual)
+                            return true
+                        }
+                        _ => {
+                            if occurs_in(pool, id, actual, subst) {
+                                return false
+                            }
+                            subst.set(id, actual)
+                            return true
+                        }
+                    }
                 }
                 .Some(existing) => {
                     if existing.raw == actual.raw { return true }
@@ -597,11 +734,13 @@ fn unify_rec(
                     let ke: TypeKind = pool.kind(existing)
                     match ke {
                         TypeKind.Never => {
+                            if occurs_in(pool, id, actual, subst) { return false }
                             subst.set(id, actual)
                             return true
                         }
                         TypeKind.TypeVar { is_infer: true, id: eid } => {
                             // Unresolved inference var binds cleanly to concrete `actual`.
+                            if occurs_in(pool, eid, actual, subst) { return false }
                             subst.set(eid, actual)
                             subst.set(id, actual)
                             return true
@@ -622,6 +761,12 @@ fn unify_rec(
                     }
                     match ka {
                         TypeKind.TypeVar { is_infer: true, id: aid } => {
+                            if occurs_in(pool, aid, existing, subst) {
+                                return match ke {
+                                    TypeKind.TypeVar { .. } => true,
+                                    _ => false,
+                                }
+                            }
                             subst.set(aid, existing)
                             return true
                         }
@@ -642,7 +787,9 @@ fn unify_rec(
                     {
                         let sub_existing = substitute_ty(mut pool, existing, subst)
                         let joined = join_generic_domains(mut pool, sub_existing, actual)
-                        subst.set(id, joined)
+                        if !occurs_in(pool, id, joined, subst) {
+                            subst.set(id, joined)
+                        }
                         return true
                     }
                     // S5: Symmetric domain narrowing join across compounds
@@ -650,7 +797,9 @@ fn unify_rec(
                         let ja = join_generic_domains(mut pool, existing, actual)
                         let jb = join_generic_domains(mut pool, actual, existing)
                         if type_eq_strict(pool, ja, jb) {
-                            subst.set(id, ja)
+                            if !occurs_in(pool, id, ja, subst) {
+                                subst.set(id, ja)
+                            }
                             return true
                         }
                     }
@@ -665,6 +814,7 @@ fn unify_rec(
     match ka {
         TypeKind.Never => return true,
         TypeKind.TypeVar { id: aid, is_infer: true } => {
+            if occurs_in(pool, aid, pattern, subst) { return false }
             subst.set(aid, pattern)
             return true
         }
@@ -853,7 +1003,12 @@ pub fn check_assignable_kind(
         return AssignResult.Exact
     }
     match pool.kind(actual) {
+        TypeKind.ErrorTy => return AssignResult.Mismatch,
         TypeKind.Never => return AssignResult.Exact,
+        _ => {}
+    }
+    match pool.kind(expected) {
+        TypeKind.ErrorTy => return AssignResult.Mismatch,
         _ => {}
     }
     match pool.kind(actual) {

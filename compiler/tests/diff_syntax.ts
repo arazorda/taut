@@ -741,6 +741,52 @@ pub let query_open: Text =
     checkLex: false,
   });
 
+  // --- Gate #1 B10/B12 regression probes ---
+  addOracle(
+    "v33/fmt-positional-underscore-space",
+    "v33-pos",
+    wrapModule(`@commutative
+pub fn add(_ a: Int, _ b: Int) -> Int = {
+  a + b
+}`),
+    { collectLints: true, checkFmt: true, checkLex: false },
+  );
+  cases[cases.length - 1]!.fmtMustContain = ["_ a: Int,", "_ b: Int,"];
+
+  addOracle(
+    "v33/fmt-nested-double-neg",
+    "v33-pos",
+    wrapModule(`pub fn dneg(x: Int) -> Int = {
+  - -x
+}`),
+    { collectLints: true, checkFmt: true, checkLex: false },
+  );
+  cases[cases.length - 1]!.fmtMustContain = ["- -x"];
+
+  cases.push({
+    id: "v33/neg-tuple-index-overflow",
+    group: "v33-neg",
+    src: wrapModule(`pub fn f(x: (Int, Int)) -> Int = {
+  x.99999999999999999999999
+}`),
+    collectLints: false,
+    expected: { ok: false, code: "InvalidNumberLiteral", line: 6, col: 5 },
+    checkFmt: false,
+    oracleFmtCheck: false,
+    checkLex: false,
+  });
+
+  cases.push({
+    id: "v33/neg-deep-nested-parens-600",
+    group: "v33-neg",
+    src: wrapModule(`pub fn f() -> Int = {\n  ${"(".repeat(600)}1${")".repeat(600)}\n}`),
+    collectLints: false,
+    expected: { ok: false, code: "UnexpectedToken", line: 6, col: 3 },
+    checkFmt: false,
+    oracleFmtCheck: false,
+    checkLex: false,
+  });
+
   return cases;
 }
 

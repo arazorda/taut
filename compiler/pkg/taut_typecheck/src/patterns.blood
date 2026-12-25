@@ -224,19 +224,107 @@ pub fn ty_contains_closed_sum(pool: TypePool, tbl: ClosedSumTable, ty: TypeId) -
     ty_has_closed_direct(pool, tbl, ty, seen)
 }
 
-fn find_param_idx(pool: TypePool, pids: [u32], ty: TypeId) -> Option<u32> {
+fn collect_ty_param_mask_rec(
+    pool: TypePool,
+    tbl: ClosedSumTable,
+    pids: [u32],
+    ty: TypeId,
+    mut seen: std.Set<u32>,
+    mut out_direct: bool,
+    mut out_mask: u64,
+) {
+    if seen.contains(ty.raw) {
+        return
+    }
+    seen.insert(ty.raw)
     match pool.kind(ty) {
         TypeKind.TypeVar { id, .. } => {
             let i: u64 = 0u64
             while i < pids.len() {
                 if pids[i] == id {
-                    return .Some(i.to_u32())
+                    if i < 64u64 {
+                        out_mask = out_mask | (1u64 << i)
+                    }
+                    return
                 }
                 i = i + 1u64
             }
-            .None
         }
-        _ => .None,
+        TypeKind.Error { .. } => out_direct = true,
+        TypeKind.ErrorSet { .. } => out_direct = true,
+        TypeKind.RoundingMode => out_direct = true,
+        TypeKind.Adt { def, args, is_open } => {
+            if !is_open {
+                out_direct = true
+            }
+            let info = tbl.get(def)
+            if info.has_closed_direct {
+                out_direct = true
+            }
+            let i: u32 = 0u32
+            while i < args.len && i < 64u32 {
+                if ((info.closed_param_mask >> i.to_u64()) & 1u64) != 0u64 {
+                    collect_ty_param_mask_rec(pool, tbl, pids, pool.id_at(args, i), mut seen, mut out_direct, mut out_mask)
+                }
+                i = i + 1u32
+            }
+        }
+        TypeKind.Struct { def, args } => {
+            let info = tbl.get(def)
+            if info.has_closed_direct {
+                out_direct = true
+            }
+            let i: u32 = 0u32
+            while i < args.len && i < 64u32 {
+                if ((info.closed_param_mask >> i.to_u64()) & 1u64) != 0u64 {
+                    collect_ty_param_mask_rec(pool, tbl, pids, pool.id_at(args, i), mut seen, mut out_direct, mut out_mask)
+                }
+                i = i + 1u32
+            }
+        }
+        TypeKind.Opaque { def, args } => {
+            let info = tbl.get(def)
+            if info.has_closed_direct {
+                out_direct = true
+            }
+            let i: u32 = 0u32
+            while i < args.len && i < 64u32 {
+                if ((info.closed_param_mask >> i.to_u64()) & 1u64) != 0u64 {
+                    collect_ty_param_mask_rec(pool, tbl, pids, pool.id_at(args, i), mut seen, mut out_direct, mut out_mask)
+                }
+                i = i + 1u32
+            }
+        }
+        TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                collect_ty_param_mask_rec(pool, tbl, pids, pool.id_at(elems, i), mut seen, mut out_direct, mut out_mask)
+                i = i + 1u32
+            }
+        }
+        TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                collect_ty_param_mask_rec(pool, tbl, pids, pool.field_at(fields, i).ty, mut seen, mut out_direct, mut out_mask)
+                i = i + 1u32
+            }
+        }
+        _ => {}
+    }
+}
+
+fn update_closed_from_ty(
+    pool: TypePool,
+    tbl: ClosedSumTable,
+    pids_opt: Option<view Vec<u32>>,
+    ty: TypeId,
+    mut next_direct: bool,
+    mut next_mask: u64,
+) {
+    let seen: std.Set<u32> = std.Set.new()
+    match pids_opt {
+        .Some(pids) => collect_ty_param_mask_rec(pool, tbl, pids.view_of(), ty, mut seen, mut next_direct, mut next_mask),
+        .None => collect_ty_param_mask_rec(pool, tbl, [], ty, mut seen, mut next_direct, mut next_mask),
     }
 }
 
@@ -258,28 +346,7 @@ pub fn compute_closed_sum_fixpoint(pool: TypePool, payloads: NominalPayloadTable
             let pids_opt = payloads.struct_param_ids.get_view(dk)
             let i: u64 = 0u64
             while i < fs.len() {
-                let fty = fs[i]
-                match pids_opt {
-                    .Some(pids) => {
-                        match find_param_idx(pool, pids.view_of(), fty) {
-                            .Some(pidx) => {
-                                if pidx < 64u32 {
-                                    next_mask = next_mask | (1u64 << pidx.to_u64())
-                                }
-                            }
-                            .None => {
-                                if ty_contains_closed_sum(pool, tbl, fty) {
-                                    next_direct = true
-                                }
-                            }
-                        }
-                    }
-                    .None => {
-                        if ty_contains_closed_sum(pool, tbl, fty) {
-                            next_direct = true
-                        }
-                    }
-                }
+                update_closed_from_ty(pool, tbl, pids_opt, fs[i], mut next_direct, mut next_mask)
                 i = i + 1u64
             }
             if next_direct != cur.has_closed_direct || next_mask != cur.closed_param_mask {
@@ -297,28 +364,7 @@ pub fn compute_closed_sum_fixpoint(pool: TypePool, payloads: NominalPayloadTable
             let pids_opt = payloads.adt_param_ids.get_view(dk)
             let i: u64 = 0u64
             while i < ps.len() {
-                let pty = ps[i]
-                match pids_opt {
-                    .Some(pids) => {
-                        match find_param_idx(pool, pids.view_of(), pty) {
-                            .Some(pidx) => {
-                                if pidx < 64u32 {
-                                    next_mask = next_mask | (1u64 << pidx.to_u64())
-                                }
-                            }
-                            .None => {
-                                if ty_contains_closed_sum(pool, tbl, pty) {
-                                    next_direct = true
-                                }
-                            }
-                        }
-                    }
-                    .None => {
-                        if ty_contains_closed_sum(pool, tbl, pty) {
-                            next_direct = true
-                        }
-                    }
-                }
+                update_closed_from_ty(pool, tbl, pids_opt, ps[i], mut next_direct, mut next_mask)
                 i = i + 1u64
             }
             if next_direct != cur.has_closed_direct || next_mask != cur.closed_param_mask {
@@ -335,27 +381,7 @@ pub fn compute_closed_sum_fixpoint(pool: TypePool, payloads: NominalPayloadTable
             let next_mask: u64 = cur.closed_param_mask
             let bty = base_ty.to_owned()
             let pids_opt = payloads.opaque_param_ids.get_view(dk)
-            match pids_opt {
-                .Some(pids) => {
-                    match find_param_idx(pool, pids.view_of(), bty) {
-                        .Some(pidx) => {
-                            if pidx < 64u32 {
-                                next_mask = next_mask | (1u64 << pidx.to_u64())
-                            }
-                        }
-                        .None => {
-                            if ty_contains_closed_sum(pool, tbl, bty) {
-                                next_direct = true
-                            }
-                        }
-                    }
-                }
-                .None => {
-                    if ty_contains_closed_sum(pool, tbl, bty) {
-                        next_direct = true
-                    }
-                }
-            }
+            update_closed_from_ty(pool, tbl, pids_opt, bty, mut next_direct, mut next_mask)
             if next_direct != cur.has_closed_direct || next_mask != cur.closed_param_mask {
                 tbl.infos.insert(def_id.raw, ClosedSumInfo { has_closed_direct: next_direct, closed_param_mask: next_mask })
                 changed = true
@@ -390,6 +416,7 @@ pub enum SimplePatKind {
     Var { name: str },
     Bool { val: bool },
     Int { raw: str },
+    Dec { raw: str },
     Str { val: str },
     Ctor { name: str, args: Vec<SimplePat>, field_names: Vec<str>, field_pats: Vec<SimplePat>, has_rest: bool },
     Tuple { elems: Vec<SimplePat> },
@@ -430,6 +457,108 @@ fn has_name(names: [str], target: view str) -> bool {
     false
 }
 
+fn pat_strip_underscores(s: view str) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch: u8 = s.byte(i)
+        if ch != 95u8 {
+            b.push_byte(ch)
+        }
+        i = i + 1u64
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Normalizes an integer pattern literal (`10` == `1_0`, WrapInt32 `-1` == `4294967295`)
+/// and validates it fits within `scrut_ty` (`Int`, `Int32`, `WrapInt32`, `BigInt`, `Domain`).
+/// Returns `Some(canonical_key)` on valid literal, `.None` if malformed or out of range.
+pub fn normalize_int_pat_key(pool: TypePool, scrut_ty: TypeId, raw: view str) -> Option<str> {
+    let clean = pat_strip_underscores(raw)
+    if clean.is_empty() {
+        return .None
+    }
+    let big = try { taut_base.BigInt.from_str(clean)? } catch { Malformed { .. } => return .None }
+    let kind = pool.kind(scrut_ty)
+    match kind {
+        TypeKind.Int => {
+            if !big.fits_int53() { return .None }
+            let k = try { big.to_str()? } catch { Malformed { .. } => return .None }
+            .Some(k)
+        }
+        TypeKind.Int32 => {
+            let v = try { big.to_i64_checked()? } catch { std.Overflow { .. } => return .None }
+            if v < taut_base.INT32_MIN || v > taut_base.INT32_MAX { return .None }
+            let k = try { big.to_str()? } catch { Malformed { .. } => return .None }
+            .Some(k)
+        }
+        TypeKind.WrapInt32 => {
+            let v = try { big.to_i64_checked()? } catch { std.Overflow { .. } => return .None }
+            if v < taut_base.INT32_MIN || v > 4294967295i64 { return .None }
+            let u: u64 = (v & 4294967295i64).to_u64()
+            let b = std.bytes.Bytes.new()
+            b.push_str("w:")
+            b.push_u64(u)
+            let k = try { b.to_str()? } catch { std.Malformed { .. } => return .None }
+            .Some(k)
+        }
+        TypeKind.BigInt => {
+            let k = try { big.to_str()? } catch { Malformed { .. } => return .None }
+            .Some(k)
+        }
+        TypeKind.Domain { def, .. } => {
+            match pool.get_domain_meta(def) {
+                .Some(meta) => {
+                    let v = try { big.to_i64_checked()? } catch { std.Overflow { .. } => return .None }
+                    if v < meta.min_val || v > meta.max_val { return .None }
+                }
+                .None => {}
+            }
+            let k = try { big.to_str()? } catch { Malformed { .. } => return .None }
+            .Some(k)
+        }
+        _ => {
+            let k = try { big.to_str()? } catch { Malformed { .. } => return .None }
+            .Some(k)
+        }
+    }
+}
+
+fn normalize_dec_pat_key(raw: view str) -> str {
+    let clean = pat_strip_underscores(raw)
+    // Strip trailing `d` / `D` if present
+    let end: u64 = clean.len()
+    if end > 0u64 {
+        let last = clean.byte(end - 1u64)
+        if last == 100u8 || last == 68u8 {
+            end = end - 1u64
+        }
+    }
+    let body = clean[0u64..end]
+    "d:${body}"
+}
+
+fn push_pat_binding(
+    mut tp: DecisionTreePool,
+    name: view str,
+    ty: TypeId,
+    cur_path: [AccessStep],
+    mut bind_count: u32,
+) {
+    let start: u32 = tp.path_steps.len().to_u32()
+    let i: u64 = 0u64
+    while i < cur_path.len() {
+        tp.path_steps.push(cur_path[i])
+        i = i + 1u64
+    }
+    tp.bindings.push(PatBinding {
+        name: name.to_owned(),
+        ty,
+        path: TyRange { start, len: cur_path.len().to_u32() },
+    })
+    bind_count = bind_count + 1u32
+}
+
 fn validate_and_collect_pat(
     pool: TypePool,
     closed_tbl: ClosedSumTable,
@@ -438,8 +567,12 @@ fn validate_and_collect_pat(
     pat: SimplePat,
     scrut_ty: TypeId,
     skip_lit_ty_check: bool,
+    inside_adt_payload: bool,
     variants: [MatchVariantSpec],
     mut bindings: ArmBindingInfo,
+    mut cur_path: Vec<AccessStep>,
+    emit_tree_bindings: bool,
+    mut bind_count: u32,
     mut diags: Vec<PatDiagnostic>,
 ) {
     match pat.kind {
@@ -454,7 +587,7 @@ fn validate_and_collect_pat(
             }
         }
         SimplePatKind.Var { name } => {
-            if name != "_" && ty_contains_closed_sum(pool, closed_tbl, scrut_ty) {
+            if (name == "_" || !inside_adt_payload) && ty_contains_closed_sum(pool, closed_tbl, scrut_ty) {
                 diags.push(PatDiagnostic.new(
                     "WildcardOnAdtForbidden",
                     pat.line,
@@ -473,6 +606,9 @@ fn validate_and_collect_pat(
                 } else {
                     bindings.names.push(name.clone())
                     bindings.tys.push(scrut_ty)
+                    if emit_tree_bindings {
+                        push_pat_binding(mut tp, name, scrut_ty, cur_path.view_of(), mut bind_count)
+                    }
                 }
             }
         }
@@ -484,15 +620,33 @@ fn validate_and_collect_pat(
                 }
             }
         }
-        SimplePatKind.Int { .. } => {
+        SimplePatKind.Int { raw } => {
             if !skip_lit_ty_check {
-                match pool.kind(scrut_ty) {
-                    TypeKind.Int => {}
-                    TypeKind.Int32 => {}
-                    TypeKind.WrapInt32 => {}
-                    TypeKind.BigInt => {}
-                    TypeKind.Domain { .. } => {}
-                    _ => diags.push(PatDiagnostic.new("PatternTypeMismatch", pat.line, pat.col, "Integer pattern does not match scrutinee type")),
+                let is_int_scrut: bool = match pool.kind(scrut_ty) {
+                    TypeKind.Int => true,
+                    TypeKind.Int32 => true,
+                    TypeKind.WrapInt32 => true,
+                    TypeKind.BigInt => true,
+                    TypeKind.Domain { .. } => true,
+                    _ => false,
+                }
+                if !is_int_scrut {
+                    diags.push(PatDiagnostic.new("PatternTypeMismatch", pat.line, pat.col, "Integer pattern does not match scrutinee type"))
+                } else if normalize_int_pat_key(pool, scrut_ty, raw) is .None {
+                    diags.push(PatDiagnostic.new("PatternTypeMismatch", pat.line, pat.col, "Integer pattern literal '${raw}' is out of range for scrutinee type"))
+                }
+            }
+        }
+        SimplePatKind.Dec { .. } => {
+            if !skip_lit_ty_check {
+                let is_dec_scrut: bool = match pool.kind(scrut_ty) {
+                    TypeKind.Decimal53 { .. } => true,
+                    TypeKind.DecimalBig { .. } => true,
+                    TypeKind.Domain { .. } => true,
+                    _ => false,
+                }
+                if !is_dec_scrut {
+                    diags.push(PatDiagnostic.new("PatternTypeMismatch", pat.line, pat.col, "Decimal pattern does not match scrutinee type"))
                 }
             }
         }
@@ -525,7 +679,17 @@ fn validate_and_collect_pat(
                             owner_def: v.owner_def,
                         })
                     }
-                    if v.is_tuple {
+                    if !v.is_tuple && !v.is_record {
+                        // Nullary variant: reject payload args, record fields, or `{ .. }`!
+                        if args.len() > 0u64 || field_names.len() > 0u64 || has_rest {
+                            diags.push(PatDiagnostic.new(
+                                "PatternPayloadMismatch",
+                                pat.line,
+                                pat.col,
+                                "Nullary constructor '${name}' does not take a payload",
+                            ))
+                        }
+                    } else if v.is_tuple {
                         if args.len() != v.tuple_types.len() {
                             diags.push(PatDiagnostic.new(
                                 "PatternPayloadMismatch",
@@ -536,6 +700,7 @@ fn validate_and_collect_pat(
                         } else {
                             let i: u64 = 0u64
                             while i < args.len() {
+                                cur_path.push(AccessStep.CtorPayload { idx: i.to_u32() })
                                 validate_and_collect_pat(
                                     pool,
                                     closed_tbl,
@@ -544,10 +709,15 @@ fn validate_and_collect_pat(
                                     args[i],
                                     v.tuple_types[i],
                                     false,
-                                    [],
+                                    true,
+                                    variants,
                                     mut bindings,
+                                    mut cur_path,
+                                    emit_tree_bindings,
+                                    mut bind_count,
                                     mut diags,
                                 )
+                                let _ = try { cur_path.pop()? } catch { NotFound { .. } => AccessStep.CtorPayload { idx: 0u32 } }
                                 i = i + 1u64
                             }
                         }
@@ -573,6 +743,7 @@ fn validate_and_collect_pat(
                             match found_idx {
                                 .None => diags.push(PatDiagnostic.new("UnknownPatternField", pat.line, pat.col, "Unknown field '${fname}' on '${name}'")),
                                 .Some(fidx) => {
+                                    cur_path.push(AccessStep.CtorField { idx: fidx.to_u32() })
                                     validate_and_collect_pat(
                                         pool,
                                         closed_tbl,
@@ -581,10 +752,15 @@ fn validate_and_collect_pat(
                                         field_pats[fi],
                                         v.field_types[fidx],
                                         false,
-                                        [],
+                                        true,
+                                        variants,
                                         mut bindings,
+                                        mut cur_path,
+                                        emit_tree_bindings,
+                                        mut bind_count,
                                         mut diags,
                                     )
+                                    let _ = try { cur_path.pop()? } catch { NotFound { .. } => AccessStep.CtorField { idx: 0u32 } }
                                 }
                             }
                             fi = fi + 1u64
@@ -610,6 +786,7 @@ fn validate_and_collect_pat(
                     } else {
                         let i: u64 = 0u64
                         while i < elems.len() {
+                            cur_path.push(AccessStep.TupleIdx { idx: i.to_u32() })
                             validate_and_collect_pat(
                                 pool,
                                 closed_tbl,
@@ -618,10 +795,15 @@ fn validate_and_collect_pat(
                                 elems[i],
                                 pool.id_at(te, i.to_u32()),
                                 false,
-                                [],
+                                inside_adt_payload,
+                                variants,
                                 mut bindings,
+                                mut cur_path,
+                                emit_tree_bindings,
+                                mut bind_count,
                                 mut diags,
                             )
+                            let _ = try { cur_path.pop()? } catch { NotFound { .. } => AccessStep.TupleIdx { idx: 0u32 } }
                             i = i + 1u64
                         }
                     }
@@ -638,8 +820,16 @@ fn validate_and_collect_pat(
                     owner_def: DefId { raw: NO_DEF },
                 })
             }
+            let seen_rf: Vec<str> = Vec.new()
             let fi: u64 = 0u64
             while fi < field_names.len() {
+                let fname: view str = field_names[fi]
+                if has_name(seen_rf.view_of(), fname) {
+                    diags.push(PatDiagnostic.new("DuplicatePatternField", pat.line, pat.col, "Duplicate field '${fname}'"))
+                } else {
+                    seen_rf.push(fname.to_owned())
+                }
+                cur_path.push(AccessStep.StructField { idx: fi.to_u32() })
                 validate_and_collect_pat(
                     pool,
                     closed_tbl,
@@ -648,10 +838,15 @@ fn validate_and_collect_pat(
                     field_pats[fi],
                     TY_INT,
                     true,
-                    [],
+                    inside_adt_payload,
+                    variants,
                     mut bindings,
+                    mut cur_path,
+                    emit_tree_bindings,
+                    mut bind_count,
                     mut diags,
                 )
+                let _ = try { cur_path.pop()? } catch { NotFound { .. } => AccessStep.StructField { idx: 0u32 } }
                 fi = fi + 1u64
             }
         }
@@ -660,11 +855,11 @@ fn validate_and_collect_pat(
                 return
             }
             let first_b = ArmBindingInfo { names: Vec.new(), tys: Vec.new() }
-            validate_and_collect_pat(pool, closed_tbl, mut tp, arm_idx, alts[0], scrut_ty, skip_lit_ty_check, variants, mut first_b, mut diags)
+            validate_and_collect_pat(pool, closed_tbl, mut tp, arm_idx, alts[0], scrut_ty, skip_lit_ty_check, inside_adt_payload, variants, mut first_b, mut cur_path, emit_tree_bindings, mut bind_count, mut diags)
             let a_idx: u64 = 1u64
             while a_idx < alts.len() {
                 let alt_b = ArmBindingInfo { names: Vec.new(), tys: Vec.new() }
-                validate_and_collect_pat(pool, closed_tbl, mut tp, arm_idx, alts[a_idx], scrut_ty, skip_lit_ty_check, variants, mut alt_b, mut diags)
+                validate_and_collect_pat(pool, closed_tbl, mut tp, arm_idx, alts[a_idx], scrut_ty, skip_lit_ty_check, inside_adt_payload, variants, mut alt_b, mut cur_path, false, mut bind_count, mut diags)
                 // Check identical binding names & types across or-pattern alternatives!
                 if alt_b.names.len() != first_b.names.len() {
                     diags.push(PatDiagnostic.new(
@@ -859,13 +1054,14 @@ fn simple_to_single_cov(pat: SimplePat, variants: [MatchVariantSpec]) -> CovPat 
         SimplePatKind.Wildcard => CovPat.Any,
         SimplePatKind.Var { .. } => CovPat.Any,
         SimplePatKind.Bool { val } => CovPat.Bool { val },
-        SimplePatKind.Int { raw } => CovPat.Lit { key: "i:${raw}" },
+        SimplePatKind.Int { raw } => CovPat.Lit { key: "i:${pat_strip_underscores(raw)}" },
+        SimplePatKind.Dec { raw } => CovPat.Lit { key: normalize_dec_pat_key(raw) },
         SimplePatKind.Str { val } => CovPat.Lit { key: "s:${val}" },
         SimplePatKind.Tuple { elems } => {
             let out: Vec<CovPat> = Vec.with_capacity(elems.len())
             let i: u64 = 0u64
             while i < elems.len() {
-                out.push(simple_to_single_cov(elems[i], []))
+                out.push(simple_to_single_cov(elems[i], variants))
                 i = i + 1u64
             }
             CovPat.Tuple { elems: out }
@@ -879,7 +1075,7 @@ fn simple_to_single_cov(pat: SimplePat, variants: [MatchVariantSpec]) -> CovPat 
                         let i: u64 = 0u64
                         while i < v.tuple_types.len() {
                             if i < args.len() {
-                                out.push(simple_to_single_cov(args[i], []))
+                                out.push(simple_to_single_cov(args[i], variants))
                             } else {
                                 out.push(CovPat.Any)
                             }
@@ -895,7 +1091,7 @@ fn simple_to_single_cov(pat: SimplePat, variants: [MatchVariantSpec]) -> CovPat 
                             let pi: u64 = 0u64
                             while pi < field_names.len() {
                                 if field_names[pi] == fname && pi < field_pats.len() {
-                                    cp = simple_to_single_cov(field_pats[pi], [])
+                                    cp = simple_to_single_cov(field_pats[pi], variants)
                                     break
                                 }
                                 pi = pi + 1u64
@@ -912,7 +1108,7 @@ fn simple_to_single_cov(pat: SimplePat, variants: [MatchVariantSpec]) -> CovPat 
                     let out: Vec<CovPat> = Vec.with_capacity(args.len())
                     let i: u64 = 0u64
                     while i < args.len() {
-                        out.push(simple_to_single_cov(args[i], []))
+                        out.push(simple_to_single_cov(args[i], variants))
                         i = i + 1u64
                     }
                     CovPat.Ctor { name: name.clone(), args: out }
@@ -952,7 +1148,7 @@ fn expand_or_cov(pat: SimplePat, variants: [MatchVariantSpec], mut out: Vec<CovP
                 let ei: u64 = 0u64
                 while ei < elems.len() {
                     let choices: Vec<CovPat> = Vec.new()
-                    expand_or_cov(elems[ei], [], mut choices)
+                    expand_or_cov(elems[ei], variants, mut choices)
                     let next_acc: Vec<Vec<CovPat>> = Vec.new()
                     let ai: u64 = 0u64
                     while ai < acc.len() && next_acc.len() < 256u64 {
@@ -1011,6 +1207,31 @@ fn has_uncovered_rows(pool: TypePool, col_tys: [TypeId], rows: [Vec<CovPat>]) ->
     let tail_tys = col_tys[1..]
     match pool.kind(t0) {
         TypeKind.Bool => {
+            // Perf #4: if every row is a wildcard in col 0, drop col 0 once (avoids 2^N blowup!).
+            let has_bool_pat: bool = false
+            let chk: u64 = 0u64
+            while chk < rows.len() {
+                let row = rows[chk].view_of()
+                if row.len() > 0u64 && row[0] is CovPat.Bool { .. } {
+                    has_bool_pat = true
+                    break
+                }
+                chk = chk + 1u64
+            }
+            if !has_bool_pat {
+                let def_rows: Vec<Vec<CovPat>> = Vec.new()
+                let ri: u64 = 0u64
+                while ri < rows.len() {
+                    let row = rows[ri].view_of()
+                    if row.len() > 0u64 && row[0] is CovPat.Any {
+                        let nr: Vec<CovPat> = Vec.new()
+                        push_tail_cols(row, 1u64, mut nr)
+                        def_rows.push(move nr)
+                    }
+                    ri = ri + 1u64
+                }
+                return has_uncovered_rows(pool, tail_tys, def_rows.view_of())
+            }
             let t_rows: Vec<Vec<CovPat>> = Vec.new()
             let f_rows: Vec<Vec<CovPat>> = Vec.new()
             let ri: u64 = 0u64
@@ -1044,6 +1265,31 @@ fn has_uncovered_rows(pool: TypePool, col_tys: [TypeId], rows: [Vec<CovPat>]) ->
                 || has_uncovered_rows(pool, tail_tys, f_rows.view_of())
         }
         TypeKind.Tuple { elems } => {
+            // Fast path: if every row is `Any` in col 0, drop col 0 without expanding!
+            let has_tuple_pat: bool = false
+            let chk: u64 = 0u64
+            while chk < rows.len() {
+                let row = rows[chk].view_of()
+                if row.len() > 0u64 && row[0] is CovPat.Tuple { .. } {
+                    has_tuple_pat = true
+                    break
+                }
+                chk = chk + 1u64
+            }
+            if !has_tuple_pat {
+                let def_rows: Vec<Vec<CovPat>> = Vec.new()
+                let ri: u64 = 0u64
+                while ri < rows.len() {
+                    let row = rows[ri].view_of()
+                    if row.len() > 0u64 && row[0] is CovPat.Any {
+                        let nr: Vec<CovPat> = Vec.new()
+                        push_tail_cols(row, 1u64, mut nr)
+                        def_rows.push(move nr)
+                    }
+                    ri = ri + 1u64
+                }
+                return has_uncovered_rows(pool, tail_tys, def_rows.view_of())
+            }
             let next_tys: Vec<TypeId> = Vec.with_capacity(elems.len.to_u64() + tail_tys.len())
             let ei: u32 = 0u32
             while ei < elems.len {
@@ -1119,7 +1365,14 @@ struct TopPatEntry {
     is_irref: bool,
 }
 
-fn collect_top_entries(pat: SimplePat, variants: [MatchVariantSpec], mut out: Vec<TopPatEntry>, mut has_wild: bool) {
+fn collect_top_entries(
+    pool: TypePool,
+    scrut_ty: TypeId,
+    pat: SimplePat,
+    variants: [MatchVariantSpec],
+    mut out: Vec<TopPatEntry>,
+    mut has_wild: bool,
+) {
     match pat.kind {
         SimplePatKind.Wildcard => has_wild = true,
         SimplePatKind.Var { .. } => has_wild = true,
@@ -1128,7 +1381,15 @@ fn collect_top_entries(pat: SimplePat, variants: [MatchVariantSpec], mut out: Ve
             out.push(TopPatEntry { key: k.clone(), ctor_name: k, is_irref: true })
         }
         SimplePatKind.Int { raw } => {
-            out.push(TopPatEntry { key: raw.clone(), ctor_name: raw.clone(), is_irref: true })
+            let norm = match normalize_int_pat_key(pool, scrut_ty, raw) {
+                .Some(k) => k,
+                .None => pat_strip_underscores(raw),
+            }
+            out.push(TopPatEntry { key: norm.clone(), ctor_name: norm, is_irref: true })
+        }
+        SimplePatKind.Dec { raw } => {
+            let norm = normalize_dec_pat_key(raw)
+            out.push(TopPatEntry { key: norm.clone(), ctor_name: norm, is_irref: true })
         }
         SimplePatKind.Str { val } => {
             out.push(TopPatEntry { key: val.clone(), ctor_name: val.clone(), is_irref: true })
@@ -1142,14 +1403,42 @@ fn collect_top_entries(pat: SimplePat, variants: [MatchVariantSpec], mut out: Ve
             }
             out.push(TopPatEntry { key, ctor_name: name.clone(), is_irref: irref })
         }
+        SimplePatKind.Tuple { .. } => {
+            let irref = pat_is_irrefutable(pat)
+            if irref {
+                has_wild = true
+            } else {
+                let key = cov_pat_key(simple_to_single_cov(pat, variants))
+                out.push(TopPatEntry { key, ctor_name: "", is_irref: false })
+            }
+        }
+        SimplePatKind.Record { field_names, field_pats, .. } => {
+            let irref = pat_is_irrefutable(pat)
+            if irref {
+                has_wild = true
+            } else {
+                let s: str = "{"
+                let fi: u64 = 0u64
+                while fi < field_names.len() {
+                    if fi > 0u64 { s.push(",") }
+                    s.push(field_names[fi])
+                    s.push(":")
+                    if fi < field_pats.len() {
+                        s.push(cov_pat_key(simple_to_single_cov(field_pats[fi], variants)))
+                    }
+                    fi = fi + 1u64
+                }
+                s.push("}")
+                out.push(TopPatEntry { key: s, ctor_name: "", is_irref: false })
+            }
+        }
         SimplePatKind.Or { alts } => {
             let i: u64 = 0u64
             while i < alts.len() {
-                collect_top_entries(alts[i], variants, mut out, mut has_wild)
+                collect_top_entries(pool, scrut_ty, alts[i], variants, mut out, mut has_wild)
                 i = i + 1u64
             }
         }
-        _ => {}
     }
 }
 
@@ -1228,15 +1517,18 @@ pub fn compile_simple_match(
             ))
         }
         let bindings = ArmBindingInfo { names: Vec.new(), tys: Vec.new() }
-        validate_and_collect_pat(pool, closed_tbl, mut tp, ai.to_u32(), arm_pat, scrut_ty, false, variants, mut bindings, mut diags)
+        let cur_path: Vec<AccessStep> = Vec.new()
+        let bind_start: u32 = tp.bindings.len().to_u32()
+        let bind_count: u32 = 0u32
+        validate_and_collect_pat(pool, closed_tbl, mut tp, ai.to_u32(), arm_pat, scrut_ty, false, false, variants, mut bindings, mut cur_path, true, mut bind_count, mut diags)
 
         // Expand for nested exhaustiveness checking
         expand_or_cov(arm_pat, variants, mut all_covs)
 
-        // Check top-level overlap / reachability keys (payload-sensitive for Ctor!)
+        // Check top-level overlap / reachability keys (payload-sensitive for Ctor + Tuple/Record + normalized literals!)
         let arm_entries: Vec<TopPatEntry> = Vec.new()
         let arm_wild: bool = false
-        collect_top_entries(arm_pat, variants, mut arm_entries, mut arm_wild)
+        collect_top_entries(pool, scrut_ty, arm_pat, variants, mut arm_entries, mut arm_wild)
 
         // Detect intra-arm overlapping or-pattern alternatives
         let arm_seen: std.Set<str> = std.Set.new()
@@ -1245,7 +1537,8 @@ pub fn compile_simple_match(
         while ki < arm_entries.len() {
             let entry = arm_entries[ki]
             let kstr: view str = entry.key
-            let is_dup_arm: bool = arm_seen.contains(kstr.to_owned()) || arm_irref_ctors.contains(entry.ctor_name.clone())
+            let has_cname: bool = !entry.ctor_name.is_empty()
+            let is_dup_arm: bool = arm_seen.contains(kstr.to_owned()) || (has_cname && arm_irref_ctors.contains(entry.ctor_name.clone()))
             if is_dup_arm {
                 diags.push(PatDiagnostic.new(
                     "OverlappingOrPattern",
@@ -1255,27 +1548,30 @@ pub fn compile_simple_match(
                 ))
             } else {
                 arm_seen.insert(kstr.to_owned())
-                if entry.is_irref {
+                if entry.is_irref && has_cname {
                     arm_irref_ctors.insert(entry.ctor_name.clone())
                 }
-            }
-            let is_dup_prev: bool = covered_keys.contains(kstr.to_owned()) || (entry.key != entry.ctor_name && covered_keys.contains(entry.ctor_name.clone()))
-            if is_dup_prev && !covered_all {
-                diags.push(PatDiagnostic.new(
-                    "UnreachablePattern",
-                    arm_pat.line,
-                    arm_pat.col,
-                    "Pattern '${kstr}' is already covered by an earlier arm",
-                ))
-            } else if entry.is_irref {
-                covered_keys.insert(entry.ctor_name.clone())
-            } else {
-                covered_keys.insert(kstr.to_owned())
+                let is_dup_prev: bool = covered_keys.contains(kstr.to_owned()) || (has_cname && entry.key != entry.ctor_name && covered_keys.contains(entry.ctor_name.clone()))
+                if is_dup_prev && !covered_all {
+                    diags.push(PatDiagnostic.new(
+                        "UnreachablePattern",
+                        arm_pat.line,
+                        arm_pat.col,
+                        "Pattern '${kstr}' is already covered by an earlier arm",
+                    ))
+                } else if entry.is_irref && has_cname {
+                    covered_keys.insert(entry.ctor_name.clone())
+                } else {
+                    covered_keys.insert(kstr.to_owned())
+                }
             }
             ki = ki + 1u64
         }
 
-        let leaf_node = tp.push_node(DecisionNode.Leaf { arm: ai.to_u32(), bindings: TyRange.empty() })
+        let leaf_node = tp.push_node(DecisionNode.Leaf {
+            arm: ai.to_u32(),
+            bindings: TyRange { start: bind_start, len: bind_count },
+        })
         if arm_wild {
             covered_all = true
             if default_node == NO_NODE {
@@ -1285,22 +1581,41 @@ pub fn compile_simple_match(
             let bi: u64 = 0u64
             while bi < arm_entries.len() {
                 let cname: view str = arm_entries[bi].ctor_name
-                let sw_test = match pool.kind(scrut_ty) {
-                    TypeKind.Bool => SwitchTest.Bool { val: cname == "true" },
-                    TypeKind.Int => SwitchTest.IntLit { raw: cname.to_owned() },
-                    TypeKind.Text => SwitchTest.StrLit { val: cname.to_owned() },
-                    _ => {
-                        match find_variant_by_name(variants, cname) {
-                            .Some(vi) => SwitchTest.Ctor {
-                                owner_def: variants[vi].owner_def,
-                                variant_idx: variants[vi].variant_idx,
-                            },
-                            .None => SwitchTest.StrLit { val: cname.to_owned() },
+                if cname.is_empty() {
+                    if default_node == NO_NODE {
+                        default_node = leaf_node
+                    }
+                } else {
+                    let sw_test = match pool.kind(scrut_ty) {
+                        TypeKind.Bool => SwitchTest.Bool { val: cname == "true" },
+                        TypeKind.Int => SwitchTest.IntLit { raw: cname.to_owned() },
+                        TypeKind.Int32 => SwitchTest.IntLit { raw: cname.to_owned() },
+                        TypeKind.BigInt => SwitchTest.IntLit { raw: cname.to_owned() },
+                        TypeKind.WrapInt32 => {
+                            let parsed_w: i32 = if cname.starts_with("w:") {
+                                (try { std.num.parse_u64(cname[2u64..])? } catch { _ => 0u64 }).to_i32()
+                            } else {
+                                (try { std.num.parse_i64(cname)? } catch { _ => 0i64 }).to_i32()
+                            }
+                            SwitchTest.Wrap32Lit { val: parsed_w }
+                        }
+                        TypeKind.Decimal53 { .. } => SwitchTest.DecLit { raw: cname.to_owned() },
+                        TypeKind.DecimalBig { .. } => SwitchTest.DecLit { raw: cname.to_owned() },
+                        TypeKind.Text => SwitchTest.StrLit { val: cname.to_owned() },
+                        TypeKind.StaticText => SwitchTest.StrLit { val: cname.to_owned() },
+                        _ => {
+                            match find_variant_by_name(variants, cname) {
+                                .Some(vi) => SwitchTest.Ctor {
+                                    owner_def: variants[vi].owner_def,
+                                    variant_idx: variants[vi].variant_idx,
+                                },
+                                .None => SwitchTest.StrLit { val: cname.to_owned() },
+                            }
                         }
                     }
+                    tp.branches.push(SwitchBranch { sw_test, target_node: leaf_node })
+                    br_count = br_count + 1u32
                 }
-                tp.branches.push(SwitchBranch { sw_test, target_node: leaf_node })
-                br_count = br_count + 1u32
                 bi = bi + 1u64
             }
         } else if pat_is_irrefutable(arm_pat) {
@@ -1343,19 +1658,23 @@ pub fn compile_simple_match(
             TypeKind.Record { .. } => {
                 diags.push(PatDiagnostic.new("NonExhaustiveMatch", line, col, "Non-exhaustive match on Record"))
             }
-            TypeKind.Adt { .. } => {
-                let vi: u64 = 0u64
-                while vi < variants.len() {
-                    if !variant_is_exhaustive(pool, variants[vi], all_covs.view_of()) {
-                        diags.push(PatDiagnostic.new(
-                            "NonExhaustiveMatch",
-                            line,
-                            col,
-                            "Non-exhaustive match: missing or incomplete variant '${variants[vi].name}'",
-                        ))
-                        break
+            TypeKind.Adt { is_open, .. } => {
+                if is_open {
+                    diags.push(PatDiagnostic.new("NonExhaustiveMatch", line, col, "Non-exhaustive match on open ADT (add `_` fallback)"))
+                } else {
+                    let vi: u64 = 0u64
+                    while vi < variants.len() {
+                        if !variant_is_exhaustive(pool, variants[vi], all_covs.view_of()) {
+                            diags.push(PatDiagnostic.new(
+                                "NonExhaustiveMatch",
+                                line,
+                                col,
+                                "Non-exhaustive match: missing or incomplete variant '${variants[vi].name}'",
+                            ))
+                            break
+                        }
+                        vi = vi + 1u64
                     }
-                    vi = vi + 1u64
                 }
             }
             TypeKind.Error { .. } => {
@@ -1406,8 +1725,29 @@ pub fn compile_simple_match(
             TypeKind.Int => {
                 diags.push(PatDiagnostic.new("NonExhaustiveMatch", line, col, "Non-exhaustive match on Int (add `_` fallback)"))
             }
+            TypeKind.Int32 => {
+                diags.push(PatDiagnostic.new("NonExhaustiveMatch", line, col, "Non-exhaustive match on Int32 (add `_` fallback)"))
+            }
+            TypeKind.WrapInt32 => {
+                diags.push(PatDiagnostic.new("NonExhaustiveMatch", line, col, "Non-exhaustive match on WrapInt32 (add `_` fallback)"))
+            }
+            TypeKind.BigInt => {
+                diags.push(PatDiagnostic.new("NonExhaustiveMatch", line, col, "Non-exhaustive match on BigInt (add `_` fallback)"))
+            }
+            TypeKind.Decimal53 { .. } => {
+                diags.push(PatDiagnostic.new("NonExhaustiveMatch", line, col, "Non-exhaustive match on Decimal53 (add `_` fallback)"))
+            }
+            TypeKind.DecimalBig { .. } => {
+                diags.push(PatDiagnostic.new("NonExhaustiveMatch", line, col, "Non-exhaustive match on DecimalBig (add `_` fallback)"))
+            }
+            TypeKind.Domain { .. } => {
+                diags.push(PatDiagnostic.new("NonExhaustiveMatch", line, col, "Non-exhaustive match on nominal Domain (add `_` fallback)"))
+            }
             TypeKind.Text => {
                 diags.push(PatDiagnostic.new("NonExhaustiveMatch", line, col, "Non-exhaustive match on Text (add `_` fallback)"))
+            }
+            TypeKind.StaticText => {
+                diags.push(PatDiagnostic.new("NonExhaustiveMatch", line, col, "Non-exhaustive match on StaticText (add `_` fallback)"))
             }
             _ => {}
         }

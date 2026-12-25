@@ -1163,7 +1163,169 @@ pub fn bad(p: (Bool, Bool)) -> Int = {
     { ok: false, code: "NonExhaustiveMatch" },
   );
 
-  // --- 9. DAG Performance Gates ---
+  // --- 9. `#341` Adversarial Soundness Regression Cases ---
+  add(
+    "trait/fail-non-error-int",
+    "trait",
+    wrapMod(`
+pub error E =
+  | A
+
+pub fn bad() -> Int fails E = {
+  fail 3
+}
+`),
+    { ok: false, code: "InvalidFailError" },
+  );
+
+  add(
+    "trait/try-catch-unrelated-ctor",
+    "trait",
+    wrapMod(`
+pub error E1 =
+  | A
+pub error E2 =
+  | B
+
+pub fn g() -> Int fails E1 = {
+  fail E1.A
+}
+
+pub fn bad() -> Int = {
+  try { g() } catch {
+    E2.B => 0,
+  }
+}
+`),
+    { ok: false, code: "UnknownPatternConstructor" },
+  );
+
+  add(
+    "trait/try-catch-non-exhaustive",
+    "trait",
+    wrapMod(`
+pub error E =
+  | A
+  | B
+
+pub fn g() -> Int fails E = {
+  fail E.A
+}
+
+pub fn bad() -> Int = {
+  try { g() } catch {
+    E.A => 0,
+  }
+}
+`),
+    { ok: false, code: "NonExhaustiveMatch" },
+  );
+
+  add(
+    "pattern/let-destructure-non-tuple",
+    "pattern",
+    wrapMod(`
+pub fn bad() -> Int = {
+  let (a, b) = 1
+  a + b
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  add(
+    "pattern/let-refutable-adt-variant",
+    "pattern",
+    wrapMod(`
+pub type Opt =
+  | None
+  | Some(Int)
+
+pub fn bad(o: Opt) -> Int = {
+  let Some(x) = o
+  x
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  add(
+    "domain/for-non-array-iter",
+    "domain",
+    wrapMod(`
+pub fn bad() -> Int = {
+  for y in 5 {
+    y
+  }
+  0
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  add(
+    "domain/sum-by-outside-contract",
+    "domain",
+    wrapMod(`
+import Core.Array
+
+pub fn bad(xs: Array(Int)) -> Int = {
+  Array.sum_by(xs, fn(x: Int) => x)
+}
+`),
+    { ok: false, code: "ContractOnlyBuiltin" },
+  );
+
+  add(
+    "l1/fs-cap-in-client-realm",
+    "l1",
+    `module App.ClientFs
+level L1
+realm client
+
+pub fn bad() -> Int
+  uses { Fs }
+= {
+  0
+}
+`,
+    { ok: false, code: "CapabilityRealmViolation" },
+  );
+
+  add(
+    "domain/opaque-wrap-in-tuple-forbidden",
+    "domain",
+    wrapMod(`
+import Core.Text
+
+pub opaque type Id = Text
+  invariant !Text.is_empty(self)
+
+pub fn bad(x: (Text, Int)) -> (Id, Int) = {
+  x
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  add(
+    "domain/ensures-outcome-fail-wrong-type",
+    "domain",
+    wrapMod(`
+pub error E =
+  | A
+
+pub fn bad() -> Int
+  fails E
+  ensures outcome == Fail(3)
+= {
+  fail E.A
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  // --- 10. DAG Performance Gates ---
   const dag22Lets = Array.from({ length: 22 }, (_, i) => `  let x${i + 1} = (x${i}, x${i})`).join("\n");
   add(
     "perf/snd-x22-dag",

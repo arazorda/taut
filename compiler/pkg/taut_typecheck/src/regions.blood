@@ -478,6 +478,19 @@ fn prop_regions_rec(
             let ni = prop_regions_rec(mut pool, inner, rs, mut memo)
             if ni.raw == inner.raw { ty } else { pool.mk_secret(ni) }
         }
+        TypeKind.ErrorSet { errs } => {
+            let changed: bool = false
+            let out: Vec<TypeId> = Vec.with_capacity(errs.len.to_u64())
+            let i: u32 = 0u32
+            while i < errs.len {
+                let e = pool.id_at(errs, i)
+                let ne = prop_regions_rec(mut pool, e, rs, mut memo)
+                if ne.raw != e.raw { changed = true }
+                out.push(ne)
+                i = i + 1u32
+            }
+            if !changed { ty } else { pool.mk_error_set(out.view_of()) }
+        }
         _ => ty,
     }
     memo.insert(ty.raw, res.raw)
@@ -685,6 +698,45 @@ fn merge_reg_rec(
                 _ => expected,
             }
         }
+        TypeKind.Secret { inner } => {
+            match ka {
+                TypeKind.Secret { inner: act_inner } => {
+                    let ni = merge_reg_rec(mut pool, inner, act_inner, mut memo)
+                    if ni.raw == inner.raw { expected } else { pool.mk_secret(ni) }
+                }
+                _ => expected,
+            }
+        }
+        TypeKind.Error { def } => {
+            match ka {
+                TypeKind.Error { def: act_def } => {
+                    if def.raw != act_def.raw {
+                        expected
+                    } else {
+                        let exp_nom = pool.get_nominal_regions(expected)
+                        let act_nom = pool.get_nominal_regions(actual)
+                        let merged_nom = pool.union_regions(exp_nom, act_nom)
+                        if merged_nom.raw == exp_nom.raw {
+                            expected
+                        } else {
+                            let res_e = pool.mk_error(def)
+                            pool.set_nominal_regions(res_e, merged_nom)
+                            res_e
+                        }
+                    }
+                }
+                _ => expected,
+            }
+        }
+        TypeKind.ErrorSet { errs } => {
+            match ka {
+                TypeKind.ErrorSet { errs: act_errs } => {
+                    let (changed, next_errs) = merge_reg_ranges(mut pool, errs, act_errs, mut memo)
+                    if !changed { expected } else { pool.mk_error_set(next_errs.view_of()) }
+                }
+                _ => expected,
+            }
+        }
         _ => expected,
     }
     memo.insert(pk, res.raw)
@@ -761,14 +813,15 @@ pub fn assert_no_inner_outer_region_args(mut pool: TypePool, arg_tys: [TypeId]) 
     .None
 }
 
-/// True if `ty` can recursively carry a `Fn` or `ArrayBuilder` payload (terminating by `(kind, DefId)`).
+/// True if `ty` can recursively carry a `Fn` or `ArrayBuilder` payload (cycle-safe + DAG-memoized).
 pub fn ty_can_carry_region_payload(
     pool: TypePool,
     payloads: NominalPayloadTable,
     ty: TypeId,
 ) -> bool {
     let seen_defs: std.Set<u64> = std.Set.new()
-    ty_can_carry_rec(pool, payloads, ty, mut seen_defs)
+    let seen_tys: std.Set<u32> = std.Set.new()
+    ty_can_carry_rec(pool, payloads, ty, mut seen_defs, mut seen_tys)
 }
 
 pub fn error_can_carry_region_payload(
@@ -777,13 +830,27 @@ pub fn error_can_carry_region_payload(
     err_def: DefId,
 ) -> bool {
     let seen_defs: std.Set<u64> = std.Set.new()
+    let seen_tys: std.Set<u32> = std.Set.new()
+    error_can_carry_rec(pool, payloads, err_def, mut seen_defs, mut seen_tys)
+}
+
+fn error_can_carry_rec(
+    pool: TypePool,
+    payloads: NominalPayloadTable,
+    err_def: DefId,
+    mut seen_defs: std.Set<u64>,
+    mut seen_tys: std.Set<u32>,
+) -> bool {
     let err_ty_k: u64 = (3u64 << 32u64) | err_def.raw.to_u64()
+    if seen_defs.contains(err_ty_k) {
+        return false
+    }
     seen_defs.insert(err_ty_k)
     match payloads.error_payloads.get_view(err_def.raw) {
         .Some(ps) => {
             let i: u64 = 0u64
             while i < ps.len() {
-                if ty_can_carry_rec(pool, payloads, ps[i], mut seen_defs) {
+                if ty_can_carry_rec(pool, payloads, ps[i], mut seen_defs, mut seen_tys) {
                     return true
                 }
                 i = i + 1u64
@@ -799,18 +866,23 @@ fn ty_can_carry_rec(
     payloads: NominalPayloadTable,
     ty: TypeId,
     mut seen_defs: std.Set<u64>,
+    mut seen_tys: std.Set<u32>,
 ) -> bool {
+    if seen_tys.contains(ty.raw) {
+        return false
+    }
+    seen_tys.insert(ty.raw)
     match pool.kind(ty) {
         TypeKind.Fn { .. } => true,
         TypeKind.ArrayBuilder { .. } => true,
         TypeKind.TypeVar { .. } => true,
-        TypeKind.Array { elem } => ty_can_carry_rec(pool, payloads, elem, mut seen_defs),
-        TypeKind.Secret { inner } => ty_can_carry_rec(pool, payloads, inner, mut seen_defs),
-        TypeKind.Schema { inner, .. } => ty_can_carry_rec(pool, payloads, inner, mut seen_defs),
+        TypeKind.Array { elem } => ty_can_carry_rec(pool, payloads, elem, mut seen_defs, mut seen_tys),
+        TypeKind.Secret { inner } => ty_can_carry_rec(pool, payloads, inner, mut seen_defs, mut seen_tys),
+        TypeKind.Schema { inner, .. } => ty_can_carry_rec(pool, payloads, inner, mut seen_defs, mut seen_tys),
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
             while i < elems.len {
-                if ty_can_carry_rec(pool, payloads, pool.id_at(elems, i), mut seen_defs) { return true }
+                if ty_can_carry_rec(pool, payloads, pool.id_at(elems, i), mut seen_defs, mut seen_tys) { return true }
                 i = i + 1u32
             }
             false
@@ -818,7 +890,7 @@ fn ty_can_carry_rec(
         TypeKind.Record { fields } => {
             let i: u32 = 0u32
             while i < fields.len {
-                if ty_can_carry_rec(pool, payloads, pool.field_at(fields, i).ty, mut seen_defs) { return true }
+                if ty_can_carry_rec(pool, payloads, pool.field_at(fields, i).ty, mut seen_defs, mut seen_tys) { return true }
                 i = i + 1u32
             }
             false
@@ -826,7 +898,7 @@ fn ty_can_carry_rec(
         TypeKind.Struct { def, args } => {
             let i: u32 = 0u32
             while i < args.len {
-                if ty_can_carry_rec(pool, payloads, pool.id_at(args, i), mut seen_defs) { return true }
+                if ty_can_carry_rec(pool, payloads, pool.id_at(args, i), mut seen_defs, mut seen_tys) { return true }
                 i = i + 1u32
             }
             let dk: u64 = (1u64 << 32u64) | def.raw.to_u64()
@@ -836,7 +908,7 @@ fn ty_can_carry_rec(
                 .Some(fs) => {
                     let j: u64 = 0u64
                     while j < fs.len() {
-                        if ty_can_carry_rec(pool, payloads, fs[j], mut seen_defs) { return true }
+                        if ty_can_carry_rec(pool, payloads, fs[j], mut seen_defs, mut seen_tys) { return true }
                         j = j + 1u64
                     }
                 }
@@ -847,7 +919,7 @@ fn ty_can_carry_rec(
         TypeKind.Adt { def, args, .. } => {
             let i: u32 = 0u32
             while i < args.len {
-                if ty_can_carry_rec(pool, payloads, pool.id_at(args, i), mut seen_defs) { return true }
+                if ty_can_carry_rec(pool, payloads, pool.id_at(args, i), mut seen_defs, mut seen_tys) { return true }
                 i = i + 1u32
             }
             let dk: u64 = (2u64 << 32u64) | def.raw.to_u64()
@@ -857,7 +929,7 @@ fn ty_can_carry_rec(
                 .Some(ps) => {
                     let j: u64 = 0u64
                     while j < ps.len() {
-                        if ty_can_carry_rec(pool, payloads, ps[j], mut seen_defs) { return true }
+                        if ty_can_carry_rec(pool, payloads, ps[j], mut seen_defs, mut seen_tys) { return true }
                         j = j + 1u64
                     }
                 }
@@ -868,22 +940,22 @@ fn ty_can_carry_rec(
         TypeKind.Opaque { def, args } => {
             let i: u32 = 0u32
             while i < args.len {
-                if ty_can_carry_rec(pool, payloads, pool.id_at(args, i), mut seen_defs) { return true }
+                if ty_can_carry_rec(pool, payloads, pool.id_at(args, i), mut seen_defs, mut seen_tys) { return true }
                 i = i + 1u32
             }
             let dk: u64 = (4u64 << 32u64) | def.raw.to_u64()
             if seen_defs.contains(dk) { return false }
             seen_defs.insert(dk)
             match payloads.opaque_bases.get_view(def.raw) {
-                .Some(base) => ty_can_carry_rec(pool, payloads, base.to_owned(), mut seen_defs),
+                .Some(base) => ty_can_carry_rec(pool, payloads, base.to_owned(), mut seen_defs, mut seen_tys),
                 .None => false,
             }
         }
-        TypeKind.Error { def } => error_can_carry_region_payload(pool, payloads, def),
+        TypeKind.Error { def } => error_can_carry_rec(pool, payloads, def, mut seen_defs, mut seen_tys),
         TypeKind.ErrorSet { errs } => {
             let i: u32 = 0u32
             while i < errs.len {
-                if ty_can_carry_rec(pool, payloads, pool.id_at(errs, i), mut seen_defs) { return true }
+                if ty_can_carry_rec(pool, payloads, pool.id_at(errs, i), mut seen_defs, mut seen_tys) { return true }
                 i = i + 1u32
             }
             false
