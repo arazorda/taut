@@ -48,6 +48,7 @@ export type DiagnosticCode =
   | "RestPatternNotLast"
   | "RestPatternTrailingComma"
   | "WildcardOnAdtForbidden"
+  | "DuplicateClause"
   | "DuplicateRestSpread"
   | "InvalidStructUpdate";
 
@@ -342,7 +343,12 @@ export type TypeArg = TypeExpr | IntTypeArg;
 
 export interface IntTypeArg {
   readonly kind: "IntTypeArg";
+  /** Safe JS number if within `MAX_SAFE_INT`, else `Number.POSITIVE_INFINITY` (never float64-rounded). */
   readonly value: number;
+  /** Exact unsigned base-10 digits without `_`. */
+  readonly digits: string;
+  /** Exact arbitrary-precision BigInt value. */
+  readonly bigintValue: bigint;
   readonly raw: string;
   readonly span: Span;
 }

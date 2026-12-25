@@ -97,39 +97,39 @@ export interface Token {
   readonly multilineLines?: readonly string[];
 }
 
-const HARD_KEYWORDS: Readonly<Record<string, KeywordKind>> = {
-  module: "KwModule",
-  import: "KwImport",
-  pub: "KwPub",
-  export: "KwExport",
-  fn: "KwFn",
-  let: "KwLet",
-  if: "KwIf",
-  else: "KwElse",
-  match: "KwMatch",
-  for: "KwFor",
-  in: "KwIn",
-  try: "KwTry",
-  catch: "KwCatch",
-  fail: "KwFail",
-  struct: "KwStruct",
-  type: "KwType",
-  error: "KwError",
-  domain: "KwDomain",
-  opaque: "KwOpaque",
-  true: "KwTrue",
-  false: "KwFalse",
-  unreachable: "KwUnreachable",
-  requires: "KwRequires",
-  ensures: "KwEnsures",
-  invariant: "KwInvariant",
-  decreases: "KwDecreases",
-  fails: "KwFails",
-  uses: "KwUses",
-  where: "KwWhere",
-  foreign: "KwForeign",
-  as: "KwAs",
-};
+const HARD_KEYWORDS: ReadonlyMap<string, KeywordKind> = new Map<string, KeywordKind>([
+  ["module", "KwModule"],
+  ["import", "KwImport"],
+  ["pub", "KwPub"],
+  ["export", "KwExport"],
+  ["fn", "KwFn"],
+  ["let", "KwLet"],
+  ["if", "KwIf"],
+  ["else", "KwElse"],
+  ["match", "KwMatch"],
+  ["for", "KwFor"],
+  ["in", "KwIn"],
+  ["try", "KwTry"],
+  ["catch", "KwCatch"],
+  ["fail", "KwFail"],
+  ["struct", "KwStruct"],
+  ["type", "KwType"],
+  ["error", "KwError"],
+  ["domain", "KwDomain"],
+  ["opaque", "KwOpaque"],
+  ["true", "KwTrue"],
+  ["false", "KwFalse"],
+  ["unreachable", "KwUnreachable"],
+  ["requires", "KwRequires"],
+  ["ensures", "KwEnsures"],
+  ["invariant", "KwInvariant"],
+  ["decreases", "KwDecreases"],
+  ["fails", "KwFails"],
+  ["uses", "KwUses"],
+  ["where", "KwWhere"],
+  ["foreign", "KwForeign"],
+  ["as", "KwAs"],
+]);
 
 function isDigit(ch: string): boolean {
   return ch >= "0" && ch <= "9";
@@ -469,7 +469,7 @@ class Lexer {
         continue;
       }
 
-      // Reject raw lone UTF-16 surrogates in Text literals (SPEC §3.3)
+      // Reject raw lone UTF-16 surrogates in Text literals (SPEC §3.3) with non-empty [start, end) span
       const code = ch.charCodeAt(0);
       if (code >= 0xd800 && code <= 0xdbff) {
         const nextCode = this.peek(1).charCodeAt(0);
@@ -478,17 +478,21 @@ class Lexer {
           value += this.advance();
           continue;
         }
+        const badStart = this.pos();
+        this.advance();
         throw new TautSyntaxError(
           "InvalidEscape",
           "Unpaired high UTF-16 surrogate in string literal",
-          { start: this.pos(), end: this.pos() },
+          { start: badStart, end: this.pos() },
         );
       }
       if (code >= 0xdc00 && code <= 0xdfff) {
+        const badStart = this.pos();
+        this.advance();
         throw new TautSyntaxError(
           "InvalidEscape",
           "Unpaired low UTF-16 surrogate in string literal",
-          { start: this.pos(), end: this.pos() },
+          { start: badStart, end: this.pos() },
         );
       }
 
@@ -629,7 +633,7 @@ class Lexer {
       return { kind: "Underscore", text, span: { start, end } };
     }
 
-    const kw = HARD_KEYWORDS[text];
+    const kw = HARD_KEYWORDS.get(text);
     if (kw !== undefined) {
       return { kind: kw, text, span: { start, end } };
     }

@@ -102,7 +102,11 @@ const COMPARISON_TOKENS: ReadonlySet<TokenKind> = new Set([
   "GtEq",
 ]);
 
-const ALWAYS_CONTINUATION_AFTER_HEAD_BRACE: ReadonlySet<TokenKind> = new Set([
+type HeadKind = "if" | "match" | "for-iter" | "for-key" | null;
+
+const MAX_SAFE_INT_BIG = 9_007_199_254_740_991n;
+
+const INFIX_OR_POSTFIX_CONTINUATION: ReadonlySet<TokenKind> = new Set([
   "EqEq",
   "BangEq",
   "Lt",
@@ -121,9 +125,41 @@ const ALWAYS_CONTINUATION_AFTER_HEAD_BRACE: ReadonlySet<TokenKind> = new Set([
   "Question",
 ]);
 
-const SAME_LINE_CONTINUATION_AFTER_HEAD_BRACE: ReadonlySet<TokenKind> = new Set([
-  "LBrace",
+const HEAD_EXPR_STOP_TOKENS: ReadonlySet<TokenKind> = new Set([
+  "EOF",
+  "RBrace",
+  "RParen",
+  "RBracket",
+  "Comma",
+  "KwLet",
+  "KwIf",
+  "KwMatch",
+  "KwFor",
+  "KwElse",
+  "KwTry",
+  "KwCatch",
+  "KwFail",
+  "KwFn",
+  "FatArrow",
+]);
+
+const HEAD_EXPR_INFIX_OPS: ReadonlySet<TokenKind> = new Set([
+  "EqEq",
+  "BangEq",
+  "Lt",
+  "LtEq",
+  "Gt",
+  "GtEq",
+  "AmpAmp",
+  "PipePipe",
+  "PipeGt",
+  "Plus",
+  "PlusPlus",
   "Minus",
+  "Star",
+  "Slash",
+  "Percent",
+  "Dot",
 ]);
 
 class Parser {
@@ -131,15 +167,11 @@ class Parser {
   private readonly trailingCommaMode: "error" | "collect";
   private pos = 0;
 
-  private inHeadExpr = false;
+  private headKind: HeadKind = null;
   private inContract = false;
   private inViewChildBlock = false;
   private inStmtStart = false;
-  private readonly deferMatchChecks: boolean;
 
-  /** Variant names declared under `open type` in this module (exempt from closed-ADT `_` ban). */
-  private readonly openTypeVariants = new Set<string>();
-  private readonly pendingMatchChecks: { readonly arms: readonly MatchArm[]; readonly isCatchBlock: boolean }[] = [];
   readonly lints: ParseDiagnostic[] = [];
 
   constructor(
@@ -148,14 +180,16 @@ class Parser {
       trailingCommaMode?: "error" | "collect";
       inContract?: boolean;
       inViewChildBlock?: boolean;
-      deferMatchChecks?: boolean;
     } = {},
   ) {
     this.tokens = tokens;
     this.trailingCommaMode = options.trailingCommaMode ?? "error";
     this.inContract = options.inContract ?? false;
     this.inViewChildBlock = options.inViewChildBlock ?? false;
-    this.deferMatchChecks = options.deferMatchChecks ?? false;
+  }
+
+  private get inHeadExpr(): boolean {
+    return this.headKind !== null;
   }
 
   // ==========================================================================
@@ -284,6 +318,7 @@ class Parser {
 
   private checkTrailingComma(
     context: string,
+    openTok: Token,
     closeTok: Token,
     items: readonly { span: Span }[],
     hasTrailingComma: boolean,
@@ -293,6 +328,7 @@ class Parser {
     const firstItem = items[0]!;
     const lastItem = items[items.length - 1]!;
     const isMultilineList =
+      firstItem.span.start.line > openTok.span.end.line ||
       closeTok.span.start.line > lastItem.span.end.line ||
       (items.length >= 2 && lastItem.span.start.line > firstItem.span.start.line);
     if (!isMultilineList) return;
@@ -356,11 +392,6 @@ class Parser {
     const decls: TopDecl[] = [];
     while (!this.isAtEnd()) {
       decls.push(this.parseTopDecl());
-    }
-
-    // Run deferred closed-ADT wildcard checks now that all `open type` declarations are registered.
-    for (const check of this.pendingMatchChecks) {
-      this.validateMatchArms(check.arms, check.isCatchBlock);
     }
 
     const endSpan =
@@ -516,7 +547,7 @@ class Parser {
       const args: Expr[] = [];
       let endSpan = name.span;
       if (this.check("LParen") && this.isSameLine(name.span.end.line, this.peek())) {
-        this.advance();
+        const openParen = this.advance();
         let hasTrailingComma = false;
         while (!this.check("RParen") && !this.isAtEnd()) {
           hasTrailingComma = false;
@@ -530,6 +561,7 @@ class Parser {
         const closeParen = this.expect("RParen", "')'");
         this.checkTrailingComma(
           "attribute argument list",
+          openParen,
           closeParen,
           args,
           hasTrailingComma,
@@ -813,7 +845,7 @@ class Parser {
     }
 
     const close = this.expect("RBrace", "'}'");
-    this.checkTrailingComma(context, close, fields, hasTrailingComma);
+    this.checkTrailingComma(context, open, close, fields, hasTrailingComma);
     return { fields, span: mergeSpan(open.span, close.span) };
   }
 
@@ -821,7 +853,7 @@ class Parser {
     if (!this.check("LParen") || !this.isSameLine(this.prev().span.end.line, this.peek())) {
       return [];
     }
-    this.advance(); // '('
+    const open = this.advance(); // '('
     const params: IdentNode[] = [];
     let hasTrailingComma = false;
     while (!this.check("RParen") && !this.isAtEnd()) {
@@ -834,7 +866,7 @@ class Parser {
       }
     }
     const close = this.expect("RParen", "')'");
-    this.checkTrailingComma("type parameter list", close, params, hasTrailingComma);
+    this.checkTrailingComma("type parameter list", open, close, params, hasTrailingComma);
     return params;
   }
 
@@ -850,12 +882,6 @@ class Parser {
     const typeParams = this.parseOptionalTypeParams();
     this.expect("Eq", "'='");
     const variants = this.parseVariantList();
-
-    if (isOpen) {
-      for (const v of variants) {
-        this.openTypeVariants.add(v.name.name);
-      }
-    }
 
     const endSpan = variants[variants.length - 1]!.span;
     return {
@@ -927,7 +953,7 @@ class Parser {
         }
       }
       const close = this.expect("RParen", "')'");
-      this.checkTrailingComma("variant tuple payload", close, types, hasTrailingComma);
+      this.checkTrailingComma("variant tuple payload", open, close, types, hasTrailingComma);
       const span = mergeSpan(open.span, close.span);
       payload = { kind: "Tuple", types, span };
       endSpan = close.span;
@@ -1003,9 +1029,23 @@ class Parser {
 
     while (true) {
       if (this.check("KwFails")) {
+        if (fails !== null) {
+          throw new TautSyntaxError(
+            "DuplicateClause",
+            "Duplicate `fails` clause in function signature",
+            this.peek().span,
+          );
+        }
         fails = this.parseFailsClause();
         endSpan = fails.span;
       } else if (this.check("KwUses")) {
+        if (uses !== null) {
+          throw new TautSyntaxError(
+            "DuplicateClause",
+            "Duplicate `uses` clause in function signature",
+            this.peek().span,
+          );
+        }
         uses = this.parseUsesClause();
         endSpan = uses.span;
       } else if (this.match("KwRequires")) {
@@ -1016,7 +1056,15 @@ class Parser {
         const ens = this.parseContractExpr();
         ensures.push(ens);
         endSpan = ens.span;
-      } else if (this.match("KwDecreases")) {
+      } else if (this.check("KwDecreases")) {
+        if (decreases !== null) {
+          throw new TautSyntaxError(
+            "DuplicateClause",
+            "Duplicate `decreases` clause in function signature",
+            this.peek().span,
+          );
+        }
+        this.advance();
         decreases = this.parseContractExpr();
         endSpan = decreases.span;
       } else if (this.isContextual("unspecified")) {
@@ -1064,7 +1112,7 @@ class Parser {
   }
 
   private parseFnParams(requireTypes: boolean): FnParam[] {
-    this.expect("LParen", "'('");
+    const open = this.expect("LParen", "'('");
     const params: FnParam[] = [];
     let hasTrailingComma = false;
 
@@ -1104,14 +1152,14 @@ class Parser {
     }
 
     const close = this.expect("RParen", "')'");
-    this.checkTrailingComma("parameter list", close, params, hasTrailingComma);
+    this.checkTrailingComma("parameter list", open, close, params, hasTrailingComma);
     return params;
   }
 
   private parseFailsClause(): FailsClause {
     const kw = this.expect("KwFails", "'fails'");
     if (this.check("LBrace")) {
-      this.advance();
+      const open = this.advance();
       const errors: PathNode[] = [];
       let hasTrailingComma = false;
       while (!this.check("RBrace") && !this.isAtEnd()) {
@@ -1124,7 +1172,7 @@ class Parser {
         }
       }
       const close = this.expect("RBrace", "'}'");
-      this.checkTrailingComma("fails error set", close, errors, hasTrailingComma);
+      this.checkTrailingComma("fails error set", open, close, errors, hasTrailingComma);
       return {
         errors,
         isSetSyntax: true,
@@ -1142,7 +1190,7 @@ class Parser {
 
   private parseUsesClause(): UsesClause {
     const kw = this.expect("KwUses", "'uses'");
-    this.expect("LBrace", "'{'");
+    const open = this.expect("LBrace", "'{'");
     const capabilities: PathNode[] = [];
     let hasTrailingComma = false;
 
@@ -1157,7 +1205,7 @@ class Parser {
     }
 
     const close = this.expect("RBrace", "'}'");
-    this.checkTrailingComma("uses capability set", close, capabilities, hasTrailingComma);
+    this.checkTrailingComma("uses capability set", open, close, capabilities, hasTrailingComma);
     return {
       capabilities,
       span: mergeSpan(kw.span, close.span),
@@ -1174,7 +1222,7 @@ class Parser {
     let content: ContentClause | null = null;
     if (this.isContextual("content")) {
       const contentKw = this.advance();
-      this.expect("LBrace", "'{'");
+      const open = this.expect("LBrace", "'{'");
       const labels: IdentNode[] = [];
       let hasTrailingComma = false;
       while (!this.check("RBrace") && !this.isAtEnd()) {
@@ -1187,7 +1235,7 @@ class Parser {
         }
       }
       const close = this.expect("RBrace", "'}'");
-      this.checkTrailingComma("content label set", close, labels, hasTrailingComma);
+      this.checkTrailingComma("content label set", open, close, labels, hasTrailingComma);
       content = { labels, span: mergeSpan(contentKw.span, close.span) };
     }
 
@@ -1321,9 +1369,23 @@ class Parser {
 
       while (true) {
         if (this.check("KwFails")) {
+          if (fails !== null) {
+            throw new TautSyntaxError(
+              "DuplicateClause",
+              "Duplicate `fails` clause in foreign function signature",
+              this.peek().span,
+            );
+          }
           fails = this.parseFailsClause();
           endSpan = fails.span;
         } else if (this.check("KwUses")) {
+          if (uses !== null) {
+            throw new TautSyntaxError(
+              "DuplicateClause",
+              "Duplicate `uses` clause in foreign function signature",
+              this.peek().span,
+            );
+          }
           uses = this.parseUsesClause();
           endSpan = uses.span;
         } else if (this.isForeignClauseKeyword()) {
@@ -1404,7 +1466,7 @@ class Parser {
     // Function type: `fn(A, B) -> C [fails ...] [uses ...]`
     if (tok.kind === "KwFn") {
       const kw = this.advance();
-      this.expect("LParen", "'('");
+      const open = this.expect("LParen", "'('");
       const params: TypeExpr[] = [];
       let hasTrailingComma = false;
       while (!this.check("RParen") && !this.isAtEnd()) {
@@ -1417,17 +1479,31 @@ class Parser {
         }
       }
       const close = this.expect("RParen", "')'");
-      this.checkTrailingComma("function type parameter list", close, params, hasTrailingComma);
+      this.checkTrailingComma("function type parameter list", open, close, params, hasTrailingComma);
       this.expect("Arrow", "'->'");
       const returnType = this.parseType();
       let endSpan = returnType.span;
       let fails: FailsClause | null = null;
       let uses: UsesClause | null = null;
       while (true) {
-        if (this.check("KwFails") && fails === null) {
+        if (this.check("KwFails")) {
+          if (fails !== null) {
+            throw new TautSyntaxError(
+              "DuplicateClause",
+              "Duplicate `fails` clause in function type",
+              this.peek().span,
+            );
+          }
           fails = this.parseFailsClause();
           endSpan = fails.span;
-        } else if (this.check("KwUses") && uses === null) {
+        } else if (this.check("KwUses")) {
+          if (uses !== null) {
+            throw new TautSyntaxError(
+              "DuplicateClause",
+              "Duplicate `uses` clause in function type",
+              this.peek().span,
+            );
+          }
           uses = this.parseUsesClause();
           endSpan = uses.span;
         } else {
@@ -1461,7 +1537,9 @@ class Parser {
         }
       }
       const close = this.expect("RParen", "')'");
-      this.checkTrailingComma("tuple type", close, elements, hasTrailingComma);
+      if (sawComma) {
+        this.checkTrailingComma("tuple type", open, close, elements, hasTrailingComma);
+      }
       if (elements.length === 1 && !sawComma) {
         return elements[0]!;
       }
@@ -1489,15 +1567,21 @@ class Parser {
       const args: TypeArg[] = [];
       let endSpan = path.span;
       if (this.check("LParen") && this.isSameLine(path.span.end.line, this.peek())) {
-        this.advance();
+        const open = this.advance();
         let hasTrailingComma = false;
         while (!this.check("RParen") && !this.isAtEnd()) {
           hasTrailingComma = false;
           if (this.check("IntLit")) {
             const intTok = this.advance();
+            const digits = intTok.text.replaceAll("_", "");
+            const bigintValue = BigInt(digits);
+            const value =
+              bigintValue <= MAX_SAFE_INT_BIG ? Number(bigintValue) : Number.POSITIVE_INFINITY;
             args.push({
               kind: "IntTypeArg",
-              value: Number(intTok.text.replaceAll("_", "")),
+              value,
+              digits,
+              bigintValue,
               raw: intTok.text,
               span: intTok.span,
             });
@@ -1511,7 +1595,7 @@ class Parser {
           }
         }
         const close = this.expect("RParen", "')'");
-        this.checkTrailingComma("type argument list", close, args, hasTrailingComma);
+        this.checkTrailingComma("type argument list", open, close, args, hasTrailingComma);
         endSpan = close.span;
       }
       return {
@@ -1648,7 +1732,9 @@ class Parser {
         }
       }
       const close = this.expect("RParen", "')'");
-      this.checkTrailingComma("tuple pattern", close, elements, hasTrailingComma);
+      if (sawComma) {
+        this.checkTrailingComma("tuple pattern", open, close, elements, hasTrailingComma);
+      }
       if (elements.length === 1 && !sawComma) {
         return elements[0]!;
       }
@@ -1688,7 +1774,7 @@ class Parser {
           }
         }
         const close = this.expect("RParen", "')'");
-        this.checkTrailingComma("constructor pattern arguments", close, args, hasTrailingComma);
+        this.checkTrailingComma("constructor pattern arguments", open, close, args, hasTrailingComma);
         const payloadSpan = mergeSpan(open.span, close.span);
         return {
           kind: "ConstructorPat",
@@ -1809,7 +1895,7 @@ class Parser {
     const close = this.expect("RBrace", "'}'");
     // When ending in `..`, trailing comma is explicitly forbidden, so exempt from trailing comma check.
     if (!hasRest) {
-      this.checkTrailingComma(context, close, fields, hasTrailingComma);
+      this.checkTrailingComma(context, open, close, fields, hasTrailingComma);
     }
     return {
       fields,
@@ -1820,88 +1906,100 @@ class Parser {
   }
 
   /**
-   * Checks whether the token at `afterOffset` (immediately following a closing `}`
-   * at `afterOffset - 1`) indicates that `{ ... }` was an attempted struct literal
-   * or trailing-block call inside a `HeadExpr` rather than the enclosing block body.
+   * Scans forward from an infix/postfix continuation token after a `{ ... }` inside a `HeadExpr`
+   * to determine whether another `{` body block follows for the enclosing `if`/`match`/`for` head
+   * (e.g., `if f(x) { "a" } == y { "b" }`), as opposed to an operator continuing AFTER the
+   * completed `match`/`if` expression (e.g., `match f(x) { A => 1 } + 1`).
    */
-  private isHeadBraceContinuation(afterOffset: number): boolean {
-    if (afterOffset <= 0) return false;
-    const closeBrace = this.peek(afterOffset - 1);
-    const afterTok = this.peek(afterOffset);
-    if (ALWAYS_CONTINUATION_AFTER_HEAD_BRACE.has(afterTok.kind)) {
-      return true;
-    }
-    if (afterTok.kind === "Ident" && afterTok.text === "key") {
-      return true;
-    }
-    if (
-      SAME_LINE_CONTINUATION_AFTER_HEAD_BRACE.has(afterTok.kind) &&
-      this.isSameLine(closeBrace.span.end.line, afterTok)
-    ) {
-      return true;
-    }
-    return false;
-  }
+  private hasFollowingHeadBodyBrace(startOffset: number): boolean {
+    let i = startOffset;
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    let prevTok = this.peek(startOffset - 1);
 
-  private flattenOrAlternatives(pat: Pattern, out: Pattern[]): void {
-    if (pat.kind === "OrPat") {
-      for (const alt of pat.alternatives) {
-        this.flattenOrAlternatives(alt, out);
+    while (true) {
+      const tok = this.peek(i);
+      if (tok.kind === "EOF") return false;
+
+      if (parenDepth === 0 && bracketDepth === 0) {
+        if (tok.kind === "LBrace") {
+          // A `{` on a new line after a non-operator token is a separate sibling statement, not the head's body.
+          if (!this.isSameLine(prevTok.span.end.line, tok) && !HEAD_EXPR_INFIX_OPS.has(prevTok.kind)) {
+            return false;
+          }
+          return true;
+        }
+        if (HEAD_EXPR_STOP_TOKENS.has(tok.kind)) {
+          return false;
+        }
+        if (this.headKind === "for-iter" && tok.kind === "Ident" && tok.text === "key") {
+          return true;
+        }
       }
-    } else {
-      out.push(pat);
+
+      if (tok.kind === "LParen") parenDepth += 1;
+      else if (tok.kind === "RParen") {
+        if (parenDepth === 0) return false;
+        parenDepth -= 1;
+      } else if (tok.kind === "LBracket") bracketDepth += 1;
+      else if (tok.kind === "RBracket") {
+        if (bracketDepth === 0) return false;
+        bracketDepth -= 1;
+      }
+
+      prevTok = tok;
+      i += 1;
     }
   }
 
   /**
-   * SPEC §2.2.6: Wildcard `_` (and unrestricted catch-all variable patterns) are forbidden
-   * on closed domain ADTs and `error` types in executable code (allowed in contracts,
-   * open primitives, and `open type` wire enums).
+   * Checks whether the token at `afterOffset` (immediately following a closing `}`
+   * at `afterOffset - 1`) indicates that `{ ... }` was an attempted struct literal
+   * or trailing-block call inside a `HeadExpr` rather than the enclosing block body.
    */
-  private validateMatchArms(arms: readonly MatchArm[], isCatchBlock: boolean): void {
-    if (this.inContract) return;
-
-    const topAlternatives: Pattern[] = [];
-    for (const arm of arms) {
-      this.flattenOrAlternatives(arm.pattern, topAlternatives);
+  private isHeadBraceContinuation(afterOffset: number, isCallTarget: boolean): boolean {
+    if (afterOffset <= 0) return false;
+    // Trailing-block calls exist ONLY inside `view` child blocks (SPEC §2.2.2), so outside
+    // `view` blocks a `{ ... }` following a call in a head is ALWAYS the `if`/`match`/`for` body.
+    if (isCallTarget && !this.inViewChildBlock) {
+      return false;
     }
 
-    let isClosedAdtMatch = isCatchBlock;
-    if (!isClosedAdtMatch) {
-      let sawConstructor = false;
-      let allConstructorsOpen = true;
-      for (const alt of topAlternatives) {
-        if (alt.kind === "ConstructorPat") {
-          sawConstructor = true;
-          const leafName = alt.path.segments[alt.path.segments.length - 1]!.name;
-          if (!this.openTypeVariants.has(leafName)) {
-            allConstructorsOpen = false;
-          }
-        }
-      }
-      isClosedAdtMatch = sawConstructor && !allConstructorsOpen;
+    const closeBrace = this.peek(afterOffset - 1);
+    const afterTok = this.peek(afterOffset);
+
+    // Contextual `key` is ONLY a head continuation inside `for <pat> in <HeadExpr>` on the same line!
+    if (
+      this.headKind === "for-iter" &&
+      afterTok.kind === "Ident" &&
+      afterTok.text === "key" &&
+      this.isSameLine(closeBrace.span.end.line, afterTok)
+    ) {
+      return true;
     }
 
-    if (!isClosedAdtMatch) return;
-
-    for (const alt of topAlternatives) {
-      if (alt.kind === "WildcardPat") {
-        throw new TautSyntaxError(
-          "WildcardOnAdtForbidden",
-          "Wildcard `_` is forbidden on closed domain ADTs and `error` types in executable code",
-          alt.span,
-          "Match every variant explicitly (use `Variant { .. }` to ignore payload fields of a specific variant).",
-        );
-      }
-      if (alt.kind === "VarPat") {
-        throw new TautSyntaxError(
-          "WildcardOnAdtForbidden",
-          `Unrestricted catch-all pattern '${alt.name.name}' cannot bypass the closed-ADT wildcard prohibition`,
-          alt.span,
-          "Match every variant explicitly instead of using a catch-all variable pattern.",
-        );
-      }
+    // Same-line `{` after `{ ... }`:
+    // - Empty struct literal `Foo {} { ... }`: always forbidden in `HeadExpr`.
+    // - Trailing-block call inside `view` child block (`if button(...) { "Pay" } { "Then" }`): forbidden.
+    if (afterTok.kind === "LBrace" && this.isSameLine(closeBrace.span.end.line, afterTok)) {
+      return true;
     }
+
+    const isContinuationOp =
+      INFIX_OR_POSTFIX_CONTINUATION.has(afterTok.kind) ||
+      (afterTok.kind === "Minus" && this.isSameLine(closeBrace.span.end.line, afterTok));
+
+    if (!isContinuationOp) {
+      return false;
+    }
+
+    // For empty struct literal `Foo {} == x`, always forbidden in HeadExpr.
+    if (!isCallTarget) {
+      return true;
+    }
+
+    // Inside `view` child blocks, reject call trailing-block continuations when a head body `{` follows.
+    return this.hasFollowingHeadBodyBrace(afterOffset);
   }
 
   // ==========================================================================
@@ -1910,27 +2008,27 @@ class Parser {
 
   private parseContractExpr(): Expr {
     const savedContract = this.inContract;
-    const savedHead = this.inHeadExpr;
+    const savedHead = this.headKind;
     const savedView = this.inViewChildBlock;
     this.inContract = true;
-    this.inHeadExpr = false;
+    this.headKind = null;
     this.inViewChildBlock = false;
     try {
       return this.parseExpr();
     } finally {
       this.inContract = savedContract;
-      this.inHeadExpr = savedHead;
+      this.headKind = savedHead;
       this.inViewChildBlock = savedView;
     }
   }
 
-  private parseHeadExpr(): Expr {
-    const savedHead = this.inHeadExpr;
-    this.inHeadExpr = true;
+  private parseHeadExpr(kind: Exclude<HeadKind, null>): Expr {
+    const savedHead = this.headKind;
+    this.headKind = kind;
     try {
       return this.parseExpr();
     } finally {
-      this.inHeadExpr = savedHead;
+      this.headKind = savedHead;
     }
   }
 
@@ -2227,13 +2325,13 @@ class Parser {
           break;
         }
         this.advance();
-        const savedHead = this.inHeadExpr;
-        this.inHeadExpr = false;
+        const savedHead = this.headKind;
+        this.headKind = null;
         let index: Expr;
         try {
           index = this.parseExpr();
         } finally {
-          this.inHeadExpr = savedHead;
+          this.headKind = savedHead;
         }
         const close = this.expect("RBracket", "']'");
         expr = {
@@ -2252,10 +2350,10 @@ class Parser {
   }
 
   private parseCallPostfix(callee: Expr): Expr {
-    this.expect("LParen", "'('");
-    const savedHead = this.inHeadExpr;
+    const openParen = this.expect("LParen", "'('");
+    const savedHead = this.headKind;
     const savedView = this.inViewChildBlock;
-    this.inHeadExpr = false;
+    this.headKind = null;
     this.inViewChildBlock = false;
 
     const args: CallArg[] = [];
@@ -2308,9 +2406,9 @@ class Parser {
         }
       }
       closeParen = this.expect("RParen", "')'");
-      this.checkTrailingComma("argument list", closeParen, args, hasTrailingComma, lastExpr);
+      this.checkTrailingComma("argument list", openParen, closeParen, args, hasTrailingComma, lastExpr);
     } finally {
-      this.inHeadExpr = savedHead;
+      this.headKind = savedHead;
       this.inViewChildBlock = savedView;
     }
 
@@ -2322,7 +2420,7 @@ class Parser {
       if (this.inHeadExpr) {
         // Check if this `{ ... }` is actually a trailing-block call inside `HeadExpr`
         const afterOffset = this.offsetAfterBalancedBraces(0);
-        if (this.isHeadBraceContinuation(afterOffset)) {
+        if (this.isHeadBraceContinuation(afterOffset, true)) {
           throw new TautSyntaxError(
             "HeadExprBraceForbidden",
             "Trailing-block calls are forbidden in unparenthesized `if`/`match`/`for`/`key` heads",
@@ -2354,7 +2452,7 @@ class Parser {
 
   private parseInvariantParamList(): IdentNode[] {
     if (this.check("LParen")) {
-      this.advance();
+      const open = this.advance();
       const params: IdentNode[] = [];
       let hasTrailingComma = false;
       while (!this.check("RParen") && !this.isAtEnd()) {
@@ -2367,7 +2465,7 @@ class Parser {
         }
       }
       const close = this.expect("RParen", "')'");
-      this.checkTrailingComma("invariant parameter list", close, params, hasTrailingComma);
+      this.checkTrailingComma("invariant parameter list", open, close, params, hasTrailingComma);
       return params;
     }
     return [this.expectParamIdent("invariant parameter")];
@@ -2560,8 +2658,8 @@ class Parser {
     if (t1.kind === "DotDot") return true;
     // `Foo { field: value }` is unambiguously a struct literal
     if (t1.kind === "Ident" && this.peek(2).kind === "Colon") return true;
-    // Empty `Foo {}` followed by same-line `{`/`-`, `key`, or infix/postfix operator
-    if (t1.kind === "RBrace" && this.isHeadBraceContinuation(2)) {
+    // Empty `Foo {}` followed by same-line `{`/`-`, `key` (in `for`), or infix/postfix operator
+    if (t1.kind === "RBrace" && this.isHeadBraceContinuation(2, false)) {
       return true;
     }
     return false;
@@ -2573,9 +2671,9 @@ class Parser {
     span: Span;
   } {
     const open = this.expect("LBrace", "'{'");
-    const savedHead = this.inHeadExpr;
+    const savedHead = this.headKind;
     const savedView = this.inViewChildBlock;
-    this.inHeadExpr = false;
+    this.headKind = null;
     this.inViewChildBlock = false;
 
     let spread: Expr | null = null;
@@ -2629,9 +2727,9 @@ class Parser {
       }
 
       close = this.expect("RBrace", "'}'");
-      this.checkTrailingComma(context, close, trackedItems, hasTrailingComma, lastExpr);
+      this.checkTrailingComma(context, open, close, trackedItems, hasTrailingComma, lastExpr);
     } finally {
-      this.inHeadExpr = savedHead;
+      this.headKind = savedHead;
       this.inViewChildBlock = savedView;
     }
 
@@ -2644,8 +2742,8 @@ class Parser {
 
   private parseParenOrTupleExpr(): Expr {
     const open = this.expect("LParen", "'('");
-    const savedHead = this.inHeadExpr;
-    this.inHeadExpr = false;
+    const savedHead = this.headKind;
+    this.headKind = null;
 
     const elements: Expr[] = [];
     let hasTrailingComma = false;
@@ -2667,6 +2765,7 @@ class Parser {
       if (sawComma) {
         this.checkTrailingComma(
           "tuple expression",
+          open,
           close,
           elements,
           hasTrailingComma,
@@ -2674,7 +2773,7 @@ class Parser {
         );
       }
     } finally {
-      this.inHeadExpr = savedHead;
+      this.headKind = savedHead;
     }
 
     const span = mergeSpan(open.span, close.span);
@@ -2689,8 +2788,8 @@ class Parser {
 
   private parseArrayExpr(): Expr {
     const open = this.expect("LBracket", "'['");
-    const savedHead = this.inHeadExpr;
-    this.inHeadExpr = false;
+    const savedHead = this.headKind;
+    this.headKind = null;
 
     const elements: Expr[] = [];
     let hasTrailingComma = false;
@@ -2709,13 +2808,14 @@ class Parser {
       close = this.expect("RBracket", "']'");
       this.checkTrailingComma(
         "array literal",
+        open,
         close,
         elements,
         hasTrailingComma,
         elements[elements.length - 1] ?? null,
       );
     } finally {
-      this.inHeadExpr = savedHead;
+      this.headKind = savedHead;
     }
 
     return {
@@ -2743,9 +2843,9 @@ class Parser {
 
   private parseBlockExpr(isViewBlock: boolean): BlockExpr {
     const open = this.expect("LBrace", "'{'");
-    const savedHead = this.inHeadExpr;
+    const savedHead = this.headKind;
     const savedView = this.inViewChildBlock;
-    this.inHeadExpr = false;
+    this.headKind = null;
     this.inViewChildBlock = isViewBlock;
 
     const rawStmts: Stmt[] = [];
@@ -2757,7 +2857,7 @@ class Parser {
       }
       close = this.expect("RBrace", "'}'");
     } finally {
-      this.inHeadExpr = savedHead;
+      this.headKind = savedHead;
       this.inViewChildBlock = savedView;
     }
 
@@ -2821,7 +2921,7 @@ class Parser {
 
   private parseIfExpr(): IfExpr {
     const kw = this.expect("KwIf", "'if'");
-    const condition = this.parseHeadExpr();
+    const condition = this.parseHeadExpr("if");
     const thenBranch = this.parseBlockExpr(this.inViewChildBlock);
 
     let elseBranch: IfExpr | BlockExpr | null = null;
@@ -2831,13 +2931,6 @@ class Parser {
       } else {
         elseBranch = this.parseBlockExpr(this.inViewChildBlock);
       }
-    } else if (this.check("LBrace") && this.isSameLine(thenBranch.span.end.line, this.peek())) {
-      throw new TautSyntaxError(
-        "HeadExprBraceForbidden",
-        "Unexpected `{` immediately following `if` block (possible unparenthesized struct literal or trailing-block call in `if` condition)",
-        this.peek().span,
-        "Wrap any struct literal or trailing-block call in `(...)`.",
-      );
     }
 
     const endSpan = elseBranch ? elseBranch.span : thenBranch.span;
@@ -2852,16 +2945,8 @@ class Parser {
 
   private parseMatchExpr(): MatchExpr {
     const kw = this.expect("KwMatch", "'match'");
-    const scrutinee = this.parseHeadExpr();
-    const { arms, span: bodySpan } = this.parseMatchBody(false);
-
-    if (this.check("LBrace") && this.isSameLine(bodySpan.end.line, this.peek())) {
-      throw new TautSyntaxError(
-        "HeadExprBraceForbidden",
-        "Unexpected `{` immediately following `match` block",
-        this.peek().span,
-      );
-    }
+    const scrutinee = this.parseHeadExpr("match");
+    const { arms, span: bodySpan } = this.parseMatchBody();
 
     return {
       kind: "MatchExpr",
@@ -2871,10 +2956,10 @@ class Parser {
     };
   }
 
-  private parseMatchBody(isCatchBlock: boolean): { arms: MatchArm[]; span: Span } {
+  private parseMatchBody(): { arms: MatchArm[]; span: Span } {
     const open = this.expect("LBrace", "'{'");
-    const savedHead = this.inHeadExpr;
-    this.inHeadExpr = false;
+    const savedHead = this.headKind;
+    this.headKind = null;
 
     const arms: MatchArm[] = [];
     let hasTrailingComma = false;
@@ -2900,16 +2985,9 @@ class Parser {
         }
       }
       close = this.expect("RBrace", "'}'");
-      this.checkTrailingComma("match arm list", close, arms, hasTrailingComma, lastBody);
-      if (!this.inContract) {
-        if (this.deferMatchChecks) {
-          this.pendingMatchChecks.push({ arms, isCatchBlock });
-        } else {
-          this.validateMatchArms(arms, isCatchBlock);
-        }
-      }
+      this.checkTrailingComma("match arm list", open, close, arms, hasTrailingComma, lastBody);
     } finally {
-      this.inHeadExpr = savedHead;
+      this.headKind = savedHead;
     }
 
     return { arms, span: mergeSpan(open.span, close.span) };
@@ -2919,25 +2997,16 @@ class Parser {
     const kw = this.expect("KwFor", "'for'");
     const pattern = this.parsePattern();
     this.expect("KwIn", "'in'");
-    const iterable = this.parseHeadExpr();
+    const iterable = this.parseHeadExpr("for-iter");
 
     // Contextual `key` ONLY after `for <pat> in <HeadExpr>` (SPEC §2.2.2)
     let key: Expr | null = null;
     if (this.isContextual("key")) {
       this.advance();
-      key = this.parseHeadExpr();
+      key = this.parseHeadExpr("for-key");
     }
 
     const body = this.parseBlockExpr(this.inViewChildBlock);
-
-    if (this.check("LBrace") && this.isSameLine(body.span.end.line, this.peek())) {
-      throw new TautSyntaxError(
-        "HeadExprBraceForbidden",
-        "Unexpected `{` immediately following `for` block (possible unparenthesized struct literal or trailing-block call in `for`/`key` head)",
-        this.peek().span,
-        "Wrap any struct literal or trailing-block call in `(...)` or `[...]`.",
-      );
-    }
 
     return {
       kind: "ForExpr",
@@ -2953,7 +3022,7 @@ class Parser {
     const kw = this.expect("KwTry", "'try'");
     const body = this.parseExpr();
     this.expect("KwCatch", "'catch'");
-    const { arms, span: catchSpan } = this.parseMatchBody(true);
+    const { arms, span: catchSpan } = this.parseMatchBody();
     return {
       kind: "TryExpr",
       body,
@@ -2964,7 +3033,7 @@ class Parser {
 
   private parseLambdaExpr(): Expr {
     const kw = this.expect("KwFn", "'fn'");
-    this.expect("LParen", "'('");
+    const open = this.expect("LParen", "'('");
     const params: LambdaParam[] = [];
     let hasTrailingComma = false;
 
@@ -2985,7 +3054,7 @@ class Parser {
       }
     }
     const close = this.expect("RParen", "')'");
-    this.checkTrailingComma("lambda parameter list", close, params, hasTrailingComma);
+    this.checkTrailingComma("lambda parameter list", open, close, params, hasTrailingComma);
 
     let returnType: TypeExpr | null = null;
     if (this.match("Arrow")) {
@@ -3018,7 +3087,6 @@ export function parseModule(source: string, options: ParseOptions = {}): Module 
   const tokens = tokenize(source);
   const parser = new Parser(tokens, {
     trailingCommaMode: options.trailingCommaMode ?? "error",
-    deferMatchChecks: true,
   });
   return parser.parseModule();
 }
@@ -3027,7 +3095,6 @@ export function parseModuleWithLints(source: string): ParseResult {
   const tokens = tokenize(source);
   const parser = new Parser(tokens, {
     trailingCommaMode: "collect",
-    deferMatchChecks: true,
   });
   const module = parser.parseModule();
   return { module, lints: parser.lints };

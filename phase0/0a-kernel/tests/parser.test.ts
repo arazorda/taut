@@ -951,102 +951,137 @@ describe("Adversarial rejections", () => {
     );
   });
 
-  test("rejects `_` and catch-all variables on closed domain ADTs & errors in executable code", () => {
-    expectSyntaxError(
-      () =>
-        parseModule(
-          wrapModule(`
-pub type Status = | Pending | Done
-pub fn f(s: Status) -> Int = {
-  match s {
-    Pending => 0,
-    _ => 1,
-  }
-}
-`),
-        ),
-      "WildcardOnAdtForbidden",
-    );
-
-    expectSyntaxError(
-      () =>
-        parseModule(
-          wrapModule(`
-pub type Status = | Pending | Done
-pub fn f(s: Status) -> Int = {
-  match s {
-    Pending => 0,
-    other => 1,
-  }
-}
-`),
-        ),
-      "WildcardOnAdtForbidden",
-    );
-
-    expectSyntaxError(
-      () =>
-        parseModule(
-          wrapModule(`
-pub type Status = | Pending | Done
-pub fn f(s: Status) -> Int = {
-  match s {
-    (Pending | _) => 0,
-  }
-}
-`),
-        ),
-      "WildcardOnAdtForbidden",
-    );
-
-    expectSyntaxError(
-      () =>
-        parseModule(
-          wrapModule(`
-pub error E = | A | B
-pub fn f() -> Int = {
-  try work() catch {
-    _ => 0,
-  }
-}
-`),
-        ),
-      "WildcardOnAdtForbidden",
-    );
-
-    // Allowed in contracts (`ensures`), open primitives, and `open type` wire enums (regardless of decl order!)
-    const valid = parseModule(
+  test("parses wildcard `_` and variable patterns cleanly (resolved-type closed-ADT ban enforced in typecheck.ts)", () => {
+    // Imported `open type` enum with constructor + `_` MUST parse cleanly (#25 item 7)
+    const mod = parseModule(
       wrapModule(`
-pub fn wire_code_before_decl(s: WireStatus) -> Int = {
+import Wire.Types
+pub fn wire_code(s: Types.WireStatus) -> Int = {
   match s {
     Active => 1,
     _ => 0,
-  }
-}
-
-pub open type WireStatus = | Active | Inactive
-
-pub fn wire_code(s: WireStatus) -> Int
-  ensures match outcome {
-    Ok(n) => n >= 0,
-    Fail(_) => false,
-  }
-= {
-  match s {
-    Active => 1,
-    _ => 0,
-  }
-}
-
-pub fn prim(n: Int) -> Int = {
-  match n {
-    0 => 1,
-    _ => 2,
   }
 }
 `),
     );
-    expect(valid.decls).toHaveLength(4);
+    expect(mod.decls).toHaveLength(1);
+  });
+
+  test("hardening #25/#35: match continuations, key outside for, duplicate clauses, sibling blocks, open-delim trailing commas, proto idents, IntTypeArg precision, surrogate spans", () => {
+    // 1. Continuations after `match f(x) { ... }` (`.id`, `?`, `+`, `-`, `|>`) and `key` outside `for`
+    expect(parseExpr("{ match f(x) { A => 1, B => 2 }.id }").kind).toBe("BlockExpr");
+    expect(parseExpr("{ match f(x) { A => 1, B => 2 }? }").kind).toBe("BlockExpr");
+    expect(parseExpr("{ match f(x) { A => 1, B => 2 } + 1 }").kind).toBe("BlockExpr");
+    expect(parseExpr("{ match f(x) { A => 1, B => 2 } - 1 }").kind).toBe("BlockExpr");
+    expect(parseExpr("{ match f(x) { A => 1, B => 2 } |> g }").kind).toBe("BlockExpr");
+    expect(parseExpr("{ match f(x) { A => 1, B => 2 } == Foo { a: 1 } }").kind).toBe("BlockExpr");
+    expect(parseExpr("{ match f(x) { A => 1, B => 2 } |> fn(v) => { v + 1 } }").kind).toBe("BlockExpr");
+
+    const forThenKey = parseExpr("{\n  for x in get_items() { work() }\n  key\n}");
+    expect(forThenKey.kind).toBe("BlockExpr");
+    if (forThenKey.kind === "BlockExpr") {
+      expect(forThenKey.stmts).toHaveLength(1);
+      expect(forThenKey.tail?.kind).toBe("VarExpr");
+    }
+
+    const ifThenKey = parseExpr("{\n  if ok() { fail E }\n  key\n}");
+    expect(ifThenKey.kind).toBe("BlockExpr");
+    if (ifThenKey.kind === "BlockExpr") {
+      expect(ifThenKey.stmts).toHaveLength(1);
+      expect(ifThenKey.tail?.kind).toBe("VarExpr");
+    }
+
+    // 2. Reject duplicate `fails`, `uses`, `decreases` signature clauses
+    expectSyntaxError(
+      () => parseModule(wrapModule("pub fn f() -> Int fails E1 fails E2 = { 1 }")),
+      "DuplicateClause",
+    );
+    expectSyntaxError(
+      () => parseModule(wrapModule("pub fn f() -> Int uses { A } uses { B } = { 1 }")),
+      "DuplicateClause",
+    );
+    expectSyntaxError(
+      () => parseModule(wrapModule("pub fn f(n: Int) -> Int decreases n decreases n = { n }")),
+      "DuplicateClause",
+    );
+    expectSyntaxError(
+      () => parseModule(wrapModule("pub let f: fn(Int) -> Int fails E1 fails E2 = h")),
+      "DuplicateClause",
+    );
+    expectSyntaxError(
+      () => parseModule(wrapModule("pub let f: fn(Int) -> Int uses { A } uses { B } = h")),
+      "DuplicateClause",
+    );
+    expectSyntaxError(
+      () => parseModule(wrapModule("foreign fn Js.go() -> Int uses { A } uses { B }")),
+      "DuplicateClause",
+    );
+
+    // 3. Same-line sibling blocks after `if` and `for`
+    const sibIf = parseExpr("{ if ok { fail E } { a: 1 } }");
+    if (sibIf.kind === "BlockExpr") {
+      expect(sibIf.stmts).toHaveLength(1);
+      expect(sibIf.tail?.kind).toBe("RecordLitExpr");
+    }
+    const sibIfCall = parseExpr("{ if ok() { fail E } { a: 1 } }");
+    if (sibIfCall.kind === "BlockExpr") {
+      expect(sibIfCall.stmts).toHaveLength(1);
+      expect(sibIfCall.tail?.kind).toBe("RecordLitExpr");
+    }
+    const sibFor = parseExpr("{ for x in xs {} { 2 } }");
+    if (sibFor.kind === "BlockExpr") {
+      expect(sibFor.stmts).toHaveLength(1);
+      expect(sibFor.tail?.kind).toBe("BlockExpr");
+    }
+
+    // 4. Opening-delimiter line breaks require trailing commas (`[\n1]`, `f(\n a: 1)`, `Foo {\n a: 1 }`)
+    expectSyntaxError(() => parseExpr("[\n1]"), "MissingTrailingComma");
+    expectSyntaxError(() => parseExpr("f(\n  a: 1)"), "MissingTrailingComma");
+    expectSyntaxError(() => parseExpr("Foo {\n  a: 1 }"), "MissingTrailingComma");
+    // Meanwhile `Ok(StockRow {\n  a: 1,\n})` and `Ok((\n  a,\n  b,\n))` stay valid!
+    expect(parseExpr("Ok(StockRow {\n  a: 1,\n})").kind).toBe("CallExpr");
+    expect(parseExpr("Ok((\n  a,\n  b,\n))").kind).toBe("CallExpr");
+
+    // 5. JS Object.prototype property names lex cleanly as ordinary `Ident`
+    const protoToks = tokenize("constructor x.toString __proto__ valueOf hasOwnProperty");
+    const identTexts = protoToks.filter((t) => t.kind === "Ident").map((t) => t.text);
+    expect(identTexts).toEqual([
+      "constructor",
+      "x",
+      "toString",
+      "__proto__",
+      "valueOf",
+      "hasOwnProperty",
+    ]);
+    const protoExpr = parseExpr("constructor(x.toString, __proto__)");
+    expect(protoExpr.kind).toBe("CallExpr");
+
+    // 6. Exact integer type arg digits without float64 rounding (`9_007_199_254_740_993`)
+    const bigScaleMod = parseModule(
+      wrapModule("pub let x: DecimalBig(9_007_199_254_740_993) = v"),
+    );
+    const decl = bigScaleMod.decls[0]!;
+    expect(decl.kind).toBe("LetDecl");
+    if (decl.kind === "LetDecl" && decl.type?.kind === "NamedType") {
+      const arg0 = decl.type.args[0]!;
+      expect(arg0.kind).toBe("IntTypeArg");
+      if (arg0.kind === "IntTypeArg") {
+        expect(arg0.digits).toBe("9007199254740993");
+        expect(arg0.bigintValue).toBe(9_007_199_254_740_993n);
+        expect(Number.isSafeInteger(arg0.value)).toBe(false);
+      }
+    }
+
+    // 7. Raw lone UTF-16 surrogates in quoted strings report non-empty [start, end) span
+    const highErr = expectSyntaxError(() => tokenize('"\uD800"'), "InvalidEscape");
+    expect(highErr.span.start.offset).toBe(1);
+    expect(highErr.span.end.offset).toBe(2);
+    expect(highErr.span.start.col).toBe(2);
+    expect(highErr.span.end.col).toBe(3);
+
+    const lowErr = expectSyntaxError(() => tokenize('"\uDC00"'), "InvalidEscape");
+    expect(lowErr.span.start.offset).toBe(1);
+    expect(lowErr.span.end.offset).toBe(2);
   });
 
   test("rejects malformed rest patterns, struct updates, angle-bracket generics, and bad numbers", () => {
