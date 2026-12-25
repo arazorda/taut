@@ -1702,4 +1702,201 @@ pub fn wide_wrap(x: WrapInt32) -> Int = {
       value: vInt(5),
     });
   });
+
+  test("Final Polish #89 (H1–H5): annotated let with FnType, container path narrowings, end-to-end ArrayBuilder, closure capture in contracts", () => {
+    // H2: annotated let containing FnType coerces sibling domain element!
+    const modH2 = compileAndCheck(`
+module H89.LetFn
+level L3
+realm shared
+
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+
+pub fn bad_let_fn(a: Usd, b: Usd) -> Bool = {
+  let t = (a - b, fn(x: Int) => x)
+  let q: (Usd, fn(Int) -> Int) = t
+  q.0 >= Usd.zero
+}
+`);
+    expectTrap(
+      () =>
+        runModuleFn(modH2, "bad_let_fn", [
+          vDomain("H89.LetFn", "Usd", vDecimal53(100, 2)),
+          vDomain("H89.LetFn", "Usd", vDecimal53(200, 2)),
+        ]),
+      "DomainBoundViolation",
+    );
+
+    // H3: container path narrowings on Array.concat & generic container return
+    const modH3 = compileAndCheck(`
+module H89.PathNarrow
+level L3
+realm shared
+import Core.Array
+
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+
+pub fn bad_concat(xs: Array(Usd), a: Usd, b: Usd) -> Bool = {
+  Array.concat(xs, ys: [a - b])[1] >= Usd.zero
+}
+
+pub fn snd(a: t, y: t) -> t = y
+
+pub fn bad_generic(xs: Array(Usd), a: Usd, b: Usd) -> Bool = {
+  snd(a: xs, y: [a - b])[0] >= Usd.zero
+}
+
+pub fn bad_generic_let(xs: Array(Usd), a: Usd, b: Usd) -> Bool = {
+  let ys = [a - b]
+  snd(a: xs, y: ys)[0] >= Usd.zero
+}
+`);
+    const u1 = vDomain("H89.PathNarrow", "Usd", vDecimal53(100, 2));
+    const u2 = vDomain("H89.PathNarrow", "Usd", vDecimal53(200, 2));
+    expectTrap(
+      () => runModuleFn(modH3, "bad_concat", [vArray([u1]), u1, u2]),
+      "DomainBoundViolation",
+    );
+    expectTrap(
+      () => runModuleFn(modH3, "bad_generic", [vArray([u1]), u1, u2]),
+      "DomainBoundViolation",
+    );
+    expectTrap(
+      () => runModuleFn(modH3, "bad_generic_let", [vArray([u1]), u1, u2]),
+      "DomainBoundViolation",
+    );
+
+    // H4: REAL end-to-end parse -> typecheck -> execute for ArrayBuilder.push/len & b.push/len
+    const modH4 = compileAndCheck(`
+module H89.BuildE2E
+level L3
+realm shared
+import Core.Array
+
+pub fn build_all() -> Array(Int) = {
+  Array.build(fn(b) => {
+    ArrayBuilder.push(b, 10)
+    b.push(20)
+    b.push(ArrayBuilder.len(b) + b.len + 26)
+  })
+}
+`);
+    expect(runModuleFn(modH4, "build_all", [])).toEqual({
+      ok: true,
+      value: vArray([vInt(10), vInt(20), vInt(30)]),
+    });
+
+    // H5: closure capturing executable numeric values invoked inside ensures / requires / fold invariant
+    const modH5 = compileAndCheck(`
+module H89.CapContract
+level L3
+realm shared
+import Core.Array
+
+pub fn call_in_ens(g: fn(Int) -> Int) -> Int
+  ensures outcome == Ok(g(1))
+= g(1)
+
+pub fn test_cap(k: Int) -> Int = {
+  call_in_ens(g: fn(x) => x + k)
+}
+
+pub fn test_usd_cap(xs: Array(Int), base: Int) -> Int = {
+  Array.fold(
+    xs,
+    init: 0,
+    invariant (i, acc) =>
+      Array.prefix_sum_by(xs, i, fn(x) => x + base) == acc + i * base,
+    step: fn(acc, x) => acc + x,
+  )
+}
+`);
+    expect(runModuleFn(modH5, "test_cap", [vInt(4)], { checkContracts: true })).toEqual({
+      ok: true,
+      value: vInt(5),
+    });
+    expect(
+      runModuleFn(modH5, "test_usd_cap", [vArray([vInt(10), vInt(20), vInt(30)]), vInt(7)], {
+        checkContracts: true,
+      }),
+    ).toEqual({ ok: true, value: vInt(60) });
+  });
+
+  test("Final Polish #89 (Perf #1, #2, #3, #4, #6): 22-level tuple DAG, 3,000-term + / && spines, 2,000-step Array(Usd) tail loop, 4,000-arm decimal match", () => {
+    // Perf #1: 22-level shared tuple DAG (zero O(2^22) tyMemoKey string blowup!)
+    const dagLines = ["module H89.TupleDag22", "level L3", "realm shared", "pub fn run() -> Int = {"];
+    dagLines.push("  let x0 = 1");
+    for (let i = 1; i <= 22; i++) dagLines.push(`  let x${i} = (x${i - 1}, x${i - 1})`);
+    dagLines.push("  x22.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0", "}");
+    const modDag22 = compileAndCheck(dagLines.join("\n"));
+    const td0 = performance.now();
+    const dagRes = runModuleFn(modDag22, "run", [], { checkContracts: true });
+    const td1 = performance.now();
+    expect(dagRes).toEqual({ ok: true, value: vInt(1) });
+    expect(td1 - td0).toBeLessThan(200);
+
+    // Perf #2: 3,000 chained `+` and `&&` terms (iterative left spine — zero RangeError!)
+    const plusTerms = Array.from({ length: 3000 }, () => "1").join(" + ");
+    const andTerms = Array.from({ length: 3000 }, () => "true").join(" && ");
+    const modSpines = compileAndCheck(`
+module H89.Spines
+level L3
+realm shared
+pub fn sum3000() -> Int = ${plusTerms}
+pub fn and3000() -> Bool = ${andTerms}
+`);
+    expect(runModuleFn(modSpines, "sum3000", [])).toEqual({ ok: true, value: vInt(3000) });
+    expect(runModuleFn(modSpines, "and3000", [])).toEqual({ ok: true, value: vBool(true) });
+
+    // Perf #3 & #4: 2,000-step Array(Usd) tail loop with `requires i >= 0` (O(1) per-step cache hit!)
+    const modTailArr = compileAndCheck(`
+module H89.TailArr
+level L3
+realm shared
+import Core.Array
+
+pub domain Usd = Decimal53(2) in 0.00d..=100_000.00d
+
+pub fn loop(xs: Array(Usd), i: Int) -> Int
+  requires i >= 0
+= {
+  if i == 0 {
+    Array.len(xs)
+  } else {
+    loop(xs: xs, i: i - 1)
+  }
+}
+`);
+    const usd2000 = vArray(
+      Array.from({ length: 2000 }, (_, i) => vDomain("H89.TailArr", "Usd", vDecimal53(i, 2))),
+    );
+    const tl0 = performance.now();
+    const tailRes = runModuleFn(modTailArr, "loop", [usd2000, vInt(2000)], { checkContracts: true });
+    const tl1 = performance.now();
+    expect(tailRes).toEqual({ ok: true, value: vInt(2000) });
+    expect(tl1 - tl0).toBeLessThan(200);
+
+    // Perf #6: 4,000-arm decimal match (O(1) Map lookup by canonical scaled coeff!)
+    const decArms = Array.from({ length: 4000 }, (_, i) => {
+      const whole = Math.floor(i / 100);
+      const frac = String(i % 100).padStart(2, "0");
+      return `    ${whole}.${frac}d => ${i},`;
+    }).join("\n");
+    const modDecMatch = compileAndCheck(`
+module H89.DecMatch4k
+level L3
+realm shared
+pub fn classify(d: Decimal53(2)) -> Int = {
+  match d {
+${decArms}
+    _ => -1,
+  }
+}
+`);
+    const dm0 = performance.now();
+    const dmRes = runModuleFn(modDecMatch, "classify", [vDecimal53(3999, 2)]);
+    const dm1 = performance.now();
+    expect(dmRes).toEqual({ ok: true, value: vInt(3999) });
+    expect(dm1 - dm0).toBeLessThan(100);
+  });
 });
