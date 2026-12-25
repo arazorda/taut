@@ -1,0 +1,1497 @@
+namespace taut_typecheck
+
+// Commit 44: Declaration validation (`check_project_decls`).
+// Validates `domain`, `opaque`, `struct`, `type`/`open type`, `error`, `cap`,
+// `fn`/`foreign fn` signatures (including positional `_`/`@commutative`, `where` traits,
+// `fails` error-type check, M2 `outcome`/`self` conflict), and top-level `let` value
+// cycles (direct + indirect through functions/lambdas/ctors) + deterministic init order.
+
+const INT53_MIN_STR: str = "-9007199254740991"
+const INT53_MAX_STR: str = "9007199254740991"
+const INT32_MIN_STR: str = "-2147483648"
+const INT32_MAX_STR: str = "2147483647"
+
+fn path_to_segs(ast: taut_syntax.Ast, path_id: u32) -> Vec<str> {
+    let p: view taut_syntax.Path = ast.paths[path_id.to_u64()]
+    let out: Vec<str> = Vec.with_capacity(p.segs.len.to_u64())
+    let i: u32 = 0u32
+    while i < p.segs.len {
+        out.push(ast.idents[(p.segs.start + i).to_u64()].name.clone())
+        i = i + 1u32
+    }
+    out
+}
+
+fn strip_underscores(s: view str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = s
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] != 95u8 {
+            out.push_byte(bytes[i])
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+fn has_attr(ast: taut_syntax.Ast, attrs: taut_syntax.SliceRange, target: view str) -> bool {
+    let i: u32 = 0u32
+    while i < attrs.len {
+        let a: view taut_syntax.Attr = ast.attrs[(attrs.start + i).to_u64()]
+        if ast.idents[a.name.to_u64()].name == target {
+            return true
+        }
+        i = i + 1u32
+    }
+    false
+}
+
+fn parse_big_or_zero(s: view str) -> taut_base.BigInt {
+    try {
+        taut_base.BigInt.from_str(s)?
+    } catch {
+        std.Malformed { .. } => taut_base.BigInt.zero(),
+    }
+}
+
+fn big_to_str(b: taut_base.BigInt) -> str {
+    try {
+        taut_base.BigInt.to_str(b)?
+    } catch {
+        std.Malformed { .. } => "0",
+    }
+}
+
+fn parse_scale_arg(
+    mut env: TypeEnv,
+    ast: taut_syntax.Ast,
+    file: view str,
+    name: view str,
+    args: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+    is_big: bool,
+) -> Option<u8> {
+    if args.len != 1u32 {
+        env.push_diag("InvalidDecimalScale", file, sp.line, sp.col, "'${name}' requires exactly one integer scale argument")
+        return Option.None
+    }
+    let a: view taut_syntax.TypeArg = ast.type_args[args.start.to_u64()]
+    if !a.is_int {
+        env.push_diag("InvalidDecimalScale", file, a.span.line, a.span.col, "'${name}' scale must be an integer literal")
+        return Option.None
+    }
+    let clean: str = strip_underscores(a.int_raw)
+    let big: taut_base.BigInt = try {
+        taut_base.BigInt.from_str(clean)?
+    } catch {
+        std.Malformed { .. } => {
+            env.push_diag("InvalidDecimalScale", file, a.span.line, a.span.col, "Invalid scale literal '${a.int_raw}'")
+            return Option.None
+        },
+    }
+    let val: i64 = try {
+        taut_base.BigInt.to_i64_checked(big)?
+    } catch {
+        std.Overflow => {
+            env.push_diag("InvalidDecimalScale", file, a.span.line, a.span.col, "Scale '${a.int_raw}' is out of range")
+            return Option.None
+        },
+    }
+    if is_big {
+        if val < 1i64 || val > 255i64 {
+            env.push_diag("InvalidDecimalScale", file, a.span.line, a.span.col, "DecimalBig scale must be >= 1, got ${val}")
+            return Option.None
+        }
+    } else {
+        if val < 1i64 || val > 6i64 {
+            env.push_diag("InvalidDecimalScale", file, a.span.line, a.span.col, "Decimal53 scale must be in 1..=6, got ${val}")
+            return Option.None
+        }
+    }
+    Option.Some(val.to_u8())
+}
+
+/// Evaluates a `domain` range bound (`Int`, `Int32`, `BigInt`, `Decimal53(s)`, `DecimalBig(s)`).
+fn eval_domain_bound(
+    mut env: TypeEnv,
+    ast: taut_syntax.Ast,
+    file: view str,
+    expr_id: u32,
+    base_str: view str,
+    has_scale: bool,
+    expected_scale: u8,
+) -> Option<taut_base.BigInt> {
+    let sp: taut_syntax.NodeSpan = ast.exprs[expr_id.to_u64()].span
+    let neg: bool = false
+    let cur_id: u32 = expr_id
+    match ast.exprs[cur_id.to_u64()].kind {
+        taut_syntax.ExprKind.Unary { op, operand } => {
+            if op == taut_syntax.UnOp.Neg {
+                neg = true
+                cur_id = operand
+            }
+        },
+        _ => {},
+    }
+    if !has_scale {
+        let raw_digits: str = match ast.exprs[cur_id.to_u64()].kind {
+            taut_syntax.ExprKind.IntLit { raw } => strip_underscores(raw),
+            _ => {
+                env.push_diag("InvalidDomainRange", file, sp.line, sp.col, "Expected integer literal bound for ${base_str} domain")
+                return Option.None
+            },
+        }
+        let mag: taut_base.BigInt = parse_big_or_zero(raw_digits)
+        let v: taut_base.BigInt = if neg && !taut_base.BigInt.is_zero(mag) { taut_base.BigInt.neg(mag) } else { mag }
+        if base_str == "Int" {
+            let min_i = parse_big_or_zero(INT53_MIN_STR)
+            let max_i = parse_big_or_zero(INT53_MAX_STR)
+            if taut_base.BigInt.cmp(v, min_i) < 0i32 || taut_base.BigInt.cmp(v, max_i) > 0i32 {
+                env.push_diag("InvalidDomainRange", file, sp.line, sp.col, "Int domain bound exceeds 53-bit range")
+                return Option.None
+            }
+        } else if base_str == "Int32" {
+            let min_32 = parse_big_or_zero(INT32_MIN_STR)
+            let max_32 = parse_big_or_zero(INT32_MAX_STR)
+            if taut_base.BigInt.cmp(v, min_32) < 0i32 || taut_base.BigInt.cmp(v, max_32) > 0i32 {
+                env.push_diag("InvalidDomainRange", file, sp.line, sp.col, "Int32 domain bound exceeds 32-bit range")
+                return Option.None
+            }
+        }
+        return Option.Some(v)
+    }
+    // Decimal bound (`Decimal53(s)` or `DecimalBig(s)`)
+    let raw_dec: view str = match ast.exprs[cur_id.to_u64()].kind {
+        taut_syntax.ExprKind.DecLit { raw } => raw,
+        _ => {
+            env.push_diag("InvalidDomainRange", file, sp.line, sp.col, "Expected decimal literal bound for ${base_str} domain")
+            return Option.None
+        },
+    }
+    let bytes: [u8] = raw_dec
+    let dot_pos: u64 = 0u64
+    let found_dot: bool = false
+    let digits_buf = std.bytes.Bytes.new()
+    let end_i: u64 = bytes.len()
+    if end_i > 0u64 && bytes[end_i - 1u64] == 100u8 { // trailing 'd'
+        end_i = end_i - 1u64
+    }
+    let i: u64 = 0u64
+    while i < end_i {
+        let b: u8 = bytes[i]
+        if b == 46u8 {
+            dot_pos = i
+            found_dot = true
+        } else if b != 95u8 {
+            digits_buf.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    if !found_dot {
+        env.push_diag("InvalidDomainRange", file, sp.line, sp.col, "Expected decimal point in bound '${raw_dec}'")
+        return Option.None
+    }
+    let frac_len: u64 = 0u64
+    let j: u64 = dot_pos + 1u64
+    while j < end_i {
+        if bytes[j] != 95u8 {
+            frac_len = frac_len + 1u64
+        }
+        j = j + 1u64
+    }
+    if frac_len != expected_scale.to_u64() {
+        env.push_diag("ScaleMismatch", file, sp.line, sp.col, "Domain bound scale ${frac_len} does not match expected scale ${expected_scale}")
+        return Option.None
+    }
+    let ds: str = try { digits_buf.to_str()? } catch { std.Malformed { .. } => "0" }
+    let mag: taut_base.BigInt = parse_big_or_zero(ds)
+    let v: taut_base.BigInt = if neg && !taut_base.BigInt.is_zero(mag) { taut_base.BigInt.neg(mag) } else { mag }
+    if base_str.starts_with("Decimal53") && !taut_base.BigInt.fits_int53(v) {
+        env.push_diag("InvalidDomainRange", file, sp.line, sp.col, "Decimal53 domain bound exceeds 53-bit range")
+        return Option.None
+    }
+    Option.Some(v)
+}
+
+/// Resolves a syntactic `TypeNode` to a `TypeId` in `env.pool`.
+fn resolve_type_node(
+    mut env: TypeEnv,
+    ast: taut_syntax.Ast,
+    cur_mod_idx: u32,
+    file: view str,
+    ty_id: u32,
+    mut type_params: Vec<str>,
+    mut param_var_ids: Vec<TypeId>,
+    allow_implicit_vars: bool,
+) -> TypeId {
+    if ty_id == taut_syntax.NO_ID {
+        return TY_UNIT
+    }
+    let node: view taut_syntax.TypeNode = ast.types[ty_id.to_u64()]
+    let sp: taut_syntax.NodeSpan = node.span
+    match node.kind {
+        taut_syntax.TypeKind.Var { name } => {
+            let vname: view str = ast.idents[name.to_u64()].name
+            let i: u64 = 0u64
+            while i < type_params.len() {
+                if type_params[i] == vname {
+                    return param_var_ids[i]
+                }
+                i = i + 1u64
+            }
+            if !allow_implicit_vars {
+                env.push_diag("UnknownType", file, sp.line, sp.col, "Unknown type '${vname}'")
+                return TY_NEVER
+            }
+            // Allow implicit lowercase type variable in fn signatures.
+            let tv: TypeId = env.pool.mk_type_var(vname, false)
+            type_params.push(vname.to_owned())
+            param_var_ids.push(tv)
+            tv
+        },
+        taut_syntax.TypeKind.Tuple { elems } => {
+            let ids: Vec<TypeId> = Vec.with_capacity(elems.len.to_u64())
+            let i: u32 = 0u32
+            while i < elems.len {
+                let eid: u32 = ast.id_pool[(elems.start + i).to_u64()]
+                ids.push(resolve_type_node(mut env, ast, cur_mod_idx, file, eid, mut type_params, mut param_var_ids, allow_implicit_vars))
+                i = i + 1u32
+            }
+            env.pool.mk_tuple(ids.view_of())
+        },
+        taut_syntax.TypeKind.Record { fields } => {
+            let entries: Vec<FieldEntry> = Vec.with_capacity(fields.len.to_u64())
+            let seen: std.Set<str> = std.Set.new()
+            let i: u32 = 0u32
+            while i < fields.len {
+                let f: view taut_syntax.FieldDecl = ast.field_decls[(fields.start + i).to_u64()]
+                let fname: view str = ast.idents[f.name.to_u64()].name
+                if seen.contains(fname.to_owned()) {
+                    env.push_diag("DuplicateField", file, f.span.line, f.span.col, "Duplicate field '${fname}'")
+                } else {
+                    let _ = seen.insert(fname.to_owned())
+                }
+                let fty: TypeId = resolve_type_node(mut env, ast, cur_mod_idx, file, f.ty, mut type_params, mut param_var_ids, allow_implicit_vars)
+                let sym: taut_base.Sym = env.interner.intern(fname)
+                entries.push(FieldEntry { name: sym, ty: fty })
+                i = i + 1u32
+            }
+            env.pool.mk_record(entries.view_of())
+        },
+        taut_syntax.TypeKind.FnTy { params, ret, fails, uses } => {
+            let ptys: Vec<TypeId> = Vec.with_capacity(params.len.to_u64())
+            let i: u32 = 0u32
+            while i < params.len {
+                let pid: u32 = ast.id_pool[(params.start + i).to_u64()]
+                ptys.push(resolve_type_node(mut env, ast, cur_mod_idx, file, pid, mut type_params, mut param_var_ids, allow_implicit_vars))
+                i = i + 1u32
+            }
+            let rty: TypeId = resolve_type_node(mut env, ast, cur_mod_idx, file, ret, mut type_params, mut param_var_ids, allow_implicit_vars)
+            let ftys: Vec<TypeId> = Vec.new()
+            let fi: u32 = 0u32
+            while fi < fails.len {
+                let fp: u32 = ast.id_pool[(fails.start + fi).to_u64()]
+                let segs: Vec<str> = path_to_segs(ast, fp)
+                let lk: SymbolLookup = resolve_symbol_path(env, cur_mod_idx, segs)
+                if lk.found && !lk.is_private && lk.kind == DECL_KIND_ERROR {
+                    ftys.push(env.pool.mk_error(env.errors[lk.idx.to_u64()].def))
+                }
+                fi = fi + 1u32
+            }
+            let empty_uses: Vec<u32> = Vec.new()
+            let _ = uses
+            env.pool.mk_fn(ptys.view_of(), rty, ftys.view_of(), empty_uses.view_of(), RegionSetId { raw: 0u32 })
+        },
+        taut_syntax.TypeKind.Named { path, args } => {
+            let segs: Vec<str> = path_to_segs(ast, path)
+            // Single-segment built-ins & type params
+            if segs.len() == 1u64 {
+                let name: view str = segs[0u64]
+                // Check generic type param first
+                let ti: u64 = 0u64
+                while ti < type_params.len() {
+                    if type_params[ti] == name {
+                        if args.len != 0u32 {
+                            env.push_diag("TypeArityMismatch", file, sp.line, sp.col, "Type parameter '${name}' takes 0 arguments")
+                        }
+                        return param_var_ids[ti]
+                    }
+                    ti = ti + 1u64
+                }
+                if name == "Int" {
+                    if args.len != 0u32 { env.push_diag("TypeArityMismatch", file, sp.line, sp.col, "'Int' takes 0 type arguments") }
+                    return TY_INT
+                }
+                if name == "Int32" {
+                    if args.len != 0u32 { env.push_diag("TypeArityMismatch", file, sp.line, sp.col, "'Int32' takes 0 type arguments") }
+                    return TY_INT32
+                }
+                if name == "WrapInt32" {
+                    if args.len != 0u32 { env.push_diag("TypeArityMismatch", file, sp.line, sp.col, "'WrapInt32' takes 0 type arguments") }
+                    return TY_WRAP_INT32
+                }
+                if name == "BigInt" {
+                    if args.len != 0u32 { env.push_diag("TypeArityMismatch", file, sp.line, sp.col, "'BigInt' takes 0 type arguments") }
+                    return TY_BIGINT
+                }
+                if name == "Float64" {
+                    if args.len != 0u32 { env.push_diag("TypeArityMismatch", file, sp.line, sp.col, "'Float64' takes 0 type arguments") }
+                    return TY_FLOAT64
+                }
+                if name == "FiniteFloat" {
+                    if args.len != 0u32 { env.push_diag("TypeArityMismatch", file, sp.line, sp.col, "'FiniteFloat' takes 0 type arguments") }
+                    return TY_FINITE_FLOAT
+                }
+                if name == "Bool" {
+                    if args.len != 0u32 { env.push_diag("TypeArityMismatch", file, sp.line, sp.col, "'Bool' takes 0 type arguments") }
+                    return TY_BOOL
+                }
+                if name == "Text" {
+                    if args.len != 0u32 { env.push_diag("TypeArityMismatch", file, sp.line, sp.col, "'Text' takes 0 type arguments") }
+                    return TY_TEXT
+                }
+                if name == "StaticText" {
+                    if args.len != 0u32 { env.push_diag("TypeArityMismatch", file, sp.line, sp.col, "'StaticText' takes 0 type arguments") }
+                    return TY_STATIC_TEXT
+                }
+                if name == "Unit" {
+                    if args.len != 0u32 { env.push_diag("TypeArityMismatch", file, sp.line, sp.col, "'Unit' takes 0 type arguments") }
+                    return TY_UNIT
+                }
+                if name == "Never" {
+                    if args.len != 0u32 { env.push_diag("TypeArityMismatch", file, sp.line, sp.col, "'Never' takes 0 type arguments") }
+                    return TY_NEVER
+                }
+                if name == "RoundingMode" {
+                    if args.len != 0u32 { env.push_diag("TypeArityMismatch", file, sp.line, sp.col, "'RoundingMode' takes 0 type arguments") }
+                    return TY_ROUNDING_MODE
+                }
+                if name == "Decimal53" {
+                    match parse_scale_arg(mut env, ast, file, "Decimal53", args, sp, false) {
+                        Option.Some(sc) => return env.pool.mk_decimal53(sc),
+                        Option.None => return TY_NEVER,
+                    }
+                }
+                if name == "DecimalBig" {
+                    match parse_scale_arg(mut env, ast, file, "DecimalBig", args, sp, true) {
+                        Option.Some(sc) => return env.pool.mk_decimal_big(sc),
+                        Option.None => return TY_NEVER,
+                    }
+                }
+                if name == "Array" {
+                    if args.len != 1u32 {
+                        env.push_diag("TypeArityMismatch", file, sp.line, sp.col, "'Array' expects 1 type argument, got ${args.len}")
+                        return TY_NEVER
+                    }
+                    let a0: view taut_syntax.TypeArg = ast.type_args[args.start.to_u64()]
+                    let elem: TypeId = if a0.is_int {
+                        env.push_diag("TypeMismatch", file, a0.span.line, a0.span.col, "'Array' argument must be a type")
+                        TY_NEVER
+                    } else {
+                        resolve_type_node(mut env, ast, cur_mod_idx, file, a0.ty, mut type_params, mut param_var_ids, allow_implicit_vars)
+                    }
+                    return env.pool.mk_array(elem)
+                }
+                if name == "Secret" {
+                    if args.len != 1u32 {
+                        env.push_diag("TypeArityMismatch", file, sp.line, sp.col, "'Secret' expects 1 type argument, got ${args.len}")
+                        return TY_NEVER
+                    }
+                    let a0: view taut_syntax.TypeArg = ast.type_args[args.start.to_u64()]
+                    let inner: TypeId = if a0.is_int { TY_NEVER } else { resolve_type_node(mut env, ast, cur_mod_idx, file, a0.ty, mut type_params, mut param_var_ids, allow_implicit_vars) }
+                    return env.pool.mk_secret(inner)
+                }
+            }
+            // User nominal declaration (local or imported)
+            let lk: SymbolLookup = resolve_symbol_path(env, cur_mod_idx, segs)
+            let pstr: str = taut_syntax.Ast.path_str(ast, path)
+            if lk.ambiguous {
+                env.push_diag("AmbiguousModule", file, sp.line, sp.col, "Ambiguous module qualifier in type '${pstr}'")
+                return TY_NEVER
+            }
+            if !lk.found {
+                env.push_diag("UnknownType", file, sp.line, sp.col, "Unknown type '${pstr}'")
+                return TY_NEVER
+            }
+            if lk.is_private {
+                env.push_diag("PrivateSymbolAccess", file, sp.line, sp.col, "Cannot access private type '${pstr}'")
+                return TY_NEVER
+            }
+            let rargs: Vec<TypeId> = Vec.with_capacity(args.len.to_u64())
+            let ai: u32 = 0u32
+            while ai < args.len {
+                let ta: view taut_syntax.TypeArg = ast.type_args[(args.start + ai).to_u64()]
+                if ta.is_int {
+                    env.push_diag("TypeMismatch", file, ta.span.line, ta.span.col, "Unexpected integer type argument '${ta.int_raw}'")
+                    rargs.push(TY_NEVER)
+                } else {
+                    rargs.push(resolve_type_node(mut env, ast, cur_mod_idx, file, ta.ty, mut type_params, mut param_var_ids, allow_implicit_vars))
+                }
+                ai = ai + 1u32
+            }
+            if lk.kind == DECL_KIND_DOMAIN {
+                if args.len != 0u32 {
+                    env.push_diag("TypeArityMismatch", file, sp.line, sp.col, "Domain '${pstr}' takes 0 type arguments")
+                }
+                return env.pool.mk_domain(env.domains[lk.idx.to_u64()].def, false)
+            }
+            if lk.kind == DECL_KIND_OPAQUE {
+                let op: view OpaqueInfo = env.opaques[lk.idx.to_u64()]
+                if args.len.to_u64() != op.type_params.len() {
+                    env.push_diag("TypeArityMismatch", file, sp.line, sp.col, "Opaque type '${pstr}' expects ${op.type_params.len()} type argument(s), got ${args.len}")
+                }
+                return env.pool.mk_opaque(op.def, rargs.view_of())
+            }
+            if lk.kind == DECL_KIND_STRUCT {
+                let st: view StructInfo = env.structs[lk.idx.to_u64()]
+                if args.len.to_u64() != st.type_params.len() {
+                    env.push_diag("TypeArityMismatch", file, sp.line, sp.col, "Struct '${pstr}' expects ${st.type_params.len()} type argument(s), got ${args.len}")
+                }
+                return env.pool.mk_struct(st.def, rargs.view_of())
+            }
+            if lk.kind == DECL_KIND_ADT {
+                let ad: view AdtInfo = env.adts[lk.idx.to_u64()]
+                if args.len.to_u64() != ad.type_params.len() {
+                    env.push_diag("TypeArityMismatch", file, sp.line, sp.col, "Type '${pstr}' expects ${ad.type_params.len()} type argument(s), got ${args.len}")
+                }
+                return env.pool.mk_adt(ad.def, rargs.view_of(), ad.is_open)
+            }
+            if lk.kind == DECL_KIND_ERROR {
+                if args.len != 0u32 {
+                    env.push_diag("TypeArityMismatch", file, sp.line, sp.col, "Error '${pstr}' takes 0 type arguments")
+                }
+                return env.pool.mk_error(env.errors[lk.idx.to_u64()].def)
+            }
+            env.push_diag("UnknownType", file, sp.line, sp.col, "'${pstr}' is not a type")
+            TY_NEVER
+        },
+    }
+}
+
+/// Collects all local identifier references in an expression (used for indirect top-level `let` cycles).
+fn collect_expr_refs(
+    ast: taut_syntax.Ast,
+    expr_id: u32,
+    mut refs: std.Set<str>,
+) {
+    if expr_id == taut_syntax.NO_ID {
+        return
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => {
+            let _ = refs.insert(ast.idents[name.to_u64()].name.clone())
+        },
+        taut_syntax.ExprKind.PathExpr { path } => {
+            let p: view taut_syntax.Path = ast.paths[path.to_u64()]
+            if p.segs.len == 1u32 {
+                let _ = refs.insert(ast.idents[p.segs.start.to_u64()].name.clone())
+            }
+        },
+        taut_syntax.ExprKind.Paren { inner } => collect_expr_refs(ast, inner, mut refs),
+        taut_syntax.ExprKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                collect_expr_refs(ast, ast.id_pool[(elems.start + i).to_u64()], mut refs)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.ExprKind.Array { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                collect_expr_refs(ast, ast.id_pool[(elems.start + i).to_u64()], mut refs)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.ExprKind.RecordLit { spread, fields } => {
+            collect_expr_refs(ast, spread, mut refs)
+            let i: u32 = 0u32
+            while i < fields.len {
+                let f: view taut_syntax.FieldInit = ast.field_inits[(fields.start + i).to_u64()]
+                collect_expr_refs(ast, f.value, mut refs)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.ExprKind.StructLit { path: _, spread, fields } => {
+            collect_expr_refs(ast, spread, mut refs)
+            let i: u32 = 0u32
+            while i < fields.len {
+                let f: view taut_syntax.FieldInit = ast.field_inits[(fields.start + i).to_u64()]
+                collect_expr_refs(ast, f.value, mut refs)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.ExprKind.Unary { op: _, operand } => collect_expr_refs(ast, operand, mut refs),
+        taut_syntax.ExprKind.Binary { op: _, left, right } => {
+            collect_expr_refs(ast, left, mut refs)
+            collect_expr_refs(ast, right, mut refs)
+        },
+        taut_syntax.ExprKind.Pipe { left, right } => {
+            collect_expr_refs(ast, left, mut refs)
+            collect_expr_refs(ast, right, mut refs)
+        },
+        taut_syntax.ExprKind.Field { target, field: _ } => collect_expr_refs(ast, target, mut refs),
+        taut_syntax.ExprKind.TupleIndex { target, index: _ } => collect_expr_refs(ast, target, mut refs),
+        taut_syntax.ExprKind.Index { target, index } => {
+            collect_expr_refs(ast, target, mut refs)
+            collect_expr_refs(ast, index, mut refs)
+        },
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            collect_expr_refs(ast, callee, mut refs)
+            let i: u32 = 0u32
+            while i < args.len {
+                let a: view taut_syntax.CallArg = ast.call_args[(args.start + i).to_u64()]
+                collect_expr_refs(ast, a.value, mut refs)
+                i = i + 1u32
+            }
+            collect_expr_refs(ast, trailing_block, mut refs)
+        },
+        taut_syntax.ExprKind.Await { target } => collect_expr_refs(ast, target, mut refs),
+        taut_syntax.ExprKind.TryProp { target } => collect_expr_refs(ast, target, mut refs),
+        taut_syntax.ExprKind.Fail { error } => collect_expr_refs(ast, error, mut refs),
+        taut_syntax.ExprKind.Block { stmts, tail, is_view: _ } => {
+            let i: u32 = 0u32
+            while i < stmts.len {
+                let st: view taut_syntax.StmtNode = ast.stmts[(stmts.start + i).to_u64()]
+                match st.kind {
+                    taut_syntax.StmtKind.Let { pat: _, ty: _, value } => collect_expr_refs(ast, value, mut refs),
+                    taut_syntax.StmtKind.Expr { expr } => collect_expr_refs(ast, expr, mut refs),
+                }
+                i = i + 1u32
+            }
+            collect_expr_refs(ast, tail, mut refs)
+        },
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            collect_expr_refs(ast, cond, mut refs)
+            collect_expr_refs(ast, then_blk, mut refs)
+            collect_expr_refs(ast, else_expr, mut refs)
+        },
+        taut_syntax.ExprKind.Match { scrutinee, arms } => {
+            collect_expr_refs(ast, scrutinee, mut refs)
+            let i: u32 = 0u32
+            while i < arms.len {
+                let arm: view taut_syntax.MatchArm = ast.match_arms[(arms.start + i).to_u64()]
+                collect_expr_refs(ast, arm.body, mut refs)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.ExprKind.For { pat: _, iter, key, body } => {
+            collect_expr_refs(ast, iter, mut refs)
+            collect_expr_refs(ast, key, mut refs)
+            collect_expr_refs(ast, body, mut refs)
+        },
+        taut_syntax.ExprKind.TryCatch { body, arms } => {
+            collect_expr_refs(ast, body, mut refs)
+            let i: u32 = 0u32
+            while i < arms.len {
+                let arm: view taut_syntax.MatchArm = ast.match_arms[(arms.start + i).to_u64()]
+                collect_expr_refs(ast, arm.body, mut refs)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.ExprKind.Lambda { params: _, ret: _, body } => collect_expr_refs(ast, body, mut refs),
+        _ => {},
+    }
+}
+
+fn check_top_level_lets_order(
+    mut env: TypeEnv,
+    mod_idx: u32,
+    ast: taut_syntax.Ast,
+) {
+    let m: view ModuleEnv = env.modules[mod_idx.to_u64()]
+    let file: str = m.path.clone()
+    let let_names: Vec<str> = Vec.new()
+    let let_name_to_node: std.Map<str, u64> = std.Map.new()
+    let let_exprs: Vec<u32> = Vec.new()
+    let li: u64 = 0u64
+    while li < m.let_ids.len() {
+        let info: view LetInfo = env.lets[m.let_ids[li].to_u64()]
+        let_name_to_node.insert(info.name.clone(), li)
+        let_names.push(info.name.clone())
+        let_exprs.push(info.value_expr)
+        li = li + 1u64
+    }
+    let fn_refs: std.Map<str, Vec<str>> = std.Map.new()
+    let fi: u64 = 0u64
+    while fi < m.fn_ids.len() {
+        let finfo: view FnInfo = env.fns[m.fn_ids[fi].to_u64()]
+        let rset: std.Set<str> = std.Set.new()
+        collect_expr_refs(ast, finfo.body_expr, mut rset)
+        let rv: Vec<str> = Vec.new()
+        for rn in rset.items_view() {
+            rv.push(rn.clone())
+        }
+        fn_refs.insert(finfo.name.clone(), move rv)
+        fi = fi + 1u64
+    }
+    let n: u64 = let_names.len()
+    // Build transitive `let -> let` dependency lists via local `fn` bodies too.
+    let deps: Vec<Vec<u64>> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let seen_syms: std.Set<str> = std.Set.new()
+        let direct: std.Set<str> = std.Set.new()
+        collect_expr_refs(ast, let_exprs[i], mut direct)
+        let work: Vec<str> = Vec.new()
+        for s in direct.items_view() {
+            let ss: str = s.clone()
+            let _ = seen_syms.insert(ss.clone())
+            work.push(ss)
+        }
+        let dlist: Vec<u64> = Vec.new()
+        let seen_deps: std.Set<u64> = std.Set.new()
+        let wi: u64 = 0u64
+        while wi < work.len() {
+            let sym: str = work[wi].clone()
+            wi = wi + 1u64
+            match let_name_to_node.get_view(sym) {
+                Option.Some(tidx) => {
+                    let t: u64 = tidx.to_owned()
+                    if !seen_deps.contains(t) {
+                        let _ = seen_deps.insert(t)
+                        dlist.push(t)
+                    }
+                },
+                Option.None => {},
+            }
+            match fn_refs.get_view(sym) {
+                Option.Some(callees) => {
+                    let ci: u64 = 0u64
+                    while ci < callees.len() {
+                        let c: str = callees[ci].clone()
+                        if !seen_syms.contains(c) {
+                            let _ = seen_syms.insert(c.clone())
+                            work.push(c)
+                        }
+                        ci = ci + 1u64
+                    }
+                },
+                Option.None => {},
+            }
+        }
+        deps.push(move dlist)
+        i = i + 1u64
+    }
+
+    // 3-color DFS post-order produces dependencies-first topological order + catches cycles.
+    let color: Vec<u8> = Vec.with_capacity(n)
+    let ci0: u64 = 0u64
+    while ci0 < n {
+        color.push(0u8)
+        ci0 = ci0 + 1u64
+    }
+    let order: Vec<str> = Vec.new()
+    let has_cycle: bool = false
+    let root_i: u64 = 0u64
+    while root_i < n {
+        if color[root_i] == 0u8 {
+            let cyc: bool = let_dfs(root_i, deps, let_names, mut color, mut order)
+            if cyc {
+                has_cycle = true
+            }
+        }
+        root_i = root_i + 1u64
+    }
+    if has_cycle {
+        env.push_diag("CyclicTopLevelValue", file, 1u32, 1u32, "Cyclic top-level 'let' dependency detected")
+    } else {
+        env.modules[mod_idx.to_u64()].top_level_let_order = order
+    }
+}
+
+fn let_dfs(
+    u: u64,
+    deps: Vec<Vec<u64>>,
+    names: Vec<str>,
+    mut color: Vec<u8>,
+    mut order: Vec<str>,
+) -> bool {
+    color[u] = 1u8
+    let dlist: view Vec<u64> = deps[u]
+    let i: u64 = 0u64
+    let cyc: bool = false
+    while i < dlist.len() {
+        let v: u64 = dlist[i]
+        if color[v] == 1u8 {
+            cyc = true
+        } else if color[v] == 0u8 {
+            if let_dfs(v, deps, names, mut color, mut order) {
+                cyc = true
+            }
+        }
+        i = i + 1u64
+    }
+    color[u] = 2u8
+    order.push(names[u].clone())
+    cyc
+}
+
+fn register_variant_list(
+    mut env: TypeEnv,
+    ast: taut_syntax.Ast,
+    cur_mod_idx: u32,
+    file: view str,
+    owner_name: view str,
+    variants_sr: taut_syntax.SliceRange,
+    mut type_params: Vec<str>,
+    mut param_var_ids: Vec<TypeId>,
+    mut payload_tys: Vec<TypeId>,
+) -> Vec<VariantInfo> {
+    let out: Vec<VariantInfo> = Vec.with_capacity(variants_sr.len.to_u64())
+    let seen: std.Set<str> = std.Set.new()
+    let vi: u32 = 0u32
+    while vi < variants_sr.len {
+        let v: view taut_syntax.VariantDecl = ast.variants[(variants_sr.start + vi).to_u64()]
+        let vname: view str = ast.idents[v.name.to_u64()].name
+        if seen.contains(vname.to_owned()) {
+            env.push_diag("DuplicateVariantName", file, v.span.line, v.span.col, "Duplicate variant '${vname}' in '${owner_name}'")
+        } else {
+            let _ = seen.insert(vname.to_owned())
+        }
+        let tuple_types: Vec<TypeId> = Vec.new()
+        let field_names: Vec<str> = Vec.new()
+        let field_types: Vec<TypeId> = Vec.new()
+        if v.is_tuple {
+            let ti: u32 = 0u32
+            while ti < v.tuple_types.len {
+                let tid: u32 = ast.id_pool[(v.tuple_types.start + ti).to_u64()]
+                let rty: TypeId = resolve_type_node(mut env, ast, cur_mod_idx, file, tid, mut type_params, mut param_var_ids, false)
+                tuple_types.push(rty)
+                payload_tys.push(rty)
+                ti = ti + 1u32
+            }
+        } else if v.is_record {
+            let seen_f: std.Set<str> = std.Set.new()
+            let fi: u32 = 0u32
+            while fi < v.record_fields.len {
+                let fd: view taut_syntax.FieldDecl = ast.field_decls[(v.record_fields.start + fi).to_u64()]
+                let fname: view str = ast.idents[fd.name.to_u64()].name
+                if seen_f.contains(fname.to_owned()) {
+                    env.push_diag("DuplicateField", file, fd.span.line, fd.span.col, "Duplicate field '${fname}' in variant '${vname}'")
+                } else {
+                    let _ = seen_f.insert(fname.to_owned())
+                }
+                let rty: TypeId = resolve_type_node(mut env, ast, cur_mod_idx, file, fd.ty, mut type_params, mut param_var_ids, false)
+                field_names.push(fname.to_owned())
+                field_types.push(rty)
+                payload_tys.push(rty)
+                fi = fi + 1u32
+            }
+        }
+        out.push(VariantInfo {
+            name: vname.to_owned(),
+            is_tuple: v.is_tuple,
+            is_record: v.is_record,
+            tuple_types,
+            field_names,
+            field_types,
+        })
+        vi = vi + 1u32
+    }
+    out
+}
+
+fn extract_var_ids(pool: TypePool, tvars: Vec<TypeId>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(tvars.len())
+    let i: u64 = 0u64
+    while i < tvars.len() {
+        match pool.kind(tvars[i]) {
+            TypeKind.TypeVar { id, is_infer: _ } => out.push(id),
+            _ => {},
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Checks all declarations across all `.tt` files under `<project_root>/src`.
+pub fn check_project_decls(root: view str) -> TypeEnv needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rel_paths: Vec<str> = taut_core.collect_tt_files(root)?
+    let file_contents: Vec<str> = Vec.with_capacity(rel_paths.len())
+    let i: u64 = 0u64
+    while i < rel_paths.len() {
+        let abs: str = "${root}/${rel_paths[i]}"
+        let text: str = try {
+            std.sys.Fs.read_text(abs)?
+        } catch {
+            std.Malformed { .. } => {
+                let env = TypeEnv.new()
+                env.push_diag("UnexpectedChar", rel_paths[i], 1u32, 1u32, "File is not valid UTF-8")
+                return env
+            },
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        file_contents.push(text)
+        i = i + 1u64
+    }
+    check_files_decls(rel_paths, file_contents)
+}
+
+/// Checks all declarations from in-memory `(rel_path, source)` pairs (pure; used by unit tests).
+pub fn check_files_decls(rel_paths: Vec<str>, contents: Vec<str>) -> TypeEnv {
+    let env = TypeEnv.new()
+    // 1. Run Commit 43 resolver first for module path, cycle, realm, and duplicate-decl checks.
+    let pairs: Vec<(str, str)> = Vec.with_capacity(rel_paths.len())
+    let ri0: u64 = 0u64
+    while ri0 < rel_paths.len() {
+        pairs.push((rel_paths[ri0].clone(), contents[ri0].clone()))
+        ri0 = ri0 + 1u64
+    }
+    let graph: taut_core.ModuleGraph = taut_core.resolve_files(pairs)
+    if graph.diagnostics.len() > 0u64 {
+        let di: u64 = 0u64
+        while di < graph.diagnostics.len() {
+            let d: view taut_core.ResolveDiag = graph.diagnostics[di]
+            env.push_diag(d.code, d.file, d.line, d.col, d.message)
+            di = di + 1u64
+        }
+        return env
+    }
+
+    // 2. Parse each file cleanly into `asts` and build path -> index map.
+    let asts: Vec<taut_syntax.Ast> = Vec.with_capacity(rel_paths.len())
+    let path_to_ast: std.Map<str, u64> = std.Map.new()
+    let pi: u64 = 0u64
+    while pi < rel_paths.len() {
+        let norm: str = taut_core.normalize_rel_path(rel_paths[pi])
+        let ast: taut_syntax.Ast = try {
+            taut_syntax.parse_module(contents[pi], false)?
+        } catch {
+            taut_syntax.SyntaxDiag { code, message, line, col, start: _, end: _, hint: _ } => {
+                env.push_diag(taut_syntax.SyntaxCode.as_str(code), norm, line, col, message)
+                return env
+            },
+        }
+        path_to_ast.insert(norm, pi)
+        asts.push(move ast)
+        pi = pi + 1u64
+    }
+
+    // 3. Pass 1: Register all modules & nominal DefIds in deterministic `topo_order`.
+    let ti: u64 = 0u64
+    while ti < graph.topo_order.len() {
+        let mname: view str = graph.topo_order[ti]
+        // Find ResolvedModule
+        let rmod_idx: u64 = 0u64
+        let ri: u64 = 0u64
+        while ri < graph.modules.len() {
+            if graph.modules[ri].name == mname {
+                rmod_idx = ri
+                break
+            }
+            ri = ri + 1u64
+        }
+        let rm: view taut_core.ResolvedModule = graph.modules[rmod_idx]
+        // N10: User modules cannot declare `module Core` or `module Core.*`.
+        if rm.name == "Core" || rm.name.starts_with("Core.") {
+            env.push_diag("DuplicateDecl", rm.path, 1u32, 1u32, "Module '${rm.name}' cannot use the reserved 'Core.*' standard library namespace")
+            return env
+        }
+        let ast_idx: u64 = match path_to_ast.get_view(rm.path) {
+            Option.Some(idx) => idx.to_owned(),
+            Option.None => 0u64,
+        }
+        let imps: Vec<str> = Vec.new()
+        let ii: u64 = 0u64
+        while ii < rm.imports.len() {
+            imps.push(rm.imports[ii].clone())
+            ii = ii + 1u64
+        }
+        let mod_idx: u32 = env.modules.len().to_u32()
+        env.mod_name_to_idx.insert(rm.name.clone(), mod_idx)
+        env.modules.push(ModuleEnv.new(rm.name, rm.path, rm.level, rm.explicit_realm, rm.effective_realm, move imps))
+
+        let ast: view taut_syntax.Ast = asts[ast_idx]
+        let di: u64 = 0u64
+        while di < ast.decls.len() {
+            let decl: view taut_syntax.TopDecl = ast.decls[di]
+            match decl {
+                taut_syntax.TopDecl.Domain(d) => {
+                    let name: view str = ast.idents[d.name.to_u64()].name
+                    let qname: str = "${rm.name}.${name}"
+                    let def: DefId = env.pool.register_def(qname)
+                    let idx: u32 = env.domains.len().to_u32()
+                    env.domains.push(DomainInfo {
+                        def,
+                        mod_idx,
+                        name: name.to_owned(),
+                        is_pub: d.is_pub,
+                        base_ty: TY_INT,
+                        base_str: "",
+                        has_scale: false,
+                        scale: 0u8,
+                        min_str: "0",
+                        max_str: "0",
+                        has_zero: true,
+                        min_big: taut_base.BigInt.zero(),
+                        max_big: taut_base.BigInt.zero(),
+                    })
+                    env.modules[mod_idx.to_u64()].domain_ids.push(idx)
+                    env.modules[mod_idx.to_u64()].name_to_kind.insert(name.to_owned(), DECL_KIND_DOMAIN)
+                    env.modules[mod_idx.to_u64()].name_to_idx.insert(name.to_owned(), idx)
+                    env.modules[mod_idx.to_u64()].name_to_pub.insert(name.to_owned(), d.is_pub)
+                },
+                taut_syntax.TopDecl.Opaque(o) => {
+                    let name: view str = ast.idents[o.name.to_u64()].name
+                    let qname: str = "${rm.name}.${name}"
+                    let def: DefId = env.pool.register_def(qname)
+                    let tps: Vec<str> = Vec.new()
+                    let tpi: u32 = 0u32
+                    while tpi < o.type_params.len {
+                        tps.push(ast.idents[(o.type_params.start + tpi).to_u64()].name.clone())
+                        tpi = tpi + 1u32
+                    }
+                    let idx: u32 = env.opaques.len().to_u32()
+                    env.opaques.push(OpaqueInfo {
+                        def,
+                        mod_idx,
+                        name: name.to_owned(),
+                        is_pub: o.is_pub,
+                        is_foreign: o.is_foreign,
+                        type_params: move tps,
+                        base_ty: TY_UNIT,
+                        base_str: "",
+                    })
+                    env.modules[mod_idx.to_u64()].opaque_ids.push(idx)
+                    env.modules[mod_idx.to_u64()].name_to_kind.insert(name.to_owned(), DECL_KIND_OPAQUE)
+                    env.modules[mod_idx.to_u64()].name_to_idx.insert(name.to_owned(), idx)
+                    env.modules[mod_idx.to_u64()].name_to_pub.insert(name.to_owned(), o.is_pub)
+                },
+                taut_syntax.TopDecl.Struct(s) => {
+                    let name: view str = ast.idents[s.name.to_u64()].name
+                    let qname: str = "${rm.name}.${name}"
+                    let def: DefId = env.pool.register_def(qname)
+                    let tps: Vec<str> = Vec.new()
+                    let tpi: u32 = 0u32
+                    while tpi < s.type_params.len {
+                        tps.push(ast.idents[(s.type_params.start + tpi).to_u64()].name.clone())
+                        tpi = tpi + 1u32
+                    }
+                    let idx: u32 = env.structs.len().to_u32()
+                    env.structs.push(StructInfo {
+                        def,
+                        mod_idx,
+                        name: name.to_owned(),
+                        is_pub: s.is_pub,
+                        type_params: move tps,
+                        field_names: Vec.new(),
+                        field_types: Vec.new(),
+                    })
+                    env.modules[mod_idx.to_u64()].struct_ids.push(idx)
+                    env.modules[mod_idx.to_u64()].name_to_kind.insert(name.to_owned(), DECL_KIND_STRUCT)
+                    env.modules[mod_idx.to_u64()].name_to_idx.insert(name.to_owned(), idx)
+                    env.modules[mod_idx.to_u64()].name_to_pub.insert(name.to_owned(), s.is_pub)
+                },
+                taut_syntax.TopDecl.Adt(a) => {
+                    let name: view str = ast.idents[a.name.to_u64()].name
+                    let qname: str = "${rm.name}.${name}"
+                    let def: DefId = env.pool.register_def(qname)
+                    let tps: Vec<str> = Vec.new()
+                    let tpi: u32 = 0u32
+                    while tpi < a.type_params.len {
+                        tps.push(ast.idents[(a.type_params.start + tpi).to_u64()].name.clone())
+                        tpi = tpi + 1u32
+                    }
+                    let idx: u32 = env.adts.len().to_u32()
+                    env.adts.push(AdtInfo {
+                        def,
+                        mod_idx,
+                        name: name.to_owned(),
+                        is_pub: a.is_pub,
+                        is_open: a.is_open,
+                        type_params: move tps,
+                        variants: Vec.new(),
+                    })
+                    env.modules[mod_idx.to_u64()].adt_ids.push(idx)
+                    env.modules[mod_idx.to_u64()].name_to_kind.insert(name.to_owned(), DECL_KIND_ADT)
+                    env.modules[mod_idx.to_u64()].name_to_idx.insert(name.to_owned(), idx)
+                    env.modules[mod_idx.to_u64()].name_to_pub.insert(name.to_owned(), a.is_pub)
+                },
+                taut_syntax.TopDecl.Error(e) => {
+                    let name: view str = ast.idents[e.name.to_u64()].name
+                    let qname: str = "${rm.name}.${name}"
+                    let def: DefId = env.pool.register_def(qname)
+                    let idx: u32 = env.errors.len().to_u32()
+                    env.errors.push(ErrorInfo {
+                        def,
+                        mod_idx,
+                        name: name.to_owned(),
+                        is_pub: e.is_pub,
+                        variants: Vec.new(),
+                    })
+                    env.modules[mod_idx.to_u64()].error_ids.push(idx)
+                    env.modules[mod_idx.to_u64()].name_to_kind.insert(name.to_owned(), DECL_KIND_ERROR)
+                    env.modules[mod_idx.to_u64()].name_to_idx.insert(name.to_owned(), idx)
+                    env.modules[mod_idx.to_u64()].name_to_pub.insert(name.to_owned(), e.is_pub)
+                },
+                taut_syntax.TopDecl.Cap(c) => {
+                    let name: view str = ast.idents[c.name.to_u64()].name
+                    let qname: str = "${rm.name}.${name}"
+                    let def: DefId = env.pool.register_def(qname)
+                    let idx: u32 = env.caps.len().to_u32()
+                    env.caps.push(CapInfo {
+                        def,
+                        mod_idx,
+                        name: name.to_owned(),
+                        is_pub: c.is_pub,
+                        has_realm: c.has_realm,
+                        realm: if c.has_realm { c.realm } else { rm.effective_realm },
+                    })
+                    env.modules[mod_idx.to_u64()].cap_ids.push(idx)
+                    env.modules[mod_idx.to_u64()].name_to_kind.insert(name.to_owned(), DECL_KIND_CAP)
+                    env.modules[mod_idx.to_u64()].name_to_idx.insert(name.to_owned(), idx)
+                    env.modules[mod_idx.to_u64()].name_to_pub.insert(name.to_owned(), c.is_pub)
+                },
+                taut_syntax.TopDecl.Fn(f) => {
+                    let name: view str = ast.idents[f.name.to_u64()].name
+                    let qname: str = "${rm.name}.${name}"
+                    let def: DefId = env.pool.register_def(qname)
+                    let idx: u32 = env.fns.len().to_u32()
+                    env.fns.push(FnInfo {
+                        def,
+                        mod_idx,
+                        name: name.to_owned(),
+                        is_pub: f.is_pub,
+                        is_export: f.is_export,
+                        is_commutative: has_attr(ast, f.attrs, "commutative"),
+                        param_names: Vec.new(),
+                        param_positional: Vec.new(),
+                        param_types: Vec.new(),
+                        ret_type: TY_UNIT,
+                        fails_names: Vec.new(),
+                        uses_names: Vec.new(),
+                        where_var_names: Vec.new(),
+                        where_bits: Vec.new(),
+                        has_ensures: f.ens_clauses.len > 0u32,
+                        body_expr: f.body,
+                    })
+                    env.modules[mod_idx.to_u64()].fn_ids.push(idx)
+                    env.modules[mod_idx.to_u64()].name_to_kind.insert(name.to_owned(), DECL_KIND_FN)
+                    env.modules[mod_idx.to_u64()].name_to_idx.insert(name.to_owned(), idx)
+                    env.modules[mod_idx.to_u64()].name_to_pub.insert(name.to_owned(), f.is_pub)
+                },
+                taut_syntax.TopDecl.Let(l) => {
+                    let name: view str = ast.idents[l.name.to_u64()].name
+                    let qname: str = "${rm.name}.${name}"
+                    let def: DefId = env.pool.register_def(qname)
+                    let idx: u32 = env.lets.len().to_u32()
+                    env.lets.push(LetInfo {
+                        def,
+                        mod_idx,
+                        name: name.to_owned(),
+                        is_pub: l.is_pub,
+                        has_ty: l.ty != taut_syntax.NO_ID,
+                        ty: TY_UNIT,
+                        value_expr: l.value,
+                    })
+                    env.modules[mod_idx.to_u64()].let_ids.push(idx)
+                    env.modules[mod_idx.to_u64()].name_to_kind.insert(name.to_owned(), DECL_KIND_LET)
+                    env.modules[mod_idx.to_u64()].name_to_idx.insert(name.to_owned(), idx)
+                    env.modules[mod_idx.to_u64()].name_to_pub.insert(name.to_owned(), l.is_pub)
+                },
+                _ => {},
+            }
+            di = di + 1u64
+        }
+        ti = ti + 1u64
+    }
+
+    // 4. Pass 2: Validate every declaration body/signature in `topo_order`.
+    let mi: u64 = 0u64
+    while mi < env.modules.len() {
+        let mpath: str = env.modules[mi].path.clone()
+        let mname: str = env.modules[mi].name.clone()
+        let ast_idx: u64 = match path_to_ast.get_view(mpath) {
+            Option.Some(idx) => idx.to_owned(),
+            Option.None => {
+                mi = mi + 1u64
+                continue
+            },
+        }
+        let ast: view taut_syntax.Ast = asts[ast_idx]
+        let mod_idx: u32 = mi.to_u32()
+        let mod_sym: taut_base.Sym = env.interner.intern(mname)
+        let di: u64 = 0u64
+        while di < ast.decls.len() {
+            let decl: view taut_syntax.TopDecl = ast.decls[di]
+            match decl {
+                taut_syntax.TopDecl.Domain(d) => {
+                    let dname: view str = ast.idents[d.name.to_u64()].name
+                    let bt: view taut_syntax.TypeNode = ast.types[d.base_type.to_u64()]
+                    let bstr: str = ""
+                    let bty: TypeId = TY_INT
+                    let has_scale: bool = false
+                    let scale: u8 = 0u8
+                    let valid_base: bool = false
+                    match bt.kind {
+                        taut_syntax.TypeKind.Named { path, args } => {
+                            let segs: Vec<str> = path_to_segs(ast, path)
+                            if segs.len() == 1u64 {
+                                let bn: view str = segs[0u64]
+                                if bn == "Int" || bn == "Int32" || bn == "BigInt" {
+                                    if args.len != 0u32 {
+                                        env.push_diag("TypeArityMismatch", mpath, bt.span.line, bt.span.col, "'${bn}' takes 0 type arguments")
+                                    } else {
+                                        bstr = bn.to_owned()
+                                        bty = if bn == "Int" { TY_INT } else if bn == "Int32" { TY_INT32 } else { TY_BIGINT }
+                                        valid_base = true
+                                    }
+                                } else if bn == "Decimal53" || bn == "DecimalBig" {
+                                    let is_big: bool = bn == "DecimalBig"
+                                    match parse_scale_arg(mut env, ast, mpath, bn, args, bt.span, is_big) {
+                                        Option.Some(sc) => {
+                                            has_scale = true
+                                            scale = sc
+                                            bstr = "${bn}(${sc})"
+                                            bty = if is_big { env.pool.mk_decimal_big(sc) } else { env.pool.mk_decimal53(sc) }
+                                            valid_base = true
+                                        },
+                                        Option.None => {},
+                                    }
+                                } else {
+                                    env.push_diag("InvalidDomainRange", mpath, bt.span.line, bt.span.col, "Unsupported domain base type '${bn}'")
+                                }
+                            } else {
+                                env.push_diag("InvalidDomainRange", mpath, bt.span.line, bt.span.col, "Domain base type must be a built-in numeric type")
+                            }
+                        },
+                        _ => {
+                            env.push_diag("InvalidDomainRange", mpath, bt.span.line, bt.span.col, "Domain base type must be a built-in numeric type")
+                        },
+                    }
+                    if valid_base {
+                        let min_b: taut_base.BigInt = taut_base.BigInt.zero()
+                        let max_b: taut_base.BigInt = taut_base.BigInt.zero()
+                        let ok_range: bool = false
+                        if !d.has_range {
+                            if bstr == "Int" {
+                                min_b = parse_big_or_zero(INT53_MIN_STR)
+                                max_b = parse_big_or_zero(INT53_MAX_STR)
+                                ok_range = true
+                            } else if bstr == "Int32" {
+                                min_b = parse_big_or_zero(INT32_MIN_STR)
+                                max_b = parse_big_or_zero(INT32_MAX_STR)
+                                ok_range = true
+                            } else if bstr.starts_with("Decimal53") {
+                                min_b = parse_big_or_zero(INT53_MIN_STR)
+                                max_b = parse_big_or_zero(INT53_MAX_STR)
+                                ok_range = true
+                            } else {
+                                env.push_diag("InvalidDomainRange", mpath, d.span.line, d.span.col, "Unbounded base type '${bstr}' requires an explicit 'in lo..=hi' range")
+                            }
+                        } else {
+                            let lo_opt = eval_domain_bound(mut env, ast, mpath, d.range_min, bstr, has_scale, scale)
+                            let hi_opt = eval_domain_bound(mut env, ast, mpath, d.range_max, bstr, has_scale, scale)
+                            match lo_opt {
+                                Option.Some(lo) => {
+                                    match hi_opt {
+                                        Option.Some(hi) => {
+                                            if taut_base.BigInt.cmp(lo, hi) > 0i32 {
+                                                env.push_diag("InvalidDomainRange", mpath, d.span.line, d.span.col, "Domain '${dname}' lower bound exceeds upper bound")
+                                            } else {
+                                                min_b = lo
+                                                max_b = hi
+                                                ok_range = true
+                                            }
+                                        },
+                                        Option.None => {},
+                                    }
+                                },
+                                Option.None => {},
+                            }
+                        }
+                        if ok_range {
+                            let z = taut_base.BigInt.zero()
+                            let has_zero: bool = taut_base.BigInt.cmp(min_b, z) <= 0i32 && taut_base.BigInt.cmp(z, max_b) <= 0i32
+                            match env.modules[mi].name_to_idx.get_view(dname) {
+                                Option.Some(didx_v) => {
+                                    let didx: u64 = didx_v.to_owned().to_u64()
+                                    let ddef: DefId = env.domains[didx].def
+                                    let min_s: str = big_to_str(min_b)
+                                    let max_s: str = big_to_str(max_b)
+                                    let min_i64: i64 = try { taut_base.BigInt.to_i64_checked(min_b)? } catch { std.Overflow => -9007199254740991i64 }
+                                    let max_i64: i64 = try { taut_base.BigInt.to_i64_checked(max_b)? } catch { std.Overflow => 9007199254740991i64 }
+                                    env.domains[didx].base_ty = bty
+                                    env.domains[didx].base_str = bstr
+                                    env.domains[didx].has_scale = has_scale
+                                    env.domains[didx].scale = scale
+                                    env.domains[didx].min_str = min_s
+                                    env.domains[didx].max_str = max_s
+                                    env.domains[didx].has_zero = has_zero
+                                    env.domains[didx].min_big = min_b
+                                    env.domains[didx].max_big = max_b
+                                    let nsym: taut_base.Sym = env.interner.intern(dname)
+                                    env.pool.register_domain_meta(ddef, DomainMeta {
+                                        mod_sym,
+                                        name_sym: nsym,
+                                        base_ty: bty,
+                                        min_val: min_i64,
+                                        max_val: max_i64,
+                                        has_zero,
+                                        scale,
+                                    })
+                                },
+                                Option.None => {},
+                            }
+                        }
+                    }
+                },
+                taut_syntax.TopDecl.Opaque(o) => {
+                    let oname: view str = ast.idents[o.name.to_u64()].name
+                    if oname == "self" && o.invariants.len > 0u32 {
+                        env.push_diag("VariableShadowingForbidden", mpath, o.span.line, o.span.col, "Declaration 'self' conflicts with 'self' binding inside invariant")
+                    }
+                    if !o.is_foreign && o.base_type != taut_syntax.NO_ID {
+                        let tps: Vec<str> = Vec.new()
+                        let tvars: Vec<TypeId> = Vec.new()
+                        let tpi: u32 = 0u32
+                        while tpi < o.type_params.len {
+                            let tp_n: view str = ast.idents[(o.type_params.start + tpi).to_u64()].name
+                            tps.push(tp_n.to_owned())
+                            tvars.push(env.pool.mk_type_var(tp_n, false))
+                            tpi = tpi + 1u32
+                        }
+                        let bty: TypeId = resolve_type_node(mut env, ast, mod_idx, mpath, o.base_type, mut tps, mut tvars, false)
+                        let bstr: str = format_type(env.pool, env.interner, bty)
+                        match env.modules[mi].name_to_idx.get_view(oname) {
+                            Option.Some(oidx_v) => {
+                                let oidx: u64 = oidx_v.to_owned().to_u64()
+                                let odef: DefId = env.opaques[oidx].def
+                                env.opaques[oidx].base_ty = bty
+                                env.opaques[oidx].base_str = bstr
+                                env.payloads.opaque_bases.insert(odef.raw, bty)
+                                env.payloads.opaque_param_ids.insert(odef.raw, extract_var_ids(env.pool, tvars))
+                            },
+                            Option.None => {},
+                        }
+                    }
+                },
+                taut_syntax.TopDecl.Struct(s) => {
+                    let sname: view str = ast.idents[s.name.to_u64()].name
+                    if sname == "self" && s.invariants.len > 0u32 {
+                        env.push_diag("VariableShadowingForbidden", mpath, s.span.line, s.span.col, "Declaration 'self' conflicts with 'self' binding inside invariant")
+                    }
+                    let tps: Vec<str> = Vec.new()
+                    let tvars: Vec<TypeId> = Vec.new()
+                    let tpi: u32 = 0u32
+                    while tpi < s.type_params.len {
+                        let tp_n: view str = ast.idents[(s.type_params.start + tpi).to_u64()].name
+                        tps.push(tp_n.to_owned())
+                        tvars.push(env.pool.mk_type_var(tp_n, false))
+                        tpi = tpi + 1u32
+                    }
+                    let fnames: Vec<str> = Vec.new()
+                    let ftypes: Vec<TypeId> = Vec.new()
+                    let seen_f: std.Set<str> = std.Set.new()
+                    let fi: u32 = 0u32
+                    while fi < s.fields.len {
+                        let fd: view taut_syntax.FieldDecl = ast.field_decls[(s.fields.start + fi).to_u64()]
+                        let fnm: view str = ast.idents[fd.name.to_u64()].name
+                        if seen_f.contains(fnm.to_owned()) {
+                            env.push_diag("DuplicateField", mpath, fd.span.line, fd.span.col, "Duplicate field '${fnm}' in struct '${sname}'")
+                        } else {
+                            let _ = seen_f.insert(fnm.to_owned())
+                        }
+                        let fty: TypeId = resolve_type_node(mut env, ast, mod_idx, mpath, fd.ty, mut tps, mut tvars, false)
+                        fnames.push(fnm.to_owned())
+                        ftypes.push(fty)
+                        fi = fi + 1u32
+                    }
+                    match env.modules[mi].name_to_idx.get_view(sname) {
+                        Option.Some(sidx_v) => {
+                            let sidx: u64 = sidx_v.to_owned().to_u64()
+                            let sdef: DefId = env.structs[sidx].def
+                            let ptys_copy: Vec<TypeId> = Vec.with_capacity(ftypes.len())
+                            let k: u64 = 0u64
+                            while k < ftypes.len() { ptys_copy.push(ftypes[k]); k = k + 1u64 }
+                            env.structs[sidx].field_names = fnames
+                            env.structs[sidx].field_types = ftypes
+                            env.payloads.struct_fields.insert(sdef.raw, move ptys_copy)
+                            env.payloads.struct_param_ids.insert(sdef.raw, extract_var_ids(env.pool, tvars))
+                        },
+                        Option.None => {},
+                    }
+                },
+                taut_syntax.TopDecl.Adt(a) => {
+                    let aname: view str = ast.idents[a.name.to_u64()].name
+                    let tps: Vec<str> = Vec.new()
+                    let tvars: Vec<TypeId> = Vec.new()
+                    let tpi: u32 = 0u32
+                    while tpi < a.type_params.len {
+                        let tp_n: view str = ast.idents[(a.type_params.start + tpi).to_u64()].name
+                        tps.push(tp_n.to_owned())
+                        tvars.push(env.pool.mk_type_var(tp_n, false))
+                        tpi = tpi + 1u32
+                    }
+                    let ptys: Vec<TypeId> = Vec.new()
+                    let vars: Vec<VariantInfo> = register_variant_list(mut env, ast, mod_idx, mpath, aname, a.variants, mut tps, mut tvars, mut ptys)
+                    match env.modules[mi].name_to_idx.get_view(aname) {
+                        Option.Some(aidx_v) => {
+                            let aidx: u64 = aidx_v.to_owned().to_u64()
+                            let adef: DefId = env.adts[aidx].def
+                            env.adts[aidx].variants = vars
+                            env.payloads.adt_payloads.insert(adef.raw, move ptys)
+                            env.payloads.adt_param_ids.insert(adef.raw, extract_var_ids(env.pool, tvars))
+                        },
+                        Option.None => {},
+                    }
+                },
+                taut_syntax.TopDecl.Error(e) => {
+                    let ename: view str = ast.idents[e.name.to_u64()].name
+                    let tps: Vec<str> = Vec.new()
+                    let tvars: Vec<TypeId> = Vec.new()
+                    let ptys: Vec<TypeId> = Vec.new()
+                    let vars: Vec<VariantInfo> = register_variant_list(mut env, ast, mod_idx, mpath, ename, e.variants, mut tps, mut tvars, mut ptys)
+                    match env.modules[mi].name_to_idx.get_view(ename) {
+                        Option.Some(eidx_v) => {
+                            let eidx: u64 = eidx_v.to_owned().to_u64()
+                            let edef: DefId = env.errors[eidx].def
+                            env.errors[eidx].variants = vars
+                            env.payloads.error_payloads.insert(edef.raw, move ptys)
+                        },
+                        Option.None => {},
+                    }
+                },
+                taut_syntax.TopDecl.Fn(f) => {
+                    let fname: view str = ast.idents[f.name.to_u64()].name
+                    if fname == "outcome" && f.ens_clauses.len > 0u32 {
+                        env.push_diag("VariableShadowingForbidden", mpath, f.span.line, f.span.col, "Top-level declaration 'outcome' conflicts with 'outcome' binding inside 'ensures' clause")
+                    }
+                    let tps: Vec<str> = Vec.new()
+                    let tvars: Vec<TypeId> = Vec.new()
+                    let wnames: Vec<str> = Vec.new()
+                    let wbits: Vec<u8> = Vec.new()
+                    // Parse `where` bounds first so trait names validate & type vars register.
+                    let wi: u32 = 0u32
+                    while wi < f.where_bounds.len {
+                        let wb: view taut_syntax.WhereBound = ast.where_bounds[(f.where_bounds.start + wi).to_u64()]
+                        let tv_name: view str = ast.idents[wb.type_var.to_u64()].name
+                        let bits: u8 = 0u8
+                        let tri: u32 = 0u32
+                        while tri < wb.traits.len {
+                            let tr_id: u32 = ast.id_pool[(wb.traits.start + tri).to_u64()]
+                            let tr_name: view str = ast.idents[tr_id.to_u64()].name
+                            match BuiltinTrait.from_name(tr_name) {
+                                Option.Some(BuiltinTrait.Eq) => { bits = bits | BOUND_EQ },
+                                Option.Some(BuiltinTrait.Ord) => { bits = bits | BOUND_ORD },
+                                Option.Some(BuiltinTrait.Hash) => { bits = bits | BOUND_HASH },
+                                Option.Some(BuiltinTrait.Debug) => { bits = bits | BOUND_DEBUG },
+                                Option.None => {
+                                    env.push_diag("UnknownTrait", mpath, wb.span.line, wb.span.col, "Unknown trait '${tr_name}' in 'where' bound")
+                                },
+                            }
+                            tri = tri + 1u32
+                        }
+                        tps.push(tv_name.to_owned())
+                        tvars.push(env.pool.mk_type_var(tv_name, false))
+                        wnames.push(tv_name.to_owned())
+                        wbits.push(bits)
+                        wi = wi + 1u32
+                    }
+                    let pnames: Vec<str> = Vec.new()
+                    let ppos: Vec<bool> = Vec.new()
+                    let ptys: Vec<TypeId> = Vec.new()
+                    let seen_p: std.Set<str> = std.Set.new()
+                    let is_comm: bool = has_attr(ast, f.attrs, "commutative")
+                    let p_i: u32 = 0u32
+                    while p_i < f.params.len {
+                        let fp: view taut_syntax.FnParam = ast.fn_params[(f.params.start + p_i).to_u64()]
+                        let pnm: view str = ast.idents[fp.name.to_u64()].name
+                        if seen_p.contains(pnm.to_owned()) {
+                            env.push_diag("DuplicateParamName", mpath, fp.span.line, fp.span.col, "Duplicate parameter '${pnm}' in function '${fname}'")
+                        } else {
+                            let _ = seen_p.insert(pnm.to_owned())
+                        }
+                        let pty: TypeId = if fp.ty == taut_syntax.NO_ID {
+                            TY_UNIT
+                        } else {
+                            resolve_type_node(mut env, ast, mod_idx, mpath, fp.ty, mut tps, mut tvars, true)
+                        }
+                        pnames.push(pnm.to_owned())
+                        ppos.push(fp.positional)
+                        ptys.push(pty)
+                        p_i = p_i + 1u32
+                    }
+                    // Check same-type positional `_` parameters require `@commutative`.
+                    if !is_comm {
+                        let pa: u64 = 0u64
+                        while pa < ppos.len() {
+                            if ppos[pa] {
+                                let pb: u64 = pa + 1u64
+                                while pb < ppos.len() {
+                                    if ppos[pb] && type_eq_strict(env.pool, ptys[pa], ptys[pb]) {
+                                        env.push_diag("SameTypePositionalRequiresCommutative", mpath, f.span.line, f.span.col, "Function '${fname}' has two positional parameters of the same type without @commutative")
+                                    }
+                                    pb = pb + 1u64
+                                }
+                            }
+                            pa = pa + 1u64
+                        }
+                    }
+                    let rty: TypeId = if f.ret_type == taut_syntax.NO_ID {
+                        TY_UNIT
+                    } else {
+                        resolve_type_node(mut env, ast, mod_idx, mpath, f.ret_type, mut tps, mut tvars, true)
+                    }
+                    let fnames_err: Vec<str> = Vec.new()
+                    let fei: u32 = 0u32
+                    while fei < f.fails.len {
+                        let ep: u32 = ast.id_pool[(f.fails.start + fei).to_u64()]
+                        let segs: Vec<str> = path_to_segs(ast, ep)
+                        let pstr: str = taut_syntax.Ast.path_str(ast, ep)
+                        let epsp: taut_syntax.NodeSpan = ast.paths[ep.to_u64()].span
+                        let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
+                        if !lk.found || lk.is_private || lk.kind != DECL_KIND_ERROR {
+                            env.push_diag("UnknownType", mpath, epsp.line, epsp.col, "Unknown nominal error type '${pstr}' in 'fails' clause")
+                        } else {
+                            fnames_err.push(pstr)
+                        }
+                        fei = fei + 1u32
+                    }
+                    let unames: Vec<str> = Vec.new()
+                    let ui: u32 = 0u32
+                    while ui < f.uses.len {
+                        let up: u32 = ast.id_pool[(f.uses.start + ui).to_u64()]
+                        let pstr: str = taut_syntax.Ast.path_str(ast, up)
+                        unames.push(pstr)
+                        ui = ui + 1u32
+                    }
+                    match env.modules[mi].name_to_idx.get_view(fname) {
+                        Option.Some(fidx_v) => {
+                            let fidx: u64 = fidx_v.to_owned().to_u64()
+                            env.fns[fidx].param_names = pnames
+                            env.fns[fidx].param_positional = ppos
+                            env.fns[fidx].param_types = ptys
+                            env.fns[fidx].ret_type = rty
+                            env.fns[fidx].fails_names = fnames_err
+                            env.fns[fidx].uses_names = unames
+                            env.fns[fidx].where_var_names = wnames
+                            env.fns[fidx].where_bits = wbits
+                        },
+                        Option.None => {},
+                    }
+                },
+                taut_syntax.TopDecl.Let(l) => {
+                    let lname: view str = ast.idents[l.name.to_u64()].name
+                    if l.ty != taut_syntax.NO_ID {
+                        let tps: Vec<str> = Vec.new()
+                        let tvars: Vec<TypeId> = Vec.new()
+                        let lty: TypeId = resolve_type_node(mut env, ast, mod_idx, mpath, l.ty, mut tps, mut tvars, false)
+                        match env.modules[mi].name_to_idx.get_view(lname) {
+                            Option.Some(lidx_v) => {
+                                env.lets[lidx_v.to_owned().to_u64()].ty = lty
+                            },
+                            Option.None => {},
+                        }
+                    }
+                },
+                _ => {},
+            }
+            di = di + 1u64
+        }
+        check_top_level_lets_order(mut env, mod_idx, ast)
+        mi = mi + 1u64
+    }
+    env
+}

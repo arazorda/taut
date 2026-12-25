@@ -1,0 +1,169 @@
+namespace taut_typecheck
+
+test "TypePool arena interning, format, and strict domain equality" {
+    let pool = TypePool.new()
+    let it = taut_base.Interner.new()
+    let usd_def = pool.register_def("Billing.Ledger.Usd")
+    let eur_def = pool.register_def("Billing.Ledger.Eur")
+    let usd = pool.mk_domain(usd_def, false)
+    let usd_u = pool.mk_domain(usd_def, true)
+    let eur = pool.mk_domain(eur_def, false)
+
+    assert type_eq_strict(pool, TY_INT, TY_INT)
+    assert !type_eq_strict(pool, TY_INT, TY_INT32)
+    assert !type_eq_strict(pool, usd, usd_u)
+    assert !type_eq_strict(pool, usd, eur)
+    assert format_type(pool, it, usd) == "Billing.Ledger.Usd"
+    assert format_type(pool, it, usd_u) == "Billing.Ledger.Usd~"
+
+    // Assignability: D~ -> D needs narrowing when allowed; D -> D~ is exact; distinct domains fail.
+    assert check_assignable_kind(pool, usd_u, usd, true) == AssignResult.NeedsDomainNarrow { target_def: usd_def }
+    assert check_assignable_kind(pool, usd_u, usd, false) == AssignResult.DomainMismatch
+    assert check_assignable_kind(pool, usd, usd_u, false) == AssignResult.Exact
+    assert check_assignable_kind(pool, usd, eur, true) == AssignResult.DomainMismatch
+    assert check_assignable_kind(pool, TY_INT, usd, true) == AssignResult.DomainMismatch
+}
+
+test "B2 and S5 generic unification and symmetric domain joins" {
+    let pool = TypePool.new()
+    let opt_def = pool.register_def("Core.Option")
+    let usd_def = pool.register_def("Demo.Usd")
+    let usd = pool.mk_domain(usd_def, false)
+    let usd_u = pool.mk_domain(usd_def, true)
+
+    // B2: pair(None: Opt(?none), Some(1): Opt(Int)) unifies to Opt(Int)
+    let tv_a = pool.mk_type_var("a", false)
+    let tv_none = pool.mk_type_var("?none_0", true)
+    let opt_none = pool.mk_adt(opt_def, [tv_none], false)
+    let opt_int = pool.mk_adt(opt_def, [TY_INT], false)
+    let s1 = SubstMap.new()
+    assert unify_generic(mut pool, tv_a, opt_none, mut s1, true)
+    assert unify_generic(mut pool, tv_a, opt_int, mut s1, true)
+    let bound = match s1.get(0u32) { .Some(t) => t, .None => TY_NEVER }
+    assert type_eq_strict(pool, bound, opt_int)
+    assert !contains_infer_var(pool, bound)
+
+    // S5 symmetry: (Usd~, Int) vs (Usd, Int) yields (Usd, Int) in BOTH orders!
+    let p_un = pool.mk_tuple([usd_u, TY_INT])
+    let p_na = pool.mk_tuple([usd, TY_INT])
+    let tv_s1 = pool.mk_type_var("s1", false)
+    let sub_a = SubstMap.new()
+    assert unify_generic(mut pool, tv_s1, p_un, mut sub_a, true)
+    assert unify_generic(mut pool, tv_s1, p_na, mut sub_a, true)
+    let j_a = match sub_a.get(2u32) { .Some(t) => t, .None => TY_NEVER }
+
+    let tv_s2 = pool.mk_type_var("s2", false)
+    let sub_b = SubstMap.new()
+    assert unify_generic(mut pool, tv_s2, p_na, mut sub_b, true)
+    assert unify_generic(mut pool, tv_s2, p_un, mut sub_b, true)
+    let j_b = match sub_b.get(3u32) { .Some(t) => t, .None => TY_NEVER }
+
+    assert type_eq_strict(pool, j_a, p_na)
+    assert type_eq_strict(pool, j_b, p_na)
+}
+
+test "DAG memoized type_eq on 40-level shared tuple DAG" {
+    let pool = TypePool.new()
+    let cur = TY_INT
+    let i: u32 = 0u32
+    while i < 40u32 {
+        cur = pool.mk_tuple([cur, cur])
+        i = i + 1u32
+    }
+    let cur2 = TY_INT
+    let j: u32 = 0u32
+    while j < 40u32 {
+        cur2 = pool.mk_tuple([cur2, cur2])
+        j = j + 1u32
+    }
+    assert type_eq_strict(pool, cur, cur2)
+}
+
+test "built-in traits Eq, Ord, Hash, Debug and numeric op typing" {
+    let pool = TypePool.new()
+    let payloads = NominalPayloadTable.new()
+    let empty_bounds: std.Map<u32, u8> = std.Map.new()
+
+    // Float64 banned on Eq/Ord/Hash, allowed on Debug
+    assert check_trait(pool, payloads, TY_FLOAT64, BuiltinTrait.Eq, empty_bounds) == TraitCheckResult.ErrNonEq
+    assert check_trait(pool, payloads, TY_FLOAT64, BuiltinTrait.Ord, empty_bounds) == TraitCheckResult.ErrNonOrd
+    assert check_trait(pool, payloads, TY_FLOAT64, BuiltinTrait.Hash, empty_bounds) == TraitCheckResult.ErrNonHash
+    assert check_trait(pool, payloads, TY_FLOAT64, BuiltinTrait.Debug, empty_bounds) == TraitCheckResult.Ok
+
+    // Secret banned on ALL 4
+    let sec = pool.mk_secret(TY_TEXT)
+    assert check_trait(pool, payloads, sec, BuiltinTrait.Eq, empty_bounds) == TraitCheckResult.ErrNonEq
+    assert check_trait(pool, payloads, sec, BuiltinTrait.Ord, empty_bounds) == TraitCheckResult.ErrNonOrd
+    assert check_trait(pool, payloads, sec, BuiltinTrait.Hash, empty_bounds) == TraitCheckResult.ErrNonHash
+    assert check_trait(pool, payloads, sec, BuiltinTrait.Debug, empty_bounds) == TraitCheckResult.ErrNonDebug
+
+    // Fn banned on Eq/Ord/Hash, allowed on Debug
+    let fn_ty = pool.mk_fn([TY_INT], TY_BOOL, [], [], RegionSetId { raw: 0u32 })
+    assert check_trait(pool, payloads, fn_ty, BuiltinTrait.Eq, empty_bounds) == TraitCheckResult.ErrNonEq
+    assert check_trait(pool, payloads, fn_ty, BuiltinTrait.Debug, empty_bounds) == TraitCheckResult.Ok
+
+    // Numeric op typing: Decimal53 scales must match; domains yield unnarrowed D~
+    let d2 = pool.mk_decimal53(2u8)
+    let d4 = pool.mk_decimal53(4u8)
+    assert check_numeric_binop(mut pool, d2, d2) is .Some(_)
+    assert check_numeric_binop(mut pool, d2, d4) is .None
+    let usd_def = pool.register_def("Demo.Usd")
+    let usd = pool.mk_domain(usd_def, false)
+    let res = check_numeric_binop(mut pool, usd, usd)
+    match res {
+        .Some(t) => assert type_eq_strict(pool, t, pool.mk_domain(usd_def, true)),
+        .None => assert false,
+    }
+    let eur_def = pool.register_def("Demo.Eur")
+    let eur = pool.mk_domain(eur_def, false)
+    assert check_numeric_binop(mut pool, usd, eur) is .None
+}
+
+test "#298 generic nominal trait substitution and Fn fails/uses unification" {
+    let pool = TypePool.new()
+    let payloads = NominalPayloadTable.new()
+    let empty_bounds: std.Map<u32, u8> = std.Map.new()
+
+    // Generic Box(a) { val: a } and Option(a) = None | Some(a)
+    let box_def = pool.register_def("Demo.Box")
+    let opt_def = pool.register_def("Demo.Option")
+    let tv_box = pool.mk_type_var("a", false)
+    let tv_opt = pool.mk_type_var("a", false)
+    let box_fields: Vec<TypeId> = Vec.new()
+    box_fields.push(tv_box)
+    let box_pids: Vec<u32> = Vec.new()
+    box_pids.push(0u32)
+    payloads.struct_fields.insert(box_def.raw, move box_fields)
+    payloads.struct_param_ids.insert(box_def.raw, move box_pids)
+
+    let opt_payloads: Vec<TypeId> = Vec.new()
+    opt_payloads.push(tv_opt)
+    let opt_pids: Vec<u32> = Vec.new()
+    opt_pids.push(1u32)
+    payloads.adt_payloads.insert(opt_def.raw, move opt_payloads)
+    payloads.adt_param_ids.insert(opt_def.raw, move opt_pids)
+
+    let box_int = pool.mk_struct(box_def, [TY_INT])
+    let box_f64 = pool.mk_struct(box_def, [TY_FLOAT64])
+    let box_sec = pool.mk_struct(box_def, [pool.mk_secret(TY_TEXT)])
+    let opt_int = pool.mk_adt(opt_def, [TY_INT], false)
+
+    assert check_trait(pool, payloads, box_int, BuiltinTrait.Eq, empty_bounds) == TraitCheckResult.Ok
+    assert check_trait(pool, payloads, box_f64, BuiltinTrait.Eq, empty_bounds) == TraitCheckResult.ErrNonEq
+    assert check_trait(pool, payloads, box_sec, BuiltinTrait.Eq, empty_bounds) == TraitCheckResult.ErrNonEq
+    assert check_trait(pool, payloads, opt_int, BuiltinTrait.Eq, empty_bounds) == TraitCheckResult.Ok
+
+    // Fn unification must compare fails and uses!
+    let e1_def = pool.register_def("Demo.E1")
+    let e2_def = pool.register_def("Demo.E2")
+    let e1 = pool.mk_error(e1_def)
+    let e2 = pool.mk_error(e2_def)
+    let f1 = pool.mk_fn([TY_INT], TY_INT, [e1], [1u32], RegionSetId { raw: 0u32 })
+    let f2 = pool.mk_fn([TY_INT], TY_INT, [e2], [1u32], RegionSetId { raw: 0u32 })
+    let f3 = pool.mk_fn([TY_INT], TY_INT, [e1], [2u32], RegionSetId { raw: 0u32 })
+    let f1_dup = pool.mk_fn([TY_INT], TY_INT, [e1], [1u32], RegionSetId { raw: 0u32 })
+    let sub = SubstMap.new()
+    assert unify_generic(mut pool, f1, f1_dup, mut sub, true)
+    assert !unify_generic(mut pool, f1, f2, mut sub, true)
+    assert !unify_generic(mut pool, f1, f3, mut sub, true)
+}

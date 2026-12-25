@@ -1,0 +1,565 @@
+namespace taut_typecheck
+
+// Flat arena-indexed type representation (`TypeId(u32)`).
+// Zero recursive heap boxes; immune to Blood #3783 / #4200 stack & copy traps.
+
+pub const NO_TYPE: u32 = 4294967295u32
+pub const NO_DEF: u32 = 4294967295u32
+pub const NO_REGION_SET: u32 = 0u32
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct TypeId {
+    pub raw: u32,
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DefId {
+    pub raw: u32,
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct RegionSetId {
+    pub raw: u32,
+}
+
+@derive(Copy, Eq, Show)
+pub struct TyRange {
+    pub start: u32,
+    pub len: u32,
+}
+
+pub fn TyRange.empty() -> TyRange {
+    TyRange { start: 0u32, len: 0u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct FieldEntry {
+    pub name: taut_base.Sym,
+    pub ty: TypeId,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TypeKind {
+    Int,
+    Int32,
+    WrapInt32,
+    BigInt,
+    Decimal53 { scale: u8 },
+    DecimalBig { scale: u8 },
+    Float64,
+    FiniteFloat,
+    Bool,
+    Text,
+    StaticText,
+    Unit,
+    Never,
+    RoundingMode,
+    Domain { def: DefId, unnarrowed: bool },
+    Opaque { def: DefId, args: TyRange },
+    Struct { def: DefId, args: TyRange },
+    Adt { def: DefId, args: TyRange, is_open: bool },
+    Error { def: DefId },
+    ErrorSet { errs: TyRange },
+    Array { elem: TypeId },
+    ArrayBuilder { elem: TypeId, reg: u32 },
+    Tuple { elems: TyRange },
+    Record { fields: TyRange },
+    Fn {
+        params: TyRange,
+        ret: TypeId,
+        fails: TyRange,
+        uses: TyRange,
+        regions: RegionSetId,
+    },
+    Secret { inner: TypeId },
+    Schema { inner: TypeId, rd: TypeId, re: TypeId },
+    TypeVar { id: u32, is_infer: bool },
+}
+
+/// Pre-interned primitive singleton `TypeId` constants (IDs `0..11`).
+pub const TY_INT: TypeId = TypeId { raw: 0u32 }
+pub const TY_INT32: TypeId = TypeId { raw: 1u32 }
+pub const TY_WRAP_INT32: TypeId = TypeId { raw: 2u32 }
+pub const TY_BIGINT: TypeId = TypeId { raw: 3u32 }
+pub const TY_FLOAT64: TypeId = TypeId { raw: 4u32 }
+pub const TY_FINITE_FLOAT: TypeId = TypeId { raw: 5u32 }
+pub const TY_BOOL: TypeId = TypeId { raw: 6u32 }
+pub const TY_TEXT: TypeId = TypeId { raw: 7u32 }
+pub const TY_STATIC_TEXT: TypeId = TypeId { raw: 8u32 }
+pub const TY_UNIT: TypeId = TypeId { raw: 9u32 }
+pub const TY_NEVER: TypeId = TypeId { raw: 10u32 }
+pub const TY_ROUNDING_MODE: TypeId = TypeId { raw: 11u32 }
+
+/// Metadata for a nominal `domain` definition needed by unification & op typing.
+@derive(Copy, Eq)
+pub struct DomainMeta {
+    pub mod_sym: taut_base.Sym,
+    pub name_sym: taut_base.Sym,
+    pub base_ty: TypeId,
+    pub min_val: i64,
+    pub max_val: i64,
+    pub has_zero: bool,
+    pub scale: u8,
+}
+
+/// Flat arena storing all semantic types, ranges, fields, and `RegionSet` provenance.
+pub struct TypePool {
+    pub kinds: Vec<TypeKind>,
+    pub id_pool: Vec<u32>,
+    pub fields: Vec<FieldEntry>,
+    pub region_sets: Vec<Vec<u32>>,
+    pub nominal_regions: std.Map<u32, u32>,
+    pub def_names: Vec<str>,
+    pub domain_meta: std.Map<u32, DomainMeta>,
+    pub var_names: Vec<str>,
+}
+
+pub fn TypePool.new() -> TypePool {
+    let kinds: Vec<TypeKind> = Vec.with_capacity(64u64)
+    kinds.push(TypeKind.Int)          // 0
+    kinds.push(TypeKind.Int32)        // 1
+    kinds.push(TypeKind.WrapInt32)    // 2
+    kinds.push(TypeKind.BigInt)       // 3
+    kinds.push(TypeKind.Float64)      // 4
+    kinds.push(TypeKind.FiniteFloat)  // 5
+    kinds.push(TypeKind.Bool)         // 6
+    kinds.push(TypeKind.Text)         // 7
+    kinds.push(TypeKind.StaticText)   // 8
+    kinds.push(TypeKind.Unit)         // 9
+    kinds.push(TypeKind.Never)        // 10
+    kinds.push(TypeKind.RoundingMode) // 11
+    let region_sets: Vec<Vec<u32>> = Vec.new()
+    region_sets.push(Vec.new()) // RegionSetId(0) = empty
+    TypePool {
+        kinds,
+        id_pool: Vec.new(),
+        fields: Vec.new(),
+        region_sets,
+        nominal_regions: std.Map.new(),
+        def_names: Vec.new(),
+        domain_meta: std.Map.new(),
+        var_names: Vec.new(),
+    }
+}
+
+@inline
+pub fn TypePool.kind(pool: TypePool, ty: TypeId) -> TypeKind {
+    pool.kinds[ty.raw.to_u64()]
+}
+
+pub fn TypePool.push_kind(mut pool: TypePool, k: TypeKind) -> TypeId {
+    let id: u32 = pool.kinds.len().to_u32()
+    pool.kinds.push(k)
+    TypeId { raw: id }
+}
+
+pub fn TypePool.push_ids(mut pool: TypePool, ids: [TypeId]) -> TyRange {
+    if ids.len() == 0u64 {
+        return TyRange.empty()
+    }
+    let start: u32 = pool.id_pool.len().to_u32()
+    let i: u64 = 0u64
+    while i < ids.len() {
+        pool.id_pool.push(ids[i].raw)
+        i = i + 1u64
+    }
+    TyRange { start, len: ids.len().to_u32() }
+}
+
+pub fn TypePool.push_u32s(mut pool: TypePool, ids: [u32]) -> TyRange {
+    if ids.len() == 0u64 {
+        return TyRange.empty()
+    }
+    let start: u32 = pool.id_pool.len().to_u32()
+    let i: u64 = 0u64
+    while i < ids.len() {
+        pool.id_pool.push(ids[i])
+        i = i + 1u64
+    }
+    TyRange { start, len: ids.len().to_u32() }
+}
+
+@inline
+pub fn TypePool.id_at(pool: TypePool, r: TyRange, idx: u32) -> TypeId {
+    TypeId { raw: pool.id_pool[(r.start + idx).to_u64()] }
+}
+
+@inline
+pub fn TypePool.u32_at(pool: TypePool, r: TyRange, idx: u32) -> u32 {
+    pool.id_pool[(r.start + idx).to_u64()]
+}
+
+/// Registers a sorted copy of `entries` into the pool's field arena.
+pub fn TypePool.push_fields_sorted(mut pool: TypePool, entries: [FieldEntry]) -> TyRange {
+    if entries.len() == 0u64 {
+        return TyRange.empty()
+    }
+    let tmp: Vec<FieldEntry> = Vec.with_capacity(entries.len())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        tmp.push(entries[i])
+        i = i + 1u64
+    }
+    // Insertion sort by Sym.raw (small deterministic record field lists).
+    let a: u64 = 1u64
+    while a < tmp.len() {
+        let cur: FieldEntry = tmp[a]
+        let b: u64 = a
+        while b > 0u64 && tmp[b - 1u64].name.raw > cur.name.raw {
+            tmp[b] = tmp[b - 1u64]
+            b = b - 1u64
+        }
+        tmp[b] = cur
+        a = a + 1u64
+    }
+    let start: u32 = pool.fields.len().to_u32()
+    let k: u64 = 0u64
+    while k < tmp.len() {
+        pool.fields.push(tmp[k])
+        k = k + 1u64
+    }
+    TyRange { start, len: tmp.len().to_u32() }
+}
+
+@inline
+pub fn TypePool.field_at(pool: TypePool, r: TyRange, idx: u32) -> FieldEntry {
+    pool.fields[(r.start + idx).to_u64()]
+}
+
+pub fn TypePool.register_def(mut pool: TypePool, qualified_name: view str) -> DefId {
+    let id: u32 = pool.def_names.len().to_u32()
+    pool.def_names.push(qualified_name.to_owned())
+    DefId { raw: id }
+}
+
+@inline
+pub fn TypePool.def_name(pool: TypePool, def: DefId) -> view str {
+    pool.def_names[def.raw.to_u64()]
+}
+
+pub fn TypePool.register_domain_meta(mut pool: TypePool, def: DefId, meta: DomainMeta) {
+    pool.domain_meta.insert(def.raw, meta)
+}
+
+pub fn TypePool.get_domain_meta(pool: TypePool, def: DefId) -> Option<DomainMeta> {
+    match pool.domain_meta.get_view(def.raw) {
+        .Some(m) => .Some(m.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn TypePool.intern_region_set(mut pool: TypePool, raw: [u32]) -> RegionSetId {
+    if raw.len() == 0u64 {
+        return RegionSetId { raw: 0u32 }
+    }
+    let sorted: Vec<u32> = Vec.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        sorted.push(raw[i])
+        i = i + 1u64
+    }
+    let a: u64 = 1u64
+    while a < sorted.len() {
+        let cur: u32 = sorted[a]
+        let b: u64 = a
+        while b > 0u64 && sorted[b - 1u64] > cur {
+            sorted[b] = sorted[b - 1u64]
+            b = b - 1u64
+        }
+        sorted[b] = cur
+        a = a + 1u64
+    }
+    let dedup: Vec<u32> = Vec.with_capacity(sorted.len())
+    let k: u64 = 0u64
+    while k < sorted.len() {
+        if dedup.is_empty() || dedup[dedup.len() - 1u64] != sorted[k] {
+            dedup.push(sorted[k])
+        }
+        k = k + 1u64
+    }
+    let id: u32 = pool.region_sets.len().to_u32()
+    pool.region_sets.push(move dedup)
+    RegionSetId { raw: id }
+}
+
+pub fn TypePool.union_regions(mut pool: TypePool, a: RegionSetId, b: RegionSetId) -> RegionSetId {
+    if a.raw == 0u32 { return b }
+    if b.raw == 0u32 { return a }
+    if a.raw == b.raw { return a }
+    let va: [u32] = pool.region_sets[a.raw.to_u64()].view_of()
+    let vb: [u32] = pool.region_sets[b.raw.to_u64()].view_of()
+    let merged: Vec<u32> = Vec.with_capacity(va.len() + vb.len())
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < va.len() && j < vb.len() {
+        if va[i] < vb[j] {
+            merged.push(va[i])
+            i = i + 1u64
+        } else if vb[j] < va[i] {
+            merged.push(vb[j])
+            j = j + 1u64
+        } else {
+            merged.push(va[i])
+            i = i + 1u64
+            j = j + 1u64
+        }
+    }
+    while i < va.len() {
+        merged.push(va[i])
+        i = i + 1u64
+    }
+    while j < vb.len() {
+        merged.push(vb[j])
+        j = j + 1u64
+    }
+    let id: u32 = pool.region_sets.len().to_u32()
+    pool.region_sets.push(move merged)
+    RegionSetId { raw: id }
+}
+
+pub fn TypePool.get_nominal_regions(pool: TypePool, ty: TypeId) -> RegionSetId {
+    match pool.nominal_regions.get_view(ty.raw) {
+        .Some(r) => RegionSetId { raw: r.to_owned() },
+        .None => RegionSetId { raw: 0u32 },
+    }
+}
+
+pub fn TypePool.set_nominal_regions(mut pool: TypePool, ty: TypeId, rs: RegionSetId) {
+    if rs.raw != 0u32 {
+        pool.nominal_regions.insert(ty.raw, rs.raw)
+    }
+}
+
+pub fn TypePool.mk_decimal53(mut pool: TypePool, scale: u8) -> TypeId {
+    pool.push_kind(TypeKind.Decimal53 { scale })
+}
+
+pub fn TypePool.mk_decimal_big(mut pool: TypePool, scale: u8) -> TypeId {
+    pool.push_kind(TypeKind.DecimalBig { scale })
+}
+
+pub fn TypePool.mk_domain(mut pool: TypePool, def: DefId, unnarrowed: bool) -> TypeId {
+    pool.push_kind(TypeKind.Domain { def, unnarrowed })
+}
+
+pub fn TypePool.mk_opaque(mut pool: TypePool, def: DefId, args: [TypeId]) -> TypeId {
+    let r = pool.push_ids(args)
+    pool.push_kind(TypeKind.Opaque { def, args: r })
+}
+
+pub fn TypePool.mk_struct(mut pool: TypePool, def: DefId, args: [TypeId]) -> TypeId {
+    let r = pool.push_ids(args)
+    pool.push_kind(TypeKind.Struct { def, args: r })
+}
+
+pub fn TypePool.mk_adt(mut pool: TypePool, def: DefId, args: [TypeId], is_open: bool) -> TypeId {
+    let r = pool.push_ids(args)
+    pool.push_kind(TypeKind.Adt { def, args: r, is_open })
+}
+
+pub fn TypePool.mk_error(mut pool: TypePool, def: DefId) -> TypeId {
+    pool.push_kind(TypeKind.Error { def })
+}
+
+pub fn TypePool.mk_error_set(mut pool: TypePool, errs: [TypeId]) -> TypeId {
+    let r = pool.push_ids(errs)
+    pool.push_kind(TypeKind.ErrorSet { errs: r })
+}
+
+pub fn TypePool.mk_array(mut pool: TypePool, elem: TypeId) -> TypeId {
+    pool.push_kind(TypeKind.Array { elem })
+}
+
+pub fn TypePool.mk_array_builder(mut pool: TypePool, elem: TypeId, reg: u32) -> TypeId {
+    pool.push_kind(TypeKind.ArrayBuilder { elem, reg })
+}
+
+pub fn TypePool.mk_tuple(mut pool: TypePool, elems: [TypeId]) -> TypeId {
+    let r = pool.push_ids(elems)
+    pool.push_kind(TypeKind.Tuple { elems: r })
+}
+
+pub fn TypePool.mk_record(mut pool: TypePool, entries: [FieldEntry]) -> TypeId {
+    let r = pool.push_fields_sorted(entries)
+    pool.push_kind(TypeKind.Record { fields: r })
+}
+
+pub fn TypePool.mk_fn(
+    mut pool: TypePool,
+    params: [TypeId],
+    ret: TypeId,
+    fails: [TypeId],
+    uses: [u32],
+    regions: RegionSetId,
+) -> TypeId {
+    let pr = pool.push_ids(params)
+    let fr = pool.push_ids(fails)
+    let ur = pool.push_u32s(uses)
+    pool.push_kind(TypeKind.Fn { params: pr, ret, fails: fr, uses: ur, regions })
+}
+
+pub fn TypePool.mk_secret(mut pool: TypePool, inner: TypeId) -> TypeId {
+    pool.push_kind(TypeKind.Secret { inner })
+}
+
+pub fn TypePool.mk_schema(mut pool: TypePool, inner: TypeId, rd: TypeId, re: TypeId) -> TypeId {
+    pool.push_kind(TypeKind.Schema { inner, rd, re })
+}
+
+pub fn TypePool.mk_type_var(mut pool: TypePool, name: view str, is_infer: bool) -> TypeId {
+    let id: u32 = pool.var_names.len().to_u32()
+    pool.var_names.push(name.to_owned())
+    pool.push_kind(TypeKind.TypeVar { id, is_infer })
+}
+
+@inline
+pub fn TypePool.var_name(pool: TypePool, id: u32) -> view str {
+    pool.var_names[id.to_u64()]
+}
+
+@inline(never)
+fn format_type_compound(
+    pool: TypePool,
+    it: taut_base.Interner,
+    ty: TypeId,
+    mut out: std.bytes.Bytes,
+) {
+    match pool.kind(ty) {
+        TypeKind.Decimal53 { scale } => {
+            out.push_str("Decimal53(")
+            out.push_u64(scale.to_u64())
+            out.push_byte(41u8)
+        }
+        TypeKind.DecimalBig { scale } => {
+            out.push_str("DecimalBig(")
+            out.push_u64(scale.to_u64())
+            out.push_byte(41u8)
+        }
+        TypeKind.Domain { def, unnarrowed } => {
+            out.push_str(pool.def_name(def))
+            if unnarrowed {
+                out.push_byte(126u8)
+            }
+        }
+        TypeKind.Opaque { def, args } => {
+            out.push_str(pool.def_name(def))
+            format_args(pool, it, args, mut out)
+        }
+        TypeKind.Struct { def, args } => {
+            out.push_str(pool.def_name(def))
+            format_args(pool, it, args, mut out)
+        }
+        TypeKind.Adt { def, args, .. } => {
+            out.push_str(pool.def_name(def))
+            format_args(pool, it, args, mut out)
+        }
+        TypeKind.Error { def } => out.push_str(pool.def_name(def)),
+        TypeKind.ErrorSet { errs } => {
+            out.push_byte(123u8)
+            let i: u32 = 0u32
+            while i < errs.len {
+                if i > 0u32 { out.push_str(", ") }
+                format_type_into(pool, it, pool.id_at(errs, i), mut out)
+                i = i + 1u32
+            }
+            out.push_byte(125u8)
+        }
+        TypeKind.Array { elem } => {
+            out.push_str("Array(")
+            format_type_into(pool, it, elem, mut out)
+            out.push_byte(41u8)
+        }
+        TypeKind.ArrayBuilder { elem, .. } => {
+            out.push_str("ArrayBuilder(")
+            format_type_into(pool, it, elem, mut out)
+            out.push_byte(41u8)
+        }
+        TypeKind.Tuple { elems } => {
+            out.push_byte(40u8)
+            let i: u32 = 0u32
+            while i < elems.len {
+                if i > 0u32 { out.push_str(", ") }
+                format_type_into(pool, it, pool.id_at(elems, i), mut out)
+                i = i + 1u32
+            }
+            out.push_byte(41u8)
+        }
+        TypeKind.Record { fields } => {
+            out.push_str("{ ")
+            let i: u32 = 0u32
+            while i < fields.len {
+                if i > 0u32 { out.push_str(", ") }
+                let f = pool.field_at(fields, i)
+                out.push_str(it.resolve(f.name))
+                out.push_str(": ")
+                format_type_into(pool, it, f.ty, mut out)
+                i = i + 1u32
+            }
+            out.push_str(" }")
+        }
+        TypeKind.Fn { params, ret, .. } => {
+            out.push_str("fn(")
+            let i: u32 = 0u32
+            while i < params.len {
+                if i > 0u32 { out.push_str(", ") }
+                format_type_into(pool, it, pool.id_at(params, i), mut out)
+                i = i + 1u32
+            }
+            out.push_str(") -> ")
+            format_type_into(pool, it, ret, mut out)
+        }
+        TypeKind.Secret { inner } => {
+            out.push_str("Secret(")
+            format_type_into(pool, it, inner, mut out)
+            out.push_byte(41u8)
+        }
+        TypeKind.Schema { inner, .. } => {
+            out.push_str("Schema(")
+            format_type_into(pool, it, inner, mut out)
+            out.push_byte(41u8)
+        }
+        TypeKind.TypeVar { id, .. } => out.push_str(pool.var_name(id)),
+        _ => {}
+    }
+}
+
+fn format_args(pool: TypePool, it: taut_base.Interner, args: TyRange, mut out: std.bytes.Bytes) {
+    if args.len == 0u32 { return }
+    out.push_byte(40u8)
+    let i: u32 = 0u32
+    while i < args.len {
+        if i > 0u32 { out.push_str(", ") }
+        format_type_into(pool, it, pool.id_at(args, i), mut out)
+        i = i + 1u32
+    }
+    out.push_byte(41u8)
+}
+
+pub fn format_type_into(
+    pool: TypePool,
+    it: taut_base.Interner,
+    ty: TypeId,
+    mut out: std.bytes.Bytes,
+) {
+    match pool.kind(ty) {
+        TypeKind.Int => out.push_str("Int"),
+        TypeKind.Int32 => out.push_str("Int32"),
+        TypeKind.WrapInt32 => out.push_str("WrapInt32"),
+        TypeKind.BigInt => out.push_str("BigInt"),
+        TypeKind.Float64 => out.push_str("Float64"),
+        TypeKind.FiniteFloat => out.push_str("FiniteFloat"),
+        TypeKind.Bool => out.push_str("Bool"),
+        TypeKind.Text => out.push_str("Text"),
+        TypeKind.StaticText => out.push_str("StaticText"),
+        TypeKind.Unit => out.push_str("()"),
+        TypeKind.Never => out.push_str("Never"),
+        TypeKind.RoundingMode => out.push_str("RoundingMode"),
+        _ => format_type_compound(pool, it, ty, mut out),
+    }
+}
+
+pub fn format_type(pool: TypePool, it: taut_base.Interner, ty: TypeId) -> str {
+    let out = std.bytes.Bytes.new()
+    format_type_into(pool, it, ty, mut out)
+    try { out.to_str()? } catch { std.Malformed { .. } => "<invalid-type>" }
+}

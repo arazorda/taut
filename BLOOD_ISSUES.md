@@ -87,3 +87,31 @@ Track every suspected compiler bug, stdlib gap/defect, ergonomics issue, or work
   ```
   (Even though `.clone()` is explicitly written on `s.clone()`, Blood reports `unsupported ownership` on the `else` branch — likely caused by the `then` branch slicing `s[2u64..s.len()]` in the tail `if` expression.)
 - **Workaround Applied:** Skipped leading `./` (or `.\`) directly in the byte-copying loop in `normalize_rel_path`, avoiding the `if` slice/clone return completely (and saving an allocation).
+
+### BI-004: `[lower] unsupported construct: write_shape` when calling `.to_u64()` directly on `view u32`
+- **Kind:** `bug`
+- **Status:** `open`
+- **Blood Version:** `blood 0.0.22 (#609f4152, store vintage #97d9c993)`
+- **OS:** macOS (Darwin 27.0.0 arm64)
+- **Location in `taut`:** `compiler/pkg/taut_typecheck/src/check_decls.blood` (7 `Map.get_view` `Option.Some(v)` sites)
+- **Minimal Standalone Reproducer:**
+  ```blood
+  namespace bi004
+
+  pub fn repro(m: std.Map<str, u32>, k: view str) -> u64 {
+      match m.get_view(k) {
+          Option.Some(v) => v.to_u64(),
+          Option.None => 0u64,
+      }
+  }
+  ```
+- **Command & Observed Output:**
+  ```text
+  $ blood check
+  [lower] unsupported construct: write_shape (bi004:bi004.repro) at repro.blood:5:27 (expr 4)
+   --> repro.blood:5:27
+    |
+  5 |         Option.Some(v) => v.to_u64(),
+  error: 1 definition(s) refused
+  ```
+- **Workaround Applied:** Materialized the primitive copy first via `v.to_owned().to_u64()`.

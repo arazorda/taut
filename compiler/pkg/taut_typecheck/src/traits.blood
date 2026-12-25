@@ -1,0 +1,422 @@
+namespace taut_typecheck
+
+// Built-in traits (`Eq`, `Ord`, `Hash`, `Debug`), numeric op typing,
+// and nominal domain `.min` / `.max` / `.zero` rules (SPEC §2.2, §3.2, §5.1).
+
+@derive(Copy, Eq, Show)
+pub enum BuiltinTrait {
+    Eq,
+    Ord,
+    Hash,
+    Debug,
+}
+
+pub fn BuiltinTrait.as_str(tr: BuiltinTrait) -> str {
+    match tr {
+        BuiltinTrait.Eq => "Eq",
+        BuiltinTrait.Ord => "Ord",
+        BuiltinTrait.Hash => "Hash",
+        BuiltinTrait.Debug => "Debug",
+    }
+}
+
+pub fn BuiltinTrait.from_name(name: view str) -> Option<BuiltinTrait> {
+    if name == "Eq" {
+        .Some(BuiltinTrait.Eq)
+    } else if name == "Ord" {
+        .Some(BuiltinTrait.Ord)
+    } else if name == "Hash" {
+        .Some(BuiltinTrait.Hash)
+    } else if name == "Debug" {
+        .Some(BuiltinTrait.Debug)
+    } else {
+        .None
+    }
+}
+
+/// Trait check outcome with exact Phase 0A diagnostic code on failure.
+@derive(Copy, Eq, Show)
+pub enum TraitCheckResult {
+    Ok,
+    ErrNonEq,
+    ErrNonOrd,
+    ErrNonHash,
+    ErrNonDebug,
+}
+
+pub fn TraitCheckResult.error_code(r: TraitCheckResult) -> str {
+    match r {
+        TraitCheckResult.Ok => "",
+        TraitCheckResult.ErrNonEq => "NonEqType",
+        TraitCheckResult.ErrNonOrd => "NonOrdType",
+        TraitCheckResult.ErrNonHash => "NonHashType",
+        TraitCheckResult.ErrNonDebug => "TypeMismatch",
+    }
+}
+
+fn trait_err(tr: BuiltinTrait) -> TraitCheckResult {
+    match tr {
+        BuiltinTrait.Eq => TraitCheckResult.ErrNonEq,
+        BuiltinTrait.Ord => TraitCheckResult.ErrNonOrd,
+        BuiltinTrait.Hash => TraitCheckResult.ErrNonHash,
+        BuiltinTrait.Debug => TraitCheckResult.ErrNonDebug,
+    }
+}
+
+/// Optional flat registry of nominal payload types (populated by `TypeEnv` in `check_decls.blood`).
+/// Allows cycle-safe recursive trait checks across structs, ADTs, errors, and opaques.
+pub struct NominalPayloadTable {
+    pub struct_fields: std.Map<u32, Vec<TypeId>>,
+    pub struct_param_ids: std.Map<u32, Vec<u32>>,
+    pub adt_payloads: std.Map<u32, Vec<TypeId>>,
+    pub adt_param_ids: std.Map<u32, Vec<u32>>,
+    pub error_payloads: std.Map<u32, Vec<TypeId>>,
+    pub opaque_bases: std.Map<u32, TypeId>,
+    pub opaque_param_ids: std.Map<u32, Vec<u32>>,
+}
+
+pub fn NominalPayloadTable.new() -> NominalPayloadTable {
+    NominalPayloadTable {
+        struct_fields: std.Map.new(),
+        struct_param_ids: std.Map.new(),
+        adt_payloads: std.Map.new(),
+        adt_param_ids: std.Map.new(),
+        error_payloads: std.Map.new(),
+        opaque_bases: std.Map.new(),
+        opaque_param_ids: std.Map.new(),
+    }
+}
+
+/// Checks whether `ty` satisfies built-in trait `tr`.
+/// Enforces:
+/// - `Float64`: banned from `Eq`, `Ord`, `Hash` (allowed for `Debug`).
+/// - `Secret(a)`: banned from ALL 4 (`Eq`, `Ord`, `Hash`, `Debug`).
+/// - `Fn`: banned from `Eq`, `Ord`, `Hash` (allowed for `Debug`).
+/// - `ArrayBuilder`: banned from ALL 4.
+/// - `TypeVar`: rigid var must carry `tr` in `where_bounds` (`Ord` implies `Eq`).
+pub fn check_trait(
+    pool: TypePool,
+    payloads: NominalPayloadTable,
+    ty: TypeId,
+    tr: BuiltinTrait,
+    where_bounds: std.Map<u32, u8>,
+) -> TraitCheckResult {
+    let seen_tys: std.Set<u32> = std.Set.new()
+    let seen_defs: std.Set<u64> = std.Set.new()
+    let empty_subst = SubstMap.new()
+    check_trait_rec(pool, payloads, ty, tr, where_bounds, empty_subst, mut seen_tys, mut seen_defs)
+}
+
+fn build_child_subst(
+    pool: TypePool,
+    param_map: std.Map<u32, Vec<u32>>,
+    def_raw: u32,
+    args: TyRange,
+    parent_subst: SubstMap,
+) -> SubstMap {
+    let child = SubstMap.new()
+    if args.len == 0u32 {
+        return child
+    }
+    match param_map.get_view(def_raw) {
+        .Some(pids) => {
+            let i: u32 = 0u32
+            while i < args.len && i.to_u64() < pids.len() {
+                let raw_arg = pool.id_at(args, i)
+                let resolved_arg = match pool.kind(raw_arg) {
+                    TypeKind.TypeVar { id, .. } => {
+                        match parent_subst.get(id) {
+                            .Some(b) => b,
+                            .None => raw_arg,
+                        }
+                    }
+                    _ => raw_arg,
+                }
+                child.set(pids[i.to_u64()], resolved_arg)
+                i = i + 1u32
+            }
+        }
+        .None => {}
+    }
+    child
+}
+
+/// Trait bitmask stored in `where_bounds`: `Eq=1, Ord=2, Hash=4, Debug=8`.
+pub const BOUND_EQ: u8 = 1u8
+pub const BOUND_ORD: u8 = 2u8
+pub const BOUND_HASH: u8 = 4u8
+pub const BOUND_DEBUG: u8 = 8u8
+
+fn has_bound(where_bounds: std.Map<u32, u8>, var_id: u32, tr: BuiltinTrait) -> bool {
+    let bits: u8 = match where_bounds.get_view(var_id) {
+        .Some(v) => v.to_owned(),
+        .None => 0u8,
+    }
+    match tr {
+        BuiltinTrait.Eq => (bits & (BOUND_EQ | BOUND_ORD)) != 0u8,
+        BuiltinTrait.Ord => (bits & BOUND_ORD) != 0u8,
+        BuiltinTrait.Hash => (bits & BOUND_HASH) != 0u8,
+        BuiltinTrait.Debug => (bits & BOUND_DEBUG) != 0u8,
+    }
+}
+
+fn check_trait_rec(
+    pool: TypePool,
+    payloads: NominalPayloadTable,
+    ty: TypeId,
+    tr: BuiltinTrait,
+    where_bounds: std.Map<u32, u8>,
+    active_subst: SubstMap,
+    mut seen_tys: std.Set<u32>,
+    mut seen_defs: std.Set<u64>,
+) -> TraitCheckResult {
+    let no_subst: bool = active_subst.map.len() == 0u64
+    if no_subst && seen_tys.contains(ty.raw) {
+        return TraitCheckResult.Ok
+    }
+    match pool.kind(ty) {
+        TypeKind.Never => return TraitCheckResult.Ok,
+        TypeKind.Int => return TraitCheckResult.Ok,
+        TypeKind.Int32 => return TraitCheckResult.Ok,
+        TypeKind.WrapInt32 => return TraitCheckResult.Ok,
+        TypeKind.BigInt => return TraitCheckResult.Ok,
+        TypeKind.Decimal53 { .. } => return TraitCheckResult.Ok,
+        TypeKind.DecimalBig { .. } => return TraitCheckResult.Ok,
+        TypeKind.FiniteFloat => return TraitCheckResult.Ok,
+        TypeKind.Bool => return TraitCheckResult.Ok,
+        TypeKind.Text => return TraitCheckResult.Ok,
+        TypeKind.StaticText => return TraitCheckResult.Ok,
+        TypeKind.Unit => return TraitCheckResult.Ok,
+        TypeKind.RoundingMode => return TraitCheckResult.Ok,
+        TypeKind.Domain { .. } => return TraitCheckResult.Ok,
+        TypeKind.Float64 => {
+            return match tr {
+                BuiltinTrait.Debug => TraitCheckResult.Ok,
+                _ => trait_err(tr),
+            }
+        }
+        TypeKind.Secret { .. } => return trait_err(tr),
+        TypeKind.Fn { .. } => {
+            return match tr {
+                BuiltinTrait.Debug => TraitCheckResult.Ok,
+                _ => trait_err(tr),
+            }
+        }
+        TypeKind.ArrayBuilder { .. } => return trait_err(tr),
+        TypeKind.TypeVar { id, is_infer } => {
+            match active_subst.get(id) {
+                .Some(bound) => {
+                    let empty_sub = SubstMap.new()
+                    return check_trait_rec(pool, payloads, bound, tr, where_bounds, empty_sub, mut seen_tys, mut seen_defs)
+                }
+                .None => {}
+            }
+            if !is_infer && has_bound(where_bounds, id, tr) {
+                return TraitCheckResult.Ok
+            }
+            return trait_err(tr)
+        }
+        _ => {}
+    }
+    if no_subst {
+        seen_tys.insert(ty.raw)
+    }
+    check_trait_compound(pool, payloads, ty, tr, where_bounds, active_subst, mut seen_tys, mut seen_defs)
+}
+
+@inline(never)
+fn check_trait_compound(
+    pool: TypePool,
+    payloads: NominalPayloadTable,
+    ty: TypeId,
+    tr: BuiltinTrait,
+    where_bounds: std.Map<u32, u8>,
+    active_subst: SubstMap,
+    mut seen_tys: std.Set<u32>,
+    mut seen_defs: std.Set<u64>,
+) -> TraitCheckResult {
+    match pool.kind(ty) {
+        TypeKind.Array { elem } => check_trait_rec(pool, payloads, elem, tr, where_bounds, active_subst, mut seen_tys, mut seen_defs),
+        TypeKind.Tuple { elems } => check_trait_range(pool, payloads, elems, tr, where_bounds, active_subst, mut seen_tys, mut seen_defs),
+        TypeKind.ErrorSet { errs } => check_trait_range(pool, payloads, errs, tr, where_bounds, active_subst, mut seen_tys, mut seen_defs),
+        TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                let r = check_trait_rec(pool, payloads, pool.field_at(fields, i).ty, tr, where_bounds, active_subst, mut seen_tys, mut seen_defs)
+                if r != TraitCheckResult.Ok { return r }
+                i = i + 1u32
+            }
+            TraitCheckResult.Ok
+        }
+        TypeKind.Struct { def, args } => {
+            let ra = check_trait_range(pool, payloads, args, tr, where_bounds, active_subst, mut seen_tys, mut seen_defs)
+            if ra != TraitCheckResult.Ok { return ra }
+            let dk: u64 = (1u64 << 32u64) | def.raw.to_u64()
+            if seen_defs.contains(dk) { return TraitCheckResult.Ok }
+            seen_defs.insert(dk)
+            let child_subst = build_child_subst(pool, payloads.struct_param_ids, def.raw, args, active_subst)
+            let res: TraitCheckResult = TraitCheckResult.Ok
+            match payloads.struct_fields.get_view(def.raw) {
+                .Some(fs) => {
+                    let i: u64 = 0u64
+                    while i < fs.len() {
+                        let r = check_trait_rec(pool, payloads, fs[i], tr, where_bounds, child_subst, mut seen_tys, mut seen_defs)
+                        if r != TraitCheckResult.Ok {
+                            res = r
+                            break
+                        }
+                        i = i + 1u64
+                    }
+                }
+                .None => {}
+            }
+            if args.len > 0u32 { seen_defs.remove(dk) }
+            res
+        }
+        TypeKind.Adt { def, args, .. } => {
+            let ra = check_trait_range(pool, payloads, args, tr, where_bounds, active_subst, mut seen_tys, mut seen_defs)
+            if ra != TraitCheckResult.Ok { return ra }
+            let dk: u64 = (2u64 << 32u64) | def.raw.to_u64()
+            if seen_defs.contains(dk) { return TraitCheckResult.Ok }
+            seen_defs.insert(dk)
+            let child_subst = build_child_subst(pool, payloads.adt_param_ids, def.raw, args, active_subst)
+            let res: TraitCheckResult = TraitCheckResult.Ok
+            match payloads.adt_payloads.get_view(def.raw) {
+                .Some(ps) => {
+                    let i: u64 = 0u64
+                    while i < ps.len() {
+                        let r = check_trait_rec(pool, payloads, ps[i], tr, where_bounds, child_subst, mut seen_tys, mut seen_defs)
+                        if r != TraitCheckResult.Ok {
+                            res = r
+                            break
+                        }
+                        i = i + 1u64
+                    }
+                }
+                .None => {}
+            }
+            if args.len > 0u32 { seen_defs.remove(dk) }
+            res
+        }
+        TypeKind.Error { def } => {
+            let dk: u64 = (3u64 << 32u64) | def.raw.to_u64()
+            if seen_defs.contains(dk) { return TraitCheckResult.Ok }
+            seen_defs.insert(dk)
+            let empty_sub = SubstMap.new()
+            match payloads.error_payloads.get_view(def.raw) {
+                .Some(ps) => {
+                    let i: u64 = 0u64
+                    while i < ps.len() {
+                        let r = check_trait_rec(pool, payloads, ps[i], tr, where_bounds, empty_sub, mut seen_tys, mut seen_defs)
+                        if r != TraitCheckResult.Ok { return r }
+                        i = i + 1u64
+                    }
+                }
+                .None => {}
+            }
+            TraitCheckResult.Ok
+        }
+        TypeKind.Opaque { def, args } => {
+            let ra = check_trait_range(pool, payloads, args, tr, where_bounds, active_subst, mut seen_tys, mut seen_defs)
+            if ra != TraitCheckResult.Ok { return ra }
+            let dk: u64 = (4u64 << 32u64) | def.raw.to_u64()
+            if seen_defs.contains(dk) { return TraitCheckResult.Ok }
+            seen_defs.insert(dk)
+            let child_subst = build_child_subst(pool, payloads.opaque_param_ids, def.raw, args, active_subst)
+            let res: TraitCheckResult = match payloads.opaque_bases.get_view(def.raw) {
+                .Some(base) => check_trait_rec(pool, payloads, base.to_owned(), tr, where_bounds, child_subst, mut seen_tys, mut seen_defs),
+                .None => TraitCheckResult.Ok,
+            }
+            if args.len > 0u32 { seen_defs.remove(dk) }
+            res
+        }
+        TypeKind.Schema { inner, .. } => check_trait_rec(pool, payloads, inner, tr, where_bounds, active_subst, mut seen_tys, mut seen_defs),
+        _ => TraitCheckResult.Ok,
+    }
+}
+
+fn check_trait_range(
+    pool: TypePool,
+    payloads: NominalPayloadTable,
+    r: TyRange,
+    tr: BuiltinTrait,
+    where_bounds: std.Map<u32, u8>,
+    active_subst: SubstMap,
+    mut seen_tys: std.Set<u32>,
+    mut seen_defs: std.Set<u64>,
+) -> TraitCheckResult {
+    let i: u32 = 0u32
+    while i < r.len {
+        let res = check_trait_rec(pool, payloads, pool.id_at(r, i), tr, where_bounds, active_subst, mut seen_tys, mut seen_defs)
+        if res != TraitCheckResult.Ok { return res }
+        i = i + 1u32
+    }
+    TraitCheckResult.Ok
+}
+
+/// Checks whether a numeric binary arithmetic operator is allowed for `(lhs, rhs)`,
+/// returning the resulting `TypeId` (producing unnarrowed `D~` for nominal domains per SPEC §3.2!).
+pub fn check_numeric_binop(
+    mut pool: TypePool,
+    lhs: TypeId,
+    rhs: TypeId,
+) -> Option<TypeId> {
+    let kl = pool.kind(lhs)
+    let kr = pool.kind(rhs)
+    match kl {
+        TypeKind.Int => {
+            match kr { TypeKind.Int => .Some(TY_INT), _ => .None }
+        }
+        TypeKind.Int32 => {
+            match kr { TypeKind.Int32 => .Some(TY_INT32), _ => .None }
+        }
+        TypeKind.WrapInt32 => {
+            match kr { TypeKind.WrapInt32 => .Some(TY_WRAP_INT32), _ => .None }
+        }
+        TypeKind.BigInt => {
+            match kr { TypeKind.BigInt => .Some(TY_BIGINT), _ => .None }
+        }
+        TypeKind.Decimal53 { scale: sa } => {
+            match kr {
+                TypeKind.Decimal53 { scale: sb } => if sa == sb { .Some(lhs) } else { .None },
+                _ => .None,
+            }
+        }
+        TypeKind.DecimalBig { scale: sa } => {
+            match kr {
+                TypeKind.DecimalBig { scale: sb } => if sa == sb { .Some(lhs) } else { .None },
+                _ => .None,
+            }
+        }
+        TypeKind.Float64 => {
+            match kr { TypeKind.Float64 => .Some(TY_FLOAT64), _ => .None }
+        }
+        TypeKind.FiniteFloat => {
+            match kr { TypeKind.FiniteFloat => .Some(TY_FINITE_FLOAT), _ => .None }
+        }
+        TypeKind.Domain { def: dl, .. } => {
+            match kr {
+                TypeKind.Domain { def: dr, .. } => {
+                    if dl.raw == dr.raw {
+                        .Some(pool.mk_domain(dl, true))
+                    } else {
+                        .None
+                    }
+                }
+                _ => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// Checks if a nominal domain exposes `.min`, `.max`, or `.zero` (`.zero` requires `0 ∈ min..=max`).
+pub fn check_domain_const(meta: DomainMeta, member: view str) -> bool {
+    if member == "min" || member == "max" {
+        true
+    } else if member == "zero" {
+        meta.has_zero
+    } else {
+        false
+    }
+}
