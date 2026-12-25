@@ -20,6 +20,7 @@ export interface Z3Query {
   readonly id: string;
   readonly smtBody: string;
   readonly wantModel?: boolean | undefined;
+  readonly rlimit?: number | undefined;
 }
 
 export interface Z3QueryResult {
@@ -242,10 +243,12 @@ export class Z3Session {
   private async checkSerialized(query: Z3Query): Promise<Z3QueryResult> {
     const t0 = performance.now();
     this.stderrBuf = "";
+    const rlimit = query.rlimit ?? this.defaultRlimit;
     const header = [
       "(reset)",
+      "(set-option :produce-models true)",
       `(set-option :random-seed ${this.randomSeed})`,
-      `(set-option :rlimit ${this.defaultRlimit})`,
+      `(set-option :rlimit ${rlimit})`,
     ].join("\n");
 
     const script = `${header}\n${query.smtBody}\n(check-sat)\n(echo "${EOC_MARKER}")\n`;
@@ -277,12 +280,32 @@ export class Z3Session {
     let model: ReadonlyMap<string, string> | null = null;
 
     if (status === "sat" && query.wantModel) {
+      this.stderrBuf = "";
       const modelLines = await this.sendAndReadUntil(
         `(get-model)\n(echo "${EOM_MARKER}")\n`,
         EOM_MARKER,
       );
-      rawModel = modelLines.join("\n").trim();
-      model = parseZ3Model(rawModel);
+      const modelStderr = this.stderrBuf.trim();
+      const modelErrors: string[] = [];
+      for (let i = 0; i < modelLines.length; i++) {
+        const trimmed = modelLines[i]!.trim();
+        if (trimmed.startsWith("(error")) {
+          modelErrors.push(trimmed);
+        }
+      }
+      if (modelStderr.length > 0) {
+        modelErrors.push(modelStderr);
+      }
+      if (modelErrors.length > 0) {
+        // M1: Validate `(get-model)` response — never swallow model errors!
+        status = "error";
+        errors.push(...modelErrors);
+        rawModel = null;
+        model = null;
+      } else {
+        rawModel = modelLines.join("\n").trim();
+        model = parseZ3Model(rawModel);
+      }
     }
 
     const durationMs = performance.now() - t0;

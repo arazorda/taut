@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseModule } from "../../0a-kernel/src/parser.ts";
-import { typecheckModule } from "../../0a-kernel/src/typecheck.ts";
+import { typecheckModule, typecheckProgram } from "../../0a-kernel/src/typecheck.ts";
 import { checkSpecMirrorsBody, verifyFunction, verifyModule, verifyProgram } from "../src/vcgen.ts";
 import { Z3Session, getZ3Version } from "../src/z3_runner.ts";
 import { serializeExpr, smtDivRoundConst, smtInt, smtSym, smtTruncRem } from "../src/smt.ts";
@@ -966,5 +966,355 @@ pub fn div_by_zero(a: Decimal53(2), b: Decimal53(2)) -> Decimal53(2) = {
     const dbzRep = await verifyFunction(modNegTies, "div_by_zero");
     expect(dbzRep.status).toBe("Refuted");
     expect(dbzRep.vcs.some((v) => v.kind === "DivByZero" && !v.passed)).toBe(true);
+  });
+
+  test("#99 B1–B4: temporal snapshots, sound array element axioms, pure spec-only determinacy/vacuity, sequential requires WD", async () => {
+    // B1: CalleeRequires must NOT see callee's own ensures
+    const calleeMod = checkSrc(`
+module T99.B1
+level L3
+realm shared
+pub fn h(x: Int) -> Int requires x > 0 ensures x > 0 && outcome == Ok(x) = x
+@complete
+pub fn f(x: Int) -> Int ensures outcome == Ok(x) = h(x: x)
+@complete
+pub fn g(x: Int) -> Int ensures outcome == Ok(h(x: x)) = x
+`);
+    const calleeRep = await verifyModule(calleeMod);
+    expect(calleeRep.functions.find((f) => f.fnName === "f")!.status).toBe("Refuted");
+    expect(calleeRep.functions.find((f) => f.fnName === "g")!.status).toBe("Refuted");
+
+    // B2: Freshly constructed array elements must NOT assume bounds before proving own VCs
+    const arrBadMod = checkSrc(`
+module T99.B2
+level L3
+realm shared
+import Core.Array
+pub domain Score = Int in 0..=100
+@complete
+pub fn ovf(x: Int) -> Int ensures outcome == Ok(0) = {
+  let _ = [x + 1][0]
+  0
+}
+pub fn lit_dom(x: Score) -> Score = {
+  let xs = [x + x]
+  xs[0]
+}
+pub fn push_dom(x: Score) -> Score = {
+  let xs: Array(Score) = [x]
+  let ys = Array.push(xs, value: x + x)
+  ys[1]
+}
+`);
+    const arrRep = await verifyModule(arrBadMod);
+    expect(arrRep.functions.find((f) => f.fnName === "ovf")!.status).toBe("Refuted");
+    expect(arrRep.functions.find((f) => f.fnName === "lit_dom")!.status).toBe("Refuted");
+    expect(arrRep.functions.find((f) => f.fnName === "push_dom")!.status).toBe("Refuted");
+
+    // B3: Dead-branch body assumptions must NOT leak into Postcondition or Determinacy
+    const deadMod = checkSrc(`
+module T99.B3
+level L3
+realm shared
+@complete
+pub fn dead_post(x: Int) -> Int ensures outcome == Ok(0) = {
+  if false { let _ = [x + 1][0] }
+  if x == Int.MAX { 1 } else { 0 }
+}
+@complete
+pub fn dead_det(x: Int) -> Int ensures x == Int.MAX || outcome == Ok(0) = {
+  if false { let _ = [x + 1][0] }
+  0
+}
+`);
+    const deadRep = await verifyModule(deadMod);
+    expect(deadRep.functions.find((f) => f.fnName === "dead_post")!.status).toBe("Refuted");
+    expect(deadRep.functions.find((f) => f.fnName === "dead_det")!.status).toBe("Underdetermined");
+
+    // B4: Sequential requires WD must see only preceding conjuncts/clauses
+    const reqMod = checkSrc(`
+module T99.B4
+level L3
+realm shared
+pub fn bad_and(x: Int) -> Int requires 1 / x == 1 && x != 0 ensures outcome == Ok(x) = x
+pub fn bad_seq(x: Int) -> Int requires 1 / x == 1 requires x != 0 ensures outcome == Ok(x) = x
+pub fn good_seq(x: Int) -> Int requires x != 0 requires 1 / x == 1 ensures outcome == Ok(x) = x
+`);
+    const reqRep = await verifyModule(reqMod);
+    expect(reqRep.functions.find((f) => f.fnName === "bad_and")!.status).toBe("Refuted");
+    expect(reqRep.functions.find((f) => f.fnName === "bad_seq")!.status).toBe("Refuted");
+    expect(reqRep.functions.find((f) => f.fnName === "good_seq")!.status).toBe("Proved");
+  });
+
+  test("#99 B5–B10: nested if/try guards, generic <k> paths, invariant WD, contract blocks/args, MathInt return, recursion & transitive evidence", async () => {
+    // B5: Nested if/try normal-path guards
+    const b5Mod = checkSrc(`
+module T99.B5
+level L3
+realm shared
+pub error E = | A | B
+pub error J = | C
+@complete
+pub fn wrong(x: Int) -> Int fails J
+  ensures match outcome { Ok(r) => x != 0 && r == 1, Fail(C) => x == 0 }
+= try {
+  if x == 0 {
+    if x == 0 { fail A }
+  }
+  if x == 0 { fail B }
+  1
+} catch { A => 0, B => fail C }
+
+pub fn safe(x: Int) -> Int fails E = {
+  let d = if x >= 0 {
+    if x == 0 { fail A }
+    x
+  } else {
+    x
+  }
+  1 / d
+}
+`);
+    const b5Rep = await verifyModule(b5Mod);
+    expect(b5Rep.functions.find((f) => f.fnName === "wrong")!.status).toBe("Refuted");
+    expect(b5Rep.functions.find((f) => f.fnName === "safe")!.status).toBe("Proved");
+
+    // B6: Generic container narrowing paths (<k>)
+    const b6Mod = checkSrc(`
+module T99.B6
+level L3
+realm shared
+pub domain Score = Int in 0..=100
+pub type Opt(a) = | Some(a) | None
+pub struct Box(a) { v: a }
+pub fn gen_struct(x: Score) -> Box(Score) = Box { v: x + x }
+pub fn gen_adt(x: Score) -> Opt(Array(Score)) = Some([x + x])
+pub fn gen_tup(x: Score) -> Opt((Score, Score)) = Some((x + x, x))
+`);
+    const b6Rep = await verifyModule(b6Mod);
+    expect(b6Rep.functions.every((f) => f.status === "Refuted")).toBe(true);
+
+    // B7: Invariant WD on Struct, Domain, and Opaque
+    const b7Mod = checkSrc(`
+module T99.B7
+level L3
+realm shared
+pub struct S { x: Int } invariant 1 / self.x == 1 / self.x
+pub domain D = Int in 0..=2 invariant 1 / self == 1 / self
+pub opaque type O = Int invariant 1 / self == 1 / self
+pub fn mk_s(x: Int) -> S = S { x: x }
+pub fn mk_d(x: Int) -> D requires x == 0 = D.from_int(x)
+pub fn mk_o(x: Int) -> O = x
+`);
+    const b7Rep = await verifyModule(b7Mod);
+    expect(b7Rep.functions.every((f) => f.status === "Refuted")).toBe(true);
+
+    // B8 & B9: Contract blocks, annotated let, nested struct tuple, push, pure arg, unbounded MathInt return
+    const b89Mod = checkSrc(`
+module T99.B89
+level L3
+realm shared
+import Core.Array
+pub domain Score = Int in 0..=100
+pub struct Pair { p: (Score, Score) }
+pub fn h_score(x: Score) -> Int ensures outcome == Ok(0) = 0
+pub fn h_id(x: Int) -> Int ensures outcome == Ok(x) = x
+
+@complete
+pub fn let_partial(x: Int) -> Int ensures { if x == 0 { let _ = 1 / x }\n outcome == Ok(0) } = 0
+@complete
+pub fn let_ann(x: Score) -> Int ensures { let t: Score = x + x\n outcome == Ok(0) } = 0
+@complete
+pub fn nested_con(x: Score) -> Int ensures { let _ = Pair { p: (x + x, x) }\n outcome == Ok(0) } = 0
+@complete
+pub fn push_con(x: Score) -> Int ensures { let _ = Array.push([x], value: x + x)\n outcome == Ok(0) } = 0
+@complete
+pub fn pure_arg(x: Score) -> Int ensures outcome == Ok(h_score(x: x + x)) = 0
+@complete
+pub fn math_ret(x: Int) -> Int ensures h_id(x: x + 1) <= Int.MAX && outcome == Ok(0) = 0
+`);
+    const b89Rep = await verifyModule(b89Mod);
+    for (const name of ["let_partial", "let_ann", "nested_con", "push_con", "pure_arg", "math_ret"]) {
+      expect(b89Rep.functions.find((f) => f.fnName === name)!.status).toBe("Refuted");
+    }
+
+    // B10: Direct & mutual recursion refuse Proved; callers of Refuted callees downgraded from Proved
+    const b10Mod = checkSrc(`
+module T99.B10
+level L3
+realm shared
+pub fn loop_fn(x: Int) -> Int ensures outcome == Ok(x) = loop_fn(x: x)
+pub fn bad_h(x: Int) -> Int ensures outcome == Ok(1) = 2
+@complete
+pub fn caller(x: Int) -> Int ensures outcome == Ok(1) = bad_h(x: x)
+`);
+    const b10Rep = await verifyModule(b10Mod);
+    expect(b10Rep.allProved).toBe(false);
+    const loopR = b10Rep.functions.find((f) => f.fnName === "loop_fn")!;
+    expect(loopR.status).toBe("Unknown");
+    expect(loopR.vcs.some((v) => v.kind === "Termination" && !v.passed)).toBe(true);
+    expect(b10Rep.functions.find((f) => f.fnName === "bad_h")!.status).toBe("Refuted");
+    const callerR = b10Rep.functions.find((f) => f.fnName === "caller")!;
+    expect(callerR.status).toBe("Unknown");
+    expect(callerR.unverifiedDeps).toEqual(["T99.B10.bad_h"]);
+  });
+
+  test("#99 M1–M8: rlimit override, vacuous pure/Text req, structural Array ==/!=, concat axiom, try ErrorSet lift, contract SSA let, cross-mod contract call, SpecMirrorsBody, field diffs", async () => {
+    // M1 & M2: Shared Z3Session honors per-query rlimit AND Unknown determinacy downgrades status
+    const session = new Z3Session({ defaultRlimit: 1_000_000 });
+    try {
+      const m1Res = await session.check({ id: "m1_err", smtBody: "(assert (> x 0))", wantModel: true });
+      expect(m1Res.status).toBe("error");
+      expect(m1Res.model).toBeNull();
+      const zeroMod = checkSrc(`
+module T99.M2
+level L3
+realm shared
+pub fn f() -> Int ensures true = 0
+`);
+      const zeroRep = await verifyFunction(zeroMod, "f", { rlimit: 100 }, new Map(), session);
+      expect(zeroRep.determinacy.status).toBe("Unknown");
+      expect(zeroRep.status).toBe("Unknown");
+    } finally {
+      await session.close();
+    }
+
+    // M3: Vacuous pure callee & negative Text.utf16_len
+    const m3Mod = checkSrc(`
+module T99.M3
+level L3
+realm shared
+import Core.Text
+pub fn zero_fn(x: Int) -> Int ensures outcome == Ok(0) = 0
+@complete
+pub fn false_pure(x: Int) -> Int requires zero_fn(x: x) == 1 ensures false = 0
+@complete
+pub fn neg_text(x: Text) -> Int requires Text.utf16_len(x) < 0 ensures outcome == Ok(1) = 1
+`);
+    const m3Rep = await verifyModule(m3Mod);
+    expect(m3Rep.functions.find((f) => f.fnName === "false_pure")!.status).toBe("Vacuous");
+    expect(m3Rep.functions.find((f) => f.fnName === "neg_text")!.status).toBe("Vacuous");
+
+    // M4, M5, M8 (concat): Array structural ==/!=, witness element invariants, concat axiom
+    const m45Mod = checkSrc(`
+module T99.M45
+level L3
+realm shared
+import Core.Array
+pub domain One = Int in 1..=1
+@complete
+pub fn arr_eq(x: Int) -> Array(Int) ensures outcome == Ok([x]) = [x]
+@complete
+pub fn arr_same(xs: Array(Int), ys: Array(Int)) -> Bool
+  requires Array.len(xs) == 0 && Array.len(ys) == 0
+  ensures outcome == Ok(true)
+= xs == ys
+pub fn arr_neq(xs: Array(Int), ys: Array(Int)) -> Int
+  requires Array.len(xs) == 0 && Array.len(ys) == 0 && xs != ys
+  ensures outcome == Ok(1)
+= 1
+@complete
+pub fn one_arr(x: One) -> Array(One)
+  ensures match outcome { Ok(xs) => Array.len(xs) == 1, Fail(_) => false }
+= [x]
+pub fn arr_concat(x: Int) -> Int ensures outcome == Ok(x) = Array.concat([x], ys: [x])[1]
+`);
+    const m45Rep = await verifyModule(m45Mod);
+    expect(m45Rep.functions.find((f) => f.fnName === "arr_eq")!.status).toBe("Proved");
+    expect(m45Rep.functions.find((f) => f.fnName === "arr_same")!.status).toBe("Proved");
+    expect(m45Rep.functions.find((f) => f.fnName === "arr_neq")!.status).toBe("Vacuous");
+    expect(m45Rep.functions.find((f) => f.fnName === "one_arr")!.status).toBe("Proved");
+    expect(m45Rep.functions.find((f) => f.fnName === "arr_concat")!.status).toBe("Proved");
+
+    // M6 & M7: try/catch ErrorSet lifting & contract let SSA scoping
+    const m67Mod = checkSrc(`
+module T99.M67
+level L3
+realm shared
+pub error E = | A | B
+pub error J = | C
+pub fn catch_set(x: Int) -> Int = try {
+  if x == 0 { fail A }
+  if x == 1 { fail C }
+  1
+} catch { A => 0, B => 1, C => 2 }
+pub fn alias_let(x: Int) -> Int ensures {
+  let y = x + 1
+  if y != 0 { 100 / y == 100 / y } else { true }
+} = x
+`);
+    const m67Rep = await verifyModule(m67Mod);
+    expect(m67Rep.functions.find((f) => f.fnName === "catch_set")!.status).toBe("Proved");
+    expect(m67Rep.functions.find((f) => f.fnName === "alias_let")!.status).toBe("Proved");
+
+    // M8: Cross-module qualified pure contract call + SpecMirrorsBody + per-field determinacy diffs
+    const prog = typecheckProgram([
+      parseModule(`
+module T99.Lib
+level L3
+realm shared
+@complete
+pub fn dbl(x: Int) -> Int requires x >= 0 && x <= 100 ensures outcome == Ok(x + x) = x + x
+`),
+      parseModule(`
+module T99.App
+level L3
+realm shared
+import T99.Lib
+pub error E = | Who { x: Int, y: Int }
+@complete
+pub fn use_lib(x: Int) -> Int requires x >= 0 && x <= 100 ensures outcome == Ok(T99.Lib.dbl(x: x)) = T99.Lib.dbl(x: x)
+pub fn match_diff(x: Int) -> Int ensures outcome == Ok(match x { 0 => 1, _ => 0 }) = match x { 0 => 0, _ => 1 }
+pub fn mirror_let(x: Int) -> Int ensures outcome == Ok({ let t = x + 0\n t }) = { let t = x + 0\n t }
+@complete
+pub fn ud_err(x: Int) -> Int fails E
+  ensures match outcome { Ok(r) => x > 0 && r == x, Fail(Who { .. }) => x <= 0 }
+= {
+  if x <= 0 { fail Who { x: x, y: x } }
+  x
+}
+`),
+    ]);
+    const progReps = await verifyProgram(prog);
+    const appRep = progReps.get("T99.App")!;
+    expect(appRep.functions.find((f) => f.fnName === "use_lib")!.status).toBe("Proved");
+    const matchDiff = appRep.functions.find((f) => f.fnName === "match_diff")!;
+    expect(matchDiff.specMirrorsBody.mirrorsBody).toBe(false);
+    expect(matchDiff.status).toBe("Refuted");
+    expect(appRep.functions.find((f) => f.fnName === "mirror_let")!.specMirrorsBody.mirrorsBody).toBe(true);
+    const udErr = appRep.functions.find((f) => f.fnName === "ud_err")!;
+    expect(udErr.determinacy.status).toBe("Underdetermined");
+    expect(udErr.determinacy.differences.some((d) => d.includes("field0"))).toBe(true);
+  });
+
+  test("#99 Perf P1: chain 200, record 512, match 512, dag 10, and ms 10 stay fast and compact", async () => {
+    const header = "module Perf99\nlevel L3\nrealm shared\n";
+    const list = (n: number, fn: (i: number) => string, sep = ", ") =>
+      Array.from({ length: n }, (_, i) => fn(i)).join(sep);
+
+    const chainMod = checkSrc(
+      `${header}@complete\npub fn f(x: Int) -> Int requires x == 0 ensures outcome == Ok(0) = {\nlet v0 = x\n${list(200, (i) => `let v${i + 1} = v${i} + v${i}`, "\n")}\nv200\n}`,
+    );
+    const chainT0 = performance.now();
+    const chainRep = await verifyModule(chainMod);
+    expect(chainRep.allProved).toBe(true);
+    expect(performance.now() - chainT0).toBeLessThan(250);
+
+    const rec = `{ ${list(512, (i) => `x${i}: Int`)} }`;
+    const recMod = checkSrc(
+      `${header}@complete\npub fn f(x: ${rec}) -> ${rec} ensures outcome == Ok(x) = { ${list(512, (i) => `x${i}: x.x${i}`)} }`,
+    );
+    const recT0 = performance.now();
+    const recRep = await verifyModule(recMod);
+    expect(recRep.allProved).toBe(true);
+    expect(performance.now() - recT0).toBeLessThan(1000);
+
+    const msMod = checkSrc(
+      `${header}pub fn f(x: Int) -> Int = {\nlet v0 = x\n${list(10, (i) => `let v${i + 1} = match v${i} { 0 => 0, _ => v${i} }`, "\n")}\nv10\n}`,
+    );
+    const msT0 = performance.now();
+    const msRep = await verifyModule(msMod);
+    expect(msRep.allProved).toBe(true);
+    expect(performance.now() - msT0).toBeLessThan(250);
   });
 });

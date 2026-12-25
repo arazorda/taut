@@ -67,7 +67,15 @@ export interface SmtFunDecl {
   readonly returnSort: SmtSort;
 }
 
-export type SmtDecl = SmtSortDecl | SmtDatatypeDecl | SmtConstDecl | SmtFunDecl;
+export interface SmtDefineFunDecl {
+  readonly kind: "DefineFun";
+  readonly name: string;
+  readonly params: readonly { readonly name: string; readonly sort: SmtSort }[];
+  readonly returnSort: SmtSort;
+  readonly body: SmtExpr;
+}
+
+export type SmtDecl = SmtSortDecl | SmtDatatypeDecl | SmtConstDecl | SmtFunDecl | SmtDefineFunDecl;
 
 // ============================================================================
 // SMT-LIB2 Expressions
@@ -80,7 +88,12 @@ export type SmtExpr =
   | { readonly kind: "Sym"; readonly name: string }
   | { readonly kind: "App"; readonly op: string; readonly args: readonly SmtExpr[] }
   | { readonly kind: "IsCtor"; readonly ctor: string; readonly arg: SmtExpr }
-  | { readonly kind: "Let"; readonly bindings: readonly [string, SmtExpr][]; readonly body: SmtExpr };
+  | { readonly kind: "Let"; readonly bindings: readonly [string, SmtExpr][]; readonly body: SmtExpr }
+  | {
+      readonly kind: "Forall";
+      readonly vars: readonly { readonly name: string; readonly sort: SmtSort }[];
+      readonly body: SmtExpr;
+    };
 
 export const SMT_TRUE: SmtExpr = { kind: "Bool", value: true };
 export const SMT_FALSE: SmtExpr = { kind: "Bool", value: false };
@@ -182,6 +195,14 @@ export function smtIsCtor(ctor: string, arg: SmtExpr): SmtExpr {
 export function smtLet(bindings: readonly [string, SmtExpr][], body: SmtExpr): SmtExpr {
   if (bindings.length === 0) return body;
   return { kind: "Let", bindings, body };
+}
+
+export function smtForall(
+  vars: readonly { readonly name: string; readonly sort: SmtSort }[],
+  body: SmtExpr,
+): SmtExpr {
+  if (vars.length === 0) return body;
+  return { kind: "Forall", vars, body };
 }
 
 export function smtNot(x: SmtExpr): SmtExpr {
@@ -599,6 +620,17 @@ function writeExpr(expr: SmtExpr, out: string[]): void {
       writeExpr(expr.body, out);
       out.push(")");
       return;
+    case "Forall":
+      out.push("(forall (");
+      for (let i = 0; i < expr.vars.length; i++) {
+        if (i > 0) out.push(" ");
+        const v = expr.vars[i]!;
+        out.push("(", v.name, " ", serializeSort(v.sort), ")");
+      }
+      out.push(") ");
+      writeExpr(expr.body, out);
+      out.push(")");
+      return;
   }
 }
 
@@ -611,6 +643,10 @@ export function serializeDecl(decl: SmtDecl): string {
     case "DeclareFun": {
       const params = decl.paramSorts.map(serializeSort).join(" ");
       return `(declare-fun ${decl.name} (${params}) ${serializeSort(decl.returnSort)})`;
+    }
+    case "DefineFun": {
+      const params = decl.params.map((p) => `(${p.name} ${serializeSort(p.sort)})`).join(" ");
+      return `(define-fun ${decl.name} (${params}) ${serializeSort(decl.returnSort)} ${serializeExpr(decl.body)})`;
     }
     case "Datatype": {
       const ctorsStr = decl.ctors
