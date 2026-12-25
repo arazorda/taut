@@ -1587,7 +1587,14 @@ export class ModuleTypechecker implements PatternTypeLookup {
     }
 
     let res: Ty = expected;
-    if (expected.kind === "Fn" && actual.kind === "Fn") {
+    if (isArrayBuilderTy(expected) && isArrayBuilderTy(actual)) {
+      const rid = this.builderRegionIds.get(actual);
+      if (rid !== undefined && this.builderRegionIds.get(expected) !== rid) {
+        const cloned = { ...expected };
+        this.builderRegionIds.set(cloned, rid);
+        res = cloned;
+      }
+    } else if (expected.kind === "Fn" && actual.kind === "Fn") {
       const merged = new Set<number>(expected.capturedRegions);
       if (actual.capturedRegions !== undefined) {
         for (const r of actual.capturedRegions) merged.add(r);
@@ -7155,20 +7162,27 @@ export class ModuleTypechecker implements PatternTypeLookup {
     }
   }
 
-  private errorCanCarryRegionPayload(errTy: ErrorTy, visited = new Set<string>()): boolean {
+  private errorCanCarryRegionPayload(
+    errTy: ErrorTy,
+    visited = new Set<string>(),
+    cycle = { hit: false },
+  ): boolean {
     const key = errorKey(errTy);
-    if (visited.has(key)) return false;
+    if (visited.has(key)) {
+      cycle.hit = true;
+      return false;
+    }
     visited.add(key);
     const variants = this.getVariants(errTy);
     if (variants === null) return false;
     for (const v of variants) {
       if (v.shape.kind === "Tuple") {
         for (const t of v.shape.types) {
-          if (this.tyCanCarryRegionPayload(t, visited)) return true;
+          if (this.tyCanCarryRegionPayload(t, visited, cycle)) return true;
         }
       } else if (v.shape.kind === "Record") {
         for (const t of v.shape.fields.values()) {
-          if (this.tyCanCarryRegionPayload(t, visited)) return true;
+          if (this.tyCanCarryRegionPayload(t, visited, cycle)) return true;
         }
       }
     }
@@ -7194,7 +7208,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
           res = true;
           break;
         case "Error":
-          res = this.errorCanCarryRegionPayload(ty, visited);
+          res = this.errorCanCarryRegionPayload(ty, visited, cycle);
           break;
         case "Array":
           res = this.tyCanCarryRegionPayload(ty.element, visited, cycle);

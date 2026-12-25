@@ -3830,4 +3830,87 @@ ${dag26}
     );
     expect(performance.now() - t26).toBeLessThan(20);
   });
+
+  test("#191: mergeRegionsIntoExpected preserves ArrayBuilder region IDs (3 same-region accepts + 2 inner-builder escape rejects) & Error cycle nit", () => {
+    // 1–3. Same-region `ArrayBuilder` passed alongside a closure reading `o.len` MUST be accepted
+    checkSrc(
+      wrapModule(`
+import Core.Array
+pub fn lt(p: (ArrayBuilder(Int), fn() -> Int)) -> Int = { p.1() }
+pub fn lr(r: { b: ArrayBuilder(Int), n: fn() -> Int }) -> Int = { r.n() }
+pub fn lk(n: fn() -> Int, u: fn() -> ArrayBuilder(Int)) -> Int = { n() }
+pub fn ok_same_region() -> Array(Int) = {
+  Array.build(fn(o) => {
+    o.push(lt(p: (o, fn() => o.len)))
+    o.push(lr(r: { b: o, n: fn() => o.len }))
+    o.push(lk(n: fn() => o.len, u: fn() => o))
+  })
+}
+`),
+    );
+
+    // 4. Annotated `let b2: ArrayBuilder(Int) = b` MUST preserve inner region ID and reject outer escape
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn feed(x: fn() -> (), u: fn(fn() -> ()) -> ()) -> () = { u(x) }
+pub fn bad_alias() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      let b2: ArrayBuilder(Int) = b
+      feed(x: fn() => b2.push(9), u: fn(g: fn() -> ()) => o.push(g))
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // 5. Tuple carrying inner builder `w1(q: (b, 1), u: fn(g) => o.push(g))` MUST preserve inner region ID and reject
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn w1(q: (ArrayBuilder(Int), Int), u: fn(fn() -> ()) -> ()) -> () = { u(fn() => q.0.push(q.1)) }
+pub fn bad_tuple_builder() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      w1(q: (b, 1), u: fn(g: fn() -> ()) => o.push(g))
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // Non-blocking nit: mutual Error/Adt cycle never caches a premature `false`
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub error E = | Wrap(Box) | Leaf(fn() -> ())
+pub struct Box { e: E }
+pub fn boom(g: fn() -> ()) -> Int fails E = { fail Leaf(g) }
+pub fn bad() -> Array(Int) = {
+  Array.build(fn(b) => {
+    let _ = try {
+      boom(g: fn() => b.push(9))
+    } catch {
+      Wrap(_) => 0,
+      Leaf(_) => 0,
+    }
+    ()
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+  });
 });
