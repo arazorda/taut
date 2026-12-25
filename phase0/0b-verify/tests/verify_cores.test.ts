@@ -3,7 +3,13 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseModule } from "../../0a-kernel/src/parser.ts";
 import { typecheckModule, typecheckProgram } from "../../0a-kernel/src/typecheck.ts";
-import { checkSpecMirrorsBody, verifyFunction, verifyModule, verifyProgram } from "../src/vcgen.ts";
+import {
+  checkSpecMirrorsBody,
+  computeFnSourceHashes,
+  verifyFunction,
+  verifyModule,
+  verifyProgram,
+} from "../src/vcgen.ts";
 import { Z3Session, getZ3Version } from "../src/z3_runner.ts";
 import { serializeExpr, smtDivRoundConst, smtInt, smtSym, smtTruncRem } from "../src/smt.ts";
 
@@ -1619,5 +1625,124 @@ pub fn use_bad(x: Int) -> Int ensures outcome == Ok(0) = Lib.bad(x: x)
     const useBad = appRep.functions.find((f) => f.fnName === "use_bad")!;
     expect(useBad.status).toBe("Unknown");
     expect(useBad.unverifiedDeps).toContain("Demo.Lib.bad");
+  });
+
+  test("#146 V1–V5 + A5: freeVar wdKey, guarded prefixUses, unbounded spec fn, missing owner module, numeric UF interning, source hashes", async () => {
+    // V1: sum_by wdKey must distinguish captured free variables (d = 1 vs d = 0)
+    const v1Mod = checkSrc(`module Demo.V1
+level L3
+realm shared
+import Core.Array
+@complete
+pub fn f(xs: Array(Int)) -> Int
+  ensures { let d = 1
+    let _ = Array.sum_by(xs, fn(x) => x / d)
+    outcome == Ok(0) }
+  ensures { let d = 0
+    let _ = Array.sum_by(xs, fn(x) => x / d)
+    outcome == Ok(0) }
+= 0
+`);
+    const v1Rep = (await verifyModule(v1Mod)).functions.find((f) => f.fnName === "f")!;
+    expect(v1Rep.status).toBe("Refuted");
+    expect(v1Rep.vcs.some((v) => !v.passed && v.kind === "ContractWD")).toBe(true);
+
+    // V2: Array.fold prefixUses must guard step recurrence by i < countExpr
+    const v2Mod = checkSrc(`module Demo.V2
+level L3
+realm shared
+import Core.Array
+fn h(x: Int) -> Int requires x > 0 ensures x > 0 && outcome == Ok(x) = x
+@complete
+pub fn f(xs: Array(Int)) -> Int ensures outcome == Ok(0) =
+  Array.fold(xs, init: 0, invariant (i, a) => a == 0 && Array.prefix_sum_by(xs, 0, fn(x) => h(x: 0)) == 0, step: fn(a, n) => 1)
+`);
+    const v2Rep = (await verifyModule(v2Mod)).functions.find((f) => f.fnName === "f")!;
+    expect(v2Rep.status).toBe("Refuted");
+    expect(v2Rep.vcs.some((v) => !v.passed && v.kind === "LoopInvariant")).toBe(true);
+
+    // V3: spec fn verified under unbounded mathematical input semantics
+    const v3Mod = checkSrc(`module Demo.V3
+level L3
+realm shared
+spec fn h(x: Int) -> Int ensures outcome == Ok(0) = if x > Int.MAX { 1 } else { 0 }
+@complete
+pub fn f(x: Int) -> Int ensures outcome == Ok(h(x: x + 1)) = 0
+`);
+    const v3Rep = await verifyModule(v3Mod);
+    expect(v3Rep.functions.find((f) => f.fnName === "h")!.status).toBe("Refuted");
+    expect(v3Rep.functions.find((f) => f.fnName === "f")!.status).toBe("Unknown");
+
+    // V4: standalone verifyFunction / verifyModule downgrade when nominal owner module is missing
+    const v4Prog = typecheckProgram([
+      parseModule(`module Demo.V4Lib
+level L3
+realm shared
+pub domain D = Int in 0..=1 invariant self == 1
+`),
+      parseModule(`module Demo.V4App
+level L3
+realm shared
+import Demo.V4Lib
+@complete
+pub fn f(x: Int) -> V4Lib.D ensures outcome == Ok(0) = 0
+`),
+    ]);
+    const v4App = v4Prog.modules.get("Demo.V4App")!;
+    const v4FnRep = await verifyFunction(v4App, "f");
+    expect(v4FnRep.status).toBe("Unknown");
+    expect(v4FnRep.unverifiedDeps).toContain("Demo.V4Lib");
+    const v4ModRep = (await verifyModule(v4App)).functions.find((f) => f.fnName === "f")!;
+    expect(v4ModRep.status).toBe("Unknown");
+    expect(v4ModRep.unverifiedDeps).toContain("Demo.V4Lib");
+    const v4ProgRep = (await verifyProgram(v4Prog)).get("Demo.V4App")!.functions.find((f) => f.fnName === "f")!;
+    expect(v4ProgRep.status).toBe("Refuted");
+
+    // V5: A.B.h and A_B.h must NOT collide in pure contract UF naming
+    const v5Prog = typecheckProgram([
+      parseModule(`module A.B
+level L3
+realm shared
+pub fn h(x: Int) -> Int = 0
+`),
+      parseModule(`module A_B
+level L3
+realm shared
+pub fn h(x: Int) -> Int = 1
+`),
+      parseModule(`module Demo.V5
+level L3
+realm shared
+import A.B
+import A_B
+@complete
+pub fn f(x: Int) -> Int ensures outcome == Ok(x) && A.B.h(x: x) == A_B.h(x: x) = x
+`),
+    ]);
+    const v5Rep = (await verifyProgram(v5Prog)).get("Demo.V5")!.functions.find((f) => f.fnName === "f")!;
+    expect(v5Rep.status).toBe("Refuted");
+
+    // A5 support: sourceBodyHash & sourceContractsHash bind report to exact source AST
+    const a5Base = checkSrc(`module Demo.A5
+level L3
+realm shared
+@complete
+pub fn f(x: Int) -> Int ensures outcome == Ok(x) = x
+`);
+    const a5MutBody = checkSrc(`module Demo.A5
+level L3
+realm shared
+@complete
+pub fn f(x: Int) -> Int ensures outcome == Ok(x) = 0
+`);
+    const a5Rep = (await verifyModule(a5Base)).functions.find((f) => f.fnName === "f")!;
+    const a5BaseDecl = a5Base.module.decls.find((d) => d.kind === "FnDecl" && d.name.name === "f")!;
+    const a5MutDecl = a5MutBody.module.decls.find((d) => d.kind === "FnDecl" && d.name.name === "f")!;
+    const hBase = computeFnSourceHashes(a5BaseDecl as Extract<typeof a5BaseDecl, { kind: "FnDecl" }>);
+    const hMut = computeFnSourceHashes(a5MutDecl as Extract<typeof a5MutDecl, { kind: "FnDecl" }>);
+    expect(a5Rep.sourceBodyHash).toBe(hBase.sourceBodyHash);
+    expect(a5Rep.sourceContractsHash).toBe(hBase.sourceContractsHash);
+    expect(hBase.sourceBodyHash).not.toBe(hMut.sourceBodyHash);
+    expect(hBase.sourceContractsHash).toBe(hMut.sourceContractsHash);
   });
 });

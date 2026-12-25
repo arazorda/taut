@@ -212,6 +212,9 @@ export interface FnVerificationReport {
   readonly specMirrorsBody: SpecMirrorsBodyReport;
   /** Qualified names of unverified/non-Proved callees this function transitively depends on (B10). */
   readonly unverifiedDeps?: readonly string[] | undefined;
+  /** A5: Span-free canonical SHA-256 hashes binding this report to the exact verified source. */
+  readonly sourceBodyHash?: string | undefined;
+  readonly sourceContractsHash?: string | undefined;
 }
 
 export interface ModuleVerificationReport {
@@ -455,10 +458,11 @@ class SmtContext {
     paramSorts: readonly SmtSort[],
     returnSort: SmtSort,
   ): string {
-    const key = `${moduleName}.${fnName}`;
+    // V5: Intern qualified module::fn identity to collision-free numeric symbol (A.B.h !== A_B.h).
+    const key = `${moduleName}::${fnName}`;
     let smtName = this.pureFnDecls.get(key);
     if (smtName === undefined) {
-      smtName = `uf_${smtSafeId(moduleName)}_${smtSafeId(fnName)}`;
+      smtName = `uf_fn_${this.pureFnDecls.size}`;
       this.pureFnDecls.set(key, smtName);
       this.addDecl({
         kind: "DeclareFun",
@@ -1091,6 +1095,8 @@ class FnVcGenerator {
         readonly ufName: string;
         readonly arrExpr: SmtExpr;
         readonly arrTy: Extract<Ty, { kind: "Array" }>;
+        readonly countExpr: SmtExpr;
+        readonly usePathCond: readonly SmtExpr[];
         readonly lambda: LambdaExpr;
         readonly activeMod: CheckedModule;
         readonly freeVarNames: readonly string[];
@@ -1310,6 +1316,8 @@ class FnVcGenerator {
     const outcomeSort = this.smt.ensureSort(this.outcomeTy);
     const outcomeDt = this.smt.getDatatypeInfo(this.outcomeTy);
 
+    // V3: Verify `spec fn` (`isContractOnly`) under unbounded mathematical input semantics!
+    const isSpecFn = this.fnSig.isContractOnly;
     for (let i = 0; i < this.fnSig.params.length; i++) {
       const p = this.fnSig.params[i]!;
       const pSym = `p_${smtSafeId(p.name)}`;
@@ -1320,7 +1328,7 @@ class FnVcGenerator {
       this.knownWfSymTys.set(pSym, p.type);
       paramEnv.set(p.name, pExpr);
       paramSmtNames.push(pSym);
-      this.collectValueAssumptions(pExpr, p.type, inputAssumptions);
+      this.collectValueAssumptions(pExpr, p.type, inputAssumptions, new Set(), isSpecFn);
     }
 
     // P1a: Check that every Domain/Struct/Opaque invariant reachable from input parameters is well-defined!
@@ -1349,8 +1357,15 @@ class FnVcGenerator {
     if (this.fnDecl.body === null) {
       throw new Error(`Function '${this.fnDecl.name.name}' has no body to verify`);
     }
-    const step = this.lowerExecExpr(this.fnDecl.body, paramEnv, []);
-    const bodyOutcomeExpr = this.assembleOutcome(step, this.fnSig.returnType);
+    let bodyOutcomeExpr: SmtExpr;
+    if (isSpecFn && this.fnSig.fails.length === 0) {
+      const specVal = this.lowerContractExpr(this.fnDecl.body, paramEnv, []);
+      const okCtor = outcomeDt.ctors.get("Ok")!.smtCtor;
+      bodyOutcomeExpr = smtApp(okCtor, specVal);
+    } else {
+      const step = this.lowerExecExpr(this.fnDecl.body, paramEnv, []);
+      bodyOutcomeExpr = this.assembleOutcome(step, this.fnSig.returnType);
+    }
 
     // Bind `__outcome` ONCE via DeclareConst + equality so `ensures` & `okReachable` share it in O(1)!
     this.smt.addDecl({ kind: "DeclareConst", name: "__outcome", sort: outcomeSort });
@@ -1384,8 +1399,8 @@ class FnVcGenerator {
       ];
       detExtraAssertions = [];
 
-      this.collectOutcomeAssumptionsFor(o1, this.outcomeTy, this.fnSig, detExtraAssertions);
-      this.collectOutcomeAssumptionsFor(o2, this.outcomeTy, this.fnSig, detExtraAssertions);
+      this.collectOutcomeAssumptionsFor(o1, this.outcomeTy, this.fnSig, detExtraAssertions, isSpecFn);
+      this.collectOutcomeAssumptionsFor(o2, this.outcomeTy, this.fnSig, detExtraAssertions, isSpecFn);
 
       const env1 = new Map(paramEnv);
       env1.set("outcome", o1);
@@ -2290,6 +2305,7 @@ class FnVcGenerator {
     outcomeTy: Ty,
     sig: FnSig,
     out: SmtExpr[],
+    skipBaseRepBounds = false,
   ): void {
     const dt = this.smt.getDatatypeInfo(outcomeTy);
     const okInfo = dt.ctors.get("Ok")!;
@@ -2304,6 +2320,8 @@ class FnVcGenerator {
       smtApp(okInfo.fieldNames[0]!, outcomeVal),
       sig.returnType,
       okPayloadAssumptions,
+      new Set(),
+      skipBaseRepBounds,
     );
     if (okPayloadAssumptions.length > 0) {
       out.push(smtImplies(smtIsCtor(okInfo.smtCtor, outcomeVal), smtAnd(okPayloadAssumptions)));
@@ -2313,7 +2331,7 @@ class FnVcGenerator {
       const failVal = smtApp(failInfo.fieldNames[0]!, outcomeVal);
       const errTy = (outcomeTy as Extract<Ty, { kind: "Adt" }>).args[1]!;
       const failAssumptions: SmtExpr[] = [];
-      this.collectValueAssumptions(failVal, errTy, failAssumptions);
+      this.collectValueAssumptions(failVal, errTy, failAssumptions, new Set(), skipBaseRepBounds);
       if (failAssumptions.length > 0) {
         out.push(smtImplies(smtIsCtor(failInfo.smtCtor, outcomeVal), smtAnd(failAssumptions)));
       }
@@ -5787,7 +5805,8 @@ class FnVcGenerator {
           expr.span,
         );
       }
-      const wdKey = `${lamKey}::${serializeExpr(arrExpr)}::${serializeExpr(countExpr)}::${pathCond.map(serializeExpr).join("&")}`;
+      // V1: Include serialized captured freeVarExprs so `d = 1` never caches/discharges `d = 0`!
+      const wdKey = `${lamKey}::${serializeExpr(arrExpr)}::${serializeExpr(countExpr)}::${freeVarExprs.map(serializeExpr).join(",")}::${pathCond.map(serializeExpr).join("&")}`;
       if (!this.checkedPrefixSumWds.has(wdKey)) {
         this.checkedPrefixSumWds.add(wdKey);
         const kName = this.smt.freshName("psum_k");
@@ -5813,6 +5832,8 @@ class FnVcGenerator {
         ufName,
         arrExpr,
         arrTy,
+        countExpr,
+        usePathCond: [...pathCond],
         lambda: fnExpr,
         activeMod,
         freeVarNames,
@@ -5993,10 +6014,11 @@ class FnVcGenerator {
           const invNext = this.lowerContractExpr(invArg.body, nextInvEnv, stepOut.normalGuard);
 
           // Ground one-step prefix_sum_by axioms for every UF referenced in inv(i) / inv(i + 1)!
+          // V2: Guard step recurrence AND callback axioms by `i < countExpr` (and active path + array bounds)!
           const emittedStepKeys = new Set<string>();
           const indGuardWithAxioms: SmtExpr[] = [...stepOut.normalGuard];
           for (const use of prefixUses) {
-            const key = `${use.ufName}::${serializeExpr(use.arrExpr)}::${use.freeVarExprs.map(serializeExpr).join(",")}`;
+            const key = `${use.ufName}::${serializeExpr(use.arrExpr)}::${serializeExpr(use.countExpr)}::${use.freeVarExprs.map(serializeExpr).join(",")}`;
             if (emittedStepKeys.has(key)) continue;
             emittedStepKeys.add(key);
 
@@ -6007,6 +6029,11 @@ class FnVcGenerator {
               smtGe(iExpr, smtInt(0n)),
               smtLt(iExpr, smtApp(useArrInfo.lenField, use.arrExpr)),
             ]);
+            const stepGuardConds: SmtExpr[] = [smtLt(iExpr, use.countExpr)];
+            if (!sameArr) stepGuardConds.push(inUseBounds);
+            for (const pg of use.usePathCond) {
+              stepGuardConds.push(pg);
+            }
             const termAssumptions: SmtExpr[] = [];
             const useArrData =
               use.arrExpr.kind === "App" &&
@@ -6022,22 +6049,19 @@ class FnVcGenerator {
             const pName = use.lambda.params[0]!.name.name;
             if (pName !== "_") lamEnv.set(pName, useElem);
             const termAxioms: SmtExpr[] = [];
-            const termExpr = this.lowerContractExprPure(
+            const termExpr = this.lowerContractExprPureWithGuard(
               use.lambda.body,
               lamEnv,
+              stepGuardConds,
               use.activeMod.iface.moduleName,
               termAxioms,
             );
             const sumI = smtApp(use.ufName, use.arrExpr, iExpr, ...use.freeVarExprs);
             const sumNext = smtApp(use.ufName, use.arrExpr, smtAdd(iExpr, smtInt(1n)), ...use.freeVarExprs);
             const stepEq = smtEq(sumNext, smtAdd(sumI, termExpr));
-            if (sameArr) {
-              indGuardWithAxioms.push(...termAssumptions, ...termAxioms, stepEq);
-            } else {
-              indGuardWithAxioms.push(
-                smtImplies(inUseBounds, smtAnd([...termAssumptions, ...termAxioms, stepEq])),
-              );
-            }
+            indGuardWithAxioms.push(
+              smtImplies(smtAnd(stepGuardConds), smtAnd([...termAssumptions, ...termAxioms, stepEq])),
+            );
           }
 
           this.emitVc(
@@ -7211,6 +7235,289 @@ function toVcCheckResult(vc: GeneratedVc, res: Z3QueryResult): VcCheckResult {
   };
 }
 
+// ============================================================================
+// A5 Support: Pure-TS Span-Free Canonical Source Hashes (Zero Node Deps)
+// ============================================================================
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function pureSha256Hex(input: string): string {
+  const utf8 = new TextEncoder().encode(input);
+  const bitLen = utf8.length * 8;
+  const paddedLen = Math.ceil((utf8.length + 9) / 64) * 64;
+  const buf = new Uint8Array(paddedLen);
+  buf.set(utf8);
+  buf[utf8.length] = 0x80;
+  const view = new DataView(buf.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+  const rotr = (x: number, n: number): number => (x >>> n) | (x << (32 - n));
+
+  for (let off = 0; off < paddedLen; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = view.getUint32(off + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i - 15]!, 7) ^ rotr(w[i - 15]!, 18) ^ (w[i - 15]! >>> 3);
+      const s1 = rotr(w[i - 2]!, 17) ^ rotr(w[i - 2]!, 19) ^ (w[i - 2]! >>> 10);
+      w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i]! + w[i]!) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + temp1) >>> 0; d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map((v) => v.toString(16).padStart(8, "0")).join("");
+}
+
+function canonicalSpanFreeJson(value: unknown): string {
+  return JSON.stringify(value, (k, v) => {
+    if (k === "span") return undefined;
+    if (typeof v === "bigint") return { $bigint: v.toString() };
+    if (v !== null && typeof v === "object" && !Array.isArray(v)) {
+      const sorted: Record<string, unknown> = {};
+      for (const key of Object.keys(v as Record<string, unknown>).sort()) {
+        sorted[key] = (v as Record<string, unknown>)[key];
+      }
+      return sorted;
+    }
+    return v;
+  });
+}
+
+/** A5: Computes span-free canonical SHA-256 hashes of `fnDecl.body` and contract clauses/signature. */
+export function computeFnSourceHashes(fnDecl: FnDecl): {
+  readonly sourceBodyHash: string;
+  readonly sourceContractsHash: string;
+} {
+  const sourceBodyHash = pureSha256Hex(canonicalSpanFreeJson(fnDecl.body));
+  const sourceContractsHash = pureSha256Hex(
+    canonicalSpanFreeJson({
+      modifier: fnDecl.modifier,
+      isExport: fnDecl.isExport,
+      isPub: fnDecl.isPub,
+      attrs: fnDecl.attrs,
+      params: fnDecl.params,
+      returnType: fnDecl.returnType,
+      whereBounds: fnDecl.whereBounds,
+      fails: fnDecl.fails,
+      uses: fnDecl.uses,
+      requires: fnDecl.requires,
+      ensures: fnDecl.ensures,
+      decreases: fnDecl.decreases,
+      unspecified: fnDecl.unspecified,
+    }),
+  );
+  return { sourceBodyHash, sourceContractsHash };
+}
+
+/** V4: Collects any referenced nominal owner modules missing from `programModules`. */
+function collectMissingNominalOwnerModules(
+  mod: CheckedModule,
+  fnDecl: FnDecl,
+  programModules: ReadonlyMap<string, CheckedModule>,
+): string[] {
+  const missing = new Set<string>();
+  const visitedTypes = new Set<string>();
+
+  const visitTy = (ty: Ty | undefined): void => {
+    if (ty === undefined) return;
+    switch (ty.kind) {
+      case "Tuple":
+        for (const e of ty.elements) visitTy(e);
+        return;
+      case "Record":
+        for (const ft of ty.fields.values()) visitTy(ft);
+        return;
+      case "Array":
+        visitTy(ty.element);
+        return;
+      case "ErrorSet":
+        for (const err of ty.errors) visitTy(err);
+        return;
+      case "Domain":
+      case "Opaque":
+      case "Struct":
+      case "Adt":
+      case "Error":
+        break;
+      default:
+        return;
+    }
+    const key = computeSemanticTyKey(ty);
+    if (visitedTypes.has(key)) return;
+    visitedTypes.add(key);
+
+    if (ty.moduleName === "Core" || ty.moduleName.startsWith("Core.")) return;
+    const ownerMod = programModules.get(ty.moduleName);
+    if (ownerMod === undefined) {
+      missing.add(ty.moduleName);
+      return;
+    }
+    if (ty.kind === "Domain") {
+      const def = ownerMod.iface.domains.get(ty.name);
+      if (def !== undefined) {
+        for (const inv of def.decl.invariants) visitExpr(inv, ownerMod);
+      }
+      return;
+    }
+    if (ty.kind === "Opaque") {
+      const def = ownerMod.iface.opaques.get(ty.name);
+      if (def !== undefined) {
+        if (def.baseType !== null) {
+          visitTy(substituteTy(def.baseType, makeTypeSubst(def.typeParams, ty.args)));
+        }
+        for (const inv of def.decl.invariants) visitExpr(inv, ownerMod);
+      }
+      return;
+    }
+    if (ty.kind === "Struct") {
+      const def = ownerMod.iface.structs.get(ty.name);
+      if (def !== undefined) {
+        const subst = makeTypeSubst(def.typeParams, ty.args);
+        for (const fName of def.fieldOrder) visitTy(substituteTy(def.fields.get(fName)!, subst));
+        for (const inv of def.decl.invariants) visitExpr(inv, ownerMod);
+      }
+      return;
+    }
+    if (ty.kind === "Adt") {
+      const def = ownerMod.iface.adts.get(ty.name);
+      if (def !== undefined) {
+        const subst = makeTypeSubst(def.typeParams, ty.args);
+        for (const v of def.variants.values()) {
+          if (v.kind === "Tuple") {
+            for (const t of v.types) visitTy(substituteTy(t, subst));
+          } else if (v.kind === "Record") {
+            for (const t of v.fields.values()) visitTy(substituteTy(t, subst));
+          }
+        }
+      }
+      return;
+    }
+    if (ty.kind === "Error") {
+      const def = ownerMod.iface.errors.get(ty.name);
+      if (def !== undefined) {
+        for (const v of def.variants.values()) {
+          if (v.kind === "Tuple") {
+            for (const t of v.types) visitTy(t);
+          } else if (v.kind === "Record") {
+            for (const t of v.fields.values()) visitTy(t);
+          }
+        }
+      }
+    }
+  };
+
+  const visitExpr = (node: Expr, activeMod: CheckedModule): void => {
+    visitTy(activeMod.exprTypes.get(node));
+    switch (node.kind) {
+      case "CallExpr":
+        visitExpr(node.callee, activeMod);
+        for (const a of node.args) {
+          if (a.kind === "FoldInvariantArg") visitExpr(a.body, activeMod);
+          else visitExpr(a.value, activeMod);
+        }
+        return;
+      case "ParenExpr":
+        visitExpr(node.inner, activeMod);
+        return;
+      case "BlockExpr":
+        for (const s of node.stmts) {
+          if (s.kind === "LetStmt") {
+            visitTy(activeMod.letTypes?.get(s));
+            visitExpr(s.value, activeMod);
+          } else {
+            visitExpr(s.expr, activeMod);
+          }
+        }
+        if (node.tail !== null) visitExpr(node.tail, activeMod);
+        return;
+      case "IfExpr":
+        visitExpr(node.condition, activeMod);
+        visitExpr(node.thenBranch, activeMod);
+        if (node.elseBranch !== null) visitExpr(node.elseBranch, activeMod);
+        return;
+      case "MatchExpr":
+        visitExpr(node.scrutinee, activeMod);
+        for (const arm of node.arms) visitExpr(arm.body, activeMod);
+        return;
+      case "TryExpr":
+        visitExpr(node.body, activeMod);
+        for (const arm of node.arms) visitExpr(arm.body, activeMod);
+        return;
+      case "TryPropagateExpr":
+        visitExpr(node.target, activeMod);
+        return;
+      case "FailExpr":
+        visitExpr(node.error, activeMod);
+        return;
+      case "UnaryExpr":
+        visitExpr(node.operand, activeMod);
+        return;
+      case "BinaryExpr":
+        visitExpr(node.left, activeMod);
+        visitExpr(node.right, activeMod);
+        return;
+      case "PipeExpr":
+        visitExpr(node.left, activeMod);
+        visitExpr(node.right, activeMod);
+        return;
+      case "FieldExpr":
+      case "TupleIndexExpr":
+        visitExpr(node.target, activeMod);
+        return;
+      case "IndexExpr":
+        visitExpr(node.target, activeMod);
+        visitExpr(node.index, activeMod);
+        return;
+      case "TupleExpr":
+      case "ArrayExpr":
+        for (const e of node.elements) visitExpr(e, activeMod);
+        return;
+      case "RecordLitExpr":
+      case "StructLitExpr":
+        if (node.spread !== null) visitExpr(node.spread, activeMod);
+        for (const f of node.fields) visitExpr(f.value, activeMod);
+        return;
+      case "LambdaExpr":
+        visitExpr(node.body, activeMod);
+        return;
+      default:
+        return;
+    }
+  };
+
+  const fnSig = mod.fnSigs.get(fnDecl);
+  if (fnSig !== undefined) {
+    for (const p of fnSig.params) visitTy(p.type);
+    visitTy(fnSig.returnType);
+    for (const f of fnSig.fails) visitTy(f);
+  }
+  for (const r of fnDecl.requires) visitExpr(r, mod);
+  for (const e of fnDecl.ensures) visitExpr(e, mod);
+  if (fnDecl.body !== null) visitExpr(fnDecl.body, mod);
+  return [...missing].sort();
+}
+
 /** Verifies a single function in a `CheckedModule` using Z3 (fresh `(reset)` per VC). */
 export async function verifyFunction(
   checkedMod: CheckedModule,
@@ -7417,9 +7724,18 @@ export async function verifyFunction(
       status = "Underdetermined";
     }
 
+    // V4: Never grant bare `Proved` if any referenced nominal owner module is missing from `programModules`!
+    let unverifiedDeps: string[] | undefined;
+    if (status === "Proved") {
+      const missingOwners = collectMissingNominalOwnerModules(checkedMod, fnDecl, programModules);
+      if (missingOwners.length > 0) {
+        status = "Unknown";
+        unverifiedDeps = missingOwners;
+      }
+    }
+
     // R9: Standalone `verifyFunction` must NEVER grant bare `Proved` if any transitive executable
     // callee or invariant helper is unverified, external (no supplied status), or refuted!
-    let unverifiedDeps: string[] | undefined;
     if (!internalOpts?.skipStandaloneDepCheck && status === "Proved") {
       const deps = collectTransitiveCallees(qualifiedName, callGraph);
       const localMemo = internalOpts?.localStatusMemo ?? new Map<string, FnVerificationStatus>();
@@ -7463,6 +7779,7 @@ export async function verifyFunction(
       }
     }
 
+    const { sourceBodyHash, sourceContractsHash } = computeFnSourceHashes(fnDecl);
     return {
       moduleName: checkedMod.iface.moduleName,
       fnName,
@@ -7474,6 +7791,8 @@ export async function verifyFunction(
       okReachable,
       determinacy,
       specMirrorsBody,
+      sourceBodyHash,
+      sourceContractsHash,
       ...(unverifiedDeps !== undefined ? { unverifiedDeps } : {}),
     };
   } finally {
