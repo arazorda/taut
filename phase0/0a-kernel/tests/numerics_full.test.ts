@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  DECIMAL_BIG_MAX_DIGITS,
   Decimal53,
   DecimalBig,
   FiniteFloat,
@@ -8,8 +9,10 @@ import {
   Int32,
   MAX_INT32,
   MAX_SAFE_INT,
+  MAX_SAFE_INT_BIG,
   MIN_INT32,
   MIN_SAFE_INT,
+  MIN_SAFE_INT_BIG,
   MathDecimal,
   MathInt,
   TautBigInt,
@@ -24,11 +27,10 @@ import {
   checkInt32,
   checkInt53,
   checkNominalBounds,
+  checkNominalBoundsBig,
   decimal53Add,
   decimal53Div,
-  decimal53DivBigRef,
   decimal53Mul,
-  decimal53MulBigRef,
   decimal53MulInt,
   decimal53Rescale,
   decimal53Sub,
@@ -112,8 +114,14 @@ import {
   textUtf16Len,
   textUtf8ByteLen,
 } from "../src/primitives.ts";
+import {
+  TautTrap as IndexTautTrap,
+  checkedInt32,
+  checkedInt53,
+  decimal53Div as indexDecimal53Div,
+} from "../src/index.ts";
 
-function expectTrap(fn: () => unknown, expectedKind: string): void {
+function expectTrap(fn: () => unknown, expectedKind: string): TautTrap {
   let caught: unknown = null;
   try {
     fn();
@@ -121,8 +129,116 @@ function expectTrap(fn: () => unknown, expectedKind: string): void {
     caught = err;
   }
   expect(caught).toBeInstanceOf(TautTrap);
-  expect((caught as TautTrap).kind).toBe(expectedKind);
+  const trap = caught as TautTrap;
+  expect(trap.kind).toBe(expectedKind);
+  return trap;
 }
+
+/**
+ * Completely independent exact rational rounding oracle for differential testing.
+ * Uses sign-separated unsigned floor division + explicit `2n * rem` vs `den` comparison
+ * (shares ZERO code with `roundBigDiv`, `roundSafeIntDiv`, or `DecimalBig`).
+ */
+function independentRoundRational(num: bigint, den: bigint, mode: RoundingMode): bigint {
+  if (den === 0n) throw new Error("DivByZero");
+  const neg = (num < 0n) !== (den < 0n);
+  const absN = num < 0n ? -num : num;
+  const absD = den < 0n ? -den : den;
+  const absQ = absN / absD;
+  const absR = absN - absQ * absD;
+  if (absR === 0n) return neg ? -absQ : absQ;
+
+  switch (mode) {
+    case "Trunc":
+      return neg ? -absQ : absQ;
+    case "Floor":
+      return neg ? -(absQ + 1n) : absQ;
+    case "Ceil":
+      return neg ? -absQ : absQ + 1n;
+    case "HalfEven": {
+      const twiceR = absR * 2n;
+      let roundedAbs: bigint;
+      if (twiceR < absD) {
+        roundedAbs = absQ;
+      } else if (twiceR > absD) {
+        roundedAbs = absQ + 1n;
+      } else {
+        roundedAbs = (absQ & 1n) === 0n ? absQ : absQ + 1n;
+      }
+      return neg ? -roundedAbs : roundedAbs;
+    }
+  }
+}
+
+function independentDecimal53Mul(
+  a: number,
+  sA: number,
+  b: number,
+  sB: number,
+  sOut: number,
+  mode: RoundingMode,
+  nominalMin = MIN_SAFE_INT,
+  nominalMax = MAX_SAFE_INT,
+): { value?: number; errKind?: string } {
+  const shift = sA + sB - sOut;
+  let bigRes: bigint;
+  if (shift === 0) {
+    bigRes = BigInt(a) * BigInt(b);
+  } else if (shift > 0) {
+    bigRes = independentRoundRational(BigInt(a) * BigInt(b), 10n ** BigInt(shift), mode);
+  } else {
+    bigRes = BigInt(a) * BigInt(b) * 10n ** BigInt(-shift);
+  }
+  if (bigRes < MIN_SAFE_INT_BIG || bigRes > MAX_SAFE_INT_BIG) {
+    return { errKind: "DecimalOverflow" };
+  }
+  const n = Number(bigRes);
+  const canon = n === 0 ? 0 : n;
+  if (canon < nominalMin || canon > nominalMax) {
+    return { errKind: "DomainBoundViolation" };
+  }
+  return { value: canon };
+}
+
+function independentDecimal53Div(
+  a: number,
+  sA: number,
+  b: number,
+  sB: number,
+  sOut: number,
+  mode: RoundingMode,
+  nominalMin = MIN_SAFE_INT,
+  nominalMax = MAX_SAFE_INT,
+): { value?: number; errKind?: string } {
+  if (b === 0) return { errKind: "DivByZero" };
+  const shift = sOut + sB - sA;
+  const bigRes =
+    shift >= 0
+      ? independentRoundRational(BigInt(a) * 10n ** BigInt(shift), BigInt(b), mode)
+      : independentRoundRational(BigInt(a), BigInt(b) * 10n ** BigInt(-shift), mode);
+  if (bigRes < MIN_SAFE_INT_BIG || bigRes > MAX_SAFE_INT_BIG) {
+    return { errKind: "DecimalOverflow" };
+  }
+  const n = Number(bigRes);
+  const canon = n === 0 ? 0 : n;
+  if (canon < nominalMin || canon > nominalMax) {
+    return { errKind: "DomainBoundViolation" };
+  }
+  return { value: canon };
+}
+
+// =============================================================================
+// 0. Canonical Entrypoint Identity (`index.ts` -> `errors.ts` / `numerics.ts`)
+// =============================================================================
+
+describe("Canonical entrypoint re-exports (no duplicate weaker implementations)", () => {
+  test("index.ts re-exports identical TautTrap class and canonical functions", () => {
+    expect(IndexTautTrap).toBe(TautTrap);
+    expect(checkedInt53).toBe(checkInt53);
+    expect(checkedInt32).toBe(checkInt32);
+    expect(indexDecimal53Div).toBe(decimal53Div);
+  });
+});
 
 // =============================================================================
 // 1. Int (Checked 53-bit safe integer)
@@ -163,7 +279,6 @@ describe("Int (checked 53-bit safe integer, SPEC §3.2)", () => {
   });
 
   test("truncating division & remainder + Euclidean division & remainder", () => {
-    // Truncating / and %
     expect(intDiv(7, 3)).toBe(2);
     expect(intRem(7, 3)).toBe(1);
     expect(intDiv(-7, 3)).toBe(-2);
@@ -173,7 +288,6 @@ describe("Int (checked 53-bit safe integer, SPEC §3.2)", () => {
     expect(intDiv(-7, -3)).toBe(2);
     expect(intRem(-7, -3)).toBe(-1);
 
-    // Exact large safe int division (no float precision drift)
     expect(intDiv(MAX_SAFE_INT, 2)).toBe(4_503_599_627_370_495);
     expect(intRem(MAX_SAFE_INT, 2)).toBe(1);
     expect(intDiv(MIN_SAFE_INT, 2)).toBe(-4_503_599_627_370_495);
@@ -181,7 +295,6 @@ describe("Int (checked 53-bit safe integer, SPEC §3.2)", () => {
     expect(intDiv(MAX_SAFE_INT, 3)).toBe(3_002_399_751_580_330);
     expect(intRem(MAX_SAFE_INT, 3)).toBe(1);
 
-    // Euclidean divEuclid / remEuclid: a = b * q + r and 0 <= r < |b|
     const pairs: readonly [number, number, number, number][] = [
       [7, 3, 2, 1],
       [-7, 3, -3, 2],
@@ -209,7 +322,7 @@ describe("Int (checked 53-bit safe integer, SPEC §3.2)", () => {
     expectTrap(() => intRemEuclid(1, 0), "DivByZero");
   });
 
-  test("domain narrowing via domainFromInt53", () => {
+  test("domain narrowing via domainFromInt53 and fail-closed nominal bounds", () => {
     expect(domainFromInt53(0, 0, 1_000_000_000, "Units")).toBe(0);
     expect(Object.is(domainFromInt53(-0, 0, 10, "Units"), 0)).toBe(true);
     expect(domainFromInt53(1_000_000_000, 0, 1_000_000_000, "Units")).toBe(1_000_000_000);
@@ -220,10 +333,24 @@ describe("Int (checked 53-bit safe integer, SPEC §3.2)", () => {
     );
     expect(Int.fromInt(42, 0, 100, "Qty")).toBe(42);
 
-    // NaN / non-safe-integer bounds or values must NEVER silently pass checkNominalBounds
+    // Fail-closed: NaN / non-safe-int / non-bigint must NEVER silently pass bounds checks
     expectTrap(() => checkNominalBounds(Number.NaN, 0, 100, "NaNVal"), "DomainBoundViolation");
     expectTrap(() => checkNominalBounds(5, Number.NaN, 100, "NaNMin"), "DomainBoundViolation");
     expectTrap(() => checkNominalBounds(5, 0, Number.NaN, "NaNMax"), "DomainBoundViolation");
+    expectTrap(
+      () => checkNominalBoundsBig(Number.NaN as unknown as bigint, 0n, 10n),
+      "DomainBoundViolation",
+    );
+    expectTrap(
+      () => checkNominalBoundsBig(5n, Number.NaN as unknown as bigint, 10n),
+      "DomainBoundViolation",
+    );
+    expectTrap(
+      () => checkNominalBoundsBig(5n, 0n, "10" as unknown as bigint),
+      "DomainBoundViolation",
+    );
+    expect(checkNominalBoundsBig(5n, 0n, 10n)).toBe(5n);
+    expectTrap(() => checkNominalBoundsBig(11n, 0n, 10n), "DomainBoundViolation");
     expectTrap(
       () => decimal53Div(100, 2, 100, 2, 2, "HalfEven", Number.NaN, 1000),
       "DomainBoundViolation",
@@ -258,19 +385,16 @@ describe("Int32 (checked 32-bit signed integer, SPEC §3.2)", () => {
     expectTrap(() => checkInt32(MAX_INT32 + 1), "Int32Overflow");
     expectTrap(() => checkInt32(MIN_INT32 - 1), "Int32Overflow");
 
-    // MIN_INT32 % -1 === 0 (JS & WASM neutral)
     expect(Object.is(int32Rem(MIN_INT32, -1), 0)).toBe(true);
     expect(Object.is(int32RemEuclid(MIN_INT32, -1), 0)).toBe(true);
     expect(int32Div(MIN_INT32, 1)).toBe(MIN_INT32);
     expect(int32Div(MIN_INT32, 2)).toBe(-1_073_741_824);
 
-    // -1 divEuclid MIN_INT32 == 1, rem == MAX_INT32
     expect(int32DivEuclid(-1, MIN_INT32)).toBe(1);
     expect(int32RemEuclid(-1, MIN_INT32)).toBe(MAX_INT32);
     expect(int32DivEuclid(-7, 3)).toBe(-3);
     expect(int32RemEuclid(-7, 3)).toBe(2);
 
-    // -0 canonicalization
     expect(Object.is(int32Div(-1, 2), 0)).toBe(true);
     expect(Object.is(int32Rem(-4, 2), 0)).toBe(true);
     expect(Object.is(int32Mul(-1, 0), 0)).toBe(true);
@@ -304,7 +428,6 @@ describe("WrapInt32 (exact wrapping 32-bit, SPEC §3.2)", () => {
     expectTrap(() => wrapInt32Div(1, 0), "DivByZero");
     expectTrap(() => wrapInt32Rem(1, 0), "DivByZero");
 
-    // Shifts masked & 31
     expect(wrapInt32Shl(1, 31)).toBe(MIN_INT32);
     expect(wrapInt32Shl(1, 32)).toBe(1);
     expect(wrapInt32Shl(1, 33)).toBe(2);
@@ -314,7 +437,6 @@ describe("WrapInt32 (exact wrapping 32-bit, SPEC §3.2)", () => {
     expect(wrapInt32ShrLogic(-1, 1)).toBe(MAX_INT32);
     expect(wrapInt32ShrLogic(-1, 0)).toBe(-1);
 
-    // Bitwise & rotations
     expect(wrapInt32BitAnd(0x0f0f0f0f, 0x00ff00ff)).toBe(0x000f000f);
     expect(wrapInt32BitOr(0x0f00, 0x00f0)).toBe(0x0ff0);
     expect(wrapInt32BitXor(0x5555, 0xffff)).toBe(0xaaaa);
@@ -362,12 +484,11 @@ describe("BigInt (unbounded exact integer, SPEC §3.2)", () => {
 // =============================================================================
 
 describe("Decimal53(s) (SPEC §3.2)", () => {
-  test("exact literal & wire string parsing without float64 precision loss", () => {
+  test("exact literal & canonical wire string parsing without float64 precision loss", () => {
     expect(parseDecimal53Literal("100_000_000_000.00d")).toEqual({
       coeff: 10_000_000_000_000,
       scale: 2,
     });
-    // Exact 2^53 - 1 at scale 2 (float64 Number("90071992547409.91") * 100 loses accuracy!)
     expect(parseDecimal53Literal("90_071_992_547_409.91d", 2)).toEqual({
       coeff: MAX_SAFE_INT,
       scale: 2,
@@ -377,14 +498,16 @@ describe("Decimal53(s) (SPEC §3.2)", () => {
       scale: 2,
     });
     expect(parseDecimal53Literal("0.000_001d", 6)).toEqual({ coeff: 1, scale: 6 });
+    // Source literals strip bounded leading zeros cleanly
+    expect(parseDecimal53Literal("000012.34d", 2)).toEqual({ coeff: 1234, scale: 2 });
 
-    // -0.00d canonicalizes to +0
     const negZero = parseDecimal53Literal("-0.00d", 2);
     expect(Object.is(negZero.coeff, 0)).toBe(true);
 
-    // Overflow above 2^53 - 1 traps DecimalOverflow
+    // Overflow above 2^53 - 1 traps DecimalOverflow (and >16 sig digits traps BEFORE BigInt)
     expectTrap(() => parseDecimal53Literal("90_071_992_547_409.92d", 2), "DecimalOverflow");
     expectTrap(() => parseDecimal53Literal("-90_071_992_547_409.92d", 2), "DecimalOverflow");
+    expectTrap(() => parseDecimal53Literal("100_000_000_000_000.00d", 2), "DecimalOverflow"); // 17 sig digits
 
     // Scale validation & syntax rejections
     expectTrap(() => parseDecimal53Literal("0.0000001d"), "InvalidDecimalScale");
@@ -401,13 +524,44 @@ describe("Decimal53(s) (SPEC §3.2)", () => {
     expectTrap(() => parseDecimal53Literal("+1.00d"), "InvalidDecimalLiteral");
     expectTrap(() => parseDecimal53Literal("1e2d"), "InvalidDecimalLiteral");
 
-    // Wire string parsing (no d suffix, no underscores)
+    // Canonical wire string parsing (no d suffix, no underscores, NO redundant leading zeros)
     expect(parseDecimal53String("19.99", 2)).toBe(1999);
+    expect(parseDecimal53String("0.50", 2)).toBe(50);
     expect(Object.is(parseDecimal53String("-0.00", 2), 0)).toBe(true);
     expect(parseDecimal53String("90071992547409.91", 2)).toBe(MAX_SAFE_INT);
+    expectTrap(() => parseDecimal53String("00.50", 2), "InvalidDecimalLiteral");
+    expectTrap(() => parseDecimal53String("01.00", 2), "InvalidDecimalLiteral");
+    expectTrap(() => parseDecimal53String("-01.00", 2), "InvalidDecimalLiteral");
     expectTrap(() => parseDecimal53String("19.99d", 2), "InvalidDecimalLiteral");
     expectTrap(() => parseDecimal53String("1_000.00", 2), "InvalidDecimalLiteral");
     expectTrap(() => parseDecimal53String("19.9", 2), "ScaleMismatch");
+  });
+
+  test("DoS protection on multi-megabyte decimal strings & truncated error messages", () => {
+    const hugeValidLooking = `1${"0".repeat(16_000_000)}.00d`;
+    const hugeZeroPadded = `${"0".repeat(16_000_000)}1.00d`;
+    const hugeGarbage = "x".repeat(16_000_000);
+
+    const start = performance.now();
+    const trap1 = expectTrap(() => parseDecimal53Literal(hugeValidLooking, 2), "DecimalOverflow");
+    const trap2 = expectTrap(() => parseDecimal53Literal(hugeZeroPadded, 2), "DecimalOverflow");
+    const trap3 = expectTrap(() => parseDecimal53Literal(hugeGarbage, 2), "InvalidDecimalLiteral");
+    const trap4 = expectTrap(
+      () => parseDecimalBigLiteral(hugeValidLooking, 2),
+      "DecimalDigitLimitExceeded",
+    );
+    const trap5 = expectTrap(
+      () => parseDecimalBigString(`1${"0".repeat(DECIMAL_BIG_MAX_DIGITS)}.00`, 2),
+      "DecimalDigitLimitExceeded",
+    );
+    const elapsedMs = performance.now() - start;
+
+    // Must complete in milliseconds (never seconds of BigInt conversion!)
+    expect(elapsedMs).toBeLessThan(200);
+    // Error messages must be truncated (never echoing 16MB back!)
+    for (const trap of [trap1, trap2, trap3, trap4, trap5]) {
+      expect(trap.message.length).toBeLessThan(256);
+    }
   });
 
   test("canonical formatting & round-tripping", () => {
@@ -425,12 +579,14 @@ describe("Decimal53(s) (SPEC §3.2)", () => {
     for (const scale of [1, 2, 3, 4, 5, 6]) {
       for (const coeff of [0, 1, -1, 123456, -123456, MAX_SAFE_INT, MIN_SAFE_INT]) {
         const lit = formatDecimal53(coeff, scale, true);
+        const wire = formatDecimal53(coeff, scale, false);
         expect(parseDecimal53Literal(lit, scale)).toEqual({ coeff, scale });
+        expect(parseDecimal53String(wire, scale)).toBe(coeff);
       }
     }
   });
 
-  test("checked +, -, mulInt, rescale & domain narrowing", () => {
+  test("checked +, -, mulInt, rescale, domain narrowing & invalid rounding mode trap", () => {
     expect(decimal53Add(100, 250, 2, 2)).toBe(350);
     expect(decimal53Sub(100, 250, 2, 2)).toBe(-150);
     expect(Object.is(decimal53Sub(100, 100, 2, 2), 0)).toBe(true);
@@ -443,10 +599,19 @@ describe("Decimal53(s) (SPEC §3.2)", () => {
     expectTrap(() => decimal53MulInt(MAX_SAFE_INT, 2), "DecimalOverflow");
 
     expect(decimal53Rescale(1999, 2, 4, "HalfEven")).toBe(199_900);
-    expect(decimal53Rescale(125, 2, 1, "HalfEven")).toBe(12); // 1.25 -> 1.2
-    expect(decimal53Rescale(135, 2, 1, "HalfEven")).toBe(14); // 1.35 -> 1.4
+    expect(decimal53Rescale(125, 2, 1, "HalfEven")).toBe(12);
+    expect(decimal53Rescale(135, 2, 1, "HalfEven")).toBe(14);
 
-    // Domain.from_decimal narrowing
+    // Invalid rounding modes trap even when remainder === 0 or no rounding occurs
+    const badMode = "BogusMode" as unknown as RoundingMode;
+    expectTrap(() => roundSafeIntDiv(4, 2, badMode), "InvalidRoundingMode");
+    expectTrap(() => roundSafeIntDiv(5, 2, badMode), "InvalidRoundingMode");
+    expectTrap(() => roundBigDiv(4n, 2n, badMode), "InvalidRoundingMode");
+    expectTrap(() => roundBigDiv(5n, 2n, badMode), "InvalidRoundingMode");
+    expectTrap(() => decimal53Mul(100, 2, 100, 2, 4, badMode), "InvalidRoundingMode");
+    expectTrap(() => decimal53Div(100, 2, 100, 2, 2, badMode), "InvalidRoundingMode");
+    expectTrap(() => decimal53Rescale(100, 2, 2, badMode), "InvalidRoundingMode");
+
     const usdMax = 10_000_000_000_000;
     expect(domainFromDecimal53(usdMax, 2, 2, 0, usdMax, "Usd")).toBe(usdMax);
     expectTrap(() => domainFromDecimal53(usdMax + 1, 2, 2, 0, usdMax, "Usd"), "DomainBoundViolation");
@@ -454,9 +619,8 @@ describe("Decimal53(s) (SPEC §3.2)", () => {
     expect(Decimal53.fromDecimal(100, 2, 2, 0, usdMax, "Usd")).toBe(100);
   });
 
-  test("all 4 rounding modes on positive/negative ties & non-ties", () => {
+  test("all 4 rounding modes on positive/negative ties & non-ties vs independent oracle", () => {
     const cases: readonly [number, number, Record<RoundingMode, number>][] = [
-      // num / den
       [1, 2, { HalfEven: 0, Floor: 0, Ceil: 1, Trunc: 0 }],
       [3, 2, { HalfEven: 2, Floor: 1, Ceil: 2, Trunc: 1 }],
       [5, 2, { HalfEven: 2, Floor: 2, Ceil: 3, Trunc: 2 }],
@@ -476,8 +640,10 @@ describe("Decimal53(s) (SPEC §3.2)", () => {
       for (const mode of ["HalfEven", "Floor", "Ceil", "Trunc"] as const) {
         const fast = roundSafeIntDiv(num, den, mode);
         const big = Number(roundBigDiv(BigInt(num), BigInt(den), mode));
+        const ind = Number(independentRoundRational(BigInt(num), BigInt(den), mode));
         expect(fast).toBe(expected[mode]);
         expect(big).toBe(expected[mode]);
+        expect(ind).toBe(expected[mode]);
         if (expected[mode] === 0) {
           expect(Object.is(fast, 0)).toBe(true);
         }
@@ -493,25 +659,24 @@ describe("Decimal53(s) (SPEC §3.2)", () => {
     expect(decimal53Div(7_443_620_307_499_793, 2, 500, 2, 2, "HalfEven")).toBe(1_488_724_061_499_959);
 
     // 3. Opus's bug DIRECTLY ON THE FAST NUMBER PATH (shift = sOut + sB - sA = 2 + 2 - 4 = 0):
-    // |a * 10^0| = 7_443_620_307_499_793 <= 2^53 - 1, so fast path executes!
-    // Float quotient 7443620307499793 / 5 === 1488724061499958.5 (WRONG! HalfEven -> ...958),
-    // whereas exact integer q, r gives r = 3, d - r = 2, 3 > 2 -> ...959 (EXACT!).
     expect(decimal53Div(7_443_620_307_499_793, 4, 5, 2, 2, "HalfEven")).toBe(1_488_724_061_499_959);
     expect(decimal53Div(-7_443_620_307_499_793, 4, 5, 2, 2, "HalfEven")).toBe(
       -1_488_724_061_499_959,
     );
 
-    // 4. Huge divisor near 2^53 - 1 where naive 2 * |r| overflows 53-bit:
-    // d = 2^53 - 1 (odd): (2^52 - 1) / d < 0.5 -> 0; 2^52 / d > 0.5 -> 1
+    // 4. Huge divisors near 2^53 - 1 where naive `2 * |r|` overflows 53-bit:
+    // d = 2^53 - 1 (odd): (2^52 - 1)/d < 0.5 -> 0; 2^52/d > 0.5 (2*|r| = 2^53 overflows!) -> 1
     expect(decimal53Div(4_503_599_627_370_495, 4, MAX_SAFE_INT, 2, 2, "HalfEven")).toBe(0);
     expect(decimal53Div(4_503_599_627_370_496, 4, MAX_SAFE_INT, 2, 2, "HalfEven")).toBe(1);
-    // d = 2^53 - 2 (even): (2^52 - 1) / d == 0.5 exactly -> HalfEven ties to 0
+    // d = 2^53 - 2 (even): (2^52 - 1)/d == 0.5 exactly -> HalfEven ties to 0;
+    // 2^52/d > 0.5 (2*|r| = 2^53 > 2^53 - 1!) -> rounds to 1
     expect(decimal53Div(4_503_599_627_370_495, 4, MAX_SAFE_INT - 1, 2, 2, "HalfEven")).toBe(0);
-    // 1.5 * (2^53 - 2) overflows numerator so use smaller even d = 6_000_000_000_000_000 (2*|r| = 6e15 OK)
-    // and d = 6_004_799_503_160_660 where q = 1, r = 3_002_399_751_580_330 (exact 1.5 -> ties to 2!)
+    expect(decimal53Div(4_503_599_627_370_496, 4, MAX_SAFE_INT - 1, 2, 2, "HalfEven")).toBe(1);
+    // d = 6_004_799_503_160_660 (even): n = 9_007_199_254_740_990 = 1.5 * d -> q = 1,
+    // r = 3_002_399_751_580_330 (exact half-tie) -> HalfEven ties away from odd 1 to even 2
     expect(decimal53Div(9_007_199_254_740_990, 4, 6_004_799_503_160_660, 2, 2, "HalfEven")).toBe(2);
 
-    // 5. invoice.tt BigInt fallback: subtotal = 5e14 ($5T), tax_rate = 0.3000 (3000) -> prod = 1.5e18 > 2^53 - 1
+    // 5. invoice.tt BigInt fallback: subtotal = 5e14 ($5T), tax_rate = 0.3000 (3000) -> 1.5e18 > 2^53 - 1
     expect(decimal53Mul(500_000_000_000_000, 2, 3000, 4, 2, "HalfEven")).toBe(150_000_000_000_000);
 
     // 6. Post-rounding rep & nominal bound violations
@@ -520,18 +685,15 @@ describe("Decimal53(s) (SPEC §3.2)", () => {
       () => decimal53Div(usdMax, 2, 1, 2, 2, "HalfEven", 0, usdMax),
       "DomainBoundViolation",
     );
-    // Rounding pushes value over nominal max (99.996 -> 100.00 > 99.99)
     expectTrap(
       () => decimal53Mul(999_960, 4, 100, 2, 2, "HalfEven", 0, 9999),
       "DomainBoundViolation",
     );
-    // Rep overflow (> 2^53 - 1)
     expectTrap(() => decimal53Div(MAX_SAFE_INT, 2, 1, 2, 2, "HalfEven"), "DecimalOverflow");
     expectTrap(() => decimal53Div(100, 2, 0, 2, 2, "HalfEven"), "DivByZero");
   });
 
-  test("differential fuzzing: 50,000 random Decimal53 mul & div cases vs BigInt reference", () => {
-    // Deterministic SplitMix64-inspired PRNG using BigInt for full 53-bit coverage
+  test("differential fuzzing: 50,000 random Decimal53 mul & div cases (incl. nominal bounds) vs independent oracle", () => {
     let state = 0x9e37_79b9_7f4a_7c15n;
     const MASK64 = 0xffff_ffff_ffff_ffffn;
     function nextU64(): bigint {
@@ -548,20 +710,22 @@ describe("Decimal53(s) (SPEC §3.2)", () => {
       const sign = (nextU64() & 1n) === 0n ? 1 : -1;
       switch (bucket) {
         case 0:
-          // Small values (0..1000) — high tie density & fast path
           return sign * nextIntRange(1001);
         case 1:
-          // Medium values (0..94_906_265, ~sqrt(2^53)) — exercises fast-path mul/div crossover
           return sign * nextIntRange(94_906_266);
         case 2:
-          // Large near-53-bit values — exercises fast-path div (shift<=0) & BigInt fallback
           return sign * Number((nextU64() % 9_007_199_254_740_991n) + 1n);
         default: {
-          // Extreme boundary neighborhood around 2^53 - 1 and 2^52
           const base = (nextU64() & 1n) === 0n ? MAX_SAFE_INT : 4_503_599_627_370_496;
           return sign * (base - nextIntRange(10_000));
         }
       }
+    }
+    function nextNominalBounds(i: number): [number, number] {
+      if ((i & 3) !== 0) return [MIN_SAFE_INT, MAX_SAFE_INT];
+      const a = nextSignedCoeff(i & 3);
+      const b = nextSignedCoeff((i >> 2) & 3);
+      return a <= b ? [a, b] : [b, a];
     }
 
     const modes: readonly RoundingMode[] = ["HalfEven", "Floor", "Ceil", "Trunc"];
@@ -569,8 +733,9 @@ describe("Decimal53(s) (SPEC §3.2)", () => {
     let bigMulCount = 0;
     let fastDivCount = 0;
     let bigDivCount = 0;
+    let nominalViolations = 0;
 
-    // 25,000 mul cases
+    // 25,000 mul cases against independent oracle
     for (let i = 0; i < 25_000; i++) {
       const a = nextSignedCoeff(i & 3);
       const b = nextSignedCoeff((i >> 2) & 3);
@@ -578,35 +743,31 @@ describe("Decimal53(s) (SPEC §3.2)", () => {
       const sB = nextIntRange(6) + 1;
       const sOut = nextIntRange(6) + 1;
       const mode = modes[nextIntRange(4)]!;
+      const [nomMin, nomMax] = nextNominalBounds(i);
 
       if (Number.isSafeInteger(a * b)) fastMulCount++;
       else bigMulCount++;
 
       let gotVal: number | undefined;
       let gotErr: string | undefined;
-      let refVal: number | undefined;
-      let refErr: string | undefined;
-
       try {
-        gotVal = decimal53Mul(a, sA, b, sB, sOut, mode);
+        gotVal = decimal53Mul(a, sA, b, sB, sOut, mode, nomMin, nomMax);
       } catch (e) {
         gotErr = e instanceof TautTrap ? e.kind : String(e);
       }
-      try {
-        refVal = decimal53MulBigRef(a, sA, b, sB, sOut, mode);
-      } catch (e) {
-        refErr = e instanceof TautTrap ? e.kind : String(e);
-      }
 
-      if (gotErr !== refErr || !Object.is(gotVal, refVal)) {
+      const ref = independentDecimal53Mul(a, sA, b, sB, sOut, mode, nomMin, nomMax);
+      if (ref.errKind === "DomainBoundViolation") nominalViolations++;
+
+      if (gotErr !== ref.errKind || !Object.is(gotVal, ref.value)) {
         throw new Error(
           `Decimal53.mul mismatch at #${i}: a=${a} sA=${sA} b=${b} sB=${sB} sOut=${sOut} mode=${mode} ` +
-            `got=${gotVal}/${gotErr} ref=${refVal}/${refErr}`,
+            `bounds=[${nomMin},${nomMax}] got=${gotVal}/${gotErr} ref=${ref.value}/${ref.errKind}`,
         );
       }
     }
 
-    // 25,000 div cases
+    // 25,000 div cases against independent oracle
     for (let i = 0; i < 25_000; i++) {
       const a = nextSignedCoeff(i & 3);
       let b = nextSignedCoeff((i >> 2) & 3);
@@ -615,6 +776,7 @@ describe("Decimal53(s) (SPEC §3.2)", () => {
       const sB = nextIntRange(6) + 1;
       const sOut = nextIntRange(6) + 1;
       const mode = modes[nextIntRange(4)]!;
+      const [nomMin, nomMax] = nextNominalBounds(i);
 
       const shift = sOut + sB - sA;
       if (shift >= 0) {
@@ -627,33 +789,28 @@ describe("Decimal53(s) (SPEC §3.2)", () => {
 
       let gotVal: number | undefined;
       let gotErr: string | undefined;
-      let refVal: number | undefined;
-      let refErr: string | undefined;
-
       try {
-        gotVal = decimal53Div(a, sA, b, sB, sOut, mode);
+        gotVal = decimal53Div(a, sA, b, sB, sOut, mode, nomMin, nomMax);
       } catch (e) {
         gotErr = e instanceof TautTrap ? e.kind : String(e);
       }
-      try {
-        refVal = decimal53DivBigRef(a, sA, b, sB, sOut, mode);
-      } catch (e) {
-        refErr = e instanceof TautTrap ? e.kind : String(e);
-      }
 
-      if (gotErr !== refErr || !Object.is(gotVal, refVal)) {
+      const ref = independentDecimal53Div(a, sA, b, sB, sOut, mode, nomMin, nomMax);
+      if (ref.errKind === "DomainBoundViolation") nominalViolations++;
+
+      if (gotErr !== ref.errKind || !Object.is(gotVal, ref.value)) {
         throw new Error(
           `Decimal53.div mismatch at #${i}: a=${a} sA=${sA} b=${b} sB=${sB} sOut=${sOut} mode=${mode} ` +
-            `got=${gotVal}/${gotErr} ref=${refVal}/${refErr}`,
+            `bounds=[${nomMin},${nomMax}] got=${gotVal}/${gotErr} ref=${ref.value}/${ref.errKind}`,
         );
       }
     }
 
-    // Ensure both fast path and BigInt fallback were heavily exercised!
     expect(fastMulCount).toBeGreaterThan(5_000);
     expect(bigMulCount).toBeGreaterThan(5_000);
     expect(fastDivCount).toBeGreaterThan(5_000);
     expect(bigDivCount).toBeGreaterThan(5_000);
+    expect(nominalViolations).toBeGreaterThan(1_000);
   });
 });
 
@@ -662,12 +819,13 @@ describe("Decimal53(s) (SPEC §3.2)", () => {
 // =============================================================================
 
 describe("DecimalBig(s), FiniteFloat, & Float64.totalCmp (SPEC §3.2)", () => {
-  test("DecimalBig arbitrary precision & high scale (e.g. 18 decimals)", () => {
+  test("DecimalBig arbitrary precision, canonical wire strings, & high scale (18 decimals)", () => {
     const eth = parseDecimalBigLiteral("1_234_567_890_123_456_789.000_000_000_000_000_001d", 18);
     expect(eth.scale).toBe(18);
     expect(eth.coeff).toBe(1_234_567_890_123_456_789_000_000_000_000_000_001n);
     expect(formatDecimalBig(eth.coeff, 18)).toBe("1234567890123456789.000000000000000001");
     expect(parseDecimalBigString("1234567890123456789.000000000000000001", 18)).toBe(eth.coeff);
+    expectTrap(() => parseDecimalBigString("00.50", 2), "InvalidDecimalLiteral");
 
     const prod = decimalBigMul(eth.coeff, 18, 250n, 2, 18, "HalfEven");
     expect(formatDecimalBig(prod, 18)).toBe("3086419725308641972.500000000000000002");
@@ -718,8 +876,6 @@ describe("DecimalBig(s), FiniteFloat, & Float64.totalCmp (SPEC §3.2)", () => {
       }
     }
 
-    // Regression: V8 preserves negative quiet NaN bits while JSC NaN-boxes all NaNs.
-    // Canonical NaN ordering ensures identical results across V8, JSC, and native/WASM.
     const buf = new ArrayBuffer(8);
     const view = new DataView(buf);
     view.setBigUint64(0, 0xfff8_0000_0000_0000n, true);
@@ -737,54 +893,55 @@ describe("DecimalBig(s), FiniteFloat, & Float64.totalCmp (SPEC §3.2)", () => {
 });
 
 // =============================================================================
-// 7. MathInt & MathDecimal(s) (Specification Arithmetic)
+// 7. MathInt & MathDecimal(s) (Specification Arithmetic) & Safe Symbol Traps
 // =============================================================================
 
-describe("MathInt & MathDecimal(s) (SPEC §3.2 & §4.2)", () => {
+describe("MathInt & MathDecimal(s) + Safe Diagnostics (SPEC §3.2 & §4.2)", () => {
   test("unbounded exact BigInt evaluation beyond 53-bit safe integers", () => {
     const a = MathInt.of(MAX_SAFE_INT);
     const b = MathInt.of(2);
-    const sum = MathInt.add(a, b);
-    expect(sum.value).toBe(9_007_199_254_740_993n);
-    const sq = MathInt.mul(a, a);
-    expect(sq.value).toBe(81_129_638_414_606_663_681_390_495_662_081n);
+    expect(MathInt.add(a, b).value).toBe(9_007_199_254_740_993n);
+    expect(MathInt.mul(a, a).value).toBe(81_129_638_414_606_663_681_390_495_662_081n);
 
     expect(MathInt.div(MathInt.of(-7), MathInt.of(3)).value).toBe(-2n);
     expect(MathInt.divEuclid(MathInt.of(-7), MathInt.of(3)).value).toBe(-3n);
     expect(MathInt.remEuclid(MathInt.of(-7), MathInt.of(3)).value).toBe(2n);
     expectTrap(() => MathInt.div(a, MathInt.of(0)), "DivByZero");
+
+    // Fail-closed MathInt.fromBigInt rejects non-bigints
+    expectTrap(() => MathInt.fromBigInt(1.5 as unknown as bigint), "ContractTypeMismatch");
+    expectTrap(() => MathInt.fromBigInt(Number.NaN as unknown as bigint), "ContractTypeMismatch");
   });
 
-  test("strict type, scale, and domain separation (never mixes scales, domains, or MathInt/MathDecimal)", () => {
+  test("strict type, scale, and domain separation + raw return from mulInt/mul/div/rescale", () => {
     const mInt = MathInt.of(100);
     const rawDec2 = MathDecimal.of(100, 2);
     const rawDec4 = MathDecimal.of(10000, 4);
     const usd = MathDecimal.parseLiteral("10.00d", 2, "Usd");
     const eur = MathDecimal.parseLiteral("10.00d", 2, "Eur");
 
-    // Never mix MathInt and MathDecimal
     expectTrap(() => mathEq(mInt, rawDec2), "ContractTypeMismatch");
-    expectTrap(
-      () => MathInt.add(mInt, rawDec2 as unknown as MathInt),
-      "ContractTypeMismatch",
-    );
-    expectTrap(
-      () => MathDecimal.add(rawDec2, mInt as unknown as MathDecimal),
-      "ContractTypeMismatch",
-    );
+    expectTrap(() => MathInt.add(mInt, rawDec2 as unknown as MathInt), "ContractTypeMismatch");
+    expectTrap(() => MathDecimal.add(rawDec2, mInt as unknown as MathDecimal), "ContractTypeMismatch");
 
-    // Never mix scales
     expectTrap(() => MathDecimal.add(rawDec2, rawDec4), "ScaleMismatch");
     expectTrap(() => MathDecimal.eq(rawDec2, rawDec4), "ScaleMismatch");
     expectTrap(() => mathEq(rawDec2, rawDec4), "ScaleMismatch");
 
-    // Never mix domains (Usd vs Eur, or Usd vs raw Decimal(2))
     expectTrap(() => MathDecimal.add(usd, eur), "DomainMismatch");
     expectTrap(() => MathDecimal.eq(usd, eur), "DomainMismatch");
     expectTrap(() => MathDecimal.add(usd, rawDec2), "DomainMismatch");
     expectTrap(() => mathEq(usd, rawDec2), "DomainMismatch");
 
-    // Explicit conversion works
+    // Per #8: mulInt, mul, div, rescale ALWAYS return raw un-domained MathDecimal
+    expect(MathDecimal.mulInt(usd, MathInt.of(3, "Qty")).domain).toBeUndefined();
+    expect(MathDecimal.mul(usd, rawDec4, 2, "HalfEven").domain).toBeUndefined();
+    expect(MathDecimal.div(usd, rawDec2, 2, "HalfEven").domain).toBeUndefined();
+    expect(MathDecimal.rescale(usd, 4, "HalfEven").domain).toBeUndefined();
+
+    // Explicit narrowing via fromDecimal / asDomain works (and checks scale)
+    expect(MathDecimal.fromDecimal(rawDec2, 2, "Usd").domain).toBe("Usd");
+    expectTrap(() => MathDecimal.fromDecimal(rawDec4, 2, "Usd"), "ScaleMismatch");
     expect(MathDecimal.eq(usd.toRaw(), MathDecimal.of(1000, 2))).toBe(true);
     expect(MathDecimal.eq(rawDec2.asDomain("Usd"), MathDecimal.of(100, 2, "Usd"))).toBe(true);
   });
@@ -792,21 +949,45 @@ describe("MathInt & MathDecimal(s) (SPEC §3.2 & §4.2)", () => {
   test("invoice.tt exact contract evaluation in MathDecimal", () => {
     const unitPrice = MathDecimal.parseLiteral("1_000_000.00d", 2, "UnitPrice");
     const qty = MathInt.of(10_000, "Qty");
-    const lineTotal = MathDecimal.mulInt(unitPrice, qty).asDomain("InvoiceUsd");
+    const lineTotal = MathDecimal.fromDecimal(MathDecimal.mulInt(unitPrice, qty), 2, "InvoiceUsd");
     expect(lineTotal.format()).toBe("10000000000.00");
 
-    // 500 identical max lines
-    const subtotal = MathDecimal.mulInt(lineTotal, MathInt.of(500)).asDomain("InvoiceUsd");
+    const subtotal = MathDecimal.fromDecimal(
+      MathDecimal.mulInt(lineTotal, MathInt.of(500)),
+      2,
+      "InvoiceUsd",
+    );
     expect(subtotal.format()).toBe("5000000000000.00");
 
     const taxRate = MathDecimal.parseLiteral("0.3000d", 4, "TaxRate");
-    const tax = MathDecimal.mul(subtotal, taxRate, 2, "HalfEven").asDomain("InvoiceUsd");
+    const tax = MathDecimal.fromDecimal(
+      MathDecimal.mul(subtotal, taxRate, 2, "HalfEven"),
+      2,
+      "InvoiceUsd",
+    );
     expect(tax.format()).toBe("1500000000000.00");
 
     const grandTotal = MathDecimal.add(subtotal, tax);
     expect(grandTotal.format()).toBe("6500000000000.00");
     expect(MathDecimal.gte(tax, MathDecimal.parseLiteral("0.00d", 2, "InvoiceUsd"))).toBe(true);
     expect(MathDecimal.lte(tax, subtotal)).toBe(true);
+  });
+
+  test("Symbol() and hostile objects throw TautTrap, never raw TypeError", () => {
+    const sym = Symbol("hostile");
+    const badObj = {
+      [Symbol.toPrimitive]() {
+        throw new Error("should never be invoked");
+      },
+    };
+    expectTrap(() => checkInt53(sym as unknown as number), "IntOverflow");
+    expectTrap(() => checkInt53(badObj as unknown as number), "IntOverflow");
+    expectTrap(() => checkInt32(sym as unknown as number), "Int32Overflow");
+    expectTrap(() => finiteFloat(sym as unknown as number), "NonFiniteFloat");
+    expectTrap(() => parseDecimal53Literal(sym as unknown as string), "InvalidDecimalLiteral");
+    expectTrap(() => textAssertWellFormed(sym), "InvalidText");
+    expectTrap(() => assertDenseArray(sym), "InvalidArray");
+    expectTrap(() => assertDenseArray(badObj), "InvalidArray");
   });
 });
 
@@ -815,12 +996,11 @@ describe("MathInt & MathDecimal(s) (SPEC §3.2 & §4.2)", () => {
 // =============================================================================
 
 describe("Text primitives (SPEC §3.3)", () => {
-  test("assertWellFormed enforces typeof === 'string' and rejects lone surrogates", () => {
+  test("assertWellFormed enforces typeof === 'string', rejects lone surrogates, and validates maxCodeUnits", () => {
     expect(textAssertWellFormed("")).toBe("");
     expect(textAssertWellFormed("hello")).toBe("hello");
     expect(textAssertWellFormed("\u{1F600}\u{10FFFF}")).toBe("\u{1F600}\u{10FFFF}");
 
-    // Hostile non-string values (including fake { isWellFormed: () => true } and boxed String)
     expectTrap(() => textAssertWellFormed(null), "InvalidText");
     expectTrap(() => textAssertWellFormed(undefined), "InvalidText");
     expectTrap(() => textAssertWellFormed(123), "InvalidText");
@@ -830,7 +1010,6 @@ describe("Text primitives (SPEC §3.3)", () => {
       "InvalidText",
     );
 
-    // Lone surrogates & reversed surrogate pairs
     expectTrap(() => textAssertWellFormed("\uD800"), "InvalidText");
     expectTrap(() => textAssertWellFormed("\uDBFF"), "InvalidText");
     expectTrap(() => textAssertWellFormed("\uDC00"), "InvalidText");
@@ -839,22 +1018,25 @@ describe("Text primitives (SPEC §3.3)", () => {
     expectTrap(() => textAssertWellFormed("a\uDC00b"), "InvalidText");
     expectTrap(() => textAssertWellFormed("\uDC00\uD800"), "InvalidText");
 
-    // O(1) pre-scan maxUtf16Len cap
+    // O(1) pre-scan maxCodeUnits cap — fail-closed on NaN / negative / non-integer!
     expectTrap(() => textAssertWellFormed("abcdef", 5), "TextMaxLenExceeded");
     expect(textAssertWellFormed("abcde", 5)).toBe("abcde");
+    expectTrap(() => textAssertWellFormed("abc", Number.NaN), "InvalidText");
+    expectTrap(() => textAssertWellFormed("abc", -1), "InvalidText");
+    expectTrap(() => textAssertWellFormed("abc", 2.5), "InvalidText");
+    expectTrap(() => textAssertWellFormed("abc", Number.POSITIVE_INFINITY), "InvalidText");
   });
 
   test("isEmpty, utf16Len, utf8ByteLen (vs TextEncoder), scalarCount, and zero normalization", () => {
     const encoder = new TextEncoder();
     const samples: readonly [string, number, number][] = [
-      // [str, expectedUtf16Len, expectedScalarCount]
       ["", 0, 0],
-      ["\u0000\u007F", 2, 2], // 1-byte UTF-8 boundaries
-      ["\u0080\u07FF", 2, 2], // 2-byte UTF-8 boundaries
-      ["\u0800\uD7FF\uE000\uFFFF", 4, 4], // 3-byte UTF-8 boundaries
-      ["\u{10000}\u{1F600}\u{10FFFF}", 6, 3], // 4-byte UTF-8 boundaries
-      ["e\u0301", 2, 2], // NFD (no implicit normalization)
-      ["\u00e9", 1, 1], // NFC
+      ["\u0000\u007F", 2, 2],
+      ["\u0080\u07FF", 2, 2],
+      ["\u0800\uD7FF\uE000\uFFFF", 4, 4],
+      ["\u{10000}\u{1F600}\u{10FFFF}", 6, 3],
+      ["e\u0301", 2, 2],
+      ["\u00e9", 1, 1],
     ];
 
     for (const [s, expUtf16, expScalars] of samples) {
@@ -864,27 +1046,22 @@ describe("Text primitives (SPEC §3.3)", () => {
       expect(textUtf8ByteLen(s)).toBe(encoder.encode(s).byteLength);
     }
 
-    // Zero implicit normalization
     expect(textEq("e\u0301", "\u00e9")).toBe(false);
     expect(textConcat("a", "\u{1F600}")).toBe("a\u{1F600}");
 
-    // Lone surrogates rejected by O(n) helpers
     expectTrap(() => textUtf8ByteLen("x\uD800"), "InvalidText");
     expectTrap(() => textScalarCount("\uDC00x"), "InvalidText");
   });
 
   test("compareScalar exact Unicode code-point order defeats '\\u{10000}' < '\\uE000'", () => {
-    // JS UTF-16 order has "\u{10000}" < "\uE000" because 0xD800 < 0xE000
     expect(textCompareUtf16("\u{10000}", "\uE000")).toBe(-1);
     expect(textCompareUtf16("\uE000", "\u{10000}")).toBe(1);
 
-    // Scalar code-point order: U+10000 (65536) > U+E000 (57344)!
     expect(textCompareScalar("\u{10000}", "\uE000")).toBe(1);
     expect(textCompareScalar("\uE000", "\u{10000}")).toBe(-1);
     expect(textCompareScalar("\u{10000}", "\uFFFF")).toBe(1);
     expect(textCompareScalar("prefix\u{10000}", "prefix\uE000")).toBe(1);
 
-    // Strict monotonic scalar ordering across surrogate gap
     const ascending = [
       "",
       "\u0000",
@@ -907,7 +1084,6 @@ describe("Text primitives (SPEC §3.3)", () => {
       }
     }
 
-    // Prefix ordering
     expect(textCompareScalar("abc", "abcd")).toBe(-1);
     expect(textCompareScalar("abcd", "abc")).toBe(1);
     expectTrap(() => textCompareScalar("\uD800", "a"), "InvalidText");
@@ -919,12 +1095,10 @@ describe("Array primitives (SPEC §3.3)", () => {
   test("ARRAY_MAX_LEN = 2^32 - 1 push & concat boundary enforcement", () => {
     expect(ARRAY_MAX_LEN).toBe(4_294_967_295);
 
-    // Exact boundary math for push: requires len < ARRAY_MAX_LEN
     expect(checkArrayPushLength(0)).toBe(1);
     expect(checkArrayPushLength(ARRAY_MAX_LEN - 1)).toBe(ARRAY_MAX_LEN);
     expectTrap(() => checkArrayPushLength(ARRAY_MAX_LEN), "ArrayMaxLenExceeded");
 
-    // Exact boundary math for concat: requires len(xs) + len(ys) <= ARRAY_MAX_LEN
     expect(checkArrayConcatLength(ARRAY_MAX_LEN, 0)).toBe(ARRAY_MAX_LEN);
     expect(checkArrayConcatLength(0, ARRAY_MAX_LEN)).toBe(ARRAY_MAX_LEN);
     expect(checkArrayConcatLength(2_147_483_648, 2_147_483_647)).toBe(ARRAY_MAX_LEN);
@@ -933,7 +1107,6 @@ describe("Array primitives (SPEC §3.3)", () => {
     expectTrap(() => checkArrayConcatLength(2_147_483_648, 2_147_483_648), "ArrayMaxLenExceeded");
     expectTrap(() => checkArrayConcatLength(ARRAY_MAX_LEN, ARRAY_MAX_LEN), "ArrayMaxLenExceeded");
 
-    // O(1) runtime length-bound trap on arrayPush / arrayConcat before copying
     const maxLenArr: number[] = [];
     maxLenArr.length = ARRAY_MAX_LEN;
     expectTrap(() => arrayPush(maxLenArr, 1), "ArrayMaxLenExceeded");
@@ -946,7 +1119,6 @@ describe("Array primitives (SPEC §3.3)", () => {
     halfB.length = 2_147_483_648;
     expectTrap(() => arrayConcat(halfA, halfB), "ArrayMaxLenExceeded");
 
-    // If sum <= ARRAY_MAX_LEN on a sparse mock, dense check immediately rejects index 0 (no hang!)
     expectTrap(() => arrayConcat(maxLenArr, []), "SparseArray");
   });
 
@@ -955,7 +1127,6 @@ describe("Array primitives (SPEC §3.3)", () => {
     expect(assertDenseArray([undefined, null, 0])).toEqual([undefined, null, 0]);
     expect(arrayCopyDense([undefined])).toEqual([undefined]);
 
-    // Sparse arrays rejected
     expectTrap(() => assertDenseArray(new Array(3)), "SparseArray");
     // eslint-disable-next-line no-sparse-arrays
     expectTrap(() => assertDenseArray([1, , 3]), "SparseArray");
@@ -966,14 +1137,13 @@ describe("Array primitives (SPEC §3.3)", () => {
     expectTrap(() => arrayConcat([1], deleted), "SparseArray");
     expectTrap(() => arrayGet(deleted, 1), "SparseArray");
 
-    // Non-arrays rejected
     expectTrap(() => assertDenseArray({ 0: "a", length: 1 }), "InvalidArray");
     expectTrap(() => assertDenseArray(null), "InvalidArray");
     expectTrap(() => assertDenseArray("abc"), "InvalidArray");
     expectTrap(() => assertDenseArray(new Uint8Array(2)), "InvalidArray");
   });
 
-  test("immutable operations, bounds checks, and scoped ArrayBuilder sealing", () => {
+  test("immutable operations, bounds checks, true #items ArrayBuilder encapsulation & sync-only arrayBuild", () => {
     const orig = [10, 20, 30];
     const pushed = arrayPush(orig, 40);
     expect(orig).toEqual([10, 20, 30]);
@@ -999,7 +1169,7 @@ describe("Array primitives (SPEC §3.3)", () => {
     expect(arrayFold(cat, 0, (acc, x) => acc + x)).toBe(10);
     expect(arrayMap(cat, (x, i) => x * 10 + i)).toEqual([10, 21, 32, 43]);
 
-    // Scoped ArrayBuilder seals on finish() AND on throw
+    // True JS `#items` encapsulation: `(escaped as any).items` does not exist and builder detaches on finish
     let escaped: ArrayBuilder<number> | undefined;
     const built = arrayBuild<number>((b) => {
       escaped = b;
@@ -1008,9 +1178,12 @@ describe("Array primitives (SPEC §3.3)", () => {
       expect(b.len).toBe(2);
     });
     expect(built).toEqual([1, 2]);
+    expect((escaped as unknown as Record<string, unknown>)["items"]).toBeUndefined();
+    expectTrap(() => escaped!.len, "BuilderFinished");
     expectTrap(() => escaped!.push(3), "BuilderFinished");
     expectTrap(() => escaped!.finish(), "BuilderFinished");
 
+    // Seals on throw
     let escapedOnThrow: ArrayBuilder<number> | undefined;
     expect(() =>
       TautArray.build<number>((b) => {
@@ -1020,9 +1193,31 @@ describe("Array primitives (SPEC §3.3)", () => {
       }),
     ).toThrow("boom");
     expectTrap(() => escapedOnThrow!.push(2), "BuilderFinished");
+
+    // Rejects async / thenable callbacks and seals builder immediately
+    let escapedAsync: ArrayBuilder<number> | undefined;
+    expectTrap(
+      () =>
+        arrayBuild<number>(((b: ArrayBuilder<number>) => {
+          escapedAsync = b;
+          b.push(1);
+          return Promise.resolve();
+        }) as unknown as (b: ArrayBuilder<number>) => void),
+      "AsyncArrayBuildForbidden",
+    );
+    expectTrap(() => escapedAsync!.push(2), "BuilderFinished");
+
+    expectTrap(
+      () =>
+        arrayBuild<number>(((b: ArrayBuilder<number>) => {
+          b.push(1);
+          return { then() {} };
+        }) as unknown as (b: ArrayBuilder<number>) => void),
+      "AsyncArrayBuildForbidden",
+    );
   });
 
-  test("single-read .length caching defeats hostile Proxy double-read attacks", () => {
+  test("single-read .length caching & hostile Proxy .length validation across all TautArray ops", () => {
     function makeCountingProxy(arr: number[]): { proxy: number[]; getReads: () => number } {
       let reads = 0;
       const proxy = new Proxy(arr, {
@@ -1059,5 +1254,36 @@ describe("Array primitives (SPEC §3.3)", () => {
     const pMap = makeCountingProxy([1, 2, 3, 4]);
     expect(arrayMap(pMap.proxy, (x) => x * 2)).toEqual([2, 4, 6, 8]);
     expect(pMap.getReads()).toBe(1);
+
+    // Hostile Proxies returning bogus `.length` values MUST trap in every TautArray op
+    const bogusLengths: readonly [unknown, string][] = [
+      [Number.NaN, "InvalidArray"],
+      [-1, "InvalidArray"],
+      [1.5, "InvalidArray"],
+      ["3", "InvalidArray"],
+      [Number.POSITIVE_INFINITY, "InvalidArray"],
+      [Symbol("len"), "InvalidArray"],
+      [ARRAY_MAX_LEN + 1, "ArrayMaxLenExceeded"],
+    ];
+
+    for (const [badLen, expectedKind] of bogusLengths) {
+      const hostile = new Proxy([10, 20, 30], {
+        get(target, prop, receiver) {
+          if (prop === "length") return badLen;
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      expectTrap(() => arrayLen(hostile), expectedKind);
+      expectTrap(() => arrayGet(hostile, 0), expectedKind);
+      expectTrap(() => arraySet(hostile, 0, 99), expectedKind);
+      expectTrap(() => arrayPush(hostile, 40), expectedKind);
+      expectTrap(() => arrayConcat(hostile, [1]), expectedKind);
+      expectTrap(() => arrayConcat([1], hostile), expectedKind);
+      expectTrap(() => arraySlice(hostile, 0, 1), expectedKind);
+      expectTrap(() => arrayFold(hostile, 0, (acc, x) => acc + x), expectedKind);
+      expectTrap(() => arrayMap(hostile, (x) => x), expectedKind);
+      expectTrap(() => assertDenseArray(hostile), expectedKind);
+      expectTrap(() => arrayCopyDense(hostile), expectedKind);
+    }
   });
 });

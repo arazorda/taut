@@ -7,15 +7,15 @@
  *   O(1) isEmpty / utf16Len, O(n) utf8ByteLen / scalarCount, canonical compareScalar
  *   (code-point order defeating "\u{10000}" < "\uE000"), compareUtf16.
  * - Array: strictly dense immutable sequence with logical bound 0 <= len <= ARRAY_MAX_LEN (2^32-1),
- *   push (requires len < MAX_LEN), concat (requires len(xs) + len(ys) <= MAX_LEN),
- *   dense-array checks rejecting sparse arrays and non-arrays, and scoped ArrayBuilder.
+ *   single-read validated `.length`, push (requires len < MAX_LEN), concat (requires
+ *   len(xs) + len(ys) <= MAX_LEN), dense-array checks rejecting sparse arrays and non-arrays,
+ *   and strictly synchronous scoped ArrayBuilder with private `#items` encapsulation.
  */
 
-import { TautTrap } from "./index.ts";
+import { ARRAY_MAX_LEN, TautTrap, safePreview } from "./errors.ts";
 
-export { TautTrap };
+export { ARRAY_MAX_LEN, TautTrap };
 
-export const ARRAY_MAX_LEN = 4_294_967_295; // 2^32 - 1
 export const TEXT_DEFAULT_INGRESS_MAX_UTF16 = 16_777_216; // 2^24 UTF-16 code units (SPEC §5.3)
 
 // =============================================================================
@@ -44,23 +44,35 @@ function isWellFormedString(s: string): boolean {
 /**
  * Validates that `s` is a primitive JS string containing only valid Unicode scalar values
  * (zero lone UTF-16 surrogates, zero implicit normalization).
- * Optionally enforces an O(1) pre-scan UTF-16 length cap before calling `isWellFormed()`.
+ * Optionally enforces an O(1) pre-scan UTF-16 code-unit length cap before calling `isWellFormed()`.
  */
 export function textAssertWellFormed(
   s: unknown,
-  maxUtf16Len?: number | undefined,
+  maxCodeUnits?: number | undefined,
 ): string {
   if (typeof s !== "string") {
     throw new TautTrap(
       "InvalidText",
-      `Expected primitive string for Text, got ${s === null ? "null" : typeof s}`,
+      `Expected primitive string for Text, got ${safePreview(s)}`,
     );
   }
-  if (maxUtf16Len !== undefined && s.length > maxUtf16Len) {
-    throw new TautTrap(
-      "TextMaxLenExceeded",
-      `Text UTF-16 length ${s.length} exceeds cap ${maxUtf16Len}`,
-    );
+  if (maxCodeUnits !== undefined) {
+    if (
+      typeof maxCodeUnits !== "number" ||
+      !Number.isSafeInteger(maxCodeUnits) ||
+      maxCodeUnits < 0
+    ) {
+      throw new TautTrap(
+        "InvalidText",
+        `Invalid maxCodeUnits cap: ${safePreview(maxCodeUnits)}`,
+      );
+    }
+    if (s.length > maxCodeUnits) {
+      throw new TautTrap(
+        "TextMaxLenExceeded",
+        `Text UTF-16 length ${s.length} exceeds cap ${maxCodeUnits}`,
+      );
+    }
   }
   if (!isWellFormedString(s)) {
     throw new TautTrap("InvalidText", "Text contains lone UTF-16 surrogate");
@@ -71,15 +83,15 @@ export function textAssertWellFormed(
 /** TypeScript assertion-function form of `textAssertWellFormed`. */
 export function assertWellFormed(
   s: unknown,
-  maxUtf16Len?: number | undefined,
+  maxCodeUnits?: number | undefined,
 ): asserts s is string {
-  textAssertWellFormed(s, maxUtf16Len);
+  textAssertWellFormed(s, maxCodeUnits);
 }
 
 /** O(1) emptiness check. */
 export function textIsEmpty(s: string): boolean {
   if (typeof s !== "string") {
-    throw new TautTrap("InvalidText", `Expected primitive string for Text, got ${typeof s}`);
+    throw new TautTrap("InvalidText", `Expected primitive string for Text, got ${safePreview(s)}`);
   }
   return s.length === 0;
 }
@@ -87,7 +99,7 @@ export function textIsEmpty(s: string): boolean {
 /** O(1) UTF-16 code-unit length on JS runtimes. */
 export function textUtf16Len(s: string): number {
   if (typeof s !== "string") {
-    throw new TautTrap("InvalidText", `Expected primitive string for Text, got ${typeof s}`);
+    throw new TautTrap("InvalidText", `Expected primitive string for Text, got ${safePreview(s)}`);
   }
   return s.length;
 }
@@ -95,7 +107,7 @@ export function textUtf16Len(s: string): number {
 /** O(n) exact UTF-8 encoded byte length (zero allocation; rejects lone surrogates). */
 export function textUtf8ByteLen(s: string): number {
   if (typeof s !== "string") {
-    throw new TautTrap("InvalidText", `Expected primitive string for Text, got ${typeof s}`);
+    throw new TautTrap("InvalidText", `Expected primitive string for Text, got ${safePreview(s)}`);
   }
   const len = s.length;
   let bytes = 0;
@@ -127,7 +139,7 @@ export function textUtf8ByteLen(s: string): number {
 /** O(n) Unicode scalar value count (zero allocation; rejects lone surrogates). */
 export function textScalarCount(s: string): number {
   if (typeof s !== "string") {
-    throw new TautTrap("InvalidText", `Expected primitive string for Text, got ${typeof s}`);
+    throw new TautTrap("InvalidText", `Expected primitive string for Text, got ${safePreview(s)}`);
   }
   const len = s.length;
   let count = 0;
@@ -223,11 +235,27 @@ export const Text = {
 
 function assertIsJsArray(xs: unknown): asserts xs is readonly unknown[] {
   if (!Array.isArray(xs)) {
+    throw new TautTrap("InvalidArray", `Expected dense Array, got ${safePreview(xs)}`);
+  }
+}
+
+/**
+ * Single-read, fail-closed `.length` validation for all Array primitives.
+ * Rejects hostile Proxies returning `NaN`, negative numbers, floats, strings, symbols,
+ * or lengths exceeding `ARRAY_MAX_LEN`.
+ */
+function readArrayLen(xs: readonly unknown[]): number {
+  const len: unknown = xs.length;
+  if (typeof len !== "number" || !Number.isSafeInteger(len) || len < 0) {
+    throw new TautTrap("InvalidArray", `Invalid array length: ${safePreview(len)}`);
+  }
+  if (len > ARRAY_MAX_LEN) {
     throw new TautTrap(
-      "InvalidArray",
-      `Expected dense Array, got ${xs === null ? "null" : typeof xs}`,
+      "ArrayMaxLenExceeded",
+      `Array length ${len} exceeds ARRAY_MAX_LEN (${ARRAY_MAX_LEN})`,
     );
   }
+  return len === 0 ? 0 : len;
 }
 
 /**
@@ -235,12 +263,8 @@ function assertIsJsArray(xs: unknown): asserts xs is readonly unknown[] {
  * and strictly less than ARRAY_MAX_LEN before pushing one element (`len < MAX_LEN`).
  */
 export function checkArrayPushLength(currentLen: number): number {
-  if (
-    typeof currentLen !== "number" ||
-    !Number.isSafeInteger(currentLen) ||
-    currentLen < 0
-  ) {
-    throw new TautTrap("InvalidArray", `Invalid array length: ${currentLen}`);
+  if (typeof currentLen !== "number" || !Number.isSafeInteger(currentLen) || currentLen < 0) {
+    throw new TautTrap("InvalidArray", `Invalid array length: ${safePreview(currentLen)}`);
   }
   if (currentLen >= ARRAY_MAX_LEN) {
     throw new TautTrap(
@@ -262,7 +286,7 @@ export function checkArrayConcatLength(lhsLen: number, rhsLen: number): number {
     lhsLen < 0 ||
     lhsLen > ARRAY_MAX_LEN
   ) {
-    throw new TautTrap("InvalidArray", `Invalid lhs array length: ${lhsLen}`);
+    throw new TautTrap("InvalidArray", `Invalid lhs array length: ${safePreview(lhsLen)}`);
   }
   if (
     typeof rhsLen !== "number" ||
@@ -270,7 +294,7 @@ export function checkArrayConcatLength(lhsLen: number, rhsLen: number): number {
     rhsLen < 0 ||
     rhsLen > ARRAY_MAX_LEN
   ) {
-    throw new TautTrap("InvalidArray", `Invalid rhs array length: ${rhsLen}`);
+    throw new TautTrap("InvalidArray", `Invalid rhs array length: ${safePreview(rhsLen)}`);
   }
   const total = lhsLen + rhsLen; // exact: max 2*(2^32-1) = 2^33 - 2 << 2^53 - 1
   if (total > ARRAY_MAX_LEN) {
@@ -284,25 +308,29 @@ export function checkArrayConcatLength(lhsLen: number, rhsLen: number): number {
 
 /** Validates 0 <= index < len for exact safe integer indices. */
 export function checkArrayIndex(len: number, index: number): number {
-  if (typeof index !== "number" || !Number.isSafeInteger(index)) {
-    throw new TautTrap("IndexOutOfBounds", `Invalid array index: ${index}`);
+  if (typeof len !== "number" || !Number.isSafeInteger(len) || len < 0 || len > ARRAY_MAX_LEN) {
+    throw new TautTrap("InvalidArray", `Invalid array length: ${safePreview(len)}`);
   }
-  if (index < 0 || index >= len) {
+  if (typeof index !== "number" || !Number.isSafeInteger(index)) {
+    throw new TautTrap("IndexOutOfBounds", `Invalid array index: ${safePreview(index)}`);
+  }
+  if (!(index >= 0 && index < len)) {
     throw new TautTrap("IndexOutOfBounds", `Array index ${index} out of bounds [0, ${len})`);
   }
   return index === 0 ? 0 : index;
 }
 
 /**
- * Checks that `xs` is a genuine JS Array with zero holes (`Object.hasOwn(xs, i)` for all 0 <= i < len)
- * and length <= ARRAY_MAX_LEN.
+ * **Trusted-internal-only** in-place density check (does NOT copy!).
+ * Validates that `xs` is a genuine JS Array with zero holes (`Object.hasOwn(xs, i)`)
+ * and validated length in `[0, ARRAY_MAX_LEN]`.
+ *
+ * At untrusted / FFI boundaries (SPEC §5.4), ALWAYS use `arrayCopyDense` instead
+ * so hostile Proxy/getter inputs are defensively copied in a single read into a private PACKED array.
  */
 export function assertDenseArray<T>(xs: unknown): readonly T[] {
   assertIsJsArray(xs);
-  const len = xs.length;
-  if (!Number.isInteger(len) || len < 0 || len > ARRAY_MAX_LEN) {
-    throw new TautTrap("ArrayMaxLenExceeded", `Array length out of bounds: ${len}`);
-  }
+  const len = readArrayLen(xs);
   for (let i = 0; i < len; i++) {
     if (!Object.hasOwn(xs, i)) {
       throw new TautTrap("SparseArray", `Sparse array hole detected at index ${i}`);
@@ -327,32 +355,26 @@ function copyDenseWithLen<T>(
 }
 
 /**
- * Single-read copy of a JS array into a fresh V8/JSC PACKED array,
- * rejecting non-arrays, length overflows, and sparse holes.
+ * Defensive single-read copy of a JS array into a fresh V8/JSC PACKED array,
+ * rejecting non-arrays, invalid/overflow lengths, and sparse holes.
+ * Safe for untrusted / FFI ingress (SPEC §5.4).
  */
 export function arrayCopyDense<T>(xs: unknown): T[] {
   assertIsJsArray(xs);
-  const len = xs.length;
-  if (!Number.isInteger(len) || len < 0 || len > ARRAY_MAX_LEN) {
-    throw new TautTrap("ArrayMaxLenExceeded", `Array length out of bounds: ${len}`);
-  }
+  const len = readArrayLen(xs);
   return copyDenseWithLen<T>(xs, len);
 }
 
-/** O(1) array length (validates genuine JS Array and logical bound). */
+/** O(1) array length (validates genuine JS Array and fail-closed `.length` bound). */
 export function arrayLen<T>(xs: readonly T[]): number {
   assertIsJsArray(xs);
-  const len = xs.length;
-  if (len > ARRAY_MAX_LEN) {
-    throw new TautTrap("ArrayMaxLenExceeded", `Array length ${len} exceeds ${ARRAY_MAX_LEN}`);
-  }
-  return len;
+  return readArrayLen(xs);
 }
 
-/** Checked indexed read on a dense array. */
+/** Checked indexed read on a dense array (single validated `.length` read). */
 export function arrayGet<T>(xs: readonly T[], index: number): T {
   assertIsJsArray(xs);
-  const len = xs.length;
+  const len = readArrayLen(xs);
   const idx = checkArrayIndex(len, index);
   if (!Object.hasOwn(xs, idx)) {
     throw new TautTrap("SparseArray", `Sparse array hole detected at index ${idx}`);
@@ -360,13 +382,10 @@ export function arrayGet<T>(xs: readonly T[], index: number): T {
   return xs[idx] as T;
 }
 
-/** Immutable dense-array element update returning a new PACKED array (single .length read). */
+/** Immutable dense-array element update returning a new PACKED array (single `.length` read). */
 export function arraySet<T>(xs: readonly T[], index: number, value: T): T[] {
   assertIsJsArray(xs);
-  const len = xs.length;
-  if (!Number.isInteger(len) || len < 0 || len > ARRAY_MAX_LEN) {
-    throw new TautTrap("ArrayMaxLenExceeded", `Array length out of bounds: ${len}`);
-  }
+  const len = readArrayLen(xs);
   const idx = checkArrayIndex(len, index);
   const out = copyDenseWithLen<T>(xs, len);
   out[idx] = value;
@@ -374,12 +393,12 @@ export function arraySet<T>(xs: readonly T[], index: number, value: T): T[] {
 }
 
 /**
- * Immutable dense-array push returning a new PACKED array (single .length read).
+ * Immutable dense-array push returning a new PACKED array (single `.length` read).
  * Enforces `Array.len(xs) < ARRAY_MAX_LEN` BEFORE copying.
  */
 export function arrayPush<T>(xs: readonly T[], value: T): T[] {
   assertIsJsArray(xs);
-  const len = xs.length;
+  const len = readArrayLen(xs);
   checkArrayPushLength(len);
   const out = copyDenseWithLen<T>(xs, len);
   out.push(value);
@@ -387,14 +406,14 @@ export function arrayPush<T>(xs: readonly T[], value: T): T[] {
 }
 
 /**
- * Immutable dense-array concatenation returning a new PACKED array (single .length read per input).
+ * Immutable dense-array concatenation returning a new PACKED array (single `.length` read per input).
  * Enforces `Array.len(xs) + Array.len(ys) <= ARRAY_MAX_LEN` BEFORE copying.
  */
 export function arrayConcat<T>(xs: readonly T[], ys: readonly T[]): T[] {
   assertIsJsArray(xs);
   assertIsJsArray(ys);
-  const lhsLen = xs.length;
-  const rhsLen = ys.length;
+  const lhsLen = readArrayLen(xs);
+  const rhsLen = readArrayLen(ys);
   checkArrayConcatLength(lhsLen, rhsLen);
   const out: T[] = [];
   for (let i = 0; i < lhsLen; i++) {
@@ -412,22 +431,20 @@ export function arrayConcat<T>(xs: readonly T[], ys: readonly T[]): T[] {
   return out;
 }
 
-/** Checked slice [start, end) returning a new PACKED dense array (single .length read). */
+/** Checked slice [start, end) returning a new PACKED dense array (single `.length` read). */
 export function arraySlice<T>(xs: readonly T[], start: number, end: number): T[] {
   assertIsJsArray(xs);
-  const len = xs.length;
+  const len = readArrayLen(xs);
   if (
     typeof start !== "number" ||
     typeof end !== "number" ||
     !Number.isSafeInteger(start) ||
     !Number.isSafeInteger(end) ||
-    start < 0 ||
-    end < start ||
-    end > len
+    !(start >= 0 && end >= start && end <= len)
   ) {
     throw new TautTrap(
       "IndexOutOfBounds",
-      `Invalid slice range [${start}, ${end}) for array of length ${len}`,
+      `Invalid slice range [${safePreview(start)}, ${safePreview(end)}) for array of length ${len}`,
     );
   }
   const out: T[] = [];
@@ -440,14 +457,14 @@ export function arraySlice<T>(xs: readonly T[], start: number, end: number): T[]
   return out;
 }
 
-/** Left-to-right fold over a dense array (single .length read). */
+/** Left-to-right fold over a dense array (single validated `.length` read). */
 export function arrayFold<T, Acc>(
   xs: readonly T[],
   init: Acc,
   step: (acc: Acc, item: T, index: number) => Acc,
 ): Acc {
   assertIsJsArray(xs);
-  const len = xs.length;
+  const len = readArrayLen(xs);
   let acc = init;
   for (let i = 0; i < len; i++) {
     if (!Object.hasOwn(xs, i)) {
@@ -458,10 +475,10 @@ export function arrayFold<T, Acc>(
   return acc;
 }
 
-/** Pure map over a dense array emitting a PACKED array (single .length read). */
+/** Pure map over a dense array emitting a PACKED array (single validated `.length` read). */
 export function arrayMap<T, U>(xs: readonly T[], f: (item: T, index: number) => U): U[] {
   assertIsJsArray(xs);
-  const len = xs.length;
+  const len = readArrayLen(xs);
   const out: U[] = [];
   for (let i = 0; i < len; i++) {
     if (!Object.hasOwn(xs, i)) {
@@ -473,40 +490,66 @@ export function arrayMap<T, U>(xs: readonly T[], f: (item: T, index: number) => 
 }
 
 /**
- * Scoped synchronous array builder enforcing `len < ARRAY_MAX_LEN` on every push
- * and sealing the builder on `finish()` (SPEC §3.3).
+ * Scoped synchronous array builder enforcing `len < ARRAY_MAX_LEN` on every push.
+ * Uses true JS private `#items` storage and detaches (`#items = null`) on `finish()`
+ * so escaped builder handles cannot mutate the finished array even via untyped JS access (SPEC §3.3).
  */
 export class ArrayBuilder<T> {
-  private readonly items: T[] = [];
-  private finished = false;
+  #items: T[] | null = [];
 
   get len(): number {
-    return this.items.length;
+    if (this.#items === null) {
+      throw new TautTrap("BuilderFinished", "Cannot read length of a finished ArrayBuilder");
+    }
+    return this.#items.length;
   }
 
   push(item: T): void {
-    if (this.finished) {
+    if (this.#items === null) {
       throw new TautTrap("BuilderFinished", "Cannot push to a finished ArrayBuilder");
     }
-    checkArrayPushLength(this.items.length);
-    this.items.push(item);
+    checkArrayPushLength(this.#items.length);
+    this.#items.push(item);
   }
 
   finish(): readonly T[] {
-    if (this.finished) {
+    if (this.#items === null) {
       throw new TautTrap("BuilderFinished", "ArrayBuilder already finished");
     }
-    this.finished = true;
-    return this.items;
+    const result = this.#items;
+    this.#items = null;
+    return result;
   }
 }
 
-/** Scoped `Array.build` helper executing synchronously and sealing the builder even on throw. */
+function isThenable(val: unknown): boolean {
+  if (val === null || (typeof val !== "object" && typeof val !== "function")) {
+    return false;
+  }
+  try {
+    return typeof (val as { then?: unknown }).then === "function";
+  } catch {
+    // Hostile getter on `.then` is treated as forbidden thenable
+    return true;
+  }
+}
+
+/**
+ * Scoped `Array.build` helper executing strictly synchronously (SPEC §3.3 `Build(r)` region).
+ * Rejects `async` / thenable callbacks with `AsyncArrayBuildForbidden` and seals/detaches
+ * the builder even when the callback throws or returns a Promise.
+ */
 export function arrayBuild<T>(fn: (builder: ArrayBuilder<T>) => void): readonly T[] {
   const builder = new ArrayBuilder<T>();
   let completed = false;
   try {
-    fn(builder);
+    const ret: unknown = fn(builder);
+    if (isThenable(ret)) {
+      throw new TautTrap(
+        "AsyncArrayBuildForbidden",
+        "Array.build callback must be strictly synchronous (returned a thenable/Promise)",
+      );
+    }
     completed = true;
     return builder.finish();
   } finally {

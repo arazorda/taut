@@ -7,29 +7,50 @@
  * - Int32 (checked 32-bit, MIN_INT32 / -1 and -MIN_INT32 trap, MIN_INT32 % -1 === 0)
  * - WrapInt32 (exact wrapping 32-bit via | 0, Math.imul, shifts & 31)
  * - BigInt (exact unbounded integer, truncating / and %, Euclidean div/rem)
- * - Decimal53(s) (s in 1..=6, exact literal parsing without float64, fast number path
- *   for mul/div with exact integer quotient & remainder, BigInt fallback, rep & nominal bounds)
- * - DecimalBig(s) (s >= 1, arbitrary-precision scaled decimal)
- * - FiniteFloat (rejects NaN/±Infinity, canonicalizes -0.0) & Float64.totalCmp
+ * - Decimal53(s) (s in 1..=6, exact literal & canonical wire string parsing without float64,
+ *   DoS-capped before BigInt, fast number path for mul/div with exact integer quotient &
+ *   remainder, BigInt fallback, rep & nominal bounds; mulInt/mul/div return raw Decimal53(s_out)
+ *   per Phase 0A clarification and narrow explicitly via Domain.from_decimal)
+ * - DecimalBig(s) (s >= 1, arbitrary-precision scaled decimal with explicit ingress digit cap)
+ * - FiniteFloat (rejects NaN/±Infinity, canonicalizes -0.0) & engine-neutral Float64.totalCmp
  * - MathInt / MathDecimal(s) (exact BigInt-backed contract/spec arithmetic, strict scale/domain typing)
  */
 
-import { TautTrap, type RoundingMode } from "./index.ts";
+import {
+  DECIMAL53_MAX_SCALE,
+  DECIMAL53_MAX_SIGNIFICANT_DIGITS,
+  DECIMAL53_MIN_SCALE,
+  DECIMAL_BIG_MAX_DIGITS,
+  MAX_INT32,
+  MAX_INT32_BIG,
+  MAX_SAFE_INT,
+  MAX_SAFE_INT_BIG,
+  MIN_INT32,
+  MIN_INT32_BIG,
+  MIN_SAFE_INT,
+  MIN_SAFE_INT_BIG,
+  TautTrap,
+  safePreview,
+  type RoundingMode,
+} from "./errors.ts";
 
-export { TautTrap, type RoundingMode };
-
-export const MAX_SAFE_INT = 9_007_199_254_740_991; // 2^53 - 1
-export const MIN_SAFE_INT = -9_007_199_254_740_991;
-export const MAX_SAFE_INT_BIG = 9_007_199_254_740_991n;
-export const MIN_SAFE_INT_BIG = -9_007_199_254_740_991n;
-
-export const MAX_INT32 = 2_147_483_647; // 2^31 - 1
-export const MIN_INT32 = -2_147_483_648; // -2^31
-export const MAX_INT32_BIG = 2_147_483_647n;
-export const MIN_INT32_BIG = -2_147_483_648n;
-
-export const DECIMAL53_MIN_SCALE = 1;
-export const DECIMAL53_MAX_SCALE = 6;
+export {
+  DECIMAL53_MAX_SCALE,
+  DECIMAL53_MAX_SIGNIFICANT_DIGITS,
+  DECIMAL53_MIN_SCALE,
+  DECIMAL_BIG_MAX_DIGITS,
+  MAX_INT32,
+  MAX_INT32_BIG,
+  MAX_SAFE_INT,
+  MAX_SAFE_INT_BIG,
+  MIN_INT32,
+  MIN_INT32_BIG,
+  MIN_SAFE_INT,
+  MIN_SAFE_INT_BIG,
+  TautTrap,
+  safePreview,
+  type RoundingMode,
+};
 
 // Exact powers of 10 up to 10^12 (max shift for Decimal53 is 6 + 6 - 1 = 11).
 const POW10_NUM: readonly number[] = [
@@ -70,6 +91,13 @@ function pow10Big(exp: number): bigint {
   return 10n ** BigInt(exp);
 }
 
+/** Validates rounding mode at runtime so invalid modes trap even on exact/no-rounding paths. */
+export function assertRoundingMode(mode: RoundingMode): void {
+  if (mode !== "HalfEven" && mode !== "Floor" && mode !== "Ceil" && mode !== "Trunc") {
+    throw new TautTrap("InvalidRoundingMode", `Invalid rounding mode: ${safePreview(mode)}`);
+  }
+}
+
 /** Canonicalizes -0 to +0 without altering any other number. */
 export function canonicalizeZero(n: number): number {
   return n === 0 ? 0 : n;
@@ -85,29 +113,35 @@ export function checkNominalBounds(
   if (!Number.isSafeInteger(min) || !Number.isSafeInteger(max)) {
     throw new TautTrap(
       "DomainBoundViolation",
-      `${label} invalid nominal bounds: [${min}, ${max}]`,
+      `${label} invalid nominal bounds: [${safePreview(min)}, ${safePreview(max)}]`,
     );
   }
   if (!Number.isSafeInteger(value) || !(value >= min && value <= max)) {
     throw new TautTrap(
       "DomainBoundViolation",
-      `${label} bound violation: ${value} not in [${min}, ${max}]`,
+      `${label} bound violation: ${safePreview(value)} not in [${min}, ${max}]`,
     );
   }
   return value === 0 ? 0 : value;
 }
 
-/** Enforces nominal domain bounds [min, max] on a bigint. */
+/** Enforces nominal domain bounds [min, max] on a bigint (fail-closed against non-bigints/NaN). */
 export function checkNominalBoundsBig(
   value: bigint,
   min: bigint,
   max: bigint,
   label = "Domain",
 ): bigint {
-  if (value < min || value > max) {
+  if (typeof value !== "bigint" || typeof min !== "bigint" || typeof max !== "bigint") {
     throw new TautTrap(
       "DomainBoundViolation",
-      `${label} bound violation: ${value} not in [${min}, ${max}]`,
+      `${label} expected bigint value/bounds, got ${safePreview(value)} in [${safePreview(min)}, ${safePreview(max)}]`,
+    );
+  }
+  if (!(value >= min && value <= max)) {
+    throw new TautTrap(
+      "DomainBoundViolation",
+      `${label} bound violation: ${safePreview(value)} not in [${safePreview(min)}, ${safePreview(max)}]`,
     );
   }
   return value;
@@ -120,7 +154,7 @@ export function checkNominalBoundsBig(
 /** Checks 53-bit safe integer bounds and canonicalizes -0 to +0. */
 export function checkInt53(n: number): number {
   if (typeof n !== "number" || !Number.isSafeInteger(n)) {
-    throw new TautTrap("IntOverflow", `Int53 overflow: ${n}`);
+    throw new TautTrap("IntOverflow", `Int53 overflow: ${safePreview(n)}`);
   }
   return n === 0 ? 0 : n;
 }
@@ -243,8 +277,8 @@ export const Int = {
 
 /** Checks 32-bit signed integer bounds and canonicalizes -0 to +0. */
 export function checkInt32(n: number): number {
-  if (typeof n !== "number" || !Number.isInteger(n) || n < MIN_INT32 || n > MAX_INT32) {
-    throw new TautTrap("Int32Overflow", `Int32 overflow: ${n}`);
+  if (typeof n !== "number" || !Number.isInteger(n) || !(n >= MIN_INT32 && n <= MAX_INT32)) {
+    throw new TautTrap("Int32Overflow", `Int32 overflow: ${safePreview(n)}`);
   }
   return n === 0 ? 0 : n;
 }
@@ -522,15 +556,15 @@ export function bigIntRemEuclid(a: bigint, b: bigint): bigint {
 }
 
 export function bigIntToInt53(a: bigint): number {
-  if (a < MIN_SAFE_INT_BIG || a > MAX_SAFE_INT_BIG) {
-    throw new TautTrap("IntOverflow", `BigInt to Int53 overflow: ${a}`);
+  if (typeof a !== "bigint" || !(a >= MIN_SAFE_INT_BIG && a <= MAX_SAFE_INT_BIG)) {
+    throw new TautTrap("IntOverflow", `BigInt to Int53 overflow: ${safePreview(a)}`);
   }
   return Number(a);
 }
 
 export function bigIntToInt32(a: bigint): number {
-  if (a < MIN_INT32_BIG || a > MAX_INT32_BIG) {
-    throw new TautTrap("Int32Overflow", `BigInt to Int32 overflow: ${a}`);
+  if (typeof a !== "bigint" || !(a >= MIN_INT32_BIG && a <= MAX_INT32_BIG)) {
+    throw new TautTrap("Int32Overflow", `BigInt to Int32 overflow: ${safePreview(a)}`);
   }
   return Number(a);
 }
@@ -558,6 +592,7 @@ export const TautBigInt = {
  * Authoritative mathematical oracle for Decimal53 fallback, DecimalBig, and MathDecimal.
  */
 export function roundBigDiv(num: bigint, den: bigint, mode: RoundingMode): bigint {
+  assertRoundingMode(mode);
   if (den === 0n) {
     throw new TautTrap("DivByZero", "Decimal division by zero");
   }
@@ -586,6 +621,8 @@ export function roundBigDiv(num: bigint, den: bigint, mode: RoundingMode): bigin
       // Exact half tie: round to even
       return q % 2n === 0n ? q : r > 0n ? q + 1n : q - 1n;
     }
+    default:
+      throw new TautTrap("InvalidRoundingMode", `Invalid rounding mode: ${safePreview(mode)}`);
   }
 }
 
@@ -598,6 +635,7 @@ export function roundBigDiv(num: bigint, den: bigint, mode: RoundingMode): bigin
  * and compares |r| against (d - |r|) so 2*|r| can NEVER overflow 53-bit precision.
  */
 export function roundSafeIntDiv(num: number, den: number, mode: RoundingMode): number {
+  assertRoundingMode(mode);
   if (den === 0) {
     throw new TautTrap("DivByZero", "Decimal division by zero");
   }
@@ -634,50 +672,131 @@ export function roundSafeIntDiv(num: number, den: number, mode: RoundingMode): n
       const res = q % 2 === 0 ? q : r > 0 ? q + 1 : q - 1;
       return res === 0 ? 0 : res;
     }
+    default:
+      throw new TautTrap("InvalidRoundingMode", `Invalid rounding mode: ${safePreview(mode)}`);
   }
 }
 
 // =============================================================================
-// Shared Exact Decimal Parsing & Formatting Helpers (ZERO Float64!)
+// Shared Exact Decimal Parsing & Formatting Helpers (ZERO Float64, DoS-Capped)
 // =============================================================================
+//
+// Leading-zero policy:
+// - Source literals (`parseDecimal53Literal`, `parseDecimalBigLiteral`): allow underscore
+//   separators between digits and optional leading zeros (stripped before significant-digit
+//   checks), require trailing `d` and explicit decimal point.
+// - Canonical boundary wire strings (`parseDecimal53String`, `parseDecimalBigString`):
+//   strictly canonical (no underscores, no `d`, no redundant leading zeros — integer part
+//   must be `"0"` or `[1-9][0-9]*`, matching `formatDecimal53` / `formatDecimalBig`).
+// - Both enforce O(1) pre-regex input-length caps and significant/total digit caps BEFORE
+//   calling `BigInt()`, preventing multi-second BigInt-conversion DoS on hostile inputs.
 
 const LITERAL_DECIMAL_RE = /^(-?)([0-9](?:_?[0-9])*)\.([0-9](?:_?[0-9])*)d$/;
-const WIRE_DECIMAL_RE = /^(-?)([0-9]+)\.([0-9]+)$/;
+const CANONICAL_WIRE_DECIMAL_RE = /^(-?)(0|[1-9][0-9]*)\.([0-9]+)$/;
+const QUICK_DECIMAL_START_RE = /^-?[0-9]/;
+
+function stripLeadingZeros(digits: string): string {
+  let i = 0;
+  const len = digits.length;
+  while (i < len && digits.charCodeAt(i) === 48 /* '0' */) {
+    i += 1;
+  }
+  return i === len ? "0" : digits.slice(i);
+}
+
+interface ParseDecimalOptions {
+  requireSuffixD: boolean;
+  minScale: number;
+  maxScale: number | undefined;
+  expectedScale: number | undefined;
+  maxTotalDigits: number;
+  maxSignificantDigits: number | undefined;
+  overflowTrapKind: "DecimalOverflow" | "DecimalDigitLimitExceeded";
+}
 
 function parseDecimalToBigInt(
   raw: string,
-  requireSuffixD: boolean,
-  minScale: number,
-  maxScale: number | undefined,
-  expectedScale: number | undefined,
+  opts: ParseDecimalOptions,
 ): { coeff: bigint; scale: number } {
   if (typeof raw !== "string") {
-    throw new TautTrap("InvalidDecimalLiteral", "Decimal literal must be a string");
+    throw new TautTrap(
+      "InvalidDecimalLiteral",
+      `Decimal literal must be a string, got ${safePreview(raw)}`,
+    );
   }
-  const re = requireSuffixD ? LITERAL_DECIMAL_RE : WIRE_DECIMAL_RE;
+  if (
+    typeof opts.maxTotalDigits !== "number" ||
+    !Number.isSafeInteger(opts.maxTotalDigits) ||
+    opts.maxTotalDigits < 1
+  ) {
+    throw new TautTrap(
+      "InvalidDecimalLiteral",
+      `Invalid maxTotalDigits cap: ${safePreview(opts.maxTotalDigits)}`,
+    );
+  }
+
+  // O(1) pre-regex DoS guard: reject huge strings before running regex or BigInt().
+  const maxRawLen = opts.requireSuffixD
+    ? opts.maxTotalDigits * 2 + 4
+    : opts.maxTotalDigits + 3;
+  if (raw.length > maxRawLen) {
+    if (!QUICK_DECIMAL_START_RE.test(raw.slice(0, 2))) {
+      throw new TautTrap(
+        "InvalidDecimalLiteral",
+        `Invalid decimal syntax: ${safePreview(raw)}`,
+      );
+    }
+    throw new TautTrap(
+      opts.overflowTrapKind,
+      `Decimal input length ${raw.length} exceeds limit (${maxRawLen}): ${safePreview(raw)}`,
+    );
+  }
+
+  const re = opts.requireSuffixD ? LITERAL_DECIMAL_RE : CANONICAL_WIRE_DECIMAL_RE;
   const m = re.exec(raw);
   if (m === null) {
-    throw new TautTrap("InvalidDecimalLiteral", `Invalid decimal syntax: ${JSON.stringify(raw)}`);
+    throw new TautTrap("InvalidDecimalLiteral", `Invalid decimal syntax: ${safePreview(raw)}`);
   }
   const sign = m[1]!;
-  const intDigits = requireSuffixD ? m[2]!.replaceAll("_", "") : m[2]!;
-  const fracDigits = requireSuffixD ? m[3]!.replaceAll("_", "") : m[3]!;
+  const intDigits = opts.requireSuffixD ? m[2]!.replaceAll("_", "") : m[2]!;
+  const fracDigits = opts.requireSuffixD ? m[3]!.replaceAll("_", "") : m[3]!;
   const scale = fracDigits.length;
 
-  if (scale < minScale || (maxScale !== undefined && scale > maxScale)) {
+  if (scale < opts.minScale || (opts.maxScale !== undefined && scale > opts.maxScale)) {
     throw new TautTrap(
       "InvalidDecimalScale",
-      `Decimal scale ${scale} out of allowed range [${minScale}, ${maxScale ?? "∞"}]`,
+      `Decimal scale ${scale} out of allowed range [${opts.minScale}, ${opts.maxScale ?? "∞"}]`,
     );
   }
-  if (expectedScale !== undefined && scale !== expectedScale) {
+  if (opts.expectedScale !== undefined && scale !== opts.expectedScale) {
     throw new TautTrap(
       "ScaleMismatch",
-      `Expected decimal scale ${expectedScale}, got ${scale} in ${JSON.stringify(raw)}`,
+      `Expected decimal scale ${opts.expectedScale}, got ${scale} in ${safePreview(raw)}`,
     );
   }
 
-  const magnitude = BigInt(intDigits + fracDigits);
+  const totalDigits = intDigits.length + fracDigits.length;
+  if (totalDigits > opts.maxTotalDigits) {
+    throw new TautTrap(
+      opts.overflowTrapKind,
+      `Decimal digit count ${totalDigits} exceeds limit ${opts.maxTotalDigits}: ${safePreview(raw)}`,
+    );
+  }
+
+  // Strip leading zeros and enforce significant-digit ceiling BEFORE calling BigInt().
+  const sigDigits = stripLeadingZeros(intDigits + fracDigits);
+  if (
+    opts.maxSignificantDigits !== undefined &&
+    sigDigits !== "0" &&
+    sigDigits.length > opts.maxSignificantDigits
+  ) {
+    throw new TautTrap(
+      opts.overflowTrapKind,
+      `Decimal significant digit count ${sigDigits.length} exceeds limit ${opts.maxSignificantDigits}: ${safePreview(raw)}`,
+    );
+  }
+
+  const magnitude = BigInt(sigDigits);
   const coeff = sign === "-" && magnitude !== 0n ? -magnitude : magnitude;
   return { coeff, scale };
 }
@@ -700,19 +819,18 @@ export function assertDecimal53Scale(scale: number): void {
   if (
     typeof scale !== "number" ||
     !Number.isInteger(scale) ||
-    scale < DECIMAL53_MIN_SCALE ||
-    scale > DECIMAL53_MAX_SCALE
+    !(scale >= DECIMAL53_MIN_SCALE && scale <= DECIMAL53_MAX_SCALE)
   ) {
     throw new TautTrap(
       "InvalidDecimalScale",
-      `Decimal53 scale must be an integer in 1..=6, got ${scale}`,
+      `Decimal53 scale must be an integer in 1..=6, got ${safePreview(scale)}`,
     );
   }
 }
 
 export function checkDecimal53Coeff(coeff: number): number {
   if (typeof coeff !== "number" || !Number.isSafeInteger(coeff)) {
-    throw new TautTrap("DecimalOverflow", `Decimal53 representation overflow: ${coeff}`);
+    throw new TautTrap("DecimalOverflow", `Decimal53 representation overflow: ${safePreview(coeff)}`);
   }
   return coeff === 0 ? 0 : coeff;
 }
@@ -722,8 +840,11 @@ function finalizeDecimal53Big(
   nominalMin: number,
   nominalMax: number,
 ): number {
-  if (bigCoeff < MIN_SAFE_INT_BIG || bigCoeff > MAX_SAFE_INT_BIG) {
-    throw new TautTrap("DecimalOverflow", `Decimal53 representation overflow: ${bigCoeff}`);
+  if (!(bigCoeff >= MIN_SAFE_INT_BIG && bigCoeff <= MAX_SAFE_INT_BIG)) {
+    throw new TautTrap(
+      "DecimalOverflow",
+      `Decimal53 representation overflow: ${safePreview(bigCoeff)}`,
+    );
   }
   const num = Number(bigCoeff);
   const canon = num === 0 ? 0 : num;
@@ -734,7 +855,7 @@ function finalizeDecimal53Big(
   ) {
     throw new TautTrap(
       "DomainBoundViolation",
-      `Decimal53 nominal bound violation: ${canon} not in [${nominalMin}, ${nominalMax}]`,
+      `Decimal53 nominal bound violation: ${canon} not in [${safePreview(nominalMin)}, ${safePreview(nominalMax)}]`,
     );
   }
   return canon;
@@ -753,15 +874,16 @@ function finalizeDecimal53Num(
   ) {
     throw new TautTrap(
       "DomainBoundViolation",
-      `Decimal53 nominal bound violation: ${canon} not in [${nominalMin}, ${nominalMax}]`,
+      `Decimal53 nominal bound violation: ${canon} not in [${safePreview(nominalMin)}, ${safePreview(nominalMax)}]`,
     );
   }
   return canon;
 }
 
 /**
- * Parses a Taut decimal literal (e.g. "100_000_000_000.00d", "-0.00d")
- * into exact { coeff, scale } WITHOUT using float64 intermediate parsing.
+ * Parses a Taut decimal literal (e.g. `"100_000_000_000.00d"`, `"-0.00d"`)
+ * into exact `{ coeff, scale }` WITHOUT float64 intermediate parsing.
+ * Strips leading zeros in source literals and rejects >16 significant digits before `BigInt()`.
  */
 export function parseDecimal53Literal(
   literal: string,
@@ -772,20 +894,23 @@ export function parseDecimal53Literal(
   if (expectedScale !== undefined) {
     assertDecimal53Scale(expectedScale);
   }
-  const { coeff: bigCoeff, scale } = parseDecimalToBigInt(
-    literal,
-    true,
-    DECIMAL53_MIN_SCALE,
-    DECIMAL53_MAX_SCALE,
+  const { coeff: bigCoeff, scale } = parseDecimalToBigInt(literal, {
+    requireSuffixD: true,
+    minScale: DECIMAL53_MIN_SCALE,
+    maxScale: DECIMAL53_MAX_SCALE,
     expectedScale,
-  );
+    maxTotalDigits: 128,
+    maxSignificantDigits: DECIMAL53_MAX_SIGNIFICANT_DIGITS,
+    overflowTrapKind: "DecimalOverflow",
+  });
   const coeff = finalizeDecimal53Big(bigCoeff, nominalMin, nominalMax);
   return { coeff, scale };
 }
 
 /**
- * Parses a canonical boundary decimal string (e.g. "19.99", "-0.00") at exact scale s
- * WITHOUT using float64 intermediate parsing.
+ * Parses a canonical boundary decimal string (e.g. `"19.99"`, `"-0.00"`) at exact scale `s`
+ * WITHOUT float64 intermediate parsing.
+ * Strictly canonical: forbids underscores, trailing `'d'`, and redundant leading zeros (`"00.50"`, `"01.00"`).
  */
 export function parseDecimal53String(
   raw: string,
@@ -794,17 +919,19 @@ export function parseDecimal53String(
   nominalMax = MAX_SAFE_INT,
 ): number {
   assertDecimal53Scale(expectedScale);
-  const { coeff: bigCoeff } = parseDecimalToBigInt(
-    raw,
-    false,
-    DECIMAL53_MIN_SCALE,
-    DECIMAL53_MAX_SCALE,
+  const { coeff: bigCoeff } = parseDecimalToBigInt(raw, {
+    requireSuffixD: false,
+    minScale: DECIMAL53_MIN_SCALE,
+    maxScale: DECIMAL53_MAX_SCALE,
     expectedScale,
-  );
+    maxTotalDigits: 128,
+    maxSignificantDigits: DECIMAL53_MAX_SIGNIFICANT_DIGITS,
+    overflowTrapKind: "DecimalOverflow",
+  });
   return finalizeDecimal53Big(bigCoeff, nominalMin, nominalMax);
 }
 
-/** Formats a Decimal53 coefficient into its canonical string representation (e.g. "19.99"). */
+/** Formats a Decimal53 coefficient into its canonical string representation (e.g. `"19.99"`). */
 export function formatDecimal53(coeff: number, scale: number, withSuffixD = false): string {
   const c = checkDecimal53Coeff(coeff);
   assertDecimal53Scale(scale);
@@ -822,7 +949,7 @@ export function decimal53Narrow(
 
 /**
  * Checked `Domain.from_decimal` narrowing helper (SPEC §3.2 & Phase 0A clarification):
- * validates scale equality, 53-bit representation, and nominal [min, max] bounds.
+ * validates scale equality, 53-bit representation, and nominal `[min, max]` bounds.
  */
 export function domainFromDecimal53(
   coeff: number,
@@ -897,7 +1024,11 @@ export function decimal53Abs(aCoeff: number): number {
   return v < 0 ? -v : v;
 }
 
-/** Exact Decimal53 multiplication by an Int53 scalar (preserves scale, checks rep & optional nominal bounds). */
+/**
+ * Exact Decimal53 multiplication by an Int53 scalar.
+ * Per Phase 0A clarification, accepts base or domain operands and returns a 53-bit checked
+ * raw `Decimal53(s)` coefficient by default (or narrows if explicit `nominalMin`/`nominalMax` passed).
+ */
 export function decimal53MulInt(
   aCoeff: number,
   n: number,
@@ -910,9 +1041,9 @@ export function decimal53MulInt(
 }
 
 /**
- * Exact Decimal53 multiplication: (a at sA) * (b at sB) -> sOut with explicit rounding mode.
- * Fast number path when |a * b| <= 2^53 - 1 using exact integer quotient & remainder;
- * exact BigInt intermediate otherwise. Checks post-rounding 53-bit rep & nominal bounds.
+ * Exact Decimal53 multiplication: `(a at sA) * (b at sB) -> sOut` with explicit rounding mode.
+ * Fast number path when `|a * b| <= 2^53 - 1` using exact integer quotient & remainder;
+ * exact BigInt intermediate otherwise. Checks post-rounding 53-bit rep & optional nominal bounds.
  */
 export function decimal53Mul(
   aCoeff: number,
@@ -929,6 +1060,7 @@ export function decimal53Mul(
   assertDecimal53Scale(sA);
   assertDecimal53Scale(sB);
   assertDecimal53Scale(sOut);
+  assertRoundingMode(mode);
 
   const shift = sA + sB - sOut; // in [-4, 11]
 
@@ -962,10 +1094,10 @@ export function decimal53Mul(
 }
 
 /**
- * Exact Decimal53 division: (a at sA) / (b at sB) -> sOut with explicit rounding mode.
- * Fast number path ONLY when |a * 10^k| <= 2^53 - 1 (or |b * 10^(-k)| <= 2^53 - 1 for k < 0)
+ * Exact Decimal53 division: `(a at sA) / (b at sB) -> sOut` with explicit rounding mode.
+ * Fast number path ONLY when `|a * 10^k| <= 2^53 - 1` (or `|b * 10^(-k)| <= 2^53 - 1` for `k < 0`)
  * using exact integer quotient & remainder (NEVER float quotient!), else BigInt.
- * Checks post-rounding 53-bit rep & nominal bounds.
+ * Checks post-rounding 53-bit rep & optional nominal bounds.
  */
 export function decimal53Div(
   aCoeff: number,
@@ -982,6 +1114,7 @@ export function decimal53Div(
   assertDecimal53Scale(sA);
   assertDecimal53Scale(sB);
   assertDecimal53Scale(sOut);
+  assertRoundingMode(mode);
 
   if (rhs === 0) {
     throw new TautTrap("DivByZero", "Decimal53 division by zero");
@@ -1011,7 +1144,7 @@ export function decimal53Div(
   return finalizeDecimal53Big(bigRes, nominalMin, nominalMax);
 }
 
-/** Rescales a Decimal53 value from sFrom to sTo with explicit rounding mode. */
+/** Rescales a Decimal53 value from `sFrom` to `sTo` with explicit rounding mode. */
 export function decimal53Rescale(
   aCoeff: number,
   sFrom: number,
@@ -1023,6 +1156,7 @@ export function decimal53Rescale(
   const lhs = checkDecimal53Coeff(aCoeff);
   assertDecimal53Scale(sFrom);
   assertDecimal53Scale(sTo);
+  assertRoundingMode(mode);
   if (sFrom === sTo) {
     return finalizeDecimal53Num(lhs, nominalMin, nominalMax);
   }
@@ -1035,7 +1169,7 @@ export function decimal53Rescale(
   return finalizeDecimal53Num(rounded, nominalMin, nominalMax);
 }
 
-/** Pure BigInt reference oracle for Decimal53 multiplication (for differential testing). */
+/** Pure BigInt reference helper for Decimal53 multiplication. */
 export function decimal53MulBigRef(
   aCoeff: number,
   sA: number,
@@ -1051,11 +1185,12 @@ export function decimal53MulBigRef(
   assertDecimal53Scale(sA);
   assertDecimal53Scale(sB);
   assertDecimal53Scale(sOut);
+  assertRoundingMode(mode);
   const bigRes = decimalBigMul(BigInt(lhs), sA, BigInt(rhs), sB, sOut, mode);
   return finalizeDecimal53Big(bigRes, nominalMin, nominalMax);
 }
 
-/** Pure BigInt reference oracle for Decimal53 division (for differential testing). */
+/** Pure BigInt reference helper for Decimal53 division. */
 export function decimal53DivBigRef(
   aCoeff: number,
   sA: number,
@@ -1071,6 +1206,7 @@ export function decimal53DivBigRef(
   assertDecimal53Scale(sA);
   assertDecimal53Scale(sB);
   assertDecimal53Scale(sOut);
+  assertRoundingMode(mode);
   const bigRes = decimalBigDiv(BigInt(lhs), sA, BigInt(rhs), sB, sOut, mode);
   return finalizeDecimal53Big(bigRes, nominalMin, nominalMax);
 }
@@ -1102,10 +1238,10 @@ export const Decimal53 = {
 // =============================================================================
 
 export function assertDecimalBigScale(scale: number): void {
-  if (typeof scale !== "number" || !Number.isInteger(scale) || scale < 1) {
+  if (typeof scale !== "number" || !Number.isInteger(scale) || !(scale >= 1)) {
     throw new TautTrap(
       "InvalidDecimalScale",
-      `DecimalBig scale must be an integer >= 1, got ${scale}`,
+      `DecimalBig scale must be an integer >= 1, got ${safePreview(scale)}`,
     );
   }
 }
@@ -1113,19 +1249,47 @@ export function assertDecimalBigScale(scale: number): void {
 export function parseDecimalBigLiteral(
   literal: string,
   expectedScale?: number | undefined,
+  maxDigits = DECIMAL_BIG_MAX_DIGITS,
 ): { coeff: bigint; scale: number } {
   if (expectedScale !== undefined) {
     assertDecimalBigScale(expectedScale);
   }
-  return parseDecimalToBigInt(literal, true, 1, undefined, expectedScale);
+  return parseDecimalToBigInt(literal, {
+    requireSuffixD: true,
+    minScale: 1,
+    maxScale: undefined,
+    expectedScale,
+    maxTotalDigits: maxDigits,
+    maxSignificantDigits: undefined,
+    overflowTrapKind: "DecimalDigitLimitExceeded",
+  });
 }
 
-export function parseDecimalBigString(raw: string, expectedScale: number): bigint {
+/**
+ * Parses a canonical boundary DecimalBig string at exact scale `expectedScale`.
+ * Strictly canonical (no underscores, no `'d'`, no redundant leading zeros) with explicit digit cap.
+ */
+export function parseDecimalBigString(
+  raw: string,
+  expectedScale: number,
+  maxDigits = DECIMAL_BIG_MAX_DIGITS,
+): bigint {
   assertDecimalBigScale(expectedScale);
-  return parseDecimalToBigInt(raw, false, 1, undefined, expectedScale).coeff;
+  return parseDecimalToBigInt(raw, {
+    requireSuffixD: false,
+    minScale: 1,
+    maxScale: undefined,
+    expectedScale,
+    maxTotalDigits: maxDigits,
+    maxSignificantDigits: undefined,
+    overflowTrapKind: "DecimalDigitLimitExceeded",
+  }).coeff;
 }
 
 export function formatDecimalBig(coeff: bigint, scale: number, withSuffixD = false): string {
+  if (typeof coeff !== "bigint") {
+    throw new TautTrap("DecimalOverflow", `DecimalBig requires bigint coeff, got ${safePreview(coeff)}`);
+  }
   assertDecimalBigScale(scale);
   return formatScaledBigInt(coeff, scale, withSuffixD);
 }
@@ -1191,6 +1355,7 @@ export function decimalBigMul(
   assertDecimalBigScale(sA);
   assertDecimalBigScale(sB);
   assertDecimalBigScale(sOut);
+  assertRoundingMode(mode);
   const shift = sA + sB - sOut;
   if (shift === 0) return aCoeff * bCoeff;
   if (shift > 0) return roundBigDiv(aCoeff * bCoeff, pow10Big(shift), mode);
@@ -1208,6 +1373,7 @@ export function decimalBigDiv(
   assertDecimalBigScale(sA);
   assertDecimalBigScale(sB);
   assertDecimalBigScale(sOut);
+  assertRoundingMode(mode);
   if (bCoeff === 0n) {
     throw new TautTrap("DivByZero", "DecimalBig division by zero");
   }
@@ -1226,6 +1392,7 @@ export function decimalBigRescale(
 ): bigint {
   assertDecimalBigScale(sFrom);
   assertDecimalBigScale(sTo);
+  assertRoundingMode(mode);
   if (sFrom === sTo) return aCoeff;
   if (sTo > sFrom) return aCoeff * pow10Big(sTo - sFrom);
   return roundBigDiv(aCoeff, pow10Big(sFrom - sTo), mode);
@@ -1237,11 +1404,15 @@ export function decimalBigToDecimal53(
   nominalMin = MIN_SAFE_INT,
   nominalMax = MAX_SAFE_INT,
 ): number {
+  if (typeof aCoeff !== "bigint") {
+    throw new TautTrap("DecimalOverflow", `Expected bigint coeff, got ${safePreview(aCoeff)}`);
+  }
   assertDecimal53Scale(scale);
   return finalizeDecimal53Big(aCoeff, nominalMin, nominalMax);
 }
 
 export const DecimalBig = {
+  MAX_DIGITS: DECIMAL_BIG_MAX_DIGITS,
   assertScale: assertDecimalBigScale,
   parseLiteral: parseDecimalBigLiteral,
   parseString: parseDecimalBigString,
@@ -1264,7 +1435,7 @@ export const DecimalBig = {
 /** Rejects NaN and ±Infinity, canonicalizes -0.0 to +0.0. */
 export function finiteFloat(n: number): number {
   if (typeof n !== "number" || !Number.isFinite(n)) {
-    throw new TautTrap("NonFiniteFloat", `Non-finite float value: ${n}`);
+    throw new TautTrap("NonFiniteFloat", `Non-finite float value: ${safePreview(n)}`);
   }
   return n === 0 ? 0 : n;
 }
@@ -1358,7 +1529,7 @@ function assertMathInt(x: unknown, role: string): asserts x is MathInt {
   if (!(x instanceof MathInt)) {
     throw new TautTrap(
       "ContractTypeMismatch",
-      `Expected MathInt for ${role}, got ${x instanceof MathDecimal ? `MathDecimal(${x.scale})` : typeof x}`,
+      `Expected MathInt for ${role}, got ${x instanceof MathDecimal ? `MathDecimal(${x.scale})` : safePreview(x)}`,
     );
   }
 }
@@ -1367,7 +1538,7 @@ function assertMathDecimal(x: unknown, role: string): asserts x is MathDecimal {
   if (!(x instanceof MathDecimal)) {
     throw new TautTrap(
       "ContractTypeMismatch",
-      `Expected MathDecimal for ${role}, got ${x instanceof MathInt ? "MathInt" : typeof x}`,
+      `Expected MathDecimal for ${role}, got ${x instanceof MathInt ? "MathInt" : safePreview(x)}`,
     );
   }
 }
@@ -1405,17 +1576,32 @@ export class MathInt {
       return new MathInt(value, domain);
     }
     if (typeof value !== "number" || !Number.isSafeInteger(value)) {
-      throw new TautTrap("IntOverflow", `MathInt.of requires exact safe integer or bigint, got ${value}`);
+      throw new TautTrap(
+        "IntOverflow",
+        `MathInt.of requires exact safe integer or bigint, got ${safePreview(value)}`,
+      );
     }
     return new MathInt(BigInt(value), domain);
   }
 
   static fromBigInt(value: bigint, domain?: string | undefined): MathInt {
+    if (typeof value !== "bigint") {
+      throw new TautTrap(
+        "ContractTypeMismatch",
+        `MathInt.fromBigInt requires bigint, got ${safePreview(value)}`,
+      );
+    }
     return new MathInt(value, domain);
   }
 
   static fromNumber(value: number, domain?: string | undefined): MathInt {
     return MathInt.of(value, domain);
+  }
+
+  /** Explicit `Domain.from_int` contract conversion. */
+  static fromInt(x: MathInt, domain: string): MathInt {
+    assertMathInt(x, "operand");
+    return new MathInt(x.value, domain);
   }
 
   /** Explicit domain conversion (never implicit). */
@@ -1526,7 +1712,13 @@ export class MathInt {
 
 /**
  * Exact fixed-scale mathematical decimal for contract / `--runtime-check-specs` evaluation.
- * Strictly enforces scale matching and domain typing, and never mixes with MathInt.
+ *
+ * Domain & scale rules (SPEC §3.2 & Phase 0A clarification #8):
+ * - `+`, `-`, `==`, `<`, `<=`, `>`, `>=` require identical scale AND identical domain tag.
+ * - `mulInt`, `mul`, `div`, and `rescale` accept base or domain operands and ALWAYS return
+ *   a raw un-domained `MathDecimal(s_out)` (`domain: undefined`) unless a caller explicitly
+ *   narrows/tags via `MathDecimal.fromDecimal(...)` or `.asDomain(...)`.
+ * - Never mixes with `MathInt`.
  */
 export class MathDecimal {
   readonly kind = "MathDecimal" as const;
@@ -1550,7 +1742,7 @@ export class MathDecimal {
     if (typeof coeff !== "number" || !Number.isSafeInteger(coeff)) {
       throw new TautTrap(
         "DecimalOverflow",
-        `MathDecimal.of requires exact safe integer or bigint coeff, got ${coeff}`,
+        `MathDecimal.of requires exact safe integer or bigint coeff, got ${safePreview(coeff)}`,
       );
     }
     return new MathDecimal(BigInt(coeff), scale, domain);
@@ -1574,7 +1766,20 @@ export class MathDecimal {
     return new MathDecimal(coeff, expectedScale, domain);
   }
 
-  /** Explicit domain conversion (e.g. InvoiceUsd.from_decimal(...)). */
+  /** Explicit `Domain.from_decimal` contract conversion (checks scale equality). */
+  static fromDecimal(d: MathDecimal, expectedScale: number, domain: string): MathDecimal {
+    assertMathDecimal(d, "operand");
+    assertDecimalBigScale(expectedScale);
+    if (d.scale !== expectedScale) {
+      throw new TautTrap(
+        "ScaleMismatch",
+        `${domain}.from_decimal scale mismatch: expected ${expectedScale}, got ${d.scale}`,
+      );
+    }
+    return new MathDecimal(d.coeff, d.scale, domain);
+  }
+
+  /** Explicit domain conversion (e.g. `InvoiceUsd.from_decimal(...)`). */
   asDomain(domain: string | undefined): MathDecimal {
     return new MathDecimal(this.coeff, this.scale, domain);
   }
@@ -1619,53 +1824,52 @@ export class MathDecimal {
     return new MathDecimal(a.coeff < 0n ? -a.coeff : a.coeff, a.scale, a.domain);
   }
 
-  /** Multiplies MathDecimal(s) by MathInt, producing raw MathDecimal(s) (or optional outDomain). */
-  static mulInt(a: MathDecimal, n: MathInt, outDomain?: string | undefined): MathDecimal {
+  /**
+   * Multiplies `MathDecimal(s)` (base or domain) by `MathInt` (base or domain),
+   * returning a raw un-domained `MathDecimal(s)` (narrow explicitly via `fromDecimal`).
+   */
+  static mulInt(a: MathDecimal, n: MathInt): MathDecimal {
     assertMathDecimal(a, "lhs");
     assertMathInt(n, "rhs");
-    return new MathDecimal(a.coeff * n.value, a.scale, outDomain);
+    return new MathDecimal(a.coeff * n.value, a.scale, undefined);
   }
 
-  /** Explicit rescaled multiplication with rounding in unbounded MathDecimal. */
-  static mul(
-    a: MathDecimal,
-    b: MathDecimal,
-    sOut: number,
-    mode: RoundingMode,
-    outDomain?: string | undefined,
-  ): MathDecimal {
+  /**
+   * Explicit rescaled multiplication with rounding in unbounded `MathDecimal`.
+   * Accepts base or domain operands and returns a raw un-domained `MathDecimal(sOut)`.
+   */
+  static mul(a: MathDecimal, b: MathDecimal, sOut: number, mode: RoundingMode): MathDecimal {
     assertMathDecimal(a, "lhs");
     assertMathDecimal(b, "rhs");
     assertDecimalBigScale(sOut);
+    assertRoundingMode(mode);
     const coeff = decimalBigMul(a.coeff, a.scale, b.coeff, b.scale, sOut, mode);
-    return new MathDecimal(coeff, sOut, outDomain);
+    return new MathDecimal(coeff, sOut, undefined);
   }
 
-  /** Explicit rescaled division with rounding in unbounded MathDecimal; traps DivByZero. */
-  static div(
-    a: MathDecimal,
-    b: MathDecimal,
-    sOut: number,
-    mode: RoundingMode,
-    outDomain?: string | undefined,
-  ): MathDecimal {
+  /**
+   * Explicit rescaled division with rounding in unbounded `MathDecimal`; traps `DivByZero`.
+   * Accepts base or domain operands and returns a raw un-domained `MathDecimal(sOut)`.
+   */
+  static div(a: MathDecimal, b: MathDecimal, sOut: number, mode: RoundingMode): MathDecimal {
     assertMathDecimal(a, "lhs");
     assertMathDecimal(b, "rhs");
     assertDecimalBigScale(sOut);
+    assertRoundingMode(mode);
     const coeff = decimalBigDiv(a.coeff, a.scale, b.coeff, b.scale, sOut, mode);
-    return new MathDecimal(coeff, sOut, outDomain);
+    return new MathDecimal(coeff, sOut, undefined);
   }
 
-  static rescale(
-    a: MathDecimal,
-    sOut: number,
-    mode: RoundingMode,
-    outDomain?: string | undefined,
-  ): MathDecimal {
+  /**
+   * Explicit rescaling in unbounded `MathDecimal`.
+   * Accepts base or domain operands and returns a raw un-domained `MathDecimal(sOut)`.
+   */
+  static rescale(a: MathDecimal, sOut: number, mode: RoundingMode): MathDecimal {
     assertMathDecimal(a, "operand");
     assertDecimalBigScale(sOut);
+    assertRoundingMode(mode);
     const coeff = decimalBigRescale(a.coeff, a.scale, sOut, mode);
-    return new MathDecimal(coeff, sOut, outDomain);
+    return new MathDecimal(coeff, sOut, undefined);
   }
 
   static eq(a: MathDecimal, b: MathDecimal): boolean {
@@ -1705,6 +1909,6 @@ export function mathEq(a: MathInt | MathDecimal, b: MathInt | MathDecimal): bool
   }
   throw new TautTrap(
     "ContractTypeMismatch",
-    `Cannot compare incompatible specification numeric types`,
+    "Cannot compare incompatible specification numeric types",
   );
 }

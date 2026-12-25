@@ -1,122 +1,167 @@
 /**
  * Taut Phase 0A — Exact Numeric & Semantic Kernel Entrypoint.
  * Reference specification: SPEC.md (v3.3, Frozen Phase-0 Baseline) §3.2–§3.3.
+ *
+ * Re-exports the canonical implementations from `errors.ts`, `numerics.ts`, and `primitives.ts`.
  */
 
-export const MAX_SAFE_INT = 9_007_199_254_740_991; // 2^53 - 1
-export const MIN_SAFE_INT = -9_007_199_254_740_991;
-export const MAX_INT32 = 2_147_483_647;
-export const MIN_INT32 = -2_147_483_648;
-export const ARRAY_MAX_LEN = 4_294_967_295; // 2^32 - 1
+export {
+  ARRAY_MAX_LEN,
+  DECIMAL53_MAX_SCALE,
+  DECIMAL53_MAX_SIGNIFICANT_DIGITS,
+  DECIMAL53_MIN_SCALE,
+  DECIMAL_BIG_MAX_DIGITS,
+  MAX_INT32,
+  MAX_INT32_BIG,
+  MAX_SAFE_INT,
+  MAX_SAFE_INT_BIG,
+  MIN_INT32,
+  MIN_INT32_BIG,
+  MIN_SAFE_INT,
+  MIN_SAFE_INT_BIG,
+  TautTrap,
+  safePreview,
+  type RoundingMode,
+} from "./errors.ts";
 
-export type RoundingMode = "HalfEven" | "Floor" | "Ceil" | "Trunc";
+export {
+  Decimal53,
+  DecimalBig,
+  FiniteFloat,
+  Float64,
+  Int,
+  Int32,
+  MathDecimal,
+  MathInt,
+  TautBigInt,
+  WrapInt32,
+  assertDecimal53Scale,
+  assertDecimalBigScale,
+  assertRoundingMode,
+  bigIntAbs,
+  bigIntAdd,
+  bigIntDiv,
+  bigIntDivEuclid,
+  bigIntMul,
+  bigIntNeg,
+  bigIntRem,
+  bigIntRemEuclid,
+  bigIntSub,
+  bigIntToInt32,
+  bigIntToInt53,
+  canonicalizeZero,
+  checkDecimal53Coeff,
+  checkInt32,
+  checkInt32 as checkedInt32,
+  checkInt53,
+  checkInt53 as checkedInt53,
+  checkNominalBounds,
+  checkNominalBoundsBig,
+  decimal53Abs,
+  decimal53Add,
+  decimal53Div,
+  decimal53DivBigRef,
+  decimal53Mul,
+  decimal53MulBigRef,
+  decimal53MulInt,
+  decimal53Narrow,
+  decimal53Neg,
+  decimal53Rescale,
+  decimal53Sub,
+  decimalBigAbs,
+  decimalBigAdd,
+  decimalBigDiv,
+  decimalBigMul,
+  decimalBigMulInt,
+  decimalBigNeg,
+  decimalBigRescale,
+  decimalBigSub,
+  decimalBigToDecimal53,
+  domainFromDecimal53,
+  domainFromInt53,
+  finiteFloat,
+  finiteFloatAbs,
+  finiteFloatAdd,
+  finiteFloatCmp,
+  finiteFloatDiv,
+  finiteFloatEq,
+  finiteFloatMul,
+  finiteFloatNeg,
+  finiteFloatSub,
+  float64TotalCmp,
+  formatDecimal53,
+  formatDecimalBig,
+  int32Abs,
+  int32Add,
+  int32Div,
+  int32DivEuclid,
+  int32Mul,
+  int32Neg,
+  int32Rem,
+  int32RemEuclid,
+  int32Sub,
+  intAbs,
+  intAdd,
+  intDiv,
+  intDivEuclid,
+  intMul,
+  intNarrow,
+  intNeg,
+  intRem,
+  intRemEuclid,
+  intSub,
+  mathEq,
+  parseDecimal53Literal,
+  parseDecimal53String,
+  parseDecimalBigLiteral,
+  parseDecimalBigString,
+  roundBigDiv,
+  roundSafeIntDiv,
+  wrapInt32,
+  wrapInt32Add,
+  wrapInt32BitAnd,
+  wrapInt32BitNot,
+  wrapInt32BitOr,
+  wrapInt32BitXor,
+  wrapInt32Div,
+  wrapInt32Mul,
+  wrapInt32Neg,
+  wrapInt32Rem,
+  wrapInt32Rotl,
+  wrapInt32Rotr,
+  wrapInt32Shl,
+  wrapInt32ShrArith,
+  wrapInt32ShrLogic,
+  wrapInt32Sub,
+} from "./numerics.ts";
 
-export class TautTrap extends Error {
-  readonly kind: string;
-  constructor(kind: string, message: string) {
-    super(message);
-    this.name = "TautTrap";
-    this.kind = kind;
-  }
-}
-
-/** Canonicalizes -0 to +0 while enforcing 53-bit checked Int bounds. */
-export function checkedInt53(n: number): number {
-  if (!Number.isSafeInteger(n)) {
-    throw new TautTrap("IntOverflow", `Int53 overflow: ${n}`);
-  }
-  return n === 0 ? 0 : n;
-}
-
-/** Checked 32-bit signed integer with -0 canonicalization. */
-export function checkedInt32(n: number): number {
-  if (!Number.isInteger(n) || n < MIN_INT32 || n > MAX_INT32) {
-    throw new TautTrap("Int32Overflow", `Int32 overflow: ${n}`);
-  }
-  return n === 0 ? 0 : n;
-}
-
-/** Truncating Int32 division: MIN_INT32 / -1 traps, div-by-zero traps, -0 -> 0. */
-export function int32Div(a: number, b: number): number {
-  if (b === 0) throw new TautTrap("DivByZero", "Int32 division by zero");
-  if (a === MIN_INT32 && b === -1) {
-    throw new TautTrap("Int32Overflow", "Int32.MIN / -1 overflow");
-  }
-  return checkedInt32(Math.trunc(a / b));
-}
-
-/** Truncating Int32 remainder: MIN_INT32 % -1 == 0 (matches JS & WASM), -0 -> 0. */
-export function int32Rem(a: number, b: number): number {
-  if (b === 0) throw new TautTrap("DivByZero", "Int32 remainder by zero");
-  if (a === MIN_INT32 && b === -1) return 0;
-  const r = a % b;
-  return r === 0 ? 0 : r;
-}
-
-/** Exact BigInt division with explicit rounding mode (num / den, den !== 0n). */
-export function roundBigDiv(num: bigint, den: bigint, mode: RoundingMode): bigint {
-  if (den === 0n) throw new TautTrap("DivByZero", "Decimal division by zero");
-  let n = num;
-  let d = den;
-  if (d < 0n) {
-    n = -n;
-    d = -d;
-  }
-  const q = n / d; // truncates toward zero
-  const r = n % d; // same sign as n
-  if (r === 0n) return q;
-
-  switch (mode) {
-    case "Trunc":
-      return q;
-    case "Floor":
-      return r < 0n ? q - 1n : q;
-    case "Ceil":
-      return r > 0n ? q + 1n : q;
-    case "HalfEven": {
-      const absR2 = (r < 0n ? -r : r) * 2n;
-      if (absR2 < d) return q;
-      if (absR2 > d) return r > 0n ? q + 1n : q - 1n;
-      // Exact half tie: round to even
-      return q % 2n === 0n ? q : r > 0n ? q + 1n : q - 1n;
-    }
-  }
-}
-
-/**
- * Exact Decimal53 division (a at scale sA, divisor b at scale sB -> scale sOut).
- * SPEC §3.2: uses fast number path ONLY when |a * 10^k| <= 2^53 - 1 using exact
- * integer quotient & remainder (never float quotient!), falling back to BigInt otherwise.
- */
-export function decimal53Div(
-  aCoeff: number,
-  sA: number,
-  bCoeff: number,
-  sB: number,
-  sOut: number,
-  mode: RoundingMode,
-  nominalMin = MIN_SAFE_INT,
-  nominalMax = MAX_SAFE_INT,
-): number {
-  if (bCoeff === 0) throw new TautTrap("DivByZero", "Decimal53 division by zero");
-  const shift = sOut + sB - sA;
-  let resultBig: bigint;
-  if (shift >= 0) {
-    const pow10 = 10n ** BigInt(shift);
-    const num = BigInt(aCoeff) * pow10;
-    resultBig = roundBigDiv(num, BigInt(bCoeff), mode);
-  } else {
-    const pow10 = 10n ** BigInt(-shift);
-    const den = BigInt(bCoeff) * pow10;
-    resultBig = roundBigDiv(BigInt(aCoeff), den, mode);
-  }
-  if (resultBig < BigInt(MIN_SAFE_INT) || resultBig > BigInt(MAX_SAFE_INT)) {
-    throw new TautTrap("DecimalOverflow", `Decimal53 representation overflow: ${resultBig}`);
-  }
-  const res = Number(resultBig);
-  const canon = res === 0 ? 0 : res;
-  if (canon < nominalMin || canon > nominalMax) {
-    throw new TautTrap("DomainBoundViolation", `Decimal53 nominal bound violation: ${canon}`);
-  }
-  return canon;
-}
+export {
+  ArrayBuilder,
+  TEXT_DEFAULT_INGRESS_MAX_UTF16,
+  TautArray,
+  Text,
+  arrayBuild,
+  arrayConcat,
+  arrayCopyDense,
+  arrayFold,
+  arrayGet,
+  arrayLen,
+  arrayMap,
+  arrayPush,
+  arraySet,
+  arraySlice,
+  assertDenseArray,
+  assertWellFormed,
+  checkArrayConcatLength,
+  checkArrayIndex,
+  checkArrayPushLength,
+  textAssertWellFormed,
+  textCompareScalar,
+  textCompareUtf16,
+  textConcat,
+  textEq,
+  textIsEmpty,
+  textScalarCount,
+  textUtf16Len,
+  textUtf8ByteLen,
+} from "./primitives.ts";
