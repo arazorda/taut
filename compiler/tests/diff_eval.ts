@@ -1220,6 +1220,264 @@ pub export fn start(x: Qty) -> Qty uses {} =
       expectStatus: "trap",
       expectTrapKind: "DomainBoundViolation",
     },
+
+    // --- 13. Astra c60 Sign-Off: Sequence.tt L->R per-element coercion (all 6 forms) ---
+    {
+      id: "domain/seq-struct-first",
+      group: "domain",
+      src: `module Sequence
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct Pair { d: D, n: Int }
+pub export fn struct_first(x: D) -> Int uses {} = {
+  let _ = Pair { d: x + x, n: 1 / 0 }
+  1
+}
+`,
+      fn: "Sequence.struct_first",
+      args: [vDomain("Sequence", "D", vInt(6))],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/seq-variant-first",
+      group: "domain",
+      src: `module Sequence
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub type Choice = | Both(D, Int) | Named { d: D, n: Int }
+pub export fn variant_first(x: D) -> Int uses {} = {
+  let _ = Both(x + x, 1 / 0)
+  1
+}
+`,
+      fn: "Sequence.variant_first",
+      args: [vDomain("Sequence", "D", vInt(6))],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/seq-record-first",
+      group: "domain",
+      src: `module Sequence
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub type Choice = | Both(D, Int) | Named { d: D, n: Int }
+pub export fn record_first(x: D) -> Int uses {} = {
+  let _ = Named { d: x + x, n: 1 / 0 }
+  1
+}
+`,
+      fn: "Sequence.record_first",
+      args: [vDomain("Sequence", "D", vInt(6))],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/seq-array-first",
+      group: "domain",
+      src: `module Sequence
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn array_first(x: D) -> Int uses {} = {
+  let _: Array(D) = [x + x, D.from_int(1 / 0)]
+  1
+}
+`,
+      fn: "Sequence.array_first",
+      args: [vDomain("Sequence", "D", vInt(6))],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/seq-anon-record-first",
+      group: "domain",
+      src: `module Sequence
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub export fn anon_first(x: D) -> Int uses {} = {
+  let _: { d: D, n: Int } = { d: x + x, n: 1 / 0 }
+  1
+}
+`,
+      fn: "Sequence.anon_first",
+      args: [vDomain("Sequence", "D", vInt(6))],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/seq-closure-first",
+      group: "domain",
+      src: `module Sequence
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub export fn closure_first(x: D) -> Int uses {} = {
+  let g: fn(D, Int) -> Int = fn(a: D, n: Int) => n
+  g(x + x, 1 / 0)
+}
+`,
+      fn: "Sequence.closure_first",
+      args: [vDomain("Sequence", "D", vInt(6))],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/seq-abandoned-array-ok",
+      group: "domain",
+      src: `module Sequence
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub export fn abandoned_array(x: D) -> Int uses {} = {
+  let _ = [x + x]
+  1
+}
+`,
+      fn: "Sequence.abandoned_array",
+      args: [vDomain("Sequence", "D", vInt(6))],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/seq-caught-trap-before-fail",
+      group: "domain",
+      src: `module Sequence
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct Pair { d: D, n: Int }
+pub error Boom = | Boom
+fn bad() -> Int fails Boom = { fail Boom }
+pub export fn caught(x: D) -> Int uses {} = {
+  try {
+    let _ = Pair { d: x + x, n: bad()? }
+    1
+  } catch { Boom => 99 }
+}
+`,
+      fn: "Sequence.caught",
+      args: [vDomain("Sequence", "D", vInt(6))],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+
+    // --- 14. Opus N4 (unannotated D~ tuples & fold inits) & Neon P1 (fold step opaque param) ---
+    {
+      id: "domain/unannotated-tuple-tilde-ok",
+      group: "domain",
+      src: `module OpusN4.Tup
+level L3
+realm shared
+pub domain Qty = Int in 0..=100
+pub export fn main(n: Int) -> Int = {
+  let a = Qty.from_int(n)
+  let t = (a + a, 1)
+  t.1
+}
+`,
+      fn: "OpusN4.Tup.main",
+      args: [vInt(60)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/unannotated-tuple-destr-tilde-ok",
+      group: "domain",
+      src: `module OpusN4.TupDestr
+level L3
+realm shared
+pub domain Qty = Int in 0..=100
+pub export fn main(n: Int) -> Int = {
+  let a = Qty.from_int(n)
+  let (x, y) = (a + a, 1)
+  y
+}
+`,
+      fn: "OpusN4.TupDestr.main",
+      args: [vInt(60)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/unannotated-fold-init-tilde-ok",
+      group: "domain",
+      src: `module OpusN4.Fold
+level L3
+realm shared
+import Core.Array
+pub domain Qty = Int in 0..=100
+pub export fn main(n: Int) -> Int = {
+  let a = Qty.from_int(n)
+  let r = Array.fold([1], init: a + a, step: fn(acc, x) => a)
+  1
+}
+`,
+      fn: "OpusN4.Fold.main",
+      args: [vInt(60)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/unannotated-tuple-match-eq-tilde-ok",
+      group: "domain",
+      src: `module OpusN4.MatchEq
+level L3
+realm shared
+pub domain Qty = Int in 0..=100
+pub export fn main(n: Int) -> Bool = {
+  let a = Qty.from_int(n)
+  let m = match (a + a, n) { (_, k) => k, }
+  m == n && (a + a, 1) == (a + a, 1)
+}
+`,
+      fn: "OpusN4.MatchEq.main",
+      args: [vInt(60)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/fold-step-explicit-opaque-param-trap",
+      group: "domain",
+      src: `module NeonP1.FoldOpaque
+level L3
+realm shared
+import Core.Array
+import Core.Text
+pub opaque type Id = Text
+  invariant !Text.is_empty(self)
+pub export fn main() -> Int = {
+  let _: Id = Array.fold([1], init: "", step: fn(acc: Id, _: Int) => acc)
+  0
+}
+`,
+      fn: "NeonP1.FoldOpaque.main",
+      args: [],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/fold-step-explicit-opaque-param-empty-arr-trap",
+      group: "domain",
+      src: `module NeonP1.FoldOpaqueEmpty
+level L3
+realm shared
+import Core.Array
+import Core.Text
+pub opaque type Id = Text
+  invariant !Text.is_empty(self)
+pub export fn main() -> Int = {
+  let xs: Array(Int) = []
+  let _: Id = Array.fold(xs, init: "", step: fn(acc: Id, _: Int) => acc)
+  0
+}
+`,
+      fn: "NeonP1.FoldOpaqueEmpty.main",
+      args: [],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
   ];
 }
 

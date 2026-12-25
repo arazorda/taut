@@ -1550,6 +1550,201 @@ pub fn f(x: Int, c: Lib.Color) -> Int fails Lib.Err = {
     );
   }
 
+  // ---------------------------------------------------------------------------
+  // Section H: Astra c60 (#593/#594) Permanent 3-Way Regressions
+  // ---------------------------------------------------------------------------
+  const spillSrc = `module Spill
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn accept(d: D, n: Int) -> Int = n
+fn outer(a: Int, b: Int) -> Int = b
+pub export fn nested(x: D) -> Int uses {} = outer(a: 1 / 0, b: accept(d: x + x, n: 1))
+pub export fn binary(x: D) -> Int uses {} = (1 / 0) + accept(d: x + x, n: 1)
+pub export fn branch(x: D) -> Int uses {} = if x == D.zero { accept(d: x + x, n: 1) } else { 2 }
+pub export fn shortc(x: D) -> Int uses {} = if x == D.zero && accept(d: x + x, n: 1) == 1 { 0 } else { 2 }
+pub export fn ternary(x: D) -> Int uses {} = 1 + (if x == D.zero { accept(d: x + x, n: 1) } else { 2 })
+pub export fn annotated(x: D) -> Int uses {}
+  ensures {
+    let pair: (D, Int) = (x + x, 1)
+    pair.1 == 1
+  }
+= 1
+pub export fn guarded(x: D) -> Int uses {}
+  requires {
+    let pair: (D, Int) = (x, 1)
+    pair.1 == 1
+  }
+= 1
+`;
+  const spillCases: Array<[string, number, boolean]> = [
+    ["nested", 6, false],
+    ["binary", 6, false],
+    ["branch", 6, false],
+    ["branch", 0, false],
+    ["shortc", 6, false],
+    ["ternary", 6, false],
+    ["annotated", 5, true],
+    ["annotated", 6, true],
+    ["guarded", 5, true],
+  ];
+  for (const [fn, x, specs] of spillCases) {
+    add(`astra-c60/spill-${fn}-${x}`, (b) =>
+      run3WayCase(b, `astra-c60/spill-${fn}-${x}`, spillSrc, fn, [vDomain("Spill", "D", vInt(x))], { isExport: true, specs }),
+    );
+  }
+
+  const seqSrc = `module Sequence
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub struct Pair { d: D, n: Int }
+pub type Choice = | Both(D, Int) | Named { d: D, n: Int }
+pub export fn struct_first(x: D) -> Int uses {} = {
+  let _ = Pair { d: x + x, n: 1 / 0 }
+  1
+}
+pub export fn variant_first(x: D) -> Int uses {} = {
+  let _ = Both(x + x, 1 / 0)
+  1
+}
+pub export fn record_first(x: D) -> Int uses {} = {
+  let _ = Named { d: x + x, n: 1 / 0 }
+  1
+}
+pub export fn array_first(x: D) -> Int uses {} = {
+  let _: Array(D) = [x + x, D.from_int(1 / 0)]
+  1
+}
+pub export fn anon_first(x: D) -> Int uses {} = {
+  let _: { d: D, n: Int } = { d: x + x, n: 1 / 0 }
+  1
+}
+pub export fn closure_first(x: D) -> Int uses {} = {
+  let g: fn(D, Int) -> Int = fn(a: D, n: Int) => n
+  g(x + x, 1 / 0)
+}
+pub export fn abandoned_array(x: D) -> Int uses {} = {
+  let _ = [x + x]
+  1
+}
+pub error Boom = | Boom
+fn bad() -> Int fails Boom = { fail Boom }
+pub export fn caught(x: D) -> Int uses {} = {
+  try {
+    let _ = Pair { d: x + x, n: bad()? }
+    1
+  } catch { Boom => 99 }
+}
+`;
+  for (const fn of ["struct_first", "variant_first", "record_first", "array_first", "anon_first", "closure_first", "abandoned_array", "caught"]) {
+    add(`astra-c60/sequence-${fn}`, (b) =>
+      run3WayCase(b, `astra-c60/sequence-${fn}`, seqSrc, fn, [vDomain("Sequence", "D", vInt(6))], { isExport: true, specs: false }),
+    );
+  }
+
+  const invChainSrc = `module InvChain\nlevel L1\nrealm shared\nfn leaf(n: Int) -> Bool requires n > 0 = true\nfn helper(n: Int) -> Bool = leaf(n: n)\npub struct S { n: Int }\n  invariant helper(n: self.n)\npub export fn wrap(n: Int) -> Int uses {} = {\n  let _ = S { n: n }\n  1\n}\n`;
+  add("astra-c60/inv-chain-bad", (b) => run3WayCase(b, "astra-c60/inv-chain-bad", invChainSrc, "wrap", [vInt(0)], { isExport: true, specs: false }));
+  add("astra-c60/inv-chain-ok", (b) => run3WayCase(b, "astra-c60/inv-chain-ok", invChainSrc, "wrap", [vInt(1)], { isExport: true, specs: false }));
+
+  const invMathSrc = `module InvMath\nlevel L1\nrealm shared\nfn helper(n: Int) -> Bool = n + n >= n\npub struct S { n: Int }\n  invariant helper(n: self.n)\npub export fn wrap(n: Int) -> Int uses {} = {\n  let _ = S { n: n }\n  1\n}\n`;
+  add("astra-c60/inv-math-max", (b) => run3WayCase(b, "astra-c60/inv-math-max", invMathSrc, "wrap", [vInt(9007199254740991)], { isExport: true, specs: false }));
+
+  const invPostSrc = `module InvPost\nlevel L1\nrealm shared\nfn helper(n: Int) -> Bool ensures n > 0 = true\npub struct S { n: Int }\n  invariant helper(n: self.n)\npub export fn wrap(n: Int) -> Int uses {} = {\n  let _ = S { n: n }\n  1\n}\n`;
+  add("astra-c60/inv-post-suppress", (b) => run3WayCase(b, "astra-c60/inv-post-suppress", invPostSrc, "wrap", [vInt(0)], { isExport: true, specs: true }));
+
+  add("astra-c60/inv-xmod-chain", async (b) => {
+    const libSrc = `module Lib\nlevel L1\nrealm shared\npub fn leaf(n: Int) -> Bool\n  requires n > 0\n= true\npub fn helper(n: Int) -> Bool = leaf(n: n)\npub fn math_ok(n: Int) -> Bool = n + n >= n\n`;
+    const appSrc = `module App\nlevel L1\nrealm shared\nimport Lib\npub struct WrapX { n: Int }\n  invariant Lib.helper(n: self.n)\npub struct WrapM { n: Int }\n  invariant Lib.math_ok(n: self.n)\npub export fn call_bad(n: Int) -> Int uses {} = {\n  let _ = WrapX { n: n }\n  1\n}\npub export fn call_math(n: Int) -> Int uses {} = {\n  let _ = WrapM { n: n }\n  1\n}\n`;
+    const proj = makeTempDir("inv-xmod-");
+    mkdirSync(join(proj, "src"), { recursive: true });
+    writeFileSync(join(proj, "src/Lib.tt"), libSrc);
+    writeFileSync(join(proj, "src/App.tt"), appSrc);
+    const outDir = join(proj, "out");
+    const br = runTautc(b, ["build", "--js", "--out", outDir, proj]);
+    assert(br.signal === null && br.status === 0, `inv-xmod build failed: ${(br.stderr || br.stdout).slice(0, 200)}`);
+    const mod = (await import(`${pathToFileURL(join(outDir, "App.mjs")).href}?v=${Date.now()}-${seq++}`)) as {
+      call_bad: (n: number) => { ok: boolean; value?: number; error?: { kind?: string } };
+      call_math: (n: number) => { ok: boolean; value?: number; error?: { kind?: string } };
+    };
+    let badKind = "ok";
+    try {
+      const rBad = mod.call_bad(0);
+      badKind = rBad.ok ? "ok" : (rBad.error?.kind ?? "fail");
+    } catch (e) {
+      badKind = (e as { kind?: string }).kind ?? "throw";
+    }
+    assertEq(badKind, "PreconditionViolation", "inv-xmod call_bad(0) must trap PreconditionViolation");
+    const rOk = mod.call_bad(1);
+    assertEq(rOk.ok, true, "inv-xmod call_bad(1) must succeed");
+    const rMath = mod.call_math(9007199254740991);
+    assertEq(rMath.ok, true, "inv-xmod call_math(MAX_SAFE_INTEGER) must succeed in exact BigInt contract mode");
+  });
+
+  // =========================================================================
+  // Section I: #607 Final Freeze Sign-Off (Opus N1-N4, Neon P0-A/P0-B, 20k QCons)
+  // =========================================================================
+  const Q607 = `module Freeze607\nlevel L1\nrealm shared\nimport Core.Array\npub domain Qty = Int in 0..=100\nfn two(q: Qty, k: Int) -> Int = { k }\n`;
+  const n1Cases: Array<[string, string, TautValue[]]> = [
+    ["n1-and-call", `${Q607}pub export fn main(n: Int) -> Bool = {\n  let a = Qty.from_int(5)\n  n != 60 && two(q: a, k: 10 / (n - 60)) != 0\n}`, [vInt(60)]],
+    ["n1-and-call-ok", `${Q607}pub export fn main(n: Int) -> Bool = {\n  let a = Qty.from_int(5)\n  n != 60 && two(q: a, k: 10 / (n - 60)) != 0\n}`, [vInt(10)]],
+    ["n1-or-spread", `${Q607}pub struct S { q: Qty, k: Int }\npub export fn main(n: Int) -> Bool = {\n  let s = S { q: Qty.from_int(5), k: 1 }\n  n == 60 || (S { ..s, k: 10 / (n - 60) }).k != 0\n}`, [vInt(60)]],
+    ["n1-bin-left-trap", `${Q607}pub export fn main(n: Int) -> Int = {\n  let a = Qty.from_int(n)\n  1 / (n - n) + two(q: a + a, k: 1)\n}`, [vInt(60)]],
+    ["n2-map-tuple", `${Q607}pub export fn main(n: Int) -> Int = {\n  let a = Qty.from_int(n)\n  Array.len(Array.map([(a, 1)], fn(x) => x.1))\n}`, [vInt(60)]],
+    ["n2-all-tuple", `${Q607}pub export fn main(n: Int) -> Bool = {\n  let a = Qty.from_int(n)\n  Array.all([(a, 1)], fn(x) => x.1 == 1)\n}`, [vInt(60)]],
+    ["n4-unann-tuple", `${Q607}pub export fn main(n: Int) -> Int = {\n  let a = Qty.from_int(n)\n  let t = (a + a, 1)\n  t.1\n}`, [vInt(60)]],
+    ["n4-unann-fold", `${Q607}pub export fn main(n: Int) -> Int = {\n  let a = Qty.from_int(n)\n  let r = Array.fold([1], init: a + a, step: fn(acc, x) => a)\n  1\n}`, [vInt(60)]],
+    ["n4-narrow-ret-trap", `${Q607}fn start(n: Int) -> Qty = { let a = Qty.from_int(n)\n  a + a }\npub export fn main(n: Int) -> Int = {\n  let _ = start(n: n)\n  1\n}`, [vInt(60)]],
+    ["p0b-fold-inv-arr-init-pending", `${Q607}pub export fn main(n: Int) -> Int = {\n  let a = Qty.from_int(n)\n  let r = Array.fold([if n > 0 { 1 } else { 2 }, 3], init: if n > 0 { 10 } else { 20 }, invariant (i, acc) => i >= 0, step: fn(acc, x) => acc + x)\n  r\n}`, [vInt(10)]],
+    ["n3-nest-bad", `${Q607}pub type Nest(a) = | NN | NC(a, Nest((a, a)))\npub export fn main(n: Int) -> Int = {\n  let a = Qty.from_int(n)\n  let l: Nest(Qty) = NC(a, NC((a, a + a), NN))\n  match l { NN => 0, NC(x, r) => 1, }\n}`, [vInt(60)]],
+    ["n3-nest-ok", `${Q607}pub type Nest(a) = | NN | NC(a, Nest((a, a)))\npub export fn main(n: Int) -> Int = {\n  let a = Qty.from_int(n)\n  let l: Nest(Qty) = NC(a, NC((a, a + a), NN))\n  match l { NN => 0, NC(x, r) => 1, }\n}`, [vInt(10)]],
+    ["n3-nest-ret-bad", `${Q607}pub type Nest(a) = | NN | NC(a, Nest((a, a)))\npub export fn main(n: Int) -> Nest(Qty) = {\n  let a = Qty.from_int(n)\n  NC(a, NC((a, a + a), NN))\n}`, [vInt(60)]],
+    ["n3-nest-ret-ok", `${Q607}pub type Nest(a) = | NN | NC(a, Nest((a, a)))\npub export fn main(n: Int) -> Nest(Qty) = {\n  let a = Qty.from_int(n)\n  NC(a, NC((a, a + a), NN))\n}`, [vInt(10)]],
+  ];
+  for (const [id, src, cargs] of n1Cases) {
+    add(`c607/${id}`, (b) => run3WayCase(b, `c607/${id}`, src, "main", cargs, { isExport: true, specs: id.startsWith("p0b-") }));
+  }
+
+  add("c607/n3-deep-qcons-20k", async (b) => {
+    const src = `${Q607}pub type QL = | QNil | QCons(Qty, QL)\nfn len(l: QL, n: Int) -> Int = { match l { QNil => n, QCons(q, r) => len(l: r, n: n + 1), } }\nfn go(k: Int, q: Qty, acc: QL) -> QL = { if k == 0 { acc } else { go(k: k - 1, q: q, acc: QCons(q, acc)) } }\npub export fn one(n: Int) -> Int = {\n  let q = Qty.from_int(5)\n  let l: QL = go(k: n, q: q, acc: QNil)\n  len(l: l, n: 0)\n}\npub export fn fold(xs: Array(Int)) -> Int = {\n  let q = Qty.from_int(5)\n  len(l: Array.fold(xs, init: QNil, step: fn(acc, x) => QCons(q, acc)), n: 0)\n}\n`;
+    const outDir = makeTempDir("deep-qcons-");
+    const br = runTautc(b, ["build", "--js", "--stdin", "--out", outDir], src);
+    assert(br.signal === null && br.status === 0, `deep-qcons build failed: ${(br.stderr || br.stdout).slice(0, 200)}`);
+    const mod = (await import(`${pathToFileURL(join(outDir, "Freeze607.mjs")).href}?v=${Date.now()}-${seq++}`)) as {
+      one: (n: number) => { ok: boolean; value?: number };
+      fold: (xs: number[]) => { ok: boolean; value?: number };
+    };
+    const r1 = mod.one(20000);
+    assertEq(r1.ok, true, "one(20000) must succeed");
+    assertEq(r1.value, 20000, "one(20000) must return 20000");
+    const r2 = mod.fold(Array(20000).fill(1));
+    assertEq(r2.ok, true, "fold(20000) must succeed");
+    assertEq(r2.value, 20000, "fold(20000) must return 20000");
+  });
+
+  add("c607/n3-nest-ingress", async (b) => {
+    const src = `${Q607}pub type Nest(a) = | NN | NC(a, Nest((a, a)))\npub struct SNest(a) { val: a, next: Array(SNest((a, a))) }\npub export fn takeNest(x: Nest(Qty)) -> Int = { match x { NN => 0, NC(v, r) => 1, } }\npub export fn takeSNest(x: SNest(Qty)) -> SNest(Qty) = { x }\n`;
+    const outDir = makeTempDir("nest-in-");
+    const br = runTautc(b, ["build", "--js", "--stdin", "--out", outDir], src);
+    assert(br.signal === null && br.status === 0, `nest-ingress build failed (or hung): ${(br.stderr || br.stdout).slice(0, 200)}`);
+    const mod = (await import(`${pathToFileURL(join(outDir, "Freeze607.mjs")).href}?v=${Date.now()}-${seq++}`)) as {
+      takeNest: (x: unknown) => { ok: boolean; value?: number; error?: { kind?: string } };
+      takeSNest: (x: unknown) => { ok: boolean; value?: unknown; error?: { kind?: string } };
+    };
+    const rOk = mod.takeNest({ tag: "NC", values: [10, { tag: "NC", values: [[20, 30], { tag: "NN" }] }] });
+    assertEq(rOk.ok, true, "takeNest ok deep must succeed");
+    assertEq(rOk.value, 1, "takeNest ok deep must return 1");
+    const rBadShallow = mod.takeNest({ tag: "NC", values: [101, { tag: "NN" }] });
+    assertEq(rBadShallow.ok, false, "takeNest bad shallow must fail boundary validation");
+    const rBadDeep = mod.takeNest({ tag: "NC", values: [10, { tag: "NC", values: [[20, 101], { tag: "NN" }] }] });
+    assertEq(rBadDeep.ok, false, "takeNest bad deep must fail boundary validation");
+    const rSOk = mod.takeSNest({ val: 10, next: [{ val: [20, 30], next: [] }] });
+    assertEq(rSOk.ok, true, "takeSNest ok round-trip must succeed");
+    const rSBad = mod.takeSNest({ val: 10, next: [{ val: [20, 101], next: [] }] });
+    assertEq(rSBad.ok, false, "takeSNest bad deep must fail boundary validation");
+  });
+
   return cases;
 }
 

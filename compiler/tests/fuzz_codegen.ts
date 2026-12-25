@@ -213,7 +213,7 @@ interface GenProg {
 function genProgram(idx: number, rng: Rng): GenProg {
   const modName = `Fuzz.P${idx}`;
   const hdr = `module ${modName}\nlevel L3\nrealm shared\nimport Core.Array\nimport Core.Decimal\n\n`;
-  const fam = idx % 14;
+  const fam = idx % 19;
 
   switch (fam) {
     case 0: {
@@ -437,7 +437,7 @@ pub export fn main(n: Int) -> Int
                   : `${hdr}pub domain Qty = Int in 0..=100\npub type QL = | Nil | Cons(Qty, QL)\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  let l: QL = Cons(a, Cons(a + a, Nil))\n  match l { Nil => 0, Cons(x, r) => 1, }\n}\n`;
       return { family: "nested-domain", modName, src, args: [vInt(n)] };
     }
-    default: {
+    case 13: {
       // Nested `?` inside match / tuple / short-circuit `&&`
       const n = rng.int(-2, 3);
       const shape = rng.int(0, 2);
@@ -449,6 +449,63 @@ pub export fn main(n: Int) -> Int
       const retTy = shape === 0 ? "(Int, Int)" : shape === 1 ? "(Int, (Int, Int))" : "Int";
       const src = `${hdr}pub error E =\n  | Bad\nfn chk(n: Int) -> Int fails E = {\n  if n < 0 { fail Bad }\n  n\n}\npub export fn main(n: Int) -> ${retTy} fails E uses {} = {\n  ${expr}\n}\n`;
       return { family: "nested-q-order", modName, src, args: [vInt(n)] };
+    }
+    case 14: {
+      // Domain-arg calls / struct spreads on RHS of `&&` / `||` (Opus N1 + Neon P0-A)
+      const n = rng.pick([10, 40, 60]);
+      const guard = rng.pick([60, 40, 0]);
+      const op = rng.pick(["&&", "||"]);
+      const cond = op === "&&" ? `n != ${guard}` : `n == ${guard}`;
+      const shape = rng.int(0, 2);
+      const body = shape === 0
+        ? `  let a = Qty.from_int(5)\n  ${cond} && two(q: a, k: 10 / (n - ${guard})) != 0`
+        : shape === 1
+          ? `  let a = Qty.from_int(5)\n  let s = S { q: a, k: 1 }\n  ${cond} ${op} (S { ..s, k: 10 / (n - ${guard}) }).k != 0`
+          : `  let a = Qty.from_int(n)\n  ${cond} ${op} two(q: a + a, k: 1) > 0`;
+      const fixedBody = shape === 0 ? body.replace("&& two(", `${op} two(`) : body;
+      const src = `${hdr}pub domain Qty = Int in 0..=100\npub struct S { q: Qty, k: Int }\nfn two(q: Qty, k: Int) -> Int = { k }\npub export fn main(n: Int) -> Bool uses {} = {\n${fixedBody}\n}\n`;
+      return { family: "sc-rhs-domain-call", modName, src, args: [vInt(n)] };
+    }
+    case 15: {
+      // Trapping left sibling in binary op with domain-arg call on RHS (Opus M4)
+      const n = rng.int(10, 80);
+      const divZero = rng.bool(0.6);
+      const lhs = divZero ? `1 / (n - n)` : `n + 1`;
+      const op = rng.pick(["+", "-", "*"]);
+      const src = `${hdr}pub domain Qty = Int in 0..=100\nfn two(q: Qty, k: Int) -> Int = { k }\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  (${lhs}) ${op} two(q: a + a, k: 1)\n}\n`;
+      return { family: "bin-left-trap", modName, src, args: [vInt(n)] };
+    }
+    case 16: {
+      // Tuples and domain calls inside `Array.map` / `Array.all` (Opus N2)
+      const n = rng.int(10, 80);
+      const k = rng.int(1, 5);
+      const shape = rng.int(0, 2);
+      const src = shape === 0
+        ? `${hdr}pub domain Qty = Int in 0..=100\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  Array.len(Array.map([(a, ${k})], fn(x) => x.1))\n}\n`
+        : shape === 1
+          ? `${hdr}pub domain Qty = Int in 0..=100\npub export fn main(n: Int) -> Bool uses {} = {\n  let a = Qty.from_int(n)\n  Array.all([(a, ${k}), (a, ${k})], fn(x) => x.1 == ${k})\n}\n`
+          : `${hdr}pub domain Qty = Int in 0..=100\nfn idq(q: Qty) -> Int = { if q > Qty.from_int(0) { 1 } else { 0 } }\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  Array.fold(Array.map([a, a], fn(x) => idq(q: x)), init: 0, step: fn(acc, y) => acc + y)\n}\n`;
+      return { family: "hof-nested-tuple-call", modName, src, args: [vInt(n)] };
+    }
+    case 17: {
+      // Unannotated out-of-range `D~` tuples & folds (Opus N4 / M3 / M5)
+      const n = rng.int(10, 80);
+      const shape = rng.int(0, 2);
+      const src = shape === 0
+        ? `${hdr}pub domain Qty = Int in 0..=100\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  let t = (a + a, ${n % 7})\n  t.1\n}\n`
+        : shape === 1
+          ? `${hdr}pub domain Qty = Int in 0..=100\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  let r = Array.fold([1, 2], init: a + a, step: fn(acc, x) => a)\n  1\n}\n`
+          : `${hdr}pub domain Qty = Int in 0..=100\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  let t: (Qty, Int) = (a + a, 1)\n  t.1\n}\n`;
+      return { family: "unann-out-of-range-tuple", modName, src, args: [vInt(n)] };
+    }
+    default: {
+      // Non-regular recursive `Nest(Qty)` (Opus N3)
+      const n = rng.int(10, 80);
+      const asRet = rng.bool(0.5);
+      const src = asRet
+        ? `${hdr}pub domain Qty = Int in 0..=100\npub type Nest(a) = | NN | NC(a, Nest((a, a)))\npub export fn main(n: Int) -> Nest(Qty) uses {} = {\n  let a = Qty.from_int(n)\n  NC(a, NC((a, a + a), NN))\n}\n`
+        : `${hdr}pub domain Qty = Int in 0..=100\npub type Nest(a) = | NN | NC(a, Nest((a, a)))\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  let l: Nest(Qty) = NC(a, NC((a, a + a), NN))\n  match l { NN => 0, NC(x, r) => 1, }\n}\n`;
+      return { family: "nonreg-nest-adt", modName, src, args: [vInt(n)] };
     }
   }
 }

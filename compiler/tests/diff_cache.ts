@@ -845,12 +845,58 @@ pub fn extra() -> Int = { 20 }
     buildProject(binPath, addProj, addOut, addCache, false);
     assert(existsSync(join(addOut, "consumer.mjs")), "non-Taut consumer.mjs must be preserved in outDir");
 
+    // 22. Astra cache-owner.py: per-artifact ownership checks across all 4 scenarios (#595)
+    for (const scenario of ["distinct-out", "same-out", "prune-map", "prune-no-cache-map"] as const) {
+      const oProj = join(workDir, `owner-${scenario}-proj`);
+      const oA = join(workDir, `owner-${scenario}-a`);
+      const oOut = join(workDir, `owner-${scenario}-out`);
+      const oCache = join(workDir, `owner-${scenario}-cache`);
+      mkdirSync(oA, { recursive: true });
+      mkdirSync(oOut, { recursive: true });
+      mkdirSync(oCache, { recursive: true });
+      writeFiles(oProj, {
+        "src/Keep.tt": `module Keep\nlevel L1\nrealm shared\npub export fn value() -> Int uses {} = { 1 }\n`,
+      });
+      if (scenario.includes("map")) {
+        buildProject(binPath, oProj, oOut, oCache, false);
+      }
+      writeFiles(oProj, {
+        "src/Old.tt": `module Old\nlevel L1\nrealm shared\npub export fn value() -> Int uses {} = { 2 }\n`,
+      });
+      buildProject(
+        binPath,
+        oProj,
+        scenario === "distinct-out" ? oA : oOut,
+        scenario.includes("map") ? null : oCache,
+        false,
+      );
+      const fixtures: Record<string, string> = {
+        "Old.mjs": "export const mine = true;\n",
+        "Old.mjs.map": "{\"version\":3,\"sources\":[\"mine.ts\"],\"names\":[],\"mappings\":\"AAAA\"}\n",
+        "consumer.mjs": "export const mine = 1;\n",
+      };
+      if (!scenario.includes("map")) {
+        fixtures["Old.d.ts"] = "export declare const mine: true;\n";
+        fixtures["Old.d.mts"] = "export declare const mine: true;\n";
+      }
+      for (const [fn, content] of Object.entries(fixtures)) {
+        writeFileSync(join(oOut, fn), content);
+      }
+      rmSync(join(oProj, "src/Old.tt"), { force: true });
+      buildProject(binPath, oProj, oOut, scenario.includes("no-cache") ? null : oCache, false);
+      for (const [fn, content] of Object.entries(fixtures)) {
+        const fp = join(oOut, fn);
+        assert(existsSync(fp), `${scenario}: handwritten ${fn} must be preserved`);
+        assertEq(readFileSync(fp, "utf8"), content, `${scenario}: handwritten ${fn} contents unchanged`);
+      }
+    }
+
     console.log(
       JSON.stringify(
         {
           status: "PASS",
           runtime: typeof Bun !== "undefined" ? `bun-${Bun.version}` : `node-${process.version}`,
-          tests: 21,
+          tests: 22,
           dagModules: 10,
           warmNoopMedianElapsedMs: Number(warmMedMs.toFixed(2)),
           warmNoopMedianWallMs: Number(warmWallMedMs.toFixed(2)),

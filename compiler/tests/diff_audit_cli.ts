@@ -889,6 +889,143 @@ pub export fn run(x: Int) -> Int uses { CapA, CapB } requires x >= 0 = {
         assert(after.includes("uses { CapA, CapB }"), `expected updated uses { CapA, CapB }:\n${after}`);
       },
     },
+
+    // 13. Astra fix-comments.py: inline comment, `-- } audit note`, and `fn name (` (#595)
+    {
+      id: "cli/check-fix-uses-inline-comment-brace-and-spaces",
+      run: (bin, workDir) => {
+        const cases: Array<{ name: string; fnHdr: string; usesLine: string; expectComment?: string }> = [
+          {
+            name: "inline",
+            fnHdr: "fn combine(x: Int) -> Int",
+            usesLine: "  uses { CapA, -- audit note\n  }",
+            expectComment: "-- audit note",
+          },
+          {
+            name: "brace",
+            fnHdr: "fn combine(x: Int) -> Int",
+            usesLine: "  uses { CapA, -- } audit note\n  }",
+            expectComment: "-- } audit note",
+          },
+          {
+            name: "spaces",
+            fnHdr: "fn combine (x: Int) -> Int",
+            usesLine: "  uses { CapA }",
+          },
+        ];
+        for (const tc of cases) {
+          const proj = join(workDir, `fix-cmt-${tc.name}`);
+          writeFiles(proj, {
+            "src/App/Mod.tt": `module App.Mod
+level L1
+realm server
+
+-- preserve top comment
+pub cap CapA in realm server
+pub cap CapB in realm server
+
+fn need_a() -> Int uses { CapA } = { 1 }
+fn need_b() -> Int uses { CapB } = { 2 }
+
+${tc.fnHdr}
+${tc.usesLine}
+  requires x >= 0
+= {
+  need_a() + need_b() + x
+}
+
+pub export fn run(x: Int) -> Int uses { CapA, CapB } requires x >= 0 = {
+  combine(x: x)
+}
+`,
+          });
+          const proc = runTautc(bin, ["check", "--fix", "--json", proj]);
+          assertEq(proc.signal, null, `${tc.name}: check --fix signal`);
+          const j = parseJsonOut<{ ok: boolean; fixed_files: string[] }>(proc.stdout, `${tc.name}: check --fix json`);
+          assertEq(j.ok, true, `${tc.name}: check --fix ok (out=${proc.stdout})`);
+          assert(j.fixed_files.length === 1, `${tc.name}: expected fixed_files length 1`);
+          const after = readFileSync(join(proj, "src/App/Mod.tt"), "utf8");
+          assert(after.includes("-- preserve top comment"), `${tc.name}: top comment lost`);
+          if (tc.expectComment) {
+            assert(after.includes(tc.expectComment), `${tc.name}: inline comment '${tc.expectComment}' lost:\n${after}`);
+          }
+          assert(after.includes("CapB"), `${tc.name}: CapB missing:\n${after}`);
+          // Re-checking post-fix must pass cleanly!
+          const re = runTautc(bin, ["check", "--json", proj]);
+          assertEq(re.status, 0, `${tc.name}: post-fix check exit (${re.stdout})`);
+        }
+      },
+    },
+
+    // 14. Neon B3: `>=` / `==` in `requires` before `uses { CapA }`, and `decreases` with `>=` (#609)
+    {
+      id: "cli/check-fix-cmp-eq-before-uses-and-decreases",
+      run: (bin, workDir) => {
+        const proj1 = join(workDir, "fix-req-before-uses");
+        writeFiles(proj1, {
+          "src/App/Mod.tt": `module App.Mod
+level L1
+realm server
+
+pub cap CapA in realm server
+pub cap CapB in realm server
+-- preserve comment
+fn need_a() -> Int uses { CapA } = { 1 }
+fn need_b() -> Int uses { CapB } = { 2 }
+
+fn combine(x: Int) -> Int
+  requires x >= 0
+  requires x == x
+  uses { CapA }
+= {
+  need_a() + need_b() + x
+}
+
+pub export fn run(x: Int) -> Int uses { CapA, CapB } requires x >= 0 = {
+  combine(x: x)
+}
+`,
+        });
+        const p1 = runTautc(bin, ["check", "--fix", "--json", proj1]);
+        assertEq(p1.signal, null, "req-before-uses signal");
+        const j1 = parseJsonOut<{ ok: boolean; fixed_files: string[] }>(p1.stdout, "req-before-uses json");
+        assertEq(j1.ok, true, `req-before-uses ok (out=${p1.stdout})`);
+        assert(j1.fixed_files.length === 1, "req-before-uses fixed_files length 1");
+        const a1 = readFileSync(join(proj1, "src/App/Mod.tt"), "utf8");
+        assert(a1.includes("uses { CapA, CapB }"), `req-before-uses expected single updated uses:\n${a1}`);
+        assertEq(a1.split("uses {").length - 1, 4, `req-before-uses must not insert duplicate uses:\n${a1}`);
+
+        const proj2 = join(workDir, "fix-decreases-ge");
+        writeFiles(proj2, {
+          "src/App/Mod.tt": `module App.Mod
+level L1
+realm server
+
+pub cap CapB in realm server
+-- preserve comment
+fn need_b() -> Int uses { CapB } = { 2 }
+
+fn countdown(x: Int) -> Int
+  decreases if x >= 0 { x } else { 0 }
+= {
+  if x <= 0 { need_b() } else { countdown(x: x - 1) }
+}
+
+pub export fn run(x: Int) -> Int uses { CapB } = {
+  countdown(x: x)
+}
+`,
+        });
+        const p2 = runTautc(bin, ["check", "--fix", "--json", proj2]);
+        assertEq(p2.signal, null, "decreases-ge signal");
+        const j2 = parseJsonOut<{ ok: boolean; fixed_files: string[] }>(p2.stdout, "decreases-ge json");
+        assertEq(j2.ok, true, `decreases-ge ok (out=${p2.stdout})`);
+        assert(j2.fixed_files.length === 1, "decreases-ge fixed_files length 1");
+        const a2 = readFileSync(join(proj2, "src/App/Mod.tt"), "utf8");
+        assert(a2.includes("uses { CapB }") && a2.includes("x >= 0"), `decreases-ge corrupted >=:\n${a2}`);
+        assert(a2.indexOf("uses { CapB }", a2.indexOf("fn countdown")) < a2.indexOf("decreases"), `uses must appear before decreases:\n${a2}`);
+      },
+    },
   ];
 }
 
