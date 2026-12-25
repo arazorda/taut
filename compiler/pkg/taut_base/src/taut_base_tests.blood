@@ -1,0 +1,131 @@
+namespace taut_base
+
+test "span and line index" {
+    let src: str = "alpha\nbeta €\ngamma"
+    let idx = LineIndex.build(src)
+    assert idx.line_col(src, 0u32) == LineCol { line: 1u32, col: 1u32 }
+    assert idx.line_col(src, 6u32) == LineCol { line: 2u32, col: 1u32 }
+    // '€' is 3 bytes at offset 11..14, column 6
+    assert idx.line_col(src, 11u32) == LineCol { line: 2u32, col: 6u32 }
+    assert idx.line_col(src, 15u32) == LineCol { line: 3u32, col: 1u32 }
+    assert idx.line_slice(src, 2u32) == "beta €"
+    let s = Span.merge(Span.new(FileId.new(0u32), 6u32, 10u32), Span.new(FileId.new(0u32), 2u32, 8u32))
+    assert s.start == 2u32
+    assert s.end == 10u32
+    assert s.len() == 8u32
+}
+
+test "interner deduplicates and resolves zero-copy" {
+    let it = Interner.new()
+    let a = it.intern("transfer")
+    let b = it.intern("Usd")
+    let c = it.intern("transfer")
+    assert a == c
+    assert a != b
+    assert it.len() == 2u64
+    assert it.resolve(a) == "transfer"
+    assert it.resolve(b) == "Usd"
+    assert it.lookup("missing") is .None
+}
+
+test "diag json and human render" {
+    let src: str = "let x = 1\nlet y = 2\n"
+    let idx = LineIndex.build(src)
+    let d = Diag.error("E001", "bad value \"x\"", "demo.tt", Span.new(FileId.new(0u32), 18u32, 19u32)).with_hint("use 1")
+    let j: str = d.to_json(idx, src)?
+    assert j.contains("\"code\":\"E001\"")
+    assert j.contains("\"line\":2")
+    assert j.contains("\"col\":9")
+    assert j.contains("\\\"x\\\"")
+    let h: str = d.render_human(idx, src)?
+    assert h.contains("demo.tt:2:9")
+    assert h.contains("hint: use 1")
+}
+
+test "sha256 NIST vectors and blake3" {
+    // FIPS 180-4 / NIST standard vectors
+    assert sha256_hex("")? == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex("abc")? == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")? == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    // Multi-byte UTF-8 check
+    let h_utf8: str = sha256_hex("€")?
+    assert h_utf8.len() == 64u64
+    let b: [u8] = "abc"
+    assert blake3_hex(b)?.len() == 64u64
+}
+
+test "int53, int32, and wrap32 exact semantics" {
+    assert int53_add(INT53_MAX, 0i64)? == INT53_MAX
+    assert (try { int53_add(INT53_MAX, 1i64)? } catch { NumError.IntOverflow => -1i64, _ => 0i64 }) == -1i64
+    assert int53_mul(3000000i64, 3000000i64)? == 9000000000000i64
+    assert (try { int53_mul(INT53_MAX, 2i64)? } catch { NumError.IntOverflow => -1i64, _ => 0i64 }) == -1i64
+    assert int53_div_trunc(-7i64, 3i64)? == -2i64
+    assert int53_rem_trunc(-7i64, 3i64)? == -1i64
+    assert int53_div_euclid(-7i64, 3i64)? == -3i64
+    assert int53_rem_euclid(-7i64, 3i64)? == 2i64
+
+    assert (try { int32_neg(INT32_MIN)? } catch { NumError.Int32Overflow => 1i64, _ => 0i64 }) == 1i64
+    assert (try { int32_div_trunc(INT32_MIN, -1i64)? } catch { NumError.Int32Overflow => 1i64, _ => 0i64 }) == 1i64
+    assert int32_rem_trunc(INT32_MIN, -1i64)? == 0i64
+
+    assert wrap32_add(2147483647i32, 1i32) == -2147483648i32
+    assert wrap32_shl(1i32, 33i32) == 2i32
+    assert wrap32_ushr(-1i32, 1i32) == 2147483647i32
+}
+
+test "bigint and decimal53 exact rounding and Astra case" {
+    let a = BigInt.from_str("123456789012345678901234567890")?
+    let b = BigInt.from_str("98765432109876543210987654321")?
+    let sum = a.add(b)
+    assert sum.to_str()? == "222222221122222222112222222211"
+    let dr = a.div_rem_trunc(b)?
+    assert dr.q.to_str()? == "1"
+    assert dr.r.to_str()? == "24691356902469135690246913569"
+
+    // Strict canonical decimal parsing
+    assert parse_decimal_strict("100000000000.00", 2u32)? == 10000000000000i64
+    assert parse_decimal_strict("-0.00", 2u32)? == 0i64
+    assert format_decimal53(1999i64, 2u32)? == "19.99"
+    assert format_decimal53(5i64, 2u32)? == "0.05"
+    assert format_decimal53(-5i64, 2u32)? == "-0.05"
+    assert (try { parse_decimal_strict("01.00", 2u32)? } catch { NumError.InvalidDecimalLiteral => -1i64, _ => 0i64 }) == -1i64
+    assert (try { parse_decimal_strict("+1.00", 2u32)? } catch { NumError.InvalidDecimalLiteral => -1i64, _ => 0i64 }) == -1i64
+    assert (try { parse_decimal_strict("1_000.00", 2u32)? } catch { NumError.InvalidDecimalLiteral => -1i64, _ => 0i64 }) == -1i64
+    assert (try { parse_decimal_strict("1.00d", 2u32)? } catch { NumError.InvalidDecimalLiteral => -1i64, _ => 0i64 }) == -1i64
+    let long_alpha: str = "a".repeat(200u64)
+    assert (try { parse_decimal_strict(long_alpha, 2u32)? } catch { NumError.InvalidDecimalLiteral => -1i64, _ => 0i64 }) == -1i64
+    let long_digits: str = "9".repeat(200u64)
+    assert (try { parse_decimal_strict(long_digits, 2u32)? } catch { NumError.DecimalOverflow => -1i64, _ => 0i64 }) == -1i64
+
+    // Exact HalfEven / Floor / Ceil / Trunc tie tests
+    assert decimal53_mul(250i64, 2u32, 100i64, 2u32, 1u32, RoundingMode.HalfEven)? == 25i64
+    assert decimal53_mul(5i64, 2u32, 1000i64, 4u32, 2u32, RoundingMode.HalfEven)? == 0i64
+    assert decimal53_mul(15i64, 2u32, 1000i64, 4u32, 2u32, RoundingMode.HalfEven)? == 2i64
+    assert decimal53_mul(-15i64, 2u32, 1000i64, 4u32, 2u32, RoundingMode.HalfEven)? == -2i64
+    assert decimal53_mul(5i64, 2u32, 1000i64, 4u32, 2u32, RoundingMode.Ceil)? == 1i64
+    assert decimal53_mul(-5i64, 2u32, 1000i64, 4u32, 2u32, RoundingMode.Floor)? == -1i64
+    assert decimal53_mul(-5i64, 2u32, 1000i64, 4u32, 2u32, RoundingMode.Trunc)? == 0i64
+
+    // Astra large-dividend exact quotient check: 4_000_000_000_000.01 / 0.05 = 80_000_000_000_000.20
+    let astra_q: i64 = decimal53_div(400000000000001i64, 2u32, 5i64, 2u32, 2u32, RoundingMode.HalfEven)?
+    assert astra_q == 8000000000000020i64
+}
+
+test "text utf8, utf16, scalars, and U+10000 vs U+E000 order" {
+    let linear_b: str = "\u{10000}"
+    let pua_e000: str = "\u{E000}"
+    assert text_utf8_byte_len(linear_b) == 4u64
+    assert text_utf16_len(linear_b) == 2u64
+    assert text_scalar_count(linear_b) == 1u64
+    assert text_utf8_byte_len(pua_e000) == 3u64
+    assert text_utf16_len(pua_e000) == 1u64
+    assert text_scalar_count(pua_e000) == 1u64
+    // Scalar order: U+10000 > U+E000
+    assert text_compare_scalar(linear_b, pua_e000) == 1i32
+    assert text_compare_scalar(pua_e000, linear_b) == -1i32
+    // UTF-16 code-unit order: 0xD800 0xDC00 < 0xE000
+    assert text_compare_utf16(linear_b, pua_e000) == -1i32
+    assert text_compare_utf16(pua_e000, linear_b) == 1i32
+    assert text_compare_scalar(linear_b, linear_b) == 0i32
+    assert text_compare_utf16(linear_b, linear_b) == 0i32
+}
