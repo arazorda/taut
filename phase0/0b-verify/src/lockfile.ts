@@ -103,17 +103,36 @@ export interface LockVerificationInput {
   readonly smtSnapshots?: Readonly<Record<string, string>> | undefined;
 }
 
-/** Checks whether a `FnVerificationReport`'s optional source hashes match `fnDecl` (A5). */
+/** A5: Checks whether a `FnVerificationReport` carries BOTH valid source hashes matching `fnDecl`. */
 export function isReportStaleForFn(fnDecl: FnDecl, report: FnVerificationReport | undefined): boolean {
   if (report === undefined) return false;
   const rh = report as FnVerificationReport & {
     readonly sourceBodyHash?: string | undefined;
     readonly sourceContractsHash?: string | undefined;
   };
-  if (rh.sourceBodyHash === undefined && rh.sourceContractsHash === undefined) return false;
+  // A5: Require BOTH sourceBodyHash AND sourceContractsHash to be present and match `fnDecl`!
+  if (typeof rh.sourceBodyHash !== "string" || typeof rh.sourceContractsHash !== "string") {
+    return true;
+  }
   const { sourceBodyHash, sourceContractsHash } = computeFnSourceHashes(fnDecl);
-  if (rh.sourceBodyHash !== undefined && rh.sourceBodyHash !== sourceBodyHash) return true;
-  if (rh.sourceContractsHash !== undefined && rh.sourceContractsHash !== sourceContractsHash) return true;
+  return rh.sourceBodyHash !== sourceBodyHash || rh.sourceContractsHash !== sourceContractsHash;
+}
+
+/** A5: Validates ALL function reports (including private callees) in a `ModuleVerificationReport` against `checkedModule`. */
+export function isModuleReportStale(
+  checkedModule: CheckedModule,
+  modReport: ModuleVerificationReport | undefined,
+): boolean {
+  if (modReport === undefined) return false;
+  const declByName = new Map<string, FnDecl>();
+  for (const d of checkedModule.module.decls) {
+    if (d.kind === "FnDecl") declByName.set(d.name.name, d);
+  }
+  for (const fnRep of modReport.functions) {
+    const fnDecl = declByName.get(fnRep.fnName);
+    if (fnDecl === undefined) return true;
+    if (isReportStaleForFn(fnDecl, fnRep)) return true;
+  }
   return false;
 }
 
@@ -515,6 +534,8 @@ function collectTransitiveContractDepParts(
   seedExternalTypes: Set<string>,
   excludeFnName: string | null,
   moduleMap: ReadonlyMap<string, CheckedModule> | undefined,
+  visitedExtFns: Set<string> = new Set(),
+  visitedExtTypes: Set<string> = new Set(),
 ): string[] {
   const modName = mod.iface.moduleName;
   const visitedFns = new Set<string>();
@@ -620,17 +641,89 @@ function collectTransitiveContractDepParts(
     const extMember = ext.slice(sep + 2);
     const extMod = moduleMap?.get(extModName);
     let extra = "";
-    if (extMod !== undefined && !extMember.includes(".")) {
-      const extFn = extMod.module.decls.find((d): d is FnDecl => d.kind === "FnDecl" && d.name.name === extMember);
+    if (extMod !== undefined && !extMember.includes(".") && !visitedExtFns.has(ext)) {
+      visitedExtFns.add(ext);
+      const extLocalFns = new Map<string, FnDecl>();
+      for (const d of extMod.module.decls) {
+        if (d.kind === "FnDecl") extLocalFns.set(d.name.name, d);
+      }
+      const extFn = extLocalFns.get(extMember);
       if (extFn !== undefined) {
         const { sourceBodyHash, sourceContractsHash } = computeFnSourceHashes(extFn);
         extra = `|c:${sourceContractsHash}|b:${sourceBodyHash}`;
+        // A2: Recurse transitively inside the imported module (`Lib.cap -> private lim` & nested types)!
+        const subFns = new Set<string>([extMember]);
+        const subExtFns = new Set<string>();
+        const subTypes = new Set<string>();
+        const subExtTypes = new Set<string>();
+        const extSig = extMod.fnSigs.get(extFn);
+        if (extSig !== undefined) {
+          for (const p of extSig.params) collectNominalNamesFromTy(p.type, subTypes, extModName, subExtTypes);
+          collectNominalNamesFromTy(extSig.returnType, subTypes, extModName, subExtTypes);
+          for (const e of extSig.fails) collectNominalNamesFromTy(e, subTypes, extModName, subExtTypes);
+        }
+        const subParts = collectTransitiveContractDepParts(
+          extMod,
+          extLocalFns,
+          subFns,
+          subExtFns,
+          subTypes,
+          subExtTypes,
+          extMember,
+          moduleMap,
+          visitedExtFns,
+          visitedExtTypes,
+        );
+        if (subParts.length > 0) {
+          extra += `|deps:${sha256Hex(subParts.join("\n"))}`;
+        }
       }
     }
     parts.push(`ext:${ext}${extra}`);
   }
   for (const extTy of [...seedExternalTypes].sort(compareStrings)) {
-    parts.push(`ext_ty:${extTy}`);
+    const sep = extTy.indexOf("::");
+    const extModName = extTy.slice(0, sep);
+    const extTypeName = extTy.slice(sep + 2);
+    const extMod = moduleMap?.get(extModName);
+    let extra = "";
+    if (extMod !== undefined && !visitedExtTypes.has(extTy)) {
+      visitedExtTypes.add(extTy);
+      // A1: Recurse transitively into imported nominal type definitions & invariants (`Box { d: Lib.D }`)!
+      const extLocalFns = new Map<string, FnDecl>();
+      for (const d of extMod.module.decls) {
+        if (d.kind === "FnDecl") extLocalFns.set(d.name.name, d);
+      }
+      const invTexts: string[] = [];
+      const dom = extMod.iface.domains.get(extTypeName);
+      if (dom !== undefined && dom.decl.invariants.length > 0) {
+        invTexts.push(`dom:${dom.decl.invariants.map(canonicalizeExprAst).join("&&")}`);
+      }
+      const st = extMod.iface.structs.get(extTypeName);
+      if (st !== undefined && st.decl.invariants.length > 0) {
+        invTexts.push(`st:${st.decl.invariants.map(canonicalizeExprAst).join("&&")}`);
+      }
+      const opq = extMod.iface.opaques.get(extTypeName);
+      if (opq !== undefined && opq.decl.invariants.length > 0) {
+        invTexts.push(`opq:${opq.decl.invariants.map(canonicalizeExprAst).join("&&")}`);
+      }
+      const subParts = collectTransitiveContractDepParts(
+        extMod,
+        extLocalFns,
+        new Set<string>(),
+        new Set<string>(),
+        new Set<string>([extTypeName]),
+        new Set<string>(),
+        null,
+        moduleMap,
+        visitedExtFns,
+        visitedExtTypes,
+      );
+      if (invTexts.length > 0 || subParts.length > 0) {
+        extra = `|inv:${sha256Hex([...invTexts, ...subParts].join("\n"))}`;
+      }
+    }
+    parts.push(`ext_ty:${extTy}${extra}`);
   }
   return parts;
 }
@@ -682,6 +775,7 @@ function buildFunctionLock(
   fnDecl: FnDecl,
   fnSig: FnSig,
   report: FnVerificationReport | undefined,
+  moduleReportStale: boolean,
   override: { readonly evidence: EvidenceStatus; readonly provedModuloDeps?: readonly string[] | undefined } | undefined,
   customSnapshot: string | undefined,
   moduleMap: ReadonlyMap<string, CheckedModule> | undefined,
@@ -739,8 +833,8 @@ function buildFunctionLock(
     }),
   );
 
-  // A5: Reject stale reports whose source hashes do not match the candidate `fnDecl`.
-  const reportStale = isReportStaleForFn(fnDecl, report);
+  // A5: Reject stale reports whose source hashes (or any private callee's hashes) do not match!
+  const reportStale = moduleReportStale || isReportStaleForFn(fnDecl, report);
   const evidence = override?.evidence ?? (reportStale ? "Unchecked" : mapEvidenceStatus(report));
   const provedModuloDeps =
     evidence === "ProvedModulo" ? sortedUnique(override?.provedModuloDeps ?? []) : [];
@@ -892,6 +986,7 @@ export function buildModuleLock(input: LockVerificationInput): ModuleContractLoc
   }
 
   const { typesHash, invariantsHash } = hashModuleTypesAndInvariants(checkedModule, moduleMap);
+  const moduleReportStale = isModuleReportStale(checkedModule, verificationReport);
   const fnEntries: [string, FunctionContractLock][] = [];
 
   for (const decl of checkedModule.module.decls) {
@@ -906,6 +1001,7 @@ export function buildModuleLock(input: LockVerificationInput): ModuleContractLoc
       decl,
       sig,
       reportsByFn.get(decl.name.name),
+      moduleReportStale,
       evidenceOverrides?.[decl.name.name],
       smtSnapshots?.[decl.name.name],
       moduleMap,

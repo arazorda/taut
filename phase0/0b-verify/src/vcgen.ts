@@ -1360,6 +1360,15 @@ class FnVcGenerator {
     let bodyOutcomeExpr: SmtExpr;
     if (isSpecFn && this.fnSig.fails.length === 0) {
       const specVal = this.lowerContractExpr(this.fnDecl.body, paramEnv, []);
+      // V3-a: Always check nominal return bounds & invariants on `spec fn` body (skip base rep bounds)!
+      this.emitContractTargetWdVcs(
+        specVal,
+        this.fnSig.returnType,
+        [],
+        this.fnDecl.body.span,
+        `spec fn '${this.fnDecl.name.name}' return`,
+        true,
+      );
       const okCtor = outcomeDt.ctors.get("Ok")!.smtCtor;
       bodyOutcomeExpr = smtApp(okCtor, specVal);
     } else {
@@ -4153,7 +4162,8 @@ class FnVcGenerator {
     visited = new Set<string>(),
   ): void {
     // Perf P1 (Sound!): Only skip when `val` is a proven well-formed symbol of the EXACT same verified type!
-    if (val.kind === "Sym") {
+    // V3-b: Never skip executable base-rep bounds checks for unbounded `spec fn` parameters!
+    if (val.kind === "Sym" && (!this.fnSig.isContractOnly || skipBaseRepBounds)) {
       const knownTy = this.knownWfSymTys.get(val.name);
       if (knownTy !== undefined && this.sameVerifiedType(knownTy, targetTy)) return;
     }
@@ -5668,7 +5678,11 @@ class FnVcGenerator {
   }
 
   /** Alpha-canonical de Bruijn key for a lambda so `sum_by(xs, fn(x)=>...)` matches `prefix_sum_by(xs, i, fn(y)=>...)`. */
-  private canonicalLambdaKey(lam: LambdaExpr, arrTy: Extract<Ty, { kind: "Array" }>): string {
+  private canonicalLambdaKey(
+    lam: LambdaExpr,
+    arrTy: Extract<Ty, { kind: "Array" }>,
+    stripConversions = true,
+  ): string {
     const paramNames = new Map<string, string>();
     lam.params.forEach((p, i) => paramNames.set(p.name.name, `$${i}`));
     const norm = (e: Expr): string => {
@@ -5696,8 +5710,8 @@ class FnVcGenerator {
         case "IndexExpr":
           return `(idx ${norm(e.target)} ${norm(e.index)})`;
         case "CallExpr": {
-          // Strip transparent domain conversion wrappers `D.from_decimal(x)` / `D.from_int(x)`
-          if (e.callee.kind === "FieldExpr" && e.callee.target.kind === "PathExpr") {
+          // Strip transparent domain conversion wrappers `D.from_decimal(x)` / `D.from_int(x)` (UF key only; NEVER for wdKey!)
+          if (stripConversions && e.callee.kind === "FieldExpr" && e.callee.target.kind === "PathExpr") {
             const member = e.callee.field.name;
             if (
               (member === "from_decimal" || member === "from_int") &&
@@ -5805,8 +5819,10 @@ class FnVcGenerator {
           expr.span,
         );
       }
-      // V1: Include serialized captured freeVarExprs so `d = 1` never caches/discharges `d = 0`!
-      const wdKey = `${lamKey}::${serializeExpr(arrExpr)}::${serializeExpr(countExpr)}::${freeVarExprs.map(serializeExpr).join(",")}::${pathCond.map(serializeExpr).join("&")}`;
+      // V1: Include serialized captured freeVarExprs AND preserve domain conversions in `wdKey`
+      // so `fn(x) => x` never caches/discharges `fn(x) => D.from_int(x)`!
+      const wdLamKey = this.canonicalLambdaKey(fnExpr, arrTy, false);
+      const wdKey = `${wdLamKey}::${serializeExpr(arrExpr)}::${serializeExpr(countExpr)}::${freeVarExprs.map(serializeExpr).join(",")}::${pathCond.map(serializeExpr).join("&")}`;
       if (!this.checkedPrefixSumWds.has(wdKey)) {
         this.checkedPrefixSumWds.add(wdKey);
         const kName = this.smt.freshName("psum_k");
@@ -7367,7 +7383,13 @@ function collectMissingNominalOwnerModules(
     if (visitedTypes.has(key)) return;
     visitedTypes.add(key);
 
-    if (ty.moduleName === "Core" || ty.moduleName.startsWith("Core.")) return;
+    // V4: Always recurse into `ty.args` on `Core.*` generic wrappers (e.g. `Outcome(Lib.D, Int)`, `Array(Lib.D)`)!
+    if (ty.moduleName === "Core" || ty.moduleName.startsWith("Core.")) {
+      if (ty.kind === "Opaque" || ty.kind === "Struct" || ty.kind === "Adt") {
+        for (const a of ty.args) visitTy(a);
+      }
+      return;
+    }
     const ownerMod = programModules.get(ty.moduleName);
     if (ownerMod === undefined) {
       missing.add(ty.moduleName);

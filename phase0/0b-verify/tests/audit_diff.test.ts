@@ -973,4 +973,91 @@ pub fn f(xs: Array(Int), y: Y) -> Int requires Array.sum_by(xs, fn(x) => x + y.n
     );
     expect(p1Diff.verdict).toBe("AUTO-APPROVED");
   });
+
+  test("#171 regressions (A1–A2 transitive moduleMap, A5 missing hash + private callee report + omitted waiver, A6 types-only level)", async () => {
+    const { typecheckProgram } = await import("../../0a-kernel/src/typecheck.ts");
+    const { verifyProgram } = await import("../src/vcgen.ts");
+
+    // A1: Imported domain invariant change inside `moduleMap` (`Box { d: Lib.D }`)
+    const domL = parseModule(`module Demo.Lib\nlevel L3\nrealm shared\npub domain D = Int in 0..=1 invariant self == 1\n`);
+    const domR = parseModule(`module Demo.Lib\nlevel L3\nrealm shared\npub domain D = Int in 0..=1 invariant self >= 0\n`);
+    const boxApp = parseModule(`module Demo.App\nlevel L3\nrealm shared\nimport Demo.Lib\npub struct Box { d: Lib.D }\n@complete\npub fn f(b: Box) -> Int ensures outcome == Ok(0) = 0\n`);
+    const pDomL = typecheckProgram([domL, boxApp]);
+    const pDomR = typecheckProgram([domR, boxApp]);
+    const [rpDomL, rpDomR] = await Promise.all([verifyProgram(pDomL), verifyProgram(pDomR)]);
+    const a1Left = { checkedModule: pDomL.modules.get("Demo.App")!, verificationReport: rpDomL.get("Demo.App")!, moduleMap: pDomL.modules };
+    const a1Right = { checkedModule: pDomR.modules.get("Demo.App")!, verificationReport: rpDomR.get("Demo.App")!, moduleMap: pDomR.modules };
+    expect(buildModuleLock(a1Left)).not.toEqual(buildModuleLock(a1Right));
+    const a1Diff = await diffContracts(a1Left, a1Right);
+    expect(a1Diff.verdict).toBe("BLOCKED");
+    expect(a1Diff.functions[0]!.blockReasons).toContain("ContractDepChanged");
+
+    // A2: Imported private helper change (`Lib.cap -> private lim`) inside `moduleMap`
+    const lib1 = parseModule(`module Demo.Lib\nlevel L3\nrealm shared\nfn lim(x: Int) -> Int ensures outcome == Ok(1) = 1\n@complete\npub fn cap(x: Int) -> Int ensures outcome == Ok(lim(x: x)) = lim(x: x)\n`);
+    const lib2 = parseModule(`module Demo.Lib\nlevel L3\nrealm shared\nfn lim(x: Int) -> Int ensures outcome == Ok(2) = 2\n@complete\npub fn cap(x: Int) -> Int ensures outcome == Ok(lim(x: x)) = lim(x: x)\n`);
+    const cons = parseModule(`module Demo.App\nlevel L3\nrealm shared\nimport Demo.Lib\n@complete\npub fn f(x: Int) -> Int requires x <= Lib.cap(x: x) ensures outcome == Ok(x) = x\n`);
+    const pLib1 = typecheckProgram([lib1, cons]);
+    const pLib2 = typecheckProgram([lib2, cons]);
+    const [rpLib1, rpLib2] = await Promise.all([verifyProgram(pLib1), verifyProgram(pLib2)]);
+    const a2Diff = await diffContracts(
+      { checkedModule: pLib1.modules.get("Demo.App")!, verificationReport: rpLib1.get("Demo.App")!, moduleMap: pLib1.modules },
+      { checkedModule: pLib2.modules.get("Demo.App")!, verificationReport: rpLib2.get("Demo.App")!, moduleMap: pLib2.modules },
+    );
+    expect(a2Diff.verdict).toBe("BLOCKED");
+    expect(a2Diff.functions[0]!.blockReasons).toContain("ContractDepChanged");
+
+    // A5: Stale private helper inside reused ModuleVerificationReport
+    const callerSrc = `module Demo.Caller\nlevel L3\nrealm shared\nfn h(x: Int) -> Int ensures outcome == Ok(x) = x\n@complete\npub fn f(x: Int) -> Int ensures outcome == Ok(x) = h(x: x)\n`;
+    const cGood = compile(callerSrc);
+    const cBad = compile(callerSrc.replace(" = x", " = 0"));
+    const rGood = await verifyModule(cGood);
+    const a5Priv = await diffContracts(
+      { checkedModule: cGood, verificationReport: rGood },
+      { checkedModule: cBad, verificationReport: rGood },
+    );
+    expect(a5Priv.verdict).toBe("BLOCKED");
+    expect(a5Priv.functions[0]!.blockReasons).toContain("StaleLock");
+
+    // A5: Verification report missing `sourceBodyHash` is rejected as stale
+    const idSrc = `module Demo.Id\nlevel L3\nrealm shared\n@complete\npub fn f(x: Int) -> Int ensures outcome == Ok(x) = x\n`;
+    const idBase = compile(idSrc);
+    const idBroken = compile(idSrc.replace("= x", "= 0"));
+    const rIdBase = await verifyModule(idBase);
+    const incomplete = structuredClone(rIdBase);
+    delete (incomplete.functions[0] as { sourceBodyHash?: string }).sourceBodyHash;
+    const a5Missing = await diffContracts(
+      { checkedModule: idBase, verificationReport: rIdBase },
+      { checkedModule: idBroken, verificationReport: incomplete },
+    );
+    expect(a5Missing.verdict).toBe("BLOCKED");
+    expect(a5Missing.functions[0]!.blockReasons).toContain("StaleLock");
+
+    // A5: Supplied lock omitting an actual `unspecified` waiver is rejected as `StaleLock`
+    const idWaived = compile(idSrc.replace("= x", "unspecified trace_id = x"));
+    const rIdWaived = await verifyModule(idWaived);
+    const forgedNoWaiver = buildModuleLock({ checkedModule: idWaived, verificationReport: rIdWaived });
+    (forgedNoWaiver.functions["f"] as { waivers: string[] }).waivers = [];
+    const a6ActualWaiver = await diffContracts(
+      { checkedModule: idBase, verificationReport: rIdBase },
+      { checkedModule: idWaived, verificationReport: rIdWaived },
+    );
+    expect(a6ActualWaiver.verdict).toBe("BLOCKED");
+    expect(a6ActualWaiver.functions[0]!.blockReasons).toContain("WaiverAdded");
+    const a5Waiver = await diffContracts(
+      { checkedModule: idBase, verificationReport: rIdBase },
+      { checkedModule: idWaived, verificationReport: rIdWaived, lock: forgedNoWaiver },
+    );
+    expect(a5Waiver.verdict).toBe("BLOCKED");
+    expect(a5Waiver.functions[0]!.blockReasons).toContain("StaleLock");
+
+    // A6: Types-only module `L3 -> L0` blocks in both `diffContracts` and `diffLockfilesMetadata`
+    const tL3 = compile(`module Demo.TypesLvl\nlevel L3\nrealm shared\npub domain D = Int in 0..=1\n`);
+    const tL0 = compile(`module Demo.TypesLvl\nlevel L0\nrealm shared\npub domain D = Int in 0..=1\n`);
+    const a6Lvl = await diffContracts({ checkedModule: tL3 }, { checkedModule: tL0 });
+    expect(a6Lvl.verdict).toBe("BLOCKED");
+    expect(a6Lvl.functions[0]!.blockReasons).toContain("LevelDowngraded");
+    const a6LvlMeta = diffLockfilesMetadata(buildLockfile([{ checkedModule: tL3 }]), buildLockfile([{ checkedModule: tL0 }]));
+    expect(a6LvlMeta.length).toBeGreaterThan(0);
+    expect(a6LvlMeta[0]!.blockReasons).toContain("LevelDowngraded");
+  });
 });

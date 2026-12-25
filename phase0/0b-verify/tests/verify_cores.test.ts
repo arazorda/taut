@@ -1745,4 +1745,86 @@ pub fn f(x: Int) -> Int ensures outcome == Ok(x) = 0
     expect(hBase.sourceBodyHash).not.toBe(hMut.sourceBodyHash);
     expect(hBase.sourceContractsHash).toBe(hMut.sourceContractsHash);
   });
+
+  test("#170 V1/V3-a/V3-b/V4: wdKey keeps conversions, spec fn return invariant & arg bounds, Core.* owner args", async () => {
+    // V1: sum_by wdKey must NOT strip D.from_int (x vs D.from_int(x))
+    const v1ConvMod = checkSrc(`module Demo.V1Conv
+level L3
+realm shared
+import Core.Array
+pub domain D = Int in 0..=1
+@complete
+pub fn f(xs: Array(Int)) -> Int
+  ensures { let _ = Array.sum_by(xs, fn(x) => x)
+    outcome == Ok(0) }
+  ensures { let _ = Array.sum_by(xs, fn(x) => D.from_int(x))
+    outcome == Ok(0) }
+= 0
+`);
+    const v1ConvRep = (await verifyModule(v1ConvMod)).functions.find((f) => f.fnName === "f")!;
+    expect(v1ConvRep.status).toBe("Refuted");
+    expect(v1ConvRep.vcs.some((v) => !v.passed && v.kind === "ContractWD")).toBe(true);
+
+    // V3-a: spec fn returning Domain D must check D's invariant on literal 0 vs 1
+    const v3aBad = checkSrc(`module Demo.V3ABad
+level L3
+realm shared
+pub domain D = Int in 0..=1 invariant self == 1
+@complete
+spec fn h(x: Int) -> D ensures outcome == Ok(0) = 0
+@complete
+pub fn f(x: Int) -> Int ensures outcome == Ok(0) && h(x: x) == 1 = 0
+`);
+    const v3aBadRep = await verifyModule(v3aBad);
+    expect(v3aBadRep.functions.find((f) => f.fnName === "h")!.status).toBe("Refuted");
+    expect(v3aBadRep.functions.find((f) => f.fnName === "f")!.status).toBe("Unknown");
+
+    const v3aGood = checkSrc(`module Demo.V3AGood
+level L3
+realm shared
+pub domain D = Int in 0..=1 invariant self == 1
+@complete
+spec fn h(x: Int) -> D ensures outcome == Ok(1) = 1
+@complete
+pub fn f(x: Int) -> Int ensures outcome == Ok(0) && h(x: x) == 1 = 0
+`);
+    const v3aGoodRep = await verifyModule(v3aGood);
+    expect(v3aGoodRep.functions.find((f) => f.fnName === "h")!.status).toBe("Proved");
+    expect(v3aGoodRep.functions.find((f) => f.fnName === "f")!.status).toBe("Proved");
+
+    // V3-b: spec fn passing unbounded param x directly to executable helper g must check base rep bounds
+    const v3bMod = checkSrc(`module Demo.V3B
+level L3
+realm shared
+fn g(x: Int) -> Int ensures outcome == Ok(0) = if x > Int.MAX { 1 } else { 0 }
+spec fn h(x: Int) -> Int ensures outcome == Ok(0) = g(x: x)
+@complete
+pub fn f(x: Int) -> Int ensures outcome == Ok(h(x: x + 1)) = 0
+`);
+    const v3bRep = await verifyModule(v3bMod);
+    expect(v3bRep.functions.find((f) => f.fnName === "g")!.status).toBe("Proved");
+    expect(v3bRep.functions.find((f) => f.fnName === "h")!.status).toBe("Refuted");
+    expect(v3bRep.functions.find((f) => f.fnName === "f")!.status).toBe("Unknown");
+
+    // V4: Core.Outcome(Lib.D, Int) and Core.Array(Lib.D) must detect missing owner module Demo.V4Lib2
+    for (const ty of ["Outcome(V4Lib2.D, Int)", "Array(V4Lib2.D)"]) {
+      const p = typecheckProgram([
+        parseModule(`module Demo.V4Lib2
+level L3
+realm shared
+pub domain D = Int in 0..=1 invariant self == 1
+`),
+        parseModule(`module Demo.V4App2
+level L3
+realm shared
+import Demo.V4Lib2
+@complete
+pub fn f(x: ${ty}) -> Int ensures outcome == Ok(0) = 0
+`),
+      ]);
+      const app = p.modules.get("Demo.V4App2")!;
+      expect((await verifyFunction(app, "f")).status).toBe("Unknown");
+      expect((await verifyModule(app)).functions[0]!.status).toBe("Unknown");
+    }
+  });
 });

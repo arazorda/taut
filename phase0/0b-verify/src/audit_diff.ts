@@ -121,6 +121,7 @@ import {
   type FunctionContractLock,
   type ModuleContractLock,
   buildModuleLock,
+  isModuleReportStale,
   isReportStaleForFn,
   resolveImportedModuleName,
 } from "./lockfile.ts";
@@ -1582,7 +1583,8 @@ function isSuppliedLockStale(
     sFn.isExport !== fFn.isExport ||
     sFn.isRemote !== fFn.isRemote ||
     sFn.isCompleteAnnotated !== fFn.isCompleteAnnotated ||
-    sFn.uncheckedExport !== fFn.uncheckedExport
+    sFn.uncheckedExport !== fFn.uncheckedExport ||
+    JSON.stringify(sFn.waivers) !== JSON.stringify(fFn.waivers)
   ) {
     return true;
   }
@@ -1607,9 +1609,10 @@ function isSuppliedLockStale(
   return false;
 }
 
-/** A5: Checks whether a supplied `verificationReport` carries stale source hashes for `fnName`. */
+/** A5: Checks whether a supplied `verificationReport` carries stale source hashes for `fnName` or any private callee. */
 function isSideReportStale(side: DiffSide, fnName: string): boolean {
   if (side.verificationReport === undefined) return false;
+  if (isModuleReportStale(side.checkedModule, side.verificationReport)) return true;
   const fnDecl = findFnDecl(side.checkedModule, fnName);
   if (fnDecl === null) return false;
   const fnRep = side.verificationReport.functions.find((r) => r.fnName === fnName);
@@ -2065,6 +2068,8 @@ export async function diffContracts(
       if (oldModLock.invariantsHash !== newModLock.invariantsHash) modReasons.add("InvariantChanged");
       if (isRealmWidened(oldModLock.realm, newModLock.realm)) modReasons.add("RealmWidened");
       if (oldModLock.realm !== newModLock.realm) modReasons.add("RealmChanged");
+      if (LEVEL_RANK[newModLock.level] < LEVEL_RANK[oldModLock.level]) modReasons.add("LevelDowngraded");
+      if (oldModLock.level !== newModLock.level) modReasons.add("LevelChanged");
       if (oldSide.lock !== undefined && isSuppliedLockStale(oldSide, oldModLock, "<module>", false)) modReasons.add("StaleLock");
       if (newSide.lock !== undefined && isSuppliedLockStale(newSide, newModLock, "<module>", true)) modReasons.add("StaleLock");
       if (modReasons.size > 0) {
@@ -2139,6 +2144,8 @@ export function diffLockfilesMetadata(
       if (om.invariantsHash !== nm.invariantsHash) modReasons.push("InvariantChanged");
       if (isRealmWidened(om.realm, nm.realm)) modReasons.push("RealmWidened");
       if (om.realm !== nm.realm) modReasons.push("RealmChanged");
+      if (LEVEL_RANK[nm.level] < LEVEL_RANK[om.level]) modReasons.push("LevelDowngraded");
+      if (om.level !== nm.level) modReasons.push("LevelChanged");
       if (modReasons.length > 0) {
         findings.push({ moduleName: modName, fnName: "<module>", blockReasons: modReasons });
       }
