@@ -4097,4 +4097,31 @@ pub fn rec(p: ArrayBuilder(fn() -> ()), go: Bool) -> () = {
       "TypeMismatch",
     );
   });
+
+  test("#214b: expected === actual param-type joins keep region 0 in recursive-call arguments", () => {
+    const T = "ArrayBuilder(fn() -> ())";
+    const cases: [param: string, bind: string, arg: string][] = [
+      [`p: ${T}`, "", "p: if go { p } else { b }"],
+      [`p: ${T}`, "", "p: match go { true => p, false => b, }"],
+      [`t: (${T}, Int)`, "let (p, _) = t", "t: if go { t } else { (b, 2) }"],
+    ];
+    const src = (param: string, bind: string, arg: string, x: string) =>
+      wrapModule(`
+import Core.Array
+pub fn rec(${param}, x: fn() -> (), go: Bool) -> () = {
+  ${bind}
+  p.push(x)
+  if go {
+    let _: Array(fn() -> ()) = Array.build(fn(b) => {
+      rec(${arg}, x: ${x}, go: false)
+    })
+    ()
+  }
+}
+`);
+    for (const [param, bind, arg] of cases) {
+      expectTypeError(() => checkSrc(src(param, bind, arg, "fn() => b.push(fn() => ())")), "TypeMismatch");
+      checkSrc(src(param, bind, arg, "x")); // control: outer-region `x` stays accepted
+    }
+  });
 });
