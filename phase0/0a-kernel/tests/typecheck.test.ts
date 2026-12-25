@@ -3831,25 +3831,27 @@ ${dag26}
     expect(performance.now() - t26).toBeLessThan(20);
   });
 
-  test("#191: mergeRegionsIntoExpected preserves ArrayBuilder region IDs (3 same-region accepts + 2 inner-builder escape rejects) & Error cycle nit", () => {
-    // 1–3. Same-region `ArrayBuilder` passed alongside a closure reading `o.len` MUST be accepted
+  test("#191 & #199: union builder region sets across joins/annotations (same-region sink accepts + alias/tuple/join escape rejects) & Error cycle nit", () => {
+    // 1–3. Same-region `ArrayBuilder(fn() -> ())` passed alongside a closure reading `o.len` MUST be accepted
     checkSrc(
       wrapModule(`
 import Core.Array
-pub fn lt(p: (ArrayBuilder(Int), fn() -> Int)) -> Int = { p.1() }
-pub fn lr(r: { b: ArrayBuilder(Int), n: fn() -> Int }) -> Int = { r.n() }
-pub fn lk(n: fn() -> Int, u: fn() -> ArrayBuilder(Int)) -> Int = { n() }
-pub fn ok_same_region() -> Array(Int) = {
+pub fn lt(p: (ArrayBuilder(fn() -> ()), fn() -> Int)) -> Int = { p.1() }
+pub fn lr(r: { b: ArrayBuilder(fn() -> ()), n: fn() -> Int }) -> Int = { r.n() }
+pub fn lk(n: fn() -> Int, u: fn() -> ArrayBuilder(fn() -> ())) -> Int = { n() }
+pub fn ok_same_region(c: Bool) -> Array(fn() -> ()) = {
   Array.build(fn(o) => {
-    o.push(lt(p: (o, fn() => o.len)))
-    o.push(lr(r: { b: o, n: fn() => o.len }))
-    o.push(lk(n: fn() => o.len, u: fn() => o))
+    let _ = lt(p: (o, fn() => o.len))
+    let _ = lr(r: { b: o, n: fn() => o.len })
+    let _ = lk(n: fn() => o.len, u: fn() => o)
+    let j: ArrayBuilder(fn() -> ()) = if c { o } else { o }
+    j.push(fn() => ())
   })
 }
 `),
     );
 
-    // 4. Annotated `let b2: ArrayBuilder(Int) = b` MUST preserve inner region ID and reject outer escape
+    // 4. Annotated `let b2: ArrayBuilder(Int) = b` with `let _: Array(Int) = Array.build(...)` MUST fail on region escape
     expectTypeError(
       () =>
         checkSrc(
@@ -3858,7 +3860,7 @@ import Core.Array
 pub fn feed(x: fn() -> (), u: fn(fn() -> ()) -> ()) -> () = { u(x) }
 pub fn bad_alias() -> Array(fn() -> ()) = {
   Array.build(fn(o) => {
-    let _ = Array.build(fn(b) => {
+    let _: Array(Int) = Array.build(fn(b) => {
       let b2: ArrayBuilder(Int) = b
       feed(x: fn() => b2.push(9), u: fn(g: fn() -> ()) => o.push(g))
     })
@@ -3869,7 +3871,7 @@ pub fn bad_alias() -> Array(fn() -> ()) = {
       "TypeMismatch",
     );
 
-    // 5. Tuple carrying inner builder `w1(q: (b, 1), u: fn(g) => o.push(g))` MUST preserve inner region ID and reject
+    // 5. Tuple carrying inner builder `w1(q: (b, 1), u: fn(g) => o.push(g))` with `let _: Array(Int) = Array.build(...)`
     expectTypeError(
       () =>
         checkSrc(
@@ -3878,8 +3880,72 @@ import Core.Array
 pub fn w1(q: (ArrayBuilder(Int), Int), u: fn(fn() -> ()) -> ()) -> () = { u(fn() => q.0.push(q.1)) }
 pub fn bad_tuple_builder() -> Array(fn() -> ()) = {
   Array.build(fn(o) => {
-    let _ = Array.build(fn(b) => {
+    let _: Array(Int) = Array.build(fn(b) => {
       w1(q: (b, 1), u: fn(g: fn() -> ()) => o.push(g))
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // 6–9. `#199`: All 4 builder-join escapes (annotated if, annotated match, annotated tuple, unannotated if !c { b } else { o })
+    const joinCases = [
+      `let j: ArrayBuilder(fn() -> Int) = if c { o } else { b }\n let _: Array(fn() -> ()) = Array.build(fn(x) => { () })\n outer_push(j: j)`,
+      `let j: ArrayBuilder(fn() -> Int) = match c { true => o, false => b, }\n outer_push(j: j)`,
+      `let (j, _): (ArrayBuilder(fn() -> Int), Int) = if c { (o, 1) } else { (b, 2) }\n outer_push(j: j)`,
+      `let j = if !c { b } else { o }\n outer_push(j: j)`,
+    ];
+    for (const body of joinCases) {
+      expectTypeError(
+        () =>
+          checkSrc(
+            wrapModule(`
+import Core.Array
+pub fn bad(c: Bool) -> Array(fn() -> Int) = {
+  Array.build(fn(o) => {
+    let outer_push = fn(j: ArrayBuilder(fn() -> Int)) => o.push(fn() => j.len)
+    let _: Array(fn() -> Int) = Array.build(fn(b) => {
+      ${body}
+    })
+  })
+}
+`),
+          ),
+        "TypeMismatch",
+      );
+    }
+    // Direct `let j: ArrayBuilder(fn() -> Int) = if c { o } else { b }; feed(fn() => j.push(...), u: fn(g) => o.push(g))`
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn feed(x: fn() -> (), u: fn(fn() -> ()) -> ()) -> () = { u(x) }
+pub fn bad_direct_join(c: Bool) -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _: Array(fn() -> ()) = Array.build(fn(b) => {
+      let j: ArrayBuilder(fn() -> ()) = if c { o } else { b }
+      feed(x: fn() => j.push(fn() => ()), u: fn(g: fn() -> ()) => o.push(g))
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn feed(x: fn() -> (), u: fn(fn() -> ()) -> ()) -> () = { u(x) }
+pub fn bad_unannot_join(c: Bool) -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _: Array(fn() -> ()) = Array.build(fn(b) => {
+      let j = if !c { b } else { o }
+      feed(x: fn() => j.push(fn() => ()), u: fn(g: fn() -> ()) => o.push(g))
     })
   })
 }

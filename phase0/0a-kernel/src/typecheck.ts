@@ -1282,7 +1282,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
   private nextBuilderRegion = 0;
   private readonly builderInferMap = new Map<string, Ty>();
   private readonly builderInferSeed = new Map<string, Ty>();
-  private readonly builderRegionIds = new WeakMap<Ty, number>();
+  private readonly builderRegionIds = new WeakMap<Ty, ReadonlySet<number>>();
   private readonly exprCapturedRegions = new WeakMap<Expr, Set<number>>();
   private readonly lambdaRegionStack: Set<number>[] = [];
   private readonly varCapturedRegions = new WeakMap<LocalScope, Map<string, Set<number>>>();
@@ -1350,8 +1350,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
     if (visited.has(ty)) return;
     visited.add(ty);
     if (isArrayBuilderTy(ty)) {
-      const r = this.builderRegionIds.get(ty);
-      out.add(r ?? 0);
+      for (const r of this.builderRegionIds.get(ty) ?? [0]) out.add(r);
     }
     switch (ty.kind) {
       case "Array":
@@ -1557,6 +1556,15 @@ export class ModuleTypechecker implements PatternTypeLookup {
     }
   }
 
+  private unionBuilderRegions<T extends Ty>(base: T, other: Ty): T {
+    const a = this.builderRegionIds.get(base);
+    const b = this.builderRegionIds.get(other);
+    if (b === undefined || (a !== undefined && [...b].every((r) => a.has(r)))) return base;
+    const cloned = { ...base };
+    this.builderRegionIds.set(cloned, new Set([...(a ?? []), ...b]));
+    return cloned;
+  }
+
   /** B3: Structurally merges captured regions from `actual` onto `expected` whenever returning `expected`. */
   private mergeRegionsIntoExpected(
     expected: Ty,
@@ -1588,12 +1596,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
 
     let res: Ty = expected;
     if (isArrayBuilderTy(expected) && isArrayBuilderTy(actual)) {
-      const rid = this.builderRegionIds.get(actual);
-      if (rid !== undefined && this.builderRegionIds.get(expected) !== rid) {
-        const cloned = { ...expected };
-        this.builderRegionIds.set(cloned, rid);
-        res = cloned;
-      }
+      res = this.unionBuilderRegions(expected, actual);
     } else if (expected.kind === "Fn" && actual.kind === "Fn") {
       const merged = new Set<number>(expected.capturedRegions);
       if (actual.capturedRegions !== undefined) {
@@ -1787,8 +1790,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
     if (visited.has(ty)) return;
     visited.add(ty);
     if (isArrayBuilderTy(ty)) {
-      const r = this.builderRegionIds.get(ty) ?? 0;
-      const rs = new Set<number>([r]);
+      const rs = this.builderRegionIds.get(ty) ?? new Set<number>([0]);
       valueLeaves.push({ owner: ownerId, regions: rs });
       if (this.tyCanCarryRegionPayload(ty.args[0]!, new Set())) {
         sinkLeaves.push({ owner: ownerId, regions: rs });
@@ -6304,7 +6306,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
     const elemTy: Ty = hasExpectedElem ? expected.element : this.freshInferVar("build_elem");
     const regionId = ++this.nextBuilderRegion;
     const builderTy = makeArrayBuilderTy(elemTy);
-    this.builderRegionIds.set(builderTy, regionId);
+    this.builderRegionIds.set(builderTy, new Set([regionId]));
     const cbExpected: Ty = {
       kind: "Fn",
       params: [builderTy],
@@ -8008,6 +8010,11 @@ export class ModuleTypechecker implements PatternTypeLookup {
           return res;
         }
       }
+      if (isArrayBuilderTy(a) && isArrayBuilderTy(b)) {
+        const res = this.unionBuilderRegions(a, b);
+        mb.set(b, res);
+        return res;
+      }
       // Blocker 3: Merge `nominalCapturedRegions` on equal Opaque/Error/Struct/Adt branch types too!
       if (a.kind === "Struct" || a.kind === "Adt" || a.kind === "Opaque" || a.kind === "Error") {
         const nomA = this.nominalCapturedRegions.get(a);
@@ -8200,8 +8207,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
     // Propagate any captured outer `ArrayBuilder` regions (excluding regions owned by this lambda's own params).
     const ownRegions = new Set<number>();
     for (const pt of paramTypes) {
-      const r = this.builderRegionIds.get(pt);
-      if (r !== undefined) ownRegions.add(r);
+      for (const r of this.builderRegionIds.get(pt) ?? []) ownRegions.add(r);
     }
     const leaked = new Set<number>();
     for (const r of capturedSet) {
