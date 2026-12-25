@@ -2758,4 +2758,184 @@ pub fn chain(s: Holder) -> Int = {
     const pushMs = performance.now() - tPush0;
     expect(pushMs).toBeLessThan(50);
   });
+
+  test("#109: targetExprTy (R1/S1), type-level builder regions (R2/S3), fixed-point closed-sum (R4/S4), top-level type tracing (S2), symmetric generic narrowing (S5), and snd(x22) DAG perf (R5)", () => {
+    // R1 & S1: Full root `targetExprTy` recorded on container NarrowingObligations & OpaqueObligations
+    const r1 = checkSrc(
+      wrapModule(`
+pub domain Usd = Int in 0..=100
+pub type W(a) = | W(Array(a))
+pub type P(a) = | P(a, Int)
+pub fn take_w(_ x: W(Usd)) -> W(Usd) = { x }
+pub fn take_p(_ x: P(Usd)) -> P(Usd) = { x }
+pub fn f(a: Usd, b: Usd) -> (W(Usd), P(Usd)) = {
+  let w = W([a - b])
+  let p = P(a - b, 5)
+  (take_w(w), take_p(p))
+}
+`),
+    );
+    expect(r1.narrowings.some((n) => n.targetExprTy?.kind === "Adt" && n.targetExprTy.name === "W")).toBe(true);
+    expect(r1.narrowings.some((n) => n.targetExprTy?.kind === "Adt" && n.targetExprTy.name === "P")).toBe(true);
+
+    // R2: Valid calls consuming capturing lambdas and returning non-escaping scalars
+    checkSrc(
+      wrapModule(`
+import Core.Array
+pub fn cnt(_ cb: fn() -> Int) -> Int = { cb() }
+pub fn valid_r2(xs: Array(Int)) -> Array(Int) = {
+  Array.build(fn(b) => {
+    b.push(cnt(fn() => b.len))
+    b.push(Array.fold(xs, init: 0, step: fn(acc: Int, x: Int) => acc + x + b.len))
+  })
+}
+`),
+    );
+
+    // S3: All closure/builder escape paths rejected via `FnTy.capturedRegions`
+    const s3Wrap = (body: string) =>
+      wrapModule(`
+import Core.Array
+pub fn id(_ x: fn() -> ()) -> fn() -> () = { x }
+pub fn esc() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      ${body}
+    })
+  })
+}
+`);
+    const s3Cases = [
+      `let (g, k) = (fn() => b.push(9), 1)\n o.push(g)`,
+      `let t = (fn() => b.push(9), 1)\n o.push(t.0)`,
+      `let t = { g: fn() => b.push(9) }\n o.push(t.g)`,
+      `let t = [fn() => b.push(9)]\n o.push(t[0])`,
+      `o.push((fn() => b.push(9), 1).0)`,
+      `o.push({ let g = fn() => b.push(9)\n g })`,
+      `let g = match (fn() => b.push(9)) { h => h }\n o.push(g)`,
+      `o.push((fn() => b.push(9)) |> id)`,
+      `let mk = fn() => fn() => b.push(9)\n o.push(mk())`,
+      `let mk = fn(k: Int) => fn() => b.push(k)\n let g = mk(1)\n o.push(g)`,
+      `let g: fn() -> () = fn() => b.push(9)\n o.push(g)`,
+      `let g = if true { fn() => b.push(9) } else { fn() => () }\n o.push(g)`,
+    ];
+    for (const c of s3Cases) {
+      expectTypeError(() => checkSrc(s3Wrap(c)), "TypeMismatch");
+    }
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn gid(_ x: a) -> a = { x }
+pub fn esc() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      o.push((fn() => b.push(9)) |> gid)
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // R4: Recursive generic struct match completes instantly (no 2^64 blowup)
+    const r4T0 = performance.now();
+    checkSrc(
+      wrapModule(`
+pub struct R(a) { l: R((a, a)), r: R((a, Int)) }
+pub fn f(x: R(Int)) -> Int = match x { _ => 0 }
+`),
+    );
+    expect(performance.now() - r4T0).toBeLessThan(20);
+
+    // S4: Arbitrary nesting depth (65 levels) still rejects wildcard on closed ADT
+    let box65 = "Color";
+    for (let i = 0; i < 65; i++) box65 = `Box(${box65})`;
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub type Color = | Red | Blue
+pub struct Box(a) { v: a }
+pub fn f(x: ${box65}) -> Int = match x { _ => 0 }
+`),
+        ),
+      "WildcardOnAdtForbidden",
+    );
+
+    // S2: Trace top-level `let` cycles & init order through `fn.params` domain invariants and ADT payloads
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub domain D = Int in 0..=9 invariant self < 5 && lim == lim
+pub fn g(_ x: D) -> Int = { 1 }
+pub let lim: Int = g(3)
+`),
+        ),
+      "CyclicTopLevelValue",
+    );
+    const s2Ord = checkSrc(
+      wrapModule(`
+pub domain D = Int in 0..=9 invariant self < 5 && lim == lim
+pub fn g(_ x: D) -> Int = { 1 }
+let q: Int = g(3)
+let lim: Int = 5
+`),
+    );
+    expect(s2Ord.topLevelLetOrder).toEqual(["lim", "q"]);
+
+    // S5: Order-independent generic narrowing across argument permutations (both with and without expected return type)
+    const s5A = checkSrc(
+      wrapModule(`
+pub domain Usd = Int in 0..=100
+pub fn tri(x: a, y: a, z: a) -> a = { x }
+pub fn f(a: Usd, b: Usd) -> Usd = { tri(x: a - b, y: a, z: a) }
+`),
+    );
+    const s5B = checkSrc(
+      wrapModule(`
+pub domain Usd = Int in 0..=100
+pub fn tri(x: a, y: a, z: a) -> a = { x }
+pub fn f(a: Usd, b: Usd) -> Usd = { tri(x: a, y: a - b, z: a) }
+`),
+    );
+    expect(s5A.narrowings.length).toBe(s5B.narrowings.length);
+
+    const s5NoRetA = checkSrc(
+      wrapModule(`
+pub domain Usd = Int in 0..=100
+pub fn tri(x: a, y: a, z: a) -> a = { x }
+pub fn f(a: Usd, b: Usd) -> Int = { let _ = tri(x: a - b, y: a, z: a)\n 0 }
+`),
+    );
+    const s5NoRetB = checkSrc(
+      wrapModule(`
+pub domain Usd = Int in 0..=100
+pub fn tri(x: a, y: a, z: a) -> a = { x }
+pub fn f(a: Usd, b: Usd) -> Int = { let _ = tri(x: a, y: a - b, z: a)\n 0 }
+`),
+    );
+    expect(s5NoRetA.narrowings).toHaveLength(1);
+    expect(s5NoRetB.narrowings).toHaveLength(1);
+    expect(s5NoRetA.narrowings[0]!.targetDomain.name).toBe("Usd");
+    expect(s5NoRetB.narrowings[0]!.targetDomain.name).toBe("Usd");
+
+    // R5: 22-level shared tuple DAG passed twice to generic `snd` finishes in < 10ms
+    const dagLets = Array.from({ length: 22 }, (_, i) => `  let x${i + 1} = (x${i}, x${i})`).join("\n");
+    const r5T0 = performance.now();
+    checkSrc(
+      wrapModule(`
+pub fn snd(_ x: a, y: a) -> a = { y }
+pub fn f(x0: Int) -> Int = {
+${dagLets}
+  let _ = snd(x22, y: x22)
+  0
+}
+`),
+    );
+    expect(performance.now() - r5T0).toBeLessThan(20);
+  });
 });

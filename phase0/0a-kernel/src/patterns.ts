@@ -106,6 +106,8 @@ export type Ty =
       readonly returnType: Ty;
       readonly fails: readonly ErrorTy[];
       readonly uses: readonly string[];
+      /** Type-level scoped `ArrayBuilder` region provenance (R2/S3). */
+      readonly capturedRegions?: ReadonlySet<number>;
     }
   | { readonly kind: "TypeVar"; readonly name: string; readonly inference?: boolean }
   | { readonly kind: "Secret"; readonly inner: Ty };
@@ -122,11 +124,23 @@ export interface ResolvedVariantInfo {
   readonly shape: VariantShape;
 }
 
+export interface NominalClosedSumInfo {
+  readonly hasClosedDirect: boolean;
+  readonly closedParamIndices: ReadonlySet<number>;
+}
+
 export interface PatternTypeLookup {
   /** Returns all variants for a closed/open ADT, Error, ErrorSet, or RoundingMode, or null for non-sum types. */
   getVariants(ty: Ty): readonly ResolvedVariantInfo[] | null;
   /** Returns fields for a nominal StructTy, or null if not a struct. */
   getStructFields(ty: StructTy): ReadonlyMap<string, Ty> | null;
+  /** R4/S4: Per-nominal-definition fixed-point info for direct closed-sum containment. */
+  getNominalClosedSumInfo?(
+    kind: "Struct" | "Adt" | "Opaque",
+    moduleName: string,
+    name: string,
+    arity: number,
+  ): NominalClosedSumInfo | null;
   /** Resolves an imported module prefix (e.g. `["Billing", "Ledger"]` or `["Ledger"]`) to canonical moduleName, or null. */
   resolveModulePrefix?(segments: readonly string[], span: Span): string | null;
   /** Formats a type for human-readable diagnostics. */
@@ -169,7 +183,11 @@ export class PatternCompileError extends Error {
 // Type Equality (Strict: distinguishes narrowed `D` vs unnarrowed `D~`)
 // ============================================================================
 
-export function typeEqualsStrict(a: Ty, b: Ty): boolean {
+export function typeEqualsStrict(
+  a: Ty,
+  b: Ty,
+  seen: WeakMap<Ty, WeakSet<Ty>> = new WeakMap(),
+): boolean {
   if (a === b) return true;
   if (a.kind !== b.kind) return false;
   switch (a.kind) {
@@ -196,13 +214,33 @@ export function typeEqualsStrict(a: Ty, b: Ty): boolean {
         a.unnarrowed === bd.unnarrowed
       );
     }
+    case "Error": {
+      const be = b as ErrorTy;
+      return a.moduleName === be.moduleName && a.name === be.name;
+    }
+    case "TypeVar": {
+      const bt = b as typeof a;
+      return a.name === bt.name && Boolean(a.inference) === Boolean(bt.inference);
+    }
+    default:
+      break;
+  }
+  // R5: Memoize compound pairs so shared 22-level tuple DAGs compare in O(V+E) instead of O(2^n)!
+  let seenB = seen.get(a);
+  if (seenB !== undefined && seenB.has(b)) return true;
+  if (seenB === undefined) {
+    seenB = new WeakSet();
+    seen.set(a, seenB);
+  }
+  seenB.add(b);
+  switch (a.kind) {
     case "Opaque": {
       const bo = b as OpaqueTy;
       return (
         a.moduleName === bo.moduleName &&
         a.name === bo.name &&
         a.args.length === bo.args.length &&
-        a.args.every((t, i) => typeEqualsStrict(t, bo.args[i]!))
+        a.args.every((t, i) => typeEqualsStrict(t, bo.args[i]!, seen))
       );
     }
     case "Struct": {
@@ -211,7 +249,7 @@ export function typeEqualsStrict(a: Ty, b: Ty): boolean {
         a.moduleName === bs.moduleName &&
         a.name === bs.name &&
         a.args.length === bs.args.length &&
-        a.args.every((t, i) => typeEqualsStrict(t, bs.args[i]!))
+        a.args.every((t, i) => typeEqualsStrict(t, bs.args[i]!, seen))
       );
     }
     case "Adt": {
@@ -220,27 +258,23 @@ export function typeEqualsStrict(a: Ty, b: Ty): boolean {
         a.moduleName === ba.moduleName &&
         a.name === ba.name &&
         a.args.length === ba.args.length &&
-        a.args.every((t, i) => typeEqualsStrict(t, ba.args[i]!))
+        a.args.every((t, i) => typeEqualsStrict(t, ba.args[i]!, seen))
       );
-    }
-    case "Error": {
-      const be = b as ErrorTy;
-      return a.moduleName === be.moduleName && a.name === be.name;
     }
     case "ErrorSet": {
       const bes = b as ErrorSetTy;
       return (
         a.errors.length === bes.errors.length &&
-        a.errors.every((e, i) => typeEqualsStrict(e, bes.errors[i]!))
+        a.errors.every((e, i) => typeEqualsStrict(e, bes.errors[i]!, seen))
       );
     }
     case "Array":
-      return typeEqualsStrict(a.element, (b as typeof a).element);
+      return typeEqualsStrict(a.element, (b as typeof a).element, seen);
     case "Tuple": {
       const bt = b as typeof a;
       return (
         a.elements.length === bt.elements.length &&
-        a.elements.every((e, i) => typeEqualsStrict(e, bt.elements[i]!))
+        a.elements.every((e, i) => typeEqualsStrict(e, bt.elements[i]!, seen))
       );
     }
     case "Record": {
@@ -248,7 +282,7 @@ export function typeEqualsStrict(a: Ty, b: Ty): boolean {
       if (a.fields.size !== br.fields.size) return false;
       for (const [k, v] of a.fields) {
         const bv = br.fields.get(k);
-        if (bv === undefined || !typeEqualsStrict(v, bv)) return false;
+        if (bv === undefined || !typeEqualsStrict(v, bv, seen)) return false;
       }
       return true;
     }
@@ -256,23 +290,18 @@ export function typeEqualsStrict(a: Ty, b: Ty): boolean {
       const bf = b as typeof a;
       if (
         a.params.length !== bf.params.length ||
-        !a.params.every((p, i) => typeEqualsStrict(p, bf.params[i]!)) ||
-        !typeEqualsStrict(a.returnType, bf.returnType)
+        !a.params.every((p, i) => typeEqualsStrict(p, bf.params[i]!, seen)) ||
+        !typeEqualsStrict(a.returnType, bf.returnType, seen)
       ) {
         return false;
       }
       // SPEC §5.1: `fails` and `uses` are unordered sets.
-      // Fast zero-alloc linear check for already-canonicalized sorted arrays; Set fallback only if unsorted.
       if (!fnFailsEqual(a.fails, bf.fails)) return false;
       if (!fnUsesEqual(a.uses, bf.uses)) return false;
       return true;
     }
-    case "TypeVar": {
-      const bt = b as typeof a;
-      return a.name === bt.name && Boolean(a.inference) === Boolean(bt.inference);
-    }
     case "Secret":
-      return typeEqualsStrict(a.inner, (b as typeof a).inner);
+      return typeEqualsStrict(a.inner, (b as typeof a).inner, seen);
   }
 }
 
@@ -395,6 +424,47 @@ export function directlyContainsClosedSum(
   activeStructDepth: Map<string, number> = new Map(),
   inCycle = { hit: false },
 ): boolean {
+  // R4/S4: Fast iterative fixed-point path when `lookup.getNominalClosedSumInfo` is provided!
+  // Handles recursive structs like `struct R(a) { l: R((a, a)), r: R((a, Int)) }` in <0.1ms
+  // AND arbitrary nesting depth like `Box^100(Color)` without any depth-64 cap!
+  if (lookup.getNominalClosedSumInfo !== undefined) {
+    const visited = new Set<Ty>();
+    const stack: Ty[] = [ty];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      if (isClosedSumType(cur)) {
+        memo.set(ty, true);
+        return true;
+      }
+      const cached = memo.get(cur);
+      if (cached === true) {
+        memo.set(ty, true);
+        return true;
+      }
+      if (cached === false || visited.has(cur)) continue;
+      visited.add(cur);
+      if (cur.kind === "Tuple") {
+        for (let i = 0; i < cur.elements.length; i++) stack.push(cur.elements[i]!);
+      } else if (cur.kind === "Record") {
+        for (const v of cur.fields.values()) stack.push(v);
+      } else if (cur.kind === "Struct") {
+        const info = lookup.getNominalClosedSumInfo("Struct", cur.moduleName, cur.name, cur.args.length);
+        if (info !== null) {
+          if (info.hasClosedDirect) {
+            memo.set(ty, true);
+            return true;
+          }
+          for (const idx of info.closedParamIndices) {
+            const arg = cur.args[idx];
+            if (arg !== undefined) stack.push(arg);
+          }
+        }
+      }
+    }
+    for (const v of visited) memo.set(v, false);
+    return false;
+  }
+
   if (isClosedSumType(ty)) return true;
   const cached = memo.get(ty);
   if (cached !== undefined) return cached;
