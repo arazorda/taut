@@ -4028,4 +4028,73 @@ pub fn bad_fn_ret_join(c: Bool) -> Array(fn() -> Int) = {
       "TypeMismatch",
     );
   });
+
+  test("#214: j-as-sink parameter joins and expected === actual self-recursive builder joins", () => {
+    // 1. `j`-as-sink parameter joins (`if`/`match`/tuple) — `p` has implicit region `0`
+    const sinkJoinCases = [
+      `let j = if c { p } else { b }\n feed(x: fn() => b.push(fn() => ()), u: fn(g: fn() -> ()) => j.push(g))`,
+      `let j = match c { true => p, false => b, }\n feed(x: fn() => b.push(fn() => ()), u: fn(g: fn() -> ()) => j.push(g))`,
+      `let (j, _) = if c { (p, 1) } else { (b, 2) }\n feed(x: fn() => b.push(fn() => ()), u: fn(g: fn() -> ()) => j.push(g))`,
+    ];
+    for (const body of sinkJoinCases) {
+      expectTypeError(
+        () =>
+          checkSrc(
+            wrapModule(`
+import Core.Array
+pub fn feed(x: fn() -> (), u: fn(fn() -> ()) -> ()) -> () = { u(x) }
+pub fn bad_j_sink(p: ArrayBuilder(fn() -> ()), c: Bool) -> Array(fn() -> ()) = {
+  Array.build(fn(b) => {
+    ${body}
+  })
+}
+`),
+          ),
+        "TypeMismatch",
+      );
+    }
+
+    // 2. Self-recursive `expected === actual` builder joins (`if`, `match`, tuple `(b, 1)`)
+    const recCases = [
+      `let next: ArrayBuilder(fn() -> ()) = if go { p } else { b }\n feed(x: fn() => b.push(fn() => ()), u: fn(g: fn() -> ()) => next.push(g))`,
+      `let next: ArrayBuilder(fn() -> ()) = match go { true => p, false => b, }\n feed(x: fn() => b.push(fn() => ()), u: fn(g: fn() -> ()) => next.push(g))`,
+      `let (next, _): (ArrayBuilder(fn() -> ()), Int) = if go { (p, 1) } else { (b, 2) }\n feed(x: fn() => b.push(fn() => ()), u: fn(g: fn() -> ()) => next.push(g))`,
+    ];
+    for (const body of recCases) {
+      expectTypeError(
+        () =>
+          checkSrc(
+            wrapModule(`
+import Core.Array
+pub fn feed(x: fn() -> (), u: fn(fn() -> ()) -> ()) -> () = { u(x) }
+pub fn rec(p: ArrayBuilder(fn() -> ()), go: Bool) -> Array(fn() -> ()) = {
+  Array.build(fn(b) => {
+    ${body}
+    if go { let _ = rec(p: p, go: false)\n () }
+  })
+}
+`),
+          ),
+        "TypeMismatch",
+      );
+    }
+    // Direct `rec(p: if go { p } else { b }, go: false)`
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn feed(x: fn() -> (), u: fn(fn() -> ()) -> ()) -> () = { u(x) }
+pub fn rec(p: ArrayBuilder(fn() -> ()), go: Bool) -> () = {
+  let _: Array(fn() -> ()) = Array.build(fn(b) => {
+    let q = if go { p } else { b }
+    feed(x: fn() => b.push(fn() => ()), u: fn(g: fn() -> ()) => q.push(g))
+    if go { rec(p: if go { p } else { b }, go: false) }
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+  });
 });

@@ -1579,7 +1579,11 @@ export class ModuleTypechecker implements PatternTypeLookup {
     actual: Ty,
     memo: WeakMap<Ty, WeakMap<Ty, Ty>> = new WeakMap(),
   ): Ty {
-    if (expected === actual) return expected;
+    if (expected === actual) {
+      const own = new Set<number>();
+      this.collectTyRegions(expected, own);
+      if (own.size === 0) return expected;
+    }
 
     let mb = memo.get(expected);
     if (mb !== undefined) {
