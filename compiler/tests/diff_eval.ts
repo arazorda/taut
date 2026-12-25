@@ -2295,6 +2295,192 @@ pub export fn f(n: Int) -> Int uses {} = {
       args: [vInt(60)],
       expectStatus: "ok",
     },
+
+    // --- 23. Opus c64: struct-field & local closure CBV arg coercion before later trapping arg ---
+    {
+      id: "domain/c64-struct-field-fn-cbv-trap",
+      group: "domain",
+      src: `module C64FieldFn
+level L1
+realm shared
+import Core.Array
+pub domain Qty = Int in 0..=100
+pub struct Holder { f: fn(Qty, Int) -> Int }
+pub export fn run(n: Int) -> Int uses {} = {
+  let a = Qty.from_int(n)
+  let k = Holder { f: fn(q: Qty, y: Int) -> Int => y }
+  k.f(a + a, Array.len(Array.set([a], 5, value: a)))
+}
+`,
+      fn: "C64FieldFn.run",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c64-local-closure-cbv-trap",
+      group: "domain",
+      src: `module C64LocalFn
+level L1
+realm shared
+import Core.Array
+pub domain Qty = Int in 0..=100
+pub export fn run(n: Int) -> Int uses {} = {
+  let a = Qty.from_int(n)
+  let g = fn(q: Qty, y: Int) -> Int => y
+  g(a + a, Array.len(Array.set([a], 5, value: a)))
+}
+`,
+      fn: "C64LocalFn.run",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+
+    // --- 24. Astra c64: same-name imported struct, mixed Array.{push,set,concat}, contract concat ---
+    {
+      id: "contracts/c64-same-name-import-struct-lit-trap",
+      group: "contracts",
+      files: {
+        "src/Lib.tt": `module Lib
+level L1
+realm shared
+pub struct Positive { n: Int }
+  invariant self.n > 0
+`,
+        "src/Client.tt": `module Client
+level L1
+realm shared
+import Lib
+pub struct Positive { n: Int }
+  invariant self.n >= 0
+fn through(n: Int) -> Bool = {
+  let p = Lib.Positive { n: n }
+  p.n == n
+}
+pub struct S { n: Int }
+  invariant through(n: self.n)
+pub export fn wrap(n: Int) -> Int uses {} = {
+  let _ = S { n: n }
+  1
+}
+`,
+      },
+      fn: "Client.wrap",
+      args: [vInt(0)],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "contracts/c64-same-name-import-struct-spread-trap",
+      group: "contracts",
+      files: {
+        "src/Lib.tt": `module Lib
+level L1
+realm shared
+pub struct Positive { n: Int }
+  invariant self.n > 0
+`,
+        "src/Client.tt": `module Client
+level L1
+realm shared
+import Lib
+pub struct Positive { n: Int }
+  invariant self.n >= 0
+fn through(n: Int) -> Bool = {
+  let b = Lib.Positive { n: 1 }
+  let p = Lib.Positive { ..b, n: n }
+  p.n == n
+}
+pub struct S { n: Int }
+  invariant through(n: self.n)
+pub export fn wrap(n: Int) -> Int uses {} = {
+  let _ = S { n: n }
+  1
+}
+`,
+      },
+      fn: "Client.wrap",
+      args: [vInt(0)],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c64-mixed-pipe-push-trap",
+      group: "domain",
+      src: `module MixedPipePushExec
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int uses {} = {
+  let x = D.from_int(n)
+  Array.len([x + x] |> Array.push(value: x))
+}
+`,
+      fn: "MixedPipePushExec.wrap",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c64-mixed-set-oob-trap",
+      group: "domain",
+      src: `module MixedSetExec
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int uses {} = {
+  let x = D.from_int(n)
+  Array.len(Array.set([x + x], 1, value: x))
+}
+`,
+      fn: "MixedSetExec.wrap",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "contracts/c64-concat-contract-no-narrow-ok",
+      group: "contracts",
+      src: `module ConcatContract
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+fn through(x: D) -> Bool = Array.len(Array.concat([x], ys: [x + x])) > 0
+pub struct S { d: D }
+  invariant through(x: self.d)
+pub export fn wrap(n: Int) -> Int uses {} = {
+  let _ = S { d: D.from_int(n) }
+  1
+}
+`,
+      fn: "ConcatContract.wrap",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c64-pipe-concat-contract-no-narrow-ok",
+      group: "contracts",
+      src: `module PipeConcatContract
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+fn through(x: D) -> Bool = Array.len([x] |> Array.concat(ys: [x + x])) > 0
+pub struct S { d: D }
+  invariant through(x: self.d)
+pub export fn wrap(n: Int) -> Int uses {} = {
+  let _ = S { d: D.from_int(n) }
+  1
+}
+`,
+      fn: "PipeConcatContract.wrap",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
   ];
 }
 

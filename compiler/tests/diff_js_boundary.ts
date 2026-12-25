@@ -1369,6 +1369,33 @@ pub export fn check(p: P) -> Int32 = { p.a }
         assertEq(takePos({ x: 0 }).ok, false, "Pos(0) must fail if-invariant on facade");
       },
     },
+    {
+      id: "c64-3-transitive-3mod-facade",
+      run: async (bin) => {
+        const proj = mkdtempSync(join(tmpdir(), "c64-3-3mod-"));
+        tempDirs.push(proj);
+        mkdirSync(join(proj, "src"), { recursive: true });
+        writeFileSync(join(proj, "taut.toml"), `[package]\nname = "c643"\nversion = "0.1.0"\n`);
+        writeFileSync(join(proj, "src/ModA.tt"), `module ModA\nlevel L1\nrealm shared\npub domain Even = Int in 0..=100\n  invariant if (self % 2) == 0 { true } else { false }\npub struct Pos { x: Int }\n  invariant if self.x > 0 { true } else { false }\npub struct PlainSt { v: Int }\n`);
+        writeFileSync(join(proj, "src/ModB.tt"), `module ModB\nlevel L1\nrealm shared\nimport ModA\npub struct WrapDom { e: ModA.Even }\npub struct WrapSt { p: ModA.Pos, pl: ModA.PlainSt }\n`);
+        writeFileSync(join(proj, "src/ModC.tt"), `module ModC\nlevel L1\nrealm shared\nimport ModB\npub export fn takeDom(w: ModB.WrapDom) -> ModB.WrapDom = { w }\npub export fn takeSt(w: ModB.WrapSt) -> ModB.WrapSt = { w }\npub export fn bump(w: ModB.WrapSt) -> Int = { w.p.x + w.pl.v }\n`);
+        const outDir = join(proj, "out");
+        const br = spawnSync(bin, ["build", "--js", "--out", outDir, proj], { encoding: "utf8" });
+        assert(br.signal === null && br.status === 0, `c64-3 build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);
+        const mod = (await import(`${pathToFileURL(join(outDir, "ModC.mjs")).href}?v=${Date.now()}-${Math.random()}`)) as {
+          takeDom: (w: { e: number }) => { ok: boolean; value?: { e: number }; error?: { kind: string } };
+          takeSt: (w: { p: { x: number }; pl: { v: number } }) => { ok: boolean; value?: unknown; error?: { kind: string } };
+          bump: (w: { p: { x: number }; pl: { v: number } }) => { ok: boolean; value?: number; error?: { kind: string } };
+        };
+        assertEq(mod.takeDom({ e: 4 }).ok, true, "takeDom(4) must pass");
+        assertEq(mod.takeDom({ e: 3 }).ok, false, "takeDom(3) must fail ModA.Even invariant");
+        assertEq(mod.takeSt({ p: { x: 2 }, pl: { v: 7 } }).ok, true, "takeSt ok must pass");
+        assertEq(mod.takeSt({ p: { x: 0 }, pl: { v: 7 } }).ok, false, "takeSt(0) must fail ModA.Pos invariant");
+        const br2 = mod.bump({ p: { x: 2 }, pl: { v: 7 } });
+        assertEq(br2.ok, true, "bump ok");
+        assertEq(br2.value, 9, "bump value == 9");
+      },
+    },
   ];
 }
 

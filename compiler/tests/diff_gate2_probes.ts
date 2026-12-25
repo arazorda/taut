@@ -2119,6 +2119,71 @@ pub export fn caught(x: D) -> Int uses {} = {
     return run3WayCase(b, "c675/c63-1-if-match-inv-internal", src, "main", [vInt(3)], { isExport: true });
   });
 
+  // =========================================================================
+  // Section R: #685 Opus 5.6 High Commit 64 Freeze Confirmation (R1/R2)
+  // =========================================================================
+  const Q685 = `module Opus685\nlevel L1\nrealm shared\nimport Core.Array\npub domain Qty = Int in 0..=100\n`;
+  // R1: indirect call CBV ordering with later pending_stmts trap (`Array.set`), struct-field fn, and arg-0 pending
+  add("c685/r1-indirect-set-cbv-order", (b) => {
+    const src = `${Q685}pub export fn main(n: Int) -> Int = { let a = Qty.from_int(n)\n  let g = fn(q: Qty, y: Int) -> Int => y\n  g(a + a, Array.len(Array.set([a], 5, value: a))) }\n`;
+    return run3WayCase(b, "c685/r1-indirect-set-cbv-order", src, "main", [vInt(60)], { isExport: true });
+  });
+  add("c685/r1-indirect-struct-field-cbv-order", (b) => {
+    const src = `${Q685}pub struct K { f: fn(Qty, Int) -> Int }\npub export fn main(n: Int) -> Int = { let a = Qty.from_int(n)\n  let k = K { f: fn(q: Qty, y: Int) -> Int => y }\n  k.f(a + a, 1 / (n - n)) }\n`;
+    return run3WayCase(b, "c685/r1-indirect-struct-field-cbv-order", src, "main", [vInt(60)], { isExport: true });
+  });
+  add("c685/r1-indirect-arg0-pending-div0", (b) => {
+    const src = `${Q685}pub export fn main(n: Int) -> Int = { let a = Qty.from_int(n)\n  let g = fn(q: Qty, y: Int) -> Int => y\n  g(Array.get([a + a], 0), 1 / (n - n)) }\n`;
+    return run3WayCase(b, "c685/r1-indirect-arg0-pending-div0", src, "main", [vInt(60)], { isExport: true });
+  });
+  // R2: `Array.fold` accumulator narrowing in `contract_mode` (`requires` + `invariant`)
+  add("c685/r2-contract-fold-acc-narrow", (b) => {
+    const src = `${Q685}fn ok(a: Qty) -> Bool = { Array.fold([1], init: a, step: fn(_, x) => a + a) >= Qty.min }\npub export fn main(n: Int) -> Int requires ok(a: Qty.from_int(n)) = { n }\n`;
+    return run3WayCase(b, "c685/r2-contract-fold-acc-narrow", src, "main", [vInt(60)], { isExport: true, specs: true });
+  });
+  add("c685/r2-contract-fold-inv-acc-narrow", (b) => {
+    const src = `${Q685}fn ok(a: Qty) -> Bool = { Array.fold([1], init: a, invariant (i, acc) => i >= 0, step: fn(acc, x) => a + a) >= Qty.min }\npub export fn main(n: Int) -> Int requires ok(a: Qty.from_int(n)) = { n }\n`;
+    return run3WayCase(b, "c685/r2-contract-fold-inv-acc-narrow", src, "main", [vInt(60)], { isExport: true, specs: true });
+  });
+  add("c685/r2-contract-fold-fnref-acc-narrow", (b) => {
+    const src = `${Q685}fn step_fn(acc: Qty, x: Int) -> Qty = { acc + acc }\nfn ok(a: Qty) -> Bool = { Array.fold([1], init: a, step: step_fn) >= Qty.min }\npub export fn main(n: Int) -> Int requires ok(a: Qty.from_int(n)) = { n }\n`;
+    return run3WayCase(b, "c685/r2-contract-fold-fnref-acc-narrow", src, "main", [vInt(60)], { isExport: true, specs: true });
+  });
+
+  // =========================================================================
+  // Section S: #691 Astra 6.3 XHigh Commit 64 Freeze Confirmation (#1/#3/#4/#5)
+  // =========================================================================
+  const Q691 = `module Astra691\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\n`;
+  const sCases: Array<[string, string, TautValue[]]> = [
+    ["a1-inline-lit-only", `${Q691}pub struct Box { d: D }\n  invariant Array.len(Array.push([self.d], value: self.d + self.d)) > 0\npub struct S { d: D }\n  invariant (Box { d: self.d }).d == self.d\npub export fn main(n: Int) -> Int = { let _ = S { d: D.from_int(n) }\n  1 }`, [vInt(5)]],
+    ["a1-inline-spread-only", `${Q691}pub struct Box { d: D }\n  invariant Array.len(Array.push([self.d], value: self.d + self.d)) > 0\npub struct S { base: Box, d: D }\n  invariant (Box { ..self.base, d: self.d }).d == self.d\npub export fn main(n: Int) -> Int = { let a = Box { d: D.from_int(1) }\n  let _ = S { base: a, d: D.from_int(n) }\n  1 }`, [vInt(5)]],
+    ["a1-inline-set-lit", `${Q691}pub struct Box { d: D }\n  invariant Array.len(Array.set([self.d], 0, value: self.d + self.d)) > 0\nfn through(x: D) -> Bool = { let _ = Box { d: x }\n  true }\npub struct S { d: D }\n  invariant through(x: self.d)\npub export fn main(n: Int) -> Int = { let _ = S { d: D.from_int(n) }\n  1 }`, [vInt(5)]],
+    ["a4-ind-later-exec", `${Q691}fn pick(n: Int) -> fn(D, Int) -> Int = fn(a, b) => b + n\npub export fn main(n: Int) -> Int = { let x = D.from_int(n)\n  pick(n: 0)(x + x, Array.len(Array.set([x], 1 / 0, value: x))) }`, [vInt(6)]],
+    ["a4-ind-first-exec", `${Q691}fn pick(n: Int) -> fn(D, Int) -> Int = fn(a, b) => b + n\npub export fn main(n: Int) -> Int = { let x = D.from_int(n)\n  pick(n: 0)(Array.get(Array.push([x], value: x), 0) + x, 1 / 0) }`, [vInt(6)]],
+    ["a5-concat-contract", `${Q691}fn through(x: D) -> Bool = Array.len(Array.concat([x], ys: [x + x])) > 0\npub struct S { d: D }\n  invariant through(x: self.d)\npub export fn main(n: Int) -> Int = { let _ = S { d: D.from_int(n) }\n  1 }`, [vInt(6)]],
+    ["a5-pipe-concat-contract", `${Q691}fn through(x: D) -> Bool = Array.len([x] |> Array.concat(ys: [x + x])) > 0\npub struct S { d: D }\n  invariant through(x: self.d)\npub export fn main(n: Int) -> Int = { let _ = S { d: D.from_int(n) }\n  1 }`, [vInt(6)]],
+    ["a3-mixed-push", `${Q691}pub export fn main(n: Int) -> Int = { let x = D.from_int(n)\n  Array.len(Array.push([x + x], value: x)) }`, [vInt(6)]],
+    ["a3-mixed-pipe-push", `${Q691}pub export fn main(n: Int) -> Int = { let x = D.from_int(n)\n  Array.len([x + x] |> Array.push(value: x)) }`, [vInt(6)]],
+    ["a3-mixed-set", `${Q691}pub export fn main(n: Int) -> Int = { let x = D.from_int(n)\n  Array.len(Array.set([x + x], 0, value: x)) }`, [vInt(6)]],
+    ["a3-mixed-set-oob", `${Q691}pub export fn main(n: Int) -> Int = { let x = D.from_int(n)\n  Array.len(Array.set([x + x], 1, value: x)) }`, [vInt(6)]],
+    ["a3-mixed-pipe-set", `${Q691}pub export fn main(n: Int) -> Int = { let x = D.from_int(n)\n  Array.len([x + x] |> Array.set(0, value: x)) }`, [vInt(6)]],
+    ["a3-mixed-concat", `${Q691}pub export fn main(n: Int) -> Int = { let x = D.from_int(n)\n  Array.len(Array.concat([x + x], ys: [x])) }`, [vInt(6)]],
+    ["a3-mixed-pipe-concat", `${Q691}pub export fn main(n: Int) -> Int = { let x = D.from_int(n)\n  Array.len([x + x] |> Array.concat(ys: [x])) }`, [vInt(6)]],
+  ];
+  for (const [id, src, cargs] of sCases) {
+    add(`c691/${id}`, (b) => run3WayCase(b, `c691/${id}`, src, "main", cargs, { isExport: true }));
+  }
+
+  // Neon C64-4: contract-mode Int/Int32/Decimal53 domain bound checks on BigInt > 2^53 - 1 trap DomainBoundViolation
+  add("c695/c64-4-contract-bigint-dom-bound-inv", (b) => {
+    const src = `module Neon695\nlevel L1\nrealm shared\npub domain Even = Int in 0..=100\n  invariant (self % 2) == 0\npub export fn main(x: Int) -> Int requires Even.from_int(x * x * x) >= Even.min = { x }\n`;
+    return run3WayCase(b, "c695/c64-4-contract-bigint-dom-bound-inv", src, "main", [vInt(1_000_000)], { isExport: true, specs: true });
+  });
+  add("c695/c64-4-contract-bigint-dom-bound-plain", (b) => {
+    const src = `module Neon695B\nlevel L1\nrealm shared\npub domain Plain = Int in 0..=100\npub export fn main(x: Int) -> Int requires Plain.from_int(x * x * x) >= Plain.min = { x }\n`;
+    return run3WayCase(b, "c695/c64-4-contract-bigint-dom-bound-plain", src, "main", [vInt(1_000_000)], { isExport: true, specs: true });
+  });
+
   return cases;
 }
 

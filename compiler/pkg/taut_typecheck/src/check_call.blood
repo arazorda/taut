@@ -142,6 +142,68 @@ fn expect_array_elem(
     }
 }
 
+fn is_non_empty_array_lit(ast: taut_syntax.Ast, eid: u32) -> bool {
+    let cur: u32 = eid
+    while cur != taut_syntax.NO_ID {
+        match ast.exprs[cur.to_u64()].kind {
+            taut_syntax.ExprKind.Paren { inner } => { cur = inner },
+            taut_syntax.ExprKind.Array { elems } => return elems.len > 0u32,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn ty_has_unnarrowed_dom(pool: TypePool, ty: TypeId, depth: u32) -> bool {
+    if depth > 64u32 || ty.raw == NO_TYPE { return false }
+    match pool.kind(ty) {
+        TypeKind.Domain { def: _, unnarrowed } => unnarrowed,
+        TypeKind.Array { elem } => ty_has_unnarrowed_dom(pool, elem, depth + 1u32),
+        TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if ty_has_unnarrowed_dom(pool, pool.id_at(elems, i), depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                if ty_has_unnarrowed_dom(pool, pool.field_at(fields, i).ty, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Adt { def: _, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_has_unnarrowed_dom(pool, pool.id_at(args, i), depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Struct { def: _, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_has_unnarrowed_dom(pool, pool.id_at(args, i), depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Opaque { def: _, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_has_unnarrowed_dom(pool, pool.id_at(args, i), depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Secret { inner } => ty_has_unnarrowed_dom(pool, inner, depth + 1u32),
+        _ => false,
+    }
+}
+
 fn check_callback_uses_and_fails(
     mut ctx: CheckCtx,
     fails: TyRange,
@@ -520,30 +582,52 @@ fn check_builtin_call(
             let elem_ty: TypeId = match ctx.env.pool.kind(t0) {
                 TypeKind.Array { elem } => elem,
                 TypeKind.Never => {
-            ctx.diag("NonCallableType", sp, "Cannot call value of non-function type 'Never'")
-            TY_ERROR
-        },
+                    ctx.diag("NonCallableType", sp, "Cannot call value of non-function type 'Never'")
+                    TY_ERROR
+                },
                 _ => {
                     let s0: str = format_type(ctx.env.pool, ctx.env.interner, t0)
                     ctx.diag("TypeMismatch", sp, "Array.${fn_name} expects Array(a), got '${s0}'")
                     return Option.Some(TY_NEVER)
                 },
             }
+            let val_ty: TypeId = elem_ty
             if fn_name == "set" {
                 let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
                 let a2: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 2u32).to_u64()]
+                if a1.kind == 1u8 && a1.label != taut_syntax.NO_ID {
+                    ctx.diag("ArgumentOrderOrLabelMismatch", a1.span, "Index argument to 'Array.set' must be positional")
+                }
+                if a2.kind == 1u8 && a2.label != taut_syntax.NO_ID {
+                    let lbl2: view str = ctx.ast.idents[a2.label.to_u64()].name
+                    if lbl2 != "value" {
+                        ctx.diag("ArgumentOrderOrLabelMismatch", a2.span, "Expected argument label 'value:' in 'Array.set', got '${lbl2}:'")
+                    }
+                } else {
+                    ctx.diag("MissingArgumentLabel", a2.span, "Third argument to 'Array.set' must be named 'value:'")
+                }
                 let t1: TypeId = check_expr(mut ctx, a1.value, TY_INT)
                 let _ = ctx.check_assign(TY_INT, t1, a1.span, "Array.set")
-                let t2: TypeId = check_expr(mut ctx, a2.value, elem_ty)
-                let _ = ctx.check_assign(elem_ty, t2, a2.span, "Array.set")
+                val_ty = check_expr(mut ctx, a2.value, elem_ty)
+                let _ = ctx.check_assign(elem_ty, val_ty, a2.span, "Array.set")
             } else {
                 let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
-                let val_ok: bool = if a1.kind == 1u8 && a1.label != taut_syntax.NO_ID { ctx.ast.idents[a1.label.to_u64()].name == "value" } else { false }
-                if !val_ok {
+                if a1.kind == 1u8 && a1.label != taut_syntax.NO_ID {
+                    let lbl1: view str = ctx.ast.idents[a1.label.to_u64()].name
+                    if lbl1 != "value" {
+                        ctx.diag("ArgumentOrderOrLabelMismatch", a1.span, "Expected argument label 'value:' in 'Array.push', got '${lbl1}:'")
+                    }
+                } else {
                     ctx.diag("MissingArgumentLabel", a1.span, "Second argument to 'Array.push' must be named 'value:'")
                 }
-                let t1: TypeId = check_expr(mut ctx, a1.value, elem_ty)
-                let _ = ctx.check_assign(elem_ty, t1, a1.span, "Array.push")
+                val_ty = check_expr(mut ctx, a1.value, elem_ty)
+                let _ = ctx.check_assign(elem_ty, val_ty, a1.span, "Array.push")
+            }
+            if ctx.env.pool.kind(t0) is TypeKind.Array { .. } {
+                let joined_elem: TypeId = join_generic_domains(mut ctx.env.pool, elem_ty, val_ty)
+                if joined_elem.raw != elem_ty.raw {
+                    return Option.Some(ctx.env.pool.mk_array(joined_elem))
+                }
             }
             return Option.Some(t0)
         }
@@ -555,8 +639,33 @@ fn check_builtin_call(
             let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
             let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
             let t0: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
-            let t1: TypeId = check_expr(mut ctx, a1.value, t0)
-            let _ = ctx.check_assign(t0, t1, a1.span, "Array.concat")
+            let elem0_opt: Option<TypeId> = expect_array_elem(mut ctx, t0, a0.span, "Array.concat")
+            if a1.kind == 1u8 && a1.label != taut_syntax.NO_ID {
+                let lbl1: view str = ctx.ast.idents[a1.label.to_u64()].name
+                if lbl1 != "ys" {
+                    ctx.diag("ArgumentOrderOrLabelMismatch", a1.span, "Expected argument label 'ys:' in 'Array.concat', got '${lbl1}:'")
+                }
+            } else {
+                ctx.diag("MissingArgumentLabel", a1.span, "Second argument to 'Array.concat' must be named 'ys:'")
+            }
+            let ys_hint: TypeId = if ty_has_unnarrowed_dom(ctx.env.pool, t0, 0u32) && is_non_empty_array_lit(ctx.ast, a1.value) {
+                TypeId { raw: NO_TYPE }
+            } else {
+                t0
+            }
+            let t1: TypeId = check_expr(mut ctx, a1.value, ys_hint)
+            match elem0_opt {
+                Option.Some(_) => {
+                    let _ = ctx.check_assign(t0, t1, a1.span, "Array.concat")
+                },
+                Option.None => {
+                    let _ = expect_array_elem(mut ctx, t1, a1.span, "Array.concat")
+                    return Option.Some(TY_ERROR)
+                },
+            }
+            if (ctx.env.pool.kind(t0) is TypeKind.Array { .. }) && (ctx.env.pool.kind(t1) is TypeKind.Array { .. }) {
+                return Option.Some(join_generic_domains(mut ctx.env.pool, t0, t1))
+            }
             return Option.Some(t0)
         }
         if fn_name == "slice" {
@@ -3198,10 +3307,27 @@ pub fn check_pipe_call_rhs_ex(
                                 }
                                 let a0: view taut_syntax.CallArg = ctx.ast.call_args[args.start.to_u64()]
                                 let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args.start + 1u32).to_u64()]
+                                if a0.kind == 1u8 && a0.label != taut_syntax.NO_ID {
+                                    ctx.diag("ArgumentOrderOrLabelMismatch", a0.span, "Index argument to 'Array.set' must be positional")
+                                }
+                                if a1.kind == 1u8 && a1.label != taut_syntax.NO_ID {
+                                    let lbl1: view str = ctx.ast.idents[a1.label.to_u64()].name
+                                    if lbl1 != "value" {
+                                        ctx.diag("ArgumentOrderOrLabelMismatch", a1.span, "Expected argument label 'value:' in 'Array.set', got '${lbl1}:'")
+                                    }
+                                } else {
+                                    ctx.diag("MissingArgumentLabel", a1.span, "Third argument to 'Array.set' must be named 'value:'")
+                                }
                                 let t1: TypeId = check_expr(mut ctx, a0.value, TY_INT)
                                 let _ = ctx.check_assign(TY_INT, t1, a0.span, "Array.set")
                                 let t2: TypeId = check_expr(mut ctx, a1.value, elem_ty)
                                 let _ = ctx.check_assign(elem_ty, t2, a1.span, "Array.set")
+                                if ctx.env.pool.kind(lty) is TypeKind.Array { .. } {
+                                    let joined_elem: TypeId = join_generic_domains(mut ctx.env.pool, elem_ty, t2)
+                                    if joined_elem.raw != elem_ty.raw {
+                                        return ctx.env.pool.mk_array(joined_elem)
+                                    }
+                                }
                                 return lty
                             }
                             if q == "Array" && fn_nm == "push" && args.len == 1u32 {
@@ -3214,12 +3340,22 @@ pub fn check_pipe_call_rhs_ex(
                                     Option.None => return TY_ERROR,
                                 }
                                 let a0: view taut_syntax.CallArg = ctx.ast.call_args[args.start.to_u64()]
-                                let val_ok: bool = if a0.kind == 1u8 && a0.label != taut_syntax.NO_ID { ctx.ast.idents[a0.label.to_u64()].name == "value" } else { false }
-                                if !val_ok {
+                                if a0.kind == 1u8 && a0.label != taut_syntax.NO_ID {
+                                    let lbl0: view str = ctx.ast.idents[a0.label.to_u64()].name
+                                    if lbl0 != "value" {
+                                        ctx.diag("ArgumentOrderOrLabelMismatch", a0.span, "Expected argument label 'value:' in 'Array.push', got '${lbl0}:'")
+                                    }
+                                } else {
                                     ctx.diag("MissingArgumentLabel", a0.span, "Second argument to 'Array.push' must be named 'value:'")
                                 }
                                 let t1: TypeId = check_expr(mut ctx, a0.value, elem_ty)
                                 let _ = ctx.check_assign(elem_ty, t1, a0.span, "Array.push")
+                                if ctx.env.pool.kind(lty) is TypeKind.Array { .. } {
+                                    let joined_elem: TypeId = join_generic_domains(mut ctx.env.pool, elem_ty, t1)
+                                    if joined_elem.raw != elem_ty.raw {
+                                        return ctx.env.pool.mk_array(joined_elem)
+                                    }
+                                }
                                 return lty
                             }
                             if q == "Array" && fn_nm == "concat" && args.len == 1u32 {
@@ -3232,8 +3368,24 @@ pub fn check_pipe_call_rhs_ex(
                                     Option.None => return TY_ERROR,
                                 }
                                 let a0: view taut_syntax.CallArg = ctx.ast.call_args[args.start.to_u64()]
-                                let t1: TypeId = check_expr(mut ctx, a0.value, lty)
+                                if a0.kind == 1u8 && a0.label != taut_syntax.NO_ID {
+                                    let lbl0: view str = ctx.ast.idents[a0.label.to_u64()].name
+                                    if lbl0 != "ys" {
+                                        ctx.diag("ArgumentOrderOrLabelMismatch", a0.span, "Expected argument label 'ys:' in 'Array.concat', got '${lbl0}:'")
+                                    }
+                                } else {
+                                    ctx.diag("MissingArgumentLabel", a0.span, "Second argument to 'Array.concat' must be named 'ys:'")
+                                }
+                                let ys_hint: TypeId = if ty_has_unnarrowed_dom(ctx.env.pool, lty, 0u32) && is_non_empty_array_lit(ctx.ast, a0.value) {
+                                    TypeId { raw: NO_TYPE }
+                                } else {
+                                    lty
+                                }
+                                let t1: TypeId = check_expr(mut ctx, a0.value, ys_hint)
                                 let _ = ctx.check_assign(lty, t1, a0.span, "Array.concat")
+                                if (ctx.env.pool.kind(lty) is TypeKind.Array { .. }) && (ctx.env.pool.kind(t1) is TypeKind.Array { .. }) {
+                                    return join_generic_domains(mut ctx.env.pool, lty, t1)
+                                }
                                 return lty
                             }
                             if q == "Text" && fn_nm == "is_empty" && args.len == 0u32 {
