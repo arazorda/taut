@@ -380,46 +380,75 @@ function canonicalTypeKey(ty: Ty): string {
 }
 
 /**
- * M1 / N5: Returns true if `ty` IS a closed sum type or is a product container (Tuple / Record / Struct)
- * directly containing a closed sum type (without crossing into ADT variant payloads).
- * Keyed by canonical full type (including type arguments) so `(Box(Int), Box(Color))` cannot bypass `_`.
+ * M1 / N5 / H6: Returns true if `ty` IS a closed sum type or is a product container
+ * (Tuple / Record / Struct) directly containing a closed sum type (without crossing into
+ * ADT variant payloads).
+ *
+ * Uses `WeakMap`/identity memoization (`memo`) on `Ty` objects so deeply shared tuple DAGs
+ * (`let x1 = (x0, x0)` × 22) execute in O(nodes) instead of O(2^n), with zero exponential
+ * `canonicalTypeKey` string allocation. Active recursive struct depth cap is 64 (H6).
  */
 export function directlyContainsClosedSum(
   ty: Ty,
   lookup: PatternTypeLookup,
-  visited = new Set<string>(),
-  activeStructDepth = new Map<string, number>(),
+  memo: Map<Ty, boolean> = new Map(),
+  activeStructDepth: Map<string, number> = new Map(),
+  inCycle = { hit: false },
 ): boolean {
   if (isClosedSumType(ty)) return true;
+  const cached = memo.get(ty);
+  if (cached !== undefined) return cached;
+
   if (ty.kind === "Tuple") {
-    return ty.elements.some((e) => directlyContainsClosedSum(e, lookup, visited, activeStructDepth));
+    const startHit = inCycle.hit;
+    let found = false;
+    for (let i = 0; i < ty.elements.length; i++) {
+      if (directlyContainsClosedSum(ty.elements[i]!, lookup, memo, activeStructDepth, inCycle)) {
+        found = true;
+        break;
+      }
+    }
+    if (found || inCycle.hit === startHit) memo.set(ty, found);
+    return found;
   }
   if (ty.kind === "Record") {
+    const startHit = inCycle.hit;
+    let found = false;
     for (const v of ty.fields.values()) {
-      if (directlyContainsClosedSum(v, lookup, visited, activeStructDepth)) return true;
+      if (directlyContainsClosedSum(v, lookup, memo, activeStructDepth, inCycle)) {
+        found = true;
+        break;
+      }
     }
-    return false;
+    if (found || inCycle.hit === startHit) memo.set(ty, found);
+    return found;
   }
   if (ty.kind === "Struct") {
-    const fullKey = canonicalTypeKey(ty);
-    if (visited.has(fullKey)) return false;
     const ctorKey = `${ty.moduleName}.${ty.name}`;
     const depth = activeStructDepth.get(ctorKey) ?? 0;
-    if (depth >= 2) return false;
-    visited.add(fullKey);
+    if (depth >= 64) {
+      inCycle.hit = true;
+      return false;
+    }
+    const startHit = inCycle.hit;
     activeStructDepth.set(ctorKey, depth + 1);
+    let found = false;
     try {
       const fields = lookup.getStructFields(ty);
       if (fields !== null) {
         for (const v of fields.values()) {
-          if (directlyContainsClosedSum(v, lookup, visited, activeStructDepth)) return true;
+          if (directlyContainsClosedSum(v, lookup, memo, activeStructDepth, inCycle)) {
+            found = true;
+            break;
+          }
         }
       }
     } finally {
       if (depth === 0) activeStructDepth.delete(ctorKey);
       else activeStructDepth.set(ctorKey, depth);
     }
-    return false;
+    if (found || inCycle.hit === startHit) memo.set(ty, found);
+    return found;
   }
   return false;
 }

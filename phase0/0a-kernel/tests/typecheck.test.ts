@@ -2436,3 +2436,326 @@ pub fn bad_budget(p: (${types14})) -> Int = {
     checkSrc(wrapModule(`pub fn sum3k() -> Int = { ${chain3k} }`));
   });
 });
+
+// ============================================================================
+// Phase 0A Final Polish (#82): H1, H2-support, H6, H7, H8, M1, L1, Perf #1 & #5
+// ============================================================================
+
+describe("Phase 0A Final Polish (#82: H1, H2, H6, H7, H8, M1, L1, Perf #1 & #5)", () => {
+  test("H1: rejects implicit narrowing on non-literal Fn values (return D~ -> D & contravariant param D -> D~)", () => {
+    // Non-literal function value returning Usd~ passed where fn(Usd) -> Usd expected MUST be rejected!
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+fn apply(g: fn(Usd) -> Usd, x: Usd) -> Usd = { g(x) }
+pub fn bad(a: Usd, b: Usd) -> Usd = {
+  let g = fn(x: Usd) => x - b
+  apply(g: g, x: a)
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // Direct lambda literal STILL narrows directly inside its body!
+    const okDirect = checkSrc(
+      wrapModule(`
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+fn apply(g: fn(Usd) -> Usd, x: Usd) -> Usd = { g(x) }
+pub fn good(a: Usd, b: Usd) -> Usd = {
+  apply(g: fn(x: Usd) => x - b, x: a)
+}
+`),
+    );
+    expect(okDirect.narrowings.length).toBeGreaterThanOrEqual(1);
+
+    // Struct field holding non-literal Fn returning Usd~ MUST be rejected too!
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+pub struct Wrap { f: fn(Usd) -> Usd }
+pub fn bad_field(b: Usd) -> Wrap = {
+  let g = fn(x: Usd) => x - b
+  Wrap { f: g }
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // Returned non-literal Fn returning Usd~ MUST be rejected too!
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+pub fn bad_ret_fn(b: Usd) -> fn(Usd) -> Usd = {
+  let g = fn(x: Usd) => x - b
+  g
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+  });
+
+  test("H2 support: CheckedModule.letTypes records resolved Ty for every LetStmt", () => {
+    const checked = checkSrc(
+      wrapModule(`
+pub domain Score = Int in 0..=100
+pub fn f(x: Score) -> Score = {
+  let y: Score = x
+  let z = x - x
+  y
+}
+`),
+    );
+    expect(checked.letTypes).toBeDefined();
+    expect(checked.letTypes!.size).toBe(2);
+    const tys = [...checked.letTypes!.values()];
+    expect(tys[0]?.kind === "Domain" && tys[0].name === "Score" && !tys[0].unnarrowed).toBe(true);
+    expect(tys[1]?.kind === "Domain" && tys[1].name === "Score" && tys[1].unnarrowed).toBe(true);
+  });
+
+  test("H6: directlyContainsClosedSum rejects `_` on Box(Box(Box(Color))) (no depth=2 cutoff)", () => {
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub type Color = | Red | Green | Blue
+pub struct Box(a) { val: a }
+pub fn bad(x: Box(Box(Box(Color)))) -> Int = {
+  match x {
+    _ => 0,
+  }
+}
+`),
+        ),
+      "WildcardOnAdtForbidden",
+    );
+  });
+
+  test("H7: top-level let cycle & ordering trace requires, ensures, and referenced type invariants", () => {
+    // Cycle through `requires`:
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+fn g(_ x: Int) -> Int requires x < lim = { x }
+let lim: Int = g(1)
+`),
+        ),
+      "CyclicTopLevelValue",
+    );
+
+    // Cycle through struct invariant:
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub struct Cap { n: Int }
+  invariant self.n <= cap_lim
+let cap_lim: Int = c.n
+let c: Cap = Cap { n: 1 }
+`),
+        ),
+      "CyclicTopLevelValue",
+    );
+
+    // Non-cyclic invariant dep orders `max_limit` strictly BEFORE `c: Cap`!
+    const checked = checkSrc(
+      wrapModule(`
+pub struct Cap { n: Int }
+  invariant self.n <= max_limit
+let c: Cap = Cap { n: 5 }
+let max_limit: Int = 10
+`),
+    );
+    expect(checked.topLevelLetOrder).toBeDefined();
+    expect(checked.topLevelLetOrder!.indexOf("max_limit")).toBeLessThan(
+      checked.topLevelLetOrder!.indexOf("c"),
+    );
+  });
+
+  test("H8: scoped ArrayBuilder cannot escape Array.build via outer push or captured closure", () => {
+    // Direct outer push `o.push(b)`
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn bad() -> Int = {
+  let _ = Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      o.push(b)
+    })
+    ()
+  })
+  0
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // Closure capturing `b` pushed into outer `o`: `o.push(fn() => b.push(9))`
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn bad_closure() -> Int = {
+  let _ = Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      o.push(fn() => b.push(9))
+    })
+    ()
+  })
+  0
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // Indirect via `let f = fn() => b.push(9); o.push(f)`
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn bad_let_closure() -> Int = {
+  let _ = Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      let f = fn() => b.push(9)
+      o.push(f)
+    })
+    ()
+  })
+  0
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+  });
+
+  test("M1 & L1: order-independent Array.fold/Array.build hints and symmetric pair(x: None, y: Some(1))", () => {
+    // M1: `b - Array.fold(...)` and `Array.fold(...) - b` both succeed without spurious fold narrowing!
+    const m1Fold = checkSrc(
+      wrapModule(`
+import Core.Array
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+pub fn f1(xs: Array(Usd), b: Usd) -> Usd = {
+  b - Array.fold(xs, init: 0.00d, step: fn(acc, x) => acc + x)
+}
+pub fn f2(xs: Array(Usd), b: Usd) -> Usd = {
+  Array.fold(xs, init: 0.00d, step: fn(acc, x) => acc + x) - b
+}
+`),
+    );
+    // Only the 2 outer return-site narrowings exist (NO spurious narrowing inside `Array.fold` step!)
+    expect(m1Fold.narrowings.length).toBe(2);
+
+    // M1: unannotated Array.build pushing `a` and `a - b` in either order yields identical `Array(Usd~)`!
+    const m1Build = checkSrc(
+      wrapModule(`
+import Core.Array
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+pub fn b1(a: Usd, b: Usd) -> Array(Usd) = {
+  Array.build(fn(out) => {
+    out.push(a)
+    out.push(a - b)
+  })
+}
+pub fn b2(a: Usd, b: Usd) -> Array(Usd) = {
+  Array.build(fn(out) => {
+    out.push(a - b)
+    out.push(a)
+  })
+}
+`),
+    );
+    expect(m1Build.iface.fns.get("b1")?.returnType).toEqual(m1Build.iface.fns.get("b2")?.returnType);
+
+    // Also verify unannotated `let xs = Array.build(...)` produces identical `unnarrowed: true` in both orders!
+    const m1Unannot = checkSrc(
+      wrapModule(`
+import Core.Array
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+pub fn u1(a: Usd, b: Usd) -> Int = {
+  let xs = Array.build(fn(out) => {
+    out.push(a)
+    out.push(a - b)
+  })
+  let ys = Array.build(fn(out) => {
+    out.push(a - b)
+    out.push(a)
+  })
+  Array.len(xs) + Array.len(ys)
+}
+`),
+    );
+    const letTys = [...m1Unannot.letTypes!.values()];
+    expect(letTys.length).toBe(2);
+    expect(letTys[0]).toEqual(letTys[1]);
+    expect(
+      letTys[0]?.kind === "Array" &&
+        letTys[0].element.kind === "Domain" &&
+        letTys[0].element.unnarrowed === true,
+    ).toBe(true);
+
+    // L1: symmetric argument-order generic inference `pair(x: None, y: Some(1))` == `pair(x: Some(1), y: None)`
+    const l1 = checkSrc(
+      wrapModule(`
+pub type Opt(a) = | None | Some(a)
+fn pair(x: Opt(a), y: Opt(a)) -> Opt(a) = { y }
+pub fn p1() -> Opt(Int) = { pair(x: None, y: Some(1)) }
+pub fn p2() -> Opt(Int) = { pair(x: Some(1), y: None) }
+`),
+    );
+    expect(l1.iface.fns.get("p1")?.returnType).toEqual(l1.iface.fns.get("p2")?.returnType);
+  });
+
+  test("Perf #1 (match x22 { _ => 1 }) & Perf #5 (18 chained .push on struct field)", () => {
+    // Perf #1: 22-level shared tuple DAG (2^22 = 4,194,304 leaves) must typecheck in < 50ms!
+    const dagLets = Array.from({ length: 22 }, (_, i) => `  let x${i + 1} = (x${i}, x${i})`).join("\n");
+    const tDag0 = performance.now();
+    const dagChecked = checkSrc(
+      wrapModule(`
+pub fn big_dag(x0: Int) -> Int = {
+${dagLets}
+  match x22 {
+    _ => 1,
+  }
+}
+`),
+    );
+    const dagMs = performance.now() - tDag0;
+    expect(dagChecked.compiledMatches.size).toBe(1);
+    expect(dagMs).toBeLessThan(50);
+
+    // Perf #5: 18 chained `.push(...)` calls on a struct field (rejected as NonCallableType on Int/Array, NOT 2^18 exponential!)
+    const pushChain = `s.xs${".push(1)".repeat(18)}`;
+    const tPush0 = performance.now();
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub struct Holder { xs: Array(Int) }
+pub fn chain(s: Holder) -> Int = {
+  let _ = ${pushChain}
+  0
+}
+`),
+        ),
+      "UnknownField",
+    );
+    const pushMs = performance.now() - tPush0;
+    expect(pushMs).toBeLessThan(50);
+  });
+});
