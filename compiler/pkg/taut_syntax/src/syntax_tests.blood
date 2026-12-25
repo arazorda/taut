@@ -1,0 +1,136 @@
+namespace taut_syntax
+
+fn assert_parses(src: view str, expected_mod: view str, expected_decls: u64) {
+    let ast: Ast = try {
+        parse_module(src, true)?
+    } catch {
+        SyntaxDiag { .. } => {
+            assert(false)
+            return ()
+        }
+    }
+    assert(Ast.path_str(ast, ast.header.name) == expected_mod)
+    assert(ast.decls.len() == expected_decls)
+    assert(ast.lints.len() == 0u64)
+
+    // Verify fmt idempotency & zero lints on formatted output
+    let f1: str = format_module(ast)
+    let ast2: Ast = try {
+        parse_module(f1, true)?
+    } catch {
+        SyntaxDiag { .. } => {
+            assert(false)
+            return ()
+        }
+    }
+    assert(ast2.lints.len() == 0u64)
+    assert(ast2.decls.len() == expected_decls)
+    let f2: str = format_module(ast2)
+    assert(f1 == f2)
+}
+
+fn assert_parse_fails(src: view str, expected: SyntaxCode) {
+    let got: Option<SyntaxCode> = try {
+        let _ = parse_module(src, false)?
+        Option.None
+    } catch {
+        SyntaxDiag { code, .. } => Option.Some(code),
+    }
+    match got {
+        Option.Some(c) => assert(c == expected),
+        Option.None => assert(false),
+    }
+}
+
+test "lex and parse minimal ledger module with fmt idempotency" {
+    let src = "module Billing.Ledger\nlevel L3\nrealm shared\n\nimport Core.Text\n\npub domain Usd = Decimal53(2) in 0.00d..=100_000.00d\n\npub struct Account {\n  id: Text,\n  balance: Usd,\n}\n\npub error TransferError =\n  | SameAccount\n  | InsufficientFunds { available: Usd, requested: Usd }\n\n@complete\npub export fn transfer(from: Account, to: Account, amount: Usd) -> (Account, Account)\n  fails TransferError\n  uses {}\n  requires amount > 0.00d\n= {\n  if from.id == to.id { fail SameAccount }\n  (Account { ..from, balance: from.balance - amount }, Account { ..to, balance: to.balance + amount })\n}\n"
+    assert_parses(src, "Billing.Ledger", 4u64)
+}
+
+test "multiline zig backslash string and cap/foreign L1 decls" {
+    let src = "module App.Db\nlevel L1\nrealm server\n\npub cap Db in realm server\n\nforeign npm \"pg\" as Pg\n\npub foreign fn Pg.query(sql: Text) -> Int\n  uses { Db }\n\npub fn stmt() -> Text = {\n  \\\\SELECT id, total\n  \\\\FROM invoices\n}\n"
+    assert_parses(src, "App.Db", 4u64)
+}
+
+test "contextual keywords allowed as field labels and fn names" {
+    let src = "module Ctx.Test\nlevel L2\n\npub struct Row {\n  key: Text,\n  realm: Text,\n  component: Text,\n  remote: Bool,\n}\n\npub fn view(key: Text) -> Text = {\n  key\n}\n"
+    assert_parses(src, "Ctx.Test", 2u64)
+}
+
+test "statement termination and unary minus" {
+    let src = "module Term.Test\nlevel L2\nrealm shared\n\npub fn f(a: Int, b: Int) -> (Int, Int) = {\n  if a == 0 { fail Err }\n  (a, b)\n}\n\npub fn g(a: Int, b: Int) -> Int = {\n  let x = a\n  -b\n}\n"
+    assert_parses(src, "Term.Test", 2u64)
+}
+
+test "reject HeadExpr struct literal and triple quotes and wildcard import" {
+    assert_parse_fails(
+        "module Bad.Head\nlevel L2\nrealm shared\npub fn f() -> Int = {\n  if Foo { x: 1 } { 1 } else { 2 }\n}\n",
+        SyntaxCode.HeadExprBraceForbidden,
+    )
+    assert_parse_fails(
+        "module Bad.Str\nlevel L2\nrealm shared\npub fn f() -> Text = {\n  \"\"\"hi\"\"\"\n}\n",
+        SyntaxCode.TripleQuotedStringForbidden,
+    )
+    assert_parse_fails(
+        "module Bad.Imp\nlevel L2\nrealm shared\nimport Core.*\n",
+        SyntaxCode.WildcardImportForbidden,
+    )
+    assert_parse_fails(
+        "module Bad.Alias\nlevel L2\nrealm shared\nimport Core.Text as T\n",
+        SyntaxCode.ImportAliasForbidden,
+    )
+}
+
+test "collect MissingTrailingComma lint" {
+    let src = "module Lint.Mod\nlevel L2\nrealm shared\n\npub struct Point {\n  x: Int,\n  y: Int\n}\n"
+    let ast: Ast = try {
+        parse_module(src, true)?
+    } catch {
+        SyntaxDiag { .. } => {
+            assert(false)
+            return ()
+        }
+    }
+    assert(ast.lints.len() == 1u64)
+    assert(ast.lints[0u64].code == SyntaxCode.MissingTrailingComma)
+}
+
+test "dump_parse_json and dump_lex_json produce valid JSON envelopes" {
+    let src = "module Json.Test\nlevel L3\n"
+    let pj: str = dump_parse_json(src, false)
+    assert(pj.starts_with("{\"ok\":true,\"module\":\"Json.Test\",\"level\":\"L3\",\"realm\":null"))
+    let lj: str = dump_lex_json(src)
+    assert(lj.starts_with("{\"ok\":true,\"tokens\":[{\"kind\":\"KwModule\""))
+}
+
+test "fmt preserves tuple types, ADT/error tuple payloads, and multiline struct fields" {
+    let src = "module Fmt.Regression\nlevel L2\nrealm shared\n\npub type Box =\n  | Wrap(Int)\n  | Empty\n\npub error E =\n  | Bad(Int, Text)\n\npub struct Msg {\n  body: Text,\n}\n\npub fn f(x: (Int, Text)) -> (Int, Text) = {\n  x\n}\n\npub fn mk() -> Msg = {\n  Msg {\n    body: \\\\hello\n      \\\\world\n    ,\n  }\n}\n"
+    let ast: Ast = try {
+        parse_module(src, true)?
+    } catch {
+        SyntaxDiag { .. } => {
+            assert(false)
+            return ()
+        }
+    }
+    let f1: str = format_module(ast)
+    assert(f1.contains("| Wrap(Int)"))
+    assert(f1.contains("| Bad(Int, Text)"))
+    assert(f1.contains("-> (Int, Text)"))
+    assert(!f1.contains("((Int, Text)"))
+    let ast2: Ast = try {
+        parse_module(f1, true)?
+    } catch {
+        SyntaxDiag { .. } => {
+            assert(false)
+            return ()
+        }
+    }
+    assert(ast2.lints.len() == 0u64)
+    assert(format_module(ast2) == f1)
+
+    assert_parse_fails(
+        "module Bad.PubNpm\nlevel L1\nrealm server\npub foreign npm \"pg\" as Pg\n",
+        SyntaxCode.UnexpectedToken,
+    )
+}

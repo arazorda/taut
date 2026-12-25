@@ -1,0 +1,1214 @@
+namespace taut_syntax
+
+// Zero-option, deterministic, diff-stable Taut v3.3 formatter (`taut fmt`).
+// Always emits mandatory trailing commas on multiline delimited lists,
+// pipe-prefixed ADT/error variants, and canonical `\\` multiline strings.
+// Note: comment preservation is deferred (lexer currently discards `--` comments).
+
+struct Fmt {
+    out: std.bytes.Bytes,
+    indent: u32,
+}
+
+fn fmt_new() -> Fmt {
+    Fmt { out: std.bytes.Bytes.new(), indent: 0u32 }
+}
+
+fn fmt_nl(mut f: Fmt) {
+    f.out.push_byte(10u8)
+}
+
+fn fmt_indent(mut f: Fmt) {
+    let i: u32 = 0u32
+    while i < f.indent {
+        f.out.push_str("  ")
+        i = i + 1u32
+    }
+}
+
+fn fmt_nl_indent(mut f: Fmt) {
+    fmt_nl(mut f)
+    fmt_indent(mut f)
+}
+
+fn fmt_str(mut f: Fmt, s: view str) {
+    f.out.push_bytes(s)
+}
+
+fn fmt_ident(mut f: Fmt, ast: Ast, id: u32) {
+    fmt_str(mut f, ast.idents[id.to_u64()].name)
+}
+
+fn fmt_path(mut f: Fmt, ast: Ast, path_id: u32) {
+    let p: view Path = ast.paths[path_id.to_u64()]
+    let i: u32 = 0u32
+    while i < p.segs.len {
+        if i > 0u32 {
+            f.out.push_byte(46u8)
+        }
+        fmt_ident(mut f, ast, p.segs.start + i)
+        i = i + 1u32
+    }
+}
+
+fn fmt_escaped_str(mut f: Fmt, val: view str) {
+    f.out.push_byte(34u8)
+    let bytes: [u8] = val
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b == 34u8 {
+            f.out.push_str("\\\"")
+        } else if b == 92u8 {
+            f.out.push_str("\\\\")
+        } else if b == 10u8 {
+            f.out.push_str("\\n")
+        } else if b == 13u8 {
+            f.out.push_str("\\r")
+        } else if b == 9u8 {
+            f.out.push_str("\\t")
+        } else if b == 0u8 {
+            f.out.push_str("\\0")
+        } else if b < 32u8 {
+            let hex_chars: [u8] = "0123456789abcdef"
+            f.out.push_str("\\u{")
+            if b >= 16u8 {
+                f.out.push_byte(hex_chars[(b >> 4u8).to_u64()])
+            }
+            f.out.push_byte(hex_chars[(b & 15u8).to_u64()])
+            f.out.push_byte(125u8)
+        } else {
+            f.out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    f.out.push_byte(34u8)
+}
+
+fn fmt_attrs(mut f: Fmt, ast: Ast, attrs: SliceRange) {
+    let i: u32 = 0u32
+    while i < attrs.len {
+        let a: view Attr = ast.attrs[(attrs.start + i).to_u64()]
+        fmt_indent(mut f)
+        f.out.push_byte(64u8)
+        fmt_ident(mut f, ast, a.name)
+        if a.args.len > 0u32 {
+            f.out.push_byte(40u8)
+            let j: u32 = 0u32
+            while j < a.args.len {
+                if j > 0u32 { fmt_str(mut f, ", ") }
+                let eid: u32 = ast.id_pool[(a.args.start + j).to_u64()]
+                fmt_expr(mut f, ast, eid)
+                j = j + 1u32
+            }
+            f.out.push_byte(41u8)
+        }
+        fmt_nl(mut f)
+        i = i + 1u32
+    }
+}
+
+fn fmt_type_params(mut f: Fmt, ast: Ast, tps: SliceRange) {
+    if tps.len == 0u32 { return () }
+    f.out.push_byte(40u8)
+    let i: u32 = 0u32
+    while i < tps.len {
+        if i > 0u32 { fmt_str(mut f, ", ") }
+        fmt_ident(mut f, ast, tps.start + i)
+        i = i + 1u32
+    }
+    f.out.push_byte(41u8)
+}
+
+fn fmt_type(mut f: Fmt, ast: Ast, ty_id: u32) {
+    let node: view TypeNode = ast.types[ty_id.to_u64()]
+    match node.kind {
+        TypeKind.Named { path, args } => {
+            fmt_path(mut f, ast, path)
+            if args.len > 0u32 {
+                f.out.push_byte(40u8)
+                let i: u32 = 0u32
+                while i < args.len {
+                    if i > 0u32 { fmt_str(mut f, ", ") }
+                    let ta: view TypeArg = ast.type_args[(args.start + i).to_u64()]
+                    if ta.is_int {
+                        fmt_str(mut f, ta.int_raw)
+                    } else {
+                        fmt_type(mut f, ast, ta.ty)
+                    }
+                    i = i + 1u32
+                }
+                f.out.push_byte(41u8)
+            }
+        },
+        TypeKind.Var { name } => fmt_ident(mut f, ast, name),
+        TypeKind.Tuple { elems } => {
+            if elems.len == 0u32 {
+                fmt_str(mut f, "()")
+            } else {
+                f.out.push_byte(40u8)
+                let i: u32 = 0u32
+                while i < elems.len {
+                    if i > 0u32 { fmt_str(mut f, ", ") }
+                    fmt_type(mut f, ast, ast.id_pool[(elems.start + i).to_u64()])
+                    i = i + 1u32
+                }
+                if elems.len == 1u32 { f.out.push_byte(44u8) }
+                f.out.push_byte(41u8)
+            }
+        },
+        TypeKind.Record { fields } => {
+            if fields.len == 0u32 {
+                fmt_str(mut f, "{}")
+            } else {
+                fmt_str(mut f, "{ ")
+                let i: u32 = 0u32
+                while i < fields.len {
+                    if i > 0u32 { fmt_str(mut f, ", ") }
+                    let fd: view FieldDecl = ast.field_decls[(fields.start + i).to_u64()]
+                    fmt_ident(mut f, ast, fd.name)
+                    fmt_str(mut f, ": ")
+                    fmt_type(mut f, ast, fd.ty)
+                    i = i + 1u32
+                }
+                fmt_str(mut f, " }")
+            }
+        },
+        TypeKind.FnTy { params, ret, fails, uses } => {
+            fmt_str(mut f, "fn(")
+            let i: u32 = 0u32
+            while i < params.len {
+                if i > 0u32 { fmt_str(mut f, ", ") }
+                let pid: u32 = ast.id_pool[(params.start + i).to_u64()]
+                fmt_type(mut f, ast, pid)
+                i = i + 1u32
+            }
+            fmt_str(mut f, ") -> ")
+            fmt_type(mut f, ast, ret)
+            if fails.len > 0u32 {
+                fmt_str(mut f, " fails ")
+                if fails.len == 1u32 {
+                    fmt_path(mut f, ast, ast.id_pool[fails.start.to_u64()])
+                } else {
+                    fmt_str(mut f, "{ ")
+                    let j: u32 = 0u32
+                    while j < fails.len {
+                        if j > 0u32 { fmt_str(mut f, ", ") }
+                        fmt_path(mut f, ast, ast.id_pool[(fails.start + j).to_u64()])
+                        j = j + 1u32
+                    }
+                    fmt_str(mut f, " }")
+                }
+            }
+            if uses.len > 0u32 {
+                fmt_str(mut f, " uses { ")
+                let k: u32 = 0u32
+                while k < uses.len {
+                    if k > 0u32 { fmt_str(mut f, ", ") }
+                    fmt_path(mut f, ast, ast.id_pool[(uses.start + k).to_u64()])
+                    k = k + 1u32
+                }
+                fmt_str(mut f, " }")
+            }
+        },
+    }
+}
+
+fn fmt_record_pat_fields(mut f: Fmt, ast: Ast, fields: SliceRange, has_rest: bool) {
+    if fields.len == 0u32 && !has_rest {
+        fmt_str(mut f, "{}")
+        return ()
+    }
+    fmt_str(mut f, "{ ")
+    let i: u32 = 0u32
+    while i < fields.len {
+        if i > 0u32 { fmt_str(mut f, ", ") }
+        let fp: view FieldPat = ast.field_pats[(fields.start + i).to_u64()]
+        fmt_ident(mut f, ast, fp.name)
+        if !fp.shorthand {
+            fmt_str(mut f, ": ")
+            fmt_pat(mut f, ast, fp.pat)
+        }
+        i = i + 1u32
+    }
+    if has_rest {
+        if fields.len > 0u32 { fmt_str(mut f, ", ") }
+        fmt_str(mut f, "..")
+    }
+    fmt_str(mut f, " }")
+}
+
+fn fmt_pat(mut f: Fmt, ast: Ast, pat_id: u32) {
+    let node: view PatNode = ast.pats[pat_id.to_u64()]
+    match node.kind {
+        PatKind.Wildcard => fmt_str(mut f, "_"),
+        PatKind.BoolLit { val } => fmt_str(mut f, if val { "true" } else { "false" }),
+        PatKind.IntLit { raw, neg } => {
+            if neg { f.out.push_byte(45u8) }
+            fmt_str(mut f, raw)
+        },
+        PatKind.DecLit { raw, neg } => {
+            if neg { f.out.push_byte(45u8) }
+            fmt_str(mut f, raw)
+        },
+        PatKind.StrLit { val } => fmt_escaped_str(mut f, val),
+        PatKind.Var { name } => fmt_ident(mut f, ast, name),
+        PatKind.Tuple { elems } => {
+            if elems.len == 0u32 {
+                fmt_str(mut f, "()")
+            } else {
+                f.out.push_byte(40u8)
+                let i: u32 = 0u32
+                while i < elems.len {
+                    if i > 0u32 { fmt_str(mut f, ", ") }
+                    fmt_pat(mut f, ast, ast.id_pool[(elems.start + i).to_u64()])
+                    i = i + 1u32
+                }
+                if elems.len == 1u32 { f.out.push_byte(44u8) }
+                f.out.push_byte(41u8)
+            }
+        },
+        PatKind.Record { fields, has_rest } => fmt_record_pat_fields(mut f, ast, fields, has_rest),
+        PatKind.Ctor { path, is_tuple, is_record, args, fields, has_rest } => {
+            fmt_path(mut f, ast, path)
+            if is_tuple {
+                f.out.push_byte(40u8)
+                let i: u32 = 0u32
+                while i < args.len {
+                    if i > 0u32 { fmt_str(mut f, ", ") }
+                    fmt_pat(mut f, ast, ast.id_pool[(args.start + i).to_u64()])
+                    i = i + 1u32
+                }
+                f.out.push_byte(41u8)
+            } else if is_record {
+                f.out.push_byte(32u8)
+                fmt_record_pat_fields(mut f, ast, fields, has_rest)
+            }
+        },
+        PatKind.Or { alts } => {
+            let i: u32 = 0u32
+            while i < alts.len {
+                if i > 0u32 { fmt_str(mut f, " | ") }
+                fmt_pat(mut f, ast, ast.id_pool[(alts.start + i).to_u64()])
+                i = i + 1u32
+            }
+        },
+    }
+}
+
+fn fmt_is_head_brace_risk(ast: Ast, expr_id: u32) -> bool {
+    let node: view ExprNode = ast.exprs[expr_id.to_u64()]
+    match node.kind {
+        ExprKind.StructLit { .. } => true,
+        ExprKind.RecordLit { .. } => true,
+        ExprKind.Call { trailing_block, .. } => trailing_block != NO_ID,
+        _ => false,
+    }
+}
+
+fn fmt_head_expr(mut f: Fmt, ast: Ast, expr_id: u32) {
+    if fmt_is_head_brace_risk(ast, expr_id) {
+        f.out.push_byte(40u8)
+        fmt_expr(mut f, ast, expr_id)
+        f.out.push_byte(41u8)
+    } else {
+        fmt_expr(mut f, ast, expr_id)
+    }
+}
+
+fn fmt_field_inits(mut f: Fmt, ast: Ast, spread: u32, fields: SliceRange, multiline: bool) {
+    if spread == NO_ID && fields.len == 0u32 {
+        fmt_str(mut f, "{}")
+        return ()
+    }
+    let force_ml: bool = multiline
+    if !force_ml {
+        if spread != NO_ID && fmt_expr_has_ml_str(ast, spread) {
+            force_ml = true
+        }
+        let k: u32 = 0u32
+        while k < fields.len {
+            let fi: view FieldInit = ast.field_inits[(fields.start + k).to_u64()]
+            if fmt_expr_has_ml_str(ast, fi.value) {
+                force_ml = true
+            }
+            k = k + 1u32
+        }
+    }
+    if force_ml {
+        f.out.push_byte(123u8)
+        f.indent = f.indent + 1u32
+        if spread != NO_ID {
+            fmt_nl_indent(mut f)
+            fmt_str(mut f, "..")
+            fmt_expr(mut f, ast, spread)
+            if fmt_expr_has_ml_str(ast, spread) { fmt_nl_indent(mut f) }
+            f.out.push_byte(44u8)
+        }
+        let i: u32 = 0u32
+        while i < fields.len {
+            fmt_nl_indent(mut f)
+            let fi: view FieldInit = ast.field_inits[(fields.start + i).to_u64()]
+            fmt_ident(mut f, ast, fi.name)
+            fmt_str(mut f, ": ")
+            fmt_expr(mut f, ast, fi.value)
+            if fmt_expr_has_ml_str(ast, fi.value) { fmt_nl_indent(mut f) }
+            f.out.push_byte(44u8)
+            i = i + 1u32
+        }
+        f.indent = f.indent - 1u32
+        fmt_nl_indent(mut f)
+        f.out.push_byte(125u8)
+    } else {
+        fmt_str(mut f, "{ ")
+        let wrote: bool = false
+        if spread != NO_ID {
+            fmt_str(mut f, "..")
+            fmt_expr(mut f, ast, spread)
+            wrote = true
+        }
+        let i: u32 = 0u32
+        while i < fields.len {
+            if wrote { fmt_str(mut f, ", ") }
+            let fi: view FieldInit = ast.field_inits[(fields.start + i).to_u64()]
+            fmt_ident(mut f, ast, fi.name)
+            fmt_str(mut f, ": ")
+            fmt_expr(mut f, ast, fi.value)
+            wrote = true
+            i = i + 1u32
+        }
+        fmt_str(mut f, " }")
+    }
+}
+
+fn fmt_block_inline_or_multi(mut f: Fmt, ast: Ast, blk_id: u32) {
+    let node: view ExprNode = ast.exprs[blk_id.to_u64()]
+    match node.kind {
+        ExprKind.Block { stmts, tail, is_view } => {
+            let _ = is_view
+            if stmts.len == 0u32 && tail == NO_ID {
+                fmt_str(mut f, "{}")
+                return ()
+            }
+            f.out.push_byte(123u8)
+            f.indent = f.indent + 1u32
+            let i: u32 = 0u32
+            while i < stmts.len {
+                let st: view StmtNode = ast.stmts[(stmts.start + i).to_u64()]
+                fmt_nl_indent(mut f)
+                match st.kind {
+                    StmtKind.Let { pat, ty, value } => {
+                        fmt_str(mut f, "let ")
+                        fmt_pat(mut f, ast, pat)
+                        if ty != NO_ID {
+                            fmt_str(mut f, ": ")
+                            fmt_type(mut f, ast, ty)
+                        }
+                        fmt_str(mut f, " = ")
+                        fmt_expr(mut f, ast, value)
+                    },
+                    StmtKind.Expr { expr } => fmt_expr(mut f, ast, expr),
+                }
+                i = i + 1u32
+            }
+            if tail != NO_ID {
+                fmt_nl_indent(mut f)
+                fmt_expr(mut f, ast, tail)
+            }
+            f.indent = f.indent - 1u32
+            fmt_nl_indent(mut f)
+            f.out.push_byte(125u8)
+        },
+        _ => fmt_expr(mut f, ast, blk_id),
+    }
+}
+
+fn fmt_call_args(mut f: Fmt, ast: Ast, args: SliceRange) {
+    let i: u32 = 0u32
+    while i < args.len {
+        if i > 0u32 { fmt_str(mut f, ", ") }
+        let ca: view CallArg = ast.call_args[(args.start + i).to_u64()]
+        if ca.kind == 1u8 {
+            fmt_ident(mut f, ast, ca.label)
+            fmt_str(mut f, ": ")
+            fmt_expr(mut f, ast, ca.value)
+        } else if ca.kind == 2u8 {
+            fmt_str(mut f, "invariant (")
+            let j: u32 = 0u32
+            while j < ca.inv_params.len {
+                if j > 0u32 { fmt_str(mut f, ", ") }
+                fmt_ident(mut f, ast, ast.id_pool[(ca.inv_params.start + j).to_u64()])
+                j = j + 1u32
+            }
+            fmt_str(mut f, ") => ")
+            fmt_expr(mut f, ast, ca.value)
+        } else {
+            fmt_expr(mut f, ast, ca.value)
+        }
+        i = i + 1u32
+    }
+}
+
+fn fmt_match_arms(mut f: Fmt, ast: Ast, arms: SliceRange) {
+    f.out.push_byte(123u8)
+    if arms.len == 0u32 {
+        f.out.push_byte(125u8)
+        return ()
+    }
+    f.indent = f.indent + 1u32
+    let i: u32 = 0u32
+    while i < arms.len {
+        let arm: view MatchArm = ast.match_arms[(arms.start + i).to_u64()]
+        fmt_nl_indent(mut f)
+        fmt_pat(mut f, ast, arm.pat)
+        fmt_str(mut f, " => ")
+        fmt_expr(mut f, ast, arm.body)
+        f.out.push_byte(44u8)
+        i = i + 1u32
+    }
+    f.indent = f.indent - 1u32
+    fmt_nl_indent(mut f)
+    f.out.push_byte(125u8)
+}
+
+fn fmt_expr_has_ml_str(ast: Ast, expr_id: u32) -> bool {
+    let node: view ExprNode = ast.exprs[expr_id.to_u64()]
+    match node.kind {
+        ExprKind.MultilineStrLit { .. } => true,
+        _ => false,
+    }
+}
+
+@inline(never)
+fn fmt_expr(mut f: Fmt, ast: Ast, expr_id: u32) {
+    let node: view ExprNode = ast.exprs[expr_id.to_u64()]
+    match node.kind {
+        ExprKind.IntLit { raw } => fmt_str(mut f, raw),
+        ExprKind.DecLit { raw } => fmt_str(mut f, raw),
+        ExprKind.FloatLit { raw } => fmt_str(mut f, raw),
+        ExprKind.StrLit { val } => fmt_escaped_str(mut f, val),
+        ExprKind.MultilineStrLit { val, lines } => {
+            let _ = val
+            if lines.len == 0u32 {
+                fmt_str(mut f, "\\\\")
+            } else {
+                let i: u32 = 0u32
+                while i < lines.len {
+                    if i > 0u32 { fmt_nl_indent(mut f) }
+                    fmt_str(mut f, "\\\\")
+                    fmt_str(mut f, ast.ml_lines[(lines.start + i).to_u64()])
+                    i = i + 1u32
+                }
+            }
+        },
+        ExprKind.BoolLit { val } => fmt_str(mut f, if val { "true" } else { "false" }),
+        ExprKind.UnitLit => fmt_str(mut f, "()"),
+        ExprKind.Unreachable => fmt_str(mut f, "unreachable"),
+        ExprKind.Var { name } => fmt_ident(mut f, ast, name),
+        ExprKind.PathExpr { path } => fmt_path(mut f, ast, path),
+        ExprKind.Paren { inner } => {
+            f.out.push_byte(40u8)
+            fmt_expr(mut f, ast, inner)
+            f.out.push_byte(41u8)
+        },
+        ExprKind.Tuple { elems } => {
+            if elems.len == 0u32 {
+                fmt_str(mut f, "()")
+            } else {
+                let has_ml: bool = false
+                let i: u32 = 0u32
+                while i < elems.len {
+                    if fmt_expr_has_ml_str(ast, ast.id_pool[(elems.start + i).to_u64()]) {
+                        has_ml = true
+                    }
+                    i = i + 1u32
+                }
+                if has_ml {
+                    f.out.push_byte(40u8)
+                    f.indent = f.indent + 1u32
+                    let j: u32 = 0u32
+                    while j < elems.len {
+                        let eid: u32 = ast.id_pool[(elems.start + j).to_u64()]
+                        fmt_nl_indent(mut f)
+                        fmt_expr(mut f, ast, eid)
+                        if fmt_expr_has_ml_str(ast, eid) { fmt_nl_indent(mut f) }
+                        f.out.push_byte(44u8)
+                        j = j + 1u32
+                    }
+                    f.indent = f.indent - 1u32
+                    fmt_nl_indent(mut f)
+                    f.out.push_byte(41u8)
+                } else {
+                    f.out.push_byte(40u8)
+                    let j: u32 = 0u32
+                    while j < elems.len {
+                        if j > 0u32 { fmt_str(mut f, ", ") }
+                        fmt_expr(mut f, ast, ast.id_pool[(elems.start + j).to_u64()])
+                        j = j + 1u32
+                    }
+                    if elems.len == 1u32 { f.out.push_byte(44u8) }
+                    f.out.push_byte(41u8)
+                }
+            }
+        },
+        ExprKind.Array { elems } => {
+            if elems.len == 0u32 {
+                fmt_str(mut f, "[]")
+            } else {
+                let has_ml: bool = false
+                let i: u32 = 0u32
+                while i < elems.len {
+                    if fmt_expr_has_ml_str(ast, ast.id_pool[(elems.start + i).to_u64()]) {
+                        has_ml = true
+                    }
+                    i = i + 1u32
+                }
+                if has_ml {
+                    f.out.push_byte(91u8)
+                    f.indent = f.indent + 1u32
+                    let j: u32 = 0u32
+                    while j < elems.len {
+                        let eid: u32 = ast.id_pool[(elems.start + j).to_u64()]
+                        fmt_nl_indent(mut f)
+                        fmt_expr(mut f, ast, eid)
+                        if fmt_expr_has_ml_str(ast, eid) { fmt_nl_indent(mut f) }
+                        f.out.push_byte(44u8)
+                        j = j + 1u32
+                    }
+                    f.indent = f.indent - 1u32
+                    fmt_nl_indent(mut f)
+                    f.out.push_byte(93u8)
+                } else {
+                    f.out.push_byte(91u8)
+                    let j: u32 = 0u32
+                    while j < elems.len {
+                        if j > 0u32 { fmt_str(mut f, ", ") }
+                        fmt_expr(mut f, ast, ast.id_pool[(elems.start + j).to_u64()])
+                        j = j + 1u32
+                    }
+                    f.out.push_byte(93u8)
+                }
+            }
+        },
+        ExprKind.RecordLit { spread, fields } => fmt_field_inits(mut f, ast, spread, fields, false),
+        ExprKind.StructLit { path, spread, fields } => {
+            fmt_path(mut f, ast, path)
+            f.out.push_byte(32u8)
+            fmt_field_inits(mut f, ast, spread, fields, false)
+        },
+        ExprKind.Unary { op, operand } => {
+            match op {
+                UnOp.Neg => f.out.push_byte(45u8),
+                UnOp.Not => f.out.push_byte(33u8),
+            }
+            fmt_expr(mut f, ast, operand)
+        },
+        ExprKind.Binary { op, left, right } => {
+            fmt_expr(mut f, ast, left)
+            f.out.push_byte(32u8)
+            fmt_str(mut f, BinOp.as_str(op))
+            f.out.push_byte(32u8)
+            fmt_expr(mut f, ast, right)
+        },
+        ExprKind.Pipe { left, right } => {
+            fmt_expr(mut f, ast, left)
+            fmt_str(mut f, " |> ")
+            fmt_expr(mut f, ast, right)
+        },
+        ExprKind.Field { target, field } => {
+            fmt_expr(mut f, ast, target)
+            f.out.push_byte(46u8)
+            fmt_ident(mut f, ast, field)
+        },
+        ExprKind.TupleIndex { target, index } => {
+            fmt_expr(mut f, ast, target)
+            f.out.push_byte(46u8)
+            f.out.push_u64(index)
+        },
+        ExprKind.Index { target, index } => {
+            fmt_expr(mut f, ast, target)
+            f.out.push_byte(91u8)
+            fmt_expr(mut f, ast, index)
+            f.out.push_byte(93u8)
+        },
+        ExprKind.Call { callee, args, trailing_block } => {
+            fmt_expr(mut f, ast, callee)
+            f.out.push_byte(40u8)
+            let has_ml: bool = false
+            let i: u32 = 0u32
+            while i < args.len {
+                let ca: view CallArg = ast.call_args[(args.start + i).to_u64()]
+                if fmt_expr_has_ml_str(ast, ca.value) {
+                    has_ml = true
+                }
+                i = i + 1u32
+            }
+            if has_ml {
+                f.indent = f.indent + 1u32
+                let j: u32 = 0u32
+                while j < args.len {
+                    fmt_nl_indent(mut f)
+                        let ca: view CallArg = ast.call_args[(args.start + j).to_u64()]
+                        if ca.kind == 1u8 {
+                            fmt_ident(mut f, ast, ca.label)
+                            fmt_str(mut f, ": ")
+                            fmt_expr(mut f, ast, ca.value)
+                        } else if ca.kind == 2u8 {
+                            fmt_str(mut f, "invariant (")
+                            let k: u32 = 0u32
+                            while k < ca.inv_params.len {
+                                if k > 0u32 { fmt_str(mut f, ", ") }
+                                fmt_ident(mut f, ast, ast.id_pool[(ca.inv_params.start + k).to_u64()])
+                                k = k + 1u32
+                            }
+                            fmt_str(mut f, ") => ")
+                            fmt_expr(mut f, ast, ca.value)
+                        } else {
+                            fmt_expr(mut f, ast, ca.value)
+                        }
+                        if fmt_expr_has_ml_str(ast, ca.value) { fmt_nl_indent(mut f) }
+                        f.out.push_byte(44u8)
+                    j = j + 1u32
+                }
+                f.indent = f.indent - 1u32
+                fmt_nl_indent(mut f)
+            } else {
+                fmt_call_args(mut f, ast, args)
+            }
+            f.out.push_byte(41u8)
+            if trailing_block != NO_ID {
+                f.out.push_byte(32u8)
+                fmt_block_inline_or_multi(mut f, ast, trailing_block)
+            }
+        },
+        ExprKind.Await { target } => {
+            fmt_expr(mut f, ast, target)
+            fmt_str(mut f, ".await")
+        },
+        ExprKind.TryProp { target } => {
+            fmt_expr(mut f, ast, target)
+            f.out.push_byte(63u8)
+        },
+        ExprKind.Fail { error } => {
+            fmt_str(mut f, "fail ")
+            fmt_expr(mut f, ast, error)
+        },
+        ExprKind.Block { stmts, tail, is_view } => {
+            let _ = stmts
+            let _ = tail
+            let _ = is_view
+            fmt_block_inline_or_multi(mut f, ast, expr_id)
+        },
+        ExprKind.If { cond, then_blk, else_expr } => {
+            fmt_str(mut f, "if ")
+            fmt_head_expr(mut f, ast, cond)
+            f.out.push_byte(32u8)
+            fmt_block_inline_or_multi(mut f, ast, then_blk)
+            if else_expr != NO_ID {
+                fmt_str(mut f, " else ")
+                let en: view ExprNode = ast.exprs[else_expr.to_u64()]
+                match en.kind {
+                    ExprKind.If { .. } => fmt_expr(mut f, ast, else_expr),
+                    _ => fmt_block_inline_or_multi(mut f, ast, else_expr),
+                }
+            }
+        },
+        ExprKind.Match { scrutinee, arms } => {
+            fmt_str(mut f, "match ")
+            fmt_head_expr(mut f, ast, scrutinee)
+            f.out.push_byte(32u8)
+            fmt_match_arms(mut f, ast, arms)
+        },
+        ExprKind.For { pat, iter, key, body } => {
+            fmt_str(mut f, "for ")
+            fmt_pat(mut f, ast, pat)
+            fmt_str(mut f, " in ")
+            fmt_head_expr(mut f, ast, iter)
+            if key != NO_ID {
+                fmt_str(mut f, " key ")
+                fmt_head_expr(mut f, ast, key)
+            }
+            f.out.push_byte(32u8)
+            fmt_block_inline_or_multi(mut f, ast, body)
+        },
+        ExprKind.TryCatch { body, arms } => {
+            fmt_str(mut f, "try ")
+            fmt_block_inline_or_multi(mut f, ast, body)
+            fmt_str(mut f, " catch ")
+            fmt_match_arms(mut f, ast, arms)
+        },
+        ExprKind.Lambda { params, ret, body } => {
+            fmt_str(mut f, "fn(")
+            let i: u32 = 0u32
+            while i < params.len {
+                if i > 0u32 { fmt_str(mut f, ", ") }
+                let lp: view LambdaParam = ast.lambda_params[(params.start + i).to_u64()]
+                fmt_ident(mut f, ast, lp.name)
+                if lp.ty != NO_ID {
+                    fmt_str(mut f, ": ")
+                    fmt_type(mut f, ast, lp.ty)
+                }
+                i = i + 1u32
+            }
+            f.out.push_byte(41u8)
+            if ret != NO_ID {
+                fmt_str(mut f, " -> ")
+                fmt_type(mut f, ast, ret)
+            }
+            fmt_str(mut f, " => ")
+            fmt_expr(mut f, ast, body)
+        },
+    }
+}
+
+fn fmt_fn_params(mut f: Fmt, ast: Ast, params: SliceRange) {
+    if params.len == 0u32 {
+        fmt_str(mut f, "()")
+        return ()
+    }
+    f.out.push_byte(40u8)
+    f.indent = f.indent + 1u32
+    let i: u32 = 0u32
+    while i < params.len {
+        fmt_nl_indent(mut f)
+        let fp: view FnParam = ast.fn_params[(params.start + i).to_u64()]
+        if fp.positional {
+            let nm: view str = ast.idents[fp.name.to_u64()].name
+            if nm != "_" { f.out.push_byte(95u8) }
+            fmt_str(mut f, nm)
+        } else {
+            fmt_ident(mut f, ast, fp.name)
+        }
+        if fp.ty != NO_ID {
+            fmt_str(mut f, ": ")
+            fmt_type(mut f, ast, fp.ty)
+        }
+        f.out.push_byte(44u8)
+        i = i + 1u32
+    }
+    f.indent = f.indent - 1u32
+    fmt_nl_indent(mut f)
+    f.out.push_byte(41u8)
+}
+
+fn fmt_fails_list(mut f: Fmt, ast: Ast, fails_set: bool, fails: SliceRange) {
+    if !fails_set && fails.len == 0u32 { return () }
+    fmt_str(mut f, "fails ")
+    if fails_set || fails.len != 1u32 {
+        if fails.len == 0u32 {
+            fmt_str(mut f, "{}")
+        } else {
+            fmt_str(mut f, "{ ")
+            let i: u32 = 0u32
+            while i < fails.len {
+                if i > 0u32 { fmt_str(mut f, ", ") }
+                fmt_path(mut f, ast, ast.id_pool[(fails.start + i).to_u64()])
+                i = i + 1u32
+            }
+            fmt_str(mut f, " }")
+        }
+    } else {
+        fmt_path(mut f, ast, ast.id_pool[fails.start.to_u64()])
+    }
+}
+
+fn fmt_uses_list(mut f: Fmt, ast: Ast, uses: SliceRange) {
+    fmt_str(mut f, "uses ")
+    if uses.len == 0u32 {
+        fmt_str(mut f, "{}")
+    } else {
+        fmt_str(mut f, "{ ")
+        let i: u32 = 0u32
+        while i < uses.len {
+            if i > 0u32 { fmt_str(mut f, ", ") }
+            fmt_path(mut f, ast, ast.id_pool[(uses.start + i).to_u64()])
+            i = i + 1u32
+        }
+        fmt_str(mut f, " }")
+    }
+}
+
+fn fmt_foreign_clauses(mut f: Fmt, ast: Ast, clauses: SliceRange) {
+    let i: u32 = 0u32
+    while i < clauses.len {
+        let fc: view ForeignClause = ast.foreign_clauses[(clauses.start + i).to_u64()]
+        fmt_nl_indent(mut f)
+        fmt_ident(mut f, ast, fc.name)
+        f.out.push_byte(32u8)
+        fmt_expr(mut f, ast, fc.value)
+        i = i + 1u32
+    }
+}
+
+fn fmt_decl(mut f: Fmt, ast: Ast, d: TopDecl) {
+    match d {
+        TopDecl.Domain(x) => {
+            fmt_attrs(mut f, ast, x.attrs)
+            if x.is_pub { fmt_str(mut f, "pub ") }
+            fmt_str(mut f, "domain ")
+            fmt_ident(mut f, ast, x.name)
+            fmt_str(mut f, " = ")
+            fmt_type(mut f, ast, x.base_type)
+            if x.has_range {
+                fmt_str(mut f, " in ")
+                fmt_expr(mut f, ast, x.range_min)
+                fmt_str(mut f, "..=")
+                fmt_expr(mut f, ast, x.range_max)
+            }
+            f.indent = f.indent + 1u32
+            let i: u32 = 0u32
+            while i < x.invariants.len {
+                fmt_nl_indent(mut f)
+                fmt_str(mut f, "invariant ")
+                fmt_expr(mut f, ast, ast.id_pool[(x.invariants.start + i).to_u64()])
+                i = i + 1u32
+            }
+            f.indent = f.indent - 1u32
+        },
+        TopDecl.Opaque(x) => {
+            fmt_attrs(mut f, ast, x.attrs)
+            if x.is_pub { fmt_str(mut f, "pub ") }
+            if x.is_foreign { fmt_str(mut f, "foreign ") }
+            fmt_str(mut f, "opaque type ")
+            fmt_ident(mut f, ast, x.name)
+            fmt_type_params(mut f, ast, x.type_params)
+            if x.base_type != NO_ID {
+                fmt_str(mut f, " = ")
+                fmt_type(mut f, ast, x.base_type)
+            }
+            f.indent = f.indent + 1u32
+            let i: u32 = 0u32
+            while i < x.invariants.len {
+                fmt_nl_indent(mut f)
+                fmt_str(mut f, "invariant ")
+                fmt_expr(mut f, ast, ast.id_pool[(x.invariants.start + i).to_u64()])
+                i = i + 1u32
+            }
+            f.indent = f.indent - 1u32
+        },
+        TopDecl.Struct(x) => {
+            fmt_attrs(mut f, ast, x.attrs)
+            if x.is_pub { fmt_str(mut f, "pub ") }
+            fmt_str(mut f, "struct ")
+            fmt_ident(mut f, ast, x.name)
+            fmt_type_params(mut f, ast, x.type_params)
+            if x.fields.len == 0u32 {
+                fmt_str(mut f, " {}")
+            } else {
+                fmt_str(mut f, " {")
+                f.indent = f.indent + 1u32
+                let i: u32 = 0u32
+                while i < x.fields.len {
+                    let fd: view FieldDecl = ast.field_decls[(x.fields.start + i).to_u64()]
+                    fmt_nl_indent(mut f)
+                    fmt_ident(mut f, ast, fd.name)
+                    fmt_str(mut f, ": ")
+                    fmt_type(mut f, ast, fd.ty)
+                    f.out.push_byte(44u8)
+                    i = i + 1u32
+                }
+                f.indent = f.indent - 1u32
+                fmt_nl_indent(mut f)
+                f.out.push_byte(125u8)
+            }
+            f.indent = f.indent + 1u32
+            let j: u32 = 0u32
+            while j < x.invariants.len {
+                fmt_nl_indent(mut f)
+                fmt_str(mut f, "invariant ")
+                fmt_expr(mut f, ast, ast.id_pool[(x.invariants.start + j).to_u64()])
+                j = j + 1u32
+            }
+            f.indent = f.indent - 1u32
+        },
+        TopDecl.Adt(x) => {
+            fmt_attrs(mut f, ast, x.attrs)
+            if x.is_pub { fmt_str(mut f, "pub ") }
+            if x.is_open { fmt_str(mut f, "open ") }
+            fmt_str(mut f, "type ")
+            fmt_ident(mut f, ast, x.name)
+            fmt_type_params(mut f, ast, x.type_params)
+            fmt_str(mut f, " =")
+            f.indent = f.indent + 1u32
+            let i: u32 = 0u32
+            while i < x.variants.len {
+                let v: view VariantDecl = ast.variants[(x.variants.start + i).to_u64()]
+                fmt_nl_indent(mut f)
+                fmt_str(mut f, "| ")
+                fmt_ident(mut f, ast, v.name)
+                if v.is_tuple {
+                    f.out.push_byte(40u8)
+                    let j: u32 = 0u32
+                    while j < v.tuple_types.len {
+                        if j > 0u32 { fmt_str(mut f, ", ") }
+                        fmt_type(mut f, ast, ast.id_pool[(v.tuple_types.start + j).to_u64()])
+                        j = j + 1u32
+                    }
+                    f.out.push_byte(41u8)
+                } else if v.is_record {
+                    fmt_str(mut f, " { ")
+                    let j: u32 = 0u32
+                    while j < v.record_fields.len {
+                        if j > 0u32 { fmt_str(mut f, ", ") }
+                        let fd: view FieldDecl = ast.field_decls[(v.record_fields.start + j).to_u64()]
+                        fmt_ident(mut f, ast, fd.name)
+                        fmt_str(mut f, ": ")
+                        fmt_type(mut f, ast, fd.ty)
+                        j = j + 1u32
+                    }
+                    fmt_str(mut f, " }")
+                }
+                i = i + 1u32
+            }
+            f.indent = f.indent - 1u32
+        },
+        TopDecl.Error(x) => {
+            fmt_attrs(mut f, ast, x.attrs)
+            if x.is_pub { fmt_str(mut f, "pub ") }
+            fmt_str(mut f, "error ")
+            fmt_ident(mut f, ast, x.name)
+            fmt_str(mut f, " =")
+            f.indent = f.indent + 1u32
+            let i: u32 = 0u32
+            while i < x.variants.len {
+                let v: view VariantDecl = ast.variants[(x.variants.start + i).to_u64()]
+                fmt_nl_indent(mut f)
+                fmt_str(mut f, "| ")
+                fmt_ident(mut f, ast, v.name)
+                if v.is_tuple {
+                    f.out.push_byte(40u8)
+                    let j: u32 = 0u32
+                    while j < v.tuple_types.len {
+                        if j > 0u32 { fmt_str(mut f, ", ") }
+                        fmt_type(mut f, ast, ast.id_pool[(v.tuple_types.start + j).to_u64()])
+                        j = j + 1u32
+                    }
+                    f.out.push_byte(41u8)
+                } else if v.is_record {
+                    fmt_str(mut f, " { ")
+                    let j: u32 = 0u32
+                    while j < v.record_fields.len {
+                        if j > 0u32 { fmt_str(mut f, ", ") }
+                        let fd: view FieldDecl = ast.field_decls[(v.record_fields.start + j).to_u64()]
+                        fmt_ident(mut f, ast, fd.name)
+                        fmt_str(mut f, ": ")
+                        fmt_type(mut f, ast, fd.ty)
+                        j = j + 1u32
+                    }
+                    fmt_str(mut f, " }")
+                }
+                i = i + 1u32
+            }
+            f.indent = f.indent - 1u32
+        },
+        TopDecl.Cap(x) => {
+            fmt_attrs(mut f, ast, x.attrs)
+            if x.is_pub { fmt_str(mut f, "pub ") }
+            fmt_str(mut f, "cap ")
+            fmt_ident(mut f, ast, x.name)
+            if x.has_realm {
+                fmt_str(mut f, " in realm ")
+                fmt_str(mut f, Realm.as_str(x.realm))
+            }
+        },
+        TopDecl.Fn(x) => {
+            fmt_attrs(mut f, ast, x.attrs)
+            if x.is_pub { fmt_str(mut f, "pub ") }
+            if x.is_export { fmt_str(mut f, "export ") }
+            match x.modifier {
+                FnModifier.Fn => fmt_str(mut f, "fn "),
+                FnModifier.Remote => fmt_str(mut f, "remote fn "),
+                FnModifier.Spec => fmt_str(mut f, "spec fn "),
+                FnModifier.Proof => fmt_str(mut f, "proof fn "),
+            }
+            fmt_ident(mut f, ast, x.name)
+            fmt_fn_params(mut f, ast, x.params)
+            if x.ret_type != NO_ID {
+                fmt_str(mut f, " -> ")
+                fmt_type(mut f, ast, x.ret_type)
+            }
+            f.indent = f.indent + 1u32
+            if x.where_bounds.len > 0u32 {
+                fmt_nl_indent(mut f)
+                fmt_str(mut f, "where ")
+                let wi: u32 = 0u32
+                while wi < x.where_bounds.len {
+                    if wi > 0u32 { fmt_str(mut f, ", ") }
+                    let wb: view WhereBound = ast.where_bounds[(x.where_bounds.start + wi).to_u64()]
+                    fmt_ident(mut f, ast, wb.type_var)
+                    fmt_str(mut f, ": ")
+                    let ti: u32 = 0u32
+                    while ti < wb.traits.len {
+                        if ti > 0u32 { fmt_str(mut f, " + ") }
+                        fmt_ident(mut f, ast, ast.id_pool[(wb.traits.start + ti).to_u64()])
+                        ti = ti + 1u32
+                    }
+                    wi = wi + 1u32
+                }
+            }
+            if x.fails_set || x.fails.len > 0u32 {
+                fmt_nl_indent(mut f)
+                fmt_fails_list(mut f, ast, x.fails_set, x.fails)
+            }
+            if x.has_uses {
+                fmt_nl_indent(mut f)
+                fmt_uses_list(mut f, ast, x.uses)
+            }
+            let ri: u32 = 0u32
+            while ri < x.req_clauses.len {
+                fmt_nl_indent(mut f)
+                fmt_str(mut f, "requires ")
+                fmt_expr(mut f, ast, ast.id_pool[(x.req_clauses.start + ri).to_u64()])
+                ri = ri + 1u32
+            }
+            let ei: u32 = 0u32
+            while ei < x.ens_clauses.len {
+                fmt_nl_indent(mut f)
+                fmt_str(mut f, "ensures ")
+                fmt_expr(mut f, ast, ast.id_pool[(x.ens_clauses.start + ei).to_u64()])
+                ei = ei + 1u32
+            }
+            if x.decreases != NO_ID {
+                fmt_nl_indent(mut f)
+                fmt_str(mut f, "decreases ")
+                fmt_expr(mut f, ast, x.decreases)
+            }
+            let ui: u32 = 0u32
+            while ui < x.unspecified.len {
+                fmt_nl_indent(mut f)
+                fmt_str(mut f, "unspecified ")
+                fmt_ident(mut f, ast, ast.id_pool[(x.unspecified.start + ui).to_u64()])
+                ui = ui + 1u32
+            }
+            f.indent = f.indent - 1u32
+            if x.body != NO_ID {
+                fmt_nl_indent(mut f)
+                fmt_str(mut f, "= ")
+                fmt_expr(mut f, ast, x.body)
+            }
+        },
+        TopDecl.View(x) => {
+            fmt_attrs(mut f, ast, x.attrs)
+            if x.is_pub { fmt_str(mut f, "pub ") }
+            fmt_str(mut f, "view ")
+            fmt_ident(mut f, ast, x.name)
+            fmt_fn_params(mut f, ast, x.params)
+            if x.ret_type != NO_ID {
+                fmt_str(mut f, " -> ")
+                fmt_type(mut f, ast, x.ret_type)
+            }
+            if x.content_labels.len > 0u32 {
+                fmt_str(mut f, " content { ")
+                let ci: u32 = 0u32
+                while ci < x.content_labels.len {
+                    if ci > 0u32 { fmt_str(mut f, ", ") }
+                    fmt_ident(mut f, ast, ast.id_pool[(x.content_labels.start + ci).to_u64()])
+                    ci = ci + 1u32
+                }
+                fmt_str(mut f, " }")
+            }
+            fmt_str(mut f, " = ")
+            fmt_block_inline_or_multi(mut f, ast, x.body)
+        },
+        TopDecl.Let(x) => {
+            fmt_attrs(mut f, ast, x.attrs)
+            if x.is_pub { fmt_str(mut f, "pub ") }
+            fmt_str(mut f, "let ")
+            fmt_ident(mut f, ast, x.name)
+            if x.ty != NO_ID {
+                fmt_str(mut f, ": ")
+                fmt_type(mut f, ast, x.ty)
+            }
+            fmt_str(mut f, " = ")
+            fmt_expr(mut f, ast, x.value)
+        },
+        TopDecl.ForeignNpm(x) => {
+            fmt_attrs(mut f, ast, x.attrs)
+            fmt_str(mut f, "foreign npm ")
+            fmt_escaped_str(mut f, x.pkg_name)
+            fmt_str(mut f, " as ")
+            fmt_ident(mut f, ast, x.binding)
+        },
+        TopDecl.ForeignFn(x) => {
+            fmt_attrs(mut f, ast, x.attrs)
+            if x.is_pub { fmt_str(mut f, "pub ") }
+            fmt_str(mut f, "foreign fn ")
+            fmt_path(mut f, ast, x.target)
+            fmt_fn_params(mut f, ast, x.params)
+            if x.ret_type != NO_ID {
+                fmt_str(mut f, " -> ")
+                fmt_type(mut f, ast, x.ret_type)
+            }
+            f.indent = f.indent + 1u32
+            if x.fails_set || x.fails.len > 0u32 {
+                fmt_nl_indent(mut f)
+                fmt_fails_list(mut f, ast, x.fails_set, x.fails)
+            }
+            if x.has_uses {
+                fmt_nl_indent(mut f)
+                fmt_uses_list(mut f, ast, x.uses)
+            }
+            f.indent = f.indent - 1u32
+            if x.clauses.len > 0u32 {
+                f.indent = f.indent + 1u32
+                fmt_foreign_clauses(mut f, ast, x.clauses)
+                f.indent = f.indent - 1u32
+            }
+        },
+        TopDecl.ForeignComponent(x) => {
+            fmt_attrs(mut f, ast, x.attrs)
+            if x.is_pub { fmt_str(mut f, "pub ") }
+            fmt_str(mut f, "foreign component ")
+            fmt_ident(mut f, ast, x.name)
+            fmt_fn_params(mut f, ast, x.params)
+            if x.ret_type != NO_ID {
+                fmt_str(mut f, " -> ")
+                fmt_type(mut f, ast, x.ret_type)
+            }
+            if x.clauses.len > 0u32 {
+                f.indent = f.indent + 1u32
+                fmt_foreign_clauses(mut f, ast, x.clauses)
+                f.indent = f.indent - 1u32
+            }
+        },
+    }
+}
+
+/// Formats a parsed Taut v3.3 module `Ast` into canonical, idempotent source text.
+pub fn format_module(ast: Ast) -> str {
+    let f = fmt_new()
+    fmt_str(mut f, "module ")
+    fmt_path(mut f, ast, ast.header.name)
+    fmt_nl(mut f)
+    fmt_str(mut f, "level ")
+    fmt_str(mut f, AssuranceLevel.as_str(ast.header.level))
+    if ast.header.has_realm {
+        fmt_nl(mut f)
+        fmt_str(mut f, "realm ")
+        fmt_str(mut f, Realm.as_str(ast.header.realm))
+    }
+    fmt_nl(mut f)
+
+    if ast.imports.len() > 0u64 {
+        fmt_nl(mut f)
+        let i: u64 = 0u64
+        while i < ast.imports.len() {
+            let imp: view ImportDecl = ast.imports[i]
+            fmt_str(mut f, "import ")
+            fmt_path(mut f, ast, imp.path)
+            fmt_nl(mut f)
+            i = i + 1u64
+        }
+    }
+
+    let j: u64 = 0u64
+    while j < ast.decls.len() {
+        fmt_nl(mut f)
+        let d: view TopDecl = ast.decls[j]
+        fmt_decl(mut f, ast, d)
+        fmt_nl(mut f)
+        j = j + 1u64
+    }
+
+    try { f.out.to_str()? } catch { std.Malformed { .. } => "" }
+}

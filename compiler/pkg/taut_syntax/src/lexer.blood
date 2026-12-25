@@ -1,0 +1,610 @@
+namespace taut_syntax
+
+fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn is_hex_digit(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+}
+
+fn hex_val(b: u8) -> u32 {
+    if b >= 48u8 && b <= 57u8 {
+        (b - 48u8).to_u32()
+    } else if b >= 97u8 && b <= 102u8 {
+        (b - 97u8 + 10u8).to_u32()
+    } else {
+        (b - 65u8 + 10u8).to_u32()
+    }
+}
+
+fn is_ident_start(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || b == 95u8
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || is_digit(b)
+}
+
+fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7ffu32 {
+        out.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp <= 0xffffu32 {
+        out.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else {
+        out.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+struct LexState {
+    off: u64,
+    line: u32,
+    col: u32,
+    err: Option<SyntaxDiag>,
+}
+
+fn lex_peek(bytes: [u8], off: u64, la: u64) -> u8 {
+    let idx: u64 = off + la
+    if idx < bytes.len() { bytes[idx] } else { 0u8 }
+}
+
+fn lex_advance_char(src: view str, bytes: [u8], mut st: LexState) -> u32 {
+    if st.off >= bytes.len() {
+        return 0u32
+    }
+    let b: u8 = bytes[st.off]
+    if b == 13u8 {
+        st.off = st.off + 1u64
+        if st.off < bytes.len() && bytes[st.off] == 10u8 {
+            st.off = st.off + 1u64
+        }
+        st.line = st.line + 1u32
+        st.col = 1u32
+        return 10u32
+    }
+    if b == 10u8 {
+        st.off = st.off + 1u64
+        st.line = st.line + 1u32
+        st.col = 1u32
+        return 10u32
+    }
+    if b < 128u8 {
+        st.off = st.off + 1u64
+        st.col = st.col + 1u32
+        return b.to_u32()
+    }
+    let dec = std.text.decode_char(src, st.off)
+    st.off = st.off + dec.len
+    let u16_w: u32 = if dec.c > 0xffffu32 { 2u32 } else { 1u32 }
+    st.col = st.col + u16_w
+    dec.c
+}
+
+fn skip_ws_and_comments(src: view str, bytes: [u8], mut st: LexState) {
+    let n: u64 = bytes.len()
+    while st.off < n {
+        let b: u8 = bytes[st.off]
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            let _ = lex_advance_char(src, bytes, mut st)
+        } else if b == 45u8 && lex_peek(bytes, st.off, 1u64) == 45u8 {
+            while st.off < n && bytes[st.off] != 10u8 && bytes[st.off] != 13u8 {
+                let _ = lex_advance_char(src, bytes, mut st)
+            }
+        } else {
+            break
+        }
+    }
+}
+
+fn set_err(mut st: LexState, diag: SyntaxDiag) {
+    st.err = Option.Some(diag.clone())
+}
+
+fn consume_digits(bytes: [u8], mut st: LexState, start_line: u32, start_col: u32, start_off: u32) -> bool {
+    let n: u64 = bytes.len()
+    let prev_under: bool = false
+    while st.off < n {
+        let b: u8 = bytes[st.off]
+        if is_digit(b) {
+            st.off = st.off + 1u64
+            st.col = st.col + 1u32
+            prev_under = false
+        } else if b == 95u8 {
+            if prev_under {
+                set_err(mut st, SyntaxDiag.new(
+                    SyntaxCode.InvalidNumberLiteral,
+                    "Consecutive underscores are not allowed in numeric literals",
+                    start_line, start_col, start_off, st.off.to_u32(),
+                ))
+                return false
+            }
+            st.off = st.off + 1u64
+            st.col = st.col + 1u32
+            prev_under = true
+        } else {
+            break
+        }
+    }
+    if prev_under {
+        set_err(mut st, SyntaxDiag.new(
+            SyntaxCode.InvalidNumberLiteral,
+            "Trailing underscore is not allowed in numeric literals",
+            start_line, start_col, start_off, st.off.to_u32(),
+        ))
+        return false
+    }
+    true
+}
+
+fn lex_number(bytes: [u8], mut st: LexState, start_line: u32, start_col: u32, start_off: u32) -> TokenKind {
+    if !consume_digits(bytes, mut st, start_line, start_col, start_off) {
+        return TokenKind.IntLit
+    }
+    let n: u64 = bytes.len()
+    if st.off < n && bytes[st.off] == 46u8 && is_digit(lex_peek(bytes, st.off, 1u64)) {
+        st.off = st.off + 1u64
+        st.col = st.col + 1u32
+        if !consume_digits(bytes, mut st, start_line, start_col, start_off) {
+            return TokenKind.DecimalLit
+        }
+        if st.off < n && bytes[st.off] == 100u8 {
+            st.off = st.off + 1u64
+            st.col = st.col + 1u32
+            if st.off < n && is_ident_cont(bytes[st.off]) {
+                set_err(mut st, SyntaxDiag.new(
+                    SyntaxCode.InvalidNumberLiteral,
+                    "Unexpected identifier characters after decimal literal suffix `d`",
+                    start_line, start_col, start_off, st.off.to_u32(),
+                ))
+            }
+            return TokenKind.DecimalLit
+        }
+        if st.off < n && (bytes[st.off] == 101u8 || bytes[st.off] == 69u8) {
+            st.off = st.off + 1u64
+            st.col = st.col + 1u32
+            if st.off < n && (bytes[st.off] == 43u8 || bytes[st.off] == 45u8) {
+                st.off = st.off + 1u64
+                st.col = st.col + 1u32
+            }
+            if st.off >= n || !is_digit(bytes[st.off]) {
+                set_err(mut st, SyntaxDiag.new(
+                    SyntaxCode.InvalidNumberLiteral,
+                    "Expected exponent digits in floating-point literal",
+                    start_line, start_col, start_off, st.off.to_u32(),
+                ))
+                return TokenKind.FloatLit
+            }
+            let _ = consume_digits(bytes, mut st, start_line, start_col, start_off)
+        }
+        if st.off < n && is_ident_cont(bytes[st.off]) {
+            set_err(mut st, SyntaxDiag.new(
+                SyntaxCode.InvalidNumberLiteral,
+                "Invalid suffix on floating-point literal",
+                start_line, start_col, start_off, st.off.to_u32(),
+            ))
+        }
+        return TokenKind.FloatLit
+    }
+    if st.off < n && is_ident_start(bytes[st.off]) {
+        let bad_off: u64 = st.off
+        while st.off < n && is_ident_cont(bytes[st.off]) {
+            st.off = st.off + 1u64
+            st.col = st.col + 1u32
+        }
+        let is_d: bool = st.off == bad_off + 1u64 && bytes[bad_off] == 100u8
+        if is_d {
+            set_err(mut st, SyntaxDiag.with_hint(
+                SyntaxCode.InvalidNumberLiteral,
+                "Invalid numeric literal suffix 'd'",
+                start_line, start_col, start_off, st.off.to_u32(),
+                "Decimal literals require explicit fractional scale digits (e.g., `0.00d`).",
+            ))
+        } else {
+            set_err(mut st, SyntaxDiag.new(
+                SyntaxCode.InvalidNumberLiteral,
+                "Invalid numeric literal suffix",
+                start_line, start_col, start_off, st.off.to_u32(),
+            ))
+        }
+    }
+    TokenKind.IntLit
+}
+
+fn lex_string(
+    src: view str,
+    bytes: [u8],
+    mut st: LexState,
+    mut strings: Vec<str>,
+    start_line: u32,
+    start_col: u32,
+    start_off: u32,
+) -> u32 {
+    let n: u64 = bytes.len()
+    // Reject `"""` triple-quoted strings explicitly (SPEC §2.2.2)
+    if lex_peek(bytes, st.off, 1u64) == 34u8 && lex_peek(bytes, st.off, 2u64) == 34u8 {
+        st.off = st.off + 3u64
+        st.col = st.col + 3u32
+        set_err(mut st, SyntaxDiag.with_hint(
+            SyntaxCode.TripleQuotedStringForbidden,
+            "Triple-quoted strings (`\"\"\"...\"\"\"`) are forbidden in Taut",
+            start_line, start_col, start_off, st.off.to_u32(),
+            "Use Zig-style `\\\\` line-prefixed multiline strings instead.",
+        ))
+        return 0u32
+    }
+    st.off = st.off + 1u64
+    st.col = st.col + 1u32
+    let buf = std.bytes.Bytes.new()
+    while st.off < n {
+        let b: u8 = bytes[st.off]
+        if b == 34u8 {
+            st.off = st.off + 1u64
+            st.col = st.col + 1u32
+            let s: str = try { buf.to_str()? } catch { std.Malformed => {
+                set_err(mut st, SyntaxDiag.new(SyntaxCode.InvalidEscape, "Invalid UTF-8 in string literal", start_line, start_col, start_off, st.off.to_u32()))
+                return 0u32
+            } }
+            let idx: u32 = strings.len().to_u32()
+            strings.push(s)
+            return idx
+        }
+        if b == 10u8 || b == 13u8 {
+            set_err(mut st, SyntaxDiag.with_hint(
+                SyntaxCode.UnterminatedString,
+                "Unterminated single-line string literal (newlines are not allowed inside `\"...\"`)",
+                start_line, start_col, start_off, st.off.to_u32(),
+                "Use Zig-style `\\\\` line-prefixed multiline strings for multiline text.",
+            ))
+            return 0u32
+        }
+        if b == 92u8 {
+            let esc_line: u32 = st.line
+            let esc_col: u32 = st.col
+            let esc_off: u32 = st.off.to_u32()
+            st.off = st.off + 1u64
+            st.col = st.col + 1u32
+            if st.off >= n {
+                set_err(mut st, SyntaxDiag.new(SyntaxCode.UnterminatedString, "Unterminated escape sequence in string literal", esc_line, esc_col, esc_off, st.off.to_u32()))
+                return 0u32
+            }
+            let esc: u8 = bytes[st.off]
+            st.off = st.off + 1u64
+            st.col = st.col + 1u32
+            if esc == 34u8 {
+                buf.push_byte(34u8)
+            } else if esc == 92u8 {
+                buf.push_byte(92u8)
+            } else if esc == 110u8 {
+                buf.push_byte(10u8)
+            } else if esc == 114u8 {
+                buf.push_byte(13u8)
+            } else if esc == 116u8 {
+                buf.push_byte(9u8)
+            } else if esc == 48u8 {
+                buf.push_byte(0u8)
+            } else if esc == 117u8 {
+                if st.off >= n || bytes[st.off] != 123u8 {
+                    set_err(mut st, SyntaxDiag.new(SyntaxCode.InvalidEscape, "Expected `{` after `\\u` in Unicode escape", esc_line, esc_col, esc_off, st.off.to_u32()))
+                    return 0u32
+                }
+                st.off = st.off + 1u64
+                st.col = st.col + 1u32
+                let hex_start: u64 = st.off
+                let cp: u32 = 0u32
+                let hlen: u64 = 0u64
+                while st.off < n && bytes[st.off] != 125u8 {
+                    let hb: u8 = bytes[st.off]
+                    if !is_hex_digit(hb) {
+                        set_err(mut st, SyntaxDiag.new(SyntaxCode.InvalidEscape, "Invalid hex digit in Unicode escape", esc_line, esc_col, esc_off, st.off.to_u32()))
+                        return 0u32
+                    }
+                    if hlen < 6u64 {
+                        cp = (cp << 4u32) | hex_val(hb)
+                    }
+                    hlen = hlen + 1u64
+                    st.off = st.off + 1u64
+                    st.col = st.col + 1u32
+                }
+                if st.off >= n || bytes[st.off] != 125u8 {
+                    set_err(mut st, SyntaxDiag.new(SyntaxCode.InvalidEscape, "Unterminated `\\u{...}` Unicode escape", esc_line, esc_col, esc_off, st.off.to_u32()))
+                    return 0u32
+                }
+                st.off = st.off + 1u64
+                st.col = st.col + 1u32
+                let _ = hex_start
+                if hlen == 0u64 || hlen > 6u64 {
+                    set_err(mut st, SyntaxDiag.new(SyntaxCode.InvalidEscape, "Unicode escape must have 1 to 6 hex digits", esc_line, esc_col, esc_off, st.off.to_u32()))
+                    return 0u32
+                }
+                if cp > 0x10ffffu32 || (cp >= 0xd800u32 && cp <= 0xdfffu32) {
+                    set_err(mut st, SyntaxDiag.new(SyntaxCode.InvalidEscape, "Unicode escape is not a valid Unicode scalar value", esc_line, esc_col, esc_off, st.off.to_u32()))
+                    return 0u32
+                }
+                push_utf8_scalar(mut buf, cp)
+            } else {
+                set_err(mut st, SyntaxDiag.new(SyntaxCode.InvalidEscape, "Unknown string escape sequence", esc_line, esc_col, esc_off, st.off.to_u32()))
+                return 0u32
+            }
+        } else {
+            let cp: u32 = lex_advance_char(src, bytes, mut st)
+            push_utf8_scalar(mut buf, cp)
+        }
+    }
+    set_err(mut st, SyntaxDiag.new(SyntaxCode.UnterminatedString, "Unterminated string literal at end of file", start_line, start_col, start_off, st.off.to_u32()))
+    0u32
+}
+
+fn lex_multiline_string(
+    src: view str,
+    bytes: [u8],
+    mut st: LexState,
+    mut strings: Vec<str>,
+    mut ml_lines: Vec<Vec<str>>,
+) -> (u32, u32, u32, u32) {
+    let n: u64 = bytes.len()
+    let lines: Vec<str> = Vec.new()
+    let joined = std.bytes.Bytes.new()
+    let end_line: u32 = st.line
+    let end_col: u32 = st.col
+    let end_off: u32 = st.off.to_u32()
+    loop {
+        // Consume leading `\\`
+        st.off = st.off + 2u64
+        st.col = st.col + 2u32
+        let line_start: u64 = st.off
+        while st.off < n && bytes[st.off] != 10u8 && bytes[st.off] != 13u8 {
+            let _ = lex_advance_char(src, bytes, mut st)
+        }
+        let line_slice: view str = src[line_start..st.off]
+        if lines.len() > 0u64 {
+            joined.push_byte(10u8)
+        }
+        joined.push_bytes(line_slice)
+        lines.push(line_slice.to_owned())
+        end_line = st.line
+        end_col = st.col
+        end_off = st.off.to_u32()
+        if st.off >= n {
+            break
+        }
+        let saved_off: u64 = st.off
+        let saved_line: u32 = st.line
+        let saved_col: u32 = st.col
+        if bytes[st.off] == 13u8 || bytes[st.off] == 10u8 {
+            let _ = lex_advance_char(src, bytes, mut st)
+        } else {
+            break
+        }
+        while st.off < n && (bytes[st.off] == 32u8 || bytes[st.off] == 9u8) {
+            st.off = st.off + 1u64
+            st.col = st.col + 1u32
+        }
+        if st.off + 1u64 < n && bytes[st.off] == 92u8 && bytes[st.off + 1u64] == 92u8 {
+            continue
+        }
+        st.off = saved_off
+        st.line = saved_line
+        st.col = saved_col
+        break
+    }
+    let val: str = try { joined.to_str()? } catch { std.Malformed => "" }
+    let idx: u32 = strings.len().to_u32()
+    strings.push(val)
+    ml_lines.push(lines)
+    (idx, end_off, end_line, end_col)
+}
+
+/// Tokenizes Taut v3.3 source text into a packed zero-copy `TokenStream`.
+pub fn tokenize(src: view str) -> TokenStream fails { SyntaxDiag } {
+    let bytes: [u8] = src
+    let n: u64 = bytes.len()
+    let st = LexState { off: 0u64, line: 1u32, col: 1u32, err: Option.None }
+    let tokens: Vec<Token> = Vec.with_capacity((n / 4u64) + 8u64)
+    let strings: Vec<str> = Vec.new()
+    let ml_lines: Vec<Vec<str>> = Vec.new()
+
+    loop {
+        skip_ws_and_comments(src, bytes, mut st)
+        if st.off >= n {
+            tokens.push(Token {
+                kind: TokenKind.Eof,
+                start: st.off.to_u32(),
+                end: st.off.to_u32(),
+                line: st.line,
+                col: st.col,
+                end_line: st.line,
+                end_col: st.col,
+                aux: 0u32,
+            })
+            return TokenStream { tokens, strings, ml_lines }
+        }
+        let s_off: u32 = st.off.to_u32()
+        let s_line: u32 = st.line
+        let s_col: u32 = st.col
+        let b: u8 = bytes[st.off]
+
+        if b == 92u8 && lex_peek(bytes, st.off, 1u64) == 92u8 {
+            let (aux, e_off, e_line, e_col) = lex_multiline_string(src, bytes, mut st, mut strings, mut ml_lines)
+            match st.err {
+                Option.Some(d) => fail d.clone(),
+                Option.None => {}
+            }
+            tokens.push(Token { kind: TokenKind.MultilineStringLit, start: s_off, end: e_off, line: s_line, col: s_col, end_line: e_line, end_col: e_col, aux })
+            continue
+        }
+        if b == 34u8 {
+            let aux: u32 = lex_string(src, bytes, mut st, mut strings, s_line, s_col, s_off)
+            match st.err {
+                Option.Some(d) => fail d.clone(),
+                Option.None => {}
+            }
+            tokens.push(Token { kind: TokenKind.StringLit, start: s_off, end: st.off.to_u32(), line: s_line, col: s_col, end_line: st.line, end_col: st.col, aux })
+            ml_lines.push(Vec.new())
+            continue
+        }
+        if is_digit(b) {
+            let k: TokenKind = lex_number(bytes, mut st, s_line, s_col, s_off)
+            match st.err {
+                Option.Some(d) => fail d.clone(),
+                Option.None => {}
+            }
+            tokens.push(Token { kind: k, start: s_off, end: st.off.to_u32(), line: s_line, col: s_col, end_line: st.line, end_col: st.col, aux: 0u32 })
+            continue
+        }
+        if is_ident_start(b) {
+            while st.off < n && is_ident_cont(bytes[st.off]) {
+                st.off = st.off + 1u64
+                st.col = st.col + 1u32
+            }
+            let word: view str = src[s_off.to_u64()..st.off]
+            let kind: TokenKind = if word == "_" {
+                TokenKind.Underscore
+            } else {
+                match keyword_of(word) {
+                    Option.Some(kw) => kw,
+                    Option.None => {
+                        if b >= 65u8 && b <= 90u8 { TokenKind.UpperIdent } else { TokenKind.Ident }
+                    }
+                }
+            }
+            tokens.push(Token { kind, start: s_off, end: st.off.to_u32(), line: s_line, col: s_col, end_line: st.line, end_col: st.col, aux: 0u32 })
+            continue
+        }
+
+        st.off = st.off + 1u64
+        st.col = st.col + 1u32
+        let nxt: u8 = lex_peek(bytes, st.off, 0u64)
+        let kind: TokenKind = if b == 40u8 {
+            TokenKind.LParen
+        } else if b == 41u8 {
+            TokenKind.RParen
+        } else if b == 123u8 {
+            TokenKind.LBrace
+        } else if b == 125u8 {
+            TokenKind.RBrace
+        } else if b == 91u8 {
+            TokenKind.LBracket
+        } else if b == 93u8 {
+            TokenKind.RBracket
+        } else if b == 44u8 {
+            TokenKind.Comma
+        } else if b == 58u8 {
+            TokenKind.Colon
+        } else if b == 42u8 {
+            TokenKind.Star
+        } else if b == 47u8 {
+            TokenKind.Slash
+        } else if b == 37u8 {
+            TokenKind.Percent
+        } else if b == 63u8 {
+            TokenKind.Question
+        } else if b == 64u8 {
+            TokenKind.At
+        } else if b == 46u8 {
+            if nxt == 46u8 {
+                st.off = st.off + 1u64
+                st.col = st.col + 1u32
+                if lex_peek(bytes, st.off, 0u64) == 61u8 {
+                    st.off = st.off + 1u64
+                    st.col = st.col + 1u32
+                    TokenKind.DotDotEq
+                } else {
+                    TokenKind.DotDot
+                }
+            } else {
+                TokenKind.Dot
+            }
+        } else if b == 45u8 {
+            if nxt == 62u8 {
+                st.off = st.off + 1u64
+                st.col = st.col + 1u32
+                TokenKind.Arrow
+            } else {
+                TokenKind.Minus
+            }
+        } else if b == 61u8 {
+            if nxt == 61u8 {
+                st.off = st.off + 1u64
+                st.col = st.col + 1u32
+                TokenKind.EqEq
+            } else if nxt == 62u8 {
+                st.off = st.off + 1u64
+                st.col = st.col + 1u32
+                TokenKind.FatArrow
+            } else {
+                TokenKind.Eq
+            }
+        } else if b == 33u8 {
+            if nxt == 61u8 {
+                st.off = st.off + 1u64
+                st.col = st.col + 1u32
+                TokenKind.BangEq
+            } else {
+                TokenKind.Bang
+            }
+        } else if b == 60u8 {
+            if nxt == 61u8 {
+                st.off = st.off + 1u64
+                st.col = st.col + 1u32
+                TokenKind.LtEq
+            } else {
+                TokenKind.Lt
+            }
+        } else if b == 62u8 {
+            if nxt == 61u8 {
+                st.off = st.off + 1u64
+                st.col = st.col + 1u32
+                TokenKind.GtEq
+            } else {
+                TokenKind.Gt
+            }
+        } else if b == 43u8 {
+            if nxt == 43u8 {
+                st.off = st.off + 1u64
+                st.col = st.col + 1u32
+                TokenKind.PlusPlus
+            } else {
+                TokenKind.Plus
+            }
+        } else if b == 124u8 {
+            if nxt == 62u8 {
+                st.off = st.off + 1u64
+                st.col = st.col + 1u32
+                TokenKind.PipeGt
+            } else if nxt == 124u8 {
+                st.off = st.off + 1u64
+                st.col = st.col + 1u32
+                TokenKind.PipePipe
+            } else {
+                TokenKind.Pipe
+            }
+        } else if b == 38u8 {
+            if nxt == 38u8 {
+                st.off = st.off + 1u64
+                st.col = st.col + 1u32
+                TokenKind.AmpAmp
+            } else {
+                fail SyntaxDiag.new(
+                    SyntaxCode.UnexpectedChar,
+                    "Unexpected `&` (did you mean `&&`?)",
+                    s_line, s_col, s_off, st.off.to_u32(),
+                )
+            }
+        } else {
+            fail SyntaxDiag.new(
+                SyntaxCode.UnexpectedChar,
+                "Unexpected character",
+                s_line, s_col, s_off, st.off.to_u32(),
+            )
+        }
+        tokens.push(Token { kind, start: s_off, end: st.off.to_u32(), line: s_line, col: s_col, end_line: st.line, end_col: st.col, aux: 0u32 })
+    }
+}
