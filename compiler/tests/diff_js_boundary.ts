@@ -1340,6 +1340,19 @@ pub export fn check(p: P) -> Int32 = { p.a }
         assertEq(badRes.ok, false, "NestBox bad deep must fail boundary validation");
       },
     },
+    {
+      id: "nonreg-nestph-roundtrip",
+      run: async (bin) => {
+        const src = `module Boundary.NestPh\nlevel L1\nrealm shared\npub domain Qty = Int in 0..=100\npub type Phantom(a) = | P1 | P2\npub type NestPh(a) = | Done(Phantom(a)) | More(NestPh((a, a)))\npub export fn id(x: NestPh(Qty)) -> NestPh(Qty) = { x }\n`;
+        const built = await buildAndLoad(bin, src, { checkDeterminism: true });
+        const fn = built.mod.id as (x: unknown) => { ok: boolean; value?: unknown; error?: { kind: string } };
+        const okRes = fn({ tag: "More", value: { tag: "Done", value: "P2" } });
+        assertEq(okRes.ok, true, "NestPh ok round-trip must succeed");
+        assertEq(JSON.stringify(okRes.value), JSON.stringify({ tag: "More", value: { tag: "Done", value: "P2" } }), "NestPh wire roundtrip must preserve P2 string");
+        const badRes = fn({ tag: "More", value: { tag: "Done", value: "P99" } });
+        assertEq(badRes.ok, false, "NestPh invalid Phantom variant must fail boundary validation");
+      },
+    },
   ];
 }
 

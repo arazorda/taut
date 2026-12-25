@@ -529,9 +529,14 @@ pub export fn main(n: Int) -> Int
       return { family: "mutual-via-gen-nonreg", modName, src, args: [vInt(n)] };
     }
     case 21: {
-      // Annotated fold accumulators (Opus B3 + Neon R6)
+      // Annotated fold accumulators & wildcard `fn(_, x)` fold (Opus B3 + Neon R6 + Opus R5)
       const n = rng.pick([10, 60]);
-      const src = `${hdr}pub domain Qty = Int in 0..=100\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  let r: (Qty, Int) = Array.fold([1], init: (a, 0), step: fn(acc, x) => (a + a, 1 / (n - n)))\n  r.1\n}\n`;
+      const shape = rng.int(0, 2);
+      const src = shape === 0
+        ? `${hdr}pub domain Qty = Int in 0..=100\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  let r: (Qty, Int) = Array.fold([1], init: (a, 0), step: fn(acc: (Qty, Int), x: Int) => (a + a, 1 / (n - n)))\n  r.1\n}\n`
+        : shape === 1
+          ? `${hdr}pub domain Qty = Int in 0..=100\npub export fn main(n: Int) -> Bool uses {} = {\n  let a = Qty.from_int(n)\n  Array.fold([1], init: a, step: fn(_, x) => a + a) > Qty.max\n}\n`
+          : `${hdr}pub domain Qty = Int in 0..=100\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  let r = Array.fold([1, 2], init: 0, step: fn(acc: Int, x: Int) => acc + x)\n  r\n}\n`;
       return { family: "ann-fold-acc", modName, src, args: [vInt(n)] };
     }
     case 22: {
@@ -541,16 +546,20 @@ pub export fn main(n: Int) -> Int
       return { family: "tail-call-arg-order", modName, src, args: [vInt(n)] };
     }
     default: {
-      // Mixed `D`/`D~` in generics & spreads (Opus B5)
+      // Mixed `D`/`D~` in generics, spreads, `?`, record/struct params, and contract spreads (Opus B5 + R1-R4)
       const n = rng.pick([10, 60]);
-      const shape = rng.int(0, 3);
+      const shape = rng.int(0, 5);
       const src = shape === 0
         ? `${hdr}pub domain Qty = Int in 0..=100\npub struct Bx(a) { v: a }\npub export fn main(n: Int) -> Bool uses {} = {\n  let a = Qty.from_int(n)\n  let b = Bx { v: a }\n  let b2 = Bx { ..b, v: a + a }\n  b2.v > Qty.max\n}\n`
         : shape === 1
-          ? `${hdr}pub domain Qty = Int in 0..=100\nfn pr(x: t, y: t) -> (t, t) = { (x, y) }\npub export fn main(n: Int) -> Bool uses {} = {\n  let a = Qty.from_int(n)\n  pr(x: a, y: a + a).1 > Qty.max\n}\n`
+          ? `${hdr}pub domain Qty = Int in 0..=100\npub struct P2(a) { x: a, y: a }\npub export fn main(n: Int) -> Bool uses {} = {\n  let a = Qty.from_int(n)\n  (P2 { x: a + a, y: a }).x > Qty.max\n}\n`
           : shape === 2
-            ? `${hdr}pub domain Qty = Int in 0..=100\npub export fn main(n: Int) -> Bool uses {} = {\n  let a = Qty.from_int(n)\n  let p = Array.push([a], value: a + a)\n  Array.get(p, 1) > Qty.max\n}\n`
-            : `${hdr}pub domain Qty = Int in 0..=100\npub type Pt(a) = | Pr(a, a)\npub export fn main(n: Int) -> Bool uses {} = {\n  let a = Qty.from_int(n)\n  let p = Pr(a, a + a)\n  match p { Pr(x, y) => y > Qty.max, }\n}\n`;
+            ? `${hdr}pub domain Qty = Int in 0..=100\npub struct Bx(a) { v: a }\nfn pr(x: Bx(t), y: t) -> Int = { 1 }\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  pr(x: Bx { v: a }, y: a + a)\n}\n`
+            : shape === 3
+              ? `${hdr}pub domain Qty = Int in 0..=100\nfn pr(x: { v: t }, y: t) -> Int = { 1 }\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  pr(x: { v: a }, y: a + a)\n}\n`
+              : shape === 4
+                ? `${hdr}pub domain Qty = Int in 0..=100\npub export fn main(n: Int) -> Int\n  requires ({ ..{ q: Qty.from_int(1) }, q: Qty.from_int(2) }).q >= 0\n  uses {} = { n }\n`
+                : `${hdr}pub domain Qty = Int in 0..=100\npub error E = | Bad\nfn chk(n: Int) -> Int fails E = { if n == 99 { fail Bad }\n  n }\npub export fn main(n: Int) -> Bool uses {} = {\n  let a = Qty.from_int(n)\n  let r = { q: a, z: 1 }\n  try { let s = { ..r, q: a + a, z: chk(n: 1)? }\n    s.q > Qty.max } catch { Bad => false, }\n}\n`;
       return { family: "mixed-d-generics-spreads", modName, src, args: [vInt(n)] };
     }
   }

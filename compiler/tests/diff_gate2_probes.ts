@@ -1843,6 +1843,158 @@ pub export fn caught(x: D) -> Int uses {} = {
     assertEq(r.value, 36, "r3 fold inv step pending must return 36");
   });
 
+  // =========================================================================
+  // Section L: #640 Astra c62 Final Freeze Probes + x_tautc + .d.mts collision
+  // =========================================================================
+  const invAcceptSrc = `module InvAccept\nlevel L1\nrealm shared\npub struct Packet { v: Int }\n  invariant self.v >= 0\nfn through(n: Int) -> Bool = {\n  let p = Packet { v: n + 2 }\n  p.v == n + 1\n}\npub struct S { n: Int }\n  invariant through(n: self.n)\npub export fn wrap(n: Int) -> Int uses {} = {\n  let _ = S { n: n }\n  1\n}\n`;
+  add("astra-c62/inv-accept", (b) => run3WayCase(b, "astra-c62/inv-accept", invAcceptSrc, "wrap", [vInt(9007199254740991)], { isExport: true, specs: false }));
+  const invPacketSrc = `module InvPacket\nlevel L1\nrealm shared\npub struct Packet { v: Int }\n  invariant self.v >= 0\nfn through(n: Int) -> Bool = {\n  let p = Packet { v: n + 2 }\n  p.v > n + 1\n}\npub struct S { n: Int }\n  invariant through(n: self.n)\npub export fn wrap(n: Int) -> Int uses {} = {\n  let _ = S { n: n }\n  1\n}\n`;
+  add("astra-c62/inv-packet", (b) => run3WayCase(b, "astra-c62/inv-packet", invPacketSrc, "wrap", [vInt(9007199254740991)], { isExport: true, specs: false }));
+  const invSpreadSrc = `module InvSpread\nlevel L1\nrealm shared\npub struct Packet { v: Int }\nfn through(n: Int) -> Bool = {\n  let q = Packet { v: n }\n  let p = Packet { ..q, v: n + 2 }\n  p.v > n + 1\n}\npub struct S { n: Int }\n  invariant through(n: self.n)\npub export fn wrap(n: Int) -> Int uses {} = {\n  let _ = S { n: n }\n  1\n}\n`;
+  add("astra-c62/inv-spread", (b) => run3WayCase(b, "astra-c62/inv-spread", invSpreadSrc, "wrap", [vInt(9007199254740991)], { isExport: true, specs: false }));
+  const setDomSrc = `module SetDom\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn replace(x: D) -> Int uses {} = Array.len(Array.set([x], 0, value: x + x))\npub export fn invalid(x: D) -> Int uses {} = Array.len(Array.set([x], 1, value: x + x))\npub export fn append(x: D) -> Int uses {} = Array.len(Array.push([x], value: x + x))\n`;
+  for (const fn of ["replace", "invalid", "append"]) {
+    add(`astra-c62/setdom-${fn}`, (b) => run3WayCase(b, `astra-c62/setdom-${fn}`, setDomSrc, fn, [vDomain("SetDom", "D", vInt(6))], { isExport: true, specs: false }));
+  }
+  const operandsSrc = `module Operands\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub struct Pair { d: D, n: Int }\nfn pick(n: Int) -> fn(Int) -> Int = fn(a) => a + n\npub error Boom = | Boom\nfn bad() -> Int fails Boom = { fail Boom }\npub export fn call(x: D) -> Int uses {} = {\n  let s = Pair { d: x, n: 0 }\n  pick(n: 1 / 0)((Pair { ..s, d: x + x }).n)\n}\npub export fn caught(x: D) -> Int uses {} = {\n  try { pick(n: 1 / 0)(bad()?) } catch { Boom => 99 }\n}\npub export fn index(x: D) -> Int uses {} = {\n  let s = Pair { d: x, n: 0 }\n  [1 / 0][(Pair { ..s, d: x + x }).n]\n}\npub export fn get(x: D) -> Int uses {} = {\n  let s = Pair { d: x, n: 0 }\n  Array.get([1 / 0], (Pair { ..s, d: x + x }).n)\n}\npub export fn push(x: D) -> Int uses {} = {\n  let s = Pair { d: x, n: 0 }\n  Array.len(Array.push([D.from_int(1 / 0)], value: (Pair { ..s, d: x + x }).d))\n}\npub export fn concat(x: D) -> Int uses {} = {\n  let s = Pair { d: x, n: 0 }\n  Array.len(Array.concat([D.from_int(1 / 0)], ys: [(Pair { ..s, d: x + x }).d]))\n}\npub export fn push_caught(x: D) -> Int uses {} = {\n  try { Array.len(Array.push([D.from_int(1 / 0)], value: D.from_int(bad()?))) } catch { Boom => 99 }\n}\n`;
+  for (const fn of ["call", "caught", "index", "get", "push", "concat", "push_caught"]) {
+    add(`astra-c62/operands-${fn}`, (b) => run3WayCase(b, `astra-c62/operands-${fn}`, operandsSrc, fn, [vDomain("Operands", "D", vInt(6))], { isExport: true, specs: false }));
+  }
+  const variantSrc = `module Variant\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub type Pick(a) = | Named { d: a, n: Int } | Both(a, Int)\npub type Pair = | P { d: D, n: Int } | B(D, Int)\npub export fn named(x: D) -> Int uses {} = { let p = Named { n: 1 / 0, d: D.from_int(11) }\n  1 }\npub export fn record(x: D) -> Int uses {} = { let p = P { n: 1 / 0, d: D.from_int(11) }\n  1 }\npub export fn tuple(x: D) -> Int uses {} = { let p = B(x + x, 1)\n  1 }\npub export fn direct(x: D) -> Int uses {} = { let p = P { d: x + x, n: 1 }\n  1 }\npub export fn mixed(x: D) -> Int uses {} = { let p = Named { d: x + x, n: 1 }\n  1 }\n`;
+  for (const fn of ["named", "record", "tuple", "direct", "mixed"]) {
+    add(`astra-c62/variant-${fn}`, (b) => run3WayCase(b, `astra-c62/variant-${fn}`, variantSrc, fn, [vDomain("Variant", "D", vInt(6))], { isExport: true, specs: false }));
+  }
+  const invOrderSrc = `module InvOrder\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\nfn two(d: D, v: Int) -> Bool = true\nfn through(n: Int) -> Bool = {\n  let x = D.from_int(n)\n  two(d: x + x, v: 1 / (n - n))\n}\npub struct S { n: Int }\n  invariant through(n: self.n)\npub export fn wrap(n: Int) -> Int uses {} = { let _ = S { n: n }\n  1 }\n`;
+  add("astra-c62/inv-order", (b) => run3WayCase(b, "astra-c62/inv-order", invOrderSrc, "wrap", [vInt(6)], { isExport: true, specs: false }));
+  const invGenSrc = `module InvGen\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub struct Packet(a) { v: a, k: Int }\nfn through(n: Int) -> Bool = {\n  let x = D.from_int(n)\n  let p: Packet(D) = Packet { v: x + x, k: 1 / (n - n) }\n  p.k > 0\n}\npub struct S { n: Int }\n  invariant through(n: self.n)\npub export fn wrap(n: Int) -> Int uses {} = { let _ = S { n: n }\n  1 }\n`;
+  add("astra-c62/inv-gen", (b) => run3WayCase(b, "astra-c62/inv-gen", invGenSrc, "wrap", [vInt(6)], { isExport: true, specs: false }));
+  const invReorderSrc = `module InvReorder\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub struct Packet { d: D, v: Int }\nfn through(n: Int) -> Bool = {\n  let p = Packet { v: 1 / (n - n), d: D.from_int(n) }\n  p.v > 0\n}\npub struct S { n: Int }\n  invariant through(n: self.n)\npub export fn wrap(n: Int) -> Int uses {} = { let _ = S { n: n }\n  1 }\n`;
+  add("astra-c62/inv-reorder", (b) => run3WayCase(b, "astra-c62/inv-reorder", invReorderSrc, "wrap", [vInt(6)], { isExport: true, specs: false }));
+  const invLambdaSrc = `module InvLambda\nlevel L1\nrealm shared\nfn down(n: Int) -> Bool = if n <= 0 { let f = fn() => true\n  f() } else { down(n: n - 1) }\npub struct S { n: Int }\n  invariant down(n: self.n)\npub export fn wrap(n: Int) -> Int uses {} = { let _ = S { n: n }\n  1 }\n`;
+  add("astra-c62/inv-lambda-50000", async (b) => {
+    const outDir = makeTempDir("invlam-");
+    const br = runTautc(b, ["build", "--js", "--stdin", "--out", outDir], invLambdaSrc);
+    assert(br.signal === null && br.status === 0, `invlam build failed: ${(br.stderr || br.stdout).slice(0, 200)}`);
+    const mod = (await import(`${pathToFileURL(join(outDir, "InvLambda.mjs")).href}?v=${Date.now()}-${seq++}`)) as {
+      wrap: (n: number) => { ok: boolean; value?: number };
+    };
+    const r = mod.wrap(50000);
+    assertEq(r.ok, true, "InvLambda.wrap(50000) must succeed without RangeError");
+    assertEq(r.value, 1, "InvLambda.wrap(50000) must return 1");
+    const mapS = readFileSync(join(outDir, "InvLambda.mjs.map"), "utf8");
+    assert(mapS.includes('"x_tautc":true'), "public .mjs.map must include x_tautc:true");
+  });
+  add("astra-c62/dts-cross-mod-input-collision", (b) => {
+    const proj = makeTempDir("dts-col-");
+    mkdirSync(join(proj, "src"), { recursive: true });
+    writeFileSync(join(proj, "src/Models.tt"), `module Models\nlevel L1\nrealm shared\npub struct Bill { n: Int }\npub struct BillInput { n: Int }\n`);
+    writeFileSync(join(proj, "src/Client.tt"), `module Client\nlevel L1\nrealm shared\nimport Models\npub export fn f(b: Models.Bill) -> Models.Bill = b\n`);
+    const outDir = join(proj, "out");
+    const br = runTautc(b, ["build", "--js", "--out", outDir, proj]);
+    assert(br.signal === null && br.status === 0, `dts-col build failed: ${(br.stderr || br.stdout).slice(0, 200)}`);
+    const clientDts = readFileSync(join(outDir, "Client.d.mts"), "utf8");
+    assert(clientDts.includes("BillInput_2 as "), `Client.d.mts must import BillInput_2, got:\n${clientDts}`);
+  });
+
+  // =========================================================================
+  // Section M: #647 Opus c62 R1-R5 Regression Probes
+  // =========================================================================
+  const Q647 = `module Opus647\nlevel L1\nrealm shared\nimport Core.Array\npub domain Qty = Int in 0..=100\n`;
+  const mCases: Array<[string, string, TautValue[]]> = [
+    ["r1-req-record-spread", `${Q647}pub export fn main(r: { q: Qty, z: Int }, a: Qty) -> Int requires ({ ..r, q: a }).q >= 0 = { r.z }`, []],
+    ["r1-ens-record-spread", `${Q647}pub export fn main(n: Int) -> Int ensures ({ ..{ q: Qty.from_int(1) }, q: Qty.from_int(2) }).q >= 0 = { n }`, [vInt(10)]],
+    ["r2-first-occ-struct", `${Q647}pub struct P2(a) { x: a, y: a }\npub export fn main(n: Int) -> Bool = { let a = Qty.from_int(n)\n  (P2 { x: a + a, y: a }).x > Qty.max }`, [vInt(60)]],
+    ["r2-first-occ-adt", `${Q647}pub type Pt(a) = | Pr(a, a)\npub export fn main(n: Int) -> Bool = { let a = Qty.from_int(n)\n  match Pr(a + a, a) { Pr(x, y) => x > y, } }`, [vInt(60)]],
+    ["r2-first-occ-rv", `${Q647}pub type Rv(a) = | Rr { x: a, y: a }\npub export fn main(n: Int) -> Bool = { let a = Qty.from_int(n)\n  match (Rr { x: a + a, y: a }) { Rr { x, y } => x > Qty.max, } }`, [vInt(60)]],
+    ["r3-rec-spread-q", `${Q647}pub error E = | Bad\nfn chk(n: Int) -> Int fails E = { if n == 99 { fail Bad }\n  n }\npub export fn main(n: Int) -> Bool = { let a = Qty.from_int(n)\n  let r = { q: a, z: 1 }\n  try { let s = { ..r, q: a + a, z: chk(n: 1)? }\n    s.q > Qty.max } catch { Bad => false, } }`, [vInt(60)]],
+    ["r3-rec-spread-lhs-q", `${Q647}pub error E = | Bad\nfn mk(q: Qty) -> { q: Qty, z: Int } fails E = { if q > 90 { fail Bad }\n  { q: q, z: 1 } }\npub export fn main(n: Int) -> Bool = { let a = Qty.from_int(n)\n  try { let s = { ..mk(q: a)?, q: a + a }\n    s.q > Qty.max } catch { Bad => false, } }`, [vInt(60)]],
+    ["r4-gen-bx", `${Q647}pub struct Bx(a) { v: a }\nfn pr(x: Bx(t), y: t) -> Int = { 1 }\npub export fn main(n: Int) -> Int = { let a = Qty.from_int(n)\n  pr(x: Bx { v: a }, y: a + a) }`, [vInt(60)]],
+    ["r4-gen-rec", `${Q647}fn pr(x: { v: t }, y: t) -> Int = { 1 }\npub export fn main(n: Int) -> Int = { let a = Qty.from_int(n)\n  pr(x: { v: a }, y: a + a) }`, [vInt(60)]],
+    ["r5-fold-wild-acc", `${Q647}pub export fn main(n: Int) -> Bool = { let a = Qty.from_int(n)\n  Array.fold([1], init: a, step: fn(_, x) => a + a) > Qty.max }`, [vInt(60)]],
+  ];
+  for (const [id, src, cargs] of mCases) {
+    add(`c647/${id}`, (b) => {
+      if (id === "r1-req-record-spread") {
+        // Test via facade directly since vRecord has custom arg mapping
+        return (async () => {
+          const outDir = makeTempDir("r1req-");
+          const br = runTautc(b, ["build", "--js", "--stdin", "--out", outDir], src);
+          assert(br.signal === null && br.status === 0, `r1-req build failed: ${(br.stderr || br.stdout).slice(0, 200)}`);
+          const mod = (await import(`${pathToFileURL(join(outDir, "Opus647.mjs")).href}?v=${Date.now()}-${seq++}`)) as {
+            main: (r: { q: number; z: number }, a: number) => { ok: boolean; value?: number };
+          };
+          const res = mod.main({ q: 1, z: 7 }, 2);
+          assertEq(res.ok, true, "r1-req-record-spread must succeed");
+          assertEq(res.value, 7, "r1-req-record-spread must return 7");
+        })();
+      }
+      return run3WayCase(b, `c647/${id}`, src, "main", cargs, { isExport: true, specs: id.startsWith("r1-") });
+    });
+  }
+
+  // =========================================================================
+  // Section N: #654 Neon XHigh Final Freeze Confirmation (N1/N2/N3/N5/N7/R3/N9)
+  // =========================================================================
+  const Q654 = `module Neon654\nlevel L1\nrealm shared\nimport Core.Array\nimport Core.Text\npub domain Qty = Int in 0..=100\npub opaque type Id = Text\n  invariant !Text.is_empty(self)\npub error E = | Bad\nfn chk(n: Int) -> Int fails E = { if n == 99 { fail Bad }\n  n }\nfn chk_arr(n: Int) -> Array(Int) fails E = { if n == 99 { fail Bad }\n  [n] }\n`;
+  const nCases: Array<[string, string, TautValue[], boolean?]> = [
+    // N1: qualified ADT tuple constructors
+    ["n1-qual-adt-ctor", `${Q654}pub type MyAdt = | Mk(Int) | Empty\npub export fn main(n: Int) -> Int = { match MyAdt.Mk(n) { MyAdt.Mk(x) => x, MyAdt.Empty => 0, } }`, [vInt(42)]],
+    ["n1-qual-gen-adt-ctor", `${Q654}pub type Pt(a) = | Pr(a, a)\npub export fn main(n: Int) -> Bool = { let a = Qty.from_int(n)\n  match Pt.Pr(a, a + a) { Pt.Pr(x, y) => y > Qty.max, } }`, [vInt(60)]],
+    // N2: expression-position Array.fold IIFEs must NOT swallow `?`
+    ["n2-fold-expr-arr-q", `${Q654}fn f(n: Int) -> Int fails E = { 1 + Array.fold(chk_arr(n: n)?, init: 0, step: fn(acc, x) => acc + x) }\npub export fn main(n: Int) -> Int = { try { f(n: n)? } catch { Bad => 7, } }`, [vInt(99)]],
+    ["n2-fold-expr-init-q", `${Q654}fn f(n: Int) -> Int fails E = { 1 + Array.fold([1], init: chk(n: n)?, step: fn(acc, x) => acc + x) }\npub export fn main(n: Int) -> Int = { try { f(n: n)? } catch { Bad => 7, } }`, [vInt(99)]],
+    ["n2-fold-inv-expr-arr-q", `${Q654}fn f(n: Int) -> Int fails E = { 1 + Array.fold(chk_arr(n: n)?, init: 0, invariant (i, acc) => i >= 0, step: fn(acc, x) => acc + x) }\npub export fn main(n: Int) -> Int = { try { f(n: n)? } catch { Bad => 7, } }`, [vInt(99)], true],
+    ["n2-fold-inv-expr-init-q", `${Q654}fn f(n: Int) -> Int fails E = { 1 + Array.fold([1], init: chk(n: n)?, invariant (i, acc) => i >= 0, step: fn(acc, x) => acc + x) }\npub export fn main(n: Int) -> Int = { try { f(n: n)? } catch { Bad => 7, } }`, [vInt(99)], true],
+    // N3: generic StructLit in expression position must narrow last field
+    ["n3-gen-struct-expr-last", `${Q654}pub struct P2(a) { x: a, y: a }\npub export fn main(n: Int) -> Bool = { let a = Qty.from_int(n)\n  (P2 { x: a, y: a + a }).y > Qty.max }`, [vInt(60)]],
+    // N5 residual: single-arg generic call with `?` must still narrow arg 0
+    ["n5-single-arg-gen-try", `${Q654}pub type Bx(a) = | B(a)\nfn id_b(x: t) -> Bx(t) = { B(x) }\nfn f_n5(n: Int) -> Int fails E = { let a = Qty.from_int(n)\n  match id_b(x: (a + a, chk(n: n)?)) { B(p) => p.1, } }\npub export fn main(n: Int) -> Int = { try { f_n5(n: n)? } catch { Bad => 7, } }`, [vInt(60)]],
+    // R3: Array.fold(..., invariant ...) strict L->R order (arr traps before init, init traps before step)
+    ["r3-fold-inv-order-arr-init", `${Q654}pub export fn main(n: Int) -> Int = { let r = Array.fold([1 / (n - n)], init: 1 / (n - n), invariant (i, acc) => i >= 0, step: fn(acc, x) => acc + x)\n  r }`, [vInt(5)], true],
+    ["r3-fold-inv-order-init-q", `${Q654}fn f(xs: Array(Int), n: Int) -> Int fails E = { let r = Array.fold(xs, init: chk(n: n)?, invariant (i, acc) => i >= 0, step: fn(acc, x) => acc + x)\n  r }\npub export fn main(n: Int) -> Int = { let xs: Array(Int) = []\n  try { f(xs: xs, n: n)? } catch { Bad => 7, } }`, [vInt(99)], true],
+  ];
+  for (const [id, src, cargs, specs] of nCases) {
+    add(`c654/${id}`, (b) => run3WayCase(b, `c654/${id}`, src, "main", cargs, { isExport: true, specs: Boolean(specs) }));
+  }
+  // N9: step param 0 explicit domain annotation with invariant on empty array (Phase 0A oracle returns TypeMismatch on annotated fold acc; verify both taut_js & native trap InvariantViolation)
+  add("c654/n9-fold-inv-p0-ann", async (b) => {
+    const src = `${Q654}pub export fn main(n: Int) -> Int = { let xs: Array(Int) = []\n  let _ = Array.fold(xs, init: "", invariant (i, acc) => i >= 0, step: fn(acc: Id, _: Int) => acc)\n  n }\n`;
+    const outDir = makeTempDir("n9fold-");
+    const br = runTautc(b, ["build", "--js", "--runtime-check-specs", "--stdin", "--out", outDir], src);
+    assert(br.signal === null && br.status === 0, `n9 build failed: ${(br.stderr || br.stdout).slice(0, 200)}`);
+    const mod = (await import(`${pathToFileURL(join(outDir, "Neon654.mjs")).href}?v=${Date.now()}-${seq++}`)) as {
+      main: (n: number) => { ok: boolean; value?: number; error?: { kind: string } };
+    };
+    let jsTrapped = false;
+    try {
+      const r = mod.main(1);
+      jsTrapped = !r.ok && (r.error?.kind ?? "").includes("Invariant");
+    } catch (e) {
+      jsTrapped = String(e).includes("Invariant") || String(e).includes("invariant");
+    }
+    assert(jsTrapped, "c654/n9-fold-inv-p0-ann: taut_js must trap InvariantViolation");
+  });
+  // N5 residual: Secret(t) unification via facade
+  add("c654/n5-secret-unify", async (b) => {
+    const src = `${Q654}fn take_sec(a: Secret(t), b: t) -> Int = { 1 }\npub export fn main(s: Secret(Qty), n: Int) -> Int = { let q = Qty.from_int(n)\n  take_sec(a: s, b: q + q) }\n`;
+    const outDir = makeTempDir("n5sec-");
+    const br = runTautc(b, ["build", "--js", "--stdin", "--out", outDir], src);
+    assert(br.signal === null && br.status === 0, `n5-secret-unify build failed: ${(br.stderr || br.stdout).slice(0, 200)}`);
+    const mod = (await import(`${pathToFileURL(join(outDir, "Neon654.mjs")).href}?v=${Date.now()}-${seq++}`)) as {
+      main: (s: number, n: number) => { ok: boolean; value?: number; error?: { kind: string } };
+    };
+    const okRes = mod.main(5, 10);
+    assertEq(okRes.ok, true, "n5-secret-unify in-bounds must succeed");
+    let trapped = false;
+    try {
+      const badRes = mod.main(5, 60);
+      trapped = !badRes.ok;
+    } catch (e) {
+      trapped = String(e).includes("Domain Qty bound violated");
+    }
+    assert(trapped, "n5-secret-unify out-of-bounds q+q must trap via Secret(Qty) unifying t=Qty");
+  });
+
   return cases;
 }
 

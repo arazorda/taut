@@ -175,6 +175,8 @@ interface EvalCase {
   expectTrapKind?: string;
   /** When true, accepts a clean native trap (exit 0 JSON) OR matching ok value (never SIGSEGV). */
   allowCleanStackTrap?: boolean;
+  /** When true, checks exact native `expectStatus`/`expectTrapKind` without running Phase 0A oracle. */
+  nativeOnly?: boolean;
 }
 
 function loadCoreSrc(name: string): string {
@@ -1796,6 +1798,235 @@ pub export fn main(n: Int) -> Bool = {
       expectStatus: "trap",
       expectTrapKind: "DomainBoundViolation",
     },
+
+    // --- 17. Astra c62: Array.set domain coercion before bounds check (SetDom.{replace,invalid}) ---
+    {
+      id: "domain/setdom-replace-trap",
+      group: "domain",
+      src: `module SetDom
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn replace(x: D) -> Int uses {} =
+  Array.len(Array.set([x], 0, value: x + x))
+`,
+      fn: "SetDom.replace",
+      args: [vDomain("SetDom", "D", vInt(6))],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/setdom-invalid-trap-before-oob",
+      group: "domain",
+      src: `module SetDom
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn invalid(x: D) -> Int uses {} =
+  Array.len(Array.set([x], 1, value: x + x))
+`,
+      fn: "SetDom.invalid",
+      args: [vDomain("SetDom", "D", vInt(6))],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+
+    // --- 18. Opus c62: R2 (first-occurrence TVar binding) & R4 (piped/record/map-spread generic narrowing) ---
+    {
+      id: "domain/r2-first-occ-struct-tilde-ok",
+      group: "domain",
+      src: `module OpusR2.St
+level L3
+realm shared
+pub domain Qty = Int in 0..=100
+pub struct P2(a) { x: a, y: a }
+pub export fn main(n: Int) -> Bool = {
+  let a = Qty.from_int(n)
+  (P2 { x: a + a, y: a }).x > Qty.max
+}
+`,
+      fn: "OpusR2.St.main",
+      args: [vInt(60)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/r2-first-occ-adt-tilde-ok",
+      group: "domain",
+      src: `module OpusR2.Adt
+level L3
+realm shared
+pub domain Qty = Int in 0..=100
+pub type Pt(a) = | Pr(a, a)
+pub export fn main(n: Int) -> Bool = {
+  let a = Qty.from_int(n)
+  match Pr(a + a, a) { Pr(x, y) => x > y, }
+}
+`,
+      fn: "OpusR2.Adt.main",
+      args: [vInt(60)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/r2-first-occ-rec-variant-tilde-ok",
+      group: "domain",
+      src: `module OpusR2.Rv
+level L3
+realm shared
+pub domain Qty = Int in 0..=100
+pub type Rv(a) = | Rr { x: a, y: a }
+pub export fn main(n: Int) -> Bool = {
+  let a = Qty.from_int(n)
+  match (Rr { x: a + a, y: a }) { Rr { x, y } => x > Qty.max, }
+}
+`,
+      fn: "OpusR2.Rv.main",
+      args: [vInt(60)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/r4-piped-generic-call-trap",
+      group: "domain",
+      src: `module OpusR4.Pipe
+level L3
+realm shared
+pub domain Qty = Int in 0..=100
+fn pr(x: t, y: t) -> Int = { 1 }
+pub export fn main(n: Int) -> Int = {
+  let a = Qty.from_int(n)
+  a |> pr(y: a + a)
+}
+`,
+      fn: "OpusR4.Pipe.main",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/r4-record-param-generic-call-trap",
+      group: "domain",
+      src: `module OpusR4.Rec
+level L3
+realm shared
+pub domain Qty = Int in 0..=100
+fn pr(x: { v: t }, y: t) -> Int = { 1 }
+pub export fn main(n: Int) -> Int = {
+  let a = Qty.from_int(n)
+  pr(x: { v: a }, y: a + a)
+}
+`,
+      fn: "OpusR4.Rec.main",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/r4-generic-struct-spread-in-map-trap",
+      group: "domain",
+      src: `module OpusR4.MapSpread
+level L3
+realm shared
+import Core.Array
+pub domain Qty = Int in 0..=100
+pub struct Bx(a) { v: a }
+pub export fn main(n: Int) -> Int = {
+  let a = Qty.from_int(n)
+  let b = Bx { v: a }
+  Array.len(Array.map([1], fn(x) => Bx { ..b, v: a + a }))
+}
+`,
+      fn: "OpusR4.MapSpread.main",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/r4-generic-struct-spread-in-lambda-trap",
+      group: "domain",
+      src: `module OpusR4.LamSpread
+level L3
+realm shared
+pub domain Qty = Int in 0..=100
+pub struct Bx(a) { v: a }
+pub export fn main(n: Int) -> Int = {
+  let a = Qty.from_int(n)
+  let b = Bx { v: a }
+  let f = fn(x: Int) => Bx { ..b, v: a + a }
+  let c = f(1)
+  1
+}
+`,
+      fn: "OpusR4.LamSpread.main",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+
+    // --- 19. Neon c62 residuals: N5 (Secret in generic unification) & N9 (fold inside tuple on empty array) ---
+    {
+      id: "domain/neon-n5-secret-generic-unify-trap",
+      group: "domain",
+      src: `module NeonN5.SecretUni
+level L3
+realm shared
+pub domain Qty = Int in 0..=100
+fn take(x: Secret(t), y: t) -> Int = { 1 }
+pub export fn main(n: Int) -> Int = {
+  let a = Qty.from_int(n)
+  let s: Secret(Qty) = Secret.wrap(a)
+  take(x: s, y: a + a)
+}
+`,
+      fn: "NeonN5.SecretUni.main",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+      nativeOnly: true,
+    },
+    {
+      id: "domain/neon-n9-fold-in-tuple-empty-arr-trap",
+      group: "domain",
+      src: `module NeonN9.FoldTupEmpty
+level L3
+realm shared
+import Core.Array
+import Core.Text
+pub opaque type Id = Text
+  invariant !Text.is_empty(self)
+pub export fn main() -> Int = {
+  let xs: Array(Int) = []
+  let p: (Id, Int) = (Array.fold(xs, init: "", step: fn(acc: Id, _: Int) => acc), 1)
+  p.1
+}
+`,
+      fn: "NeonN9.FoldTupEmpty.main",
+      args: [],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/neon-n9-fold-in-unann-tuple-empty-arr-trap",
+      group: "domain",
+      src: `module NeonN9.FoldUnannTupEmpty
+level L3
+realm shared
+import Core.Array
+import Core.Text
+pub opaque type Id = Text
+  invariant !Text.is_empty(self)
+pub export fn main() -> Int = {
+  let xs: Array(Int) = []
+  let x = (Array.fold(xs, init: "", step: fn(acc: Id, _: Int) => acc), 1)
+  x.1
+}
+`,
+      fn: "NeonN9.FoldUnannTupEmpty.main",
+      args: [],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+      nativeOnly: true,
+    },
   ];
 }
 
@@ -1930,7 +2161,7 @@ function main(): void {
     let failures = 0;
     for (const tc of cases) {
       try {
-        if (tc.allowCleanStackTrap) continue;
+        if (tc.allowCleanStackTrap || tc.nativeOnly) continue;
         const o = evalOracle(tc);
         if (tc.expectStatus && o.status !== tc.expectStatus) {
           console.error(`SELF-CHECK FAIL [${tc.id}]: expected ${tc.expectStatus}, oracle got ${JSON.stringify(o)}`);
@@ -1969,6 +2200,22 @@ function main(): void {
       if (r.res.status === "ok" && JSON.stringify(r.res.value) === JSON.stringify({ k: "Int", v: "125250" })) continue;
       console.error(`MISMATCH [${tc.id}]: expected clean StackOverflow/RecursionLimit trap or ok=125250, got ${JSON.stringify(r.res)}`);
       mismatches++;
+      continue;
+    }
+    if (tc.nativeOnly) {
+      const r = evalTautc(binPath, tc);
+      if (!r.ok) {
+        console.error(`RUN FAIL [${tc.id}]: ${r.err}`);
+        mismatches++;
+        continue;
+      }
+      if (tc.expectStatus && r.res.status !== tc.expectStatus) {
+        console.error(`MISMATCH [${tc.id}]: expected status ${tc.expectStatus}, got ${JSON.stringify(r.res)}`);
+        mismatches++;
+      } else if (tc.expectTrapKind && r.res.status === "trap" && r.res.kind !== tc.expectTrapKind) {
+        console.error(`MISMATCH [${tc.id}]: expected trap ${tc.expectTrapKind}, got ${r.res.kind}`);
+        mismatches++;
+      }
       continue;
     }
     const oracle = evalOracle(tc);
