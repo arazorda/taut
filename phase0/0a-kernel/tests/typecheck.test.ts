@@ -3465,4 +3465,183 @@ pub fn ok_simple_err() -> Array(Int) = {
 `),
     );
   });
+
+  test("#164: B2 inner-infer rebind, compound S5 symmetry, unannotated nominal joins, inner/outer sink args, and Array.fold step regions", () => {
+    // Blocker 1: `py(x: None, y: Some(1))` MUST resolve to `Opt(Int)`, NOT leak `Opt(?none)` as `Opt(Text)`!
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub type Opt(a) = | Some(a) | None
+pub fn py(x: Opt(a), y: Opt(a)) -> Opt(a) = { y }
+pub fn bad() -> Opt(Text) = { py(x: None, y: Some(1)) }
+`),
+        ),
+      "TypeMismatch",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub type Res(a, b) = | Good(a) | Bad(b)
+pub fn pick(x: a, y: a) -> a = { y }
+pub fn bad() -> Res(Int, Text) = { pick(x: Good(1), y: Bad(true)) }
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // Blocker 2: Compound S5 symmetry (`snd((a - b, 1), y: (a, 1))` vs reversed)
+    const s5CompA = checkSrc(
+      wrapModule(`
+pub domain Usd = Int in 0..=100
+pub fn snd(_ x: a, y: a) -> a = { y }
+pub fn f(a: Usd, b: Usd) -> (Usd, Int) = { snd((a - b, 1), y: (a, 1)) }
+`),
+    );
+    const s5CompB = checkSrc(
+      wrapModule(`
+pub domain Usd = Int in 0..=100
+pub fn snd(_ x: a, y: a) -> a = { y }
+pub fn f(a: Usd, b: Usd) -> (Usd, Int) = { snd((a, 1), y: (a - b, 1)) }
+`),
+    );
+    expect(s5CompA.narrowings).toHaveLength(1);
+    expect(s5CompB.narrowings).toHaveLength(1);
+
+    // Blocker 3: Unannotated joins preserve `nominalCapturedRegions`
+    const b3JoinCases = [
+      `let k = if false { K(nop) } else { K(fn() => b.push(9)) }\n o.push(k)`,
+      `let k = match true { true => K(nop), false => K(fn() => b.push(9)), }\n o.push(k)`,
+      `let ks = [K(nop), K(fn() => b.push(9))]\n o.push(ks[0])`,
+      `let p = if false { (K(nop), 1) } else { (K(fn() => b.push(9)), 2) }\n o.push(p.0)`,
+      `let opt = if false { Some(K(nop)) } else { Some(K(fn() => b.push(9))) }\n match opt { Some(k) => o.push(k), None => (), }`,
+    ];
+    for (const body of b3JoinCases) {
+      expectTypeError(
+        () =>
+          checkSrc(
+            wrapModule(`
+import Core.Array
+pub type K = | K(fn() -> ())
+pub type Opt(a) = | Some(a) | None
+pub fn nop() -> () = { () }
+pub fn f() -> Array(K) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      ${body}
+    })
+  })
+}
+`),
+          ),
+        "TypeMismatch",
+      );
+    }
+
+    // Blocker 4: Named fn inner/outer-region arg interaction (capturing Fn sink & direct ArrayBuilder sink)
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn feed(x: fn() -> (), u: fn(fn() -> ()) -> ()) -> () = { u(x) }
+pub fn f() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      feed(x: fn() => b.push(9), u: fn(g: fn() -> ()) => o.push(g))
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn push_into(b: ArrayBuilder(fn() -> ()), g: fn() -> ()) -> () = { b.push(g) }
+pub fn f() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      push_into(b: o, g: fn() => b.push(9))
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+    // Blocker 4: First-class fn value version too
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn f() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let feed = fn(x: fn() -> (), u: fn(fn() -> ()) -> ()) => u(x)
+    let _ = Array.build(fn(b) => {
+      feed(fn() => b.push(9), fn(g: fn() -> ()) => o.push(g))
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // Blocker 5: `Array.fold` propagates regions from `step`'s return type (and rejects inner/outer sink mix)
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn nop() -> () = { () }
+pub fn f() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      o.push(Array.fold([1], init: nop, step: fn(acc: fn() -> (), x: Int) => fn() => b.push(9)))
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn f() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      let _ = Array.fold([1], init: fn() => b.push(9), step: fn(acc: fn() -> (), x: Int) => { o.push(acc)\n acc })
+      ()
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // Positive: Blocker 4 perf & no false positives on 22-level shared DAG
+    const dagLets = Array.from({ length: 22 }, (_, i) => `  let x${i + 1} = (x${i}, x${i})`).join("\n");
+    const t0 = performance.now();
+    checkSrc(
+      wrapModule(`
+pub fn snd(_ x: a, y: a) -> a = { y }
+pub fn f(x0: Int) -> Int = {
+${dagLets}
+  let _ = snd(x22, y: x22)
+  0
+}
+`),
+    );
+    expect(performance.now() - t0).toBeLessThan(20);
+  });
 });

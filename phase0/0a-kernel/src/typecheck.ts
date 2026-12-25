@@ -707,8 +707,15 @@ function unifyGeneric(
       return true;
     }
     // B2: Allow structural unification of existing compound bindings (e.g. `Opt(?none_0)` + `Opt(Int)`)
-    // when joining generic arguments across calls like `pair(x: None, y: Some(1))` with `-> Int` return!
-    if (joinDomains && existing.kind === actual.kind && unifyGeneric(existing, actual, subst, seen, true)) {
+    // when joining generic arguments across calls like `pair(x: None, y: Some(1))`, and rebind with the
+    // substituted result so unresolved inner inference vars never leak out!
+    if (
+      joinDomains &&
+      existing.kind === actual.kind &&
+      (containsInferVar(existing) || containsInferVar(actual)) &&
+      unifyGeneric(existing, actual, subst, seen, true)
+    ) {
+      subst.set(pattern.name, joinGenericDomains(substituteTy(existing, subst), actual));
       return true;
     }
     // S5: Check equality ignoring Domain.unnarrowed when joining generic args
@@ -1639,6 +1646,85 @@ export class ModuleTypechecker implements PatternTypeLookup {
 
     mb.set(actual, res);
     return res;
+  }
+
+  private collectSinkRegions(ty: Ty, out: Set<number>, visited = new Set<Ty>()): void {
+    if (visited.has(ty)) return;
+    visited.add(ty);
+    if (isArrayBuilderTy(ty)) {
+      if (this.tyCanCarryRegionPayload(ty.args[0]!, new Set())) this.collectTyRegions(ty, out);
+      return;
+    }
+    switch (ty.kind) {
+      case "Fn":
+        if (ty.params.some((p) => this.tyCanCarryRegionPayload(p, new Set()))) this.collectTyRegions(ty, out);
+        return;
+      case "Array":
+        this.collectSinkRegions(ty.element, out, visited);
+        return;
+      case "Tuple":
+        for (const e of ty.elements) this.collectSinkRegions(e, out, visited);
+        return;
+      case "Record":
+        for (const v of ty.fields.values()) this.collectSinkRegions(v, out, visited);
+        return;
+      case "Struct":
+      case "Adt":
+      case "Opaque":
+      case "Error": {
+        const nom = this.nominalCapturedRegions.get(ty);
+        if (nom !== undefined) {
+          for (const r of nom) out.add(r);
+        }
+        if ("args" in ty) {
+          for (const a of ty.args) this.collectSinkRegions(a, out, visited);
+        }
+        return;
+      }
+      case "Secret":
+        this.collectSinkRegions(ty.inner, out, visited);
+        return;
+      default:
+        return;
+    }
+  }
+
+  private assertNoInnerOuterRegionArgs(argTys: readonly Ty[], span: Span): void {
+    if (argTys.length < 2) return;
+    const perArgSinks: Set<number>[] = [];
+    let hasAnySink = false;
+    for (const ty of argTys) {
+      const sinks = new Set<number>();
+      this.collectSinkRegions(ty, sinks);
+      perArgSinks.push(sinks);
+      if (sinks.size > 0) hasAnySink = true;
+    }
+    if (!hasAnySink) return;
+    const perArgAll = argTys.map((ty) => {
+      const rs = new Set<number>();
+      this.collectTyRegions(ty, rs);
+      return rs;
+    });
+    for (let i = 0; i < argTys.length; i++) {
+      const sinks = perArgSinks[i]!;
+      if (sinks.size === 0) continue;
+      let lo = Infinity;
+      for (const r of sinks) {
+        if (r < lo) lo = r;
+      }
+      for (let j = 0; j < argTys.length; j++) {
+        if (i === j) continue;
+        for (const r of perArgAll[j]!) {
+          if (r > lo) {
+            throw new TautTypeError(
+              "TypeMismatch",
+              "Inner-region value cannot be passed alongside an outer-region sink",
+              span,
+            );
+          }
+        }
+      }
+    }
   }
 
   private assertNoBuilderEscape(_expr: Expr, ty: Ty, _scope: LocalScope, span: Span): void {
@@ -6008,6 +6094,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
       if (r > maxOuterCalleeRegion) maxOuterCalleeRegion = r;
     }
     const callArgRegions = new Set<number>();
+    const callArgTys: Ty[] = [];
     for (let i = 0; i < expr.args.length; i++) {
       const arg = expr.args[i]!;
       if (arg.kind !== "PositionalArg") {
@@ -6020,6 +6107,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
       const pTy = calleeTy.params[i]!;
       const aTy = this.checkExpr(arg.value, scope, pTy);
       this.assertAssignable(arg.value, aTy, pTy, arg.span);
+      callArgTys.push(aTy);
       // B3: Reject passing an inner builder/closure into a closure that captured an outer builder!
       const argR = new Set<number>();
       this.collectTyRegions(aTy, argR);
@@ -6036,6 +6124,7 @@ export class ModuleTypechecker implements PatternTypeLookup {
       }
       for (const r of argR) callArgRegions.add(r);
     }
+    this.assertNoInnerOuterRegionArgs(callArgTys, expr.span);
     this.checkCallEffects(calleeTy.fails, calleeTy.uses, expr.span, propagatedWithQ, awaited);
     this.assertNoRegionEscapeViaFails(calleeTy.fails, callArgRegions, expr.span);
     return callArgRegions.size > 0
@@ -6614,8 +6703,10 @@ export class ModuleTypechecker implements PatternTypeLookup {
     // N1 / B1: ALWAYS verify callback against its final instantiated `Fn` type (obligations deduplicated by expr+role)!
     this.assertAssignable(stepArg.value, stepTy, stepExpected, stepArg.span);
     this.checkCallEffects(stepTy.fails, stepTy.uses, stepArg.span, false, false);
+    this.assertNoInnerOuterRegionArgs([initTy, stepTy], span);
 
-    return accTy;
+    // Blocker 5: Preserve captured regions from BOTH `init` and `step`'s return type on the fold result!
+    return this.mergeRegionsIntoExpected(this.mergeRegionsIntoExpected(accTy, initTy), stepTy.returnType);
   }
 
   private isNumericSummableTy(ty: Ty): boolean {
@@ -6880,6 +6971,12 @@ export class ModuleTypechecker implements PatternTypeLookup {
         }
       }
     }
+    const perArg: Ty[] = pipedFirst !== null ? [pipedFirst.ty] : [];
+    for (const a of args) {
+      const t = a.kind !== "FoldInvariantArg" ? this.exprTypes.get(a.value) : undefined;
+      if (t !== undefined) perArg.push(t);
+    }
+    this.assertNoInnerOuterRegionArgs(perArg, span);
     this.assertNoRegionEscapeViaFails(sig.fails, argRegions, span);
     return argRegions.size > 0 ? this.propagateRegionsIntoTy(rawRet, argRegions) : rawRet;
   }
@@ -7659,7 +7756,11 @@ export class ModuleTypechecker implements PatternTypeLookup {
           span,
         );
       });
-      const res = changed ? { ...a, args } : a;
+      const nom = new Set<number>([
+        ...(this.nominalCapturedRegions.get(a) ?? []),
+        ...(this.nominalCapturedRegions.get(b) ?? []),
+      ]);
+      const res = this.attachNominalRegions(changed ? { ...a, args } : a, nom);
       mb.set(b, res);
       return res;
     }
@@ -7672,6 +7773,17 @@ export class ModuleTypechecker implements PatternTypeLookup {
             for (const r of b.capturedRegions) merged.add(r);
           }
           const res: Ty = { ...a, capturedRegions: merged };
+          mb.set(b, res);
+          return res;
+        }
+      }
+      // Blocker 3: Merge `nominalCapturedRegions` on equal Opaque/Error/Struct/Adt branch types too!
+      if (a.kind === "Struct" || a.kind === "Adt" || a.kind === "Opaque" || a.kind === "Error") {
+        const nomA = this.nominalCapturedRegions.get(a);
+        const nomB = this.nominalCapturedRegions.get(b);
+        if ((nomA?.size ?? 0) > 0 || (nomB?.size ?? 0) > 0) {
+          const merged = new Set<number>([...(nomA ?? []), ...(nomB ?? [])]);
+          const res = this.attachNominalRegions(a, merged);
           mb.set(b, res);
           return res;
         }
