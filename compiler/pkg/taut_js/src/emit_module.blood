@@ -7,7 +7,11 @@ namespace taut_js
 pub struct EmittedJsFile {
     pub module_name: str,
     pub file_name: str,
+    pub dts_file_name: str,
+    pub map_file_name: str,
     pub js: std.bytes.Bytes,
+    pub dts: std.bytes.Bytes,
+    pub source_map: std.bytes.Bytes,
     pub exports: Vec<str>,
     pub hoisted_len_caps: Vec<HoistedLenCap>,
 }
@@ -61,6 +65,10 @@ pub fn dump_js_build_json(res: JsBuildResult, out_dir: view str, runtime_check_s
         push_json_escaped(mut out, f.module_name)
         out.push_str(",\"file\":")
         push_json_escaped(mut out, f.file_name)
+        out.push_str(",\"dts_file\":")
+        push_json_escaped(mut out, f.dts_file_name)
+        out.push_str(",\"map_file\":")
+        push_json_escaped(mut out, f.map_file_name)
         out.push_str(",\"exports\":[")
         let ei: u64 = 0u64
         while ei < f.exports.len() {
@@ -259,11 +267,15 @@ fn emit_module_js(
     mod_idx: u64,
     ast: taut_syntax.Ast,
     runtime_check_specs: bool,
+    source_path: view str,
+    source_content: view str,
 ) -> EmittedJsFile {
     let m: view taut_typecheck.ModuleEnv = env.modules[mod_idx]
     let mname: str = m.name.clone()
     let mprefix: str = mangle_mod_prefix(mname)
     let file_name: str = "${mname}.mjs"
+    let dts_file_name: str = "${mname}.d.ts"
+    let map_file_name: str = "${mname}.mjs.map"
     let exports: Vec<str> = Vec.new()
     let hoisted_all: Vec<HoistedLenCap> = Vec.new()
 
@@ -710,53 +722,59 @@ fn emit_module_js(
                         ctx.indent = 0u32
                         ctx.emit_str("}\n")
 
-                        // Exported / module-level entry with hoisted length caps + optional `--runtime-check-specs` contracts.
-                        if finfo.is_pub || finfo.is_export {
-                            ctx.emit_str("export function ")
+                        // Exported / module-level entry:
+                        // - `pub export fn` -> full hostile-JS dual-entry public facade!
+                        // - `pub fn` / private `fn` -> fast internal Taut-ABI wrapper.
+                        if finfo.is_export {
+                            emit_public_facade(mut ctx, finfo, fd, caps.view_of(), mprefix)
                         } else {
-                            ctx.emit_str("function ")
+                            if finfo.is_pub {
+                                ctx.emit_str("export function ")
+                            } else {
+                                ctx.emit_str("function ")
+                            }
+                            ctx.emit_str(pub_sym)
+                            ctx.emit_str("(")
+                            pi = 0u64
+                            while pi < finfo.param_names.len() {
+                                if pi > 0u64 { ctx.emit_str(", ") }
+                                ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
+                                pi = pi + 1u64
+                            }
+                            ctx.emit_str(") {\n")
+                            ctx.push_scope()
+                            pi = 0u64
+                            while pi < finfo.param_names.len() {
+                                ctx.bind_local(finfo.param_names[pi], mangle_js_ident(finfo.param_names[pi]), finfo.param_types[pi], false)
+                                pi = pi + 1u64
+                            }
+                            ctx.indent = 1u32
+                            emit_hoisted_len_checks(mut ctx, caps.view_of(), finfo.param_names.view_of())
+                            pi = 0u64
+                            while pi < finfo.param_names.len() {
+                                let pmang_chk: str = mangle_js_ident(finfo.param_names[pi])
+                                emit_param_nominal_checks(mut ctx, env, pmang_chk, finfo.param_types[pi], mod_idx.to_u32(), 0u32)
+                                pi = pi + 1u64
+                            }
+                            emit_require_checks(mut ctx, fd, finfo.name)
+                            ctx.emit_indent()
+                            ctx.emit_str("const _res = ")
+                            ctx.emit_str(raw_sym)
+                            ctx.emit_str("(")
+                            pi = 0u64
+                            while pi < finfo.param_names.len() {
+                                if pi > 0u64 { ctx.emit_str(", ") }
+                                ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
+                                pi = pi + 1u64
+                            }
+                            ctx.emit_str(");\n")
+                            emit_ensure_checks(mut ctx, fd, finfo.name, "_res")
+                            ctx.emit_indent()
+                            ctx.emit_str("return _res;\n")
+                            ctx.pop_scope()
+                            ctx.indent = 0u32
+                            ctx.emit_str("}\n\n")
                         }
-                        ctx.emit_str(pub_sym)
-                        ctx.emit_str("(")
-                        pi = 0u64
-                        while pi < finfo.param_names.len() {
-                            if pi > 0u64 { ctx.emit_str(", ") }
-                            ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
-                            pi = pi + 1u64
-                        }
-                        ctx.emit_str(") {\n")
-                        ctx.push_scope()
-                        pi = 0u64
-                        while pi < finfo.param_names.len() {
-                            ctx.bind_local(finfo.param_names[pi], mangle_js_ident(finfo.param_names[pi]), finfo.param_types[pi], false)
-                            pi = pi + 1u64
-                        }
-                        ctx.indent = 1u32
-                        emit_hoisted_len_checks(mut ctx, caps.view_of(), finfo.param_names.view_of())
-                        pi = 0u64
-                        while pi < finfo.param_names.len() {
-                            let pmang_chk: str = mangle_js_ident(finfo.param_names[pi])
-                            emit_param_nominal_checks(mut ctx, env, pmang_chk, finfo.param_types[pi], mod_idx.to_u32(), 0u32)
-                            pi = pi + 1u64
-                        }
-                        emit_require_checks(mut ctx, fd, finfo.name)
-                        ctx.emit_indent()
-                        ctx.emit_str("const _res = ")
-                        ctx.emit_str(raw_sym)
-                        ctx.emit_str("(")
-                        pi = 0u64
-                        while pi < finfo.param_names.len() {
-                            if pi > 0u64 { ctx.emit_str(", ") }
-                            ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
-                            pi = pi + 1u64
-                        }
-                        ctx.emit_str(");\n")
-                        emit_ensure_checks(mut ctx, fd, finfo.name, "_res")
-                        ctx.emit_indent()
-                        ctx.emit_str("return _res;\n")
-                        ctx.pop_scope()
-                        ctx.indent = 0u32
-                        ctx.emit_str("}\n\n")
                         if finfo.is_pub || finfo.is_export {
                             exports.push(pub_sym)
                         }
@@ -797,12 +815,21 @@ fn emit_module_js(
         li = li + 1u64
     }
 
+    ctx.emit_str("\n//# sourceMappingURL=")
+    ctx.emit_str(map_file_name)
+    ctx.emit_str("\n")
     let out_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ctx.out.len())
     out_bytes.push_bytes(ctx.out.view_of())
+    let dts_bytes: std.bytes.Bytes = emit_module_dts(env, mod_idx, ast)
+    let map_bytes: std.bytes.Bytes = emit_module_sourcemap(mname, file_name, source_path, source_content, out_bytes.view_of())
     EmittedJsFile {
         module_name: mname,
         file_name,
+        dts_file_name,
+        map_file_name,
         js: out_bytes,
+        dts: dts_bytes,
+        source_map: map_bytes,
         exports,
         hoisted_len_caps: hoisted_all,
     }
@@ -816,10 +843,12 @@ pub fn build_js_files(
     // 1. Copy inputs so we can run full typecheck + keep parsed ASTs without re-parsing.
     let paths_tc: Vec<str> = Vec.with_capacity(rel_paths.len())
     let srcs_tc: Vec<str> = Vec.with_capacity(contents.len())
+    let src_by_path: std.Map<str, str> = std.Map.new()
     let i: u64 = 0u64
     while i < rel_paths.len() {
         paths_tc.push(rel_paths[i].clone())
         srcs_tc.push(contents[i].clone())
+        src_by_path.insert(rel_paths[i].clone(), contents[i].clone())
         i = i + 1u64
     }
     let tc_res: taut_typecheck.TypecheckResult = taut_typecheck.check_files(paths_tc, srcs_tc)
@@ -846,7 +875,11 @@ pub fn build_js_files(
             Option.Some(v) => v.to_owned(),
             Option.None => 0u64,
         }
-        let f: EmittedJsFile = emit_module_js(env, mi, parsed_asts[ast_idx], runtime_check_specs)
+        let src_txt: view str = match src_by_path.get_view(mpath.to_owned()) {
+            Option.Some(sv) => sv,
+            Option.None => "",
+        }
+        let f: EmittedJsFile = emit_module_js(env, mi, parsed_asts[ast_idx], runtime_check_specs, mpath, src_txt)
         files.push(f)
         mi = mi + 1u64
     }

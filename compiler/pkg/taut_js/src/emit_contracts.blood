@@ -343,6 +343,170 @@ pub fn emit_domain_check_fn(
     ctx.emit_str("}\n\n")
 }
 
+fn try_domain_abs_bound_i53(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> Option<i64> {
+    if ty.raw == taut_typecheck.NO_TYPE { return Option.None }
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Domain { def, .. } => {
+            match env.domain_by_def.get_view(def.raw) {
+                Option.Some(di_v) => {
+                    let d: view taut_typecheck.DomainInfo = env.domains[di_v.to_owned().to_u64()]
+                    if d.has_scale || (d.base_str != "Int" && d.base_str != "Int32") {
+                        return Option.None
+                    }
+                    let lo: i64 = try { taut_base.BigInt.to_i64_checked(d.min_big)? } catch { std.Overflow => return Option.None }
+                    let hi: i64 = try { taut_base.BigInt.to_i64_checked(d.max_big)? } catch { std.Overflow => return Option.None }
+                    if lo < -100000000000000i64 || lo > 100000000000000i64 || hi < -100000000000000i64 || hi > 100000000000000i64 {
+                        return Option.None
+                    }
+                    let alo: i64 = if lo < 0i64 { 0i64 - lo } else { lo }
+                    let ahi: i64 = if hi < 0i64 { 0i64 - hi } else { hi }
+                    Option.Some(if alo > ahi { alo } else { ahi })
+                },
+                Option.None => Option.None,
+            }
+        },
+        taut_typecheck.TypeKind.Int32 => Option.Some(2147483648i64),
+        _ => Option.None,
+    }
+}
+
+fn try_emit_fast_i53_operand(
+    mut ctx: JsEmitCtx,
+    st_info: view taut_typecheck.StructInfo,
+    expr_id: u32,
+    mut out_buf: std.bytes.Bytes,
+) -> Option<i64> {
+    match ctx.ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.Paren { inner } => try_emit_fast_i53_operand(mut ctx, st_info, inner, mut out_buf),
+        taut_syntax.ExprKind.Field { target, field } => {
+            let fnm: view str = ctx.ast.idents[field.to_u64()].name
+            let tnm_opt: Option<str> = match ctx.ast.exprs[target.to_u64()].kind {
+                taut_syntax.ExprKind.Var { name: tnm_id } => Option.Some(ctx.ast.idents[tnm_id.to_u64()].name.clone()),
+                taut_syntax.ExprKind.PathExpr { path } => Option.Some(taut_syntax.Ast.path_str(ctx.ast, path)),
+                _ => Option.None,
+            }
+            match tnm_opt {
+                Option.Some(tnm) => {
+                    if tnm == "self" {
+                        let fi: u64 = 0u64
+                        while fi < st_info.field_names.len() {
+                            if st_info.field_names[fi] == fnm {
+                                match try_domain_abs_bound_i53(ctx.type_env, st_info.field_types[fi]) {
+                                    Option.Some(b) => {
+                                        out_buf.push_str("self.")
+                                        out_buf.push_str(mangle_js_field(fnm))
+                                        return Option.Some(b)
+                                    },
+                                    Option.None => return Option.None,
+                                }
+                            }
+                            fi = fi + 1u64
+                        }
+                        return Option.None
+                    }
+                    // `Domain.max` / `Domain.min` / `Domain.zero`
+                    if fnm == "max" || fnm == "min" || fnm == "zero" {
+                        let di: u64 = 0u64
+                        while di < ctx.type_env.domains.len() {
+                            let d: view taut_typecheck.DomainInfo = ctx.type_env.domains[di]
+                            if d.mod_idx == ctx.mod_idx && d.name == tnm {
+                                if d.has_scale || (d.base_str != "Int" && d.base_str != "Int32") {
+                                    return Option.None
+                                }
+                                if fnm == "zero" {
+                                    out_buf.push_str("0")
+                                    return Option.Some(0i64)
+                                }
+                                let is_max: bool = fnm == "max"
+                                let val_i64: i64 = if is_max {
+                                    try { taut_base.BigInt.to_i64_checked(d.max_big)? } catch { std.Overflow => return Option.None }
+                                } else {
+                                    try { taut_base.BigInt.to_i64_checked(d.min_big)? } catch { std.Overflow => return Option.None }
+                                }
+                                if val_i64 < -100000000000000i64 || val_i64 > 100000000000000i64 {
+                                    return Option.None
+                                }
+                                let abs_val: i64 = if val_i64 < 0i64 { 0i64 - val_i64 } else { val_i64 }
+                                let val_str: view str = if is_max { d.max_str } else { d.min_str }
+                                out_buf.push_str(val_str)
+                                return Option.Some(abs_val)
+                            }
+                            di = di + 1u64
+                        }
+                    }
+                    Option.None
+                },
+                Option.None => Option.None,
+            }
+        },
+        taut_syntax.ExprKind.Binary { op, left, right } => {
+            if op == taut_syntax.BinOp.Add || op == taut_syntax.BinOp.Sub {
+                let lb: std.bytes.Bytes = std.bytes.Bytes.new()
+                let rb: std.bytes.Bytes = std.bytes.Bytes.new()
+                let b1: i64 = try_emit_fast_i53_operand(mut ctx, st_info, left, mut lb) ?? return Option.None
+                let b2: i64 = try_emit_fast_i53_operand(mut ctx, st_info, right, mut rb) ?? return Option.None
+                if b1 + b2 <= 4500000000000000i64 { // safely below 2^53 - 1
+                    out_buf.push_byte(40u8)
+                    out_buf.push_bytes(lb.view_of())
+                    out_buf.push_str(if op == taut_syntax.BinOp.Add { " + " } else { " - " })
+                    out_buf.push_bytes(rb.view_of())
+                    out_buf.push_byte(41u8)
+                    return Option.Some(b1 + b2)
+                }
+            }
+            Option.None
+        },
+        taut_syntax.ExprKind.IntLit { raw } => {
+            let clean: str = clean_int_digits(raw)
+            let bi: taut_base.BigInt = try { taut_base.BigInt.from_str(clean)? } catch { std.Malformed { .. } => return Option.None }
+            let v: i64 = try { taut_base.BigInt.to_i64_checked(bi)? } catch { std.Overflow => return Option.None }
+            if v < -100000000000000i64 || v > 100000000000000i64 {
+                return Option.None
+            }
+            let av: i64 = if v < 0i64 { 0i64 - v } else { v }
+            out_buf.push_str(clean)
+            Option.Some(av)
+        },
+        _ => Option.None,
+    }
+}
+
+fn try_emit_fast_i53_struct_inv(
+    mut ctx: JsEmitCtx,
+    st_info: view taut_typecheck.StructInfo,
+    inv_id: u32,
+) -> Option<std.bytes.Bytes> {
+    match ctx.ast.exprs[inv_id.to_u64()].kind {
+        taut_syntax.ExprKind.Binary { op, left, right } => {
+            let op_js: view str = if op == taut_syntax.BinOp.LtEq {
+                " <= "
+            } else if op == taut_syntax.BinOp.Lt {
+                " < "
+            } else if op == taut_syntax.BinOp.GtEq {
+                " >= "
+            } else if op == taut_syntax.BinOp.Gt {
+                " > "
+            } else if op == taut_syntax.BinOp.Eq {
+                " === "
+            } else if op == taut_syntax.BinOp.Neq {
+                " !== "
+            } else {
+                return Option.None
+            }
+            let lb: std.bytes.Bytes = std.bytes.Bytes.new()
+            let rb: std.bytes.Bytes = std.bytes.Bytes.new()
+            let _b1: i64 = try_emit_fast_i53_operand(mut ctx, st_info, left, mut lb) ?? return Option.None
+            let _b2: i64 = try_emit_fast_i53_operand(mut ctx, st_info, right, mut rb) ?? return Option.None
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_bytes(lb.view_of())
+            out.push_str(op_js)
+            out.push_bytes(rb.view_of())
+            Option.Some(out)
+        },
+        _ => Option.None,
+    }
+}
+
 pub fn emit_struct_check_fn(
     mut ctx: JsEmitCtx,
     st_info: view taut_typecheck.StructInfo,
@@ -366,7 +530,14 @@ pub fn emit_struct_check_fn(
         let inv_id: u32 = ctx.ast.id_pool[(st_decl.invariants.start + ii).to_u64()]
         ctx.emit_indent()
         ctx.emit_str("if (!(")
-        emit_expr_js(mut ctx, inv_id)
+        match try_emit_fast_i53_struct_inv(mut ctx, st_info, inv_id) {
+            Option.Some(fast_js) => {
+                ctx.out.push_bytes(fast_js.view_of())
+            },
+            Option.None => {
+                emit_expr_js(mut ctx, inv_id)
+            },
+        }
         ctx.emit_str(")) _trapInvariant(\"Struct invariant violated: ")
         ctx.emit_str(st_info.name)
         ctx.emit_str("\");\n")

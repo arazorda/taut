@@ -1,0 +1,600 @@
+namespace taut_js
+
+// Commit 53: Strict TypeScript `.d.ts` declaration generator (`0` `any`).
+// Features:
+// - Branded decimal wire string types (`string & { readonly __tautDec53: N }`).
+// - Empty records emit `{ readonly [x: string]: never }` (never `{}`).
+// - Collision-free `<Name>Input` allocation (M8).
+// - Escaped parameter names and quoted reserved/`_`-prefixed exports.
+// - Exact `Outcome<T, E>` discriminated union (`{ readonly ok: true; readonly value: T } | ...`).
+
+fn dts_is_reserved(name: view str) -> bool {
+    is_js_reserved(name) || match name {
+        "any" => true,
+        "as" => true,
+        "asserts" => true,
+        "bigint" => true,
+        "boolean" => true,
+        "declare" => true,
+        "get" => true,
+        "infer" => true,
+        "is" => true,
+        "keyof" => true,
+        "module" => true,
+        "namespace" => true,
+        "never" => true,
+        "number" => true,
+        "object" => true,
+        "override" => true,
+        "readonly" => true,
+        "require" => true,
+        "satisfies" => true,
+        "set" => true,
+        "string" => true,
+        "symbol" => true,
+        "type" => true,
+        "unique" => true,
+        "unknown" => true,
+        "using" => true,
+        _ => false,
+    }
+}
+
+fn dts_param_ident(name: view str, idx: u64) -> str {
+    if name == "_" || name.is_empty() {
+        return "_p${idx}"
+    }
+    if dts_is_reserved(name) {
+        return "${name}_"
+    }
+    if !is_simple_js_prop(name) {
+        return "_p${idx}"
+    }
+    name.to_owned()
+}
+
+fn dts_prop_key(name: view str) -> str {
+    if is_simple_js_prop(name) && name != "__proto__" && name != "constructor" {
+        name.to_owned()
+    } else {
+        let b = std.bytes.Bytes.new()
+        let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+        std.json.push_str_with(mut b, name, opts)
+        try { std.bytes.Bytes.into_str(move b)? } catch { _ => "\"\"" }
+    }
+}
+
+fn alloc_dts_name(mut used: std.Set<str>, base: view str) -> str {
+    if !used.contains(base) {
+        used.insert(base.to_owned())
+        return base.to_owned()
+    }
+    let i: u32 = 2u32
+    while i < 10000u32 {
+        let cand = "${base}_${i}"
+        if !used.contains(cand) {
+            used.insert(cand.clone())
+            return cand
+        }
+        i = i + 1u32
+    }
+    "${base}_99999"
+}
+
+fn format_dts_ty(
+    env: taut_typecheck.TypeEnv,
+    ty: taut_typecheck.TypeId,
+    is_input: bool,
+    out_names: std.Map<u32, str>,
+    in_names: std.Map<u32, str>,
+    depth: u32,
+) -> str {
+    if depth > 24u32 || ty.raw == taut_typecheck.NO_TYPE {
+        return "unknown"
+    }
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Int => "number",
+        taut_typecheck.TypeKind.Int32 => "number",
+        taut_typecheck.TypeKind.WrapInt32 => "number",
+        taut_typecheck.TypeKind.Float64 => "number",
+        taut_typecheck.TypeKind.FiniteFloat => "number",
+        taut_typecheck.TypeKind.BigInt => {
+            if is_input { "(bigint | string)" } else { "bigint" }
+        }
+        taut_typecheck.TypeKind.Bool => "boolean",
+        taut_typecheck.TypeKind.Text => "string",
+        taut_typecheck.TypeKind.StaticText => "string",
+        taut_typecheck.TypeKind.Unit => "undefined",
+        taut_typecheck.TypeKind.Never => "never",
+        taut_typecheck.TypeKind.RoundingMode => "(\"HalfEven\" | \"Floor\" | \"Ceil\" | \"Trunc\")",
+        taut_typecheck.TypeKind.Decimal53 { scale } => {
+            if is_input { "string" } else { "string & { readonly __tautDec53: ${scale} }" }
+        }
+        taut_typecheck.TypeKind.DecimalBig { scale } => {
+            if is_input { "string" } else { "string & { readonly __tautDecBig: ${scale} }" }
+        }
+        taut_typecheck.TypeKind.Secret { inner } => {
+            if is_input {
+                format_dts_ty(env, inner, true, out_names, in_names, depth + 1u32)
+            } else {
+                "\"[REDACTED]\""
+            }
+        }
+        taut_typecheck.TypeKind.Array { elem } => {
+            let et = format_dts_ty(env, elem, is_input, out_names, in_names, depth + 1u32)
+            "readonly (${et})[]"
+        }
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            if elems.len == 0u32 {
+                return "readonly []"
+            }
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_str("readonly [")
+            let i: u32 = 0u32
+            while i < elems.len {
+                if i > 0u32 { out.push_str(", ") }
+                out.push_str(format_dts_ty(env, env.pool.id_at(elems, i), is_input, out_names, in_names, depth + 1u32))
+                i = i + 1u32
+            }
+            out.push_byte(93u8)
+            try { std.bytes.Bytes.into_str(move out)? } catch { _ => "readonly []" }
+        }
+        taut_typecheck.TypeKind.Record { fields } => {
+            if fields.len == 0u32 {
+                return "{ readonly [x: string]: never }"
+            }
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_str("{ ")
+            let i: u32 = 0u32
+            while i < fields.len {
+                if i > 0u32 { out.push_str("; ") }
+                let f = env.pool.field_at(fields, i)
+                let fnm = env.interner.resolve(f.name)
+                let ft = format_dts_ty(env, f.ty, is_input, out_names, in_names, depth + 1u32)
+                out.push_str("readonly ${dts_prop_key(fnm)}: ${ft}")
+                i = i + 1u32
+            }
+            out.push_str(" }")
+            try { std.bytes.Bytes.into_str(move out)? } catch { _ => "{ readonly [x: string]: never }" }
+        }
+        taut_typecheck.TypeKind.Domain { def } => {
+            if is_input {
+                match in_names.get_view(def.raw) {
+                    .Some(nm) => nm.to_owned(),
+                    .None => match env.domain_by_def.get_view(def.raw) {
+                        .Some(di) => format_dts_ty(env, env.domains[di.to_owned().to_u64()].base_ty, true, out_names, in_names, depth + 1u32),
+                        .None => "unknown",
+                    },
+                }
+            } else {
+                match out_names.get_view(def.raw) {
+                    .Some(nm) => nm.to_owned(),
+                    .None => match env.domain_by_def.get_view(def.raw) {
+                        .Some(di) => format_dts_ty(env, env.domains[di.to_owned().to_u64()].base_ty, false, out_names, in_names, depth + 1u32),
+                        .None => "unknown",
+                    },
+                }
+            }
+        }
+        taut_typecheck.TypeKind.Opaque { def, .. } => {
+            let map_ref = if is_input { in_names } else { out_names }
+            match map_ref.get_view(def.raw) {
+                .Some(nm) => nm.to_owned(),
+                .None => match env.opaque_by_def.get_view(def.raw) {
+                    .Some(oi) => {
+                        let op = env.opaques[oi.to_owned().to_u64()]
+                        if op.is_foreign || op.base_ty.raw == taut_typecheck.NO_TYPE {
+                            "unknown"
+                        } else {
+                            format_dts_ty(env, op.base_ty, is_input, out_names, in_names, depth + 1u32)
+                        }
+                    }
+                    .None => "unknown",
+                },
+            }
+        }
+        taut_typecheck.TypeKind.Struct { def, .. } => {
+            let map_ref = if is_input { in_names } else { out_names }
+            match map_ref.get_view(def.raw) {
+                .Some(nm) => nm.to_owned(),
+                .None => "unknown",
+            }
+        }
+        taut_typecheck.TypeKind.Adt { def, .. } => {
+            let map_ref = if is_input { in_names } else { out_names }
+            match map_ref.get_view(def.raw) {
+                .Some(nm) => nm.to_owned(),
+                .None => "unknown",
+            }
+        }
+        taut_typecheck.TypeKind.Error { def } => {
+            match out_names.get_view(def.raw) {
+                .Some(nm) => nm.to_owned(),
+                .None => "BoundaryError",
+            }
+        }
+        taut_typecheck.TypeKind.ErrorSet { errs } => {
+            if errs.len == 0u32 {
+                return "BoundaryError"
+            }
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            let i: u32 = 0u32
+            while i < errs.len {
+                if i > 0u32 { out.push_str(" | ") }
+                out.push_str(format_dts_ty(env, env.pool.id_at(errs, i), false, out_names, in_names, depth + 1u32))
+                i = i + 1u32
+            }
+            try { std.bytes.Bytes.into_str(move out)? } catch { _ => "BoundaryError" }
+        }
+        taut_typecheck.TypeKind.Fn { params, ret, .. } => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_byte(40u8)
+            let i: u32 = 0u32
+            while i < params.len {
+                if i > 0u32 { out.push_str(", ") }
+                let pt = format_dts_ty(env, env.pool.id_at(params, i), !is_input, out_names, in_names, depth + 1u32)
+                out.push_str("_p${i}: ${pt}")
+                i = i + 1u32
+            }
+            out.push_str(") => ")
+            out.push_str(format_dts_ty(env, ret, is_input, out_names, in_names, depth + 1u32))
+            try { std.bytes.Bytes.into_str(move out)? } catch { _ => "() => unknown" }
+        }
+        _ => "unknown",
+    }
+}
+
+/// Generates a strict `.d.ts` declaration file for module `mod_idx` (zero `any`!).
+pub fn emit_module_dts(
+    env: taut_typecheck.TypeEnv,
+    mod_idx: u64,
+    ast: taut_syntax.Ast,
+) -> std.bytes.Bytes {
+    let _ = ast
+    let m: view taut_typecheck.ModuleEnv = env.modules[mod_idx]
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("// Generated by tautc (taut_js) — module ${m.name}\n\n")
+    out.push_str(r#"export type BoundaryErrorKind =
+  | "Taut.Boundary.TypeMismatch"
+  | "Taut.Boundary.MissingField"
+  | "Taut.Boundary.InvalidNumber"
+  | "Taut.Boundary.InvalidDecimal"
+  | "Taut.Boundary.InvalidUtf16"
+  | "Taut.Boundary.RangeError"
+  | "Taut.Boundary.SparseArray"
+  | "Taut.Boundary.PrototypePollution"
+  | "Taut.Boundary.DepthLimitExceeded"
+  | "Taut.Boundary.NodeLimitExceeded"
+  | "Taut.Boundary.ByteLimitExceeded"
+  | "Taut.Boundary.ArrayLimitExceeded"
+  | "Taut.Boundary.StringLimitExceeded"
+  | "Taut.Boundary.InvariantViolation"
+  | "Taut.Boundary.PreconditionViolation";
+
+export interface BoundaryError {
+  readonly kind: BoundaryErrorKind;
+  readonly message: string;
+  readonly details: {
+    readonly path: string;
+    readonly expected?: string;
+    readonly redacted?: boolean;
+  };
+  readonly suggestions?: readonly string[];
+}
+
+export type Outcome<T, E> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly error: E };
+
+"#)
+
+    let used: std.Set<str> = std.Set.new()
+    used.insert("BoundaryErrorKind")
+    used.insert("BoundaryError")
+    used.insert("Outcome")
+    let out_names: std.Map<u32, str> = std.Map.new()
+    let in_names: std.Map<u32, str> = std.Map.new()
+
+    // Pass 1: Reserve all output names first (M8 collision avoidance).
+    let di: u64 = 0u64
+    while di < m.domain_ids.len() {
+        let d = env.domains[m.domain_ids[di].to_u64()]
+        let nm = alloc_dts_name(mut used, d.name)
+        out_names.insert(d.def.raw, nm)
+        di = di + 1u64
+    }
+    let oi: u64 = 0u64
+    while oi < m.opaque_ids.len() {
+        let op = env.opaques[m.opaque_ids[oi].to_u64()]
+        let nm = alloc_dts_name(mut used, op.name)
+        out_names.insert(op.def.raw, nm)
+        oi = oi + 1u64
+    }
+    let si: u64 = 0u64
+    while si < m.struct_ids.len() {
+        let s = env.structs[m.struct_ids[si].to_u64()]
+        let nm = alloc_dts_name(mut used, s.name)
+        out_names.insert(s.def.raw, nm)
+        si = si + 1u64
+    }
+    let ai: u64 = 0u64
+    while ai < m.adt_ids.len() {
+        let a = env.adts[m.adt_ids[ai].to_u64()]
+        let nm = alloc_dts_name(mut used, a.name)
+        out_names.insert(a.def.raw, nm)
+        ai = ai + 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < m.error_ids.len() {
+        let e = env.errors[m.error_ids[ei].to_u64()]
+        let nm = alloc_dts_name(mut used, e.name)
+        out_names.insert(e.def.raw, nm)
+        ei = ei + 1u64
+    }
+
+    // Pass 2: Allocate `<Name>Input` names cleanly without colliding with Pass 1.
+    di = 0u64
+    while di < m.domain_ids.len() {
+        let d = env.domains[m.domain_ids[di].to_u64()]
+        let nm = alloc_dts_name(mut used, "${d.name}Input")
+        in_names.insert(d.def.raw, nm)
+        di = di + 1u64
+    }
+    oi = 0u64
+    while oi < m.opaque_ids.len() {
+        let op = env.opaques[m.opaque_ids[oi].to_u64()]
+        let nm = alloc_dts_name(mut used, "${op.name}Input")
+        in_names.insert(op.def.raw, nm)
+        oi = oi + 1u64
+    }
+    si = 0u64
+    while si < m.struct_ids.len() {
+        let s = env.structs[m.struct_ids[si].to_u64()]
+        let nm = alloc_dts_name(mut used, "${s.name}Input")
+        in_names.insert(s.def.raw, nm)
+        si = si + 1u64
+    }
+    ai = 0u64
+    while ai < m.adt_ids.len() {
+        let a = env.adts[m.adt_ids[ai].to_u64()]
+        let nm = alloc_dts_name(mut used, "${a.name}Input")
+        in_names.insert(a.def.raw, nm)
+        ai = ai + 1u64
+    }
+
+    // Emit Domain declarations (nominal brand on output; accepts brand or raw on input!).
+    di = 0u64
+    while di < m.domain_ids.len() {
+        let d = env.domains[m.domain_ids[di].to_u64()]
+        let onm = out_names.get_view(d.def.raw) ?? continue
+        let inm = in_names.get_view(d.def.raw) ?? continue
+        let bt_raw = format_dts_ty(env, d.base_ty, true, out_names, in_names, 0u32)
+        let brand = "${m.name}.${d.name}"
+        let kw = if d.is_pub { "export type " } else { "type " }
+        let base_p = if bt_raw.contains(" | ") { "(${bt_raw})" } else { bt_raw.clone() }
+        out.push_str("${kw}${onm} = ${base_p} & { readonly __taut_brand: \"${brand}\" };\n")
+        out.push_str("${kw}${inm} = ${onm} | ${bt_raw};\n")
+        di = di + 1u64
+    }
+    if m.domain_ids.len() > 0u64 { out.push_byte(10u8) }
+
+    // Emit Opaque declarations (nominal brand on output; accepts brand or raw on input!).
+    oi = 0u64
+    while oi < m.opaque_ids.len() {
+        let op = env.opaques[m.opaque_ids[oi].to_u64()]
+        let onm = out_names.get_view(op.def.raw) ?? continue
+        let inm = in_names.get_view(op.def.raw) ?? continue
+        let bt_raw = if op.is_foreign || op.base_ty.raw == taut_typecheck.NO_TYPE {
+            "unknown"
+        } else {
+            format_dts_ty(env, op.base_ty, true, out_names, in_names, 0u32)
+        }
+        let brand = "${m.name}.${op.name}"
+        let kw = if op.is_pub { "export type " } else { "type " }
+        let base_p = if bt_raw.contains(" | ") { "(${bt_raw})" } else { bt_raw.clone() }
+        out.push_str("${kw}${onm} = ${base_p} & { readonly __taut_brand: \"${brand}\" };\n")
+        out.push_str("${kw}${inm} = ${onm} | ${bt_raw};\n")
+        oi = oi + 1u64
+    }
+    if m.opaque_ids.len() > 0u64 { out.push_byte(10u8) }
+
+    // Emit Struct declarations.
+    si = 0u64
+    while si < m.struct_ids.len() {
+        let s = env.structs[m.struct_ids[si].to_u64()]
+        let onm = out_names.get_view(s.def.raw) ?? continue
+        let inm = in_names.get_view(s.def.raw) ?? continue
+        let kw = if s.is_pub { "export interface " } else { "interface " }
+        if s.field_names.len() == 0u64 {
+            let tkw = if s.is_pub { "export type " } else { "type " }
+            out.push_str("${tkw}${onm} = { readonly [x: string]: never };\n")
+            out.push_str("${tkw}${inm} = { readonly [x: string]: never };\n\n")
+        } else {
+            out.push_str("${kw}${onm} {\n")
+            let fi: u64 = 0u64
+            while fi < s.field_names.len() {
+                let ft = format_dts_ty(env, s.field_types[fi], false, out_names, in_names, 0u32)
+                out.push_str("  readonly ${dts_prop_key(s.field_names[fi])}: ${ft};\n")
+                fi = fi + 1u64
+            }
+            out.push_str("}\n")
+            out.push_str("${kw}${inm} {\n")
+            fi = 0u64
+            while fi < s.field_names.len() {
+                let ft = format_dts_ty(env, s.field_types[fi], true, out_names, in_names, 0u32)
+                out.push_str("  readonly ${dts_prop_key(s.field_names[fi])}: ${ft};\n")
+                fi = fi + 1u64
+            }
+            out.push_str("}\n\n")
+        }
+        si = si + 1u64
+    }
+
+    // Emit ADT declarations.
+    ai = 0u64
+    while ai < m.adt_ids.len() {
+        let a = env.adts[m.adt_ids[ai].to_u64()]
+        let onm = out_names.get_view(a.def.raw) ?? continue
+        let inm = in_names.get_view(a.def.raw) ?? continue
+        let all_nullary: bool = true
+        let vi: u64 = 0u64
+        while vi < a.variants.len() {
+            if a.variants[vi].is_tuple || a.variants[vi].is_record {
+                all_nullary = false
+                break
+            }
+            vi = vi + 1u64
+        }
+        let kw = if a.is_pub { "export type " } else { "type " }
+        if all_nullary {
+            out.push_str("${kw}${onm} =")
+            vi = 0u64
+            while vi < a.variants.len() {
+                out.push_str(" | \"${a.variants[vi].name}\"")
+                vi = vi + 1u64
+            }
+            out.push_str(";\n${kw}${inm} = ${onm};\n\n")
+        } else {
+            emit_dts_variant_union(mut out, env, a.variants.view_of(), "${kw}${onm}", "", false, out_names, in_names)
+            emit_dts_variant_union(mut out, env, a.variants.view_of(), "${kw}${inm}", "", true, out_names, in_names)
+            out.push_byte(10u8)
+        }
+        ai = ai + 1u64
+    }
+
+    // Emit Error declarations (qualified `kind: "Mod.Err.Var"`!).
+    ei = 0u64
+    while ei < m.error_ids.len() {
+        let e = env.errors[m.error_ids[ei].to_u64()]
+        let onm = out_names.get_view(e.def.raw) ?? continue
+        let kw = if e.is_pub { "export type " } else { "type " }
+        out.push_str("${kw}${onm} =\n")
+        let vi: u64 = 0u64
+        while vi < e.variants.len() {
+            let v = e.variants[vi]
+            let qkind = "${m.name}.${e.name}.${v.name}"
+            if !v.is_tuple && !v.is_record {
+                out.push_str("  | { readonly kind: \"${qkind}\"; readonly message: string; readonly details: { readonly [x: string]: never } }\n")
+            } else if v.is_record {
+                out.push_str("  | { readonly kind: \"${qkind}\"; readonly message: string; readonly details: { ")
+                let fi: u64 = 0u64
+                while fi < v.field_names.len() {
+                    if fi > 0u64 { out.push_str("; ") }
+                    let ft = format_dts_ty(env, v.field_types[fi], false, out_names, in_names, 0u32)
+                    out.push_str("readonly ${dts_prop_key(v.field_names[fi])}: ${ft}")
+                    fi = fi + 1u64
+                }
+                out.push_str(" } }\n")
+            } else {
+                out.push_str("  | { readonly kind: \"${qkind}\"; readonly message: string; readonly details: readonly [")
+                let ti: u64 = 0u64
+                while ti < v.tuple_types.len() {
+                    if ti > 0u64 { out.push_str(", ") }
+                    out.push_str(format_dts_ty(env, v.tuple_types[ti], false, out_names, in_names, 0u32))
+                    ti = ti + 1u64
+                }
+                out.push_str("] }\n")
+            }
+            vi = vi + 1u64
+        }
+        out.push_str(";\n\n")
+        ei = ei + 1u64
+    }
+
+    // Emit exported function signatures (dual-entry hostile-JS facade returns `Outcome<T, E | BoundaryError>`!).
+    let fi: u64 = 0u64
+    while fi < m.fn_ids.len() {
+        let f = env.fns[m.fn_ids[fi].to_u64()]
+        if f.is_spec || (!f.is_pub && !f.is_export) {
+            fi = fi + 1u64
+            continue
+        }
+        let fn_js = mangle_js_ident(f.name)
+        let is_quoted = fn_js != f.name || dts_is_reserved(f.name)
+        if is_quoted {
+            out.push_str("declare function _dts_${fi}(")
+        } else {
+            out.push_str("export function ${f.name}(")
+        }
+        let pi: u64 = 0u64
+        while pi < f.param_names.len() {
+            if pi > 0u64 { out.push_str(", ") }
+            let pn = dts_param_ident(f.param_names[pi], pi)
+            let pt = format_dts_ty(env, f.param_types[pi], true, out_names, in_names, 0u32)
+            out.push_str("${pn}: ${pt}")
+            pi = pi + 1u64
+        }
+        let ret_t = format_dts_ty(env, f.ret_type, false, out_names, in_names, 0u32)
+        if f.is_export {
+            let err_b = std.bytes.Bytes.new()
+            let k: u64 = 0u64
+            while k < f.fails_defs.len() {
+                if k > 0u64 { err_b.push_str(" | ") }
+                match out_names.get_view(f.fails_defs[k].raw) {
+                    .Some(enm) => err_b.push_str(enm),
+                    .None => err_b.push_str("BoundaryError"),
+                }
+                k = k + 1u64
+            }
+            if f.fails_defs.len() > 0u64 { err_b.push_str(" | ") }
+            err_b.push_str("BoundaryError")
+            let err_t = try { std.bytes.Bytes.into_str(move err_b)? } catch { _ => "BoundaryError" }
+            out.push_str("): Outcome<${ret_t}, ${err_t}>;\n")
+        } else {
+            out.push_str("): ${ret_t};\n")
+        }
+        if is_quoted {
+            out.push_str("export { _dts_${fi} as ${dts_prop_key(f.name)} };\n")
+        }
+        fi = fi + 1u64
+    }
+
+    out
+}
+
+fn emit_dts_variant_union(
+    mut out: std.bytes.Bytes,
+    env: taut_typecheck.TypeEnv,
+    variants: [taut_typecheck.VariantInfo],
+    header: view str,
+    prefix: view str,
+    is_input: bool,
+    out_names: std.Map<u32, str>,
+    in_names: std.Map<u32, str>,
+) {
+    out.push_str("${header} =\n")
+    let vi: u64 = 0u64
+    while vi < variants.len() {
+        let v = variants[vi]
+        let tag_s = "${prefix}${v.name}"
+        if !v.is_tuple && !v.is_record {
+            out.push_str("  | { readonly tag: \"${tag_s}\" }\n")
+        } else if v.is_tuple {
+            if v.tuple_types.len() == 1u64 {
+                let vt = format_dts_ty(env, v.tuple_types[0], is_input, out_names, in_names, 0u32)
+                out.push_str("  | { readonly tag: \"${tag_s}\"; readonly value: ${vt} }\n")
+            } else {
+                out.push_str("  | { readonly tag: \"${tag_s}\"; readonly values: readonly [")
+                let ti: u64 = 0u64
+                while ti < v.tuple_types.len() {
+                    if ti > 0u64 { out.push_str(", ") }
+                    out.push_str(format_dts_ty(env, v.tuple_types[ti], is_input, out_names, in_names, 0u32))
+                    ti = ti + 1u64
+                }
+                out.push_str("] }\n")
+            }
+        } else {
+            out.push_str("  | { readonly tag: \"${tag_s}\"")
+            let fi: u64 = 0u64
+            while fi < v.field_names.len() {
+                let ft = format_dts_ty(env, v.field_types[fi], is_input, out_names, in_names, 0u32)
+                let fk = if v.field_names[fi] == "tag" { "$$tag" } else { v.field_names[fi] }
+                out.push_str("; readonly ${dts_prop_key(fk)}: ${ft}")
+                fi = fi + 1u64
+            }
+            out.push_str(" }\n")
+        }
+        vi = vi + 1u64
+    }
+    out.push_str(";\n")
+}

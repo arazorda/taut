@@ -161,3 +161,89 @@ pub fn cmp_txt(a: Text, b: Text) -> Int = {
     let ct_js = try { std.bytes.Bytes.into_str(move ctx.out)? } catch { _ => "" }
     assert ct_js.contains("_textCompareScalar(")
 }
+
+test "js_sourcemap_vlq_roundtrip_and_v3" {
+    let vals: [i64; 9] = [0i64, 1i64, -1i64, 15i64, -15i64, 16i64, -16i64, 100000i64, -100000i64]
+    let i: u64 = 0u64
+    while i < vals.len() {
+        let buf = std.bytes.Bytes.new()
+        encode_vlq_i64(vals[i], mut buf)
+        let enc = try { std.bytes.Bytes.into_str(move buf)? } catch { _ => "" }
+        let pos: u64 = 0u64
+        match decode_vlq_i64(enc, mut pos) {
+            .Some(got) => assert got == vals[i],
+            .None => assert false,
+        }
+        assert pos == enc.len()
+        i = i + 1u64
+    }
+    let src = "module Demo\nlevel L0\npub fn add(a: Int, b: Int) -> Int = { a + b }\n"
+    let js = "// gen\nexport function add(a, b) {\n  return _i53Add(a, b);\n}\n"
+    let map_b = emit_module_sourcemap("Demo", "Demo.mjs", "Demo.tt", src, js)
+    let map_s = try { std.bytes.Bytes.into_str(move map_b)? } catch { _ => "" }
+    assert map_s.contains("\"version\":3")
+    assert map_s.contains("\"file\":\"Demo.mjs\"")
+    assert map_s.contains("\"sources\":[\"Demo.tt\"]")
+    assert map_s.contains("\"names\":[\"add\"]")
+    assert map_s.contains("\"mappings\":\"")
+}
+
+test "js_dts_strict_and_facade_invariants" {
+    let rt_b = emit_runtime_js(true)
+    let rt = try { std.bytes.Bytes.into_str(move rt_b)? } catch { _ => "" }
+    assert rt.contains("export class _BndFail")
+    assert rt.contains("export function _inDec53")
+    assert rt.contains("export function _inText")
+    assert rt.contains("export function _fmtDec53")
+    assert rt.contains("export function _toBndErr")
+    assert !rt.contains("Object.create(null)")
+    assert !rt.contains("new Array(")
+
+    let src: str = r#"module Demo
+level L3
+realm shared
+import Core.Array
+
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+pub struct Empty {}
+
+pub export fn sum_cap(items: Array(Int)) -> Int
+  requires Array.len(items) <= 500
+= {
+    Array.len(items)
+}
+"#
+    let ast = try { taut_syntax.parse_module(src, false)? } catch { _ => { assert false; return } }
+    let paths: Vec<str> = Vec.new()
+    paths.push("src/Demo.tt")
+    let contents: Vec<str> = Vec.new()
+    contents.push(src.clone())
+    let tc = taut_typecheck.check_files(paths, contents)
+    assert tc.env.modules.len() == 1u64
+    let dts_b = emit_module_dts(tc.env, 0u64, ast.clone())
+    let dts = try { std.bytes.Bytes.into_str(move dts_b)? } catch { _ => "" }
+    assert !dts.contains(": any")
+    assert dts.contains("__taut_brand: \"Demo.Usd\"")
+    assert dts.contains("export type UsdInput = Usd | string;")
+    assert dts.contains("{ readonly [x: string]: never }")
+    assert dts.contains("Outcome<number, BoundaryError>")
+
+    let ctx = JsEmitCtx.new("Demo", tc.env, ast.clone(), 0u32, true)
+    let fi = ctx.type_env.modules[0].fn_ids[0].to_u64()
+    let finfo = ctx.type_env.fns[fi]
+    let fd = match ctx.ast.decls[2] {
+        taut_syntax.TopDecl.Fn(f) => f,
+        _ => { assert false; return }
+    }
+    let caps = extract_hoisted_len_caps(ctx.ast, fd, finfo.param_names.view_of())
+    assert caps.len() == 1u64
+    emit_public_facade(mut ctx, finfo, fd, caps.view_of(), "Demo")
+    let fac = try { std.bytes.Bytes.into_str(move ctx.out)? } catch { _ => "" }
+    assert fac.contains("_hlen0 > 500")
+    assert fac.contains("Object.hasOwn(")
+    assert fac.contains("try {")
+    assert fac.contains("} catch {")
+    assert fac.contains("Object.freeze(new _Ok(")
+    assert !fac.contains("Object.create(null)")
+    assert !fac.contains("new Array(")
+}

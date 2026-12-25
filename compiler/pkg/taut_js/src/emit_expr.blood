@@ -2037,6 +2037,12 @@ pub fn emit_block_as_body(mut ctx: JsEmitCtx, expr_id: u32, ret_is_tail: bool) {
                     return
                 }
             }
+            if ret_is_tail && !ctx.contract_mode {
+                let rtmp = ctx.fresh_tmp()
+                if emit_array_fold_stmt(mut ctx, expr_id, rtmp, true) {
+                    return
+                }
+            }
             let js = capture_expr_js(mut ctx, expr_id)
             flush_pending_stmts(mut ctx)
             if ret_is_tail {
@@ -2118,6 +2124,20 @@ pub fn emit_stmt_js(mut ctx: JsEmitCtx, stmt_id: u32) {
     match st.kind {
         taut_syntax.StmtKind.Let { pat, value, .. } => {
             let vty = emit_expr_ty_hint(ctx, value)
+            let pn = ctx.ast.pats[pat.to_u64()]
+            match pn.kind {
+                taut_syntax.PatKind.Var { name } => {
+                    let nm = ctx.ast.idents[name.to_u64()].name
+                    if nm != "_" && !ctx.contract_mode {
+                        let js_nm = mangle_js_ident(nm)
+                        if emit_array_fold_stmt(mut ctx, value, js_nm, false) {
+                            ctx.bind_local(nm, js_nm, vty, false)
+                            return
+                        }
+                    }
+                }
+                _ => {}
+            }
             let vjs = capture_expr_js(mut ctx, value)
             flush_pending_stmts(mut ctx)
             let pn = ctx.ast.pats[pat.to_u64()]
@@ -2378,7 +2398,13 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                 .Some(si) => {
                     let s = ctx.type_env.structs[si.to_u64()]
                     let mn = mod_name_of_idx(ctx.type_env, s.mod_idx)
-                    let mk = qualify_mod_sym(ctx, s.mod_idx, struct_sym(mn, s.name))
+                    let mp = mangle_mod_prefix(mn)
+                    let mk = if ctx.in_contract {
+                        let cls = qualify_mod_sym(ctx, s.mod_idx, "_S$$${mp}$$${s.name}")
+                        "new ${cls}"
+                    } else {
+                        qualify_mod_sym(ctx, s.mod_idx, struct_sym(mn, s.name))
+                    }
                     let spread_js = if spread != taut_syntax.NO_ID {
                         capture_expr_js(mut ctx, spread)
                     } else {
@@ -3045,8 +3071,13 @@ fn emit_call_js(
                     return
                 }
             }
-            if mod_ns == "Array" && fn_name == "fold" && ctx.runtime_check_specs {
-                if emit_array_fold_with_inv(mut ctx, args, pipe_left) {
+            if mod_ns == "Array" && fn_name == "fold" {
+                if ctx.runtime_check_specs {
+                    if emit_array_fold_with_inv(mut ctx, args, pipe_left) {
+                        return
+                    }
+                }
+                if !ctx.contract_mode && emit_array_fold_inline(mut ctx, args, pipe_left) {
                     return
                 }
             }
@@ -3078,6 +3109,17 @@ fn emit_call_js(
                     let d = ctx.type_env.domains[di.to_u64()]
                     let mn = mod_name_of_idx(ctx.type_env, d.mod_idx)
                     if (fn_name == "from_int" || fn_name == "from_decimal" || fn_name == "from_int32") && arg_ids.len() == 1u64 {
+                        if !ctx.contract_mode && d.invariants_desc.len() == 0u64 {
+                            match (expr_i64_bounds(ctx, arg_ids[0]), domain_i64_bounds(d)) {
+                                (.Some((xlo, xhi)), .Some((dlo, dhi))) => {
+                                    if xlo >= dlo && xhi <= dhi {
+                                        emit_expr_js(mut ctx, arg_ids[0])
+                                        return
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         ctx.out.push_str(qualify_mod_sym(ctx, d.mod_idx, check_inv_sym(mn, d.name)))
                         ctx.out.push_byte(40u8)
                         emit_expr_js(mut ctx, arg_ids[0])
@@ -3362,6 +3404,21 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
         }
         if fn_name == "mul_int" && arg_ids.len() == 2u64 {
             let is_big = is_dec_big_ty(ctx.type_env, emit_expr_ty_hint(ctx, arg_ids[0]))
+            if !ctx.contract_mode && !is_big {
+                match (expr_i64_bounds(ctx, arg_ids[0]), expr_i64_bounds(ctx, arg_ids[1])) {
+                    (.Some((alo, ahi)), .Some((blo, bhi))) => {
+                        if alo >= 0i64 && blo >= 0i64 && (ahi == 0i64 || bhi <= 9007199254740991i64 / ahi) {
+                            ctx.out.push_byte(40u8)
+                            emit_expr_js(mut ctx, arg_ids[0])
+                            ctx.out.push_str(" * ")
+                            emit_expr_js(mut ctx, arg_ids[1])
+                            ctx.out.push_byte(41u8)
+                            return true
+                        }
+                    }
+                    _ => {}
+                }
+            }
             ctx.out.push_str(if ctx.contract_mode { "_cDecMulInt(" } else if is_big { "_dBigMulInt(" } else { "_d53MulInt(" })
             emit_args_list(mut ctx, arg_ids); ctx.out.push_byte(41u8); return true
         }
@@ -3642,4 +3699,440 @@ fn emit_array_fold_with_inv(
     ctx.contract_mode = prev_cm
     ctx.out.push_str("(() => { const ${arr_t} = ${arr_js}; const ${fn_t} = ${step_js}; let ${acc_js} = ${init_js}; for (let ${i_js} = 0; ${i_js} < ${arr_t}.length; ${i_js}++) { if (!(${inv_js})) _trapLoopInvariant(\"Array.fold invariant violated\"); const _fr = ${fn_t}(${acc_js}, ${arr_t}[${i_js}]); if (_fr && _fr._fail) return _fr; ${acc_js} = _fr; } const ${i_js} = ${arr_t}.length; if (!(${inv_js})) _trapLoopInvariant(\"Array.fold invariant violated\"); return ${acc_js}; })()")
     true
+}
+
+fn expr_has_fail_or_try(ast: taut_syntax.Ast, expr_id: u32) -> bool {
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.TryProp { .. } => true,
+        taut_syntax.ExprKind.Fail { .. } => true,
+        taut_syntax.ExprKind.Paren { inner } => expr_has_fail_or_try(ast, inner),
+        taut_syntax.ExprKind.Binary { left, right, .. } => expr_has_fail_or_try(ast, left) || expr_has_fail_or_try(ast, right),
+        taut_syntax.ExprKind.Unary { operand, .. } => expr_has_fail_or_try(ast, operand),
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let i: u32 = 0u32
+            while i < stmts.len {
+                match ast.stmts[(stmts.start + i).to_u64()].kind {
+                    taut_syntax.StmtKind.Let { value, .. } => if expr_has_fail_or_try(ast, value) { return true },
+                    taut_syntax.StmtKind.Expr { expr } => if expr_has_fail_or_try(ast, expr) { return true },
+                }
+                i = i + 1u32
+            }
+            expr_has_fail_or_try(ast, tail)
+        }
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            if expr_has_fail_or_try(ast, callee) || expr_has_fail_or_try(ast, trailing_block) { return true }
+            let i: u32 = 0u32
+            while i < args.len {
+                if expr_has_fail_or_try(ast, ast.call_args[(args.start + i).to_u64()].value) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            expr_has_fail_or_try(ast, cond) || expr_has_fail_or_try(ast, then_blk) || expr_has_fail_or_try(ast, else_expr)
+        }
+        _ => false,
+    }
+}
+
+/// Zero-closure inline loop lowering for `Array.fold(arr, init, step: fn(acc, x) => body)`.
+/// Eliminates closure allocation & indirect calls on hot loops (e.g. `Invoice.compute_totals`).
+fn emit_array_fold_inline(
+    mut ctx: JsEmitCtx,
+    args: taut_syntax.SliceRange,
+    pipe_left: u32,
+) -> bool {
+    let arr_expr: u32 = pipe_left
+    let init_expr: u32 = taut_syntax.NO_ID
+    let step_expr: u32 = taut_syntax.NO_ID
+    let pos_idx: u32 = if pipe_left != taut_syntax.NO_ID { 1u32 } else { 0u32 }
+    let i: u32 = 0u32
+    while i < args.len {
+        let a = ctx.ast.call_args[(args.start + i).to_u64()]
+        if a.kind == 2u8 {
+            // Skip invariant when `!runtime_check_specs`
+        } else if a.kind == 1u8 && a.label != taut_syntax.NO_ID {
+            let lbl = ctx.ast.idents[a.label.to_u64()].name
+            if lbl == "init" { init_expr = a.value }
+            else if lbl == "step" { step_expr = a.value }
+            else if arr_expr == taut_syntax.NO_ID { arr_expr = a.value }
+        } else {
+            if pos_idx == 0u32 { arr_expr = a.value }
+            else if pos_idx == 1u32 { init_expr = a.value }
+            else if pos_idx == 2u32 { step_expr = a.value }
+            pos_idx = pos_idx + 1u32
+        }
+        i = i + 1u32
+    }
+    if arr_expr == taut_syntax.NO_ID || init_expr == taut_syntax.NO_ID || step_expr == taut_syntax.NO_ID {
+        return false
+    }
+    let se = ctx.ast.exprs[step_expr.to_u64()]
+    match se.kind {
+        taut_syntax.ExprKind.Lambda { params, body, .. } => {
+            if params.len != 2u32 || expr_has_fail_or_try(ctx.ast, body) {
+                return false
+            }
+            let p0 = ctx.ast.lambda_params[params.start.to_u64()]
+            let p1 = ctx.ast.lambda_params[(params.start + 1u32).to_u64()]
+            let acc_nm = ctx.ast.idents[p0.name.to_u64()].name
+            let el_nm = ctx.ast.idents[p1.name.to_u64()].name
+            if acc_nm == "_" || el_nm == "_" {
+                return false
+            }
+            let acc_js = mangle_js_ident(acc_nm)
+            let el_js = mangle_js_ident(el_nm)
+            let arr_t = ctx.fresh_tmp()
+            let i_t = ctx.fresh_tmp()
+            let n_t = ctx.fresh_tmp()
+            let arr_js = capture_expr_js(mut ctx, arr_expr)
+            let init_js = capture_expr_js(mut ctx, init_expr)
+            let arr_ty = unwrap_rep_ty(ctx.type_env, emit_expr_ty_hint(ctx, arr_expr))
+            let elem_ty = match ctx.type_env.pool.kind(arr_ty) {
+                taut_typecheck.TypeKind.Array { elem } => elem,
+                _ => js_no_type(),
+            }
+            let init_ty = emit_expr_ty_hint(ctx, init_expr)
+            ctx.push_scope()
+            ctx.bind_local(acc_nm, acc_js, init_ty, false)
+            ctx.bind_local(el_nm, el_js, elem_ty, false)
+            let body_expr: u32 = body
+            let b_guard: u32 = 0u32
+            while b_guard < 8u32 && body_expr != taut_syntax.NO_ID {
+                match ctx.ast.exprs[body_expr.to_u64()].kind {
+                    taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+                        if stmts.len == 0u32 && tail != taut_syntax.NO_ID {
+                            body_expr = tail
+                        } else {
+                            break
+                        }
+                    }
+                    taut_syntax.ExprKind.Paren { inner } => { body_expr = inner }
+                    _ => break,
+                }
+                b_guard = b_guard + 1u32
+            }
+            let body_js = capture_expr_js(mut ctx, body_expr)
+            ctx.pop_scope()
+            ctx.out.push_str("(() => { const ${arr_t} = ${arr_js}; let ${acc_js} = ${init_js}; for (let ${i_t} = 0, ${n_t} = ${arr_t}.length; ${i_t} < ${n_t}; ${i_t}++) { const ${el_js} = ${arr_t}[${i_t}]; ${body_js}; } return ${acc_js}; })()")
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Statement-level zero-IIFE loop lowering for `let x = Array.fold(...)` and
+/// `return Array.fold(...)` so V8 TurboFan keeps the entire loop unboxed in registers!
+fn emit_array_fold_stmt(
+    mut ctx: JsEmitCtx,
+    expr_id: u32,
+    target_js: view str,
+    is_return: bool,
+) -> bool {
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ctx.ast.exprs.len() {
+        return false
+    }
+    let e = ctx.ast.exprs[expr_id.to_u64()]
+    match e.kind {
+        taut_syntax.ExprKind.Paren { inner } => emit_array_fold_stmt(mut ctx, inner, target_js, is_return),
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            if trailing_block != taut_syntax.NO_ID { return false }
+            match field_chain_parts(ctx.ast, callee) {
+                .Some((pre, fn_name)) => {
+                    let mod_ns: view str = if pre.starts_with("Core.") { pre[5u64..] } else { pre }
+                    if mod_ns != "Array" || fn_name != "fold" {
+                        return false
+                    }
+                    emit_array_fold_stmt_args(mut ctx, args, taut_syntax.NO_ID, target_js, is_return)
+                }
+                .None => false,
+            }
+        }
+        taut_syntax.ExprKind.Pipe { left, right } => {
+            let re = ctx.ast.exprs[right.to_u64()]
+            match re.kind {
+                taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+                    if trailing_block != taut_syntax.NO_ID { return false }
+                    match field_chain_parts(ctx.ast, callee) {
+                        .Some((pre, fn_name)) => {
+                            let mod_ns: view str = if pre.starts_with("Core.") { pre[5u64..] } else { pre }
+                            if mod_ns != "Array" || fn_name != "fold" {
+                                return false
+                            }
+                            emit_array_fold_stmt_args(mut ctx, args, left, target_js, is_return)
+                        }
+                        .None => false,
+                    }
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn emit_array_fold_stmt_args(
+    mut ctx: JsEmitCtx,
+    args: taut_syntax.SliceRange,
+    pipe_left: u32,
+    target_js: view str,
+    is_return: bool,
+) -> bool {
+    let arr_expr: u32 = pipe_left
+    let init_expr: u32 = taut_syntax.NO_ID
+    let step_expr: u32 = taut_syntax.NO_ID
+    let has_inv: bool = false
+    let pos_idx: u32 = if pipe_left != taut_syntax.NO_ID { 1u32 } else { 0u32 }
+    let i: u32 = 0u32
+    while i < args.len {
+        let a = ctx.ast.call_args[(args.start + i).to_u64()]
+        if a.kind == 2u8 {
+            if ctx.runtime_check_specs { has_inv = true }
+        } else if a.kind == 1u8 && a.label != taut_syntax.NO_ID {
+            let lbl = ctx.ast.idents[a.label.to_u64()].name
+            if lbl == "init" { init_expr = a.value }
+            else if lbl == "step" { step_expr = a.value }
+            else if arr_expr == taut_syntax.NO_ID { arr_expr = a.value }
+        } else {
+            if pos_idx == 0u32 { arr_expr = a.value }
+            else if pos_idx == 1u32 { init_expr = a.value }
+            else if pos_idx == 2u32 { step_expr = a.value }
+            pos_idx = pos_idx + 1u32
+        }
+        i = i + 1u32
+    }
+    if has_inv || arr_expr == taut_syntax.NO_ID || init_expr == taut_syntax.NO_ID || step_expr == taut_syntax.NO_ID {
+        return false
+    }
+    let se = ctx.ast.exprs[step_expr.to_u64()]
+    match se.kind {
+        taut_syntax.ExprKind.Lambda { params, body, .. } => {
+            if params.len != 2u32 || expr_has_fail_or_try(ctx.ast, body) {
+                return false
+            }
+            let p0 = ctx.ast.lambda_params[params.start.to_u64()]
+            let p1 = ctx.ast.lambda_params[(params.start + 1u32).to_u64()]
+            let acc_nm = ctx.ast.idents[p0.name.to_u64()].name
+            let el_nm = ctx.ast.idents[p1.name.to_u64()].name
+            if acc_nm == "_" || el_nm == "_" {
+                return false
+            }
+            let el_js = mangle_js_ident(el_nm)
+            let arr_t = ctx.fresh_tmp()
+            let i_t = ctx.fresh_tmp()
+            let n_t = ctx.fresh_tmp()
+            let arr_js = capture_expr_js(mut ctx, arr_expr)
+            let init_js = capture_expr_js(mut ctx, init_expr)
+            flush_pending_stmts(mut ctx)
+            let arr_ty = unwrap_rep_ty(ctx.type_env, emit_expr_ty_hint(ctx, arr_expr))
+            let elem_ty = match ctx.type_env.pool.kind(arr_ty) {
+                taut_typecheck.TypeKind.Array { elem } => elem,
+                _ => js_no_type(),
+            }
+            let init_ty = emit_expr_ty_hint(ctx, init_expr)
+            ctx.push_scope()
+            ctx.bind_local(acc_nm, target_js, init_ty, false)
+            ctx.bind_local(el_nm, el_js, elem_ty, false)
+            let body_expr: u32 = body
+            let b_guard: u32 = 0u32
+            while b_guard < 8u32 && body_expr != taut_syntax.NO_ID {
+                match ctx.ast.exprs[body_expr.to_u64()].kind {
+                    taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+                        if stmts.len == 0u32 && tail != taut_syntax.NO_ID {
+                            body_expr = tail
+                        } else {
+                            break
+                        }
+                    }
+                    taut_syntax.ExprKind.Paren { inner } => { body_expr = inner }
+                    _ => break,
+                }
+                b_guard = b_guard + 1u32
+            }
+            let fast_add_rhs: u32 = taut_syntax.NO_ID
+            match (expr_i64_bounds(ctx, init_expr), ctx.ast.exprs[body_expr.to_u64()].kind) {
+                (.Some((ilo, _)), taut_syntax.ExprKind.Binary { op, left, right }) => {
+                    if ilo >= 0i64 && op is taut_syntax.BinOp.Add {
+                        let is_acc_left = match ctx.ast.exprs[left.to_u64()].kind {
+                            taut_syntax.ExprKind.Var { name } => ctx.ast.idents[name.to_u64()].name == acc_nm,
+                            _ => false,
+                        }
+                        if is_acc_left {
+                            match expr_i64_bounds(ctx, right) {
+                                .Some((rlo, _)) => {
+                                    if rlo >= 0i64 {
+                                        fast_add_rhs = right
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if fast_add_rhs != taut_syntax.NO_ID {
+                let rhs_js = capture_expr_js(mut ctx, fast_add_rhs)
+                ctx.pop_scope()
+                ctx.writeln("let ${target_js} = ${init_js};")
+                ctx.writeln("const ${arr_t} = ${arr_js};")
+                ctx.writeln("for (let ${i_t} = 0, ${n_t} = ${arr_t}.length; ${i_t} < ${n_t}; ${i_t}++) {")
+                ctx.indent = ctx.indent + 1u32
+                ctx.writeln("const ${el_js} = ${arr_t}[${i_t}];")
+                ctx.writeln("${target_js} += ${rhs_js};")
+                ctx.writeln("if (${target_js} > 9007199254740991) _trapIntOverflow(\"Int add overflow\");")
+                ctx.indent = ctx.indent - 1u32
+                ctx.writeln("}")
+            } else {
+                let body_js = capture_expr_js(mut ctx, body_expr)
+                ctx.pop_scope()
+                ctx.writeln("let ${target_js} = ${init_js};")
+                ctx.writeln("const ${arr_t} = ${arr_js};")
+                ctx.writeln("for (let ${i_t} = 0, ${n_t} = ${arr_t}.length; ${i_t} < ${n_t}; ${i_t}++) {")
+                ctx.indent = ctx.indent + 1u32
+                ctx.writeln("const ${el_js} = ${arr_t}[${i_t}];")
+                ctx.writeln("${target_js} = ${body_js};")
+                ctx.indent = ctx.indent - 1u32
+                ctx.writeln("}")
+            }
+            if is_return {
+                ctx.writeln("return ${target_js};")
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn parse_safe_i64(s: view str) -> Option<i64> {
+    if s.is_empty() || s.len() > 20u64 {
+        return .None
+    }
+    let v = try { std.num.parse_i64(s)? } catch { _ => return .None }
+    if v >= -9007199254740991i64 && v <= 9007199254740991i64 {
+        .Some(v)
+    } else {
+        .None
+    }
+}
+
+fn domain_i64_bounds(d: taut_typecheck.DomainInfo) -> Option<(i64, i64)> {
+    if d.base_str == "BigInt" || d.base_str.starts_with("DecimalBig") {
+        return .None
+    }
+    match (parse_safe_i64(d.min_str), parse_safe_i64(d.max_str)) {
+        (.Some(lo), .Some(hi)) => .Some((lo, hi)),
+        _ => .None,
+    }
+}
+
+/// Sound interval bounds helper (safe `[-2^53+1, 2^53-1]`) used to elide provably
+/// redundant overflow/domain checks inside hot loops (e.g. `Invoice.compute_totals`).
+fn expr_i64_bounds(ctx: JsEmitCtx, expr_id: u32) -> Option<(i64, i64)> {
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ctx.ast.exprs.len() {
+        return .None
+    }
+    let e = ctx.ast.exprs[expr_id.to_u64()]
+    match e.kind {
+        taut_syntax.ExprKind.Paren { inner } => expr_i64_bounds(ctx, inner),
+        taut_syntax.ExprKind.IntLit { raw } => {
+            if is_int_lit_bigint(raw) { return .None }
+            match parse_safe_i64(strip_num_literal(raw)) {
+                .Some(v) => .Some((v, v)),
+                .None => .None,
+            }
+        }
+        taut_syntax.ExprKind.DecLit { raw } => {
+            let p = parse_dec_lit_parts(raw)
+            if p.is_big { return .None }
+            let s = if p.neg && p.coeff != "0" { "-${p.coeff}" } else { p.coeff }
+            match parse_safe_i64(s) {
+                .Some(v) => .Some((v, v)),
+                .None => .None,
+            }
+        }
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            if trailing_block != taut_syntax.NO_ID { return .None }
+            match field_chain_parts(ctx.ast, callee) {
+                .Some((pre, fn_name)) => {
+                    let mod_ns: view str = if pre.starts_with("Core.") { pre[5u64..] } else { pre }
+                    if mod_ns == "Decimal" && fn_name == "mul_int" && args.len == 2u32 {
+                        let a0 = ctx.ast.call_args[args.start.to_u64()].value
+                        let a1 = ctx.ast.call_args[(args.start + 1u32).to_u64()].value
+                        match (expr_i64_bounds(ctx, a0), expr_i64_bounds(ctx, a1)) {
+                            (.Some((alo, ahi)), .Some((blo, bhi))) => {
+                                if alo >= 0i64 && blo >= 0i64 && (ahi == 0i64 || bhi <= 9007199254740991i64 / ahi) {
+                                    return .Some((alo * blo, ahi * bhi))
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if fn_name == "from_decimal" || fn_name == "from_int" || fn_name == "from_int32" {
+                        match lookup_domain_by_name(ctx, pre) {
+                            .Some(di) => return domain_i64_bounds(ctx.type_env.domains[di.to_u64()]),
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+            .None
+        }
+        taut_syntax.ExprKind.Field { .. } => {
+            match field_chain_parts(ctx.ast, expr_id) {
+                .Some((pre, last)) => {
+                    let is_local = !(ctx.lookup_local_idx(pre) is .None) || pre == "self"
+                    if !is_local {
+                        match lookup_domain_by_name(ctx, pre) {
+                            .Some(di) => {
+                                let d = ctx.type_env.domains[di.to_u64()]
+                                if last == "zero" { return .Some((0i64, 0i64)) }
+                                match domain_i64_bounds(d) {
+                                    .Some((lo, hi)) => {
+                                        if last == "min" { return .Some((lo, lo)) }
+                                        if last == "max" { return .Some((hi, hi)) }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+            let ty = emit_expr_ty_hint(ctx, expr_id)
+            if ty.raw != taut_typecheck.NO_TYPE {
+                match ctx.type_env.pool.kind(ty) {
+                    taut_typecheck.TypeKind.Domain { def } => {
+                        match ctx.type_env.domain_by_def.get_view(def.raw) {
+                            .Some(di) => return domain_i64_bounds(ctx.type_env.domains[di.to_owned().to_u64()]),
+                            .None => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .None
+        }
+        _ => {
+            let ty = emit_expr_ty_hint(ctx, expr_id)
+            if ty.raw != taut_typecheck.NO_TYPE {
+                match ctx.type_env.pool.kind(ty) {
+                    taut_typecheck.TypeKind.Domain { def } => {
+                        match ctx.type_env.domain_by_def.get_view(def.raw) {
+                            .Some(di) => return domain_i64_bounds(ctx.type_env.domains[di.to_owned().to_u64()]),
+                            .None => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .None
+        }
+    }
 }

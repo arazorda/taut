@@ -1,0 +1,292 @@
+namespace taut_js
+
+// Commit 53: Real Base64-VLQ v3 sourcemap generator (`.mjs.map`).
+// Follows Source Map Revision 3 specification exactly.
+
+const B64_CHARS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+fn b64_digit(v: u8) -> u8 {
+    B64_CHARS.byte((v & 63u8).to_u64())
+}
+
+fn b64_decode_digit(b: u8) -> Option<u8> {
+    if b >= 65u8 && b <= 90u8 { .Some(b - 65u8) }
+    else if b >= 97u8 && b <= 122u8 { .Some(b - 71u8) }
+    else if b >= 48u8 && b <= 57u8 { .Some(b + 4u8) }
+    else if b == 43u8 { .Some(62u8) }
+    else if b == 47u8 { .Some(63u8) }
+    else { .None }
+}
+
+/// Encodes a signed 64-bit integer as Source Map v3 Base64-VLQ.
+pub fn encode_vlq_i64(val: i64, mut out: std.bytes.Bytes) {
+    let vlq: u64 = if val < 0i64 {
+        (((-val).to_u64()) << 1u64) | 1u64
+    } else {
+        (val.to_u64()) << 1u64
+    }
+    let done: bool = false
+    while !done {
+        let digit: u64 = vlq & 31u64
+        vlq = vlq >> 5u64
+        if vlq > 0u64 {
+            digit = digit | 32u64
+        } else {
+            done = true
+        }
+        out.push_byte(b64_digit(digit.to_u8()))
+    }
+}
+
+/// Decodes one Source Map v3 Base64-VLQ signed integer starting at `pos`.
+pub fn decode_vlq_i64(s: view str, mut pos: u64) -> Option<i64> {
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    let cont: bool = true
+    while cont {
+        if pos >= s.len() {
+            return .None
+        }
+        let d_opt = b64_decode_digit(s.byte(pos))
+        let d: u8 = match d_opt {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        pos = pos + 1u64
+        cont = (d & 32u8) != 0u8
+        let val_bits: u64 = (d & 31u8).to_u64()
+        result = result | (val_bits << shift)
+        shift = shift + 5u64
+        if shift > 60u64 && cont {
+            return .None
+        }
+    }
+    let neg: bool = (result & 1u64) != 0u64
+    let mag: u64 = result >> 1u64
+    if neg {
+        .Some(-(mag.to_i64()))
+    } else {
+        .Some(mag.to_i64())
+    }
+}
+
+pub struct SourceMapSeg {
+    pub gen_line: u32, // 0-based
+    pub gen_col: u32,  // 0-based
+    pub src_line: u32, // 0-based
+    pub src_col: u32,  // 0-based
+    pub name_idx: i32, // -1 if none
+}
+
+pub struct SourceMapBuilder {
+    pub gen_file: str,
+    pub src_file: str,
+    pub src_content: str,
+    pub names: Vec<str>,
+    pub name_to_idx: std.Map<str, u32>,
+    pub segs: Vec<SourceMapSeg>,
+}
+
+pub fn SourceMapBuilder.new(
+    gen_file: view str,
+    src_file: view str,
+    src_content: view str,
+) -> SourceMapBuilder {
+    SourceMapBuilder {
+        gen_file: gen_file.to_owned(),
+        src_file: src_file.to_owned(),
+        src_content: src_content.to_owned(),
+        names: Vec.new(),
+        name_to_idx: std.Map.new(),
+        segs: Vec.new(),
+    }
+}
+
+pub fn SourceMapBuilder.intern_name(mut sm: SourceMapBuilder, name: view str) -> i32 {
+    if name.is_empty() {
+        return -1i32
+    }
+    match sm.name_to_idx.get_view_str(name) {
+        .Some(idx) => idx.to_owned().to_i32(),
+        .None => {
+            let idx: u32 = sm.names.len().to_u32()
+            sm.names.push(name.to_owned())
+            sm.name_to_idx.insert(name.to_owned(), idx)
+            idx.to_i32()
+        }
+    }
+}
+
+pub fn SourceMapBuilder.add_mapping(
+    mut sm: SourceMapBuilder,
+    gen_line: u32,
+    gen_col: u32,
+    src_line: u32,
+    src_col: u32,
+    name: view str,
+) {
+    let nidx = sm.intern_name(name)
+    sm.segs.push(SourceMapSeg {
+        gen_line,
+        gen_col,
+        src_line,
+        src_col,
+        name_idx: nidx,
+    })
+}
+
+fn sm_push_json_str(mut out: std.bytes.Bytes, s: view str) {
+    let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opts)
+}
+
+pub fn SourceMapBuilder.to_json(sm: SourceMapBuilder) -> std.bytes.Bytes {
+    let mappings: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sm.segs.len() * 8u64 + 16u64)
+    let cur_gen_line: u32 = 0u32
+    let prev_gen_col: i64 = 0i64
+    let prev_src_idx: i64 = 0i64
+    let prev_src_line: i64 = 0i64
+    let prev_src_col: i64 = 0i64
+    let prev_name_idx: i64 = 0i64
+    let first_in_line: bool = true
+
+    let i: u64 = 0u64
+    while i < sm.segs.len() {
+        let seg = sm.segs[i]
+        while cur_gen_line < seg.gen_line {
+            mappings.push_byte(59u8) // ';'
+            cur_gen_line = cur_gen_line + 1u32
+            prev_gen_col = 0i64
+            first_in_line = true
+        }
+        if !first_in_line {
+            mappings.push_byte(44u8) // ','
+        }
+        first_in_line = false
+        encode_vlq_i64(seg.gen_col.to_i64() - prev_gen_col, mut mappings)
+        prev_gen_col = seg.gen_col.to_i64()
+        encode_vlq_i64(0i64 - prev_src_idx, mut mappings)
+        prev_src_idx = 0i64
+        encode_vlq_i64(seg.src_line.to_i64() - prev_src_line, mut mappings)
+        prev_src_line = seg.src_line.to_i64()
+        encode_vlq_i64(seg.src_col.to_i64() - prev_src_col, mut mappings)
+        prev_src_col = seg.src_col.to_i64()
+        if seg.name_idx >= 0i32 {
+            encode_vlq_i64(seg.name_idx.to_i64() - prev_name_idx, mut mappings)
+            prev_name_idx = seg.name_idx.to_i64()
+        }
+        i = i + 1u64
+    }
+
+    let map_str = try { std.bytes.Bytes.into_str(move mappings)? } catch { _ => "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(map_str.len() + sm.src_content.len() + 256u64)
+    out.push_str("{\"version\":3,\"file\":")
+    sm_push_json_str(mut out, sm.gen_file)
+    out.push_str(",\"sources\":[")
+    sm_push_json_str(mut out, sm.src_file)
+    out.push_str("],\"sourcesContent\":[")
+    sm_push_json_str(mut out, sm.src_content)
+    out.push_str("],\"names\":[")
+    let ni: u64 = 0u64
+    while ni < sm.names.len() {
+        if ni > 0u64 { out.push_byte(44u8) }
+        sm_push_json_str(mut out, sm.names[ni])
+        ni = ni + 1u64
+    }
+    out.push_str("],\"mappings\":")
+    sm_push_json_str(mut out, map_str)
+    out.push_str("}\n")
+    out
+}
+
+/// Emits a valid VLQ v3 sourcemap `.mjs.map` mapping every generated line to the module source.
+/// Records exported function names (`export function <name>(`) in `names` and maps their lines
+/// cleanly to matching source declaration lines when present.
+pub fn emit_simple_sourcemap(
+    gen_file: view str,
+    src_file: view str,
+    src_content: view str,
+    js_src: view str,
+) -> std.bytes.Bytes {
+    let sm = SourceMapBuilder.new(gen_file, src_file, src_content)
+    let gen_line: u32 = 0u32
+    let pos: u64 = 0u64
+    let n: u64 = js_src.len()
+    let src_lines: u32 = 0u32
+    let sp: u64 = 0u64
+    while sp < src_content.len() {
+        if src_content.byte(sp) == 10u8 {
+            src_lines = src_lines + 1u32
+        }
+        sp = sp + 1u64
+    }
+    let max_src_line: u32 = src_lines
+    while pos < n {
+        let end: u64 = pos
+        while end < n && js_src.byte(end) != 10u8 {
+            end = end + 1u64
+        }
+        let line: view str = js_src[pos..end]
+        if line.len() > 0u64 {
+            let fn_name: str = ""
+            if line.starts_with("export function ") {
+                let rest: view str = line[16u64..]
+                let paren: u64 = 0u64
+                while paren < rest.len() && rest.byte(paren) != 40u8 {
+                    paren = paren + 1u64
+                }
+                if paren > 0u64 {
+                    fn_name = rest[0u64..paren].clone()
+                }
+            }
+            let src_l: u32 = if !fn_name.is_empty() {
+                find_fn_src_line(src_content, fn_name) ?? (if gen_line <= max_src_line { gen_line } else { max_src_line })
+            } else {
+                if gen_line <= max_src_line { gen_line } else { max_src_line }
+            }
+            sm.add_mapping(gen_line, 0u32, src_l, 0u32, fn_name)
+        }
+        gen_line = gen_line + 1u32
+        pos = if end < n { end + 1u64 } else { n }
+    }
+    sm.to_json()
+}
+
+/// `#449` wrapper matching `emit_module.blood`'s exact signature.
+pub fn vlq_encode_signed(n: i64, mut out: std.bytes.Bytes) {
+    encode_vlq_i64(n, mut out)
+}
+
+/// `#449` wrapper generating a valid VLQ v3 `.mjs.map` from raw JS bytes.
+pub fn emit_module_sourcemap(
+    mod_name: view str,
+    file_name: view str,
+    source_path: view str,
+    source_content: view str,
+    js_bytes: [u8],
+) -> std.bytes.Bytes {
+    let _ = mod_name
+    let jb = std.bytes.Bytes.with_capacity(js_bytes.len())
+    jb.push_bytes(js_bytes)
+    let js_s = try { std.bytes.Bytes.into_str(move jb)? } catch { _ => "" }
+    emit_simple_sourcemap(file_name, source_path, source_content, js_s)
+}
+
+fn find_fn_src_line(src: view str, fn_name: view str) -> Option<u32> {
+    let needle = "fn ${fn_name}("
+    let line_idx: u32 = 0u32
+    let pos: u64 = 0u64
+    let n: u64 = src.len()
+    while pos < n {
+        let end: u64 = pos
+        while end < n && src.byte(end) != 10u8 {
+            end = end + 1u64
+        }
+        if src[pos..end].contains(needle) {
+            return .Some(line_idx)
+        }
+        line_idx = line_idx + 1u32
+        pos = if end < n { end + 1u64 } else { n }
+    }
+    .None
+}

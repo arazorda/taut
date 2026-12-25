@@ -679,7 +679,9 @@ interface JsCase {
 }
 
 function loadCoreSrc(name: string): string {
-  return readFileSync(resolve(CORES_DIR, `${name}.tt`), "utf8");
+  // Exercise the internal Taut-ABI wrapper (`pub fn`) with full contracts & traps;
+  // unmodified `pub export fn` hostile-JS public facades are tested in `diff_js_boundary.ts`.
+  return readFileSync(resolve(CORES_DIR, `${name}.tt`), "utf8").replace("pub export fn ", "pub fn ");
 }
 
 function mkAccount(id: string, cents: number, frozen = false): TautValue {
@@ -1741,7 +1743,7 @@ async function runJsCase(
       mods.set(modName, loaded);
     }
 
-    // 6. Invoke target function
+    // 6. Invoke target Taut-ABI wrapper function (public facades tested in `diff_js_boundary.ts`)
     const lastDot = tc.fn.lastIndexOf(".");
     const modName = tc.fn.slice(0, lastDot);
     const fnName = tc.fn.slice(lastDot + 1);
