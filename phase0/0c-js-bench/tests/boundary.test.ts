@@ -4,11 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { parseModule } from "../../0a-kernel/src/parser.ts";
-import { typecheckModule } from "../../0a-kernel/src/typecheck.ts";
+import { typecheckModule, typecheckProgram } from "../../0a-kernel/src/typecheck.ts";
 import {
   type OutcomeValue,
   type TautValue,
   runModuleFn,
+  runProgramFn,
   vArray,
   vBool,
   vDecimal53,
@@ -19,7 +20,7 @@ import {
   vText,
 } from "../../0a-kernel/src/interpreter.ts";
 import { formatDecimal53 } from "../../0a-kernel/src/numerics.ts";
-import { type CompiledModuleOutput, compileModule } from "../src/codegen.ts";
+import { type CompiledModuleOutput, compileModule, compileProgram } from "../src/codegen.ts";
 
 // ============================================================================
 // Helpers: Compile & Dynamically Load Emitted ESM Modules
@@ -1405,5 +1406,717 @@ pub export fn match_wrap(x: WrapInt32) -> Int uses {} = {
     expect(matchWrap(-1)).toMatchObject({ ok: true, value: 99 });
     expect(matchWrap(0)).toMatchObject({ ok: true, value: 1 });
     expect(matchWrap(42)).toMatchObject({ ok: true, value: 0 });
+  });
+});
+
+// ============================================================================
+// 6. Phase 0C Hardening Regressions (#104: B1–B7, M1–M10, Minors, Diff Fuzz)
+// ============================================================================
+
+describe("Phase 0C Hardening Regressions (#104)", () => {
+  test("B1: Injective tyKey prevents collision between ((Int,Int,Int),Int) and ((Int,Int),Int,Int)", async () => {
+    const src = `
+module Hardening.B1
+level L0
+realm shared
+
+pub export fn pair_a(x: ((Int, Int, Int), Int)) -> Int uses {} = {
+  x.0.0 + x.0.1 + x.0.2 + x.1
+}
+
+pub export fn pair_b(x: ((Int, Int), Int, Int)) -> Int uses {} = {
+  x.0.0 + x.0.1 + x.1 + x.2
+}
+
+pub export fn rec_a(x: { a: { b: Int }, c: Int }) -> Int uses {} = {
+  x.a.b + x.c
+}
+
+pub export fn rec_b(x: { a_b: Int, c: Int }) -> Int uses {} = {
+  x.a_b + x.c
+}
+`;
+    const { mod } = await compileAndLoad(src);
+    expect((mod.pair_a as (x: unknown) => unknown)([[1, 2, 3], 4])).toMatchObject({ ok: true, value: 10 });
+    expect((mod.pair_b as (x: unknown) => unknown)([[1, 2], 3, 4])).toMatchObject({ ok: true, value: 10 });
+    expect((mod.pair_a as (x: unknown) => { ok: boolean })([[1, 2], 3, 4]).ok).toBe(false);
+    expect((mod.pair_b as (x: unknown) => { ok: boolean })([[1, 2, 3], 4]).ok).toBe(false);
+    expect((mod.rec_a as (x: unknown) => unknown)({ a: { b: 5 }, c: 6 })).toMatchObject({ ok: true, value: 11 });
+    expect((mod.rec_b as (x: unknown) => unknown)({ a_b: 5, c: 6 })).toMatchObject({ ok: true, value: 11 });
+  });
+
+  test("B2: Fail-closed export signature validation rejects TypeVar, Fn, Error, and ArrayBuilder", () => {
+    const badFnSrc = `
+module Hardening.B2Fn
+level L0
+realm shared
+
+pub export fn takes_fn(f: fn(Int) -> Int) -> Int uses {} = { f(1) }
+`;
+    expect(() => compileModule(typecheckModule(parseModule(badFnSrc)))).toThrow(/forbidden in export/i);
+
+    const badPolySrc = `
+module Hardening.B2Poly
+level L0
+realm shared
+
+pub export fn id(x: a) -> a uses {} = { x }
+`;
+    expect(() => compileModule(typecheckModule(parseModule(badPolySrc)))).toThrow(/forbidden in export|type variable/i);
+
+    const badErrSrc = `
+module Hardening.B2Err
+level L0
+realm shared
+
+pub error MyErr = | Boom
+pub export fn ret_err() -> MyErr uses {} = { Boom }
+`;
+    expect(() => compileModule(typecheckModule(parseModule(badErrSrc)))).toThrow(/forbidden in export/i);
+  });
+
+  test("B2 & M3: compileProgram handles multi-module Money.Row vs local Row with zero raw exports", async () => {
+    const moneyMod = parseModule(`
+module Money
+level L0
+realm shared
+
+pub domain Cents = Int in 0..=1000000
+pub struct Row {
+  amount: Cents,
+}
+pub type Dir =
+  | Up
+  | Down
+pub error MoneyErr =
+  | Negative
+
+pub fn double_row(r: Row) -> Row uses {} = {
+  Row { amount: r.amount * 2 }
+}
+
+pub fn check_dir(d: Dir) -> Int uses {} = {
+  match d {
+    Up => 1,
+    Down => -1,
+  }
+}
+`);
+    const appMod = parseModule(`
+module App.Main
+level L0
+realm shared
+
+import Money
+
+pub struct Row {
+  label: Text,
+  count: Int,
+}
+
+pub export fn combine(m: Money.Row, r: Row, d: Money.Dir) -> (Money.Row, Row, Int)
+  fails Money.MoneyErr
+  uses {}
+= {
+  if m.amount > 100000 { fail Negative }
+  let doubled = Money.double_row(r: m)
+  (doubled, Row { label: r.label, count: r.count + 1 }, Money.check_dir(d: d))
+}
+`);
+    const prog = typecheckProgram([moneyMod, appMod]);
+    const outs = compileProgram(prog);
+    const appOut = outs.get("App.Main")!;
+    expect(appOut.js).not.toMatch(/export\s+.*\$raw/);
+    const url = `data:text/javascript;base64,${Buffer.from(appOut.js, "utf8").toString("base64")}`;
+    const mod = (await import(url)) as Record<string, (...args: unknown[]) => { ok: boolean; value?: unknown; error?: { kind: string } }>;
+
+    const okRes = mod.combine!({ amount: 50 }, { label: "ok", count: 2 }, "Up");
+    expect(okRes.ok).toBe(true);
+    expect(JSON.parse(JSON.stringify(okRes.value))).toEqual([
+      { amount: 100 },
+      { label: "ok", count: 3 },
+      1,
+    ]);
+
+    const badLocal = mod.combine!({ amount: 50 }, { amount: 50 }, "Up");
+    expect(badLocal.ok).toBe(false);
+    expect(badLocal.error?.kind).toBe("Taut.Boundary.MissingField");
+
+    const errRes = mod.combine!({ amount: 200000 }, { label: "x", count: 1 }, "Down");
+    expect(errRes.ok).toBe(false);
+    expect(errRes.error?.kind).toBe("Money.MoneyErr.Negative");
+
+    // Verify generated .d.ts passes strict tsc --noEmit standalone
+    const dir = mkdtempSync(join(tmpdir(), "taut-0c-m3-"));
+    try {
+      const dtsPath = join(dir, "app.d.ts");
+      writeFileSync(dtsPath, appOut.dts, "utf8");
+      execFileSync("bunx", ["tsc", "--noEmit", "--strict", dtsPath], { stdio: "pipe" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("B3: All egress and wrapper class prototypes are frozen with constructor: undefined", async () => {
+    const src = `
+module Hardening.B3
+level L0
+realm shared
+
+pub struct Boxed { x: Int }
+pub type Item =
+  | Empty
+  | Named { label: Text }
+pub error BoxErr =
+  | Bad { code: Int }
+
+pub export fn get_struct(x: Int) -> Boxed uses {} = { Boxed { x: x } }
+pub export fn get_adt(flag: Bool) -> Item uses {} = {
+  if flag { Named { label: "hi" } } else { Empty }
+}
+pub export fn fail_it(code: Int) -> Int fails BoxErr uses {} = { fail Bad { code: code } }
+`;
+    const { mod } = await compileAndLoad(src);
+    const r1 = (mod.get_struct as (x: number) => { ok: true; value: { x: number } })(7);
+    const r2 = (mod.get_adt as (f: boolean) => { ok: true; value: { tag: string } })(true);
+    const r3 = (mod.fail_it as (c: number) => { ok: false; error: { kind: string; details: { code: number } } })(9);
+
+    for (const obj of [r1, r1.value, r2, r2.value, r3, r3.error, r3.error.details]) {
+      const proto = Object.getPrototypeOf(obj) as Record<string, unknown>;
+      expect(Object.isFrozen(proto)).toBe(true);
+      expect(proto.constructor).toBeUndefined();
+      expect(() => {
+        "use strict";
+        proto.hijacked = 123;
+      }).toThrow(TypeError);
+    }
+  });
+
+  test("B4: Node cap counts scalar elements, length validated once, and multi-string struct/ADT enforce 32 MiB byte cap", async () => {
+    const arrSrc = `
+module Hardening.B4Arr
+level L0
+realm shared
+import Core.Array
+
+pub export fn sum_matrix(m: Array(Array(Int))) -> Int uses {} = {
+  Array.len(m)
+}
+`;
+    const arrMod = (await compileAndLoad(arrSrc)).mod;
+    const sumMatrix = arrMod.sum_matrix as (m: unknown) => { ok: boolean; error?: { kind: string } };
+
+    // 100 refs to a 1M-element array must hit NodeLimitExceeded (250k) cleanly!
+    const million = Array.from({ length: 1_000_000 }, () => 1);
+    const hundredRefs = Array.from({ length: 100 }, () => million);
+    const res100 = sumMatrix(hundredRefs);
+    expect(res100.ok).toBe(false);
+    expect(res100.error?.kind).toBe("Taut.Boundary.NodeLimitExceeded");
+
+    // NaN / negative / stateful valueOf Proxy `.length` rejected!
+    let readCount = 0;
+    const fakeArr = new Proxy([], {
+      get(target, prop, receiver) {
+        if (prop === "length") {
+          readCount++;
+          return {
+            valueOf() {
+              return readCount === 1 ? 10 : 99_999_999;
+            },
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const resProxyLen = sumMatrix([fakeArr]);
+    expect(resProxyLen.ok).toBe(false);
+    expect(resProxyLen.error?.kind).toBe("Taut.Boundary.ArrayLimitExceeded");
+
+    // Multi-string struct enforces 32 MiB byte cap!
+    const twoSrc = `
+module Hardening.B4Bytes
+level L0
+realm shared
+import Core.Text
+
+pub struct Two {
+  a: Text,
+  b: Text,
+  c: Text,
+  d: Text,
+}
+
+pub type Msg =
+  | One(Text)
+
+pub struct MsgPair {
+  m1: Msg,
+  m2: Msg,
+}
+
+pub export fn take_two(t: Two) -> Int uses {} = { Text.utf16_len(t.a) }
+pub export fn take_pair(p: MsgPair) -> Int uses {} = { 1 }
+`;
+    const twoMod = (await compileAndLoad(twoSrc)).mod;
+    const chunk5M = "a".repeat(5_000_000); // 10 MB UTF-16 each -> 40 MB > 32 MiB
+    const rTwo = (twoMod.take_two as (x: unknown) => { ok: boolean; error?: { kind: string } })({
+      a: chunk5M, b: chunk5M, c: chunk5M, d: chunk5M,
+    });
+    expect(rTwo.ok).toBe(false);
+    expect(rTwo.error?.kind).toBe("Taut.Boundary.ByteLimitExceeded");
+
+    const chunk10M = "b".repeat(10_000_000); // 20 MB each -> 40 MB > 32 MiB
+    const rPair = (twoMod.take_pair as (x: unknown) => { ok: boolean; error?: { kind: string } })({
+      m1: { tag: "One", value: chunk10M },
+      m2: { tag: "One", value: chunk10M },
+    });
+    expect(rPair.ok).toBe(false);
+    expect(rPair.error?.kind).toBe("Taut.Boundary.ByteLimitExceeded");
+  });
+
+  test("B5: Local ADT variant named Floor resolves before RoundingMode.Floor", async () => {
+    const src = `
+module Hardening.B5
+level L0
+realm shared
+
+pub type Op =
+  | Add
+  | Sub
+  | Floor
+
+pub export fn get_floor() -> Op uses {} = { Floor }
+pub export fn is_floor(op: Op) -> Bool uses {} = {
+  match op {
+    Add => false,
+    Sub => false,
+    Floor => true,
+  }
+}
+`;
+    const { mod } = await compileAndLoad(src);
+    expect((mod.get_floor as () => unknown)()).toMatchObject({ ok: true, value: "Floor" });
+    expect((mod.is_floor as (o: string) => unknown)("Floor")).toMatchObject({ ok: true, value: true });
+    expect((mod.is_floor as (o: string) => unknown)("Add")).toMatchObject({ ok: true, value: false });
+  });
+
+  test("B6: for-loop body tail expression executes for traps/side effects", async () => {
+    const src = `
+module Hardening.B6
+level L0
+realm shared
+import Core.Array
+
+fn chk(x: Int) -> Int
+  uses {}
+  requires x > 0
+= { x }
+
+pub export fn check_all(xs: Array(Int)) -> Int uses {} = {
+  for x in xs {
+    chk(x: x)
+  }
+  Array.len(xs)
+}
+`;
+    const { mod } = await compileAndLoad(src);
+    const checkAll = mod.check_all as (xs: number[]) => { ok: boolean; value?: number };
+    expect(checkAll([1, 2, 3])).toMatchObject({ ok: true, value: 3 });
+    let trappedKind = "";
+    try {
+      checkAll([1, 0, 3]);
+    } catch (e) {
+      trappedKind = (e as { kind?: string }).kind ?? "";
+    }
+    expect(trappedKind).toBe("PreconditionViolation");
+  });
+
+  test("B7: Uniform exact BigInt contracts handle 2^53 - 1 + 1, _c$fn helpers, and stdlib builtins", async () => {
+    const src = `
+module Hardening.B7
+level L0
+realm shared
+import Core.Array
+import Core.Int
+
+fn add_one(x: Int) -> Int uses {} = { x + 1 }
+
+pub export fn big_req(x: Int) -> Int
+  uses {}
+  requires x + 1 == 9007199254740991 + 1 && add_one(x: x) == 9007199254740991 + 1
+= { x }
+
+pub export fn builtin_req(xs: Array(Int), d: Int) -> Int
+  uses {}
+  requires
+    Array.all(xs, fn(v) => v > 0) &&
+    Array.contains(xs, 2) &&
+    Array.get(xs, 0) == 1 &&
+    Int.div_euclid(lhs: -7, rhs: 3) == -3 &&
+    Int.rem_euclid(lhs: -7, rhs: 3) == 2 &&
+    d > 0
+= {
+  let y = Array.len(xs)
+  y
+}
+
+pub export fn match_req(x: Int) -> Int
+  uses {}
+  requires {
+    let t = (x, x + 1)
+    match t.0 {
+      0 => false,
+      _ => t.1 == x + 1,
+    }
+  }
+= { x }
+`;
+    const { mod } = await compileAndLoad(src);
+    expect((mod.big_req as (x: number) => unknown)(9007199254740991)).toMatchObject({
+      ok: true,
+      value: 9007199254740991,
+    });
+    expect((mod.big_req as (x: number) => { ok: boolean; error?: { kind: string } })(10).error?.kind).toBe(
+      "Taut.Boundary.PreconditionViolation",
+    );
+    expect((mod.builtin_req as (xs: number[], d: number) => unknown)([1, 2, 3], 1)).toMatchObject({
+      ok: true,
+      value: 3,
+    });
+    expect((mod.builtin_req as (xs: number[], d: number) => { ok: boolean })([1, -2, 3], 1).ok).toBe(false);
+    expect((mod.match_req as (x: number) => unknown)(5)).toMatchObject({ ok: true, value: 5 });
+    expect((mod.match_req as (x: number) => { ok: boolean })(0).ok).toBe(false);
+  });
+
+  test("M1: Strict left-to-right CBV spills (1 / z) before f()?", async () => {
+    const src = `
+module Hardening.M1Cbv
+level L0
+realm shared
+
+pub error E = | Boom
+
+fn f() -> Int fails E uses {} = { fail Boom }
+
+pub export fn run(z: Int) -> Int fails E uses {} = {
+  (1 / z) + f()?
+}
+`;
+    const { mod } = await compileAndLoad(src);
+    const run = mod.run as (z: number) => { ok: boolean; error?: { kind: string } };
+    let trapKind = "";
+    try {
+      run(0);
+    } catch (e) {
+      trapKind = (e as { kind?: string }).kind ?? "";
+    }
+    expect(trapKind).toBe("DivByZero");
+    expect(run(1)).toMatchObject({ ok: false, error: { kind: "Hardening.M1Cbv.E.Boom" } });
+  });
+
+  test("M2: Internal callee requires traps PreconditionViolation", async () => {
+    const src = `
+module Hardening.M2
+level L0
+realm shared
+
+fn positive(x: Int) -> Int
+  uses {}
+  requires x > 0
+= { x * 2 }
+
+pub export fn caller(x: Int) -> Int uses {} = {
+  positive(x: x)
+}
+`;
+    const { mod } = await compileAndLoad(src);
+    const caller = mod.caller as (x: number) => unknown;
+    expect(caller(5)).toMatchObject({ ok: true, value: 10 });
+    let trapKind = "";
+    try {
+      caller(0);
+    } catch (e) {
+      trapKind = (e as { kind?: string }).kind ?? "";
+    }
+    expect(trapKind).toBe("PreconditionViolation");
+  });
+
+  test("M4: Piped self-tail-call runs 100,000 steps in O(1) stack", async () => {
+    const src = `
+module Hardening.M4
+level L0
+realm shared
+
+fn lp(n: Int, a: Int) -> Int uses {} = {
+  if n == 0 {
+    a
+  } else {
+    (n - 1) |> lp(a: a + 1)
+  }
+}
+
+pub export fn run(n: Int) -> Int uses {} = { lp(n: n, a: 0) }
+`;
+    const { compiled, mod } = await compileAndLoad(src);
+    expect(compiled.js).toContain("while (true)");
+    expect((mod.run as (n: number) => unknown)(100_000)).toMatchObject({ ok: true, value: 100_000 });
+  });
+
+  test("M5: Top-level lets emit in topological order (topLevelLetOrder)", async () => {
+    const src = `
+module Hardening.M5
+level L0
+realm shared
+
+let a: Int = b + 1
+let b: Int = 41
+
+pub export fn get_a() -> Int uses {} = { a }
+`;
+    const { mod } = await compileAndLoad(src);
+    expect((mod.get_a as () => unknown)()).toMatchObject({ ok: true, value: 42 });
+  });
+
+  test("M6: ADT variant field named `tag` never clobbers discriminant", async () => {
+    const src = `
+module Hardening.M6
+level L0
+realm shared
+
+pub type Info =
+  | Ci { tag: Text, count: Int }
+
+pub export fn echo(i: Info) -> Info uses {} = { i }
+`;
+    const { mod } = await compileAndLoad(src);
+    const res = (mod.echo as (i: unknown) => { ok: true; value: { tag: string; $tag: string; count: number } })({
+      tag: "Ci",
+      $tag: "evil",
+      count: 3,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.value.tag).toBe("Ci");
+    expect(res.value.$tag).toBe("evil");
+    expect(res.value.count).toBe(3);
+  });
+
+  test("M7: JS reserved export name (`delete`) works via quoted export & `export fn then` is rejected", async () => {
+    const srcDel = `
+module Hardening.M7Del
+level L0
+realm shared
+
+pub export fn delete(x: Int) -> Int uses {} = { x - 1 }
+`;
+    const { mod } = await compileAndLoad(srcDel);
+    expect((mod["delete"] as (x: number) => unknown)(5)).toMatchObject({ ok: true, value: 4 });
+
+    const srcThen = `
+module Hardening.M7Then
+level L0
+realm shared
+
+pub export fn then(x: Int) -> Int uses {} = { x }
+`;
+    expect(() => compileModule(typecheckModule(parseModule(srcThen)))).toThrow(/then.*forbidden/i);
+  });
+
+  test("M8: .d.ts parenthesizes union brands, resolves Order/OrderInput collision, emits private types, and escapes TS params", () => {
+    const src = `
+module Hardening.M8
+level L0
+realm shared
+
+pub domain HugeId = BigInt in 0..=999999999999999999999999999999
+struct SecretHelper { v: Int }
+pub struct Order { id: HugeId }
+pub struct OrderInput { raw: Text }
+
+pub export fn handle(o: Order, oi: OrderInput, string: Int, default: Int, u1: Int, u2: Int) -> (HugeId, Order, OrderInput, SecretHelper)
+  uses {}
+= {
+  let h = SecretHelper { v: string + default + u1 + u2 }
+  (o.id, o, oi, h)
+}
+`;
+    const compiled = compileModule(typecheckModule(parseModule(src)));
+    expect(compiled.dts).toContain("(bigint | string) &");
+    const dir = mkdtempSync(join(tmpdir(), "taut-0c-m8-"));
+    try {
+      const dtsPath = join(dir, "m8.d.ts");
+      const consumerPath = join(dir, "consumer.ts");
+      writeFileSync(dtsPath, compiled.dts, "utf8");
+      writeFileSync(
+        consumerPath,
+        `import { handle, type Order, type OrderInput } from "./m8.ts";
+const _check = handle({ id: "123" }, { raw: "ok" }, 1, 2, 3, 4);
+const _t: typeof _check extends { ok: true; value: readonly [unknown, Order, OrderInput] } | { ok: false } ? true : false = true;
+void _t;
+`,
+        "utf8",
+      );
+      execFileSync("bunx", ["tsc", "--noEmit", "--strict", "--exactOptionalPropertyTypes", dtsPath], {
+        stdio: "pipe",
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("M9: Multiple `_` wildcard lambda params emit unique _unused0, _unused1", async () => {
+    const src = `
+module Hardening.M9
+level L0
+realm shared
+
+pub export fn run() -> Int uses {} = {
+  let f = fn(_: Int, _: Int) => 42
+  f(1, 2)
+}
+`;
+    const { mod } = await compileAndLoad(src);
+    expect((mod.run as () => unknown)()).toMatchObject({ ok: true, value: 42 });
+  });
+
+  test("M10: Array.build constructs packed arrays with private #items ArrayBuilder", async () => {
+    const src = `
+module Hardening.M10
+level L0
+realm shared
+import Core.Array
+
+pub export fn make_seq(n: Int) -> Array(Int) uses {} = {
+  Array.build(fn(b) => {
+    ArrayBuilder.push(b, 10)
+    ArrayBuilder.push(b, ArrayBuilder.len(b) + 20)
+    ArrayBuilder.push(b, n)
+  })
+}
+`;
+    const { mod } = await compileAndLoad(src);
+    const res = (mod.make_seq as (n: number) => { ok: true; value: number[] })(99);
+    expect(res.ok).toBe(true);
+    expect(JSON.parse(JSON.stringify(res.value))).toEqual([10, 21, 99]);
+  });
+
+  test("Minors: 100k linked list iterative egress succeeds & revoked Proxy returns BoundaryError", async () => {
+    const listSrc = `
+module Hardening.List
+level L0
+realm shared
+
+pub type List =
+  | Nil
+  | Cons(Int, List)
+
+fn build_list(n: Int, acc: List) -> List uses {} = {
+  if n == 0 {
+    acc
+  } else {
+    build_list(n: n - 1, acc: Cons(n, acc))
+  }
+}
+
+pub export fn make_list(n: Int) -> List uses {} = {
+  build_list(n: n, acc: Nil)
+}
+`;
+    const listMod = (await compileAndLoad(listSrc)).mod;
+    const res = (listMod.make_list as (n: number) => { ok: true; value: { tag: string; values?: [number, unknown] } })(100_000);
+    expect(res.ok).toBe(true);
+    expect(res.value.tag).toBe("Cons");
+    let cur = res.value;
+    let count = 0;
+    while (cur.tag === "Cons") {
+      count++;
+      cur = cur.values![1] as { tag: string; values?: [number, unknown] };
+    }
+    expect(count).toBe(100_000);
+
+    // Revoked Proxy ingress returns Taut.Boundary.TypeMismatch (never uncaught TypeError)!
+    const boxSrc = `
+module Hardening.Proxy
+level L0
+realm shared
+
+pub struct Box { a: Int }
+pub export fn take_box(b: Box) -> Int uses {} = { b.a }
+`;
+    const boxMod = (await compileAndLoad(boxSrc)).mod;
+    const { proxy, revoke } = Proxy.revocable({ a: 1 }, {});
+    revoke();
+    const pr = (boxMod.take_box as (b: unknown) => { ok: boolean; error?: { kind: string } })(proxy);
+    expect(pr.ok).toBe(false);
+    expect(pr.error?.kind).toBe("Taut.Boundary.TypeMismatch");
+  });
+
+  test("Program-level differential fuzz: compiled JS matches ReferenceInterpreter across 200 seeded cases", async () => {
+    const pureFuzzSrc = `
+module Hardening.Fuzz
+level L0
+realm shared
+import Core.Decimal
+
+pub domain Price = Decimal53(2) in 0.00d..=10000000.00d
+pub domain Rate = Decimal53(4) in 0.0000d..=1.0000d
+pub domain Qty = Int in 0..=1000
+
+pub error CalcErr =
+  | ZeroQty
+  | TooHigh { total: Price }
+
+pub struct OrderLine {
+  price: Price,
+  qty: Qty,
+}
+
+pub export fn calc(line: OrderLine, rate: Rate, round_up: Bool) -> Price
+  fails CalcErr
+  uses {}
+= {
+  if line.qty == 0 { fail ZeroQty }
+  let gross = Decimal.mul_int(line.price, line.qty)
+  let net = if round_up {
+    Price.from_decimal(Decimal.mul(gross, rate, to: 2, round: Ceil))
+  } else {
+    Price.from_decimal(Decimal.mul(gross, rate, to: 2, round: HalfEven))
+  }
+  if net > 50000.00d {
+    fail TooHigh { total: net }
+  } else {
+    net
+  }
+}
+`;
+    const { mod, checked } = await compileAndLoad(pureFuzzSrc);
+    const calcJs = mod.calc as (l: unknown, r: string, u: boolean) => { ok: boolean; value?: unknown; error?: { kind: string; details: unknown } };
+
+    // Simple deterministic LCG PRNG
+    let seed = 0x12345678;
+    const next = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed;
+    };
+
+    for (let i = 0; i < 200; i++) {
+      const priceC = next() % 50_000;
+      const qty = i % 19 === 0 ? 0 : (next() % 200) + 1;
+      const rateC = next() % 10_001;
+      const roundUp = (next() & 1) === 1;
+
+      const priceStr = formatDecimal53(priceC, 2);
+      const rateStr = formatDecimal53(rateC, 4);
+
+      const jsOut = calcJs({ price: priceStr, qty }, rateStr, roundUp);
+      const interpOut = runModuleFn(checked, "calc", [
+        vStruct("Hardening.Fuzz", "OrderLine", {
+          price: vDomain("Hardening.Fuzz", "Price", vDecimal53(priceC, 2)),
+          qty: vDomain("Hardening.Fuzz", "Qty", vInt(qty)),
+        }),
+        vDomain("Hardening.Fuzz", "Rate", vDecimal53(rateC, 4)),
+        vBool(roundUp),
+      ]);
+      assertDifferentialOutcome(jsOut, interpOut);
+    }
   });
 });

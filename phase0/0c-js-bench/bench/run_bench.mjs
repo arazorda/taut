@@ -1,18 +1,20 @@
 /**
- * Taut Phase 0C — V8 (Node v26+) & JSC (Bun 1.4+) Performance Benchmark Suite.
+ * Taut Phase 0C — V8 (Node v26+) & JSC (Bun 1.4+) Fair Isolated Benchmark Suite.
  *
- * Compares Taut-emitted ES Modules against hand-written exact-arithmetic validated JS
- * across all 3 verified cores (`ledger`, `inventory`, `invoice`):
- *   1. Public validated facade (`export fn`): full hostile-boundary validation, canonical
- *      decimal codec, invariants, `requires`, exact arithmetic, and copy-on-egress freeze.
- *   2. Module-internal fast path (`_fn$raw`, strictly module-private — NEVER exported!):
- *      measured via an in-module Taut tail-recursive batch loop vs hand-written internal JS.
+ * Improvements (Opus P1 Audit):
+ * - Isolates EVERY workload in its own fresh child process (`--worker <id>`) to eliminate
+ *   cross-workload GC/eden/JIT interference.
+ * - Varies inputs across iterations via a 64-entry ring buffer (`pool[i & 63]`) so neither
+ *   V8 TurboFan nor JSC FTL can constant-fold or cache a single input.
+ * - Reports BOTH hardened (`Object.freeze` ON, default) AND no-freeze comparison columns.
+ * - Enforces explicit pass/fail gates (facade <= 1.25x, internal <= 2.00x) and exits non-zero on failure.
  *
  * Run on both engines:
  *   node phase0/0c-js-bench/bench/run_bench.mjs
  *   bun  phase0/0c-js-bench/bench/run_bench.mjs
  */
 
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -22,28 +24,21 @@ import { parseModule } from "../../0a-kernel/src/parser.ts";
 import { typecheckModule } from "../../0a-kernel/src/typecheck.ts";
 import { compileModule } from "../src/codegen.ts";
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
 const CORES_DIR = join(__dirname, "../../0b-verify/cores");
 
-// ============================================================================
-// Compile & Load Taut Cores + In-Module Internal-Fast-Path Batch Harnesses
-// ============================================================================
+const FACADE_GATE = 1.25;
+const INTERNAL_GATE = 2.0;
 
-async function compileAndImport(src) {
-  const ast = parseModule(src);
-  const checked = typecheckModule(ast);
-  const compiled = compileModule(checked);
-  const url = `data:text/javascript;base64,${Buffer.from(compiled.js, "utf8").toString("base64")}`;
-  const mod = await import(url);
-  return { compiled, mod };
-}
+// ============================================================================
+// Core Sources & In-Module Internal-Fast-Path Batch Harnesses
+// ============================================================================
 
 const ledgerSrc = readFileSync(join(CORES_DIR, "ledger.tt"), "utf8");
 const inventorySrc = readFileSync(join(CORES_DIR, "inventory.tt"), "utf8");
 const invoiceSrc = readFileSync(join(CORES_DIR, "invoice.tt"), "utf8");
 
-// Pure Taut batch wrappers appended inside the same module so internal calls hit
-// strictly module-private `_fn$<name>$raw` directly (zero boundary overhead, NEVER exported!).
 const ledgerBatchSrc = `${ledgerSrc}
 
 fn bench_loop(n: Int, from: Account, to: Account, amount: Usd) -> (Account, Account)
@@ -112,6 +107,20 @@ pub export fn bench_internal(n: Int, items: Array(LineItem), tax_rate: TaxRate) 
   bench_loop(n: n, items: items, tax_rate: tax_rate, acc: init)
 }
 `;
+
+function stripFreeze(js) {
+  return js.replace(/Object\.freeze\(([^)]+)\)/g, "($1)");
+}
+
+async function compileAndImport(src, noFreeze = false) {
+  const ast = parseModule(src);
+  const checked = typecheckModule(ast);
+  const compiled = compileModule(checked);
+  const js = noFreeze ? stripFreeze(compiled.js) : compiled.js;
+  const url = `data:text/javascript;base64,${Buffer.from(js, "utf8").toString("base64")}`;
+  const mod = await import(url);
+  return { compiled, mod };
+}
 
 // ============================================================================
 // Hand-Written Exact-Arithmetic Validated JS Baselines (Apples-to-Apples)
@@ -200,7 +209,9 @@ function handRoundHalfEvenBig(n, d) {
   return q % 2n === 0n ? q : r > 0n ? q + 1n : q - 1n;
 }
 
-// --- Hand-written Ledger ---
+const maybeFreeze = (o, useFreeze) => (useFreeze ? Object.freeze(o) : o);
+
+// --- Ledger ---
 const USD_MAX = 10_000_000_000_000;
 
 function handTransferRaw(from, to, amount) {
@@ -215,61 +226,73 @@ function handTransferRaw(from, to, amount) {
   ];
 }
 
-function handTransferValidated(from, to, amount) {
-  if (
-    typeof from !== "object" || from === null || Array.isArray(from) ||
-    Object.hasOwn(from, "__proto__") ||
-    !Object.hasOwn(from, "id") || !Object.hasOwn(from, "balance") || !Object.hasOwn(from, "frozen")
-  ) {
-    return Object.freeze({ ok: false, error: Object.freeze({ kind: "Taut.Boundary.TypeMismatch" }) });
-  }
-  const fId = from.id;
-  const fBalRaw = from.balance;
-  const fFrz = from.frozen;
-  if (typeof fId !== "string" || fId.length === 0 || fId.length > 16_777_216 || !fId.isWellFormed()) {
-    return Object.freeze({ ok: false, error: Object.freeze({ kind: "Taut.Boundary.InvalidUtf16" }) });
-  }
-  const fBal = handParseDec53(fBalRaw, 2, 0, USD_MAX);
-  if (fBal === null || typeof fFrz !== "boolean") {
-    return Object.freeze({ ok: false, error: Object.freeze({ kind: "Taut.Boundary.InvalidDecimal" }) });
-  }
+function makeHandTransferValidated(useFreeze) {
+  const F = (o) => maybeFreeze(o, useFreeze);
+  return function handTransferValidated(from, to, amount) {
+    let fId, fBal, fFrz, tId, tBal, tFrz, amt;
+    try {
+      if (
+        typeof from !== "object" || from === null || Array.isArray(from) ||
+        Object.hasOwn(from, "__proto__") ||
+        !Object.hasOwn(from, "id") || !Object.hasOwn(from, "balance") || !Object.hasOwn(from, "frozen")
+      ) {
+        return F({ ok: false, error: F({ kind: "Taut.Boundary.TypeMismatch" }) });
+      }
+      fId = from.id;
+      const fBalRaw = from.balance;
+      fFrz = from.frozen;
+      if (typeof fId !== "string" || fId.length === 0 || fId.length > 16_777_216 || !fId.isWellFormed()) {
+        return F({ ok: false, error: F({ kind: "Taut.Boundary.InvalidUtf16" }) });
+      }
+      fBal = handParseDec53(fBalRaw, 2, 0, USD_MAX);
+      if (fBal === null || typeof fFrz !== "boolean") {
+        return F({ ok: false, error: F({ kind: "Taut.Boundary.InvalidDecimal" }) });
+      }
 
-  if (
-    typeof to !== "object" || to === null || Array.isArray(to) ||
-    Object.hasOwn(to, "__proto__") ||
-    !Object.hasOwn(to, "id") || !Object.hasOwn(to, "balance") || !Object.hasOwn(to, "frozen")
-  ) {
-    return Object.freeze({ ok: false, error: Object.freeze({ kind: "Taut.Boundary.TypeMismatch" }) });
-  }
-  const tId = to.id;
-  const tBalRaw = to.balance;
-  const tFrz = to.frozen;
-  if (typeof tId !== "string" || tId.length === 0 || tId.length > 16_777_216 || !tId.isWellFormed()) {
-    return Object.freeze({ ok: false, error: Object.freeze({ kind: "Taut.Boundary.InvalidUtf16" }) });
-  }
-  const tBal = handParseDec53(tBalRaw, 2, 0, USD_MAX);
-  if (tBal === null || typeof tFrz !== "boolean") {
-    return Object.freeze({ ok: false, error: Object.freeze({ kind: "Taut.Boundary.InvalidDecimal" }) });
-  }
+      if (
+        typeof to !== "object" || to === null || Array.isArray(to) ||
+        Object.hasOwn(to, "__proto__") ||
+        !Object.hasOwn(to, "id") || !Object.hasOwn(to, "balance") || !Object.hasOwn(to, "frozen")
+      ) {
+        return F({ ok: false, error: F({ kind: "Taut.Boundary.TypeMismatch" }) });
+      }
+      tId = to.id;
+      const tBalRaw = to.balance;
+      tFrz = to.frozen;
+      if (typeof tId !== "string" || tId.length === 0 || tId.length > 16_777_216 || !tId.isWellFormed()) {
+        return F({ ok: false, error: F({ kind: "Taut.Boundary.InvalidUtf16" }) });
+      }
+      tBal = handParseDec53(tBalRaw, 2, 0, USD_MAX);
+      if (tBal === null || typeof tFrz !== "boolean") {
+        return F({ ok: false, error: F({ kind: "Taut.Boundary.InvalidDecimal" }) });
+      }
 
-  const amt = handParseDec53(amount, 2, 0, USD_MAX);
-  if (amt === null || amt <= 0) {
-    return Object.freeze({ ok: false, error: Object.freeze({ kind: "Taut.Boundary.PreconditionViolation" }) });
-  }
-
-  if (fId === tId) return Object.freeze({ ok: false, error: Object.freeze({ kind: "Billing.Ledger.TransferError.SameAccount" }) });
-  if (fFrz) return Object.freeze({ ok: false, error: Object.freeze({ kind: "Billing.Ledger.TransferError.AccountFrozen" }) });
-  if (tFrz) return Object.freeze({ ok: false, error: Object.freeze({ kind: "Billing.Ledger.TransferError.AccountFrozen" }) });
-  if (fBal < amt) return Object.freeze({ ok: false, error: Object.freeze({ kind: "Billing.Ledger.TransferError.InsufficientFunds" }) });
-  if (tBal > USD_MAX - amt) return Object.freeze({ ok: false, error: Object.freeze({ kind: "Billing.Ledger.TransferError.BalanceLimitExceeded" }) });
-
-  return Object.freeze({
-    ok: true,
-    value: Object.freeze([
-      Object.freeze({ id: fId, balance: handFmtDec(fBal - amt, 2), frozen: fFrz }),
-      Object.freeze({ id: tId, balance: handFmtDec(tBal + amt, 2), frozen: tFrz }),
-    ]),
-  });
+      amt = handParseDec53(amount, 2, 0, USD_MAX);
+      if (amt === null) {
+        return F({ ok: false, error: F({ kind: "Taut.Boundary.InvalidDecimal" }) });
+      }
+    } catch {
+      return F({ ok: false, error: F({ kind: "Taut.Boundary.TypeMismatch" }) });
+    }
+    if (amt <= 0) {
+      return F({ ok: false, error: F({ kind: "Taut.Boundary.PreconditionViolation" }) });
+    }
+    const res = handTransferRaw(
+      { id: fId, balance: fBal, frozen: fFrz },
+      { id: tId, balance: tBal, frozen: tFrz },
+      amt,
+    );
+    if (!Array.isArray(res)) {
+      return F({ ok: false, error: F({ kind: `Billing.Ledger.TransferError.${res.fail}` }) });
+    }
+    return F({
+      ok: true,
+      value: F([
+        F({ id: res[0].id, balance: handFmtDec(res[0].balance, 2), frozen: res[0].frozen }),
+        F({ id: res[1].id, balance: handFmtDec(res[1].balance, 2), frozen: res[1].frozen }),
+      ]),
+    });
+  };
 }
 
 function handTransferInternalBatch(n, from, to, amount) {
@@ -277,140 +300,147 @@ function handTransferInternalBatch(n, from, to, amount) {
   let t = to;
   for (let i = 0; i < n; i++) {
     const r1 = handTransferRaw(f, t, amount);
-    if (r1.fail) return r1;
     const r2 = handTransferRaw(r1[1], r1[0], amount);
-    if (r2.fail) return r2;
     f = r2[1];
     t = r2[0];
   }
   return [f, t];
 }
 
-// --- Hand-written Inventory ---
-const UNITS_MAX = 1_000_000_000;
-const VERSION_MAX = 1_000_000_000_000;
+// --- Inventory ---
+const UNITS_MAX = 2_147_483_647;
 
 function handReserveRaw(row, expectedVersion, qty) {
   if (row.version !== expectedVersion) return { fail: "VersionConflict" };
   if (row.available < qty) return { fail: "InsufficientStock" };
-  if (row.version === VERSION_MAX) return { fail: "VersionLimitExceeded" };
-  const avail = row.available - qty;
-  const res = row.reserved + qty;
-  const ver = row.version + 1;
-  if (avail + res > UNITS_MAX) throw new Error("Invariant");
-  return { available: avail, reserved: res, version: ver };
+  if (row.version === UNITS_MAX) return { fail: "VersionLimitExceeded" };
+  return {
+    available: row.available - qty,
+    reserved: row.reserved + qty,
+    version: row.version + 1,
+  };
 }
 
-function handReserveValidated(row, expectedVersion, qty) {
-  if (
-    typeof row !== "object" || row === null || Array.isArray(row) ||
-    Object.hasOwn(row, "__proto__") ||
-    !Object.hasOwn(row, "available") || !Object.hasOwn(row, "reserved") || !Object.hasOwn(row, "version")
-  ) {
-    return Object.freeze({ ok: false, error: Object.freeze({ kind: "Taut.Boundary.TypeMismatch" }) });
-  }
-  const avail = row.available;
-  const res = row.reserved;
-  const ver = row.version;
-  if (
-    !Number.isSafeInteger(avail) || avail < 0 || avail > UNITS_MAX ||
-    !Number.isSafeInteger(res) || res < 0 || res > UNITS_MAX ||
-    !Number.isSafeInteger(ver) || ver < 0 || ver > VERSION_MAX ||
-    avail + res > UNITS_MAX
-  ) {
-    return Object.freeze({ ok: false, error: Object.freeze({ kind: "Taut.Boundary.InvariantViolation" }) });
-  }
-  if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 0 || expectedVersion > VERSION_MAX) {
-    return Object.freeze({ ok: false, error: Object.freeze({ kind: "Taut.Boundary.RangeError" }) });
-  }
-  if (!Number.isSafeInteger(qty) || qty <= 0 || qty > UNITS_MAX) {
-    return Object.freeze({ ok: false, error: Object.freeze({ kind: "Taut.Boundary.PreconditionViolation" }) });
-  }
-  if (ver !== expectedVersion) return Object.freeze({ ok: false, error: Object.freeze({ kind: "Inventory.Reserve.ReserveError.VersionConflict" }) });
-  if (avail < qty) return Object.freeze({ ok: false, error: Object.freeze({ kind: "Inventory.Reserve.ReserveError.InsufficientStock" }) });
-  if (ver === VERSION_MAX) return Object.freeze({ ok: false, error: Object.freeze({ kind: "Inventory.Reserve.ReserveError.VersionLimitExceeded" }) });
-  return Object.freeze({
-    ok: true,
-    value: Object.freeze({ available: avail - qty, reserved: res + qty, version: ver + 1 }),
-  });
+function makeHandReserveValidated(useFreeze) {
+  const F = (o) => maybeFreeze(o, useFreeze);
+  return function handReserveValidated(row, expectedVersion, qty) {
+    let av, rs, vr;
+    try {
+      if (
+        typeof row !== "object" || row === null || Array.isArray(row) ||
+        Object.hasOwn(row, "__proto__") ||
+        !Object.hasOwn(row, "available") || !Object.hasOwn(row, "reserved") || !Object.hasOwn(row, "version")
+      ) {
+        return F({ ok: false, error: F({ kind: "Taut.Boundary.TypeMismatch" }) });
+      }
+      av = row.available;
+      rs = row.reserved;
+      vr = row.version;
+      if (
+        typeof av !== "number" || (av | 0) !== av || av < 0 ||
+        typeof rs !== "number" || (rs | 0) !== rs || rs < 0 ||
+        typeof vr !== "number" || (vr | 0) !== vr || vr < 0 ||
+        av + rs > UNITS_MAX
+      ) {
+        return F({ ok: false, error: F({ kind: "Taut.Boundary.RangeError" }) });
+      }
+      if (
+        typeof expectedVersion !== "number" || (expectedVersion | 0) !== expectedVersion || expectedVersion < 0 ||
+        typeof qty !== "number" || (qty | 0) !== qty || qty <= 0
+      ) {
+        return F({ ok: false, error: F({ kind: "Taut.Boundary.PreconditionViolation" }) });
+      }
+    } catch {
+      return F({ ok: false, error: F({ kind: "Taut.Boundary.TypeMismatch" }) });
+    }
+    const res = handReserveRaw({ available: av, reserved: rs, version: vr }, expectedVersion, qty);
+    if ("fail" in res) {
+      return F({ ok: false, error: F({ kind: `Inventory.Reserve.ReserveError.${res.fail}` }) });
+    }
+    return F({ ok: true, value: F(res) });
+  };
 }
 
 function handReserveInternalBatch(n, row, qty) {
   let cur = row;
   for (let i = 0; i < n; i++) {
     cur = handReserveRaw(cur, cur.version, qty);
-    if (cur.fail) return cur;
   }
   return cur;
 }
 
-// --- Hand-written Invoice ---
-const UNIT_PRICE_MAX = 100_000_000;
-const TAX_RATE_MAX = 3000;
-const INVOICE_USD_MAX = 1_000_000_000_000_000;
+// --- Invoice ---
+const INVOICE_MAX = 1_000_000_000_000_000;
+const TAX_RATE_MAX = 10_000;
 
 function handInvoiceRaw(items, taxRate) {
-  let subtotal = 0;
-  for (let i = 0, len = items.length; i < len; i++) {
+  let sub = 0;
+  for (let i = 0, n = items.length; i < n; i++) {
     const it = items[i];
-    const line = it.unit_price * it.qty;
-    if (line < 0 || line > INVOICE_USD_MAX) throw new Error("Bound");
-    subtotal += line;
-    if (subtotal > INVOICE_USD_MAX) throw new Error("Bound");
+    sub += it.unit_price * it.qty;
+    if (sub > INVOICE_MAX) throw new RangeError("InvoiceUsd overflow");
   }
-  const prod = subtotal * taxRate;
+  const prod = sub * taxRate;
   const tax =
-    prod >= -9007199254740991 && prod <= 9007199254740991
-      ? handRoundHalfEvenDiv(prod, 10000)
-      : Number(handRoundHalfEvenBig(BigInt(subtotal) * BigInt(taxRate), 10000n));
-  const grand = subtotal + tax;
-  if (grand > INVOICE_USD_MAX) throw new Error("Bound");
-  return { subtotal, tax, grand_total: grand };
+    prod >= -9_007_199_254_740_991 && prod <= 9_007_199_254_740_991
+      ? handRoundHalfEvenDiv(prod, 10_000)
+      : Number(handRoundHalfEvenBig(BigInt(sub) * BigInt(taxRate), 10_000n));
+  const grand = sub + tax;
+  if (grand > INVOICE_MAX) throw new RangeError("InvoiceUsd overflow");
+  return { subtotal: sub, tax, grand_total: grand };
 }
 
-function handInvoiceValidated(items, taxRateRaw) {
-  if (!Array.isArray(items) || items.length > 500) {
-    return Object.freeze({ ok: false, error: Object.freeze({ kind: "Taut.Boundary.PreconditionViolation" }) });
-  }
-  let bytes = 0;
-  const priv = [];
-  for (let i = 0, len = items.length; i < len; i++) {
-    if (!Object.hasOwn(items, i)) return Object.freeze({ ok: false, error: Object.freeze({ kind: "Taut.Boundary.SparseArray" }) });
-    const it = items[i];
-    if (
-      typeof it !== "object" || it === null || Array.isArray(it) ||
-      Object.hasOwn(it, "__proto__") ||
-      !Object.hasOwn(it, "sku") || !Object.hasOwn(it, "unit_price") || !Object.hasOwn(it, "qty")
-    ) {
-      return Object.freeze({ ok: false, error: Object.freeze({ kind: "Taut.Boundary.TypeMismatch" }) });
+function makeHandInvoiceValidated(useFreeze) {
+  const F = (o) => maybeFreeze(o, useFreeze);
+  return function handInvoiceValidated(items, taxRateRaw) {
+    const priv = [];
+    let taxRate;
+    try {
+      if (!Array.isArray(items) || items.length > 500) {
+        return F({ ok: false, error: F({ kind: "Taut.Boundary.PreconditionViolation" }) });
+      }
+      let bytes = 0;
+      for (let i = 0, n = items.length; i < n; i++) {
+        if (!Object.hasOwn(items, i)) return F({ ok: false, error: F({ kind: "Taut.Boundary.SparseArray" }) });
+        const it = items[i];
+        if (
+          typeof it !== "object" || it === null || Array.isArray(it) ||
+          Object.hasOwn(it, "__proto__") ||
+          !Object.hasOwn(it, "sku") || !Object.hasOwn(it, "unit_price") || !Object.hasOwn(it, "qty")
+        ) {
+          return F({ ok: false, error: F({ kind: "Taut.Boundary.TypeMismatch" }) });
+        }
+        const sku = it.sku;
+        const upRaw = it.unit_price;
+        const qty = it.qty;
+        if (typeof sku !== "string" || sku.length === 0 || !sku.isWellFormed()) {
+          return F({ ok: false, error: F({ kind: "Taut.Boundary.InvalidUtf16" }) });
+        }
+        bytes += sku.length * 2;
+        if (bytes > 33_554_432) return F({ ok: false, error: F({ kind: "Taut.Boundary.ByteLimitExceeded" }) });
+        const up = handParseDec53(upRaw, 2, 0, INVOICE_MAX);
+        if (up === null || typeof qty !== "number" || (qty | 0) !== qty || qty < 1 || qty > 100_000) {
+          return F({ ok: false, error: F({ kind: "Taut.Boundary.RangeError" }) });
+        }
+        priv.push({ sku, unit_price: up, qty });
+      }
+      taxRate = handParseDec53(taxRateRaw, 4, 0, TAX_RATE_MAX);
+      if (taxRate === null) {
+        return F({ ok: false, error: F({ kind: "Taut.Boundary.InvalidDecimal" }) });
+      }
+    } catch {
+      return F({ ok: false, error: F({ kind: "Taut.Boundary.TypeMismatch" }) });
     }
-    const sku = it.sku;
-    const priceRaw = it.unit_price;
-    const qty = it.qty;
-    if (typeof sku !== "string" || sku.length > 16_777_216 || !sku.isWellFormed()) {
-      return Object.freeze({ ok: false, error: Object.freeze({ kind: "Taut.Boundary.InvalidUtf16" }) });
-    }
-    bytes += sku.length * 2;
-    if (bytes > 33_554_432) return Object.freeze({ ok: false, error: Object.freeze({ kind: "Taut.Boundary.ByteLimitExceeded" }) });
-    const unit_price = handParseDec53(priceRaw, 2, 0, UNIT_PRICE_MAX);
-    if (unit_price === null || !Number.isSafeInteger(qty) || qty < 1 || qty > 10_000) {
-      return Object.freeze({ ok: false, error: Object.freeze({ kind: "Taut.Boundary.RangeError" }) });
-    }
-    priv.push({ sku, unit_price, qty });
-  }
-  const taxRate = handParseDec53(taxRateRaw, 4, 0, TAX_RATE_MAX);
-  if (taxRate === null) {
-    return Object.freeze({ ok: false, error: Object.freeze({ kind: "Taut.Boundary.InvalidDecimal" }) });
-  }
-  const res = handInvoiceRaw(priv, taxRate);
-  return Object.freeze({
-    ok: true,
-    value: Object.freeze({
-      subtotal: handFmtDec(res.subtotal, 2),
-      tax: handFmtDec(res.tax, 2),
-      grand_total: handFmtDec(res.grand_total, 2),
-    }),
-  });
+    const res = handInvoiceRaw(priv, taxRate);
+    return F({
+      ok: true,
+      value: F({
+        subtotal: handFmtDec(res.subtotal, 2),
+        tax: handFmtDec(res.tax, 2),
+        grand_total: handFmtDec(res.grand_total, 2),
+      }),
+    });
+  };
 }
 
 function handInvoiceInternalBatch(n, items, taxRate) {
@@ -422,35 +452,76 @@ function handInvoiceInternalBatch(n, items, taxRate) {
 }
 
 // ============================================================================
-// Benchmark Harness
+// Varied Input Ring-Buffer Pools (64 distinct inputs per workload)
 // ============================================================================
 
-let sink = 0;
+const POOL = 64;
+const fromPool = Array.from({ length: POOL }, (_, i) => ({
+  id: `acct-from-${String(i).padStart(3, "0")}`,
+  balance: `${10000 + i * 17}.00`,
+  frozen: false,
+}));
+const toPool = Array.from({ length: POOL }, (_, i) => ({
+  id: `acct-to-${String(i).padStart(3, "0")}`,
+  balance: `${500 + i * 11}.00`,
+  frozen: false,
+}));
+const amtPool = Array.from({ length: POOL }, (_, i) => `${100 + i}.${String((i * 13) % 100).padStart(2, "0")}`);
+const fromRawPool = fromPool.map((a) => ({ id: a.id, balance: Math.round(Number(a.balance) * 100), frozen: false }));
+const toRawPool = toPool.map((a) => ({ id: a.id, balance: Math.round(Number(a.balance) * 100), frozen: false }));
+const amtRawPool = amtPool.map((s) => Math.round(Number(s) * 100));
 
-function bench(name, fn, args, iterations, rounds = 7) {
-  // Compile a dedicated monomorphic direct-call loop per workload (passing fn & args
-  // directly rather than wrapping in a closure over `obj.mod.fn`) so V8 TurboFan /
-  // JSC FTL see the true steady-state cost of calling the exported function.
-  const warmupIters = Math.min(iterations, 50_000);
-  const paramNames = args.map((_, i) => `a${i}`);
-  const callArgs = paramNames.join(", ");
+const stockPool = Array.from({ length: POOL }, (_, i) => ({
+  available: 500_000 + i * 1000,
+  reserved: 1000 + i * 7,
+  version: 40 + i,
+}));
+const qtyPool = Array.from({ length: POOL }, (_, i) => (i % 10) + 1);
+const stockBatchPool = Array.from({ length: POOL }, (_, i) => ({
+  available: 500_000_000 + i * 100,
+  reserved: i * 10,
+  version: i,
+}));
+
+const invoicePool = Array.from({ length: 4 }, (_, p) =>
+  Array.from({ length: 50 }, (_, i) => ({
+    sku: `SKU-${String(p)}-${String(i).padStart(3, "0")}`,
+    unit_price: `${10 + ((i + p * 3) % 40)}.${String((i * 17 + p) % 100).padStart(2, "0")}`,
+    qty: ((i + p) % 5) + 1,
+  })),
+);
+const invoiceRawPool = invoicePool.map((arr) =>
+  arr.map((it) => ({
+    sku: it.sku,
+    unit_price: Math.round(Number(it.unit_price) * 100),
+    qty: it.qty,
+  })),
+);
+const taxPool = ["0.0825", "0.0750", "0.0900", "0.0625"];
+const taxRawPool = [825, 750, 900, 625];
+
+// ============================================================================
+// Worker Benchmark Runner (Single Workload per Child Process)
+// ============================================================================
+
+function measureLoop(fn, p0, p1, p2, mask, iterations, checkOk, rounds = 9) {
+  const warmup = Math.min(iterations, 40_000);
   const runner = new Function(
-    "fn",
-    "warmupIters",
-    "iterations",
-    "rounds",
-    "perf",
-    ...paramNames,
+    "fn", "p0", "p1", "p2", "mask", "warmup", "iterations", "rounds", "perf",
     `
     let s = 0;
-    for (let i = 0; i < warmupIters; i++) {
-      s ^= fn(${callArgs}).ok ? 1 : 0;
+    for (let i = 0; i < warmup; i++) {
+      const k = i & mask;
+      const r = fn(p0[k], p1[k], p2[k]);
+      s ^= (${checkOk}) ? 1 : 0;
     }
     const samples = [];
-    for (let r = 0; r < rounds; r++) {
+    for (let rd = 0; rd < rounds; rd++) {
       const t0 = perf.now();
       for (let i = 0; i < iterations; i++) {
-        s ^= fn(${callArgs}).ok ? 1 : 0;
+        const k = i & mask;
+        const r = fn(p0[k], p1[k], p2[k]);
+        s ^= (${checkOk}) ? 1 : 0;
       }
       samples.push(((perf.now() - t0) * 1_000_000) / iterations);
     }
@@ -458,34 +529,53 @@ function bench(name, fn, args, iterations, rounds = 7) {
     return { medianNs: samples[Math.floor(samples.length / 2)], s };
     `,
   );
-  const { medianNs, s } = runner(fn, warmupIters, iterations, rounds, performance, ...args);
-  sink ^= s;
-  const opsPerSec = Math.round(1_000_000_000 / medianNs);
-  return { name, medianNs, opsPerSec };
+  return runner(fn, p0, p1, p2, mask, warmup, iterations, rounds, performance);
 }
 
-function benchRawBatch(name, fn, args, checkExpr, iterations, rounds = 7) {
-  const warmupIters = Math.min(iterations, 100);
-  const paramNames = args.map((_, i) => `a${i}`);
-  const callArgs = paramNames.join(", ");
+function measureLoop2(fn, p0, p1, mask, iterations, checkOk, rounds = 9) {
+  const warmup = Math.min(iterations, 40_000);
   const runner = new Function(
-    "fn",
-    "warmupIters",
-    "iterations",
-    "rounds",
-    "perf",
-    ...paramNames,
+    "fn", "p0", "p1", "mask", "warmup", "iterations", "rounds", "perf",
     `
     let s = 0;
-    for (let i = 0; i < warmupIters; i++) {
-      const r = fn(${callArgs});
+    for (let i = 0; i < warmup; i++) {
+      const k = i & mask;
+      const r = fn(p0[k], p1[k]);
+      s ^= (${checkOk}) ? 1 : 0;
+    }
+    const samples = [];
+    for (let rd = 0; rd < rounds; rd++) {
+      const t0 = perf.now();
+      for (let i = 0; i < iterations; i++) {
+        const k = i & mask;
+        const r = fn(p0[k], p1[k]);
+        s ^= (${checkOk}) ? 1 : 0;
+      }
+      samples.push(((perf.now() - t0) * 1_000_000) / iterations);
+    }
+    samples.sort((a, b) => a - b);
+    return { medianNs: samples[Math.floor(samples.length / 2)], s };
+    `,
+  );
+  return runner(fn, p0, p1, mask, warmup, iterations, rounds, performance);
+}
+
+function measureBatch(fn, args, checkExpr, iterations, divisor, rounds = 9) {
+  const warmup = Math.min(iterations, 80);
+  const pNames = args.map((_, i) => `a${i}`);
+  const runner = new Function(
+    "fn", "warmup", "iterations", "rounds", "perf", ...pNames,
+    `
+    let s = 0;
+    for (let i = 0; i < warmup; i++) {
+      const r = fn(${pNames.join(", ")});
       s ^= (${checkExpr}) ? 1 : 0;
     }
     const samples = [];
-    for (let r = 0; r < rounds; r++) {
+    for (let rd = 0; rd < rounds; rd++) {
       const t0 = perf.now();
       for (let i = 0; i < iterations; i++) {
-        const r = fn(${callArgs});
+        const r = fn(${pNames.join(", ")});
         s ^= (${checkExpr}) ? 1 : 0;
       }
       samples.push(((perf.now() - t0) * 1_000_000) / iterations);
@@ -494,41 +584,130 @@ function benchRawBatch(name, fn, args, checkExpr, iterations, rounds = 7) {
     return { medianNs: samples[Math.floor(samples.length / 2)], s };
     `,
   );
-  const { medianNs, s } = runner(fn, warmupIters, iterations, rounds, performance, ...args);
-  sink ^= s;
-  const opsPerSec = Math.round(1_000_000_000 / medianNs);
-  return { name, medianNs, opsPerSec };
+  const res = runner(fn, warmup, iterations, rounds, performance, ...args);
+  return { medianNs: res.medianNs / divisor, s: res.s };
 }
 
-function formatRow(label, tautRes, handRes) {
-  const ratio = tautRes.medianNs / handRes.medianNs;
-  const pct = ((ratio - 1) * 100).toFixed(1);
-  const sign = ratio >= 1 ? "+" : "";
-  return [
-    label.padEnd(32),
-    `${tautRes.medianNs.toFixed(1)} ns`.padStart(11),
-    `${handRes.medianNs.toFixed(1)} ns`.padStart(11),
-    `${tautRes.opsPerSec.toLocaleString("en-US")} ops/s`.padStart(18),
-    `${ratio.toFixed(2)}x (${sign}${pct}%)`.padStart(18),
-  ].join(" | ");
+async function runWorker(id, noFreeze, side) {
+  const useFreeze = !noFreeze;
+  let res;
+
+  switch (id) {
+    case "ledger-facade": {
+      if (side === "taut") {
+        const mod = await compileAndImport(ledgerSrc, noFreeze);
+        res = measureLoop(mod.mod.transfer, fromPool, toPool, amtPool, POOL - 1, 150_000, "r.ok");
+      } else {
+        res = measureLoop(makeHandTransferValidated(useFreeze), fromPool, toPool, amtPool, POOL - 1, 150_000, "r.ok");
+      }
+      break;
+    }
+    case "inventory-facade": {
+      const vers = stockPool.map((r) => r.version);
+      if (side === "taut") {
+        const mod = await compileAndImport(inventorySrc, noFreeze);
+        res = measureLoop(mod.mod.reserve, stockPool, vers, qtyPool, POOL - 1, 250_000, "r.ok");
+      } else {
+        res = measureLoop(makeHandReserveValidated(useFreeze), stockPool, vers, qtyPool, POOL - 1, 250_000, "r.ok");
+      }
+      break;
+    }
+    case "invoice-facade": {
+      if (side === "taut") {
+        const mod = await compileAndImport(invoiceSrc, noFreeze);
+        res = measureLoop2(mod.mod.compute_totals, invoicePool, taxPool, 3, 15_000, "r.ok");
+      } else {
+        res = measureLoop2(makeHandInvoiceValidated(useFreeze), invoicePool, taxPool, 3, 15_000, "r.ok");
+      }
+      break;
+    }
+    case "ledger-internal": {
+      const N = 10_000;
+      if (side === "taut") {
+        const mod = await compileAndImport(ledgerBatchSrc, noFreeze);
+        res = measureBatch(mod.mod.bench_internal, [N, fromPool[0], toPool[0], "1.00"], "r.ok", 100, 2 * N);
+      } else {
+        res = measureBatch(handTransferInternalBatch, [N, fromRawPool[0], toRawPool[0], 100], "r[0].balance > 0", 100, 2 * N);
+      }
+      break;
+    }
+    case "inventory-internal": {
+      const N = 10_000;
+      if (side === "taut") {
+        const mod = await compileAndImport(inventoryBatchSrc, noFreeze);
+        res = measureBatch(mod.mod.bench_internal, [N, stockBatchPool[0], 1], "r.ok", 100, N);
+      } else {
+        res = measureBatch(handReserveInternalBatch, [N, stockBatchPool[0], 1], "r.version > 0", 100, N);
+      }
+      break;
+    }
+    case "invoice-internal": {
+      const N = 1_000;
+      if (side === "taut") {
+        const mod = await compileAndImport(invoiceBatchSrc, noFreeze);
+        res = measureBatch(mod.mod.bench_internal, [N, invoicePool[0], "0.0825"], "r.ok", 150, N);
+      } else {
+        res = measureBatch(handInvoiceInternalBatch, [N, invoiceRawPool[0], 825], "r.grand_total > 0", 150, N);
+      }
+      break;
+    }
+    default:
+      throw new Error(`Unknown worker workload: ${id}`);
+  }
+
+  console.log(JSON.stringify({ id, noFreeze, side, ns: res.medianNs, sink: res.s }));
 }
 
-async function main() {
+// ============================================================================
+// Parent Orchestrator (Spawns One Fresh Child Process per Workload)
+// ============================================================================
+
+const WORKLOADS = [
+  { id: "ledger-facade", label: "ledger.transfer (facade)", kind: "facade" },
+  { id: "inventory-facade", label: "inventory.reserve (facade)", kind: "facade" },
+  { id: "invoice-facade", label: "invoice.50 items (facade)", kind: "facade" },
+  { id: "ledger-internal", label: "ledger (internal fast path)", kind: "internal" },
+  { id: "inventory-internal", label: "inventory (internal fast path)", kind: "internal" },
+  { id: "invoice-internal", label: "invoice.50 (internal fast path)", kind: "internal" },
+];
+
+function spawnWorker(id, noFreeze, side) {
+  const args = [__filename, "--worker", id, "--side", side];
+  if (noFreeze) args.push("--no-freeze");
+  const out = execFileSync(process.execPath, args, { encoding: "utf8" }).trim();
+  const lastLine = out.split("\n").pop();
+  return JSON.parse(lastLine);
+}
+
+async function runParent() {
   const runtimeName =
     typeof Bun !== "undefined"
       ? `Bun ${Bun.version} (JSC)`
       : `Node ${process.version} (V8 ${process.versions.v8})`;
 
-  const [ledger, inventory, invoice, ledgerB, inventoryB, invoiceB] = await Promise.all([
+  // Sanity equivalence checks before spawning workers
+  const [ledger, inventory, invoice] = await Promise.all([
     compileAndImport(ledgerSrc),
     compileAndImport(inventorySrc),
     compileAndImport(invoiceSrc),
-    compileAndImport(ledgerBatchSrc),
-    compileAndImport(inventoryBatchSrc),
-    compileAndImport(invoiceBatchSrc),
   ]);
+  const cL1 = ledger.mod.transfer(fromPool[0], toPool[0], amtPool[0]);
+  const cL2 = makeHandTransferValidated(true)(fromPool[0], toPool[0], amtPool[0]);
+  if (!cL1.ok || !cL2.ok || cL1.value[0].balance !== cL2.value[0].balance) {
+    throw new Error("Ledger baseline mismatch!");
+  }
+  const cI1 = inventory.mod.reserve(stockPool[0], stockPool[0].version, qtyPool[0]);
+  const cI2 = makeHandReserveValidated(true)(stockPool[0], stockPool[0].version, qtyPool[0]);
+  if (!cI1.ok || !cI2.ok || cI1.value.version !== cI2.value.version) {
+    throw new Error("Inventory baseline mismatch!");
+  }
+  const cInv1 = invoice.mod.compute_totals(invoicePool[0], taxPool[0]);
+  const cInv2 = makeHandInvoiceValidated(true)(invoicePool[0], taxPool[0]);
+  if (!cInv1.ok || !cInv2.ok || cInv1.value.grand_total !== cInv2.value.grand_total) {
+    throw new Error("Invoice baseline mismatch!");
+  }
 
-  console.log(`\n=== Taut Phase 0C Benchmark — ${runtimeName} ===\n`);
+  console.log(`\n=== Taut Phase 0C Isolated Benchmark — ${runtimeName} ===\n`);
 
   console.log("Emitted Module Sizes (Self-Contained ESM):");
   for (const [name, obj] of [
@@ -544,96 +723,52 @@ async function main() {
     );
   }
 
-  // Test fixtures
-  const fromAcc = { id: "acct-from-001", balance: "10000.00", frozen: false };
-  const toAcc = { id: "acct-to-002", balance: "500.00", frozen: false };
-  const fromAccRaw = { id: "acct-from-001", balance: 1_000_000, frozen: false };
-  const toAccRaw = { id: "acct-to-002", balance: 50_000, frozen: false };
+  console.log(`\nIsolated Child-Process Results (median of 9 rounds, 64-entry varied input pool):`);
+  console.log(`Gates: facade <= ${FACADE_GATE.toFixed(2)}x | internal <= ${INTERNAL_GATE.toFixed(2)}x\n`);
+  console.log(
+    `${"Workload".padEnd(30)} | ${"Taut (frz)".padStart(10)} | ${"Hand (frz)".padStart(10)} | ${"Ratio".padStart(7)} | ${"No-Frz T/H".padStart(16)} | ${"Gate".padStart(6)}`,
+  );
+  console.log("-".repeat(94));
 
-  const stockRow = { available: 500_000, reserved: 1000, version: 42 };
-  const stockRowBatch = { available: 500_000_000, reserved: 0, version: 0 };
-
-  const invoice50 = Array.from({ length: 50 }, (_, i) => ({
-    sku: `SKU-${String(i).padStart(3, "0")}`,
-    unit_price: "19.99",
-    qty: (i % 5) + 1,
-  }));
-  const invoice50Raw = Array.from({ length: 50 }, (_, i) => ({
-    sku: `SKU-${String(i).padStart(3, "0")}`,
-    unit_price: 1999,
-    qty: (i % 5) + 1,
-  }));
-
-  // Verify exact equivalence before timing
-  const checkL1 = ledger.mod.transfer(fromAcc, toAcc, "125.50");
-  const checkL2 = handTransferValidated(fromAcc, toAcc, "125.50");
-  if (!checkL1.ok || !checkL2.ok || checkL1.value[0].balance !== checkL2.value[0].balance) {
-    throw new Error("Ledger baseline mismatch!");
-  }
-  const checkI1 = inventory.mod.reserve(stockRow, 42, 5);
-  const checkI2 = handReserveValidated(stockRow, 42, 5);
-  if (!checkI1.ok || !checkI2.ok || checkI1.value.version !== checkI2.value.version) {
-    throw new Error("Inventory baseline mismatch!");
-  }
-  const checkInv1 = invoice.mod.compute_totals(invoice50, "0.0825");
-  const checkInv2 = handInvoiceValidated(invoice50, "0.0825");
-  if (!checkInv1.ok || !checkInv2.ok || checkInv1.value.grand_total !== checkInv2.value.grand_total) {
-    throw new Error("Invoice baseline mismatch!");
+  let allPass = true;
+  let sink = 0;
+  for (const w of WORKLOADS) {
+    const gate = w.kind === "facade" ? FACADE_GATE : INTERNAL_GATE;
+    const tautFrz = spawnWorker(w.id, false, "taut");
+    const handFrz = spawnWorker(w.id, false, "hand");
+    const tautNf = spawnWorker(w.id, true, "taut");
+    const handNf = spawnWorker(w.id, true, "hand");
+    const ratio = tautFrz.ns / handFrz.ns;
+    const pass = ratio <= gate;
+    sink ^= tautFrz.sink ^ handFrz.sink ^ tautNf.sink ^ handNf.sink;
+    if (!pass) allPass = false;
+    const status = pass ? "PASS" : "FAIL";
+    const nfStr = `${tautNf.ns.toFixed(1)}/${handNf.ns.toFixed(1)}`;
+    console.log(
+      [
+        w.label.padEnd(30),
+        `${tautFrz.ns.toFixed(1)} ns`.padStart(10),
+        `${handFrz.ns.toFixed(1)} ns`.padStart(10),
+        `${ratio.toFixed(2)}x`.padStart(7),
+        nfStr.padStart(16),
+        status.padStart(6),
+      ].join(" | "),
+    );
   }
 
-  console.log("\nBenchmark Results (median of 7 rounds):");
-  console.log(
-    `${"Workload".padEnd(32)} | ${"Taut".padStart(11)} | ${"Hand-JS".padStart(11)} | ${"Taut Throughput".padStart(18)} | ${"Ratio (vs Hand)".padStart(18)}`,
-  );
-  console.log("-".repeat(102));
-
-  // 1. Public Validated Facades
-  const rLedPubTaut = bench("ledger.transfer (facade)", ledger.mod.transfer, [fromAcc, toAcc, "125.50"], 150_000);
-  const rLedPubHand = bench("ledger.transfer (hand)", handTransferValidated, [fromAcc, toAcc, "125.50"], 150_000);
-  console.log(formatRow("ledger.transfer (facade)", rLedPubTaut, rLedPubHand));
-
-  const rInvPubTaut = bench("inventory.reserve (facade)", inventory.mod.reserve, [stockRow, 42, 5], 250_000);
-  const rInvPubHand = bench("inventory.reserve (hand)", handReserveValidated, [stockRow, 42, 5], 250_000);
-  console.log(formatRow("inventory.reserve (facade)", rInvPubTaut, rInvPubHand));
-
-  const rTotPubTaut = bench("invoice.compute_totals 50 (fac)", invoice.mod.compute_totals, [invoice50, "0.0825"], 15_000);
-  const rTotPubHand = bench("invoice.compute_totals 50 (hand)", handInvoiceValidated, [invoice50, "0.0825"], 15_000);
-  console.log(formatRow("invoice.50 items (facade)", rTotPubTaut, rTotPubHand));
-
-  // 2. Module-Internal Fast Path (batch of 10,000 internal ops per call so facade amortizes to ~0%)
-  const N_INT = 10_000;
-  const rLedIntTaut = benchRawBatch("ledger internal (2x10k)", ledgerB.mod.bench_internal, [N_INT, fromAcc, toAcc, "1.00"], "r.ok", 100);
-  const rLedIntHand = benchRawBatch("ledger hand raw (2x10k)", handTransferInternalBatch, [N_INT, fromAccRaw, toAccRaw, 100], "r[0].balance > 0", 100);
-  console.log(
-    formatRow(
-      "ledger (internal fast path)",
-      { ...rLedIntTaut, medianNs: rLedIntTaut.medianNs / (2 * N_INT), opsPerSec: Math.round((rLedIntTaut.opsPerSec) * 2 * N_INT) },
-      { ...rLedIntHand, medianNs: rLedIntHand.medianNs / (2 * N_INT), opsPerSec: Math.round((rLedIntHand.opsPerSec) * 2 * N_INT) },
-    ),
-  );
-
-  const rInvIntTaut = benchRawBatch("inventory internal (10k)", inventoryB.mod.bench_internal, [N_INT, stockRowBatch, 1], "r.ok", 100);
-  const rInvIntHand = benchRawBatch("inventory hand raw (10k)", handReserveInternalBatch, [N_INT, stockRowBatch, 1], "r.version > 0", 100);
-  console.log(
-    formatRow(
-      "inventory (internal fast path)",
-      { ...rInvIntTaut, medianNs: rInvIntTaut.medianNs / N_INT, opsPerSec: Math.round(rInvIntTaut.opsPerSec * N_INT) },
-      { ...rInvIntHand, medianNs: rInvIntHand.medianNs / N_INT, opsPerSec: Math.round(rInvIntHand.opsPerSec * N_INT) },
-    ),
-  );
-
-  const N_INV = 1_000;
-  const rTotIntTaut = benchRawBatch("invoice 50 internal (1k)", invoiceB.mod.bench_internal, [N_INV, invoice50, "0.0825"], "r.ok", 200);
-  const rTotIntHand = benchRawBatch("invoice 50 hand raw (1k)", handInvoiceInternalBatch, [N_INV, invoice50Raw, 825], "r.grand_total > 0", 200);
-  console.log(
-    formatRow(
-      "invoice.50 (internal fast path)",
-      { ...rTotIntTaut, medianNs: rTotIntTaut.medianNs / N_INV, opsPerSec: Math.round(rTotIntTaut.opsPerSec * N_INV) },
-      { ...rTotIntHand, medianNs: rTotIntHand.medianNs / N_INV, opsPerSec: Math.round(rTotIntHand.opsPerSec * N_INV) },
-    ),
-  );
-
-  console.log(`\n(anti-DCE sink=${sink})\n`);
+  console.log(`\nOverall gate: ${allPass ? "PASS" : "FAIL"} (anti-DCE sink=${sink})\n`);
+  if (!allPass) {
+    process.exitCode = 1;
+  }
 }
 
-await main();
+const workerIdx = process.argv.indexOf("--worker");
+if (workerIdx !== -1) {
+  const id = process.argv[workerIdx + 1];
+  const sideIdx = process.argv.indexOf("--side");
+  const side = sideIdx !== -1 ? process.argv[sideIdx + 1] : "taut";
+  const noFreeze = process.argv.includes("--no-freeze");
+  await runWorker(id, noFreeze, side);
+} else {
+  await runParent();
+}
