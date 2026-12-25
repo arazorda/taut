@@ -54,3 +54,36 @@ Track every suspected compiler bug, stdlib gap/defect, ergonomics issue, or work
 - **Minimal Standalone Reproducer:**
   - `std.hash` provides BLAKE3, `Xxh64`, `WyHash`, `Fnv64`, and `crc32c`, but no SHA-256.
 - **Workaround Applied:** Implemented a pure-Blood FIPS 180-4 SHA-256 in `compiler/pkg/taut_base/src/hash.blood` (verified against NIST vectors and Node/Bun `crypto.createHash('sha256')` in `compiler/tests/diff_numerics.ts`). BLAKE3 is used for internal `.tmi` cache fingerprints.
+
+### BI-003: `if ... { s[a..b] } else { s.clone() }` rejected as `unsupported ownership` pointing at `s.clone()`
+- **Kind:** `bug` / `workaround`
+- **Status:** `open`
+- **Blood Version:** `blood 0.0.22 (#609f4152, store vintage #97d9c993)`
+- **OS:** macOS (Darwin 27.0.0 arm64)
+- **Location in `taut`:** `compiler/pkg/taut_core/src/module_graph.blood:102-119` (`normalize_rel_path`)
+- **Minimal Standalone Reproducer:**
+  ```blood
+  namespace bi003
+
+  pub fn f(p: view str) -> str {
+      let out = std.bytes.Bytes.new()
+      out.push_bytes(p)
+      let s: str = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+      if s.starts_with("./") {
+          s[2u64..s.len()]
+      } else {
+          s.clone()
+      }
+  }
+  ```
+- **Command & Observed Output:**
+  ```text
+  $ blood load . && blood check
+  [access] unsupported ownership: a value that is kept (stored, returned or moved on) must be owned, and copies are stated, never implicit: write `.clone()` where it is kept, `move x` if the caller gives it up, or return `-> view T` to hand back the parameter itself (bi003:bi003.f) at src/main.blood:10:9 (expr 21)
+    --> src/main.blood:10:9
+     |
+  10 |         s.clone()
+  error: 1 definition(s) refused
+  ```
+  (Even though `.clone()` is explicitly written on `s.clone()`, Blood reports `unsupported ownership` on the `else` branch — likely caused by the `then` branch slicing `s[2u64..s.len()]` in the tail `if` expression.)
+- **Workaround Applied:** Skipped leading `./` (or `.\`) directly in the byte-copying loop in `normalize_rel_path`, avoiding the `if` slice/clone return completely (and saving an allocation).

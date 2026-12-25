@@ -1,0 +1,201 @@
+namespace taut_core
+
+// Resolve diagnostics, module metadata, 1-to-1 path rules, fail-closed `realm` DAG,
+// and deterministic project file discovery for `taut_core`.
+
+pub struct ResolveDiag {
+    pub code: str,
+    pub file: str,
+    pub line: u32,
+    pub col: u32,
+    pub message: str,
+}
+
+pub fn ResolveDiag.new(
+    code: view str,
+    file: view str,
+    line: u32,
+    col: u32,
+    message: view str,
+) -> ResolveDiag {
+    ResolveDiag {
+        code: code.to_owned(),
+        file: file.to_owned(),
+        line,
+        col,
+        message: message.to_owned(),
+    }
+}
+
+pub struct ModuleExport {
+    pub name: str,
+    pub kind: str,
+    pub is_pub: bool,
+    pub is_cap: bool,
+    pub has_cap_realm: bool,
+    pub cap_realm: taut_syntax.Realm,
+    pub line: u32,
+    pub col: u32,
+}
+
+pub struct ResolvedModule {
+    pub name: str,
+    pub path: str,
+    pub level: taut_syntax.AssuranceLevel,
+    pub explicit_realm: bool,
+    pub effective_realm: taut_syntax.Realm,
+    pub imports: Vec<str>,
+    pub exports: Vec<str>,
+    pub decls: Vec<ModuleExport>,
+    pub span_line: u32,
+    pub span_col: u32,
+}
+
+pub struct ModuleGraph {
+    pub modules: Vec<ResolvedModule>,
+    pub topo_order: Vec<str>,
+    pub diagnostics: Vec<ResolveDiag>,
+}
+
+pub fn is_core_module(name: view str) -> bool {
+    name.starts_with("Core.") || name == "Core"
+}
+
+pub fn module_leaf_name(name: view str) -> view str {
+    let bytes: [u8] = name
+    let last_dot: u64 = 0u64
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 46u8 {
+            last_dot = i
+            found = true
+        }
+        i = i + 1u64
+    }
+    if found {
+        name[(last_dot + 1u64)..name.len()]
+    } else {
+        name
+    }
+}
+
+/// Converts `Billing.Ledger` -> `src/Billing/Ledger.tt`.
+pub fn expected_rel_path(name: view str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("src/")
+    let bytes: [u8] = name
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b == 46u8 {
+            out.push_byte(47u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.push_str(".tt")
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn normalize_rel_path(p: view str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = p
+    let i: u64 = 0u64
+    if bytes.len() >= 2u64 && bytes[0u64] == 46u8 && (bytes[1u64] == 47u8 || bytes[1u64] == 92u8) {
+        i = 2u64
+    }
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b == 92u8 {
+            out.push_byte(47u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Fail-closed effective realm: omitted `realm` defaults to `Server` (non-client-importable).
+pub fn effective_realm_of(hdr: taut_syntax.ModuleHeader) -> taut_syntax.Realm {
+    if hdr.has_realm {
+        hdr.realm
+    } else {
+        taut_syntax.Realm.Server
+    }
+}
+
+/// Legal import matrix (`SPEC.md` §5.1):
+///   shared -> shared
+///   client -> shared | client
+///   server -> shared | server
+pub fn realm_import_allowed(from_r: taut_syntax.Realm, to_r: taut_syntax.Realm) -> bool {
+    match from_r {
+        taut_syntax.Realm.Shared => to_r == taut_syntax.Realm.Shared,
+        taut_syntax.Realm.Client => to_r == taut_syntax.Realm.Shared || to_r == taut_syntax.Realm.Client,
+        taut_syntax.Realm.Server => to_r == taut_syntax.Realm.Shared || to_r == taut_syntax.Realm.Server,
+    }
+}
+
+pub fn cap_realm_compatible(mod_realm: taut_syntax.Realm, cap_realm: taut_syntax.Realm) -> bool {
+    realm_import_allowed(mod_realm, cap_realm)
+}
+
+pub fn sort_strs(mut xs: Vec<str>) {
+    // Simple deterministic insertion sort (module counts per project are small to moderate).
+    let n: u64 = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && xs[j] < xs[j - 1u64] {
+            let tmp: str = xs[j].clone()
+            xs[j] = xs[j - 1u64].clone()
+            xs[j - 1u64] = tmp
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+fn collect_tt_recursive(
+    abs_dir: view str,
+    rel_prefix: view str,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(abs_dir.to_owned())?
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e: view std.sys.DirEntry = entries[i]
+        let name: view str = e.name
+        if name == "." || name == ".." {
+            i = i + 1u64
+            continue
+        }
+        let child_abs: str = "${abs_dir}/${name}"
+        let child_rel: str = if rel_prefix.len() == 0u64 {
+            name.to_owned()
+        } else {
+            "${rel_prefix}/${name}"
+        }
+        if e.kind == std.sys.FileKind.Dir {
+            collect_tt_recursive(child_abs, child_rel, mut out)?
+        } else if name.ends_with(".tt") {
+            out.push(child_rel)
+        }
+        i = i + 1u64
+    }
+}
+
+/// Discovers all `.tt` files under `<root>/src`, returning sorted `src/...` relative paths.
+pub fn collect_tt_files(root: view str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = Vec.new()
+    let src_dir: str = "${root}/src"
+    if !std.sys.Fs.exists(src_dir)? {
+        return out
+    }
+    collect_tt_recursive(src_dir, "src", mut out)?
+    sort_strs(mut out)
+    out
+}

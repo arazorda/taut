@@ -1,0 +1,87 @@
+namespace taut_core
+
+fn has_diag(g: ModuleGraph, code: view str) -> bool {
+    let i: u64 = 0u64
+    while i < g.diagnostics.len() {
+        if g.diagnostics[i].code == code {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+test "resolve 3-module shared/server/client DAG with topo order and Core stdlib" {
+    let files: Vec<(str, str)> = Vec.new()
+    files.push(("src/App/Web.tt", "module App.Web\nlevel L1\nrealm client\nimport Domain.Money\nimport Core.Text\npub fn render(x: Int) -> Int = { x }\n"))
+    files.push(("src/App/Api.tt", "module App.Api\nlevel L2\nrealm server\nimport Domain.Money\npub fn serve(x: Int) -> Int = { x }\n"))
+    files.push(("src/Domain/Money.tt", "module Domain.Money\nlevel L3\nrealm shared\nimport Core.Text\npub domain Usd = Decimal53(2) in 0.00d..=100.00d\nfn helper() -> Int = { 0 }\n"))
+
+    let g: ModuleGraph = resolve_files(files)
+    assert(g.diagnostics.len() == 0u64)
+    assert(g.modules.len() == 3u64)
+    assert(g.topo_order.len() == 3u64)
+    assert(g.topo_order[0u64] == "Domain.Money")
+    assert(g.topo_order[1u64] == "App.Api")
+    assert(g.topo_order[2u64] == "App.Web")
+}
+
+test "fail-closed omitted realm defaults to server and blocks client import" {
+    let files: Vec<(str, str)> = Vec.new()
+    files.push(("src/Internal/Secret.tt", "module Internal.Secret\nlevel L2\npub fn tok() -> Int = { 1 }\n"))
+    files.push(("src/App/Ui.tt", "module App.Ui\nlevel L1\nrealm client\nimport Internal.Secret\npub fn v() -> Int = { 0 }\n"))
+    let g: ModuleGraph = resolve_files(files)
+    assert(has_diag(g, "RealmViolation"))
+    assert(!g.modules[1u64].explicit_realm)
+    assert(g.modules[1u64].effective_realm == taut_syntax.Realm.Server)
+}
+
+test "all illegal realm edges rejected" {
+    let cases: Vec<(str, str)> = Vec.new()
+    cases.push(("shared", "server"))
+    cases.push(("shared", "client"))
+    cases.push(("client", "server"))
+    cases.push(("server", "client"))
+    let i: u64 = 0u64
+    while i < cases.len() {
+        let fr: view str = cases[i].0
+        let to: view str = cases[i].1
+        let files: Vec<(str, str)> = Vec.new()
+        files.push(("src/A/One.tt", "module A.One\nlevel L2\nrealm ${fr}\nimport B.Two\npub fn x() -> Int = { 0 }\n"))
+        files.push(("src/B/Two.tt", "module B.Two\nlevel L2\nrealm ${to}\npub fn y() -> Int = { 1 }\n"))
+        let g: ModuleGraph = resolve_files(files)
+        assert(has_diag(g, "RealmViolation"))
+        i = i + 1u64
+    }
+}
+
+test "1-to-1 path mismatch and missing module" {
+    let files: Vec<(str, str)> = Vec.new()
+    files.push(("src/Wrong/Name.tt", "module Billing.Ledger\nlevel L3\nrealm shared\nimport Missing.Mod\n"))
+    let g: ModuleGraph = resolve_files(files)
+    assert(has_diag(g, "ModulePathMismatch"))
+    assert(has_diag(g, "ModuleNotFound"))
+}
+
+test "3-node import cycle emits exact trace" {
+    let files: Vec<(str, str)> = Vec.new()
+    files.push(("src/A.tt", "module A\nlevel L2\nrealm shared\nimport B\n"))
+    files.push(("src/B.tt", "module B\nlevel L2\nrealm shared\nimport C\n"))
+    files.push(("src/C.tt", "module C\nlevel L2\nrealm shared\nimport A\n"))
+    let g: ModuleGraph = resolve_files(files)
+    assert(has_diag(g, "ImportCycle"))
+    assert(g.topo_order.len() == 0u64)
+    assert(g.diagnostics[0u64].message.contains("A -> B -> C -> A"))
+}
+
+test "duplicate decl, ambiguous leaf qualifier, private access, and cap realm check" {
+    let files: Vec<(str, str)> = Vec.new()
+    files.push(("src/A/User.tt", "module A.User\nlevel L2\nrealm shared\npub fn get() -> Int = { 1 }\nfn secret() -> Int = { 2 }\n"))
+    files.push(("src/B/User.tt", "module B.User\nlevel L2\nrealm shared\npub fn get() -> Int = { 3 }\n"))
+    files.push(("src/App/Main.tt", "module App.Main\nlevel L1\nrealm client\nimport A.User\nimport B.User\npub cap BadDb in realm server\npub fn dup() -> Int = { User.get() }\npub fn dup() -> Int = { A.User.secret() }\n"))
+    let g: ModuleGraph = resolve_files(files)
+    assert(has_diag(g, "AmbiguousModuleQualifier"))
+    assert(has_diag(g, "PrivateSymbolAccess"))
+    assert(has_diag(g, "DuplicateDeclaration"))
+    assert(has_diag(g, "RealmViolation"))
+}
