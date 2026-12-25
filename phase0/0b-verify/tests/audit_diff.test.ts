@@ -1126,4 +1126,61 @@ pub fn f(xs: Array(Int), y: Y) -> Int requires Array.sum_by(xs, fn(x) => x + y.n
     const lock2 = buildModuleLock({ checkedModule: letApp(2) });
     expect(lock1.functions["f"]!.contractDepsHash).not.toBe(lock2.functions["f"]!.contractDepsHash);
   });
+
+  test("#196 regressions: qualified Lib.D.{max,min,zero} & direct local/imported LetDecl deps in contracts and invariants", async () => {
+    const { typecheckProgram } = await import("../../0a-kernel/src/typecheck.ts");
+    const { verifyProgram } = await import("../src/vcgen.ts");
+
+    const buildProg = (app: string, lib?: string) => {
+      const mod = (name: string, body: string) => parseModule(`module Demo.${name}\nlevel L3\nrealm shared\n${body}\n`);
+      const program = typecheckProgram(
+        lib ? [mod("Lib", lib), mod("App", `import Demo.Lib\n${app}`)] : [mod("App", app)],
+      );
+      return { program, moduleMap: program.modules, checkedModule: program.modules.get("Demo.App")! };
+    };
+
+    // 1. Qualified `Lib.D.max` / `.min` / `.zero`
+    for (const [field, oldRange, newRange, c] of [
+      ["max", "0..=1", "0..=2", 1],
+      ["min", "1..=2", "0..=2", 1],
+      ["zero", "0..=1", "0..=2", 0],
+    ] as const) {
+      const app = `fn cap(x: Int) -> Bool ensures outcome == Ok(Lib.D.${field} == ${c}) = Lib.D.${field} == ${c}\n@complete\npub fn f(x: Int) -> Int requires x <= 1 || !cap(x: x) ensures outcome == Ok(x) = x`;
+      const pL = buildProg(app, `pub domain D = Int in ${oldRange}`);
+      const pR = buildProg(app, `pub domain D = Int in ${newRange}`);
+      const [rL, rR] = await Promise.all([verifyProgram(pL.program), verifyProgram(pR.program)]);
+      const diff = await diffContracts(
+        { ...pL, verificationReport: rL.get("Demo.App")! },
+        { ...pR, verificationReport: rR.get("Demo.App")! },
+      );
+      expect(diff.verdict).toBe("BLOCKED");
+      expect(diff.functions[0]!.blockReasons).toContain("ContractDepChanged");
+    }
+
+    // 2. Direct local & imported `LetDecl` in `requires`
+    for (const imported of [false, true]) {
+      const side = (n: number) => {
+        const binding = `let lim: Int = ${n}`;
+        const clause = `x <= ${imported ? "Lib.lim" : "lim"}`;
+        const app = `@complete\npub fn f(x: Int) -> Int requires ${clause} ensures outcome == Ok(x) = x`;
+        return imported ? buildProg(app, `pub ${binding}`) : buildProg(`${binding}\n${app}`);
+      };
+      const la = buildModuleLock(side(1));
+      const lb = buildModuleLock(side(2));
+      expect(la.functions["f"]!.contractDepsHash).not.toBe(lb.functions["f"]!.contractDepsHash);
+    }
+
+    // 3. Direct local & imported `LetDecl` in struct `invariant`
+    const loc1 = buildProg(`let lim: Int = 1\npub struct Box { n: Int } invariant self.n <= lim`);
+    const loc2 = buildProg(`let lim: Int = 2\npub struct Box { n: Int } invariant self.n <= lim`);
+    const locDiff = await diffContracts(loc1, loc2);
+    expect(locDiff.verdict).toBe("BLOCKED");
+    expect(locDiff.functions[0]!.blockReasons).toContain("InvariantChanged");
+
+    const imp1 = buildProg(`pub struct Box { n: Int } invariant self.n <= Lib.lim`, `pub let lim: Int = 1`);
+    const imp2 = buildProg(`pub struct Box { n: Int } invariant self.n <= Lib.lim`, `pub let lim: Int = 2`);
+    const impDiff = await diffContracts(imp1, imp2);
+    expect(impDiff.verdict).toBe("BLOCKED");
+    expect(impDiff.functions[0]!.blockReasons).toContain("InvariantChanged");
+  });
 });
