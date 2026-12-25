@@ -346,10 +346,18 @@ pub fn lower_expr(mut m: CoreModule, ast: taut_syntax.Ast, expr_id: u32) -> Core
             while si < stmts.len {
                 let st: view taut_syntax.StmtNode = ast.stmts[(stmts.start + si).to_u64()]
                 match st.kind {
-                    taut_syntax.StmtKind.Let { pat, value, .. } => {
+                    taut_syntax.StmtKind.Let { pat, ty, value } => {
                         let pid = lower_pat(mut m, ast, pat)
                         let v = lower_expr(mut m, ast, value)
-                        lowered_stmts.push(CoreStmt.Let { pat_id: pid, ty: taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }, value: v })
+                        let lty: taut_typecheck.TypeId = if ty != taut_syntax.NO_ID {
+                            match m.let_ty_map.get_view(ty) {
+                                .Some(tv) => tv.to_owned(),
+                                .None => taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE },
+                            }
+                        } else {
+                            taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+                        }
+                        lowered_stmts.push(CoreStmt.Let { pat_id: pid, ty: lty, value: v })
                     }
                     taut_syntax.StmtKind.Expr { expr } => {
                         let ex = lower_expr(mut m, ast, expr)
@@ -403,7 +411,68 @@ pub fn lower_expr(mut m: CoreModule, ast: taut_syntax.Ast, expr_id: u32) -> Core
             CoreExpr.Lambda { params: lps, ret_ty: taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }, body: b }
         }
     }
-    m.push_expr(move ce)
+    let cid: CoreId = m.push_expr(move ce)
+    if expr_id.to_u64() < m.src_expr_tys.len() {
+        m.expr_tys[cid.raw.to_u64()] = m.src_expr_tys[expr_id.to_u64()]
+    }
+    cid
+}
+
+fn preindex_let_ann_types(
+    mut m: CoreModule,
+    ast: taut_syntax.Ast,
+    mod_idx: u32,
+    mut env: taut_typecheck.TypeEnv,
+) {
+    let ti: u64 = 0u64
+    while ti < ast.types.len() {
+        match ast.types[ti].kind {
+            taut_syntax.TypeKind.Named { path, .. } => {
+                let ps: str = taut_syntax.Ast.path_str(ast, path)
+                let resolved: u32 = taut_typecheck.NO_TYPE
+                if ps == "Int" { resolved = taut_typecheck.TY_INT.raw }
+                else if ps == "Int32" { resolved = taut_typecheck.TY_INT32.raw }
+                else if ps == "WrapInt32" { resolved = taut_typecheck.TY_WRAP_INT32.raw }
+                else if ps == "BigInt" { resolved = taut_typecheck.TY_BIGINT.raw }
+                else if ps == "Bool" { resolved = taut_typecheck.TY_BOOL.raw }
+                else if ps == "Text" { resolved = taut_typecheck.TY_TEXT.raw }
+                else if ps == "StaticText" { resolved = taut_typecheck.TY_STATIC_TEXT.raw }
+                else if ps == "Float64" { resolved = taut_typecheck.TY_FLOAT64.raw }
+                else if ps == "FiniteFloat" { resolved = taut_typecheck.TY_FINITE_FLOAT.raw }
+                else {
+                    // Check module domains (local and imported).
+                    let di: u64 = 0u64
+                    while di < env.domains.len() {
+                        let d: view taut_typecheck.DomainInfo = env.domains[di]
+                        let qn: str = "${env.modules[d.mod_idx.to_u64()].name}.${d.name}"
+                        if (d.mod_idx == mod_idx && d.name == ps) || qn == ps {
+                            resolved = env.pool.mk_domain(d.def, false).raw
+                            break
+                        }
+                        di = di + 1u64
+                    }
+                    if resolved == taut_typecheck.NO_TYPE {
+                        let si: u64 = 0u64
+                        while si < env.structs.len() {
+                            let s: view taut_typecheck.StructInfo = env.structs[si]
+                            let qn: str = "${env.modules[s.mod_idx.to_u64()].name}.${s.name}"
+                            if (s.mod_idx == mod_idx && s.name == ps) || qn == ps {
+                                let no_args: Vec<taut_typecheck.TypeId> = Vec.new()
+                                resolved = env.pool.mk_struct(s.def, no_args.view_of()).raw
+                                break
+                            }
+                            si = si + 1u64
+                        }
+                    }
+                }
+                if resolved != taut_typecheck.NO_TYPE {
+                    m.let_ty_map.insert(ti.to_u32(), taut_typecheck.TypeId { raw: resolved })
+                }
+            },
+            _ => (),
+        }
+        ti = ti + 1u64
+    }
 }
 
 /// Lowers all `fn` and top-level `let` declarations of a checked module into `CoreModule`.
@@ -411,9 +480,22 @@ pub fn lower_module(
     ast: taut_syntax.Ast,
     mod_name: view str,
     mod_idx: u32,
-    env: taut_typecheck.TypeEnv,
+    mut env: taut_typecheck.TypeEnv,
+) -> CoreModule {
+    lower_module_with_types(ast, mod_name, mod_idx, mut env, Vec.new())
+}
+
+pub fn lower_module_with_types(
+    ast: taut_syntax.Ast,
+    mod_name: view str,
+    mod_idx: u32,
+    mut env: taut_typecheck.TypeEnv,
+    expr_types: Vec<taut_typecheck.TypeId>,
 ) -> CoreModule {
     let m = CoreModule.new(mod_name)
+    m.src_expr_tys = expr_types.clone()
+    m.cur_env_mod_idx = mod_idx
+    preindex_let_ann_types(mut m, ast, mod_idx, mut env)
     let ti: u64 = 0u64
     while ti < ast.decls.len() {
         let td: view taut_syntax.TopDecl = ast.decls[ti]

@@ -670,24 +670,44 @@ async function runParent(binPath: string): Promise<void> {
   try {
     compileAllWithTautc(binPath, tautDir);
 
-    // Sanity equivalence checks before timing
+    // Sanity equivalence checks before timing (BOTH facade AND internal batch outputs!)
     const ledgerMod = await importTautMod(tautDir, "ledger", "Billing.Ledger");
     const cL1 = ledgerMod.transfer(fromPool[0], toPool[0], amtPool[0]);
     const cL2 = handTransferValidated(fromPool[0], toPool[0], amtPool[0]);
-    if (!cL1.ok || !cL2.ok || cL1.value[0].balance !== (cL2 as any).value[0].balance) {
-      throw new Error(`Ledger baseline mismatch: ${JSON.stringify({ cL1, cL2 })}`);
+    if (!cL1.ok || !cL2.ok || cL1.value[0].balance !== (cL2 as any).value[0].balance || cL1.value[1].balance !== (cL2 as any).value[1].balance) {
+      throw new Error(`Ledger facade mismatch: ${JSON.stringify({ cL1, cL2 })}`);
     }
+    const ledgerBatchMod = await importTautMod(tautDir, "ledger-batch", "Billing.Ledger");
+    const lb1 = ledgerBatchMod.bench_internal(10, fromPool[0], toPool[0], "1.00");
+    const lb2 = handTransferInternalBatch(10, fromRawPool[0]!, toRawPool[0]!, 100);
+    if (!lb1.ok || lb1.value[0].balance !== handFmtDec(lb2[0]!.balance, 2) || lb1.value[1].balance !== handFmtDec(lb2[1]!.balance, 2)) {
+      throw new Error(`Ledger internal batch mismatch: ${JSON.stringify({ lb1, lb2 })}`);
+    }
+
     const invMod = await importTautMod(tautDir, "inventory", "Inventory.Reserve");
     const cI1 = invMod.reserve(stockPool[0], stockPool[0]!.version, qtyPool[0]);
     const cI2 = handReserveValidated(stockPool[0], stockPool[0]!.version, qtyPool[0]);
-    if (!cI1.ok || !cI2.ok || cI1.value.version !== (cI2 as any).value.version) {
-      throw new Error(`Inventory baseline mismatch: ${JSON.stringify({ cI1, cI2 })}`);
+    if (!cI1.ok || !cI2.ok || cI1.value.version !== (cI2 as any).value.version || cI1.value.available !== (cI2 as any).value.available) {
+      throw new Error(`Inventory facade mismatch: ${JSON.stringify({ cI1, cI2 })}`);
     }
+    const invBatchMod = await importTautMod(tautDir, "inventory-batch", "Inventory.Reserve");
+    const ib1 = invBatchMod.bench_internal(10, stockBatchPool[0], 1);
+    const ib2 = handReserveInternalBatch(10, stockBatchPool[0]!, 1);
+    if (!ib1.ok || ib1.value.available !== ib2.available || ib1.value.reserved !== ib2.reserved || ib1.value.version !== ib2.version) {
+      throw new Error(`Inventory internal batch mismatch: ${JSON.stringify({ ib1, ib2 })}`);
+    }
+
     const invoiceMod = await importTautMod(tautDir, "invoice", "Billing.Invoice");
     const cInv1 = invoiceMod.compute_totals(invoicePool[0], taxPool[0]);
     const cInv2 = handInvoiceValidated(invoicePool[0], taxPool[0]);
-    if (!cInv1.ok || !cInv2.ok || cInv1.value.grand_total !== (cInv2 as any).value.grand_total) {
-      throw new Error(`Invoice baseline mismatch: ${JSON.stringify({ cInv1, cInv2 })}`);
+    if (!cInv1.ok || !cInv2.ok || cInv1.value.grand_total !== (cInv2 as any).value.grand_total || cInv1.value.tax !== (cInv2 as any).value.tax) {
+      throw new Error(`Invoice facade mismatch: ${JSON.stringify({ cInv1, cInv2 })}`);
+    }
+    const invoiceBatchMod = await importTautMod(tautDir, "invoice-batch", "Billing.Invoice");
+    const ivb1 = invoiceBatchMod.bench_internal(5, invoicePool[0], "0.0825");
+    const ivb2 = handInvoiceInternalBatch(5, invoiceRawPool[0]!, 825);
+    if (!ivb1.ok || ivb1.value.subtotal !== handFmtDec(ivb2.subtotal, 2) || ivb1.value.tax !== handFmtDec(ivb2.tax, 2) || ivb1.value.grand_total !== handFmtDec(ivb2.grand_total, 2)) {
+      throw new Error(`Invoice internal batch mismatch: ${JSON.stringify({ ivb1, ivb2 })}`);
     }
 
     console.log(`\n=== Taut Phase 1 Native-Blood JS Benchmark — ${runtimeName} ===\n`);

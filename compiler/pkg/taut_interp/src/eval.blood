@@ -235,6 +235,16 @@ pub fn Interp.new(
     path_to_ast: std.Map<str, u64>,
     check_contracts: bool,
 ) -> Interp {
+    Interp.new_with_reports(move env, asts, path_to_ast, Vec.new(), check_contracts)
+}
+
+pub fn Interp.new_with_reports(
+    move env: taut_typecheck.TypeEnv,
+    asts: Vec<taut_syntax.Ast>,
+    path_to_ast: std.Map<str, u64>,
+    reports: Vec<taut_typecheck.ModuleCheckReport>,
+    check_contracts: bool,
+) -> Interp {
     let modules: Vec<CoreModule> = Vec.with_capacity(env.modules.len())
     let mod_by_name: std.Map<str, u32> = std.Map.new()
     let domains: Vec<DomainRuntime> = Vec.new()
@@ -260,7 +270,20 @@ pub fn Interp.new(
             },
         }
         let ast: view taut_syntax.Ast = asts[ast_idx]
-        let cm: CoreModule = lower_module(ast, m.name, m_idx, env)
+        let mod_etys: Vec<taut_typecheck.TypeId> = Vec.new()
+        let rep_i: u64 = 0u64
+        while rep_i < reports.len() {
+            if reports[rep_i].name == m.name {
+                let ei_copy: u64 = 0u64
+                while ei_copy < reports[rep_i].expr_types.len() {
+                    mod_etys.push(reports[rep_i].expr_types[ei_copy])
+                    ei_copy = ei_copy + 1u64
+                }
+                break
+            }
+            rep_i = rep_i + 1u64
+        }
+        let cm: CoreModule = lower_module_with_types(ast, m.name, m_idx, mut env, mod_etys)
 
         // Register domains, structs, opaques, and their lowered invariants.
         let di: u64 = 0u64
@@ -939,10 +962,11 @@ fn Interp.call_fn(
     let cur_args: Vec<ValId> = Vec.with_capacity(args.len())
     let arg_ci: u64 = 0u64
     while arg_ci < args.len() { cur_args.push(args[arg_ci]); arg_ci = arg_ci + 1u64 }
-    let frame_env: u32 = rt.push_env(NO_VAL)
 
     while true {
-        // Coerce & bind arguments into the current frame (reused on TailBounce -> O(1) stack!).
+        // Fresh env frame per tail-call iteration so closures captured on earlier
+        // iterations retain their exact bindings (`Extra.tt:9`, `Loop.tt:13`).
+        let frame_env: u32 = rt.push_env(NO_VAL)
         if cur_args.len() != fparams.len() {
             rt.cur_mod_idx = prev_mod
             rt.cur_fn_idx = prev_fn
@@ -951,8 +975,6 @@ fn Interp.call_fn(
             rt.tail_fn_idx = prev_tfn
             fail InterpTrap.new(TrapKind.TypeError, "Arity mismatch: expected ${fparams.len()}, got ${cur_args.len()}")
         }
-        rt.envs[frame_env.to_u64()].names.truncate(0u64)
-        rt.envs[frame_env.to_u64()].vals.truncate(0u64)
         let ai: u64 = 0u64
         while ai < fparams.len() {
             let av: ValId = if ai < fptys.len() { rt.coerce_val_to_ty(cur_args[ai], fptys[ai])? } else { cur_args[ai] }
@@ -1412,6 +1434,7 @@ fn Interp.eval_binop(mut rt: Interp, op: taut_syntax.BinOp, lv: ValId, rv: ValId
                     else { fail InterpTrap.new(TrapKind.TypeError, "Unsupported Decimal53 operator") }
                 } catch {
                     InterpTrap { kind, message } => fail InterpTrap { kind, message },
+                    taut_base.NumError.IntOverflow => fail InterpTrap.new(TrapKind.DecimalOverflow, "Decimal53 overflow"),
                     e => fail InterpTrap.new(num_error_to_trap_kind(e), e.as_str()),
                 }
                 rt.vp.mk_dec53(rc, sa)
@@ -1861,6 +1884,39 @@ fn Interp.eval_expr(
             if rt.in_contract {
                 sig_ok(rt.vp.mk_math_int(parse_big_lit(raw)?))
             } else {
+                let ety: taut_typecheck.TypeId = if expr_id.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
+                    rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[expr_id.raw.to_u64()]
+                } else {
+                    taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+                }
+                let eff_ty: taut_typecheck.TypeId = ety
+                if eff_ty.raw != taut_typecheck.NO_TYPE {
+                    match rt.env.pool.kind(eff_ty) {
+                        taut_typecheck.TypeKind.Domain { def, .. } => {
+                            match rt.env.pool.get_domain_meta(def) {
+                                .Some(dm) => { eff_ty = dm.base_ty },
+                                .None => {},
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                if eff_ty.raw != taut_typecheck.NO_TYPE {
+                    match rt.env.pool.kind(eff_ty) {
+                        taut_typecheck.TypeKind.BigInt => return sig_ok(rt.vp.mk_bigint(parse_big_lit(raw)?)),
+                        taut_typecheck.TypeKind.WrapInt32 => {
+                            let bi: taut_base.BigInt = parse_big_lit(raw)?
+                            let m: taut_base.BigInt = taut_base.BigInt.from_u64(4294967296u64)
+                            let r: taut_base.BigInt = try { bi.div_rem_trunc(m)?.r } catch { std.Overflow { .. } => taut_base.BigInt.zero() }
+                            let v: i64 = try { r.to_i64_checked()? } catch { std.Overflow { .. } => 0i64 }
+                            if v >= 2147483648i64 { v = v - 4294967296i64 }
+                            if v < -2147483648i64 { v = v + 4294967296i64 }
+                            return sig_ok(rt.vp.mk_wrap32(v.to_i32()))
+                        },
+                        taut_typecheck.TypeKind.Int32 => return sig_ok(rt.vp.mk_int32(parse_i64_lit(raw)?)),
+                        _ => {},
+                    }
+                }
                 sig_ok(rt.vp.mk_int(parse_i64_lit(raw)?))
             }
         },
@@ -2820,15 +2876,11 @@ pub fn eval_files_json(
     args_json: view str,
     check_contracts: bool,
 ) -> (bool, str) {
-    let (env, asts, path_to_ast) = taut_typecheck.check_files_decls_reuse_asts(rel_paths.clone(), contents.clone())
-    if env.diagnostics.len() > 0u64 {
-        return (false, dump_eval_typecheck_err_json(env))
-    }
-    let tc_res = taut_typecheck.check_files(rel_paths, contents)
+    let (tc_res, asts, path_to_ast) = taut_typecheck.check_files_reuse_asts(rel_paths, contents)
     if tc_res.env.diagnostics.len() > 0u64 {
         return (false, dump_eval_typecheck_err_json(tc_res.env))
     }
-    let rt = Interp.new(tc_res.env, asts, path_to_ast, check_contracts)
+    let rt = Interp.new_with_reports(tc_res.env, asts, path_to_ast, tc_res.reports, check_contracts)
     // Split `<Module.Path>.<fn>` at the last `.`
     let last_dot: i64 = -1i64
     let i: u64 = 0u64

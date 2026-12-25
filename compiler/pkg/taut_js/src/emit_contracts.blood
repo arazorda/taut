@@ -125,23 +125,42 @@ fn find_param_idx(param_names: [str], target: view str) -> Option<u32> {
     Option.None
 }
 
+fn is_total_hoist_atom(ast: taut_syntax.Ast, expr_id: u32) -> bool {
+    if expr_id == taut_syntax.NO_ID { return true }
+    match ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.Paren { inner } => is_total_hoist_atom(ast, inner),
+        taut_syntax.ExprKind.BoolLit { .. } => true,
+        taut_syntax.ExprKind.IntLit { .. } => true,
+        taut_syntax.ExprKind.DecLit { .. } => true,
+        taut_syntax.ExprKind.StrLit { .. } => true,
+        taut_syntax.ExprKind.UnitLit => true,
+        taut_syntax.ExprKind.Var { .. } => true,
+        taut_syntax.ExprKind.PathExpr { .. } => true,
+        taut_syntax.ExprKind.Field { target, .. } => is_total_hoist_atom(ast, target),
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            trailing_block == taut_syntax.NO_ID && is_array_len_callee(ast, callee) && args.len == 1u32
+        },
+        _ => false,
+    }
+}
+
 fn collect_hoisted_caps_from_expr(
     ast: taut_syntax.Ast,
     expr_id: u32,
     fn_name: view str,
     param_names: [str],
     mut out: Vec<HoistedLenCap>,
-) {
-    if expr_id == taut_syntax.NO_ID { return }
+) -> bool {
+    if expr_id == taut_syntax.NO_ID { return true }
     match ast.exprs[expr_id.to_u64()].kind {
         taut_syntax.ExprKind.Paren { inner } => {
             collect_hoisted_caps_from_expr(ast, inner, fn_name, param_names, mut out)
         },
         taut_syntax.ExprKind.Binary { op, left, right } => {
             if op == taut_syntax.BinOp.And {
-                collect_hoisted_caps_from_expr(ast, left, fn_name, param_names, mut out)
-                collect_hoisted_caps_from_expr(ast, right, fn_name, param_names, mut out)
-                return
+                let left_ok: bool = collect_hoisted_caps_from_expr(ast, left, fn_name, param_names, mut out)
+                if !left_ok { return false }
+                return collect_hoisted_caps_from_expr(ast, right, fn_name, param_names, mut out)
             }
             // `Array.len(p) <= N` or `Array.len(p) < N`
             if op == taut_syntax.BinOp.LtEq || op == taut_syntax.BinOp.Lt {
@@ -165,13 +184,14 @@ fn collect_hoisted_caps_from_expr(
                                     },
                                     Option.None => {},
                                 }
+                                return true
                             },
                             Option.None => {},
                         }
                     },
                     Option.None => {},
                 }
-                return
+                return is_total_hoist_atom(ast, left) && is_total_hoist_atom(ast, right)
             }
             // Flipped: `N >= Array.len(p)` or `N > Array.len(p)`
             if op == taut_syntax.BinOp.GtEq || op == taut_syntax.BinOp.Gt {
@@ -195,20 +215,27 @@ fn collect_hoisted_caps_from_expr(
                                     },
                                     Option.None => {},
                                 }
+                                return true
                             },
                             Option.None => {},
                         }
                     },
                     Option.None => {},
                 }
+                return is_total_hoist_atom(ast, left) && is_total_hoist_atom(ast, right)
             }
+            if op == taut_syntax.BinOp.Eq || op == taut_syntax.BinOp.Neq {
+                return is_total_hoist_atom(ast, left) && is_total_hoist_atom(ast, right)
+            }
+            // Any arithmetic / partial operator stops hoisting of subsequent conjuncts!
+            false
         },
-        _ => {},
+        _ => is_total_hoist_atom(ast, expr_id),
     }
 }
 
 /// Phase 0D Astra Optimization: extracts static `requires Array.len(p) <= N` preconditions
-/// so they fire in O(1) BEFORE any deep ingress traversal or contract execution.
+/// that appear BEFORE any partial/trapping operation (`Flow.tt:17`).
 pub fn extract_hoisted_len_caps(
     ast: taut_syntax.Ast,
     fn_decl: view taut_syntax.FnDecl,
@@ -219,7 +246,9 @@ pub fn extract_hoisted_len_caps(
     let i: u32 = 0u32
     while i < fn_decl.req_clauses.len {
         let req_id: u32 = ast.id_pool[(fn_decl.req_clauses.start + i).to_u64()]
-        collect_hoisted_caps_from_expr(ast, req_id, fn_name, param_names, mut out)
+        if !collect_hoisted_caps_from_expr(ast, req_id, fn_name, param_names, mut out) {
+            break
+        }
         i = i + 1u32
     }
     out
@@ -250,6 +279,74 @@ pub fn emit_hoisted_len_checks(
         }
         i = i + 1u64
     }
+}
+
+/// Compact inline domain range check (for range-only domains with zero invariants)
+/// or call to `_checkDom$...` (for domains with invariants). Used at ALL 5 narrowing
+/// points (`emit_module.blood`, `emit_expr.blood`) without extra call overhead on hot paths.
+pub fn emit_inline_domain_check(
+    mut ctx: JsEmitCtx,
+    dom_info: view taut_typecheck.DomainInfo,
+    val_js: view str,
+) {
+    let is_big: bool = dom_info.base_str == "BigInt" || dom_info.base_str.starts_with("DecimalBig")
+    if dom_info.invariants_desc.len() > 0u64 {
+        let mod_name: view str = ctx.type_env.modules[dom_info.mod_idx.to_u64()].name
+        let mprefix: str = mangle_mod_prefix(mod_name)
+        ctx.emit_indent()
+        if dom_info.mod_idx == ctx.mod_idx {
+            ctx.emit_str("_checkDom$$${mprefix}$$${dom_info.name}(${val_js});\n")
+        } else {
+            ctx.emit_str("_M$$${mprefix}._checkDom$$${mprefix}$$${dom_info.name}(${val_js});\n")
+        }
+        return
+    }
+    let min_lit: str = if is_big { "${dom_info.min_str}n" } else { dom_info.min_str.clone() }
+    let max_lit: str = if is_big { "${dom_info.max_str}n" } else { dom_info.max_str.clone() }
+    ctx.emit_indent()
+    if dom_info.has_scale {
+        if is_big {
+            ctx.emit_str("if (${val_js} < ${min_lit} || ${val_js} > ${max_lit}) _trapBound(\"Domain ${dom_info.name} bound violated\");\n")
+        } else {
+            ctx.emit_str("if (${val_js} < ${min_lit} || ${val_js} > ${max_lit}) _trapDomDec(${val_js}, \"Domain ${dom_info.name} bound violated\");\n")
+        }
+    } else if dom_info.base_str == "Int32" {
+        ctx.emit_str("if (${val_js} < ${min_lit} || ${val_js} > ${max_lit}) _trapDomInt32(${val_js}, \"Domain ${dom_info.name} bound violated\");\n")
+    } else if dom_info.base_str == "BigInt" {
+        ctx.emit_str("if (${val_js} < ${min_lit} || ${val_js} > ${max_lit}) _trapBound(\"Domain ${dom_info.name} bound violated\");\n")
+    } else {
+        ctx.emit_str("if (${val_js} < ${min_lit} || ${val_js} > ${max_lit}) _trapDomInt(${val_js}, \"Domain ${dom_info.name} bound violated\");\n")
+    }
+}
+
+fn emit_contract_guard_line(
+    mut ctx: JsEmitCtx,
+    expr_id: u32,
+    trap_fn: view str,
+    msg: view str,
+) {
+    let prev_pending: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ctx.pending_stmts.len())
+    prev_pending.push_bytes(ctx.pending_stmts.view_of())
+    ctx.pending_stmts = std.bytes.Bytes.new()
+    let expr_js: str = capture_expr_js(mut ctx, expr_id)
+    let p_stmts: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ctx.pending_stmts.len())
+    p_stmts.push_bytes(ctx.pending_stmts.view_of())
+    ctx.pending_stmts = prev_pending
+    ctx.emit_indent()
+    ctx.emit_str("try {\n")
+    if p_stmts.len() > 0u64 {
+        ctx.out.push_bytes(p_stmts.view_of())
+    }
+    ctx.emit_indent()
+    ctx.emit_str("  if (!(")
+    ctx.emit_str(expr_js)
+    ctx.emit_str(")) ")
+    ctx.emit_str(trap_fn)
+    ctx.emit_str("(\"")
+    ctx.emit_str(msg)
+    ctx.emit_str("\");\n")
+    ctx.emit_indent()
+    ctx.emit_str("} catch (_e) { if (_e === _WD) _trapDivByZero(\"Division by zero\"); throw _e; }\n")
 }
 
 pub fn emit_domain_check_fn(
@@ -325,12 +422,7 @@ pub fn emit_domain_check_fn(
         let ii: u32 = 0u32
         while ii < dom_decl.invariants.len {
             let inv_id: u32 = ctx.ast.id_pool[(dom_decl.invariants.start + ii).to_u64()]
-            ctx.emit_indent()
-            ctx.emit_str("if (!(")
-            emit_expr_js(mut ctx, inv_id)
-            ctx.emit_str(")) _trapInvariant(\"Domain invariant violated: ")
-            ctx.emit_str(dom_info.name)
-            ctx.emit_str("\");\n")
+            emit_contract_guard_line(mut ctx, inv_id, "_trapInvariant", "Domain invariant violated: ${dom_info.name}")
             ii = ii + 1u32
         }
         ctx.self_param_name = prev_sp
@@ -522,28 +614,31 @@ pub fn emit_struct_check_fn(
     let prev_c: bool = ctx.in_contract
     let prev_cm: bool = ctx.contract_mode
     let prev_sp: str = ctx.self_param_name.clone()
+    let prev_sd: u32 = ctx.self_struct_def
     ctx.in_contract = true
     ctx.contract_mode = true
     ctx.self_param_name = "self"
+    ctx.self_struct_def = st_info.def.raw
     let ii: u32 = 0u32
     while ii < st_decl.invariants.len {
         let inv_id: u32 = ctx.ast.id_pool[(st_decl.invariants.start + ii).to_u64()]
-        ctx.emit_indent()
-        ctx.emit_str("if (!(")
         match try_emit_fast_i53_struct_inv(mut ctx, st_info, inv_id) {
             Option.Some(fast_js) => {
+                ctx.emit_indent()
+                ctx.emit_str("if (!(")
                 ctx.out.push_bytes(fast_js.view_of())
+                ctx.emit_str(")) _trapInvariant(\"Struct invariant violated: ")
+                ctx.emit_str(st_info.name)
+                ctx.emit_str("\");\n")
             },
             Option.None => {
-                emit_expr_js(mut ctx, inv_id)
+                emit_contract_guard_line(mut ctx, inv_id, "_trapInvariant", "Struct invariant violated: ${st_info.name}")
             },
         }
-        ctx.emit_str(")) _trapInvariant(\"Struct invariant violated: ")
-        ctx.emit_str(st_info.name)
-        ctx.emit_str("\");\n")
         ii = ii + 1u32
     }
     ctx.self_param_name = prev_sp
+    ctx.self_struct_def = prev_sd
     ctx.in_contract = prev_c
     ctx.contract_mode = prev_cm
     ctx.emit_indent()
@@ -573,12 +668,7 @@ pub fn emit_opaque_check_fn(
     let ii: u32 = 0u32
     while ii < op_decl.invariants.len {
         let inv_id: u32 = ctx.ast.id_pool[(op_decl.invariants.start + ii).to_u64()]
-        ctx.emit_indent()
-        ctx.emit_str("if (!(")
-        emit_expr_js(mut ctx, inv_id)
-        ctx.emit_str(")) _trapInvariant(\"Opaque invariant violated: ")
-        ctx.emit_str(op_info.name)
-        ctx.emit_str("\");\n")
+        emit_contract_guard_line(mut ctx, inv_id, "_trapInvariant", "Opaque invariant violated: ${op_info.name}")
         ii = ii + 1u32
     }
     ctx.self_param_name = prev_sp
@@ -603,12 +693,7 @@ pub fn emit_require_checks(
     let ri: u32 = 0u32
     while ri < fn_decl.req_clauses.len {
         let req_id: u32 = ctx.ast.id_pool[(fn_decl.req_clauses.start + ri).to_u64()]
-        ctx.emit_indent()
-        ctx.emit_str("if (!(")
-        emit_expr_js(mut ctx, req_id)
-        ctx.emit_str(")) _trapPrecondition(\"requires violated in ")
-        ctx.emit_str(fn_name)
-        ctx.emit_str("\");\n")
+        emit_contract_guard_line(mut ctx, req_id, "_trapPrecondition", "requires violated in ${fn_name}")
         ri = ri + 1u32
     }
     ctx.in_contract = prev_c
@@ -637,12 +722,7 @@ pub fn emit_ensure_checks(
     let ei: u32 = 0u32
     while ei < fn_decl.ens_clauses.len {
         let ens_id: u32 = ctx.ast.id_pool[(fn_decl.ens_clauses.start + ei).to_u64()]
-        ctx.emit_indent()
-        ctx.emit_str("if (!(")
-        emit_expr_js(mut ctx, ens_id)
-        ctx.emit_str(")) _trapPostcondition(\"ensures violated in ")
-        ctx.emit_str(fn_name)
-        ctx.emit_str("\");\n")
+        emit_contract_guard_line(mut ctx, ens_id, "_trapPostcondition", "ensures violated in ${fn_name}")
         ei = ei + 1u32
     }
     ctx.in_contract = prev_c

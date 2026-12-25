@@ -175,7 +175,14 @@ async function buildAndLoad(
 
   const allFiles = new Map<string, string>();
   for (const name of readdirSync(outDir).sort()) {
-    allFiles.set(name, readFileSync(join(outDir, name), "utf8"));
+    const abs = join(outDir, name);
+    if (name === "_internal") {
+      for (const inner of readdirSync(abs).sort()) {
+        allFiles.set(`_internal/${inner}`, readFileSync(join(abs, inner), "utf8"));
+      }
+      continue;
+    }
+    allFiles.set(name, readFileSync(abs, "utf8"));
   }
 
   const modEntry = meta.modules?.[0];
@@ -194,10 +201,21 @@ async function buildAndLoad(
     mkdirSync(outDir2, { recursive: true });
     const proc2 = runTautc(binPath, ["build", "--js", "--json", "--out", outDir2, "--stdin"], src);
     assert(proc2.signal === null && proc2.status === 0, "determinism rebuild failed");
-    const files2 = readdirSync(outDir2).sort();
-    assertDeepEq(files2, [...allFiles.keys()].sort(), "determinism file list");
-    for (const f of files2) {
-      assertEq(readFileSync(join(outDir2, f), "utf8"), allFiles.get(f)!, `determinism byte equality for ${f}`);
+    const files2Map = new Map<string, string>();
+    for (const name of readdirSync(outDir2).sort()) {
+      const abs = join(outDir2, name);
+      if (name === "_internal") {
+        for (const inner of readdirSync(abs).sort()) {
+          files2Map.set(`_internal/${inner}`, readFileSync(join(abs, inner), "utf8"));
+        }
+        continue;
+      }
+      files2Map.set(name, readFileSync(abs, "utf8"));
+    }
+    const keys2 = [...files2Map.keys()].sort();
+    assertDeepEq(keys2, [...allFiles.keys()].sort(), "determinism file list");
+    for (const f of keys2) {
+      assertEq(files2Map.get(f)!, allFiles.get(f)!, `determinism byte equality for ${f}`);
     }
   }
 

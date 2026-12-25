@@ -1,0 +1,561 @@
+/**
+ * Taut Phase 1 — 3-Way Differential Generated-Program Fuzzer (`fuzz_codegen.ts`)
+ *
+ * Cross-runtime safe on BOTH Bun 1.4.5 (JSC) and Node v26.15.1 (V8).
+ *
+ * Generates N deterministic randomized well-typed Taut programs (domains,
+ * decimals, folds, `fail`/`?`/`try`/`catch`, closures, tail calls, generics,
+ * structs, record updates, patterns, and contracts) and compares ALL 3 engines:
+ *   1. Frozen Phase 0A Reference Interpreter (`interpreter.ts`)
+ *   2. Native Blood `taut_interp` (`tautc __diff-eval`)
+ *   3. Native Blood `taut_js` emitted ESM (`tautc build --js --runtime-check-specs`)
+ *
+ * Exits 0 ONLY when discrepancies === 0 across every generated program.
+ *
+ * Usage:
+ *   bun run compiler/tests/fuzz_codegen.ts <path-to-tautc> [--seed N] [--programs N]
+ *   node compiler/tests/fuzz_codegen.ts <path-to-tautc> [--seed N] [--programs N]
+ */
+
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { TautTrap } from "../../phase0/0a-kernel/src/errors.ts";
+import {
+  type TautValue,
+  runModuleFn,
+  vBigInt,
+  vBool,
+  vDecimal53,
+  vDomain,
+  vInt,
+  vInt32,
+  vText,
+  vWrapInt32,
+} from "../../phase0/0a-kernel/src/interpreter.ts";
+import { formatDecimal53 } from "../../phase0/0a-kernel/src/numerics.ts";
+import { parseModule } from "../../phase0/0a-kernel/src/parser.ts";
+import { typecheckModule } from "../../phase0/0a-kernel/src/typecheck.ts";
+
+// =============================================================================
+// Deterministic PRNG (xorshift32)
+// =============================================================================
+
+function makeRng(seed0: number) {
+  let s = ((seed0 * 2654435761) >>> 0) || 1;
+  const next = () => {
+    s ^= s << 13;
+    s >>>= 0;
+    s ^= s >>> 17;
+    s ^= s << 5;
+    s >>>= 0;
+    return s / 4294967296;
+  };
+  const int = (lo: number, hi: number) => lo + Math.floor(next() * (hi - lo + 1));
+  const pick = <T>(arr: readonly T[]): T => arr[Math.floor(next() * arr.length)]!;
+  const bool = (p = 0.5) => next() < p;
+  return { next, int, pick, bool };
+}
+
+type Rng = ReturnType<typeof makeRng>;
+
+// =============================================================================
+// Tagged Codec
+// =============================================================================
+
+type TaggedVal =
+  | { k: "Int"; v: string }
+  | { k: "Int32"; v: string }
+  | { k: "WrapInt32"; v: number }
+  | { k: "BigInt"; v: string }
+  | { k: "Decimal53"; c: string; s: number }
+  | { k: "Bool"; v: boolean }
+  | { k: "Text"; v: string }
+  | { k: "Unit" }
+  | { k: "Domain"; def: string; inner: TaggedVal }
+  | { k: "Struct"; def: string; v: [string, TaggedVal][] }
+  | { k: "Tuple"; v: TaggedVal[] }
+  | { k: "Array"; v: TaggedVal[] }
+  | { k: "Variant"; owner: string; tag: string; payload: null | TaggedVal | TaggedVal[] };
+
+type EvalRes =
+  | { status: "ok"; value: TaggedVal }
+  | { status: "fail"; error: TaggedVal }
+  | { status: "trap"; kind: string; message?: string };
+
+function oracleToTagged(v: TautValue): TaggedVal {
+  switch (v.kind) {
+    case "Int": return { k: "Int", v: String(v.value) };
+    case "Int32": return { k: "Int32", v: String(v.value) };
+    case "WrapInt32": return { k: "WrapInt32", v: v.value | 0 };
+    case "BigInt": return { k: "BigInt", v: v.value.toString() };
+    case "Decimal53": return { k: "Decimal53", c: String(v.coeff), s: v.scale };
+    case "Bool": return { k: "Bool", v: v.value };
+    case "Text": return { k: "Text", v: v.value };
+    case "Unit": return { k: "Unit" };
+    case "Domain":
+      return {
+        k: "Domain",
+        def: `${v.moduleName}.${v.name}`,
+        inner: v.inner.kind === "Decimal53"
+          ? { k: "Decimal53", c: String(v.inner.coeff), s: v.inner.scale }
+          : { k: v.inner.kind as "Int", v: String((v.inner as any).value) },
+      };
+    case "Tuple": return { k: "Tuple", v: v.elements.map(oracleToTagged) };
+    case "Array": return { k: "Array", v: v.elements.map(oracleToTagged) };
+    case "Struct":
+      return {
+        k: "Struct",
+        def: `${v.moduleName}.${v.name}`,
+        v: [...v.fields.entries()].sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, fv]) => [k, oracleToTagged(fv)]),
+      };
+    case "Variant":
+      if (v.payload.kind === "Nullary") return { k: "Variant", owner: `${v.ownerModule}.${v.ownerName}`, tag: v.variant, payload: null };
+      if (v.payload.kind === "Tuple") {
+        return {
+          k: "Variant",
+          owner: `${v.ownerModule}.${v.ownerName}`,
+          tag: v.variant,
+          payload: v.payload.args.length === 1 ? oracleToTagged(v.payload.args[0]!) : v.payload.args.map(oracleToTagged),
+        };
+      }
+      return {
+        k: "Variant",
+        owner: `${v.ownerModule}.${v.ownerName}`,
+        tag: v.variant,
+        payload: { k: "Struct", def: "", v: [...v.payload.fields.entries()].sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, fv]) => [k, oracleToTagged(fv)]) },
+      };
+    default:
+      throw new Error(`Unsupported oracle value: ${v.kind}`);
+  }
+}
+
+function toJsFacadeArg(v: TautValue): unknown {
+  switch (v.kind) {
+    case "Int":
+    case "Int32":
+    case "WrapInt32":
+    case "BigInt":
+    case "Bool":
+    case "Text":
+      return v.value;
+    case "Decimal53": return formatDecimal53(v.coeff, v.scale);
+    case "Domain":
+      return v.inner.kind === "Decimal53" ? formatDecimal53(v.inner.coeff, v.inner.scale) : v.inner.value;
+    default:
+      return undefined;
+  }
+}
+
+function compareJsValue(actual: unknown, expected: TaggedVal): string | null {
+  switch (expected.k) {
+    case "Domain": return compareJsValue(actual, expected.inner);
+    case "Int":
+    case "Int32":
+    case "WrapInt32": {
+      const n = Number(expected.v);
+      if (typeof actual !== "number" || actual !== n) return `expected ${expected.k} ${n}, got ${typeof actual} ${String(actual)}`;
+      if (n === 0 && !Object.is(actual, 0)) return `expected +0, got -0`;
+      return null;
+    }
+    case "BigInt":
+      return typeof actual === "bigint" && actual === BigInt(expected.v) ? null : `expected ${expected.v}n, got ${String(actual)}`;
+    case "Decimal53": {
+      const s = formatDecimal53(Number(expected.c), expected.s);
+      return actual === s ? null : `expected Decimal53 "${s}", got ${JSON.stringify(actual)}`;
+    }
+    case "Bool":
+      return actual === expected.v ? null : `expected ${expected.v}, got ${String(actual)}`;
+    case "Text":
+      return actual === expected.v ? null : `expected ${JSON.stringify(expected.v)}, got ${JSON.stringify(actual)}`;
+    case "Unit":
+      return actual === undefined ? null : `expected undefined, got ${String(actual)}`;
+    case "Tuple":
+    case "Array":
+      if (!Array.isArray(actual) || actual.length !== expected.v.length) return `array len mismatch`;
+      for (let i = 0; i < expected.v.length; i++) {
+        const e = compareJsValue(actual[i], expected.v[i]!);
+        if (e) return `[${i}]: ${e}`;
+      }
+      return null;
+    default:
+      return null;
+  }
+}
+
+function compareEvalRes(a: EvalRes, b: EvalRes): string | null {
+  if (a.status !== b.status) return `status ${a.status} vs ${b.status}`;
+  if (a.status === "ok" && b.status === "ok") {
+    return JSON.stringify(a.value) === JSON.stringify(b.value) ? null : `${JSON.stringify(a.value)} vs ${JSON.stringify(b.value)}`;
+  }
+  if (a.status === "fail" && b.status === "fail") {
+    return JSON.stringify(a.error) === JSON.stringify(b.error) ? null : `${JSON.stringify(a.error)} vs ${JSON.stringify(b.error)}`;
+  }
+  if (a.status === "trap" && b.status === "trap") {
+    return a.kind === b.kind ? null : `trap ${a.kind} vs ${b.kind}`;
+  }
+  return null;
+}
+
+// =============================================================================
+// Program Generator (10 Diverse Syntactic/Semantic Families)
+// =============================================================================
+
+interface GenProg {
+  family: string;
+  modName: string;
+  src: string;
+  args: TautValue[];
+}
+
+function genProgram(idx: number, rng: Rng): GenProg {
+  const modName = `Fuzz.P${idx}`;
+  const hdr = `module ${modName}\nlevel L3\nrealm shared\nimport Core.Array\nimport Core.Decimal\n\n`;
+  const fam = rng.int(0, 9);
+
+  switch (fam) {
+    case 0: {
+      // Int arithmetic + let shadowing + if/else
+      const a = rng.int(-50, 50);
+      const b = rng.int(-20, 20);
+      const c = rng.int(1, 7);
+      const op1 = rng.pick(["+", "-", "*"]);
+      const op2 = rng.pick(["+", "-", "*"]);
+      const src = `${hdr}pub export fn main(x: Int, y: Int) -> Int uses {} = {
+  let t = (x ${op1} y)
+  let t = if t > 0 { t ${op2} ${c} } else { 0 - t }
+  let z = { let t = t + 1
+    t }
+  z ${op1} y
+}
+`;
+      return { family: "arith-shadow-if", modName, src, args: [vInt(a), vInt(b)] };
+    }
+    case 1: {
+      // Domain narrowing (valid & out-of-bounds!)
+      const max = rng.int(20, 100);
+      const n = rng.int(0, max + 15);
+      const src = `${hdr}pub domain D = Int in 0..=${max}
+pub export fn main(n: Int) -> Int uses {} = {
+  let a = D.from_int(n % ${Math.max(1, Math.floor(max / 2))})
+  let b = D.from_int(a + ${rng.int(1, max)})
+  b + 0
+}
+`;
+      return { family: "domain-narrow", modName, src, args: [vInt(n)] };
+    }
+    case 2: {
+      // Decimal53 mul/div/add with HalfEven/Floor/Ceil/Trunc
+      const mode = rng.pick(["HalfEven", "Floor", "Ceil", "Trunc"]);
+      const op = rng.pick(["mul", "div"]);
+      const a = rng.int(-5000, 5000);
+      const b = rng.int(1, 500);
+      const s2 = rng.pick([2, 3]);
+      const call = op === "mul"
+        ? `Decimal.mul(a, b, to: 2, round: ${mode})`
+        : `Decimal.div(a, divisor: b, to: 2, round: ${mode})`;
+      const src = `${hdr}pub export fn main(a: Decimal53(2), b: Decimal53(${s2})) -> Decimal53(2) uses {} = {
+  let r = ${call}
+  Decimal.mul_int(r, ${rng.int(-3, 3)})
+}
+`;
+      return { family: `dec-${op}-${mode}`, modName, src, args: [vDecimal53(a, 2), vDecimal53(b, s2)] };
+    }
+    case 3: {
+      // Array.fold (expr & stmt position) over Int / Int32 / WrapInt32
+      const ty = rng.pick(["Int", "Int32", "WrapInt32"] as const);
+      const k = ty === "Int" ? rng.int(-10, 10) : rng.int(1, 1_000_000_000);
+      const exprPos = rng.bool();
+      const body = exprPos
+        ? `10 + Array.fold([x, 1, 2], init: 0, step: fn(acc, el) => acc + el)`
+        : `let acc = Array.fold([x, 1, 2], init: ${rng.int(0, 5)}, step: fn(a, el) => a + el)\n  acc`;
+      const src = ty === "Int"
+        ? `${hdr}pub export fn main(x: Int) -> Int uses {} = {\n  ${body}\n}\n`
+        : `${hdr}pub export fn main(x: ${ty}) -> ${ty} uses {} = {\n  let r = Array.fold([x, x], init: 0, step: fn(a, el) => a + ${k})\n  r\n}\n`;
+      const arg = ty === "Int" ? vInt(rng.int(-100, 100)) : ty === "Int32" ? vInt32(rng.int(0, 100)) : vWrapInt32(rng.int(0, 2_000_000_000));
+      return { family: `fold-${ty}`, modName, src, args: [arg] };
+    }
+    case 4: {
+      // fail / ? / try / catch with short-circuit && / || and CBV order
+      const n = rng.int(-5, 5);
+      const shape = rng.int(0, 2);
+      const expr = shape === 0
+        ? `if n < 0 && chk(n: n)? > 0 { 1 } else { 2 }`
+        : shape === 1
+          ? `let x = match n { 0 => 0, k => chk(n: k)?, }\n  x + 1`
+          : `try { let y = chk(n: n)?\n  y * 2 } catch { Bad => 99, }`;
+      const src = `${hdr}pub error E =
+  | Bad
+fn chk(n: Int) -> Int fails E = {
+  if n < 0 { fail Bad }
+  n
+}
+pub export fn main(n: Int) -> Int fails E uses {} = {
+  ${expr}
+}
+`;
+      return { family: "errors-try-q", modName, src, args: [vInt(n)] };
+    }
+    case 5: {
+      // Tail recursion with closure capture (direct & tuple)
+      const n = rng.int(0, 12);
+      const inTuple = rng.bool();
+      const src = inTuple
+        ? `${hdr}fn go(n: Int, p: (Int, fn(Int) -> Int)) -> Int = {
+  if n == 0 { let (_, f) = p
+    f(0) } else { go(n: n - 1, p: (0, fn(y: Int) => y + n)) }
+}
+pub export fn main(n: Int) -> Int uses {} = { go(n: n, p: (0, fn(z: Int) => z)) }
+`
+        : `${hdr}fn go(n: Int, k: fn(Int) -> Int) -> Int = {
+  if n == 0 { k(0) } else { go(n: n - 1, k: fn(y: Int) => y + n) }
+}
+pub export fn main(n: Int) -> Int uses {} = { go(n: n, k: fn(z: Int) => z) }
+`;
+      return { family: "tco-capture", modName, src, args: [vInt(n)] };
+    }
+    case 6: {
+      // Struct + invariant + spread update
+      const lo = rng.int(0, 10);
+      const hi = rng.int(0, 10);
+      const src = `${hdr}pub struct Pair { lo: Int, hi: Int }
+  invariant self.lo <= self.hi
+pub export fn main(a: Int, b: Int) -> Int uses {} = {
+  let p = Pair { lo: a, hi: b }
+  let q = Pair { ..p, hi: b + 1 }
+  q.lo * 10 + q.hi
+}
+`;
+      return { family: "struct-inv-spread", modName, src, args: [vInt(lo), vInt(hi)] };
+    }
+    case 7: {
+      // Record-variant construction out of order + or-pattern + rest
+      const x = rng.int(1, 50);
+      const y = rng.int(1, 50);
+      const src = `${hdr}pub type Item =
+  | Box { w: Int, h: Int }
+  | Dot { r: Int }
+  | Empty
+pub export fn main(x: Int, y: Int) -> Int uses {} = {
+  let it = if x % 2 == 0 { Box { h: y, w: x } } else { Dot { r: x } }
+  match it {
+    Box { w: v, .. } | Dot { r: v } => v * 3,
+    Empty => 0,
+  }
+}
+`;
+      return { family: "adt-order-or-rest", modName, src, args: [vInt(x), vInt(y)] };
+    }
+    case 8: {
+      // BigInt literals & pattern match + WrapInt32 wrapping
+      const useBig = rng.bool();
+      if (useBig) {
+        const vals = [0n, 5n, 9007199254740993n, -9007199254740993n];
+        const v = rng.pick(vals);
+        const src = `${hdr}pub type Tok = | Num(BigInt) | Nil
+pub export fn main(n: BigInt) -> Int uses {} = {
+  let t = Num(n + 0)
+  match t {
+    Num(9007199254740993) => 1,
+    Num(5) => 2,
+    Num(_) | Nil => 0,
+  }
+}
+`;
+        return { family: "bigint-pat", modName, src, args: [vBigInt(v)] };
+      }
+      const v = rng.int(0, 2_147_483_647);
+      const src = `${hdr}pub export fn main(x: WrapInt32) -> WrapInt32 uses {} = {
+  let y = 1 + x
+  y + x
+}
+`;
+      return { family: "wrap32-arith", modName, src, args: [vWrapInt32(v)] };
+    }
+    default: {
+      // Generic helper + contract requires / ensures
+      const n = rng.int(-2, 10);
+      const src = `${hdr}fn id(x: a) -> a = { x }
+pub export fn main(n: Int) -> Int
+  uses {}
+  requires n >= 0
+  ensures match outcome { Ok(r) => r >= 0, Fail(_) => false }
+= {
+  id(x: n) + ${rng.int(0, 5)}
+}
+`;
+      return { family: "generic-contract", modName, src, args: [vInt(n)] };
+    }
+  }
+}
+
+// =============================================================================
+// Runner
+// =============================================================================
+
+async function main(): Promise<void> {
+  const args = process.argv.slice(2);
+  let binPath: string | null = null;
+  let seed0 = 42;
+  let totalPrograms = 500;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--seed" && i + 1 < args.length) seed0 = Number.parseInt(args[++i]!, 10);
+    else if (a === "--programs" && i + 1 < args.length) totalPrograms = Number.parseInt(args[++i]!, 10);
+    else if (!binPath) binPath = a;
+    else throw new Error(`Unexpected arg: ${a}`);
+  }
+  if (!binPath) {
+    console.error("Usage: bun run compiler/tests/fuzz_codegen.ts <path-to-tautc> [--seed N] [--programs N]");
+    console.error("       node compiler/tests/fuzz_codegen.ts <path-to-tautc> [--seed N] [--programs N]");
+    process.exit(2);
+  }
+
+  const rng = makeRng(seed0);
+  const workDir = mkdtempSync(join(tmpdir(), "taut-fuzz-cg-"));
+  const started = performance.now();
+  let tested = 0;
+  let oracleSkipped = 0;
+  let discrepancies = 0;
+  const failures: string[] = [];
+
+  try {
+    for (let i = 0; i < totalPrograms; i++) {
+      const prog = genProgram(i, rng);
+
+      // 1. Frozen Phase 0A Oracle
+      let checked;
+      try {
+        checked = typecheckModule(parseModule(prog.src));
+      } catch {
+        oracleSkipped++;
+        continue;
+      }
+      let oracle: EvalRes;
+      try {
+        const out = runModuleFn(checked, "main", prog.args, { checkContracts: true });
+        oracle = out.ok
+          ? { status: "ok", value: oracleToTagged(out.value) }
+          : { status: "fail", error: oracleToTagged(out.error) };
+      } catch (err) {
+        if (err instanceof TautTrap) oracle = { status: "trap", kind: err.kind, message: err.message };
+        else throw err;
+      }
+      tested++;
+
+      // 2. Native Blood `taut_interp`
+      const argsJson = JSON.stringify(prog.args.map(oracleToTagged));
+      const evProc = spawnSync(
+        binPath,
+        ["__diff-eval", "--stdin", "--fn", `${prog.modName}.main`, "--args", argsJson],
+        { input: prog.src, encoding: "utf8", maxBuffer: 8 * 1024 * 1024, timeout: 10_000 },
+      );
+      if (evProc.signal !== null || evProc.status !== 0) {
+        discrepancies++;
+        if (failures.length < 15) {
+          failures.push(`INTERP CRASH [${i}:${prog.family}]: ${(evProc.stderr || evProc.stdout).slice(0, 200)}`);
+        }
+        continue;
+      }
+      const nativeEval = JSON.parse(evProc.stdout.trim()) as EvalRes;
+      const evalDiff = compareEvalRes(oracle, nativeEval);
+      if (evalDiff !== null) {
+        discrepancies++;
+        if (failures.length < 15) {
+          failures.push(`INTERP DIFF [${i}:${prog.family}]: ${evalDiff}\n${prog.src}`);
+        }
+        continue;
+      }
+
+      // 3. Native Blood `taut_js` (`--runtime-check-specs`)
+      const outDir = join(workDir, `p${i}`);
+      mkdirSync(outDir, { recursive: true });
+      const jsProc = spawnSync(
+        binPath,
+        ["build", "--js", "--runtime-check-specs", "--stdin", "--out", outDir],
+        { input: prog.src, encoding: "utf8", maxBuffer: 8 * 1024 * 1024, timeout: 10_000 },
+      );
+      if (jsProc.signal !== null || jsProc.status !== 0) {
+        discrepancies++;
+        if (failures.length < 15) {
+          failures.push(`JS BUILD FAIL [${i}:${prog.family}]: ${(jsProc.stderr || jsProc.stdout).slice(0, 200)}`);
+        }
+        continue;
+      }
+      try {
+        const mod = (await import(`${pathToFileURL(join(outDir, `${prog.modName}.mjs`)).href}`)) as {
+          main: (...xs: unknown[]) => any;
+        };
+        const res = mod.main(...prog.args.map(toJsFacadeArg));
+        if (typeof res === "object" && res !== null && "ok" in res) {
+          if (res.ok) {
+            if (oracle.status !== "ok") {
+              discrepancies++;
+              if (failures.length < 15) failures.push(`JS OK vs oracle ${oracle.status} [${i}:${prog.family}]\n${prog.src}`);
+            } else {
+              const e = compareJsValue(res.value, oracle.value);
+              if (e) {
+                discrepancies++;
+                if (failures.length < 15) failures.push(`JS VAL DIFF [${i}:${prog.family}]: ${e}\n${prog.src}`);
+              }
+            }
+          } else {
+            const k = res.error?.kind ?? "";
+            if (oracle.status === "ok") {
+              discrepancies++;
+              if (failures.length < 15) failures.push(`JS ERR ${k} vs oracle ok [${i}:${prog.family}]\n${prog.src}`);
+            } else if (oracle.status === "trap") {
+              if (k !== oracle.kind && k !== `Taut.Boundary.${oracle.kind}`) {
+                discrepancies++;
+                if (failures.length < 15) failures.push(`JS TRAP ${k} vs oracle ${oracle.kind} [${i}:${prog.family}]\n${prog.src}`);
+              }
+            } else if (oracle.error.k === "Variant") {
+              const qual = `${oracle.error.owner}.${oracle.error.tag}`;
+              if (k !== qual && k !== oracle.error.tag) {
+                discrepancies++;
+                if (failures.length < 15) failures.push(`JS FAIL ${k} vs oracle ${qual} [${i}:${prog.family}]\n${prog.src}`);
+              }
+            }
+          }
+        }
+      } catch (err) {
+        const e = err as { kind?: string; name?: string; message?: string };
+        const kind = e.kind ?? e.name ?? "Unknown";
+        if (oracle.status !== "trap" || (kind !== oracle.kind && kind !== `Taut.Boundary.${oracle.kind}`)) {
+          discrepancies++;
+          if (failures.length < 15) {
+            failures.push(`JS THREW ${kind} (${e.message}) vs oracle ${JSON.stringify(oracle)} [${i}:${prog.family}]\n${prog.src}`);
+          }
+        }
+      }
+    }
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+
+  const elapsedMs = performance.now() - started;
+  console.log(
+    JSON.stringify(
+      {
+        status: discrepancies === 0 ? "PASS" : "FAIL",
+        runtime: typeof Bun !== "undefined" ? `bun-${Bun.version}` : `node-${process.version}`,
+        seed: seed0,
+        requested: totalPrograms,
+        tested,
+        oracleSkipped,
+        discrepancies,
+        elapsedMs: Number(elapsedMs.toFixed(1)),
+      },
+      null,
+      2,
+    ),
+  );
+  if (discrepancies > 0) {
+    console.error(failures.join("\n---\n"));
+    process.exit(1);
+  }
+}
+
+void main();

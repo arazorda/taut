@@ -32,6 +32,7 @@ pub struct ModuleCheckReport {
     pub top_level_let_order: Vec<str>,
     pub secret_exposures: Vec<SecretExposure>,
     pub ffi_bindings: Vec<FfiBindingInfo>,
+    pub expr_types: Vec<TypeId>,
 }
 
 pub struct ScopeFrame {
@@ -88,6 +89,7 @@ pub struct CheckCtx {
     pub domains_with_invariants: std.Set<u32>,
     pub secret_exposures: Vec<SecretExposure>,
     pub retry_saw_non_idempotent: bool,
+    pub expr_types: Vec<TypeId>,
 }
 
 pub struct TypecheckResult {
@@ -694,6 +696,24 @@ pub fn is_decimal_ty(pool: TypePool, ty: TypeId) -> bool {
     }
 }
 
+pub fn is_decimal_big_ty(pool: TypePool, ty: TypeId) -> bool {
+    match pool.kind(ty) {
+        TypeKind.DecimalBig { scale: _ } => true,
+        TypeKind.Domain { def, unnarrowed: _ } => {
+            match pool.get_domain_meta(def) {
+                Option.Some(m) => {
+                    match pool.kind(m.base_ty) {
+                        TypeKind.DecimalBig { scale: _ } => true,
+                        _ => false,
+                    }
+                },
+                Option.None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
 /// Extracts decimal scale for `Decimal53(s)`, `DecimalBig(s)`, or decimal `Domain`.
 pub fn decimal_scale_of(pool: TypePool, ty: TypeId) -> Option<u8> {
     match pool.kind(ty) {
@@ -732,12 +752,15 @@ pub fn check_project(root: view str) -> TypecheckResult needs { std.sys.Fs } fai
     check_files(rel_paths, contents)
 }
 
-/// Checks in-memory `(rel_path, source)` files (pure; used by unit tests and `__diff-typecheck --stdin`).
-pub fn check_files(rel_paths: Vec<str>, contents: Vec<str>) -> TypecheckResult {
+/// Checks in-memory `(rel_path, source)` files and returns the checked `Ast`s and path map (1× total parse!).
+pub fn check_files_reuse_asts(
+    rel_paths: Vec<str>,
+    contents: Vec<str>,
+) -> (TypecheckResult, Vec<taut_syntax.Ast>, std.Map<str, u64>) {
     let (env, parsed_asts, path_to_ast) = check_files_decls_reuse_asts(rel_paths, contents)
     let reports: Vec<ModuleCheckReport> = Vec.new()
     if env.diagnostics.len() > 0u64 {
-        return TypecheckResult { env, reports }
+        return (TypecheckResult { env, reports }, parsed_asts, path_to_ast)
     }
     // Check each module reusing the already-parsed `Ast`s from `taut_core.resolve_files` (1× total parse!).
     let closed_tbl: ClosedSumTable = compute_closed_sum_fixpoint(env.pool, env.payloads)
@@ -760,6 +783,12 @@ pub fn check_files(rel_paths: Vec<str>, contents: Vec<str>) -> TypecheckResult {
             lo_i = lo_i + 1u64
         }
         let ast_owned: taut_syntax.Ast = parsed_asts[ast_idx].clone()
+        let expr_types_init: Vec<TypeId> = Vec.with_capacity(ast_owned.exprs.len())
+        let eti: u64 = 0u64
+        while eti < ast_owned.exprs.len() {
+            expr_types_init.push(TypeId { raw: NO_TYPE })
+            eti = eti + 1u64
+        }
         let ctx = CheckCtx {
             env,
             mod_idx: mi.to_u32(),
@@ -809,9 +838,34 @@ pub fn check_files(rel_paths: Vec<str>, contents: Vec<str>) -> TypecheckResult {
             domains_with_invariants: std.Set.new(),
             secret_exposures: Vec.new(),
             retry_saw_non_idempotent: false,
+            expr_types: expr_types_init,
         }
         // Check all decl invariants, top-level `let`s, and `fn` bodies in this module.
         check_module_bodies(mut ctx)
+        // Resolve any inference TypeVars recorded in `expr_types`.
+        let r_i: u64 = 0u64
+        while r_i < ctx.expr_types.len() {
+            let cur_t: TypeId = ctx.expr_types[r_i]
+            if cur_t.raw != NO_TYPE {
+                let hops: u32 = 0u32
+                while hops < 16u32 {
+                    match ctx.env.pool.kind(cur_t) {
+                        TypeKind.TypeVar { id: vid, is_infer } => {
+                            if is_infer {
+                                match ctx.infer_binds.get_view(vid) {
+                                    Option.Some(bv) => { cur_t = TypeId { raw: bv.to_owned() } },
+                                    Option.None => break,
+                                }
+                            } else { break }
+                        },
+                        _ => break,
+                    }
+                    hops = hops + 1u32
+                }
+                ctx.expr_types[r_i] = cur_t
+            }
+            r_i = r_i + 1u64
+        }
         let mod_ffi: Vec<FfiBindingInfo> = Vec.new()
         let fbi: u64 = 0u64
         while fbi < ctx.env.ffi_bindings.len() {
@@ -848,12 +902,19 @@ pub fn check_files(rel_paths: Vec<str>, contents: Vec<str>) -> TypecheckResult {
             top_level_let_order: let_order_copy,
             secret_exposures: ctx.secret_exposures,
             ffi_bindings: mod_ffi,
+            expr_types: ctx.expr_types,
         })
         env = ctx.env
         closed_tbl = ctx.closed_tbl
         mi = mi + 1u64
     }
-    TypecheckResult { env, reports }
+    (TypecheckResult { env, reports }, parsed_asts, path_to_ast)
+}
+
+/// Checks in-memory `(rel_path, source)` files (pure; used by unit tests and `__diff-typecheck --stdin`).
+pub fn check_files(rel_paths: Vec<str>, contents: Vec<str>) -> TypecheckResult {
+    let (res, _asts, _map) = check_files_reuse_asts(rel_paths, contents)
+    res
 }
 
 fn check_module_bodies(mut ctx: CheckCtx) {

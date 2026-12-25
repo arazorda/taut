@@ -34,6 +34,7 @@
 
 import { spawnSync } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -1646,6 +1647,14 @@ function buildWithTautc(
       fileContents.set(name, readFileSync(join(outDir, name), "utf8"));
     }
   }
+  const intDir = join(outDir, "_internal");
+  if (existsSync(intDir)) {
+    for (const name of readdirSync(intDir).sort()) {
+      if (name.endsWith(".mjs")) {
+        fileContents.set(`_internal/${name}`, readFileSync(join(intDir, name), "utf8"));
+      }
+    }
+  }
   return { ok: true, meta, files: fileContents };
 }
 
@@ -1714,33 +1723,42 @@ async function runJsCase(
       if (jerr !== null) return { ok: false, err: jerr };
     }
 
-    // 4. Optional JS source assertions (e.g. while (true), $then, $__proto__, $constructor)
+    // 4. Optional JS source assertions (check both public and `_internal/` files)
     if (tc.checkJsSource) {
       const byMod = new Map<string, string>();
       for (const [file, content] of b1.files) {
         if (file === "_runtime.mjs") continue;
-        byMod.set(file.slice(0, -4), content);
+        const modName = file.startsWith("_internal/")
+          ? file.slice("_internal/".length, -4)
+          : file.slice(0, -4);
+        byMod.set(modName, (byMod.get(modName) ?? "") + "\n" + content);
       }
       const serr = tc.checkJsSource(byMod);
       if (serr !== null) return { ok: false, err: serr };
     }
 
-    // 5. Dynamically import `_runtime.mjs` + all emitted modules
+    // 5. Dynamically import `_runtime.mjs` + all emitted modules (no `?v=` query so
+    //    Node v26 shares the exact same class identity between public and `_internal/` imports;
+    //    every case already compiles into a fresh `mkdtempSync` directory).
     const runtimePath = join(outDir1, "_runtime.mjs");
     const runtimeMod = b1.files.has("_runtime.mjs")
-      ? ((await import(`${pathToFileURL(runtimePath).href}?v=${cacheBuster}`)) as Record<
-          string,
-          unknown
-        >)
+      ? ((await import(pathToFileURL(runtimePath).href)) as Record<string, unknown>)
       : {};
 
     const mods: LoadedModules = new Map();
     for (const [file] of b1.files) {
-      if (file === "_runtime.mjs") continue;
+      if (file === "_runtime.mjs" || file.startsWith("_internal/")) continue;
       const modName = file.slice(0, -4);
-      const modUrl = `${pathToFileURL(join(outDir1, file)).href}?v=${cacheBuster}`;
+      const modUrl = pathToFileURL(join(outDir1, file)).href;
       const loaded = (await import(modUrl)) as Record<string, unknown>;
-      mods.set(modName, loaded);
+      const intKey = `_internal/${file}`;
+      if (b1.files.has(intKey)) {
+        const intUrl = pathToFileURL(join(outDir1, intKey)).href;
+        const intLoaded = (await import(intUrl)) as Record<string, unknown>;
+        mods.set(modName, { ...intLoaded, ...loaded });
+      } else {
+        mods.set(modName, loaded);
+      }
     }
 
     // 6. Invoke target Taut-ABI wrapper function (public facades tested in `diff_js_boundary.ts`)

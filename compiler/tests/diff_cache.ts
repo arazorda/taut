@@ -155,9 +155,15 @@ function writeFiles(root: string, files: Record<string, string>): void {
 
 function snapshotDir(dir: string): Map<string, Buffer> {
   const out = new Map<string, Buffer>();
-  for (const name of readdirSync(dir).sort()) {
-    out.set(name, readFileSync(join(dir, name)));
-  }
+  const walk = (cur: string, prefix: string) => {
+    for (const ent of readdirSync(cur, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+      const abs = join(cur, ent.name);
+      const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) walk(abs, rel);
+      else out.set(rel, readFileSync(abs));
+    }
+  };
+  walk(dir, "");
   return out;
 }
 

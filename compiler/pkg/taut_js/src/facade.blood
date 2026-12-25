@@ -30,6 +30,7 @@ pub struct FacadeGen {
     pub helper_ns: str,
     pub mod_idx: u32,
     pub runtime_check_specs: bool,
+    pub pool: taut_typecheck.TypePool,
     pub key_to_id: std.Map<str, u32>,
     pub next_key_id: u32,
     pub generated_ingress: std.Set<str>,
@@ -40,6 +41,7 @@ pub struct FacadeGen {
 }
 
 pub fn FacadeGen.new(
+    env: taut_typecheck.TypeEnv,
     mod_name: view str,
     mod_prefix: view str,
     helper_ns: view str,
@@ -52,6 +54,7 @@ pub fn FacadeGen.new(
         helper_ns: helper_ns.to_owned(),
         mod_idx,
         runtime_check_specs,
+        pool: env.pool.clone(),
         key_to_id: std.Map.new(),
         next_key_id: 0u32,
         generated_ingress: std.Set.new(),
@@ -60,6 +63,163 @@ pub fn FacadeGen.new(
         ingress_fns: Vec.new(),
         egress_fns: Vec.new(),
     }
+}
+
+fn fg_subst_ty_rec(
+    mut pool: taut_typecheck.TypePool,
+    ty: taut_typecheck.TypeId,
+    param_names: [str],
+    arg_tys: [taut_typecheck.TypeId],
+    depth: u32,
+) -> taut_typecheck.TypeId {
+    if param_names.len() == 0u64 || ty.raw == taut_typecheck.NO_TYPE || depth > 48u32 {
+        return ty
+    }
+    match pool.kind(ty) {
+        taut_typecheck.TypeKind.TypeVar { id, .. } => {
+            let vname = pool.var_name(id)
+            let i: u64 = 0u64
+            while i < param_names.len() && i < arg_tys.len() {
+                if param_names[i] == vname {
+                    return arg_tys[i]
+                }
+                i = i + 1u64
+            }
+            ty
+        }
+        taut_typecheck.TypeKind.Secret { inner } => {
+            let ni = fg_subst_ty_rec(mut pool, inner, param_names, arg_tys, depth + 1u32)
+            if ni.raw == inner.raw { ty } else { pool.push_kind(taut_typecheck.TypeKind.Secret { inner: ni }) }
+        }
+        taut_typecheck.TypeKind.Array { elem } => {
+            let ne = fg_subst_ty_rec(mut pool, elem, param_names, arg_tys, depth + 1u32)
+            if ne.raw == elem.raw { ty } else { pool.push_kind(taut_typecheck.TypeKind.Array { elem: ne }) }
+        }
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            let changed: bool = false
+            let new_ids: Vec<taut_typecheck.TypeId> = Vec.with_capacity(elems.len.to_u64())
+            let i: u32 = 0u32
+            while i < elems.len {
+                let old_id = pool.id_at(elems, i)
+                let new_id = fg_subst_ty_rec(mut pool, old_id, param_names, arg_tys, depth + 1u32)
+                if new_id.raw != old_id.raw { changed = true }
+                new_ids.push(new_id)
+                i = i + 1u32
+            }
+            if !changed { return ty }
+            let start = pool.id_pool.len().to_u32()
+            let k: u64 = 0u64
+            while k < new_ids.len() {
+                pool.id_pool.push(new_ids[k].raw)
+                k = k + 1u64
+            }
+            pool.push_kind(taut_typecheck.TypeKind.Tuple { elems: taut_typecheck.TyRange { start, len: elems.len } })
+        }
+        taut_typecheck.TypeKind.Record { fields } => {
+            let changed: bool = false
+            let new_fs: Vec<taut_typecheck.FieldEntry> = Vec.with_capacity(fields.len.to_u64())
+            let i: u32 = 0u32
+            while i < fields.len {
+                let f = pool.field_at(fields, i)
+                let new_ty = fg_subst_ty_rec(mut pool, f.ty, param_names, arg_tys, depth + 1u32)
+                if new_ty.raw != f.ty.raw { changed = true }
+                new_fs.push(taut_typecheck.FieldEntry { name: f.name, ty: new_ty })
+                i = i + 1u32
+            }
+            if !changed { return ty }
+            let start = pool.fields.len().to_u32()
+            let k: u64 = 0u64
+            while k < new_fs.len() {
+                pool.fields.push(new_fs[k])
+                k = k + 1u64
+            }
+            pool.push_kind(taut_typecheck.TypeKind.Record { fields: taut_typecheck.TyRange { start, len: fields.len } })
+        }
+        taut_typecheck.TypeKind.Struct { def, args } => {
+            if args.len == 0u32 { return ty }
+            let changed: bool = false
+            let new_ids: Vec<taut_typecheck.TypeId> = Vec.with_capacity(args.len.to_u64())
+            let i: u32 = 0u32
+            while i < args.len {
+                let old_id = pool.id_at(args, i)
+                let new_id = fg_subst_ty_rec(mut pool, old_id, param_names, arg_tys, depth + 1u32)
+                if new_id.raw != old_id.raw { changed = true }
+                new_ids.push(new_id)
+                i = i + 1u32
+            }
+            if !changed { return ty }
+            let start = pool.id_pool.len().to_u32()
+            let k: u64 = 0u64
+            while k < new_ids.len() {
+                pool.id_pool.push(new_ids[k].raw)
+                k = k + 1u64
+            }
+            pool.push_kind(taut_typecheck.TypeKind.Struct { def, args: taut_typecheck.TyRange { start, len: args.len } })
+        }
+        taut_typecheck.TypeKind.Adt { def, args, is_open } => {
+            if args.len == 0u32 { return ty }
+            let changed: bool = false
+            let new_ids: Vec<taut_typecheck.TypeId> = Vec.with_capacity(args.len.to_u64())
+            let i: u32 = 0u32
+            while i < args.len {
+                let old_id = pool.id_at(args, i)
+                let new_id = fg_subst_ty_rec(mut pool, old_id, param_names, arg_tys, depth + 1u32)
+                if new_id.raw != old_id.raw { changed = true }
+                new_ids.push(new_id)
+                i = i + 1u32
+            }
+            if !changed { return ty }
+            let start = pool.id_pool.len().to_u32()
+            let k: u64 = 0u64
+            while k < new_ids.len() {
+                pool.id_pool.push(new_ids[k].raw)
+                k = k + 1u64
+            }
+            pool.push_kind(taut_typecheck.TypeKind.Adt { def, args: taut_typecheck.TyRange { start, len: args.len }, is_open })
+        }
+        taut_typecheck.TypeKind.Opaque { def, args } => {
+            if args.len == 0u32 { return ty }
+            let changed: bool = false
+            let new_ids: Vec<taut_typecheck.TypeId> = Vec.with_capacity(args.len.to_u64())
+            let i: u32 = 0u32
+            while i < args.len {
+                let old_id = pool.id_at(args, i)
+                let new_id = fg_subst_ty_rec(mut pool, old_id, param_names, arg_tys, depth + 1u32)
+                if new_id.raw != old_id.raw { changed = true }
+                new_ids.push(new_id)
+                i = i + 1u32
+            }
+            if !changed { return ty }
+            let start = pool.id_pool.len().to_u32()
+            let k: u64 = 0u64
+            while k < new_ids.len() {
+                pool.id_pool.push(new_ids[k].raw)
+                k = k + 1u64
+            }
+            pool.push_kind(taut_typecheck.TypeKind.Opaque { def, args: taut_typecheck.TyRange { start, len: args.len } })
+        }
+        _ => ty,
+    }
+}
+
+fn fg_collect_args(pool: taut_typecheck.TypePool, ty: taut_typecheck.TypeId) -> Vec<taut_typecheck.TypeId> {
+    let out: Vec<taut_typecheck.TypeId> = Vec.new()
+    match pool.kind(ty) {
+        taut_typecheck.TypeKind.Struct { args, .. } => {
+            let i: u32 = 0u32
+            while i < args.len { out.push(pool.id_at(args, i)); i = i + 1u32 }
+        }
+        taut_typecheck.TypeKind.Adt { args, .. } => {
+            let i: u32 = 0u32
+            while i < args.len { out.push(pool.id_at(args, i)); i = i + 1u32 }
+        }
+        taut_typecheck.TypeKind.Opaque { args, .. } => {
+            let i: u32 = 0u32
+            while i < args.len { out.push(pool.id_at(args, i)); i = i + 1u32 }
+        }
+        _ => {}
+    }
+    out
 }
 
 pub fn FacadeGen.ty_key_id(mut fg: FacadeGen, key: view str) -> u32 {
@@ -74,12 +234,21 @@ pub fn FacadeGen.ty_key_id(mut fg: FacadeGen, key: view str) -> u32 {
     }
 }
 
-/// Injective bracketed structural type key (prevents collisions between tuples, records, ADTs).
-pub fn ty_key(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, depth: u32) -> str {
-    if depth > 24u32 || ty.raw == taut_typecheck.NO_TYPE {
+/// Injective bracketed structural type key (unbounded, cycle-guarded; never collapses to "U").
+fn ty_key_pool_rec(
+    env: taut_typecheck.TypeEnv,
+    pool: taut_typecheck.TypePool,
+    ty: taut_typecheck.TypeId,
+    mut visiting: std.Set<u32>,
+) -> str {
+    if ty.raw == taut_typecheck.NO_TYPE {
         return "U"
     }
-    match env.pool.kind(ty) {
+    if visiting.contains(ty.raw) {
+        return "C[${ty.raw}]"
+    }
+    visiting.insert(ty.raw)
+    let res: str = match pool.kind(ty) {
         taut_typecheck.TypeKind.Int => "I",
         taut_typecheck.TypeKind.Int32 => "I32",
         taut_typecheck.TypeKind.WrapInt32 => "W32",
@@ -94,15 +263,15 @@ pub fn ty_key(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, depth: u32
         taut_typecheck.TypeKind.RoundingMode => "RM",
         taut_typecheck.TypeKind.Decimal53 { scale } => "D53[${scale}]",
         taut_typecheck.TypeKind.DecimalBig { scale } => "DB[${scale}]",
-        taut_typecheck.TypeKind.Secret { inner } => "Sec[${ty_key(env, inner, depth + 1u32)}]",
-        taut_typecheck.TypeKind.Array { elem } => "Arr[${ty_key(env, elem, depth + 1u32)}]",
+        taut_typecheck.TypeKind.Secret { inner } => "Sec[${ty_key_pool_rec(env, pool, inner, mut visiting)}]",
+        taut_typecheck.TypeKind.Array { elem } => "Arr[${ty_key_pool_rec(env, pool, elem, mut visiting)}]",
         taut_typecheck.TypeKind.Tuple { elems } => {
             let b = std.bytes.Bytes.new()
             b.push_str("Tup[${elems.len}:")
             let i: u32 = 0u32
             while i < elems.len {
                 if i > 0u32 { b.push_byte(44u8) }
-                b.push_str(ty_key(env, env.pool.id_at(elems, i), depth + 1u32))
+                b.push_str(ty_key_pool_rec(env, pool, pool.id_at(elems, i), mut visiting))
                 i = i + 1u32
             }
             b.push_byte(93u8)
@@ -114,15 +283,15 @@ pub fn ty_key(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, depth: u32
             let i: u32 = 0u32
             while i < fields.len {
                 if i > 0u32 { b.push_byte(44u8) }
-                let f = env.pool.field_at(fields, i)
+                let f = pool.field_at(fields, i)
                 let fnm = env.interner.resolve(f.name)
-                b.push_str("${fnm.len()}:${fnm}=${ty_key(env, f.ty, depth + 1u32)}")
+                b.push_str("${fnm.len()}:${fnm}=${ty_key_pool_rec(env, pool, f.ty, mut visiting)}")
                 i = i + 1u32
             }
             b.push_byte(93u8)
             try { std.bytes.Bytes.into_str(move b)? } catch { _ => "Rec[]" }
         }
-        taut_typecheck.TypeKind.Domain { def } => {
+        taut_typecheck.TypeKind.Domain { def, .. } => {
             match env.domain_by_def.get_view(def.raw) {
                 .Some(di) => {
                     let d = env.domains[di.to_owned().to_u64()]
@@ -133,39 +302,39 @@ pub fn ty_key(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, depth: u32
             }
         }
         taut_typecheck.TypeKind.Opaque { def, args } => {
-            let nm = env.pool.def_name(def)
+            let nm = pool.def_name(def)
             let b = std.bytes.Bytes.new()
             b.push_str("Op[${nm.len()}:${nm};${args.len}:")
             let i: u32 = 0u32
             while i < args.len {
                 if i > 0u32 { b.push_byte(44u8) }
-                b.push_str(ty_key(env, env.pool.id_at(args, i), depth + 1u32))
+                b.push_str(ty_key_pool_rec(env, pool, pool.id_at(args, i), mut visiting))
                 i = i + 1u32
             }
             b.push_byte(93u8)
             try { std.bytes.Bytes.into_str(move b)? } catch { _ => "Op[]" }
         }
         taut_typecheck.TypeKind.Struct { def, args } => {
-            let nm = env.pool.def_name(def)
+            let nm = pool.def_name(def)
             let b = std.bytes.Bytes.new()
             b.push_str("S[${nm.len()}:${nm};${args.len}:")
             let i: u32 = 0u32
             while i < args.len {
                 if i > 0u32 { b.push_byte(44u8) }
-                b.push_str(ty_key(env, env.pool.id_at(args, i), depth + 1u32))
+                b.push_str(ty_key_pool_rec(env, pool, pool.id_at(args, i), mut visiting))
                 i = i + 1u32
             }
             b.push_byte(93u8)
             try { std.bytes.Bytes.into_str(move b)? } catch { _ => "S[]" }
         }
         taut_typecheck.TypeKind.Adt { def, args, .. } => {
-            let nm = env.pool.def_name(def)
+            let nm = pool.def_name(def)
             let b = std.bytes.Bytes.new()
             b.push_str("A[${nm.len()}:${nm};${args.len}:")
             let i: u32 = 0u32
             while i < args.len {
                 if i > 0u32 { b.push_byte(44u8) }
-                b.push_str(ty_key(env, env.pool.id_at(args, i), depth + 1u32))
+                b.push_str(ty_key_pool_rec(env, pool, pool.id_at(args, i), mut visiting))
                 i = i + 1u32
             }
             b.push_byte(93u8)
@@ -173,6 +342,19 @@ pub fn ty_key(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, depth: u32
         }
         _ => "X[${ty.raw}]",
     }
+    let _ = visiting.remove(ty.raw)
+    res
+}
+
+fn fg_ty_key(fg: FacadeGen, env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> str {
+    let visiting: std.Set<u32> = std.Set.new()
+    ty_key_pool_rec(env, fg.pool, ty, mut visiting)
+}
+
+pub fn ty_key(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, depth: u32) -> str {
+    let _ = depth
+    let visiting: std.Set<u32> = std.Set.new()
+    ty_key_pool_rec(env, env.pool, ty, mut visiting)
 }
 
 fn fg_json_str(s: view str) -> str {
@@ -209,9 +391,37 @@ fn fg_freeze_proto(cls_name: view str, has_then_field: bool) -> str {
     try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" }
 }
 
-fn fg_is_container_ty(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool {
-    let rep = unwrap_rep_ty(env, ty)
-    match env.pool.kind(rep) {
+fn fg_unwrap_rep_ty(env: taut_typecheck.TypeEnv, pool: taut_typecheck.TypePool, ty: taut_typecheck.TypeId) -> taut_typecheck.TypeId {
+    let cur = ty
+    let g: u32 = 0u32
+    while g < 16u32 && cur.raw != taut_typecheck.NO_TYPE {
+        match pool.kind(cur) {
+            taut_typecheck.TypeKind.Domain { def, .. } => {
+                match env.domain_by_def.get_view(def.raw) {
+                    .Some(di) => cur = env.domains[di.to_owned().to_u64()].base_ty,
+                    .None => return cur,
+                }
+            }
+            taut_typecheck.TypeKind.Opaque { def, .. } => {
+                match env.opaque_by_def.get_view(def.raw) {
+                    .Some(oi) => {
+                        let op = env.opaques[oi.to_owned().to_u64()]
+                        if op.is_foreign || op.base_ty.raw == taut_typecheck.NO_TYPE { return cur }
+                        cur = op.base_ty
+                    }
+                    .None => return cur,
+                }
+            }
+            _ => return cur,
+        }
+        g = g + 1u32
+    }
+    cur
+}
+
+fn fg_is_container_ty(env: taut_typecheck.TypeEnv, pool: taut_typecheck.TypePool, ty: taut_typecheck.TypeId) -> bool {
+    let rep = fg_unwrap_rep_ty(env, pool, ty)
+    match pool.kind(rep) {
         taut_typecheck.TypeKind.Array { .. } => true,
         taut_typecheck.TypeKind.Tuple { .. } => true,
         taut_typecheck.TypeKind.Record { .. } => true,
@@ -390,7 +600,7 @@ fn fg_needs_budget(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, depth
                 .None => true,
             }
         }
-        taut_typecheck.TypeKind.Domain { def } => {
+        taut_typecheck.TypeKind.Domain { def, .. } => {
             match env.domain_by_def.get_view(def.raw) {
                 .Some(di) => fg_needs_budget(env, env.domains[di.to_owned().to_u64()].base_ty, depth + 1u32),
                 .None => true,
@@ -453,9 +663,9 @@ fn expr_contains_lambda_raw(ast: taut_syntax.Ast, expr_id: u32) -> bool {
     }
 }
 
-fn fg_ingress_fail_guard(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, var_js: view str) -> str {
-    let rep = unwrap_rep_ty(env, ty)
-    match env.pool.kind(rep) {
+fn fg_ingress_fail_guard(env: taut_typecheck.TypeEnv, pool: taut_typecheck.TypePool, ty: taut_typecheck.TypeId, var_js: view str) -> str {
+    let rep = fg_unwrap_rep_ty(env, pool, ty)
+    match pool.kind(rep) {
         taut_typecheck.TypeKind.Int => "(typeof ${var_js} === \"object\")",
         taut_typecheck.TypeKind.Int32 => "(typeof ${var_js} === \"object\")",
         taut_typecheck.TypeKind.WrapInt32 => "(typeof ${var_js} === \"object\")",
@@ -485,7 +695,7 @@ fn fg_emit_ingress_call(
     if ty.raw == taut_typecheck.NO_TYPE {
         return raw_js.to_owned()
     }
-    match env.pool.kind(ty) {
+    match fg.pool.kind(ty) {
         taut_typecheck.TypeKind.Int => "_inInt(${raw_js}, -9007199254740991, 9007199254740991, \"Int\", ${secret_js})",
         taut_typecheck.TypeKind.Int32 => "_inInt32(${raw_js}, -2147483648, 2147483647, \"Int32\", ${secret_js})",
         taut_typecheck.TypeKind.WrapInt32 => "_inInt32(${raw_js}, -2147483648, 2147483647, \"WrapInt32\", ${secret_js})",
@@ -504,7 +714,7 @@ fn fg_emit_ingress_call(
         taut_typecheck.TypeKind.Secret { inner } => {
             fg_emit_ingress_call(mut fg, env, inner, raw_js, depth_js, budget_js, "true")
         }
-        taut_typecheck.TypeKind.Domain { def } => {
+        taut_typecheck.TypeKind.Domain { def, .. } => {
             match env.domain_by_def.get_view(def.raw) {
                 .Some(di) => {
                     let d = env.domains[di.to_owned().to_u64()]
@@ -583,13 +793,13 @@ fn ensure_opaque_ingress(
     op: taut_typecheck.OpaqueInfo,
     ty: taut_typecheck.TypeId,
 ) -> str {
-    let key = "Op:${ty_key(env, ty, 0u32)}"
+    let key = "Op:${fg_ty_key(fg, env, ty)}"
     let id = fg.ty_key_id(key)
     let fn_nm = "_in$$${fg.helper_ns}$$Op$$${id}"
     if fg.generated_ingress.contains(key) { return fn_nm }
     fg.generated_ingress.insert(key)
     let inner_call = fg_emit_ingress_call(mut fg, env, op.base_ty, "raw", "d", "b", "secret")
-    let guard = fg_ingress_fail_guard(env, op.base_ty, "_v")
+    let guard = fg_ingress_fail_guard(env, fg.pool, op.base_ty, "_v")
     let mn = mod_name_of_idx(env, op.mod_idx)
     let mp = mangle_mod_prefix(mn)
     let chk_sym = if op.mod_idx == fg.mod_idx {
@@ -618,11 +828,12 @@ fn ensure_struct_ingress(
     s: taut_typecheck.StructInfo,
     ty: taut_typecheck.TypeId,
 ) -> str {
-    let key = "S:${ty_key(env, ty, 0u32)}"
+    let key = "S:${fg_ty_key(fg, env, ty)}"
     let id = fg.ty_key_id(key)
     let fn_nm = "_in$$${fg.helper_ns}$$S$$${id}"
     if fg.generated_ingress.contains(key) { return fn_nm }
     fg.generated_ingress.insert(key)
+    let arg_tys = fg_collect_args(fg.pool, ty)
     let mn = mod_name_of_idx(env, s.mod_idx)
     let mp = mangle_mod_prefix(mn)
     let mk_sym = if s.mod_idx == fg.mod_idx {
@@ -641,20 +852,20 @@ fn ensure_struct_ingress(
     let fi: u64 = 0u64
     while fi < s.field_names.len() {
         let fnm = s.field_names[fi]
-        let fty = s.field_types[fi]
-        let is_sec = env.pool.kind(fty) is taut_typecheck.TypeKind.Secret { .. }
+        let fty = fg_subst_ty_rec(mut fg.pool, s.field_types[fi], s.type_params.view_of(), arg_tys.view_of(), 0u32)
+        let is_sec = fg.pool.kind(fty) is taut_typecheck.TypeKind.Secret { .. }
         let sub_sec = if is_sec { "true" } else { "secret" }
-        let inner_ty = match env.pool.kind(fty) {
+        let inner_ty = match fg.pool.kind(fty) {
             taut_typecheck.TypeKind.Secret { inner } => inner,
             _ => fty,
         }
         b.push_str("  if (!Object.hasOwn(raw, ${fg_json_str(fnm)})) return _bfMiss(${fg_json_str(fnm)}, ${fg_json_str(s.name)}, ${sub_sec});\n")
-        if !fg_is_container_ty(env, inner_ty) {
+        if !fg_is_container_ty(env, fg.pool, inner_ty) {
             b.push_str("  if (b !== null && ++b.nodes > ${MAX_BOUNDARY_NODES}) return _bfCap(\"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", ${fg_json_str(fnm)}, ${sub_sec});\n")
         }
         b.push_str("  const _r${fi} = ${fg_prop_access("raw", fnm)};\n")
         let call_s = fg_emit_ingress_call(mut fg, env, inner_ty, "_r${fi}", "d + 1", "b", sub_sec)
-        let guard = fg_ingress_fail_guard(env, inner_ty, "_f${fi}")
+        let guard = fg_ingress_fail_guard(env, fg.pool, inner_ty, "_f${fi}")
         b.push_str("  const _f${fi} = ${call_s};\n")
         b.push_str("  if (${guard}) return _f${fi}.field(${fg_json_str(fnm)});\n")
         fi = fi + 1u64
@@ -679,7 +890,7 @@ fn ensure_record_ingress(
     fields: taut_typecheck.TyRange,
     ty: taut_typecheck.TypeId,
 ) -> str {
-    let key = "Rec:${ty_key(env, ty, 0u32)}"
+    let key = "Rec:${fg_ty_key(fg, env, ty)}"
     let id = fg.ty_key_id(key)
     let fn_nm = "_in$$${fg.helper_ns}$$Rec$$${id}"
     if fg.generated_ingress.contains(key) { return fn_nm }
@@ -694,12 +905,18 @@ fn ensure_record_ingress(
     b.push_str("  if (Object.hasOwn(raw, \"__proto__\")) return _bfProto(\"Record\", secret);\n")
     let fi: u32 = 0u32
     while fi < fields.len {
-        let f = env.pool.field_at(fields, fi)
+        let f = fg.pool.field_at(fields, fi)
         let fnm = env.interner.resolve(f.name)
-        b.push_str("  if (!Object.hasOwn(raw, ${fg_json_str(fnm)})) return _bfMiss(${fg_json_str(fnm)}, \"Record\", secret);\n")
+        let is_sec = fg.pool.kind(f.ty) is taut_typecheck.TypeKind.Secret { .. }
+        let sub_sec = if is_sec { "true" } else { "secret" }
+        let inner_ty = match fg.pool.kind(f.ty) {
+            taut_typecheck.TypeKind.Secret { inner } => inner,
+            _ => f.ty,
+        }
+        b.push_str("  if (!Object.hasOwn(raw, ${fg_json_str(fnm)})) return _bfMiss(${fg_json_str(fnm)}, \"Record\", ${sub_sec});\n")
         b.push_str("  const _r${fi} = ${fg_prop_access("raw", fnm)};\n")
-        let call_s = fg_emit_ingress_call(mut fg, env, f.ty, "_r${fi}", "d + 1", "b", "secret")
-        let guard = fg_ingress_fail_guard(env, f.ty, "_f${fi}")
+        let call_s = fg_emit_ingress_call(mut fg, env, inner_ty, "_r${fi}", "d + 1", "b", sub_sec)
+        let guard = fg_ingress_fail_guard(env, fg.pool, inner_ty, "_f${fi}")
         b.push_str("  const _f${fi} = ${call_s};\n")
         b.push_str("  if (${guard}) return _f${fi}.field(${fg_json_str(fnm)});\n")
         fi = fi + 1u32
@@ -708,7 +925,7 @@ fn ensure_record_ingress(
     fi = 0u32
     while fi < fields.len {
         if fi > 0u32 { b.push_str(", ") }
-        let f = env.pool.field_at(fields, fi)
+        let f = fg.pool.field_at(fields, fi)
         let mf = mangle_js_field(env.interner.resolve(f.name))
         if is_simple_js_prop(mf) { b.push_str("${mf}: _f${fi}") } else { b.push_str("${fg_json_str(mf)}: _f${fi}") }
         fi = fi + 1u32
@@ -724,11 +941,12 @@ fn ensure_adt_ingress(
     a: taut_typecheck.AdtInfo,
     ty: taut_typecheck.TypeId,
 ) -> str {
-    let key = "A:${ty_key(env, ty, 0u32)}"
+    let key = "A:${fg_ty_key(fg, env, ty)}"
     let id = fg.ty_key_id(key)
     let fn_nm = "_in$$${fg.helper_ns}$$A$$${id}"
     if fg.generated_ingress.contains(key) { return fn_nm }
     fg.generated_ingress.insert(key)
+    let arg_tys = fg_collect_args(fg.pool, ty)
     let mn = mod_name_of_idx(env, a.mod_idx)
     let mp = mangle_mod_prefix(mn)
     let all_nullary: bool = true
@@ -775,11 +993,17 @@ fn ensure_adt_ingress(
             b.push_str("    return ${vsing};\n")
         } else if v.is_tuple {
             if v.tuple_types.len() == 1u64 {
-                let vt = v.tuple_types[0]
-                b.push_str("    if (!Object.hasOwn(raw, \"value\")) return _bfMiss(\"value\", ${fg_json_str(v.name)}, secret);\n")
+                let vt = fg_subst_ty_rec(mut fg.pool, v.tuple_types[0], a.type_params.view_of(), arg_tys.view_of(), 0u32)
+                let is_sec = fg.pool.kind(vt) is taut_typecheck.TypeKind.Secret { .. }
+                let sub_sec = if is_sec { "true" } else { "secret" }
+                let inner_vt = match fg.pool.kind(vt) {
+                    taut_typecheck.TypeKind.Secret { inner } => inner,
+                    _ => vt,
+                }
+                b.push_str("    if (!Object.hasOwn(raw, \"value\")) return _bfMiss(\"value\", ${fg_json_str(v.name)}, ${sub_sec});\n")
                 b.push_str("    const _rv = raw.value;\n")
-                let cs = fg_emit_ingress_call(mut fg, env, vt, "_rv", "d + 1", "b", "secret")
-                let gd = fg_ingress_fail_guard(env, vt, "_dv")
+                let cs = fg_emit_ingress_call(mut fg, env, inner_vt, "_rv", "d + 1", "b", sub_sec)
+                let gd = fg_ingress_fail_guard(env, fg.pool, inner_vt, "_dv")
                 b.push_str("    const _dv = ${cs};\n")
                 b.push_str("    if (${gd}) return _dv.field(\"value\");\n")
                 b.push_str("    return new ${vcls}(_dv);\n")
@@ -789,11 +1013,17 @@ fn ensure_adt_ingress(
                 b.push_str("    if (!Array.isArray(_rvs) || _rvs.length !== ${v.tuple_types.len()}) return _bfType(${fg_json_str(v.name)}, secret);\n")
                 let ti: u64 = 0u64
                 while ti < v.tuple_types.len() {
-                    let vt = v.tuple_types[ti]
-                    b.push_str("    if (!Object.hasOwn(_rvs, ${ti})) return _bfSparse(${ti}, ${fg_json_str(v.name)}, secret);\n")
+                    let vt = fg_subst_ty_rec(mut fg.pool, v.tuple_types[ti], a.type_params.view_of(), arg_tys.view_of(), 0u32)
+                    let is_sec = fg.pool.kind(vt) is taut_typecheck.TypeKind.Secret { .. }
+                    let sub_sec = if is_sec { "true" } else { "secret" }
+                    let inner_vt = match fg.pool.kind(vt) {
+                        taut_typecheck.TypeKind.Secret { inner } => inner,
+                        _ => vt,
+                    }
+                    b.push_str("    if (!Object.hasOwn(_rvs, ${ti})) return _bfSparse(${ti}, ${fg_json_str(v.name)}, ${sub_sec});\n")
                     b.push_str("    const _rv${ti} = _rvs[${ti}];\n")
-                    let cs = fg_emit_ingress_call(mut fg, env, vt, "_rv${ti}", "d + 1", "b", "secret")
-                    let gd = fg_ingress_fail_guard(env, vt, "_dv${ti}")
+                    let cs = fg_emit_ingress_call(mut fg, env, inner_vt, "_rv${ti}", "d + 1", "b", sub_sec)
+                    let gd = fg_ingress_fail_guard(env, fg.pool, inner_vt, "_dv${ti}")
                     b.push_str("    const _dv${ti} = ${cs};\n")
                     b.push_str("    if (${gd}) return _dv${ti}.idx(${ti}).field(\"values\");\n")
                     ti = ti + 1u64
@@ -812,11 +1042,17 @@ fn ensure_adt_ingress(
             while fi < v.field_names.len() {
                 let fnm = v.field_names[fi]
                 let wire_k = if fnm == "tag" { "$$tag" } else if fnm == "__proto__" { "$$__proto__" } else { fnm }
-                let fty = v.field_types[fi]
-                b.push_str("    if (!Object.hasOwn(raw, ${fg_json_str(wire_k)})) return _bfMiss(${fg_json_str(wire_k)}, ${fg_json_str(v.name)}, secret);\n")
+                let fty = fg_subst_ty_rec(mut fg.pool, v.field_types[fi], a.type_params.view_of(), arg_tys.view_of(), 0u32)
+                let is_sec = fg.pool.kind(fty) is taut_typecheck.TypeKind.Secret { .. }
+                let sub_sec = if is_sec { "true" } else { "secret" }
+                let inner_fty = match fg.pool.kind(fty) {
+                    taut_typecheck.TypeKind.Secret { inner } => inner,
+                    _ => fty,
+                }
+                b.push_str("    if (!Object.hasOwn(raw, ${fg_json_str(wire_k)})) return _bfMiss(${fg_json_str(wire_k)}, ${fg_json_str(v.name)}, ${sub_sec});\n")
                 b.push_str("    const _rv${fi} = ${fg_prop_access("raw", wire_k)};\n")
-                let cs = fg_emit_ingress_call(mut fg, env, fty, "_rv${fi}", "d + 1", "b", "secret")
-                let gd = fg_ingress_fail_guard(env, fty, "_dv${fi}")
+                let cs = fg_emit_ingress_call(mut fg, env, inner_fty, "_rv${fi}", "d + 1", "b", sub_sec)
+                let gd = fg_ingress_fail_guard(env, fg.pool, inner_fty, "_dv${fi}")
                 b.push_str("    const _dv${fi} = ${cs};\n")
                 b.push_str("    if (${gd}) return _dv${fi}.field(${fg_json_str(wire_k)});\n")
                 fi = fi + 1u64
@@ -851,20 +1087,20 @@ fn ensure_array_ingress(
     elem_ty: taut_typecheck.TypeId,
     ty: taut_typecheck.TypeId,
 ) -> str {
-    let key = "Arr:${ty_key(env, ty, 0u32)}"
+    let key = "Arr:${fg_ty_key(fg, env, ty)}"
     let id = fg.ty_key_id(key)
     let fn_nm = "_in$$${fg.helper_ns}$$Arr$$${id}"
     if fg.generated_ingress.contains(key) { return fn_nm }
     fg.generated_ingress.insert(key)
-    let is_sec = env.pool.kind(elem_ty) is taut_typecheck.TypeKind.Secret { .. }
+    let is_sec = fg.pool.kind(elem_ty) is taut_typecheck.TypeKind.Secret { .. }
     let sub_sec = if is_sec { "true" } else { "secret" }
-    let inner_ty = match env.pool.kind(elem_ty) {
+    let inner_ty = match fg.pool.kind(elem_ty) {
         taut_typecheck.TypeKind.Secret { inner } => inner,
         _ => elem_ty,
     }
     let elem_call = fg_emit_ingress_call(mut fg, env, inner_ty, "_el", "d + 1", "b", sub_sec)
-    let guard = fg_ingress_fail_guard(env, inner_ty, "_dec")
-    let count_scalar = !fg_is_container_ty(env, inner_ty)
+    let guard = fg_ingress_fail_guard(env, fg.pool, inner_ty, "_dec")
+    let count_scalar = !fg_is_container_ty(env, fg.pool, inner_ty)
     let b = std.bytes.Bytes.new()
     b.push_str("function ${fn_nm}(raw, d, b, secret) {\n")
     b.push_str("  if (d >= ${MAX_BOUNDARY_DEPTH}) return _bfCap(\"Taut.Boundary.DepthLimitExceeded\", \"Maximum nesting depth (32) exceeded\", \"Array\", secret);\n")
@@ -894,7 +1130,7 @@ fn ensure_tuple_ingress(
     elems: taut_typecheck.TyRange,
     ty: taut_typecheck.TypeId,
 ) -> str {
-    let key = "Tup:${ty_key(env, ty, 0u32)}"
+    let key = "Tup:${fg_ty_key(fg, env, ty)}"
     let id = fg.ty_key_id(key)
     let fn_nm = "_in$$${fg.helper_ns}$$Tup$$${id}"
     if fg.generated_ingress.contains(key) { return fn_nm }
@@ -906,14 +1142,20 @@ fn ensure_tuple_ingress(
     b.push_str("  if (!Array.isArray(raw) || raw.length !== ${elems.len}) return _bfType(\"Tuple\", secret);\n")
     let i: u32 = 0u32
     while i < elems.len {
-        let ety = env.pool.id_at(elems, i)
-        b.push_str("  if (!Object.hasOwn(raw, ${i})) return _bfSparse(${i}, \"Tuple\", secret);\n")
-        if !fg_is_container_ty(env, ety) {
-            b.push_str("  if (b !== null && ++b.nodes > ${MAX_BOUNDARY_NODES}) return _bfCap(\"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", \"Tuple\", secret);\n")
+        let ety = fg.pool.id_at(elems, i)
+        let is_sec = fg.pool.kind(ety) is taut_typecheck.TypeKind.Secret { .. }
+        let sub_sec = if is_sec { "true" } else { "secret" }
+        let inner_ety = match fg.pool.kind(ety) {
+            taut_typecheck.TypeKind.Secret { inner } => inner,
+            _ => ety,
+        }
+        b.push_str("  if (!Object.hasOwn(raw, ${i})) return _bfSparse(${i}, \"Tuple\", ${sub_sec});\n")
+        if !fg_is_container_ty(env, fg.pool, inner_ety) {
+            b.push_str("  if (b !== null && ++b.nodes > ${MAX_BOUNDARY_NODES}) return _bfCap(\"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", \"Tuple\", ${sub_sec});\n")
         }
         b.push_str("  const _r${i} = raw[${i}];\n")
-        let cs = fg_emit_ingress_call(mut fg, env, ety, "_r${i}", "d + 1", "b", "secret")
-        let gd = fg_ingress_fail_guard(env, ety, "_e${i}")
+        let cs = fg_emit_ingress_call(mut fg, env, inner_ety, "_r${i}", "d + 1", "b", sub_sec)
+        let gd = fg_ingress_fail_guard(env, fg.pool, inner_ety, "_e${i}")
         b.push_str("  const _e${i} = ${cs};\n")
         b.push_str("  if (${gd}) return _e${i}.idx(${i});\n")
         i = i + 1u32
@@ -943,7 +1185,7 @@ fn fg_emit_egress_call(
     if ty.raw == taut_typecheck.NO_TYPE {
         return val_js.to_owned()
     }
-    match env.pool.kind(ty) {
+    match fg.pool.kind(ty) {
         taut_typecheck.TypeKind.Int => val_js.to_owned(),
         taut_typecheck.TypeKind.Int32 => val_js.to_owned(),
         taut_typecheck.TypeKind.WrapInt32 => val_js.to_owned(),
@@ -958,7 +1200,7 @@ fn fg_emit_egress_call(
         taut_typecheck.TypeKind.DecimalBig { scale } => "_fmtDecBig(${val_js}, ${scale})",
         taut_typecheck.TypeKind.RoundingMode => "(${val_js} === 0 ? \"HalfEven\" : ${val_js} === 1 ? \"Floor\" : ${val_js} === 2 ? \"Ceil\" : \"Trunc\")",
         taut_typecheck.TypeKind.Secret { .. } => "\"[REDACTED]\"",
-        taut_typecheck.TypeKind.Domain { def } => {
+        taut_typecheck.TypeKind.Domain { def, .. } => {
             match env.domain_by_def.get_view(def.raw) {
                 .Some(di) => {
                     let d = env.domains[di.to_owned().to_u64()]
@@ -1030,7 +1272,7 @@ fn ensure_struct_egress(
     s: taut_typecheck.StructInfo,
     ty: taut_typecheck.TypeId,
 ) -> str {
-    let key = "S:${ty_key(env, ty, 0u32)}"
+    let key = "S:${fg_ty_key(fg, env, ty)}"
     let id = fg.ty_key_id(key)
     let fn_nm = "_out$$${fg.helper_ns}$$S$$${id}"
     if fg.generated_egress.contains(key) { return fn_nm }
@@ -1038,6 +1280,7 @@ fn ensure_struct_egress(
     if fg_is_recursive_ty(env, ty) {
         return emit_iterative_egress_fn(mut fg, env, fn_nm, ty)
     }
+    let arg_tys = fg_collect_args(fg.pool, ty)
     let cls = "_Out$$${fg.helper_ns}$$${id}"
     let has_then: bool = false
     let b = std.bytes.Bytes.new()
@@ -1062,7 +1305,8 @@ fn ensure_struct_egress(
     while fi < s.field_names.len() {
         if fi > 0u64 { b.push_str(", ") }
         let mf = mangle_js_field(s.field_names[fi])
-        b.push_str(fg_emit_egress_call(mut fg, env, s.field_types[fi], fg_prop_access("s", mf)))
+        let fty = fg_subst_ty_rec(mut fg.pool, s.field_types[fi], s.type_params.view_of(), arg_tys.view_of(), 0u32)
+        b.push_str(fg_emit_egress_call(mut fg, env, fty, fg_prop_access("s", mf)))
         fi = fi + 1u64
     }
     b.push_str("));\n}\n")
@@ -1076,7 +1320,7 @@ fn ensure_record_egress(
     fields: taut_typecheck.TyRange,
     ty: taut_typecheck.TypeId,
 ) -> str {
-    let key = "Rec:${ty_key(env, ty, 0u32)}"
+    let key = "Rec:${fg_ty_key(fg, env, ty)}"
     let id = fg.ty_key_id(key)
     let fn_nm = "_out$$${fg.helper_ns}$$Rec$$${id}"
     if fg.generated_egress.contains(key) { return fn_nm }
@@ -1088,7 +1332,7 @@ fn ensure_record_egress(
     let fi: u32 = 0u32
     while fi < fields.len {
         if fi > 0u32 { b.push_str(", ") }
-        let f = env.pool.field_at(fields, fi)
+        let f = fg.pool.field_at(fields, fi)
         if env.interner.resolve(f.name) == "then" { has_then = true }
         b.push_str("_f${fi}")
         fi = fi + 1u32
@@ -1096,7 +1340,7 @@ fn ensure_record_egress(
     b.push_str(") {\n")
     fi = 0u32
     while fi < fields.len {
-        let f = env.pool.field_at(fields, fi)
+        let f = fg.pool.field_at(fields, fi)
         b.push_str(fg_assign_own_prop(env.interner.resolve(f.name), "_f${fi}", "    ", false))
         fi = fi + 1u32
     }
@@ -1106,7 +1350,7 @@ fn ensure_record_egress(
     fi = 0u32
     while fi < fields.len {
         if fi > 0u32 { b.push_str(", ") }
-        let f = env.pool.field_at(fields, fi)
+        let f = fg.pool.field_at(fields, fi)
         let mf = mangle_js_field(env.interner.resolve(f.name))
         b.push_str(fg_emit_egress_call(mut fg, env, f.ty, fg_prop_access("r", mf)))
         fi = fi + 1u32
@@ -1122,7 +1366,7 @@ fn ensure_tuple_egress(
     elems: taut_typecheck.TyRange,
     ty: taut_typecheck.TypeId,
 ) -> str {
-    let key = "Tup:${ty_key(env, ty, 0u32)}"
+    let key = "Tup:${fg_ty_key(fg, env, ty)}"
     let id = fg.ty_key_id(key)
     let fn_nm = "_out$$${fg.helper_ns}$$Tup$$${id}"
     if fg.generated_egress.contains(key) { return fn_nm }
@@ -1132,7 +1376,7 @@ fn ensure_tuple_egress(
     let i: u32 = 0u32
     while i < elems.len {
         if i > 0u32 { b.push_str(", ") }
-        b.push_str(fg_emit_egress_call(mut fg, env, env.pool.id_at(elems, i), "t[${i}]"))
+        b.push_str(fg_emit_egress_call(mut fg, env, fg.pool.id_at(elems, i), "t[${i}]"))
         i = i + 1u32
     }
     b.push_str("]);\n}\n")
@@ -1146,7 +1390,7 @@ fn ensure_array_egress(
     elem_ty: taut_typecheck.TypeId,
     ty: taut_typecheck.TypeId,
 ) -> str {
-    let key = "Arr:${ty_key(env, ty, 0u32)}"
+    let key = "Arr:${fg_ty_key(fg, env, ty)}"
     let id = fg.ty_key_id(key)
     let fn_nm = "_out$$${fg.helper_ns}$$Arr$$${id}"
     if fg.generated_egress.contains(key) { return fn_nm }
@@ -1164,7 +1408,7 @@ fn ensure_adt_egress(
     a: taut_typecheck.AdtInfo,
     ty: taut_typecheck.TypeId,
 ) -> str {
-    let key = "A:${ty_key(env, ty, 0u32)}"
+    let key = "A:${fg_ty_key(fg, env, ty)}"
     let id = fg.ty_key_id(key)
     let fn_nm = "_out$$${fg.helper_ns}$$A$$${id}"
     if fg.generated_egress.contains(key) { return fn_nm }
@@ -1172,6 +1416,7 @@ fn ensure_adt_egress(
     if fg_is_recursive_ty(env, ty) {
         return emit_iterative_egress_fn(mut fg, env, fn_nm, ty)
     }
+    let arg_tys = fg_collect_args(fg.pool, ty)
     let all_nullary: bool = true
     let vi: u64 = 0u64
     while vi < a.variants.len() {
@@ -1200,13 +1445,15 @@ fn ensure_adt_egress(
             b.push_str("    return Object.freeze(new _TagObj(${fg_json_str(v.name)}));\n")
         } else if v.is_tuple {
             if v.tuple_types.len() == 1u64 {
-                b.push_str("    return Object.freeze(new _TagValObj(${fg_json_str(v.name)}, ${fg_emit_egress_call(mut fg, env, v.tuple_types[0], "v._0")}));\n")
+                let vt = fg_subst_ty_rec(mut fg.pool, v.tuple_types[0], a.type_params.view_of(), arg_tys.view_of(), 0u32)
+                b.push_str("    return Object.freeze(new _TagValObj(${fg_json_str(v.name)}, ${fg_emit_egress_call(mut fg, env, vt, "v._0")}));\n")
             } else {
                 b.push_str("    return Object.freeze(new _TagValsObj(${fg_json_str(v.name)}, Object.freeze([")
                 let ti: u64 = 0u64
                 while ti < v.tuple_types.len() {
                     if ti > 0u64 { b.push_str(", ") }
-                    b.push_str(fg_emit_egress_call(mut fg, env, v.tuple_types[ti], "v._${ti}"))
+                    let vt = fg_subst_ty_rec(mut fg.pool, v.tuple_types[ti], a.type_params.view_of(), arg_tys.view_of(), 0u32)
+                    b.push_str(fg_emit_egress_call(mut fg, env, vt, "v._${ti}"))
                     ti = ti + 1u64
                 }
                 b.push_str("])));\n")
@@ -1238,7 +1485,8 @@ fn ensure_adt_egress(
             while fi < v.field_names.len() {
                 if fi > 0u64 { b.push_str(", ") }
                 let mf = mangle_js_field(v.field_names[fi])
-                b.push_str(fg_emit_egress_call(mut fg, env, v.field_types[fi], fg_prop_access("v", mf)))
+                let fty = fg_subst_ty_rec(mut fg.pool, v.field_types[fi], a.type_params.view_of(), arg_tys.view_of(), 0u32)
+                b.push_str(fg_emit_egress_call(mut fg, env, fty, fg_prop_access("v", mf)))
                 fi = fi + 1u64
             }
             b.push_str("));\n")
@@ -1258,7 +1506,7 @@ fn emit_iterative_egress_fn(
     fn_nm: view str,
     root_ty: taut_typecheck.TypeId,
 ) -> str {
-    let root_id = fg.ty_key_id(ty_key(env, root_ty, 0u32))
+    let root_id = fg.ty_key_id(fg_ty_key(fg, env, root_ty))
     let disp = "_egStep$$${fg.helper_ns}$$${root_id}"
     let visited: std.Set<str> = std.Set.new()
     let cases_b = std.bytes.Bytes.new()
@@ -1292,14 +1540,15 @@ fn emit_iter_case(
     mut visited: std.Set<str>,
     mut cases_out: std.bytes.Bytes,
 ) -> u32 {
-    let tk = ty_key(env, ty, 0u32)
+    let tk = fg_ty_key(fg, env, ty)
     let tid = fg.ty_key_id(tk)
     if visited.contains(tk) { return tid }
     visited.insert(tk)
     let local = std.bytes.Bytes.new()
     local.push_str("  if (_tid === ${tid}) {\n")
-    match env.pool.kind(ty) {
+    match fg.pool.kind(ty) {
         taut_typecheck.TypeKind.Struct { def, .. } => {
+            let arg_tys = fg_collect_args(fg.pool, ty)
             match env.struct_by_def.get_view(def.raw) {
                 .Some(si) => {
                     let s = env.structs[si.to_owned().to_u64()]
@@ -1323,9 +1572,9 @@ fn emit_iter_case(
                     let fi: u64 = 0u64
                     while fi < s.field_names.len() {
                         let fnm = s.field_names[fi]
-                        let fty = s.field_types[fi]
+                        let fty = fg_subst_ty_rec(mut fg.pool, s.field_types[fi], s.type_params.view_of(), arg_tys.view_of(), 0u32)
                         let src = fg_prop_access("_v", mangle_js_field(fnm))
-                        if fg_is_container_ty(env, fty) {
+                        if fg_is_container_ty(env, fg.pool, fty) {
                             let ctid = emit_iter_case(mut fg, env, fty, mut visited, mut cases_out)
                             local.push_str("    _stk.push(${ctid}, ${src}, _n, ${fg_json_str(fnm)});\n")
                         } else {
@@ -1337,7 +1586,42 @@ fn emit_iter_case(
                 .None => { local.push_str("    _assign(_p, _k, _v);\n") }
             }
         }
+        taut_typecheck.TypeKind.Record { fields } => {
+            let cls = "_OutIterRec$$${fg.helper_ns}$$${tid}"
+            if !fg.emitted_iter_classes.contains(cls) {
+                fg.emitted_iter_classes.insert(cls.clone())
+                let has_then: bool = false
+                let cb = std.bytes.Bytes.new()
+                cb.push_str("class ${cls} {\n  constructor() {\n")
+                let fi: u32 = 0u32
+                while fi < fields.len {
+                    let f = fg.pool.field_at(fields, fi)
+                    let fnm = env.interner.resolve(f.name)
+                    if fnm == "then" { has_then = true }
+                    cb.push_str(fg_assign_own_prop(fnm, "undefined", "    ", true))
+                    fi = fi + 1u32
+                }
+                cb.push_str("  }\n}\n")
+                cb.push_str(fg_freeze_proto(cls, has_then))
+                fg.egress_fns.push(try { std.bytes.Bytes.into_str(move cb)? } catch { _ => "" })
+            }
+            local.push_str("    const _n = new ${cls}();\n    _assign(_p, _k, _n);\n    _toFreeze.push(_n);\n")
+            let fi: u32 = 0u32
+            while fi < fields.len {
+                let f = fg.pool.field_at(fields, fi)
+                let fnm = env.interner.resolve(f.name)
+                let src = fg_prop_access("_v", mangle_js_field(fnm))
+                if fg_is_container_ty(env, fg.pool, f.ty) {
+                    let ctid = emit_iter_case(mut fg, env, f.ty, mut visited, mut cases_out)
+                    local.push_str("    _stk.push(${ctid}, ${src}, _n, ${fg_json_str(fnm)});\n")
+                } else {
+                    local.push_str("    ${fg_prop_access("_n", fnm)} = ${fg_emit_egress_call(mut fg, env, f.ty, src)};\n")
+                }
+                fi = fi + 1u32
+            }
+        }
         taut_typecheck.TypeKind.Adt { def, .. } => {
+            let arg_tys = fg_collect_args(fg.pool, ty)
             match fg_find_adt_idx(env, def) {
                 .Some(ai) => {
                     let a = env.adts[ai]
@@ -1365,7 +1649,7 @@ fn emit_iter_case(
                                 local.push_str("      _assign(_p, _k, Object.freeze(new _TagObj(${fg_json_str(v.name)})));\n")
                             } else if v.is_tuple {
                                 if v.tuple_types.len() == 1u64 {
-                                    let vt = v.tuple_types[0]
+                                    let vt = fg_subst_ty_rec(mut fg.pool, v.tuple_types[0], a.type_params.view_of(), arg_tys.view_of(), 0u32)
                                     let cls = "_OutIterAV1$$${fg.helper_ns}$$${tid}$$${vi}"
                                     if !fg.emitted_iter_classes.contains(cls) {
                                         fg.emitted_iter_classes.insert(cls.clone())
@@ -1375,7 +1659,7 @@ fn emit_iter_case(
                                         fg.egress_fns.push(try { std.bytes.Bytes.into_str(move cb)? } catch { _ => "" })
                                     }
                                     local.push_str("      const _n = new ${cls}();\n      _assign(_p, _k, _n);\n      _toFreeze.push(_n);\n")
-                                    if fg_is_container_ty(env, vt) {
+                                    if fg_is_container_ty(env, fg.pool, vt) {
                                         let ctid = emit_iter_case(mut fg, env, vt, mut visited, mut cases_out)
                                         local.push_str("      _stk.push(${ctid}, _v._0, _n, \"value\");\n")
                                     } else {
@@ -1393,9 +1677,9 @@ fn emit_iter_case(
                                     local.push_str("      const _vals = [];\n      const _n = new ${cls}(_vals);\n      _assign(_p, _k, _n);\n      _toFreeze.push(_vals);\n      _toFreeze.push(_n);\n")
                                     let ti: u64 = 0u64
                                     while ti < v.tuple_types.len() {
-                                        let vt = v.tuple_types[ti]
+                                        let vt = fg_subst_ty_rec(mut fg.pool, v.tuple_types[ti], a.type_params.view_of(), arg_tys.view_of(), 0u32)
                                         local.push_str("      _vals.push(undefined);\n")
-                                        if fg_is_container_ty(env, vt) {
+                                        if fg_is_container_ty(env, fg.pool, vt) {
                                             let ctid = emit_iter_case(mut fg, env, vt, mut visited, mut cases_out)
                                             local.push_str("      _stk.push(${ctid}, _v._${ti}, _vals, ${ti});\n")
                                         } else {
@@ -1426,9 +1710,9 @@ fn emit_iter_case(
                                 let fi: u64 = 0u64
                                 while fi < v.field_names.len() {
                                     let wk = if v.field_names[fi] == "tag" { "$$tag" } else { v.field_names[fi] }
-                                    let fty = v.field_types[fi]
+                                    let fty = fg_subst_ty_rec(mut fg.pool, v.field_types[fi], a.type_params.view_of(), arg_tys.view_of(), 0u32)
                                     let src = fg_prop_access("_v", mangle_js_field(v.field_names[fi]))
-                                    if fg_is_container_ty(env, fty) {
+                                    if fg_is_container_ty(env, fg.pool, fty) {
                                         let ctid = emit_iter_case(mut fg, env, fty, mut visited, mut cases_out)
                                         local.push_str("      _stk.push(${ctid}, ${src}, _n, ${fg_json_str(wk)});\n")
                                     } else {
@@ -1447,7 +1731,7 @@ fn emit_iter_case(
         }
         taut_typecheck.TypeKind.Array { elem } => {
             local.push_str("    const _out = [];\n    _assign(_p, _k, _out);\n    _toFreeze.push(_out);\n")
-            if fg_is_container_ty(env, elem) {
+            if fg_is_container_ty(env, fg.pool, elem) {
                 let ctid = emit_iter_case(mut fg, env, elem, mut visited, mut cases_out)
                 local.push_str("    for (let _i = 0, _n = _v.length; _i < _n; _i++) { _out.push(undefined); _stk.push(${ctid}, _v[_i], _out, _i); }\n")
             } else {
@@ -1458,9 +1742,9 @@ fn emit_iter_case(
             local.push_str("    const _out = [];\n    _assign(_p, _k, _out);\n    _toFreeze.push(_out);\n")
             let i: u32 = 0u32
             while i < elems.len {
-                let ety = env.pool.id_at(elems, i)
+                let ety = fg.pool.id_at(elems, i)
                 local.push_str("    _out.push(undefined);\n")
-                if fg_is_container_ty(env, ety) {
+                if fg_is_container_ty(env, fg.pool, ety) {
                     let ctid = emit_iter_case(mut fg, env, ety, mut visited, mut cases_out)
                     local.push_str("    _stk.push(${ctid}, _v[${i}], _out, ${i});\n")
                 } else {
@@ -1572,7 +1856,7 @@ pub fn emit_public_facade(
     let raw_sym = "_fn$$${mod_prefix}$$${fn_info.name}$$raw"
     let pub_sym = mangle_js_ident(fn_info.name)
     let hns = "${mod_prefix}$$${fn_info.name}"
-    let fg = FacadeGen.new(ctx.mod_name, mod_prefix, hns, ctx.mod_idx, ctx.runtime_check_specs)
+    let fg = FacadeGen.new(ctx.type_env, ctx.mod_name, mod_prefix, hns, ctx.mod_idx, ctx.runtime_check_specs)
 
     let needs_budget: bool = false
     let pi: u64 = 0u64
@@ -1629,7 +1913,7 @@ pub fn emit_public_facade(
     while pi < fn_info.param_names.len() {
         let pty = fn_info.param_types[pi]
         let cs = fg_emit_ingress_call(mut fg, ctx.type_env, pty, "_arg${pi}", "0", budget_js, "false")
-        let gd = fg_ingress_fail_guard(ctx.type_env, pty, "_d${pi}")
+        let gd = fg_ingress_fail_guard(ctx.type_env, fg.pool, pty, "_d${pi}")
         facade_b.push_str("    const _d${pi} = ${cs};\n")
         facade_b.push_str("    if (${gd}) return _toBndErr(_d${pi}.root(${fg_json_str(fn_info.param_names[pi])}));\n")
         facade_b.push_str("    _p${pi} = _d${pi};\n")

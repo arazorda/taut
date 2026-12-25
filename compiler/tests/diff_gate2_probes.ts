@@ -1,0 +1,1131 @@
+/**
+ * Taut Phase 1 — Gate #2 Permanent Differential Probe Suite (`diff_gate2_probes.ts`)
+ *
+ * Cross-runtime safe on BOTH Bun 1.4.5 (JSC) and Node v26.15.1 (V8).
+ *
+ * Self-contained permanent regression suite ported from External Review Gate #2
+ * (Opus 5.6 High `/tmp/gate2-probes/` + Astra 6.3 XHigh `/tmp/taut-gate2-astra-v2/gate/`):
+ *   A. Opus Gate #2 behavioral probes (`p1..p4`, 3-way: Phase 0A vs `taut_interp` vs JS)
+ *   B. Opus Gate #2 hostile-JS / generic / deep-tykey / `_internal/` isolation probes
+ *   C. Astra Gate #2 modules (`Dec`, `Flow`, `Int32Fold`, `Loop`, `Shadow`, `Contracts`,
+ *      `Types`, `Big`, `First`, `Domain`, `Extra`, `Pattern`, `multi`, `brand`)
+ *   D. TypeScript NodeNext `.d.mts` consumer check (zero TS7016, zero TS2300, strict
+ *      nominal brand separation, cross-module imported types)
+ *   E. Real AST-span VLQ v3 sourcemap check on `Billing.Invoice.mjs` (body lines MUST
+ *      map to actual `invoice.tt` lines, NOT blank EOF line 58!)
+ *
+ * Usage:
+ *   bun run compiler/tests/diff_gate2_probes.ts <path-to-tautc> [--filter <substr>]
+ *   node compiler/tests/diff_gate2_probes.ts <path-to-tautc> [--filter <substr>]
+ */
+
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { TautTrap } from "../../phase0/0a-kernel/src/errors.ts";
+import {
+  type TautValue,
+  runModuleFn,
+  vArray,
+  vBigInt,
+  vBool,
+  vDecimal53,
+  vDomain,
+  vFloat64,
+  vInt,
+  vInt32,
+  vRoundingMode,
+  vText,
+  vWrapInt32,
+} from "../../phase0/0a-kernel/src/interpreter.ts";
+import { formatDecimal53 } from "../../phase0/0a-kernel/src/numerics.ts";
+import { parseModule } from "../../phase0/0a-kernel/src/parser.ts";
+import { typecheckModule } from "../../phase0/0a-kernel/src/typecheck.ts";
+
+const THIS_DIR = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(THIS_DIR, "../..");
+const CORES_DIR = resolve(REPO_ROOT, "phase0/0b-verify/cores");
+
+function fail(msg: string): never {
+  throw new Error(msg);
+}
+
+function assert(cond: unknown, msg: string): asserts cond {
+  if (!cond) fail(msg);
+}
+
+function assertEq<T>(actual: T, expected: T, label: string): void {
+  if (!Object.is(actual, expected)) {
+    fail(`${label}: expected ${String(expected)}, got ${String(actual)}`);
+  }
+}
+
+// =============================================================================
+// Subprocess & Build Helpers
+// =============================================================================
+
+function runTautc(
+  binPath: string,
+  args: string[],
+  stdin?: string,
+): { status: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string } {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const proc = spawnSync(binPath, args, {
+      input: stdin,
+      encoding: "utf8",
+      maxBuffer: 32 * 1024 * 1024,
+      timeout: 30_000,
+    });
+    if (proc.error && (proc.error as NodeJS.ErrnoException).code === "ETIMEDOUT" && attempt === 0) {
+      continue;
+    }
+    if (proc.error) throw proc.error;
+    return {
+      status: proc.status,
+      signal: proc.signal,
+      stdout: proc.stdout ?? "",
+      stderr: proc.stderr ?? "",
+    };
+  }
+  throw new Error("unreachable retry exhaustion");
+}
+
+function findTscCommand(): string[] {
+  const localTsc = resolve(REPO_ROOT, "node_modules/.bin/tsc");
+  if (existsSync(localTsc)) return [localTsc];
+  return ["bunx", "tsc"];
+}
+
+function float64BitsHex(n: number): string {
+  const buf = new ArrayBuffer(8);
+  const dv = new DataView(buf);
+  dv.setFloat64(0, n, false);
+  return dv.getBigUint64(0, false).toString(16).padStart(16, "0");
+}
+
+// =============================================================================
+// Value Codec (Phase 0A <-> Tagged JSON <-> JS Public Facade & Internal ABI)
+// =============================================================================
+
+type TaggedVal =
+  | { k: "Int"; v: string }
+  | { k: "Int32"; v: string }
+  | { k: "WrapInt32"; v: number }
+  | { k: "BigInt"; v: string }
+  | { k: "Decimal53"; c: string; s: number }
+  | { k: "DecimalBig"; c: string; s: number }
+  | { k: "Float64"; bits: string }
+  | { k: "FiniteFloat"; bits: string }
+  | { k: "Bool"; v: boolean }
+  | { k: "Text"; v: string }
+  | { k: "Unit" }
+  | { k: "RoundingMode"; v: string }
+  | { k: "Tuple"; v: TaggedVal[] }
+  | { k: "Array"; v: TaggedVal[] }
+  | { k: "Record"; v: [string, TaggedVal][] }
+  | { k: "Struct"; def: string; v: [string, TaggedVal][] }
+  | { k: "Domain"; def: string; inner: TaggedVal }
+  | { k: "Opaque"; def: string; inner: TaggedVal }
+  | { k: "Secret"; inner: TaggedVal }
+  | { k: "Variant"; owner: string; tag: string; payload: null | TaggedVal | TaggedVal[] };
+
+type EvalOutcome =
+  | { status: "ok"; value: TaggedVal }
+  | { status: "fail"; error: TaggedVal }
+  | { status: "trap"; kind: string; message: string };
+
+function sortedEntries<T>(entries: Iterable<[string, T]>): [string, T][] {
+  return [...entries].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+function oracleToTagged(v: TautValue): TaggedVal {
+  switch (v.kind) {
+    case "Int":
+      return { k: "Int", v: String(v.value) };
+    case "Int32":
+      return { k: "Int32", v: String(v.value) };
+    case "WrapInt32":
+      return { k: "WrapInt32", v: v.value | 0 };
+    case "BigInt":
+      return { k: "BigInt", v: v.value.toString() };
+    case "Decimal53":
+      return { k: "Decimal53", c: String(v.coeff), s: v.scale };
+    case "DecimalBig":
+      return { k: "DecimalBig", c: v.coeff.toString(), s: v.scale };
+    case "Float64":
+      return { k: "Float64", bits: float64BitsHex(v.value) };
+    case "FiniteFloat":
+      return { k: "Float64", bits: float64BitsHex(v.value) };
+    case "Bool":
+      return { k: "Bool", v: v.value };
+    case "Text":
+      return { k: "Text", v: v.value };
+    case "Unit":
+      return { k: "Unit" };
+    case "Secret":
+      return { k: "Secret", inner: oracleToTagged(v.inner) };
+    case "Tuple":
+      return { k: "Tuple", v: v.elements.map(oracleToTagged) };
+    case "Array":
+      return { k: "Array", v: v.elements.map(oracleToTagged) };
+    case "Record":
+      return {
+        k: "Record",
+        v: sortedEntries([...v.fields.entries()].map(([k, fv]) => [k, oracleToTagged(fv)])),
+      };
+    case "Struct":
+      return {
+        k: "Struct",
+        def: `${v.moduleName}.${v.name}`,
+        v: sortedEntries([...v.fields.entries()].map(([k, fv]) => [k, oracleToTagged(fv)])),
+      };
+    case "Domain": {
+      const inner: TautValue =
+        v.inner.kind === "Int"
+          ? vInt(v.inner.value)
+          : v.inner.kind === "Int32"
+            ? vInt32(v.inner.value)
+            : v.inner.kind === "BigInt"
+              ? vBigInt(v.inner.value)
+              : v.inner.kind === "Decimal53"
+                ? vDecimal53(v.inner.coeff, v.inner.scale)
+                : { kind: "DecimalBig", coeff: v.inner.coeff, scale: v.inner.scale };
+      return { k: "Domain", def: `${v.moduleName}.${v.name}`, inner: oracleToTagged(inner) };
+    }
+    case "Opaque":
+      return { k: "Opaque", def: `${v.moduleName}.${v.name}`, inner: oracleToTagged(v.inner) };
+    case "Variant": {
+      if (v.ownerModule === "Core" && v.ownerName === "RoundingMode") {
+        return { k: "RoundingMode", v: v.variant };
+      }
+      let payload: null | TaggedVal | TaggedVal[] = null;
+      if (v.payload.kind === "Tuple") {
+        payload =
+          v.payload.args.length === 1
+            ? oracleToTagged(v.payload.args[0]!)
+            : v.payload.args.map(oracleToTagged);
+      } else if (v.payload.kind === "Record") {
+        payload = {
+          k: "Record",
+          v: sortedEntries(
+            [...v.payload.fields.entries()].map(([k, fv]) => [k, oracleToTagged(fv)]),
+          ),
+        };
+      }
+      return { k: "Variant", owner: `${v.ownerModule}.${v.ownerName}`, tag: v.variant, payload };
+    }
+    default:
+      throw new Error(`Unsupported TautValue kind: ${(v as any).kind}`);
+  }
+}
+
+function valToFacadeArg(v: TautValue): unknown {
+  switch (v.kind) {
+    case "Int":
+    case "Int32":
+    case "WrapInt32":
+    case "Float64":
+    case "FiniteFloat":
+      return v.value;
+    case "BigInt":
+      return v.value;
+    case "Bool":
+    case "Text":
+      return v.value;
+    case "Unit":
+      return undefined;
+    case "Decimal53":
+      return formatDecimal53(v.coeff, v.scale);
+    case "DecimalBig": {
+      const neg = v.coeff < 0n;
+      const s = (neg ? -v.coeff : v.coeff).toString().padStart(v.scale + 1, "0");
+      const split = s.length - v.scale;
+      return `${neg ? "-" : ""}${s.slice(0, split)}.${s.slice(split)}`;
+    }
+    case "Domain":
+      if (v.inner.kind === "Decimal53") return formatDecimal53(v.inner.coeff, v.inner.scale);
+      if (v.inner.kind === "DecimalBig") {
+        const neg = v.inner.coeff < 0n;
+        const s = (neg ? -v.inner.coeff : v.inner.coeff).toString().padStart(v.inner.scale + 1, "0");
+        const split = s.length - v.inner.scale;
+        return `${neg ? "-" : ""}${s.slice(0, split)}.${s.slice(split)}`;
+      }
+      return v.inner.value;
+    case "Opaque":
+    case "Secret":
+      return valToFacadeArg(v.inner);
+    case "Array":
+    case "Tuple":
+      return v.elements.map(valToFacadeArg);
+    case "Struct":
+    case "Record": {
+      const o: Record<string, unknown> = {};
+      for (const [k, fv] of v.fields) o[k] = valToFacadeArg(fv);
+      return o;
+    }
+    case "Variant":
+      if (v.ownerModule === "Core" && v.ownerName === "RoundingMode") return v.variant;
+      if (v.payload.kind === "Nullary") return v.variant;
+      if (v.payload.kind === "Tuple") {
+        return v.payload.args.length === 1
+          ? { tag: v.variant, value: valToFacadeArg(v.payload.args[0]!) }
+          : { tag: v.variant, values: v.payload.args.map(valToFacadeArg) };
+      }
+      {
+        const o: Record<string, unknown> = { tag: v.variant };
+        for (const [k, fv] of v.payload.fields) o[k] = valToFacadeArg(fv);
+        return o;
+      }
+  }
+}
+
+const RM_SMI: Record<string, number> = { HalfEven: 0, Floor: 1, Ceil: 2, Trunc: 3 };
+
+function valToInternalArg(v: TautValue): unknown {
+  switch (v.kind) {
+    case "Int":
+    case "Int32":
+    case "WrapInt32":
+    case "Float64":
+    case "FiniteFloat":
+      return v.value;
+    case "BigInt":
+      return v.value;
+    case "Bool":
+    case "Text":
+      return v.value;
+    case "Unit":
+      return undefined;
+    case "Decimal53":
+      return v.coeff;
+    case "DecimalBig":
+      return v.coeff;
+    case "Domain":
+      if (v.inner.kind === "Decimal53") return v.inner.coeff;
+      if (v.inner.kind === "DecimalBig") return v.inner.coeff;
+      return v.inner.value;
+    case "Opaque":
+    case "Secret":
+      return valToInternalArg(v.inner);
+    case "Array":
+    case "Tuple":
+      return v.elements.map(valToInternalArg);
+    case "Variant":
+      if (v.ownerModule === "Core" && v.ownerName === "RoundingMode") return RM_SMI[v.variant] ?? v.variant;
+      return valToFacadeArg(v);
+    default:
+      return valToFacadeArg(v);
+  }
+}
+
+function compareJsWithTagged(
+  actual: unknown,
+  expected: TaggedVal,
+  mode: "facade" | "internal",
+  path: string,
+): string | null {
+  switch (expected.k) {
+    case "Domain":
+    case "Opaque":
+      return compareJsWithTagged(actual, expected.inner, mode, path);
+    case "Secret":
+      if (mode === "facade") {
+        return actual === "[REDACTED]" ? null : `${path}: Secret egress expected "[REDACTED]", got ${JSON.stringify(actual)}`;
+      }
+      return compareJsWithTagged(actual, expected.inner, mode, path);
+    case "Unit":
+      return actual === undefined ? null : `${path}: expected undefined, got ${String(actual)}`;
+    case "Bool":
+      return actual === expected.v ? null : `${path}: expected ${expected.v}, got ${String(actual)}`;
+    case "Text":
+      return actual === expected.v ? null : `${path}: expected ${JSON.stringify(expected.v)}, got ${JSON.stringify(actual)}`;
+    case "Int":
+    case "Int32":
+    case "WrapInt32": {
+      const n = Number(expected.v);
+      if (typeof actual !== "number") return `${path}: expected number ${n}, got ${typeof actual} ${String(actual)}`;
+      if (actual !== n) return `${path}: expected ${n}, got ${actual}`;
+      if (n === 0 && !Object.is(actual, 0)) return `${path}: expected +0, got -0`;
+      return null;
+    }
+    case "BigInt": {
+      const b = BigInt(expected.v);
+      if (typeof actual !== "bigint") return `${path}: expected bigint ${b}n, got ${typeof actual} ${String(actual)}`;
+      return actual === b ? null : `${path}: expected ${b}n, got ${actual}n`;
+    }
+    case "Decimal53": {
+      if (mode === "facade") {
+        const expStr = formatDecimal53(Number(expected.c), expected.s);
+        return actual === expStr ? null : `${path}: expected Decimal53 "${expStr}", got ${JSON.stringify(actual)}`;
+      }
+      const c = Number(expected.c);
+      if (typeof actual !== "number" || actual !== c) return `${path}: expected coeff ${c}, got ${String(actual)}`;
+      if (c === 0 && !Object.is(actual, 0)) return `${path}: expected +0 Decimal53, got -0`;
+      return null;
+    }
+    case "DecimalBig": {
+      if (mode === "facade") {
+        const bi = BigInt(expected.c);
+        const neg = bi < 0n;
+        const s = (neg ? -bi : bi).toString().padStart(expected.s + 1, "0");
+        const split = s.length - expected.s;
+        const expStr = `${neg ? "-" : ""}${s.slice(0, split)}.${s.slice(split)}`;
+        return actual === expStr ? null : `${path}: expected DecimalBig "${expStr}", got ${JSON.stringify(actual)}`;
+      }
+      const b = BigInt(expected.c);
+      return actual === b ? null : `${path}: expected DecimalBig ${b}n, got ${String(actual)}`;
+    }
+    case "Float64": {
+      if (typeof actual !== "number") return `${path}: expected Float64, got ${typeof actual}`;
+      const expBits = expected.bits;
+      const gotBits = float64BitsHex(actual);
+      // Both quiet NaNs are equal under Float64 total parity
+      if (expBits === gotBits) return null;
+      if (Number.isNaN(actual)) {
+        const buf = new ArrayBuffer(8);
+        new DataView(buf).setBigUint64(0, BigInt("0x" + expBits), false);
+        if (Number.isNaN(new DataView(buf).getFloat64(0, false))) return null;
+      }
+      return `${path}: Float64 bits expected ${expBits}, got ${gotBits}`;
+    }
+    case "RoundingMode":
+      return actual === RM_SMI[expected.v] || actual === expected.v ? null : `${path}: expected RoundingMode ${expected.v}, got ${String(actual)}`;
+    case "Tuple":
+    case "Array":
+      if (!Array.isArray(actual)) return `${path}: expected array, got ${typeof actual}`;
+      if (actual.length !== expected.v.length) return `${path}: len expected ${expected.v.length}, got ${actual.length}`;
+      for (let i = 0; i < expected.v.length; i++) {
+        const e = compareJsWithTagged(actual[i], expected.v[i]!, mode, `${path}[${i}]`);
+        if (e) return e;
+      }
+      return null;
+    case "Record":
+    case "Struct": {
+      if (typeof actual !== "object" || actual === null) return `${path}: expected object, got ${String(actual)}`;
+      const obj = actual as Record<string, unknown>;
+      for (const [k, fv] of expected.v) {
+        const key = Object.hasOwn(obj, k) ? k : Object.hasOwn(obj, `$${k}`) ? `$${k}` : k;
+        if (!Object.hasOwn(obj, key)) return `${path}: missing field ${k}`;
+        const e = compareJsWithTagged(obj[key], fv, mode, `${path}.${k}`);
+        if (e) return e;
+      }
+      return null;
+    }
+    case "Variant": {
+      const qual = `${expected.owner}.${expected.tag}`;
+      if (expected.payload === null) {
+        if (typeof actual === "string") {
+          return actual === expected.tag || actual === qual ? null : `${path}: expected ${expected.tag}, got ${actual}`;
+        }
+        if (typeof actual === "number") return actual >= 0 ? null : `${path}: expected SMI, got ${actual}`;
+        if (typeof actual === "object" && actual !== null) {
+          const o = actual as Record<string, unknown>;
+          const tag = o._kind ?? o.kind ?? o.tag ?? o._tag;
+          return tag === expected.tag || tag === qual ? null : `${path}: expected tag ${expected.tag}, got ${String(tag)}`;
+        }
+        return `${path}: expected variant ${expected.tag}, got ${String(actual)}`;
+      }
+      if (typeof actual !== "object" || actual === null) return `${path}: expected variant object ${expected.tag}`;
+      const o = actual as Record<string, unknown>;
+      const tag = o._kind ?? o.kind ?? o.tag ?? o._tag;
+      if (tag !== expected.tag && tag !== qual) return `${path}: expected tag ${expected.tag}, got ${String(tag)}`;
+      if (!Array.isArray(expected.payload) && expected.payload.k === "Record") {
+        const det = typeof o.details === "object" && o.details !== null ? o.details : o;
+        return compareJsWithTagged(det, expected.payload, mode, path);
+      }
+      const args = Array.isArray(expected.payload) ? expected.payload : [expected.payload];
+      for (let i = 0; i < args.length; i++) {
+        const val = Object.hasOwn(o, `_${i}`)
+          ? o[`_${i}`]
+          : Array.isArray(o.values)
+            ? o.values[i]
+            : Array.isArray(o.details)
+              ? o.details[i]
+              : i === 0 && Object.hasOwn(o, "value")
+                ? o.value
+                : undefined;
+        const e = compareJsWithTagged(val, args[i]!, mode, `${path}[${i}]`);
+        if (e) return e;
+      }
+      return null;
+    }
+  }
+}
+
+function evalOracle(src: string, fnName: string, args: TautValue[], checkContracts = true): EvalOutcome | "REJECT" {
+  let checked;
+  try {
+    checked = typecheckModule(parseModule(src));
+  } catch {
+    return "REJECT";
+  }
+  try {
+    const out = runModuleFn(checked, fnName, args, { checkContracts });
+    if (out.ok) return { status: "ok", value: oracleToTagged(out.value) };
+    return { status: "fail", error: oracleToTagged(out.error) };
+  } catch (err) {
+    if (err instanceof TautTrap) return { status: "trap", kind: err.kind, message: err.message };
+    throw err;
+  }
+}
+
+function isTrapKindCompat(oracleKind: string, jsKind: string): boolean {
+  if (oracleKind === jsKind) return true;
+  // Boundary-wrapped traps carry `Taut.Boundary.` prefix
+  if (jsKind === `Taut.Boundary.${oracleKind}`) return true;
+  return false;
+}
+
+// =============================================================================
+// Base64-VLQ Sourcemap Line Resolver (cross-runtime safe, no Bun quirk)
+// =============================================================================
+
+const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const B64_IDX = new Map<string, number>();
+for (let i = 0; i < B64.length; i++) B64_IDX.set(B64[i]!, i);
+
+function decodeVlq(seg: string): number[] {
+  const out: number[] = [];
+  let i = 0;
+  while (i < seg.length) {
+    let res = 0;
+    let shift = 0;
+    let cont = true;
+    while (cont) {
+      const d = B64_IDX.get(seg[i++]!);
+      if (d === undefined) fail(`invalid VLQ char in ${seg}`);
+      cont = (d & 32) !== 0;
+      res += (d & 31) << shift;
+      shift += 5;
+    }
+    out.push((res & 1) ? -(res >> 1) : res >> 1);
+  }
+  return out;
+}
+
+function findMappedSrcLine(mapJson: { mappings: string }, genLine0: number): number | null {
+  const lines = mapJson.mappings.split(";");
+  let srcLine = 0;
+  let lastForTarget: number | null = null;
+  for (let l = 0; l <= genLine0 && l < lines.length; l++) {
+    const line = lines[l]!;
+    if (!line) continue;
+    for (const seg of line.split(",")) {
+      if (!seg) continue;
+      const fields = decodeVlq(seg);
+      if (fields.length >= 4) {
+        srcLine += fields[2]!;
+        if (l === genLine0 && lastForTarget === null) lastForTarget = srcLine;
+      }
+    }
+  }
+  return lastForTarget;
+}
+
+// =============================================================================
+// Test Registry
+// =============================================================================
+
+interface Gate2Case {
+  id: string;
+  run: (bin: string) => Promise<void>;
+}
+
+const tempDirs: string[] = [];
+let seq = 0;
+
+function makeTempDir(prefix: string): string {
+  const d = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(d);
+  return d;
+}
+
+async function buildStdin(bin: string, src: string, specs = false): Promise<{ outDir: string; modName: string; mod: Record<string, any>; js: string; dts: string; dtsPath: string; mapRaw: string }> {
+  const outDir = makeTempDir("taut-g2-");
+  const args = ["build", "--js", "--json", "--out", outDir, "--stdin"];
+  if (specs) args.splice(2, 0, "--runtime-check-specs");
+  const p = runTautc(bin, args, src);
+  assert(p.signal === null && p.status === 0, `build --js failed: ${(p.stderr || p.stdout).slice(0, 300)}`);
+  const meta = JSON.parse(p.stdout.trim()) as { ok: boolean; modules?: Array<{ name: string }>; diagnostics?: unknown[] };
+  assert(meta.ok, `build --js ok=false: ${JSON.stringify(meta.diagnostics)}`);
+  const modName = meta.modules![0]!.name;
+  const jsPath = join(outDir, `${modName}.mjs`);
+  const dtsPath = existsSync(join(outDir, `${modName}.d.mts`))
+    ? join(outDir, `${modName}.d.mts`)
+    : join(outDir, `${modName}.d.ts`);
+  const mapPath = join(outDir, `${modName}.mjs.map`);
+  const mod = (await import(`${pathToFileURL(jsPath).href}?v=${Date.now()}-${seq++}`)) as Record<string, any>;
+  return {
+    outDir,
+    modName,
+    mod,
+    js: readFileSync(jsPath, "utf8"),
+    dts: existsSync(dtsPath) ? readFileSync(dtsPath, "utf8") : "",
+    dtsPath,
+    mapRaw: existsSync(mapPath) ? readFileSync(mapPath, "utf8") : "",
+  };
+}
+
+async function run3WayCase(
+  bin: string,
+  id: string,
+  src: string,
+  fnName: string,
+  args: TautValue[],
+  opts: { isExport?: boolean; specs?: boolean } = {},
+): Promise<void> {
+  const oracle = evalOracle(src, fnName, args, opts.specs ?? true);
+  if (oracle === "REJECT") return; // skip probes Phase 0A itself rejects
+
+  const built = await buildStdin(bin, src, opts.specs ?? false);
+  const fn = built.mod[fnName];
+  assert(typeof fn === "function", `[${id}] missing export ${fnName}`);
+
+  const isExport = opts.isExport ?? /pub\s+export\s+fn\s+/.test(src);
+  const mode = isExport ? "facade" : "internal";
+  const jsArgs = args.map((a) => (isExport ? valToFacadeArg(a) : valToInternalArg(a)));
+
+  let got: EvalOutcome;
+  try {
+    const res = fn(...jsArgs);
+    if (isExport && typeof res === "object" && res !== null && "ok" in res) {
+      if (res.ok) {
+        if (oracle.status !== "ok") fail(`[${id}] oracle=${oracle.status}, JS facade returned ok=${JSON.stringify(res.value)}`);
+        const err = compareJsWithTagged(res.value, oracle.value, "facade", "res");
+        if (err) fail(`[${id}] JS facade mismatch: ${err}`);
+        return;
+      }
+      const errObj = res.error as { kind?: string; details?: unknown };
+      const kind = errObj?.kind ?? "";
+      if (oracle.status === "trap") {
+        if (isTrapKindCompat(oracle.kind, kind)) return;
+        fail(`[${id}] oracle trap=${oracle.kind}, JS facade error=${kind}`);
+      }
+      if (oracle.status === "fail") {
+        const expErr = oracle.error;
+        if (expErr.k === "Variant") {
+          const qual = `${expErr.owner}.${expErr.tag}`;
+          if (kind === qual || kind === expErr.tag) return;
+        }
+        fail(`[${id}] oracle fail=${JSON.stringify(oracle.error)}, JS facade error=${kind}`);
+      }
+      fail(`[${id}] oracle ok=${JSON.stringify(oracle.value)}, JS facade error=${kind}`);
+    }
+    if (typeof res === "object" && res !== null && (res as any)._fail === true) {
+      if (oracle.status !== "fail") fail(`[${id}] oracle=${oracle.status}, JS internal returned _Fail`);
+      return;
+    }
+    got = { status: "ok", value: { k: "Unit" } };
+    if (oracle.status !== "ok") {
+      fail(`[${id}] oracle=${oracle.status} (${oracle.status === "trap" ? oracle.kind : "fail"}), JS returned ok=${String(res)}`);
+    }
+    const err = compareJsWithTagged(res, oracle.value, mode, "res");
+    if (err) fail(`[${id}] JS internal mismatch: ${err}`);
+  } catch (err) {
+    const e = err as { kind?: string; name?: string; message?: string };
+    got = { status: "trap", kind: e.kind ?? e.name ?? "Unknown", message: e.message ?? String(err) };
+    if (oracle.status !== "trap") {
+      fail(`[${id}] oracle=${oracle.status}, JS trapped ${got.kind}: ${got.message}`);
+    }
+    if (!isTrapKindCompat(oracle.kind, got.kind)) {
+      fail(`[${id}] trap kind mismatch: oracle=${oracle.kind}, JS=${got.kind} (${got.message})`);
+    }
+  }
+  void got;
+}
+
+// =============================================================================
+// Suite Definitions
+// =============================================================================
+
+function buildCases(): Gate2Case[] {
+  const cases: Gate2Case[] = [];
+  const add = (id: string, run: (bin: string) => Promise<void>) => cases.push({ id, run });
+
+  // ---------------------------------------------------------------------------
+  // Section A: Astra Gate #2 Fixtures (3-way parity)
+  // ---------------------------------------------------------------------------
+  const ASTRA_DEC = `module Arithmetic
+level L3
+realm shared
+import Core.Decimal
+import Core.Array
+
+pub domain Price = Decimal53(2) in 0.00d..=20_000_000_000_000.00d
+pub fn triple(x: Price) -> Decimal53(2) = { Decimal.mul_int(x + x + x, 3) }
+pub fn triple_let(x: Price) -> Decimal53(2) = { let y = x + x + x
+  Decimal.mul_int(y, 3) }
+pub fn calc() -> Decimal53(2) = { triple(x: Price.max) }
+pub fn decfold(xs: Array(Int)) -> Decimal53(2) = { Array.fold(xs, init: 90071992547409.91d, step: fn(a, x) => a + 0.01d) }
+pub fn signed(x: Price) -> Decimal53(2) = { Decimal.mul_int(x - x - x, 0) }
+pub fn check_scale(x: Decimal53(2), y: Decimal53(2)) -> Bool = { Decimal.div(x, divisor: y, to: 1, round: Floor) == 0.5d }
+`;
+  add("astra/dec-calc-overflow", (b) => run3WayCase(b, "astra/dec-calc", ASTRA_DEC, "calc", []));
+  add("astra/dec-triple-let-overflow", (b) => run3WayCase(b, "astra/dec-triple-let", ASTRA_DEC, "triple_let", [vDomain("Arithmetic", "Price", vDecimal53(2_000_000_000_000_000, 2))]));
+  add("astra/dec-fold-overflow", (b) => run3WayCase(b, "astra/dec-fold", ASTRA_DEC, "decfold", [vArray([vInt(1)])]));
+  add("astra/dec-signed-neg-zero", (b) => run3WayCase(b, "astra/dec-signed", ASTRA_DEC, "signed", [vDomain("Arithmetic", "Price", vDecimal53(100, 2))]));
+  add("astra/dec-check-scale-to-1", (b) => run3WayCase(b, "astra/dec-scale", ASTRA_DEC, "check_scale", [vDecimal53(100, 2), vDecimal53(200, 2)]));
+
+  const ASTRA_FLOW = `module Flow
+level L3
+realm shared
+import Core.Array
+pub error E = | Boom
+pub fn bad() -> Int fails E = { fail Boom }
+pub fn pair(a: Int, b: Int) -> Int = a - b
+pub fn cbv() -> Int fails E = pair(a: 1 / 0, b: bad()?)
+pub fn bool_bad() -> Bool fails E = { fail Boom }
+pub fn short() -> Bool fails E = false && bool_bad()?
+pub fn divide(x: Int) -> Array(Int) = [1 / x]
+pub fn ordered() -> Int = { Array.fold(divide(x: 0), init: 9007199254740991 + 1, step: fn(a,x) => a + x) }
+pub fn positive(x: Int) -> Int requires x > 0 = x
+pub fn call() -> Int = positive(x: 0)
+pub fn cap(xs: Array(Int), n: Int) -> Int requires 10 / n > 0 && Array.len(xs) <= 1 = n
+pub fn wrong(x: Int) -> Int ensures match outcome { Ok(y) => y > x, Fail(_) => false } = x
+pub fn call_wrong() -> Int = wrong(x: 2)
+pub fn nested(xs: Array(Int)) -> Int = { 10 + Array.fold(xs, init: 0, step: fn(a, x) => a + x) }
+`;
+  add("astra/flow-cbv", (b) => run3WayCase(b, "astra/flow-cbv", ASTRA_FLOW, "cbv", []));
+  add("astra/flow-short-circuit", (b) => run3WayCase(b, "astra/flow-short", ASTRA_FLOW, "short", []));
+  add("astra/flow-fold-ordered", (b) => run3WayCase(b, "astra/flow-ordered", ASTRA_FLOW, "ordered", []));
+  add("astra/flow-call-pre", (b) => run3WayCase(b, "astra/flow-call", ASTRA_FLOW, "call", [], { specs: true }));
+  add("astra/flow-cap-no-hoist-after-div", (b) => run3WayCase(b, "astra/flow-cap", ASTRA_FLOW, "cap", [vArray([vInt(1), vInt(2)]), vInt(0)], { specs: true }));
+  add("astra/flow-call-post", (b) => run3WayCase(b, "astra/flow-wrong", ASTRA_FLOW, "call_wrong", [], { specs: true }));
+  add("astra/flow-nested-expr-fold", (b) => run3WayCase(b, "astra/flow-nested", ASTRA_FLOW, "nested", [vArray([vInt(2), vInt(3)])]));
+
+  const ASTRA_I32FOLD = `module Int32Fold
+level L3
+realm shared
+import Core.Array
+pub fn fold(xs: Array(Int)) -> Int32 = { Array.fold(xs, init: 2147483647, step: fn(a,x) => a + 1) }
+`;
+  add("astra/int32-fold-overflow", (b) => run3WayCase(b, "astra/i32fold", ASTRA_I32FOLD, "fold", [vArray([vInt(0)])]));
+
+  const ASTRA_SHADOW = `module Shadow
+level L3
+realm shared
+import Core.Array
+pub fn shadow(xs: Array(Int)) -> Int = {
+  let x = Array.fold(xs, init: 0, step: fn(acc, x) => acc + x)
+  x
+}
+`;
+  add("astra/shadow-fold-dest", (b) => run3WayCase(b, "astra/shadow", ASTRA_SHADOW, "shadow", [vArray([vInt(2), vInt(3)])]));
+
+  const ASTRA_LOOP = `module Loop
+level L3
+realm shared
+import Core.Array
+pub domain Positive = Int32 in 0..=2147483647
+pub fn more(xs: Array(Int)) -> Positive = { Array.fold(xs, init: Positive.max, step: fn(a, x) => a + Positive.max) }
+pub domain Amount = Int in 0..=9007199254740991
+pub fn underflow(xs: Array(Amount)) -> Amount = { Array.fold(xs, init: Amount.zero, step: fn(a, x) => a + (x - Amount.max)) }
+pub fn recurse(n: Int, p: (Int, fn(Int) -> Int)) -> Int = {
+  if n == 0 { let (_, f) = p
+    f(0) } else { recurse(n: n - 1, p: (0, fn(y: Int) => y + n)) }
+}
+pub fn test(n: Int) -> Int = recurse(n: n, p: (0, fn(z: Int) => z))
+`;
+  add("astra/loop-more-overflow", (b) => run3WayCase(b, "astra/loop-more", ASTRA_LOOP, "more", [vArray([vInt(1)])]));
+  add("astra/loop-underflow", (b) => run3WayCase(b, "astra/loop-under", ASTRA_LOOP, "underflow", [vArray([vDomain("Loop", "Amount", vInt(0)), vDomain("Loop", "Amount", vInt(0))])]));
+  add("astra/loop-closure-in-tuple", (b) => run3WayCase(b, "astra/loop-tuple", ASTRA_LOOP, "test", [vInt(5)]));
+
+  const ASTRA_CONTRACTS = `module Contracts
+level L3
+realm shared
+pub domain Small = Int in 0..=10
+pub struct Range { lo: Small, hi: Small }
+  invariant self.lo <= self.hi
+pub fn inside(x: Small) -> Int requires (Range { lo: x, hi: Small.zero }).lo == x = 0
+pub fn narrow(x: Small) -> Small = { let y = x + x
+  Small.from_int(y) }
+pub fn late(x: Small) -> Int = { let p = Range { lo: Small.zero, hi: x + x }
+  1 }
+`;
+  add("astra/contracts-struct-inv-in-req", (b) => run3WayCase(b, "astra/ctr-inside", ASTRA_CONTRACTS, "inside", [vDomain("Contracts", "Small", vInt(10))], { specs: true }));
+  add("astra/contracts-narrow-from-int", (b) => run3WayCase(b, "astra/ctr-narrow", ASTRA_CONTRACTS, "narrow", [vDomain("Contracts", "Small", vInt(10))]));
+  add("astra/contracts-field-narrow", (b) => run3WayCase(b, "astra/ctr-late", ASTRA_CONTRACTS, "late", [vDomain("Contracts", "Small", vInt(10))]));
+
+  const ASTRA_FIRST = `module First
+level L3
+realm shared
+import Core.Decimal
+import Core.Float64
+pub fn cmp(a: Float64, b: Float64) -> Int = { Float64.total_cmp(lhs: a, rhs: b) }
+pub fn wrap_lit() -> WrapInt32 = 4294967295
+pub fn big_lit() -> BigInt = 9007199254740993
+pub fn wrap_req(x: WrapInt32) -> WrapInt32 requires x + 1 > x = x
+pub fn scaled() -> Decimal53(2) = { Decimal.mul(1.500d, 2.00d, to: 2, round: HalfEven) }
+`;
+  const NEG_QNAN = (() => {
+    const b = new ArrayBuffer(8);
+    const dv = new DataView(b);
+    dv.setBigUint64(0, 0xfff8000000000000n, false);
+    return dv.getFloat64(0, false);
+  })();
+  add("astra/first-nan-cmp", (b) => run3WayCase(b, "astra/first-nan", ASTRA_FIRST, "cmp", [vFloat64(NEG_QNAN), vFloat64(Number.NaN)]));
+  add("astra/first-wrap-lit", (b) => run3WayCase(b, "astra/first-wlit", ASTRA_FIRST, "wrap_lit", []));
+  add("astra/first-big-lit", (b) => run3WayCase(b, "astra/first-blit", ASTRA_FIRST, "big_lit", []));
+  add("astra/first-wrap-req", (b) => run3WayCase(b, "astra/first-wreq", ASTRA_FIRST, "wrap_req", [vWrapInt32(2147483647)], { specs: true }));
+  add("astra/first-scaled-mul", (b) => run3WayCase(b, "astra/first-scaled", ASTRA_FIRST, "scaled", []));
+
+  const ASTRA_BIG = `module Big
+level L3
+realm shared
+import Core.Decimal
+pub fn mul(x: DecimalBig(2), y: DecimalBig(2), m: RoundingMode) -> DecimalBig(2) = Decimal.mul(x, y, to: 2, round: m)
+pub fn div(x: DecimalBig(2), y: DecimalBig(2), m: RoundingMode) -> DecimalBig(2) = Decimal.div(x, divisor: y, to: 2, round: m)
+pub fn imul(x: DecimalBig(2), n: BigInt) -> DecimalBig(2) = Decimal.mul_int(x, n)
+`;
+  add("astra/decimal-big-end-to-end", (b) =>
+    run3WayCase(b, "astra/big-mul", ASTRA_BIG, "mul", [
+      { kind: "DecimalBig", coeff: 12345678901234567890n, scale: 2 },
+      { kind: "DecimalBig", coeff: 250n, scale: 2 },
+      vRoundingMode("HalfEven"),
+    ]),
+  );
+
+  const ASTRA_DOMAIN = `module Domain
+level L3
+realm shared
+pub domain Tiny = Int in 0..=10
+pub fn bound(x: Tiny) -> Int = { let y: Tiny = x + x
+  3 }
+`;
+  add("astra/domain-let-narrow", (b) => run3WayCase(b, "astra/domain-let", ASTRA_DOMAIN, "bound", [vDomain("Domain", "Tiny", vInt(6))]));
+
+  const ASTRA_EXTRA = `module Extra
+level L3
+realm shared
+pub error Problem = | Nope
+pub fn guarded(n: Int) -> Int requires n > 0 = if n == 0 { 1 } else { guarded(n: n - 1) }
+pub fn capture(n: Int, prev: fn(Int) -> Int) -> Int = {
+  if n == 0 { prev(0) } else { capture(n: n - 1, prev: fn(y: Int) => n + y) }
+}
+pub fn direct(n: Int) -> Int = capture(n: n, prev: fn(y: Int) => y)
+pub fn problem() -> Int fails Problem = { fail Nope }
+pub fn recover() -> Int = { try { 1 + problem()? } catch { Nope => 19 } }
+`;
+  add("astra/extra-tail-guarded", (b) => run3WayCase(b, "astra/extra-guarded", ASTRA_EXTRA, "guarded", [vInt(1)], { specs: true }));
+  add("astra/extra-direct-capture", (b) => run3WayCase(b, "astra/extra-capture", ASTRA_EXTRA, "direct", [vInt(5)]));
+  add("astra/extra-recover", (b) => run3WayCase(b, "astra/extra-recover", ASTRA_EXTRA, "recover", []));
+
+  const ASTRA_PATTERN = `module Pattern
+level L3
+realm shared
+pub type Token = | Num(BigInt) | Empty
+pub fn variant(n: BigInt) -> Int = {
+  match Num(n) { Num(9007199254740993) => 1, Num(_) | Empty => 0, }
+}
+pub fn post(n: Int) -> Int ensures match outcome { Ok(1) => true, Ok(_) | Fail(_) => false } = n
+pub type Item = | Point { x: Int, y: Int } | Dot { z: Int } | Other
+pub fn named() -> Int = {
+  let p = Point { y: 2, x: 1 }
+  match p { Point { x: n, .. } | Dot { z: n } => n, Other => 0, }
+}
+`;
+  add("astra/pattern-bigint-variant", (b) => run3WayCase(b, "astra/pat-big", ASTRA_PATTERN, "variant", [vBigInt(9007199254740993n)]));
+  add("astra/pattern-post-ok-1", (b) => run3WayCase(b, "astra/pat-post", ASTRA_PATTERN, "post", [vInt(1)], { specs: true }));
+  add("astra/pattern-named-field-order", (b) => run3WayCase(b, "astra/pat-named", ASTRA_PATTERN, "named", []));
+
+  // ---------------------------------------------------------------------------
+  // Section B: Opus Gate #2 Probes (critical `p1..p4` + security `b/` + `hostile`)
+  // ---------------------------------------------------------------------------
+  const E = `pub error E =
+  | Bad
+  | Other(Int)
+fn chk(n: Int) -> Int fails E = {
+  if n < 0 { fail Bad }
+  n
+}
+`;
+  const opusQuick: Array<[string, string, TautValue[], boolean?]> = [
+    ["opus/and-try-neg", `${E}pub export fn main(n: Int) -> Int fails E = { if n >= 0 && chk(n: n)? > 10 { 1 } else { 2 } }`, [vInt(-5)]],
+    ["opus/or-try-neg", `${E}pub export fn main(n: Int) -> Bool fails E = { n < 0 || chk(n: n)? > 10 }`, [vInt(-5)]],
+    ["opus/let-if-fail", `${E}pub export fn main(n: Int) -> Int fails E = { let x = if n < 0 { fail Bad } else { n }
+  7 }`, [vInt(-5)]],
+    ["opus/let-match-fail", `${E}pub export fn main(n: Int) -> Int fails E = { let x = match n { 0 => fail Bad, k => k, }
+  7 }`, [vInt(0)]],
+    ["opus/let-block-try", `${E}pub export fn main(n: Int) -> Int fails E = { let x = { let y = chk(n: n)?
+  y + 1 }
+  7 }`, [vInt(-5)]],
+    ["opus/eval-order-try", `${E}pub export fn main(n: Int) -> Int fails E = { (1 / n) + chk(n: 0 - 1)? }`, [vInt(0)]],
+    ["opus/fold-w32", `import Core.Array\npub export fn main(n: Int) -> WrapInt32 = { let z: WrapInt32 = 0\n  Array.fold([1, 2, n], init: z, step: fn(a, x) => a + 2000000000) }`, [vInt(3)]],
+    ["opus/fold-i32", `import Core.Array\npub export fn main(n: Int) -> Int32 = { Array.fold([1, 2, n], init: 0, step: fn(a, x) => a + 2000000000) }`, [vInt(3)]],
+    ["opus/fold-spread", `import Core.Array\npub struct Acc { n: Int, s: Int }\npub export fn main(n: Int) -> Int = { let r = Array.fold([1, 2, n], init: Acc { n: 0, s: 0 }, step: fn(a, x) => Acc { ..a, s: a.s + x })\n  r.s }`, [vInt(3)]],
+    ["opus/err-field-order", `pub type S = | R { w: Int, h: Int } | Q\npub export fn main(n: Int) -> Int = { match R { h: 1, w: n } { R { w, h } => w * 100 + h, Q => 0, } }`, [vInt(5)]],
+    ["opus/reserved-field", `pub struct S { class: Int, delete: Int }\npub export fn main(n: Int) -> Int = { let s = S { class: n, delete: 1 }\n  s.class }`, [vInt(5)]],
+    ["opus/lambda-try-map", `${E}import Core.Array\npub export fn main(n: Int) -> Array(Int) fails E = { Array.try_map([1, n], fn(x) => chk(n: x)?) }`, [vInt(-1)]],
+    ["opus/count-by", `import Core.Array\npub export fn main(n: Int) -> Int = { Array.count_by([1, n], fn(x) => x > 1) }`, [vInt(5)]],
+    ["opus/ret-narrow", `pub domain Qty = Int in 0..=100\npub export fn main(n: Int) -> Qty = { let a = Qty.from_int(n)\n  a + a }`, [vInt(60)]],
+    ["opus/arg-narrow", `pub domain Qty = Int in 0..=100\nfn f(q: Qty) -> Qty = { q }\npub export fn main(n: Int) -> Qty = { let a = Qty.from_int(n)\n  f(q: a + a) }`, [vInt(60)]],
+    ["opus/variant-narrow", `pub domain Qty = Int in 0..=100\npub type V = | X(Qty) | Y\npub export fn main(n: Int) -> V = { let a = Qty.from_int(n)\n  X(a + a) }`, [vInt(60)]],
+    ["opus/mul-lit-scale", `import Core.Decimal\npub export fn main(n: Int) -> Decimal53(2) = { Decimal.mul(1.50d, 1.5000d, to: 2, round: HalfEven) }`, [vInt(3)]],
+    ["opus/div-lit-scale", `import Core.Decimal\npub export fn main(n: Int) -> Decimal53(2) = { Decimal.div(1.50d, divisor: 0.3333d, to: 2, round: HalfEven) }`, [vInt(3)]],
+    ["opus/map-float-div", `import Core.Array\npub export fn main(n: Int) -> Float64 = { let ys = Array.map([3.0, 2.5], fn(x) => x / (x + x))\n  Array.get(ys, 0) }`, [vInt(1)]],
+    ["opus/text-cmp-payload", `pub type Opt = | Some(Text, Text) | None\npub export fn main(a: Text, b: Text) -> Bool = { let o = Some(a, b)\n  match o { Some(x, y) => x < y, None => false, } }`, [vText("\u{FF5E}"), vText("\u{1F600}")]],
+    ["opus/big-cmp-lit", `pub export fn main(n: BigInt) -> Bool = { n == 5 }`, [vBigInt(5n)]],
+    ["opus/opt-big-payload", `pub type Opt = | Some(BigInt) | None\npub export fn main(n: BigInt) -> BigInt = { let o = Some(n)\n  match o { Some(x) => x + x, None => n, } }`, [vBigInt(5n)]],
+    ["opus/arr-build-push", `import Core.Array\npub export fn main(n: Int) -> Array(Int) = { Array.build(fn(b) => { ArrayBuilder.push(b, n)\n  ArrayBuilder.push(b, ArrayBuilder.len(b)) }) }`, [vInt(1)]],
+    ["opus/tail-in-block", `fn f(n: Int) -> Int = { if n <= 0 { 0 } else { let y = { let z = n - 1\n  f(n: if z > 3 { 0 } else { 0 }) }\n  f(n: n - 1 + y) } }\npub export fn main(n: Int) -> Int = { f(n: n) }`, [vInt(5)]],
+  ];
+  for (const [id, body, args, specs] of opusQuick) {
+    const modName = `P.${id.replace(/[^A-Za-z0-9]/g, "_")}`;
+    const src = `module ${modName}\nlevel L1\nrealm shared\n\n${body}\n`;
+    add(id, (b) => run3WayCase(b, id, src, "main", args, { isExport: true, specs: specs ?? true }));
+  }
+
+  // Generic Secret redaction + Alias immutability + 100k RecList + Deep 26-level tyKey + _internal/ isolation
+  add("opus/generic-secret-and-alias-freeze", async (b) => {
+    const built = await buildStdin(
+      b,
+      `module Sec.Gen
+level L1
+realm shared
+import Core.Array
+
+pub struct S { t: Secret(Text), n: Int }
+pub type O(a) = | Some(a) | None
+pub struct Bx(a) { v: a }
+let cached: Array(Int) = [1, 2, 3]
+
+pub export fn f(t: Secret(Text)) -> O(Secret(Text)) = { Some(t) }
+pub export fn g(t: Secret(Text)) -> Bx(Secret(Text)) = { Bx { v: t } }
+pub export fn h(t: S) -> O(S) = { Some(t) }
+pub export fn aliased() -> Bx(Array(Int)) = { Bx { v: cached } }
+pub export fn sum_cached() -> Int = { Array.len(cached) }
+`,
+    );
+    const rf = built.mod.f("hunter2");
+    assert(!JSON.stringify(rf).includes("hunter2"), `Opt(Secret(Text)) leaked secret: ${JSON.stringify(rf)}`);
+    const rg = built.mod.g("hunter2");
+    assert(!JSON.stringify(rg).includes("hunter2"), `Bx(Secret(Text)) leaked secret: ${JSON.stringify(rg)}`);
+    const rh = built.mod.h({ t: "hunter2", n: 1 });
+    assert(!JSON.stringify(rh).includes("hunter2"), `Opt(S) leaked secret: ${JSON.stringify(rh)}`);
+    assert(Object.isFrozen(rh.value.value), "Opt(S) payload must be frozen");
+
+    const ra = built.mod.aliased();
+    assert(Object.isFrozen(ra.value.v), "aliased array must be frozen on egress");
+    let threw = false;
+    try {
+      ra.value.v.length = 0;
+    } catch {
+      threw = true;
+    }
+    assert(threw, "truncating aliased array must throw TypeError");
+    assertEq(built.mod.sum_cached().value, 3, "internal cached array intact");
+  });
+
+  add("opus/deep-26-tykey-no-collapse", async (b) => {
+    const nest = (n: number, t: string) => "Array(".repeat(n) + t + ")".repeat(n);
+    const nv = (n: number, v: unknown): unknown => {
+      for (let i = 0; i < n; i++) v = [v];
+      return v;
+    };
+    const built = await buildStdin(
+      b,
+      `module Deep.Key
+level L1
+realm shared
+pub export fn main(o: (${nest(26, "Int")}, ${nest(26, "Text")})) -> (${nest(26, "Int")}, ${nest(26, "Text")}) = { o }
+`,
+    );
+    assertEq(built.mod.main([nv(26, 1), nv(26, "a")]).ok, true, "deep26 valid");
+    assertEq(built.mod.main([nv(26, 1), nv(26, 2)]).ok, false, "deep26 invalid number for Text must reject");
+  });
+
+  add("opus/rec-list-100k-via-record", async (b) => {
+    const built = await buildStdin(
+      b,
+      `module Rec.List100k
+level L1
+realm shared
+pub type L = | Cons { v: Int, rest: { next: L } } | Nil
+fn mk(n: Int, acc: L) -> L = { if n == 0 { acc } else { mk(n: n - 1, acc: Cons { v: n, rest: { next: acc } }) } }
+pub export fn lst(n: Int) -> L = { mk(n: n, acc: Nil) }
+`,
+    );
+    const r = built.mod.lst(100_000);
+    assertEq(r.ok, true, "100k list through record field succeeded without stack overflow");
+  });
+
+  add("opus/public-mjs-no-raw-exports", async (b) => {
+    const ledSrc = readFileSync(resolve(CORES_DIR, "ledger.tt"), "utf8");
+    const built = await buildStdin(b, ledSrc);
+    const leaked = Object.keys(built.mod).filter((k) => /\$raw$/.test(k));
+    assertEq(leaked.length, 0, `public Billing.Ledger.mjs must NOT export $raw (got ${leaked.join(", ")})`);
+  });
+
+  // ---------------------------------------------------------------------------
+  // Section C: TypeScript NodeNext `.d.mts` + Nominal Brands + Multi-module Imports
+  // ---------------------------------------------------------------------------
+  add("ts/nodenext-dmts-brands-and-imports", async (b) => {
+    const tsc = findTscCommand();
+    const dir = makeTempDir("taut-g2-ts-");
+
+    // 1. Cores NodeNext consumer (`use.mts`)
+    const coresProj = join(dir, "cores-proj");
+    const coresOut = join(dir, "cores-out");
+    mkdirSync(join(coresProj, "src/Billing"), { recursive: true });
+    mkdirSync(coresOut, { recursive: true });
+    writeFileSync(join(coresProj, "src/Billing/Ledger.tt"), readFileSync(resolve(CORES_DIR, "ledger.tt"), "utf8"));
+    writeFileSync(join(coresProj, "src/Billing/Invoice.tt"), readFileSync(resolve(CORES_DIR, "invoice.tt"), "utf8"));
+    const cp = runTautc(b, ["build", "--js", "--out", coresOut, coresProj]);
+    assertEq(cp.status, 0, `cores build failed: ${cp.stderr}`);
+    assert(existsSync(join(coresOut, "Billing.Invoice.d.mts")), "missing Billing.Invoice.d.mts for NodeNext");
+    writeFileSync(join(coresOut, "use.mts"), `import { compute_totals } from "./Billing.Invoice.mjs";\nconst x = compute_totals([], "0.2000");\nvoid x;\n`);
+    execFileSync(tsc[0]!, [...tsc.slice(1), "--noEmit", "--strict", "--module", "NodeNext", "--moduleResolution", "NodeNext", join(coresOut, "use.mts")], { stdio: "pipe" });
+
+    // 2. Brand separation + duplicate param escape (`Types.tt`)
+    const brandOut = join(dir, "brand-out");
+    mkdirSync(brandOut, { recursive: true });
+    const brandSrc = `module Types
+level L3
+realm shared
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+pub domain Eur = Decimal53(2) in 0.00d..=100.00d
+pub domain Id = BigInt in 0..=100
+pub export fn pay(x: Usd) -> Usd uses {} = x
+pub export fn euro(x: Eur) -> Eur uses {} = x
+pub export fn identity(x: Id) -> Id uses {} = x
+pub export fn sum(get: Int, get_: Int) -> Int uses {} = get + get_
+`;
+    const bp = runTautc(b, ["build", "--js", "--out", brandOut, "--stdin"], brandSrc);
+    assertEq(bp.status, 0, `brand build failed: ${bp.stderr}`);
+    const brandExt = existsSync(join(brandOut, "Types.d.mts")) ? "./Types.mjs" : "./Types";
+    writeFileSync(
+      join(brandOut, "use.mts"),
+      `import { pay, euro, identity, sum, type Usd, type Eur } from "${brandExt}";
+const eRes = euro("1.00");
+if (eRes.ok) {
+  const eur: Eur = eRes.value;
+  // @ts-expect-error nominal outputs must differ
+  const usd: Usd = eur;
+  void usd;
+  // @ts-expect-error Eur must not be accepted as Usd
+  pay(eur);
+}
+const id = identity("1");
+if (id.ok) {
+  const big: bigint = id.value;
+  void big;
+}
+void sum(1, 2);
+`,
+    );
+    execFileSync(tsc[0]!, [...tsc.slice(1), "--noEmit", "--strict", "--module", "NodeNext", "--moduleResolution", "NodeNext", join(brandOut, "use.mts")], { stdio: "pipe" });
+
+    // 3. Multi-module imported types (`Models.tt` + `Client.tt`)
+    const mmProj = join(dir, "mm-proj");
+    const mmOut = join(dir, "mm-out");
+    mkdirSync(join(mmProj, "src"), { recursive: true });
+    mkdirSync(mmOut, { recursive: true });
+    writeFileSync(join(mmProj, "src/Models.tt"), `module Models\nlevel L3\nrealm shared\npub domain Dollars = Decimal53(2) in 0.00d..=100.00d\npub struct Bill { amount: Dollars }\n`);
+    writeFileSync(join(mmProj, "src/Client.tt"), `module Client\nlevel L3\nrealm shared\nimport Models\npub export fn total(x: Models.Bill) -> Models.Dollars uses {} = x.amount\n`);
+    const mp = runTautc(b, ["build", "--js", "--out", mmOut, mmProj]);
+    assertEq(mp.status, 0, `multi build failed: ${mp.stderr}`);
+    const clientDts = readFileSync(
+      existsSync(join(mmOut, "Client.d.mts")) ? join(mmOut, "Client.d.mts") : join(mmOut, "Client.d.ts"),
+      "utf8",
+    );
+    assert(!clientDts.includes("unknown"), `Client.d.mts leaked 'unknown' for imported type:\n${clientDts}`);
+  });
+
+  // ---------------------------------------------------------------------------
+  // Section D: Real AST-Span VLQ v3 Sourcemap Line Check (`Billing.Invoice.mjs`)
+  // ---------------------------------------------------------------------------
+  add("sourcemap/invoice-real-ast-lines", async (b) => {
+    const invSrc = readFileSync(resolve(CORES_DIR, "invoice.tt"), "utf8");
+    const built = await buildStdin(b, invSrc, true);
+    const map = JSON.parse(built.mapRaw) as { version: number; file?: string; sourcesContent: string[]; mappings: string };
+    assertEq(map.version, 3, "sourcemap v3");
+    const srcLines = map.sourcesContent[0]!.split("\n");
+    const mappedFile = map.file && existsSync(join(built.outDir, map.file))
+      ? readFileSync(join(built.outDir, map.file), "utf8")
+      : existsSync(join(built.outDir, "_internal", "Billing.Invoice.mjs"))
+        ? readFileSync(join(built.outDir, "_internal", "Billing.Invoice.mjs"), "utf8")
+        : built.js;
+    const jsLines = mappedFile.split("\n");
+
+    let hitNonLast = 0;
+    let totalBodyHits = 0;
+    for (let i = 0; i < jsLines.length; i++) {
+      const l = jsLines[i]!;
+      if (/let subtotal|const tax|grand_total/.test(l) && !l.trim().startsWith("//")) {
+        const srcL = findMappedSrcLine(map, i);
+        if (srcL !== null) {
+          totalBodyHits++;
+          if (srcL < srcLines.length - 1 && (srcLines[srcL] ?? "").trim().length > 0) {
+            hitNonLast++;
+          }
+        }
+      }
+    }
+    assert(totalBodyHits > 0, `expected at least one mapped body line in ${map.file ?? "Billing.Invoice.mjs"}`);
+    assert(hitNonLast > 0, `${map.file ?? "Billing.Invoice.mjs"} body lines all collapsed to blank EOF line ${srcLines.length}!`);
+  });
+
+  return cases;
+}
+
+async function main(): Promise<void> {
+  const args = process.argv.slice(2);
+  let binPath: string | null = null;
+  let filter: string | null = null;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--filter" && i + 1 < args.length) filter = args[++i]!;
+    else if (!binPath) binPath = a;
+    else throw new Error(`Unexpected arg: ${a}`);
+  }
+  if (!binPath) {
+    console.error("Usage: bun run compiler/tests/diff_gate2_probes.ts <path-to-tautc> [--filter <substr>]");
+    console.error("       node compiler/tests/diff_gate2_probes.ts <path-to-tautc> [--filter <substr>]");
+    process.exit(2);
+  }
+
+  const cases = buildCases().filter((c) => !filter || c.id.includes(filter));
+  const started = performance.now();
+  let failures = 0;
+  try {
+    for (const tc of cases) {
+      try {
+        await tc.run(binPath);
+      } catch (err) {
+        failures++;
+        console.error(`FAIL [${tc.id}]: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  } finally {
+    for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
+  }
+
+  const elapsedMs = performance.now() - started;
+  if (failures > 0) {
+    console.error(`FAIL: ${failures}/${cases.length} Gate #2 probes failed (${elapsedMs.toFixed(1)} ms)`);
+    process.exit(1);
+  }
+  console.log(
+    JSON.stringify(
+      {
+        status: "PASS",
+        runtime: typeof Bun !== "undefined" ? `bun-${Bun.version}` : `node-${process.version}`,
+        totalCases: cases.length,
+        elapsedMs: Number(elapsedMs.toFixed(1)),
+      },
+      null,
+      2,
+    ),
+  );
+}
+
+void main();
