@@ -1995,6 +1995,130 @@ pub export fn caught(x: D) -> Int uses {} = {
     assert(trapped, "n5-secret-unify out-of-bounds q+q must trap via Secret(Qty) unifying t=Qty");
   });
 
+  // =========================================================================
+  // Section O: #664 Opus 5.6 High Commit 63 Freeze Confirmation (B1/B2/B4/dts)
+  // =========================================================================
+  // B1: imported struct invariant in `requires` (both literal and spread) + dts BoundaryError collision
+  add("c664/b1-imported-struct-inv-contract", async (b) => {
+    const proj = makeTempDir("xm-b1-");
+    mkdirSync(join(proj, "src/Lib"), { recursive: true });
+    mkdirSync(join(proj, "src/App"), { recursive: true });
+    writeFileSync(join(proj, "taut.toml"), `[package]\nname = "xm"\nversion = "0.1.0"\n`);
+    writeFileSync(join(proj, "src/Lib/B.tt"), `module Lib.B\nlevel L1\nrealm shared\npub domain Qty = Int in 0..=100\npub struct V { a: Int, b: Int }\n  invariant self.a <= self.b\npub type BoundaryErrorKind = | Win | Loss(Int)\npub struct BoundaryError { a: Int }\n`);
+    writeFileSync(join(proj, "src/App/A.tt"), `module App.A\nlevel L1\nrealm shared\nimport Lib.B\npub export fn lit(n: Int) -> Int requires (B.V { a: n, b: 5 }).b == 5 = { n }\npub export fn spr(v: B.V, n: Int) -> Int requires (B.V { ..v, a: n }).b == 5 = { n }\npub export fn f(o: B.BoundaryErrorKind) -> B.BoundaryErrorKind = { o }\npub export fn g(o: B.BoundaryError) -> B.BoundaryError = { o }\n`);
+    const outDir = join(proj, "out");
+    const br = runTautc(b, ["build", "--js", "--runtime-check-specs", "--out", outDir, proj]);
+    assert(br.signal === null && br.status === 0, `c664/b1 build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);
+    const mod = (await import(`${pathToFileURL(join(outDir, "App.A.mjs")).href}?v=${Date.now()}-${seq++}`)) as {
+      lit: (n: number) => { ok: boolean; value?: number; error?: { kind: string } };
+      spr: (v: { a: number; b: number }, n: number) => { ok: boolean; value?: number; error?: { kind: string } };
+    };
+    assertEq(mod.lit(3).ok, true, "lit(3) must succeed");
+    let litTrapped = false;
+    try { const r = mod.lit(10); litTrapped = !r.ok; } catch (e) { litTrapped = String(e).includes("Struct invariant violated: V"); }
+    assert(litTrapped, "lit(10) must trap imported struct invariant");
+    assertEq(mod.spr({ a: 1, b: 5 }, 3).ok, true, "spr(3) must succeed");
+    let sprTrapped = false;
+    try { const r = mod.spr({ a: 1, b: 5 }, 10); sprTrapped = !r.ok; } catch (e) { sprTrapped = String(e).includes("Struct invariant violated: V"); }
+    assert(sprTrapped, "spr(10) must trap imported struct invariant");
+    const dts = readFileSync(join(outDir, "App.A.d.ts"), "utf8");
+    assert(dts.includes("BoundaryErrorKind_2") && dts.includes("BoundaryError_2"), `App.A.d.ts must rename colliding BoundaryError types, got:\n${dts}`);
+  });
+
+  // B2: struct spread in `requires` must enforce domain bounds on overridden fields
+  add("c664/b2-contract-struct-spread-domain", async (b) => {
+    const src = `module Z.R\nlevel L1\nrealm shared\npub domain Qty = Int in 0..=100\npub struct S { q: Qty, z: Int }\npub export fn f(s: S, a: Qty) -> Int requires (S { ..s, q: a + a }).z == 1 = { s.z }\n`;
+    const outDir = makeTempDir("b2-spr-");
+    const br = runTautc(b, ["build", "--js", "--runtime-check-specs", "--stdin", "--out", outDir], src);
+    assert(br.signal === null && br.status === 0, `c664/b2 build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);
+    const mod = (await import(`${pathToFileURL(join(outDir, "Z.R.mjs")).href}?v=${Date.now()}-${seq++}`)) as {
+      f: (s: { q: number; z: number }, a: number) => { ok: boolean; value?: number; error?: { kind: string } };
+    };
+    assertEq(mod.f({ q: 1, z: 1 }, 10).ok, true, "b2 in-bounds must succeed");
+    let trapped = false;
+    try {
+      const r = mod.f({ q: 1, z: 1 }, 60);
+      trapped = !r.ok;
+    } catch (e) {
+      trapped = String(e).includes("Qty");
+    }
+    assert(trapped, "c664/b2 out-of-bounds a+a in contract struct spread must trap");
+  });
+
+  // B4: nested closure call depth 24 must compile linearly (< 500 ms), NOT exponentially (~4,800 ms)
+  add("c664/b4-nested-closure-depth24-linear", async (b) => {
+    let call = "n";
+    for (let i = 0; i < 24; i++) call = `g(${call})`;
+    const src = `module Z.B\nlevel L1\nrealm shared\npub export fn f(n: Int) -> Int = {\n  let g = fn(x: Int) -> Int => x + 1\n  ${call}\n}\n`;
+    const outDir = makeTempDir("b4-d24-");
+    const t0 = performance.now();
+    const br = runTautc(b, ["build", "--js", "--stdin", "--out", outDir], src);
+    const ms = performance.now() - t0;
+    assert(br.signal === null && br.status === 0, `c664/b4 build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);
+    assert(ms < 500, `c664/b4 depth-24 nested closure call took ${ms.toFixed(1)} ms (expected < 500 ms)`);
+    const mod = (await import(`${pathToFileURL(join(outDir, "Z.B.mjs")).href}?v=${Date.now()}-${seq++}`)) as {
+      f: (n: number) => { ok: boolean; value?: number };
+    };
+    const r = mod.f(10);
+    assertEq(r.ok, true, "b4 f(10) ok");
+    assertEq(r.value, 34, "b4 f(10) == 34");
+  });
+
+  // =========================================================================
+  // Section P: #670 Astra 6.3 XHigh Commit 63 Freeze Confirmation (B3/B4/B5)
+  // =========================================================================
+  const Q670 = `module Astra670\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\n`;
+  const pCases: Array<[string, string, TautValue[]]> = [
+    ["b3-set-inv-bad", `${Q670}fn through(x: D) -> Bool = Array.len(Array.set([x], 0, value: x + x)) == 1\npub struct S { d: D }\n  invariant through(x: self.d)\npub export fn main(n: Int) -> Int = { let _ = S { d: D.from_int(n) }\n  1 }`, [vInt(6)]],
+    ["b3-set-inv-ok", `${Q670}fn through(x: D) -> Bool = Array.len(Array.set([x], 0, value: x + x)) == 1\npub struct S { d: D }\n  invariant through(x: self.d)\npub export fn main(n: Int) -> Int = { let _ = S { d: D.from_int(n) }\n  1 }`, [vInt(5)]],
+    ["b3-set-oob-inv-bad", `${Q670}fn through(x: D) -> Bool = Array.len(Array.set([x], 1, value: x + x)) == 1\npub struct S { d: D }\n  invariant through(x: self.d)\npub export fn main(n: Int) -> Int = { let _ = S { d: D.from_int(n) }\n  1 }`, [vInt(6)]],
+    ["b3-push-inv-bad", `${Q670}fn through(x: D) -> Bool = Array.len(Array.push([x], value: x + x)) == 2\npub struct S { d: D }\n  invariant through(x: self.d)\npub export fn main(n: Int) -> Int = { let _ = S { d: D.from_int(n) }\n  1 }`, [vInt(6)]],
+    ["b4-indirect-order", `${Q670}fn pick(n: Int) -> fn(D, Int) -> Int = fn(a, b) => b + n\npub export fn main(n: Int) -> Int = { let x = D.from_int(n)\n  pick(n: 1 / 0)(x + x, 1 / n) }`, [vInt(6)]],
+    ["b5-variant-order-inv", `${Q670}pub type Pick(a) = | Named { v: a, k: Int } | Both(a, Int)\nfn through(x: D) -> Bool = { let p: Pick(D) = Named { v: x + x, k: 1 / 0 }\n  true }\npub struct S { d: D }\n  invariant through(x: self.d)\npub export fn main(n: Int) -> Int = { let _ = S { d: D.from_int(n) }\n  1 }`, [vInt(6)]],
+    ["b7-pipe-set", `${Q670}pub export fn main(n: Int) -> Int = { let x = D.from_int(n)\n  Array.len([x] |> Array.set(0, value: x + x)) }`, [vInt(6)]],
+    ["b7-pipe-push", `${Q670}pub export fn main(n: Int) -> Int = { let x = D.from_int(n)\n  Array.len([x] |> Array.push(value: x + x)) }`, [vInt(6)]],
+    ["b7-pipe-concat", `${Q670}pub export fn main(n: Int) -> Int = { let x = D.from_int(n)\n  Array.len([x] |> Array.concat(ys: [x + x])) }`, [vInt(6)]],
+  ];
+  for (const [id, src, cargs] of pCases) {
+    add(`c670/${id}`, (b) => run3WayCase(b, `c670/${id}`, src, "main", cargs, { isExport: true }));
+  }
+
+  // =========================================================================
+  // Section Q: #675 Neon XHigh Commit 63 Freeze Confirmation (C63-1/2/5/7)
+  // =========================================================================
+  // C63-2: nested struct invariants must NOT collide on hardcoded `_cs`
+  add("c675/c63-2-nested-struct-inv-no-tdz", (b) => {
+    const src = `module Neon675\nlevel L1\nrealm shared\npub struct B { y: Int }\n  invariant self.y > 0\npub struct A { x: Int }\n  invariant (B { y: self.x }).y > 0\npub struct Outer { z: Int }\n  invariant (A { x: self.z }).x > 0\npub export fn main(n: Int) -> Int = { (Outer { z: n }).z }\n`;
+    return run3WayCase(b, "c675/c63-2-nested-struct-inv-no-tdz", src, "main", [vInt(5)], { isExport: true });
+  });
+  // C63-5: qualified generic fn call (`Lib.pr(x: a, y: a + a)`) must specialize TypeVars
+  add("c675/c63-5-qual-gen-fn-narrow", async (b) => {
+    const proj = makeTempDir("c63-5-");
+    mkdirSync(join(proj, "src"), { recursive: true });
+    writeFileSync(join(proj, "taut.toml"), `[package]\nname = "qgen"\nversion = "0.1.0"\n`);
+    writeFileSync(join(proj, "src/Lib.tt"), `module Lib\nlevel L1\nrealm shared\npub fn pr(x: t, y: t) -> (t, t) = { (x, y) }\n`);
+    writeFileSync(join(proj, "src/App.tt"), `module App\nlevel L1\nrealm shared\nimport Lib\npub domain Qty = Int in 0..=100\npub export fn main(n: Int) -> Bool = { let a = Qty.from_int(n)\n  Lib.pr(x: a, y: a + a).1 > Qty.max }\n`);
+    const outDir = join(proj, "out");
+    const br = runTautc(b, ["build", "--js", "--out", outDir, proj]);
+    assert(br.signal === null && br.status === 0, `c63-5 build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);
+    const mod = (await import(`${pathToFileURL(join(outDir, "App.mjs")).href}?v=${Date.now()}-${seq++}`)) as {
+      main: (n: number) => { ok: boolean; value?: boolean; error?: { kind: string } };
+    };
+    let trapped = false;
+    try { const r = mod.main(60); trapped = !r.ok; } catch (e) { trapped = String(e).includes("Qty"); }
+    assert(trapped, "c63-5 qualified generic Lib.pr(x: a, y: a + a) must trap on Qty bound");
+  });
+  // C63-7 #3: contract_mode StructLit first_occ: true (`P2 { x: a + a, y: a }` inside invariant)
+  add("c675/c63-7-contract-struct-first-occ", (b) => {
+    const src = `module Neon675C\nlevel L1\nrealm shared\npub domain Qty = Int in 0..=100\npub struct P2(a) { x: a, y: a }\nfn through(a: Qty) -> Bool = { (P2 { x: a + a, y: a }).x > Qty.max }\npub struct S { a: Qty }\n  invariant through(a: self.a)\npub export fn main(n: Int) -> Int = { let _ = S { a: Qty.from_int(n) }\n  1 }\n`;
+    return run3WayCase(b, "c675/c63-7-contract-struct-first-occ", src, "main", [vInt(60)], { isExport: true });
+  });
+  // C63-1: `if`/`match` invariants on domain, opaque, and struct must NOT be skipped (internal + facade!)
+  add("c675/c63-1-if-match-inv-internal", (b) => {
+    const src = `module Neon675D\nlevel L1\nrealm shared\npub domain Even = Int in 0..=100\n  invariant if (self % 2) == 0 { true } else { false }\npub struct S { x: Int }\n  invariant if self.x > 0 { true } else { false }\npub export fn main(n: Int) -> Int = { let _ = Even.from_int(n)\n  (S { x: n }).x }\n`;
+    return run3WayCase(b, "c675/c63-1-if-match-inv-internal", src, "main", [vInt(3)], { isExport: true });
+  });
+
   return cases;
 }
 

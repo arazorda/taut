@@ -3647,7 +3647,7 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                             ctx.out.push_byte(41u8)
                             return
                         }
-                        if any_rv_cbv && !ctx.contract_mode {
+                        if any_rv_cbv {
                             let saved_p = clone_bytes(ctx.pending_stmts)
                             ctx.pending_stmts = std.bytes.Bytes.new()
                             let stmts_b: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -3728,7 +3728,7 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                                     }
                                 } else { false }
                             }
-                            let need_n: bool = !ctx.contract_mode && !val_dom_ok && ty_needs_cbv_narrow_rec(ctx.type_env, fty, 0u32)
+                            let need_n: bool = !val_dom_ok && ty_needs_cbv_narrow_rec(ctx.type_env, fty, 0u32)
                             if need_n { any_rv_nar = true }
                             ctx.pending_stmts = std.bytes.Bytes.new()
                             let vj = capture_expr_js(mut ctx, fi.value)
@@ -3815,61 +3815,149 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                         qualify_mod_sym(ctx, s.mod_idx, struct_sym(mn, s.name))
                     }
                     if spread != taut_syntax.NO_ID && ctx.in_contract {
+                        // Opus B1 + B2: exact-BigInt contract struct spread with source-order field narrowing
+                        // AND imported/local struct invariant checks!
+                        let s_oty_cs: taut_typecheck.TypeId = if exp_ty_in.raw != taut_typecheck.NO_TYPE {
+                            exp_ty_in
+                        } else {
+                            ctx.expr_ty(spread)
+                        }
+                        let s_ftys_cs: Vec<taut_typecheck.TypeId> = if s.type_params.len() > 0u64 {
+                            let bindings: Vec<taut_typecheck.TypeId> = Vec.with_capacity(s.type_params.len())
+                            let bi: u64 = 0u64
+                            while bi < s.type_params.len() { bindings.push(js_no_type()); bi = bi + 1u64 }
+                            if s_oty_cs.raw != taut_typecheck.NO_TYPE {
+                                match ctx.type_env.pool.kind(s_oty_cs) {
+                                    taut_typecheck.TypeKind.Struct { args: oa, .. } => {
+                                        let oi: u32 = 0u32
+                                        while oi < oa.len && oi.to_u64() < bindings.len() {
+                                            let at = ctx.type_env.pool.id_at(oa, oi)
+                                            if at.raw != taut_typecheck.NO_TYPE { bindings[oi.to_u64()] = at }
+                                            oi = oi + 1u32
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let ki: u32 = 0u32
+                            while ki < fields.len {
+                                let fi_k = ctx.ast.field_inits[(fields.start + ki).to_u64()]
+                                let fn_k = ctx.ast.idents[fi_k.name.to_u64()].name
+                                let fdi: u64 = 0u64
+                                while fdi < s.field_names.len() {
+                                    if s.field_names[fdi] == fn_k {
+                                        infer_bind_tvar(ctx.type_env, s.field_types[fdi], ctx.expr_ty(fi_k.value), s.type_params.view_of(), mut bindings, true, 0u32)
+                                        break
+                                    }
+                                    fdi = fdi + 1u64
+                                }
+                                ki = ki + 1u32
+                            }
+                            let r: Vec<taut_typecheck.TypeId> = Vec.with_capacity(s.field_types.len())
+                            let sfi: u64 = 0u64
+                            while sfi < s.field_types.len() {
+                                r.push(subst_ty_deep_rec(mut ctx.type_env.pool, s.field_types[sfi], s.type_params.view_of(), bindings.view_of(), 0u32))
+                                sfi = sfi + 1u64
+                            }
+                            r
+                        } else {
+                            s.field_types.clone()
+                        }
                         let cls = qualify_mod_sym(ctx, s.mod_idx, "_S$$${mangle_mod_prefix(mn)}$$${s.name}")
                         let st = ctx.fresh_tmp()
+                        let saved_p = clone_bytes(ctx.pending_stmts)
+                        ctx.pending_stmts = std.bytes.Bytes.new()
+                        let stmts_b: std.bytes.Bytes = std.bytes.Bytes.new()
                         let sjs = capture_expr_js(mut ctx, spread)
-                        ctx.out.push_str("(() => { const ${st} = ${sjs}; const _cs = new ${cls}(")
+                        if ctx.pending_stmts.len() > 0u64 {
+                            stmts_b.push_bytes(ctx.pending_stmts.view_of())
+                            ctx.pending_stmts = std.bytes.Bytes.new()
+                        }
+                        stmts_b.push_str("const ${st} = ${sjs}; ")
+                        let src_tmps: Vec<str> = Vec.with_capacity(fields.len.to_u64())
+                        let sk: u32 = 0u32
+                        while sk < fields.len {
+                            let fi_node = ctx.ast.field_inits[(fields.start + sk).to_u64()]
+                            let fn_s = ctx.ast.idents[fi_node.name.to_u64()].name
+                            let vt = ctx.fresh_tmp()
+                            let vj = capture_expr_js(mut ctx, fi_node.value)
+                            if ctx.pending_stmts.len() > 0u64 {
+                                stmts_b.push_bytes(ctx.pending_stmts.view_of())
+                                ctx.pending_stmts = std.bytes.Bytes.new()
+                            }
+                            stmts_b.push_str("const ${vt} = ${vj}; ")
+                            let fdi: u64 = 0u64
+                            while fdi < s.field_names.len() {
+                                if s.field_names[fdi] == fn_s {
+                                    if ty_contains_domain(ctx.type_env, s_ftys_cs[fdi]) {
+                                        stmts_b.push_str(capture_narrow_js(mut ctx, vt, s_ftys_cs[fdi]))
+                                    }
+                                    break
+                                }
+                                fdi = fdi + 1u64
+                            }
+                            src_tmps.push(vt)
+                            sk = sk + 1u32
+                        }
+                        ctx.pending_stmts = move saved_p
+                        let stmts_s = bytes_to_str_lossy(stmts_b)
+                        let cs_t = ctx.fresh_tmp()
+                        ctx.out.push_str("(() => { ${stmts_s}const ${cs_t} = new ${cls}(")
                         let fi: u64 = 0u64
                         while fi < s.field_names.len() {
                             if fi > 0u64 { ctx.out.push_str(", ") }
                             let fname = s.field_names[fi]
-                            let found: u32 = taut_syntax.NO_ID
+                            let matched: bool = false
                             let k: u32 = 0u32
                             while k < fields.len {
                                 let f_init = ctx.ast.field_inits[(fields.start + k).to_u64()]
                                 if ctx.ast.idents[f_init.name.to_u64()].name == fname {
-                                    found = f_init.value
+                                    ctx.out.push_str(src_tmps[k.to_u64()])
+                                    matched = true
                                     break
                                 }
                                 k = k + 1u32
                             }
-                            if found != taut_syntax.NO_ID {
-                                emit_expr_js(mut ctx, found)
-                            } else {
+                            if !matched {
                                 ctx.out.push_str(st)
                                 push_prop_access(mut ctx.out, fname)
                             }
                             fi = fi + 1u64
                         }
                         ctx.out.push_str("); ")
-                        if ctx.self_struct_def != s.def.raw && s.invariants_desc.len() > 0u64 && s.mod_idx == ctx.mod_idx {
-                            let di_s: u64 = 0u64
-                            while di_s < ctx.ast.decls.len() {
-                                match ctx.ast.decls[di_s] {
-                                    taut_syntax.TopDecl.Struct(sd) => {
-                                        if ctx.ast.idents[sd.name.to_u64()].name == s.name {
-                                            let saved_sp_i = ctx.self_param_name.clone()
-                                            let saved_sd_i = ctx.self_struct_def
-                                            ctx.self_param_name = "_cs"
-                                            ctx.self_struct_def = s.def.raw
-                                            let ii: u32 = 0u32
-                                            while ii < sd.invariants.len {
-                                                let iid = ctx.ast.id_pool[(sd.invariants.start + ii).to_u64()]
-                                                let ijs = capture_expr_js(mut ctx, iid)
-                                                ctx.out.push_str("if (!(${ijs})) _trapInvariant(\"Struct invariant violated: ${s.name}\"); ")
-                                                ii = ii + 1u32
+                        if ctx.self_struct_def != s.def.raw && s.invariants_desc.len() > 0u64 {
+                            if s.mod_idx == ctx.mod_idx {
+                                let di_s: u64 = 0u64
+                                while di_s < ctx.ast.decls.len() {
+                                    match ctx.ast.decls[di_s] {
+                                        taut_syntax.TopDecl.Struct(sd) => {
+                                            if ctx.ast.idents[sd.name.to_u64()].name == s.name {
+                                                let saved_sp_i = ctx.self_param_name.clone()
+                                                let saved_sd_i = ctx.self_struct_def
+                                                ctx.self_param_name = cs_t.clone()
+                                                ctx.self_struct_def = s.def.raw
+                                                let ii: u32 = 0u32
+                                                while ii < sd.invariants.len {
+                                                    let iid = ctx.ast.id_pool[(sd.invariants.start + ii).to_u64()]
+                                                    let ijs = capture_expr_js(mut ctx, iid)
+                                                    ctx.out.push_str("if (!(${ijs})) _trapInvariant(\"Struct invariant violated: ${s.name}\"); ")
+                                                    ii = ii + 1u32
+                                                }
+                                                ctx.self_param_name = saved_sp_i
+                                                ctx.self_struct_def = saved_sd_i
+                                                break
                                             }
-                                            ctx.self_param_name = saved_sp_i
-                                            ctx.self_struct_def = saved_sd_i
-                                            break
                                         }
+                                        _ => {}
                                     }
-                                    _ => {}
+                                    di_s = di_s + 1u64
                                 }
-                                di_s = di_s + 1u64
+                            } else {
+                                let cinv = qualify_mod_sym(ctx, s.mod_idx, "_cInv$$${mangle_mod_prefix(mn)}$$${s.name}")
+                                ctx.out.push_str("${cinv}(${cs_t}); ")
                             }
                         }
-                        ctx.out.push_str("return _cs; })()")
+                        ctx.out.push_str("return ${cs_t}; })()")
                         return
                     }
                     if spread != taut_syntax.NO_ID && !ctx.in_contract && s.invariants_desc.len() == 0u64 && s.type_params.len() == 0u64 {
@@ -4167,7 +4255,7 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                         } else if spread != taut_syntax.NO_ID {
                             ctx.expr_ty(spread)
                         } else {
-                            ctx.expr_ty(expr_id)
+                            js_no_type()
                         }
                         let s_ftys_cm: Vec<taut_typecheck.TypeId> = if s.type_params.len() > 0u64 {
                             let bindings: Vec<taut_typecheck.TypeId> = Vec.with_capacity(s.type_params.len())
@@ -4243,7 +4331,8 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                         }
                         ctx.pending_stmts = move saved_p
                         let stmts_s = bytes_to_str_lossy(stmts_b)
-                        ctx.out.push_str("(() => { ${stmts_s}const _cs = new ${cls}(")
+                        let cs_t = ctx.fresh_tmp()
+                        ctx.out.push_str("(() => { ${stmts_s}const ${cs_t} = new ${cls}(")
                         let fi: u64 = 0u64
                         while fi < s.field_names.len() {
                             if fi > 0u64 { ctx.out.push_str(", ") }
@@ -4270,34 +4359,39 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                             fi = fi + 1u64
                         }
                         ctx.out.push_str("); ")
-                        if need_inv && s.mod_idx == ctx.mod_idx {
-                            let di_s: u64 = 0u64
-                            while di_s < ctx.ast.decls.len() {
-                                match ctx.ast.decls[di_s] {
-                                    taut_syntax.TopDecl.Struct(sd) => {
-                                        if ctx.ast.idents[sd.name.to_u64()].name == s.name {
-                                            let saved_sp_i = ctx.self_param_name.clone()
-                                            let saved_sd_i = ctx.self_struct_def
-                                            ctx.self_param_name = "_cs"
-                                            ctx.self_struct_def = s.def.raw
-                                            let ii: u32 = 0u32
-                                            while ii < sd.invariants.len {
-                                                let iid = ctx.ast.id_pool[(sd.invariants.start + ii).to_u64()]
-                                                let ijs = capture_expr_js(mut ctx, iid)
-                                                ctx.out.push_str("if (!(${ijs})) _trapInvariant(\"Struct invariant violated: ${s.name}\"); ")
-                                                ii = ii + 1u32
+                        if need_inv {
+                            if s.mod_idx == ctx.mod_idx {
+                                let di_s: u64 = 0u64
+                                while di_s < ctx.ast.decls.len() {
+                                    match ctx.ast.decls[di_s] {
+                                        taut_syntax.TopDecl.Struct(sd) => {
+                                            if ctx.ast.idents[sd.name.to_u64()].name == s.name {
+                                                let saved_sp_i = ctx.self_param_name.clone()
+                                                let saved_sd_i = ctx.self_struct_def
+                                                ctx.self_param_name = cs_t.clone()
+                                                ctx.self_struct_def = s.def.raw
+                                                let ii: u32 = 0u32
+                                                while ii < sd.invariants.len {
+                                                    let iid = ctx.ast.id_pool[(sd.invariants.start + ii).to_u64()]
+                                                    let ijs = capture_expr_js(mut ctx, iid)
+                                                    ctx.out.push_str("if (!(${ijs})) _trapInvariant(\"Struct invariant violated: ${s.name}\"); ")
+                                                    ii = ii + 1u32
+                                                }
+                                                ctx.self_param_name = saved_sp_i
+                                                ctx.self_struct_def = saved_sd_i
+                                                break
                                             }
-                                            ctx.self_param_name = saved_sp_i
-                                            ctx.self_struct_def = saved_sd_i
-                                            break
                                         }
+                                        _ => {}
                                     }
-                                    _ => {}
+                                    di_s = di_s + 1u64
                                 }
-                                di_s = di_s + 1u64
+                            } else {
+                                let cinv = qualify_mod_sym(ctx, s.mod_idx, "_cInv$$${mangle_mod_prefix(mn)}$$${s.name}")
+                                ctx.out.push_str("${cinv}(${cs_t}); ")
                             }
                         }
-                        ctx.out.push_str("return _cs; })()")
+                        ctx.out.push_str("return ${cs_t}; })()")
                         return
                     }
                     // Structural per-operand `pending_stmts` isolation for StructLit fallback (Neon R4).
@@ -5996,7 +6090,20 @@ fn emit_call_js(
                     .Some(fi) => {
                         let f = ctx.type_env.fns[fi.to_u64()]
                         let mn: str = mod_name_of_idx(ctx.type_env, f.mod_idx).to_owned()
-                        let f_ptys: Vec<taut_typecheck.TypeId> = f.param_types.clone()
+                        let f_ptys_raw: Vec<taut_typecheck.TypeId> = f.param_types.clone()
+                        let f_rty = f.ret_type
+                        let f_tps: Vec<str> = Vec.new()
+                        let ti_p: u64 = 0u64
+                        while ti_p < f_ptys_raw.len() {
+                            collect_ty_tvars(ctx.type_env.pool, f_ptys_raw[ti_p], mut f_tps, 0u32)
+                            ti_p = ti_p + 1u64
+                        }
+                        collect_ty_tvars(ctx.type_env.pool, f_rty, mut f_tps, 0u32)
+                        let f_ptys: Vec<taut_typecheck.TypeId> = if f_tps.len() > 0u64 && !ctx.contract_mode {
+                            infer_generic_ptys(mut ctx, f_tps.view_of(), f_ptys_raw.view_of(), arg_ids.view_of(), f_rty, exp_ty_in)
+                        } else {
+                            f_ptys_raw
+                        }
                         if ctx.contract_mode {
                             match ensure_contract_fn_helper(mut ctx, fi) {
                                 .Some(csym) => {
@@ -6018,7 +6125,11 @@ fn emit_call_js(
                             return
                         }
                         let fn_sym = qualify_mod_sym(ctx, f.mod_idx, fn_raw_sym(mn, f.name))
-                        emit_call_cbv_inplace(mut ctx, "${fn_sym}(", arg_ids.view_of(), f_ptys.view_of(), ")")
+                        if f_tps.len() > 0u64 {
+                            emit_generic_call_cbv(mut ctx, "${fn_sym}(", arg_ids.view_of(), f_ptys.view_of(), ")")
+                        } else {
+                            emit_call_cbv_inplace(mut ctx, "${fn_sym}(", arg_ids.view_of(), f_ptys.view_of(), ")")
+                        }
                         return
                     }
                     .None => {}
@@ -6174,28 +6285,126 @@ fn emit_call_js(
             _ => {}
         }
     }
+    // Capture callee and EVERY argument EXACTLY ONCE (fixes Opus B4 O(2^depth) compile-time blowup!).
     let callee_js = capture_expr_js(mut ctx, callee)
+    let saved_cp = clone_bytes(ctx.pending_stmts)
+    let arg_js_v: Vec<str> = Vec.with_capacity(arg_ids.len())
+    let arg_ps_v: Vec<str> = Vec.with_capacity(arg_ids.len())
     let any_arg_p: bool = false
-    if arg_ids.len() > 0u64 {
-        let saved_cp = clone_bytes(ctx.pending_stmts)
-        let k: u64 = 0u64
-        while k < arg_ids.len() {
-            if expr_has_fail_or_try(ctx.ast, arg_ids[k]) { any_arg_p = true; break }
-            ctx.pending_stmts = std.bytes.Bytes.new()
-            let _ = capture_expr_js(mut ctx, arg_ids[k])
-            if ctx.pending_stmts.len() > 0u64 { any_arg_p = true; break }
-            k = k + 1u64
+    let any_later_p: bool = false
+    let has_later_try: bool = false
+    let k: u64 = 0u64
+    while k < arg_ids.len() {
+        if !ctx.in_contract && arg_ids.len() > 1u64 && expr_has_fail_or_try(ctx.ast, arg_ids[k]) {
+            has_later_try = true
         }
-        ctx.pending_stmts = move saved_cp
+        ctx.pending_stmts = std.bytes.Bytes.new()
+        let saved_ea = ctx.cur_expected_ty
+        ctx.cur_expected_ty = if k < c_ptys.len() { c_ptys[k] } else { js_no_type() }
+        let ajs = capture_expr_js(mut ctx, arg_ids[k])
+        ctx.cur_expected_ty = saved_ea
+        let ap_len = ctx.pending_stmts.len()
+        if ap_len > 0u64 {
+            any_arg_p = true
+            if k > 0u64 { any_later_p = true }
+        }
+        arg_ps_v.push(if ap_len > 0u64 { bytes_to_str_lossy(ctx.pending_stmts) } else { "" })
+        arg_js_v.push(ajs)
+        k = k + 1u64
     }
-    let callee_head: str = if any_arg_p {
+    ctx.pending_stmts = move saved_cp
+    let has_earlier_cbv: bool = false
+    if arg_ids.len() > 1u64 {
+        let i: u64 = 0u64
+        while i + 1u64 < arg_ids.len() && i < c_ptys.len() {
+            if ty_needs_cbv_narrow_rec(ctx.type_env, c_ptys[i], 0u32) {
+                let lk: u64 = i + 1u64
+                while lk < arg_ids.len() {
+                    if !arg_expr_is_pure_no_trap(ctx.ast, arg_ids[lk]) {
+                        has_earlier_cbv = true
+                        break
+                    }
+                    lk = lk + 1u64
+                }
+                if has_earlier_cbv { break }
+            }
+            i = i + 1u64
+        }
+    }
+    if any_arg_p || has_later_try {
         let cf = ctx.fresh_tmp()
         ctx.pending_stmts.push_str("const ${cf} = ${callee_js};\n")
-        "${cf}("
-    } else {
-        "${callee_js}("
+        if has_later_try || any_later_p {
+            let tmps: Vec<str> = Vec.with_capacity(arg_ids.len())
+            let i: u64 = 0u64
+            while i < arg_ids.len() {
+                if !arg_ps_v[i].is_empty() { ctx.pending_stmts.push_str(arg_ps_v[i]) }
+                let t = ctx.fresh_tmp()
+                ctx.pending_stmts.push_str("const ${t} = ${arg_js_v[i]};\n")
+                if has_later_try && i < c_ptys.len() && ty_needs_cbv_narrow_rec(ctx.type_env, c_ptys[i], 0u32) {
+                    let njs = capture_narrow_js(mut ctx, t, c_ptys[i])
+                    ctx.pending_stmts.push_str(njs)
+                }
+                tmps.push(t)
+                i = i + 1u64
+            }
+            ctx.out.push_str("${cf}(")
+            let j: u64 = 0u64
+            while j < tmps.len() {
+                if j > 0u64 { ctx.out.push_str(", ") }
+                ctx.out.push_str(tmps[j])
+                j = j + 1u64
+            }
+            ctx.out.push_byte(41u8)
+            return
+        }
+        // Only arg 0 has pending_stmts; reuse captured strings directly.
+        if arg_ps_v.len() > 0u64 && !arg_ps_v[0].is_empty() { ctx.pending_stmts.push_str(arg_ps_v[0]) }
+        ctx.out.push_str("${cf}(")
+        let j: u64 = 0u64
+        while j < arg_js_v.len() {
+            if j > 0u64 { ctx.out.push_str(", ") }
+            ctx.out.push_str(arg_js_v[j])
+            j = j + 1u64
+        }
+        ctx.out.push_byte(41u8)
+        return
     }
-    emit_call_cbv_inplace(mut ctx, callee_head, arg_ids.view_of(), c_ptys.view_of(), ")")
+    if has_earlier_cbv {
+        let cf = ctx.fresh_tmp()
+        let stmts_b: std.bytes.Bytes = std.bytes.Bytes.new()
+        stmts_b.push_str("const ${cf} = ${callee_js}; ")
+        let tmps: Vec<str> = Vec.with_capacity(arg_ids.len())
+        let i: u64 = 0u64
+        while i < arg_ids.len() {
+            let t = ctx.fresh_tmp()
+            stmts_b.push_str("const ${t} = ${arg_js_v[i]}; ")
+            if i + 1u64 < arg_ids.len() && i < c_ptys.len() && ty_needs_cbv_narrow_rec(ctx.type_env, c_ptys[i], 0u32) {
+                let njs = capture_narrow_js(mut ctx, t, c_ptys[i])
+                stmts_b.push_str(njs)
+            }
+            tmps.push(t)
+            i = i + 1u64
+        }
+        let stmts_s = bytes_to_str_lossy(stmts_b)
+        ctx.out.push_str("(() => { ${stmts_s}return ${cf}(")
+        let j: u64 = 0u64
+        while j < tmps.len() {
+            if j > 0u64 { ctx.out.push_str(", ") }
+            ctx.out.push_str(tmps[j])
+            j = j + 1u64
+        }
+        ctx.out.push_str("); })()")
+        return
+    }
+    ctx.out.push_str("${callee_js}(")
+    let j: u64 = 0u64
+    while j < arg_js_v.len() {
+        if j > 0u64 { ctx.out.push_str(", ") }
+        ctx.out.push_str(arg_js_v[j])
+        j = j + 1u64
+    }
+    ctx.out.push_byte(41u8)
 }
 
 fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_ids: [u32]) -> bool {
@@ -6217,6 +6426,7 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
             emit_args_list(mut ctx, arg_ids); ctx.out.push_byte(41u8); return true
         }
         if fn_name == "set" && arg_ids.len() == 3u64 {
+            let set_sym: view str = if ctx.contract_mode { "_cArrSet" } else { "_arrSet" }
             let aty = unwrap_rep_ty(ctx.type_env, ctx.expr_ty(arg_ids[0]))
             let ety = if aty.raw != taut_typecheck.NO_TYPE {
                 match ctx.type_env.pool.kind(aty) { taut_typecheck.TypeKind.Array { elem } => elem, _ => js_no_type() }
@@ -6225,7 +6435,7 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
             set_ptys.push(js_no_type())
             set_ptys.push(js_no_type())
             set_ptys.push(ety)
-            if !ctx.contract_mode && ety.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, ety) {
+            if ety.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, ety) {
                 let ajs = capture_expr_js(mut ctx, arg_ids[0])
                 let at = ctx.fresh_tmp()
                 ctx.pending_stmts.push_str("const ${at} = ${ajs};\n")
@@ -6236,9 +6446,9 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
                 let vt = ctx.fresh_tmp()
                 let njs = capture_narrow_js(mut ctx, vt, ety)
                 ctx.pending_stmts.push_str("const ${vt} = ${vjs};\n${njs}")
-                ctx.out.push_str("_arrSet(${at}, ${it}, ${vt})")
+                ctx.out.push_str("${set_sym}(${at}, ${it}, ${vt})")
             } else {
-                emit_call_cbv_inplace(mut ctx, "_arrSet(", arg_ids, set_ptys.view_of(), ")")
+                emit_call_cbv_inplace(mut ctx, "${set_sym}(", arg_ids, set_ptys.view_of(), ")")
             }
             return true
         }
@@ -6247,7 +6457,7 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
             let ety = if aty.raw != taut_typecheck.NO_TYPE {
                 match ctx.type_env.pool.kind(aty) { taut_typecheck.TypeKind.Array { elem } => elem, _ => js_no_type() }
             } else { js_no_type() }
-            if !ctx.contract_mode && ety.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, ety) {
+            if ety.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, ety) {
                 let ajs = capture_expr_js(mut ctx, arg_ids[0])
                 let at = ctx.fresh_tmp()
                 ctx.pending_stmts.push_str("const ${at} = ${ajs};\n")
@@ -6263,7 +6473,7 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
         }
         if fn_name == "concat" && arg_ids.len() == 2u64 {
             let aty = unwrap_rep_ty(ctx.type_env, ctx.expr_ty(arg_ids[0]))
-            if !ctx.contract_mode && aty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, aty) {
+            if aty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, aty) {
                 let ajs = capture_expr_js(mut ctx, arg_ids[0])
                 let at = ctx.fresh_tmp()
                 ctx.pending_stmts.push_str("const ${at} = ${ajs};\n")

@@ -2027,6 +2027,274 @@ pub export fn main() -> Int = {
       expectTrapKind: "InvariantViolation",
       nativeOnly: true,
     },
+
+    // --- 20. Opus c63: B3 multi-type-param generic struct/ADT & qualified ctor first_occ ---
+    {
+      id: "domain/b3-multi-tparam-struct-swapped-ok",
+      group: "domain",
+      src: `module Z.R
+level L1
+realm shared
+pub domain Qty = Int in 0..=100
+pub struct S2(a, b) { x: b, y: a }
+pub export fn f(n: Int) -> Int = {
+  let s = S2 { x: Qty.from_int(n), y: 500 }
+  s.y
+}
+`,
+      fn: "Z.R.f",
+      args: [vInt(60)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/b3-multi-tparam-adt-swapped-ok",
+      group: "domain",
+      src: `module OpusB3.Adt2
+level L1
+realm shared
+pub domain Qty = Int in 0..=100
+pub type E2(a, b) = | Pair2(b, a)
+pub export fn f(n: Int) -> Int = {
+  let p = Pair2(Qty.from_int(n), 500)
+  match p { Pair2(_, y) => y, }
+}
+`,
+      fn: "OpusB3.Adt2.f",
+      args: [vInt(60)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/b3-qualified-ctor-first-occ-ok",
+      group: "domain",
+      src: `module OpusB3.QualCtor
+level L1
+realm shared
+pub domain Qty = Int in 0..=100
+pub type Pt(a) = | Pr(a, a)
+pub export fn f(n: Int) -> Bool = {
+  let a = Qty.from_int(n)
+  match Pt.Pr(a + a, a) { Pr(x, y) => x > y, }
+}
+`,
+      fn: "OpusB3.QualCtor.f",
+      args: [vInt(60)],
+      expectStatus: "ok",
+    },
+
+    // --- 21. Astra c63: SetInv/SetOobInv (MathInt Array.set index) & GenFnInv/GenFnBody ---
+    {
+      id: "contracts/set-inv-mathint-idx-bad",
+      group: "contracts",
+      src: `module SetInv
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+fn through(x: D) -> Bool = Array.len(Array.set([x], 0, value: x + x)) == 1
+pub struct S { d: D }
+  invariant through(x: self.d)
+pub export fn wrap(n: Int) -> Int uses {} = {
+  let _ = S { d: D.from_int(n) }
+  1
+}
+`,
+      fn: "SetInv.wrap",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "contracts/set-inv-mathint-idx-ok",
+      group: "contracts",
+      src: `module SetInv
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+fn through(x: D) -> Bool = Array.len(Array.set([x], 0, value: x + x)) == 1
+pub struct S { d: D }
+  invariant through(x: self.d)
+pub export fn wrap(n: Int) -> Int uses {} = {
+  let _ = S { d: D.from_int(n) }
+  1
+}
+`,
+      fn: "SetInv.wrap",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/set-oob-inv-mathint-idx-trap",
+      group: "contracts",
+      src: `module SetOobInv
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+fn through(x: D) -> Bool = Array.len(Array.set([x], 1, value: x + x)) == 1
+pub struct S { d: D }
+  invariant through(x: self.d)
+pub export fn wrap(n: Int) -> Int uses {} = {
+  let _ = S { d: D.from_int(n) }
+  1
+}
+`,
+      fn: "SetOobInv.wrap",
+      args: [vInt(5)],
+      expectStatus: "trap",
+      expectTrapKind: "IndexOutOfBounds",
+    },
+    {
+      id: "contracts/gen-fn-inv-no-specialize-ok",
+      group: "contracts",
+      src: `module GenFnInv
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn both(x: a, y: a) -> Bool = true
+fn through(x: D) -> Bool = both(x: x, y: x + x)
+pub struct S { d: D }
+  invariant through(x: self.d)
+pub export fn wrap(n: Int) -> Int uses {} = {
+  let _ = S { d: D.from_int(n) }
+  1
+}
+`,
+      fn: "GenFnInv.wrap",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/gen-fn-body-specialize-trap",
+      group: "domain",
+      src: `module GenFnBody
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn both(x: a, y: a) -> Bool = true
+pub export fn wrap(n: Int) -> Int uses {} = {
+  let x = D.from_int(n)
+  if both(x: x, y: x + x) { 1 } else { 2 }
+}
+`,
+      fn: "GenFnBody.wrap",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/pipe-set-narrow-trap",
+      group: "domain",
+      src: `module PipeSet
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int uses {} = {
+  let x = D.from_int(n)
+  Array.len([x] |> Array.set(0, value: x + x))
+}
+`,
+      fn: "PipeSet.wrap",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/pipe-push-narrow-trap",
+      group: "domain",
+      src: `module PipePush
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int uses {} = {
+  let x = D.from_int(n)
+  Array.len([x] |> Array.push(value: x + x))
+}
+`,
+      fn: "PipePush.wrap",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/pipe-concat-narrow-trap",
+      group: "domain",
+      src: `module PipeConcat
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int uses {} = {
+  let x = D.from_int(n)
+  Array.len([x] |> Array.concat(ys: [x + x]))
+}
+`,
+      fn: "PipeConcat.wrap",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+
+    // --- 22. Neon c63-7 #2: Wrapped/multi-field type parameters in generic structs ---
+    {
+      id: "domain/c63-wrap-array-tparam-first-occ-ok",
+      group: "domain",
+      src: `module C63WrapOk
+level L1
+realm shared
+import Core.Array
+pub domain Qty = Int in 0..=100
+pub struct Wrap(a) { xs: Array(a), ys: Array(a) }
+pub export fn f(n: Int) -> Int uses {} = {
+  let a = Qty.from_int(n)
+  let w = Wrap { xs: [a + a], ys: [a] }
+  Array.len(w.xs)
+}
+`,
+      fn: "C63WrapOk.f",
+      args: [vInt(60)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c63-wrap-array-tparam-second-trap",
+      group: "domain",
+      src: `module C63WrapTrap
+level L1
+realm shared
+import Core.Array
+pub domain Qty = Int in 0..=100
+pub struct Wrap(a) { xs: Array(a), ys: Array(a) }
+pub export fn f(n: Int) -> Int uses {} = {
+  let a = Qty.from_int(n)
+  let w = Wrap { xs: [a], ys: [a + a] }
+  Array.len(w.xs)
+}
+`,
+      fn: "C63WrapTrap.f",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c63-pair-three-field-tparam-first-occ-ok",
+      group: "domain",
+      src: `module C63PairOk
+level L1
+realm shared
+pub domain Qty = Int in 0..=100
+pub struct Pair(a, b) { x: a, y: b, z: b }
+pub export fn f(n: Int) -> Int uses {} = {
+  let a = Qty.from_int(n)
+  let p = Pair { x: 1, y: a + a, z: a }
+  p.x
+}
+`,
+      fn: "C63PairOk.f",
+      args: [vInt(60)],
+      expectStatus: "ok",
+    },
   ];
 }
 

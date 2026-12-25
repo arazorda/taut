@@ -1353,6 +1353,22 @@ pub export fn check(p: P) -> Int32 = { p.a }
         assertEq(badRes.ok, false, "NestPh invalid Phantom variant must fail boundary validation");
       },
     },
+    {
+      id: "c63-1-if-match-inv-facade",
+      run: async (bin) => {
+        const src = `module Boundary.C631\nlevel L1\nrealm shared\nimport Core.Text\npub domain Even = Int in 0..=100\n  invariant if (self % 2) == 0 { true } else { false }\npub opaque type Tok = Text\n  invariant match Text.is_empty(self) { true => false, false => true, }\npub struct Pos { x: Int }\n  invariant if self.x > 0 { true } else { false }\npub export fn takeEven(e: Even) -> Even = { e }\npub export fn takeTok(t: Tok) -> Tok = { t }\npub export fn takePos(p: Pos) -> Pos = { p }\n`;
+        const built = await buildAndLoad(bin, src, { checkDeterminism: true });
+        const takeEven = built.mod.takeEven as (x: number) => { ok: boolean };
+        const takeTok = built.mod.takeTok as (x: string) => { ok: boolean };
+        const takePos = built.mod.takePos as (x: { x: number }) => { ok: boolean };
+        assertEq(takeEven(4).ok, true, "Even(4) must pass");
+        assertEq(takeEven(3).ok, false, "Even(3) must fail if-invariant on facade");
+        assertEq(takeTok("abc").ok, true, "Tok('abc') must pass");
+        assertEq(takeTok("").ok, false, "Tok('') must fail match-invariant on facade");
+        assertEq(takePos({ x: 5 }).ok, true, "Pos(5) must pass");
+        assertEq(takePos({ x: 0 }).ok, false, "Pos(0) must fail if-invariant on facade");
+      },
+    },
   ];
 }
 
