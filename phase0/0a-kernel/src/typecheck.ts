@@ -1556,10 +1556,18 @@ export class ModuleTypechecker implements PatternTypeLookup {
     }
   }
 
-  private unionBuilderRegions<T extends Ty>(base: T, other: Ty): T {
-    const a = this.builderRegionIds.get(base);
-    const b = this.builderRegionIds.get(other);
-    if (b === undefined || (a !== undefined && [...b].every((r) => a.has(r)))) return base;
+  private unionBuilderRegions<T extends Ty>(base: T, other: Ty, defaultBaseToZero = false): T {
+    const rawA = this.builderRegionIds.get(base);
+    const a = rawA ?? (defaultBaseToZero ? new Set<number>([0]) : undefined);
+    const b = this.builderRegionIds.get(other) ?? new Set<number>([0]);
+    if (a !== undefined && [...b].every((r) => a.has(r))) {
+      if (rawA === undefined) {
+        const cloned = { ...base };
+        this.builderRegionIds.set(cloned, a);
+        return cloned;
+      }
+      return base;
+    }
     const cloned = { ...base };
     this.builderRegionIds.set(cloned, new Set([...(a ?? []), ...b]));
     return cloned;
@@ -7998,20 +8006,25 @@ export class ModuleTypechecker implements PatternTypeLookup {
       return res;
     }
     if (typeEqualsStrict(a, b)) {
-      // S3: Merge `capturedRegions` when joining identical `Fn` branch types!
+      // S3: Merge `capturedRegions` AND recursively join `returnType` when joining identical `Fn` branch types!
       if (a.kind === "Fn" && b.kind === "Fn") {
-        if ((a.capturedRegions?.size ?? 0) > 0 || (b.capturedRegions?.size ?? 0) > 0) {
+        const joinedRet = this.joinBranchTypes(a.returnType, b.returnType, span, memo);
+        if ((a.capturedRegions?.size ?? 0) > 0 || (b.capturedRegions?.size ?? 0) > 0 || joinedRet !== a.returnType) {
           const merged = new Set<number>(a.capturedRegions);
           if (b.capturedRegions !== undefined) {
             for (const r of b.capturedRegions) merged.add(r);
           }
-          const res: Ty = { ...a, capturedRegions: merged };
+          const res: Ty = {
+            ...a,
+            returnType: joinedRet,
+            ...(merged.size > 0 ? { capturedRegions: merged } : {}),
+          };
           mb.set(b, res);
           return res;
         }
       }
       if (isArrayBuilderTy(a) && isArrayBuilderTy(b)) {
-        const res = this.unionBuilderRegions(a, b);
+        const res = this.unionBuilderRegions(a, b, true);
         mb.set(b, res);
         return res;
       }

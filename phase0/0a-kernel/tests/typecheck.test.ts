@@ -3979,4 +3979,53 @@ pub fn bad() -> Array(Int) = {
       "TypeMismatch",
     );
   });
+
+  test("#208: implicit region 0 for parameter builders in unionBuilderRegions & recursive Fn returnType join", () => {
+    // 1. Parameter builder `p` (implicit region 0) joined with inner builder `b` across annotated & unannotated if/match/tuple
+    const paramJoinCases = [
+      `let j: ArrayBuilder(fn() -> ()) = if c { p } else { b }\n feed(x: fn() => j.push(fn() => ()), u: fn(g: fn() -> ()) => p.push(g))`,
+      `let j = if c { p } else { b }\n feed(x: fn() => j.push(fn() => ()), u: fn(g: fn() -> ()) => p.push(g))`,
+      `let j = if !c { b } else { p }\n feed(x: fn() => j.push(fn() => ()), u: fn(g: fn() -> ()) => p.push(g))`,
+      `let j = match c { true => p, false => b, }\n feed(x: fn() => j.push(fn() => ()), u: fn(g: fn() -> ()) => p.push(g))`,
+      `let (j, _) = if c { (p, 1) } else { (b, 2) }\n feed(x: fn() => j.push(fn() => ()), u: fn(g: fn() -> ()) => p.push(g))`,
+    ];
+    for (const body of paramJoinCases) {
+      expectTypeError(
+        () =>
+          checkSrc(
+            wrapModule(`
+import Core.Array
+pub fn feed(x: fn() -> (), u: fn(fn() -> ()) -> ()) -> () = { u(x) }
+pub fn bad_param_join(p: ArrayBuilder(fn() -> ()), c: Bool) -> Array(fn() -> ()) = {
+  Array.build(fn(b) => {
+    ${body}
+  })
+}
+`),
+          ),
+        "TypeMismatch",
+      );
+    }
+
+    // 2. Recursive `returnType` join in `Fn` branch join: `let m = if c { fn() => o } else { fn() => b }`
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn feed(x: fn() -> Int, u: fn(fn() -> Int) -> ()) -> () = { u(x) }
+pub fn bad_fn_ret_join(c: Bool) -> Array(fn() -> Int) = {
+  Array.build(fn(o) => {
+    let _: Array(fn() -> Int) = Array.build(fn(b) => {
+      let m = if c { fn() => o } else { fn() => b }
+      let j = m()
+      feed(x: fn() => j.len, u: fn(g: fn() -> Int) => o.push(g))
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+  });
 });
