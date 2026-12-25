@@ -837,4 +837,140 @@ pub domain Cap = Int in 0..=20
       await session.close();
     }
   });
+
+  test("#147 regressions (A1–A6 + P1): nested invariants, imported helpers, domain-only from_int, lock inventory, source-bound reports, strict metadata & struct capture sort", async () => {
+    const { typecheckProgram } = await import("../../0a-kernel/src/typecheck.ts");
+    const { verifyProgram } = await import("../src/vcgen.ts");
+
+    // A1: Nested struct field invariant helper change (`Box { value: Small }` where `Small` calls private `good`)
+    const nestedSrc = `
+module Demo.Nested
+level L3
+realm shared
+fn good(x: Int) -> Bool ensures outcome == Ok(x <= 1) = x <= 1
+pub struct Small { n: Int } invariant good(x: self.n)
+pub struct Box { value: Small }
+@complete
+pub fn f(b: Box) -> Int ensures outcome == Ok(0) = 0
+`;
+    const nOld = compile(nestedSrc);
+    const nNew = compile(nestedSrc.replaceAll("<= 1", "<= 2"));
+    const [rnOld, rnNew] = await Promise.all([verifyModule(nOld), verifyModule(nNew)]);
+    expect(buildModuleLock({ checkedModule: nOld, verificationReport: rnOld })).not.toEqual(
+      buildModuleLock({ checkedModule: nNew, verificationReport: rnNew }),
+    );
+    const a1Diff = await diffContracts(
+      { checkedModule: nOld, verificationReport: rnOld },
+      { checkedModule: nNew, verificationReport: rnNew },
+    );
+    expect(a1Diff.verdict).toBe("BLOCKED");
+    expect(a1Diff.functions[0]!.blockReasons).toContain("ContractDepChanged");
+
+    // A1 types-only module: helper change inside invariant changes `invariantsHash`
+    const typesSrc = nestedSrc.split("@complete")[0]!;
+    const tOld = compile(typesSrc);
+    const tNew = compile(typesSrc.replaceAll("<= 1", "<= 2"));
+    const a1Types = await diffContracts({ checkedModule: tOld }, { checkedModule: tNew });
+    expect(a1Types.verdict).toBe("BLOCKED");
+    expect(a1Types.functions[0]!.blockReasons).toContain("InvariantChanged");
+
+    // A2: Changing `import Old.Lib` -> `import New.Lib` with `Lib.cap(x: x)` blocks with `ContractDepChanged`
+    const oldLib = parseModule(`module Old.Lib\nlevel L3\nrealm shared\n@complete\npub fn cap(x: Int) -> Int ensures outcome == Ok(1) = 1\n`);
+    const newLib = parseModule(`module New.Lib\nlevel L3\nrealm shared\n@complete\npub fn cap(x: Int) -> Int ensures outcome == Ok(2) = 2\n`);
+    const appSrc = (imp: string) =>
+      parseModule(`module Demo.App\nlevel L3\nrealm shared\nimport ${imp}\n@complete\npub fn f(x: Int) -> Int requires x <= Lib.cap(x: x) ensures outcome == Ok(x) = x\n`);
+    const pOld = typecheckProgram([oldLib, newLib, appSrc("Old.Lib")]);
+    const pNew = typecheckProgram([oldLib, newLib, appSrc("New.Lib")]);
+    const [rpOld, rpNew] = await Promise.all([verifyProgram(pOld), verifyProgram(pNew)]);
+    const a2Diff = await diffContracts(
+      { checkedModule: pOld.modules.get("Demo.App")!, verificationReport: rpOld.get("Demo.App")! },
+      { checkedModule: pNew.modules.get("Demo.App")!, verificationReport: rpNew.get("Demo.App")! },
+    );
+    expect(a2Diff.verdict).toBe("BLOCKED");
+    expect(a2Diff.functions[0]!.blockReasons).toContain("ContractDepChanged");
+
+    // A3: User helper `Lib.from_int(x: x)` is NEVER stripped as a Domain conversion
+    const convLib = parseModule(`module Demo.Lib\nlevel L3\nrealm shared\n@complete\npub fn from_int(x: Int) -> Int ensures outcome == Ok(0) = 0\n`);
+    const mBase = `module Demo.Measure\nlevel L3\nrealm shared\nimport Core.Array\nimport Demo.Lib\n@complete\npub fn f(xs: Array(Int)) -> Int requires Array.sum_by(xs, fn(x) => `;
+    const pmOld = typecheckProgram([convLib, parseModule(`${mBase}Lib.from_int(x: x)) <= 0 ensures outcome == Ok(0) = 0\n`)]);
+    const pmNew = typecheckProgram([convLib, parseModule(`${mBase}x) <= 0 ensures outcome == Ok(0) = 0\n`)]);
+    const [rpmOld, rpmNew] = await Promise.all([verifyProgram(pmOld), verifyProgram(pmNew)]);
+    const a3Diff = await diffContracts(
+      { checkedModule: pmOld.modules.get("Demo.Measure")!, verificationReport: rpmOld.get("Demo.Measure")! },
+      { checkedModule: pmNew.modules.get("Demo.Measure")!, verificationReport: rpmNew.get("Demo.Measure")! },
+    );
+    expect(a3Diff.verdict).toBe("BLOCKED");
+    expect(a3Diff.functions[0]!.blockReasons).toContain("PreconditionIncomparable");
+
+    // A4: Supplied lock missing newly added `export fn extra` is caught via complete candidate inventory
+    const baseSrc = `module Demo.Inv\nlevel L3\nrealm shared\n@complete\npub fn f(x: Int) -> Int ensures outcome == Ok(x) = x\n`;
+    const baseMod = compile(baseSrc);
+    const addedMod = compile(`${baseSrc}\nexport fn extra(x: Int) -> Int ensures outcome == Ok(0) = 1\n`);
+    const [rBase, rAdded] = await Promise.all([verifyModule(baseMod), verifyModule(addedMod)]);
+    const a4Diff = await diffContracts(
+      { checkedModule: baseMod, verificationReport: rBase },
+      { checkedModule: addedMod, verificationReport: rAdded, lock: buildModuleLock({ checkedModule: baseMod, verificationReport: rBase }) },
+    );
+    expect(a4Diff.verdict).toBe("BLOCKED");
+    expect(a4Diff.functions.some((f) => f.fnName === "extra" && f.blockReasons.includes("StaleLock") && f.blockReasons.includes("FunctionAdded"))).toBe(true);
+
+    // A5: Stale verification report & unverified caller-supplied lock without report are blocked
+    const brokenMod = compile(baseSrc.replace("= x", "= 0"));
+    const a5StaleRep = await diffContracts(
+      { checkedModule: baseMod, verificationReport: rBase },
+      { checkedModule: brokenMod, verificationReport: rBase },
+    );
+    expect(a5StaleRep.verdict).toBe("BLOCKED");
+    expect(a5StaleRep.functions[0]!.blockReasons).toContain("StaleLock");
+
+    const a5NoRepLock = await diffContracts(
+      { checkedModule: baseMod, verificationReport: rBase },
+      { checkedModule: brokenMod, lock: buildModuleLock({ checkedModule: brokenMod, verificationReport: rBase }) },
+    );
+    expect(a5NoRepLock.verdict).toBe("BLOCKED");
+    expect(a5NoRepLock.functions[0]!.blockReasons).toContain("EvidenceNotProved");
+
+    // A6: Refuted -> Proved, waiver removal, zero-function realm change, and removed types-only module
+    const rBroken = await verifyModule(brokenMod);
+    const a6Ev = await diffContracts(
+      { checkedModule: brokenMod, verificationReport: rBroken },
+      { checkedModule: baseMod, verificationReport: rBase },
+    );
+    expect(a6Ev.verdict).toBe("BLOCKED");
+    expect(a6Ev.functions[0]!.blockReasons).toContain("EvidenceChanged");
+
+    const waivedMod = compile(baseSrc.replace("= x", "unspecified trace_id = x"));
+    const rWaived = await verifyModule(waivedMod);
+    const a6Waiver = await diffContracts(
+      { checkedModule: waivedMod, verificationReport: rWaived },
+      { checkedModule: baseMod, verificationReport: rBase },
+    );
+    expect(a6Waiver.verdict).toBe("BLOCKED");
+    expect(a6Waiver.functions[0]!.blockReasons).toContain("WaiverChanged");
+
+    const zShared = compile(`module Demo.Z\nlevel L3\nrealm shared\npub domain Cap = Int in 0..=1\n`);
+    const zServer = compile(`module Demo.Z\nlevel L3\nrealm server\npub domain Cap = Int in 0..=1\n`);
+    const a6Realm = await diffContracts({ checkedModule: zShared }, { checkedModule: zServer });
+    expect(a6Realm.verdict).toBe("BLOCKED");
+    expect(a6Realm.functions[0]!.blockReasons).toContain("RealmChanged");
+    const a6MetaRemoved = diffLockfilesMetadata(buildLockfile([{ checkedModule: zShared }]), buildLockfile([]));
+    expect(a6MetaRemoved.length).toBeGreaterThan(0);
+
+    // P1: Captured struct free variable in measure lambda uses resolved SMT sort (not hardcoded Int)
+    const stMod = compile(`
+module Demo.StructCap
+level L3
+realm shared
+import Core.Array
+pub struct Y { n: Int }
+@complete
+pub fn f(xs: Array(Int), y: Y) -> Int requires Array.sum_by(xs, fn(x) => x + y.n) <= 0 ensures outcome == Ok(0) = 0
+`);
+    const rSt = await verifyModule(stMod);
+    const p1Diff = await diffContracts(
+      { checkedModule: stMod, verificationReport: rSt },
+      { checkedModule: stMod, verificationReport: rSt },
+    );
+    expect(p1Diff.verdict).toBe("AUTO-APPROVED");
+  });
 });

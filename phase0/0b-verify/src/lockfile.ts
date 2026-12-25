@@ -18,10 +18,11 @@ import type {
 } from "../../0a-kernel/src/ast.ts";
 import type { CheckedModule, FnSig } from "../../0a-kernel/src/typecheck.ts";
 import { effectiveRealm, formatType } from "../../0a-kernel/src/typecheck.ts";
-import type {
-  DeterminacyReport,
-  FnVerificationReport,
-  ModuleVerificationReport,
+import {
+  type DeterminacyReport,
+  type FnVerificationReport,
+  type ModuleVerificationReport,
+  computeFnSourceHashes,
 } from "./vcgen.ts";
 
 // ============================================================================
@@ -92,12 +93,52 @@ export interface ContractsLockfile {
 export interface LockVerificationInput {
   readonly checkedModule: CheckedModule;
   readonly verificationReport?: ModuleVerificationReport | undefined;
+  /** Optional program module map so imported contract/invariant helper defs are hashed (A2). */
+  readonly moduleMap?: ReadonlyMap<string, CheckedModule> | undefined;
   /** Explicit evidence override per function name (e.g. `ProvedModulo` with deps). */
   readonly evidenceOverrides?: Readonly<
     Record<string, { readonly evidence: EvidenceStatus; readonly provedModuloDeps?: readonly string[] | undefined }>
   > | undefined;
   /** Optional custom SMT snapshot text per function name. */
   readonly smtSnapshots?: Readonly<Record<string, string>> | undefined;
+}
+
+/** Checks whether a `FnVerificationReport`'s optional source hashes match `fnDecl` (A5). */
+export function isReportStaleForFn(fnDecl: FnDecl, report: FnVerificationReport | undefined): boolean {
+  if (report === undefined) return false;
+  const rh = report as FnVerificationReport & {
+    readonly sourceBodyHash?: string | undefined;
+    readonly sourceContractsHash?: string | undefined;
+  };
+  if (rh.sourceBodyHash === undefined && rh.sourceContractsHash === undefined) return false;
+  const { sourceBodyHash, sourceContractsHash } = computeFnSourceHashes(fnDecl);
+  if (rh.sourceBodyHash !== undefined && rh.sourceBodyHash !== sourceBodyHash) return true;
+  if (rh.sourceContractsHash !== undefined && rh.sourceContractsHash !== sourceContractsHash) return true;
+  return false;
+}
+
+/** Resolves an imported module alias (e.g. `Lib` from `import Old.Lib`) or full path (`Old.Lib`) to its canonical module name. */
+export function resolveImportedModuleName(mod: CheckedModule, segs: readonly string[]): string | null {
+  if (segs.length === 0) return null;
+  const full = segs.join(".");
+  if (full === mod.iface.moduleName) return mod.iface.moduleName;
+  for (const imp of mod.module.imports) {
+    const impFull = imp.path.segments.map((s) => s.name).join(".");
+    if (impFull === full) return impFull;
+  }
+  if (segs.length === 1) {
+    let matched: string | null = null;
+    for (const imp of mod.module.imports) {
+      const impSegs = imp.path.segments.map((s) => s.name);
+      if (impSegs[impSegs.length - 1] === segs[0]) {
+        const impFull = impSegs.join(".");
+        if (matched !== null && matched !== impFull) return null;
+        matched = impFull;
+      }
+    }
+    return matched;
+  }
+  return null;
 }
 
 // ============================================================================
@@ -289,6 +330,7 @@ function collectContractHelperRefs(
   mod: CheckedModule,
   localFns: ReadonlyMap<string, FnDecl>,
   outFns: Set<string>,
+  outExternalFns: Set<string>,
   outTypes: Set<string>,
 ): void {
   const visit = (node: Expr): void => {
@@ -304,6 +346,18 @@ function collectContractHelperRefs(
             outFns.add(callee.field.name);
           } else if (segs.length === 1 && mod.iface.domains.has(segs[0]!)) {
             outTypes.add(segs[0]!);
+          } else {
+            // A2: Record user imported module helper references (e.g. `Lib.cap` -> `Old.Lib::cap`),
+            // excluding immutable built-in `Core.*` stdlib modules so `Decimal.mul_int(a, 2)` == `a + a`.
+            const impMod = resolveImportedModuleName(mod, segs);
+            if (impMod !== null && impMod !== mod.iface.moduleName && !impMod.startsWith("Core.")) {
+              outExternalFns.add(`${impMod}::${callee.field.name}`);
+            } else if (segs.length >= 2) {
+              const parentMod = resolveImportedModuleName(mod, segs.slice(0, -1));
+              if (parentMod !== null && parentMod !== mod.iface.moduleName && !parentMod.startsWith("Core.")) {
+                outExternalFns.add(`${parentMod}::${segs[segs.length - 1]}.${callee.field.name}`);
+              }
+            }
           }
         } else {
           visit(callee);
@@ -351,7 +405,22 @@ function collectContractHelperRefs(
         visit(node.left);
         visit(node.right);
         return;
-      case "FieldExpr":
+      case "FieldExpr": {
+        if (node.target.kind === "PathExpr") {
+          const segs = node.target.path.segments.map((s) => s.name);
+          const impMod = resolveImportedModuleName(mod, segs);
+          if (impMod !== null && impMod !== mod.iface.moduleName && !impMod.startsWith("Core.")) {
+            outExternalFns.add(`${impMod}::${node.field.name}`);
+          } else if (segs.length >= 2) {
+            const parentMod = resolveImportedModuleName(mod, segs.slice(0, -1));
+            if (parentMod !== null && parentMod !== mod.iface.moduleName && !parentMod.startsWith("Core.")) {
+              outExternalFns.add(`${parentMod}::${segs[segs.length - 1]}.${node.field.name}`);
+            }
+          }
+        }
+        visit(node.target);
+        return;
+      }
       case "TupleIndexExpr":
         visit(node.target);
         return;
@@ -370,6 +439,12 @@ function collectContractHelperRefs(
       case "StructLitExpr": {
         const segs = node.path.segments;
         if (segs.length === 1) outTypes.add(segs[0]!.name);
+        if (segs.length >= 2) {
+          const parentMod = resolveImportedModuleName(mod, segs.slice(0, -1).map((s) => s.name));
+          if (parentMod !== null && parentMod !== mod.iface.moduleName) {
+            outExternalFns.add(`${parentMod}::${segs[segs.length - 1]!.name}`);
+          }
+        }
         if (node.spread !== null) visit(node.spread);
         for (const f of node.fields) visit(f.value);
         return;
@@ -384,32 +459,42 @@ function collectContractHelperRefs(
   visit(expr);
 }
 
-function collectNominalNamesFromTy(ty: import("../../0a-kernel/src/patterns.ts").Ty, out: Set<string>, modName: string): void {
+function collectNominalNamesFromTy(
+  ty: import("../../0a-kernel/src/patterns.ts").Ty,
+  out: Set<string>,
+  modName: string,
+  outExternalTypes?: Set<string>,
+): void {
   switch (ty.kind) {
     case "Domain":
     case "Opaque":
     case "Struct":
     case "Adt":
-      if (ty.moduleName === modName) out.add(ty.name);
+    case "Error":
+      if (ty.moduleName === modName) {
+        out.add(ty.name);
+      } else if (outExternalTypes !== undefined) {
+        outExternalTypes.add(`${ty.moduleName}::${ty.name}`);
+      }
       if ("args" in ty) {
-        for (const a of ty.args) collectNominalNamesFromTy(a, out, modName);
+        for (const a of ty.args) collectNominalNamesFromTy(a, out, modName, outExternalTypes);
       }
       return;
     case "Array":
-      collectNominalNamesFromTy(ty.element, out, modName);
+      collectNominalNamesFromTy(ty.element, out, modName, outExternalTypes);
       return;
     case "Tuple":
-      for (const e of ty.elements) collectNominalNamesFromTy(e, out, modName);
+      for (const e of ty.elements) collectNominalNamesFromTy(e, out, modName, outExternalTypes);
       return;
     case "Record":
-      for (const v of ty.fields.values()) collectNominalNamesFromTy(v, out, modName);
+      for (const v of ty.fields.values()) collectNominalNamesFromTy(v, out, modName, outExternalTypes);
       return;
     case "Fn":
-      for (const p of ty.params) collectNominalNamesFromTy(p, out, modName);
-      collectNominalNamesFromTy(ty.returnType, out, modName);
+      for (const p of ty.params) collectNominalNamesFromTy(p, out, modName, outExternalTypes);
+      collectNominalNamesFromTy(ty.returnType, out, modName, outExternalTypes);
       return;
     case "Secret":
-      collectNominalNamesFromTy(ty.inner, out, modName);
+      collectNominalNamesFromTy(ty.inner, out, modName, outExternalTypes);
       return;
     default:
       return;
@@ -417,29 +502,34 @@ function collectNominalNamesFromTy(ty: import("../../0a-kernel/src/patterns.ts")
 }
 
 /**
- * R10: Hashes the transitive closure of ALL helper functions referenced in `requires`, `ensures`,
- * `decreases`, or invariants of types appearing in `fnDecl`'s signature/contracts.
- * Private helpers used ONLY in executable bodies are intentionally excluded (zero `--fix` churn!).
+ * R10 + A1 + A2: Computes canonical hash strings for the transitive closure of local helpers,
+ * nested nominal type fields/invariants, and imported contract/invariant helper bindings (plus defs
+ * when `moduleMap` is provided).
  */
-function computeContractDepsHash(mod: CheckedModule, fnDecl: FnDecl, fnSig: FnSig): string {
-  const localFns = new Map<string, FnDecl>();
-  for (const d of mod.module.decls) {
-    if (d.kind === "FnDecl") localFns.set(d.name.name, d);
-  }
+function collectTransitiveContractDepParts(
+  mod: CheckedModule,
+  localFns: ReadonlyMap<string, FnDecl>,
+  seedFns: Set<string>,
+  seedExternalFns: Set<string>,
+  seedTypes: Set<string>,
+  seedExternalTypes: Set<string>,
+  excludeFnName: string | null,
+  moduleMap: ReadonlyMap<string, CheckedModule> | undefined,
+): string[] {
   const modName = mod.iface.moduleName;
-  const seedFns = new Set<string>();
-  const seedTypes = new Set<string>();
-
-  for (const p of fnSig.params) collectNominalNamesFromTy(p.type, seedTypes, modName);
-  collectNominalNamesFromTy(fnSig.returnType, seedTypes, modName);
-  for (const r of fnDecl.requires) collectContractHelperRefs(r, mod, localFns, seedFns, seedTypes);
-  for (const e of fnDecl.ensures) collectContractHelperRefs(e, mod, localFns, seedFns, seedTypes);
-  if (fnDecl.decreases !== null) collectContractHelperRefs(fnDecl.decreases, mod, localFns, seedFns, seedTypes);
-
   const visitedFns = new Set<string>();
   const visitedTypes = new Set<string>();
   const fnQueue = [...seedFns];
   const typeQueue = [...seedTypes];
+
+  const enqueueDiscovered = (): void => {
+    for (const f of seedFns) {
+      if (!visitedFns.has(f)) fnQueue.push(f);
+    }
+    for (const t of seedTypes) {
+      if (!visitedTypes.has(t)) typeQueue.push(t);
+    }
+  };
 
   while (fnQueue.length > 0 || typeQueue.length > 0) {
     while (fnQueue.length > 0) {
@@ -450,22 +540,15 @@ function computeContractDepsHash(mod: CheckedModule, fnDecl: FnDecl, fnSig: FnSi
       if (decl === undefined) continue;
       const sig = mod.fnSigs.get(decl);
       if (sig !== undefined) {
-        for (const p of sig.params) collectNominalNamesFromTy(p.type, seedTypes, modName);
-        collectNominalNamesFromTy(sig.returnType, seedTypes, modName);
-        for (const t of seedTypes) {
-          if (!visitedTypes.has(t)) typeQueue.push(t);
-        }
+        for (const p of sig.params) collectNominalNamesFromTy(p.type, seedTypes, modName, seedExternalTypes);
+        collectNominalNamesFromTy(sig.returnType, seedTypes, modName, seedExternalTypes);
+        for (const e of sig.fails) collectNominalNamesFromTy(e, seedTypes, modName, seedExternalTypes);
       }
-      for (const r of decl.requires) collectContractHelperRefs(r, mod, localFns, seedFns, seedTypes);
-      for (const e of decl.ensures) collectContractHelperRefs(e, mod, localFns, seedFns, seedTypes);
-      if (decl.decreases !== null) collectContractHelperRefs(decl.decreases, mod, localFns, seedFns, seedTypes);
-      if (decl.body !== null) collectContractHelperRefs(decl.body, mod, localFns, seedFns, seedTypes);
-      for (const f of seedFns) {
-        if (!visitedFns.has(f)) fnQueue.push(f);
-      }
-      for (const t of seedTypes) {
-        if (!visitedTypes.has(t)) typeQueue.push(t);
-      }
+      for (const r of decl.requires) collectContractHelperRefs(r, mod, localFns, seedFns, seedExternalFns, seedTypes);
+      for (const e of decl.ensures) collectContractHelperRefs(e, mod, localFns, seedFns, seedExternalFns, seedTypes);
+      if (decl.decreases !== null) collectContractHelperRefs(decl.decreases, mod, localFns, seedFns, seedExternalFns, seedTypes);
+      if (decl.body !== null) collectContractHelperRefs(decl.body, mod, localFns, seedFns, seedExternalFns, seedTypes);
+      enqueueDiscovered();
     }
     while (typeQueue.length > 0) {
       const tName = typeQueue.pop()!;
@@ -473,24 +556,46 @@ function computeContractDepsHash(mod: CheckedModule, fnDecl: FnDecl, fnSig: FnSi
       visitedTypes.add(tName);
       const dom = mod.iface.domains.get(tName);
       if (dom !== undefined) {
-        for (const inv of dom.decl.invariants) collectContractHelperRefs(inv, mod, localFns, seedFns, seedTypes);
+        for (const inv of dom.decl.invariants) collectContractHelperRefs(inv, mod, localFns, seedFns, seedExternalFns, seedTypes);
       }
       const st = mod.iface.structs.get(tName);
       if (st !== undefined) {
-        for (const inv of st.decl.invariants) collectContractHelperRefs(inv, mod, localFns, seedFns, seedTypes);
+        // A1: Recursively traverse ALL struct field types so `Box { value: Small }` reaches `Small`'s invariant!
+        for (const ft of st.fields.values()) collectNominalNamesFromTy(ft, seedTypes, modName, seedExternalTypes);
+        for (const inv of st.decl.invariants) collectContractHelperRefs(inv, mod, localFns, seedFns, seedExternalFns, seedTypes);
+      }
+      const adt = mod.iface.adts.get(tName);
+      if (adt !== undefined) {
+        // A1: Recursively traverse ALL ADT variant payloads!
+        for (const sh of adt.variants.values()) {
+          if (sh.kind === "Tuple") {
+            for (const vt of sh.types) collectNominalNamesFromTy(vt, seedTypes, modName, seedExternalTypes);
+          } else if (sh.kind === "Record") {
+            for (const vt of sh.fields.values()) collectNominalNamesFromTy(vt, seedTypes, modName, seedExternalTypes);
+          }
+        }
       }
       const opq = mod.iface.opaques.get(tName);
       if (opq !== undefined) {
-        for (const inv of opq.decl.invariants) collectContractHelperRefs(inv, mod, localFns, seedFns, seedTypes);
+        // A1: Traverse opaque base type!
+        if (opq.baseType !== null) collectNominalNamesFromTy(opq.baseType, seedTypes, modName, seedExternalTypes);
+        for (const inv of opq.decl.invariants) collectContractHelperRefs(inv, mod, localFns, seedFns, seedExternalFns, seedTypes);
       }
-      for (const f of seedFns) {
-        if (!visitedFns.has(f)) fnQueue.push(f);
+      const err = mod.iface.errors.get(tName);
+      if (err !== undefined) {
+        for (const sh of err.variants.values()) {
+          if (sh.kind === "Tuple") {
+            for (const vt of sh.types) collectNominalNamesFromTy(vt, seedTypes, modName, seedExternalTypes);
+          } else if (sh.kind === "Record") {
+            for (const vt of sh.fields.values()) collectNominalNamesFromTy(vt, seedTypes, modName, seedExternalTypes);
+          }
+        }
       }
+      enqueueDiscovered();
     }
   }
 
-  visitedFns.delete(fnDecl.name.name);
-  if (visitedFns.size === 0) return sha256Hex("");
+  if (excludeFnName !== null) visitedFns.delete(excludeFnName);
 
   const parts: string[] = [];
   for (const name of [...visitedFns].sort(compareStrings)) {
@@ -509,6 +614,66 @@ function computeContractDepsHash(mod: CheckedModule, fnDecl: FnDecl, fnSig: FnSi
       `fn:${name}|sig:${sigStr}|req:${d.requires.map(canonicalizeExprAst).join("&&")}|ens:${d.ensures.map(canonicalizeExprAst).join("&&")}|body:${d.body ? canonicalizeExprAst(d.body) : "<no-body>"}`,
     );
   }
+  for (const ext of [...seedExternalFns].sort(compareStrings)) {
+    const sep = ext.indexOf("::");
+    const extModName = ext.slice(0, sep);
+    const extMember = ext.slice(sep + 2);
+    const extMod = moduleMap?.get(extModName);
+    let extra = "";
+    if (extMod !== undefined && !extMember.includes(".")) {
+      const extFn = extMod.module.decls.find((d): d is FnDecl => d.kind === "FnDecl" && d.name.name === extMember);
+      if (extFn !== undefined) {
+        const { sourceBodyHash, sourceContractsHash } = computeFnSourceHashes(extFn);
+        extra = `|c:${sourceContractsHash}|b:${sourceBodyHash}`;
+      }
+    }
+    parts.push(`ext:${ext}${extra}`);
+  }
+  for (const extTy of [...seedExternalTypes].sort(compareStrings)) {
+    parts.push(`ext_ty:${extTy}`);
+  }
+  return parts;
+}
+
+/**
+ * R10 + A1 + A2: Hashes the transitive closure of ALL helper functions referenced in `requires`,
+ * `ensures`, `decreases`, or invariants of types (and nested fields!) appearing in `fnDecl`'s
+ * signature/contracts, plus canonical imported helper bindings.
+ * Private helpers used ONLY in executable bodies are intentionally excluded (zero `--fix` churn!).
+ */
+function computeContractDepsHash(
+  mod: CheckedModule,
+  fnDecl: FnDecl,
+  fnSig: FnSig,
+  moduleMap: ReadonlyMap<string, CheckedModule> | undefined,
+): string {
+  const localFns = new Map<string, FnDecl>();
+  for (const d of mod.module.decls) {
+    if (d.kind === "FnDecl") localFns.set(d.name.name, d);
+  }
+  const modName = mod.iface.moduleName;
+  const seedFns = new Set<string>();
+  const seedExternalFns = new Set<string>();
+  const seedTypes = new Set<string>();
+  const seedExternalTypes = new Set<string>();
+
+  for (const p of fnSig.params) collectNominalNamesFromTy(p.type, seedTypes, modName, seedExternalTypes);
+  collectNominalNamesFromTy(fnSig.returnType, seedTypes, modName, seedExternalTypes);
+  for (const e of fnSig.fails) collectNominalNamesFromTy(e, seedTypes, modName, seedExternalTypes);
+  for (const r of fnDecl.requires) collectContractHelperRefs(r, mod, localFns, seedFns, seedExternalFns, seedTypes);
+  for (const e of fnDecl.ensures) collectContractHelperRefs(e, mod, localFns, seedFns, seedExternalFns, seedTypes);
+  if (fnDecl.decreases !== null) collectContractHelperRefs(fnDecl.decreases, mod, localFns, seedFns, seedExternalFns, seedTypes);
+
+  const parts = collectTransitiveContractDepParts(
+    mod,
+    localFns,
+    seedFns,
+    seedExternalFns,
+    seedTypes,
+    seedExternalTypes,
+    fnDecl.name.name,
+    moduleMap,
+  );
   return sha256Hex(parts.join("\n"));
 }
 
@@ -519,6 +684,7 @@ function buildFunctionLock(
   report: FnVerificationReport | undefined,
   override: { readonly evidence: EvidenceStatus; readonly provedModuloDeps?: readonly string[] | undefined } | undefined,
   customSnapshot: string | undefined,
+  moduleMap: ReadonlyMap<string, CheckedModule> | undefined,
 ): FunctionContractLock {
   const header = mod.module.header;
   const effRealm = effectiveRealm(header.realm);
@@ -556,7 +722,7 @@ function buildFunctionLock(
   const ensuresHash = sha256Hex(ensCanon);
   const signatureHash = sha256Hex(sigCanon);
   const bodyHash = sha256Hex(bodyCanon);
-  const contractDepsHash = computeContractDepsHash(mod, fnDecl, fnSig);
+  const contractDepsHash = computeContractDepsHash(mod, fnDecl, fnSig, moduleMap);
   const contractHash = sha256Hex(
     JSON.stringify({
       signatureHash,
@@ -573,10 +739,12 @@ function buildFunctionLock(
     }),
   );
 
-  const evidence = override?.evidence ?? mapEvidenceStatus(report);
+  // A5: Reject stale reports whose source hashes do not match the candidate `fnDecl`.
+  const reportStale = isReportStaleForFn(fnDecl, report);
+  const evidence = override?.evidence ?? (reportStale ? "Unchecked" : mapEvidenceStatus(report));
   const provedModuloDeps =
     evidence === "ProvedModulo" ? sortedUnique(override?.provedModuloDeps ?? []) : [];
-  const determinacy = mapDeterminacyStatus(report?.determinacy);
+  const determinacy = reportStale ? "Unknown" : mapDeterminacyStatus(report?.determinacy);
 
   const smtSnapshot =
     customSnapshot ??
@@ -616,12 +784,23 @@ function buildFunctionLock(
   };
 }
 
-function hashModuleTypesAndInvariants(mod: CheckedModule): {
+function hashModuleTypesAndInvariants(
+  mod: CheckedModule,
+  moduleMap: ReadonlyMap<string, CheckedModule> | undefined,
+): {
   readonly typesHash: string;
   readonly invariantsHash: string;
 } {
   const typeParts: string[] = [];
   const invParts: string[] = [];
+  const localFns = new Map<string, FnDecl>();
+  for (const d of mod.module.decls) {
+    if (d.kind === "FnDecl") localFns.set(d.name.name, d);
+  }
+  const seedFns = new Set<string>();
+  const seedExternalFns = new Set<string>();
+  const seedTypes = new Set<string>();
+  const seedExternalTypes = new Set<string>();
 
   for (const [name, dom] of [...mod.iface.domains.entries()].sort(([a], [b]) => compareStrings(a, b))) {
     // R12: Include explicit Decimal53/DecimalBig scale so `Decimal53(2) 0.00..=1.00` != `Decimal53(1) 0.0..=10.0`!
@@ -632,12 +811,14 @@ function hashModuleTypesAndInvariants(mod: CheckedModule): {
     typeParts.push(`domain:${name}:${baseStr}:${dom.min}..=${dom.max}`);
     if (dom.decl.invariants.length > 0) {
       invParts.push(`domain:${name}:${dom.decl.invariants.map(canonicalizeExprAst).join("&&")}`);
+      for (const inv of dom.decl.invariants) collectContractHelperRefs(inv, mod, localFns, seedFns, seedExternalFns, seedTypes);
     }
   }
   for (const [name, opq] of [...mod.iface.opaques.entries()].sort(([a], [b]) => compareStrings(a, b))) {
     typeParts.push(`opaque:${name}(${opq.typeParams.join(",")})=${opq.baseType ? formatType(opq.baseType) : "<foreign>"}`);
     if (opq.decl.invariants.length > 0) {
       invParts.push(`opaque:${name}:${opq.decl.invariants.map(canonicalizeExprAst).join("&&")}`);
+      for (const inv of opq.decl.invariants) collectContractHelperRefs(inv, mod, localFns, seedFns, seedExternalFns, seedTypes);
     }
   }
   for (const [name, st] of [...mod.iface.structs.entries()].sort(([a], [b]) => compareStrings(a, b))) {
@@ -645,7 +826,22 @@ function hashModuleTypesAndInvariants(mod: CheckedModule): {
     typeParts.push(`struct:${name}(${st.typeParams.join(",")}){${fs}}`);
     if (st.decl.invariants.length > 0) {
       invParts.push(`struct:${name}:${st.decl.invariants.map(canonicalizeExprAst).join("&&")}`);
+      for (const inv of st.decl.invariants) collectContractHelperRefs(inv, mod, localFns, seedFns, seedExternalFns, seedTypes);
     }
+  }
+  // A1: Include transitive private/imported helper definitions called from any module invariant!
+  if (seedFns.size > 0 || seedExternalFns.size > 0) {
+    const depParts = collectTransitiveContractDepParts(
+      mod,
+      localFns,
+      seedFns,
+      seedExternalFns,
+      seedTypes,
+      seedExternalTypes,
+      null,
+      moduleMap,
+    );
+    invParts.push(...depParts);
   }
   for (const [name, adt] of [...mod.iface.adts.entries()].sort(([a], [b]) => compareStrings(a, b))) {
     const vs = [...adt.variants.entries()]
@@ -686,7 +882,7 @@ function hashModuleTypesAndInvariants(mod: CheckedModule): {
 
 /** Builds a `ModuleContractLock` for a single checked module (excluding private helper `uses` churn). */
 export function buildModuleLock(input: LockVerificationInput): ModuleContractLock {
-  const { checkedModule, verificationReport, evidenceOverrides, smtSnapshots } = input;
+  const { checkedModule, verificationReport, moduleMap, evidenceOverrides, smtSnapshots } = input;
   const header = checkedModule.module.header;
   const reportsByFn = new Map<string, FnVerificationReport>();
   if (verificationReport !== undefined) {
@@ -695,7 +891,7 @@ export function buildModuleLock(input: LockVerificationInput): ModuleContractLoc
     }
   }
 
-  const { typesHash, invariantsHash } = hashModuleTypesAndInvariants(checkedModule);
+  const { typesHash, invariantsHash } = hashModuleTypesAndInvariants(checkedModule, moduleMap);
   const fnEntries: [string, FunctionContractLock][] = [];
 
   for (const decl of checkedModule.module.decls) {
@@ -712,6 +908,7 @@ export function buildModuleLock(input: LockVerificationInput): ModuleContractLoc
       reportsByFn.get(decl.name.name),
       evidenceOverrides?.[decl.name.name],
       smtSnapshots?.[decl.name.name],
+      moduleMap,
     );
     fnEntries.push([lock.name, lock]);
   }

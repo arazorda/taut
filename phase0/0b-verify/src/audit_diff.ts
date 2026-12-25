@@ -121,6 +121,8 @@ import {
   type FunctionContractLock,
   type ModuleContractLock,
   buildModuleLock,
+  isReportStaleForFn,
+  resolveImportedModuleName,
 } from "./lockfile.ts";
 import { type Z3SatStatus, Z3Session, type Z3SessionOptions } from "./z3_runner.ts";
 import type { ModuleVerificationReport } from "./vcgen.ts";
@@ -147,9 +149,11 @@ export type BlockReason =
   | "LevelChanged"
   | "LevelNotL3"
   | "EvidenceDowngraded"
+  | "EvidenceChanged"
   | "EvidenceNotProved"
   | "TrustIncreased"
   | "WaiverAdded"
+  | "WaiverChanged"
   | "FailsWidened"
   | "UsesWidened"
   | "InvariantChanged"
@@ -207,6 +211,7 @@ export interface ProgramDiffReport {
 export interface DiffSide {
   readonly checkedModule: CheckedModule;
   readonly lock?: ModuleContractLock | undefined;
+  readonly moduleMap?: ReadonlyMap<string, CheckedModule> | undefined;
   readonly verificationReport?: ModuleVerificationReport | undefined;
   readonly evidenceOverrides?: Readonly<
     Record<string, { readonly evidence: EvidenceStatus; readonly provedModuloDeps?: readonly string[] | undefined }>
@@ -1250,13 +1255,33 @@ class DiffSmtEncoder {
     }
   }
 
-  /** R11: Collision-free canonical measure lambda key with explicit operator tags & fail-closed AST coverage. */
+  /** R11 + A3 + P1: Collision-free canonical measure lambda key with domain-only stripping & free variable types. */
   private canonicalLambdaKey(
     lam: import("../../0a-kernel/src/ast.ts").LambdaExpr,
-  ): { readonly key: string; readonly freeVars: readonly string[] } {
+    activeMod: CheckedModule,
+  ): { readonly key: string; readonly freeVars: readonly string[]; readonly freeTypes: ReadonlyMap<string, Ty> } {
     const paramNames = new Map<string, string>();
     lam.params.forEach((p, i) => paramNames.set(p.name.name, `$${i}`));
     const freeSet = new Set<string>();
+    const freeTypes = new Map<string, Ty>();
+
+    const isDomainConversionCall = (call: CallExpr): boolean => {
+      if (call.callee.kind !== "FieldExpr") return false;
+      const member = call.callee.field.name;
+      if (member !== "from_decimal" && member !== "from_int") return false;
+      if (call.callee.target.kind !== "PathExpr") return false;
+      const segs = call.callee.target.path.segments.map((s) => s.name);
+      if (segs.length === 1) {
+        return activeMod.iface.domains.has(segs[0]!);
+      }
+      // If `segs` resolves directly to an imported module (e.g. `Lib` in `import Demo.Lib`),
+      // `Lib.from_int` is a module function, NOT a Domain conversion!
+      if (resolveImportedModuleName(activeMod, segs) !== null) return false;
+      const parentMod = resolveImportedModuleName(activeMod, segs.slice(0, -1));
+      if (parentMod === null) return false;
+      const retTy = activeMod.exprTypes.get(call);
+      return retTy?.kind === "Domain" && retTy.moduleName === parentMod && retTy.name === segs[segs.length - 1];
+    };
 
     const canon = (e: Expr): string => {
       switch (e.kind) {
@@ -1266,6 +1291,10 @@ class DiffSmtEncoder {
           const p = paramNames.get(e.name);
           if (p !== undefined) return p;
           freeSet.add(e.name);
+          const vTy = activeMod.exprTypes.get(e);
+          if (vTy !== undefined && !freeTypes.has(e.name)) {
+            freeTypes.set(e.name, vTy);
+          }
           return `free:${e.name}`;
         }
         case "IntLitExpr":
@@ -1292,8 +1321,8 @@ class DiffSmtEncoder {
         case "IfExpr":
           return `if(${canon(e.condition)},${canon(e.thenBranch)},${e.elseBranch ? canon(e.elseBranch) : "unit"})`;
         case "CallExpr": {
-          // Strip transparent `Domain.from_decimal`/`Domain.from_int` wrappers so sum_by matches fold steps!
-          if (e.callee.kind === "FieldExpr" && (e.callee.field.name === "from_decimal" || e.callee.field.name === "from_int")) {
+          // A3: Strip ONLY genuine `Domain.from_decimal`/`Domain.from_int` conversions, NEVER user fns!
+          if (isDomainConversionCall(e)) {
             const first = e.args[0];
             if (first !== undefined && first.kind !== "FoldInvariantArg") {
               return canon(first.value);
@@ -1316,7 +1345,7 @@ class DiffSmtEncoder {
       }
     };
     const key = `lam(${lam.params.length})=${canon(lam.body)}`;
-    return { key, freeVars: [...freeSet].sort() };
+    return { key, freeVars: [...freeSet].sort(), freeTypes };
   }
 
   private lowerCall(
@@ -1407,10 +1436,19 @@ class DiffSmtEncoder {
         if (lamExpr.kind !== "LambdaExpr") {
           throw new Error(`AuditDiff: Array.${member} requires a literal lambda expression`);
         }
-        const { key: lamKey, freeVars } = this.canonicalLambdaKey(lamExpr);
+        const { key: lamKey, freeVars, freeTypes } = this.canonicalLambdaKey(lamExpr, activeMod);
         const boundFree = freeVars.filter((n) => env.has(n));
         const freeExprs = boundFree.map((n) => env.get(n)!);
-        const fullKey = `${this.tyKey(arrArgTy.element)}::${lamKey}::${boundFree.join(",")}`;
+        // P1: Declare captured free variables with their actual resolved SMT sorts (not hardcoded Int).
+        const freeSorts = boundFree.map((n) => {
+          const ft = freeTypes.get(n);
+          return ft !== undefined ? this.ensureSort(ft) : SMT_INT;
+        });
+        const freeSig = boundFree.map((n) => {
+          const ft = freeTypes.get(n);
+          return `${n}:${ft !== undefined ? this.tyKey(ft) : "Int"}`;
+        });
+        const fullKey = `${this.tyKey(arrArgTy.element)}::${lamKey}::${freeSig.join(",")}`;
         const lamId = this.internLambdaId(fullKey);
         const ufName = `uf_psum_${lamId}`;
         if (!this.pureFns.has(ufName)) {
@@ -1418,7 +1456,7 @@ class DiffSmtEncoder {
           this.addDecl({
             kind: "DeclareFun",
             name: ufName,
-            paramSorts: [smtSort(arrInfo.sortName), SMT_INT, ...boundFree.map(() => SMT_INT)],
+            paramSorts: [smtSort(arrInfo.sortName), SMT_INT, ...freeSorts],
             returnSort: SMT_INT,
           });
         }
@@ -1503,18 +1541,29 @@ async function runEntailment(
   };
 }
 
-/** R13 #7: Recomputes lock hashes from `side.checkedModule` and flags any tampered/stale lock entry. */
+/** R13 #7 + A4 + A5: Recomputes lock hashes from `side.checkedModule` and flags any tampered/stale/unverified lock entry. */
 function isSuppliedLockStale(
   side: DiffSide,
   supplied: ModuleContractLock,
   fnName: string,
+  requireReportForVerified = false,
 ): boolean {
   const fresh = buildModuleLock({
     checkedModule: side.checkedModule,
+    moduleMap: side.moduleMap,
     verificationReport: side.verificationReport,
     evidenceOverrides: side.evidenceOverrides,
   });
   if (supplied.typesHash !== fresh.typesHash || supplied.invariantsHash !== fresh.invariantsHash) {
+    return true;
+  }
+  if (supplied.realm !== fresh.realm || supplied.level !== fresh.level) {
+    return true;
+  }
+  // A4: Supplied lockfile must match the candidate CheckedModule's complete public function inventory!
+  const supKeys = Object.keys(supplied.functions).sort();
+  const freshKeys = Object.keys(fresh.functions).sort();
+  if (supKeys.length !== freshKeys.length || supKeys.some((k, i) => k !== freshKeys[i])) {
     return true;
   }
   const sFn = supplied.functions[fnName];
@@ -1537,6 +1586,15 @@ function isSuppliedLockStale(
   ) {
     return true;
   }
+  // A5: Never trust an unverified caller-supplied `newLock` claiming verified evidence without a report!
+  if (
+    requireReportForVerified &&
+    side.verificationReport === undefined &&
+    side.evidenceOverrides === undefined &&
+    sFn.evidence !== "Unchecked"
+  ) {
+    return true;
+  }
   if (side.verificationReport !== undefined || side.evidenceOverrides !== undefined) {
     if (
       sFn.evidence !== fFn.evidence ||
@@ -1547,6 +1605,15 @@ function isSuppliedLockStale(
     }
   }
   return false;
+}
+
+/** A5: Checks whether a supplied `verificationReport` carries stale source hashes for `fnName`. */
+function isSideReportStale(side: DiffSide, fnName: string): boolean {
+  if (side.verificationReport === undefined) return false;
+  const fnDecl = findFnDecl(side.checkedModule, fnName);
+  if (fnDecl === null) return false;
+  const fnRep = side.verificationReport.functions.find((r) => r.fnName === fnName);
+  return isReportStaleForFn(fnDecl, fnRep);
 }
 
 function sigCompatibleForZ3(oldSig: FnSig, newSig: FnSig): boolean {
@@ -1572,6 +1639,7 @@ export async function diffFunctionContracts(
     oldSide.lock ??
     buildModuleLock({
       checkedModule: oldSide.checkedModule,
+      moduleMap: oldSide.moduleMap,
       verificationReport: oldSide.verificationReport,
       evidenceOverrides: oldSide.evidenceOverrides,
     });
@@ -1579,6 +1647,7 @@ export async function diffFunctionContracts(
     newSide.lock ??
     buildModuleLock({
       checkedModule: newSide.checkedModule,
+      moduleMap: newSide.moduleMap,
       verificationReport: newSide.verificationReport,
       evidenceOverrides: newSide.evidenceOverrides,
     });
@@ -1591,41 +1660,47 @@ export async function diffFunctionContracts(
 
   if (oldLock === undefined && newLock !== undefined) {
     blockReasons.add("FunctionAdded");
-    return {
-      moduleName,
-      fnName,
-      verdict: "BLOCKED",
-      blockReasons: [...blockReasons],
-      preconditionRelation: null,
-      postconditionRelation: null,
-      entailments,
-      summary: `[BLOCKED: FunctionAdded] New public/exported function '${fnName}' requires CODEOWNERS review`,
-      totalDurationMs: performance.now() - t0,
-    };
+    if (oldSide.lock !== undefined && isSuppliedLockStale(oldSide, oldModLock, fnName, false)) {
+      blockReasons.add("StaleLock");
+    }
+    if (newSide.lock !== undefined && isSuppliedLockStale(newSide, newModLock, fnName, true)) {
+      blockReasons.add("StaleLock");
+    }
+    return finalizeReport(moduleName, fnName, blockReasons, null, null, entailments, t0);
   }
   if (oldLock !== undefined && newLock === undefined) {
     blockReasons.add("FunctionRemoved");
-    return {
-      moduleName,
-      fnName,
-      verdict: "BLOCKED",
-      blockReasons: [...blockReasons],
-      preconditionRelation: null,
-      postconditionRelation: null,
-      entailments,
-      summary: `[BLOCKED: FunctionRemoved] Public/exported function '${fnName}' was removed`,
-      totalDurationMs: performance.now() - t0,
-    };
+    if (oldSide.lock !== undefined && isSuppliedLockStale(oldSide, oldModLock, fnName, false)) {
+      blockReasons.add("StaleLock");
+    }
+    if (newSide.lock !== undefined && isSuppliedLockStale(newSide, newModLock, fnName, true)) {
+      blockReasons.add("StaleLock");
+    }
+    return finalizeReport(moduleName, fnName, blockReasons, null, null, entailments, t0);
   }
   if (oldLock === undefined || newLock === undefined) {
+    // A4: Function exists in candidate CheckedModule's real inventory even though absent from supplied locks!
+    const oldStale = oldSide.lock !== undefined && isSuppliedLockStale(oldSide, oldModLock, fnName, false);
+    const newStale = newSide.lock !== undefined && isSuppliedLockStale(newSide, newModLock, fnName, true);
+    if (oldStale || newStale) {
+      blockReasons.add("StaleLock");
+      const inOldSrc = findFnDecl(oldSide.checkedModule, fnName) !== null;
+      const inNewSrc = findFnDecl(newSide.checkedModule, fnName) !== null;
+      if (!inOldSrc && inNewSrc) blockReasons.add("FunctionAdded");
+      if (inOldSrc && !inNewSrc) blockReasons.add("FunctionRemoved");
+      return finalizeReport(moduleName, fnName, blockReasons, null, null, entailments, t0);
+    }
     throw new Error(`AuditDiff: function '${fnName}' not found in either side`);
   }
 
-  // R13 #7: Never blindly trust a caller-supplied lock — verify hashes against candidate CheckedModule!
-  if (oldSide.lock !== undefined && isSuppliedLockStale(oldSide, oldModLock, fnName)) {
+  // R13 #7 + A4 + A5: Never blindly trust a caller-supplied lock or stale verification report!
+  if (oldSide.lock !== undefined && isSuppliedLockStale(oldSide, oldModLock, fnName, false)) {
     blockReasons.add("StaleLock");
   }
-  if (newSide.lock !== undefined && isSuppliedLockStale(newSide, newModLock, fnName)) {
+  if (newSide.lock !== undefined && isSuppliedLockStale(newSide, newModLock, fnName, true)) {
+    blockReasons.add("StaleLock");
+  }
+  if (isSideReportStale(oldSide, fnName) || isSideReportStale(newSide, fnName)) {
     blockReasons.add("StaleLock");
   }
 
@@ -1662,6 +1737,9 @@ export async function diffFunctionContracts(
   if (newLock.evidence !== "Proved") {
     blockReasons.add("EvidenceNotProved");
   }
+  if (oldLock.evidence !== newLock.evidence) {
+    blockReasons.add("EvidenceChanged");
+  }
   if (!isSubset(newLock.provedModuloDeps, oldLock.provedModuloDeps)) {
     blockReasons.add("TrustIncreased");
   }
@@ -1676,6 +1754,9 @@ export async function diffFunctionContracts(
   }
   if (!isSubset(newLock.waivers, oldLock.waivers)) {
     blockReasons.add("WaiverAdded");
+  }
+  if (JSON.stringify(oldLock.waivers) !== JSON.stringify(newLock.waivers)) {
+    blockReasons.add("WaiverChanged");
   }
   if (!isSubset(newLock.fails, oldLock.fails)) {
     blockReasons.add("FailsWidened");
@@ -1949,33 +2030,43 @@ export async function diffContracts(
   options: AuditDiffOptions = {},
 ): Promise<ProgramDiffReport> {
   const t0 = performance.now();
-  const oldModLock =
-    oldSide.lock ??
-    buildModuleLock({
-      checkedModule: oldSide.checkedModule,
-      verificationReport: oldSide.verificationReport,
-      evidenceOverrides: oldSide.evidenceOverrides,
-    });
-  const newModLock =
-    newSide.lock ??
-    buildModuleLock({
-      checkedModule: newSide.checkedModule,
-      verificationReport: newSide.verificationReport,
-      evidenceOverrides: newSide.evidenceOverrides,
-    });
+  const freshOldModLock = buildModuleLock({
+    checkedModule: oldSide.checkedModule,
+    moduleMap: oldSide.moduleMap,
+    verificationReport: oldSide.verificationReport,
+    evidenceOverrides: oldSide.evidenceOverrides,
+  });
+  const freshNewModLock = buildModuleLock({
+    checkedModule: newSide.checkedModule,
+    moduleMap: newSide.moduleMap,
+    verificationReport: newSide.verificationReport,
+    evidenceOverrides: newSide.evidenceOverrides,
+  });
+  const oldModLock = oldSide.lock ?? freshOldModLock;
+  const newModLock = newSide.lock ?? freshNewModLock;
 
-  const fnNames = [...new Set([...Object.keys(oldModLock.functions), ...Object.keys(newModLock.functions)])].sort();
+  // A4: Always include candidate CheckedModule's complete public function inventory!
+  const fnNames = [
+    ...new Set([
+      ...Object.keys(oldModLock.functions),
+      ...Object.keys(newModLock.functions),
+      ...Object.keys(freshOldModLock.functions),
+      ...Object.keys(freshNewModLock.functions),
+    ]),
+  ].sort();
   const rlimit = options.rlimit ?? 1_000_000;
   const session = new Z3Session({ ...options, defaultRlimit: rlimit });
   try {
     const reports: FunctionDiffReport[] = [];
-    // R13 #6: Emit module-level TypesChanged/InvariantChanged even when a module has zero public functions!
+    // R13 #6 + A6: Emit module-level TypesChanged/InvariantChanged/RealmChanged even with zero public functions!
     if (fnNames.length === 0) {
       const modReasons = new Set<BlockReason>();
       if (oldModLock.typesHash !== newModLock.typesHash) modReasons.add("TypesChanged");
       if (oldModLock.invariantsHash !== newModLock.invariantsHash) modReasons.add("InvariantChanged");
-      if (oldSide.lock !== undefined && isSuppliedLockStale(oldSide, oldModLock, "<module>")) modReasons.add("StaleLock");
-      if (newSide.lock !== undefined && isSuppliedLockStale(newSide, newModLock, "<module>")) modReasons.add("StaleLock");
+      if (isRealmWidened(oldModLock.realm, newModLock.realm)) modReasons.add("RealmWidened");
+      if (oldModLock.realm !== newModLock.realm) modReasons.add("RealmChanged");
+      if (oldSide.lock !== undefined && isSuppliedLockStale(oldSide, oldModLock, "<module>", false)) modReasons.add("StaleLock");
+      if (newSide.lock !== undefined && isSuppliedLockStale(newSide, newModLock, "<module>", true)) modReasons.add("StaleLock");
       if (modReasons.size > 0) {
         reports.push(finalizeReport(newModLock.moduleName, "<module>", modReasons, null, null, [], t0));
       }
@@ -2016,26 +2107,38 @@ export function diffLockfilesMetadata(
   for (const modName of modNames) {
     const om = oldLockfile.modules[modName];
     const nm = newLockfile.modules[modName];
-    // B5: Never silently skip added or removed modules!
+    // B5 + A6: Never silently skip added or removed modules (including zero-function types-only modules)!
     if (om === undefined && nm !== undefined) {
-      for (const fnName of Object.keys(nm.functions).sort()) {
-        findings.push({ moduleName: modName, fnName, blockReasons: ["FunctionAdded"] });
+      const nKeys = Object.keys(nm.functions).sort();
+      if (nKeys.length === 0) {
+        findings.push({ moduleName: modName, fnName: "<module>", blockReasons: ["TypesChanged"] });
+      } else {
+        for (const fnName of nKeys) {
+          findings.push({ moduleName: modName, fnName, blockReasons: ["FunctionAdded"] });
+        }
       }
       continue;
     }
     if (om !== undefined && nm === undefined) {
-      for (const fnName of Object.keys(om.functions).sort()) {
-        findings.push({ moduleName: modName, fnName, blockReasons: ["FunctionRemoved"] });
+      const oKeys = Object.keys(om.functions).sort();
+      if (oKeys.length === 0) {
+        findings.push({ moduleName: modName, fnName: "<module>", blockReasons: ["TypesChanged"] });
+      } else {
+        for (const fnName of oKeys) {
+          findings.push({ moduleName: modName, fnName, blockReasons: ["FunctionRemoved"] });
+        }
       }
       continue;
     }
     if (om === undefined || nm === undefined) continue;
     const fnNames = [...new Set([...Object.keys(om.functions), ...Object.keys(nm.functions)])].sort();
-    // R13 #6: Emit module-level TypesChanged/InvariantChanged even when a module has zero public functions!
+    // R13 #6 + A6: Emit module-level TypesChanged/InvariantChanged/RealmChanged even with zero public functions!
     if (fnNames.length === 0) {
       const modReasons: BlockReason[] = [];
       if (om.typesHash !== nm.typesHash) modReasons.push("TypesChanged");
       if (om.invariantsHash !== nm.invariantsHash) modReasons.push("InvariantChanged");
+      if (isRealmWidened(om.realm, nm.realm)) modReasons.push("RealmWidened");
+      if (om.realm !== nm.realm) modReasons.push("RealmChanged");
       if (modReasons.length > 0) {
         findings.push({ moduleName: modName, fnName: "<module>", blockReasons: modReasons });
       }
@@ -2060,6 +2163,7 @@ export function diffLockfilesMetadata(
         if (nfn.level !== "L3") reasons.push("LevelNotL3");
         if (ofn.level !== nfn.level) reasons.push("LevelChanged");
         if (nfn.evidence !== "Proved") reasons.push("EvidenceNotProved");
+        if (ofn.evidence !== nfn.evidence) reasons.push("EvidenceChanged");
         if (!isSubset(nfn.provedModuloDeps, ofn.provedModuloDeps)) reasons.push("TrustIncreased");
         if (LEVEL_RANK[nfn.level] < LEVEL_RANK[ofn.level]) reasons.push("LevelDowngraded");
         if (
@@ -2069,6 +2173,7 @@ export function diffLockfilesMetadata(
           reasons.push("EvidenceDowngraded");
         }
         if (!isSubset(nfn.waivers, ofn.waivers)) reasons.push("WaiverAdded");
+        if (JSON.stringify(ofn.waivers) !== JSON.stringify(nfn.waivers)) reasons.push("WaiverChanged");
         if (!isSubset(nfn.fails, ofn.fails)) reasons.push("FailsWidened");
         if (!isSubset(nfn.uses, ofn.uses)) reasons.push("UsesWidened");
         if (om.typesHash !== nm.typesHash) reasons.push("TypesChanged");
