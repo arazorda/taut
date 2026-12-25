@@ -213,7 +213,7 @@ interface GenProg {
 function genProgram(idx: number, rng: Rng): GenProg {
   const modName = `Fuzz.P${idx}`;
   const hdr = `module ${modName}\nlevel L3\nrealm shared\nimport Core.Array\nimport Core.Decimal\n\n`;
-  const fam = idx % 19;
+  const fam = idx % 24;
 
   switch (fam) {
     case 0: {
@@ -498,7 +498,7 @@ pub export fn main(n: Int) -> Int
           : `${hdr}pub domain Qty = Int in 0..=100\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  let t: (Qty, Int) = (a + a, 1)\n  t.1\n}\n`;
       return { family: "unann-out-of-range-tuple", modName, src, args: [vInt(n)] };
     }
-    default: {
+    case 18: {
       // Non-regular recursive `Nest(Qty)` (Opus N3)
       const n = rng.int(10, 80);
       const asRet = rng.bool(0.5);
@@ -506,6 +506,52 @@ pub export fn main(n: Int) -> Int
         ? `${hdr}pub domain Qty = Int in 0..=100\npub type Nest(a) = | NN | NC(a, Nest((a, a)))\npub export fn main(n: Int) -> Nest(Qty) uses {} = {\n  let a = Qty.from_int(n)\n  NC(a, NC((a, a + a), NN))\n}\n`
         : `${hdr}pub domain Qty = Int in 0..=100\npub type Nest(a) = | NN | NC(a, Nest((a, a)))\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  let l: Nest(Qty) = NC(a, NC((a, a + a), NN))\n  match l { NN => 0, NC(x, r) => 1, }\n}\n`;
       return { family: "nonreg-nest-adt", modName, src, args: [vInt(n)] };
+    }
+    case 19: {
+      // Expected type through `if` / `match` / `try` + `?` (Opus B1)
+      const n = rng.pick([10, 60]);
+      const shape = rng.int(0, 2);
+      const body = shape === 0
+        ? `let t: (Qty, Int) = try { (a + a, chk(n: n)?) } catch { Bad => (a, 7), }\n  t.1`
+        : shape === 1
+          ? `let t: (Qty, Int) = if n > 20 { (a + a, 1 / (n - n)) } else { (a, 2) }\n  t.1`
+          : `let r: Array((Qty, Int)) = Array.map([1, 0], fn(x) => (a + a, 1 / x))\n  Array.len(r)`;
+      const src = `${hdr}pub domain Qty = Int in 0..=100\npub error E = | Bad\nfn chk(n: Int) -> Int fails E = { if n == 60 { fail Bad }\n  n }\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  ${body}\n}\n`;
+      return { family: "exp-ty-if-match-try", modName, src, args: [vInt(n)] };
+    }
+    case 20: {
+      // Mutual / via-generic non-regular ADTs & structs (Opus B2 + Neon R5)
+      const n = rng.pick([10, 60]);
+      const shape = rng.int(0, 1);
+      const src = shape === 0
+        ? `${hdr}pub domain Qty = Int in 0..=100\npub type Mb(a) = | J(a) | O\npub struct SN(a) { v: a, r: Mb(SN(Array(a))) }\npub export fn main(n: Int) -> SN(Qty) uses {} = {\n  let a = Qty.from_int(n)\n  SN { v: a, r: J(SN { v: [a], r: O }) }\n}\n`
+        : `${hdr}pub domain Qty = Int in 0..=100\npub type Aa(a) = | A0 | A1(a, Bb((a, Int)))\npub type Bb(b) = | B0 | B1(b, Aa(Array(b)))\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  let x: Aa(Qty) = A1(a, B1((a, 500), A0))\n  match x { A0 => 0, A1(v, r) => 1, }\n}\n`;
+      return { family: "mutual-via-gen-nonreg", modName, src, args: [vInt(n)] };
+    }
+    case 21: {
+      // Annotated fold accumulators (Opus B3 + Neon R6)
+      const n = rng.pick([10, 60]);
+      const src = `${hdr}pub domain Qty = Int in 0..=100\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  let r: (Qty, Int) = Array.fold([1], init: (a, 0), step: fn(acc, x) => (a + a, 1 / (n - n)))\n  r.1\n}\n`;
+      return { family: "ann-fold-acc", modName, src, args: [vInt(n)] };
+    }
+    case 22: {
+      // Tail-call argument narrowing order (Opus B4)
+      const n = rng.pick([10, 60]);
+      const src = `${hdr}pub domain Qty = Int in 0..=100\npub error E = | Bad\nfn chk(n: Int) -> Int fails E = { if n == 60 { fail Bad }\n  n }\nfn go(q: Qty, k: Int, n: Int) -> Int fails E = { if k == 0 { 1 } else { go(q: q + q, k: k - 1, n: chk(n: n)?)? } }\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  try { go(q: a, k: 3, n: n)? } catch { Bad => 7, }\n}\n`;
+      return { family: "tail-call-arg-order", modName, src, args: [vInt(n)] };
+    }
+    default: {
+      // Mixed `D`/`D~` in generics & spreads (Opus B5)
+      const n = rng.pick([10, 60]);
+      const shape = rng.int(0, 3);
+      const src = shape === 0
+        ? `${hdr}pub domain Qty = Int in 0..=100\npub struct Bx(a) { v: a }\npub export fn main(n: Int) -> Bool uses {} = {\n  let a = Qty.from_int(n)\n  let b = Bx { v: a }\n  let b2 = Bx { ..b, v: a + a }\n  b2.v > Qty.max\n}\n`
+        : shape === 1
+          ? `${hdr}pub domain Qty = Int in 0..=100\nfn pr(x: t, y: t) -> (t, t) = { (x, y) }\npub export fn main(n: Int) -> Bool uses {} = {\n  let a = Qty.from_int(n)\n  pr(x: a, y: a + a).1 > Qty.max\n}\n`
+          : shape === 2
+            ? `${hdr}pub domain Qty = Int in 0..=100\npub export fn main(n: Int) -> Bool uses {} = {\n  let a = Qty.from_int(n)\n  let p = Array.push([a], value: a + a)\n  Array.get(p, 1) > Qty.max\n}\n`
+            : `${hdr}pub domain Qty = Int in 0..=100\npub type Pt(a) = | Pr(a, a)\npub export fn main(n: Int) -> Bool uses {} = {\n  let a = Qty.from_int(n)\n  let p = Pr(a, a + a)\n  match p { Pr(x, y) => y > Qty.max, }\n}\n`;
+      return { family: "mixed-d-generics-spreads", modName, src, args: [vInt(n)] };
     }
   }
 }

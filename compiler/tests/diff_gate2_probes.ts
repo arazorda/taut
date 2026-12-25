@@ -1745,6 +1745,104 @@ pub export fn caught(x: D) -> Int uses {} = {
     assertEq(rSBad.ok, false, "takeSNest bad deep must fail boundary validation");
   });
 
+  // =========================================================================
+  // Section J: #620 Astra c61 (Combo, InvDom, InvExact, InvTail)
+  // =========================================================================
+  const comboSrc = `module Combo\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub struct Pair { d: D, n: Int }\npub struct Box(a) { d: a, n: Int }\npub type Pick(a) = | Both(a, Int) | Named { d: a, n: Int }\nfn outer(a: Int, b: Int) -> Int = b\npub export fn spread(x: D) -> Int uses {} = {\n  let s = Pair { d: x, n: 1 }\n  outer(a: 1 / 0, b: (Pair { ..s, d: x + x }).n)\n}\npub export fn tuple(x: D) -> Int uses {} = {\n  let s = Pair { d: x, n: 1 }\n  let t = (1 / 0, Pair { ..s, d: x + x })\n  t.0\n}\npub export fn reorder(x: D) -> Int uses {} = {\n  outer(a: 1 / 0, b: (Pair { n: 2, d: D.from_int(11) }).n)\n}\npub export fn generic(x: D) -> Int uses {} = {\n  let _: Box(D) = Box { d: x + x, n: 1 / 0 }\n  1\n}\npub export fn variant(x: D) -> Int uses {} = {\n  let _: Pick(D) = Both(x + x, 1 / 0)\n  1\n}\npub export fn named(x: D) -> Int uses {} = {\n  let _: Pick(D) = Named { d: x + x, n: 1 / 0 }\n  1\n}\npub error Boom = | Boom\nfn bad() -> Int fails Boom = { fail Boom }\npub export fn caught(x: D) -> Int uses {} = {\n  try {\n    let _: Box(D) = Box { d: x + x, n: bad()? }\n    1\n  } catch { Boom => 99 }\n}\n`;
+  for (const fn of ["spread", "tuple", "reorder", "generic", "variant", "named", "caught"]) {
+    add(`astra-c61/combo-${fn}`, (b) =>
+      run3WayCase(b, `astra-c61/combo-${fn}`, comboSrc, fn, [vDomain("Combo", "D", vInt(6))], { isExport: true, specs: false }),
+    );
+  }
+  const invDomSrc = `module InvDom\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\nfn take(d: D) -> Bool = true\nfn twice(d: D) -> D = d + d\npub struct A { d: D }\n  invariant take(d: self.d + self.d)\npub struct B { d: D }\n  invariant twice(d: self.d) >= self.d\npub export fn arg(x: D) -> Int uses {} = {\n  let _ = A { d: x }\n  1\n}\npub export fn ret(x: D) -> Int uses {} = {\n  let _ = B { d: x }\n  1\n}\n`;
+  for (const fn of ["arg", "ret"]) {
+    add(`astra-c61/invdom-${fn}`, (b) =>
+      run3WayCase(b, `astra-c61/invdom-${fn}`, invDomSrc, fn, [vDomain("InvDom", "D", vInt(6))], { isExport: true, specs: false }),
+    );
+  }
+  const invExactSrc = `module InvExact\nlevel L1\nrealm shared\npub struct Packet { v: Int }\nfn through(n: Int) -> Bool = {\n  let p = Packet { v: n + 2 }\n  p.v > n + 1\n}\npub struct S { n: Int }\n  invariant through(n: self.n)\npub export fn wrap(n: Int) -> Int uses {} = {\n  let _ = S { n: n }\n  1\n}\n`;
+  add("astra-c61/invexact-max", (b) =>
+    run3WayCase(b, "astra-c61/invexact-max", invExactSrc, "wrap", [vInt(9007199254740991)], { isExport: true, specs: false }),
+  );
+  const invTailSrc = `module InvTail\nlevel L1\nrealm shared\nfn down(n: Int) -> Bool =\n  if n <= 0 { true } else { down(n: n - 1) }\npub struct S { n: Int }\n  invariant down(n: self.n)\npub export fn wrap(n: Int) -> Int uses {} = {\n  let _ = S { n: n }\n  1\n}\n`;
+  add("astra-c61/invtail-50000", async (b) => {
+    const outDir = makeTempDir("invtail-");
+    const br = runTautc(b, ["build", "--js", "--stdin", "--out", outDir], invTailSrc);
+    assert(br.signal === null && br.status === 0, `invtail build failed: ${(br.stderr || br.stdout).slice(0, 200)}`);
+    const mod = (await import(`${pathToFileURL(join(outDir, "InvTail.mjs")).href}?v=${Date.now()}-${seq++}`)) as {
+      wrap: (n: number) => { ok: boolean; value?: number };
+    };
+    const r = mod.wrap(50000);
+    assertEq(r.ok, true, "InvTail.wrap(50000) must succeed without RangeError");
+    assertEq(r.value, 1, "InvTail.wrap(50000) must return 1");
+  });
+
+  const invTailRetDomSrc = `module InvTailDom\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\nfn down_d(n: Int, d: D) -> D = if n <= 0 { d + d } else { down_d(n: n - 1, d: d) }\npub struct S { n: Int, d: D }\n  invariant down_d(n: self.n, d: self.d) >= self.d\npub export fn wrap(n: Int, d: D) -> Int uses {} = {\n  let _ = S { n: n, d: d }\n  1\n}\n`;
+  add("astra-c61/inv-tail-ret-dom", (b) =>
+    run3WayCase(b, "astra-c61/inv-tail-ret-dom", invTailRetDomSrc, "wrap", [vInt(3), vDomain("InvTailDom", "D", vInt(6))], { isExport: true, specs: false }),
+  );
+  const invExactDomSrc = `module InvExactDom\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub struct PacketD { d: D, v: Int }\nfn through(d: D, n: Int) -> Bool = {\n  let p = PacketD { d: d, v: n + 2 }\n  p.v > n + 1\n}\npub struct S { d: D, n: Int }\n  invariant through(d: self.d, n: self.n)\npub export fn wrap(d: D, n: Int) -> Int uses {} = {\n  let _ = S { d: d, n: n }\n  1\n}\n`;
+  add("astra-c61/inv-exact-with-dom", (b) =>
+    run3WayCase(b, "astra-c61/inv-exact-with-dom", invExactDomSrc, "wrap", [vDomain("InvExactDom", "D", vInt(5)), vInt(9007199254740991)], { isExport: true, specs: false }),
+  );
+
+  // =========================================================================
+  // Section K: #630 Opus 5.6 High + Neon XHigh Final Freeze Probes
+  // =========================================================================
+  const Q630 = `module Freeze630\nlevel L1\nrealm shared\nimport Core.Array\npub domain Qty = Int in 0..=100\npub error E = | Bad\nfn chk(n: Int) -> Int fails E = { if n == 60 { fail Bad }\n  n }\npub struct Bx(a) { v: a }\npub struct S { a: Int, b: Int }\n`;
+  const kCases: Array<[string, string, TautValue[], boolean?]> = [
+    ["r1-call-arg0-q", `${Q630}fn take(a: Int, b: Int) -> Int = b\npub export fn main(n: Int) -> Int fails E = { take(a: chk(n: n)?, b: 1) }`, [vInt(60)]],
+    ["r1-record-spread-q", `${Q630}pub export fn main(n: Int) -> Int fails E = { let r = { a: 1, b: 2 }\n  let r2 = { ..r, a: chk(n: n)? }\n  r2.a }`, [vInt(60)]],
+    ["r4-struct-div0-before-spread", `${Q630}pub struct DPair { d: Qty, b: Int }\nfn mk(q: Qty) -> DPair = DPair { d: q, b: 1 }\npub export fn main(n: Int) -> Int = { let a = Qty.from_int(n)\n  let s = S { a: 1 / (n - n), b: (DPair { ..mk(q: a), d: a + a }).b }\n  s.b }`, [vInt(60)]],
+    ["r4-rec-div0-before-spread", `${Q630}pub struct DPair { d: Qty, b: Int }\nfn mk(q: Qty) -> DPair = DPair { d: q, b: 1 }\npub export fn main(n: Int) -> Int = { let a = Qty.from_int(n)\n  let r = { a: 1 / (n - n), b: (DPair { ..mk(q: a), d: a + a }).b }\n  r.b }`, [vInt(60)]],
+    ["b1-try-tup-expected", `${Q630}pub export fn main(n: Int) -> Int = { let a = Qty.from_int(n)\n  let t: (Qty, Int) = try { (a + a, chk(n: n)?) } catch { Bad => (a, 7), }\n  t.1 }`, [vInt(60)]],
+    ["b1-map-tup-expected", `${Q630}pub export fn main(n: Int) -> Int = { let a = Qty.from_int(n)\n  let r: Array((Qty, Int)) = Array.map([1, 0], fn(x) => (a + a, 1 / x))\n  Array.len(r) }`, [vInt(60)]],
+    ["b1-fold-tup-expected", `${Q630}pub export fn main(n: Int) -> Int = { let a = Qty.from_int(n)\n  let r: (Qty, Int) = Array.fold([1], init: (a, 0), step: fn(acc, x) => (a + a, 1 / (n - n)))\n  r.1 }`, [vInt(60)]],
+    ["b4-tail-arg-order", `${Q630}fn go(q: Qty, k: Int, n: Int) -> Int fails E = { if k == 0 { 1 } else { go(q: q + q, k: k - 1, n: chk(n: n)?)? } }\npub export fn main(n: Int) -> Int = { let a = Qty.from_int(n)\n  try { go(q: a, k: 3, n: n)? } catch { Bad => 7, } }`, [vInt(60)]],
+    ["b5-bx-spread", `${Q630}pub export fn main(n: Int) -> Bool = { let a = Qty.from_int(n)\n  let b = Bx { v: a }\n  let b2 = Bx { ..b, v: a + a }\n  b2.v > Qty.max }`, [vInt(60)]],
+    ["b5-rec-spread", `${Q630}fn up(r: { q: Qty, z: Int }) -> { q: Qty, z: Int } = { let k = { ..r, q: r.q + r.q }\n  k }\npub export fn main(n: Int) -> Bool = { let a = Qty.from_int(n)\n  up(r: { q: a, z: 1 }).q > Qty.max }`, [vInt(60)]],
+    ["b5-array-push", `${Q630}pub export fn main(n: Int) -> Bool = { let a = Qty.from_int(n)\n  let p = Array.push([a], value: a + a)\n  Array.get(p, 1) > Qty.max }`, [vInt(60)]],
+    ["b5-array-concat", `${Q630}pub export fn main(n: Int) -> Bool = { let a = Qty.from_int(n)\n  let p = Array.concat([a], ys: [a + a])\n  Array.get(p, 1) > Qty.max }`, [vInt(60)]],
+    ["b5-gen-uni", `${Q630}fn pr(x: t, y: t) -> (t, t) = { (x, y) }\npub export fn main(n: Int) -> Bool = { let a = Qty.from_int(n)\n  pr(x: a, y: a + a).1 > Qty.max }`, [vInt(60)]],
+    ["b5-gen-uni-r", `${Q630}fn pr(x: t, y: t) -> (t, t) = { (x, y) }\npub export fn main(n: Int) -> Bool = { let a = Qty.from_int(n)\n  pr(x: a + a, y: a).0 > Qty.max }`, [vInt(60)]],
+    ["b5-adt-mix", `${Q630}pub type Pt(a) = | Pr(a, a)\npub export fn main(n: Int) -> Bool = { let a = Qty.from_int(n)\n  let p = Pr(a, a + a)\n  match p { Pr(x, y) => y > Qty.max, } }`, [vInt(60)]],
+    ["b5-fail-bx", `${Q630}pub export fn main(n: Int) -> Int = { let a = Qty.from_int(n)\n  try { let z: Bx((Qty, Int)) = Bx { v: (a + a, chk(n: n)?) }\n    1 } catch { Bad => 7, } }`, [vInt(60)]],
+  ];
+  for (const [id, src, cargs, specs] of kCases) {
+    add(`c630/${id}`, (b) => run3WayCase(b, `c630/${id}`, src, "main", cargs, { isExport: true, specs: Boolean(specs) }));
+  }
+
+  add("c630/b2-mutual-and-sn-facade", async (b) => {
+    const src = `${Q630}pub type Mb(a) = | J(a) | O\npub struct SN(a) { v: a, r: Mb(SN(Array(a))) }\npub type Aa(a) = | A0 | A1(a, Bb((a, Int)))\npub type Bb(b) = | B0 | B1(b, Aa(Array(b)))\npub type NestBox(a) = | NB | NC(Bx(a), NestBox((a, a)))\npub export fn fSN(x: SN(Qty)) -> SN(Qty) = { x }\npub export fn fMut(x: Aa(Qty)) -> Aa(Qty) = { x }\npub export fn fNB(x: NestBox(Qty)) -> NestBox(Qty) = { x }\n`;
+    const outDir = makeTempDir("mut-sn-");
+    const br = runTautc(b, ["build", "--js", "--stdin", "--out", outDir], src);
+    assert(br.signal === null && br.status === 0, `mut-sn build failed: ${(br.stderr || br.stdout).slice(0, 200)}`);
+    const mod = (await import(`${pathToFileURL(join(outDir, "Freeze630.mjs")).href}?v=${Date.now()}-${seq++}`)) as {
+      fSN: (x: unknown) => { ok: boolean; value?: unknown };
+      fMut: (x: unknown) => { ok: boolean; value?: unknown };
+      fNB: (x: unknown) => { ok: boolean; value?: unknown };
+    };
+    assertEq(mod.fSN({ v: 1, r: { tag: "J", value: { v: [2], r: { tag: "O" } } } }).ok, true, "SN ok");
+    assertEq(mod.fSN({ v: 1, r: { tag: "J", value: { v: [2, 300], r: { tag: "O" } } } }).ok, false, "SN bad");
+    assertEq(mod.fMut({ tag: "A1", values: [1, { tag: "B1", values: [[1, 500], { tag: "A0" }] }] }).ok, true, "mutual ok");
+    assertEq(mod.fMut({ tag: "A1", values: [1, { tag: "B1", values: [[300, 500], { tag: "A0" }] }] }).ok, false, "mutual bad");
+    assertEq(mod.fNB({ tag: "NC", values: [{ v: 5 }, { tag: "NC", values: [{ v: [1, 2] }, { tag: "NB" }] }] }).ok, true, "NestBox ok");
+    assertEq(mod.fNB({ tag: "NC", values: [{ v: 5 }, { tag: "NC", values: [{ v: [1, 300] }, { tag: "NB" }] }] }).ok, false, "NestBox bad");
+  });
+
+  add("c630/r3-fold-inv-step-pending", async (b) => {
+    const src = `${Q630}fn mk_step(k: Int) -> fn(Int, Int) -> Int = fn(acc, x) => acc + x + k\npub export fn main(n: Int) -> Int = {\n  let s = S { a: 1, b: 2 }\n  let r = Array.fold([1, 2, 3], init: 0, invariant (i, acc) => i >= 0, step: mk_step(k: (S { ..s, b: n }).b))\n  r\n}\n`;
+    const outDir = makeTempDir("r3-");
+    const br = runTautc(b, ["build", "--js", "--runtime-check-specs", "--stdin", "--out", outDir], src);
+    assert(br.signal === null && br.status === 0, `r3 build failed: ${(br.stderr || br.stdout).slice(0, 200)}`);
+    const mod = (await import(`${pathToFileURL(join(outDir, "Freeze630.mjs")).href}?v=${Date.now()}-${seq++}`)) as {
+      main: (n: number) => { ok: boolean; value?: number };
+    };
+    const r = mod.main(10);
+    assertEq(r.ok, true, "r3 fold inv step pending must succeed");
+    assertEq(r.value, 36, "r3 fold inv step pending must return 36");
+  });
+
   return cases;
 }
 

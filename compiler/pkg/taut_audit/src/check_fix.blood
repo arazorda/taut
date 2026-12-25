@@ -412,55 +412,93 @@ fn clone_str_vec(xs: view Vec<str>) -> Vec<str> {
 }
 
 fn has_line_comment(src: view str) -> bool {
+    let ts: taut_syntax.TokenStream = try {
+        taut_syntax.tokenize(src)?
+    } catch {
+        taut_syntax.SyntaxDiag { .. } => return true,
+    }
     let b: [u8] = src
-    let i: u64 = 0u64
-    let in_str: bool = false
-    while i < b.len() {
-        let ch: u8 = b[i]
-        if ch == 34u8 {
-            if i == 0u64 || b[i - 1u64] != 92u8 { in_str = !in_str }
-        } else if !in_str && ch == 45u8 && i + 1u64 < b.len() && b[i + 1u64] == 45u8 {
-            return true
+    let prev_end: u64 = 0u64
+    let ti: u64 = 0u64
+    while ti < ts.tokens.len() {
+        let tok: view taut_syntax.Token = ts.tokens[ti]
+        let gap_end: u64 = if tok.kind == taut_syntax.TokenKind.Eof {
+            b.len()
+        } else {
+            tok.start.to_u64()
         }
-        i = i + 1u64
+        let g: u64 = prev_end
+        while g + 1u64 < gap_end && g + 1u64 < b.len() {
+            if b[g] == 45u8 && b[g + 1u64] == 45u8 {
+                return true
+            }
+            g = g + 1u64
+        }
+        if tok.kind == taut_syntax.TokenKind.Eof {
+            break
+        }
+        prev_end = tok.end.to_u64()
+        ti = ti + 1u64
     }
     false
 }
 
-fn is_ident_byte_cf(ch: u8) -> bool {
-    (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8) || (ch >= 48u8 && ch <= 57u8) || ch == 95u8
+fn find_fn_span_start(ast: taut_syntax.Ast, fn_name: view str) -> u32 {
+    let di: u64 = 0u64
+    while di < ast.decls.len() {
+        match ast.decls[di] {
+            taut_syntax.TopDecl.Fn(fd) => {
+                if !fd.is_pub && !fd.is_export && fd.modifier == taut_syntax.FnModifier.Fn
+                    && ast.idents[fd.name.to_u64()].name == fn_name
+                {
+                    return fd.span.start
+                }
+            },
+            _ => (),
+        }
+        di = di + 1u64
+    }
+    0u32
 }
 
-fn match_kw_at(sb: [u8], pos: u64, kw: view str) -> bool {
-    let kb: [u8] = kw
-    if pos + kb.len() > sb.len() { return false }
-    if pos > 0u64 && is_ident_byte_cf(sb[pos - 1u64]) { return false }
-    let j: u64 = 0u64
-    while j < kb.len() {
-        if sb[pos + j] != kb[j] { return false }
-        j = j + 1u64
+fn verify_fn_has_uses(ast: taut_syntax.Ast, fn_name: view str, required: view Vec<str>) -> bool {
+    let di: u64 = 0u64
+    while di < ast.decls.len() {
+        match ast.decls[di] {
+            taut_syntax.TopDecl.Fn(fd) => {
+                if !fd.is_pub && !fd.is_export && fd.modifier == taut_syntax.FnModifier.Fn
+                    && ast.idents[fd.name.to_u64()].name == fn_name
+                {
+                    let cur: Vec<str> = read_decl_uses(ast, fd.uses)
+                    let ri: u64 = 0u64
+                    while ri < required.len() {
+                        if !contains_str(cur, required[ri]) {
+                            return false
+                        }
+                        ri = ri + 1u64
+                    }
+                    return true
+                }
+            },
+            _ => (),
+        }
+        di = di + 1u64
     }
-    pos + kb.len() == sb.len() || !is_ident_byte_cf(sb[pos + kb.len()])
-}
-
-fn is_unescaped_quote(sb: [u8], pos: u64) -> bool {
-    let bs: u64 = 0u64
-    let k: u64 = pos
-    while k > 0u64 && sb[k - 1u64] == 92u8 {
-        bs = bs + 1u64
-        k = k - 1u64
-    }
-    (bs % 2u64) == 0u64
+    false
 }
 
 fn splice_uses_in_source(
     src: view str,
+    fd_span_start: u32,
     fn_name: view str,
     uses_list: view Vec<str>,
     missing_list: view Vec<str>,
 ) -> str {
-    // Build `uses { A, B }` clause string (for inserting a brand-new `uses` clause)
-    // and comma-separated `B, C` string (for appending into an existing `uses { ... }` while preserving comments).
+    let ts: taut_syntax.TokenStream = try {
+        taut_syntax.tokenize(src)?
+    } catch {
+        taut_syntax.SyntaxDiag { .. } => return src.to_owned(),
+    }
     let uses_buf = std.bytes.Bytes.new()
     uses_buf.push_str("uses { ")
     let ui: u64 = 0u64
@@ -481,209 +519,133 @@ fn splice_uses_in_source(
     }
     let add_str: str = try { std.bytes.Bytes.into_str(move add_buf)? } catch { std.Malformed { .. } => return src.to_owned() }
 
+    let n_toks: u64 = ts.tokens.len()
+    // Jump directly to the parsed `FnDecl`'s starting byte offset (never inside strings or comments!).
+    let ti: u64 = 0u64
+    while ti < n_toks && ts.tokens[ti].start < fd_span_start {
+        ti = ti + 1u64
+    }
+    // Find `KwFn` followed by `fn_name` and `LParen`.
+    while ti < n_toks && ts.tokens[ti].kind != taut_syntax.TokenKind.KwFn && ts.tokens[ti].kind != taut_syntax.TokenKind.Eof {
+        ti = ti + 1u64
+    }
+    if ti + 2u64 >= n_toks || ts.tokens[ti].kind != taut_syntax.TokenKind.KwFn {
+        return src.to_owned()
+    }
+    let name_tok: view taut_syntax.Token = ts.tokens[ti + 1u64]
+    if ts.text_of(name_tok, src) != fn_name {
+        return src.to_owned()
+    }
+    let scan: u64 = ti + 2u64
+    if scan >= n_toks || ts.tokens[scan].kind != taut_syntax.TokenKind.LParen {
+        return src.to_owned()
+    }
+
     let sb: [u8] = src
-    let nb: [u8] = fn_name
-    if nb.len() + 3u64 > sb.len() { return src.to_owned() }
-    let pos: u64 = 0u64
-    let in_str: bool = false
-    while pos < sb.len() {
-        let ch: u8 = sb[pos]
-        if ch == 34u8 && is_unescaped_quote(sb, pos) {
-            in_str = !in_str
-            pos = pos + 1u64
-            continue
+    let pdepth: u32 = 0u32
+    let bdepth: u32 = 0u32
+    let existing_close: u64 = sb.len()
+    let existing_has_items: bool = false
+    let existing_trailing_comma: bool = false
+    let existing_last_item_end: u64 = sb.len()
+    let clause_insert: u64 = sb.len()
+    let eq_pos: u64 = sb.len()
+    while scan < n_toks {
+        let tok: view taut_syntax.Token = ts.tokens[scan]
+        let tk: taut_syntax.TokenKind = tok.kind
+        if tk == taut_syntax.TokenKind.Eof {
+            break
         }
-        if !in_str && ch == 45u8 && pos + 1u64 < sb.len() && sb[pos + 1u64] == 45u8 {
-            pos = pos + 2u64
-            while pos < sb.len() && sb[pos] != 10u8 { pos = pos + 1u64 }
-            continue
-        }
-        if !in_str && match_kw_at(sb, pos, "fn") {
-            // Skip whitespace / `--` comments between `fn` and function name.
-            let np: u64 = pos + 2u64
-            while np < sb.len() {
-                if sb[np] == 32u8 || sb[np] == 9u8 || sb[np] == 10u8 || sb[np] == 13u8 {
-                    np = np + 1u64
-                } else if sb[np] == 45u8 && np + 1u64 < sb.len() && sb[np + 1u64] == 45u8 {
-                    np = np + 2u64
-                    while np < sb.len() && sb[np] != 10u8 { np = np + 1u64 }
-                } else {
-                    break
-                }
+        if tk == taut_syntax.TokenKind.LParen { pdepth = pdepth + 1u32; scan = scan + 1u64; continue }
+        if tk == taut_syntax.TokenKind.RParen { if pdepth > 0u32 { pdepth = pdepth - 1u32 }; scan = scan + 1u64; continue }
+        if tk == taut_syntax.TokenKind.LBrace { bdepth = bdepth + 1u32; scan = scan + 1u64; continue }
+        if tk == taut_syntax.TokenKind.RBrace { if bdepth > 0u32 { bdepth = bdepth - 1u32 }; scan = scan + 1u64; continue }
+        if pdepth == 0u32 && bdepth == 0u32 {
+            if tk == taut_syntax.TokenKind.Eq {
+                eq_pos = tok.start.to_u64()
+                break
             }
-            let name_ok: bool = match_kw_at(sb, np, fn_name)
-            let pp: u64 = np + nb.len()
-            // Allow optional whitespace / `--` comments between fn name and `(`.
-            if name_ok {
-                while pp < sb.len() {
-                    if sb[pp] == 32u8 || sb[pp] == 9u8 || sb[pp] == 10u8 || sb[pp] == 13u8 {
-                        pp = pp + 1u64
-                    } else if sb[pp] == 45u8 && pp + 1u64 < sb.len() && sb[pp + 1u64] == 45u8 {
-                        pp = pp + 2u64
-                        while pp < sb.len() && sb[pp] != 10u8 { pp = pp + 1u64 }
+            if existing_close == sb.len() && tk == taut_syntax.TokenKind.KwUses
+                && scan + 1u64 < n_toks && ts.tokens[scan + 1u64].kind == taut_syntax.TokenKind.LBrace
+            {
+                let uscan: u64 = scan + 2u64
+                let ud: u32 = 1u32
+                let has_items: bool = false
+                let trail_comma: bool = false
+                let last_end: u64 = ts.tokens[scan + 1u64].end.to_u64()
+                while uscan < n_toks && ud > 0u32 {
+                    let ut: view taut_syntax.Token = ts.tokens[uscan]
+                    if ut.kind == taut_syntax.TokenKind.Eof { break }
+                    if ut.kind == taut_syntax.TokenKind.LBrace {
+                        ud = ud + 1u32
+                    } else if ut.kind == taut_syntax.TokenKind.RBrace {
+                        ud = ud - 1u32
+                        if ud == 0u32 {
+                            existing_close = ut.start.to_u64()
+                            existing_has_items = has_items
+                            existing_trailing_comma = trail_comma
+                            existing_last_item_end = last_end
+                            uscan = uscan + 1u64
+                            break
+                        }
                     } else {
-                        break
+                        has_items = true
+                        trail_comma = ut.kind == taut_syntax.TokenKind.Comma
+                        last_end = ut.end.to_u64()
                     }
+                    uscan = uscan + 1u64
+                }
+                if existing_close < sb.len() {
+                    scan = uscan
+                    continue
                 }
             }
-            if name_ok && pp < sb.len() && sb[pp] == 40u8 {
-                // Scan multiline header (skipping `--` comments, strings, and balanced `()`/`{}`)
-                // until top-level `=`, tracking any existing `uses { ... }` and earliest `requires`/`ensures`.
-                let scan: u64 = pp
-                let pdepth: u32 = 0u32
-                let bdepth: u32 = 0u32
-                let h_str: bool = false
-                let existing_open: u64 = sb.len()
-                let existing_close: u64 = sb.len()
-                let existing_has_items: bool = false
-                let existing_trailing_comma: bool = false
-                let existing_last_item_end: u64 = sb.len()
-                let clause_insert: u64 = sb.len()
-                let eq_pos: u64 = sb.len()
-                while scan < sb.len() {
-                    let c: u8 = sb[scan]
-                    if h_str {
-                        if c == 34u8 && is_unescaped_quote(sb, scan) { h_str = false }
-                        scan = scan + 1u64
-                        continue
-                    }
-                    if c == 34u8 {
-                        h_str = true
-                        scan = scan + 1u64
-                        continue
-                    }
-                    if c == 45u8 && scan + 1u64 < sb.len() && sb[scan + 1u64] == 45u8 {
-                        scan = scan + 2u64
-                        while scan < sb.len() && sb[scan] != 10u8 { scan = scan + 1u64 }
-                        continue
-                    }
-                    if c == 40u8 { pdepth = pdepth + 1u32; scan = scan + 1u64; continue }
-                    if c == 41u8 { if pdepth > 0u32 { pdepth = pdepth - 1u32 }; scan = scan + 1u64; continue }
-                    if c == 123u8 { bdepth = bdepth + 1u32; scan = scan + 1u64; continue }
-                    if c == 125u8 { if bdepth > 0u32 { bdepth = bdepth - 1u32 }; scan = scan + 1u64; continue }
-                    if pdepth == 0u32 && bdepth == 0u32 {
-                        if c == 61u8 {
-                            let prev_c: u8 = if scan > 0u64 { sb[scan - 1u64] } else { 0u8 }
-                            let next_c: u8 = if scan + 1u64 < sb.len() { sb[scan + 1u64] } else { 0u8 }
-                            // Top-level `=` terminating the function signature (exclude `!=`, `<=`, `>=`, `==`, `=>`)!
-                            if prev_c != 33u8 && prev_c != 60u8 && prev_c != 61u8 && prev_c != 62u8
-                                && next_c != 61u8 && next_c != 62u8
-                            {
-                                eq_pos = scan
-                                break
-                            }
-                        }
-                        if existing_open == sb.len() && match_kw_at(sb, scan, "uses") {
-                            let uscan: u64 = scan + 4u64
-                            while uscan < sb.len() {
-                                if sb[uscan] == 32u8 || sb[uscan] == 9u8 || sb[uscan] == 10u8 || sb[uscan] == 13u8 {
-                                    uscan = uscan + 1u64
-                                } else if sb[uscan] == 45u8 && uscan + 1u64 < sb.len() && sb[uscan + 1u64] == 45u8 {
-                                    uscan = uscan + 2u64
-                                    while uscan < sb.len() && sb[uscan] != 10u8 { uscan = uscan + 1u64 }
-                                } else {
-                                    break
-                                }
-                            }
-                            if uscan < sb.len() && sb[uscan] == 123u8 {
-                                let open_pos: u64 = uscan
-                                let ud: u32 = 1u32
-                                let u_str: bool = false
-                                let has_items: bool = false
-                                let trail_comma: bool = false
-                                let last_end: u64 = open_pos + 1u64
-                                uscan = open_pos + 1u64
-                                while uscan < sb.len() && ud > 0u32 {
-                                    let uc: u8 = sb[uscan]
-                                    if u_str {
-                                        if uc == 34u8 && is_unescaped_quote(sb, uscan) { u_str = false }
-                                        uscan = uscan + 1u64
-                                        continue
-                                    }
-                                    if uc == 34u8 {
-                                        u_str = true
-                                        uscan = uscan + 1u64
-                                        continue
-                                    }
-                                    if uc == 45u8 && uscan + 1u64 < sb.len() && sb[uscan + 1u64] == 45u8 {
-                                        uscan = uscan + 2u64
-                                        while uscan < sb.len() && sb[uscan] != 10u8 { uscan = uscan + 1u64 }
-                                        continue
-                                    }
-                                    if uc == 123u8 {
-                                        ud = ud + 1u32
-                                    } else if uc == 125u8 {
-                                        ud = ud - 1u32
-                                        if ud == 0u32 {
-                                            existing_open = open_pos
-                                            existing_close = uscan
-                                            existing_has_items = has_items
-                                            existing_trailing_comma = trail_comma
-                                            existing_last_item_end = last_end
-                                            uscan = uscan + 1u64
-                                            break
-                                        }
-                                    } else if uc != 32u8 && uc != 9u8 && uc != 10u8 && uc != 13u8 {
-                                        has_items = true
-                                        trail_comma = uc == 44u8
-                                        last_end = uscan + 1u64
-                                    }
-                                    uscan = uscan + 1u64
-                                }
-                                if existing_close < sb.len() {
-                                    scan = existing_close + 1u64
-                                    continue
-                                }
-                            }
-                        }
-                        if clause_insert == sb.len() && (match_kw_at(sb, scan, "requires") || match_kw_at(sb, scan, "ensures") || match_kw_at(sb, scan, "decreases")) {
-                            clause_insert = scan
-                        }
-                    }
-                    scan = scan + 1u64
-                }
-                if eq_pos < sb.len() {
-                    if existing_close < sb.len() {
-                        if add_str.len() == 0u64 {
-                            return src.to_owned()
-                        }
-                        // Append ONLY missing capabilities inside `{ ... }`, preserving every inline comment!
-                        let out = std.bytes.Bytes.with_capacity(sb.len() + add_str.len() + 6u64)
-                        if !existing_has_items {
-                            out.push_bytes(sb[0u64..existing_close])
-                            out.push_str(" ")
-                            out.push_bytes(add_str)
-                            out.push_str(" ")
-                            out.push_bytes(sb[existing_close..sb.len()])
-                        } else if existing_trailing_comma {
-                            // e.g. `uses { CapA, -- } audit note\n  }` -> insert `CapB, ` (preserving trailing comma!) right before `}`
-                            out.push_bytes(sb[0u64..existing_close])
-                            out.push_bytes(add_str)
-                            out.push_str(", ")
-                            out.push_bytes(sb[existing_close..sb.len()])
-                        } else {
-                            // e.g. `uses { CapA }` -> insert `, CapB` right after `CapA` (preserving any trailing comment!)
-                            out.push_bytes(sb[0u64..existing_last_item_end])
-                            out.push_str(", ")
-                            out.push_bytes(add_str)
-                            out.push_bytes(sb[existing_last_item_end..sb.len()])
-                        }
-                        return try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => src.to_owned() }
-                    }
-                    let insert_at: u64 = if clause_insert < eq_pos { clause_insert } else { eq_pos }
-                    let cut: u64 = insert_at
-                    while cut > pos && (sb[cut - 1u64] == 32u8 || sb[cut - 1u64] == 9u8) { cut = cut - 1u64 }
-                    let out = std.bytes.Bytes.with_capacity(sb.len() + uses_bare.len() + 4u64)
-                    out.push_bytes(sb[0u64..cut])
-                    out.push_str(" ")
-                    out.push_bytes(uses_bare)
-                    if clause_insert < eq_pos { out.push_str(" ") }
-                    out.push_bytes(sb[cut..sb.len()])
-                    return try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => src.to_owned() }
-                }
+            if clause_insert == sb.len()
+                && (tk == taut_syntax.TokenKind.KwRequires
+                    || tk == taut_syntax.TokenKind.KwEnsures
+                    || tk == taut_syntax.TokenKind.KwDecreases)
+            {
+                clause_insert = tok.start.to_u64()
             }
         }
-        pos = pos + 1u64
+        scan = scan + 1u64
+    }
+
+    if eq_pos < sb.len() {
+        if existing_close < sb.len() {
+            if add_str.len() == 0u64 {
+                return src.to_owned()
+            }
+            let out = std.bytes.Bytes.with_capacity(sb.len() + add_str.len() + 6u64)
+            if !existing_has_items {
+                out.push_bytes(sb[0u64..existing_close])
+                out.push_str(" ")
+                out.push_bytes(add_str)
+                out.push_str(" ")
+                out.push_bytes(sb[existing_close..sb.len()])
+            } else if existing_trailing_comma {
+                out.push_bytes(sb[0u64..existing_close])
+                out.push_bytes(add_str)
+                out.push_str(", ")
+                out.push_bytes(sb[existing_close..sb.len()])
+            } else {
+                out.push_bytes(sb[0u64..existing_last_item_end])
+                out.push_str(", ")
+                out.push_bytes(add_str)
+                out.push_bytes(sb[existing_last_item_end..sb.len()])
+            }
+            return try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => src.to_owned() }
+        }
+        let insert_at: u64 = if clause_insert < eq_pos { clause_insert } else { eq_pos }
+        let cut: u64 = insert_at
+        while cut > 0u64 && (sb[cut - 1u64] == 32u8 || sb[cut - 1u64] == 9u8) { cut = cut - 1u64 }
+        let out = std.bytes.Bytes.with_capacity(sb.len() + uses_bare.len() + 4u64)
+        out.push_bytes(sb[0u64..cut])
+        out.push_str(" ")
+        out.push_bytes(uses_bare)
+        if clause_insert < eq_pos { out.push_str(" ") }
+        out.push_bytes(sb[cut..sb.len()])
+        return try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => src.to_owned() }
     }
     src.to_owned()
 }
@@ -984,6 +946,7 @@ pub fn check_project_with_fix(
                         let mname_s: view str = mod_names[i]
                         let updated_src: str = contents[i].clone()
                         let file_keys: Vec<str> = Vec.new()
+                        let file_fn_names: Vec<str> = Vec.new()
                         let pki: u64 = 0u64
                         while pki < prop_order.len() {
                             if prop_order[pki].1 == mname_s {
@@ -995,12 +958,19 @@ pub fn check_project_with_fix(
                                 }
                                 match uses_map.get_view(key_s) {
                                     .Some(full_u) => {
-                                        let next_src: str = splice_uses_in_source(updated_src, fnm_s, full_u, added_u)
+                                        let cur_span_start: u32 = try {
+                                            let cur_parsed: taut_syntax.Ast = taut_syntax.parse_module(updated_src, false)?
+                                            find_fn_span_start(cur_parsed, fnm_s)
+                                        } catch {
+                                            taut_syntax.SyntaxDiag { .. } => find_fn_span_start(ast, fnm_s),
+                                        }
+                                        let next_src: str = splice_uses_in_source(updated_src, cur_span_start, fnm_s, full_u, added_u)
                                         if next_src == updated_src {
                                             let _ = unspliced_keys.insert(key_s)
                                         } else {
                                             updated_src = next_src
                                             file_keys.push(key_s)
+                                            file_fn_names.push(fnm_s.to_owned())
                                         }
                                     },
                                     .None => (),
@@ -1009,10 +979,23 @@ pub fn check_project_with_fix(
                             pki = pki + 1u64
                         }
                         if updated_src != contents[i] {
-                            // Parse-validate candidate edited source BEFORE writing to disk!
+                            // Re-parse AND verify every target `FnDecl` now carries its added capabilities!
                             let parse_ok: bool = try {
-                                let _ = taut_syntax.parse_module(updated_src, false)?
-                                true
+                                let verified_ast: taut_syntax.Ast = taut_syntax.parse_module(updated_src, false)?
+                                let all_verified: bool = true
+                                let vki: u64 = 0u64
+                                while vki < file_keys.len() {
+                                    let req_u: Vec<str> = match uses_map.get_view(file_keys[vki]) {
+                                        .Some(v) => clone_str_vec(v),
+                                        .None => Vec.new(),
+                                    }
+                                    if !verify_fn_has_uses(verified_ast, file_fn_names[vki], req_u) {
+                                        all_verified = false
+                                        break
+                                    }
+                                    vki = vki + 1u64
+                                }
+                                all_verified
                             } catch {
                                 taut_syntax.SyntaxDiag { .. } => false,
                             }

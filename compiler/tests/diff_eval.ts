@@ -1478,6 +1478,324 @@ pub export fn main() -> Int = {
       expectStatus: "trap",
       expectTrapKind: "InvariantViolation",
     },
+
+    // --- 15. Astra c61: generic constructor L->R per-element coercion (Combo.{generic,variant,named,caught}) ---
+    {
+      id: "domain/combo-generic-struct-first",
+      group: "domain",
+      src: `module Combo
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct Box(a) { d: a, n: Int }
+pub export fn generic(x: D) -> Int uses {} = {
+  let _: Box(D) = Box { d: x + x, n: 1 / 0 }
+  1
+}
+`,
+      fn: "Combo.generic",
+      args: [vDomain("Combo", "D", vInt(6))],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/combo-generic-variant-first",
+      group: "domain",
+      src: `module Combo
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub type Pick(a) = | Both(a, Int) | Named { d: a, n: Int }
+pub export fn variant(x: D) -> Int uses {} = {
+  let _: Pick(D) = Both(x + x, 1 / 0)
+  1
+}
+`,
+      fn: "Combo.variant",
+      args: [vDomain("Combo", "D", vInt(6))],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/combo-generic-named-first",
+      group: "domain",
+      src: `module Combo
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub type Pick(a) = | Both(a, Int) | Named { d: a, n: Int }
+pub export fn named(x: D) -> Int uses {} = {
+  let _: Pick(D) = Named { d: x + x, n: 1 / 0 }
+  1
+}
+`,
+      fn: "Combo.named",
+      args: [vDomain("Combo", "D", vInt(6))],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/combo-generic-caught-trap-before-fail",
+      group: "domain",
+      src: `module Combo
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct Box(a) { d: a, n: Int }
+pub error Boom = | Boom
+fn bad() -> Int fails Boom = { fail Boom }
+pub export fn caught(x: D) -> Int uses {} = {
+  try {
+    let _: Box(D) = Box { d: x + x, n: bad()? }
+    1
+  } catch { Boom => 99 }
+}
+`,
+      fn: "Combo.caught",
+      args: [vDomain("Combo", "D", vInt(6))],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+
+    // --- 16. Opus c61: B1 (If/Match/TryCatch/nested Tuple expect_ty) & B5 (spread/push/generic) ---
+    {
+      id: "domain/b1-try-tuple-expect-ty",
+      group: "domain",
+      src: `module OpusB1.TryTup
+level L3
+realm shared
+pub domain Qty = Int in 0..=100
+pub error E = | Bad
+fn chk(n: Int) -> Int fails E = {
+  if n == 60 { fail Bad }
+  n
+}
+pub export fn main(n: Int) -> Int = {
+  let a = Qty.from_int(n)
+  let t: (Qty, Int) = try { (a + a, chk(n: n)?) } catch { Bad => (a, 7), }
+  t.1
+}
+`,
+      fn: "OpusB1.TryTup.main",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/b1-if-ret-tuple-expect-ty",
+      group: "domain",
+      src: `module OpusB1.IfRet
+level L3
+realm shared
+pub domain Qty = Int in 0..=100
+fn g(a: Qty, n: Int) -> (Qty, Int) = { if n > 5 { (a + a, 1 / (n - n)) } else { (a, 1) } }
+pub export fn main(n: Int) -> Int = {
+  let a = Qty.from_int(n)
+  g(a: a, n: n).1
+}
+`,
+      fn: "OpusB1.IfRet.main",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/b1-match-let-tuple-expect-ty",
+      group: "domain",
+      src: `module OpusB1.MatchLet
+level L3
+realm shared
+pub domain Qty = Int in 0..=100
+pub export fn main(n: Int) -> Int = {
+  let a = Qty.from_int(n)
+  let t: (Qty, Int) = match n { 1 => (a, 1), _ => (a + a, 1 / (n - n)), }
+  t.1
+}
+`,
+      fn: "OpusB1.MatchLet.main",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/b1-nested-struct-tuple-expect-ty",
+      group: "domain",
+      src: `module OpusB1.FailBx
+level L3
+realm shared
+pub domain Qty = Int in 0..=100
+pub struct Bx(a) { v: a }
+pub error E = | Bad
+fn chk(n: Int) -> Int fails E = {
+  if n == 60 { fail Bad }
+  n
+}
+pub export fn main(n: Int) -> Int = {
+  let a = Qty.from_int(n)
+  try {
+    let z: Bx((Qty, Int)) = Bx { v: (a + a, chk(n: n)?) }
+    1
+  } catch { Bad => 7, }
+}
+`,
+      fn: "OpusB1.FailBx.main",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/b1-map-tuple-expect-ty",
+      group: "domain",
+      src: `module OpusB1.MapTup
+level L3
+realm shared
+import Core.Array
+pub domain Qty = Int in 0..=100
+pub export fn main(n: Int) -> Int = {
+  let a = Qty.from_int(n)
+  let r: Array((Qty, Int)) = Array.map([1, 0], fn(x) => (a + a, 1 / x))
+  Array.len(r)
+}
+`,
+      fn: "OpusB1.MapTup.main",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/b1-fold-tuple-expect-ty",
+      group: "domain",
+      src: `module OpusB1.FoldTup
+level L3
+realm shared
+import Core.Array
+pub domain Qty = Int in 0..=100
+pub export fn main(n: Int) -> Int = {
+  let a = Qty.from_int(n)
+  let r: (Qty, Int) = Array.fold([1], init: (a, 0), step: fn(acc, x) => (a + a, 1 / (n - n)))
+  1
+}
+`,
+      fn: "OpusB1.FoldTup.main",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/b5-record-spread-narrow",
+      group: "domain",
+      src: `module OpusB5.RecSpread
+level L3
+realm shared
+pub domain Qty = Int in 0..=100
+pub export fn main(n: Int) -> Int = {
+  let a = Qty.from_int(n)
+  let r = { q: a, z: 1 }
+  let r2 = { ..r, q: a + a }
+  r2.z
+}
+`,
+      fn: "OpusB5.RecSpread.main",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/b5-generic-struct-spread-narrow",
+      group: "domain",
+      src: `module OpusB5.BxSpread
+level L3
+realm shared
+pub domain Qty = Int in 0..=100
+pub struct Bx(a) { v: a }
+pub export fn main(n: Int) -> Int = {
+  let a = Qty.from_int(n)
+  let b = Bx { v: a }
+  let b2 = Bx { ..b, v: a + a }
+  1
+}
+`,
+      fn: "OpusB5.BxSpread.main",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/b5-array-push-narrow",
+      group: "domain",
+      src: `module OpusB5.Push
+level L3
+realm shared
+import Core.Array
+pub domain Qty = Int in 0..=100
+pub export fn main(n: Int) -> Int = {
+  let a = Qty.from_int(n)
+  let p = Array.push([a], value: a + a)
+  1
+}
+`,
+      fn: "OpusB5.Push.main",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/b5-generic-fn-unify-narrow",
+      group: "domain",
+      src: `module OpusB5.GenFn
+level L3
+realm shared
+pub domain Qty = Int in 0..=100
+fn pr(x: t, y: t) -> (t, t) = { (x, y) }
+pub export fn main(n: Int) -> Bool = {
+  let a = Qty.from_int(n)
+  let p = pr(x: a, y: a + a)
+  p.1 > Qty.max
+}
+`,
+      fn: "OpusB5.GenFn.main",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/b5-generic-struct-field-narrow",
+      group: "domain",
+      src: `module OpusB5.StMix
+level L3
+realm shared
+pub domain Qty = Int in 0..=100
+pub struct P2(a) { x: a, y: a }
+pub export fn main(n: Int) -> Bool = {
+  let a = Qty.from_int(n)
+  let p = P2 { x: a, y: a + a }
+  p.y > Qty.max
+}
+`,
+      fn: "OpusB5.StMix.main",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/b5-generic-variant-arg-narrow",
+      group: "domain",
+      src: `module OpusB5.AdtMix
+level L3
+realm shared
+pub domain Qty = Int in 0..=100
+pub type Pt(a) = | Pr(a, a)
+pub export fn main(n: Int) -> Bool = {
+  let a = Qty.from_int(n)
+  let p = Pr(a, a + a)
+  match p { Pr(x, y) => y > Qty.max, }
+}
+`,
+      fn: "OpusB5.AdtMix.main",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
   ];
 }
 

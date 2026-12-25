@@ -1545,14 +1545,261 @@ fn fg_ty_mentions_adt_nonreg(
     }
 }
 
+fn fg_ty_has_tvar(pool: taut_typecheck.TypePool, ty: taut_typecheck.TypeId, tparams: [str], depth: u32) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE || depth > 16u32 { return false }
+    match pool.kind(ty) {
+        taut_typecheck.TypeKind.TypeVar { id, .. } => {
+            let vn = pool.var_name(id)
+            let i: u64 = 0u64
+            while i < tparams.len() {
+                if tparams[i] == vn { return true }
+                i = i + 1u64
+            }
+            false
+        }
+        taut_typecheck.TypeKind.Array { elem } => fg_ty_has_tvar(pool, elem, tparams, depth + 1u32),
+        taut_typecheck.TypeKind.Secret { inner } => fg_ty_has_tvar(pool, inner, tparams, depth + 1u32),
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len { if fg_ty_has_tvar(pool, pool.id_at(elems, i), tparams, depth + 1u32) { return true }; i = i + 1u32 }
+            false
+        }
+        taut_typecheck.TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len { if fg_ty_has_tvar(pool, pool.field_at(fields, i).ty, tparams, depth + 1u32) { return true }; i = i + 1u32 }
+            false
+        }
+        taut_typecheck.TypeKind.Adt { args, .. } => {
+            let i: u32 = 0u32
+            while i < args.len { if fg_ty_has_tvar(pool, pool.id_at(args, i), tparams, depth + 1u32) { return true }; i = i + 1u32 }
+            false
+        }
+        taut_typecheck.TypeKind.Struct { args, .. } => {
+            let i: u32 = 0u32
+            while i < args.len { if fg_ty_has_tvar(pool, pool.id_at(args, i), tparams, depth + 1u32) { return true }; i = i + 1u32 }
+            false
+        }
+        taut_typecheck.TypeKind.Opaque { args, .. } => {
+            let i: u32 = 0u32
+            while i < args.len { if fg_ty_has_tvar(pool, pool.id_at(args, i), tparams, depth + 1u32) { return true }; i = i + 1u32 }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn fg_args_all_plain_tvars(pool: taut_typecheck.TypePool, args: taut_typecheck.TyRange) -> bool {
+    let i: u32 = 0u32
+    while i < args.len {
+        let at = pool.id_at(args, i)
+        let is_tv: bool = pool.kind(at) is taut_typecheck.TypeKind.TypeVar { .. }
+        if !is_tv { return false }
+        i = i + 1u32
+    }
+    true
+}
+
+fn fg_def_can_reach(
+    env: taut_typecheck.TypeEnv,
+    cur_def: u32,
+    target_def: u32,
+    mut seen: std.Set<u32>,
+    depth: u32,
+) -> bool {
+    if cur_def == target_def { return true }
+    if depth > 16u32 || seen.contains(cur_def) { return false }
+    seen.insert(cur_def)
+    match fg_find_adt_idx(env, taut_typecheck.DefId { raw: cur_def }) {
+        .Some(ai) => {
+            let a = env.adts[ai]
+            let vi: u64 = 0u64
+            while vi < a.variants.len() {
+                let v = a.variants[vi]
+                let ti: u64 = 0u64
+                while ti < v.tuple_types.len() {
+                    if fg_ty_can_reach_def(env, v.tuple_types[ti], target_def, mut seen, depth + 1u32) { return true }
+                    ti = ti + 1u64
+                }
+                let fi: u64 = 0u64
+                while fi < v.field_types.len() {
+                    if fg_ty_can_reach_def(env, v.field_types[fi], target_def, mut seen, depth + 1u32) { return true }
+                    fi = fi + 1u64
+                }
+                vi = vi + 1u64
+            }
+            return false
+        }
+        .None => {}
+    }
+    match env.struct_by_def.get_view(cur_def) {
+        .Some(si) => {
+            let s = env.structs[si.to_owned().to_u64()]
+            let fi: u64 = 0u64
+            while fi < s.field_types.len() {
+                if fg_ty_can_reach_def(env, s.field_types[fi], target_def, mut seen, depth + 1u32) { return true }
+                fi = fi + 1u64
+            }
+        }
+        .None => {}
+    }
+    false
+}
+
+fn fg_ty_can_reach_def(
+    env: taut_typecheck.TypeEnv,
+    ty: taut_typecheck.TypeId,
+    target_def: u32,
+    mut seen: std.Set<u32>,
+    depth: u32,
+) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE || depth > 16u32 { return false }
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Adt { def, args, .. } => {
+            if def.raw == target_def { return true }
+            if fg_def_can_reach(env, def.raw, target_def, mut seen, depth + 1u32) { return true }
+            let i: u32 = 0u32
+            while i < args.len { if fg_ty_can_reach_def(env, env.pool.id_at(args, i), target_def, mut seen, depth + 1u32) { return true }; i = i + 1u32 }
+            false
+        }
+        taut_typecheck.TypeKind.Struct { def, args } => {
+            if def.raw == target_def { return true }
+            if fg_def_can_reach(env, def.raw, target_def, mut seen, depth + 1u32) { return true }
+            let i: u32 = 0u32
+            while i < args.len { if fg_ty_can_reach_def(env, env.pool.id_at(args, i), target_def, mut seen, depth + 1u32) { return true }; i = i + 1u32 }
+            false
+        }
+        taut_typecheck.TypeKind.Array { elem } => fg_ty_can_reach_def(env, elem, target_def, mut seen, depth + 1u32),
+        taut_typecheck.TypeKind.Secret { inner } => fg_ty_can_reach_def(env, inner, target_def, mut seen, depth + 1u32),
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len { if fg_ty_can_reach_def(env, env.pool.id_at(elems, i), target_def, mut seen, depth + 1u32) { return true }; i = i + 1u32 }
+            false
+        }
+        taut_typecheck.TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len { if fg_ty_can_reach_def(env, env.pool.field_at(fields, i).ty, target_def, mut seen, depth + 1u32) { return true }; i = i + 1u32 }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn fg_ty_has_nonreg_cycle(
+    env: taut_typecheck.TypeEnv,
+    ty: taut_typecheck.TypeId,
+    root_def: u32,
+    mut seen_defs: std.Set<u32>,
+    mutated: bool,
+    depth: u32,
+) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE || depth > 20u32 { return false }
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Adt { def, args, .. } => {
+            let plain = fg_args_all_plain_tvars(env.pool, args)
+            let is_nonreg_edge = mutated || !plain
+            if def.raw == root_def {
+                if is_nonreg_edge { return true }
+                // Even if plain, check if args differ from identity (Wait: plain single-var swap `Sw(b, a)` still safe if finite!)
+                return false
+            }
+            if !seen_defs.contains(def.raw) && args.len > 0u32 {
+                // Only flag as non-regular if `def` can actually cycle back to `root_def`!
+                let reach_seen: std.Set<u32> = std.Set.new()
+                if fg_def_can_reach(env, def.raw, root_def, mut reach_seen, 0u32) {
+                    if is_nonreg_edge { return true }
+                    seen_defs.insert(def.raw)
+                    match fg_find_adt_idx(env, def) {
+                        .Some(ai) => {
+                            let a = env.adts[ai]
+                            let vi: u64 = 0u64
+                            while vi < a.variants.len() {
+                                let v = a.variants[vi]
+                                let ti: u64 = 0u64
+                                while ti < v.tuple_types.len() {
+                                    if fg_ty_has_nonreg_cycle(env, v.tuple_types[ti], root_def, mut seen_defs, false, depth + 1u32) { return true }
+                                    ti = ti + 1u64
+                                }
+                                let fi: u64 = 0u64
+                                while fi < v.field_types.len() {
+                                    if fg_ty_has_nonreg_cycle(env, v.field_types[fi], root_def, mut seen_defs, false, depth + 1u32) { return true }
+                                    fi = fi + 1u64
+                                }
+                                vi = vi + 1u64
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            let i: u32 = 0u32
+            while i < args.len {
+                if fg_ty_has_nonreg_cycle(env, env.pool.id_at(args, i), root_def, mut seen_defs, true, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_typecheck.TypeKind.Struct { def, args } => {
+            let plain = fg_args_all_plain_tvars(env.pool, args)
+            let is_nonreg_edge = mutated || !plain
+            if def.raw == root_def {
+                return is_nonreg_edge
+            }
+            if !seen_defs.contains(def.raw) && args.len > 0u32 {
+                let reach_seen: std.Set<u32> = std.Set.new()
+                if fg_def_can_reach(env, def.raw, root_def, mut reach_seen, 0u32) {
+                    if is_nonreg_edge { return true }
+                    seen_defs.insert(def.raw)
+                    match env.struct_by_def.get_view(def.raw) {
+                        .Some(si) => {
+                            let s = env.structs[si.to_owned().to_u64()]
+                            let fi: u64 = 0u64
+                            while fi < s.field_types.len() {
+                                if fg_ty_has_nonreg_cycle(env, s.field_types[fi], root_def, mut seen_defs, false, depth + 1u32) { return true }
+                                fi = fi + 1u64
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            let i: u32 = 0u32
+            while i < args.len {
+                if fg_ty_has_nonreg_cycle(env, env.pool.id_at(args, i), root_def, mut seen_defs, true, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_typecheck.TypeKind.Array { elem } => fg_ty_has_nonreg_cycle(env, elem, root_def, mut seen_defs, mutated, depth + 1u32),
+        taut_typecheck.TypeKind.Secret { inner } => fg_ty_has_nonreg_cycle(env, inner, root_def, mut seen_defs, mutated, depth + 1u32),
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if fg_ty_has_nonreg_cycle(env, env.pool.id_at(elems, i), root_def, mut seen_defs, mutated, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_typecheck.TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                if fg_ty_has_nonreg_cycle(env, env.pool.field_at(fields, i).ty, root_def, mut seen_defs, mutated, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 fn fg_is_non_regular_struct(env: taut_typecheck.TypeEnv, def: taut_typecheck.DefId) -> bool {
     match env.struct_by_def.get_view(def.raw) {
         .Some(si) => {
             let s = env.structs[si.to_owned().to_u64()]
             if s.type_params.len() == 0u64 { return false }
+            let seen: std.Set<u32> = std.Set.new()
             let fi: u64 = 0u64
             while fi < s.field_types.len() {
-                if fg_ty_mentions_adt_nonreg(env.pool, s.field_types[fi], def.raw, s.type_params.view_of(), 0u32) { return true }
+                if fg_ty_has_nonreg_cycle(env, s.field_types[fi], def.raw, mut seen, false, 0u32) { return true }
                 fi = fi + 1u64
             }
             false
@@ -1653,9 +1900,21 @@ fn fg_emit_nonreg_in_val_js(
             try { std.bytes.Bytes.into_str(move b)? } catch { _ => raw_js.to_owned() }
         }
         taut_typecheck.TypeKind.Adt { def, args, .. } => {
-            if def.raw == target_def {
+            let use_nonreg: bool = def.raw == target_def || (args.len > 0u32 && fg_ty_has_tvar(fg.pool, ty, tparams, 0u32))
+            if use_nonreg {
+                let cal_fn: str = if def.raw == target_def {
+                    self_fn.to_owned()
+                } else {
+                    match fg_find_adt_idx(env, def) {
+                        .Some(ai) => {
+                            let a2 = env.adts[ai]
+                            ensure_nonreg_adt_ingress(mut fg, env, a2)
+                        }
+                        .None => return fg_emit_ingress_call(mut fg, env, ty, raw_js, d_js, b_js, sec_js),
+                    }
+                }
                 let b = std.bytes.Bytes.new()
-                b.push_str("${self_fn}(${raw_js}, ${d_js}, ${b_js}, ${sec_js}")
+                b.push_str("${cal_fn}(${raw_js}, ${d_js}, ${b_js}, ${sec_js}")
                 let i: u32 = 0u32
                 while i < args.len {
                     let s = fg_emit_nonreg_in_val_js(mut fg, env, fg.pool.id_at(args, i), "_xr", "_xd", "_xb", "_xs", target_def, self_fn, tparams)
@@ -1669,9 +1928,21 @@ fn fg_emit_nonreg_in_val_js(
             }
         }
         taut_typecheck.TypeKind.Struct { def, args } => {
-            if def.raw == target_def {
+            let use_nonreg: bool = def.raw == target_def || (args.len > 0u32 && fg_ty_has_tvar(fg.pool, ty, tparams, 0u32))
+            if use_nonreg {
+                let cal_fn: str = if def.raw == target_def {
+                    self_fn.to_owned()
+                } else {
+                    match env.struct_by_def.get_view(def.raw) {
+                        .Some(si) => {
+                            let s2 = env.structs[si.to_owned().to_u64()]
+                            ensure_nonreg_struct_ingress(mut fg, env, s2)
+                        }
+                        .None => return fg_emit_ingress_call(mut fg, env, ty, raw_js, d_js, b_js, sec_js),
+                    }
+                }
                 let b = std.bytes.Bytes.new()
-                b.push_str("${self_fn}(${raw_js}, ${d_js}, ${b_js}, ${sec_js}")
+                b.push_str("${cal_fn}(${raw_js}, ${d_js}, ${b_js}, ${sec_js}")
                 let i: u32 = 0u32
                 while i < args.len {
                     let s = fg_emit_nonreg_in_val_js(mut fg, env, fg.pool.id_at(args, i), "_xr", "_xd", "_xb", "_xs", target_def, self_fn, tparams)
@@ -1864,17 +2135,18 @@ fn fg_is_non_regular_adt(env: taut_typecheck.TypeEnv, def: taut_typecheck.DefId)
         .Some(ai) => {
             let a = env.adts[ai]
             if a.type_params.len() == 0u64 { return false }
+            let seen: std.Set<u32> = std.Set.new()
             let vi: u64 = 0u64
             while vi < a.variants.len() {
                 let v = a.variants[vi]
                 let ti: u64 = 0u64
                 while ti < v.tuple_types.len() {
-                    if fg_ty_mentions_adt_nonreg(env.pool, v.tuple_types[ti], def.raw, a.type_params.view_of(), 0u32) { return true }
+                    if fg_ty_has_nonreg_cycle(env, v.tuple_types[ti], def.raw, mut seen, false, 0u32) { return true }
                     ti = ti + 1u64
                 }
                 let fi: u64 = 0u64
                 while fi < v.field_types.len() {
-                    if fg_ty_mentions_adt_nonreg(env.pool, v.field_types[fi], def.raw, a.type_params.view_of(), 0u32) { return true }
+                    if fg_ty_has_nonreg_cycle(env, v.field_types[fi], def.raw, mut seen, false, 0u32) { return true }
                     fi = fi + 1u64
                 }
                 vi = vi + 1u64
@@ -1938,9 +2210,21 @@ fn fg_emit_nonreg_val_js(
             try { std.bytes.Bytes.into_str(move b)? } catch { _ => val_js.to_owned() }
         }
         taut_typecheck.TypeKind.Adt { def, args, .. } => {
-            if def.raw == target_def {
+            let use_nonreg: bool = def.raw == target_def || (args.len > 0u32 && fg_ty_has_tvar(fg.pool, ty, tparams, 0u32))
+            if use_nonreg {
+                let cal_fn: str = if def.raw == target_def {
+                    self_fn.to_owned()
+                } else {
+                    match fg_find_adt_idx(env, def) {
+                        .Some(ai) => {
+                            let a2 = env.adts[ai]
+                            ensure_nonreg_adt_egress(mut fg, env, a2)
+                        }
+                        .None => return fg_emit_egress_call(mut fg, env, ty, val_js),
+                    }
+                }
                 let b = std.bytes.Bytes.new()
-                b.push_str("${self_fn}(${val_js}")
+                b.push_str("${cal_fn}(${val_js}")
                 let i: u32 = 0u32
                 while i < args.len {
                     let s = fg_emit_nonreg_val_js(mut fg, env, fg.pool.id_at(args, i), "_arg", target_def, self_fn, tparams)
@@ -1954,9 +2238,21 @@ fn fg_emit_nonreg_val_js(
             }
         }
         taut_typecheck.TypeKind.Struct { def, args } => {
-            if def.raw == target_def {
+            let use_nonreg: bool = def.raw == target_def || (args.len > 0u32 && fg_ty_has_tvar(fg.pool, ty, tparams, 0u32))
+            if use_nonreg {
+                let cal_fn: str = if def.raw == target_def {
+                    self_fn.to_owned()
+                } else {
+                    match env.struct_by_def.get_view(def.raw) {
+                        .Some(si) => {
+                            let s2 = env.structs[si.to_owned().to_u64()]
+                            ensure_nonreg_struct_egress(mut fg, env, s2)
+                        }
+                        .None => return fg_emit_egress_call(mut fg, env, ty, val_js),
+                    }
+                }
                 let b = std.bytes.Bytes.new()
-                b.push_str("${self_fn}(${val_js}")
+                b.push_str("${cal_fn}(${val_js}")
                 let i: u32 = 0u32
                 while i < args.len {
                     let s = fg_emit_nonreg_val_js(mut fg, env, fg.pool.id_at(args, i), "_arg", target_def, self_fn, tparams)

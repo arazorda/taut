@@ -891,12 +891,58 @@ pub fn extra() -> Int = { 20 }
       }
     }
 
+    // 23. Astra cache-failed-remove.py: immutable Old.mjs MUST NOT orphan Old.mjs.map & surfaces diagnostic (#622)
+    if (process.platform === "darwin") {
+      for (const scenario of ["cached", "prune", "prune-no-cache"] as const) {
+        const uProj = join(workDir, `unlink-${scenario}-proj`);
+        const uOut = join(workDir, `unlink-${scenario}-out`);
+        const uCache = join(workDir, `unlink-${scenario}-cache`);
+        mkdirSync(uOut, { recursive: true });
+        mkdirSync(uCache, { recursive: true });
+        writeFiles(uProj, {
+          "src/Keep.tt": `module Keep\nlevel L1\nrealm shared\npub export fn n() -> Int uses {} = { 1 }\n`,
+        });
+        if (scenario !== "cached") {
+          buildProject(binPath, uProj, uOut, uCache, false);
+        }
+        writeFiles(uProj, {
+          "src/Old.tt": `module Old\nlevel L1\nrealm shared\npub export fn n() -> Int uses {} = { 1 }\n`,
+        });
+        buildProject(binPath, uProj, uOut, scenario === "cached" ? uCache : null, false);
+        const oldJs = join(uOut, "Old.mjs");
+        const oldMap = join(uOut, "Old.mjs.map");
+        assert(existsSync(oldJs) && existsSync(oldMap), `${scenario}: expected Old.mjs & Old.mjs.map`);
+        rmSync(join(uProj, "src/Old.tt"), { force: true });
+        const lockProc = spawnSync("chflags", ["uchg", oldJs], { encoding: "utf8" });
+        assertEq(lockProc.status, 0, `${scenario}: chflags uchg failed: ${lockProc.stderr}`);
+        try {
+          const args = ["build", "--js", "--json", "--out", uOut];
+          if (scenario === "prune-no-cache") args.push("--no-cache");
+          else args.push("--cache-dir", uCache);
+          args.push(uProj);
+          const proc = runTautc(binPath, args);
+          const meta = JSON.parse(proc.stdout.trim()) as {
+            ok: boolean;
+            diagnostics: Array<{ code: string }>;
+          };
+          assertEq(meta.ok, false, `${scenario}: failed unlink MUST report ok=false`);
+          assert(
+            meta.diagnostics.some((d) => d.code === "StaleArtifactUnlinkFailed"),
+            `${scenario}: expected StaleArtifactUnlinkFailed diag: ${JSON.stringify(meta.diagnostics)}`,
+          );
+          assert(existsSync(oldJs) && existsSync(oldMap), `${scenario}: Old.mjs.map MUST NOT be deleted when Old.mjs unlink fails`);
+        } finally {
+          spawnSync("chflags", ["nouchg", oldJs], { encoding: "utf8" });
+        }
+      }
+    }
+
     console.log(
       JSON.stringify(
         {
           status: "PASS",
           runtime: typeof Bun !== "undefined" ? `bun-${Bun.version}` : `node-${process.version}`,
-          tests: 22,
+          tests: 23,
           dagModules: 10,
           warmNoopMedianElapsedMs: Number(warmMedMs.toFixed(2)),
           warmNoopMedianWallMs: Number(warmWallMedMs.toFixed(2)),

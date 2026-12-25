@@ -1328,6 +1328,18 @@ pub export fn check(p: P) -> Int32 = { p.a }
         assertEq(rBad.error?.kind, "Taut.Boundary.InvariantViolation", "BigInv false invariant inbound kind");
       },
     },
+    {
+      id: "nonreg-nestbox-roundtrip",
+      run: async (bin) => {
+        const src = `module Boundary.NestBox\nlevel L1\nrealm shared\npub domain Qty = Int in 0..=100\npub struct Box(a) { v: a }\npub type NestBox(a) = | NB | NC(Box(a), NestBox((a, a)))\npub export fn id(x: NestBox(Qty)) -> NestBox(Qty) = { x }\n`;
+        const built = await buildAndLoad(bin, src, { checkDeterminism: true });
+        const fn = built.mod.id as (x: unknown) => { ok: boolean; value?: unknown; error?: { kind: string } };
+        const okRes = fn({ tag: "NC", values: [{ v: 5 }, { tag: "NC", values: [{ v: [1, 2] }, { tag: "NB" }] }] });
+        assertEq(okRes.ok, true, "NestBox ok round-trip must succeed");
+        const badRes = fn({ tag: "NC", values: [{ v: 5 }, { tag: "NC", values: [{ v: [1, 300] }, { tag: "NB" }] }] });
+        assertEq(badRes.ok, false, "NestBox bad deep must fail boundary validation");
+      },
+    },
   ];
 }
 

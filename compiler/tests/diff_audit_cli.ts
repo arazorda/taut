@@ -1026,6 +1026,99 @@ pub export fn run(x: Int) -> Int uses { CapB } = {
         assert(a2.indexOf("uses { CapB }", a2.indexOf("fn countdown")) < a2.indexOf("decreases"), `uses must appear before decreases:\n${a2}`);
       },
     },
+
+    // 15. Astra fix-raw.py & fix-escape.py: raw multiline strings & escaped backslashes before `--` (#622)
+    {
+      id: "cli/check-fix-raw-string-and-escaped-backslash",
+      run: (bin, workDir) => {
+        // Raw multiline strings containing fake `fn combine(...)` and odd quotes
+        const rawCases = [
+          "fn combine(x: Int) -> Int uses { CapA } = 0",
+          "he said \"hello",
+          "plain text",
+        ];
+        for (let idx = 0; idx < rawCases.length; idx++) {
+          const rawLine = `\\\\${rawCases[idx]!}`;
+          const proj = join(workDir, `fix-raw-${idx}`);
+          writeFiles(proj, {
+            "src/App/Mod.tt": `module App.Mod
+level L1
+realm server
+
+-- preserve top comment
+pub cap CapA in realm server
+pub cap CapB in realm server
+
+fn need_a() -> Int uses { CapA } = { 1 }
+fn need_b() -> Int uses { CapB } = { 2 }
+
+fn example() -> Text = {
+  ${rawLine}
+}
+
+fn combine(x: Int) -> Int
+  uses { CapA }
+  requires x >= 0
+= {
+  need_a() + need_b() + x
+}
+
+pub export fn run(x: Int) -> Int uses { CapA, CapB } requires x >= 0 = {
+  combine(x: x)
+}
+`,
+          });
+          const proc = runTautc(bin, ["check", "--fix", "--json", proj]);
+          assertEq(proc.signal, null, `fix-raw-${idx} signal`);
+          const j = parseJsonOut<{ ok: boolean }>(proc.stdout, `fix-raw-${idx} json`);
+          assertEq(j.ok, true, `fix-raw-${idx} ok (out=${proc.stdout})`);
+          const after = readFileSync(join(proj, "src/App/Mod.tt"), "utf8");
+          assert(after.includes(rawLine), `fix-raw-${idx}: raw string line was mutated:\n${after}`);
+          assert(after.includes("-- preserve top comment"), `fix-raw-${idx}: comment lost`);
+          const re = runTautc(bin, ["check", "--json", proj]);
+          assertEq(re.status, 0, `fix-raw-${idx}: post-fix check exit (${re.stdout})`);
+        }
+
+        // Escaped trailing backslash `"dir\\"` before `--` comments
+        const escCases = ['"ok"', '"dir\\\\"'];
+        for (let idx = 0; idx < escCases.length; idx++) {
+          const lit = escCases[idx]!;
+          const proj = join(workDir, `fix-esc-${idx}`);
+          writeFiles(proj, {
+            "src/App/Mod.tt": `module App.Mod
+level L1
+realm server
+
+fn example() -> Text = ${lit}
+-- preserve this comment!
+pub cap CapA in realm server
+pub cap CapB in realm server
+
+fn need_a() -> Int uses { CapA } = { 1 }
+fn need_b() -> Int uses { CapB } = { 2 }
+
+fn combine(x: Int) -> Int
+  uses { CapA }
+  requires x >= 0
+= {
+  need_a() + need_b() + x
+}
+
+pub export fn run(x: Int) -> Int uses { CapA, CapB } requires x >= 0 = {
+  combine(x: x)
+}
+`,
+          });
+          const proc = runTautc(bin, ["check", "--fix", "--json", proj]);
+          assertEq(proc.signal, null, `fix-esc-${idx} signal`);
+          const j = parseJsonOut<{ ok: boolean }>(proc.stdout, `fix-esc-${idx} json`);
+          assertEq(j.ok, true, `fix-esc-${idx} ok (out=${proc.stdout})`);
+          const after = readFileSync(join(proj, "src/App/Mod.tt"), "utf8");
+          assert(after.includes("-- preserve this comment!"), `fix-esc-${idx}: comment stripped:\n${after}`);
+          assert(after.includes("uses { CapA, CapB }"), `fix-esc-${idx}: uses not updated:\n${after}`);
+        }
+      },
+    },
   ];
 }
 
