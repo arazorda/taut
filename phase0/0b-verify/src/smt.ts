@@ -400,6 +400,119 @@ export function smtEuclidRem(a: SmtExpr, b: SmtExpr): SmtExpr {
   return smtApp("mod", a, b);
 }
 
+export type SmtRoundingMode = "HalfEven" | "Floor" | "Ceil" | "Trunc";
+
+/** Exact `10^k` for non-negative integer exponent `k`. */
+export function smtPow10(k: number): bigint {
+  let acc = 1n;
+  for (let i = 0; i < k; i++) acc *= 10n;
+  return acc;
+}
+
+function smtApplyRoundOnPosDenom(
+  nSym: string,
+  dExpr: SmtExpr,
+  qSym: string,
+  rSym: string,
+  mode: SmtRoundingMode,
+): SmtExpr {
+  const n = smtSym(nSym);
+  const q = smtSym(qSym);
+  const r = smtSym(rSym);
+  switch (mode) {
+    case "Floor":
+      return q;
+    case "Ceil":
+      return smtIte(smtEq(r, smtInt(0n)), q, smtAdd(q, smtInt(1n)));
+    case "Trunc":
+      return smtIte(smtOr([smtGe(n, smtInt(0n)), smtEq(r, smtInt(0n))]), q, smtAdd(q, smtInt(1n)));
+    case "HalfEven": {
+      const twoR = smtMul(smtInt(2n), r);
+      const qPlus1 = smtAdd(q, smtInt(1n));
+      const isEven = smtEq(smtApp("mod", q, smtInt(2n)), smtInt(0n));
+      return smtIte(
+        smtLt(twoR, dExpr),
+        q,
+        smtIte(smtGt(twoR, dExpr), qPlus1, smtIte(isEven, q, qPlus1)),
+      );
+    }
+  }
+}
+
+/**
+ * Exact rounded integer division `round(num / denom)` for a compile-time constant non-zero `denom`.
+ * Stays in 100% pure `QF_LIA`!
+ */
+export function smtDivRoundConst(
+  num: SmtExpr,
+  denom: bigint,
+  mode: SmtRoundingMode,
+  letPrefix = "__drc",
+): SmtExpr {
+  if (denom === 0n) {
+    throw new Error("smtDivRoundConst: divisor must be non-zero");
+  }
+  const absD = denom < 0n ? -denom : denom;
+  const adjNum = denom < 0n ? smtNeg(num) : num;
+  if (absD === 1n) return adjNum;
+
+  const nSym = `${letPrefix}_n`;
+  const qSym = `${letPrefix}_q`;
+  const rSym = `${letPrefix}_r`;
+  const dExpr = smtInt(absD);
+  return smtLet(
+    [[nSym, adjNum]],
+    smtLet(
+      [
+        [qSym, smtApp("div", smtSym(nSym), dExpr)],
+        [rSym, smtApp("mod", smtSym(nSym), dExpr)],
+      ],
+      smtApplyRoundOnPosDenom(nSym, dExpr, qSym, rSym, mode),
+    ),
+  );
+}
+
+/**
+ * Exact rounded integer division `round(num / denom)` for a symbolic non-zero `denom`.
+ * Normalizes `d = |denom| > 0` and flips `n` when `denom < 0` so Euclidean `(div, mod)` satisfies `0 <= r < d`.
+ */
+export function smtDivRoundVar(
+  num: SmtExpr,
+  denom: SmtExpr,
+  mode: SmtRoundingMode,
+  letPrefix = "__drv",
+): SmtExpr {
+  if (denom.kind === "Int" && denom.value !== 0n) {
+    return smtDivRoundConst(num, denom.value, mode, letPrefix);
+  }
+  const aSym = `${letPrefix}_a`;
+  const bSym = `${letPrefix}_b`;
+  const nSym = `${letPrefix}_n`;
+  const dSym = `${letPrefix}_d`;
+  const qSym = `${letPrefix}_q`;
+  const rSym = `${letPrefix}_r`;
+  const dExpr = smtSym(dSym);
+  return smtLet(
+    [
+      [aSym, num],
+      [bSym, denom],
+    ],
+    smtLet(
+      [
+        [nSym, smtIte(smtGe(smtSym(bSym), smtInt(0n)), smtSym(aSym), smtNeg(smtSym(aSym)))],
+        [dSym, smtIte(smtGe(smtSym(bSym), smtInt(0n)), smtSym(bSym), smtNeg(smtSym(bSym)))],
+      ],
+      smtLet(
+        [
+          [qSym, smtApp("div", smtSym(nSym), dExpr)],
+          [rSym, smtApp("mod", smtSym(nSym), dExpr)],
+        ],
+        smtApplyRoundOnPosDenom(nSym, dExpr, qSym, rSym, mode),
+      ),
+    ),
+  );
+}
+
 export function smtSelect(arr: SmtExpr, idx: SmtExpr): SmtExpr {
   return smtApp("select", arr, idx);
 }

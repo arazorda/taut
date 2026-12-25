@@ -5,7 +5,7 @@ import { parseModule } from "../../0a-kernel/src/parser.ts";
 import { typecheckModule } from "../../0a-kernel/src/typecheck.ts";
 import { checkSpecMirrorsBody, verifyFunction, verifyModule, verifyProgram } from "../src/vcgen.ts";
 import { Z3Session, getZ3Version } from "../src/z3_runner.ts";
-import { serializeExpr, smtInt, smtSym, smtTruncRem } from "../src/smt.ts";
+import { serializeExpr, smtDivRoundConst, smtInt, smtSym, smtTruncRem } from "../src/smt.ts";
 
 const CORES_DIR = resolve(import.meta.dir, "../cores");
 
@@ -804,5 +804,167 @@ pub fn safe_after_match(x: Int) -> Int
     const elapsed = performance.now() - t0;
     expect(rep.status).toBe("Proved");
     expect(elapsed).toBeLessThan(150);
+  });
+
+  // ==========================================================================
+  // Commit 14: Billing.Invoice (invoice.tt) & Decimal Rounding / Fold Invariants
+  // ==========================================================================
+
+  test("Commit 14: proves ALL 3 real cores (ledger.tt, inventory.tt, invoice.tt) end-to-end with Z3 5.5.0 under 250ms", async () => {
+    const ledgerMod = loadCheckedCore("ledger.tt");
+    const inventoryMod = loadCheckedCore("inventory.tt");
+    const invoiceMod = loadCheckedCore("invoice.tt");
+
+    const t0 = performance.now();
+    const ledgerRep = await verifyModule(ledgerMod);
+    const inventoryRep = await verifyModule(inventoryMod);
+    const invoiceRep = await verifyModule(invoiceMod);
+    const combinedMs = performance.now() - t0;
+
+    expect(ledgerRep.allProved).toBe(true);
+    expect(inventoryRep.allProved).toBe(true);
+    expect(invoiceRep.allProved).toBe(true);
+
+    const computeTotals = invoiceRep.functions[0]!;
+    expect(computeTotals.fnName).toBe("compute_totals");
+    expect(computeTotals.status).toBe("Proved");
+    expect(computeTotals.vacuity.passed).toBe(true);
+    expect(computeTotals.okReachable.passed).toBe(true);
+    expect(computeTotals.determinacy.status).toBe("Complete");
+    expect(computeTotals.vcs.some((v) => v.kind === "LoopInvariant" && v.passed)).toBe(true);
+    expect(computeTotals.vcs.every((v) => v.passed && v.z3Status === "unsat")).toBe(true);
+    expect(combinedMs).toBeLessThan(250);
+  });
+
+  test("Commit 14 mutants: broken fold invariant (base & step), tax/subtotal overflow, HalfEven vs Ceil tie rounding, & Cents.max / 0.01d nominal bound", async () => {
+    const invoiceSrc = readFileSync(resolve(CORES_DIR, "invoice.tt"), "utf8");
+
+    // 1. Broken Array.fold base case (`init: 0.01d` instead of `0.00d`)
+    const badBaseSrc = invoiceSrc.replace("init: 0.00d,", "init: 0.01d,");
+    expect(badBaseSrc).not.toBe(invoiceSrc);
+    const badBaseRep = await verifyFunction(checkSrc(badBaseSrc), "compute_totals");
+    expect(badBaseRep.status).toBe("Refuted");
+    expect(badBaseRep.vcs.some((v) => v.kind === "LoopInvariant" && !v.passed)).toBe(true);
+
+    // 2. Broken Array.fold step (`acc + 0.01d` instead of item line total)
+    const badStepSrc = invoiceSrc.replace(
+      "step: fn(acc, item) => acc + InvoiceUsd.from_decimal(Decimal.mul_int(item.unit_price, item.qty)),",
+      "step: fn(acc, item) => acc + InvoiceUsd.from_decimal(Decimal.mul_int(item.unit_price, item.qty)) + 0.01d,",
+    );
+    expect(badStepSrc).not.toBe(invoiceSrc);
+    const badStepRep = await verifyFunction(checkSrc(badStepSrc), "compute_totals");
+    expect(badStepRep.status).toBe("Refuted");
+    expect(badStepRep.vcs.some((v) => v.kind === "LoopInvariant" && !v.passed)).toBe(true);
+
+    // 3. Overflow mutant: remove `Array.len(items) <= 500` guard -> subtotal overflows InvoiceUsd / 53-bit rep!
+    const overflowSrc = invoiceSrc.replace("  requires Array.len(items) <= 500\n", "");
+    expect(overflowSrc).not.toBe(invoiceSrc);
+    const overflowRep = await verifyFunction(checkSrc(overflowSrc), "compute_totals");
+    expect(overflowRep.status).toBe("Refuted");
+    expect(
+      overflowRep.vcs.some(
+        (v) => (v.kind === "DomainBound" || v.kind === "Overflow" || v.kind === "ContractWD") && !v.passed,
+      ),
+    ).toBe(true);
+
+    // 4. HalfEven tie-rounding mutant: body uses `round: Ceil` while ensures requires `round: HalfEven`!
+    const ceilMutantSrc = invoiceSrc.replace(
+      "let tax: InvoiceUsd = InvoiceUsd.from_decimal(Decimal.mul(subtotal, tax_rate, to: 2, round: HalfEven))",
+      "let tax: InvoiceUsd = InvoiceUsd.from_decimal(Decimal.mul(subtotal, tax_rate, to: 2, round: Ceil))",
+    );
+    expect(ceilMutantSrc).not.toBe(invoiceSrc);
+    const ceilRep = await verifyFunction(checkSrc(ceilMutantSrc), "compute_totals");
+    expect(ceilRep.status).toBe("Refuted");
+    const postFail = ceilRep.vcs.find((v) => v.kind === "Postcondition" && !v.passed);
+    expect(postFail).toBeDefined();
+    expect(postFail!.z3Status).toBe("sat");
+
+    // 5. Direct SMT rounding check: HalfEven vs Ceil/Floor/Trunc stays 100% pure QF_LIA on exact ties
+    const heTie = serializeExpr(smtDivRoundConst(smtInt(25_000n), 10_000n, "HalfEven", "__he"));
+    expect(heTie).toContain("(div ");
+    expect(heTie).toContain("(mod ");
+
+    // 6. Post-rounding tie-breaker & nominal bound check:
+    //    `Cents = Decimal53(2) in 0.00d..=100.00d`: `Cents.max / 0.01d = 10_000.00d` fits 53-bit rep
+    //    yet violates `Cents.max` nominal bound!
+    const modNominalDiv = checkSrc(`
+module H72.NominalDiv
+level L3
+realm shared
+import Core.Decimal
+
+pub domain Cents = Decimal53(2) in 0.00d..=100.00d
+
+pub fn div_overflow(x: Cents) -> Cents = {
+  Cents.from_decimal(Decimal.div(x, divisor: 0.01d, to: 2, round: HalfEven))
+}
+
+pub fn div_safe(x: Cents) -> Cents
+  requires x <= 1.00d
+= {
+  Cents.from_decimal(Decimal.div(x, divisor: 0.01d, to: 2, round: HalfEven))
+}
+`);
+    const badDivRep = await verifyFunction(modNominalDiv, "div_overflow");
+    expect(badDivRep.status).toBe("Refuted");
+    const domDivFail = badDivRep.vcs.find((v) => v.kind === "DomainBound" && !v.passed);
+    expect(domDivFail).toBeDefined();
+    expect(domDivFail!.z3Status).toBe("sat");
+
+    const goodDivRep = await verifyFunction(modNominalDiv, "div_safe");
+    expect(goodDivRep.status).toBe("Proved");
+
+    // 7. HalfEven exact tie contract verification (`1.00d * 0.0050d = 0.00d`, `3.00d * 0.0050d = 0.02d`)
+    const modTies = checkSrc(`
+module H72.HalfEvenTies
+level L3
+realm shared
+import Core.Decimal
+
+pub fn ties() -> (Decimal53(2), Decimal53(2), Decimal53(2), Decimal53(2))
+  ensures match outcome {
+    Ok(t) => t.0 == 0.00d && t.1 == 0.02d && t.2 == 0.01d && t.3 == 0.00d,
+    Fail(_) => false,
+  }
+= {
+  let even_down = Decimal.mul(1.00d, 0.0050d, to: 2, round: HalfEven)
+  let odd_up = Decimal.mul(3.00d, 0.0050d, to: 2, round: HalfEven)
+  let ceil_up = Decimal.mul(1.00d, 0.0050d, to: 2, round: Ceil)
+  let trunc_down = Decimal.mul(1.00d, 0.0050d, to: 2, round: Trunc)
+  (even_down, odd_up, ceil_up, trunc_down)
+}
+`);
+    const tiesRep = await verifyFunction(modTies, "ties");
+    expect(tiesRep.status).toBe("Proved");
+
+    // 8. Negative ties for HalfEven (`-1.00d * 0.0050d = 0.00d`, `-3.00d * 0.0050d = -0.02d`)
+    //    AND `Decimal.div` by zero caught!
+    const modNegTies = checkSrc(`
+module H72.NegTies
+level L3
+realm shared
+import Core.Decimal
+
+pub fn neg_ties() -> (Decimal53(2), Decimal53(2), Decimal53(2), Decimal53(2))
+  ensures match outcome {
+    Ok(t) => t.0 == 0.00d && t.1 == -0.02d && t.2 == -0.01d && t.3 == 0.00d,
+    Fail(_) => false,
+  }
+= {
+  let even_up = Decimal.mul(-1.00d, 0.0050d, to: 2, round: HalfEven)
+  let odd_down = Decimal.mul(-3.00d, 0.0050d, to: 2, round: HalfEven)
+  let floor_down = Decimal.mul(-1.00d, 0.0050d, to: 2, round: Floor)
+  let trunc_zero = Decimal.mul(-1.00d, 0.0050d, to: 2, round: Trunc)
+  (even_up, odd_down, floor_down, trunc_zero)
+}
+
+pub fn div_by_zero(a: Decimal53(2), b: Decimal53(2)) -> Decimal53(2) = {
+  Decimal.div(a, divisor: b, to: 2, round: HalfEven)
+}
+`);
+    expect((await verifyFunction(modNegTies, "neg_ties")).status).toBe("Proved");
+    const dbzRep = await verifyFunction(modNegTies, "div_by_zero");
+    expect(dbzRep.status).toBe("Refuted");
+    expect(dbzRep.vcs.some((v) => v.kind === "DivByZero" && !v.passed)).toBe(true);
   });
 });

@@ -16,7 +16,9 @@ import {
   type Expr,
   type FieldExpr,
   type FnDecl,
+  type FoldInvariantArg,
   type IfExpr,
+  type LambdaExpr,
   type MatchArm,
   type MatchExpr,
   type Pattern,
@@ -63,6 +65,7 @@ import {
   type SmtDatatypeField,
   type SmtDecl,
   type SmtExpr,
+  type SmtRoundingMode,
   type SmtSort,
   appendToSerializedPrefix,
   serializeExpr,
@@ -91,6 +94,8 @@ import {
   smtBvSub,
   smtBvXor,
   smtDistinct,
+  smtDivRoundConst,
+  smtDivRoundVar,
   smtEq,
   smtEuclidDiv,
   smtEuclidRem,
@@ -108,6 +113,7 @@ import {
   smtNeg,
   smtNot,
   smtOr,
+  smtPow10,
   smtSafeId,
   smtSelect,
   smtSort,
@@ -137,6 +143,7 @@ export type VcKind =
   | "OpaqueInvariant"
   | "ArrayBounds"
   | "ArrayMaxLen"
+  | "LoopInvariant"
   | "Unreachable"
   | "CalleeRequires"
   | "ContractWD"
@@ -352,6 +359,8 @@ class SmtContext {
   private readonly arrayTypes = new Map<string, ArrayTypeInfo>();
   private readonly stringLiterals = new Map<string, string>();
   private readonly pureFnDecls = new Map<string, string>();
+  private readonly prefixSumFns = new Map<string, string>();
+  private readonly constSorts = new Map<string, SmtSort>();
   private textDeclared = false;
   private textIsEmptyDeclared = false;
   private textLenFuncs = new Set<string>();
@@ -372,7 +381,21 @@ class SmtContext {
     const key = decl.kind === "Datatype" ? `DT:${decl.name}` : `${decl.kind}:${decl.name}`;
     if (this.declaredNames.has(key)) return;
     this.declaredNames.add(key);
+    if (decl.kind === "DeclareConst") {
+      this.constSorts.set(decl.name, decl.sort);
+    }
     this.decls.push(decl);
+  }
+
+  inferExprSort(expr: SmtExpr): SmtSort {
+    if (expr.kind === "Bool") return SMT_BOOL;
+    if (expr.kind === "BitVec") return SMT_BV32;
+    if (expr.kind === "Int") return SMT_INT;
+    if (expr.kind === "Sym") {
+      const s = this.constSorts.get(expr.name);
+      if (s !== undefined) return s;
+    }
+    return SMT_INT;
   }
 
   getDecls(): readonly SmtDecl[] {
@@ -415,6 +438,29 @@ class SmtContext {
         name: smtName,
         paramSorts,
         returnSort,
+      });
+    }
+    return smtName;
+  }
+
+  /**
+   * Declares (or reuses) a quantifier-free uninterpreted prefix-sum function:
+   *   `taut_prefix_sum_<k>(arr: Array(T), count: Int, ...capturedFvs) -> Int`.
+   */
+  ensurePrefixSumFn(
+    arrSort: SmtSort,
+    capturedSorts: readonly SmtSort[],
+    canonicalKey: string,
+  ): string {
+    let smtName = this.prefixSumFns.get(canonicalKey);
+    if (smtName === undefined) {
+      smtName = `taut_prefix_sum_${this.prefixSumFns.size + 1}`;
+      this.prefixSumFns.set(canonicalKey, smtName);
+      this.addDecl({
+        kind: "DeclareFun",
+        name: smtName,
+        paramSorts: [arrSort, SMT_INT, ...capturedSorts],
+        returnSort: SMT_INT,
       });
     }
     return smtName;
@@ -887,6 +933,20 @@ class FnVcGenerator {
   private readonly extraAssumptions: SmtExpr[] = [];
   /** Tracks `(val, domainKey, pathCond)` triples already emitted to prevent duplicate `DomainBound` VCs (B2). */
   private readonly checkedNarrowings = new Set<string>();
+  /** Tracks `(ufName, arrExpr, freeVars)` base axioms already emitted (`sum_by(xs, 0) == 0`). */
+  private readonly prefixBaseEmitted = new Set<string>();
+  /** Active collector for `Array.prefix_sum_by` uses during `Array.fold` invariant lowering. */
+  private activePrefixUses:
+    | {
+        readonly ufName: string;
+        readonly arrExpr: SmtExpr;
+        readonly arrTy: Extract<Ty, { kind: "Array" }>;
+        readonly lambda: LambdaExpr;
+        readonly activeMod: CheckedModule;
+        readonly freeVarNames: readonly string[];
+        readonly freeVarExprs: readonly SmtExpr[];
+      }[]
+    | null = null;
   private vcSeq = 0;
 
   constructor(
@@ -2644,6 +2704,10 @@ class FnVcGenerator {
         return { normalVal: this.lowerTextBuiltin(member, args), normalGuard: curGuard, failBranches: allFails };
       }
       if (modKey === "Array" || modKey === "Core.Array") {
+        // Commit 14: `Array.fold` with inline `invariant (i, acc) => ...`!
+        if (member === "fold") {
+          return this.lowerExecArrayFold(expr, pipedFirst, env, curGuard, allFails);
+        }
         const args = evalArgs();
         if (args === null) return { normalVal: null, normalGuard: curGuard, failBranches: allFails };
         // M4: support piped `xs |> Array.len()` via `pipedFirst.ty`!
@@ -2667,6 +2731,9 @@ class FnVcGenerator {
           normalGuard: curGuard,
           failBranches: allFails,
         };
+      }
+      if (modKey === "Decimal" || modKey === "Core.Decimal") {
+        return this.lowerExecDecimalBuiltin(expr, member, pipedFirst, env, curGuard, allFails);
       }
       if (modKey === "Int" || modKey === "Core.Int") {
         const args = evalArgs();
@@ -3357,6 +3424,20 @@ class FnVcGenerator {
         return this.lowerTextBuiltin(member, evalContractArgs());
       }
       if (modKey === "Array" || modKey === "Core.Array") {
+        // Commit 14: `Array.sum_by` and `Array.prefix_sum_by` via quantifier-free ground UF axioms!
+        if (member === "sum_by" || member === "prefix_sum_by") {
+          return this.lowerContractSumOrPrefixSum(
+            expr,
+            member,
+            pipedFirst,
+            env,
+            pathCond,
+            emitWd,
+            overrideModName,
+            activeMod,
+            axiomSink,
+          );
+        }
         const arrArgTy = (
           pipedFirst !== null
             ? pipedFirst.ty
@@ -3365,6 +3446,19 @@ class FnVcGenerator {
               )
         ) as Extract<Ty, { kind: "Array" }>;
         return this.lowerArrayBuiltin(member, evalContractArgs(), arrArgTy, pathCond, expr.span, !emitWd, axiomSink);
+      }
+      if (modKey === "Decimal" || modKey === "Core.Decimal") {
+        return this.lowerContractDecimalBuiltin(
+          expr,
+          member,
+          pipedFirst,
+          env,
+          pathCond,
+          emitWd,
+          overrideModName,
+          activeMod,
+          axiomSink,
+        );
       }
       if (modKey === "Int" || modKey === "Core.Int") {
         const args = evalContractArgs();
@@ -3681,6 +3775,765 @@ class FnVcGenerator {
       default:
         return null;
     }
+  }
+
+  // ==========================================================================
+  // Commit 14: Decimal.mul_int / Decimal.mul / Decimal.div & Rounding Modes
+  // ==========================================================================
+
+  private extractDecimalScale(expr: Expr, ty: Ty | undefined): number {
+    if (ty?.kind === "Decimal53" || ty?.kind === "DecimalBig") return ty.scale;
+    if (ty?.kind === "Domain" && (ty.base.kind === "Decimal53" || ty.base.kind === "DecimalBig")) {
+      return ty.base.scale;
+    }
+    if (expr.kind === "ParenExpr") return this.extractDecimalScale(expr.inner, ty);
+    if (expr.kind === "DecimalLitExpr") return expr.fracPart.length;
+    if (expr.kind === "UnaryExpr" && expr.op === "-" && expr.operand.kind === "DecimalLitExpr") {
+      return expr.operand.fracPart.length;
+    }
+    throw new Error(`VCGen: cannot determine decimal scale for expression '${expr.kind}'`);
+  }
+
+  private extractRoundingModeExpr(expr: Expr): SmtRoundingMode | null {
+    if (expr.kind === "ParenExpr") return this.extractRoundingModeExpr(expr.inner);
+    let leaf: string | null = null;
+    if (expr.kind === "PathExpr") {
+      leaf = expr.path.segments[expr.path.segments.length - 1]!.name;
+    } else if (expr.kind === "VarExpr") {
+      leaf = expr.name;
+    }
+    if (leaf === "HalfEven" || leaf === "Floor" || leaf === "Ceil" || leaf === "Trunc") {
+      return leaf;
+    }
+    return null;
+  }
+
+  private tryExtractConstInt(expr: Expr): bigint | null {
+    if (expr.kind === "ParenExpr") return this.tryExtractConstInt(expr.inner);
+    if (expr.kind === "IntLitExpr") return BigInt(expr.digits);
+    if (expr.kind === "DecimalLitExpr") return BigInt(expr.intPart + expr.fracPart);
+    if (expr.kind === "UnaryExpr" && expr.op === "-") {
+      const inner = this.tryExtractConstInt(expr.operand);
+      return inner === null ? null : -inner;
+    }
+    return null;
+  }
+
+  private lowerSymbolicDivRound(
+    num: SmtExpr,
+    denom: SmtExpr,
+    modeExpr: Expr,
+    modeVal: SmtExpr,
+    prefix: string,
+  ): SmtExpr {
+    const litMode = this.extractRoundingModeExpr(modeExpr);
+    if (litMode !== null) {
+      return smtDivRoundVar(num, denom, litMode, prefix);
+    }
+    const dt = this.smt.getDatatypeInfo({ kind: "RoundingMode" });
+    const cHE = dt.ctors.get("HalfEven")!.smtCtor;
+    const cFl = dt.ctors.get("Floor")!.smtCtor;
+    const cCe = dt.ctors.get("Ceil")!.smtCtor;
+    return smtIte(
+      smtIsCtor(cHE, modeVal),
+      smtDivRoundVar(num, denom, "HalfEven", `${prefix}_he`),
+      smtIte(
+        smtIsCtor(cFl, modeVal),
+        smtDivRoundVar(num, denom, "Floor", `${prefix}_fl`),
+        smtIte(
+          smtIsCtor(cCe, modeVal),
+          smtDivRoundVar(num, denom, "Ceil", `${prefix}_ce`),
+          smtDivRoundVar(num, denom, "Trunc", `${prefix}_tr`),
+        ),
+      ),
+    );
+  }
+
+  private unpackDecimalCallArgs(
+    expr: CallExpr,
+    pipedFirst: { readonly expr: SmtExpr; readonly ty: Ty } | null,
+    isDiv: boolean,
+  ): {
+    readonly aExpr: Expr | null;
+    readonly aTy: Ty | undefined;
+    readonly bExpr: Expr;
+    readonly toExpr: Expr;
+    readonly roundExpr: Expr;
+  } {
+    const nonInv = expr.args.filter(
+      (a): a is Exclude<CallArg, { kind: "FoldInvariantArg" }> => a.kind !== "FoldInvariantArg",
+    );
+    let aExpr: Expr | null = null;
+    let bExpr: Expr | null = null;
+    let toExpr: Expr | null = null;
+    let roundExpr: Expr | null = null;
+    const positional: Expr[] = [];
+    for (const a of nonInv) {
+      if (a.kind === "NamedArg") {
+        const lbl = a.label.name;
+        if (lbl === "to") toExpr = a.value;
+        else if (lbl === "round") roundExpr = a.value;
+        else if (isDiv && lbl === "divisor") bExpr = a.value;
+        else positional.push(a.value);
+      } else {
+        positional.push(a.value);
+      }
+    }
+    let pIdx = 0;
+    if (pipedFirst === null) {
+      aExpr = positional[pIdx++] ?? null;
+    }
+    if (bExpr === null) bExpr = positional[pIdx++] ?? null;
+    if (toExpr === null) toExpr = positional[pIdx++] ?? null;
+    if (roundExpr === null) roundExpr = positional[pIdx++] ?? null;
+    if (bExpr === null || toExpr === null || roundExpr === null) {
+      throw new Error(`VCGen: invalid Decimal.${isDiv ? "div" : "mul"} arguments`);
+    }
+    return { aExpr, aTy: pipedFirst?.ty, bExpr, toExpr, roundExpr };
+  }
+
+  private computeDecimalMulOrDiv(
+    member: "mul" | "div",
+    a: SmtExpr,
+    scaleA: number,
+    b: SmtExpr,
+    bConst: bigint | null,
+    scaleB: number,
+    toScale: number,
+    roundExpr: Expr,
+    roundVal: SmtExpr,
+    prefix: string,
+  ): SmtExpr {
+    if (member === "mul") {
+      const prod = smtMul(a, b);
+      const scaleSum = scaleA + scaleB;
+      if (scaleSum === toScale) return prod;
+      if (scaleSum < toScale) {
+        return smtMul(prod, smtInt(smtPow10(toScale - scaleSum)));
+      }
+      const denom = smtPow10(scaleSum - toScale);
+      return this.lowerSymbolicDivRound(prod, smtInt(denom), roundExpr, roundVal, prefix);
+    }
+    const shift = toScale + scaleB - scaleA;
+    if (shift >= 0) {
+      const num = shift === 0 ? a : smtMul(a, smtInt(smtPow10(shift)));
+      const den = bConst !== null ? smtInt(bConst) : b;
+      return this.lowerSymbolicDivRound(num, den, roundExpr, roundVal, prefix);
+    }
+    const factor = smtPow10(-shift);
+    const den = bConst !== null ? smtInt(bConst * factor) : smtMul(b, smtInt(factor));
+    return this.lowerSymbolicDivRound(a, den, roundExpr, roundVal, prefix);
+  }
+
+  private lowerExecDecimalBuiltin(
+    expr: CallExpr,
+    member: string,
+    pipedFirst: { readonly expr: SmtExpr; readonly ty: Ty } | null,
+    env: ReadonlyMap<string, SmtExpr>,
+    pathCond: readonly SmtExpr[],
+    priorFails: readonly { readonly guard: readonly SmtExpr[]; readonly errVal: SmtExpr }[],
+  ): OutcomeStep {
+    const allFails = [...priorFails];
+    let curGuard = pathCond;
+    const evalOne = (e: Expr): SmtExpr | null => {
+      const s = this.lowerExecExpr(e, env, curGuard);
+      allFails.push(...s.failBranches);
+      if (s.normalVal === null) return null;
+      curGuard = s.normalGuard;
+      return s.normalVal;
+    };
+
+    const resTy = this.mod.exprTypes.get(expr);
+    if (member === "mul_int") {
+      const nonInv = expr.args.filter(
+        (a): a is Exclude<CallArg, { kind: "FoldInvariantArg" }> => a.kind !== "FoldInvariantArg",
+      );
+      const aVal = pipedFirst !== null ? pipedFirst.expr : evalOne(nonInv[0]!.value);
+      if (aVal === null) return { normalVal: null, normalGuard: curGuard, failBranches: allFails };
+      const nVal = evalOne(nonInv[pipedFirst !== null ? 0 : 1]!.value);
+      if (nVal === null) return { normalVal: null, normalGuard: curGuard, failBranches: allFails };
+      const res = smtMul(aVal, nVal);
+      this.emitBaseRepOverflowVc(res, resTy, curGuard, expr.span, "Decimal.mul_int");
+      return { normalVal: res, normalGuard: curGuard, failBranches: allFails };
+    }
+
+    if (member === "mul" || member === "div") {
+      const argsInfo = this.unpackDecimalCallArgs(expr, pipedFirst, member === "div");
+      const aVal = pipedFirst !== null ? pipedFirst.expr : evalOne(argsInfo.aExpr!);
+      if (aVal === null) return { normalVal: null, normalGuard: curGuard, failBranches: allFails };
+      const bVal = evalOne(argsInfo.bExpr);
+      if (bVal === null) return { normalVal: null, normalGuard: curGuard, failBranches: allFails };
+      const toVal = evalOne(argsInfo.toExpr);
+      if (toVal === null) return { normalVal: null, normalGuard: curGuard, failBranches: allFails };
+      const roundVal = evalOne(argsInfo.roundExpr);
+      if (roundVal === null) return { normalVal: null, normalGuard: curGuard, failBranches: allFails };
+
+      const toScaleBig = this.tryExtractConstInt(argsInfo.toExpr);
+      if (toScaleBig === null || toScaleBig < 0n || toScaleBig > 18n) {
+        throw new Error(`VCGen: Decimal.${member} requires a constant 'to' scale in 0..=18`);
+      }
+      const scaleA = this.extractDecimalScale(
+        argsInfo.aExpr ?? expr,
+        pipedFirst !== null ? argsInfo.aTy : this.mod.exprTypes.get(argsInfo.aExpr!),
+      );
+      const scaleB = this.extractDecimalScale(argsInfo.bExpr, this.mod.exprTypes.get(argsInfo.bExpr));
+      const bConst = this.tryExtractConstInt(argsInfo.bExpr);
+
+      if (member === "div") {
+        this.emitVc(
+          "DivByZero",
+          "Decimal.div divisor must be non-zero",
+          curGuard,
+          smtNot(smtEq(bVal, smtInt(0n))),
+          expr.span,
+        );
+      }
+
+      const rawRes = this.computeDecimalMulOrDiv(
+        member,
+        aVal,
+        scaleA,
+        bVal,
+        bConst,
+        scaleB,
+        Number(toScaleBig),
+        argsInfo.roundExpr,
+        roundVal,
+        this.smt.freshName(member === "mul" ? "__dmul" : "__ddiv"),
+      );
+      const res = this.bindSsa(member === "mul" ? "dmul" : "ddiv", rawRes, resTy ?? { kind: "Decimal53", scale: Number(toScaleBig) }, curGuard);
+      this.emitBaseRepOverflowVc(res, resTy, curGuard, expr.span, `Decimal.${member}`);
+      return { normalVal: res, normalGuard: curGuard, failBranches: allFails };
+    }
+
+    throw new Error(`VCGen: unsupported Decimal.${member} in Phase 0B`);
+  }
+
+  private lowerContractDecimalBuiltin(
+    expr: CallExpr,
+    member: string,
+    pipedFirst: { readonly expr: SmtExpr; readonly ty: Ty } | null,
+    env: ReadonlyMap<string, SmtExpr>,
+    pathCond: readonly SmtExpr[],
+    emitWd: boolean,
+    overrideModName: string | undefined,
+    activeMod: CheckedModule,
+    axiomSink: SmtExpr[] | null,
+  ): SmtExpr {
+    const evalOne = (e: Expr): SmtExpr =>
+      this.lowerContractExprImpl(e, env, pathCond, emitWd, overrideModName, axiomSink);
+
+    if (member === "mul_int") {
+      const nonInv = expr.args.filter(
+        (a): a is Exclude<CallArg, { kind: "FoldInvariantArg" }> => a.kind !== "FoldInvariantArg",
+      );
+      const aVal = pipedFirst !== null ? pipedFirst.expr : evalOne(nonInv[0]!.value);
+      const nVal = evalOne(nonInv[pipedFirst !== null ? 0 : 1]!.value);
+      return smtMul(aVal, nVal);
+    }
+
+    if (member === "mul" || member === "div") {
+      const argsInfo = this.unpackDecimalCallArgs(expr, pipedFirst, member === "div");
+      const aVal = pipedFirst !== null ? pipedFirst.expr : evalOne(argsInfo.aExpr!);
+      const bVal = evalOne(argsInfo.bExpr);
+      const roundVal = evalOne(argsInfo.roundExpr);
+      const toScaleBig = this.tryExtractConstInt(argsInfo.toExpr);
+      if (toScaleBig === null || toScaleBig < 0n || toScaleBig > 18n) {
+        throw new Error(`VCGen(contract): Decimal.${member} requires a constant 'to' scale in 0..=18`);
+      }
+      const scaleA = this.extractDecimalScale(
+        argsInfo.aExpr ?? expr,
+        pipedFirst !== null ? argsInfo.aTy : activeMod.exprTypes.get(argsInfo.aExpr!),
+      );
+      const scaleB = this.extractDecimalScale(argsInfo.bExpr, activeMod.exprTypes.get(argsInfo.bExpr));
+      const bConst = this.tryExtractConstInt(argsInfo.bExpr);
+
+      if (member === "div" && emitWd) {
+        this.emitVc(
+          "ContractWD",
+          "contract Decimal.div divisor must be non-zero",
+          pathCond,
+          smtNot(smtEq(bVal, smtInt(0n))),
+          expr.span,
+        );
+      }
+
+      return this.computeDecimalMulOrDiv(
+        member,
+        aVal,
+        scaleA,
+        bVal,
+        bConst,
+        scaleB,
+        Number(toScaleBig),
+        argsInfo.roundExpr,
+        roundVal,
+        this.smt.freshName(member === "mul" ? "__cdmul" : "__cddiv"),
+      );
+    }
+
+    throw new Error(`VCGen(contract): unsupported Decimal.${member} in Phase 0B`);
+  }
+
+  // ==========================================================================
+  // Commit 14: Array.fold (inline invariant) & Array.sum_by / prefix_sum_by
+  // ==========================================================================
+
+  private collectLambdaFreeVars(lam: LambdaExpr): string[] {
+    const bound = new Set<string>(lam.params.map((p) => p.name.name));
+    const free = new Set<string>();
+    const visit = (e: Expr, local: Set<string>): void => {
+      switch (e.kind) {
+        case "VarExpr":
+          if (!local.has(e.name)) free.add(e.name);
+          return;
+        case "ParenExpr":
+          visit(e.inner, local);
+          return;
+        case "UnaryExpr":
+          visit(e.operand, local);
+          return;
+        case "BinaryExpr":
+          visit(e.left, local);
+          visit(e.right, local);
+          return;
+        case "PipeExpr":
+          visit(e.left, local);
+          visit(e.right, local);
+          return;
+        case "FieldExpr":
+        case "TupleIndexExpr":
+        case "TryPropagateExpr":
+          visit(e.target, local);
+          return;
+        case "IndexExpr":
+          visit(e.target, local);
+          visit(e.index, local);
+          return;
+        case "TupleExpr":
+        case "ArrayExpr":
+          for (const el of e.elements) visit(el, local);
+          return;
+        case "RecordLitExpr":
+        case "StructLitExpr":
+          if (e.spread !== null) visit(e.spread, local);
+          for (const f of e.fields) visit(f.value, local);
+          return;
+        case "CallExpr":
+          visit(e.callee, local);
+          for (const a of e.args) {
+            if (a.kind === "FoldInvariantArg") continue;
+            visit(a.value, local);
+          }
+          return;
+        case "IfExpr":
+          visit(e.condition, local);
+          visit(e.thenBranch, local);
+          if (e.elseBranch !== null) visit(e.elseBranch, local);
+          return;
+        case "LambdaExpr": {
+          const inner = new Set(local);
+          for (const p of e.params) inner.add(p.name.name);
+          visit(e.body, inner);
+          return;
+        }
+        case "BlockExpr": {
+          const inner = new Set(local);
+          for (const st of e.stmts) {
+            if (st.kind === "LetStmt") {
+              visit(st.value, inner);
+              if (st.pattern.kind === "VarPat") inner.add(st.pattern.name.name);
+            } else {
+              visit(st.expr, inner);
+            }
+          }
+          if (e.tail !== null) visit(e.tail, inner);
+          return;
+        }
+        default:
+          return;
+      }
+    };
+    visit(lam.body, bound);
+    return [...free].sort();
+  }
+
+  /** Alpha-canonical de Bruijn key for a lambda so `sum_by(xs, fn(x)=>...)` matches `prefix_sum_by(xs, i, fn(y)=>...)`. */
+  private canonicalLambdaKey(lam: LambdaExpr, arrTy: Extract<Ty, { kind: "Array" }>): string {
+    const paramNames = new Map<string, string>();
+    lam.params.forEach((p, i) => paramNames.set(p.name.name, `$${i}`));
+    const norm = (e: Expr): string => {
+      switch (e.kind) {
+        case "ParenExpr":
+          return norm(e.inner);
+        case "IntLitExpr":
+          return `Int(${e.digits})`;
+        case "DecimalLitExpr":
+          return `Dec(${BigInt(e.intPart + e.fracPart)}@${e.fracPart.length})`;
+        case "BoolLitExpr":
+          return `Bool(${e.value})`;
+        case "VarExpr":
+          return paramNames.get(e.name) ?? `FV(${e.name})`;
+        case "PathExpr":
+          return `P(${e.path.segments.map((s) => s.name).join(".")})`;
+        case "UnaryExpr":
+          return `(${e.op} ${norm(e.operand)})`;
+        case "BinaryExpr":
+          return `(${e.op} ${norm(e.left)} ${norm(e.right)})`;
+        case "FieldExpr":
+          return `(field ${norm(e.target)} ${e.field.name})`;
+        case "TupleIndexExpr":
+          return `(tidx ${norm(e.target)} ${e.index})`;
+        case "IndexExpr":
+          return `(idx ${norm(e.target)} ${norm(e.index)})`;
+        case "CallExpr": {
+          // Strip transparent domain conversion wrappers `D.from_decimal(x)` / `D.from_int(x)`
+          if (e.callee.kind === "FieldExpr" && e.callee.target.kind === "PathExpr") {
+            const member = e.callee.field.name;
+            if (
+              (member === "from_decimal" || member === "from_int") &&
+              this.resolveDomainDef(e.callee.target.path.segments.map((s) => s.name)) !== null &&
+              e.args.length === 1 &&
+              e.args[0]!.kind !== "FoldInvariantArg"
+            ) {
+              return norm(e.args[0]!.value);
+            }
+          }
+          const args = e.args
+            .map((a) =>
+              a.kind === "PositionalArg"
+                ? norm(a.value)
+                : a.kind === "NamedArg"
+                  ? `${a.label.name}:${norm(a.value)}`
+                  : "",
+            )
+            .join(" ");
+          return `(call ${norm(e.callee)} ${args})`;
+        }
+        case "IfExpr":
+          return `(if ${norm(e.condition)} ${norm(e.thenBranch)} ${e.elseBranch ? norm(e.elseBranch) : "U"})`;
+        default: {
+          let uid = this.unknownLambdaNodeIds.get(e);
+          if (uid === undefined) {
+            uid = this.unknownLambdaNodeSeq++;
+            this.unknownLambdaNodeIds.set(e, uid);
+          }
+          return `${e.kind}#${uid}`;
+        }
+      }
+    };
+    return `${this.smt.tyKey(arrTy)}::${norm(lam.body)}`;
+  }
+
+  private readonly unknownLambdaNodeIds = new WeakMap<object, number>();
+  private unknownLambdaNodeSeq = 1;
+
+  private emitPrefixSumBaseAxiom(
+    ufName: string,
+    arrExpr: SmtExpr,
+    freeVarExprs: readonly SmtExpr[],
+    axiomSink: SmtExpr[] | null,
+  ): void {
+    const key = `${ufName}::${serializeExpr(arrExpr)}::${freeVarExprs.map(serializeExpr).join(",")}`;
+    if (this.prefixBaseEmitted.has(key)) return;
+    this.prefixBaseEmitted.add(key);
+    const app0 = smtApp(ufName, arrExpr, smtInt(0n), ...freeVarExprs);
+    const sink = axiomSink ?? this.extraAssumptions;
+    sink.push(smtEq(app0, smtInt(0n)));
+  }
+
+  private lowerContractSumOrPrefixSum(
+    expr: CallExpr,
+    member: "sum_by" | "prefix_sum_by",
+    pipedFirst: { readonly expr: SmtExpr; readonly ty: Ty } | null,
+    env: ReadonlyMap<string, SmtExpr>,
+    pathCond: readonly SmtExpr[],
+    emitWd: boolean,
+    overrideModName: string | undefined,
+    activeMod: CheckedModule,
+    axiomSink: SmtExpr[] | null,
+  ): SmtExpr {
+    const nonInv = expr.args.filter(
+      (a): a is Exclude<CallArg, { kind: "FoldInvariantArg" }> => a.kind !== "FoldInvariantArg",
+    );
+    const offset = pipedFirst !== null ? -1 : 0;
+    const arrExpr =
+      pipedFirst !== null
+        ? pipedFirst.expr
+        : this.lowerContractExprImpl(nonInv[0]!.value, env, pathCond, emitWd, overrideModName, axiomSink);
+    const arrTy = (
+      pipedFirst !== null ? pipedFirst.ty : activeMod.exprTypes.get(nonInv[0]!.value)
+    ) as Extract<Ty, { kind: "Array" }>;
+    const info = this.smt.ensureArrayInfo(arrTy.element);
+
+    const countExpr: SmtExpr =
+      member === "sum_by"
+        ? smtApp(info.lenField, arrExpr)
+        : this.lowerContractExprImpl(nonInv[1 + offset]!.value, env, pathCond, emitWd, overrideModName, axiomSink);
+
+    const fnExpr = nonInv[(member === "sum_by" ? 1 : 2) + offset]!.value;
+    if (fnExpr.kind !== "LambdaExpr") {
+      throw new Error(`VCGen(contract): Array.${member} expects a literal lambda`);
+    }
+
+    const freeVarNames = this.collectLambdaFreeVars(fnExpr).filter((n) => env.has(n));
+    const freeVarExprs = freeVarNames.map((n) => env.get(n)!);
+    const capturedSorts = freeVarExprs.map((e) => this.smt.inferExprSort(e));
+    const lamKey = this.canonicalLambdaKey(fnExpr, arrTy);
+    const ufName = this.smt.ensurePrefixSumFn(smtSort(info.sortName), capturedSorts, lamKey);
+
+    this.emitPrefixSumBaseAxiom(ufName, arrExpr, freeVarExprs, this.extraAssumptions);
+
+    if (this.activePrefixUses !== null) {
+      this.activePrefixUses.push({
+        ufName,
+        arrExpr,
+        arrTy,
+        lambda: fnExpr,
+        activeMod,
+        freeVarNames,
+        freeVarExprs,
+      });
+    }
+
+    return smtApp(ufName, arrExpr, countExpr, ...freeVarExprs);
+  }
+
+  /**
+   * Commit 14: Inductive VC lowering for `Array.fold(items, init: ..., invariant (i, acc) => ..., step: ...)`.
+   * Proves base case `inv(0, init)`, inductive step safety & preservation `inv(i, acc) => inv(i + 1, step(acc, xs[i]))`
+   * with quantifier-free ground `prefix_sum_by` step axioms, and assumes `inv(len(xs), foldRes)` post-loop!
+   */
+  private lowerExecArrayFold(
+    expr: CallExpr,
+    pipedFirst: { readonly expr: SmtExpr; readonly ty: Ty } | null,
+    env: ReadonlyMap<string, SmtExpr>,
+    pathCond: readonly SmtExpr[],
+    priorFails: readonly { readonly guard: readonly SmtExpr[]; readonly errVal: SmtExpr }[],
+  ): OutcomeStep {
+    const allFails = [...priorFails];
+    let curGuard = pathCond;
+
+    let itemsExprNode: Expr | null = null;
+    let initExprNode: Expr | null = null;
+    let invArg: FoldInvariantArg | null = null;
+    let stepExprNode: Expr | null = null;
+    const positional: Expr[] = [];
+    for (const a of expr.args) {
+      if (a.kind === "FoldInvariantArg") {
+        invArg = a;
+      } else if (a.kind === "NamedArg") {
+        if (a.label.name === "init") initExprNode = a.value;
+        else if (a.label.name === "step") stepExprNode = a.value;
+        else positional.push(a.value);
+      } else {
+        positional.push(a.value);
+      }
+    }
+    let pIdx = 0;
+    if (pipedFirst === null) itemsExprNode = positional[pIdx++] ?? null;
+    if (initExprNode === null) initExprNode = positional[pIdx++] ?? null;
+    if (stepExprNode === null) stepExprNode = positional[pIdx++] ?? null;
+    if (initExprNode === null || stepExprNode === null) {
+      throw new Error("VCGen: invalid Array.fold arguments");
+    }
+
+    let arrVal: SmtExpr;
+    let arrTy: Extract<Ty, { kind: "Array" }>;
+    if (pipedFirst !== null) {
+      arrVal = pipedFirst.expr;
+      arrTy = pipedFirst.ty as Extract<Ty, { kind: "Array" }>;
+    } else {
+      const arrStep = this.lowerExecExpr(itemsExprNode!, env, curGuard);
+      allFails.push(...arrStep.failBranches);
+      if (arrStep.normalVal === null) {
+        return { normalVal: null, normalGuard: curGuard, failBranches: allFails };
+      }
+      arrVal = arrStep.normalVal;
+      curGuard = arrStep.normalGuard;
+      arrTy = this.mod.exprTypes.get(itemsExprNode!) as Extract<Ty, { kind: "Array" }>;
+    }
+
+    const initStep = this.lowerExecExpr(initExprNode, env, curGuard);
+    allFails.push(...initStep.failBranches);
+    if (initStep.normalVal === null) {
+      return { normalVal: null, normalGuard: curGuard, failBranches: allFails };
+    }
+    const initVal = initStep.normalVal;
+    curGuard = initStep.normalGuard;
+
+    if (stepExprNode.kind !== "LambdaExpr" || stepExprNode.params.length !== 2) {
+      throw new Error("VCGen: Array.fold step must be a 2-parameter lambda");
+    }
+
+    const foldResTy = this.mod.exprTypes.get(expr)!;
+    const accTy = foldResTy;
+    const arrInfo = this.smt.ensureArrayInfo(arrTy.element);
+    const lenExpr = smtApp(arrInfo.lenField, arrVal);
+
+    // Check base `init` narrows into `accTy` if `accTy` is a Domain (and not already checked)
+    if (
+      accTy.kind === "Domain" &&
+      !accTy.unnarrowed &&
+      !this.isDomainAlreadyChecked(initVal, domainIdentity(accTy), curGuard)
+    ) {
+      this.emitDomainNarrowingVc(initVal, accTy, curGuard, initExprNode.span);
+    }
+
+    // 1. Base case: `inv(0, init)` + WD
+    if (invArg !== null) {
+      const idxName = invArg.params[0]!.name;
+      const accName = invArg.params[1]!.name;
+      const baseInvEnv = new Map(env);
+      if (idxName !== "_") baseInvEnv.set(idxName, smtInt(0n));
+      if (accName !== "_") baseInvEnv.set(accName, initVal);
+      const baseInvSmt = this.lowerContractExpr(invArg.body, baseInvEnv, curGuard);
+      this.emitVc(
+        "LoopInvariant",
+        "Array.fold invariant holds at base case (i = 0, init)",
+        curGuard,
+        baseInvSmt,
+        invArg.span,
+      );
+    }
+
+    // 2. Inductive step: fresh `i` (`0 <= i < len(xs)`), fresh `acc` (`inv(i, acc)`), `elem = xs[i]`
+    const iSymName = this.smt.freshName("fold_i");
+    const accSymName = this.smt.freshName("fold_acc");
+    this.smt.addDecl({ kind: "DeclareConst", name: iSymName, sort: SMT_INT });
+    this.smt.addDecl({ kind: "DeclareConst", name: accSymName, sort: this.smt.ensureSort(accTy) });
+    const iExpr = smtSym(iSymName);
+    const accExpr = smtSym(accSymName);
+    const elemExpr = smtSelect(smtApp(arrInfo.dataField, arrVal), iExpr);
+
+    const stepAssumptions: SmtExpr[] = [
+      smtGe(iExpr, smtInt(0n)),
+      smtLt(iExpr, lenExpr),
+    ];
+    this.collectValueAssumptions(accExpr, accTy, stepAssumptions);
+    this.collectValueAssumptions(elemExpr, arrTy.element, stepAssumptions);
+
+    const prefixUses: NonNullable<FnVcGenerator["activePrefixUses"]> = [];
+    const prevCollector = this.activePrefixUses;
+    this.activePrefixUses = prefixUses;
+
+    try {
+      if (invArg !== null) {
+        const idxName = invArg.params[0]!.name;
+        const accName = invArg.params[1]!.name;
+        const stepInvEnv = new Map(env);
+        if (idxName !== "_") stepInvEnv.set(idxName, iExpr);
+        if (accName !== "_") stepInvEnv.set(accName, accExpr);
+        const invI = this.lowerContractExprPure(invArg.body, stepInvEnv, undefined, stepAssumptions);
+        stepAssumptions.push(invI);
+      }
+
+      const stepPathCond: readonly SmtExpr[] = [...curGuard, ...stepAssumptions];
+      const stepBodyEnv = new Map(env);
+      const stepAccParam = stepExprNode.params[0]!.name.name;
+      const stepElemParam = stepExprNode.params[1]!.name.name;
+      if (stepAccParam !== "_") stepBodyEnv.set(stepAccParam, accExpr);
+      if (stepElemParam !== "_") stepBodyEnv.set(stepElemParam, elemExpr);
+
+      const stepOut = this.lowerExecExpr(stepExprNode.body, stepBodyEnv, stepPathCond);
+      if (stepOut.failBranches.length > 0) {
+        throw new Error("VCGen: fallible Array.fold step body is unsupported in Phase 0B (fail-closed)");
+      }
+      if (stepOut.normalVal !== null) {
+        const nextAcc = stepOut.normalVal;
+        if (
+          accTy.kind === "Domain" &&
+          !accTy.unnarrowed &&
+          !this.isDomainAlreadyChecked(nextAcc, domainIdentity(accTy), stepOut.normalGuard)
+        ) {
+          this.emitDomainNarrowingVc(nextAcc, accTy, stepOut.normalGuard, stepExprNode.body.span);
+        }
+
+        if (invArg !== null) {
+          const idxName = invArg.params[0]!.name;
+          const accName = invArg.params[1]!.name;
+          const nextInvEnv = new Map(env);
+          if (idxName !== "_") nextInvEnv.set(idxName, smtAdd(iExpr, smtInt(1n)));
+          if (accName !== "_") nextInvEnv.set(accName, nextAcc);
+
+          const invNext = this.lowerContractExpr(invArg.body, nextInvEnv, stepOut.normalGuard);
+
+          // Ground one-step prefix_sum_by axioms for every UF referenced in inv(i) / inv(i + 1)!
+          const emittedStepKeys = new Set<string>();
+          const indGuardWithAxioms: SmtExpr[] = [...stepOut.normalGuard];
+          for (const use of prefixUses) {
+            const key = `${use.ufName}::${serializeExpr(use.arrExpr)}::${use.freeVarExprs.map(serializeExpr).join(",")}`;
+            if (emittedStepKeys.has(key)) continue;
+            emittedStepKeys.add(key);
+
+            const useArrInfo = this.smt.ensureArrayInfo(use.arrTy.element);
+            const useElem = smtSelect(smtApp(useArrInfo.dataField, use.arrExpr), iExpr);
+            const sameArr = serializeExpr(use.arrExpr) === serializeExpr(arrVal);
+            const inUseBounds = smtAnd([
+              smtGe(iExpr, smtInt(0n)),
+              smtLt(iExpr, smtApp(useArrInfo.lenField, use.arrExpr)),
+            ]);
+            const termAssumptions: SmtExpr[] = [];
+            this.collectValueAssumptions(useElem, use.arrTy.element, termAssumptions);
+            const lamEnv = new Map<string, SmtExpr>();
+            for (let fi = 0; fi < use.freeVarNames.length; fi++) {
+              lamEnv.set(use.freeVarNames[fi]!, use.freeVarExprs[fi]!);
+            }
+            const pName = use.lambda.params[0]!.name.name;
+            if (pName !== "_") lamEnv.set(pName, useElem);
+            const termAxioms: SmtExpr[] = [];
+            const termExpr = this.lowerContractExprPure(
+              use.lambda.body,
+              lamEnv,
+              use.activeMod.iface.moduleName,
+              termAxioms,
+            );
+            const sumI = smtApp(use.ufName, use.arrExpr, iExpr, ...use.freeVarExprs);
+            const sumNext = smtApp(use.ufName, use.arrExpr, smtAdd(iExpr, smtInt(1n)), ...use.freeVarExprs);
+            const stepEq = smtEq(sumNext, smtAdd(sumI, termExpr));
+            if (sameArr) {
+              indGuardWithAxioms.push(...termAssumptions, ...termAxioms, stepEq);
+            } else {
+              indGuardWithAxioms.push(
+                smtImplies(inUseBounds, smtAnd([...termAssumptions, ...termAxioms, stepEq])),
+              );
+            }
+          }
+
+          this.emitVc(
+            "LoopInvariant",
+            "Array.fold invariant preserved across step (i -> i + 1)",
+            indGuardWithAxioms,
+            invNext,
+            invArg.span,
+          );
+        }
+      }
+    } finally {
+      this.activePrefixUses = prevCollector;
+    }
+
+    // 3. Post-loop: fresh `fold_res` assuming type/domain assumptions AND `inv(len(xs), fold_res)`!
+    const resName = this.smt.freshName("fold_res");
+    this.smt.addDecl({ kind: "DeclareConst", name: resName, sort: this.smt.ensureSort(foldResTy) });
+    const resSym = smtSym(resName);
+
+    const postAssumptions: SmtExpr[] = [];
+    this.collectValueAssumptions(resSym, foldResTy, postAssumptions);
+    if (invArg !== null) {
+      const idxName = invArg.params[0]!.name;
+      const accName = invArg.params[1]!.name;
+      const postInvEnv = new Map(env);
+      if (idxName !== "_") postInvEnv.set(idxName, lenExpr);
+      if (accName !== "_") postInvEnv.set(accName, resSym);
+      postAssumptions.push(this.lowerContractExprPure(invArg.body, postInvEnv, undefined, postAssumptions));
+    }
+    if (postAssumptions.length > 0) {
+      const conj = smtAnd(postAssumptions);
+      this.extraAssumptions.push(curGuard.length === 0 ? conj : smtImplies(smtAnd(curGuard), conj));
+    }
+
+    return { normalVal: resSym, normalGuard: curGuard, failBranches: allFails };
   }
 
   private lowerTextBuiltin(member: string, args: readonly SmtExpr[]): SmtExpr {
