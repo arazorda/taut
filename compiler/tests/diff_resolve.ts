@@ -339,6 +339,40 @@ function buildCases(): ProjectCase[] {
       expectOk: false,
       expectedErrorCode: "PrivateSymbolAccess",
     },
+    {
+      id: "neg/private-foreign-fn-access",
+      files: {
+        "src/Other.tt": "module Other\nlevel L1\nrealm server\n\nforeign npm \"pg\" as Pg\nforeign fn Pg.query(x: Int) -> Int\n",
+        "src/App.tt": "module App\nlevel L1\nrealm server\n\nimport Other\n\npub fn go() -> Int = { Other.Pg.query(x: 1) }\n",
+      },
+      expectOk: false,
+      expectedErrorCode: "PrivateSymbolAccess",
+    },
+    {
+      id: "pos/overlapping-module-prefix",
+      files: {
+        "src/A.tt": "module A\nlevel L1\nrealm shared\n\ntype B = | Bx\n",
+        "src/A/B.tt": "module A.B\nlevel L1\nrealm shared\n\npub fn foo() -> Int = { 1 }\n",
+        "src/App.tt": "module App\nlevel L1\nrealm shared\n\nimport A\nimport A.B\n\npub fn go() -> Int = { A.B.foo() }\n",
+      },
+      expectOk: true,
+    },
+    {
+      id: "pos/cap-multi-realm-client-server",
+      files: {
+        "src/Cli.tt": "module Cli\nlevel L1\nrealm client\n\npub cap HostIntl in realm client | server\n",
+        "src/Srv.tt": "module Srv\nlevel L1\nrealm server\n\npub cap HostIntl in realm client | server\n",
+      },
+      expectOk: true,
+    },
+    {
+      id: "neg/cap-multi-realm-in-shared",
+      files: {
+        "src/Shd.tt": "module Shd\nlevel L1\nrealm shared\n\npub cap HostIntl in realm client | server\n",
+      },
+      expectOk: false,
+      expectedErrorCode: "RealmViolation",
+    },
   ];
 }
 

@@ -45,6 +45,9 @@ pub struct CheckCtx {
     pub file: str,
     pub ast: taut_syntax.Ast,
     pub scopes: Vec<ScopeFrame>,
+    pub local_map: std.Map<str, u32>,
+    pub infer_binds: std.Map<u32, u32>,
+    pub builder_elem_tys: std.Map<u32, u32>,
     pub in_contract: bool,
     pub in_ensures: bool,
     pub in_invariant: bool,
@@ -60,6 +63,7 @@ pub struct CheckCtx {
     pub has_ret_ty: bool,
     pub expected_ret: TypeId,
     pub current_fails: Vec<str>,
+    pub current_fails_defs: Vec<DefId>,
     pub current_uses: Vec<str>,
     pub has_uses_clause: bool,
     pub where_bounds: std.Map<u32, u8>,
@@ -93,7 +97,13 @@ pub fn CheckCtx.push_scope(mut ctx: CheckCtx) {
 pub fn CheckCtx.pop_scope(mut ctx: CheckCtx) {
     let n: u64 = ctx.scopes.len()
     if n > 0u64 {
-        ctx.scopes.truncate(n - 1u64)
+        let last: u64 = n - 1u64
+        let ni: u64 = 0u64
+        while ni < ctx.scopes[last].names.len() {
+            let _ = ctx.local_map.remove(ctx.scopes[last].names[ni].clone())
+            ni = ni + 1u64
+        }
+        ctx.scopes.truncate(last)
     }
 }
 
@@ -106,19 +116,10 @@ pub fn CheckCtx.bind_local(
     if name == "_" {
         return
     }
-    // Check shadowing across active scopes (SPEC §2.2.1: zero variable shadowing).
-    let si: u64 = 0u64
-    while si < ctx.scopes.len() {
-        let sc: view ScopeFrame = ctx.scopes[si]
-        let ni: u64 = 0u64
-        while ni < sc.names.len() {
-            if sc.names[ni] == name {
-                ctx.env.push_diag("VariableShadowingForbidden", ctx.file, sp.line, sp.col, "Variable '${name}' shadows an existing binding in scope")
-                return
-            }
-            ni = ni + 1u64
-        }
-        si = si + 1u64
+    // O(1) shadowing check across all active scopes (SPEC §2.2.1: zero variable shadowing).
+    if ctx.local_map.contains(name.to_owned()) {
+        ctx.env.push_diag("VariableShadowingForbidden", ctx.file, sp.line, sp.col, "Variable '${name}' shadows an existing binding in scope")
+        return
     }
     if ctx.scopes.len() == 0u64 {
         ctx.push_scope()
@@ -126,22 +127,14 @@ pub fn CheckCtx.bind_local(
     let last: u64 = ctx.scopes.len() - 1u64
     ctx.scopes[last].names.push(name.to_owned())
     ctx.scopes[last].types.push(ty)
+    ctx.local_map.insert(name.to_owned(), ty.raw)
 }
 
 pub fn CheckCtx.lookup_local(ctx: CheckCtx, name: view str) -> Option<TypeId> {
-    let si: u64 = ctx.scopes.len()
-    while si > 0u64 {
-        si = si - 1u64
-        let sc: view ScopeFrame = ctx.scopes[si]
-        let ni: u64 = sc.names.len()
-        while ni > 0u64 {
-            ni = ni - 1u64
-            if sc.names[ni] == name {
-                return Option.Some(sc.types[ni])
-            }
-        }
+    match ctx.local_map.get_view_str(name) {
+        Option.Some(v) => Option.Some(TypeId { raw: v.to_owned() }),
+        Option.None => Option.None,
     }
-    Option.None
 }
 
 pub fn CheckCtx.diag(
@@ -173,16 +166,28 @@ pub fn CheckCtx.alloc_region(mut ctx: CheckCtx) -> u32 {
     ctx.next_builder_region
 }
 
-pub fn CheckCtx.is_error_in_current_fails(ctx: CheckCtx, err_name: view str) -> bool {
+pub fn CheckCtx.is_error_def_in_current_fails(ctx: CheckCtx, err_def: DefId) -> bool {
     let i: u64 = 0u64
-    while i < ctx.current_fails.len() {
-        let f: view str = ctx.current_fails[i]
-        if f == err_name || taut_core.module_leaf_name(f) == taut_core.module_leaf_name(err_name) {
+    while i < ctx.current_fails_defs.len() {
+        if ctx.current_fails_defs[i].raw == err_def.raw {
             return true
         }
         i = i + 1u64
     }
     false
+}
+
+pub fn CheckCtx.is_error_in_current_fails(ctx: CheckCtx, err_name: view str) -> bool {
+    // Check `fails` error set using full `DefId` (prevents `B.Mod.boom()?` matching `A.Mod.Err` on bare leaf name collision!).
+    let ok: bool = false
+    let i: u64 = 0u64
+    while i < ctx.current_fails.len() {
+        if ctx.current_fails[i] == err_name {
+            return true
+        }
+        i = i + 1u64
+    }
+    ok
 }
 
 pub fn CheckCtx.has_capability(ctx: CheckCtx, cap_name: view str) -> bool {
@@ -234,6 +239,18 @@ pub fn CheckCtx.check_assign(
     sp: taut_syntax.NodeSpan,
     reason: view str,
 ) -> bool {
+    let seen: std.Set<u64> = std.Set.new()
+    ctx.check_assign_memo(expected, actual, sp, reason, mut seen)
+}
+
+fn CheckCtx.check_assign_memo(
+    mut ctx: CheckCtx,
+    expected: TypeId,
+    actual: TypeId,
+    sp: taut_syntax.NodeSpan,
+    reason: view str,
+    mut seen: std.Set<u64>,
+) -> bool {
     if expected.raw == NO_TYPE || actual.raw == NO_TYPE {
         return true
     }
@@ -244,16 +261,73 @@ pub fn CheckCtx.check_assign(
     }
     let ka: TypeKind = ctx.env.pool.kind(actual)
     let ke: TypeKind = ctx.env.pool.kind(expected)
+    let is_dom_pair: bool = match ke {
+        TypeKind.Domain { def: _, unnarrowed: _ } => match ka { TypeKind.Domain { def: _, unnarrowed: _ } => true, _ => false },
+        _ => false,
+    }
+    if !is_dom_pair {
+        let pk: u64 = (expected.raw.to_u64() << 32u64) | actual.raw.to_u64()
+        if seen.contains(pk) {
+            return true
+        }
+        let _ = seen.insert(pk)
+    }
     if ka == TypeKind.Never {
         return true
     }
-    // Inference type variables accept any type without spurious mismatches.
+    // Follow & bind inference type variables (`f-build-infer-launder`, `f-empty-array-launder`, `f-lambda-untyped-launder`).
     match ke {
-        TypeKind.TypeVar { id: _, is_infer } => { if is_infer { return true } },
+        TypeKind.TypeVar { id: eid, is_infer } => {
+            if is_infer {
+                let resolved: Option<view u32> = ctx.infer_binds.get_view(eid)
+                match resolved {
+                    Option.Some(bv) => {
+                        let bound_ty = TypeId { raw: bv.to_owned() }
+                        return ctx.check_assign_memo(bound_ty, actual, sp, reason, mut seen)
+                    },
+                    Option.None => {
+                        let is_act_infer: bool = match ka {
+                            TypeKind.TypeVar { id: aid, is_infer: ai } => {
+                                if ai {
+                                    match ctx.infer_binds.get_view(aid) {
+                                        Option.Some(abv) => {
+                                            ctx.infer_binds.insert(eid, abv.to_owned())
+                                            return true
+                                        },
+                                        Option.None => true,
+                                    }
+                                } else { false }
+                            },
+                            _ => false,
+                        }
+                        if !is_act_infer && ka != TypeKind.Never && ka != TypeKind.ErrorTy {
+                            ctx.infer_binds.insert(eid, actual.raw)
+                        }
+                        return true
+                    },
+                }
+            }
+        },
         _ => {},
     }
     match ka {
-        TypeKind.TypeVar { id: _, is_infer } => { if is_infer { return true } },
+        TypeKind.TypeVar { id: aid, is_infer } => {
+            if is_infer {
+                let resolved: Option<view u32> = ctx.infer_binds.get_view(aid)
+                match resolved {
+                    Option.Some(bv) => {
+                        let bound_ty = TypeId { raw: bv.to_owned() }
+                        return ctx.check_assign_memo(expected, bound_ty, sp, reason, mut seen)
+                    },
+                    Option.None => {
+                        if ke != TypeKind.Never && ke != TypeKind.ErrorTy {
+                            ctx.infer_binds.insert(aid, expected.raw)
+                        }
+                        return true
+                    },
+                }
+            }
+        },
         _ => {},
     }
     if ke == TypeKind.Text && ka == TypeKind.StaticText {
@@ -287,20 +361,26 @@ pub fn CheckCtx.check_assign(
     }
     match ka {
         TypeKind.Opaque { def: adef, args: _ } => {
-            let oi: u64 = 0u64
-            while oi < ctx.env.opaques.len() {
-                let op: view OpaqueInfo = ctx.env.opaques[oi]
-                if op.def.raw == adef.raw {
-                    if op.mod_idx != ctx.mod_idx {
-                        ctx.diag("OpaqueTypeEncapsulated", sp, "Opaque type '${op.name}' is encapsulated outside its defining module")
-                        return false
+            let same_opaque: bool = match ke {
+                TypeKind.Opaque { def: edef, args: _ } => edef.raw == adef.raw,
+                _ => false,
+            }
+            if !same_opaque {
+                let oi: u64 = 0u64
+                while oi < ctx.env.opaques.len() {
+                    let op: view OpaqueInfo = ctx.env.opaques[oi]
+                    if op.def.raw == adef.raw {
+                        if op.mod_idx != ctx.mod_idx {
+                            ctx.diag("OpaqueTypeEncapsulated", sp, "Opaque type '${op.name}' is encapsulated outside its defining module")
+                            return false
+                        }
+                        if !op.is_foreign && type_eq_strict(ctx.env.pool, op.base_ty, expected) && reason != "branch" && reason != "unannotated_branch" {
+                            return true
+                        }
+                        break
                     }
-                    if !op.is_foreign && type_eq_strict(ctx.env.pool, op.base_ty, expected) && reason != "branch" && reason != "unannotated_branch" {
-                        return true
-                    }
-                    break
+                    oi = oi + 1u64
                 }
-                oi = oi + 1u64
             }
         },
         _ => {},
@@ -311,7 +391,7 @@ pub fn CheckCtx.check_assign(
         TypeKind.ArrayBuilder { elem: ee, reg: _ } => {
             match ka {
                 TypeKind.ArrayBuilder { elem: ae, reg: _ } => {
-                    let ok: bool = ctx.check_assign(ee, ae, sp, reason)
+                    let ok: bool = ctx.check_assign_memo(ee, ae, sp, reason, mut seen)
                     let _ = merge_regions_into_expected(mut ctx.env.pool, expected, actual)
                     return ok
                 },
@@ -435,7 +515,7 @@ pub fn CheckCtx.check_assign(
                             while i < ee.len {
                                 let ei: TypeId = ctx.env.pool.id_at(ee, i)
                                 let ai: TypeId = ctx.env.pool.id_at(ae, i)
-                                if !ctx.check_assign(ei, ai, sp, "tuple_elem") {
+                                if !ctx.check_assign_memo(ei, ai, sp, "tuple_elem", mut seen) {
                                     ok = false
                                 }
                                 i = i + 1u32
@@ -448,7 +528,7 @@ pub fn CheckCtx.check_assign(
                 TypeKind.Array { elem: ee } => {
                     match ka {
                         TypeKind.Array { elem: ae } => {
-                            return ctx.check_assign(ee, ae, sp, "array_elem")
+                            return ctx.check_assign_memo(ee, ae, sp, "array_elem", mut seen)
                         },
                         _ => {},
                     }
@@ -470,7 +550,7 @@ pub fn CheckCtx.check_assign(
                                         ctx.diag("TypeMismatch", sp, "Implicit narrowing forbidden inside function wrapper: expected '${es}', got '${as_s}'")
                                         return false
                                     }
-                                    if !check_variance_arg(mut ctx, vkind, ev, av, sp, "struct_arg") {
+                                    if !check_variance_arg_memo(mut ctx, vkind, ev, av, sp, "struct_arg", mut seen) {
                                         ok = false
                                     }
                                     i = i + 1u32
@@ -498,7 +578,7 @@ pub fn CheckCtx.check_assign(
                                         ctx.diag("TypeMismatch", sp, "Implicit narrowing forbidden inside function wrapper: expected '${es}', got '${as_s}'")
                                         return false
                                     }
-                                    if !check_variance_arg(mut ctx, vkind, ev, av, sp, "adt_arg") {
+                                    if !check_variance_arg_memo(mut ctx, vkind, ev, av, sp, "adt_arg", mut seen) {
                                         ok = false
                                     }
                                     i = i + 1u32
@@ -522,7 +602,7 @@ pub fn CheckCtx.check_assign(
                                         ok = false
                                         break
                                     }
-                                    if !ctx.check_assign(fe.ty, fa.ty, sp, "record_field") {
+                                    if !ctx.check_assign_memo(fe.ty, fa.ty, sp, "record_field", mut seen) {
                                         ok = false
                                     }
                                     i = i + 1u32
@@ -621,26 +701,19 @@ pub fn check_project(root: view str) -> TypecheckResult needs { std.sys.Fs } fai
 
 /// Checks in-memory `(rel_path, source)` files (pure; used by unit tests and `__diff-typecheck --stdin`).
 pub fn check_files(rel_paths: Vec<str>, contents: Vec<str>) -> TypecheckResult {
-    let env: TypeEnv = check_files_decls(rel_paths, contents)
+    let (env, parsed_asts, path_to_ast) = check_files_decls_reuse_asts(rel_paths, contents)
     let reports: Vec<ModuleCheckReport> = Vec.new()
     if env.diagnostics.len() > 0u64 {
         return TypecheckResult { env, reports }
     }
-    // Build path -> contents index map so each module parses directly into its owned `CheckCtx.ast`.
-    let path_to_src: std.Map<str, u64> = std.Map.new()
-    let pi: u64 = 0u64
-    while pi < rel_paths.len() {
-        let norm: str = taut_core.normalize_rel_path(rel_paths[pi])
-        path_to_src.insert(norm, pi)
-        pi = pi + 1u64
-    }
-
+    // Check each module reusing the already-parsed `Ast`s from `taut_core.resolve_files` (1× total parse!).
+    let closed_tbl: ClosedSumTable = compute_closed_sum_fixpoint(env.pool, env.payloads)
     let mi: u64 = 0u64
     while mi < env.modules.len() {
         let mpath: str = env.modules[mi].path.clone()
         let mname: str = env.modules[mi].name.clone()
         let mrealm: taut_syntax.Realm = env.modules[mi].realm
-        let src_idx: u64 = match path_to_src.get_view(mpath) {
+        let ast_idx: u64 = match path_to_ast.get_view(mpath) {
             Option.Some(v) => v.to_owned(),
             Option.None => {
                 mi = mi + 1u64
@@ -653,15 +726,7 @@ pub fn check_files(rel_paths: Vec<str>, contents: Vec<str>) -> TypecheckResult {
             let_order_copy.push(env.modules[mi].top_level_let_order[lo_i].clone())
             lo_i = lo_i + 1u64
         }
-        let ast_owned: taut_syntax.Ast = try {
-            taut_syntax.parse_module(contents[src_idx], false)?
-        } catch {
-            taut_syntax.SyntaxDiag { code, message, line, col, start: _, end: _, hint: _ } => {
-                env.push_diag(taut_syntax.SyntaxCode.as_str(code), mpath, line, col, message)
-                return TypecheckResult { env, reports }
-            },
-        }
-        let closed_tbl: ClosedSumTable = compute_closed_sum_fixpoint(env.pool, env.payloads)
+        let ast_owned: taut_syntax.Ast = parsed_asts[ast_idx].clone()
         let ctx = CheckCtx {
             env,
             mod_idx: mi.to_u32(),
@@ -670,6 +735,9 @@ pub fn check_files(rel_paths: Vec<str>, contents: Vec<str>) -> TypecheckResult {
             file: mpath,
             ast: ast_owned,
             scopes: Vec.new(),
+            local_map: std.Map.new(),
+            infer_binds: std.Map.new(),
+            builder_elem_tys: std.Map.new(),
             in_contract: false,
             in_ensures: false,
             in_invariant: false,
@@ -685,6 +753,7 @@ pub fn check_files(rel_paths: Vec<str>, contents: Vec<str>) -> TypecheckResult {
             has_ret_ty: false,
             expected_ret: TY_UNIT,
             current_fails: Vec.new(),
+            current_fails_defs: Vec.new(),
             current_uses: Vec.new(),
             has_uses_clause: false,
             where_bounds: std.Map.new(),
@@ -717,6 +786,7 @@ pub fn check_files(rel_paths: Vec<str>, contents: Vec<str>) -> TypecheckResult {
             top_level_let_order: let_order_copy,
         })
         env = ctx.env
+        closed_tbl = ctx.closed_tbl
         mi = mi + 1u64
     }
     TypecheckResult { env, reports }
@@ -845,6 +915,7 @@ fn check_module_bodies(mut ctx: CheckCtx) {
                 ctx.in_top_level_let = true
                 ctx.current_uses = Vec.new()
                 ctx.current_fails = Vec.new()
+                ctx.current_fails_defs = Vec.new()
                 let vty: TypeId = check_expr(mut ctx, l.value, hint)
                 ctx.in_top_level_let = prev_tll
                 if hint.raw != NO_TYPE {
@@ -876,6 +947,7 @@ fn check_fn_decl(mut ctx: CheckCtx, f: taut_syntax.FnDecl) {
     let finfo: FnInfo = ctx.env.fns[fidx]
     ctx.current_fn_name = fname.clone()
     ctx.current_fails = finfo.fails_names
+    ctx.current_fails_defs = finfo.fails_defs
     ctx.current_uses = finfo.uses_names
     ctx.has_uses_clause = f.has_uses
     ctx.expected_ret = finfo.ret_type
@@ -947,15 +1019,16 @@ fn check_fn_decl(mut ctx: CheckCtx, f: taut_syntax.FnDecl) {
         ctx.in_contract = true
         ctx.in_ensures = true
         ctx.outcome_ok_ty = finfo.ret_type
-        ctx.outcome_err_ty = if ctx.current_fails.len() == 1u64 {
-            let segs: Vec<str> = Vec.new()
-            segs.push(ctx.current_fails[0u64].clone())
-            let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, segs)
-            if lk.found && lk.kind == DECL_KIND_ERROR {
-                ctx.env.pool.mk_error(ctx.env.errors[lk.idx.to_u64()].def)
-            } else {
-                TY_NEVER
+        ctx.outcome_err_ty = if ctx.current_fails_defs.len() == 1u64 {
+            ctx.env.pool.mk_error(ctx.current_fails_defs[0u64])
+        } else if ctx.current_fails_defs.len() > 1u64 {
+            let eids: Vec<TypeId> = Vec.with_capacity(ctx.current_fails_defs.len())
+            let eki: u64 = 0u64
+            while eki < ctx.current_fails_defs.len() {
+                eids.push(ctx.env.pool.mk_error(ctx.current_fails_defs[eki]))
+                eki = eki + 1u64
             }
+            ctx.env.pool.mk_error_set(eids.view_of())
         } else {
             TY_NEVER
         }
@@ -973,6 +1046,9 @@ fn check_fn_decl(mut ctx: CheckCtx, f: taut_syntax.FnDecl) {
         ctx.pop_scope()
         ctx.in_ensures = false
         ctx.in_contract = false
+        ctx.outcome_ty = TypeId { raw: NO_TYPE }
+        ctx.outcome_ok_ty = TypeId { raw: NO_TYPE }
+        ctx.outcome_err_ty = TypeId { raw: NO_TYPE }
     }
 
     // Check executable body.
@@ -987,6 +1063,10 @@ fn check_fn_decl(mut ctx: CheckCtx, f: taut_syntax.FnDecl) {
     ctx.current_fn_name = ""
     ctx.current_uses = Vec.new()
     ctx.current_fails = Vec.new()
+    ctx.current_fails_defs = Vec.new()
+    ctx.outcome_ty = TypeId { raw: NO_TYPE }
+    ctx.outcome_ok_ty = TypeId { raw: NO_TYPE }
+    ctx.outcome_err_ty = TypeId { raw: NO_TYPE }
 }
 
 /// Checks parameter/return slot compatibility inside `Fn` types (allows matching `ArrayBuilder`/
@@ -1319,13 +1399,14 @@ fn param_inside_fn(env: TypeEnv, is_struct: bool, def: DefId, param_idx: u32) ->
     }
 }
 
-fn check_variance_arg(
+fn check_variance_arg_memo(
     mut ctx: CheckCtx,
     vkind: u8,
     exp: TypeId,
     act: TypeId,
     sp: taut_syntax.NodeSpan,
     reason: view str,
+    mut seen: std.Set<u64>,
 ) -> bool {
     if exp.raw == act.raw { return true }
     // Allow inference vars to match cleanly.
@@ -1339,10 +1420,10 @@ fn check_variance_arg(
     }
     if vkind == 1u8 {
         // Covariant
-        ctx.check_assign(exp, act, sp, reason)
+        ctx.check_assign_memo(exp, act, sp, reason, mut seen)
     } else if vkind == 2u8 {
         // Contravariant: expected arg must be assignable into actual arg!
-        ctx.check_assign(act, exp, sp, reason)
+        ctx.check_assign_memo(act, exp, sp, reason, mut seen)
     } else {
         // Invariant (3) or unused/phantom (0): strict equality required!
         if type_eq_strict(ctx.env.pool, exp, act) {

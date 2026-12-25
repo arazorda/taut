@@ -323,13 +323,13 @@ fn fmt_field_inits(mut f: Fmt, ast: Ast, spread: u32, fields: SliceRange, multil
     }
     let force_ml: bool = multiline
     if !force_ml {
-        if spread != NO_ID && fmt_expr_has_ml_str(ast, spread) {
+        if spread != NO_ID && fmt_expr_ends_with_ml_str(ast, spread) {
             force_ml = true
         }
         let k: u32 = 0u32
         while k < fields.len {
             let fi: view FieldInit = ast.field_inits[(fields.start + k).to_u64()]
-            if fmt_expr_has_ml_str(ast, fi.value) {
+            if fmt_expr_ends_with_ml_str(ast, fi.value) {
                 force_ml = true
             }
             k = k + 1u32
@@ -342,7 +342,7 @@ fn fmt_field_inits(mut f: Fmt, ast: Ast, spread: u32, fields: SliceRange, multil
             fmt_nl_indent(mut f)
             fmt_str(mut f, "..")
             fmt_expr(mut f, ast, spread)
-            if fmt_expr_has_ml_str(ast, spread) { fmt_nl_indent(mut f) }
+            if fmt_expr_ends_with_ml_str(ast, spread) { fmt_nl_indent(mut f) }
             f.out.push_byte(44u8)
         }
         let i: u32 = 0u32
@@ -352,7 +352,7 @@ fn fmt_field_inits(mut f: Fmt, ast: Ast, spread: u32, fields: SliceRange, multil
             fmt_ident(mut f, ast, fi.name)
             fmt_str(mut f, ": ")
             fmt_expr(mut f, ast, fi.value)
-            if fmt_expr_has_ml_str(ast, fi.value) { fmt_nl_indent(mut f) }
+            if fmt_expr_ends_with_ml_str(ast, fi.value) { fmt_nl_indent(mut f) }
             f.out.push_byte(44u8)
             i = i + 1u32
         }
@@ -449,6 +449,24 @@ fn fmt_call_args(mut f: Fmt, ast: Ast, args: SliceRange) {
     }
 }
 
+fn fmt_expr_ends_with_ml_str(ast: Ast, expr_id: u32) -> bool {
+    let cur: u32 = expr_id
+    let guard: u32 = 0u32
+    while guard < 128u32 {
+        let node: view ExprNode = ast.exprs[cur.to_u64()]
+        match node.kind {
+            ExprKind.MultilineStrLit { .. } => return true,
+            ExprKind.Binary { right, .. } => { cur = right },
+            ExprKind.Pipe { right, .. } => { cur = right },
+            ExprKind.Unary { operand, .. } => { cur = operand },
+            ExprKind.Fail { error } => { cur = error },
+            _ => return false,
+        }
+        guard = guard + 1u32
+    }
+    false
+}
+
 fn fmt_match_arms(mut f: Fmt, ast: Ast, arms: SliceRange) {
     f.out.push_byte(123u8)
     if arms.len == 0u32 {
@@ -463,6 +481,7 @@ fn fmt_match_arms(mut f: Fmt, ast: Ast, arms: SliceRange) {
         fmt_pat(mut f, ast, arm.pat)
         fmt_str(mut f, " => ")
         fmt_expr(mut f, ast, arm.body)
+        if fmt_expr_ends_with_ml_str(ast, arm.body) { fmt_nl_indent(mut f) }
         f.out.push_byte(44u8)
         i = i + 1u32
     }
@@ -509,6 +528,7 @@ fn fmt_expr(mut f: Fmt, ast: Ast, expr_id: u32) {
         ExprKind.Paren { inner } => {
             f.out.push_byte(40u8)
             fmt_expr(mut f, ast, inner)
+            if fmt_expr_ends_with_ml_str(ast, inner) { fmt_nl_indent(mut f) }
             f.out.push_byte(41u8)
         },
         ExprKind.Tuple { elems } => {
@@ -720,16 +740,27 @@ fn fmt_expr(mut f: Fmt, ast: Ast, expr_id: u32) {
             fmt_block_inline_or_multi(mut f, ast, expr_id)
         },
         ExprKind.If { cond, then_blk, else_expr } => {
+            // Iterative `else if` printing so 20,000+ chained branches run in O(1) stack.
             fmt_str(mut f, "if ")
             fmt_head_expr(mut f, ast, cond)
             f.out.push_byte(32u8)
             fmt_block_inline_or_multi(mut f, ast, then_blk)
-            if else_expr != NO_ID {
+            let cur: u32 = else_expr
+            while cur != NO_ID {
                 fmt_str(mut f, " else ")
-                let en: view ExprNode = ast.exprs[else_expr.to_u64()]
+                let en: view ExprNode = ast.exprs[cur.to_u64()]
                 match en.kind {
-                    ExprKind.If { .. } => fmt_expr(mut f, ast, else_expr),
-                    _ => fmt_block_inline_or_multi(mut f, ast, else_expr),
+                    ExprKind.If { cond: c2, then_blk: t2, else_expr: e2 } => {
+                        fmt_str(mut f, "if ")
+                        fmt_head_expr(mut f, ast, c2)
+                        f.out.push_byte(32u8)
+                        fmt_block_inline_or_multi(mut f, ast, t2)
+                        cur = e2
+                    },
+                    _ => {
+                        fmt_block_inline_or_multi(mut f, ast, cur)
+                        cur = NO_ID
+                    },
                 }
             }
         },
@@ -1028,7 +1059,8 @@ fn fmt_decl(mut f: Fmt, ast: Ast, d: TopDecl) {
             fmt_ident(mut f, ast, x.name)
             if x.has_realm {
                 fmt_str(mut f, " in realm ")
-                fmt_str(mut f, Realm.as_str(x.realm))
+                let m: u8 = if x.realm_mask != 0u8 { x.realm_mask } else { Realm.bit(x.realm) }
+                fmt_str(mut f, Realm.mask_str(m))
             }
         },
         TopDecl.Fn(x) => {

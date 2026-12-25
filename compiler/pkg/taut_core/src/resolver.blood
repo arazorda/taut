@@ -16,8 +16,60 @@ struct ParsedEntry {
     exports: Vec<str>,
     decls: Vec<ModuleExport>,
     decl_pub_map: Map<str, bool>,
-    cap_realm_map: Map<str, taut_syntax.Realm>,
+    cap_realm_map: Map<str, u8>,
     skip_paths: Set<u32>,
+}
+
+@inline(never)
+fn push_diag_cold(
+    mut diags: Vec<ResolveDiag>,
+    code: view str,
+    file: view str,
+    line: u32,
+    col: u32,
+    msg: view str,
+) {
+    diags.push(ResolveDiag.new(code, file, line, col, msg))
+}
+
+fn heap_push(mut heap: Vec<u64>, val: u64) {
+    heap.push(val)
+    let i: u64 = heap.len() - 1u64
+    while i > 0u64 {
+        let p: u64 = (i - 1u64) / 2u64
+        if heap[i] < heap[p] {
+            let tmp: u64 = heap[i]
+            heap[i] = heap[p]
+            heap[p] = tmp
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+fn heap_pop(mut heap: Vec<u64>) -> u64 {
+    let top: u64 = heap[0u64]
+    let last: u64 = try { heap.pop()? } catch { std.NotFound => top }
+    if heap.len() == 0u64 {
+        return top
+    }
+    heap[0u64] = last
+    let n: u64 = heap.len()
+    let i: u64 = 0u64
+    loop {
+        let l: u64 = i * 2u64 + 1u64
+        let r: u64 = l + 1u64
+        let best: u64 = i
+        if l < n && heap[l] < heap[best] { best = l }
+        if r < n && heap[r] < heap[best] { best = r }
+        if best == i { break }
+        let tmp: u64 = heap[i]
+        heap[i] = heap[best]
+        heap[best] = tmp
+        i = best
+    }
+    top
 }
 
 fn decl_is_pub(d: taut_syntax.TopDecl) -> bool {
@@ -59,7 +111,7 @@ fn check_uses_cap_realms(
     uses: taut_syntax.SliceRange,
     mod_realm: taut_syntax.Realm,
     rel_path: view str,
-    cap_realm_map: Map<str, taut_syntax.Realm>,
+    cap_realm_map: Map<str, u8>,
     mut diags: Vec<ResolveDiag>,
 ) {
     let i: u32 = 0u32
@@ -67,18 +119,19 @@ fn check_uses_cap_realms(
         let pid: u32 = ast.id_pool[(uses.start + i).to_u64()]
         let p_str: str = taut_syntax.Ast.path_str(ast, pid)
         let sp: taut_syntax.NodeSpan = ast.paths[pid.to_u64()].span
-        match cap_realm_map.get_view(p_str) {
-            Option.Some(cr) => {
-                if !cap_realm_compatible(mod_realm, cr) {
+        match cap_realm_map.get_view_str(p_str) {
+            Option.Some(cmask) => {
+                if !cap_realm_compatible_mask(mod_realm, cmask) {
                     let mr_s = taut_syntax.Realm.as_str(mod_realm)
-                    let cr_s = taut_syntax.Realm.as_str(cr)
-                    diags.push(ResolveDiag.new(
+                    let cr_s = taut_syntax.Realm.mask_str(cmask)
+                    push_diag_cold(
+                        mut diags,
                         "RealmViolation",
                         rel_path,
                         sp.line,
                         sp.col,
                         "Capability '${p_str}' (realm ${cr_s}) cannot be used in realm ${mr_s}",
-                    ))
+                    )
                 }
             },
             Option.None => {},
@@ -189,6 +242,12 @@ fn check_qualified_paths(
             continue
         }
         let full: str = taut_syntax.Ast.path_str(ast, pid)
+        // B9.2: If `full` itself matches an imported module (e.g. `A.B` inside `A.B.foo()`),
+        // it is a module qualifier prefix, NOT a reference to symbol `B` inside module `A`.
+        if imported_set.contains(full.clone()) {
+            pi = pi + 1u64
+            continue
+        }
         let first_seg: view str = ast.idents[p.segs.start.to_u64()].name
 
         // 1. Check if a multi-segment prefix exactly matches an imported full module path
@@ -217,19 +276,20 @@ fn check_qualified_paths(
             match matched_full_mod {
                 Option.Some(mname) => {
                     if !is_core_module(mname) {
-                        match mod_index.get_view(mname) {
+                        match mod_index.get_view_str(mname) {
                             Option.Some(tidx) => {
                                 let tgt: view ParsedEntry = entries[tidx]
-                                match tgt.decl_pub_map.get_view(matched_sym) {
+                                match tgt.decl_pub_map.get_view_str(matched_sym) {
                                     Option.Some(is_pub) => {
                                         if !is_pub {
-                                            diags.push(ResolveDiag.new(
+                                            push_diag_cold(
+                                                mut diags,
                                                 "PrivateSymbolAccess",
                                                 entry.rel_path,
                                                 p.span.line,
                                                 p.span.col,
                                                 "Cannot access private symbol '${matched_sym}' in module '${mname}'",
-                                            ))
+                                            )
                                         }
                                     },
                                     Option.None => {},
@@ -313,75 +373,130 @@ fn check_qualified_paths(
                         let p: view taut_syntax.Path = ast.paths[path.to_u64()]
                         let qual: str = taut_syntax.Ast.path_str(ast, path)
                         let sym: view str = ast.idents[field.to_u64()].name
+                        // B9.1 + B9.2: match longest imported module prefix of `path`
+                        // so both `A.B.foo()` (overlapping prefix) and `Other.Stripe.charge()` (private foreign fn) resolve cleanly.
+                        let full_mod_hit: Option<str> = Option.None
+                        let full_sym_hit: str = sym.to_owned()
                         if imported_set.contains(qual.clone()) {
-                            if !is_core_module(qual) {
-                                match mod_index.get_view(qual.clone()) {
-                                    Option.Some(tidx) => {
-                                        let tgt: view ParsedEntry = entries[tidx]
-                                        match tgt.decl_pub_map.get_view(sym.to_owned()) {
-                                            Option.Some(is_pub) => {
-                                                if !is_pub {
-                                                    diags.push(ResolveDiag.new(
-                                                        "PrivateSymbolAccess",
-                                                        entry.rel_path,
-                                                        en.span.line,
-                                                        en.span.col,
-                                                        "Cannot access private symbol '${sym}' in module '${qual}'",
-                                                    ))
+                            full_mod_hit = Option.Some(qual.clone())
+                        } else if p.segs.len >= 2u32 {
+                            let pl: u32 = p.segs.len - 1u32
+                            while pl >= 1u32 {
+                                let pb = std.bytes.Bytes.new()
+                                let si: u32 = 0u32
+                                while si < pl {
+                                    if si > 0u32 { pb.push_byte(46u8) }
+                                    pb.push_bytes(ast.idents[(p.segs.start + si).to_u64()].name)
+                                    si = si + 1u32
+                                }
+                                let pref: str = try { pb.to_str()? } catch { std.Malformed { .. } => "" }
+                                if imported_set.contains(pref) {
+                                    let sb = std.bytes.Bytes.new()
+                                    let ri: u32 = pl
+                                    while ri < p.segs.len {
+                                        if ri > pl { sb.push_byte(46u8) }
+                                        sb.push_bytes(ast.idents[(p.segs.start + ri).to_u64()].name)
+                                        ri = ri + 1u32
+                                    }
+                                    sb.push_byte(46u8)
+                                    sb.push_bytes(sym)
+                                    full_mod_hit = Option.Some(pref)
+                                    full_sym_hit = try { sb.to_str()? } catch { std.Malformed { .. } => sym.to_owned() }
+                                    break
+                                }
+                                pl = pl - 1u32
+                            }
+                        }
+                        if full_mod_hit.is_some() {
+                            match full_mod_hit {
+                                Option.Some(mname) => {
+                                    if !is_core_module(mname) {
+                                        match mod_index.get_view_str(mname) {
+                                            Option.Some(tidx) => {
+                                                let tgt: view ParsedEntry = entries[tidx]
+                                                match tgt.decl_pub_map.get_view_str(full_sym_hit) {
+                                                    Option.Some(is_pub) => {
+                                                        if !is_pub {
+                                                            push_diag_cold(
+                                                                mut diags,
+                                                                "PrivateSymbolAccess",
+                                                                entry.rel_path,
+                                                                en.span.line,
+                                                                en.span.col,
+                                                                "Cannot access private symbol '${full_sym_hit}' in module '${mname}'",
+                                                            )
+                                                        }
+                                                    },
+                                                    Option.None => {},
                                                 }
                                             },
                                             Option.None => {},
                                         }
-                                    },
-                                    Option.None => {},
-                                }
-                            }
-                        } else if p.segs.len == 1u32 && !entry.decl_pub_map.contains(qual.clone()) {
-                            match leaf_to_mods.get_view(qual.clone()) {
-                                Option.Some(cands) => {
-                                    if cands.len() >= 2u64 {
-                                        let cs: Vec<str> = Vec.new()
-                                        let ci: u64 = 0u64
-                                        while ci < cands.len() {
-                                            cs.push(cands[ci].clone())
-                                            ci = ci + 1u64
-                                        }
-                                        sort_strs(mut cs)
-                                        let joined: str = std.text.join(cs, ", ")
-                                        diags.push(ResolveDiag.new(
-                                            "AmbiguousModuleQualifier",
-                                            entry.rel_path,
-                                            en.span.line,
-                                            en.span.col,
-                                            "Ambiguous qualifier '${qual}' in '${qual}.${sym}'; matches imported modules: ${joined}. Use the full module path.",
-                                        ))
-                                    } else if cands.len() == 1u64 {
-                                        let mname: view str = cands[0u64]
-                                        if !is_core_module(mname) {
-                                            match mod_index.get_view(mname.to_owned()) {
-                                                Option.Some(tidx) => {
-                                                    let tgt: view ParsedEntry = entries[tidx]
-                                                    match tgt.decl_pub_map.get_view(sym.to_owned()) {
-                                                        Option.Some(is_pub) => {
-                                                            if !is_pub {
-                                                                diags.push(ResolveDiag.new(
-                                                                    "PrivateSymbolAccess",
-                                                                    entry.rel_path,
-                                                                    en.span.line,
-                                                                    en.span.col,
-                                                                    "Cannot access private symbol '${sym}' in module '${mname}'",
-                                                                ))
-                                                            }
-                                                        },
-                                                        Option.None => {},
-                                                    }
-                                                },
-                                                Option.None => {},
-                                            }
-                                        }
                                     }
                                 },
                                 Option.None => {},
+                            }
+                        } else if p.segs.len >= 1u32 {
+                            let first_s: view str = ast.idents[p.segs.start.to_u64()].name
+                            if !entry.decl_pub_map.contains(first_s.to_owned()) {
+                                match leaf_to_mods.get_view_str(first_s) {
+                                    Option.Some(cands) => {
+                                        if cands.len() >= 2u64 {
+                                            let cs: Vec<str> = Vec.new()
+                                            let ci: u64 = 0u64
+                                            while ci < cands.len() {
+                                                cs.push(cands[ci].clone())
+                                                ci = ci + 1u64
+                                            }
+                                            sort_strs(mut cs)
+                                            let joined: str = std.text.join(cs, ", ")
+                                            push_diag_cold(
+                                                mut diags,
+                                                "AmbiguousModuleQualifier",
+                                                entry.rel_path,
+                                                en.span.line,
+                                                en.span.col,
+                                                "Ambiguous qualifier '${first_s}' in '${qual}.${sym}'; matches imported modules: ${joined}. Use the full module path.",
+                                            )
+                                        } else if cands.len() == 1u64 {
+                                            let mname: view str = cands[0u64]
+                                            if !is_core_module(mname) {
+                                                let leaf_sym_b = std.bytes.Bytes.new()
+                                                let ri: u32 = 1u32
+                                                while ri < p.segs.len {
+                                                    if ri > 1u32 { leaf_sym_b.push_byte(46u8) }
+                                                    leaf_sym_b.push_bytes(ast.idents[(p.segs.start + ri).to_u64()].name)
+                                                    ri = ri + 1u32
+                                                }
+                                                if p.segs.len > 1u32 { leaf_sym_b.push_byte(46u8) }
+                                                leaf_sym_b.push_bytes(sym)
+                                                let leaf_sym: str = try { leaf_sym_b.to_str()? } catch { std.Malformed { .. } => sym.to_owned() }
+                                                match mod_index.get_view_str(mname) {
+                                                    Option.Some(tidx) => {
+                                                        let tgt: view ParsedEntry = entries[tidx]
+                                                        match tgt.decl_pub_map.get_view_str(leaf_sym) {
+                                                            Option.Some(is_pub) => {
+                                                                if !is_pub {
+                                                                    push_diag_cold(
+                                                                        mut diags,
+                                                                        "PrivateSymbolAccess",
+                                                                        entry.rel_path,
+                                                                        en.span.line,
+                                                                        en.span.col,
+                                                                        "Cannot access private symbol '${leaf_sym}' in module '${mname}'",
+                                                                    )
+                                                                }
+                                                            },
+                                                            Option.None => {},
+                                                        }
+                                                    },
+                                                    Option.None => {},
+                                                }
+                                            }
+                                        }
+                                    },
+                                    Option.None => {},
+                                }
                             }
                         }
                     },
@@ -471,7 +586,7 @@ pub fn resolve_files(files: Vec<(str, str)>) -> ModuleGraph {
         let exports: Vec<str> = Vec.new()
         let decls: Vec<ModuleExport> = Vec.new()
         let decl_pub_map: Map<str, bool> = Map.new()
-        let cap_realm_map: Map<str, taut_syntax.Realm> = Map.new()
+        let cap_realm_map: Map<str, u8> = Map.new()
 
         let di: u64 = 0u64
         while di < ast.decls.len() {
@@ -482,13 +597,14 @@ pub fn resolve_files(files: Vec<(str, str)>) -> ModuleGraph {
             let kind_s: str = taut_syntax.TopDecl.kind_str(d)
 
             if decl_pub_map.contains(dname.clone()) {
-                diags.push(ResolveDiag.new(
+                push_diag_cold(
+                    mut diags,
                     "DuplicateDeclaration",
                     rel_path,
                     dsp.line,
                     dsp.col,
                     "Duplicate top-level declaration '${dname}' in module '${mod_name}'",
-                ))
+                )
             } else {
                 decl_pub_map.insert(dname.clone(), is_pub)
                 if is_pub {
@@ -499,22 +615,29 @@ pub fn resolve_files(files: Vec<(str, str)>) -> ModuleGraph {
             let is_cap: bool = false
             let has_cr: bool = false
             let cr: taut_syntax.Realm = taut_syntax.Realm.Server
+            let cmask: u8 = taut_syntax.Realm.bit(eff_realm)
             match d {
                 taut_syntax.TopDecl.Cap(c) => {
                     is_cap = true
                     has_cr = c.has_realm
                     cr = if c.has_realm { c.realm } else { eff_realm }
-                    cap_realm_map.insert(dname.clone(), cr)
-                    if c.has_realm && !cap_realm_compatible(eff_realm, c.realm) {
+                    cmask = if c.has_realm {
+                        if c.realm_mask != 0u8 { c.realm_mask } else { taut_syntax.Realm.bit(c.realm) }
+                    } else {
+                        taut_syntax.Realm.bit(eff_realm)
+                    }
+                    cap_realm_map.insert(dname.clone(), cmask)
+                    if c.has_realm && !cap_realm_compatible_mask(eff_realm, cmask) {
                         let mr_s = taut_syntax.Realm.as_str(eff_realm)
-                        let cr_s = taut_syntax.Realm.as_str(c.realm)
-                        diags.push(ResolveDiag.new(
+                        let cr_s = taut_syntax.Realm.mask_str(cmask)
+                        push_diag_cold(
+                            mut diags,
                             "RealmViolation",
                             rel_path,
                             dsp.line,
                             dsp.col,
                             "Capability '${dname}' (realm ${cr_s}) cannot be declared in module '${mod_name}' (realm ${mr_s})",
-                        ))
+                        )
                     }
                 },
                 taut_syntax.TopDecl.ForeignFn(ff) => {
@@ -530,6 +653,7 @@ pub fn resolve_files(files: Vec<(str, str)>) -> ModuleGraph {
                 is_cap,
                 has_cap_realm: has_cr,
                 cap_realm: cr,
+                cap_realm_mask: cmask,
                 line: dsp.line,
                 col: dsp.col,
             })
@@ -679,32 +803,52 @@ pub fn resolve_files(files: Vec<(str, str)>) -> ModuleGraph {
                     let pid: u32 = m.ast.id_pool[(uses_sr.start + ui).to_u64()]
                     let p_str: str = taut_syntax.Ast.path_str(m.ast, pid)
                     let sp: taut_syntax.NodeSpan = m.ast.paths[pid.to_u64()].span
+                    let pnode: view taut_syntax.Path = m.ast.paths[pid.to_u64()]
+                    let bare_cap: view str = m.ast.idents[(pnode.segs.start + pnode.segs.len - 1u32).to_u64()].name
                     if !m.cap_realm_map.contains(p_str.clone()) {
+                        let qual_cap: str = if pnode.segs.len >= 2u32 {
+                            let qb = std.bytes.Bytes.new()
+                            let qi2: u32 = 0u32
+                            while qi2 + 1u32 < pnode.segs.len {
+                                if qi2 > 0u32 { qb.push_byte(46u8) }
+                                qb.push_bytes(m.ast.idents[(pnode.segs.start + qi2).to_u64()].name)
+                                qi2 = qi2 + 1u32
+                            }
+                            try { qb.to_str()? } catch { std.Malformed { .. } => "" }
+                        } else {
+                            ""
+                        }
                         let ik: u64 = 0u64
                         while ik < m.imports.len() {
                             let imp_name: view str = m.imports[ik]
                             if !is_core_module(imp_name) {
-                                match mod_index.get_view(imp_name.to_owned()) {
-                                    Option.Some(t_orig2) => {
-                                        let tgt2: view ParsedEntry = entries[t_orig2]
-                                        match tgt2.cap_realm_map.get_view(p_str.clone()) {
-                                            Option.Some(cr) => {
-                                                if !cap_realm_compatible(m.effective_realm, cr) {
-                                                    let mr_s = taut_syntax.Realm.as_str(m.effective_realm)
-                                                    let cr_s = taut_syntax.Realm.as_str(cr)
-                                                    diags.push(ResolveDiag.new(
-                                                        "RealmViolation",
-                                                        m.rel_path,
-                                                        sp.line,
-                                                        sp.col,
-                                                        "Capability '${p_str}' (realm ${cr_s}) from '${imp_name}' cannot be used in realm ${mr_s}",
-                                                    ))
-                                                }
-                                            },
-                                            Option.None => {},
-                                        }
-                                    },
-                                    Option.None => {},
+                                let qual_ok: bool = qual_cap.len() == 0u64
+                                    || imp_name == qual_cap
+                                    || module_leaf_name(imp_name) == qual_cap
+                                if qual_ok {
+                                    match mod_index.get_view_str(imp_name) {
+                                        Option.Some(t_orig2) => {
+                                            let tgt2: view ParsedEntry = entries[t_orig2]
+                                            match tgt2.cap_realm_map.get_view_str(bare_cap) {
+                                                Option.Some(cmask) => {
+                                                    if !cap_realm_compatible_mask(m.effective_realm, cmask) {
+                                                        let mr_s = taut_syntax.Realm.as_str(m.effective_realm)
+                                                        let cr_s = taut_syntax.Realm.mask_str(cmask)
+                                                        push_diag_cold(
+                                                            mut diags,
+                                                            "RealmViolation",
+                                                            m.rel_path,
+                                                            sp.line,
+                                                            sp.col,
+                                                            "Capability '${p_str}' (realm ${cr_s}) from '${imp_name}' cannot be used in realm ${mr_s}",
+                                                        )
+                                                    }
+                                                },
+                                                Option.None => {},
+                                            }
+                                        },
+                                        Option.None => {},
+                                    }
                                 }
                             }
                             ik = ik + 1u64
@@ -744,30 +888,19 @@ pub fn resolve_files(files: Vec<(str, str)>) -> ModuleGraph {
         d_check = d_check + 1u64
     }
 
-    // Phase 4: deterministic lexicographical topological sort (dependencies first)
+    // Phase 4: deterministic O((V+E) log V) lexicographical topological sort (dependencies first)
     let topo_order: Vec<str> = Vec.new()
     if !has_cycle {
-        let done: Vec<bool> = Vec.new()
+        let ready: Vec<u64> = Vec.new()
         let di0: u64 = 0u64
         while di0 < n {
-            done.push(false)
+            if indeg[di0] == 0u64 {
+                heap_push(mut ready, di0)
+            }
             di0 = di0 + 1u64
         }
-        let placed: u64 = 0u64
-        while placed < n {
-            let pick: u64 = n
-            let k: u64 = 0u64
-            while k < n {
-                if !done[k] && indeg[k] == 0u64 {
-                    pick = k
-                    break
-                }
-                k = k + 1u64
-            }
-            if pick == n {
-                break
-            }
-            done[pick] = true
+        while ready.len() > 0u64 {
+            let pick: u64 = heap_pop(mut ready)
             topo_order.push(sorted_names[pick].clone())
             let rvs: view Vec<u64> = rev_adj[pick]
             let rv_i: u64 = 0u64
@@ -775,26 +908,35 @@ pub fn resolve_files(files: Vec<(str, str)>) -> ModuleGraph {
                 let dep_u: u64 = rvs[rv_i]
                 if indeg[dep_u] > 0u64 {
                     indeg[dep_u] = indeg[dep_u] - 1u64
+                    if indeg[dep_u] == 0u64 {
+                        heap_push(mut ready, dep_u)
+                    }
                 }
                 rv_i = rv_i + 1u64
             }
-            placed = placed + 1u64
         }
     }
 
     // Phase 5: ambiguous leaf-name qualifier & private symbol checks
     let qi: u64 = 0u64
     while qi < n {
-        let orig_idx: u64 = mod_index.lookup(sorted_names[qi].clone()) ?? 0u64
+        let orig_idx: u64 = match mod_index.get_view_str(sorted_names[qi]) {
+            Option.Some(v) => v.to_owned(),
+            Option.None => 0u64,
+        }
         check_qualified_paths(entries[orig_idx], mod_index, entries, mut diags)
         qi = qi + 1u64
     }
 
-    // Assemble public `ResolvedModule` list in deterministic sorted order.
+    // Assemble public `ResolvedModule` & `parsed_asts` lists in deterministic sorted order.
     let modules: Vec<ResolvedModule> = Vec.new()
+    let parsed_asts: Vec<taut_syntax.Ast> = Vec.new()
     let oi: u64 = 0u64
     while oi < n {
-        let orig_idx: u64 = mod_index.lookup(sorted_names[oi].clone()) ?? 0u64
+        let orig_idx: u64 = match mod_index.get_view_str(sorted_names[oi]) {
+            Option.Some(v) => v.to_owned(),
+            Option.None => 0u64,
+        }
         let e: view ParsedEntry = entries[orig_idx]
         let imps_copy: Vec<str> = Vec.new()
         let ix: u64 = 0u64
@@ -826,10 +968,11 @@ pub fn resolve_files(files: Vec<(str, str)>) -> ModuleGraph {
             span_line: e.ast.header.span.line,
             span_col: e.ast.header.span.col,
         })
+        parsed_asts.push(e.ast.clone())
         oi = oi + 1u64
     }
 
-    ModuleGraph { modules, topo_order, diagnostics: diags }
+    ModuleGraph { modules, parsed_asts, topo_order, diagnostics: diags }
 }
 
 /// Discovers all `<root>/src/**/*.tt` files, reads them, and resolves the module graph.

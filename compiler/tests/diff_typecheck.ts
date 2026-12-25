@@ -1325,7 +1325,468 @@ pub fn bad() -> Int
     { ok: false, code: "TypeMismatch" },
   );
 
-  // --- 10. DAG Performance Gates ---
+  // --- 10. Neon XHigh Gate #1 Reproducers (`#350` B1–B7) ---
+  add(
+    "unify/neon-b1-evil-cast",
+    "unify",
+    wrapMod(`
+pub fn pick(x: a, y: a) -> a = { y }
+pub fn evil_cast(x: a) -> Int = {
+  pick(x: x, y: 1)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  add(
+    "unify/neon-b2-bad-match",
+    "unify",
+    wrapMod(`
+pub fn bad_match(b: Bool) -> Int = {
+  match b {
+    true => 1,
+    false => "x",
+  }
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  add(
+    "unify/neon-b3-bogus-qualified-path",
+    "unify",
+    wrapMod(`
+pub fn bad() -> Int = {
+  Totally.Bogus.Path.anything(1)
+}
+`),
+    { ok: false, code: "UnknownConstructor" },
+  );
+
+  add(
+    "region/neon-b4-qualified-push",
+    "region",
+    wrapMod(`
+import Core.Array
+
+pub fn bad() -> Array(fn() -> Int) = {
+  Array.build(fn(o) => {
+    let _: Array(Int) = Array.build(fn(inner) => {
+      ArrayBuilder.push(o, fn() => inner.len)
+    })
+  })
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  add(
+    "region/neon-b4-self-escape",
+    "region",
+    wrapMod(`
+import Core.Array
+
+pub fn bad() -> Array(fn() -> Int) = {
+  Array.build(fn(b) => {
+    b.push(fn() => b.len)
+  })
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  add(
+    "trait/neon-b5-hof-map-fail",
+    "trait",
+    wrapMod(`
+import Core.Array
+
+pub error Boom =
+  | Bad
+
+pub fn bad(xs: Array(Int)) -> Array(Int) fails Boom = {
+  Array.map(xs, fn(x: Int) => {
+    if x == 0 { fail Boom.Bad }
+    x
+  })
+}
+`),
+    { ok: false, code: "InvalidFailError" },
+  );
+
+  add(
+    "l1/neon-b5-fnty-ghost-cap",
+    "l1",
+    `module App.GhostCap
+level L1
+realm server
+
+pub fn bad(f: fn() -> Int uses { NonExistentCap }) -> Int = {
+  0
+}
+`,
+    { ok: false, code: "UnknownCapability" },
+  );
+
+  addFiles("trait/neon-b5-error-leaf-collision", "trait", {
+    "src/A/Mod.tt": `module A.Mod
+level L3
+realm shared
+pub error Err =
+  | Bad
+`,
+    "src/B/Mod.tt": `module B.Mod
+level L3
+realm shared
+pub error Err =
+  | Bad
+pub fn boom() -> Int fails Err = {
+  fail Err.Bad
+}
+`,
+    "src/App.tt": `module App
+level L3
+realm shared
+import A.Mod
+import B.Mod
+pub fn bad() -> Int fails A.Mod.Err = {
+  B.Mod.boom()?
+}
+`,
+  }, { ok: false, code: "UnhandledFailure" });
+
+  add(
+    "pattern/neon-b6-nested-adt-tuple-pos",
+    "pattern",
+    wrapMod(`
+pub type Opt =
+  | None
+  | Some(Bool)
+
+pub fn ok(p: (Opt, Int)) -> Int = {
+  match p {
+    (Some(true), _) => 1,
+    (Some(false), _) => 2,
+    (None, _) => 0,
+  }
+}
+`),
+    { ok: true, minPatternTrees: 1 },
+  );
+
+  add(
+    "pattern/neon-b6-record-field-color-wild",
+    "pattern",
+    wrapMod(`
+pub type Color =
+  | Red
+  | Blue
+
+pub struct Rec {
+  c: Color,
+}
+
+pub fn bad(r: Rec) -> Int = {
+  match r {
+    Rec { c: _ } => 1,
+  }
+}
+`),
+    { ok: false, code: "WildcardOnAdtForbidden" },
+  );
+
+  add(
+    "pattern/neon-b6-overlap-or-some",
+    "pattern",
+    wrapMod(`
+pub type Opt =
+  | None
+  | Some(Bool)
+
+pub fn bad(o: Opt) -> Int = {
+  match o {
+    Some(true) | Some(_) => 1,
+    None => 0,
+  }
+}
+`),
+    { ok: false, code: "OverlappingOrPattern" },
+  );
+
+  add(
+    "pattern/neon-b6-let-true-neg",
+    "pattern",
+    wrapMod(`
+pub fn bad(b: Bool) -> Int = {
+  let true = b
+  1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  add(
+    "domain/neon-b7-record-variant-adt",
+    "domain",
+    wrapMod(`
+pub type Ev =
+  | Click { x: Int, y: Int }
+  | Quit
+
+pub fn mk() -> Ev = {
+  Click { x: 1, y: 2 }
+}
+`),
+    { ok: true },
+  );
+
+  addFiles("domain/neon-b7-cross-mod-opaque-id", "domain", {
+    "src/Auth/Id.tt": `module Auth.Id
+level L3
+realm shared
+import Core.Text
+pub opaque type AccountId = Text
+  invariant !Text.is_empty(self)
+`,
+    "src/Auth/Use.tt": `module Auth.Use
+level L3
+realm shared
+import Auth.Id
+pub fn passthrough(a: Id.AccountId) -> Id.AccountId = {
+  a
+}
+`,
+  }, { ok: true });
+
+  addFiles("domain/neon-b7-cross-mod-domain-lit", "domain", {
+    "src/Money.tt": `module Money
+level L3
+realm shared
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+`,
+    "src/Use.tt": `module Use
+level L3
+realm shared
+import Money
+pub fn zero_ish() -> Money.Usd = {
+  1.00d
+}
+`,
+  }, { ok: true });
+
+  add(
+    "domain/neon-b7-from-int-str-neg",
+    "domain",
+    wrapMod(`
+pub domain Qty = Int in 1..=100
+pub fn bad() -> Qty = {
+  Qty.from_int("hi")
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  add(
+    "domain/neon-b7-decimal-mul-no-labels",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+pub fn bad(a: Decimal53(2), b: Decimal53(2)) -> Decimal53(2) = {
+  Decimal.mul(a, b, 2, HalfEven)
+}
+`),
+    { ok: false, code: "ArgumentOrderOrLabelMismatch" },
+  );
+
+  add(
+    "domain/neon-b7-record-spread",
+    "domain",
+    wrapMod(`
+pub fn update(r: { x: Int, y: Int }) -> { x: Int, y: Int } = {
+  { ..r, x: 2 }
+}
+`),
+    { ok: true },
+  );
+
+  add(
+    "pattern/neon-b7-ensures-partial-match",
+    "pattern",
+    wrapMod(`
+pub error E =
+  | A
+  | B
+
+pub fn bad() -> Int
+  fails E
+  ensures match outcome {
+    Ok(v) => v == 0,
+    Fail(E.A) => true,
+  }
+= {
+  0
+}
+`),
+    { ok: false, code: "NonExhaustiveMatch" },
+  );
+
+  add(
+    "l1/neon-b7-foreign-fn-call",
+    "l1",
+    `module App.Gw
+level L1
+realm server
+
+foreign npm "stripe" as Stripe
+foreign fn Stripe.charge(amount: Int) -> Int
+  uses { Http }
+
+pub fn run_charge() -> Int
+  uses { Http }
+= {
+  Stripe.charge(amount: 100)
+}
+`,
+    { ok: true, fnUses: { run_charge: ["Http"] } },
+  );
+
+  const t26Lets = Array.from({ length: 26 }, (_, i) => `  let x${i + 1} = (x${i}, x${i})`).join("\n");
+  add(
+    "perf/neon-b6-t26-closed-direct",
+    "perf",
+    wrapMod(`
+pub type Color =
+  | Red
+  | Blue
+
+pub fn f(x0: Color) -> Int = {
+${t26Lets}
+  let _ = x26
+  0
+}
+`),
+    { ok: true },
+    { oracleCheck: false, maxElapsedMs: 250 },
+  );
+
+  // --- 11. `#367` Narrowing & Perf Lock-In Cases ---
+  add(
+    "domain/narrow-if-2nd",
+    "domain",
+    wrapMod(`
+pub domain Usd = Int in 0..=100
+pub fn f(c: Bool, a: Usd, b: Usd) -> Usd = {
+  if c { a } else { a - b }
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+
+  add(
+    "domain/narrow-match-2nd",
+    "domain",
+    wrapMod(`
+pub domain Usd = Int in 0..=100
+pub fn f(c: Bool, a: Usd, b: Usd) -> Usd = {
+  match c {
+    true => a,
+    false => a - b,
+  }
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+
+  add(
+    "domain/narrow-catch-arm",
+    "domain",
+    wrapMod(`
+pub domain Usd = Int in 0..=100
+pub error E =
+  | Boom
+pub fn g(x: Usd) -> Usd fails E = { x }
+pub fn f(a: Usd, b: Usd) -> Usd = {
+  try { g(x: a)? } catch {
+    Boom => a - b,
+  }
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+
+  add(
+    "domain/narrow-tuple-if",
+    "domain",
+    wrapMod(`
+pub domain Usd = Int in 0..=100
+pub fn f(c: Bool, a: Usd, b: Usd) -> (Usd, Usd) = {
+  if c { (a, a) } else { (a, a - b) }
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+
+  add(
+    "domain/narrow-opaque-match",
+    "domain",
+    wrapMod(`
+pub opaque type Id = Int
+  invariant self > 0
+pub fn f(c: Bool, x: Id) -> Id = {
+  match c {
+    true => x,
+    false => 0,
+  }
+}
+`),
+    { ok: true, minOpaqueObligations: 1 },
+  );
+
+  add(
+    "perf/pipe-try-30",
+    "perf",
+    wrapMod(`
+pub error E =
+  | Boom
+pub fn g(_ x: Int) -> Int fails E = { fail Boom }
+pub fn f(x: Int) -> Int fails E = {
+  x${" |> g?".repeat(30)}
+}
+`),
+    { ok: true },
+    { maxElapsedMs: 250 },
+  );
+
+  const gjDagX = Array.from({ length: 60 }, (_, i) => `  let x${i + 1} = (x${i}, x${i})`).join("\n");
+  const gjDagY = Array.from({ length: 60 }, (_, i) => `  let y${i + 1} = (y${i}, y${i})`).join("\n");
+  add(
+    "perf/generic-join-60",
+    "perf",
+    wrapMod(`
+pub domain U = Int in 0..=100
+pub fn two(p: a, q: a) -> Int = { 0 }
+pub fn f(a: U, b: U) -> Int = {
+  let x0 = a - b
+  let y0 = a
+${gjDagX}
+${gjDagY}
+  two(p: x60, q: y60)
+}
+`),
+    { ok: true },
+    { oracleCheck: false, maxElapsedMs: 250 },
+  );
+
+  const topLets4k = Array.from({ length: 4000 }, (_, i) => `pub let c${i}: Int = ${i ? `c${i - 1}` : "1"}`).join("\n");
+  add(
+    "perf/top-lets-4000",
+    "perf",
+    wrapMod(topLets4k),
+    { ok: true },
+    { oracleCheck: false, maxElapsedMs: 250 },
+  );
+
+  // --- 12. DAG Performance Gates ---
   const dag22Lets = Array.from({ length: 22 }, (_, i) => `  let x${i + 1} = (x${i}, x${i})`).join("\n");
   add(
     "perf/snd-x22-dag",

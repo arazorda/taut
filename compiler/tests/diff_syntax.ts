@@ -787,6 +787,45 @@ pub fn add(_ a: Int, _ b: Int) -> Int = {
     checkLex: false,
   });
 
+  // --- Neon B8 + multi-realm `cap` ---
+  addOracle(
+    "v33/fmt-ml-match-arm-and-paren",
+    "v33-pos",
+    wrapModule(`pub fn m(b: Bool) -> Text = {
+  match b {
+    true => \\\\hi
+    ,
+    false => (\\\\bye
+    ),
+  }
+}`),
+    { collectLints: true, checkFmt: true, checkLex: false },
+  );
+
+  cases.push({
+    id: "l1/cap-multi-realm",
+    group: "l1-pos",
+    src: `module Infra.MultiCap
+level L1
+realm client
+
+pub cap HostIntl in realm client | server
+`,
+    collectLints: true,
+    expected: {
+      ok: true,
+      module: "Infra.MultiCap",
+      level: "L1",
+      realm: "client",
+      imports: [],
+      decls: [{ kind: "CapDecl", name: "HostIntl" }],
+      lints: [],
+    },
+    checkFmt: true,
+    oracleFmtCheck: false,
+    checkLex: false,
+  });
+
   return cases;
 }
 

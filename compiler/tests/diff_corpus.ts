@@ -33,7 +33,12 @@ const TESTS_DIR = resolve(REPO_ROOT, "phase0/0a-kernel/tests");
 const DEFAULT_WRAP_HEADER = "module Test.Mod\nlevel L3\nrealm shared\n";
 
 // Intentional Phase 1 extensions not accepted by frozen Phase 0A (keep minimal & explicit!).
-const PHASE1_EXT_ALLOWLIST = new Set<string>([]);
+const PHASE1_EXT_ALLOWLIST = new Set<string>([
+  "parser.test.ts:570", // Phase 1 supports `foreign npm` / `remote fn`; Phase 0A rejects as UnsupportedDeclaration.
+  "typecheck.test.ts:1484", // Phase 1 supports `foreign npm`; Phase 0A rejects as UnsupportedDeclaration.
+  "typecheck.test.ts:2148", // Phase 1 supports `remote fn`; Phase 0A rejects as UnsupportedDeclaration.
+  "interpreter.test.ts:1035", // Phase 1 registers `Array.build`; Phase 0A had a stale `pending stdlib registration` rejection.
+]);
 
 interface CorpusItem {
   id: string;

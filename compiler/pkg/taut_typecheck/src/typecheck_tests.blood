@@ -732,3 +732,300 @@ test "Gate #1 patterns: 22-col Bool tuple perf, nested closed wildcard ban, lite
     assert tp_b.bindings[0].path.len == 1u32
     assert tp_b.path_steps[tp_b.bindings[0].path.start.to_u64()] == AccessStep.TupleIdx { idx: 0u32 }
 }
+
+test "Gate #1 final closure: evil_cast rigid var B1, interned Decimal53/Domain, t26 closed memo, overlap_or_some, nested_adt_tuple" {
+    let pool = TypePool.new()
+    let payloads = NominalPayloadTable.new()
+
+    // 1. Interned Decimal53 & Domain constructors return identical TypeId
+    let d2a = pool.mk_decimal53(2u8)
+    let d2b = pool.mk_decimal53(2u8)
+    assert d2a.raw == d2b.raw
+    let usd_def = pool.register_def("Demo.Usd")
+    let u1 = pool.mk_domain(usd_def, false)
+    let u2 = pool.mk_domain(usd_def, false)
+    let uu = pool.mk_domain(usd_def, true)
+    assert u1.raw == u2.raw
+    assert u1.raw != uu.raw
+
+    // 2. Neon B1: pick(x: (a, []), y: (1, [1])) must FAIL (never bind rigid caller var `a`!)
+    let t_param = pool.mk_type_var("t", false)
+    let a_rigid = pool.mk_type_var("a", false)
+    let e_infer = pool.mk_type_var("_e", true)
+    let arg1 = pool.mk_tuple([a_rigid, pool.mk_array(e_infer)])
+    let arg2 = pool.mk_tuple([TY_INT, pool.mk_array(TY_INT)])
+    let subst = SubstMap.new()
+    assert unify_generic(mut pool, t_param, arg1, mut subst, true)
+    assert !unify_generic(mut pool, t_param, arg2, mut subst, true)
+
+    // 3. t26_closed_direct_perf: 26-level shared tuple DAG stays O(V+E)
+    let color_def = pool.register_def("Demo.Color")
+    let color_ty = pool.mk_adt(color_def, [], false)
+    let closed_tbl = compute_closed_sum_fixpoint(pool, payloads)
+    let cur = color_ty
+    let i: u32 = 0u32
+    while i < 26u32 {
+        cur = pool.mk_tuple([cur, cur])
+        i = i + 1u32
+    }
+    assert ty_contains_closed_sum(pool, closed_tbl, cur)
+    assert field_pat_violates_closed_sum(pool, closed_tbl, color_ty, true, false, false)
+    assert !field_pat_violates_closed_sum(pool, closed_tbl, TY_INT, true, false, false)
+    assert !field_pat_violates_closed_sum(pool, closed_tbl, color_ty, false, true, true)
+    assert field_pat_violates_closed_sum(pool, closed_tbl, color_ty, false, true, false)
+
+    // 4. overlap_or_some: Some(true) | Some(_) -> OverlappingOrPattern!
+    let opt_def = pool.register_def("Demo.OptB")
+    let opt_ty = pool.mk_adt(opt_def, [TY_BOOL], false)
+    let opt_vs: Vec<MatchVariantSpec> = Vec.new()
+    opt_vs.push(MatchVariantSpec {
+        owner_def: opt_def, variant_idx: 0u32, name: "None",
+        is_tuple: false, is_record: false,
+        tuple_types: Vec.new(), field_names: Vec.new(), field_types: Vec.new(),
+    })
+    let b_ts: Vec<TypeId> = Vec.new()
+    b_ts.push(TY_BOOL)
+    opt_vs.push(MatchVariantSpec {
+        owner_def: opt_def, variant_idx: 1u32, name: "Some",
+        is_tuple: true, is_record: false,
+        tuple_types: b_ts, field_names: Vec.new(), field_types: Vec.new(),
+    })
+    let tp_os = DecisionTreePool.new()
+    let s_t_args: Vec<SimplePat> = Vec.new()
+    s_t_args.push(SimplePat { kind: SimplePatKind.Bool { val: true }, line: 1u32, col: 6u32 })
+    let s_w_args: Vec<SimplePat> = Vec.new()
+    s_w_args.push(SimplePat { kind: SimplePatKind.Wildcard, line: 1u32, col: 18u32 })
+    let os_alts: Vec<SimplePat> = Vec.new()
+    os_alts.push(SimplePat {
+        kind: SimplePatKind.Ctor { name: "Some", args: s_t_args, field_names: Vec.new(), field_pats: Vec.new(), has_rest: false },
+        line: 1u32, col: 1u32,
+    })
+    os_alts.push(SimplePat {
+        kind: SimplePatKind.Ctor { name: "Some", args: s_w_args, field_names: Vec.new(), field_pats: Vec.new(), has_rest: false },
+        line: 1u32, col: 13u32,
+    })
+    let os_arms: Vec<SimplePat> = Vec.new()
+    os_arms.push(SimplePat { kind: SimplePatKind.Or { alts: os_alts }, line: 1u32, col: 1u32 })
+    os_arms.push(SimplePat {
+        kind: SimplePatKind.Ctor { name: "None", args: Vec.new(), field_names: Vec.new(), field_pats: Vec.new(), has_rest: false },
+        line: 2u32, col: 1u32,
+    })
+    let r_os = compile_simple_match(pool, closed_tbl, mut tp_os, opt_ty, os_arms.view_of(), opt_vs.view_of(), 1u32, 1u32)
+    assert r_os.diagnostics.len() == 1u64
+    assert r_os.diagnostics[0].code == "OverlappingOrPattern"
+
+    // 5. nested_adt_tuple_pos: (Some(true), _), (Some(false), _), (None, _) -> 0 diags!
+    let oi_ty = pool.mk_tuple([opt_ty, TY_INT])
+    let tp_nt = DecisionTreePool.new()
+    let nt_arms: Vec<SimplePat> = Vec.new()
+    let nt1: Vec<SimplePat> = Vec.new()
+    let nt1_s: Vec<SimplePat> = Vec.new()
+    nt1_s.push(SimplePat { kind: SimplePatKind.Bool { val: true }, line: 1u32, col: 7u32 })
+    nt1.push(SimplePat {
+        kind: SimplePatKind.Ctor { name: "Some", args: nt1_s, field_names: Vec.new(), field_pats: Vec.new(), has_rest: false },
+        line: 1u32, col: 2u32,
+    })
+    nt1.push(SimplePat { kind: SimplePatKind.Wildcard, line: 1u32, col: 15u32 })
+    nt_arms.push(SimplePat { kind: SimplePatKind.Tuple { elems: nt1 }, line: 1u32, col: 1u32 })
+
+    let nt2: Vec<SimplePat> = Vec.new()
+    let nt2_s: Vec<SimplePat> = Vec.new()
+    nt2_s.push(SimplePat { kind: SimplePatKind.Bool { val: false }, line: 2u32, col: 7u32 })
+    nt2.push(SimplePat {
+        kind: SimplePatKind.Ctor { name: "Some", args: nt2_s, field_names: Vec.new(), field_pats: Vec.new(), has_rest: false },
+        line: 2u32, col: 2u32,
+    })
+    nt2.push(SimplePat { kind: SimplePatKind.Wildcard, line: 2u32, col: 16u32 })
+    nt_arms.push(SimplePat { kind: SimplePatKind.Tuple { elems: nt2 }, line: 2u32, col: 1u32 })
+
+    let nt3: Vec<SimplePat> = Vec.new()
+    nt3.push(SimplePat {
+        kind: SimplePatKind.Ctor { name: "None", args: Vec.new(), field_names: Vec.new(), field_pats: Vec.new(), has_rest: false },
+        line: 3u32, col: 2u32,
+    })
+    nt3.push(SimplePat { kind: SimplePatKind.Wildcard, line: 3u32, col: 8u32 })
+    nt_arms.push(SimplePat { kind: SimplePatKind.Tuple { elems: nt3 }, line: 3u32, col: 1u32 })
+
+    let r_nt = compile_simple_match(pool, closed_tbl, mut tp_nt, oi_ty, nt_arms.view_of(), opt_vs.view_of(), 1u32, 1u32)
+    assert r_nt.diagnostics.len() == 0u64
+
+    // Missing (Some(false), _) -> NonExhaustiveMatch!
+    let tp_nt_miss = DecisionTreePool.new()
+    let nt_miss: Vec<SimplePat> = Vec.new()
+    let m1: Vec<SimplePat> = Vec.new()
+    let m1_s: Vec<SimplePat> = Vec.new()
+    m1_s.push(SimplePat { kind: SimplePatKind.Bool { val: true }, line: 1u32, col: 7u32 })
+    m1.push(SimplePat {
+        kind: SimplePatKind.Ctor { name: "Some", args: m1_s, field_names: Vec.new(), field_pats: Vec.new(), has_rest: false },
+        line: 1u32, col: 2u32,
+    })
+    m1.push(SimplePat { kind: SimplePatKind.Wildcard, line: 1u32, col: 15u32 })
+    nt_miss.push(SimplePat { kind: SimplePatKind.Tuple { elems: m1 }, line: 1u32, col: 1u32 })
+    let m2: Vec<SimplePat> = Vec.new()
+    m2.push(SimplePat {
+        kind: SimplePatKind.Ctor { name: "None", args: Vec.new(), field_names: Vec.new(), field_pats: Vec.new(), has_rest: false },
+        line: 2u32, col: 2u32,
+    })
+    m2.push(SimplePat { kind: SimplePatKind.Wildcard, line: 2u32, col: 8u32 })
+    nt_miss.push(SimplePat { kind: SimplePatKind.Tuple { elems: m2 }, line: 2u32, col: 1u32 })
+    let r_nt_miss = compile_simple_match(pool, closed_tbl, mut tp_nt_miss, oi_ty, nt_miss.view_of(), opt_vs.view_of(), 1u32, 1u32)
+    assert r_nt_miss.diagnostics.len() == 1u64
+    assert r_nt_miss.diagnostics[0].code == "NonExhaustiveMatch"
+
+    // 6. bool-diag-22: 22-col diagonal Bool tuple short-circuits via any_row_is_all_any (<1ms!)
+    let bd_tys: Vec<TypeId> = Vec.new()
+    let ci: u32 = 0u32
+    while ci < 22u32 {
+        bd_tys.push(TY_BOOL)
+        ci = ci + 1u32
+    }
+    let bd_ty = pool.mk_tuple(bd_tys.view_of())
+    let bd_arms: Vec<SimplePat> = Vec.new()
+    let ri: u32 = 0u32
+    while ri < 22u32 {
+        let row_elems: Vec<SimplePat> = Vec.new()
+        let col_i: u32 = 0u32
+        while col_i < 22u32 {
+            if col_i == ri {
+                row_elems.push(SimplePat { kind: SimplePatKind.Bool { val: true }, line: 1u32, col: 1u32 })
+            } else {
+                row_elems.push(SimplePat { kind: SimplePatKind.Wildcard, line: 1u32, col: 1u32 })
+            }
+            col_i = col_i + 1u32
+        }
+        bd_arms.push(SimplePat { kind: SimplePatKind.Tuple { elems: row_elems }, line: 1u32, col: 1u32 })
+        ri = ri + 1u32
+    }
+    let tp_bd = DecisionTreePool.new()
+    let r_bd = compile_simple_match(pool, closed_tbl, mut tp_bd, bd_ty, bd_arms.view_of(), [], 1u32, 1u32)
+    assert r_bd.diagnostics.len() == 1u64
+    assert r_bd.diagnostics[0].code == "NonExhaustiveMatch"
+
+    // 7. or-pat-3000: emits PatternComplexityExceeded immediately (<1ms!)
+    let big_or_alts: Vec<SimplePat> = Vec.new()
+    let oi: u32 = 0u32
+    while oi < 3000u32 {
+        big_or_alts.push(SimplePat { kind: SimplePatKind.Int { raw: "${oi}" }, line: 1u32, col: 1u32 })
+        oi = oi + 1u32
+    }
+    let big_or_arms: Vec<SimplePat> = Vec.new()
+    big_or_arms.push(SimplePat { kind: SimplePatKind.Or { alts: big_or_alts }, line: 1u32, col: 1u32 })
+    big_or_arms.push(SimplePat { kind: SimplePatKind.Wildcard, line: 2u32, col: 1u32 })
+    let tp_big_or = DecisionTreePool.new()
+    let r_big_or = compile_simple_match(pool, closed_tbl, mut tp_big_or, TY_INT, big_or_arms.view_of(), [], 1u32, 1u32)
+    assert r_big_or.diagnostics.len() >= 1u64
+    assert r_big_or.diagnostics[0].code == "PatternComplexityExceeded"
+
+    // 8. f-nested-or-ok: Some(Red | Blue) => 1, Some(Green) => 2, None => 0 -> 0 diags!
+    let c3_def = pool.register_def("Demo.C3")
+    let c3_ty = pool.mk_adt(c3_def, [], false)
+    let opt_c3 = pool.mk_adt(opt_def, [c3_ty], false)
+    let c3_vs: Vec<MatchVariantSpec> = Vec.new()
+    c3_vs.push(MatchVariantSpec {
+        owner_def: opt_def, variant_idx: 0u32, name: "None",
+        is_tuple: false, is_record: false, tuple_types: Vec.new(), field_names: Vec.new(), field_types: Vec.new(),
+    })
+    let c3_ts: Vec<TypeId> = Vec.new()
+    c3_ts.push(c3_ty)
+    c3_vs.push(MatchVariantSpec {
+        owner_def: opt_def, variant_idx: 1u32, name: "Some",
+        is_tuple: true, is_record: false, tuple_types: c3_ts, field_names: Vec.new(), field_types: Vec.new(),
+    })
+    c3_vs.push(MatchVariantSpec {
+        owner_def: c3_def, variant_idx: 0u32, name: "Red",
+        is_tuple: false, is_record: false, tuple_types: Vec.new(), field_names: Vec.new(), field_types: Vec.new(),
+    })
+    c3_vs.push(MatchVariantSpec {
+        owner_def: c3_def, variant_idx: 1u32, name: "Blue",
+        is_tuple: false, is_record: false, tuple_types: Vec.new(), field_names: Vec.new(), field_types: Vec.new(),
+    })
+    c3_vs.push(MatchVariantSpec {
+        owner_def: c3_def, variant_idx: 2u32, name: "Green",
+        is_tuple: false, is_record: false, tuple_types: Vec.new(), field_names: Vec.new(), field_types: Vec.new(),
+    })
+    let rb_alts: Vec<SimplePat> = Vec.new()
+    rb_alts.push(SimplePat {
+        kind: SimplePatKind.Ctor { name: "Red", args: Vec.new(), field_names: Vec.new(), field_pats: Vec.new(), has_rest: false },
+        line: 1u32, col: 6u32,
+    })
+    rb_alts.push(SimplePat {
+        kind: SimplePatKind.Ctor { name: "Blue", args: Vec.new(), field_names: Vec.new(), field_pats: Vec.new(), has_rest: false },
+        line: 1u32, col: 12u32,
+    })
+    let s_rb_args: Vec<SimplePat> = Vec.new()
+    s_rb_args.push(SimplePat { kind: SimplePatKind.Or { alts: rb_alts }, line: 1u32, col: 6u32 })
+    let s_g_args: Vec<SimplePat> = Vec.new()
+    s_g_args.push(SimplePat {
+        kind: SimplePatKind.Ctor { name: "Green", args: Vec.new(), field_names: Vec.new(), field_pats: Vec.new(), has_rest: false },
+        line: 2u32, col: 6u32,
+    })
+    let nor_arms: Vec<SimplePat> = Vec.new()
+    nor_arms.push(SimplePat {
+        kind: SimplePatKind.Ctor { name: "Some", args: s_rb_args, field_names: Vec.new(), field_pats: Vec.new(), has_rest: false },
+        line: 1u32, col: 1u32,
+    })
+    nor_arms.push(SimplePat {
+        kind: SimplePatKind.Ctor { name: "Some", args: s_g_args, field_names: Vec.new(), field_pats: Vec.new(), has_rest: false },
+        line: 2u32, col: 1u32,
+    })
+    nor_arms.push(SimplePat {
+        kind: SimplePatKind.Ctor { name: "None", args: Vec.new(), field_names: Vec.new(), field_pats: Vec.new(), has_rest: false },
+        line: 3u32, col: 1u32,
+    })
+    let tp_nor = DecisionTreePool.new()
+    let r_nor = compile_simple_match(pool, closed_tbl, mut tp_nor, opt_c3, nor_arms.view_of(), c3_vs.view_of(), 1u32, 1u32)
+    assert r_nor.diagnostics.len() == 0u64
+
+    // 9. instantiate_type_vars enables polyrec-grow `g(x: [x])` cleanly!
+    let a_id: u32 = match pool.kind(a_rigid) { TypeKind.TypeVar { id, .. } => id, _ => 0u32 }
+    let q_ids: [u32; 1] = [a_id]
+    let fresh_map = SubstMap.new()
+    let inst_param = instantiate_type_vars(mut pool, a_rigid, q_ids, mut fresh_map)
+    let pr_subst = SubstMap.new()
+    assert unify_generic(mut pool, inst_param, pool.mk_array(a_rigid), mut pr_subst, true)
+
+    // 10. f-struct-pat-nonexhaustive: S { c: Red, d: Red }, S { c: Blue, d: Blue } -> NonExhaustiveMatch!
+    let s2_def = pool.register_def("Demo.S2")
+    let s2_ty = pool.mk_struct(s2_def, [])
+    let c2_def = pool.register_def("Demo.C2")
+    let c2_ty = pool.mk_adt(c2_def, [], false)
+    let s2_vs: Vec<MatchVariantSpec> = Vec.new()
+    let s2_fnames: Vec<str> = Vec.new()
+    s2_fnames.push("c")
+    s2_fnames.push("d")
+    let s2_ftys: Vec<TypeId> = Vec.new()
+    s2_ftys.push(c2_ty)
+    s2_ftys.push(c2_ty)
+    s2_vs.push(MatchVariantSpec {
+        owner_def: s2_def, variant_idx: 0u32, name: "S",
+        is_tuple: false, is_record: true,
+        tuple_types: Vec.new(), field_names: s2_fnames, field_types: s2_ftys,
+    })
+    s2_vs.push(MatchVariantSpec {
+        owner_def: c2_def, variant_idx: 0u32, name: "Red",
+        is_tuple: false, is_record: false, tuple_types: Vec.new(), field_names: Vec.new(), field_types: Vec.new(),
+    })
+    s2_vs.push(MatchVariantSpec {
+        owner_def: c2_def, variant_idx: 1u32, name: "Blue",
+        is_tuple: false, is_record: false, tuple_types: Vec.new(), field_names: Vec.new(), field_types: Vec.new(),
+    })
+    let s2_a1_fn: Vec<str> = Vec.new()
+    s2_a1_fn.push("c")
+    s2_a1_fn.push("d")
+    let s2_a1_fp: Vec<SimplePat> = Vec.new()
+    s2_a1_fp.push(SimplePat { kind: SimplePatKind.Ctor { name: "Red", args: Vec.new(), field_names: Vec.new(), field_pats: Vec.new(), has_rest: false }, line: 1u32, col: 1u32 })
+    s2_a1_fp.push(SimplePat { kind: SimplePatKind.Ctor { name: "Red", args: Vec.new(), field_names: Vec.new(), field_pats: Vec.new(), has_rest: false }, line: 1u32, col: 1u32 })
+    let s2_a2_fn: Vec<str> = Vec.new()
+    s2_a2_fn.push("c")
+    s2_a2_fn.push("d")
+    let s2_a2_fp: Vec<SimplePat> = Vec.new()
+    s2_a2_fp.push(SimplePat { kind: SimplePatKind.Ctor { name: "Blue", args: Vec.new(), field_names: Vec.new(), field_pats: Vec.new(), has_rest: false }, line: 2u32, col: 1u32 })
+    s2_a2_fp.push(SimplePat { kind: SimplePatKind.Ctor { name: "Blue", args: Vec.new(), field_names: Vec.new(), field_pats: Vec.new(), has_rest: false }, line: 2u32, col: 1u32 })
+    let s2_arms: Vec<SimplePat> = Vec.new()
+    s2_arms.push(SimplePat { kind: SimplePatKind.Ctor { name: "S", args: Vec.new(), field_names: s2_a1_fn, field_pats: s2_a1_fp, has_rest: false }, line: 1u32, col: 1u32 })
+    s2_arms.push(SimplePat { kind: SimplePatKind.Ctor { name: "S", args: Vec.new(), field_names: s2_a2_fn, field_pats: s2_a2_fp, has_rest: false }, line: 2u32, col: 1u32 })
+    let tp_s2 = DecisionTreePool.new()
+    let r_s2 = compile_simple_match(pool, closed_tbl, mut tp_s2, s2_ty, s2_arms.view_of(), s2_vs.view_of(), 1u32, 1u32)
+    assert r_s2.diagnostics.len() == 1u64
+    assert r_s2.diagnostics[0].code == "NonExhaustiveMatch"
+}

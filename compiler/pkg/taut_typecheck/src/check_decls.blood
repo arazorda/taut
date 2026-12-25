@@ -330,9 +330,20 @@ fn resolve_type_node(
             let ui: u32 = 0u32
             while ui < uses.len {
                 let up: u32 = ast.id_pool[(uses.start + ui).to_u64()]
+                let usegs: Vec<str> = path_to_segs(ast, up)
                 let ustr: str = taut_syntax.Ast.path_str(ast, up)
-                let sym: taut_base.Sym = env.interner.intern(ustr)
-                uses_v.push(sym.raw)
+                if usegs.len() == 1u64 && is_builtin_cap(ustr) {
+                    let sym: taut_base.Sym = env.interner.intern(ustr)
+                    uses_v.push(sym.raw)
+                } else {
+                    let clk: SymbolLookup = resolve_symbol_path(env, cur_mod_idx, usegs)
+                    if !clk.found || clk.is_private || clk.kind != DECL_KIND_CAP {
+                        env.push_diag("UnknownCapability", file, sp.line, sp.col, "Unknown capability '${ustr}' in function type")
+                    } else {
+                        let sym: taut_base.Sym = env.interner.intern(ustr)
+                        uses_v.push(sym.raw)
+                    }
+                }
                 ui = ui + 1u32
             }
             let _ = empty_uses
@@ -719,7 +730,7 @@ fn check_top_level_lets_order(
     let let_names: Vec<str> = Vec.new()
     let let_name_to_node: std.Map<str, u64> = std.Map.new()
     let let_exprs: Vec<u32> = Vec.new()
-    // Also check top-level `let` named `outcome` / `self` conflicts (M2).
+    // Also check top-level `let`/`fn` named `outcome` / `self` conflicts (M2).
     let has_any_ensures: bool = false
     let has_any_invariant: bool = false
     let dci: u64 = 0u64
@@ -732,6 +743,20 @@ fn check_top_level_lets_order(
             _ => {},
         }
         dci = dci + 1u64
+    }
+    let fci_m2: u64 = 0u64
+    while fci_m2 < m.fn_ids.len() {
+        let finfo_m2: view FnInfo = env.fns[m.fn_ids[fci_m2].to_u64()]
+        if finfo_m2.name == "self" && has_any_invariant {
+            env.push_diag("VariableShadowingForbidden", file, 1u32, 1u32, "Top-level 'fn self' conflicts with 'self' binding inside 'invariant'")
+        }
+        if finfo_m2.name == "outcome" && has_any_ensures {
+            env.push_diag("VariableShadowingForbidden", file, 1u32, 1u32, "Top-level 'fn outcome' conflicts with 'outcome' binding inside 'ensures'")
+        }
+        fci_m2 = fci_m2 + 1u64
+    }
+    if m.let_ids.len() == 0u64 {
+        return
     }
     let li: u64 = 0u64
     while li < m.let_ids.len() {
@@ -1122,6 +1147,16 @@ pub fn check_project_decls(root: view str) -> TypeEnv needs { std.sys.Fs } fails
 
 /// Checks all declarations from in-memory `(rel_path, source)` pairs (pure; used by unit tests).
 pub fn check_files_decls(rel_paths: Vec<str>, contents: Vec<str>) -> TypeEnv {
+    let (env, _asts, _map) = check_files_decls_reuse_asts(rel_paths, contents)
+    env
+}
+
+/// Checks declarations while returning the already-parsed `Ast`s from `taut_core.resolve_files`
+/// (eliminates redundant re-parsing across `taut_core` -> `check_decls` -> `check_module`).
+pub fn check_files_decls_reuse_asts(
+    rel_paths: Vec<str>,
+    contents: Vec<str>,
+) -> (TypeEnv, Vec<taut_syntax.Ast>, std.Map<str, u64>) {
     let env = TypeEnv.new()
     // 1. Run Commit 43 resolver first for module path, cycle, realm, and duplicate-decl checks.
     let pairs: Vec<(str, str)> = Vec.with_capacity(rel_paths.len())
@@ -1138,26 +1173,37 @@ pub fn check_files_decls(rel_paths: Vec<str>, contents: Vec<str>) -> TypeEnv {
             env.push_diag(d.code, d.file, d.line, d.col, d.message)
             di = di + 1u64
         }
-        return env
+        return (env, Vec.new(), std.Map.new())
     }
 
-    // 2. Parse each file cleanly into `asts` and build path -> index map.
-    let asts: Vec<taut_syntax.Ast> = Vec.with_capacity(rel_paths.len())
+    // 2. Reuse `graph.parsed_asts` (aligned 1-to-1 with `graph.modules`) — zero re-parsing!
+    let asts: Vec<taut_syntax.Ast> = graph.parsed_asts
     let path_to_ast: std.Map<str, u64> = std.Map.new()
     let pi: u64 = 0u64
-    while pi < rel_paths.len() {
-        let norm: str = taut_core.normalize_rel_path(rel_paths[pi])
-        let ast: taut_syntax.Ast = try {
-            taut_syntax.parse_module(contents[pi], false)?
-        } catch {
-            taut_syntax.SyntaxDiag { code, message, line, col, start: _, end: _, hint: _ } => {
-                env.push_diag(taut_syntax.SyntaxCode.as_str(code), norm, line, col, message)
-                return env
-            },
-        }
-        path_to_ast.insert(norm, pi)
-        asts.push(move ast)
+    while pi < graph.modules.len() && pi < asts.len() {
+        path_to_ast.insert(graph.modules[pi].path.clone(), pi)
         pi = pi + 1u64
+    }
+    if pi < rel_paths.len() {
+        // Safety fallback if any file was not represented in `graph.parsed_asts`.
+        let fi: u64 = 0u64
+        while fi < rel_paths.len() {
+            let norm: str = taut_core.normalize_rel_path(rel_paths[fi])
+            if !path_to_ast.contains(norm.clone()) {
+                let ast: taut_syntax.Ast = try {
+                    taut_syntax.parse_module(contents[fi], false)?
+                } catch {
+                    taut_syntax.SyntaxDiag { code, message, line, col, start: _, end: _, hint: _ } => {
+                        env.push_diag(taut_syntax.SyntaxCode.as_str(code), norm, line, col, message)
+                        return (env, asts, path_to_ast)
+                    },
+                }
+                let idx_a: u64 = asts.len()
+                asts.push(move ast)
+                path_to_ast.insert(norm, idx_a)
+            }
+            fi = fi + 1u64
+        }
     }
 
     // 3. Pass 1: Register all modules & nominal DefIds in deterministic `topo_order`.
@@ -1178,7 +1224,7 @@ pub fn check_files_decls(rel_paths: Vec<str>, contents: Vec<str>) -> TypeEnv {
         // N10: User modules cannot declare `module Core` or `module Core.*`.
         if rm.name == "Core" || rm.name.starts_with("Core.") {
             env.push_diag("DuplicateDecl", rm.path, 1u32, 1u32, "Module '${rm.name}' cannot use the reserved 'Core.*' standard library namespace")
-            return env
+            return (env, asts, path_to_ast)
         }
         let ast_idx: u64 = match path_to_ast.get_view(rm.path) {
             Option.Some(idx) => idx.to_owned(),
@@ -1237,6 +1283,7 @@ pub fn check_files_decls(rel_paths: Vec<str>, contents: Vec<str>) -> TypeEnv {
                         tpi = tpi + 1u32
                     }
                     let idx: u32 = env.opaques.len().to_u32()
+                    env.opaque_by_def.insert(def.raw, idx)
                     env.opaques.push(OpaqueInfo {
                         def,
                         mod_idx,
@@ -1264,6 +1311,7 @@ pub fn check_files_decls(rel_paths: Vec<str>, contents: Vec<str>) -> TypeEnv {
                         tpi = tpi + 1u32
                     }
                     let idx: u32 = env.structs.len().to_u32()
+                    env.struct_by_def.insert(def.raw, idx)
                     env.structs.push(StructInfo {
                         def,
                         mod_idx,
@@ -1290,6 +1338,7 @@ pub fn check_files_decls(rel_paths: Vec<str>, contents: Vec<str>) -> TypeEnv {
                         tpi = tpi + 1u32
                     }
                     let idx: u32 = env.adts.len().to_u32()
+                    env.adt_by_def.insert(def.raw, idx)
                     env.adts.push(AdtInfo {
                         def,
                         mod_idx,
@@ -1359,6 +1408,7 @@ pub fn check_files_decls(rel_paths: Vec<str>, contents: Vec<str>) -> TypeEnv {
                         param_types: Vec.new(),
                         ret_type: TY_UNIT,
                         fails_names: Vec.new(),
+                        fails_defs: Vec.new(),
                         uses_names: Vec.new(),
                         where_var_names: Vec.new(),
                         where_bits: Vec.new(),
@@ -1369,6 +1419,37 @@ pub fn check_files_decls(rel_paths: Vec<str>, contents: Vec<str>) -> TypeEnv {
                     env.modules[mod_idx.to_u64()].name_to_kind.insert(name.to_owned(), DECL_KIND_FN)
                     env.modules[mod_idx.to_u64()].name_to_idx.insert(name.to_owned(), idx)
                     env.modules[mod_idx.to_u64()].name_to_pub.insert(name.to_owned(), f.is_pub)
+                },
+                taut_syntax.TopDecl.ForeignFn(ff) => {
+                    let full_nm: str = taut_syntax.Ast.path_str(ast, ff.target)
+                    let qname: str = "${rm.name}.${full_nm}"
+                    let def: DefId = env.pool.register_def(qname)
+                    let idx: u32 = env.fns.len().to_u32()
+                    env.fns.push(FnInfo {
+                        def,
+                        mod_idx,
+                        name: full_nm.clone(),
+                        is_pub: ff.is_pub,
+                        is_export: false,
+                        is_commutative: false,
+                        is_spec: false,
+                        has_requires: false,
+                        param_names: Vec.new(),
+                        param_positional: Vec.new(),
+                        param_types: Vec.new(),
+                        ret_type: TY_UNIT,
+                        fails_names: Vec.new(),
+                        fails_defs: Vec.new(),
+                        uses_names: Vec.new(),
+                        where_var_names: Vec.new(),
+                        where_bits: Vec.new(),
+                        has_ensures: false,
+                        body_expr: taut_syntax.NO_ID,
+                    })
+                    env.modules[mod_idx.to_u64()].fn_ids.push(idx)
+                    env.modules[mod_idx.to_u64()].name_to_kind.insert(full_nm.clone(), DECL_KIND_FN)
+                    env.modules[mod_idx.to_u64()].name_to_idx.insert(full_nm.clone(), idx)
+                    env.modules[mod_idx.to_u64()].name_to_pub.insert(full_nm, ff.is_pub)
                 },
                 taut_syntax.TopDecl.Let(l) => {
                     let name: view str = ast.idents[l.name.to_u64()].name
@@ -1739,6 +1820,7 @@ pub fn check_files_decls(rel_paths: Vec<str>, contents: Vec<str>) -> TypeEnv {
                         resolve_type_node(mut env, ast, mod_idx, mpath, f.ret_type, mut tps, mut tvars, true)
                     }
                     let fnames_err: Vec<str> = Vec.new()
+                    let fdefs_err: Vec<DefId> = Vec.new()
                     let fei: u32 = 0u32
                     while fei < f.fails.len {
                         let ep: u32 = ast.id_pool[(f.fails.start + fei).to_u64()]
@@ -1750,6 +1832,7 @@ pub fn check_files_decls(rel_paths: Vec<str>, contents: Vec<str>) -> TypeEnv {
                             env.push_diag("UnknownType", mpath, epsp.line, epsp.col, "Unknown nominal error type '${pstr}' in 'fails' clause")
                         } else {
                             fnames_err.push(pstr)
+                            fdefs_err.push(env.errors[lk.idx.to_u64()].def)
                         }
                         fei = fei + 1u32
                     }
@@ -1793,9 +1876,84 @@ pub fn check_files_decls(rel_paths: Vec<str>, contents: Vec<str>) -> TypeEnv {
                             env.fns[fidx].param_types = ptys
                             env.fns[fidx].ret_type = rty
                             env.fns[fidx].fails_names = fnames_err
+                            env.fns[fidx].fails_defs = fdefs_err
                             env.fns[fidx].uses_names = unames
                             env.fns[fidx].where_var_names = wnames
                             env.fns[fidx].where_bits = wbits
+                        },
+                        Option.None => {},
+                    }
+                },
+                taut_syntax.TopDecl.ForeignFn(ff) => {
+                    let full_nm: str = taut_syntax.Ast.path_str(ast, ff.target)
+                    let tps: Vec<str> = Vec.new()
+                    let tvars: Vec<TypeId> = Vec.new()
+                    let pnames: Vec<str> = Vec.new()
+                    let ppos: Vec<bool> = Vec.new()
+                    let ptys: Vec<TypeId> = Vec.new()
+                    let p_i: u32 = 0u32
+                    while p_i < ff.params.len {
+                        let fp: view taut_syntax.FnParam = ast.fn_params[(ff.params.start + p_i).to_u64()]
+                        let pnm: view str = ast.idents[fp.name.to_u64()].name
+                        let pty: TypeId = if fp.ty == taut_syntax.NO_ID {
+                            TY_UNIT
+                        } else {
+                            resolve_type_node(mut env, ast, mod_idx, mpath, fp.ty, mut tps, mut tvars, true)
+                        }
+                        pnames.push(pnm.to_owned())
+                        ppos.push(fp.positional)
+                        ptys.push(pty)
+                        p_i = p_i + 1u32
+                    }
+                    let rty: TypeId = if ff.ret_type == taut_syntax.NO_ID {
+                        TY_UNIT
+                    } else {
+                        resolve_type_node(mut env, ast, mod_idx, mpath, ff.ret_type, mut tps, mut tvars, true)
+                    }
+                    let fnames_err: Vec<str> = Vec.new()
+                    let fdefs_err: Vec<DefId> = Vec.new()
+                    let fei: u32 = 0u32
+                    while fei < ff.fails.len {
+                        let ep: u32 = ast.id_pool[(ff.fails.start + fei).to_u64()]
+                        let segs: Vec<str> = path_to_segs(ast, ep)
+                        let pstr: str = taut_syntax.Ast.path_str(ast, ep)
+                        let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
+                        if lk.found && !lk.is_private && lk.kind == DECL_KIND_ERROR {
+                            fnames_err.push(pstr)
+                            fdefs_err.push(env.errors[lk.idx.to_u64()].def)
+                        } else {
+                            env.push_diag("UnknownType", mpath, ff.span.line, ff.span.col, "Unknown nominal error type '${pstr}' in foreign fn 'fails' clause")
+                        }
+                        fei = fei + 1u32
+                    }
+                    let unames: Vec<str> = Vec.new()
+                    let ui: u32 = 0u32
+                    while ui < ff.uses.len {
+                        let up: u32 = ast.id_pool[(ff.uses.start + ui).to_u64()]
+                        let usegs: Vec<str> = path_to_segs(ast, up)
+                        let pstr: str = taut_syntax.Ast.path_str(ast, up)
+                        if usegs.len() == 1u64 && is_builtin_cap(pstr) {
+                            unames.push(pstr)
+                        } else {
+                            let clk: SymbolLookup = resolve_symbol_path(env, mod_idx, usegs)
+                            if !clk.found || clk.is_private || clk.kind != DECL_KIND_CAP {
+                                env.push_diag("UnknownCapability", mpath, ff.span.line, ff.span.col, "Unknown capability '${pstr}'")
+                            } else {
+                                unames.push(pstr)
+                            }
+                        }
+                        ui = ui + 1u32
+                    }
+                    match env.modules[mi].name_to_idx.get_view(full_nm) {
+                        Option.Some(fidx_v) => {
+                            let fidx: u64 = fidx_v.to_owned().to_u64()
+                            env.fns[fidx].param_names = pnames
+                            env.fns[fidx].param_positional = ppos
+                            env.fns[fidx].param_types = ptys
+                            env.fns[fidx].ret_type = rty
+                            env.fns[fidx].fails_names = fnames_err
+                            env.fns[fidx].fails_defs = fdefs_err
+                            env.fns[fidx].uses_names = unames
                         },
                         Option.None => {},
                     }
@@ -1821,5 +1979,5 @@ pub fn check_files_decls(rel_paths: Vec<str>, contents: Vec<str>) -> TypeEnv {
         check_top_level_lets_order(mut env, mod_idx, ast)
         mi = mi + 1u64
     }
-    env
+    (env, asts, path_to_ast)
 }
