@@ -1,0 +1,94 @@
+namespace taut_interp
+
+test "Commit 49 CoreIR lowering produces flat module with fn & let arenas" {
+    let src: str = r#"module Demo.Math
+level L1
+realm shared
+
+pub fn add(a: Int, b: Int) -> Int = {
+  a + b
+}
+
+let answer: Int = 42
+"#
+    let ast = taut_syntax.parse_module(src, false)?
+    let env = taut_typecheck.TypeEnv.new()
+    let cm = lower_module(ast, "Demo.Math", 0u32, env)
+    assert cm.name == "Demo.Math"
+    assert cm.fns.len() == 1u64
+    assert cm.lets.len() == 1u64
+    assert cm.find_fn("add") == .Some(0u32)
+    assert cm.find_let("answer") == .Some(0u32)
+    assert cm.fns[0].params.len() == 2u64
+    assert cm.fns[0].is_self_tail_eligible
+}
+
+test "Commit 49 ValPool equality, ordering, -0.0 IEEE-754 bits, and builtins" {
+    let vp = ValPool.new()
+
+    // IEEE-754 totalOrder: -0.0 < +0.0 and exact hex16 bits
+    let neg0: f64 = -0.0
+    let pos0: f64 = 0.0
+    assert f64_to_hex16(neg0) == "8000000000000000"
+    assert f64_to_hex16(pos0) == "0000000000000000"
+    assert float64_total_cmp(neg0, pos0) == -1i32
+    assert float64_total_cmp(pos0, neg0) == 1i32
+    assert float64_total_cmp(pos0, pos0) == 0i32
+
+    // Int.div_euclid / rem_euclid
+    let i_neg7 = vp.mk_int(-7i64)
+    let i_3 = vp.mk_int(3i64)
+    let q = try { call_builtin(mut vp, "Int", "div_euclid", [i_neg7, i_3], false)? } catch { _ => V_UNIT }
+    let r = try { call_builtin(mut vp, "Int", "rem_euclid", [i_neg7, i_3], false)? } catch { _ => V_UNIT }
+    assert val_eq(vp, q, vp.mk_int(-3i64), false)
+    assert val_eq(vp, r, vp.mk_int(2i64), false)
+
+    // Decimal53 HalfEven mul exactness: 2.50 * 1.00 -> 2.5 (HalfEven tie)
+    let d1 = vp.mk_dec53(250i64, 2u32)
+    let d2 = vp.mk_dec53(100i64, 2u32)
+    let rm = vp.mk_rounding_mode(taut_base.RoundingMode.HalfEven)
+    let dm = try { call_builtin(mut vp, "Decimal", "mul", [d1, d2, vp.mk_int(1i64), rm], false)? } catch { _ => V_UNIT }
+    assert val_eq(vp, dm, vp.mk_dec53(25i64, 1u32), false)
+    let ds = try { call_builtin(mut vp, "Decimal", "to_string", [dm], false)? } catch { _ => V_UNIT }
+    assert val_eq(vp, ds, vp.mk_text("2.5"), false)
+
+    // Text scalar order defeats UTF-16 order: U+10000 > U+E000
+    let t1 = vp.mk_text("\u{10000}")
+    let t2 = vp.mk_text("\u{E000}")
+    let cs = try { call_builtin(mut vp, "Text", "compare_scalar", [t1, t2], false)? } catch { _ => V_UNIT }
+    let cu = try { call_builtin(mut vp, "Text", "compare_utf16", [t1, t2], false)? } catch { _ => V_UNIT }
+    assert val_eq(vp, cs, vp.mk_int(1i64), false)
+    assert val_eq(vp, cu, vp.mk_int(-1i64), false)
+
+    // Array ops & closed ArrayBuilder trap
+    let arr = vp.mk_array([vp.mk_int(10i64), vp.mk_int(20i64)])
+    let alen = try { call_builtin(mut vp, "Array", "len", [arr], false)? } catch { _ => V_UNIT }
+    assert val_eq(vp, alen, vp.mk_int(2i64), false)
+    let arr2 = try { call_builtin(mut vp, "Array", "push", [arr, vp.mk_int(30i64)], false)? } catch { _ => V_UNIT }
+    let a2len = try { call_builtin(mut vp, "Array", "len", [arr2], false)? } catch { _ => V_UNIT }
+    assert val_eq(vp, a2len, vp.mk_int(3i64), false)
+
+    let b = vp.mk_builder()
+    let _ = try { call_builtin(mut vp, "ArrayBuilder", "push", [b, vp.mk_int(1i64)], false)? } catch { _ => V_UNIT }
+    vp.builders[0].closed = true
+    let closed_trapped = try {
+        let _ = call_builtin(mut vp, "ArrayBuilder", "push", [b, vp.mk_int(2i64)], false)?
+        false
+    } catch {
+        InterpTrap { kind, .. } => kind == TrapKind.BuilderClosed
+    }
+    assert closed_trapped
+
+    // Secret wrap / expose
+    let s_val = try { call_builtin(mut vp, "Secret", "wrap", [vp.mk_text("tok")], false)? } catch { _ => V_UNIT }
+    let exposed = try { call_builtin(mut vp, "Secret", "expose", [s_val], false)? } catch { _ => V_UNIT }
+    assert val_eq(vp, exposed, vp.mk_text("tok"), false)
+
+    // Sorted record equality regardless of insertion order
+    let r1 = vp.mk_record(["b", "a"], [vp.mk_int(2i64), vp.mk_int(1i64)])
+    let r2 = vp.mk_record(["a", "b"], [vp.mk_int(1i64), vp.mk_int(2i64)])
+    assert val_eq(vp, r1, r2, false)
+    assert is_hof_builtin("Array", "fold")
+    assert is_hof_builtin("Array", "prefix_sum_by")
+    assert !is_hof_builtin("Array", "len")
+}

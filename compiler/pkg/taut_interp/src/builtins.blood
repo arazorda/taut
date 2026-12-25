@@ -1,0 +1,533 @@
+namespace taut_interp
+
+// Exact primitive builtins for the native Blood Reference Interpreter (Commit 49).
+// Reuses `taut_base.{numerics,bigint,text}` directly — zero reimplemented math or Unicode logic.
+
+/// True iff `(ns, fn_name)` is a higher-order combinator that `eval.blood` drives via closure callbacks.
+pub fn is_hof_builtin(ns: view str, fn_name: view str) -> bool {
+    if ns == "Array" {
+        fn_name == "map"
+            || fn_name == "try_map"
+            || fn_name == "fold"
+            || fn_name == "all"
+            || fn_name == "count_by"
+            || fn_name == "build"
+            || fn_name == "sum_by"
+            || fn_name == "prefix_sum_by"
+    } else {
+        false
+    }
+}
+
+/// Converts an IEEE-754 `f64` to canonical 16-char lowercase hex bits (`-0.0` = `8000000000000000`).
+pub fn f64_to_hex16(v: f64) -> str {
+    let bits: u64 = v.to_bits()
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let shift: u64 = 60u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let nib: u8 = ((bits >> shift) & 15u64).to_u8()
+        let ch: u8 = if nib < 10u8 { 48u8 + nib } else { 87u8 + nib }
+        out.push_byte(ch)
+        if shift >= 4u64 {
+            shift = shift - 4u64
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "0000000000000000" }
+}
+
+fn f64_total_key(v: f64) -> u64 {
+    // IEEE-754 totalOrder key: flip sign bit if positive, flip all bits if negative.
+    let bits: u64 = v.to_bits()
+    let sign: u64 = bits >> 63u64
+    let mask: u64 = if sign == 1u64 { 18446744073709551615u64 } else { 9223372036854775808u64 }
+    bits ^ mask
+}
+
+/// Exact IEEE-754 `totalOrder` comparison (`-NaN < -Inf < ... < -0.0 < +0.0 < ... < +Inf < +NaN`).
+pub fn float64_total_cmp(a: f64, b: f64) -> i32 {
+    let ka: u64 = f64_total_key(a)
+    let kb: u64 = f64_total_key(b)
+    if ka < kb { -1i32 } else if ka > kb { 1i32 } else { 0i32 }
+}
+
+fn expect_int53(vp: ValPool, id: ValId) -> i64 fails { InterpTrap } {
+    match vp.vals[id.raw.to_u64()] {
+        Value.Int53 { val } => val,
+        Value.Domain { inner, .. } => expect_int53(vp, inner)?,
+        _ => fail InterpTrap.new(TrapKind.TypeError, "Expected Int"),
+    }
+}
+
+fn expect_int32(vp: ValPool, id: ValId) -> i64 fails { InterpTrap } {
+    match vp.vals[id.raw.to_u64()] {
+        Value.Int32 { val } => val,
+        Value.Domain { inner, .. } => expect_int32(vp, inner)?,
+        _ => fail InterpTrap.new(TrapKind.TypeError, "Expected Int32"),
+    }
+}
+
+fn expect_wrap32(vp: ValPool, id: ValId) -> i32 fails { InterpTrap } {
+    match vp.vals[id.raw.to_u64()] {
+        Value.Wrap32 { val } => val,
+        _ => fail InterpTrap.new(TrapKind.TypeError, "Expected WrapInt32"),
+    }
+}
+
+fn expect_text(vp: ValPool, id: ValId) -> str fails { InterpTrap } {
+    match vp.vals[id.raw.to_u64()] {
+        Value.Text { val } => val.clone(),
+        _ => fail InterpTrap.new(TrapKind.TypeError, "Expected Text"),
+    }
+}
+
+fn expect_f64(vp: ValPool, id: ValId) -> f64 fails { InterpTrap } {
+    match vp.vals[id.raw.to_u64()] {
+        Value.Float64 { val } => val,
+        Value.FiniteFloat { val } => val,
+        _ => fail InterpTrap.new(TrapKind.TypeError, "Expected Float64"),
+    }
+}
+
+fn expect_rounding_mode(vp: ValPool, id: ValId) -> taut_base.RoundingMode fails { InterpTrap } {
+    match vp.vals[id.raw.to_u64()] {
+        Value.RoundingMode { mode } => mode,
+        Value.Variant { tag, .. } => {
+            if tag == "HalfEven" {
+                taut_base.RoundingMode.HalfEven
+            } else if tag == "Floor" {
+                taut_base.RoundingMode.Floor
+            } else if tag == "Ceil" {
+                taut_base.RoundingMode.Ceil
+            } else if tag == "Trunc" {
+                taut_base.RoundingMode.Trunc
+            } else {
+                fail InterpTrap.new(TrapKind.TypeError, "Invalid RoundingMode variant")
+            }
+        }
+        _ => fail InterpTrap.new(TrapKind.TypeError, "Expected RoundingMode"),
+    }
+}
+
+fn expect_array_range(vp: ValPool, id: ValId) -> ValRange fails { InterpTrap } {
+    match vp.vals[id.raw.to_u64()] {
+        Value.Array { elems } => elems,
+        _ => fail InterpTrap.new(TrapKind.TypeError, "Expected Array"),
+    }
+}
+
+fn expect_arity(args: [ValId], n: u64, name: view str) fails { InterpTrap } {
+    if args.len() != n {
+        fail InterpTrap.new(TrapKind.TypeError, "Wrong argument count for '${name}'")
+    }
+}
+
+fn call_int_builtin(mut vp: ValPool, fn_name: view str, args: [ValId]) -> ValId fails { InterpTrap } {
+    if fn_name == "div_euclid" {
+        expect_arity(args, 2u64, "Int.div_euclid")?
+        let a = expect_int53(vp, args[0])?
+        let b = expect_int53(vp, args[1])?
+        let r = try { taut_base.int53_div_euclid(a, b)? } catch { e => fail InterpTrap.new(num_error_to_trap_kind(e), e.as_str()) }
+        return vp.mk_int(r)
+    }
+    if fn_name == "rem_euclid" {
+        expect_arity(args, 2u64, "Int.rem_euclid")?
+        let a = expect_int53(vp, args[0])?
+        let b = expect_int53(vp, args[1])?
+        let r = try { taut_base.int53_rem_euclid(a, b)? } catch { e => fail InterpTrap.new(num_error_to_trap_kind(e), e.as_str()) }
+        return vp.mk_int(r)
+    }
+    if fn_name == "abs" {
+        expect_arity(args, 1u64, "Int.abs")?
+        let a = expect_int53(vp, args[0])?
+        let r: i64 = if a < 0i64 {
+            try { taut_base.int53_neg(a)? } catch { e => fail InterpTrap.new(num_error_to_trap_kind(e), e.as_str()) }
+        } else {
+            a
+        }
+        return vp.mk_int(r)
+    }
+    if fn_name == "min" {
+        expect_arity(args, 2u64, "Int.min")?
+        let a = expect_int53(vp, args[0])?
+        let b = expect_int53(vp, args[1])?
+        return vp.mk_int(if a < b { a } else { b })
+    }
+    if fn_name == "max" {
+        expect_arity(args, 2u64, "Int.max")?
+        let a = expect_int53(vp, args[0])?
+        let b = expect_int53(vp, args[1])?
+        return vp.mk_int(if a > b { a } else { b })
+    }
+    fail InterpTrap.new(TrapKind.Internal, "Unknown Int builtin '${fn_name}'")
+}
+
+fn call_wrap32_builtin(mut vp: ValPool, fn_name: view str, args: [ValId]) -> ValId fails { InterpTrap } {
+    if fn_name == "from_int" {
+        expect_arity(args, 1u64, "WrapInt32.from_int")?
+        let a = expect_int53(vp, args[0])?
+        return vp.mk_wrap32((a & 4294967295i64).to_i32())
+    }
+    if fn_name == "to_int" {
+        expect_arity(args, 1u64, "WrapInt32.to_int")?
+        let a = expect_wrap32(vp, args[0])?
+        return vp.mk_int(a.to_i64())
+    }
+    expect_arity(args, 2u64, "WrapInt32.${fn_name}")?
+    let a = expect_wrap32(vp, args[0])?
+    let b = expect_wrap32(vp, args[1])?
+    let r: i32 = if fn_name == "add" {
+        taut_base.wrap32_add(a, b)
+    } else if fn_name == "sub" {
+        taut_base.wrap32_sub(a, b)
+    } else if fn_name == "mul" {
+        taut_base.wrap32_mul(a, b)
+    } else if fn_name == "bit_and" {
+        taut_base.wrap32_and(a, b)
+    } else if fn_name == "bit_or" {
+        taut_base.wrap32_or(a, b)
+    } else if fn_name == "bit_xor" {
+        taut_base.wrap32_xor(a, b)
+    } else if fn_name == "shl" {
+        taut_base.wrap32_shl(a, b)
+    } else if fn_name == "shr" {
+        taut_base.wrap32_shr(a, b)
+    } else if fn_name == "ushr" {
+        taut_base.wrap32_ushr(a, b)
+    } else {
+        fail InterpTrap.new(TrapKind.Internal, "Unknown WrapInt32 builtin '${fn_name}'")
+    }
+    vp.mk_wrap32(r)
+}
+
+fn call_decimal_builtin(mut vp: ValPool, fn_name: view str, args: [ValId]) -> ValId fails { InterpTrap } {
+    if fn_name == "mul_int" {
+        expect_arity(args, 2u64, "Decimal.mul_int")?
+        let n = expect_int53(vp, args[1])?
+        let dom_info: Option<(str, u32, ValId)> = match vp.vals[args[0].raw.to_u64()] {
+            Value.Domain { def_name, def_id, inner } => .Some((def_name.clone(), def_id, inner)),
+            _ => .None,
+        }
+        match dom_info {
+            .Some((dname, did, inner)) => {
+                let sub_args: [ValId; 2] = [inner, args[1]]
+                let inner_res = call_decimal_builtin(mut vp, "mul_int", sub_args)?
+                return vp.mk_domain(dname, did, inner_res)
+            }
+            .None => {}
+        }
+        match vp.vals[args[0].raw.to_u64()] {
+            Value.Dec53 { coeff, scale } => {
+                let r = try { taut_base.decimal53_mul_int(coeff, n)? } catch { e => fail InterpTrap.new(num_error_to_trap_kind(e), e.as_str()) }
+                return vp.mk_dec53(r, scale)
+            }
+            Value.DecBig { coeff, scale } => {
+                let r = coeff.mul(taut_base.BigInt.from_i64(n))
+                return vp.mk_dec_big(move r, scale)
+            }
+            _ => fail InterpTrap.new(TrapKind.TypeError, "Decimal.mul_int expects Decimal"),
+        }
+    }
+    if fn_name == "mul" || fn_name == "div" {
+        expect_arity(args, 4u64, "Decimal.${fn_name}")?
+        let to_scale: i64 = expect_int53(vp, args[2])?
+        if to_scale < 0i64 {
+            fail InterpTrap.new(TrapKind.InvalidDecimalScale, "Decimal target scale must be >= 0")
+        }
+        let s_out: u32 = to_scale.to_u32()
+        let mode = expect_rounding_mode(vp, args[3])?
+        let a_id = args[0]
+        let b_id = args[1]
+        // Unwrap Domain wrappers for exact coeff/scale
+        let ua: view Value = vp.vals[a_id.raw.to_u64()]
+        match ua {
+            Value.Domain { inner, .. } => { a_id = inner }
+            _ => {}
+        }
+        let ub: view Value = vp.vals[b_id.raw.to_u64()]
+        match ub {
+            Value.Domain { inner, .. } => { b_id = inner }
+            _ => {}
+        }
+        match vp.vals[a_id.raw.to_u64()] {
+            Value.Dec53 { coeff: ca, scale: sa } => {
+                match vp.vals[b_id.raw.to_u64()] {
+                    Value.Dec53 { coeff: cb, scale: sb } => {
+                        let r = if fn_name == "mul" {
+                            try { taut_base.decimal53_mul(ca, sa, cb, sb, s_out, mode)? } catch { e => fail InterpTrap.new(num_error_to_trap_kind(e), e.as_str()) }
+                        } else {
+                            try { taut_base.decimal53_div(ca, sa, cb, sb, s_out, mode)? } catch { e => fail InterpTrap.new(num_error_to_trap_kind(e), e.as_str()) }
+                        }
+                        return vp.mk_dec53(r, s_out)
+                    }
+                    _ => fail InterpTrap.new(TrapKind.TypeError, "Decimal.${fn_name} expects matching Decimal operands"),
+                }
+            }
+            Value.DecBig { coeff: ca, scale: sa } => {
+                match vp.vals[b_id.raw.to_u64()] {
+                    Value.DecBig { coeff: cb, scale: sb } => {
+                        let r = if fn_name == "mul" {
+                            try { taut_base.decimal_big_mul(ca, sa, cb, sb, s_out, mode)? } catch { e => fail InterpTrap.new(num_error_to_trap_kind(e), e.as_str()) }
+                        } else {
+                            try { taut_base.decimal_big_div(ca, sa, cb, sb, s_out, mode)? } catch { e => fail InterpTrap.new(num_error_to_trap_kind(e), e.as_str()) }
+                        }
+                        return vp.mk_dec_big(move r, s_out)
+                    }
+                    _ => fail InterpTrap.new(TrapKind.TypeError, "Decimal.${fn_name} expects matching DecimalBig operands"),
+                }
+            }
+            _ => fail InterpTrap.new(TrapKind.TypeError, "Decimal.${fn_name} expects Decimal operands"),
+        }
+    }
+    if fn_name == "to_string" {
+        expect_arity(args, 1u64, "Decimal.to_string")?
+        match vp.vals[args[0].raw.to_u64()] {
+            Value.Dec53 { coeff, scale } => {
+                let s = try { taut_base.format_decimal53(coeff, scale)? } catch {
+                    Malformed { .. } => fail InterpTrap.new(TrapKind.MalformedText, "Malformed Decimal53"),
+                    e => fail InterpTrap.new(num_error_to_trap_kind(e), e.as_str()),
+                }
+                return vp.mk_text(s)
+            }
+            Value.DecBig { coeff, scale } => {
+                let s = try { taut_base.format_decimal_big(coeff, scale)? } catch { Malformed => fail InterpTrap.new(TrapKind.MalformedText, "Malformed DecimalBig") }
+                return vp.mk_text(s)
+            }
+            _ => fail InterpTrap.new(TrapKind.TypeError, "Decimal.to_string expects Decimal"),
+        }
+    }
+    if fn_name == "from_int" {
+        expect_arity(args, 2u64, "Decimal.from_int")?
+        let n = expect_int53(vp, args[0])?
+        let s = expect_int53(vp, args[1])?
+        if s < 1i64 || s > 6i64 {
+            fail InterpTrap.new(TrapKind.InvalidDecimalScale, "Decimal53 scale must be 1..=6")
+        }
+        let mult: i64 = 1i64
+        let i: i64 = 0i64
+        while i < s { mult = mult * 10i64; i = i + 1i64 }
+        let c = try { taut_base.decimal53_mul_int(mult, n)? } catch { e => fail InterpTrap.new(num_error_to_trap_kind(e), e.as_str()) }
+        return vp.mk_dec53(c, s.to_u32())
+    }
+    fail InterpTrap.new(TrapKind.Internal, "Unknown Decimal builtin '${fn_name}'")
+}
+
+fn call_text_builtin(mut vp: ValPool, fn_name: view str, args: [ValId]) -> ValId fails { InterpTrap } {
+    if fn_name == "is_empty" {
+        expect_arity(args, 1u64, "Text.is_empty")?
+        let s = expect_text(vp, args[0])?
+        return vp.mk_bool(taut_base.text_is_empty(s))
+    }
+    if fn_name == "utf16_len" {
+        expect_arity(args, 1u64, "Text.utf16_len")?
+        let s = expect_text(vp, args[0])?
+        return vp.mk_int(taut_base.text_utf16_len(s).to_i64())
+    }
+    if fn_name == "utf8_byte_len" {
+        expect_arity(args, 1u64, "Text.utf8_byte_len")?
+        let s = expect_text(vp, args[0])?
+        return vp.mk_int(taut_base.text_utf8_byte_len(s).to_i64())
+    }
+    if fn_name == "scalar_count" {
+        expect_arity(args, 1u64, "Text.scalar_count")?
+        let s = expect_text(vp, args[0])?
+        return vp.mk_int(taut_base.text_scalar_count(s).to_i64())
+    }
+    if fn_name == "compare_scalar" {
+        expect_arity(args, 2u64, "Text.compare_scalar")?
+        let a = expect_text(vp, args[0])?
+        let b = expect_text(vp, args[1])?
+        return vp.mk_int(taut_base.text_compare_scalar(a, b).to_i64())
+    }
+    if fn_name == "compare_utf16" {
+        expect_arity(args, 2u64, "Text.compare_utf16")?
+        let a = expect_text(vp, args[0])?
+        let b = expect_text(vp, args[1])?
+        return vp.mk_int(taut_base.text_compare_utf16(a, b).to_i64())
+    }
+    if fn_name == "concat" {
+        expect_arity(args, 2u64, "Text.concat")?
+        let a = expect_text(vp, args[0])?
+        let b = expect_text(vp, args[1])?
+        return vp.mk_text("${a}${b}")
+    }
+    fail InterpTrap.new(TrapKind.Internal, "Unknown Text builtin '${fn_name}'")
+}
+
+fn call_array_builtin(mut vp: ValPool, fn_name: view str, args: [ValId], in_contract: bool) -> ValId fails { InterpTrap } {
+    if fn_name == "empty" {
+        expect_arity(args, 0u64, "Array.empty")?
+        return vp.mk_array([])
+    }
+    if fn_name == "len" {
+        expect_arity(args, 1u64, "Array.len")?
+        let r = expect_array_range(vp, args[0])?
+        return vp.mk_int(r.len.to_i64())
+    }
+    if fn_name == "get" {
+        expect_arity(args, 2u64, "Array.get")?
+        let r = expect_array_range(vp, args[0])?
+        let idx = expect_int53(vp, args[1])?
+        if idx < 0i64 || idx.to_u64() >= r.len.to_u64() {
+            fail InterpTrap.new(TrapKind.ArrayBounds, "Array index ${idx} out of bounds (len=${r.len})")
+        }
+        return vp.id_at(r, idx.to_u32())
+    }
+    if fn_name == "set" {
+        expect_arity(args, 3u64, "Array.set")?
+        let r = expect_array_range(vp, args[0])?
+        let idx = expect_int53(vp, args[1])?
+        if idx < 0i64 || idx.to_u64() >= r.len.to_u64() {
+            fail InterpTrap.new(TrapKind.ArrayBounds, "Array index ${idx} out of bounds (len=${r.len})")
+        }
+        let out: Vec<ValId> = Vec.with_capacity(r.len.to_u64())
+        let i: u32 = 0u32
+        while i < r.len {
+            if i == idx.to_u32() { out.push(args[2]) } else { out.push(vp.id_at(r, i)) }
+            i = i + 1u32
+        }
+        return vp.mk_array(out.view_of())
+    }
+    if fn_name == "push" {
+        expect_arity(args, 2u64, "Array.push")?
+        let r = expect_array_range(vp, args[0])?
+        if r.len.to_u64() >= taut_base.ARRAY_MAX_LEN {
+            fail InterpTrap.new(TrapKind.ArrayLengthOverflow, "Array exceeds ARRAY_MAX_LEN")
+        }
+        let out: Vec<ValId> = Vec.with_capacity(r.len.to_u64() + 1u64)
+        let i: u32 = 0u32
+        while i < r.len { out.push(vp.id_at(r, i)); i = i + 1u32 }
+        out.push(args[1])
+        return vp.mk_array(out.view_of())
+    }
+    if fn_name == "concat" {
+        expect_arity(args, 2u64, "Array.concat")?
+        let ra = expect_array_range(vp, args[0])?
+        let rb = expect_array_range(vp, args[1])?
+        if ra.len.to_u64() + rb.len.to_u64() > taut_base.ARRAY_MAX_LEN {
+            fail InterpTrap.new(TrapKind.ArrayLengthOverflow, "Array.concat exceeds ARRAY_MAX_LEN")
+        }
+        let out: Vec<ValId> = Vec.with_capacity(ra.len.to_u64() + rb.len.to_u64())
+        let i: u32 = 0u32
+        while i < ra.len { out.push(vp.id_at(ra, i)); i = i + 1u32 }
+        let j: u32 = 0u32
+        while j < rb.len { out.push(vp.id_at(rb, j)); j = j + 1u32 }
+        return vp.mk_array(out.view_of())
+    }
+    if fn_name == "slice" {
+        expect_arity(args, 3u64, "Array.slice")?
+        let r = expect_array_range(vp, args[0])?
+        let start = expect_int53(vp, args[1])?
+        let end = expect_int53(vp, args[2])?
+        let lo: u32 = if start < 0i64 { 0u32 } else if start.to_u64() > r.len.to_u64() { r.len } else { start.to_u32() }
+        let hi: u32 = if end < lo.to_i64() { lo } else if end.to_u64() > r.len.to_u64() { r.len } else { end.to_u32() }
+        let out: Vec<ValId> = Vec.with_capacity((hi - lo).to_u64())
+        let i: u32 = lo
+        while i < hi { out.push(vp.id_at(r, i)); i = i + 1u32 }
+        return vp.mk_array(out.view_of())
+    }
+    if fn_name == "contains" {
+        expect_arity(args, 2u64, "Array.contains")?
+        let r = expect_array_range(vp, args[0])?
+        let i: u32 = 0u32
+        while i < r.len {
+            if val_eq(vp, vp.id_at(r, i), args[1], in_contract) {
+                return vp.mk_bool(true)
+            }
+            i = i + 1u32
+        }
+        return vp.mk_bool(false)
+    }
+    if fn_name == "reverse" {
+        expect_arity(args, 1u64, "Array.reverse")?
+        let r = expect_array_range(vp, args[0])?
+        let out: Vec<ValId> = Vec.with_capacity(r.len.to_u64())
+        let i: u32 = r.len
+        while i > 0u32 { i = i - 1u32; out.push(vp.id_at(r, i)) }
+        return vp.mk_array(out.view_of())
+    }
+    fail InterpTrap.new(TrapKind.Internal, "Unknown Array builtin '${fn_name}'")
+}
+
+/// Dispatches any non-HOF built-in call (`Int`, `Int32`, `WrapInt32`, `Decimal`, `Float64`,
+/// `FiniteFloat`, `Text`, `Array`, `ArrayBuilder`, `Secret`).
+pub fn call_builtin(
+    mut vp: ValPool,
+    ns: view str,
+    fn_name: view str,
+    args: [ValId],
+    in_contract: bool,
+) -> ValId fails { InterpTrap } {
+    if ns == "Int" { return call_int_builtin(mut vp, fn_name, args)? }
+    if ns == "WrapInt32" { return call_wrap32_builtin(mut vp, fn_name, args)? }
+    if ns == "Decimal" || ns == "Decimal53" || ns == "DecimalBig" {
+        return call_decimal_builtin(mut vp, fn_name, args)?
+    }
+    if ns == "Text" { return call_text_builtin(mut vp, fn_name, args)? }
+    if ns == "Array" { return call_array_builtin(mut vp, fn_name, args, in_contract)? }
+    if ns == "ArrayBuilder" && fn_name == "push" {
+        expect_arity(args, 2u64, "ArrayBuilder.push")?
+        let bidx: u32 = match vp.vals[args[0].raw.to_u64()] {
+            Value.ArrayBuilder { builder_idx } => builder_idx,
+            _ => fail InterpTrap.new(TrapKind.TypeError, "Expected ArrayBuilder"),
+        }
+        if vp.builders[bidx.to_u64()].closed {
+            fail InterpTrap.new(TrapKind.BuilderClosed, "Cannot push to closed ArrayBuilder")
+        }
+        if vp.builders[bidx.to_u64()].elems.len() >= taut_base.ARRAY_MAX_LEN {
+            fail InterpTrap.new(TrapKind.ArrayLengthOverflow, "ArrayBuilder exceeds ARRAY_MAX_LEN")
+        }
+        vp.builders[bidx.to_u64()].elems.push(args[1])
+        return V_UNIT
+    }
+    if ns == "Float64" {
+        if fn_name == "total_cmp" {
+            expect_arity(args, 2u64, "Float64.total_cmp")?
+            let a = expect_f64(vp, args[0])?
+            let b = expect_f64(vp, args[1])?
+            return vp.mk_int(float64_total_cmp(a, b).to_i64())
+        }
+        if fn_name == "is_nan" {
+            expect_arity(args, 1u64, "Float64.is_nan")?
+            let a = expect_f64(vp, args[0])?
+            return vp.mk_bool(a != a)
+        }
+    }
+    if ns == "FiniteFloat" {
+        if fn_name == "from_float64" {
+            expect_arity(args, 1u64, "FiniteFloat.from_float64")?
+            let a = expect_f64(vp, args[0])?
+            if a != a || a == (1.0 / 0.0) || a == (-1.0 / 0.0) {
+                fail InterpTrap.new(TrapKind.TypeError, "Non-finite Float64 cannot convert to FiniteFloat")
+            }
+            return vp.mk_finite_f64(a)
+        }
+    }
+    if ns == "Secret" {
+        if fn_name == "wrap" {
+            expect_arity(args, 1u64, "Secret.wrap")?
+            return vp.mk_secret(args[0])
+        }
+        if fn_name == "expose" {
+            expect_arity(args, 1u64, "Secret.expose")?
+            match vp.vals[args[0].raw.to_u64()] {
+                Value.Secret { inner } => return inner,
+                _ => fail InterpTrap.new(TrapKind.TypeError, "Secret.expose expects Secret"),
+            }
+        }
+    }
+    if ns == "Int32" {
+        if fn_name == "from_int" {
+            expect_arity(args, 1u64, "Int32.from_int")?
+            let a = expect_int53(vp, args[0])?
+            let v = try { taut_base.check_int32(a)? } catch { e => fail InterpTrap.new(num_error_to_trap_kind(e), e.as_str()) }
+            return vp.mk_int32(v)
+        }
+        if fn_name == "to_int" {
+            expect_arity(args, 1u64, "Int32.to_int")?
+            return vp.mk_int(expect_int32(vp, args[0])?)
+        }
+    }
+    fail InterpTrap.new(TrapKind.Internal, "Unknown builtin '${ns}.${fn_name}'")
+}

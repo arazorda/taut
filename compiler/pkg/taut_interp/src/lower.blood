@@ -1,0 +1,492 @@
+namespace taut_interp
+
+// Lowering pass from `taut_syntax.Ast` (+ `taut_typecheck.TypeEnv`) to flat-arena `CoreModule`.
+// Shared by the native Blood Reference Interpreter (Commit 49) and `taut_js` lowering (Commits 50–51).
+
+fn path_to_segs(ast: taut_syntax.Ast, path_id: u32) -> Vec<str> {
+    let p: view taut_syntax.Path = ast.paths[path_id.to_u64()]
+    let out: Vec<str> = Vec.with_capacity(p.segs.len.to_u64())
+    let i: u32 = 0u32
+    while i < p.segs.len {
+        let idx: u32 = p.segs.start + i
+        out.push(ast.idents[idx.to_u64()].name.clone())
+        i = i + 1u32
+    }
+    out
+}
+
+fn lower_pat(mut m: CoreModule, ast: taut_syntax.Ast, pat_id: u32) -> u32 {
+    let p: view taut_syntax.PatNode = ast.pats[pat_id.to_u64()]
+    let cp: CorePat = match p.kind {
+        taut_syntax.PatKind.Wildcard => CorePat.Wildcard,
+        taut_syntax.PatKind.BoolLit { val } => CorePat.BoolLit { val },
+        taut_syntax.PatKind.IntLit { raw, neg } => CorePat.IntLit { raw: raw.clone(), neg },
+        taut_syntax.PatKind.DecLit { raw, neg } => CorePat.DecLit { raw: raw.clone(), neg },
+        taut_syntax.PatKind.StrLit { val } => CorePat.StrLit { val: val.clone() },
+        taut_syntax.PatKind.Var { name } => CorePat.Var { name: ast.idents[name.to_u64()].name.clone() },
+        taut_syntax.PatKind.Tuple { elems } => {
+            let out: Vec<u32> = Vec.with_capacity(elems.len.to_u64())
+            let i: u32 = 0u32
+            while i < elems.len {
+                let sub_id: u32 = ast.id_pool[(elems.start + i).to_u64()]
+                out.push(lower_pat(mut m, ast, sub_id))
+                i = i + 1u32
+            }
+            CorePat.Tuple { elems: out }
+        }
+        taut_syntax.PatKind.Record { fields, has_rest } => {
+            let out: Vec<CoreFieldPat> = Vec.with_capacity(fields.len.to_u64())
+            let i: u32 = 0u32
+            while i < fields.len {
+                let fp: view taut_syntax.FieldPat = ast.field_pats[(fields.start + i).to_u64()]
+                let sub: u32 = if fp.pat != taut_syntax.NO_ID { lower_pat(mut m, ast, fp.pat) } else { NO_CORE }
+                out.push(CoreFieldPat {
+                    name: ast.idents[fp.name.to_u64()].name.clone(),
+                    pat_id: sub,
+                    shorthand: fp.shorthand,
+                })
+                i = i + 1u32
+            }
+            CorePat.Record { fields: out, has_rest }
+        }
+        taut_syntax.PatKind.Ctor { path, is_tuple, is_record, args, fields, has_rest } => {
+            let segs = path_to_segs(ast, path)
+            let largs: Vec<u32> = Vec.with_capacity(args.len.to_u64())
+            let ai: u32 = 0u32
+            while ai < args.len {
+                let aid: u32 = ast.id_pool[(args.start + ai).to_u64()]
+                largs.push(lower_pat(mut m, ast, aid))
+                ai = ai + 1u32
+            }
+            let lfields: Vec<CoreFieldPat> = Vec.with_capacity(fields.len.to_u64())
+            let fi: u32 = 0u32
+            while fi < fields.len {
+                let fp: view taut_syntax.FieldPat = ast.field_pats[(fields.start + fi).to_u64()]
+                let sub: u32 = if fp.pat != taut_syntax.NO_ID { lower_pat(mut m, ast, fp.pat) } else { NO_CORE }
+                lfields.push(CoreFieldPat {
+                    name: ast.idents[fp.name.to_u64()].name.clone(),
+                    pat_id: sub,
+                    shorthand: fp.shorthand,
+                })
+                fi = fi + 1u32
+            }
+            CorePat.Ctor { segs, is_tuple, is_record, args: largs, fields: lfields, has_rest }
+        }
+        taut_syntax.PatKind.Or { alts } => {
+            let out: Vec<u32> = Vec.with_capacity(alts.len.to_u64())
+            let i: u32 = 0u32
+            while i < alts.len {
+                let sub_id: u32 = ast.id_pool[(alts.start + i).to_u64()]
+                out.push(lower_pat(mut m, ast, sub_id))
+                i = i + 1u32
+            }
+            CorePat.Or { alts: out }
+        }
+    }
+    let id: u32 = m.pats.len().to_u32()
+    m.pats.push(move cp)
+    id
+}
+
+fn expr_contains_lambda(ast: taut_syntax.Ast, expr_id: u32) -> bool {
+    if expr_id == taut_syntax.NO_ID {
+        return false
+    }
+    let e: view taut_syntax.ExprNode = ast.exprs[expr_id.to_u64()]
+    match e.kind {
+        taut_syntax.ExprKind.Lambda { .. } => true,
+        taut_syntax.ExprKind.Paren { inner } => expr_contains_lambda(ast, inner),
+        taut_syntax.ExprKind.Unary { operand, .. } => expr_contains_lambda(ast, operand),
+        taut_syntax.ExprKind.Binary { left, right, .. } => expr_contains_lambda(ast, left) || expr_contains_lambda(ast, right),
+        taut_syntax.ExprKind.Pipe { left, right } => expr_contains_lambda(ast, left) || expr_contains_lambda(ast, right),
+        taut_syntax.ExprKind.Field { target, .. } => expr_contains_lambda(ast, target),
+        taut_syntax.ExprKind.TupleIndex { target, .. } => expr_contains_lambda(ast, target),
+        taut_syntax.ExprKind.Index { target, index } => expr_contains_lambda(ast, target) || expr_contains_lambda(ast, index),
+        taut_syntax.ExprKind.Await { target } => expr_contains_lambda(ast, target),
+        taut_syntax.ExprKind.TryProp { target } => expr_contains_lambda(ast, target),
+        taut_syntax.ExprKind.Fail { error } => expr_contains_lambda(ast, error),
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            expr_contains_lambda(ast, cond)
+                || expr_contains_lambda(ast, then_blk)
+                || expr_contains_lambda(ast, else_expr)
+        }
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let i: u32 = 0u32
+            while i < stmts.len {
+                let st: view taut_syntax.StmtNode = ast.stmts[(stmts.start + i).to_u64()]
+                match st.kind {
+                    taut_syntax.StmtKind.Let { value, .. } => if expr_contains_lambda(ast, value) { return true },
+                    taut_syntax.StmtKind.Expr { expr } => if expr_contains_lambda(ast, expr) { return true },
+                }
+                i = i + 1u32
+            }
+            expr_contains_lambda(ast, tail)
+        }
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            if expr_contains_lambda(ast, callee) { return true }
+            let i: u32 = 0u32
+            while i < args.len {
+                let a: view taut_syntax.CallArg = ast.call_args[(args.start + i).to_u64()]
+                if expr_contains_lambda(ast, a.value) { return true }
+                i = i + 1u32
+            }
+            expr_contains_lambda(ast, trailing_block)
+        }
+        taut_syntax.ExprKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if expr_contains_lambda(ast, ast.id_pool[(elems.start + i).to_u64()]) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.Array { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if expr_contains_lambda(ast, ast.id_pool[(elems.start + i).to_u64()]) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.Match { scrutinee, arms } => {
+            if expr_contains_lambda(ast, scrutinee) { return true }
+            let i: u32 = 0u32
+            while i < arms.len {
+                let arm: view taut_syntax.MatchArm = ast.match_arms[(arms.start + i).to_u64()]
+                if expr_contains_lambda(ast, arm.body) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.TryCatch { body, arms } => {
+            if expr_contains_lambda(ast, body) { return true }
+            let i: u32 = 0u32
+            while i < arms.len {
+                let arm: view taut_syntax.MatchArm = ast.match_arms[(arms.start + i).to_u64()]
+                if expr_contains_lambda(ast, arm.body) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.For { iter, body, .. } => {
+            expr_contains_lambda(ast, iter) || expr_contains_lambda(ast, body)
+        }
+        taut_syntax.ExprKind.RecordLit { spread, fields } => {
+            if expr_contains_lambda(ast, spread) { return true }
+            let i: u32 = 0u32
+            while i < fields.len {
+                let f: view taut_syntax.FieldInit = ast.field_inits[(fields.start + i).to_u64()]
+                if expr_contains_lambda(ast, f.value) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.StructLit { spread, fields, .. } => {
+            if expr_contains_lambda(ast, spread) { return true }
+            let i: u32 = 0u32
+            while i < fields.len {
+                let f: view taut_syntax.FieldInit = ast.field_inits[(fields.start + i).to_u64()]
+                if expr_contains_lambda(ast, f.value) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn lower_fields(mut m: CoreModule, ast: taut_syntax.Ast, fields: taut_syntax.SliceRange) -> CoreRange {
+    if fields.len == 0u32 {
+        return CoreRange.empty()
+    }
+    let lowered: Vec<CoreField> = Vec.with_capacity(fields.len.to_u64())
+    let i: u32 = 0u32
+    while i < fields.len {
+        let fi: view taut_syntax.FieldInit = ast.field_inits[(fields.start + i).to_u64()]
+        let v: CoreId = lower_expr(mut m, ast, fi.value)
+        lowered.push(CoreField { name: ast.idents[fi.name.to_u64()].name.clone(), value: v })
+        i = i + 1u32
+    }
+    let start: u32 = m.fields.len().to_u32()
+    let len: u32 = lowered.len().to_u32()
+    for f in move lowered {
+        m.fields.push(move f)
+    }
+    CoreRange { start, len }
+}
+
+fn lower_expr_list(mut m: CoreModule, ast: taut_syntax.Ast, sr: taut_syntax.SliceRange) -> CoreRange {
+    if sr.len == 0u32 {
+        return CoreRange.empty()
+    }
+    let ids: Vec<u32> = Vec.with_capacity(sr.len.to_u64())
+    let i: u32 = 0u32
+    while i < sr.len {
+        let eid: u32 = ast.id_pool[(sr.start + i).to_u64()]
+        ids.push(lower_expr(mut m, ast, eid).raw)
+        i = i + 1u32
+    }
+    m.push_ids(ids.view_of())
+}
+
+fn lower_match_arms(mut m: CoreModule, ast: taut_syntax.Ast, arms: taut_syntax.SliceRange) -> CoreRange {
+    if arms.len == 0u32 {
+        return CoreRange.empty()
+    }
+    let lowered: Vec<CoreMatchArm> = Vec.with_capacity(arms.len.to_u64())
+    let i: u32 = 0u32
+    while i < arms.len {
+        let arm: view taut_syntax.MatchArm = ast.match_arms[(arms.start + i).to_u64()]
+        let pid: u32 = lower_pat(mut m, ast, arm.pat)
+        let bid: CoreId = lower_expr(mut m, ast, arm.body)
+        lowered.push(CoreMatchArm { pat_id: pid, body: bid })
+        i = i + 1u32
+    }
+    let start: u32 = m.arms.len().to_u32()
+    let len: u32 = lowered.len().to_u32()
+    for a in move lowered {
+        m.arms.push(move a)
+    }
+    CoreRange { start, len }
+}
+
+pub fn lower_expr(mut m: CoreModule, ast: taut_syntax.Ast, expr_id: u32) -> CoreId {
+    if expr_id == taut_syntax.NO_ID {
+        return CoreId { raw: NO_CORE }
+    }
+    let e: view taut_syntax.ExprNode = ast.exprs[expr_id.to_u64()]
+    let ce: CoreExpr = match e.kind {
+        taut_syntax.ExprKind.IntLit { raw } => CoreExpr.LitInt { raw: raw.clone() },
+        taut_syntax.ExprKind.DecLit { raw } => CoreExpr.LitDec { raw: raw.clone() },
+        taut_syntax.ExprKind.FloatLit { raw } => CoreExpr.LitFloat { raw: raw.clone() },
+        taut_syntax.ExprKind.StrLit { val } => CoreExpr.LitStr { val: val.clone() },
+        taut_syntax.ExprKind.MultilineStrLit { val, .. } => CoreExpr.LitStr { val: val.clone() },
+        taut_syntax.ExprKind.BoolLit { val } => CoreExpr.LitBool { val },
+        taut_syntax.ExprKind.UnitLit => CoreExpr.LitUnit,
+        taut_syntax.ExprKind.Unreachable => CoreExpr.Unreachable,
+        taut_syntax.ExprKind.Var { name } => CoreExpr.Var { name: ast.idents[name.to_u64()].name.clone() },
+        taut_syntax.ExprKind.PathExpr { path } => CoreExpr.Path { segs: path_to_segs(ast, path) },
+        taut_syntax.ExprKind.Paren { inner } => return lower_expr(mut m, ast, inner),
+        taut_syntax.ExprKind.Tuple { elems } => CoreExpr.Tuple { elems: lower_expr_list(mut m, ast, elems) },
+        taut_syntax.ExprKind.Array { elems } => CoreExpr.Array { elems: lower_expr_list(mut m, ast, elems) },
+        taut_syntax.ExprKind.RecordLit { spread, fields } => {
+            let sp = lower_expr(mut m, ast, spread)
+            let fs = lower_fields(mut m, ast, fields)
+            CoreExpr.Record { spread: sp, fields: fs }
+        }
+        taut_syntax.ExprKind.StructLit { path, spread, fields } => {
+            let segs = path_to_segs(ast, path)
+            let sp = lower_expr(mut m, ast, spread)
+            let fs = lower_fields(mut m, ast, fields)
+            CoreExpr.StructLit { segs, spread: sp, fields: fs }
+        }
+        taut_syntax.ExprKind.Unary { op, operand } => {
+            let o = lower_expr(mut m, ast, operand)
+            CoreExpr.Unary { op, operand: o }
+        }
+        taut_syntax.ExprKind.Binary { op, left, right } => {
+            let l = lower_expr(mut m, ast, left)
+            let r = lower_expr(mut m, ast, right)
+            CoreExpr.Binary { op, left: l, right: r }
+        }
+        taut_syntax.ExprKind.Pipe { left, right } => {
+            let l = lower_expr(mut m, ast, left)
+            let r = lower_expr(mut m, ast, right)
+            CoreExpr.Pipe { left: l, right: r }
+        }
+        taut_syntax.ExprKind.Field { target, field } => {
+            let t = lower_expr(mut m, ast, target)
+            CoreExpr.Field { target: t, field: ast.idents[field.to_u64()].name.clone() }
+        }
+        taut_syntax.ExprKind.TupleIndex { target, index } => {
+            let t = lower_expr(mut m, ast, target)
+            CoreExpr.TupleIndex { target: t, index }
+        }
+        taut_syntax.ExprKind.Index { target, index } => {
+            let t = lower_expr(mut m, ast, target)
+            let ix = lower_expr(mut m, ast, index)
+            CoreExpr.Index { target: t, index: ix }
+        }
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            let c = lower_expr(mut m, ast, callee)
+            let lowered_args: Vec<CoreCallArg> = Vec.with_capacity(args.len.to_u64())
+            let ai: u32 = 0u32
+            while ai < args.len {
+                let a: view taut_syntax.CallArg = ast.call_args[(args.start + ai).to_u64()]
+                let lbl: str = if a.label != taut_syntax.NO_ID {
+                    ast.idents[a.label.to_u64()].name.clone()
+                } else {
+                    ""
+                }
+                let inv_ps: Vec<str> = Vec.with_capacity(a.inv_params.len.to_u64())
+                let ipi: u32 = 0u32
+                while ipi < a.inv_params.len {
+                    let id_i: u32 = ast.id_pool[(a.inv_params.start + ipi).to_u64()]
+                    inv_ps.push(ast.idents[id_i.to_u64()].name.clone())
+                    ipi = ipi + 1u32
+                }
+                let v = lower_expr(mut m, ast, a.value)
+                lowered_args.push(CoreCallArg { kind: a.kind, label: lbl, inv_params: inv_ps, value: v })
+                ai = ai + 1u32
+            }
+            let a_start: u32 = m.args.len().to_u32()
+            let a_len: u32 = lowered_args.len().to_u32()
+            for la in move lowered_args {
+                m.args.push(move la)
+            }
+            let tb = lower_expr(mut m, ast, trailing_block)
+            CoreExpr.Call { callee: c, args: CoreRange { start: a_start, len: a_len }, trailing_block: tb }
+        }
+        taut_syntax.ExprKind.Await { target } => CoreExpr.Await { target: lower_expr(mut m, ast, target) },
+        taut_syntax.ExprKind.TryProp { target } => CoreExpr.TryProp { target: lower_expr(mut m, ast, target) },
+        taut_syntax.ExprKind.Fail { error } => CoreExpr.Fail { error: lower_expr(mut m, ast, error) },
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let lowered_stmts: Vec<CoreStmt> = Vec.with_capacity(stmts.len.to_u64())
+            let si: u32 = 0u32
+            while si < stmts.len {
+                let st: view taut_syntax.StmtNode = ast.stmts[(stmts.start + si).to_u64()]
+                match st.kind {
+                    taut_syntax.StmtKind.Let { pat, value, .. } => {
+                        let pid = lower_pat(mut m, ast, pat)
+                        let v = lower_expr(mut m, ast, value)
+                        lowered_stmts.push(CoreStmt.Let { pat_id: pid, ty: taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }, value: v })
+                    }
+                    taut_syntax.StmtKind.Expr { expr } => {
+                        let ex = lower_expr(mut m, ast, expr)
+                        lowered_stmts.push(CoreStmt.Expr { expr: ex })
+                    }
+                }
+                si = si + 1u32
+            }
+            let s_start: u32 = m.stmts.len().to_u32()
+            let s_len: u32 = lowered_stmts.len().to_u32()
+            for ls in move lowered_stmts {
+                m.stmts.push(move ls)
+            }
+            let t = lower_expr(mut m, ast, tail)
+            CoreExpr.Block { stmts: CoreRange { start: s_start, len: s_len }, tail: t }
+        }
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            let c = lower_expr(mut m, ast, cond)
+            let t = lower_expr(mut m, ast, then_blk)
+            let el = lower_expr(mut m, ast, else_expr)
+            CoreExpr.If { cond: c, then_e: t, else_e: el }
+        }
+        taut_syntax.ExprKind.Match { scrutinee, arms } => {
+            let sc = lower_expr(mut m, ast, scrutinee)
+            let ar = lower_match_arms(mut m, ast, arms)
+            CoreExpr.Match { scrut: sc, tree_root: taut_typecheck.NO_NODE, arms: ar }
+        }
+        taut_syntax.ExprKind.For { pat, iter, body, .. } => {
+            let pid = lower_pat(mut m, ast, pat)
+            let it = lower_expr(mut m, ast, iter)
+            let b = lower_expr(mut m, ast, body)
+            CoreExpr.For { pat_id: pid, iter: it, body: b }
+        }
+        taut_syntax.ExprKind.TryCatch { body, arms } => {
+            let b = lower_expr(mut m, ast, body)
+            let ar = lower_match_arms(mut m, ast, arms)
+            CoreExpr.TryCatch { body: b, arms: ar }
+        }
+        taut_syntax.ExprKind.Lambda { params, body, .. } => {
+            let lps: Vec<CoreLambdaParam> = Vec.with_capacity(params.len.to_u64())
+            let pi: u32 = 0u32
+            while pi < params.len {
+                let lp: view taut_syntax.LambdaParam = ast.lambda_params[(params.start + pi).to_u64()]
+                lps.push(CoreLambdaParam {
+                    name: ast.idents[lp.name.to_u64()].name.clone(),
+                    ty: taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE },
+                })
+                pi = pi + 1u32
+            }
+            let b = lower_expr(mut m, ast, body)
+            CoreExpr.Lambda { params: lps, ret_ty: taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }, body: b }
+        }
+    }
+    m.push_expr(move ce)
+}
+
+/// Lowers all `fn` and top-level `let` declarations of a checked module into `CoreModule`.
+pub fn lower_module(
+    ast: taut_syntax.Ast,
+    mod_name: view str,
+    mod_idx: u32,
+    env: taut_typecheck.TypeEnv,
+) -> CoreModule {
+    let m = CoreModule.new(mod_name)
+    let ti: u64 = 0u64
+    while ti < ast.decls.len() {
+        let td: view taut_syntax.TopDecl = ast.decls[ti]
+        match td {
+            taut_syntax.TopDecl.Fn(f) => {
+                let fname: view str = ast.idents[f.name.to_u64()].name
+                let params: Vec<str> = Vec.with_capacity(f.params.len.to_u64())
+                let pi: u32 = 0u32
+                while pi < f.params.len {
+                    let fp: view taut_syntax.FnParam = ast.fn_params[(f.params.start + pi).to_u64()]
+                    params.push(ast.idents[fp.name.to_u64()].name.clone())
+                    pi = pi + 1u32
+                }
+                let param_tys: Vec<taut_typecheck.TypeId> = Vec.new()
+                let ret_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+                let def_id = taut_typecheck.DefId { raw: taut_typecheck.NO_DEF }
+                let is_spec: bool = match f.modifier {
+                    taut_syntax.FnModifier.Spec => true,
+                    _ => false,
+                }
+                // Match TypeEnv metadata when present
+                let fi: u64 = 0u64
+                while fi < env.fns.len() {
+                    if env.fns[fi].mod_idx == mod_idx && env.fns[fi].name == fname {
+                        def_id = env.fns[fi].def
+                        ret_ty = env.fns[fi].ret_type
+                        let pti: u64 = 0u64
+                        while pti < env.fns[fi].param_types.len() {
+                            param_tys.push(env.fns[fi].param_types[pti])
+                            pti = pti + 1u64
+                        }
+                        break
+                    }
+                    fi = fi + 1u64
+                }
+                let req_r = lower_expr_list(mut m, ast, f.req_clauses)
+                let ens_r = lower_expr_list(mut m, ast, f.ens_clauses)
+                let body_id = lower_expr(mut m, ast, f.body)
+                let has_lam = expr_contains_lambda(ast, f.body)
+                let fidx: u32 = m.fns.len().to_u32()
+                m.fn_by_name.insert(fname.to_owned(), fidx)
+                m.fns.push(CoreFn {
+                    def_id,
+                    mod_idx,
+                    name: fname.to_owned(),
+                    params,
+                    param_tys,
+                    ret_ty,
+                    body: body_id,
+                    req_clauses: req_r,
+                    ens_clauses: ens_r,
+                    is_spec,
+                    is_export: f.is_export,
+                    has_lambda: has_lam,
+                    is_self_tail_eligible: !is_spec && f.body != taut_syntax.NO_ID,
+                })
+            }
+            taut_syntax.TopDecl.Let(l) => {
+                let lname: view str = ast.idents[l.name.to_u64()].name
+                let val_id = lower_expr(mut m, ast, l.value)
+                let lidx: u32 = m.lets.len().to_u32()
+                m.let_by_name.insert(lname.to_owned(), lidx)
+                m.lets.push(CoreLet {
+                    def_id: taut_typecheck.DefId { raw: taut_typecheck.NO_DEF },
+                    mod_idx,
+                    name: lname.to_owned(),
+                    ty: taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE },
+                    value: val_id,
+                })
+            }
+            _ => {}
+        }
+        ti = ti + 1u64
+    }
+    m
+}

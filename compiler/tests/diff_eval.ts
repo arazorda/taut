@@ -1,0 +1,963 @@
+/**
+ * Taut Phase 1 — Live Differential Evaluator Harness (`diff_eval.ts`)
+ *
+ * Compares frozen Phase 0A `interpreter.ts` LIVE against native Blood
+ * `tautc __diff-eval` across all 3 flagship cores + comprehensive
+ * `interpreter.test.ts` vectors (50k tail call, `prefix_sum_by`, `Decimal`
+ * rounding, `MathInt`/`MathDecimal` contracts, `Domain~` narrowing, nominal
+ * invariants, `Array.build`, `fail`/`?`/`try`/`catch`, `WrapInt32`, `Int32.MIN`,
+ * `-0.0` IEEE-754 bits, traps, and `--no-contracts`).
+ *
+ * Usage:
+ *   bun run compiler/tests/diff_eval.ts <path-to-tautc> [--filter <substr>]
+ *   node compiler/tests/diff_eval.ts <path-to-tautc> [--filter <substr>]
+ *   bun run compiler/tests/diff_eval.ts --self-check
+ *   node compiler/tests/diff_eval.ts --self-check
+ */
+
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { TautTrap } from "../../phase0/0a-kernel/src/errors.ts";
+import {
+  type TautValue,
+  V_UNIT,
+  runModuleFn,
+  runProgramFn,
+  vArray,
+  vBigInt,
+  vBool,
+  vDecimal53,
+  vDomain,
+  vFiniteFloat,
+  vFloat64,
+  vInt,
+  vInt32,
+  vOpaque,
+  vRecord,
+  vRoundingMode,
+  vStruct,
+  vText,
+  vTuple,
+  vVariant,
+  vWrapInt32,
+} from "../../phase0/0a-kernel/src/interpreter.ts";
+import { parseModule } from "../../phase0/0a-kernel/src/parser.ts";
+import { typecheckModule, typecheckProgram } from "../../phase0/0a-kernel/src/typecheck.ts";
+
+const THIS_DIR = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(THIS_DIR, "../..");
+const CORES_DIR = resolve(REPO_ROOT, "phase0/0b-verify/cores");
+
+// =============================================================================
+// Tagged JSON Codec (exact match to `#327` §3 / `#392`)
+// =============================================================================
+
+type TaggedVal =
+  | { k: "Int"; v: string }
+  | { k: "Int32"; v: string }
+  | { k: "WrapInt32"; v: number }
+  | { k: "BigInt"; v: string }
+  | { k: "Decimal53"; c: string; s: number }
+  | { k: "DecimalBig"; c: string; s: number }
+  | { k: "Float64"; bits: string }
+  | { k: "FiniteFloat"; bits: string }
+  | { k: "Bool"; v: boolean }
+  | { k: "Text"; v: string }
+  | { k: "Unit" }
+  | { k: "RoundingMode"; v: string }
+  | { k: "Tuple"; v: TaggedVal[] }
+  | { k: "Array"; v: TaggedVal[] }
+  | { k: "Record"; v: [string, TaggedVal][] }
+  | { k: "Struct"; def: string; v: [string, TaggedVal][] }
+  | { k: "Domain"; def: string; inner: TaggedVal }
+  | { k: "Opaque"; def: string; inner: TaggedVal }
+  | { k: "Variant"; owner: string; tag: string; payload: null | TaggedVal | TaggedVal[] };
+
+type EvalResult =
+  | { status: "ok"; value: TaggedVal }
+  | { status: "fail"; error: TaggedVal }
+  | { status: "trap"; kind: string; message: string };
+
+function float64BitsHex(n: number): string {
+  const buf = new ArrayBuffer(8);
+  const dv = new DataView(buf);
+  dv.setFloat64(0, n, false);
+  return dv.getBigUint64(0, false).toString(16).padStart(16, "0");
+}
+
+function sortedMapEntries(m: ReadonlyMap<string, TautValue>): [string, TaggedVal][] {
+  return [...m.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([k, v]) => [k, toTagged(v)]);
+}
+
+function toTagged(v: TautValue): TaggedVal {
+  switch (v.kind) {
+    case "Int":
+      return { k: "Int", v: String(v.value) };
+    case "Int32":
+      return { k: "Int32", v: String(v.value) };
+    case "WrapInt32":
+      return { k: "WrapInt32", v: v.value | 0 };
+    case "BigInt":
+      return { k: "BigInt", v: v.value.toString() };
+    case "Decimal53":
+      return { k: "Decimal53", c: String(v.coeff), s: v.scale };
+    case "DecimalBig":
+      return { k: "DecimalBig", c: v.coeff.toString(), s: v.scale };
+    case "Float64":
+      return { k: "Float64", bits: float64BitsHex(v.value) };
+    case "FiniteFloat":
+      return { k: "Float64", bits: float64BitsHex(v.value) };
+    case "Bool":
+      return { k: "Bool", v: v.value };
+    case "Text":
+      return { k: "Text", v: v.value };
+    case "Unit":
+      return { k: "Unit" };
+    case "Tuple":
+      return { k: "Tuple", v: v.elements.map(toTagged) };
+    case "Array":
+      return { k: "Array", v: v.elements.map(toTagged) };
+    case "Record":
+      return { k: "Record", v: sortedMapEntries(v.fields) };
+    case "Struct":
+      return { k: "Struct", def: `${v.moduleName}.${v.name}`, v: sortedMapEntries(v.fields) };
+    case "Domain": {
+      const inner: TautValue =
+        v.inner.kind === "Int"
+          ? vInt(v.inner.value)
+          : v.inner.kind === "Int32"
+            ? vInt32(v.inner.value)
+            : v.inner.kind === "BigInt"
+              ? vBigInt(v.inner.value)
+              : v.inner.kind === "Decimal53"
+                ? vDecimal53(v.inner.coeff, v.inner.scale)
+                : { kind: "DecimalBig", coeff: v.inner.coeff, scale: v.inner.scale };
+      return { k: "Domain", def: `${v.moduleName}.${v.name}`, inner: toTagged(inner) };
+    }
+    case "Opaque":
+      return { k: "Opaque", def: `${v.moduleName}.${v.name}`, inner: toTagged(v.inner) };
+    case "Variant": {
+      if (v.ownerModule === "Core" && v.ownerName === "RoundingMode") {
+        return { k: "RoundingMode", v: v.variant };
+      }
+      let payload: null | TaggedVal | TaggedVal[] = null;
+      if (v.payload.kind === "Tuple") {
+        if (v.payload.args.length === 1) payload = toTagged(v.payload.args[0]!);
+        else payload = v.payload.args.map(toTagged);
+      } else if (v.payload.kind === "Record") {
+        payload = { k: "Record", v: sortedMapEntries(v.payload.fields) };
+      }
+      return { k: "Variant", owner: `${v.ownerModule}.${v.ownerName}`, tag: v.variant, payload };
+    }
+    default:
+      throw new Error(`Unsupported TautValue kind for TaggedVal: ${v.kind}`);
+  }
+}
+
+// =============================================================================
+// Cases
+// =============================================================================
+
+interface EvalCase {
+  id: string;
+  group: "ledger" | "inventory" | "invoice" | "tco" | "patterns" | "contracts" | "numerics" | "text" | "array" | "multimod";
+  src?: string;
+  files?: Record<string, string>;
+  fn: string; // "Module.fnName"
+  args: TautValue[];
+  checkContracts?: boolean;
+  expectStatus?: EvalResult["status"];
+  expectTrapKind?: string;
+}
+
+function loadCoreSrc(name: string): string {
+  return readFileSync(resolve(CORES_DIR, `${name}.tt`), "utf8");
+}
+
+function mkAccount(id: string, cents: number, frozen = false): TautValue {
+  return vStruct("Billing.Ledger", "Account", {
+    id: vOpaque("Billing.Ledger", "AccountId", vText(id)),
+    balance: vDomain("Billing.Ledger", "Usd", { kind: "Decimal53", coeff: cents, scale: 2 }),
+    frozen: vBool(frozen),
+  });
+}
+
+function mkUsd(cents: number): TautValue {
+  return vDomain("Billing.Ledger", "Usd", { kind: "Decimal53", coeff: cents, scale: 2 });
+}
+
+function mkStock(available: number, reserved: number, version: number): TautValue {
+  return vStruct("Inventory.Reserve", "StockRow", {
+    available: vDomain("Inventory.Reserve", "Units", { kind: "Int", value: available }),
+    reserved: vDomain("Inventory.Reserve", "Units", { kind: "Int", value: reserved }),
+    version: vDomain("Inventory.Reserve", "Version", { kind: "Int", value: version }),
+  });
+}
+
+function mkUnits(n: number): TautValue {
+  return vDomain("Inventory.Reserve", "Units", { kind: "Int", value: n });
+}
+
+function mkVersion(n: number): TautValue {
+  return vDomain("Inventory.Reserve", "Version", { kind: "Int", value: n });
+}
+
+function mkLine(sku: string, priceCents: number, qty: number): TautValue {
+  return vStruct("Billing.Invoice", "LineItem", {
+    sku: vText(sku),
+    unit_price: vDomain("Billing.Invoice", "UnitPrice", { kind: "Decimal53", coeff: priceCents, scale: 2 }),
+    qty: vDomain("Billing.Invoice", "Qty", { kind: "Int", value: qty }),
+  });
+}
+
+function mkTaxRate(bp: number): TautValue {
+  return vDomain("Billing.Invoice", "TaxRate", { kind: "Decimal53", coeff: bp, scale: 4 });
+}
+
+function buildCases(): EvalCase[] {
+  const ledgerSrc = loadCoreSrc("ledger");
+  const invSrc = loadCoreSrc("inventory");
+  const invoiceSrc = loadCoreSrc("invoice");
+  const USD_MAX = 10_000_000_000_000;
+
+  return [
+    // --- 1. Core 1: Billing.Ledger ---
+    {
+      id: "ledger/ok-transfer",
+      group: "ledger",
+      src: ledgerSrc,
+      fn: "Billing.Ledger.transfer",
+      args: [mkAccount("a", 100_00), mkAccount("b", 25_00), mkUsd(40_00)],
+      expectStatus: "ok",
+    },
+    {
+      id: "ledger/fail-same-account",
+      group: "ledger",
+      src: ledgerSrc,
+      fn: "Billing.Ledger.transfer",
+      args: [mkAccount("a", 50_00), mkAccount("a", 50_00), mkUsd(10_00)],
+      expectStatus: "fail",
+    },
+    {
+      id: "ledger/fail-from-frozen",
+      group: "ledger",
+      src: ledgerSrc,
+      fn: "Billing.Ledger.transfer",
+      args: [mkAccount("a", 50_00, true), mkAccount("b", 50_00, false), mkUsd(10_00)],
+      expectStatus: "fail",
+    },
+    {
+      id: "ledger/fail-to-frozen",
+      group: "ledger",
+      src: ledgerSrc,
+      fn: "Billing.Ledger.transfer",
+      args: [mkAccount("a", 50_00, false), mkAccount("b", 50_00, true), mkUsd(10_00)],
+      expectStatus: "fail",
+    },
+    {
+      id: "ledger/fail-insufficient-funds",
+      group: "ledger",
+      src: ledgerSrc,
+      fn: "Billing.Ledger.transfer",
+      args: [mkAccount("a", 9_99), mkAccount("b", 0), mkUsd(10_00)],
+      expectStatus: "fail",
+    },
+    {
+      id: "ledger/fail-balance-limit-exceeded",
+      group: "ledger",
+      src: ledgerSrc,
+      fn: "Billing.Ledger.transfer",
+      args: [mkAccount("a", 100_00), mkAccount("b", USD_MAX - 50_00), mkUsd(60_00)],
+      expectStatus: "fail",
+    },
+    {
+      id: "ledger/ok-at-usd-max-conservation",
+      group: "ledger",
+      src: ledgerSrc,
+      fn: "Billing.Ledger.transfer",
+      args: [mkAccount("a", USD_MAX), mkAccount("b", USD_MAX - 10_00), mkUsd(10_00)],
+      expectStatus: "ok",
+    },
+    {
+      id: "ledger/trap-precondition-zero-amount",
+      group: "ledger",
+      src: ledgerSrc,
+      fn: "Billing.Ledger.transfer",
+      args: [mkAccount("a", 100_00), mkAccount("b", 0), mkUsd(0)],
+      expectStatus: "trap",
+      expectTrapKind: "PreconditionViolation",
+    },
+    {
+      id: "ledger/trap-no-contracts-still-checks-opaque-inv",
+      group: "ledger",
+      src: ledgerSrc,
+      fn: "Billing.Ledger.transfer",
+      args: [mkAccount("", 100_00), mkAccount("b", 0), mkUsd(10_00)],
+      checkContracts: false,
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+
+    // --- 2. Core 2: Inventory.Reserve ---
+    {
+      id: "inventory/ok-reserve",
+      group: "inventory",
+      src: invSrc,
+      fn: "Inventory.Reserve.reserve",
+      args: [mkStock(50, 10, 3), mkVersion(3), mkUnits(15)],
+      expectStatus: "ok",
+    },
+    {
+      id: "inventory/fail-version-conflict",
+      group: "inventory",
+      src: invSrc,
+      fn: "Inventory.Reserve.reserve",
+      args: [mkStock(50, 10, 4), mkVersion(3), mkUnits(5)],
+      expectStatus: "fail",
+    },
+    {
+      id: "inventory/fail-insufficient-stock",
+      group: "inventory",
+      src: invSrc,
+      fn: "Inventory.Reserve.reserve",
+      args: [mkStock(4, 10, 3), mkVersion(3), mkUnits(5)],
+      expectStatus: "fail",
+    },
+    {
+      id: "inventory/fail-version-limit-exceeded",
+      group: "inventory",
+      src: invSrc,
+      fn: "Inventory.Reserve.reserve",
+      args: [mkStock(50, 10, 1_000_000_000_000), mkVersion(1_000_000_000_000), mkUnits(5)],
+      expectStatus: "fail",
+    },
+    {
+      id: "inventory/trap-stock-invariant",
+      group: "inventory",
+      src: invSrc,
+      fn: "Inventory.Reserve.reserve",
+      args: [mkStock(900_000_000, 200_000_000, 1), mkVersion(1), mkUnits(1)],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+
+    // --- 3. Core 3: Billing.Invoice ---
+    {
+      id: "invoice/ok-halfeven-ties",
+      group: "invoice",
+      src: invoiceSrc,
+      fn: "Billing.Invoice.compute_totals",
+      args: [vArray([mkLine("sku-a", 10_05, 1), mkLine("sku-b", 2_50, 3)]), mkTaxRate(500)],
+      expectStatus: "ok",
+    },
+    {
+      id: "invoice/ok-empty",
+      group: "invoice",
+      src: invoiceSrc,
+      fn: "Billing.Invoice.compute_totals",
+      args: [vArray([]), mkTaxRate(1000)],
+      expectStatus: "ok",
+    },
+    {
+      id: "invoice/ok-halfeven-bankers-round",
+      group: "invoice",
+      src: invoiceSrc,
+      fn: "Billing.Invoice.compute_totals",
+      args: [vArray([mkLine("half-even", 100, 1)]), mkTaxRate(50)],
+      expectStatus: "ok",
+    },
+
+    // --- 4. Self-Tail-Call Trampoline (50k+) ---
+    {
+      id: "tco/sum-50000",
+      group: "tco",
+      src: `module Tco.Sum
+level L3
+realm shared
+
+pub fn sum_to(n: Int, acc: Int) -> Int = {
+  if n == 0 {
+    acc
+  } else {
+    sum_to(n: n - 1, acc: acc + n)
+  }
+}
+`,
+      fn: "Tco.Sum.sum_to",
+      args: [vInt(50_000), vInt(0)],
+      expectStatus: "ok",
+    },
+    {
+      id: "tco/match-and-try-prop",
+      group: "tco",
+      src: `module Tco.Match
+level L3
+realm shared
+
+pub error E =
+  | Neg
+
+pub fn count_down(n: Int, acc: Int) -> Int fails E = {
+  match n {
+    0 => acc,
+    k => if k < 0 { fail Neg } else { count_down(n: k - 1, acc: acc + 1)? },
+  }
+}
+`,
+      fn: "Tco.Match.count_down",
+      args: [vInt(20_000), vInt(0)],
+      expectStatus: "ok",
+    },
+
+    // --- 5. Patterns, DecisionTree & Error Handling ---
+    {
+      id: "patterns/or-pattern-and-rest",
+      group: "patterns",
+      src: `module Pat.Or
+level L3
+realm shared
+
+pub type Shape =
+  | Circle { r: Int }
+  | Rect { w: Int, h: Int }
+  | Point
+
+pub fn score(s: Shape) -> Int = {
+  match s {
+    Circle { r: x } | Rect { w: x, .. } => x * 2,
+    Point => 0,
+  }
+}
+`,
+      fn: "Pat.Or.score",
+      args: [vVariant("Pat.Or", "Shape", "Rect", { kind: "Record", fields: new Map([["w", vInt(7)], ["h", vInt(9)]]) })],
+      expectStatus: "ok",
+    },
+    {
+      id: "patterns/unreachable-trap",
+      group: "patterns",
+      src: `module Pat.Unreach
+level L3
+realm shared
+
+pub fn boom(x: Int) -> Int = {
+  match x {
+    0 => 1,
+    _ => unreachable,
+  }
+}
+`,
+      fn: "Pat.Unreach.boom",
+      args: [vInt(5)],
+      expectStatus: "trap",
+      expectTrapKind: "UnreachableExecuted",
+    },
+    {
+      id: "patterns/try-catch-catches-fail",
+      group: "patterns",
+      src: `module Pat.Try
+level L3
+realm shared
+
+pub error E =
+  | Bad(Int)
+
+pub fn risky(x: Int) -> Int fails E = {
+  if x < 0 { fail Bad(x) } else { x * 2 }
+}
+
+pub fn handle(x: Int) -> Int = {
+  try {
+    risky(x: x)?
+  } catch {
+    Bad(v) => 0 - v,
+  }
+}
+`,
+      fn: "Pat.Try.handle",
+      args: [vInt(-9)],
+      expectStatus: "ok",
+    },
+
+    // --- 6. Contracts & Domain Narrowing ---
+    {
+      id: "contracts/postcondition-violation-trap",
+      group: "contracts",
+      src: `module C.Post
+level L3
+realm shared
+
+pub fn broken(x: Int) -> Int
+  ensures outcome == Ok(x + 1)
+= {
+  x + 2
+}
+`,
+      fn: "C.Post.broken",
+      args: [vInt(5)],
+      expectStatus: "trap",
+      expectTrapKind: "PostconditionViolation",
+    },
+    {
+      id: "contracts/loop-invariant-violation-trap",
+      group: "contracts",
+      src: `module C.Loop
+level L3
+realm shared
+import Core.Array
+
+pub fn bad(xs: Array(Int)) -> Int = {
+  Array.fold(
+    xs,
+    init: 0,
+    invariant (i, acc) => acc == i * 99,
+    step: fn(acc: Int, x: Int) => acc + x,
+  )
+}
+`,
+      fn: "C.Loop.bad",
+      args: [vArray([vInt(1), vInt(2)])],
+      expectStatus: "trap",
+      expectTrapKind: "LoopInvariantViolation",
+    },
+    {
+      id: "contracts/domain-unnarrowed-intermediate-ok",
+      group: "contracts",
+      src: `module C.Dom
+level L3
+realm shared
+
+pub domain Pct = Int in 0..=100
+
+pub fn rebound(a: Pct, b: Pct, c: Pct) -> Pct = {
+  let mid = a - b
+  mid + c
+}
+`,
+      fn: "C.Dom.rebound",
+      args: [
+        vDomain("C.Dom", "Pct", { kind: "Int", value: 10 }),
+        vDomain("C.Dom", "Pct", { kind: "Int", value: 40 }),
+        vDomain("C.Dom", "Pct", { kind: "Int", value: 50 }),
+      ],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/short-circuit-partial-div",
+      group: "contracts",
+      src: `module C.Wd
+level L3
+realm shared
+
+pub fn safe(x: Int) -> Int
+  ensures x == 0 || 10 / x >= 0 || 10 / x < 0
+= {
+  x
+}
+`,
+      fn: "C.Wd.safe",
+      args: [vInt(0)],
+      expectStatus: "ok",
+    },
+
+    // --- 7. Numerics, WrapInt32, Int32.MIN, Decimal Rounding, Float64 -0.0 ---
+    {
+      id: "numerics/int32-min-literal",
+      group: "numerics",
+      src: `module Num.I32
+level L3
+realm shared
+
+pub fn min_plus_one() -> Int32 = {
+  let m: Int32 = -2147483648
+  m + 1
+}
+`,
+      fn: "Num.I32.min_plus_one",
+      args: [],
+      expectStatus: "ok",
+    },
+    {
+      id: "numerics/wrapint32-overflow-wraps",
+      group: "numerics",
+      src: `module Num.W32
+level L3
+realm shared
+
+pub fn wrap_add(a: WrapInt32, b: WrapInt32) -> WrapInt32 = {
+  a + b
+}
+`,
+      fn: "Num.W32.wrap_add",
+      args: [vWrapInt32(2147483647), vWrapInt32(1)],
+      expectStatus: "ok",
+    },
+    {
+      id: "numerics/decimal-rounding-modes",
+      group: "numerics",
+      src: `module Num.Dec
+level L3
+realm shared
+import Core.Decimal
+
+pub fn round_mul(a: Decimal53(2), b: Decimal53(2), m: RoundingMode) -> Decimal53(2) = {
+  Decimal.mul(a, b, to: 2, round: m)
+}
+`,
+      fn: "Num.Dec.round_mul",
+      args: [vDecimal53(250, 2), vDecimal53(150, 2), vRoundingMode("HalfEven")],
+      expectStatus: "ok",
+    },
+    {
+      id: "numerics/float64-neg-zero-bits",
+      group: "numerics",
+      src: `module Num.F64
+level L3
+realm shared
+
+pub fn neg_zero(x: Float64) -> Float64 = {
+  -x
+}
+`,
+      fn: "Num.F64.neg_zero",
+      args: [vFloat64(0.0)],
+      expectStatus: "ok",
+    },
+    {
+      id: "numerics/int-div-by-zero-trap",
+      group: "numerics",
+      src: `module Num.Div0
+level L3
+realm shared
+
+pub fn div(a: Int, b: Int) -> Int = {
+  a / b
+}
+`,
+      fn: "Num.Div0.div",
+      args: [vInt(10), vInt(0)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "numerics/int-trunc-div-and-rem",
+      group: "numerics",
+      src: `module Num.Trunc
+level L3
+realm shared
+
+pub fn both(a: Int, b: Int) -> (Int, Int) = {
+  (a / b, a % b)
+}
+`,
+      fn: "Num.Trunc.both",
+      args: [vInt(-7), vInt(3)],
+      expectStatus: "ok",
+    },
+
+    // --- 8. Text & Array Builtins ---
+    {
+      id: "text/metrics",
+      group: "text",
+      src: `module Txt.M
+level L3
+realm shared
+import Core.Text
+
+pub fn metrics(s: Text) -> (Int, Int, Int) = {
+  (Text.utf16_len(s), Text.utf8_byte_len(s), Text.scalar_count(s))
+}
+`,
+      fn: "Txt.M.metrics",
+      args: [vText("hi😀")],
+      expectStatus: "ok",
+    },
+    {
+      id: "array/build-and-map",
+      group: "array",
+      src: `module Arr.Ops
+level L3
+realm shared
+import Core.Array
+
+pub fn build_double(n: Int) -> Array(Int) = {
+  let xs = Array.build(fn(b) => {
+    b.push(n)
+    b.push(n + 1)
+  })
+  Array.map(xs, fn(x: Int) => x * 2)
+}
+`,
+      fn: "Arr.Ops.build_double",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
+    {
+      id: "array/oob-trap",
+      group: "array",
+      src: `module Arr.Oob
+level L3
+realm shared
+import Core.Array
+
+pub fn pick(xs: Array(Int), i: Int) -> Int = {
+  xs[i]
+}
+`,
+      fn: "Arr.Oob.pick",
+      args: [vArray([vInt(1), vInt(2)]), vInt(5)],
+      expectStatus: "trap",
+      expectTrapKind: "IndexOutOfBounds",
+    },
+    {
+      id: "array/prefix-sum-by-inner-let",
+      group: "array",
+      src: `module Arr.Prefix
+level L3
+realm shared
+import Core.Array
+
+pub fn sum_with_inner_let(xs: Array(Int)) -> Int = {
+  Array.fold(
+    xs,
+    init: 0,
+    invariant (i, acc) => {
+      let k = i
+      Array.prefix_sum_by(xs, i, fn(x: Int) => x + k) == acc + i * i
+    },
+    step: fn(acc: Int, x: Int) => acc + x,
+  )
+}
+`,
+      fn: "Arr.Prefix.sum_with_inner_let",
+      args: [vArray([vInt(10), vInt(20), vInt(30)])],
+      expectStatus: "ok",
+    },
+
+    // --- 9. Multi-module Program Evaluation ---
+    {
+      id: "multimod/cross-module-call",
+      group: "multimod",
+      files: {
+        "src/Math/Double.tt": `module Math.Double
+level L3
+realm shared
+
+pub fn twice(x: Int) -> Int = {
+  x * 2
+}
+`,
+        "src/App/Run.tt": `module App.Run
+level L3
+realm shared
+import Math.Double
+
+pub fn run(x: Int) -> Int = {
+  x |> Math.Double.twice |> fn(y: Int) => y + 1
+}
+`,
+      },
+      fn: "App.Run.run",
+      args: [vInt(21)],
+      expectStatus: "ok",
+    },
+  ];
+}
+
+// =============================================================================
+// Oracle & Subprocess Evaluation
+// =============================================================================
+
+function evalOracle(tc: EvalCase): EvalResult {
+  const opts = { checkContracts: tc.checkContracts ?? true };
+  const lastDot = tc.fn.lastIndexOf(".");
+  const modName = tc.fn.slice(0, lastDot);
+  const fnName = tc.fn.slice(lastDot + 1);
+  try {
+    let outcome;
+    if (tc.files) {
+      const prog = typecheckProgram(Object.values(tc.files).map((s) => parseModule(s)));
+      outcome = runProgramFn(prog, modName, fnName, tc.args, opts);
+    } else {
+      const checked = typecheckModule(parseModule(tc.src!));
+      outcome = runModuleFn(checked, fnName, tc.args, opts);
+    }
+    if (outcome.ok) return { status: "ok", value: toTagged(outcome.value) };
+    return { status: "fail", error: toTagged(outcome.error) };
+  } catch (err) {
+    if (err instanceof TautTrap) {
+      return { status: "trap", kind: err.kind, message: err.message };
+    }
+    throw err;
+  }
+}
+
+function evalTautc(
+  binPath: string,
+  tc: EvalCase,
+): { ok: true; res: EvalResult; elapsedMs: number } | { ok: false; err: string } {
+  const argsJson = JSON.stringify(tc.args.map(toTagged));
+  const extraFlags = tc.checkContracts === false ? ["--no-contracts"] : [];
+
+  if (tc.files) {
+    const dir = mkdtempSync(join(tmpdir(), "taut-diff-eval-"));
+    try {
+      for (const [rel, content] of Object.entries(tc.files)) {
+        const abs = join(dir, rel);
+        mkdirSync(dirname(abs), { recursive: true });
+        writeFileSync(abs, content, "utf8");
+      }
+      const t0 = performance.now();
+      const proc = spawnSync(
+        binPath,
+        ["__diff-eval", dir, "--fn", tc.fn, "--args", argsJson, ...extraFlags],
+        { encoding: "utf8", maxBuffer: 16 * 1024 * 1024, timeout: 10000 },
+      );
+      const elapsedMs = performance.now() - t0;
+      if (proc.signal !== null || proc.status !== 0) {
+        return {
+          ok: false,
+          err: `exit=${proc.status} sig=${proc.signal}: ${(proc.stderr || proc.stdout).trim().slice(0, 300)}`,
+        };
+      }
+      return { ok: true, res: JSON.parse(proc.stdout.trim()) as EvalResult, elapsedMs };
+    } catch (e) {
+      return { ok: false, err: e instanceof Error ? e.message : String(e) };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  const t0 = performance.now();
+  const proc = spawnSync(
+    binPath,
+    ["__diff-eval", "--stdin", "--fn", tc.fn, "--args", argsJson, ...extraFlags],
+    { input: tc.src!, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, timeout: 10000 },
+  );
+  const elapsedMs = performance.now() - t0;
+  if (proc.signal !== null || proc.status !== 0) {
+    return {
+      ok: false,
+      err: `exit=${proc.status} sig=${proc.signal}: ${(proc.stderr || proc.stdout).trim().slice(0, 300)}`,
+    };
+  }
+  try {
+    return { ok: true, res: JSON.parse(proc.stdout.trim()) as EvalResult, elapsedMs };
+  } catch (e) {
+    return { ok: false, err: `invalid JSON: ${proc.stdout.slice(0, 200)} (${String(e)})` };
+  }
+}
+
+function compareEval(oracle: EvalResult, actual: EvalResult): string | null {
+  if (oracle.status !== actual.status) {
+    return `status: expected ${JSON.stringify(oracle)}, got ${JSON.stringify(actual)}`;
+  }
+  if (oracle.status === "ok" && actual.status === "ok") {
+    if (JSON.stringify(oracle.value) !== JSON.stringify(actual.value)) {
+      return `value:\n  oracle: ${JSON.stringify(oracle.value)}\n  tautc : ${JSON.stringify(actual.value)}`;
+    }
+    return null;
+  }
+  if (oracle.status === "fail" && actual.status === "fail") {
+    if (JSON.stringify(oracle.error) !== JSON.stringify(actual.error)) {
+      return `error:\n  oracle: ${JSON.stringify(oracle.error)}\n  tautc : ${JSON.stringify(actual.error)}`;
+    }
+    return null;
+  }
+  if (oracle.status === "trap" && actual.status === "trap") {
+    if (oracle.kind !== actual.kind) {
+      return `trap kind: expected ${oracle.kind}, got ${actual.kind} (${actual.message})`;
+    }
+    return null;
+  }
+  return "unreachable";
+}
+
+function main(): void {
+  const args = process.argv.slice(2);
+  let selfCheck = false;
+  let filter: string | null = null;
+  let binPath: string | null = null;
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--self-check") selfCheck = true;
+    else if (a === "--filter" && i + 1 < args.length) filter = args[++i]!;
+    else if (!binPath) binPath = a;
+    else throw new Error(`Unexpected argument: ${a}`);
+  }
+
+  const cases = buildCases().filter((c) => !filter || c.id.includes(filter));
+  const byGroup: Record<string, number> = {};
+  for (const c of cases) byGroup[c.group] = (byGroup[c.group] ?? 0) + 1;
+
+  if (selfCheck) {
+    let failures = 0;
+    for (const tc of cases) {
+      try {
+        const o = evalOracle(tc);
+        if (tc.expectStatus && o.status !== tc.expectStatus) {
+          console.error(`SELF-CHECK FAIL [${tc.id}]: expected ${tc.expectStatus}, oracle got ${JSON.stringify(o)}`);
+          failures++;
+        } else if (tc.expectTrapKind && o.status === "trap" && o.kind !== tc.expectTrapKind) {
+          console.error(`SELF-CHECK FAIL [${tc.id}]: expected trap ${tc.expectTrapKind}, oracle got ${o.kind}`);
+          failures++;
+        }
+      } catch (err) {
+        console.error(`SELF-CHECK ERROR [${tc.id}]: ${err instanceof Error ? err.message : String(err)}`);
+        failures++;
+      }
+    }
+    if (failures > 0) process.exit(1);
+    console.log(JSON.stringify({ status: "SELF_CHECK_OK", totalCases: cases.length, byGroup }, null, 2));
+    return;
+  }
+
+  if (!binPath) {
+    console.error("Usage: bun run compiler/tests/diff_eval.ts <path-to-tautc> [--filter <substr>]");
+    console.error("       bun run compiler/tests/diff_eval.ts --self-check");
+    process.exit(2);
+  }
+
+  const started = performance.now();
+  let mismatches = 0;
+  for (const tc of cases) {
+    const oracle = evalOracle(tc);
+    const r = evalTautc(binPath, tc);
+    if (!r.ok) {
+      console.error(`RUN FAIL [${tc.id}]: ${r.err}`);
+      mismatches++;
+      continue;
+    }
+    const err = compareEval(oracle, r.res);
+    if (err !== null) {
+      console.error(`MISMATCH [${tc.id}]: ${err}`);
+      mismatches++;
+    }
+  }
+
+  const elapsedMs = performance.now() - started;
+  if (mismatches > 0) {
+    console.error(`FAIL: ${mismatches}/${cases.length} eval cases failed (${elapsedMs.toFixed(1)} ms)`);
+    process.exit(1);
+  }
+  console.log(
+    JSON.stringify(
+      {
+        status: "PASS",
+        totalCases: cases.length,
+        byGroup,
+        elapsedMs: Number(elapsedMs.toFixed(1)),
+      },
+      null,
+      2,
+    ),
+  );
+}
+
+main();

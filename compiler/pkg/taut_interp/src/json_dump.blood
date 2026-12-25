@@ -1,0 +1,672 @@
+namespace taut_interp
+
+// Exact tagged-JSON encoder/decoder for `tautc __diff-eval` (Commit 49, `#327` §3 / `#392`).
+// Guarantees lossless round-tripping of Int53, Int32, WrapInt32, BigInt, Decimal53, DecimalBig,
+// and IEEE-754 Float64 hex bits (`-0.0` vs `+0.0`).
+
+fn push_interp_json_str(mut out: std.bytes.Bytes, s: view str) {
+    let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opts)
+}
+
+fn push_i64_dec(mut out: std.bytes.Bytes, v: i64) {
+    out.push_str("${v}")
+}
+
+fn push_big_dec(mut out: std.bytes.Bytes, b: taut_base.BigInt) {
+    let s: str = try { b.to_str()? } catch { std.Malformed { .. } => "0" }
+    out.push_str(s)
+}
+
+fn push_rm_str(mode: taut_base.RoundingMode) -> str {
+    match mode {
+        taut_base.RoundingMode.HalfEven => "HalfEven",
+        taut_base.RoundingMode.Floor => "Floor",
+        taut_base.RoundingMode.Ceil => "Ceil",
+        taut_base.RoundingMode.Trunc => "Trunc",
+    }
+}
+
+pub fn dump_tagged_val(mut out: std.bytes.Bytes, vp: ValPool, id: ValId) {
+    let v: view Value = vp.vals[id.raw.to_u64()]
+    match v {
+        Value.Unit => out.push_str("{\"k\":\"Unit\"}"),
+        Value.Bool { val } => {
+            out.push_str(if val { "{\"k\":\"Bool\",\"v\":true}" } else { "{\"k\":\"Bool\",\"v\":false}" })
+        },
+        Value.Int53 { val } => {
+            out.push_str("{\"k\":\"Int\",\"v\":\"")
+            push_i64_dec(mut out, val)
+            out.push_str("\"}")
+        },
+        Value.Int32 { val } => {
+            out.push_str("{\"k\":\"Int32\",\"v\":\"")
+            push_i64_dec(mut out, val)
+            out.push_str("\"}")
+        },
+        Value.Wrap32 { val } => {
+            out.push_str("{\"k\":\"WrapInt32\",\"v\":")
+            out.push_str("${val}")
+            out.push_byte(125u8)
+        },
+        Value.BigInt { val } => {
+            out.push_str("{\"k\":\"BigInt\",\"v\":\"")
+            push_big_dec(mut out, val)
+            out.push_str("\"}")
+        },
+        Value.MathInt { val } => {
+            out.push_str("{\"k\":\"BigInt\",\"v\":\"")
+            push_big_dec(mut out, val)
+            out.push_str("\"}")
+        },
+        Value.Dec53 { coeff, scale } => {
+            out.push_str("{\"k\":\"Decimal53\",\"c\":\"")
+            push_i64_dec(mut out, coeff)
+            out.push_str("\",\"s\":")
+            out.push_u64(scale.to_u64())
+            out.push_byte(125u8)
+        },
+        Value.DecBig { coeff, scale } => {
+            out.push_str("{\"k\":\"DecimalBig\",\"c\":\"")
+            push_big_dec(mut out, coeff)
+            out.push_str("\",\"s\":")
+            out.push_u64(scale.to_u64())
+            out.push_byte(125u8)
+        },
+        Value.MathDecimal { coeff, scale } => {
+            out.push_str("{\"k\":\"DecimalBig\",\"c\":\"")
+            push_big_dec(mut out, coeff)
+            out.push_str("\",\"s\":")
+            out.push_u64(scale.to_u64())
+            out.push_byte(125u8)
+        },
+        Value.Float64 { val } => {
+            out.push_str("{\"k\":\"Float64\",\"bits\":\"")
+            out.push_str(f64_to_hex16(val))
+            out.push_str("\"}")
+        },
+        Value.FiniteFloat { val } => {
+            out.push_str("{\"k\":\"Float64\",\"bits\":\"")
+            out.push_str(f64_to_hex16(val))
+            out.push_str("\"}")
+        },
+        Value.Text { val } => {
+            out.push_str("{\"k\":\"Text\",\"v\":")
+            push_interp_json_str(mut out, val)
+            out.push_byte(125u8)
+        },
+        Value.RoundingMode { mode } => {
+            out.push_str("{\"k\":\"RoundingMode\",\"v\":\"")
+            out.push_str(push_rm_str(mode))
+            out.push_str("\"}")
+        },
+        Value.Domain { def_name, inner, .. } => {
+            out.push_str("{\"k\":\"Domain\",\"def\":")
+            push_interp_json_str(mut out, def_name)
+            out.push_str(",\"inner\":")
+            dump_tagged_val(mut out, vp, inner)
+            out.push_byte(125u8)
+        },
+        Value.Opaque { def_name, inner, .. } => {
+            out.push_str("{\"k\":\"Opaque\",\"def\":")
+            push_interp_json_str(mut out, def_name)
+            out.push_str(",\"inner\":")
+            dump_tagged_val(mut out, vp, inner)
+            out.push_byte(125u8)
+        },
+        Value.Tuple { elems } => {
+            out.push_str("{\"k\":\"Tuple\",\"v\":[")
+            let i: u32 = 0u32
+            while i < elems.len {
+                if i > 0u32 { out.push_byte(44u8) }
+                dump_tagged_val(mut out, vp, vp.id_at(elems, i))
+                i = i + 1u32
+            }
+            out.push_str("]}")
+        },
+        Value.Array { elems } => {
+            out.push_str("{\"k\":\"Array\",\"v\":[")
+            let i: u32 = 0u32
+            while i < elems.len {
+                if i > 0u32 { out.push_byte(44u8) }
+                dump_tagged_val(mut out, vp, vp.id_at(elems, i))
+                i = i + 1u32
+            }
+            out.push_str("]}")
+        },
+        Value.Record { fields } => {
+            out.push_str("{\"k\":\"Record\",\"v\":[")
+            let i: u32 = 0u32
+            while i < fields.len {
+                if i > 0u32 { out.push_byte(44u8) }
+                let f: view ValField = vp.fields[(fields.start + i).to_u64()]
+                out.push_byte(91u8)
+                push_interp_json_str(mut out, f.name)
+                out.push_byte(44u8)
+                dump_tagged_val(mut out, vp, f.val)
+                out.push_byte(93u8)
+                i = i + 1u32
+            }
+            out.push_str("]}")
+        },
+        Value.Struct { def_name, fields, .. } => {
+            out.push_str("{\"k\":\"Struct\",\"def\":")
+            push_interp_json_str(mut out, def_name)
+            out.push_str(",\"v\":[")
+            let i: u32 = 0u32
+            while i < fields.len {
+                if i > 0u32 { out.push_byte(44u8) }
+                let f: view ValField = vp.fields[(fields.start + i).to_u64()]
+                out.push_byte(91u8)
+                push_interp_json_str(mut out, f.name)
+                out.push_byte(44u8)
+                dump_tagged_val(mut out, vp, f.val)
+                out.push_byte(93u8)
+                i = i + 1u32
+            }
+            out.push_str("]}")
+        },
+        Value.Variant { owner_name, tag, payload, .. } => {
+            out.push_str("{\"k\":\"Variant\",\"owner\":")
+            push_interp_json_str(mut out, owner_name)
+            out.push_str(",\"tag\":")
+            push_interp_json_str(mut out, tag)
+            out.push_str(",\"payload\":")
+            match payload {
+                VariantPayload.Nullary => out.push_str("null"),
+                VariantPayload.Tuple { args } => {
+                    if args.len == 1u32 {
+                        dump_tagged_val(mut out, vp, vp.id_at(args, 0u32))
+                    } else {
+                        out.push_byte(91u8)
+                        let i: u32 = 0u32
+                        while i < args.len {
+                            if i > 0u32 { out.push_byte(44u8) }
+                            dump_tagged_val(mut out, vp, vp.id_at(args, i))
+                            i = i + 1u32
+                        }
+                        out.push_byte(93u8)
+                    }
+                },
+                VariantPayload.Record { fields } => {
+                    out.push_str("{\"k\":\"Record\",\"v\":[")
+                    let i: u32 = 0u32
+                    while i < fields.len {
+                        if i > 0u32 { out.push_byte(44u8) }
+                        let f: view ValField = vp.fields[(fields.start + i).to_u64()]
+                        out.push_byte(91u8)
+                        push_interp_json_str(mut out, f.name)
+                        out.push_byte(44u8)
+                        dump_tagged_val(mut out, vp, f.val)
+                        out.push_byte(93u8)
+                        i = i + 1u32
+                    }
+                    out.push_str("]}")
+                },
+            }
+            out.push_byte(125u8)
+        },
+        Value.Secret { .. } => out.push_str("{\"k\":\"Secret\",\"redacted\":true}"),
+        Value.Closure { .. } => out.push_str("{\"k\":\"Closure\"}"),
+        Value.ArrayBuilder { .. } => out.push_str("{\"k\":\"ArrayBuilder\"}"),
+    }
+}
+
+pub fn dump_outcome_json(vp: ValPool, out_res: Outcome) -> str {
+    let out = std.bytes.Bytes.new()
+    match out_res {
+        Outcome.Ok { val } => {
+            out.push_str("{\"status\":\"ok\",\"value\":")
+            dump_tagged_val(mut out, vp, val)
+            out.push_byte(125u8)
+        },
+        Outcome.Fail { err } => {
+            out.push_str("{\"status\":\"fail\",\"error\":")
+            dump_tagged_val(mut out, vp, err)
+            out.push_byte(125u8)
+        },
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"status\":\"trap\",\"kind\":\"Internal\",\"message\":\"invalid utf8\"}" }
+}
+
+pub fn dump_trap_json(trap: InterpTrap) -> str {
+    let kind_s: str = match trap.kind {
+        TrapKind.Unreachable => "UnreachableExecuted",
+        TrapKind.PreconditionFailed => "PreconditionViolation",
+        TrapKind.PostconditionFailed => "PostconditionViolation",
+        TrapKind.ArrayBounds => "IndexOutOfBounds",
+        TrapKind.InvariantViolation => {
+            if trap.message.starts_with("LoopInvariantViolation") {
+                "LoopInvariantViolation"
+            } else {
+                "InvariantViolation"
+            }
+        },
+        _ => TrapKind.as_str(trap.kind),
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"status\":\"trap\",\"kind\":")
+    push_interp_json_str(mut out, kind_s)
+    out.push_str(",\"message\":")
+    push_interp_json_str(mut out, trap.message)
+    out.push_byte(125u8)
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"status\":\"trap\",\"kind\":\"Internal\",\"message\":\"invalid utf8\"}" }
+}
+
+pub fn dump_eval_typecheck_err_json(env: taut_typecheck.TypeEnv) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"stage\":\"typecheck\",\"diagnostics\":[")
+    let xi: u64 = 0u64
+    while xi < env.diagnostics.len() {
+        if xi > 0u64 { out.push_byte(44u8) }
+        let d: view taut_typecheck.DeclDiag = env.diagnostics[xi]
+        out.push_str("{\"code\":")
+        push_interp_json_str(mut out, d.code)
+        out.push_str(",\"file\":")
+        push_interp_json_str(mut out, d.file)
+        out.push_str(",\"line\":")
+        out.push_u64(d.line.to_u64())
+        out.push_str(",\"col\":")
+        out.push_u64(d.col.to_u64())
+        out.push_str(",\"message\":")
+        push_interp_json_str(mut out, d.message)
+        out.push_byte(125u8)
+        xi = xi + 1u64
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"stage\":\"typecheck\",\"diagnostics\":[]}" }
+}
+
+// ============================================================================
+// Exact tagged-JSON parser (`--args <json-array>` -> `Vec<ValId>`)
+// ============================================================================
+
+struct JParser {
+    s: str,
+    pos: u64,
+}
+
+fn JParser.skip_ws(mut p: JParser) {
+    while p.pos < p.s.len() {
+        let b: u8 = p.s.byte(p.pos)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            p.pos = p.pos + 1u64
+        } else {
+            break
+        }
+    }
+}
+
+fn JParser.peek(p: JParser) -> u8 {
+    if p.pos < p.s.len() { p.s.byte(p.pos) } else { 0u8 }
+}
+
+fn JParser.expect_byte(mut p: JParser, want: u8) fails { InterpTrap } {
+    p.skip_ws()
+    if p.peek() != want {
+        fail InterpTrap.new(TrapKind.Internal, "Invalid JSON in --args at byte ${p.pos}")
+    }
+    p.pos = p.pos + 1u64
+}
+
+fn hex_nib(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 { (b - 48u8).to_i64() }
+    else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_i64() }
+    else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_i64() }
+    else { -1i64 }
+}
+
+pub fn hex16_to_f64(hex: view str) -> f64 fails { InterpTrap } {
+    if hex.len() != 16u64 {
+        fail InterpTrap.new(TrapKind.Internal, "Expected 16 hex digits for Float64 bits")
+    }
+    let bits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let n: i64 = hex_nib(hex.byte(i))
+        if n < 0i64 {
+            fail InterpTrap.new(TrapKind.Internal, "Invalid hex digit in Float64 bits")
+        }
+        bits = (bits << 4u64) | n.to_u64()
+        i = i + 1u64
+    }
+    f64.from_bits(bits)
+}
+
+fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 128u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 2048u32 {
+        out.push_byte((192u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((128u32 | (cp & 63u32)).to_u8())
+    } else if cp < 65536u32 {
+        out.push_byte((224u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((128u32 | ((cp >> 6u32) & 63u32)).to_u8())
+        out.push_byte((128u32 | (cp & 63u32)).to_u8())
+    } else {
+        out.push_byte((240u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((128u32 | ((cp >> 12u32) & 63u32)).to_u8())
+        out.push_byte((128u32 | ((cp >> 6u32) & 63u32)).to_u8())
+        out.push_byte((128u32 | (cp & 63u32)).to_u8())
+    }
+}
+
+fn JParser.parse_hex4(mut p: JParser) -> u32 fails { InterpTrap } {
+    if p.pos + 4u64 > p.s.len() {
+        fail InterpTrap.new(TrapKind.Internal, "Truncated \\u escape in JSON")
+    }
+    let val: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let n = hex_nib(p.s.byte(p.pos + i))
+        if n < 0i64 { fail InterpTrap.new(TrapKind.Internal, "Invalid hex digit in \\u escape") }
+        val = (val << 4u32) | n.to_u32()
+        i = i + 1u64
+    }
+    p.pos = p.pos + 4u64
+    val
+}
+
+fn JParser.parse_str(mut p: JParser) -> str fails { InterpTrap } {
+    p.expect_byte(34u8)?
+    let out = std.bytes.Bytes.new()
+    while p.pos < p.s.len() {
+        let b: u8 = p.s.byte(p.pos)
+        p.pos = p.pos + 1u64
+        if b == 34u8 {
+            return try { out.to_str()? } catch { std.Malformed { .. } => fail InterpTrap.new(TrapKind.MalformedText, "Invalid UTF-8 in JSON string") }
+        }
+        if b == 92u8 {
+            if p.pos >= p.s.len() { fail InterpTrap.new(TrapKind.Internal, "Truncated escape in JSON") }
+            let e: u8 = p.s.byte(p.pos)
+            p.pos = p.pos + 1u64
+            if e == 34u8 || e == 92u8 || e == 47u8 { out.push_byte(e) }
+            else if e == 98u8 { out.push_byte(8u8) }
+            else if e == 102u8 { out.push_byte(12u8) }
+            else if e == 110u8 { out.push_byte(10u8) }
+            else if e == 114u8 { out.push_byte(13u8) }
+            else if e == 116u8 { out.push_byte(9u8) }
+            else if e == 117u8 {
+                let hi: u32 = p.parse_hex4()?
+                if hi >= 55296u32 && hi <= 56319u32 && p.pos + 2u64 <= p.s.len() && p.s.byte(p.pos) == 92u8 && p.s.byte(p.pos + 1u64) == 117u8 {
+                    p.pos = p.pos + 2u64
+                    let lo: u32 = p.parse_hex4()?
+                    let cp: u32 = 65536u32 + (((hi - 55296u32) << 10u32) | (lo - 56320u32))
+                    push_utf8_cp(mut out, cp)
+                } else {
+                    push_utf8_cp(mut out, hi)
+                }
+            } else {
+                fail InterpTrap.new(TrapKind.Internal, "Unknown escape in JSON")
+            }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    fail InterpTrap.new(TrapKind.Internal, "Unterminated JSON string")
+}
+
+fn JParser.parse_int_str(mut p: JParser) -> str fails { InterpTrap } {
+    p.skip_ws()
+    if p.peek() == 34u8 {
+        return p.parse_str()?
+    }
+    let start: u64 = p.pos
+    if p.peek() == 45u8 { p.pos = p.pos + 1u64 }
+    while p.pos < p.s.len() {
+        let b: u8 = p.s.byte(p.pos)
+        if b >= 48u8 && b <= 57u8 { p.pos = p.pos + 1u64 } else { break }
+    }
+    if p.pos == start { fail InterpTrap.new(TrapKind.Internal, "Expected JSON integer") }
+    let out = std.bytes.Bytes.with_capacity(p.pos - start)
+    let k: u64 = start
+    while k < p.pos {
+        out.push_byte(p.s.byte(k))
+        k = k + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => fail InterpTrap.new(TrapKind.MalformedText, "Invalid UTF-8 in JSON integer") }
+}
+
+fn JParser.parse_bool(mut p: JParser) -> bool fails { InterpTrap } {
+    p.skip_ws()
+    if p.s[p.pos..p.s.len()].starts_with("true") {
+        p.pos = p.pos + 4u64
+        true
+    } else if p.s[p.pos..p.s.len()].starts_with("false") {
+        p.pos = p.pos + 5u64
+        false
+    } else {
+        fail InterpTrap.new(TrapKind.Internal, "Expected JSON boolean")
+    }
+}
+
+fn JParser.skip_value(mut p: JParser) fails { InterpTrap } {
+    p.skip_ws()
+    let b: u8 = p.peek()
+    if b == 34u8 { let _ = p.parse_str()?; return }
+    if b == 123u8 {
+        p.pos = p.pos + 1u64
+        p.skip_ws()
+        if p.peek() == 125u8 { p.pos = p.pos + 1u64; return }
+        while true {
+            let _ = p.parse_str()?
+            p.expect_byte(58u8)?
+            p.skip_value()?
+            p.skip_ws()
+            if p.peek() == 44u8 { p.pos = p.pos + 1u64 } else { break }
+        }
+        p.expect_byte(125u8)?
+        return
+    }
+    if b == 91u8 {
+        p.pos = p.pos + 1u64
+        p.skip_ws()
+        if p.peek() == 93u8 { p.pos = p.pos + 1u64; return }
+        while true {
+            p.skip_value()?
+            p.skip_ws()
+            if p.peek() == 44u8 { p.pos = p.pos + 1u64 } else { break }
+        }
+        p.expect_byte(93u8)?
+        return
+    }
+    while p.pos < p.s.len() {
+        let c: u8 = p.s.byte(p.pos)
+        if c == 44u8 || c == 93u8 || c == 125u8 || c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { break }
+        p.pos = p.pos + 1u64
+    }
+}
+
+fn parse_big_dec(s: view str) -> taut_base.BigInt fails { InterpTrap } {
+    try { taut_base.BigInt.from_str(s)? } catch { std.Malformed { .. } => fail InterpTrap.new(TrapKind.Internal, "Invalid integer '${s}' in --args") }
+}
+
+fn parse_i64_dec(s: view str) -> i64 fails { InterpTrap } {
+    let b = parse_big_dec(s)?
+    try { b.to_i64_checked()? } catch { std.Overflow { .. } => fail InterpTrap.new(TrapKind.IntOverflow, "Integer '${s}' out of i64 range") }
+}
+
+fn parse_pair_entries(mut p: JParser, mut vp: ValPool) -> (Vec<str>, Vec<ValId>) fails { InterpTrap } {
+    let names: Vec<str> = Vec.new()
+    let vals: Vec<ValId> = Vec.new()
+    p.expect_byte(91u8)?
+    p.skip_ws()
+    if p.peek() == 93u8 { p.pos = p.pos + 1u64; return (names, vals) }
+    while true {
+        p.expect_byte(91u8)?
+        let k: str = p.parse_str()?
+        p.expect_byte(44u8)?
+        let v: ValId = parse_tagged_val(mut p, mut vp)?
+        p.expect_byte(93u8)?
+        names.push(k)
+        vals.push(v)
+        p.skip_ws()
+        if p.peek() == 44u8 { p.pos = p.pos + 1u64 } else { break }
+    }
+    p.expect_byte(93u8)?
+    (names, vals)
+}
+
+fn parse_val_array(mut p: JParser, mut vp: ValPool) -> Vec<ValId> fails { InterpTrap } {
+    let out: Vec<ValId> = Vec.new()
+    p.expect_byte(91u8)?
+    p.skip_ws()
+    if p.peek() == 93u8 { p.pos = p.pos + 1u64; return out }
+    while true {
+        out.push(parse_tagged_val(mut p, mut vp)?)
+        p.skip_ws()
+        if p.peek() == 44u8 { p.pos = p.pos + 1u64 } else { break }
+    }
+    p.expect_byte(93u8)?
+    out
+}
+
+fn parse_tagged_val(mut p: JParser, mut vp: ValPool) -> ValId fails { InterpTrap } {
+    p.expect_byte(123u8)?
+    let kind: str = ""
+    let v_str: Option<str> = Option.None
+    let c_str: str = ""
+    let s_num: u32 = 0u32
+    let def_str: str = ""
+    let owner_str: str = ""
+    let tag_str: str = ""
+    let bits_str: str = ""
+    let v_bool: bool = false
+    let inner_id: ValId = ValId { raw: NO_VAL }
+    let arr_ids: Vec<ValId> = Vec.new()
+    let rec_names: Vec<str> = Vec.new()
+    let rec_vals: Vec<ValId> = Vec.new()
+    let payload_kind: u8 = 0u8 // 0=null, 1=single, 2=array, 3=record
+    let payload_single: ValId = ValId { raw: NO_VAL }
+
+    p.skip_ws()
+    if p.peek() != 125u8 {
+        while true {
+            let key: str = p.parse_str()?
+            p.expect_byte(58u8)?
+            p.skip_ws()
+            if key == "k" {
+                kind = p.parse_str()?
+            } else if key == "v" {
+                let b: u8 = p.peek()
+                if b == 116u8 || b == 102u8 {
+                    v_bool = p.parse_bool()?
+                } else if b == 91u8 {
+                    // Distinguish pair entries (`[["k", {...}]]`) vs value array (`[{...}]`) by checking kind!
+                    if kind == "Record" || kind == "Struct" {
+                        let (ns, vs) = parse_pair_entries(mut p, mut vp)?
+                        rec_names = ns
+                        rec_vals = vs
+                    } else {
+                        arr_ids = parse_val_array(mut p, mut vp)?
+                    }
+                } else if b == 34u8 {
+                    v_str = Option.Some(p.parse_str()?)
+                } else {
+                    v_str = Option.Some(p.parse_int_str()?)
+                }
+            } else if key == "c" {
+                c_str = p.parse_int_str()?
+            } else if key == "s" {
+                let ss: str = p.parse_int_str()?
+                s_num = parse_i64_dec(ss)?.to_u32()
+            } else if key == "bits" {
+                bits_str = p.parse_str()?
+            } else if key == "def" {
+                def_str = p.parse_str()?
+            } else if key == "owner" {
+                owner_str = p.parse_str()?
+            } else if key == "tag" {
+                tag_str = p.parse_str()?
+            } else if key == "inner" {
+                inner_id = parse_tagged_val(mut p, mut vp)?
+            } else if key == "payload" {
+                let b: u8 = p.peek()
+                if b == 110u8 {
+                    p.skip_value()?
+                    payload_kind = 0u8
+                } else if b == 91u8 {
+                    arr_ids = parse_val_array(mut p, mut vp)?
+                    payload_kind = 2u8
+                } else {
+                    payload_single = parse_tagged_val(mut p, mut vp)?
+                    payload_kind = 1u8
+                }
+            } else {
+                p.skip_value()?
+            }
+            p.skip_ws()
+            if p.peek() == 44u8 { p.pos = p.pos + 1u64 } else { break }
+        }
+    }
+    p.expect_byte(125u8)?
+
+    let vs_unwrapped: str = match v_str { Option.Some(s) => s, Option.None => "" }
+    if kind == "Unit" { return vp.mk_unit() }
+    if kind == "Bool" { return vp.mk_bool(v_bool) }
+    if kind == "Int" { return vp.mk_int(parse_i64_dec(vs_unwrapped)?) }
+    if kind == "Int32" { return vp.mk_int32(parse_i64_dec(vs_unwrapped)?) }
+    if kind == "WrapInt32" {
+        let iv = parse_i64_dec(vs_unwrapped)?
+        let m: i64 = iv % 4294967296i64
+        let u: i64 = if m < 0i64 { m + 4294967296i64 } else { m }
+        let w: i32 = if u >= 2147483648i64 { (u - 4294967296i64).to_i32() } else { u.to_i32() }
+        return vp.mk_wrap32(w)
+    }
+    if kind == "BigInt" { return vp.mk_bigint(parse_big_dec(vs_unwrapped)?) }
+    if kind == "Decimal53" { return vp.mk_dec53(parse_i64_dec(c_str)?, s_num) }
+    if kind == "DecimalBig" { return vp.mk_dec_big(parse_big_dec(c_str)?, s_num) }
+    if kind == "Float64" { return vp.mk_f64(hex16_to_f64(bits_str)?) }
+    if kind == "FiniteFloat" { return vp.mk_finite_f64(hex16_to_f64(bits_str)?) }
+    if kind == "Text" { return vp.mk_text(vs_unwrapped) }
+    if kind == "RoundingMode" {
+        let m: taut_base.RoundingMode = if vs_unwrapped == "HalfEven" { taut_base.RoundingMode.HalfEven }
+            else if vs_unwrapped == "Floor" { taut_base.RoundingMode.Floor }
+            else if vs_unwrapped == "Ceil" { taut_base.RoundingMode.Ceil }
+            else if vs_unwrapped == "Trunc" { taut_base.RoundingMode.Trunc }
+            else { fail InterpTrap.new(TrapKind.Internal, "Unknown RoundingMode '${vs_unwrapped}'") }
+        return vp.mk_rounding_mode(m)
+    }
+    if kind == "Tuple" { return vp.mk_tuple(arr_ids.view_of()) }
+    if kind == "Array" { return vp.mk_array(arr_ids.view_of()) }
+    if kind == "Record" { return vp.mk_record(rec_names.view_of(), rec_vals.view_of()) }
+    if kind == "Struct" { return vp.mk_struct(def_str, 0u32, rec_names.view_of(), rec_vals.view_of()) }
+    if kind == "Domain" { return vp.mk_domain(def_str, 0u32, inner_id) }
+    if kind == "Opaque" { return vp.mk_opaque(def_str, 0u32, inner_id) }
+    if kind == "Secret" { return vp.mk_secret(inner_id) }
+    if kind == "Variant" {
+        if payload_kind == 0u8 {
+            return vp.mk_variant_nullary(owner_str, 0u32, tag_str)
+        } else if payload_kind == 2u8 {
+            return vp.mk_variant_tuple(owner_str, 0u32, tag_str, arr_ids.view_of())
+        } else {
+            let ps: view Value = vp.vals[payload_single.raw.to_u64()]
+            match ps {
+                Value.Record { fields } => {
+                    let rns: Vec<str> = Vec.with_capacity(fields.len.to_u64())
+                    let rvs: Vec<ValId> = Vec.with_capacity(fields.len.to_u64())
+                    let i: u32 = 0u32
+                    while i < fields.len {
+                        let f: view ValField = vp.fields[(fields.start + i).to_u64()]
+                        rns.push(f.name.clone())
+                        rvs.push(f.val)
+                        i = i + 1u32
+                    }
+                    return vp.mk_variant_record(owner_str, 0u32, tag_str, rns.view_of(), rvs.view_of())
+                },
+                _ => {
+                    let one: [ValId; 1] = [payload_single]
+                    return vp.mk_variant_tuple(owner_str, 0u32, tag_str, one)
+                },
+            }
+        }
+    }
+    fail InterpTrap.new(TrapKind.Internal, "Unknown tagged value kind '${kind}' in --args")
+}
+
+pub fn parse_args_json(json: view str, mut vp: ValPool) -> Vec<ValId> fails { InterpTrap } {
+    let p = JParser { s: json.to_owned(), pos: 0u64 }
+    let out = parse_val_array(mut p, mut vp)?
+    p.skip_ws()
+    out
+}
