@@ -1648,41 +1648,197 @@ export class ModuleTypechecker implements PatternTypeLookup {
     return res;
   }
 
-  private collectSinkRegions(ty: Ty, out: Set<number>, visited = new Set<Ty>()): void {
+  private readonly tyCanCarryPayloadMemo = new WeakMap<Ty, boolean>();
+  private readonly tyCanCarrySinkMemo = new WeakMap<Ty, boolean>();
+
+  private tyCanCarrySink(ty: Ty, visited: Set<string> = new Set(), cycle = { hit: false }): boolean {
+    const cached = this.tyCanCarrySinkMemo.get(ty);
+    if (cached !== undefined) return cached;
+    const prevCycle = cycle.hit;
+    cycle.hit = false;
+    let res = false;
+    if (isArrayBuilderTy(ty)) {
+      res = this.tyCanCarryRegionPayload(ty.args[0]!, new Set());
+    } else {
+      switch (ty.kind) {
+        case "Fn":
+          res =
+            ty.params.some((p) => this.tyCanCarryRegionPayload(p, new Set())) ||
+            this.tyCanCarrySink(ty.returnType, visited, cycle);
+          break;
+        case "TypeVar":
+          res = true;
+          break;
+        case "Array":
+          res = this.tyCanCarrySink(ty.element, visited, cycle);
+          break;
+        case "Tuple":
+          res = ty.elements.some((e) => this.tyCanCarrySink(e, visited, cycle));
+          break;
+        case "Record":
+          for (const v of ty.fields.values()) {
+            if (this.tyCanCarrySink(v, visited, cycle)) {
+              res = true;
+              break;
+            }
+          }
+          break;
+        case "Secret":
+          res = this.tyCanCarrySink(ty.inner, visited, cycle);
+          break;
+        case "Struct": {
+          if (ty.args.some((a) => this.tyCanCarrySink(a, visited, cycle))) {
+            res = true;
+          } else {
+            const sKey = `SS:${ty.moduleName}.${ty.name}`;
+            if (visited.has(sKey)) {
+              cycle.hit = true;
+            } else {
+              visited.add(sKey);
+              const fields = this.getStructFields(ty);
+              if (fields !== null) {
+                for (const ft of fields.values()) {
+                  if (this.tyCanCarrySink(ft, visited, cycle)) {
+                    res = true;
+                    break;
+                  }
+                }
+              }
+            }
+          }
+          break;
+        }
+        case "Adt":
+        case "Error": {
+          if ("args" in ty && ty.args.some((a) => this.tyCanCarrySink(a, visited, cycle))) {
+            res = true;
+          } else {
+            const aKey = `SA:${ty.moduleName}.${ty.name}`;
+            if (visited.has(aKey)) {
+              cycle.hit = true;
+            } else {
+              visited.add(aKey);
+              const variants = this.getVariants(ty);
+              if (variants !== null) {
+                outer: for (const v of variants) {
+                  if (v.shape.kind === "Tuple") {
+                    for (const t of v.shape.types) {
+                      if (this.tyCanCarrySink(t, visited, cycle)) {
+                        res = true;
+                        break outer;
+                      }
+                    }
+                  } else if (v.shape.kind === "Record") {
+                    for (const t of v.shape.fields.values()) {
+                      if (this.tyCanCarrySink(t, visited, cycle)) {
+                        res = true;
+                        break outer;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          break;
+        }
+        case "Opaque": {
+          if (ty.args.some((a) => this.tyCanCarrySink(a, visited, cycle))) {
+            res = true;
+          } else {
+            const oKey = `SO:${ty.moduleName}.${ty.name}`;
+            if (visited.has(oKey)) {
+              cycle.hit = true;
+            } else {
+              visited.add(oKey);
+              const base = this.resolveOpaqueBase(ty);
+              if (base !== null) res = this.tyCanCarrySink(base, visited, cycle);
+            }
+          }
+          break;
+        }
+        default:
+          res = false;
+      }
+    }
+    const localCycle = cycle.hit;
+    cycle.hit = prevCycle || localCycle;
+    if (res || !localCycle) {
+      this.tyCanCarrySinkMemo.set(ty, res);
+    }
+    return res;
+  }
+
+  private collectRegionLeaves(
+    ty: Ty,
+    ownerId: number,
+    nextOwner: { value: number },
+    sinkLeaves: { readonly owner: number; readonly regions: ReadonlySet<number> }[],
+    valueLeaves: { readonly owner: number; readonly regions: ReadonlySet<number> }[],
+    visited: Set<Ty>,
+  ): void {
     if (visited.has(ty)) return;
     visited.add(ty);
     if (isArrayBuilderTy(ty)) {
-      if (this.tyCanCarryRegionPayload(ty.args[0]!, new Set())) this.collectTyRegions(ty, out);
+      const r = this.builderRegionIds.get(ty) ?? 0;
+      const rs = new Set<number>([r]);
+      valueLeaves.push({ owner: ownerId, regions: rs });
+      if (this.tyCanCarryRegionPayload(ty.args[0]!, new Set())) {
+        sinkLeaves.push({ owner: ownerId, regions: rs });
+      }
       return;
     }
     switch (ty.kind) {
-      case "Fn":
-        if (ty.params.some((p) => this.tyCanCarryRegionPayload(p, new Set()))) this.collectTyRegions(ty, out);
+      case "Fn": {
+        if (ty.capturedRegions !== undefined && ty.capturedRegions.size > 0) {
+          valueLeaves.push({ owner: ownerId, regions: ty.capturedRegions });
+          if (ty.params.some((p) => this.tyCanCarryRegionPayload(p, new Set()))) {
+            sinkLeaves.push({ owner: ownerId, regions: ty.capturedRegions });
+          }
+        }
+        // R2: Recurse into `returnType` under the same owner so `fn() => o` and `fn() => fn(g) => o.push(g)` expose sink regions!
+        this.collectRegionLeaves(ty.returnType, ownerId, nextOwner, sinkLeaves, valueLeaves, visited);
         return;
+      }
       case "Array":
-        this.collectSinkRegions(ty.element, out, visited);
+        this.collectRegionLeaves(ty.element, nextOwner.value++, nextOwner, sinkLeaves, valueLeaves, visited);
         return;
       case "Tuple":
-        for (const e of ty.elements) this.collectSinkRegions(e, out, visited);
+        for (const e of ty.elements) {
+          this.collectRegionLeaves(e, nextOwner.value++, nextOwner, sinkLeaves, valueLeaves, visited);
+        }
         return;
       case "Record":
-        for (const v of ty.fields.values()) this.collectSinkRegions(v, out, visited);
+        for (const v of ty.fields.values()) {
+          this.collectRegionLeaves(v, nextOwner.value++, nextOwner, sinkLeaves, valueLeaves, visited);
+        }
         return;
       case "Struct":
       case "Adt":
       case "Opaque":
       case "Error": {
         const nom = this.nominalCapturedRegions.get(ty);
-        if (nom !== undefined) {
-          for (const r of nom) out.add(r);
+        if (nom !== undefined && nom.size > 0) {
+          valueLeaves.push({ owner: ownerId, regions: nom });
+          if (this.tyCanCarrySink(ty)) {
+            sinkLeaves.push({ owner: ownerId, regions: nom });
+          }
+        }
+        if (ty.kind === "Opaque") {
+          const base = this.resolveOpaqueBase(ty);
+          if (base !== null) {
+            this.collectRegionLeaves(base, ownerId, nextOwner, sinkLeaves, valueLeaves, visited);
+          }
         }
         if ("args" in ty) {
-          for (const a of ty.args) this.collectSinkRegions(a, out, visited);
+          for (const a of ty.args) {
+            this.collectRegionLeaves(a, nextOwner.value++, nextOwner, sinkLeaves, valueLeaves, visited);
+          }
         }
         return;
       }
       case "Secret":
-        this.collectSinkRegions(ty.inner, out, visited);
+        this.collectRegionLeaves(ty.inner, ownerId, nextOwner, sinkLeaves, valueLeaves, visited);
         return;
       default:
         return;
@@ -1690,31 +1846,23 @@ export class ModuleTypechecker implements PatternTypeLookup {
   }
 
   private assertNoInnerOuterRegionArgs(argTys: readonly Ty[], span: Span): void {
-    if (argTys.length < 2) return;
-    const perArgSinks: Set<number>[] = [];
-    let hasAnySink = false;
+    const nextOwner = { value: 0 };
+    const sinkLeaves: { readonly owner: number; readonly regions: ReadonlySet<number> }[] = [];
+    const valueLeaves: { readonly owner: number; readonly regions: ReadonlySet<number> }[] = [];
     for (const ty of argTys) {
-      const sinks = new Set<number>();
-      this.collectSinkRegions(ty, sinks);
-      perArgSinks.push(sinks);
-      if (sinks.size > 0) hasAnySink = true;
+      // Fresh `visited` per top-level arg so shared sub-types (e.g. `[stepTy, stepTy.returnType]`)
+      // still get distinct owners while intra-arg DAGs stay O(V+E)!
+      this.collectRegionLeaves(ty, nextOwner.value++, nextOwner, sinkLeaves, valueLeaves, new Set<Ty>());
     }
-    if (!hasAnySink) return;
-    const perArgAll = argTys.map((ty) => {
-      const rs = new Set<number>();
-      this.collectTyRegions(ty, rs);
-      return rs;
-    });
-    for (let i = 0; i < argTys.length; i++) {
-      const sinks = perArgSinks[i]!;
-      if (sinks.size === 0) continue;
+    if (sinkLeaves.length === 0) return;
+    for (const sink of sinkLeaves) {
       let lo = Infinity;
-      for (const r of sinks) {
+      for (const r of sink.regions) {
         if (r < lo) lo = r;
       }
-      for (let j = 0; j < argTys.length; j++) {
-        if (i === j) continue;
-        for (const r of perArgAll[j]!) {
+      for (const val of valueLeaves) {
+        if (val.owner === sink.owner) continue;
+        for (const r of val.regions) {
           if (r > lo) {
             throw new TautTypeError(
               "TypeMismatch",
@@ -6703,10 +6851,18 @@ export class ModuleTypechecker implements PatternTypeLookup {
     // N1 / B1: ALWAYS verify callback against its final instantiated `Fn` type (obligations deduplicated by expr+role)!
     this.assertAssignable(stepArg.value, stepTy, stepExpected, stepArg.span);
     this.checkCallEffects(stepTy.fails, stepTy.uses, stepArg.span, false, false);
-    this.assertNoInnerOuterRegionArgs([initTy, stepTy], span);
+    // R1: Check items/init/step AND step's return regions against step's own sink regions (accumulator feedback)!
+    this.assertNoInnerOuterRegionArgs([itemsTy, initTy, stepTy], span);
+    this.assertNoInnerOuterRegionArgs([stepTy, stepTy.returnType], span);
 
-    // Blocker 5: Preserve captured regions from BOTH `init` and `step`'s return type on the fold result!
-    return this.mergeRegionsIntoExpected(this.mergeRegionsIntoExpected(accTy, initTy), stepTy.returnType);
+    // Blocker 5 + R1: Preserve captured regions from `items`, `init`, and `step`'s return type on the fold result!
+    const itemRegions = new Set<number>();
+    this.collectTyRegions(itemsTy, itemRegions);
+    const mergedAcc = this.mergeRegionsIntoExpected(
+      this.mergeRegionsIntoExpected(accTy, initTy),
+      stepTy.returnType,
+    );
+    return itemRegions.size > 0 ? this.propagateRegionsIntoTy(mergedAcc, itemRegions) : mergedAcc;
   }
 
   private isNumericSummableTy(ty: Ty): boolean {
@@ -7019,64 +7175,125 @@ export class ModuleTypechecker implements PatternTypeLookup {
     return false;
   }
 
-  private tyCanCarryRegionPayload(ty: Ty, visited: Set<string>): boolean {
-    if (isArrayBuilderTy(ty)) return true;
-    switch (ty.kind) {
-      case "Fn":
-      case "TypeVar":
-        return true;
-      case "Error":
-        return this.errorCanCarryRegionPayload(ty, visited);
-      case "Array":
-        return this.tyCanCarryRegionPayload(ty.element, visited);
-      case "Tuple":
-        return ty.elements.some((e) => this.tyCanCarryRegionPayload(e, visited));
-      case "Record":
-        for (const v of ty.fields.values()) {
-          if (this.tyCanCarryRegionPayload(v, visited)) return true;
-        }
-        return false;
-      case "Secret":
-        return this.tyCanCarryRegionPayload(ty.inner, visited);
-      case "Struct": {
-        if (ty.args.some((a) => this.tyCanCarryRegionPayload(a, visited))) return true;
-        const sKey = `S:${ty.moduleName}.${ty.name}`;
-        if (visited.has(sKey)) return false;
-        visited.add(sKey);
-        const fields = this.getStructFields(ty);
-        if (fields !== null) {
-          for (const ft of fields.values()) {
-            if (this.tyCanCarryRegionPayload(ft, visited)) return true;
+  private tyCanCarryRegionPayload(
+    ty: Ty,
+    visited: Set<string>,
+    cycle = { hit: false },
+  ): boolean {
+    const cached = this.tyCanCarryPayloadMemo.get(ty);
+    if (cached !== undefined) return cached;
+    const prevCycle = cycle.hit;
+    cycle.hit = false;
+    let res = false;
+    if (isArrayBuilderTy(ty)) {
+      res = true;
+    } else {
+      switch (ty.kind) {
+        case "Fn":
+        case "TypeVar":
+          res = true;
+          break;
+        case "Error":
+          res = this.errorCanCarryRegionPayload(ty, visited);
+          break;
+        case "Array":
+          res = this.tyCanCarryRegionPayload(ty.element, visited, cycle);
+          break;
+        case "Tuple":
+          res = ty.elements.some((e) => this.tyCanCarryRegionPayload(e, visited, cycle));
+          break;
+        case "Record":
+          for (const v of ty.fields.values()) {
+            if (this.tyCanCarryRegionPayload(v, visited, cycle)) {
+              res = true;
+              break;
+            }
           }
-        }
-        return false;
-      }
-      case "Adt": {
-        if (ty.args.some((a) => this.tyCanCarryRegionPayload(a, visited))) return true;
-        const aKey = `A:${ty.moduleName}.${ty.name}`;
-        if (visited.has(aKey)) return false;
-        visited.add(aKey);
-        const variants = this.getVariants(ty);
-        if (variants !== null) {
-          for (const v of variants) {
-            if (v.shape.kind === "Tuple") {
-              for (const t of v.shape.types) {
-                if (this.tyCanCarryRegionPayload(t, visited)) return true;
-              }
-            } else if (v.shape.kind === "Record") {
-              for (const t of v.shape.fields.values()) {
-                if (this.tyCanCarryRegionPayload(t, visited)) return true;
+          break;
+        case "Secret":
+          res = this.tyCanCarryRegionPayload(ty.inner, visited, cycle);
+          break;
+        case "Struct": {
+          if (ty.args.some((a) => this.tyCanCarryRegionPayload(a, visited, cycle))) {
+            res = true;
+          } else {
+            const sKey = `S:${ty.moduleName}.${ty.name}`;
+            if (visited.has(sKey)) {
+              cycle.hit = true;
+            } else {
+              visited.add(sKey);
+              const fields = this.getStructFields(ty);
+              if (fields !== null) {
+                for (const ft of fields.values()) {
+                  if (this.tyCanCarryRegionPayload(ft, visited, cycle)) {
+                    res = true;
+                    break;
+                  }
+                }
               }
             }
           }
+          break;
         }
-        return false;
+        case "Adt": {
+          if (ty.args.some((a) => this.tyCanCarryRegionPayload(a, visited, cycle))) {
+            res = true;
+          } else {
+            const aKey = `A:${ty.moduleName}.${ty.name}`;
+            if (visited.has(aKey)) {
+              cycle.hit = true;
+            } else {
+              visited.add(aKey);
+              const variants = this.getVariants(ty);
+              if (variants !== null) {
+                outer: for (const v of variants) {
+                  if (v.shape.kind === "Tuple") {
+                    for (const t of v.shape.types) {
+                      if (this.tyCanCarryRegionPayload(t, visited, cycle)) {
+                        res = true;
+                        break outer;
+                      }
+                    }
+                  } else if (v.shape.kind === "Record") {
+                    for (const t of v.shape.fields.values()) {
+                      if (this.tyCanCarryRegionPayload(t, visited, cycle)) {
+                        res = true;
+                        break outer;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          break;
+        }
+        case "Opaque": {
+          if (ty.args.some((a) => this.tyCanCarryRegionPayload(a, visited, cycle))) {
+            res = true;
+          } else {
+            const oKey = `O:${ty.moduleName}.${ty.name}`;
+            if (visited.has(oKey)) {
+              cycle.hit = true;
+            } else {
+              visited.add(oKey);
+              // R2: Look through Opaque's underlying `baseType` (`opaque type H = fn() -> ()`)!
+              const base = this.resolveOpaqueBase(ty);
+              if (base !== null) res = this.tyCanCarryRegionPayload(base, visited, cycle);
+            }
+          }
+          break;
+        }
+        default:
+          res = false;
       }
-      case "Opaque":
-        return ty.args.some((a) => this.tyCanCarryRegionPayload(a, visited));
-      default:
-        return false;
     }
+    const localCycle = cycle.hit;
+    cycle.hit = prevCycle || localCycle;
+    if (res || !localCycle) {
+      this.tyCanCarryPayloadMemo.set(ty, res);
+    }
+    return res;
   }
 
   /** S3 / M3: Memoized propagation of captured builder regions into returned `Fn`/container/nominal types. */

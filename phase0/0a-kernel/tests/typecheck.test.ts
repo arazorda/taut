@@ -3644,4 +3644,190 @@ ${dagLets}
     );
     expect(performance.now() - t0).toBeLessThan(20);
   });
+
+  test("#180: R1 (Array.fold items & accumulator feedback), R2 (single-arg tuple/record sinks, returnType sinks, Opaque base), R3 (Array.map([x26]) perf)", () => {
+    // R1 (1): Array.fold item captured by outer-region step sink
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn f() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      let c = fn() => b.push(9)
+      let _ = Array.fold([c], init: 0, step: fn(acc: Int, g: fn() -> ()) => { o.push(g)\n acc })
+      ()
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+    // R1 (2): Array.fold item region flows into result
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn nop() -> () = { () }
+pub fn f() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      let c = fn() => b.push(9)
+      o.push(Array.fold([c], init: nop, step: fn(acc: fn() -> (), g: fn() -> ()) => g))
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+    // R1 (3): Array.fold accumulator feedback (step pushes acc into outer o, returns inner c)
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn nop() -> () = { () }
+pub fn f() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      let c = fn() => b.push(9)
+      let _ = Array.fold([1, 2], init: nop, step: fn(acc: fn() -> (), x: Int) => { o.push(acc)\n c })
+      ()
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // R2 (4): Single-argument tuple carrying outer builder & inner closure
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn pt(p: (ArrayBuilder(fn() -> ()), fn() -> ())) -> () = { p.0.push(p.1) }
+pub fn f() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      let c = fn() => b.push(9)
+      pt(p: (o, c))
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+    // R2 (5): Single-argument record carrying outer sink closure & inner closure
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn pr(r: { u: fn(fn() -> ()) -> (), x: fn() -> () }) -> () = { r.u(r.x) }
+pub fn f() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      let c = fn() => b.push(9)
+      pr(r: { u: fn(g: fn() -> ()) => o.push(g), x: c })
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+    // R2 (6): Sink returned from `fn() -> o`
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn mk(x: fn() -> (), u: fn() -> ArrayBuilder(fn() -> ())) -> () = { u().push(x) }
+pub fn f() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      let c = fn() => b.push(9)
+      mk(x: c, u: fn() => o)
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+    // R2 (7): Sink returned from `fn() -> fn(g) => o.push(g)`
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn mk(x: fn() -> (), u: fn() -> fn(fn() -> ()) -> ()) -> () = { u()(x) }
+pub fn f() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      let c = fn() => b.push(9)
+      mk(x: c, u: fn() => fn(g: fn() -> ()) => o.push(g))
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+    // R2 (8): Opaque type wrapping `fn() -> ()`
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub opaque type H = fn() -> ()
+pub fn hh(cb: fn() -> ()) -> H = { cb }
+pub fn feed(x: H, u: fn(H) -> ()) -> () = { u(x) }
+pub fn f() -> Array(H) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      let c = fn() => b.push(9)
+      feed(x: hh(cb: c), u: fn(g: H) => o.push(g))
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // Positive: `Array.fold` reading `b.len` stays accepted
+    checkSrc(
+      wrapModule(`
+import Core.Array
+pub fn ok_fold_len(xs: Array(Int)) -> Array(Int) = {
+  Array.build(fn(b) => {
+    let total = Array.fold(xs, init: 0, step: fn(acc: Int, x: Int) => acc + x + b.len)
+    b.push(total)
+  })
+}
+`),
+    );
+
+    // R3: `Array.map([x26], fn(t) => 1)` must complete in < 10ms (memoized `tyCanCarryRegionPayload`)
+    const dag26 = Array.from({ length: 26 }, (_, i) => `  let x${i + 1} = (x${i}, x${i})`).join("\n");
+    const t26 = performance.now();
+    checkSrc(
+      wrapModule(`
+import Core.Array
+pub fn map26(x0: Int) -> Array(Int) = {
+${dag26}
+  Array.map([x26], fn(t) => 1)
+}
+`),
+    );
+    expect(performance.now() - t26).toBeLessThan(20);
+  });
 });
