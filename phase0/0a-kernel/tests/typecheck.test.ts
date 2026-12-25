@@ -863,9 +863,10 @@ pub let bad: Int = 1.await
   });
 
   test("fixes #31: lambda effects/unordered sets, .await?/(call())?, pipe on built-ins, opaque ops, let patterns, rep bounds, minor disambiguation", () => {
-    // 1. Lambda `fails`/`uses` + unordered set equality on Fn types
+    // 1. Lambda `fails`/`uses` + unordered set equality on Fn types (`Db` requires `realm server`)
     const lamOk = checkSrc(
-      wrapModule(`
+      wrapModule(
+        `
 pub error E1 = | A
 pub error E2 = | B
 pub fn run_cb(cb: fn(Int) -> Int fails { E1, E2 } uses { Clock, Db }) -> Int
@@ -876,31 +877,35 @@ pub fn run_cb(cb: fn(Int) -> Int fails { E1, E2 } uses { Clock, Db }) -> Int
 }
 pub fn tick() -> Int uses { Clock } = { 1 }
 pub fn use_cb() -> Int fails { E1, E2 } uses { Clock, Db } = {
-  let f: fn(Int) -> Int fails { E2, E1 } uses { Db, Clock } = fn(x) => {
+  let g: fn(Int) -> Int fails { E2, E1 } uses { Db, Clock } = fn(x) => {
     let t = tick()
     x + t
   }
-  run_cb(cb: f)?
+  run_cb(cb: g)?
 }
-`),
+`,
+        "module Test.Srv\nlevel L3\nrealm server\n",
+      ),
     );
     expect(lamOk.fnSigs.size).toBe(3);
 
-    // 2. `.await?`, `(risky())?`, `try { risky()? } catch`, and reject `42?`
+    // 2. `.await?`, `?.await`, `(sync_risky())?`, `try { risky()? } catch`, and reject `42?`
     const propOk = checkSrc(
       wrapModule(`
 pub error E = | Boom
 pub struct Res { id: Int, }
 pub fn authorize(amount: Int) -> Res fails E uses { Async } = { Res { id: amount } }
+pub fn sync_risky(n: Int) -> Res fails E = { Res { id: n } }
 pub fn caller() -> Int fails E uses { Async } = {
   let a = authorize(amount: 5).await?.id
-  let b = (authorize(amount: 6))?.id
-  let c = try { authorize(amount: 7)?.id } catch { Boom => 0, }
-  a + b + c
+  let b = authorize(amount: 6)?.await.id
+  let c = (sync_risky(n: 7))?.id
+  let d = try { sync_risky(n: 8)?.id } catch { Boom => 0, }
+  a + b + c + d
 }
 `),
     );
-    expect(propOk.fnSigs.size).toBe(2);
+    expect(propOk.fnSigs.size).toBe(3);
 
     expectTypeError(
       () =>
@@ -928,7 +933,7 @@ pub fn piped(xs: Array(Int), a: Usd, b: Usd) -> (Int, Usd) = {
     );
     expect(pipeChecked.narrowings.length).toBeGreaterThanOrEqual(1);
 
-    // 4. Opaque construction & `<` inside defining module; rejected outside
+    // 4. Opaque construction (recording OpaqueObligation!) & `<` inside defining module
     const opaqueOk = checkSrc(
       wrapModule(`
 import Core.Text
@@ -941,6 +946,7 @@ pub fn lt_score(a: Score, b: Score) -> Bool = { a < b }
 `),
     );
     expect(opaqueOk.fnSigs.size).toBe(3);
+    expect(opaqueOk.opaqueObligations).toHaveLength(2);
 
     // 5. `bindLetPattern` rejects wrong struct name, missing fields without `..`, duplicate fields
     expectTypeError(
@@ -1045,5 +1051,599 @@ pub fn both() -> Int = {
 }
 `);
     expect(typecheckProgram([modA, modB, modC]).modules.size).toBe(3);
+  });
+});
+
+// ============================================================================
+// 6. Commit 8 Hardening: Opus 5.6 High Findings (B1–B7, M1–M7, Minors)
+// ============================================================================
+
+describe("Commit 8 hardening (B1-B7, M1-M7, Minors)", () => {
+  test("B1: Array.fold / sum_by / prefix_sum_by check callback parameter types", () => {
+    // Array.fold passing fn(Usd, Eur) -> Usd to Array(Usd) must fail!
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+pub domain Eur = Decimal53(2) in 0.00d..=100.00d
+pub fn bad_step(_ acc: Usd, _ item: Eur) -> Usd = { acc }
+pub fn bad(xs: Array(Usd)) -> Usd = {
+  Array.fold(xs, init: 0.00d, step: bad_step)
+}
+`),
+        ),
+      "DomainMismatch",
+    );
+
+    // Array.sum_by passing fn(Text) -> Int to Array(Secret(Text)) must fail!
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn leak(_ t: Text) -> Int = { 1 }
+pub fn bad(xs: Array(Secret(Text))) -> Int
+  ensures Array.sum_by(xs, leak) >= 0
+= { 0 }
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // Array.prefix_sum_by passing fn(Text) -> Int to imported opaque AccountId must fail!
+    const mId = parseModule("module O.Id\nlevel L1\nrealm shared\npub opaque type AccountId = Text\n");
+    const mUse = parseModule(`module O.Use
+level L1
+realm shared
+import Core.Array
+import O.Id
+pub fn leak(_ t: Text) -> Int = { 1 }
+pub fn bad(xs: Array(Id.AccountId)) -> Int
+  ensures Array.prefix_sum_by(xs, 0, leak) >= 0
+= { 0 }
+`);
+    expectTypeError(() => typecheckProgram([mId, mUse]), "OpaqueTypeEncapsulated");
+  });
+
+  test("B2: contravariant lambda parameter annotations record narrowing & opaque obligations", () => {
+    // Lambda param `acc: Usd` when fold init is unnarrowed `a - b` (Usd~) MUST record narrowing obligation!
+    const checked = checkSrc(
+      wrapModule(`
+import Core.Array
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+pub fn fold_narrow(xs: Array(Usd), a: Usd, b: Usd) -> Int = {
+  let res = Array.fold(
+    xs,
+    init: a - b,
+    step: fn(acc: Usd, x: Usd) => acc + x,
+  )
+  0
+}
+`),
+    );
+    expect(checked.narrowings.length).toBeGreaterThanOrEqual(1);
+    expect(checked.narrowings[0]!.targetDomain.name).toBe("Usd");
+
+    // External module cannot narrow Text -> Id.AccountId via lambda annotation
+    const mId = parseModule("module L.Id\nlevel L1\nrealm shared\npub opaque type AccountId = Text\n");
+    const mBad = parseModule(`module L.Bad
+level L1
+realm shared
+import Core.Array
+import L.Id
+pub fn bad(xs: Array(Text)) -> Int = {
+  let r = Array.fold(xs, init: 0, step: fn(acc: Int, x: Id.AccountId) => acc)
+  r
+}
+`);
+    expectTypeError(() => typecheckProgram([mId, mBad]), "OpaqueTypeEncapsulated");
+
+    // Defining module lambda annotation `x: AccountId` from `Text` records OpaqueObligation
+    const opqLam = checkSrc(
+      wrapModule(`
+import Core.Array
+import Core.Text
+pub opaque type AccountId = Text
+  invariant !Text.is_empty(self)
+pub fn ok(xs: Array(Text)) -> Int = {
+  let r = Array.fold(xs, init: 0, step: fn(acc: Int, x: AccountId) => acc)
+  r
+}
+`),
+    );
+    expect(opqLam.opaqueObligations).toHaveLength(1);
+    expect(opqLam.opaqueObligations[0]!.targetOpaque.name).toBe("AccountId");
+  });
+
+  test("B3: forbids Domain.from_int / from_decimal as first-class values", () => {
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub domain Units = Int in 0..=100
+pub fn bad(x: Int) -> Units = {
+  let g = Units.from_int
+  g(x)
+}
+`),
+        ),
+      "FirstClassConversionForbidden",
+    );
+
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub domain Units = Int in 0..=100
+pub fn bad(xs: Array(Int)) -> Array(Units) = {
+  Array.map(xs, Units.from_int)
+}
+`),
+        ),
+      "FirstClassConversionForbidden",
+    );
+
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+pub fn bad(x: Decimal53(2)) -> Usd = {
+  (Usd.from_decimal)(x)
+}
+`),
+        ),
+      "FirstClassConversionForbidden",
+    );
+  });
+
+  test("B4: records OpaqueObligation and forbids lifting opaque coercion through containers", () => {
+    const ok = checkSrc(
+      wrapModule(`
+import Core.Text
+pub opaque type AccountId = Text
+  invariant !Text.is_empty(self)
+pub fn mk(s: Text) -> AccountId = { s }
+`),
+    );
+    expect(ok.opaqueObligations).toHaveLength(1);
+    expect(ok.opaqueObligations[0]!.targetOpaque.name).toBe("AccountId");
+
+    // Array(Text) -> Array(AccountId) must NOT lift opaque construction!
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Text
+pub opaque type AccountId = Text
+  invariant !Text.is_empty(self)
+pub fn bad(xs: Array(Text)) -> Array(AccountId) = { xs }
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // H(AccountId) -> H(Text) must NOT lift opaque unwrapping!
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub opaque type AccountId = Text
+pub type H(a) = | Wrap(fn(a) -> Int)
+pub fn bad(h: H(AccountId)) -> H(Text) = { h }
+`),
+        ),
+      "TypeMismatch",
+    );
+  });
+
+  test("B5: closes all Eq/Ord bypasses (Error payloads, TypeVar where bounds, Array.contains, both sides, polymorphic recursion)", () => {
+    // 1. Error payload containing Float64 cannot use ==
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub error BadErr = | Bad { x: Float64 }
+pub fn bad(a: BadErr, b: BadErr) -> Bool = { a == b }
+`),
+        ),
+      "NonEqType",
+    );
+
+    // 2. TypeVar without `where a: Eq` / `where a: Ord` rejected; WITH bound succeeds; call with Float64 rejected!
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub fn bad_eq(a: k, b: k) -> Bool = { a == b }
+`),
+        ),
+      "NonEqType",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub fn bad_ord(a: k, b: k) -> Bool where k: Eq = { a < b }
+`),
+        ),
+      "NonOrdType",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub fn lt(a: k, b: k) -> Bool where k: Ord = { a < b }
+pub fn bad_call(x: Float64, y: Float64) -> Bool = { lt(a: x, b: y) }
+`),
+        ),
+      "NonOrdType",
+    );
+    checkSrc(
+      wrapModule(`
+pub fn lt(a: k, b: k) -> Bool where k: Ord = { a < b }
+pub fn ok_call(x: Int, y: Int) -> Bool = { lt(a: x, b: y) }
+`),
+    );
+
+    // 3. Array.contains requires Eq
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn bad(xs: Array(Float64), y: Float64) -> Bool = { Array.contains(xs, y) }
+`),
+        ),
+      "NonEqType",
+    );
+
+    // 4. Both sides checked on == (`Fail(Bad) == o` where `o: Outcome(Float64, E)`)
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub error E = | Bad
+pub fn bad(o: Outcome(Float64, E)) -> Bool = { Fail(Bad) == o }
+`),
+        ),
+      "NonEqType",
+    );
+
+    // 5. Polymorphic recursion `type T(a) = | N(T(Array(a))) | L` terminates without stack overflow
+    checkSrc(
+      wrapModule(`
+pub type T(a) = | N(T(Array(a))) | L
+pub fn ok(x: T(Int), y: T(Int)) -> Bool = { x == y }
+`),
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub type T(a) = | N(T(Array(a))) | L
+pub fn bad(x: T(Float64), y: T(Float64)) -> Bool = { x == y }
+`),
+        ),
+      "NonEqType",
+    );
+  });
+
+  test("B6: order-independent unannotated if/match joins and zero narrowings inside contracts", () => {
+    const c1 = checkSrc(
+      wrapModule(`
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+pub fn order1(c: Bool, a: Usd, b: Usd) -> Bool
+  ensures a == if c { a - b } else { a }
+= {
+  let r1 = if c { a } else { a - b }
+  let r2 = if c { a - b } else { a }
+  r1 == r2
+}
+`),
+    );
+    expect(c1.narrowings).toHaveLength(0);
+  });
+
+  test("B7: forbids coercing functions with requires or spec fn to first-class values", () => {
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub fn pos(x: Int) -> Int
+  requires x > 0
+= { x }
+pub fn bad() -> fn(Int) -> Int = { pos }
+`),
+        ),
+      "RequiresFunctionAsValueForbidden",
+    );
+
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+spec fn helper(x: Int) -> Int = { x + 1 }
+pub fn bad() -> fn(Int) -> Int = { helper }
+`),
+        ),
+      "ContractOnlyBuiltin",
+    );
+  });
+
+  test("M1-M7: product closed-ADT wildcards, top-level/outcome shadowing, nominal realm caps, unsupported decls, cyclic let, pure spec fn, container narrowing paths", () => {
+    // M1: Catch-all `_`, var, or `(v, _)` on tuple/struct directly containing a closed ADT rejected
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub type Color = | Red | Blue
+pub fn bad(p: (Color, Int)) -> Int = {
+  match p {
+    _ => 0,
+  }
+}
+`),
+        ),
+      "WildcardOnAdtForbidden",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub type Color = | Red | Blue
+pub fn bad(p: (Int, Color)) -> Int = {
+  match p {
+    (v, _) => v,
+  }
+}
+`),
+        ),
+      "WildcardOnAdtForbidden",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub type Color = | Red | Blue
+pub struct Wrap { c: Color, n: Int, }
+pub fn bad(w: Wrap) -> Int = {
+  match w {
+    Wrap { n, .. } => n,
+  }
+}
+`),
+        ),
+      "WildcardOnAdtForbidden",
+    );
+    // ADT payload binding `Some(c)` stays allowed!
+    checkSrc(
+      wrapModule(`
+pub type Color = | Red | Blue
+pub type Opt(a) = | Some(a) | None
+pub fn ok(o: Opt(Color)) -> Int = {
+  match o {
+    Some(c) => match c { Red => 1, Blue => 2, },
+    None => 0,
+  }
+}
+`),
+    );
+
+    // M2: Shadowing top-level fn/let & `outcome` param on fn with `ensures`
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub let base: Int = 1
+pub fn bad(base: Int) -> Int = { base }
+`),
+        ),
+      "VariableShadowingForbidden",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub fn bad(outcome: Int) -> Int
+  ensures true
+= { outcome }
+`),
+        ),
+      "VariableShadowingForbidden",
+    );
+
+    // M3: Unknown capabilities & capability realm violations
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub fn bad() -> Int uses { Total.Nonsense } = { 0 }
+`),
+        ),
+      "UnknownCapability",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(
+            `pub fn bad() -> Int uses { Db } = { 0 }`,
+            "module App.Ui\nlevel L1\nrealm client\n",
+          ),
+        ),
+      "CapabilityRealmViolation",
+    );
+
+    // M4: Unsupported declarations fail closed in Phase 0A
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`foreign npm "stripe" as StripeJs`),
+        ),
+      "UnsupportedDeclaration",
+    );
+
+    // M5: Cyclic top-level `let` definitions rejected
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub let a: Int = b
+pub let b: Int = a
+`),
+        ),
+      "CyclicTopLevelValue",
+    );
+
+    // M6: Effectful `spec fn` rejected
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+spec fn bad_spec(x: Int) -> Int uses { Clock } = { x }
+`),
+        ),
+      "ImpureContractExpr",
+    );
+
+    // M7: Container `NarrowingObligation` records element `path` (`.0`, `.1`)
+    const tupleNarrow = checkSrc(
+      wrapModule(`
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+pub fn both(a: Usd, b: Usd) -> (Usd, Usd) = {
+  let pair = (a + b, a - b)
+  pair
+}
+`),
+    );
+    expect(tupleNarrow.narrowings.map((n) => n.path)).toEqual([".0", ".1"]);
+  });
+
+  test("Minors: struct pattern qualifier, pattern literal bounds, WrapInt32 bounds, record ctor ambiguity, .await validation, builtin redecl, paren literal & pipe ?", () => {
+    // 1. Struct pattern with wrong module qualifier rejected
+    const mDef = parseModule("module A.X\nlevel L1\nrealm shared\npub struct T { v: Int, }\n");
+    const mBadQual = parseModule(`module A.Use
+level L1
+realm shared
+import A.X
+pub fn bad(t: X.T) -> Int = {
+  match t {
+    Nope.Zed.T { v } => v,
+  }
+}
+`);
+    expectTypeError(() => typecheckProgram([mDef, mBadQual]), "UnknownPatternConstructor");
+
+    // 2. Pattern literal bounds (999 on Units in 0..=10) & WrapInt32 literal bounds
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub domain Units = Int in 0..=10
+pub fn bad(u: Units) -> Int = {
+  match u {
+    999 => 1,
+    _ => 0,
+  }
+}
+`),
+        ),
+      "PatternTypeMismatch",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub fn bad() -> WrapInt32 = { 999_999_999_999 }
+`),
+        ),
+      "InvalidLiteralBounds",
+    );
+
+    // 3. Ambiguous bare record constructor across `fails { A.E, B.F }`
+    const mE1 = parseModule("module Err.A\nlevel L1\nrealm shared\npub error E = | Boom { msg: Text }\n");
+    const mE2 = parseModule("module Err.B\nlevel L1\nrealm shared\npub error F = | Boom { msg: Text }\n");
+    const mAmb = parseModule(`module Err.Use
+level L1
+realm shared
+import Err.A
+import Err.B
+pub fn bad() -> Int fails { A.E, B.F } = {
+  fail Boom { msg: "x" }
+}
+`);
+    expectTypeError(() => typecheckProgram([mE1, mE2, mAmb]), "AmbiguousConstructor");
+
+    // 4. Reject `42.await` (`InvalidAwait`) and un-awaited `uses { Async }` call (`UnhandledAsync`)
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub fn bad() -> Int uses { Async } = { 42.await }
+`),
+        ),
+      "InvalidAwait",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub fn work() -> Int uses { Async } = { 1 }
+pub fn bad() -> Int uses { Async } = { work() }
+`),
+        ),
+      "UnhandledAsync",
+    );
+
+    // 5. Reject redeclaring built-in type names
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`pub domain Int32 = Int in 0..=10`),
+        ),
+      "DuplicateDecl",
+    );
+
+    // 6 & 7. Accept `(0.00d) <= a` and `1 |> r()?`
+    checkSrc(
+      wrapModule(`
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+pub error E = | Boom
+pub fn r(_ n: Int) -> Int fails E = { n }
+pub fn ok(a: Usd) -> (Bool, Int) fails E = {
+  ((0.00d) <= a, 1 |> r()?)
+}
+`),
+    );
+
+    // #50 Bug 1: Bare nullary, tuple, and record `fail` constructors inside multi-error `fails { E1, E2 }`
+    checkSrc(
+      wrapModule(`
+pub error E1 = | A | ATup(Int) | ARec { x: Int }
+pub error E2 = | B
+pub fn multi(n: Int) -> Int fails { E1, E2 } = {
+  if n == 0 { fail A }
+  if n == 1 { fail ATup(1) }
+  if n == 2 { fail ARec { x: 1 } }
+  if n == 3 { fail B }
+  n
+}
+`),
+    );
+
+    // #50 Bug 2: Sibling parametric opaque `(Box(Int), Box(Float64)) == ...` must NOT leak `visitedCtors`
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub opaque type Box(a) = a
+pub fn bad(x: (Box(Int), Box(Float64)), y: (Box(Int), Box(Float64))) -> Bool = { x == y }
+`),
+        ),
+      "NonEqType",
+    );
   });
 });
