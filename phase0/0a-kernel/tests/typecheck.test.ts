@@ -2938,4 +2938,531 @@ ${dagLets}
     );
     expect(performance.now() - r5T0).toBeLessThan(20);
   });
+
+  test("#135: B1 assertAssignable memo, B2 unifyGeneric compound inference, B3 nominal/expected/outer-region escapes, M1 ctor top-level let tracing", () => {
+    // B1 (1): H1 must still reject narrowing inside a deferred Fn tuple even after a sibling tuple checked cleanly
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub domain Usd = Int in 0..=100
+pub fn pf(_ p: (Usd, fn() -> Usd), q: (Usd, Int)) -> Int = { 0 }
+pub fn f(a: Usd, b: Usd) -> Int = {
+  let g = fn() => a - b
+  let t = (a, g)
+  pf(t, q: (a, 1))
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // B1 (2): Missing `.1.0` narrowing path on sibling tuple (`two((t, u), q: (a, 1))`)
+    const b1Two = checkSrc(
+      wrapModule(`
+pub domain Usd = Int in 0..=100
+pub fn two(_ p: ((Usd, Int), (Usd, Int)), q: (Usd, Int)) -> Int = { 0 }
+pub fn f(a: Usd, b: Usd) -> Int = {
+  let t = (a, 1)
+  let u = (a - b, 2)
+  two((t, u), q: (a, 1))
+}
+`),
+    );
+    expect(b1Two.narrowings.some((n) => n.path === ".0")).toBe(true);
+
+    // B2: `pair(x: None, y: Some(1))` with `-> Int` return, pipe, let-bound None, Good/Bad, and nested Some
+    checkSrc(
+      wrapModule(`
+pub type Opt(a) = | Some(a) | None
+pub fn pair(x: Opt(a), y: Opt(a)) -> Int = { 0 }
+pub fn f() -> Int = {
+  let _ = pair(x: None, y: Some(1))
+  let _ = None |> pair(y: Some(1))
+  let n = None
+  let _ = pair(x: n, y: Some(1))
+  let _ = pair(x: Some(None), y: Some(Some(1)))
+  0
+}
+`),
+    );
+    // B2: `Good(1)` / `Bad(true)` unify cleanly to `Mix(Int)` in BOTH orders!
+    checkSrc(
+      wrapModule(`
+pub type Mix(a) = | Good(a) | Bad(Bool)
+pub fn take(x: Mix(a), y: Mix(a)) -> Int = { 0 }
+pub fn f() -> Int = {
+  let _ = take(x: Good(1), y: Bad(true))
+  let _ = take(x: Bad(true), y: Good(1))
+  0
+}
+`),
+    );
+
+    // B3: Nominal struct/ADT wrappers, expected container returns, and outer-region closure calls
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub struct H { g: fn() -> () }
+pub fn f() -> Array(H) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      let h = H { g: fn() => b.push(9) }
+      o.push(h)
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub type K = | K(fn() -> ())
+pub fn f() -> Array(K) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      o.push(K(fn() => b.push(9)))
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn f() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let ap = fn(g: fn() -> ()) => o.push(g)
+    let _ = Array.build(fn(b) => {
+      ap(fn() => b.push(9))
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub fn f() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      let t: (fn() -> (), Int) = (fn() => b.push(9), 1)
+      o.push(t.0)
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // M1: Constructor expressions (`Ci(3)` / `Sh.Ci(3)`) trace their owning ADT/Error payload invariants
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+pub domain D = Int in 0..=9 invariant self < 5 && lim == lim
+pub type Sh = | Ci(D)
+pub fn g() -> Sh = { Ci(3) }
+pub let lim: Int = match g() { Ci(_) => 1 }
+`),
+        ),
+      "CyclicTopLevelValue",
+    );
+    const m1Ord = checkSrc(
+      wrapModule(`
+pub domain D = Int in 0..=9 invariant self < 5 && lim == lim
+pub type Sh = | Ci(D)
+pub fn g() -> Sh = { Sh.Ci(3) }
+let q: Int = match g() { Ci(_) => 1 }
+let lim: Int = 5
+`),
+    );
+    expect(m1Ord.topLevelLetOrder).toEqual(["lim", "q"]);
+  });
+
+  test("#142: B3 nominalCapturedRegions preserved across FieldExpr, destructuring, and StructLitExpr spread (+ h.g() positive)", () => {
+    // 1. FieldExpr escapes: h.g, ap.f(...), let fn_ap = ap.f; fn_ap(...), mono(...).g, unwrap_oh(oh).g
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub struct H { n: Int, g: fn() -> () }
+pub fn f() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      let h = H { n: 0, g: fn() => b.push(9) }
+      o.push(h.g)
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub struct Ap { f: fn(fn() -> ()) -> () }
+pub fn f() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let ap = Ap { f: fn(g: fn() -> ()) => o.push(g) }
+    let _ = Array.build(fn(b) => {
+      ap.f(fn() => b.push(9))
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub struct Ap { f: fn(fn() -> ()) -> () }
+pub fn f() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let ap = Ap { f: fn(g: fn() -> ()) => o.push(g) }
+    let _ = Array.build(fn(b) => {
+      let fn_ap = ap.f
+      fn_ap(fn() => b.push(9))
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub struct H { g: fn() -> () }
+pub fn mono(g: fn() -> ()) -> H = { H { g: g } }
+pub fn f() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      o.push(mono(g: fn() => b.push(9)).g)
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub struct H { g: fn() -> () }
+pub type OH = | OH(H)
+pub fn unwrap_oh(x: OH) -> H = {
+  match x {
+    OH(h) => h,
+  }
+}
+pub fn f() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      let oh = OH(H { g: fn() => b.push(9) })
+      o.push(unwrap_oh(x: oh).g)
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // 2. Pattern destructuring escapes: match K(g), annotated let k: K, match H { g }, let H { g }, nested tuple (K(g), _)
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub type K = | K(fn() -> ())
+pub fn f() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      let k = K(fn() => b.push(9))
+      match k {
+        K(g) => o.push(g),
+      }
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub type K = | K(fn() -> ())
+pub fn f() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      let k: K = K(fn() => b.push(9))
+      match k {
+        K(g) => o.push(g),
+      }
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub struct H { g: fn() -> () }
+pub fn f() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      let h = H { g: fn() => b.push(9) }
+      match h {
+        H { g } => o.push(g),
+      }
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub struct H { g: fn() -> () }
+pub fn f() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      let H { g } = H { g: fn() => b.push(9) }
+      o.push(g)
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub type K = | K(fn() -> ())
+pub fn f() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      let k = K(fn() => b.push(9))
+      match (k, 1) {
+        (K(g), _) => o.push(g),
+      }
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // 3. StructLitExpr spread escapes: o.push(H { ..h0, x: 1 }) and let h1 = H { ..h0, x: 1 }; o.push(h1.g)
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub struct H { x: Int, g: fn() -> () }
+pub fn f() -> Array(H) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      let h0 = H { x: 0, g: fn() => b.push(9) }
+      o.push(H { ..h0, x: 1 })
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub struct H { x: Int, g: fn() -> () }
+pub fn f() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      let h0 = H { x: 0, g: fn() => b.push(9) }
+      let h1 = H { ..h0, x: 1 }
+      o.push(h1.g)
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // 4. Positive non-escaping cases: calling h.g(), reading h.n, and sibling clean Fn in tuple match
+    checkSrc(
+      wrapModule(`
+import Core.Array
+pub struct H { n: Int, g: fn() -> () }
+pub fn ok() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      let h = H { n: 42, g: fn() => b.push(9) }
+      h.g()
+      b.push(h.n)
+      match (fn() => b.push(9), fn() => ()) {
+        (_, g2) => o.push(g2),
+      }
+    })
+  })
+}
+`),
+    );
+  });
+
+  test("#145: SPEC §3.3 rejects builder-region escapes via `fail` payloads and failing calls whose error can carry Fn/builder", () => {
+    // 1. Direct `fail Bad(fn() => b.push(9))` caught inside outer builder
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub error E = | Bad(fn() -> ())
+pub fn inline_fail_escape() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      let _ = try {
+        fail Bad(fn() => b.push(9))
+      } catch {
+        Bad(g) => {
+          o.push(g)
+          0
+        },
+      }
+      ()
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // 2. Call `boom(g: fn() => b.push(9))` where `boom` declares `fails E` carrying `Fn`
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub error E = | Bad(fn() -> ())
+pub fn boom(g: fn() -> ()) -> Int fails E = {
+  fail Bad(g)
+}
+pub fn boom_fail_escape() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      let _ = try {
+        boom(g: fn() => b.push(9))
+      } catch {
+        Bad(g) => {
+          o.push(g)
+          0
+        },
+      }
+      ()
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // 3. Indirect helper returning `E`: `fail mk_err(g: fn() => b.push(9))`
+    expectTypeError(
+      () =>
+        checkSrc(
+          wrapModule(`
+import Core.Array
+pub error E = | Bad(fn() -> ())
+pub fn mk_err(g: fn() -> ()) -> E = { Bad(g) }
+pub fn indirect_fail_escape() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      let _ = try {
+        fail mk_err(g: fn() => b.push(9))
+      } catch {
+        Bad(g) => {
+          o.push(g)
+          0
+        },
+      }
+      ()
+    })
+  })
+}
+`),
+        ),
+      "TypeMismatch",
+    );
+
+    // 4. Positive: calling a function with a capturing closure whose `fails` error cannot carry Fn/builder
+    checkSrc(
+      wrapModule(`
+import Core.Array
+pub error SimpleErr = | NotFound | TooBig(Int)
+pub fn read_len(g: fn() -> Int) -> Int fails SimpleErr = {
+  let n = g()
+  if n < 0 { fail NotFound } else { n }
+}
+pub fn ok_simple_err() -> Array(Int) = {
+  Array.build(fn(b) => {
+    let _ = try {
+      b.push(read_len(g: fn() => b.len))
+      0
+    } catch {
+      NotFound => 0,
+      TooBig(_) => 0,
+    }
+    ()
+  })
+}
+`),
+    );
+  });
 });
