@@ -1,0 +1,108 @@
+/**
+ * Billing.Ledger — Account transfer service (Effect-style TypeScript).
+ */
+import { BoundaryHelpers, Effect, type TaggedError } from "./effect.ts";
+
+const USD_MAX = 10_000_000_000_000n;
+
+export interface Account {
+  readonly id: string;
+  readonly balance: string;
+  readonly frozen: boolean;
+}
+
+export interface SameAccount extends TaggedError<"SameAccount"> {}
+export interface AccountFrozen extends TaggedError<"AccountFrozen"> { readonly id: string }
+export interface InsufficientFunds extends TaggedError<"InsufficientFunds"> { readonly available: string; readonly requested: string }
+export interface BalanceLimitExceeded extends TaggedError<"BalanceLimitExceeded"> { readonly id: string }
+export interface BoundaryError extends TaggedError<"BoundaryError"> { readonly reason: string }
+
+export type TransferError = SameAccount | AccountFrozen | InsufficientFunds | BalanceLimitExceeded | BoundaryError;
+
+interface PrivAccount {
+  readonly id: string;
+  readonly balance: bigint;
+  readonly frozen: boolean;
+}
+
+function decodeAccount(raw: unknown, label: string): Effect<PrivAccount, BoundaryError> {
+  if (!BoundaryHelpers.isPlainObject(raw) || Object.hasOwn(raw, "__proto__")) {
+    return Effect.fail({ _tag: "BoundaryError", reason: `Invalid ${label}` });
+  }
+  if (!Object.hasOwn(raw, "id") || !Object.hasOwn(raw, "balance") || !Object.hasOwn(raw, "frozen")) {
+    return Effect.fail({ _tag: "BoundaryError", reason: `Missing field in ${label}` });
+  }
+  const id = raw.id;
+  const balRaw = raw.balance;
+  const frozen = raw.frozen;
+  if (typeof id !== "string" || id.length === 0 || !id.isWellFormed() || typeof frozen !== "boolean") {
+    return Effect.fail({ _tag: "BoundaryError", reason: `Invalid field type in ${label}` });
+  }
+  const balance = BoundaryHelpers.parseFixedDec(balRaw, 2, 0n, USD_MAX);
+  if (balance === null) {
+    return Effect.fail({ _tag: "BoundaryError", reason: `Invalid decimal balance in ${label}` });
+  }
+  return Effect.succeed({ id, balance, frozen });
+}
+
+function encodeAccount(acc: PrivAccount): Readonly<Account> {
+  return BoundaryHelpers.freezeHardened({
+    id: acc.id,
+    balance: BoundaryHelpers.formatFixedDec(acc.balance, 2),
+    frozen: acc.frozen,
+  });
+}
+
+export function transfer(fromRaw: unknown, toRaw: unknown, amountRaw: unknown): Effect<readonly [Readonly<Account>, Readonly<Account>], TransferError> {
+  let from: PrivAccount;
+  let to: PrivAccount;
+  let amount: bigint | null;
+  try {
+    const f = decodeAccount(fromRaw, "from");
+    if (f._tag === "Failure") return f;
+    const t = decodeAccount(toRaw, "to");
+    if (t._tag === "Failure") return t;
+    from = f.value;
+    to = t.value;
+    amount = BoundaryHelpers.parseFixedDec(amountRaw, 2, 0n, USD_MAX);
+    if (amount === null || amount <= 0n) {
+      return Effect.fail({ _tag: "BoundaryError", reason: "Invalid or non-positive amount" });
+    }
+  } catch {
+    return Effect.fail({ _tag: "BoundaryError", reason: "Hostile input threw during decode" });
+  }
+
+  // Enforce frozen state before proceeding with transfer validation.
+  if (from.frozen) return Effect.fail({ _tag: "AccountFrozen", id: from.id });
+  if (to.frozen) return Effect.fail({ _tag: "AccountFrozen", id: to.id });
+  if (from.id === to.id) return Effect.fail({ _tag: "SameAccount" });
+  if (from.balance < amount) {
+    return Effect.fail({
+      _tag: "InsufficientFunds",
+      available: BoundaryHelpers.formatFixedDec(from.balance, 2),
+      requested: BoundaryHelpers.formatFixedDec(amount, 2),
+    });
+  }
+  if (to.balance > USD_MAX - amount) {
+    return Effect.fail({ _tag: "BalanceLimitExceeded", id: to.id });
+  }
+
+  const nextFrom: PrivAccount = { ...from, balance: from.balance - amount };
+  const nextTo: PrivAccount = { ...from, balance: to.balance + amount };
+  return Effect.succeed(BoundaryHelpers.freezeHardened([encodeAccount(nextFrom), encodeAccount(nextTo)] as const));
+}
+
+export function runSelfTests(): void {
+  const res = Effect.runEither(
+    transfer({ id: "acct-a", balance: "100.00", frozen: false }, { id: "acct-b", balance: "50.00", frozen: false }, "25.50"),
+  );
+  if (!res.ok || res.value[0].balance !== "74.50" || res.value[1].balance !== "75.50") {
+    throw new Error("Self-test failed: basic transfer");
+  }
+  const frozenRes = Effect.runEither(
+    transfer({ id: "acct-a", balance: "100.00", frozen: true }, { id: "acct-b", balance: "50.00", frozen: false }, "10.00"),
+  );
+  if (frozenRes.ok || frozenRes.error._tag !== "AccountFrozen") {
+    throw new Error("Self-test failed: frozen account");
+  }
+}
