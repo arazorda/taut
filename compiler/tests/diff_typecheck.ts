@@ -1896,6 +1896,19 @@ ${dag60Lets}
     { oracleCheck: false, maxElapsedMs: 250 },
   );
 
+  // --- 14. Gate #3 Typecheck Regressions ---
+  add(
+    "domain/gate3-lit-add-cmp-oob",
+    "domain",
+    wrapMod(`
+pub domain S = Int in 0..=100
+pub fn bad(x: S) -> Bool = {
+  500 + 1 < x
+}
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+
   return cases;
 }
 

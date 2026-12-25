@@ -107,7 +107,9 @@ fn format_dts_ty(
         taut_typecheck.TypeKind.StaticText => "string",
         taut_typecheck.TypeKind.Unit => "undefined",
         taut_typecheck.TypeKind.Never => "never",
-        taut_typecheck.TypeKind.RoundingMode => "(\"HalfEven\" | \"Floor\" | \"Ceil\" | \"Trunc\")",
+        taut_typecheck.TypeKind.RoundingMode => {
+            if is_internal { "(0 | 1 | 2 | 3)" } else { "(\"HalfEven\" | \"Floor\" | \"Ceil\" | \"Trunc\")" }
+        }
         taut_typecheck.TypeKind.Decimal53 { scale } => {
             if is_internal {
                 "number"
@@ -212,17 +214,53 @@ fn format_dts_ty(
                 },
             }
         }
-        taut_typecheck.TypeKind.Struct { def, .. } => {
+        taut_typecheck.TypeKind.TypeVar { id, .. } => {
+            let vn = env.pool.var_name(id)
+            if vn.is_empty() { "unknown" } else { vn.to_owned() }
+        }
+        taut_typecheck.TypeKind.Struct { def, args } => {
             let map_ref = if is_input { in_names } else { out_names }
             match map_ref.get_view(def.raw) {
-                .Some(nm) => nm.to_owned(),
+                .Some(nm) => {
+                    if args.len == 0u32 {
+                        nm.to_owned()
+                    } else {
+                        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                        out.push_str(nm)
+                        out.push_byte(60u8)
+                        let i: u32 = 0u32
+                        while i < args.len {
+                            if i > 0u32 { out.push_str(", ") }
+                            out.push_str(format_dts_ty(env, env.pool.id_at(args, i), is_input, is_internal, out_names, in_names, depth + 1u32))
+                            i = i + 1u32
+                        }
+                        out.push_byte(62u8)
+                        try { std.bytes.Bytes.into_str(move out)? } catch { _ => nm.to_owned() }
+                    }
+                }
                 .None => "unknown",
             }
         }
-        taut_typecheck.TypeKind.Adt { def, .. } => {
+        taut_typecheck.TypeKind.Adt { def, args, .. } => {
             let map_ref = if is_input { in_names } else { out_names }
             match map_ref.get_view(def.raw) {
-                .Some(nm) => nm.to_owned(),
+                .Some(nm) => {
+                    if args.len == 0u32 {
+                        nm.to_owned()
+                    } else {
+                        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                        out.push_str(nm)
+                        out.push_byte(60u8)
+                        let i: u32 = 0u32
+                        while i < args.len {
+                            if i > 0u32 { out.push_str(", ") }
+                            out.push_str(format_dts_ty(env, env.pool.id_at(args, i), is_input, is_internal, out_names, in_names, depth + 1u32))
+                            i = i + 1u32
+                        }
+                        out.push_byte(62u8)
+                        try { std.bytes.Bytes.into_str(move out)? } catch { _ => nm.to_owned() }
+                    }
+                }
                 .None => "unknown",
             }
         }
@@ -693,19 +731,20 @@ export type Outcome<T, E> =
     }
     if m.opaque_ids.len() > 0u64 { out.push_byte(10u8) }
 
-    // Emit Struct declarations.
+    // Emit Struct declarations (preserving generic type parameters `<a, ...>`).
     si = 0u64
     while si < m.struct_ids.len() {
         let s = env.structs[m.struct_ids[si].to_u64()]
         let onm = out_names.get_view(s.def.raw) ?? continue
         let inm = in_names.get_view(s.def.raw) ?? continue
+        let tparams = dts_type_params_str(s.type_params.view_of())
         let kw = if s.is_pub { "export interface " } else { "interface " }
         if s.field_names.len() == 0u64 {
             let tkw = if s.is_pub { "export type " } else { "type " }
-            out.push_str("${tkw}${onm} = { readonly [x: string]: never };\n")
-            out.push_str("${tkw}${inm} = { readonly [x: string]: never };\n\n")
+            out.push_str("${tkw}${onm}${tparams} = { readonly [x: string]: never };\n")
+            out.push_str("${tkw}${inm}${tparams} = { readonly [x: string]: never };\n\n")
         } else {
-            out.push_str("${kw}${onm} {\n")
+            out.push_str("${kw}${onm}${tparams} {\n")
             let fi: u64 = 0u64
             while fi < s.field_names.len() {
                 let ft = format_dts_ty(env, s.field_types[fi], false, false, out_names, in_names, 0u32)
@@ -713,7 +752,7 @@ export type Outcome<T, E> =
                 fi = fi + 1u64
             }
             out.push_str("}\n")
-            out.push_str("${kw}${inm} {\n")
+            out.push_str("${kw}${inm}${tparams} {\n")
             fi = 0u64
             while fi < s.field_names.len() {
                 let ft = format_dts_ty(env, s.field_types[fi], true, false, out_names, in_names, 0u32)
@@ -725,12 +764,13 @@ export type Outcome<T, E> =
         si = si + 1u64
     }
 
-    // Emit ADT declarations.
+    // Emit ADT declarations (preserving generic type parameters `<a, ...>`).
     ai = 0u64
     while ai < m.adt_ids.len() {
         let a = env.adts[m.adt_ids[ai].to_u64()]
         let onm = out_names.get_view(a.def.raw) ?? continue
         let inm = in_names.get_view(a.def.raw) ?? continue
+        let tparams = dts_type_params_str(a.type_params.view_of())
         let all_nullary: bool = true
         let vi: u64 = 0u64
         while vi < a.variants.len() {
@@ -742,16 +782,16 @@ export type Outcome<T, E> =
         }
         let kw = if a.is_pub { "export type " } else { "type " }
         if all_nullary {
-            out.push_str("${kw}${onm} =")
+            out.push_str("${kw}${onm}${tparams} =")
             vi = 0u64
             while vi < a.variants.len() {
                 out.push_str(" | \"${a.variants[vi].name}\"")
                 vi = vi + 1u64
             }
-            out.push_str(";\n${kw}${inm} = ${onm};\n\n")
+            out.push_str(";\n${kw}${inm}${tparams} = ${onm};\n\n")
         } else {
-            emit_dts_variant_union(mut out, env, a.variants.view_of(), "${kw}${onm}", "", false, out_names, in_names)
-            emit_dts_variant_union(mut out, env, a.variants.view_of(), "${kw}${inm}", "", true, out_names, in_names)
+            emit_dts_variant_union(mut out, env, a.variants.view_of(), "${kw}${onm}${tparams}", "", false, out_names, in_names)
+            emit_dts_variant_union(mut out, env, a.variants.view_of(), "${kw}${inm}${tparams}", "", true, out_names, in_names)
             out.push_byte(10u8)
         }
         ai = ai + 1u64
@@ -796,11 +836,12 @@ export type Outcome<T, E> =
         ei = ei + 1u64
     }
 
-    // Emit exported function signatures (dual-entry hostile-JS facade returns `Outcome<T, E | BoundaryError>`!).
+    // Emit public facade signatures ONLY (`pub export fn`) to match public `<Mod>.mjs`!
+    // Internal non-`export` `pub fn`s live exclusively in `_internal/<Mod>.mjs` (Opus #9, Astra #6).
     let fi: u64 = 0u64
     while fi < m.fn_ids.len() {
         let f = env.fns[m.fn_ids[fi].to_u64()]
-        if f.is_spec || (!f.is_pub && !f.is_export) {
+        if f.is_spec || !f.is_export {
             fi = fi + 1u64
             continue
         }
@@ -848,6 +889,22 @@ export type Outcome<T, E> =
     }
 
     out
+}
+
+fn dts_type_params_str(type_params: [str]) -> str {
+    if type_params.len() == 0u64 {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(60u8)
+    let i: u64 = 0u64
+    while i < type_params.len() {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str(type_params[i])
+        i = i + 1u64
+    }
+    out.push_byte(62u8)
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
 }
 
 fn emit_dts_variant_union(

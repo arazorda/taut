@@ -213,35 +213,34 @@ interface GenProg {
 function genProgram(idx: number, rng: Rng): GenProg {
   const modName = `Fuzz.P${idx}`;
   const hdr = `module ${modName}\nlevel L3\nrealm shared\nimport Core.Array\nimport Core.Decimal\n\n`;
-  const fam = rng.int(0, 9);
+  const fam = idx % 12;
 
   switch (fam) {
     case 0: {
-      // Int arithmetic + let shadowing + if/else
+      // Int arithmetic + sibling block scoping + if/else (no illegal shadowing!)
       const a = rng.int(-50, 50);
       const b = rng.int(-20, 20);
       const c = rng.int(1, 7);
       const op1 = rng.pick(["+", "-", "*"]);
       const op2 = rng.pick(["+", "-", "*"]);
       const src = `${hdr}pub export fn main(x: Int, y: Int) -> Int uses {} = {
-  let t = (x ${op1} y)
-  let t = if t > 0 { t ${op2} ${c} } else { 0 - t }
-  let z = { let t = t + 1
-    t }
+  let t1 = (x ${op1} y)
+  let t2 = if t1 > 0 { t1 ${op2} ${c} } else { 0 - t1 }
+  let z = { let t3 = t2 + 1
+    t3 }
   z ${op1} y
 }
 `;
-      return { family: "arith-shadow-if", modName, src, args: [vInt(a), vInt(b)] };
+      return { family: "arith-block-if", modName, src, args: [vInt(a), vInt(b)] };
     }
     case 1: {
       // Domain narrowing (valid & out-of-bounds!)
       const max = rng.int(20, 100);
       const n = rng.int(0, max + 15);
       const src = `${hdr}pub domain D = Int in 0..=${max}
-pub export fn main(n: Int) -> Int uses {} = {
+pub export fn main(n: Int) -> D uses {} = {
   let a = D.from_int(n % ${Math.max(1, Math.floor(max / 2))})
-  let b = D.from_int(a + ${rng.int(1, max)})
-  b + 0
+  D.from_int(a + ${rng.int(1, max)})
 }
 `;
       return { family: "domain-narrow", modName, src, args: [vInt(n)] };
@@ -273,7 +272,7 @@ pub export fn main(n: Int) -> Int uses {} = {
         : `let acc = Array.fold([x, 1, 2], init: ${rng.int(0, 5)}, step: fn(a, el) => a + el)\n  acc`;
       const src = ty === "Int"
         ? `${hdr}pub export fn main(x: Int) -> Int uses {} = {\n  ${body}\n}\n`
-        : `${hdr}pub export fn main(x: ${ty}) -> ${ty} uses {} = {\n  let r = Array.fold([x, x], init: 0, step: fn(a, el) => a + ${k})\n  r\n}\n`;
+        : `${hdr}pub export fn main(x: ${ty}) -> ${ty} uses {} = {\n  let z: ${ty} = 0\n  let r = Array.fold([x, x], init: z, step: fn(a, el) => a + ${k})\n  r\n}\n`;
       const arg = ty === "Int" ? vInt(rng.int(-100, 100)) : ty === "Int32" ? vInt32(rng.int(0, 100)) : vWrapInt32(rng.int(0, 2_000_000_000));
       return { family: `fold-${ty}`, modName, src, args: [arg] };
     }
@@ -374,7 +373,7 @@ pub export fn main(n: BigInt) -> Int uses {} = {
 `;
       return { family: "wrap32-arith", modName, src, args: [vWrapInt32(v)] };
     }
-    default: {
+    case 9: {
       // Generic helper + contract requires / ensures
       const n = rng.int(-2, 10);
       const src = `${hdr}fn id(x: a) -> a = { x }
@@ -387,6 +386,37 @@ pub export fn main(n: Int) -> Int
 }
 `;
       return { family: "generic-contract", modName, src, args: [vInt(n)] };
+    }
+    case 10: {
+      // `for` loop executing body with fail / ? propagation
+      const n = rng.int(-3, 5);
+      const src = `${hdr}pub error E =
+  | Bad
+fn chk(k: Int) -> Int fails E = {
+  if k < 0 { fail Bad }
+  k
+}
+pub export fn main(n: Int) -> Int fails E uses {} = {
+  for i in [1, n] {
+    let _ = chk(k: i)?
+  }
+  n + 10
+}
+`;
+      return { family: "for-loop-try", modName, src, args: [vInt(n)] };
+    }
+    default: {
+      // Contract calling helper function with computed arg
+      const n = rng.int(-3, 5);
+      const src = `${hdr}fn dbl(k: Int) -> Int = { k + k }
+pub export fn main(n: Int) -> Int
+  uses {}
+  requires dbl(k: n + 1) > 0
+= {
+  n * 3
+}
+`;
+      return { family: "contract-helper-call", modName, src, args: [vInt(n)] };
     }
   }
 }
@@ -419,6 +449,7 @@ async function main(): Promise<void> {
   let tested = 0;
   let oracleSkipped = 0;
   let discrepancies = 0;
+  const familyCounts: Record<string, number> = {};
   const failures: string[] = [];
 
   try {
@@ -429,8 +460,11 @@ async function main(): Promise<void> {
       let checked;
       try {
         checked = typecheckModule(parseModule(prog.src));
-      } catch {
+      } catch (err) {
         oracleSkipped++;
+        if (failures.length < 15) {
+          failures.push(`ORACLE REJECT [${i}:${prog.family}]: ${err instanceof Error ? err.message : String(err)}\n${prog.src}`);
+        }
         continue;
       }
       let oracle: EvalRes;
@@ -444,6 +478,7 @@ async function main(): Promise<void> {
         else throw err;
       }
       tested++;
+      familyCounts[prog.family] = (familyCounts[prog.family] ?? 0) + 1;
 
       // 2. Native Blood `taut_interp`
       const argsJson = JSON.stringify(prog.args.map(oracleToTagged));
@@ -536,23 +571,25 @@ async function main(): Promise<void> {
   }
 
   const elapsedMs = performance.now() - started;
+  const ok = discrepancies === 0 && oracleSkipped === 0 && tested === totalPrograms;
   console.log(
     JSON.stringify(
       {
-        status: discrepancies === 0 ? "PASS" : "FAIL",
+        status: ok ? "PASS" : "FAIL",
         runtime: typeof Bun !== "undefined" ? `bun-${Bun.version}` : `node-${process.version}`,
         seed: seed0,
         requested: totalPrograms,
         tested,
         oracleSkipped,
         discrepancies,
+        families: familyCounts,
         elapsedMs: Number(elapsedMs.toFixed(1)),
       },
       null,
       2,
     ),
   );
-  if (discrepancies > 0) {
+  if (!ok) {
     console.error(failures.join("\n---\n"));
     process.exit(1);
   }

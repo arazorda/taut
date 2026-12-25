@@ -26,7 +26,7 @@ import { fileURLToPath } from "node:url";
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, "../..");
 const COMPILER_DIR = resolve(REPO_ROOT, "compiler");
-const OUT_BIN = "/tmp/tautc_phase1_gate";
+const OUT_BIN = `/tmp/tautc_phase1_gate_${process.pid}_${Date.now()}`;
 const MAX_BIN_BYTES = 8 * 1024 * 1024; // 8 MiB
 
 const BLOOD_BIN = existsSync(resolve(homedir(), ".blood/bin/blood"))

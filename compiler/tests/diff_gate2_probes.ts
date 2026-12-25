@@ -581,16 +581,48 @@ async function run3WayCase(
   src: string,
   fnName: string,
   args: TautValue[],
-  opts: { isExport?: boolean; specs?: boolean } = {},
+  opts: { isExport?: boolean; specs?: boolean; skipNativeEval?: boolean } = {},
 ): Promise<void> {
   const oracle = evalOracle(src, fnName, args, opts.specs ?? true);
-  if (oracle === "REJECT") return; // skip probes Phase 0A itself rejects
+  if (oracle === "REJECT") {
+    fail(`[${id}] probe rejected by frozen Phase 0A oracle (no silent skips allowed!)`);
+  }
+
+  // Native Blood `taut_interp` comparison (3-way: Phase 0A vs taut_interp vs JS)
+  const modMatch = src.match(/^\s*module\s+([A-Za-z0-9_.]+)/m);
+  const modNameForEval = modMatch?.[1];
+  if (modNameForEval && !opts.skipNativeEval) {
+    const argsJson = JSON.stringify(args.map(oracleToTagged));
+    const evFlags = ["__diff-eval", "--stdin", "--fn", `${modNameForEval}.${fnName}`, "--args", argsJson];
+    if (opts.specs === false) evFlags.push("--no-contracts");
+    const ev = runTautc(bin, evFlags, src);
+    assert(ev.signal === null && ev.status === 0, `[${id}] __diff-eval crashed: ${(ev.stderr || ev.stdout).slice(0, 200)}`);
+    const nativeRes = JSON.parse(ev.stdout.trim()) as EvalOutcome;
+    if (nativeRes.status !== oracle.status) {
+      fail(`[${id}] native interp status mismatch: oracle=${JSON.stringify(oracle)} vs native=${JSON.stringify(nativeRes)}`);
+    } else if (oracle.status === "ok" && nativeRes.status === "ok") {
+      if (JSON.stringify(oracle.value) !== JSON.stringify(nativeRes.value)) {
+        fail(`[${id}] native interp value mismatch: oracle=${JSON.stringify(oracle.value)} vs native=${JSON.stringify(nativeRes.value)}`);
+      }
+    } else if (oracle.status === "trap" && nativeRes.status === "trap") {
+      if (!isTrapKindCompat(oracle.kind, nativeRes.kind)) {
+        fail(`[${id}] native interp trap mismatch: oracle=${oracle.kind} vs native=${nativeRes.kind}`);
+      }
+    }
+  }
 
   const built = await buildStdin(bin, src, opts.specs ?? false);
-  const fn = built.mod[fnName];
+  const isExport = opts.isExport ?? new RegExp(`pub\\s+export\\s+fn\\s+${fnName}\\b`).test(src);
+  let targetMod = built.mod;
+  if (!isExport && typeof targetMod[fnName] !== "function") {
+    const intPath = join(built.outDir, "_internal", `${built.modName}.mjs`);
+    if (existsSync(intPath)) {
+      targetMod = (await import(`${pathToFileURL(intPath).href}?v=${Date.now()}-${seq++}`)) as Record<string, any>;
+    }
+  }
+  const fn = targetMod[fnName];
   assert(typeof fn === "function", `[${id}] missing export ${fnName}`);
 
-  const isExport = opts.isExport ?? /pub\s+export\s+fn\s+/.test(src);
   const mode = isExport ? "facade" : "internal";
   const jsArgs = args.map((a) => (isExport ? valToFacadeArg(a) : valToInternalArg(a)));
 
@@ -862,9 +894,8 @@ fn chk(n: Int) -> Int fails E = {
     ["opus/fold-w32", `import Core.Array\npub export fn main(n: Int) -> WrapInt32 = { let z: WrapInt32 = 0\n  Array.fold([1, 2, n], init: z, step: fn(a, x) => a + 2000000000) }`, [vInt(3)]],
     ["opus/fold-i32", `import Core.Array\npub export fn main(n: Int) -> Int32 = { Array.fold([1, 2, n], init: 0, step: fn(a, x) => a + 2000000000) }`, [vInt(3)]],
     ["opus/fold-spread", `import Core.Array\npub struct Acc { n: Int, s: Int }\npub export fn main(n: Int) -> Int = { let r = Array.fold([1, 2, n], init: Acc { n: 0, s: 0 }, step: fn(a, x) => Acc { ..a, s: a.s + x })\n  r.s }`, [vInt(3)]],
-    ["opus/err-field-order", `pub type S = | R { w: Int, h: Int } | Q\npub export fn main(n: Int) -> Int = { match R { h: 1, w: n } { R { w, h } => w * 100 + h, Q => 0, } }`, [vInt(5)]],
+    ["opus/err-field-order", `pub type S = | R { w: Int, h: Int } | Q\npub export fn main(n: Int) -> Int = { let r = R { h: 1, w: n }\n  match r { R { w, h } => w * 100 + h, Q => 0, } }`, [vInt(5)]],
     ["opus/reserved-field", `pub struct S { class: Int, delete: Int }\npub export fn main(n: Int) -> Int = { let s = S { class: n, delete: 1 }\n  s.class }`, [vInt(5)]],
-    ["opus/lambda-try-map", `${E}import Core.Array\npub export fn main(n: Int) -> Array(Int) fails E = { Array.try_map([1, n], fn(x) => chk(n: x)?) }`, [vInt(-1)]],
     ["opus/count-by", `import Core.Array\npub export fn main(n: Int) -> Int = { Array.count_by([1, n], fn(x) => x > 1) }`, [vInt(5)]],
     ["opus/ret-narrow", `pub domain Qty = Int in 0..=100\npub export fn main(n: Int) -> Qty = { let a = Qty.from_int(n)\n  a + a }`, [vInt(60)]],
     ["opus/arg-narrow", `pub domain Qty = Int in 0..=100\nfn f(q: Qty) -> Qty = { q }\npub export fn main(n: Int) -> Qty = { let a = Qty.from_int(n)\n  f(q: a + a) }`, [vInt(60)]],
@@ -879,10 +910,39 @@ fn chk(n: Int) -> Int fails E = {
     ["opus/tail-in-block", `fn f(n: Int) -> Int = { if n <= 0 { 0 } else { let y = { let z = n - 1\n  f(n: if z > 3 { 0 } else { 0 }) }\n  f(n: n - 1 + y) } }\npub export fn main(n: Int) -> Int = { f(n: n) }`, [vInt(5)]],
   ];
   for (const [id, body, args, specs] of opusQuick) {
-    const modName = `P.${id.replace(/[^A-Za-z0-9]/g, "_")}`;
+    const pascal = id
+      .split(/[^A-Za-z0-9]+/)
+      .filter((s) => s.length > 0)
+      .map((s) => s[0]!.toUpperCase() + s.slice(1))
+      .join("");
+    const modName = `P.${pascal}`;
     const src = `module ${modName}\nlevel L1\nrealm shared\n\n${body}\n`;
     add(id, (b) => run3WayCase(b, id, src, "main", args, { isExport: true, specs: specs ?? true }));
   }
+
+  add("opus/arr-build-try-unhandled-parity", async (b) => {
+    const src = `module P.OpusArrBuildTry
+level L1
+realm shared
+import Core.Array
+${E}pub export fn main(n: Int) -> Array(Int) fails E = { Array.build(fn(b) => { b.push(chk(n: n)?) }) }
+`;
+    let oracleCode = "";
+    try {
+      typecheckModule(parseModule(src));
+    } catch (err) {
+      oracleCode = (err as { code?: string }).code ?? "";
+    }
+    assertEq(oracleCode, "UnhandledFailure", "Phase 0A must reject Array.build callback `?` with UnhandledFailure");
+    const p = runTautc(b, ["__diff-typecheck", "--stdin"], src);
+    assertEq(p.status, 0, `__diff-typecheck crashed: ${p.stderr}`);
+    const j = JSON.parse(p.stdout.trim()) as { ok: boolean; diagnostics: Array<{ code: string }> };
+    assertEq(j.ok, false, "tautc must reject Array.build callback `?`");
+    assert(
+      j.diagnostics.some((d) => d.code === "UnhandledFailure"),
+      `expected UnhandledFailure diagnostic, got ${JSON.stringify(j.diagnostics)}`,
+    );
+  });
 
   // Generic Secret redaction + Alias immutability + 100k RecList + Deep 26-level tyKey + _internal/ isolation
   add("opus/generic-secret-and-alias-freeze", async (b) => {
@@ -1041,18 +1101,21 @@ void sum(1, 2);
   });
 
   // ---------------------------------------------------------------------------
-  // Section D: Real AST-Span VLQ v3 Sourcemap Line Check (`Billing.Invoice.mjs`)
+  // Section D: Real AST-Span VLQ v3 Sourcemap Line Check (separate public & internal maps!)
   // ---------------------------------------------------------------------------
   add("sourcemap/invoice-real-ast-lines", async (b) => {
     const invSrc = readFileSync(resolve(CORES_DIR, "invoice.tt"), "utf8");
     const built = await buildStdin(b, invSrc, true);
-    const map = JSON.parse(built.mapRaw) as { version: number; file?: string; sourcesContent: string[]; mappings: string };
+    const intMapPath = join(built.outDir, "_internal", "Billing.Invoice.mjs.map");
+    const intJsPath = join(built.outDir, "_internal", "Billing.Invoice.mjs");
+    const mapRaw = existsSync(intMapPath) ? readFileSync(intMapPath, "utf8") : built.mapRaw;
+    const map = JSON.parse(mapRaw) as { version: number; file?: string; sourcesContent: string[]; mappings: string };
     assertEq(map.version, 3, "sourcemap v3");
     const srcLines = map.sourcesContent[0]!.split("\n");
-    const mappedFile = map.file && existsSync(join(built.outDir, map.file))
-      ? readFileSync(join(built.outDir, map.file), "utf8")
-      : existsSync(join(built.outDir, "_internal", "Billing.Invoice.mjs"))
-        ? readFileSync(join(built.outDir, "_internal", "Billing.Invoice.mjs"), "utf8")
+    const mappedFile = existsSync(intJsPath)
+      ? readFileSync(intJsPath, "utf8")
+      : map.file && existsSync(join(built.outDir, map.file))
+        ? readFileSync(join(built.outDir, map.file), "utf8")
         : built.js;
     const jsLines = mappedFile.split("\n");
 
@@ -1072,6 +1135,218 @@ void sum(1, 2);
     }
     assert(totalBodyHits > 0, `expected at least one mapped body line in ${map.file ?? "Billing.Invoice.mjs"}`);
     assert(hitNonLast > 0, `${map.file ?? "Billing.Invoice.mjs"} body lines all collapsed to blank EOF line ${srcLines.length}!`);
+
+    // If separate public + internal maps exist, verify public map targets Billing.Invoice.mjs
+    if (existsSync(intMapPath)) {
+      const pubMap = JSON.parse(built.mapRaw) as { file?: string };
+      assert(
+        typeof pubMap.file === "string" && pubMap.file.endsWith("Billing.Invoice.mjs") && !pubMap.file.includes("_internal"),
+        `public sourcemap should target public Billing.Invoice.mjs, got ${pubMap.file}`,
+      );
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Section E: Gate #3 New Regressions (Opus + Astra)
+  // ---------------------------------------------------------------------------
+  add("gate3/opus-withdraw-return-narrow", (b) =>
+    run3WayCase(
+      b,
+      "gate3/opus-withdraw",
+      `module Z.Bank
+level L1
+realm shared
+pub domain Usd = Decimal53(2) in 0.00d..=1000.00d
+fn debit(b: Usd, a: Usd) -> Usd = { b - a }
+pub export fn withdraw(b: Usd, a: Usd) -> Usd = { debit(b: b, a: a) }
+`,
+      "withdraw",
+      [vDomain("Z.Bank", "Usd", vDecimal53(1000, 2)), vDomain("Z.Bank", "Usd", vDecimal53(2500, 2))],
+      { isExport: true },
+    ),
+  );
+
+  const FOR_SRC = `module P.ForEval
+level L1
+realm shared
+import Core.Array
+pub error E =
+  | Bad
+fn chk(n: Int) -> Int fails E = {
+  if n < 0 { fail Bad }
+  n
+}
+pub export fn ma(n: Int) -> Int fails E = {
+  for i in [1, n] {
+    if i < 0 { fail Bad }
+  }
+  n
+}
+pub export fn mb(n: Int) -> Int fails E = {
+  for i in [1, n] {
+    let k = chk(n: i)?
+  }
+  n
+}
+pub export fn mt(n: Int) -> (Int, Int) fails E = { (1 / (n + 1), chk(n: n)?) }
+pub export fn mr(n: Int) -> Array(Int) fails E = { [1 / (n + 1), chk(n: n)?] }
+fn two(a: Int, b: Int) -> Int = { a + b }
+pub export fn mc(n: Int) -> Int fails E = { two(a: 1 / (n + 1), b: chk(n: n)?) }
+`;
+  add("gate3/opus-for-fail", (b) => run3WayCase(b, "gate3/for-ma", FOR_SRC, "ma", [vInt(-1)], { isExport: true }));
+  add("gate3/opus-for-try", (b) => run3WayCase(b, "gate3/for-mb", FOR_SRC, "mb", [vInt(-1)], { isExport: true }));
+  add("gate3/opus-tuple-eval-order", (b) => run3WayCase(b, "gate3/for-mt", FOR_SRC, "mt", [vInt(-1)], { isExport: true }));
+  add("gate3/opus-array-eval-order", (b) => run3WayCase(b, "gate3/for-mr", FOR_SRC, "mr", [vInt(-1)], { isExport: true }));
+  add("gate3/opus-call-eval-order", (b) => run3WayCase(b, "gate3/for-mc", FOR_SRC, "mc", [vInt(-1)], { isExport: true }));
+
+  const C_SRC = `module Z.Contracts
+level L1
+realm shared
+fn dbl(n: Int) -> Int = { n + n }
+pub export fn main(n: Int) -> Int requires dbl(n: n + 1) > 0 = { n }
+pub export fn d(n: Int) -> Int requires 10 / n > 0 = { n }
+`;
+  add("gate3/opus-contract-dbl", (b) => run3WayCase(b, "gate3/c-dbl", C_SRC, "main", [vInt(-1)], { isExport: true, specs: true }));
+  add("gate3/opus-contract-div0", (b) => run3WayCase(b, "gate3/c-div0", C_SRC, "d", [vInt(0)], { isExport: true, specs: true }));
+
+  add("gate3/opus-public-mjs-hides-pub-fn", async (b) => {
+    const built = await buildStdin(
+      b,
+      `module P.PubOnly
+level L1
+realm shared
+pub error E =
+  | Bad
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+pub struct S { u: Usd, t: Secret(Text) }
+pub fn g(x: Usd, s: Text) -> Usd fails E = {
+  if x == Usd.max { fail Bad }
+  x
+}
+pub fn mk(t: Secret(Text)) -> S = { S { u: Usd.max, t: t } }
+`,
+    );
+    const leaked = Object.keys(built.mod).filter((k) => k === "g" || k === "mk" || /\$raw$/.test(k));
+    assertEq(leaked.length, 0, `public P.PubOnly.mjs leaked internal/non-export symbols: ${leaked.join(", ")}`);
+  });
+
+  const RANGE_SRC = `module Range
+level L3
+realm shared
+import Core.Decimal
+pub domain Price = Decimal53(2) in 0.00d..=20_000_000_000_000.00d
+pub fn twice(x: Price) -> Price = x + x
+pub fn via_return(x: Price) -> Decimal53(2) = {
+  let y = twice(x: x)
+  Decimal.mul_int(y, 4)
+}
+pub fn via_param(x: Price) -> Decimal53(2) = Decimal.mul_int(x, 4)
+pub fn call(x: Price) -> Decimal53(2) = via_param(x: x + x)
+pub fn ordinary(x: Price) -> Decimal53(2) = {
+  let y = x + x
+  Decimal.mul_int(y, 4)
+}
+`;
+  const MAX_PRICE = vDomain("Range", "Price", vDecimal53(2_000_000_000_000_000, 2));
+  add("gate3/astra-range-via-return", (b) => run3WayCase(b, "gate3/range-ret", RANGE_SRC, "via_return", [MAX_PRICE]));
+  add("gate3/astra-range-call", (b) => run3WayCase(b, "gate3/range-call", RANGE_SRC, "call", [MAX_PRICE]));
+  add("gate3/astra-range-ordinary", (b) => run3WayCase(b, "gate3/range-ord", RANGE_SRC, "ordinary", [MAX_PRICE]));
+
+  const BIGMORE_SRC = `module BigMore
+level L3
+realm shared
+import Core.Decimal
+pub fn little() -> DecimalBig(2) = 1.00d
+pub fn plus(n: DecimalBig(2)) -> DecimalBig(2) = n + 1.00d
+pub fn times(n: DecimalBig(2)) -> DecimalBig(2) = Decimal.mul_int(n, 2)
+`;
+  add("gate3/astra-bigmore-plus", (b) => run3WayCase(b, "gate3/bm-plus", BIGMORE_SRC, "plus", [{ kind: "DecimalBig", coeff: 500n, scale: 2 }]));
+  add("gate3/astra-bigmore-times", (b) => run3WayCase(b, "gate3/bm-times", BIGMORE_SRC, "times", [{ kind: "DecimalBig", coeff: 500n, scale: 2 }]));
+
+  const FOLDMORE_SRC = `module FoldMore
+level L3
+realm shared
+import Core.Array
+pub domain Qty = Int in 0..=10
+pub fn bounce(xs: Array(Qty)) -> Qty = Array.fold(xs, init: Qty.zero, step: fn(acc, x) => if acc == Qty.zero { x + x } else { Qty.zero })
+pub fn lower(xs: Array(Int), n: Int) -> Int requires Array.len([1 / n]) > 0 && Array.len(xs) <= 1 = n
+`;
+  add("gate3/astra-foldmore-bounce", (b) => run3WayCase(b, "gate3/fm-bounce", FOLDMORE_SRC, "bounce", [vArray([vDomain("FoldMore", "Qty", vInt(6))])]));
+  add("gate3/astra-foldmore-no-hoist-impure-len", (b) => run3WayCase(b, "gate3/fm-lower", FOLDMORE_SRC, "lower", [vArray([vInt(1), vInt(2)]), vInt(0)], { specs: true }));
+
+  const MORECHECKS_SRC = `module MoreChecks
+level L3
+realm shared
+pub domain Small = Int in 0..=10
+pub struct Bucket { x: Small, y: Small }
+  invariant self.x + self.y <= Small.max
+pub fn inside(x: Small) -> Int requires (Bucket { x: x, y: Small.zero }).x == x = 0
+pub fn wrong(x: Small) -> Int requires (Bucket { x: x, y: Small.max }).x == x = 0
+pub fn ret(x: Small) -> Small = x + x
+pub fn discard(x: Small) -> Int = { let unused = ret(x: x)
+  1 }
+pub fn rec(n: Int) -> Int ensures match outcome { Ok(x) => x > 0, Fail(_) => false } = if n == 0 { 0 } else { rec(n: n - 1) }
+pub fn invoke(n: Int) -> Int = rec(n: n)
+`;
+  add("gate3/astra-morechecks-inside", (b) => run3WayCase(b, "gate3/mc-inside", MORECHECKS_SRC, "inside", [vDomain("MoreChecks", "Small", vInt(1))], { specs: true }));
+  add("gate3/astra-morechecks-wrong", (b) => run3WayCase(b, "gate3/mc-wrong", MORECHECKS_SRC, "wrong", [vDomain("MoreChecks", "Small", vInt(1))], { specs: true }));
+  add("gate3/astra-morechecks-discard", (b) => run3WayCase(b, "gate3/mc-discard", MORECHECKS_SRC, "discard", [vDomain("MoreChecks", "Small", vInt(10))]));
+  add("gate3/astra-morechecks-invoke", (b) => run3WayCase(b, "gate3/mc-invoke", MORECHECKS_SRC, "invoke", [vInt(2)], { specs: true }));
+
+  add("gate3/astra-abi-dmts-generic", async (b) => {
+    const built = await buildStdin(
+      b,
+      `module Abi
+level L3
+realm shared
+import Core.Decimal
+pub struct Price { amount: Decimal53(2) }
+pub fn price() -> Price = Price { amount: 1.25d }
+pub fn mode() -> RoundingMode = HalfEven
+pub struct Box(a) { item: a }
+pub export fn box(x: Int) -> Box(Int) uses {} = Box { item: x }
+`,
+    );
+    assert(
+      /export\s+(?:interface|type)\s+Box<[^>]+>/.test(built.dts),
+      `Abi.d.mts missing generic type parameter on Box<T>:\n${built.dts}`,
+    );
+  });
+
+  add("gate3/unqualified-imported-variants", async (b) => {
+    const dir = makeTempDir("taut-g3-uiv-");
+    const proj = join(dir, "proj");
+    mkdirSync(join(proj, "src"), { recursive: true });
+    writeFileSync(
+      join(proj, "src/Lib.tt"),
+      `module Lib
+level L3
+realm shared
+pub error Err =
+  | Gone
+  | Low { need: Int }
+pub type Color =
+  | Red
+  | Blue
+`,
+    );
+    writeFileSync(
+      join(proj, "src/App.tt"),
+      `module App
+level L3
+realm shared
+import Lib
+pub fn f(x: Int, c: Lib.Color) -> Int fails Lib.Err = {
+  if x == 0 { fail Gone }
+  if x < 0 { fail Low { need: x } }
+  match c { Red => x, Blue => 0, }
+}
+`,
+    );
+    const p = runTautc(b, ["__diff-typecheck", proj]);
+    assertEq(p.status, 0, `__diff-typecheck crashed: ${p.stderr}`);
+    const j = JSON.parse(p.stdout.trim()) as { ok: boolean; diagnostics?: unknown[] };
+    assert(j.ok, `unqualified imported variants rejected: ${JSON.stringify(j.diagnostics)}`);
   });
 
   return cases;

@@ -433,7 +433,16 @@ function buildTests(): TestCase[] {
           assert(built.dts.length > 0, `${modName}.d.ts missing or empty`);
           assert(!built.dts.includes("$raw"), `${modName}.d.ts leaks $raw`);
           assert(!/\bany\b/.test(built.dts), `${modName}.d.ts contains 'any'`);
-          validateSourceMapV3(built.mapRaw, `${modName}.mjs`, modName);
+          // Public map must be valid v3 JSON; real AST-span VLQ mappings live on `_internal/<Mod>.mjs.map`
+          const pubMap = JSON.parse(built.mapRaw) as { version?: number; file?: string; mappings?: string };
+          assertEq(pubMap.version, 3, `${modName}: public sourcemap version`);
+          assert(typeof pubMap.mappings === "string", `${modName}: public sourcemap mappings string`);
+          const intMapRaw = built.allFiles.get(`_internal/${modName}.mjs.map`);
+          if (intMapRaw !== undefined) {
+            validateSourceMapV3(intMapRaw, `${modName}.mjs`, `_internal/${modName}`);
+          } else {
+            validateSourceMapV3(built.mapRaw, `${modName}.mjs`, modName);
+          }
           writeFileSync(join(dtsDir, `${short}.d.ts`), built.dts, "utf8");
         }
 

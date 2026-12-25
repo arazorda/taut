@@ -596,6 +596,113 @@ pub export fn newly_exposed(x: Int) -> Int uses {} = { x }
         );
       },
     },
+
+    // 8. Gate #3 audit --diff deep checks: uses/fails changes, deleted exported module,
+    //    added required input field, dropped opaque invariant, changed spec fn body
+    {
+      id: "cli/audit-diff-gate3-completeness",
+      run: (bin, workDir) => {
+        const makeProj = (tag: string, files: Record<string, string>) => {
+          const p = join(workDir, `g3-${tag}`);
+          writeFiles(p, files);
+          return p;
+        };
+        const H = "module A.M\nlevel L1\nrealm server\n\npub cap Db in realm server\npub cap Net in realm server\npub error E =\n  | X\npub error F =\n  | Y\n";
+        const diffIt = (a: Record<string, string>, b: Record<string, string>, tag: string) => {
+          const proc = runTautc(bin, ["audit", "--diff", makeProj(`${tag}-a`, a), "--json", makeProj(`${tag}-b`, b)]);
+          assertEq(proc.status, 0, `audit --diff ${tag} exit`);
+          return parseJsonOut<{
+            diff: Array<{ kind: string; symbol?: string; detail?: string }>;
+            wire_compat: Array<{ kind: string; symbol?: string; reason?: string }>;
+          }>(proc.stdout, `audit --diff ${tag}`);
+        };
+
+        // uses { Db } -> uses { Net }
+        const jUses = diffIt(
+          { "src/A/M.tt": `${H}pub export fn g(n: Int) -> Int uses { Db } = { n }\n` },
+          { "src/A/M.tt": `${H}pub export fn g(n: Int) -> Int uses { Net } = { n }\n` },
+          "uses",
+        );
+        assert(jUses.diff.length > 0, `expected diff finding for uses { Db } -> uses { Net }`);
+
+        // fails E -> fails F
+        const jFails = diffIt(
+          { "src/A/M.tt": `${H}pub export fn g(n: Int) -> Int fails E = { n }\n` },
+          { "src/A/M.tt": `${H}pub export fn g(n: Int) -> Int fails F = { n }\n` },
+          "fails",
+        );
+        assert(jFails.diff.length > 0, `expected diff finding for fails E -> fails F`);
+
+        // dropped opaque invariant
+        const jOpq = diffIt(
+          { "src/A/M.tt": `${H}pub opaque type I = Int\n  invariant self > 0\n` },
+          { "src/A/M.tt": `${H}pub opaque type I = Int\n` },
+          "opq-inv",
+        );
+        assert(jOpq.diff.length > 0, `expected diff finding for dropped opaque invariant`);
+
+        // changed spec fn body
+        const jSpec = diffIt(
+          { "src/A/M.tt": `${H}pub spec fn ok(n: Int) -> Bool = { n > 0 }\npub export fn g(n: Int) -> Int requires ok(n: n) = { n }\n` },
+          { "src/A/M.tt": `${H}pub spec fn ok(n: Int) -> Bool = { true }\npub export fn g(n: Int) -> Int requires ok(n: n) = { n }\n` },
+          "spec-body",
+        );
+        assert(jSpec.diff.length > 0, `expected diff finding for changed spec fn body`);
+
+        // deleted exported module (both diff & wire_compat)
+        const jDel = diffIt(
+          {
+            "src/A/M.tt": `${H}pub export fn k(n: Int) -> Int = { n }\n`,
+            "src/A/Gone.tt": `module A.Gone\nlevel L1\nrealm server\npub export fn g(n: Int) -> Int = { n }\n`,
+          },
+          { "src/A/M.tt": `${H}pub export fn k(n: Int) -> Int = { n }\n` },
+          "del-mod",
+        );
+        assert(jDel.diff.length > 0, `expected diff finding for deleted exported module`);
+        assert(jDel.wire_compat.some((w) => w.kind === "WireIncompatible"), `expected WireIncompatible for deleted exported module: ${JSON.stringify(jDel.wire_compat)}`);
+
+        // added required input field on exported struct
+        const jAddField = diffIt(
+          { "src/A/M.tt": `${H}pub struct Req { a: Int }\npub export fn h(r: Req) -> Int = { r.a }\n` },
+          { "src/A/M.tt": `${H}pub struct Req { a: Int, b: Int }\npub export fn h(r: Req) -> Int = { r.a }\n` },
+          "add-field",
+        );
+        assert(
+          jAddField.wire_compat.some((w) => w.kind === "WireIncompatible"),
+          `expected WireIncompatible for added required input field: ${JSON.stringify(jAddField.wire_compat)}`,
+        );
+      },
+    },
+
+    // 9. Gate #3 check --fix preserves `--` comments
+    {
+      id: "cli/check-fix-preserves-comments",
+      run: (bin, workDir) => {
+        const proj = join(workDir, "check-comments");
+        writeFiles(proj, {
+          "src/App/Cmt.tt": `module App.Cmt
+level L2
+realm server
+
+pub cap Log in realm server
+
+-- IMPORTANT AUDIT COMMENT: do not delete
+fn emit_log() -> () uses { Log } = { () }
+
+-- Helper comment that must survive check --fix
+fn helper() -> Int = {
+  emit_log()
+  42
+}
+`,
+        });
+        const proc = runTautc(bin, ["check", "--fix", "--json", proj]);
+        assertEq(proc.signal, null, "check --fix comments signal");
+        const content = readFileSync(join(proj, "src/App/Cmt.tt"), "utf8");
+        assert(content.includes("-- IMPORTANT AUDIT COMMENT: do not delete"), `check --fix deleted comment!\n${content}`);
+        assert(content.includes("-- Helper comment that must survive check --fix"), `check --fix deleted helper comment!\n${content}`);
+      },
+    },
   ];
 }
 

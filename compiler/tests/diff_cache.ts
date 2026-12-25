@@ -512,12 +512,74 @@ pub fn compute(x: Int) -> Int = { Mod.A.compute(x: x) + Mod.B.compute(x: x) + 77
       "cached invoice",
     );
 
+    // 10. Alternating --out dirs (o1 -> o2 -> o1) + truncated output repair
+    const altOut1 = join(workDir, "alt-out-1");
+    const altOut2 = join(workDir, "alt-out-2");
+    mkdirSync(altOut1, { recursive: true });
+    mkdirSync(altOut2, { recursive: true });
+    buildProject(binPath, coresProj, altOut1, coresCache, false);
+    // Truncate an output file in altOut1; warm build MUST repair it byte-identically!
+    writeFileSync(join(altOut1, "Billing.Ledger.mjs"), "");
+    buildProject(binPath, coresProj, altOut2, coresCache, false);
+    assertDirsByteEqual(altOut2, coresOut, "alternating out2 matches coresOut");
+    buildProject(binPath, coresProj, altOut1, coresCache, false);
+    assertDirsByteEqual(altOut1, coresOut, "alternating out1 repaired truncated file");
+
+    // 11. Deleting an imported module on warm build MUST fail (not silently hit stale cache!)
+    const delProj = join(workDir, "del-proj");
+    const delOut = join(workDir, "del-out");
+    const delCache = join(workDir, "del-cache");
+    mkdirSync(delOut, { recursive: true });
+    mkdirSync(delCache, { recursive: true });
+    writeFiles(delProj, {
+      "src/App/Lib.tt": `module App.Lib\nlevel L3\nrealm shared\npub fn x() -> Int = { 7 }\n`,
+      "src/App/Main.tt": `module App.Main\nlevel L3\nrealm shared\nimport App.Lib\npub export fn f() -> Int uses {} = { App.Lib.x() }\n`,
+    });
+    buildProject(binPath, delProj, delOut, delCache, false);
+    rmSync(join(delProj, "src/App/Lib.tt"), { force: true });
+    const delProc = runTautc(binPath, [
+      "build",
+      "--js",
+      "--json",
+      "--out",
+      delOut,
+      "--cache-dir",
+      delCache,
+      delProj,
+    ]);
+    const delFailed =
+      delProc.status !== 0 ||
+      (() => {
+        try {
+          return !JSON.parse(delProc.stdout.trim()).ok;
+        } catch {
+          return true;
+        }
+      })();
+    assert(delFailed, `warm build after deleting imported App.Lib MUST fail (got status=${delProc.status}, out=${delProc.stdout.slice(0, 200)})`);
+
+    // 12. Deleting an unimported module removes stale output files from outDir
+    const staleProj = join(workDir, "stale-proj");
+    const staleOut = join(workDir, "stale-out");
+    const staleCache = join(workDir, "stale-cache");
+    mkdirSync(staleOut, { recursive: true });
+    mkdirSync(staleCache, { recursive: true });
+    writeFiles(staleProj, {
+      "src/App/Keep.tt": `module App.Keep\nlevel L3\nrealm shared\npub export fn k() -> Int uses {} = { 1 }\n`,
+      "src/App/Drop.tt": `module App.Drop\nlevel L3\nrealm shared\npub export fn d() -> Int uses {} = { 2 }\n`,
+    });
+    buildProject(binPath, staleProj, staleOut, staleCache, false);
+    assert(existsSync(join(staleOut, "App.Drop.mjs")), "expected App.Drop.mjs before delete");
+    rmSync(join(staleProj, "src/App/Drop.tt"), { force: true });
+    buildProject(binPath, staleProj, staleOut, staleCache, false);
+    assert(!existsSync(join(staleOut, "App.Drop.mjs")), "stale App.Drop.mjs must be removed after module deletion");
+
     console.log(
       JSON.stringify(
         {
           status: "PASS",
           runtime: typeof Bun !== "undefined" ? `bun-${Bun.version}` : `node-${process.version}`,
-          tests: 9,
+          tests: 12,
           dagModules: 10,
           warmNoopMedianElapsedMs: Number(warmMedMs.toFixed(2)),
           warmNoopMedianWallMs: Number(warmWallMedMs.toFixed(2)),

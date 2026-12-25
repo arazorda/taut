@@ -383,6 +383,78 @@ fn clone_str_vec(xs: view Vec<str>) -> Vec<str> {
     out
 }
 
+fn has_line_comment(src: view str) -> bool {
+    let b: [u8] = src
+    let i: u64 = 0u64
+    let in_str: bool = false
+    while i < b.len() {
+        let ch: u8 = b[i]
+        if ch == 34u8 {
+            if i == 0u64 || b[i - 1u64] != 92u8 { in_str = !in_str }
+        } else if !in_str && ch == 45u8 && i + 1u64 < b.len() && b[i + 1u64] == 45u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn splice_uses_in_source(src: view str, fn_name: view str, uses_list: view Vec<str>) -> str {
+    // Build `uses { A, B }` clause string.
+    let uses_buf = std.bytes.Bytes.new()
+    uses_buf.push_str(" uses { ")
+    let ui: u64 = 0u64
+    while ui < uses_list.len() {
+        if ui > 0u64 { uses_buf.push_str(", ") }
+        uses_buf.push_str(uses_list[ui])
+        ui = ui + 1u64
+    }
+    uses_buf.push_str(" }")
+    let uses_clause: str = try { std.bytes.Bytes.into_str(move uses_buf)? } catch { std.Malformed { .. } => return src.to_owned() }
+
+    let needle: str = "fn ${fn_name}("
+    let sb: [u8] = src
+    let nb: [u8] = needle
+    if nb.len() > sb.len() { return src.to_owned() }
+    let limit: u64 = sb.len() - nb.len()
+    let pos: u64 = 0u64
+    while pos <= limit {
+        let j: u64 = 0u64
+        let ok: bool = true
+        while j < nb.len() {
+            if sb[pos + j] != nb[j] { ok = false; break }
+            j = j + 1u64
+        }
+        if ok && (pos == 0u64 || sb[pos - 1u64] == 10u8 || sb[pos - 1u64] == 32u8 || sb[pos - 1u64] == 9u8) {
+            // Find `=` or newline on this function header (before body `{`).
+            let scan: u64 = pos + nb.len()
+            let insert_at: u64 = sb.len()
+            while scan < sb.len() && sb[scan] != 10u8 {
+                if sb[scan] == 61u8 {
+                    let cut: u64 = scan
+                    while cut > pos && (sb[cut - 1u64] == 32u8 || sb[cut - 1u64] == 9u8) { cut = cut - 1u64 }
+                    insert_at = cut
+                    break
+                }
+                scan = scan + 1u64
+            }
+            if insert_at < sb.len() {
+                // Skip if `uses` already appears in the header slice.
+                let hdr: view str = src[pos..insert_at]
+                if !hdr.contains("uses ") {
+                    let out = std.bytes.Bytes.with_capacity(sb.len() + uses_clause.len() + 2u64)
+                    out.push_bytes(sb[0u64..insert_at])
+                    out.push_bytes(uses_clause)
+                    out.push_bytes(sb[insert_at..sb.len()])
+                    return try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => src.to_owned() }
+                }
+            }
+        }
+        pos = pos + 1u64
+    }
+    src.to_owned()
+}
+
 pub fn check_project_with_fix(
     root: view str,
     do_fix: bool,
@@ -665,18 +737,47 @@ pub fn check_project_with_fix(
         i = i + 1u64
     }
 
-    // 4. Format and atomically write modified files.
+    // 4. Format and atomically write modified files (preserving `--` comments in place!).
     let fixed_files: Vec<str> = Vec.new()
     i = 0u64
     while i < n {
         match asts[i] {
             .Some(ast) => {
-                let formatted: str = taut_syntax.format_module(ast)
-                if file_dirty[i] || formatted != contents[i] {
-                    let full_p: str = "${root}/${paths[i]}"
-                    std.sys.Fs.write_atomic(full_p, formatted)?
-                    contents[i] = formatted
-                    fixed_files.push(paths[i].clone())
+                if has_line_comment(contents[i]) {
+                    // Never discard user `--` comments via `format_module`.
+                    // Splice propagated private `uses { ... }` clauses in place.
+                    if file_dirty[i] {
+                        let mname_s: view str = mod_names[i]
+                        let updated_src: str = contents[i].clone()
+                        let pki: u64 = 0u64
+                        while pki < prop_order.len() {
+                            if prop_order[pki].1 == mname_s {
+                                let fnm_s: view str = prop_order[pki].2
+                                let key_s: str = "${mname_s}.${fnm_s}"
+                                match uses_map.get_view(key_s) {
+                                    .Some(full_u) => {
+                                        updated_src = splice_uses_in_source(updated_src, fnm_s, full_u)
+                                    },
+                                    .None => (),
+                                }
+                            }
+                            pki = pki + 1u64
+                        }
+                        if updated_src != contents[i] {
+                            let full_p: str = "${root}/${paths[i]}"
+                            std.sys.Fs.write_atomic(full_p, updated_src)?
+                            contents[i] = updated_src
+                            fixed_files.push(paths[i].clone())
+                        }
+                    }
+                } else {
+                    let formatted: str = taut_syntax.format_module(ast)
+                    if file_dirty[i] || formatted != contents[i] {
+                        let full_p: str = "${root}/${paths[i]}"
+                        std.sys.Fs.write_atomic(full_p, formatted)?
+                        contents[i] = formatted
+                        fixed_files.push(paths[i].clone())
+                    }
                 }
             },
             .None => (),

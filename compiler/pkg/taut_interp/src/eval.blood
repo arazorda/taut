@@ -1564,7 +1564,7 @@ fn Interp.eval_ctor(
     arg_vals: Vec<ValId>,
     rec_names: Vec<str>,
     is_record: bool,
-) -> Option<ValId> {
+) -> Option<ValId> fails { InterpTrap } {
     if (tag_name == "Ok" || tag_name == "Fail") && !is_record && arg_vals.len() == 1u64 {
         return .Some(rt.vp.mk_variant_tuple("Core.Outcome", 0u32, tag_name, arg_vals.view_of()))
     }
@@ -1574,12 +1574,113 @@ fn Interp.eval_ctor(
         .None => return .None,
     }
     let leaf: str = def_name_leaf(tag_name).to_owned()
+    // Coerce & validate variant payload types (domain bounds, opaque invariants, etc.).
+    let owner_leaf: str = def_name_leaf(owner).to_owned()
+    let owner_mod_len: u64 = if owner.len() > owner_leaf.len() + 1u64 { owner.len() - owner_leaf.len() - 1u64 } else { 0u64 }
+    let owner_mod: str = owner[0u64..owner_mod_len]
+    let tuple_tys: Vec<taut_typecheck.TypeId> = Vec.new()
+    let rec_fnames: Vec<str> = Vec.new()
+    let rec_ftys: Vec<taut_typecheck.TypeId> = Vec.new()
+    match rt.mod_by_name.get_view(owner_mod) {
+        .Some(omi_v) => {
+            let omi: u64 = omi_v.to_owned().to_u64()
+            let om: view taut_typecheck.ModuleEnv = rt.env.modules[omi]
+            let found_v: bool = false
+            let ai: u64 = 0u64
+            while ai < om.adt_ids.len() && !found_v {
+                let ad: view taut_typecheck.AdtInfo = rt.env.adts[om.adt_ids[ai].to_u64()]
+                if ad.name == owner_leaf {
+                    let vi: u64 = 0u64
+                    while vi < ad.variants.len() {
+                        let v: view taut_typecheck.VariantInfo = ad.variants[vi]
+                        if v.name == leaf {
+                            if is_record && v.is_record {
+                                let k: u64 = 0u64
+                                while k < v.field_names.len() && k < v.field_types.len() {
+                                    rec_fnames.push(v.field_names[k].clone())
+                                    rec_ftys.push(v.field_types[k])
+                                    k = k + 1u64
+                                }
+                            } else if !is_record && v.is_tuple {
+                                let k: u64 = 0u64
+                                while k < v.tuple_types.len() {
+                                    tuple_tys.push(v.tuple_types[k])
+                                    k = k + 1u64
+                                }
+                            }
+                            found_v = true
+                            break
+                        }
+                        vi = vi + 1u64
+                    }
+                }
+                ai = ai + 1u64
+            }
+            let ei: u64 = 0u64
+            while ei < om.error_ids.len() && !found_v {
+                let er: view taut_typecheck.ErrorInfo = rt.env.errors[om.error_ids[ei].to_u64()]
+                if er.name == owner_leaf {
+                    let vi: u64 = 0u64
+                    while vi < er.variants.len() {
+                        let v: view taut_typecheck.VariantInfo = er.variants[vi]
+                        if v.name == leaf {
+                            if is_record && v.is_record {
+                                let k: u64 = 0u64
+                                while k < v.field_names.len() && k < v.field_types.len() {
+                                    rec_fnames.push(v.field_names[k].clone())
+                                    rec_ftys.push(v.field_types[k])
+                                    k = k + 1u64
+                                }
+                            } else if !is_record && v.is_tuple {
+                                let k: u64 = 0u64
+                                while k < v.tuple_types.len() {
+                                    tuple_tys.push(v.tuple_types[k])
+                                    k = k + 1u64
+                                }
+                            }
+                            found_v = true
+                            break
+                        }
+                        vi = vi + 1u64
+                    }
+                }
+                ei = ei + 1u64
+            }
+        },
+        .None => {},
+    }
     if is_record {
-        .Some(rt.vp.mk_variant_record(owner, 0u32, leaf, rec_names.view_of(), arg_vals.view_of()))
+        let coerced_args: Vec<ValId> = Vec.with_capacity(arg_vals.len())
+        let ri: u64 = 0u64
+        while ri < arg_vals.len() {
+            let av: ValId = arg_vals[ri]
+            let rname: view str = rec_names[ri]
+            let fj: u64 = 0u64
+            while fj < rec_fnames.len() {
+                if rec_fnames[fj] == rname {
+                    av = rt.coerce_val_to_ty(av, rec_ftys[fj])?
+                    break
+                }
+                fj = fj + 1u64
+            }
+            coerced_args.push(av)
+            ri = ri + 1u64
+        }
+        .Some(rt.vp.mk_variant_record(owner, 0u32, leaf, rec_names.view_of(), coerced_args.view_of()))
     } else if arg_vals.len() == 0u64 {
         .Some(rt.vp.mk_variant_nullary(owner, 0u32, leaf))
     } else {
-        .Some(rt.vp.mk_variant_tuple(owner, 0u32, leaf, arg_vals.view_of()))
+        let coerced_args: Vec<ValId> = Vec.with_capacity(arg_vals.len())
+        let ti: u64 = 0u64
+        while ti < arg_vals.len() {
+            let av: ValId = arg_vals[ti]
+            if ti < tuple_tys.len() {
+                av = rt.coerce_val_to_ty(av, tuple_tys[ti])?
+            }
+            coerced_args.push(av)
+            ti = ti + 1u64
+        }
+        .Some(rt.vp.mk_variant_tuple(owner, 0u32, leaf, coerced_args.view_of()))
     }
 }
 
@@ -1802,6 +1903,15 @@ fn Interp.eval_hof(
         let isig = rt.eval_expr(ie, env_id, false)?
         if isig.kind != 0u8 { return isig }
         let acc: ValId = isig.val
+        let acc_dom_opt: Option<(u32, str, u32)> = match rt.vp.vals[acc.raw.to_u64()] {
+            Value.Domain { def_name, def_id, .. } => {
+                match rt.domain_by_qname.get_view_str(def_name) {
+                    .Some(dv) => .Some((dv.to_owned(), def_name.clone(), def_id)),
+                    .None => .None,
+                }
+            },
+            _ => .None,
+        }
         let ssig = rt.eval_expr(se, env_id, false)?
         if ssig.kind != 0u8 { return ssig }
         let cl_idx: u32 = match rt.vp.vals[ssig.val.raw.to_u64()] {
@@ -1823,7 +1933,15 @@ fn Interp.eval_hof(
             ca.push(rt.vp.id_at(arr_r, i))
             let rs = rt.call_closure(cl_idx, ca)?
             if rs.kind != 0u8 { return rs }
-            acc = rs.val
+            let next_acc: ValId = match acc_dom_opt {
+                .Some((didx, dname, ddef)) => {
+                    let inner: ValId = unwrap_domain(rt.vp, rs.val)
+                    rt.check_domain_invs(didx, inner)?
+                    rt.vp.mk_domain(dname, ddef, inner)
+                },
+                .None => rs.val,
+            }
+            acc = next_acc
             i = i + 1u32
             if check_inv {
                 rt.check_fold_inv(inv_expr, inv_params, env_id, acc, i)?
@@ -1881,38 +1999,44 @@ fn Interp.eval_expr(
         CoreExpr.LitStr { val } => sig_ok(rt.vp.mk_text(val)),
         CoreExpr.Unreachable => fail InterpTrap.new(TrapKind.Unreachable, "UnreachableExecuted"),
         CoreExpr.LitInt { raw } => {
+            let ety: taut_typecheck.TypeId = if expr_id.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
+                rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[expr_id.raw.to_u64()]
+            } else {
+                taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+            }
+            let eff_ty: taut_typecheck.TypeId = ety
+            if eff_ty.raw != taut_typecheck.NO_TYPE {
+                match rt.env.pool.kind(eff_ty) {
+                    taut_typecheck.TypeKind.Domain { def, .. } => {
+                        match rt.env.pool.get_domain_meta(def) {
+                            .Some(dm) => { eff_ty = dm.base_ty },
+                            .None => {},
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            // WrapInt32 stays wrapping 32-bit even inside contracts (`First.wrap_req`!).
+            if eff_ty.raw != taut_typecheck.NO_TYPE {
+                match rt.env.pool.kind(eff_ty) {
+                    taut_typecheck.TypeKind.WrapInt32 => {
+                        let bi: taut_base.BigInt = parse_big_lit(raw)?
+                        let m: taut_base.BigInt = taut_base.BigInt.from_u64(4294967296u64)
+                        let r: taut_base.BigInt = try { bi.div_rem_trunc(m)?.r } catch { std.Overflow { .. } => taut_base.BigInt.zero() }
+                        let v: i64 = try { r.to_i64_checked()? } catch { std.Overflow { .. } => 0i64 }
+                        if v >= 2147483648i64 { v = v - 4294967296i64 }
+                        if v < -2147483648i64 { v = v + 4294967296i64 }
+                        return sig_ok(rt.vp.mk_wrap32(v.to_i32()))
+                    },
+                    _ => {},
+                }
+            }
             if rt.in_contract {
                 sig_ok(rt.vp.mk_math_int(parse_big_lit(raw)?))
             } else {
-                let ety: taut_typecheck.TypeId = if expr_id.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
-                    rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[expr_id.raw.to_u64()]
-                } else {
-                    taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
-                }
-                let eff_ty: taut_typecheck.TypeId = ety
-                if eff_ty.raw != taut_typecheck.NO_TYPE {
-                    match rt.env.pool.kind(eff_ty) {
-                        taut_typecheck.TypeKind.Domain { def, .. } => {
-                            match rt.env.pool.get_domain_meta(def) {
-                                .Some(dm) => { eff_ty = dm.base_ty },
-                                .None => {},
-                            }
-                        },
-                        _ => {},
-                    }
-                }
                 if eff_ty.raw != taut_typecheck.NO_TYPE {
                     match rt.env.pool.kind(eff_ty) {
                         taut_typecheck.TypeKind.BigInt => return sig_ok(rt.vp.mk_bigint(parse_big_lit(raw)?)),
-                        taut_typecheck.TypeKind.WrapInt32 => {
-                            let bi: taut_base.BigInt = parse_big_lit(raw)?
-                            let m: taut_base.BigInt = taut_base.BigInt.from_u64(4294967296u64)
-                            let r: taut_base.BigInt = try { bi.div_rem_trunc(m)?.r } catch { std.Overflow { .. } => taut_base.BigInt.zero() }
-                            let v: i64 = try { r.to_i64_checked()? } catch { std.Overflow { .. } => 0i64 }
-                            if v >= 2147483648i64 { v = v - 4294967296i64 }
-                            if v < -2147483648i64 { v = v + 4294967296i64 }
-                            return sig_ok(rt.vp.mk_wrap32(v.to_i32()))
-                        },
                         taut_typecheck.TypeKind.Int32 => return sig_ok(rt.vp.mk_int32(parse_i64_lit(raw)?)),
                         _ => {},
                     }
@@ -1925,6 +2049,26 @@ fn Interp.eval_expr(
             if rt.in_contract {
                 sig_ok(rt.vp.mk_math_dec(coeff, sc))
             } else {
+                let dty: taut_typecheck.TypeId = if expr_id.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
+                    rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[expr_id.raw.to_u64()]
+                } else {
+                    taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+                }
+                let eff_dty: taut_typecheck.TypeId = dty
+                if eff_dty.raw != taut_typecheck.NO_TYPE {
+                    match rt.env.pool.kind(eff_dty) {
+                        taut_typecheck.TypeKind.Domain { def, .. } => {
+                            match rt.env.pool.get_domain_meta(def) {
+                                .Some(dm) => { eff_dty = dm.base_ty },
+                                .None => {},
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                if eff_dty.raw != taut_typecheck.NO_TYPE && taut_typecheck.is_decimal_big_ty(rt.env.pool, eff_dty) {
+                    return sig_ok(rt.vp.mk_dec_big(coeff, sc))
+                }
                 try {
                     let ci: i64 = coeff.to_i64_checked()?
                     if ci >= -9007199254740991i64 && ci <= 9007199254740991i64 {
@@ -1962,7 +2106,7 @@ fn Interp.eval_expr(
                 },
                 .None => {},
             }
-            match rt.eval_ctor(rt.cur_mod_idx, name, Vec.new(), Vec.new(), false) {
+            match rt.eval_ctor(rt.cur_mod_idx, name, Vec.new(), Vec.new(), false)? {
                 .Some(cv) => return sig_ok(cv),
                 .None => {},
             }
@@ -1975,7 +2119,7 @@ fn Interp.eval_expr(
                     match rt.resolve_named_const("RoundingMode", nm) { .Some(rv) => return sig_ok(rv), .None => {} }
                 }
                 match rt.lookup_local(env_id, nm) { .Some(v) => return sig_ok(v), .None => {} }
-                match rt.eval_ctor(rt.cur_mod_idx, nm, Vec.new(), Vec.new(), false) { .Some(cv) => return sig_ok(cv), .None => {} }
+                match rt.eval_ctor(rt.cur_mod_idx, nm, Vec.new(), Vec.new(), false)? { .Some(cv) => return sig_ok(cv), .None => {} }
             }
             if segs.len() >= 2u64 {
                 let ns: str = segs[0u64].clone()
@@ -2014,7 +2158,7 @@ fn Interp.eval_expr(
                 }
                 // Local ADT qualified variant (`Color.Red`)
                 let qtag: str = "${segs[0u64]}.${mem}"
-                match rt.eval_ctor(rt.cur_mod_idx, qtag, Vec.new(), Vec.new(), false) { .Some(cv) => return sig_ok(cv), .None => {} }
+                match rt.eval_ctor(rt.cur_mod_idx, qtag, Vec.new(), Vec.new(), false)? { .Some(cv) => return sig_ok(cv), .None => {} }
             }
             fail InterpTrap.new(TrapKind.TypeError, "Unknown path")
         },
@@ -2147,7 +2291,7 @@ fn Interp.eval_expr(
                         vals.push(fv_sig.val)
                         fi = fi + 1u32
                     }
-                    match rt.eval_ctor(rt.cur_mod_idx, sname, vals, names, true) {
+                    match rt.eval_ctor(rt.cur_mod_idx, sname, vals, names, true)? {
                         .Some(cv) => sig_ok(cv),
                         .None => fail InterpTrap.new(TrapKind.TypeError, "Unknown struct/variant '${sname}'"),
                     }
@@ -2231,7 +2375,7 @@ fn Interp.eval_expr(
                         .None => {},
                     }
                     let qtag: str = "${name}.${field}"
-                    match rt.eval_ctor(rt.cur_mod_idx, qtag, Vec.new(), Vec.new(), false) {
+                    match rt.eval_ctor(rt.cur_mod_idx, qtag, Vec.new(), Vec.new(), false)? {
                         .Some(cv) => return sig_ok(cv),
                         .None => {},
                     }
@@ -2747,7 +2891,7 @@ fn Interp.eval_call_core(
                     let empty_t: Vec<taut_typecheck.TypeId> = Vec.new()
                     let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, empty_n, empty_t)?
                     if aborted { return ab_sig }
-                    match rt.eval_ctor(rt.cur_mod_idx, qtag, vals, Vec.new(), false) {
+                    match rt.eval_ctor(rt.cur_mod_idx, qtag, vals, Vec.new(), false)? {
                         .Some(cv) => return sig_ok(cv),
                         .None => {},
                     }
@@ -2762,7 +2906,7 @@ fn Interp.eval_call_core(
                 let empty_t: Vec<taut_typecheck.TypeId> = Vec.new()
                 let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, empty_n, empty_t)?
                 if aborted { return ab_sig }
-                match rt.eval_ctor(rt.cur_mod_idx, nm, vals, Vec.new(), false) {
+                match rt.eval_ctor(rt.cur_mod_idx, nm, vals, Vec.new(), false)? {
                     .Some(cv) => return sig_ok(cv),
                     .None => {},
                 }
@@ -2804,7 +2948,7 @@ fn Interp.eval_call_core(
                 let empty_t: Vec<taut_typecheck.TypeId> = Vec.new()
                 let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, empty_n, empty_t)?
                 if aborted { return ab_sig }
-                match rt.eval_ctor(rt.cur_mod_idx, qtag, vals, Vec.new(), false) {
+                match rt.eval_ctor(rt.cur_mod_idx, qtag, vals, Vec.new(), false)? {
                     .Some(cv) => return sig_ok(cv),
                     .None => {},
                 }
@@ -2849,7 +2993,7 @@ fn Interp.eval_call_core(
             let empty_t: Vec<taut_typecheck.TypeId> = Vec.new()
             let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, empty_n, empty_t)?
             if aborted { return ab_sig }
-            match rt.eval_ctor(rt.cur_mod_idx, name, vals, Vec.new(), false) {
+            match rt.eval_ctor(rt.cur_mod_idx, name, vals, Vec.new(), false)? {
                 .Some(cv) => return sig_ok(cv),
                 .None => fail InterpTrap.new(TrapKind.TypeError, "UnknownFunction '${name}'"),
             }
