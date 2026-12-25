@@ -1060,4 +1060,70 @@ pub fn f(xs: Array(Int), y: Y) -> Int requires Array.sum_by(xs, fn(x) => x + y.n
     expect(a6LvlMeta.length).toBeGreaterThan(0);
     expect(a6LvlMeta[0]!.blockReasons).toContain("LevelDowngraded");
   });
+
+  test("#185 regressions: complete report inventory (omitted private callee) & transitive nominal defs (D.max / LetDecl)", async () => {
+    const { typecheckProgram } = await import("../../0a-kernel/src/typecheck.ts");
+    const { verifyProgram } = await import("../src/vcgen.ts");
+
+    // 1. Omitting private helper `h` from a reused ModuleVerificationReport triggers `StaleLock`
+    const callerSrc = `module Demo.PrivOmit\nlevel L3\nrealm shared\nfn h(x: Int) -> Int ensures outcome == Ok(x) = x\n@complete\npub fn f(x: Int) -> Int ensures outcome == Ok(x) = h(x: x)\n`;
+    const cGood = compile(callerSrc);
+    const cBad = compile(callerSrc.replace(" = x\n", " = 0\n"));
+    const rGood = await verifyModule(cGood);
+    const partial = { ...rGood, functions: rGood.functions.filter((r) => r.fnName !== "h") };
+    const omitDiff = await diffContracts(
+      { checkedModule: cGood, verificationReport: rGood },
+      { checkedModule: cBad, verificationReport: partial },
+    );
+    expect(omitDiff.verdict).toBe("BLOCKED");
+    expect(omitDiff.functions[0]!.blockReasons).toContain("StaleLock");
+
+    // 2. Imported nominal type range (`Box { d: Lib.D }`), result invariant, and `Lib.cap -> lim -> D.max`
+    const checkProg = async (app: string, lib: string) => {
+      const program = typecheckProgram([
+        parseModule(`module Demo.Lib\nlevel L3\nrealm shared\n${lib}\n`),
+        parseModule(`module Demo.App\nlevel L3\nrealm shared\nimport Demo.Lib\n${app}\n`),
+      ]);
+      const reports = await verifyProgram(program);
+      return {
+        checkedModule: program.modules.get("Demo.App")!,
+        moduleMap: program.modules,
+        verificationReport: reports.get("Demo.App")!,
+      };
+    };
+
+    const dom1 = `pub domain D = Int in 0..=1`;
+    const boxApp = `pub struct Box { d: Lib.D }\n@complete\npub fn f(b: Box) -> Int ensures outcome == Ok(0) = 0`;
+    const boxDiff = await diffContracts(
+      await checkProg(boxApp, dom1),
+      await checkProg(boxApp, dom1.replace("0..=1", "0..=2")),
+    );
+    expect(boxDiff.verdict).toBe("BLOCKED");
+    expect(boxDiff.functions[0]!.blockReasons).toContain("ContractDepChanged");
+
+    const capInv = `${dom1} invariant self == 1\n@complete\npub fn cap(x: Int) -> D ensures outcome == Ok(1) = 1`;
+    const useCap = `@complete\npub fn f(x: Int) -> Int requires Lib.cap(x: x) == 1 ensures outcome == Ok(x) = x`;
+    const capInvDiff = await diffContracts(
+      await checkProg(useCap, capInv),
+      await checkProg(useCap, capInv.replace("self == 1", "self >= 0")),
+    );
+    expect(capInvDiff.verdict).toBe("BLOCKED");
+    expect(capInvDiff.functions[0]!.blockReasons).toContain("ContractDepChanged");
+
+    const capMax = `${dom1}\nfn lim(x: Int) -> D ensures outcome == Ok(D.max) = D.max\n@complete\npub fn cap(x: Int) -> D ensures outcome == Ok(lim(x: x)) = lim(x: x)`;
+    const appMax = `@complete\npub fn f(x: Int) -> Int requires x <= 1 || Lib.cap(x: x) != 1 ensures outcome == Ok(x) = x`;
+    const capMaxDiff = await diffContracts(
+      await checkProg(appMax, capMax),
+      await checkProg(appMax, capMax.replace("0..=1", "0..=2")),
+    );
+    expect(capMaxDiff.verdict).toBe("BLOCKED");
+    expect(capMaxDiff.functions[0]!.blockReasons).toContain("ContractDepChanged");
+
+    // 3. Local top-level `LetDecl` referencing `D.max` inside a contract helper changes `contractDepsHash`
+    const letApp = (hi: number) =>
+      compile(`module Demo.LetDep\nlevel L3\nrealm shared\npub domain D = Int in 0..=${hi}\nlet lim: D = D.max\nfn cap(x: Int) -> D ensures outcome == Ok(lim) = lim\n@complete\npub fn f(x: D) -> Int requires x <= cap(x: 0) ensures outcome == Ok(0) = 0\n`);
+    const lock1 = buildModuleLock({ checkedModule: letApp(1) });
+    const lock2 = buildModuleLock({ checkedModule: letApp(2) });
+    expect(lock1.functions["f"]!.contractDepsHash).not.toBe(lock2.functions["f"]!.contractDepsHash);
+  });
 });
