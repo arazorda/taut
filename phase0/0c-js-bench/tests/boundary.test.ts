@@ -2120,3 +2120,410 @@ pub export fn calc(line: OrderLine, rate: Rate, round_up: Bool) -> Price
     }
   });
 });
+
+// ============================================================================
+// 7. Phase 0C Final Freeze Polish (#136: N1–N5 & Should-Fixes)
+// ============================================================================
+
+describe("Phase 0C Final Freeze Polish (#136)", () => {
+  test("N1 & N2: Recursive egress keeps parent/child cases isolated & deduplicates _OutIter* classes across roots", async () => {
+    const src = `
+module Freeze.N1N2
+level L0
+realm shared
+import Core.Array
+
+pub type Opt(a) = | None | Some(a)
+pub struct Node { id: Int, kids: Array(Node) }
+pub type Json =
+  | Null
+  | Num(Int)
+  | Arr(Array(Json))
+  | Obj { entries: Array((Text, Json)) }
+pub struct Tree { v: Int, l: Opt(Tree), r: Opt(Tree) }
+
+pub export fn make_node(x: Int) -> Node uses {} = {
+  Node { id: x, kids: [Node { id: x + 1, kids: [] }, Node { id: x + 2, kids: [] }] }
+}
+pub export fn find_node(x: Int) -> Opt(Node) uses {} = {
+  Some(Node { id: x, kids: [Node { id: x + 9, kids: [] }] })
+}
+pub export fn make_json(x: Int) -> Json uses {} = {
+  Arr([Num(x), Null, Obj { entries: [("k", Num(2))] }])
+}
+pub export fn make_tree(x: Int) -> Tree uses {} = {
+  Tree { v: x, l: Some(Tree { v: 2, l: None, r: None }), r: None }
+}
+pub export fn nested_opt(x: Int) -> Opt(Opt(Int)) uses {} = {
+  Some(Some(x))
+}
+`;
+    const { mod } = await compileAndLoad(src);
+    expect(JSON.parse(JSON.stringify((mod.make_node as (x: number) => { value: unknown })(1).value))).toEqual({
+      id: 1,
+      kids: [{ id: 2, kids: [] }, { id: 3, kids: [] }],
+    });
+    expect(JSON.parse(JSON.stringify((mod.find_node as (x: number) => { value: unknown })(1).value))).toEqual({
+      tag: "Some",
+      value: { id: 1, kids: [{ id: 10, kids: [] }] },
+    });
+    expect(JSON.parse(JSON.stringify((mod.make_json as (x: number) => { value: unknown })(7).value))).toEqual({
+      tag: "Arr",
+      value: [{ tag: "Num", value: 7 }, { tag: "Null" }, { tag: "Obj", entries: [["k", { tag: "Num", value: 2 }]] }],
+    });
+    expect(JSON.parse(JSON.stringify((mod.make_tree as (x: number) => { value: unknown })(1).value))).toEqual({
+      v: 1,
+      l: { tag: "Some", value: { v: 2, l: { tag: "None" }, r: { tag: "None" } } },
+      r: { tag: "None" },
+    });
+    expect(JSON.parse(JSON.stringify((mod.nested_opt as (x: number) => { value: unknown })(42).value))).toEqual({
+      tag: "Some",
+      value: { tag: "Some", value: 42 },
+    });
+  });
+
+  test("N3: Type-driven BigInt contracts avoid 3n != 3 and enforce callee requires & return domain/invariant", async () => {
+    const util = parseModule(`
+module FreezeUtil
+level L0
+realm shared
+
+pub fn inc(x: Int) -> Int uses {} = { x + 1 }
+`);
+    const main = parseModule(`
+module Freeze.N3
+level L0
+realm shared
+import FreezeUtil
+
+pub domain Small = Int in 0..=10
+fn sm(x: Int) -> Small uses {} = { Small.from_int(x) }
+fn pos(x: Int) -> Int uses {} requires x > 0 = { x }
+
+pub struct S {
+  v: Int,
+} invariant (if self.v > 0 { self.v + 1 } else { 0 }) != 3
+
+pub export fn req_if(x: Int) -> Int
+  uses {}
+  requires (if x > 0 { x + 1 } else { x }) != 3
+= { x }
+
+pub export fn req_imp(x: Int) -> Int
+  uses {}
+  requires FreezeUtil.inc(x: x) != 3
+= { x }
+
+pub export fn req_match(x: Int) -> Int
+  uses {}
+  requires (match x { 0 => 0, _ => x + 1 }) != 3
+= { x }
+
+pub export fn mk_s(x: Int) -> S uses {} = { S { v: x } }
+pub export fn req_sm(x: Int) -> Int uses {} requires sm(x: x) >= 0 = { x }
+pub export fn req_pos(x: Int) -> Int uses {} requires pos(x: x) < 5 = { x }
+`);
+    const prog = typecheckProgram([util, main]);
+    const out = compileProgram(prog).get("Freeze.N3")!;
+    const mod = (await import(`data:text/javascript;base64,${Buffer.from(out.js, "utf8").toString("base64")}`)) as Record<
+      string,
+      (x: unknown) => { ok: boolean; error?: { kind: string } }
+    >;
+
+    expect(mod.req_if!(2).ok).toBe(false);
+    expect(mod.req_if!(3).ok).toBe(true);
+    expect(mod.req_imp!(2).ok).toBe(false);
+    expect(mod.req_imp!(3).ok).toBe(true);
+    expect(mod.req_match!(2).ok).toBe(false);
+    expect(mod.req_match!(3).ok).toBe(true);
+    expect(() => mod.mk_s!(2)).toThrow();
+    expect(mod.mk_s!(3).ok).toBe(true);
+    expect(mod.req_sm!(100).ok).toBe(false);
+    expect(mod.req_sm!(5).ok).toBe(true);
+    expect(mod.req_pos!(-3).ok).toBe(false);
+    expect(mod.req_pos!(3).ok).toBe(true);
+  });
+
+  test("N4: Qualified ErrorSet instanceof and imported lets/domain bounds in contracts", async () => {
+    const money = parseModule(`
+module A.Money
+level L0
+realm shared
+
+pub domain Usd = Int in 0..=10
+pub error Bad = | Neg | Big { n: Int }
+pub let lim: Int = 7
+pub fn chk(x: Int) -> Int fails Bad uses {} = { if x < 0 { fail Neg } x }
+`);
+    const app = parseModule(`
+module Freeze.N4
+level L0
+realm shared
+import A.Money
+
+pub error Bad = | Zero
+fn g(x: Int) -> Int fails { Money.Bad, Bad } uses {} = {
+  if x == 0 { fail Zero }
+  Money.chk(x: x)?
+}
+pub export fn run_err(x: Int) -> Int uses {} = {
+  try { g(x: x)? } catch {
+    Neg => -1,
+    Big { n } => n,
+    Zero => 0,
+  }
+}
+pub export fn req_lim(x: Int) -> Int uses {} requires x < Money.lim = { x }
+pub export fn req_max(u: Money.Usd) -> Money.Usd uses {} requires u < Money.Usd.max = { u }
+`);
+    const out = compileProgram(typecheckProgram([money, app])).get("Freeze.N4")!;
+    const mod = (await import(`data:text/javascript;base64,${Buffer.from(out.js, "utf8").toString("base64")}`)) as Record<
+      string,
+      (x: number) => { ok: boolean; value?: number }
+    >;
+
+    expect(mod.run_err!(5)).toMatchObject({ ok: true, value: 5 });
+    expect(mod.run_err!(0)).toMatchObject({ ok: true, value: 0 });
+    expect(mod.run_err!(-5)).toMatchObject({ ok: true, value: -1 });
+    expect(mod.req_lim!(3).ok).toBe(true);
+    expect(mod.req_lim!(7).ok).toBe(false);
+    expect(mod.req_max!(3).ok).toBe(true);
+    expect(mod.req_max!(10).ok).toBe(false);
+  });
+
+  test("N5: Fields named `constructor` succeed on structs, records, ADTs, and errors", async () => {
+    const src = `
+module Freeze.N5
+level L0
+realm shared
+
+pub struct S { constructor: Int }
+pub type V = | A { constructor: Int } | B
+pub error E = | Bad { constructor: Int }
+
+pub export fn st(x: Int) -> S uses {} = { S { constructor: x } }
+pub export fn rec(x: Int) -> { constructor: Int } uses {} = { { constructor: x } }
+pub export fn ad(x: Int) -> V uses {} = { A { constructor: x } }
+pub export fn er(x: Int) -> Int fails E uses {} = { fail Bad { constructor: x } }
+`;
+    const { mod } = await compileAndLoad(src);
+    expect((mod.st as (x: number) => { ok: true; value: { constructor: number } })(1).value.constructor).toBe(1);
+    expect((mod.rec as (x: number) => { ok: true; value: { constructor: number } })(2).value.constructor).toBe(2);
+    expect((mod.ad as (x: number) => { ok: true; value: { tag: string; constructor: number } })(3).value.constructor).toBe(3);
+    expect((mod.er as (x: number) => { ok: false; error: { details: { constructor: number } } })(4).error.details.constructor).toBe(4);
+  });
+
+  test("Should-Fixes: CBV fold/compare, exact trap kinds, _inInt export clash, A.B vs A_B, .d.ts shadowing, iterative eq, BigInt byte cap", async () => {
+    // 1. CBV eval order on Array.fold & Text.compare_scalar
+    const cbvSrc = `
+module Freeze.Cbv
+level L0
+realm shared
+import Core.Array
+import Core.Text
+
+pub error E = | Boom
+fn f() -> Int fails E uses {} = { fail Boom }
+fn t() -> Text fails E uses {} = { fail Boom }
+fn tz(z: Int) -> Text uses {} = { if 1 / z > 0 { "a" } else { "b" } }
+fn xs(z: Int) -> Array(Int) uses {} = { [1 / z] }
+pub export fn fo(z: Int) -> Int fails E uses {} = { Array.fold(xs(z: z), init: f()?, step: fn(a, x) => a + x) }
+pub export fn cs(z: Int) -> Int fails E uses {} = { Text.compare_scalar(lhs: tz(z: z), rhs: t()?) }
+pub export fn cu(z: Int) -> Int fails E uses {} = { Text.compare_utf16(lhs: tz(z: z), rhs: t()?) }
+`;
+    const cbvMod = (await compileAndLoad(cbvSrc)).mod;
+    for (const fnName of ["fo", "cs", "cu"]) {
+      let kind = "";
+      try { (cbvMod[fnName] as (z: number) => unknown)(0); } catch (e) { kind = (e as { kind?: string }).kind ?? ""; }
+      expect(kind).toBe("DivByZero");
+    }
+
+    // 2. Cold trap-kind precision: IntOverflow / DecimalOverflow vs DomainBoundViolation
+    const trapSrc = `
+module Freeze.Traps
+level L0
+realm shared
+
+pub domain D = Int in 0..=100
+pub domain M = Decimal53(2) in 0.00d..=100.00d
+pub export fn b(x: Int) -> D uses {} = { D.from_int(x + 1) }
+pub export fn d(x: Decimal53(2)) -> M uses {} = { M.from_decimal(x + x) }
+`;
+    const trapMod = (await compileAndLoad(trapSrc)).mod;
+    const trapKindOf = (fn: () => unknown): string => {
+      try { fn(); return ""; } catch (e) { return (e as { kind?: string }).kind ?? ""; }
+    };
+    expect(trapKindOf(() => (trapMod.b as (x: number) => unknown)(9007199254740991))).toBe("IntOverflow");
+    expect(trapKindOf(() => (trapMod.b as (x: number) => unknown)(200))).toBe("DomainBoundViolation");
+    expect(trapKindOf(() => (trapMod.d as (x: string) => unknown)("90071992547409.91"))).toBe("DecimalOverflow");
+
+    // 3. Underscore export name `_inInt` never clashes with runtime helper
+    const underSrc = `
+module Freeze.Under
+level L0
+realm shared
+import Core.Array
+
+pub struct S { a: Int, b: Array(Int) }
+pub export fn _inInt(x: S) -> Int uses {} = { x.a + 1 }
+`;
+    const underMod = (await compileAndLoad(underSrc)).mod;
+    expect((underMod._inInt as (x: unknown) => unknown)({ a: 1, b: [] })).toMatchObject({ ok: true, value: 2 });
+
+    // 4. Injective module prefix: A.B vs A_B
+    const abDot = parseModule(`module A.B\nlevel L0\nrealm shared\npub struct R { a: Int }\npub fn m(x: Int) -> R uses {} = { R { a: x } }`);
+    const abUnd = parseModule(`module A_B\nlevel L0\nrealm shared\npub struct R { b: Int }\npub fn m(x: Int) -> R uses {} = { R { b: x } }`);
+    const abMain = parseModule(`module Freeze.AB\nlevel L0\nrealm shared\nimport A.B\nimport A_B\npub export fn f(x: Int) -> Int uses {} = { B.m(x: x).a + A_B.m(x: x).b }`);
+    const abOut = compileProgram(typecheckProgram([abDot, abUnd, abMain])).get("Freeze.AB")!;
+    const abMod = (await import(`data:text/javascript;base64,${Buffer.from(abOut.js, "utf8").toString("base64")}`)) as { f: (x: number) => unknown };
+    expect(abMod.f(10)).toMatchObject({ ok: true, value: 20 });
+
+    // 5. BigInt string byte cap + iterative _tautEq on 100k list
+    const biSrc = `
+module Freeze.BI
+level L0
+realm shared
+import Core.Array
+
+pub export fn big(xs: Array(BigInt)) -> Int uses {} = { Array.len(xs) }
+pub type Lst = | End | Cons(Int, Lst)
+fn go(n: Int, acc: Lst) -> Lst uses {} = { if n == 0 { acc } else { go(n: n - 1, acc: Cons(n, acc)) } }
+pub export fn eq(n: Int) -> Bool uses {} = { go(n: n, acc: End) == go(n: n, acc: End) }
+`;
+    const biMod = (await compileAndLoad(biSrc)).mod;
+    const hugeStr = "9".repeat(1024);
+    expect((biMod.big as (xs: string[]) => { ok: boolean; error?: { kind: string } })(Array(20_000).fill(hugeStr))).toMatchObject({
+      ok: false,
+      error: { kind: "Taut.Boundary.ByteLimitExceeded" },
+    });
+    expect((biMod.eq as (n: number) => unknown)(100_000)).toMatchObject({ ok: true, value: true });
+
+    // 6. .d.ts shadowing (`Record`, `Readonly`) and colliding param escaping (`string`, `string_`)
+    const dtsSrc = `
+module Freeze.Dts
+level L0
+realm shared
+
+pub struct Record { a: Int }
+pub struct Readonly { b: Int }
+pub error E = | Nope
+pub export fn f(r: Record, ro: Readonly, string: Int, string_: Int) -> (Record, Readonly) fails E uses {} = { (r, ro) }
+`;
+    const dtsOut = compileModule(typecheckModule(parseModule(dtsSrc)));
+    const dir = mkdtempSync(join(tmpdir(), "taut-0c-s4-"));
+    try {
+      const p = join(dir, "s4.d.ts");
+      writeFileSync(p, dtsOut.dts, "utf8");
+      execFileSync("bunx", ["tsc", "--noEmit", "--strict", p], { stdio: "pipe" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("N3 residual (#150): FieldExpr on call result, let-bound call result, and destructured tuple bindings never mix 3n === 3", async () => {
+    const utilAst = parseModule(`
+module Util
+level L0
+realm shared
+
+pub fn inc(x: Int) -> Int uses {} = { x + 1 }
+`);
+    const pdAst = parseModule(`
+module Freeze.C3
+level L0
+realm shared
+import Util
+import Core.Array
+
+pub struct S { v: Int }
+fn mk(x: Int) -> S uses {} = { S { v: x + 1 } }
+
+pub export fn a(x: Int) -> Int uses {} requires (if x > 0 { x + 1 } else { x }) == 3 = { x }
+pub export fn b(x: Int) -> Int uses {} requires (x + 1, 2).0 == 3 = { x }
+pub export fn c(x: Int) -> Int uses {} requires mk(x: x).v == 3 = { x }
+pub export fn d(x: Int) -> Int uses {} requires Util.inc(x: x) == 3 = { x }
+pub export fn e(x: Int) -> Int uses {} requires { let y = x + 1
+  y } == 3 = { x }
+pub export fn f(x: Int) -> Int uses {} requires (match x { 0 => 0, _ => x + 1 }) == 3 = { x }
+pub export fn g(x: Int) -> Int uses {} requires [x + 1, 2][0] == 3 = { x }
+pub export fn h(x: Int) -> Int uses {} requires { let s = mk(x: x)
+  s.v == 3 } = { x }
+pub export fn i(x: Int) -> Int uses {} requires { let (p, q) = (x + 1, x)
+  p == 3 } = { x }
+`);
+    const prog = typecheckProgram([utilAst, pdAst]);
+    const art = compileProgram(prog);
+    const dir = mkdtempSync(join(tmpdir(), "taut-0c-c3-"));
+    try {
+      writeFileSync(join(dir, "Util.mjs"), art.get("Util")!.js, "utf8");
+      writeFileSync(join(dir, "C3.mjs"), art.get("Freeze.C3")!.js.replaceAll("./Util.js", "./Util.mjs"), "utf8");
+      const mod = (await import(join(dir, "C3.mjs"))) as Record<string, (x: number) => { ok: boolean; value?: number; error?: { kind: string } }>;
+      for (const k of "abcdefghi") {
+        expect(mod[k]!(2)).toMatchObject({ ok: true, value: 2 });
+        expect(mod[k]!(3)).toMatchObject({ ok: false, error: { kind: "Taut.Boundary.PreconditionViolation" } });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Perf regressions (#150): invoice avoids BigInt(items.length) & redundant inner narrow; inventory flat facade preserves all defenses", async () => {
+    const invoiceOut = compileModule(typecheckModule(parseModule(readFileSync(join(CORES_DIR, "invoice.tt"), "utf8"))));
+    expect(invoiceOut.js).not.toContain("BigInt(items.length)");
+    expect(invoiceOut.js).toContain("_acc0 = _narrow$InvoiceUsd(acc + (item.unit_price * item.qty));");
+
+    const invOut = compileModule(typecheckModule(parseModule(readFileSync(join(CORES_DIR, "inventory.tt"), "utf8"))));
+    expect(invOut.js).not.toContain("const _res = _fn$reserve$raw(");
+    const invMod = (await import(`data:text/javascript;base64,${Buffer.from(invOut.js, "utf8").toString("base64")}`)) as {
+      reserve: (row: unknown, expected_version: unknown, qty: unknown) => { ok: boolean; value?: { available: number; reserved: number; version: number }; error?: { kind: string } };
+    };
+
+    // Int64-ish Version > 2^31 still accepted by Int32-first fast path
+    const bigVer = 10_000_000_000;
+    const okBig = invMod.reserve({ available: 50, reserved: 10, version: bigVer }, bigVer, 5);
+    expect(okBig).toMatchObject({ ok: true, value: { available: 45, reserved: 15, version: bigVer + 1 } });
+    expect(Object.isFrozen(okBig)).toBe(true);
+    expect(Object.isFrozen(okBig.value)).toBe(true);
+    expect(Object.getPrototypeOf(okBig).constructor).toBeUndefined();
+    expect(Object.getPrototypeOf(okBig.value).constructor).toBeUndefined();
+
+    // Non-integer Version rejected
+    expect(invMod.reserve({ available: 50, reserved: 10, version: 1.5 }, 1.5, 5).ok).toBe(false);
+    // Invariant violation rejected
+    expect(invMod.reserve({ available: 900_000_000, reserved: 200_000_000, version: 1 }, 1, 5)).toMatchObject({
+      ok: false,
+      error: { kind: "Taut.Boundary.InvariantViolation" },
+    });
+    // Precondition violation rejected
+    expect(invMod.reserve({ available: 50, reserved: 10, version: 1 }, 1, 0)).toMatchObject({
+      ok: false,
+      error: { kind: "Taut.Boundary.PreconditionViolation" },
+    });
+    // Error variants
+    expect(invMod.reserve({ available: 50, reserved: 10, version: 2 }, 1, 5)).toMatchObject({
+      ok: false,
+      error: { kind: "Inventory.Reserve.ReserveError.VersionConflict" },
+    });
+    expect(invMod.reserve({ available: 3, reserved: 10, version: 1 }, 1, 5)).toMatchObject({
+      ok: false,
+      error: { kind: "Inventory.Reserve.ReserveError.InsufficientStock" },
+    });
+    expect(invMod.reserve({ available: 50, reserved: 10, version: 1_000_000_000_000 }, 1_000_000_000_000, 5)).toMatchObject({
+      ok: false,
+      error: { kind: "Inventory.Reserve.ReserveError.VersionLimitExceeded" },
+    });
+    // Mutating getter read strictly once (single-read defense intact)
+    let reads = 0;
+    const hostileRow = {
+      get available() {
+        reads++;
+        return reads === 1 ? 50 : -999;
+      },
+      reserved: 10,
+      version: 1,
+    };
+    const rHostile = invMod.reserve(hostileRow, 1, 5);
+    expect(reads).toBe(1);
+    expect(rHostile).toMatchObject({ ok: true, value: { available: 45, reserved: 15, version: 2 } });
+  });
+});

@@ -130,9 +130,9 @@ export function compileProgram(
 const JS_RESERVED = new Set<string>([
   "await", "break", "case", "catch", "class", "const", "continue", "debugger",
   "default", "delete", "do", "else", "enum", "export", "extends", "false",
-  "finally", "for", "function", "if", "import", "in", "instanceof", "let",
-  "new", "null", "package", "private", "protected", "public", "return",
-  "static", "super", "switch", "this", "throw", "true", "try", "typeof",
+  "finally", "for", "function", "if", "implements", "import", "in", "instanceof",
+  "interface", "let", "new", "null", "package", "private", "protected", "public",
+  "return", "static", "super", "switch", "this", "throw", "true", "try", "typeof",
   "var", "void", "while", "with", "yield", "arguments", "eval", "undefined",
   "NaN", "Infinity", "globalThis", "Object", "Array", "Number", "String",
   "Boolean", "BigInt", "Math", "Error", "TypeError", "Promise", "Proxy",
@@ -177,6 +177,7 @@ export function mangleInternalField(name: string): string {
     name === "_tag" ||
     name === "_variant" ||
     name === "_fail" ||
+    name === "_bf" ||
     name === "tag"
   ) {
     return `$${name}`;
@@ -199,6 +200,28 @@ function adtVariantBoundaryKey(name: string): string {
     return `$${name}`;
   }
   return name;
+}
+
+/**
+ * Injective module symbol encoding so `A.B` (`A_DB`) and `A_B` (`A_UB`) NEVER collide.
+ */
+function encodeModSymbol(modName: string): string {
+  let out = "";
+  for (let i = 0; i < modName.length; i++) {
+    const ch = modName[i]!;
+    if (ch === "_") out += "_U";
+    else if (ch === ".") out += "_D";
+    else if (/[A-Za-z0-9]/.test(ch)) out += ch;
+    else out += `_X${ch.charCodeAt(0).toString(16)}`;
+  }
+  return out;
+}
+
+function assignOwnPropLines(fieldName: string, rhsExpr: string, indent = "    "): string {
+  if (fieldName === "__proto__" || fieldName === "constructor") {
+    return `${indent}Object.defineProperty(this, ${JSON.stringify(fieldName)}, { value: ${rhsExpr}, enumerable: true, writable: false, configurable: false });`;
+  }
+  return `${indent}${propAccess("this", fieldName)} = ${rhsExpr};`;
 }
 
 function freezeProtoLines(clsName: string, hasThenField = false): string[] {
@@ -308,6 +331,9 @@ type RuntimeHelper =
   | "trapOverflow"
   | "trapDivByZero"
   | "trapBound"
+  | "trapDomInt"
+  | "trapDomInt32"
+  | "trapDomDec"
   | "trapArrayMaxLen"
   | "trapBuilderFinished"
   | "trapInvariant"
@@ -478,6 +504,7 @@ class ModuleCodegen {
   private readonly errVariantTags = new Map<string, ReadonlyMap<string, number>>();
   private readonly generatedIngress = new Set<string>();
   private readonly generatedEgress = new Set<string>();
+  private readonly emittedIterClasses = new Set<string>();
   private readonly ingressFns: string[] = [];
   private readonly egressFns: string[] = [];
   private readonly importAliases = new Map<string, string>();
@@ -486,6 +513,8 @@ class ModuleCodegen {
   private readonly queuedContractFns = new Set<string>();
   private readonly contractFnChunks: string[] = [];
   private readonly emittedFns = new Map<string, FnDecl>();
+  private flatFieldOverrides: ReadonlyMap<string, ReadonlyMap<string, string>> | null = null;
+  private activeFacadeWrap: { ok: (v: string) => string; fail: (e: string) => string } | null = null;
 
   private tmpCounter = 0;
   private exportAliasCounter = 0;
@@ -601,7 +630,7 @@ class ModuleCodegen {
     if (moduleName === "" || moduleName === this.rootChecked.iface.moduleName) {
       return sanitizeSym(name);
     }
-    return `${sanitizeSym(moduleName)}__${sanitizeSym(name)}`;
+    return `m${encodeModSymbol(moduleName)}$$${sanitizeSym(name)}`;
   }
 
   private resolveDomainDef(moduleName: string, name: string): DomainDef | undefined {
@@ -666,6 +695,18 @@ class ModuleCodegen {
         this.helpers.add("pow10");
         this.helpers.add("roundBigDiv");
         this.helpers.add("contractWD");
+        break;
+      case "trapDomInt":
+        this.helpers.add("trapIntOverflow");
+        this.helpers.add("trapBound");
+        break;
+      case "trapDomInt32":
+        this.helpers.add("trapInt32Overflow");
+        this.helpers.add("trapBound");
+        break;
+      case "trapDomDec":
+        this.helpers.add("trapDecimalOverflow");
+        this.helpers.add("trapBound");
         break;
       case "i53Add":
       case "i53Sub":
@@ -897,10 +938,20 @@ class ModuleCodegen {
     }
 
     this.need("trapBound");
+    const trapHelper =
+      def.base.kind === "Decimal53"
+        ? "trapDomDec"
+        : def.base.kind === "Int32"
+          ? "trapDomInt32"
+          : def.base.kind === "Int"
+            ? "trapDomInt"
+            : null;
+    if (trapHelper !== null) this.need(trapHelper);
+    const trapCall = trapHelper !== null ? `_${trapHelper}(v, ${JSON.stringify(`${def.name} out of bounds`)})` : `_trapBound(${JSON.stringify(`${def.name} out of bounds`)})`;
     const invChecks: string[] = [];
     if (decl.invariants.length > 0) {
       this.need("trapInvariant");
-      const env = new Map<string, { js: string; ty: Ty }>([["self", { js: "v", ty: this.domainAsTy(def) }]]);
+      const env = new Map<string, { js: string; ty: Ty; isNum?: boolean }>([["self", { js: "v", ty: this.domainAsTy(def), isNum: !isBig }]]);
       const needsWd = decl.invariants.some((inv) => this.contractExprMayTrapWD(inv));
       if (needsWd) {
         this.need("contractWD");
@@ -926,7 +977,7 @@ class ModuleCodegen {
         : "v + 0";
     lines.push(
       `function _narrow$${sym}(v) {`,
-      `  if (!(v >= ${minLit} && v <= ${maxLit})) _trapBound(${JSON.stringify(`${def.name} out of bounds`)});`,
+      `  if (!(v >= ${minLit} && v <= ${maxLit})) ${trapCall};`,
       ...invChecks.map((s) => `  ${s}`),
       `  return ${canon};`,
       `}`,
@@ -954,7 +1005,7 @@ class ModuleCodegen {
       return `function _checkOpaque$${sym}(v) { return v; }`;
     }
     this.need("trapInvariant");
-    const env = new Map<string, { js: string; ty: Ty }>([["self", { js: "v", ty: def.baseType }]]);
+    const env = new Map<string, { js: string; ty: Ty; isNum?: boolean }>([["self", { js: "v", ty: def.baseType, isNum: true }]]);
     const needsWd = decl.invariants.some((inv) => this.contractExprMayTrapWD(inv));
     const lines: string[] = [];
     if (needsWd) {
@@ -1006,7 +1057,7 @@ class ModuleCodegen {
         name: def.name,
         args: def.typeParams.map((tp) => ({ kind: "TypeVar", name: tp })),
       };
-      const env = new Map<string, { js: string; ty: Ty }>([["self", { js: "s", ty: structTy }]]);
+      const env = new Map<string, { js: string; ty: Ty; isNum?: boolean }>([["self", { js: "s", ty: structTy, isNum: true }]]);
       const needsWd = decl.invariants.some((inv) => this.contractExprMayTrapWD(inv));
       if (needsWd) {
         this.need("contractWD");
@@ -1212,11 +1263,11 @@ class ModuleCodegen {
       const sig = this.checked.fnSigs.get(decl);
       if (sig === undefined) return [];
       this.need("trapPrecondition");
-      const reqEnv = new Map<string, { js: string; ty: Ty }>();
+      const reqEnv = new Map<string, { js: string; ty: Ty; isNum?: boolean }>();
       for (let i = 0; i < sig.params.length; i++) {
         const p = sig.params[i]!;
         const jsP = envScope.lookup(p.name) ?? loopVars[i]!;
-        reqEnv.set(p.name, { js: jsP, ty: p.type });
+        reqEnv.set(p.name, { js: jsP, ty: p.type, isNum: true });
       }
       const needsWd = decl.requires.some((r) => this.contractExprMayTrapWD(r));
       const out: string[] = [];
@@ -1453,6 +1504,9 @@ class ModuleCodegen {
         for (const s of valStmts) out.push(`${indent}${s}`);
         if (tryCtx !== null) {
           out.push(`${indent}${tryCtx.errVar} = ${errJs};`, `${indent}break ${tryCtx.label};`);
+        } else if (this.activeFacadeWrap !== null) {
+          const fe = this.fresh("_fe");
+          out.push(`${indent}const ${fe} = ${errJs};`, `${indent}return ${this.activeFacadeWrap.fail(fe)};`);
         } else {
           this.need("failSentinel");
           out.push(`${indent}return new _Fail(${errJs});`);
@@ -1515,7 +1569,11 @@ class ModuleCodegen {
     const stmts: string[] = [];
     const valJs = this.emitExpr(expr, stmts, scope, tryCtx);
     for (const s of stmts) out.push(`${indent}${s}`);
-    out.push(`${indent}return ${valJs};`);
+    if (this.activeFacadeWrap !== null && tryCtx === null) {
+      out.push(`${indent}return ${this.activeFacadeWrap.ok(valJs)};`);
+    } else {
+      out.push(`${indent}return ${valJs};`);
+    }
   }
 
   private emitStmt(
@@ -1557,6 +1615,9 @@ class ModuleCodegen {
       for (const s of valStmts) out.push(`${indent}${s}`);
       if (tryCtx !== null) {
         out.push(`${indent}${tryCtx.errVar} = ${errJs};`, `${indent}break ${tryCtx.label};`);
+      } else if (this.activeFacadeWrap !== null) {
+        const fe = this.fresh("_fe");
+        out.push(`${indent}const ${fe} = ${errJs};`, `${indent}return ${this.activeFacadeWrap.fail(fe)};`);
       } else {
         this.need("failSentinel");
         out.push(`${indent}return new _Fail(${errJs});`);
@@ -2011,6 +2072,84 @@ class ModuleCodegen {
     return { head: p.slice(0, end), rest: p.slice(end) };
   }
 
+  private exprExactDomainBounds(expr: Expr): { min: bigint; max: bigint } | null {
+    switch (expr.kind) {
+      case "ParenExpr":
+        return this.exprExactDomainBounds(expr.inner);
+      case "IntLitExpr": {
+        const v = parseIntDigitsToBigInt(expr.digits);
+        return { min: v, max: v };
+      }
+      case "DecimalLitExpr": {
+        const v = BigInt(expr.intPart + expr.fracPart);
+        return { min: v, max: v };
+      }
+      case "UnaryExpr": {
+        if (expr.op !== "-") return null;
+        const inner = this.exprExactDomainBounds(expr.operand);
+        return inner !== null ? { min: -inner.max, max: -inner.min } : null;
+      }
+      case "BinaryExpr": {
+        const l = this.exprExactDomainBounds(expr.left);
+        const r = this.exprExactDomainBounds(expr.right);
+        if (l === null || r === null) return null;
+        if (expr.op === "+") return { min: l.min + r.min, max: l.max + r.max };
+        if (expr.op === "-") return { min: l.min - r.max, max: l.max - r.min };
+        if (expr.op === "*") {
+          const p1 = l.min * r.min;
+          const p2 = l.min * r.max;
+          const p3 = l.max * r.min;
+          const p4 = l.max * r.max;
+          let min = p1;
+          let max = p1;
+          if (p2 < min) min = p2;
+          if (p2 > max) max = p2;
+          if (p3 < min) min = p3;
+          if (p3 > max) max = p3;
+          if (p4 < min) min = p4;
+          if (p4 > max) max = p4;
+          return { min, max };
+        }
+        return null;
+      }
+      case "CallExpr": {
+        const qa = this.extractQualifiedAccess(expr.callee);
+        if (qa !== null && qa.head === "Decimal" && qa.member === "mul_int") {
+          const l = this.exprExactDomainBounds(this.getPositionalArg(expr.args, 0));
+          const r = this.exprExactDomainBounds(this.getPositionalArg(expr.args, 1));
+          if (l === null || r === null) return null;
+          const p1 = l.min * r.min;
+          const p2 = l.min * r.max;
+          const p3 = l.max * r.min;
+          const p4 = l.max * r.max;
+          let min = p1;
+          let max = p1;
+          if (p2 < min) min = p2;
+          if (p2 > max) max = p2;
+          if (p3 < min) min = p3;
+          if (p3 > max) max = p3;
+          if (p4 < min) min = p4;
+          if (p4 > max) max = p4;
+          return { min, max };
+        }
+        return null;
+      }
+      default: {
+        const ty = this.checked.exprTypes.get(expr);
+        if (ty?.kind === "Domain" && !ty.unnarrowed) {
+          return { min: ty.min, max: ty.max };
+        }
+        if (ty?.kind === "Int32") {
+          return { min: MIN_INT32_BIG, max: MAX_INT32_BIG };
+        }
+        if (ty?.kind === "Int") {
+          return { min: MIN_SAFE_INT_BIG, max: MAX_SAFE_INT_BIG };
+        }
+        return null;
+      }
+    }
+  }
+
   private tryEmitFusedNarrowing(
     expr: Expr,
     dom: DomainTy,
@@ -2024,11 +2163,30 @@ class ModuleCodegen {
     if (dom.min < MIN_SAFE_INT_BIG || dom.max > MAX_SAFE_INT_BIG) {
       return null;
     }
+    const domDef = this.resolveDomainDef(dom.moduleName, dom.name);
+    const hasInvs = domDef !== undefined && domDef.decl.invariants.length > 0;
+    const repMin = dom.base.kind === "Int32" ? MIN_INT32_BIG : MIN_SAFE_INT_BIG;
+    const repMax = dom.base.kind === "Int32" ? MAX_INT32_BIG : MAX_SAFE_INT_BIG;
     const sym = this.typeSymbol(dom.moduleName, dom.name);
     if (expr.kind === "BinaryExpr" && (expr.op === "+" || expr.op === "-" || expr.op === "*")) {
       const leftTy = this.unwrapDomain(this.checked.exprTypes.get(expr.left));
       if (leftTy?.kind === "Int" || leftTy?.kind === "Int32" || leftTy?.kind === "Decimal53") {
+        // Hot path: fuse directly into `_narrow$sym(l op r)`. On failure, cold `_trapDomInt/Int32/Dec`
+        // reports IntOverflow/Int32Overflow/DecimalOverflow before DomainBoundViolation!
         const [lJs, rJs] = this.emitExprsLeftToRight([expr.left, expr.right], stmts, scope, tryCtx);
+        if (!hasInvs) {
+          const b = this.exprExactDomainBounds(expr);
+          if (b !== null && b.min >= dom.min && b.max <= dom.max && b.min >= repMin && b.max <= repMax) {
+            const lb = this.exprExactDomainBounds(expr.left);
+            const rb = this.exprExactDomainBounds(expr.right);
+            const noNegZero = expr.op !== "*" || (lb !== null && lb.min >= 0n && rb !== null && rb.min >= 0n);
+            const raw = `(${lJs} ${expr.op} ${rJs})`;
+            if (dom.min >= MIN_INT32_BIG && dom.max <= MAX_INT32_BIG) {
+              return noNegZero ? raw : `(${raw} | 0)`;
+            }
+            return noNegZero ? raw : `(${raw} + 0)`;
+          }
+        }
         return `_narrow$${sym}(${lJs} ${expr.op} ${rJs})`;
       }
     }
@@ -2040,6 +2198,15 @@ class ModuleCodegen {
         const aTy = this.unwrapDomain(this.checked.exprTypes.get(aExpr));
         if (aTy?.kind === "Decimal53") {
           const [aJs, nJs] = this.emitExprsLeftToRight([aExpr, nExpr], stmts, scope, tryCtx);
+          if (!hasInvs) {
+            const b = this.exprExactDomainBounds(expr);
+            if (b !== null && b.min >= dom.min && b.max <= dom.max && b.min >= repMin && b.max <= repMax) {
+              const ab = this.exprExactDomainBounds(aExpr);
+              const nb = this.exprExactDomainBounds(nExpr);
+              const noNegZero = ab !== null && ab.min >= 0n && nb !== null && nb.min >= 0n;
+              return noNegZero ? `(${aJs} * ${nJs})` : `((${aJs} * ${nJs}) + 0)`;
+            }
+          }
           return `_narrow$${sym}(${aJs} * ${nJs})`;
         }
       }
@@ -2453,6 +2620,11 @@ class ModuleCodegen {
     scope: LexicalScope,
     tryCtx: TryContext | null,
   ): string {
+    if (this.flatFieldOverrides !== null && expr.target.kind === "VarExpr") {
+      const fm = this.flatFieldOverrides.get(expr.target.name);
+      const localVar = fm?.get(expr.field.name);
+      if (localVar !== undefined) return localVar;
+    }
     const qa = this.extractQualifiedAccess(expr);
     if (qa !== null && scope.lookup(qa.head) === undefined) {
       const { head, member: field } = qa;
@@ -3208,8 +3380,12 @@ class ModuleCodegen {
         const initExpr = this.getArg(args, "init", 1);
         const stepExpr = this.getArg(args, "step", args.length - 1);
 
-        const itemsJs = this.emitExpr(itemsExpr, stmts, scope, tryCtx);
-        const initJs = this.emitExpr(initExpr, stmts, scope, tryCtx);
+        // Should-Fix #1: Left-to-right CBV spilling so `Array.fold(xs(z: 0), init: f()?, ...)` traps DivByZero first!
+        const isInlineLambda = stepExpr.kind === "LambdaExpr" && stepExpr.params.length === 2;
+        const evalList = isInlineLambda ? [itemsExpr, initExpr] : [itemsExpr, initExpr, stepExpr];
+        const evalJs = this.emitExprsLeftToRight(evalList, stmts, scope, tryCtx);
+        const itemsJs = evalJs[0]!;
+        const initJs = evalJs[1]!;
         const arrTmp = /^[A-Za-z0-9_$]+$/.test(itemsJs) ? itemsJs : this.fresh("_arr");
         if (arrTmp !== itemsJs) stmts.push(`const ${arrTmp} = ${itemsJs};`);
 
@@ -3218,7 +3394,7 @@ class ModuleCodegen {
         const lenTmp = this.fresh("_len");
         stmts.push(`let ${accTmp} = ${initJs};`);
 
-        if (stepExpr.kind === "LambdaExpr" && stepExpr.params.length === 2) {
+        if (isInlineLambda) {
           const loopScope = scope.child();
           const pAcc = loopScope.bind(stepExpr.params[0]!.name.name);
           const pItem = loopScope.bind(stepExpr.params[1]!.name.name);
@@ -3231,9 +3407,8 @@ class ModuleCodegen {
           stmts.push(`  ${accTmp} = ${bodyVal};`);
           stmts.push(`}`);
         } else {
-          const stepJs = this.emitExpr(stepExpr, stmts, scope, tryCtx);
           const fnTmp = this.fresh("_step");
-          stmts.push(`const ${fnTmp} = ${stepJs};`);
+          stmts.push(`const ${fnTmp} = ${evalJs[2]!};`);
           stmts.push(`for (let ${idxTmp} = 0, ${lenTmp} = ${arrTmp}.length; ${idxTmp} < ${lenTmp}; ${idxTmp}++) {`);
           stmts.push(`  ${accTmp} = ${fnTmp}(${accTmp}, ${arrTmp}[${idxTmp}]);`);
           stmts.push(`}`);
@@ -3386,14 +3561,18 @@ class ModuleCodegen {
       }
       case "compare_scalar": {
         this.need("textCompareScalar");
-        const lhs = this.emitExpr(this.getArg(args, "lhs", 0), stmts, scope, tryCtx);
-        const rhs = this.emitExpr(this.getArg(args, "rhs", 1), stmts, scope, tryCtx);
+        const [lhs, rhs] = this.emitExprsLeftToRight(
+          [this.getArg(args, "lhs", 0), this.getArg(args, "rhs", 1)],
+          stmts, scope, tryCtx,
+        );
         return `_textCompareScalar(${lhs}, ${rhs})`;
       }
       case "compare_utf16": {
         this.need("textCompareUtf16");
-        const lhs = this.emitExpr(this.getArg(args, "lhs", 0), stmts, scope, tryCtx);
-        const rhs = this.emitExpr(this.getArg(args, "rhs", 1), stmts, scope, tryCtx);
+        const [lhs, rhs] = this.emitExprsLeftToRight(
+          [this.getArg(args, "lhs", 0), this.getArg(args, "rhs", 1)],
+          stmts, scope, tryCtx,
+        );
         return `_textCompareUtf16(${lhs}, ${rhs})`;
       }
       default:
@@ -3793,7 +3972,8 @@ class ModuleCodegen {
         if (errTags !== undefined) {
           const tag = errTags.get(test.variant) ?? 0;
           if (scrutTy.kind === "ErrorSet") {
-            return `(${valExpr} instanceof _Err$${sanitizeSym(test.ownerName)} && ${valExpr}._tag === ${tag})`;
+            // N4: Qualify ErrorSet `instanceof` with full module prefix so imported & same-named errors never clash!
+            return `(${valExpr} instanceof _Err$${this.typeSymbol(test.ownerModule, test.ownerName)} && ${valExpr}._tag === ${tag})`;
           }
           return `${valExpr}._tag === ${tag}`;
         }
@@ -3895,7 +4075,7 @@ class ModuleCodegen {
 
       const sym = `_c$${this.typeSymbol(mod.iface.moduleName, fnDecl.name.name)}`;
       const sig = mod.fnSigs.get(fnDecl);
-      const env = new Map<string, { js: string; ty: Ty; isBig?: boolean }>();
+      const env = new Map<string, { js: string; ty: Ty; isBig?: boolean; isNum?: boolean }>();
       const params: string[] = [];
       const unused = { n: 0 };
       for (let i = 0; i < fnDecl.params.length; i++) {
@@ -3903,11 +4083,54 @@ class ModuleCodegen {
         const pJs = jsLocalIdent(p.name.name, unused);
         params.push(pJs);
         const pTy = sig?.params[i]?.type ?? { kind: "Int" as const };
-        env.set(p.name.name, { js: pJs, ty: pTy });
+        env.set(p.name.name, { js: pJs, ty: pTy, isBig: this.isExactBigCapableTy(pTy), isNum: false });
       }
-      // Inside a contract-mode helper function, ALL exact numeric ops use uniform BigInt!
-      const bodyJs = this.emitContractExpr(fnDecl.body, env, true);
-      this.contractFnChunks.push(`function ${sym}(${params.join(", ")}) {\n  return ${bodyJs};\n}`);
+      // N3: Inside `_c$fn`, enforce callee's own `requires` AND return domain/invariant checks (throwing `_WD`)!
+      const fnLines: string[] = [`function ${sym}(${params.join(", ")}) {`];
+      for (const req of fnDecl.requires) {
+        this.need("contractWD");
+        fnLines.push(`  if (!(${this.emitContractExpr(req, env, false)})) throw _WD;`);
+      }
+      const retTy = sig?.returnType;
+      const forceRetBig = retTy !== undefined && this.isExactBigCapableTy(retTy);
+      const bodyJs = this.emitContractExpr(fnDecl.body, env, forceRetBig);
+      if (retTy?.kind === "Domain") {
+        const dDef = this.resolveDomainDef(retTy.moduleName, retTy.name);
+        const dSym = this.typeSymbol(retTy.moduleName, retTy.name);
+        this.need("contractWD");
+        fnLines.push(`  const _ret = ${bodyJs};`);
+        fnLines.push(`  if (!(_ret >= ${retTy.min}n && _ret <= ${retTy.max}n)) throw _WD;`);
+        if (dDef !== undefined && dDef.decl.invariants.length > 0) {
+          const invArg =
+            dDef.base.kind === "BigInt" || dDef.base.kind === "DecimalBig" ? "_ret" : "Number(_ret)";
+          fnLines.push(`  if (!_checkDomInv$${dSym}(${invArg})) throw _WD;`);
+        }
+        fnLines.push(`  return _ret;`);
+      } else if (retTy?.kind === "Opaque") {
+        const oDef = this.resolveOpaqueDef(retTy.moduleName, retTy.name);
+        if (oDef !== undefined && oDef.decl.invariants.length > 0) {
+          this.need("contractWD");
+          fnLines.push(`  const _ret = ${bodyJs};`);
+          fnLines.push(`  if (!_checkOpInv$${this.typeSymbol(retTy.moduleName, retTy.name)}(_ret)) throw _WD;`);
+          fnLines.push(`  return _ret;`);
+        } else {
+          fnLines.push(`  return ${bodyJs};`);
+        }
+      } else if (retTy?.kind === "Struct") {
+        const sDef = this.resolveStructDef(retTy.moduleName, retTy.name);
+        if (sDef !== undefined && sDef.decl.invariants.length > 0) {
+          this.need("contractWD");
+          fnLines.push(`  const _ret = ${bodyJs};`);
+          fnLines.push(`  if (!_checkInv$${this.typeSymbol(retTy.moduleName, retTy.name)}(_ret)) throw _WD;`);
+          fnLines.push(`  return _ret;`);
+        } else {
+          fnLines.push(`  return ${bodyJs};`);
+        }
+      } else {
+        fnLines.push(`  return ${bodyJs};`);
+      }
+      fnLines.push(`}`);
+      this.contractFnChunks.push(fnLines.join("\n"));
 
       this.checked = savedChecked;
       this.buildImportAliases(savedChecked);
@@ -3932,77 +4155,9 @@ class ModuleCodegen {
     return u?.kind === "Float64" || u?.kind === "FiniteFloat";
   }
 
-  private contractExprHasArithOrBig(
-    expr: Expr,
-    env: ReadonlyMap<string, { js: string; ty: Ty; isBig?: boolean }>,
-  ): boolean {
-    switch (expr.kind) {
-      case "ParenExpr":
-        return this.contractExprHasArithOrBig(expr.inner, env);
-      case "IntLitExpr": {
-        const v = parseIntDigitsToBigInt(expr.digits);
-        return v < MIN_SAFE_INT_BIG || v > MAX_SAFE_INT_BIG || this.inferContractTy(expr, env)?.kind === "BigInt";
-      }
-      case "DecimalLitExpr": {
-        const v = BigInt(expr.intPart + expr.fracPart);
-        const ty = this.unwrapOpaqueAndDomain(this.inferContractTy(expr, env));
-        return v > MAX_SAFE_INT_BIG || ty?.kind === "DecimalBig";
-      }
-      case "UnaryExpr":
-        return expr.op === "-" || this.contractExprHasArithOrBig(expr.operand, env);
-      case "BinaryExpr": {
-        if (expr.op === "+" || expr.op === "-" || expr.op === "*" || expr.op === "/" || expr.op === "%") {
-          const lTy = this.inferContractTy(expr.left, env);
-          return !this.isFloatTy(lTy);
-        }
-        if (expr.op === "&&" || expr.op === "||") return false;
-        return (
-          this.contractExprHasArithOrBig(expr.left, env) ||
-          this.contractExprHasArithOrBig(expr.right, env)
-        );
-      }
-      case "VarExpr": {
-        const b = env.get(expr.name);
-        if (b?.isBig) return true;
-        const u = this.unwrapOpaqueAndDomain(b?.ty ?? this.inferContractTy(expr, env));
-        return u?.kind === "BigInt" || u?.kind === "DecimalBig";
-      }
-      case "FieldExpr": {
-        const u = this.unwrapOpaqueAndDomain(this.inferContractTy(expr, env));
-        return u?.kind === "BigInt" || u?.kind === "DecimalBig";
-      }
-      case "CallExpr": {
-        const qa = this.extractQualifiedAccess(expr.callee);
-        if (qa !== null && !env.has(qa.head)) {
-          if (qa.head === "Decimal" && (qa.member === "mul_int" || qa.member === "mul" || qa.member === "div")) {
-            return true;
-          }
-          if (qa.head === "Int" && (qa.member === "div_euclid" || qa.member === "rem_euclid")) {
-            return true;
-          }
-          if (qa.head === "Array" && (qa.member === "sum_by" || qa.member === "prefix_sum_by")) {
-            return true;
-          }
-          return false;
-        }
-        // User function call inside contract -> runs in `_c$fn` which returns BigInt for exact numeric types!
-        const simpleName =
-          expr.callee.kind === "VarExpr"
-            ? expr.callee.name
-            : expr.callee.kind === "PathExpr" && expr.callee.path.segments.length === 1
-              ? expr.callee.path.segments[0]!.name
-              : null;
-        if (simpleName !== null && this.checked.iface.fns.has(simpleName)) return true;
-        return false;
-      }
-      default:
-        return false;
-    }
-  }
-
   private emitContractExpr(
     expr: Expr,
-    env: ReadonlyMap<string, { js: string; ty: Ty; isBig?: boolean }>,
+    env: ReadonlyMap<string, { js: string; ty: Ty; isBig?: boolean; isNum?: boolean }>,
     forceBig = false,
   ): string {
     switch (expr.kind) {
@@ -4078,6 +4233,17 @@ class ModuleCodegen {
         return js;
       }
       case "FieldExpr": {
+        if (this.flatFieldOverrides !== null && expr.target.kind === "VarExpr") {
+          const fm = this.flatFieldOverrides.get(expr.target.name);
+          const localVar = fm?.get(expr.field.name);
+          if (localVar !== undefined) {
+            const fTy = this.inferContractTy(expr, env);
+            if (forceBig && this.isExactBigCapableTy(fTy)) {
+              return `BigInt(${localVar})`;
+            }
+            return localVar;
+          }
+        }
         const qa = this.extractQualifiedAccess(expr);
         if (qa !== null && !env.has(qa.head)) {
           const dom = this.checked.iface.domains.get(qa.head);
@@ -4098,6 +4264,53 @@ class ModuleCodegen {
             const key = `${adt.moduleName}.${adt.name}`;
             const sym = this.typeSymbol(adt.moduleName, adt.name);
             return this.nullaryAdts.has(key) ? `_C$${sym}$${sanitizeSym(qa.member)}` : `_V$${sym}$${sanitizeSym(qa.member)}`;
+          }
+          // N4: Resolve imported module top-level `let` in contracts (e.g. `Money.lim`)!
+          const impModName = this.resolveImportedModuleName(qa.head);
+          if (impModName !== undefined) {
+            const impMod = this.allModules.get(impModName);
+            const impVal = impMod?.iface.values.get(qa.member);
+            if (impVal !== undefined) {
+              const vJs = `_val$${this.typeSymbol(impModName, qa.member)}`;
+              return forceBig && this.isExactBigCapableTy(impVal.type) ? `BigInt(${vJs})` : vJs;
+            }
+          }
+        }
+        // N4: Resolve 3+ segment chains in contracts (`A.Money.lim`, `Money.Usd.max`, `Money.Dir.Up`)!
+        const segs = this.extractExprPathSegments(expr);
+        if (segs !== null && segs.length >= 2 && !env.has(segs[0]!)) {
+          const last = segs[segs.length - 1]!;
+          const modCand = segs.slice(0, segs.length - 1).join(".");
+          const impModForVal = this.resolveImportedModuleName(modCand);
+          if (impModForVal !== undefined) {
+            const impMod = this.allModules.get(impModForVal);
+            const impVal = impMod?.iface.values.get(last);
+            if (impVal !== undefined) {
+              const vJs = `_val$${this.typeSymbol(impModForVal, last)}`;
+              return forceBig && this.isExactBigCapableTy(impVal.type) ? `BigInt(${vJs})` : vJs;
+            }
+          }
+          if (segs.length >= 3) {
+            const ownerModCand = segs.slice(0, segs.length - 2).join(".");
+            const ownerName = segs[segs.length - 2]!;
+            const resolvedOwnerMod = this.resolveImportedModuleName(ownerModCand);
+            if (resolvedOwnerMod !== undefined) {
+              const impMod = this.allModules.get(resolvedOwnerMod);
+              const dom = impMod?.iface.domains.get(ownerName);
+              if (dom !== undefined) {
+                const sym = this.typeSymbol(dom.moduleName, dom.name);
+                const isBigDom = forceBig || dom.base.kind === "BigInt" || dom.base.kind === "DecimalBig";
+                if (last === "min") return isBigDom ? `BigInt(_Dom$${sym}$min)` : `_Dom$${sym}$min`;
+                if (last === "max") return isBigDom ? `BigInt(_Dom$${sym}$max)` : `_Dom$${sym}$max`;
+                if (last === "zero") return isBigDom ? "0n" : "0";
+              }
+              const adt = impMod?.iface.adts.get(ownerName);
+              if (adt?.variants.has(last)) {
+                const key = `${adt.moduleName}.${adt.name}`;
+                const sym = this.typeSymbol(adt.moduleName, adt.name);
+                return this.nullaryAdts.has(key) ? `_C$${sym}$${sanitizeSym(last)}` : `_V$${sym}$${sanitizeSym(last)}`;
+              }
+            }
           }
         }
         const tJs = this.emitContractExpr(expr.target, env, false);
@@ -4244,16 +4457,12 @@ class ModuleCodegen {
           const isExactNumeric =
             !this.isFloatTy(leftTy) &&
             (this.isExactBigCapableTy(leftTy) || this.isExactBigCapableTy(rightTy));
+          // N3: Purely type-driven BigInt selection! Zero fragile syntax heuristics.
           const bothProvenSafe =
             !forceBig &&
             this.contractExprProvenSafeNumber(expr.left, env) &&
             this.contractExprProvenSafeNumber(expr.right, env);
-          const useBig =
-            forceBig ||
-            (!bothProvenSafe &&
-              (this.contractExprHasArithOrBig(expr.left, env) ||
-                this.contractExprHasArithOrBig(expr.right, env)));
-          if (isExactNumeric && useBig) {
+          if (isExactNumeric && !bothProvenSafe) {
             const lBig = this.emitContractBigInt(expr.left, env);
             const rBig = this.emitContractBigInt(expr.right, env);
             const op = expr.op === "==" ? "===" : expr.op === "!=" ? "!==" : expr.op;
@@ -4398,9 +4607,13 @@ class ModuleCodegen {
           }
           const domDef = this.checked.iface.domains.get(mod);
           if (domDef !== undefined && (fn === "from_decimal" || fn === "from_int")) {
+            this.need("contractWD");
             const vJs = this.emitContractBigInt(this.getPositionalArg(expr.args, 0), env);
             const sym = this.typeSymbol(domDef.moduleName, domDef.name);
-            return `((_v) => { if (_v < ${domDef.min}n || _v > ${domDef.max}n) throw _WD; return _v; })(${vJs})`;
+            const invChk = domDef.decl.invariants.length > 0
+              ? `if (!_checkDomInv$${sym}(${domDef.base.kind === "BigInt" || domDef.base.kind === "DecimalBig" ? "_v" : "Number(_v)"})) throw _WD; `
+              : "";
+            return `((_v) => { if (_v < ${domDef.min}n || _v > ${domDef.max}n) throw _WD; ${invChk}return _v; })(${vJs})`;
           }
           const adtDef = this.checked.iface.adts.get(mod);
           if (adtDef?.variants.has(fn)) {
@@ -4419,6 +4632,31 @@ class ModuleCodegen {
                 this.emitContractExpr(a, env, this.isExactBigCapableTy(impSig.params[i]?.type)),
               );
               return `${cSym}(${argsJs.join(", ")})`;
+            }
+          }
+        }
+        const calleeSegs = this.extractExprPathSegments(expr.callee);
+        if (calleeSegs !== null && calleeSegs.length >= 3 && !env.has(calleeSegs[0]!)) {
+          const last = calleeSegs[calleeSegs.length - 1]!;
+          const ownerModCand = calleeSegs.slice(0, calleeSegs.length - 2).join(".");
+          const ownerName = calleeSegs[calleeSegs.length - 2]!;
+          const ownerMod = this.resolveImportedModuleName(ownerModCand);
+          if (ownerMod !== undefined) {
+            const impMod = this.allModules.get(ownerMod);
+            const domDef = impMod?.iface.domains.get(ownerName);
+            if (domDef !== undefined && (last === "from_decimal" || last === "from_int")) {
+              this.need("contractWD");
+              const vJs = this.emitContractBigInt(this.getPositionalArg(expr.args, 0), env);
+              const sym = this.typeSymbol(domDef.moduleName, domDef.name);
+              const invChk = domDef.decl.invariants.length > 0
+                ? `if (!_checkDomInv$${sym}(${domDef.base.kind === "BigInt" || domDef.base.kind === "DecimalBig" ? "_v" : "Number(_v)"})) throw _WD; `
+                : "";
+              return `((_v) => { if (_v < ${domDef.min}n || _v > ${domDef.max}n) throw _WD; ${invChk}return _v; })(${vJs})`;
+            }
+            const adtDef = impMod?.iface.adts.get(ownerName);
+            if (adtDef?.variants.has(last)) {
+              const argsJs = expr.args.map((a) => this.emitContractExpr(this.argExpr(a), env, false));
+              return `new _V$${this.typeSymbol(adtDef.moduleName, adtDef.name)}$${sanitizeSym(last)}(${argsJs.join(", ")})`;
             }
           }
         }
@@ -4481,18 +4719,19 @@ class ModuleCodegen {
         for (const s of expr.stmts) {
           if (s.kind === "LetStmt") {
             const vTy = this.checked.exprTypes.get(s.value) ?? { kind: "Int" as const };
-            const useBig = this.isExactBigCapableTy(vTy) && (forceBig || this.contractExprHasArithOrBig(s.value, nextEnv));
+            const useBig = this.isExactBigCapableTy(vTy) && forceBig;
             const valJs = this.emitContractExpr(s.value, nextEnv, useBig);
             if (s.pattern.kind === "VarPat") {
               const tmp = this.fresh("_cl");
+              const isNum = !useBig && this.contractExprProvenSafeNumber(s.value, nextEnv);
               bodyLines.push(`const ${tmp} = ${valJs};`);
-              nextEnv.set(s.pattern.name.name, { js: tmp, ty: vTy, isBig: useBig });
+              nextEnv.set(s.pattern.name.name, { js: tmp, ty: vTy, isBig: useBig, isNum });
             } else {
               const bindPat = (pat: Pattern, srcJs: string, patTy: Ty | undefined): void => {
                 if (pat.kind === "VarPat") {
                   const tmp = this.fresh("_cl");
                   bodyLines.push(`const ${tmp} = ${srcJs};`);
-                  nextEnv.set(pat.name.name, { js: tmp, ty: patTy ?? { kind: "Int" }, isBig: false });
+                  nextEnv.set(pat.name.name, { js: tmp, ty: patTy ?? { kind: "Int" }, isBig: false, isNum: false });
                 } else if (pat.kind === "TuplePat") {
                   const t = this.fresh("_ct");
                   bodyLines.push(`const ${t} = ${srcJs};`);
@@ -4536,7 +4775,7 @@ class ModuleCodegen {
           const scrutJs = this.emitContractExpr(expr.scrutinee, env, false);
           const outTmp = this.fresh("_cmr");
           const lines: string[] = [`const ${scrutTmp} = ${scrutJs};`, `let ${outTmp};`];
-          const emitTree = (tree: DecisionTree, curEnv: ReadonlyMap<string, { js: string; ty: Ty; isBig?: boolean }>): void => {
+          const emitTree = (tree: DecisionTree, curEnv: ReadonlyMap<string, { js: string; ty: Ty; isBig?: boolean; isNum?: boolean }>): void => {
             if (tree.kind === "Fail") {
               this.need("contractWD");
               lines.push(`throw _WD;`);
@@ -4608,7 +4847,7 @@ class ModuleCodegen {
 
   private emitContractBigInt(
     expr: Expr,
-    env: ReadonlyMap<string, { js: string; ty: Ty; isBig?: boolean }>,
+    env: ReadonlyMap<string, { js: string; ty: Ty; isBig?: boolean; isNum?: boolean }>,
   ): string {
     switch (expr.kind) {
       case "ParenExpr":
@@ -4659,9 +4898,38 @@ class ModuleCodegen {
     return `BigInt(${js})`;
   }
 
+  private contractExprIsProvenNumTarget(
+    expr: Expr,
+    env: ReadonlyMap<string, { js: string; ty: Ty; isBig?: boolean; isNum?: boolean }>,
+  ): boolean {
+    switch (expr.kind) {
+      case "ParenExpr":
+        return this.contractExprIsProvenNumTarget(expr.inner, env);
+      case "VarExpr": {
+        const b = env.get(expr.name);
+        if (b !== undefined) return b.isNum === true && !b.isBig;
+        return this.checked.iface.values.has(expr.name);
+      }
+      case "FieldExpr": {
+        const qa = this.extractQualifiedAccess(expr);
+        if (qa !== null && !env.has(qa.head)) {
+          const impModName = this.resolveImportedModuleName(qa.head);
+          if (impModName !== undefined && this.allModules.get(impModName)?.iface.values.has(qa.member)) {
+            return true;
+          }
+        }
+        return this.contractExprIsProvenNumTarget(expr.target, env);
+      }
+      case "TupleIndexExpr":
+        return this.contractExprIsProvenNumTarget(expr.target, env);
+      default:
+        return false;
+    }
+  }
+
   private contractExprProvenSafeNumber(
     expr: Expr,
-    env: ReadonlyMap<string, { js: string; ty: Ty; isBig?: boolean }>,
+    env: ReadonlyMap<string, { js: string; ty: Ty; isBig?: boolean; isNum?: boolean }>,
   ): boolean {
     const b = this.contractIntBounds(expr, env);
     if (b === null || b.isBigIntTy || b.isWrap32) return false;
@@ -4670,7 +4938,7 @@ class ModuleCodegen {
 
   private contractIntBounds(
     expr: Expr,
-    env: ReadonlyMap<string, { js: string; ty: Ty; isBig?: boolean }>,
+    env: ReadonlyMap<string, { js: string; ty: Ty; isBig?: boolean; isNum?: boolean }>,
   ): { min: bigint; max: bigint; hasArithmetic: boolean; isBigIntTy: boolean; isWrap32: boolean } | null {
     switch (expr.kind) {
       case "ParenExpr":
@@ -4732,10 +5000,33 @@ class ModuleCodegen {
       }
       case "VarExpr": {
         const b = env.get(expr.name);
-        if (b?.isBig) return null;
-        return this.tyToIntBounds(b?.ty ?? this.inferContractTy(expr, env));
+        if (b !== undefined) {
+          if (b.isBig || b.isNum !== true) return null;
+          return this.tyToIntBounds(b.ty);
+        }
+        return this.tyToIntBounds(this.inferContractTy(expr, env));
+      }
+      case "CallExpr": {
+        const qa = this.extractQualifiedAccess(expr.callee);
+        if (qa !== null && !env.has(qa.head)) {
+          if (
+            (qa.head === "Array" && qa.member === "len") ||
+            (qa.head === "Text" &&
+              (qa.member === "utf16_len" || qa.member === "utf8_byte_len" || qa.member === "scalar_count"))
+          ) {
+            return { min: 0n, max: 4294967295n, hasArithmetic: false, isBigIntTy: false, isWrap32: false };
+          }
+        }
+        return null;
       }
       case "FieldExpr": {
+        if (this.flatFieldOverrides !== null && expr.target.kind === "VarExpr") {
+          const fm = this.flatFieldOverrides.get(expr.target.name);
+          const localVar = fm?.get(expr.field.name);
+          if (localVar !== undefined) {
+            return this.tyToIntBounds(this.inferContractTy(expr, env));
+          }
+        }
         const qa = this.extractQualifiedAccess(expr);
         if (qa !== null && !env.has(qa.head)) {
           const dom = this.checked.iface.domains.get(qa.head);
@@ -4749,7 +5040,28 @@ class ModuleCodegen {
           if (qa.head === "Int32" && qa.member === "MIN") return { min: MIN_INT32_BIG, max: MIN_INT32_BIG, hasArithmetic: false, isBigIntTy: false, isWrap32: false };
           if (qa.head === "Int" && qa.member === "MAX") return { min: MAX_SAFE_INT_BIG, max: MAX_SAFE_INT_BIG, hasArithmetic: false, isBigIntTy: false, isWrap32: false };
           if (qa.head === "Int" && qa.member === "MIN") return { min: MIN_SAFE_INT_BIG, max: MIN_SAFE_INT_BIG, hasArithmetic: false, isBigIntTy: false, isWrap32: false };
+          const impModName = this.resolveImportedModuleName(qa.head);
+          if (impModName !== undefined) {
+            const impVal = this.allModules.get(impModName)?.iface.values.get(qa.member);
+            if (impVal !== undefined) return this.tyToIntBounds(impVal.type);
+          }
         }
+        const segs = this.extractExprPathSegments(expr);
+        if (segs !== null && segs.length >= 3 && !env.has(segs[0]!)) {
+          const last = segs[segs.length - 1]!;
+          const ownerName = segs[segs.length - 2]!;
+          const ownerMod = this.resolveImportedModuleName(segs.slice(0, segs.length - 2).join("."));
+          if (ownerMod !== undefined) {
+            const dom = this.allModules.get(ownerMod)?.iface.domains.get(ownerName);
+            if (dom !== undefined) {
+              const isBig = dom.base.kind === "BigInt" || dom.base.kind === "DecimalBig";
+              if (last === "min") return { min: dom.min, max: dom.min, hasArithmetic: false, isBigIntTy: isBig, isWrap32: false };
+              if (last === "max") return { min: dom.max, max: dom.max, hasArithmetic: false, isBigIntTy: isBig, isWrap32: false };
+              if (last === "zero") return { min: 0n, max: 0n, hasArithmetic: false, isBigIntTy: isBig, isWrap32: false };
+            }
+          }
+        }
+        if (!this.contractExprIsProvenNumTarget(expr.target, env)) return null;
         return this.tyToIntBounds(this.inferContractTy(expr, env));
       }
       default:
@@ -4782,7 +5094,7 @@ class ModuleCodegen {
 
   private inferContractTy(
     expr: Expr,
-    env: ReadonlyMap<string, { js: string; ty: Ty; isBig?: boolean }>,
+    env: ReadonlyMap<string, { js: string; ty: Ty; isBig?: boolean; isNum?: boolean }>,
   ): Ty | undefined {
     const known = this.checked.exprTypes.get(expr);
     if (known !== undefined) return known;
@@ -4922,8 +5234,11 @@ class ModuleCodegen {
       sig.params.filter((p) => this.typeHasString(p.type)).length >= 2;
     if (needsBudget) this.need("budget");
 
-    // M7: Quote JS reserved export names using `export { _ex$0 as "delete" }`.
-    const needsAlias = JS_RESERVED.has(fnName) || !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(fnName);
+    // M7 / Should-Fix #3: Quote JS reserved export names AND `_`-prefixed names (avoid clashing with runtime helpers like `_inInt`!).
+    const needsAlias =
+      JS_RESERVED.has(fnName) ||
+      fnName.startsWith("_") ||
+      !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(fnName);
     const localExportSym = needsAlias ? `_ex$${this.exportAliasCounter++}` : fnName;
     const header = needsAlias
       ? `function ${localExportSym}(${paramNames.join(", ")}) {`
@@ -4936,15 +5251,39 @@ class ModuleCodegen {
     const bArg = needsBudget ? "_b" : "null";
 
     const decodedVars: string[] = [];
-    const reqEnv = new Map<string, { js: string; ty: Ty; isBig?: boolean }>();
+    const reqEnv = new Map<string, { js: string; ty: Ty; isBig?: boolean; isNum?: boolean }>();
 
     // Minor: Wrap ingress decoding in `try/catch` so revoked Proxies or throwing getters
     // become clean `Taut.Boundary.TypeMismatch` outcomes rather than uncaught exceptions!
     const needsProxyCatch = sig.params.some((p) => !this.isScalarPrimTy(p.type));
     const inIndent = needsProxyCatch ? "    " : "  ";
+    const letDecls: string[] = [];
+    const bodyStmts: string[] = [];
+    const flatFieldMap = new Map<string, Map<string, string>>();
+
+    // Pre-pass: check whether we can emit a direct flat facade (no throwaway input `_S$*` alloc or
+    // redundant `_fn$*$raw` wrapper call — huge Bun JSC & V8 win while preserving 100% of defenses!).
+    const candidateFlatParams = new Set<string>();
+    if (!needsBudget) {
+      for (const p of sig.params) {
+        if (p.type.kind === "Struct" && !this.containsSecret(p.type) && !this.typeNeedsBudget(p.type)) {
+          candidateFlatParams.add(p.name);
+        }
+      }
+    }
+    const useDirectFlatFacade =
+      !needsBudget &&
+      decl.body !== null &&
+      candidateFlatParams.size > 0 &&
+      this.canFreezeStructInPlace(sig.returnType) &&
+      this.canInlineFlatFacade(decl, candidateFlatParams);
+
     if (needsProxyCatch) {
-      lines.push(`  let ${sig.params.map((_, i) => `_p${i}`).join(", ")};`);
-      lines.push(`  try {`);
+      for (let i = 0; i < sig.params.length; i++) {
+        const p = sig.params[i]!;
+        if (useDirectFlatFacade && candidateFlatParams.has(p.name)) continue;
+        letDecls.push(`_p${i}`);
+      }
     }
 
     for (let i = 0; i < sig.params.length; i++) {
@@ -4952,74 +5291,202 @@ class ModuleCodegen {
       const pRaw = paramNames[i]!;
       const pDec = `_p${i}`;
       decodedVars.push(pDec);
-      reqEnv.set(p.name, { js: pDec, ty: p.type });
+      reqEnv.set(p.name, { js: pDec, ty: p.type, isNum: true });
 
       // Perf P1: For flat top-level non-budget structs with zero secret fields (e.g. `StockRow`),
-      // emit a super-compact flat decoder `_inF$<id>` with inlined scalar checks!
-      // For scalar top-level params (e.g. `expected_version: Version`, `qty: Units`), inline checks too!
+      // inline decoding directly into the facade with early `return _toBndErr(...)`!
       const inlinedParam = this.tryEmitInlinedScalarCheck(p.type, pRaw, pDec, null);
       if (inlinedParam !== null) {
         if (needsProxyCatch) {
           for (const ln of inlinedParam) {
             const fixed = ln.replace(`const ${pDec} = `, `${pDec} = `);
-            lines.push(`${inIndent}${fixed.trimStart().replace(/return (_bf\w+\([^)]*\));/, `return _toBndErr($1.root(${JSON.stringify(p.name)}));`)}`);
+            bodyStmts.push(`${inIndent}${fixed.trimStart().replace(/return (_bf\w+\([^)]*\));/, `return _toBndErr($1.root(${JSON.stringify(p.name)}));`)}`);
           }
         } else {
           for (const ln of inlinedParam) {
-            lines.push(`${inIndent}${ln.trimStart().replace(/return (_bf\w+\([^)]*\));/, `return _toBndErr($1.root(${JSON.stringify(p.name)}));`)}`);
+            bodyStmts.push(`${inIndent}${ln.trimStart().replace(/return (_bf\w+\([^)]*\));/, `return _toBndErr($1.root(${JSON.stringify(p.name)}));`)}`);
           }
         }
+      } else if (
+        !needsBudget &&
+        p.type.kind === "Struct" &&
+        !this.containsSecret(p.type) &&
+        !this.typeNeedsBudget(p.type)
+      ) {
+        const def = this.resolveStructDef(p.type.moduleName, p.type.name);
+        if (def === undefined) {
+          throw new Error(`TautCodegenError: Unknown struct '${p.type.moduleName}.${p.type.name}' in export ingress`);
+        }
+        const sym = this.typeSymbol(def.moduleName, def.name);
+        const subst = makeTypeSubst(def.typeParams, p.type.args);
+        const rootLit = JSON.stringify(p.name);
+        const stName = JSON.stringify(def.name);
+        const skipAlloc = useDirectFlatFacade && candidateFlatParams.has(p.name);
+        const pFieldMap = new Map<string, string>();
+        bodyStmts.push(`${inIndent}if (typeof ${pRaw} !== "object" || ${pRaw} === null || Array.isArray(${pRaw})) return _toBndErr(_bfType(${stName}, false).root(${rootLit}));`);
+        bodyStmts.push(`${inIndent}if (Object.hasOwn(${pRaw}, "__proto__")) return _toBndErr(_bfProto(${stName}, false).root(${rootLit}));`);
+        const decVars: string[] = [];
+        for (let fi = 0; fi < def.fieldOrder.length; fi++) {
+          const fName = def.fieldOrder[fi]!;
+          const fTy = substituteTy(def.fields.get(fName)!, subst);
+          const fLit = JSON.stringify(fName);
+          const rVar = this.fresh("_fr");
+          const dVar = this.fresh("_fd");
+          decVars.push(dVar);
+          pFieldMap.set(fName, dVar);
+          if (skipAlloc && needsProxyCatch) letDecls.push(dVar);
+          bodyStmts.push(`${inIndent}if (!Object.hasOwn(${pRaw}, ${fLit})) return _toBndErr(_bfMiss(${fLit}, ${JSON.stringify(formatType(fTy))}, false).root(${rootLit}));`);
+          bodyStmts.push(`${inIndent}const ${rVar} = ${propAccess(pRaw, fName)};`);
+          const inl = this.tryEmitInlinedScalarCheck(fTy, rVar, dVar, fLit);
+          if (inl !== null) {
+            for (const ln of inl) {
+              const adjusted = skipAlloc && needsProxyCatch ? ln.replace(`const ${dVar} = `, `${dVar} = `) : ln;
+              bodyStmts.push(`${inIndent}${adjusted.trimStart().replace(/return (_bf\w+\([^;]*);/, `return _toBndErr($1.root(${rootLit}));`)}`);
+            }
+          } else {
+            const callExpr = this.emitIngressCall(fTy, rVar, "1", "null", "false");
+            if (skipAlloc && needsProxyCatch) {
+              bodyStmts.push(`${inIndent}${dVar} = ${callExpr};`);
+            } else {
+              bodyStmts.push(`${inIndent}const ${dVar} = ${callExpr};`);
+            }
+            bodyStmts.push(`${inIndent}if (${this.ingressFailGuard(fTy, dVar)}) return _toBndErr(${dVar}.field(${fLit}).root(${rootLit}));`);
+          }
+        }
+        flatFieldMap.set(p.name, pFieldMap);
+        const invLines: string[] = [];
+        if (def.decl.invariants.length > 0) {
+          const allSimple = def.decl.invariants.every((inv) => !this.contractExprMayTrapWD(inv));
+          if (allSimple) {
+            const structTy: StructTy = {
+              kind: "Struct",
+              moduleName: def.moduleName,
+              name: def.name,
+              args: p.type.args,
+            };
+            const invEnv = new Map<string, { js: string; ty: Ty; isNum?: boolean }>([["self", { js: pDec, ty: structTy, isNum: true }]]);
+            const prevOverrides = this.flatFieldOverrides;
+            this.flatFieldOverrides = new Map([["self", pFieldMap]]);
+            try {
+              for (const inv of def.decl.invariants) {
+                invLines.push(`${inIndent}if (!(${this.emitContractExpr(inv, invEnv)})) return _toBndErr(_bfInv(${stName}, false).root(${rootLit}));`);
+              }
+            } finally {
+              this.flatFieldOverrides = prevOverrides;
+            }
+          } else {
+            invLines.push(`${inIndent}if (!_checkInv$${sym}(${skipAlloc ? `new _S$${sym}(${decVars.join(", ")})` : pDec})) return _toBndErr(_bfInv(${stName}, false).root(${rootLit}));`);
+          }
+        }
+        // Hoist simple invariants before allocating `new _S$sym(...)` (keeps decoded scalars in registers!).
+        if (def.decl.invariants.length > 0 && def.decl.invariants.every((inv) => !this.contractExprMayTrapWD(inv))) {
+          bodyStmts.push(...invLines);
+          if (!skipAlloc) {
+            if (needsProxyCatch) bodyStmts.push(`${inIndent}${pDec} = new _S$${sym}(${decVars.join(", ")});`);
+            else bodyStmts.push(`${inIndent}const ${pDec} = new _S$${sym}(${decVars.join(", ")});`);
+          }
+        } else {
+          if (!skipAlloc) {
+            if (needsProxyCatch) bodyStmts.push(`${inIndent}${pDec} = new _S$${sym}(${decVars.join(", ")});`);
+            else bodyStmts.push(`${inIndent}const ${pDec} = new _S$${sym}(${decVars.join(", ")});`);
+          }
+          bodyStmts.push(...invLines);
+        }
       } else {
-        const decExpr =
-          !needsBudget &&
-          p.type.kind === "Struct" &&
-          !this.containsSecret(p.type) &&
-          !this.typeNeedsBudget(p.type)
-            ? this.emitFlatStructIngressCall(p.type, pRaw)
-            : this.emitIngressCall(p.type, pRaw, "0", bArg, "false");
+        const decExpr = this.emitIngressCall(p.type, pRaw, "0", bArg, "false");
         const checkGuard = this.ingressFailGuard(p.type, pDec);
         if (needsProxyCatch) {
-          lines.push(`${inIndent}${pDec} = ${decExpr};`);
+          bodyStmts.push(`${inIndent}${pDec} = ${decExpr};`);
         } else {
-          lines.push(`${inIndent}const ${pDec} = ${decExpr};`);
+          bodyStmts.push(`${inIndent}const ${pDec} = ${decExpr};`);
         }
-        lines.push(`${inIndent}if (${checkGuard}) return _toBndErr(${pDec}.root(${JSON.stringify(p.name)}));`);
+        bodyStmts.push(`${inIndent}if (${checkGuard}) return _toBndErr(${pDec}.root(${JSON.stringify(p.name)}));`);
       }
     }
 
     if (needsProxyCatch) {
+      lines.push(`  let ${letDecls.join(", ")};`);
+      lines.push(`  try {`);
+      lines.push(...bodyStmts);
       lines.push(`  } catch (_hostile) {`);
       lines.push(`    return _toBndErr(_bfType("valid input (hostile getter/Proxy threw)", false));`);
       lines.push(`  }`);
+    } else {
+      lines.push(...bodyStmts);
     }
 
     // 2. Evaluate `requires` strictly on completed private copies (uniform BigInt exact math!)
     if (decl.requires.length > 0) {
       const hasSecretParam = sig.params.some((p) => this.containsSecret(p.type));
       const needsWd = decl.requires.some((r) => this.contractExprMayTrapWD(r));
-      if (needsWd) {
-        this.need("contractWD");
-        lines.push(`  try {`);
-        for (let i = 0; i < decl.requires.length; i++) {
-          const condJs = this.emitContractExpr(decl.requires[i]!, reqEnv);
+      const prevOverrides = this.flatFieldOverrides;
+      if (useDirectFlatFacade) this.flatFieldOverrides = flatFieldMap;
+      try {
+        if (needsWd) {
+          this.need("contractWD");
+          lines.push(`  try {`);
+          for (let i = 0; i < decl.requires.length; i++) {
+            const condJs = this.emitContractExpr(decl.requires[i]!, reqEnv);
+            lines.push(
+              `    if (!(${condJs})) return _toBndErr(_bfPre(${JSON.stringify(fnName)}, ${i + 1}, ${hasSecretParam}));`,
+            );
+          }
           lines.push(
-            `    if (!(${condJs})) return _toBndErr(_bfPre(${JSON.stringify(fnName)}, ${i + 1}, ${hasSecretParam}));`,
+            `  } catch (_e) { if (_e === _WD) return _toBndErr(_bfPre(${JSON.stringify(fnName)}, 0, ${hasSecretParam})); throw _e; }`,
           );
+        } else {
+          for (let i = 0; i < decl.requires.length; i++) {
+            const condJs = this.emitContractExpr(decl.requires[i]!, reqEnv);
+            lines.push(
+              `  if (!(${condJs})) return _toBndErr(_bfPre(${JSON.stringify(fnName)}, ${i + 1}, ${hasSecretParam}));`,
+            );
+          }
         }
-        lines.push(
-          `  } catch (_e) { if (_e === _WD) return _toBndErr(_bfPre(${JSON.stringify(fnName)}, 0, ${hasSecretParam})); throw _e; }`,
-        );
-      } else {
-        for (let i = 0; i < decl.requires.length; i++) {
-          const condJs = this.emitContractExpr(decl.requires[i]!, reqEnv);
-          lines.push(
-            `  if (!(${condJs})) return _toBndErr(_bfPre(${JSON.stringify(fnName)}, ${i + 1}, ${hasSecretParam}));`,
-          );
-        }
+      } finally {
+        this.flatFieldOverrides = prevOverrides;
       }
     }
 
-    // 3. Call module-private `_fn$<name>$raw(...)`
+    // 3. Perf P1: Direct flat facade body (skips throwaway input `_S$*` alloc & `_Fail` wrapper!).
+    if (useDirectFlatFacade && decl.body !== null) {
+      const flatScope = new LexicalScope(new Set(sig.params.map((p) => p.name)));
+      for (let i = 0; i < sig.params.length; i++) {
+        const p = sig.params[i]!;
+        if (!flatFieldMap.has(p.name)) {
+          flatScope.bindExact(p.name, `_p${i}`);
+        }
+      }
+      const prevOverrides = this.flatFieldOverrides;
+      const prevWrap = this.activeFacadeWrap;
+      this.flatFieldOverrides = flatFieldMap;
+      this.activeFacadeWrap = {
+        ok: (valJs) => `Object.freeze(new _Ok(Object.freeze(${valJs})))`,
+        fail: (errJs) =>
+          sig.fails.length > 0
+            ? `Object.freeze(new _Err(${this.emitErrorEgressExpr(sig.fails, errJs)}))`
+            : `Object.freeze(new _Err(${errJs}))`,
+      };
+      try {
+        this.emitTailReturn(
+          decl.body,
+          lines,
+          { fnName, loopVars: [], tailEnabled: false },
+          flatScope,
+          null,
+          "  ",
+        );
+      } finally {
+        this.flatFieldOverrides = prevOverrides;
+        this.activeFacadeWrap = prevWrap;
+      }
+      lines.push(`}`);
+      if (needsAlias) {
+        lines.push(`export { ${localExportSym} as ${JSON.stringify(fnName)} };`);
+      }
+      return lines.join("\n");
+    }
+
+    // 3b. Call module-private `_fn$<name>$raw(...)`
     lines.push(`  const _res = ${rawSym}(${decodedVars.join(", ")});`);
 
     // 4. Handle typed `fail` sentinel using fast property discriminator (Perf P1)
@@ -5032,7 +5499,11 @@ class ModuleCodegen {
     }
 
     // 5. Copy-on-egress & deep-freeze return value
-    const valOut = this.emitEgressCall(sig.returnType, "_res");
+    // Perf P1 (Should-Fix #6): For flat scalar structs with zero Decimal/Secret/mangled fields,
+    // freeze the module-private `_S$*` instance directly in place (zero redundant `_Out$` allocation!).
+    const valOut = this.canFreezeStructInPlace(sig.returnType)
+      ? `Object.freeze(_res)`
+      : this.emitEgressCall(sig.returnType, "_res");
     lines.push(`  return Object.freeze(new _Ok(${valOut}));`);
     lines.push(`}`);
     if (needsAlias) {
@@ -5040,6 +5511,124 @@ class ModuleCodegen {
     }
 
     return lines.join("\n");
+  }
+
+  private canInlineFlatFacade(
+    decl: FnDecl,
+    flatParams: ReadonlySet<string>,
+  ): boolean {
+    if (decl.body === null) return false;
+    const visit = (expr: Expr, allowFail: boolean): boolean => {
+      switch (expr.kind) {
+        case "ParenExpr":
+          return visit(expr.inner, allowFail);
+        case "BoolLitExpr":
+        case "IntLitExpr":
+        case "DecimalLitExpr":
+        case "FloatLitExpr":
+        case "StringLitExpr":
+        case "MultilineStringLitExpr":
+        case "UnitExpr":
+          return true;
+        case "VarExpr":
+          return !flatParams.has(expr.name);
+        case "PathExpr":
+          return expr.path.segments.length > 1 || !flatParams.has(expr.path.segments[0]!.name);
+        case "FieldExpr":
+          if (expr.target.kind === "VarExpr" && flatParams.has(expr.target.name)) {
+            return true;
+          }
+          return visit(expr.target, false);
+        case "UnaryExpr":
+          return visit(expr.operand, false);
+        case "BinaryExpr":
+          return visit(expr.left, false) && visit(expr.right, false);
+        case "StructLitExpr":
+          if (expr.spread !== null && !visit(expr.spread, false)) return false;
+          return expr.fields.every((f) => visit(f.value, false));
+        case "RecordLitExpr":
+          if (expr.spread !== null && !visit(expr.spread, false)) return false;
+          return expr.fields.every((f) => visit(f.value, false));
+        case "FailExpr":
+          return allowFail && visit(expr.error, false);
+        case "CallExpr": {
+          const qa = this.extractQualifiedAccess(expr.callee);
+          if (qa !== null) {
+            const dom = this.checked.iface.domains.get(qa.head);
+            if (dom !== undefined && (qa.member === "from_int" || qa.member === "from_decimal")) {
+              return expr.args.every((a) => a.kind !== "FoldInvariantArg" && visit(a.value, false));
+            }
+            if (qa.head === "Decimal" && qa.member === "mul_int") {
+              return expr.args.every((a) => a.kind !== "FoldInvariantArg" && visit(a.value, false));
+            }
+            return false;
+          }
+          const simple =
+            expr.callee.kind === "VarExpr"
+              ? expr.callee.name
+              : expr.callee.kind === "PathExpr" && expr.callee.path.segments.length === 1
+                ? expr.callee.path.segments[0]!.name
+                : null;
+          if (simple !== null) {
+            const isCtor = [...this.checked.iface.errors.values()].some((e) => e.variants.has(simple));
+            if (isCtor) {
+              return expr.args.every((a) => a.kind !== "FoldInvariantArg" && visit(a.value, false));
+            }
+          }
+          return false;
+        }
+        case "IfExpr":
+          if (!visit(expr.condition, false)) return false;
+          if (!visit(expr.thenBranch, allowFail)) return false;
+          return expr.elseBranch === null || visit(expr.elseBranch, allowFail);
+        case "BlockExpr":
+          for (const s of expr.stmts) {
+            if (s.kind === "LetStmt") {
+              if (s.pattern.kind === "VarPat" && flatParams.has(s.pattern.name.name)) return false;
+              if (!visit(s.value, false)) return false;
+            } else {
+              const isGuardFail =
+                s.expr.kind === "IfExpr" &&
+                s.expr.elseBranch === null &&
+                this.isAlwaysReturning(s.expr.thenBranch);
+              if (!visit(s.expr, allowFail && (isGuardFail || s.expr.kind === "FailExpr"))) return false;
+            }
+          }
+          return expr.tail === null || visit(expr.tail, allowFail);
+        default:
+          return false;
+      }
+    };
+    return visit(decl.body, true);
+  }
+
+  private canFreezeStructInPlace(ty: Ty): boolean {
+    if (ty.kind !== "Struct" || this.isRecursiveTy(ty)) return false;
+    const def = this.resolveStructDef(ty.moduleName, ty.name);
+    if (def === undefined) return false;
+    const subst = makeTypeSubst(def.typeParams, ty.args);
+    for (const fName of def.fieldOrder) {
+      if (mangleInternalField(fName) !== fName) return false;
+      const fTy = substituteTy(def.fields.get(fName)!, subst);
+      switch (fTy.kind) {
+        case "Int":
+        case "Int32":
+        case "WrapInt32":
+        case "BigInt":
+        case "Float64":
+        case "FiniteFloat":
+        case "Bool":
+        case "Text":
+        case "Unit":
+          break;
+        case "Domain":
+          if (fTy.base.kind === "Decimal53" || fTy.base.kind === "DecimalBig") return false;
+          break;
+        default:
+          return false;
+      }
+    }
+    return true;
   }
 
   private isScalarPrimTy(ty: Ty): boolean {
@@ -5090,12 +5679,12 @@ class ModuleCodegen {
           const subBase = substituteTy(def.baseType, makeTypeSubst(def.typeParams, ty.args));
           return this.ingressFailGuard(subBase, varName);
         }
-        return `${varName} instanceof _BndFail`;
+        return `(${varName} !== null && typeof ${varName} === "object" && ${varName}._bf === true)`;
       }
       case "Secret":
         return this.ingressFailGuard(ty.inner, varName);
       default:
-        return `${varName} instanceof _BndFail`;
+        return `(${varName} !== null && typeof ${varName} === "object" && ${varName}._bf === true)`;
     }
   }
 
@@ -5418,7 +6007,7 @@ class ModuleCodegen {
         return `_inInt32(${valJs}, -2147483648, 2147483647, "WrapInt32", ${secretExpr})`;
       case "BigInt":
         this.need("inBigInt");
-        return `_inBigInt(${valJs}, null, null, "BigInt", ${secretExpr})`;
+        return `_inBigInt(${valJs}, null, null, "BigInt", ${budgetJs}, ${secretExpr})`;
       case "Float64":
         this.need("inFloat");
         return `_inFloat(${valJs}, false, ${secretExpr})`;
@@ -5456,7 +6045,7 @@ class ModuleCodegen {
         }
         if (ty.base.kind === "BigInt") {
           this.need("inBigInt");
-          return `_inBigInt(${valJs}, _Dom$${sym}$min, _Dom$${sym}$max, ${JSON.stringify(ty.name)}, ${secretExpr})`;
+          return `_inBigInt(${valJs}, _Dom$${sym}$min, _Dom$${sym}$max, ${JSON.stringify(ty.name)}, ${budgetJs}, ${secretExpr})`;
         }
         if (ty.min >= MIN_INT32_BIG && ty.max <= MAX_INT32_BIG) {
           this.need("inInt32");
@@ -5587,7 +6176,7 @@ class ModuleCodegen {
     if (ty.kind === "Int") {
       return [
         `  if (typeof ${rawVar} !== "number") return _bfType("Int", false)${suffix};`,
-        `  if (!Number.isSafeInteger(${rawVar})) return _bfNum("Int", false)${suffix};`,
+        `  if ((${rawVar} | 0) !== ${rawVar} && !Number.isSafeInteger(${rawVar})) return _bfNum("Int", false)${suffix};`,
         `  const ${decVar} = ${rawVar} === 0 ? 0 : ${rawVar};`,
       ];
     }
@@ -5607,7 +6196,7 @@ class ModuleCodegen {
       if (ty.base.kind === "Int") {
         return [
           `  if (typeof ${rawVar} !== "number") return _bfType(${label}, false)${suffix};`,
-          `  if (!Number.isSafeInteger(${rawVar})) return _bfNum(${label}, false)${suffix};`,
+          `  if ((${rawVar} | 0) !== ${rawVar} && !Number.isSafeInteger(${rawVar})) return _bfNum(${label}, false)${suffix};`,
           `  const ${decVar} = ${rawVar} === 0 ? 0 : ${rawVar};`,
           `  if (${decVar} < _Dom$${sym}$min || ${decVar} > _Dom$${sym}$max) return _bfRange(${label}, false)${suffix};`,
         ];
@@ -5630,7 +6219,7 @@ class ModuleCodegen {
       baseCall = `_inDecBig(raw, ${def.base.scale}, _Dom$${sym}$min, _Dom$${sym}$max, ${JSON.stringify(def.name)}, b, secret)`;
     } else if (def.base.kind === "BigInt") {
       this.need("inBigInt");
-      baseCall = `_inBigInt(raw, _Dom$${sym}$min, _Dom$${sym}$max, ${JSON.stringify(def.name)}, secret)`;
+      baseCall = `_inBigInt(raw, _Dom$${sym}$min, _Dom$${sym}$max, ${JSON.stringify(def.name)}, b, secret)`;
     } else if (def.min >= MIN_INT32_BIG && def.max <= MAX_INT32_BIG) {
       this.need("inInt32");
       baseCall = `_inInt32(raw, _Dom$${sym}$min, _Dom$${sym}$max, ${JSON.stringify(def.name)}, secret)`;
@@ -6031,12 +6620,7 @@ class ModuleCodegen {
     const subst = makeTypeSubst(def.typeParams, ty.args);
     const hasThenField = def.fieldOrder.includes("then");
     const params = def.fieldOrder.map((_, i) => `_f${i}`);
-    const assigns = def.fieldOrder.map((f, i) => {
-      if (f === "__proto__") {
-        return `    Object.defineProperty(this, "__proto__", { value: _f${i}, enumerable: true, writable: false, configurable: false });`;
-      }
-      return `    ${propAccess("this", f)} = _f${i};`;
-    });
+    const assigns = def.fieldOrder.map((f, i) => assignOwnPropLines(f, `_f${i}`));
 
     const args = def.fieldOrder.map((f) => {
       const fTy = substituteTy(def.fields.get(f)!, subst);
@@ -6069,12 +6653,7 @@ class ModuleCodegen {
     const fieldOrder = [...fields.keys()];
     const hasThenField = fieldOrder.includes("then");
     const params = fieldOrder.map((_, i) => `_f${i}`);
-    const assigns = fieldOrder.map((f, i) => {
-      if (f === "__proto__") {
-        return `    Object.defineProperty(this, "__proto__", { value: _f${i}, enumerable: true, writable: false, configurable: false });`;
-      }
-      return `    ${propAccess("this", f)} = _f${i};`;
-    });
+    const assigns = fieldOrder.map((f, i) => assignOwnPropLines(f, `_f${i}`));
     const args = fieldOrder.map((f) =>
       this.emitEgressCall(fields.get(f)!, propAccess("r", mangleInternalField(f))),
     );
@@ -6111,15 +6690,14 @@ class ModuleCodegen {
       propDefs: readonly { readonly prop: string; readonly arg: string }[],
       fixedTag?: string,
     ): void => {
+      // N2: Deduplicate `_OutIter*` class declarations globally per module!
+      if (this.emittedIterClasses.has(clsId)) return;
+      this.emittedIterClasses.add(clsId);
       const clsLines: string[] = [
         `class ${clsId} {`,
         `  constructor(${propDefs.map((p) => p.arg).join(", ")}) {`,
         ...(fixedTag !== undefined ? [`    this.tag = ${JSON.stringify(fixedTag)};`] : []),
-        ...propDefs.map((p) =>
-          p.prop === "__proto__"
-            ? `    Object.defineProperty(this, "__proto__", { value: ${p.arg}, enumerable: true, writable: false, configurable: false });`
-            : `    ${propAccess("this", p.prop)} = ${p.arg};`,
-        ),
+        ...propDefs.map((p) => assignOwnPropLines(p.prop, p.arg)),
         `  }`,
         `}`,
         ...freezeProtoLines(clsId, hasThenField),
@@ -6133,7 +6711,9 @@ class ModuleCodegen {
       if (emittedCases.has(tKey)) return tId;
       emittedCases.add(tKey);
 
-      caseLines.push(`  if (_tid === ${tId}) {`);
+      // N1: Build each `if (_tid === ...)` case in its OWN local buffer so child `visitTy`
+      // calls NEVER interleave into the middle of the parent's `if` block!
+      const localLines: string[] = [`  if (_tid === ${tId}) {`];
       switch (ty.kind) {
         case "Struct": {
           const def = this.resolveStructDef(ty.moduleName, ty.name)!;
@@ -6141,17 +6721,17 @@ class ModuleCodegen {
           const cls = `_OutIterS$${tId}`;
           const props = def.fieldOrder.map((f, i) => ({ prop: f, arg: `_f${i}` }));
           ensureNodeClass(cls, def.fieldOrder.includes("then"), props);
-          caseLines.push(`    const _n = new ${cls}(${def.fieldOrder.map(() => "undefined").join(", ")});`);
-          caseLines.push(`    _assign(_p, _k, _n);`);
-          caseLines.push(`    _toFreeze.push(_n);`);
+          localLines.push(`    const _n = new ${cls}(${def.fieldOrder.map(() => "undefined").join(", ")});`);
+          localLines.push(`    _assign(_p, _k, _n);`);
+          localLines.push(`    _toFreeze.push(_n);`);
           for (const f of def.fieldOrder) {
             const fTy = substituteTy(def.fields.get(f)!, subst);
             const srcExpr = propAccess("_v", mangleInternalField(f));
             if (this.isContainerTy(fTy)) {
               const childTid = visitTy(fTy);
-              caseLines.push(`    _stk.push(${childTid}, ${srcExpr}, _n, ${JSON.stringify(f)});`);
+              localLines.push(`    _stk.push(${childTid}, ${srcExpr}, _n, ${JSON.stringify(f)});`);
             } else {
-              caseLines.push(`    ${propAccess("_n", f)} = ${this.emitEgressCall(fTy, srcExpr)};`);
+              localLines.push(`    ${propAccess("_n", f)} = ${this.emitEgressCall(fTy, srcExpr)};`);
             }
           }
           break;
@@ -6161,40 +6741,40 @@ class ModuleCodegen {
           const adtKey = `${def.moduleName}.${def.name}`;
           if (this.nullaryAdts.has(adtKey)) {
             const names = [...def.variants.keys()];
-            caseLines.push(`    _assign(_p, _k, ${JSON.stringify(names)}[_v]);`);
+            localLines.push(`    _assign(_p, _k, ${JSON.stringify(names)}[_v]);`);
           } else {
             const subst = makeTypeSubst(def.typeParams, ty.args);
             let idx = 0;
             for (const [vName, shape] of def.variants) {
-              caseLines.push(`    ${idx === 0 ? "if" : "} else if"} (_v._tag === ${idx}) {`);
+              localLines.push(`    ${idx === 0 ? "if" : "} else if"} (_v._tag === ${idx}) {`);
               if (shape.kind === "Nullary") {
-                caseLines.push(`      _assign(_p, _k, Object.freeze(new _TagObj(${JSON.stringify(vName)})));`);
+                localLines.push(`      _assign(_p, _k, Object.freeze(new _TagObj(${JSON.stringify(vName)})));`);
               } else if (shape.kind === "Tuple") {
                 if (shape.types.length === 1) {
                   const eTy = substituteTy(shape.types[0]!, subst);
                   if (this.isContainerTy(eTy)) {
                     const cTid = visitTy(eTy);
-                    caseLines.push(`      const _n = new _TagValObj(${JSON.stringify(vName)}, undefined);`);
-                    caseLines.push(`      _assign(_p, _k, _n);`);
-                    caseLines.push(`      _toFreeze.push(_n);`);
-                    caseLines.push(`      _stk.push(${cTid}, _v._0, _n, "value");`);
+                    localLines.push(`      const _n = new _TagValObj(${JSON.stringify(vName)}, undefined);`);
+                    localLines.push(`      _assign(_p, _k, _n);`);
+                    localLines.push(`      _toFreeze.push(_n);`);
+                    localLines.push(`      _stk.push(${cTid}, _v._0, _n, "value");`);
                   } else {
-                    caseLines.push(`      _assign(_p, _k, Object.freeze(new _TagValObj(${JSON.stringify(vName)}, ${this.emitEgressCall(eTy, "_v._0")})));`);
+                    localLines.push(`      _assign(_p, _k, Object.freeze(new _TagValObj(${JSON.stringify(vName)}, ${this.emitEgressCall(eTy, "_v._0")})));`);
                   }
                 } else {
-                  caseLines.push(`      const _arr = [];`);
-                  caseLines.push(`      const _n = new _TagValsObj(${JSON.stringify(vName)}, _arr);`);
-                  caseLines.push(`      _assign(_p, _k, _n);`);
-                  caseLines.push(`      _toFreeze.push(_n);`);
-                  caseLines.push(`      _toFreeze.push(_arr);`);
+                  localLines.push(`      const _arr = [];`);
+                  localLines.push(`      const _n = new _TagValsObj(${JSON.stringify(vName)}, _arr);`);
+                  localLines.push(`      _assign(_p, _k, _n);`);
+                  localLines.push(`      _toFreeze.push(_n);`);
+                  localLines.push(`      _toFreeze.push(_arr);`);
                   for (let i = 0; i < shape.types.length; i++) {
                     const eTy = substituteTy(shape.types[i]!, subst);
-                    caseLines.push(`      _arr.push(undefined);`);
+                    localLines.push(`      _arr.push(undefined);`);
                     if (this.isContainerTy(eTy)) {
                       const cTid = visitTy(eTy);
-                      caseLines.push(`      _stk.push(${cTid}, _v._${i}, _arr, ${i});`);
+                      localLines.push(`      _stk.push(${cTid}, _v._${i}, _arr, ${i});`);
                     } else {
-                      caseLines.push(`      _arr[${i}] = ${this.emitEgressCall(eTy, `_v._${i}`)};`);
+                      localLines.push(`      _arr[${i}] = ${this.emitEgressCall(eTy, `_v._${i}`)};`);
                     }
                   }
                 }
@@ -6203,51 +6783,51 @@ class ModuleCodegen {
                 const cls = `_OutIterA$${tId}$${sanitizeSym(vName)}`;
                 const props = fNames.map((f, i) => ({ prop: adtVariantBoundaryKey(f), arg: `_f${i}` }));
                 ensureNodeClass(cls, fNames.includes("then"), props, vName);
-                caseLines.push(`      const _n = new ${cls}(${fNames.map(() => "undefined").join(", ")});`);
-                caseLines.push(`      _assign(_p, _k, _n);`);
-                caseLines.push(`      _toFreeze.push(_n);`);
+                localLines.push(`      const _n = new ${cls}(${fNames.map(() => "undefined").join(", ")});`);
+                localLines.push(`      _assign(_p, _k, _n);`);
+                localLines.push(`      _toFreeze.push(_n);`);
                 for (const f of fNames) {
                   const fTy = substituteTy(shape.fields.get(f)!, subst);
                   const wire = adtVariantBoundaryKey(f);
                   const srcExpr = propAccess("_v", mangleInternalField(f));
                   if (this.isContainerTy(fTy)) {
                     const cTid = visitTy(fTy);
-                    caseLines.push(`      _stk.push(${cTid}, ${srcExpr}, _n, ${JSON.stringify(wire)});`);
+                    localLines.push(`      _stk.push(${cTid}, ${srcExpr}, _n, ${JSON.stringify(wire)});`);
                   } else {
-                    caseLines.push(`      ${propAccess("_n", wire)} = ${this.emitEgressCall(fTy, srcExpr)};`);
+                    localLines.push(`      ${propAccess("_n", wire)} = ${this.emitEgressCall(fTy, srcExpr)};`);
                   }
                 }
               }
               idx++;
             }
-            caseLines.push(`    }`);
+            localLines.push(`    }`);
           }
           break;
         }
         case "Array": {
-          caseLines.push(`    const _arr = [];`);
-          caseLines.push(`    _assign(_p, _k, _arr);`);
-          caseLines.push(`    _toFreeze.push(_arr);`);
+          localLines.push(`    const _arr = [];`);
+          localLines.push(`    _assign(_p, _k, _arr);`);
+          localLines.push(`    _toFreeze.push(_arr);`);
           if (this.isContainerTy(ty.element)) {
             const cTid = visitTy(ty.element);
-            caseLines.push(`    for (let _i = 0, _l = _v.length; _i < _l; _i++) { _arr.push(undefined); _stk.push(${cTid}, _v[_i], _arr, _i); }`);
+            localLines.push(`    for (let _i = 0, _l = _v.length; _i < _l; _i++) { _arr.push(undefined); _stk.push(${cTid}, _v[_i], _arr, _i); }`);
           } else {
-            caseLines.push(`    for (let _i = 0, _l = _v.length; _i < _l; _i++) { _arr.push(${this.emitEgressCall(ty.element, "_v[_i]")}); }`);
+            localLines.push(`    for (let _i = 0, _l = _v.length; _i < _l; _i++) { _arr.push(${this.emitEgressCall(ty.element, "_v[_i]")}); }`);
           }
           break;
         }
         case "Tuple": {
-          caseLines.push(`    const _arr = [];`);
-          caseLines.push(`    _assign(_p, _k, _arr);`);
-          caseLines.push(`    _toFreeze.push(_arr);`);
+          localLines.push(`    const _arr = [];`);
+          localLines.push(`    _assign(_p, _k, _arr);`);
+          localLines.push(`    _toFreeze.push(_arr);`);
           for (let i = 0; i < ty.elements.length; i++) {
             const eTy = ty.elements[i]!;
-            caseLines.push(`    _arr.push(undefined);`);
+            localLines.push(`    _arr.push(undefined);`);
             if (this.isContainerTy(eTy)) {
               const cTid = visitTy(eTy);
-              caseLines.push(`    _stk.push(${cTid}, _v[${i}], _arr, ${i});`);
+              localLines.push(`    _stk.push(${cTid}, _v[${i}], _arr, ${i});`);
             } else {
-              caseLines.push(`    _arr[${i}] = ${this.emitEgressCall(eTy, `_v[${i}]`)};`);
+              localLines.push(`    _arr[${i}] = ${this.emitEgressCall(eTy, `_v[${i}]`)};`);
             }
           }
           break;
@@ -6257,17 +6837,17 @@ class ModuleCodegen {
           const cls = `_OutIterR$${tId}`;
           const props = fNames.map((f, i) => ({ prop: f, arg: `_f${i}` }));
           ensureNodeClass(cls, fNames.includes("then"), props);
-          caseLines.push(`    const _n = new ${cls}(${fNames.map(() => "undefined").join(", ")});`);
-          caseLines.push(`    _assign(_p, _k, _n);`);
-          caseLines.push(`    _toFreeze.push(_n);`);
+          localLines.push(`    const _n = new ${cls}(${fNames.map(() => "undefined").join(", ")});`);
+          localLines.push(`    _assign(_p, _k, _n);`);
+          localLines.push(`    _toFreeze.push(_n);`);
           for (const f of fNames) {
             const fTy = ty.fields.get(f)!;
             const srcExpr = propAccess("_v", mangleInternalField(f));
             if (this.isContainerTy(fTy)) {
               const cTid = visitTy(fTy);
-              caseLines.push(`    _stk.push(${cTid}, ${srcExpr}, _n, ${JSON.stringify(f)});`);
+              localLines.push(`    _stk.push(${cTid}, ${srcExpr}, _n, ${JSON.stringify(f)});`);
             } else {
-              caseLines.push(`    ${propAccess("_n", f)} = ${this.emitEgressCall(fTy, srcExpr)};`);
+              localLines.push(`    ${propAccess("_n", f)} = ${this.emitEgressCall(fTy, srcExpr)};`);
             }
           }
           break;
@@ -6277,21 +6857,22 @@ class ModuleCodegen {
           const baseTy = substituteTy(def.baseType!, makeTypeSubst(def.typeParams, ty.args));
           if (this.isContainerTy(baseTy)) {
             const cTid = visitTy(baseTy);
-            caseLines.push(`    _stk.push(${cTid}, _v, _p, _k);`);
+            localLines.push(`    _stk.push(${cTid}, _v, _p, _k);`);
           } else {
-            caseLines.push(`    _assign(_p, _k, ${this.emitEgressCall(baseTy, "_v")});`);
+            localLines.push(`    _assign(_p, _k, ${this.emitEgressCall(baseTy, "_v")});`);
           }
           break;
         }
         case "Secret":
-          caseLines.push(`    _assign(_p, _k, "[REDACTED]");`);
+          localLines.push(`    _assign(_p, _k, "[REDACTED]");`);
           break;
         default:
-          caseLines.push(`    _assign(_p, _k, ${this.emitEgressCall(ty, "_v")});`);
+          localLines.push(`    _assign(_p, _k, ${this.emitEgressCall(ty, "_v")});`);
           break;
       }
-      caseLines.push(`    continue;`);
-      caseLines.push(`  }`);
+      localLines.push(`    continue;`);
+      localLines.push(`  }`);
+      caseLines.push(...localLines);
       return tId;
     };
 
@@ -6357,8 +6938,8 @@ class ModuleCodegen {
         const clsName = `_Out$A$${id}$${sanitizeSym(vName)}`;
         const fNames = [...shape.fields.keys()];
         const ps = fNames.map((_, i) => `_f${i}`);
-        // M6: Mangle variant field named `tag` on egress (`$tag`) so it NEVER overwrites `this.tag`!
-        const assigns = fNames.map((f, i) => `    ${propAccess("this", adtVariantBoundaryKey(f))} = _f${i};`);
+        // M6 / N5: Mangle variant field named `tag` on egress (`$tag`) and safely define `constructor`/`__proto__`!
+        const assigns = fNames.map((f, i) => assignOwnPropLines(adtVariantBoundaryKey(f), `_f${i}`));
         const args = fNames.map((f) =>
           this.emitEgressCall(
             substituteTy(shape.fields.get(f)!, subst),
@@ -6456,7 +7037,7 @@ class ModuleCodegen {
         const dCls = `_Out$ErrDet$${sym}$${vSym}`;
         const fNames = [...shape.fields.keys()];
         const ps = fNames.map((_, i) => `_f${i}`);
-        const assigns = fNames.map((f, i) => `    ${propAccess("this", f)} = _f${i};`);
+        const assigns = fNames.map((f, i) => assignOwnPropLines(f, `_f${i}`));
         const args = fNames.map((f) =>
           this.emitEgressCall(shape.fields.get(f)!, propAccess("e", mangleInternalField(f))),
         );
@@ -6509,6 +7090,7 @@ class ModuleCodegen {
         `    this.kind = kind;`,
         `  }`,
         `}`,
+        `Object.freeze(_TautTrap.prototype);`,
       ].join("\n"));
     }
     if (has("trapIntOverflow")) out.push(`function _trapIntOverflow(msg) { throw new _TautTrap("IntOverflow", msg); }`);
@@ -6517,6 +7099,9 @@ class ModuleCodegen {
     if (has("trapOverflow")) out.push(`function _trapOverflow(msg) { throw new _TautTrap("Overflow", msg); }`);
     if (has("trapDivByZero")) out.push(`function _trapDivByZero(msg) { throw new _TautTrap("DivByZero", msg); }`);
     if (has("trapBound")) out.push(`function _trapBound(msg) { throw new _TautTrap("DomainBoundViolation", msg); }`);
+    if (has("trapDomInt")) out.push(`function _trapDomInt(v, msg) { if (!(v >= -9007199254740991 && v <= 9007199254740991)) _trapIntOverflow(msg); _trapBound(msg); }`);
+    if (has("trapDomInt32")) out.push(`function _trapDomInt32(v, msg) { if (!(v >= -2147483648 && v <= 2147483647)) _trapInt32Overflow(msg); _trapBound(msg); }`);
+    if (has("trapDomDec")) out.push(`function _trapDomDec(v, msg) { if (!(v >= -9007199254740991 && v <= 9007199254740991)) _trapDecimalOverflow(msg); _trapBound(msg); }`);
     if (has("trapArrayMaxLen")) out.push(`function _trapArrayMaxLen(msg) { throw new _TautTrap("ArrayMaxLenExceeded", msg); }`);
     if (has("trapBuilderFinished")) out.push(`function _trapBuilderFinished(msg) { throw new _TautTrap("BuilderFinished", msg); }`);
     if (has("trapInvariant")) out.push(`function _trapInvariant(msg) { throw new _TautTrap("InvariantViolation", msg); }`);
@@ -6559,20 +7144,25 @@ class ModuleCodegen {
     if (has("cEq")) {
       out.push([
         `function _cEq(a, b) {`,
-        `  if (a === b) return true;`,
-        `  if ((typeof a === "bigint" && typeof b === "number") || (typeof a === "number" && typeof b === "bigint")) return a == b;`,
-        `  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;`,
-        `  if (Array.isArray(a)) {`,
-        `    if (!Array.isArray(b) || a.length !== b.length) return false;`,
-        `    for (let i = 0; i < a.length; i++) if (!_cEq(a[i], b[i])) return false;`,
-        `    return true;`,
-        `  }`,
-        `  if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;`,
-        `  const ka = Object.keys(a), kb = Object.keys(b);`,
-        `  if (ka.length !== kb.length) return false;`,
-        `  for (let i = 0; i < ka.length; i++) {`,
-        `    const k = ka[i];`,
-        `    if (!Object.hasOwn(b, k) || !_cEq(a[k], b[k])) return false;`,
+        `  const stk = [a, b];`,
+        `  while (stk.length > 0) {`,
+        `    const y = stk.pop(), x = stk.pop();`,
+        `    if (x === y) continue;`,
+        `    if ((typeof x === "bigint" && typeof y === "number") || (typeof x === "number" && typeof y === "bigint")) { if (x == y) continue; return false; }`,
+        `    if (x === null || y === null || typeof x !== "object" || typeof y !== "object") return false;`,
+        `    if (Array.isArray(x)) {`,
+        `      if (!Array.isArray(y) || x.length !== y.length) return false;`,
+        `      for (let i = 0; i < x.length; i++) stk.push(x[i], y[i]);`,
+        `      continue;`,
+        `    }`,
+        `    if (Object.getPrototypeOf(x) !== Object.getPrototypeOf(y)) return false;`,
+        `    const kx = Object.keys(x), ky = Object.keys(y);`,
+        `    if (kx.length !== ky.length) return false;`,
+        `    for (let i = 0; i < kx.length; i++) {`,
+        `      const k = kx[i];`,
+        `      if (!Object.hasOwn(y, k)) return false;`,
+        `      stk.push(x[k], y[k]);`,
+        `    }`,
         `  }`,
         `  return true;`,
         `}`,
@@ -6902,22 +7492,27 @@ class ModuleCodegen {
     }
 
     if (has("tautEq")) {
-      // B3: Use `Object.getPrototypeOf` instead of `.constructor` (frozen prototypes have `constructor: undefined`)!
+      // B3 / Should-Fix #5: Iterative stack-based equality using `Object.getPrototypeOf` (handles 100k lists & frozen prototypes)!
       out.push([
         `function _tautEq(a, b) {`,
-        `  if (a === b) return true;`,
-        `  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;`,
-        `  if (Array.isArray(a)) {`,
-        `    if (!Array.isArray(b) || a.length !== b.length) return false;`,
-        `    for (let i = 0; i < a.length; i++) if (!_tautEq(a[i], b[i])) return false;`,
-        `    return true;`,
-        `  }`,
-        `  if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;`,
-        `  const ka = Object.keys(a), kb = Object.keys(b);`,
-        `  if (ka.length !== kb.length) return false;`,
-        `  for (let i = 0; i < ka.length; i++) {`,
-        `    const k = ka[i];`,
-        `    if (!Object.hasOwn(b, k) || !_tautEq(a[k], b[k])) return false;`,
+        `  const stk = [a, b];`,
+        `  while (stk.length > 0) {`,
+        `    const y = stk.pop(), x = stk.pop();`,
+        `    if (x === y) continue;`,
+        `    if (x === null || y === null || typeof x !== "object" || typeof y !== "object") return false;`,
+        `    if (Array.isArray(x)) {`,
+        `      if (!Array.isArray(y) || x.length !== y.length) return false;`,
+        `      for (let i = 0; i < x.length; i++) stk.push(x[i], y[i]);`,
+        `      continue;`,
+        `    }`,
+        `    if (Object.getPrototypeOf(x) !== Object.getPrototypeOf(y)) return false;`,
+        `    const kx = Object.keys(x), ky = Object.keys(y);`,
+        `    if (kx.length !== ky.length) return false;`,
+        `    for (let i = 0; i < kx.length; i++) {`,
+        `      const k = kx[i];`,
+        `      if (!Object.hasOwn(y, k)) return false;`,
+        `      stk.push(x[k], y[k]);`,
+        `    }`,
         `  }`,
         `  return true;`,
         `}`,
@@ -6942,6 +7537,8 @@ class ModuleCodegen {
         `  root(name) { this.segs.push(name); return this; }`,
         `  path() { let s = ""; for (let i = this.segs.length - 1; i >= 0; i--) s += this.segs[i]; return s; }`,
         `}`,
+        `Object.defineProperty(_BndFail.prototype, "_bf", { value: true, enumerable: false, writable: false, configurable: false });`,
+        `Object.freeze(_BndFail.prototype);`,
         `class _BndDet {`,
         `  constructor(path, expected, redacted) {`,
         `    this.path = path;`,
@@ -6993,11 +7590,18 @@ class ModuleCodegen {
     }
     if (has("inBigInt")) {
       out.push([
-        `function _inBigInt(raw, min, max, label, secret) {`,
+        `function _inBigInt(raw, min, max, label, b, secret) {`,
         `  let v;`,
         `  if (typeof raw === "bigint") v = raw;`,
-        `  else if (typeof raw === "string" && raw.length <= 1024 && /^-?(0|[1-9][0-9]*)$/.test(raw)) v = BigInt(raw);`,
-        `  else return _bfType(label, secret);`,
+        `  else if (typeof raw === "string") {`,
+        `    if (raw.length > 1024) return _bfType(label, secret);`,
+        `    if (b !== null) {`,
+        `      b.bytes += raw.length * 2;`,
+        `      if (b.bytes > 33554432) return _bfCap("Taut.Boundary.ByteLimitExceeded", "Payload exceeds 32 MiB byte limit", label, secret);`,
+        `    }`,
+        `    if (!/^-?(0|[1-9][0-9]*)$/.test(raw)) return _bfType(label, secret);`,
+        `    v = BigInt(raw);`,
+        `  } else return _bfType(label, secret);`,
         `  if ((min !== null && v < min) || (max !== null && v > max)) return _bfRange(label, secret);`,
         `  return v;`,
         `}`,
@@ -7555,7 +8159,8 @@ class ModuleCodegen {
         const kindStr = `${qual}.${vName}`;
         let detTs: string;
         if (shape.kind === "Nullary") {
-          detTs = `Readonly<Record<string, never>>`;
+          // Should-Fix #4: Never reference global `Readonly`/`Record` so user types named `Record`/`Readonly` cannot shadow!
+          detTs = `{ readonly [x: string]: never }`;
         } else if (shape.kind === "Tuple") {
           detTs = `readonly [${shape.types.map((t) => tyToTs(t, "out")).join(", ")}]`;
         } else {
@@ -7577,15 +8182,24 @@ class ModuleCodegen {
       if (item.kind === "FnDecl" && item.isExport && item.body !== null) {
         const sig = this.rootChecked.fnSigs.get(item);
         if (sig === undefined) continue;
+        const usedParams = new Set<string>();
         const params = sig.params
-          .map((p, i) => `  ${tsParamIdent(p.name, i)}: ${tyToTs(p.type, "in")},`)
+          .map((p, i) => {
+            let name = tsParamIdent(p.name, i);
+            while (usedParams.has(name)) name = `${name}_`;
+            usedParams.add(name);
+            return `  ${name}: ${tyToTs(p.type, "in")},`;
+          })
           .join("\n");
         const retOk = tyToTs(sig.returnType, "out");
         const errUnion = [
           ...sig.fails.map((e) => tsOutNames.get(`${e.moduleName}.${e.name}`) ?? e.name),
           "BoundaryError",
         ].join(" | ");
-        const needsAlias = JS_RESERVED.has(sig.name) || !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(sig.name);
+        const needsAlias =
+          JS_RESERVED.has(sig.name) ||
+          sig.name.startsWith("_") ||
+          !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(sig.name);
         if (needsAlias) {
           const aliasSym = `_ex$${dtsAliasIdx++}`;
           lines.push(

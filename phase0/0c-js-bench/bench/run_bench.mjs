@@ -109,7 +109,37 @@ pub export fn bench_internal(n: Int, items: Array(LineItem), tax_rate: TaxRate) 
 `;
 
 function stripFreeze(js) {
-  return js.replace(/Object\.freeze\(([^)]+)\)/g, "($1)");
+  let out = js;
+  let prev;
+  do {
+    prev = out;
+    out = out.replace(/Object\.freeze\(([^()]*)\)/g, "($1)");
+  } while (out !== prev);
+  // Strip ALL balanced `Object.freeze(...)` calls with nested parentheses (including error paths).
+  do {
+    prev = out;
+    let result = "";
+    let i = 0;
+    while (i < out.length) {
+      if (out.startsWith("Object.freeze(", i)) {
+        let depth = 1;
+        let j = i + "Object.freeze(".length;
+        while (j < out.length && depth > 0) {
+          if (out[j] === "(") depth++;
+          else if (out[j] === ")") depth--;
+          j++;
+        }
+        if (depth === 0) {
+          result += "(" + out.slice(i + "Object.freeze(".length, j - 1) + ")";
+          i = j;
+          continue;
+        }
+      }
+      result += out[i++];
+    }
+    out = result;
+  } while (out !== prev);
+  return out;
 }
 
 async function compileAndImport(src, noFreeze = false) {
@@ -505,6 +535,7 @@ const taxRawPool = [825, 750, 900, 625];
 // ============================================================================
 
 function measureLoop(fn, p0, p1, p2, mask, iterations, checkOk, rounds = 9) {
+  if (typeof Bun !== "undefined") Bun.gc(true);
   const warmup = Math.min(iterations, 40_000);
   const runner = new Function(
     "fn", "p0", "p1", "p2", "mask", "warmup", "iterations", "rounds", "perf",
@@ -533,6 +564,7 @@ function measureLoop(fn, p0, p1, p2, mask, iterations, checkOk, rounds = 9) {
 }
 
 function measureLoop2(fn, p0, p1, mask, iterations, checkOk, rounds = 9) {
+  if (typeof Bun !== "undefined") Bun.gc(true);
   const warmup = Math.min(iterations, 40_000);
   const runner = new Function(
     "fn", "p0", "p1", "mask", "warmup", "iterations", "rounds", "perf",
@@ -561,6 +593,7 @@ function measureLoop2(fn, p0, p1, mask, iterations, checkOk, rounds = 9) {
 }
 
 function measureBatch(fn, args, checkExpr, iterations, divisor, rounds = 9) {
+  if (typeof Bun !== "undefined") Bun.gc(true);
   const warmup = Math.min(iterations, 80);
   const pNames = args.map((_, i) => `a${i}`);
   const runner = new Function(
