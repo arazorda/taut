@@ -1,0 +1,163 @@
+namespace taut_js
+
+// Unit tests for `taut_js` (`Commit 51`): runtime invariants, identifier/field/module
+// mangling, exact decimal literal parsing, and JS expression/statement/pattern lowering.
+
+test "js_runtime_invariants" {
+    let rt_b = emit_runtime_js(true)
+    let rt = try { std.bytes.Bytes.into_str(move rt_b)? } catch { _ => "" }
+    assert rt.contains("export class _Fail")
+    assert rt.contains("export function _trapIntOverflow")
+    assert rt.contains("export function _trapInt32Overflow")
+    assert rt.contains("export function _trapDecimalOverflow")
+    assert rt.contains("export function _trapDivByZero")
+    assert rt.contains("export function _trapPrecondition")
+    assert rt.contains("export function _trapPostcondition")
+    assert rt.contains("export function _trapInvariant")
+    assert rt.contains("export function _trapBuilderFinished")
+    assert rt.contains("export function _trapUnreachable")
+    assert rt.contains("export function _d53Mul")
+    assert rt.contains("export function _d53Div")
+    assert rt.contains("export function _tautEq")
+    assert rt.contains("export function _cEq")
+    assert rt.contains("export function _cDecMul")
+    assert rt.contains("export function _cDecDiv")
+    assert rt.contains("export function _cSumBy")
+    assert rt.contains("export function _cPrefixSumBy")
+    assert rt.contains("export function _arrayBuild")
+    assert rt.contains("_bf = false")
+    assert rt.contains("_textCompareScalar")
+    // Strict V8/JSC invariants: NEVER `Object.create(null)` or `new Array(`.
+    assert !rt.contains("Object.create(null)")
+    assert !rt.contains("new Array(")
+}
+
+test "js_mangling_injective_and_safe" {
+    assert mangle_mod_prefix("A.B") != mangle_mod_prefix("A_B")
+    assert mangle_mod_prefix("A.B") == "A_DB"
+    assert mangle_mod_prefix("A_B") == "A_UB"
+    assert mangle_js_field("then") == "$$then"
+    assert mangle_js_field("__proto__") == "$$__proto__"
+    assert mangle_js_field("constructor") == "$$constructor"
+    assert mangle_js_field("tag") == "$$tag"
+    assert mangle_js_field("_fail") == "$$_fail"
+    assert mangle_js_field("_bf") == "$$_bf"
+    assert mangle_js_field("$$x") == "$$$$x"
+    assert mangle_js_field("amount") == "amount"
+    assert mangle_js_ident("class") == "_v$$class"
+    assert mangle_js_ident("_tmp") == "_v$$_tmp"
+    assert mangle_js_ident("_") == "_unused"
+    assert mangle_js_ident("total") == "total"
+}
+
+test "js_decimal_literal_exact_parsing" {
+    let p1 = parse_dec_lit_parts("100_000_000_000.00d")
+    assert p1.coeff == "10000000000000"
+    assert p1.scale == 2u32
+    assert !p1.neg
+    let p2 = parse_dec_lit_parts("-0.00")
+    assert p2.coeff == "0"
+    assert p2.scale == 2u32
+    assert !p2.neg
+    let p3 = parse_dec_lit_parts("4_000_000_000_000.01")
+    assert p3.coeff == "400000000000001"
+    assert p3.scale == 2u32
+    assert !p3.neg
+}
+
+test "js_emit_expr_and_tail_call" {
+    let src: str = r#"module Demo
+level L0
+
+pub fn sum(n: Int, acc: Int) -> Int = {
+    if n == 0 {
+        acc
+    } else {
+        sum(n - 1, acc + n)
+    }
+}
+
+pub fn build_pair(x: Int) -> Array(Int) = {
+    Array.build(fn(b) => {
+        b.push(x)
+        b.push(b.len())
+    })
+}
+
+pub fn swap_fields(r: { then: Int, tag: Int }) -> Int = {
+    r.then + r.tag
+}
+
+pub fn cmp_txt(a: Text, b: Text) -> Int = {
+    Text.compare_scalar(a, b)
+}
+"#
+    let ast = try { taut_syntax.parse_module(src, false)? } catch { _ => { assert false; return } }
+    let paths: Vec<str> = Vec.new()
+    paths.push("demo.taut")
+    let contents: Vec<str> = Vec.new()
+    contents.push(src.clone())
+    let tc = taut_typecheck.check_files(paths, contents)
+    let ctx = JsEmitCtx.new("Demo", tc.env, ast, 0u32, false)
+
+    // Emit `sum` body with self-tail-call lowering enabled.
+    let sum_body = match ctx.ast.decls[0] {
+        taut_syntax.TopDecl.Fn(f) => f.body,
+        _ => taut_syntax.NO_ID,
+    }
+    ctx.loop_active = true
+    ctx.loop_fn_name = "sum"
+    ctx.loop_params.push("n")
+    ctx.loop_params.push("acc")
+    ctx.loop_vars.push("n")
+    ctx.loop_vars.push("acc")
+    ctx.bind_local("n", "n", taut_typecheck.TY_INT, false)
+    ctx.bind_local("acc", "acc", taut_typecheck.TY_INT, false)
+    emit_block_as_body(mut ctx, sum_body, true)
+    let sum_js = try { std.bytes.Bytes.into_str(move ctx.out)? } catch { _ => "" }
+    assert ctx.loop_tail_used
+    assert sum_js.contains("continue;")
+    assert sum_js.contains("_i53Add(")
+    assert sum_js.contains("_i53Sub(")
+
+    // Emit `build_pair` body -> `_arrayBuild` + `b.push` / `b.len`.
+    ctx.out = std.bytes.Bytes.new()
+    ctx.locals.clear()
+    ctx.loop_active = false
+    let bp_body = match ctx.ast.decls[1] {
+        taut_syntax.TopDecl.Fn(f) => f.body,
+        _ => taut_syntax.NO_ID,
+    }
+    ctx.bind_local("x", "x", taut_typecheck.TY_INT, false)
+    emit_block_as_body(mut ctx, bp_body, true)
+    let bp_js = try { std.bytes.Bytes.into_str(move ctx.out)? } catch { _ => "" }
+    assert bp_js.contains("_arrayBuild(")
+    assert bp_js.contains("b.push(x)")
+    assert bp_js.contains("b.len()")
+
+    // Emit `swap_fields` -> mangled `.$then` and `.$tag`.
+    ctx.out = std.bytes.Bytes.new()
+    ctx.locals.clear()
+    let sf_body = match ctx.ast.decls[2] {
+        taut_syntax.TopDecl.Fn(f) => f.body,
+        _ => taut_syntax.NO_ID,
+    }
+    ctx.bind_local("r", "r", js_no_type(), false)
+    emit_block_as_body(mut ctx, sf_body, true)
+    let sf_js = try { std.bytes.Bytes.into_str(move ctx.out)? } catch { _ => "" }
+    assert sf_js.contains(".$$then")
+    assert sf_js.contains(".$$tag")
+
+    // Emit `cmp_txt` -> `_textCompareScalar`.
+    ctx.out = std.bytes.Bytes.new()
+    ctx.locals.clear()
+    let ct_body = match ctx.ast.decls[3] {
+        taut_syntax.TopDecl.Fn(f) => f.body,
+        _ => taut_syntax.NO_ID,
+    }
+    ctx.bind_local("a", "a", taut_typecheck.TY_TEXT, false)
+    ctx.bind_local("b", "b", taut_typecheck.TY_TEXT, false)
+    emit_block_as_body(mut ctx, ct_body, true)
+    let ct_js = try { std.bytes.Bytes.into_str(move ctx.out)? } catch { _ => "" }
+    assert ct_js.contains("_textCompareScalar(")
+}

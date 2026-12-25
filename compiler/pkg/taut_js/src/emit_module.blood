@@ -1,0 +1,892 @@
+namespace taut_js
+
+// Commit 51: ES Module emission (`emit_module.blood`) — frozen-shape ES classes for
+// structs/ADTs/errors, SMI nullary data enums, singleton nullary error instances,
+// deterministic `top_level_let_order`, cross-module imports, and `build_js_*` entrypoints.
+
+pub struct EmittedJsFile {
+    pub module_name: str,
+    pub file_name: str,
+    pub js: std.bytes.Bytes,
+    pub exports: Vec<str>,
+    pub hoisted_len_caps: Vec<HoistedLenCap>,
+}
+
+pub struct JsBuildResult {
+    pub ok: bool,
+    pub runtime_js: std.bytes.Bytes,
+    pub files: Vec<EmittedJsFile>,
+    pub diagnostics: Vec<taut_typecheck.DeclDiag>,
+}
+
+fn push_json_escaped(mut out: std.bytes.Bytes, s: view str) {
+    let b: [u8] = s
+    out.push_byte(34u8) // '"'
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch: u8 = b[i]
+        if ch == 34u8 { out.push_str("\\\"") }
+        else if ch == 92u8 { out.push_str("\\\\") }
+        else if ch == 10u8 { out.push_str("\\n") }
+        else if ch == 13u8 { out.push_str("\\r") }
+        else if ch == 9u8 { out.push_str("\\t") }
+        else if ch < 32u8 {
+            out.push_str("\\u00")
+            let hi: u8 = (ch >> 4u8) & 0x0fu8
+            let lo: u8 = ch & 0x0fu8
+            out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+            out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+        } else {
+            out.push_byte(ch)
+        }
+        i = i + 1u64
+    }
+    out.push_byte(34u8)
+}
+
+pub fn dump_js_build_json(res: JsBuildResult, out_dir: view str, runtime_check_specs: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":")
+    out.push_str(if res.ok { "true" } else { "false" })
+    out.push_str(",\"out_dir\":")
+    push_json_escaped(mut out, out_dir)
+    out.push_str(",\"runtime_check_specs\":")
+    out.push_str(if runtime_check_specs { "true" } else { "false" })
+    out.push_str(",\"modules\":[")
+    let fi: u64 = 0u64
+    while fi < res.files.len() {
+        if fi > 0u64 { out.push_byte(44u8) }
+        let f: view EmittedJsFile = res.files[fi]
+        out.push_str("{\"name\":")
+        push_json_escaped(mut out, f.module_name)
+        out.push_str(",\"file\":")
+        push_json_escaped(mut out, f.file_name)
+        out.push_str(",\"exports\":[")
+        let ei: u64 = 0u64
+        while ei < f.exports.len() {
+            if ei > 0u64 { out.push_byte(44u8) }
+            push_json_escaped(mut out, f.exports[ei])
+            ei = ei + 1u64
+        }
+        out.push_str("],\"hoisted_len_caps\":[")
+        let hi: u64 = 0u64
+        while hi < f.hoisted_len_caps.len() {
+            if hi > 0u64 { out.push_byte(44u8) }
+            let h: view HoistedLenCap = f.hoisted_len_caps[hi]
+            out.push_str("{\"fn\":")
+            push_json_escaped(mut out, h.fn_name)
+            out.push_str(",\"param_idx\":")
+            out.push_u64(h.param_idx.to_u64())
+            out.push_str(",\"max_len\":")
+            out.push_str(h.max_len)
+            out.push_byte(125u8)
+            hi = hi + 1u64
+        }
+        out.push_str("]}")
+        fi = fi + 1u64
+    }
+    out.push_str("],\"diagnostics\":[")
+    let di: u64 = 0u64
+    while di < res.diagnostics.len() {
+        if di > 0u64 { out.push_byte(44u8) }
+        let d: view taut_typecheck.DeclDiag = res.diagnostics[di]
+        out.push_str("{\"code\":")
+        push_json_escaped(mut out, d.code)
+        out.push_str(",\"file\":")
+        push_json_escaped(mut out, d.file)
+        out.push_str(",\"line\":")
+        out.push_u64(d.line.to_u64())
+        out.push_str(",\"col\":")
+        out.push_u64(d.col.to_u64())
+        out.push_str(",\"message\":")
+        push_json_escaped(mut out, d.message)
+        out.push_byte(125u8)
+        di = di + 1u64
+    }
+    out.push_str("]}")
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{\"ok\":false}" }
+}
+
+fn find_domain_decl(ast: taut_syntax.Ast, name: view str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < ast.decls.len() {
+        match ast.decls[i] {
+            taut_syntax.TopDecl.Domain(d) => {
+                if ast.idents[d.name.to_u64()].name == name { return Option.Some(i) }
+            },
+            _ => {},
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+fn find_struct_decl(ast: taut_syntax.Ast, name: view str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < ast.decls.len() {
+        match ast.decls[i] {
+            taut_syntax.TopDecl.Struct(s) => {
+                if ast.idents[s.name.to_u64()].name == name { return Option.Some(i) }
+            },
+            _ => {},
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+fn find_opaque_decl(ast: taut_syntax.Ast, name: view str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < ast.decls.len() {
+        match ast.decls[i] {
+            taut_syntax.TopDecl.Opaque(o) => {
+                if ast.idents[o.name.to_u64()].name == name { return Option.Some(i) }
+            },
+            _ => {},
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+fn find_fn_decl(ast: taut_syntax.Ast, name: view str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < ast.decls.len() {
+        match ast.decls[i] {
+            taut_syntax.TopDecl.Fn(f) => {
+                if ast.idents[f.name.to_u64()].name == name { return Option.Some(i) }
+            },
+            _ => {},
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+fn find_let_decl(ast: taut_syntax.Ast, name: view str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < ast.decls.len() {
+        match ast.decls[i] {
+            taut_syntax.TopDecl.Let(l) => {
+                if ast.idents[l.name.to_u64()].name == name { return Option.Some(i) }
+            },
+            _ => {},
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+fn emit_runtime_imports(mut out: std.bytes.Bytes) {
+    let names: Vec<str> = runtime_export_names()
+    out.push_str("import {\n")
+    let i: u64 = 0u64
+    while i < names.len() {
+        out.push_str("  ")
+        out.push_str(names[i])
+        if i + 1u64 < names.len() { out.push_byte(44u8) }
+        out.push_byte(10u8)
+        i = i + 1u64
+    }
+    out.push_str("} from \"./_runtime.mjs\";\n")
+    out.push_str("export { _Fail, _TautTrap };\n\n")
+}
+
+fn emit_param_nominal_checks(
+    mut ctx: JsEmitCtx,
+    env: taut_typecheck.TypeEnv,
+    val_js: view str,
+    ty: taut_typecheck.TypeId,
+    mod_idx: u32,
+    depth: u32,
+) {
+    if depth > 4u32 || ty.raw == taut_typecheck.NO_TYPE { return }
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Opaque { def, .. } => {
+            match env.opaque_by_def.get_view(def.raw) {
+                Option.Some(oidx_v) => {
+                    let op: view taut_typecheck.OpaqueInfo = env.opaques[oidx_v.to_owned().to_u64()]
+                    if op.mod_idx == mod_idx && op.invariants_desc.len() > 0u64 {
+                        let mpref: str = mangle_mod_prefix(env.modules[mod_idx.to_u64()].name)
+                        ctx.emit_indent()
+                        ctx.emit_str("_checkOpaque$")
+                        ctx.emit_str(mpref)
+                        ctx.emit_str("$")
+                        ctx.emit_str(op.name)
+                        ctx.emit_str("(")
+                        ctx.emit_str(val_js)
+                        ctx.emit_str(");\n")
+                    }
+                },
+                Option.None => {},
+            }
+        },
+        taut_typecheck.TypeKind.Struct { def, .. } => {
+            match env.struct_by_def.get_view(def.raw) {
+                Option.Some(sidx_v) => {
+                    let st: view taut_typecheck.StructInfo = env.structs[sidx_v.to_owned().to_u64()]
+                    if st.mod_idx == mod_idx {
+                        if st.invariants_desc.len() > 0u64 {
+                            let mpref: str = mangle_mod_prefix(env.modules[mod_idx.to_u64()].name)
+                            ctx.emit_indent()
+                            ctx.emit_str("_checkStruct$")
+                            ctx.emit_str(mpref)
+                            ctx.emit_str("$")
+                            ctx.emit_str(st.name)
+                            ctx.emit_str("(")
+                            ctx.emit_str(val_js)
+                            ctx.emit_str(");\n")
+                        }
+                        let fi: u64 = 0u64
+                        while fi < st.field_names.len() {
+                            let fty: taut_typecheck.TypeId = st.field_types[fi]
+                            let mf: str = mangle_js_field(st.field_names[fi])
+                            let sub_js: str = "${val_js}.${mf}"
+                            emit_param_nominal_checks(mut ctx, env, sub_js, fty, mod_idx, depth + 1u32)
+                            fi = fi + 1u64
+                        }
+                    }
+                },
+                Option.None => {},
+            }
+        },
+        _ => {},
+    }
+}
+
+fn emit_module_js(
+    env: taut_typecheck.TypeEnv,
+    mod_idx: u64,
+    ast: taut_syntax.Ast,
+    runtime_check_specs: bool,
+) -> EmittedJsFile {
+    let m: view taut_typecheck.ModuleEnv = env.modules[mod_idx]
+    let mname: str = m.name.clone()
+    let mprefix: str = mangle_mod_prefix(mname)
+    let file_name: str = "${mname}.mjs"
+    let exports: Vec<str> = Vec.new()
+    let hoisted_all: Vec<HoistedLenCap> = Vec.new()
+
+    let ctx: JsEmitCtx = JsEmitCtx.new(mname, env, ast, mod_idx.to_u32(), runtime_check_specs)
+    ctx.emit_str("// Generated by tautc (taut_js) — module ")
+    ctx.emit_str(mname)
+    ctx.emit_str("\n")
+    emit_runtime_imports(mut ctx.out)
+
+    // Cross-module ESM imports (namespace import keeps symbol resolution injective & collision-free).
+    let ii: u64 = 0u64
+    while ii < m.imports.len() {
+        let imp: view str = m.imports[ii]
+        if !taut_core.is_core_module(imp) {
+            let imp_prefix: str = mangle_mod_prefix(imp)
+            ctx.emit_str("import * as _M$")
+            ctx.emit_str(imp_prefix)
+            ctx.emit_str(" from \"./")
+            ctx.emit_str(imp)
+            ctx.emit_str(".mjs\";\n")
+        }
+        ii = ii + 1u64
+    }
+    if m.imports.len() > 0u64 {
+        ctx.emit_str("\n")
+    }
+
+    // 1. Domain constants & check functions
+    let di: u64 = 0u64
+    while di < m.domain_ids.len() {
+        let dinfo: view taut_typecheck.DomainInfo = env.domains[m.domain_ids[di].to_u64()]
+        let is_big: bool = dinfo.base_str == "BigInt" || dinfo.base_str.starts_with("DecimalBig")
+        let sfx: view str = if is_big { "n" } else { "" }
+        ctx.emit_str("export const _D$")
+        ctx.emit_str(mprefix)
+        ctx.emit_str("$")
+        ctx.emit_str(dinfo.name)
+        ctx.emit_str("$$min = ")
+        ctx.emit_str(dinfo.min_str)
+        ctx.emit_str(sfx)
+        ctx.emit_str(";\n")
+        ctx.emit_str("export const _D$")
+        ctx.emit_str(mprefix)
+        ctx.emit_str("$")
+        ctx.emit_str(dinfo.name)
+        ctx.emit_str("$$max = ")
+        ctx.emit_str(dinfo.max_str)
+        ctx.emit_str(sfx)
+        ctx.emit_str(";\n")
+        if dinfo.has_zero {
+            ctx.emit_str("export const _D$")
+            ctx.emit_str(mprefix)
+            ctx.emit_str("$")
+            ctx.emit_str(dinfo.name)
+            ctx.emit_str("$$zero = ")
+            ctx.emit_str(if is_big { "0n" } else { "0" })
+            ctx.emit_str(";\n")
+        }
+        match find_domain_decl(ast, dinfo.name) {
+            Option.Some(decl_i) => {
+                match ast.decls[decl_i] {
+                    taut_syntax.TopDecl.Domain(dd) => {
+                        emit_domain_check_fn(mut ctx, dinfo, dd, mprefix)
+                    },
+                    _ => {},
+                }
+            },
+            Option.None => {},
+        }
+        di = di + 1u64
+    }
+
+    // 2. Opaque type check functions
+    let oi: u64 = 0u64
+    while oi < m.opaque_ids.len() {
+        let oinfo: view taut_typecheck.OpaqueInfo = env.opaques[m.opaque_ids[oi].to_u64()]
+        match find_opaque_decl(ast, oinfo.name) {
+            Option.Some(decl_i) => {
+                match ast.decls[decl_i] {
+                    taut_syntax.TopDecl.Opaque(od) => {
+                        emit_opaque_check_fn(mut ctx, oinfo, od, mprefix)
+                    },
+                    _ => {},
+                }
+            },
+            Option.None => {},
+        }
+        oi = oi + 1u64
+    }
+
+    // 3. Structs — frozen-shape ES classes (fixed field order, mangled dangerous names, NEVER Object.create(null))
+    let si: u64 = 0u64
+    while si < m.struct_ids.len() {
+        let sinfo: view taut_typecheck.StructInfo = env.structs[m.struct_ids[si].to_u64()]
+        let cls_sym: str = "_S$$${mprefix}$$${sinfo.name}"
+        let has_inv: bool = match find_struct_decl(ast, sinfo.name) {
+            Option.Some(decl_i) => match ast.decls[decl_i] {
+                taut_syntax.TopDecl.Struct(sd) => {
+                    emit_struct_check_fn(mut ctx, sinfo, sd, mprefix)
+                    sd.invariants.len > 0u32
+                },
+                _ => false,
+            },
+            Option.None => false,
+        }
+        ctx.emit_str("export class ")
+        ctx.emit_str(cls_sym)
+        ctx.emit_str(" {\n  constructor(")
+        let fi: u64 = 0u64
+        while fi < sinfo.field_names.len() {
+            if fi > 0u64 { ctx.emit_str(", ") }
+            ctx.emit_str(mangle_js_field(sinfo.field_names[fi]))
+            fi = fi + 1u64
+        }
+        ctx.emit_str(") {\n")
+        fi = 0u64
+        while fi < sinfo.field_names.len() {
+            let mf: str = mangle_js_field(sinfo.field_names[fi])
+            ctx.emit_str("    this.")
+            ctx.emit_str(mf)
+            ctx.emit_str(" = ")
+            ctx.emit_str(mf)
+            ctx.emit_str(";\n")
+            fi = fi + 1u64
+        }
+        ctx.emit_str("  }\n}\n")
+        // Constructor factory checking struct invariants on nominal construction!
+        let mk_sym: str = "_mk$$${mprefix}$$${sinfo.name}"
+        ctx.emit_str("export function ")
+        ctx.emit_str(mk_sym)
+        ctx.emit_str("(")
+        fi = 0u64
+        while fi < sinfo.field_names.len() {
+            if fi > 0u64 { ctx.emit_str(", ") }
+            ctx.emit_str(mangle_js_field(sinfo.field_names[fi]))
+            fi = fi + 1u64
+        }
+        ctx.emit_str(") {\n  const _s = new ")
+        ctx.emit_str(cls_sym)
+        ctx.emit_str("(")
+        fi = 0u64
+        while fi < sinfo.field_names.len() {
+            if fi > 0u64 { ctx.emit_str(", ") }
+            ctx.emit_str(mangle_js_field(sinfo.field_names[fi]))
+            fi = fi + 1u64
+        }
+        ctx.emit_str(");\n")
+        if has_inv {
+            ctx.emit_str("  return _checkStruct$")
+            ctx.emit_str(mprefix)
+            ctx.emit_str("$")
+            ctx.emit_str(sinfo.name)
+            ctx.emit_str("(_s);\n")
+        } else {
+            ctx.emit_str("  return _s;\n")
+        }
+        ctx.emit_str("}\n\n")
+        if sinfo.is_pub {
+            exports.push(cls_sym)
+            exports.push(mk_sym)
+        }
+        si = si + 1u64
+    }
+
+    // 4. ADTs — nullary-only enums emit contiguous SMIs (0, 1, 2...); payload ADTs emit frozen-shape classes!
+    let ai: u64 = 0u64
+    while ai < m.adt_ids.len() {
+        let ainfo: view taut_typecheck.AdtInfo = env.adts[m.adt_ids[ai].to_u64()]
+        let all_nullary: bool = true
+        let vi: u64 = 0u64
+        while vi < ainfo.variants.len() {
+            if ainfo.variants[vi].is_tuple || ainfo.variants[vi].is_record {
+                all_nullary = false
+                break
+            }
+            vi = vi + 1u64
+        }
+        if all_nullary {
+            vi = 0u64
+            while vi < ainfo.variants.len() {
+                let vnm: view str = ainfo.variants[vi].name
+                let vsym: str = "_V$$${mprefix}$$${ainfo.name}$$${vnm}"
+                ctx.emit_str("export const ")
+                ctx.emit_str(vsym)
+                ctx.emit_str(" = ")
+                ctx.out.push_u64(vi)
+                ctx.emit_str(";\n")
+                if ainfo.is_pub { exports.push(vsym) }
+                vi = vi + 1u64
+            }
+            ctx.emit_str("\n")
+        } else {
+            vi = 0u64
+            while vi < ainfo.variants.len() {
+                let v: view taut_typecheck.VariantInfo = ainfo.variants[vi]
+                let vcls: str = "_A$$${mprefix}$$${ainfo.name}$$${v.name}"
+                ctx.emit_str("export class ")
+                ctx.emit_str(vcls)
+                ctx.emit_str(" {\n  constructor(")
+                if v.is_tuple {
+                    let ti: u64 = 0u64
+                    while ti < v.tuple_types.len() {
+                        if ti > 0u64 { ctx.emit_str(", ") }
+                        ctx.emit_str("_")
+                        ctx.out.push_u64(ti)
+                        ti = ti + 1u64
+                    }
+                    ctx.emit_str(") {\n    this._tag = ")
+                    ctx.out.push_u64(vi)
+                    ctx.emit_str(";\n")
+                    ti = 0u64
+                    while ti < v.tuple_types.len() {
+                        ctx.emit_str("    this._")
+                        ctx.out.push_u64(ti)
+                        ctx.emit_str(" = _")
+                        ctx.out.push_u64(ti)
+                        ctx.emit_str(";\n")
+                        ti = ti + 1u64
+                    }
+                    ctx.emit_str("  }\n}\n")
+                } else if v.is_record {
+                    let ri: u64 = 0u64
+                    while ri < v.field_names.len() {
+                        if ri > 0u64 { ctx.emit_str(", ") }
+                        ctx.emit_str(mangle_js_field(v.field_names[ri]))
+                        ri = ri + 1u64
+                    }
+                    ctx.emit_str(") {\n    this._tag = ")
+                    ctx.out.push_u64(vi)
+                    ctx.emit_str(";\n")
+                    ri = 0u64
+                    while ri < v.field_names.len() {
+                        let mf: str = mangle_js_field(v.field_names[ri])
+                        ctx.emit_str("    this.")
+                        ctx.emit_str(mf)
+                        ctx.emit_str(" = ")
+                        ctx.emit_str(mf)
+                        ctx.emit_str(";\n")
+                        ri = ri + 1u64
+                    }
+                    ctx.emit_str("  }\n}\n")
+                } else {
+                    ctx.emit_str(") {\n    this._tag = ")
+                    ctx.out.push_u64(vi)
+                    ctx.emit_str(";\n  }\n}\n")
+                    let vsym: str = "_V$$${mprefix}$$${ainfo.name}$$${v.name}"
+                    ctx.emit_str("export const ")
+                    ctx.emit_str(vsym)
+                    ctx.emit_str(" = new ")
+                    ctx.emit_str(vcls)
+                    ctx.emit_str("();\n")
+                    if ainfo.is_pub { exports.push(vsym) }
+                }
+                if ainfo.is_pub { exports.push(vcls) }
+                vi = vi + 1u64
+            }
+            ctx.emit_str("\n")
+        }
+        ai = ai + 1u64
+    }
+
+    // 5. Errors — NEVER erased to raw SMIs! Distinct nominal classes + zero-alloc singletons for nullary variants.
+    let ei: u64 = 0u64
+    while ei < m.error_ids.len() {
+        let einfo: view taut_typecheck.ErrorInfo = env.errors[m.error_ids[ei].to_u64()]
+        let vi: u64 = 0u64
+        while vi < einfo.variants.len() {
+            let v: view taut_typecheck.VariantInfo = einfo.variants[vi]
+            let ecls: str = "_E$$${mprefix}$$${einfo.name}$$${v.name}"
+            let qkind: str = "${mname}.${einfo.name}.${v.name}"
+            ctx.emit_str("export class ")
+            ctx.emit_str(ecls)
+            ctx.emit_str(" {\n  constructor(")
+            if v.is_tuple {
+                let ti: u64 = 0u64
+                while ti < v.tuple_types.len() {
+                    if ti > 0u64 { ctx.emit_str(", ") }
+                    ctx.emit_str("_")
+                    ctx.out.push_u64(ti)
+                    ti = ti + 1u64
+                }
+                ctx.emit_str(") {\n    this._tag = ")
+                ctx.out.push_u64(vi)
+                ctx.emit_str(";\n    this._kind = \"")
+                ctx.emit_str(qkind)
+                ctx.emit_str("\";\n")
+                ti = 0u64
+                while ti < v.tuple_types.len() {
+                    ctx.emit_str("    this._")
+                    ctx.out.push_u64(ti)
+                    ctx.emit_str(" = _")
+                    ctx.out.push_u64(ti)
+                    ctx.emit_str(";\n")
+                    ti = ti + 1u64
+                }
+                ctx.emit_str("  }\n}\n")
+            } else if v.is_record {
+                let ri: u64 = 0u64
+                while ri < v.field_names.len() {
+                    if ri > 0u64 { ctx.emit_str(", ") }
+                    ctx.emit_str(mangle_js_field(v.field_names[ri]))
+                    ri = ri + 1u64
+                }
+                ctx.emit_str(") {\n    this._tag = ")
+                ctx.out.push_u64(vi)
+                ctx.emit_str(";\n    this._kind = \"")
+                ctx.emit_str(qkind)
+                ctx.emit_str("\";\n")
+                ri = 0u64
+                while ri < v.field_names.len() {
+                    let mf: str = mangle_js_field(v.field_names[ri])
+                    ctx.emit_str("    this.")
+                    ctx.emit_str(mf)
+                    ctx.emit_str(" = ")
+                    ctx.emit_str(mf)
+                    ctx.emit_str(";\n")
+                    ri = ri + 1u64
+                }
+                ctx.emit_str("  }\n}\n")
+            } else {
+                ctx.emit_str(") {\n    this._tag = ")
+                ctx.out.push_u64(vi)
+                ctx.emit_str(";\n    this._kind = \"")
+                ctx.emit_str(qkind)
+                ctx.emit_str("\";\n  }\n}\n")
+                let esing: str = "_EV$$${mprefix}$$${einfo.name}$$${v.name}"
+                ctx.emit_str("export const ")
+                ctx.emit_str(esing)
+                ctx.emit_str(" = new ")
+                ctx.emit_str(ecls)
+                ctx.emit_str("();\n")
+                if einfo.is_pub { exports.push(esing) }
+            }
+            if einfo.is_pub { exports.push(ecls) }
+            vi = vi + 1u64
+        }
+        ctx.emit_str("\n")
+        ei = ei + 1u64
+    }
+
+    // 6. Functions — raw internal fast entry (`_fn$<Mod>$<Name>$raw`) + wrapper (`<name>`) with hoisted len caps & contracts!
+    let fi: u64 = 0u64
+    while fi < m.fn_ids.len() {
+        let finfo: view taut_typecheck.FnInfo = env.fns[m.fn_ids[fi].to_u64()]
+        if finfo.is_spec {
+            fi = fi + 1u64
+            continue
+        }
+        let raw_sym: str = "_fn$$${mprefix}$$${finfo.name}$$raw"
+        let pub_sym: str = mangle_js_ident(finfo.name)
+        match find_fn_decl(ast, finfo.name) {
+            Option.Some(decl_i) => {
+                match ast.decls[decl_i] {
+                    taut_syntax.TopDecl.Fn(fd) => {
+                        let caps: Vec<HoistedLenCap> = extract_hoisted_len_caps(ast, fd, finfo.param_names.view_of())
+                        let ci: u64 = 0u64
+                        while ci < caps.len() {
+                            hoisted_all.push(HoistedLenCap {
+                                fn_name: caps[ci].fn_name.clone(),
+                                param_idx: caps[ci].param_idx,
+                                max_len: caps[ci].max_len.clone(),
+                            })
+                            ci = ci + 1u64
+                        }
+                        // Internal raw entry (target of direct intra-package & cross-module calls).
+                        ctx.emit_str("export function ")
+                        ctx.emit_str(raw_sym)
+                        ctx.emit_str("(")
+                        let pi: u64 = 0u64
+                        while pi < finfo.param_names.len() {
+                            if pi > 0u64 { ctx.emit_str(", ") }
+                            ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
+                            pi = pi + 1u64
+                        }
+                        ctx.emit_str(") {\n")
+                        ctx.push_scope()
+                        ctx.cur_fn_ret_ty = finfo.ret_type
+                        ctx.cur_fn_has_fails = finfo.fails_defs.len() > 0u64
+                        let is_tail_rec: bool = expr_has_self_tail_call(ctx, fd.body, finfo.name)
+                        let captures_lam: bool = is_tail_rec && expr_contains_lambda(ctx, fd.body)
+                        let prev_loop_active: bool = ctx.loop_active
+                        let prev_loop_used: bool = ctx.loop_tail_used
+                        ctx.loop_active = is_tail_rec
+                        ctx.loop_tail_used = false
+                        ctx.loop_fn_name = finfo.name.clone()
+                        ctx.loop_params = Vec.new()
+                        ctx.loop_vars = Vec.new()
+                        pi = 0u64
+                        while pi < finfo.param_names.len() {
+                            let pnm: view str = finfo.param_names[pi]
+                            let pmang: str = mangle_js_ident(pnm)
+                            let pty: taut_typecheck.TypeId = finfo.param_types[pi]
+                            if is_tail_rec {
+                                let lvar: str = "_lp${pi}"
+                                ctx.loop_params.push(pnm.to_owned())
+                                ctx.loop_vars.push(lvar.clone())
+                                if captures_lam {
+                                    ctx.bind_local(pnm, pmang.clone(), pty, false)
+                                } else {
+                                    ctx.bind_local(pnm, lvar, pty, false)
+                                }
+                            } else {
+                                ctx.bind_local(pnm, pmang, pty, false)
+                            }
+                            pi = pi + 1u64
+                        }
+                        ctx.indent = 1u32
+                        if is_tail_rec {
+                            pi = 0u64
+                            while pi < finfo.param_names.len() {
+                                ctx.emit_indent()
+                                ctx.emit_str("let _lp")
+                                ctx.out.push_u64(pi)
+                                ctx.emit_str(" = ")
+                                ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
+                                ctx.emit_str(";\n")
+                                pi = pi + 1u64
+                            }
+                            ctx.emit_indent()
+                            ctx.emit_str("while (true) {\n")
+                            ctx.indent = 2u32
+                            if captures_lam {
+                                pi = 0u64
+                                while pi < finfo.param_names.len() {
+                                    ctx.emit_indent()
+                                    ctx.emit_str("const ")
+                                    ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
+                                    ctx.emit_str(" = _lp")
+                                    ctx.out.push_u64(pi)
+                                    ctx.emit_str(";\n")
+                                    pi = pi + 1u64
+                                }
+                            }
+                            emit_block_as_body(mut ctx, fd.body, true)
+                            ctx.indent = 1u32
+                            ctx.emit_indent()
+                            ctx.emit_str("}\n")
+                        } else {
+                            emit_block_as_body(mut ctx, fd.body, true)
+                        }
+                        ctx.loop_active = prev_loop_active
+                        ctx.loop_tail_used = prev_loop_used
+                        ctx.pop_scope()
+                        ctx.indent = 0u32
+                        ctx.emit_str("}\n")
+
+                        // Exported / module-level entry with hoisted length caps + optional `--runtime-check-specs` contracts.
+                        if finfo.is_pub || finfo.is_export {
+                            ctx.emit_str("export function ")
+                        } else {
+                            ctx.emit_str("function ")
+                        }
+                        ctx.emit_str(pub_sym)
+                        ctx.emit_str("(")
+                        pi = 0u64
+                        while pi < finfo.param_names.len() {
+                            if pi > 0u64 { ctx.emit_str(", ") }
+                            ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
+                            pi = pi + 1u64
+                        }
+                        ctx.emit_str(") {\n")
+                        ctx.push_scope()
+                        pi = 0u64
+                        while pi < finfo.param_names.len() {
+                            ctx.bind_local(finfo.param_names[pi], mangle_js_ident(finfo.param_names[pi]), finfo.param_types[pi], false)
+                            pi = pi + 1u64
+                        }
+                        ctx.indent = 1u32
+                        emit_hoisted_len_checks(mut ctx, caps.view_of(), finfo.param_names.view_of())
+                        pi = 0u64
+                        while pi < finfo.param_names.len() {
+                            let pmang_chk: str = mangle_js_ident(finfo.param_names[pi])
+                            emit_param_nominal_checks(mut ctx, env, pmang_chk, finfo.param_types[pi], mod_idx.to_u32(), 0u32)
+                            pi = pi + 1u64
+                        }
+                        emit_require_checks(mut ctx, fd, finfo.name)
+                        ctx.emit_indent()
+                        ctx.emit_str("const _res = ")
+                        ctx.emit_str(raw_sym)
+                        ctx.emit_str("(")
+                        pi = 0u64
+                        while pi < finfo.param_names.len() {
+                            if pi > 0u64 { ctx.emit_str(", ") }
+                            ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
+                            pi = pi + 1u64
+                        }
+                        ctx.emit_str(");\n")
+                        emit_ensure_checks(mut ctx, fd, finfo.name, "_res")
+                        ctx.emit_indent()
+                        ctx.emit_str("return _res;\n")
+                        ctx.pop_scope()
+                        ctx.indent = 0u32
+                        ctx.emit_str("}\n\n")
+                        if finfo.is_pub || finfo.is_export {
+                            exports.push(pub_sym)
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            Option.None => {},
+        }
+        fi = fi + 1u64
+    }
+
+    // 7. Top-level `let` initializers emitted in deterministic `top_level_let_order`!
+    let li: u64 = 0u64
+    while li < m.top_level_let_order.len() {
+        let lnm: view str = m.top_level_let_order[li]
+        match find_let_decl(ast, lnm) {
+            Option.Some(decl_i) => {
+                match ast.decls[decl_i] {
+                    taut_syntax.TopDecl.Let(ld) => {
+                        let lsym: str = mangle_js_ident(lnm)
+                        if ld.is_pub {
+                            ctx.emit_str("export const ")
+                            exports.push(lsym.clone())
+                        } else {
+                            ctx.emit_str("const ")
+                        }
+                        ctx.emit_str(lsym)
+                        ctx.emit_str(" = ")
+                        emit_expr_js(mut ctx, ld.value)
+                        ctx.emit_str(";\n")
+                    },
+                    _ => {},
+                }
+            },
+            Option.None => {},
+        }
+        li = li + 1u64
+    }
+
+    let out_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ctx.out.len())
+    out_bytes.push_bytes(ctx.out.view_of())
+    EmittedJsFile {
+        module_name: mname,
+        file_name,
+        js: out_bytes,
+        exports,
+        hoisted_len_caps: hoisted_all,
+    }
+}
+
+pub fn build_js_files(
+    rel_paths: Vec<str>,
+    contents: Vec<str>,
+    runtime_check_specs: bool,
+) -> JsBuildResult {
+    // 1. Copy inputs so we can run full typecheck + keep parsed ASTs without re-parsing.
+    let paths_tc: Vec<str> = Vec.with_capacity(rel_paths.len())
+    let srcs_tc: Vec<str> = Vec.with_capacity(contents.len())
+    let i: u64 = 0u64
+    while i < rel_paths.len() {
+        paths_tc.push(rel_paths[i].clone())
+        srcs_tc.push(contents[i].clone())
+        i = i + 1u64
+    }
+    let tc_res: taut_typecheck.TypecheckResult = taut_typecheck.check_files(paths_tc, srcs_tc)
+    if tc_res.env.diagnostics.len() > 0u64 {
+        return JsBuildResult {
+            ok: false,
+            runtime_js: std.bytes.Bytes.new(),
+            files: Vec.new(),
+            diagnostics: tc_res.env.diagnostics,
+        }
+    }
+    let (env, parsed_asts, path_to_ast) = taut_typecheck.check_files_decls_reuse_asts(rel_paths, contents)
+    let di_idx: u64 = 0u64
+    while di_idx < env.domains.len() {
+        env.domain_by_def.insert(env.domains[di_idx].def.raw, di_idx.to_u32())
+        di_idx = di_idx + 1u64
+    }
+    let runtime_js: std.bytes.Bytes = emit_runtime_js(runtime_check_specs)
+    let files: Vec<EmittedJsFile> = Vec.with_capacity(env.modules.len())
+    let mi: u64 = 0u64
+    while mi < env.modules.len() {
+        let mpath: view str = env.modules[mi].path
+        let ast_idx: u64 = match path_to_ast.get_view(mpath.to_owned()) {
+            Option.Some(v) => v.to_owned(),
+            Option.None => 0u64,
+        }
+        let f: EmittedJsFile = emit_module_js(env, mi, parsed_asts[ast_idx], runtime_check_specs)
+        files.push(f)
+        mi = mi + 1u64
+    }
+    JsBuildResult {
+        ok: true,
+        runtime_js,
+        files,
+        diagnostics: Vec.new(),
+    }
+}
+
+pub fn build_js_project(
+    root: view str,
+    runtime_check_specs: bool,
+) -> JsBuildResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let collected: Vec<str> = taut_core.collect_tt_files(root)?
+    let paths: Vec<str> = Vec.with_capacity(collected.len())
+    let contents: Vec<str> = Vec.with_capacity(collected.len())
+    let i: u64 = 0u64
+    while i < collected.len() {
+        let rel: str = collected[i].clone()
+        let full_p: str = "${root}/${rel}"
+        let text: str = try {
+            std.sys.Fs.read_text(full_p)?
+        } catch {
+            std.Malformed { .. } => {
+                let env = taut_typecheck.TypeEnv.new()
+                env.push_diag("UnexpectedChar", rel, 1u32, 1u32, "File is not valid UTF-8")
+                return JsBuildResult {
+                    ok: false,
+                    runtime_js: std.bytes.Bytes.new(),
+                    files: Vec.new(),
+                    diagnostics: env.diagnostics,
+                }
+            },
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        paths.push(rel)
+        contents.push(text)
+        i = i + 1u64
+    }
+    build_js_files(paths, contents, runtime_check_specs)
+}

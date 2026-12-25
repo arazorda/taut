@@ -1,0 +1,479 @@
+namespace taut_js
+
+// Commit 51: Uniform BigInt contract lowering (`requires`, `ensures`, domain/struct/opaque
+// invariants) and Phase 0D Astra hoisted `Array.len(p) <= N` precondition extraction.
+
+pub struct HoistedLenCap {
+    pub fn_name: str,
+    pub param_idx: u32,
+    pub max_len: str,
+}
+
+fn clean_int_digits(raw: view str) -> str {
+    let b: [u8] = raw
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch: u8 = b[i]
+        if ch != 95u8 { // '_'
+            out.push_byte(ch)
+        }
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "0" }
+}
+
+fn extract_nonneg_int_lit(ast: taut_syntax.Ast, expr_id: u32) -> Option<str> {
+    if expr_id == taut_syntax.NO_ID { return Option.None }
+    match ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.Paren { inner } => extract_nonneg_int_lit(ast, inner),
+        taut_syntax.ExprKind.IntLit { raw } => {
+            let clean: str = clean_int_digits(raw)
+            if clean.len() == 0u64 { return Option.None }
+            let cb: [u8] = clean
+            let i: u64 = 0u64
+            while i < cb.len() {
+                if cb[i] < 48u8 || cb[i] > 57u8 { return Option.None }
+                i = i + 1u64
+            }
+            Option.Some(clean)
+        },
+        _ => Option.None,
+    }
+}
+
+fn dec_one_str(digits: view str) -> Option<str> {
+    let b: [u8] = digits
+    if b.len() == 0u64 { return Option.None }
+    let bi: taut_base.BigInt = try {
+        taut_base.BigInt.from_str(digits)?
+    } catch {
+        std.Malformed { .. } => return Option.None,
+    }
+    if taut_base.BigInt.is_zero(bi) { return Option.None }
+    let one: taut_base.BigInt = taut_base.BigInt.from_i64(1i64)
+    let sub: taut_base.BigInt = taut_base.BigInt.sub(bi, one)
+    let s: str = try {
+        taut_base.BigInt.to_str(sub)?
+    } catch {
+        std.Malformed { .. } => return Option.None,
+    }
+    Option.Some(s)
+}
+
+fn is_array_len_callee(ast: taut_syntax.Ast, callee_id: u32) -> bool {
+    match ast.exprs[callee_id.to_u64()].kind {
+        taut_syntax.ExprKind.Paren { inner } => is_array_len_callee(ast, inner),
+        taut_syntax.ExprKind.Field { target, field } => {
+            let fnm: view str = ast.idents[field.to_u64()].name
+            if fnm != "len" { return false }
+            match ast.exprs[target.to_u64()].kind {
+                taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name == "Array",
+                taut_syntax.ExprKind.PathExpr { path } => {
+                    let ps: str = taut_syntax.Ast.path_str(ast, path)
+                    ps == "Array" || ps == "Core.Array"
+                },
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+fn extract_array_len_param_name(ast: taut_syntax.Ast, expr_id: u32) -> Option<str> {
+    if expr_id == taut_syntax.NO_ID { return Option.None }
+    match ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.Paren { inner } => extract_array_len_param_name(ast, inner),
+        taut_syntax.ExprKind.Call { callee, args, trailing_block: _ } => {
+            if is_array_len_callee(ast, callee) && args.len == 1u32 {
+                let a0: view taut_syntax.CallArg = ast.call_args[args.start.to_u64()]
+                match ast.exprs[a0.value.to_u64()].kind {
+                    taut_syntax.ExprKind.Var { name } => return Option.Some(ast.idents[name.to_u64()].name.clone()),
+                    _ => return Option.None,
+                }
+            }
+            Option.None
+        },
+        taut_syntax.ExprKind.Pipe { left, right } => {
+            let is_len_rhs: bool = match ast.exprs[right.to_u64()].kind {
+                taut_syntax.ExprKind.Field { .. } => is_array_len_callee(ast, right),
+                taut_syntax.ExprKind.Call { callee, args, trailing_block: _ } => {
+                    args.len == 0u32 && is_array_len_callee(ast, callee)
+                },
+                _ => false,
+            }
+            if is_len_rhs {
+                match ast.exprs[left.to_u64()].kind {
+                    taut_syntax.ExprKind.Var { name } => return Option.Some(ast.idents[name.to_u64()].name.clone()),
+                    _ => return Option.None,
+                }
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+fn find_param_idx(param_names: [str], target: view str) -> Option<u32> {
+    let i: u64 = 0u64
+    while i < param_names.len() {
+        if param_names[i] == target {
+            return Option.Some(i.to_u32())
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+fn collect_hoisted_caps_from_expr(
+    ast: taut_syntax.Ast,
+    expr_id: u32,
+    fn_name: view str,
+    param_names: [str],
+    mut out: Vec<HoistedLenCap>,
+) {
+    if expr_id == taut_syntax.NO_ID { return }
+    match ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.Paren { inner } => {
+            collect_hoisted_caps_from_expr(ast, inner, fn_name, param_names, mut out)
+        },
+        taut_syntax.ExprKind.Binary { op, left, right } => {
+            if op == taut_syntax.BinOp.And {
+                collect_hoisted_caps_from_expr(ast, left, fn_name, param_names, mut out)
+                collect_hoisted_caps_from_expr(ast, right, fn_name, param_names, mut out)
+                return
+            }
+            // `Array.len(p) <= N` or `Array.len(p) < N`
+            if op == taut_syntax.BinOp.LtEq || op == taut_syntax.BinOp.Lt {
+                match extract_array_len_param_name(ast, left) {
+                    Option.Some(pnm) => {
+                        match extract_nonneg_int_lit(ast, right) {
+                            Option.Some(raw_n) => {
+                                match find_param_idx(param_names, pnm) {
+                                    Option.Some(pidx) => {
+                                        let cap_opt: Option<str> = if op == taut_syntax.BinOp.LtEq {
+                                            Option.Some(raw_n)
+                                        } else {
+                                            dec_one_str(raw_n)
+                                        }
+                                        match cap_opt {
+                                            Option.Some(cap_s) => {
+                                                out.push(HoistedLenCap { fn_name: fn_name.to_owned(), param_idx: pidx, max_len: cap_s })
+                                            },
+                                            Option.None => {},
+                                        }
+                                    },
+                                    Option.None => {},
+                                }
+                            },
+                            Option.None => {},
+                        }
+                    },
+                    Option.None => {},
+                }
+                return
+            }
+            // Flipped: `N >= Array.len(p)` or `N > Array.len(p)`
+            if op == taut_syntax.BinOp.GtEq || op == taut_syntax.BinOp.Gt {
+                match extract_array_len_param_name(ast, right) {
+                    Option.Some(pnm) => {
+                        match extract_nonneg_int_lit(ast, left) {
+                            Option.Some(raw_n) => {
+                                match find_param_idx(param_names, pnm) {
+                                    Option.Some(pidx) => {
+                                        let cap_opt: Option<str> = if op == taut_syntax.BinOp.GtEq {
+                                            Option.Some(raw_n)
+                                        } else {
+                                            dec_one_str(raw_n)
+                                        }
+                                        match cap_opt {
+                                            Option.Some(cap_s) => {
+                                                out.push(HoistedLenCap { fn_name: fn_name.to_owned(), param_idx: pidx, max_len: cap_s })
+                                            },
+                                            Option.None => {},
+                                        }
+                                    },
+                                    Option.None => {},
+                                }
+                            },
+                            Option.None => {},
+                        }
+                    },
+                    Option.None => {},
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Phase 0D Astra Optimization: extracts static `requires Array.len(p) <= N` preconditions
+/// so they fire in O(1) BEFORE any deep ingress traversal or contract execution.
+pub fn extract_hoisted_len_caps(
+    ast: taut_syntax.Ast,
+    fn_decl: view taut_syntax.FnDecl,
+    param_names: [str],
+) -> Vec<HoistedLenCap> {
+    let out: Vec<HoistedLenCap> = Vec.new()
+    let fn_name: view str = ast.idents[fn_decl.name.to_u64()].name
+    let i: u32 = 0u32
+    while i < fn_decl.req_clauses.len {
+        let req_id: u32 = ast.id_pool[(fn_decl.req_clauses.start + i).to_u64()]
+        collect_hoisted_caps_from_expr(ast, req_id, fn_name, param_names, mut out)
+        i = i + 1u32
+    }
+    out
+}
+
+pub fn emit_hoisted_len_checks(
+    mut ctx: JsEmitCtx,
+    hoisted: [HoistedLenCap],
+    param_names: [str],
+) {
+    let i: u64 = 0u64
+    while i < hoisted.len() {
+        let h: view HoistedLenCap = hoisted[i]
+        if h.param_idx.to_u64() < param_names.len() {
+            let p_js: str = mangle_js_ident(param_names[h.param_idx.to_u64()])
+            ctx.emit_indent()
+            ctx.emit_str("if (")
+            ctx.emit_str(p_js)
+            ctx.emit_str(".length > ")
+            ctx.emit_str(h.max_len)
+            ctx.emit_str(") _trapPrecondition(\"Array.len(")
+            ctx.emit_str(param_names[h.param_idx.to_u64()])
+            ctx.emit_str(") <= ")
+            ctx.emit_str(h.max_len)
+            ctx.emit_str(" violated in ")
+            ctx.emit_str(h.fn_name)
+            ctx.emit_str("\");\n")
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn emit_domain_check_fn(
+    mut ctx: JsEmitCtx,
+    dom_info: view taut_typecheck.DomainInfo,
+    dom_decl: view taut_syntax.DomainDecl,
+    mod_prefix: view str,
+) {
+    let fn_sym: str = "_checkDom$$${mod_prefix}$$${dom_info.name}"
+    ctx.emit_str("export function ")
+    ctx.emit_str(fn_sym)
+    ctx.emit_str("(v) {\n")
+    ctx.indent = ctx.indent + 1u32
+    let is_big: bool = dom_info.base_str == "BigInt" || dom_info.base_str.starts_with("DecimalBig")
+    let min_lit: str = if is_big { "${dom_info.min_str}n" } else { dom_info.min_str.clone() }
+    let max_lit: str = if is_big { "${dom_info.max_str}n" } else { dom_info.max_str.clone() }
+    ctx.emit_indent()
+    if dom_info.has_scale {
+        if is_big {
+            ctx.emit_str("if (v < ")
+            ctx.emit_str(min_lit)
+            ctx.emit_str(" || v > ")
+            ctx.emit_str(max_lit)
+            ctx.emit_str(") _trapBound(\"Domain ")
+            ctx.emit_str(dom_info.name)
+            ctx.emit_str(" bound violated\");\n")
+        } else {
+            ctx.emit_str("if (!(v >= ")
+            ctx.emit_str(min_lit)
+            ctx.emit_str(" && v <= ")
+            ctx.emit_str(max_lit)
+            ctx.emit_str(")) _trapDomDec(v, \"Domain ")
+            ctx.emit_str(dom_info.name)
+            ctx.emit_str(" bound violated\");\n")
+        }
+    } else if dom_info.base_str == "Int32" {
+        ctx.emit_str("if (!(v >= ")
+        ctx.emit_str(min_lit)
+        ctx.emit_str(" && v <= ")
+        ctx.emit_str(max_lit)
+        ctx.emit_str(")) _trapDomInt32(v, \"Domain ")
+        ctx.emit_str(dom_info.name)
+        ctx.emit_str(" bound violated\");\n")
+    } else if dom_info.base_str == "BigInt" {
+        ctx.emit_str("if (v < ")
+        ctx.emit_str(min_lit)
+        ctx.emit_str(" || v > ")
+        ctx.emit_str(max_lit)
+        ctx.emit_str(") _trapBound(\"Domain ")
+        ctx.emit_str(dom_info.name)
+        ctx.emit_str(" bound violated\");\n")
+    } else {
+        ctx.emit_str("if (!(v >= ")
+        ctx.emit_str(min_lit)
+        ctx.emit_str(" && v <= ")
+        ctx.emit_str(max_lit)
+        ctx.emit_str(")) _trapDomInt(v, \"Domain ")
+        ctx.emit_str(dom_info.name)
+        ctx.emit_str(" bound violated\");\n")
+    }
+    if dom_decl.invariants.len > 0u32 {
+        let prev_c: bool = ctx.in_contract
+        let prev_cm: bool = ctx.contract_mode
+        let prev_sp: str = ctx.self_param_name.clone()
+        ctx.in_contract = true
+        ctx.contract_mode = true
+        ctx.self_param_name = "_v$$self"
+        ctx.self_ty = dom_info.base_ty
+        ctx.emit_indent()
+        ctx.emit_str("const _v$$self = ")
+        if is_big { ctx.emit_str("v") } else { ctx.emit_str("BigInt(v)") }
+        ctx.emit_str(";\n")
+        let ii: u32 = 0u32
+        while ii < dom_decl.invariants.len {
+            let inv_id: u32 = ctx.ast.id_pool[(dom_decl.invariants.start + ii).to_u64()]
+            ctx.emit_indent()
+            ctx.emit_str("if (!(")
+            emit_expr_js(mut ctx, inv_id)
+            ctx.emit_str(")) _trapInvariant(\"Domain invariant violated: ")
+            ctx.emit_str(dom_info.name)
+            ctx.emit_str("\");\n")
+            ii = ii + 1u32
+        }
+        ctx.self_param_name = prev_sp
+        ctx.in_contract = prev_c
+        ctx.contract_mode = prev_cm
+    }
+    ctx.emit_indent()
+    ctx.emit_str("return v;\n")
+    ctx.indent = ctx.indent - 1u32
+    ctx.emit_str("}\n\n")
+}
+
+pub fn emit_struct_check_fn(
+    mut ctx: JsEmitCtx,
+    st_info: view taut_typecheck.StructInfo,
+    st_decl: view taut_syntax.StructDecl,
+    mod_prefix: view str,
+) {
+    if st_decl.invariants.len == 0u32 { return }
+    let fn_sym: str = "_checkStruct$$${mod_prefix}$$${st_info.name}"
+    ctx.emit_str("export function ")
+    ctx.emit_str(fn_sym)
+    ctx.emit_str("(self) {\n")
+    ctx.indent = ctx.indent + 1u32
+    let prev_c: bool = ctx.in_contract
+    let prev_cm: bool = ctx.contract_mode
+    let prev_sp: str = ctx.self_param_name.clone()
+    ctx.in_contract = true
+    ctx.contract_mode = true
+    ctx.self_param_name = "self"
+    let ii: u32 = 0u32
+    while ii < st_decl.invariants.len {
+        let inv_id: u32 = ctx.ast.id_pool[(st_decl.invariants.start + ii).to_u64()]
+        ctx.emit_indent()
+        ctx.emit_str("if (!(")
+        emit_expr_js(mut ctx, inv_id)
+        ctx.emit_str(")) _trapInvariant(\"Struct invariant violated: ")
+        ctx.emit_str(st_info.name)
+        ctx.emit_str("\");\n")
+        ii = ii + 1u32
+    }
+    ctx.self_param_name = prev_sp
+    ctx.in_contract = prev_c
+    ctx.contract_mode = prev_cm
+    ctx.emit_indent()
+    ctx.emit_str("return self;\n")
+    ctx.indent = ctx.indent - 1u32
+    ctx.emit_str("}\n\n")
+}
+
+pub fn emit_opaque_check_fn(
+    mut ctx: JsEmitCtx,
+    op_info: view taut_typecheck.OpaqueInfo,
+    op_decl: view taut_syntax.OpaqueDecl,
+    mod_prefix: view str,
+) {
+    if op_decl.invariants.len == 0u32 { return }
+    let fn_sym: str = "_checkOpaque$$${mod_prefix}$$${op_info.name}"
+    ctx.emit_str("export function ")
+    ctx.emit_str(fn_sym)
+    ctx.emit_str("(self) {\n")
+    ctx.indent = ctx.indent + 1u32
+    let prev_c: bool = ctx.in_contract
+    let prev_cm: bool = ctx.contract_mode
+    let prev_sp: str = ctx.self_param_name.clone()
+    ctx.in_contract = true
+    ctx.contract_mode = true
+    ctx.self_param_name = "self"
+    let ii: u32 = 0u32
+    while ii < op_decl.invariants.len {
+        let inv_id: u32 = ctx.ast.id_pool[(op_decl.invariants.start + ii).to_u64()]
+        ctx.emit_indent()
+        ctx.emit_str("if (!(")
+        emit_expr_js(mut ctx, inv_id)
+        ctx.emit_str(")) _trapInvariant(\"Opaque invariant violated: ")
+        ctx.emit_str(op_info.name)
+        ctx.emit_str("\");\n")
+        ii = ii + 1u32
+    }
+    ctx.self_param_name = prev_sp
+    ctx.in_contract = prev_c
+    ctx.contract_mode = prev_cm
+    ctx.emit_indent()
+    ctx.emit_str("return self;\n")
+    ctx.indent = ctx.indent - 1u32
+    ctx.emit_str("}\n\n")
+}
+
+pub fn emit_require_checks(
+    mut ctx: JsEmitCtx,
+    fn_decl: view taut_syntax.FnDecl,
+    fn_name: view str,
+) {
+    if !ctx.runtime_check_specs || fn_decl.req_clauses.len == 0u32 { return }
+    let prev_c: bool = ctx.in_contract
+    let prev_cm: bool = ctx.contract_mode
+    ctx.in_contract = true
+    ctx.contract_mode = true
+    let ri: u32 = 0u32
+    while ri < fn_decl.req_clauses.len {
+        let req_id: u32 = ctx.ast.id_pool[(fn_decl.req_clauses.start + ri).to_u64()]
+        ctx.emit_indent()
+        ctx.emit_str("if (!(")
+        emit_expr_js(mut ctx, req_id)
+        ctx.emit_str(")) _trapPrecondition(\"requires violated in ")
+        ctx.emit_str(fn_name)
+        ctx.emit_str("\");\n")
+        ri = ri + 1u32
+    }
+    ctx.in_contract = prev_c
+    ctx.contract_mode = prev_cm
+}
+
+pub fn emit_ensure_checks(
+    mut ctx: JsEmitCtx,
+    fn_decl: view taut_syntax.FnDecl,
+    fn_name: view str,
+    res_ident: view str,
+) {
+    if !ctx.runtime_check_specs || fn_decl.ens_clauses.len == 0u32 { return }
+    let prev_c: bool = ctx.in_contract
+    let prev_cm: bool = ctx.contract_mode
+    ctx.in_contract = true
+    ctx.contract_mode = true
+    ctx.emit_indent()
+    ctx.emit_str("const outcome = (")
+    ctx.emit_str(res_ident)
+    ctx.emit_str(" instanceof _Fail) ? new _Err(")
+    ctx.emit_str(res_ident)
+    ctx.emit_str(".error) : new _Ok(")
+    ctx.emit_str(res_ident)
+    ctx.emit_str(");\n")
+    let ei: u32 = 0u32
+    while ei < fn_decl.ens_clauses.len {
+        let ens_id: u32 = ctx.ast.id_pool[(fn_decl.ens_clauses.start + ei).to_u64()]
+        ctx.emit_indent()
+        ctx.emit_str("if (!(")
+        emit_expr_js(mut ctx, ens_id)
+        ctx.emit_str(")) _trapPostcondition(\"ensures violated in ")
+        ctx.emit_str(fn_name)
+        ctx.emit_str("\");\n")
+        ei = ei + 1u32
+    }
+    ctx.in_contract = prev_c
+    ctx.contract_mode = prev_cm
+}
