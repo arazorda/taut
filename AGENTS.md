@@ -2,7 +2,7 @@
 
 ## Ground Truth
 - **Frozen Spec:** Read [`SPEC.md`](SPEC.md) (**v3.3 — Frozen Phase-0 Baseline**) before designing or implementing any feature.
-- **No Premature Native Compiler Work:** Do **not** write `blood-ml` / Blood compiler code until Phase 0 (0A–0D) passes its documented Go/Pivot/Kill gates in `SPEC.md` §8.
+- **No Premature Native Compiler Work:** Do **not** write **Blood `0.0.22+`** compiler code until Phase 0 (0A–0D) passes its documented Go/Pivot/Kill gates in `SPEC.md` §8.
 
 ## Phase 0 Engineering Rules
 1. **Executable Reference Interpreter is the Oracle:** Every numeric, text, array, pattern-matching, and contract-evaluation rule in `SPEC.md` §2–§4 must be faithfully implemented in `phase0/0a-kernel/` with matching adversarial tests.

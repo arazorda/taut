@@ -6,7 +6,7 @@ Authoritative frozen baseline specification: [SPEC.md](SPEC.md) (**v3.3 — Froz
 
 ## Current Stage: Phase 0 (Empirical Falsification Spike)
 
-**Zero `blood-ml` compiler code is written until Phase 0 passes its hard falsifiable gates.**
+**Zero Blood compiler code is written until Phase 0 passes its hard falsifiable gates.**
 
 | Directory | Deliverable | Goal |
 |---|---|---|

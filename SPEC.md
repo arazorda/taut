@@ -1,7 +1,7 @@
 # Taut — Architecture & Language Specification (v3.3, Frozen Phase-0 Baseline)
 
 > **Working Name:** `Taut` (source `.tt`, generated lockfile `taut.contracts.lock`, binary cache `.tmi`) — *working name, swappable*
-> **Compiler Implementation:** Native single binary written in `blood-ml` targeting stock Blood `0.0.22+` (reusing `bpurs`'s proven incremental arena/worker/cache engine architecture)
+> **Compiler Implementation:** Native single binary written directly in stock **Blood `0.0.22+`** (reusing `bpurs`'s proven incremental arena/worker/cache engine architecture)
 > **Primary Target (v1):** Ultra-performant modern JavaScript (ES Modules + `.d.ts` + VLQ v3 sourcemaps), tuned for V8 and JavaScriptCore
 > **Initial Product Wedge (v1):** Verified Decision Cores embedded in TypeScript/React applications (billing, ledgers, inventory, RBAC, AI-agent guardrails, headless UI state machines), expanding to full headless services in Phase 3 and native verified UI (`Taut UI`) post-Phase 3
 > **Target-Neutrality Contract:** Core operational semantics and Verification IR are strictly target-agnostic so a future native (C + Perceus RC) or WebAssembly backend can be added without altering source semantics
@@ -334,7 +334,7 @@ Checked Semantic IR
 ## 6. Compiler Engine, Unified Agent CLI & V8/JSC Codegen
 
 ### 6.1 Compiler Core & Single-Truth Agent CLI
-- Reuses `bpurs`'s proven `blood-ml` / Blood `0.0.22+` engine (~5–8 MiB native binary, libc-only, packed-struct arenas, credit-bounded multi-worker DAG, 7-fingerprint `.tmi`, `<15 ms` no-op / `<50 ms` edit daemon).
+- Reuses `bpurs`'s proven Blood `0.0.22+` engine (~5–8 MiB native binary, libc-only, packed-struct arenas, credit-bounded multi-worker DAG, 7-fingerprint `.tmi`, `<15 ms` no-op / `<50 ms` edit daemon).
 - **One Single Truth (Cannot Gaslight the Agent):**
   - `taut run` and `taut test` **refuse to execute** any module failing typecheck or lint.
   - `taut check --fix` performs all mechanical fixes (formatting, import sorting, non-obvious local annotations, private-only `uses` propagation) in one unified command.
@@ -415,7 +415,7 @@ Because `level` and `realm` are per-module, a UI feature splits cleanly across 3
 
 ## 8. Phased Roadmap & Hard Falsifiable Gates
 
-### Phase 0 — Semantic Kernel, 3 Verified Cores & 4-Arm Pilot *(Authorized First — Zero `blood-ml` Code Yet)*
+### Phase 0 — Semantic Kernel, 3 Verified Cores & 4-Arm Pilot *(Authorized First — Zero Blood Compiler Code Yet)*
 - **0A (Semantic Kernel & Throwaway Frontend — ~4 days):** Minimal throwaway parser + typechecker (also powering LLM Pass@3, enforcing v3.3 statement termination, `HeadExpr`, contextual keywords, `pub type`/or-patterns/shared pattern decision tree, `fails { ... }`, bare constructors) + **Executable Reference Interpreter** (the authoritative semantics) covering `Int`, `Int32`, `Decimal53`, `BigInt`, `Text`, `Array`, nominal `domain`/`struct`/`opaque`, ADTs, `error`/`fails`/`?`, `Array.fold`, typed `MathInt`/`MathDecimal(s)` contracts + adversarial edge-case suite. **Immediate fast check:** paper audit of `transfer` right after 0A (including testing `SpecMirrorsBody`) to verify humans catch subtle bugs in complete specs.
 - **0B (Z3 VC Generator & 3 Real Cores — ~5 days):** VC generator → SMT-LIB2 + pinned Z3 (`4.13+` / `4.15.x`, `(reset)`, pinned seed & `rlimit`, per-alternative or-pattern VCs, path-sensitive well-definedness, full-outcome determinacy, `SpecMirrorsBody`, Z3 `audit --diff`) proving:
   1. `Billing.Ledger.transfer`
@@ -429,7 +429,7 @@ Because `level` and `realm` are per-module, a UI feature splits cleanly across 3
     - **vs. Best TypeScript arm (`TS+Effect` / `TS+contracts`):** **≥25 pp** higher seeded-defect detection;
     - **vs. Dafny-to-JS:** non-inferior defect detection (within pre-registered margin) **AND** clear wins on JS/TS boundary defect detection, median human review time (`≤2 min/fn`), runtime speed (`≤2×` hand-written exact-arithmetic validated JS), and frontier LLM Pass@3 within `15 pp` of TypeScript.
 
-### Phase 1 — Native `blood-ml` Compiler, Audited Frontend, Synchronous Capabilities & Fast ESM Backend (L0 + L1)
+### Phase 1 — Native Blood Compiler, Audited Frontend, Synchronous Capabilities & Fast ESM Backend (L0 + L1)
 - Reusable `bpurs`-derived engine (`taut_base`, `taut_cache` `.tmi`, `taut_syntax`, `taut_typecheck`, `taut_core`, `taut_js`, `taut_driver`).
 - Full L0 + L1, 1-to-1 greppable modules, `\\` strings, `taut check --fix` (with private-only `uses` propagation), DAG-cached `taut test`, `fails` + static `uses`, `Secret`/sink-safe `StaticText`, `RD`/`RE` schemas + concrete ingress caps, Checked FFI (`idempotent`), dual-entry ESM + `.d.ts`, `--runtime-check-specs`, `taut audit` (TCB + AST diff).
 - **Exit Gate:** Compiles synchronous 3-core suite (`<50 ms` edits), 100% differential agreement with 0A Reference Interpreter on Node & Bun.
