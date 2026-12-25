@@ -1,8 +1,8 @@
 /**
- * Taut Phase 1 — Permanent 243-Probe Adversarial Differential Suite
- * (Ported from External Review Gate #1 v2 into `compiler/tests/opus_probes/`).
+ * Taut Phase 1 — Permanent 565-Probe Adversarial Differential Suite
+ * (Ported from External Review Gate #1 v2–v4 into `compiler/tests/opus_probes/`).
  *
- * Runs ALL 243 probes in `{a,b,c,d,e,f,h,k}.txt` LIVE against BOTH:
+ * Runs ALL 565 probes in `{a,b,c,d,e,f,h,k,m,r,n,z,y}.txt` LIVE against BOTH:
  *   - frozen Phase 0A oracle (`parseModule` + `typecheckModule`/`typecheckProgram`)
  *   - native `tautc __diff-typecheck`
  *
@@ -22,7 +22,7 @@ import { typecheckModule, typecheckProgram } from "../../phase0/0a-kernel/src/ty
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const PROBES_DIR = resolve(THIS_DIR, "opus_probes");
 const DEFAULT_HEADER = "module Test.Mod\nlevel L3\nrealm shared\n";
-const PROBE_FILES = ["a", "b", "c", "d", "e", "f", "h", "k", "m", "r", "n"];
+const PROBE_FILES = ["a", "b", "c", "d", "e", "f", "h", "k", "m", "r", "n", "z", "y"];
 
 function spawnWithRetry(
   binPath: string,
@@ -48,6 +48,10 @@ const PHASE1_ALLOWLIST = new Set<string>([
   "e:realm-omitted-cap",
   "d:cap-private-xmod",
   "r:reg-pipe-into-outer-closure", // Phase 0A oracle misses `(fn() => i.push(1)) |> put` escaping inner builder `i` to outer builder `o`.
+  "y:push-self-let", // Phase 0A oracle omits `capturedRegions` on `b.push(b.push)`.
+  "y:push-self-method-inner", // Phase 0A oracle misses inner builder method value escaping via `o.push(i.push)`.
+  "y:pushval-tuple-escape", // Phase 0A oracle misses inner builder method value escaping inside tuple `o.push((1, i.push))`.
+  "y:put-pipe", // Phase 0A oracle misses `(fn() => i.push(1)) |> put` escaping inner builder `i` to outer builder `o`.
 ]);
 
 function main(): void {

@@ -8,8 +8,8 @@
  * Exits 0 ONLY when unsound == 0 && falserej == 0 && crashes == 0.
  *
  * Usage:
- *   bun run compiler/tests/fuzz_typecheck.ts <path-to-tautc> [--seed N] [--ms N] [--limit N]
- *   node compiler/tests/fuzz_typecheck.ts <path-to-tautc> [--seed N] [--ms N] [--limit N]
+ *   bun run compiler/tests/fuzz_typecheck.ts <path-to-tautc> [--seed N] [--ms N | --mutants N] [--limit N]
+ *   node compiler/tests/fuzz_typecheck.ts <path-to-tautc> [--seed N] [--ms N | --mutants N] [--limit N]
  */
 
 import { spawnSync } from "node:child_process";
@@ -58,7 +58,7 @@ function collectSeeds(): string[] {
   for (const name of readdirSync(PILOT_D_DIR).sort()) {
     if (name.endsWith(".tt")) raw.push(readFileSync(resolve(PILOT_D_DIR, name), "utf8"));
   }
-  for (const f of ["a", "b", "c", "d", "e", "f", "h", "k", "m", "r", "n"]) {
+  for (const f of ["a", "b", "c", "d", "e", "f", "h", "k", "m", "r", "n", "z", "y"]) {
     const text = readFileSync(resolve(PROBES_DIR, `${f}.txt`), "utf8");
     for (const chunk of text.split(/^### /m).slice(1)) {
       const body = chunk.slice(chunk.indexOf("\n") + 1);
@@ -143,18 +143,24 @@ function main(): void {
   let binPath: string | null = null;
   let seed0 = 1;
   let budgetMs = 30_000;
+  let targetMutants: number | null = null;
   let limit = 25;
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (a === "--seed" && i + 1 < args.length) seed0 = Number.parseInt(args[++i]!, 10);
     else if (a === "--ms" && i + 1 < args.length) budgetMs = Number.parseInt(args[++i]!, 10);
-    else if (a === "--limit" && i + 1 < args.length) limit = Number.parseInt(args[++i]!, 10);
+    else if (a === "--mutants" && i + 1 < args.length) {
+      targetMutants = Number.parseInt(args[++i]!, 10);
+      if (!Number.isFinite(targetMutants) || targetMutants < 0) {
+        throw new Error(`Invalid --mutants value: ${args[i]}`);
+      }
+    } else if (a === "--limit" && i + 1 < args.length) limit = Number.parseInt(args[++i]!, 10);
     else if (!binPath) binPath = a;
     else throw new Error(`Unexpected arg: ${a}`);
   }
   if (!binPath) {
-    console.error("Usage: bun run compiler/tests/fuzz_typecheck.ts <path-to-tautc> [--seed N] [--ms N] [--limit N]");
+    console.error("Usage: bun run compiler/tests/fuzz_typecheck.ts <path-to-tautc> [--seed N] [--ms N | --mutants N] [--limit N]");
     process.exit(2);
   }
 
@@ -233,7 +239,7 @@ function main(): void {
   const buckets = new Map<string, { n: number; ex: string; o: string; t: string }>();
   const t0 = Date.now();
 
-  while (Date.now() - t0 < budgetMs) {
+  while (targetMutants !== null ? typechecked < targetMutants : Date.now() - t0 < budgetMs) {
     const src = mutate(pick(seeds));
     mutated++;
     if (isPhase1OnlySyntax(src)) continue;
@@ -261,10 +267,12 @@ function main(): void {
         key = `UNSOUND ${o.replace(/'[^']*'/g, "'_'").replace(/\d+/g, "#")}`;
       } else {
         // Known frozen Phase 0A oracle soundness bugs where native `tautc` is stricter:
-        // 1. `phase0/0a-kernel/src/typecheck.ts:5641-5643`: `b.push` omits `capturedRegions`, allowing `b.push(b.push)`.
+        // 1. `phase0/0a-kernel/src/typecheck.ts:5641-5643`: `b.push` / `i.push` omits `capturedRegions`,
+        //    allowing `b.push(b.push)` and pushing `i.push` (or tuples containing it) into outer builder `o`.
         // 2. `(fn() => i.push(1)) |> put`: misses inner-builder escape piped into outer-region closure.
         if (
           /Cannot push closure capturing ArrayBuilder into itself/.test(td) ||
+          /Cannot push closure capturing an inner ArrayBuilder into an outer ArrayBuilder/.test(td) ||
           /Scoped ArrayBuilder or closure capturing it cannot escape into an outer-region closure/.test(td)
         ) {
           continue;
@@ -291,11 +299,15 @@ function main(): void {
     }
   }
 
+  const elapsedMs = Date.now() - t0;
   console.log(
     JSON.stringify(
       {
         status: unsound + falserej + crashes === 0 ? "PASS" : "FAIL",
         seed: seed0,
+        mode: targetMutants !== null ? "mutants" : "ms",
+        ...(targetMutants !== null ? { targetMutants } : { budgetMs }),
+        elapsedMs,
         seeds: seeds.length,
         mutated,
         typechecked,

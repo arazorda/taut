@@ -810,9 +810,13 @@ fn check_builtin_call(
             }
             let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
             let t0: TypeId = check_expr(mut ctx, a0.value, dinfo.base_ty)
+            let a0_unw: u32 = unwrap_paren_expr(ctx.ast, a0.value)
             if fn_name == "from_int" {
-                match ctx.ast.exprs[a0.value.to_u64()].kind {
+                match ctx.ast.exprs[a0_unw.to_u64()].kind {
                     taut_syntax.ExprKind.Block { .. } => {
+                        let _ = ctx.check_assign(dinfo.base_ty, t0, a0.span, "from_int_arg")
+                    },
+                    taut_syntax.ExprKind.If { .. } => {
                         let _ = ctx.check_assign(dinfo.base_ty, t0, a0.span, "from_int_arg")
                     },
                     _ => {
@@ -824,14 +828,24 @@ fn check_builtin_call(
                 }
             }
             if fn_name == "from_decimal" {
-                match decimal_scale_of(ctx.env.pool, t0) {
-                    Option.Some(sc) => {
-                        if dinfo.has_scale && sc != dinfo.scale {
-                            ctx.diag("ScaleMismatch", sp, "${q}.from_decimal scale mismatch: expected ${dinfo.scale}, got ${sc}")
-                        }
+                match ctx.ast.exprs[a0_unw.to_u64()].kind {
+                    taut_syntax.ExprKind.Block { .. } => {
+                        let _ = ctx.check_assign(dinfo.base_ty, t0, a0.span, "from_decimal_arg")
                     },
-                    Option.None => {
-                        ctx.diag("TypeMismatch", sp, "${q}.from_decimal expects a decimal value")
+                    taut_syntax.ExprKind.If { .. } => {
+                        let _ = ctx.check_assign(dinfo.base_ty, t0, a0.span, "from_decimal_arg")
+                    },
+                    _ => {
+                        match decimal_scale_of(ctx.env.pool, t0) {
+                            Option.Some(sc) => {
+                                if dinfo.has_scale && sc != dinfo.scale {
+                                    ctx.diag("ScaleMismatch", sp, "${q}.from_decimal scale mismatch: expected ${dinfo.scale}, got ${sc}")
+                                }
+                            },
+                            Option.None => {
+                                ctx.diag("TypeMismatch", sp, "${q}.from_decimal expects a decimal value")
+                            },
+                        }
                     },
                 }
             }
@@ -961,6 +975,9 @@ fn check_array_fold(
                 let _ = check_expr(mut ctx, a.value, TypeId { raw: NO_TYPE })
             }
         } else if a.kind == 2u8 {
+            if a.inv_params.len != 2u32 {
+                ctx.diag("ArityMismatch", a.span, "Array.fold invariant expects 2 parameters (i, acc), got ${a.inv_params.len}")
+            }
             let prev_ic_inv: bool = ctx.in_contract
             ctx.in_contract = true
             ctx.push_scope()
@@ -1648,7 +1665,11 @@ pub fn check_call_expr(
                 }
                 match qual_opt {
                     Option.Some(qual) => {
-                        if fn_nm != "from_int" && fn_nm != "from_decimal" && fn_nm != "build" {
+                        if fn_nm != "from_int" && fn_nm != "from_decimal" && fn_nm != "build"
+                            && fn_nm != "fold" && fn_nm != "sum_by" && fn_nm != "prefix_sum_by"
+                            && !(qual == "Decimal" && (fn_nm == "mul" || fn_nm == "div" || fn_nm == "mul_int" || fn_nm == "rescale"))
+                            && !(qual == "Core.Decimal" && (fn_nm == "mul" || fn_nm == "div" || fn_nm == "mul_int" || fn_nm == "rescale"))
+                        {
                             match check_builtin_call(mut ctx, qual, fn_nm, args_sr, sp, expected) {
                                 Option.Some(res) => return res,
                                 Option.None => {},
@@ -2686,6 +2707,105 @@ fn find_subst_for_var_name(
 }
 
 /// Checks `left |> right` by supplying `left`'s type as the first argument to `right`.
+fn check_pipe_fn_value_call(
+    mut ctx: CheckCtx,
+    fty: TypeId,
+    lty: TypeId,
+    args: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+    direct_try_prop: bool,
+) -> TypeId {
+    match ctx.env.pool.kind(fty) {
+        TypeKind.Fn { params, ret, fails, uses, regions } => {
+            let total_p: u32 = args.len + 1u32
+            if total_p != params.len {
+                ctx.diag("ArityMismatch", sp, "Expected ${params.len} argument(s), got ${total_p}")
+            }
+            if params.len >= 1u32 {
+                let _ = ctx.check_assign(ctx.env.pool.id_at(params, 0u32), lty, sp, "pipe")
+            }
+            let sink_regs_p: RegionSetId = collect_sink_regions(mut ctx.env.pool, fty)
+            if sink_regs_p.raw != 0u32 {
+                let lregs_p: RegionSetId = collect_ty_regions(mut ctx.env.pool, lty)
+                let lnom_p: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, lty)
+                let all_lp: RegionSetId = ctx.env.pool.union_regions(lregs_p, lnom_p)
+                if region_set_has_inner_than(ctx.env.pool, all_lp, sink_regs_p) {
+                    ctx.diag("TypeMismatch", sp, "Scoped ArrayBuilder or closure capturing it cannot escape into an outer-region closure")
+                }
+            }
+            let ai_l: u32 = 0u32
+            while ai_l < args.len && (ai_l + 1u32) < params.len {
+                let a_l: view taut_syntax.CallArg = ctx.ast.call_args[(args.start + ai_l).to_u64()]
+                if a_l.kind == 1u8 {
+                    ctx.diag("ArgumentOrderOrLabelMismatch", a_l.span, "First-class function values erase parameter labels; pass positional arguments")
+                }
+                let p_l: TypeId = ctx.env.pool.id_at(params, ai_l + 1u32)
+                let at_l: TypeId = check_expr(mut ctx, a_l.value, p_l)
+                let _ = ctx.check_assign(p_l, at_l, a_l.span, "call")
+                ai_l = ai_l + 1u32
+            }
+            if ctx.in_contract && (uses.len > 0u32 || fails.len > 0u32) {
+                ctx.diag("ImpureContractExpr", sp, "Contracts must be pure (uses {}) and infallible (fails {})")
+            }
+            if uses.len > 0u32 && !ctx.in_contract {
+                let ui_l: u32 = 0u32
+                while ui_l < uses.len {
+                    let req_cap_l: view str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(uses, ui_l) })
+                    if req_cap_l == "NonIdempotent" { ctx.retry_saw_non_idempotent = true }
+                    if !ctx.has_capability(req_cap_l) {
+                        ctx.diag("MissingCapability", sp, "Piped call requires capability '${req_cap_l}' in 'uses'")
+                    }
+                    ui_l = ui_l + 1u32
+                }
+            }
+            if direct_try_prop && fails.len == 0u32 && !ctx.in_contract {
+                ctx.diag("TypeMismatch", sp, "Postfix '?' applied to an infallible pipe target")
+            }
+            if fails.len > 0u32 && !ctx.in_contract {
+                if !direct_try_prop && !ctx.in_try_catch {
+                    ctx.diag("UnhandledFailure", sp, "Piped call can fail; handle with '?' or 'try ... catch'")
+                } else if direct_try_prop && !ctx.in_try_catch {
+                    let fi_l: u32 = 0u32
+                    while fi_l < fails.len {
+                        match ctx.env.pool.kind(ctx.env.pool.id_at(fails, fi_l)) {
+                            TypeKind.Error { def: ed_l } => {
+                                if !ctx.is_error_def_in_current_fails(ed_l) {
+                                    let en_l: view str = ctx.env.pool.def_name(ed_l)
+                                    ctx.diag("UnhandledFailure", sp, "Propagated failure '${en_l}' is not declared in enclosing function's fails clause")
+                                }
+                            },
+                            _ => {},
+                        }
+                        fi_l = fi_l + 1u32
+                    }
+                }
+                if ctx.collect_try_errors {
+                    let fi_lc: u32 = 0u32
+                    while fi_lc < fails.len {
+                        match ctx.env.pool.kind(ctx.env.pool.id_at(fails, fi_lc)) {
+                            TypeKind.Error { def: ed_lc } => ctx.try_body_errors.push(ed_lc),
+                            _ => {},
+                        }
+                        fi_lc = fi_lc + 1u32
+                    }
+                }
+                ctx.last_expr_fallible = true
+            }
+            let all_rl: RegionSetId = ctx.env.pool.union_regions(regions, collect_ty_regions(mut ctx.env.pool, lty))
+            all_rl = ctx.env.pool.union_regions(all_rl, collect_nominal_captured_regions(mut ctx.env.pool, lty))
+            if all_rl.raw != 0u32 { propagate_regions_into_ty(mut ctx.env.pool, ret, all_rl) } else { ret }
+        },
+        TypeKind.Never => {
+            ctx.diag("NonCallableType", sp, "Cannot call value of non-function type 'Never'")
+            TY_ERROR
+        },
+        _ => {
+            ctx.diag("InvalidPipeTarget", sp, "Right-hand side of '|>' is not callable")
+            TY_ERROR
+        },
+    }
+}
+
 pub fn check_pipe_call(
     mut ctx: CheckCtx,
     left: u32,
@@ -2822,6 +2942,9 @@ pub fn check_pipe_call_rhs_ex(
                                             let _ = check_expr(mut ctx, a.value, TypeId { raw: NO_TYPE })
                                         }
                                     } else if a.kind == 2u8 {
+                                        if a.inv_params.len != 2u32 {
+                                            ctx.diag("ArityMismatch", a.span, "Array.fold invariant expects 2 parameters (i, acc), got ${a.inv_params.len}")
+                                        }
                                         let prev_ic_pf: bool = ctx.in_contract
                                         ctx.in_contract = true
                                         ctx.push_scope()
@@ -3033,6 +3156,10 @@ pub fn check_pipe_call_rhs_ex(
                                 return TY_BOOL
                             }
                             if (fn_nm == "from_int" || fn_nm == "from_decimal") && args.len == 0u32 {
+                                if eff_callee_p != callee {
+                                    ctx.diag("FirstClassConversionForbidden", sp, "'${qual}.${fn_nm}' cannot be used as a first-class value; call it directly")
+                                    return TY_NEVER
+                                }
                                 let dsegs: Vec<str> = Vec.new()
                                 dsegs.push(qual.clone())
                                 let dlk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, dsegs)
@@ -3070,87 +3197,8 @@ pub fn check_pipe_call_rhs_ex(
                     let nm: str = ctx.ast.idents[name.to_u64()].name.clone()
                     match ctx.lookup_local(nm) {
                         Option.Some(fty_l) => {
-                            match ctx.env.pool.kind(fty_l) {
-                                TypeKind.Fn { params, ret, fails, uses, regions } => {
-                                    let total_p: u32 = args.len + 1u32
-                                    if total_p != params.len {
-                                        ctx.diag("ArityMismatch", sp, "Expected ${params.len} argument(s), got ${total_p}")
-                                    }
-                                    if params.len >= 1u32 {
-                                        let _ = ctx.check_assign(ctx.env.pool.id_at(params, 0u32), lty, sp, "pipe")
-                                    }
-                                    let sink_regs_lp: RegionSetId = collect_sink_regions(mut ctx.env.pool, fty_l)
-                                    if sink_regs_lp.raw != 0u32 {
-                                        let lregs_lp: RegionSetId = collect_ty_regions(mut ctx.env.pool, lty)
-                                        let lnom_lp: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, lty)
-                                        let all_llp: RegionSetId = ctx.env.pool.union_regions(lregs_lp, lnom_lp)
-                                        if region_set_has_inner_than(ctx.env.pool, all_llp, sink_regs_lp) {
-                                            ctx.diag("TypeMismatch", sp, "Scoped ArrayBuilder or closure capturing it cannot escape into an outer-region closure")
-                                        }
-                                    }
-                                    let ai_l: u32 = 0u32
-                                    while ai_l < args.len && (ai_l + 1u32) < params.len {
-                                        let a_l: view taut_syntax.CallArg = ctx.ast.call_args[(args.start + ai_l).to_u64()]
-                                        if a_l.kind == 1u8 {
-                                            ctx.diag("ArgumentOrderOrLabelMismatch", a_l.span, "First-class function values erase parameter labels; pass positional arguments")
-                                        }
-                                        let p_l: TypeId = ctx.env.pool.id_at(params, ai_l + 1u32)
-                                        let at_l: TypeId = check_expr(mut ctx, a_l.value, p_l)
-                                        let _ = ctx.check_assign(p_l, at_l, a_l.span, "call")
-                                        ai_l = ai_l + 1u32
-                                    }
-                                    if ctx.in_contract && (uses.len > 0u32 || fails.len > 0u32) {
-                                        ctx.diag("ImpureContractExpr", sp, "Contracts must be pure (uses {}) and infallible (fails {})")
-                                    }
-                                    if uses.len > 0u32 && !ctx.in_contract {
-                                        let ui_l: u32 = 0u32
-                                        while ui_l < uses.len {
-                                            let req_cap_l: view str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(uses, ui_l) })
-                                            if req_cap_l == "NonIdempotent" { ctx.retry_saw_non_idempotent = true }
-                                            if !ctx.has_capability(req_cap_l) {
-                                                ctx.diag("MissingCapability", sp, "Piped call requires capability '${req_cap_l}' in 'uses'")
-                                            }
-                                            ui_l = ui_l + 1u32
-                                        }
-                                    }
-                                    if direct_try_prop && fails.len == 0u32 && !ctx.in_contract {
-                                        ctx.diag("TypeMismatch", sp, "Postfix '?' applied to an infallible pipe target")
-                                    }
-                                    if fails.len > 0u32 && !ctx.in_contract {
-                                        if !direct_try_prop && !ctx.in_try_catch {
-                                            ctx.diag("UnhandledFailure", sp, "Piped call can fail; handle with '?' or 'try ... catch'")
-                                        } else if direct_try_prop && !ctx.in_try_catch {
-                                            let fi_l: u32 = 0u32
-                                            while fi_l < fails.len {
-                                                match ctx.env.pool.kind(ctx.env.pool.id_at(fails, fi_l)) {
-                                                    TypeKind.Error { def: ed_l } => {
-                                                        if !ctx.is_error_def_in_current_fails(ed_l) {
-                                                            let en_l: view str = ctx.env.pool.def_name(ed_l)
-                                                            ctx.diag("UnhandledFailure", sp, "Propagated failure '${en_l}' is not declared in enclosing function's fails clause")
-                                                        }
-                                                    },
-                                                    _ => {},
-                                                }
-                                                fi_l = fi_l + 1u32
-                                            }
-                                        }
-                                        if ctx.collect_try_errors {
-                                            let fi_lc: u32 = 0u32
-                                            while fi_lc < fails.len {
-                                                match ctx.env.pool.kind(ctx.env.pool.id_at(fails, fi_lc)) {
-                                                    TypeKind.Error { def: ed_lc } => ctx.try_body_errors.push(ed_lc),
-                                                    _ => {},
-                                                }
-                                                fi_lc = fi_lc + 1u32
-                                            }
-                                        }
-                                        ctx.last_expr_fallible = true
-                                    }
-                                    let all_rl: RegionSetId = ctx.env.pool.union_regions(regions, collect_ty_regions(mut ctx.env.pool, lty))
-                                    all_rl = ctx.env.pool.union_regions(all_rl, collect_nominal_captured_regions(mut ctx.env.pool, lty))
-                                    return if all_rl.raw != 0u32 { propagate_regions_into_ty(mut ctx.env.pool, ret, all_rl) } else { ret }
-                                },
-                                _ => {},
+                            if ctx.env.pool.kind(fty_l) is TypeKind.Fn { .. } {
+                                return check_pipe_fn_value_call(mut ctx, fty_l, lty, args, sp, direct_try_prop)
                             }
                         },
                         Option.None => {},
@@ -3166,7 +3214,10 @@ pub fn check_pipe_call_rhs_ex(
                 },
                 _ => {},
             }
-            check_expr(mut ctx, right, expected)
+            // Route every other pipe target (`h.g(1)`, `(fn(y: Int) => y + 1)()`, `if`, tuple field)
+            // through the shared function-value checker with LHS as arg 0!
+            let fty_any: TypeId = check_expr(mut ctx, eff_callee_p, TypeId { raw: NO_TYPE })
+            return check_pipe_fn_value_call(mut ctx, fty_any, lty, args, sp, direct_try_prop)
         },
         _ => {
             // Handle `x |> Domain.from_int` / `x |> Domain.from_decimal`!

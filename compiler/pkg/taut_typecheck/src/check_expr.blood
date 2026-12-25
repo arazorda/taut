@@ -41,8 +41,12 @@ fn check_expr_inner(mut ctx: CheckCtx, expr_id: u32, expected: TypeId) -> TypeId
         },
         taut_syntax.ExprKind.Unary { op, operand } => check_unary_expr(mut ctx, op, operand, sp, expected),
         taut_syntax.ExprKind.Binary { op, left, right } => {
+            let prev_aw_b: bool = ctx.in_await_target
+            ctx.in_await_target = false
             let r_bin: TypeId = check_binary_expr(mut ctx, op, left, right, sp, expected)
+            ctx.in_await_target = prev_aw_b
             ctx.last_expr_fallible = false
+            ctx.last_expr_async = false
             r_bin
         },
         taut_syntax.ExprKind.Pipe { left, right } => check_pipe_expr(mut ctx, left, right, sp, expected),
@@ -223,24 +227,29 @@ fn check_dec_lit(
     let v: taut_base.BigInt = if neg && !taut_base.BigInt.is_zero(mag) { taut_base.BigInt.neg(mag) } else { mag }
     if expected.raw != NO_TYPE {
         match ctx.env.pool.kind(expected) {
-            TypeKind.Domain { def, unnarrowed: _ } => {
+            TypeKind.Domain { def, unnarrowed } => {
                 let d_opt: Option<DomainMeta> = ctx.env.pool.get_domain_meta(def)
                 match d_opt {
                     Option.Some(dm) => {
                         if dm.scale == scale {
-                            // Also verify nominal bounds from `DomainInfo` (using BigInt, never clamped i64!).
-                            let di: u64 = 0u64
-                            while di < ctx.env.domains.len() {
-                                let info: view DomainInfo = ctx.env.domains[di]
-                                if info.def.raw == def.raw {
-                                    if taut_base.BigInt.cmp(v, info.min_big) < 0i32 || taut_base.BigInt.cmp(v, info.max_big) > 0i32 {
-                                        ctx.diag("InvalidLiteralBounds", sp, "Decimal literal '${raw}' outside domain '${info.name}' bounds")
-                                    } else if ctx.domains_with_invariants.contains(info.def.raw) {
-                                        ctx.record_narrowing(info.name, "literal_invariant")
+                            let is_d53_dom: bool = ctx.env.pool.kind(dm.base_ty) is TypeKind.Decimal53 { .. }
+                            if is_d53_dom && !taut_base.BigInt.fits_int53(v) {
+                                ctx.diag("InvalidLiteralBounds", sp, "Decimal53 literal '${raw}' overflows 53-bit representation")
+                            } else if !unnarrowed {
+                                // Also verify nominal bounds from `DomainInfo` (using BigInt, never clamped i64!).
+                                let di: u64 = 0u64
+                                while di < ctx.env.domains.len() {
+                                    let info: view DomainInfo = ctx.env.domains[di]
+                                    if info.def.raw == def.raw {
+                                        if taut_base.BigInt.cmp(v, info.min_big) < 0i32 || taut_base.BigInt.cmp(v, info.max_big) > 0i32 {
+                                            ctx.diag("InvalidLiteralBounds", sp, "Decimal literal '${raw}' outside domain '${info.name}' bounds")
+                                        } else if ctx.domains_with_invariants.contains(info.def.raw) {
+                                            ctx.record_narrowing(info.name, "literal_invariant")
+                                        }
+                                        break
                                     }
-                                    break
+                                    di = di + 1u64
                                 }
-                                di = di + 1u64
                             }
                             return expected
                         }
@@ -534,19 +543,6 @@ fn is_literal_expr(ast: taut_syntax.Ast, eid: u32) -> bool {
         taut_syntax.ExprKind.If { cond: _, then_blk, else_expr } => {
             else_expr != taut_syntax.NO_ID && is_literal_expr(ast, then_blk) && is_literal_expr(ast, else_expr)
         },
-        taut_syntax.ExprKind.Match { scrutinee: _, arms } => {
-            let ok_m: bool = arms.len > 0u32
-            let mi: u32 = 0u32
-            while mi < arms.len {
-                let arm: view taut_syntax.MatchArm = ast.match_arms[(arms.start + mi).to_u64()]
-                if !is_literal_expr(ast, arm.body) {
-                    ok_m = false
-                    break
-                }
-                mi = mi + 1u32
-            }
-            ok_m
-        },
         taut_syntax.ExprKind.Binary { left: bl, right: br, .. } => {
             is_literal_expr(ast, bl) && is_literal_expr(ast, br)
         },
@@ -566,8 +562,27 @@ fn is_cmp_literal_expr(ast: taut_syntax.Ast, eid: u32) -> bool {
         taut_syntax.ExprKind.Block { stmts, tail, is_view: _ } => {
             stmts.len == 0u32 && tail != taut_syntax.NO_ID && is_cmp_literal_expr(ast, tail)
         },
+        taut_syntax.ExprKind.Unary { op, operand } => {
+            op == taut_syntax.UnOp.Neg && is_cmp_literal_expr(ast, operand)
+        },
         taut_syntax.ExprKind.Binary { left: bl, right: br, .. } => {
             is_cmp_literal_expr(ast, bl) && is_cmp_literal_expr(ast, br)
+        },
+        taut_syntax.ExprKind.Match { scrutinee: _, arms } => {
+            let ok_m: bool = arms.len > 0u32
+            let mi: u32 = 0u32
+            while mi < arms.len {
+                let arm: view taut_syntax.MatchArm = ast.match_arms[(arms.start + mi).to_u64()]
+                if !is_cmp_literal_expr(ast, arm.body) {
+                    ok_m = false
+                    break
+                }
+                mi = mi + 1u32
+            }
+            ok_m
+        },
+        taut_syntax.ExprKind.If { cond: _, then_blk, else_expr } => {
+            else_expr != taut_syntax.NO_ID && is_cmp_literal_expr(ast, then_blk) && is_cmp_literal_expr(ast, else_expr)
         },
         taut_syntax.ExprKind.Paren { inner } => is_cmp_literal_expr(ast, inner),
         _ => is_literal_expr(ast, eid),
@@ -700,6 +715,14 @@ fn check_binary_expr(
                                     TY_NEVER
                                 } else if kr_c == TypeKind.Never && l_num_c {
                                     acc_ty
+                                } else if kl_c is TypeKind.TypeVar { is_infer: true, .. } && r_num_c && !(ctx.ast.exprs[cur.to_u64()].kind is taut_syntax.ExprKind.Var { .. }) {
+                                    match kl_c {
+                                        TypeKind.TypeVar { id: lid_c, .. } => {
+                                            ctx.infer_binds.insert(lid_c, rt.raw)
+                                            rt
+                                        },
+                                        _ => TY_NEVER,
+                                    }
                                 } else {
                                     let ls: str = format_type(ctx.env.pool, ctx.env.interner, acc_ty)
                                     let rs: str = format_type(ctx.env.pool, ctx.env.interner, rt)
@@ -740,6 +763,42 @@ fn check_binary_expr(
             TypeKind.Domain { def, unnarrowed: _ } => ctx.env.pool.mk_domain(def, true),
             _ => expected,
         }
+    } else if !is_cmp {
+        match ctx.ast.exprs[left.to_u64()].kind {
+            taut_syntax.ExprKind.If { then_blk: il_t, else_expr: il_e, .. } => {
+                match ctx.ast.exprs[right.to_u64()].kind {
+                    taut_syntax.ExprKind.Var { name: rnm_id } => {
+                        match ctx.lookup_local(ctx.ast.idents[rnm_id.to_u64()].name) {
+                            Option.Some(rty_l) => {
+                                match ctx.env.pool.kind(rty_l) {
+                                    TypeKind.Domain { def, unnarrowed: _ } => {
+                                        let ut: u32 = match ctx.ast.exprs[il_t.to_u64()].kind {
+                                            taut_syntax.ExprKind.Block { stmts, tail, .. } => if stmts.len == 0u32 && tail != taut_syntax.NO_ID { tail } else { il_t },
+                                            _ => il_t,
+                                        }
+                                        let ue: u32 = if il_e != taut_syntax.NO_ID {
+                                            match ctx.ast.exprs[il_e.to_u64()].kind {
+                                                taut_syntax.ExprKind.Block { stmts, tail, .. } => if stmts.len == 0u32 && tail != taut_syntax.NO_ID { tail } else { il_e },
+                                                _ => il_e,
+                                            }
+                                        } else {
+                                            taut_syntax.NO_ID
+                                        }
+                                        let has_direct_var: bool = (ctx.ast.exprs[ut.to_u64()].kind is taut_syntax.ExprKind.Var { .. })
+                                            || (ue != taut_syntax.NO_ID && ctx.ast.exprs[ue.to_u64()].kind is taut_syntax.ExprKind.Var { .. })
+                                        if has_direct_var { ctx.env.pool.mk_domain(def, true) } else { TypeId { raw: NO_TYPE } }
+                                    },
+                                    _ => TypeId { raw: NO_TYPE },
+                                }
+                            },
+                            Option.None => TypeId { raw: NO_TYPE },
+                        }
+                    },
+                    _ => TypeId { raw: NO_TYPE },
+                }
+            },
+            _ => TypeId { raw: NO_TYPE },
+        }
     } else {
         TypeId { raw: NO_TYPE }
     }
@@ -749,9 +808,17 @@ fn check_binary_expr(
         check_expr(mut ctx, left, arith_hint)
     }
     let left_is_lit: bool = is_literal_expr(ctx.ast, left)
-    let right_is_lit: bool = is_literal_expr(ctx.ast, right)
+    let right_is_lit: bool = if is_cmp { is_cmp_literal_expr(ctx.ast, right) } else { is_literal_expr(ctx.ast, right) }
     let rt_hint: TypeId = if is_cmp && right_is_lit {
-        if left_is_lit { TypeId { raw: NO_TYPE } } else { lt }
+        if left_is_lit {
+            TypeId { raw: NO_TYPE }
+        } else {
+            match ctx.env.pool.kind(lt) {
+                TypeKind.Domain { def, unnarrowed: _ } => ctx.env.pool.mk_domain(def, true),
+                TypeKind.Opaque { .. } => TypeId { raw: NO_TYPE },
+                _ => lt,
+            }
+        }
     } else if is_cmp {
         match ctx.ast.exprs[right.to_u64()].kind {
             taut_syntax.ExprKind.Binary { left: rl, right: rr, .. } => {
@@ -767,6 +834,7 @@ fn check_binary_expr(
             taut_syntax.ExprKind.If { .. } => {
                 match ctx.env.pool.kind(lt) {
                     TypeKind.Domain { def, unnarrowed: _ } => ctx.env.pool.mk_domain(def, true),
+                    TypeKind.Opaque { .. } => TypeId { raw: NO_TYPE },
                     _ => lt,
                 }
             },
@@ -796,13 +864,10 @@ fn check_binary_expr(
     }
     let rt: TypeId = check_expr(mut ctx, right, rt_hint)
     if left_is_lit && !right_is_lit {
-        let l_ctx_hint: TypeId = if is_cmp {
-            rt
-        } else {
-            match ctx.env.pool.kind(rt) {
-                TypeKind.Domain { def, unnarrowed: _ } => ctx.env.pool.mk_domain(def, true),
-                _ => rt,
-            }
+        let l_ctx_hint: TypeId = match ctx.env.pool.kind(rt) {
+            TypeKind.Domain { def, unnarrowed: _ } => ctx.env.pool.mk_domain(def, true),
+            TypeKind.Opaque { .. } => if is_cmp { TypeId { raw: NO_TYPE } } else { rt },
+            _ => rt,
         }
         lt = check_expr(mut ctx, left, l_ctx_hint)
     }
@@ -888,6 +953,30 @@ fn check_binary_expr(
                 TY_NEVER
             } else if kr == TypeKind.Never && l_num {
                 lt
+            } else if kl is TypeKind.TypeVar { is_infer: true, .. } && r_num && !(ctx.ast.exprs[left.to_u64()].kind is taut_syntax.ExprKind.Var { .. }) {
+                match kl {
+                    TypeKind.TypeVar { id: lid, .. } => {
+                        match ctx.infer_binds.get_view(lid) {
+                            Option.Some(bv) => {
+                                let bty: TypeId = TypeId { raw: bv.to_owned() }
+                                match check_numeric_binop(mut ctx.env.pool, bty, rt) {
+                                    Option.Some(r2) => r2,
+                                    Option.None => {
+                                        let ls: str = format_type(ctx.env.pool, ctx.env.interner, bty)
+                                        let rs: str = format_type(ctx.env.pool, ctx.env.interner, rt)
+                                        ctx.diag("TypeMismatch", sp, "Invalid operand types '${ls}' and '${rs}' for arithmetic operator")
+                                        TY_NEVER
+                                    },
+                                }
+                            },
+                            Option.None => {
+                                ctx.infer_binds.insert(lid, rt.raw)
+                                rt
+                            },
+                        }
+                    },
+                    _ => TY_NEVER,
+                }
             } else {
                 let ls: str = format_type(ctx.env.pool, ctx.env.interner, lt)
                 let rs: str = format_type(ctx.env.pool, ctx.env.interner, rt)
@@ -1596,6 +1685,16 @@ fn check_field_expr(
                     }
                 }
             }
+            if (q == "Text" || q == "Core.Text") && fnm == "is_empty" {
+                if q == "Text" && !ctx.has_import("Core.Text") {
+                    ctx.diag("UnknownConstructor", sp, "Unknown constructor or path 'Text' (add 'import Core.Text')")
+                    return TY_ERROR
+                }
+                let p_arr: [TypeId; 1] = [TY_TEXT]
+                let empty_t: [TypeId; 0] = []
+                let empty_u: [u32; 0] = []
+                return ctx.env.pool.mk_fn(p_arr, TY_BOOL, empty_t, empty_u, RegionSetId { raw: 0u32 })
+            }
             if (q == "Array" || q == "Core.Array") && fnm == "contains" {
                 if expected.raw != NO_TYPE {
                     match ctx.env.pool.kind(expected) {
@@ -1726,7 +1825,10 @@ fn check_tuple_index(
                 TY_NEVER
             }
         },
-        TypeKind.Never => TY_NEVER,
+        TypeKind.Never => {
+            ctx.diag("InvalidTupleIndex", sp, "Cannot tuple-index non-tuple type 'Never'")
+            TY_NEVER
+        },
         _ => {
             ctx.diag("InvalidTupleIndex", sp, "Cannot tuple-index non-tuple type")
             TY_NEVER
@@ -1745,7 +1847,10 @@ fn check_index_expr(
     let _ = ctx.check_assign(TY_INT, ity, sp, "index")
     match ctx.env.pool.kind(tty) {
         TypeKind.Array { elem } => elem,
-        TypeKind.Never => TY_NEVER,
+        TypeKind.Never => {
+            ctx.diag("InvalidTupleIndex", sp, "Cannot tuple-index non-tuple type 'Never'")
+            TY_NEVER
+        },
         _ => {
             ctx.diag("NonIndexableType", sp, "Cannot index non-array type")
             TY_NEVER
@@ -1798,13 +1903,17 @@ fn check_block_expr(
         }
         i = i + 1u32
     }
+    let prev_aw_blk: bool = ctx.in_await_target
+    ctx.in_await_target = false
     let res: TypeId = if tail != taut_syntax.NO_ID {
         check_expr(mut ctx, tail, expected)
     } else {
         TY_UNIT
     }
+    ctx.in_await_target = prev_aw_blk
     ctx.pop_scope()
     ctx.last_expr_fallible = false
+    ctx.last_expr_async = false
     res
 }
 
@@ -2690,7 +2799,14 @@ fn check_if_expr(
             _ => break,
         }
     }
-    let ety: TypeId = check_expr(mut ctx, cur_else, expected)
+    let ety: TypeId = if expected.raw == NO_TYPE && is_literal_expr(ctx.ast, cur_else) {
+        match ctx.env.pool.kind(acc_ty) {
+            TypeKind.Domain { def, unnarrowed: _ } => check_expr(mut ctx, cur_else, ctx.env.pool.mk_domain(def, true)),
+            _ => check_expr(mut ctx, cur_else, expected),
+        }
+    } else {
+        check_expr(mut ctx, cur_else, expected)
+    }
     ctx.in_try_prop = prev_tp_if
     ctx.in_await_target = prev_aw_if
     ctx.last_expr_fallible = false
@@ -2886,6 +3002,7 @@ fn check_match_expr(
     }
     ctx.in_await_target = prev_aw_m
     ctx.last_expr_async = false
+    ctx.last_expr_fallible = false
     if joined.raw == NO_TYPE { TY_UNIT } else { joined }
 }
 
@@ -3008,7 +3125,10 @@ fn check_for_expr(
     let ity: TypeId = check_expr(mut ctx, iter, TypeId { raw: NO_TYPE })
     let elem_ty: TypeId = match ctx.env.pool.kind(ity) {
         TypeKind.Array { elem } => elem,
-        TypeKind.Never => TY_NEVER,
+        TypeKind.Never => {
+            ctx.diag("InvalidTupleIndex", sp, "Cannot tuple-index non-tuple type 'Never'")
+            TY_NEVER
+        },
         TypeKind.ErrorTy => TY_ERROR,
         _ => {
             let ts: str = format_type(ctx.env.pool, ctx.env.interner, ity)
