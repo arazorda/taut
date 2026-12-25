@@ -26,6 +26,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -35,6 +36,7 @@ import { TautTrap } from "../../phase0/0a-kernel/src/errors.ts";
 import {
   type TautValue,
   runModuleFn,
+  runProgramFn,
   vArray,
   vBigInt,
   vBool,
@@ -49,7 +51,7 @@ import {
 } from "../../phase0/0a-kernel/src/interpreter.ts";
 import { formatDecimal53 } from "../../phase0/0a-kernel/src/numerics.ts";
 import { parseModule } from "../../phase0/0a-kernel/src/parser.ts";
-import { typecheckModule } from "../../phase0/0a-kernel/src/typecheck.ts";
+import { typecheckModule, typecheckProgram } from "../../phase0/0a-kernel/src/typecheck.ts";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, "../..");
@@ -1101,54 +1103,52 @@ void sum(1, 2);
   });
 
   // ---------------------------------------------------------------------------
-  // Section D: Real AST-Span VLQ v3 Sourcemap Line Check (default + specs, public + internal!)
+  // Section D: Exact VLQ v3 Sourcemap Line Check (default + specs, public + internal!)
   // ---------------------------------------------------------------------------
   add("sourcemap/invoice-real-ast-lines", async (b) => {
-    const invSrc = readFileSync(resolve(CORES_DIR, "invoice.tt"), "utf8");
+    const cores: Array<[string, string, string]> = [
+      ["invoice", "Billing.Invoice", "compute_totals"],
+      ["ledger", "Billing.Ledger", "transfer"],
+      ["inventory", "Inventory.Reserve", "reserve"],
+    ];
     for (const specs of [false, true]) {
-      const built = await buildStdin(b, invSrc, specs);
       const label = specs ? "specs" : "default";
-      const intMapPath = join(built.outDir, "_internal", "Billing.Invoice.mjs.map");
-      const intJsPath = join(built.outDir, "_internal", "Billing.Invoice.mjs");
-      const mapRaw = existsSync(intMapPath) ? readFileSync(intMapPath, "utf8") : built.mapRaw;
-      const map = JSON.parse(mapRaw) as { version: number; file?: string; sourcesContent: string[]; mappings: string };
-      assertEq(map.version, 3, `${label}: sourcemap v3`);
-      const srcLines = map.sourcesContent[0]!.split("\n");
-      const mappedFile = existsSync(intJsPath)
-        ? readFileSync(intJsPath, "utf8")
-        : map.file && existsSync(join(built.outDir, map.file))
-          ? readFileSync(join(built.outDir, map.file), "utf8")
-          : built.js;
-      const jsLines = mappedFile.split("\n");
+      for (const [sub, modName, fnName] of cores) {
+        const src = readFileSync(resolve(CORES_DIR, `${sub}.tt`), "utf8");
+        const built = await buildStdin(b, src, specs);
+        // 1. Public facade map must target public <Mod>.mjs and map the exact `export function <fn>(` line.
+        const pubMap = JSON.parse(built.mapRaw) as { version: number; file?: string; sourcesContent: string[]; mappings: string };
+        assertEq(pubMap.version, 3, `${label} ${modName}: public sourcemap v3`);
+        assert(
+          typeof pubMap.file === "string" && pubMap.file.endsWith(`${modName}.mjs`) && !pubMap.file.includes("_internal"),
+          `${label} ${modName}: public sourcemap should target public ${modName}.mjs, got ${pubMap.file}`,
+        );
+        const pubJsLines = built.js.split("\n");
+        const pubExportIdx = pubJsLines.findIndex((l) => l.startsWith(`export function ${fnName}(`));
+        assert(pubExportIdx >= 0, `${label} ${modName}: missing export function ${fnName}(`);
+        const pubMappedSrc = findMappedSrcLine(pubMap, pubExportIdx);
+        assert(
+          pubMappedSrc !== null,
+          `${label} ${modName}: public export line ${pubExportIdx + 1} is unmapped (mappings landed on helpers instead of export function ${fnName}!)`,
+        );
 
-      let hitNonLast = 0;
-      let totalBodyHits = 0;
-      for (let i = 0; i < jsLines.length; i++) {
-        const l = jsLines[i]!;
-        if (/let subtotal|const tax|grand_total/.test(l) && !l.trim().startsWith("//")) {
-          const srcL = findMappedSrcLine(map, i);
-          if (srcL !== null) {
-            totalBodyHits++;
-            if (srcL < srcLines.length - 1 && (srcLines[srcL] ?? "").trim().length > 0) {
-              hitNonLast++;
-            }
-          }
+        // 2. Internal Billing.Invoice.mjs must map the fold step arithmetic line to source line 49 (0-based 48).
+        if (sub === "invoice") {
+          const intMapPath = join(built.outDir, "_internal", "Billing.Invoice.mjs.map");
+          const intJsPath = join(built.outDir, "_internal", "Billing.Invoice.mjs");
+          const mapRaw = existsSync(intMapPath) ? readFileSync(intMapPath, "utf8") : built.mapRaw;
+          const map = JSON.parse(mapRaw) as { version: number; file?: string; sourcesContent: string[]; mappings: string };
+          assertEq(map.version, 3, `${label}: internal sourcemap v3`);
+          const jsLines = readFileSync(intJsPath, "utf8").split("\n");
+          const stepIdx = jsLines.findIndex((l) => /\.unit_price \* .*\.qty/.test(l) && !l.trim().startsWith("//"));
+          assert(stepIdx >= 0, `${label}: missing invoice step arithmetic line in _internal/Billing.Invoice.mjs`);
+          const stepSrc0 = findMappedSrcLine(map, stepIdx);
+          assertEq(
+            stepSrc0,
+            48,
+            `${label}: _internal/Billing.Invoice.mjs line ${stepIdx + 1} (${jsLines[stepIdx]?.trim()}) should map to source line 49 (0-based 48)`,
+          );
         }
-      }
-      assert(totalBodyHits > 0, `${label}: expected at least one mapped body line in ${map.file ?? "Billing.Invoice.mjs"}`);
-      assert(hitNonLast > 0, `${label}: ${map.file ?? "Billing.Invoice.mjs"} body lines all collapsed to blank EOF line ${srcLines.length}!`);
-
-      // Public map must target Billing.Invoice.mjs and carry real non-empty VLQ mappings
-      if (existsSync(intMapPath)) {
-        const pubMap = JSON.parse(built.mapRaw) as { file?: string; mappings?: string };
-        assert(
-          typeof pubMap.file === "string" && pubMap.file.endsWith("Billing.Invoice.mjs") && !pubMap.file.includes("_internal"),
-          `${label}: public sourcemap should target public Billing.Invoice.mjs, got ${pubMap.file}`,
-        );
-        assert(
-          typeof pubMap.mappings === "string" && pubMap.mappings.replace(/;/g, "").length > 0,
-          `${label}: public Billing.Invoice.mjs.map must contain real non-empty VLQ mappings`,
-        );
       }
     }
   });
@@ -1414,6 +1414,21 @@ pub fn f(x: Int, c: Lib.Color) -> Int fails Lib.Err = {
     ["freeze/c-get-oob", `import Core.Array\npub export fn main(n: Int) -> Int requires Array.get([1, 2], n) > 0 = { n }`, [vInt(7)], true],
     ["freeze/s-over", `import Core.Array\npub export fn main(n: Int) -> Int = { Array.len(Array.slice([1, 2], start: 0, end: n)) }`, [vInt(7)]],
     ["freeze/s-neg", `import Core.Array\npub export fn main(n: Int) -> Int = { Array.len(Array.slice([1, 2], start: n, end: 2)) }`, [vInt(-1)]],
+    // Opus v2 (#566/#567) permanent 3-way regressions: destructuring/wildcard lets, empty-init folds, deep recursive ADT
+    ["freeze/let-destr-tup-bad", `${FQ}pub export fn main(n: Int) -> Int = {\n${FA}  let (x, y): (Qty, Int) = (a + a, 1)\n  y\n}`, [vInt(60)]],
+    ["freeze/let-destr-tup-ok", `${FQ}pub export fn main(n: Int) -> Int = {\n${FA}  let (x, y): (Qty, Int) = (a + a, 1)\n  y\n}`, [vInt(10)]],
+    ["freeze/let-destr-rec-bad", `${FQ}pub export fn main(n: Int) -> Int = {\n${FA}  let { q, z }: { q: Qty, z: Int } = { q: a + a, z: 1 }\n  z\n}`, [vInt(60)]],
+    ["freeze/let-destr-rec-ok", `${FQ}pub export fn main(n: Int) -> Int = {\n${FA}  let { q, z }: { q: Qty, z: Int } = { q: a + a, z: 1 }\n  z\n}`, [vInt(10)]],
+    ["freeze/let-wild-arr-bad", `import Core.Array\n${FQ}pub export fn main(n: Int) -> Int = {\n${FA}  let _: Array(Qty) = [a + a]\n  1\n}`, [vInt(60)]],
+    ["freeze/let-wild-arr-ok", `import Core.Array\n${FQ}pub export fn main(n: Int) -> Int = {\n${FA}  let _: Array(Qty) = [a + a]\n  1\n}`, [vInt(10)]],
+    ["freeze/let-wild-tup-bad", `${FQ}pub export fn main(n: Int) -> Int = {\n${FA}  let _: (Qty, Int) = (a + a, 1)\n  1\n}`, [vInt(60)]],
+    ["freeze/let-wild-tup-ok", `${FQ}pub export fn main(n: Int) -> Int = {\n${FA}  let _: (Qty, Int) = (a + a, 1)\n  1\n}`, [vInt(10)]],
+    ["freeze/fold-empty-arr-bad", `import Core.Array\n${FQ}pub export fn main(n: Int) -> Int = {\n${FA}  let i: Array(Qty) = []\n  let r = Array.fold([1, 2], init: i, step: fn(acc, x) => [a + a])\n  Array.len(r)\n}`, [vInt(60)]],
+    ["freeze/fold-empty-arr-ok", `import Core.Array\n${FQ}pub export fn main(n: Int) -> Int = {\n${FA}  let i: Array(Qty) = []\n  let r = Array.fold([1, 2], init: i, step: fn(acc, x) => [a + a])\n  Array.len(r)\n}`, [vInt(10)]],
+    ["freeze/fold-none-opt-bad", `import Core.Array\n${FQ}pub type Opt(a) = | Some(a) | None\npub export fn main(n: Int) -> Int = {\n${FA}  let i: Opt(Qty) = None\n  let r = Array.fold([1, 2], init: i, step: fn(acc, x) => Some(a + a))\n  1\n}`, [vInt(60)]],
+    ["freeze/fold-none-opt-ok", `import Core.Array\n${FQ}pub type Opt(a) = | Some(a) | None\npub export fn main(n: Int) -> Int = {\n${FA}  let i: Opt(Qty) = None\n  let r = Array.fold([1, 2], init: i, step: fn(acc, x) => Some(a + a))\n  1\n}`, [vInt(10)]],
+    ["freeze/rec-ql-20-bad", `${FQ}pub type QL = | Nil | Cons(Qty, QL)\npub export fn main(n: Int) -> Int = {\n${FA}  let l: QL = ${"Cons(a, ".repeat(20)}Cons(a + a, Nil)${")".repeat(20)}\n  match l { Nil => 0, Cons(x, r) => 1, }\n}`, [vInt(60)]],
+    ["freeze/rec-ql-20-ok", `${FQ}pub type QL = | Nil | Cons(Qty, QL)\npub export fn main(n: Int) -> Int = {\n${FA}  let l: QL = ${"Cons(a, ".repeat(20)}Cons(a + a, Nil)${")".repeat(20)}\n  match l { Nil => 0, Cons(x, r) => 1, }\n}`, [vInt(10)]],
   ];
   for (const [id, body, args, specs] of opusFreeze) {
     const pascal = id
@@ -1423,6 +1438,116 @@ pub fn f(x: Int, c: Lib.Color) -> Int fails Lib.Err = {
       .join("");
     const src = `module F.${pascal}\nlevel L1\nrealm shared\n\n${body}\n`;
     add(id, (b) => run3WayCase(b, id, src, "main", args, { isExport: true, specs: specs ?? true }));
+  }
+
+  // Recursive 4-branch ADT build-time (< 2000 ms) & output-size (< 32 KB) gate (#566 Blocker 1)
+  add("freeze/rec-adt-size-gate", async (b) => {
+    const hdr = `module Z.RecSize\nlevel L1\nrealm shared\nimport Core.Array\n\npub domain Qty = Int in 0..=100\npub type X =\n  | V(Qty)\n  | Add(X, X)\n  | Mul(X, X)\n  | Neg(X)\n`;
+    const variants: Array<[string, string]> = [
+      ["fold", `pub export fn f(q: Qty) -> X = { Array.fold([1, 2], init: V(q), step: fn(acc, x) => Add(acc, V(q))) }\n`],
+      ["tupret", `pub export fn f(q: Qty) -> (X, Qty) = { (V(q), q) }\n`],
+      ["let", `pub export fn f(q: Qty) -> Int = {\n  let t: X = V(q)\n  1\n}\n`],
+    ];
+    for (const [name, body] of variants) {
+      const outDir = makeTempDir("rec-size-");
+      const t0 = performance.now();
+      const proc = runTautc(b, ["build", "--js", "--stdin", "--out", outDir], hdr + body);
+      const dt = performance.now() - t0;
+      assert(proc.signal === null && proc.status === 0, `rec-adt-size/${name}: build failed: ${(proc.stderr || proc.stdout).slice(0, 200)}`);
+      assert(dt < 2000, `rec-adt-size/${name}: build too slow (${dt.toFixed(1)} ms >= 2000 ms)`);
+      const sz = statSync(join(outDir, "_internal", "Z.RecSize.mjs")).size;
+      assert(sz < 32768, `rec-adt-size/${name}: _internal JS too large (${sz} B >= 32768 B)`);
+    }
+  });
+
+  // Imported-alias annotated `let` 3-way parity (#567 Blocker 3a)
+  add("freeze/import-alias-let", async (b) => {
+    const libSrc = `module Lib.B\nlevel L1\nrealm shared\n\npub domain Qty = Int in 0..=100\npub struct Bx(a) { v: a }\npub fn mk(n: Int) -> Qty = { Qty.from_int(n) }\n`;
+    const cases: Array<[string, string]> = [
+      ["qty", `  let t: B.Qty = a + a\n  1`],
+      ["array", `  let t: Array(B.Qty) = [a + a]\n  Array.len(t)`],
+      ["tuple", `  let t: (B.Qty, Int) = (a + a, 1)\n  t.1`],
+      ["struct", `  let t: B.Bx(B.Qty) = B.Bx { v: a + a }\n  1`],
+    ];
+    for (const [kind, body] of cases) {
+      const appSrc = `module App.A\nlevel L1\nrealm shared\nimport Core.Array\nimport Lib.B\n\npub export fn f(n: Int) -> Int = {\n  let a = B.mk(n: n)\n${body}\n}\n`;
+      const proj = makeTempDir(`imp-alias-${kind}-`);
+      mkdirSync(join(proj, "src/Lib"), { recursive: true });
+      mkdirSync(join(proj, "src/App"), { recursive: true });
+      writeFileSync(join(proj, "src/Lib/B.tt"), libSrc);
+      writeFileSync(join(proj, "src/App/A.tt"), appSrc);
+      const outDir = join(proj, "out");
+      const br = runTautc(b, ["build", "--js", "--out", outDir, proj]);
+      assert(br.signal === null && br.status === 0, `import-alias/${kind}: build failed: ${(br.stderr || br.stdout).slice(0, 200)}`);
+      const mod = (await import(`${pathToFileURL(join(outDir, "App.A.mjs")).href}?v=${Date.now()}-${seq++}`)) as {
+        f: (n: number) => { ok: boolean; value?: number; error?: { kind?: string } };
+      };
+      const prog = typecheckProgram([parseModule(libSrc), parseModule(appSrc)]);
+      for (const n of [60, 10]) {
+        let ora: "ok" | "trap" = "ok";
+        try {
+          runProgramFn(prog, "App.A", "f", [vInt(n)], { checkContracts: true });
+        } catch {
+          ora = "trap";
+        }
+        const ev = runTautc(b, ["__diff-eval", proj, "--fn", "App.A.f", "--args", JSON.stringify([oracleToTagged(vInt(n))])]);
+        assert(ev.signal === null && ev.status === 0, `import-alias/${kind}(${n}): __diff-eval failed`);
+        const nat = JSON.parse(ev.stdout.trim()) as EvalOutcome;
+        assertEq(nat.status, ora, `import-alias/${kind}(${n}): native interp vs 0A mismatch`);
+        let js: "ok" | "trap" = "ok";
+        try {
+          const r = mod.f(n);
+          if (!r.ok) js = "trap";
+        } catch {
+          js = "trap";
+        }
+        assertEq(js, ora, `import-alias/${kind}(${n}): JS vs 0A mismatch`);
+      }
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Section G: Astra v2 (#576/#577) Permanent 3-Way Regressions
+  // ---------------------------------------------------------------------------
+  const astraNarrowSrc = `module A.Narrow\nlevel L1\nrealm shared\nimport Core.Array\npub domain Qty = Int in 0..=10\npub export fn start(x: Qty) -> Qty uses {} =\n  Array.fold([1], init: x + x, step: fn(a, y) => Qty.zero)\n`;
+  add("astra/narrow-fold-init-bad", (b) =>
+    run3WayCase(b, "astra/narrow-fold-init-bad", astraNarrowSrc, "start", [vDomain("A.Narrow", "Qty", vInt(6))], { isExport: true, specs: false }),
+  );
+  add("astra/narrow-fold-init-ok", (b) =>
+    run3WayCase(b, "astra/narrow-fold-init-ok", astraNarrowSrc, "start", [vDomain("A.Narrow", "Qty", vInt(5))], { isExport: true, specs: false }),
+  );
+
+  const b1OpSrc = `module H59.B1FoldOpaque\nlevel L3\nrealm shared\nimport Core.Array\nimport Core.Text\npub opaque type Id = Text\n  invariant !Text.is_empty(self)\npub fn f() -> Id = { Array.fold([1], init: "", step: fn(acc: Id, _: Int) => acc) }\npub fn ret_bad() -> Id = { let g: fn(Text) -> Id = fn(s: Text) => s\n  g("") }\npub fn abandoned() -> Int = { let g: fn(Text) -> Id = fn(s: Text) => s\n  let _ = g("")\n  1 }\n`;
+  for (const fn of ["f", "ret_bad", "abandoned"]) {
+    add(`astra/b1-fold-opaque-${fn}`, (b) =>
+      run3WayCase(b, `astra/b1-fold-opaque-${fn}`, b1OpSrc, fn, [], { isExport: false, specs: true }),
+    );
+  }
+
+  const b2ContractSrc = `module H59.B2Contract\nlevel L3\nrealm shared\nimport Core.Text\npub domain D = Int in 0..=10\npub opaque type Id = Text\n  invariant !Text.is_empty(self)\npub struct S { id: Id }\npub fn bad_struct_opaque() -> Int ensures { let _ = S { id: "" }\n  true } = 1\npub fn bad_let_opaque() -> Int ensures { let _: Id = ""\n  true } = 1\n`;
+  for (const fn of ["bad_struct_opaque", "bad_let_opaque"]) {
+    add(`astra/b2-contract-${fn}`, (b) =>
+      run3WayCase(b, `astra/b2-contract-${fn}`, b2ContractSrc, fn, [], { isExport: false, specs: true }),
+    );
+  }
+
+  const b2InvCalleeSrc = `module H59.B2InvCallee\nlevel L3\nrealm shared\npub fn g(n: Int) -> Bool requires n > 0 = n > 0\npub struct S { n: Int }\n  invariant g(n: self.n)\npub fn mk(n: Int) -> S = S { n: n }\n`;
+  add("astra/b2-inv-callee-default", (b) =>
+    run3WayCase(b, "astra/b2-inv-callee-default", b2InvCalleeSrc, "mk", [vInt(0)], { isExport: false, specs: false }),
+  );
+
+  const b5CbvSrc = `module H59.B5Cbv\nlevel L3\nrealm shared\nimport Core.Text\npub domain D = Int in 0..=10\npub opaque type Id = Text\n  invariant !Text.is_empty(self)\npub error Boom = | Boom\npub fn take_id(id: Id, n: Int) -> Int = n\npub fn take_d(d: D, n: Int) -> Int = n\npub fn bad_fail() -> Int fails Boom = { fail Boom }\npub fn test_opaque_div0() -> Int = take_id(id: "", n: 1 / 0)\npub fn test_opaque_fail() -> Int fails Boom = take_id(id: "", n: bad_fail()?)\npub fn test_domain_div0(x: D) -> Int = take_d(d: x + x, n: 1 / 0)\npub fn test_tuple_div0(x: D) -> (D, Int) = (x + x, 1 / 0)\npub fn test_try_order() -> Int = { try take_id(id: "", n: bad_fail()?) catch { Boom => 99 } }\n`;
+  const b5Cases: Array<[string, TautValue[]]> = [
+    ["test_opaque_div0", []],
+    ["test_opaque_fail", []],
+    ["test_domain_div0", [vDomain("H59.B5Cbv", "D", vInt(8))]],
+    ["test_tuple_div0", [vDomain("H59.B5Cbv", "D", vInt(8))]],
+    ["test_try_order", []],
+  ];
+  for (const [fn, cargs] of b5Cases) {
+    add(`astra/b5-cbv-${fn}`, (b) =>
+      run3WayCase(b, `astra/b5-cbv-${fn}`, b5CbvSrc, fn, cargs, { isExport: false, specs: true }),
+    );
   }
 
   return cases;

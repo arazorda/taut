@@ -748,6 +748,10 @@ fn interp_subst_ty(
             let ne = interp_subst_ty(mut pool, elem, pnames, pargs, depth + 1u32)
             if ne.raw == elem.raw { ty } else { pool.mk_array(ne) }
         },
+        taut_typecheck.TypeKind.Secret { inner } => {
+            let ni = interp_subst_ty(mut pool, inner, pnames, pargs, depth + 1u32)
+            if ni.raw == inner.raw { ty } else { pool.mk_secret(ni) }
+        },
         taut_typecheck.TypeKind.Tuple { elems } => {
             let ids: Vec<taut_typecheck.TypeId> = Vec.with_capacity(elems.len.to_u64())
             let changed: bool = false
@@ -936,6 +940,15 @@ fn Interp.coerce_val_to_ty(mut rt: Interp, val_id: ValId, ty: taut_typecheck.Typ
                         i = i + 1u32
                     }
                     if changed { return rt.vp.mk_array(out.view_of()) }
+                },
+                _ => {},
+            }
+        },
+        taut_typecheck.TypeKind.Secret { inner } => {
+            match rt.vp.vals[val_id.raw.to_u64()] {
+                Value.Secret { inner: sv } => {
+                    let nv = rt.coerce_val_to_ty(sv, inner)?
+                    if nv.raw != sv.raw { return rt.vp.mk_secret(nv) }
                 },
                 _ => {},
             }
@@ -1324,7 +1337,7 @@ fn Interp.call_fn(
             continue
         }
 
-        let final_sig: EvalSig = if sig.kind == 0u8 && !rt.in_contract {
+        let final_sig: EvalSig = if sig.kind == 0u8 {
             sig_ok(rt.coerce_val_to_ty(sig.val, ret_ty)?)
         } else {
             sig
@@ -1879,7 +1892,46 @@ fn Interp.eval_ctor(
     let key: str = "${mod_idx}:${tag_name}"
     let owner: str = match rt.ctor_owner_by_mod_and_name.get_view(key) {
         .Some(v) => v.to_owned(),
-        .None => return .None,
+        .None => {
+            let found_owner: str = ""
+            if mod_idx.to_u64() < rt.env.modules.len() {
+                let imps: view Vec<str> = rt.env.modules[mod_idx.to_u64()].imports
+                let ii: u64 = 0u64
+                while ii < imps.len() && found_owner.len() == 0u64 {
+                    let imp: view str = imps[ii]
+                    match rt.mod_by_name.get_view_str(imp) {
+                        .Some(tmod_v) => {
+                            let tmod: u32 = tmod_v.to_owned()
+                            match rt.ctor_owner_by_mod_and_name.get_view("${tmod}:${tag_name}") {
+                                .Some(ov) => found_owner = ov.to_owned(),
+                                .None => {
+                                    let leaf_m: view str = taut_core.module_leaf_name(imp)
+                                    let lp: str = "${leaf_m}."
+                                    let fp: str = "${imp}."
+                                    if tag_name.starts_with(fp) {
+                                        let rest: view str = tag_name[fp.len()..tag_name.len()]
+                                        match rt.ctor_owner_by_mod_and_name.get_view("${tmod}:${rest}") {
+                                            .Some(ov2) => found_owner = ov2.to_owned(),
+                                            .None => {},
+                                        }
+                                    } else if tag_name.starts_with(lp) {
+                                        let rest: view str = tag_name[lp.len()..tag_name.len()]
+                                        match rt.ctor_owner_by_mod_and_name.get_view("${tmod}:${rest}") {
+                                            .Some(ov2) => found_owner = ov2.to_owned(),
+                                            .None => {},
+                                        }
+                                    }
+                                },
+                            }
+                        },
+                        .None => {},
+                    }
+                    ii = ii + 1u64
+                }
+            }
+            if found_owner.len() == 0u64 { return .None }
+            found_owner
+        },
     }
     let leaf: str = def_name_leaf(tag_name).to_owned()
     // Coerce & validate variant payload types (domain bounds, opaque invariants, etc.).
@@ -2000,6 +2052,7 @@ fn Interp.eval_hof(
     env_id: u32,
     has_lhs: bool,
     lhs_val: ValId,
+    call_expr_id: CoreId,
 ) -> EvalSig fails { InterpTrap } {
     if ns != "Array" {
         fail InterpTrap.new(TrapKind.Internal, "Unknown HOF '${ns}.${fn_name}'")
@@ -2210,9 +2263,16 @@ fn Interp.eval_hof(
         let se: CoreId = if step_expr.raw != NO_CORE { step_expr } else if has_lhs || items_expr.raw != NO_CORE { pos_exprs[1u64] } else { pos_exprs[2u64] }
         let isig = rt.eval_expr(ie, env_id, false)?
         if isig.kind != 0u8 { return isig }
-        let acc: ValId = isig.val
-        let acc_sample: ValId = acc
-        let acc_has_dom: bool = rt.val_contains_domain(acc_sample, 0u32)
+        // Use static resolved accumulator `TypeId` (from the fold call or init expression),
+        // not a runtime sample value, so empty `[]`/`None` accumulators still narrow steps.
+        let acc_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+        if call_expr_id.raw != NO_CORE && call_expr_id.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
+            acc_ty = rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[call_expr_id.raw.to_u64()]
+        }
+        if acc_ty.raw == taut_typecheck.NO_TYPE && ie.raw != NO_CORE && ie.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
+            acc_ty = rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[ie.raw.to_u64()]
+        }
+        let acc: ValId = rt.coerce_val_to_ty(isig.val, acc_ty)?
         let ssig = rt.eval_expr(se, env_id, false)?
         if ssig.kind != 0u8 { return ssig }
         let cl_idx: u32 = match rt.vp.vals[ssig.val.raw.to_u64()] {
@@ -2234,11 +2294,7 @@ fn Interp.eval_hof(
             ca.push(rt.vp.id_at(arr_r, i))
             let rs = rt.call_closure(cl_idx, ca)?
             if rs.kind != 0u8 { return rs }
-            let next_acc: ValId = if acc_has_dom {
-                rt.narrow_to_sample_val(acc_sample, rs.val, 0u32)?
-            } else {
-                rs.val
-            }
+            let next_acc: ValId = rt.coerce_val_to_ty(rs.val, acc_ty)?
             acc = next_acc
             i = i + 1u32
             if check_inv {
@@ -2249,170 +2305,6 @@ fn Interp.eval_hof(
     }
 
     fail InterpTrap.new(TrapKind.Internal, "Unhandled HOF '${ns}.${fn_name}'")
-}
-
-fn Interp.val_contains_domain(rt: Interp, val_id: ValId, depth: u32) -> bool {
-    if depth > 12u32 || val_id.raw == NO_VAL { return false }
-    match rt.vp.vals[val_id.raw.to_u64()] {
-        Value.Domain { .. } => true,
-        Value.Secret { inner } => rt.val_contains_domain(inner, depth + 1u32),
-        Value.Tuple { elems } => {
-            let i: u32 = 0u32
-            while i < elems.len {
-                if rt.val_contains_domain(rt.vp.id_at(elems, i), depth + 1u32) { return true }
-                i = i + 1u32
-            }
-            false
-        },
-        Value.Array { elems } => {
-            let i: u32 = 0u32
-            while i < elems.len {
-                if rt.val_contains_domain(rt.vp.id_at(elems, i), depth + 1u32) { return true }
-                i = i + 1u32
-            }
-            false
-        },
-        Value.Record { fields } => {
-            let i: u32 = 0u32
-            while i < fields.len {
-                if rt.val_contains_domain(rt.vp.fields[(fields.start + i).to_u64()].val, depth + 1u32) { return true }
-                i = i + 1u32
-            }
-            false
-        },
-        Value.Struct { fields, .. } => {
-            let i: u32 = 0u32
-            while i < fields.len {
-                if rt.val_contains_domain(rt.vp.fields[(fields.start + i).to_u64()].val, depth + 1u32) { return true }
-                i = i + 1u32
-            }
-            false
-        },
-        _ => false,
-    }
-}
-
-fn Interp.narrow_to_sample_val(
-    mut rt: Interp,
-    sample: ValId,
-    val_id: ValId,
-    depth: u32,
-) -> ValId fails { InterpTrap } {
-    if depth > 12u32 || sample.raw == NO_VAL || val_id.raw == NO_VAL { return val_id }
-    let sv: Value = rt.vp.vals[sample.raw.to_u64()].clone()
-    match sv {
-        Value.Domain { def_name, def_id, .. } => {
-            match rt.domain_by_qname.get_view_str(def_name) {
-                .Some(dv) => {
-                    let didx: u32 = dv.to_owned()
-                    let inner: ValId = unwrap_domain(rt.vp, val_id)
-                    rt.check_domain_invs(didx, inner)?
-                    rt.vp.mk_domain(def_name, def_id, inner)
-                },
-                .None => val_id,
-            }
-        },
-        Value.Secret { inner: s_inner } => {
-            let v_inner: ValId = match rt.vp.vals[val_id.raw.to_u64()] {
-                Value.Secret { inner } => inner,
-                _ => return val_id,
-            }
-            let nv = rt.narrow_to_sample_val(s_inner, v_inner, depth + 1u32)?
-            rt.vp.mk_secret(nv)
-        },
-        Value.Tuple { elems: s_elems } => {
-            let v_elems_opt: Option<ValRange> = match rt.vp.vals[val_id.raw.to_u64()] {
-                Value.Tuple { elems } => .Some(elems),
-                _ => .None,
-            }
-            match v_elems_opt {
-                .Some(v_elems) => {
-                    if v_elems.len != s_elems.len { return val_id }
-                    let out: Vec<ValId> = Vec.with_capacity(v_elems.len.to_u64())
-                    let i: u32 = 0u32
-                    while i < v_elems.len {
-                        let se = rt.vp.id_at(s_elems, i)
-                        let ve = rt.vp.id_at(v_elems, i)
-                        out.push(rt.narrow_to_sample_val(se, ve, depth + 1u32)?)
-                        i = i + 1u32
-                    }
-                    rt.vp.mk_tuple(out.view_of())
-                },
-                .None => val_id,
-            }
-        },
-        Value.Array { elems: s_elems } => {
-            if s_elems.len == 0u32 { return val_id }
-            let s0: ValId = rt.vp.id_at(s_elems, 0u32)
-            if !rt.val_contains_domain(s0, depth + 1u32) { return val_id }
-            let v_elems_opt: Option<ValRange> = match rt.vp.vals[val_id.raw.to_u64()] {
-                Value.Array { elems } => .Some(elems),
-                _ => .None,
-            }
-            match v_elems_opt {
-                .Some(v_elems) => {
-                    let out: Vec<ValId> = Vec.with_capacity(v_elems.len.to_u64())
-                    let i: u32 = 0u32
-                    while i < v_elems.len {
-                        let ve = rt.vp.id_at(v_elems, i)
-                        out.push(rt.narrow_to_sample_val(s0, ve, depth + 1u32)?)
-                        i = i + 1u32
-                    }
-                    rt.vp.mk_array(out.view_of())
-                },
-                .None => val_id,
-            }
-        },
-        Value.Record { fields: s_fields } => {
-            let v_fields_opt: Option<ValRange> = match rt.vp.vals[val_id.raw.to_u64()] {
-                Value.Record { fields } => .Some(fields),
-                _ => .None,
-            }
-            match v_fields_opt {
-                .Some(v_fields) => {
-                    if v_fields.len != s_fields.len { return val_id }
-                    let names: Vec<str> = Vec.with_capacity(v_fields.len.to_u64())
-                    let vals: Vec<ValId> = Vec.with_capacity(v_fields.len.to_u64())
-                    let i: u32 = 0u32
-                    while i < v_fields.len {
-                        let sf = rt.vp.fields[(s_fields.start + i).to_u64()].clone()
-                        let vf = rt.vp.fields[(v_fields.start + i).to_u64()].clone()
-                        let nv = rt.narrow_to_sample_val(sf.val, vf.val, depth + 1u32)?
-                        names.push(vf.name)
-                        vals.push(nv)
-                        i = i + 1u32
-                    }
-                    rt.vp.mk_record(names.view_of(), vals.view_of())
-                },
-                .None => val_id,
-            }
-        },
-        Value.Struct { def_name, def_id, fields: s_fields } => {
-            let v_fields_opt: Option<ValRange> = match rt.vp.vals[val_id.raw.to_u64()] {
-                Value.Struct { fields, .. } => .Some(fields),
-                _ => .None,
-            }
-            match v_fields_opt {
-                .Some(v_fields) => {
-                    if v_fields.len != s_fields.len { return val_id }
-                    let names: Vec<str> = Vec.with_capacity(v_fields.len.to_u64())
-                    let vals: Vec<ValId> = Vec.with_capacity(v_fields.len.to_u64())
-                    let i: u32 = 0u32
-                    while i < v_fields.len {
-                        let sf = rt.vp.fields[(s_fields.start + i).to_u64()].clone()
-                        let vf = rt.vp.fields[(v_fields.start + i).to_u64()].clone()
-                        let nv = rt.narrow_to_sample_val(sf.val, vf.val, depth + 1u32)?
-                        names.push(vf.name)
-                        vals.push(nv)
-                        i = i + 1u32
-                    }
-                    rt.vp.mk_struct(def_name, def_id, names.view_of(), vals.view_of())
-                },
-                .None => val_id,
-            }
-        },
-        _ => val_id,
-    }
 }
 
 fn Interp.check_fold_inv(
@@ -2655,7 +2547,7 @@ fn Interp.eval_for_arm(mut rt: Interp, pat_id: u32, iter: CoreId, body: CoreId, 
 }
 
 @inline(never)
-fn Interp.eval_pipe_arm(mut rt: Interp, left: CoreId, right: CoreId, env_id: u32, is_tail: bool) -> EvalSig fails { InterpTrap } {
+fn Interp.eval_pipe_arm(mut rt: Interp, left: CoreId, right: CoreId, env_id: u32, is_tail: bool, pipe_expr_id: CoreId) -> EvalSig fails { InterpTrap } {
     let ls = rt.eval_expr(left, env_id, false)?
     if ls.kind != 0u8 { return ls }
     let re: CoreExpr = rt.modules[rt.cur_mod_idx.to_u64()].exprs[right.raw.to_u64()].clone()
@@ -2663,11 +2555,11 @@ fn Interp.eval_pipe_arm(mut rt: Interp, left: CoreId, right: CoreId, env_id: u32
         CoreExpr.TryProp { target } => {
             let te: CoreExpr = rt.modules[rt.cur_mod_idx.to_u64()].exprs[target.raw.to_u64()].clone()
             match te {
-                CoreExpr.Call { callee, args, .. } => rt.eval_call_core(callee, args, env_id, true, ls.val, is_tail)?,
+                CoreExpr.Call { callee, args, .. } => rt.eval_call_core(callee, args, env_id, true, ls.val, is_tail, pipe_expr_id)?,
                 _ => fail InterpTrap.new(TrapKind.TypeError, "Unsupported piped TryProp target"),
             }
         },
-        CoreExpr.Call { callee, args, .. } => rt.eval_call_core(callee, args, env_id, true, ls.val, is_tail)?,
+        CoreExpr.Call { callee, args, .. } => rt.eval_call_core(callee, args, env_id, true, ls.val, is_tail, pipe_expr_id)?,
         CoreExpr.Field { target, field } => {
             let te: CoreExpr = rt.modules[rt.cur_mod_idx.to_u64()].exprs[target.raw.to_u64()].clone()
             let ns_opt: Option<str> = match te {
@@ -2965,12 +2857,31 @@ fn Interp.eval_expr_inner(
             fail InterpTrap.new(TrapKind.TypeError, "Unknown path")
         },
         CoreExpr.Tuple { elems } => {
+            // Strict L->R CBV: coerce each element against its expected tuple element type
+            // immediately after evaluation, before evaluating subsequent elements.
+            let tup_ty_opt: Option<taut_typecheck.TyRange> = if expr_id.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
+                let ety = rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[expr_id.raw.to_u64()]
+                if ety.raw != taut_typecheck.NO_TYPE {
+                    match rt.env.pool.kind(ety) {
+                        taut_typecheck.TypeKind.Tuple { elems: tel } => if tel.len == elems.len { .Some(tel) } else { .None },
+                        _ => .None,
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
             let vals: Vec<ValId> = Vec.with_capacity(elems.len.to_u64())
             let i: u32 = 0u32
             while i < elems.len {
                 let s = rt.eval_expr(rt.modules[rt.cur_mod_idx.to_u64()].id_at(elems, i), env_id, false)?
                 if s.kind != 0u8 { return s }
-                vals.push(s.val)
+                let ev: ValId = match tup_ty_opt {
+                    .Some(tel) => rt.coerce_val_to_ty(s.val, rt.env.pool.id_at(tel, i))?,
+                    .None => s.val,
+                }
+                vals.push(ev)
                 i = i + 1u32
             }
             sig_ok(rt.vp.mk_tuple(vals.view_of()))
@@ -3153,9 +3064,9 @@ fn Interp.eval_expr_inner(
             sig_ok(rt.vp.mk_closure(move info))
         },
         CoreExpr.For { pat_id, iter, body } => rt.eval_for_arm(pat_id, iter, body, env_id)?,
-        CoreExpr.Pipe { left, right } => rt.eval_pipe_arm(left, right, env_id, is_tail)?,
+        CoreExpr.Pipe { left, right } => rt.eval_pipe_arm(left, right, env_id, is_tail, expr_id)?,
         CoreExpr.Call { callee, args, .. } => {
-            rt.eval_call_core(callee, args, env_id, false, V_UNIT, is_tail)?
+            rt.eval_call_core(callee, args, env_id, false, V_UNIT, is_tail, expr_id)?
         },
         CoreExpr.Await { target } => rt.eval_expr(target, env_id, is_tail)?,
         CoreExpr.CoerceDomain { inner, target_def } => {
@@ -3275,6 +3186,7 @@ fn Interp.eval_call_core(
     has_lhs: bool,
     lhs_val: ValId,
     is_tail: bool,
+    call_expr_id: CoreId,
 ) -> EvalSig fails { InterpTrap } {
     let ce: CoreExpr = rt.modules[rt.cur_mod_idx.to_u64()].exprs[callee.raw.to_u64()].clone()
     match ce {
@@ -3298,7 +3210,7 @@ fn Interp.eval_call_core(
                 .Some(ns_raw) => {
                     let ns: view str = if ns_raw.starts_with("Core.") { ns_raw[5u64..ns_raw.len()] } else { ns_raw }
                     if is_hof_builtin(ns, field) {
-                        return rt.eval_hof(ns, field, args_r, env_id, has_lhs, lhs_val)?
+                        return rt.eval_hof(ns, field, args_r, env_id, has_lhs, lhs_val, call_expr_id)?
                     }
                     // Domain.from_int / from_decimal
                     if field == "from_int" || field == "from_decimal" {

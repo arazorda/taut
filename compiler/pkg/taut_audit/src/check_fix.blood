@@ -427,10 +427,36 @@ fn has_line_comment(src: view str) -> bool {
     false
 }
 
+fn is_ident_byte_cf(ch: u8) -> bool {
+    (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8) || (ch >= 48u8 && ch <= 57u8) || ch == 95u8
+}
+
+fn match_kw_at(sb: [u8], pos: u64, kw: view str) -> bool {
+    let kb: [u8] = kw
+    if pos + kb.len() > sb.len() { return false }
+    if pos > 0u64 && is_ident_byte_cf(sb[pos - 1u64]) { return false }
+    let j: u64 = 0u64
+    while j < kb.len() {
+        if sb[pos + j] != kb[j] { return false }
+        j = j + 1u64
+    }
+    pos + kb.len() == sb.len() || !is_ident_byte_cf(sb[pos + kb.len()])
+}
+
+fn is_unescaped_quote(sb: [u8], pos: u64) -> bool {
+    let bs: u64 = 0u64
+    let k: u64 = pos
+    while k > 0u64 && sb[k - 1u64] == 92u8 {
+        bs = bs + 1u64
+        k = k - 1u64
+    }
+    (bs % 2u64) == 0u64
+}
+
 fn splice_uses_in_source(src: view str, fn_name: view str, uses_list: view Vec<str>) -> str {
-    // Build `uses { A, B }` clause string.
+    // Build `uses { A, B }` clause string (with and without leading space).
     let uses_buf = std.bytes.Bytes.new()
-    uses_buf.push_str(" uses { ")
+    uses_buf.push_str("uses { ")
     let ui: u64 = 0u64
     while ui < uses_list.len() {
         if ui > 0u64 { uses_buf.push_str(", ") }
@@ -438,7 +464,7 @@ fn splice_uses_in_source(src: view str, fn_name: view str, uses_list: view Vec<s
         ui = ui + 1u64
     }
     uses_buf.push_str(" }")
-    let uses_clause: str = try { std.bytes.Bytes.into_str(move uses_buf)? } catch { std.Malformed { .. } => return src.to_owned() }
+    let uses_bare: str = try { std.bytes.Bytes.into_str(move uses_buf)? } catch { std.Malformed { .. } => return src.to_owned() }
 
     let needle: str = "fn ${fn_name}("
     let sb: [u8] = src
@@ -446,34 +472,111 @@ fn splice_uses_in_source(src: view str, fn_name: view str, uses_list: view Vec<s
     if nb.len() > sb.len() { return src.to_owned() }
     let limit: u64 = sb.len() - nb.len()
     let pos: u64 = 0u64
+    let in_str: bool = false
     while pos <= limit {
-        let j: u64 = 0u64
-        let ok: bool = true
-        while j < nb.len() {
-            if sb[pos + j] != nb[j] { ok = false; break }
-            j = j + 1u64
+        let ch: u8 = sb[pos]
+        if ch == 34u8 && is_unescaped_quote(sb, pos) {
+            in_str = !in_str
+            pos = pos + 1u64
+            continue
         }
-        if ok && (pos == 0u64 || sb[pos - 1u64] == 10u8 || sb[pos - 1u64] == 32u8 || sb[pos - 1u64] == 9u8) {
-            // Find `=` or newline on this function header (before body `{`).
-            let scan: u64 = pos + nb.len()
-            let insert_at: u64 = sb.len()
-            while scan < sb.len() && sb[scan] != 10u8 {
-                if sb[scan] == 61u8 {
-                    let cut: u64 = scan
-                    while cut > pos && (sb[cut - 1u64] == 32u8 || sb[cut - 1u64] == 9u8) { cut = cut - 1u64 }
-                    insert_at = cut
-                    break
-                }
-                scan = scan + 1u64
+        if !in_str && ch == 45u8 && pos + 1u64 < sb.len() && sb[pos + 1u64] == 45u8 {
+            pos = pos + 2u64
+            while pos < sb.len() && sb[pos] != 10u8 { pos = pos + 1u64 }
+            continue
+        }
+        if !in_str {
+            let j: u64 = 0u64
+            let ok: bool = true
+            while j < nb.len() {
+                if sb[pos + j] != nb[j] { ok = false; break }
+                j = j + 1u64
             }
-            if insert_at < sb.len() {
-                // Skip if `uses` already appears in the header slice.
-                let hdr: view str = src[pos..insert_at]
-                if !hdr.contains("uses ") {
-                    let out = std.bytes.Bytes.with_capacity(sb.len() + uses_clause.len() + 2u64)
-                    out.push_bytes(sb[0u64..insert_at])
-                    out.push_bytes(uses_clause)
-                    out.push_bytes(sb[insert_at..sb.len()])
+            if ok && (pos == 0u64 || !is_ident_byte_cf(sb[pos - 1u64])) {
+                // Scan multiline header (skipping `--` comments and balanced `()`/`{}`)
+                // until top-level `=`, tracking any existing `uses { ... }` and earliest `requires`/`ensures`.
+                let scan: u64 = pos + nb.len() - 1u64
+                let pdepth: u32 = 0u32
+                let bdepth: u32 = 0u32
+                let h_str: bool = false
+                let existing_start: u64 = sb.len()
+                let existing_end: u64 = sb.len()
+                let clause_insert: u64 = sb.len()
+                let eq_pos: u64 = sb.len()
+                while scan < sb.len() {
+                    let c: u8 = sb[scan]
+                    if h_str {
+                        if c == 34u8 && is_unescaped_quote(sb, scan) { h_str = false }
+                        scan = scan + 1u64
+                        continue
+                    }
+                    if c == 34u8 {
+                        h_str = true
+                        scan = scan + 1u64
+                        continue
+                    }
+                    if c == 45u8 && scan + 1u64 < sb.len() && sb[scan + 1u64] == 45u8 {
+                        scan = scan + 2u64
+                        while scan < sb.len() && sb[scan] != 10u8 { scan = scan + 1u64 }
+                        continue
+                    }
+                    if c == 40u8 { pdepth = pdepth + 1u32; scan = scan + 1u64; continue }
+                    if c == 41u8 { if pdepth > 0u32 { pdepth = pdepth - 1u32 }; scan = scan + 1u64; continue }
+                    if c == 123u8 { bdepth = bdepth + 1u32; scan = scan + 1u64; continue }
+                    if c == 125u8 { if bdepth > 0u32 { bdepth = bdepth - 1u32 }; scan = scan + 1u64; continue }
+                    if pdepth == 0u32 && bdepth == 0u32 {
+                        if c == 61u8 && (scan + 1u64 >= sb.len() || sb[scan + 1u64] != 61u8) && (scan == 0u64 || sb[scan - 1u64] != 33u8) {
+                            // Top-level `=` terminating the function signature!
+                            if scan + 1u64 >= sb.len() || sb[scan + 1u64] != 62u8 {
+                                eq_pos = scan
+                                break
+                            }
+                        }
+                        if existing_start == sb.len() && match_kw_at(sb, scan, "uses") {
+                            let us: u64 = scan
+                            let uscan: u64 = scan + 4u64
+                            while uscan < sb.len() && (sb[uscan] == 32u8 || sb[uscan] == 9u8 || sb[uscan] == 10u8 || sb[uscan] == 13u8) {
+                                uscan = uscan + 1u64
+                            }
+                            if uscan < sb.len() && sb[uscan] == 123u8 {
+                                let ud: u32 = 1u32
+                                uscan = uscan + 1u64
+                                while uscan < sb.len() && ud > 0u32 {
+                                    if sb[uscan] == 123u8 { ud = ud + 1u32 }
+                                    else if sb[uscan] == 125u8 { ud = ud - 1u32 }
+                                    uscan = uscan + 1u64
+                                }
+                                if ud == 0u32 {
+                                    existing_start = us
+                                    existing_end = uscan
+                                    scan = uscan
+                                    continue
+                                }
+                            }
+                        }
+                        if clause_insert == sb.len() && (match_kw_at(sb, scan, "requires") || match_kw_at(sb, scan, "ensures")) {
+                            clause_insert = scan
+                        }
+                    }
+                    scan = scan + 1u64
+                }
+                if eq_pos < sb.len() {
+                    if existing_start < sb.len() {
+                        let out = std.bytes.Bytes.with_capacity(sb.len() + uses_bare.len() + 2u64)
+                        out.push_bytes(sb[0u64..existing_start])
+                        out.push_bytes(uses_bare)
+                        out.push_bytes(sb[existing_end..sb.len()])
+                        return try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => src.to_owned() }
+                    }
+                    let insert_at: u64 = if clause_insert < eq_pos { clause_insert } else { eq_pos }
+                    let cut: u64 = insert_at
+                    while cut > pos && (sb[cut - 1u64] == 32u8 || sb[cut - 1u64] == 9u8) { cut = cut - 1u64 }
+                    let out = std.bytes.Bytes.with_capacity(sb.len() + uses_bare.len() + 4u64)
+                    out.push_bytes(sb[0u64..cut])
+                    out.push_str(" ")
+                    out.push_bytes(uses_bare)
+                    if clause_insert < eq_pos { out.push_str(" ") }
+                    out.push_bytes(sb[cut..sb.len()])
                     return try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => src.to_owned() }
                 }
             }
@@ -767,6 +870,7 @@ pub fn check_project_with_fix(
 
     // 4. Format and atomically write modified files (preserving `--` comments in place!).
     let fixed_files: Vec<str> = Vec.new()
+    let unspliced_keys: std.Set<str> = std.Set.new()
     i = 0u64
     while i < n {
         match asts[i] {
@@ -784,7 +888,12 @@ pub fn check_project_with_fix(
                                 let key_s: str = "${mname_s}.${fnm_s}"
                                 match uses_map.get_view(key_s) {
                                     .Some(full_u) => {
-                                        updated_src = splice_uses_in_source(updated_src, fnm_s, full_u)
+                                        let next_src: str = splice_uses_in_source(updated_src, fnm_s, full_u)
+                                        if next_src == updated_src {
+                                            let _ = unspliced_keys.insert(key_s)
+                                        } else {
+                                            updated_src = next_src
+                                        }
                                     },
                                     .None => (),
                                 }
@@ -818,11 +927,13 @@ pub fn check_project_with_fix(
     while pi < prop_order.len() {
         let (file_p, mname, fnm) = (prop_order[pi].0.clone(), prop_order[pi].1.clone(), prop_order[pi].2.clone())
         let key: str = "${mname}.${fnm}"
-        let added: Vec<str> = match propagated_map.get_view(key) {
-            .Some(v) => clone_str_vec(v),
-            .None => Vec.new(),
+        if !unspliced_keys.contains(key) {
+            let added: Vec<str> = match propagated_map.get_view(key) {
+                .Some(v) => clone_str_vec(v),
+                .None => Vec.new(),
+            }
+            propagated_uses.push(PropagatedUse { file: file_p, module_name: mname, fn_name: fnm, added })
         }
-        propagated_uses.push(PropagatedUse { file: file_p, module_name: mname, fn_name: fnm, added })
         pi = pi + 1u64
     }
 

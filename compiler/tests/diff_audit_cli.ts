@@ -839,6 +839,56 @@ pub export fn id_int(n: Int) -> Int uses {} = { n }
         assert(j.tcb.exports_sha256.length === 64, "audit generic exports_sha256 sha256");
       },
     },
+
+    // 12. check --fix with `--` comments, partial `uses { CapA }`, and multiline `requires` header (#578 P1)
+    {
+      id: "cli/check-fix-comment-partial-uses-multiline",
+      run: (bin, workDir) => {
+        const proj = join(workDir, "fix-partial-uses");
+        writeFiles(proj, {
+          "src/App/Mod.tt": `module App.Mod
+level L1
+realm server
+
+-- preserve this comment!
+pub cap CapA in realm server
+pub cap CapB in realm server
+
+fn need_a() -> Int uses { CapA } = { 1 }
+fn need_b() -> Int uses { CapB } = { 2 }
+
+-- helper with partial uses and multiline header
+fn combine(x: Int) -> Int
+  uses { CapA }
+  requires x >= 0
+= {
+  need_a() + need_b() + x
+}
+
+pub export fn run(x: Int) -> Int uses { CapA, CapB } requires x >= 0 = {
+  combine(x: x)
+}
+`,
+        });
+        const proc = runTautc(bin, ["check", "--fix", "--json", proj]);
+        assertEq(proc.signal, null, "check --fix partial signal");
+        const j = parseJsonOut<{
+          ok: boolean;
+          fixed_files: string[];
+          propagated_uses: Array<{ fn: string; added: string[] }>;
+        }>(proc.stdout, "check --fix partial json");
+        assertEq(j.ok, true, `check --fix partial ok (out=${proc.stdout})`);
+        assert(j.fixed_files.length === 1, `expected fixed_files length 1, got ${JSON.stringify(j.fixed_files)}`);
+        assert(
+          j.propagated_uses.some((p) => p.fn === "combine" && p.added.includes("CapB")),
+          `expected combine +CapB in propagated_uses: ${JSON.stringify(j.propagated_uses)}`,
+        );
+        const after = readFileSync(join(proj, "src/App/Mod.tt"), "utf8");
+        assert(after.includes("-- preserve this comment!"), "comment must be preserved");
+        assert(after.includes("-- helper with partial uses and multiline header"), "helper comment must be preserved");
+        assert(after.includes("uses { CapA, CapB }"), `expected updated uses { CapA, CapB }:\n${after}`);
+      },
+    },
   ];
 }
 

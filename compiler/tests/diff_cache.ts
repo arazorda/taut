@@ -698,12 +698,159 @@ pub export fn id_int(n: Int) -> Int uses {} = {
     assertDeepEq(genWarm.meta.recompiled_modules ?? [], [], "generic warm build is no-op");
     assertEq(genWarm.meta.cache_hits, 1, "generic warm build hits cache");
 
+    // 18. TypeKind.FnTy fails/uses with large id_pool MUST NOT crash + invalidates on change (#578 P0-1)
+    const fnTyProj = join(workDir, "fnty-proj");
+    const fnTyOut = join(workDir, "fnty-out");
+    const fnTyCache = join(workDir, "fnty-cache");
+    mkdirSync(fnTyOut, { recursive: true });
+    mkdirSync(fnTyCache, { recursive: true });
+    writeFiles(fnTyProj, {
+      "src/App/Base.tt": `module App.Base
+level L1
+realm server
+
+pub cap CapA in realm server
+pub cap CapB in realm server
+pub error E1 =
+  | Bad
+pub error E2 =
+  | Worse
+
+pub fn pad(x: (Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int)) -> Int = { x.0 }
+pub fn use_h(h: fn(Int, Int) -> Int fails E1 uses { CapA }, x: Int) -> Int fails E1 uses { CapA } = { h(x, 1)? }
+`,
+      "src/App/Caller.tt": `module App.Caller
+level L1
+realm server
+import App.Base
+
+pub export fn run(x: Int) -> Int uses {} = { x + 1 }
+`,
+    });
+    const fnCold = buildProject(binPath, fnTyProj, fnTyOut, fnTyCache, false);
+    assertDeepEq(fnCold.meta.recompiled_modules, ["App.Base", "App.Caller"], "FnTy cold build");
+    writeFiles(fnTyProj, {
+      "src/App/Base.tt": `module App.Base
+level L1
+realm server
+
+pub cap CapA in realm server
+pub cap CapB in realm server
+pub error E1 =
+  | Bad
+pub error E2 =
+  | Worse
+
+pub fn pad(x: (Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int)) -> Int = { x.0 }
+pub fn use_h(h: fn(Int, Int) -> Int fails E1 uses { CapB }, x: Int) -> Int fails E1 uses { CapB } = { h(x, 1)? }
+`,
+    });
+    const fnEdit = buildProject(binPath, fnTyProj, fnTyOut, fnTyCache, false);
+    assertDeepEq(fnEdit.meta.recompiled_modules, ["App.Base", "App.Caller"], "FnTy uses edit invalidates downstream");
+
+    // 19. Capability realm_mask narrowing (`server | client` -> `server`) invalidates downstream (#578 P1)
+    const capProj = join(workDir, "cap-proj");
+    const capOut = join(workDir, "cap-out");
+    const capCache = join(workDir, "cap-cache");
+    mkdirSync(capOut, { recursive: true });
+    mkdirSync(capCache, { recursive: true });
+    writeFiles(capProj, {
+      "src/App/Cap.tt": `module App.Cap
+level L1
+realm server
+
+pub cap Db in realm server | client
+`,
+      "src/App/Use.tt": `module App.Use
+level L1
+realm server
+import App.Cap
+
+pub export fn ok() -> Int uses {} = { 1 }
+`,
+    });
+    buildProject(binPath, capProj, capOut, capCache, false);
+    writeFiles(capProj, {
+      "src/App/Cap.tt": `module App.Cap
+level L1
+realm server
+
+pub cap Db in realm server
+`,
+    });
+    const capEdit = buildProject(binPath, capProj, capOut, capCache, false);
+    assertDeepEq(capEdit.meta.recompiled_modules, ["App.Cap", "App.Use"], "cap realm_mask change invalidates downstream");
+
+    // 20. Leading `--` comment before `import` preserves raw_imports (no false rebuilds & keeps edge!) (#578 P1)
+    const cmtProj = join(workDir, "cmt-proj");
+    const cmtOut = join(workDir, "cmt-out");
+    const cmtCache = join(workDir, "cmt-cache");
+    mkdirSync(cmtOut, { recursive: true });
+    mkdirSync(cmtCache, { recursive: true });
+    writeFiles(cmtProj, {
+      "src/App/Dep.tt": `module App.Dep
+level L1
+realm shared
+
+pub fn d() -> Int = { 10 }
+`,
+      "src/App/Top.tt": `-- leading comment before module
+module App.Top
+level L1
+realm shared
+-- comment before import
+import App.Dep
+
+pub export fn f() -> Int uses {} = { App.Dep.d() }
+`,
+    });
+    buildProject(binPath, cmtProj, cmtOut, cmtCache, false);
+    writeFiles(cmtProj, {
+      "src/App/Dep.tt": `module App.Dep
+level L1
+realm shared
+
+pub fn d() -> Int = { 10 }
+pub fn extra() -> Int = { 20 }
+`,
+    });
+    const cmtEdit = buildProject(binPath, cmtProj, cmtOut, cmtCache, false);
+    assertDeepEq(cmtEdit.meta.recompiled_modules, ["App.Dep", "App.Top"], "comment before import preserves dep edge");
+
+    // 21. Astra cache-add.py: cached Keep -> --no-cache Keep+Old -> delete Old -> cached Keep cleans Old.* (#578 P1)
+    const addProj = join(workDir, "add-proj");
+    const addOut = join(workDir, "add-out");
+    const addClean = join(workDir, "add-clean");
+    const addCache = join(workDir, "add-cache");
+    mkdirSync(addOut, { recursive: true });
+    mkdirSync(addClean, { recursive: true });
+    mkdirSync(addCache, { recursive: true });
+    writeFiles(addProj, {
+      "src/Keep.tt": `module Keep\nlevel L1\nrealm shared\npub export fn value() -> Int uses {} = { 1 }\n`,
+    });
+    buildProject(binPath, addProj, addOut, addCache, false);
+    writeFiles(addProj, {
+      "src/Old.tt": `module Old\nlevel L1\nrealm shared\npub export fn value() -> Int uses {} = { 2 }\n`,
+    });
+    buildProject(binPath, addProj, addOut, null, false);
+    assert(existsSync(join(addOut, "Old.mjs")), "expected Old.mjs after --no-cache build");
+    rmSync(join(addProj, "src/Old.tt"), { force: true });
+    buildProject(binPath, addProj, addOut, addCache, false);
+    buildProject(binPath, addProj, addOut, addCache, false);
+    buildProject(binPath, addProj, addClean, null, false);
+    assert(!existsSync(join(addOut, "Old.mjs")), "Old.mjs must be pruned after --no-cache add + delete");
+    assertDirsByteEqual(addOut, addClean, "cache-add clean parity");
+    // Non-Taut consumer.mjs placed in outDir MUST NOT be deleted by prune_extra_out_files!
+    writeFileSync(join(addOut, "consumer.mjs"), "// hand-written consumer\nexport const ok = true;\n");
+    buildProject(binPath, addProj, addOut, addCache, false);
+    assert(existsSync(join(addOut, "consumer.mjs")), "non-Taut consumer.mjs must be preserved in outDir");
+
     console.log(
       JSON.stringify(
         {
           status: "PASS",
           runtime: typeof Bun !== "undefined" ? `bun-${Bun.version}` : `node-${process.version}`,
-          tests: 17,
+          tests: 21,
           dagModules: 10,
           warmNoopMedianElapsedMs: Number(warmMedMs.toFixed(2)),
           warmNoopMedianWallMs: Number(warmWallMedMs.toFixed(2)),

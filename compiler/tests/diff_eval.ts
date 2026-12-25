@@ -786,6 +786,440 @@ pub fn sum_nt(n: Int) -> Int = {
       expectStatus: "ok",
       allowCleanStackTrap: true,
     },
+
+    // --- 11. Imported-alias annotated lets & empty-init Array.fold (Blocker 3) ---
+    {
+      id: "domain/import-alias-let-qty",
+      group: "domain",
+      files: {
+        "src/Lib/B.tt": `module Lib.B
+level L1
+realm shared
+
+pub domain Qty = Int in 0..=100
+pub fn mk(n: Int) -> Qty = { Qty.from_int(n) }
+`,
+        "src/App/Main.tt": `module App.Main
+level L3
+realm shared
+import Lib.B
+
+pub export fn f(n: Int) -> Int = {
+  let a = B.mk(n: n)
+  let x: B.Qty = a + a
+  1
+}
+`,
+      },
+      fn: "App.Main.f",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/import-alias-let-array",
+      group: "domain",
+      files: {
+        "src/Lib/B.tt": `module Lib.B
+level L1
+realm shared
+
+pub domain Qty = Int in 0..=100
+pub fn mk(n: Int) -> Qty = { Qty.from_int(n) }
+`,
+        "src/App/Main.tt": `module App.Main
+level L3
+realm shared
+import Core.Array
+import Lib.B
+
+pub export fn f(n: Int) -> Int = {
+  let a = B.mk(n: n)
+  let xs: Array(B.Qty) = [a + a]
+  Array.len(xs)
+}
+`,
+      },
+      fn: "App.Main.f",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/import-alias-let-tuple",
+      group: "domain",
+      files: {
+        "src/Lib/B.tt": `module Lib.B
+level L1
+realm shared
+
+pub domain Qty = Int in 0..=100
+pub fn mk(n: Int) -> Qty = { Qty.from_int(n) }
+`,
+        "src/App/Main.tt": `module App.Main
+level L3
+realm shared
+import Lib.B
+
+pub export fn f(n: Int) -> Int = {
+  let a = B.mk(n: n)
+  let t: (B.Qty, Int) = (a + a, 1)
+  t.1
+}
+`,
+      },
+      fn: "App.Main.f",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/import-alias-let-struct",
+      group: "domain",
+      files: {
+        "src/Lib/B.tt": `module Lib.B
+level L1
+realm shared
+
+pub domain Qty = Int in 0..=100
+pub struct Bx(a) { v: a }
+pub fn mk(n: Int) -> Qty = { Qty.from_int(n) }
+`,
+        "src/App/Main.tt": `module App.Main
+level L3
+realm shared
+import Lib.B
+
+pub export fn f(n: Int) -> Int = {
+  let a = B.mk(n: n)
+  let b: B.Bx(B.Qty) = B.Bx { v: a + a }
+  1
+}
+`,
+      },
+      fn: "App.Main.f",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/import-alias-let-adt",
+      group: "domain",
+      files: {
+        "src/Lib/B.tt": `module Lib.B
+level L1
+realm shared
+
+pub domain Qty = Int in 0..=100
+pub type Opt(a) =
+  | Some(a)
+  | None
+pub fn mk(n: Int) -> Qty = { Qty.from_int(n) }
+`,
+        "src/App/Main.tt": `module App.Main
+level L3
+realm shared
+import Lib.B
+
+pub export fn f(n: Int) -> Int = {
+  let a = B.mk(n: n)
+  let o: B.Opt(B.Qty) = Some(a + a)
+  1
+}
+`,
+      },
+      fn: "App.Main.f",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/fold-empty-array-init",
+      group: "domain",
+      src: `module Test.FoldEmpty
+level L3
+realm shared
+import Core.Array
+
+pub domain Qty = Int in 0..=100
+
+pub export fn f(n: Int) -> Int = {
+  let a = Qty.from_int(n)
+  let i: Array(Qty) = []
+  let r = Array.fold([1, 2], init: i, step: fn(acc, x) => [a + a])
+  Array.len(r)
+}
+`,
+      fn: "Test.FoldEmpty.f",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/fold-none-opt-init",
+      group: "domain",
+      src: `module Test.FoldNone
+level L3
+realm shared
+import Core.Array
+
+pub domain Qty = Int in 0..=100
+pub type Opt(a) =
+  | Some(a)
+  | None
+
+pub export fn f(n: Int) -> Int = {
+  let a = Qty.from_int(n)
+  let i: Opt(Qty) = None
+  let r = Array.fold([1, 2], init: i, step: fn(acc, x) => Some(a + a))
+  1
+}
+`,
+      fn: "Test.FoldNone.f",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/fold-one-array-init",
+      group: "domain",
+      src: `module Test.FoldOne
+level L3
+realm shared
+import Core.Array
+
+pub domain Qty = Int in 0..=100
+
+pub export fn f(n: Int) -> Int = {
+  let a = Qty.from_int(n)
+  let i: Array(Qty) = [a]
+  let r = Array.fold([1], init: i, step: fn(acc, x) => [a, a + a])
+  Array.len(r)
+}
+`,
+      fn: "Test.FoldOne.f",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/import-alias-let-nested-tuple-bad",
+      group: "domain",
+      files: {
+        "src/Lib/B.tt": `module Lib.B
+level L1
+realm shared
+
+pub domain Qty = Int in 0..=100
+pub fn mk(n: Int) -> Qty = { Qty.from_int(n) }
+`,
+        "src/App/Main.tt": `module App.Main
+level L3
+realm shared
+import Lib.B
+
+pub export fn f(n: Int) -> Int = {
+  let a = B.mk(n: n)
+  let (x, (y, _)): (B.Qty, (B.Qty, Int)) = (a, (a + a, 1))
+  1
+}
+`,
+      },
+      fn: "App.Main.f",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/import-alias-let-nested-tuple-ok",
+      group: "domain",
+      files: {
+        "src/Lib/B.tt": `module Lib.B
+level L1
+realm shared
+
+pub domain Qty = Int in 0..=100
+pub fn mk(n: Int) -> Qty = { Qty.from_int(n) }
+`,
+        "src/App/Main.tt": `module App.Main
+level L3
+realm shared
+import Lib.B
+
+pub export fn f(n: Int) -> Int = {
+  let a = B.mk(n: n)
+  let (x, (y, z)): (B.Qty, (B.Qty, Int)) = (a, (a + a, 7))
+  z
+}
+`,
+      },
+      fn: "App.Main.f",
+      args: [vInt(10)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/import-alias-let-nested-record-bad",
+      group: "domain",
+      files: {
+        "src/Lib/B.tt": `module Lib.B
+level L1
+realm shared
+
+pub domain Qty = Int in 0..=100
+pub fn mk(n: Int) -> Qty = { Qty.from_int(n) }
+`,
+        "src/App/Main.tt": `module App.Main
+level L3
+realm shared
+import Lib.B
+
+pub export fn f(n: Int) -> Int = {
+  let a = B.mk(n: n)
+  let r: { first: B.Qty, inner: { q: B.Qty, z: Int } } = { first: a, inner: { q: a + a, z: 1 } }
+  r.inner.z
+}
+`,
+      },
+      fn: "App.Main.f",
+      args: [vInt(60)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/import-alias-let-nested-record-ok",
+      group: "domain",
+      files: {
+        "src/Lib/B.tt": `module Lib.B
+level L1
+realm shared
+
+pub domain Qty = Int in 0..=100
+pub fn mk(n: Int) -> Qty = { Qty.from_int(n) }
+`,
+        "src/App/Main.tt": `module App.Main
+level L3
+realm shared
+import Lib.B
+
+pub export fn f(n: Int) -> Int = {
+  let a = B.mk(n: n)
+  let r: { first: B.Qty, inner: { q: B.Qty, z: Int } } = { first: a, inner: { q: a + a, z: 9 } }
+  r.inner.z
+}
+`,
+      },
+      fn: "App.Main.f",
+      args: [vInt(10)],
+      expectStatus: "ok",
+    },
+
+    // --- 12. Astra Freeze v2: contract opaque let, L->R tuple CBV, fold init narrowing ---
+    {
+      id: "contracts/bad-let-opaque-in-ensures",
+      group: "contracts",
+      src: `module H59.B2LetOpaque
+level L3
+realm shared
+import Core.Text
+
+pub opaque type Id = Text
+  invariant !Text.is_empty(self)
+
+pub fn bad_let_opaque() -> Int
+  ensures {
+    let _: Id = ""
+    true
+  }
+= 1
+`,
+      fn: "H59.B2LetOpaque.bad_let_opaque",
+      args: [],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "contracts/imported-opaque-let-in-ensures-ok",
+      group: "contracts",
+      files: {
+        "src/Lib/O.tt": `module Lib.O
+level L1
+realm shared
+import Core.Text
+
+pub opaque type Id = Text
+  invariant !Text.is_empty(self)
+
+pub fn mk(s: Text) -> Id = s
+`,
+        "src/App/Main.tt": `module App.Main
+level L3
+realm shared
+import Lib.O
+
+pub fn ok_let_opaque() -> Int
+  ensures {
+    let x: O.Id = O.mk(s: "abc")
+    x == O.mk(s: "abc")
+  }
+= 1
+`,
+      },
+      fn: "App.Main.ok_let_opaque",
+      args: [],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/cbv-tuple-domain-before-div0",
+      group: "domain",
+      src: `module H59.B5TupleCbv
+level L3
+realm shared
+
+pub domain D = Int in 0..=10
+
+pub fn test_tuple_div0(x: D) -> (D, Int) = (x + x, 1 / 0)
+`,
+      fn: "H59.B5TupleCbv.test_tuple_div0",
+      args: [vDomain("H59.B5TupleCbv", "D", vInt(8))],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/cbv-tuple-opaque-before-div0",
+      group: "domain",
+      src: `module H59.B5TupleOpaqueCbv
+level L3
+realm shared
+import Core.Text
+
+pub opaque type Id = Text
+  invariant !Text.is_empty(self)
+
+pub fn test_tuple_opaque_div0() -> (Id, Int) = ("", 1 / 0)
+`,
+      fn: "H59.B5TupleOpaqueCbv.test_tuple_opaque_div0",
+      args: [],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/fold-init-narrowing-narrow-start",
+      group: "domain",
+      src: `module Narrow
+level L1
+realm shared
+import Core.Array
+
+pub domain Qty = Int in 0..=10
+
+pub export fn start(x: Qty) -> Qty uses {} =
+  Array.fold([1], init: x + x, step: fn(a, y) => Qty.zero)
+`,
+      fn: "Narrow.start",
+      args: [vDomain("Narrow", "Qty", vInt(6))],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
   ];
 }
 

@@ -50,6 +50,9 @@ pub struct JsEmitCtx {
     pub expr_types: Vec<taut_typecheck.TypeId>,
     pub smap: SourceMapBuilder,
     pub smap_synced_len: u64,
+    pub narrow_helper_ids: std.Map<str, u32>,
+    pub narrow_helpers_out: std.bytes.Bytes,
+    pub narrow_helper_counter: u32,
 }
 
 // ============================================================================
@@ -279,6 +282,9 @@ pub fn JsEmitCtx.new(
         expr_types: Vec.new(),
         smap: SourceMapBuilder.new("", "", ""),
         smap_synced_len: 0u64,
+        narrow_helper_ids: std.Map.new(),
+        narrow_helpers_out: std.bytes.Bytes.new(),
+        narrow_helper_counter: 0u32,
     }
 }
 
@@ -2427,15 +2433,32 @@ fn emit_self_tail_call(mut ctx: JsEmitCtx, args: taut_syntax.SliceRange) {
     ctx.writeln("continue;")
 }
 
+fn ast_path_segs(ast: taut_syntax.Ast, path_id: u32) -> Vec<str> {
+    let segs: Vec<str> = Vec.new()
+    if path_id == taut_syntax.NO_ID || path_id.to_u64() >= ast.paths.len() {
+        return segs
+    }
+    let pr = ast.paths[path_id.to_u64()].segs
+    let i: u32 = 0u32
+    while i < pr.len {
+        segs.push(ast.idents[(pr.start + i).to_u64()].name.clone())
+        i = i + 1u32
+    }
+    segs
+}
+
 fn lookup_domain_for_ty_node(ctx: JsEmitCtx, ty_id: u32) -> Option<u32> {
     if ty_id == taut_syntax.NO_ID || ty_id.to_u64() >= ctx.ast.types.len() {
         return .None
     }
     match ctx.ast.types[ty_id.to_u64()].kind {
         taut_syntax.TypeKind.Named { path, .. } => {
-            let (pre, last) = path_parts(ctx.ast, path)
-            let _ = pre
-            lookup_domain_by_name(ctx, last)
+            let lk = taut_typecheck.resolve_symbol_path(ctx.type_env, ctx.mod_idx, ast_path_segs(ctx.ast, path))
+            if lk.found && lk.kind == taut_typecheck.DECL_KIND_DOMAIN {
+                .Some(lk.idx)
+            } else {
+                .None
+            }
         }
         _ => .None,
     }
@@ -2460,6 +2483,49 @@ fn is_same_domain_ctor_call(ctx: JsEmitCtx, expr_id: u32, dom_name: view str) ->
     }
 }
 
+fn lookup_opaque_for_ty_node(ctx: JsEmitCtx, ty_id: u32) -> Option<u32> {
+    if ty_id == taut_syntax.NO_ID || ty_id.to_u64() >= ctx.ast.types.len() {
+        return .None
+    }
+    match ctx.ast.types[ty_id.to_u64()].kind {
+        taut_syntax.TypeKind.Named { path, .. } => {
+            let lk = taut_typecheck.resolve_symbol_path(ctx.type_env, ctx.mod_idx, ast_path_segs(ctx.ast, path))
+            if lk.found && lk.kind == taut_typecheck.DECL_KIND_OPAQUE {
+                if lk.idx.to_u64() < ctx.type_env.opaques.len() && ctx.type_env.opaques[lk.idx.to_u64()].invariants_desc.len() > 0u64 {
+                    return .Some(lk.idx)
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+fn emit_inline_opaque_check(
+    mut ctx: JsEmitCtx,
+    op_info: view taut_typecheck.OpaqueInfo,
+    val_js: view str,
+) {
+    if op_info.invariants_desc.len() == 0u64 { return }
+    let mod_name: view str = ctx.type_env.modules[op_info.mod_idx.to_u64()].name
+    let mprefix: str = mangle_mod_prefix(mod_name)
+    ctx.write_indent()
+    if op_info.mod_idx == ctx.mod_idx {
+        ctx.out.push_str("_checkOpaque$")
+        ctx.out.push_str(mprefix)
+        ctx.out.push_str("$")
+        ctx.out.push_str(op_info.name)
+    } else {
+        ctx.out.push_str("_M$")
+        ctx.out.push_str(mprefix)
+        ctx.out.push_str("._checkOpaque$")
+        ctx.out.push_str(mprefix)
+        ctx.out.push_str("$")
+        ctx.out.push_str(op_info.name)
+    }
+    ctx.out.push_str("(${val_js});\n")
+}
+
 pub fn emit_stmt_js(mut ctx: JsEmitCtx, stmt_id: u32) {
     if stmt_id == taut_syntax.NO_ID || stmt_id.to_u64() >= ctx.ast.stmts.len() {
         return
@@ -2470,13 +2536,15 @@ pub fn emit_stmt_js(mut ctx: JsEmitCtx, stmt_id: u32) {
         taut_syntax.StmtKind.Let { pat, ty, value } => {
             let vty = ctx.expr_ty(value)
             let ann_dom_idx = lookup_domain_for_ty_node(ctx, ty)
+            let ann_op_idx: Option<u32> = if ann_dom_idx is .None { lookup_opaque_for_ty_node(ctx, ty) } else { .None }
             let need_let_dom_chk: bool = match ann_dom_idx {
                 .Some(di) => !is_same_domain_ctor_call(ctx, value, ctx.type_env.domains[di.to_u64()].name),
                 .None => false,
             }
+            let need_let_op_chk: bool = !(ann_op_idx is .None)
             let need_nested_dom_chk: bool = ty != taut_syntax.NO_ID
                 && (ann_dom_idx is .None)
-                && !ctx.contract_mode
+                && (ann_op_idx is .None)
                 && ty_contains_domain(ctx.type_env, vty)
             let pn = ctx.ast.pats[pat.to_u64()]
             match pn.kind {
@@ -2490,6 +2558,37 @@ pub fn emit_stmt_js(mut ctx: JsEmitCtx, stmt_id: u32) {
                                     .Some(di) => {
                                         let dinfo: view taut_typecheck.DomainInfo = ctx.type_env.domains[di.to_u64()]
                                         emit_inline_domain_check(mut ctx, dinfo, js_nm)
+                                    }
+                                    .None => {}
+                                }
+                            } else if need_let_op_chk {
+                                match ann_op_idx {
+                                    .Some(oi) => {
+                                        let oinfo: view taut_typecheck.OpaqueInfo = ctx.type_env.opaques[oi.to_u64()]
+                                        emit_inline_opaque_check(mut ctx, oinfo, js_nm)
+                                    }
+                                    .None => {}
+                                }
+                            } else if need_nested_dom_chk {
+                                emit_narrow_val_for_ty(mut ctx, js_nm, vty)
+                            }
+                            ctx.bind_local(nm, js_nm, vty, false)
+                            return
+                        }
+                        if ctx.runtime_check_specs && emit_array_fold_inv_stmt(mut ctx, value, js_nm) {
+                            if need_let_dom_chk {
+                                match ann_dom_idx {
+                                    .Some(di) => {
+                                        let dinfo: view taut_typecheck.DomainInfo = ctx.type_env.domains[di.to_u64()]
+                                        emit_inline_domain_check(mut ctx, dinfo, js_nm)
+                                    }
+                                    .None => {}
+                                }
+                            } else if need_let_op_chk {
+                                match ann_op_idx {
+                                    .Some(oi) => {
+                                        let oinfo: view taut_typecheck.OpaqueInfo = ctx.type_env.opaques[oi.to_u64()]
+                                        emit_inline_opaque_check(mut ctx, oinfo, js_nm)
                                     }
                                     .None => {}
                                 }
@@ -2521,6 +2620,16 @@ pub fn emit_stmt_js(mut ctx: JsEmitCtx, stmt_id: u32) {
                                 }
                                 .None => {}
                             }
+                        } else if need_let_op_chk {
+                            match ann_op_idx {
+                                .Some(oi) => {
+                                    let oinfo: view taut_typecheck.OpaqueInfo = ctx.type_env.opaques[oi.to_u64()]
+                                    emit_inline_opaque_check(mut ctx, oinfo, u)
+                                }
+                                .None => {}
+                            }
+                        } else if need_nested_dom_chk {
+                            emit_narrow_val_for_ty(mut ctx, u, vty)
                         }
                     } else {
                         let js_nm = mangle_js_ident(nm)
@@ -2531,6 +2640,14 @@ pub fn emit_stmt_js(mut ctx: JsEmitCtx, stmt_id: u32) {
                                 .Some(di) => {
                                     let dinfo: view taut_typecheck.DomainInfo = ctx.type_env.domains[di.to_u64()]
                                     emit_inline_domain_check(mut ctx, dinfo, js_nm)
+                                }
+                                .None => {}
+                            }
+                        } else if need_let_op_chk {
+                            match ann_op_idx {
+                                .Some(oi) => {
+                                    let oinfo: view taut_typecheck.OpaqueInfo = ctx.type_env.opaques[oi.to_u64()]
+                                    emit_inline_opaque_check(mut ctx, oinfo, js_nm)
                                 }
                                 .None => {}
                             }
@@ -2552,12 +2669,41 @@ pub fn emit_stmt_js(mut ctx: JsEmitCtx, stmt_id: u32) {
                             }
                             .None => {}
                         }
+                    } else if need_let_op_chk {
+                        match ann_op_idx {
+                            .Some(oi) => {
+                                let oinfo: view taut_typecheck.OpaqueInfo = ctx.type_env.opaques[oi.to_u64()]
+                                emit_inline_opaque_check(mut ctx, oinfo, u)
+                            }
+                            .None => {}
+                        }
+                    } else if need_nested_dom_chk {
+                        emit_narrow_val_for_ty(mut ctx, u, vty)
                     }
                 }
                 _ => {
                     let tmp = ctx.fresh_tmp()
                     ctx.record_stmt_span(stmt_id, "")
                     ctx.writeln("const ${tmp} = ${vjs};")
+                    if need_let_dom_chk {
+                        match ann_dom_idx {
+                            .Some(di) => {
+                                let dinfo: view taut_typecheck.DomainInfo = ctx.type_env.domains[di.to_u64()]
+                                emit_inline_domain_check(mut ctx, dinfo, tmp)
+                            }
+                            .None => {}
+                        }
+                    } else if need_let_op_chk {
+                        match ann_op_idx {
+                            .Some(oi) => {
+                                let oinfo: view taut_typecheck.OpaqueInfo = ctx.type_env.opaques[oi.to_u64()]
+                                emit_inline_opaque_check(mut ctx, oinfo, tmp)
+                            }
+                            .None => {}
+                        }
+                    } else if need_nested_dom_chk {
+                        emit_narrow_val_for_ty(mut ctx, tmp, vty)
+                    }
                     emit_pat_bindings(mut ctx, pat, tmp, vty)
                 }
             }
@@ -2667,7 +2813,7 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                     match lookup_fn_info(ctx, "", nm) {
                         .Some(fi) => {
                             let f = ctx.type_env.fns[fi.to_u64()]
-                            let mn = mod_name_of_idx(ctx.type_env, f.mod_idx)
+                            let mn: str = mod_name_of_idx(ctx.type_env, f.mod_idx).to_owned()
                             ctx.out.push_str(qualify_mod_sym(ctx, f.mod_idx, fn_raw_sym(mn, f.name)))
                             return
                         }
@@ -2725,7 +2871,7 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
             match lookup_fn_info(ctx, pre, last) {
                 .Some(fi) => {
                     let f = ctx.type_env.fns[fi.to_u64()]
-                    let mn = mod_name_of_idx(ctx.type_env, f.mod_idx)
+                    let mn: str = mod_name_of_idx(ctx.type_env, f.mod_idx).to_owned()
                     ctx.out.push_str(qualify_mod_sym(ctx, f.mod_idx, fn_raw_sym(mn, f.name)))
                     return
                 }
@@ -2740,7 +2886,27 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                 ids.push(ctx.ast.id_pool[(elems.start + i).to_u64()])
                 i = i + 1u32
             }
-            emit_expr_js_seq_into(mut ctx, ids.view_of(), "[", "]")
+            let tty = unwrap_rep_ty(ctx.type_env, ctx.expr_ty(expr_id))
+            let etys: Vec<taut_typecheck.TypeId> = Vec.new()
+            if tty.raw != taut_typecheck.NO_TYPE {
+                match ctx.type_env.pool.kind(tty) {
+                    taut_typecheck.TypeKind.Tuple { elems: te } => {
+                        let ti: u32 = 0u32
+                        while ti < te.len {
+                            etys.push(ctx.type_env.pool.id_at(te, ti))
+                            ti = ti + 1u32
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if etys.len() > 1u64 {
+                ctx.out.push_byte(91u8)
+                emit_args_cbv_checked(mut ctx, ids.view_of(), etys.view_of())
+                ctx.out.push_byte(93u8)
+            } else {
+                emit_expr_js_seq_into(mut ctx, ids.view_of(), "[", "]")
+            }
         }
         taut_syntax.ExprKind.Array { elems } => {
             let ids: Vec<u32> = Vec.with_capacity(elems.len.to_u64())
@@ -2950,6 +3116,59 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                             fi = fi + 1u64
                         }
                         ctx.out.push_str("); })()")
+                        return
+                    }
+                    if spread != taut_syntax.NO_ID && !ctx.in_contract && s.invariants_desc.len() == 0u64 && s.type_params.len() == 0u64 {
+                        let s_fnames: Vec<str> = s.field_names.clone()
+                        let s_ftys: Vec<taut_typecheck.TypeId> = s.field_types.clone()
+                        let cls = qualify_mod_sym(ctx, s.mod_idx, "_S$$${mangle_mod_prefix(mn)}$$${s.name}")
+                        let st = ctx.fresh_tmp()
+                        let spread_js = capture_expr_js(mut ctx, spread)
+                        ctx.pending_stmts.push_str("const ${st} = ${spread_js};\n")
+                        // Evaluate & validate ONLY overridden fields in source order; copied spread fields are already valid!
+                        let src_tmps: Vec<str> = Vec.with_capacity(fields.len.to_u64())
+                        let sk: u32 = 0u32
+                        while sk < fields.len {
+                            let fi_node = ctx.ast.field_inits[(fields.start + sk).to_u64()]
+                            let fname_src = ctx.ast.idents[fi_node.name.to_u64()].name
+                            let vt = ctx.fresh_tmp()
+                            let vj = capture_expr_js(mut ctx, fi_node.value)
+                            ctx.pending_stmts.push_str("const ${vt} = ${vj};\n")
+                            let fdi: u64 = 0u64
+                            while fdi < s_fnames.len() {
+                                if s_fnames[fdi] == fname_src {
+                                    let njs = capture_narrow_js(mut ctx, vt, s_ftys[fdi])
+                                    ctx.pending_stmts.push_str(njs)
+                                    break
+                                }
+                                fdi = fdi + 1u64
+                            }
+                            src_tmps.push(vt)
+                            sk = sk + 1u32
+                        }
+                        ctx.out.push_str("new ${cls}(")
+                        let fi: u64 = 0u64
+                        while fi < s_fnames.len() {
+                            if fi > 0u64 { ctx.out.push_str(", ") }
+                            let fname = s_fnames[fi]
+                            let matched: bool = false
+                            let k: u32 = 0u32
+                            while k < fields.len {
+                                let f_init = ctx.ast.field_inits[(fields.start + k).to_u64()]
+                                if ctx.ast.idents[f_init.name.to_u64()].name == fname {
+                                    ctx.out.push_str(src_tmps[k.to_u64()])
+                                    matched = true
+                                    break
+                                }
+                                k = k + 1u32
+                            }
+                            if !matched {
+                                ctx.out.push_str(st)
+                                push_prop_access(mut ctx.out, fname)
+                            }
+                            fi = fi + 1u64
+                        }
+                        ctx.out.push_byte(41u8)
                         return
                     }
                     let spread_tmp = if spread != taut_syntax.NO_ID {
@@ -3451,7 +3670,7 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
             ctx.cur_fn_ret_ty = ret_ty
             ctx.cur_fn_has_fails = fn_has_fails
             ctx.push_scope()
-            let param_checks: Vec<(str, taut_typecheck.TypeId, Option<u32>)> = Vec.new()
+            let param_checks: Vec<(str, taut_typecheck.TypeId, Option<u32>, Option<u32>)> = Vec.new()
             ctx.out.push_byte(40u8)
             let i: u32 = 0u32
             while i < params.len {
@@ -3466,14 +3685,15 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                 }
                 ctx.out.push_str(js_nm)
                 ctx.bind_local(nm, js_nm, p_ty, false)
-                if !ctx.contract_mode {
-                    if p_ty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, p_ty) {
-                        param_checks.push((js_nm.clone(), p_ty, .None))
-                    } else if lp.ty != taut_syntax.NO_ID {
-                        match lookup_domain_for_ty_node(ctx, lp.ty) {
-                            .Some(di) => param_checks.push((js_nm.clone(), js_no_type(), .Some(di))),
+                if p_ty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, p_ty) {
+                    param_checks.push((js_nm.clone(), p_ty, .None, .None))
+                } else if lp.ty != taut_syntax.NO_ID {
+                    match lookup_domain_for_ty_node(ctx, lp.ty) {
+                        .Some(di) => param_checks.push((js_nm.clone(), js_no_type(), .Some(di), .None)),
+                        .None => match lookup_opaque_for_ty_node(ctx, lp.ty) {
+                            .Some(oi) => param_checks.push((js_nm.clone(), js_no_type(), .None, .Some(oi))),
                             .None => {}
-                        }
+                        },
                     }
                 }
                 i = i + 1u32
@@ -3482,23 +3702,35 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
             ctx.indent = ctx.indent + 1u32
             let pci: u64 = 0u64
             while pci < param_checks.len() {
-                let (p_js, p_ty, p_di) = param_checks[pci]
+                let (p_js, p_ty, p_di, p_oi) = param_checks[pci]
                 match p_di {
                     .Some(di) => {
                         let dinfo: view taut_typecheck.DomainInfo = ctx.type_env.domains[di.to_u64()]
                         emit_inline_domain_check(mut ctx, dinfo, p_js)
                     }
-                    .None => emit_narrow_val_for_ty(mut ctx, p_js, p_ty),
+                    .None => match p_oi {
+                        .Some(oi) => {
+                            let oinfo: view taut_typecheck.OpaqueInfo = ctx.type_env.opaques[oi.to_u64()]
+                            emit_inline_opaque_check(mut ctx, oinfo, p_js)
+                        }
+                        .None => emit_narrow_val_for_ty(mut ctx, p_js, p_ty),
+                    },
                 }
                 pci = pci + 1u64
             }
-            let need_ret_ty_narrow: bool = !ctx.contract_mode && ret_ty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, ret_ty)
-            let ret_dom_fallback: Option<u32> = if !ctx.contract_mode && !need_ret_ty_narrow && ret != taut_syntax.NO_ID {
+            let need_ret_ty_narrow: bool = ret_ty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, ret_ty)
+            let ret_dom_fallback: Option<u32> = if !need_ret_ty_narrow && ret != taut_syntax.NO_ID {
                 lookup_domain_for_ty_node(ctx, ret)
             } else {
                 .None
             }
-            let need_ret_narrow: bool = need_ret_ty_narrow || !(ret_dom_fallback is .None)
+            let ret_op_fallback: Option<u32> = if !need_ret_ty_narrow && (ret_dom_fallback is .None) && ret != taut_syntax.NO_ID {
+                lookup_opaque_for_ty_node(ctx, ret)
+            } else {
+                .None
+            }
+            let need_ret_narrow: bool = need_ret_ty_narrow || !(ret_dom_fallback is .None) || !(ret_op_fallback is .None)
+            ctx.record_expr_span(body, "")
             if need_ret_narrow {
                 let lres = ctx.fresh_tmp()
                 ctx.writeln("const ${lres} = (() => {")
@@ -3517,7 +3749,13 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                             let dinfo: view taut_typecheck.DomainInfo = ctx.type_env.domains[di.to_u64()]
                             emit_inline_domain_check(mut ctx, dinfo, lres)
                         }
-                        .None => {}
+                        .None => match ret_op_fallback {
+                            .Some(oi) => {
+                                let oinfo: view taut_typecheck.OpaqueInfo = ctx.type_env.opaques[oi.to_u64()]
+                                emit_inline_opaque_check(mut ctx, oinfo, lres)
+                            }
+                            .None => {}
+                        },
                     }
                 }
                 ctx.writeln("return ${lres};")
@@ -3895,25 +4133,120 @@ fn collect_arg_expr_ids(ast: taut_syntax.Ast, args: taut_syntax.SliceRange, pipe
     out
 }
 
-fn emit_args_list(mut ctx: JsEmitCtx, arg_ids: [u32]) {
-    let any_later_try: bool = false
-    if !ctx.in_contract && arg_ids.len() > 1u64 {
-        let k: u64 = 1u64
-        while k < arg_ids.len() {
-            if expr_has_fail_or_try(ctx.ast, arg_ids[k]) {
-                any_later_try = true
-                break
+fn capture_narrow_js(mut ctx: JsEmitCtx, val_js: view str, ty: taut_typecheck.TypeId) -> str {
+    if ty.raw == taut_typecheck.NO_TYPE || !ty_contains_domain(ctx.type_env, ty) {
+        return ""
+    }
+    let cp0 = ctx.smap_mark()
+    let saved_ind = ctx.indent
+    ctx.indent = 0u32
+    emit_narrow_val_for_ty(mut ctx, val_js, ty)
+    ctx.indent = saved_ind
+    let v0: [u8] = ctx.out.view_of()[cp0.out_len..ctx.out.len()]
+    let cb = std.bytes.Bytes.with_capacity(v0.len())
+    cb.push_bytes(v0)
+    ctx.restore_smap(cp0)
+    try { std.bytes.Bytes.into_str(move cb)? } catch { _ => "" }
+}
+
+fn ty_needs_cbv_narrow_rec(
+    env: taut_typecheck.TypeEnv,
+    ty: taut_typecheck.TypeId,
+    depth: u32,
+) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE || depth > 16u32 { return false }
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Domain { .. } => true,
+        taut_typecheck.TypeKind.Opaque { def, args } => {
+            match env.opaque_by_def.get_view(def.raw) {
+                .Some(oi) => {
+                    if env.opaques[oi.to_owned().to_u64()].invariants_desc.len() > 0u64 { return true }
+                }
+                .None => {}
             }
-            k = k + 1u64
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_needs_cbv_narrow_rec(env, env.pool.id_at(args, i), depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_typecheck.TypeKind.Secret { inner } => ty_needs_cbv_narrow_rec(env, inner, depth + 1u32),
+        taut_typecheck.TypeKind.Array { elem } => ty_needs_cbv_narrow_rec(env, elem, depth + 1u32),
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if ty_needs_cbv_narrow_rec(env, env.pool.id_at(elems, i), depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_typecheck.TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                if ty_needs_cbv_narrow_rec(env, env.pool.field_at(fields, i).ty, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        // Non-generic structs/ADTs already validate all fields in `_mk$<Struct>` / variant ctor!
+        taut_typecheck.TypeKind.Struct { args, .. } => {
+            if args.len == 0u32 { return false }
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_needs_cbv_narrow_rec(env, env.pool.id_at(args, i), depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_typecheck.TypeKind.Adt { args, .. } => {
+            if args.len == 0u32 { return false }
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_needs_cbv_narrow_rec(env, env.pool.id_at(args, i), depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn emit_args_cbv_checked(mut ctx: JsEmitCtx, arg_ids: [u32], param_tys: [taut_typecheck.TypeId]) {
+    let need_spill: bool = false
+    if arg_ids.len() > 1u64 {
+        if !ctx.in_contract {
+            let k: u64 = 1u64
+            while k < arg_ids.len() {
+                if expr_has_fail_or_try(ctx.ast, arg_ids[k]) {
+                    need_spill = true
+                    break
+                }
+                k = k + 1u64
+            }
+        }
+        if !need_spill {
+            let i: u64 = 0u64
+            while i + 1u64 < arg_ids.len() && i < param_tys.len() {
+                if ty_needs_cbv_narrow_rec(ctx.type_env, param_tys[i], 0u32) {
+                    need_spill = true
+                    break
+                }
+                i = i + 1u64
+            }
         }
     }
-    if any_later_try {
+    if need_spill {
         let tmps: Vec<str> = Vec.with_capacity(arg_ids.len())
         let i: u64 = 0u64
         while i < arg_ids.len() {
             let t = ctx.fresh_tmp()
             let vjs = capture_expr_js(mut ctx, arg_ids[i])
             ctx.pending_stmts.push_str("const ${t} = ${vjs};\n")
+            if i < param_tys.len() && ty_needs_cbv_narrow_rec(ctx.type_env, param_tys[i], 0u32) {
+                let njs = capture_narrow_js(mut ctx, t, param_tys[i])
+                ctx.pending_stmts.push_str(njs)
+            }
             tmps.push(t)
             i = i + 1u64
         }
@@ -3931,6 +4264,11 @@ fn emit_args_list(mut ctx: JsEmitCtx, arg_ids: [u32]) {
         emit_expr_js(mut ctx, arg_ids[i])
         i = i + 1u64
     }
+}
+
+fn emit_args_list(mut ctx: JsEmitCtx, arg_ids: [u32]) {
+    let empty: Vec<taut_typecheck.TypeId> = Vec.new()
+    emit_args_cbv_checked(mut ctx, arg_ids, empty.view_of())
 }
 
 fn emit_call_js(
@@ -4039,19 +4377,20 @@ fn emit_call_js(
                 match lookup_fn_info(ctx, pre, fn_name) {
                     .Some(fi) => {
                         let f = ctx.type_env.fns[fi.to_u64()]
-                        let mn = mod_name_of_idx(ctx.type_env, f.mod_idx)
+                        let mn: str = mod_name_of_idx(ctx.type_env, f.mod_idx).to_owned()
+                        let f_ptys: Vec<taut_typecheck.TypeId> = f.param_types.clone()
                         ctx.out.push_str(qualify_mod_sym(ctx, f.mod_idx, fn_raw_sym(mn, f.name)))
                         ctx.out.push_byte(40u8)
                         if ctx.contract_mode {
                             let ai: u64 = 0u64
                             while ai < arg_ids.len() {
                                 if ai > 0u64 { ctx.out.push_str(", ") }
-                                let pty = if ai < f.param_types.len() { f.param_types[ai] } else { js_no_type() }
+                                let pty = if ai < f_ptys.len() { f_ptys[ai] } else { js_no_type() }
                                 emit_contract_safe_arg(mut ctx, arg_ids[ai], pty)
                                 ai = ai + 1u64
                             }
                         } else {
-                            emit_args_list(mut ctx, arg_ids.view_of())
+                            emit_args_cbv_checked(mut ctx, arg_ids.view_of(), f_ptys.view_of())
                         }
                         ctx.out.push_byte(41u8)
                         return
@@ -4106,29 +4445,118 @@ fn emit_call_js(
     }
 
     // 3. General call (local closure, top-level fn, or expression callee).
-    if ctx.contract_mode && !unq_name.is_empty() && ctx.lookup_local_idx(unq_name) is .None {
+    if !unq_name.is_empty() && ctx.lookup_local_idx(unq_name) is .None {
         match lookup_fn_info(ctx, "", unq_name) {
             .Some(fi) => {
                 let f = ctx.type_env.fns[fi.to_u64()]
-                let mn = mod_name_of_idx(ctx.type_env, f.mod_idx)
+                let mn: str = mod_name_of_idx(ctx.type_env, f.mod_idx).to_owned()
+                let f_ptys: Vec<taut_typecheck.TypeId> = f.param_types.clone()
+                if ctx.contract_mode {
+                    // Check mandatory callee `requires` when called from a struct/opaque invariant in default mode (`B2InvCallee`)!
+                    if ctx.in_contract && !ctx.runtime_check_specs && f.mod_idx == ctx.mod_idx {
+                        let req_fn_decl_opt: Option<u64> = {
+                            let found_d: Option<u64> = .None
+                            let di: u64 = 0u64
+                            while di < ctx.ast.decls.len() {
+                                match ctx.ast.decls[di] {
+                                    taut_syntax.TopDecl.Fn(fd) => {
+                                        if ctx.ast.idents[fd.name.to_u64()].name == f.name && fd.req_clauses.len > 0u32 {
+                                            found_d = .Some(di)
+                                            break
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                di = di + 1u64
+                            }
+                            found_d
+                        }
+                        match req_fn_decl_opt {
+                            .Some(di) => {
+                                match ctx.ast.decls[di] {
+                                    taut_syntax.TopDecl.Fn(fd) => {
+                                        let p_tmps: Vec<str> = Vec.with_capacity(arg_ids.len())
+                                        ctx.out.push_str("(() => { ")
+                                        let ai: u64 = 0u64
+                                        while ai < arg_ids.len() {
+                                            let pt = ctx.fresh_tmp()
+                                            let pty = if ai < f_ptys.len() { f_ptys[ai] } else { js_no_type() }
+                                            ctx.out.push_str("const ${pt} = ")
+                                            emit_contract_safe_arg(mut ctx, arg_ids[ai], pty)
+                                            ctx.out.push_str("; ")
+                                            p_tmps.push(pt)
+                                            ai = ai + 1u64
+                                        }
+                                        ctx.push_scope()
+                                        let pi: u64 = 0u64
+                                        while pi < p_tmps.len() && pi < f.param_names.len() {
+                                            ctx.bind_local(f.param_names[pi], p_tmps[pi], f_ptys[pi], false)
+                                            pi = pi + 1u64
+                                        }
+                                        let ri: u32 = 0u32
+                                        while ri < fd.req_clauses.len {
+                                            let rid = ctx.ast.id_pool[(fd.req_clauses.start + ri).to_u64()]
+                                            let rjs = capture_expr_js(mut ctx, rid)
+                                            ctx.out.push_str("if (!(${rjs})) _trapPrecondition(\"requires violated in ${f.name}\"); ")
+                                            ri = ri + 1u32
+                                        }
+                                        ctx.pop_scope()
+                                        ctx.out.push_str("return ")
+                                        ctx.out.push_str(qualify_mod_sym(ctx, f.mod_idx, fn_raw_sym(mn, f.name)))
+                                        ctx.out.push_byte(40u8)
+                                        let ji: u64 = 0u64
+                                        while ji < p_tmps.len() {
+                                            if ji > 0u64 { ctx.out.push_str(", ") }
+                                            ctx.out.push_str(p_tmps[ji])
+                                            ji = ji + 1u64
+                                        }
+                                        ctx.out.push_str("); })()")
+                                        return
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    ctx.out.push_str(qualify_mod_sym(ctx, f.mod_idx, fn_raw_sym(mn, f.name)))
+                    ctx.out.push_byte(40u8)
+                    let ai: u64 = 0u64
+                    while ai < arg_ids.len() {
+                        if ai > 0u64 { ctx.out.push_str(", ") }
+                        let pty = if ai < f_ptys.len() { f_ptys[ai] } else { js_no_type() }
+                        emit_contract_safe_arg(mut ctx, arg_ids[ai], pty)
+                        ai = ai + 1u64
+                    }
+                    ctx.out.push_byte(41u8)
+                    return
+                }
                 ctx.out.push_str(qualify_mod_sym(ctx, f.mod_idx, fn_raw_sym(mn, f.name)))
                 ctx.out.push_byte(40u8)
-                let ai: u64 = 0u64
-                while ai < arg_ids.len() {
-                    if ai > 0u64 { ctx.out.push_str(", ") }
-                    let pty = if ai < f.param_types.len() { f.param_types[ai] } else { js_no_type() }
-                    emit_contract_safe_arg(mut ctx, arg_ids[ai], pty)
-                    ai = ai + 1u64
-                }
+                emit_args_cbv_checked(mut ctx, arg_ids.view_of(), f_ptys.view_of())
                 ctx.out.push_byte(41u8)
                 return
             }
             .None => {}
         }
     }
+    let callee_ty = unwrap_rep_ty(ctx.type_env, ctx.expr_ty(callee))
+    let c_ptys: Vec<taut_typecheck.TypeId> = Vec.new()
+    if callee_ty.raw != taut_typecheck.NO_TYPE {
+        match ctx.type_env.pool.kind(callee_ty) {
+            taut_typecheck.TypeKind.Fn { params: cp, .. } => {
+                let ci: u32 = 0u32
+                while ci < cp.len {
+                    c_ptys.push(ctx.type_env.pool.id_at(cp, ci))
+                    ci = ci + 1u32
+                }
+            }
+            _ => {}
+        }
+    }
     emit_expr_js(mut ctx, callee)
     ctx.out.push_byte(40u8)
-    emit_args_list(mut ctx, arg_ids.view_of())
+    emit_args_cbv_checked(mut ctx, arg_ids.view_of(), c_ptys.view_of())
     ctx.out.push_byte(41u8)
 }
 
@@ -4596,6 +5024,152 @@ fn emit_decimal_op_js(
     true
 }
 
+fn emit_array_fold_inv_stmt(
+    mut ctx: JsEmitCtx,
+    expr_id: u32,
+    target_js: view str,
+) -> bool {
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ctx.ast.exprs.len() {
+        return false
+    }
+    let e = ctx.ast.exprs[expr_id.to_u64()]
+    match e.kind {
+        taut_syntax.ExprKind.Paren { inner } => emit_array_fold_inv_stmt(mut ctx, inner, target_js),
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            if trailing_block != taut_syntax.NO_ID { return false }
+            match field_chain_parts(ctx.ast, callee) {
+                .Some((pre, fn_name)) => {
+                    let mod_ns: view str = if pre.starts_with("Core.") { pre[5u64..] } else { pre }
+                    if mod_ns != "Array" || fn_name != "fold" { return false }
+                    emit_array_fold_with_inv_stmt_args(mut ctx, expr_id, args, taut_syntax.NO_ID, target_js)
+                }
+                .None => false,
+            }
+        }
+        taut_syntax.ExprKind.Pipe { left, right } => {
+            let re = ctx.ast.exprs[right.to_u64()]
+            match re.kind {
+                taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+                    if trailing_block != taut_syntax.NO_ID { return false }
+                    match field_chain_parts(ctx.ast, callee) {
+                        .Some((pre, fn_name)) => {
+                            let mod_ns: view str = if pre.starts_with("Core.") { pre[5u64..] } else { pre }
+                            if mod_ns != "Array" || fn_name != "fold" { return false }
+                            emit_array_fold_with_inv_stmt_args(mut ctx, expr_id, args, left, target_js)
+                        }
+                        .None => false,
+                    }
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn emit_array_fold_with_inv_stmt_args(
+    mut ctx: JsEmitCtx,
+    fold_expr_id: u32,
+    args: taut_syntax.SliceRange,
+    pipe_left: u32,
+    target_js: view str,
+) -> bool {
+    let inv_expr: u32 = taut_syntax.NO_ID
+    let inv_i_name: str = "_fi"
+    let inv_acc_name: str = "_facc"
+    let arr_expr: u32 = pipe_left
+    let init_expr: u32 = taut_syntax.NO_ID
+    let step_expr: u32 = taut_syntax.NO_ID
+    let pos_idx: u32 = if pipe_left != taut_syntax.NO_ID { 1u32 } else { 0u32 }
+    let i: u32 = 0u32
+    while i < args.len {
+        let a = ctx.ast.call_args[(args.start + i).to_u64()]
+        if a.kind == 2u8 {
+            inv_expr = a.value
+            if a.inv_params.len >= 1u32 {
+                let id0 = ctx.ast.id_pool[a.inv_params.start.to_u64()]
+                inv_i_name = ctx.ast.idents[id0.to_u64()].name.clone()
+            }
+            if a.inv_params.len >= 2u32 {
+                let id1 = ctx.ast.id_pool[(a.inv_params.start + 1u32).to_u64()]
+                inv_acc_name = ctx.ast.idents[id1.to_u64()].name.clone()
+            }
+        } else if a.kind == 1u8 && a.label != taut_syntax.NO_ID {
+            let lbl = ctx.ast.idents[a.label.to_u64()].name
+            if lbl == "init" { init_expr = a.value }
+            else if lbl == "step" { step_expr = a.value }
+            else if arr_expr == taut_syntax.NO_ID { arr_expr = a.value }
+        } else {
+            if pos_idx == 0u32 { arr_expr = a.value }
+            else if pos_idx == 1u32 { init_expr = a.value }
+            else if pos_idx == 2u32 { step_expr = a.value }
+            pos_idx = pos_idx + 1u32
+        }
+        i = i + 1u32
+    }
+    if inv_expr == taut_syntax.NO_ID || arr_expr == taut_syntax.NO_ID || init_expr == taut_syntax.NO_ID || step_expr == taut_syntax.NO_ID {
+        return false
+    }
+    let arr_t = ctx.fresh_tmp()
+    let fn_t = ctx.fresh_tmp()
+    let i_js = mangle_js_ident(inv_i_name)
+    let acc_js = mangle_js_ident(inv_acc_name)
+    let arr_js = capture_expr_js(mut ctx, arr_expr)
+    let init_js = capture_expr_js(mut ctx, init_expr)
+    let prev_c = ctx.in_contract
+    let prev_cm = ctx.contract_mode
+    ctx.in_contract = true
+    ctx.contract_mode = true
+    ctx.push_scope()
+    ctx.bind_local(inv_i_name, i_js, taut_typecheck.TY_INT, false)
+    ctx.bind_local(inv_acc_name, acc_js, js_no_type(), false)
+    let inv_js = capture_expr_js(mut ctx, inv_expr)
+    ctx.pop_scope()
+    ctx.in_contract = prev_c
+    ctx.contract_mode = prev_cm
+    let init_ty = ctx.expr_ty(init_expr)
+    let fold_ty = ctx.expr_ty(fold_expr_id)
+    let acc_ty: taut_typecheck.TypeId = if fold_ty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, fold_ty) {
+        fold_ty
+    } else {
+        init_ty
+    }
+    let narrow_init_js: str = if !ctx.contract_mode && ty_contains_domain(ctx.type_env, acc_ty) {
+        capture_narrow_js(mut ctx, acc_js, acc_ty)
+    } else {
+        ""
+    }
+    let narrow_fr_js: str = if !ctx.contract_mode && ty_contains_domain(ctx.type_env, acc_ty) {
+        capture_narrow_js(mut ctx, "_fr", acc_ty)
+    } else {
+        ""
+    }
+    ctx.writeln("const ${target_js} = (() => {")
+    ctx.indent = ctx.indent + 1u32
+    ctx.writeln("const ${arr_t} = ${arr_js};")
+    ctx.write_indent()
+    ctx.out.push_str("const ${fn_t} = ")
+    emit_expr_js(mut ctx, step_expr)
+    ctx.out.push_str(";\n")
+    ctx.writeln("let ${acc_js} = ${init_js};")
+    if !narrow_init_js.is_empty() { ctx.write_indent(); ctx.out.push_str(narrow_init_js) }
+    ctx.writeln("for (let ${i_js} = 0; ${i_js} < ${arr_t}.length; ${i_js}++) {")
+    ctx.indent = ctx.indent + 1u32
+    ctx.writeln("if (!(${inv_js})) _trapLoopInvariant(\"Array.fold invariant violated\");")
+    ctx.writeln("const _fr = ${fn_t}(${acc_js}, ${arr_t}[${i_js}]);")
+    ctx.writeln("if (_fr && _fr._fail) return _fr;")
+    if !narrow_fr_js.is_empty() { ctx.write_indent(); ctx.out.push_str(narrow_fr_js) }
+    ctx.writeln("${acc_js} = _fr;")
+    ctx.indent = ctx.indent - 1u32
+    ctx.writeln("}")
+    ctx.writeln("const ${i_js} = ${arr_t}.length;")
+    ctx.writeln("if (!(${inv_js})) _trapLoopInvariant(\"Array.fold invariant violated\");")
+    ctx.writeln("return ${acc_js};")
+    ctx.indent = ctx.indent - 1u32
+    ctx.writeln("})();")
+    true
+}
+
 fn emit_array_fold_with_inv(
     mut ctx: JsEmitCtx,
     args: taut_syntax.SliceRange,
@@ -4656,14 +5230,13 @@ fn emit_array_fold_with_inv(
     ctx.in_contract = prev_c
     ctx.contract_mode = prev_cm
     let init_ty = ctx.expr_ty(init_expr)
+    let narrow_init_js: str = if !ctx.contract_mode && ty_contains_domain(ctx.type_env, init_ty) {
+        capture_narrow_js(mut ctx, acc_js, init_ty)
+    } else {
+        ""
+    }
     let narrow_fr_js: str = if !ctx.contract_mode && ty_contains_domain(ctx.type_env, init_ty) {
-        let cp0 = ctx.smap_mark()
-        emit_narrow_val_for_ty(mut ctx, "_fr", init_ty)
-        let v0: [u8] = ctx.out.view_of()[cp0.out_len..ctx.out.len()]
-        let cb = std.bytes.Bytes.with_capacity(v0.len())
-        cb.push_bytes(v0)
-        ctx.restore_smap(cp0)
-        try { std.bytes.Bytes.into_str(move cb)? } catch { _ => "" }
+        capture_narrow_js(mut ctx, "_fr", init_ty)
     } else {
         ""
     }
@@ -4671,7 +5244,7 @@ fn emit_array_fold_with_inv(
         taut_syntax.ExprKind.Lambda { body, .. } => body,
         _ => step_expr,
     }
-    ctx.out.push_str("(() => { const ${arr_t} = ${arr_js}; const ${fn_t} = ${step_js}; let ${acc_js} = ${init_js}; for (let ${i_js} = 0; ${i_js} < ${arr_t}.length; ${i_js}++) { if (!(${inv_js})) _trapLoopInvariant(\"Array.fold invariant violated\"); ")
+    ctx.out.push_str("(() => { const ${arr_t} = ${arr_js}; const ${fn_t} = ${step_js}; let ${acc_js} = ${init_js}; ${narrow_init_js}for (let ${i_js} = 0; ${i_js} < ${arr_t}.length; ${i_js}++) { if (!(${inv_js})) _trapLoopInvariant(\"Array.fold invariant violated\"); ")
     ctx.record_expr_span(step_body_id, "")
     ctx.out.push_str("const _fr = ${fn_t}(${acc_js}, ${arr_t}[${i_js}]); if (_fr && _fr._fail) return _fr; ${narrow_fr_js}${acc_js} = _fr; } const ${i_js} = ${arr_t}.length; if (!(${inv_js})) _trapLoopInvariant(\"Array.fold invariant violated\"); return ${acc_js}; })()")
     true
@@ -4880,6 +5453,23 @@ fn ty_contains_domain_rec(
             }
             f
         }
+        taut_typecheck.TypeKind.Opaque { def, args } => {
+            let f: bool = false
+            match env.opaque_by_def.get_view(def.raw) {
+                .Some(oi) => {
+                    if env.opaques[oi.to_owned().to_u64()].invariants_desc.len() > 0u64 { f = true }
+                }
+                .None => {}
+            }
+            if !f {
+                let ai: u32 = 0u32
+                while ai < args.len {
+                    if ty_contains_domain_rec(env, env.pool.id_at(args, ai), mut visiting) { f = true; break }
+                    ai = ai + 1u32
+                }
+            }
+            f
+        }
         _ => false,
     }
     let _ = visiting.remove(ty.raw)
@@ -4893,13 +5483,246 @@ pub fn ty_contains_domain(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId
     ty_contains_domain_rec(env, ty, mut visiting)
 }
 
-fn emit_narrow_val_rec(
+fn narrow_ty_key_rec(
+    env: taut_typecheck.TypeEnv,
+    ty: taut_typecheck.TypeId,
+    mut visiting: std.Set<u32>,
+) -> str {
+    if ty.raw == taut_typecheck.NO_TYPE { return "U" }
+    if visiting.contains(ty.raw) { return "C[${ty.raw}]" }
+    visiting.insert(ty.raw)
+    let res: str = match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Domain { def, .. } => "D[${def.raw}]",
+        taut_typecheck.TypeKind.Secret { inner } => "Sec[${narrow_ty_key_rec(env, inner, mut visiting)}]",
+        taut_typecheck.TypeKind.Array { elem } => "Arr[${narrow_ty_key_rec(env, elem, mut visiting)}]",
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("Tup[${elems.len}:")
+            let i: u32 = 0u32
+            while i < elems.len {
+                if i > 0u32 { b.push_byte(44u8) }
+                b.push_str(narrow_ty_key_rec(env, env.pool.id_at(elems, i), mut visiting))
+                i = i + 1u32
+            }
+            b.push_byte(93u8)
+            try { std.bytes.Bytes.into_str(move b)? } catch { _ => "Tup[]" }
+        }
+        taut_typecheck.TypeKind.Record { fields } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("Rec[${fields.len}:")
+            let i: u32 = 0u32
+            while i < fields.len {
+                if i > 0u32 { b.push_byte(44u8) }
+                let f = env.pool.field_at(fields, i)
+                let fnm = env.interner.resolve(f.name)
+                b.push_str("${fnm.len()}:${fnm}=${narrow_ty_key_rec(env, f.ty, mut visiting)}")
+                i = i + 1u32
+            }
+            b.push_byte(93u8)
+            try { std.bytes.Bytes.into_str(move b)? } catch { _ => "Rec[]" }
+        }
+        taut_typecheck.TypeKind.Struct { def, args } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("S[${def.raw};${args.len}:")
+            let i: u32 = 0u32
+            while i < args.len {
+                if i > 0u32 { b.push_byte(44u8) }
+                b.push_str(narrow_ty_key_rec(env, env.pool.id_at(args, i), mut visiting))
+                i = i + 1u32
+            }
+            b.push_byte(93u8)
+            try { std.bytes.Bytes.into_str(move b)? } catch { _ => "S[]" }
+        }
+        taut_typecheck.TypeKind.Adt { def, args, .. } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("A[${def.raw};${args.len}:")
+            let i: u32 = 0u32
+            while i < args.len {
+                if i > 0u32 { b.push_byte(44u8) }
+                b.push_str(narrow_ty_key_rec(env, env.pool.id_at(args, i), mut visiting))
+                i = i + 1u32
+            }
+            b.push_byte(93u8)
+            try { std.bytes.Bytes.into_str(move b)? } catch { _ => "A[]" }
+        }
+        taut_typecheck.TypeKind.Opaque { def, args } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("O[${def.raw};${args.len}:")
+            let i: u32 = 0u32
+            while i < args.len {
+                if i > 0u32 { b.push_byte(44u8) }
+                b.push_str(narrow_ty_key_rec(env, env.pool.id_at(args, i), mut visiting))
+                i = i + 1u32
+            }
+            b.push_byte(93u8)
+            try { std.bytes.Bytes.into_str(move b)? } catch { _ => "O[]" }
+        }
+        _ => "X[${ty.raw}]",
+    }
+    let _ = visiting.remove(ty.raw)
+    res
+}
+
+fn narrow_ty_key(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> str {
+    let visiting: std.Set<u32> = std.Set.new()
+    narrow_ty_key_rec(env, ty, mut visiting)
+}
+
+fn subst_ty_deep_rec(
+    mut pool: taut_typecheck.TypePool,
+    ty: taut_typecheck.TypeId,
+    s_names: [str],
+    s_tys: [taut_typecheck.TypeId],
+    depth: u32,
+) -> taut_typecheck.TypeId {
+    if depth > 16u32 || s_names.len() == 0u64 || ty.raw == taut_typecheck.NO_TYPE {
+        return ty
+    }
+    match pool.kind(ty) {
+        taut_typecheck.TypeKind.TypeVar { id, .. } => {
+            let vn = pool.var_name(id)
+            let i: u64 = 0u64
+            while i < s_names.len() && i < s_tys.len() {
+                if s_names[i] == vn { return s_tys[i] }
+                i = i + 1u64
+            }
+            ty
+        }
+        taut_typecheck.TypeKind.Secret { inner } => {
+            let ni = subst_ty_deep_rec(mut pool, inner, s_names, s_tys, depth + 1u32)
+            if ni.raw == inner.raw { ty } else { pool.mk_secret(ni) }
+        }
+        taut_typecheck.TypeKind.Array { elem } => {
+            let ne = subst_ty_deep_rec(mut pool, elem, s_names, s_tys, depth + 1u32)
+            if ne.raw == elem.raw { ty } else { pool.mk_array(ne) }
+        }
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            let out: Vec<taut_typecheck.TypeId> = Vec.with_capacity(elems.len.to_u64())
+            let changed: bool = false
+            let i: u32 = 0u32
+            while i < elems.len {
+                let oe = pool.id_at(elems, i)
+                let ne = subst_ty_deep_rec(mut pool, oe, s_names, s_tys, depth + 1u32)
+                if ne.raw != oe.raw { changed = true }
+                out.push(ne)
+                i = i + 1u32
+            }
+            if changed { pool.mk_tuple(out.view_of()) } else { ty }
+        }
+        taut_typecheck.TypeKind.Record { fields } => {
+            let out: Vec<taut_typecheck.FieldEntry> = Vec.with_capacity(fields.len.to_u64())
+            let changed: bool = false
+            let i: u32 = 0u32
+            while i < fields.len {
+                let f = pool.field_at(fields, i)
+                let nt = subst_ty_deep_rec(mut pool, f.ty, s_names, s_tys, depth + 1u32)
+                if nt.raw != f.ty.raw { changed = true }
+                out.push(taut_typecheck.FieldEntry { name: f.name, ty: nt })
+                i = i + 1u32
+            }
+            if changed { pool.mk_record(out.view_of()) } else { ty }
+        }
+        taut_typecheck.TypeKind.Struct { def, args } => {
+            let out: Vec<taut_typecheck.TypeId> = Vec.with_capacity(args.len.to_u64())
+            let changed: bool = false
+            let i: u32 = 0u32
+            while i < args.len {
+                let oa = pool.id_at(args, i)
+                let na = subst_ty_deep_rec(mut pool, oa, s_names, s_tys, depth + 1u32)
+                if na.raw != oa.raw { changed = true }
+                out.push(na)
+                i = i + 1u32
+            }
+            if changed { pool.mk_struct(def, out.view_of()) } else { ty }
+        }
+        taut_typecheck.TypeKind.Adt { def, args, is_open } => {
+            let out: Vec<taut_typecheck.TypeId> = Vec.with_capacity(args.len.to_u64())
+            let changed: bool = false
+            let i: u32 = 0u32
+            while i < args.len {
+                let oa = pool.id_at(args, i)
+                let na = subst_ty_deep_rec(mut pool, oa, s_names, s_tys, depth + 1u32)
+                if na.raw != oa.raw { changed = true }
+                out.push(na)
+                i = i + 1u32
+            }
+            if changed { pool.mk_adt(def, out.view_of(), is_open) } else { ty }
+        }
+        taut_typecheck.TypeKind.Opaque { def, args } => {
+            let out: Vec<taut_typecheck.TypeId> = Vec.with_capacity(args.len.to_u64())
+            let changed: bool = false
+            let i: u32 = 0u32
+            while i < args.len {
+                let oa = pool.id_at(args, i)
+                let na = subst_ty_deep_rec(mut pool, oa, s_names, s_tys, depth + 1u32)
+                if na.raw != oa.raw { changed = true }
+                out.push(na)
+                i = i + 1u32
+            }
+            if changed { pool.mk_opaque(def, out.view_of()) } else { ty }
+        }
+        _ => ty,
+    }
+}
+
+fn subst_ty_for_owner(
+    mut pool: taut_typecheck.TypePool,
+    ty: taut_typecheck.TypeId,
+    type_params: [str],
+    owner_ty: taut_typecheck.TypeId,
+) -> taut_typecheck.TypeId {
+    if type_params.len() == 0u64 || ty.raw == taut_typecheck.NO_TYPE || owner_ty.raw == taut_typecheck.NO_TYPE {
+        return ty
+    }
+    let args_opt: Option<taut_typecheck.TyRange> = match pool.kind(owner_ty) {
+        taut_typecheck.TypeKind.Adt { args, .. } => .Some(args),
+        taut_typecheck.TypeKind.Struct { args, .. } => .Some(args),
+        taut_typecheck.TypeKind.Opaque { args, .. } => .Some(args),
+        _ => .None,
+    }
+    match args_opt {
+        .Some(args) => {
+            let s_tys: Vec<taut_typecheck.TypeId> = Vec.with_capacity(args.len.to_u64())
+            let i: u32 = 0u32
+            while i < args.len {
+                s_tys.push(pool.id_at(args, i))
+                i = i + 1u32
+            }
+            subst_ty_deep_rec(mut pool, ty, type_params, s_tys.view_of(), 0u32)
+        }
+        .None => ty,
+    }
+}
+
+fn push_narrow_dom_inline(
     mut ctx: JsEmitCtx,
+    mut buf: std.bytes.Bytes,
+    dinfo: view taut_typecheck.DomainInfo,
+    val_js: view str,
+    indent_s: view str,
+) {
+    let cp = ctx.smap_mark()
+    let saved_ind = ctx.indent
+    ctx.indent = 0u32
+    emit_inline_domain_check(mut ctx, dinfo, val_js)
+    ctx.indent = saved_ind
+    let v: [u8] = ctx.out.view_of()[cp.out_len..ctx.out.len()]
+    let cb = std.bytes.Bytes.with_capacity(v.len())
+    cb.push_bytes(v)
+    ctx.restore_smap(cp)
+    let line_s = try { std.bytes.Bytes.into_str(move cb)? } catch { _ => "" }
+    buf.push_str(indent_s)
+    buf.push_str(line_s)
+}
+
+fn emit_narrow_child_into(
+    mut ctx: JsEmitCtx,
+    mut buf: std.bytes.Bytes,
     val_js: view str,
     ty: taut_typecheck.TypeId,
-    depth: u32,
+    indent_s: view str,
 ) {
-    if depth > 12u32 || ty.raw == taut_typecheck.NO_TYPE || !ty_contains_domain(ctx.type_env, ty) {
+    if ty.raw == taut_typecheck.NO_TYPE || !ty_contains_domain(ctx.type_env, ty) {
         return
     }
     match ctx.type_env.pool.kind(ty) {
@@ -4907,31 +5730,95 @@ fn emit_narrow_val_rec(
             match ctx.type_env.domain_by_def.get_view(def.raw) {
                 .Some(didx_v) => {
                     let dinfo: view taut_typecheck.DomainInfo = ctx.type_env.domains[didx_v.to_owned().to_u64()]
-                    emit_inline_domain_check(mut ctx, dinfo, val_js)
+                    push_narrow_dom_inline(mut ctx, mut buf, dinfo, val_js, indent_s)
+                }
+                .None => {}
+            }
+        }
+        taut_typecheck.TypeKind.Opaque { def, .. } => {
+            match ctx.type_env.opaque_by_def.get_view(def.raw) {
+                .Some(oidx_v) => {
+                    let oinfo: view taut_typecheck.OpaqueInfo = ctx.type_env.opaques[oidx_v.to_owned().to_u64()]
+                    if oinfo.invariants_desc.len() > 0u64 {
+                        let cp = ctx.smap_mark()
+                        let saved_ind = ctx.indent
+                        ctx.indent = 0u32
+                        emit_inline_opaque_check(mut ctx, oinfo, val_js)
+                        ctx.indent = saved_ind
+                        let v: [u8] = ctx.out.view_of()[cp.out_len..ctx.out.len()]
+                        let cb = std.bytes.Bytes.with_capacity(v.len())
+                        cb.push_bytes(v)
+                        ctx.restore_smap(cp)
+                        let line_s = try { std.bytes.Bytes.into_str(move cb)? } catch { _ => "" }
+                        buf.push_str(indent_s)
+                        buf.push_str(line_s)
+                    }
+                }
+                .None => {}
+            }
+        }
+        _ => {
+            match ensure_narrow_helper(mut ctx, ty) {
+                .Some(hid) => {
+                    buf.push_str(indent_s)
+                    buf.push_str("_narrow$")
+                    buf.push_u64(hid.to_u64())
+                    buf.push_str("(${val_js});\n")
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+/// Emits (at most once per distinct structural type!) a memoized module-level
+/// `_narrow$<id>(v)` helper function into `ctx.narrow_helpers_out`, guaranteeing
+/// O(1) emitted JS code even for deeply recursive or multi-branch ADTs/structs.
+fn ensure_narrow_helper(
+    mut ctx: JsEmitCtx,
+    ty: taut_typecheck.TypeId,
+) -> Option<u32> {
+    if ty.raw == taut_typecheck.NO_TYPE || !ty_contains_domain(ctx.type_env, ty) {
+        return .None
+    }
+    let key = narrow_ty_key(ctx.type_env, ty)
+    match ctx.narrow_helper_ids.get_view_str(key) {
+        .Some(id_v) => return .Some(id_v.to_owned()),
+        .None => {}
+    }
+    let hid: u32 = ctx.narrow_helper_counter
+    ctx.narrow_helper_counter = hid + 1u32
+    ctx.narrow_helper_ids.insert(key, hid)
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("function _narrow$")
+    buf.push_u64(hid.to_u64())
+    buf.push_str("(v) {\n")
+    match ctx.type_env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Domain { def, .. } => {
+            match ctx.type_env.domain_by_def.get_view(def.raw) {
+                .Some(didx_v) => {
+                    let dinfo: view taut_typecheck.DomainInfo = ctx.type_env.domains[didx_v.to_owned().to_u64()]
+                    push_narrow_dom_inline(mut ctx, mut buf, dinfo, "v", "  ")
                 }
                 .None => {}
             }
         }
         taut_typecheck.TypeKind.Secret { inner } => {
-            emit_narrow_val_rec(mut ctx, val_js, inner, depth + 1u32)
+            emit_narrow_child_into(mut ctx, mut buf, "v", inner, "  ")
         }
         taut_typecheck.TypeKind.Array { elem } => {
-            let i_t = ctx.fresh_tmp()
-            let n_t = ctx.fresh_tmp()
-            let e_t = ctx.fresh_tmp()
-            ctx.writeln("for (let ${i_t} = 0, ${n_t} = ${val_js}.length; ${i_t} < ${n_t}; ${i_t}++) {")
-            ctx.indent = ctx.indent + 1u32
-            ctx.writeln("const ${e_t} = ${val_js}[${i_t}];")
-            emit_narrow_val_rec(mut ctx, e_t, elem, depth + 1u32)
-            ctx.indent = ctx.indent - 1u32
-            ctx.writeln("}")
+            buf.push_str("  for (let _i = 0, _n = v.length; _i < _n; _i++) {\n")
+            buf.push_str("    const _e = v[_i];\n")
+            emit_narrow_child_into(mut ctx, mut buf, "_e", elem, "    ")
+            buf.push_str("  }\n")
         }
         taut_typecheck.TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
             while i < elems.len {
                 let et = ctx.type_env.pool.id_at(elems, i)
                 if ty_contains_domain(ctx.type_env, et) {
-                    emit_narrow_val_rec(mut ctx, "${val_js}[${i}]", et, depth + 1u32)
+                    emit_narrow_child_into(mut ctx, mut buf, "v[${i}]", et, "  ")
                 }
                 i = i + 1u32
             }
@@ -4943,10 +5830,10 @@ fn emit_narrow_val_rec(
                 if ty_contains_domain(ctx.type_env, f.ty) {
                     let fnm = ctx.type_env.interner.resolve(f.name)
                     let acc = std.bytes.Bytes.new()
-                    acc.push_str(val_js)
+                    acc.push_str("v")
                     push_prop_access(mut acc, fnm)
-                    let acc_s = try { std.bytes.Bytes.into_str(move acc)? } catch { _ => val_js.to_owned() }
-                    emit_narrow_val_rec(mut ctx, acc_s, f.ty, depth + 1u32)
+                    let acc_s = try { std.bytes.Bytes.into_str(move acc)? } catch { _ => "v" }
+                    emit_narrow_child_into(mut ctx, mut buf, acc_s, f.ty, "  ")
                 }
                 i = i + 1u32
             }
@@ -4955,15 +5842,18 @@ fn emit_narrow_val_rec(
             match ctx.type_env.struct_by_def.get_view(def.raw) {
                 .Some(si) => {
                     let s = ctx.type_env.structs[si.to_owned().to_u64()]
+                    let s_names: Vec<str> = s.type_params.clone()
+                    let s_ftys: Vec<taut_typecheck.TypeId> = s.field_types.clone()
+                    let s_fnms: Vec<str> = s.field_names.clone()
                     let fi: u64 = 0u64
-                    while fi < s.field_types.len() {
-                        let fty = subst_ty_shallow(ctx.type_env, s.field_types[fi], s.type_params.view_of(), ty)
+                    while fi < s_ftys.len() {
+                        let fty = subst_ty_for_owner(mut ctx.type_env.pool, s_ftys[fi], s_names.view_of(), ty)
                         if ty_contains_domain(ctx.type_env, fty) {
                             let acc = std.bytes.Bytes.new()
-                            acc.push_str(val_js)
-                            push_prop_access(mut acc, s.field_names[fi])
-                            let acc_s = try { std.bytes.Bytes.into_str(move acc)? } catch { _ => val_js.to_owned() }
-                            emit_narrow_val_rec(mut ctx, acc_s, fty, depth + 1u32)
+                            acc.push_str("v")
+                            push_prop_access(mut acc, s_fnms[fi])
+                            let acc_s = try { std.bytes.Bytes.into_str(move acc)? } catch { _ => "v" }
+                            emit_narrow_child_into(mut ctx, mut buf, acc_s, fty, "  ")
                         }
                         fi = fi + 1u64
                     }
@@ -4986,52 +5876,60 @@ fn emit_narrow_val_rec(
             }
             match adt_idx {
                 .Some(idx) => {
-                    let a = ctx.type_env.adts[idx]
-                    let mn = mod_name_of_idx(ctx.type_env, a.mod_idx)
+                    let a_mod_idx = ctx.type_env.adts[idx].mod_idx
+                    let a_name = ctx.type_env.adts[idx].name.clone()
+                    let a_tparams: Vec<str> = ctx.type_env.adts[idx].type_params.clone()
+                    let a_variants_len = ctx.type_env.adts[idx].variants.len()
+                    let mn: str = mod_name_of_idx(ctx.type_env, a_mod_idx).to_owned()
                     let vi: u64 = 0u64
-                    while vi < a.variants.len() {
-                        let v = a.variants[vi]
-                        if v.is_tuple || v.is_record {
+                    while vi < a_variants_len {
+                        let v_is_tuple = ctx.type_env.adts[idx].variants[vi].is_tuple
+                        let v_is_record = ctx.type_env.adts[idx].variants[vi].is_record
+                        let v_name = ctx.type_env.adts[idx].variants[vi].name.clone()
+                        if v_is_tuple || v_is_record {
+                            let v_ttys: Vec<taut_typecheck.TypeId> = ctx.type_env.adts[idx].variants[vi].tuple_types.clone()
+                            let v_ftys: Vec<taut_typecheck.TypeId> = ctx.type_env.adts[idx].variants[vi].field_types.clone()
+                            let v_fnms: Vec<str> = ctx.type_env.adts[idx].variants[vi].field_names.clone()
                             let any_dom: bool = false
+                            let resolved_ttys: Vec<taut_typecheck.TypeId> = Vec.with_capacity(v_ttys.len())
                             let ti: u64 = 0u64
-                            while ti < v.tuple_types.len() {
-                                let tt = subst_ty_shallow(ctx.type_env, v.tuple_types[ti], a.type_params.view_of(), ty)
-                                if ty_contains_domain(ctx.type_env, tt) { any_dom = true; break }
+                            while ti < v_ttys.len() {
+                                let tt = subst_ty_for_owner(mut ctx.type_env.pool, v_ttys[ti], a_tparams.view_of(), ty)
+                                if ty_contains_domain(ctx.type_env, tt) { any_dom = true }
+                                resolved_ttys.push(tt)
                                 ti = ti + 1u64
                             }
+                            let resolved_ftys: Vec<taut_typecheck.TypeId> = Vec.with_capacity(v_ftys.len())
                             let fi: u64 = 0u64
-                            while !any_dom && fi < v.field_types.len() {
-                                let ft = subst_ty_shallow(ctx.type_env, v.field_types[fi], a.type_params.view_of(), ty)
-                                if ty_contains_domain(ctx.type_env, ft) { any_dom = true; break }
+                            while fi < v_ftys.len() {
+                                let ft = subst_ty_for_owner(mut ctx.type_env.pool, v_ftys[fi], a_tparams.view_of(), ty)
+                                if ty_contains_domain(ctx.type_env, ft) { any_dom = true }
+                                resolved_ftys.push(ft)
                                 fi = fi + 1u64
                             }
                             if any_dom {
-                                let cls = qualify_mod_sym(ctx, a.mod_idx, ctor_sym(mn, a.name, v.name))
-                                ctx.writeln("if (${val_js} instanceof ${cls}) {")
-                                ctx.indent = ctx.indent + 1u32
-                                if v.is_tuple {
+                                let cls = qualify_mod_sym(ctx, a_mod_idx, ctor_sym(mn, a_name, v_name))
+                                buf.push_str("  if (v instanceof ${cls}) {\n")
+                                if v_is_tuple {
                                     let ti2: u64 = 0u64
-                                    while ti2 < v.tuple_types.len() {
-                                        let tt = subst_ty_shallow(ctx.type_env, v.tuple_types[ti2], a.type_params.view_of(), ty)
-                                        emit_narrow_val_rec(mut ctx, "${val_js}._${ti2}", tt, depth + 1u32)
+                                    while ti2 < resolved_ttys.len() {
+                                        emit_narrow_child_into(mut ctx, mut buf, "v._${ti2}", resolved_ttys[ti2], "    ")
                                         ti2 = ti2 + 1u64
                                     }
                                 } else {
                                     let fi2: u64 = 0u64
-                                    while fi2 < v.field_types.len() {
-                                        let ft = subst_ty_shallow(ctx.type_env, v.field_types[fi2], a.type_params.view_of(), ty)
-                                        if ty_contains_domain(ctx.type_env, ft) {
+                                    while fi2 < resolved_ftys.len() {
+                                        if ty_contains_domain(ctx.type_env, resolved_ftys[fi2]) {
                                             let acc = std.bytes.Bytes.new()
-                                            acc.push_str(val_js)
-                                            push_prop_access(mut acc, v.field_names[fi2])
-                                            let acc_s = try { std.bytes.Bytes.into_str(move acc)? } catch { _ => val_js.to_owned() }
-                                            emit_narrow_val_rec(mut ctx, acc_s, ft, depth + 1u32)
+                                            acc.push_str("v")
+                                            push_prop_access(mut acc, v_fnms[fi2])
+                                            let acc_s = try { std.bytes.Bytes.into_str(move acc)? } catch { _ => "v" }
+                                            emit_narrow_child_into(mut ctx, mut buf, acc_s, resolved_ftys[fi2], "    ")
                                         }
                                         fi2 = fi2 + 1u64
                                     }
                                 }
-                                ctx.indent = ctx.indent - 1u32
-                                ctx.writeln("}")
+                                buf.push_str("  }\n")
                             }
                         }
                         vi = vi + 1u64
@@ -5042,16 +5940,56 @@ fn emit_narrow_val_rec(
         }
         _ => {}
     }
+    buf.push_str("}\n")
+    ctx.narrow_helpers_out.push_bytes(buf.view_of())
+    .Some(hid)
 }
 
-/// Emits recursive runtime domain-bound narrowing checks for `val_js` at type `ty`.
-/// Zero-overhead no-op whenever `!ty_contains_domain(ctx.type_env, ty)`.
+/// Emits runtime domain-bound narrowing checks for `val_js` at type `ty`.
+/// - Direct `Domain`: inlined check (zero call overhead on hot paths).
+/// - Compound / recursive types: calls memoized module-level `_narrow$<id>(val_js)` (O(1) code size).
+/// - Types without nested domains: zero-overhead no-op.
 pub fn emit_narrow_val_for_ty(
     mut ctx: JsEmitCtx,
     val_js: view str,
     ty: taut_typecheck.TypeId,
 ) {
-    emit_narrow_val_rec(mut ctx, val_js, ty, 0u32)
+    if ty.raw == taut_typecheck.NO_TYPE || !ty_contains_domain(ctx.type_env, ty) {
+        return
+    }
+    match ctx.type_env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Domain { def, .. } => {
+            match ctx.type_env.domain_by_def.get_view(def.raw) {
+                .Some(didx_v) => {
+                    let dinfo: view taut_typecheck.DomainInfo = ctx.type_env.domains[didx_v.to_owned().to_u64()]
+                    emit_inline_domain_check(mut ctx, dinfo, val_js)
+                }
+                .None => {}
+            }
+        }
+        taut_typecheck.TypeKind.Opaque { def, .. } => {
+            match ctx.type_env.opaque_by_def.get_view(def.raw) {
+                .Some(oidx_v) => {
+                    let oinfo: view taut_typecheck.OpaqueInfo = ctx.type_env.opaques[oidx_v.to_owned().to_u64()]
+                    if oinfo.invariants_desc.len() > 0u64 {
+                        emit_inline_opaque_check(mut ctx, oinfo, val_js)
+                    }
+                }
+                .None => {}
+            }
+        }
+        _ => {
+            match ensure_narrow_helper(mut ctx, ty) {
+                .Some(hid) => {
+                    ctx.write_indent()
+                    ctx.out.push_str("_narrow$")
+                    ctx.out.push_u64(hid.to_u64())
+                    ctx.out.push_str("(${val_js});\n")
+                }
+                .None => {}
+            }
+        }
+    }
 }
 
 /// Zero-closure inline loop lowering for `Array.fold(arr, init, step: fn(acc, x) => body)`.
@@ -5177,7 +6115,7 @@ fn emit_array_fold_inline(
                 }
             }
             ctx.pop_scope()
-            ctx.out.push_str("(() => { ${arr_p}const ${arr_t} = ${arr_js}; ${init_p}let ${acc_js} = ${init_js}; for (let ${i_t} = 0, ${n_t} = ${arr_t}.length; ${i_t} < ${n_t}; ${i_t}++) { const ${el_js} = ${arr_t}[${i_t}]; ${body_p}${acc_js} = ${body_js}; ${dom_chk_s}} return ${acc_js}; })()")
+            ctx.out.push_str("(() => { ${arr_p}const ${arr_t} = ${arr_js}; ${init_p}let ${acc_js} = ${init_js}; ${dom_chk_s}for (let ${i_t} = 0, ${n_t} = ${arr_t}.length; ${i_t} < ${n_t}; ${i_t}++) { const ${el_js} = ${arr_t}[${i_t}]; ${body_p}${acc_js} = ${body_js}; ${dom_chk_s}} return ${acc_js}; })()")
             true
         }
         _ => false,
@@ -5206,7 +6144,7 @@ fn emit_array_fold_stmt(
                     if mod_ns != "Array" || fn_name != "fold" {
                         return false
                     }
-                    emit_array_fold_stmt_args(mut ctx, args, taut_syntax.NO_ID, target_js, is_return)
+                    emit_array_fold_stmt_args(mut ctx, expr_id, args, taut_syntax.NO_ID, target_js, is_return)
                 }
                 .None => false,
             }
@@ -5222,7 +6160,7 @@ fn emit_array_fold_stmt(
                             if mod_ns != "Array" || fn_name != "fold" {
                                 return false
                             }
-                            emit_array_fold_stmt_args(mut ctx, args, left, target_js, is_return)
+                            emit_array_fold_stmt_args(mut ctx, expr_id, args, left, target_js, is_return)
                         }
                         .None => false,
                     }
@@ -5236,6 +6174,7 @@ fn emit_array_fold_stmt(
 
 fn emit_array_fold_stmt_args(
     mut ctx: JsEmitCtx,
+    fold_expr_id: u32,
     args: taut_syntax.SliceRange,
     pipe_left: u32,
     target_js: view str,
@@ -5301,8 +6240,21 @@ fn emit_array_fold_stmt_args(
             let init_rep = unwrap_rep_ty(ctx.type_env, init_ty)
             let init_is_int53 = init_rep.raw != taut_typecheck.NO_TYPE && ctx.type_env.pool.kind(init_rep) is taut_typecheck.TypeKind.Int
             let init_is_dec53 = init_rep.raw != taut_typecheck.NO_TYPE && ctx.type_env.pool.kind(init_rep) is taut_typecheck.TypeKind.Decimal53 { .. }
-            let acc_dom_idx: Option<u32> = if init_ty.raw != taut_typecheck.NO_TYPE {
-                match ctx.type_env.pool.kind(init_ty) {
+            let acc_ty: taut_typecheck.TypeId = {
+                let fold_ty = ctx.expr_ty(fold_expr_id)
+                if fold_ty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, fold_ty) {
+                    fold_ty
+                } else {
+                    init_ty
+                }
+            }
+            let acc_op_fallback: Option<u32> = if !ty_contains_domain(ctx.type_env, acc_ty) && p0.ty != taut_syntax.NO_ID {
+                lookup_opaque_for_ty_node(ctx, p0.ty)
+            } else {
+                .None
+            }
+            let acc_dom_idx: Option<u32> = if acc_ty.raw != taut_typecheck.NO_TYPE {
+                match ctx.type_env.pool.kind(acc_ty) {
                     taut_typecheck.TypeKind.Domain { def, .. } => {
                         match ctx.type_env.domain_by_def.get_view(def.raw) {
                             .Some(di) => .Some(di.to_owned()),
@@ -5312,6 +6264,35 @@ fn emit_array_fold_stmt_args(
                     _ => .None,
                 }
             } else { .None }
+            if !ctx.contract_mode {
+                match acc_dom_idx {
+                    .Some(di) => {
+                        let dinfo: view taut_typecheck.DomainInfo = ctx.type_env.domains[di.to_u64()]
+                        let init_proven_ok: bool = if dinfo.invariants_desc.len() == 0u64 {
+                            match (expr_i64_bounds(ctx, init_expr), domain_i64_bounds(dinfo)) {
+                                (.Some((ilo, ihi)), .Some((dlo, dhi))) => ilo >= dlo && ihi <= dhi,
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        }
+                        if !init_proven_ok {
+                            emit_inline_domain_check(mut ctx, dinfo, acc_tmp)
+                        }
+                    }
+                    .None => match acc_op_fallback {
+                        .Some(oi) => {
+                            let oinfo: view taut_typecheck.OpaqueInfo = ctx.type_env.opaques[oi.to_u64()]
+                            emit_inline_opaque_check(mut ctx, oinfo, acc_tmp)
+                        }
+                        .None => {
+                            if ty_contains_domain(ctx.type_env, acc_ty) {
+                                emit_narrow_val_for_ty(mut ctx, acc_tmp, acc_ty)
+                            }
+                        }
+                    },
+                }
+            }
             ctx.push_scope()
             ctx.bind_local(acc_nm, acc_tmp, init_ty, false)
             ctx.bind_local(el_nm, el_js, elem_ty, false)
@@ -5431,11 +6412,17 @@ fn emit_array_fold_stmt_args(
                         let dinfo: view taut_typecheck.DomainInfo = ctx.type_env.domains[di.to_u64()]
                         emit_inline_domain_check(mut ctx, dinfo, acc_tmp)
                     }
-                    .None => {
-                        if !ctx.contract_mode && ty_contains_domain(ctx.type_env, init_ty) {
-                            emit_narrow_val_for_ty(mut ctx, acc_tmp, init_ty)
+                    .None => match acc_op_fallback {
+                        .Some(oi) => {
+                            let oinfo: view taut_typecheck.OpaqueInfo = ctx.type_env.opaques[oi.to_u64()]
+                            emit_inline_opaque_check(mut ctx, oinfo, acc_tmp)
                         }
-                    }
+                        .None => {
+                            if !ctx.contract_mode && ty_contains_domain(ctx.type_env, acc_ty) {
+                                emit_narrow_val_for_ty(mut ctx, acc_tmp, acc_ty)
+                            }
+                        }
+                    },
                 }
                 ctx.indent = ctx.indent - 1u32
                 ctx.writeln("}")

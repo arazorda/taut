@@ -419,14 +419,22 @@ pub export fn main(n: Int) -> Int
       return { family: "contract-helper-call", modName, src, args: [vInt(n)] };
     }
     case 12: {
-      // Nested domain types (Array(Qty), (Qty, Int), Opt(Qty))
+      // Nested domain types (containers, destructuring, wildcard, empty-init fold, recursive ADT)
       const n = rng.int(10, 80);
-      const shape = rng.int(0, 2);
+      const shape = rng.int(0, 6);
       const src = shape === 0
         ? `${hdr}pub domain Qty = Int in 0..=100\npub export fn main(n: Int) -> Array(Qty) uses {} = {\n  let a = Qty.from_int(n)\n  [a, a + a]\n}\n`
         : shape === 1
           ? `${hdr}pub domain Qty = Int in 0..=100\npub export fn main(n: Int) -> (Qty, Int) uses {} = {\n  let a = Qty.from_int(n)\n  (a + a, 1)\n}\n`
-          : `${hdr}pub domain Qty = Int in 0..=100\npub type Opt(a) = | Some(a) | None\npub export fn main(n: Int) -> Opt(Qty) uses {} = {\n  let a = Qty.from_int(n)\n  Some(a + a)\n}\n`;
+          : shape === 2
+            ? `${hdr}pub domain Qty = Int in 0..=100\npub type Opt(a) = | Some(a) | None\npub export fn main(n: Int) -> Opt(Qty) uses {} = {\n  let a = Qty.from_int(n)\n  Some(a + a)\n}\n`
+            : shape === 3
+              ? `${hdr}pub domain Qty = Int in 0..=100\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  let (x, y): (Qty, Int) = (a + a, 1)\n  y\n}\n`
+              : shape === 4
+                ? `${hdr}pub domain Qty = Int in 0..=100\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  let _: Array(Qty) = [a + a]\n  1\n}\n`
+                : shape === 5
+                  ? `${hdr}pub domain Qty = Int in 0..=100\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  let i: Array(Qty) = []\n  let r = Array.fold([1, 2], init: i, step: fn(acc, x) => [a + a])\n  Array.len(r)\n}\n`
+                  : `${hdr}pub domain Qty = Int in 0..=100\npub type QL = | Nil | Cons(Qty, QL)\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  let l: QL = Cons(a, Cons(a + a, Nil))\n  match l { Nil => 0, Cons(x, r) => 1, }\n}\n`;
       return { family: "nested-domain", modName, src, args: [vInt(n)] };
     }
     default: {

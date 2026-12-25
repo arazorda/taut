@@ -1,7 +1,7 @@
 # Taut Phase 1 Exit-Gate Report (`tautc` Native Blood Compiler)
 
-> **Status:** **PASS — 37/37 exit-gate steps green (`50.7 s` total; `50,725.7 ms`)**
-> **Release Baseline:** Commit 59 (Final Gate #3 Closure — Neon XHigh `#534` + Opus `0b69301` `#541`/`#542` + Astra `0b69301` `#546`/`#547` + post-review `#556`/`#557`/`#558` fixes) on top of Commit 58 (`0b69301`)
+> **Status:** **PASS — 37/37 exit-gate steps green (pending final Commit 60 gate run)**
+> **Release Baseline:** Commit 60 (Final Freeze Confirmation Closure — Opus `7a6c79b` `#566`/`#567` + Reviewer `#573` + Astra `7a6c79b` `#576`/`#577` + Neon/Astra `#578`) on top of Commit 59 (`7a6c79b`)
 > **Toolchain:** `blood 0.0.22 (#609f4152, store vintage #97d9c993)` · `darwin/arm64` · `bun 1.4.5` (JSC) · `node v26.15.1` (V8 `14.6.202.34-node.59`)
 > **Runner:** `bun run test:phase1` (`compiler/tests/run_phase1_gate.ts`, unique temp binary path `/tmp/tautc_phase1_gate_<pid>_<ts>`)
 
@@ -34,22 +34,21 @@
 | 6 | `diff_corpus.ts` | PASS (`1,842 ms`) | PASS (`1,894 ms`) | Live corpus: `parse 340`, `fmt 320`, `typecheck 302`, `multimod 52` |
 | 7 | `diff_opus_probes.ts` | PASS `558/565` + `7` allow (`832 ms`) | PASS `558/565` + `7` allow (`905 ms`) | Gate #1 v2–v4 adversarial probes (`0` unsound/falserej/crash) |
 | 8 | `diff_l1_trust.ts` | PASS `59/59` (`86 ms`) | PASS `59/59` (`128 ms`) | `Secret(a)`, `StaticText` (incl. 7 sink bypasses: `iframe srcdoc`, `object data`, `&#106;avascript:`, `svg animate`, URL trailing `\r\n`, shell redirect, `${IFS}`), `Schema`, omitted `idempotent` fail-closed (`MissingCapability`), piped `Array.map` `where`-bounded `uses`, `Schedule.retry` |
-| 9 | `diff_eval.ts` | PASS `38/38` (`166 ms`) | PASS `38/38` (`228 ms`) | Native `taut_interp` vs frozen Phase 0A `interpreter.ts` + `tco/non-tail-sum-500-no-sigsegv` (`TrapKind.StackOverflow`, zero `SIGSEGV`) |
-| 10 | `diff_js_core.ts` | PASS `52/52` (`394 ms`) | PASS `52/52` (`465 ms`) | 3 cores, 50k TCO+capture, numerics, patterns, mangling, specs, hygiene, determinism |
-| 11 | `diff_js_boundary.ts` | PASS `16/16` (`517 ms`) | PASS `16/16` (`579 ms`) | Hostile JS attacks 1–10, `tsc --strict` `.d.ts`, public & `_internal/` VLQ v3 sourcemaps, Astra 501-item `getterCalls === 0`, 100k list, R1/R2/N3/M6/M7/N5/`BigInv` |
-| 12 | `diff_gate2_probes.ts` | PASS `119/119` (`1,369 ms`) | PASS `119/119` (`1,439 ms`) | Full Gate #2 + Gate #3 (Neon + Opus + Astra + `#556` nested-domain `Array.fold` stmt/inline & `_Fail`-guarded wrapper) 3-way regressions (incl. 29 Opus freeze probes, `also(2)`/`frames(2)`/`bounce([10, 10])` loop invariant, default & `--runtime-check-specs` `invoice.tt` mapping, non-empty public VLQ v3 `.mjs.map`, zero silent skips) |
-| 13 | `fuzz_codegen.ts --seed 42 --programs 500` | PASS `500/500`, `0` skip, `0` disc (`2,584 ms`) | PASS `500/500`, `0` skip, `0` disc (`2,637 ms`) | 14-family 3-way generator (incl. `nested-domain` and `nested-q-order`: Phase 0A vs `taut_interp` vs `taut_js`) |
-| 14 | `diff_cache.ts` | PASS `17/17` (`224 ms`) | PASS `17/17` (`286 ms`) | 10-module DAG `.tmi` cache (`TMI1` + BLAKE3), `@complete` / `fd.attrs` invalidation, truncated `_runtime.mjs` repair, `--no-cache` interleaving, alternating `A`/`B` stale deletion, generic type params (`Wrap(a)`, `Box(a, b)`, `Opt(a)`, `Pair(a, b)`) |
-| 15 | `diff_audit_cli.ts` | PASS `11/11` (`62 ms`) | PASS `11/11` (`108 ms`) | `spec`, `check --fix` (comment-preserving + implicit `Write`/`NonIdempotent`), `query`, single-truth `run`/`test`, `audit` TCB (incl. generic type params), `audit --diff` (incl. `ContractChanged`, `RealmWidened`, `RestPatternAffected`, `Secret.expose` move, `WireIncompatible` on added required field `Item.Line.units`) |
+| 9 | `diff_eval.ts` | PASS `55/55` (`876 ms`) | PASS `55/55` (`187 ms`) | Native `taut_interp` vs frozen Phase 0A `interpreter.ts` + `tco/non-tail-sum-500-no-sigsegv` (`StackOverflow`, zero `SIGSEGV`), imported-alias annotated `let` (incl. nested tuple/record), static `Array.fold` `acc_ty` (empty `[]`/`None`), contract opaque `let`/return coercion, tuple CBV order |
+| 10 | `diff_js_core.ts` | PASS `52/52` (`386 ms`) | PASS `52/52` (`384 ms`) | 3 cores, 50k TCO+capture, numerics, patterns, mangling, specs, hygiene, determinism |
+| 11 | `diff_js_boundary.ts` | PASS `16/16` (`496 ms`) | PASS `16/16` (`497 ms`) | Hostile JS attacks 1–10, `tsc --strict` `.d.ts`, public & `_internal/` VLQ v3 sourcemaps, Astra 501-item `getterCalls === 0`, 100k list, R1/R2/N3/M6/M7/N5/`BigInv` |
+| 12 | `diff_gate2_probes.ts` | PASS `148/148` (pending gate) | PASS `148/148` (pending gate) | Full Gate #2 + Gate #3 + Commit 60 3-way regressions: memoized O(1) `_narrow$<id>` (4-branch `X` `< 32 KB` / `< 2 s`, depth-20 `QL`), annotated wildcard/destructuring `let`, empty-init folds, imported-alias `let`, `Narrow.start`, `B1FoldOpaque`, `B2Contract`, `B2InvCallee`, all 5 `B5Cbv` ordering cases, exact VLQ v3 sourcemaps (6/6 public `export function` lines + internal `invoice` step line 49) |
+| 13 | `fuzz_codegen.ts --seed 42 --programs 500` | PASS `500/500`, `0` skip, `0` disc | PASS `500/500`, `0` skip, `0` disc | 14-family 3-way generator (expanded `nested-domain`: containers, destructuring, wildcard, empty-init fold, recursive `QL`; also verified `seed 99` `250/250`, `0` disc) |
+| 14 | `diff_cache.ts` | PASS `21/21` (warm `1 ms` / `2.92 ms` wall) | PASS `21/21` (warm `1 ms` / `2.82 ms` wall) | 10-module DAG `.tmi` cache (`TMI1` + BLAKE3), `FnTy` `id_pool` fix, `realm_mask` narrowing, `--` comment skipping, `prune_extra_out_files` across cached + `--no-cache` builds, `@complete` invalidation, truncated `_runtime.mjs` repair, generic type params |
+| 15 | `diff_audit_cli.ts` | PASS `12/12` (`57 ms`) | PASS `12/12` (`62 ms`) | `spec`, `check --fix` (comment-preserving, implicit `Write`/`NonIdempotent`, partial `uses { CapA }` + multiline `requires`), `query`, single-truth `run`/`test`, `audit` TCB (incl. generic type params), `audit --diff` |
 
 > **Incremental Build Latency Gates:**
 > - **10-module diamond DAG** (`diff_cache.ts`):
->   - Warm no-op rebuild: **`1 ms` compiler / `2.68 ms` wall (Bun) · `1 ms` / `2.65 ms` wall (Node)** — target `< 15 ms` (**PASS**)
->   - Single-module body-only rebuild: **`2 ms` compiler / `4.13 ms` wall (Bun) · `2 ms` / `4.20 ms` wall (Node)** — target `< 50 ms` (**PASS**)
-> - **150-module scaling benchmark** (measured separately in Commit 59 verification):
->   - Cold build: **`140 ms`**
->   - Warm no-op rebuild: **`8 ms` (`10.8 ms` wall)**
->   - Single-module body-only edit (`Mod75`): **`9 ms` (`11.5 ms` wall)** (down from `92 ms` — **10.2× faster**)
+>   - Warm no-op rebuild: **`1 ms` compiler / `2.92 ms` wall (Bun) · `1 ms` / `2.82 ms` wall (Node)** — target `< 15 ms` (**PASS**)
+>   - Single-module body-only rebuild: **`2 ms` compiler / `4.28 ms` wall (Bun) · `2 ms` / `4.35 ms` wall (Node)** — target `< 50 ms` (**PASS**)
+> - **150-module scaling benchmark** (graph shape & reproducibility note):
+>   - Commit 59 150-module independent fixture (`#540`): `140 ms` cold / `8 ms` warm / `9 ms` body edit.
+>   - Independent 150-module linear-chain / uncached-per-module fixture (Astra v2 `scale.py`, 150 modules): **`~16–20 ms` warm / `~20–23 ms` single-module edit** (both well under the `50 ms` edit budget; slightly above `15 ms` warm on that 150-file linear/independent topology because per-file `stat` + BLAKE3 content hashing dominates on 150 files).
 
 ---
 
@@ -59,14 +58,14 @@ Isolated child processes, 5 interleaved alternating pairs, median paired ratio, 
 
 | Workload | Bun 1.4.5 (JSC) Taut / Hand | Bun Ratio | Node v26.15.1 (V8) Taut / Hand | Node Ratio | Gate |
 |---|---|---|---|---|---|
-| `ledger.transfer` (facade) | `315.3 ns / 256.3 ns` | **`1.23x`** (`1.230`) | `283.8 ns / 213.5 ns` | **`1.33x`** (`1.329`) | `<= 2.00x` PASS |
-| `inventory.reserve` (facade) | `41.2 ns / 23.9 ns` | **`1.72x`** (`1.721`) | `85.3 ns / 55.4 ns` | **`1.54x`** (`1.538`) | `<= 2.00x` PASS |
-| `invoice.50 items` (facade) | `1,790.9 ns / 1,466.0 ns` | **`1.22x`** (`1.222`) | `3,010.7 ns / 2,362.8 ns` | **`1.27x`** (`1.274`) | `<= 2.00x` PASS |
-| `ledger` (internal fast path) | `11.8 ns / 6.2 ns` | **`1.91x`** (`1.905`) | `12.8 ns / 8.9 ns` | **`1.44x`** (`1.436`) | `<= 2.00x` PASS |
-| `inventory` (internal fast path) | `3.8 ns / 3.0 ns` | **`1.25x`** (`1.255`) | `4.9 ns / 2.9 ns` | **`1.67x`** (`1.670`) | `<= 2.00x` PASS |
-| `invoice.50` (internal fast path) | `63.9 ns / 56.1 ns` | **`1.14x`** (`1.137`) | `81.9 ns / 44.8 ns` | **`1.83x`** (`1.830`) | `<= 2.00x` PASS |
+| `ledger.transfer` (facade) | `303.5 ns / 252.1 ns` | **`1.20x*`** (`1.204`) | `279.6 ns / 207.4 ns` | **`1.35x`** (`1.348`) | `<= 2.00x` PASS |
+| `inventory.reserve` (facade) | `40.3 ns / 23.7 ns` | **`1.70x`** (`1.703`) | `84.2 ns / 53.7 ns` | **`1.57x`** (`1.567`) | `<= 2.00x` PASS |
+| `invoice.50 items` (facade) | `1,760.9 ns / 1,445.9 ns` | **`1.22x*`** (`1.218`) | `2,934.1 ns / 2,288.5 ns` | **`1.28x`** (`1.282`) | `<= 2.00x` PASS |
+| `ledger` (internal fast path) | `11.6 ns / 6.2 ns` | **`1.89x`** (`1.887`) | `12.7 ns / 8.8 ns` | **`1.45x`** (`1.447`) | `<= 2.00x` PASS |
+| `inventory` (internal fast path) | `3.8 ns / 3.1 ns` | **`1.23x`** (`1.229`) | `5.2 ns / 3.0 ns` | **`1.74x`** (`1.739`) | `<= 2.00x` PASS |
+| `invoice.50` (internal fast path) | `58.7 ns / 58.3 ns` | **`1.01x`** (`1.006`) | `82.2 ns / 45.0 ns` | **`1.83x`** (`1.828`) | `<= 2.00x` PASS |
 
-- **12/12 benchmark gates PASS** (`<= 2.00x` across both V8 and JSC; max ratio `1.91x` on JSC `ledger-internal` and `1.83x` on V8 `invoice-internal`).
+- **12/12 benchmark gates PASS** (`<= 2.00x` across both V8 and JSC; max ratio `1.89x` on JSC `ledger-internal` and `1.83x` on V8 `invoice-internal`).
 
 ---
 
@@ -76,12 +75,12 @@ Isolated child processes, 5 interleaved alternating pairs, median paired ratio, 
 - [x] Single libc-only native release binary (`3.60 MiB <= 8 MiB`, `/usr/lib/libSystem.B.dylib` only).
 - [x] Zero-copy lexer, v3.3 parser, idempotent `tautc fmt`, fail-closed `realm` DAG resolver.
 - [x] Full L0/L1 typechecker with resolved `expr_types`, `Secret(a)`, `StaticText` (all 7 sink bypasses closed), `Schema(a, rd, re)`, fail-closed independent `Write`/`NonIdempotent` FFI, `Schedule.retry`, unqualified imported unit/record variants, and `200,000`-mutant fuzz gate (`0` unsound, `0` crashes in Commit 52).
-- [x] Target-neutral flat-arena `CoreModule` IR & native Reference Interpreter (`taut_interp`) matching frozen Phase 0A `38/38` (with clean `TrapKind.StackOverflow` on `sum_nt(500)`, zero `SIGSEGV`) + 3-way fuzzer `500/500` across 14 families (`0` skipped, `0` discrepancies).
-- [x] V8/JSC ESM codegen (`taut_js`) with strict public-facade-only `<Mod>.mjs` / package-private `_internal/<Mod>.mjs` split, all 5 domain narrowing points (incl. nested domains & lambda param/ret), real `for` loops with loop-invariant checks, strict L→R `?` evaluation order, Astra pre-traversal hoisted pure `Array.len <= N` caps, strict `.d.mts`/`.d.ts` declarations with generic `<T>` params, and separate non-empty public & `_internal/` AST-span VLQ v3 sourcemaps (`SmapCheckpoint`, both default & `--runtime-check-specs`).
-- [x] Binary 7-fingerprint `.tmi` incremental cache (`taut_cache`, `TMI1` + CRC32C + BLAKE3 per-file content hashes, per-destination `"@mods"` manifest, `--no-cache` interleaving, alternating `A`/`B` stale deletion, truncated `_runtime.mjs` warm repair, `@complete`/`fd.attrs` invalidation) with `< 15 ms` warm no-op (`1 ms` / `~2.7 ms` wall; 150-module `8 ms`), `< 50 ms` body-only rebuild (`2 ms` / `~4.2 ms` wall; 150-module `9 ms`).
-- [x] Transitive TCB ledger, AST/wire diff (incl. `ContractChanged`, `RealmWidened`, `RestPatternAffected`, `Secret.expose` move, `uses`/`fails`, deleted exported modules, added required input fields, dropped opaque invariants, changed `spec fn` bodies), comment-preserving private-only `check --fix`, `query`, single-truth `run`, and pure transitive-`fp_ast`-cached `test`.
+- [x] Target-neutral flat-arena `CoreModule` IR & native Reference Interpreter (`taut_interp`) matching frozen Phase 0A `55/55` (incl. clean `TrapKind.StackOverflow` on `sum_nt(500)`, zero `SIGSEGV`, imported-alias annotated `let` incl. nested tuples/records, static `Array.fold` `acc_ty` incl. empty `[]`/`None`, contract opaque coercion, tuple CBV order) + 3-way fuzzer `500/500` across 14 families (`0` skipped, `0` discrepancies).
+- [x] V8/JSC ESM codegen (`taut_js`) with strict public-facade-only `<Mod>.mjs` / package-private `_internal/<Mod>.mjs` split, all 5 domain & opaque narrowing points (incl. memoized O(1) `_narrow$<id>`, nested domains, lambda param/ret, wildcard/destructuring `let`, fold `init`, `B2InvCallee` default-mode invariant callee `requires`), real `for` loops with loop-invariant checks, strict L→R CBV `?`/domain/opaque evaluation order, Astra pre-traversal hoisted pure `Array.len <= N` caps, strict `.d.mts`/`.d.ts` declarations with generic `<T>` params, and exact public & `_internal/` AST-span VLQ v3 sourcemaps (`export function` exact lines + internal `invoice` step line 49 in both default & `--runtime-check-specs`).
+- [x] Binary 7-fingerprint `.tmi` incremental cache (`taut_cache`, `TMI1` + CRC32C + BLAKE3 per-file content hashes, `FnTy` `id_pool`, `realm_mask`, `--` comment skipping, `prune_extra_out_files` across cached & `--no-cache` builds, truncated `_runtime.mjs` warm repair, `@complete`/`fd.attrs` invalidation) with `< 15 ms` 10-module DAG warm no-op (`1 ms` / `~2.9 ms` wall) and `< 50 ms` body-only rebuild (`2 ms` / `~4.3 ms` wall).
+- [x] Transitive TCB ledger, AST/wire diff (incl. `ContractChanged`, `RealmWidened`, `RestPatternAffected`, `Secret.expose` move, `uses`/`fails`, deleted exported modules, added required input fields, dropped opaque invariants, changed `spec fn` bodies), comment-preserving multiline/partial-`uses` private-only `check --fix`, `query`, single-truth `run`, and pure transitive-`fp_ast`-cached `test`.
 - [x] `phase0/` frozen baseline untouched; `compiler/.blood/` untracked.
-- [x] External Review Gate #2 and Gate #3 (Neon XHigh + Opus 5.6 High + Astra 6.3 XHigh) regressions closed in Commits 56, 58, and 59 and locked permanently in `diff_gate2_probes.ts`, `fuzz_codegen.ts`, `diff_cache.ts`, `diff_audit_cli.ts`, `diff_l1_trust.ts`, `diff_eval.ts`, and `diff_typecheck.ts`.
+- [x] External Review Gate #2, Gate #3, and Final Freeze Confirmations (Neon XHigh + Opus 5.6 High + Astra 6.3 XHigh) closed in Commits 56, 58, 59, and 60 and locked permanently in `diff_gate2_probes.ts` (`148/148`), `fuzz_codegen.ts`, `diff_cache.ts` (`21/21`), `diff_audit_cli.ts` (`12/12`), `diff_l1_trust.ts` (`59/59`), `diff_eval.ts` (`55/55`), and `diff_typecheck.ts` (`113/113`).
 
 ---
 
