@@ -6,8 +6,10 @@ import {
   ReferenceInterpreter,
   runModuleFn,
   runProgramFn,
+  V_UNIT,
   vArray,
   vBool,
+  vDecimal53,
   vDomain,
   vFiniteFloat,
   vInt,
@@ -17,6 +19,7 @@ import {
   vText,
   vTuple,
   vVariant,
+  vWrapInt32,
   type ArrayBuilderVal,
   type TautValue,
 } from "../src/interpreter.ts";
@@ -1111,5 +1114,592 @@ pub fn build_three() -> Array(Int) = {
     expect(bVal.builder.len).toBe(1);
     expect(bVal.builder.finish()).toEqual([vInt(1)]);
     expectTrap(() => bVal.builder.push(vInt(2)), "BuilderFinished");
+  });
+});
+
+// ============================================================================
+// 11. Hardening #59: B1–B5 Soundness, Majors 1–7, & P1/P2 Stress/Perf
+// ============================================================================
+
+describe("Hardening #59: B1–B5 soundness, Majors 1–7, & P1/P2 perf", () => {
+  test("B1: lambda/closure & Array.fold coerce params and return values (domains & opaques)", () => {
+    const modFoldDom = compileAndCheck(`
+module H59.B1FoldDom
+level L3
+realm shared
+import Core.Array
+
+pub domain D = Int in 0..=10
+
+pub fn f(xs: Array(D)) -> D = {
+  Array.fold(xs, init: 0, step: fn(acc: D, x: D) => acc - x)
+}
+`);
+    expectTrap(
+      () =>
+        runModuleFn(modFoldDom, "f", [
+          vArray([vDomain("H59.B1FoldDom", "D", vInt(2))]),
+        ]),
+      "DomainBoundViolation",
+    );
+
+    const modFoldOpaque = compileAndCheck(`
+module H59.B1FoldOpaque
+level L3
+realm shared
+import Core.Array
+import Core.Text
+
+pub opaque type Id = Text
+  invariant !Text.is_empty(self)
+
+pub fn f() -> Id = {
+  Array.fold([1], init: "", step: fn(acc: Id, _: Int) => acc)
+}
+
+pub fn ret_bad() -> Id = {
+  let g: fn(Text) -> Id = fn(s: Text) => s
+  g("")
+}
+
+pub fn abandoned() -> Int = {
+  let g: fn(Text) -> Id = fn(s: Text) => s
+  let _ = g("")
+  1
+}
+`);
+    expectTrap(() => runModuleFn(modFoldOpaque, "f", []), "InvariantViolation");
+    expectTrap(() => runModuleFn(modFoldOpaque, "ret_bad", []), "InvariantViolation");
+    expectTrap(() => runModuleFn(modFoldOpaque, "abandoned", []), "InvariantViolation");
+
+    const modLamTuple = compileAndCheck(`
+module H59.B1LamTuple
+level L3
+realm shared
+
+pub domain D = Int in 0..=10
+
+pub fn tuple_ret(x: D) -> Int = {
+  let g: fn(D) -> (D, Int) = fn(a: D) => (a + a, 1)
+  let (_, n) = g(x)
+  n
+}
+
+pub fn param_hide(x: D) -> Int = {
+  let g: fn(D) -> Int = fn(_: D) => 1
+  g(x + x)
+}
+`);
+    expectTrap(
+      () => runModuleFn(modLamTuple, "tuple_ret", [vDomain("H59.B1LamTuple", "D", vInt(8))]),
+      "DomainBoundViolation",
+    );
+    expectTrap(
+      () => runModuleFn(modLamTuple, "param_hide", [vDomain("H59.B1LamTuple", "D", vInt(8))]),
+      "DomainBoundViolation",
+    );
+  });
+
+  test("B2: contract mode enforces struct/ADT/domain/opaque/let invariants & bounds while keeping arithmetic unbounded", () => {
+    const modContract = compileAndCheck(`
+module H59.B2Contract
+level L3
+realm shared
+import Core.Text
+
+pub domain D = Int in 0..=10
+pub domain Even = Int in 0..=10
+  invariant self % 2 == 0
+pub opaque type Id = Text
+  invariant !Text.is_empty(self)
+
+pub struct S { id: Id }
+pub struct BoxD { d: D }
+pub struct ArrD { xs: Array(D) }
+pub type Wrap = | W(D)
+
+pub fn bad_struct_opaque() -> Int
+  ensures {
+    let _ = S { id: "" }
+    true
+  }
+= 1
+
+pub fn bad_struct_array(x: D) -> Int
+  ensures {
+    let _ = ArrD { xs: [x + x] }
+    true
+  }
+= 1
+
+pub fn bad_struct_direct(x: D) -> Int
+  ensures {
+    let _ = BoxD { d: x + x }
+    true
+  }
+= 1
+
+pub fn bad_ctor(x: D) -> Int
+  ensures {
+    let _ = W(x + x)
+    true
+  }
+= 1
+
+pub fn bad_domain_fn(x: D) -> Int
+  ensures {
+    let _ = D.from_int(x + x)
+    true
+  }
+= 1
+
+pub fn bad_domain_inv_fn() -> Int
+  ensures {
+    let _ = Even.from_int(3)
+    true
+  }
+= 1
+
+pub fn bad_let_opaque() -> Int
+  ensures {
+    let _: Id = ""
+    true
+  }
+= 1
+
+pub fn bad_let_domain(x: D) -> Int
+  ensures {
+    let y: D = x + x
+    y == y
+  }
+= 1
+
+pub fn good_struct_opaque() -> S
+  ensures match outcome { Ok(s) => s == S { id: "x" }, Fail(_) => false }
+= S { id: "x" }
+
+pub fn unbounded_mid(x: Int) -> Int
+  ensures match outcome { Ok(r) => (x + x) - x == r, Fail(_) => false }
+= x
+`);
+    const d8 = vDomain("H59.B2Contract", "D", vInt(8));
+    expectTrap(() => runModuleFn(modContract, "bad_struct_opaque", []), "InvariantViolation");
+    expectTrap(() => runModuleFn(modContract, "bad_struct_array", [d8]), "DomainBoundViolation");
+    expectTrap(() => runModuleFn(modContract, "bad_struct_direct", [d8]), "DomainBoundViolation");
+    expectTrap(() => runModuleFn(modContract, "bad_ctor", [d8]), "DomainBoundViolation");
+    expectTrap(() => runModuleFn(modContract, "bad_domain_fn", [d8]), "DomainBoundViolation");
+    expectTrap(() => runModuleFn(modContract, "bad_domain_inv_fn", []), "InvariantViolation");
+    expectTrap(() => runModuleFn(modContract, "bad_let_opaque", []), "InvariantViolation");
+    expectTrap(() => runModuleFn(modContract, "bad_let_domain", [d8]), "DomainBoundViolation");
+    expect(runModuleFn(modContract, "good_struct_opaque", [])).toEqual({
+      ok: true,
+      value: vStruct("H59.B2Contract", "S", {
+        id: vOpaque("H59.B2Contract", "Id", vText("x")),
+      }),
+    });
+    expect(runModuleFn(modContract, "unbounded_mid", [vInt(9_007_199_254_740_991)])).toEqual({
+      ok: true,
+      value: vInt(9_007_199_254_740_991),
+    });
+
+    // Struct invariant callee requires fires even when checkContracts: false
+    const modInvCallee = compileAndCheck(`
+module H59.B2InvCallee
+level L3
+realm shared
+
+pub fn g(n: Int) -> Bool
+  requires n > 0
+= n > 0
+
+pub struct S { n: Int }
+  invariant g(n: self.n)
+
+pub fn mk(n: Int) -> S = S { n: n }
+`);
+    expectTrap(
+      () => runModuleFn(modInvCallee, "mk", [vInt(0)], { checkContracts: false }),
+      "PreconditionViolation",
+    );
+    expectTrap(
+      () => runModuleFn(modInvCallee, "mk", [vInt(0)], { checkContracts: true }),
+      "PreconditionViolation",
+    );
+  });
+
+  test("B3: TCO preserves closure capture per iteration and discharges every tail-call ensures frame LIFO", () => {
+    const modCapture = compileAndCheck(`
+module H59.B3Capture
+level L3
+realm shared
+
+pub fn loop_cap(n: Int, f: fn() -> Int) -> Int = {
+  if n == 0 {
+    f()
+  } else {
+    loop_cap(n: n - 1, f: fn() => n)
+  }
+}
+
+pub fn run() -> Int = loop_cap(n: 3, f: fn() => 99)
+`);
+    expect(runModuleFn(modCapture, "run", [])).toEqual({ ok: true, value: vInt(1) });
+
+    // TCO ensures frame check on Ok return
+    const modTcoEnsures = compileAndCheck(`
+module H59.B3TcoEnsures
+level L3
+realm shared
+
+pub fn f(n: Int) -> Int
+  ensures match outcome { Ok(r) => r == n, Fail(_) => false }
+= {
+  if n == 0 { 0 } else { f(n: n - 1) }
+}
+`);
+    expectTrap(() => runModuleFn(modTcoEnsures, "f", [vInt(2)]), "PostconditionViolation");
+
+    // TCO ensures frame check on Fail return
+    const modTcoFail = compileAndCheck(`
+module H59.B3TcoFail
+level L3
+realm shared
+
+pub error Boom = | Boom
+
+pub fn f(n: Int) -> Int
+  fails Boom
+  ensures match outcome { Ok(_) => true, Fail(_) => n == 0 }
+= {
+  if n == 0 { fail Boom } else { f(n: n - 1)? }
+}
+`);
+    expectTrap(() => runModuleFn(modTcoFail, "f", [vInt(2)]), "PostconditionViolation");
+  });
+
+  test("B4: WrapInt32 stays exact 32-bit wrapping in contracts (never promoted to MathInt)", () => {
+    const modWrap = compileAndCheck(`
+module H59.B4Wrap
+level L3
+realm shared
+
+pub fn wrap_post(x: WrapInt32) -> WrapInt32
+  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
+= x + 1
+
+pub fn wrap_req(x: WrapInt32) -> WrapInt32
+  requires x + 1 > x
+= x
+
+pub fn wrap_lit() -> WrapInt32 = 4294967295
+`);
+    expect(runModuleFn(modWrap, "wrap_post", [vWrapInt32(2_147_483_647)])).toEqual({
+      ok: true,
+      value: vWrapInt32(-2_147_483_648),
+    });
+    expectTrap(
+      () => runModuleFn(modWrap, "wrap_req", [vWrapInt32(2_147_483_647)]),
+      "PreconditionViolation",
+    );
+    expect(runModuleFn(modWrap, "wrap_lit", [])).toEqual({
+      ok: true,
+      value: vWrapInt32(-1),
+    });
+  });
+
+  test("B5: strict left-to-right call-by-value coerces each arg BEFORE evaluating subsequent args", () => {
+    const modCbv = compileAndCheck(`
+module H59.B5Cbv
+level L3
+realm shared
+import Core.Text
+
+pub domain D = Int in 0..=10
+pub opaque type Id = Text
+  invariant !Text.is_empty(self)
+pub error Boom = | Boom
+
+pub fn take_id(id: Id, n: Int) -> Int = n
+pub fn take_d(d: D, n: Int) -> Int = n
+pub fn bad_fail() -> Int fails Boom = { fail Boom }
+
+pub fn test_opaque_div0() -> Int = take_id(id: "", n: 1 / 0)
+pub fn test_opaque_fail() -> Int fails Boom = take_id(id: "", n: bad_fail()?)
+pub fn test_domain_div0(x: D) -> Int = take_d(d: x + x, n: 1 / 0)
+pub fn test_tuple_div0(x: D) -> (D, Int) = (x + x, 1 / 0)
+pub fn test_try_order() -> Int = {
+  try take_id(id: "", n: bad_fail()?)
+  catch { Boom => 99 }
+}
+`);
+    const d8 = vDomain("H59.B5Cbv", "D", vInt(8));
+    expectTrap(() => runModuleFn(modCbv, "test_opaque_div0", []), "InvariantViolation");
+    expectTrap(() => runModuleFn(modCbv, "test_opaque_fail", []), "InvariantViolation");
+    expectTrap(() => runModuleFn(modCbv, "test_domain_div0", [d8]), "DomainBoundViolation");
+    expectTrap(() => runModuleFn(modCbv, "test_tuple_div0", [d8]), "DomainBoundViolation");
+    expectTrap(() => runModuleFn(modCbv, "test_try_order", []), "InvariantViolation");
+  });
+
+  test("Majors 1–7: pipe-?, pipe/bool/contract TCO, forward top-level let, opaque unwrap, piped measures, entry validation, guard-if Unit", () => {
+    const modMajors = compileAndCheck(`
+module H59.Majors
+level L3
+realm shared
+import Core.Array
+import Core.Text
+
+pub domain D = Int in 0..=10
+pub domain E = Int in 0..=10
+pub opaque type Flag = Bool
+  invariant self == true || self == false
+pub opaque type OInt = Int
+  invariant self >= 0
+
+pub error Boom = | Boom
+
+pub let a: Int = b + 1
+pub let b: Int = 41
+
+pub fn read_a() -> Int = a
+
+pub fn fallible_id(_ x: Int) -> Int fails Boom = x
+
+pub fn pipe_q() -> Int fails Boom = 1 |> fallible_id()?
+
+pub fn pipe_tco(n: Int) -> Int = {
+  if n == 0 { 42 } else { (n - 1) |> pipe_tco }
+}
+
+pub fn bool_tco(n: Int) -> Bool = {
+  if n == 0 { true } else { true && bool_tco(n: n - 1) }
+}
+
+pub fn contract_tco_helper(n: Int) -> Int = {
+  if n == 0 { 0 } else { contract_tco_helper(n: n - 1) }
+}
+
+pub fn contract_tco(n: Int) -> Int
+  ensures match outcome { Ok(r) => r == contract_tco_helper(n: n), Fail(_) => false }
+= 0
+
+pub fn opaque_if(flag: Flag, x: OInt) -> Int = {
+  let n: Int = x
+  if flag { n + 1 } else { 0 }
+}
+
+pub fn opaque_ret(x: OInt) -> Int = x
+
+pub fn piped_measures(xs: Array(D)) -> D
+  ensures match outcome {
+    Ok(r) =>
+      r == (xs |> Array.sum_by(fn(x: D) => x))
+      && r == (xs |> Array.prefix_sum_by(Array.len(xs), fn(x: D) => x)),
+    Fail(_) => false,
+  }
+= {
+  Array.fold(xs, init: 0, step: fn(acc: D, x: D) => acc + x)
+}
+
+pub fn guard_unit(c: Bool) -> ()
+  ensures match outcome { Ok(r) => r == (), Fail(_) => false }
+= {
+  if c { 1 }
+}
+
+pub fn check_d(d: D) -> D = d
+pub fn check_dec(d: Decimal53(2)) -> Decimal53(2) = d
+`);
+    // Major 3: forward top-level let
+    expect(runModuleFn(modMajors, "read_a", [])).toEqual({ ok: true, value: vInt(42) });
+    // Major 1: 1 |> mk_fn()?
+    expect(runModuleFn(modMajors, "pipe_q", [])).toEqual({ ok: true, value: vInt(1) });
+    // Major 2: 100k pipe TCO, bool TCO, contract TCO
+    expect(runModuleFn(modMajors, "pipe_tco", [vInt(100_000)], { checkContracts: false })).toEqual({
+      ok: true,
+      value: vInt(42),
+    });
+    expect(runModuleFn(modMajors, "bool_tco", [vInt(100_000)], { checkContracts: false })).toEqual({
+      ok: true,
+      value: vBool(true),
+    });
+    expect(runModuleFn(modMajors, "contract_tco", [vInt(100_000)], { checkContracts: true })).toEqual({
+      ok: true,
+      value: vInt(0),
+    });
+    // Major 4: opaque unwrapping in `if` & arithmetic
+    expect(
+      runModuleFn(modMajors, "opaque_if", [
+        vOpaque("H59.Majors", "Flag", vBool(true)),
+        vOpaque("H59.Majors", "OInt", vInt(41)),
+      ]),
+    ).toEqual({ ok: true, value: vInt(42) });
+    // Major 5: piped Array.sum_by & Array.prefix_sum_by (both non-empty & empty typedZero!)
+    const d1 = vDomain("H59.Majors", "D", vInt(1));
+    const d0 = vDomain("H59.Majors", "D", vInt(0));
+    expect(runModuleFn(modMajors, "piped_measures", [vArray([d1])])).toEqual({
+      ok: true,
+      value: d1,
+    });
+    expect(runModuleFn(modMajors, "piped_measures", [vArray([])])).toEqual({
+      ok: true,
+      value: d0,
+    });
+    // Major 6: strict entry validation (domain mismatch, scale mismatch)
+    expectTrap(
+      () => runModuleFn(modMajors, "check_d", [vDomain("H59.Majors", "E", vInt(1))]),
+      "DomainMismatch",
+    );
+    expectTrap(
+      () => runModuleFn(modMajors, "check_dec", [vDecimal53(100, 3)]),
+      "ScaleMismatch",
+    );
+    // Major 7: guard-form `if` without `else` evaluates to Unit
+    expect(runModuleFn(modMajors, "guard_unit", [vBool(true)])).toEqual({
+      ok: true,
+      value: V_UNIT,
+    });
+    expect(runModuleFn(modMajors, "guard_unit", [vBool(false)])).toEqual({
+      ok: true,
+      value: V_UNIT,
+    });
+  });
+
+  test("Perf P1: 500-item invoice.tt with contracts, depth-17 shared DAGs, and 20,000-node linked lists", () => {
+    // 1. 500-item invoice.tt with checkContracts: true (incremental prefix_sum_by cache)
+    const invChecked = loadCore("invoice.tt");
+    const lines500 = vArray(
+      Array.from({ length: 500 }, (_, i) =>
+        vStruct("Billing.Invoice", "LineItem", {
+          sku: vText(`SKU-${i}`),
+          qty: vDomain("Billing.Invoice", "Qty", vInt(2)),
+          unit_price: vDomain("Billing.Invoice", "UnitPrice", vDecimal53(150, 2)),
+        }),
+      ),
+    );
+    const taxRate = vDomain("Billing.Invoice", "TaxRate", vDecimal53(875, 4));
+    const invOut = runModuleFn(invChecked, "compute_totals", [lines500, taxRate], {
+      checkContracts: true,
+    });
+    expect(invOut.ok).toBe(true);
+    if (invOut.ok && invOut.value.kind === "Struct") {
+      expect(invOut.value.fields.get("subtotal")).toEqual(
+        vDomain("Billing.Invoice", "InvoiceUsd", vDecimal53(150_000, 2)),
+      );
+      expect(invOut.value.fields.get("tax")).toEqual(
+        vDomain("Billing.Invoice", "InvoiceUsd", vDecimal53(13_125, 2)),
+      );
+      expect(invOut.value.fields.get("grand_total")).toEqual(
+        vDomain("Billing.Invoice", "InvoiceUsd", vDecimal53(163_125, 2)),
+      );
+    }
+
+    // 2. Two distinct depth-17 shared binary DAGs (131,072 paths each)
+    const dagMod = compileAndCheck(`
+module H59.Dag
+level L3
+realm shared
+
+pub type Tree = | Leaf(Int) | Node(Tree, Tree)
+
+pub fn same(a: Tree, b: Tree) -> Bool
+  ensures match outcome { Ok(r) => r == (a == b), Fail(_) => false }
+= a == b
+`);
+    const mkDag = (depth: number): TautValue => {
+      let node: TautValue = vVariant("H59.Dag", "Tree", "Leaf", {
+        kind: "Tuple",
+        args: [vInt(1)],
+      });
+      for (let i = 0; i < depth; i++) {
+        node = vVariant("H59.Dag", "Tree", "Node", { kind: "Tuple", args: [node, node] });
+      }
+      return node;
+    };
+    const tDag0 = performance.now();
+    const dagOut = runModuleFn(dagMod, "same", [mkDag(17), mkDag(17)], { checkContracts: true });
+    const tDag1 = performance.now();
+    expect(dagOut).toEqual({ ok: true, value: vBool(true) });
+    expect(tDag1 - tDag0).toBeLessThan(250);
+
+    // 3. Two distinct 20,000-node deep linked lists (zero JS stack overflow)
+    const listMod = compileAndCheck(`
+module H59.List
+level L3
+realm shared
+
+pub type List = | Nil | Cons(Int, List)
+
+pub fn same_list(a: List, b: List) -> Bool
+  ensures match outcome { Ok(r) => r == (a == b), Fail(_) => false }
+= a == b
+`);
+    const mkList = (n: number): TautValue => {
+      let cur: TautValue = vVariant("H59.List", "List", "Nil", { kind: "Nullary" });
+      for (let i = 0; i < n; i++) {
+        cur = vVariant("H59.List", "List", "Cons", { kind: "Tuple", args: [vInt(i), cur] });
+      }
+      return cur;
+    };
+    const listOut = runModuleFn(listMod, "same_list", [mkList(20_000), mkList(20_000)], {
+      checkContracts: true,
+    });
+    expect(listOut).toEqual({ ok: true, value: vBool(true) });
+  });
+
+  test("Follow-up #64: prefix_sum_by cache skips inner invariant let bindings & WrapInt32 wide switch (>= 8 arms)", () => {
+    // 1. Inner `let k = i` captured by prefix_sum_by lambda inside Array.fold invariant MUST NOT reuse stale sum!
+    const modPrefixLet = compileAndCheck(`
+module H64.PrefixLet
+level L3
+realm shared
+import Core.Array
+
+pub fn sum_with_inner_let(xs: Array(Int)) -> Int = {
+  Array.fold(
+    xs,
+    init: 0,
+    invariant (i, acc) => {
+      let k = i
+      Array.prefix_sum_by(xs, i, fn(x: Int) => x + k) == acc + i * i
+    },
+    step: fn(acc: Int, x: Int) => acc + x,
+  )
+}
+`);
+    expect(
+      runModuleFn(modPrefixLet, "sum_with_inner_let", [vArray([vInt(10), vInt(20), vInt(30)])], {
+        checkContracts: true,
+      }),
+    ).toEqual({ ok: true, value: vInt(60) });
+
+    // 2. Wide WrapInt32 switch (>= 8 branches) canonicalizes 4294967295 to -1 in fast index
+    const modWideWrap = compileAndCheck(`
+module H64.WideWrap
+level L3
+realm shared
+
+pub fn wide_wrap(x: WrapInt32) -> Int = {
+  match x {
+    0 => 0,
+    1 => 1,
+    2 => 2,
+    3 => 3,
+    4 => 4,
+    5 => 5,
+    6 => 6,
+    7 => 7,
+    4294967295 => 99,
+    _ => -1,
+  }
+}
+`);
+    expect(runModuleFn(modWideWrap, "wide_wrap", [vWrapInt32(-1)])).toEqual({
+      ok: true,
+      value: vInt(99),
+    });
+    expect(runModuleFn(modWideWrap, "wide_wrap", [vWrapInt32(5)])).toEqual({
+      ok: true,
+      value: vInt(5),
+    });
   });
 });

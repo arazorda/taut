@@ -5,17 +5,16 @@
  * Authoritative operational semantics for Taut v3.3's core pure subset:
  * - Consumes `CheckedModule` / `CheckedProgram` from `typecheck.ts` and the shared typed
  *   `DecisionTree` from `patterns.ts` (zero duplicated pattern-matching logic).
- * - Strict left-to-right call-by-value evaluation using exact `numerics.ts` & `primitives.ts`.
- * - Nominal `domain` arithmetic (`D~` unnarrowed intermediates checked for base rep overflow;
- *   nominal `lo..=hi` + `DomainDecl.invariants` checked at narrowing obligations, `Domain.from_*`,
- *   and recursive container coercion), plus `struct` & `opaque type` invariants checked on every
- *   construction/update and validated recursively across containers & ADT/Error payloads.
- * - Guaranteed self-tail-call loop (`while (true)`, O(1) JS stack depth on 100k+ tail calls,
- *   zero-alloc scope reuse & fast-path 53-bit literals).
- * - Typed `fail` / `?` / `try ... catch` separate from `TautTrap` defects.
- * - Unbounded `MathInt` / `MathDecimal(s)` contract evaluator (`requires`, `ensures`,
- *   `invariant`, `Array.fold` hoisted inline `invariant`, `Array.sum_by`, `Array.prefix_sum_by`)
- *   with path-sensitive short-circuit evaluation, callee `requires`, and WD domain checks.
+ * - Strict left-to-right CBV evaluation with immediate per-argument coercion before evaluating
+ *   subsequent arguments, typed closure param/return coercion, and exact `numerics.ts`/`primitives.ts`.
+ * - Nominal `domain` arithmetic (`D~` unnarrowed intermediates; nominal `lo..=hi` + `DomainDecl.invariants`
+ *   at narrowing points), `struct` & `opaque` invariants checked at construction/update and validated
+ *   iteratively with DAG memoization across nested containers & ADT/Error payloads.
+ * - Guaranteed O(1)-stack self-tail-call loop across `if`/`match`/`?`/`|>`/`&&`/`||` AND inside
+ *   contracts, with closure-safe frame allocation and explicit heap `ensures` stack discharge.
+ * - Contract evaluator using unbounded `MathInt`/`MathDecimal(s)`, 32-bit wrapping `WrapInt32`,
+ *   recursive nominal contract construction (`coerceToContractNominal`), path-sensitive guards,
+ *   and incremental O(1)-amortized `Array.prefix_sum_by` caching inside `Array.fold` invariants.
  */
 
 import {
@@ -137,6 +136,8 @@ import {
 import {
   type AccessPath,
   type CompiledMatch,
+  type DecisionBranch,
+  type DecisionSwitch,
   type DecisionTree,
   type DomainTy,
   type SwitchTest,
@@ -173,6 +174,8 @@ export interface ClosureVal {
   readonly fnDecl: FnDecl | null;
   readonly lambdaExpr: LambdaExpr | null;
   readonly params: readonly string[];
+  readonly paramTypes: readonly Ty[] | null;
+  readonly returnType: Ty | null;
   readonly body: Expr;
   readonly env: RuntimeEnv;
   readonly builtinFn?: (args: readonly TautValue[], inContract: boolean) => TautValue;
@@ -331,7 +334,7 @@ export function vRoundingMode(mode: RoundingMode): TautValue {
 }
 
 // ============================================================================
-// Internal Signals, Type Helpers & Environments
+// Internal Signals, Type Helpers, Caches & Environments
 // ============================================================================
 
 class TautFailSignal {
@@ -373,6 +376,11 @@ class RuntimeEnv {
   }
 }
 
+interface PrefixSumCacheEntry {
+  readonly elements: readonly TautValue[];
+  readonly prefixSums: TautValue[];
+}
+
 interface LoadedModule {
   readonly checked: CheckedModule;
   readonly fnsByName: ReadonlyMap<string, FnDecl>;
@@ -382,6 +390,7 @@ interface LoadedModule {
   readonly importedByFullPath: ReadonlyMap<string, string>;
   readonly importedByLeaf: ReadonlyMap<string, string | null>;
   readonly topValues: Map<string, TautValue>;
+  readonly topEvalState: Map<string, "visiting" | "done">;
 }
 
 interface EvalCtx {
@@ -389,10 +398,65 @@ interface EvalCtx {
   readonly inContract: boolean;
   readonly selfFn: FnDecl | null;
   readonly tryDepth: number;
+  readonly prefixCache: Map<string, PrefixSumCacheEntry> | null;
+  readonly foldBaseEnv: RuntimeEnv | null;
 }
 
 function domainKey(moduleName: string, name: string): string {
   return `${moduleName}.${name}`;
+}
+
+function tyMemoKey(ty: Ty): string {
+  switch (ty.kind) {
+    case "Int":
+    case "Int32":
+    case "WrapInt32":
+    case "BigInt":
+    case "Float64":
+    case "FiniteFloat":
+    case "Bool":
+    case "Text":
+    case "Unit":
+    case "Never":
+    case "RoundingMode":
+      return ty.kind;
+    case "Decimal53":
+      return `D53:${ty.scale}`;
+    case "DecimalBig":
+      return `DB:${ty.scale}`;
+    case "Domain":
+      return `Dom:${ty.moduleName}.${ty.name}:${ty.unnarrowed ? "u" : "n"}`;
+    case "Opaque":
+      return ty.args.length === 0
+        ? `Op:${ty.moduleName}.${ty.name}`
+        : `Op:${ty.moduleName}.${ty.name}(${ty.args.map(tyMemoKey).join(",")})`;
+    case "Struct":
+      return ty.args.length === 0
+        ? `St:${ty.moduleName}.${ty.name}`
+        : `St:${ty.moduleName}.${ty.name}(${ty.args.map(tyMemoKey).join(",")})`;
+    case "Adt":
+      return ty.args.length === 0
+        ? `Adt:${ty.moduleName}.${ty.name}`
+        : `Adt:${ty.moduleName}.${ty.name}(${ty.args.map(tyMemoKey).join(",")})`;
+    case "Error":
+      return `Err:${ty.moduleName}.${ty.name}`;
+    case "ErrorSet":
+      return `ES:${ty.errors.map((e) => `${e.moduleName}.${e.name}`).join("|")}`;
+    case "Array":
+      return `Arr(${tyMemoKey(ty.element)})`;
+    case "Tuple":
+      return `Tup(${ty.elements.map(tyMemoKey).join(",")})`;
+    case "Record": {
+      const keys = [...ty.fields.keys()].sort();
+      return `Rec(${keys.map((k) => `${k}:${tyMemoKey(ty.fields.get(k)!)}`).join(",")})`;
+    }
+    case "Fn":
+      return `Fn(${ty.params.map(tyMemoKey).join(",")})->${tyMemoKey(ty.returnType)}`;
+    case "TypeVar":
+      return `TV:${ty.name}`;
+    case "Secret":
+      return `Sec(${tyMemoKey(ty.inner)})`;
+  }
 }
 
 function substituteTy(ty: Ty, subst: ReadonlyMap<string, Ty>): Ty {
@@ -468,8 +532,216 @@ function tyMayNeedCoercion(ty: Ty): boolean {
   }
 }
 
-// Memoized parsed decimal coefficients for DecisionTree SwitchTest nodes
+/** Checks whether an expression contains any `LambdaExpr` (used for capture-safe TCO frame reuse). */
+const fnHasLambdaCache = new WeakMap<FnDecl, boolean>();
+
+function exprContainsLambda(expr: Expr): boolean {
+  const stack: Expr[] = [expr];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    switch (cur.kind) {
+      case "LambdaExpr":
+        return true;
+      case "ParenExpr":
+        stack.push(cur.inner);
+        break;
+      case "UnaryExpr":
+        stack.push(cur.operand);
+        break;
+      case "BinaryExpr":
+        stack.push(cur.left, cur.right);
+        break;
+      case "PipeExpr":
+        stack.push(cur.left, cur.right);
+        break;
+      case "FieldExpr":
+      case "TupleIndexExpr":
+      case "AwaitExpr":
+      case "TryPropagateExpr":
+        stack.push(cur.target);
+        break;
+      case "IndexExpr":
+        stack.push(cur.target, cur.index);
+        break;
+      case "FailExpr":
+        stack.push(cur.error);
+        break;
+      case "TupleExpr":
+      case "ArrayExpr":
+        for (const el of cur.elements) stack.push(el);
+        break;
+      case "RecordLitExpr":
+      case "StructLitExpr":
+        if (cur.spread !== null) stack.push(cur.spread);
+        for (const f of cur.fields) stack.push(f.value);
+        break;
+      case "BlockExpr":
+        for (const st of cur.stmts) {
+          stack.push(st.kind === "LetStmt" ? st.value : st.expr);
+        }
+        if (cur.tail !== null) stack.push(cur.tail);
+        break;
+      case "IfExpr":
+        stack.push(cur.condition, cur.thenBranch);
+        if (cur.elseBranch !== null) stack.push(cur.elseBranch);
+        break;
+      case "MatchExpr":
+        stack.push(cur.scrutinee);
+        for (const arm of cur.arms) stack.push(arm.body);
+        break;
+      case "TryExpr":
+        stack.push(cur.body);
+        for (const arm of cur.arms) stack.push(arm.body);
+        break;
+      case "ForExpr":
+        stack.push(cur.iterable, cur.body);
+        break;
+      case "CallExpr":
+        stack.push(cur.callee);
+        for (const a of cur.args) {
+          stack.push(a.kind === "FoldInvariantArg" ? a.body : a.value);
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  return false;
+}
+
+function fnBodyHasLambda(fnDecl: FnDecl): boolean {
+  let cached = fnHasLambdaCache.get(fnDecl);
+  if (cached === undefined) {
+    cached = fnDecl.body !== null ? exprContainsLambda(fnDecl.body) : false;
+    fnHasLambdaCache.set(fnDecl, cached);
+  }
+  return cached;
+}
+
+/** Checks if an expression references any variable name in `forbidden`. */
+function exprReferencesAnyVar(expr: Expr, forbidden: ReadonlySet<string>): boolean {
+  const stack: Expr[] = [expr];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    switch (cur.kind) {
+      case "VarExpr":
+        if (forbidden.has(cur.name)) return true;
+        break;
+      case "ParenExpr":
+        stack.push(cur.inner);
+        break;
+      case "UnaryExpr":
+        stack.push(cur.operand);
+        break;
+      case "BinaryExpr":
+      case "PipeExpr":
+        stack.push(cur.left, cur.right);
+        break;
+      case "FieldExpr":
+      case "TupleIndexExpr":
+      case "AwaitExpr":
+      case "TryPropagateExpr":
+        stack.push(cur.target);
+        break;
+      case "IndexExpr":
+        stack.push(cur.target, cur.index);
+        break;
+      case "FailExpr":
+        stack.push(cur.error);
+        break;
+      case "TupleExpr":
+      case "ArrayExpr":
+        for (const el of cur.elements) stack.push(el);
+        break;
+      case "RecordLitExpr":
+      case "StructLitExpr":
+        if (cur.spread !== null) stack.push(cur.spread);
+        for (const f of cur.fields) stack.push(f.value);
+        break;
+      case "BlockExpr":
+        for (const st of cur.stmts) stack.push(st.kind === "LetStmt" ? st.value : st.expr);
+        if (cur.tail !== null) stack.push(cur.tail);
+        break;
+      case "IfExpr":
+        stack.push(cur.condition, cur.thenBranch);
+        if (cur.elseBranch !== null) stack.push(cur.elseBranch);
+        break;
+      case "MatchExpr":
+        stack.push(cur.scrutinee);
+        for (const arm of cur.arms) stack.push(arm.body);
+        break;
+      case "TryExpr":
+        stack.push(cur.body);
+        for (const arm of cur.arms) stack.push(arm.body);
+        break;
+      case "ForExpr":
+        stack.push(cur.iterable, cur.body);
+        break;
+      case "CallExpr":
+        stack.push(cur.callee);
+        for (const a of cur.args) stack.push(a.kind === "FoldInvariantArg" ? a.body : a.value);
+        break;
+      case "LambdaExpr":
+        stack.push(cur.body);
+        break;
+      default:
+        break;
+    }
+  }
+  return false;
+}
+
+// Stable identity IDs for arrays & lambda AST nodes for prefix_sum_by caching
+let nextObjId = 1;
+const objIdMap = new WeakMap<object, number>();
+function getObjId(obj: object): number {
+  let id = objIdMap.get(obj);
+  if (id === undefined) {
+    id = nextObjId++;
+    objIdMap.set(obj, id);
+  }
+  return id;
+}
+
+// Memoized parsed decimal coefficients & wide-switch lookup maps for DecisionTree Switch nodes
 const decimalSwitchCache = new WeakMap<SwitchTest, { readonly coeff: bigint; readonly scale: number }>();
+
+interface SwitchFastIndex {
+  readonly kind: "Ctor" | "Int" | "String";
+  readonly map: ReadonlyMap<string, DecisionBranch>;
+}
+const switchIndexCache = new WeakMap<DecisionSwitch, SwitchFastIndex | null>();
+
+function getSwitchFastIndex(node: DecisionSwitch): SwitchFastIndex | null {
+  if (node.branches.length < 8) return null;
+  const cached = switchIndexCache.get(node);
+  if (cached !== undefined) return cached;
+
+  const firstKind = node.branches[0]?.test.kind;
+  if (firstKind !== "Ctor" && firstKind !== "Int" && firstKind !== "String") {
+    switchIndexCache.set(node, null);
+    return null;
+  }
+  const isWrapInt32 = node.scrutineeType.kind === "WrapInt32";
+  const map = new Map<string, DecisionBranch>();
+  for (let i = 0; i < node.branches.length; i++) {
+    const br = node.branches[i]!;
+    if (br.test.kind !== firstKind) {
+      switchIndexCache.set(node, null);
+      return null;
+    }
+    const key =
+      br.test.kind === "Ctor"
+        ? `${br.test.ownerModule}.${br.test.ownerName}.${br.test.variant}`
+        : br.test.kind === "Int"
+          ? (isWrapInt32 ? BigInt.asIntN(32, br.test.value) : br.test.value).toString()
+          : br.test.value;
+    if (!map.has(key)) map.set(key, br);
+  }
+  const idx: SwitchFastIndex = { kind: firstKind, map };
+  switchIndexCache.set(node, idx);
+  return idx;
+}
 
 // ============================================================================
 // Reference Interpreter Engine
@@ -488,18 +760,12 @@ export class ReferenceInterpreter {
       this.modules.set(modName, loaded);
     }
 
-    // Evaluate top-level `let` bindings in topological module order
+    // Evaluate top-level `let` bindings in topological dependency order (supports forward refs!)
     for (const modName of program.order) {
       const loaded = this.modules.get(modName)!;
-      const topEnv = new RuntimeEnv(null);
-      const ctx: EvalCtx = { mod: loaded, inContract: false, selfFn: null, tryDepth: 0 };
       for (const decl of loaded.checked.module.decls) {
         if (decl.kind === "LetDecl") {
-          const val = this.evalExpr(ctx, decl.value, topEnv, false) as TautValue;
-          const sig = loaded.checked.iface.values.get(decl.name.name);
-          const coerced = sig ? this.coerceToType(loaded, val, sig.type, false) : val;
-          loaded.topValues.set(decl.name.name, coerced);
-          topEnv.set(decl.name.name, coerced);
+          this.ensureTopValue(loaded, decl.name.name);
         }
       }
     }
@@ -523,6 +789,7 @@ export class ReferenceInterpreter {
 
     const narrowingsByExpr = new Map<Expr, DomainTy[]>();
     for (const n of checked.narrowings) {
+      if (n.path !== undefined) continue;
       const existing = narrowingsByExpr.get(n.expr);
       if (existing === undefined) {
         narrowingsByExpr.set(n.expr, [n.targetDomain]);
@@ -553,7 +820,39 @@ export class ReferenceInterpreter {
       importedByFullPath,
       importedByLeaf,
       topValues: new Map(),
+      topEvalState: new Map(),
     };
+  }
+
+  /** Lazily evaluates a module's top-level `let` in topological dependency order (handles forward refs). */
+  private ensureTopValue(mod: LoadedModule, name: string): TautValue | undefined {
+    const existing = mod.topValues.get(name);
+    if (existing !== undefined) return existing;
+
+    const decl = mod.letsByName.get(name);
+    if (decl === undefined) return undefined;
+
+    const state = mod.topEvalState.get(name);
+    if (state === "visiting") {
+      throw new TautTrap("CyclicTopLevelValue", `Cyclic top-level value initialization for '${name}'`);
+    }
+    mod.topEvalState.set(name, "visiting");
+
+    const topEnv = new RuntimeEnv(null);
+    const ctx: EvalCtx = {
+      mod,
+      inContract: false,
+      selfFn: null,
+      tryDepth: 0,
+      prefixCache: null,
+      foldBaseEnv: null,
+    };
+    const val = this.evalExpr(ctx, decl.value, topEnv, false) as TautValue;
+    const sig = mod.checked.iface.values.get(name);
+    const coerced = sig ? this.coerceToType(mod, val, sig.type, false) : val;
+    mod.topValues.set(name, coerced);
+    mod.topEvalState.set(name, "done");
+    return coerced;
   }
 
   /**
@@ -580,18 +879,16 @@ export class ReferenceInterpreter {
       );
     }
 
-    // Validate nominal invariants & domain bounds recursively on every input argument
+    // Strict typed entry validation + recursive invariant/domain validation (iterative & DAG-memoized!)
+    const valMemo = new Map<TautValue, Set<string>>();
     const validatedArgs = args.map((arg, i) => {
       const expectedTy = sig.params[i]!.type;
-      const coerced = this.coerceToType(mod, arg, expectedTy, false);
-      if (this.checkContracts) {
-        this.validateValueInvariants(mod, coerced, expectedTy);
-      }
-      return coerced;
+      this.validateValueInvariants(mod, arg, expectedTy, valMemo);
+      return this.coerceToType(mod, arg, expectedTy, false);
     });
 
     try {
-      const result = this.callUserFn(mod, fnDecl, validatedArgs, false);
+      const result = this.callUserFn(mod, fnDecl, validatedArgs, false, true);
       return { ok: true, value: result };
     } catch (err) {
       if (err instanceof TautFailSignal) {
@@ -605,7 +902,7 @@ export class ReferenceInterpreter {
   getTopValue(moduleName: string, name: string): TautValue {
     const mod = this.modules.get(moduleName);
     if (mod === undefined) throw new TautTrap("UnknownModule", `Unknown module '${moduleName}'`);
-    const v = mod.topValues.get(name);
+    const v = this.ensureTopValue(mod, name);
     if (v === undefined) {
       throw new TautTrap("UnknownIdentifier", `Module '${moduleName}' has no top-level value '${name}'`);
     }
@@ -613,7 +910,7 @@ export class ReferenceInterpreter {
   }
 
   // ==========================================================================
-  // Function Call & Guaranteed Self-Tail-Call Loop (Zero-Alloc Scope Reuse)
+  // Function Call & Guaranteed O(1)-Stack Self-Tail-Call Loop (Exec + Contract)
   // ==========================================================================
 
   private callUserFn(
@@ -621,77 +918,96 @@ export class ReferenceInterpreter {
     fnDecl: FnDecl,
     initialArgs: readonly TautValue[],
     inContract: boolean,
+    argsAlreadyCoerced = false,
   ): TautValue {
     if (fnDecl.body === null) {
       throw new TautTrap("UnimplementedFunction", `Function '${fnDecl.name.name}' has no body`);
     }
     const sig = mod.checked.fnSigs.get(fnDecl)!;
     const paramCount = fnDecl.params.length;
-    const needsParamCoercion = !inContract && sig.params.some((p) => tyMayNeedCoercion(p.type));
+    const needsParamCoercion = sig.params.some((p) => tyMayNeedCoercion(p.type));
     const needsEnsures = !inContract && this.checkContracts && fnDecl.ensures.length > 0;
-    const needsRequires = this.checkContracts && fnDecl.requires.length > 0;
+    // Check callee `requires` whenever checkContracts is enabled OR inside contract/invariant evaluation
+    const needsRequires = (this.checkContracts || inContract) && fnDecl.requires.length > 0;
+    const hasLambda = fnBodyHasLambda(fnDecl);
 
-    // Coerce args for internal calls (ensures Opaque wrapping/invariants & Domain narrowing)
-    const coercedInitialArgs = needsParamCoercion
-      ? initialArgs.map((arg, i) => this.coerceToType(mod, arg, sig.params[i]!.type, false))
-      : initialArgs;
-
-    // Bind initial args for outer `ensures` only when ensures are actually checked
-    let outerParamBindings: Map<string, TautValue> | null = null;
-    if (needsEnsures) {
-      outerParamBindings = new Map<string, TautValue>();
-      for (let i = 0; i < paramCount; i++) {
-        outerParamBindings.set(fnDecl.params[i]!.name.name, coercedInitialArgs[i]!);
+    const coerceArgs = (args: readonly TautValue[]): readonly TautValue[] => {
+      if (!needsParamCoercion) return args;
+      const out: TautValue[] = new Array(args.length);
+      for (let i = 0; i < args.length; i++) {
+        out[i] = inContract
+          ? this.coerceToContractNominal(mod, args[i]!, sig.params[i]!.type)
+          : this.coerceToType(mod, args[i]!, sig.params[i]!.type, false);
       }
-    }
+      return out;
+    };
 
-    // Hoist loop-invariant ctx and reuse scope across self-tail-call iterations
+    let currentArgs = argsAlreadyCoerced ? initialArgs : coerceArgs(initialArgs);
+
+    // Explicit heap stack of pending logical `ensures` frames for TCO (B3.2)
+    const pendingEnsures: Map<string, TautValue>[] | null = needsEnsures ? [] : null;
+
+    // Hoist loop-invariant ctx; enable TCO in BOTH executable AND contract mode!
     const ctx: EvalCtx = {
       mod,
       inContract,
-      selfFn: !inContract ? fnDecl : null,
+      selfFn: fnDecl,
       tryDepth: 0,
+      prefixCache: null,
+      foldBaseEnv: null,
     };
-    const scope = new RuntimeEnv(null);
-    let currentArgs = coercedInitialArgs;
+
+    // Only reuse RuntimeEnv when body has NO lambdas (B3.1 capture safety!)
+    const reusableScope = hasLambda ? null : new RuntimeEnv(null);
 
     try {
       while (true) {
+        const scope = reusableScope ?? new RuntimeEnv(null);
         for (let i = 0; i < paramCount; i++) {
           scope.set(fnDecl.params[i]!.name.name, currentArgs[i]!);
         }
 
-        // SPEC §4.2.1: check callee `requires` whenever checkContracts is enabled (including inside contracts!)
         if (needsRequires) {
           this.checkRequires(mod, fnDecl, scope);
         }
 
-        const raw = this.evalExpr(ctx, fnDecl.body, scope, !inContract);
+        if (pendingEnsures !== null) {
+          const snapshot = new Map<string, TautValue>();
+          for (let i = 0; i < paramCount; i++) {
+            snapshot.set(fnDecl.params[i]!.name.name, currentArgs[i]!);
+          }
+          pendingEnsures.push(snapshot);
+        }
+
+        const raw = this.evalExpr(ctx, fnDecl.body, scope, true);
         if (isSelfTailCall(raw)) {
-          currentArgs = needsParamCoercion
-            ? raw.args.map((arg, i) => this.coerceToType(mod, arg, sig.params[i]!.type, false))
-            : raw.args;
+          // Tail-call args were already evaluated & coerced left-to-right at the call site!
+          currentArgs = raw.args;
           continue;
         }
 
         const result = inContract
-          ? raw
+          ? this.coerceToContractNominal(mod, raw, sig.returnType)
           : this.coerceToType(mod, raw, sig.returnType, false);
 
-        if (needsEnsures && outerParamBindings !== null) {
+        if (pendingEnsures !== null) {
           const okOutcome = vVariant("Core", "Outcome", "Ok", { kind: "Tuple", args: [result] });
-          this.checkEnsures(mod, fnDecl, outerParamBindings, okOutcome);
+          for (let i = pendingEnsures.length - 1; i >= 0; i--) {
+            this.checkEnsures(mod, fnDecl, pendingEnsures[i]!, okOutcome);
+          }
         }
 
         return result;
       }
     } catch (err) {
-      if (err instanceof TautFailSignal && needsEnsures && outerParamBindings !== null) {
+      if (err instanceof TautFailSignal && pendingEnsures !== null) {
         const failOutcome = vVariant("Core", "Outcome", "Fail", {
           kind: "Tuple",
           args: [err.error],
         });
-        this.checkEnsures(mod, fnDecl, outerParamBindings, failOutcome);
+        for (let i = pendingEnsures.length - 1; i >= 0; i--) {
+          this.checkEnsures(mod, fnDecl, pendingEnsures[i]!, failOutcome);
+        }
       }
       throw err;
     }
@@ -701,39 +1017,68 @@ export class ReferenceInterpreter {
     closure: ClosureVal,
     args: readonly TautValue[],
     inContract: boolean,
+    argsAlreadyCoerced = false,
   ): TautValue {
     if (closure.builtinFn !== undefined) {
       return closure.builtinFn(args, inContract);
     }
     const targetMod = this.modules.get(closure.moduleName)!;
     if (closure.fnDecl !== null) {
-      return this.callUserFn(targetMod, closure.fnDecl, args, inContract);
+      return this.callUserFn(targetMod, closure.fnDecl, args, inContract, argsAlreadyCoerced);
     }
     const child = new RuntimeEnv(closure.env);
     for (let i = 0; i < closure.params.length; i++) {
       const pName = closure.params[i]!;
+      let argVal = args[i]!;
+      if (!argsAlreadyCoerced && closure.paramTypes !== null && closure.paramTypes[i] !== undefined) {
+        argVal = inContract
+          ? this.coerceToContractNominal(targetMod, argVal, closure.paramTypes[i]!)
+          : this.coerceToType(targetMod, argVal, closure.paramTypes[i]!, false);
+      }
       if (pName !== "_") {
-        child.set(pName, args[i]!);
+        child.set(pName, argVal);
       }
     }
-    const ctx: EvalCtx = { mod: targetMod, inContract, selfFn: null, tryDepth: 0 };
-    return this.evalExpr(ctx, closure.body, child, false) as TautValue;
+    const ctx: EvalCtx = {
+      mod: targetMod,
+      inContract,
+      selfFn: null,
+      tryDepth: 0,
+      prefixCache: null,
+      foldBaseEnv: null,
+    };
+    const raw = this.evalExpr(ctx, closure.body, child, false) as TautValue;
+    if (closure.returnType !== null) {
+      return inContract
+        ? this.coerceToContractNominal(targetMod, raw, closure.returnType)
+        : this.coerceToType(targetMod, raw, closure.returnType, false);
+    }
+    return raw;
   }
 
   // ==========================================================================
-  // Contract Checking (`requires`, `ensures`, `invariant`, `Array.fold`)
+  // Contract Checking (`requires`, `ensures`, `invariant`)
   // ==========================================================================
 
   private checkRequires(mod: LoadedModule, fnDecl: FnDecl, runtimeScope: RuntimeEnv): void {
     const contractEnv = new RuntimeEnv(null);
+    const memo = new Map<TautValue, TautValue>();
     for (const [k, v] of runtimeScope.bindings) {
-      contractEnv.set(k, this.toContractValue(v));
+      contractEnv.set(k, this.toContractValue(v, memo));
     }
-    const ctx: EvalCtx = { mod, inContract: true, selfFn: null, tryDepth: 0 };
+    const ctx: EvalCtx = {
+      mod,
+      inContract: true,
+      selfFn: null,
+      tryDepth: 0,
+      prefixCache: null,
+      foldBaseEnv: null,
+    };
     for (let i = 0; i < fnDecl.requires.length; i++) {
       const reqExpr = fnDecl.requires[i]!;
       const res = this.evalExpr(ctx, reqExpr, contractEnv, false) as TautValue;
-      if (res.kind !== "Bool" || !res.value) {
+      const cond = res.kind === "Opaque" ? res.inner : res;
+      if (cond.kind !== "Bool" || !cond.value) {
         throw new TautTrap(
           "PreconditionViolation",
           `Precondition #${i + 1} failed for '${mod.checked.iface.moduleName}.${fnDecl.name.name}'`,
@@ -749,15 +1094,24 @@ export class ReferenceInterpreter {
     outcomeVal: TautValue,
   ): void {
     const contractEnv = new RuntimeEnv(null);
+    const memo = new Map<TautValue, TautValue>();
     for (const [k, v] of outerParams) {
-      contractEnv.set(k, this.toContractValue(v));
+      contractEnv.set(k, this.toContractValue(v, memo));
     }
-    contractEnv.set("outcome", this.toContractValue(outcomeVal));
-    const ctx: EvalCtx = { mod, inContract: true, selfFn: null, tryDepth: 0 };
+    contractEnv.set("outcome", this.toContractValue(outcomeVal, memo));
+    const ctx: EvalCtx = {
+      mod,
+      inContract: true,
+      selfFn: null,
+      tryDepth: 0,
+      prefixCache: null,
+      foldBaseEnv: null,
+    };
     for (let i = 0; i < fnDecl.ensures.length; i++) {
       const ensExpr = fnDecl.ensures[i]!;
       const res = this.evalExpr(ctx, ensExpr, contractEnv, false) as TautValue;
-      if (res.kind !== "Bool" || !res.value) {
+      const cond = res.kind === "Opaque" ? res.inner : res;
+      if (cond.kind !== "Bool" || !cond.value) {
         throw new TautTrap(
           "PostconditionViolation",
           `Postcondition #${i + 1} failed for '${mod.checked.iface.moduleName}.${fnDecl.name.name}'`,
@@ -772,7 +1126,14 @@ export class ReferenceInterpreter {
     if (ownerMod === undefined) return;
     const contractEnv = new RuntimeEnv(null);
     contractEnv.set("self", this.toContractValue(val));
-    const ctx: EvalCtx = { mod: ownerMod, inContract: true, selfFn: null, tryDepth: 0 };
+    const ctx: EvalCtx = {
+      mod: ownerMod,
+      inContract: true,
+      selfFn: null,
+      tryDepth: 0,
+      prefixCache: null,
+      foldBaseEnv: null,
+    };
     for (let i = 0; i < domDef.decl.invariants.length; i++) {
       const invExpr = domDef.decl.invariants[i]!;
       const res = this.evalExpr(ctx, invExpr, contractEnv, false) as TautValue;
@@ -793,7 +1154,14 @@ export class ReferenceInterpreter {
     if (structDef.decl.invariants.length === 0) return;
     const contractEnv = new RuntimeEnv(null);
     contractEnv.set("self", this.toContractValue(structVal));
-    const ctx: EvalCtx = { mod: ownerMod, inContract: true, selfFn: null, tryDepth: 0 };
+    const ctx: EvalCtx = {
+      mod: ownerMod,
+      inContract: true,
+      selfFn: null,
+      tryDepth: 0,
+      prefixCache: null,
+      foldBaseEnv: null,
+    };
     for (let i = 0; i < structDef.decl.invariants.length; i++) {
       const invExpr = structDef.decl.invariants[i]!;
       const res = this.evalExpr(ctx, invExpr, contractEnv, false) as TautValue;
@@ -814,7 +1182,14 @@ export class ReferenceInterpreter {
     if (opaqueDef.decl.invariants.length === 0) return;
     const contractEnv = new RuntimeEnv(null);
     contractEnv.set("self", this.toContractValue(innerVal));
-    const ctx: EvalCtx = { mod: ownerMod, inContract: true, selfFn: null, tryDepth: 0 };
+    const ctx: EvalCtx = {
+      mod: ownerMod,
+      inContract: true,
+      selfFn: null,
+      tryDepth: 0,
+      prefixCache: null,
+      foldBaseEnv: null,
+    };
     for (let i = 0; i < opaqueDef.decl.invariants.length; i++) {
       const invExpr = opaqueDef.decl.invariants[i]!;
       const res = this.evalExpr(ctx, invExpr, contractEnv, false) as TautValue;
@@ -827,106 +1202,241 @@ export class ReferenceInterpreter {
     }
   }
 
-  /** Recursively validates nominal domain bounds & invariants across structs, opaques, containers, ADTs, and errors. */
-  private validateValueInvariants(mod: LoadedModule, val: TautValue, ty: Ty): void {
-    switch (ty.kind) {
-      case "Domain": {
-        this.narrowToDomain(val, ty);
-        return;
+  // ==========================================================================
+  // Iterative, DAG-Memoized Strict Entry Validation (P1: O(|V|) DAG & 20k List Safe)
+  // ==========================================================================
+
+  private validateValueInvariants(
+    rootMod: LoadedModule,
+    rootVal: TautValue,
+    rootTy: Ty,
+    visited: Map<TautValue, Set<string>> = new Map(),
+  ): void {
+    const stack: { readonly mod: LoadedModule; readonly val: TautValue; readonly ty: Ty }[] = [
+      { mod: rootMod, val: rootVal, ty: rootTy },
+    ];
+
+    while (stack.length > 0) {
+      const { mod, val, ty } = stack.pop()!;
+      const tKey = tyMemoKey(ty);
+      let seenTys = visited.get(val);
+      if (seenTys !== undefined) {
+        if (seenTys.has(tKey)) continue;
+        seenTys.add(tKey);
+      } else {
+        seenTys = new Set([tKey]);
+        visited.set(val, seenTys);
       }
-      case "Opaque": {
-        const ownerMod = this.modules.get(ty.moduleName);
-        const def = ownerMod?.checked.iface.opaques.get(ty.name);
-        if (ownerMod && def) {
-          const inner = val.kind === "Opaque" ? val.inner : val;
-          if (def.baseType !== null) {
-            const subst = makeTypeSubst(def.typeParams, ty.args);
-            this.validateValueInvariants(ownerMod, inner, substituteTy(def.baseType, subst));
+
+      switch (ty.kind) {
+        case "TypeVar":
+        case "Never":
+          continue;
+        case "Unit":
+          if (val.kind !== "Unit") throw new TautTrap("TypeMismatch", `Expected Unit, got ${val.kind}`);
+          continue;
+        case "Bool":
+          if (val.kind !== "Bool") throw new TautTrap("TypeMismatch", `Expected Bool, got ${val.kind}`);
+          continue;
+        case "Text":
+          if (val.kind !== "Text") throw new TautTrap("TypeMismatch", `Expected Text, got ${val.kind}`);
+          textAssertWellFormed(val.value);
+          continue;
+        case "Int":
+          if (val.kind !== "Int") throw new TautTrap("TypeMismatch", `Expected Int, got ${val.kind}`);
+          checkInt53(val.value);
+          continue;
+        case "Int32":
+          if (val.kind !== "Int32") throw new TautTrap("TypeMismatch", `Expected Int32, got ${val.kind}`);
+          checkInt32(val.value);
+          continue;
+        case "WrapInt32":
+          if (val.kind !== "WrapInt32") throw new TautTrap("TypeMismatch", `Expected WrapInt32, got ${val.kind}`);
+          continue;
+        case "BigInt":
+          if (val.kind !== "BigInt") throw new TautTrap("TypeMismatch", `Expected BigInt, got ${val.kind}`);
+          continue;
+        case "Float64":
+          if (val.kind !== "Float64") throw new TautTrap("TypeMismatch", `Expected Float64, got ${val.kind}`);
+          continue;
+        case "FiniteFloat":
+          if (val.kind !== "FiniteFloat") throw new TautTrap("TypeMismatch", `Expected FiniteFloat, got ${val.kind}`);
+          finiteFloat(val.value);
+          continue;
+        case "Decimal53":
+          if (val.kind !== "Decimal53") {
+            throw new TautTrap("TypeMismatch", `Expected Decimal53(${ty.scale}), got ${val.kind}`);
           }
-          this.checkOpaqueInvariants(ownerMod, def, inner);
-        }
-        return;
-      }
-      case "Struct": {
-        if (val.kind !== "Struct") {
-          throw new TautTrap("TypeMismatch", `Expected struct ${ty.name}, got ${val.kind}`);
-        }
-        const ownerMod = this.modules.get(ty.moduleName);
-        const def = ownerMod?.checked.iface.structs.get(ty.name);
-        if (ownerMod && def) {
-          const subst = makeTypeSubst(def.typeParams, ty.args);
-          for (const [fName, fTy] of def.fields) {
-            const fVal = val.fields.get(fName);
-            if (fVal === undefined) {
-              throw new TautTrap("MissingField", `Struct '${ty.name}' missing field '${fName}'`);
+          if (val.scale !== ty.scale) {
+            throw new TautTrap("ScaleMismatch", `Expected Decimal53(${ty.scale}), got scale ${val.scale}`);
+          }
+          checkDecimal53Coeff(val.coeff);
+          continue;
+        case "DecimalBig":
+          if (val.kind !== "DecimalBig") {
+            throw new TautTrap("TypeMismatch", `Expected DecimalBig(${ty.scale}), got ${val.kind}`);
+          }
+          if (val.scale !== ty.scale) {
+            throw new TautTrap("ScaleMismatch", `Expected DecimalBig(${ty.scale}), got scale ${val.scale}`);
+          }
+          continue;
+        case "RoundingMode":
+          if (val.kind !== "Variant" || val.ownerName !== "RoundingMode") {
+            throw new TautTrap("TypeMismatch", `Expected RoundingMode, got ${val.kind}`);
+          }
+          continue;
+        case "Domain": {
+          if (val.kind === "Domain") {
+            if (val.moduleName !== ty.moduleName || val.name !== ty.name) {
+              throw new TautTrap(
+                "DomainMismatch",
+                `Expected domain '${ty.moduleName}.${ty.name}', got '${val.moduleName}.${val.name}'`,
+              );
             }
-            this.validateValueInvariants(ownerMod, fVal, substituteTy(fTy, subst));
           }
-          this.checkStructInvariants(ownerMod, def, val);
+          this.narrowToDomain(val, ty);
+          continue;
         }
-        return;
-      }
-      case "Adt": {
-        if (val.kind !== "Variant") return;
-        const shape = this.lookupVariantShape(ty, val.ownerModule, val.ownerName, val.variant);
-        if (shape !== null) {
-          this.validateVariantPayload(mod, val.payload, shape);
-        }
-        return;
-      }
-      case "Error":
-      case "ErrorSet": {
-        if (val.kind !== "Variant") return;
-        const shape = this.lookupVariantShape(ty, val.ownerModule, val.ownerName, val.variant);
-        if (shape !== null) {
-          this.validateVariantPayload(mod, val.payload, shape);
-        }
-        return;
-      }
-      case "Tuple": {
-        if (val.kind === "Tuple") {
-          for (let i = 0; i < ty.elements.length; i++) {
-            this.validateValueInvariants(mod, val.elements[i]!, ty.elements[i]!);
+        case "Opaque": {
+          const ownerMod = this.modules.get(ty.moduleName);
+          const def = ownerMod?.checked.iface.opaques.get(ty.name);
+          if (val.kind === "Opaque" && (val.moduleName !== ty.moduleName || val.name !== ty.name)) {
+            throw new TautTrap(
+              "TypeMismatch",
+              `Expected opaque '${ty.moduleName}.${ty.name}', got '${val.moduleName}.${val.name}'`,
+            );
           }
+          if (ownerMod && def) {
+            const inner = val.kind === "Opaque" ? val.inner : val;
+            if (def.baseType !== null) {
+              const subst = makeTypeSubst(def.typeParams, ty.args);
+              stack.push({ mod: ownerMod, val: inner, ty: substituteTy(def.baseType, subst) });
+            }
+            this.checkOpaqueInvariants(ownerMod, def, inner);
+          }
+          continue;
         }
-        return;
-      }
-      case "Array": {
-        if (val.kind === "Array") {
+        case "Struct": {
+          if (val.kind !== "Struct") {
+            throw new TautTrap("TypeMismatch", `Expected struct ${ty.name}, got ${val.kind}`);
+          }
+          if (val.moduleName !== ty.moduleName || val.name !== ty.name) {
+            throw new TautTrap(
+              "TypeMismatch",
+              `Expected struct '${ty.moduleName}.${ty.name}', got '${val.moduleName}.${val.name}'`,
+            );
+          }
+          const ownerMod = this.modules.get(ty.moduleName);
+          const def = ownerMod?.checked.iface.structs.get(ty.name);
+          if (ownerMod && def) {
+            const subst = makeTypeSubst(def.typeParams, ty.args);
+            for (const [fName, fTy] of def.fields) {
+              const fVal = val.fields.get(fName);
+              if (fVal === undefined) {
+                throw new TautTrap("MissingField", `Struct '${ty.name}' missing field '${fName}'`);
+              }
+              stack.push({ mod: ownerMod, val: fVal, ty: substituteTy(fTy, subst) });
+            }
+            this.checkStructInvariants(ownerMod, def, val);
+          }
+          continue;
+        }
+        case "Adt":
+        case "Error":
+        case "ErrorSet": {
+          if (val.kind !== "Variant") {
+            throw new TautTrap("TypeMismatch", `Expected variant for ${ty.kind}, got ${val.kind}`);
+          }
+          if (ty.kind === "Adt" && (val.ownerModule !== ty.moduleName || val.ownerName !== ty.name)) {
+            throw new TautTrap(
+              "TypeMismatch",
+              `Expected ADT '${ty.moduleName}.${ty.name}', got '${val.ownerModule}.${val.ownerName}'`,
+            );
+          }
+          if (ty.kind === "Error" && (val.ownerModule !== ty.moduleName || val.ownerName !== ty.name)) {
+            throw new TautTrap(
+              "TypeMismatch",
+              `Expected error '${ty.moduleName}.${ty.name}', got '${val.ownerModule}.${val.ownerName}'`,
+            );
+          }
+          if (
+            ty.kind === "ErrorSet" &&
+            !ty.errors.some((e) => e.moduleName === val.ownerModule && e.name === val.ownerName)
+          ) {
+            throw new TautTrap(
+              "TypeMismatch",
+              `Error '${val.ownerModule}.${val.ownerName}' is not in ErrorSet`,
+            );
+          }
+          const shape = this.lookupVariantShape(ty, val.ownerModule, val.ownerName, val.variant);
+          if (shape === null) {
+            throw new TautTrap(
+              "UnknownConstructor",
+              `Unknown variant '${val.variant}' on '${val.ownerModule}.${val.ownerName}'`,
+            );
+          }
+          if (shape.kind === "Nullary") {
+            if (val.payload.kind !== "Nullary") {
+              throw new TautTrap("TypeMismatch", `Variant '${val.variant}' takes no payload`);
+            }
+          } else if (shape.kind === "Tuple") {
+            if (val.payload.kind !== "Tuple" || val.payload.args.length !== shape.types.length) {
+              throw new TautTrap(
+                "TypeMismatch",
+                `Variant '${val.variant}' expects ${shape.types.length} tuple arg(s)`,
+              );
+            }
+            for (let i = shape.types.length - 1; i >= 0; i--) {
+              stack.push({ mod, val: val.payload.args[i]!, ty: shape.types[i]! });
+            }
+          } else {
+            if (val.payload.kind !== "Record") {
+              throw new TautTrap("TypeMismatch", `Variant '${val.variant}' expects record payload`);
+            }
+            for (const [fName, fTy] of shape.fields) {
+              const fv = val.payload.fields.get(fName);
+              if (fv === undefined) {
+                throw new TautTrap("MissingField", `Variant '${val.variant}' missing field '${fName}'`);
+              }
+              stack.push({ mod, val: fv, ty: fTy });
+            }
+          }
+          continue;
+        }
+        case "Tuple": {
+          if (val.kind !== "Tuple" || val.elements.length !== ty.elements.length) {
+            throw new TautTrap("TypeMismatch", `Expected Tuple(${ty.elements.length}), got ${val.kind}`);
+          }
+          for (let i = ty.elements.length - 1; i >= 0; i--) {
+            stack.push({ mod, val: val.elements[i]!, ty: ty.elements[i]! });
+          }
+          continue;
+        }
+        case "Array": {
+          if (val.kind !== "Array") {
+            throw new TautTrap("TypeMismatch", `Expected Array, got ${val.kind}`);
+          }
           const els = val.elements;
-          for (let i = 0; i < els.length; i++) {
-            this.validateValueInvariants(mod, els[i]!, ty.element);
+          for (let i = els.length - 1; i >= 0; i--) {
+            stack.push({ mod, val: els[i]!, ty: ty.element });
           }
+          continue;
         }
-        return;
-      }
-      case "Record": {
-        if (val.kind === "Record") {
+        case "Record": {
+          if (val.kind !== "Record") {
+            throw new TautTrap("TypeMismatch", `Expected Record, got ${val.kind}`);
+          }
           for (const [k, fTy] of ty.fields) {
             const fVal = val.fields.get(k);
-            if (fVal !== undefined) this.validateValueInvariants(mod, fVal, fTy);
+            if (fVal === undefined) {
+              throw new TautTrap("MissingField", `Record missing field '${k}'`);
+            }
+            stack.push({ mod, val: fVal, ty: fTy });
           }
+          continue;
         }
-        return;
-      }
-      default:
-        return;
-    }
-  }
-
-  private validateVariantPayload(
-    mod: LoadedModule,
-    payload: VariantPayloadVal,
-    shape: VariantShape,
-  ): void {
-    if (shape.kind === "Tuple" && payload.kind === "Tuple") {
-      for (let i = 0; i < shape.types.length; i++) {
-        this.validateValueInvariants(mod, payload.args[i]!, shape.types[i]!);
-      }
-    } else if (shape.kind === "Record" && payload.kind === "Record") {
-      for (const [fName, fTy] of shape.fields) {
-        const fv = payload.fields.get(fName);
-        if (fv !== undefined) this.validateValueInvariants(mod, fv, fTy);
+        default:
+          continue;
       }
     }
   }
@@ -938,7 +1448,6 @@ export class ReferenceInterpreter {
     variantName: string,
   ): VariantShape | null {
     if (ty.kind === "Adt") {
-      // Built-in Core.Outcome(okTy, errTy)
       if (ty.moduleName === "Core" && ty.name === "Outcome") {
         if (variantName === "Ok" && ty.args[0] !== undefined) {
           return { kind: "Tuple", types: [ty.args[0]!] };
@@ -969,11 +1478,24 @@ export class ReferenceInterpreter {
     return null;
   }
 
-  /** Promotes any runtime value into unbounded `MathInt`/`MathDecimal` contract form. */
-  private toContractValue(val: TautValue): TautValue {
-    switch (val.kind) {
+  // ==========================================================================
+  // Iterative, DAG-Memoized Contract Promotion (`toContractValue`, B4 WrapInt32!)
+  // ==========================================================================
+
+  /**
+   * Promotes any runtime value into contract form (`MathInt`, `MathDecimal(s)`,
+   * preserving `WrapInt32` exact 32-bit wrapping bit-vector semantics per SPEC §3.2!).
+   * Uses an explicit iterative work stack + DAG identity memoization (zero recursion).
+   */
+  private toContractValue(
+    root: TautValue,
+    memo: Map<TautValue, TautValue> = new Map(),
+  ): TautValue {
+    // Fast path for already-promoted & scalar values
+    switch (root.kind) {
       case "MathInt":
       case "MathDecimal":
+      case "WrapInt32":
       case "Bool":
       case "Text":
       case "Unit":
@@ -981,74 +1503,196 @@ export class ReferenceInterpreter {
       case "FiniteFloat":
       case "Closure":
       case "ArrayBuilder":
-        return val;
+        return root;
       case "Int":
       case "Int32":
-      case "WrapInt32":
-        return { kind: "MathInt", value: MathInt.of(val.value) };
+        return { kind: "MathInt", value: MathInt.of(root.value) };
       case "BigInt":
-        return { kind: "MathInt", value: MathInt.fromBigInt(val.value) };
+        return { kind: "MathInt", value: MathInt.fromBigInt(root.value) };
       case "Decimal53":
-        return { kind: "MathDecimal", value: MathDecimal.of(val.coeff, val.scale) };
+        return { kind: "MathDecimal", value: MathDecimal.of(root.coeff, root.scale) };
       case "DecimalBig":
-        return { kind: "MathDecimal", value: MathDecimal.of(val.coeff, val.scale) };
+        return { kind: "MathDecimal", value: MathDecimal.of(root.coeff, root.scale) };
       case "Domain": {
-        const domKey = domainKey(val.moduleName, val.name);
-        switch (val.inner.kind) {
+        const domKey = domainKey(root.moduleName, root.name);
+        switch (root.inner.kind) {
           case "Int":
           case "Int32":
-            return { kind: "MathInt", value: MathInt.of(val.inner.value, domKey) };
+            return { kind: "MathInt", value: MathInt.of(root.inner.value, domKey) };
           case "BigInt":
-            return { kind: "MathInt", value: MathInt.fromBigInt(val.inner.value, domKey) };
+            return { kind: "MathInt", value: MathInt.fromBigInt(root.inner.value, domKey) };
           case "Decimal53":
             return {
               kind: "MathDecimal",
-              value: MathDecimal.of(val.inner.coeff, val.inner.scale, domKey),
+              value: MathDecimal.of(root.inner.coeff, root.inner.scale, domKey),
             };
           case "DecimalBig":
             return {
               kind: "MathDecimal",
-              value: MathDecimal.of(val.inner.coeff, val.inner.scale, domKey),
+              value: MathDecimal.of(root.inner.coeff, root.inner.scale, domKey),
             };
         }
       }
-      case "Opaque":
-        return {
-          kind: "Opaque",
-          moduleName: val.moduleName,
-          name: val.name,
-          inner: this.toContractValue(val.inner),
-        };
-      case "Struct": {
-        const fields = new Map<string, TautValue>();
-        for (const [k, v] of val.fields) fields.set(k, this.toContractValue(v));
-        return { kind: "Struct", moduleName: val.moduleName, name: val.name, fields };
+      default:
+        break;
+    }
+
+    const already = memo.get(root);
+    if (already !== undefined) return already;
+
+    type WorkItem = { readonly val: TautValue; expanded: boolean };
+    const stack: WorkItem[] = [{ val: root, expanded: false }];
+
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1]!;
+      const v = top.val;
+      if (memo.has(v)) {
+        stack.pop();
+        continue;
       }
-      case "Record": {
-        const fields = new Map<string, TautValue>();
-        for (const [k, v] of val.fields) fields.set(k, this.toContractValue(v));
-        return { kind: "Record", fields };
+
+      // Leaf values
+      if (
+        v.kind === "MathInt" ||
+        v.kind === "MathDecimal" ||
+        v.kind === "WrapInt32" ||
+        v.kind === "Bool" ||
+        v.kind === "Text" ||
+        v.kind === "Unit" ||
+        v.kind === "Float64" ||
+        v.kind === "FiniteFloat" ||
+        v.kind === "Closure" ||
+        v.kind === "ArrayBuilder"
+      ) {
+        memo.set(v, v);
+        stack.pop();
+        continue;
       }
-      case "Tuple":
-        return { kind: "Tuple", elements: val.elements.map((e) => this.toContractValue(e)) };
-      case "Array":
-        return { kind: "Array", elements: val.elements.map((e) => this.toContractValue(e)) };
-      case "Variant": {
-        if (val.payload.kind === "Nullary") return val;
-        if (val.payload.kind === "Tuple") {
-          return {
-            ...val,
-            payload: {
-              kind: "Tuple",
-              args: val.payload.args.map((a) => this.toContractValue(a)),
-            },
-          };
+      if (v.kind === "Int" || v.kind === "Int32") {
+        memo.set(v, { kind: "MathInt", value: MathInt.of(v.value) });
+        stack.pop();
+        continue;
+      }
+      if (v.kind === "BigInt") {
+        memo.set(v, { kind: "MathInt", value: MathInt.fromBigInt(v.value) });
+        stack.pop();
+        continue;
+      }
+      if (v.kind === "Decimal53" || v.kind === "DecimalBig") {
+        memo.set(v, { kind: "MathDecimal", value: MathDecimal.of(v.coeff, v.scale) });
+        stack.pop();
+        continue;
+      }
+      if (v.kind === "Domain") {
+        const dk = domainKey(v.moduleName, v.name);
+        const promoted: TautValue =
+          v.inner.kind === "Int" || v.inner.kind === "Int32"
+            ? { kind: "MathInt", value: MathInt.of(v.inner.value, dk) }
+            : v.inner.kind === "BigInt"
+              ? { kind: "MathInt", value: MathInt.fromBigInt(v.inner.value, dk) }
+              : { kind: "MathDecimal", value: MathDecimal.of(v.inner.coeff, v.inner.scale, dk) };
+        memo.set(v, promoted);
+        stack.pop();
+        continue;
+      }
+
+      if (!top.expanded) {
+        top.expanded = true;
+        if (v.kind === "Opaque") {
+          if (!memo.has(v.inner)) stack.push({ val: v.inner, expanded: false });
+        } else if (v.kind === "Tuple" || v.kind === "Array") {
+          for (let i = v.elements.length - 1; i >= 0; i--) {
+            const el = v.elements[i]!;
+            if (!memo.has(el)) stack.push({ val: el, expanded: false });
+          }
+        } else if (v.kind === "Struct" || v.kind === "Record") {
+          for (const fv of v.fields.values()) {
+            if (!memo.has(fv)) stack.push({ val: fv, expanded: false });
+          }
+        } else if (v.kind === "Variant") {
+          if (v.payload.kind === "Tuple") {
+            for (let i = v.payload.args.length - 1; i >= 0; i--) {
+              const a = v.payload.args[i]!;
+              if (!memo.has(a)) stack.push({ val: a, expanded: false });
+            }
+          } else if (v.payload.kind === "Record") {
+            for (const fv of v.payload.fields.values()) {
+              if (!memo.has(fv)) stack.push({ val: fv, expanded: false });
+            }
+          }
         }
+        continue;
+      }
+
+      stack.pop();
+      if (v.kind === "Opaque") {
+        const inner = memo.get(v.inner)!;
+        memo.set(v, inner === v.inner ? v : { kind: "Opaque", moduleName: v.moduleName, name: v.name, inner });
+      } else if (v.kind === "Tuple") {
+        let changed = false;
+        const els: TautValue[] = new Array(v.elements.length);
+        for (let i = 0; i < v.elements.length; i++) {
+          const orig = v.elements[i]!;
+          const p = memo.get(orig)!;
+          if (p !== orig) changed = true;
+          els[i] = p;
+        }
+        memo.set(v, changed ? { kind: "Tuple", elements: els } : v);
+      } else if (v.kind === "Array") {
+        let changed = false;
+        const els: TautValue[] = new Array(v.elements.length);
+        for (let i = 0; i < v.elements.length; i++) {
+          const orig = v.elements[i]!;
+          const p = memo.get(orig)!;
+          if (p !== orig) changed = true;
+          els[i] = p;
+        }
+        memo.set(v, changed ? { kind: "Array", elements: els } : v);
+      } else if (v.kind === "Struct") {
+        let changed = false;
         const fields = new Map<string, TautValue>();
-        for (const [k, v] of val.payload.fields) fields.set(k, this.toContractValue(v));
-        return { ...val, payload: { kind: "Record", fields } };
+        for (const [k, orig] of v.fields) {
+          const p = memo.get(orig)!;
+          if (p !== orig) changed = true;
+          fields.set(k, p);
+        }
+        memo.set(v, changed ? { kind: "Struct", moduleName: v.moduleName, name: v.name, fields } : v);
+      } else if (v.kind === "Record") {
+        let changed = false;
+        const fields = new Map<string, TautValue>();
+        for (const [k, orig] of v.fields) {
+          const p = memo.get(orig)!;
+          if (p !== orig) changed = true;
+          fields.set(k, p);
+        }
+        memo.set(v, changed ? { kind: "Record", fields } : v);
+      } else if (v.kind === "Variant") {
+        if (v.payload.kind === "Nullary") {
+          memo.set(v, v);
+        } else if (v.payload.kind === "Tuple") {
+          let changed = false;
+          const args: TautValue[] = new Array(v.payload.args.length);
+          for (let i = 0; i < v.payload.args.length; i++) {
+            const orig = v.payload.args[i]!;
+            const p = memo.get(orig)!;
+            if (p !== orig) changed = true;
+            args[i] = p;
+          }
+          memo.set(v, changed ? { ...v, payload: { kind: "Tuple", args } } : v);
+        } else {
+          let changed = false;
+          const fields = new Map<string, TautValue>();
+          for (const [k, orig] of v.payload.fields) {
+            const p = memo.get(orig)!;
+            if (p !== orig) changed = true;
+            fields.set(k, p);
+          }
+          memo.set(v, changed ? { ...v, payload: { kind: "Record", fields } } : v);
+        }
       }
     }
+
+    return memo.get(root)!;
   }
 
   // ==========================================================================
@@ -1064,8 +1708,6 @@ export class ReferenceInterpreter {
     const val = this.evalExprCore(ctx, expr, env, inTailPosition);
     if (isSelfTailCall(val)) return val;
 
-    // Apply scalar narrowing obligations in executable mode; container narrowing is handled
-    // recursively by `coerceToType` at return/arg/let/struct-field sites.
     if (!ctx.inContract && ctx.mod.hasNarrowings) {
       const obligations = ctx.mod.narrowingsByExpr.get(expr);
       if (obligations !== undefined && isScalarNumericVal(val)) {
@@ -1121,16 +1763,19 @@ export class ReferenceInterpreter {
       case "VarExpr": {
         const local = env.get(expr.name);
         if (local !== undefined) return local;
-        const top = ctx.mod.topValues.get(expr.name);
+        const top = this.ensureTopValue(ctx.mod, expr.name);
         if (top !== undefined) return ctx.inContract ? this.toContractValue(top) : top;
         const fnDecl = ctx.mod.fnsByName.get(expr.name);
         if (fnDecl !== undefined && fnDecl.body !== null) {
+          const sig = ctx.mod.checked.fnSigs.get(fnDecl);
           return {
             kind: "Closure",
             moduleName: ctx.mod.checked.iface.moduleName,
             fnDecl,
             lambdaExpr: null,
             params: fnDecl.params.map((p) => p.name.name),
+            paramTypes: sig ? sig.params.map((p) => p.type) : null,
+            returnType: sig ? sig.returnType : null,
             body: fnDecl.body,
             env: new RuntimeEnv(null),
           };
@@ -1145,17 +1790,36 @@ export class ReferenceInterpreter {
         return this.evalExpr(ctx, expr.inner, env, inTailPosition);
 
       case "TupleExpr": {
+        const tupTy = ctx.mod.checked.exprTypes.get(expr);
+        const elemTys = tupTy?.kind === "Tuple" ? tupTy.elements : null;
         const elements: TautValue[] = [];
         for (let i = 0; i < expr.elements.length; i++) {
-          elements.push(this.evalExpr(ctx, expr.elements[i]!, env, false) as TautValue);
+          const rawEl = this.evalExpr(ctx, expr.elements[i]!, env, false) as TautValue;
+          const et = elemTys?.[i];
+          elements.push(
+            et !== undefined
+              ? ctx.inContract
+                ? this.coerceToContractNominal(ctx.mod, rawEl, et)
+                : this.coerceToType(ctx.mod, rawEl, et, false)
+              : rawEl,
+          );
         }
         return { kind: "Tuple", elements };
       }
 
       case "ArrayExpr": {
+        const arrTy = ctx.mod.checked.exprTypes.get(expr);
+        const elemTy = arrTy?.kind === "Array" ? arrTy.element : null;
         const elements: TautValue[] = [];
         for (let i = 0; i < expr.elements.length; i++) {
-          elements.push(this.evalExpr(ctx, expr.elements[i]!, env, false) as TautValue);
+          const rawEl = this.evalExpr(ctx, expr.elements[i]!, env, false) as TautValue;
+          elements.push(
+            elemTy !== null
+              ? ctx.inContract
+                ? this.coerceToContractNominal(ctx.mod, rawEl, elemTy)
+                : this.coerceToType(ctx.mod, rawEl, elemTy, false)
+              : rawEl,
+          );
         }
         return { kind: "Array", elements };
       }
@@ -1173,10 +1837,10 @@ export class ReferenceInterpreter {
         return this.evalUnary(ctx, expr, env);
 
       case "BinaryExpr":
-        return this.evalBinary(ctx, expr, env);
+        return this.evalBinary(ctx, expr, env, inTailPosition);
 
       case "PipeExpr":
-        return this.evalPipe(ctx, expr, env);
+        return this.evalPipe(ctx, expr, env, inTailPosition);
 
       case "FieldExpr":
         return this.evalField(ctx, expr, env);
@@ -1228,16 +1892,20 @@ export class ReferenceInterpreter {
       case "TryExpr":
         return this.evalTry(ctx, expr, env, inTailPosition);
 
-      case "LambdaExpr":
+      case "LambdaExpr": {
+        const fnTy = ctx.mod.checked.exprTypes.get(expr);
         return {
           kind: "Closure",
           moduleName: ctx.mod.checked.iface.moduleName,
           fnDecl: null,
           lambdaExpr: expr,
           params: expr.params.map((p) => p.name.name),
+          paramTypes: fnTy?.kind === "Fn" ? fnTy.params : null,
+          returnType: fnTy?.kind === "Fn" ? fnTy.returnType : null,
           body: expr.body,
           env,
         };
+      }
 
       case "AwaitExpr":
         throw new TautTrap("AsyncNotSupportedInPhase0A", "`.await` requires Phase 3 Async runtime");
@@ -1245,11 +1913,10 @@ export class ReferenceInterpreter {
   }
 
   // ==========================================================================
-  // Literals & Paths (Fast 53-bit Number Path Avoiding Hot-Loop BigInt Allocs)
+  // Literals & Paths (Fast 53-bit Number Path + Exact WrapInt32 in Contracts)
   // ==========================================================================
 
   private evalIntLit(ctx: EvalCtx, digits: string, ty: Ty | undefined): TautValue {
-    // Fast path for non-contract safe integers <= 15 digits (zero BigInt allocation!)
     if (!ctx.inContract && digits.length <= 15) {
       const num = Number(digits);
       if (ty === undefined || ty.kind === "Int") return { kind: "Int", value: num };
@@ -1263,6 +1930,10 @@ export class ReferenceInterpreter {
   }
 
   private evalSignedIntBig(ctx: EvalCtx, big: bigint, ty: Ty | undefined): TautValue {
+    // B4: WrapInt32 keeps 32-bit wrapping bit-vector semantics even in contract mode!
+    if (ty?.kind === "WrapInt32") {
+      return vWrapInt32(Number(BigInt.asIntN(32, big)));
+    }
     if (ctx.inContract) {
       if (ty?.kind === "Domain") {
         return { kind: "MathInt", value: MathInt.fromBigInt(big, domainKey(ty.moduleName, ty.name)) };
@@ -1280,9 +1951,6 @@ export class ReferenceInterpreter {
         throw new TautTrap("Int32Overflow", `Int32 literal overflow: ${safePreview(big)}`);
       }
       return vInt32(checkInt32(Number(big)));
-    }
-    if (ty.kind === "WrapInt32") {
-      return vWrapInt32(Number(BigInt.asIntN(32, big)));
     }
     if (ty.kind === "BigInt") {
       return vBigInt(big);
@@ -1440,6 +2108,27 @@ export class ReferenceInterpreter {
       return vVariant(owner.moduleName, owner.name, leaf);
     }
 
+    // Support `Array.MAX_LEN`, `Int.MIN/MAX`, `Int32.MIN/MAX` if parsed as PathExpr
+    if (segNodes.length >= 2) {
+      const modPrefix = segNodes.slice(0, -1).map((s) => s.name);
+      const stdName = this.resolveStdlibModuleName(ctx.mod, modPrefix);
+      if (stdName === "Core.Array" && leaf === "MAX_LEN") {
+        return ctx.inContract ? { kind: "MathInt", value: MathInt.of(ARRAY_MAX_LEN) } : vInt(ARRAY_MAX_LEN);
+      }
+      if (stdName === "Core.Int" && leaf === "MIN") {
+        return ctx.inContract ? { kind: "MathInt", value: MathInt.of(MIN_SAFE_INT) } : vInt(MIN_SAFE_INT);
+      }
+      if (stdName === "Core.Int" && leaf === "MAX") {
+        return ctx.inContract ? { kind: "MathInt", value: MathInt.of(MAX_SAFE_INT) } : vInt(MAX_SAFE_INT);
+      }
+      if (stdName === "Core.Int32" && leaf === "MIN") {
+        return ctx.inContract ? { kind: "MathInt", value: MathInt.of(MIN_INT32) } : vInt32(MIN_INT32);
+      }
+      if (stdName === "Core.Int32" && leaf === "MAX") {
+        return ctx.inContract ? { kind: "MathInt", value: MathInt.of(MAX_INT32) } : vInt32(MAX_INT32);
+      }
+    }
+
     if (leaf === "HalfEven" || leaf === "Floor" || leaf === "Ceil" || leaf === "Trunc") {
       return vRoundingMode(leaf);
     }
@@ -1487,7 +2176,7 @@ export class ReferenceInterpreter {
     const segNodes = expr.path.segments;
     const leaf = segNodes[segNodes.length - 1]!.name;
 
-    // Record-payload ADT or Error variant (e.g., `AccountFrozen { id: from.id }`)
+    // Record-payload ADT or Error variant
     if (ty?.kind === "Adt" || ty?.kind === "Error" || ty?.kind === "ErrorSet") {
       const fields = new Map<string, TautValue>();
       const owner =
@@ -1503,7 +2192,11 @@ export class ReferenceInterpreter {
         const fTy = shape?.kind === "Record" ? shape.fields.get(f.name.name) : undefined;
         fields.set(
           f.name.name,
-          fTy !== undefined ? this.coerceToType(ctx.mod, rawVal, fTy, ctx.inContract) : rawVal,
+          fTy !== undefined
+            ? ctx.inContract
+              ? this.coerceToContractNominal(ctx.mod, rawVal, fTy)
+              : this.coerceToType(ctx.mod, rawVal, fTy, false)
+            : rawVal,
         );
       }
       return vVariant(owner.moduleName, owner.name, leaf, { kind: "Record", fields });
@@ -1526,13 +2219,18 @@ export class ReferenceInterpreter {
       for (const [k, v] of base.fields) fields.set(k, v);
     }
 
-    // Evaluate field initializers strictly left-to-right (substituting generic args!)
+    // Evaluate & immediately coerce field initializers left-to-right (B2 + B5!)
     for (const f of expr.fields) {
       const val = this.evalExpr(ctx, f.value, env, false) as TautValue;
       const rawFieldTy = structDef.fields.get(f.name.name);
       if (rawFieldTy !== undefined) {
         const fieldTy = substituteTy(rawFieldTy, subst);
-        fields.set(f.name.name, this.coerceToType(ownerMod, val, fieldTy, ctx.inContract));
+        fields.set(
+          f.name.name,
+          ctx.inContract
+            ? this.coerceToContractNominal(ownerMod, val, fieldTy)
+            : this.coerceToType(ownerMod, val, fieldTy, false),
+        );
       } else {
         fields.set(f.name.name, val);
       }
@@ -1545,18 +2243,7 @@ export class ReferenceInterpreter {
       fields,
     };
 
-    // Enforce nominal domain bounds & invariants on contract-constructed structs (path-sensitive WD VC)
-    if (ctx.inContract) {
-      for (const [fName, rawFTy] of structDef.fields) {
-        const fTy = substituteTy(rawFTy, subst);
-        if (fTy.kind === "Domain") {
-          const fv = fields.get(fName)!;
-          this.checkContractDomainBounds(fv, fTy);
-        }
-      }
-    }
-
-    // Enforce nominal struct invariants on EVERY construction / update (SPEC §2.2.5)
+    // Enforce nominal struct invariants on EVERY construction / update (exec AND contract!)
     this.checkStructInvariants(ownerMod, structDef, structVal);
     return structVal;
   }
@@ -1567,7 +2254,6 @@ export class ReferenceInterpreter {
     parentEnv: RuntimeEnv,
     inTailPosition: boolean,
   ): TautValue | SelfTailCallSignal {
-    // Perf P1: skip allocating a child RuntimeEnv + Map when the block has no `let` statements
     if (block.stmts.length === 0) {
       return block.tail !== null
         ? this.evalExpr(ctx, block.tail, parentEnv, inTailPosition)
@@ -1588,17 +2274,17 @@ export class ReferenceInterpreter {
       if (stmt.kind === "LetStmt") {
         const val = this.evalExpr(ctx, stmt.value, scope, false) as TautValue;
         let finalVal = val;
-        if (!ctx.inContract) {
-          if (stmt.type !== null) {
-            const targetTy = this.resolveTypeExprRuntime(ctx.mod, stmt.type);
-            if (targetTy !== null) {
-              finalVal = this.coerceToType(ctx.mod, finalVal, targetTy, false);
-            }
-          } else {
-            const valTy = ctx.mod.checked.exprTypes.get(stmt.value);
-            if (valTy !== undefined && tyMayNeedCoercion(valTy)) {
-              finalVal = this.coerceToType(ctx.mod, finalVal, valTy, false);
-            }
+        if (stmt.type !== null) {
+          const targetTy = this.resolveTypeExprRuntime(ctx.mod, stmt.type);
+          if (targetTy !== null) {
+            finalVal = ctx.inContract
+              ? this.coerceToContractNominal(ctx.mod, finalVal, targetTy)
+              : this.coerceToType(ctx.mod, finalVal, targetTy, false);
+          }
+        } else if (!ctx.inContract) {
+          const valTy = ctx.mod.checked.exprTypes.get(stmt.value);
+          if (valTy !== undefined && tyMayNeedCoercion(valTy)) {
+            finalVal = this.coerceToType(ctx.mod, finalVal, valTy, false);
           }
         }
         this.bindIrrefutablePattern(stmt.pattern, finalVal, scope);
@@ -1738,17 +2424,22 @@ export class ReferenceInterpreter {
     env: RuntimeEnv,
     inTailPosition: boolean,
   ): TautValue | SelfTailCallSignal {
-    const cond = this.evalExpr(ctx, expr.condition, env, false) as TautValue;
+    const rawCond = this.evalExpr(ctx, expr.condition, env, false) as TautValue;
+    const cond = rawCond.kind === "Opaque" ? rawCond.inner : rawCond;
     if (cond.kind !== "Bool") {
       throw new TautTrap("TypeMismatch", `if condition must be Bool, got ${cond.kind}`);
+    }
+    if (expr.elseBranch === null) {
+      // Major #7: guard-form `if` without `else` ALWAYS evaluates to Unit `()` (never leaks branch value!)
+      if (cond.value) {
+        this.evalExpr(ctx, expr.thenBranch, env, false);
+      }
+      return V_UNIT;
     }
     if (cond.value) {
       return this.evalExpr(ctx, expr.thenBranch, env, inTailPosition);
     }
-    if (expr.elseBranch !== null) {
-      return this.evalExpr(ctx, expr.elseBranch, env, inTailPosition);
-    }
-    return V_UNIT;
+    return this.evalExpr(ctx, expr.elseBranch, env, inTailPosition);
   }
 
   private evalFor(ctx: EvalCtx, expr: ForExpr, env: RuntimeEnv): TautValue {
@@ -1788,7 +2479,7 @@ export class ReferenceInterpreter {
   }
 
   // ==========================================================================
-  // Shared Typed DecisionTree Execution (patterns.ts)
+  // Shared Typed DecisionTree Execution (P2: Pre-extracted Scrutinee + Fast Map)
   // ==========================================================================
 
   private evalMatch(
@@ -1831,17 +2522,41 @@ export class ReferenceInterpreter {
         return this.evalExpr(ctx, arm.body, armScope, inTailPosition);
       }
 
-      // DecisionSwitch
       const val = this.evalAccessPath(scrutinee, node.path);
+      const unwrapped = val.kind === "Opaque" ? val.inner : val;
       let next: DecisionTree | null = null;
-      const branches = node.branches;
-      for (let i = 0; i < branches.length; i++) {
-        const branch = branches[i]!;
-        if (this.matchesSwitchTest(val, branch.test)) {
-          next = branch.subtree;
-          break;
+
+      // Fast O(1) map dispatch for wide switches (>= 8 branches)
+      const fast = getSwitchFastIndex(node);
+      if (fast !== null) {
+        let lookupKey: string | null = null;
+        if (fast.kind === "Ctor" && unwrapped.kind === "Variant") {
+          lookupKey = `${unwrapped.ownerModule}.${unwrapped.ownerName}.${unwrapped.variant}`;
+        } else if (fast.kind === "String" && unwrapped.kind === "Text") {
+          lookupKey = unwrapped.value;
+        } else if (fast.kind === "Int") {
+          const n = this.tryExtractBigInt(unwrapped);
+          if (n !== null) lookupKey = n.toString();
+        }
+        if (lookupKey !== null) {
+          const hit = fast.map.get(lookupKey);
+          if (hit !== undefined) next = hit.subtree;
+        }
+      } else {
+        // Extract scrutinee representation ONCE per switch node (P2)
+        const intVal = this.tryExtractBigInt(unwrapped);
+        const isWrap32 = unwrapped.kind === "WrapInt32";
+        const decVal = intVal === null ? this.tryExtractDecimalBigInt(unwrapped) : null;
+        const branches = node.branches;
+        for (let i = 0; i < branches.length; i++) {
+          const branch = branches[i]!;
+          if (this.matchesSwitchTestPreextracted(unwrapped, intVal, isWrap32, decVal, branch.test)) {
+            next = branch.subtree;
+            break;
+          }
         }
       }
+
       if (next === null) {
         if (node.defaultBranch === null) {
           throw new TautTrap("NonExhaustiveMatch", "Non-exhaustive match at runtime");
@@ -1887,7 +2602,13 @@ export class ReferenceInterpreter {
     }
   }
 
-  private matchesSwitchTest(val: TautValue, test: SwitchTest): boolean {
+  private matchesSwitchTestPreextracted(
+    val: TautValue,
+    intVal: bigint | null,
+    isWrap32: boolean,
+    decVal: { readonly coeff: bigint; readonly scale: number } | null,
+    test: SwitchTest,
+  ): boolean {
     switch (test.kind) {
       case "Ctor":
         return (
@@ -1900,19 +2621,18 @@ export class ReferenceInterpreter {
         return val.kind === "Bool" && val.value === test.value;
       case "String":
         return val.kind === "Text" && val.value === test.value;
-      case "Int": {
-        const n = this.tryExtractBigInt(val);
-        return n !== null && n === test.value;
-      }
+      case "Int":
+        if (intVal === null) return false;
+        return isWrap32 ? intVal === BigInt.asIntN(32, test.value) : intVal === test.value;
       case "Decimal": {
+        if (decVal === null) return false;
         let cached = decimalSwitchCache.get(test);
         if (cached === undefined) {
           const litStr = `${test.negative ? "-" : ""}${test.raw}`;
           cached = parseDecimalBigLiteral(litStr, test.scale);
           decimalSwitchCache.set(test, cached);
         }
-        const dec = this.tryExtractDecimalBigInt(val);
-        return dec !== null && dec.scale === cached.scale && dec.coeff === cached.coeff;
+        return decVal.scale === cached.scale && decVal.coeff === cached.coeff;
       }
     }
   }
@@ -1958,12 +2678,10 @@ export class ReferenceInterpreter {
   }
 
   // ==========================================================================
-  // Unary & Binary Operators
+  // Unary & Binary Operators (Short-Circuit Tail-Call Support on && / ||)
   // ==========================================================================
 
   private evalUnary(ctx: EvalCtx, expr: UnaryExpr, env: RuntimeEnv): TautValue {
-    // Handle signed integer & decimal literals directly so Int32.MIN (-2147483648)
-    // and negative-only domains (e.g. -100..=-1) never falsely trap on the positive magnitude.
     if (expr.op === "-" && expr.operand.kind === "IntLitExpr") {
       const ty = ctx.mod.checked.exprTypes.get(expr) ?? ctx.mod.checked.exprTypes.get(expr.operand);
       if (!ctx.inContract && expr.operand.digits.length <= 15) {
@@ -1985,12 +2703,12 @@ export class ReferenceInterpreter {
     }
 
     const v = this.evalExpr(ctx, expr.operand, env, false) as TautValue;
+    const unwrapped = v.kind === "Opaque" ? v.inner : v;
     if (expr.op === "!") {
-      if (v.kind !== "Bool") throw new TautTrap("TypeMismatch", `! requires Bool, got ${v.kind}`);
-      return v.value ? V_FALSE : V_TRUE;
+      if (unwrapped.kind !== "Bool") throw new TautTrap("TypeMismatch", `! requires Bool, got ${unwrapped.kind}`);
+      return unwrapped.value ? V_FALSE : V_TRUE;
     }
 
-    const unwrapped = v.kind === "Opaque" ? v.inner : v;
     switch (unwrapped.kind) {
       case "MathInt":
         return { kind: "MathInt", value: MathInt.neg(unwrapped.value) };
@@ -2036,23 +2754,34 @@ export class ReferenceInterpreter {
     }
   }
 
-  private evalBinary(ctx: EvalCtx, expr: BinaryExpr, env: RuntimeEnv): TautValue {
-    // Short-circuit boolean operators (critical for path-sensitive contract guards!)
+  private evalBinary(
+    ctx: EvalCtx,
+    expr: BinaryExpr,
+    env: RuntimeEnv,
+    inTailPosition: boolean,
+  ): TautValue | SelfTailCallSignal {
+    // Short-circuit boolean operators preserve tail position on RHS (Major #2: `n == 0 || f(n - 1)`)!
     if (expr.op === "&&") {
-      const lhs = this.evalExpr(ctx, expr.left, env, false) as TautValue;
+      const rawLhs = this.evalExpr(ctx, expr.left, env, false) as TautValue;
+      const lhs = rawLhs.kind === "Opaque" ? rawLhs.inner : rawLhs;
       if (lhs.kind !== "Bool") throw new TautTrap("TypeMismatch", `&& requires Bool, got ${lhs.kind}`);
       if (!lhs.value) return V_FALSE;
-      const rhs = this.evalExpr(ctx, expr.right, env, false) as TautValue;
-      if (rhs.kind !== "Bool") throw new TautTrap("TypeMismatch", `&& requires Bool, got ${rhs.kind}`);
-      return rhs;
+      const rhs = this.evalExpr(ctx, expr.right, env, inTailPosition);
+      if (isSelfTailCall(rhs)) return rhs;
+      const unrRhs = rhs.kind === "Opaque" ? rhs.inner : rhs;
+      if (unrRhs.kind !== "Bool") throw new TautTrap("TypeMismatch", `&& requires Bool, got ${unrRhs.kind}`);
+      return unrRhs;
     }
     if (expr.op === "||") {
-      const lhs = this.evalExpr(ctx, expr.left, env, false) as TautValue;
+      const rawLhs = this.evalExpr(ctx, expr.left, env, false) as TautValue;
+      const lhs = rawLhs.kind === "Opaque" ? rawLhs.inner : rawLhs;
       if (lhs.kind !== "Bool") throw new TautTrap("TypeMismatch", `|| requires Bool, got ${lhs.kind}`);
       if (lhs.value) return V_TRUE;
-      const rhs = this.evalExpr(ctx, expr.right, env, false) as TautValue;
-      if (rhs.kind !== "Bool") throw new TautTrap("TypeMismatch", `|| requires Bool, got ${rhs.kind}`);
-      return rhs;
+      const rhs = this.evalExpr(ctx, expr.right, env, inTailPosition);
+      if (isSelfTailCall(rhs)) return rhs;
+      const unrRhs = rhs.kind === "Opaque" ? rhs.inner : rhs;
+      if (unrRhs.kind !== "Bool") throw new TautTrap("TypeMismatch", `|| requires Bool, got ${unrRhs.kind}`);
+      return unrRhs;
     }
 
     const lhs = this.evalExpr(ctx, expr.left, env, false) as TautValue;
@@ -2247,135 +2976,217 @@ export class ReferenceInterpreter {
   }
 
   // ==========================================================================
-  // Equality & Ordering (Contract-Aware & Spec-Faithful)
+  // Equality & Ordering (P2: Avoid Redundant Re-Promotion; Iterative Equal)
   // ==========================================================================
 
   valuesEqual(lhs: TautValue, rhs: TautValue, inContract = false): boolean {
-    if (inContract) {
-      const a = this.toContractValue(lhs);
-      const b = this.toContractValue(rhs);
-      return this.valuesEqualCore(a, b, true);
-    }
-    return this.valuesEqualCore(lhs, rhs, false);
+    return this.valuesEqualCore(lhs, rhs, inContract);
   }
 
-  private valuesEqualCore(a: TautValue, b: TautValue, inContract: boolean): boolean {
-    if (a.kind === "MathInt" || a.kind === "MathDecimal" || b.kind === "MathInt" || b.kind === "MathDecimal") {
-      if (
-        (a.kind !== "MathInt" && a.kind !== "MathDecimal") ||
-        (b.kind !== "MathInt" && b.kind !== "MathDecimal")
-      ) {
-        throw new TautTrap("ContractTypeMismatch", `Cannot compare ${a.kind} and ${b.kind}`);
-      }
-      return mathEq(a.value, b.value);
-    }
-
-    if (a.kind !== b.kind) return false;
-    switch (a.kind) {
-      case "Unit":
-        return true;
-      case "Bool":
-        return a.value === (b as typeof a).value;
-      case "Text":
-        return textEq(a.value, (b as typeof a).value);
+  private promoteScalarIfContract(v: TautValue): TautValue {
+    switch (v.kind) {
       case "Int":
       case "Int32":
-      case "WrapInt32":
-        return a.value === (b as typeof a).value;
+        return { kind: "MathInt", value: MathInt.of(v.value) };
       case "BigInt":
-        return a.value === (b as typeof a).value;
-      case "Decimal53": {
-        const bd = b as typeof a;
-        if (a.scale !== bd.scale) {
-          throw new TautTrap("ScaleMismatch", `Decimal53 scale mismatch: ${a.scale} vs ${bd.scale}`);
-        }
-        return a.coeff === bd.coeff;
-      }
-      case "DecimalBig": {
-        const bd = b as typeof a;
-        if (a.scale !== bd.scale) {
-          throw new TautTrap("ScaleMismatch", `DecimalBig scale mismatch: ${a.scale} vs ${bd.scale}`);
-        }
-        return a.coeff === bd.coeff;
-      }
-      case "FiniteFloat":
-        return finiteFloatEq(a.value, (b as typeof a).value);
-      case "Float64":
-        throw new TautTrap("NonEqType", "Float64 does not support Eq (use Float64.total_cmp or FiniteFloat)");
+        return { kind: "MathInt", value: MathInt.of(v.value) };
+      case "Decimal53":
+        return { kind: "MathDecimal", value: MathDecimal.of(BigInt(v.coeff), v.scale) };
+      case "DecimalBig":
+        return { kind: "MathDecimal", value: MathDecimal.of(v.coeff, v.scale) };
       case "Domain": {
-        const bd = b as typeof a;
-        if (a.moduleName !== bd.moduleName || a.name !== bd.name) {
-          throw new TautTrap("DomainMismatch", `Cannot compare domains ${a.name} and ${bd.name}`);
+        const dk = domainKey(v.moduleName, v.name);
+        const inner = v.inner;
+        if (inner.kind === "Decimal53") {
+          return { kind: "MathDecimal", value: MathDecimal.of(BigInt(inner.coeff), inner.scale, dk) };
         }
-        return this.valuesEqualCore(a.inner, bd.inner, inContract);
-      }
-      case "Opaque": {
-        const bo = b as typeof a;
-        if (a.moduleName !== bo.moduleName || a.name !== bo.name) return false;
-        return this.valuesEqualCore(a.inner, bo.inner, inContract);
-      }
-      case "Struct": {
-        const bs = b as typeof a;
-        if (a.moduleName !== bs.moduleName || a.name !== bs.name) return false;
-        if (a.fields.size !== bs.fields.size) return false;
-        for (const [k, v] of a.fields) {
-          const bv = bs.fields.get(k);
-          if (bv === undefined || !this.valuesEqualCore(v, bv, inContract)) return false;
+        if (inner.kind === "DecimalBig") {
+          return { kind: "MathDecimal", value: MathDecimal.of(inner.coeff, inner.scale, dk) };
         }
-        return true;
-      }
-      case "Record": {
-        const br = b as typeof a;
-        if (a.fields.size !== br.fields.size) return false;
-        for (const [k, v] of a.fields) {
-          const bv = br.fields.get(k);
-          if (bv === undefined || !this.valuesEqualCore(v, bv, inContract)) return false;
+        if (inner.kind === "BigInt") {
+          return { kind: "MathInt", value: MathInt.of(inner.value, dk) };
         }
-        return true;
-      }
-      case "Tuple": {
-        const bt = b as typeof a;
-        return (
-          a.elements.length === bt.elements.length &&
-          a.elements.every((e, i) => this.valuesEqualCore(e, bt.elements[i]!, inContract))
-        );
-      }
-      case "Array": {
-        const ba = b as typeof a;
-        return (
-          a.elements.length === ba.elements.length &&
-          a.elements.every((e, i) => this.valuesEqualCore(e, ba.elements[i]!, inContract))
-        );
-      }
-      case "Variant": {
-        const bv = b as typeof a;
-        if (
-          a.ownerModule !== bv.ownerModule ||
-          a.ownerName !== bv.ownerName ||
-          a.variant !== bv.variant ||
-          a.payload.kind !== bv.payload.kind
-        ) {
-          return false;
-        }
-        if (a.payload.kind === "Nullary") return true;
-        if (a.payload.kind === "Tuple") {
-          const bp = bv.payload as typeof a.payload;
-          return (
-            a.payload.args.length === bp.args.length &&
-            a.payload.args.every((e, i) => this.valuesEqualCore(e, bp.args[i]!, inContract))
-          );
-        }
-        const bp = bv.payload as typeof a.payload;
-        if (a.payload.fields.size !== bp.fields.size) return false;
-        for (const [k, v] of a.payload.fields) {
-          const other = bp.fields.get(k);
-          if (other === undefined || !this.valuesEqualCore(v, other, inContract)) return false;
-        }
-        return true;
+        return { kind: "MathInt", value: MathInt.of(inner.value, dk) };
       }
       default:
-        throw new TautTrap("NonEqType", `Type ${a.kind} does not support equality`);
+        return v;
     }
+  }
+
+  private valuesEqualCore(rootA: TautValue, rootB: TautValue, inContract: boolean): boolean {
+    // Fast scalar / identity path (zero allocations for common case!)
+    if (rootA === rootB && rootA.kind !== "Float64") return true;
+
+    const stackA: TautValue[] = [rootA];
+    const stackB: TautValue[] = [rootB];
+    let visited: WeakMap<TautValue, WeakSet<TautValue>> | null = null;
+    let steps = 0;
+
+    while (stackA.length > 0) {
+      let a = stackA.pop()!;
+      let b = stackB.pop()!;
+
+      if (a === b && a.kind !== "Float64") continue;
+
+      if (inContract) {
+        a = this.promoteScalarIfContract(a);
+        b = this.promoteScalarIfContract(b);
+      }
+
+      if (a.kind === "MathInt" || a.kind === "MathDecimal" || b.kind === "MathInt" || b.kind === "MathDecimal") {
+        if (
+          (a.kind !== "MathInt" && a.kind !== "MathDecimal") ||
+          (b.kind !== "MathInt" && b.kind !== "MathDecimal")
+        ) {
+          throw new TautTrap("ContractTypeMismatch", `Cannot compare ${a.kind} and ${b.kind}`);
+        }
+        if (!mathEq(a.value, b.value)) return false;
+        continue;
+      }
+
+      if (a.kind !== b.kind) return false;
+
+      switch (a.kind) {
+        case "Unit":
+          continue;
+        case "Bool":
+          if (a.value !== (b as typeof a).value) return false;
+          continue;
+        case "Text":
+          if (!textEq(a.value, (b as typeof a).value)) return false;
+          continue;
+        case "Int":
+        case "Int32":
+        case "WrapInt32":
+          if (a.value !== (b as typeof a).value) return false;
+          continue;
+        case "BigInt":
+          if (a.value !== (b as typeof a).value) return false;
+          continue;
+        case "Decimal53": {
+          const bd = b as typeof a;
+          if (a.scale !== bd.scale) {
+            throw new TautTrap("ScaleMismatch", `Decimal53 scale mismatch: ${a.scale} vs ${bd.scale}`);
+          }
+          if (a.coeff !== bd.coeff) return false;
+          continue;
+        }
+        case "DecimalBig": {
+          const bd = b as typeof a;
+          if (a.scale !== bd.scale) {
+            throw new TautTrap("ScaleMismatch", `DecimalBig scale mismatch: ${a.scale} vs ${bd.scale}`);
+          }
+          if (a.coeff !== bd.coeff) return false;
+          continue;
+        }
+        case "FiniteFloat":
+          if (!finiteFloatEq(a.value, (b as typeof a).value)) return false;
+          continue;
+        case "Float64":
+          throw new TautTrap("NonEqType", "Float64 does not support Eq (use Float64.total_cmp or FiniteFloat)");
+        case "Domain": {
+          const bd = b as typeof a;
+          if (a.moduleName !== bd.moduleName || a.name !== bd.name) {
+            throw new TautTrap("DomainMismatch", `Cannot compare domains ${a.name} and ${bd.name}`);
+          }
+          stackA.push(a.inner);
+          stackB.push(bd.inner);
+          continue;
+        }
+        case "Opaque": {
+          const bo = b as typeof a;
+          if (a.moduleName !== bo.moduleName || a.name !== bo.name) return false;
+          stackA.push(a.inner);
+          stackB.push(bo.inner);
+          continue;
+        }
+        case "Struct":
+        case "Record":
+        case "Tuple":
+        case "Array":
+        case "Variant": {
+          // Lazily enable DAG pair memoization after 32 compound comparisons so small values stay zero-overhead
+          steps += 1;
+          if (steps > 32) {
+            if (visited === null) visited = new WeakMap<TautValue, WeakSet<TautValue>>();
+            let seenForA = visited.get(a);
+            if (seenForA !== undefined && seenForA.has(b)) continue;
+            if (seenForA === undefined) {
+              seenForA = new WeakSet<TautValue>();
+              visited.set(a, seenForA);
+            }
+            seenForA.add(b);
+          }
+
+          if (a.kind === "Struct") {
+            const bs = b as typeof a;
+            if (a.moduleName !== bs.moduleName || a.name !== bs.name) return false;
+            if (a.fields.size !== bs.fields.size) return false;
+            for (const [k, v] of a.fields) {
+              const bv = bs.fields.get(k);
+              if (bv === undefined) return false;
+              stackA.push(v);
+              stackB.push(bv);
+            }
+          } else if (a.kind === "Record") {
+            const br = b as typeof a;
+            if (a.fields.size !== br.fields.size) return false;
+            for (const [k, v] of a.fields) {
+              const bv = br.fields.get(k);
+              if (bv === undefined) return false;
+              stackA.push(v);
+              stackB.push(bv);
+            }
+          } else if (a.kind === "Tuple") {
+            const bt = b as typeof a;
+            if (a.elements.length !== bt.elements.length) return false;
+            for (let i = a.elements.length - 1; i >= 0; i--) {
+              stackA.push(a.elements[i]!);
+              stackB.push(bt.elements[i]!);
+            }
+          } else if (a.kind === "Array") {
+            const ba = b as typeof a;
+            if (a.elements.length !== ba.elements.length) return false;
+            for (let i = a.elements.length - 1; i >= 0; i--) {
+              stackA.push(a.elements[i]!);
+              stackB.push(ba.elements[i]!);
+            }
+          } else {
+            const bv = b as typeof a;
+            if (
+              a.ownerModule !== bv.ownerModule ||
+              a.ownerName !== bv.ownerName ||
+              a.variant !== bv.variant ||
+              a.payload.kind !== bv.payload.kind
+            ) {
+              return false;
+            }
+            if (a.payload.kind === "Nullary") continue;
+            if (a.payload.kind === "Tuple") {
+              const bp = bv.payload as typeof a.payload;
+              if (a.payload.args.length !== bp.args.length) return false;
+              for (let i = a.payload.args.length - 1; i >= 0; i--) {
+                stackA.push(a.payload.args[i]!);
+                stackB.push(bp.args[i]!);
+              }
+            } else {
+              const bp = bv.payload as typeof a.payload;
+              if (a.payload.fields.size !== bp.fields.size) return false;
+              for (const [k, v] of a.payload.fields) {
+                const other = bp.fields.get(k);
+                if (other === undefined) return false;
+                stackA.push(v);
+                stackB.push(other);
+              }
+            }
+          }
+          continue;
+        }
+        default:
+          throw new TautTrap("NonEqType", `Type ${a.kind} does not support equality`);
+      }
+    }
+    return true;
   }
 
   private compareValues(lhs: TautValue, rhs: TautValue): -1 | 0 | 1 {
@@ -2520,7 +3331,6 @@ export class ReferenceInterpreter {
       const segNodes = expr.target.path.segments;
       const segs = segNodes.length === 1 ? [segNodes[0]!.name] : segNodes.map((s) => s.name);
 
-      // 1. Domain static member (`Usd.min`, `Usd.max`, `Usd.zero`, `Usd.from_decimal`, `Usd.from_int`)
       const domDef = this.resolveDomainStatic(ctx.mod, segs);
       if (domDef !== null) {
         if (fieldName === "min" || fieldName === "max" || fieldName === "zero") {
@@ -2534,6 +3344,8 @@ export class ReferenceInterpreter {
             fnDecl: null,
             lambdaExpr: null,
             params: ["x"],
+            paramTypes: null,
+            returnType: null,
             body: expr,
             env: new RuntimeEnv(null),
             builtinFn: (args, inC) => this.applyDomainConversion(domDef, args[0]!, inC),
@@ -2541,7 +3353,6 @@ export class ReferenceInterpreter {
         }
       }
 
-      // 2. Stdlib module constant or first-class built-in function
       const stdName = this.resolveStdlibModuleName(ctx.mod, segs);
       if (stdName !== null) {
         if (stdName === "Core.Array" && fieldName === "MAX_LEN") {
@@ -2565,25 +3376,29 @@ export class ReferenceInterpreter {
           fnDecl: null,
           lambdaExpr: null,
           params: [],
+          paramTypes: null,
+          returnType: null,
           body: expr,
           env: new RuntimeEnv(null),
           builtinFn: (args, inC) => this.evalStdlibDirect(stdName, fieldName, args, inC),
         };
       }
 
-      // 3. Imported user module value or function reference (`Ledger.transfer`)
       const targetMod = this.resolveModulePrefix(ctx.mod, segs);
       if (targetMod !== null) {
-        const top = targetMod.topValues.get(fieldName);
+        const top = this.ensureTopValue(targetMod, fieldName);
         if (top !== undefined) return ctx.inContract ? this.toContractValue(top) : top;
         const fnDecl = targetMod.fnsByName.get(fieldName);
         if (fnDecl !== undefined && fnDecl.body !== null) {
+          const sig = targetMod.checked.fnSigs.get(fnDecl);
           return {
             kind: "Closure",
             moduleName: targetMod.checked.iface.moduleName,
             fnDecl,
             lambdaExpr: null,
             params: fnDecl.params.map((p) => p.name.name),
+            paramTypes: sig ? sig.params.map((p) => p.type) : null,
+            returnType: sig ? sig.returnType : null,
             body: fnDecl.body,
             env: new RuntimeEnv(null),
           };
@@ -2591,7 +3406,6 @@ export class ReferenceInterpreter {
       }
     }
 
-    // 4. Runtime Struct / Record / ArrayBuilder field or method access
     const targetVal = this.evalExpr(ctx, expr.target, env, false) as TautValue;
     const unwrapped = targetVal.kind === "Opaque" ? targetVal.inner : targetVal;
     if (unwrapped.kind === "ArrayBuilder") {
@@ -2607,6 +3421,8 @@ export class ReferenceInterpreter {
           fnDecl: null,
           lambdaExpr: null,
           params: ["item"],
+          paramTypes: null,
+          returnType: null,
           body: expr,
           env: new RuntimeEnv(null),
           builtinFn: (args) => {
@@ -2657,14 +3473,51 @@ export class ReferenceInterpreter {
     }
   }
 
-  private evalPipe(ctx: EvalCtx, expr: PipeExpr, env: RuntimeEnv): TautValue {
+  /**
+   * Evaluates `left |> right` with:
+   * - Major #1: unwrapping `TryPropagateExpr` (`1 |> r()?`) and `ParenExpr` on RHS
+   * - Major #2: self-tail-call support for `(n - 1) |> f` and `(n - 1) |> f()`
+   * - Major #5: preserving `pipeExpr` for `Array.sum_by` / `prefix_sum_by` result typing
+   */
+  private evalPipe(
+    ctx: EvalCtx,
+    expr: PipeExpr,
+    env: RuntimeEnv,
+    inTailPosition: boolean,
+  ): TautValue | SelfTailCallSignal {
     const leftVal = this.evalExpr(ctx, expr.left, env, false) as TautValue;
 
-    if (expr.right.kind === "CallExpr") {
-      return this.evalCallWithPreEvaluatedFirst(ctx, expr.right, leftVal, env);
+    let rhs: Expr = expr.right;
+    let tailOk = inTailPosition;
+    while (rhs.kind === "ParenExpr" || rhs.kind === "TryPropagateExpr") {
+      if (rhs.kind === "TryPropagateExpr") {
+        tailOk = tailOk && ctx.tryDepth === 0;
+        rhs = rhs.target;
+      } else {
+        rhs = rhs.inner;
+      }
     }
 
-    const fnVal = this.evalExpr(ctx, expr.right, env, false) as TautValue;
+    if (rhs.kind === "CallExpr") {
+      return this.evalCallInner(ctx, rhs, leftVal, env, tailOk, expr);
+    }
+
+    // Bare self-tail-call via pipe: `(n - 1) |> f`
+    if (rhs.kind === "VarExpr" && env.get(rhs.name) === undefined) {
+      const fnDecl = ctx.mod.fnsByName.get(rhs.name);
+      if (fnDecl !== undefined && fnDecl.body !== null) {
+        const sig = ctx.mod.checked.fnSigs.get(fnDecl)!;
+        const coercedArg = ctx.inContract
+          ? this.coerceToContractNominal(ctx.mod, leftVal, sig.params[0]!.type)
+          : this.coerceToType(ctx.mod, leftVal, sig.params[0]!.type, false);
+        if (tailOk && fnDecl === ctx.selfFn && ctx.tryDepth === 0) {
+          return { __selfTailCall: true, args: [coercedArg] };
+        }
+        return this.callUserFn(ctx.mod, fnDecl, [coercedArg], ctx.inContract, true);
+      }
+    }
+
+    const fnVal = this.evalExpr(ctx, rhs, env, false) as TautValue;
     if (fnVal.kind !== "Closure") {
       throw new TautTrap("TypeMismatch", `Pipe target must be callable, got ${fnVal.kind}`);
     }
@@ -2677,16 +3530,7 @@ export class ReferenceInterpreter {
     env: RuntimeEnv,
     inTailPosition: boolean,
   ): TautValue | SelfTailCallSignal {
-    return this.evalCallInner(ctx, expr, null, env, inTailPosition);
-  }
-
-  private evalCallWithPreEvaluatedFirst(
-    ctx: EvalCtx,
-    expr: CallExpr,
-    firstVal: TautValue,
-    env: RuntimeEnv,
-  ): TautValue {
-    return this.evalCallInner(ctx, expr, firstVal, env, false) as TautValue;
+    return this.evalCallInner(ctx, expr, null, env, inTailPosition, expr);
   }
 
   private evalCallInner(
@@ -2695,13 +3539,13 @@ export class ReferenceInterpreter {
     pipedFirst: TautValue | null,
     env: RuntimeEnv,
     inTailPosition: boolean,
+    outerExpr: Expr,
   ): TautValue | SelfTailCallSignal {
-    // 1. Tuple-payload variant constructor call (`Ok(x)`, `Fail(e)`, `Some(v)`, `Mod.Type.Var(x)`)
+    // 1. Tuple-payload variant constructor call (`Ok(x)`, `Fail(e)`, `Some(v)`, `T.Box(x)`)
     if (expr.callee.kind === "PathExpr") {
       const segNodes = expr.callee.path.segments;
       const leaf = segNodes[segNodes.length - 1]!.name;
-      const resTy = ctx.mod.checked.exprTypes.get(expr);
-      const args = this.evalNormalArgs(ctx, expr.args, pipedFirst, env);
+      const resTy = ctx.mod.checked.exprTypes.get(outerExpr) ?? ctx.mod.checked.exprTypes.get(expr);
 
       if (resTy?.kind === "Adt" || resTy?.kind === "Error" || resTy?.kind === "ErrorSet") {
         const owner =
@@ -2712,11 +3556,10 @@ export class ReferenceInterpreter {
               )
             : { moduleName: resTy.moduleName, name: resTy.name };
         const shape = this.lookupVariantShape(resTy, owner.moduleName, owner.name, leaf);
-        const coercedArgs =
-          !ctx.inContract && shape?.kind === "Tuple"
-            ? args.map((a, i) => this.coerceToType(ctx.mod, a, shape.types[i]!, false))
-            : args;
-        return vVariant(owner.moduleName, owner.name, leaf, { kind: "Tuple", args: coercedArgs });
+        const paramTys = shape?.kind === "Tuple" ? shape.types : null;
+        // B5 + B2: evaluate & coerce each arg left-to-right BEFORE evaluating subsequent args!
+        const args = this.evalCoercedArgs(ctx, ctx.mod, expr.args, pipedFirst, paramTys, env);
+        return vVariant(owner.moduleName, owner.name, leaf, { kind: "Tuple", args });
       }
       throw new TautTrap("UnknownConstructor", `Cannot invoke path '${segNodes.map((s) => s.name).join(".")}'`);
     }
@@ -2738,13 +3581,13 @@ export class ReferenceInterpreter {
       const stdName = this.resolveStdlibModuleName(ctx.mod, segs);
       if (stdName !== null) {
         if (stdName === "Core.Array" && member === "fold") {
-          return this.evalArrayFold(ctx, expr, pipedFirst, env);
+          return this.evalArrayFold(ctx, expr, pipedFirst, env, outerExpr);
         }
         if (stdName === "Core.Array" && member === "sum_by") {
-          return this.evalArraySumBy(ctx, expr, pipedFirst, env);
+          return this.evalArraySumBy(ctx, expr, pipedFirst, env, outerExpr);
         }
         if (stdName === "Core.Array" && member === "prefix_sum_by") {
-          return this.evalArrayPrefixSumBy(ctx, expr, pipedFirst, env);
+          return this.evalArrayPrefixSumBy(ctx, expr, pipedFirst, env, outerExpr);
         }
         if (stdName === "Core.Array" && member === "build") {
           return this.evalArrayBuildCall(ctx, expr, pipedFirst, env);
@@ -2752,7 +3595,17 @@ export class ReferenceInterpreter {
         if (stdName === "Core.Decimal") {
           return this.evalDecimalBuiltin(ctx, member, expr.args, pipedFirst, env);
         }
-        const args = this.evalNormalArgs(ctx, expr.args, pipedFirst, env);
+        const resTy = ctx.mod.checked.exprTypes.get(outerExpr) ?? ctx.mod.checked.exprTypes.get(expr);
+        // For Array.push / Array.set, coerce element arg against array element type immediately (B1/B5)
+        let paramTys: (Ty | undefined)[] | null = null;
+        if (stdName === "Core.Array" && resTy?.kind === "Array") {
+          if (member === "push") paramTys = [undefined, resTy.element];
+          else if (member === "set") paramTys = [undefined, undefined, resTy.element];
+        }
+        const args =
+          paramTys !== null
+            ? this.evalCoercedArgs(ctx, ctx.mod, expr.args, pipedFirst, paramTys, env)
+            : this.evalNormalArgs(ctx, expr.args, pipedFirst, env);
         return this.evalStdlibDirect(stdName, member, args, ctx.inContract);
       }
 
@@ -2761,40 +3614,85 @@ export class ReferenceInterpreter {
       if (targetMod !== null) {
         const fnDecl = targetMod.fnsByName.get(member);
         if (fnDecl !== undefined && fnDecl.body !== null) {
-          const args = this.evalNormalArgs(ctx, expr.args, pipedFirst, env);
-          if (
-            inTailPosition &&
-            !ctx.inContract &&
-            targetMod === ctx.mod &&
-            fnDecl === ctx.selfFn &&
-            ctx.tryDepth === 0
-          ) {
+          const sig = targetMod.checked.fnSigs.get(fnDecl)!;
+          const paramTys = sig.params.map((p) => p.type);
+          const args = this.evalCoercedArgs(ctx, targetMod, expr.args, pipedFirst, paramTys, env);
+          if (inTailPosition && targetMod === ctx.mod && fnDecl === ctx.selfFn && ctx.tryDepth === 0) {
             return { __selfTailCall: true, args };
           }
-          return this.callUserFn(targetMod, fnDecl, args, ctx.inContract);
+          return this.callUserFn(targetMod, fnDecl, args, ctx.inContract, true);
         }
       }
     }
 
-    // 3. Direct local self-tail-call check (`f(...)` where `f` is current function)
+    // 3. Direct local user function call (B5 left-to-right immediate arg coercion + TCO!)
     if (expr.callee.kind === "VarExpr" && env.get(expr.callee.name) === undefined) {
       const fnDecl = ctx.mod.fnsByName.get(expr.callee.name);
       if (fnDecl !== undefined && fnDecl.body !== null) {
-        const args = this.evalNormalArgs(ctx, expr.args, pipedFirst, env);
-        if (inTailPosition && !ctx.inContract && fnDecl === ctx.selfFn && ctx.tryDepth === 0) {
+        const sig = ctx.mod.checked.fnSigs.get(fnDecl)!;
+        const paramTys = sig.params.map((p) => p.type);
+        const args = this.evalCoercedArgs(ctx, ctx.mod, expr.args, pipedFirst, paramTys, env);
+        if (inTailPosition && fnDecl === ctx.selfFn && ctx.tryDepth === 0) {
           return { __selfTailCall: true, args };
         }
-        return this.callUserFn(ctx.mod, fnDecl, args, ctx.inContract);
+        return this.callUserFn(ctx.mod, fnDecl, args, ctx.inContract, true);
       }
     }
 
-    // 4. General closure / method call
+    // 4. General closure / method call (B1 + B5: coerce each arg immediately against closure.paramTypes!)
     const calleeVal = this.evalExpr(ctx, expr.callee, env, false) as TautValue;
-    const args = this.evalNormalArgs(ctx, expr.args, pipedFirst, env);
     if (calleeVal.kind !== "Closure") {
       throw new TautTrap("TypeMismatch", `Cannot call non-callable value of kind ${calleeVal.kind}`);
     }
-    return this.callClosure(calleeVal, args, ctx.inContract);
+    const targetMod = this.modules.get(calleeVal.moduleName) ?? ctx.mod;
+    const args =
+      calleeVal.paramTypes !== null
+        ? this.evalCoercedArgs(ctx, targetMod, expr.args, pipedFirst, calleeVal.paramTypes, env)
+        : this.evalNormalArgs(ctx, expr.args, pipedFirst, env);
+    return this.callClosure(calleeVal, args, ctx.inContract, calleeVal.paramTypes !== null);
+  }
+
+  /** Evaluates arguments strictly left-to-right, applying coercion to each arg BEFORE evaluating the next (B5). */
+  private evalCoercedArgs(
+    ctx: EvalCtx,
+    targetMod: LoadedModule,
+    callArgs: readonly CallArg[],
+    pipedFirst: TautValue | null,
+    paramTypes: readonly (Ty | undefined)[] | null,
+    env: RuntimeEnv,
+  ): TautValue[] {
+    const out: TautValue[] = [];
+    let pIdx = 0;
+
+    if (pipedFirst !== null) {
+      const pt = paramTypes?.[pIdx];
+      out.push(
+        pt !== undefined
+          ? ctx.inContract
+            ? this.coerceToContractNominal(targetMod, pipedFirst, pt)
+            : this.coerceToType(targetMod, pipedFirst, pt, false)
+          : pipedFirst,
+      );
+      pIdx += 1;
+    }
+
+    for (let i = 0; i < callArgs.length; i++) {
+      const arg = callArgs[i]!;
+      if (arg.kind === "FoldInvariantArg") {
+        throw new TautTrap("MisplacedFoldInvariant", "Inline `invariant` is only valid in `Array.fold`");
+      }
+      const rawVal = this.evalExpr(ctx, arg.value, env, false) as TautValue;
+      const pt = paramTypes?.[pIdx];
+      out.push(
+        pt !== undefined
+          ? ctx.inContract
+            ? this.coerceToContractNominal(targetMod, rawVal, pt)
+            : this.coerceToType(targetMod, rawVal, pt, false)
+          : rawVal,
+      );
+      pIdx += 1;
+    }
+    return out;
   }
 
   private evalNormalArgs(
@@ -2816,7 +3714,7 @@ export class ReferenceInterpreter {
   }
 
   // ==========================================================================
-  // Specialized Built-ins: Array.fold / sum_by / prefix_sum_by / build & Decimal.*
+  // Specialized Built-ins: Array.fold (with O(1) prefix_sum_by cache!), sum_by, build, Decimal.*
   // ==========================================================================
 
   private evalArrayFold(
@@ -2824,6 +3722,7 @@ export class ReferenceInterpreter {
     expr: CallExpr,
     pipedFirst: TautValue | null,
     env: RuntimeEnv,
+    outerExpr: Expr,
   ): TautValue {
     const allArgs = expr.args;
     const offset = pipedFirst !== null ? -1 : 0;
@@ -2861,7 +3760,16 @@ export class ReferenceInterpreter {
       throw new TautTrap("TypeMismatch", `Array.fold step must be a function`);
     }
 
-    // Perf P1: hoist immutable contract-promoted enclosing scope ONCE before the loop!
+    // B1: coerce initial accumulator against stepFn's declared accumulator type (and fold result type)!
+    const foldResTy = ctx.mod.checked.exprTypes.get(outerExpr) ?? ctx.mod.checked.exprTypes.get(expr);
+    const accParamTy = stepFn.paramTypes?.[0] ?? foldResTy ?? null;
+    if (accParamTy !== null) {
+      acc = ctx.inContract
+        ? this.coerceToContractNominal(ctx.mod, acc, accParamTy)
+        : this.coerceToType(ctx.mod, acc, accParamTy, false);
+    }
+
+    // Perf P1: hoist contract-promoted scope AND create incremental `prefix_sum_by` cache ONCE!
     let invStepEnv: RuntimeEnv | null = null;
     let invCtx: EvalCtx | null = null;
     let idxParam = "_";
@@ -2870,9 +3778,16 @@ export class ReferenceInterpreter {
       const baseInvEnv = new RuntimeEnv(null);
       this.copyScopeToContract(env, baseInvEnv);
       invStepEnv = new RuntimeEnv(baseInvEnv);
-      invCtx = { mod: ctx.mod, inContract: true, selfFn: null, tryDepth: 0 };
       idxParam = invArg.params[0]!.name;
       accParam = invArg.params[1]!.name;
+      invCtx = {
+        mod: ctx.mod,
+        inContract: true,
+        selfFn: null,
+        tryDepth: 0,
+        prefixCache: new Map<string, PrefixSumCacheEntry>(),
+        foldBaseEnv: baseInvEnv,
+      };
     }
 
     const checkLoopInv = (index: number, currentAcc: TautValue): void => {
@@ -2892,7 +3807,8 @@ export class ReferenceInterpreter {
     const len = elements.length;
     checkLoopInv(0, acc);
     for (let i = 0; i < len; i++) {
-      acc = this.callClosure(stepFn, [acc, elements[i]!], ctx.inContract);
+      // B1: callClosure coerces both `acc` and `elements[i]` against stepFn.paramTypes & returnType!
+      acc = this.callClosure(stepFn, [acc, elements[i]!], ctx.inContract, false);
       checkLoopInv(i + 1, acc);
     }
     return acc;
@@ -2905,9 +3821,10 @@ export class ReferenceInterpreter {
       chain.push(cur);
       cur = cur.parent;
     }
+    const memo = new Map<TautValue, TautValue>();
     for (let i = chain.length - 1; i >= 0; i--) {
       for (const [k, v] of chain[i]!.bindings) {
-        dst.set(k, this.toContractValue(v));
+        dst.set(k, this.toContractValue(v, memo));
       }
     }
   }
@@ -2917,6 +3834,7 @@ export class ReferenceInterpreter {
     expr: CallExpr,
     pipedFirst: TautValue | null,
     env: RuntimeEnv,
+    outerExpr: Expr,
   ): TautValue {
     const args = this.evalNormalArgs(ctx, expr.args, pipedFirst, env);
     const items = args[0]!;
@@ -2926,7 +3844,7 @@ export class ReferenceInterpreter {
     }
     const elements = items.elements;
     const len = elements.length;
-    const resTy = ctx.mod.checked.exprTypes.get(expr);
+    const resTy = ctx.mod.checked.exprTypes.get(outerExpr) ?? ctx.mod.checked.exprTypes.get(expr);
     let acc = this.typedZero(resTy, ctx.inContract);
     for (let i = 0; i < len; i++) {
       const term = this.callClosure(fn, [elements[i]!], ctx.inContract);
@@ -2940,6 +3858,7 @@ export class ReferenceInterpreter {
     expr: CallExpr,
     pipedFirst: TautValue | null,
     env: RuntimeEnv,
+    outerExpr: Expr,
   ): TautValue {
     const args = this.evalNormalArgs(ctx, expr.args, pipedFirst, env);
     const items = args[0]!;
@@ -2954,7 +3873,49 @@ export class ReferenceInterpreter {
     if (n < 0 || n > len) {
       throw new TautTrap("IndexOutOfBounds", `Array.prefix_sum_by count ${n} out of range [0, ${len}]`);
     }
-    const resTy = ctx.mod.checked.exprTypes.get(expr);
+    const resTy = ctx.mod.checked.exprTypes.get(outerExpr) ?? ctx.mod.checked.exprTypes.get(expr);
+
+    // Perf P1: incremental O(1)-amortized prefix sum cache inside Array.fold invariants!
+    if (ctx.prefixCache !== null && ctx.foldBaseEnv !== null && fn.lambdaExpr !== null) {
+      const cacheKey = `${getObjId(elements)}:${getObjId(fn.lambdaExpr)}`;
+      let entry = ctx.prefixCache.get(cacheKey);
+      let cacheable = entry !== undefined;
+      if (!cacheable) {
+        // Walk every env frame from `fn.env` up to `foldBaseEnv`, collecting ALL per-iteration bindings
+        // (including `i`, `acc`, and any inner `let`-bound variables inside the invariant body!).
+        const forbidden = new Set<string>();
+        let cur: RuntimeEnv | null = fn.env;
+        let reachedBase = false;
+        while (cur !== null) {
+          if (cur === ctx.foldBaseEnv) {
+            reachedBase = true;
+            break;
+          }
+          for (const k of cur.bindings.keys()) {
+            forbidden.add(k);
+          }
+          cur = cur.parent;
+        }
+        cacheable =
+          reachedBase &&
+          (forbidden.size === 0 || !exprReferencesAnyVar(fn.lambdaExpr.body, forbidden));
+        if (cacheable) {
+          entry = { elements, prefixSums: [this.typedZero(resTy, ctx.inContract)] };
+          ctx.prefixCache.set(cacheKey, entry);
+        }
+      }
+      if (entry !== undefined) {
+        // Extend lazily 1 step at a time (preserves exact trap order!)
+        while (entry.prefixSums.length <= n) {
+          const k = entry.prefixSums.length - 1;
+          const term = this.callClosure(fn, [elements[k]!], ctx.inContract);
+          const nextSum = this.evalArithmetic("+", entry.prefixSums[k]!, term);
+          entry.prefixSums.push(nextSum);
+        }
+        return entry.prefixSums[n]!;
+      }
+    }
+
     let acc = this.typedZero(resTy, ctx.inContract);
     for (let i = 0; i < n; i++) {
       const term = this.callClosure(fn, [elements[i]!], ctx.inContract);
@@ -3237,7 +4198,7 @@ export class ReferenceInterpreter {
   }
 
   // ==========================================================================
-  // Domain Narrowing, Conversions, & Recursive Type Coercion Helpers
+  // Domain Narrowing, Conversions, & Iterative DAG-Memoized Coercion (Exec + Contract)
   // ==========================================================================
 
   private applyDomainConversion(domDef: DomainDef, val: TautValue, inContract: boolean): TautValue {
@@ -3249,7 +4210,6 @@ export class ReferenceInterpreter {
           throw new TautTrap("ContractTypeMismatch", `${domDef.name}.from_decimal expects MathDecimal`);
         }
         const tagged = MathDecimal.fromDecimal(promoted.value, domDef.base.scale, domKey);
-        // SPEC §4.2.1: path-sensitive well-definedness checks nominal bounds & domain invariants
         checkNominalBoundsBig(tagged.coeff, domDef.min, domDef.max, domDef.name);
         const res: TautValue = { kind: "MathDecimal", value: tagged };
         this.checkDomainInvariants(domDef, res);
@@ -3278,7 +4238,8 @@ export class ReferenceInterpreter {
   }
 
   private narrowToDomain(val: TautValue, target: DomainTy): TautValue {
-    const raw = val.kind === "Domain" ? val.inner : val;
+    const unwrapped = val.kind === "Opaque" ? val.inner : val;
+    const raw = unwrapped.kind === "Domain" ? unwrapped.inner : unwrapped;
     let res: TautValue;
     switch (target.base.kind) {
       case "Int": {
@@ -3356,142 +4317,415 @@ export class ReferenceInterpreter {
     return res;
   }
 
-  private checkContractDomainBounds(val: TautValue, domTy: DomainTy): void {
-    if (val.kind === "MathInt") {
-      checkNominalBoundsBig(val.value.value, domTy.min, domTy.max, domTy.name);
-    } else if (val.kind === "MathDecimal") {
-      checkNominalBoundsBig(val.value.coeff, domTy.min, domTy.max, domTy.name);
+  /**
+   * Iterative, DAG-memoized coercion for BOTH executable mode (`inContract=false`)
+   * and contract nominal construction (`inContract=true`, B2).
+   * Handles 20,000-deep linked lists with zero JS stack overflow and depth-17 shared DAGs in O(|V|).
+   */
+  private coerceToContractNominal(rootMod: LoadedModule, rootVal: TautValue, rootTy: Ty): TautValue {
+    return this.coerceIterative(rootMod, rootVal, rootTy, true);
+  }
+
+  private coerceToType(
+    rootMod: LoadedModule,
+    rootVal: TautValue,
+    rootTy: Ty,
+    inContract: boolean,
+  ): TautValue {
+    return this.coerceIterative(rootMod, rootVal, rootTy, inContract);
+  }
+
+  private coerceIterative(
+    rootMod: LoadedModule,
+    rootVal: TautValue,
+    rootTy: Ty,
+    inContract: boolean,
+  ): TautValue {
+    // Fast scalar path (avoids allocating work stack & memo maps for 99% of calls!)
+    if (
+      !tyMayNeedCoercion(rootTy) &&
+      rootVal.kind !== "Opaque"
+    ) {
+      return rootVal;
+    }
+    if (rootTy.kind === "Domain") {
+      if (rootTy.unnarrowed) {
+        return rootVal.kind === "Opaque" ? rootVal.inner : rootVal;
+      }
+      return inContract
+        ? this.coerceContractDomainScalar(rootVal, rootTy)
+        : this.narrowToDomain(rootVal, rootTy);
+    }
+
+    const memo = new Map<TautValue, Map<string, TautValue>>();
+    const getMemo = (v: TautValue, k: string): TautValue | undefined => memo.get(v)?.get(k);
+    const setMemo = (v: TautValue, k: string, res: TautValue): void => {
+      let m = memo.get(v);
+      if (m === undefined) {
+        m = new Map();
+        memo.set(v, m);
+      }
+      m.set(k, res);
+    };
+
+    type Frame = {
+      readonly mod: LoadedModule;
+      readonly val: TautValue;
+      readonly ty: Ty;
+      readonly key: string;
+      expanded: boolean;
+      // Optional child plans computed on expansion
+      childTys?: readonly Ty[];
+      childKeys?: readonly string[];
+      childFieldNames?: readonly string[];
+      ownerMod?: LoadedModule;
+      structDef?: StructDef;
+      opaqueDef?: OpaqueDef;
+      unwrapTarget?: TautValue;
+      unwrapKey?: string;
+    };
+
+    const stack: Frame[] = [
+      { mod: rootMod, val: rootVal, ty: rootTy, key: tyMemoKey(rootTy), expanded: false },
+    ];
+
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1]!;
+      const { mod, val, ty, key } = top;
+
+      if (getMemo(val, key) !== undefined) {
+        stack.pop();
+        continue;
+      }
+
+      // 1. Domain leaf
+      if (ty.kind === "Domain") {
+        const res = ty.unnarrowed
+          ? val.kind === "Opaque"
+            ? val.inner
+            : val
+          : inContract
+            ? this.coerceContractDomainScalar(val, ty)
+            : this.narrowToDomain(val, ty);
+        setMemo(val, key, res);
+        stack.pop();
+        continue;
+      }
+
+      // 2. Opaque target: wrap & enforce invariant (in BOTH exec & contract mode!)
+      if (ty.kind === "Opaque") {
+        if (val.kind === "Opaque" && val.moduleName === ty.moduleName && val.name === ty.name) {
+          setMemo(val, key, val);
+          stack.pop();
+          continue;
+        }
+        const ownerMod = this.modules.get(ty.moduleName);
+        const def = ownerMod?.checked.iface.opaques.get(ty.name);
+        if (!top.expanded) {
+          top.expanded = true;
+          if (ownerMod && def && def.baseType !== null) {
+            const subst = makeTypeSubst(def.typeParams, ty.args);
+            const baseTy = substituteTy(def.baseType, subst);
+            const bk = tyMemoKey(baseTy);
+            top.ownerMod = ownerMod;
+            top.opaqueDef = def;
+            top.childTys = [baseTy];
+            top.childKeys = [bk];
+            if (getMemo(val, bk) === undefined) {
+              stack.push({ mod: ownerMod, val, ty: baseTy, key: bk, expanded: false });
+              continue;
+            }
+          }
+        }
+        const coercedInner =
+          top.childKeys !== undefined ? getMemo(val, top.childKeys[0]!) ?? val : val;
+        if (ownerMod && def) {
+          this.checkOpaqueInvariants(ownerMod, def, coercedInner);
+        }
+        setMemo(val, key, vOpaque(ty.moduleName, ty.name, coercedInner));
+        stack.pop();
+        continue;
+      }
+
+      // 3. Opaque value coerced to a non-Opaque expected type (Major #4: unwrap cleanly!)
+      if (val.kind === "Opaque" && ty.kind !== "TypeVar") {
+        if (!top.expanded) {
+          top.expanded = true;
+          top.unwrapTarget = val.inner;
+          top.unwrapKey = key;
+          if (getMemo(val.inner, key) === undefined) {
+            stack.push({ mod, val: val.inner, ty, key, expanded: false });
+            continue;
+          }
+        }
+        setMemo(val, key, getMemo(val.inner, key)!);
+        stack.pop();
+        continue;
+      }
+
+      // 4. Non-coercible leaves
+      if (!tyMayNeedCoercion(ty)) {
+        setMemo(val, key, val);
+        stack.pop();
+        continue;
+      }
+
+      // 5. Tuple container
+      if (ty.kind === "Tuple" && val.kind === "Tuple") {
+        if (!top.expanded) {
+          top.expanded = true;
+          const cKeys = ty.elements.map(tyMemoKey);
+          top.childKeys = cKeys;
+          let pushed = false;
+          for (let i = val.elements.length - 1; i >= 0; i--) {
+            const el = val.elements[i]!;
+            const ck = cKeys[i]!;
+            if (getMemo(el, ck) === undefined) {
+              stack.push({ mod, val: el, ty: ty.elements[i]!, key: ck, expanded: false });
+              pushed = true;
+            }
+          }
+          if (pushed) continue;
+        }
+        let changed = false;
+        const out: TautValue[] = new Array(val.elements.length);
+        for (let i = 0; i < val.elements.length; i++) {
+          const orig = val.elements[i]!;
+          const c = getMemo(orig, top.childKeys![i]!)!;
+          if (c !== orig) changed = true;
+          out[i] = c;
+        }
+        setMemo(val, key, changed ? { kind: "Tuple", elements: out } : val);
+        stack.pop();
+        continue;
+      }
+
+      // 6. Array container
+      if (ty.kind === "Array" && val.kind === "Array") {
+        if (!tyMayNeedCoercion(ty.element)) {
+          setMemo(val, key, val);
+          stack.pop();
+          continue;
+        }
+        const elemKey = tyMemoKey(ty.element);
+        if (!top.expanded) {
+          top.expanded = true;
+          let pushed = false;
+          for (let i = val.elements.length - 1; i >= 0; i--) {
+            const el = val.elements[i]!;
+            if (getMemo(el, elemKey) === undefined) {
+              stack.push({ mod, val: el, ty: ty.element, key: elemKey, expanded: false });
+              pushed = true;
+            }
+          }
+          if (pushed) continue;
+        }
+        let changed = false;
+        const out: TautValue[] = new Array(val.elements.length);
+        for (let i = 0; i < val.elements.length; i++) {
+          const orig = val.elements[i]!;
+          const c = getMemo(orig, elemKey)!;
+          if (c !== orig) changed = true;
+          out[i] = c;
+        }
+        setMemo(val, key, changed ? { kind: "Array", elements: out } : val);
+        stack.pop();
+        continue;
+      }
+
+      // 7. Record container
+      if (ty.kind === "Record" && val.kind === "Record") {
+        if (!top.expanded) {
+          top.expanded = true;
+          const names: string[] = [];
+          const cKeys: string[] = [];
+          let pushed = false;
+          for (const [fName, fVal] of val.fields) {
+            const fTy = ty.fields.get(fName);
+            if (fTy === undefined) continue;
+            const fk = tyMemoKey(fTy);
+            names.push(fName);
+            cKeys.push(fk);
+            if (getMemo(fVal, fk) === undefined) {
+              stack.push({ mod, val: fVal, ty: fTy, key: fk, expanded: false });
+              pushed = true;
+            }
+          }
+          top.childFieldNames = names;
+          top.childKeys = cKeys;
+          if (pushed) continue;
+        }
+        let changed = false;
+        const out = new Map<string, TautValue>(val.fields);
+        for (let i = 0; i < top.childFieldNames!.length; i++) {
+          const fn = top.childFieldNames![i]!;
+          const orig = val.fields.get(fn)!;
+          const c = getMemo(orig, top.childKeys![i]!)!;
+          if (c !== orig) changed = true;
+          out.set(fn, c);
+        }
+        setMemo(val, key, changed ? { kind: "Record", fields: out } : val);
+        stack.pop();
+        continue;
+      }
+
+      // 8. Struct container
+      if (ty.kind === "Struct" && val.kind === "Struct") {
+        const ownerMod = this.modules.get(ty.moduleName);
+        const def = ownerMod?.checked.iface.structs.get(ty.name);
+        if (!ownerMod || !def) {
+          setMemo(val, key, val);
+          stack.pop();
+          continue;
+        }
+        if (!top.expanded) {
+          top.expanded = true;
+          const subst = makeTypeSubst(def.typeParams, ty.args);
+          const names: string[] = [];
+          const cKeys: string[] = [];
+          let pushed = false;
+          for (const [fName, fVal] of val.fields) {
+            const rawFTy = def.fields.get(fName);
+            if (rawFTy === undefined) continue;
+            const fTy = substituteTy(rawFTy, subst);
+            const fk = tyMemoKey(fTy);
+            names.push(fName);
+            cKeys.push(fk);
+            if (getMemo(fVal, fk) === undefined) {
+              stack.push({ mod: ownerMod, val: fVal, ty: fTy, key: fk, expanded: false });
+              pushed = true;
+            }
+          }
+          top.ownerMod = ownerMod;
+          top.structDef = def;
+          top.childFieldNames = names;
+          top.childKeys = cKeys;
+          if (pushed) continue;
+        }
+        let changed = false;
+        const out = new Map<string, TautValue>(val.fields);
+        for (let i = 0; i < top.childFieldNames!.length; i++) {
+          const fn = top.childFieldNames![i]!;
+          const orig = val.fields.get(fn)!;
+          const c = getMemo(orig, top.childKeys![i]!)!;
+          if (c !== orig) changed = true;
+          out.set(fn, c);
+        }
+        const resVal: TautValue = changed
+          ? { kind: "Struct", moduleName: val.moduleName, name: val.name, fields: out }
+          : val;
+        if (changed) {
+          this.checkStructInvariants(ownerMod, def, resVal);
+        }
+        setMemo(val, key, resVal);
+        stack.pop();
+        continue;
+      }
+
+      // 9. ADT / Error / ErrorSet variant payload
+      if ((ty.kind === "Adt" || ty.kind === "Error" || ty.kind === "ErrorSet") && val.kind === "Variant") {
+        const shape = this.lookupVariantShape(ty, val.ownerModule, val.ownerName, val.variant);
+        if (shape === null || shape.kind === "Nullary") {
+          setMemo(val, key, val);
+          stack.pop();
+          continue;
+        }
+        if (shape.kind === "Tuple" && val.payload.kind === "Tuple") {
+          if (!top.expanded) {
+            top.expanded = true;
+            const cKeys = shape.types.map(tyMemoKey);
+            top.childKeys = cKeys;
+            let pushed = false;
+            for (let i = val.payload.args.length - 1; i >= 0; i--) {
+              const a = val.payload.args[i]!;
+              const ck = cKeys[i]!;
+              if (getMemo(a, ck) === undefined) {
+                stack.push({ mod, val: a, ty: shape.types[i]!, key: ck, expanded: false });
+                pushed = true;
+              }
+            }
+            if (pushed) continue;
+          }
+          let changed = false;
+          const out: TautValue[] = new Array(val.payload.args.length);
+          for (let i = 0; i < val.payload.args.length; i++) {
+            const orig = val.payload.args[i]!;
+            const c = getMemo(orig, top.childKeys![i]!)!;
+            if (c !== orig) changed = true;
+            out[i] = c;
+          }
+          setMemo(val, key, changed ? { ...val, payload: { kind: "Tuple", args: out } } : val);
+          stack.pop();
+          continue;
+        }
+        if (shape.kind === "Record" && val.payload.kind === "Record") {
+          if (!top.expanded) {
+            top.expanded = true;
+            const names: string[] = [];
+            const cKeys: string[] = [];
+            let pushed = false;
+            for (const [fName, fVal] of val.payload.fields) {
+              const fTy = shape.fields.get(fName);
+              if (fTy === undefined) continue;
+              const fk = tyMemoKey(fTy);
+              names.push(fName);
+              cKeys.push(fk);
+              if (getMemo(fVal, fk) === undefined) {
+                stack.push({ mod, val: fVal, ty: fTy, key: fk, expanded: false });
+                pushed = true;
+              }
+            }
+            top.childFieldNames = names;
+            top.childKeys = cKeys;
+            if (pushed) continue;
+          }
+          let changed = false;
+          const out = new Map<string, TautValue>(val.payload.fields);
+          for (let i = 0; i < top.childFieldNames!.length; i++) {
+            const fn = top.childFieldNames![i]!;
+            const orig = val.payload.fields.get(fn)!;
+            const c = getMemo(orig, top.childKeys![i]!)!;
+            if (c !== orig) changed = true;
+            out.set(fn, c);
+          }
+          setMemo(val, key, changed ? { ...val, payload: { kind: "Record", fields: out } } : val);
+          stack.pop();
+          continue;
+        }
+      }
+
+      setMemo(val, key, val);
+      stack.pop();
+    }
+
+    return getMemo(rootVal, tyMemoKey(rootTy))!;
+  }
+
+  private coerceContractDomainScalar(val: TautValue, domTy: DomainTy): TautValue {
+    const unwrapped = val.kind === "Opaque" ? val.inner : val;
+    const promoted = this.toContractValue(unwrapped);
+    const dk = domainKey(domTy.moduleName, domTy.name);
+    let res: TautValue;
+    if (domTy.base.kind === "Decimal53" || domTy.base.kind === "DecimalBig") {
+      if (promoted.kind !== "MathDecimal") {
+        throw new TautTrap("ContractTypeMismatch", `Expected MathDecimal for domain ${domTy.name}`);
+      }
+      const tagged = MathDecimal.fromDecimal(promoted.value, domTy.base.scale, dk);
+      checkNominalBoundsBig(tagged.coeff, domTy.min, domTy.max, domTy.name);
+      res = { kind: "MathDecimal", value: tagged };
+    } else {
+      if (promoted.kind !== "MathInt") {
+        throw new TautTrap("ContractTypeMismatch", `Expected MathInt for domain ${domTy.name}`);
+      }
+      const tagged = MathInt.fromInt(promoted.value, dk);
+      checkNominalBoundsBig(tagged.value, domTy.min, domTy.max, domTy.name);
+      res = { kind: "MathInt", value: tagged };
     }
     const domDef = this.modules.get(domTy.moduleName)?.checked.iface.domains.get(domTy.name);
     if (domDef !== undefined && domDef.decl.invariants.length > 0) {
-      this.checkDomainInvariants(domDef, val);
+      this.checkDomainInvariants(domDef, res);
     }
-  }
-
-  /** Recursively coerces runtime values to expected types (narrowing domains, wrapping/unwrapping opaques across containers). */
-  private coerceToType(
-    mod: LoadedModule,
-    val: TautValue,
-    expected: Ty,
-    inContract: boolean,
-  ): TautValue {
-    if (inContract) return val;
-
-    if (expected.kind === "Domain") {
-      return expected.unnarrowed ? val : this.narrowToDomain(val, expected);
-    }
-
-    if (expected.kind === "Opaque") {
-      if (val.kind === "Opaque" && val.moduleName === expected.moduleName && val.name === expected.name) {
-        return val;
-      }
-      const ownerMod = this.modules.get(expected.moduleName);
-      const def = ownerMod?.checked.iface.opaques.get(expected.name);
-      let coercedInner = val;
-      if (ownerMod && def) {
-        if (def.baseType !== null) {
-          const subst = makeTypeSubst(def.typeParams, expected.args);
-          coercedInner = this.coerceToType(ownerMod, val, substituteTy(def.baseType, subst), false);
-        }
-        this.checkOpaqueInvariants(ownerMod, def, coercedInner);
-      }
-      return vOpaque(expected.moduleName, expected.name, coercedInner);
-    }
-
-    // Unwrap opaque when targeting underlying base type (e.g. `let raw: Text = id`)
-    if (val.kind === "Opaque" && expected.kind !== "TypeVar") {
-      return this.coerceToType(mod, val.inner, expected, false);
-    }
-
-    if (expected.kind === "Tuple" && val.kind === "Tuple") {
-      let changed = false;
-      const out: TautValue[] = new Array(val.elements.length);
-      for (let i = 0; i < val.elements.length; i++) {
-        const el = val.elements[i]!;
-        const c = this.coerceToType(mod, el, expected.elements[i]!, false);
-        if (c !== el) changed = true;
-        out[i] = c;
-      }
-      return changed ? { kind: "Tuple", elements: out } : val;
-    }
-
-    if (expected.kind === "Array" && val.kind === "Array") {
-      if (!tyMayNeedCoercion(expected.element)) return val;
-      let changed = false;
-      const out: TautValue[] = new Array(val.elements.length);
-      for (let i = 0; i < val.elements.length; i++) {
-        const el = val.elements[i]!;
-        const c = this.coerceToType(mod, el, expected.element, false);
-        if (c !== el) changed = true;
-        out[i] = c;
-      }
-      return changed ? { kind: "Array", elements: out } : val;
-    }
-
-    if (expected.kind === "Record" && val.kind === "Record") {
-      let changed = false;
-      const out = new Map<string, TautValue>();
-      for (const [k, v] of val.fields) {
-        const fTy = expected.fields.get(k);
-        const c = fTy !== undefined ? this.coerceToType(mod, v, fTy, false) : v;
-        if (c !== v) changed = true;
-        out.set(k, c);
-      }
-      return changed ? { kind: "Record", fields: out } : val;
-    }
-
-    if (expected.kind === "Struct" && val.kind === "Struct") {
-      const ownerMod = this.modules.get(expected.moduleName);
-      const def = ownerMod?.checked.iface.structs.get(expected.name);
-      if (ownerMod && def) {
-        const subst = makeTypeSubst(def.typeParams, expected.args);
-        let changed = false;
-        const out = new Map<string, TautValue>();
-        for (const [k, v] of val.fields) {
-          const rawFTy = def.fields.get(k);
-          const c =
-            rawFTy !== undefined
-              ? this.coerceToType(ownerMod, v, substituteTy(rawFTy, subst), false)
-              : v;
-          if (c !== v) changed = true;
-          out.set(k, c);
-        }
-        return changed
-          ? { kind: "Struct", moduleName: val.moduleName, name: val.name, fields: out }
-          : val;
-      }
-      return val;
-    }
-
-    if ((expected.kind === "Adt" || expected.kind === "Error" || expected.kind === "ErrorSet") && val.kind === "Variant") {
-      const shape = this.lookupVariantShape(expected, val.ownerModule, val.ownerName, val.variant);
-      if (shape === null || shape.kind === "Nullary") return val;
-      if (shape.kind === "Tuple" && val.payload.kind === "Tuple") {
-        let changed = false;
-        const out: TautValue[] = new Array(val.payload.args.length);
-        for (let i = 0; i < val.payload.args.length; i++) {
-          const a = val.payload.args[i]!;
-          const c = this.coerceToType(mod, a, shape.types[i]!, false);
-          if (c !== a) changed = true;
-          out[i] = c;
-        }
-        return changed ? { ...val, payload: { kind: "Tuple", args: out } } : val;
-      }
-      if (shape.kind === "Record" && val.payload.kind === "Record") {
-        let changed = false;
-        const out = new Map<string, TautValue>();
-        for (const [k, v] of val.payload.fields) {
-          const fTy = shape.fields.get(k);
-          const c = fTy !== undefined ? this.coerceToType(mod, v, fTy, false) : v;
-          if (c !== v) changed = true;
-          out.set(k, c);
-        }
-        return changed ? { ...val, payload: { kind: "Record", fields: out } } : val;
-      }
-      return val;
-    }
-
-    return val;
+    return res;
   }
 
   private extractIndexInt(v: TautValue): number {
@@ -3499,11 +4733,10 @@ export class ReferenceInterpreter {
     if (inner.kind === "Int") return inner.value;
     if (inner.kind === "Domain" && inner.inner.kind === "Int") return inner.inner.value;
     if (inner.kind === "MathInt") {
-      const n = Number(inner.value.value);
-      if (!Number.isSafeInteger(n)) {
-        throw new TautTrap("IntOverflow", `Index out of safe integer range: ${safePreview(inner.value.value)}`);
+      if (inner.value.value < MIN_SAFE_INT_BIG || inner.value.value > MAX_SAFE_INT_BIG) {
+        throw new TautTrap("IndexOutOfBounds", `Index out of bounds: ${safePreview(inner.value.value)}`);
       }
-      return n;
+      return Number(inner.value.value);
     }
     throw new TautTrap("TypeMismatch", `Expected Int index, got ${inner.kind}`);
   }
