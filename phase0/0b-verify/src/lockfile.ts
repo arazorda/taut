@@ -68,6 +68,8 @@ export interface FunctionContractLock {
   readonly signatureHash: string;
   readonly bodyHash: string;
   readonly contractHash: string;
+  /** SHA-256 of transitive closure of helper functions referenced in requires/ensures/invariants (R10). */
+  readonly contractDepsHash?: string;
   /** Canonical SMT-LIB2 snapshot of the function's contract (requires + ensures + metadata). */
   readonly smtSnapshot: string;
 }
@@ -282,6 +284,234 @@ function mapDeterminacyStatus(det: DeterminacyReport | undefined): LockDetermina
   return det.status;
 }
 
+function collectContractHelperRefs(
+  expr: Expr,
+  mod: CheckedModule,
+  localFns: ReadonlyMap<string, FnDecl>,
+  outFns: Set<string>,
+  outTypes: Set<string>,
+): void {
+  const visit = (node: Expr): void => {
+    switch (node.kind) {
+      case "CallExpr": {
+        const callee = node.callee;
+        if (callee.kind === "VarExpr") {
+          if (localFns.has(callee.name)) outFns.add(callee.name);
+        } else if (callee.kind === "FieldExpr" && callee.target.kind === "PathExpr") {
+          const segs = callee.target.path.segments.map((s) => s.name);
+          const modKey = segs.join(".");
+          if (modKey === mod.iface.moduleName && localFns.has(callee.field.name)) {
+            outFns.add(callee.field.name);
+          } else if (segs.length === 1 && mod.iface.domains.has(segs[0]!)) {
+            outTypes.add(segs[0]!);
+          }
+        } else {
+          visit(callee);
+        }
+        for (const a of node.args) {
+          if (a.kind === "FoldInvariantArg") visit(a.body);
+          else visit(a.value);
+        }
+        return;
+      }
+      case "ParenExpr":
+        visit(node.inner);
+        return;
+      case "BlockExpr":
+        for (const s of node.stmts) {
+          if (s.kind === "LetStmt") visit(s.value);
+          else visit(s.expr);
+        }
+        if (node.tail !== null) visit(node.tail);
+        return;
+      case "IfExpr":
+        visit(node.condition);
+        visit(node.thenBranch);
+        if (node.elseBranch !== null) visit(node.elseBranch);
+        return;
+      case "MatchExpr":
+        visit(node.scrutinee);
+        for (const arm of node.arms) visit(arm.body);
+        return;
+      case "TryExpr":
+        visit(node.body);
+        for (const arm of node.arms) visit(arm.body);
+        return;
+      case "TryPropagateExpr":
+        visit(node.target);
+        return;
+      case "FailExpr":
+        visit(node.error);
+        return;
+      case "UnaryExpr":
+        visit(node.operand);
+        return;
+      case "BinaryExpr":
+      case "PipeExpr":
+        visit(node.left);
+        visit(node.right);
+        return;
+      case "FieldExpr":
+      case "TupleIndexExpr":
+        visit(node.target);
+        return;
+      case "IndexExpr":
+        visit(node.target);
+        visit(node.index);
+        return;
+      case "TupleExpr":
+      case "ArrayExpr":
+        for (const e of node.elements) visit(e);
+        return;
+      case "RecordLitExpr":
+        if (node.spread !== null) visit(node.spread);
+        for (const f of node.fields) visit(f.value);
+        return;
+      case "StructLitExpr": {
+        const segs = node.path.segments;
+        if (segs.length === 1) outTypes.add(segs[0]!.name);
+        if (node.spread !== null) visit(node.spread);
+        for (const f of node.fields) visit(f.value);
+        return;
+      }
+      case "LambdaExpr":
+        visit(node.body);
+        return;
+      default:
+        return;
+    }
+  };
+  visit(expr);
+}
+
+function collectNominalNamesFromTy(ty: import("../../0a-kernel/src/patterns.ts").Ty, out: Set<string>, modName: string): void {
+  switch (ty.kind) {
+    case "Domain":
+    case "Opaque":
+    case "Struct":
+    case "Adt":
+      if (ty.moduleName === modName) out.add(ty.name);
+      if ("args" in ty) {
+        for (const a of ty.args) collectNominalNamesFromTy(a, out, modName);
+      }
+      return;
+    case "Array":
+      collectNominalNamesFromTy(ty.element, out, modName);
+      return;
+    case "Tuple":
+      for (const e of ty.elements) collectNominalNamesFromTy(e, out, modName);
+      return;
+    case "Record":
+      for (const v of ty.fields.values()) collectNominalNamesFromTy(v, out, modName);
+      return;
+    case "Fn":
+      for (const p of ty.params) collectNominalNamesFromTy(p, out, modName);
+      collectNominalNamesFromTy(ty.returnType, out, modName);
+      return;
+    case "Secret":
+      collectNominalNamesFromTy(ty.inner, out, modName);
+      return;
+    default:
+      return;
+  }
+}
+
+/**
+ * R10: Hashes the transitive closure of ALL helper functions referenced in `requires`, `ensures`,
+ * `decreases`, or invariants of types appearing in `fnDecl`'s signature/contracts.
+ * Private helpers used ONLY in executable bodies are intentionally excluded (zero `--fix` churn!).
+ */
+function computeContractDepsHash(mod: CheckedModule, fnDecl: FnDecl, fnSig: FnSig): string {
+  const localFns = new Map<string, FnDecl>();
+  for (const d of mod.module.decls) {
+    if (d.kind === "FnDecl") localFns.set(d.name.name, d);
+  }
+  const modName = mod.iface.moduleName;
+  const seedFns = new Set<string>();
+  const seedTypes = new Set<string>();
+
+  for (const p of fnSig.params) collectNominalNamesFromTy(p.type, seedTypes, modName);
+  collectNominalNamesFromTy(fnSig.returnType, seedTypes, modName);
+  for (const r of fnDecl.requires) collectContractHelperRefs(r, mod, localFns, seedFns, seedTypes);
+  for (const e of fnDecl.ensures) collectContractHelperRefs(e, mod, localFns, seedFns, seedTypes);
+  if (fnDecl.decreases !== null) collectContractHelperRefs(fnDecl.decreases, mod, localFns, seedFns, seedTypes);
+
+  const visitedFns = new Set<string>();
+  const visitedTypes = new Set<string>();
+  const fnQueue = [...seedFns];
+  const typeQueue = [...seedTypes];
+
+  while (fnQueue.length > 0 || typeQueue.length > 0) {
+    while (fnQueue.length > 0) {
+      const name = fnQueue.pop()!;
+      if (visitedFns.has(name)) continue;
+      visitedFns.add(name);
+      const decl = localFns.get(name);
+      if (decl === undefined) continue;
+      const sig = mod.fnSigs.get(decl);
+      if (sig !== undefined) {
+        for (const p of sig.params) collectNominalNamesFromTy(p.type, seedTypes, modName);
+        collectNominalNamesFromTy(sig.returnType, seedTypes, modName);
+        for (const t of seedTypes) {
+          if (!visitedTypes.has(t)) typeQueue.push(t);
+        }
+      }
+      for (const r of decl.requires) collectContractHelperRefs(r, mod, localFns, seedFns, seedTypes);
+      for (const e of decl.ensures) collectContractHelperRefs(e, mod, localFns, seedFns, seedTypes);
+      if (decl.decreases !== null) collectContractHelperRefs(decl.decreases, mod, localFns, seedFns, seedTypes);
+      if (decl.body !== null) collectContractHelperRefs(decl.body, mod, localFns, seedFns, seedTypes);
+      for (const f of seedFns) {
+        if (!visitedFns.has(f)) fnQueue.push(f);
+      }
+      for (const t of seedTypes) {
+        if (!visitedTypes.has(t)) typeQueue.push(t);
+      }
+    }
+    while (typeQueue.length > 0) {
+      const tName = typeQueue.pop()!;
+      if (visitedTypes.has(tName)) continue;
+      visitedTypes.add(tName);
+      const dom = mod.iface.domains.get(tName);
+      if (dom !== undefined) {
+        for (const inv of dom.decl.invariants) collectContractHelperRefs(inv, mod, localFns, seedFns, seedTypes);
+      }
+      const st = mod.iface.structs.get(tName);
+      if (st !== undefined) {
+        for (const inv of st.decl.invariants) collectContractHelperRefs(inv, mod, localFns, seedFns, seedTypes);
+      }
+      const opq = mod.iface.opaques.get(tName);
+      if (opq !== undefined) {
+        for (const inv of opq.decl.invariants) collectContractHelperRefs(inv, mod, localFns, seedFns, seedTypes);
+      }
+      for (const f of seedFns) {
+        if (!visitedFns.has(f)) fnQueue.push(f);
+      }
+    }
+  }
+
+  visitedFns.delete(fnDecl.name.name);
+  if (visitedFns.size === 0) return sha256Hex("");
+
+  const parts: string[] = [];
+  for (const name of [...visitedFns].sort(compareStrings)) {
+    const d = localFns.get(name)!;
+    const s = mod.fnSigs.get(d);
+    const sigStr =
+      s !== undefined
+        ? JSON.stringify({
+            params: s.params.map((p) => [p.name, formatType(p.type)]),
+            ret: formatType(s.returnType),
+            fails: sortedUnique(s.fails.map((e) => `${e.moduleName}.${e.name}`)),
+            uses: sortedUnique(s.uses),
+          })
+        : "";
+    parts.push(
+      `fn:${name}|sig:${sigStr}|req:${d.requires.map(canonicalizeExprAst).join("&&")}|ens:${d.ensures.map(canonicalizeExprAst).join("&&")}|body:${d.body ? canonicalizeExprAst(d.body) : "<no-body>"}`,
+    );
+  }
+  return sha256Hex(parts.join("\n"));
+}
+
 function buildFunctionLock(
   mod: CheckedModule,
   fnDecl: FnDecl,
@@ -326,11 +556,13 @@ function buildFunctionLock(
   const ensuresHash = sha256Hex(ensCanon);
   const signatureHash = sha256Hex(sigCanon);
   const bodyHash = sha256Hex(bodyCanon);
+  const contractDepsHash = computeContractDepsHash(mod, fnDecl, fnSig);
   const contractHash = sha256Hex(
     JSON.stringify({
       signatureHash,
       requiresHash,
       ensuresHash,
+      contractDepsHash,
       waivers,
       isCompleteAnnotated,
       realm: effRealm,
@@ -379,6 +611,7 @@ function buildFunctionLock(
     signatureHash,
     bodyHash,
     contractHash,
+    contractDepsHash,
     smtSnapshot,
   };
 }
@@ -391,7 +624,12 @@ function hashModuleTypesAndInvariants(mod: CheckedModule): {
   const invParts: string[] = [];
 
   for (const [name, dom] of [...mod.iface.domains.entries()].sort(([a], [b]) => compareStrings(a, b))) {
-    typeParts.push(`domain:${name}:${dom.base.kind}:${dom.min}..=${dom.max}`);
+    // R12: Include explicit Decimal53/DecimalBig scale so `Decimal53(2) 0.00..=1.00` != `Decimal53(1) 0.0..=10.0`!
+    const baseStr =
+      dom.base.kind === "Decimal53" || dom.base.kind === "DecimalBig"
+        ? `${dom.base.kind}(${dom.base.scale})`
+        : dom.base.kind;
+    typeParts.push(`domain:${name}:${baseStr}:${dom.min}..=${dom.max}`);
     if (dom.decl.invariants.length > 0) {
       invParts.push(`domain:${name}:${dom.decl.invariants.map(canonicalizeExprAst).join("&&")}`);
     }

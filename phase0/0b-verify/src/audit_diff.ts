@@ -138,9 +138,13 @@ export type BlockReason =
   | "PostconditionIncomparable"
   | "UnderdeterminedBodyChange"
   | "RealmWidened"
+  | "RealmChanged"
   | "ExposureIncreased"
+  | "ExposureChanged"
   | "RemoteSurfaceChanged"
+  | "CompletenessChanged"
   | "LevelDowngraded"
+  | "LevelChanged"
   | "LevelNotL3"
   | "EvidenceDowngraded"
   | "EvidenceNotProved"
@@ -150,6 +154,8 @@ export type BlockReason =
   | "UsesWidened"
   | "InvariantChanged"
   | "TypesChanged"
+  | "ContractDepChanged"
+  | "StaleLock"
   | "SignatureChanged"
   | "FunctionAdded"
   | "FunctionRemoved"
@@ -1190,26 +1196,93 @@ class DiffSmtEncoder {
     return null;
   }
 
-  private canonicalLambdaKey(lam: import("../../0a-kernel/src/ast.ts").LambdaExpr): string {
+  private readonly lambdaKeyToId = new Map<string, number>();
+
+  private internLambdaId(key: string): number {
+    const existing = this.lambdaKeyToId.get(key);
+    if (existing !== undefined) return existing;
+    const id = this.lambdaKeyToId.size;
+    this.lambdaKeyToId.set(key, id);
+    return id;
+  }
+
+  private encodeBinOpTag(op: string): string {
+    switch (op) {
+      case "+":
+        return "add";
+      case "-":
+        return "sub";
+      case "*":
+        return "mul";
+      case "/":
+        return "div";
+      case "%":
+        return "rem";
+      case "==":
+        return "eq";
+      case "!=":
+        return "neq";
+      case "<":
+        return "lt";
+      case "<=":
+        return "lte";
+      case ">":
+        return "gt";
+      case ">=":
+        return "gte";
+      case "&&":
+        return "and";
+      case "||":
+        return "or";
+      default:
+        throw new Error(`AuditDiff: unsupported binary operator '${op}' in measure lambda`);
+    }
+  }
+
+  private encodeUnaryOpTag(op: string): string {
+    switch (op) {
+      case "-":
+        return "neg";
+      case "!":
+        return "not";
+      default:
+        throw new Error(`AuditDiff: unsupported unary operator '${op}' in measure lambda`);
+    }
+  }
+
+  /** R11: Collision-free canonical measure lambda key with explicit operator tags & fail-closed AST coverage. */
+  private canonicalLambdaKey(
+    lam: import("../../0a-kernel/src/ast.ts").LambdaExpr,
+  ): { readonly key: string; readonly freeVars: readonly string[] } {
     const paramNames = new Map<string, string>();
     lam.params.forEach((p, i) => paramNames.set(p.name.name, `$${i}`));
+    const freeSet = new Set<string>();
 
     const canon = (e: Expr): string => {
       switch (e.kind) {
         case "ParenExpr":
           return canon(e.inner);
-        case "VarExpr":
-          return paramNames.get(e.name) ?? `free:${e.name}`;
+        case "VarExpr": {
+          const p = paramNames.get(e.name);
+          if (p !== undefined) return p;
+          freeSet.add(e.name);
+          return `free:${e.name}`;
+        }
         case "IntLitExpr":
           return `int:${e.digits}`;
         case "DecimalLitExpr":
           return `dec:${e.intPart}.${e.fracPart}@${e.scale}`;
         case "BoolLitExpr":
           return `bool:${e.value}`;
+        case "StringLitExpr":
+        case "MultilineStringLitExpr":
+          return `str:${JSON.stringify(e.value)}`;
+        case "UnitExpr":
+          return "unit";
         case "UnaryExpr":
-          return `un(${e.op},${canon(e.operand)})`;
+          return `un(${this.encodeUnaryOpTag(e.op)},${canon(e.operand)})`;
         case "BinaryExpr":
-          return `bin(${e.op},${canon(e.left)},${canon(e.right)})`;
+          return `bin(${this.encodeBinOpTag(e.op)},${canon(e.left)},${canon(e.right)})`;
         case "FieldExpr":
           return `fld(${canon(e.target)}.${e.field.name})`;
         case "TupleIndexExpr":
@@ -1238,10 +1311,12 @@ class DiffSmtEncoder {
           return `call(${cStr})(${aStr})`;
         }
         default:
-          return `other:${e.kind}`;
+          // R11: Fail closed on unsupported lambda forms instead of collapsing to `other:<kind>`!
+          throw new Error(`AuditDiff: unsupported expression '${e.kind}' inside measure lambda`);
       }
     };
-    return `lam(${lam.params.length})=${canon(lam.body)}`;
+    const key = `lam(${lam.params.length})=${canon(lam.body)}`;
+    return { key, freeVars: [...freeSet].sort() };
   }
 
   private lowerCall(
@@ -1329,18 +1404,25 @@ class DiffSmtEncoder {
             : this.lowerExpr(nonInv[pipedFirst !== null ? 0 : 1]!.value, env, activeMod);
         const lamIdx = member === "sum_by" ? (pipedFirst !== null ? 0 : 1) : (pipedFirst !== null ? 1 : 2);
         const lamExpr = nonInv[lamIdx]!.value;
-        const lamKey = lamExpr.kind === "LambdaExpr" ? this.canonicalLambdaKey(lamExpr) : `expr:${lamExpr.kind}`;
-        const ufName = `uf_psum_${smtSafeId(this.tyKey(arrArgTy.element))}_${smtSafeId(lamKey)}`;
+        if (lamExpr.kind !== "LambdaExpr") {
+          throw new Error(`AuditDiff: Array.${member} requires a literal lambda expression`);
+        }
+        const { key: lamKey, freeVars } = this.canonicalLambdaKey(lamExpr);
+        const boundFree = freeVars.filter((n) => env.has(n));
+        const freeExprs = boundFree.map((n) => env.get(n)!);
+        const fullKey = `${this.tyKey(arrArgTy.element)}::${lamKey}::${boundFree.join(",")}`;
+        const lamId = this.internLambdaId(fullKey);
+        const ufName = `uf_psum_${lamId}`;
         if (!this.pureFns.has(ufName)) {
           this.pureFns.set(ufName, ufName);
           this.addDecl({
             kind: "DeclareFun",
             name: ufName,
-            paramSorts: [smtSort(arrInfo.sortName), SMT_INT],
+            paramSorts: [smtSort(arrInfo.sortName), SMT_INT, ...boundFree.map(() => SMT_INT)],
             returnSort: SMT_INT,
           });
         }
-        return smtApp(ufName, arrVal, limitExpr);
+        return smtApp(ufName, arrVal, limitExpr, ...freeExprs);
       }
 
       const args = evalArgs(expr.args);
@@ -1409,8 +1491,9 @@ async function runEntailment(
   session: Z3Session,
   id: string,
   smtBody: string,
+  rlimit: number,
 ): Promise<EntailmentCheckResult> {
-  const res = await session.check({ id, smtBody, wantModel: true });
+  const res = await session.check({ id, smtBody, wantModel: true, rlimit });
   return {
     id,
     status: res.status,
@@ -1418,6 +1501,52 @@ async function runEntailment(
     model: res.model,
     errorMessage: res.errorMessage,
   };
+}
+
+/** R13 #7: Recomputes lock hashes from `side.checkedModule` and flags any tampered/stale lock entry. */
+function isSuppliedLockStale(
+  side: DiffSide,
+  supplied: ModuleContractLock,
+  fnName: string,
+): boolean {
+  const fresh = buildModuleLock({
+    checkedModule: side.checkedModule,
+    verificationReport: side.verificationReport,
+    evidenceOverrides: side.evidenceOverrides,
+  });
+  if (supplied.typesHash !== fresh.typesHash || supplied.invariantsHash !== fresh.invariantsHash) {
+    return true;
+  }
+  const sFn = supplied.functions[fnName];
+  const fFn = fresh.functions[fnName];
+  if (sFn === undefined && fFn === undefined) return false;
+  if (sFn === undefined || fFn === undefined) return true;
+  if (
+    sFn.bodyHash !== fFn.bodyHash ||
+    sFn.contractHash !== fFn.contractHash ||
+    sFn.signatureHash !== fFn.signatureHash ||
+    sFn.requiresHash !== fFn.requiresHash ||
+    sFn.ensuresHash !== fFn.ensuresHash ||
+    (sFn.contractDepsHash ?? "") !== (fFn.contractDepsHash ?? "") ||
+    sFn.realm !== fFn.realm ||
+    sFn.level !== fFn.level ||
+    sFn.isExport !== fFn.isExport ||
+    sFn.isRemote !== fFn.isRemote ||
+    sFn.isCompleteAnnotated !== fFn.isCompleteAnnotated ||
+    sFn.uncheckedExport !== fFn.uncheckedExport
+  ) {
+    return true;
+  }
+  if (side.verificationReport !== undefined || side.evidenceOverrides !== undefined) {
+    if (
+      sFn.evidence !== fFn.evidence ||
+      sFn.determinacy !== fFn.determinacy ||
+      JSON.stringify(sFn.provedModuloDeps) !== JSON.stringify(fFn.provedModuloDeps)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function sigCompatibleForZ3(oldSig: FnSig, newSig: FnSig): boolean {
@@ -1492,25 +1621,45 @@ export async function diffFunctionContracts(
     throw new Error(`AuditDiff: function '${fnName}' not found in either side`);
   }
 
-  // 1. Metadata, realm, exposure, level, evidence, waiver & TCB gates
+  // R13 #7: Never blindly trust a caller-supplied lock — verify hashes against candidate CheckedModule!
+  if (oldSide.lock !== undefined && isSuppliedLockStale(oldSide, oldModLock, fnName)) {
+    blockReasons.add("StaleLock");
+  }
+  if (newSide.lock !== undefined && isSuppliedLockStale(newSide, newModLock, fnName)) {
+    blockReasons.add("StaleLock");
+  }
+
+  // 1. Metadata, realm, exposure, level, evidence, waiver & TCB gates (R13 strict §4.5.4!)
   if (isRealmWidened(oldLock.realm, newLock.realm)) {
     blockReasons.add("RealmWidened");
+  }
+  if (oldLock.realm !== newLock.realm) {
+    blockReasons.add("RealmChanged");
   }
   if (!oldLock.isExport && newLock.isExport) {
     blockReasons.add("ExposureIncreased");
   }
+  if (oldLock.isExport !== newLock.isExport) {
+    blockReasons.add("ExposureChanged");
+  }
   if (oldLock.isRemote !== newLock.isRemote) {
     blockReasons.add("RemoteSurfaceChanged");
+  }
+  if (oldLock.isCompleteAnnotated !== newLock.isCompleteAnnotated) {
+    blockReasons.add("CompletenessChanged");
   }
   if (!oldLock.uncheckedExport && newLock.uncheckedExport) {
     blockReasons.add("TrustIncreased");
   }
-  // B1 (SPEC §4.5.4): `[AUTO-APPROVED]` ONLY for bare-`Proved`/`Exhaustive` L3 with proved
-  // full-outcome determinacy and zero new TCB (`provedModuloDeps` must not grow)!
+  // R13 #1 (SPEC §4.5.4): `[AUTO-APPROVED]` ONLY for bare `Proved` (NOT `Exhaustive`, NOT `ProvedModulo`!)
+  // at L3 with proved full-outcome determinacy and zero new TCB!
   if (newLock.level !== "L3") {
     blockReasons.add("LevelNotL3");
   }
-  if (newLock.evidence !== "Proved" && newLock.evidence !== "Exhaustive") {
+  if (oldLock.level !== newLock.level) {
+    blockReasons.add("LevelChanged");
+  }
+  if (newLock.evidence !== "Proved") {
     blockReasons.add("EvidenceNotProved");
   }
   if (!isSubset(newLock.provedModuloDeps, oldLock.provedModuloDeps)) {
@@ -1534,12 +1683,16 @@ export async function diffFunctionContracts(
   if (!isSubset(newLock.uses, oldLock.uses)) {
     blockReasons.add("UsesWidened");
   }
-  // B2: Detect domain bound changes (`Cap 0..=100 -> 0..=200`) and struct/ADT/error definition changes!
+  // R12: Detect domain bound/scale changes (`Decimal53(2)` -> `Decimal53(1)`) and struct/ADT/error changes!
   if (oldModLock.typesHash !== newModLock.typesHash) {
     blockReasons.add("TypesChanged");
   }
   if (oldModLock.invariantsHash !== newModLock.invariantsHash) {
     blockReasons.add("InvariantChanged");
+  }
+  // R10: Detect changes to transitive helper functions referenced in requires/ensures/invariants!
+  if ((oldLock.contractDepsHash ?? "") !== (newLock.contractDepsHash ?? "")) {
+    blockReasons.add("ContractDepChanged");
   }
   if (newLock.determinacy !== "Complete") {
     blockReasons.add("UnderdeterminedBodyChange");
@@ -1671,6 +1824,7 @@ export async function diffFunctionContracts(
       session,
       `${fnName}::Pre_Old=>New`,
       appendToSerializedPrefix(prePrefix, [], [oldReq, smtNot(newReq)]),
+      rlimit,
     );
     entailments.push(preOldImpNew);
 
@@ -1679,6 +1833,7 @@ export async function diffFunctionContracts(
       session,
       `${fnName}::Pre_New=>Old`,
       appendToSerializedPrefix(prePrefix, [], [newReq, smtNot(oldReq)]),
+      rlimit,
     );
     entailments.push(preNewImpOld);
 
@@ -1706,6 +1861,7 @@ export async function diffFunctionContracts(
       session,
       `${fnName}::Post_New=>Old`,
       appendToSerializedPrefix(postPrefix, [], [oldReq, newEns, smtNot(oldEns)]),
+      rlimit,
     );
     entailments.push(postNewImpOld);
 
@@ -1714,6 +1870,7 @@ export async function diffFunctionContracts(
       session,
       `${fnName}::Post_Old=>New`,
       appendToSerializedPrefix(postPrefix, [], [oldReq, oldEns, smtNot(newEns)]),
+      rlimit,
     );
     entailments.push(postOldImpNew);
 
@@ -1812,6 +1969,17 @@ export async function diffContracts(
   const session = new Z3Session({ ...options, defaultRlimit: rlimit });
   try {
     const reports: FunctionDiffReport[] = [];
+    // R13 #6: Emit module-level TypesChanged/InvariantChanged even when a module has zero public functions!
+    if (fnNames.length === 0) {
+      const modReasons = new Set<BlockReason>();
+      if (oldModLock.typesHash !== newModLock.typesHash) modReasons.add("TypesChanged");
+      if (oldModLock.invariantsHash !== newModLock.invariantsHash) modReasons.add("InvariantChanged");
+      if (oldSide.lock !== undefined && isSuppliedLockStale(oldSide, oldModLock, "<module>")) modReasons.add("StaleLock");
+      if (newSide.lock !== undefined && isSuppliedLockStale(newSide, newModLock, "<module>")) modReasons.add("StaleLock");
+      if (modReasons.size > 0) {
+        reports.push(finalizeReport(newModLock.moduleName, "<module>", modReasons, null, null, [], t0));
+      }
+    }
     for (const fnName of fnNames) {
       reports.push(
         await diffFunctionContracts(
@@ -1863,6 +2031,16 @@ export function diffLockfilesMetadata(
     }
     if (om === undefined || nm === undefined) continue;
     const fnNames = [...new Set([...Object.keys(om.functions), ...Object.keys(nm.functions)])].sort();
+    // R13 #6: Emit module-level TypesChanged/InvariantChanged even when a module has zero public functions!
+    if (fnNames.length === 0) {
+      const modReasons: BlockReason[] = [];
+      if (om.typesHash !== nm.typesHash) modReasons.push("TypesChanged");
+      if (om.invariantsHash !== nm.invariantsHash) modReasons.push("InvariantChanged");
+      if (modReasons.length > 0) {
+        findings.push({ moduleName: modName, fnName: "<module>", blockReasons: modReasons });
+      }
+      continue;
+    }
     for (const fnName of fnNames) {
       const ofn = om.functions[fnName];
       const nfn = nm.functions[fnName];
@@ -1873,11 +2051,15 @@ export function diffLockfilesMetadata(
         reasons.push("FunctionRemoved");
       } else {
         if (isRealmWidened(ofn.realm, nfn.realm)) reasons.push("RealmWidened");
+        if (ofn.realm !== nfn.realm) reasons.push("RealmChanged");
         if (!ofn.isExport && nfn.isExport) reasons.push("ExposureIncreased");
+        if (ofn.isExport !== nfn.isExport) reasons.push("ExposureChanged");
         if (ofn.isRemote !== nfn.isRemote) reasons.push("RemoteSurfaceChanged");
+        if (ofn.isCompleteAnnotated !== nfn.isCompleteAnnotated) reasons.push("CompletenessChanged");
         if (!ofn.uncheckedExport && nfn.uncheckedExport) reasons.push("TrustIncreased");
         if (nfn.level !== "L3") reasons.push("LevelNotL3");
-        if (nfn.evidence !== "Proved" && nfn.evidence !== "Exhaustive") reasons.push("EvidenceNotProved");
+        if (ofn.level !== nfn.level) reasons.push("LevelChanged");
+        if (nfn.evidence !== "Proved") reasons.push("EvidenceNotProved");
         if (!isSubset(nfn.provedModuloDeps, ofn.provedModuloDeps)) reasons.push("TrustIncreased");
         if (LEVEL_RANK[nfn.level] < LEVEL_RANK[ofn.level]) reasons.push("LevelDowngraded");
         if (
@@ -1891,6 +2073,7 @@ export function diffLockfilesMetadata(
         if (!isSubset(nfn.uses, ofn.uses)) reasons.push("UsesWidened");
         if (om.typesHash !== nm.typesHash) reasons.push("TypesChanged");
         if (om.invariantsHash !== nm.invariantsHash) reasons.push("InvariantChanged");
+        if ((ofn.contractDepsHash ?? "") !== (nfn.contractDepsHash ?? "")) reasons.push("ContractDepChanged");
         if (nfn.determinacy !== "Complete") reasons.push("UnderdeterminedBodyChange");
       }
       if (reasons.length > 0) {

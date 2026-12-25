@@ -12,11 +12,13 @@ import { typecheckModule } from "../../0a-kernel/src/typecheck.ts";
 import { verifyModule } from "../src/vcgen.ts";
 import {
   buildLockfile,
+  buildModuleLock,
   hashLockfile,
   parseLockfile,
   serializeLockfile,
 } from "../src/lockfile.ts";
-import { diffContracts, diffLockfilesMetadata } from "../src/audit_diff.ts";
+import { diffContracts, diffFunctionContracts, diffLockfilesMetadata } from "../src/audit_diff.ts";
+import { Z3Session } from "../src/z3_runner.ts";
 
 function compile(src: string) {
   return typecheckModule(parseModule(src));
@@ -622,5 +624,217 @@ pub fn get_x(s: S) -> Int
     );
     expect(stDiff.verdict).toBe("BLOCKED");
     expect(stDiff.functions[0]!.blockReasons).toContain("InvariantChanged");
+  });
+
+  test("#126 regressions (R10–R13 + shared rlimit): contractDepsHash, measure lambda ops, decimal scale, strict §4.5.4 gating, stale lock & rlimit", async () => {
+    // R10: Private helper change in `requires` MUST block with `ContractDepChanged`
+    const helperOld = compile(`
+module Demo.Helper
+level L3
+realm shared
+fn cap(x: Int) -> Int ensures outcome == Ok(1) = 1
+@complete
+pub fn f(x: Int) -> Int requires x <= cap(x: x) ensures outcome == Ok(x) = x
+`);
+    const helperNew = compile(`
+module Demo.Helper
+level L3
+realm shared
+fn cap(x: Int) -> Int ensures outcome == Ok(2) = 2
+@complete
+pub fn f(x: Int) -> Int requires x <= cap(x: x) ensures outcome == Ok(x) = x
+`);
+    const [rHO, rHN] = await Promise.all([verifyModule(helperOld), verifyModule(helperNew)]);
+    const helperDiff = await diffContracts(
+      { checkedModule: helperOld, verificationReport: rHO },
+      { checkedModule: helperNew, verificationReport: rHN },
+    );
+    expect(helperDiff.verdict).toBe("BLOCKED");
+    expect(helperDiff.functions[0]!.blockReasons).toContain("ContractDepChanged");
+
+    // R11: `Array.sum_by(xs, fn(x) => x + 1)` vs `fn(x) => x - 1` must NOT collide!
+    const opOld = compile(`
+module Demo.Op
+level L3
+realm shared
+import Core.Array
+@complete
+pub fn f(xs: Array(Int)) -> Int requires Array.sum_by(xs, fn(x) => x + 1) <= 0 ensures outcome == Ok(0) = 0
+`);
+    const opNew = compile(`
+module Demo.Op
+level L3
+realm shared
+import Core.Array
+@complete
+pub fn f(xs: Array(Int)) -> Int requires Array.sum_by(xs, fn(x) => x - 1) <= 0 ensures outcome == Ok(0) = 0
+`);
+    const [rOO, rON] = await Promise.all([verifyModule(opOld), verifyModule(opNew)]);
+    const opDiff = await diffContracts(
+      { checkedModule: opOld, verificationReport: rOO },
+      { checkedModule: opNew, verificationReport: rON },
+    );
+    expect(opDiff.verdict).toBe("BLOCKED");
+    expect(opDiff.functions[0]!.preconditionRelation).toBe("Incomparable");
+
+    // R12: Decimal scale change (`Decimal53(2) 0.00..=1.00` vs `Decimal53(1) 0.0..=10.0`) MUST block `TypesChanged`
+    const scaleOld = compile(`
+module Demo.Scale
+level L3
+realm shared
+pub domain Money = Decimal53(2) in 0.00d..=1.00d
+@complete
+pub fn f(x: Money) -> Money ensures outcome == Ok(x) = x
+`);
+    const scaleNew = compile(`
+module Demo.Scale
+level L3
+realm shared
+pub domain Money = Decimal53(1) in 0.0d..=10.0d
+@complete
+pub fn f(x: Money) -> Money ensures outcome == Ok(x) = x
+`);
+    const [rSO, rSN] = await Promise.all([verifyModule(scaleOld), verifyModule(scaleNew)]);
+    const scaleDiff = await diffContracts(
+      { checkedModule: scaleOld, verificationReport: rSO },
+      { checkedModule: scaleNew, verificationReport: rSN },
+    );
+    expect(scaleDiff.verdict).toBe("BLOCKED");
+    expect(scaleDiff.functions[0]!.blockReasons).toContain("TypesChanged");
+
+    // R13 #1: `evidence: "Exhaustive"` MUST be blocked (`EvidenceNotProved`)
+    const baseL3 = compile(`
+module Demo.Gate
+level L3
+realm shared
+@complete
+pub fn f(x: Int) -> Int ensures outcome == Ok(x) = x
+`);
+    const rBase = await verifyModule(baseL3);
+    const exhDiff = await diffContracts(
+      { checkedModule: baseL3, verificationReport: rBase },
+      { checkedModule: baseL3, verificationReport: rBase, evidenceOverrides: { f: { evidence: "Exhaustive" } } },
+    );
+    expect(exhDiff.verdict).toBe("BLOCKED");
+    expect(exhDiff.functions[0]!.blockReasons).toContain("EvidenceNotProved");
+
+    // R13 #2: `L2 -> L3` level change MUST be blocked (`LevelChanged`)
+    const l2Mod = compile(`
+module Demo.Gate
+level L2
+realm shared
+@complete
+pub fn f(x: Int) -> Int ensures outcome == Ok(x) = x
+`);
+    const rL2 = await verifyModule(l2Mod);
+    const lvlDiff = await diffContracts(
+      { checkedModule: l2Mod, verificationReport: rL2 },
+      { checkedModule: baseL3, verificationReport: rBase },
+    );
+    expect(lvlDiff.verdict).toBe("BLOCKED");
+    expect(lvlDiff.functions[0]!.blockReasons).toContain("LevelChanged");
+
+    // R13 #3: `shared -> server` realm change MUST be blocked (`RealmChanged`)
+    const srvMod = compile(`
+module Demo.Gate
+level L3
+realm server
+@complete
+pub fn f(x: Int) -> Int ensures outcome == Ok(x) = x
+`);
+    const rSrv = await verifyModule(srvMod);
+    const rlmDiff = await diffContracts(
+      { checkedModule: baseL3, verificationReport: rBase },
+      { checkedModule: srvMod, verificationReport: rSrv },
+    );
+    expect(rlmDiff.verdict).toBe("BLOCKED");
+    expect(rlmDiff.functions[0]!.blockReasons).toContain("RealmChanged");
+
+    // R13 #4: Removing `export` MUST be blocked (`ExposureChanged`)
+    const expMod = compile(`
+module Demo.Gate
+level L3
+realm shared
+@complete
+export fn f(x: Int) -> Int ensures outcome == Ok(x) = x
+`);
+    const rExp = await verifyModule(expMod);
+    const expDiff = await diffContracts(
+      { checkedModule: expMod, verificationReport: rExp },
+      { checkedModule: baseL3, verificationReport: rBase },
+    );
+    expect(expDiff.verdict).toBe("BLOCKED");
+    expect(expDiff.functions[0]!.blockReasons).toContain("ExposureChanged");
+
+    // R13 #5: Removing `@complete` MUST be blocked (`CompletenessChanged`)
+    const noCompMod = compile(`
+module Demo.Gate
+level L3
+realm shared
+pub fn f(x: Int) -> Int ensures outcome == Ok(x) = x
+`);
+    const rNoComp = await verifyModule(noCompMod);
+    const compDiff = await diffContracts(
+      { checkedModule: baseL3, verificationReport: rBase },
+      { checkedModule: noCompMod, verificationReport: rNoComp },
+    );
+    expect(compDiff.verdict).toBe("BLOCKED");
+    expect(compDiff.functions[0]!.blockReasons).toContain("CompletenessChanged");
+
+    // R13 #6: Module with zero public functions changing `typesHash` MUST emit `TypesChanged`
+    const typesOnlyOld = compile(`
+module Demo.TypesOnly
+level L3
+realm shared
+pub domain Cap = Int in 0..=10
+`);
+    const typesOnlyNew = compile(`
+module Demo.TypesOnly
+level L3
+realm shared
+pub domain Cap = Int in 0..=20
+`);
+    const toDiff = await diffContracts({ checkedModule: typesOnlyOld }, { checkedModule: typesOnlyNew });
+    expect(toDiff.verdict).toBe("BLOCKED");
+    expect(toDiff.functions[0]!.fnName).toBe("<module>");
+    expect(toDiff.functions[0]!.blockReasons).toContain("TypesChanged");
+    const toMeta = diffLockfilesMetadata(
+      buildLockfile([{ checkedModule: typesOnlyOld }]),
+      buildLockfile([{ checkedModule: typesOnlyNew }]),
+    );
+    expect(toMeta).toHaveLength(1);
+    expect(toMeta[0]!.blockReasons).toContain("TypesChanged");
+
+    // R13 #7: Forged/stale caller-supplied lock MUST be blocked (`StaleLock`)
+    const genuineLock = buildModuleLock({ checkedModule: baseL3, verificationReport: rBase });
+    const tamperedLock = {
+      ...genuineLock,
+      functions: {
+        ...genuineLock.functions,
+        f: { ...genuineLock.functions["f"]!, bodyHash: "0".repeat(64) },
+      },
+    };
+    const staleDiff = await diffContracts(
+      { checkedModule: baseL3, verificationReport: rBase },
+      { checkedModule: baseL3, lock: tamperedLock, verificationReport: rBase },
+    );
+    expect(staleDiff.verdict).toBe("BLOCKED");
+    expect(staleDiff.functions[0]!.blockReasons).toContain("StaleLock");
+
+    // Shared Z3Session honors per-call `rlimit: 1`
+    const session = new Z3Session({ defaultRlimit: 1_000_000 });
+    try {
+      const rlDiff = await diffFunctionContracts(
+        { checkedModule: baseL3, verificationReport: rBase },
+        { checkedModule: baseL3, verificationReport: rBase },
+        "f",
+        { rlimit: 1 },
+        session,
+      );
+      expect(rlDiff.verdict).toBe("BLOCKED");
+      expect(rlDiff.entailments.some((e) => e.status === "unknown")).toBe(true);
+    } finally {
+      await session.close();
+    }
   });
 });
