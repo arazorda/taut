@@ -8,7 +8,7 @@ fn read_all_stdin() -> str needs { std.sys.Host } fails { std.sys.IoError, std.M
 
 pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
     if args.len() == 0u64 || args[0u64] == "--help" || args[0u64] == "-h" {
-        std.sys.Stdio.write_out("tautc 0.1.0 — Taut native compiler (Phase 1 bootstrap)\n\nUsage:\n  tautc --version\n  tautc --help\n  tautc spec --json\n  tautc fmt\n  tautc build --js [--runtime-check-specs] [--json] [--stdin | <project-root>] --out <dir>\n  tautc __diff-numerics\n  tautc __diff-parse [--collect-lints] [path]\n  tautc __diff-lex\n  tautc __diff-resolve <project-root>\n  tautc __diff-decls <project-root>\n  tautc __diff-typecheck [--stdin | <project-root>]\n")?
+        std.sys.Stdio.write_out("tautc 0.1.0 — Taut native compiler (Phase 1 bootstrap)\n\nUsage:\n  tautc --version\n  tautc --help\n  tautc spec --json\n  tautc fmt\n  tautc build --js [--runtime-check-specs] [--cache-dir <dir> | --no-cache] [--json] [--stdin | <project-root>] --out <dir>\n  tautc cache clean [<dir>] [--json]\n  tautc __diff-numerics\n  tautc __diff-parse [--collect-lints] [path]\n  tautc __diff-lex\n  tautc __diff-resolve <project-root>\n  tautc __diff-decls <project-root>\n  tautc __diff-typecheck [--stdin | <project-root>]\n")?
         return 0u8
     }
     let cmd: view str = args[0u64]
@@ -292,11 +292,43 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoEr
         std.sys.Stdio.write_out("\n")?
         return if ok { 0u8 } else { 1u8 }
     }
+    if cmd == "cache" {
+        if args.len() < 2u64 || args[1u64] != "clean" {
+            std.sys.Stdio.eprintln("tautc cache: expected subcommand 'clean [<dir>] [--json]'")
+            return 2u8
+        }
+        let target_dir: str = ".taut-cache"
+        let has_dir: bool = false
+        let emit_json: bool = false
+        let ci: u64 = 2u64
+        while ci < args.len() {
+            let a: view str = args[ci]
+            if a == "--json" {
+                emit_json = true
+            } else if !has_dir {
+                target_dir = a.to_owned()
+                has_dir = true
+            } else {
+                std.sys.Stdio.eprintln("tautc cache clean: unexpected argument '${a}'")
+                return 2u8
+            }
+            ci = ci + 1u64
+        }
+        let existed: bool = std.sys.Fs.exists(target_dir)?
+        std.sys.Fs.remove_tree(target_dir)?
+        if emit_json {
+            let removed_s: view str = if existed { "true" } else { "false" }
+            std.sys.Stdio.write_out("{\"ok\":true,\"cache_dir\":\"${target_dir}\",\"removed\":${removed_s}}\n")?
+        }
+        return 0u8
+    }
     if cmd == "build" {
         let emit_js: bool = false
         let runtime_check_specs: bool = false
         let emit_json: bool = false
         let use_stdin: bool = false
+        let no_cache: bool = false
+        let cache_dir: str = ""
         let root_path: str = ""
         let out_dir: str = ""
         let i: u64 = 1u64
@@ -310,6 +342,11 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoEr
                 emit_json = true
             } else if a == "--stdin" {
                 use_stdin = true
+            } else if a == "--no-cache" {
+                no_cache = true
+            } else if a == "--cache-dir" && i + 1u64 < args.len() {
+                cache_dir = args[i + 1u64].clone()
+                i = i + 1u64
             } else if a == "--out" && i + 1u64 < args.len() {
                 out_dir = args[i + 1u64].clone()
                 i = i + 1u64
@@ -329,70 +366,82 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoEr
             std.sys.Stdio.eprintln("tautc build: '--out <dir>' is required")
             return 2u8
         }
-        let res: taut_js.JsBuildResult = if use_stdin {
-            let src: str = try {
-                read_all_stdin()?
-            } catch {
-                std.Malformed { .. } => {
-                    std.sys.Stdio.eprintln("tautc build: invalid UTF-8 on stdin")
-                    return 1u8
-                },
-                std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        if use_stdin {
+            let res: taut_js.JsBuildResult = {
+                let src: str = try {
+                    read_all_stdin()?
+                } catch {
+                    std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("tautc build: invalid UTF-8 on stdin")
+                        return 1u8
+                    },
+                    std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+                }
+                let rel: str = try {
+                    let ast: taut_syntax.Ast = taut_syntax.parse_module(src, false)?
+                    taut_core.expected_rel_path(taut_syntax.Ast.path_str(ast, ast.header.name))
+                } catch {
+                    taut_syntax.SyntaxDiag { .. } => "src/Main.tt",
+                }
+                let paths: Vec<str> = Vec.new()
+                let srcs: Vec<str> = Vec.new()
+                paths.push(rel)
+                srcs.push(src)
+                taut_js.build_js_files(paths, srcs, runtime_check_specs)
             }
-            let rel: str = try {
-                let ast: taut_syntax.Ast = taut_syntax.parse_module(src, false)?
-                taut_core.expected_rel_path(taut_syntax.Ast.path_str(ast, ast.header.name))
-            } catch {
-                taut_syntax.SyntaxDiag { .. } => "src/Main.tt",
+            if res.ok {
+                std.sys.Fs.make_dir_all(out_dir)?
+                let rt_path: str = "${out_dir}/_runtime.mjs"
+                std.sys.Fs.write_atomic(rt_path, res.runtime_js.view_of())?
+                let fi: u64 = 0u64
+                while fi < res.files.len() {
+                    let f: view taut_js.EmittedJsFile = res.files[fi]
+                    std.sys.Fs.write_atomic("${out_dir}/${f.file_name}", f.js.view_of())?
+                    std.sys.Fs.write_atomic("${out_dir}/${f.dts_file_name}", f.dts.view_of())?
+                    std.sys.Fs.write_atomic("${out_dir}/${f.map_file_name}", f.source_map.view_of())?
+                    fi = fi + 1u64
+                }
             }
-            let paths: Vec<str> = Vec.new()
-            let srcs: Vec<str> = Vec.new()
-            paths.push(rel)
-            srcs.push(src)
-            taut_js.build_js_files(paths, srcs, runtime_check_specs)
-        } else {
-            if root_path.len() == 0u64 {
-                std.sys.Stdio.eprintln("tautc build: specify '--stdin' or <project-root>")
-                return 2u8
+            if emit_json {
+                let json: str = taut_js.dump_js_build_json(res, out_dir, runtime_check_specs)
+                std.sys.Stdio.write_out(json)?
+                std.sys.Stdio.write_out("\n")?
+            } else if !res.ok {
+                let di: u64 = 0u64
+                while di < res.diagnostics.len() {
+                    let d: view taut_typecheck.DeclDiag = res.diagnostics[di]
+                    std.sys.Stdio.eprintln("[${d.code}] ${d.file}:${d.line}:${d.col}: ${d.message}")
+                    di = di + 1u64
+                }
             }
-            taut_js.build_js_project(root_path, runtime_check_specs)?
+            return if res.ok { 0u8 } else { 1u8 }
         }
-        if res.ok {
-            std.sys.Fs.make_dir_all(out_dir)?
-            let rt_path: str = "${out_dir}/_runtime.mjs"
-            let rt_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(res.runtime_js.len())
-            rt_bytes.push_bytes(res.runtime_js.view_of())
-            std.sys.Fs.write(rt_path, std.bytes.Bytes.into_vec(move rt_bytes))?
-            let fi: u64 = 0u64
-            while fi < res.files.len() {
-                let fpath: str = "${out_dir}/${res.files[fi].file_name}"
-                let fbytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(res.files[fi].js.len())
-                fbytes.push_bytes(res.files[fi].js.view_of())
-                std.sys.Fs.write(fpath, std.bytes.Bytes.into_vec(move fbytes))?
-                let dpath: str = "${out_dir}/${res.files[fi].dts_file_name}"
-                let dbytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(res.files[fi].dts.len())
-                dbytes.push_bytes(res.files[fi].dts.view_of())
-                std.sys.Fs.write(dpath, std.bytes.Bytes.into_vec(move dbytes))?
-                let mpath: str = "${out_dir}/${res.files[fi].map_file_name}"
-                let mbytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(res.files[fi].source_map.len())
-                mbytes.push_bytes(res.files[fi].source_map.view_of())
-                std.sys.Fs.write(mpath, std.bytes.Bytes.into_vec(move mbytes))?
-                fi = fi + 1u64
-            }
+        if root_path.len() == 0u64 {
+            std.sys.Stdio.eprintln("tautc build: specify '--stdin' or <project-root>")
+            return 2u8
         }
+        let eff_cache_enabled: bool = !no_cache
+        let eff_cache_dir: str = if cache_dir.len() > 0u64 { cache_dir } else { "${root_path}/.taut-cache" }
+        let inc_res: taut_cache.IncrementalBuildResult = taut_cache.build_project_incremental(
+            root_path,
+            out_dir,
+            eff_cache_dir,
+            eff_cache_enabled,
+            runtime_check_specs,
+        )?
         if emit_json {
-            let json: str = taut_js.dump_js_build_json(res, out_dir, runtime_check_specs)
+            let json: str = taut_cache.dump_incremental_build_json(inc_res, out_dir, runtime_check_specs)
             std.sys.Stdio.write_out(json)?
             std.sys.Stdio.write_out("\n")?
-        } else if !res.ok {
+        } else if !inc_res.ok {
             let di: u64 = 0u64
-            while di < res.diagnostics.len() {
-                let d: view taut_typecheck.DeclDiag = res.diagnostics[di]
+            while di < inc_res.diagnostics.len() {
+                let d: view taut_typecheck.DeclDiag = inc_res.diagnostics[di]
                 std.sys.Stdio.eprintln("[${d.code}] ${d.file}:${d.line}:${d.col}: ${d.message}")
                 di = di + 1u64
             }
         }
-        return if res.ok { 0u8 } else { 1u8 }
+        return if inc_res.ok { 0u8 } else { 1u8 }
     }
     std.sys.Stdio.eprintln("tautc: unknown command '${cmd}'")
     2u8

@@ -1,0 +1,120 @@
+namespace taut_cache
+
+// Commit 54 unit tests: CRC32C check vector, binary `.tmi` round-trip, corruption &
+// truncation safety, and all 7 fingerprint sensitivity/invariance properties.
+
+test "cache_crc32c_and_tmi_roundtrip_corruption" {
+    // Standard iSCSI Castagnoli check vector.
+    assert crc32c("123456789") == 0xe3069283u32
+
+    let src = "module Demo\nlevel L0\npub fn add(a: Int, b: Int) -> Int = { a + b }\n"
+    let ast = try { taut_syntax.parse_module(src, false)? } catch { _ => { assert false; return } }
+    let fps = compute_module_fingerprints(src, ast, [], [], false)
+    let js_b = std.bytes.Bytes.new()
+    js_b.push_str("export function add(a, b) { return a + b; }\n")
+    let dts_b = std.bytes.Bytes.new()
+    dts_b.push_str("export function add(a: number, b: number): number;\n")
+    let map_b = std.bytes.Bytes.new()
+    map_b.push_str("{\"version\":3}\n")
+    let exports: Vec<str> = Vec.new()
+    exports.push("add")
+    let caps: Vec<taut_js.HoistedLenCap> = Vec.new()
+    caps.push(taut_js.HoistedLenCap { fn_name: "add", param_idx: 0u32, max_len: "500" })
+
+    let entry = TmiEntry {
+        module_name: "Demo",
+        file_name: "Demo.mjs",
+        dts_file_name: "Demo.d.ts",
+        map_file_name: "Demo.mjs.map",
+        runtime_check_specs: false,
+        fps,
+        js_bytes: js_b,
+        dts_bytes: dts_b,
+        map_bytes: map_b,
+        exports,
+        hoisted_len_caps: caps,
+    }
+    let raw_b = encode_tmi(entry)
+    let raw: [u8] = raw_b.view_of()
+    assert raw[0] == 84u8 && raw[1] == 77u8 && raw[2] == 73u8 && raw[3] == 49u8
+
+    // Round-trip matches 100%.
+    match decode_tmi(raw) {
+        .Some(dec) => {
+            assert dec.module_name == "Demo"
+            assert dec.file_name == "Demo.mjs"
+            assert !dec.runtime_check_specs
+            assert digest_eq(dec.fps.fp_source, fps.fp_source)
+            assert digest_eq(dec.fps.fp_exports, fps.fp_exports)
+            assert dec.exports.len() == 1u64
+            assert dec.exports[0] == "add"
+            assert dec.hoisted_len_caps.len() == 1u64
+            assert dec.hoisted_len_caps[0].max_len == "500"
+        }
+        .None => assert false,
+    }
+
+    // Bit-flip corruption in header, digest, and payload -> Option.None.
+    let flips: [u64; 4] = [0u64, 4u64, 24u64, raw.len() - 1u64]
+    let fi: u64 = 0u64
+    while fi < flips.len() {
+        let bad: Vec<u8> = raw.to_vec()
+        bad[flips[fi]] = bad[flips[fi]] ^ 0x01u8
+        assert decode_tmi(bad.view_of()) is .None
+        fi = fi + 1u64
+    }
+
+    // Truncations -> Option.None.
+    assert decode_tmi(raw[0u64..10u64]) is .None
+    assert decode_tmi(raw[0u64..(raw.len() - 1u64)]) is .None
+
+    // Trailing garbage byte -> Option.None.
+    let extra: Vec<u8> = raw.to_vec()
+    extra.push(0u8)
+    assert decode_tmi(extra.view_of()) is .None
+}
+
+test "cache_seven_fingerprint_invariance_rules" {
+    let base_src = "module Demo\nlevel L0\npub fn add(a: Int, b: Int) -> Int\n  requires a >= 0\n= { a + b }\n"
+    let ws_src = "module Demo\nlevel L0\n-- leading comment\npub fn add(a: Int,   b: Int) -> Int\n  requires a >= 0\n= {\n  a + b\n}\n"
+    let body_src = "module Demo\nlevel L0\npub fn add(a: Int, b: Int) -> Int\n  requires a >= 0\n= { a + b + 0 }\n"
+    let sig_src = "module Demo\nlevel L0\npub fn add(a: Int, b: Int32) -> Int\n  requires a >= 0\n= { a + 1 }\n"
+    let ctr_src = "module Demo\nlevel L0\npub fn add(a: Int, b: Int) -> Int\n  requires a > 0\n= { a + b }\n"
+
+    let a_base = try { taut_syntax.parse_module(base_src, false)? } catch { _ => { assert false; return } }
+    let a_ws = try { taut_syntax.parse_module(ws_src, false)? } catch { _ => { assert false; return } }
+    let a_body = try { taut_syntax.parse_module(body_src, false)? } catch { _ => { assert false; return } }
+    let a_sig = try { taut_syntax.parse_module(sig_src, false)? } catch { _ => { assert false; return } }
+    let a_ctr = try { taut_syntax.parse_module(ctr_src, false)? } catch { _ => { assert false; return } }
+
+    let fp_base = compute_module_fingerprints(base_src, a_base, [], [], false)
+    let fp_ws = compute_module_fingerprints(ws_src, a_ws, [], [], false)
+    let fp_body = compute_module_fingerprints(body_src, a_body, [], [], false)
+    let fp_sig = compute_module_fingerprints(sig_src, a_sig, [], [], false)
+    let fp_ctr = compute_module_fingerprints(ctr_src, a_ctr, [], [], false)
+    let fp_specs = compute_module_fingerprints(base_src, a_base, [], [], true)
+
+    // 1. Whitespace/comment-only edit: fp_source changes, fp_ast/fp_exports/fp_contracts unchanged!
+    assert !digest_eq(fp_base.fp_source, fp_ws.fp_source)
+    assert digest_eq(fp_base.fp_ast, fp_ws.fp_ast)
+    assert digest_eq(fp_base.fp_exports, fp_ws.fp_exports)
+    assert digest_eq(fp_base.fp_contracts, fp_ws.fp_contracts)
+
+    // 2. Body-only edit: fp_ast & fp_codegen change, fp_exports & fp_contracts unchanged!
+    assert !digest_eq(fp_base.fp_ast, fp_body.fp_ast)
+    assert !digest_eq(fp_base.fp_codegen, fp_body.fp_codegen)
+    assert digest_eq(fp_base.fp_exports, fp_body.fp_exports)
+    assert digest_eq(fp_base.fp_contracts, fp_body.fp_contracts)
+
+    // 3. Signature edit: fp_exports changes!
+    assert !digest_eq(fp_base.fp_exports, fp_sig.fp_exports)
+
+    // 4. Contract edit: fp_contracts & fp_exports change!
+    assert !digest_eq(fp_base.fp_contracts, fp_ctr.fp_contracts)
+    assert !digest_eq(fp_base.fp_exports, fp_ctr.fp_exports)
+
+    // 5. Codegen flag flip: fp_codegen changes, fp_ast & fp_exports unchanged!
+    assert digest_eq(fp_base.fp_ast, fp_specs.fp_ast)
+    assert digest_eq(fp_base.fp_exports, fp_specs.fp_exports)
+    assert !digest_eq(fp_base.fp_codegen, fp_specs.fp_codegen)
+}

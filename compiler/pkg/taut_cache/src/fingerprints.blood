@@ -1,0 +1,708 @@
+namespace taut_cache
+
+// Commit 54: Exact 7-fingerprint computation (+ separate local/transitive proof slots)
+// using BLAKE3 (`taut_base.blake3_bytes`, SPEC.md §4.3, §6.1).
+//
+// Properties:
+// - Whitespace / comment edits keep `fp_ast`, `fp_exports`, `fp_contracts` identical.
+// - Function body-only edits change `fp_source`, `fp_ast`, `fp_codegen`, while keeping
+//   `fp_exports` identical -> ZERO downstream rebuild cascade!
+// - Public signature / domain / contract edits change `fp_exports` -> exact minimal
+//   transitive dependent rebuild!
+
+pub const COMPILER_CACHE_VERSION: str = "tautc-phase1-c54"
+
+@derive(Copy, Eq)
+pub struct ModuleFingerprints {
+    pub fp_source: [u8; 32],
+    pub fp_ast: [u8; 32],
+    pub fp_exports: [u8; 32],
+    pub fp_contracts: [u8; 32],
+    pub fp_deps_exports: [u8; 32],
+    pub fp_codegen: [u8; 32],
+    pub fp_proof_local: [u8; 32],
+    pub fp_proof_transitive: [u8; 32],
+}
+
+pub fn zero_digest() -> [u8; 32] {
+    [0u8; 32]
+}
+
+pub fn digest_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+fn push_u32_le(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte((v & 0xffu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xffu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xffu32).to_u8())
+    out.push_byte(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+fn push_lp_str(mut out: std.bytes.Bytes, s: view str) {
+    push_u32_le(mut out, s.len().to_u32())
+    out.push_str(s)
+}
+
+fn push_digest(mut out: std.bytes.Bytes, d: [u8; 32]) {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out.push_byte(d[i])
+        i = i + 1u64
+    }
+}
+
+fn push_canon_expr(mut out: std.bytes.Bytes, ast: taut_syntax.Ast, expr_id: u32, depth: u32) {
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 64u32 {
+        out.push_byte(0u8)
+        return
+    }
+    let e = ast.exprs[expr_id.to_u64()]
+    match e.kind {
+        taut_syntax.ExprKind.IntLit { raw } => { out.push_str("I:"); push_lp_str(mut out, raw) }
+        taut_syntax.ExprKind.DecLit { raw } => { out.push_str("D:"); push_lp_str(mut out, raw) }
+        taut_syntax.ExprKind.FloatLit { raw } => { out.push_str("F:"); push_lp_str(mut out, raw) }
+        taut_syntax.ExprKind.StrLit { val } => { out.push_str("S:"); push_lp_str(mut out, val) }
+        taut_syntax.ExprKind.MultilineStrLit { val, .. } => { out.push_str("MS:"); push_lp_str(mut out, val) }
+        taut_syntax.ExprKind.BoolLit { val } => { out.push_str(if val { "BT" } else { "BF" }) }
+        taut_syntax.ExprKind.UnitLit => out.push_str("U")
+        taut_syntax.ExprKind.Unreachable => out.push_str("UR")
+        taut_syntax.ExprKind.Var { name } => { out.push_str("V:"); push_lp_str(mut out, ast.idents[name.to_u64()].name) }
+        taut_syntax.ExprKind.PathExpr { path } => { out.push_str("P:"); push_lp_str(mut out, ast.path_str(path)) }
+        taut_syntax.ExprKind.Paren { inner } => { push_canon_expr(mut out, ast, inner, depth + 1u32) }
+        taut_syntax.ExprKind.Tuple { elems } => {
+            out.push_str("T("); push_u32_le(mut out, elems.len)
+            let i: u32 = 0u32
+            while i < elems.len {
+                push_canon_expr(mut out, ast, ast.id_pool[(elems.start + i).to_u64()], depth + 1u32)
+                i = i + 1u32
+            }
+            out.push_byte(41u8)
+        }
+        taut_syntax.ExprKind.Array { elems } => {
+            out.push_str("A["); push_u32_le(mut out, elems.len)
+            let i: u32 = 0u32
+            while i < elems.len {
+                push_canon_expr(mut out, ast, ast.id_pool[(elems.start + i).to_u64()], depth + 1u32)
+                i = i + 1u32
+            }
+            out.push_byte(93u8)
+        }
+        taut_syntax.ExprKind.RecordLit { spread, fields } => {
+            out.push_str("R{"); push_canon_expr(mut out, ast, spread, depth + 1u32)
+            push_u32_le(mut out, fields.len)
+            let i: u32 = 0u32
+            while i < fields.len {
+                let fi = ast.field_inits[(fields.start + i).to_u64()]
+                push_lp_str(mut out, ast.idents[fi.name.to_u64()].name)
+                push_canon_expr(mut out, ast, fi.value, depth + 1u32)
+                i = i + 1u32
+            }
+            out.push_byte(125u8)
+        }
+        taut_syntax.ExprKind.StructLit { path, spread, fields } => {
+            out.push_str("SL{"); push_lp_str(mut out, ast.path_str(path))
+            push_canon_expr(mut out, ast, spread, depth + 1u32)
+            push_u32_le(mut out, fields.len)
+            let i: u32 = 0u32
+            while i < fields.len {
+                let fi = ast.field_inits[(fields.start + i).to_u64()]
+                push_lp_str(mut out, ast.idents[fi.name.to_u64()].name)
+                push_canon_expr(mut out, ast, fi.value, depth + 1u32)
+                i = i + 1u32
+            }
+            out.push_byte(125u8)
+        }
+        taut_syntax.ExprKind.Unary { op, operand } => {
+            out.push_str(match op { taut_syntax.UnOp.Neg => "UN-", taut_syntax.UnOp.Not => "UN!" })
+            push_canon_expr(mut out, ast, operand, depth + 1u32)
+        }
+        taut_syntax.ExprKind.Binary { op, left, right } => {
+            out.push_str("BIN"); push_lp_str(mut out, op.as_str())
+            push_canon_expr(mut out, ast, left, depth + 1u32)
+            push_canon_expr(mut out, ast, right, depth + 1u32)
+        }
+        taut_syntax.ExprKind.Pipe { left, right } => {
+            out.push_str("PIPE")
+            push_canon_expr(mut out, ast, left, depth + 1u32)
+            push_canon_expr(mut out, ast, right, depth + 1u32)
+        }
+        taut_syntax.ExprKind.Field { target, field } => {
+            out.push_str("FLD")
+            push_canon_expr(mut out, ast, target, depth + 1u32)
+            push_lp_str(mut out, ast.idents[field.to_u64()].name)
+        }
+        taut_syntax.ExprKind.TupleIndex { target, index } => {
+            out.push_str("TIDX")
+            push_canon_expr(mut out, ast, target, depth + 1u32)
+            push_u32_le(mut out, index.to_u32())
+        }
+        taut_syntax.ExprKind.Index { target, index } => {
+            out.push_str("IDX")
+            push_canon_expr(mut out, ast, target, depth + 1u32)
+            push_canon_expr(mut out, ast, index, depth + 1u32)
+        }
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            out.push_str("CALL")
+            push_canon_expr(mut out, ast, callee, depth + 1u32)
+            push_u32_le(mut out, args.len)
+            let i: u32 = 0u32
+            while i < args.len {
+                let a = ast.call_args[(args.start + i).to_u64()]
+                out.push_byte(a.kind)
+                if a.label != taut_syntax.NO_ID {
+                    push_lp_str(mut out, ast.idents[a.label.to_u64()].name)
+                }
+                push_canon_expr(mut out, ast, a.value, depth + 1u32)
+                i = i + 1u32
+            }
+            push_canon_expr(mut out, ast, trailing_block, depth + 1u32)
+        }
+        taut_syntax.ExprKind.Await { target } => { out.push_str("AW"); push_canon_expr(mut out, ast, target, depth + 1u32) }
+        taut_syntax.ExprKind.TryProp { target } => { out.push_str("TP"); push_canon_expr(mut out, ast, target, depth + 1u32) }
+        taut_syntax.ExprKind.Fail { error } => { out.push_str("FL"); push_canon_expr(mut out, ast, error, depth + 1u32) }
+        taut_syntax.ExprKind.Block { stmts, tail, is_view } => {
+            out.push_str(if is_view { "BLKv" } else { "BLK" })
+            push_u32_le(mut out, stmts.len)
+            let i: u32 = 0u32
+            while i < stmts.len {
+                let st = ast.stmts[(stmts.start + i).to_u64()]
+                match st.kind {
+                    taut_syntax.StmtKind.Let { pat, ty, value } => {
+                        out.push_str("LET")
+                        push_canon_pat(mut out, ast, pat, depth + 1u32)
+                        push_canon_ty(mut out, ast, ty, depth + 1u32)
+                        push_canon_expr(mut out, ast, value, depth + 1u32)
+                    }
+                    taut_syntax.StmtKind.Expr { expr } => {
+                        out.push_str("SE")
+                        push_canon_expr(mut out, ast, expr, depth + 1u32)
+                    }
+                }
+                i = i + 1u32
+            }
+            push_canon_expr(mut out, ast, tail, depth + 1u32)
+        }
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            out.push_str("IF")
+            push_canon_expr(mut out, ast, cond, depth + 1u32)
+            push_canon_expr(mut out, ast, then_blk, depth + 1u32)
+            push_canon_expr(mut out, ast, else_expr, depth + 1u32)
+        }
+        taut_syntax.ExprKind.Match { scrutinee, arms } => {
+            out.push_str("MAT")
+            push_canon_expr(mut out, ast, scrutinee, depth + 1u32)
+            push_u32_le(mut out, arms.len)
+            let i: u32 = 0u32
+            while i < arms.len {
+                let arm = ast.match_arms[(arms.start + i).to_u64()]
+                push_canon_pat(mut out, ast, arm.pat, depth + 1u32)
+                push_canon_expr(mut out, ast, arm.body, depth + 1u32)
+                i = i + 1u32
+            }
+        }
+        taut_syntax.ExprKind.For { pat, iter, key, body } => {
+            out.push_str("FOR")
+            push_canon_pat(mut out, ast, pat, depth + 1u32)
+            push_canon_expr(mut out, ast, iter, depth + 1u32)
+            push_canon_expr(mut out, ast, key, depth + 1u32)
+            push_canon_expr(mut out, ast, body, depth + 1u32)
+        }
+        taut_syntax.ExprKind.TryCatch { body, arms } => {
+            out.push_str("TC")
+            push_canon_expr(mut out, ast, body, depth + 1u32)
+            push_u32_le(mut out, arms.len)
+            let i: u32 = 0u32
+            while i < arms.len {
+                let arm = ast.match_arms[(arms.start + i).to_u64()]
+                push_canon_pat(mut out, ast, arm.pat, depth + 1u32)
+                push_canon_expr(mut out, ast, arm.body, depth + 1u32)
+                i = i + 1u32
+            }
+        }
+        taut_syntax.ExprKind.Lambda { params, ret, body } => {
+            out.push_str("LAM"); push_u32_le(mut out, params.len)
+            let i: u32 = 0u32
+            while i < params.len {
+                let lp = ast.lambda_params[(params.start + i).to_u64()]
+                push_lp_str(mut out, ast.idents[lp.name.to_u64()].name)
+                push_canon_ty(mut out, ast, lp.ty, depth + 1u32)
+                i = i + 1u32
+            }
+            push_canon_ty(mut out, ast, ret, depth + 1u32)
+            push_canon_expr(mut out, ast, body, depth + 1u32)
+        }
+    }
+}
+
+fn push_canon_pat(mut out: std.bytes.Bytes, ast: taut_syntax.Ast, pat_id: u32, depth: u32) {
+    if pat_id == taut_syntax.NO_ID || pat_id.to_u64() >= ast.pats.len() || depth > 64u32 {
+        out.push_byte(0u8)
+        return
+    }
+    let p = ast.pats[pat_id.to_u64()]
+    match p.kind {
+        taut_syntax.PatKind.Wildcard => out.push_str("PW")
+        taut_syntax.PatKind.BoolLit { val } => out.push_str(if val { "PBT" } else { "PBF" })
+        taut_syntax.PatKind.IntLit { raw, neg } => {
+            out.push_str(if neg { "PI-" } else { "PI+" })
+            push_lp_str(mut out, raw)
+        }
+        taut_syntax.PatKind.DecLit { raw, neg } => {
+            out.push_str(if neg { "PD-" } else { "PD+" })
+            push_lp_str(mut out, raw)
+        }
+        taut_syntax.PatKind.StrLit { val } => { out.push_str("PS:"); push_lp_str(mut out, val) }
+        taut_syntax.PatKind.Var { name } => { out.push_str("PV:"); push_lp_str(mut out, ast.idents[name.to_u64()].name) }
+        taut_syntax.PatKind.Tuple { elems } => {
+            out.push_str("PT("); push_u32_le(mut out, elems.len)
+            let i: u32 = 0u32
+            while i < elems.len {
+                push_canon_pat(mut out, ast, ast.id_pool[(elems.start + i).to_u64()], depth + 1u32)
+                i = i + 1u32
+            }
+            out.push_byte(41u8)
+        }
+        taut_syntax.PatKind.Record { fields, has_rest } => {
+            out.push_str(if has_rest { "PR.." } else { "PR" }); push_u32_le(mut out, fields.len)
+            let i: u32 = 0u32
+            while i < fields.len {
+                let fp = ast.field_pats[(fields.start + i).to_u64()]
+                push_lp_str(mut out, ast.idents[fp.name.to_u64()].name)
+                push_canon_pat(mut out, ast, fp.pat, depth + 1u32)
+                i = i + 1u32
+            }
+        }
+        taut_syntax.PatKind.Ctor { path, is_tuple, is_record, args, fields, has_rest } => {
+            out.push_str("PC"); push_lp_str(mut out, ast.path_str(path))
+            out.push_byte(if is_tuple { 1u8 } else { 0u8 })
+            out.push_byte(if is_record { 1u8 } else { 0u8 })
+            out.push_byte(if has_rest { 1u8 } else { 0u8 })
+            let i: u32 = 0u32
+            while i < args.len {
+                push_canon_pat(mut out, ast, ast.id_pool[(args.start + i).to_u64()], depth + 1u32)
+                i = i + 1u32
+            }
+            let j: u32 = 0u32
+            while j < fields.len {
+                let fp = ast.field_pats[(fields.start + j).to_u64()]
+                push_lp_str(mut out, ast.idents[fp.name.to_u64()].name)
+                push_canon_pat(mut out, ast, fp.pat, depth + 1u32)
+                j = j + 1u32
+            }
+        }
+        taut_syntax.PatKind.Or { alts } => {
+            out.push_str("PO"); push_u32_le(mut out, alts.len)
+            let i: u32 = 0u32
+            while i < alts.len {
+                push_canon_pat(mut out, ast, ast.id_pool[(alts.start + i).to_u64()], depth + 1u32)
+                i = i + 1u32
+            }
+        }
+    }
+}
+
+fn push_canon_ty(mut out: std.bytes.Bytes, ast: taut_syntax.Ast, ty_id: u32, depth: u32) {
+    if ty_id == taut_syntax.NO_ID || ty_id.to_u64() >= ast.types.len() || depth > 64u32 {
+        out.push_byte(0u8)
+        return
+    }
+    let t = ast.types[ty_id.to_u64()]
+    match t.kind {
+        taut_syntax.TypeKind.Named { path, args } => {
+            out.push_str("TN:"); push_lp_str(mut out, ast.path_str(path))
+            push_u32_le(mut out, args.len)
+            let i: u32 = 0u32
+            while i < args.len {
+                let ta = ast.type_args[(args.start + i).to_u64()]
+                if ta.is_int {
+                    out.push_byte(1u8); push_lp_str(mut out, ta.int_raw)
+                } else {
+                    out.push_byte(0u8); push_canon_ty(mut out, ast, ta.ty, depth + 1u32)
+                }
+                i = i + 1u32
+            }
+        }
+        taut_syntax.TypeKind.Var { name } => { out.push_str("TV:"); push_lp_str(mut out, ast.idents[name.to_u64()].name) }
+        taut_syntax.TypeKind.Tuple { elems } => {
+            out.push_str("TT("); push_u32_le(mut out, elems.len)
+            let i: u32 = 0u32
+            while i < elems.len {
+                push_canon_ty(mut out, ast, ast.id_pool[(elems.start + i).to_u64()], depth + 1u32)
+                i = i + 1u32
+            }
+        }
+        taut_syntax.TypeKind.Record { fields } => {
+            out.push_str("TR{"); push_u32_le(mut out, fields.len)
+            let i: u32 = 0u32
+            while i < fields.len {
+                let f = ast.field_decls[(fields.start + i).to_u64()]
+                push_lp_str(mut out, ast.idents[f.name.to_u64()].name)
+                push_canon_ty(mut out, ast, f.ty, depth + 1u32)
+                i = i + 1u32
+            }
+        }
+        taut_syntax.TypeKind.FnTy { params, ret, fails, uses } => {
+            out.push_str("TFN("); push_u32_le(mut out, params.len)
+            let i: u32 = 0u32
+            while i < params.len {
+                push_canon_ty(mut out, ast, ast.id_pool[(params.start + i).to_u64()], depth + 1u32)
+                i = i + 1u32
+            }
+            push_canon_ty(mut out, ast, ret, depth + 1u32)
+            push_u32_le(mut out, fails.len)
+            let j: u32 = 0u32
+            while j < fails.len {
+                push_lp_str(mut out, ast.path_str(fails.start + j))
+                j = j + 1u32
+            }
+            push_u32_le(mut out, uses.len)
+            let k: u32 = 0u32
+            while k < uses.len {
+                push_lp_str(mut out, ast.path_str(uses.start + k))
+                k = k + 1u32
+            }
+        }
+    }
+}
+
+fn push_variants_canon(mut out: std.bytes.Bytes, ast: taut_syntax.Ast, variants: taut_syntax.SliceRange) {
+    push_u32_le(mut out, variants.len)
+    let vi: u32 = 0u32
+    while vi < variants.len {
+        let v = ast.variants[(variants.start + vi).to_u64()]
+        push_lp_str(mut out, ast.idents[v.name.to_u64()].name)
+        out.push_byte(if v.is_tuple { 1u8 } else { 0u8 })
+        out.push_byte(if v.is_record { 1u8 } else { 0u8 })
+        if v.is_tuple {
+            push_u32_le(mut out, v.tuple_types.len)
+            let ti: u32 = 0u32
+            while ti < v.tuple_types.len {
+                push_canon_ty(mut out, ast, ast.id_pool[(v.tuple_types.start + ti).to_u64()], 0u32)
+                ti = ti + 1u32
+            }
+        } else if v.is_record {
+            push_u32_le(mut out, v.record_fields.len)
+            let ri: u32 = 0u32
+            while ri < v.record_fields.len {
+                let f = ast.field_decls[(v.record_fields.start + ri).to_u64()]
+                push_lp_str(mut out, ast.idents[f.name.to_u64()].name)
+                push_canon_ty(mut out, ast, f.ty, 0u32)
+                ri = ri + 1u32
+            }
+        }
+        vi = vi + 1u32
+    }
+}
+
+fn push_fn_sig_canon(mut out: std.bytes.Bytes, ast: taut_syntax.Ast, fd: taut_syntax.FnDecl) {
+    push_lp_str(mut out, ast.idents[fd.name.to_u64()].name)
+    out.push_byte(if fd.is_pub { 1u8 } else { 0u8 })
+    out.push_byte(if fd.is_export { 1u8 } else { 0u8 })
+    push_u32_le(mut out, fd.params.len)
+    let pi: u32 = 0u32
+    while pi < fd.params.len {
+        let p = ast.fn_params[(fd.params.start + pi).to_u64()]
+        push_lp_str(mut out, ast.idents[p.name.to_u64()].name)
+        out.push_byte(if p.positional { 1u8 } else { 0u8 })
+        push_canon_ty(mut out, ast, p.ty, 0u32)
+        pi = pi + 1u32
+    }
+    push_canon_ty(mut out, ast, fd.ret_type, 0u32)
+    out.push_byte(if fd.fails_set { 1u8 } else { 0u8 })
+    push_u32_le(mut out, fd.fails.len)
+    let fi: u32 = 0u32
+    while fi < fd.fails.len {
+        push_lp_str(mut out, ast.path_str(fd.fails.start + fi))
+        fi = fi + 1u32
+    }
+    out.push_byte(if fd.has_uses { 1u8 } else { 0u8 })
+    push_u32_le(mut out, fd.uses.len)
+    let ui: u32 = 0u32
+    while ui < fd.uses.len {
+        push_lp_str(mut out, ast.path_str(fd.uses.start + ui))
+        ui = ui + 1u32
+    }
+    // Public contract clauses affect public ABI / callers!
+    push_u32_le(mut out, fd.req_clauses.len)
+    let ri: u32 = 0u32
+    while ri < fd.req_clauses.len {
+        push_canon_expr(mut out, ast, ast.id_pool[(fd.req_clauses.start + ri).to_u64()], 0u32)
+        ri = ri + 1u32
+    }
+    push_u32_le(mut out, fd.ens_clauses.len)
+    let ei: u32 = 0u32
+    while ei < fd.ens_clauses.len {
+        push_canon_expr(mut out, ast, ast.id_pool[(fd.ens_clauses.start + ei).to_u64()], 0u32)
+        ei = ei + 1u32
+    }
+}
+
+/// 1. `fp_source`: BLAKE3 over raw `.tt` source bytes.
+pub fn compute_fp_source(raw_src: [u8]) -> [u8; 32] {
+    taut_base.blake3_bytes(raw_src)
+}
+
+/// 2. `fp_ast`: BLAKE3 over canonical formatted AST (insensitive to comments/whitespace!).
+pub fn compute_fp_ast(ast: taut_syntax.Ast) -> [u8; 32] {
+    let formatted: str = taut_syntax.format_module(ast)
+    taut_base.blake3_bytes(formatted)
+}
+
+/// 3. `fp_exports`: BLAKE3 over public API signatures, nominal domains/bounds,
+///    invariants, effects, and public contracts (EXCLUDES non-spec function bodies!).
+pub fn compute_fp_exports(ast: taut_syntax.Ast) -> [u8; 32] {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("EXP1:")
+    push_lp_str(mut out, ast.path_str(ast.header.name))
+    push_lp_str(mut out, ast.header.level.as_str())
+    out.push_byte(if ast.header.has_realm { 1u8 } else { 0u8 })
+    push_lp_str(mut out, ast.header.realm.as_str())
+
+    let di: u64 = 0u64
+    while di < ast.decls.len() {
+        match ast.decls[di] {
+            taut_syntax.TopDecl.Domain(d) => {
+                if d.is_pub {
+                    out.push_str("DOM")
+                    push_lp_str(mut out, ast.idents[d.name.to_u64()].name)
+                    push_canon_ty(mut out, ast, d.base_type, 0u32)
+                    out.push_byte(if d.has_range { 1u8 } else { 0u8 })
+                    if d.has_range {
+                        push_canon_expr(mut out, ast, d.range_min, 0u32)
+                        push_canon_expr(mut out, ast, d.range_max, 0u32)
+                    }
+                    push_u32_le(mut out, d.invariants.len)
+                    let ii: u32 = 0u32
+                    while ii < d.invariants.len {
+                        push_canon_expr(mut out, ast, ast.id_pool[(d.invariants.start + ii).to_u64()], 0u32)
+                        ii = ii + 1u32
+                    }
+                }
+            }
+            taut_syntax.TopDecl.Opaque(op) => {
+                if op.is_pub {
+                    out.push_str("OPQ")
+                    push_lp_str(mut out, ast.idents[op.name.to_u64()].name)
+                    out.push_byte(if op.is_foreign { 1u8 } else { 0u8 })
+                    push_canon_ty(mut out, ast, op.base_type, 0u32)
+                    push_u32_le(mut out, op.invariants.len)
+                    let ii: u32 = 0u32
+                    while ii < op.invariants.len {
+                        push_canon_expr(mut out, ast, ast.id_pool[(op.invariants.start + ii).to_u64()], 0u32)
+                        ii = ii + 1u32
+                    }
+                }
+            }
+            taut_syntax.TopDecl.Struct(s) => {
+                if s.is_pub {
+                    out.push_str("STR")
+                    push_lp_str(mut out, ast.idents[s.name.to_u64()].name)
+                    push_u32_le(mut out, s.fields.len)
+                    let fi: u32 = 0u32
+                    while fi < s.fields.len {
+                        let f = ast.field_decls[(s.fields.start + fi).to_u64()]
+                        push_lp_str(mut out, ast.idents[f.name.to_u64()].name)
+                        push_canon_ty(mut out, ast, f.ty, 0u32)
+                        fi = fi + 1u32
+                    }
+                    push_u32_le(mut out, s.invariants.len)
+                    let ii: u32 = 0u32
+                    while ii < s.invariants.len {
+                        push_canon_expr(mut out, ast, ast.id_pool[(s.invariants.start + ii).to_u64()], 0u32)
+                        ii = ii + 1u32
+                    }
+                }
+            }
+            taut_syntax.TopDecl.Adt(a) => {
+                if a.is_pub {
+                    out.push_str(if a.is_open { "ADTO" } else { "ADTC" })
+                    push_lp_str(mut out, ast.idents[a.name.to_u64()].name)
+                    push_variants_canon(mut out, ast, a.variants)
+                }
+            }
+            taut_syntax.TopDecl.Error(e) => {
+                if e.is_pub {
+                    out.push_str("ERR")
+                    push_lp_str(mut out, ast.idents[e.name.to_u64()].name)
+                    push_variants_canon(mut out, ast, e.variants)
+                }
+            }
+            taut_syntax.TopDecl.Cap(c) => {
+                if c.is_pub {
+                    out.push_str("CAP")
+                    push_lp_str(mut out, ast.idents[c.name.to_u64()].name)
+                    push_lp_str(mut out, c.realm.as_str())
+                }
+            }
+            taut_syntax.TopDecl.Fn(fd) => {
+                if fd.is_pub || fd.is_export {
+                    out.push_str("FN")
+                    push_fn_sig_canon(mut out, ast, fd)
+                }
+            }
+            taut_syntax.TopDecl.Let(ld) => {
+                if ld.is_pub {
+                    out.push_str("LET")
+                    push_lp_str(mut out, ast.idents[ld.name.to_u64()].name)
+                    push_canon_ty(mut out, ast, ld.ty, 0u32)
+                    if ld.ty == taut_syntax.NO_ID {
+                        push_canon_expr(mut out, ast, ld.value, 0u32)
+                    }
+                }
+            }
+            _ => {}
+        }
+        di = di + 1u64
+    }
+    taut_base.blake3_bytes(out.view_of())
+}
+
+/// 4. `fp_contracts`: BLAKE3 over all contracts (`requires`, `ensures`, `invariant`,
+///    `decreases`, `foreign` clauses).
+pub fn compute_fp_contracts(ast: taut_syntax.Ast) -> [u8; 32] {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("CTR1:")
+    let di: u64 = 0u64
+    while di < ast.decls.len() {
+        match ast.decls[di] {
+            taut_syntax.TopDecl.Domain(d) => {
+                push_lp_str(mut out, ast.idents[d.name.to_u64()].name)
+                if d.has_range {
+                    push_canon_expr(mut out, ast, d.range_min, 0u32)
+                    push_canon_expr(mut out, ast, d.range_max, 0u32)
+                }
+                let ii: u32 = 0u32
+                while ii < d.invariants.len {
+                    push_canon_expr(mut out, ast, ast.id_pool[(d.invariants.start + ii).to_u64()], 0u32)
+                    ii = ii + 1u32
+                }
+            }
+            taut_syntax.TopDecl.Opaque(op) => {
+                push_lp_str(mut out, ast.idents[op.name.to_u64()].name)
+                let ii: u32 = 0u32
+                while ii < op.invariants.len {
+                    push_canon_expr(mut out, ast, ast.id_pool[(op.invariants.start + ii).to_u64()], 0u32)
+                    ii = ii + 1u32
+                }
+            }
+            taut_syntax.TopDecl.Struct(s) => {
+                push_lp_str(mut out, ast.idents[s.name.to_u64()].name)
+                let ii: u32 = 0u32
+                while ii < s.invariants.len {
+                    push_canon_expr(mut out, ast, ast.id_pool[(s.invariants.start + ii).to_u64()], 0u32)
+                    ii = ii + 1u32
+                }
+            }
+            taut_syntax.TopDecl.Fn(fd) => {
+                push_lp_str(mut out, ast.idents[fd.name.to_u64()].name)
+                let ri: u32 = 0u32
+                while ri < fd.req_clauses.len {
+                    out.push_str("REQ")
+                    push_canon_expr(mut out, ast, ast.id_pool[(fd.req_clauses.start + ri).to_u64()], 0u32)
+                    ri = ri + 1u32
+                }
+                let ei: u32 = 0u32
+                while ei < fd.ens_clauses.len {
+                    out.push_str("ENS")
+                    push_canon_expr(mut out, ast, ast.id_pool[(fd.ens_clauses.start + ei).to_u64()], 0u32)
+                    ei = ei + 1u32
+                }
+                if fd.decreases != taut_syntax.NO_ID {
+                    out.push_str("DEC")
+                    push_canon_expr(mut out, ast, fd.decreases, 0u32)
+                }
+            }
+            _ => {}
+        }
+        di = di + 1u64
+    }
+    taut_base.blake3_bytes(out.view_of())
+}
+
+/// 5. `fp_deps_exports`: BLAKE3 over sorted `(module_name, fp_exports)` dependency pairs.
+pub fn compute_fp_deps_exports(dep_names: [str], dep_fps: [[u8; 32]]) -> [u8; 32] {
+    let n = dep_names.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        order.push(i)
+        i = i + 1u64
+    }
+    // Insertion sort on module names (deterministic, zero alloc, fast for typical import counts).
+    let a: u64 = 1u64
+    while a < n {
+        let key_idx = order[a]
+        let b: u64 = a
+        while b > 0u64 && dep_names[order[b - 1u64]] > dep_names[key_idx] {
+            order[b] = order[b - 1u64]
+            b = b - 1u64
+        }
+        order[b] = key_idx
+        a = a + 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 48u64 + 16u64)
+    out.push_str("DEPS1:")
+    push_u32_le(mut out, n.to_u32())
+    let k: u64 = 0u64
+    while k < n {
+        let idx = order[k]
+        push_lp_str(mut out, dep_names[idx])
+        if idx < dep_fps.len() {
+            push_digest(mut out, dep_fps[idx])
+        } else {
+            push_digest(mut out, zero_digest())
+        }
+        k = k + 1u64
+    }
+    taut_base.blake3_bytes(out.view_of())
+}
+
+/// 6. `fp_codegen`: BLAKE3 over compiler version, codegen flags, `fp_ast`, and `fp_deps_exports`.
+pub fn compute_fp_codegen(
+    fp_ast: [u8; 32],
+    fp_deps_exports: [u8; 32],
+    runtime_check_specs: bool,
+    compiler_version: view str,
+) -> [u8; 32] {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("CG1:")
+    push_lp_str(mut out, compiler_version)
+    out.push_byte(if runtime_check_specs { 1u8 } else { 0u8 })
+    push_digest(mut out, fp_ast)
+    push_digest(mut out, fp_deps_exports)
+    taut_base.blake3_bytes(out.view_of())
+}
+
+/// Computes the complete 7-fingerprint record (plus separate proof slots) for one module.
+pub fn compute_module_fingerprints(
+    raw_src: [u8],
+    ast: taut_syntax.Ast,
+    dep_names: [str],
+    dep_fps: [[u8; 32]],
+    runtime_check_specs: bool,
+) -> ModuleFingerprints {
+    let fp_source = compute_fp_source(raw_src)
+    let fp_ast = compute_fp_ast(ast.clone())
+    let fp_exports = compute_fp_exports(ast.clone())
+    let fp_contracts = compute_fp_contracts(ast)
+    let fp_deps_exports = compute_fp_deps_exports(dep_names, dep_fps)
+    let fp_codegen = compute_fp_codegen(fp_ast, fp_deps_exports, runtime_check_specs, COMPILER_CACHE_VERSION)
+    ModuleFingerprints {
+        fp_source,
+        fp_ast,
+        fp_exports,
+        fp_contracts,
+        fp_deps_exports,
+        fp_codegen,
+        fp_proof_local: zero_digest(),
+        fp_proof_transitive: zero_digest(),
+    }
+}

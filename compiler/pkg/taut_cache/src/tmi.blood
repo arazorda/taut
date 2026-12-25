@@ -1,0 +1,277 @@
+namespace taut_cache
+
+// Commit 54: Binary `.tmi` incremental cache format (`TMI1`).
+// Layout:
+//   [0..4]   magic "TMI1"
+//   [4..8]   version u32 LE (1)
+//   [8..12]  flags u32 LE (bit 0 = runtime_check_specs)
+//   [12..16] payload_len u32 LE
+//   [16..20] CRC32C (Castagnoli) over payload[20..20+payload_len]
+//   [20..]   payload (8 × 32-byte digests, metadata strings, cached js/dts/map bytes,
+//            exports list, hoisted_len_caps list)
+//
+// Strict validation on read: ANY truncated, corrupt, bit-flipped, version-mismatched,
+// or trailing-byte buffer returns `Option.None` (clean cache miss, ZERO traps/panics!).
+
+pub const TMI_VERSION: u32 = 1u32
+pub const TMI_HEADER_LEN: u64 = 20u64
+
+pub struct TmiEntry {
+    pub module_name: str,
+    pub file_name: str,
+    pub dts_file_name: str,
+    pub map_file_name: str,
+    pub runtime_check_specs: bool,
+    pub fps: ModuleFingerprints,
+    pub js_bytes: std.bytes.Bytes,
+    pub dts_bytes: std.bytes.Bytes,
+    pub map_bytes: std.bytes.Bytes,
+    pub exports: Vec<str>,
+    pub hoisted_len_caps: Vec<taut_js.HoistedLenCap>,
+}
+
+/// Castagnoli CRC32C (polynomial `0x82f63b78` reflected).
+/// Standard check vector: `crc32c("123456789") == 0xe3069283`.
+@overflow(wrap)
+pub fn crc32c(data: [u8]) -> u32 {
+    let crc: u32 = 0xffffffffu32
+    let i: u64 = 0u64
+    let n: u64 = data.len()
+    while i < n {
+        crc = crc ^ data[i].to_u32()
+        let b: u32 = 0u32
+        while b < 8u32 {
+            let mask: u32 = if (crc & 1u32) != 0u32 { 0x82f63b78u32 } else { 0u32 }
+            crc = (crc >> 1u32) ^ mask
+            b = b + 1u32
+        }
+        i = i + 1u64
+    }
+    crc ^ 0xffffffffu32
+}
+
+fn tmi_write_u32_le(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte((v & 0xffu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xffu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xffu32).to_u8())
+    out.push_byte(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+fn tmi_read_u32_le(data: [u8], mut pos: u64) -> Option<u32> {
+    if pos + 4u64 > data.len() {
+        return .None
+    }
+    let b0 = data[pos].to_u32()
+    let b1 = data[pos + 1u64].to_u32() << 8u32
+    let b2 = data[pos + 2u64].to_u32() << 16u32
+    let b3 = data[pos + 3u64].to_u32() << 24u32
+    pos = pos + 4u64
+    .Some(b0 | b1 | b2 | b3)
+}
+
+fn tmi_write_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    tmi_write_u32_le(mut out, data.len().to_u32())
+    out.push_bytes(data)
+}
+
+fn tmi_read_bytes(data: [u8], mut pos: u64) -> Option<std.bytes.Bytes> {
+    let len_u = match tmi_read_u32_le(data, mut pos) {
+        .Some(v) => v.to_u64(),
+        .None => return .None,
+    }
+    if pos + len_u > data.len() {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(len_u)
+    out.push_bytes(data[pos..(pos + len_u)])
+    pos = pos + len_u
+    .Some(out)
+}
+
+fn tmi_write_str(mut out: std.bytes.Bytes, s: view str) {
+    tmi_write_u32_le(mut out, s.len().to_u32())
+    out.push_str(s)
+}
+
+fn tmi_read_str(data: [u8], mut pos: u64) -> Option<str> {
+    let b_opt = tmi_read_bytes(data, mut pos)
+    let b = match b_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let s = try { std.bytes.Bytes.into_str(move b)? } catch { _ => return .None }
+    .Some(s)
+}
+
+fn tmi_write_digest(mut out: std.bytes.Bytes, d: [u8; 32]) {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out.push_byte(d[i])
+        i = i + 1u64
+    }
+}
+
+fn tmi_read_digest(data: [u8], mut pos: u64) -> Option<[u8; 32]> {
+    if pos + 32u64 > data.len() {
+        return .None
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = data[pos + i]
+        i = i + 1u64
+    }
+    pos = pos + 32u64
+    .Some(out)
+}
+
+/// Encodes a `TmiEntry` into the compact binary `TMI1` format with CRC32C checksum.
+pub fn encode_tmi(entry: TmiEntry) -> std.bytes.Bytes {
+    let est = entry.js_bytes.len() + entry.dts_bytes.len() + entry.map_bytes.len() + 512u64
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est)
+
+    tmi_write_digest(mut payload, entry.fps.fp_source)
+    tmi_write_digest(mut payload, entry.fps.fp_ast)
+    tmi_write_digest(mut payload, entry.fps.fp_exports)
+    tmi_write_digest(mut payload, entry.fps.fp_contracts)
+    tmi_write_digest(mut payload, entry.fps.fp_deps_exports)
+    tmi_write_digest(mut payload, entry.fps.fp_codegen)
+    tmi_write_digest(mut payload, entry.fps.fp_proof_local)
+    tmi_write_digest(mut payload, entry.fps.fp_proof_transitive)
+
+    tmi_write_str(mut payload, entry.module_name)
+    tmi_write_str(mut payload, entry.file_name)
+    tmi_write_str(mut payload, entry.dts_file_name)
+    tmi_write_str(mut payload, entry.map_file_name)
+
+    tmi_write_bytes(mut payload, entry.js_bytes.view_of())
+    tmi_write_bytes(mut payload, entry.dts_bytes.view_of())
+    tmi_write_bytes(mut payload, entry.map_bytes.view_of())
+
+    tmi_write_u32_le(mut payload, entry.exports.len().to_u32())
+    let ei: u64 = 0u64
+    while ei < entry.exports.len() {
+        tmi_write_str(mut payload, entry.exports[ei])
+        ei = ei + 1u64
+    }
+
+    tmi_write_u32_le(mut payload, entry.hoisted_len_caps.len().to_u32())
+    let hi: u64 = 0u64
+    while hi < entry.hoisted_len_caps.len() {
+        let h = entry.hoisted_len_caps[hi]
+        tmi_write_str(mut payload, h.fn_name)
+        tmi_write_u32_le(mut payload, h.param_idx)
+        tmi_write_str(mut payload, h.max_len)
+        hi = hi + 1u64
+    }
+
+    let csum = crc32c(payload.view_of())
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(TMI_HEADER_LEN + payload.len())
+    out.push_str("TMI1")
+    tmi_write_u32_le(mut out, TMI_VERSION)
+    tmi_write_u32_le(mut out, if entry.runtime_check_specs { 1u32 } else { 0u32 })
+    tmi_write_u32_le(mut out, payload.len().to_u32())
+    tmi_write_u32_le(mut out, csum)
+    out.push_bytes(payload.view_of())
+    out
+}
+
+/// Decodes and strictly validates a binary `TMI1` buffer.
+/// Returns `Option.None` on ANY corruption, truncation, bad magic/version, or trailing bytes.
+pub fn decode_tmi(data: [u8]) -> Option<TmiEntry> {
+    if data.len() < TMI_HEADER_LEN {
+        return .None
+    }
+    if data[0] != 84u8 || data[1] != 77u8 || data[2] != 73u8 || data[3] != 49u8 { // "TMI1"
+        return .None
+    }
+    let pos: u64 = 4u64
+    let ver = match tmi_read_u32_le(data, mut pos) { .Some(v) => v, .None => return .None }
+    if ver != TMI_VERSION {
+        return .None
+    }
+    let flags = match tmi_read_u32_le(data, mut pos) { .Some(v) => v, .None => return .None }
+    let payload_len = match tmi_read_u32_le(data, mut pos) { .Some(v) => v.to_u64(), .None => return .None }
+    let stored_crc = match tmi_read_u32_le(data, mut pos) { .Some(v) => v, .None => return .None }
+    if TMI_HEADER_LEN + payload_len != data.len() {
+        return .None
+    }
+    let payload = data[TMI_HEADER_LEN..(TMI_HEADER_LEN + payload_len)]
+    if crc32c(payload) != stored_crc {
+        return .None
+    }
+
+    let p: u64 = 0u64
+    let fp_source = match tmi_read_digest(payload, mut p) { .Some(d) => d, .None => return .None }
+    let fp_ast = match tmi_read_digest(payload, mut p) { .Some(d) => d, .None => return .None }
+    let fp_exports = match tmi_read_digest(payload, mut p) { .Some(d) => d, .None => return .None }
+    let fp_contracts = match tmi_read_digest(payload, mut p) { .Some(d) => d, .None => return .None }
+    let fp_deps_exports = match tmi_read_digest(payload, mut p) { .Some(d) => d, .None => return .None }
+    let fp_codegen = match tmi_read_digest(payload, mut p) { .Some(d) => d, .None => return .None }
+    let fp_proof_local = match tmi_read_digest(payload, mut p) { .Some(d) => d, .None => return .None }
+    let fp_proof_transitive = match tmi_read_digest(payload, mut p) { .Some(d) => d, .None => return .None }
+
+    let module_name = match tmi_read_str(payload, mut p) { .Some(s) => s, .None => return .None }
+    let file_name = match tmi_read_str(payload, mut p) { .Some(s) => s, .None => return .None }
+    let dts_file_name = match tmi_read_str(payload, mut p) { .Some(s) => s, .None => return .None }
+    let map_file_name = match tmi_read_str(payload, mut p) { .Some(s) => s, .None => return .None }
+
+    let js_bytes = match tmi_read_bytes(payload, mut p) { .Some(b) => b, .None => return .None }
+    let dts_bytes = match tmi_read_bytes(payload, mut p) { .Some(b) => b, .None => return .None }
+    let map_bytes = match tmi_read_bytes(payload, mut p) { .Some(b) => b, .None => return .None }
+
+    let n_exp = match tmi_read_u32_le(payload, mut p) { .Some(v) => v.to_u64(), .None => return .None }
+    if n_exp > 100000u64 {
+        return .None
+    }
+    let exports: Vec<str> = Vec.with_capacity(n_exp)
+    let ei: u64 = 0u64
+    while ei < n_exp {
+        match tmi_read_str(payload, mut p) {
+            .Some(s) => exports.push(move s),
+            .None => return .None,
+        }
+        ei = ei + 1u64
+    }
+
+    let n_caps = match tmi_read_u32_le(payload, mut p) { .Some(v) => v.to_u64(), .None => return .None }
+    if n_caps > 100000u64 {
+        return .None
+    }
+    let hoisted_len_caps: Vec<taut_js.HoistedLenCap> = Vec.with_capacity(n_caps)
+    let hi: u64 = 0u64
+    while hi < n_caps {
+        let fn_name = match tmi_read_str(payload, mut p) { .Some(s) => s, .None => return .None }
+        let param_idx = match tmi_read_u32_le(payload, mut p) { .Some(v) => v, .None => return .None }
+        let max_len = match tmi_read_str(payload, mut p) { .Some(s) => s, .None => return .None }
+        hoisted_len_caps.push(taut_js.HoistedLenCap { fn_name, param_idx, max_len })
+        hi = hi + 1u64
+    }
+
+    if p != payload.len() {
+        return .None
+    }
+
+    .Some(TmiEntry {
+        module_name,
+        file_name,
+        dts_file_name,
+        map_file_name,
+        runtime_check_specs: (flags & 1u32) != 0u32,
+        fps: ModuleFingerprints {
+            fp_source,
+            fp_ast,
+            fp_exports,
+            fp_contracts,
+            fp_deps_exports,
+            fp_codegen,
+            fp_proof_local,
+            fp_proof_transitive,
+        },
+        js_bytes,
+        dts_bytes,
+        map_bytes,
+        exports,
+        hoisted_len_caps,
+    })
+}

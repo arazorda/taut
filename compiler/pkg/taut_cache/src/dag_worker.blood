@@ -1,0 +1,202 @@
+namespace taut_cache
+
+// Commit 54: Credit-bounded topological wave scheduler for incremental DAG builds.
+//
+// Partitions a module dependency DAG into deterministic waves of independent
+// modules, each wave bounded by `max_credits` concurrent units. Computes the
+// exact minimal transitive dirty closure from reverse dependencies.
+
+pub struct DagSchedule {
+    pub waves: Vec<Vec<u32>>,
+    pub topo_order: Vec<u32>,
+    pub has_cycle: bool,
+    pub cycle_nodes: Vec<u32>,
+}
+
+/// Build reverse dependency adjacency lists (`rev[d]` lists every module `u`
+/// that directly imports module `d`).
+pub fn compute_reverse_deps(deps: Vec<Vec<u32>>) -> Vec<Vec<u32>> {
+    let n: u64 = deps.len()
+    let rev: Vec<Vec<u32>> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        rev.push(Vec.new())
+        i = i + 1u64
+    }
+    let u: u64 = 0u64
+    while u < n {
+        let ds: view Vec<u32> = deps[u]
+        let j: u64 = 0u64
+        while j < ds.len() {
+            let d: u64 = ds[j].to_u64()
+            if d < n && d != u {
+                rev[d].push(u.to_u32())
+            }
+            j = j + 1u64
+        }
+        u = u + 1u64
+    }
+    rev
+}
+
+/// Given an initial dirty mask and reverse dependencies, mark every node that
+/// transitively depends on a dirty node. Returns the closed dirty mask.
+pub fn dirty_closure(seed_dirty: Vec<bool>, rev_deps: Vec<Vec<u32>>) -> Vec<bool> {
+    let n: u64 = seed_dirty.len()
+    let dirty: Vec<bool> = Vec.with_capacity(n)
+    let queue: Vec<u32> = Vec.new()
+    let i: u64 = 0u64
+    while i < n {
+        let d: bool = seed_dirty[i]
+        dirty.push(d)
+        if d {
+            queue.push(i.to_u32())
+        }
+        i = i + 1u64
+    }
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let cur: u64 = queue[head].to_u64()
+        head = head + 1u64
+        if cur < rev_deps.len() {
+            let dependents: view Vec<u32> = rev_deps[cur]
+            let j: u64 = 0u64
+            while j < dependents.len() {
+                let nxt: u64 = dependents[j].to_u64()
+                if nxt < n && !dirty[nxt] {
+                    dirty[nxt] = true
+                    queue.push(nxt.to_u32())
+                }
+                j = j + 1u64
+            }
+        }
+    }
+    dirty
+}
+
+fn sort_u32_slice(mut xs: Vec<u32>) {
+    let n: u64 = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key: u32 = xs[i]
+        let j: u64 = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j = j - 1u64
+        }
+        xs[j] = key
+        i = i + 1u64
+    }
+}
+
+/// Schedule a module dependency graph into deterministic topological waves,
+/// bounded to at most `max_credits` nodes per wave. Only nodes with
+/// `active[i] == true` are emitted into `waves` (inactive nodes still satisfy
+/// dependency edges in the topo sort so ordering stays exact).
+pub fn schedule_waves(
+    deps: Vec<Vec<u32>>,
+    active: Vec<bool>,
+    max_credits: u32,
+) -> DagSchedule {
+    let n: u64 = deps.len()
+    let credits: u64 = if max_credits == 0u32 { 1u64 } else { max_credits.to_u64() }
+    let rev: Vec<Vec<u32>> = compute_reverse_deps(deps)
+    let indeg: Vec<u32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        // Count unique in-range dependencies != self.
+        let ds: view Vec<u32> = deps[i]
+        let seen: std.Set<u32> = std.Set.new()
+        let j: u64 = 0u64
+        while j < ds.len() {
+            let d: u32 = ds[j]
+            if d.to_u64() < n && d.to_u64() != i {
+                let _ = seen.insert(d)
+            }
+            j = j + 1u64
+        }
+        indeg.push(seen.len().to_u32())
+        i = i + 1u64
+    }
+
+    let ready: Vec<u32> = Vec.new()
+    let k: u64 = 0u64
+    while k < n {
+        if indeg[k] == 0u32 {
+            ready.push(k.to_u32())
+        }
+        k = k + 1u64
+    }
+
+    let waves: Vec<Vec<u32>> = Vec.new()
+    let topo_order: Vec<u32> = Vec.with_capacity(n)
+    let done: Vec<bool> = Vec.with_capacity(n)
+    let di: u64 = 0u64
+    while di < n {
+        done.push(false)
+        di = di + 1u64
+    }
+
+    while ready.len() > 0u64 {
+        sort_u32_slice(mut ready)
+        let current_batch: Vec<u32> = ready
+        ready = Vec.new()
+
+        let active_batch: Vec<u32> = Vec.new()
+        let bi: u64 = 0u64
+        while bi < current_batch.len() {
+            let u: u32 = current_batch[bi]
+            let uu: u64 = u.to_u64()
+            if !done[uu] {
+                done[uu] = true
+                topo_order.push(u)
+                if uu < active.len() && active[uu] {
+                    active_batch.push(u)
+                }
+                let dependents: view Vec<u32> = rev[uu]
+                let ri: u64 = 0u64
+                while ri < dependents.len() {
+                    let v: u32 = dependents[ri]
+                    let vu: u64 = v.to_u64()
+                    if indeg[vu] > 0u32 {
+                        indeg[vu] = indeg[vu] - 1u32
+                        if indeg[vu] == 0u32 && !done[vu] {
+                            ready.push(v)
+                        }
+                    }
+                    ri = ri + 1u64
+                }
+            }
+            bi = bi + 1u64
+        }
+
+        // Partition active nodes of this level into credit-bounded waves.
+        let ai: u64 = 0u64
+        while ai < active_batch.len() {
+            let chunk: Vec<u32> = Vec.with_capacity(credits)
+            let ci: u64 = 0u64
+            while ci < credits && ai < active_batch.len() {
+                chunk.push(active_batch[ai])
+                ai = ai + 1u64
+                ci = ci + 1u64
+            }
+            waves.push(chunk)
+        }
+    }
+
+    let cycle_nodes: Vec<u32> = Vec.new()
+    let ci: u64 = 0u64
+    while ci < n {
+        if !done[ci] {
+            cycle_nodes.push(ci.to_u32())
+        }
+        ci = ci + 1u64
+    }
+
+    DagSchedule {
+        waves,
+        topo_order,
+        has_cycle: cycle_nodes.len() > 0u64,
+        cycle_nodes,
+    }
+}

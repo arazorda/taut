@@ -1,0 +1,535 @@
+/**
+ * Taut Phase 1 — Incremental `.tmi` Cache & Latency Test Suite (`diff_cache.ts`)
+ *
+ * Cross-runtime safe on BOTH Bun 1.4.5 (JSC) and Node v26.15.1 (V8).
+ *
+ * Tests `tautc build --js --cache-dir <dir> --json` and `tautc cache clean <dir>`
+ * on a 10-module diamond DAG plus a 3-flagship-core project:
+ *   1. Cold build compiles all 10 modules and writes valid `TMI1` `.tmi` files.
+ *   2. Warm no-op rebuild hits 100% cache (`recompiled_modules: []`, median `< 15 ms`).
+ *   3. Whitespace/comment-only edit in leaf `Mod.Base` triggers 0 downstream rebuilds.
+ *   4. Body-only edit in middle `Mod.D` recompiles ONLY `Mod.D` (`length === 1`,
+ *      median `< 50 ms`), 0 downstream rebuilds, and executes with new behavior.
+ *   5. Public domain-bound edit in `Mod.D` recompiles exact minimal transitive
+ *      dependents (`Mod.D`, `Mod.G`, `Mod.H`, `Mod.I`) and matches clean cold build
+ *      byte-for-byte across all `.mjs`, `.d.ts`, and `.mjs.map` outputs.
+ *   6. Flipping `--runtime-check-specs` invalidates `fp_codegen` and matches clean
+ *      cold `--runtime-check-specs` build byte-for-byte.
+ *   7. Bit-flipped, truncated, and empty `.tmi` files recover cleanly without crashing
+ *      and produce byte-identical outputs.
+ *   8. `tautc cache clean <dir>` removes all `.tmi` files so next build is cold.
+ *   9. 3 flagship cores (`Billing.Ledger`, `Inventory.Reserve`, `Billing.Invoice`)
+ *      cold -> warm no-op (`recompiled_modules: []`) + live facade sanity calls.
+ *
+ * Usage:
+ *   bun run compiler/tests/diff_cache.ts <path-to-tautc>
+ *   node compiler/tests/diff_cache.ts <path-to-tautc>
+ */
+
+import { spawnSync } from "node:child_process";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const THIS_DIR = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(THIS_DIR, "../..");
+const CORES_DIR = resolve(REPO_ROOT, "phase0/0b-verify/cores");
+
+const WARM_NOOP_GATE_MS = 15.0;
+const BODY_EDIT_GATE_MS = 50.0;
+
+// =============================================================================
+// Helpers
+// =============================================================================
+
+function fail(msg: string): never {
+  throw new Error(msg);
+}
+
+function assert(cond: unknown, msg: string): asserts cond {
+  if (!cond) fail(msg);
+}
+
+function assertEq<T>(actual: T, expected: T, label: string): void {
+  if (!Object.is(actual, expected)) {
+    fail(`${label}: expected ${String(expected)}, got ${String(actual)}`);
+  }
+}
+
+function assertDeepEq(actual: unknown, expected: unknown, label: string): void {
+  const a = JSON.stringify(actual);
+  const b = JSON.stringify(expected);
+  if (a !== b) fail(`${label}: expected ${b}, got ${a}`);
+}
+
+function median(xs: number[]): number {
+  const s = [...xs].sort((a, b) => a - b);
+  return s[Math.floor(s.length / 2)]!;
+}
+
+interface BuildCacheJson {
+  ok: boolean;
+  out_dir?: string;
+  cache_dir?: string;
+  cache_hits?: number;
+  cache_misses?: number;
+  recompiled_modules?: string[];
+  skipped_modules?: string[];
+  elapsed_ms?: number;
+  diagnostics?: unknown[];
+}
+
+function runTautc(
+  binPath: string,
+  args: string[],
+): { status: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string; wallMs: number } {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const t0 = performance.now();
+    const proc = spawnSync(binPath, args, {
+      encoding: "utf8",
+      maxBuffer: 32 * 1024 * 1024,
+      timeout: 30_000,
+    });
+    const wallMs = performance.now() - t0;
+    if (proc.error && (proc.error as NodeJS.ErrnoException).code === "ETIMEDOUT" && attempt === 0) {
+      continue;
+    }
+    if (proc.error) throw proc.error;
+    return {
+      status: proc.status,
+      signal: proc.signal,
+      stdout: proc.stdout ?? "",
+      stderr: proc.stderr ?? "",
+      wallMs,
+    };
+  }
+  throw new Error("unreachable retry exhaustion");
+}
+
+function buildProject(
+  binPath: string,
+  projDir: string,
+  outDir: string,
+  cacheDir: string | null,
+  runtimeCheckSpecs = false,
+): { meta: BuildCacheJson; wallMs: number } {
+  const args = ["build", "--js", "--json", "--out", outDir];
+  if (runtimeCheckSpecs) args.push("--runtime-check-specs");
+  if (cacheDir !== null) args.push("--cache-dir", cacheDir);
+  else args.push("--no-cache");
+  args.push(projDir);
+
+  const proc = runTautc(binPath, args);
+  assert(
+    proc.signal === null && proc.status === 0,
+    `tautc build failed (status=${proc.status} sig=${proc.signal}): ${(proc.stderr || proc.stdout).slice(0, 400)}`,
+  );
+  let meta: BuildCacheJson;
+  try {
+    meta = JSON.parse(proc.stdout.trim()) as BuildCacheJson;
+  } catch (e) {
+    fail(`invalid JSON from tautc: ${proc.stdout.slice(0, 300)} (${String(e)})`);
+  }
+  assert(meta.ok, `tautc build ok=false: ${JSON.stringify(meta.diagnostics)}`);
+  return { meta, wallMs: proc.wallMs };
+}
+
+function writeFiles(root: string, files: Record<string, string>): void {
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = join(root, rel);
+    mkdirSync(dirname(abs), { recursive: true });
+    writeFileSync(abs, content, "utf8");
+  }
+}
+
+function snapshotDir(dir: string): Map<string, Buffer> {
+  const out = new Map<string, Buffer>();
+  for (const name of readdirSync(dir).sort()) {
+    out.set(name, readFileSync(join(dir, name)));
+  }
+  return out;
+}
+
+function assertDirsByteEqual(actualDir: string, expectedDir: string, label: string): void {
+  const a = snapshotDir(actualDir);
+  const b = snapshotDir(expectedDir);
+  assertDeepEq([...a.keys()], [...b.keys()], `${label}: file list`);
+  for (const [name, bufB] of b) {
+    const bufA = a.get(name)!;
+    assert(bufA.equals(bufB), `${label}: byte mismatch in ${name} (${bufA.length} vs ${bufB.length} bytes)`);
+  }
+}
+
+function listTmiFiles(cacheDir: string): string[] {
+  if (!existsSync(cacheDir)) return [];
+  const out: string[] = [];
+  const walk = (d: string) => {
+    for (const ent of readdirSync(d, { withFileTypes: true })) {
+      const p = join(d, ent.name);
+      if (ent.isDirectory()) walk(p);
+      else if (ent.name.endsWith(".tmi")) out.push(p);
+    }
+  };
+  walk(cacheDir);
+  return out.sort();
+}
+
+// =============================================================================
+// 10-Module Diamond DAG Fixture
+// =============================================================================
+//   Mod.Base
+//    ├── Mod.A -> Mod.D (domain DVal) -> Mod.G, Mod.H -> Mod.I
+//    │         -> Mod.E -> Mod.H -> Mod.I
+//    ├── Mod.B -> Mod.D, Mod.F -> Mod.I
+//    └── Mod.C -> Mod.E, Mod.F -> Mod.I
+
+function makeDagFiles(opts: {
+  baseExtra?: string;
+  dDelta?: number;
+  dMax?: number;
+} = {}): Record<string, string> {
+  const baseExtra = opts.baseExtra ?? "";
+  const dDelta = opts.dDelta ?? 10;
+  const dMax = opts.dMax ?? 100;
+
+  return {
+    "src/Mod/Base.tt": `${baseExtra}module Mod.Base
+level L3
+realm shared
+
+pub fn base(x: Int) -> Int = { x + 1 }
+`,
+    "src/Mod/A.tt": `module Mod.A
+level L3
+realm shared
+import Mod.Base
+
+pub fn compute(x: Int) -> Int = { Mod.Base.base(x: x) + 2 }
+`,
+    "src/Mod/B.tt": `module Mod.B
+level L3
+realm shared
+import Mod.Base
+
+pub fn compute(x: Int) -> Int = { Mod.Base.base(x: x) + 3 }
+`,
+    "src/Mod/C.tt": `module Mod.C
+level L3
+realm shared
+import Mod.Base
+
+pub fn compute(x: Int) -> Int = { Mod.Base.base(x: x) + 4 }
+`,
+    "src/Mod/D.tt": `module Mod.D
+level L3
+realm shared
+import Mod.A
+import Mod.B
+
+pub domain DVal = Int in 0..=${dMax}
+
+pub fn compute(x: Int) -> Int = { Mod.A.compute(x: x) + Mod.B.compute(x: x) + ${dDelta} }
+`,
+    "src/Mod/E.tt": `module Mod.E
+level L3
+realm shared
+import Mod.A
+import Mod.C
+
+pub fn compute(x: Int) -> Int = { Mod.A.compute(x: x) + Mod.C.compute(x: x) + 20 }
+`,
+    "src/Mod/F.tt": `module Mod.F
+level L3
+realm shared
+import Mod.B
+import Mod.C
+
+pub fn compute(x: Int) -> Int = { Mod.B.compute(x: x) + Mod.C.compute(x: x) + 30 }
+`,
+    "src/Mod/G.tt": `module Mod.G
+level L3
+realm shared
+import Mod.D
+
+pub fn compute(x: Int) -> Int = { Mod.D.compute(x: x) + 40 }
+`,
+    "src/Mod/H.tt": `module Mod.H
+level L3
+realm shared
+import Mod.D
+import Mod.E
+
+pub fn compute(x: Int) -> Int = { Mod.D.compute(x: x) + Mod.E.compute(x: x) + 50 }
+`,
+    "src/Mod/I.tt": `module Mod.I
+level L3
+realm shared
+import Mod.F
+import Mod.G
+import Mod.H
+
+pub export fn total(x: Int) -> Int uses {} = {
+  Mod.F.compute(x: x) + Mod.G.compute(x: x) + Mod.H.compute(x: x)
+}
+`,
+  };
+}
+
+function expectedDagTotal(x: number, dDelta: number): number {
+  const base = x + 1;
+  const a = base + 2;
+  const b = base + 3;
+  const c = base + 4;
+  const d = a + b + dDelta;
+  const e = a + c + 20;
+  const f = b + c + 30;
+  const g = d + 40;
+  const h = d + e + 50;
+  return f + g + h;
+}
+
+// =============================================================================
+// Main Suite
+// =============================================================================
+
+async function main(): Promise<void> {
+  const binPath = process.argv[2];
+  if (!binPath) {
+    console.error("Usage: bun run compiler/tests/diff_cache.ts <path-to-tautc>");
+    console.error("       node compiler/tests/diff_cache.ts <path-to-tautc>");
+    process.exit(2);
+  }
+
+  const workDir = mkdtempSync(join(tmpdir(), "taut-cache-test-"));
+  const projDir = join(workDir, "dag");
+  const outDir = join(workDir, "out");
+  const cacheDir = join(workDir, "cache");
+  const coldOut = join(workDir, "cold");
+  const coldSpecOut = join(workDir, "cold-spec");
+  const coresProj = join(workDir, "cores");
+  const coresOut = join(workDir, "cores-out");
+  const coresCache = join(workDir, "cores-cache");
+  let seq = 0;
+
+  try {
+    mkdirSync(outDir, { recursive: true });
+    mkdirSync(cacheDir, { recursive: true });
+    writeFiles(projDir, makeDagFiles());
+
+    // 1. Cold build: all 10 modules compiled & valid TMI1 files written
+    const cold = buildProject(binPath, projDir, outDir, cacheDir, false);
+    assertEq(cold.meta.recompiled_modules?.length, 10, "cold build recompiled_modules len");
+    assertEq(cold.meta.cache_hits ?? 0, 0, "cold build cache_hits");
+    const tmis = listTmiFiles(cacheDir);
+    assertEq(tmis.length, 10, "cold build wrote 10 .tmi files");
+    for (const p of tmis) {
+      const buf = readFileSync(p);
+      assert(buf.length >= 16, `tmi too small: ${p}`);
+      assertEq(buf.subarray(0, 4).toString("ascii"), "TMI1", `tmi magic in ${p}`);
+    }
+
+    // 2. Warm no-op rebuild (5 runs): 100% cache hit, median < 15 ms (compiler elapsed_ms & check wall-clock)
+    const warmElapsed: number[] = [];
+    const warmWall: number[] = [];
+    for (let i = 0; i < 5; i++) {
+      const w = buildProject(binPath, projDir, outDir, cacheDir, false);
+      assertDeepEq(w.meta.recompiled_modules ?? [], [], `warm run ${i} recompiled_modules`);
+      assertEq(w.meta.cache_hits, 10, `warm run ${i} cache_hits`);
+      assertEq(w.meta.cache_misses ?? 0, 0, `warm run ${i} cache_misses`);
+      warmElapsed.push(w.meta.elapsed_ms ?? w.wallMs);
+      warmWall.push(w.wallMs);
+    }
+    const warmMedMs = median(warmElapsed);
+    const warmWallMedMs = median(warmWall);
+    assert(
+      warmMedMs < WARM_NOOP_GATE_MS,
+      `warm no-op median elapsed_ms ${warmMedMs.toFixed(2)} ms >= ${WARM_NOOP_GATE_MS} ms (wall ${warmWallMedMs.toFixed(2)} ms)`,
+    );
+
+    // 3. Comment/whitespace-only edit in leaf Mod.Base -> 0 downstream rebuilds!
+    writeFiles(projDir, {
+      "src/Mod/Base.tt": `-- harmless leading comment\n\nmodule Mod.Base\nlevel L3\nrealm shared\n\npub fn base(x: Int) -> Int = {  x + 1  } -- trailing\n`,
+    });
+    const ws = buildProject(binPath, projDir, outDir, cacheDir, false);
+    const wsRecomp = (ws.meta.recompiled_modules ?? []).sort();
+    for (const m of wsRecomp) {
+      assertEq(m, "Mod.Base", `whitespace edit must trigger 0 downstream rebuilds (saw ${JSON.stringify(wsRecomp)})`);
+    }
+
+    // 4. Body-only edit in middle Mod.D -> ONLY Mod.D recompiled, median < 50 ms, new JS behavior executes!
+    const bodyElapsed: number[] = [];
+    const bodyWall: number[] = [];
+    const deltas = [99, 123, 77];
+    for (const dDelta of deltas) {
+      writeFiles(projDir, {
+        "src/Mod/D.tt": `module Mod.D
+level L3
+realm shared
+import Mod.A
+import Mod.B
+
+pub domain DVal = Int in 0..=100
+
+pub fn compute(x: Int) -> Int = { Mod.A.compute(x: x) + Mod.B.compute(x: x) + ${dDelta} }
+`,
+      });
+      const b = buildProject(binPath, projDir, outDir, cacheDir, false);
+      assertDeepEq(b.meta.recompiled_modules, ["Mod.D"], `body-only edit delta=${dDelta} recompiled_modules`);
+      assertEq(b.meta.cache_hits, 9, `body-only edit delta=${dDelta} cache_hits`);
+      bodyElapsed.push(b.meta.elapsed_ms ?? b.wallMs);
+      bodyWall.push(b.wallMs);
+
+      // Copy `outDir` into a fresh directory per iteration so transitive ESM imports (`./Mod.D.mjs`)
+      // bypass Bun/Node's in-process module registry cache.
+      const runDir = join(workDir, `run-delta-${dDelta}-${seq++}`);
+      cpSync(outDir, runDir, { recursive: true });
+      const modI = (await import(pathToFileURL(join(runDir, "Mod.I.mjs")).href)) as {
+        total: (x: number) => { ok: boolean; value: number };
+      };
+      const res = modI.total(5);
+      assertEq(res.ok, true, `Mod.I.total ok after delta=${dDelta}`);
+      assertEq(res.value, expectedDagTotal(5, dDelta), `Mod.I.total value after delta=${dDelta}`);
+    }
+    const bodyMedMs = median(bodyElapsed);
+    const bodyWallMedMs = median(bodyWall);
+    assert(
+      bodyMedMs < BODY_EDIT_GATE_MS,
+      `body-only median elapsed_ms ${bodyMedMs.toFixed(2)} ms >= ${BODY_EDIT_GATE_MS} ms (wall ${bodyWallMedMs.toFixed(2)} ms)`,
+    );
+
+    // 5. Public domain-bound edit in Mod.D (0..=100 -> 0..=200) -> exact minimal transitive set + byte-identical to cold!
+    writeFiles(projDir, {
+      "src/Mod/D.tt": `module Mod.D
+level L3
+realm shared
+import Mod.A
+import Mod.B
+
+pub domain DVal = Int in 0..=200
+
+pub fn compute(x: Int) -> Int = { Mod.A.compute(x: x) + Mod.B.compute(x: x) + 77 }
+`,
+    });
+    const domEdit = buildProject(binPath, projDir, outDir, cacheDir, false);
+    const domRecomp = [...(domEdit.meta.recompiled_modules ?? [])].sort();
+    assertDeepEq(
+      domRecomp,
+      ["Mod.D", "Mod.G", "Mod.H", "Mod.I"],
+      "domain-bound edit exact transitive dependent set",
+    );
+    mkdirSync(coldOut, { recursive: true });
+    buildProject(binPath, projDir, coldOut, null, false);
+    assertDirsByteEqual(outDir, coldOut, "domain-bound edit vs clean cold build");
+
+    // 6. Flipping --runtime-check-specs invalidates fp_codegen & matches cold --runtime-check-specs byte-for-byte
+    const specInc = buildProject(binPath, projDir, outDir, cacheDir, true);
+    assertEq(specInc.meta.recompiled_modules?.length, 10, "spec flag flip recompiles all 10 modules");
+    mkdirSync(coldSpecOut, { recursive: true });
+    buildProject(binPath, projDir, coldSpecOut, null, true);
+    assertDirsByteEqual(outDir, coldSpecOut, "--runtime-check-specs incremental vs cold");
+
+    // 7. Corrupt (bit-flip), truncate, and empty .tmi files recover cleanly
+    const tmisAfter = listTmiFiles(cacheDir);
+    assert(tmisAfter.length === 10, "expected 10 .tmi files before corruption test");
+    const flipPath = tmisAfter[0]!;
+    const flipBuf = Buffer.from(readFileSync(flipPath));
+    flipBuf[Math.floor(flipBuf.length / 2)]! ^= 0xff;
+    writeFileSync(flipPath, flipBuf);
+    writeFileSync(tmisAfter[1]!, readFileSync(tmisAfter[2]!).subarray(0, 12));
+    writeFileSync(tmisAfter[3]!, Buffer.alloc(0));
+
+    const recovered = buildProject(binPath, projDir, outDir, cacheDir, true);
+    assert(
+      (recovered.meta.recompiled_modules?.length ?? 0) >= 3,
+      `expected >= 3 recovered modules, got ${JSON.stringify(recovered.meta.recompiled_modules)}`,
+    );
+    assertDirsByteEqual(outDir, coldSpecOut, "corruption recovery vs cold");
+
+    // 8. tautc cache clean <dir>
+    const cleanProc = runTautc(binPath, ["cache", "clean", cacheDir]);
+    assert(
+      cleanProc.signal === null && cleanProc.status === 0,
+      `tautc cache clean failed: ${(cleanProc.stderr || cleanProc.stdout).slice(0, 300)}`,
+    );
+    assertEq(listTmiFiles(cacheDir).length, 0, "cache clean removed all .tmi files");
+    const postClean = buildProject(binPath, projDir, outDir, cacheDir, true);
+    assertEq(postClean.meta.recompiled_modules?.length, 10, "post-clean build is fully cold");
+    assertEq(postClean.meta.cache_hits ?? 0, 0, "post-clean build cache_hits");
+
+    // 9. 3 flagship cores cold -> warm no-op + live facade sanity check
+    mkdirSync(coresOut, { recursive: true });
+    mkdirSync(coresCache, { recursive: true });
+    writeFiles(coresProj, {
+      "src/Billing/Ledger.tt": readFileSync(resolve(CORES_DIR, "ledger.tt"), "utf8"),
+      "src/Inventory/Reserve.tt": readFileSync(resolve(CORES_DIR, "inventory.tt"), "utf8"),
+      "src/Billing/Invoice.tt": readFileSync(resolve(CORES_DIR, "invoice.tt"), "utf8"),
+    });
+    const coresCold = buildProject(binPath, coresProj, coresOut, coresCache, false);
+    assertEq(coresCold.meta.recompiled_modules?.length, 3, "cores cold build count");
+    const coresWarm = buildProject(binPath, coresProj, coresOut, coresCache, false);
+    assertDeepEq(coresWarm.meta.recompiled_modules ?? [], [], "cores warm no-op");
+    assertEq(coresWarm.meta.cache_hits, 3, "cores warm cache_hits");
+
+    const ledMod = (await import(
+      `${pathToFileURL(join(coresOut, "Billing.Ledger.mjs")).href}?v=${Date.now()}-${seq++}`
+    )) as { transfer: (f: unknown, t: unknown, a: unknown) => { ok: boolean; value?: [{ balance: string }, { balance: string }] } };
+    const rLed = ledMod.transfer(
+      { id: "a", balance: "100.00", frozen: false },
+      { id: "b", balance: "20.00", frozen: false },
+      "15.00",
+    );
+    assertEq(rLed.ok, true, "cached ledger transfer ok");
+    assertEq(rLed.value?.[0].balance, "85.00", "cached ledger from balance");
+
+    const invMod = (await import(
+      `${pathToFileURL(join(coresOut, "Inventory.Reserve.mjs")).href}?v=${Date.now()}-${seq++}`
+    )) as { reserve: (r: unknown, v: number, q: number) => { ok: boolean; value?: { available: number } } };
+    assertEq(invMod.reserve({ available: 20, reserved: 0, version: 1 }, 1, 5).value?.available, 15, "cached reserve");
+
+    const invoiceMod = (await import(
+      `${pathToFileURL(join(coresOut, "Billing.Invoice.mjs")).href}?v=${Date.now()}-${seq++}`
+    )) as { compute_totals: (it: unknown, tr: string) => { ok: boolean; value?: { grand_total: string } } };
+    assertEq(
+      invoiceMod.compute_totals([{ sku: "S", unit_price: "10.00", qty: 2 }], "0.1000").value?.grand_total,
+      "22.00",
+      "cached invoice",
+    );
+
+    console.log(
+      JSON.stringify(
+        {
+          status: "PASS",
+          runtime: typeof Bun !== "undefined" ? `bun-${Bun.version}` : `node-${process.version}`,
+          tests: 9,
+          dagModules: 10,
+          warmNoopMedianElapsedMs: Number(warmMedMs.toFixed(2)),
+          warmNoopMedianWallMs: Number(warmWallMedMs.toFixed(2)),
+          bodyEditMedianElapsedMs: Number(bodyMedMs.toFixed(2)),
+          bodyEditMedianWallMs: Number(bodyWallMedMs.toFixed(2)),
+          coresWarmElapsedMs: Number((coresWarm.meta.elapsed_ms ?? coresWarm.wallMs).toFixed(2)),
+          gates: {
+            warmNoopMs: WARM_NOOP_GATE_MS,
+            bodyEditMs: BODY_EDIT_GATE_MS,
+          },
+        },
+        null,
+        2,
+      ),
+    );
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
+void main();

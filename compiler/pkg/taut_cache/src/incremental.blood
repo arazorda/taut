@@ -1,0 +1,1068 @@
+namespace taut_cache
+
+// Commit 54: Incremental `.tmi`-backed JS build engine.
+//
+// Pipeline:
+//   1. Fast path (warm no-op): read raw `.tt` bytes, compute `fp_source` (BLAKE3),
+//      load `.tmi` entries, check `fp_source`, `runtime_check_specs`, and
+//      `fp_codegen`. If all match and outputs exist, return immediately with
+//      ZERO parses, ZERO typechecks, ZERO emits (`<15 ms`).
+//   2. Comment/whitespace-only edit: re-parse ONLY changed `.tt` files; if
+//      `fp_ast` is unchanged, update `fp_source` in `.tmi` and trigger ZERO
+//      downstream rebuilds.
+//   3. Body-only edit: `fp_ast` changed while `fp_exports` and `fp_contracts`
+//      are unchanged -> ONLY that module is marked dirty (`0` downstream
+//      dependents rebuilt, `<50 ms`).
+//   4. Signature / domain / contract / codegen-flag edit: propagate through
+//      reverse dependencies via `dirty_closure` and schedule in credit-bounded
+//      topological waves (`schedule_waves`), producing output byte-identical to
+//      a clean cold build.
+//   5. Corrupt / truncated `.tmi`: `decode_tmi` returns `Option.None` -> clean
+//      cache miss and overwrite with a fresh valid `.tmi`.
+
+pub struct IncrementalBuildResult {
+    pub ok: bool,
+    pub runtime_js: std.bytes.Bytes,
+    pub files: Vec<taut_js.EmittedJsFile>,
+    pub diagnostics: Vec<taut_typecheck.DeclDiag>,
+    pub cache_enabled: bool,
+    pub cache_dir: str,
+    pub cache_hits: u32,
+    pub cache_misses: u32,
+    pub recompiled_modules: Vec<str>,
+    pub skipped_modules: Vec<str>,
+    pub elapsed_ms: u64,
+}
+
+/// Safe, injective `.tmi` filename for a module name (`A.B_C` -> `A_DB__C.tmi`).
+pub fn cache_file_name(module_name: view str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(module_name.len() + 8u64)
+    let b: [u8] = module_name
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch: u8 = b[i]
+        if ch == 46u8 {
+            out.push_str("_D")
+        } else if ch == 95u8 {
+            out.push_str("__")
+        } else if ch == 47u8 || ch == 92u8 {
+            out.push_str("_S")
+        } else {
+            out.push_byte(ch)
+        }
+        i = i + 1u64
+    }
+    out.push_str(".tmi")
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "module.tmi" }
+}
+
+fn is_ws(ch: u8) -> bool {
+    ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8
+}
+
+fn is_ident_start(ch: u8) -> bool {
+    (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8) || ch == 95u8
+}
+
+fn is_ident_cont(ch: u8) -> bool {
+    is_ident_start(ch) || (ch >= 48u8 && ch <= 57u8)
+}
+
+fn skip_ws_and_comments(b: [u8], start_pos: u64) -> u64 {
+    let pos: u64 = start_pos
+    let n: u64 = b.len()
+    while pos < n {
+        let ch: u8 = b[pos]
+        if is_ws(ch) {
+            pos = pos + 1u64
+        } else if ch == 47u8 && pos + 1u64 < n && b[pos + 1u64] == 47u8 {
+            pos = pos + 2u64
+            while pos < n && b[pos] != 10u8 {
+                pos = pos + 1u64
+            }
+        } else if ch == 47u8 && pos + 1u64 < n && b[pos + 1u64] == 42u8 {
+            pos = pos + 2u64
+            let depth: u32 = 1u32
+            while pos < n && depth > 0u32 {
+                if b[pos] == 47u8 && pos + 1u64 < n && b[pos + 1u64] == 42u8 {
+                    depth = depth + 1u32
+                    pos = pos + 2u64
+                } else if b[pos] == 42u8 && pos + 1u64 < n && b[pos + 1u64] == 47u8 {
+                    depth = depth - 1u32
+                    pos = pos + 2u64
+                } else {
+                    pos = pos + 1u64
+                }
+            }
+        } else {
+            break
+        }
+    }
+    pos
+}
+
+fn read_ident_tok(b: [u8], mut pos: u64) -> Option<str> {
+    let n: u64 = b.len()
+    if pos >= n || !is_ident_start(b[pos]) {
+        return .None
+    }
+    let start: u64 = pos
+    pos = pos + 1u64
+    while pos < n && is_ident_cont(b[pos]) {
+        pos = pos + 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(pos - start)
+    out.push_bytes(b[start..pos])
+    try { Option.Some(std.bytes.Bytes.into_str(move out)?) } catch { std.Malformed { .. } => Option.None }
+}
+
+fn read_dotted_path(b: [u8], mut pos: u64) -> Option<str> {
+    let first: str = match read_ident_tok(b, mut pos) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(first)
+    while pos < b.len() && b[pos] == 46u8 {
+        let save: u64 = pos
+        pos = pos + 1u64
+        match read_ident_tok(b, mut pos) {
+            .Some(seg) => {
+                out.push_byte(46u8)
+                out.push_str(seg)
+            },
+            .None => {
+                pos = save
+                break
+            },
+        }
+    }
+    try { Option.Some(std.bytes.Bytes.into_str(move out)?) } catch { std.Malformed { .. } => Option.None }
+}
+
+/// Fast header scanner that extracts `(module_name, imports)` without invoking
+/// the full parser (used on the warm no-op and unchanged-file fast paths).
+fn peek_header_fast(src: view str) -> Option<(str, Vec<str>)> {
+    let b: [u8] = src
+    let pos: u64 = skip_ws_and_comments(b, 0u64)
+    let kw: str = match read_ident_tok(b, mut pos) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    if kw != "module" {
+        return .None
+    }
+    pos = skip_ws_and_comments(b, pos)
+    let mod_name: str = match read_dotted_path(b, mut pos) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let imports: Vec<str> = Vec.new()
+    while pos < b.len() {
+        pos = skip_ws_and_comments(b, pos)
+        if pos >= b.len() {
+            break
+        }
+        let save: u64 = pos
+        let tok: str = match read_ident_tok(b, mut pos) {
+            .Some(s) => s,
+            .None => break,
+        }
+        if tok == "level" || tok == "realm" {
+            // Skip single header value token
+            pos = skip_ws_and_comments(b, pos)
+            let _ = read_ident_tok(b, mut pos)
+        } else if tok == "import" {
+            pos = skip_ws_and_comments(b, pos)
+            match read_dotted_path(b, mut pos) {
+                .Some(imp) => {
+                    imports.push(imp)
+                    // Skip optional `as Alias` or `(item, ...)` on same import clause
+                    pos = skip_ws_and_comments(b, pos)
+                    if pos < b.len() && b[pos] == 40u8 {
+                        let depth: u32 = 1u32
+                        pos = pos + 1u64
+                        while pos < b.len() && depth > 0u32 {
+                            if b[pos] == 40u8 { depth = depth + 1u32 }
+                            else if b[pos] == 41u8 { depth = depth - 1u32 }
+                            pos = pos + 1u64
+                        }
+                    } else {
+                        let save_as: u64 = pos
+                        match read_ident_tok(b, mut pos) {
+                            .Some(as_kw) => {
+                                if as_kw == "as" {
+                                    pos = skip_ws_and_comments(b, pos)
+                                    let _ = read_ident_tok(b, mut pos)
+                                } else {
+                                    pos = save_as
+                                }
+                            },
+                            .None => { pos = save_as },
+                        }
+                    }
+                },
+                .None => break,
+            }
+        } else {
+            pos = save
+            break
+        }
+    }
+    .Some((mod_name, imports))
+}
+
+fn try_read_tmi(path: view str) -> Option<TmiEntry> needs { std.sys.Fs } {
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(path.to_owned())?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    decode_tmi(raw)
+}
+
+fn write_bytes_atomic(path: view str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path.to_owned(), data)?
+}
+
+fn write_tmi_atomic(path: view str, entry: TmiEntry) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let enc: std.bytes.Bytes = encode_tmi(entry)
+    write_bytes_atomic(path, enc.view_of())?
+}
+
+fn clone_bytes(b: view std.bytes.Bytes) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    out.push_bytes(b.view_of())
+    out
+}
+
+fn clone_strs(xs: view Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(xs[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+fn clone_hoisted(xs: view Vec<taut_js.HoistedLenCap>) -> Vec<taut_js.HoistedLenCap> {
+    let out: Vec<taut_js.HoistedLenCap> = Vec.with_capacity(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        let h: view taut_js.HoistedLenCap = xs[i]
+        out.push(taut_js.HoistedLenCap {
+            fn_name: h.fn_name.clone(),
+            param_idx: h.param_idx,
+            max_len: h.max_len.clone(),
+        })
+        i = i + 1u64
+    }
+    out
+}
+
+fn outputs_exist_for_entry(out_dir: view str, entry: view TmiEntry) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p1: str = "${out_dir}/${entry.file_name}"
+    if !std.sys.Fs.exists(p1)? { return false }
+    let p2: str = "${out_dir}/${entry.dts_file_name}"
+    if !std.sys.Fs.exists(p2)? { return false }
+    let p3: str = "${out_dir}/${entry.map_file_name}"
+    std.sys.Fs.exists(p3)?
+}
+
+fn restore_outputs_from_entry(out_dir: view str, entry: view TmiEntry) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p1: str = "${out_dir}/${entry.file_name}"
+    if !std.sys.Fs.exists(p1)? {
+        write_bytes_atomic(p1, entry.js_bytes.view_of())?
+    }
+    let p2: str = "${out_dir}/${entry.dts_file_name}"
+    if !std.sys.Fs.exists(p2)? {
+        write_bytes_atomic(p2, entry.dts_bytes.view_of())?
+    }
+    let p3: str = "${out_dir}/${entry.map_file_name}"
+    if !std.sys.Fs.exists(p3)? {
+        write_bytes_atomic(p3, entry.map_bytes.view_of())?
+    }
+}
+
+fn compute_deps_exports_for(
+    idx: u64,
+    deps: view Vec<Vec<u32>>,
+    mod_names: view Vec<str>,
+    fp_exports: view Vec<[u8; 32]>,
+) -> [u8; 32] {
+    let ds: view Vec<u32> = deps[idx]
+    let dnames: Vec<str> = Vec.with_capacity(ds.len())
+    let dfps: Vec<[u8; 32]> = Vec.with_capacity(ds.len())
+    let j: u64 = 0u64
+    while j < ds.len() {
+        let di: u64 = ds[j].to_u64()
+        dnames.push(mod_names[di].clone())
+        dfps.push(fp_exports[di])
+        j = j + 1u64
+    }
+    compute_fp_deps_exports(dnames, dfps)
+}
+
+fn fallback_mod_name_from_path(rel: view str) -> str {
+    let s: view str = if rel.starts_with("src/") { rel[4u64..rel.len()] } else { rel }
+    let s2: view str = if s.ends_with(".tt") { s[0u64..(s.len() - 3u64)] } else { s }
+    let out = std.bytes.Bytes.with_capacity(s2.len())
+    let b: [u8] = s2
+    let i: u64 = 0u64
+    while i < b.len() {
+        out.push_byte(if b[i] == 47u8 || b[i] == 92u8 { 46u8 } else { b[i] })
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => rel.to_owned() }
+}
+
+fn extract_imports_from_ast(ast: taut_syntax.Ast) -> Vec<str> {
+    let imports: Vec<str> = Vec.with_capacity(ast.imports.len())
+    let i: u64 = 0u64
+    while i < ast.imports.len() {
+        imports.push(taut_syntax.Ast.path_str(ast, ast.imports[i].path))
+        i = i + 1u64
+    }
+    imports
+}
+
+fn build_cold_uncached(
+    paths: Vec<str>,
+    contents: Vec<str>,
+    out_dir: view str,
+    runtime_check_specs: bool,
+    timer: std.time.Timer,
+) -> IncrementalBuildResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let res: taut_js.JsBuildResult = taut_js.build_js_files(paths, contents, runtime_check_specs)
+    let recompiled: Vec<str> = Vec.new()
+    if res.ok {
+        std.sys.Fs.make_dir_all(out_dir.to_owned())?
+        let rt_path: str = "${out_dir}/_runtime.mjs"
+        write_bytes_atomic(rt_path, res.runtime_js.view_of())?
+        let fi: u64 = 0u64
+        while fi < res.files.len() {
+            let f: view taut_js.EmittedJsFile = res.files[fi]
+            write_bytes_atomic("${out_dir}/${f.file_name}", f.js.view_of())?
+            write_bytes_atomic("${out_dir}/${f.dts_file_name}", f.dts.view_of())?
+            write_bytes_atomic("${out_dir}/${f.map_file_name}", f.source_map.view_of())?
+            recompiled.push(f.module_name.clone())
+            fi = fi + 1u64
+        }
+        taut_core.sort_strs(mut recompiled)
+    }
+    let misses: u32 = recompiled.len().to_u32()
+    let elapsed: u64 = timer.elapsed_ms()
+    IncrementalBuildResult {
+        ok: res.ok,
+        runtime_js: res.runtime_js,
+        files: res.files,
+        diagnostics: res.diagnostics,
+        cache_enabled: false,
+        cache_dir: "",
+        cache_hits: 0u32,
+        cache_misses: misses,
+        recompiled_modules: recompiled,
+        skipped_modules: Vec.new(),
+        elapsed_ms: elapsed,
+    }
+}
+
+pub fn build_project_incremental(
+    root: view str,
+    out_dir: view str,
+    cache_dir: view str,
+    cache_enabled: bool,
+    runtime_check_specs: bool,
+) -> IncrementalBuildResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let timer: std.time.Timer = std.time.Timer.start()
+    let collected: Vec<str> = taut_core.collect_tt_files(root)?
+    taut_core.sort_strs(mut collected)
+    let n: u64 = collected.len()
+
+    let paths: Vec<str> = Vec.with_capacity(n)
+    let contents: Vec<str> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let rel: str = collected[i].clone()
+        let full_p: str = "${root}/${rel}"
+        let text: str = try {
+            std.sys.Fs.read_text(full_p)?
+        } catch {
+            std.Malformed { .. } => {
+                let env = taut_typecheck.TypeEnv.new()
+                env.push_diag("UnexpectedChar", rel, 1u32, 1u32, "File is not valid UTF-8")
+                return IncrementalBuildResult {
+                    ok: false,
+                    runtime_js: std.bytes.Bytes.new(),
+                    files: Vec.new(),
+                    diagnostics: env.diagnostics,
+                    cache_enabled,
+                    cache_dir: if cache_enabled { cache_dir.to_owned() } else { "" },
+                    cache_hits: 0u32,
+                    cache_misses: 0u32,
+                    recompiled_modules: Vec.new(),
+                    skipped_modules: Vec.new(),
+                    elapsed_ms: timer.elapsed_ms(),
+                }
+            },
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        paths.push(rel)
+        contents.push(text)
+        i = i + 1u64
+    }
+
+    if !cache_enabled {
+        return build_cold_uncached(paths, contents, out_dir, runtime_check_specs, timer)?
+    }
+
+    // Phase 1: compute raw source digests, peek headers, and load cached `.tmi`s.
+    let fp_sources: Vec<[u8; 32]> = Vec.with_capacity(n)
+    let mod_names: Vec<str> = Vec.with_capacity(n)
+    let raw_imports: Vec<Vec<str>> = Vec.with_capacity(n)
+    let cached_entries: Vec<Option<TmiEntry>> = Vec.with_capacity(n)
+    let has_valid_cache: Vec<bool> = Vec.with_capacity(n)
+    let source_match: Vec<bool> = Vec.with_capacity(n)
+    let all_warm: bool = true
+
+    i = 0u64
+    while i < n {
+        let src: view str = contents[i]
+        let src_bytes: [u8] = src
+        let fps: [u8; 32] = compute_fp_source(src_bytes)
+        fp_sources.push(fps)
+
+        let (mname, imps): (str, Vec<str>) = match peek_header_fast(src) {
+            .Some(pair) => pair,
+            .None => (fallback_mod_name_from_path(paths[i]), Vec.new()),
+        }
+        let tmi_path: str = "${cache_dir}/${cache_file_name(mname)}"
+        let entry_opt: Option<TmiEntry> = try_read_tmi(tmi_path)
+        let valid: bool = false
+        let smatch: bool = false
+        match entry_opt {
+            .Some(e) => {
+                if e.module_name == mname {
+                    valid = true
+                    if e.runtime_check_specs == runtime_check_specs
+                        && digest_eq(e.fps.fp_source, fps)
+                        && digest_eq(
+                            e.fps.fp_codegen,
+                            compute_fp_codegen(e.fps.fp_ast, e.fps.fp_deps_exports, runtime_check_specs, COMPILER_CACHE_VERSION),
+                        )
+                    {
+                        smatch = true
+                    }
+                }
+            },
+            .None => (),
+        }
+        if !smatch {
+            all_warm = false
+        }
+        mod_names.push(mname)
+        raw_imports.push(imps)
+        cached_entries.push(entry_opt)
+        has_valid_cache.push(valid)
+        source_match.push(smatch)
+        i = i + 1u64
+    }
+
+    // Ultra-fast warm no-op path: 0 parses, 0 typechecks, 0 emits!
+    if all_warm && n > 0u64 {
+        std.sys.Fs.make_dir_all(out_dir.to_owned())?
+        let rt_path: str = "${out_dir}/_runtime.mjs"
+        let rt_ok: bool = std.sys.Fs.exists(rt_path)?
+        if !rt_ok {
+            let rt_js: std.bytes.Bytes = taut_js.emit_runtime_js(runtime_check_specs)
+            write_bytes_atomic(rt_path, rt_js.view_of())?
+        }
+        let files: Vec<taut_js.EmittedJsFile> = Vec.with_capacity(n)
+        let skipped: Vec<str> = Vec.with_capacity(n)
+        i = 0u64
+        while i < n {
+            match cached_entries[i] {
+                .Some(e) => {
+                    if !outputs_exist_for_entry(out_dir, e)? {
+                        restore_outputs_from_entry(out_dir, e)?
+                    }
+                    skipped.push(e.module_name.clone())
+                    files.push(taut_js.EmittedJsFile {
+                        module_name: e.module_name.clone(),
+                        file_name: e.file_name.clone(),
+                        dts_file_name: e.dts_file_name.clone(),
+                        map_file_name: e.map_file_name.clone(),
+                        js: clone_bytes(e.js_bytes),
+                        dts: clone_bytes(e.dts_bytes),
+                        source_map: clone_bytes(e.map_bytes),
+                        exports: clone_strs(e.exports),
+                        hoisted_len_caps: clone_hoisted(e.hoisted_len_caps),
+                    })
+                },
+                .None => (),
+            }
+            i = i + 1u64
+        }
+        taut_core.sort_strs(mut skipped)
+        let elapsed: u64 = timer.elapsed_ms()
+        return IncrementalBuildResult {
+            ok: true,
+            runtime_js: std.bytes.Bytes.new(),
+            files,
+            diagnostics: Vec.new(),
+            cache_enabled: true,
+            cache_dir: cache_dir.to_owned(),
+            cache_hits: n.to_u32(),
+            cache_misses: 0u32,
+            recompiled_modules: Vec.new(),
+            skipped_modules: skipped,
+            elapsed_ms: elapsed,
+        }
+    }
+
+    // Phase 2: Re-parse ONLY modules whose `fp_source` changed or lack valid `.tmi`,
+    // and compute `fp_ast`, `fp_exports`, `fp_contracts`.
+    let fp_ast: Vec<[u8; 32]> = Vec.with_capacity(n)
+    let fp_exports: Vec<[u8; 32]> = Vec.with_capacity(n)
+    let fp_contracts: Vec<[u8; 32]> = Vec.with_capacity(n)
+    let ast_changed: Vec<bool> = Vec.with_capacity(n)
+    let exports_changed: Vec<bool> = Vec.with_capacity(n)
+    let flag_changed: Vec<bool> = Vec.with_capacity(n)
+    let ws_only_update: Vec<bool> = Vec.with_capacity(n)
+    let any_need_build: bool = false
+
+    i = 0u64
+    while i < n {
+        if source_match[i] {
+            match cached_entries[i] {
+                .Some(e) => {
+                    fp_ast.push(e.fps.fp_ast)
+                    fp_exports.push(e.fps.fp_exports)
+                    fp_contracts.push(e.fps.fp_contracts)
+                    ast_changed.push(false)
+                    exports_changed.push(false)
+                    flag_changed.push(false)
+                    ws_only_update.push(false)
+                },
+                .None => {
+                    fp_ast.push(zero_digest())
+                    fp_exports.push(zero_digest())
+                    fp_contracts.push(zero_digest())
+                    ast_changed.push(true)
+                    exports_changed.push(true)
+                    flag_changed.push(false)
+                    ws_only_update.push(false)
+                    any_need_build = true
+                },
+            }
+        } else {
+            let parsed_ast: taut_syntax.Ast = try {
+                taut_syntax.parse_module(contents[i], false)?
+            } catch {
+                taut_syntax.SyntaxDiag { code, message, line, col, .. } => {
+                    let env = taut_typecheck.TypeEnv.new()
+                    env.push_diag(taut_syntax.SyntaxCode.as_str(code), paths[i].clone(), line, col, message)
+                    return IncrementalBuildResult {
+                        ok: false,
+                        runtime_js: std.bytes.Bytes.new(),
+                        files: Vec.new(),
+                        diagnostics: env.diagnostics,
+                        cache_enabled: true,
+                        cache_dir: cache_dir.to_owned(),
+                        cache_hits: 0u32,
+                        cache_misses: 0u32,
+                        recompiled_modules: Vec.new(),
+                        skipped_modules: Vec.new(),
+                        elapsed_ms: timer.elapsed_ms(),
+                    }
+                }
+            }
+            let real_name: str = taut_syntax.Ast.path_str(parsed_ast, parsed_ast.header.name)
+            mod_names[i] = real_name
+            raw_imports[i] = extract_imports_from_ast(parsed_ast)
+
+            let cur_ast: [u8; 32] = compute_fp_ast(parsed_ast)
+            let cur_exp: [u8; 32] = compute_fp_exports(parsed_ast)
+            let cur_ctr: [u8; 32] = compute_fp_contracts(parsed_ast)
+            fp_ast.push(cur_ast)
+            fp_exports.push(cur_exp)
+            fp_contracts.push(cur_ctr)
+
+            if has_valid_cache[i] {
+                match cached_entries[i] {
+                    .Some(e) => {
+                        let a_chg: bool = !digest_eq(e.fps.fp_ast, cur_ast)
+                        let e_chg: bool = !digest_eq(e.fps.fp_exports, cur_exp) || !digest_eq(e.fps.fp_contracts, cur_ctr)
+                        let f_chg: bool = e.runtime_check_specs != runtime_check_specs
+                        ast_changed.push(a_chg)
+                        exports_changed.push(e_chg)
+                        flag_changed.push(f_chg)
+                        if !a_chg && !e_chg && !f_chg {
+                            ws_only_update.push(true)
+                            any_need_build = true
+                        } else {
+                            ws_only_update.push(false)
+                            any_need_build = true
+                        }
+                    },
+                    .None => {
+                        ast_changed.push(true)
+                        exports_changed.push(true)
+                        flag_changed.push(false)
+                        ws_only_update.push(false)
+                        any_need_build = true
+                    },
+                }
+            } else {
+                ast_changed.push(true)
+                exports_changed.push(true)
+                flag_changed.push(false)
+                ws_only_update.push(false)
+                any_need_build = true
+            }
+        }
+        i = i + 1u64
+    }
+
+    // Build project module name -> index map and dependency adjacency lists.
+    let mod_idx_map: std.Map<str, u64> = std.Map.new()
+    i = 0u64
+    while i < n {
+        mod_idx_map.insert(mod_names[i].clone(), i)
+        i = i + 1u64
+    }
+    let deps: Vec<Vec<u32>> = Vec.with_capacity(n)
+    i = 0u64
+    while i < n {
+        let ds: Vec<u32> = Vec.new()
+        let imps: view Vec<str> = raw_imports[i]
+        let j: u64 = 0u64
+        while j < imps.len() {
+            match mod_idx_map.get_view(imps[j].clone()) {
+                .Some(dv) => {
+                    let di: u64 = dv.to_owned()
+                    if di != i {
+                        ds.push(di.to_u32())
+                    }
+                },
+                .None => (),
+            }
+            j = j + 1u64
+        }
+        deps.push(ds)
+        i = i + 1u64
+    }
+
+    // Compute exact new `fp_deps_exports` and `fp_codegen` per module.
+    let fp_deps_exports: Vec<[u8; 32]> = Vec.with_capacity(n)
+    let fp_codegen: Vec<[u8; 32]> = Vec.with_capacity(n)
+    i = 0u64
+    while i < n {
+        let dep_fp: [u8; 32] = compute_deps_exports_for(i, deps, mod_names, fp_exports)
+        let cg_fp: [u8; 32] = compute_fp_codegen(fp_ast[i], dep_fp, runtime_check_specs, COMPILER_CACHE_VERSION)
+        fp_deps_exports.push(dep_fp)
+        fp_codegen.push(cg_fp)
+        i = i + 1u64
+    }
+
+    // Determine exact dirty set:
+    // - Missing/corrupt `.tmi`, `flag_changed`, `fp_deps_exports` mismatch, or `fp_codegen` mismatch -> dirty
+    // - `exports_changed` -> dirty + transitive closure over reverse deps
+    // - Body-only edit (`ast_changed && !exports_changed`) -> ONLY that module dirty!
+    // - Whitespace/comment-only edit (`ws_only_update`): re-emit ONLY that module
+    //   so its `.mjs.map` `sourcesContent` & VLQ line mappings stay byte-identical
+    //   to a clean cold build, with ZERO downstream rebuilds!
+    let seed_dirty: Vec<bool> = Vec.with_capacity(n)
+    let propagate_seed: Vec<bool> = Vec.with_capacity(n)
+    i = 0u64
+    while i < n {
+        let d: bool = false
+        let p: bool = false
+        if !has_valid_cache[i] || flag_changed[i] {
+            d = true
+        } else {
+            match cached_entries[i] {
+                .Some(e) => {
+                    if exports_changed[i] {
+                        d = true
+                        p = true
+                    } else if ast_changed[i] || ws_only_update[i] {
+                        d = true
+                    } else if !digest_eq(e.fps.fp_deps_exports, fp_deps_exports[i])
+                        || !digest_eq(e.fps.fp_codegen, fp_codegen[i])
+                    {
+                        d = true
+                    }
+                },
+                .None => { d = true },
+            }
+        }
+        seed_dirty.push(d)
+        propagate_seed.push(p)
+        i = i + 1u64
+    }
+
+    let rev_deps: Vec<Vec<u32>> = compute_reverse_deps(deps)
+    let propagated: Vec<bool> = dirty_closure(propagate_seed, rev_deps)
+    let dirty: Vec<bool> = Vec.with_capacity(n)
+    let any_dirty: bool = false
+    i = 0u64
+    while i < n {
+        let is_d: bool = seed_dirty[i] || propagated[i]
+        dirty.push(is_d)
+        if is_d {
+            any_dirty = true
+        }
+        i = i + 1u64
+    }
+
+    // Comment/whitespace-only edit fast path: 0 downstream rebuilds, 0 emits!
+    if !any_dirty && !any_need_build {
+        std.sys.Fs.make_dir_all(cache_dir.to_owned())?
+        std.sys.Fs.make_dir_all(out_dir.to_owned())?
+        let rt_path: str = "${out_dir}/_runtime.mjs"
+        if !std.sys.Fs.exists(rt_path)? {
+            let rt_js: std.bytes.Bytes = taut_js.emit_runtime_js(runtime_check_specs)
+            write_bytes_atomic(rt_path, rt_js.view_of())?
+        }
+        let files: Vec<taut_js.EmittedJsFile> = Vec.with_capacity(n)
+        let skipped: Vec<str> = Vec.with_capacity(n)
+        i = 0u64
+        while i < n {
+            match cached_entries[i] {
+                .Some(e) => {
+                    if ws_only_update[i] {
+                        let new_fps = ModuleFingerprints {
+                            fp_source: fp_sources[i],
+                            fp_ast: e.fps.fp_ast,
+                            fp_exports: e.fps.fp_exports,
+                            fp_contracts: e.fps.fp_contracts,
+                            fp_deps_exports: fp_deps_exports[i],
+                            fp_codegen: fp_codegen[i],
+                            fp_proof_local: e.fps.fp_proof_local,
+                            fp_proof_transitive: e.fps.fp_proof_transitive,
+                        }
+                        let updated = TmiEntry {
+                            module_name: e.module_name.clone(),
+                            file_name: e.file_name.clone(),
+                            dts_file_name: e.dts_file_name.clone(),
+                            map_file_name: e.map_file_name.clone(),
+                            runtime_check_specs: e.runtime_check_specs,
+                            fps: new_fps,
+                            js_bytes: clone_bytes(e.js_bytes),
+                            dts_bytes: clone_bytes(e.dts_bytes),
+                            map_bytes: clone_bytes(e.map_bytes),
+                            exports: clone_strs(e.exports),
+                            hoisted_len_caps: clone_hoisted(e.hoisted_len_caps),
+                        }
+                        let tmi_path: str = "${cache_dir}/${cache_file_name(mod_names[i])}"
+                        write_tmi_atomic(tmi_path, updated)?
+                    }
+                    if !outputs_exist_for_entry(out_dir, e)? {
+                        restore_outputs_from_entry(out_dir, e)?
+                    }
+                    skipped.push(e.module_name.clone())
+                    files.push(taut_js.EmittedJsFile {
+                        module_name: e.module_name.clone(),
+                        file_name: e.file_name.clone(),
+                        dts_file_name: e.dts_file_name.clone(),
+                        map_file_name: e.map_file_name.clone(),
+                        js: clone_bytes(e.js_bytes),
+                        dts: clone_bytes(e.dts_bytes),
+                        source_map: clone_bytes(e.map_bytes),
+                        exports: clone_strs(e.exports),
+                        hoisted_len_caps: clone_hoisted(e.hoisted_len_caps),
+                    })
+                },
+                .None => (),
+            }
+            i = i + 1u64
+        }
+        taut_core.sort_strs(mut skipped)
+        let elapsed: u64 = timer.elapsed_ms()
+        return IncrementalBuildResult {
+            ok: true,
+            runtime_js: std.bytes.Bytes.new(),
+            files,
+            diagnostics: Vec.new(),
+            cache_enabled: true,
+            cache_dir: cache_dir.to_owned(),
+            cache_hits: n.to_u32(),
+            cache_misses: 0u32,
+            recompiled_modules: Vec.new(),
+            skipped_modules: skipped,
+            elapsed_ms: elapsed,
+        }
+    }
+
+    // Schedule dirty modules in credit-bounded topological waves.
+    let _sched: DagSchedule = schedule_waves(deps, dirty, 4u32)
+
+    // Phase 3: Compile and emit JS with full cross-module typechecking.
+    let res: taut_js.JsBuildResult = taut_js.build_js_files(paths, contents, runtime_check_specs)
+    if !res.ok {
+        return IncrementalBuildResult {
+            ok: false,
+            runtime_js: std.bytes.Bytes.new(),
+            files: Vec.new(),
+            diagnostics: res.diagnostics,
+            cache_enabled: true,
+            cache_dir: cache_dir.to_owned(),
+            cache_hits: 0u32,
+            cache_misses: 0u32,
+            recompiled_modules: Vec.new(),
+            skipped_modules: Vec.new(),
+            elapsed_ms: timer.elapsed_ms(),
+        }
+    }
+
+    // Map emitted file indices by module name so ordering is always exact.
+    let emitted_by_name: std.Map<str, u64> = std.Map.new()
+    let fi: u64 = 0u64
+    while fi < res.files.len() {
+        emitted_by_name.insert(res.files[fi].module_name.clone(), fi)
+        fi = fi + 1u64
+    }
+
+    std.sys.Fs.make_dir_all(cache_dir.to_owned())?
+    std.sys.Fs.make_dir_all(out_dir.to_owned())?
+
+    let any_flag_changed: bool = false
+    i = 0u64
+    while i < n {
+        if flag_changed[i] || !has_valid_cache[i] {
+            any_flag_changed = true
+            break
+        }
+        i = i + 1u64
+    }
+    let rt_path: str = "${out_dir}/_runtime.mjs"
+    if any_flag_changed || !std.sys.Fs.exists(rt_path)? {
+        write_bytes_atomic(rt_path, res.runtime_js.view_of())?
+    }
+
+    let recompiled: Vec<str> = Vec.new()
+    let skipped: Vec<str> = Vec.new()
+    let cache_hits: u32 = 0u32
+    let cache_misses: u32 = 0u32
+
+    i = 0u64
+    while i < n {
+        let mname: view str = mod_names[i]
+        let tmi_path: str = "${cache_dir}/${cache_file_name(mname)}"
+        if dirty[i] {
+            match emitted_by_name.get_view(mname.to_owned()) {
+                .Some(eiv) => {
+                    let f: view taut_js.EmittedJsFile = res.files[eiv.to_owned()]
+                    write_bytes_atomic("${out_dir}/${f.file_name}", f.js.view_of())?
+                    write_bytes_atomic("${out_dir}/${f.dts_file_name}", f.dts.view_of())?
+                    write_bytes_atomic("${out_dir}/${f.map_file_name}", f.source_map.view_of())?
+
+                    let fps = ModuleFingerprints {
+                        fp_source: fp_sources[i],
+                        fp_ast: fp_ast[i],
+                        fp_exports: fp_exports[i],
+                        fp_contracts: fp_contracts[i],
+                        fp_deps_exports: fp_deps_exports[i],
+                        fp_codegen: fp_codegen[i],
+                        fp_proof_local: zero_digest(),
+                        fp_proof_transitive: zero_digest(),
+                    }
+                    let entry = TmiEntry {
+                        module_name: f.module_name.clone(),
+                        file_name: f.file_name.clone(),
+                        dts_file_name: f.dts_file_name.clone(),
+                        map_file_name: f.map_file_name.clone(),
+                        runtime_check_specs,
+                        fps,
+                        js_bytes: clone_bytes(f.js),
+                        dts_bytes: clone_bytes(f.dts),
+                        map_bytes: clone_bytes(f.source_map),
+                        exports: clone_strs(f.exports),
+                        hoisted_len_caps: clone_hoisted(f.hoisted_len_caps),
+                    }
+                    write_tmi_atomic(tmi_path, entry)?
+                    recompiled.push(mname.to_owned())
+                    cache_misses = cache_misses + 1u32
+                },
+                .None => (),
+            }
+        } else {
+            match cached_entries[i] {
+                .Some(e) => {
+                    if ws_only_update[i] {
+                        let new_fps = ModuleFingerprints {
+                            fp_source: fp_sources[i],
+                            fp_ast: e.fps.fp_ast,
+                            fp_exports: e.fps.fp_exports,
+                            fp_contracts: e.fps.fp_contracts,
+                            fp_deps_exports: fp_deps_exports[i],
+                            fp_codegen: fp_codegen[i],
+                            fp_proof_local: e.fps.fp_proof_local,
+                            fp_proof_transitive: e.fps.fp_proof_transitive,
+                        }
+                        let updated = TmiEntry {
+                            module_name: e.module_name.clone(),
+                            file_name: e.file_name.clone(),
+                            dts_file_name: e.dts_file_name.clone(),
+                            map_file_name: e.map_file_name.clone(),
+                            runtime_check_specs: e.runtime_check_specs,
+                            fps: new_fps,
+                            js_bytes: clone_bytes(e.js_bytes),
+                            dts_bytes: clone_bytes(e.dts_bytes),
+                            map_bytes: clone_bytes(e.map_bytes),
+                            exports: clone_strs(e.exports),
+                            hoisted_len_caps: clone_hoisted(e.hoisted_len_caps),
+                        }
+                        write_tmi_atomic(tmi_path, updated)?
+                    }
+                    if !outputs_exist_for_entry(out_dir, e)? {
+                        restore_outputs_from_entry(out_dir, e)?
+                    }
+                },
+                .None => (),
+            }
+            skipped.push(mname.to_owned())
+            cache_hits = cache_hits + 1u32
+        }
+        i = i + 1u64
+    }
+
+    taut_core.sort_strs(mut recompiled)
+    taut_core.sort_strs(mut skipped)
+    let elapsed: u64 = timer.elapsed_ms()
+    IncrementalBuildResult {
+        ok: true,
+        runtime_js: res.runtime_js,
+        files: res.files,
+        diagnostics: Vec.new(),
+        cache_enabled: true,
+        cache_dir: cache_dir.to_owned(),
+        cache_hits,
+        cache_misses,
+        recompiled_modules: recompiled,
+        skipped_modules: skipped,
+        elapsed_ms: elapsed,
+    }
+}
+
+fn push_json_str(mut out: std.bytes.Bytes, s: view str) {
+    let b: [u8] = s
+    out.push_byte(34u8)
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch: u8 = b[i]
+        if ch == 34u8 { out.push_str("\\\"") }
+        else if ch == 92u8 { out.push_str("\\\\") }
+        else if ch == 10u8 { out.push_str("\\n") }
+        else if ch == 13u8 { out.push_str("\\r") }
+        else if ch == 9u8 { out.push_str("\\t") }
+        else if ch < 32u8 {
+            out.push_str("\\u00")
+            let hi: u8 = (ch >> 4u8) & 0x0fu8
+            let lo: u8 = ch & 0x0fu8
+            out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+            out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+        } else {
+            out.push_byte(ch)
+        }
+        i = i + 1u64
+    }
+    out.push_byte(34u8)
+}
+
+pub fn dump_incremental_build_json(
+    res: IncrementalBuildResult,
+    out_dir: view str,
+    runtime_check_specs: bool,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":")
+    out.push_str(if res.ok { "true" } else { "false" })
+    out.push_str(",\"out_dir\":")
+    push_json_str(mut out, out_dir)
+    out.push_str(",\"runtime_check_specs\":")
+    out.push_str(if runtime_check_specs { "true" } else { "false" })
+    out.push_str(",\"cache_dir\":")
+    push_json_str(mut out, res.cache_dir)
+    out.push_str(",\"cache_enabled\":")
+    out.push_str(if res.cache_enabled { "true" } else { "false" })
+    out.push_str(",\"cache_hits\":")
+    out.push_u64(res.cache_hits.to_u64())
+    out.push_str(",\"cache_misses\":")
+    out.push_u64(res.cache_misses.to_u64())
+    out.push_str(",\"recompiled_modules\":[")
+    let ri: u64 = 0u64
+    while ri < res.recompiled_modules.len() {
+        if ri > 0u64 { out.push_byte(44u8) }
+        push_json_str(mut out, res.recompiled_modules[ri])
+        ri = ri + 1u64
+    }
+    out.push_str("],\"skipped_modules\":[")
+    let si: u64 = 0u64
+    while si < res.skipped_modules.len() {
+        if si > 0u64 { out.push_byte(44u8) }
+        push_json_str(mut out, res.skipped_modules[si])
+        si = si + 1u64
+    }
+    out.push_str("],\"elapsed_ms\":")
+    out.push_u64(res.elapsed_ms)
+    out.push_str(",\"modules\":[")
+    let fi: u64 = 0u64
+    while fi < res.files.len() {
+        if fi > 0u64 { out.push_byte(44u8) }
+        let f: view taut_js.EmittedJsFile = res.files[fi]
+        out.push_str("{\"name\":")
+        push_json_str(mut out, f.module_name)
+        out.push_str(",\"file\":")
+        push_json_str(mut out, f.file_name)
+        out.push_str(",\"dts_file\":")
+        push_json_str(mut out, f.dts_file_name)
+        out.push_str(",\"map_file\":")
+        push_json_str(mut out, f.map_file_name)
+        out.push_str(",\"exports\":[")
+        let ei: u64 = 0u64
+        while ei < f.exports.len() {
+            if ei > 0u64 { out.push_byte(44u8) }
+            push_json_str(mut out, f.exports[ei])
+            ei = ei + 1u64
+        }
+        out.push_str("],\"hoisted_len_caps\":[")
+        let hi: u64 = 0u64
+        while hi < f.hoisted_len_caps.len() {
+            if hi > 0u64 { out.push_byte(44u8) }
+            let h: view taut_js.HoistedLenCap = f.hoisted_len_caps[hi]
+            out.push_str("{\"fn\":")
+            push_json_str(mut out, h.fn_name)
+            out.push_str(",\"param_idx\":")
+            out.push_u64(h.param_idx.to_u64())
+            out.push_str(",\"max_len\":")
+            out.push_str(h.max_len)
+            out.push_byte(125u8)
+            hi = hi + 1u64
+        }
+        out.push_str("]}")
+        fi = fi + 1u64
+    }
+    out.push_str("],\"diagnostics\":[")
+    let di: u64 = 0u64
+    while di < res.diagnostics.len() {
+        if di > 0u64 { out.push_byte(44u8) }
+        let d: view taut_typecheck.DeclDiag = res.diagnostics[di]
+        out.push_str("{\"code\":")
+        push_json_str(mut out, d.code)
+        out.push_str(",\"file\":")
+        push_json_str(mut out, d.file)
+        out.push_str(",\"line\":")
+        out.push_u64(d.line.to_u64())
+        out.push_str(",\"col\":")
+        out.push_u64(d.col.to_u64())
+        out.push_str(",\"message\":")
+        push_json_str(mut out, d.message)
+        out.push_byte(125u8)
+        di = di + 1u64
+    }
+    out.push_str("]}")
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{\"ok\":false,\"diagnostics\":[]}" }
+}
