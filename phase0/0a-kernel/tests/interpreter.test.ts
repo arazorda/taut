@@ -1899,4 +1899,145 @@ ${decArms}
     expect(dmRes).toEqual({ ok: true, value: vInt(3999) });
     expect(dm1 - dm0).toBeLessThan(100);
   });
+
+  test("Final Polish #110 (R1, S1, R3, R5): targetExprTy/TypeArg precision, non-stacking Fn wrappers (20k), O(n) Array(Usd) fold push (2k)", () => {
+    // R1: TypeArg <0> MUST NOT narrow unrelated `Int` field in `P(a, Int)` or `struct B(a) { v: a, n: Int }`
+    const modR1 = compileAndCheck(`
+module H110.R1
+level L3
+realm shared
+
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+pub type P(a) = | P(a, Int)
+pub struct B(a) { v: a, n: Int }
+pub type Pr(a, b) = | Pr(a, b)
+
+pub fn ok_p(x: Usd) -> Int = {
+  let p = P(x, 5)
+  let q: P(Usd) = p
+  match q { P(_, n) => n }
+}
+
+pub fn bad_p(a: Usd, b: Usd) -> Int = {
+  let p = P(a - b, 5)
+  let q: P(Usd) = p
+  match q { P(_, n) => n }
+}
+
+pub fn ok_b(x: Usd) -> Int = {
+  let s = B { v: x, n: 999 }
+  let q: B(Usd) = s
+  q.n
+}
+
+pub fn bad_b(a: Usd, b: Usd) -> Int = {
+  let s = B { v: a - b, n: 999 }
+  let q: B(Usd) = s
+  q.n
+}
+
+pub fn ok_pr(x: Usd) -> Int = {
+  let p = Pr(x, 999)
+  let q: Pr(Usd, Int) = p
+  match q { Pr(_, n) => n }
+}
+`);
+    const u1 = vDomain("H110.R1", "Usd", vDecimal53(100, 2));
+    const u2 = vDomain("H110.R1", "Usd", vDecimal53(200, 2));
+    expect(runModuleFn(modR1, "ok_p", [u1])).toEqual({ ok: true, value: vInt(5) });
+    expectTrap(() => runModuleFn(modR1, "bad_p", [u1, u2]), "DomainBoundViolation");
+    expect(runModuleFn(modR1, "ok_b", [u1])).toEqual({ ok: true, value: vInt(999) });
+    expectTrap(() => runModuleFn(modR1, "bad_b", [u1, u2]), "DomainBoundViolation");
+    expect(runModuleFn(modR1, "ok_pr", [u1])).toEqual({ ok: true, value: vInt(999) });
+
+    // S1: nested containers inside generic ADTs/structs through `snd(x, y: y)`
+    const modS1 = compileAndCheck(`
+module H110.S1
+level L3
+realm shared
+import Core.Array
+
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+pub type W(a) = | W(a)
+pub struct Bx(a) { v: a }
+
+pub fn snd(x: t, y: t) -> t = y
+
+pub fn bad_w_arr(a: Usd, b: Usd) -> Int = {
+  let x = W([a])
+  let y = W([a - b])
+  match snd(x: x, y: y) { W(_) => 1 }
+}
+
+pub fn bad_w_tup(a: Usd, b: Usd) -> Int = {
+  let x = W((a, 5))
+  let y = W((a - b, 5))
+  match snd(x: x, y: y) { W(_) => 1 }
+}
+
+pub fn bad_w_rec(a: Usd, b: Usd) -> Int = {
+  let x = W({ x: a })
+  let y = W({ x: a - b })
+  match snd(x: x, y: y) { W(_) => 1 }
+}
+
+pub fn bad_w_bx(a: Usd, b: Usd) -> Int = {
+  let x = W(Bx { v: a })
+  let y = W(Bx { v: a - b })
+  match snd(x: x, y: y) { W(_) => 1 }
+}
+`);
+    const s1u1 = vDomain("H110.S1", "Usd", vDecimal53(100, 2));
+    const s1u2 = vDomain("H110.S1", "Usd", vDecimal53(200, 2));
+    expectTrap(() => runModuleFn(modS1, "bad_w_arr", [s1u1, s1u2]), "DomainBoundViolation");
+    expectTrap(() => runModuleFn(modS1, "bad_w_tup", [s1u1, s1u2]), "DomainBoundViolation");
+    expectTrap(() => runModuleFn(modS1, "bad_w_rec", [s1u1, s1u2]), "DomainBoundViolation");
+    expectTrap(() => runModuleFn(modS1, "bad_w_bx", [s1u1, s1u2]), "DomainBoundViolation");
+
+    // R3: 20,000-step closure re-annotation loop (zero wrapper stacking, zero stack overflow!)
+    const modR3 = compileAndCheck(`
+module H110.R3
+level L3
+realm shared
+
+pub fn loop_fn(g: fn(Int) -> Int, n: Int) -> Int = {
+  if n == 0 {
+    g(41)
+  } else {
+    let h: fn(Int) -> Int = g
+    loop_fn(g: h, n: n - 1)
+  }
+}
+
+pub fn run() -> Int = loop_fn(g: fn(x: Int) => x + 1, n: 20_000)
+`);
+    expect(runModuleFn(modR3, "run", [])).toEqual({ ok: true, value: vInt(42) });
+
+    // R5: building a 2,000-item Array(Usd) inside Array.fold stays O(n)!
+    const modR5 = compileAndCheck(`
+module H110.R5
+level L3
+realm shared
+import Core.Array
+
+pub domain Usd = Decimal53(2) in 0.00d..=100_000.00d
+
+pub fn build_usd_fold(src: Array(Usd)) -> Int = {
+  let out: Array(Usd) = Array.fold(
+    src,
+    init: [],
+    step: fn(acc: Array(Usd), x: Usd) => Array.push(acc, value: x),
+  )
+  Array.len(out)
+}
+`);
+    const src2000 = vArray(
+      Array.from({ length: 2000 }, (_, i) => vDomain("H110.R5", "Usd", vDecimal53(i, 2))),
+    );
+    const t0 = performance.now();
+    const r5Res = runModuleFn(modR5, "build_usd_fold", [src2000], { checkContracts: true });
+    const t1 = performance.now();
+    expect(r5Res).toEqual({ ok: true, value: vInt(2000) });
+    expect(t1 - t0).toBeLessThan(150);
+  });
 });

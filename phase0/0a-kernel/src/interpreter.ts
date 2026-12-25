@@ -144,6 +144,7 @@ import {
   type SwitchTest,
   type Ty,
   type VariantShape,
+  typeEqualsStrict,
 } from "./patterns.ts";
 import {
   type CheckedModule,
@@ -385,11 +386,13 @@ interface PrefixSumCacheEntry {
 interface NarrowingObligationItem {
   readonly targetDomain: DomainTy;
   readonly path: string | undefined;
+  readonly targetExprTy: Ty | undefined;
 }
 
 interface OpaqueObligationItem {
   readonly targetOpaque: OpaqueTy;
   readonly path: string | undefined;
+  readonly targetExprTy: Ty | undefined;
 }
 
 interface LoadedModule {
@@ -720,19 +723,76 @@ function getObjId(obj: object): number {
   return id;
 }
 
+// Memoized base closures for R3 non-stacking Fn coercion wrappers
+const coercionBaseMap = new WeakMap<ClosureVal, ClosureVal>();
+
+// Check whether a raw uninstantiated field/variant type references a generic TypeVar (R1 fallback safety)
+function tyMentionsTypeVar(ty: Ty, varName: string): boolean {
+  switch (ty.kind) {
+    case "TypeVar":
+      return ty.name === varName;
+    case "Array":
+      return tyMentionsTypeVar(ty.element, varName);
+    case "Tuple":
+      return ty.elements.some((e) => tyMentionsTypeVar(e, varName));
+    case "Record":
+      for (const v of ty.fields.values()) {
+        if (tyMentionsTypeVar(v, varName)) return true;
+      }
+      return false;
+    case "Struct":
+    case "Adt":
+    case "Opaque":
+      return ty.args.some((a) => tyMentionsTypeVar(a, varName));
+    case "Fn":
+      return ty.params.some((p) => tyMentionsTypeVar(p, varName)) || tyMentionsTypeVar(ty.returnType, varName);
+    case "Secret":
+      return tyMentionsTypeVar(ty.inner, varName);
+    default:
+      return false;
+  }
+}
+
+// Fast structural cache key for flat Array(T) types so Array.push inside Array.fold stays O(n) (R5)
+function fastArrayElemCacheKey(elemTy: Ty): string | null {
+  switch (elemTy.kind) {
+    case "Domain":
+      return elemTy.unnarrowed ? null : `D:${elemTy.moduleName}.${elemTy.name}`;
+    case "Opaque":
+      return elemTy.args.length === 0 ? `O:${elemTy.moduleName}.${elemTy.name}` : null;
+    case "Struct":
+      return elemTy.args.length === 0 ? `S:${elemTy.moduleName}.${elemTy.name}` : null;
+    case "Int":
+    case "Int32":
+    case "WrapInt32":
+    case "BigInt":
+    case "Bool":
+    case "Text":
+    case "Unit":
+    case "Float64":
+    case "FiniteFloat":
+      return elemTy.kind;
+    case "Decimal53":
+      return `D53:${elemTy.scale}`;
+    case "DecimalBig":
+      return `DB:${elemTy.scale}`;
+    default:
+      return null;
+  }
+}
+
 // Memoized parsed decimal coefficients & wide-switch lookup maps for DecisionTree Switch nodes
 const decimalSwitchCache = new WeakMap<SwitchTest, { readonly coeff: bigint; readonly scale: number }>();
 
-interface SwitchFastIndex {
-  readonly kind: "Ctor" | "Int" | "String" | "Decimal";
-  readonly map: ReadonlyMap<string, DecisionBranch>;
-}
+type SwitchFastIndex =
+  | { readonly kind: "Ctor" | "Int" | "String"; readonly map: ReadonlyMap<string, DecisionBranch> }
+  | { readonly kind: "Decimal"; readonly scale: number; readonly bigMap: ReadonlyMap<bigint, DecisionBranch> };
 const switchIndexCache = new WeakMap<DecisionSwitch, SwitchFastIndex | null>();
 
-function getDecimalSwitchKey(test: Extract<SwitchTest, { kind: "Decimal" }>): string {
+function getDecimalSwitchCoeff(test: Extract<SwitchTest, { kind: "Decimal" }>): { readonly coeff: bigint; readonly scale: number } {
   const scaled = (test as { readonly scaled?: bigint }).scaled;
   if (scaled !== undefined) {
-    return `${test.scale}:${scaled.toString()}`;
+    return { coeff: scaled, scale: test.scale };
   }
   let cached = decimalSwitchCache.get(test);
   if (cached === undefined) {
@@ -740,7 +800,7 @@ function getDecimalSwitchKey(test: Extract<SwitchTest, { kind: "Decimal" }>): st
     cached = parseDecimalBigLiteral(litStr, test.scale);
     decimalSwitchCache.set(test, cached);
   }
-  return `${cached.scale}:${cached.coeff.toString()}`;
+  return cached;
 }
 
 function getSwitchFastIndex(node: DecisionSwitch): SwitchFastIndex | null {
@@ -752,6 +812,26 @@ function getSwitchFastIndex(node: DecisionSwitch): SwitchFastIndex | null {
   if (firstKind !== "Ctor" && firstKind !== "Int" && firstKind !== "String" && firstKind !== "Decimal") {
     switchIndexCache.set(node, null);
     return null;
+  }
+  if (firstKind === "Decimal") {
+    const firstScale = (node.branches[0]!.test as Extract<SwitchTest, { kind: "Decimal" }>).scale;
+    const bigMap = new Map<bigint, DecisionBranch>();
+    for (let i = 0; i < node.branches.length; i++) {
+      const br = node.branches[i]!;
+      if (br.test.kind !== "Decimal") {
+        switchIndexCache.set(node, null);
+        return null;
+      }
+      const parsed = getDecimalSwitchCoeff(br.test);
+      if (parsed.scale !== firstScale) {
+        switchIndexCache.set(node, null);
+        return null;
+      }
+      if (!bigMap.has(parsed.coeff)) bigMap.set(parsed.coeff, br);
+    }
+    const idx: SwitchFastIndex = { kind: "Decimal", scale: firstScale, bigMap };
+    switchIndexCache.set(node, idx);
+    return idx;
   }
   const isWrapInt32 = node.scrutineeType.kind === "WrapInt32";
   const map = new Map<string, DecisionBranch>();
@@ -766,9 +846,7 @@ function getSwitchFastIndex(node: DecisionSwitch): SwitchFastIndex | null {
         ? `${br.test.ownerModule}.${br.test.ownerName}.${br.test.variant}`
         : br.test.kind === "Int"
           ? (isWrapInt32 ? BigInt.asIntN(32, br.test.value) : br.test.value).toString()
-          : br.test.kind === "Decimal"
-            ? getDecimalSwitchKey(br.test)
-            : br.test.value;
+          : br.test.value;
     if (!map.has(key)) map.set(key, br);
   }
   const idx: SwitchFastIndex = { kind: firstKind, map };
@@ -783,9 +861,10 @@ function getSwitchFastIndex(node: DecisionSwitch): SwitchFastIndex | null {
 export class ReferenceInterpreter {
   private readonly modules = new Map<string, LoadedModule>();
   private readonly checkContracts: boolean;
-  // Perf #3 & #4: WeakMap caches over strictly immutable `TautValue`s for O(1) tail-loop reuse!
+  // Perf #3, #4, & R5: WeakMap caches over strictly immutable `TautValue`s for O(1) tail-loop & fold-push reuse!
   private readonly validatedExecCache = new WeakMap<TautValue, Set<number>>();
   private readonly validatedContractCache = new WeakMap<TautValue, Set<number>>();
+  private readonly validatedArrayElemCache = new WeakMap<TautValue, Set<string>>();
   private readonly contractValCache = new WeakMap<TautValue, TautValue>();
 
   constructor(program: CheckedProgram, options: InterpreterOptions = {}) {
@@ -824,10 +903,11 @@ export class ReferenceInterpreter {
       if (decl.kind === "LetDecl") letsByName.set(decl.name.name, decl);
     }
 
-    // H3: retain ALL narrowings & opaque obligations (both scalar AND container paths!)
+    // H3 / R1 / S1: retain ALL narrowings & opaque obligations (with optional full `targetExprTy`!)
     const narrowingsByExpr = new Map<Expr, NarrowingObligationItem[]>();
     for (const n of checked.narrowings) {
-      const item: NarrowingObligationItem = { targetDomain: n.targetDomain, path: n.path };
+      const targetExprTy = (n as { readonly targetExprTy?: Ty }).targetExprTy;
+      const item: NarrowingObligationItem = { targetDomain: n.targetDomain, path: n.path, targetExprTy };
       const existing = narrowingsByExpr.get(n.expr);
       if (existing === undefined) {
         narrowingsByExpr.set(n.expr, [item]);
@@ -838,7 +918,8 @@ export class ReferenceInterpreter {
 
     const opaquesByExpr = new Map<Expr, OpaqueObligationItem[]>();
     for (const o of checked.opaqueObligations) {
-      const item: OpaqueObligationItem = { targetOpaque: o.targetOpaque, path: o.path };
+      const targetExprTy = (o as { readonly targetExprTy?: Ty }).targetExprTy;
+      const item: OpaqueObligationItem = { targetOpaque: o.targetOpaque, path: o.path, targetExprTy };
       const existing = opaquesByExpr.get(o.expr);
       if (existing === undefined) {
         opaquesByExpr.set(o.expr, [item]);
@@ -1812,15 +1893,28 @@ export class ReferenceInterpreter {
   private applyExprObligations(ctx: EvalCtx, expr: Expr, val: TautValue): TautValue {
     if (ctx.inContract) return val;
     let cur = val;
+    let coercedTargetIds: Set<number> | null = null;
+    const applyRootTarget = (targetTy: Ty): void => {
+      const tid = getTyId(targetTy);
+      if (coercedTargetIds !== null && coercedTargetIds.has(tid)) return;
+      if (coercedTargetIds === null) coercedTargetIds = new Set<number>();
+      coercedTargetIds.add(tid);
+      cur = this.coerceIterative(ctx.mod, cur, targetTy, false);
+    };
+
     if (ctx.mod.hasNarrowings) {
       const obligations = ctx.mod.narrowingsByExpr.get(expr);
       if (obligations !== undefined) {
-        const exprTy = ctx.mod.checked.exprTypes.get(expr);
+        let exprTy: Ty | undefined;
         for (let i = 0; i < obligations.length; i++) {
           const ob = obligations[i]!;
-          if (ob.path === undefined) {
+          // R1 & S1: prefer full root `targetExprTy` via `coerceIterative` (eliminates fragile string-path guessing!)
+          if (ob.targetExprTy !== undefined) {
+            applyRootTarget(ob.targetExprTy);
+          } else if (ob.path === undefined) {
             if (isScalarNumericVal(cur)) cur = this.narrowToDomain(cur, ob.targetDomain);
           } else {
+            if (exprTy === undefined) exprTy = ctx.mod.checked.exprTypes.get(expr);
             cur = this.applyPathDomainObligation(cur, exprTy, parseObligationPath(ob.path), 0, ob.targetDomain);
           }
         }
@@ -1829,10 +1923,13 @@ export class ReferenceInterpreter {
     if (ctx.mod.hasOpaqueObligations) {
       const opObs = ctx.mod.opaquesByExpr.get(expr);
       if (opObs !== undefined) {
-        const exprTy = ctx.mod.checked.exprTypes.get(expr);
+        let exprTy: Ty | undefined;
         for (let i = 0; i < opObs.length; i++) {
           const ob = opObs[i]!;
-          if (ob.path !== undefined) {
+          if (ob.targetExprTy !== undefined) {
+            applyRootTarget(ob.targetExprTy);
+          } else if (ob.path !== undefined) {
+            if (exprTy === undefined) exprTy = ctx.mod.checked.exprTypes.get(expr);
             cur = this.applyPathOpaqueObligation(ctx.mod, cur, exprTy, parseObligationPath(ob.path), 0, ob.targetOpaque);
           }
         }
@@ -1894,24 +1991,41 @@ export class ReferenceInterpreter {
       return val;
     }
     if (step.kind === "TypeArg" && valTy !== undefined) {
+      // R1 fallback safety: only descend into fields/payload slots whose raw uninstantiated type mentions `def.typeParams[step.index]`!
       if (val.kind === "Variant" && (valTy.kind === "Adt" || valTy.kind === "Error" || valTy.kind === "ErrorSet")) {
-        const shape = this.lookupVariantShape(valTy, val.ownerModule, val.ownerName, val.variant);
-        if (shape?.kind === "Tuple" && val.payload.kind === "Tuple") {
-          for (let i = 0; i < val.payload.args.length; i++) {
-            this.applyPathDomainObligation(val.payload.args[i]!, shape.types[i], steps, idx + 1, targetDomain);
-          }
-        } else if (shape?.kind === "Record" && val.payload.kind === "Record") {
-          for (const [k, fv] of val.payload.fields) {
-            this.applyPathDomainObligation(fv, shape.fields.get(k), steps, idx + 1, targetDomain);
+        if (valTy.kind === "Adt") {
+          const def = this.modules.get(valTy.moduleName)?.checked.iface.adts.get(valTy.name);
+          const paramName = def?.typeParams[step.index];
+          const rawShape = def?.variants.get(val.variant);
+          if (def && paramName !== undefined && rawShape !== undefined) {
+            const subst = makeTypeSubst(def.typeParams, valTy.args);
+            if (rawShape.kind === "Tuple" && val.payload.kind === "Tuple") {
+              for (let i = 0; i < rawShape.types.length && i < val.payload.args.length; i++) {
+                const rawEl = rawShape.types[i]!;
+                if (tyMentionsTypeVar(rawEl, paramName)) {
+                  this.applyPathDomainObligation(val.payload.args[i]!, substituteTy(rawEl, subst), steps, idx + 1, targetDomain);
+                }
+              }
+            } else if (rawShape.kind === "Record" && val.payload.kind === "Record") {
+              for (const [k, rawF] of rawShape.fields) {
+                const fv = val.payload.fields.get(k);
+                if (fv !== undefined && tyMentionsTypeVar(rawF, paramName)) {
+                  this.applyPathDomainObligation(fv, substituteTy(rawF, subst), steps, idx + 1, targetDomain);
+                }
+              }
+            }
           }
         }
       } else if (val.kind === "Struct" && valTy.kind === "Struct") {
         const def = this.modules.get(valTy.moduleName)?.checked.iface.structs.get(valTy.name);
-        if (def) {
+        const paramName = def?.typeParams[step.index];
+        if (def && paramName !== undefined) {
           const subst = makeTypeSubst(def.typeParams, valTy.args);
           for (const [k, fv] of val.fields) {
             const raw = def.fields.get(k);
-            if (raw) this.applyPathDomainObligation(fv, substituteTy(raw, subst), steps, idx + 1, targetDomain);
+            if (raw && tyMentionsTypeVar(raw, paramName)) {
+              this.applyPathDomainObligation(fv, substituteTy(raw, subst), steps, idx + 1, targetDomain);
+            }
           }
         }
       }
@@ -2793,21 +2907,26 @@ export class ReferenceInterpreter {
       // Fast O(1) map dispatch for wide switches (>= 8 branches)
       const fast = getSwitchFastIndex(node);
       if (fast !== null) {
-        let lookupKey: string | null = null;
-        if (fast.kind === "Ctor" && unwrapped.kind === "Variant") {
-          lookupKey = `${unwrapped.ownerModule}.${unwrapped.ownerName}.${unwrapped.variant}`;
-        } else if (fast.kind === "String" && unwrapped.kind === "Text") {
-          lookupKey = unwrapped.value;
-        } else if (fast.kind === "Int") {
-          const n = this.tryExtractBigInt(unwrapped);
-          if (n !== null) lookupKey = n.toString();
-        } else if (fast.kind === "Decimal") {
+        if (fast.kind === "Decimal") {
           const d = this.tryExtractDecimalBigInt(unwrapped);
-          if (d !== null) lookupKey = `${d.scale}:${d.coeff.toString()}`;
-        }
-        if (lookupKey !== null) {
-          const hit = fast.map.get(lookupKey);
-          if (hit !== undefined) next = hit.subtree;
+          if (d !== null && d.scale === fast.scale) {
+            const hit = fast.bigMap.get(d.coeff);
+            if (hit !== undefined) next = hit.subtree;
+          }
+        } else {
+          let lookupKey: string | null = null;
+          if (fast.kind === "Ctor" && unwrapped.kind === "Variant") {
+            lookupKey = `${unwrapped.ownerModule}.${unwrapped.ownerName}.${unwrapped.variant}`;
+          } else if (fast.kind === "String" && unwrapped.kind === "Text") {
+            lookupKey = unwrapped.value;
+          } else if (fast.kind === "Int") {
+            const n = this.tryExtractBigInt(unwrapped);
+            if (n !== null) lookupKey = n.toString();
+          }
+          if (lookupKey !== null) {
+            const hit = fast.map.get(lookupKey);
+            if (hit !== undefined) next = hit.subtree;
+          }
         }
       } else {
         // Extract scrutinee representation ONCE per switch node (P2)
@@ -3912,7 +4031,35 @@ export class ReferenceInterpreter {
           paramTys !== null
             ? this.evalCoercedArgs(ctx, ctx.mod, expr.args, pipedFirst, paramTys, env)
             : this.evalNormalArgs(ctx, expr.args, pipedFirst, env);
-        return this.evalStdlibDirect(stdName, member, args, ctx.inContract);
+        const out = this.evalStdlibDirect(stdName, member, args, ctx.inContract);
+        // R5: if `Array.push`/`Array.set` receives an already-validated array and we already coerced the
+        // new element against `resTy.element`, propagate validation in O(1) so fold-push loops stay O(n)!
+        if (!ctx.inContract && stdName === "Core.Array" && (member === "push" || member === "set") && resTy?.kind === "Array") {
+          const srcArr = args[0]!;
+          const resTyId = getTyId(resTy);
+          const elemKey = fastArrayElemCacheKey(resTy.element);
+          const srcValidated =
+            (srcArr.kind === "Array" && srcArr.elements.length === 0) ||
+            (this.validatedExecCache.get(srcArr)?.has(resTyId) ?? false) ||
+            (elemKey !== null && (this.validatedArrayElemCache.get(srcArr)?.has(elemKey) ?? false));
+          if (srcValidated) {
+            let s = this.validatedExecCache.get(out);
+            if (s === undefined) {
+              s = new Set<number>();
+              this.validatedExecCache.set(out, s);
+            }
+            s.add(resTyId);
+            if (elemKey !== null) {
+              let es = this.validatedArrayElemCache.get(out);
+              if (es === undefined) {
+                es = new Set<string>();
+                this.validatedArrayElemCache.set(out, es);
+              }
+              es.add(elemKey);
+            }
+          }
+        }
+        return out;
       }
 
       // 2c. Cross-module user function call (`Ledger.transfer(...)`)
@@ -4666,10 +4813,25 @@ export class ReferenceInterpreter {
         : this.narrowToDomain(rootVal, rootTy);
     }
 
-    // Perf #3: O(1) cache for already-validated immutable values keyed by (val, tyId)!
+    // Perf #3 & R5: O(1) cache for already-validated immutable values keyed by (val, tyId) or flat Array(T) elemKey!
     const rootTyId = getTyId(rootTy);
     const valCache = inContract ? this.validatedContractCache : this.validatedExecCache;
     if (valCache.get(rootVal)?.has(rootTyId)) {
+      return rootVal;
+    }
+    const rootArrElemKey =
+      !inContract && rootTy.kind === "Array" ? fastArrayElemCacheKey(rootTy.element) : null;
+    if (
+      rootArrElemKey !== null &&
+      rootVal.kind === "Array" &&
+      this.validatedArrayElemCache.get(rootVal)?.has(rootArrElemKey)
+    ) {
+      let s = valCache.get(rootVal);
+      if (s === undefined) {
+        s = new Set<number>();
+        valCache.set(rootVal, s);
+      }
+      s.add(rootTyId);
       return rootVal;
     }
     const markValidated = (v: TautValue, id: number): void => {
@@ -4679,6 +4841,17 @@ export class ReferenceInterpreter {
         valCache.set(v, s);
       }
       s.add(id);
+    };
+    const markArrayElemValidated = (v: TautValue, ty: Ty): void => {
+      if (inContract || ty.kind !== "Array" || v.kind !== "Array") return;
+      const ek = fastArrayElemCacheKey(ty.element);
+      if (ek === null) return;
+      let es = this.validatedArrayElemCache.get(v);
+      if (es === undefined) {
+        es = new Set<string>();
+        this.validatedArrayElemCache.set(v, es);
+      }
+      es.add(ek);
     };
 
     // H1: defense-in-depth Fn coercion wrapper (contravariant params, covariant return)
@@ -4887,6 +5060,7 @@ export class ReferenceInterpreter {
         const resVal: TautValue = changed ? { kind: "Array", elements: out } : val;
         setMemo(val, key, resVal);
         markValidated(resVal, key);
+        markArrayElemValidated(resVal, ty);
         stack.pop();
         continue;
       }
@@ -5066,6 +5240,7 @@ export class ReferenceInterpreter {
 
     const finalRes = getMemo(rootVal, rootTyId)!;
     markValidated(finalRes, rootTyId);
+    markArrayElemValidated(finalRes, rootTy);
     return finalRes;
   }
 
@@ -5075,18 +5250,22 @@ export class ReferenceInterpreter {
     expectedFn: Extract<Ty, { kind: "Fn" }>,
     inContract: boolean,
   ): ClosureVal {
+    // R3: compare paramTypes & returnType structurally with `typeEqualsStrict`, NOT object identity!
     const needsParamWrap =
       closure.paramTypes === null ||
       expectedFn.params.some((pt, i) => {
         const cp = closure.paramTypes![i];
-        return cp === undefined || getTyId(cp) !== getTyId(pt);
+        return cp === undefined || !typeEqualsStrict(cp, pt);
       });
     const needsRetWrap =
       closure.returnType === null ||
-      getTyId(closure.returnType) !== getTyId(expectedFn.returnType);
+      !typeEqualsStrict(closure.returnType, expectedFn.returnType);
     if (!needsParamWrap && !needsRetWrap) return closure;
-    return {
-      ...closure,
+
+    // Never stack coercion wrappers: unwrap to the underlying base closure!
+    const baseClosure = coercionBaseMap.get(closure) ?? closure;
+    const wrapped: ClosureVal = {
+      ...baseClosure,
       paramTypes: expectedFn.params,
       returnType: expectedFn.returnType,
       builtinFn: (args, callInContract) => {
@@ -5101,12 +5280,14 @@ export class ReferenceInterpreter {
                 : this.coerceToType(mod, args[i]!, pt, false)
               : args[i]!;
         }
-        const rawRes = this.callClosure(closure, coercedArgs, useContract, false);
+        const rawRes = this.callClosure(baseClosure, coercedArgs, useContract, false);
         return useContract
           ? this.coerceToContractNominal(mod, rawRes, expectedFn.returnType)
           : this.coerceToType(mod, rawRes, expectedFn.returnType, false);
       },
     };
+    coercionBaseMap.set(wrapped, baseClosure);
+    return wrapped;
   }
 
   private coerceContractDomainScalar(val: TautValue, domTy: DomainTy): TautValue {
