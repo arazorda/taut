@@ -1,0 +1,1071 @@
+namespace taut_typecheck
+
+// Commit 45: Call checking, built-in stdlib (`Core.Text`, `Core.Array`, `Core.ArrayBuilder`,
+// `Core.Decimal`, `Domain.from_int/from_decimal`), `Array.fold`/`sum_by`/`prefix_sum_by`,
+// named/declaration-order args, `_` positional, `fails`/`uses` checking, and HOF rules.
+
+fn check_builtin_call(
+    mut ctx: CheckCtx,
+    qualifier: view str,
+    fn_name: view str,
+    args_sr: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+    expected: TypeId,
+) -> Option<TypeId> {
+    let q: view str = if qualifier.starts_with("Core.") {
+        qualifier[5u64..qualifier.len()]
+    } else {
+        qualifier
+    }
+
+    // --- Text.* ---
+    if q == "Text" {
+        if fn_name == "is_empty" {
+            check_single_arg_ty(mut ctx, args_sr, sp, TY_TEXT, "Text.is_empty")
+            return Option.Some(TY_BOOL)
+        }
+        if fn_name == "utf16_len" || fn_name == "utf8_byte_len" || fn_name == "scalar_count" {
+            check_single_arg_ty(mut ctx, args_sr, sp, TY_TEXT, fn_name)
+            return Option.Some(TY_INT)
+        }
+        if fn_name == "compare_scalar" || fn_name == "compare_utf16" {
+            check_pair_args_ty(mut ctx, args_sr, sp, TY_TEXT, TY_TEXT, fn_name)
+            return Option.Some(TY_INT)
+        }
+    }
+
+    // --- Array.* ---
+    if q == "Array" {
+        if fn_name == "len" {
+            if args_sr.len != 1u32 {
+                ctx.diag("ArityMismatch", sp, "Array.len expects 1 argument, got ${args_sr.len}")
+                return Option.Some(TY_INT)
+            }
+            let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+            let t0: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+            match ctx.env.pool.kind(t0) {
+                TypeKind.Array { elem: _ } => {},
+                TypeKind.Never => {},
+                _ => {
+                    let s0: str = format_type(ctx.env.pool, ctx.env.interner, t0)
+                    ctx.diag("TypeMismatch", sp, "Array.len expects Array(a), got '${s0}'")
+                },
+            }
+            return Option.Some(TY_INT)
+        }
+        if fn_name == "contains" {
+            if args_sr.len != 2u32 {
+                ctx.diag("ArityMismatch", sp, "Array.contains expects 2 arguments, got ${args_sr.len}")
+                return Option.Some(TY_BOOL)
+            }
+            let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+            let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
+            let t0: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+            let elem_ty: TypeId = match ctx.env.pool.kind(t0) {
+                TypeKind.Array { elem } => elem,
+                _ => TypeId { raw: NO_TYPE },
+            }
+            let t1: TypeId = check_expr(mut ctx, a1.value, elem_ty)
+            if elem_ty.raw != NO_TYPE {
+                let _ = ctx.check_assign(elem_ty, t1, sp, "contains")
+                let tr_res: TraitCheckResult = check_trait(ctx.env.pool, ctx.env.payloads, elem_ty, BuiltinTrait.Eq, ctx.where_bounds)
+                if tr_res != TraitCheckResult.Ok {
+                    ctx.diag(TraitCheckResult.error_code(tr_res), sp, "Array.contains requires Eq element type")
+                }
+            }
+            return Option.Some(TY_BOOL)
+        }
+        if fn_name == "fold" {
+            return Option.Some(check_array_fold(mut ctx, args_sr, sp, expected))
+        }
+        if fn_name == "sum_by" {
+            return Option.Some(check_array_sum_by(mut ctx, args_sr, sp, expected))
+        }
+        if fn_name == "prefix_sum_by" {
+            return Option.Some(check_array_prefix_sum_by(mut ctx, args_sr, sp, expected))
+        }
+        if fn_name == "map" || fn_name == "try_map" {
+            return Option.Some(check_array_map(mut ctx, args_sr, sp, fn_name == "try_map"))
+        }
+        if fn_name == "build" {
+            return Option.Some(check_array_build(mut ctx, args_sr, sp, expected))
+        }
+    }
+
+    // --- ArrayBuilder.* ---
+    if q == "ArrayBuilder" {
+        if fn_name == "push" {
+            if args_sr.len != 2u32 {
+                ctx.diag("ArityMismatch", sp, "ArrayBuilder.push expects 2 arguments")
+                return Option.Some(TY_UNIT)
+            }
+            let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+            let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
+            let tb: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+            let elem: TypeId = match ctx.env.pool.kind(tb) {
+                TypeKind.ArrayBuilder { elem, reg: _ } => elem,
+                _ => {
+                    ctx.diag("TypeMismatch", sp, "ArrayBuilder.push expects ArrayBuilder")
+                    return Option.Some(TY_UNIT)
+                },
+            }
+            let tv: TypeId = check_expr(mut ctx, a1.value, elem)
+            let _ = ctx.check_assign(elem, tv, sp, "push")
+            return Option.Some(TY_UNIT)
+        }
+        if fn_name == "len" {
+            if args_sr.len != 1u32 {
+                ctx.diag("ArityMismatch", sp, "ArrayBuilder.len expects 1 argument")
+                return Option.Some(TY_INT)
+            }
+            let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+            let _ = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+            return Option.Some(TY_INT)
+        }
+    }
+
+    // --- Decimal.* ---
+    if q == "Decimal" {
+        if fn_name == "mul_int" {
+            if args_sr.len != 2u32 {
+                ctx.diag("ArityMismatch", sp, "Decimal.mul_int expects 2 arguments")
+                return Option.Some(TY_NEVER)
+            }
+            let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+            let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
+            let t0: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+            let t1: TypeId = check_expr(mut ctx, a1.value, TypeId { raw: NO_TYPE })
+            if !is_integer_ty(ctx.env.pool, t1) && ctx.env.pool.kind(t1) != TypeKind.Never {
+                let s1: str = format_type(ctx.env.pool, ctx.env.interner, t1)
+                ctx.diag("TypeMismatch", a1.span, "Decimal.mul_int expects integer multiplier, got '${s1}'")
+            }
+            match decimal_scale_of(ctx.env.pool, t0) {
+                Option.Some(sc) => return Option.Some(ctx.env.pool.mk_decimal53(sc)),
+                Option.None => {
+                    ctx.diag("TypeMismatch", a0.span, "Decimal.mul_int expects Decimal or decimal domain as first argument")
+                    return Option.Some(TY_NEVER)
+                },
+            }
+        }
+        if fn_name == "mul" || fn_name == "div" {
+            if args_sr.len != 4u32 {
+                ctx.diag("ArityMismatch", sp, "Decimal.${fn_name} expects 4 arguments (a, b, to:, round:)")
+                return Option.Some(TY_NEVER)
+            }
+            let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+            let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
+            let a2: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 2u32).to_u64()]
+            let a3: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 3u32).to_u64()]
+            let t0: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+            let t1: TypeId = check_expr(mut ctx, a1.value, TypeId { raw: NO_TYPE })
+            if !is_decimal_ty(ctx.env.pool, t0) && ctx.env.pool.kind(t0) != TypeKind.Never {
+                let s0: str = format_type(ctx.env.pool, ctx.env.interner, t0)
+                ctx.diag("TypeMismatch", a0.span, "Decimal.${fn_name} expects Decimal or decimal domain for lhs, got '${s0}'")
+            }
+            if !is_decimal_ty(ctx.env.pool, t1) && ctx.env.pool.kind(t1) != TypeKind.Never {
+                let s1: str = format_type(ctx.env.pool, ctx.env.interner, t1)
+                ctx.diag("TypeMismatch", a1.span, "Decimal.${fn_name} expects Decimal or decimal domain for rhs, got '${s1}'")
+            }
+            let rt: TypeId = check_expr(mut ctx, a3.value, TY_ROUNDING_MODE)
+            let _ = ctx.check_assign(TY_ROUNDING_MODE, rt, a3.span, "rounding_mode")
+            let to_scale: u8 = extract_int_arg_u8(ctx.ast, a2.value)
+            if to_scale < 1u8 || to_scale > 6u8 {
+                ctx.diag("InvalidDecimalScale", sp, "Decimal.${fn_name} 'to:' scale must be in 1..=6")
+                return Option.Some(TY_NEVER)
+            }
+            return Option.Some(ctx.env.pool.mk_decimal53(to_scale))
+        }
+    }
+
+    // --- Domain.from_int / Domain.from_decimal ---
+    if fn_name == "from_int" || fn_name == "from_decimal" {
+        let segs: Vec<str> = Vec.new()
+        segs.push(q.to_owned())
+        let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, segs)
+        if lk.found && lk.kind == DECL_KIND_DOMAIN {
+            let dinfo: DomainInfo = ctx.env.domains[lk.idx.to_u64()]
+            if args_sr.len != 1u32 {
+                ctx.diag("ArityMismatch", sp, "${q}.${fn_name} expects 1 argument")
+                return Option.Some(ctx.env.pool.mk_domain(dinfo.def, false))
+            }
+            let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+            let t0: TypeId = check_expr(mut ctx, a0.value, dinfo.base_ty)
+            if fn_name == "from_decimal" {
+                match decimal_scale_of(ctx.env.pool, t0) {
+                    Option.Some(sc) => {
+                        if dinfo.has_scale && sc != dinfo.scale {
+                            ctx.diag("ScaleMismatch", sp, "${q}.from_decimal scale mismatch: expected ${dinfo.scale}, got ${sc}")
+                        }
+                    },
+                    Option.None => {
+                        ctx.diag("TypeMismatch", sp, "${q}.from_decimal expects a decimal value")
+                    },
+                }
+            }
+            ctx.record_narrowing(dinfo.name, fn_name)
+            return Option.Some(ctx.env.pool.mk_domain(dinfo.def, false))
+        }
+    }
+
+    Option.None
+}
+
+fn extract_int_arg_u8(ast: taut_syntax.Ast, eid: u32) -> u8 {
+    match ast.exprs[eid.to_u64()].kind {
+        taut_syntax.ExprKind.IntLit { raw } => {
+            let b: taut_base.BigInt = parse_big_or_zero(strip_underscores(raw))
+            let v: i64 = try { taut_base.BigInt.to_i64_checked(b)? } catch { std.Overflow => 0i64 }
+            if v >= 0i64 && v <= 255i64 { v.to_u8() } else { 0u8 }
+        },
+        _ => 0u8,
+    }
+}
+
+fn check_single_arg_ty(
+    mut ctx: CheckCtx,
+    args_sr: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+    want: TypeId,
+    fn_name: view str,
+) {
+    if args_sr.len != 1u32 {
+        ctx.diag("ArityMismatch", sp, "${fn_name} expects 1 argument, got ${args_sr.len}")
+        return
+    }
+    let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+    let got: TypeId = check_expr(mut ctx, a0.value, want)
+    let _ = ctx.check_assign(want, got, sp, fn_name)
+}
+
+fn check_pair_args_ty(
+    mut ctx: CheckCtx,
+    args_sr: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+    want0: TypeId,
+    want1: TypeId,
+    fn_name: view str,
+) {
+    if args_sr.len != 2u32 {
+        ctx.diag("ArityMismatch", sp, "${fn_name} expects 2 arguments, got ${args_sr.len}")
+        return
+    }
+    let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+    let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
+    let g0: TypeId = check_expr(mut ctx, a0.value, want0)
+    let g1: TypeId = check_expr(mut ctx, a1.value, want1)
+    let _ = ctx.check_assign(want0, g0, sp, fn_name)
+    let _ = ctx.check_assign(want1, g1, sp, fn_name)
+}
+
+fn check_array_fold(
+    mut ctx: CheckCtx,
+    args_sr: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+    expected: TypeId,
+) -> TypeId {
+    if args_sr.len < 3u32 {
+        ctx.diag("ArityMismatch", sp, "Array.fold expects (xs, init:, [invariant ...,] step:)")
+        return if expected.raw != NO_TYPE { expected } else { TY_NEVER }
+    }
+    let xs_arg: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+    let xs_ty: TypeId = check_expr(mut ctx, xs_arg.value, TypeId { raw: NO_TYPE })
+    let elem_ty: TypeId = match ctx.env.pool.kind(xs_ty) {
+        TypeKind.Array { elem } => elem,
+        _ => {
+            ctx.diag("TypeMismatch", sp, "Array.fold first argument must be an Array")
+            TY_NEVER
+        },
+    }
+    let acc_ty: TypeId = expected
+    let i: u32 = 1u32
+    while i < args_sr.len {
+        let a: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + i).to_u64()]
+        if a.kind == 1u8 && a.label != taut_syntax.NO_ID {
+            let lbl: view str = ctx.ast.idents[a.label.to_u64()].name
+            if lbl == "init" {
+                let it: TypeId = check_expr(mut ctx, a.value, acc_ty)
+                if acc_ty.raw == NO_TYPE {
+                    acc_ty = it
+                } else {
+                    let _ = ctx.check_assign(acc_ty, it, sp, "fold_init")
+                }
+            } else if lbl == "step" {
+                // Check lambda with (acc: acc_ty, item: elem_ty) -> acc_ty
+                let step_ty: TypeId = check_callback_2(mut ctx, a.value, acc_ty, elem_ty, acc_ty, sp, "fold_step")
+                if acc_ty.raw == NO_TYPE {
+                    acc_ty = step_ty
+                } else {
+                    let _ = ctx.check_assign(acc_ty, step_ty, sp, "fold_step")
+                }
+            }
+        } else if a.kind == 2u8 {
+            // Inline `invariant (i, acc) => bool`
+            ctx.in_contract = true
+            ctx.push_scope()
+            if a.inv_params.len >= 1u32 {
+                let p0: u32 = ctx.ast.id_pool[a.inv_params.start.to_u64()]
+                ctx.bind_local(ctx.ast.idents[p0.to_u64()].name, TY_INT, a.span)
+            }
+            if a.inv_params.len >= 2u32 {
+                let p1: u32 = ctx.ast.id_pool[(a.inv_params.start + 1u32).to_u64()]
+                ctx.bind_local(ctx.ast.idents[p1.to_u64()].name, if acc_ty.raw != NO_TYPE { acc_ty } else { TY_INT }, a.span)
+            }
+            let bty: TypeId = check_expr(mut ctx, a.value, TY_BOOL)
+            let _ = ctx.check_assign(TY_BOOL, bty, a.span, "fold_invariant")
+            ctx.pop_scope()
+            ctx.in_contract = false
+        }
+        i = i + 1u32
+    }
+    if acc_ty.raw == NO_TYPE { TY_UNIT } else { acc_ty }
+}
+
+fn check_callback_2(
+    mut ctx: CheckCtx,
+    expr_id: u32,
+    p0_ty: TypeId,
+    p1_ty: TypeId,
+    ret_hint: TypeId,
+    sp: taut_syntax.NodeSpan,
+    reason: view str,
+) -> TypeId {
+    match ctx.ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.Lambda { params, ret, body } => {
+            if params.len != 2u32 {
+                ctx.diag("ArityMismatch", sp, "Callback expects 2 parameters, got ${params.len}")
+                return TY_NEVER
+            }
+            ctx.push_scope()
+            let lp0: view taut_syntax.LambdaParam = ctx.ast.lambda_params[params.start.to_u64()]
+            let lp1: view taut_syntax.LambdaParam = ctx.ast.lambda_params[(params.start + 1u32).to_u64()]
+            // N1: never skip checking explicit lambda parameter annotations against supplied type!
+            if lp0.ty != taut_syntax.NO_ID && p0_ty.raw != NO_TYPE {
+                let ann0: TypeId = resolve_local_ty(mut ctx, lp0.ty)
+                let _ = ctx.check_assign(ann0, p0_ty, lp0.span, reason)
+            }
+            if lp1.ty != taut_syntax.NO_ID && p1_ty.raw != NO_TYPE {
+                let ann1: TypeId = resolve_local_ty(mut ctx, lp1.ty)
+                let _ = ctx.check_assign(ann1, p1_ty, lp1.span, reason)
+            }
+            ctx.bind_local(ctx.ast.idents[lp0.name.to_u64()].name, p0_ty, lp0.span)
+            ctx.bind_local(ctx.ast.idents[lp1.name.to_u64()].name, p1_ty, lp1.span)
+            let bty: TypeId = check_expr(mut ctx, body, ret_hint)
+            if ret != taut_syntax.NO_ID {
+                let r_ann: TypeId = resolve_local_ty(mut ctx, ret)
+                let _ = ctx.check_assign(r_ann, bty, sp, reason)
+            }
+            ctx.pop_scope()
+            bty
+        },
+        _ => {
+            let fty: TypeId = check_expr(mut ctx, expr_id, TypeId { raw: NO_TYPE })
+            match ctx.env.pool.kind(fty) {
+                TypeKind.Fn { params: fp, ret, fails: _, uses: _, regions: _ } => {
+                    if fp.len == 2u32 {
+                        let _ = ctx.check_assign(ctx.env.pool.id_at(fp, 0u32), p0_ty, sp, reason)
+                        let _ = ctx.check_assign(ctx.env.pool.id_at(fp, 1u32), p1_ty, sp, reason)
+                    }
+                    ret
+                },
+                _ => {
+                    ctx.diag("NonCallableType", sp, "Expected callback function")
+                    TY_NEVER
+                },
+            }
+        },
+    }
+}
+
+fn check_callback_1(
+    mut ctx: CheckCtx,
+    expr_id: u32,
+    p0_ty: TypeId,
+    ret_hint: TypeId,
+    sp: taut_syntax.NodeSpan,
+    reason: view str,
+) -> TypeId {
+    match ctx.ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.Lambda { params, ret, body } => {
+            if params.len != 1u32 {
+                ctx.diag("ArityMismatch", sp, "Callback expects 1 parameter, got ${params.len}")
+                return TY_NEVER
+            }
+            ctx.push_scope()
+            let lp0: view taut_syntax.LambdaParam = ctx.ast.lambda_params[params.start.to_u64()]
+            if lp0.ty != taut_syntax.NO_ID && p0_ty.raw != NO_TYPE {
+                let ann0: TypeId = resolve_local_ty(mut ctx, lp0.ty)
+                let _ = ctx.check_assign(ann0, p0_ty, lp0.span, reason)
+            }
+            ctx.bind_local(ctx.ast.idents[lp0.name.to_u64()].name, p0_ty, lp0.span)
+            let bty: TypeId = check_expr(mut ctx, body, ret_hint)
+            if ret != taut_syntax.NO_ID {
+                let r_ann: TypeId = resolve_local_ty(mut ctx, ret)
+                let _ = ctx.check_assign(r_ann, bty, sp, reason)
+            }
+            ctx.pop_scope()
+            bty
+        },
+        _ => {
+            let fty: TypeId = check_expr(mut ctx, expr_id, TypeId { raw: NO_TYPE })
+            match ctx.env.pool.kind(fty) {
+                TypeKind.Fn { params: fp, ret, fails: _, uses: _, regions: _ } => {
+                    if fp.len == 1u32 {
+                        let _ = ctx.check_assign(ctx.env.pool.id_at(fp, 0u32), p0_ty, sp, reason)
+                    }
+                    ret
+                },
+                _ => {
+                    ctx.diag("NonCallableType", sp, "Expected callback function")
+                    TY_NEVER
+                },
+            }
+        },
+    }
+}
+
+fn check_array_sum_by(
+    mut ctx: CheckCtx,
+    args_sr: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+    expected: TypeId,
+) -> TypeId {
+    if args_sr.len != 2u32 {
+        ctx.diag("ArityMismatch", sp, "Array.sum_by expects 2 arguments")
+        return TY_NEVER
+    }
+    let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+    let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
+    let xs_ty: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+    let elem_ty: TypeId = match ctx.env.pool.kind(xs_ty) {
+        TypeKind.Array { elem } => elem,
+        _ => TY_NEVER,
+    }
+    check_callback_1(mut ctx, a1.value, elem_ty, expected, sp, "sum_by")
+}
+
+fn check_array_prefix_sum_by(
+    mut ctx: CheckCtx,
+    args_sr: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+    expected: TypeId,
+) -> TypeId {
+    if args_sr.len != 3u32 {
+        ctx.diag("ArityMismatch", sp, "Array.prefix_sum_by expects 3 arguments")
+        return TY_NEVER
+    }
+    let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+    let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
+    let a2: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 2u32).to_u64()]
+    let xs_ty: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+    let it_ty: TypeId = check_expr(mut ctx, a1.value, TY_INT)
+    let _ = ctx.check_assign(TY_INT, it_ty, sp, "prefix_sum_by")
+    let elem_ty: TypeId = match ctx.env.pool.kind(xs_ty) {
+        TypeKind.Array { elem } => elem,
+        _ => TY_NEVER,
+    }
+    check_callback_1(mut ctx, a2.value, elem_ty, expected, sp, "prefix_sum_by")
+}
+
+fn check_array_map(
+    mut ctx: CheckCtx,
+    args_sr: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+    is_try: bool,
+) -> TypeId {
+    if args_sr.len != 2u32 {
+        ctx.diag("ArityMismatch", sp, "Array.map expects 2 arguments")
+        return TY_NEVER
+    }
+    let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+    let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
+    let xs_ty: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+    let elem_ty: TypeId = match ctx.env.pool.kind(xs_ty) {
+        TypeKind.Array { elem } => elem,
+        _ => TY_NEVER,
+    }
+    // Dual HOF error-variable disjointness: `Array.map` cannot swallow failing callbacks.
+    if !is_try {
+        match ctx.ast.exprs[a1.value.to_u64()].kind {
+            taut_syntax.ExprKind.Lambda { params: _, ret: _, body: _ } => {},
+            _ => {
+                let ft: TypeId = check_expr(mut ctx, a1.value, TypeId { raw: NO_TYPE })
+                match ctx.env.pool.kind(ft) {
+                    TypeKind.Fn { params: _, ret: _, fails, uses: _, regions: _ } => {
+                        if fails.len > 0u32 {
+                            ctx.diag("TypeMismatch", sp, "Array.map callback cannot fail; use Array.try_map")
+                        }
+                    },
+                    _ => {},
+                }
+            },
+        }
+    }
+    let rty: TypeId = check_callback_1(mut ctx, a1.value, elem_ty, TypeId { raw: NO_TYPE }, sp, "map")
+    ctx.env.pool.mk_array(rty)
+}
+
+fn check_array_build(
+    mut ctx: CheckCtx,
+    args_sr: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+    expected: TypeId,
+) -> TypeId {
+    if args_sr.len != 1u32 {
+        ctx.diag("ArityMismatch", sp, "Array.build expects 1 callback argument")
+        return TY_NEVER
+    }
+    let elem_ty: TypeId = match expected.raw != NO_TYPE {
+        true => match ctx.env.pool.kind(expected) {
+            TypeKind.Array { elem } => elem,
+            _ => ctx.env.pool.mk_type_var("_build_elem", true),
+        },
+        false => ctx.env.pool.mk_type_var("_build_elem", true),
+    }
+    let reg: u32 = ctx.alloc_region()
+    let bty: TypeId = ctx.env.pool.mk_array_builder(elem_ty, reg)
+    let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+    let _ = check_callback_1(mut ctx, a0.value, bty, TY_UNIT, sp, "build")
+    // Verify the finished Array element type does not capture this builder's region `reg` (H8).
+    let elem_regs: RegionSetId = collect_ty_regions(mut ctx.env.pool, elem_ty)
+    let elem_nom: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, elem_ty)
+    let all_elem_regs: RegionSetId = ctx.env.pool.union_regions(elem_regs, elem_nom)
+    if region_set_has_gt(ctx.env.pool, all_elem_regs, reg - 1u32) {
+        ctx.diag("TypeMismatch", sp, "ArrayBuilder region cannot escape through Array.build return element")
+    }
+    ctx.env.pool.mk_array(elem_ty)
+}
+
+fn resolve_local_ty(mut ctx: CheckCtx, ty_id: u32) -> TypeId {
+    let tps: Vec<str> = Vec.new()
+    let tvars: Vec<TypeId> = Vec.new()
+    let file: str = ctx.file.clone()
+    resolve_type_node(mut ctx.env, ctx.ast, ctx.mod_idx, file, ty_id, mut tps, mut tvars, false)
+}
+
+pub fn check_call_expr(
+    mut ctx: CheckCtx,
+    callee: u32,
+    args_sr: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+    expected: TypeId,
+) -> TypeId {
+    // 1. Check built-in `Qualifier.fn(...)` calls (`Text.*`, `Array.*`, `Decimal.*`, `Domain.from_*`).
+    match ctx.ast.exprs[callee.to_u64()].kind {
+        taut_syntax.ExprKind.Field { target, field } => {
+            let fn_nm: str = ctx.ast.idents[field.to_u64()].name.clone()
+            let qual_opt: Option<str> = match ctx.ast.exprs[target.to_u64()].kind {
+                taut_syntax.ExprKind.Var { name } => Option.Some(ctx.ast.idents[name.to_u64()].name.clone()),
+                taut_syntax.ExprKind.PathExpr { path } => Option.Some(taut_syntax.Ast.path_str(ctx.ast, path)),
+                _ => Option.None,
+            }
+            match qual_opt {
+                Option.Some(qual) => {
+                    match check_builtin_call(mut ctx, qual, fn_nm, args_sr, sp, expected) {
+                        Option.Some(res) => return res,
+                        Option.None => {},
+                    }
+                    // Check method-style `b.push(item)` on `ArrayBuilder`.
+                    if fn_nm == "push" {
+                        match ctx.lookup_local(qual) {
+                            Option.Some(lt) => {
+                                match ctx.env.pool.kind(lt) {
+                                    TypeKind.ArrayBuilder { elem, reg } => {
+                                        if args_sr.len != 1u32 {
+                                            ctx.diag("ArityMismatch", sp, "ArrayBuilder.push expects 1 argument")
+                                            return TY_UNIT
+                                        }
+                                        let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+                                        let item_ty: TypeId = check_expr(mut ctx, a0.value, elem)
+                                        let _ = ctx.check_assign(elem, item_ty, a0.span, "builder_push")
+                                        let sink_regs: RegionSetId = collect_sink_regions(mut ctx.env.pool, lt)
+                                        let item_regs: RegionSetId = collect_ty_regions(mut ctx.env.pool, item_ty)
+                                        let item_nom: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, item_ty)
+                                        let all_item_regs: RegionSetId = ctx.env.pool.union_regions(item_regs, item_nom)
+                                        let b_reg_set: RegionSetId = region_set_from_single(mut ctx.env.pool, reg)
+                                        let all_sink: RegionSetId = ctx.env.pool.union_regions(b_reg_set, sink_regs)
+                                        if region_set_has_inner_than(ctx.env.pool, all_item_regs, all_sink) {
+                                            ctx.diag("TypeMismatch", sp, "Cannot push closure capturing an inner ArrayBuilder into an outer ArrayBuilder")
+                                        }
+                                        return TY_UNIT
+                                    },
+                                    _ => {},
+                                }
+                            },
+                            Option.None => {},
+                        }
+                    }
+                    // Check user module `Mod.fn(...)` or local `fn`.
+                    let segs: Vec<str> = Vec.new()
+                    segs.push(qual)
+                    segs.push(fn_nm)
+                    let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, segs)
+                    if lk.found && !lk.is_private && lk.kind == DECL_KIND_FN {
+                        let finfo: FnInfo = ctx.env.fns[lk.idx.to_u64()]
+                        return check_user_fn_call(mut ctx, finfo, args_sr, sp)
+                    }
+                },
+                Option.None => {},
+            }
+        },
+        taut_syntax.ExprKind.Var { name } => {
+            let nm: str = ctx.ast.idents[name.to_u64()].name.clone()
+            let segs: Vec<str> = Vec.new()
+            segs.push(nm.clone())
+            let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, segs)
+            if lk.found && lk.kind == DECL_KIND_FN {
+                let finfo: FnInfo = ctx.env.fns[lk.idx.to_u64()]
+                return check_user_fn_call(mut ctx, finfo, args_sr, sp)
+            }
+            // Check ADT / Error tuple constructor call `Some(1)`, `Ok(...)`, `Fail(...)`.
+            if nm == "Ok" && ctx.in_ensures {
+                if args_sr.len == 1u32 {
+                    let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+                    let t0: TypeId = check_expr(mut ctx, a0.value, ctx.outcome_ok_ty)
+                    let _ = ctx.check_assign(ctx.outcome_ok_ty, t0, sp, "Ok")
+                }
+                return ctx.outcome_ty
+            }
+            if nm == "Fail" && ctx.in_ensures {
+                if args_sr.len == 1u32 {
+                    let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+                    let t0: TypeId = check_expr(mut ctx, a0.value, ctx.outcome_err_ty)
+                    let _ = t0
+                }
+                return ctx.outcome_ty
+            }
+            match check_ctor_call(mut ctx, nm, args_sr, sp, expected) {
+                Option.Some(rt) => return rt,
+                Option.None => {},
+            }
+        },
+        taut_syntax.ExprKind.PathExpr { path } => {
+            let segs: Vec<str> = path_to_segs(ctx.ast, path)
+            // Handle `Ok(...)` / `Fail(...)` inside `ensures` (parser emits `PathExpr` for uppercase ctors!).
+            if segs.len() == 1u64 {
+                let nm: str = segs[0u64].clone()
+                if nm == "Ok" && ctx.in_ensures {
+                    if args_sr.len == 1u32 {
+                        let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+                        let t0: TypeId = check_expr(mut ctx, a0.value, ctx.outcome_ok_ty)
+                        let _ = ctx.check_assign(ctx.outcome_ok_ty, t0, sp, "Ok")
+                    }
+                    return ctx.outcome_ty
+                }
+                if nm == "Fail" && ctx.in_ensures {
+                    if args_sr.len == 1u32 {
+                        let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+                        let _ = check_expr(mut ctx, a0.value, ctx.outcome_err_ty)
+                    }
+                    return ctx.outcome_ty
+                }
+            }
+            if segs.len() == 2u64 {
+                match check_builtin_call(mut ctx, segs[0u64], segs[1u64], args_sr, sp, expected) {
+                    Option.Some(res) => return res,
+                    Option.None => {},
+                }
+            }
+            let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, segs)
+            if lk.found && !lk.is_private && lk.kind == DECL_KIND_FN {
+                let finfo: FnInfo = ctx.env.fns[lk.idx.to_u64()]
+                return check_user_fn_call(mut ctx, finfo, args_sr, sp)
+            }
+            if segs.len() >= 1u64 {
+                let last_nm: str = segs[segs.len() - 1u64].clone()
+                match check_ctor_call(mut ctx, last_nm, args_sr, sp, expected) {
+                    Option.Some(rt) => return rt,
+                    Option.None => {},
+                }
+            }
+        },
+        _ => {},
+    }
+
+    // Fallback: first-class callable expression.
+    let fty: TypeId = check_expr(mut ctx, callee, TypeId { raw: NO_TYPE })
+    match ctx.env.pool.kind(fty) {
+        TypeKind.Fn { params, ret, fails: _, uses: _, regions } => {
+            if args_sr.len != params.len {
+                ctx.diag("ArityMismatch", sp, "Expected ${params.len} argument(s), got ${args_sr.len}")
+            }
+            let i: u32 = 0u32
+            while i < args_sr.len && i < params.len {
+                let a: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + i).to_u64()]
+                let pty: TypeId = ctx.env.pool.id_at(params, i)
+                let aty: TypeId = check_expr(mut ctx, a.value, pty)
+                let _ = ctx.check_assign(pty, aty, a.span, "call")
+                i = i + 1u32
+            }
+            if regions.raw != 0u32 {
+                propagate_regions_into_ty(mut ctx.env.pool, ret, regions)
+            } else {
+                ret
+            }
+        },
+        TypeKind.Never => TY_NEVER,
+        _ => {
+            let fs: str = format_type(ctx.env.pool, ctx.env.interner, fty)
+            ctx.diag("NonCallableType", sp, "Expression of type '${fs}' is not callable")
+            TY_NEVER
+        },
+    }
+}
+
+fn check_ctor_call(
+    mut ctx: CheckCtx,
+    ctor_name: view str,
+    args_sr: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+    _expected: TypeId,
+) -> Option<TypeId> {
+    let m: view ModuleEnv = ctx.env.modules[ctx.mod_idx.to_u64()]
+    // Check ADT tuple constructors in current module
+    let ai: u64 = 0u64
+    while ai < m.adt_ids.len() {
+        let ad: view AdtInfo = ctx.env.adts[m.adt_ids[ai].to_u64()]
+        let vi: u64 = 0u64
+        while vi < ad.variants.len() {
+            let v: view VariantInfo = ad.variants[vi]
+            if v.name == ctor_name && v.is_tuple {
+                if args_sr.len.to_u64() != v.tuple_types.len() {
+                    ctx.diag("ArityMismatch", sp, "Constructor '${ctor_name}' expects ${v.tuple_types.len()} argument(s), got ${args_sr.len}")
+                }
+                let adef: DefId = ad.def
+                let is_open: bool = ad.is_open
+                let ttys: Vec<TypeId> = Vec.new()
+                let k: u64 = 0u64
+                while k < v.tuple_types.len() { ttys.push(v.tuple_types[k]); k = k + 1u64 }
+                let i: u32 = 0u32
+                while i < args_sr.len && i.to_u64() < ttys.len() {
+                    let a: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + i).to_u64()]
+                    let aty: TypeId = check_expr(mut ctx, a.value, ttys[i.to_u64()])
+                    let _ = ctx.check_assign(ttys[i.to_u64()], aty, a.span, "ctor")
+                    i = i + 1u32
+                }
+                let empty_args: Vec<TypeId> = Vec.new()
+                return Option.Some(ctx.env.pool.mk_adt(adef, empty_args.view_of(), is_open))
+            }
+            vi = vi + 1u64
+        }
+        ai = ai + 1u64
+    }
+    // Check Error tuple constructors
+    let ei: u64 = 0u64
+    while ei < m.error_ids.len() {
+        let er: view ErrorInfo = ctx.env.errors[m.error_ids[ei].to_u64()]
+        let vi: u64 = 0u64
+        while vi < er.variants.len() {
+            let v: view VariantInfo = er.variants[vi]
+            if v.name == ctor_name && v.is_tuple {
+                let edef: DefId = er.def
+                let ttys: Vec<TypeId> = Vec.new()
+                let k: u64 = 0u64
+                while k < v.tuple_types.len() { ttys.push(v.tuple_types[k]); k = k + 1u64 }
+                let i: u32 = 0u32
+                while i < args_sr.len && i.to_u64() < ttys.len() {
+                    let a: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + i).to_u64()]
+                    let aty: TypeId = check_expr(mut ctx, a.value, ttys[i.to_u64()])
+                    let _ = ctx.check_assign(ttys[i.to_u64()], aty, a.span, "error_ctor")
+                    i = i + 1u32
+                }
+                return Option.Some(ctx.env.pool.mk_error(edef))
+            }
+            vi = vi + 1u64
+        }
+        ei = ei + 1u64
+    }
+    Option.None
+}
+
+fn ty_has_type_var(pool: TypePool, ty: TypeId) -> bool {
+    match pool.kind(ty) {
+        TypeKind.TypeVar { id: _, is_infer: _ } => true,
+        TypeKind.Array { elem } => ty_has_type_var(pool, elem),
+        TypeKind.ArrayBuilder { elem, reg: _ } => ty_has_type_var(pool, elem),
+        TypeKind.Secret { inner } => ty_has_type_var(pool, inner),
+        TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if ty_has_type_var(pool, pool.id_at(elems, i)) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Struct { def: _, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_has_type_var(pool, pool.id_at(args, i)) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Adt { def: _, args, is_open: _ } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_has_type_var(pool, pool.id_at(args, i)) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Fn { params, ret, fails: _, uses: _, regions: _ } => {
+            let i: u32 = 0u32
+            while i < params.len {
+                if ty_has_type_var(pool, pool.id_at(params, i)) { return true }
+                i = i + 1u32
+            }
+            ty_has_type_var(pool, ret)
+        },
+        _ => false,
+    }
+}
+
+fn check_user_fn_call(
+    mut ctx: CheckCtx,
+    finfo: FnInfo,
+    args_sr: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+) -> TypeId {
+    // Capture & clear `in_try_prop` immediately so `?` applies ONLY to this call, not nested arg calls!
+    let direct_try_prop: bool = ctx.in_try_prop
+    ctx.in_try_prop = false
+    if args_sr.len.to_u64() != finfo.param_names.len() {
+        ctx.diag("ArityMismatch", sp, "Function '${finfo.name}' expects ${finfo.param_names.len()} argument(s), got ${args_sr.len}")
+    }
+    let subst: SubstMap = SubstMap.new()
+    let arg_tys: Vec<TypeId> = Vec.with_capacity(args_sr.len.to_u64())
+    let i: u32 = 0u32
+    while i < args_sr.len && i.to_u64() < finfo.param_names.len() {
+        let a: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + i).to_u64()]
+        let want_name: view str = finfo.param_names[i.to_u64()]
+        let is_pos: bool = finfo.param_positional[i.to_u64()]
+        if a.kind == 0u8 && !is_pos {
+            ctx.diag("MissingArgumentLabel", a.span, "Parameter '${want_name}' of '${finfo.name}' requires named argument label '${want_name}:'")
+        } else if a.kind == 1u8 && a.label != taut_syntax.NO_ID {
+            let got_lbl: view str = ctx.ast.idents[a.label.to_u64()].name
+            if got_lbl != want_name {
+                ctx.diag("ArgumentOrderOrLabelMismatch", a.span, "Expected argument label '${want_name}:', got '${got_lbl}:'")
+            }
+        }
+        let pty: TypeId = finfo.param_types[i.to_u64()]
+        let aty: TypeId = check_expr(mut ctx, a.value, pty)
+        arg_tys.push(aty)
+        if !ty_has_type_var(ctx.env.pool, pty) {
+            let _ = ctx.check_assign(pty, aty, a.span, "arg")
+        } else {
+            // Track S5 symmetric domain narrowing when joining `D` and `D~` across generic args.
+            match ctx.env.pool.kind(pty) {
+                TypeKind.TypeVar { id, is_infer: _ } => {
+                    match subst.get(id) {
+                        Option.Some(prev_ty) => {
+                            match ctx.env.pool.kind(prev_ty) {
+                                TypeKind.Domain { def: pd, unnarrowed: pu } => {
+                                    match ctx.env.pool.kind(aty) {
+                                        TypeKind.Domain { def: ad, unnarrowed: au } => {
+                                            if pd.raw == ad.raw && pu != au {
+                                                ctx.record_narrowing(ctx.env.pool.def_name(pd), "generic_join")
+                                            }
+                                        },
+                                        _ => {},
+                                    }
+                                },
+                                _ => {},
+                            }
+                        },
+                        Option.None => {},
+                    }
+                },
+                _ => {},
+            }
+            if !unify_generic(mut ctx.env.pool, pty, aty, mut subst, true) {
+                let ps: str = format_type(ctx.env.pool, ctx.env.interner, pty)
+                let as_s: str = format_type(ctx.env.pool, ctx.env.interner, aty)
+                ctx.diag("TypeMismatch", a.span, "Cannot unify argument type '${as_s}' with parameter type '${ps}' in call to '${finfo.name}'")
+            }
+        }
+        i = i + 1u32
+    }
+    // Enforce `where` trait bounds on substituted generic type parameters.
+    let wi: u64 = 0u64
+    while wi < finfo.where_var_names.len() {
+        let wn: view str = finfo.where_var_names[wi]
+        let wbits: u8 = finfo.where_bits[wi]
+        let matched_ty: Option<TypeId> = Option.None
+        let pi: u64 = 0u64
+        while pi < finfo.param_types.len() && matched_ty.is_none() {
+            matched_ty = find_subst_for_var_name(ctx.env.pool, finfo.param_types[pi], wn, subst)
+            pi = pi + 1u64
+        }
+        match matched_ty {
+            Option.Some(sty) => {
+                if (wbits & BOUND_EQ) != 0u8 {
+                    let r = check_trait(ctx.env.pool, ctx.env.payloads, sty, BuiltinTrait.Eq, ctx.where_bounds)
+                    if r != TraitCheckResult.Ok { ctx.diag(TraitCheckResult.error_code(r), sp, "Type argument for '${wn}' in '${finfo.name}' must satisfy Eq") }
+                }
+                if (wbits & BOUND_ORD) != 0u8 {
+                    let r = check_trait(ctx.env.pool, ctx.env.payloads, sty, BuiltinTrait.Ord, ctx.where_bounds)
+                    if r != TraitCheckResult.Ok { ctx.diag(TraitCheckResult.error_code(r), sp, "Type argument for '${wn}' in '${finfo.name}' must satisfy Ord") }
+                }
+                if (wbits & BOUND_HASH) != 0u8 {
+                    let r = check_trait(ctx.env.pool, ctx.env.payloads, sty, BuiltinTrait.Hash, ctx.where_bounds)
+                    if r != TraitCheckResult.Ok { ctx.diag(TraitCheckResult.error_code(r), sp, "Type argument for '${wn}' in '${finfo.name}' must satisfy Hash") }
+                }
+                if (wbits & BOUND_DEBUG) != 0u8 {
+                    let r = check_trait(ctx.env.pool, ctx.env.payloads, sty, BuiltinTrait.Debug, ctx.where_bounds)
+                    if r != TraitCheckResult.Ok { ctx.diag(TraitCheckResult.error_code(r), sp, "Type argument for '${wn}' in '${finfo.name}' must satisfy Debug") }
+                }
+            },
+            Option.None => {},
+        }
+        wi = wi + 1u64
+    }
+    // Enforce inner/outer ArrayBuilder region argument exclusion (#208 / #214 / #214b).
+    match assert_no_inner_outer_region_args(mut ctx.env.pool, arg_tys.view_of()) {
+        Option.Some(msg) => ctx.diag("TypeMismatch", sp, msg),
+        Option.None => {},
+    }
+    // Contracts must be pure (zero capabilities).
+    if ctx.in_contract && finfo.uses_names.len() > 0u64 {
+        ctx.diag("ImpureContractExpr", sp, "Cannot call impure function '${finfo.name}' inside a contract clause")
+    }
+    // Check `fails` propagation (`?` or `try/catch` required outside contracts, and error must be in caller's `fails`).
+    if !ctx.in_contract && finfo.fails_names.len() > 0u64 {
+        if !direct_try_prop && !ctx.in_try_catch {
+            ctx.diag("UnhandledFailure", sp, "Call to '${finfo.name}' can fail; handle with '?' or 'try ... catch'")
+        } else if direct_try_prop && !ctx.in_try_catch {
+            let fei: u64 = 0u64
+            while fei < finfo.fails_names.len() {
+                let err_nm: view str = finfo.fails_names[fei]
+                if !ctx.is_error_in_current_fails(err_nm) {
+                    ctx.diag("UnhandledFailure", sp, "Propagated error '${err_nm}' is not declared in '${ctx.current_fn_name}' fails clause")
+                }
+                fei = fei + 1u64
+            }
+        }
+    }
+    // Check `uses` capability subset — omitted `uses` means pure `uses {}`!
+    if !ctx.in_contract {
+        let ui: u64 = 0u64
+        while ui < finfo.uses_names.len() {
+            let req_cap: view str = finfo.uses_names[ui]
+            if !ctx.has_capability(req_cap) {
+                ctx.diag("MissingCapability", sp, "Calling '${finfo.name}' requires capability '${req_cap}' in 'uses'")
+            }
+            ui = ui + 1u64
+        }
+    }
+    // Return substituted return type.
+    substitute_ty(mut ctx.env.pool, finfo.ret_type, subst)
+}
+
+fn find_subst_for_var_name(
+    pool: TypePool,
+    ty: TypeId,
+    want_name: view str,
+    subst: SubstMap,
+) -> Option<TypeId> {
+    match pool.kind(ty) {
+        TypeKind.TypeVar { id, is_infer: _ } => {
+            if pool.var_name(id) == want_name {
+                return subst.get(id)
+            }
+            Option.None
+        },
+        TypeKind.Array { elem } => find_subst_for_var_name(pool, elem, want_name, subst),
+        TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                let r = find_subst_for_var_name(pool, pool.id_at(elems, i), want_name, subst)
+                if r.is_some() { return r }
+                i = i + 1u32
+            }
+            Option.None
+        },
+        TypeKind.Struct { def: _, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                let r = find_subst_for_var_name(pool, pool.id_at(args, i), want_name, subst)
+                if r.is_some() { return r }
+                i = i + 1u32
+            }
+            Option.None
+        },
+        TypeKind.Adt { def: _, args, is_open: _ } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                let r = find_subst_for_var_name(pool, pool.id_at(args, i), want_name, subst)
+                if r.is_some() { return r }
+                i = i + 1u32
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+/// Checks `left |> right` by supplying `left`'s type as the first argument to `right`.
+pub fn check_pipe_call(
+    mut ctx: CheckCtx,
+    left: u32,
+    right: u32,
+    sp: taut_syntax.NodeSpan,
+    expected: TypeId,
+) -> TypeId {
+    let lty: TypeId = check_expr(mut ctx, left, TypeId { raw: NO_TYPE })
+    let _ = expected
+    let rkind: taut_syntax.ExprKind = ctx.ast.exprs[right.to_u64()].kind
+    match rkind {
+        taut_syntax.ExprKind.Call { callee, args, trailing_block: _ } => {
+            // Check builtin 1-arg or user fn with `lty` prepended as arg 0.
+            let ckind: taut_syntax.ExprKind = ctx.ast.exprs[callee.to_u64()].kind
+            match ckind {
+                taut_syntax.ExprKind.Field { target, field } => {
+                    let fn_nm: str = ctx.ast.idents[field.to_u64()].name.clone()
+                    let qual_opt: Option<str> = match ctx.ast.exprs[target.to_u64()].kind {
+                        taut_syntax.ExprKind.Var { name } => Option.Some(ctx.ast.idents[name.to_u64()].name.clone()),
+                        taut_syntax.ExprKind.PathExpr { path } => Option.Some(taut_syntax.Ast.path_str(ctx.ast, path)),
+                        _ => Option.None,
+                    }
+                    match qual_opt {
+                        Option.Some(qual) => {
+                            let q: view str = if qual.starts_with("Core.") { qual[5u64..qual.len()] } else { qual }
+                            if q == "Array" && fn_nm == "len" && args.len == 0u32 {
+                                return TY_INT
+                            }
+                            if q == "Array" && fn_nm == "map" && args.len == 1u32 {
+                                let elem_ty: TypeId = match ctx.env.pool.kind(lty) {
+                                    TypeKind.Array { elem } => elem,
+                                    _ => TY_NEVER,
+                                }
+                                let a0: view taut_syntax.CallArg = ctx.ast.call_args[args.start.to_u64()]
+                                let rty: TypeId = check_callback_1(mut ctx, a0.value, elem_ty, TypeId { raw: NO_TYPE }, sp, "map")
+                                return ctx.env.pool.mk_array(rty)
+                            }
+                        },
+                        Option.None => {},
+                    }
+                },
+                _ => {},
+            }
+            let rty: TypeId = check_expr(mut ctx, right, expected)
+            rty
+        },
+        _ => {
+            let fty: TypeId = check_expr(mut ctx, right, TypeId { raw: NO_TYPE })
+            match ctx.env.pool.kind(fty) {
+                TypeKind.Fn { params, ret, fails: _, uses: _, regions: _ } => {
+                    if params.len != 1u32 {
+                        ctx.diag("ArityMismatch", sp, "Pipe target expects ${params.len} argument(s), pipe supplies 1")
+                    } else {
+                        let _ = ctx.check_assign(ctx.env.pool.id_at(params, 0u32), lty, sp, "pipe")
+                    }
+                    ret
+                },
+                TypeKind.Never => TY_NEVER,
+                _ => {
+                    ctx.diag("InvalidPipeTarget", sp, "Right-hand side of '|>' is not callable")
+                    TY_NEVER
+                },
+            }
+        },
+    }
+}

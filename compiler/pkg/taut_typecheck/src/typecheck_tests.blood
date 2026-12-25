@@ -167,3 +167,288 @@ test "#298 generic nominal trait substitution and Fn fails/uses unification" {
     assert !unify_generic(mut pool, f1, f2, mut sub, true)
     assert !unify_generic(mut pool, f1, f3, mut sub, true)
 }
+
+test "#303 nested compound generic trait substitution Outer(Inner(Array(a)))" {
+    let pool = TypePool.new()
+    let payloads = NominalPayloadTable.new()
+    let empty_bounds: std.Map<u32, u8> = std.Map.new()
+
+    let inner_def = pool.register_def("Demo.Inner")
+    let outer_def = pool.register_def("Demo.Outer")
+    let tv_inner = pool.mk_type_var("b", false)
+    let tv_outer = pool.mk_type_var("a", false)
+    let inner_id: u32 = match pool.kind(tv_inner) { TypeKind.TypeVar { id, .. } => id, _ => 0u32 }
+    let outer_id: u32 = match pool.kind(tv_outer) { TypeKind.TypeVar { id, .. } => id, _ => 0u32 }
+
+    let inner_fields: Vec<TypeId> = Vec.new()
+    inner_fields.push(tv_inner)
+    let inner_pids: Vec<u32> = Vec.new()
+    inner_pids.push(inner_id)
+    payloads.struct_fields.insert(inner_def.raw, move inner_fields)
+    payloads.struct_param_ids.insert(inner_def.raw, move inner_pids)
+
+    let outer_fields: Vec<TypeId> = Vec.new()
+    let inner_of_arr = pool.mk_struct(inner_def, [pool.mk_array(tv_outer)])
+    outer_fields.push(inner_of_arr)
+    let outer_pids: Vec<u32> = Vec.new()
+    outer_pids.push(outer_id)
+    payloads.struct_fields.insert(outer_def.raw, move outer_fields)
+    payloads.struct_param_ids.insert(outer_def.raw, move outer_pids)
+
+    let outer_int = pool.mk_struct(outer_def, [TY_INT])
+    let outer_f64 = pool.mk_struct(outer_def, [TY_FLOAT64])
+    let outer_sec = pool.mk_struct(outer_def, [pool.mk_secret(TY_TEXT)])
+
+    assert check_trait(pool, payloads, outer_int, BuiltinTrait.Eq, empty_bounds) == TraitCheckResult.Ok
+    assert check_trait(pool, payloads, outer_f64, BuiltinTrait.Eq, empty_bounds) == TraitCheckResult.ErrNonEq
+    assert check_trait(pool, payloads, outer_sec, BuiltinTrait.Eq, empty_bounds) == TraitCheckResult.ErrNonEq
+}
+
+test "#303 regions: implicit region 0, inner/outer sink check, fail payload, and 60-level DAG" {
+    let pool = TypePool.new()
+    let payloads = NominalPayloadTable.new()
+
+    // Outer builder (region 0) and inner builder (region 1)
+    let outer_b = pool.mk_array_builder(TY_INT, 0u32)
+    let inner_b = pool.mk_array_builder(TY_INT, 1u32)
+    let r0 = region_set_from_single(mut pool, 0u32)
+    let r1 = region_set_from_single(mut pool, 1u32)
+    let fn_inner = pool.mk_fn([], TY_UNIT, [], [], r1)
+    let fn_outer = pool.mk_fn([fn_inner], TY_UNIT, [], [], r0)
+    let fn_pure = pool.mk_fn([], TY_INT, [], [], RegionSetId { raw: 0u32 })
+
+    // #214: exp == act with implicit region 0 preserves region 0!
+    let merged_same = merge_regions_into_expected(mut pool, outer_b, outer_b)
+    assert collect_ty_regions(mut pool, merged_same).raw != 0u32
+
+    // #214: joining outer_b (reg 0) and inner_b (reg 1) preserves reg 0 AND retains both {0, 1}
+    let joined_ab = join_branch_regions(mut pool, outer_b, inner_b)
+    let joined_reg: u32 = match pool.kind(joined_ab) { TypeKind.ArrayBuilder { reg, .. } => reg, _ => 99u32 }
+    assert joined_reg == 0u32
+    let joined_rs = collect_sink_regions(mut pool, joined_ab)
+    assert region_set_has_gt(pool, joined_rs, 0u32)
+    assert assert_no_inner_outer_region_args(mut pool, [joined_ab, outer_b]) is .Some(_)
+    assert assert_no_inner_outer_region_args(mut pool, [joined_ab, TY_INT]) is .None
+
+    // Inner-region closure alongside outer-region sink MUST fail!
+    assert assert_no_inner_outer_region_args(mut pool, [fn_inner, fn_outer]) is .Some(_)
+    assert assert_no_inner_outer_region_args(mut pool, [outer_b, fn_inner]) is .Some(_)
+    // Pure closure (no region) alongside outer sink is SAFE!
+    assert assert_no_inner_outer_region_args(mut pool, [fn_pure, outer_b]) is .None
+
+    // Error carrying a Fn payload can carry region payloads; simple error cannot
+    let simple_err = pool.register_def("Demo.SimpleErr")
+    let bad_err = pool.register_def("Demo.BadErr")
+    let bad_ps: Vec<TypeId> = Vec.new()
+    bad_ps.push(fn_pure)
+    payloads.error_payloads.insert(bad_err.raw, move bad_ps)
+    assert !error_can_carry_region_payload(pool, payloads, simple_err)
+    assert error_can_carry_region_payload(pool, payloads, bad_err)
+
+    // 60-level shared tuple DAG stays O(V+E)
+    let cur = TY_INT
+    let i: u32 = 0u32
+    while i < 60u32 {
+        cur = pool.mk_tuple([cur, cur])
+        i = i + 1u32
+    }
+    let sink_res = collect_sink_regions(mut pool, cur)
+    assert region_set_is_empty(sink_res)
+}
+
+test "#303 patterns: closed ADT wildcard ban, exhaustiveness, unreachable, or-patterns, rest sites" {
+    let pool = TypePool.new()
+    let payloads = NominalPayloadTable.new()
+    let opt_def = pool.register_def("Demo.Opt")
+    let box_def = pool.register_def("Demo.ClosedBox")
+    let opt_ty = pool.mk_adt(opt_def, [], false)
+    let box_ty = pool.mk_struct(box_def, [])
+
+    let box_fs: Vec<TypeId> = Vec.new()
+    box_fs.push(opt_ty)
+    payloads.struct_fields.insert(box_def.raw, move box_fs)
+
+    let closed_tbl = compute_closed_sum_fixpoint(pool, payloads)
+    assert ty_contains_closed_sum(pool, closed_tbl, opt_ty)
+    assert ty_contains_closed_sum(pool, closed_tbl, box_ty)
+
+    let v_none = MatchVariantSpec {
+        owner_def: opt_def,
+        variant_idx: 0u32,
+        name: "None",
+        is_tuple: false,
+        is_record: false,
+        tuple_types: Vec.new(),
+        field_names: Vec.new(),
+        field_types: Vec.new(),
+    }
+    let some_ts: Vec<TypeId> = Vec.new()
+    some_ts.push(TY_INT)
+    let v_some = MatchVariantSpec {
+        owner_def: opt_def,
+        variant_idx: 1u32,
+        name: "Some",
+        is_tuple: true,
+        is_record: false,
+        tuple_types: some_ts,
+        field_names: Vec.new(),
+        field_types: Vec.new(),
+    }
+    let vs: Vec<MatchVariantSpec> = Vec.new()
+    vs.push(v_none)
+    vs.push(v_some)
+
+    // 1. Wildcard on closed ADT -> WildcardOnAdtForbidden
+    let tp1 = DecisionTreePool.new()
+    let wild_arms: Vec<SimplePat> = Vec.new()
+    wild_arms.push(SimplePat { kind: SimplePatKind.Wildcard, line: 1u32, col: 1u32 })
+    let r1 = compile_simple_match(pool, closed_tbl, mut tp1, opt_ty, wild_arms.view_of(), vs.view_of(), 1u32, 1u32)
+    assert r1.diagnostics.len() >= 1u64
+    assert r1.diagnostics[0].code == "WildcardOnAdtForbidden"
+
+    // 2. Missing variant -> NonExhaustiveMatch
+    let tp2 = DecisionTreePool.new()
+    let miss_arms: Vec<SimplePat> = Vec.new()
+    miss_arms.push(SimplePat {
+        kind: SimplePatKind.Ctor { name: "None", args: Vec.new(), field_names: Vec.new(), field_pats: Vec.new(), has_rest: false },
+        line: 1u32,
+        col: 1u32,
+    })
+    let r2 = compile_simple_match(pool, closed_tbl, mut tp2, opt_ty, miss_arms.view_of(), vs.view_of(), 1u32, 1u32)
+    assert r2.diagnostics.len() == 1u64
+    assert r2.diagnostics[0].code == "NonExhaustiveMatch"
+
+    // 3. Exhaustive closed ADT match -> 0 diagnostics!
+    let tp3 = DecisionTreePool.new()
+    let ok_arms: Vec<SimplePat> = Vec.new()
+    ok_arms.push(SimplePat {
+        kind: SimplePatKind.Ctor { name: "None", args: Vec.new(), field_names: Vec.new(), field_pats: Vec.new(), has_rest: false },
+        line: 1u32,
+        col: 1u32,
+    })
+    let some_args: Vec<SimplePat> = Vec.new()
+    some_args.push(SimplePat { kind: SimplePatKind.Var { name: "x" }, line: 2u32, col: 6u32 })
+    ok_arms.push(SimplePat {
+        kind: SimplePatKind.Ctor { name: "Some", args: some_args, field_names: Vec.new(), field_pats: Vec.new(), has_rest: false },
+        line: 2u32,
+        col: 1u32,
+    })
+    let r3 = compile_simple_match(pool, closed_tbl, mut tp3, opt_ty, ok_arms.view_of(), vs.view_of(), 1u32, 1u32)
+    assert r3.diagnostics.len() == 0u64
+
+    // 4. Overlapping or-pattern alternative -> OverlappingOrPattern
+    let tp4 = DecisionTreePool.new()
+    let ov_alts: Vec<SimplePat> = Vec.new()
+    ov_alts.push(SimplePat { kind: SimplePatKind.Bool { val: true }, line: 1u32, col: 1u32 })
+    ov_alts.push(SimplePat { kind: SimplePatKind.Bool { val: true }, line: 1u32, col: 8u32 })
+    let ov_arms: Vec<SimplePat> = Vec.new()
+    ov_arms.push(SimplePat { kind: SimplePatKind.Or { alts: ov_alts }, line: 1u32, col: 1u32 })
+    ov_arms.push(SimplePat { kind: SimplePatKind.Bool { val: false }, line: 2u32, col: 1u32 })
+    let r4 = compile_simple_match(pool, closed_tbl, mut tp4, TY_BOOL, ov_arms.view_of(), [], 1u32, 1u32)
+    assert r4.diagnostics.len() >= 1u64
+    assert r4.diagnostics[0].code == "OverlappingOrPattern"
+
+    // 5. Rest pattern `{ .. }` recorded in DecisionTreePool.rest_sites
+    let tp5 = DecisionTreePool.new()
+    let rec_arms: Vec<SimplePat> = Vec.new()
+    rec_arms.push(SimplePat {
+        kind: SimplePatKind.Record { field_names: Vec.new(), field_pats: Vec.new(), has_rest: true },
+        line: 3u32,
+        col: 5u32,
+    })
+    let _r5 = compile_simple_match(pool, closed_tbl, mut tp5, pool.mk_record([]), rec_arms.view_of(), [], 3u32, 5u32)
+    assert tp5.rest_sites.len() == 1u64
+    assert tp5.rest_sites[0].line == 3u32
+
+    // 6. Nested refutable ctor payload: Wrap(true) missing Wrap(false) -> NonExhaustiveMatch
+    let wrap_def = pool.register_def("Demo.WrapBool")
+    let wrap_ty = pool.mk_adt(wrap_def, [], false)
+    let w_ts: Vec<TypeId> = Vec.new()
+    w_ts.push(TY_BOOL)
+    let w_vs: Vec<MatchVariantSpec> = Vec.new()
+    w_vs.push(MatchVariantSpec {
+        owner_def: wrap_def,
+        variant_idx: 0u32,
+        name: "Wrap",
+        is_tuple: true,
+        is_record: false,
+        tuple_types: w_ts,
+        field_names: Vec.new(),
+        field_types: Vec.new(),
+    })
+
+    let tp6 = DecisionTreePool.new()
+    let w_miss_arms: Vec<SimplePat> = Vec.new()
+    let w_t_args: Vec<SimplePat> = Vec.new()
+    w_t_args.push(SimplePat { kind: SimplePatKind.Bool { val: true }, line: 1u32, col: 6u32 })
+    w_miss_arms.push(SimplePat {
+        kind: SimplePatKind.Ctor { name: "Wrap", args: w_t_args, field_names: Vec.new(), field_pats: Vec.new(), has_rest: false },
+        line: 1u32,
+        col: 1u32,
+    })
+    let r6 = compile_simple_match(pool, closed_tbl, mut tp6, wrap_ty, w_miss_arms.view_of(), w_vs.view_of(), 1u32, 1u32)
+    assert r6.diagnostics.len() == 1u64
+    assert r6.diagnostics[0].code == "NonExhaustiveMatch"
+
+    // 7. Nested ctor covering BOTH Wrap(true) and Wrap(false) -> 0 diagnostics (no false UnreachablePattern!)
+    let tp7 = DecisionTreePool.new()
+    let w_ok_arms: Vec<SimplePat> = Vec.new()
+    let w_t_args2: Vec<SimplePat> = Vec.new()
+    w_t_args2.push(SimplePat { kind: SimplePatKind.Bool { val: true }, line: 1u32, col: 6u32 })
+    w_ok_arms.push(SimplePat {
+        kind: SimplePatKind.Ctor { name: "Wrap", args: w_t_args2, field_names: Vec.new(), field_pats: Vec.new(), has_rest: false },
+        line: 1u32,
+        col: 1u32,
+    })
+    let w_f_args2: Vec<SimplePat> = Vec.new()
+    w_f_args2.push(SimplePat { kind: SimplePatKind.Bool { val: false }, line: 2u32, col: 6u32 })
+    w_ok_arms.push(SimplePat {
+        kind: SimplePatKind.Ctor { name: "Wrap", args: w_f_args2, field_names: Vec.new(), field_pats: Vec.new(), has_rest: false },
+        line: 2u32,
+        col: 1u32,
+    })
+    let r7 = compile_simple_match(pool, closed_tbl, mut tp7, wrap_ty, w_ok_arms.view_of(), w_vs.view_of(), 1u32, 1u32)
+    assert r7.diagnostics.len() == 0u64
+
+    // 8. Tuple literal (true, false) -> NonExhaustiveMatch
+    let tp8 = DecisionTreePool.new()
+    let bb_ty = pool.mk_tuple([TY_BOOL, TY_BOOL])
+    let t_miss_arms: Vec<SimplePat> = Vec.new()
+    let t_elems: Vec<SimplePat> = Vec.new()
+    t_elems.push(SimplePat { kind: SimplePatKind.Bool { val: true }, line: 1u32, col: 2u32 })
+    t_elems.push(SimplePat { kind: SimplePatKind.Bool { val: false }, line: 1u32, col: 8u32 })
+    t_miss_arms.push(SimplePat { kind: SimplePatKind.Tuple { elems: t_elems }, line: 1u32, col: 1u32 })
+    let r8 = compile_simple_match(pool, closed_tbl, mut tp8, bb_ty, t_miss_arms.view_of(), [], 1u32, 1u32)
+    assert r8.diagnostics.len() == 1u64
+    assert r8.diagnostics[0].code == "NonExhaustiveMatch"
+
+    // 9. Tuple covering (true, _) and (false, _) -> 0 diagnostics
+    let tp9 = DecisionTreePool.new()
+    let t_ok_arms: Vec<SimplePat> = Vec.new()
+    let t_e1: Vec<SimplePat> = Vec.new()
+    t_e1.push(SimplePat { kind: SimplePatKind.Bool { val: true }, line: 1u32, col: 2u32 })
+    t_e1.push(SimplePat { kind: SimplePatKind.Wildcard, line: 1u32, col: 8u32 })
+    t_ok_arms.push(SimplePat { kind: SimplePatKind.Tuple { elems: t_e1 }, line: 1u32, col: 1u32 })
+    let t_e2: Vec<SimplePat> = Vec.new()
+    t_e2.push(SimplePat { kind: SimplePatKind.Bool { val: false }, line: 2u32, col: 2u32 })
+    t_e2.push(SimplePat { kind: SimplePatKind.Wildcard, line: 2u32, col: 8u32 })
+    t_ok_arms.push(SimplePat { kind: SimplePatKind.Tuple { elems: t_e2 }, line: 2u32, col: 1u32 })
+    let r9 = compile_simple_match(pool, closed_tbl, mut tp9, bb_ty, t_ok_arms.view_of(), [], 1u32, 1u32)
+    assert r9.diagnostics.len() == 0u64
+
+    // 10. Refutable record arm { ok: true } -> NonExhaustiveMatch
+    let tp10 = DecisionTreePool.new()
+    let rec_miss_arms: Vec<SimplePat> = Vec.new()
+    let rf_names: Vec<str> = Vec.new()
+    rf_names.push("ok")
+    let rf_pats: Vec<SimplePat> = Vec.new()
+    rf_pats.push(SimplePat { kind: SimplePatKind.Bool { val: true }, line: 1u32, col: 8u32 })
+    rec_miss_arms.push(SimplePat {
+        kind: SimplePatKind.Record { field_names: rf_names, field_pats: rf_pats, has_rest: true },
+        line: 1u32,
+        col: 1u32,
+    })
+    let r10 = compile_simple_match(pool, closed_tbl, mut tp10, pool.mk_record([]), rec_miss_arms.view_of(), [], 1u32, 1u32)
+    assert r10.diagnostics.len() == 1u64
+    assert r10.diagnostics[0].code == "NonExhaustiveMatch"
+}

@@ -1,0 +1,1367 @@
+/**
+ * Taut Phase 1 — Differential Full Typechecker Harness
+ * (`taut_typecheck` vs Frozen Phase 0A `typecheck.ts` Oracle).
+ *
+ * Usage:
+ *   bun run compiler/tests/diff_typecheck.ts <path-to-tautc> [--strict-code]
+ *   node compiler/tests/diff_typecheck.ts <path-to-tautc> [--strict-code]
+ *   bun run compiler/tests/diff_typecheck.ts --self-check
+ *   node compiler/tests/diff_typecheck.ts --self-check
+ *
+ * Targets the exact CLI/JSON interface defined in `#304`:
+ *   - `tautc __diff-typecheck --stdin` (single module, path derived from `module` header)
+ *   - `tautc __diff-typecheck <project-root>` (multi-module temp project)
+ *
+ *   ok:  {"ok":true,"modules":[{"name":"...","narrowings":[...],"opaque_obligations":[...],"pattern_trees":N,"fn_effects":[...],"fn_fails":[...],"top_level_let_order":[...]}],"diagnostics":[]}
+ *   err: {"ok":false,"modules":[...],"diagnostics":[{"code":"...","file":"...","line":1,"col":1,"message":"..."}]}
+ *
+ * Covers:
+ *   1. All 3 flagship Phase 0B cores (`ledger.tt`, `inventory.tt`, `invoice.tt`).
+ *   2. All 8 Phase 0D Arm D Taut pilot packets (`p1.tt` .. `p8.tt`).
+ *   3. Phase 0A pattern / or-pattern / closed-ADT / exhaustiveness / WrapInt32 cases.
+ *   4. Nominal domains, unnarrowed D~, .zero, opaque encapsulation, traits, contracts.
+ *   5. B2/S5 unification, rigid vs infer vars, H1 Fn narrowing, variance, let ordering.
+ *   6. ArrayBuilder region soundness (#135, #142, #145, #164, #191, #208, #214, #214b).
+ *   7. Phase 1 L1 `cap`/`uses` + realm compatibility + HOF error-var disjointness.
+ *   8. 60-level shared tuple DAG performance gate (`< 5 ms` per-check budget / cold-CLI tracked).
+ */
+
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseModule } from "../../phase0/0a-kernel/src/parser.ts";
+import { PatternCompileError } from "../../phase0/0a-kernel/src/patterns.ts";
+import {
+  TautTypeError,
+  typecheckModule,
+  typecheckProgram,
+} from "../../phase0/0a-kernel/src/typecheck.ts";
+
+const THIS_DIR = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(THIS_DIR, "../..");
+const CORES_DIR = resolve(REPO_ROOT, "phase0/0b-verify/cores");
+const PILOT_D_DIR = resolve(REPO_ROOT, "phase0/0d-audit-pilot/arms/arm_d_taut");
+
+// =============================================================================
+// Types (exact match to `#304`)
+// =============================================================================
+
+interface NarrowingEntry {
+  target: string;
+  reason: string;
+}
+
+interface ObligationEntry {
+  target: string;
+  reason: string;
+}
+
+interface FnEffectEntry {
+  name: string;
+  uses: string[];
+}
+
+interface FnFailEntry {
+  name: string;
+  fails: string[];
+}
+
+interface ModuleTcEntry {
+  name: string;
+  narrowings: NarrowingEntry[];
+  opaque_obligations: ObligationEntry[];
+  pattern_trees: number;
+  fn_effects: FnEffectEntry[];
+  fn_fails: FnFailEntry[];
+  top_level_let_order: string[];
+}
+
+interface TcDiagEntry {
+  code: string;
+  file: string;
+  line: number;
+  col: number;
+  message: string;
+}
+
+interface DiffTcRes {
+  ok: boolean;
+  modules: ModuleTcEntry[];
+  diagnostics: TcDiagEntry[];
+}
+
+interface ExpectedSpec {
+  ok: boolean;
+  code?: string;
+  minNarrowings?: number;
+  minPatternTrees?: number;
+  minOpaqueObligations?: number;
+  topLevelLetOrder?: string[];
+  fnFails?: Record<string, string[]>;
+  fnUses?: Record<string, string[]>;
+}
+
+interface TcCase {
+  id: string;
+  group:
+    | "core"
+    | "pilot"
+    | "pattern"
+    | "domain"
+    | "trait"
+    | "unify"
+    | "region"
+    | "l1"
+    | "perf";
+  files?: Record<string, string>;
+  src?: string;
+  oracleCheck: boolean;
+  expected: ExpectedSpec;
+  maxElapsedMs?: number;
+}
+
+// =============================================================================
+// Helpers
+// =============================================================================
+
+function wrapMod(body: string, header = "module Test.Mod\nlevel L3\nrealm shared\n"): string {
+  return `${header}\n${body}\n`;
+}
+
+function evalOracle(tc: TcCase): { ok: boolean; code?: string; msg?: string } {
+  try {
+    if (tc.files) {
+      const mods = Object.values(tc.files).map((s) => parseModule(s));
+      typecheckProgram(mods);
+      return { ok: true };
+    }
+    typecheckModule(parseModule(tc.src!));
+    return { ok: true };
+  } catch (err) {
+    if (err instanceof TautTypeError || err instanceof PatternCompileError) {
+      return { ok: false, code: err.code, msg: err.message };
+    }
+    return {
+      ok: false,
+      code: "UnknownError",
+      msg: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+function runTautcTc(
+  binPath: string,
+  tc: TcCase,
+): { ok: true; res: DiffTcRes; elapsedMs: number } | { ok: false; err: string } {
+  if (tc.files) {
+    const dir = mkdtempSync(join(tmpdir(), "taut-diff-tc-"));
+    try {
+      for (const [rel, content] of Object.entries(tc.files)) {
+        const abs = join(dir, rel);
+        mkdirSync(dirname(abs), { recursive: true });
+        writeFileSync(abs, content, "utf8");
+      }
+      const t0 = performance.now();
+      const proc = spawnSync(binPath, ["__diff-typecheck", dir], {
+        encoding: "utf8",
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      const elapsedMs = performance.now() - t0;
+      if (proc.status !== 0) {
+        return {
+          ok: false,
+          err: `exit ${proc.status}: ${(proc.stderr || proc.stdout).trim()}`,
+        };
+      }
+      const parsed = JSON.parse(proc.stdout.trim()) as DiffTcRes;
+      return { ok: true, res: parsed, elapsedMs };
+    } catch (err) {
+      return { ok: false, err: err instanceof Error ? err.message : String(err) };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  const t0 = performance.now();
+  const proc = spawnSync(binPath, ["__diff-typecheck", "--stdin"], {
+    input: tc.src!,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const elapsedMs = performance.now() - t0;
+  if (proc.status !== 0) {
+    return {
+      ok: false,
+      err: `exit ${proc.status}: ${(proc.stderr || proc.stdout).trim()}`,
+    };
+  }
+  try {
+    const parsed = JSON.parse(proc.stdout.trim()) as DiffTcRes;
+    return { ok: true, res: parsed, elapsedMs };
+  } catch (err) {
+    return {
+      ok: false,
+      err: `invalid JSON: ${err instanceof Error ? err.message : String(err)} :: ${proc.stdout.slice(0, 200)}`,
+    };
+  }
+}
+
+// =============================================================================
+// Fixture Suite
+// =============================================================================
+
+function buildCases(): TcCase[] {
+  const cases: TcCase[] = [];
+
+  const add = (
+    id: string,
+    group: TcCase["group"],
+    src: string,
+    expected: ExpectedSpec,
+    opts?: { oracleCheck?: boolean; maxElapsedMs?: number },
+  ) => {
+    cases.push({
+      id,
+      group,
+      src,
+      oracleCheck: opts?.oracleCheck ?? group !== "l1",
+      expected,
+      maxElapsedMs: opts?.maxElapsedMs,
+    });
+  };
+
+  const addFiles = (
+    id: string,
+    group: TcCase["group"],
+    files: Record<string, string>,
+    expected: ExpectedSpec,
+    oracleCheck = group !== "l1",
+  ) => {
+    cases.push({ id, group, files, oracleCheck, expected });
+  };
+
+  // --- 1. Flagship Phase 0B Cores ---
+  add("core/ledger", "core", readFileSync(resolve(CORES_DIR, "ledger.tt"), "utf8"), {
+    ok: true,
+    minNarrowings: 2,
+    minPatternTrees: 1,
+    fnFails: { transfer: ["TransferError"] },
+    fnUses: { transfer: [] },
+  });
+  add("core/inventory", "core", readFileSync(resolve(CORES_DIR, "inventory.tt"), "utf8"), {
+    ok: true,
+    minNarrowings: 3,
+    minPatternTrees: 1,
+  });
+  add("core/invoice", "core", readFileSync(resolve(CORES_DIR, "invoice.tt"), "utf8"), {
+    ok: true,
+    minPatternTrees: 1,
+  });
+
+  // --- 2. All 8 Phase 0D Arm D Pilot Packets ---
+  // Note: `p6.tt` intentionally contains a seeded `DomainMismatch` defect (`InvoiceUsd * TaxRate`).
+  for (let i = 1; i <= 8; i++) {
+    const src = readFileSync(resolve(PILOT_D_DIR, `p${i}.tt`), "utf8");
+    if (i === 6) {
+      add(`pilot/p${i}`, "pilot", src, { ok: false, code: "DomainMismatch" });
+    } else {
+      add(`pilot/p${i}`, "pilot", src, { ok: true });
+    }
+  }
+
+  // --- 3. Pattern & DecisionTree Parity ---
+  add(
+    "pattern/or-pattern-valid",
+    "pattern",
+    wrapMod(`
+pub type Shape =
+  | Circle { r: Int }
+  | Rect { w: Int, h: Int }
+  | Point
+
+pub fn area_tag(s: Shape) -> Int = {
+  match s {
+    Circle { r: x } | Rect { w: x, .. } => x,
+    Point => 0,
+  }
+}
+`),
+    { ok: true, minPatternTrees: 1 },
+  );
+
+  add(
+    "pattern/or-pattern-overlap",
+    "pattern",
+    wrapMod(`
+pub type Color =
+  | Red
+  | Green
+  | Blue
+
+pub fn bad(c: Color) -> Int = {
+  match c {
+    Red | Red => 1,
+    Green => 2,
+    Blue => 3,
+  }
+}
+`),
+    { ok: false, code: "OverlappingOrPattern" },
+  );
+
+  add(
+    "pattern/or-pattern-binding-mismatch",
+    "pattern",
+    wrapMod(`
+pub type Pair =
+  | A(Int)
+  | B(Int)
+
+pub fn bad(p: Pair) -> Int = {
+  match p {
+    A(x) | B(y) => 1,
+  }
+}
+`),
+    { ok: false, code: "OrPatternBindingMismatch" },
+  );
+
+  add(
+    "pattern/closed-adt-wildcard-banned",
+    "pattern",
+    wrapMod(`
+pub type Color =
+  | Red
+  | Green
+  | Blue
+
+pub fn bad(c: Color) -> Int = {
+  match c {
+    Red => 1,
+    _ => 2,
+  }
+}
+`),
+    { ok: false, code: "WildcardOnAdtForbidden" },
+  );
+
+  add(
+    "pattern/nested-closed-adt-wildcard-banned",
+    "pattern",
+    wrapMod(`
+pub type Color =
+  | Red
+  | Blue
+
+pub struct Box(a) {
+  value: a,
+}
+
+pub fn bad(b: Box(Box(Box(Color)))) -> Int = {
+  match b {
+    Box { value: Box { value: Box { value: Red } } } => 1,
+    _ => 2,
+  }
+}
+`),
+    { ok: false, code: "WildcardOnAdtForbidden" },
+  );
+
+  add(
+    "pattern/product-closed-adt-wildcard-banned",
+    "pattern",
+    wrapMod(`
+pub type Color =
+  | Red
+  | Blue
+
+pub struct Box(a) {
+  value: a,
+}
+
+pub fn bad(p: (Box(Int), Box(Color))) -> Int = {
+  match p {
+    (Box { value: 0 }, Box { value: Red }) => 1,
+    _ => 2,
+  }
+}
+`),
+    { ok: false, code: "WildcardOnAdtForbidden" },
+  );
+
+  add(
+    "pattern/non-exhaustive-match",
+    "pattern",
+    wrapMod(`
+pub type Color =
+  | Red
+  | Green
+  | Blue
+
+pub fn bad(c: Color) -> Int = {
+  match c {
+    Red => 1,
+    Green => 2,
+  }
+}
+`),
+    { ok: false, code: "NonExhaustiveMatch" },
+  );
+
+  add(
+    "pattern/unreachable-or-arm",
+    "pattern",
+    wrapMod(`
+pub type State =
+  | Open
+  | Closed
+  | Archived
+
+pub fn f(s: State) -> Int = {
+  match s {
+    Open => 1,
+    Closed | Archived => unreachable,
+  }
+}
+`),
+    { ok: true, minPatternTrees: 1 },
+  );
+
+  add(
+    "pattern/rest-ignores-payload-fields",
+    "pattern",
+    wrapMod(`
+pub type Ev =
+  | Click { x: Int, y: Int }
+  | Quit
+
+pub fn f(e: Ev) -> Int = {
+  match e {
+    Click { x, .. } => x,
+    Quit => 0,
+  }
+}
+`),
+    { ok: true, minPatternTrees: 1 },
+  );
+
+  add(
+    "pattern/wrapint32-literal-ok",
+    "pattern",
+    wrapMod(`
+pub fn f(x: WrapInt32) -> Int = {
+  match x {
+    0 => 1,
+    2147483647 => 2,
+    -2147483648 => 3,
+    _ => 4,
+  }
+}
+`),
+    { ok: true, minPatternTrees: 1 },
+  );
+
+  // --- 4. Domains, Opaques & Contracts ---
+  add(
+    "domain/mix-usd-eur-forbidden",
+    "domain",
+    wrapMod(`
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+pub domain Eur = Decimal53(2) in 0.00d..=100.00d
+
+pub fn bad(a: Usd, b: Eur) -> Usd = {
+  a + b
+}
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+
+  add(
+    "domain/mix-usd-raw-decimal-forbidden",
+    "domain",
+    wrapMod(`
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+
+pub fn bad(a: Usd, b: Decimal53(2)) -> Usd = {
+  a + b
+}
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+
+  add(
+    "domain/unnarrowed-let-and-narrowed-return",
+    "domain",
+    wrapMod(`
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+
+pub fn ok(a: Usd, b: Usd, c: Usd) -> Usd = {
+  let mid = a - b
+  mid + c
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+
+  add(
+    "domain/zero-absent-when-excluded",
+    "domain",
+    wrapMod(`
+pub domain Qty = Int in 1..=100
+
+pub fn bad() -> Qty = {
+  Qty.zero
+}
+`),
+    { ok: false, code: "DomainHasNoZero" },
+  );
+
+  add(
+    "domain/zero-present-when-included",
+    "domain",
+    wrapMod(`
+pub domain Bal = Int in 0..=100
+
+pub fn ok() -> Bal = {
+  Bal.zero
+}
+`),
+    { ok: true },
+  );
+
+  add(
+    "domain/from-int-first-class-forbidden",
+    "domain",
+    wrapMod(`
+pub domain Qty = Int in 1..=100
+
+pub fn bad() -> fn(Int) -> Qty = {
+  Qty.from_int
+}
+`),
+    { ok: false, code: "FirstClassConversionForbidden" },
+  );
+
+  add(
+    "domain/direct-decimal-mul-forbidden",
+    "domain",
+    wrapMod(`
+pub fn bad(a: Decimal53(2), b: Decimal53(2)) -> Decimal53(2) = {
+  a * b
+}
+`),
+    { ok: false, code: "DecimalOperatorForbidden" },
+  );
+
+  add(
+    "domain/opaque-obligation-recorded",
+    "domain",
+    wrapMod(`
+import Core.Text
+
+pub opaque type AccountId = Text
+  invariant !Text.is_empty(self)
+
+pub fn mk(raw: Text) -> AccountId = {
+  raw
+}
+`),
+    { ok: true, minOpaqueObligations: 1 },
+  );
+
+  add(
+    "domain/contract-requires-pure",
+    "domain",
+    wrapMod(`
+pub fn helper() -> Int uses { Clock } = { 1 }
+
+pub fn bad(x: Int) -> Int
+  requires helper() > 0
+= {
+  x
+}
+`),
+    { ok: false, code: "ImpureContractExpr" },
+  );
+
+  add(
+    "domain/bigint-domain-bounds",
+    "domain",
+    wrapMod(`
+pub domain BigId = BigInt in 0..=1000000000000000000000
+
+pub fn ok(x: BigId) -> BigId
+  requires x >= 0
+= {
+  x
+}
+`),
+    { ok: true },
+  );
+
+  addFiles("domain/opaque-encapsulation-cross-mod", "domain", {
+    "src/Auth/Id.tt": `module Auth.Id
+level L3
+realm shared
+import Core.Text
+pub opaque type AccountId = Text
+  invariant !Text.is_empty(self)
+`,
+    "src/Auth/Bad.tt": `module Auth.Bad
+level L3
+realm shared
+import Core.Text
+import Auth.Id
+pub fn leak(a: Id.AccountId) -> Bool = {
+  Text.is_empty(a)
+}
+`,
+  }, { ok: false, code: "OpaqueTypeEncapsulated" });
+
+  // --- 5. Traits, B2/S5 Unification, Rigid Vars & Calls ---
+  add(
+    "trait/float64-eq-forbidden",
+    "trait",
+    wrapMod(`
+pub fn bad(a: Float64, b: Float64) -> Bool = {
+  a == b
+}
+`),
+    { ok: false, code: "NonEqType" },
+  );
+
+  add(
+    "trait/secret-eq-forbidden",
+    "trait",
+    wrapMod(`
+pub fn bad(a: Secret(Text), b: Secret(Text)) -> Bool = {
+  a == b
+}
+`),
+    { ok: false, code: "NonEqType" },
+  );
+
+  add(
+    "trait/fn-eq-forbidden",
+    "trait",
+    wrapMod(`
+pub fn bad(a: fn(Int) -> Int, b: fn(Int) -> Int) -> Bool = {
+  a == b
+}
+`),
+    { ok: false, code: "NonEqType" },
+  );
+
+  add(
+    "trait/positional-same-type-needs-commutative",
+    "trait",
+    wrapMod(`
+pub fn bad(_ a: Int, _ b: Int) -> Int = {
+  a + b
+}
+`),
+    { ok: false, code: "SameTypePositionalRequiresCommutative" },
+  );
+
+  add(
+    "trait/commutative-positional-ok",
+    "trait",
+    wrapMod(`
+@commutative
+pub fn add(_ a: Int, _ b: Int) -> Int = {
+  a + b
+}
+`),
+    { ok: true },
+  );
+
+  add(
+    "trait/missing-try-prop-on-fails",
+    "trait",
+    wrapMod(`
+pub error E =
+  | Boom
+
+pub fn may_fail() -> Int fails E = {
+  fail Boom
+}
+
+pub fn bad() -> Int = {
+  may_fail()
+}
+`),
+    { ok: false, code: "UnhandledFailure" },
+  );
+
+  add(
+    "trait/fails-propagated-with-question",
+    "trait",
+    wrapMod(`
+pub error E =
+  | Boom
+
+pub fn may_fail() -> Int fails E = {
+  fail Boom
+}
+
+pub fn ok() -> Int fails E = {
+  may_fail()?
+}
+`),
+    { ok: true, fnFails: { ok: ["E"] } },
+  );
+
+  add(
+    "unify/n1-rigid-var-blocks-universal-cast",
+    "unify",
+    wrapMod(`
+pub fn bad(x: a) -> b = {
+  x
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  add(
+    "unify/s5-symmetric-domain-narrowing-lhs",
+    "unify",
+    wrapMod(`
+pub domain Usd = Int in 0..=100
+pub fn tri(x: a, y: a, z: a) -> a = { x }
+pub fn f(a: Usd, b: Usd) -> Int = {
+  let _ = tri(x: a - b, y: a, z: a)
+  0
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+
+  add(
+    "unify/s5-symmetric-domain-narrowing-rhs",
+    "unify",
+    wrapMod(`
+pub domain Usd = Int in 0..=100
+pub fn tri(x: a, y: a, z: a) -> a = { x }
+pub fn f(a: Usd, b: Usd) -> Int = {
+  let _ = tri(x: a, y: a - b, z: a)
+  0
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+
+  add(
+    "unify/h1-reject-fn-narrowing-return",
+    "unify",
+    wrapMod(`
+pub domain Usd = Int in 0..=100
+pub fn mk(f: fn(Usd, Usd) -> Usd) -> Int = { 0 }
+pub fn bad() -> Int = {
+  let g = fn(a: Usd, b: Usd) => a - b
+  mk(f: g)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  add(
+    "unify/top-level-let-order",
+    "unify",
+    wrapMod(`
+pub let c: Int = b + 1
+pub let a: Int = 10
+pub let b: Int = a * 2
+`),
+    { ok: true, topLevelLetOrder: ["a", "b", "c"] },
+  );
+
+  add(
+    "unify/top-level-let-cycle",
+    "unify",
+    wrapMod(`
+pub let a: Int = b + 1
+pub let b: Int = a + 1
+`),
+    { ok: false, code: "CyclicTopLevelValue" },
+  );
+
+  // --- 6. ArrayBuilder Region Soundness ---
+  add(
+    "region/h8-outer-push-escape",
+    "region",
+    wrapMod(`
+import Core.Array
+
+pub fn bad() -> Array(fn() -> Int) = {
+  Array.build(fn(o) => {
+    let _: Array(Int) = Array.build(fn(inner) => {
+      o.push(fn() => inner.len)
+    })
+  })
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  add(
+    "region/fail-payload-escape",
+    "region",
+    wrapMod(`
+import Core.Array
+
+pub error E =
+  | Bad(fn() -> ())
+
+pub fn inline_fail_escape() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let _ = Array.build(fn(b) => {
+      let _ = try {
+        fail Bad(fn() => b.push(9))
+      } catch {
+        Bad(g) => {
+          o.push(g)
+          0
+        },
+      }
+      ()
+    })
+  })
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  add(
+    "region/param-join-implicit-zero-208",
+    "region",
+    wrapMod(`
+import Core.Array
+
+pub fn feed(x: fn() -> (), u: fn(fn() -> ()) -> ()) -> () = { u(x) }
+pub fn bad_param_join(p: ArrayBuilder(fn() -> ()), c: Bool) -> Array(fn() -> ()) = {
+  Array.build(fn(b) => {
+    let j = if c { p } else { b }
+    feed(x: fn() => j.push(fn() => ()), u: fn(g: fn() -> ()) => p.push(g))
+  })
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  add(
+    "region/fn-ret-join-208",
+    "region",
+    wrapMod(`
+import Core.Array
+
+pub fn feed(x: fn() -> Int, u: fn(fn() -> Int) -> ()) -> () = { u(x) }
+pub fn bad_fn_ret_join(c: Bool) -> Array(fn() -> Int) = {
+  Array.build(fn(o) => {
+    let _: Array(fn() -> Int) = Array.build(fn(b) => {
+      let m = if c { fn() => o } else { fn() => b }
+      let j = m()
+      feed(x: fn() => j.len, u: fn(g: fn() -> Int) => o.push(g))
+    })
+  })
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  add(
+    "region/j-sink-param-join-214",
+    "region",
+    wrapMod(`
+import Core.Array
+
+pub fn feed(x: fn() -> (), u: fn(fn() -> ()) -> ()) -> () = { u(x) }
+pub fn bad_j_sink(p: ArrayBuilder(fn() -> ()), c: Bool) -> Array(fn() -> ()) = {
+  Array.build(fn(b) => {
+    let j = if c { p } else { b }
+    feed(x: fn() => b.push(fn() => ()), u: fn(g: fn() -> ()) => j.push(g))
+  })
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  add(
+    "region/self-rec-exp-eq-act-214b-neg",
+    "region",
+    wrapMod(`
+import Core.Array
+
+pub fn rec(p: ArrayBuilder(fn() -> ()), x: fn() -> (), go: Bool) -> () = {
+  p.push(x)
+  if go {
+    let _: Array(fn() -> ()) = Array.build(fn(b) => {
+      rec(p: if go { p } else { b }, x: fn() => b.push(fn() => ()), go: false)
+    })
+    ()
+  }
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  add(
+    "region/self-rec-exp-eq-act-214b-pos",
+    "region",
+    wrapMod(`
+import Core.Array
+
+pub fn rec(p: ArrayBuilder(fn() -> ()), x: fn() -> (), go: Bool) -> () = {
+  p.push(x)
+  if go {
+    let _: Array(fn() -> ()) = Array.build(fn(b) => {
+      rec(p: if go { p } else { b }, x: x, go: false)
+    })
+    ()
+  }
+}
+`),
+    { ok: true },
+  );
+
+  // --- 7. Phase 1 L1 Caps, Uses, Realm Compatibility & HOF Disjointness ---
+  add(
+    "l1/cap-server-ok",
+    "l1",
+    `module App.Db
+level L1
+realm server
+
+pub cap DbRead in realm server
+
+pub fn query(x: Int) -> Int
+  uses { DbRead }
+= {
+  x
+}
+`,
+    { ok: true, fnUses: { query: ["DbRead"] } },
+  );
+
+  add(
+    "l1/cap-server-in-client-rejected",
+    "l1",
+    `module App.Ui
+level L1
+realm client
+
+pub cap DbRead in realm server
+
+pub fn render() -> Int
+  uses { DbRead }
+= {
+  0
+}
+`,
+    { ok: false, code: "RealmViolation" },
+  );
+
+  add(
+    "l1/cap-missing-from-uses",
+    "l1",
+    `module App.Svc
+level L1
+realm server
+
+pub cap Clock in realm shared
+
+pub fn read_clock() -> Int
+  uses { Clock }
+= {
+  0
+}
+
+pub fn bad_caller() -> Int
+  uses {}
+= {
+  read_clock()
+}
+`,
+    { ok: false, code: "MissingCapability" },
+  );
+
+  add(
+    "l1/cap-propagated-in-uses",
+    "l1",
+    `module App.Svc2
+level L1
+realm server
+
+pub cap Clock in realm shared
+
+pub fn read_clock() -> Int
+  uses { Clock }
+= {
+  0
+}
+
+pub fn ok_caller() -> Int
+  uses { Clock }
+= {
+  read_clock()
+}
+`,
+    { ok: true, fnUses: { ok_caller: ["Clock"] } },
+  );
+
+  // --- 8. `#317` Soundness Regression Cases ---
+  add(
+    "l1/pure-calls-impure-without-uses",
+    "l1",
+    `module App.PureLeak
+level L1
+realm server
+
+pub cap Db in realm server
+
+pub fn query() -> Int
+  uses { Db }
+= {
+  0
+}
+
+pub fn pure_caller() -> Int = {
+  query()
+}
+`,
+    { ok: false, code: "MissingCapability" },
+  );
+
+  add(
+    "trait/array-map-fallible-fn-value",
+    "trait",
+    wrapMod(`
+import Core.Array
+
+pub error Boom =
+  | Bad
+
+pub fn fallible(x: Int) -> Int fails Boom = {
+  fail Boom.Bad
+}
+
+pub fn bad(xs: Array(Int)) -> Array(Int) = {
+  Array.map(xs, fallible)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  add(
+    "trait/fail-undeclared-error",
+    "trait",
+    wrapMod(`
+pub error E1 =
+  | A
+pub error E2 =
+  | B
+
+pub fn bad() -> Int fails E1 = {
+  fail E2.B
+}
+`),
+    { ok: false, code: "InvalidFailError" },
+  );
+
+  add(
+    "unify/generic-mismatch-same-int-str",
+    "unify",
+    wrapMod(`
+pub fn same(x: a, y: a) -> Bool = {
+  true
+}
+
+pub fn bad() -> Bool = {
+  same(x: 1, y: "hello")
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  add(
+    "trait/int-eq-str",
+    "trait",
+    wrapMod(`
+pub fn bad() -> Bool = {
+  1 == "hi"
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  add(
+    "domain/heterogeneous-array",
+    "domain",
+    wrapMod(`
+pub fn bad() -> Array(Int) = {
+  [1, "oops"]
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  add(
+    "domain/decimal-mul-bad-args",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+
+pub fn bad() -> Decimal53(2) = {
+  Decimal.mul("bad", true, to: 2, round: HalfEven)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  add(
+    "domain/pipe-type-mismatch",
+    "domain",
+    wrapMod(`
+pub fn inc(x: Int) -> Int = {
+  x + 1
+}
+
+pub fn bad() -> Int = {
+  "hi" |> inc
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  add(
+    "pattern/non-exhaustive-nested-ctor",
+    "pattern",
+    wrapMod(`
+pub type Wrap =
+  | Wrap(Bool)
+
+pub fn bad(w: Wrap) -> Int = {
+  match w {
+    Wrap(true) => 1,
+  }
+}
+`),
+    { ok: false, code: "NonExhaustiveMatch" },
+  );
+
+  add(
+    "pattern/non-exhaustive-tuple-lit",
+    "pattern",
+    wrapMod(`
+pub fn bad(p: (Bool, Bool)) -> Int = {
+  match p {
+    (true, false) => 1,
+  }
+}
+`),
+    { ok: false, code: "NonExhaustiveMatch" },
+  );
+
+  // --- 9. DAG Performance Gates ---
+  const dag22Lets = Array.from({ length: 22 }, (_, i) => `  let x${i + 1} = (x${i}, x${i})`).join("\n");
+  add(
+    "perf/snd-x22-dag",
+    "perf",
+    wrapMod(`
+pub fn snd(_ x: a, y: a) -> a = { y }
+pub fn f(x0: Int) -> Int = {
+${dag22Lets}
+  let _ = snd(x22, y: x22)
+  0
+}
+`),
+    { ok: true },
+    { maxElapsedMs: 250 },
+  );
+
+  const dag60Lets = Array.from({ length: 60 }, (_, i) => `  let x${i + 1} = (x${i}, x${i})`).join("\n");
+  add(
+    "perf/60-level-tuple-dag",
+    "perf",
+    wrapMod(`
+pub fn ok(x0: Int) -> Int = {
+${dag60Lets}
+  let _ = (x60, x60)
+  0
+}
+`),
+    { ok: true },
+    { oracleCheck: false, maxElapsedMs: 250 },
+  );
+
+  return cases;
+}
+
+// =============================================================================
+// Comparison & CLI
+// =============================================================================
+
+function compareTc(tc: TcCase, actual: DiffTcRes, strictCode: boolean): string | null {
+  const exp = tc.expected;
+  if (actual.ok !== exp.ok) {
+    return `ok: expected ${exp.ok}, got ${actual.ok} (${JSON.stringify(actual.diagnostics)})`;
+  }
+  if (!exp.ok) {
+    if (actual.diagnostics.length === 0) {
+      return `expected ok=false with non-empty diagnostics, got []`;
+    }
+    const d0 = actual.diagnostics[0]!;
+    if (!d0.code || d0.line < 1 || d0.col < 1) {
+      return `invalid diagnostic payload: ${JSON.stringify(d0)}`;
+    }
+    if (strictCode && exp.code && !actual.diagnostics.some((d) => d.code === exp.code)) {
+      return `error code: expected ${exp.code}, got ${JSON.stringify(actual.diagnostics.map((d) => ({ code: d.code, msg: d.message })))}`;
+    }
+    return null;
+  }
+
+  if (actual.diagnostics.length > 0) {
+    return `expected 0 diagnostics, got ${JSON.stringify(actual.diagnostics)}`;
+  }
+  const m = actual.modules[0];
+  if (!m) {
+    return `expected at least 1 module in output, got []`;
+  }
+  if (exp.minNarrowings !== undefined && m.narrowings.length < exp.minNarrowings) {
+    return `narrowings: expected >= ${exp.minNarrowings}, got ${m.narrowings.length}`;
+  }
+  if (exp.minPatternTrees !== undefined && m.pattern_trees < exp.minPatternTrees) {
+    return `pattern_trees: expected >= ${exp.minPatternTrees}, got ${m.pattern_trees}`;
+  }
+  if (
+    exp.minOpaqueObligations !== undefined &&
+    m.opaque_obligations.length < exp.minOpaqueObligations
+  ) {
+    return `opaque_obligations: expected >= ${exp.minOpaqueObligations}, got ${m.opaque_obligations.length}`;
+  }
+  if (exp.topLevelLetOrder) {
+    const got = JSON.stringify(m.top_level_let_order);
+    const want = JSON.stringify(exp.topLevelLetOrder);
+    if (got !== want) {
+      return `top_level_let_order: expected ${want}, got ${got}`;
+    }
+  }
+  if (exp.fnFails) {
+    for (const [fnName, wantFails] of Object.entries(exp.fnFails)) {
+      const ent = m.fn_fails.find((f) => f.name === fnName);
+      if (!ent) return `fn_fails missing '${fnName}'`;
+      const got = JSON.stringify([...ent.fails].sort());
+      const want = JSON.stringify([...wantFails].sort());
+      if (got !== want) return `fn_fails['${fnName}']: expected ${want}, got ${got}`;
+    }
+  }
+  if (exp.fnUses) {
+    for (const [fnName, wantUses] of Object.entries(exp.fnUses)) {
+      const ent = m.fn_effects.find((f) => f.name === fnName);
+      if (!ent) return `fn_effects missing '${fnName}'`;
+      const got = JSON.stringify([...ent.uses].sort());
+      const want = JSON.stringify([...wantUses].sort());
+      if (got !== want) return `fn_effects['${fnName}']: expected ${want}, got ${got}`;
+    }
+  }
+  return null;
+}
+
+function main(): void {
+  const args = process.argv.slice(2);
+  let selfCheck = false;
+  let strictCode = false;
+  let binPath: string | null = null;
+
+  for (const a of args) {
+    if (a === "--self-check") selfCheck = true;
+    else if (a === "--strict-code") strictCode = true;
+    else if (!binPath) binPath = a;
+    else throw new Error(`Unexpected argument: ${a}`);
+  }
+
+  const cases = buildCases();
+  const byGroup: Record<string, number> = {};
+  for (const c of cases) byGroup[c.group] = (byGroup[c.group] ?? 0) + 1;
+
+  if (selfCheck) {
+    let failures = 0;
+    for (const c of cases) {
+      if (!c.oracleCheck) continue;
+      const o = evalOracle(c);
+      if (o.ok !== c.expected.ok) {
+        console.error(
+          `SELF-CHECK FAIL [${c.id}]: expected ok=${c.expected.ok} (${c.expected.code ?? ""}), oracle returned ${JSON.stringify(o)}`,
+        );
+        failures++;
+      } else if (!c.expected.ok && c.expected.code && o.code !== c.expected.code) {
+        console.error(
+          `SELF-CHECK FAIL [${c.id}]: expected code=${c.expected.code}, oracle returned ${JSON.stringify(o)}`,
+        );
+        failures++;
+      }
+    }
+    if (failures > 0) process.exit(1);
+    console.log(
+      JSON.stringify({ status: "SELF_CHECK_OK", totalCases: cases.length, byGroup }, null, 2),
+    );
+    return;
+  }
+
+  if (!binPath) {
+    console.error(
+      "Usage: bun run compiler/tests/diff_typecheck.ts <path-to-tautc> [--strict-code]",
+    );
+    console.error("       bun run compiler/tests/diff_typecheck.ts --self-check");
+    process.exit(2);
+  }
+
+  const started = performance.now();
+  let mismatches = 0;
+  let maxSingleMs = 0;
+
+  for (const tc of cases) {
+    const r = runTautcTc(binPath, tc);
+    if (!r.ok) {
+      console.error(`RUN FAIL [${tc.id}]: ${r.err}`);
+      mismatches++;
+      continue;
+    }
+    if (r.elapsedMs > maxSingleMs) maxSingleMs = r.elapsedMs;
+    const err = compareTc(tc, r.res, strictCode);
+    if (err !== null) {
+      console.error(`MISMATCH [${tc.id}] (${tc.group}): ${err}`);
+      mismatches++;
+      continue;
+    }
+    if (tc.maxElapsedMs !== undefined && r.elapsedMs > tc.maxElapsedMs) {
+      console.error(
+        `PERF FAIL [${tc.id}]: took ${r.elapsedMs.toFixed(1)} ms > budget ${tc.maxElapsedMs} ms`,
+      );
+      mismatches++;
+    }
+  }
+
+  const elapsedMs = performance.now() - started;
+  if (mismatches > 0) {
+    console.error(`FAIL: ${mismatches}/${cases.length} cases failed (${elapsedMs.toFixed(1)} ms)`);
+    process.exit(1);
+  }
+  console.log(
+    JSON.stringify(
+      {
+        status: "PASS",
+        totalCases: cases.length,
+        byGroup,
+        strictCode,
+        maxSingleMs: Number(maxSingleMs.toFixed(1)),
+        elapsedMs: Number(elapsedMs.toFixed(1)),
+      },
+      null,
+      2,
+    ),
+  );
+}
+
+main();

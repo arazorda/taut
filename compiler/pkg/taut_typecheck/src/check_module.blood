@@ -1,0 +1,908 @@
+namespace taut_typecheck
+
+// Commit 45: Full expression/statement/contract/effect/region checker state & driver.
+
+pub struct NarrowingEntry {
+    pub target: str,
+    pub reason: str,
+}
+
+pub struct OpaqueObligEntry {
+    pub target: str,
+    pub reason: str,
+}
+
+pub struct FnEffectEntry {
+    pub name: str,
+    pub uses: Vec<str>,
+}
+
+pub struct FnFailsEntry {
+    pub name: str,
+    pub fails: Vec<str>,
+}
+
+pub struct ModuleCheckReport {
+    pub name: str,
+    pub narrowings: Vec<NarrowingEntry>,
+    pub opaque_obligations: Vec<OpaqueObligEntry>,
+    pub pattern_trees: u32,
+    pub fn_effects: Vec<FnEffectEntry>,
+    pub fn_fails: Vec<FnFailsEntry>,
+    pub top_level_let_order: Vec<str>,
+}
+
+pub struct ScopeFrame {
+    pub names: Vec<str>,
+    pub types: Vec<TypeId>,
+}
+
+pub struct CheckCtx {
+    pub env: TypeEnv,
+    pub mod_idx: u32,
+    pub mod_name: str,
+    pub mod_realm: taut_syntax.Realm,
+    pub file: str,
+    pub ast: taut_syntax.Ast,
+    pub scopes: Vec<ScopeFrame>,
+    pub in_contract: bool,
+    pub in_ensures: bool,
+    pub in_invariant: bool,
+    pub in_try_prop: bool,
+    pub in_try_catch: bool,
+    pub has_ret_ty: bool,
+    pub expected_ret: TypeId,
+    pub current_fails: Vec<str>,
+    pub current_uses: Vec<str>,
+    pub has_uses_clause: bool,
+    pub where_bounds: std.Map<u32, u8>,
+    pub cur_var_names: Vec<str>,
+    pub cur_var_ids: Vec<TypeId>,
+    pub next_builder_region: u32,
+    pub closed_tbl: ClosedSumTable,
+    pub tree_pool: DecisionTreePool,
+    pub narrowings: Vec<NarrowingEntry>,
+    pub opaque_obligations: Vec<OpaqueObligEntry>,
+    pub pattern_trees: u32,
+    pub fn_effects: Vec<FnEffectEntry>,
+    pub fn_fails: Vec<FnFailsEntry>,
+    pub outcome_ty: TypeId,
+    pub self_ty: TypeId,
+    pub outcome_ok_ty: TypeId,
+    pub outcome_err_ty: TypeId,
+    pub current_fn_name: str,
+}
+
+pub struct TypecheckResult {
+    pub env: TypeEnv,
+    pub reports: Vec<ModuleCheckReport>,
+}
+
+pub fn CheckCtx.push_scope(mut ctx: CheckCtx) {
+    ctx.scopes.push(ScopeFrame { names: Vec.new(), types: Vec.new() })
+}
+
+pub fn CheckCtx.pop_scope(mut ctx: CheckCtx) {
+    let n: u64 = ctx.scopes.len()
+    if n > 0u64 {
+        ctx.scopes.truncate(n - 1u64)
+    }
+}
+
+pub fn CheckCtx.bind_local(
+    mut ctx: CheckCtx,
+    name: view str,
+    ty: TypeId,
+    sp: taut_syntax.NodeSpan,
+) {
+    if name == "_" {
+        return
+    }
+    // Check shadowing across active scopes (SPEC §2.2.1: zero variable shadowing).
+    let si: u64 = 0u64
+    while si < ctx.scopes.len() {
+        let sc: view ScopeFrame = ctx.scopes[si]
+        let ni: u64 = 0u64
+        while ni < sc.names.len() {
+            if sc.names[ni] == name {
+                ctx.env.push_diag("VariableShadowingForbidden", ctx.file, sp.line, sp.col, "Variable '${name}' shadows an existing binding in scope")
+                return
+            }
+            ni = ni + 1u64
+        }
+        si = si + 1u64
+    }
+    if ctx.scopes.len() == 0u64 {
+        ctx.push_scope()
+    }
+    let last: u64 = ctx.scopes.len() - 1u64
+    ctx.scopes[last].names.push(name.to_owned())
+    ctx.scopes[last].types.push(ty)
+}
+
+pub fn CheckCtx.lookup_local(ctx: CheckCtx, name: view str) -> Option<TypeId> {
+    let si: u64 = ctx.scopes.len()
+    while si > 0u64 {
+        si = si - 1u64
+        let sc: view ScopeFrame = ctx.scopes[si]
+        let ni: u64 = sc.names.len()
+        while ni > 0u64 {
+            ni = ni - 1u64
+            if sc.names[ni] == name {
+                return Option.Some(sc.types[ni])
+            }
+        }
+    }
+    Option.None
+}
+
+pub fn CheckCtx.diag(
+    mut ctx: CheckCtx,
+    code: view str,
+    sp: taut_syntax.NodeSpan,
+    msg: view str,
+) {
+    ctx.env.push_diag(code, ctx.file, sp.line, sp.col, msg)
+}
+
+pub fn CheckCtx.record_narrowing(mut ctx: CheckCtx, target: view str, reason: view str) {
+    ctx.narrowings.push(NarrowingEntry { target: target.to_owned(), reason: reason.to_owned() })
+}
+
+pub fn CheckCtx.record_opaque(mut ctx: CheckCtx, target: view str, reason: view str) {
+    ctx.opaque_obligations.push(OpaqueObligEntry { target: target.to_owned(), reason: reason.to_owned() })
+}
+
+pub fn CheckCtx.alloc_region(mut ctx: CheckCtx) -> u32 {
+    ctx.next_builder_region = ctx.next_builder_region + 1u32
+    ctx.next_builder_region
+}
+
+pub fn CheckCtx.is_error_in_current_fails(ctx: CheckCtx, err_name: view str) -> bool {
+    let i: u64 = 0u64
+    while i < ctx.current_fails.len() {
+        let f: view str = ctx.current_fails[i]
+        if f == err_name || taut_core.module_leaf_name(f) == taut_core.module_leaf_name(err_name) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn CheckCtx.has_capability(ctx: CheckCtx, cap_name: view str) -> bool {
+    let i: u64 = 0u64
+    while i < ctx.current_uses.len() {
+        if ctx.current_uses[i] == cap_name {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Checks whether a syntactic `TypeNode` maps to a nominal `Outcome` or `ArrayBuilder` helper
+/// for building `fn` types in `check_call` / `check_expr`.
+pub fn make_fn_type_from_info(mut env: TypeEnv, info: FnInfo) -> TypeId {
+    let fails_ids: Vec<TypeId> = Vec.new()
+    let uses_ids: Vec<u32> = Vec.new()
+    let fi: u64 = 0u64
+    while fi < info.fails_names.len() {
+        let fname: view str = info.fails_names[fi]
+        let leaf: view str = taut_core.module_leaf_name(fname)
+        let ei: u64 = 0u64
+        while ei < env.errors.len() {
+            let er: view ErrorInfo = env.errors[ei]
+            if er.name == fname || er.name == leaf {
+                fails_ids.push(env.pool.mk_error(er.def))
+                break
+            }
+            ei = ei + 1u64
+        }
+        fi = fi + 1u64
+    }
+    let ui: u64 = 0u64
+    while ui < info.uses_names.len() {
+        let sym: taut_base.Sym = env.interner.intern(info.uses_names[ui])
+        uses_ids.push(sym.raw)
+        ui = ui + 1u64
+    }
+    env.pool.mk_fn(info.param_types.view_of(), info.ret_type, fails_ids.view_of(), uses_ids.view_of(), RegionSetId { raw: 0u32 })
+}
+
+/// Checks whether assigning `actual` into `expected` is valid (allowing `D~ -> D` with recorded
+/// narrowing obligation, `Never` -> anything, and `StaticText -> Text`).
+pub fn CheckCtx.check_assign(
+    mut ctx: CheckCtx,
+    expected: TypeId,
+    actual: TypeId,
+    sp: taut_syntax.NodeSpan,
+    reason: view str,
+) -> bool {
+    if expected.raw == NO_TYPE || actual.raw == NO_TYPE {
+        return true
+    }
+    if expected.raw == actual.raw {
+        // Still merge regions (#214b self-recursive builder joins!).
+        let _ = merge_regions_into_expected(mut ctx.env.pool, expected, actual)
+        return true
+    }
+    let ka: TypeKind = ctx.env.pool.kind(actual)
+    let ke: TypeKind = ctx.env.pool.kind(expected)
+    if ka == TypeKind.Never {
+        return true
+    }
+    if ke == TypeKind.Text && ka == TypeKind.StaticText {
+        return true
+    }
+    // Check opaque type encapsulation / defining-module wrap obligations.
+    match ke {
+        TypeKind.Opaque { def: edef, args: _ } => {
+            let oi: u64 = 0u64
+            while oi < ctx.env.opaques.len() {
+                let op: view OpaqueInfo = ctx.env.opaques[oi]
+                if op.def.raw == edef.raw {
+                    if op.mod_idx == ctx.mod_idx && !op.is_foreign && type_eq_strict(ctx.env.pool, op.base_ty, actual) {
+                        ctx.record_opaque(op.name, reason)
+                        return true
+                    }
+                    break
+                }
+                oi = oi + 1u64
+            }
+        },
+        _ => {},
+    }
+    match ka {
+        TypeKind.Opaque { def: adef, args: _ } => {
+            let oi: u64 = 0u64
+            while oi < ctx.env.opaques.len() {
+                let op: view OpaqueInfo = ctx.env.opaques[oi]
+                if op.def.raw == adef.raw {
+                    if op.mod_idx != ctx.mod_idx {
+                        ctx.diag("OpaqueTypeEncapsulated", sp, "Opaque type '${op.name}' is encapsulated outside its defining module")
+                        return false
+                    }
+                    break
+                }
+                oi = oi + 1u64
+            }
+        },
+        _ => {},
+    }
+    // ArrayBuilder assignability ignores region tag mismatch here; region soundness is enforced
+    // by `assert_no_inner_outer_region_args` and `builder_push` (#214b).
+    match ke {
+        TypeKind.ArrayBuilder { elem: ee, reg: _ } => {
+            match ka {
+                TypeKind.ArrayBuilder { elem: ae, reg: _ } => {
+                    let ok: bool = ctx.check_assign(ee, ae, sp, reason)
+                    let _ = merge_regions_into_expected(mut ctx.env.pool, expected, actual)
+                    return ok
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    // Reject implicit narrowing inside first-class `Fn` return types (H1).
+    match ke {
+        TypeKind.Fn { params: ep, ret: er, fails: _, uses: _, regions: _ } => {
+            match ka {
+                TypeKind.Fn { params: ap, ret: ar, fails: _, uses: _, regions: _ } => {
+                    if ep.len != ap.len {
+                        let es: str = format_type(ctx.env.pool, ctx.env.interner, expected)
+                        let as_s: str = format_type(ctx.env.pool, ctx.env.interner, actual)
+                        ctx.diag("TypeMismatch", sp, "Function arity mismatch: expected '${es}', got '${as_s}'")
+                        return false
+                    }
+                    let i: u32 = 0u32
+                    while i < ep.len {
+                        if !type_eq_strict(ctx.env.pool, ctx.env.pool.id_at(ep, i), ctx.env.pool.id_at(ap, i)) {
+                            let es: str = format_type(ctx.env.pool, ctx.env.interner, expected)
+                            let as_s: str = format_type(ctx.env.pool, ctx.env.interner, actual)
+                            ctx.diag("TypeMismatch", sp, "Function parameter type mismatch: expected '${es}', got '${as_s}'")
+                            return false
+                        }
+                        i = i + 1u32
+                    }
+                    if !type_eq_strict(ctx.env.pool, er, ar) {
+                        let es: str = format_type(ctx.env.pool, ctx.env.interner, expected)
+                        let as_s: str = format_type(ctx.env.pool, ctx.env.interner, actual)
+                        ctx.diag("TypeMismatch", sp, "Function return type mismatch (implicit domain narrowing forbidden): expected '${es}', got '${as_s}'")
+                        return false
+                    }
+                    let _ = merge_regions_into_expected(mut ctx.env.pool, expected, actual)
+                    return true
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    if type_eq_strict(ctx.env.pool, expected, actual) {
+        let _ = merge_regions_into_expected(mut ctx.env.pool, expected, actual)
+        return true
+    }
+    // Check `AssignResult` for domain narrowing `D~ -> D` and mismatch diagnostics.
+    match check_assignable_kind(ctx.env.pool, actual, expected, true) {
+        AssignResult.Exact => true,
+        AssignResult.NeedsDomainNarrow { target_def } => {
+            let dname: str = ctx.env.pool.def_name(target_def).to_owned()
+            ctx.record_narrowing(dname, reason)
+            true
+        },
+        AssignResult.DomainMismatch => {
+            let es: str = format_type(ctx.env.pool, ctx.env.interner, expected)
+            let as_s: str = format_type(ctx.env.pool, ctx.env.interner, actual)
+            ctx.diag("DomainMismatch", sp, "Domain mismatch: expected '${es}', got '${as_s}'")
+            false
+        },
+        AssignResult.Mismatch => {
+            // Recurse structurally on Tuple, Array, Record, Adt, Struct to allow nested `D~ -> D`
+            // and `Never` element unification without false mismatches.
+            match ke {
+                TypeKind.Tuple { elems: ee } => {
+                    match ka {
+                        TypeKind.Tuple { elems: ae } => {
+                            if ee.len != ae.len {
+                                let es: str = format_type(ctx.env.pool, ctx.env.interner, expected)
+                                let as_s: str = format_type(ctx.env.pool, ctx.env.interner, actual)
+                                ctx.diag("TypeMismatch", sp, "Tuple length mismatch: expected '${es}', got '${as_s}'")
+                                return false
+                            }
+                            let ok: bool = true
+                            let i: u32 = 0u32
+                            while i < ee.len {
+                                let ei: TypeId = ctx.env.pool.id_at(ee, i)
+                                let ai: TypeId = ctx.env.pool.id_at(ae, i)
+                                if !ctx.check_assign(ei, ai, sp, reason) {
+                                    ok = false
+                                }
+                                i = i + 1u32
+                            }
+                            return ok
+                        },
+                        _ => {},
+                    }
+                },
+                TypeKind.Array { elem: ee } => {
+                    match ka {
+                        TypeKind.Array { elem: ae } => {
+                            return ctx.check_assign(ee, ae, sp, reason)
+                        },
+                        _ => {},
+                    }
+                },
+                TypeKind.Struct { def: ed, args: ea } => {
+                    match ka {
+                        TypeKind.Struct { def: ad, args: aa } => {
+                            if ed.raw == ad.raw && ea.len == aa.len {
+                                let ok: bool = true
+                                let i: u32 = 0u32
+                                while i < ea.len {
+                                    if !ctx.check_assign(ctx.env.pool.id_at(ea, i), ctx.env.pool.id_at(aa, i), sp, reason) {
+                                        ok = false
+                                    }
+                                    i = i + 1u32
+                                }
+                                return ok
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                TypeKind.Adt { def: ed, args: ea, is_open: _ } => {
+                    match ka {
+                        TypeKind.Adt { def: ad, args: aa, is_open: _ } => {
+                            if ed.raw == ad.raw && ea.len == aa.len {
+                                let ok: bool = true
+                                let i: u32 = 0u32
+                                while i < ea.len {
+                                    if !ctx.check_assign(ctx.env.pool.id_at(ea, i), ctx.env.pool.id_at(aa, i), sp, reason) {
+                                        ok = false
+                                    }
+                                    i = i + 1u32
+                                }
+                                return ok
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                TypeKind.Record { fields: ef } => {
+                    match ka {
+                        TypeKind.Record { fields: af } => {
+                            if ef.len == af.len {
+                                let ok: bool = true
+                                let i: u32 = 0u32
+                                while i < ef.len {
+                                    let fe: FieldEntry = ctx.env.pool.field_at(ef, i)
+                                    let fa: FieldEntry = ctx.env.pool.field_at(af, i)
+                                    if fe.name.raw != fa.name.raw {
+                                        ok = false
+                                        break
+                                    }
+                                    if !ctx.check_assign(fe.ty, fa.ty, sp, reason) {
+                                        ok = false
+                                    }
+                                    i = i + 1u32
+                                }
+                                if ok { return true }
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+            let es: str = format_type(ctx.env.pool, ctx.env.interner, expected)
+            let as_s: str = format_type(ctx.env.pool, ctx.env.interner, actual)
+            ctx.diag("TypeMismatch", sp, "Type mismatch: expected '${es}', got '${as_s}'")
+            false
+        },
+    }
+}
+
+/// Checks whether a numeric type is an integer or integer domain.
+pub fn is_integer_ty(pool: TypePool, ty: TypeId) -> bool {
+    match pool.kind(ty) {
+        TypeKind.Int => true,
+        TypeKind.Int32 => true,
+        TypeKind.WrapInt32 => true,
+        TypeKind.BigInt => true,
+        TypeKind.Domain { def, unnarrowed: _ } => {
+            match pool.get_domain_meta(def) {
+                Option.Some(m) => is_integer_ty(pool, m.base_ty),
+                Option.None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Checks whether a numeric type matches `expected` when resolving integer/decimal literals.
+pub fn is_decimal_ty(pool: TypePool, ty: TypeId) -> bool {
+    match pool.kind(ty) {
+        TypeKind.Decimal53 { scale: _ } => true,
+        TypeKind.DecimalBig { scale: _ } => true,
+        TypeKind.Domain { def, unnarrowed: _ } => {
+            match pool.get_domain_meta(def) {
+                Option.Some(m) => {
+                    match pool.kind(m.base_ty) {
+                        TypeKind.Decimal53 { scale: _ } => true,
+                        TypeKind.DecimalBig { scale: _ } => true,
+                        _ => false,
+                    }
+                },
+                Option.None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Extracts decimal scale for `Decimal53(s)`, `DecimalBig(s)`, or decimal `Domain`.
+pub fn decimal_scale_of(pool: TypePool, ty: TypeId) -> Option<u8> {
+    match pool.kind(ty) {
+        TypeKind.Decimal53 { scale } => Option.Some(scale),
+        TypeKind.DecimalBig { scale } => Option.Some(scale),
+        TypeKind.Domain { def, unnarrowed: _ } => {
+            match pool.get_domain_meta(def) {
+                Option.Some(m) => decimal_scale_of(pool, m.base_ty),
+                Option.None => Option.None,
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+/// Checks an entire project directory under `<root>/src` (Commit 44 decls + Commit 45 bodies).
+pub fn check_project(root: view str) -> TypecheckResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rel_paths: Vec<str> = taut_core.collect_tt_files(root)?
+    let contents: Vec<str> = Vec.with_capacity(rel_paths.len())
+    let i: u64 = 0u64
+    while i < rel_paths.len() {
+        let abs: str = "${root}/${rel_paths[i]}"
+        let text: str = try {
+            std.sys.Fs.read_text(abs)?
+        } catch {
+            std.Malformed { .. } => {
+                let env = TypeEnv.new()
+                env.push_diag("UnexpectedChar", rel_paths[i], 1u32, 1u32, "File is not valid UTF-8")
+                return TypecheckResult { env, reports: Vec.new() }
+            },
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        contents.push(text)
+        i = i + 1u64
+    }
+    check_files(rel_paths, contents)
+}
+
+/// Checks in-memory `(rel_path, source)` files (pure; used by unit tests and `__diff-typecheck --stdin`).
+pub fn check_files(rel_paths: Vec<str>, contents: Vec<str>) -> TypecheckResult {
+    let env: TypeEnv = check_files_decls(rel_paths, contents)
+    let reports: Vec<ModuleCheckReport> = Vec.new()
+    if env.diagnostics.len() > 0u64 {
+        return TypecheckResult { env, reports }
+    }
+    // Build path -> contents index map so each module parses directly into its owned `CheckCtx.ast`.
+    let path_to_src: std.Map<str, u64> = std.Map.new()
+    let pi: u64 = 0u64
+    while pi < rel_paths.len() {
+        let norm: str = taut_core.normalize_rel_path(rel_paths[pi])
+        path_to_src.insert(norm, pi)
+        pi = pi + 1u64
+    }
+
+    let mi: u64 = 0u64
+    while mi < env.modules.len() {
+        let mpath: str = env.modules[mi].path.clone()
+        let mname: str = env.modules[mi].name.clone()
+        let mrealm: taut_syntax.Realm = env.modules[mi].realm
+        let src_idx: u64 = match path_to_src.get_view(mpath) {
+            Option.Some(v) => v.to_owned(),
+            Option.None => {
+                mi = mi + 1u64
+                continue
+            },
+        }
+        let let_order_copy: Vec<str> = Vec.new()
+        let lo_i: u64 = 0u64
+        while lo_i < env.modules[mi].top_level_let_order.len() {
+            let_order_copy.push(env.modules[mi].top_level_let_order[lo_i].clone())
+            lo_i = lo_i + 1u64
+        }
+        let ast_owned: taut_syntax.Ast = try {
+            taut_syntax.parse_module(contents[src_idx], false)?
+        } catch {
+            taut_syntax.SyntaxDiag { code, message, line, col, start: _, end: _, hint: _ } => {
+                env.push_diag(taut_syntax.SyntaxCode.as_str(code), mpath, line, col, message)
+                return TypecheckResult { env, reports }
+            },
+        }
+        let closed_tbl: ClosedSumTable = compute_closed_sum_fixpoint(env.pool, env.payloads)
+        let ctx = CheckCtx {
+            env,
+            mod_idx: mi.to_u32(),
+            mod_name: mname.clone(),
+            mod_realm: mrealm,
+            file: mpath,
+            ast: ast_owned,
+            scopes: Vec.new(),
+            in_contract: false,
+            in_ensures: false,
+            in_invariant: false,
+            in_try_prop: false,
+            in_try_catch: false,
+            has_ret_ty: false,
+            expected_ret: TY_UNIT,
+            current_fails: Vec.new(),
+            current_uses: Vec.new(),
+            has_uses_clause: false,
+            where_bounds: std.Map.new(),
+            cur_var_names: Vec.new(),
+            cur_var_ids: Vec.new(),
+            next_builder_region: 0u32,
+            closed_tbl,
+            tree_pool: DecisionTreePool.new(),
+            narrowings: Vec.new(),
+            opaque_obligations: Vec.new(),
+            pattern_trees: 0u32,
+            fn_effects: Vec.new(),
+            fn_fails: Vec.new(),
+            outcome_ty: TypeId { raw: NO_TYPE },
+            self_ty: TypeId { raw: NO_TYPE },
+            outcome_ok_ty: TypeId { raw: NO_TYPE },
+            outcome_err_ty: TypeId { raw: NO_TYPE },
+            current_fn_name: "",
+        }
+        // Check all decl invariants, top-level `let`s, and `fn` bodies in this module.
+        check_module_bodies(mut ctx)
+        reports.push(ModuleCheckReport {
+            name: mname,
+            narrowings: ctx.narrowings,
+            opaque_obligations: ctx.opaque_obligations,
+            pattern_trees: ctx.pattern_trees,
+            fn_effects: ctx.fn_effects,
+            fn_fails: ctx.fn_fails,
+            top_level_let_order: let_order_copy,
+        })
+        env = ctx.env
+        mi = mi + 1u64
+    }
+    TypecheckResult { env, reports }
+}
+
+fn check_module_bodies(mut ctx: CheckCtx) {
+    let di: u64 = 0u64
+    let n_decls: u64 = ctx.ast.decls.len()
+    while di < n_decls {
+        let decl: taut_syntax.TopDecl = ctx.ast.decls[di]
+        match decl {
+            taut_syntax.TopDecl.Domain(d) => {
+                if d.invariants.len > 0u32 {
+                    let dname: str = ctx.ast.idents[d.name.to_u64()].name.clone()
+                    match ctx.env.modules[ctx.mod_idx.to_u64()].name_to_idx.get_view(dname) {
+                        Option.Some(idx_v) => {
+                            let dty: TypeId = ctx.env.pool.mk_domain(ctx.env.domains[idx_v.to_owned().to_u64()].def, false)
+                            ctx.in_contract = true
+                            ctx.in_invariant = true
+                            ctx.self_ty = dty
+                            ctx.push_scope()
+                            ctx.bind_local("self", dty, d.span)
+                            let ii: u32 = 0u32
+                            while ii < d.invariants.len {
+                                let eid: u32 = ctx.ast.id_pool[(d.invariants.start + ii).to_u64()]
+                                let ity: TypeId = check_expr(mut ctx, eid, TypeId { raw: TY_BOOL.raw })
+                                let _ = ctx.check_assign(TY_BOOL, ity, ctx.ast.exprs[eid.to_u64()].span, "invariant")
+                                ii = ii + 1u32
+                            }
+                            ctx.pop_scope()
+                            ctx.in_invariant = false
+                            ctx.in_contract = false
+                        },
+                        Option.None => {},
+                    }
+                }
+            },
+            taut_syntax.TopDecl.Opaque(o) => {
+                if o.invariants.len > 0u32 && !o.is_foreign {
+                    let oname: str = ctx.ast.idents[o.name.to_u64()].name.clone()
+                    match ctx.env.modules[ctx.mod_idx.to_u64()].name_to_idx.get_view(oname) {
+                        Option.Some(idx_v) => {
+                            let bty: TypeId = ctx.env.opaques[idx_v.to_owned().to_u64()].base_ty
+                            ctx.in_contract = true
+                            ctx.in_invariant = true
+                            ctx.self_ty = bty
+                            ctx.push_scope()
+                            ctx.bind_local("self", bty, o.span)
+                            let ii: u32 = 0u32
+                            while ii < o.invariants.len {
+                                let eid: u32 = ctx.ast.id_pool[(o.invariants.start + ii).to_u64()]
+                                let ity: TypeId = check_expr(mut ctx, eid, TY_BOOL)
+                                let _ = ctx.check_assign(TY_BOOL, ity, ctx.ast.exprs[eid.to_u64()].span, "invariant")
+                                ii = ii + 1u32
+                            }
+                            ctx.pop_scope()
+                            ctx.in_invariant = false
+                            ctx.in_contract = false
+                        },
+                        Option.None => {},
+                    }
+                }
+            },
+            taut_syntax.TopDecl.Struct(s) => {
+                if s.invariants.len > 0u32 {
+                    let sname: str = ctx.ast.idents[s.name.to_u64()].name.clone()
+                    match ctx.env.modules[ctx.mod_idx.to_u64()].name_to_idx.get_view(sname) {
+                        Option.Some(idx_v) => {
+                            let sidx: u64 = idx_v.to_owned().to_u64()
+                            let sdef: DefId = ctx.env.structs[sidx].def
+                            let empty_args: Vec<TypeId> = Vec.new()
+                            let sty: TypeId = ctx.env.pool.mk_struct(sdef, empty_args.view_of())
+                            ctx.in_contract = true
+                            ctx.in_invariant = true
+                            ctx.self_ty = sty
+                            ctx.push_scope()
+                            ctx.bind_local("self", sty, s.span)
+                            let ii: u32 = 0u32
+                            while ii < s.invariants.len {
+                                let eid: u32 = ctx.ast.id_pool[(s.invariants.start + ii).to_u64()]
+                                let ity: TypeId = check_expr(mut ctx, eid, TY_BOOL)
+                                let _ = ctx.check_assign(TY_BOOL, ity, ctx.ast.exprs[eid.to_u64()].span, "invariant")
+                                ii = ii + 1u32
+                            }
+                            ctx.pop_scope()
+                            ctx.in_invariant = false
+                            ctx.in_contract = false
+                        },
+                        Option.None => {},
+                    }
+                }
+            },
+            taut_syntax.TopDecl.Let(l) => {
+                let lname: str = ctx.ast.idents[l.name.to_u64()].name.clone()
+                let hint: TypeId = TypeId { raw: NO_TYPE }
+                match ctx.env.modules[ctx.mod_idx.to_u64()].name_to_idx.get_view(lname) {
+                    Option.Some(idx_v) => {
+                        let linfo: view LetInfo = ctx.env.lets[idx_v.to_owned().to_u64()]
+                        if linfo.has_ty {
+                            hint = linfo.ty
+                        }
+                    },
+                    Option.None => {},
+                }
+                let vty: TypeId = check_expr(mut ctx, l.value, hint)
+                if hint.raw != NO_TYPE {
+                    let _ = ctx.check_assign(hint, vty, ctx.ast.exprs[l.value.to_u64()].span, "let")
+                } else {
+                    match ctx.env.modules[ctx.mod_idx.to_u64()].name_to_idx.get_view(lname) {
+                        Option.Some(idx_v) => {
+                            ctx.env.lets[idx_v.to_owned().to_u64()].ty = vty
+                        },
+                        Option.None => {},
+                    }
+                }
+            },
+            taut_syntax.TopDecl.Fn(f) => {
+                check_fn_decl(mut ctx, f)
+            },
+            _ => {},
+        }
+        di = di + 1u64
+    }
+}
+
+fn check_fn_decl(mut ctx: CheckCtx, f: taut_syntax.FnDecl) {
+    let fname: str = ctx.ast.idents[f.name.to_u64()].name.clone()
+    let fidx: u64 = match ctx.env.modules[ctx.mod_idx.to_u64()].name_to_idx.get_view(fname) {
+        Option.Some(v) => v.to_owned().to_u64(),
+        Option.None => return,
+    }
+    let finfo: FnInfo = ctx.env.fns[fidx]
+    ctx.current_fn_name = fname.clone()
+    ctx.current_fails = finfo.fails_names
+    ctx.current_uses = finfo.uses_names
+    ctx.has_uses_clause = f.has_uses
+    ctx.expected_ret = finfo.ret_type
+    ctx.has_ret_ty = f.ret_type != taut_syntax.NO_ID
+    ctx.where_bounds = std.Map.new()
+    ctx.cur_var_names = Vec.new()
+    ctx.cur_var_ids = Vec.new()
+    ctx.next_builder_region = 0u32
+
+    // Populate `where_bounds` map keyed by `TypeVar.id` from parameter/return types.
+    let wi: u64 = 0u64
+    while wi < finfo.where_var_names.len() {
+        let wn: view str = finfo.where_var_names[wi]
+        let wb: u8 = finfo.where_bits[wi]
+        let pi: u64 = 0u64
+        while pi < finfo.param_types.len() {
+            bind_var_bounds_from_ty(ctx.env.pool, finfo.param_types[pi], wn, wb, mut ctx.where_bounds)
+            pi = pi + 1u64
+        }
+        bind_var_bounds_from_ty(ctx.env.pool, finfo.ret_type, wn, wb, mut ctx.where_bounds)
+        wi = wi + 1u64
+    }
+
+    // Record report entries for `fn_effects` / `fn_fails`.
+    let eff_uses: Vec<str> = Vec.new()
+    let ui: u64 = 0u64
+    while ui < ctx.current_uses.len() { eff_uses.push(ctx.current_uses[ui].clone()); ui = ui + 1u64 }
+    let eff_fails: Vec<str> = Vec.new()
+    let fi: u64 = 0u64
+    while fi < ctx.current_fails.len() { eff_fails.push(ctx.current_fails[fi].clone()); fi = fi + 1u64 }
+    ctx.fn_effects.push(FnEffectEntry { name: fname.clone(), uses: eff_uses })
+    ctx.fn_fails.push(FnFailsEntry { name: fname.clone(), fails: eff_fails })
+
+    ctx.push_scope()
+    let p_i: u64 = 0u64
+    while p_i < finfo.param_names.len() {
+        ctx.bind_local(finfo.param_names[p_i], finfo.param_types[p_i], f.span)
+        p_i = p_i + 1u64
+    }
+
+    // Check `requires` clauses.
+    if f.req_clauses.len > 0u32 {
+        ctx.in_contract = true
+        let ri: u32 = 0u32
+        while ri < f.req_clauses.len {
+            let eid: u32 = ctx.ast.id_pool[(f.req_clauses.start + ri).to_u64()]
+            let rty: TypeId = check_expr(mut ctx, eid, TY_BOOL)
+            let _ = ctx.check_assign(TY_BOOL, rty, ctx.ast.exprs[eid.to_u64()].span, "requires")
+            ri = ri + 1u32
+        }
+        ctx.in_contract = false
+    }
+
+    // Check `ensures` clauses (`outcome` has type `Outcome(ret, err)`).
+    if f.ens_clauses.len > 0u32 {
+        ctx.in_contract = true
+        ctx.in_ensures = true
+        ctx.outcome_ok_ty = finfo.ret_type
+        ctx.outcome_err_ty = if ctx.current_fails.len() == 1u64 {
+            let segs: Vec<str> = Vec.new()
+            segs.push(ctx.current_fails[0u64].clone())
+            let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, segs)
+            if lk.found && lk.kind == DECL_KIND_ERROR {
+                ctx.env.pool.mk_error(ctx.env.errors[lk.idx.to_u64()].def)
+            } else {
+                TY_NEVER
+            }
+        } else {
+            TY_NEVER
+        }
+        let empty_args: Vec<TypeId> = Vec.new()
+        let out_def: DefId = ctx.env.pool.register_def("Core.Outcome")
+        let oargs: Vec<TypeId> = Vec.with_capacity(2u64)
+        oargs.push(ctx.outcome_ok_ty)
+        oargs.push(ctx.outcome_err_ty)
+        ctx.outcome_ty = ctx.env.pool.mk_adt(out_def, oargs.view_of(), false)
+        let _ = empty_args
+        ctx.push_scope()
+        ctx.bind_local("outcome", ctx.outcome_ty, f.span)
+        let ei: u32 = 0u32
+        while ei < f.ens_clauses.len {
+            let eid: u32 = ctx.ast.id_pool[(f.ens_clauses.start + ei).to_u64()]
+            let ety: TypeId = check_expr(mut ctx, eid, TY_BOOL)
+            let _ = ctx.check_assign(TY_BOOL, ety, ctx.ast.exprs[eid.to_u64()].span, "ensures")
+            ei = ei + 1u32
+        }
+        ctx.pop_scope()
+        ctx.in_ensures = false
+        ctx.in_contract = false
+    }
+
+    // Check executable body.
+    if f.body != taut_syntax.NO_ID {
+        let bty: TypeId = check_expr(mut ctx, f.body, finfo.ret_type)
+        if ctx.has_ret_ty {
+            let _ = ctx.check_assign(finfo.ret_type, bty, ctx.ast.exprs[f.body.to_u64()].span, "return")
+        }
+    }
+
+    ctx.pop_scope()
+    ctx.current_fn_name = ""
+}
+
+fn bind_var_bounds_from_ty(
+    pool: TypePool,
+    ty: TypeId,
+    want_name: view str,
+    bits: u8,
+    mut where_bounds: std.Map<u32, u8>,
+) {
+    match pool.kind(ty) {
+        TypeKind.TypeVar { id, is_infer: _ } => {
+            if pool.var_name(id) == want_name {
+                let prev: u8 = match where_bounds.get_view(id) {
+                    Option.Some(v) => v.to_owned(),
+                    Option.None => 0u8,
+                }
+                where_bounds.insert(id, prev | bits)
+            }
+        },
+        TypeKind.Array { elem } => bind_var_bounds_from_ty(pool, elem, want_name, bits, mut where_bounds),
+        TypeKind.ArrayBuilder { elem, reg: _ } => bind_var_bounds_from_ty(pool, elem, want_name, bits, mut where_bounds),
+        TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                bind_var_bounds_from_ty(pool, pool.id_at(elems, i), want_name, bits, mut where_bounds)
+                i = i + 1u32
+            }
+        },
+        TypeKind.Struct { def: _, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                bind_var_bounds_from_ty(pool, pool.id_at(args, i), want_name, bits, mut where_bounds)
+                i = i + 1u32
+            }
+        },
+        TypeKind.Adt { def: _, args, is_open: _ } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                bind_var_bounds_from_ty(pool, pool.id_at(args, i), want_name, bits, mut where_bounds)
+                i = i + 1u32
+            }
+        },
+        TypeKind.Opaque { def: _, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                bind_var_bounds_from_ty(pool, pool.id_at(args, i), want_name, bits, mut where_bounds)
+                i = i + 1u32
+            }
+        },
+        TypeKind.Secret { inner } => bind_var_bounds_from_ty(pool, inner, want_name, bits, mut where_bounds),
+        TypeKind.Fn { params, ret, fails: _, uses: _, regions: _ } => {
+            let i: u32 = 0u32
+            while i < params.len {
+                bind_var_bounds_from_ty(pool, pool.id_at(params, i), want_name, bits, mut where_bounds)
+                i = i + 1u32
+            }
+            bind_var_bounds_from_ty(pool, ret, want_name, bits, mut where_bounds)
+        },
+        _ => {},
+    }
+}

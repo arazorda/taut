@@ -1,0 +1,1423 @@
+namespace taut_typecheck
+
+// Shared flat-arena typed pattern `DecisionTree` compiler (Commit 45).
+//
+// Consumed by:
+// - `taut_typecheck` (exhaustiveness, or-pattern binding/type/overlap checks, closed-ADT `_` ban)
+// - `taut_core` IR interpreter (Commit 47)
+// - `taut_js` lowering (Commits 48–49)
+
+pub const NO_NODE: u32 = 4294967295u32
+
+@derive(Copy, Eq, Show)
+pub struct PatternDiag {
+    pub dummy: u8,
+}
+
+pub struct PatDiagnostic {
+    pub code: str,
+    pub line: u32,
+    pub col: u32,
+    pub message: str,
+}
+
+pub fn PatDiagnostic.new(code: view str, line: u32, col: u32, message: view str) -> PatDiagnostic {
+    PatDiagnostic {
+        code: code.to_owned(),
+        line,
+        col,
+        message: message.to_owned(),
+    }
+}
+
+/// Recorded `{ .. }` rest-pattern site for `taut audit` review.
+pub struct RestSite {
+    pub arm: u32,
+    pub line: u32,
+    pub col: u32,
+    pub owner_def: DefId,
+}
+
+@derive(Copy, Eq, Show)
+pub enum AccessStep {
+    TupleIdx { idx: u32 },
+    RecordField { name_sym: taut_base.Sym },
+    StructField { idx: u32 },
+    CtorPayload { idx: u32 },
+    CtorField { idx: u32 },
+}
+
+pub struct PatBinding {
+    pub name: str,
+    pub ty: TypeId,
+    pub path: TyRange, // indexes `DecisionTreePool.path_steps`
+}
+
+pub enum SwitchTest {
+    Bool { val: bool },
+    IntLit { raw: str },
+    Wrap32Lit { val: i32 },
+    DecLit { raw: str },
+    StrLit { val: str },
+    Ctor { owner_def: DefId, variant_idx: u32 },
+}
+
+pub struct SwitchBranch {
+    pub sw_test: SwitchTest,
+    pub target_node: u32,
+}
+
+pub enum DecisionNode {
+    Fail,
+    Leaf { arm: u32, bindings: TyRange }, // indexes `DecisionTreePool.bindings`
+    Switch {
+        path: TyRange, // indexes `DecisionTreePool.path_steps`
+        scrut_ty: TypeId,
+        branches: TyRange, // indexes `DecisionTreePool.branches`
+        default_node: u32,
+    },
+}
+
+/// Flat arena storing compiled pattern decision trees and `{ .. }` rest sites.
+pub struct DecisionTreePool {
+    pub nodes: Vec<DecisionNode>,
+    pub branches: Vec<SwitchBranch>,
+    pub bindings: Vec<PatBinding>,
+    pub path_steps: Vec<AccessStep>,
+    pub rest_sites: Vec<RestSite>,
+}
+
+pub fn DecisionTreePool.new() -> DecisionTreePool {
+    DecisionTreePool {
+        nodes: Vec.new(),
+        branches: Vec.new(),
+        bindings: Vec.new(),
+        path_steps: Vec.new(),
+        rest_sites: Vec.new(),
+    }
+}
+
+pub fn DecisionTreePool.push_node(mut tp: DecisionTreePool, move node: DecisionNode) -> u32 {
+    let id: u32 = tp.nodes.len().to_u32()
+    tp.nodes.push(move node)
+    id
+}
+
+/// Per-nominal fixed-point info for direct closed-sum containment (`WildcardOnAdtForbidden`).
+@derive(Copy, Eq, Show)
+pub struct ClosedSumInfo {
+    pub has_closed_direct: bool,
+    pub closed_param_mask: u64,
+}
+
+pub fn ClosedSumInfo.empty() -> ClosedSumInfo {
+    ClosedSumInfo { has_closed_direct: false, closed_param_mask: 0u64 }
+}
+
+/// Fixed-point table indexed by `DefId.raw` for closed-ADT / Error / RoundingMode containment.
+pub struct ClosedSumTable {
+    pub infos: std.Map<u32, ClosedSumInfo>,
+}
+
+pub fn ClosedSumTable.new() -> ClosedSumTable {
+    ClosedSumTable { infos: std.Map.new() }
+}
+
+pub fn ClosedSumTable.get(tbl: ClosedSumTable, def: DefId) -> ClosedSumInfo {
+    match tbl.infos.get_view(def.raw) {
+        .Some(v) => v.to_owned(),
+        .None => ClosedSumInfo.empty(),
+    }
+}
+
+fn ty_has_closed_direct(
+    pool: TypePool,
+    tbl: ClosedSumTable,
+    ty: TypeId,
+    seen: std.Set<u32>,
+) -> bool {
+    if seen.contains(ty.raw) {
+        return false
+    }
+    match pool.kind(ty) {
+        TypeKind.Adt { def, args, is_open } => {
+            if !is_open {
+                return true
+            }
+            let info = tbl.get(def)
+            if info.has_closed_direct {
+                return true
+            }
+            let i: u32 = 0u32
+            while i < args.len && i < 64u32 {
+                if ((info.closed_param_mask >> i.to_u64()) & 1u64) != 0u64 {
+                    if ty_has_closed_direct(pool, tbl, pool.id_at(args, i), seen) {
+                        return true
+                    }
+                }
+                i = i + 1u32
+            }
+            false
+        }
+        TypeKind.Error { .. } => true,
+        TypeKind.ErrorSet { .. } => true,
+        TypeKind.RoundingMode => true,
+        TypeKind.Struct { def, args } => {
+            let info = tbl.get(def)
+            if info.has_closed_direct {
+                return true
+            }
+            let i: u32 = 0u32
+            while i < args.len && i < 64u32 {
+                if ((info.closed_param_mask >> i.to_u64()) & 1u64) != 0u64 {
+                    if ty_has_closed_direct(pool, tbl, pool.id_at(args, i), seen) {
+                        return true
+                    }
+                }
+                i = i + 1u32
+            }
+            false
+        }
+        TypeKind.Opaque { def, args } => {
+            let info = tbl.get(def)
+            if info.has_closed_direct {
+                return true
+            }
+            let i: u32 = 0u32
+            while i < args.len && i < 64u32 {
+                if ((info.closed_param_mask >> i.to_u64()) & 1u64) != 0u64 {
+                    if ty_has_closed_direct(pool, tbl, pool.id_at(args, i), seen) {
+                        return true
+                    }
+                }
+                i = i + 1u32
+            }
+            false
+        }
+        TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if ty_has_closed_direct(pool, tbl, pool.id_at(elems, i), seen) {
+                    return true
+                }
+                i = i + 1u32
+            }
+            false
+        }
+        TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                if ty_has_closed_direct(pool, tbl, pool.field_at(fields, i).ty, seen) {
+                    return true
+                }
+                i = i + 1u32
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// True iff `ty` is or directly contains a closed sum (`Adt(!is_open)`, `Error`, `ErrorSet`, `RoundingMode`).
+pub fn ty_contains_closed_sum(pool: TypePool, tbl: ClosedSumTable, ty: TypeId) -> bool {
+    let seen: std.Set<u32> = std.Set.new()
+    ty_has_closed_direct(pool, tbl, ty, seen)
+}
+
+fn find_param_idx(pool: TypePool, pids: [u32], ty: TypeId) -> Option<u32> {
+    match pool.kind(ty) {
+        TypeKind.TypeVar { id, .. } => {
+            let i: u64 = 0u64
+            while i < pids.len() {
+                if pids[i] == id {
+                    return .Some(i.to_u32())
+                }
+                i = i + 1u64
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// Computes the least fixed point of `ClosedSumTable` across all structs/ADTs/opaques in `env`.
+pub fn compute_closed_sum_fixpoint(pool: TypePool, payloads: NominalPayloadTable) -> ClosedSumTable {
+    let tbl = ClosedSumTable.new()
+    let changed: bool = true
+    let iter: u32 = 0u32
+    while changed && iter < 128u32 {
+        changed = false
+        iter = iter + 1u32
+        // Structs
+        for dk in payloads.struct_fields.keys_view() {
+            let .Some(fs) = payloads.struct_fields.get_view(dk) else { continue }
+            let def_id = DefId { raw: dk }
+            let cur = tbl.get(def_id)
+            let next_direct: bool = cur.has_closed_direct
+            let next_mask: u64 = cur.closed_param_mask
+            let pids_opt = payloads.struct_param_ids.get_view(dk)
+            let i: u64 = 0u64
+            while i < fs.len() {
+                let fty = fs[i]
+                match pids_opt {
+                    .Some(pids) => {
+                        match find_param_idx(pool, pids.view_of(), fty) {
+                            .Some(pidx) => {
+                                if pidx < 64u32 {
+                                    next_mask = next_mask | (1u64 << pidx.to_u64())
+                                }
+                            }
+                            .None => {
+                                if ty_contains_closed_sum(pool, tbl, fty) {
+                                    next_direct = true
+                                }
+                            }
+                        }
+                    }
+                    .None => {
+                        if ty_contains_closed_sum(pool, tbl, fty) {
+                            next_direct = true
+                        }
+                    }
+                }
+                i = i + 1u64
+            }
+            if next_direct != cur.has_closed_direct || next_mask != cur.closed_param_mask {
+                tbl.infos.insert(def_id.raw, ClosedSumInfo { has_closed_direct: next_direct, closed_param_mask: next_mask })
+                changed = true
+            }
+        }
+        // ADTs
+        for dk in payloads.adt_payloads.keys_view() {
+            let .Some(ps) = payloads.adt_payloads.get_view(dk) else { continue }
+            let def_id = DefId { raw: dk }
+            let cur = tbl.get(def_id)
+            let next_direct: bool = cur.has_closed_direct
+            let next_mask: u64 = cur.closed_param_mask
+            let pids_opt = payloads.adt_param_ids.get_view(dk)
+            let i: u64 = 0u64
+            while i < ps.len() {
+                let pty = ps[i]
+                match pids_opt {
+                    .Some(pids) => {
+                        match find_param_idx(pool, pids.view_of(), pty) {
+                            .Some(pidx) => {
+                                if pidx < 64u32 {
+                                    next_mask = next_mask | (1u64 << pidx.to_u64())
+                                }
+                            }
+                            .None => {
+                                if ty_contains_closed_sum(pool, tbl, pty) {
+                                    next_direct = true
+                                }
+                            }
+                        }
+                    }
+                    .None => {
+                        if ty_contains_closed_sum(pool, tbl, pty) {
+                            next_direct = true
+                        }
+                    }
+                }
+                i = i + 1u64
+            }
+            if next_direct != cur.has_closed_direct || next_mask != cur.closed_param_mask {
+                tbl.infos.insert(def_id.raw, ClosedSumInfo { has_closed_direct: next_direct, closed_param_mask: next_mask })
+                changed = true
+            }
+        }
+        // Opaques
+        for dk in payloads.opaque_bases.keys_view() {
+            let .Some(base_ty) = payloads.opaque_bases.get_view(dk) else { continue }
+            let def_id = DefId { raw: dk }
+            let cur = tbl.get(def_id)
+            let next_direct: bool = cur.has_closed_direct
+            let next_mask: u64 = cur.closed_param_mask
+            let bty = base_ty.to_owned()
+            let pids_opt = payloads.opaque_param_ids.get_view(dk)
+            match pids_opt {
+                .Some(pids) => {
+                    match find_param_idx(pool, pids.view_of(), bty) {
+                        .Some(pidx) => {
+                            if pidx < 64u32 {
+                                next_mask = next_mask | (1u64 << pidx.to_u64())
+                            }
+                        }
+                        .None => {
+                            if ty_contains_closed_sum(pool, tbl, bty) {
+                                next_direct = true
+                            }
+                        }
+                    }
+                }
+                .None => {
+                    if ty_contains_closed_sum(pool, tbl, bty) {
+                        next_direct = true
+                    }
+                }
+            }
+            if next_direct != cur.has_closed_direct || next_mask != cur.closed_param_mask {
+                tbl.infos.insert(def_id.raw, ClosedSumInfo { has_closed_direct: next_direct, closed_param_mask: next_mask })
+                changed = true
+            }
+        }
+    }
+    tbl
+}
+
+/// Variant specification supplied to `compile_simple_match` for sum-type exhaustiveness & ctor resolution.
+pub struct MatchVariantSpec {
+    pub owner_def: DefId,
+    pub variant_idx: u32,
+    pub name: str,
+    pub is_tuple: bool,
+    pub is_record: bool,
+    pub tuple_types: Vec<TypeId>,
+    pub field_names: Vec<str>,
+    pub field_types: Vec<TypeId>,
+}
+
+/// Compiled match output (root node ID + per-arm binding lists + diagnostics).
+pub struct CompiledMatchTree {
+    pub root_node: u32,
+    pub diagnostics: Vec<PatDiagnostic>,
+}
+
+/// Simplified pattern representation decoupled from syntax arena so both `taut_typecheck`
+/// and standalone unit tests can compile & verify `DecisionTree`s directly.
+pub enum SimplePatKind {
+    Wildcard,
+    Var { name: str },
+    Bool { val: bool },
+    Int { raw: str },
+    Str { val: str },
+    Ctor { name: str, args: Vec<SimplePat>, field_names: Vec<str>, field_pats: Vec<SimplePat>, has_rest: bool },
+    Tuple { elems: Vec<SimplePat> },
+    Record { field_names: Vec<str>, field_pats: Vec<SimplePat>, has_rest: bool },
+    Or { alts: Vec<SimplePat> },
+}
+
+pub struct SimplePat {
+    pub kind: SimplePatKind,
+    pub line: u32,
+    pub col: u32,
+}
+
+pub struct ArmBindingInfo {
+    pub names: Vec<str>,
+    pub tys: Vec<TypeId>,
+}
+
+fn find_variant_by_name(variants: [MatchVariantSpec], name: view str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < variants.len() {
+        if variants[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn has_name(names: [str], target: view str) -> bool {
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == target {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn validate_and_collect_pat(
+    pool: TypePool,
+    closed_tbl: ClosedSumTable,
+    mut tp: DecisionTreePool,
+    arm_idx: u32,
+    pat: SimplePat,
+    scrut_ty: TypeId,
+    skip_lit_ty_check: bool,
+    variants: [MatchVariantSpec],
+    mut bindings: ArmBindingInfo,
+    mut diags: Vec<PatDiagnostic>,
+) {
+    match pat.kind {
+        SimplePatKind.Wildcard => {
+            if ty_contains_closed_sum(pool, closed_tbl, scrut_ty) {
+                diags.push(PatDiagnostic.new(
+                    "WildcardOnAdtForbidden",
+                    pat.line,
+                    pat.col,
+                    "Wildcard `_` is forbidden on closed ADT/Error/RoundingMode types; list every variant explicitly",
+                ))
+            }
+        }
+        SimplePatKind.Var { name } => {
+            if name != "_" && ty_contains_closed_sum(pool, closed_tbl, scrut_ty) {
+                diags.push(PatDiagnostic.new(
+                    "WildcardOnAdtForbidden",
+                    pat.line,
+                    pat.col,
+                    "Bare variable pattern is forbidden on closed ADT/Error/RoundingMode types; match variants explicitly",
+                ))
+            }
+            if name != "_" {
+                if has_name(bindings.names.view_of(), name) {
+                    diags.push(PatDiagnostic.new(
+                        "DuplicatePatternBinding",
+                        pat.line,
+                        pat.col,
+                        "Duplicate pattern binding '${name}'",
+                    ))
+                } else {
+                    bindings.names.push(name.clone())
+                    bindings.tys.push(scrut_ty)
+                }
+            }
+        }
+        SimplePatKind.Bool { .. } => {
+            if !skip_lit_ty_check {
+                match pool.kind(scrut_ty) {
+                    TypeKind.Bool => {}
+                    _ => diags.push(PatDiagnostic.new("PatternTypeMismatch", pat.line, pat.col, "Bool pattern does not match scrutinee type")),
+                }
+            }
+        }
+        SimplePatKind.Int { .. } => {
+            if !skip_lit_ty_check {
+                match pool.kind(scrut_ty) {
+                    TypeKind.Int => {}
+                    TypeKind.Int32 => {}
+                    TypeKind.WrapInt32 => {}
+                    TypeKind.BigInt => {}
+                    TypeKind.Domain { .. } => {}
+                    _ => diags.push(PatDiagnostic.new("PatternTypeMismatch", pat.line, pat.col, "Integer pattern does not match scrutinee type")),
+                }
+            }
+        }
+        SimplePatKind.Str { .. } => {
+            if !skip_lit_ty_check {
+                match pool.kind(scrut_ty) {
+                    TypeKind.Text => {}
+                    TypeKind.StaticText => {}
+                    _ => diags.push(PatDiagnostic.new("PatternTypeMismatch", pat.line, pat.col, "String pattern does not match scrutinee type")),
+                }
+            }
+        }
+        SimplePatKind.Ctor { name, args, field_names, field_pats, has_rest } => {
+            match find_variant_by_name(variants, name) {
+                .None => {
+                    diags.push(PatDiagnostic.new(
+                        "UnknownPatternConstructor",
+                        pat.line,
+                        pat.col,
+                        "Unknown constructor '${name}'",
+                    ))
+                }
+                .Some(vi) => {
+                    let v = variants[vi]
+                    if has_rest {
+                        tp.rest_sites.push(RestSite {
+                            arm: arm_idx,
+                            line: pat.line,
+                            col: pat.col,
+                            owner_def: v.owner_def,
+                        })
+                    }
+                    if v.is_tuple {
+                        if args.len() != v.tuple_types.len() {
+                            diags.push(PatDiagnostic.new(
+                                "PatternPayloadMismatch",
+                                pat.line,
+                                pat.col,
+                                "Constructor '${name}' payload arity mismatch",
+                            ))
+                        } else {
+                            let i: u64 = 0u64
+                            while i < args.len() {
+                                validate_and_collect_pat(
+                                    pool,
+                                    closed_tbl,
+                                    mut tp,
+                                    arm_idx,
+                                    args[i],
+                                    v.tuple_types[i],
+                                    false,
+                                    [],
+                                    mut bindings,
+                                    mut diags,
+                                )
+                                i = i + 1u64
+                            }
+                        }
+                    } else if v.is_record {
+                        let seen_f: Vec<str> = Vec.new()
+                        let fi: u64 = 0u64
+                        while fi < field_names.len() {
+                            let fname: view str = field_names[fi]
+                            if has_name(seen_f.view_of(), fname) {
+                                diags.push(PatDiagnostic.new("DuplicatePatternField", pat.line, pat.col, "Duplicate field '${fname}'"))
+                            } else {
+                                seen_f.push(fname.to_owned())
+                            }
+                            let found_idx: Option<u64> = .None
+                            let vi_f: u64 = 0u64
+                            while vi_f < v.field_names.len() {
+                                if v.field_names[vi_f] == fname {
+                                    found_idx = .Some(vi_f)
+                                    break
+                                }
+                                vi_f = vi_f + 1u64
+                            }
+                            match found_idx {
+                                .None => diags.push(PatDiagnostic.new("UnknownPatternField", pat.line, pat.col, "Unknown field '${fname}' on '${name}'")),
+                                .Some(fidx) => {
+                                    validate_and_collect_pat(
+                                        pool,
+                                        closed_tbl,
+                                        mut tp,
+                                        arm_idx,
+                                        field_pats[fi],
+                                        v.field_types[fidx],
+                                        false,
+                                        [],
+                                        mut bindings,
+                                        mut diags,
+                                    )
+                                }
+                            }
+                            fi = fi + 1u64
+                        }
+                        if !has_rest {
+                            let ri: u64 = 0u64
+                            while ri < v.field_names.len() {
+                                if !has_name(seen_f.view_of(), v.field_names[ri]) {
+                                    diags.push(PatDiagnostic.new("MissingPatternField", pat.line, pat.col, "Missing field in '${name}' pattern"))
+                                }
+                                ri = ri + 1u64
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        SimplePatKind.Tuple { elems } => {
+            match pool.kind(scrut_ty) {
+                TypeKind.Tuple { elems: te } => {
+                    if elems.len() != te.len.to_u64() {
+                        diags.push(PatDiagnostic.new("PatternPayloadMismatch", pat.line, pat.col, "Tuple pattern arity mismatch"))
+                    } else {
+                        let i: u64 = 0u64
+                        while i < elems.len() {
+                            validate_and_collect_pat(
+                                pool,
+                                closed_tbl,
+                                mut tp,
+                                arm_idx,
+                                elems[i],
+                                pool.id_at(te, i.to_u32()),
+                                false,
+                                [],
+                                mut bindings,
+                                mut diags,
+                            )
+                            i = i + 1u64
+                        }
+                    }
+                }
+                _ => diags.push(PatDiagnostic.new("PatternTypeMismatch", pat.line, pat.col, "Tuple pattern does not match scrutinee type")),
+            }
+        }
+        SimplePatKind.Record { field_names, field_pats, has_rest } => {
+            if has_rest {
+                tp.rest_sites.push(RestSite {
+                    arm: arm_idx,
+                    line: pat.line,
+                    col: pat.col,
+                    owner_def: DefId { raw: NO_DEF },
+                })
+            }
+            let fi: u64 = 0u64
+            while fi < field_names.len() {
+                validate_and_collect_pat(
+                    pool,
+                    closed_tbl,
+                    mut tp,
+                    arm_idx,
+                    field_pats[fi],
+                    TY_INT,
+                    true,
+                    [],
+                    mut bindings,
+                    mut diags,
+                )
+                fi = fi + 1u64
+            }
+        }
+        SimplePatKind.Or { alts } => {
+            if alts.len() == 0u64 {
+                return
+            }
+            let first_b = ArmBindingInfo { names: Vec.new(), tys: Vec.new() }
+            validate_and_collect_pat(pool, closed_tbl, mut tp, arm_idx, alts[0], scrut_ty, skip_lit_ty_check, variants, mut first_b, mut diags)
+            let a_idx: u64 = 1u64
+            while a_idx < alts.len() {
+                let alt_b = ArmBindingInfo { names: Vec.new(), tys: Vec.new() }
+                validate_and_collect_pat(pool, closed_tbl, mut tp, arm_idx, alts[a_idx], scrut_ty, skip_lit_ty_check, variants, mut alt_b, mut diags)
+                // Check identical binding names & types across or-pattern alternatives!
+                if alt_b.names.len() != first_b.names.len() {
+                    diags.push(PatDiagnostic.new(
+                        "OrPatternBindingMismatch",
+                        alts[a_idx].line,
+                        alts[a_idx].col,
+                        "All or-pattern alternatives must bind the exact same variable set",
+                    ))
+                } else {
+                    let bi: u64 = 0u64
+                    while bi < first_b.names.len() {
+                        let bname: view str = first_b.names[bi]
+                        let match_idx: Option<u64> = .None
+                        let bj: u64 = 0u64
+                        while bj < alt_b.names.len() {
+                            if alt_b.names[bj] == bname {
+                                match_idx = .Some(bj)
+                                break
+                            }
+                            bj = bj + 1u64
+                        }
+                        match match_idx {
+                            .None => {
+                                diags.push(PatDiagnostic.new(
+                                    "OrPatternBindingMismatch",
+                                    alts[a_idx].line,
+                                    alts[a_idx].col,
+                                    "Or-pattern alternative missing binding '${bname}'",
+                                ))
+                            }
+                            .Some(j) => {
+                                if !type_eq_strict(pool, first_b.tys[bi], alt_b.tys[j]) {
+                                    diags.push(PatDiagnostic.new(
+                                        "OrPatternTypeMismatch",
+                                        alts[a_idx].line,
+                                        alts[a_idx].col,
+                                        "Or-pattern binding '${bname}' has mismatched type across alternatives",
+                                    ))
+                                }
+                            }
+                        }
+                        bi = bi + 1u64
+                    }
+                }
+                a_idx = a_idx + 1u64
+            }
+            // Promote validated first_b into caller bindings
+            let k: u64 = 0u64
+            while k < first_b.names.len() {
+                if has_name(bindings.names.view_of(), first_b.names[k]) {
+                    diags.push(PatDiagnostic.new("DuplicatePatternBinding", pat.line, pat.col, "Duplicate pattern binding"))
+                } else {
+                    bindings.names.push(first_b.names[k].clone())
+                    bindings.tys.push(first_b.tys[k])
+                }
+                k = k + 1u64
+            }
+        }
+    }
+}
+
+fn pat_is_irrefutable(pat: SimplePat) -> bool {
+    match pat.kind {
+        SimplePatKind.Wildcard => true,
+        SimplePatKind.Var { .. } => true,
+        SimplePatKind.Tuple { elems } => {
+            let i: u64 = 0u64
+            while i < elems.len() {
+                if !pat_is_irrefutable(elems[i]) {
+                    return false
+                }
+                i = i + 1u64
+            }
+            true
+        }
+        SimplePatKind.Record { field_pats, .. } => {
+            let i: u64 = 0u64
+            while i < field_pats.len() {
+                if !pat_is_irrefutable(field_pats[i]) {
+                    return false
+                }
+                i = i + 1u64
+            }
+            true
+        }
+        SimplePatKind.Or { alts } => {
+            let i: u64 = 0u64
+            while i < alts.len() {
+                if pat_is_irrefutable(alts[i]) {
+                    return true
+                }
+                i = i + 1u64
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn ctor_payload_is_irrefutable(pat: SimplePat) -> bool {
+    match pat.kind {
+        SimplePatKind.Ctor { args, field_pats, .. } => {
+            let i: u64 = 0u64
+            while i < args.len() {
+                if !pat_is_irrefutable(args[i]) {
+                    return false
+                }
+                i = i + 1u64
+            }
+            let j: u64 = 0u64
+            while j < field_pats.len() {
+                if !pat_is_irrefutable(field_pats[j]) {
+                    return false
+                }
+                j = j + 1u64
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+enum CovPat {
+    Any,
+    Bool { val: bool },
+    Lit { key: str },
+    Tuple { elems: Vec<CovPat> },
+    Ctor { name: str, args: Vec<CovPat> },
+}
+
+fn clone_cov_pat(p: CovPat) -> CovPat {
+    match p {
+        CovPat.Any => CovPat.Any,
+        CovPat.Bool { val } => CovPat.Bool { val },
+        CovPat.Lit { key } => CovPat.Lit { key: key.clone() },
+        CovPat.Tuple { elems } => {
+            let out: Vec<CovPat> = Vec.with_capacity(elems.len())
+            let i: u64 = 0u64
+            while i < elems.len() {
+                out.push(clone_cov_pat(elems[i]))
+                i = i + 1u64
+            }
+            CovPat.Tuple { elems: out }
+        }
+        CovPat.Ctor { name, args } => {
+            let out: Vec<CovPat> = Vec.with_capacity(args.len())
+            let i: u64 = 0u64
+            while i < args.len() {
+                out.push(clone_cov_pat(args[i]))
+                i = i + 1u64
+            }
+            CovPat.Ctor { name: name.clone(), args: out }
+        }
+    }
+}
+
+fn cov_pat_key(p: CovPat) -> str {
+    match p {
+        CovPat.Any => "_",
+        CovPat.Bool { val } => if val { "true" } else { "false" },
+        CovPat.Lit { key } => key.clone(),
+        CovPat.Tuple { elems } => {
+            let s: str = "("
+            let i: u64 = 0u64
+            while i < elems.len() {
+                if i > 0u64 { s.push(",") }
+                s.push(cov_pat_key(elems[i]))
+                i = i + 1u64
+            }
+            s.push(")")
+            s
+        }
+        CovPat.Ctor { name, args } => {
+            let s: str = name.clone()
+            if args.len() > 0u64 {
+                s.push("(")
+                let i: u64 = 0u64
+                while i < args.len() {
+                    if i > 0u64 { s.push(",") }
+                    s.push(cov_pat_key(args[i]))
+                    i = i + 1u64
+                }
+                s.push(")")
+            }
+            s
+        }
+    }
+}
+
+fn simple_to_single_cov(pat: SimplePat, variants: [MatchVariantSpec]) -> CovPat {
+    match pat.kind {
+        SimplePatKind.Wildcard => CovPat.Any,
+        SimplePatKind.Var { .. } => CovPat.Any,
+        SimplePatKind.Bool { val } => CovPat.Bool { val },
+        SimplePatKind.Int { raw } => CovPat.Lit { key: "i:${raw}" },
+        SimplePatKind.Str { val } => CovPat.Lit { key: "s:${val}" },
+        SimplePatKind.Tuple { elems } => {
+            let out: Vec<CovPat> = Vec.with_capacity(elems.len())
+            let i: u64 = 0u64
+            while i < elems.len() {
+                out.push(simple_to_single_cov(elems[i], []))
+                i = i + 1u64
+            }
+            CovPat.Tuple { elems: out }
+        }
+        SimplePatKind.Ctor { name, args, field_names, field_pats, .. } => {
+            match find_variant_by_name(variants, name) {
+                .Some(vi) => {
+                    let v = variants[vi]
+                    if v.is_tuple {
+                        let out: Vec<CovPat> = Vec.with_capacity(v.tuple_types.len())
+                        let i: u64 = 0u64
+                        while i < v.tuple_types.len() {
+                            if i < args.len() {
+                                out.push(simple_to_single_cov(args[i], []))
+                            } else {
+                                out.push(CovPat.Any)
+                            }
+                            i = i + 1u64
+                        }
+                        CovPat.Ctor { name: name.clone(), args: out }
+                    } else if v.is_record {
+                        let out: Vec<CovPat> = Vec.with_capacity(v.field_names.len())
+                        let fi: u64 = 0u64
+                        while fi < v.field_names.len() {
+                            let fname: view str = v.field_names[fi]
+                            let cp: CovPat = CovPat.Any
+                            let pi: u64 = 0u64
+                            while pi < field_names.len() {
+                                if field_names[pi] == fname && pi < field_pats.len() {
+                                    cp = simple_to_single_cov(field_pats[pi], [])
+                                    break
+                                }
+                                pi = pi + 1u64
+                            }
+                            out.push(move cp)
+                            fi = fi + 1u64
+                        }
+                        CovPat.Ctor { name: name.clone(), args: out }
+                    } else {
+                        CovPat.Ctor { name: name.clone(), args: Vec.new() }
+                    }
+                }
+                .None => {
+                    let out: Vec<CovPat> = Vec.with_capacity(args.len())
+                    let i: u64 = 0u64
+                    while i < args.len() {
+                        out.push(simple_to_single_cov(args[i], []))
+                        i = i + 1u64
+                    }
+                    CovPat.Ctor { name: name.clone(), args: out }
+                }
+            }
+        }
+        _ => CovPat.Any,
+    }
+}
+
+fn expand_or_cov(pat: SimplePat, variants: [MatchVariantSpec], mut out: Vec<CovPat>) {
+    match pat.kind {
+        SimplePatKind.Or { alts } => {
+            let i: u64 = 0u64
+            while i < alts.len() {
+                expand_or_cov(alts[i], variants, mut out)
+                i = i + 1u64
+            }
+        }
+        SimplePatKind.Tuple { elems } => {
+            // Check if any elem contains an Or; expand cross-product via recursive rows if needed
+            let has_nested_or: bool = false
+            let i: u64 = 0u64
+            while i < elems.len() {
+                if elems[i].kind is SimplePatKind.Or { .. } {
+                    has_nested_or = true
+                    break
+                }
+                i = i + 1u64
+            }
+            if !has_nested_or {
+                out.push(simple_to_single_cov(pat, variants))
+            } else {
+                // Keep exact conservative expansion by expanding first Or elem
+                let acc: Vec<Vec<CovPat>> = Vec.new()
+                acc.push(Vec.new())
+                let ei: u64 = 0u64
+                while ei < elems.len() {
+                    let choices: Vec<CovPat> = Vec.new()
+                    expand_or_cov(elems[ei], [], mut choices)
+                    let next_acc: Vec<Vec<CovPat>> = Vec.new()
+                    let ai: u64 = 0u64
+                    while ai < acc.len() && next_acc.len() < 256u64 {
+                        let ci: u64 = 0u64
+                        while ci < choices.len() && next_acc.len() < 256u64 {
+                            let row: Vec<CovPat> = Vec.with_capacity(acc[ai].len() + 1u64)
+                            let ri: u64 = 0u64
+                            while ri < acc[ai].len() {
+                                row.push(clone_cov_pat(acc[ai][ri]))
+                                ri = ri + 1u64
+                            }
+                            row.push(clone_cov_pat(choices[ci]))
+                            next_acc.push(move row)
+                            ci = ci + 1u64
+                        }
+                        ai = ai + 1u64
+                    }
+                    acc = next_acc
+                    ei = ei + 1u64
+                }
+                let fi: u64 = 0u64
+                while fi < acc.len() {
+                    let cp_elems: Vec<CovPat> = Vec.with_capacity(acc[fi].len())
+                    let ri: u64 = 0u64
+                    while ri < acc[fi].len() {
+                        cp_elems.push(clone_cov_pat(acc[fi][ri]))
+                        ri = ri + 1u64
+                    }
+                    out.push(CovPat.Tuple { elems: cp_elems })
+                    fi = fi + 1u64
+                }
+            }
+        }
+        _ => out.push(simple_to_single_cov(pat, variants)),
+    }
+}
+
+fn push_tail_cols(row: [CovPat], start: u64, mut dst: Vec<CovPat>) {
+    let i: u64 = start
+    while i < row.len() {
+        dst.push(clone_cov_pat(row[i]))
+        i = i + 1u64
+    }
+}
+
+/// Sound Maranget-style uncovered-row check over `CovPat` matrices.
+/// Returns `true` iff at least one value of `col_tys` is NOT covered by `rows`.
+fn has_uncovered_rows(pool: TypePool, col_tys: [TypeId], rows: [Vec<CovPat>]) -> bool {
+    if rows.len() == 0u64 {
+        return true
+    }
+    if col_tys.len() == 0u64 {
+        return false
+    }
+    let t0 = col_tys[0]
+    let tail_tys = col_tys[1..]
+    match pool.kind(t0) {
+        TypeKind.Bool => {
+            let t_rows: Vec<Vec<CovPat>> = Vec.new()
+            let f_rows: Vec<Vec<CovPat>> = Vec.new()
+            let ri: u64 = 0u64
+            while ri < rows.len() {
+                let row = rows[ri].view_of()
+                if row.len() > 0u64 {
+                    match row[0] {
+                        CovPat.Any => {
+                            let tr: Vec<CovPat> = Vec.new()
+                            push_tail_cols(row, 1u64, mut tr)
+                            t_rows.push(move tr)
+                            let fr: Vec<CovPat> = Vec.new()
+                            push_tail_cols(row, 1u64, mut fr)
+                            f_rows.push(move fr)
+                        }
+                        CovPat.Bool { val } => {
+                            let nr: Vec<CovPat> = Vec.new()
+                            push_tail_cols(row, 1u64, mut nr)
+                            if val {
+                                t_rows.push(move nr)
+                            } else {
+                                f_rows.push(move nr)
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                ri = ri + 1u64
+            }
+            has_uncovered_rows(pool, tail_tys, t_rows.view_of())
+                || has_uncovered_rows(pool, tail_tys, f_rows.view_of())
+        }
+        TypeKind.Tuple { elems } => {
+            let next_tys: Vec<TypeId> = Vec.with_capacity(elems.len.to_u64() + tail_tys.len())
+            let ei: u32 = 0u32
+            while ei < elems.len {
+                next_tys.push(pool.id_at(elems, ei))
+                ei = ei + 1u32
+            }
+            let ti: u64 = 0u64
+            while ti < tail_tys.len() {
+                next_tys.push(tail_tys[ti])
+                ti = ti + 1u64
+            }
+            let next_rows: Vec<Vec<CovPat>> = Vec.new()
+            let ri: u64 = 0u64
+            while ri < rows.len() {
+                let row = rows[ri].view_of()
+                if row.len() > 0u64 {
+                    match row[0] {
+                        CovPat.Any => {
+                            let nr: Vec<CovPat> = Vec.with_capacity(elems.len.to_u64() + row.len() - 1u64)
+                            let ai: u32 = 0u32
+                            while ai < elems.len {
+                                nr.push(CovPat.Any)
+                                ai = ai + 1u32
+                            }
+                            push_tail_cols(row, 1u64, mut nr)
+                            next_rows.push(move nr)
+                        }
+                        CovPat.Tuple { elems: pe } => {
+                            if pe.len() == elems.len.to_u64() {
+                                let nr: Vec<CovPat> = Vec.with_capacity(pe.len() + row.len() - 1u64)
+                                let pi: u64 = 0u64
+                                while pi < pe.len() {
+                                    nr.push(clone_cov_pat(pe[pi]))
+                                    pi = pi + 1u64
+                                }
+                                push_tail_cols(row, 1u64, mut nr)
+                                next_rows.push(move nr)
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                ri = ri + 1u64
+            }
+            has_uncovered_rows(pool, next_tys.view_of(), next_rows.view_of())
+        }
+        _ => {
+            // Infinite or unknown nested-variant domain: fail-closed, only `Any` covers default.
+            let def_rows: Vec<Vec<CovPat>> = Vec.new()
+            let ri: u64 = 0u64
+            while ri < rows.len() {
+                let row = rows[ri].view_of()
+                if row.len() > 0u64 {
+                    match row[0] {
+                        CovPat.Any => {
+                            let nr: Vec<CovPat> = Vec.new()
+                            push_tail_cols(row, 1u64, mut nr)
+                            def_rows.push(move nr)
+                        }
+                        _ => {}
+                    }
+                }
+                ri = ri + 1u64
+            }
+            has_uncovered_rows(pool, tail_tys, def_rows.view_of())
+        }
+    }
+}
+
+struct TopPatEntry {
+    key: str,
+    ctor_name: str,
+    is_irref: bool,
+}
+
+fn collect_top_entries(pat: SimplePat, variants: [MatchVariantSpec], mut out: Vec<TopPatEntry>, mut has_wild: bool) {
+    match pat.kind {
+        SimplePatKind.Wildcard => has_wild = true,
+        SimplePatKind.Var { .. } => has_wild = true,
+        SimplePatKind.Bool { val } => {
+            let k = if val { "true" } else { "false" }
+            out.push(TopPatEntry { key: k.clone(), ctor_name: k, is_irref: true })
+        }
+        SimplePatKind.Int { raw } => {
+            out.push(TopPatEntry { key: raw.clone(), ctor_name: raw.clone(), is_irref: true })
+        }
+        SimplePatKind.Str { val } => {
+            out.push(TopPatEntry { key: val.clone(), ctor_name: val.clone(), is_irref: true })
+        }
+        SimplePatKind.Ctor { name, .. } => {
+            let irref = ctor_payload_is_irrefutable(pat)
+            let key = if irref {
+                name.clone()
+            } else {
+                cov_pat_key(simple_to_single_cov(pat, variants))
+            }
+            out.push(TopPatEntry { key, ctor_name: name.clone(), is_irref: irref })
+        }
+        SimplePatKind.Or { alts } => {
+            let i: u64 = 0u64
+            while i < alts.len() {
+                collect_top_entries(alts[i], variants, mut out, mut has_wild)
+                i = i + 1u64
+            }
+        }
+        _ => {}
+    }
+}
+
+fn variant_is_exhaustive(
+    pool: TypePool,
+    v: MatchVariantSpec,
+    all_covs: [CovPat],
+) -> bool {
+    let payload_tys: [TypeId] = if v.is_tuple {
+        v.tuple_types.view_of()
+    } else if v.is_record {
+        v.field_types.view_of()
+    } else {
+        []
+    }
+    let rows: Vec<Vec<CovPat>> = Vec.new()
+    let ci: u64 = 0u64
+    while ci < all_covs.len() {
+        match all_covs[ci] {
+            CovPat.Any => return true,
+            CovPat.Ctor { name, args } => {
+                if name == v.name {
+                    if payload_tys.len() == 0u64 {
+                        return true
+                    }
+                    if args.len() == payload_tys.len() {
+                        let row: Vec<CovPat> = Vec.with_capacity(args.len())
+                        let ai: u64 = 0u64
+                        while ai < args.len() {
+                            row.push(clone_cov_pat(args[ai]))
+                            ai = ai + 1u64
+                        }
+                        rows.push(move row)
+                    }
+                }
+            }
+            _ => {}
+        }
+        ci = ci + 1u64
+    }
+    if rows.len() == 0u64 {
+        return false
+    }
+    !has_uncovered_rows(pool, payload_tys, rows.view_of())
+}
+
+/// Compiles match arms into a flat-arena `DecisionTree` and validates exhaustiveness,
+/// reachability, or-pattern overlap/binding/type rules, and closed-ADT `_` bans.
+pub fn compile_simple_match(
+    pool: TypePool,
+    closed_tbl: ClosedSumTable,
+    mut tp: DecisionTreePool,
+    scrut_ty: TypeId,
+    arms: [SimplePat],
+    variants: [MatchVariantSpec],
+    line: u32,
+    col: u32,
+) -> CompiledMatchTree {
+    let diags: Vec<PatDiagnostic> = Vec.new()
+    let covered_keys: std.Set<str> = std.Set.new()
+    let covered_all: bool = false
+    let all_covs: Vec<CovPat> = Vec.new()
+    let br_start: u32 = tp.branches.len().to_u32()
+    let br_count: u32 = 0u32
+    let default_node: u32 = NO_NODE
+
+    let ai: u64 = 0u64
+    while ai < arms.len() {
+        let arm_pat = arms[ai]
+        if covered_all {
+            diags.push(PatDiagnostic.new(
+                "UnreachablePattern",
+                arm_pat.line,
+                arm_pat.col,
+                "Match arm is unreachable; all cases were already covered",
+            ))
+        }
+        let bindings = ArmBindingInfo { names: Vec.new(), tys: Vec.new() }
+        validate_and_collect_pat(pool, closed_tbl, mut tp, ai.to_u32(), arm_pat, scrut_ty, false, variants, mut bindings, mut diags)
+
+        // Expand for nested exhaustiveness checking
+        expand_or_cov(arm_pat, variants, mut all_covs)
+
+        // Check top-level overlap / reachability keys (payload-sensitive for Ctor!)
+        let arm_entries: Vec<TopPatEntry> = Vec.new()
+        let arm_wild: bool = false
+        collect_top_entries(arm_pat, variants, mut arm_entries, mut arm_wild)
+
+        // Detect intra-arm overlapping or-pattern alternatives
+        let arm_seen: std.Set<str> = std.Set.new()
+        let arm_irref_ctors: std.Set<str> = std.Set.new()
+        let ki: u64 = 0u64
+        while ki < arm_entries.len() {
+            let entry = arm_entries[ki]
+            let kstr: view str = entry.key
+            let is_dup_arm: bool = arm_seen.contains(kstr.to_owned()) || arm_irref_ctors.contains(entry.ctor_name.clone())
+            if is_dup_arm {
+                diags.push(PatDiagnostic.new(
+                    "OverlappingOrPattern",
+                    arm_pat.line,
+                    arm_pat.col,
+                    "Overlapping or-pattern alternative '${kstr}'",
+                ))
+            } else {
+                arm_seen.insert(kstr.to_owned())
+                if entry.is_irref {
+                    arm_irref_ctors.insert(entry.ctor_name.clone())
+                }
+            }
+            let is_dup_prev: bool = covered_keys.contains(kstr.to_owned()) || (entry.key != entry.ctor_name && covered_keys.contains(entry.ctor_name.clone()))
+            if is_dup_prev && !covered_all {
+                diags.push(PatDiagnostic.new(
+                    "UnreachablePattern",
+                    arm_pat.line,
+                    arm_pat.col,
+                    "Pattern '${kstr}' is already covered by an earlier arm",
+                ))
+            } else if entry.is_irref {
+                covered_keys.insert(entry.ctor_name.clone())
+            } else {
+                covered_keys.insert(kstr.to_owned())
+            }
+            ki = ki + 1u64
+        }
+
+        let leaf_node = tp.push_node(DecisionNode.Leaf { arm: ai.to_u32(), bindings: TyRange.empty() })
+        if arm_wild {
+            covered_all = true
+            if default_node == NO_NODE {
+                default_node = leaf_node
+            }
+        } else if arm_entries.len() > 0u64 {
+            let bi: u64 = 0u64
+            while bi < arm_entries.len() {
+                let cname: view str = arm_entries[bi].ctor_name
+                let sw_test = match pool.kind(scrut_ty) {
+                    TypeKind.Bool => SwitchTest.Bool { val: cname == "true" },
+                    TypeKind.Int => SwitchTest.IntLit { raw: cname.to_owned() },
+                    TypeKind.Text => SwitchTest.StrLit { val: cname.to_owned() },
+                    _ => {
+                        match find_variant_by_name(variants, cname) {
+                            .Some(vi) => SwitchTest.Ctor {
+                                owner_def: variants[vi].owner_def,
+                                variant_idx: variants[vi].variant_idx,
+                            },
+                            .None => SwitchTest.StrLit { val: cname.to_owned() },
+                        }
+                    }
+                }
+                tp.branches.push(SwitchBranch { sw_test, target_node: leaf_node })
+                br_count = br_count + 1u32
+                bi = bi + 1u64
+            }
+        } else if pat_is_irrefutable(arm_pat) {
+            // Only mark covered_all for truly irrefutable tuple/record arms!
+            covered_all = true
+            if default_node == NO_NODE {
+                default_node = leaf_node
+            }
+        } else {
+            // Refutable tuple/record arm: attach as fallback node without claiming total coverage
+            if default_node == NO_NODE {
+                default_node = leaf_node
+            }
+        }
+        ai = ai + 1u64
+    }
+
+    // Exhaustiveness check (exact nested payload checking for Tuple / Bool / variants!)
+    if !covered_all {
+        match pool.kind(scrut_ty) {
+            TypeKind.Bool => {
+                if !covered_keys.contains("true") || !covered_keys.contains("false") {
+                    diags.push(PatDiagnostic.new("NonExhaustiveMatch", line, col, "Non-exhaustive match on Bool"))
+                }
+            }
+            TypeKind.Tuple { .. } => {
+                let rows: Vec<Vec<CovPat>> = Vec.with_capacity(all_covs.len())
+                let ci: u64 = 0u64
+                while ci < all_covs.len() {
+                    let row: Vec<CovPat> = Vec.with_capacity(1u64)
+                    row.push(clone_cov_pat(all_covs[ci]))
+                    rows.push(move row)
+                    ci = ci + 1u64
+                }
+                let scrut_cols: [TypeId; 1] = [scrut_ty]
+                if has_uncovered_rows(pool, scrut_cols, rows.view_of()) {
+                    diags.push(PatDiagnostic.new("NonExhaustiveMatch", line, col, "Non-exhaustive match on Tuple"))
+                }
+            }
+            TypeKind.Record { .. } => {
+                diags.push(PatDiagnostic.new("NonExhaustiveMatch", line, col, "Non-exhaustive match on Record"))
+            }
+            TypeKind.Adt { .. } => {
+                let vi: u64 = 0u64
+                while vi < variants.len() {
+                    if !variant_is_exhaustive(pool, variants[vi], all_covs.view_of()) {
+                        diags.push(PatDiagnostic.new(
+                            "NonExhaustiveMatch",
+                            line,
+                            col,
+                            "Non-exhaustive match: missing or incomplete variant '${variants[vi].name}'",
+                        ))
+                        break
+                    }
+                    vi = vi + 1u64
+                }
+            }
+            TypeKind.Error { .. } => {
+                let vi: u64 = 0u64
+                while vi < variants.len() {
+                    if !variant_is_exhaustive(pool, variants[vi], all_covs.view_of()) {
+                        diags.push(PatDiagnostic.new(
+                            "NonExhaustiveMatch",
+                            line,
+                            col,
+                            "Non-exhaustive match: missing or incomplete error variant '${variants[vi].name}'",
+                        ))
+                        break
+                    }
+                    vi = vi + 1u64
+                }
+            }
+            TypeKind.ErrorSet { .. } => {
+                let vi: u64 = 0u64
+                while vi < variants.len() {
+                    if !variant_is_exhaustive(pool, variants[vi], all_covs.view_of()) {
+                        diags.push(PatDiagnostic.new(
+                            "NonExhaustiveMatch",
+                            line,
+                            col,
+                            "Non-exhaustive match: missing or incomplete error variant '${variants[vi].name}'",
+                        ))
+                        break
+                    }
+                    vi = vi + 1u64
+                }
+            }
+            TypeKind.RoundingMode => {
+                let vi: u64 = 0u64
+                while vi < variants.len() {
+                    if !variant_is_exhaustive(pool, variants[vi], all_covs.view_of()) {
+                        diags.push(PatDiagnostic.new(
+                            "NonExhaustiveMatch",
+                            line,
+                            col,
+                            "Non-exhaustive match: missing RoundingMode variant",
+                        ))
+                        break
+                    }
+                    vi = vi + 1u64
+                }
+            }
+            TypeKind.Int => {
+                diags.push(PatDiagnostic.new("NonExhaustiveMatch", line, col, "Non-exhaustive match on Int (add `_` fallback)"))
+            }
+            TypeKind.Text => {
+                diags.push(PatDiagnostic.new("NonExhaustiveMatch", line, col, "Non-exhaustive match on Text (add `_` fallback)"))
+            }
+            _ => {}
+        }
+    }
+
+    let root_node = tp.push_node(DecisionNode.Switch {
+        path: TyRange.empty(),
+        scrut_ty,
+        branches: TyRange { start: br_start, len: br_count },
+        default_node,
+    })
+    CompiledMatchTree { root_node, diagnostics: diags }
+}
