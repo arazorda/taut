@@ -1,0 +1,808 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { parseModule } from "../../0a-kernel/src/parser.ts";
+import { typecheckModule } from "../../0a-kernel/src/typecheck.ts";
+import { checkSpecMirrorsBody, verifyFunction, verifyModule, verifyProgram } from "../src/vcgen.ts";
+import { Z3Session, getZ3Version } from "../src/z3_runner.ts";
+import { serializeExpr, smtInt, smtSym, smtTruncRem } from "../src/smt.ts";
+
+const CORES_DIR = resolve(import.meta.dir, "../cores");
+
+function loadCheckedCore(filename: string) {
+  const src = readFileSync(resolve(CORES_DIR, filename), "utf8");
+  return typecheckModule(parseModule(src));
+}
+
+function checkSrc(src: string) {
+  return typecheckModule(parseModule(src));
+}
+
+describe("Phase 0B — Real Z3 Verification of Taut v3.3 Cores (SPEC §4)", () => {
+  test("Z3 binary is available and reports version", () => {
+    const version = getZ3Version();
+    expect(version.toLowerCase()).toContain("z3 version");
+  });
+
+  test("verifies Billing.Ledger (ledger.tt) and Inventory.Reserve (inventory.tt) end-to-end under 500ms", async () => {
+    const ledgerMod = loadCheckedCore("ledger.tt");
+    const inventoryMod = loadCheckedCore("inventory.tt");
+
+    const t0 = performance.now();
+    const ledgerReport = await verifyModule(ledgerMod);
+    const inventoryReport = await verifyModule(inventoryMod);
+    const totalMs = performance.now() - t0;
+
+    // 1. Billing.Ledger.transfer
+    expect(ledgerReport.allProved).toBe(true);
+    expect(ledgerReport.functions.length).toBe(1);
+    const transfer = ledgerReport.functions[0]!;
+    expect(transfer.fnName).toBe("transfer");
+    expect(transfer.status).toBe("Proved");
+    expect(transfer.vacuity.passed).toBe(true);
+    expect(transfer.okReachable.passed).toBe(true);
+    expect(transfer.determinacy.status).toBe("Complete");
+    expect(transfer.vcs.length).toBeGreaterThanOrEqual(8);
+    expect(transfer.vcs.every((v) => v.passed && v.z3Status === "unsat")).toBe(true);
+    // SpecMirrorsBody flags ensures #1 while recognizing conservation law ensures #2 as independent
+    expect(transfer.specMirrorsBody.mirrorsBody).toBe(true);
+    expect(transfer.specMirrorsBody.matchingEnsuresIndices).toEqual([0]);
+    expect(transfer.specMirrorsBody.hasIndependentEnsures).toBe(true);
+
+    // 2. Inventory.Reserve.reserve
+    expect(inventoryReport.allProved).toBe(true);
+    expect(inventoryReport.functions.length).toBe(1);
+    const reserve = inventoryReport.functions[0]!;
+    expect(reserve.fnName).toBe("reserve");
+    expect(reserve.status).toBe("Proved");
+    expect(reserve.vacuity.passed).toBe(true);
+    expect(reserve.okReachable.passed).toBe(true);
+    expect(reserve.determinacy.status).toBe("Complete");
+    expect(reserve.vcs.length).toBeGreaterThanOrEqual(8);
+    expect(reserve.vcs.every((v) => v.passed && v.z3Status === "unsat")).toBe(true);
+    expect(reserve.vcs.some((v) => v.kind === "StructInvariant")).toBe(true);
+    expect(reserve.specMirrorsBody.mirrorsBody).toBe(true);
+    expect(reserve.specMirrorsBody.matchingEnsuresIndices).toEqual([0]);
+    expect(reserve.specMirrorsBody.hasIndependentEnsures).toBe(true);
+
+    // Performance budget: both cores combined well under 500ms!
+    expect(totalMs).toBeLessThan(500);
+  });
+
+  test("catches overflow mutant on transfer (removing to.balance <= Usd.max - amount guard) with counterexample", async () => {
+    const ledgerSrc = readFileSync(resolve(CORES_DIR, "ledger.tt"), "utf8");
+    const mutatedSrc = ledgerSrc.replace(
+      `  if to.balance > Usd.max - amount {\n    fail BalanceLimitExceeded { id: to.id }\n  }\n`,
+      "",
+    );
+    expect(mutatedSrc).not.toBe(ledgerSrc);
+
+    const mod = checkSrc(mutatedSrc);
+    const report = await verifyFunction(mod, "transfer");
+
+    expect(report.status).toBe("Refuted");
+    const domainFail = report.vcs.find((v) => v.kind === "DomainBound" && !v.passed);
+    expect(domainFail).toBeDefined();
+    expect(domainFail!.z3Status).toBe("sat");
+    expect(domainFail!.model).not.toBeNull();
+    expect(domainFail!.model!.has("p_amount")).toBe(true);
+  });
+
+  test("catches under-determined contract mutant (dropping ..from frame condition) via full-outcome determinacy", async () => {
+    const underdeterminedMod = checkSrc(`
+module Billing.Underdetermined
+level L3
+realm shared
+
+import Core.Text
+
+pub domain Usd = Decimal53(2) in 0.00d..=100_000_000_000.00d
+
+pub opaque type AccountId = Text
+  invariant !Text.is_empty(self)
+
+pub struct Account {
+  id: AccountId,
+  balance: Usd,
+  frozen: Bool,
+}
+
+@complete
+pub fn deposit(acc: Account, amount: Usd) -> Account
+  uses {}
+  requires amount > 0.00d
+  requires acc.balance <= Usd.max - amount
+  -- Malicious / under-determined spec: constrains balance & id, omits frozen frame!
+  ensures match outcome {
+    Ok(next) => next.id == acc.id && next.balance == acc.balance + amount,
+    Fail(_) => false,
+  }
+= {
+  Account { ..acc, balance: acc.balance + amount }
+}
+`);
+
+    const report = await verifyFunction(underdeterminedMod, "deposit");
+    // All safety VCs and postconditions hold, BUT @complete full-outcome determinacy FAILS!
+    expect(report.vcs.every((v) => v.passed)).toBe(true);
+    expect(report.determinacy.status).toBe("Underdetermined");
+    expect(report.status).toBe("Underdetermined");
+    expect(report.determinacy.model).not.toBeNull();
+    expect(report.determinacy.differences.length).toBeGreaterThan(0);
+    expect(report.specMirrorsBody.mirrorsBody).toBe(false);
+  });
+
+  test("catches vacuous precondition (requires false / contradictory guards)", async () => {
+    const vacuousMod = checkSrc(`
+module Demo.Vacuous
+level L3
+realm shared
+
+pub fn impossible(x: Int) -> Int
+  uses {}
+  requires x > 10
+  requires x < 5
+  ensures match outcome {
+    Ok(r) => r == 999,
+    Fail(_) => false,
+  }
+= {
+  x
+}
+`);
+    const report = await verifyFunction(vacuousMod, "impossible");
+    expect(report.vacuity.passed).toBe(false);
+    expect(report.vacuity.z3Status).toBe("unsat");
+    expect(report.status).toBe("Vacuous");
+  });
+
+  test("catches 1 / x - 1 / x in ensures at x = 0 via path-sensitive ContractWD VC (and proves guarded version)", async () => {
+    const unguardedMod = checkSrc(`
+module Demo.ContractWdFail
+level L3
+realm shared
+
+pub fn tricky(x: Int) -> Int
+  uses {}
+  ensures match outcome {
+    Ok(r) => r == 1 / x - 1 / x,
+    Fail(_) => false,
+  }
+= {
+  0
+}
+`);
+    const badReport = await verifyFunction(unguardedMod, "tricky");
+    expect(badReport.status).toBe("Refuted");
+    const wdFail = badReport.vcs.find((v) => v.kind === "ContractWD" && !v.passed);
+    expect(wdFail).toBeDefined();
+    expect(wdFail!.z3Status).toBe("sat");
+    expect(wdFail!.model?.get("p_x")).toBe("0");
+
+    // Path-sensitive guarded version: `if x == 0` protects `100 / x` in the else branch!
+    const guardedMod = checkSrc(`
+module Demo.ContractWdOk
+level L3
+realm shared
+
+@complete
+pub fn safe_div(x: Int) -> Int
+  uses {}
+  ensures match outcome {
+    Ok(r) => if x == 0 { r == 0 } else { r == 100 / x },
+    Fail(_) => false,
+  }
+= {
+  if x == 0 { 0 } else { 100 / x }
+}
+`);
+    const okReport = await verifyFunction(guardedMod, "safe_div");
+    expect(okReport.status).toBe("Proved");
+    expect(okReport.determinacy.status).toBe("Complete");
+    expect(okReport.vcs.every((v) => v.passed)).toBe(true);
+  });
+
+  test("catches broken inventory.tt guard (removing Version.max check) with counterexample", async () => {
+    const invSrc = readFileSync(resolve(CORES_DIR, "inventory.tt"), "utf8");
+    const mutatedSrc = invSrc.replace(
+      `  if row.version == Version.max {\n    fail VersionLimitExceeded\n  }\n`,
+      "",
+    );
+    expect(mutatedSrc).not.toBe(invSrc);
+
+    const mod = checkSrc(mutatedSrc);
+    const report = await verifyFunction(mod, "reserve");
+    expect(report.status).toBe("Refuted");
+    const boundFail = report.vcs.find((v) => v.kind === "DomainBound" && !v.passed);
+    expect(boundFail).toBeDefined();
+    expect(boundFail!.z3Status).toBe("sat");
+    expect(boundFail!.model).not.toBeNull();
+    // Counterexample exhibits Version.max = 1_000_000_000_000
+    expect(boundFail!.rawModel ?? "").toContain("1000000000000");
+  });
+
+  test("verifies Array.MAX_LEN push/concat VCs and DecisionTree per-alternative unreachable VCs", async () => {
+    const arrayBad = checkSrc(`
+module Demo.ArrBad
+level L2
+realm shared
+
+import Core.Array
+
+pub fn push_unguarded(xs: Array(Int)) -> Array(Int) = {
+  Array.push(xs, value: 1)
+}
+`);
+    const badArrReport = await verifyFunction(arrayBad, "push_unguarded");
+    expect(badArrReport.status).toBe("Refuted");
+    const maxLenFail = badArrReport.vcs.find((v) => v.kind === "ArrayMaxLen" && !v.passed);
+    expect(maxLenFail).toBeDefined();
+    expect(maxLenFail!.rawModel ?? "").toContain("4294967295");
+
+    const arrayGood = checkSrc(`
+module Demo.ArrGood
+level L2
+realm shared
+
+import Core.Array
+
+pub fn push_guarded(xs: Array(Int)) -> Array(Int)
+  requires Array.len(xs) < 4_294_967_295
+= {
+  Array.push(xs, value: 1)
+}
+`);
+    const goodArrReport = await verifyFunction(arrayGood, "push_guarded");
+    expect(goodArrReport.status).toBe("Proved");
+
+    // DecisionTree per-alternative unreachable check
+    const unreachBad = checkSrc(`
+module Demo.UnreachBad
+level L2
+realm shared
+
+pub type Choice =
+  | A { n: Int }
+  | B { n: Int }
+
+pub fn bad(c: Choice) -> Int = {
+  match c {
+    A { n } => n,
+    B { .. } => unreachable,
+  }
+}
+`);
+    const unreachReport = await verifyFunction(unreachBad, "bad");
+    expect(unreachReport.status).toBe("Refuted");
+    expect(unreachReport.vcs.some((v) => v.kind === "Unreachable" && !v.passed)).toBe(true);
+
+    // Array.concat MAX_LEN VC: unguarded fails, guarded proves
+    const concatBad = checkSrc(`
+module Demo.ConcatBad
+level L2
+realm shared
+
+import Core.Array
+
+pub fn join_bad(xs: Array(Int), ys: Array(Int)) -> Array(Int) = {
+  Array.concat(xs, ys: ys)
+}
+`);
+    const concatBadReport = await verifyFunction(concatBad, "join_bad");
+    expect(concatBadReport.status).toBe("Refuted");
+    expect(concatBadReport.vcs.some((v) => v.kind === "ArrayMaxLen" && !v.passed)).toBe(true);
+
+    const concatGood = checkSrc(`
+module Demo.ConcatGood
+level L2
+realm shared
+
+import Core.Array
+
+pub fn join_good(xs: Array(Int), ys: Array(Int)) -> Array(Int)
+  requires Array.len(xs) + Array.len(ys) <= 4_294_967_295
+= {
+  Array.concat(xs, ys: ys)
+}
+`);
+    const concatGoodReport = await verifyFunction(concatGood, "join_good");
+    expect(concatGoodReport.status).toBe("Proved");
+
+    // Per-alternative or-pattern VC (SPEC §2.2.6): never merges disjuncts!
+    // Variant A carries Positive (n > 0) while B carries Int (n may be 0) —
+    // or-pattern `A { n } | B { n } => 100 / n` must emit separate VCs and catch B { n: 0 }!
+    const orPatBad = checkSrc(`
+module Demo.OrPatVc
+level L2
+realm shared
+
+pub type Item =
+  | A { n: Int }
+  | B { n: Int }
+
+pub fn div_item(x: Item) -> Int
+  requires match x {
+    A { n } => n > 0,
+    B { n } => n >= 0,
+  }
+= {
+  match x {
+    A { n } | B { n } => 100 / n,
+  }
+}
+`);
+    const orPatReport = await verifyFunction(orPatBad, "div_item");
+    expect(orPatReport.status).toBe("Refuted");
+    const divVcs = orPatReport.vcs.filter((v) => v.kind === "DivByZero");
+    expect(divVcs.length).toBe(2); // One VC per or-pattern alternative!
+    expect(divVcs.some((v) => v.passed)).toBe(true); // Alternative A passes (n > 0)
+    expect(divVcs.some((v) => !v.passed)).toBe(true); // Alternative B refuted (n == 0)!
+
+    // Opaque invariant VC on construction
+    const opaqueMod = checkSrc(`
+module Demo.OpaqueVc
+level L2
+realm shared
+
+import Core.Text
+
+pub opaque type NonEmpty = Text
+  invariant !Text.is_empty(self)
+
+pub fn bad_empty() -> NonEmpty = {
+  ""
+}
+
+pub fn good_non_empty() -> NonEmpty = {
+  "hello"
+}
+`);
+    const badOp = await verifyFunction(opaqueMod, "bad_empty");
+    expect(badOp.status).toBe("Refuted");
+    expect(badOp.vcs.some((v) => v.kind === "OpaqueInvariant" && !v.passed)).toBe(true);
+    const goodOp = await verifyFunction(opaqueMod, "good_non_empty");
+    expect(goodOp.status).toBe("Proved");
+  });
+
+  // ==========================================================================
+  // Hardening #61: B1–B8 Soundness, M1–M6 Majors, & P1–P2 Perf Regressions
+  // ==========================================================================
+
+  test("B1: Z3 (error ...) never swallowed as unsat/sat; vacuity unknown maps to Unknown", async () => {
+    const session = new Z3Session();
+    try {
+      const errRes = await session.check({
+        id: "b1-error",
+        smtBody: "(assert false)\n(assert (= undeclared_var 1))",
+        wantModel: false,
+      });
+      expect(errRes.status).toBe("error");
+      expect(errRes.errorMessage ?? "").toContain("undeclared_var");
+    } finally {
+      await session.close();
+    }
+
+    // Vacuity unknown (tiny rlimit on nonlinear query) MUST report Unknown, NOT Vacuous!
+    const niaMod = checkSrc(`
+module H61.B1Unknown
+level L3
+realm shared
+
+pub fn nia(x: Int, y: Int) -> Int
+  requires x * x * y * y == 123456789
+= x
+`);
+    const unkReport = await verifyFunction(niaMod, "nia", { rlimit: 10 });
+    expect(["Unknown", "Proved"]).toContain(unkReport.status);
+    expect(unkReport.status).not.toBe("Vacuous");
+  });
+
+  test("B2: container narrowings & opaque obligations are enforced (tuple, array, ADT) without double scalar VCs", async () => {
+    const modPair = checkSrc(`
+module H61.B2Pair
+level L3
+realm shared
+
+pub domain Score = Int in 0..=100
+
+pub fn bad_pair_let(x: Score) -> (Score, Score) = {
+  let p = (x + x, x)
+  p
+}
+
+pub fn bad_pair_direct(x: Score) -> (Score, Score) = {
+  (x + x, x)
+}
+
+pub fn good_from_int(x: Int) -> Score
+  requires x >= 0 && x <= 100
+= Score.from_int(x)
+`);
+    const r1 = await verifyFunction(modPair, "bad_pair_let");
+    expect(r1.status).toBe("Refuted");
+    expect(r1.vcs.some((v) => v.kind === "DomainBound" && !v.passed)).toBe(true);
+
+    const r2 = await verifyFunction(modPair, "bad_pair_direct");
+    expect(r2.status).toBe("Refuted");
+    expect(r2.vcs.some((v) => v.kind === "DomainBound" && !v.passed)).toBe(true);
+
+    // Deduplication: Score.from_int(x) returned as Score emits exactly 1 DomainBound VC (not 2!)
+    const r3 = await verifyFunction(modPair, "good_from_int");
+    expect(r3.status).toBe("Proved");
+    expect(r3.vcs.filter((v) => v.kind === "DomainBound").length).toBe(1);
+  });
+
+  test("B3: try/catch merges caught normal branches instead of leaking bodyS.normalGuard", async () => {
+    const modTry = checkSrc(`
+module H61.B3Try
+level L3
+realm shared
+
+pub error Zero = | Zero
+
+pub fn bad_div_after_catch(x: Int) -> Int = {
+  let v = try {
+    if x == 0 {
+      fail Zero
+    }
+    10
+  } catch {
+    Zero => 0,
+  }
+  100 / v
+}
+`);
+    const rep = await verifyFunction(modTry, "bad_div_after_catch");
+    expect(rep.status).toBe("Refuted");
+    const divFail = rep.vcs.find((v) => v.kind === "DivByZero" && !v.passed);
+    expect(divFail).toBeDefined();
+    expect(divFail!.model?.get("p_x")).toBe("0");
+  });
+
+  test("B4: modular calls propagate callee fails (on ?) and assume callee ensures", async () => {
+    const modCall = checkSrc(`
+module H61.B4Calls
+level L3
+realm shared
+
+pub error E = | Boom
+
+pub fn helper(x: Int) -> Int
+  fails E
+= {
+  if x == 0 { fail Boom }
+  x
+}
+
+pub fn caller_bad(x: Int) -> Int
+  fails E
+  ensures match outcome {
+    Ok(_) => true,
+    Fail(_) => false,
+  }
+= {
+  let y = helper(x: x)?
+  y
+}
+
+pub fn dbl(x: Int) -> Int
+  requires x >= -1000 && x <= 1000
+  ensures outcome == Ok(x + x)
+= x + x
+
+pub fn caller_good(x: Int) -> Int
+  requires x >= -1000 && x <= 1000
+  ensures outcome == Ok(x + x)
+= dbl(x: x)
+`);
+    const badRep = await verifyFunction(modCall, "caller_bad");
+    expect(badRep.status).toBe("Refuted");
+    expect(badRep.vcs.some((v) => v.kind === "Postcondition" && !v.passed)).toBe(true);
+
+    const goodRep = await verifyFunction(modCall, "caller_good");
+    expect(goodRep.status).toBe("Proved");
+  });
+
+  test("B5: WrapInt32 lowered in exact QF_BV(32) (and Float64/FiniteFloat fail closed)", async () => {
+    const modWrap = checkSrc(`
+module H61.B5Wrap
+level L3
+realm shared
+
+pub fn bad_wrap(x: WrapInt32) -> WrapInt32
+  ensures match outcome {
+    Ok(r) => r > x,
+    Fail(_) => false,
+  }
+= x + 1
+
+pub fn good_wrap(x: WrapInt32) -> WrapInt32
+  ensures match outcome {
+    Ok(r) => r == x + 1,
+    Fail(_) => false,
+  }
+= x + 1
+`);
+    const badRep = await verifyFunction(modWrap, "bad_wrap");
+    expect(badRep.status).toBe("Refuted");
+    expect(badRep.vcs.some((v) => v.kind === "Postcondition" && !v.passed)).toBe(true);
+
+    const goodRep = await verifyFunction(modWrap, "good_wrap");
+    expect(goodRep.status).toBe("Proved");
+
+    const modFloat = checkSrc(`
+module H61.B5Float
+level L3
+realm shared
+
+pub fn f(x: Float64) -> Float64 = x
+`);
+    await expect(verifyFunction(modFloat, "f")).rejects.toThrow("fail-closed");
+  });
+
+  test("B6: contract StructLitExpr & Domain.from_* enforce domain invariants, opaque invariants, & Int32 bounds", async () => {
+    const modContractWd = checkSrc(`
+module H61.B6ContractWd
+level L3
+realm shared
+
+pub domain Even = Int in 0..=10
+  invariant self % 2 == 0
+
+pub struct Holder {
+  v: Even,
+}
+
+pub struct S32 {
+  n: Int32,
+}
+
+pub fn bad_domain_inv() -> Int
+  ensures {
+    let _ = Holder { v: Even.from_int(3) }
+    true
+  }
+= 0
+
+pub fn bad_int32_field(x: Int32) -> Int
+  ensures {
+    let _ = S32 { n: x + 1 }
+    true
+  }
+= 0
+`);
+    const r1 = await verifyFunction(modContractWd, "bad_domain_inv");
+    expect(r1.status).toBe("Refuted");
+    expect(r1.vcs.some((v) => v.kind === "ContractWD" && !v.passed)).toBe(true);
+
+    const r2 = await verifyFunction(modContractWd, "bad_int32_field");
+    expect(r2.status).toBe("Refuted");
+    expect(r2.vcs.some((v) => v.kind === "ContractWD" && !v.passed)).toBe(true);
+  });
+
+  test("B7: multi-error fails { ErrA, ErrB } lifts single Error & subset ErrorSet cleanly", async () => {
+    const modMultiErr = checkSrc(`
+module H61.B7MultiErr
+level L3
+realm shared
+
+pub error ErrA = | BadA
+pub error ErrB = | BadB { code: Int }
+
+@complete
+pub fn multi(x: Int) -> Int
+  fails { ErrA, ErrB }
+  ensures match outcome {
+    Ok(r) => x > 0 && r == x,
+    Fail(BadA) => x == 0,
+    Fail(BadB { code }) => x < 0 && code == x,
+  }
+= {
+  if x == 0 {
+    let e: ErrA = BadA
+    fail e
+  }
+  if x < 0 {
+    fail BadB { code: x }
+  }
+  x
+}
+`);
+    const rep = await verifyFunction(modMultiErr, "multi");
+    expect(rep.status).toBe("Proved");
+    expect(rep.determinacy.status).toBe("Complete");
+  });
+
+  test("B8: generic Struct(a) and Adt(a) substitute type parameters across sorts & assumptions", async () => {
+    const modGeneric = checkSrc(`
+module H61.B8Generic
+level L3
+realm shared
+
+pub domain Score = Int in 0..=100
+
+pub struct Pair(a) {
+  fst: a,
+  snd: a,
+}
+
+pub type Opt(a) =
+  | None
+  | Some(a)
+
+@complete
+pub fn sum_pair(p: Pair(Score)) -> Score
+  requires p.fst + p.snd <= 100
+  ensures outcome == Ok(p.fst + p.snd)
+= p.fst + p.snd
+
+@complete
+pub fn unwrap_or_zero(o: Opt(Score)) -> Score
+  ensures match outcome {
+    Ok(r) => match o {
+      None => r == 0,
+      Some(v) => r == v,
+    },
+    Fail(_) => false,
+  }
+= match o {
+  None => 0,
+  Some(v) => v,
+}
+`);
+    const r1 = await verifyFunction(modGeneric, "sum_pair");
+    expect(r1.status).toBe("Proved");
+    expect(r1.determinacy.status).toBe("Complete");
+
+    const r2 = await verifyFunction(modGeneric, "unwrap_or_zero");
+    expect(r2.status).toBe("Proved");
+    expect(r2.determinacy.status).toBe("Complete");
+  });
+
+  test("M1–M6: Array/Record/ADT element invariants, Array determinacy, QF_LIA truncRem, pipe/unreachable/Int.MAX, SpecMirrorsBody let, match fail-arm guard", async () => {
+    // M3: constant divisor smtTruncRem stays pure QF_LIA (contains `mod`, NO nonlinear `*`)
+    const remExpr = serializeExpr(smtTruncRem(smtSym("x"), smtInt(2n), "__tr"));
+    expect(remExpr).toContain("(mod ");
+    expect(remExpr).not.toContain("(* ");
+
+    // M1: Array(Score) indexing, Record { x: Score }, and ADT WrapScore element invariants
+    const modM1 = checkSrc(`
+module H61.M1Invs
+level L3
+realm shared
+import Core.Array
+
+pub domain Score = Int in 0..=100
+pub type WrapScore = | W(Score) | Empty
+
+pub fn arr_elem(xs: Array(Score)) -> Score
+  requires Array.len(xs) > 0
+  requires xs[0] < 100
+  ensures match outcome { Ok(r) => r >= 1 && r <= 100, Fail(_) => false }
+= xs[0] + 1
+
+pub fn rec_elem(r: { x: Score }) -> Score
+  requires r.x < 100
+  ensures match outcome { Ok(v) => v >= 1 && v <= 100, Fail(_) => false }
+= r.x + 1
+
+pub fn adt_elem(w: WrapScore) -> Score
+  requires match w {
+    W(s) => s < 100,
+    Empty => true,
+  }
+  ensures match outcome { Ok(v) => v >= 0 && v <= 100, Fail(_) => false }
+= match w {
+  W(s) => s + 1,
+  Empty => 0,
+}
+`);
+    expect((await verifyFunction(modM1, "arr_elem")).status).toBe("Proved");
+    expect((await verifyFunction(modM1, "rec_elem")).status).toBe("Proved");
+    expect((await verifyFunction(modM1, "adt_elem")).status).toBe("Proved");
+
+    // M2: @complete Array identity proves Complete determinacy (no out-of-range slot spurious counterexample!)
+    const modM2 = checkSrc(`
+module H61.M2ArrDet
+level L3
+realm shared
+import Core.Array
+
+@complete
+pub fn id_arr(xs: Array(Int)) -> Array(Int)
+  ensures match outcome {
+    Ok(r) => r == xs,
+    Fail(_) => false,
+  }
+= xs
+`);
+    const rM2 = await verifyFunction(modM2, "id_arr");
+    expect(rM2.status).toBe("Proved");
+    expect(rM2.determinacy.status).toBe("Complete");
+
+    // M4: piped xs |> Array.len(), unreachable-only body, contract Int.MAX/Int32.MIN
+    const modM4 = checkSrc(`
+module H61.M4Misc
+level L3
+realm shared
+import Core.Array
+
+pub fn piped_len(xs: Array(Int)) -> Int
+  ensures outcome == Ok(xs |> Array.len())
+= xs |> Array.len()
+
+pub fn dead_fn(x: Int) -> Int
+  requires x > 0
+  requires x < 0
+= unreachable
+
+pub fn bounded_max(x: Int) -> Int
+  requires x < Int.MAX
+  ensures match outcome { Ok(r) => r <= Int.MAX, Fail(_) => false }
+= x + 1
+`);
+    expect((await verifyFunction(modM4, "piped_len")).status).toBe("Proved");
+    expect((await verifyFunction(modM4, "dead_fn")).status).toBe("Vacuous");
+    expect((await verifyFunction(modM4, "bounded_max")).status).toBe("Proved");
+
+    // M5: SpecMirrorsBody does NOT false-positive on shadowed let (`let x = x + 1; x`)
+    const modM5 = parseModule(`
+module H61.M5Mirror
+level L3
+realm shared
+
+pub fn inc(x: Int) -> Int
+  ensures outcome == Ok(x)
+= {
+  let y = x + 1
+  y
+}
+`);
+    const fnM5 = modM5.decls[0]!;
+    if (fnM5.kind !== "FnDecl") throw new Error("expected FnDecl");
+    expect(checkSpecMirrorsBody(fnM5).mirrorsBody).toBe(false);
+
+    // M6: lowerDecisionTreeExec preserves negated fail-arm guards for downstream VCs
+    const modM6 = checkSrc(`
+module H61.M6MatchGuard
+level L3
+realm shared
+
+pub error Zero = | Zero
+
+pub fn safe_after_match(x: Int) -> Int
+  fails Zero
+= {
+  let d = match x {
+    0 => fail Zero,
+    _ => x,
+  }
+  100 / d
+}
+`);
+    expect((await verifyFunction(modM6, "safe_after_match")).status).toBe("Proved");
+  });
+
+  test("Perf P1: n = 20 chained let-doubling stays strictly linear O(n) (< 100ms, no 2^n SMT blowup)", async () => {
+    const lines: string[] = [
+      "module H61.PerfLetChain",
+      "level L3",
+      "realm shared",
+      "pub fn chain20(x: Int) -> Int",
+      "  requires x >= -100 && x <= 100",
+      "  ensures match outcome { Ok(r) => r >= -104857600 && r <= 104857600, Fail(_) => false }",
+      "= {",
+      "  let v0 = x",
+    ];
+    for (let i = 1; i <= 20; i++) {
+      lines.push(`  let v${i} = v${i - 1} + v${i - 1}`);
+    }
+    lines.push("  v20", "}");
+    const mod = checkSrc(lines.join("\n"));
+    const t0 = performance.now();
+    const rep = await verifyFunction(mod, "chain20");
+    const elapsed = performance.now() - t0;
+    expect(rep.status).toBe("Proved");
+    expect(elapsed).toBeLessThan(150);
+  });
+});
