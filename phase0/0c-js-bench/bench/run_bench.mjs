@@ -756,34 +756,51 @@ async function runParent() {
     );
   }
 
-  console.log(`\nIsolated Child-Process Results (median of 9 rounds, 64-entry varied input pool):`);
+  console.log(`\nIsolated Child-Process Results (median paired ratio of 5 alternating pairs, 64-entry varied input pool):`);
   console.log(`Gates: facade <= ${FACADE_GATE.toFixed(2)}x | internal <= ${INTERNAL_GATE.toFixed(2)}x\n`);
   console.log(
-    `${"Workload".padEnd(30)} | ${"Taut (frz)".padStart(10)} | ${"Hand (frz)".padStart(10)} | ${"Ratio".padStart(7)} | ${"No-Frz T/H".padStart(16)} | ${"Gate".padStart(6)}`,
+    `${"Workload".padEnd(30)} | ${"Taut (frz)".padStart(10)} | ${"Hand (frz)".padStart(10)} | ${"Ratio".padStart(7)} | ${"Pair Range".padStart(13)} | ${"No-Frz T/H".padStart(14)} | ${"Gate".padStart(6)}`,
   );
-  console.log("-".repeat(94));
+  console.log("-".repeat(106));
 
+  const PAIRS = 5;
   let allPass = true;
   let sink = 0;
   for (const w of WORKLOADS) {
     const gate = w.kind === "facade" ? FACADE_GATE : INTERNAL_GATE;
-    const tautFrz = spawnWorker(w.id, false, "taut");
-    const handFrz = spawnWorker(w.id, false, "hand");
+    const pairs = [];
+    for (let p = 0; p < PAIRS; p++) {
+      let tRun, hRun;
+      if (p % 2 === 0) {
+        tRun = spawnWorker(w.id, false, "taut");
+        hRun = spawnWorker(w.id, false, "hand");
+      } else {
+        hRun = spawnWorker(w.id, false, "hand");
+        tRun = spawnWorker(w.id, false, "taut");
+      }
+      sink ^= tRun.sink ^ hRun.sink;
+      pairs.push({ tautNs: tRun.ns, handNs: hRun.ns, ratio: tRun.ns / hRun.ns });
+    }
+    pairs.sort((a, b) => a.ratio - b.ratio);
+    const med = pairs[Math.floor(pairs.length / 2)];
+    const minR = pairs[0].ratio;
+    const maxR = pairs[pairs.length - 1].ratio;
     const tautNf = spawnWorker(w.id, true, "taut");
     const handNf = spawnWorker(w.id, true, "hand");
-    const ratio = tautFrz.ns / handFrz.ns;
-    const pass = ratio <= gate;
-    sink ^= tautFrz.sink ^ handFrz.sink ^ tautNf.sink ^ handNf.sink;
+    sink ^= tautNf.sink ^ handNf.sink;
+    const pass = med.ratio <= gate;
     if (!pass) allPass = false;
     const status = pass ? "PASS" : "FAIL";
+    const rangeStr = `${minR.toFixed(2)}-${maxR.toFixed(2)}x`;
     const nfStr = `${tautNf.ns.toFixed(1)}/${handNf.ns.toFixed(1)}`;
     console.log(
       [
         w.label.padEnd(30),
-        `${tautFrz.ns.toFixed(1)} ns`.padStart(10),
-        `${handFrz.ns.toFixed(1)} ns`.padStart(10),
-        `${ratio.toFixed(2)}x`.padStart(7),
-        nfStr.padStart(16),
+        `${med.tautNs.toFixed(1)} ns`.padStart(10),
+        `${med.handNs.toFixed(1)} ns`.padStart(10),
+        `${med.ratio.toFixed(2)}x`.padStart(7),
+        rangeStr.padStart(13),
+        nfStr.padStart(14),
         status.padStart(6),
       ].join(" | "),
     );

@@ -2526,4 +2526,93 @@ pub export fn i(x: Int) -> Int uses {} requires { let (p, q) = (x + 1, x)
     expect(reads).toBe(1);
     expect(rHostile).toMatchObject({ ok: true, value: { available: 45, reserved: 15, version: 2 } });
   });
+
+  test("Opus freeze blockers (#190): R1 whole-self invariant, R2 whole-param requires, N3-residual inv/match, N5 recursive constructor", async () => {
+    // R1: whole `self` in hoisted struct invariant (must NOT reference `pDec` before allocation!)
+    const r1Src = `
+module Freeze190.R1
+level L0
+realm shared
+
+pub struct Q { a: Int, b: Int } invariant self != Q { a: 0, b: 0 }
+pub export fn f(q: Q) -> Int uses {} = { q.a + q.b }
+`;
+    const r1Mod = (await compileAndLoad(r1Src)).mod;
+    const r1f = r1Mod.f as (q: unknown) => { ok: boolean; value?: number; error?: { kind: string } };
+    expect(r1f({ a: 1, b: 2 })).toMatchObject({ ok: true, value: 3 });
+    expect(r1f({ a: 0, b: 0 })).toMatchObject({ ok: false, error: { kind: "Taut.Boundary.InvariantViolation" } });
+
+    // R2: whole flat struct param in `requires` (must NOT skip `_p0` declaration!)
+    const r2Src = `
+module Freeze190.R2
+level L0
+realm shared
+
+pub struct Row { a: Int, b: Int }
+fn chk(r: Row) -> Bool uses {} = { r.a > 0 }
+pub export fn f1(row: Row) -> Row uses {} requires chk(r: row) = { Row { a: row.a, b: row.b } }
+pub export fn f2(row: Row) -> Row uses {} requires row != Row { a: 0, b: 0 } = { Row { a: row.a, b: row.b } }
+pub export fn f3(row: Row) -> Row uses {} requires (match row { Row { a: 0, .. } => false, _ => true }) = { Row { a: row.a, b: row.b } }
+`;
+    const r2Mod = (await compileAndLoad(r2Src)).mod;
+    for (const fnName of ["f1", "f2", "f3"]) {
+      const fn = r2Mod[fnName] as (r: unknown) => { ok: boolean; value?: { a: number; b: number }; error?: { kind: string } };
+      expect(fn({ a: 5, b: 6 })).toMatchObject({ ok: true, value: { a: 5, b: 6 } });
+      expect(fn({ a: 0, b: 0 })).toMatchObject({ ok: false, error: { kind: "Taut.Boundary.PreconditionViolation" } });
+    }
+
+    // N3 residual: contract-mode struct invariants (_checkInvC$) + contract-mode match literal BigInt
+    const n3Src = `
+module Freeze190.N3
+level L0
+realm shared
+
+pub struct A2 { v: Int } invariant self.v > 0
+pub struct A3 { v: Int } invariant self.v == 3
+fn mk2(x: Int) -> A2 uses {} = { A2 { v: x + 1 } }
+fn mk3(x: Int) -> A3 uses {} = { A3 { v: x + 1 } }
+
+pub export fn lit_inv(x: Int) -> Int uses {} requires A2 { v: x + 1 }.v > 0 = { x }
+pub export fn fn_inv(x: Int) -> Int uses {} requires mk2(x: x).v > 0 = { x }
+pub export fn eq_inv(x: Int) -> Int uses {} requires mk3(x: x).v == 3 = { x }
+pub export fn match_big(x: Int) -> Int uses {} requires (match x + 1 { 3 => true, _ => false }) = { x }
+`;
+    const n3Mod = (await compileAndLoad(n3Src)).mod;
+    expect((n3Mod.lit_inv as (x: number) => unknown)(0)).toMatchObject({ ok: true, value: 0 });
+    expect((n3Mod.lit_inv as (x: number) => unknown)(-1)).toMatchObject({ ok: false, error: { kind: "Taut.Boundary.PreconditionViolation" } });
+    expect((n3Mod.fn_inv as (x: number) => unknown)(0)).toMatchObject({ ok: true, value: 0 });
+    expect((n3Mod.fn_inv as (x: number) => unknown)(-1)).toMatchObject({ ok: false, error: { kind: "Taut.Boundary.PreconditionViolation" } });
+    expect((n3Mod.eq_inv as (x: number) => unknown)(2)).toMatchObject({ ok: true, value: 2 });
+    expect((n3Mod.eq_inv as (x: number) => unknown)(1)).toMatchObject({ ok: false, error: { kind: "Taut.Boundary.PreconditionViolation" } });
+    expect((n3Mod.match_big as (x: number) => unknown)(2)).toMatchObject({ ok: true, value: 2 });
+    expect((n3Mod.match_big as (x: number) => unknown)(3)).toMatchObject({ ok: false, error: { kind: "Taut.Boundary.PreconditionViolation" } });
+
+    // N5 residual: recursive struct & ADT with `constructor` (and `__proto__`) fields in iterative egress
+    const n5Src = `
+module Freeze190.N5
+level L0
+realm shared
+import Core.Array
+
+pub struct S { constructor: Int, ks: Array(S) }
+pub type T = | Node { constructor: Int, next: T } | End
+pub export fn mk_s(x: Int) -> S uses {} = { S { constructor: x, ks: [S { constructor: x + 1, ks: [] }] } }
+pub export fn mk_t(x: Int) -> T uses {} = { Node { constructor: x, next: Node { constructor: x + 1, next: End } } }
+`;
+    const n5Mod = (await compileAndLoad(n5Src)).mod;
+    const rs = (n5Mod.mk_s as (x: number) => { ok: boolean; value: { constructor: number; ks: Array<{ constructor: number; ks: unknown[] }> } })(7);
+    expect(rs.ok).toBe(true);
+    expect(rs.value.constructor).toBe(7);
+    expect(rs.value.ks[0]!.constructor).toBe(8);
+    expect(Object.isFrozen(rs.value)).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(rs.value, "constructor")?.writable).toBe(false);
+    expect(Object.getOwnPropertyDescriptor(rs.value, "constructor")?.configurable).toBe(false);
+
+    const rt = (n5Mod.mk_t as (x: number) => { ok: boolean; value: { tag: string; constructor: number; next: { tag: string; constructor: number } } })(9);
+    expect(rt.ok).toBe(true);
+    expect(rt.value.constructor).toBe(9);
+    expect(rt.value.next.constructor).toBe(10);
+    expect(Object.isFrozen(rt.value)).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(rt.value, "constructor")?.writable).toBe(false);
+  });
 });

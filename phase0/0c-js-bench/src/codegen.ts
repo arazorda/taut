@@ -217,9 +217,9 @@ function encodeModSymbol(modName: string): string {
   return out;
 }
 
-function assignOwnPropLines(fieldName: string, rhsExpr: string, indent = "    "): string {
+function assignOwnPropLines(fieldName: string, rhsExpr: string, indent = "    ", mutable = false): string {
   if (fieldName === "__proto__" || fieldName === "constructor") {
-    return `${indent}Object.defineProperty(this, ${JSON.stringify(fieldName)}, { value: ${rhsExpr}, enumerable: true, writable: false, configurable: false });`;
+    return `${indent}Object.defineProperty(this, ${JSON.stringify(fieldName)}, { value: ${rhsExpr}, enumerable: true, writable: ${mutable}, configurable: ${mutable} });`;
   }
   return `${indent}${propAccess("this", fieldName)} = ${rhsExpr};`;
 }
@@ -515,6 +515,7 @@ class ModuleCodegen {
   private readonly emittedFns = new Map<string, FnDecl>();
   private flatFieldOverrides: ReadonlyMap<string, ReadonlyMap<string, string>> | null = null;
   private activeFacadeWrap: { ok: (v: string) => string; fail: (e: string) => string } | null = null;
+  private emittingInvariantForStruct: string | null = null;
 
   private tmpCounter = 0;
   private exportAliasCounter = 0;
@@ -1059,27 +1060,50 @@ class ModuleCodegen {
       };
       const env = new Map<string, { js: string; ty: Ty; isNum?: boolean }>([["self", { js: "s", ty: structTy, isNum: true }]]);
       const needsWd = decl.invariants.some((inv) => this.contractExprMayTrapWD(inv));
-      if (needsWd) {
-        this.need("contractWD");
-        lines.push(`function _checkInv$${sym}(s) {`, `  try {`);
-        for (const inv of decl.invariants) {
-          lines.push(`    if (!(${this.emitContractExpr(inv, env)})) return false;`);
+      const prevInvStruct = this.emittingInvariantForStruct;
+      this.emittingInvariantForStruct = `${def.moduleName}.${def.name}`;
+      try {
+        if (needsWd) {
+          this.need("contractWD");
+          lines.push(`function _checkInv$${sym}(s) {`, `  try {`);
+          for (const inv of decl.invariants) {
+            lines.push(`    if (!(${this.emitContractExpr(inv, env)})) return false;`);
+          }
+          lines.push(`    return true;`, `  } catch (_e) { if (_e === _WD) return false; throw _e; }`, `}`);
+        } else {
+          lines.push(`function _checkInv$${sym}(s) {`);
+          for (const inv of decl.invariants) {
+            lines.push(`  if (!(${this.emitContractExpr(inv, env)})) return false;`);
+          }
+          lines.push(`  return true;`, `}`);
         }
-        lines.push(`    return true;`, `  } catch (_e) { if (_e === _WD) return false; throw _e; }`, `}`);
-      } else {
-        lines.push(`function _checkInv$${sym}(s) {`);
-        for (const inv of decl.invariants) {
-          lines.push(`  if (!(${this.emitContractExpr(inv, env)})) return false;`);
+        lines.push(
+          `function _mk$${sym}(${params.join(", ")}) {`,
+          `  const _s = new _S$${sym}(${params.join(", ")});`,
+          `  if (!_checkInv$${sym}(_s)) _trapInvariant(${JSON.stringify(`${def.name} invariant violated`)});`,
+          `  return _s;`,
+          `}`,
+        );
+        // N3 residual (#190): Contract-mode BigInt invariant helper so _c$fn & StructLitExpr in
+        // contracts never mix BigInt (`3n`) with JS Number (`3`).
+        const cEnv = new Map<string, { js: string; ty: Ty; isBig?: boolean; isNum?: boolean }>([["self", { js: "s", ty: structTy, isBig: true, isNum: false }]]);
+        if (needsWd) {
+          this.need("contractWD");
+          lines.push(`function _checkInvC$${sym}(s) {`, `  try {`);
+          for (const inv of decl.invariants) {
+            lines.push(`    if (!(${this.emitContractExpr(inv, cEnv)})) return false;`);
+          }
+          lines.push(`    return true;`, `  } catch (_e) { if (_e === _WD) return false; throw _e; }`, `}`);
+        } else {
+          lines.push(`function _checkInvC$${sym}(s) {`);
+          for (const inv of decl.invariants) {
+            lines.push(`  if (!(${this.emitContractExpr(inv, cEnv)})) return false;`);
+          }
+          lines.push(`  return true;`, `}`);
         }
-        lines.push(`  return true;`, `}`);
+      } finally {
+        this.emittingInvariantForStruct = prevInvStruct;
       }
-      lines.push(
-        `function _mk$${sym}(${params.join(", ")}) {`,
-        `  const _s = new _S$${sym}(${params.join(", ")});`,
-        `  if (!_checkInv$${sym}(_s)) _trapInvariant(${JSON.stringify(`${def.name} invariant violated`)});`,
-        `  return _s;`,
-        `}`,
-      );
     }
     return lines.join("\n");
   }
@@ -3933,12 +3957,18 @@ class ModuleCodegen {
     }
   }
 
-  private emitSwitchCond(valExpr: string, scrutTy: Ty, test: SwitchTest): string {
+  private emitSwitchCond(valExpr: string, scrutTy: Ty, test: SwitchTest, contractMode = false): string {
     switch (test.kind) {
       case "Bool":
         return test.value ? `${valExpr} === true` : `${valExpr} === false`;
       case "Int": {
         const base = this.unwrapDomain(scrutTy);
+        if (contractMode) {
+          if (base?.kind === "WrapInt32") {
+            return `BigInt.asIntN(32, BigInt(${valExpr})) === ${BigInt.asIntN(32, test.value)}n`;
+          }
+          return `BigInt(${valExpr}) === ${test.value}n`;
+        }
         if (base?.kind === "BigInt") return `${valExpr} === ${test.value}n`;
         // M1: Canonicalize WrapInt32 switch tests to signed 32-bit so 4294967295 matches -1!
         if (base?.kind === "WrapInt32") {
@@ -3948,10 +3978,10 @@ class ModuleCodegen {
       }
       case "Decimal": {
         const base = this.unwrapDomain(scrutTy);
-        if (base?.kind === "DecimalBig") {
+        if (contractMode || base?.kind === "DecimalBig") {
           const parsed = parseDecimalBigLiteral(test.raw);
           const c = test.negative && parsed.coeff !== 0n ? -parsed.coeff : parsed.coeff;
-          return `${valExpr} === ${c}n`;
+          return `${contractMode ? `BigInt(${valExpr})` : valExpr} === ${c}n`;
         }
         const parsed = parseDecimal53Literal(test.raw);
         const c = test.negative && parsed.coeff !== 0 ? -parsed.coeff : parsed.coeff;
@@ -4040,7 +4070,23 @@ class ModuleCodegen {
           expr.stmts.some((s) => this.contractExprMayTrapWD(s.kind === "LetStmt" ? s.value : s.expr)) ||
           (expr.tail !== null && this.contractExprMayTrapWD(expr.tail))
         );
-      case "StructLitExpr":
+      case "StructLitExpr": {
+        const segs = expr.path.segments.map((s) => s.name);
+        const name = segs[segs.length - 1]!;
+        const ty = this.checked.exprTypes.get(expr);
+        const structDef = ty?.kind === "Struct"
+          ? this.resolveStructDef(ty.moduleName, ty.name)
+          : this.checked.iface.structs.get(name);
+        if (
+          structDef !== undefined &&
+          structDef.decl.invariants.length > 0 &&
+          `${structDef.moduleName}.${structDef.name}` !== this.emittingInvariantForStruct
+        ) return true;
+        return (
+          (expr.spread !== null && this.contractExprMayTrapWD(expr.spread)) ||
+          expr.fields.some((f) => this.contractExprMayTrapWD(f.value))
+        );
+      }
       case "RecordLitExpr":
         return (
           (expr.spread !== null && this.contractExprMayTrapWD(expr.spread)) ||
@@ -4121,7 +4167,7 @@ class ModuleCodegen {
         if (sDef !== undefined && sDef.decl.invariants.length > 0) {
           this.need("contractWD");
           fnLines.push(`  const _ret = ${bodyJs};`);
-          fnLines.push(`  if (!_checkInv$${this.typeSymbol(retTy.moduleName, retTy.name)}(_ret)) throw _WD;`);
+          fnLines.push(`  if (!_checkInvC$${this.typeSymbol(retTy.moduleName, retTy.name)}(_ret)) throw _WD;`);
           fnLines.push(`  return _ret;`);
         } else {
           fnLines.push(`  return ${bodyJs};`);
@@ -4366,6 +4412,13 @@ class ModuleCodegen {
           const args = structDef.fieldOrder.map((fName) =>
             overrides.get(fName) ?? propAccess(spreadJs!, mangleInternalField(fName)),
           );
+          if (
+            structDef.decl.invariants.length > 0 &&
+            `${structDef.moduleName}.${structDef.name}` !== this.emittingInvariantForStruct
+          ) {
+            this.need("contractWD");
+            return `((_s) => { if (!_checkInvC$${sym}(_s)) throw _WD; return _s; })(new _S$${sym}(${args.join(", ")}))`;
+          }
           return `new _S$${sym}(${args.join(", ")})`;
         }
         const resolvedAdt = this.resolveRecordAdtVariant(segs, ty);
@@ -4802,7 +4855,7 @@ class ModuleCodegen {
             lines.push(`const ${swTmp} = ${valJs};`);
             for (let i = 0; i < tree.branches.length; i++) {
               const br = tree.branches[i]!;
-              const cond = this.emitSwitchCond(swTmp, tree.scrutineeType, br.test);
+              const cond = this.emitSwitchCond(swTmp, tree.scrutineeType, br.test, true);
               lines.push(`${i === 0 ? "if" : "} else if"} (${cond}) {`);
               emitTree(br.subtree, curEnv);
             }
@@ -5355,9 +5408,13 @@ class ModuleCodegen {
         }
         flatFieldMap.set(p.name, pFieldMap);
         const invLines: string[] = [];
+        const canHoistInv =
+          def.decl.invariants.length > 0 &&
+          def.decl.invariants.every(
+            (inv) => !this.contractExprMayTrapWD(inv) && this.exprUsesVarOnlyAsFieldTarget(inv, "self"),
+          );
         if (def.decl.invariants.length > 0) {
-          const allSimple = def.decl.invariants.every((inv) => !this.contractExprMayTrapWD(inv));
-          if (allSimple) {
+          if (canHoistInv) {
             const structTy: StructTy = {
               kind: "Struct",
               moduleName: def.moduleName,
@@ -5378,8 +5435,9 @@ class ModuleCodegen {
             invLines.push(`${inIndent}if (!_checkInv$${sym}(${skipAlloc ? `new _S$${sym}(${decVars.join(", ")})` : pDec})) return _toBndErr(_bfInv(${stName}, false).root(${rootLit}));`);
           }
         }
-        // Hoist simple invariants before allocating `new _S$sym(...)` (keeps decoded scalars in registers!).
-        if (def.decl.invariants.length > 0 && def.decl.invariants.every((inv) => !this.contractExprMayTrapWD(inv))) {
+        // R1 (#190): Hoist simple invariants before allocating `new _S$sym(...)` ONLY when `self`
+        // appears solely as `self.field` (never bare `self`, e.g. `self != Q { a: 0, b: 0 }`)!
+        if (canHoistInv) {
           bodyStmts.push(...invLines);
           if (!skipAlloc) {
             if (needsProxyCatch) bodyStmts.push(`${inIndent}${pDec} = new _S$${sym}(${decVars.join(", ")});`);
@@ -5513,11 +5571,100 @@ class ModuleCodegen {
     return lines.join("\n");
   }
 
+  private exprUsesVarOnlyAsFieldTarget(expr: Expr, varName: string): boolean {
+    switch (expr.kind) {
+      case "ParenExpr":
+        return this.exprUsesVarOnlyAsFieldTarget(expr.inner, varName);
+      case "BoolLitExpr":
+      case "IntLitExpr":
+      case "DecimalLitExpr":
+      case "FloatLitExpr":
+      case "StringLitExpr":
+      case "MultilineStringLitExpr":
+      case "UnitExpr":
+        return true;
+      case "VarExpr":
+        return expr.name !== varName;
+      case "PathExpr":
+        return expr.path.segments.length > 1 || expr.path.segments[0]!.name !== varName;
+      case "FieldExpr":
+        if (expr.target.kind === "VarExpr" && expr.target.name === varName) return true;
+        return this.exprUsesVarOnlyAsFieldTarget(expr.target, varName);
+      case "TupleIndexExpr":
+      case "AwaitExpr":
+      case "TryPropagateExpr":
+        return this.exprUsesVarOnlyAsFieldTarget(expr.target, varName);
+      case "IndexExpr":
+        return (
+          this.exprUsesVarOnlyAsFieldTarget(expr.target, varName) &&
+          this.exprUsesVarOnlyAsFieldTarget(expr.index, varName)
+        );
+      case "UnaryExpr":
+        return this.exprUsesVarOnlyAsFieldTarget(expr.operand, varName);
+      case "BinaryExpr":
+      case "PipeExpr":
+        return (
+          this.exprUsesVarOnlyAsFieldTarget(expr.left, varName) &&
+          this.exprUsesVarOnlyAsFieldTarget(expr.right, varName)
+        );
+      case "FailExpr":
+        return this.exprUsesVarOnlyAsFieldTarget(expr.error, varName);
+      case "TupleExpr":
+      case "ArrayExpr":
+        return expr.elements.every((e) => this.exprUsesVarOnlyAsFieldTarget(e, varName));
+      case "RecordLitExpr":
+      case "StructLitExpr":
+        return (
+          (expr.spread === null || this.exprUsesVarOnlyAsFieldTarget(expr.spread, varName)) &&
+          expr.fields.every((f) => this.exprUsesVarOnlyAsFieldTarget(f.value, varName))
+        );
+      case "CallExpr":
+        return (
+          this.exprUsesVarOnlyAsFieldTarget(expr.callee, varName) &&
+          expr.args.every(
+            (a) => a.kind === "FoldInvariantArg" || this.exprUsesVarOnlyAsFieldTarget(a.value, varName),
+          )
+        );
+      case "IfExpr":
+        return (
+          this.exprUsesVarOnlyAsFieldTarget(expr.condition, varName) &&
+          this.exprUsesVarOnlyAsFieldTarget(expr.thenBranch, varName) &&
+          (expr.elseBranch === null || this.exprUsesVarOnlyAsFieldTarget(expr.elseBranch, varName))
+        );
+      case "BlockExpr":
+        for (const s of expr.stmts) {
+          if (s.kind === "LetStmt") {
+            if (!this.exprUsesVarOnlyAsFieldTarget(s.value, varName)) return false;
+            if (s.pattern.kind === "VarPat" && s.pattern.name.name === varName) return true;
+          } else if (!this.exprUsesVarOnlyAsFieldTarget(s.expr, varName)) {
+            return false;
+          }
+        }
+        return expr.tail === null || this.exprUsesVarOnlyAsFieldTarget(expr.tail, varName);
+      case "MatchExpr":
+        return (
+          this.exprUsesVarOnlyAsFieldTarget(expr.scrutinee, varName) &&
+          expr.arms.every((a) => this.exprUsesVarOnlyAsFieldTarget(a.body, varName))
+        );
+      case "LambdaExpr":
+        if (expr.params.some((p) => p.name.name === varName)) return true;
+        return this.exprUsesVarOnlyAsFieldTarget(expr.body, varName);
+      default:
+        return false;
+    }
+  }
+
   private canInlineFlatFacade(
     decl: FnDecl,
     flatParams: ReadonlySet<string>,
   ): boolean {
     if (decl.body === null) return false;
+    // R2 (#190): Verify flat struct params appear ONLY as `param.field` in `decl.requires` too!
+    for (const pName of flatParams) {
+      for (const req of decl.requires) {
+        if (!this.exprUsesVarOnlyAsFieldTarget(req, pName)) return false;
+      }
+    }
     const visit = (expr: Expr, allowFail: boolean): boolean => {
       switch (expr.kind) {
         case "ParenExpr":
@@ -6697,7 +6844,7 @@ class ModuleCodegen {
         `class ${clsId} {`,
         `  constructor(${propDefs.map((p) => p.arg).join(", ")}) {`,
         ...(fixedTag !== undefined ? [`    this.tag = ${JSON.stringify(fixedTag)};`] : []),
-        ...propDefs.map((p) => assignOwnPropLines(p.prop, p.arg)),
+        ...propDefs.map((p) => assignOwnPropLines(p.prop, p.arg, "    ", true)),
         `  }`,
         `}`,
         ...freezeProtoLines(clsId, hasThenField),
