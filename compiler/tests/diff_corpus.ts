@@ -16,13 +16,14 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type TopDecl, TautSyntaxError } from "../../phase0/0a-kernel/src/ast.ts";
 import { parseModule } from "../../phase0/0a-kernel/src/parser.ts";
 import { PatternCompileError } from "../../phase0/0a-kernel/src/patterns.ts";
-import { TautTypeError, typecheckModule } from "../../phase0/0a-kernel/src/typecheck.ts";
+import { TautTypeError, typecheckModule, typecheckProgram } from "../../phase0/0a-kernel/src/typecheck.ts";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, "../..");
@@ -37,7 +38,6 @@ const PHASE1_EXT_ALLOWLIST = new Set<string>([
   "parser.test.ts:570", // Phase 1 supports `foreign npm` / `remote fn`; Phase 0A rejects as UnsupportedDeclaration.
   "typecheck.test.ts:1484", // Phase 1 supports `foreign npm`; Phase 0A rejects as UnsupportedDeclaration.
   "typecheck.test.ts:2148", // Phase 1 supports `remote fn`; Phase 0A rejects as UnsupportedDeclaration.
-  "interpreter.test.ts:1035", // Phase 1 registers `Array.build`; Phase 0A had a stale `pending stdlib registration` rejection.
 ]);
 
 interface CorpusItem {
@@ -336,19 +336,47 @@ function sortedMultiset(xs: string[]): string[] {
 function runBin(
   binPath: string,
   args: string[],
-  input: string,
+  input?: string,
 ): { status: number | null; signal: string | null; stdout: string; stderr: string } {
-  const proc = spawnSync(binPath, args, {
+  const opts = {
     input,
-    encoding: "utf8",
+    encoding: "utf8" as const,
+    timeout: 10000,
     maxBuffer: 16 * 1024 * 1024,
-  });
+  };
+  let proc = spawnSync(binPath, args, opts);
+  // Retry once on transient Node v26 / macOS spawnSync pipe timeout.
+  if (proc.error && (proc.error as NodeJS.ErrnoException).code === "ETIMEDOUT") {
+    proc = spawnSync(binPath, args, opts);
+  }
   return {
     status: proc.status,
     signal: proc.signal ?? null,
     stdout: proc.stdout ?? "",
     stderr: proc.stderr ?? "",
   };
+}
+
+function collectMultiModuleProbes(): { id: string; files: Record<string, string> }[] {
+  const probesDir = resolve(THIS_DIR, "opus_probes");
+  const out: { id: string; files: Record<string, string> }[] = [];
+  const skip = new Set(["d:cap-private-xmod", "e:realm-omitted-cap"]);
+  for (const f of ["a", "b", "c", "d", "e", "f", "h", "k", "m", "r", "n"]) {
+    const text = readFileSync(resolve(probesDir, `${f}.txt`), "utf8");
+    for (const chunk of text.split(/^### /m).slice(1)) {
+      const nl = chunk.indexOf("\n");
+      const id = `${f}:${chunk.slice(0, nl).trim()}`;
+      const body = chunk.slice(nl + 1);
+      if (skip.has(id) || !/^=== (.+)$/m.test(body)) continue;
+      const files: Record<string, string> = {};
+      for (const p of body.split(/^=== /m).slice(1)) {
+        const i = p.indexOf("\n");
+        files[p.slice(0, i).trim()] = p.slice(i + 1);
+      }
+      out.push({ id, files });
+    }
+  }
+  return out;
 }
 
 // =============================================================================
@@ -638,6 +666,53 @@ function main(): void {
     }
   }
 
+  const multiProbes = collectMultiModuleProbes();
+  const multiCounts = emptyCounts();
+  for (const mp of multiProbes) {
+    let oOk = true;
+    let oCode = "";
+    try {
+      typecheckProgram(Object.values(mp.files).map((s) => parseModule(s)));
+    } catch (err) {
+      oOk = false;
+      if (err instanceof TautTypeError || err instanceof PatternCompileError || err instanceof TautSyntaxError) {
+        oCode = err.code;
+      } else {
+        oCode = err instanceof Error ? err.name : "UnknownError";
+      }
+    }
+    const dir = mkdtempSync(join(tmpdir(), "taut-mc-"));
+    try {
+      for (const [rel, content] of Object.entries(mp.files)) {
+        const abs = join(dir, rel);
+        mkdirSync(dirname(abs), { recursive: true });
+        writeFileSync(abs, content, "utf8");
+      }
+      const r = runBin(binPath, ["__diff-typecheck", dir]);
+      if (r.signal !== null || r.status !== 0) {
+        multiCounts.Crash++;
+        recordSample("typecheck", "Crash", `multi:${mp.id}`, `exit=${r.status} sig=${r.signal}`);
+        continue;
+      }
+      const j = JSON.parse(r.stdout.trim()) as { ok: boolean; diagnostics: { code: string; message: string }[] };
+      if (oOk && j.ok) multiCounts.Agree++;
+      else if (oOk && !j.ok) {
+        multiCounts.FalseReject++;
+        recordSample("typecheck", "FalseReject", `multi:${mp.id}`, `oracle=ok tautc=${j.diagnostics[0]?.code}: ${j.diagnostics[0]?.message ?? ""}`);
+      } else if (!oOk && j.ok) {
+        multiCounts.UnsoundAccept++;
+        recordSample("typecheck", "UnsoundAccept", `multi:${mp.id}`, `oracle=${oCode} tautc=ok`);
+      } else {
+        multiCounts.Agree++;
+      }
+    } catch (err) {
+      multiCounts.Crash++;
+      recordSample("typecheck", "Crash", `multi:${mp.id}`, err instanceof Error ? err.message : String(err));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
   const elapsedMs = performance.now() - started;
   const totalBad =
     parseCounts.CodeMismatch +
@@ -650,17 +725,22 @@ function main(): void {
     tcCounts.UnsoundAccept +
     tcCounts.FalseReject +
     tcCounts.NarrowingMismatch +
-    tcCounts.Crash;
+    tcCounts.Crash +
+    multiCounts.UnsoundAccept +
+    multiCounts.FalseReject +
+    multiCounts.Crash;
 
   if (asJson) {
     console.log(
       JSON.stringify(
         {
           corpusSize: corpus.length,
+          multiModuleSize: multiProbes.length,
           elapsedMs: Number(elapsedMs.toFixed(1)),
           parse: parseCounts,
           fmt: fmtCounts,
           typecheck: tcCounts,
+          multiModule: multiCounts,
           totalMismatches: totalBad,
           samples,
         },
@@ -673,7 +753,7 @@ function main(): void {
     const fmtRow = (name: string, c: StageCounts) =>
       `${pad(name, 10)} | ${String(c.Agree).padStart(5)} | ${String(c.CodeMismatch).padStart(12)} | ${String(c.UnsoundAccept).padStart(13)} | ${String(c.FalseReject).padStart(11)} | ${String(c.NarrowingMismatch).padStart(17)} | ${String(c.FmtRegression).padStart(13)} | ${String(c.Crash).padStart(5)}`;
 
-    console.log(`Live Differential Corpus (${corpus.length} unique .tt modules, ${elapsedMs.toFixed(1)} ms)`);
+    console.log(`Live Differential Corpus (${corpus.length} single + ${multiProbes.length} multi-module packs, ${elapsedMs.toFixed(1)} ms)`);
     console.log(
       `${pad("Stage", 10)} | Agree | CodeMismatch | UnsoundAccept | FalseReject | NarrowingMismatch | FmtRegression | Crash`,
     );
@@ -681,6 +761,7 @@ function main(): void {
     console.log(fmtRow("parse", parseCounts));
     console.log(fmtRow("fmt", fmtCounts));
     console.log(fmtRow("typecheck", tcCounts));
+    console.log(fmtRow("multimod", multiCounts));
 
     if (samples.length > 0) {
       console.log(`\nSamples (up to ${limit} per stage:bucket):`);

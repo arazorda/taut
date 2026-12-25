@@ -471,6 +471,38 @@ pub struct ArmBindingInfo {
     pub tys: Vec<TypeId>,
 }
 
+/// True iff constructor qualifier `qual` (e.g. `"C"` or `"One.C"`) matches `owner_def`'s
+/// qualified name on a dot segment boundary (`"Zed"` does NOT match `"Mod.C"`).
+pub fn ctor_qual_matches_owner(pool: TypePool, qual: view str, owner_def: DefId) -> bool {
+    if owner_def.raw == NO_DEF || owner_def.raw.to_u64() >= pool.def_names.len() {
+        return false
+    }
+    let owner: view str = pool.def_name(owner_def)
+    if owner == qual {
+        return true
+    }
+    if owner.len() > qual.len() && owner.ends_with(qual) {
+        let dot_idx: u64 = owner.len() - qual.len() - 1u64
+        return owner.byte(dot_idx) == 46u8
+    }
+    false
+}
+
+fn strip_ctor_qual(name: view str) -> view str {
+    let last_dot: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < name.len() {
+        if name.byte(i) == 46u8 {
+            last_dot = .Some(i)
+        }
+        i = i + 1u64
+    }
+    match last_dot {
+        .Some(di) => name[(di + 1u64)..],
+        .None => name,
+    }
+}
+
 fn find_variant_by_name(variants: [MatchVariantSpec], name: view str) -> Option<u64> {
     let i: u64 = 0u64
     while i < variants.len() {
@@ -480,6 +512,32 @@ fn find_variant_by_name(variants: [MatchVariantSpec], name: view str) -> Option<
         i = i + 1u64
     }
     .None
+}
+
+fn find_variant_qualified(pool: TypePool, variants: [MatchVariantSpec], name: view str) -> Option<u64> {
+    let last_dot: Option<u64> = .None
+    let bi: u64 = 0u64
+    while bi < name.len() {
+        if name.byte(bi) == 46u8 {
+            last_dot = .Some(bi)
+        }
+        bi = bi + 1u64
+    }
+    match last_dot {
+        .None => find_variant_by_name(variants, name),
+        .Some(di) => {
+            let qual: view str = name[0u64..di]
+            let bare: view str = name[(di + 1u64)..]
+            let i: u64 = 0u64
+            while i < variants.len() {
+                if variants[i].name == bare && ctor_qual_matches_owner(pool, qual, variants[i].owner_def) {
+                    return .Some(i)
+                }
+                i = i + 1u64
+            }
+            .None
+        }
+    }
 }
 
 fn has_name(names: [str], target: view str) -> bool {
@@ -696,7 +754,7 @@ fn validate_and_collect_pat(
             }
         }
         SimplePatKind.Ctor { name, args, field_names, field_pats, has_rest } => {
-            match find_variant_by_name(variants, name) {
+            match find_variant_qualified(pool, variants, name) {
                 .None => {
                     diags.push(PatDiagnostic.new(
                         "UnknownPatternConstructor",
@@ -1103,7 +1161,8 @@ fn simple_to_single_cov(pat: SimplePat, variants: [MatchVariantSpec]) -> CovPat 
             CovPat.Tuple { elems: out }
         }
         SimplePatKind.Ctor { name, args, field_names, field_pats, .. } => {
-            match find_variant_by_name(variants, name) {
+            let bare: view str = strip_ctor_qual(name)
+            match find_variant_by_name(variants, bare) {
                 .Some(vi) => {
                     let v = variants[vi]
                     if v.is_tuple {
@@ -1117,7 +1176,7 @@ fn simple_to_single_cov(pat: SimplePat, variants: [MatchVariantSpec]) -> CovPat 
                             }
                             i = i + 1u64
                         }
-                        CovPat.Ctor { name: name.clone(), args: out }
+                        CovPat.Ctor { name: bare.to_owned(), args: out }
                     } else if v.is_record {
                         let out: Vec<CovPat> = Vec.with_capacity(v.field_names.len())
                         let fi: u64 = 0u64
@@ -1135,9 +1194,9 @@ fn simple_to_single_cov(pat: SimplePat, variants: [MatchVariantSpec]) -> CovPat 
                             out.push(move cp)
                             fi = fi + 1u64
                         }
-                        CovPat.Ctor { name: name.clone(), args: out }
+                        CovPat.Ctor { name: bare.to_owned(), args: out }
                     } else {
-                        CovPat.Ctor { name: name.clone(), args: Vec.new() }
+                        CovPat.Ctor { name: bare.to_owned(), args: Vec.new() }
                     }
                 }
                 .None => {
@@ -1147,7 +1206,7 @@ fn simple_to_single_cov(pat: SimplePat, variants: [MatchVariantSpec]) -> CovPat 
                         out.push(simple_to_single_cov(args[i], variants))
                         i = i + 1u64
                     }
-                    CovPat.Ctor { name: name.clone(), args: out }
+                    CovPat.Ctor { name: bare.to_owned(), args: out }
                 }
             }
         }
@@ -1311,7 +1370,7 @@ fn expand_or_cov(pat: SimplePat, variants: [MatchVariantSpec], mut out: Vec<CovP
                         cp_args.push(clone_cov_pat(acc[fi][ri]))
                         ri = ri + 1u64
                     }
-                    out.push(CovPat.Ctor { name: name.clone(), args: cp_args })
+                    out.push(CovPat.Ctor { name: strip_ctor_qual(name).to_owned(), args: cp_args })
                     fi = fi + 1u64
                 }
             }
@@ -1325,6 +1384,56 @@ fn push_tail_cols(row: [CovPat], start: u64, mut dst: Vec<CovPat>) {
     while i < row.len() {
         dst.push(clone_cov_pat(row[i]))
         i = i + 1u64
+    }
+}
+
+fn cov_pats_overlap(a: CovPat, b: CovPat) -> bool {
+    match a {
+        CovPat.Any => true,
+        CovPat.Bool { val: va } => {
+            match b {
+                CovPat.Any => true,
+                CovPat.Bool { val: vb } => va == vb,
+                _ => false,
+            }
+        }
+        CovPat.Lit { key: ka } => {
+            match b {
+                CovPat.Any => true,
+                CovPat.Lit { key: kb } => ka == kb,
+                _ => false,
+            }
+        }
+        CovPat.Tuple { elems: ea } => {
+            match b {
+                CovPat.Any => true,
+                CovPat.Tuple { elems: eb } => {
+                    if ea.len() != eb.len() { return false }
+                    let i: u64 = 0u64
+                    while i < ea.len() {
+                        if !cov_pats_overlap(ea[i], eb[i]) { return false }
+                        i = i + 1u64
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }
+        CovPat.Ctor { name: na, args: aa } => {
+            match b {
+                CovPat.Any => true,
+                CovPat.Ctor { name: nb, args: ab } => {
+                    if na != nb || aa.len() != ab.len() { return false }
+                    let i: u64 = 0u64
+                    while i < aa.len() {
+                        if !cov_pats_overlap(aa[i], ab[i]) { return false }
+                        i = i + 1u64
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }
     }
 }
 
@@ -1379,7 +1488,8 @@ fn check_arm_or_overlaps(
     variants: [MatchVariantSpec],
     mut diags: Vec<PatDiagnostic>,
 ) {
-    if count_pat_or_branches(arm_pat) > MAX_OR_EXPANSION {
+    let branch_cnt: u64 = count_pat_or_branches(arm_pat)
+    if branch_cnt > MAX_OR_EXPANSION {
         diags.push(PatDiagnostic.new(
             "PatternComplexityExceeded",
             arm_pat.line,
@@ -1388,38 +1498,37 @@ fn check_arm_or_overlaps(
         ))
         return
     }
-    match arm_pat.kind {
-        SimplePatKind.Or { .. } => {
-            let expanded: Vec<CovPat> = Vec.new()
-            expand_or_cov(arm_pat, variants, mut expanded)
-            if expanded.len() > MAX_OR_EXPANSION {
+    if branch_cnt <= 1u64 {
+        return
+    }
+    // Recurse into ANY arm containing nested `Or` (incl. `Some(Red | (Red | Blue))`, tuples, records!)
+    let expanded: Vec<CovPat> = Vec.new()
+    expand_or_cov(arm_pat, variants, mut expanded)
+    if expanded.len() > MAX_OR_EXPANSION {
+        diags.push(PatDiagnostic.new(
+            "PatternComplexityExceeded",
+            arm_pat.line,
+            arm_pat.col,
+            "Or-pattern expansion exceeds maximum limit (${MAX_OR_EXPANSION})",
+        ))
+        return
+    }
+    let i: u64 = 0u64
+    while i < expanded.len() {
+        let j: u64 = i + 1u64
+        while j < expanded.len() {
+            if cov_pat_subsumes(expanded[i], expanded[j]) || cov_pat_subsumes(expanded[j], expanded[i]) {
                 diags.push(PatDiagnostic.new(
-                    "PatternComplexityExceeded",
+                    "OverlappingOrPattern",
                     arm_pat.line,
                     arm_pat.col,
-                    "Or-pattern expansion exceeds maximum limit (${MAX_OR_EXPANSION})",
+                    "Overlapping or-pattern alternatives",
                 ))
                 return
             }
-            let i: u64 = 0u64
-            while i < expanded.len() {
-                let j: u64 = i + 1u64
-                while j < expanded.len() {
-                    if cov_pat_subsumes(expanded[i], expanded[j]) || cov_pat_subsumes(expanded[j], expanded[i]) {
-                        diags.push(PatDiagnostic.new(
-                            "OverlappingOrPattern",
-                            arm_pat.line,
-                            arm_pat.col,
-                            "Overlapping or-pattern alternatives",
-                        ))
-                        return
-                    }
-                    j = j + 1u64
-                }
-                i = i + 1u64
-            }
+            j = j + 1u64
         }
-        _ => {}
+        i = i + 1u64
     }
 }
 
@@ -1816,13 +1925,14 @@ fn collect_top_entries(
             out.push(TopPatEntry { key: val.clone(), ctor_name: val.clone(), is_irref: true })
         }
         SimplePatKind.Ctor { name, .. } => {
+            let bare: view str = strip_ctor_qual(name)
             let irref = ctor_payload_is_irrefutable(pat)
             let key = if irref {
-                name.clone()
+                bare.to_owned()
             } else {
                 cov_pat_key(simple_to_single_cov(pat, variants))
             }
-            out.push(TopPatEntry { key, ctor_name: name.clone(), is_irref: irref })
+            out.push(TopPatEntry { key, ctor_name: bare.to_owned(), is_irref: irref })
         }
         SimplePatKind.Tuple { .. } => {
             let irref = pat_is_irrefutable(pat)
@@ -1907,6 +2017,520 @@ fn variant_is_exhaustive(
     !has_uncovered_rows(pool, variants, payload_tys, rows.view_of())
 }
 
+fn is_closed_sum_ty(pool: TypePool, ty: TypeId) -> bool {
+    match pool.kind(ty) {
+        TypeKind.Adt { is_open, .. } => !is_open,
+        TypeKind.Error { .. } => true,
+        TypeKind.ErrorSet { .. } => true,
+        TypeKind.RoundingMode => true,
+        _ => false,
+    }
+}
+
+fn has_wildcard_on_adt_diag(diags: [PatDiagnostic]) -> bool {
+    let i: u64 = 0u64
+    while i < diags.len() {
+        if diags[i].code == "WildcardOnAdtForbidden" {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Checks nested sub-columns for closed-ADT/error variable-bypass: when a closed sum
+/// sub-column (e.g. `Some(payload)` where `payload: C`) is split on constructors by
+/// row 0, no other compatible row may use a catch-all (`Var` / `_`) in that column.
+/// Mirrors Phase 0A `compileMatrixUncached` (`patterns.ts:1788-1801`).
+fn check_subcol_var_bypass(
+    pool: TypePool,
+    variants: [MatchVariantSpec],
+    col_tys: [TypeId],
+    rows: [Vec<CovPat>],
+    depth: u32,
+) -> bool {
+    if rows.len() < 2u64 || col_tys.len() == 0u64 || depth > 16u32 {
+        return false
+    }
+    let ci: u64 = 0u64
+    while ci < col_tys.len() {
+        let ct = col_tys[ci]
+        if depth > 0u32 && is_closed_sum_ty(pool, ct) {
+            let r0 = rows[0].view_of()
+            if ci < r0.len() && !(r0[ci] is CovPat.Any) {
+                let ri: u64 = 1u64
+                while ri < rows.len() {
+                    let r = rows[ri].view_of()
+                    if ci < r.len() && r[ci] is CovPat.Any {
+                        let compat: bool = true
+                        let cj: u64 = 0u64
+                        while cj < col_tys.len() {
+                            if cj != ci && cj < r0.len() && cj < r.len() {
+                                if !cov_pats_overlap(r0[cj], r[cj]) {
+                                    compat = false
+                                    break
+                                }
+                            }
+                            cj = cj + 1u64
+                        }
+                        if compat {
+                            return true
+                        }
+                    }
+                    ri = ri + 1u64
+                }
+            }
+        }
+        match pool.kind(ct) {
+            TypeKind.Tuple { elems } => {
+                if elems.len > 0u32 {
+                    let sub_tys: Vec<TypeId> = Vec.with_capacity(elems.len.to_u64())
+                    let ei: u32 = 0u32
+                    while ei < elems.len {
+                        sub_tys.push(pool.id_at(elems, ei))
+                        ei = ei + 1u32
+                    }
+                    let sub_rows: Vec<Vec<CovPat>> = Vec.new()
+                    let ri: u64 = 0u64
+                    while ri < rows.len() {
+                        let r = rows[ri].view_of()
+                        if ci < r.len() {
+                            match r[ci] {
+                                CovPat.Tuple { elems: pe } => {
+                                    if pe.len() == elems.len.to_u64() {
+                                        let nr: Vec<CovPat> = Vec.with_capacity(pe.len())
+                                        let pi: u64 = 0u64
+                                        while pi < pe.len() {
+                                            nr.push(clone_cov_pat(pe[pi]))
+                                            pi = pi + 1u64
+                                        }
+                                        sub_rows.push(move nr)
+                                    }
+                                }
+                                CovPat.Any => {
+                                    let nr: Vec<CovPat> = Vec.with_capacity(elems.len.to_u64())
+                                    let pi: u32 = 0u32
+                                    while pi < elems.len {
+                                        nr.push(CovPat.Any)
+                                        pi = pi + 1u32
+                                    }
+                                    sub_rows.push(move nr)
+                                }
+                                _ => {}
+                            }
+                        }
+                        ri = ri + 1u64
+                    }
+                    if check_subcol_var_bypass(pool, variants, sub_tys.view_of(), sub_rows.view_of(), depth + 1u32) {
+                        return true
+                    }
+                }
+            }
+            TypeKind.Adt { def: scrut_def, .. } => {
+                if check_subcol_variant_bypass(pool, variants, scrut_def, true, rows, ci, depth + 1u32) {
+                    return true
+                }
+            }
+            TypeKind.Struct { def: scrut_def, .. } => {
+                if check_subcol_variant_bypass(pool, variants, scrut_def, true, rows, ci, depth + 1u32) {
+                    return true
+                }
+            }
+            TypeKind.Error { def: scrut_def } => {
+                if check_subcol_variant_bypass(pool, variants, scrut_def, true, rows, ci, depth + 1u32) {
+                    return true
+                }
+            }
+            TypeKind.ErrorSet { .. } => {
+                if check_subcol_variant_bypass(pool, variants, DefId { raw: 0u32 }, false, rows, ci, depth + 1u32) {
+                    return true
+                }
+            }
+            _ => {}
+        }
+        ci = ci + 1u64
+    }
+    false
+}
+
+fn check_subcol_variant_bypass(
+    pool: TypePool,
+    variants: [MatchVariantSpec],
+    scrut_def: DefId,
+    filter_owner: bool,
+    rows: [Vec<CovPat>],
+    ci: u64,
+    depth: u32,
+) -> bool {
+    let vi: u64 = 0u64
+    while vi < variants.len() {
+        let v = variants[vi]
+        if !filter_owner || v.owner_def.raw == scrut_def.raw {
+            let payload_tys: [TypeId] = if v.is_tuple {
+                v.tuple_types.view_of()
+            } else if v.is_record {
+                v.field_types.view_of()
+            } else {
+                []
+            }
+            if payload_tys.len() > 0u64 {
+                let sub_rows: Vec<Vec<CovPat>> = Vec.new()
+                let ri: u64 = 0u64
+                while ri < rows.len() {
+                    let r = rows[ri].view_of()
+                    if ci < r.len() {
+                        match r[ci] {
+                            CovPat.Ctor { name, args } => {
+                                if name == v.name && args.len() == payload_tys.len() {
+                                    let nr: Vec<CovPat> = Vec.with_capacity(args.len())
+                                    let ai: u64 = 0u64
+                                    while ai < args.len() {
+                                        nr.push(clone_cov_pat(args[ai]))
+                                        ai = ai + 1u64
+                                    }
+                                    sub_rows.push(move nr)
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    ri = ri + 1u64
+                }
+                if check_subcol_var_bypass(pool, variants, payload_tys, sub_rows.view_of(), depth) {
+                    return true
+                }
+            }
+        }
+        vi = vi + 1u64
+    }
+    false
+}
+
+fn is_pat_useful(
+    pool: TypePool,
+    variants: [MatchVariantSpec],
+    col_tys: [TypeId],
+    prev_rows: [Vec<CovPat>],
+    target_row: [CovPat],
+    mut steps: u32,
+) -> bool {
+    if prev_rows.len() == 0u64 {
+        return true
+    }
+    if col_tys.len() == 0u64 || target_row.len() == 0u64 {
+        return false
+    }
+    if any_row_is_all_any(prev_rows) {
+        return false
+    }
+    steps = steps + 1u32
+    if steps > 20000u32 {
+        return true
+    }
+    let t0 = col_tys[0]
+    let tail_tys = col_tys[1..]
+    let q0: view CovPat = target_row[0]
+    match q0 {
+        CovPat.Any => {
+            match pool.kind(t0) {
+                TypeKind.Bool => {
+                    let has_t: bool = false
+                    let has_f: bool = false
+                    let ri: u64 = 0u64
+                    while ri < prev_rows.len() {
+                        let r = prev_rows[ri].view_of()
+                        if r.len() > 0u64 {
+                            match r[0] {
+                                CovPat.Bool { val } => if val { has_t = true } else { has_f = true },
+                                _ => {}
+                            }
+                        }
+                        ri = ri + 1u64
+                    }
+                    if has_t && has_f {
+                        let t_rows: Vec<Vec<CovPat>> = Vec.new()
+                        let f_rows: Vec<Vec<CovPat>> = Vec.new()
+                        let rj: u64 = 0u64
+                        while rj < prev_rows.len() {
+                            let r = prev_rows[rj].view_of()
+                            if r.len() > 0u64 {
+                                match r[0] {
+                                    CovPat.Any => {
+                                        let tr: Vec<CovPat> = Vec.new()
+                                        push_tail_cols(r, 1u64, mut tr)
+                                        t_rows.push(move tr)
+                                        let fr: Vec<CovPat> = Vec.new()
+                                        push_tail_cols(r, 1u64, mut fr)
+                                        f_rows.push(move fr)
+                                    }
+                                    CovPat.Bool { val } => {
+                                        let nr: Vec<CovPat> = Vec.new()
+                                        push_tail_cols(r, 1u64, mut nr)
+                                        if val { t_rows.push(move nr) } else { f_rows.push(move nr) }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            rj = rj + 1u64
+                        }
+                        let q_tail: Vec<CovPat> = Vec.new()
+                        push_tail_cols(target_row, 1u64, mut q_tail)
+                        return is_pat_useful(pool, variants, tail_tys, t_rows.view_of(), q_tail.view_of(), mut steps)
+                            || is_pat_useful(pool, variants, tail_tys, f_rows.view_of(), q_tail.view_of(), mut steps)
+                    }
+                    let def_rows: Vec<Vec<CovPat>> = Vec.new()
+                    let rj: u64 = 0u64
+                    while rj < prev_rows.len() {
+                        let r = prev_rows[rj].view_of()
+                        if r.len() > 0u64 && r[0] is CovPat.Any {
+                            let nr: Vec<CovPat> = Vec.new()
+                            push_tail_cols(r, 1u64, mut nr)
+                            def_rows.push(move nr)
+                        }
+                        rj = rj + 1u64
+                    }
+                    let q_tail: Vec<CovPat> = Vec.new()
+                    push_tail_cols(target_row, 1u64, mut q_tail)
+                    is_pat_useful(pool, variants, tail_tys, def_rows.view_of(), q_tail.view_of(), mut steps)
+                }
+                TypeKind.Tuple { elems } => {
+                    let has_tup: bool = false
+                    let chk: u64 = 0u64
+                    while chk < prev_rows.len() {
+                        let r = prev_rows[chk].view_of()
+                        if r.len() > 0u64 && r[0] is CovPat.Tuple { .. } {
+                            has_tup = true
+                            break
+                        }
+                        chk = chk + 1u64
+                    }
+                    if !has_tup {
+                        let def_rows: Vec<Vec<CovPat>> = Vec.new()
+                        let rj: u64 = 0u64
+                        while rj < prev_rows.len() {
+                            let r = prev_rows[rj].view_of()
+                            if r.len() > 0u64 && r[0] is CovPat.Any {
+                                let nr: Vec<CovPat> = Vec.new()
+                                push_tail_cols(r, 1u64, mut nr)
+                                def_rows.push(move nr)
+                            }
+                            rj = rj + 1u64
+                        }
+                        let q_tail: Vec<CovPat> = Vec.new()
+                        push_tail_cols(target_row, 1u64, mut q_tail)
+                        return is_pat_useful(pool, variants, tail_tys, def_rows.view_of(), q_tail.view_of(), mut steps)
+                    }
+                    let next_tys: Vec<TypeId> = Vec.with_capacity(elems.len.to_u64() + tail_tys.len())
+                    let ei: u32 = 0u32
+                    while ei < elems.len { next_tys.push(pool.id_at(elems, ei)); ei = ei + 1u32 }
+                    let ti: u64 = 0u64
+                    while ti < tail_tys.len() { next_tys.push(tail_tys[ti]); ti = ti + 1u64 }
+                    let q_next: Vec<CovPat> = Vec.with_capacity(elems.len.to_u64() + target_row.len() - 1u64)
+                    let qi: u32 = 0u32
+                    while qi < elems.len { q_next.push(CovPat.Any); qi = qi + 1u32 }
+                    push_tail_cols(target_row, 1u64, mut q_next)
+                    let next_rows: Vec<Vec<CovPat>> = Vec.new()
+                    let rj: u64 = 0u64
+                    while rj < prev_rows.len() {
+                        let r = prev_rows[rj].view_of()
+                        if r.len() > 0u64 {
+                            match r[0] {
+                                CovPat.Any => {
+                                    let nr: Vec<CovPat> = Vec.with_capacity(elems.len.to_u64() + r.len() - 1u64)
+                                    let ai: u32 = 0u32
+                                    while ai < elems.len { nr.push(CovPat.Any); ai = ai + 1u32 }
+                                    push_tail_cols(r, 1u64, mut nr)
+                                    next_rows.push(move nr)
+                                }
+                                CovPat.Tuple { elems: pe } => {
+                                    if pe.len() == elems.len.to_u64() {
+                                        let nr: Vec<CovPat> = Vec.with_capacity(pe.len() + r.len() - 1u64)
+                                        let pi: u64 = 0u64
+                                        while pi < pe.len() { nr.push(clone_cov_pat(pe[pi])); pi = pi + 1u64 }
+                                        push_tail_cols(r, 1u64, mut nr)
+                                        next_rows.push(move nr)
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        rj = rj + 1u64
+                    }
+                    is_pat_useful(pool, variants, next_tys.view_of(), next_rows.view_of(), q_next.view_of(), mut steps)
+                }
+                _ => {
+                    let def_rows: Vec<Vec<CovPat>> = Vec.new()
+                    let rj: u64 = 0u64
+                    while rj < prev_rows.len() {
+                        let r = prev_rows[rj].view_of()
+                        if r.len() > 0u64 && r[0] is CovPat.Any {
+                            let nr: Vec<CovPat> = Vec.new()
+                            push_tail_cols(r, 1u64, mut nr)
+                            def_rows.push(move nr)
+                        }
+                        rj = rj + 1u64
+                    }
+                    let q_tail: Vec<CovPat> = Vec.new()
+                    push_tail_cols(target_row, 1u64, mut q_tail)
+                    is_pat_useful(pool, variants, tail_tys, def_rows.view_of(), q_tail.view_of(), mut steps)
+                }
+            }
+        }
+        CovPat.Bool { val: qv } => {
+            let next_rows: Vec<Vec<CovPat>> = Vec.new()
+            let rj: u64 = 0u64
+            while rj < prev_rows.len() {
+                let r = prev_rows[rj].view_of()
+                if r.len() > 0u64 {
+                    match r[0] {
+                        CovPat.Any => {
+                            let nr: Vec<CovPat> = Vec.new()
+                            push_tail_cols(r, 1u64, mut nr)
+                            next_rows.push(move nr)
+                        }
+                        CovPat.Bool { val } => {
+                            if val == qv {
+                                let nr: Vec<CovPat> = Vec.new()
+                                push_tail_cols(r, 1u64, mut nr)
+                                next_rows.push(move nr)
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                rj = rj + 1u64
+            }
+            let q_tail: Vec<CovPat> = Vec.new()
+            push_tail_cols(target_row, 1u64, mut q_tail)
+            is_pat_useful(pool, variants, tail_tys, next_rows.view_of(), q_tail.view_of(), mut steps)
+        }
+        CovPat.Lit { key: qk } => {
+            let next_rows: Vec<Vec<CovPat>> = Vec.new()
+            let rj: u64 = 0u64
+            while rj < prev_rows.len() {
+                let r = prev_rows[rj].view_of()
+                if r.len() > 0u64 {
+                    match r[0] {
+                        CovPat.Any => {
+                            let nr: Vec<CovPat> = Vec.new()
+                            push_tail_cols(r, 1u64, mut nr)
+                            next_rows.push(move nr)
+                        }
+                        CovPat.Lit { key } => {
+                            if key == qk {
+                                let nr: Vec<CovPat> = Vec.new()
+                                push_tail_cols(r, 1u64, mut nr)
+                                next_rows.push(move nr)
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                rj = rj + 1u64
+            }
+            let q_tail: Vec<CovPat> = Vec.new()
+            push_tail_cols(target_row, 1u64, mut q_tail)
+            is_pat_useful(pool, variants, tail_tys, next_rows.view_of(), q_tail.view_of(), mut steps)
+        }
+        CovPat.Tuple { elems: qe } => {
+            let next_tys: Vec<TypeId> = Vec.new()
+            match pool.kind(t0) {
+                TypeKind.Tuple { elems: te } => {
+                    let ei: u32 = 0u32
+                    while ei < te.len { next_tys.push(pool.id_at(te, ei)); ei = ei + 1u32 }
+                }
+                _ => return true,
+            }
+            let ti: u64 = 0u64
+            while ti < tail_tys.len() { next_tys.push(tail_tys[ti]); ti = ti + 1u64 }
+            let q_next: Vec<CovPat> = Vec.with_capacity(qe.len() + target_row.len() - 1u64)
+            let qi: u64 = 0u64
+            while qi < qe.len() { q_next.push(clone_cov_pat(qe[qi])); qi = qi + 1u64 }
+            push_tail_cols(target_row, 1u64, mut q_next)
+            let next_rows: Vec<Vec<CovPat>> = Vec.new()
+            let rj: u64 = 0u64
+            while rj < prev_rows.len() {
+                let r = prev_rows[rj].view_of()
+                if r.len() > 0u64 {
+                    match r[0] {
+                        CovPat.Any => {
+                            let nr: Vec<CovPat> = Vec.with_capacity(qe.len() + r.len() - 1u64)
+                            let ai: u64 = 0u64
+                            while ai < qe.len() { nr.push(CovPat.Any); ai = ai + 1u64 }
+                            push_tail_cols(r, 1u64, mut nr)
+                            next_rows.push(move nr)
+                        }
+                        CovPat.Tuple { elems: pe } => {
+                            if pe.len() == qe.len() {
+                                let nr: Vec<CovPat> = Vec.with_capacity(pe.len() + r.len() - 1u64)
+                                let pi: u64 = 0u64
+                                while pi < pe.len() { nr.push(clone_cov_pat(pe[pi])); pi = pi + 1u64 }
+                                push_tail_cols(r, 1u64, mut nr)
+                                next_rows.push(move nr)
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                rj = rj + 1u64
+            }
+            is_pat_useful(pool, variants, next_tys.view_of(), next_rows.view_of(), q_next.view_of(), mut steps)
+        }
+        CovPat.Ctor { name: qn, args: qa } => {
+            let v_opt = find_variant_by_name(variants, qn)
+            let ptys: [TypeId] = match v_opt {
+                .Some(vi) => {
+                    let v = variants[vi]
+                    if v.is_tuple { v.tuple_types.view_of() }
+                    else if v.is_record { v.field_types.view_of() }
+                    else { [] }
+                }
+                .None => return true,
+            }
+            if ptys.len() != qa.len() {
+                return true
+            }
+            let next_tys: Vec<TypeId> = Vec.with_capacity(ptys.len() + tail_tys.len())
+            let pti: u64 = 0u64
+            while pti < ptys.len() { next_tys.push(ptys[pti]); pti = pti + 1u64 }
+            let ti: u64 = 0u64
+            while ti < tail_tys.len() { next_tys.push(tail_tys[ti]); ti = ti + 1u64 }
+            let q_next: Vec<CovPat> = Vec.with_capacity(qa.len() + target_row.len() - 1u64)
+            let qi: u64 = 0u64
+            while qi < qa.len() { q_next.push(clone_cov_pat(qa[qi])); qi = qi + 1u64 }
+            push_tail_cols(target_row, 1u64, mut q_next)
+            let next_rows: Vec<Vec<CovPat>> = Vec.new()
+            let rj: u64 = 0u64
+            while rj < prev_rows.len() {
+                let r = prev_rows[rj].view_of()
+                if r.len() > 0u64 {
+                    match r[0] {
+                        CovPat.Any => {
+                            let nr: Vec<CovPat> = Vec.with_capacity(qa.len() + r.len() - 1u64)
+                            let ai: u64 = 0u64
+                            while ai < qa.len() { nr.push(CovPat.Any); ai = ai + 1u64 }
+                            push_tail_cols(r, 1u64, mut nr)
+                            next_rows.push(move nr)
+                        }
+                        CovPat.Ctor { name, args } => {
+                            if name == qn && args.len() == qa.len() {
+                                let nr: Vec<CovPat> = Vec.with_capacity(args.len() + r.len() - 1u64)
+                                let ai: u64 = 0u64
+                                while ai < args.len() { nr.push(clone_cov_pat(args[ai])); ai = ai + 1u64 }
+                                push_tail_cols(r, 1u64, mut nr)
+                                next_rows.push(move nr)
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                rj = rj + 1u64
+            }
+            is_pat_useful(pool, variants, next_tys.view_of(), next_rows.view_of(), q_next.view_of(), mut steps)
+        }
+    }
+}
+
 /// Compiles match arms into a flat-arena `DecisionTree` and validates exhaustiveness,
 /// reachability, or-pattern overlap/binding/type rules, and closed-ADT `_` bans.
 pub fn compile_simple_match(
@@ -1955,8 +2579,10 @@ pub fn compile_simple_match(
         }
         validate_and_collect_pat(pool, closed_tbl, mut tp, ai.to_u32(), arm_pat, scrut_ty, false, false, variants, mut bindings, mut cur_path, true, mut bind_count, mut diags)
 
-        // Expand for nested exhaustiveness checking
-        expand_or_cov(arm_pat, variants, mut all_covs)
+        // Expand this arm for nested exhaustiveness + Maranget redundancy checking (`#404`)
+        let arm_covs: Vec<CovPat> = Vec.new()
+        expand_or_cov(arm_pat, variants, mut arm_covs)
+        let diags_before_arm_ov: u64 = diags.len()
 
         // Check top-level overlap / reachability keys (payload-sensitive for Ctor + Tuple/Record + normalized literals!)
         let arm_entries: Vec<TopPatEntry> = Vec.new()
@@ -1969,6 +2595,7 @@ pub fn compile_simple_match(
         let arm_reported_overlap: bool = diags.len() > arm_overlap_start
         let arm_seen: std.Set<str> = std.Set.new()
         let arm_irref_ctors: std.Set<str> = std.Set.new()
+        let arm_reported_unreach: bool = covered_all
         let ki: u64 = 0u64
         while ki < arm_entries.len() {
             let entry = arm_entries[ki]
@@ -1998,6 +2625,7 @@ pub fn compile_simple_match(
                         arm_pat.col,
                         "Pattern '${kstr}' is already covered by an earlier arm",
                     ))
+                    arm_reported_unreach = true
                 } else if entry.is_irref && has_cname {
                     covered_keys.insert(entry.ctor_name.clone())
                 } else {
@@ -2005,6 +2633,45 @@ pub fn compile_simple_match(
                 }
             }
             ki = ki + 1u64
+        }
+
+        // Exact Maranget usefulness check against prior arms (catches `#404.1` and `#404.2`!).
+        if !arm_reported_unreach && !arm_reported_overlap && all_covs.len() > 0u64 && arm_covs.len() > 0u64 {
+            let prev_rows: Vec<Vec<CovPat>> = Vec.with_capacity(all_covs.len())
+            let pi: u64 = 0u64
+            while pi < all_covs.len() {
+                let pr: Vec<CovPat> = Vec.with_capacity(1u64)
+                pr.push(clone_cov_pat(all_covs[pi]))
+                prev_rows.push(move pr)
+                pi = pi + 1u64
+            }
+            let scrut_cols: [TypeId; 1] = [scrut_ty]
+            let any_useful: bool = false
+            let aci: u64 = 0u64
+            while aci < arm_covs.len() {
+                let qrow: Vec<CovPat> = Vec.with_capacity(1u64)
+                qrow.push(clone_cov_pat(arm_covs[aci]))
+                let steps: u32 = 0u32
+                if is_pat_useful(pool, variants, scrut_cols, prev_rows.view_of(), qrow.view_of(), mut steps) {
+                    any_useful = true
+                    break
+                }
+                aci = aci + 1u64
+            }
+            if !any_useful {
+                diags.push(PatDiagnostic.new(
+                    "UnreachablePattern",
+                    arm_pat.line,
+                    arm_pat.col,
+                    "Match arm is unreachable; all cases were already covered by earlier arms",
+                ))
+            }
+        }
+        let _ = diags_before_arm_ov
+        let ci_add: u64 = 0u64
+        while ci_add < arm_covs.len() {
+            all_covs.push(clone_cov_pat(arm_covs[ci_add]))
+            ci_add = ci_add + 1u64
         }
 
         let leaf_node = tp.push_node(DecisionNode.Leaf {
@@ -2043,7 +2710,7 @@ pub fn compile_simple_match(
                         TypeKind.Text => SwitchTest.StrLit { val: cname.to_owned() },
                         TypeKind.StaticText => SwitchTest.StrLit { val: cname.to_owned() },
                         _ => {
-                            match find_variant_by_name(variants, cname) {
+                            match find_variant_qualified(pool, variants, cname) {
                                 .Some(vi) => SwitchTest.Ctor {
                                     owner_def: variants[vi].owner_def,
                                     variant_idx: variants[vi].variant_idx,
@@ -2069,11 +2736,41 @@ pub fn compile_simple_match(
                 default_node = leaf_node
             }
         }
+        // Mark `covered_all` early when `Bool` has covered both `true` and `false`,
+        // so a trailing `_` arm emits `UnreachablePattern` (`pat-unreachable-arm`)!
+        if !covered_all && pool.kind(scrut_ty) is TypeKind.Bool
+            && covered_keys.contains("true") && covered_keys.contains("false")
+        {
+            covered_all = true
+        }
         ai = ai + 1u64
     }
 
+    // Enforce closed-ADT var-bypass ban on sub-columns (#406: `Some(Red | Blue), Some(a)`).
+    let subcol_bypass: bool = false
+    if !has_wildcard_on_adt_diag(diags.view_of()) && all_covs.len() >= 2u64 {
+        let bypass_rows: Vec<Vec<CovPat>> = Vec.with_capacity(all_covs.len())
+        let bi_r: u64 = 0u64
+        while bi_r < all_covs.len() {
+            let br: Vec<CovPat> = Vec.with_capacity(1u64)
+            br.push(clone_cov_pat(all_covs[bi_r]))
+            bypass_rows.push(move br)
+            bi_r = bi_r + 1u64
+        }
+        let scrut_cols_b: [TypeId; 1] = [scrut_ty]
+        if check_subcol_var_bypass(pool, variants, scrut_cols_b, bypass_rows.view_of(), 0u32) {
+            diags.push(PatDiagnostic.new(
+                "WildcardOnAdtForbidden",
+                line,
+                col,
+                "Unrestricted catch-all pattern cannot bypass exhaustiveness on closed ADT/error",
+            ))
+            subcol_bypass = true
+        }
+    }
+
     // Exhaustiveness check (exact nested payload checking for Tuple / Bool / variants!)
-    if !covered_all {
+    if !covered_all && !subcol_bypass {
         match pool.kind(scrut_ty) {
             TypeKind.Bool => {
                 if !covered_keys.contains("true") || !covered_keys.contains("false") {

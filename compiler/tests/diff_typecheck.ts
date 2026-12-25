@@ -1786,7 +1786,85 @@ ${gjDagY}
     { oracleCheck: false, maxElapsedMs: 250 },
   );
 
-  // --- 12. DAG Performance Gates ---
+  // --- 12. `#410` Seed-2 Fuzz & Depth Regressions ---
+  add(
+    "region/fuzz2-paren-array-build-escape",
+    "region",
+    wrapMod(`
+import Core.Array
+
+pub fn f() -> Array(fn() -> ()) = {
+  Array.build(fn(o) => {
+    let put = fn(g: fn() -> ()) => o.push(g)
+    let ys: Array(Int) = (Array.build)(fn(i) => { (fn() => i.push(1)) |> put })
+  })
+}
+`),
+    { ok: false, code: "UnknownField" },
+  );
+
+  add(
+    "pattern/fuzz2-or-unit-parens-in-ctor",
+    "pattern",
+    wrapMod(`
+pub type C =
+  | Red
+  | Blue
+pub type Opt(a) =
+  | Some(a)
+  | None
+pub fn bad(x: Opt(C)) -> Int = {
+  match x {
+    Some(Red | Blue()) => 1,
+    None => 0,
+  }
+}
+`),
+    { ok: false, code: "PatternPayloadMismatch" },
+  );
+
+  add(
+    "trait/fuzz2-try-block-callee",
+    "trait",
+    wrapMod(`
+pub error E =
+  | Boom { n: Int }
+pub fn g() -> Int fails E = {
+  fail Boom { n: 1 }
+}
+pub fn ok() -> Int = {
+  try { { g }()? } catch {
+    Boom { n } => n,
+  }
+}
+`),
+    { ok: true },
+  );
+
+  add(
+    "domain/fuzz2-inv-triple-lit-add",
+    "domain",
+    wrapMod(`
+pub domain E = Int in 0..=100
+  invariant self % 2 == 0 + 0 + 1
+`),
+    { ok: true },
+  );
+
+  add(
+    "perf/fuzz2-pipe-chain-520",
+    "perf",
+    wrapMod(`
+pub fn g(_ x: Int) -> Int = { x }
+pub fn f(x: Int) -> Int = {
+  x${" |> g".repeat(520)}
+}
+`),
+    { ok: true },
+    { maxElapsedMs: 250 },
+  );
+
+  // --- 13. DAG Performance Gates ---
   const dag22Lets = Array.from({ length: 22 }, (_, i) => `  let x${i + 1} = (x${i}, x${i})`).join("\n");
   add(
     "perf/snd-x22-dag",

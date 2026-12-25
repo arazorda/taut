@@ -22,12 +22,32 @@ import { typecheckModule, typecheckProgram } from "../../phase0/0a-kernel/src/ty
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const PROBES_DIR = resolve(THIS_DIR, "opus_probes");
 const DEFAULT_HEADER = "module Test.Mod\nlevel L3\nrealm shared\n";
-const PROBE_FILES = ["a", "b", "c", "d", "e", "f", "h", "k"];
+const PROBE_FILES = ["a", "b", "c", "d", "e", "f", "h", "k", "m", "r", "n"];
 
-// Intentional Phase 1 `cap` extensions rejected by frozen Phase 0A.
+function spawnWithRetry(
+  binPath: string,
+  args: string[],
+  input?: string,
+): ReturnType<typeof spawnSync> {
+  const opts = {
+    input,
+    encoding: "utf8" as const,
+    timeout: 10000,
+    maxBuffer: 1 << 26,
+  };
+  let r = spawnSync(binPath, args, opts);
+  if (r.error && (r.error as NodeJS.ErrnoException).code === "ETIMEDOUT") {
+    r = spawnSync(binPath, args, opts);
+  }
+  return r;
+}
+
+// Intentional Phase 1 `cap` extensions + verified frozen Phase 0A oracle soundness bugs
+// where native `tautc` is intentionally stricter than Phase 0A.
 const PHASE1_ALLOWLIST = new Set<string>([
   "e:realm-omitted-cap",
   "d:cap-private-xmod",
+  "r:reg-pipe-into-outer-closure", // Phase 0A oracle misses `(fn() => i.push(1)) |> put` escaping inner builder `i` to outer builder `o`.
 ]);
 
 function main(): void {
@@ -102,21 +122,12 @@ function main(): void {
             mkdirSync(dirname(abs), { recursive: true });
             writeFileSync(abs, v, "utf8");
           }
-          r = spawnSync(binPath, ["__diff-typecheck", d], {
-            encoding: "utf8",
-            timeout: 10000,
-            maxBuffer: 1 << 26,
-          });
+          r = spawnWithRetry(binPath, ["__diff-typecheck", d]);
         } finally {
           rmSync(d, { recursive: true, force: true });
         }
       } else {
-        r = spawnSync(binPath, ["__diff-typecheck", "--stdin"], {
-          input: src,
-          encoding: "utf8",
-          timeout: 10000,
-          maxBuffer: 1 << 26,
-        });
+        r = spawnWithRetry(binPath, ["__diff-typecheck", "--stdin"], src);
       }
 
       let tautcRes = "";

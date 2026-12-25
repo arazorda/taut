@@ -122,10 +122,16 @@ pub fn CheckCtx.bind_local(
     if name == "_" {
         return
     }
-    // O(1) shadowing check across all active scopes (SPEC §2.2.1: zero variable shadowing).
+    // O(1) shadowing check across all active scopes + module top-level decls (SPEC §2.2.1: zero shadowing).
     if ctx.local_map.contains(name.to_owned()) {
         ctx.env.push_diag("VariableShadowingForbidden", ctx.file, sp.line, sp.col, "Variable '${name}' shadows an existing binding in scope")
         return
+    }
+    if !(ctx.in_ensures && name == "outcome") && !(ctx.in_invariant && name == "self") {
+        if ctx.env.modules[ctx.mod_idx.to_u64()].name_to_kind.contains(name.to_owned()) {
+            ctx.env.push_diag("VariableShadowingForbidden", ctx.file, sp.line, sp.col, "Variable '${name}' shadows top-level declaration '${name}'")
+            return
+        }
     }
     if ctx.scopes.len() == 0u64 {
         ctx.push_scope()
@@ -207,24 +213,24 @@ pub fn CheckCtx.has_capability(ctx: CheckCtx, cap_name: view str) -> bool {
     false
 }
 
+pub fn CheckCtx.has_import(ctx: CheckCtx, mod_name: view str) -> bool {
+    let imps: view Vec<str> = ctx.env.modules[ctx.mod_idx.to_u64()].imports
+    let i: u64 = 0u64
+    while i < imps.len() {
+        if imps[i] == mod_name { return true }
+        i = i + 1u64
+    }
+    false
+}
+
 /// Checks whether a syntactic `TypeNode` maps to a nominal `Outcome` or `ArrayBuilder` helper
 /// for building `fn` types in `check_call` / `check_expr`.
 pub fn make_fn_type_from_info(mut env: TypeEnv, info: FnInfo) -> TypeId {
     let fails_ids: Vec<TypeId> = Vec.new()
     let uses_ids: Vec<u32> = Vec.new()
     let fi: u64 = 0u64
-    while fi < info.fails_names.len() {
-        let fname: view str = info.fails_names[fi]
-        let leaf: view str = taut_core.module_leaf_name(fname)
-        let ei: u64 = 0u64
-        while ei < env.errors.len() {
-            let er: view ErrorInfo = env.errors[ei]
-            if er.name == fname || er.name == leaf {
-                fails_ids.push(env.pool.mk_error(er.def))
-                break
-            }
-            ei = ei + 1u64
-        }
+    while fi < info.fails_defs.len() {
+        fails_ids.push(env.pool.mk_error(info.fails_defs[fi]))
         fi = fi + 1u64
     }
     let ui: u64 = 0u64
@@ -347,6 +353,24 @@ fn CheckCtx.check_assign_memo(
         && reason != "record_field"
         && reason != "unannotated_branch"
     if allow_opaque_wrap {
+        // Same-module non-foreign opaque unwrap (`Id -> Text`, no opaque obligation recorded on unwrap).
+        match ka {
+            TypeKind.Opaque { def: adef, args: _ } => {
+                match ctx.env.opaque_by_def.get_view(adef.raw) {
+                    Option.Some(oidx_v) => {
+                        let op: view OpaqueInfo = ctx.env.opaques[oidx_v.to_owned().to_u64()]
+                        if op.mod_idx == ctx.mod_idx && !op.is_foreign
+                            && (type_eq_strict(ctx.env.pool, op.base_ty, expected)
+                                || (op.base_ty.raw == TY_TEXT.raw && expected.raw == TY_STATIC_TEXT.raw))
+                        {
+                            return true
+                        }
+                    },
+                    Option.None => {},
+                }
+            },
+            _ => {},
+        }
         match ke {
             TypeKind.Opaque { def: edef, args: _ } => {
                 let oi: u64 = 0u64
@@ -1464,31 +1488,78 @@ fn check_variance_arg_memo(
     mut seen: std.Set<u64>,
 ) -> bool {
     if exp.raw == act.raw { return true }
-    // Allow inference vars to match cleanly.
-    match ctx.env.pool.kind(exp) {
-        TypeKind.TypeVar { id: _, is_infer } => { if is_infer { return true } },
-        _ => {},
-    }
-    match ctx.env.pool.kind(act) {
-        TypeKind.TypeVar { id: _, is_infer } => { if is_infer { return true } },
-        _ => {},
-    }
     if vkind == 1u8 {
-        // Covariant
-        ctx.check_assign_memo(exp, act, sp, reason, mut seen)
+        // Covariant (`check_assign_memo` follows & binds `ctx.infer_binds`).
+        return ctx.check_assign_memo(exp, act, sp, reason, mut seen)
     } else if vkind == 2u8 {
         // Contravariant: expected arg must be assignable into actual arg!
-        ctx.check_assign_memo(act, exp, sp, reason, mut seen)
-    } else {
-        // Invariant (3) or unused/phantom (0): strict equality required!
-        if type_eq_strict(ctx.env.pool, exp, act) {
-            true
-        } else {
-            let es: str = format_type(ctx.env.pool, ctx.env.interner, exp)
-            let as_s: str = format_type(ctx.env.pool, ctx.env.interner, act)
-            ctx.diag("TypeMismatch", sp, "Invariant type parameter mismatch: expected '${es}', got '${as_s}'")
-            false
+        return ctx.check_assign_memo(act, exp, sp, reason, mut seen)
+    }
+    // Invariant (3) or unused/phantom (0): follow & bind inference vars, else strict equality!
+    let rexp: TypeId = exp
+    let steps_e: u32 = 0u32
+    while steps_e < 16u32 {
+        match ctx.env.pool.kind(rexp) {
+            TypeKind.TypeVar { id: eid, is_infer } => {
+                if is_infer {
+                    match ctx.infer_binds.get_view(eid) {
+                        Option.Some(bv) => { rexp = TypeId { raw: bv.to_owned() } },
+                        Option.None => break,
+                    }
+                } else { break }
+            },
+            _ => break,
         }
+        steps_e = steps_e + 1u32
+    }
+    let ract: TypeId = act
+    let steps_a: u32 = 0u32
+    while steps_a < 16u32 {
+        match ctx.env.pool.kind(ract) {
+            TypeKind.TypeVar { id: aid, is_infer } => {
+                if is_infer {
+                    match ctx.infer_binds.get_view(aid) {
+                        Option.Some(bv) => { ract = TypeId { raw: bv.to_owned() } },
+                        Option.None => break,
+                    }
+                } else { break }
+            },
+            _ => break,
+        }
+        steps_a = steps_a + 1u32
+    }
+    if rexp.raw == ract.raw { return true }
+    let ke_v: TypeKind = ctx.env.pool.kind(rexp)
+    let ka_v: TypeKind = ctx.env.pool.kind(ract)
+    match ke_v {
+        TypeKind.TypeVar { id: eid, is_infer } => {
+            if is_infer {
+                if ka_v != TypeKind.Never && ka_v != TypeKind.ErrorTy {
+                    ctx.infer_binds.insert(eid, ract.raw)
+                }
+                return true
+            }
+        },
+        _ => {},
+    }
+    match ka_v {
+        TypeKind.TypeVar { id: aid, is_infer } => {
+            if is_infer {
+                if ke_v != TypeKind.Never && ke_v != TypeKind.ErrorTy {
+                    ctx.infer_binds.insert(aid, rexp.raw)
+                }
+                return true
+            }
+        },
+        _ => {},
+    }
+    if type_eq_strict(ctx.env.pool, rexp, ract) {
+        true
+    } else {
+        let es: str = format_type(ctx.env.pool, ctx.env.interner, rexp)
+        let as_s: str = format_type(ctx.env.pool, ctx.env.interner, ract)
+        ctx.diag("TypeMismatch", sp, "Invariant type parameter mismatch: expected '${es}', got '${as_s}'")
+        false
     }
 }
 
