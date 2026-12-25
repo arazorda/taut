@@ -4,6 +4,115 @@ namespace taut_typecheck
 // `Core.Decimal`, `Domain.from_int/from_decimal`), `Array.fold`/`sum_by`/`prefix_sum_by`,
 // named/declaration-order args, `_` positional, `fails`/`uses` checking, and HOF rules.
 
+const MAX_STATIC_STR_VALUES: u64 = 64u64
+
+fn collect_static_str_values(ctx: CheckCtx, expr_id: u32) -> Option<Vec<str>> {
+    collect_static_str_values_rec(ctx, expr_id, 0u32)
+}
+
+fn collect_static_str_values_rec(ctx: CheckCtx, expr_id: u32, depth: u32) -> Option<Vec<str>> {
+    if expr_id == taut_syntax.NO_ID || depth > 32u32 { return Option.None }
+    match ctx.ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.StrLit { val } => {
+            let v: Vec<str> = Vec.new()
+            v.push(val.clone())
+            Option.Some(v)
+        },
+        taut_syntax.ExprKind.MultilineStrLit { val, lines: _ } => {
+            let v: Vec<str> = Vec.new()
+            v.push(val.clone())
+            Option.Some(v)
+        },
+        taut_syntax.ExprKind.Paren { inner } => collect_static_str_values_rec(ctx, inner, depth + 1u32),
+        taut_syntax.ExprKind.Var { name } => {
+            let nm: view str = ctx.ast.idents[name.to_u64()].name
+            match ctx.static_str_values.get_view_str(nm) {
+                Option.Some(existing) => {
+                    let out: Vec<str> = Vec.with_capacity(existing.len())
+                    let i: u64 = 0u64
+                    while i < existing.len() { out.push(existing[i].clone()); i = i + 1u64 }
+                    Option.Some(out)
+                },
+                Option.None => Option.None,
+            }
+        },
+        taut_syntax.ExprKind.Binary { op, left: _, right: _ } => {
+            if op != taut_syntax.BinOp.Concat { return Option.None }
+            // Iteratively flatten arbitrary-depth `++` chains (prevents depth-cap validator bypass!).
+            let stack: Vec<u32> = Vec.new()
+            let parts: Vec<u32> = Vec.new()
+            stack.push(expr_id)
+            while stack.len() > 0u64 {
+                let top_idx: u64 = stack.len() - 1u64
+                let cur: u32 = stack[top_idx]
+                stack.truncate(top_idx)
+                match ctx.ast.exprs[cur.to_u64()].kind {
+                    taut_syntax.ExprKind.Paren { inner } => stack.push(inner),
+                    taut_syntax.ExprKind.Binary { op: cop, left: cl, right: cr } => {
+                        if cop == taut_syntax.BinOp.Concat {
+                            stack.push(cr)
+                            stack.push(cl)
+                        } else {
+                            return Option.None
+                        }
+                    },
+                    _ => parts.push(cur),
+                }
+            }
+            let acc: Vec<str> = Vec.new()
+            acc.push("")
+            let pi: u64 = 0u64
+            while pi < parts.len() {
+                let pvals: Vec<str> = collect_static_str_values_rec(ctx, parts[pi], depth + 1u32) ?? return Option.None
+                if acc.len() * pvals.len() > MAX_STATIC_STR_VALUES { return Option.None }
+                let next: Vec<str> = Vec.with_capacity(acc.len() * pvals.len())
+                let ai: u64 = 0u64
+                while ai < acc.len() {
+                    let bi: u64 = 0u64
+                    while bi < pvals.len() {
+                        next.push("${acc[ai]}${pvals[bi]}")
+                        bi = bi + 1u64
+                    }
+                    ai = ai + 1u64
+                }
+                acc = next
+                pi = pi + 1u64
+            }
+            Option.Some(acc)
+        },
+        taut_syntax.ExprKind.Block { stmts, tail, is_view: _ } => {
+            if stmts.len == 0u32 && tail != taut_syntax.NO_ID {
+                collect_static_str_values_rec(ctx, tail, depth + 1u32)
+            } else {
+                Option.None
+            }
+        },
+        taut_syntax.ExprKind.If { cond: _, then_blk, else_expr } => {
+            if else_expr == taut_syntax.NO_ID { return Option.None }
+            let tv: Vec<str> = collect_static_str_values_rec(ctx, then_blk, depth + 1u32) ?? return Option.None
+            let ev: Vec<str> = collect_static_str_values_rec(ctx, else_expr, depth + 1u32) ?? return Option.None
+            if tv.len() + ev.len() > MAX_STATIC_STR_VALUES { return Option.None }
+            let i: u64 = 0u64
+            while i < ev.len() { tv.push(ev[i].clone()); i = i + 1u64 }
+            Option.Some(tv)
+        },
+        taut_syntax.ExprKind.Match { scrutinee: _, arms } => {
+            let out: Vec<str> = Vec.new()
+            let i: u32 = 0u32
+            while i < arms.len {
+                let arm: view taut_syntax.MatchArm = ctx.ast.match_arms[(arms.start + i).to_u64()]
+                let av: Vec<str> = collect_static_str_values_rec(ctx, arm.body, depth + 1u32) ?? return Option.None
+                if out.len() + av.len() > MAX_STATIC_STR_VALUES { return Option.None }
+                let j: u64 = 0u64
+                while j < av.len() { out.push(av[j].clone()); j = j + 1u64 }
+                i = i + 1u32
+            }
+            if out.len() == 0u64 { Option.None } else { Option.Some(out) }
+        },
+        _ => Option.None,
+    }
+}
+
 fn check_builtin_call(
     mut ctx: CheckCtx,
     qualifier: view str,
@@ -41,6 +150,202 @@ fn check_builtin_call(
         if fn_name == "compare_scalar" || fn_name == "compare_utf16" {
             check_pair_args_ty(mut ctx, args_sr, sp, TY_TEXT, TY_TEXT, fn_name)
             return Option.Some(TY_INT)
+        }
+    }
+
+    // --- L1 Trust: Secret.* ---
+    if q == "Secret" {
+        if fn_name == "wrap" {
+            if args_sr.len != 1u32 {
+                ctx.diag("ArityMismatch", sp, "Secret.wrap expects 1 argument, got ${args_sr.len}")
+                return Option.Some(TY_NEVER)
+            }
+            let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+            let t0: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+            return Option.Some(check_secret_wrap_ty(mut ctx.env.pool, t0))
+        }
+        if fn_name == "expose" {
+            if args_sr.len != 1u32 {
+                ctx.diag("ArityMismatch", sp, "Secret.expose expects 1 argument, got ${args_sr.len}")
+                return Option.Some(TY_NEVER)
+            }
+            let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+            let t0: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+            match check_secret_expose_ty(ctx.env.pool, t0) {
+                Option.Some(inner) => {
+                    ctx.secret_exposures.push(SecretExposure.new(sp.line, sp.col, ctx.mod_name, ctx.current_fn_name, inner))
+                    return Option.Some(inner)
+                },
+                Option.None => {
+                    let s0: str = format_type(ctx.env.pool, ctx.env.interner, t0)
+                    ctx.diag("TypeMismatch", sp, "Secret.expose expects Secret(a), got '${s0}'")
+                    return Option.Some(TY_NEVER)
+                },
+            }
+        }
+    }
+
+    // --- L1 Trust: Debug.show ---
+    if q == "Debug" && fn_name == "show" {
+        if args_sr.len != 1u32 {
+            ctx.diag("ArityMismatch", sp, "Debug.show expects 1 argument, got ${args_sr.len}")
+            return Option.Some(TY_TEXT)
+        }
+        let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+        let t0: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+        match check_secret_in_sink(ctx.env.pool, ctx.env.payloads, t0, "debug") {
+            Option.Some(code) => {
+                ctx.diag(code, sp, "Cannot pass Secret value to Debug.show")
+            },
+            Option.None => {
+                let tr_res: TraitCheckResult = check_trait(ctx.env.pool, ctx.env.payloads, t0, BuiltinTrait.Debug, ctx.where_bounds)
+                if tr_res != TraitCheckResult.Ok {
+                    ctx.diag(TraitCheckResult.error_code(tr_res), sp, "Value passed to Debug.show must satisfy Debug")
+                }
+            },
+        }
+        return Option.Some(TY_TEXT)
+    }
+
+    // --- L1 Trust: Closed Typed Sinks (`Sql.query`, `Url.parse_literal`, `ClassList.of`, `Html.trusted`, `Shell.arg`) ---
+    let full_sink: str = "${q}.${fn_name}"
+    if is_typed_sink(full_sink) {
+        if args_sr.len < 1u32 || (full_sink != "Sql.query" && args_sr.len != 1u32) || (full_sink == "Sql.query" && args_sr.len > 2u32) {
+            ctx.diag("ArityMismatch", sp, "${full_sink} received invalid argument count ${args_sr.len}")
+            return Option.Some(TY_STATIC_TEXT)
+        }
+        let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+        let t0: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+        match check_sink_text_arg(ctx.env.pool, t0) {
+            Option.Some(code) => {
+                ctx.diag(code, a0.span, "${full_sink} requires compile-time StaticText literal")
+            },
+            Option.None => {
+                match collect_static_str_values(ctx, a0.value) {
+                    Option.Some(lits) => {
+                        let li: u64 = 0u64
+                        while li < lits.len() {
+                            match validate_sink_literal(full_sink, lits[li]) {
+                                Option.Some(msg) => {
+                                    ctx.diag("DynamicSinkText", a0.span, msg)
+                                    break
+                                },
+                                Option.None => {},
+                            }
+                            li = li + 1u64
+                        }
+                    },
+                    Option.None => {
+                        // Fail closed: any StaticText whose literal origins cannot be completely verified is rejected.
+                        ctx.diag("DynamicSinkText", a0.span, "${full_sink} requires statically verifiable StaticText literal(s)")
+                    },
+                }
+            },
+        }
+        if full_sink == "Sql.query" && args_sr.len == 2u32 {
+            let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
+            let t1: TypeId = check_expr(mut ctx, a1.value, TypeId { raw: NO_TYPE })
+            match check_secret_in_sink(ctx.env.pool, ctx.env.payloads, t1, "debug") {
+                Option.Some(code) => {
+                    ctx.diag(code, a1.span, "Sql.query params must not contain Secret values")
+                },
+                Option.None => {},
+            }
+            match ctx.env.pool.kind(t1) {
+                TypeKind.Array { elem: _ } => {},
+                TypeKind.Never => {},
+                _ => {
+                    let s1: str = format_type(ctx.env.pool, ctx.env.interner, t1)
+                    ctx.diag("TypeMismatch", a1.span, "Sql.query params expects Array(SqlParam), got '${s1}'")
+                },
+            }
+        }
+        return Option.Some(TY_STATIC_TEXT)
+    }
+
+    // --- L1 Trust: Json.decode_string / Decimal.decimal_string_schema ---
+    if q == "Json" && fn_name == "decode_string" {
+        if args_sr.len != 2u32 {
+            ctx.diag("ArityMismatch", sp, "Json.decode_string expects 2 arguments (schema, raw), got ${args_sr.len}")
+            return Option.Some(TY_NEVER)
+        }
+        let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+        let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
+        let st: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+        let rt: TypeId = check_expr(mut ctx, a1.value, TY_TEXT)
+        let _ = ctx.check_assign(TY_TEXT, rt, a1.span, "Json.decode_string")
+        match ctx.env.pool.kind(st) {
+            TypeKind.Schema { inner, .. } => return Option.Some(inner),
+            _ => {
+                let ss: str = format_type(ctx.env.pool, ctx.env.interner, st)
+                ctx.diag("InvalidSchema", a0.span, "Json.decode_string expects Schema(a, rd, re), got '${ss}'")
+                return Option.Some(TY_NEVER)
+            },
+        }
+    }
+    if q == "Decimal" && fn_name == "decimal_string_schema" {
+        if args_sr.len != 1u32 {
+            ctx.diag("ArityMismatch", sp, "Decimal.decimal_string_schema expects 1 scale argument, got ${args_sr.len}")
+            return Option.Some(TY_NEVER)
+        }
+        let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+        match ctx.ast.exprs[a0.value.to_u64()].kind {
+            taut_syntax.ExprKind.IntLit { raw } => {
+                let clean: str = strip_underscores(raw)
+                let big: taut_base.BigInt = parse_big_or_zero(clean)
+                let ok_v: i64 = try {
+                    big.to_i64_checked()?
+                } catch {
+                    std.Overflow { .. } => -1i64,
+                }
+                if ok_v >= 1i64 && ok_v <= 6i64 {
+                    return Option.Some(ctx.env.pool.mk_schema(ctx.env.pool.mk_decimal53(ok_v.to_u8()), TY_TEXT, TY_TEXT))
+                } else {
+                    ctx.diag("InvalidDecimalScale", a0.span, "Decimal.decimal_string_schema scale must be in 1..=6, got '${raw}'")
+                    return Option.Some(TY_NEVER)
+                }
+            },
+            _ => {
+                ctx.diag("InvalidDecimalScale", a0.span, "Decimal.decimal_string_schema scale must be an integer literal in 1..=6")
+                return Option.Some(TY_NEVER)
+            },
+        }
+    }
+
+    // --- L1 Trust: Schedule.retry (rejects NonIdempotent callees!) ---
+    if q == "Schedule" && fn_name == "retry" {
+        if args_sr.len != 1u32 {
+            ctx.diag("ArityMismatch", sp, "Schedule.retry expects 1 thunk argument, got ${args_sr.len}")
+            return Option.Some(TY_NEVER)
+        }
+        let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+        let prev_ni: bool = ctx.retry_saw_non_idempotent
+        ctx.retry_saw_non_idempotent = false
+        let t0: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+        let saw_ni: bool = ctx.retry_saw_non_idempotent
+        ctx.retry_saw_non_idempotent = prev_ni || saw_ni
+        // Also inspect the thunk type's `uses` set (for fn refs passed directly).
+        match ctx.env.pool.kind(t0) {
+            TypeKind.Fn { params: _, ret, fails: _, uses, regions: _ } => {
+                let ui: u32 = 0u32
+                while ui < uses.len {
+                    let sym_id: u32 = ctx.env.pool.u32_at(uses, ui)
+                    if ctx.env.interner.resolve(taut_base.Sym { raw: sym_id }) == "NonIdempotent" {
+                        saw_ni = true
+                    }
+                    ui = ui + 1u32
+                }
+                if saw_ni {
+                    ctx.diag("RetryNonIdempotent", sp, "Schedule.retry cannot retry a NonIdempotent operation (idempotent false)")
+                }
+                return Option.Some(ret)
+            },
+            _ => {
+                if saw_ni {
+                    ctx.diag("RetryNonIdempotent", sp, "Schedule.retry cannot retry a NonIdempotent operation (idempotent false)")
+                }
+                return Option.Some(t0)
+            },
         }
     }
 
@@ -1151,6 +1456,9 @@ pub fn check_call_expr(
                 let ui: u32 = 0u32
                 while ui < uses.len {
                     let req_cap: view str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(uses, ui) })
+                    if req_cap == "NonIdempotent" {
+                        ctx.retry_saw_non_idempotent = true
+                    }
                     if !ctx.has_capability(req_cap) {
                         ctx.diag("MissingCapability", sp, "Calling function value requires capability '${req_cap}' in 'uses'")
                     }
@@ -1693,6 +2001,9 @@ fn check_user_fn_call_pipe(
         let ui: u64 = 0u64
         while ui < finfo.uses_names.len() {
             let req_cap: view str = finfo.uses_names[ui]
+            if req_cap == "NonIdempotent" {
+                ctx.retry_saw_non_idempotent = true
+            }
             if req_cap == "Async" {
                 is_async = true
                 if !direct_await {
@@ -1984,13 +2295,18 @@ pub fn check_pipe_call(
     expected: TypeId,
 ) -> TypeId {
     // Evaluate `left` EXACTLY ONCE (prevents O(2^n) blowup on `x |> g? |> g? ...`!).
+    let prev_ni: bool = ctx.retry_saw_non_idempotent
+    ctx.retry_saw_non_idempotent = false
     let lty: TypeId = check_expr(mut ctx, left, TypeId { raw: NO_TYPE })
-    check_pipe_call_rhs(mut ctx, lty, right, sp, expected)
+    let left_saw_ni: bool = ctx.retry_saw_non_idempotent
+    ctx.retry_saw_non_idempotent = prev_ni || left_saw_ni
+    check_pipe_call_rhs(mut ctx, lty, left_saw_ni, right, sp, expected)
 }
 
 fn check_pipe_call_rhs(
     mut ctx: CheckCtx,
     lty: TypeId,
+    left_saw_ni: bool,
     right: u32,
     sp: taut_syntax.NodeSpan,
     expected: TypeId,
@@ -2004,7 +2320,7 @@ fn check_pipe_call_rhs(
             let prev_lf: bool = ctx.last_expr_fallible
             ctx.in_try_prop = true
             ctx.last_expr_fallible = false
-            let out: TypeId = check_pipe_call_rhs(mut ctx, lty, target, sp, expected)
+            let out: TypeId = check_pipe_call_rhs(mut ctx, lty, left_saw_ni, target, sp, expected)
             ctx.in_try_prop = prev
             ctx.last_expr_fallible = prev_lf
             return out
@@ -2304,6 +2620,43 @@ fn check_pipe_call_rhs(
             match rkind {
                 taut_syntax.ExprKind.Field { target, field } => {
                     let mem: view str = ctx.ast.idents[field.to_u64()].name
+                    if mem == "retry" {
+                        let rqopt: Option<str> = match ctx.ast.exprs[target.to_u64()].kind {
+                            taut_syntax.ExprKind.Var { name } => Option.Some(ctx.ast.idents[name.to_u64()].name.clone()),
+                            taut_syntax.ExprKind.PathExpr { path } => Option.Some(taut_syntax.Ast.path_str(ctx.ast, path)),
+                            _ => Option.None,
+                        }
+                        match rqopt {
+                            Option.Some(rq) => {
+                                if rq == "Schedule" || rq == "Core.Schedule" {
+                                    let saw_ni: bool = left_saw_ni
+                                    match ctx.env.pool.kind(lty) {
+                                        TypeKind.Fn { params: _, ret, fails: _, uses, regions: _ } => {
+                                            let ui: u32 = 0u32
+                                            while ui < uses.len {
+                                                let sym_id: u32 = ctx.env.pool.u32_at(uses, ui)
+                                                if ctx.env.interner.resolve(taut_base.Sym { raw: sym_id }) == "NonIdempotent" {
+                                                    saw_ni = true
+                                                }
+                                                ui = ui + 1u32
+                                            }
+                                            if saw_ni {
+                                                ctx.diag("RetryNonIdempotent", sp, "Schedule.retry cannot retry a NonIdempotent operation (idempotent false)")
+                                            }
+                                            return ret
+                                        },
+                                        _ => {
+                                            if saw_ni {
+                                                ctx.diag("RetryNonIdempotent", sp, "Schedule.retry cannot retry a NonIdempotent operation (idempotent false)")
+                                            }
+                                            return lty
+                                        },
+                                    }
+                                }
+                            },
+                            Option.None => {},
+                        }
+                    }
                     if mem == "from_int" || mem == "from_decimal" {
                         let qopt: Option<str> = match ctx.ast.exprs[target.to_u64()].kind {
                             taut_syntax.ExprKind.Var { name } => Option.Some(ctx.ast.idents[name.to_u64()].name.clone()),
@@ -2347,6 +2700,9 @@ fn check_pipe_call_rhs(
                         let ui: u32 = 0u32
                         while ui < uses.len {
                             let req_cap: view str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(uses, ui) })
+                            if req_cap == "NonIdempotent" {
+                                ctx.retry_saw_non_idempotent = true
+                            }
                             if !ctx.has_capability(req_cap) {
                                 ctx.diag("MissingCapability", sp, "Piped call requires capability '${req_cap}' in 'uses'")
                             }

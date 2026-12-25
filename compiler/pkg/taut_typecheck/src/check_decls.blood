@@ -462,6 +462,9 @@ fn resolve_type_node(
                     let inner: TypeId = if a0.is_int { TY_NEVER } else { resolve_type_node(mut env, ast, cur_mod_idx, file, a0.ty, mut type_params, mut param_var_ids, allow_implicit_vars) }
                     return env.pool.mk_secret(inner)
                 }
+                if name == "Schema" {
+                    return resolve_schema_type_node(mut env, ast, cur_mod_idx, file, args, sp, mut type_params, mut param_var_ids, allow_implicit_vars)
+                }
                 if name == "Outcome" {
                     if args.len != 2u32 {
                         env.push_diag("TypeArityMismatch", file, sp.line, sp.col, "'Outcome' expects 2 type arguments, got ${args.len}")
@@ -796,12 +799,6 @@ fn check_top_level_lets_order(
     let fi: u64 = 0u64
     while fi < m.fn_ids.len() {
         let finfo: view FnInfo = env.fns[m.fn_ids[fi].to_u64()]
-        if finfo.name == "self" && has_any_invariant {
-            env.push_diag("VariableShadowingForbidden", file, 1u32, 1u32, "Top-level 'fn self' conflicts with 'self' binding inside 'invariant'")
-        }
-        if finfo.name == "outcome" && has_any_ensures {
-            env.push_diag("VariableShadowingForbidden", file, 1u32, 1u32, "Top-level 'fn outcome' conflicts with 'outcome' binding inside 'ensures'")
-        }
         let rset: std.Set<str> = std.Set.new()
         collect_expr_refs(ast, finfo.body_expr, mut rset)
         let rv: Vec<str> = Vec.new()
@@ -1265,6 +1262,7 @@ pub fn check_files_decls_reuse_asts(
                         has_zero: true,
                         min_big: taut_base.BigInt.zero(),
                         max_big: taut_base.BigInt.zero(),
+                        invariants_desc: Vec.new(),
                     })
                     env.modules[mod_idx.to_u64()].domain_ids.push(idx)
                     env.modules[mod_idx.to_u64()].name_to_kind.insert(name.to_owned(), DECL_KIND_DOMAIN)
@@ -1293,6 +1291,7 @@ pub fn check_files_decls_reuse_asts(
                         type_params: move tps,
                         base_ty: TY_UNIT,
                         base_str: "",
+                        invariants_desc: Vec.new(),
                     })
                     env.modules[mod_idx.to_u64()].opaque_ids.push(idx)
                     env.modules[mod_idx.to_u64()].name_to_kind.insert(name.to_owned(), DECL_KIND_OPAQUE)
@@ -1320,6 +1319,7 @@ pub fn check_files_decls_reuse_asts(
                         type_params: move tps,
                         field_names: Vec.new(),
                         field_types: Vec.new(),
+                        invariants_desc: Vec.new(),
                     })
                     env.modules[mod_idx.to_u64()].struct_ids.push(idx)
                     env.modules[mod_idx.to_u64()].name_to_kind.insert(name.to_owned(), DECL_KIND_STRUCT)
@@ -1497,6 +1497,7 @@ pub fn check_files_decls_reuse_asts(
             let decl: view taut_syntax.TopDecl = ast.decls[di]
             match decl {
                 taut_syntax.TopDecl.Domain(d) => {
+                    validate_version_attr(mut env, ast, d.attrs, mpath)
                     let dname: view str = ast.idents[d.name.to_u64()].name
                     let bt: view taut_syntax.TypeNode = ast.types[d.base_type.to_u64()]
                     let bstr: str = ""
@@ -1601,6 +1602,14 @@ pub fn check_files_decls_reuse_asts(
                                     env.domains[didx].has_zero = has_zero
                                     env.domains[didx].min_big = min_b
                                     env.domains[didx].max_big = max_b
+                                    let idesc: Vec<str> = Vec.new()
+                                    let ii: u32 = 0u32
+                                    while ii < d.invariants.len {
+                                        let ds: str = expr_brief_str(ast, ast.id_pool[(d.invariants.start + ii).to_u64()])
+                                        if ds.len() > 0u64 { idesc.push(ds) }
+                                        ii = ii + 1u32
+                                    }
+                                    env.domains[didx].invariants_desc = idesc
                                     let nsym: taut_base.Sym = env.interner.intern(dname)
                                     env.pool.register_domain_meta(ddef, DomainMeta {
                                         mod_sym,
@@ -1618,6 +1627,7 @@ pub fn check_files_decls_reuse_asts(
                     }
                 },
                 taut_syntax.TopDecl.Opaque(o) => {
+                    validate_version_attr(mut env, ast, o.attrs, mpath)
                     let oname: view str = ast.idents[o.name.to_u64()].name
                     if oname == "self" && o.invariants.len > 0u32 {
                         env.push_diag("VariableShadowingForbidden", mpath, o.span.line, o.span.col, "Declaration 'self' conflicts with 'self' binding inside invariant")
@@ -1640,6 +1650,14 @@ pub fn check_files_decls_reuse_asts(
                                 let odef: DefId = env.opaques[oidx].def
                                 env.opaques[oidx].base_ty = bty
                                 env.opaques[oidx].base_str = bstr
+                                let oidesc: Vec<str> = Vec.new()
+                                let oii: u32 = 0u32
+                                while oii < o.invariants.len {
+                                    let ds: str = expr_brief_str(ast, ast.id_pool[(o.invariants.start + oii).to_u64()])
+                                    if ds.len() > 0u64 { oidesc.push(ds) }
+                                    oii = oii + 1u32
+                                }
+                                env.opaques[oidx].invariants_desc = oidesc
                                 env.payloads.opaque_bases.insert(odef.raw, bty)
                                 env.payloads.opaque_param_ids.insert(odef.raw, extract_var_ids(env.pool, tvars))
                             },
@@ -1648,6 +1666,7 @@ pub fn check_files_decls_reuse_asts(
                     }
                 },
                 taut_syntax.TopDecl.Struct(s) => {
+                    validate_version_attr(mut env, ast, s.attrs, mpath)
                     let sname: view str = ast.idents[s.name.to_u64()].name
                     if sname == "self" && s.invariants.len > 0u32 {
                         env.push_diag("VariableShadowingForbidden", mpath, s.span.line, s.span.col, "Declaration 'self' conflicts with 'self' binding inside invariant")
@@ -1687,6 +1706,14 @@ pub fn check_files_decls_reuse_asts(
                             while k < ftypes.len() { ptys_copy.push(ftypes[k]); k = k + 1u64 }
                             env.structs[sidx].field_names = fnames
                             env.structs[sidx].field_types = ftypes
+                            let sidesc: Vec<str> = Vec.new()
+                            let sii: u32 = 0u32
+                            while sii < s.invariants.len {
+                                let ds: str = expr_brief_str(ast, ast.id_pool[(s.invariants.start + sii).to_u64()])
+                                if ds.len() > 0u64 { sidesc.push(ds) }
+                                sii = sii + 1u32
+                            }
+                            env.structs[sidx].invariants_desc = sidesc
                             env.payloads.struct_fields.insert(sdef.raw, move ptys_copy)
                             env.payloads.struct_param_ids.insert(sdef.raw, extract_var_ids(env.pool, tvars))
                         },
@@ -1694,6 +1721,7 @@ pub fn check_files_decls_reuse_asts(
                     }
                 },
                 taut_syntax.TopDecl.Adt(a) => {
+                    validate_version_attr(mut env, ast, a.attrs, mpath)
                     let aname: view str = ast.idents[a.name.to_u64()].name
                     let tps: Vec<str> = Vec.new()
                     let tvars: Vec<TypeId> = Vec.new()
@@ -1718,6 +1746,7 @@ pub fn check_files_decls_reuse_asts(
                     }
                 },
                 taut_syntax.TopDecl.Error(e) => {
+                    validate_version_attr(mut env, ast, e.attrs, mpath)
                     let ename: view str = ast.idents[e.name.to_u64()].name
                     let tps: Vec<str> = Vec.new()
                     let tvars: Vec<TypeId> = Vec.new()
@@ -1734,6 +1763,7 @@ pub fn check_files_decls_reuse_asts(
                     }
                 },
                 taut_syntax.TopDecl.Fn(f) => {
+                    validate_version_attr(mut env, ast, f.attrs, mpath)
                     let fname: view str = ast.idents[f.name.to_u64()].name
                     if (f.modifier == taut_syntax.FnModifier.Spec || f.modifier == taut_syntax.FnModifier.Proof)
                         && (f.uses.len > 0u32 || f.fails.len > 0u32)
@@ -1885,6 +1915,7 @@ pub fn check_files_decls_reuse_asts(
                     }
                 },
                 taut_syntax.TopDecl.ForeignFn(ff) => {
+                    validate_version_attr(mut env, ast, ff.attrs, mpath)
                     let full_nm: str = taut_syntax.Ast.path_str(ast, ff.target)
                     let tps: Vec<str> = Vec.new()
                     let tvars: Vec<TypeId> = Vec.new()
@@ -1944,6 +1975,8 @@ pub fn check_files_decls_reuse_asts(
                         }
                         ui = ui + 1u32
                     }
+                    let ffi_info = check_foreign_fn_clauses(mut env, ast, mod_idx, mpath, full_nm, ff, mut unames)
+                    env.ffi_bindings.push(ffi_info)
                     match env.modules[mi].name_to_idx.get_view(full_nm) {
                         Option.Some(fidx_v) => {
                             let fidx: u64 = fidx_v.to_owned().to_u64()

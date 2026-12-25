@@ -1029,3 +1029,101 @@ test "Gate #1 final closure: evil_cast rigid var B1, interned Decimal53/Domain, 
     assert r_s2.diagnostics.len() == 1u64
     assert r_s2.diagnostics[0].code == "NonExhaustiveMatch"
 }
+
+test "Commit 48 L1 trust: Secret isolation, recursive contains_secret, StaticText closure, and 5 typed sinks" {
+    let pool = TypePool.new()
+    let payloads = NominalPayloadTable.new()
+    let sec_txt = pool.mk_secret(TY_TEXT)
+    let rec_def = pool.register_def("Demo.Creds")
+    let rec_ty = pool.mk_struct(rec_def, [])
+    let rec_fs: Vec<TypeId> = Vec.new()
+    rec_fs.push(sec_txt)
+    payloads.struct_fields.insert(rec_def.raw, move rec_fs)
+
+    // Cycle-safe recursive error containing itself + Secret
+    let err_cyc = pool.register_def("Demo.CycErr")
+    let err_ty = pool.mk_error(err_cyc)
+    let err_ps: Vec<TypeId> = Vec.new()
+    err_ps.push(err_ty)
+    payloads.error_payloads.insert(err_cyc.raw, move err_ps)
+    assert !contains_secret(pool, payloads, err_ty)
+
+    let err_sec = pool.register_def("Demo.LeakErr")
+    let err_sec_ty = pool.mk_error(err_sec)
+    let es_ps: Vec<TypeId> = Vec.new()
+    es_ps.push(rec_ty)
+    payloads.error_payloads.insert(err_sec.raw, move es_ps)
+
+    assert contains_secret(pool, payloads, sec_txt)
+    assert contains_secret(pool, payloads, pool.mk_tuple([TY_INT, sec_txt]))
+    assert contains_secret(pool, payloads, pool.mk_array(rec_ty))
+    assert contains_secret(pool, payloads, err_sec_ty)
+    assert !contains_secret(pool, payloads, pool.mk_tuple([TY_INT, TY_TEXT]))
+
+    // Wrap / expose & no implicit coercion
+    let wrapped = check_secret_wrap_ty(mut pool, TY_TEXT)
+    assert check_secret_expose_ty(pool, wrapped) == .Some(TY_TEXT)
+    assert check_secret_expose_ty(pool, TY_TEXT) is .None
+    assert is_implicit_secret_coercion(pool, TY_TEXT, sec_txt)
+    assert is_implicit_secret_coercion(pool, sec_txt, TY_TEXT)
+    assert !is_implicit_secret_coercion(pool, sec_txt, sec_txt)
+
+    // Forbidden sinks
+    assert check_secret_in_sink(pool, payloads, rec_ty, "debug") == .Some("SecretLeak")
+    assert check_secret_in_sink(pool, payloads, rec_ty, "schema") == .Some("SecretInSchema")
+    assert check_secret_in_sink(pool, payloads, err_sec_ty, "error") == .Some("SecretInError")
+    assert check_secret_in_sink(pool, payloads, TY_TEXT, "debug") is .None
+
+    // StaticText closure rules
+    assert is_static_text(pool, TY_STATIC_TEXT)
+    assert !is_static_text(pool, TY_TEXT)
+    assert join_text_types(pool, TY_STATIC_TEXT, TY_STATIC_TEXT).raw == TY_STATIC_TEXT.raw
+    assert join_text_types(pool, TY_STATIC_TEXT, TY_TEXT).raw == TY_TEXT.raw
+    assert join_text_types(pool, TY_TEXT, TY_STATIC_TEXT).raw == TY_TEXT.raw
+    assert concat_text_types(pool, TY_STATIC_TEXT, TY_STATIC_TEXT) == .Some(TY_STATIC_TEXT)
+    assert concat_text_types(pool, TY_STATIC_TEXT, TY_TEXT) == .Some(TY_TEXT)
+    assert concat_text_types(pool, TY_TEXT, TY_INT) is .None
+
+    // Typed sink recognition & dynamic rejection
+    assert is_typed_sink("Sql.query")
+    assert is_typed_sink("Url.parse_literal")
+    assert is_typed_sink("ClassList.of")
+    assert is_typed_sink("Html.trusted")
+    assert is_typed_sink("Shell.arg")
+    assert !is_typed_sink("Text.len")
+    assert check_sink_text_arg(pool, TY_STATIC_TEXT) is .None
+    assert check_sink_text_arg(pool, TY_TEXT) == .Some("DynamicSinkText")
+
+    // Literal validators (all 5 sinks: valid + invalid)
+    assert validate_sink_literal("Sql.query", "SELECT id FROM users WHERE id = $1") is .None
+    assert validate_sink_literal("Sql.query", "") is .Some(_)
+    assert validate_sink_literal("Sql.query", r#"SELECT * FROM u WHERE id = ${id}"#) is .Some(_)
+
+    assert validate_sink_literal("Url.parse_literal", "https://example.com/a") is .None
+    assert validate_sink_literal("Url.parse_literal", "mailto:ops@example.com") is .None
+    assert validate_sink_literal("Url.parse_literal", "/dashboard") is .None
+    assert validate_sink_literal("Url.parse_literal", "JavaScript:alert(1)") is .Some(_)
+    assert validate_sink_literal("Url.parse_literal", "data:text/html,hi") is .Some(_)
+    assert validate_sink_literal("Url.parse_literal", "vbscript:msgbox(1)") is .Some(_)
+    assert validate_sink_literal("Url.parse_literal", "//evil.com") is .Some(_)
+    assert validate_sink_literal("Url.parse_literal", r#"/\evil.com"#) is .Some(_)
+
+    assert validate_sink_literal("ClassList.of", "bg-blue-500 text-sm hover:bg-blue-600") is .None
+    assert validate_sink_literal("ClassList.of", "-bad-class") is .Some(_)
+    assert validate_sink_literal("ClassList.of", "bad-") is .Some(_)
+    assert validate_sink_literal("ClassList.of", "   ") is .Some(_)
+
+    assert validate_sink_literal("Html.trusted", "<div class=\"card\">ok</div>") is .None
+    assert validate_sink_literal("Html.trusted", "<SCRIPT>alert(1)</SCRIPT>") is .Some(_)
+    assert validate_sink_literal("Html.trusted", "<img src=x onerror=alert(1)>") is .Some(_)
+    assert validate_sink_literal("Html.trusted", "<img/onerror=alert(1)>") is .Some(_)
+    assert validate_sink_literal("Html.trusted", "<img\"onerror=alert(1)>") is .Some(_)
+    assert validate_sink_literal("Html.trusted", "<form action=\"/ok\">button=1</form>") is .None
+    assert validate_sink_literal("Html.trusted", "<a href=\"javascript:void(0)\">x</a>") is .Some(_)
+
+    assert validate_sink_literal("Shell.arg", "--verbose") is .None
+    assert validate_sink_literal("Shell.arg", "foo; rm -rf /") is .Some(_)
+    assert validate_sink_literal("Shell.arg", "a | b") is .Some(_)
+    assert validate_sink_literal("Shell.arg", "a & b") is .Some(_)
+    assert validate_sink_literal("Shell.arg", "$(whoami)") is .Some(_)
+}

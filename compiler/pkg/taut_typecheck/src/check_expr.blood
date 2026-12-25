@@ -23,12 +23,8 @@ fn check_expr_inner(mut ctx: CheckCtx, expr_id: u32, expected: TypeId) -> TypeId
         taut_syntax.ExprKind.UnitLit => TY_UNIT,
         taut_syntax.ExprKind.BoolLit { val: _ } => TY_BOOL,
         taut_syntax.ExprKind.Unreachable => TY_NEVER,
-        taut_syntax.ExprKind.StrLit { val: _ } => {
-            if expected.raw == TY_STATIC_TEXT.raw { TY_STATIC_TEXT } else { TY_TEXT }
-        },
-        taut_syntax.ExprKind.MultilineStrLit { val: _, lines: _ } => {
-            if expected.raw == TY_STATIC_TEXT.raw { TY_STATIC_TEXT } else { TY_TEXT }
-        },
+        taut_syntax.ExprKind.StrLit { val: _ } => TY_STATIC_TEXT,
+        taut_syntax.ExprKind.MultilineStrLit { val: _, lines: _ } => TY_STATIC_TEXT,
         taut_syntax.ExprKind.FloatLit { raw: _ } => {
             if expected.raw == TY_FINITE_FLOAT.raw { TY_FINITE_FLOAT } else { TY_FLOAT64 }
         },
@@ -598,7 +594,10 @@ fn check_binary_expr(
                     let rt: TypeId = check_expr(mut ctx, krhs, TY_TEXT)
                     let _ = ctx.check_assign(TY_TEXT, acc_ty, ksp, "concat")
                     let _ = ctx.check_assign(TY_TEXT, rt, ksp, "concat")
-                    acc_ty = TY_TEXT
+                    acc_ty = match concat_text_types(ctx.env.pool, acc_ty, rt) {
+                        Option.Some(jt) => jt,
+                        Option.None => TY_TEXT,
+                    }
                 } else {
                     let rh: TypeId = match ctx.env.pool.kind(acc_ty) {
                         TypeKind.Domain { def, unnarrowed: _ } => ctx.env.pool.mk_domain(def, true),
@@ -648,7 +647,10 @@ fn check_binary_expr(
         let rt: TypeId = check_expr(mut ctx, right, TY_TEXT)
         let _ = ctx.check_assign(TY_TEXT, lt, sp, "concat")
         let _ = ctx.check_assign(TY_TEXT, rt, sp, "concat")
-        return TY_TEXT
+        return match concat_text_types(ctx.env.pool, lt, rt) {
+            Option.Some(jt) => jt,
+            Option.None => TY_TEXT,
+        }
     }
     // Check both operands symmetrically (for comparisons like `0.00d <= acc`, contextualize literal lhs from rhs!).
     let is_cmp: bool = op == taut_syntax.BinOp.Eq || op == taut_syntax.BinOp.Neq
@@ -822,6 +824,9 @@ fn cmp_types_compat_rec(pool: TypePool, a: TypeId, b: TypeId, mut seen: std.Set<
     let ka: TypeKind = pool.kind(a)
     let kb: TypeKind = pool.kind(b)
     if ka == TypeKind.Never || kb == TypeKind.Never { return true }
+    if (ka == TypeKind.Text && kb == TypeKind.StaticText) || (ka == TypeKind.StaticText && kb == TypeKind.Text) {
+        return true
+    }
     match ka {
         TypeKind.TypeVar { id: _, is_infer } => { if is_infer { return true } },
         TypeKind.Domain { def: da, unnarrowed: _ } => {
@@ -1539,6 +1544,18 @@ fn check_block_expr(
                     vty
                 }
                 bind_pattern_ex(mut ctx, pat, bind_ty, true)
+                if bind_ty.raw == TY_STATIC_TEXT.raw {
+                    match ctx.ast.pats[pat.to_u64()].kind {
+                        taut_syntax.PatKind.Var { name } => {
+                            let nm: str = ctx.ast.idents[name.to_u64()].name.clone()
+                            match collect_static_str_values(ctx, value) {
+                                Option.Some(vals) => { ctx.static_str_values.insert(nm, vals) },
+                                Option.None => {},
+                            }
+                        },
+                        _ => {},
+                    }
+                }
             },
             taut_syntax.StmtKind.Expr { expr } => {
                 let _ = check_expr(mut ctx, expr, TypeId { raw: NO_TYPE })
@@ -2225,6 +2242,11 @@ fn collect_variants_rec(
 }
 
 fn join_branch_ty(mut pool: TypePool, a: TypeId, b: TypeId) -> TypeId {
+    if (pool.kind(a) == TypeKind.Text || pool.kind(a) == TypeKind.StaticText)
+        && (pool.kind(b) == TypeKind.Text || pool.kind(b) == TypeKind.StaticText)
+    {
+        return join_text_types(pool, a, b)
+    }
     let reg_j: TypeId = join_branch_regions(mut pool, a, b)
     let memo: std.Map<u64, u32> = std.Map.new()
     join_dom_unnarrowed(mut pool, reg_j, b, mut memo)
@@ -2300,6 +2322,33 @@ fn join_dom_unnarrowed(mut pool: TypePool, a: TypeId, b: TypeId, mut memo: std.M
                             i = i + 1u32
                         }
                         if changed { pool.mk_adt(da, res.view_of(), is_open) } else { a }
+                    }
+                },
+                _ => a,
+            }
+        },
+        TypeKind.Record { fields: fa } => {
+            match kb {
+                TypeKind.Record { fields: fb } => {
+                    if fa.len != fb.len {
+                        a
+                    } else {
+                        let changed: bool = false
+                        let res: Vec<FieldEntry> = Vec.with_capacity(fa.len.to_u64())
+                        let i: u32 = 0u32
+                        while i < fa.len {
+                            let fia: FieldEntry = pool.field_at(fa, i)
+                            let fib: FieldEntry = pool.field_at(fb, i)
+                            let ni: TypeId = if fia.name.raw == fib.name.raw {
+                                join_dom_unnarrowed(mut pool, fia.ty, fib.ty, mut memo)
+                            } else {
+                                fia.ty
+                            }
+                            if ni.raw != fia.ty.raw { changed = true }
+                            res.push(FieldEntry { name: fia.name, ty: ni })
+                            i = i + 1u32
+                        }
+                        if changed { pool.mk_record(res.view_of()) } else { a }
                     }
                 },
                 _ => a,

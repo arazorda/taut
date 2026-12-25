@@ -1,0 +1,490 @@
+namespace taut_typecheck
+
+// L1 Unified Bidirectional Schemas (`Schema(a, rd, re)`), concrete default ingress
+// safety caps, `@version(n)` validation, and OpenAPI 3.1 + `x-taut-invariant` JSON emitter (SPEC §5.3).
+
+/// Concrete default ingress safety caps (SPEC §5.3).
+pub const SCHEMA_MAX_DEPTH: u32 = 32u32
+pub const SCHEMA_MAX_NODES: u32 = 250000u32
+pub const SCHEMA_MAX_BYTES: u32 = 33554432u32
+pub const SCHEMA_MAX_ARRAY_LEN: u32 = 1000000u32
+pub const SCHEMA_MAX_STR_UTF16: u32 = 16777216u32
+
+/// Validates `@version(n)` attributes: must have exactly 1 positive integer literal (>= 1).
+pub fn validate_version_attr(
+    mut env: TypeEnv,
+    ast: taut_syntax.Ast,
+    attrs: taut_syntax.SliceRange,
+    file: view str,
+) {
+    let i: u32 = 0u32
+    while i < attrs.len {
+        let a: view taut_syntax.Attr = ast.attrs[(attrs.start + i).to_u64()]
+        let nm: view str = ast.idents[a.name.to_u64()].name
+        if nm == "version" {
+            if a.args.len != 1u32 {
+                env.push_diag("InvalidSchema", file, a.span.line, a.span.col, "@version expects exactly 1 positive integer argument")
+            } else {
+                let eid: u32 = ast.id_pool[a.args.start.to_u64()]
+                let en: view taut_syntax.ExprNode = ast.exprs[eid.to_u64()]
+                match en.kind {
+                    taut_syntax.ExprKind.IntLit { raw } => {
+                        let clean: str = strip_underscores(raw)
+                        let big: taut_base.BigInt = parse_big_or_zero(clean)
+                        if big.cmp(taut_base.BigInt.one()) < 0i32 {
+                            env.push_diag("InvalidSchema", file, en.span.line, en.span.col, "@version must be a positive integer (>= 1), got '${raw}'")
+                        }
+                    },
+                    _ => {
+                        env.push_diag("InvalidSchema", file, en.span.line, en.span.col, "@version argument must be a positive integer literal")
+                    },
+                }
+            }
+        }
+        i = i + 1u32
+    }
+}
+
+/// Validates a `Schema(a, rd, re)` type annotation:
+/// - Requires 3 type arguments (rejecting invalid arity with `InvalidSchema`).
+/// - Rejects `Secret` inside `rd` or `re` (unredacted error/decode report payloads -> `SecretInSchema`).
+pub fn resolve_schema_type_node(
+    mut env: TypeEnv,
+    ast: taut_syntax.Ast,
+    cur_mod_idx: u32,
+    file: view str,
+    args: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+    mut type_params: Vec<str>,
+    mut param_var_ids: Vec<TypeId>,
+    allow_implicit_vars: bool,
+) -> TypeId {
+    if args.len != 3u32 {
+        env.push_diag("InvalidSchema", file, sp.line, sp.col, "'Schema' expects 3 type arguments (a, rd, re), got ${args.len}")
+        return TY_NEVER
+    }
+    let a0: view taut_syntax.TypeArg = ast.type_args[args.start.to_u64()]
+    let a1: view taut_syntax.TypeArg = ast.type_args[(args.start + 1u32).to_u64()]
+    let a2: view taut_syntax.TypeArg = ast.type_args[(args.start + 2u32).to_u64()]
+    if a0.is_int || a1.is_int || a2.is_int {
+        env.push_diag("InvalidSchema", file, sp.line, sp.col, "'Schema' arguments must be types, not integer literals")
+        return TY_NEVER
+    }
+    let inner: TypeId = resolve_type_node(mut env, ast, cur_mod_idx, file, a0.ty, mut type_params, mut param_var_ids, allow_implicit_vars)
+    let rd: TypeId = resolve_type_node(mut env, ast, cur_mod_idx, file, a1.ty, mut type_params, mut param_var_ids, allow_implicit_vars)
+    let re: TypeId = resolve_type_node(mut env, ast, cur_mod_idx, file, a2.ty, mut type_params, mut param_var_ids, allow_implicit_vars)
+    if contains_secret(env.pool, env.payloads, rd) {
+        env.push_diag("SecretInSchema", file, a1.span.line, a1.span.col, "Schema decode-error payload 'rd' must not contain Secret values")
+    }
+    if contains_secret(env.pool, env.payloads, re) {
+        env.push_diag("SecretInSchema", file, a2.span.line, a2.span.col, "Schema encode-error payload 're' must not contain Secret values")
+    }
+    env.pool.mk_schema(inner, rd, re)
+}
+
+/// Checks if `ty` is a `Schema(inner, rd, re)` type.
+pub fn is_schema_ty(pool: TypePool, ty: TypeId) -> bool {
+    match pool.kind(ty) {
+        TypeKind.Schema { .. } => true,
+        _ => false,
+    }
+}
+
+/// Emits OpenAPI 3.1 JSON + `x-taut-invariant` + `Secret` redaction (`writeOnly: true` / `x-taut-secret: true`).
+pub fn dump_openapi_json(res: TypecheckResult) -> str {
+    let out = std.bytes.Bytes.new()
+    let env: view TypeEnv = res.env
+    let title: str = if env.modules.len() > 0u64 { env.modules[0u64].name.clone() } else { "taut-api" }
+    out.push_str("{\"openapi\":\"3.1.0\",\"info\":{\"title\":")
+    push_json_str(mut out, title)
+    out.push_str(",\"version\":\"0.1.0\"},\"x-taut-caps\":{\"maxDepth\":")
+    out.push_u64(SCHEMA_MAX_DEPTH.to_u64())
+    out.push_str(",\"maxNodes\":")
+    out.push_u64(SCHEMA_MAX_NODES.to_u64())
+    out.push_str(",\"maxBytes\":")
+    out.push_u64(SCHEMA_MAX_BYTES.to_u64())
+    out.push_str(",\"maxArrayLen\":")
+    out.push_u64(SCHEMA_MAX_ARRAY_LEN.to_u64())
+    out.push_str(",\"maxStrUtf16\":")
+    out.push_u64(SCHEMA_MAX_STR_UTF16.to_u64())
+    out.push_str("},\"paths\":{")
+
+    let first_path: bool = true
+    let mi: u64 = 0u64
+    while mi < env.modules.len() {
+        let m: view ModuleEnv = env.modules[mi]
+        let fi: u64 = 0u64
+        while fi < m.fn_ids.len() {
+            let f: view FnInfo = env.fns[m.fn_ids[fi].to_u64()]
+            if f.is_export || f.is_pub {
+                if !first_path { out.push_byte(44u8) }
+                first_path = false
+                let path_key: str = "/${m.name}/${f.name}"
+                let op_id: str = "${m.name}.${f.name}"
+                push_json_str(mut out, path_key)
+                out.push_str(":{\"post\":{\"operationId\":")
+                push_json_str(mut out, op_id)
+                out.push_str(",\"requestBody\":{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{")
+                let has_secret_any: bool = contains_secret(env.pool, env.payloads, f.ret_type)
+                let pi: u64 = 0u64
+                while pi < f.param_names.len() {
+                    if pi > 0u64 { out.push_byte(44u8) }
+                    push_json_str(mut out, f.param_names[pi])
+                    out.push_byte(58u8)
+                    let pty: TypeId = if pi < f.param_types.len() { f.param_types[pi] } else { TY_UNIT }
+                    if contains_secret(env.pool, env.payloads, pty) { has_secret_any = true }
+                    emit_openapi_type_ref(mut out, env, pty, 0u32)
+                    pi = pi + 1u64
+                }
+                out.push_str("},\"required\":[")
+                let ri: u64 = 0u64
+                while ri < f.param_names.len() {
+                    if ri > 0u64 { out.push_byte(44u8) }
+                    push_json_str(mut out, f.param_names[ri])
+                    ri = ri + 1u64
+                }
+                out.push_str("],\"additionalProperties\":false}}}},\"responses\":{\"200\":{\"description\":\"ok\",\"content\":{\"application/json\":{\"schema\":")
+                emit_openapi_type_ref(mut out, env, f.ret_type, 0u32)
+                out.push_str("}}},\"400\":{\"description\":\"error\",\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"path\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"suggestions\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"kind\",\"message\",\"path\"],\"additionalProperties\":false")
+                if has_secret_any {
+                    out.push_str(",\"x-taut-redacted\":true")
+                }
+                out.push_str("}}}}}}}")
+            }
+            fi = fi + 1u64
+        }
+        mi = mi + 1u64
+    }
+
+    out.push_str("},\"components\":{\"schemas\":{")
+    let first_schema: bool = true
+    let smi: u64 = 0u64
+    while smi < env.modules.len() {
+        let m: view ModuleEnv = env.modules[smi]
+        // Domains
+        let di: u64 = 0u64
+        while di < m.domain_ids.len() {
+            let d: view DomainInfo = env.domains[m.domain_ids[di].to_u64()]
+            if d.is_pub {
+                if !first_schema { out.push_byte(44u8) }
+                first_schema = false
+                push_json_str(mut out, "${m.name}.${d.name}")
+                out.push_byte(58u8)
+                emit_domain_schema(mut out, d)
+            }
+            di = di + 1u64
+        }
+        // Opaques
+        let oi: u64 = 0u64
+        while oi < m.opaque_ids.len() {
+            let o: view OpaqueInfo = env.opaques[m.opaque_ids[oi].to_u64()]
+            if o.is_pub {
+                if !first_schema { out.push_byte(44u8) }
+                first_schema = false
+                push_json_str(mut out, "${m.name}.${o.name}")
+                out.push_byte(58u8)
+                emit_opaque_schema(mut out, env, o)
+            }
+            oi = oi + 1u64
+        }
+        // Structs
+        let si: u64 = 0u64
+        while si < m.struct_ids.len() {
+            let s: view StructInfo = env.structs[m.struct_ids[si].to_u64()]
+            if s.is_pub {
+                if !first_schema { out.push_byte(44u8) }
+                first_schema = false
+                push_json_str(mut out, "${m.name}.${s.name}")
+                out.push_byte(58u8)
+                emit_struct_schema(mut out, env, s)
+            }
+            si = si + 1u64
+        }
+        // ADTs
+        let ai: u64 = 0u64
+        while ai < m.adt_ids.len() {
+            let a: view AdtInfo = env.adts[m.adt_ids[ai].to_u64()]
+            if a.is_pub {
+                if !first_schema { out.push_byte(44u8) }
+                first_schema = false
+                push_json_str(mut out, "${m.name}.${a.name}")
+                out.push_byte(58u8)
+                emit_adt_schema(mut out, env, a)
+            }
+            ai = ai + 1u64
+        }
+        smi = smi + 1u64
+    }
+    out.push_str("}}}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"error\",\"version\":\"0.1.0\"},\"paths\":{},\"components\":{\"schemas\":{}}}" }
+}
+
+fn emit_invariants_ext(mut out: std.bytes.Bytes, invs: Vec<str>) {
+    if invs.len() > 0u64 {
+        out.push_str(",\"x-taut-invariant\":")
+        push_str_array(mut out, invs)
+    }
+}
+
+fn is_plain_json_int_str(s: view str) -> bool {
+    if s.len() == 0u64 { return false }
+    let i: u64 = if s.byte(0u64) == 45u8 { 1u64 } else { 0u64 }
+    if i >= s.len() { return false }
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn emit_domain_schema(mut out: std.bytes.Bytes, d: view DomainInfo) {
+    if d.has_scale {
+        let sc: u64 = d.scale.to_u64()
+        let pat: str = if sc == 0u64 { "^-?\\d+$" } else { "^-?\\d+(\\.\\d{1,${sc}})?$" }
+        out.push_str("{\"type\":\"string\",\"pattern\":")
+        push_json_str(mut out, pat)
+        out.push_str(",\"x-taut-decimal-scale\":")
+        out.push_u64(sc)
+        if d.min_str.len() > 0u64 {
+            out.push_str(",\"x-taut-minimum\":")
+            push_json_str(mut out, d.min_str)
+        }
+        if d.max_str.len() > 0u64 {
+            out.push_str(",\"x-taut-maximum\":")
+            push_json_str(mut out, d.max_str)
+        }
+        emit_invariants_ext(mut out, d.invariants_desc)
+        out.push_byte(125u8)
+    } else {
+        out.push_str("{\"type\":\"integer\"")
+        if is_plain_json_int_str(d.min_str) {
+            out.push_str(",\"minimum\":")
+            out.push_str(d.min_str)
+        }
+        if is_plain_json_int_str(d.max_str) {
+            out.push_str(",\"maximum\":")
+            out.push_str(d.max_str)
+        }
+        emit_invariants_ext(mut out, d.invariants_desc)
+        out.push_byte(125u8)
+    }
+}
+
+fn emit_opaque_schema(mut out: std.bytes.Bytes, env: TypeEnv, o: view OpaqueInfo) {
+    out.push_str("{\"x-taut-opaque\":true")
+    if o.base_str == "Text" || o.base_str == "StaticText" {
+        out.push_str(",\"type\":\"string\"")
+    } else if o.base_str == "Int" || o.base_str == "Int32" || o.base_str == "WrapInt32" || o.base_str == "BigInt" {
+        out.push_str(",\"type\":\"integer\"")
+    } else if o.base_str == "Bool" {
+        out.push_str(",\"type\":\"boolean\"")
+    }
+    emit_invariants_ext(mut out, o.invariants_desc)
+    out.push_byte(125u8)
+}
+
+fn emit_struct_schema(mut out: std.bytes.Bytes, env: TypeEnv, s: view StructInfo) {
+    out.push_str("{\"type\":\"object\",\"properties\":{")
+    let i: u64 = 0u64
+    while i < s.field_names.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_str(mut out, s.field_names[i])
+        out.push_byte(58u8)
+        let fty: TypeId = if i < s.field_types.len() { s.field_types[i] } else { TY_UNIT }
+        emit_openapi_type_ref(mut out, env, fty, 0u32)
+        i = i + 1u64
+    }
+    out.push_str("},\"required\":")
+    push_str_array(mut out, s.field_names)
+    out.push_str(",\"additionalProperties\":false")
+    emit_invariants_ext(mut out, s.invariants_desc)
+    out.push_byte(125u8)
+}
+
+fn emit_adt_schema(mut out: std.bytes.Bytes, env: TypeEnv, a: view AdtInfo) {
+    out.push_str("{\"oneOf\":[")
+    let vi: u64 = 0u64
+    while vi < a.variants.len() {
+        if vi > 0u64 { out.push_byte(44u8) }
+        let v: view VariantInfo = a.variants[vi]
+        if v.is_tuple && v.tuple_types.len() > 0u64 {
+            out.push_str("{\"type\":\"object\",\"properties\":{\"tag\":{\"const\":")
+            push_json_str(mut out, v.name)
+            out.push_str("},\"value\":")
+            if v.tuple_types.len() == 1u64 {
+                emit_openapi_type_ref(mut out, env, v.tuple_types[0u64], 0u32)
+            } else {
+                out.push_str("{\"type\":\"array\",\"prefixItems\":[")
+                let ti: u64 = 0u64
+                while ti < v.tuple_types.len() {
+                    if ti > 0u64 { out.push_byte(44u8) }
+                    emit_openapi_type_ref(mut out, env, v.tuple_types[ti], 0u32)
+                    ti = ti + 1u64
+                }
+                out.push_str("]}")
+            }
+            out.push_str("},\"required\":[\"tag\",\"value\"],\"additionalProperties\":false}")
+        } else if v.is_record && v.field_names.len() > 0u64 {
+            out.push_str("{\"type\":\"object\",\"properties\":{\"tag\":{\"const\":")
+            push_json_str(mut out, v.name)
+            out.push_byte(125u8)
+            let fi: u64 = 0u64
+            while fi < v.field_names.len() {
+                out.push_byte(44u8)
+                push_json_str(mut out, v.field_names[fi])
+                out.push_byte(58u8)
+                emit_openapi_type_ref(mut out, env, v.field_types[fi], 0u32)
+                fi = fi + 1u64
+            }
+            out.push_str("},\"required\":[\"tag\"")
+            let rfi: u64 = 0u64
+            while rfi < v.field_names.len() {
+                out.push_byte(44u8)
+                push_json_str(mut out, v.field_names[rfi])
+                rfi = rfi + 1u64
+            }
+            out.push_str("],\"additionalProperties\":false}")
+        } else {
+            out.push_str("{\"const\":")
+            push_json_str(mut out, v.name)
+            out.push_byte(125u8)
+        }
+        vi = vi + 1u64
+    }
+    out.push_str("]}")
+}
+
+fn emit_openapi_type_ref(mut out: std.bytes.Bytes, env: TypeEnv, ty: TypeId, depth: u32) {
+    if depth > 16u32 {
+        out.push_str("{}")
+        return
+    }
+    match env.pool.kind(ty) {
+        TypeKind.Int => out.push_str("{\"type\":\"integer\"}"),
+        TypeKind.Int32 => out.push_str("{\"type\":\"integer\",\"minimum\":-2147483648,\"maximum\":2147483647}"),
+        TypeKind.WrapInt32 => out.push_str("{\"type\":\"integer\",\"minimum\":-2147483648,\"maximum\":2147483647}"),
+        TypeKind.BigInt => out.push_str("{\"type\":\"string\",\"pattern\":\"^-?\\\\d+$\"}"),
+        TypeKind.Float64 => out.push_str("{\"type\":\"number\"}"),
+        TypeKind.FiniteFloat => out.push_str("{\"type\":\"number\"}"),
+        TypeKind.Bool => out.push_str("{\"type\":\"boolean\"}"),
+        TypeKind.Text => out.push_str("{\"type\":\"string\"}"),
+        TypeKind.StaticText => out.push_str("{\"type\":\"string\"}"),
+        TypeKind.Unit => out.push_str("{\"type\":\"null\"}"),
+        TypeKind.Decimal53 { scale } => {
+            let sc: u64 = scale.to_u64()
+            let pat: str = if sc == 0u64 { "^-?\\d+$" } else { "^-?\\d+(\\.\\d{1,${sc}})?$" }
+            out.push_str("{\"type\":\"string\",\"pattern\":")
+            push_json_str(mut out, pat)
+            out.push_byte(125u8)
+        },
+        TypeKind.DecimalBig { scale } => {
+            let sc: u64 = scale.to_u64()
+            let pat: str = if sc == 0u64 { "^-?\\d+$" } else { "^-?\\d+(\\.\\d{1,${sc}})?$" }
+            out.push_str("{\"type\":\"string\",\"pattern\":")
+            push_json_str(mut out, pat)
+            out.push_byte(125u8)
+        },
+        TypeKind.Secret { inner } => {
+            out.push_str("{\"writeOnly\":true,\"x-taut-secret\":true,\"x-taut-inner\":")
+            emit_openapi_type_ref(mut out, env, inner, depth + 1u32)
+            out.push_byte(125u8)
+        },
+        TypeKind.Array { elem } => {
+            out.push_str("{\"type\":\"array\",\"items\":")
+            emit_openapi_type_ref(mut out, env, elem, depth + 1u32)
+            out.push_byte(125u8)
+        },
+        TypeKind.Tuple { elems } => {
+            out.push_str("{\"type\":\"array\",\"prefixItems\":[")
+            let i: u32 = 0u32
+            while i < elems.len {
+                if i > 0u32 { out.push_byte(44u8) }
+                emit_openapi_type_ref(mut out, env, env.pool.id_at(elems, i), depth + 1u32)
+                i = i + 1u32
+            }
+            out.push_str("]}")
+        },
+        TypeKind.Record { fields } => {
+            out.push_str("{\"type\":\"object\",\"properties\":{")
+            let i: u32 = 0u32
+            while i < fields.len {
+                if i > 0u32 { out.push_byte(44u8) }
+                let fld: FieldEntry = env.pool.field_at(fields, i)
+                push_json_str(mut out, env.interner.resolve(fld.name))
+                out.push_byte(58u8)
+                emit_openapi_type_ref(mut out, env, fld.ty, depth + 1u32)
+                i = i + 1u32
+            }
+            out.push_str("},\"additionalProperties\":false}")
+        },
+        TypeKind.Domain { def, .. } => {
+            match env.domain_by_def.get_view(def.raw) {
+                Option.Some(idx_v) => {
+                    let d: view DomainInfo = env.domains[idx_v.to_owned().to_u64()]
+                    let m: view ModuleEnv = env.modules[d.mod_idx.to_u64()]
+                    if d.is_pub {
+                        out.push_str("{\"$$ref\":")
+                        push_json_str(mut out, "#/components/schemas/${m.name}.${d.name}")
+                        out.push_byte(125u8)
+                    } else {
+                        emit_domain_schema(mut out, d)
+                    }
+                },
+                Option.None => out.push_str("{}"),
+            }
+        },
+        TypeKind.Opaque { def, .. } => {
+            match env.opaque_by_def.get_view(def.raw) {
+                Option.Some(idx_v) => {
+                    let o: view OpaqueInfo = env.opaques[idx_v.to_owned().to_u64()]
+                    let m: view ModuleEnv = env.modules[o.mod_idx.to_u64()]
+                    if o.is_pub {
+                        out.push_str("{\"$$ref\":")
+                        push_json_str(mut out, "#/components/schemas/${m.name}.${o.name}")
+                        out.push_byte(125u8)
+                    } else {
+                        emit_opaque_schema(mut out, env, o)
+                    }
+                },
+                Option.None => out.push_str("{}"),
+            }
+        },
+        TypeKind.Struct { def, .. } => {
+            match env.struct_by_def.get_view(def.raw) {
+                Option.Some(idx_v) => {
+                    let s: view StructInfo = env.structs[idx_v.to_owned().to_u64()]
+                    let m: view ModuleEnv = env.modules[s.mod_idx.to_u64()]
+                    if s.is_pub {
+                        out.push_str("{\"$$ref\":")
+                        push_json_str(mut out, "#/components/schemas/${m.name}.${s.name}")
+                        out.push_byte(125u8)
+                    } else {
+                        emit_struct_schema(mut out, env, s)
+                    }
+                },
+                Option.None => out.push_str("{}"),
+            }
+        },
+        TypeKind.Adt { def, .. } => {
+            match env.adt_by_def.get_view(def.raw) {
+                Option.Some(idx_v) => {
+                    let a: view AdtInfo = env.adts[idx_v.to_owned().to_u64()]
+                    let m: view ModuleEnv = env.modules[a.mod_idx.to_u64()]
+                    if a.is_pub {
+                        out.push_str("{\"$$ref\":")
+                        push_json_str(mut out, "#/components/schemas/${m.name}.${a.name}")
+                        out.push_byte(125u8)
+                    } else {
+                        emit_adt_schema(mut out, env, a)
+                    }
+                },
+                Option.None => out.push_str("{}"),
+            }
+        },
+        TypeKind.Schema { inner, .. } => {
+            emit_openapi_type_ref(mut out, env, inner, depth + 1u32)
+        },
+        _ => out.push_str("{}"),
+    }
+}

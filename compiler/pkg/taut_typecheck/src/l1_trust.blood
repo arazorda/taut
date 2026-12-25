@@ -1,0 +1,442 @@
+namespace taut_typecheck
+
+// L1 Trust Surfaces: `Secret(a)` confidentiality isolation/redaction and
+// `StaticText` closure + closed compiler literal validators for typed sinks (SPEC §5.1).
+
+/// Audit record emitted whenever `Secret.expose` unwraps a `Secret(a)` value.
+pub struct SecretExposure {
+    pub line: u32,
+    pub col: u32,
+    pub module_name: str,
+    pub fn_name: str,
+    pub inner_ty: TypeId,
+}
+
+pub fn SecretExposure.new(
+    line: u32,
+    col: u32,
+    module_name: view str,
+    fn_name: view str,
+    inner_ty: TypeId,
+) -> SecretExposure {
+    SecretExposure {
+        line,
+        col,
+        module_name: module_name.to_owned(),
+        fn_name: fn_name.to_owned(),
+        inner_ty,
+    }
+}
+
+/// True iff `ty` is or transitively contains a `Secret(a)` type (cycle-safe + DAG-memoized).
+/// Walks `Secret`, `Array`, `ArrayBuilder`, `Tuple`, `Record`, `Struct`, `Adt`, `Error`,
+/// `ErrorSet`, `Opaque`, `Fn`, and `Schema`.
+pub fn contains_secret(
+    pool: TypePool,
+    payloads: NominalPayloadTable,
+    ty: TypeId,
+) -> bool {
+    let seen_tys: std.Set<u32> = std.Set.new()
+    let seen_defs: std.Set<u64> = std.Set.new()
+    contains_secret_rec(pool, payloads, ty, mut seen_tys, mut seen_defs)
+}
+
+fn contains_secret_range(
+    pool: TypePool,
+    payloads: NominalPayloadTable,
+    r: TyRange,
+    mut seen_tys: std.Set<u32>,
+    mut seen_defs: std.Set<u64>,
+) -> bool {
+    let i: u32 = 0u32
+    while i < r.len {
+        if contains_secret_rec(pool, payloads, pool.id_at(r, i), mut seen_tys, mut seen_defs) {
+            return true
+        }
+        i = i + 1u32
+    }
+    false
+}
+
+fn contains_secret_rec(
+    pool: TypePool,
+    payloads: NominalPayloadTable,
+    ty: TypeId,
+    mut seen_tys: std.Set<u32>,
+    mut seen_defs: std.Set<u64>,
+) -> bool {
+    if seen_tys.contains(ty.raw) {
+        return false
+    }
+    seen_tys.insert(ty.raw)
+    match pool.kind(ty) {
+        TypeKind.Secret { .. } => true,
+        TypeKind.Array { elem } => contains_secret_rec(pool, payloads, elem, mut seen_tys, mut seen_defs),
+        TypeKind.ArrayBuilder { elem, .. } => contains_secret_rec(pool, payloads, elem, mut seen_tys, mut seen_defs),
+        TypeKind.Tuple { elems } => contains_secret_range(pool, payloads, elems, mut seen_tys, mut seen_defs),
+        TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                if contains_secret_rec(pool, payloads, pool.field_at(fields, i).ty, mut seen_tys, mut seen_defs) {
+                    return true
+                }
+                i = i + 1u32
+            }
+            false
+        }
+        TypeKind.Fn { params, ret, fails, .. } => {
+            contains_secret_range(pool, payloads, params, mut seen_tys, mut seen_defs)
+                || contains_secret_rec(pool, payloads, ret, mut seen_tys, mut seen_defs)
+                || contains_secret_range(pool, payloads, fails, mut seen_tys, mut seen_defs)
+        }
+        TypeKind.Schema { inner, rd, re } => {
+            contains_secret_rec(pool, payloads, inner, mut seen_tys, mut seen_defs)
+                || contains_secret_rec(pool, payloads, rd, mut seen_tys, mut seen_defs)
+                || contains_secret_rec(pool, payloads, re, mut seen_tys, mut seen_defs)
+        }
+        TypeKind.Struct { def, args } => {
+            if contains_secret_range(pool, payloads, args, mut seen_tys, mut seen_defs) {
+                return true
+            }
+            let dk: u64 = (1u64 << 32u64) | def.raw.to_u64()
+            if seen_defs.contains(dk) { return false }
+            seen_defs.insert(dk)
+            match payloads.struct_fields.get_view(def.raw) {
+                .Some(fs) => {
+                    let i: u64 = 0u64
+                    while i < fs.len() {
+                        if contains_secret_rec(pool, payloads, fs[i], mut seen_tys, mut seen_defs) {
+                            return true
+                        }
+                        i = i + 1u64
+                    }
+                }
+                .None => {}
+            }
+            false
+        }
+        TypeKind.Adt { def, args, .. } => {
+            if contains_secret_range(pool, payloads, args, mut seen_tys, mut seen_defs) {
+                return true
+            }
+            let dk: u64 = (2u64 << 32u64) | def.raw.to_u64()
+            if seen_defs.contains(dk) { return false }
+            seen_defs.insert(dk)
+            match payloads.adt_payloads.get_view(def.raw) {
+                .Some(ps) => {
+                    let i: u64 = 0u64
+                    while i < ps.len() {
+                        if contains_secret_rec(pool, payloads, ps[i], mut seen_tys, mut seen_defs) {
+                            return true
+                        }
+                        i = i + 1u64
+                    }
+                }
+                .None => {}
+            }
+            false
+        }
+        TypeKind.Error { def } => {
+            let dk: u64 = (3u64 << 32u64) | def.raw.to_u64()
+            if seen_defs.contains(dk) { return false }
+            seen_defs.insert(dk)
+            match payloads.error_payloads.get_view(def.raw) {
+                .Some(ps) => {
+                    let i: u64 = 0u64
+                    while i < ps.len() {
+                        if contains_secret_rec(pool, payloads, ps[i], mut seen_tys, mut seen_defs) {
+                            return true
+                        }
+                        i = i + 1u64
+                    }
+                }
+                .None => {}
+            }
+            false
+        }
+        TypeKind.ErrorSet { errs } => contains_secret_range(pool, payloads, errs, mut seen_tys, mut seen_defs),
+        TypeKind.Opaque { def, args } => {
+            if contains_secret_range(pool, payloads, args, mut seen_tys, mut seen_defs) {
+                return true
+            }
+            let dk: u64 = (4u64 << 32u64) | def.raw.to_u64()
+            if seen_defs.contains(dk) { return false }
+            seen_defs.insert(dk)
+            match payloads.opaque_bases.get_view(def.raw) {
+                .Some(base) => contains_secret_rec(pool, payloads, base.to_owned(), mut seen_tys, mut seen_defs),
+                .None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Returns `Secret(arg_ty)` for `Secret.wrap(x: a) -> Secret(a)` (idempotent wrap avoids nothing; wraps explicitly).
+pub fn check_secret_wrap_ty(mut pool: TypePool, arg_ty: TypeId) -> TypeId {
+    pool.mk_secret(arg_ty)
+}
+
+/// Returns `Some(inner)` if `arg_ty` is `Secret(inner)` (for `Secret.expose`), else `.None`.
+pub fn check_secret_expose_ty(pool: TypePool, arg_ty: TypeId) -> Option<TypeId> {
+    match pool.kind(arg_ty) {
+        TypeKind.Secret { inner } => .Some(inner),
+        _ => .None,
+    }
+}
+
+/// True when one type is `Secret(...)` and the other is not (no implicit `Secret(a) <-> a` coercion).
+pub fn is_implicit_secret_coercion(pool: TypePool, expected: TypeId, actual: TypeId) -> bool {
+    let e_sec: bool = pool.kind(expected) is TypeKind.Secret { .. }
+    let a_sec: bool = pool.kind(actual) is TypeKind.Secret { .. }
+    e_sec != a_sec
+}
+
+/// Returns the diagnostic code if `ty` contains a `Secret` flowing into a forbidden sink:
+/// - `"debug"`, `"log"`, `"interpolate"` -> `Some("SecretLeak")`
+/// - `"schema"` -> `Some("SecretInSchema")`
+/// - `"error"` -> `Some("SecretInError")`
+pub fn check_secret_in_sink(
+    pool: TypePool,
+    payloads: NominalPayloadTable,
+    ty: TypeId,
+    sink_kind: view str,
+) -> Option<str> {
+    if !contains_secret(pool, payloads, ty) {
+        return .None
+    }
+    if sink_kind == "schema" {
+        .Some("SecretInSchema")
+    } else if sink_kind == "error" {
+        .Some("SecretInError")
+    } else {
+        .Some("SecretLeak")
+    }
+}
+
+// ============================================================================
+// `StaticText` Closure Rules & Closed Compiler Literal Validators (SPEC §5.1)
+// ============================================================================
+
+/// True iff `ty` is compile-time literal `StaticText`.
+pub fn is_static_text(pool: TypePool, ty: TypeId) -> bool {
+    pool.kind(ty) is TypeKind.StaticText
+}
+
+fn is_any_text_ty(pool: TypePool, ty: TypeId) -> bool {
+    match pool.kind(ty) {
+        TypeKind.Text => true,
+        TypeKind.StaticText => true,
+        _ => false,
+    }
+}
+
+/// Branch join for `if`/`match`/`try`:
+/// - `StaticText` + `StaticText` -> `StaticText`
+/// - `StaticText` + `Text` (or vice versa) -> `Text` (one-way widening)
+pub fn join_text_types(pool: TypePool, a: TypeId, b: TypeId) -> TypeId {
+    if is_static_text(pool, a) && is_static_text(pool, b) {
+        TY_STATIC_TEXT
+    } else if is_any_text_ty(pool, a) && is_any_text_ty(pool, b) {
+        TY_TEXT
+    } else {
+        a
+    }
+}
+
+/// String concatenation `++` typing:
+/// - `StaticText ++ StaticText` -> `Some(StaticText)`
+/// - Any other text/static-text combination -> `Some(Text)`
+/// - Non-text operand -> `.None`
+pub fn concat_text_types(pool: TypePool, a: TypeId, b: TypeId) -> Option<TypeId> {
+    if !is_any_text_ty(pool, a) || !is_any_text_ty(pool, b) {
+        return .None
+    }
+    if is_static_text(pool, a) && is_static_text(pool, b) {
+        .Some(TY_STATIC_TEXT)
+    } else {
+        .Some(TY_TEXT)
+    }
+}
+
+/// True iff `sink_name` is one of the 5 closed compiler-validated typed sinks.
+pub fn is_typed_sink(sink_name: view str) -> bool {
+    sink_name == "Sql.query"
+        || sink_name == "Url.parse_literal"
+        || sink_name == "ClassList.of"
+        || sink_name == "Html.trusted"
+        || sink_name == "Shell.arg"
+}
+
+/// Returns `Some("DynamicSinkText")` if `arg_ty` is not `StaticText`.
+pub fn check_sink_text_arg(pool: TypePool, arg_ty: TypeId) -> Option<str> {
+    if is_static_text(pool, arg_ty) {
+        .None
+    } else {
+        .Some("DynamicSinkText")
+    }
+}
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn str_to_ascii_lower(s: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+}
+
+fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn is_ctrl_byte(b: u8) -> bool {
+    b < 32u8 || b == 127u8
+}
+
+fn has_inline_event_handler(lower: view str) -> bool {
+    // Detect `on<alpha>+\\s*=` after any non-identifier boundary (catches `<img/onerror=`, `"onerror=`, `'onerror=`, `\fonerror=`, whitespace, `<`, start).
+    let n: u64 = lower.len()
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        let prev_ok: bool = if i == 0u64 {
+            true
+        } else {
+            let pb: u8 = lower.byte(i - 1u64)
+            !is_ascii_alpha(pb) && !(pb >= 48u8 && pb <= 57u8) && pb != 95u8 && pb != 45u8
+        }
+        if prev_ok && lower.byte(i) == 111u8 && lower.byte(i + 1u64) == 110u8 && is_ascii_alpha(lower.byte(i + 2u64)) {
+            let j: u64 = i + 2u64
+            while j < n && is_ascii_alpha(lower.byte(j)) {
+                j = j + 1u64
+            }
+            while j < n && is_ascii_ws(lower.byte(j)) {
+                j = j + 1u64
+            }
+            if j < n && lower.byte(j) == 61u8 {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Closed compiler validator for string literals passed to the 5 typed sinks.
+/// Returns `Some(error_message)` on rejection, `.None` when valid.
+pub fn validate_sink_literal(sink_name: view str, lit: view str) -> Option<str> {
+    if sink_name == "Sql.query" {
+        if lit.trim().is_empty() {
+            return .Some("Sql.query requires a non-empty SQL literal")
+        }
+        if lit.contains(r#"${"#) {
+            return .Some(r#"Sql.query forbids raw interpolation placeholders '${...}'; use bound parameters"#)
+        }
+        let i: u64 = 0u64
+        while i < lit.len() {
+            if lit.byte(i) == 0u8 {
+                return .Some("Sql.query forbids NUL bytes in SQL literal")
+            }
+            i = i + 1u64
+        }
+        return .None
+    }
+    if sink_name == "Url.parse_literal" {
+        let trimmed = lit.trim()
+        if trimmed.is_empty() {
+            return .Some("Url.parse_literal requires a non-empty URL literal")
+        }
+        let i: u64 = 0u64
+        while i < trimmed.len() {
+            if is_ctrl_byte(trimmed.byte(i)) {
+                return .Some("Url.parse_literal forbids control characters in URL literal")
+            }
+            i = i + 1u64
+        }
+        let lower = str_to_ascii_lower(trimmed)
+        if lower.starts_with("javascript:") || lower.starts_with("data:") || lower.starts_with("vbscript:") {
+            return .Some("Url.parse_literal forbids dangerous URL scheme")
+        }
+        if lower.starts_with("//") || lower.starts_with("/\\") {
+            return .Some("Url.parse_literal forbids protocol-relative or backslash-prefixed URL")
+        }
+        let allowed: bool = lower.starts_with("https://")
+            || lower.starts_with("http://")
+            || lower.starts_with("mailto:")
+            || lower.starts_with("/")
+        if !allowed {
+            return .Some("Url.parse_literal requires scheme in {https://, http://, mailto:, /}")
+        }
+        return .None
+    }
+    if sink_name == "ClassList.of" {
+        if lit.trim().is_empty() {
+            return .Some("ClassList.of requires at least one CSS class token")
+        }
+        let i: u64 = 0u64
+        let n: u64 = lit.len()
+        while i < n {
+            let b: u8 = lit.byte(i)
+            if is_ctrl_byte(b) && !is_ascii_ws(b) {
+                return .Some("ClassList.of forbids control characters")
+            }
+            if is_ascii_ws(b) {
+                i = i + 1u64
+                continue
+            }
+            let start: u64 = i
+            while i < n && !is_ascii_ws(lit.byte(i)) {
+                let tb: u8 = lit.byte(i)
+                if is_ctrl_byte(tb) {
+                    return .Some("ClassList.of forbids control characters")
+                }
+                i = i + 1u64
+            }
+            let first: u8 = lit.byte(start)
+            let last: u8 = lit.byte(i - 1u64)
+            if first == 45u8 || last == 45u8 {
+                return .Some("ClassList.of forbids class tokens with leading or trailing '-'")
+            }
+        }
+        return .None
+    }
+    if sink_name == "Html.trusted" {
+        let lower = str_to_ascii_lower(lit)
+        if lower.contains("<script") {
+            return .Some("Html.trusted forbids raw '<script' tags")
+        }
+        if lower.contains("javascript:") || lower.contains("vbscript:") {
+            return .Some("Html.trusted forbids executable URL schemes")
+        }
+        if has_inline_event_handler(lower) {
+            return .Some("Html.trusted forbids inline event handler attributes")
+        }
+        return .None
+    }
+    if sink_name == "Shell.arg" {
+        let i: u64 = 0u64
+        while i < lit.len() {
+            let b: u8 = lit.byte(i)
+            if b == 0u8 || b == 10u8 || b == 13u8 {
+                return .Some("Shell.arg forbids NUL or newline characters")
+            }
+            if b == 59u8 || b == 124u8 || b == 38u8 || b == 96u8 {
+                return .Some("Shell.arg forbids unescaped shell metacharacters (;|&`)")
+            }
+            if b == 36u8 && i + 1u64 < lit.len() && lit.byte(i + 1u64) == 40u8 {
+                return .Some("Shell.arg forbids command substitution '$('")
+            }
+            i = i + 1u64
+        }
+        return .None
+    }
+    .None
+}

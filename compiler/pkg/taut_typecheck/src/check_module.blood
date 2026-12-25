@@ -30,6 +30,8 @@ pub struct ModuleCheckReport {
     pub fn_effects: Vec<FnEffectEntry>,
     pub fn_fails: Vec<FnFailsEntry>,
     pub top_level_let_order: Vec<str>,
+    pub secret_exposures: Vec<SecretExposure>,
+    pub ffi_bindings: Vec<FfiBindingInfo>,
 }
 
 pub struct ScopeFrame {
@@ -46,6 +48,7 @@ pub struct CheckCtx {
     pub ast: taut_syntax.Ast,
     pub scopes: Vec<ScopeFrame>,
     pub local_map: std.Map<str, u32>,
+    pub static_str_values: std.Map<str, Vec<str>>,
     pub infer_binds: std.Map<u32, u32>,
     pub builder_elem_tys: std.Map<u32, u32>,
     pub in_contract: bool,
@@ -83,6 +86,8 @@ pub struct CheckCtx {
     pub outcome_err_ty: TypeId,
     pub current_fn_name: str,
     pub domains_with_invariants: std.Set<u32>,
+    pub secret_exposures: Vec<SecretExposure>,
+    pub retry_saw_non_idempotent: bool,
 }
 
 pub struct TypecheckResult {
@@ -101,6 +106,7 @@ pub fn CheckCtx.pop_scope(mut ctx: CheckCtx) {
         let ni: u64 = 0u64
         while ni < ctx.scopes[last].names.len() {
             let _ = ctx.local_map.remove(ctx.scopes[last].names[ni].clone())
+            let _ = ctx.static_str_values.remove(ctx.scopes[last].names[ni].clone())
             ni = ni + 1u64
         }
         ctx.scopes.truncate(last)
@@ -347,7 +353,10 @@ fn CheckCtx.check_assign_memo(
                 while oi < ctx.env.opaques.len() {
                     let op: view OpaqueInfo = ctx.env.opaques[oi]
                     if op.def.raw == edef.raw {
-                        if op.mod_idx == ctx.mod_idx && !op.is_foreign && type_eq_strict(ctx.env.pool, op.base_ty, actual) {
+                        if op.mod_idx == ctx.mod_idx && !op.is_foreign
+                            && (type_eq_strict(ctx.env.pool, op.base_ty, actual)
+                                || (op.base_ty.raw == TY_TEXT.raw && actual.raw == TY_STATIC_TEXT.raw))
+                        {
                             ctx.record_opaque(op.name, reason)
                             return true
                         }
@@ -736,6 +745,7 @@ pub fn check_files(rel_paths: Vec<str>, contents: Vec<str>) -> TypecheckResult {
             ast: ast_owned,
             scopes: Vec.new(),
             local_map: std.Map.new(),
+            static_str_values: std.Map.new(),
             infer_binds: std.Map.new(),
             builder_elem_tys: std.Map.new(),
             in_contract: false,
@@ -773,9 +783,37 @@ pub fn check_files(rel_paths: Vec<str>, contents: Vec<str>) -> TypecheckResult {
             outcome_err_ty: TypeId { raw: NO_TYPE },
             current_fn_name: "",
             domains_with_invariants: std.Set.new(),
+            secret_exposures: Vec.new(),
+            retry_saw_non_idempotent: false,
         }
         // Check all decl invariants, top-level `let`s, and `fn` bodies in this module.
         check_module_bodies(mut ctx)
+        let mod_ffi: Vec<FfiBindingInfo> = Vec.new()
+        let fbi: u64 = 0u64
+        while fbi < ctx.env.ffi_bindings.len() {
+            if ctx.env.ffi_bindings[fbi].mod_idx == mi.to_u32() {
+                let fb: view FfiBindingInfo = ctx.env.ffi_bindings[fbi]
+                let fbu: Vec<str> = Vec.with_capacity(fb.uses.len())
+                let ui: u64 = 0u64
+                while ui < fb.uses.len() { fbu.push(fb.uses[ui].clone()); ui = ui + 1u64 }
+                mod_ffi.push(FfiBindingInfo {
+                    mod_idx: fb.mod_idx,
+                    name: fb.name.clone(),
+                    via: fb.via.clone(),
+                    access: fb.access.clone(),
+                    has_idempotent: fb.has_idempotent,
+                    idempotent: fb.idempotent,
+                    cancel: fb.cancel.clone(),
+                    retains: fb.retains.clone(),
+                    encode: fb.encode.clone(),
+                    decode: fb.decode.clone(),
+                    timeout: fb.timeout.clone(),
+                    uses: fbu,
+                    has_status_clause: fb.has_status_clause,
+                })
+            }
+            fbi = fbi + 1u64
+        }
         reports.push(ModuleCheckReport {
             name: mname,
             narrowings: ctx.narrowings,
@@ -784,6 +822,8 @@ pub fn check_files(rel_paths: Vec<str>, contents: Vec<str>) -> TypecheckResult {
             fn_effects: ctx.fn_effects,
             fn_fails: ctx.fn_fails,
             top_level_let_order: let_order_copy,
+            secret_exposures: ctx.secret_exposures,
+            ffi_bindings: mod_ffi,
         })
         env = ctx.env
         closed_tbl = ctx.closed_tbl
@@ -988,6 +1028,21 @@ fn check_fn_decl(mut ctx: CheckCtx, f: taut_syntax.FnDecl) {
     while fi < ctx.current_fails.len() { eff_fails.push(ctx.current_fails[fi].clone()); fi = fi + 1u64 }
     ctx.fn_effects.push(FnEffectEntry { name: fname.clone(), uses: eff_uses })
     ctx.fn_fails.push(FnFailsEntry { name: fname.clone(), fails: eff_fails })
+
+    // L1: `export fn` `fails` error payloads must not carry `Secret(a)` (SPEC §5.1).
+    if finfo.is_export {
+        let efi: u64 = 0u64
+        while efi < ctx.current_fails_defs.len() {
+            let err_ty: TypeId = ctx.env.pool.mk_error(ctx.current_fails_defs[efi])
+            match check_secret_in_sink(ctx.env.pool, ctx.env.payloads, err_ty, "error") {
+                Option.Some(code) => {
+                    ctx.diag(code, f.span, "export fn '${fname}' fails with an error type containing Secret data")
+                },
+                Option.None => {},
+            }
+            efi = efi + 1u64
+        }
+    }
 
     ctx.push_scope()
     let p_i: u64 = 0u64
