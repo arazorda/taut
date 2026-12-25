@@ -1,0 +1,550 @@
+/**
+ * Taut Phase 0B — Canonical, Deterministic Contract Lockfile (`taut.contracts.lock`).
+ * Reference specification: SPEC.md (v3.3, Frozen Phase-0 Baseline) §4.4, §4.5.
+ *
+ * Security-first lockfile design:
+ * - Zero `status` lines inside `.tt` source; approval & evidence provenance live solely here.
+ * - Deterministic key-sorted JSON serialization with SHA-256 content hashes.
+ * - Explicitly excludes private helper `uses` sets so private `taut check --fix` propagation
+ *   never churns the lockfile (SPEC §4.5.4).
+ */
+
+import { createHash } from "node:crypto";
+import type {
+  AssuranceLevel,
+  Expr,
+  FnDecl,
+  Realm,
+} from "../../0a-kernel/src/ast.ts";
+import type { CheckedModule, FnSig } from "../../0a-kernel/src/typecheck.ts";
+import { effectiveRealm, formatType } from "../../0a-kernel/src/typecheck.ts";
+import type {
+  DeterminacyReport,
+  FnVerificationReport,
+  ModuleVerificationReport,
+} from "./vcgen.ts";
+
+// ============================================================================
+// Lockfile Schema Types
+// ============================================================================
+
+export type EvidenceStatus =
+  | "Proved"
+  | "ProvedModulo"
+  | "Exhaustive"
+  | "Refuted"
+  | "Unknown"
+  | "ResourceLimit"
+  | "Unchecked";
+
+export type LockDeterminacyStatus =
+  | "Complete"
+  | "Underdetermined"
+  | "Unknown"
+  | "Skipped";
+
+export interface FunctionContractLock {
+  readonly name: string;
+  readonly isPub: boolean;
+  readonly isExport: boolean;
+  readonly isRemote: boolean;
+  readonly isCompleteAnnotated: boolean;
+  readonly uncheckedExport: boolean;
+  readonly realm: Realm;
+  readonly declaredRealm: Realm | null;
+  readonly level: AssuranceLevel;
+  readonly evidence: EvidenceStatus;
+  /** Non-empty when `evidence === "ProvedModulo"` (unverified/assumed transitive deps). */
+  readonly provedModuloDeps: readonly string[];
+  readonly determinacy: LockDeterminacyStatus;
+  /** Explicit `unspecified <field>` waiver identifiers (sorted, deduplicated). */
+  readonly waivers: readonly string[];
+  readonly params: readonly { readonly name: string; readonly positional: boolean; readonly type: string }[];
+  readonly returnType: string;
+  readonly fails: readonly string[];
+  readonly uses: readonly string[];
+  readonly requiresHash: string;
+  readonly ensuresHash: string;
+  readonly signatureHash: string;
+  readonly bodyHash: string;
+  readonly contractHash: string;
+  /** Canonical SMT-LIB2 snapshot of the function's contract (requires + ensures + metadata). */
+  readonly smtSnapshot: string;
+}
+
+export interface ModuleContractLock {
+  readonly moduleName: string;
+  readonly realm: Realm;
+  readonly declaredRealm: Realm | null;
+  readonly level: AssuranceLevel;
+  readonly typesHash: string;
+  readonly invariantsHash: string;
+  readonly functions: Readonly<Record<string, FunctionContractLock>>;
+}
+
+export interface ContractsLockfile {
+  readonly schemaVersion: 1;
+  readonly modules: Readonly<Record<string, ModuleContractLock>>;
+}
+
+export interface LockVerificationInput {
+  readonly checkedModule: CheckedModule;
+  readonly verificationReport?: ModuleVerificationReport | undefined;
+  /** Explicit evidence override per function name (e.g. `ProvedModulo` with deps). */
+  readonly evidenceOverrides?: Readonly<
+    Record<string, { readonly evidence: EvidenceStatus; readonly provedModuloDeps?: readonly string[] | undefined }>
+  > | undefined;
+  /** Optional custom SMT snapshot text per function name. */
+  readonly smtSnapshots?: Readonly<Record<string, string>> | undefined;
+}
+
+// ============================================================================
+// Hashing & Canonical AST Normalization
+// ============================================================================
+
+export function sha256Hex(input: string): string {
+  return createHash("sha256").update(input, "utf8").digest("hex");
+}
+
+/**
+ * Produces a deterministic, span-free canonical string representation of an AST expression
+ * (immune to whitespace/comments/line-number edits so formatting never churns hashes).
+ */
+export function canonicalizeExprAst(expr: Expr): string {
+  switch (expr.kind) {
+    case "IntLitExpr":
+      return `Int(${expr.digits})`;
+    case "DecimalLitExpr":
+      return `Dec(${expr.raw},s=${expr.scale})`;
+    case "FloatLitExpr":
+      return `F64(${expr.raw})`;
+    case "StringLitExpr":
+      return `Str(${JSON.stringify(expr.value)})`;
+    case "MultilineStringLitExpr":
+      return `MStr(${JSON.stringify(expr.value)})`;
+    case "BoolLitExpr":
+      return expr.value ? "Bool(true)" : "Bool(false)";
+    case "UnitExpr":
+      return "Unit";
+    case "UnreachableExpr":
+      return "Unreachable";
+    case "VarExpr":
+      return `Var(${expr.name})`;
+    case "PathExpr":
+      return `Path(${expr.path.segments.map((s) => s.name).join(".")})`;
+    case "ParenExpr":
+      return canonicalizeExprAst(expr.inner);
+    case "UnaryExpr":
+      return `Un(${expr.op},${canonicalizeExprAst(expr.operand)})`;
+    case "BinaryExpr":
+      return `Bin(${expr.op},${canonicalizeExprAst(expr.left)},${canonicalizeExprAst(expr.right)})`;
+    case "PipeExpr":
+      return `Pipe(${canonicalizeExprAst(expr.left)},${canonicalizeExprAst(expr.right)})`;
+    case "FieldExpr":
+      return `Field(${canonicalizeExprAst(expr.target)}.${expr.field.name})`;
+    case "TupleIndexExpr":
+      return `TupIdx(${canonicalizeExprAst(expr.target)}.${expr.index})`;
+    case "IndexExpr":
+      return `Idx(${canonicalizeExprAst(expr.target)},${canonicalizeExprAst(expr.index)})`;
+    case "TupleExpr":
+      return `Tup(${expr.elements.map(canonicalizeExprAst).join(",")})`;
+    case "ArrayExpr":
+      return `Arr(${expr.elements.map(canonicalizeExprAst).join(",")})`;
+    case "RecordLitExpr": {
+      const sp = expr.spread ? `..${canonicalizeExprAst(expr.spread)},` : "";
+      const fs = [...expr.fields]
+        .sort((a, b) => compareStrings(a.name.name, b.name.name))
+        .map((f) => `${f.name.name}:${canonicalizeExprAst(f.value)}`)
+        .join(",");
+      return `Rec{${sp}${fs}}`;
+    }
+    case "StructLitExpr": {
+      const path = expr.path.segments.map((s) => s.name).join(".");
+      const sp = expr.spread ? `..${canonicalizeExprAst(expr.spread)},` : "";
+      const fs = [...expr.fields]
+        .sort((a, b) => compareStrings(a.name.name, b.name.name))
+        .map((f) => `${f.name.name}:${canonicalizeExprAst(f.value)}`)
+        .join(",");
+      return `Struct(${path}){${sp}${fs}}`;
+    }
+    case "CallExpr": {
+      const args = expr.args.map((a) => {
+        if (a.kind === "PositionalArg") return canonicalizeExprAst(a.value);
+        if (a.kind === "NamedArg") return `${a.label.name}:${canonicalizeExprAst(a.value)}`;
+        return `inv(${a.params.map((p) => p.name).join(",")})=>${canonicalizeExprAst(a.body)}`;
+      });
+      return `Call(${canonicalizeExprAst(expr.callee)})(${args.join(",")})`;
+    }
+    case "BlockExpr": {
+      const stmts = expr.stmts.map((s) =>
+        s.kind === "LetStmt"
+          ? `let ${canonicalizePattern(s.pattern)}=${canonicalizeExprAst(s.value)}`
+          : `do ${canonicalizeExprAst(s.expr)}`,
+      );
+      if (expr.tail !== null) stmts.push(canonicalizeExprAst(expr.tail));
+      return `Block{${stmts.join(";")}}`;
+    }
+    case "IfExpr":
+      return `If(${canonicalizeExprAst(expr.condition)},${canonicalizeExprAst(expr.thenBranch)},${expr.elseBranch ? canonicalizeExprAst(expr.elseBranch) : "Unit"})`;
+    case "MatchExpr": {
+      const arms = expr.arms.map(
+        (a) => `${canonicalizePattern(a.pattern)}=>${canonicalizeExprAst(a.body)}`,
+      );
+      return `Match(${canonicalizeExprAst(expr.scrutinee)}){${arms.join(",")}}`;
+    }
+    case "TryExpr": {
+      const arms = expr.arms.map(
+        (a) => `${canonicalizePattern(a.pattern)}=>${canonicalizeExprAst(a.body)}`,
+      );
+      return `Try(${canonicalizeExprAst(expr.body)}){${arms.join(",")}}`;
+    }
+    case "ForExpr":
+      return `For(${canonicalizePattern(expr.pattern)} in ${canonicalizeExprAst(expr.iterable)}){${canonicalizeExprAst(expr.body)}}`;
+    case "FailExpr":
+      return `Fail(${canonicalizeExprAst(expr.error)})`;
+    case "AwaitExpr":
+      return `Await(${canonicalizeExprAst(expr.target)})`;
+    case "TryPropagateExpr":
+      return `TryProp(${canonicalizeExprAst(expr.target)})`;
+    case "LambdaExpr":
+      return `Lam(${expr.params.map((p) => p.name.name).join(",")})=>${canonicalizeExprAst(expr.body)}`;
+  }
+}
+
+function canonicalizePattern(pat: import("../../0a-kernel/src/ast.ts").Pattern): string {
+  switch (pat.kind) {
+    case "WildcardPat":
+      return "_";
+    case "VarPat":
+      return pat.name.name;
+    case "LiteralPat":
+      if (pat.literal.kind === "Bool") return String(pat.literal.value);
+      if (pat.literal.kind === "String") return JSON.stringify(pat.literal.value);
+      return `${pat.literal.negative ? "-" : ""}${pat.literal.raw}`;
+    case "OrPat":
+      return pat.alternatives.map(canonicalizePattern).join("|");
+    case "TuplePat":
+      return `(${pat.elements.map(canonicalizePattern).join(",")})`;
+    case "RecordPat": {
+      const fs = [...pat.fields]
+        .sort((a, b) => compareStrings(a.name.name, b.name.name))
+        .map((f) => `${f.name.name}:${canonicalizePattern(f.pattern)}`);
+      if (pat.hasRest) fs.push("..");
+      return `{${fs.join(",")}}`;
+    }
+    case "ConstructorPat": {
+      const p = pat.path.segments.map((s) => s.name).join(".");
+      if (pat.payload === null) return p;
+      if (pat.payload.kind === "Tuple") {
+        return `${p}(${pat.payload.args.map(canonicalizePattern).join(",")})`;
+      }
+      const fs = [...pat.payload.fields]
+        .sort((a, b) => compareStrings(a.name.name, b.name.name))
+        .map((f) => `${f.name.name}:${canonicalizePattern(f.pattern)}`);
+      if (pat.payload.hasRest) fs.push("..");
+      return `${p}{${fs.join(",")}}`;
+    }
+  }
+}
+
+function compareStrings(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function sortedUnique(items: readonly string[]): string[] {
+  return [...new Set(items)].sort(compareStrings);
+}
+
+// ============================================================================
+// Building Lockfiles from CheckedModule + Optional Verification Reports
+// ============================================================================
+
+function mapEvidenceStatus(report: FnVerificationReport | undefined): EvidenceStatus {
+  if (report === undefined) return "Unchecked";
+  switch (report.status) {
+    case "Proved":
+      return "Proved";
+    case "Refuted":
+      return "Refuted";
+    case "Vacuous":
+      return "Refuted";
+    case "Underdetermined":
+      return "Unknown";
+    case "Unknown":
+      return "Unknown";
+    case "Error":
+      return "Unchecked";
+  }
+}
+
+function mapDeterminacyStatus(det: DeterminacyReport | undefined): LockDeterminacyStatus {
+  if (det === undefined) return "Skipped";
+  return det.status;
+}
+
+function buildFunctionLock(
+  mod: CheckedModule,
+  fnDecl: FnDecl,
+  fnSig: FnSig,
+  report: FnVerificationReport | undefined,
+  override: { readonly evidence: EvidenceStatus; readonly provedModuloDeps?: readonly string[] | undefined } | undefined,
+  customSnapshot: string | undefined,
+): FunctionContractLock {
+  const header = mod.module.header;
+  const effRealm = effectiveRealm(header.realm);
+  const isCompleteAnnotated = fnDecl.attrs.some((a) => a.name.name === "complete");
+  const uncheckedExport = fnDecl.attrs.some((a) => a.name.name === "unchecked_export");
+  const isRemote = fnDecl.modifier === "remote";
+  const waivers = sortedUnique(fnDecl.unspecified.map((u) => u.name));
+
+  const params = fnSig.params.map((p) => ({
+    name: p.name,
+    positional: p.positional,
+    type: formatType(p.type),
+  }));
+  const returnType = formatType(fnSig.returnType);
+  const fails = sortedUnique(fnSig.fails.map((e) => `${e.moduleName}.${e.name}`));
+  const uses = sortedUnique(fnSig.uses);
+
+  const reqCanon = fnDecl.requires.map(canonicalizeExprAst).join(" && ");
+  const ensCanon = fnDecl.ensures.map(canonicalizeExprAst).join(" && ");
+  const bodyCanon = fnDecl.body !== null ? canonicalizeExprAst(fnDecl.body) : "<no-body>";
+
+  const sigCanon = JSON.stringify({
+    name: fnSig.name,
+    params,
+    returnType,
+    fails,
+    uses,
+    whereBounds: [...fnSig.whereBounds.entries()]
+      .sort(([a], [b]) => compareStrings(a, b))
+      .map(([k, v]) => [k, sortedUnique(v)]),
+    isCommutative: fnSig.isCommutative,
+  });
+
+  const requiresHash = sha256Hex(reqCanon);
+  const ensuresHash = sha256Hex(ensCanon);
+  const signatureHash = sha256Hex(sigCanon);
+  const bodyHash = sha256Hex(bodyCanon);
+  const contractHash = sha256Hex(
+    JSON.stringify({
+      signatureHash,
+      requiresHash,
+      ensuresHash,
+      waivers,
+      isCompleteAnnotated,
+      realm: effRealm,
+      isExport: fnDecl.isExport,
+      isRemote,
+      uncheckedExport,
+      level: header.level,
+    }),
+  );
+
+  const evidence = override?.evidence ?? mapEvidenceStatus(report);
+  const provedModuloDeps =
+    evidence === "ProvedModulo" ? sortedUnique(override?.provedModuloDeps ?? []) : [];
+  const determinacy = mapDeterminacyStatus(report?.determinacy);
+
+  const smtSnapshot =
+    customSnapshot ??
+    [
+      `; fn ${mod.iface.moduleName}.${fnSig.name} (${header.level}, realm ${effRealm})`,
+      `; params: ${params.map((p) => `${p.name}: ${p.type}`).join(", ")} -> ${returnType}`,
+      `; fails: {${fails.join(", ")}} uses: {${uses.join(", ")}}`,
+      `; requires: ${reqCanon || "true"}`,
+      `; ensures: ${ensCanon || "true"}`,
+    ].join("\n");
+
+  return {
+    name: fnSig.name,
+    isPub: fnDecl.isPub,
+    isExport: fnDecl.isExport,
+    isRemote,
+    isCompleteAnnotated,
+    uncheckedExport,
+    realm: effRealm,
+    declaredRealm: header.realm,
+    level: header.level,
+    evidence,
+    provedModuloDeps,
+    determinacy,
+    waivers,
+    params,
+    returnType,
+    fails,
+    uses,
+    requiresHash,
+    ensuresHash,
+    signatureHash,
+    bodyHash,
+    contractHash,
+    smtSnapshot,
+  };
+}
+
+function hashModuleTypesAndInvariants(mod: CheckedModule): {
+  readonly typesHash: string;
+  readonly invariantsHash: string;
+} {
+  const typeParts: string[] = [];
+  const invParts: string[] = [];
+
+  for (const [name, dom] of [...mod.iface.domains.entries()].sort(([a], [b]) => compareStrings(a, b))) {
+    typeParts.push(`domain:${name}:${dom.base.kind}:${dom.min}..=${dom.max}`);
+    if (dom.decl.invariants.length > 0) {
+      invParts.push(`domain:${name}:${dom.decl.invariants.map(canonicalizeExprAst).join("&&")}`);
+    }
+  }
+  for (const [name, opq] of [...mod.iface.opaques.entries()].sort(([a], [b]) => compareStrings(a, b))) {
+    typeParts.push(`opaque:${name}(${opq.typeParams.join(",")})=${opq.baseType ? formatType(opq.baseType) : "<foreign>"}`);
+    if (opq.decl.invariants.length > 0) {
+      invParts.push(`opaque:${name}:${opq.decl.invariants.map(canonicalizeExprAst).join("&&")}`);
+    }
+  }
+  for (const [name, st] of [...mod.iface.structs.entries()].sort(([a], [b]) => compareStrings(a, b))) {
+    const fs = st.fieldOrder.map((fn) => `${fn}:${formatType(st.fields.get(fn)!)}`).join(",");
+    typeParts.push(`struct:${name}(${st.typeParams.join(",")}){${fs}}`);
+    if (st.decl.invariants.length > 0) {
+      invParts.push(`struct:${name}:${st.decl.invariants.map(canonicalizeExprAst).join("&&")}`);
+    }
+  }
+  for (const [name, adt] of [...mod.iface.adts.entries()].sort(([a], [b]) => compareStrings(a, b))) {
+    const vs = [...adt.variants.entries()]
+      .sort(([a], [b]) => compareStrings(a, b))
+      .map(([vn, sh]) => {
+        if (sh.kind === "Nullary") return vn;
+        if (sh.kind === "Tuple") return `${vn}(${sh.types.map(formatType).join(",")})`;
+        const fs = [...sh.fields.entries()]
+          .sort(([a], [b]) => compareStrings(a, b))
+          .map(([fk, fv]) => `${fk}:${formatType(fv)}`)
+          .join(",");
+        return `${vn}{${fs}}`;
+      })
+      .join("|");
+    typeParts.push(`type:${adt.isOpen ? "open:" : ""}${name}(${adt.typeParams.join(",")})=${vs}`);
+  }
+  for (const [name, err] of [...mod.iface.errors.entries()].sort(([a], [b]) => compareStrings(a, b))) {
+    const vs = [...err.variants.entries()]
+      .sort(([a], [b]) => compareStrings(a, b))
+      .map(([vn, sh]) => {
+        if (sh.kind === "Nullary") return vn;
+        if (sh.kind === "Tuple") return `${vn}(${sh.types.map(formatType).join(",")})`;
+        const fs = [...sh.fields.entries()]
+          .sort(([a], [b]) => compareStrings(a, b))
+          .map(([fk, fv]) => `${fk}:${formatType(fv)}`)
+          .join(",");
+        return `${vn}{${fs}}`;
+      })
+      .join("|");
+    typeParts.push(`error:${name}=${vs}`);
+  }
+
+  return {
+    typesHash: sha256Hex(typeParts.join("\n")),
+    invariantsHash: sha256Hex(invParts.join("\n")),
+  };
+}
+
+/** Builds a `ModuleContractLock` for a single checked module (excluding private helper `uses` churn). */
+export function buildModuleLock(input: LockVerificationInput): ModuleContractLock {
+  const { checkedModule, verificationReport, evidenceOverrides, smtSnapshots } = input;
+  const header = checkedModule.module.header;
+  const reportsByFn = new Map<string, FnVerificationReport>();
+  if (verificationReport !== undefined) {
+    for (const r of verificationReport.functions) {
+      reportsByFn.set(r.fnName, r);
+    }
+  }
+
+  const { typesHash, invariantsHash } = hashModuleTypesAndInvariants(checkedModule);
+  const fnEntries: [string, FunctionContractLock][] = [];
+
+  for (const decl of checkedModule.module.decls) {
+    if (decl.kind !== "FnDecl") continue;
+    // Exclude private helper functions from the public contract lockfile so private
+    // `taut check --fix` capability propagation never churns `taut.contracts.lock` (SPEC §4.5.4)!
+    if (!decl.isPub && !decl.isExport && decl.modifier !== "remote") continue;
+    const sig = checkedModule.fnSigs.get(decl);
+    if (sig === undefined) continue;
+    const lock = buildFunctionLock(
+      checkedModule,
+      decl,
+      sig,
+      reportsByFn.get(decl.name.name),
+      evidenceOverrides?.[decl.name.name],
+      smtSnapshots?.[decl.name.name],
+    );
+    fnEntries.push([lock.name, lock]);
+  }
+
+  fnEntries.sort(([a], [b]) => compareStrings(a, b));
+  const functions: Record<string, FunctionContractLock> = {};
+  for (const [name, lock] of fnEntries) {
+    functions[name] = lock;
+  }
+
+  return {
+    moduleName: checkedModule.iface.moduleName,
+    realm: effectiveRealm(header.realm),
+    declaredRealm: header.realm,
+    level: header.level,
+    typesHash,
+    invariantsHash,
+    functions,
+  };
+}
+
+/** Builds a full deterministic `ContractsLockfile` from one or more modules. */
+export function buildLockfile(inputs: readonly LockVerificationInput[]): ContractsLockfile {
+  const modLocks = inputs.map(buildModuleLock).sort((a, b) => compareStrings(a.moduleName, b.moduleName));
+  const modules: Record<string, ModuleContractLock> = {};
+  for (const m of modLocks) {
+    modules[m.moduleName] = m;
+  }
+  return {
+    schemaVersion: 1,
+    modules,
+  };
+}
+
+// ============================================================================
+// Canonical Serialization & Parsing (100% Round-Trip Deterministic)
+// ============================================================================
+
+function canonicalizeJsonValue(value: unknown): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(canonicalizeJsonValue);
+  const obj = value as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(obj).sort(compareStrings)) {
+    out[key] = canonicalizeJsonValue(obj[key]);
+  }
+  return out;
+}
+
+/** Serializes a `ContractsLockfile` deterministically with sorted keys and trailing newline. */
+export function serializeLockfile(lockfile: ContractsLockfile): string {
+  return `${JSON.stringify(canonicalizeJsonValue(lockfile), null, 2)}\n`;
+}
+
+/** Computes a deterministic SHA-256 digest of the entire lockfile. */
+export function hashLockfile(lockfile: ContractsLockfile): string {
+  return sha256Hex(serializeLockfile(lockfile));
+}
+
+/** Parses and structurally validates a `taut.contracts.lock` JSON string. */
+export function parseLockfile(raw: string): ContractsLockfile {
+  const parsed: unknown = JSON.parse(raw);
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Invalid taut.contracts.lock: root must be a JSON object");
+  }
+  const root = parsed as Record<string, unknown>;
+  if (root["schemaVersion"] !== 1) {
+    throw new Error(`Unsupported taut.contracts.lock schemaVersion: ${String(root["schemaVersion"])}`);
+  }
+  if (root["modules"] === null || typeof root["modules"] !== "object" || Array.isArray(root["modules"])) {
+    throw new Error("Invalid taut.contracts.lock: 'modules' must be an object");
+  }
+  return parsed as ContractsLockfile;
+}

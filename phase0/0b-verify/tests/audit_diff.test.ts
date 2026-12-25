@@ -1,0 +1,626 @@
+/**
+ * Taut Phase 0B — Tests for `taut.contracts.lock` (`lockfile.ts`) and
+ * Z3 5.5.0 Semantic Contract Differ (`audit_diff.ts`).
+ * Reference specification: SPEC.md (v3.3, Frozen Phase-0 Baseline) §4.4, §4.5.
+ */
+
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { parseModule } from "../../0a-kernel/src/parser.ts";
+import { typecheckModule } from "../../0a-kernel/src/typecheck.ts";
+import { verifyModule } from "../src/vcgen.ts";
+import {
+  buildLockfile,
+  hashLockfile,
+  parseLockfile,
+  serializeLockfile,
+} from "../src/lockfile.ts";
+import { diffContracts, diffLockfilesMetadata } from "../src/audit_diff.ts";
+
+function compile(src: string) {
+  return typecheckModule(parseModule(src));
+}
+
+describe("taut.contracts.lock determinism & metadata", () => {
+  test("round-trips deterministically and excludes private helper uses churn", async () => {
+    const srcA = `
+module Billing.Fee
+level L3
+realm server
+
+fn private_helper(x: Int) -> Int
+  requires x >= 0 && x <= 1000
+  ensures match outcome {
+    Ok(r) => r == x + 1,
+    Fail(_) => false,
+  }
+= { x + 1 }
+
+@complete
+pub fn fee(amount: Int) -> Int
+  requires amount >= 0 && amount <= 1000
+  ensures match outcome {
+    Ok(r) => r == amount + 1,
+    Fail(_) => false,
+  }
+= {
+  private_helper(x: amount)
+}
+`;
+    const srcB = `
+module Billing.Fee
+level L3
+realm server
+
+fn private_helper(x: Int) -> Int uses { Clock } = { x + 1 }
+
+@complete
+pub fn fee(amount: Int) -> Int
+  requires amount >= 0 && amount <= 1000
+  ensures match outcome {
+    Ok(r) => r == amount + 1,
+    Fail(_) => false,
+  }
+= {
+  amount + 1
+}
+`;
+    const modA = compile(srcA);
+    const modB = compile(srcB);
+    const repA = await verifyModule(modA);
+    const repB = await verifyModule(modB);
+
+    const lockA = buildLockfile([{ checkedModule: modA, verificationReport: repA }]);
+    const lockB = buildLockfile([{ checkedModule: modB, verificationReport: repB }]);
+
+    const ser1 = serializeLockfile(lockA);
+    const parsed = parseLockfile(ser1);
+    const ser2 = serializeLockfile(parsed);
+    expect(ser2).toBe(ser1);
+    expect(hashLockfile(parsed)).toBe(hashLockfile(lockA));
+
+    // Private helper is excluded from lockfile so its `uses` change never churns contractHash
+    expect(Object.keys(lockA.modules["Billing.Fee"]!.functions)).toEqual(["fee"]);
+    expect(lockA.modules["Billing.Fee"]!.functions["fee"]!.contractHash).toBe(
+      lockB.modules["Billing.Fee"]!.functions["fee"]!.contractHash,
+    );
+    expect(lockA.modules["Billing.Fee"]!.functions["fee"]!.evidence).toBe("Proved");
+    expect(lockA.modules["Billing.Fee"]!.functions["fee"]!.determinacy).toBe("Complete");
+  });
+});
+
+describe("Z3 5.5.0 semantic audit --diff (SPEC §4.5.4)", () => {
+  test("auto-approves Equivalent contract refactor with proved full-outcome determinacy", async () => {
+    const oldMod = compile(`
+module Pay.Calc
+level L3
+realm server
+
+@complete
+pub fn total(price: Int, qty: Int) -> Int
+  requires price >= 0 && price <= 100 && qty >= 0 && qty <= 10
+  ensures match outcome {
+    Ok(r) => r == price + qty,
+    Fail(_) => false,
+  }
+= {
+  price + qty
+}
+`);
+    const newMod = compile(`
+module Pay.Calc
+level L3
+realm server
+
+@complete
+pub fn total(price: Int, qty: Int) -> Int
+  requires qty >= 0 && price >= 0 && qty <= 10 && price <= 100
+  ensures match outcome {
+    Ok(r) => r == qty + price,
+    Fail(_) => false,
+  }
+= {
+  let sum = qty + price
+  sum
+}
+`);
+    const oldRep = await verifyModule(oldMod);
+    const newRep = await verifyModule(newMod);
+    expect(oldRep.allProved).toBe(true);
+    expect(newRep.allProved).toBe(true);
+
+    const diff = await diffContracts(
+      { checkedModule: oldMod, verificationReport: oldRep },
+      { checkedModule: newMod, verificationReport: newRep },
+    );
+    expect(diff.verdict).toBe("AUTO-APPROVED");
+    expect(diff.functions[0]!.preconditionRelation).toBe("Equivalent");
+    expect(diff.functions[0]!.postconditionRelation).toBe("Equivalent");
+    expect(diff.functions[0]!.blockReasons).toEqual([]);
+    expect(diff.functions[0]!.summary).toContain("[AUTO-APPROVED]");
+  });
+
+  test("blocks DomainWidened when an RBAC/spending-cap guard is removed", async () => {
+    const oldMod = compile(`
+module Auth.Payout
+level L3
+realm server
+
+@complete
+pub fn payout(approved: Bool, amount: Int, limit: Int) -> Int
+  requires approved && amount <= limit && amount > 0 && limit <= 10000
+  ensures match outcome {
+    Ok(r) => r == amount,
+    Fail(_) => false,
+  }
+= {
+  amount
+}
+`);
+    const newMod = compile(`
+module Auth.Payout
+level L3
+realm server
+
+@complete
+pub fn payout(approved: Bool, amount: Int, limit: Int) -> Int
+  requires amount > 0 && limit <= 10000 && amount <= 10000
+  ensures match outcome {
+    Ok(r) => r == amount,
+    Fail(_) => false,
+  }
+= {
+  amount
+}
+`);
+    const oldRep = await verifyModule(oldMod);
+    const newRep = await verifyModule(newMod);
+
+    const diff = await diffContracts(
+      { checkedModule: oldMod, verificationReport: oldRep },
+      { checkedModule: newMod, verificationReport: newRep },
+    );
+    expect(diff.verdict).toBe("BLOCKED");
+    expect(diff.functions[0]!.preconditionRelation).toBe("DomainWidened");
+    expect(diff.functions[0]!.blockReasons).toContain("DomainWidened");
+    expect(diff.functions[0]!.summary).toContain("DomainWidened");
+  });
+
+  test("blocks PostconditionWeakened and StrictStrengthening (never auto-approves either)", async () => {
+    const baseMod = compile(`
+module Math.Bound
+level L3
+realm shared
+
+pub fn clamp_pos(x: Int) -> Int
+  requires x >= 0 && x <= 100
+  ensures match outcome {
+    Ok(r) => r >= 0 && r <= x,
+    Fail(_) => false,
+  }
+= { x }
+`);
+    const weakMod = compile(`
+module Math.Bound
+level L3
+realm shared
+
+pub fn clamp_pos(x: Int) -> Int
+  requires x >= 0 && x <= 100
+  ensures match outcome {
+    Ok(r) => r >= 0 && r <= 100,
+    Fail(_) => false,
+  }
+= { x }
+`);
+    const strongMod = compile(`
+module Math.Bound
+level L3
+realm shared
+
+pub fn clamp_pos(x: Int) -> Int
+  requires x >= 0 && x <= 100
+  ensures match outcome {
+    Ok(r) => r == x,
+    Fail(_) => false,
+  }
+= { x }
+`);
+    const [rBase, rWeak, rStrong] = await Promise.all([
+      verifyModule(baseMod),
+      verifyModule(weakMod),
+      verifyModule(strongMod),
+    ]);
+
+    const weakDiff = await diffContracts(
+      { checkedModule: baseMod, verificationReport: rBase },
+      { checkedModule: weakMod, verificationReport: rWeak },
+    );
+    expect(weakDiff.verdict).toBe("BLOCKED");
+    expect(weakDiff.functions[0]!.postconditionRelation).toBe("Weakened");
+    expect(weakDiff.functions[0]!.blockReasons).toContain("PostconditionWeakened");
+
+    const strongDiff = await diffContracts(
+      { checkedModule: baseMod, verificationReport: rBase },
+      { checkedModule: strongMod, verificationReport: rStrong },
+    );
+    expect(strongDiff.verdict).toBe("BLOCKED");
+    expect(strongDiff.functions[0]!.postconditionRelation).toBe("StrictStrengthening");
+    expect(strongDiff.functions[0]!.blockReasons).toContain("StrictStrengthening");
+  });
+
+  test("blocks UnderdeterminedBodyChange when a partial-contract body changes", async () => {
+    const oldMod = compile(`
+module Cap.Fee
+level L3
+realm server
+
+pub fn fee(cap: Int) -> Int
+  requires cap >= 0 && cap <= 100
+  ensures match outcome {
+    Ok(result) => result >= 0 && result <= cap,
+    Fail(_) => false,
+  }
+= {
+  cap
+}
+`);
+    const newMod = compile(`
+module Cap.Fee
+level L3
+realm server
+
+pub fn fee(cap: Int) -> Int
+  requires cap >= 0 && cap <= 100
+  ensures match outcome {
+    Ok(result) => result >= 0 && result <= cap,
+    Fail(_) => false,
+  }
+= {
+  0
+}
+`);
+    const oldRep = await verifyModule(oldMod);
+    const newRep = await verifyModule(newMod);
+    expect(newRep.functions[0]!.determinacy.status).toBe("Underdetermined");
+
+    const diff = await diffContracts(
+      { checkedModule: oldMod, verificationReport: oldRep },
+      { checkedModule: newMod, verificationReport: newRep },
+    );
+    expect(diff.verdict).toBe("BLOCKED");
+    expect(diff.functions[0]!.blockReasons).toContain("UnderdeterminedBodyChange");
+  });
+
+  test("blocks RealmWidened, ExposureIncreased, LevelDowngraded, EvidenceDowngraded (Proved -> ProvedModulo), and WaiverAdded", async () => {
+    const oldMod = compile(`
+module Sec.Gate
+level L3
+realm server
+
+@complete
+pub fn check_val(x: Int) -> Int
+  requires x >= 0 && x <= 10
+  ensures match outcome {
+    Ok(r) => r == x,
+    Fail(_) => false,
+  }
+= { x }
+`);
+    const oldRep = await verifyModule(oldMod);
+
+    // 1. realm server -> shared
+    const sharedMod = compile(`
+module Sec.Gate
+level L3
+realm shared
+
+@complete
+pub fn check_val(x: Int) -> Int
+  requires x >= 0 && x <= 10
+  ensures match outcome {
+    Ok(r) => r == x,
+    Fail(_) => false,
+  }
+= { x }
+`);
+    const sharedRep = await verifyModule(sharedMod);
+    const realmDiff = await diffContracts(
+      { checkedModule: oldMod, verificationReport: oldRep },
+      { checkedModule: sharedMod, verificationReport: sharedRep },
+    );
+    expect(realmDiff.verdict).toBe("BLOCKED");
+    expect(realmDiff.functions[0]!.blockReasons).toContain("RealmWidened");
+
+    // 2. adding `export`
+    const exportMod = compile(`
+module Sec.Gate
+level L3
+realm server
+
+@complete
+pub export fn check_val(x: Int) -> Int
+  requires x >= 0 && x <= 10
+  ensures match outcome {
+    Ok(r) => r == x,
+    Fail(_) => false,
+  }
+= { x }
+`);
+    const exportRep = await verifyModule(exportMod);
+    const expDiff = await diffContracts(
+      { checkedModule: oldMod, verificationReport: oldRep },
+      { checkedModule: exportMod, verificationReport: exportRep },
+    );
+    expect(expDiff.verdict).toBe("BLOCKED");
+    expect(expDiff.functions[0]!.blockReasons).toContain("ExposureIncreased");
+
+    // 3. downgrading L3 -> L0
+    const l0Mod = compile(`
+module Sec.Gate
+level L0
+realm server
+
+@complete
+pub fn check_val(x: Int) -> Int
+  requires x >= 0 && x <= 10
+  ensures match outcome {
+    Ok(r) => r == x,
+    Fail(_) => false,
+  }
+= { x }
+`);
+    const l0Rep = await verifyModule(l0Mod);
+    const levelDiff = await diffContracts(
+      { checkedModule: oldMod, verificationReport: oldRep },
+      { checkedModule: l0Mod, verificationReport: l0Rep },
+    );
+    expect(levelDiff.verdict).toBe("BLOCKED");
+    expect(levelDiff.functions[0]!.blockReasons).toContain("LevelDowngraded");
+
+    // 4. downgrading evidence Proved -> ProvedModulo
+    const modDiff = await diffContracts(
+      { checkedModule: oldMod, verificationReport: oldRep },
+      {
+        checkedModule: oldMod,
+        verificationReport: oldRep,
+        evidenceOverrides: {
+          check_val: { evidence: "ProvedModulo", provedModuloDeps: ["assume:external_rate"] },
+        },
+      },
+    );
+    expect(modDiff.verdict).toBe("BLOCKED");
+    expect(modDiff.functions[0]!.blockReasons).toContain("EvidenceDowngraded");
+
+    // 5. Adding an `unspecified` waiver
+    const oldLf = buildLockfile([{ checkedModule: oldMod, verificationReport: oldRep }]);
+    const waivedBase = buildLockfile([{ checkedModule: oldMod, verificationReport: oldRep }]);
+    const waivedLock = {
+      ...waivedBase.modules["Sec.Gate"]!,
+      functions: {
+        ...waivedBase.modules["Sec.Gate"]!.functions,
+        check_val: {
+          ...waivedBase.modules["Sec.Gate"]!.functions["check_val"]!,
+          waivers: ["trace_id"],
+        },
+      },
+    };
+    const waiverDiff = await diffContracts(
+      { checkedModule: oldMod, verificationReport: oldRep },
+      { checkedModule: oldMod, verificationReport: oldRep, lock: waivedLock },
+    );
+    expect(waiverDiff.verdict).toBe("BLOCKED");
+    expect(waiverDiff.functions[0]!.blockReasons).toContain("WaiverAdded");
+
+    // 6. Fast metadata-only diff agrees with all blocks
+    const newLf = buildLockfile([
+      {
+        checkedModule: exportMod,
+        verificationReport: exportRep,
+        evidenceOverrides: {
+          check_val: { evidence: "ProvedModulo", provedModuloDeps: ["assume:x"] },
+        },
+      },
+    ]);
+    const metaFindings = diffLockfilesMetadata(oldLf, newLf);
+    expect(metaFindings).toHaveLength(1);
+    expect(metaFindings[0]!.blockReasons).toContain("ExposureIncreased");
+    expect(metaFindings[0]!.blockReasons).toContain("EvidenceDowngraded");
+  });
+
+  test("regressions for #87 (B1–B5): L0/Unchecked/ProvedModulo gating, domain Cap.max widening, fails shrink, Decimal.mul_int, invoice.tt self-diff, removed module", async () => {
+    // B1: L0 / L3 Unchecked / ProvedModulo growing deps MUST be BLOCKED!
+    const l0 = compile(`
+module Gate.B1
+level L0
+realm server
+@complete
+pub fn id(x: Int) -> Int
+  requires x >= 0 && x <= 10
+  ensures match outcome { Ok(r) => r == x, Fail(_) => false, }
+= { x }
+`);
+    const l0Diff = await diffContracts({ checkedModule: l0 }, { checkedModule: l0 });
+    expect(l0Diff.verdict).toBe("BLOCKED");
+    expect(l0Diff.functions[0]!.blockReasons).toContain("LevelNotL3");
+    expect(l0Diff.functions[0]!.blockReasons).toContain("EvidenceNotProved");
+
+    const l3 = compile(`
+module Gate.B1
+level L3
+realm server
+@complete
+pub fn id(x: Int) -> Int
+  requires x >= 0 && x <= 10
+  ensures match outcome { Ok(r) => r == x, Fail(_) => false, }
+= { x }
+`);
+    const l3Rep = await verifyModule(l3);
+    const l3Unchecked = await diffContracts({ checkedModule: l3 }, { checkedModule: l3 });
+    expect(l3Unchecked.verdict).toBe("BLOCKED");
+    expect(l3Unchecked.functions[0]!.blockReasons).toContain("EvidenceNotProved");
+
+    const pmGrow = await diffContracts(
+      {
+        checkedModule: l3,
+        verificationReport: l3Rep,
+        evidenceOverrides: { id: { evidence: "ProvedModulo", provedModuloDeps: ["a"] } },
+      },
+      {
+        checkedModule: l3,
+        verificationReport: l3Rep,
+        evidenceOverrides: { id: { evidence: "ProvedModulo", provedModuloDeps: ["a", "b"] } },
+      },
+    );
+    expect(pmGrow.verdict).toBe("BLOCKED");
+    expect(pmGrow.functions[0]!.blockReasons).toContain("TrustIncreased");
+    expect(pmGrow.functions[0]!.blockReasons).toContain("EvidenceNotProved");
+
+    // B2: Domain bound widening `Cap 0..=100 -> 0..=200` with `requires x <= Cap.max` MUST be BLOCKED!
+    const cap100 = compile(`
+module Gate.Cap
+level L3
+realm server
+pub domain Cap = Int in 0..=100
+@complete
+pub fn charge(x: Cap) -> Cap
+  requires x >= 0 && x <= Cap.max
+  ensures match outcome { Ok(r) => r == x, Fail(_) => false, }
+= { x }
+`);
+    const cap200 = compile(`
+module Gate.Cap
+level L3
+realm server
+pub domain Cap = Int in 0..=200
+@complete
+pub fn charge(x: Cap) -> Cap
+  requires x >= 0 && x <= Cap.max
+  ensures match outcome { Ok(r) => r == x, Fail(_) => false, }
+= { x }
+`);
+    const [rCap100, rCap200] = await Promise.all([verifyModule(cap100), verifyModule(cap200)]);
+    const capDiff = await diffContracts(
+      { checkedModule: cap100, verificationReport: rCap100 },
+      { checkedModule: cap200, verificationReport: rCap200 },
+    );
+    expect(capDiff.verdict).toBe("BLOCKED");
+    expect(capDiff.functions[0]!.blockReasons).toContain("TypesChanged");
+    expect(capDiff.functions[0]!.preconditionRelation).toBe("DomainWidened");
+
+    // B3: Shrinking `fails E -> {}` must NOT crash Z3 with recognizer sort mismatch!
+    const withFail = compile(`
+module Gate.Shrink
+level L3
+realm server
+pub error E = | Bad
+@complete
+pub fn op(x: Int) -> Int
+  fails E
+  requires x >= 0 && x <= 10
+  ensures match outcome { Ok(r) => r == x, Fail(_) => false, }
+= { x }
+`);
+    const noFail = compile(`
+module Gate.Shrink
+level L3
+realm server
+pub error E = | Bad
+@complete
+pub fn op(x: Int) -> Int
+  requires x >= 0 && x <= 10
+  ensures match outcome { Ok(r) => r == x, Fail(_) => false, }
+= { x }
+`);
+    const [rWf, rNf] = await Promise.all([verifyModule(withFail), verifyModule(noFail)]);
+    const shrinkDiff = await diffContracts(
+      { checkedModule: withFail, verificationReport: rWf },
+      { checkedModule: noFail, verificationReport: rNf },
+    );
+    expect(shrinkDiff.verdict).toBe("AUTO-APPROVED");
+    expect(shrinkDiff.functions[0]!.postconditionRelation).toBe("Equivalent");
+
+    // B4: Decimal.mul_int(a, 2) == a + a is Equivalent in Z3!
+    const decMul = compile(`
+module Gate.Dec
+level L3
+realm server
+import Core.Decimal
+@complete
+pub fn dbl(a: Decimal53(2)) -> Decimal53(2)
+  requires a >= 0.00d && a <= 100.00d
+  ensures match outcome { Ok(r) => r == Decimal.mul_int(a, 2), Fail(_) => false, }
+= { Decimal.mul_int(a, 2) }
+`);
+    const decAdd = compile(`
+module Gate.Dec
+level L3
+realm server
+@complete
+pub fn dbl(a: Decimal53(2)) -> Decimal53(2)
+  requires a >= 0.00d && a <= 100.00d
+  ensures match outcome { Ok(r) => r == a + a, Fail(_) => false, }
+= { a + a }
+`);
+    const [rDm, rDa] = await Promise.all([verifyModule(decMul), verifyModule(decAdd)]);
+    const decDiff = await diffContracts(
+      { checkedModule: decMul, verificationReport: rDm },
+      { checkedModule: decAdd, verificationReport: rDa },
+    );
+    expect(decDiff.verdict).toBe("AUTO-APPROVED");
+    expect(decDiff.functions[0]!.postconditionRelation).toBe("Equivalent");
+
+    // B4: Real `invoice.tt` self-diff is AUTO-APPROVED!
+    const invSrc = readFileSync(resolve(import.meta.dir, "../cores/invoice.tt"), "utf8");
+    const invMod = compile(invSrc);
+    const invRep = await verifyModule(invMod);
+    expect(invRep.allProved).toBe(true);
+    const invDiff = await diffContracts(
+      { checkedModule: invMod, verificationReport: invRep },
+      { checkedModule: invMod, verificationReport: invRep },
+    );
+    expect(invDiff.verdict).toBe("AUTO-APPROVED");
+
+    // B5: Removed/added entire module in `diffLockfilesMetadata` emits FunctionRemoved/FunctionAdded
+    const lfCap = buildLockfile([{ checkedModule: cap100, verificationReport: rCap100 }]);
+    const lfEmpty = buildLockfile([]);
+    const delFindings = diffLockfilesMetadata(lfCap, lfEmpty);
+    expect(delFindings).toHaveLength(1);
+    expect(delFindings[0]!.blockReasons).toContain("FunctionRemoved");
+    const addFindings = diffLockfilesMetadata(lfEmpty, lfCap);
+    expect(addFindings).toHaveLength(1);
+    expect(addFindings[0]!.blockReasons).toContain("FunctionAdded");
+
+    // M2: Struct invariant change blocks diff
+    const stOld = compile(`
+module Gate.St
+level L3
+realm server
+pub struct S { x: Int, }
+  invariant self.x >= 0
+@complete
+pub fn get_x(s: S) -> Int
+  ensures match outcome { Ok(r) => r == s.x, Fail(_) => false, }
+= { s.x }
+`);
+    const stNew = compile(`
+module Gate.St
+level L3
+realm server
+pub struct S { x: Int, }
+  invariant self.x >= 1
+@complete
+pub fn get_x(s: S) -> Int
+  ensures match outcome { Ok(r) => r == s.x, Fail(_) => false, }
+= { s.x }
+`);
+    const [rStOld, rStNew] = await Promise.all([verifyModule(stOld), verifyModule(stNew)]);
+    const stDiff = await diffContracts(
+      { checkedModule: stOld, verificationReport: rStOld },
+      { checkedModule: stNew, verificationReport: rStNew },
+    );
+    expect(stDiff.verdict).toBe("BLOCKED");
+    expect(stDiff.functions[0]!.blockReasons).toContain("InvariantChanged");
+  });
+});
