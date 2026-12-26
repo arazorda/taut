@@ -228,7 +228,7 @@ interface GenProg {
 function genProgram(idx: number, rng: Rng): GenProg {
   const modName = `Fuzz.P${idx}`;
   const hdr = `module ${modName}\nlevel L3\nrealm shared\nimport Core.Array\nimport Core.Decimal\n\n`;
-  const fam = idx % 48;
+  const fam = idx % 49;
 
   switch (fam) {
     case 0: {
@@ -982,7 +982,7 @@ pub export fn main(n: Int) -> Int
               : `${h46}pub export fn main(n: Int) -> Int uses {} = (n |> Int.div_euclid(rhs: 2)) + (n |> Int.rem_euclid(rhs: 3))\n`;
       return { family: "shared-ctor-err-union-piped-c82", modName, src, args: [vInt(n)] };
     }
-    default: {
+    case 47: {
       // Family 48: annotated let/return, Array.{map,fold,slice}, ArrayBuilder.push, and depth-2 SSOT nesting (Opus V2–V5, Astra C83-4..C83-8)
       const n = rng.pick([3, 6]);
       const k = rng.int(0, 8);
@@ -1005,6 +1005,28 @@ pub export fn main(n: Int) -> Int
                       ? `let _x = (WrapR.WR { f: { ..r, a: q + q } }, 1)\n  99`
                       : `let _z = [RC { v: (q, n) }, RC { v: (q + q, 1 / (n - n)) }]\n  1`;
       return { family: "ssot-depth2-builtins-c84", modName, src: `${h47}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let rx = { x: q }\n  ${body}\n}\n`, args: [vInt(n)] };
+    }
+    default: {
+      // Family 49: contract & invariant `Array.contains` (literals, arithmetic, tuples, domains, piped/paren, opaque OB)
+      const n = rng.pick([2, 5, 6]);
+      const k = rng.int(0, 7);
+      const h48 = `${hdr}pub domain D = Int in 0..=10\npub opaque type Ev = Int\n  invariant Array.contains([2, 4, 6], self)\npub opaque type NoZ = Array(Int)\n  invariant !Array.contains(self, 0)\npub opaque type OB = Bool\nfn mk_ev(x: Int) -> Ev = x\nfn mk_noz(xs: Array(Int)) -> NoZ = xs\n`;
+      const src = k === 0
+        ? `${h48}pub export fn main(n: Int) -> Int uses {} = {\n  let _e = mk_ev(x: n)\n  n\n}\n`
+        : k === 1
+          ? `${h48}pub export fn main(n: Int) -> Int uses {} = {\n  let _z = mk_noz(xs: if n == 5 { [0] } else { [1, n] })\n  n\n}\n`
+          : k === 2
+            ? `${h48}fn chk(n: Int) -> Int\n  requires Array.contains([1, 2, 6], n)\n  = n\npub export fn main(n: Int) -> Int uses {} = chk(n: n)\n`
+            : k === 3
+              ? `${h48}fn chk(xs: Array(Int), n: Int) -> Int\n  requires Array.contains(xs, n * 2)\n  = n\npub export fn main(n: Int) -> Int uses {} = chk(xs: [4, 12], n: n)\n`
+              : k === 4
+                ? `${h48}fn chk(n: Int) -> Int\n  requires ([(2, 1), (6, 1)] |> Array.contains((n, 1)))\n  = n\npub export fn main(n: Int) -> Int uses {} = chk(n: n)\n`
+                : k === 5
+                  ? `${h48}fn chk(n: Int) -> Int\n  requires { let f: fn(Array(Int), Int) -> Bool = Array.contains\n    f([2, 6], n) }\n  = n\npub export fn main(n: Int) -> Int uses {} = chk(n: n)\n`
+                  : k === 6
+                    ? `${h48}fn chk(n: Int) -> Int\n  requires { let b: OB = true\n    Array.contains([true], b) }\n  = n\npub export fn main(n: Int) -> Int uses {} = chk(n: n)\n`
+                    : `${h48}fn chk(n: Int) -> Int\n  requires { let b: OB = true\n    (Array.contains)([b], true) }\n  = n\npub export fn main(n: Int) -> Int uses {} = chk(n: n)\n`;
+      return { family: "contract-contains-c90", modName, src, args: [vInt(n)] };
     }
   }
 }

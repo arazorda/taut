@@ -39,6 +39,7 @@ pub enum TrapKind {
     MalformedText,
     Unreachable,
     TypeError,
+    ContractTypeMismatch,
     NonFiniteFloat,
     StackOverflow,
     Internal,
@@ -59,10 +60,11 @@ pub fn TrapKind.as_str(k: TrapKind) -> str {
         TrapKind.PostconditionFailed => "PostconditionFailed",
         TrapKind.ArrayBounds => "ArrayBounds",
         TrapKind.ArrayLengthOverflow => "ArrayLengthOverflow",
-        TrapKind.BuilderClosed => "BuilderClosed",
+        TrapKind.BuilderClosed => "BuilderFinished",
         TrapKind.MalformedText => "MalformedText",
         TrapKind.Unreachable => "Unreachable",
         TrapKind.TypeError => "TypeError",
+        TrapKind.ContractTypeMismatch => "ContractTypeMismatch",
         TrapKind.NonFiniteFloat => "NonFiniteFloat",
         TrapKind.StackOverflow => "StackOverflow",
         TrapKind.Internal => "Internal",
@@ -407,6 +409,137 @@ fn ids_eq(vp: ValPool, a: ValRange, b: ValRange, in_contract: bool) -> bool {
         i = i + 1u32
     }
     true
+}
+
+/// Structural value equality matching Phase 0A `valuesEqualCore` semantics (trapping
+/// `ContractTypeMismatch` when comparing promoted numeric and non-numeric values in contracts).
+fn fields_eq_checked(vp: ValPool, a: ValRange, b: ValRange, in_contract: bool) -> bool fails { InterpTrap } {
+    if a.len != b.len { return false }
+    let i: u32 = 0u32
+    while i < a.len {
+        let fa: view ValField = vp.fields[(a.start + i).to_u64()]
+        let fb: view ValField = vp.fields[(b.start + i).to_u64()]
+        if fa.name != fb.name { return false }
+        if !val_eq_checked(vp, fa.val, fb.val, in_contract)? { return false }
+        i = i + 1u32
+    }
+    true
+}
+
+fn ids_eq_checked(vp: ValPool, a: ValRange, b: ValRange, in_contract: bool) -> bool fails { InterpTrap } {
+    if a.len != b.len { return false }
+    let i: u32 = 0u32
+    while i < a.len {
+        if !val_eq_checked(vp, vp.id_at(a, i), vp.id_at(b, i), in_contract)? { return false }
+        i = i + 1u32
+    }
+    true
+}
+
+pub fn val_eq_checked(vp: ValPool, a: ValId, b: ValId, in_contract: bool) -> bool fails { InterpTrap } {
+    if a.raw == b.raw {
+        match vp.vals[a.raw.to_u64()] {
+            Value.Float64 { val } => return val == val,
+            _ => return true,
+        }
+    }
+    if in_contract {
+        let ma_i = val_as_math_int(vp, a)
+        let mb_i = val_as_math_int(vp, b)
+        let ma_d = val_as_math_dec(vp, a)
+        let mb_d = val_as_math_dec(vp, b)
+        let a_num: bool = !(ma_i is .None) || !(ma_d is .None)
+        let b_num: bool = !(mb_i is .None) || !(mb_d is .None)
+        if a_num || b_num {
+            if !a_num || !b_num {
+                fail InterpTrap.new(TrapKind.ContractTypeMismatch, "Cannot compare numeric and non-numeric values in contract")
+            }
+            match (ma_i, mb_i) {
+                (.Some(ia), .Some(ib)) => return ia.eq(ib),
+                _ => {},
+            }
+            match (ma_d, mb_d) {
+                (.Some((ca, sa)), .Some((cb, sb))) => return sa == sb && ca.eq(cb),
+                _ => {},
+            }
+            return false
+        }
+    }
+    let va_is_dom: bool = vp.vals[a.raw.to_u64()] is Value.Domain { .. }
+    let vb_is_dom: bool = vp.vals[b.raw.to_u64()] is Value.Domain { .. }
+    if va_is_dom && !vb_is_dom {
+        match vp.vals[a.raw.to_u64()] {
+            Value.Domain { inner: ia, .. } => return val_eq_checked(vp, ia, b, in_contract)?,
+            _ => {},
+        }
+    } else if vb_is_dom && !va_is_dom {
+        match vp.vals[b.raw.to_u64()] {
+            Value.Domain { inner: ib, .. } => return val_eq_checked(vp, a, ib, in_contract)?,
+            _ => {},
+        }
+    }
+    let va: view Value = vp.vals[a.raw.to_u64()]
+    let vb: view Value = vp.vals[b.raw.to_u64()]
+    match va {
+        Value.Unit => vb is Value.Unit,
+        Value.Bool { val: x } => match vb { Value.Bool { val: y } => x == y, _ => false },
+        Value.Int53 { val: x } => match vb { Value.Int53 { val: y } => x == y, _ => false },
+        Value.Int32 { val: x } => match vb { Value.Int32 { val: y } => x == y, _ => false },
+        Value.Wrap32 { val: x } => match vb { Value.Wrap32 { val: y } => x == y, _ => false },
+        Value.BigInt { val: x } => match vb { Value.BigInt { val: y } => x.eq(y), _ => false },
+        Value.Dec53 { coeff: ca, scale: sa } => match vb { Value.Dec53 { coeff: cb, scale: sb } => sa == sb && ca == cb, _ => false },
+        Value.DecBig { coeff: ca, scale: sa } => match vb { Value.DecBig { coeff: cb, scale: sb } => sa == sb && ca.eq(cb), _ => false },
+        Value.Float64 { val: x } => match vb { Value.Float64 { val: y } => x == y, _ => false },
+        Value.FiniteFloat { val: x } => match vb { Value.FiniteFloat { val: y } => x == y, _ => false },
+        Value.Text { val: x } => match vb { Value.Text { val: y } => x == y, _ => false },
+        Value.Domain { def_name: da, inner: ia, .. } => match vb {
+            Value.Domain { def_name: db, inner: ib, .. } => da == db && val_eq_checked(vp, ia, ib, in_contract)?,
+            _ => false,
+        },
+        Value.Opaque { def_name: da, inner: ia, .. } => match vb {
+            Value.Opaque { def_name: db, inner: ib, .. } => da == db && val_eq_checked(vp, ia, ib, in_contract)?,
+            _ => false,
+        },
+        Value.Struct { def_name: da, fields: fa, .. } => match vb {
+            Value.Struct { def_name: db, fields: fb, .. } => da == db && fields_eq_checked(vp, fa, fb, in_contract)?,
+            _ => false,
+        },
+        Value.Record { fields: fa } => match vb {
+            Value.Record { fields: fb } => fields_eq_checked(vp, fa, fb, in_contract)?,
+            _ => false,
+        },
+        Value.Tuple { elems: ea } => match vb {
+            Value.Tuple { elems: eb } => ids_eq_checked(vp, ea, eb, in_contract)?,
+            _ => false,
+        },
+        Value.Array { elems: ea } => match vb {
+            Value.Array { elems: eb } => ids_eq_checked(vp, ea, eb, in_contract)?,
+            _ => false,
+        },
+        Value.Variant { owner_name: oa, tag: ta, payload: pa, .. } => match vb {
+            Value.Variant { owner_name: ob, tag: tb, payload: pb, .. } => {
+                if oa != ob || ta != tb {
+                    return false
+                }
+                match pa {
+                    VariantPayload.Nullary => pb is VariantPayload.Nullary,
+                    VariantPayload.Tuple { args: aa } => match pb {
+                        VariantPayload.Tuple { args: ab } => ids_eq_checked(vp, aa, ab, in_contract)?,
+                        _ => false,
+                    },
+                    VariantPayload.Record { fields: fa } => match pb {
+                        VariantPayload.Record { fields: fb } => fields_eq_checked(vp, fa, fb, in_contract)?,
+                        _ => false,
+                    },
+                }
+            }
+            _ => false,
+        },
+        Value.RoundingMode { mode: ma } => match vb { Value.RoundingMode { mode: mb } => ma == mb, _ => false },
+        Value.MathInt { val: x } => match vb { Value.MathInt { val: y } => x.eq(y), _ => false },
+        Value.MathDecimal { coeff: ca, scale: sa } => match vb { Value.MathDecimal { coeff: cb, scale: sb } => sa == sb && ca.eq(cb), _ => false },
+        _ => false,
+    }
 }
 
 /// Structural value equality matching Phase 0A `valuesEqualCore` semantics.

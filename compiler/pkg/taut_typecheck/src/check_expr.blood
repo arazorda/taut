@@ -394,7 +394,8 @@ fn check_dec_lit(
         if bytes[j] != 95u8 { scale_u64 = scale_u64 + 1u64 }
         j = j + 1u64
     }
-    let scale: u8 = scale_u64.to_u8()
+    let scale_u32: u32 = scale_u64.to_u32()
+    let scale: u8 = if scale_u64 <= 255u64 { scale_u64.to_u8() } else { 0u8 }
     let ds: str = try { digits.to_str()? } catch { std.Malformed { .. } => "0" }
     let mag: taut_base.BigInt = parse_big_or_zero(ds)
     let v: taut_base.BigInt = if neg && !taut_base.BigInt.is_zero(mag) { taut_base.BigInt.neg(mag) } else { mag }
@@ -404,7 +405,7 @@ fn check_dec_lit(
                 let d_opt: Option<DomainMeta> = ctx.env.pool.get_domain_meta(def)
                 match d_opt {
                     Option.Some(dm) => {
-                        if dm.scale == scale {
+                        if dm.scale == scale_u32 {
                             let is_d53_dom: bool = ctx.env.pool.kind(dm.base_ty) is TypeKind.Decimal53 { .. }
                             if is_d53_dom && !ctx.in_contract && !taut_base.BigInt.fits_int53(v) {
                                 ctx.diag("InvalidLiteralBounds", sp, "Decimal53 literal '${raw}' overflows 53-bit representation")
@@ -431,7 +432,7 @@ fn check_dec_lit(
                             }
                         } else if is_decimal_ty(ctx.env.pool, dm.base_ty) {
                             let dnm: view str = ctx.env.pool.def_name(def)
-                            ctx.diag("ScaleMismatch", sp, "Decimal literal '${raw}' has scale ${scale}, expected scale ${dm.scale} for domain '${dnm}'")
+                            ctx.diag("ScaleMismatch", sp, "Decimal literal '${raw}' has scale ${scale_u32}, expected scale ${dm.scale} for domain '${dnm}'")
                             return expected
                         }
                     },
@@ -449,18 +450,18 @@ fn check_dec_lit(
                 return expected
             },
             TypeKind.DecimalBig { scale: es } => {
-                if es == scale { return expected }
-                ctx.diag("ScaleMismatch", sp, "Decimal literal '${raw}' has scale ${scale}, expected DecimalBig(${es})")
+                if es == scale_u32 { return expected }
+                ctx.diag("ScaleMismatch", sp, "Decimal literal '${raw}' has scale ${scale_u32}, expected DecimalBig(${es})")
                 return expected
             },
             _ => {},
         }
     }
     // Unannotated >53-bit decimal literals promote to DecimalBig (matching Phase 0A `typecheck.ts:3911-3914`, `C78-6b`).
-    if scale >= 1u8 && scale <= 6u8 && taut_base.BigInt.fits_int53(v) {
+    if scale_u32 >= 1u32 && scale_u32 <= 6u32 && taut_base.BigInt.fits_int53(v) {
         ctx.env.pool.mk_decimal53(scale)
     } else {
-        ctx.env.pool.mk_decimal_big(scale)
+        ctx.env.pool.mk_decimal_big(scale_u32)
     }
 }
 
@@ -1119,8 +1120,8 @@ fn check_unary_expr(
         TypeKind.FiniteFloat => TY_FINITE_FLOAT,
         TypeKind.Decimal53 { scale: _ } => ty,
         TypeKind.DecimalBig { scale: _ } => ty,
-        TypeKind.TypeVar { is_infer: true, .. } => {
-            if expected.raw != NO_TYPE {
+        TypeKind.TypeVar { id: tid_u, is_infer: true } => {
+            if ctx.env.pool.var_name(tid_u) != "_fn_r" && expected.raw != NO_TYPE {
                 match ctx.env.pool.kind(expected) {
                     TypeKind.Domain { def, unnarrowed: _ } => ctx.env.pool.mk_domain(def, true),
                     TypeKind.Int => TY_INT,
@@ -1364,7 +1365,7 @@ fn check_binary_expr_inner(
                                     TY_NEVER
                                 } else if kr_c == TypeKind.Never && l_num_c {
                                     acc_ty
-                                } else if kl_c is TypeKind.TypeVar { is_infer: true, .. } && r_num_c && !(ctx.ast.exprs[cur.to_u64()].kind is taut_syntax.ExprKind.Var { .. }) {
+                                } else if kl_c is TypeKind.TypeVar { is_infer: true, .. } && r_num_c && !(ctx.ast.exprs[cur.to_u64()].kind is taut_syntax.ExprKind.Var { .. }) && !(match kl_c { TypeKind.TypeVar { id: lid_chk, .. } => ctx.env.pool.var_name(lid_chk) == "_fn_r", _ => false }) {
                                     match kl_c {
                                         TypeKind.TypeVar { id: lid_c, .. } => {
                                             ctx.infer_binds.insert(lid_c, rt.raw)
@@ -1682,7 +1683,9 @@ fn check_binary_expr_inner(
                 TY_NEVER
             } else if kr == TypeKind.Never && (l_num || (kl is TypeKind.TypeVar { is_infer: true, .. })) {
                 lt
-            } else if kl is TypeKind.TypeVar { is_infer: true, .. } && r_num && !(ctx.ast.exprs[left.to_u64()].kind is taut_syntax.ExprKind.Var { .. }) {
+            } else if kr is TypeKind.TypeVar { is_infer: true, .. } && l_num && (match kr { TypeKind.TypeVar { id: rid_chk, .. } => ctx.env.pool.var_name(rid_chk) == "_fn_r", _ => false }) {
+                lt
+            } else if kl is TypeKind.TypeVar { is_infer: true, .. } && r_num && !(ctx.ast.exprs[left.to_u64()].kind is taut_syntax.ExprKind.Var { .. }) && !(match kl { TypeKind.TypeVar { id: lid_chk, .. } => ctx.env.pool.var_name(lid_chk) == "_fn_r", _ => false }) {
                 match kl {
                     TypeKind.TypeVar { id: lid, .. } => {
                         match ctx.infer_binds.get_view(lid) {
@@ -3443,6 +3446,36 @@ fn check_field_expr(
                 }
                 return ctx.env.pool.mk_domain(dinfo.def, false)
             }
+            // Astra P0.2: resolve imported user-defined module members BEFORE constructing
+            // builtin `Array.*`/`Int.*`/`Text.*`/`Decimal.*`/`Float64.*` types or constants!
+            if !qlk.found && !q.starts_with("Core.") {
+                let m_segs: Vec<str> = Vec.new()
+                m_segs.push(q.clone())
+                m_segs.push(fnm.to_owned())
+                let mlk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, m_segs)
+                if mlk.found {
+                    if mlk.is_private {
+                        ctx.diag("PrivateSymbolAccess", sp, "Cannot access private symbol '${q}.${fnm}'")
+                        return TY_ERROR
+                    }
+                    if mlk.kind == DECL_KIND_LET { return ctx.env.lets[mlk.idx.to_u64()].ty }
+                    if mlk.kind == DECL_KIND_FN {
+                        let finfo: FnInfo = ctx.env.fns[mlk.idx.to_u64()]
+                        if finfo.is_spec && !ctx.in_contract {
+                            ctx.diag("ContractOnlyBuiltin", sp, "Spec/proof function '${q}.${fnm}' cannot be used as value")
+                            return TY_ERROR
+                        }
+                        if finfo.has_requires && !ctx.in_contract {
+                            ctx.diag("RequiresFunctionAsValueForbidden", sp, "Function '${q}.${fnm}' has 'requires' and cannot be used as value")
+                            return TY_ERROR
+                        }
+                        return check_fn_as_value(mut ctx, finfo, sp, expected)
+                    }
+                } else if (q == "Array" || q == "Int" || q == "Text" || q == "Decimal" || q == "Float64") && is_imported_user_mod(ctx.env, ctx.mod_idx, q) {
+                    ctx.diag("UnknownField", sp, "Module '${q}' exports no function/member '${fnm}'")
+                    return TY_ERROR
+                }
+            }
             if q == "Int" && (fnm == "MIN" || fnm == "MAX") { return TY_INT }
             if q == "Core.Int" && (fnm == "MIN" || fnm == "MAX") && ctx.has_import("Core.Int") { return TY_INT }
             if q == "Int32" && (fnm == "MIN" || fnm == "MAX") { return TY_INT32 }
@@ -3501,31 +3534,6 @@ fn check_field_expr(
                 while vi < er.variants.len() {
                     if er.variants[vi].name == fnm { return ctx.env.pool.mk_error(er.def) }
                     vi = vi + 1u64
-                }
-            }
-            if !qlk.found {
-                let m_segs: Vec<str> = Vec.new()
-                m_segs.push(q.clone())
-                m_segs.push(fnm.to_owned())
-                let mlk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, m_segs)
-                if mlk.found {
-                    if mlk.is_private {
-                        ctx.diag("PrivateSymbolAccess", sp, "Cannot access private symbol '${q}.${fnm}'")
-                        return TY_ERROR
-                    }
-                    if mlk.kind == DECL_KIND_LET { return ctx.env.lets[mlk.idx.to_u64()].ty }
-                    if mlk.kind == DECL_KIND_FN {
-                        let finfo: FnInfo = ctx.env.fns[mlk.idx.to_u64()]
-                        if finfo.is_spec && !ctx.in_contract {
-                            ctx.diag("ContractOnlyBuiltin", sp, "Spec/proof function '${q}.${fnm}' cannot be used as value")
-                            return TY_ERROR
-                        }
-                        if finfo.has_requires && !ctx.in_contract {
-                            ctx.diag("RequiresFunctionAsValueForbidden", sp, "Function '${q}.${fnm}' has 'requires' and cannot be used as value")
-                            return TY_ERROR
-                        }
-                        return check_fn_as_value(mut ctx, finfo, sp, expected)
-                    }
                 }
             }
             if (q == "Text" || q == "Core.Text") && fnm == "is_empty" {

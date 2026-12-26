@@ -9643,6 +9643,234 @@ pub export fn wrap(n: Int) -> Array(Int) = (Array.try_map)([1, 2], fn(x) => x + 
     { ok: false, code: "UnknownField" },
   );
 
+  // --- Commit 90 (#1389 Astra P0.2, P1-1, P1-3) ---
+  for (const [id, expr, ok, code] of [
+    ["push-pos", `(Array.push)([n], n)`, true, ""],
+    ["push-lbl", `(Array.push)([n], value: n)`, false, "ArgumentOrderOrLabelMismatch"],
+    ["set-pos", `(Array.set)([n], 0, 5)`, true, ""],
+    ["set-lbl", `(Array.set)([n], 0, value: 5)`, false, "ArgumentOrderOrLabelMismatch"],
+    ["slice-pos", `(Array.slice)([n], 0, 1)`, true, ""],
+    ["slice-lbl", `(Array.slice)([n], start: 0, end: 1)`, false, "ArgumentOrderOrLabelMismatch"],
+    ["concat-pos", `(Array.concat)([n], [n])`, true, ""],
+    ["concat-lbl", `(Array.concat)([n], ys: [n])`, false, "ArgumentOrderOrLabelMismatch"],
+  ] as const) {
+    add(
+      `stdlib/c90-astra-p1-3-paren-${id}`,
+      "stdlib",
+      wrapMod(`
+import Core.Array
+pub export fn wrap(n: Int) -> Array(Int) = ${expr}
+`),
+      ok ? { ok: true } : { ok: false, code },
+    );
+  }
+
+  add(
+    "domain/c90-astra-p1-2-decbig-256-ok",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+pub export fn wrap(x: DecimalBig(2)) -> DecimalBig(256) = Decimal.mul(x, x, to: 256, round: HalfEven)
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c90-astra-p1-2-decbig-300-ok",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+pub export fn wrap(x: DecimalBig(300)) -> DecimalBig(300) = x
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c90-decbig-256-domain-ok",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+pub domain B = DecimalBig(256) in 0.${"0".repeat(256)}d..=100.${"0".repeat(256)}d
+pub export fn wrap() -> B = 42.${"0".repeat(256)}d
+`),
+    { ok: true },
+  );
+  add(
+    "unify/c90-rev-314159-blk-boom-add-reject",
+    "unify",
+    `module Test.Mod
+level L3
+realm shared
+pub error E =
+  | A
+pub fn boom() -> a fails E = { fail A }
+pub fn f() -> Int fails E = { { boom }()? + 1 }
+`,
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "unify/c90-rev-r2-blk-boom-add-rhs-ok",
+    "unify",
+    `module Test.Mod
+level L3
+realm shared
+pub error E =
+  | A
+pub fn boom() -> a fails E = { fail A }
+pub fn f() -> Int fails E = { 1 + { { boom }()? } }
+`,
+    { ok: true },
+  );
+  add(
+    "unify/c90-rev-r2-blk-boom-neg-reject",
+    "unify",
+    `module Test.Mod
+level L3
+realm shared
+pub error E =
+  | A
+pub fn boom() -> a fails E = { fail A }
+pub fn f() -> Int fails E = { -{ { boom }()? } }
+`,
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  // Commit 90 (#1410): Opus Blocker 3 (generic needle in Array.contains),
+  // Neon B2 T2g (StaticText vs same-module opaque Text in Array.contains),
+  // Neon M1 ((Array.try_map) without Core.Array -> UnknownConstructor),
+  // Neon B4 P6f (opaque ArrayBuilder(OF) sink escape),
+  // Opus safe-callback on ArrayBuilder(Int).
+  add(
+    "domain/c90-ob3-contains-id-q-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+domain D = Int in 0..=10
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q: D = D.from_int(n)
+  if Array.contains([q + q], id(v: q)) { 1 } else { 0 }
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c90-ob3-pipe-contains-id-q-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+domain D = Int in 0..=10
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q: D = D.from_int(n)
+  if [q + q] |> Array.contains(id(v: q)) { 1 } else { 0 }
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c90-ob3-contains-tup-id-q-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+domain D = Int in 0..=10
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q: D = D.from_int(n)
+  if Array.contains([(q + q, 1)], id(v: (q, 1))) { 1 } else { 0 }
+}
+`),
+    { ok: true },
+  );
+  add(
+    "opaque/c90-t2g-static-ot-direct-ok",
+    "opaque",
+    wrapMod(`
+import Core.Array
+pub opaque type OT = Text
+pub export fn main(_n: Int) -> Bool = {
+  let t: OT = "a"
+  Array.contains(["a"], t)
+}
+`),
+    { ok: true },
+  );
+  add(
+    "opaque/c90-t2g-static-ot-paren-ok",
+    "opaque",
+    wrapMod(`
+import Core.Array
+pub opaque type OT = Text
+pub export fn main(_n: Int) -> Bool = {
+  let t: OT = "a"
+  (Array.contains)(["a"], t)
+}
+`),
+    { ok: true },
+  );
+  add(
+    "opaque/c90-t2g-static-ot-pipe-ok",
+    "opaque",
+    wrapMod(`
+import Core.Array
+pub opaque type OT = Text
+pub export fn main(_n: Int) -> Bool = {
+  let t: OT = "a"
+  ["a"] |> Array.contains(t)
+}
+`),
+    { ok: true },
+  );
+  add(
+    "stdlib/c90-m1-paren-try-map-no-import-reject",
+    "stdlib",
+    wrapMod(`
+pub export fn main(n: Int) -> Array(Int) = (Array.try_map)([1, 2], fn(x) => x + n)
+`),
+    { ok: false, code: "UnknownConstructor" },
+  );
+  add(
+    "region/c90-p6f-opaque-builder-sink-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+import Core.ArrayBuilder
+pub type WrapF = WrapF { f: fn(Int) -> Unit }
+pub opaque type OF = WrapF
+pub export fn main() -> Int = {
+  let _xs = Array.build(fn(o) => {
+    let _ys: Array(Int) = Array.build(fn(i: ArrayBuilder(Int)) => {
+      let ws: Array(OF) = Array.build(fn(b: ArrayBuilder(OF)) => {
+        b.push(WrapF { f: fn(k: Int) => () })
+        let f = fn(w: WrapF) => b.push(w)
+        f(WrapF { f: fn(k: Int) => i.push(k) })
+      })
+      ArrayBuilder.push(o, Array.get(ws, 0))
+    })
+    ()
+  })
+  0
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+    { oracleCheck: false },
+  );
+  add(
+    "region/c90-safe-map-cb-builder-int-ok",
+    "region",
+    wrapMod(`
+import Core.Array
+import Core.ArrayBuilder
+pub export fn main() -> Int = {
+  let _xs: Array(Int) = Array.build(fn(b: ArrayBuilder(Int)) => {
+    let p = fn(c: fn() -> Int) => { b.push(c()) }
+    let _ys = Array.map([fn() => 1], p)
+    ()
+  })
+  0
+}
+`),
+    { ok: true },
+  );
+
   return cases;
 }
 

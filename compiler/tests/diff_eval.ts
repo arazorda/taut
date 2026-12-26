@@ -8950,6 +8950,619 @@ pub export fn main(n: Int) -> Int = f(n: n)
       args: [vInt(6)],
       expectStatus: "fail",
     },
+    {
+      id: "array/c90-astra-p0-1-builder-len-closed",
+      group: "array",
+      src: `module C90P01BLen
+level L1
+realm shared
+import Core.Array
+pub export fn main(n: Int) -> Int = {
+  let xs: Array(fn() -> Int) = Array.build(fn(b) => {
+    let save = fn(w: { f: fn() -> Int }) => b.push(w.f)
+    save({ f: fn() => b.len })
+  })
+  let t = Array.get(xs, 0)
+  t()
+}
+`,
+      fn: "C90P01BLen.main",
+      args: [vInt(6)],
+      expectStatus: "fail",
+    },
+    {
+      id: "domain/c90-astra-p0-3-mixed-spread-rt",
+      group: "domain",
+      src: `module C90P03MixRt
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r = { x: q, y: q }
+  if (Array.contains)([{ ..r, x: q + q }], { ..r, x: q + q }) { 1 } else { 7 }
+}
+`,
+      fn: "C90P03MixRt.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c90-astra-p0-3-mixed-spread-req",
+      group: "contracts",
+      src: `module C90P03MixReq
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+fn f(n: Int) -> Int
+  requires {
+    let q = D.from_int(n)
+    let r = { x: q, y: q }
+    (Array.contains)([{ ..r, x: q + q }], { ..r, x: q + q })
+  }
+= 7
+pub export fn main(n: Int) -> Int = f(n: n)
+`,
+      fn: "C90P03MixReq.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c90-astra-p0-3-par-tup-mixed",
+      group: "domain",
+      src: `module C90P03TupMix
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  if (Array.contains)([(q, q + q)], (q + q, q)) { 1 } else { 7 }
+}
+`,
+      fn: "C90P03TupMix.main",
+      args: [vInt(6)],
+      expectStatus: "fail",
+    },
+    {
+      id: "domain/c90-astra-p0-3-par-rec-mixed",
+      group: "domain",
+      src: `module C90P03RecMix
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  if (Array.contains)([{ x: q, y: q + q }], { x: q + q, y: q }) { 1 } else { 7 }
+}
+`,
+      fn: "C90P03RecMix.main",
+      args: [vInt(6)],
+      expectStatus: "fail",
+    },
+    {
+      id: "domain/c90-astra-p0-4-rec-par",
+      group: "domain",
+      src: `module C90P04RecPar
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub export fn main(n: Int) -> Int = {
+  let p: Pos = 1
+  if (Array.contains)([{ x: 1 }], { x: p }) { 1 } else { 7 }
+}
+`,
+      fn: "C90P04RecPar.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c90-astra-p0-4-id-dir",
+      group: "domain",
+      src: `module C90P04IdDir
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let p: Pos = 1
+  if Array.contains([1], id(v: p)) { 1 } else { 7 }
+}
+`,
+      fn: "C90P04IdDir.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c90-astra-p0-4-id-par",
+      group: "domain",
+      src: `module C90P04IdPar
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let p: Pos = 1
+  if (Array.contains)([1], id(v: p)) { 1 } else { 7 }
+}
+`,
+      fn: "C90P04IdPar.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c90-astra-p0-4-id-pipe",
+      group: "domain",
+      src: `module C90P04IdPipe
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let p: Pos = 1
+  if [1] |> Array.contains(id(v: p)) { 1 } else { 7 }
+}
+`,
+      fn: "C90P04IdPipe.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c90-astra-p0-4-if-pos",
+      group: "domain",
+      src: `module C90P04IfPos
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub export fn main(n: Int) -> Int = {
+  let p: Pos = 1
+  if (Array.contains)([1], if n > 0 { p } else { 1 }) { 1 } else { 7 }
+}
+`,
+      fn: "C90P04IfPos.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c90-astra-p0-4-if-neg",
+      group: "domain",
+      src: `module C90P04IfNeg
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub export fn main(n: Int) -> Int = {
+  let p: Pos = 1
+  if (Array.contains)([1], if n > 0 { p } else { 1 }) { 1 } else { 7 }
+}
+`,
+      fn: "C90P04IfNeg.main",
+      args: [vInt(-1)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c90-astra-p0-4-req",
+      group: "contracts",
+      src: `module C90P04Req
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+fn f(n: Int) -> Int
+  requires {
+    let p: Pos = 1
+    Array.contains([1], p)
+  }
+= 7
+pub export fn main(n: Int) -> Int = f(n: n)
+`,
+      fn: "C90P04Req.main",
+      args: [vInt(6)],
+      expectStatus: "fail",
+    },
+    {
+      id: "contracts/c90-astra-p0-4-req-rev",
+      group: "contracts",
+      src: `module C90P04ReqRev
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+fn f(n: Int) -> Int
+  requires {
+    let p: Pos = 1
+    Array.contains([p], 1)
+  }
+= 7
+pub export fn main(n: Int) -> Int = f(n: n)
+`,
+      fn: "C90P04ReqRev.main",
+      args: [vInt(6)],
+      expectStatus: "fail",
+    },
+    {
+      id: "domain/c90-astra-p0-5-pipe-fold",
+      group: "domain",
+      src: `module C90P05PipeFold
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  if ((q, q), 1) == ([1] |> Array.fold(init: (q, q + q), step: fn(a, i) => (q + q, q)), 1) { 1 } else { 7 }
+}
+`,
+      fn: "C90P05PipeFold.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c90-astra-p0-5-dir-fold",
+      group: "domain",
+      src: `module C90P05DirFold
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  if ((q, q), 1) == (Array.fold([1], init: (q, q + q), step: fn(a, i) => (q + q, q)), 1) { 1 } else { 7 }
+}
+`,
+      fn: "C90P05DirFold.main",
+      args: [vInt(6)],
+      expectStatus: "fail",
+    },
+    {
+      id: "domain/c90-astra-p0-5-adt-fold",
+      group: "domain",
+      src: `module C90P05AdtFold
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub type A(a) = | V(a)
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  if (V((q, q)), 1) == (Array.fold([1], init: V((q, q + q)), step: fn(a, i) => V((q + q, q))), 1) { 1 } else { 7 }
+}
+`,
+      fn: "C90P05AdtFold.main",
+      args: [vInt(6)],
+      expectStatus: "fail",
+    },
+    {
+      id: "domain/c90-astra-p0-5-struct-fold",
+      group: "domain",
+      src: `module C90P05StructFold
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub struct S(a) { v: a }
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  if (S { v: (q, q) }, 1) == (Array.fold([1], init: S { v: (q, q + q) }, step: fn(a, i) => S { v: (q + q, q) }), 1) { 1 } else { 7 }
+}
+`,
+      fn: "C90P05StructFold.main",
+      args: [vInt(6)],
+      expectStatus: "fail",
+    },
+    {
+      id: "numerics/c90-decimal-big-256-mul",
+      group: "numerics",
+      src: `module C90DecBig256
+level L1
+realm shared
+import Core.Decimal
+pub export fn main(n: Int) -> Int = {
+  let x: DecimalBig(256) = 3.${"0".repeat(256)}d
+  let y: DecimalBig(256) = Decimal.mul(x, x, to: 256, round: HalfEven)
+  let w: DecimalBig(256) = 9.${"0".repeat(256)}d
+  if y == w { 1 } else { 7 }
+}
+`,
+      fn: "C90DecBig256.main",
+      args: [vInt(3)],
+      expectStatus: "ok",
+    },
+    {
+      id: "numerics/c90-decimal-big-300-mul",
+      group: "numerics",
+      src: `module C90DecBig300
+level L1
+realm shared
+import Core.Decimal
+pub export fn main(n: Int) -> Int = {
+  let x: DecimalBig(300) = 3.${"0".repeat(300)}d
+  let y: DecimalBig(300) = Decimal.mul(x, x, to: 300, round: HalfEven)
+  let w: DecimalBig(300) = 9.${"0".repeat(300)}d
+  if y == w { 1 } else { 7 }
+}
+`,
+      fn: "C90DecBig300.main",
+      args: [vInt(3)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c90-ob1-inv-contains-ok",
+      group: "contracts",
+      src: `module C90Ob1InvOk
+level L1
+realm shared
+import Core.Array
+pub opaque type Ev = Int
+  invariant Array.contains([2, 4, 6], self)
+pub export fn main(n: Int) -> Int = {
+  let r: Ev = n
+  r
+}
+`,
+      fn: "C90Ob1InvOk.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c90-ob1-inv-contains-bad",
+      group: "contracts",
+      src: `module C90Ob1InvBad
+level L1
+realm shared
+import Core.Array
+pub opaque type Ev = Int
+  invariant Array.contains([2, 4, 6], self)
+pub export fn main(n: Int) -> Int = {
+  let r: Ev = n
+  r
+}
+`,
+      fn: "C90Ob1InvBad.main",
+      args: [vInt(5)],
+      expectStatus: "fail",
+    },
+    {
+      id: "contracts/c90-ob1-inv-not-contains-arr",
+      group: "contracts",
+      src: `module C90Ob1InvArr
+level L1
+realm shared
+import Core.Array
+pub opaque type Ev = Array(Int)
+  invariant !Array.contains(self, 0)
+pub export fn main(n: Int) -> Int = {
+  let r: Ev = [0]
+  1
+}
+`,
+      fn: "C90Ob1InvArr.main",
+      args: [vInt(6)],
+      expectStatus: "fail",
+    },
+    {
+      id: "contracts/c90-ob1-req-contains-ok",
+      group: "contracts",
+      src: `module C90Ob1ReqOk
+level L1
+realm shared
+import Core.Array
+pub export fn main(n: Int) -> Int
+  requires Array.contains([1, 6], n)
+= n
+`,
+      fn: "C90Ob1ReqOk.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c90-ob1-req-contains-xs-mul",
+      group: "contracts",
+      src: `module C90Ob1ReqMul
+level L1
+realm shared
+import Core.Array
+pub export fn main(n: Int) -> Int
+  requires {
+    let xs = [12, 6]
+    Array.contains(xs, n * 2)
+  }
+= n
+`,
+      fn: "C90Ob1ReqMul.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c90-t2d-ob-dir",
+      group: "contracts",
+      src: `module C90T2dDir
+level L1
+realm shared
+import Core.Array
+pub opaque type OB = Bool
+fn f(n: Int) -> Int
+  requires {
+    let b: OB = true
+    Array.contains([true], b)
+  }
+= 7
+pub export fn main(n: Int) -> Int = f(n: n)
+`,
+      fn: "C90T2dDir.main",
+      args: [vInt(6)],
+      expectStatus: "fail",
+    },
+    {
+      id: "contracts/c90-t2e-ob-rev",
+      group: "contracts",
+      src: `module C90T2eRev
+level L1
+realm shared
+import Core.Array
+pub opaque type OB = Bool
+fn f(n: Int) -> Int
+  requires {
+    let b: OB = true
+    Array.contains([b], true)
+  }
+= 7
+pub export fn main(n: Int) -> Int = f(n: n)
+`,
+      fn: "C90T2eRev.main",
+      args: [vInt(6)],
+      expectStatus: "fail",
+    },
+    {
+      id: "contracts/c90-t2e-ob-par",
+      group: "contracts",
+      src: `module C90T2ePar
+level L1
+realm shared
+import Core.Array
+pub opaque type OB = Bool
+fn f(n: Int) -> Int
+  requires {
+    let b: OB = true
+    (Array.contains)([b], true)
+  }
+= 7
+pub export fn main(n: Int) -> Int = f(n: n)
+`,
+      fn: "C90T2ePar.main",
+      args: [vInt(6)],
+      expectStatus: "fail",
+    },
+    {
+      id: "contracts/c90-t2d-ob-not",
+      group: "contracts",
+      src: `module C90T2dNot
+level L1
+realm shared
+import Core.Array
+pub opaque type OB = Bool
+fn f(n: Int) -> Int
+  requires {
+    let b: OB = true
+    !Array.contains([true], b)
+  }
+= 7
+pub export fn main(n: Int) -> Int = f(n: n)
+`,
+      fn: "C90T2dNot.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c90-t2d-ob-ens",
+      group: "contracts",
+      src: `module C90T2dEns
+level L1
+realm shared
+import Core.Array
+pub opaque type OB = Bool
+fn f(n: Int) -> Int
+  ensures {
+    let b: OB = true
+    Array.contains([true], b)
+  }
+= 7
+pub export fn main(n: Int) -> Int = f(n: n)
+`,
+      fn: "C90T2dEns.main",
+      args: [vInt(6)],
+      expectStatus: "fail",
+    },
+    {
+      id: "domain/c90-ob2-mk-p-par",
+      group: "domain",
+      src: `module C90Ob2MkP
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+fn mk_p(n: Int) -> Pos = 1
+pub export fn main(n: Int) -> Int = {
+  let p: Pos = 1
+  if (Array.contains)([n], mk_p(n: n)) { 1 } else { 7 }
+}
+`,
+      fn: "C90Ob2MkP.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c90-ob2-match-p-par",
+      group: "domain",
+      src: `module C90Ob2MatchP
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub export fn main(n: Int) -> Int = {
+  let p: Pos = 1
+  if (Array.contains)([n], match n { 0 => p, _ => p }) { 1 } else { 7 }
+}
+`,
+      fn: "C90Ob2MatchP.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c90-neon-b3-rec-fold",
+      group: "domain",
+      src: `module C90B3RecFold
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  if (Array.contains)([{ a: q + q, b: q + q }], Array.fold([1], init: { a: q, b: q }, step: fn(ac, x) => { a: q + q, b: q })) { 1 } else { 7 }
+}
+`,
+      fn: "C90B3RecFold.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c90-neon-b3-rec-fold-req",
+      group: "contracts",
+      src: `module C90B3RecFoldReq
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+fn f(n: Int) -> Int
+  requires {
+    let q = D.from_int(n)
+    (Array.contains)([{ a: q + q, b: q + q }], Array.fold([1], init: { a: q, b: q }, step: fn(ac, x) => { a: q + q, b: q }))
+  }
+= 7
+pub export fn main(n: Int) -> Int = f(n: n)
+`,
+      fn: "C90B3RecFoldReq.main",
+      args: [vInt(6)],
+      expectStatus: "fail",
+    },
   ];
 }
 

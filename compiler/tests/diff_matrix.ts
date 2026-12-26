@@ -143,7 +143,7 @@ async function runRuntimeMatrix(
 
   await mapLimit(filteredMods, 4, async (mod) => {
     // 1. Validate each fn individually with Phase 0A; assert rejection parity for oracle-rejected fns!
-    const validFns: Array<{ fn: MatrixFn; oracle: EvalOutcome }> = [];
+    const validFns: Array<{ fn: MatrixFn; oracleDefault: EvalOutcome; oracleSpecs: EvalOutcome }> = [];
     const rejectedFns: Array<{ fn: MatrixFn; singleSrc: string; oraErr: string }> = [];
     for (const fn of mod.fns) {
       const singleSrc = `module ${mod.modName}\n${mod.header}\n${mod.extraDecls ?? ""}\n${fn.srcBody}\n`;
@@ -155,27 +155,26 @@ async function runRuntimeMatrix(
         rejectedFns.push({ fn, singleSrc, oraErr: err instanceof Error ? err.message : String(err) });
         continue;
       }
-      let oracle: EvalOutcome;
-      try {
-        const res = runModuleFn(checked, fn.fnName, [vInt(fn.arg)]) as unknown as
-          | { ok: true; value: TautValue }
-          | { ok: false; error: unknown };
-        if (res && typeof res === "object" && "ok" in res) {
-          oracle = res.ok
-            ? { status: "ok", value: oracleToTagged(res.value) }
-            : { status: "trap", kind: "Err", message: JSON.stringify(res.error) };
-        } else {
-          oracle = { status: "ok", value: oracleToTagged(res as unknown as TautValue) };
-        }
-      } catch (err) {
-        if (err instanceof TautTrap) {
-          oracle = { status: "trap", kind: err.kind, message: err.message };
-        } else {
+      const runOra = (checkContracts: boolean): EvalOutcome => {
+        try {
+          const res = runModuleFn(checked, fn.fnName, [vInt(fn.arg)], { checkContracts }) as unknown as
+            | { ok: true; value: TautValue }
+            | { ok: false; error: unknown };
+          if (res && typeof res === "object" && "ok" in res) {
+            return res.ok
+              ? { status: "ok", value: oracleToTagged(res.value) }
+              : { status: "trap", kind: "Err", message: JSON.stringify(res.error) };
+          }
+          return { status: "ok", value: oracleToTagged(res as unknown as TautValue) };
+        } catch (err) {
+          if (err instanceof TautTrap) {
+            return { status: "trap", kind: err.kind, message: err.message };
+          }
           const e = err as { kind?: string; name?: string; message?: string };
-          oracle = { status: "trap", kind: e.kind ?? e.name ?? "Error", message: e.message };
+          return { status: "trap", kind: e.kind ?? e.name ?? "Error", message: e.message };
         }
-      }
-      validFns.push({ fn, oracle });
+      };
+      validFns.push({ fn, oracleDefault: runOra(false), oracleSpecs: runOra(true) });
     }
     if (rejectedFns.length > 0) {
       await mapLimit(rejectedFns, CONCURRENCY, async ({ fn, singleSrc, oraErr }) => {
@@ -216,11 +215,12 @@ async function runRuntimeMatrix(
 
     if (!combinedOk) {
       // Fall back to per-fn verification so one bad interaction never hides others.
-      await mapLimit(validFns, CONCURRENCY, async ({ fn, oracle }) => {
+      await mapLimit(validFns, CONCURRENCY, async ({ fn, oracleDefault, oracleSpecs }) => {
         total++;
         const singleSrc = `module ${mod.modName}\n${mod.header}\n${mod.extraDecls ?? ""}\n${fn.srcBody}\n`;
         for (const specs of [false, true]) {
           const tag = specs ? "specs" : "default";
+          const oracle = specs ? oracleSpecs : oracleDefault;
           const evArgs = ["__diff-eval", "--stdin", "--fn", `${mod.modName}.${fn.fnName}`, "--args", JSON.stringify([oracleToTagged(vInt(fn.arg))])];
           if (!specs) evArgs.push("--no-contracts");
           const ev = await runTautcAsync(bin, evArgs, singleSrc);
@@ -276,9 +276,10 @@ async function runRuntimeMatrix(
     writeFileSync(join(evalDir, "src", `${mod.modName}.tt`), combinedSrc);
 
     // 5. Execute all functions in `taut_interp` (default & specs) and `taut_js` (default & specs).
-    await mapLimit(validFns, CONCURRENCY, async ({ fn, oracle }) => {
+    await mapLimit(validFns, CONCURRENCY, async ({ fn, oracleDefault, oracleSpecs }) => {
       for (const jm of jsMods) {
         const tag = jm.specs ? "specs" : "default";
+        const oracle = jm.specs ? oracleSpecs : oracleDefault;
         total++;
         // Check `taut_interp`.
         const evArgs = ["__diff-eval", evalDir, "--fn", `${mod.modName}.${fn.fnName}`, "--args", JSON.stringify([oracleToTagged(vInt(fn.arg))])];
@@ -915,11 +916,32 @@ function buildCommit87Matrix(): MatrixModule[] {
     `pub domain D = Int in 0..=10`,
     `pub struct Bx { v: Int }`,
     `pub struct BxD { v: (D, Int) }`,
+    `pub struct Pair { a: D, b: D }`,
     `pub type O(a) = | S(a) | N`,
     `pub error E = | Boom`,
     `pub opaque type Pos = Int`,
     `  invariant self > 0`,
+    `pub opaque type Ev = Int`,
+    `  invariant Array.contains([2, 4, 6], self)`,
+    `pub opaque type NoZ = Array(Int)`,
+    `  invariant !Array.contains(self, 0)`,
+    `pub opaque type OB = Bool`,
+    `pub opaque type OT = Text`,
     `fn mk_p(n: Int) -> Pos = n`,
+    `fn mk_ev(x: Int) -> Ev = x`,
+    `fn mk_noz(xs: Array(Int)) -> NoZ = xs`,
+    `fn req_in(n: Int) -> Int`,
+    `  requires Array.contains([1, 6], n)`,
+    `  = n`,
+    `fn req_arith(xs: Array(Int), n: Int) -> Int`,
+    `  requires Array.contains(xs, n * 2)`,
+    `  = n`,
+    `fn req_t2d(n: Int) -> Int`,
+    `  requires { let b: OB = true\n    Array.contains([true], b) }`,
+    `  = n`,
+    `fn req_t2e(n: Int) -> Int`,
+    `  requires { let b: OB = true\n    Array.contains([b], true) }`,
+    `  = n`,
     `fn may(n: Int) -> Int fails { E } = { if n == 6 { fail E.Boom } else { n } }`,
     `fn val(v: a) -> a fails { E } = v`,
     `fn id(v: a) -> a = v`,
@@ -977,6 +999,21 @@ function buildCommit87Matrix(): MatrixModule[] {
     { id: "m6/a-p0-1/nested-arr-len", fnName: "g_43", arg: 6, srcBody: `pub export fn g_43(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let f: fn(Array(D)) -> Int = Array.get(Array.map([n], fn(i) => Array.len), 0)\n  f([q + q])\n}` },
     { id: "m6/a-p0-1/arr-get-len", fnName: "g_44", arg: 6, srcBody: `pub export fn g_44(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let f: fn(Array(D)) -> Int = Array.get([Array.len], 0)\n  f([q + q])\n}` },
     { id: "m6/a-p1-2/pipe-fold-op-rhs", fnName: "g_45", arg: 6, srcBody: `pub export fn g_45(n: Int) -> Int = {\n  let p = mk_p(n: n)\n  if ({ x: n }) == ([n] |> Array.fold(init: { x: p }, step: fn(a, i) => a)) { 1 } else { 7 }\n}` },
+    // Commit 90: Opus Blocker 1/3 + Neon B2/B3 contract & generic Array.contains.
+    { id: "m6/c90/inv-contains-ok", fnName: "g_46", arg: 6, srcBody: `pub export fn g_46(n: Int) -> Int = {\n  let _e = mk_ev(x: 6)\n  1\n}` },
+    { id: "m6/c90/inv-contains-bad", fnName: "g_47", arg: 6, srcBody: `pub export fn g_47(n: Int) -> Int = {\n  let _e = mk_ev(x: 5)\n  1\n}` },
+    { id: "m6/c90/inv-not-contains-ok", fnName: "g_48", arg: 6, srcBody: `pub export fn g_48(n: Int) -> Int = {\n  let _z = mk_noz(xs: [1, 2])\n  1\n}` },
+    { id: "m6/c90/inv-not-contains-bad", fnName: "g_49", arg: 6, srcBody: `pub export fn g_49(n: Int) -> Int = {\n  let _z = mk_noz(xs: [0])\n  1\n}` },
+    { id: "m6/c90/req-contains-ok", fnName: "g_50", arg: 6, srcBody: `pub export fn g_50(n: Int) -> Int = req_in(n: 6)` },
+    { id: "m6/c90/req-contains-bad", fnName: "g_51", arg: 6, srcBody: `pub export fn g_51(n: Int) -> Int = req_in(n: 5)` },
+    { id: "m6/c90/req-contains-arith-ok", fnName: "g_52", arg: 6, srcBody: `pub export fn g_52(n: Int) -> Int = req_arith(xs: [12, 6], n: 6)` },
+    { id: "m6/c90/req-t2d-opaque-false", fnName: "g_53", arg: 6, srcBody: `pub export fn g_53(n: Int) -> Int = req_t2d(n: 6)` },
+    { id: "m6/c90/req-t2e-opaque-rev-false", fnName: "g_54", arg: 6, srcBody: `pub export fn g_54(n: Int) -> Int = req_t2e(n: 6)` },
+    { id: "m6/c90/t2g-static-text-ot", fnName: "g_55", arg: 6, srcBody: `pub export fn g_55(n: Int) -> Int = {\n  let t: OT = "a"\n  if Array.contains(["a"], t) { 1 } else { 7 }\n}` },
+    { id: "m6/c90/b3-contains-id-dir", fnName: "g_56", arg: 6, srcBody: `pub export fn g_56(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if Array.contains([q + q], id(v: q)) { 1 } else { 0 }\n}` },
+    { id: "m6/c90/b3-contains-id-pipe", fnName: "g_57", arg: 6, srcBody: `pub export fn g_57(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if [q + q] |> Array.contains(id(v: q)) { 1 } else { 0 }\n}` },
+    { id: "m6/c90/b3-pair-fold-unn", fnName: "g_58", arg: 6, srcBody: `pub export fn g_58(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if (Array.contains)([Pair { a: q + q, b: q + q }], Array.fold([1], init: Pair { a: q + q, b: q + q }, step: fn(ac, x) => ac)) { 1 } else { 0 }\n}` },
+    { id: "m6/c90/b3-rec-fold-unn", fnName: "g_59", arg: 6, srcBody: `pub export fn g_59(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if (Array.contains)([{ a: q + q, b: q + q }], Array.fold([1], init: { a: q + q, b: q + q }, step: fn(ac, x) => ac)) { 1 } else { 0 }\n}` },
   ];
   return [{ modName: "DM6_C87", header: HDR, fns }];
 }
@@ -1058,7 +1095,13 @@ async function runOpaqueBuilderMatrix(
     // Astra P0.1: nested `Array.map`/`Array.build` closures returning `b.len`.
     ["astra-p0-1-map-opaque-bad", `let n = 1\n  let _xs: Array(OThunk) = Array.build(fn(b: ArrayBuilder(OThunk)) => {\n    let w: OThunk = Array.get(Array.map([n], fn(i: Int) => fn() => b.len), 0)\n    b.push(w)\n  })`],
     ["astra-p0-1-nested-build-bad", `let _xs: Array(fn() -> Int) = Array.build(fn(b: ArrayBuilder(fn() -> Int)) => {\n    let z: fn() -> Int = Array.get(Array.build(fn(a: ArrayBuilder(fn() -> Int)) => a.push(fn() => b.len)), 0)\n    b.push(z)\n  })`],
+    // Commit 90: Opus safe callback on ArrayBuilder(Int) & Neon B4 P6f opaque ArrayBuilder(OF) sink.
+    ["safe-map-int-ok", `let _xs: Array(Int) = Array.build(fn(b: ArrayBuilder(Int)) => {\n    let p = fn(c: fn() -> Int) => { b.push(c()) }\n    let _ys = Array.map([fn() => 1], p)\n    ()\n  })`],
+    ["p6f-of-sink-bad", `let _xs = Array.build(fn(o) => {\n    let _ys: Array(Int) = Array.build(fn(i: ArrayBuilder(Int)) => {\n      let ws: Array(OF) = Array.build(fn(b: ArrayBuilder(OF)) => {\n        b.push(WrapF { f: fn(k: Int) => () })\n        let f = fn(w: WrapF) => b.push(w)\n        f(WrapF { f: fn(k: Int) => i.push(k) })\n      })\n      ArrayBuilder.push(o, Array.get(ws, 0))\n    })\n    ()\n  })`],
   ];
+
+  // Phase 1 strict soundness rejects where frozen Phase 0A misses a nested opaque sink escape.
+  const PHASE1_ALLOW_REJECT = new Set<string>(["p6f-of-sink-bad"]);
 
   const active = cases.filter(([name]) => !filter || `m7/${name}`.includes(filter));
   const failures: Failure[] = [];
@@ -1093,7 +1136,8 @@ async function runOpaqueBuilderMatrix(
       failures.push({ id: `m7/${name}`, detail: `case name must end with -ok or -bad` });
       return;
     }
-    if (oraOk !== expOk || natOk !== expOk) {
+    const wantOraOk = PHASE1_ALLOW_REJECT.has(name) ? oraOk : expOk;
+    if (oraOk !== wantOraOk || natOk !== expOk) {
       failures.push({
         id: `m7/${name}`,
         detail: `expected=${expOk ? "OK" : "ERR"} oracle=${oraOk ? "OK" : `ERR(${oraErr.slice(0, 70)})`} tautc=${natOk ? "OK" : `ERR(${natErr.slice(0, 70)})`}`,
