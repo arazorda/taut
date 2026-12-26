@@ -6231,6 +6231,360 @@ pub export fn wrap(s: SinkList(Never)) -> Int = {
     { ok: false, code: "TypeMismatch" },
   );
 
+  // --- 57. Commit 81 #1112 Astra C80 blockers (C80-4..C80-8) ---
+  add(
+    "domain/c81-c80-4-qual-gen-adt-oob-reject",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub type A(a) = | Mk(D, a)
+fn id(v: a) -> a = v
+pub export fn wrap(n: Int) -> Int = {
+  let z: A(Int) = id(v: A.Mk(11, n))
+  1
+}
+`),
+    { ok: false, code: "InvalidLiteralBounds" },
+  );
+  add(
+    "domain/c81-c80-5-pos-spread-under-id-reject",
+    "domain",
+    wrapMod(`
+pub opaque type Pos = Int invariant self > 0
+fn id(v: a) -> a = v
+pub export fn wrap(n: Int) -> Int = {
+  let z: { x: Pos, y: Int } = id(v: { ..{ x: 1, y: n }, y: 2 })
+  1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c81-c80-5-dom-spread-under-id-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = v
+pub export fn wrap(n: Int) -> Int = {
+  let z: { x: D, y: Int } = id(v: { ..{ x: 5, y: n }, y: 2 })
+  1
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+  add(
+    "domain/c81-c80-6-um1-under-id-lam-param-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = v
+fn um1(x: a, g: fn(a) -> b) -> b = g(x)
+pub export fn wrap(n: Int) -> Int = {
+  let z: D = id(v: um1(x: n, g: fn(i) => D.from_int(i)))
+  1
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+  add(
+    "domain/c81-c80-7-spread-override-ty-reject",
+    "domain",
+    wrapMod(`
+pub export fn wrap(n: Int) -> Int = {
+  let r = { ..{ x: n }, x: true }
+  1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c81-c80-7-spread-override-dom-reject",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int = {
+  let r = { ..{ x: D.from_int(n) }, x: n }
+  1
+}
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "domain/c81-c80-7-var-spread-reject",
+    "domain",
+    wrapMod(`
+pub type A = | Mk { x: Int }
+pub export fn wrap(n: Int) -> Int = {
+  let v = A.Mk { ..n, x: n }
+  1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c81-c80-7-err-dup-field-reject",
+    "domain",
+    wrapMod(`
+pub error E = | Bad { x: Int }
+pub export fn wrap(n: Int) -> Int = {
+  let e = Bad { x: n, x: 2 }
+  1
+}
+`),
+    { ok: false, code: "DuplicateField" },
+  );
+  add(
+    "domain/c81-c80-7-err-qual-ok",
+    "domain",
+    wrapMod(`
+pub error E = | Bad { x: Int }
+pub export fn wrap(n: Int) -> Int = {
+  let e = E.Bad { x: n }
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c81-c80-7-gen-qual-rec-var-dom-reject",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub type A(a) = | Mk { x: a }
+fn id(v: a) -> a = v
+pub export fn wrap(n: Int) -> Int = {
+  let z: A(D) = id(v: A.Mk { x: 5 })
+  1
+}
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "domain/c81-c80-7-ambig-rec-var-unann-reject",
+    "domain",
+    wrapMod(`
+pub type A = | Mk { x: Int }
+pub type B = | Mk { x: Int }
+pub export fn wrap(n: Int) -> Int = {
+  let v = Mk { x: n }
+  1
+}
+`),
+    { ok: false, code: "AmbiguousConstructor" },
+  );
+  add(
+    "domain/c81-c80-7-ambig-rec-var-ann-ok",
+    "domain",
+    wrapMod(`
+pub type A = | Mk { x: Int }
+pub type B = | Mk { x: Int }
+pub export fn wrap(n: Int) -> Int = {
+  let v: B = Mk { x: n }
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c81-c80-8-map-under-id-oob-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = v
+pub export fn wrap(n: Int) -> Int = {
+  let xs: Array(D) = id(v: Array.map([n], fn(i) => 11))
+  1
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+  add(
+    "domain/c81-c80-8-pipe-map-under-id-oob-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = v
+pub export fn wrap(n: Int) -> Int = {
+  let xs: Array(D) = id(v: [n] |> Array.map(fn(i) => 11))
+  1
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+
+  // --- 58. Commit 81 #1113 Opus C80 blockers (R1/S1, R2/S3, R3, bonuses) ---
+  add(
+    "domain/c81-opus-r1-if-fold-narrow-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let y = if n > 9 { q } else { Array.fold([n], init: q, step: fn(acc, i) => acc + acc) }
+  1
+}
+`),
+    { ok: true, minNarrowings: 2 },
+  );
+  add(
+    "domain/c81-opus-s1-arr-fold-narrow-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let y = Array.get([q, Array.fold([n], init: q, step: fn(acc, i) => acc + acc)], 1)
+  1
+}
+`),
+    { ok: true, minNarrowings: 2 },
+  );
+  add(
+    "domain/c81-opus-r2-nested-if-opaque-reject",
+    "domain",
+    wrapMod(`
+pub opaque type B = Int invariant self > 0
+pub export fn wrap(n: Int) -> Int = {
+  let bb: B = 1
+  let y = if n > 9 { bb } else { if n > 0 { 0 - n } else { bb } }
+  1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c81-opus-s3-arr-if-opaque-reject",
+    "domain",
+    wrapMod(`
+pub opaque type B = Int invariant self > 0
+pub export fn wrap(n: Int) -> Int = {
+  let bb: B = 1
+  let y = [bb, if n > 0 { 0 - n } else { bb }]
+  1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c81-opus-r2-nested-match-opaque-reject",
+    "domain",
+    wrapMod(`
+pub opaque type B = Int invariant self > 0
+pub export fn wrap(n: Int) -> Int = {
+  let bb: B = 1
+  let y = if n > 9 { bb } else { match n { 0 => 0 - n, _ => bb } }
+  1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c81-opus-r3-if-um1-q-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+fn um1(x: a, g: fn(a) -> b) -> b = g(x)
+pub export fn wrap(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let y = if n > 0 { q } else { um1(x: n, g: fn(i) => q) }
+  1
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+  add(
+    "domain/c81-opus-r3-id-um1-q-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = v
+fn um1(x: a, g: fn(a) -> b) -> b = g(x)
+pub export fn wrap(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let y: D = id(v: um1(x: n, g: fn(i) => q))
+  1
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+  add(
+    "domain/c81-opus-bonus-map-opaque-lit-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub opaque type B = Int invariant self > 0
+pub export fn wrap(n: Int) -> Int = {
+  let y: Array(B) = Array.map([n], fn(i) => 1)
+  let z: Array(B) = [n] |> Array.map(fn(i) => 1)
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c81-opus-bonus-array-get-dom-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int = {
+  let y: D = Array.get([5], 0)
+  let z: D = Array.get(Array.map([n], fn(i: Int) => 5), 0)
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c81-opus-bonus-array-get-opaque-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub opaque type B = Int invariant self > 0
+pub export fn wrap(n: Int) -> Int = {
+  let y: B = Array.get([n], 0)
+  1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  // --- 59. Commit 81 #1123 Neon C80-5 & C80-4 MapPos ---
+  add(
+    "domain/c81-neon-c80-5-builder-gen-region-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain D = Int in 0..=10
+fn helper(v: (D, Int), b: ArrayBuilder(a)) -> Int = v.1
+pub export fn wrap(n: Int) -> Int = {
+  let arr: Array(Int) = Array.build(fn(b) => {
+    b.push(1)
+    let _ = helper(v: (11, 1 / (n - n)), b: b)
+  })
+  Array.len(arr)
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+  add(
+    "domain/c81-neon-c80-4-map-pos-sub-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub opaque type Pos = Int invariant self > 0
+pub export fn wrap(n: Int) -> Int = {
+  let y: Array(Pos) = Array.map([n], fn(i) => 0 - i)
+  Array.len(y)
+}
+`),
+    { ok: true },
+  );
+
   return cases;
 }
 

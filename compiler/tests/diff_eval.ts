@@ -5703,6 +5703,202 @@ pub export fn main(n: Int) -> Int = {
       expectStatus: "trap",
       expectTrapKind: "DomainBoundViolation",
     },
+
+    // --- C81 / #1111: Astra C80-2 (no depth cutoffs) + C80-1 (FiniteFloat contract arith) ---
+    {
+      id: "domain/c81-c80-2-struct-arr26-subst-trap",
+      group: "domain",
+      src: `module C81Arr26
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct S(a) { v: ${"Array(".repeat(26)}a${")".repeat(26)} }
+fn id(v: a) -> a = v
+pub export fn main() -> Int = {
+  let z: S(D) = id(v: S { v: ${"[".repeat(26)}11${"]".repeat(26)} })
+  7
+}
+`,
+      fn: "C81Arr26.main",
+      args: [],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c81-c80-2-struct-arr66-subst-trap",
+      group: "domain",
+      src: `module C81Arr66
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct S(a) { v: ${"Array(".repeat(66)}a${")".repeat(66)} }
+fn id(v: a) -> a = v
+pub export fn main() -> Int = {
+  let z: S(D) = id(v: S { v: ${"[".repeat(66)}11${"]".repeat(66)} })
+  7
+}
+`,
+      fn: "C81Arr66.main",
+      args: [],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "contracts/c81-c80-1-finite-float-inv-div-trap",
+      group: "contracts",
+      src: `module C81FFInvDiv
+level L1
+realm shared
+pub opaque type F = FiniteFloat
+  invariant self / 2.0 == 0.0
+pub export fn main() -> Int = {
+  let z: F = 1.0
+  7
+}
+`,
+      fn: "C81FFInvDiv.main",
+      args: [],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "contracts/c81-c80-1-finite-float-inv-add-ok",
+      group: "contracts",
+      src: `module C81FFInvAdd
+level L1
+realm shared
+pub opaque type F = FiniteFloat
+  invariant self + 1.25 == 2.5
+pub export fn main() -> Int = {
+  let z: F = 1.25
+  7
+}
+`,
+      fn: "C81FFInvAdd.main",
+      args: [],
+      expectStatus: "ok",
+    },
+
+    // --- C81 / #1114: Opus S2 (generic record spread narrowing soundness) ---
+    {
+      id: "domain/c81-opus-s2-gen-rec-spread-bound",
+      group: "domain",
+      src: `module C81OpusS2
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r = { a: q, b: 1 }
+  let x = id(v: { ..r, a: q + q })
+  if x.a > D.max { 99 } else { 1 }
+}
+`,
+      fn: "C81OpusS2.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c81-opus-s2-gen-rec-spread-ok",
+      group: "domain",
+      src: `module C81OpusS2Ok
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r = { a: q, b: 1 }
+  let x = id(v: { ..r, a: q + q })
+  if x.a > D.max { 99 } else { 1 }
+}
+`,
+      fn: "C81OpusS2Ok.main",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
+
+    // --- C81 / #1122: Neon C80-3 (generic Struct/Adt TV-field propagation into Struct child) ---
+    {
+      id: "domain/c81-c80-3-box-rc-div0",
+      group: "domain",
+      src: `module C81BoxRc
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct RC { v: (D, Int) }
+pub struct Box(a) { val: a }
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let y: Box(RC) = id(v: Box { val: RC { v: (11, 1 / (n - n)) } })
+  1
+}
+`,
+      fn: "C81BoxRc.main",
+      args: [vInt(5)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c81-c80-3-wrap-rc-div0",
+      group: "domain",
+      src: `module C81WrapRc
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct RC { v: (D, Int) }
+pub type Wrap(a) = | W(a)
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let y: Wrap(RC) = id(v: W(RC { v: (11, 1 / (n - n)) }))
+  1
+}
+`,
+      fn: "C81WrapRc.main",
+      args: [vInt(5)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c81-c80-3-fn-box-rc-div0",
+      group: "domain",
+      src: `module C81FnBoxRc
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct RC { v: (D, Int) }
+pub struct Box(a) { val: a }
+fn f(x: Box(RC), k: a) -> Int = 1
+pub export fn main(n: Int) -> Int = f(x: Box { val: RC { v: (11, 1 / (n - n)) } }, k: n)
+`,
+      fn: "C81FnBoxRc.main",
+      args: [vInt(5)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c81-c80-3-outerg-concrete-field-bound",
+      group: "domain",
+      src: `module C81OuterG
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct Inner { v: (D, Int) }
+pub struct OuterG(a) { inn: Inner, k: a }
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let y: OuterG(Int) = id(v: OuterG { inn: Inner { v: (q + q, 1 / (n - n)) }, k: 1 })
+  y.k
+}
+`,
+      fn: "C81OuterG.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
   ];
 }
 

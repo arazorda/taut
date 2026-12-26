@@ -228,7 +228,7 @@ interface GenProg {
 function genProgram(idx: number, rng: Rng): GenProg {
   const modName = `Fuzz.P${idx}`;
   const hdr = `module ${modName}\nlevel L3\nrealm shared\nimport Core.Array\nimport Core.Decimal\n\n`;
-  const fam = idx % 40;
+  const fam = idx % 43;
 
   switch (fam) {
     case 0: {
@@ -834,7 +834,7 @@ pub export fn main(n: Int) -> Int
             : `${b25dh}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(if n > 0 { n } else { 3 })\n  let a = match n { 6 => q, _ => 5, }\n  let b = match n { 6 => (q, 1), _ => (5, 1), }\n  let c = match n { 6 => [q], _ => [5], }\n  if a == 5 { b.1 } else { Array.len(c) }\n}\n`;
       return { family: "if-match-dom-lit-join-b25d", modName, src, args: [vInt(n)] };
     }
-    default: {
+    case 39: {
       // Structs nested inside containers & struct spreads passed to generic calls (Opus C79 B25b + Astra C79 B1)
       const n = rng.pick([3, 6]);
       const shape = rng.int(0, 4);
@@ -849,6 +849,50 @@ pub export fn main(n: Int) -> Int
               ? `${b25bh}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let b = S { v: (q, 1), w: 1 }\n  let z: S = id(v: S { ..b, v: (11, 1) })\n  z.w\n}\n`
               : `${b25bh}pub export fn main(n: Int) -> Int uses {} = {\n  let z: S = id(v: S { v: (11, 1), w: 1 / (n - n) })\n  z.w\n}\n`;
       return { family: "nested-struct-spread-b25b-b1", modName, src, args: [vInt(n)] };
+    }
+    case 40: {
+      // `Array.fold` inside later `if`/`match` branches & array elements (Opus C80 R1/S1)
+      const n = rng.pick([4, 6]);
+      const shape = rng.int(0, 3);
+      const r1h = `${hdr}pub domain D = Int in 0..=10\n`;
+      const src = shape === 0
+        ? `${r1h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let y = if n > 9 { q } else { Array.fold([n], init: q, step: fn(acc, i) => acc + acc) }\n  if y > D.max { 99 } else { 1 }\n}\n`
+        : shape === 1
+          ? `${r1h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let y = match n { 9 => q, _ => Array.fold([n], init: q, step: fn(acc, i) => acc + acc), }\n  if y > D.max { 99 } else { 1 }\n}\n`
+          : shape === 2
+            ? `${r1h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let y = if n > 9 { q } else { let k = n\n    Array.fold([k], init: q, step: fn(acc, i) => acc + acc) }\n  if y > D.max { 99 } else { 1 }\n}\n`
+            : `${r1h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let y = Array.get([q, Array.fold([n], init: q, step: fn(acc, i) => acc + acc)], 1)\n  if y > D.max { 99 } else { 1 }\n}\n`;
+      return { family: "fold-branch-arr-r1s1", modName, src, args: [vInt(n)] };
+    }
+    case 41: {
+      // Record spreads inside generic calls (S2) & nested `if`/`match` domain/opaque joins (R2/S3)
+      const n = rng.pick([3, 6]);
+      const shape = rng.int(0, 3);
+      const s2h = `${hdr}pub domain D = Int in 0..=10\npub opaque type B = Int\n  invariant self > 0\nfn id(v: a) -> a = v\n`;
+      const src = shape === 0
+        ? `${s2h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let x = id(v: { ..r, a: q + q })\n  if x.a > D.max { 99 } else { 1 }\n}\n`
+        : shape === 1
+          ? `${s2h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let x = id(v: { ..r, a: 5 })\n  if x.a > D.max { 99 } else { x.b }\n}\n`
+          : shape === 2
+            ? `${s2h}pub export fn main(n: Int) -> Int uses {} = {\n  let bb: B = 1\n  let y = if n > 9 { bb } else { if n > 0 { bb } else { bb } }\n  let z: B = y\n  1\n}\n`
+            : `${s2h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let y = match n { 9 => q, _ => if n > 5 { q } else { 5 }, }\n  if y == 5 { 1 } else { 2 }\n}\n`;
+      return { family: "rec-spread-join-s2-r2s3", modName, src, args: [vInt(n)] };
+    }
+    default: {
+      // Generic HOF `um1` inside branches/generic args (R3/C80-6) & contextual `Array.map` inside `id` (C80-8)
+      const n = rng.pick([3, 6]);
+      const shape = rng.int(0, 4);
+      const r3h = `${hdr}pub domain D = Int in 0..=10\npub opaque type B = Int\n  invariant self > 0\nfn id(v: a) -> a = v\nfn um1(x: a, g: fn(a) -> b) -> b = g(x)\n`;
+      const src = shape === 0
+        ? `${r3h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let y = if n > 9 { q } else { um1(x: n, g: fn(i) => q) }\n  if y > D.max { 99 } else { 1 }\n}\n`
+        : shape === 1
+          ? `${r3h}pub export fn main(n: Int) -> Int uses {} = {\n  let z: D = id(v: um1(x: n, g: fn(i) => D.from_int(i)))\n  if z > D.max { 99 } else { 1 }\n}\n`
+          : shape === 2
+            ? `${r3h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let z: D = id(v: um1(x: n, g: fn(i) => q + q))\n  if z > D.max { 99 } else { 1 }\n}\n`
+            : shape === 3
+              ? `${r3h}pub export fn main(n: Int) -> Int uses {} = {\n  let xs: Array(D) = id(v: Array.map([n], fn(i) => 11))\n  Array.len(xs)\n}\n`
+              : `${r3h}pub export fn main(n: Int) -> Int uses {} = {\n  let xs: Array(D) = id(v: [n] |> Array.map(fn(i) => 11))\n  let yb: Array(B) = Array.map([n], fn(i) => 1)\n  Array.len(xs) + Array.len(yb)\n}\n`;
+      return { family: "um1-map-ctx-r3-c806-c808", modName, src, args: [vInt(n)] };
     }
   }
 }

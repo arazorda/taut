@@ -1282,17 +1282,35 @@ fn check_builtin_call(
             return Option.Some(check_array_build(mut ctx, args_sr, sp, expected))
         }
         if fn_name == "get" {
+            let get_hint_only: bool = ctx.hint_only
+            ctx.hint_only = false
             if args_sr.len != 2u32 {
                 ctx.diag("ArityMismatch", sp, "Array.get expects 2 arguments, got ${args_sr.len}")
                 return Option.Some(TY_NEVER)
             }
             let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
             let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
-            let t0: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+            let arr_hint: TypeId = if expected.raw != NO_TYPE {
+                ctx.env.pool.mk_array(expected)
+            } else {
+                TypeId { raw: NO_TYPE }
+            }
+            ctx.hint_only = get_hint_only || (expected.raw != NO_TYPE && (ctx.env.pool.kind(expected) is TypeKind.Opaque { .. }))
+            let t0: TypeId = check_expr(mut ctx, a0.value, arr_hint)
+            ctx.hint_only = false
             let t1: TypeId = check_expr(mut ctx, a1.value, TY_INT)
             let _ = ctx.check_assign(TY_INT, t1, a1.span, "Array.get")
             return Option.Some(match ctx.env.pool.kind(t0) {
-                TypeKind.Array { elem } => elem,
+                TypeKind.Array { elem } => {
+                    if expected.raw != NO_TYPE && (ctx.env.pool.kind(expected) is TypeKind.Opaque { .. }) && elem.raw != expected.raw && !(ctx.env.pool.kind(elem) is TypeKind.Never) && !(ctx.env.pool.kind(elem) is TypeKind.ErrorTy) {
+                        let es_g: str = format_type(ctx.env.pool, ctx.env.interner, expected)
+                        let as_g: str = format_type(ctx.env.pool, ctx.env.interner, elem)
+                        ctx.diag("TypeMismatch", a0.span, "Type mismatch: expected '${es_g}', got '${as_g}'")
+                        TY_ERROR
+                    } else {
+                        elem
+                    }
+                },
                 TypeKind.Never => {
             ctx.diag("NonCallableType", sp, "Cannot call value of non-function type 'Never'")
             TY_ERROR
@@ -1772,6 +1790,8 @@ fn check_array_fold(
     if !step_ok {
         ctx.diag("ArgumentOrderOrLabelMismatch", step_a.span, "Last argument to 'Array.fold' must be named 'step:'")
     }
+    let fold_hint_only: bool = ctx.hint_only
+    ctx.hint_only = false
     let xs_ty: TypeId = check_expr(mut ctx, xs_arg.value, TypeId { raw: NO_TYPE })
     let elem_ty: TypeId = match expect_array_elem(mut ctx, xs_ty, xs_arg.span, "Array.fold") {
         Option.Some(e) => e,
@@ -1779,7 +1799,7 @@ fn check_array_fold(
     }
     let fold_regs: RegionSetId = collect_ty_regions(mut ctx.env.pool, elem_ty)
     fold_regs = ctx.env.pool.union_regions(fold_regs, collect_nominal_captured_regions(mut ctx.env.pool, elem_ty))
-    let acc_ty: TypeId = expected
+    let acc_ty: TypeId = if fold_hint_only { TypeId { raw: NO_TYPE } } else { expected }
     let has_init: bool = false
     let has_step: bool = false
     let i: u32 = 1u32
@@ -2106,7 +2126,7 @@ fn check_callback_1(
             let r_ann: TypeId = if has_ret_ann { resolve_local_ty(mut ctx, ret) } else { TypeId { raw: NO_TYPE } }
             let eff_ret_hint: TypeId = if has_ret_ann { r_ann } else { ret_hint }
             let prev_ho_cb: bool = ctx.hint_only
-            if eff_ret_hint.raw != NO_TYPE {
+            if has_ret_ann {
                 ctx.hint_only = false
             }
             let bty: TypeId = check_expr(mut ctx, body, eff_ret_hint)
@@ -2120,6 +2140,12 @@ fn check_callback_1(
                     if is_ab_bty { bty } else { merge_regions_into_expected(mut ctx.env.pool, r_ann, bty) }
                 } else {
                     r_ann
+                }
+            } else if eff_ret_hint.raw != NO_TYPE && !prev_ho_cb && bty.raw != eff_ret_hint.raw && ((ctx.env.pool.kind(eff_ret_hint) is TypeKind.Opaque { .. }) || (ctx.env.pool.kind(bty) is TypeKind.Opaque { .. })) {
+                if ctx.check_assign(eff_ret_hint, bty, sp, reason) {
+                    eff_ret_hint
+                } else {
+                    bty
                 }
             } else {
                 bty
@@ -2256,17 +2282,24 @@ fn check_array_map(
     is_try: bool,
     expected: TypeId,
 ) -> TypeId {
+    let map_hint_only: bool = ctx.hint_only
+    ctx.hint_only = false
     if args_sr.len != 2u32 {
         ctx.diag("ArityMismatch", sp, "Array.map expects 2 arguments")
         return TY_NEVER
     }
-    let elem_ret_hint: TypeId = if expected.raw != NO_TYPE {
+    let elem_ret_hint_raw: TypeId = if expected.raw != NO_TYPE {
         match ctx.env.pool.kind(expected) {
             TypeKind.Array { elem } => elem,
             _ => TypeId { raw: NO_TYPE },
         }
     } else {
         TypeId { raw: NO_TYPE }
+    }
+    let elem_ret_hint: TypeId = if map_hint_only && elem_ret_hint_raw.raw != NO_TYPE {
+        unnarrow_hint_ty(mut ctx.env.pool, elem_ret_hint_raw)
+    } else {
+        elem_ret_hint_raw
     }
     let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
     let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
@@ -2342,7 +2375,10 @@ fn check_array_map(
                 ctx.collect_try_errors = true
                 ctx.try_body_errors = Vec.new()
                 let diags_before_lam: u64 = ctx.env.diagnostics.len()
+                let prev_ho_m1: bool = ctx.hint_only
+                ctx.hint_only = map_hint_only
                 let rt_l: TypeId = check_callback_1(mut ctx, cb_unwrapped, elem_ty, elem_ret_hint, sp, "map")
+                ctx.hint_only = prev_ho_m1
                 let lam_had_diags: bool = ctx.env.diagnostics.len() > diags_before_lam
                 let lam_errs: Vec<DefId> = Vec.with_capacity(ctx.try_body_errors.len())
                 let lei: u64 = 0u64
@@ -2352,7 +2388,11 @@ fn check_array_map(
                 check_try_map_err_defs(mut ctx, lam_errs.view_of(), direct_try_map, prev_tc_map, prev_fdefs_map.view_of(), lam_had_diags, sp)
                 rt_l
             } else {
-                check_callback_1(mut ctx, cb_unwrapped, elem_ty, elem_ret_hint, sp, "map")
+                let prev_ho_m2: bool = ctx.hint_only
+                ctx.hint_only = map_hint_only
+                let rt_m2: TypeId = check_callback_1(mut ctx, cb_unwrapped, elem_ty, elem_ret_hint, sp, "map")
+                ctx.hint_only = prev_ho_m2
+                rt_m2
             }
         },
         _ => {
@@ -3219,9 +3259,11 @@ pub fn make_lambda_subst_hint(
             }
             let sr_raw: TypeId = substitute_ty(mut ctx.env.pool, fr_l, pre_subst)
             let changed_any: bool = sr_raw.raw != fr_l.raw
+            let ret_has_unnarrowed: bool = ty_has_unnarrowed_dom(ctx.env.pool, sr_raw)
             let ret_unsolved: bool = contains_infer_var(ctx.env.pool, sr_raw)
                 || ty_contains_any_var_id(ctx.env.pool, sr_raw, own_param_ids.clone())
-            if !ty_has_unnarrowed_dom(ctx.env.pool, sr_raw) {
+                || ret_has_unnarrowed
+            if true {
                 let all_params_safe: bool = true
                 let sp_v: Vec<TypeId> = Vec.with_capacity(fp_l.len.to_u64())
                 let li: u32 = 0u32
@@ -3417,7 +3459,7 @@ fn check_ctor_call_prefixed(
                     if ctor_hint_only && has_v && ctx_sub_t.raw != NO_TYPE && ty_has_type_var(ctx.env.pool, sub_before_c) {
                         ctx.hint_only = true
                     }
-                    let owner_is_gen_c: bool = tp_names.len() > 0u64
+                    let owner_is_gen_c: bool = tp_names.len() > 0u64 && mod_prefix.len() == 0u64
                     let arg_hint_eff: TypeId = if ctor_hint_only && owner_is_gen_c && arg_hint.raw != NO_TYPE {
                         unnarrow_hint_ty(mut ctx.env.pool, arg_hint)
                     } else {
@@ -4595,6 +4637,8 @@ pub fn check_pipe_call(
     // rejecting `Cast`, `InnerIdPipe`, `BlockLiteral`, `IfLiteral`, `EmptyLambda`, `PipeLiteral`,
     // `HintPlainBare`, `HintPlainCall`). Record whether `left` is a direct lambda literal so
     // `PipeFnCall`/`PipeFnBare` can narrow `D~ -> D` at the call boundary (`typecheck.ts:5143`).
+    let pipe_outer_ho: bool = ctx.hint_only
+    ctx.hint_only = false
     let prev_ni: bool = ctx.retry_saw_non_idempotent
     let prev_lf_outer: bool = ctx.last_expr_fallible
     let prev_lam_lhs: bool = ctx.pipe_lhs_is_lambda
@@ -4619,7 +4663,9 @@ pub fn check_pipe_call(
         taut_syntax.ExprKind.TryProp { .. } => true,
         _ => false,
     }
+    ctx.hint_only = pipe_outer_ho
     let out_p: TypeId = check_pipe_call_rhs_ex(mut ctx, lty, left_saw_ni, left_is_block, right, sp, expected)
+    ctx.hint_only = false
     ctx.pipe_lhs_is_lambda = prev_lam_lhs
     ctx.pipe_lhs_expr = prev_lam_expr
     // Match Phase 0A `typecheck.ts:7555-7573`: only restore outer fallibility when the
@@ -4640,6 +4686,8 @@ pub fn check_pipe_call_rhs_ex(
     sp: taut_syntax.NodeSpan,
     expected: TypeId,
 ) -> TypeId {
+    let pipe_hint_only: bool = ctx.hint_only
+    ctx.hint_only = false
     let direct_try_prop: bool = ctx.in_try_prop
     ctx.in_try_prop = false
     let rkind: taut_syntax.ExprKind = ctx.ast.exprs[right.to_u64()].kind
@@ -4650,7 +4698,9 @@ pub fn check_pipe_call_rhs_ex(
             let diags_before_p: u64 = ctx.env.diagnostics.len()
             ctx.in_try_prop = true
             ctx.last_expr_fallible = false
+            ctx.hint_only = pipe_hint_only
             let out: TypeId = check_pipe_call_rhs_ex(mut ctx, lty, left_saw_ni, left_is_block, target, sp, expected)
+            ctx.hint_only = false
             let was_fallible_pipe: bool = ctx.last_expr_fallible
             ctx.in_try_prop = prev
             ctx.last_expr_fallible = prev_lf || was_fallible_pipe || ctx.env.diagnostics.len() > diags_before_p
@@ -4723,7 +4773,7 @@ pub fn check_pipe_call_rhs_ex(
                                 }
                                 let fold_regs: RegionSetId = collect_ty_regions(mut ctx.env.pool, elem_ty)
                                 fold_regs = ctx.env.pool.union_regions(fold_regs, collect_nominal_captured_regions(mut ctx.env.pool, elem_ty))
-                                let acc_ty: TypeId = expected
+                                let acc_ty: TypeId = if pipe_hint_only { TypeId { raw: NO_TYPE } } else { expected }
                                 let has_init_p: bool = false
                                 let has_step_p: bool = false
                                 let i: u32 = 0u32
@@ -4916,13 +4966,18 @@ pub fn check_pipe_call_rhs_ex(
                                     },
                                     _ => {},
                                 }
-                                let elem_ret_hint_p: TypeId = if expected.raw != NO_TYPE {
+                                let elem_ret_hint_p_raw: TypeId = if expected.raw != NO_TYPE {
                                     match ctx.env.pool.kind(expected) {
                                         TypeKind.Array { elem } => elem,
                                         _ => TypeId { raw: NO_TYPE },
                                     }
                                 } else {
                                     TypeId { raw: NO_TYPE }
+                                }
+                                let elem_ret_hint_p: TypeId = if pipe_hint_only && elem_ret_hint_p_raw.raw != NO_TYPE {
+                                    unnarrow_hint_ty(mut ctx.env.pool, elem_ret_hint_p_raw)
+                                } else {
+                                    elem_ret_hint_p_raw
                                 }
                                 let rty: TypeId = match ctx.ast.exprs[unwrap_paren_expr(ctx.ast, a0.value).to_u64()].kind {
                                     taut_syntax.ExprKind.Lambda { params: _, ret: _, body: _ } => {
@@ -4934,7 +4989,9 @@ pub fn check_pipe_call_rhs_ex(
                                             ctx.collect_try_errors = true
                                             ctx.try_body_errors = Vec.new()
                                             let diags_before_lamp: u64 = ctx.env.diagnostics.len()
+                                            ctx.hint_only = pipe_hint_only
                                             let rt_lp: TypeId = check_callback_1(mut ctx, a0.value, elem_ty, elem_ret_hint_p, sp, "map")
+                                            ctx.hint_only = false
                                             let lam_had_diags_p: bool = ctx.env.diagnostics.len() > diags_before_lamp
                                             let lam_errs_p: Vec<DefId> = Vec.with_capacity(ctx.try_body_errors.len())
                                             let leip: u64 = 0u64
@@ -4944,7 +5001,10 @@ pub fn check_pipe_call_rhs_ex(
                                             check_try_map_err_defs(mut ctx, lam_errs_p.view_of(), direct_try_prop, prev_tc_pm, prev_fdefs_pm.view_of(), lam_had_diags_p, sp)
                                             rt_lp
                                         } else {
-                                            check_callback_1(mut ctx, a0.value, elem_ty, elem_ret_hint_p, sp, "map")
+                                            ctx.hint_only = pipe_hint_only
+                                            let rt_lp2: TypeId = check_callback_1(mut ctx, a0.value, elem_ty, elem_ret_hint_p, sp, "map")
+                                            ctx.hint_only = false
+                                            rt_lp2
                                         }
                                     },
                                     _ => {

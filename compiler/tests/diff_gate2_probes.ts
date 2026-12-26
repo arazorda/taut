@@ -42,6 +42,7 @@ import {
   vBool,
   vDecimal53,
   vDomain,
+  vFiniteFloat,
   vFloat64,
   vInt,
   vInt32,
@@ -3904,6 +3905,211 @@ void bad; void badN;
       assertEq(caughtKind, expectedTrap, `${id}: JS trap mismatch`);
     });
   }
+
+  // =========================================================================
+  // Section BJ: #1110 Astra C80 (C80-1, C80-2 JS depth 65, C80-3, C80-9 d13)
+  // =========================================================================
+  const C1110_HDR = `level L1\nrealm shared\n`;
+  const C1110_3WAY: Array<[string, string, TautValue, boolean, boolean]> = [
+    ["c1110/c801-inv-div-ok", `module BJ01\n${C1110_HDR}pub opaque type F = FiniteFloat\n  invariant self / 2.0 == 0.0\npub export fn main(n: FiniteFloat) -> Int = { let z: F = n\n  7 }\n`, vFiniteFloat(0.0), false, true],
+    ["c1110/c801-inv-div-trap", `module BJ02\n${C1110_HDR}pub opaque type F = FiniteFloat\n  invariant self / 2.0 == 0.0\npub export fn main(n: FiniteFloat) -> Int = { let z: F = n\n  7 }\n`, vFiniteFloat(1.0), false, true],
+    ["c1110/c801-inv-add-ok", `module BJ03\n${C1110_HDR}pub opaque type F = FiniteFloat\n  invariant self + self == 2.5\npub export fn main(n: FiniteFloat) -> Int = { let z: F = n\n  7 }\n`, vFiniteFloat(1.25), false, true],
+    ["c1110/c801-inv-add-trap", `module BJ04\n${C1110_HDR}pub opaque type F = FiniteFloat\n  invariant self + self == 2.5\npub export fn main(n: FiniteFloat) -> Int = { let z: F = n\n  7 }\n`, vFiniteFloat(1.0), false, true],
+    ["c1110/c801-inv-neg-ok", `module BJ05\n${C1110_HDR}pub opaque type F = FiniteFloat\n  invariant -self < 0.0\npub export fn main(n: FiniteFloat) -> Int = { let z: F = n\n  7 }\n`, vFiniteFloat(1.5), false, true],
+    ["c1110/c801-inv-neg-trap", `module BJ06\n${C1110_HDR}pub opaque type F = FiniteFloat\n  invariant -self < 0.0\npub export fn main(n: FiniteFloat) -> Int = { let z: F = n\n  7 }\n`, vFiniteFloat(-1.5), false, true],
+    ["c1110/c801-req-div-ok", `module BJ07\n${C1110_HDR}fn g(y: FiniteFloat) -> Int\n  requires y / 2.0 == 0.0\n= 7\npub export fn main(n: FiniteFloat) -> Int = g(y: n)\n`, vFiniteFloat(0.0), true, true],
+    ["c1110/c801-req-div-trap", `module BJ08\n${C1110_HDR}fn g(y: FiniteFloat) -> Int\n  requires y / 2.0 == 0.0\n= 7\npub export fn main(n: FiniteFloat) -> Int = g(y: n)\n`, vFiniteFloat(1.0), true, true],
+    ["c1110/c801-inv-div0", `module BJ09\n${C1110_HDR}pub opaque type F = FiniteFloat\n  invariant self / 0.0 == 0.0\npub export fn main(n: FiniteFloat) -> Int = { let z: F = n\n  7 }\n`, vFiniteFloat(1.0), false, true],
+    ["c1110/c803-add-ovf", `module BJ10\n${C1110_HDR}pub export fn main(n: Int) -> Float64 = { let y: FiniteFloat = 1.0e308\n  let x: FiniteFloat = y + y\n  0.0 }\n`, vInt(0), false, true],
+    ["c1110/c803-mul-ovf", `module BJ11\n${C1110_HDR}pub export fn main(n: Int) -> Float64 = { let y: FiniteFloat = 1.0e200\n  let x: FiniteFloat = y * y\n  0.0 }\n`, vInt(0), false, true],
+    ["c1110/c803-div-ovf", `module BJ12\n${C1110_HDR}pub export fn main(n: Int) -> Float64 = { let y: FiniteFloat = 1.0e308\n  let z: FiniteFloat = 1.0e-10\n  let x: FiniteFloat = y / z\n  0.0 }\n`, vInt(0), false, true],
+    ["c1110/c803-inv-ovf", `module BJ13\n${C1110_HDR}pub opaque type F = FiniteFloat\n  invariant self + self > 0.0\npub export fn main(n: FiniteFloat) -> Int = { let z: F = n\n  7 }\n`, vFiniteFloat(1.0e308), false, true],
+  ];
+  for (const [id, src, arg, specsOnly, isExp] of C1110_3WAY) {
+    if (specsOnly) {
+      add(`${id}-specs`, (b) => run3WayCase(b, `${id}-specs`, src, "main", [arg], { isExport: isExp, specs: true }));
+    } else {
+      for (const specs of [false, true]) {
+        const tag = specs ? "specs" : "default";
+        add(`${id}-${tag}`, (b) => run3WayCase(b, `${id}-${tag}`, src, "main", [arg], { isExport: isExp, specs }));
+      }
+    }
+  }
+  // C80-2 JS depth 65 generic struct Array^65(a) (no semantic depth cutoff)
+  const arrTy65 = "Array(".repeat(65) + "a" + ")".repeat(65);
+  const arrVal65 = "[".repeat(65) + "q + q" + "]".repeat(65);
+  for (const [tag, nVal, expTrap] of [["ok", 3, ""], ["oob", 6, "DomainBoundViolation"]] as const) {
+    add(`c1110/c802-js-depth65-${tag}`, async (b) => {
+      const modName = tag === "ok" ? "BJ14" : "BJ15";
+      const src = `module ${modName}\n${C1110_HDR}pub domain D = Int in 0..=10\npub struct S(a) { v: ${arrTy65} }\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let z: S(D) = id(v: S { v: ${arrVal65} })\n  7\n}\n`;
+      const outDir = mkdtempSync(join(tmpdir(), "taut_bj_"));
+      tempDirs.push(outDir);
+      const bp = spawnSync(b, ["build", "--js", "--json", "--out", outDir, "--stdin"], { input: src, encoding: "utf8" });
+      assertEq(bp.status, 0, `c802-depth65-${tag}: build --js failed: ${bp.stderr || bp.stdout}`);
+      const jm = (await import(pathToFileURL(join(outDir, `${modName}.mjs`)).href)) as { main: (x: number) => unknown };
+      let caughtKind = "";
+      let retVal: unknown = null;
+      try { retVal = jm.main(nVal); } catch (e) { caughtKind = (e as { kind?: string }).kind ?? String(e); }
+      assertEq(caughtKind, expTrap, `c802-depth65-${tag}: trap mismatch`);
+      if (!expTrap) assertEq((retVal as { ok: boolean; value: unknown }).value, 7, `c802-depth65-ok: value mismatch`);
+    });
+  }
+  // C80-9 d13 Box { v: a13 } code size (< 50 KB) and runtime trap
+  add("c1110/c809-d13-size-and-trap", async (b) => {
+    const lines = [
+      "module BJ16",
+      "level L1",
+      "realm shared",
+      "pub domain D = Int in 0..=10",
+      "pub struct Box(a) { v: a }",
+      "fn id(v: a) -> a = v",
+      "pub export fn main(n: Int) -> Int = {",
+      "  let q = D.from_int(n)",
+      "  let a0 = (q, q, q)",
+    ];
+    for (let i = 1; i <= 13; i++) lines.push(`  let a${i} = (a${i - 1}, a${i - 1}, a${i - 1})`);
+    lines.push("  let z = id(v: Box { v: a13 })");
+    lines.push("  7");
+    lines.push("}");
+    const outDir = mkdtempSync(join(tmpdir(), "taut_bj9_"));
+    tempDirs.push(outDir);
+    const bp = spawnSync(b, ["build", "--js", "--json", "--out", outDir, "--stdin"], { input: lines.join("\n") + "\n", encoding: "utf8" });
+    assertEq(bp.status, 0, `c809-d13: build --js failed: ${bp.stderr || bp.stdout}`);
+    const sz = statSync(join(outDir, "_internal", "BJ16.mjs")).size;
+    if (sz >= 50_000) fail(`c809-d13: emitted JS too large (${sz} B >= 50000 B)`);
+    const jm = (await import(pathToFileURL(join(outDir, "BJ16.mjs")).href)) as { main: (x: number) => unknown };
+    let caughtKind = "";
+    try { jm.main(11); } catch (e) { caughtKind = (e as { kind?: string }).kind ?? String(e); }
+    assertEq(caughtKind, "DomainBoundViolation", "c809-d13: trap mismatch");
+  });
+
+  // =========================================================================
+  // Section BK: #1119 C80/C81 R1-R3, S1-S3, C80-6, C80-8, bonuses (3-way)
+  // =========================================================================
+  const C1119_HDR = `level L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub opaque type B = Int\n  invariant self > 0\npub error E = | Bad { x: Int }\nfn id(v: a) -> a = v\nfn um1(x: a, g: fn(a) -> b) -> b = g(x)\n`;
+  const C1119_3WAY: Array<[string, string, number]> = [
+    ["c1119/r1-if-fold-oob", `module BK01\n${C1119_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let y = if n > 9 { q } else { Array.fold([n], init: q, step: fn(acc, i) => acc + acc) }\n  if y > D.max { 99 } else { 1 }\n}\n`, 6],
+    ["c1119/r1-if-fold-ok", `module BK02\n${C1119_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let y = if n > 9 { q } else { Array.fold([n], init: q, step: fn(acc, i) => acc + acc) }\n  if y > D.max { 99 } else { 1 }\n}\n`, 5],
+    ["c1119/r1-match-fold-oob", `module BK03\n${C1119_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let y = match n { 9 => q, _ => Array.fold([n], init: q, step: fn(acc, i) => acc + acc), }\n  if y > D.max { 99 } else { 1 }\n}\n`, 6],
+    ["c1119/r1-else-block-fold-oob", `module BK04\n${C1119_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let y = if n > 9 { q } else { let k = n\n    Array.fold([k], init: q, step: fn(acc, i) => acc + acc) }\n  if y > D.max { 99 } else { 1 }\n}\n`, 6],
+    ["c1119/s1-arr-fold-oob", `module BK05\n${C1119_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let y = Array.get([q, Array.fold([n], init: q, step: fn(acc, i) => acc + acc)], 1)\n  if y > D.max { 99 } else { 1 }\n}\n`, 6],
+    ["c1119/s2-rec-spread-oob", `module BK06\n${C1119_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let x = id(v: { ..r, a: q + q })\n  if x.a > D.max { 99 } else { 1 }\n}\n`, 6],
+    ["c1119/s2-rec-spread-ok", `module BK07\n${C1119_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let x = id(v: { ..r, a: q + q })\n  if x.a > D.max { 99 } else { 1 }\n}\n`, 5],
+    ["c1119/s2-tup-spread-div0", `module BK07a\n${C1119_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 0 }\n  let x = id(v: ({ ..r, a: q + q, b: 1 }, 1 / (n - n)))\n  1\n}\n`, 6],
+    ["c1119/s2-tup-spread-oob", `module BK07b\n${C1119_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 0 }\n  let x = id(v: ({ ..r, a: q + q, b: 1 }, 1))\n  1\n}\n`, 6],
+    ["c1119/r3-if-um1-q", `module BK08\n${C1119_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let y = if n > 9 { q } else { um1(x: n, g: fn(i) => q) }\n  if y > D.max { 99 } else { 1 }\n}\n`, 5],
+    ["c1119/c806-id-um1-from-int", `module BK09\n${C1119_HDR}pub export fn main(n: Int) -> Int = {\n  let z: D = id(v: um1(x: n, g: fn(i) => D.from_int(i)))\n  if z > D.max { 99 } else { 1 }\n}\n`, 5],
+    ["c1119/c806-id-um1-qq-oob", `module BK10\n${C1119_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let z: D = id(v: um1(x: n, g: fn(i) => q + q))\n  if z > D.max { 99 } else { 1 }\n}\n`, 6],
+    ["c1119/c808-id-map-lit-oob", `module BK11\n${C1119_HDR}pub export fn main(n: Int) -> Int = {\n  let xs: Array(D) = id(v: Array.map([n], fn(i) => 11))\n  Array.len(xs)\n}\n`, 3],
+    ["c1119/c808-id-pipe-map-lit-oob", `module BK12\n${C1119_HDR}pub export fn main(n: Int) -> Int = {\n  let xs: Array(D) = id(v: [n] |> Array.map(fn(i) => 11))\n  Array.len(xs)\n}\n`, 3],
+    ["c1119/bonus-arr-map-b-ok", `module BK13\n${C1119_HDR}pub export fn main(n: Int) -> Int = {\n  let y: Array(B) = Array.map([n], fn(i) => 1)\n  Array.len(y)\n}\n`, 3],
+    ["c1119/bonus-arr-get-d-ok", `module BK14\n${C1119_HDR}pub export fn main(n: Int) -> Int = {\n  let y: D = Array.get([5], 0)\n  if y > D.max { 99 } else { 1 }\n}\n`, 3],
+    ["c1119/bonus-qual-err-rec", `module BK15\n${C1119_HDR}fn mk(n: Int) -> Int fails E = { fail E.Bad { x: n } }\npub export fn main(n: Int) -> Int = try { mk(n: n)? } catch { Bad { x } => x }\n`, 5],
+  ];
+  for (const [id, src, arg] of C1119_3WAY) {
+    for (const specs of [false, true]) {
+      const tag = specs ? "specs" : "default";
+      add(`${id}-${tag}`, (b) => run3WayCase(b, `${id}-${tag}`, src, "main", [vInt(arg)], { isExport: true, specs }));
+    }
+  }
+  // 2-way `taut_interp` + `taut_js` soundness check for piped `Array.fold` in later `if` branch
+  // (frozen Phase 0A returns `ok: 99`, whereas both native `taut_interp` and `taut_js` trap `DomainBoundViolation`).
+  for (const specs of [false, true]) {
+    const tag = specs ? "specs" : "default";
+    add(`c1119/r1-pipe-fold-oob-${tag}`, async (b) => {
+      const src = `module BK16\n${C1119_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let y = if n > 9 { q } else { [n] |> Array.fold(init: q, step: fn(acc, i) => acc + acc) }\n  if y > D.max { 99 } else { 1 }\n}\n`;
+      const evFlags = ["__diff-eval", "--stdin", "--fn", "BK16.main", "--args", JSON.stringify([{ k: "Int", v: 6 }])];
+      if (!specs) evFlags.push("--no-contracts");
+      const ev = spawnSync(b, evFlags, { input: src, encoding: "utf8" });
+      assertEq(ev.status, 0, `r1-pipe-fold-oob-${tag}: __diff-eval failed`);
+      const evRes = JSON.parse(ev.stdout.trim()) as { status: string; kind?: string };
+      assertEq(evRes.status, "trap", `r1-pipe-fold-oob-${tag}: interp status mismatch`);
+      assertEq(evRes.kind, "DomainBoundViolation", `r1-pipe-fold-oob-${tag}: interp trap mismatch`);
+      const outDir = mkdtempSync(join(tmpdir(), "taut_bk_"));
+      tempDirs.push(outDir);
+      const jsFlags = specs ? ["build", "--js", "--runtime-check-specs", "--stdin", "--out", outDir] : ["build", "--js", "--stdin", "--out", outDir];
+      const bp = spawnSync(b, jsFlags, { input: src, encoding: "utf8" });
+      assertEq(bp.status, 0, `r1-pipe-fold-oob-${tag}: build --js failed`);
+      const jm = (await import(pathToFileURL(join(outDir, "BK16.mjs")).href)) as { main: (x: number) => unknown };
+      let caughtKind = "";
+      try { jm.main(6); } catch (e) { caughtKind = (e as { kind?: string }).kind ?? String(e); }
+      assertEq(caughtKind, "DomainBoundViolation", `r1-pipe-fold-oob-${tag}: JS trap mismatch`);
+    });
+  }
+
+  // =========================================================================
+  // Section BL: #1124 Neon C80 (C80-1 F64Div0/HugeFF, C80-2 Pair a17, C80-3, C80-5)
+  // =========================================================================
+  const C1124_HDR = `level L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub struct RC { v: (D, Int) }\npub struct Box(a) { val: a }\npub type Wrap(a) = | W(a)\npub struct Inner { v: (D, Int), w: Int }\npub struct Outer { inn: Inner }\npub struct OuterG(a) { inn: Inner, k: a }\nfn id(v: a) -> a = v\nfn fbox(x: Box(RC), k: a) -> Int = 1\n`;
+  const C1124_3WAY: Array<[string, string, TautValue[], boolean]> = [
+    ["c1124/c801-f64-div0", `module BL01\nlevel L1\nrealm shared\nfn f(x: Float64) -> Int\n  requires { let z = x / 0.0\n    true }\n= 7\npub export fn main(n: Float64) -> Int = f(x: n)\n`, [vFloat64(1.0)], true],
+    ["c1124/c801-f64-rem0", `module BL02\nlevel L1\nrealm shared\nfn f(x: Float64) -> Int\n  requires { let z = x % 0.0\n    true }\n= 7\npub export fn main(n: Float64) -> Int = f(x: n)\n`, [vFloat64(1.0)], true],
+    ["c1124/c801-huge-ff", `module BL03\nlevel L1\nrealm shared\npub opaque type HugeFF = FiniteFloat\n  invariant (self + self) > 0.0\npub export fn main(n: Int) -> Int = { let y: FiniteFloat = 1.0e308\n  let h: HugeFF = y\n  7 }\n`, [vInt(0)], false],
+    ["c1124/c803-box-rc-div0", `module BL04\n${C1124_HDR}pub export fn main(n: Int) -> Int = { let y: Box(RC) = id(v: Box { val: RC { v: (11, 1 / (n - n)) } })\n  1 }\n`, [vInt(6)], false],
+    ["c1124/c803-wrap-rc-div0", `module BL05\n${C1124_HDR}pub export fn main(n: Int) -> Int = { let y: Wrap(RC) = id(v: W(RC { v: (11, 1 / (n - n)) }))\n  1 }\n`, [vInt(6)], false],
+    ["c1124/c803-fn-box-rc-div0", `module BL06\n${C1124_HDR}pub export fn main(n: Int) -> Int = fbox(x: Box { val: RC { v: (11, 1 / (n - n)) } }, k: n)\n`, [vInt(6)], false],
+    ["c1124/c803-outer-inner-oob", `module BL07\n${C1124_HDR}pub export fn main(n: Int) -> Int = { let q = D.from_int(n)\n  let y: Outer = id(v: Outer { inn: Inner { v: (q + q, 1), w: 1 / (n - n) } })\n  1 }\n`, [vInt(6)], false],
+    ["c1124/c803-outerg-inner-oob", `module BL08\n${C1124_HDR}pub export fn main(n: Int) -> Int = { let q = D.from_int(n)\n  let y: OuterG(Int) = id(v: OuterG { inn: Inner { v: (q + q, 1), w: 1 / (n - n) }, k: n })\n  1 }\n`, [vInt(6)], false],
+  ];
+  // 2-way `taut_interp` + `taut_js` probe for Neon C80-5 (`BuilderGen` — frozen Phase 0A rejects `ArrayBuilder(?a)` vs `ArrayBuilder(?build_elem)`).
+  for (const specs of [false, true]) {
+    const tag = specs ? "specs" : "default";
+    add(`c1124/c805-builder-gen-div0-${tag}`, async (b) => {
+      const src = `module BL09\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\nfn helper(v: (D, Int), b: ArrayBuilder(a)) -> Int = v.1\npub export fn main(n: Int) -> Int = { let xs = Array.build(fn(b) => { let k = helper(v: (11, 1 / (n - n)), b: b)\n    ArrayBuilder.push(b, k) })\n  Array.len(xs) }\n`;
+      const evFlags = ["__diff-eval", "--stdin", "--fn", "BL09.main", "--args", JSON.stringify([{ k: "Int", v: 6 }])];
+      if (!specs) evFlags.push("--no-contracts");
+      const ev = spawnSync(b, evFlags, { input: src, encoding: "utf8" });
+      assertEq(ev.status, 0, `c805-builder-gen-div0-${tag}: __diff-eval failed`);
+      const evRes = JSON.parse(ev.stdout.trim()) as { status: string; kind?: string };
+      assertEq(evRes.status, "trap", `c805-builder-gen-div0-${tag}: interp status mismatch`);
+      assertEq(evRes.kind, "DivByZero", `c805-builder-gen-div0-${tag}: interp trap mismatch`);
+      const outDir = mkdtempSync(join(tmpdir(), "taut_bl9_"));
+      tempDirs.push(outDir);
+      const jsFlags = specs ? ["build", "--js", "--runtime-check-specs", "--stdin", "--out", outDir] : ["build", "--js", "--stdin", "--out", outDir];
+      const bp = spawnSync(b, jsFlags, { input: src, encoding: "utf8" });
+      assertEq(bp.status, 0, `c805-builder-gen-div0-${tag}: build --js failed`);
+      const jm = (await import(pathToFileURL(join(outDir, "BL09.mjs")).href)) as { main: (x: number) => unknown };
+      let caughtKind = "";
+      try { jm.main(6); } catch (e) { caughtKind = (e as { kind?: string }).kind ?? String(e); }
+      assertEq(caughtKind, "DivByZero", `c805-builder-gen-div0-${tag}: JS trap mismatch`);
+    });
+  }
+  for (const [id, src, args, specsOnly] of C1124_3WAY) {
+    if (specsOnly) {
+      add(`${id}-specs`, (b) => run3WayCase(b, `${id}-specs`, src, "main", args, { isExport: true, specs: true }));
+    } else {
+      for (const specs of [false, true]) {
+        const tag = specs ? "specs" : "default";
+        add(`${id}-${tag}`, (b) => run3WayCase(b, `${id}-${tag}`, src, "main", args, { isExport: true, specs }));
+      }
+    }
+  }
+  // C80-2 part 2: Pair(a17, q) where a0 = (1, 1, 1) .. a17 = (a16, a16, a16) (plain-Int 3-tuple DAG)
+  add("c1124/c802-pair-a17-q", async (b) => {
+    const lines = [
+      "module BL10",
+      "level L1",
+      "realm shared",
+      "pub domain D = Int in 0..=10",
+      "pub struct Pair(a, b) { x: a, y: b }",
+      "fn id(v: a) -> a = v",
+      "pub export fn main(n: Int) -> Int = {",
+      "  let q = D.from_int(n)",
+      "  let a0 = (1, 1, 1)",
+    ];
+    for (let i = 1; i < 18; i++) lines.push(`  let a${i} = (a${i - 1}, a${i - 1}, a${i - 1})`);
+    lines.push("  let z = id(v: Pair { x: a17, y: q })");
+    lines.push("  7");
+    lines.push("}");
+    const outDir = mkdtempSync(join(tmpdir(), "taut_bl_"));
+    tempDirs.push(outDir);
+    const bp = spawnSync(b, ["build", "--js", "--json", "--out", outDir, "--stdin"], { input: lines.join("\n") + "\n", encoding: "utf8", timeout: 10_000 });
+    assertEq(bp.status, 0, `c802-pair-a17-q: build --js failed: ${bp.stderr || bp.stdout}`);
+    const sz = statSync(join(outDir, "_internal", "BL10.mjs")).size;
+    if (sz >= 50_000) fail(`c802-pair-a17-q: emitted JS too large (${sz} B >= 50000 B)`);
+    const jm = (await import(pathToFileURL(join(outDir, "BL10.mjs")).href)) as { main: (x: number) => { ok: boolean; value: unknown } };
+    assertEq(jm.main(3).value, 7, "c802-pair-a17-q: value mismatch");
+  });
 
   return cases;
 }

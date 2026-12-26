@@ -86,7 +86,13 @@ fn check_expr_inner(mut ctx: CheckCtx, expr_id: u32, expected: TypeId) -> TypeId
             ctx.last_expr_async = false
             r_bin
         },
-        taut_syntax.ExprKind.Pipe { left, right } => check_pipe_expr(mut ctx, left, right, sp, expected),
+        taut_syntax.ExprKind.Pipe { left, right } => {
+            let prev_ho_p: bool = ctx.hint_only
+            ctx.hint_only = cur_hint_only
+            let r_p: TypeId = check_pipe_expr(mut ctx, left, right, sp, expected)
+            ctx.hint_only = prev_ho_p
+            r_p
+        },
         taut_syntax.ExprKind.Tuple { elems } => {
             let prev_ho_t: bool = ctx.hint_only
             ctx.hint_only = cur_hint_only
@@ -1628,7 +1634,7 @@ fn check_array_expr(
         } else {
             TypeId { raw: NO_TYPE }
         }
-        ctx.hint_only = arr_hint_only
+        ctx.hint_only = arr_hint_only || (ehint.raw == NO_TYPE && elem_ty.raw != NO_TYPE)
         let t: TypeId = check_expr(mut ctx, eid, elem_hint)
         ctx.hint_only = false
         if elem_ty.raw == NO_TYPE {
@@ -1697,7 +1703,14 @@ fn check_record_lit(
     let entries: Vec<FieldEntry> = Vec.with_capacity(fields.len.to_u64())
     let spread_entries: Vec<FieldEntry> = Vec.new()
     if spread != taut_syntax.NO_ID {
-        let sp_ty: TypeId = check_expr(mut ctx, spread, expected)
+        let sp_exp: TypeId = if rec_hint_only && expected.raw != NO_TYPE {
+            unnarrow_hint_ty(mut ctx.env.pool, expected)
+        } else {
+            expected
+        }
+        ctx.hint_only = rec_hint_only
+        let sp_ty: TypeId = check_expr(mut ctx, spread, sp_exp)
+        ctx.hint_only = false
         match ctx.env.pool.kind(sp_ty) {
             TypeKind.Record { fields: rf } => {
                 let ri: u32 = 0u32
@@ -1738,12 +1751,16 @@ fn check_record_lit(
                 _ => {},
             }
         }
-        if fhint.raw == NO_TYPE && spread != taut_syntax.NO_ID {
+        let spread_f_ty: TypeId = TypeId { raw: NO_TYPE }
+        if spread != taut_syntax.NO_ID {
             let sj: u64 = 0u64
             while sj < spread_entries.len() {
                 let se_h: FieldEntry = spread_entries[sj]
                 if ctx.env.interner.resolve(se_h.name) == fnm {
-                    fhint = se_h.ty
+                    spread_f_ty = se_h.ty
+                    if fhint.raw == NO_TYPE {
+                        fhint = se_h.ty
+                    }
                     break
                 }
                 sj = sj + 1u64
@@ -1757,6 +1774,9 @@ fn check_record_lit(
         ctx.hint_only = rec_hint_only
         let fty: TypeId = check_expr(mut ctx, fi.value, fhint_eff)
         ctx.hint_only = false
+        if spread_f_ty.raw != NO_TYPE && fty.raw != TY_ERROR.raw && !(ctx.env.pool.kind(fty) is TypeKind.Never) && !type_eq_strict(ctx.env.pool, spread_f_ty, fty) {
+            let _ = ctx.check_assign(spread_f_ty, fty, fi.span, "record_spread_override")
+        }
         if !rec_hint_only && fhint.raw != NO_TYPE && fty.raw != fhint.raw && !contains_infer_var(ctx.env.pool, fhint) {
             if (ctx.env.pool.kind(fhint) is TypeKind.Opaque { .. }) || (ctx.env.pool.kind(fty) is TypeKind.Opaque { .. }) {
                 if ctx.check_assign(fhint, fty, fi.span, "record_lit_field") {
@@ -2097,14 +2117,52 @@ fn check_struct_lit(
     // Check record-variant ADT constructor (`Node { left: ..., right: ... }` and qualified `A.Mk { x: n }`).
     let rv_qual_segs: Vec<str> = split_dot_segs(pstr)
     let m: view ModuleEnv = ctx.env.modules[ctx.mod_idx.to_u64()]
+    let rv_exp_adt_def: u32 = NO_TYPE
+    if _expected.raw != NO_TYPE {
+        match ctx.env.pool.kind(_expected) {
+            TypeKind.Adt { def: ed_r, .. } => { rv_exp_adt_def = ed_r.raw },
+            _ => {},
+        }
+    }
+    let rv_match_count: u32 = 0u32
+    let rv_has_exp_match: bool = false
+    if rv_qual_segs.len() == 1u64 {
+        let ai_c: u64 = 0u64
+        while ai_c < m.adt_ids.len() {
+            let ad_c: view AdtInfo = ctx.env.adts[m.adt_ids[ai_c].to_u64()]
+            let vi_c: u64 = 0u64
+            while vi_c < ad_c.variants.len() {
+                let v_c: view VariantInfo = ad_c.variants[vi_c]
+                if v_c.name == pstr && v_c.is_record {
+                    rv_match_count = rv_match_count + 1u32
+                    if rv_exp_adt_def != NO_TYPE && ad_c.def.raw == rv_exp_adt_def {
+                        rv_has_exp_match = true
+                    }
+                }
+                vi_c = vi_c + 1u64
+            }
+            ai_c = ai_c + 1u64
+        }
+        if rv_match_count > 1u32 && !rv_has_exp_match {
+            ctx.diag("AmbiguousConstructor", sp, "Ambiguous bare constructor '${pstr}'; qualify with its declaring type name")
+            return TY_ERROR
+        }
+    }
     let ai_r: u64 = 0u64
     while ai_r < m.adt_ids.len() {
         let ad: view AdtInfo = ctx.env.adts[m.adt_ids[ai_r].to_u64()]
+        if rv_qual_segs.len() == 1u64 && rv_match_count > 1u32 && ad.def.raw != rv_exp_adt_def {
+            ai_r = ai_r + 1u64
+            continue
+        }
         let vi: u64 = 0u64
         while vi < ad.variants.len() {
             let v: view VariantInfo = ad.variants[vi]
             let match_rv_name: bool = v.name == pstr || (rv_qual_segs.len() == 2u64 && ad.name == rv_qual_segs[0u64] && v.name == rv_qual_segs[1u64])
             if match_rv_name && v.is_record {
+                if spread != taut_syntax.NO_ID {
+                    ctx.diag("TypeMismatch", sp, "Record update '..base' is only allowed on structs and records, not variant constructors")
+                }
                 let adef: DefId = ad.def
                 let is_open: bool = ad.is_open
                 let fresh_args: Vec<TypeId> = Vec.with_capacity(ad.type_params.len())
@@ -2125,7 +2183,7 @@ fn check_struct_lit(
                 while tpni < ad.type_params.len() { tp_names.push(ad.type_params[tpni].clone()); tpni = tpni + 1u64 }
                 let exp_subst: SubstMap = SubstMap.new()
                 let has_exp_subst: bool = false
-                if _expected.raw != NO_TYPE {
+                if _expected.raw != NO_TYPE && rv_qual_segs.len() == 1u64 {
                     match ctx.env.pool.kind(_expected) {
                         TypeKind.Adt { def: ed, args: ea, is_open: _ } => {
                             if ed.raw == adef.raw && ea.len.to_u64() == tp_names.len() {
@@ -2324,13 +2382,20 @@ fn check_struct_lit(
         let vi: u64 = 0u64
         while vi < er.variants.len() {
             let v: view VariantInfo = er.variants[vi]
-            if v.name == pstr && v.is_record {
+            if (v.name == pstr || (rv_qual_segs.len() == 2u64 && er.name == rv_qual_segs[0u64] && v.name == rv_qual_segs[1u64])) && v.is_record {
+                if spread != taut_syntax.NO_ID {
+                    ctx.diag("TypeMismatch", sp, "Record update '..base' is only allowed on structs and records, not variant constructors")
+                }
                 let seen_err_f: std.Set<str> = std.Set.new()
                 let i: u32 = 0u32
                 while i < fields.len {
                     let fi: view taut_syntax.FieldInit = ctx.ast.field_inits[(fields.start + i).to_u64()]
                     let fnm: view str = ctx.ast.idents[fi.name.to_u64()].name
-                    let _ = seen_err_f.insert(fnm.to_owned())
+                    if seen_err_f.contains(fnm.to_owned()) {
+                        ctx.diag("DuplicateField", fi.span, "Duplicate field '${fnm}' in error constructor '${pstr}'")
+                    } else {
+                        let _ = seen_err_f.insert(fnm.to_owned())
+                    }
                     let fhint: TypeId = TypeId { raw: NO_TYPE }
                     let k: u64 = 0u64
                     while k < v.field_names.len() {
@@ -3763,7 +3828,7 @@ fn check_if_expr(
                 || contains_infer_var(ctx.env.pool, acc_ty)
                 || contains_infer_var(ctx.env.pool, tty)
             {
-                if expected.raw != NO_TYPE {
+                if expected.raw != NO_TYPE && !if_hint_only {
                     let _ = ctx.check_assign(expected, acc_ty, cur_sp, "branch")
                     let _ = ctx.check_assign(expected, tty, cur_sp, "branch")
                     acc_ty = expected
@@ -3771,7 +3836,7 @@ fn check_if_expr(
                     let _ = ctx.check_assign(acc_ty, tty, cur_sp, "unannotated_branch")
                     acc_ty = join_branch_ty(mut ctx.env.pool, acc_ty, tty)
                 }
-            } else if expected.raw != NO_TYPE {
+            } else if expected.raw != NO_TYPE && !if_hint_only {
                 match ctx.env.pool.kind(expected) {
                     TypeKind.Adt { .. } => {
                         let _ = ctx.check_assign(expected, acc_ty, cur_sp, "branch")
@@ -3796,7 +3861,7 @@ fn check_if_expr(
             _ => break,
         }
     }
-    let ety: TypeId = if expected.raw == NO_TYPE && acc_ty.raw != NO_TYPE && ctx.env.pool.kind(acc_ty) != TypeKind.Never {
+    let ety: TypeId = if (expected.raw == NO_TYPE || if_hint_only) && acc_ty.raw != NO_TYPE && ctx.env.pool.kind(acc_ty) != TypeKind.Never {
         let e_hint: TypeId = unnarrow_hint_ty(mut ctx.env.pool, acc_ty)
         ctx.hint_only = true
         check_expr(mut ctx, cur_else, e_hint)
@@ -3819,13 +3884,13 @@ fn check_if_expr(
         || contains_infer_var(ctx.env.pool, acc_ty)
         || contains_infer_var(ctx.env.pool, ety)
     {
-        if expected.raw != NO_TYPE {
+        if expected.raw != NO_TYPE && !if_hint_only {
             let _ = ctx.check_assign(expected, acc_ty, sp, "branch")
             let _ = ctx.check_assign(expected, ety, sp, "branch")
             return expected
         }
         let _ = ctx.check_assign(acc_ty, ety, sp, "unannotated_branch")
-    } else if expected.raw != NO_TYPE {
+    } else if expected.raw != NO_TYPE && !if_hint_only {
         match ctx.env.pool.kind(expected) {
             TypeKind.Adt { .. } => {
                 let _ = ctx.check_assign(expected, acc_ty, sp, "branch")
@@ -3962,7 +4027,7 @@ fn check_match_expr(
             }
         }
     }
-    let is_exp_opaque: bool = if expected.raw != NO_TYPE {
+    let is_exp_opaque: bool = if expected.raw != NO_TYPE && !m_hint_only {
         match ctx.env.pool.kind(expected) {
             TypeKind.Opaque { .. } => true,
             _ => false,
@@ -3979,7 +4044,7 @@ fn check_match_expr(
         check_pat_unit_parens(mut ctx, arm.pat, sty)
         ctx.push_scope()
         bind_pattern(mut ctx, arm.pat, sty)
-        let bty: TypeId = if expected.raw == NO_TYPE && joined.raw != NO_TYPE && ctx.env.pool.kind(joined) != TypeKind.Never {
+        let bty: TypeId = if (expected.raw == NO_TYPE || m_hint_only) && joined.raw != NO_TYPE && ctx.env.pool.kind(joined) != TypeKind.Never {
             let arm_hint: TypeId = unnarrow_hint_ty(mut ctx.env.pool, joined)
             ctx.hint_only = true
             check_expr(mut ctx, arm.body, arm_hint)
@@ -3992,7 +4057,7 @@ fn check_match_expr(
         if is_exp_opaque {
             let _ = ctx.check_assign(expected, bty, sp, "branch")
             joined = expected
-        } else if expected.raw != NO_TYPE && !cmp_types_compatible(ctx.env.pool, if joined.raw == NO_TYPE { expected } else { joined }, bty) {
+        } else if expected.raw != NO_TYPE && !m_hint_only && !cmp_types_compatible(ctx.env.pool, if joined.raw == NO_TYPE { expected } else { joined }, bty) {
             let _ = ctx.check_assign(expected, bty, sp, "branch")
             joined = expected
         } else if joined.raw == NO_TYPE || ctx.env.pool.kind(joined) == TypeKind.Never {
