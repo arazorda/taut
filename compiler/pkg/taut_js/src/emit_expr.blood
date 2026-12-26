@@ -1088,6 +1088,171 @@ struct VariantHit {
     is_nullary_in_payload_adt: bool,
 }
 
+fn is_outcome_ty(ctx: JsEmitCtx, ty: taut_typecheck.TypeId) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE {
+        return false
+    }
+    let rep = unwrap_rep_ty(ctx.type_env, ty)
+    match ctx.type_env.pool.kind(rep) {
+        taut_typecheck.TypeKind.Adt { def, .. } => def.raw == ctx.type_env.outcome_def.raw,
+        _ => false,
+    }
+}
+
+fn is_rounding_mode_ty(ctx: JsEmitCtx, ty: taut_typecheck.TypeId) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE {
+        return false
+    }
+    ctx.type_env.pool.kind(unwrap_rep_ty(ctx.type_env, ty)) is taut_typecheck.TypeKind.RoundingMode
+}
+
+fn outcome_arg_ty(ctx: JsEmitCtx, ty: taut_typecheck.TypeId, is_ok: bool) -> taut_typecheck.TypeId {
+    if ty.raw == taut_typecheck.NO_TYPE {
+        return js_no_type()
+    }
+    let rep = unwrap_rep_ty(ctx.type_env, ty)
+    match ctx.type_env.pool.kind(rep) {
+        taut_typecheck.TypeKind.Adt { def, args, .. } => {
+            if def.raw == ctx.type_env.outcome_def.raw {
+                let idx: u32 = if is_ok { 0u32 } else { 1u32 }
+                if idx < args.len { ctx.type_env.pool.id_at(args, idx) } else { js_no_type() }
+            } else {
+                js_no_type()
+            }
+        }
+        _ => js_no_type(),
+    }
+}
+
+fn record_field_ty(ctx: JsEmitCtx, ty: taut_typecheck.TypeId, fname: view str) -> taut_typecheck.TypeId {
+    if ty.raw == taut_typecheck.NO_TYPE {
+        return js_no_type()
+    }
+    let rep = unwrap_rep_ty(ctx.type_env, ty)
+    match ctx.type_env.pool.kind(rep) {
+        taut_typecheck.TypeKind.Record { fields } => {
+            let fi: u32 = 0u32
+            while fi < fields.len {
+                let f = ctx.type_env.pool.field_at(fields, fi)
+                if ctx.type_env.interner.resolve(f.name) == fname {
+                    return f.ty
+                }
+                fi = fi + 1u32
+            }
+            js_no_type()
+        }
+        _ => js_no_type(),
+    }
+}
+
+fn struct_field_ty_for_owner(
+    mut ctx: JsEmitCtx,
+    si: u32,
+    fname: view str,
+    owner_ty: taut_typecheck.TypeId,
+) -> taut_typecheck.TypeId {
+    let raw_fty: taut_typecheck.TypeId = js_no_type()
+    let tps: Vec<str> = Vec.new()
+    {
+        let s = ctx.type_env.structs[si.to_u64()]
+        let fi: u64 = 0u64
+        while fi < s.field_names.len() {
+            if s.field_names[fi] == fname {
+                raw_fty = s.field_types[fi]
+                if s.type_params.len() > 0u64 {
+                    tps = s.type_params.clone()
+                }
+                break
+            }
+            fi = fi + 1u64
+        }
+    }
+    if raw_fty.raw == taut_typecheck.NO_TYPE || tps.len() == 0u64 {
+        return raw_fty
+    }
+    let rep_owner = unwrap_rep_ty(ctx.type_env, owner_ty)
+    if ctx.type_env.pool.kind(raw_fty) is taut_typecheck.TypeKind.TypeVar { .. } {
+        return subst_ty_shallow(ctx.type_env, raw_fty, tps.view_of(), rep_owner)
+    }
+    subst_ty_for_owner(mut ctx.type_env.pool, raw_fty, tps.view_of(), rep_owner)
+}
+
+fn variant_tuple_ty_for_owner(
+    mut ctx: JsEmitCtx,
+    h: VariantHit,
+    idx: u32,
+    owner_ty: taut_typecheck.TypeId,
+) -> taut_typecheck.TypeId {
+    if h.is_error {
+        let e = ctx.type_env.errors[h.owner_idx.to_u64()]
+        let v = e.variants[h.var_idx.to_u64()]
+        return if idx.to_u64() < v.tuple_types.len() { v.tuple_types[idx.to_u64()] } else { js_no_type() }
+    }
+    let raw_ty: taut_typecheck.TypeId = js_no_type()
+    let tps: Vec<str> = Vec.new()
+    {
+        let a = ctx.type_env.adts[h.owner_idx.to_u64()]
+        let v = a.variants[h.var_idx.to_u64()]
+        if idx.to_u64() < v.tuple_types.len() {
+            raw_ty = v.tuple_types[idx.to_u64()]
+            if a.type_params.len() > 0u64 {
+                tps = a.type_params.clone()
+            }
+        }
+    }
+    if raw_ty.raw == taut_typecheck.NO_TYPE || tps.len() == 0u64 {
+        return raw_ty
+    }
+    let rep_owner = unwrap_rep_ty(ctx.type_env, owner_ty)
+    if ctx.type_env.pool.kind(raw_ty) is taut_typecheck.TypeKind.TypeVar { .. } {
+        return subst_ty_shallow(ctx.type_env, raw_ty, tps.view_of(), rep_owner)
+    }
+    subst_ty_for_owner(mut ctx.type_env.pool, raw_ty, tps.view_of(), rep_owner)
+}
+
+fn variant_field_ty_for_owner(
+    mut ctx: JsEmitCtx,
+    h: VariantHit,
+    fname: view str,
+    owner_ty: taut_typecheck.TypeId,
+) -> taut_typecheck.TypeId {
+    if h.is_error {
+        let e = ctx.type_env.errors[h.owner_idx.to_u64()]
+        let v = e.variants[h.var_idx.to_u64()]
+        let i: u64 = 0u64
+        while i < v.field_names.len() {
+            if v.field_names[i] == fname { return v.field_types[i] }
+            i = i + 1u64
+        }
+        return js_no_type()
+    }
+    let raw_ty: taut_typecheck.TypeId = js_no_type()
+    let tps: Vec<str> = Vec.new()
+    {
+        let a = ctx.type_env.adts[h.owner_idx.to_u64()]
+        let v = a.variants[h.var_idx.to_u64()]
+        let i: u64 = 0u64
+        while i < v.field_names.len() {
+            if v.field_names[i] == fname {
+                raw_ty = v.field_types[i]
+                if a.type_params.len() > 0u64 {
+                    tps = a.type_params.clone()
+                }
+                break
+            }
+            i = i + 1u64
+        }
+    }
+    if raw_ty.raw == taut_typecheck.NO_TYPE || tps.len() == 0u64 {
+        return raw_ty
+    }
+    let rep_owner = unwrap_rep_ty(ctx.type_env, owner_ty)
+    if ctx.type_env.pool.kind(raw_ty) is taut_typecheck.TypeKind.TypeVar { .. } {
+        return subst_ty_shallow(ctx.type_env, raw_ty, tps.view_of(), rep_owner)
+    }
+    subst_ty_for_owner(mut ctx.type_env.pool, raw_ty, tps.view_of(), rep_owner)
+}
+
 fn subst_ty_shallow(
     env: taut_typecheck.TypeEnv,
     ty: taut_typecheck.TypeId,
@@ -1719,8 +1884,17 @@ pub fn emit_expr_ty_hint(ctx: JsEmitCtx, expr_id: u32) -> taut_typecheck.TypeId 
         }
         taut_syntax.ExprKind.PathExpr { path } => {
             let (pre, last) = path_parts(ctx.ast, path)
-            if pre == "RoundingMode" || (pre.is_empty() && !(rounding_mode_smi(last) is .None)) {
+            if pre == "RoundingMode" {
                 return taut_typecheck.TY_ROUNDING_MODE
+            }
+            if pre.is_empty() && !(rounding_mode_smi(last) is .None) {
+                let et_h = ctx.expr_ty(expr_id)
+                if et_h.raw != taut_typecheck.NO_TYPE {
+                    return et_h
+                }
+                if lookup_variant(ctx, "", last) is .None {
+                    return taut_typecheck.TY_ROUNDING_MODE
+                }
             }
             match lookup_let_info(ctx, pre, last) {
                 .Some(li) => ctx.type_env.lets[li.to_u64()].ty,
@@ -2109,16 +2283,25 @@ pub fn emit_pat_match_cond(
         }
         taut_syntax.PatKind.DecLit { raw, neg } => {
             let parts = parse_dec_lit_parts(raw)
-            let is_big = ctx.contract_mode || parts.is_big || is_dec_big_ty(ctx.type_env, rep_ty)
-            ctx.out.push_str("(${scrut_js} === ")
-            if (neg || parts.neg) && parts.coeff != "0" {
-                ctx.out.push_byte(45u8)
+            if ctx.contract_mode {
+                ctx.out.push_str("(BigInt(${scrut_js}) === ")
+                if (neg || parts.neg) && parts.coeff != "0" {
+                    ctx.out.push_byte(45u8)
+                }
+                ctx.out.push_str(parts.coeff)
+                ctx.out.push_str("n)")
+            } else {
+                let is_big = parts.is_big || is_dec_big_ty(ctx.type_env, rep_ty)
+                ctx.out.push_str("(${scrut_js} === ")
+                if (neg || parts.neg) && parts.coeff != "0" {
+                    ctx.out.push_byte(45u8)
+                }
+                ctx.out.push_str(parts.coeff)
+                if is_big {
+                    ctx.out.push_byte(110u8)
+                }
+                ctx.out.push_byte(41u8)
             }
-            ctx.out.push_str(parts.coeff)
-            if is_big {
-                ctx.out.push_byte(110u8)
-            }
-            ctx.out.push_byte(41u8)
         }
         taut_syntax.PatKind.StrLit { val } => {
             ctx.out.push_str("(${scrut_js} === ")
@@ -2178,32 +2361,35 @@ pub fn emit_pat_match_cond(
                 }
                 let fp = ctx.ast.field_pats[(fields.start + i).to_u64()]
                 let fname = ctx.ast.idents[fp.name.to_u64()].name
+                let fty = record_field_ty(ctx, scrut_ty, fname)
                 let acc: std.bytes.Bytes = std.bytes.Bytes.new()
                 acc.push_str(scrut_js)
                 push_prop_access(mut acc, fname)
                 let acc_s = try { std.bytes.Bytes.into_str(move acc)? } catch { _ => scrut_js.to_owned() }
-                emit_pat_match_cond(mut ctx, fp.pat, acc_s, js_no_type())
+                emit_pat_match_cond(mut ctx, fp.pat, acc_s, fty)
                 i = i + 1u32
             }
             ctx.out.push_byte(41u8)
         }
         taut_syntax.PatKind.Ctor { path, args, fields, .. } => {
             let (pre, vname) = path_parts(ctx.ast, path)
-            // Builtin Outcome constructors: `Ok(p)` / `Fail(p)`.
-            if pre.is_empty() && (vname == "Ok" || vname == "Fail") {
-                let cls = if vname == "Ok" { "_Ok" } else { "_Err" }
-                let fld = if vname == "Ok" { "value" } else { "error" }
+            // Builtin Outcome constructors: `Ok(p)` / `Fail(p)` ONLY when scrutinee is Core.Outcome.
+            if pre.is_empty() && (vname == "Ok" || vname == "Fail") && is_outcome_ty(ctx, scrut_ty) {
+                let is_ok = vname == "Ok"
+                let cls = if is_ok { "_Ok" } else { "_Err" }
+                let fld = if is_ok { "value" } else { "error" }
                 ctx.out.push_str("(${scrut_js} instanceof ${cls}")
                 if args.len == 1u32 {
                     ctx.out.push_str(" && ")
                     let aid = ctx.ast.id_pool[args.start.to_u64()]
-                    emit_pat_match_cond(mut ctx, aid, "${scrut_js}.${fld}", js_no_type())
+                    let inner_ty = outcome_arg_ty(ctx, scrut_ty, is_ok)
+                    emit_pat_match_cond(mut ctx, aid, "${scrut_js}.${fld}", inner_ty)
                 }
                 ctx.out.push_byte(41u8)
                 return
             }
             // RoundingMode nullary SMI match.
-            if pre == "RoundingMode" || (pre.is_empty() && !(rounding_mode_smi(vname) is .None)) {
+            if (pre == "RoundingMode" || (pre.is_empty() && (is_rounding_mode_ty(ctx, scrut_ty) || (scrut_ty.raw == taut_typecheck.NO_TYPE && lookup_variant(ctx, "", vname) is .None)))) && !(rounding_mode_smi(vname) is .None) {
                 match rounding_mode_smi(vname) {
                     .Some(smi) => {
                         ctx.out.push_str("(${scrut_js} === ${smi})")
@@ -2219,7 +2405,6 @@ pub fn emit_pat_match_cond(
                         ctx.out.push_str("true")
                         return
                     }
-                    let s = ctx.type_env.structs[si.to_u64()]
                     ctx.out.push_byte(40u8)
                     let i: u32 = 0u32
                     while i < fields.len {
@@ -2228,15 +2413,7 @@ pub fn emit_pat_match_cond(
                         }
                         let fp = ctx.ast.field_pats[(fields.start + i).to_u64()]
                         let fname = ctx.ast.idents[fp.name.to_u64()].name
-                        let fty = js_no_type()
-                        let fi: u64 = 0u64
-                        while fi < s.field_names.len() {
-                            if s.field_names[fi] == fname {
-                                fty = s.field_types[fi]
-                                break
-                            }
-                            fi = fi + 1u64
-                        }
+                        let fty = struct_field_ty_for_owner(mut ctx, si, fname, scrut_ty)
                         let acc: std.bytes.Bytes = std.bytes.Bytes.new()
                         acc.push_str(scrut_js)
                         push_prop_access(mut acc, fname)
@@ -2278,7 +2455,7 @@ pub fn emit_pat_match_cond(
                         while i < args.len {
                             ctx.out.push_str(" && ")
                             let aid = ctx.ast.id_pool[(args.start + i).to_u64()]
-                            let tty = variant_tuple_ty(ctx, h, i, scrut_ty)
+                            let tty = variant_tuple_ty_for_owner(mut ctx, h, i, scrut_ty)
                             emit_pat_match_cond(mut ctx, aid, "${scrut_js}._${i}", tty)
                             i = i + 1u32
                         }
@@ -2288,7 +2465,7 @@ pub fn emit_pat_match_cond(
                             ctx.out.push_str(" && ")
                             let fp = ctx.ast.field_pats[(fields.start + i).to_u64()]
                             let fname = ctx.ast.idents[fp.name.to_u64()].name
-                            let fty = variant_field_ty(ctx, h, fname, scrut_ty)
+                            let fty = variant_field_ty_for_owner(mut ctx, h, fname, scrut_ty)
                             let acc: std.bytes.Bytes = std.bytes.Bytes.new()
                             acc.push_str(scrut_js)
                             push_prop_access(mut acc, fname)
@@ -2346,40 +2523,34 @@ pub fn emit_pat_bindings(
             while i < fields.len {
                 let fp = ctx.ast.field_pats[(fields.start + i).to_u64()]
                 let fname = ctx.ast.idents[fp.name.to_u64()].name
+                let fty = record_field_ty(ctx, scrut_ty, fname)
                 let acc: std.bytes.Bytes = std.bytes.Bytes.new()
                 acc.push_str(scrut_js)
                 push_prop_access(mut acc, fname)
                 let acc_s = try { std.bytes.Bytes.into_str(move acc)? } catch { _ => scrut_js.to_owned() }
-                emit_pat_bindings(mut ctx, fp.pat, acc_s, js_no_type())
+                emit_pat_bindings(mut ctx, fp.pat, acc_s, fty)
                 i = i + 1u32
             }
         }
         taut_syntax.PatKind.Ctor { path, args, fields, .. } => {
             let (pre, vname) = path_parts(ctx.ast, path)
-            if pre.is_empty() && (vname == "Ok" || vname == "Fail") {
-                let fld = if vname == "Ok" { "value" } else { "error" }
+            if pre.is_empty() && (vname == "Ok" || vname == "Fail") && is_outcome_ty(ctx, scrut_ty) {
+                let is_ok = vname == "Ok"
+                let fld = if is_ok { "value" } else { "error" }
                 if args.len == 1u32 {
                     let aid = ctx.ast.id_pool[args.start.to_u64()]
-                    emit_pat_bindings(mut ctx, aid, "${scrut_js}.${fld}", js_no_type())
+                    let inner_ty = outcome_arg_ty(ctx, scrut_ty, is_ok)
+                    emit_pat_bindings(mut ctx, aid, "${scrut_js}.${fld}", inner_ty)
                 }
                 return
             }
             match lookup_struct_info(ctx, pre, vname) {
                 .Some(si) => {
-                    let s = ctx.type_env.structs[si.to_u64()]
                     let i: u32 = 0u32
                     while i < fields.len {
                         let fp = ctx.ast.field_pats[(fields.start + i).to_u64()]
                         let fname = ctx.ast.idents[fp.name.to_u64()].name
-                        let fty = js_no_type()
-                        let fi: u64 = 0u64
-                        while fi < s.field_names.len() {
-                            if s.field_names[fi] == fname {
-                                fty = subst_ty_shallow(ctx.type_env, s.field_types[fi], s.type_params.view_of(), scrut_ty)
-                                break
-                            }
-                            fi = fi + 1u64
-                        }
+                        let fty = struct_field_ty_for_owner(mut ctx, si, fname, scrut_ty)
                         let acc: std.bytes.Bytes = std.bytes.Bytes.new()
                         acc.push_str(scrut_js)
                         push_prop_access(mut acc, fname)
@@ -2397,7 +2568,7 @@ pub fn emit_pat_bindings(
                         let i: u32 = 0u32
                         while i < args.len {
                             let aid = ctx.ast.id_pool[(args.start + i).to_u64()]
-                            let tty = variant_tuple_ty(ctx, h, i, scrut_ty)
+                            let tty = variant_tuple_ty_for_owner(mut ctx, h, i, scrut_ty)
                             emit_pat_bindings(mut ctx, aid, "${scrut_js}._${i}", tty)
                             i = i + 1u32
                         }
@@ -2406,7 +2577,7 @@ pub fn emit_pat_bindings(
                         while i < fields.len {
                             let fp = ctx.ast.field_pats[(fields.start + i).to_u64()]
                             let fname = ctx.ast.idents[fp.name.to_u64()].name
-                            let fty = variant_field_ty(ctx, h, fname, scrut_ty)
+                            let fty = variant_field_ty_for_owner(mut ctx, h, fname, scrut_ty)
                             let acc: std.bytes.Bytes = std.bytes.Bytes.new()
                             acc.push_str(scrut_js)
                             push_prop_access(mut acc, fname)
@@ -2521,6 +2692,7 @@ fn emit_pat_assigns(
         return
     }
     let p = ctx.ast.pats[pat_id.to_u64()]
+    let rep_ty = unwrap_rep_ty(ctx.type_env, scrut_ty)
     match p.kind {
         taut_syntax.PatKind.Var { name } => {
             let nm = ctx.ast.idents[name.to_u64()].name
@@ -2532,7 +2704,13 @@ fn emit_pat_assigns(
             let i: u32 = 0u32
             while i < elems.len {
                 let eid = ctx.ast.id_pool[(elems.start + i).to_u64()]
-                emit_pat_assigns(mut ctx, eid, "${scrut_js}[${i}]", js_no_type())
+                let elem_ty = match ctx.type_env.pool.kind(rep_ty) {
+                    taut_typecheck.TypeKind.Tuple { elems: te } => {
+                        if i < te.len { ctx.type_env.pool.id_at(te, i) } else { js_no_type() }
+                    }
+                    _ => js_no_type(),
+                }
+                emit_pat_assigns(mut ctx, eid, "${scrut_js}[${i}]", elem_ty)
                 i = i + 1u32
             }
         }
@@ -2541,34 +2719,38 @@ fn emit_pat_assigns(
             while i < fields.len {
                 let fp = ctx.ast.field_pats[(fields.start + i).to_u64()]
                 let fname = ctx.ast.idents[fp.name.to_u64()].name
+                let fty = record_field_ty(ctx, scrut_ty, fname)
                 let acc: std.bytes.Bytes = std.bytes.Bytes.new()
                 acc.push_str(scrut_js)
                 push_prop_access(mut acc, fname)
                 let acc_s = try { std.bytes.Bytes.into_str(move acc)? } catch { _ => scrut_js.to_owned() }
-                emit_pat_assigns(mut ctx, fp.pat, acc_s, js_no_type())
+                emit_pat_assigns(mut ctx, fp.pat, acc_s, fty)
                 i = i + 1u32
             }
         }
         taut_syntax.PatKind.Ctor { path, args, fields, .. } => {
             let (pre, vname) = path_parts(ctx.ast, path)
-            if pre.is_empty() && (vname == "Ok" || vname == "Fail") {
-                let fld = if vname == "Ok" { "value" } else { "error" }
+            if pre.is_empty() && (vname == "Ok" || vname == "Fail") && is_outcome_ty(ctx, scrut_ty) {
+                let is_ok = vname == "Ok"
+                let fld = if is_ok { "value" } else { "error" }
                 if args.len == 1u32 {
-                    emit_pat_assigns(mut ctx, ctx.ast.id_pool[args.start.to_u64()], "${scrut_js}.${fld}", js_no_type())
+                    let inner_ty = outcome_arg_ty(ctx, scrut_ty, is_ok)
+                    emit_pat_assigns(mut ctx, ctx.ast.id_pool[args.start.to_u64()], "${scrut_js}.${fld}", inner_ty)
                 }
                 return
             }
             match lookup_struct_info(ctx, pre, vname) {
-                .Some(_) => {
+                .Some(si) => {
                     let i: u32 = 0u32
                     while i < fields.len {
                         let fp = ctx.ast.field_pats[(fields.start + i).to_u64()]
                         let fname = ctx.ast.idents[fp.name.to_u64()].name
+                        let fty = struct_field_ty_for_owner(mut ctx, si, fname, scrut_ty)
                         let acc: std.bytes.Bytes = std.bytes.Bytes.new()
                         acc.push_str(scrut_js)
                         push_prop_access(mut acc, fname)
                         let acc_s = try { std.bytes.Bytes.into_str(move acc)? } catch { _ => scrut_js.to_owned() }
-                        emit_pat_assigns(mut ctx, fp.pat, acc_s, js_no_type())
+                        emit_pat_assigns(mut ctx, fp.pat, acc_s, fty)
                         i = i + 1u32
                     }
                     return
@@ -2580,7 +2762,8 @@ fn emit_pat_assigns(
                     if h.is_tuple {
                         let i: u32 = 0u32
                         while i < args.len {
-                            emit_pat_assigns(mut ctx, ctx.ast.id_pool[(args.start + i).to_u64()], "${scrut_js}._${i}", js_no_type())
+                            let tty = variant_tuple_ty_for_owner(mut ctx, h, i, scrut_ty)
+                            emit_pat_assigns(mut ctx, ctx.ast.id_pool[(args.start + i).to_u64()], "${scrut_js}._${i}", tty)
                             i = i + 1u32
                         }
                     } else if h.is_record {
@@ -2588,11 +2771,12 @@ fn emit_pat_assigns(
                         while i < fields.len {
                             let fp = ctx.ast.field_pats[(fields.start + i).to_u64()]
                             let fname = ctx.ast.idents[fp.name.to_u64()].name
+                            let fty = variant_field_ty_for_owner(mut ctx, h, fname, scrut_ty)
                             let acc: std.bytes.Bytes = std.bytes.Bytes.new()
                             acc.push_str(scrut_js)
                             push_prop_access(mut acc, fname)
                             let acc_s = try { std.bytes.Bytes.into_str(move acc)? } catch { _ => scrut_js.to_owned() }
-                            emit_pat_assigns(mut ctx, fp.pat, acc_s, js_no_type())
+                            emit_pat_assigns(mut ctx, fp.pat, acc_s, fty)
                             i = i + 1u32
                         }
                     }
@@ -3916,13 +4100,25 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
         }
         taut_syntax.ExprKind.PathExpr { path } => {
             let (pre, last) = path_parts(ctx.ast, path)
-            if pre == "RoundingMode" || (pre.is_empty() && !(rounding_mode_smi(last) is .None)) {
+            if pre == "RoundingMode" {
                 match rounding_mode_smi(last) {
                     .Some(smi) => {
                         ctx.out.push_str("${smi}")
                         return
                     }
                     .None => {}
+                }
+            }
+            if pre.is_empty() && !(rounding_mode_smi(last) is .None) {
+                let et_rm = ctx.expr_ty(expr_id)
+                if is_rounding_mode_ty(ctx, et_rm) || is_rounding_mode_ty(ctx, exp_ty_in) {
+                    match rounding_mode_smi(last) {
+                        .Some(smi) => {
+                            ctx.out.push_str("${smi}")
+                            return
+                        }
+                        .None => {}
+                    }
                 }
             }
             if pre == "Int" || pre == "Core.Int" {
@@ -10211,7 +10407,7 @@ fn emit_contains_op_arg_stmt_js(mut ctx: JsEmitCtx, elem_ty: taut_typecheck.Type
                     let cond_kw: view str = if ai == 0u32 { "if (" } else { "} else if (" }
                     let cp_c = ctx.smap_mark()
                     let err_v = "${err_t}.error"
-                    let err_ty = js_no_type()
+                    let err_ty = ctx.try_err_ty(eu)
                     emit_pat_match_cond(mut ctx, arm.pat, err_v, err_ty)
                     let cv: [u8] = ctx.out.view_of()[cp_c.out_len..ctx.out.len()]
                     let cb = std.bytes.Bytes.with_capacity(cv.len())
@@ -10527,10 +10723,11 @@ fn emit_contains_op_arg_js(mut ctx: JsEmitCtx, elem_ty: taut_typecheck.TypeId, e
                 while i < arms.len {
                     let arm = ctx.ast.match_arms[(arms.start + i).to_u64()]
                     if i == 0u32 { ctx.out.push_str("if (") } else { ctx.out.push_str("} else if (") }
-                    emit_pat_match_cond(mut ctx, arm.pat, "_te", js_no_type())
+                    let err_ty_c = ctx.try_err_ty(eu)
+                    emit_pat_match_cond(mut ctx, arm.pat, "_te", err_ty_c)
                     ctx.out.push_str(") { ")
                     ctx.push_scope()
-                    emit_pat_bindings(mut ctx, arm.pat, "_te", js_no_type())
+                    emit_pat_bindings(mut ctx, arm.pat, "_te", err_ty_c)
                     let ajs = capture_contains_op_arg_js(mut ctx, elem_ty, arm.body, depth + 1u32)
                     ctx.out.push_str("return ${ajs}; ")
                     ctx.pop_scope()
@@ -11470,13 +11667,16 @@ fn emit_call_js(
         _ => "",
     }
     if !unq_name.is_empty() {
-        if unq_name == "Ok" && arg_ids.len() == 1u64 {
+        let call_ty_ok = ctx.expr_ty(call_expr_id)
+        let is_outcome_call = is_outcome_ty(ctx, exp_ty_in) || is_outcome_ty(ctx, call_ty_ok)
+            || (exp_ty_in.raw == taut_typecheck.NO_TYPE && call_ty_ok.raw == taut_typecheck.NO_TYPE && lookup_variant(ctx, "", unq_name) is .None)
+        if unq_name == "Ok" && arg_ids.len() == 1u64 && is_outcome_call {
             ctx.out.push_str("new _Ok(")
             emit_expr_js(mut ctx, arg_ids[0])
             ctx.out.push_byte(41u8)
             return
         }
-        if unq_name == "Fail" && arg_ids.len() == 1u64 {
+        if unq_name == "Fail" && arg_ids.len() == 1u64 && is_outcome_call {
             ctx.out.push_str("new _Err(")
             emit_expr_js(mut ctx, arg_ids[0])
             ctx.out.push_byte(41u8)
@@ -13450,10 +13650,19 @@ fn emit_array_fold_with_inv_stmt_args(
         ctx.out.push_str(";\n")
         if !narrow_post_e1.is_empty() { ctx.write_indent(); ctx.out.push_str(narrow_post_e1) }
     }
+    let need_wd_inv1: bool = !inv_p.is_empty()
+        || inv_js.contains("_c")
+        || inv_js.contains("_fn$")
+        || inv_js.contains("_WD")
+        || inv_js.contains("_M$")
+    let inv_chk_s1: str = if need_wd_inv1 {
+        "try { ${inv_p}if (!(${inv_js})) _trapLoopInvariant(\"Array.fold invariant violated\"); } catch (_e) { if (_e === _WD) _trapDivByZero(\"Division by zero\"); if (_e === _WD_OOB) _trapIndex(\"Array index out of bounds\"); throw _e; }"
+    } else {
+        "${inv_p}if (!(${inv_js})) _trapLoopInvariant(\"Array.fold invariant violated\");"
+    }
     ctx.writeln("for (let ${i_js} = 0; ${i_js} < ${arr_t}.length; ${i_js}++) {")
     ctx.indent = ctx.indent + 1u32
-    if !inv_p.is_empty() { ctx.out.push_str(inv_p) }
-    ctx.writeln("if (!(${inv_js})) _trapLoopInvariant(\"Array.fold invariant violated\");")
+    ctx.writeln("${inv_chk_s1}")
     ctx.writeln("const _fr = ${fn_t}(${acc_js}, ${arr_t}[${i_js}]);")
     ctx.writeln("if (_fr && _fr._fail) return _fr;")
     if !narrow_fr_js.is_empty() { ctx.write_indent(); ctx.out.push_str(narrow_fr_js) }
@@ -13461,8 +13670,7 @@ fn emit_array_fold_with_inv_stmt_args(
     ctx.indent = ctx.indent - 1u32
     ctx.writeln("}")
     ctx.writeln("const ${i_js} = ${arr_t}.length;")
-    if !inv_p.is_empty() { ctx.out.push_str(inv_p) }
-    ctx.writeln("if (!(${inv_js})) _trapLoopInvariant(\"Array.fold invariant violated\");")
+    ctx.writeln("${inv_chk_s1}")
     ctx.writeln("return ${acc_js};")
     ctx.indent = ctx.indent - 1u32
     ctx.writeln("})();")
@@ -13619,6 +13827,16 @@ fn emit_array_fold_with_inv(
         taut_syntax.ExprKind.Lambda { body, .. } => body,
         _ => step_expr,
     }
+    let need_wd_inv2: bool = !inv_p.is_empty()
+        || inv_js.contains("_c")
+        || inv_js.contains("_fn$")
+        || inv_js.contains("_WD")
+        || inv_js.contains("_M$")
+    let inv_chk_s2: str = if need_wd_inv2 {
+        "try { ${inv_p}if (!(${inv_js})) _trapLoopInvariant(\"Array.fold invariant violated\"); } catch (_e) { if (_e === _WD) _trapDivByZero(\"Division by zero\"); if (_e === _WD_OOB) _trapIndex(\"Array index out of bounds\"); throw _e; }"
+    } else {
+        "${inv_p}if (!(${inv_js})) _trapLoopInvariant(\"Array.fold invariant violated\");"
+    }
     if !arr_p.is_empty() || !init_p.is_empty() || !step_p.is_empty() {
         let init_t = ctx.fresh_tmp()
         let narrow_pre_init_js: str = capture_narrow_or_opaque_js(mut ctx, init_t, pre_acc_ty_wi2)
@@ -13636,7 +13854,7 @@ fn emit_array_fold_with_inv(
         if !narrow_pre_init_js.is_empty() { ctx.pending_stmts.push_str(narrow_pre_init_js) }
         if !step_p.is_empty() { ctx.pending_stmts.push_str(step_p) }
         ctx.pending_stmts.push_str("const ${fn_t} = ${step_js};\n")
-        ctx.out.push_str("(() => { let ${acc_js} = ${init_t}; ${narrow_post_init_js}for (let ${i_js} = 0; ${i_js} < ${arr_t}.length; ${i_js}++) { ${inv_p}if (!(${inv_js})) _trapLoopInvariant(\"Array.fold invariant violated\"); ")
+        ctx.out.push_str("(() => { let ${acc_js} = ${init_t}; ${narrow_post_init_js}for (let ${i_js} = 0; ${i_js} < ${arr_t}.length; ${i_js}++) { ${inv_chk_s2} ")
     } else {
         let narrow_pre_e2: str = capture_narrow_or_opaque_js(mut ctx, acc_js, pre_acc_ty_wi2)
         let narrow_post_e2: str = if narrow_pre_e2.is_empty() {
@@ -13646,10 +13864,10 @@ fn emit_array_fold_with_inv(
         } else {
             ""
         }
-        ctx.out.push_str("(() => { const ${arr_t} = ${arr_js}; let ${acc_js} = ${init_js}; ${narrow_pre_e2}const ${fn_t} = ${step_js}; ${narrow_post_e2}for (let ${i_js} = 0; ${i_js} < ${arr_t}.length; ${i_js}++) { ${inv_p}if (!(${inv_js})) _trapLoopInvariant(\"Array.fold invariant violated\"); ")
+        ctx.out.push_str("(() => { const ${arr_t} = ${arr_js}; let ${acc_js} = ${init_js}; ${narrow_pre_e2}const ${fn_t} = ${step_js}; ${narrow_post_e2}for (let ${i_js} = 0; ${i_js} < ${arr_t}.length; ${i_js}++) { ${inv_chk_s2} ")
     }
     ctx.record_expr_span(step_body_id, "")
-    ctx.out.push_str("const _fr = ${fn_t}(${acc_js}, ${arr_t}[${i_js}]); if (_fr && _fr._fail) return _fr; ${narrow_fr_js}${acc_js} = _fr; } const ${i_js} = ${arr_t}.length; ${inv_p}if (!(${inv_js})) _trapLoopInvariant(\"Array.fold invariant violated\"); return ${acc_js}; })()")
+    ctx.out.push_str("const _fr = ${fn_t}(${acc_js}, ${arr_t}[${i_js}]); if (_fr && _fr._fail) return _fr; ${narrow_fr_js}${acc_js} = _fr; } const ${i_js} = ${arr_t}.length; ${inv_chk_s2} return ${acc_js}; })()")
     true
 }
 

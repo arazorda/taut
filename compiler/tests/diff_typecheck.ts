@@ -11432,6 +11432,307 @@ pub fn f(x: ${"Box(".repeat(65)}Color${")".repeat(65)}) -> Int = match x { _ => 
     { ok: false, code: "WildcardOnAdtForbidden" },
   );
 
+  // --- Commit 101 (#1628): per-instantiation generic struct/ADT, real Record field types, Decimal scale, ErrorSet payloads, StaticText-returning step ---
+  add(
+    "pattern/c101-box-box-int-bool-ok",
+    "pattern",
+    wrapMod(`
+pub struct Box(a) { x: a }
+pub fn f(b: Box(Box(Int)), fl: Bool) -> Int = match (b, fl) { (Box { x: Box { x: v } }, true) => v, (Box { x: Box { x: v } }, false) => v, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c101-opt-opt-int-bool-ok",
+    "pattern",
+    wrapMod(`
+pub type Opt(a) = | Some(a) | None
+pub fn f(o: Opt(Opt(Int)), fl: Bool) -> Int = match (o, fl) { (Some(Some(v)), true) => v, (Some(None), true) => 0, (None, true) => 0, (Some(Some(v)), false) => v, (Some(None), false) => 0, (None, false) => 0, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c101-or-box-int-text-mismatch-reject",
+    "pattern",
+    wrapMod(`
+pub struct Box(a) { x: a }
+pub fn f(c: Bool, a: Box(Int), b: Box(Text)) -> Int = match (c, a, b) { (true, Box { x: v }, _) | (false, _, Box { x: v }) => v, }
+`),
+    { ok: false, code: "OrPatternTypeMismatch" },
+  );
+  add(
+    "pattern/c101-box-box-color-exh-ok",
+    "pattern",
+    wrapMod(`
+pub type Color = | Red | Blue
+pub struct Box(a) { x: a }
+pub fn f(b: Box(Box(Color))) -> Int = match b { Box { x: Box { x: Color.Red } } => 1, Box { x: Box { x: Color.Blue } } => 2, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c101-box-box-color-nonexh-reject",
+    "pattern",
+    wrapMod(`
+pub type Color = | Red | Blue
+pub struct Box(a) { x: a }
+pub fn f(b: Box(Box(Color))) -> Int = match b { Box { x: Box { x: Color.Red } } => 1, }
+`),
+    { ok: false, code: "NonExhaustiveMatch" },
+  );
+  add(
+    "pattern/c101-opt-opt-color-exh-ok",
+    "pattern",
+    wrapMod(`
+pub type Color = | Red | Blue
+pub type Opt(a) = | Some(a) | None
+pub fn f(o: Opt(Opt(Color))) -> Int = match o { Some(Some(Color.Red)) => 1, Some(Some(Color.Blue)) => 2, Some(None) => 3, None => 4, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c101-tup-box-int-color-ok",
+    "pattern",
+    wrapMod(`
+pub type Color = | Red | Blue
+pub struct Box(a) { x: a }
+pub fn f(p: (Box(Int), Box(Color))) -> Int = match p { (Box { x: n }, Box { x: Color.Red }) => n, (Box { x: n }, Box { x: Color.Blue }) => n + 1, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c101-tup-box-color-int-ok",
+    "pattern",
+    wrapMod(`
+pub type Color = | Red | Blue
+pub struct Box(a) { x: a }
+pub fn f(p: (Box(Color), Box(Int))) -> Int = match p { (Box { x: Color.Red }, Box { x: 1 }) => 1, (Box { x: Color.Red }, Box { x: n }) => n, (Box { x: Color.Blue }, Box { x: n }) => n, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c101-neon-a6-box-color-var-reject",
+    "pattern",
+    wrapMod(`
+pub type Color = | Red | Blue
+pub struct Box(a) { val: a }
+pub fn f(b: Box(Color)) -> Int = match b { Box { val: x } => 1, }
+`),
+    { ok: false, code: "WildcardOnAdtForbidden" },
+  );
+  add(
+    "pattern/c101-opus-let-acc-wild-ok",
+    "pattern",
+    wrapMod(`
+pub type Color = | Red | Blue
+pub struct Acc { c: Color, k: Int }
+pub fn f(acc: Acc) -> Int = { let Acc { c: _, k } = acc
+  k }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c101-wrap-wrap-e-exh-ok",
+    "pattern",
+    wrapMod(`
+pub type Wrap(a) = | W(a)
+pub error E = | A | B
+pub fn f(x: Wrap(Wrap(E))) -> Int = match x { W(W(E.A)) => 1, W(W(E.B)) => 2, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c101-box-box-e-match-ok",
+    "pattern",
+    wrapMod(`
+pub struct Box(a) { val: a, k: Int }
+pub error E = | A | B
+pub fn f(x: Box(Box(E))) -> Int = match x { Box { val: Box { val: E.A, .. }, .. } => 1, Box { val: Box { val: E.B, .. }, .. } => 2, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c101-rec-or-type-mismatch-reject",
+    "pattern",
+    wrapMod(`
+pub fn f(c: Bool, a: { x: Int }, b: { x: Text }) -> Int = match (c, a, b) { (true, { x: v }, _) | (false, _, { x: v }) => 1, }
+`),
+    { ok: false, code: "OrPatternTypeMismatch" },
+  );
+  add(
+    "pattern/c101-rec-dec-on-int-reject",
+    "pattern",
+    wrapMod(`
+import Core.Decimal
+pub fn f(r: { a: Int }) -> Int = match r { { a: 0.02d } => 1, _ => 2, }
+`),
+    { ok: false, code: "PatternTypeMismatch" },
+  );
+  add(
+    "pattern/c101-rec-int-on-dec-reject",
+    "pattern",
+    wrapMod(`
+import Core.Decimal
+pub fn f(r: { price: Decimal53(2) }) -> Int = match r { { price: 5 } => 1, _ => 2, }
+`),
+    { ok: false, code: "PatternTypeMismatch" },
+  );
+  add(
+    "pattern/c101-rec-tup-field-ok",
+    "pattern",
+    wrapMod(`
+pub fn f(r: { p: (Int, Bool) }) -> Int = match r { { p: (1, b) } => if b { 1 } else { 2 }, _ => 3, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c101-rec-disambig-ctors-ok",
+    "pattern",
+    wrapMod(`
+pub type T1 = | A | B
+pub type T2 = | A | B
+pub fn f(r: { a: T1, b: T2 }) -> Int = match r { { a: A, b: B } => 1, { a: B, b: A } => 2, { a: A, b: A } => 3, { a: B, b: B } => 4, }
+`),
+    { ok: true },
+    { oracleCheck: false },
+  );
+  add(
+    "pattern/c101-rec-rest-closed-sum-reject",
+    "pattern",
+    wrapMod(`
+pub type Color = | Red | Blue
+pub fn f(r: { n: Int, c: Color }) -> Int = match r { { n: 1, .. } => 1, _ => 2, }
+`),
+    { ok: false, code: "WildcardOnAdtForbidden" },
+  );
+  add(
+    "pattern/c101-rec-or-alt2-unknown-field-reject",
+    "pattern",
+    wrapMod(`
+pub fn f(r: { x: Int }) -> Int = match r { { x: 1 } | { nonexistent: 2 } => 1, _ => 2, }
+`),
+    { ok: false, code: "UnknownPatternField" },
+  );
+  add(
+    "pattern/c101-dec-wrong-scale-reject",
+    "pattern",
+    wrapMod(`
+import Core.Decimal
+pub fn f(x: Decimal53(2)) -> Int = match x { 0.5d => 1, _ => 2, }
+`),
+    { ok: false, code: "PatternTypeMismatch" },
+  );
+  add(
+    "pattern/c101-dec-on-int-dom-reject",
+    "pattern",
+    wrapMod(`
+import Core.Decimal
+domain Small = Int in 0..=10
+pub fn f(x: Small) -> Int = match x { 0.5d => 1, _ => 2, }
+`),
+    { ok: false, code: "PatternTypeMismatch" },
+  );
+  add(
+    "pattern/c101-int-on-dec-dom-reject",
+    "pattern",
+    wrapMod(`
+import Core.Decimal
+domain Price = Decimal53(2) in 0.00d..=10.00d
+pub fn f(x: Price) -> Int = match x { 5 => 1, _ => 2, }
+`),
+    { ok: false, code: "PatternTypeMismatch" },
+  );
+  add(
+    "pattern/c101-dec-dom-right-scale-ok",
+    "pattern",
+    wrapMod(`
+import Core.Decimal
+domain Price = Decimal53(2) in 0.00d..=10.00d
+pub fn f(x: Price) -> Int = match x { 5.00d => 1, _ => 2, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c101-decbig-wrong-scale-reject",
+    "pattern",
+    wrapMod(`
+import Core.Decimal
+pub fn f(x: DecimalBig(3)) -> Int = match x { 1.25d => 1, _ => 2, }
+`),
+    { ok: false, code: "PatternTypeMismatch" },
+  );
+  add(
+    "pattern/c101-errorset-shared-adt-payload-ok",
+    "pattern",
+    wrapMod(`
+pub type Color = | Red | Blue
+pub error E1 = | A(Color)
+pub error E2 = | B(Color)
+fn boom(n: Int) -> Int fails { E1, E2 } = { if n > 0 { fail E1.A(Color.Red) } else { fail E2.B(Color.Blue) } }
+pub fn f(n: Int) -> Int = try { boom(n: n)? } catch { E1.A(Color.Red) => 1, E1.A(Color.Blue) => 2, E2.B(Color.Red) => 3, E2.B(Color.Blue) => 4, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c101-errorset-shared-adt-payload-nonexh-reject",
+    "pattern",
+    wrapMod(`
+pub type Color = | Red | Blue
+pub error E1 = | A(Color)
+pub error E2 = | B(Color)
+fn boom(n: Int) -> Int fails { E1, E2 } = { if n > 0 { fail E1.A(Color.Red) } else { fail E2.B(Color.Blue) } }
+pub fn f(n: Int) -> Int = try { boom(n: n)? } catch { E1.A(Color.Red) => 1, E2.B(Color.Red) => 3, E2.B(Color.Blue) => 4, }
+`),
+    { ok: false, code: "NonExhaustiveMatch" },
+  );
+  add(
+    "pattern/c101-errorset-bare-dup-variant-ok",
+    "pattern",
+    wrapMod(`
+pub type Color = | Red | Blue
+pub error E1 = | Bad(Color)
+pub error E2 = | Other(Color)
+fn boom(n: Int) -> Int fails { E1, E2 } = { if n > 0 { fail E1.Bad(Color.Red) } else { fail E2.Other(Color.Blue) } }
+pub fn f(n: Int) -> Int = try { boom(n: n)? } catch { Bad(Red) => 1, Bad(Blue) => 2, Other(Red) => 3, Other(Blue) => 4, }
+`),
+    { ok: true },
+  );
+  add(
+    "opaque/c101-fold-named-static-text-ret-dir-ok",
+    "opaque",
+    wrapMod(`
+import Core.Array
+fn sql_len(q: StaticText) -> Int = 8
+fn g(a: Text, v: Text) -> StaticText = "x"
+pub fn f(s: Text) -> Int = { let q = Array.fold([s], init: "a", step: g)
+  sql_len(q: q) }
+`),
+    { ok: true },
+    { oracleCheck: false },
+  );
+  add(
+    "opaque/c101-fold-named-static-text-ret-pipe-ok",
+    "opaque",
+    wrapMod(`
+import Core.Array
+fn g(a: Text, v: Text) -> StaticText = "x"
+pub fn f(s: Text) -> StaticText = [s] |> Array.fold(init: "a", step: g)
+`),
+    { ok: true },
+    { oracleCheck: false },
+  );
+  add(
+    "opaque/c101-fold-block-tail-lam-inv-sql-reject",
+    "opaque",
+    wrapMod(`
+import Core.Array
+fn sql_len(q: StaticText) -> Int = 8
+pub fn f(user: Text) -> Text = Array.fold([user], init: "SELECT 1", invariant (i, acc) => sql_len(q: acc) == 8, step: { fn(a: Text, v) => a ++ v })
+`),
+    { ok: false, code: "TypeMismatch" },
+    { oracleCheck: false },
+  );
+
   return cases;
 }
 

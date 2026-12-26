@@ -15657,6 +15657,281 @@ pub export fn main(n: Int) -> Int = (Array.fold([1, 2], init: n, invariant (_, _
       fn: "C100DiscardExpr.main",
       args: [vInt(6)],
     },
+    // Commit 101 — bare Ok/Fail/Ceil/Floor on user types (Opus B1, Astra P0.3, Neon C100-B3)
+    {
+      id: "patterns/c101-user-adt-ok-down",
+      group: "patterns",
+      src: `module C101UserAdtOk
+level L1
+realm shared
+pub type Health = | Ok | Down
+fn code(h: Health) -> Int = match h {
+  Ok => 200,
+  Down => 503,
+}
+pub export fn main(n: Int) -> Int = code(h: if n > 0 { Health.Ok } else { Health.Down })
+`,
+      fn: "C101UserAdtOk.main",
+      args: [vInt(1)],
+    },
+    {
+      id: "patterns/c101-user-adt-ok-payload",
+      group: "patterns",
+      src: `module C101UserResOk
+level L1
+realm shared
+pub type Res = | Ok(Int) | Err(Int)
+pub export fn main(n: Int) -> Int = {
+  let r: Res = if n > 0 { Res.Ok(42) } else { Res.Err(7) }
+  match r {
+    Ok(x) => x + 1,
+    Err(y) => y,
+  }
+}
+`,
+      fn: "C101UserResOk.main",
+      args: [vInt(1)],
+    },
+    {
+      id: "errors/c101-user-error-ok-nullary",
+      group: "errors",
+      src: `module C101ErrOk
+level L1
+realm shared
+pub error E = | Boom | Ok
+fn boom() -> Int fails E = fail E.Ok
+pub export fn main(n: Int) -> Int = try { boom() } catch {
+  Boom => 100,
+  Ok => 200,
+}
+`,
+      fn: "C101ErrOk.main",
+      args: [vInt(1)],
+    },
+    {
+      id: "errors/c101-user-error-ok-payload",
+      group: "errors",
+      src: `module C101ErrOkPay
+level L1
+realm shared
+pub error E = | Boom | Ok(Int) | Fail(Int)
+fn boom(n: Int) -> Int fails E = if n > 0 { fail E.Ok(42) } else { fail E.Fail(9) }
+pub export fn main(n: Int) -> Int = try { boom(n: n) } catch {
+  Boom => 100,
+  Ok(x) => x,
+  Fail(y) => y,
+}
+`,
+      fn: "C101ErrOkPay.main",
+      args: [vInt(1)],
+    },
+    {
+      id: "contracts/c101-ensures-outcome-fail-ok",
+      group: "contracts",
+      src: `module C101EnsFailOk
+level L1
+realm shared
+pub error E = | Boom | Ok
+fn boom() -> Int fails E
+  ensures match outcome {
+    Ok(_) => true,
+    Fail(Ok) => false,
+    Fail(_) => true,
+  }
+= fail E.Ok
+pub export fn main(n: Int) -> Int = try { boom() } catch { Boom => 1, Ok => 2, }
+`,
+      fn: "C101EnsFailOk.main",
+      args: [vInt(1)],
+      expectTrapKind: "PostconditionViolation",
+    },
+    {
+      id: "patterns/c101-user-adt-ceil-floor",
+      group: "patterns",
+      src: `module C101UserCeilFloor
+level L1
+realm shared
+pub type Mode = | Ceil | Floor
+fn val(m: Mode) -> Int = match m {
+  Ceil => 11,
+  Floor => 22,
+}
+pub export fn main(n: Int) -> Int = val(m: if n > 0 { Mode.Ceil } else { Mode.Floor })
+`,
+      fn: "C101UserCeilFloor.main",
+      args: [vInt(1)],
+    },
+    // Commit 101 — Nested BigInt/DecimalBig patterns & contract-mode DecLit (Astra P0.4/P0.5, Neon C100-B2)
+    {
+      id: "patterns/c101-record-bigint-lit",
+      group: "patterns",
+      src: `module C101RecBig
+level L1
+realm shared
+pub export fn main(n: Int) -> Int = {
+  let x: BigInt = if n > 0 { 1 } else { 2 }
+  let r = { x: x }
+  match r {
+    { x: 1 } => 7,
+    _ => 4,
+  }
+}
+`,
+      fn: "C101RecBig.main",
+      args: [vInt(1)],
+    },
+    {
+      id: "patterns/c101-record-decbig-lit",
+      group: "patterns",
+      src: `module C101RecDecBig
+level L1
+realm shared
+import Core.Decimal
+pub export fn main(n: Int) -> Int = {
+  let d: DecimalBig(2) = if n > 0 { 1.25d } else { 2.50d }
+  let r = { d: d }
+  match r {
+    { d: 1.25d } => 1,
+    _ => 2,
+  }
+}
+`,
+      fn: "C101RecDecBig.main",
+      args: [vInt(1)],
+    },
+    {
+      id: "patterns/c101-gen-struct-bigint-decbig",
+      group: "patterns",
+      src: `module C101GenStructNum
+level L1
+realm shared
+import Core.Decimal
+pub struct Box(a) { x: a }
+pub export fn main(n: Int) -> Int = {
+  let v: BigInt = if n > 0 { 1 } else { 2 }
+  let b1: Box(BigInt) = Box { x: v }
+  let b2: Box(DecimalBig(2)) = Box { x: 1.25d }
+  let r1 = match b1 {
+    Box { x: 1 } => 10,
+    _ => 0,
+  }
+  let r2 = match b2 {
+    Box { x: 1.25d } => 3,
+    _ => 0,
+  }
+  r1 + r2
+}
+`,
+      fn: "C101GenStructNum.main",
+      args: [vInt(1)],
+    },
+    {
+      id: "contracts/c101-ensures-outcome-ok-dec53-lit",
+      group: "contracts",
+      src: `module C101EnsDec53
+level L1
+realm shared
+import Core.Decimal
+pub error E = | A
+fn f() -> Decimal53(2) fails E
+  ensures match outcome {
+    Ok(1.00d) => false,
+    Ok(_) => true,
+    Fail(E.A) => true,
+  }
+= 1.00d
+pub export fn main(n: Int) -> Int = {
+  let _r = try { f() } catch { A => 0.00d, }
+  n
+}
+`,
+      fn: "C101EnsDec53.main",
+      args: [vInt(1)],
+      expectTrapKind: "PostconditionViolation",
+    },
+    {
+      id: "contracts/c101-ensures-outcome-ok-decbig-lit",
+      group: "contracts",
+      src: `module C101EnsDecBig
+level L1
+realm shared
+import Core.Decimal
+pub error E = | A
+fn f() -> DecimalBig(2) fails E
+  ensures match outcome {
+    Ok(1.25d) => false,
+    Ok(_) => true,
+    Fail(E.A) => true,
+  }
+= 1.25d
+pub export fn main(n: Int) -> Int = {
+  let _r = try { f() } catch { A => 0.00d, }
+  n
+}
+`,
+      fn: "C101EnsDecBig.main",
+      args: [vInt(1)],
+      expectTrapKind: "PostconditionViolation",
+    },
+    // Commit 101 — DivByZero / IndexOutOfBounds inside Array.fold invariant (Opus NB)
+    {
+      id: "contracts/c101-fold-inv-div0-direct",
+      group: "contracts",
+      src: `module C101InvDivDir
+level L1
+realm shared
+import Core.Array
+pub export fn main(n: Int) -> Int = Array.fold([1, 2], init: n, invariant (i, _a) => 1 / (i - i) == 0, step: fn(a, x) => a + x)
+`,
+      fn: "C101InvDivDir.main",
+      args: [vInt(6)],
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "contracts/c101-fold-inv-div0-pipe",
+      group: "contracts",
+      src: `module C101InvDivPipe
+level L1
+realm shared
+import Core.Array
+pub export fn main(n: Int) -> Int = [1, 2] |> Array.fold(init: n, invariant (i, _a) => 1 / (i - i) == 0, step: fn(a, x) => a + x)
+`,
+      fn: "C101InvDivPipe.main",
+      args: [vInt(6)],
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "contracts/c101-fold-inv-oob-direct",
+      group: "contracts",
+      src: `module C101InvOobDir
+level L1
+realm shared
+import Core.Array
+pub export fn main(n: Int) -> Int = {
+  let arr = [10, 20]
+  Array.fold(arr, init: n, invariant (i, _a) => arr[i + 99] > 0, step: fn(a, x) => a + x)
+}
+`,
+      fn: "C101InvOobDir.main",
+      args: [vInt(6)],
+      expectTrapKind: "IndexOutOfBounds",
+    },
+    {
+      id: "contracts/c101-fold-inv-oob-pipe",
+      group: "contracts",
+      src: `module C101InvOobPipe
+level L1
+realm shared
+import Core.Array
+pub export fn main(n: Int) -> Int = {
+  let arr = [10, 20]
+  arr |> Array.fold(init: n, invariant (i, _a) => arr[i + 99] > 0, step: fn(a, x) => a + x)
+}
+`,
+      fn: "C101InvOobPipe.main",
+      args: [vInt(6)],
+      expectTrapKind: "IndexOutOfBounds",
+    },
     // Commit 96 — Neon C95-B3: Array.fold init-narrowing strictly before step evaluation
     {
       id: "domain/c96-neon-b3-fold-order-fail-direct-inv",

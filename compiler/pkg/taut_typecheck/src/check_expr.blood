@@ -3936,6 +3936,18 @@ fn bind_pattern_ex(mut ctx: CheckCtx, pat_id: u32, ty: TypeId, is_let: bool) {
                             }
                             ri = ri + 1u32
                         }
+                    } else if !is_let && !ctx.in_contract {
+                        let ri: u32 = 0u32
+                        while ri < rf.len {
+                            let fe: FieldEntry = ctx.env.pool.field_at(rf, ri)
+                            let req_nm: view str = ctx.env.interner.resolve(fe.name)
+                            if !seen_f.contains(req_nm.to_owned()) {
+                                if ty_contains_closed_sum(ctx.env.pool, ctx.closed_tbl, fe.ty) {
+                                    ctx.diag("WildcardOnAdtForbidden", sp, "Record rest pattern '..' cannot ignore field '${req_nm}' of closed ADT/error type in executable code")
+                                }
+                            }
+                            ri = ri + 1u32
+                        }
                     }
                 },
                 TypeKind.Never => {},
@@ -4040,7 +4052,7 @@ fn bind_pattern_ex(mut ctx: CheckCtx, pat_id: u32, ty: TypeId, is_let: bool) {
                                         taut_syntax.PatKind.Wildcard => true,
                                         _ => false,
                                     }
-                                    if !ctx.in_contract && field_pat_violates_closed_sum(ctx.env.pool, ctx.closed_tbl, fty, is_w, false, false) {
+                                    if !ctx.in_contract && !is_let && field_pat_violates_closed_sum(ctx.env.pool, ctx.closed_tbl, fty, is_w, false, false) {
                                         ctx.diag("WildcardOnAdtForbidden", fp.span, "Wildcard '_' is forbidden on closed ADT/error field '${fnm}'")
                                     }
                                     bind_pattern_ex(mut ctx, fp.pat, fty, is_let)
@@ -4498,31 +4510,18 @@ fn collect_variants_rec(
             }
         },
         TypeKind.Adt { def, args, is_open: _ } => {
+            // Always recurse into concrete `args` first (strictly shrinks the type tree, so
+            // `Wrap(Wrap(E))` and `Box^65(Color)` always visit payload types cleanly).
+            let ai_arg: u32 = 0u32
+            while ai_arg < args.len {
+                collect_variants_rec(mut env, env.pool.id_at(args, ai_arg), mut out, mut seen_tys, mut seen_defs)
+                ai_arg = ai_arg + 1u32
+            }
             let adt_key: u32 = def.raw << 2u32
             if seen_defs.contains(adt_key) {
-                let ai_r: u32 = 0u32
-                while ai_r < args.len {
-                    collect_variants_rec(mut env, env.pool.id_at(args, ai_r), mut out, mut seen_tys, mut seen_defs)
-                    ai_r = ai_r + 1u32
-                }
                 return
             }
             let _ = seen_defs.insert(adt_key)
-            let subst: SubstMap = SubstMap.new()
-            let has_subst: bool = false
-            if args.len > 0u32 {
-                match env.payloads.adt_param_ids.get_view(def.raw) {
-                    Option.Some(pids) => {
-                        let pi: u32 = 0u32
-                        while pi < args.len && pi.to_u64() < pids.len() {
-                            subst.set(pids[pi.to_u64()], env.pool.id_at(args, pi))
-                            has_subst = true
-                            pi = pi + 1u32
-                        }
-                    },
-                    Option.None => {},
-                }
-            }
             let ai: u64 = 0u64
             let nested_tys: Vec<TypeId> = Vec.new()
             while ai < env.adts.len() {
@@ -4533,9 +4532,8 @@ fn collect_variants_rec(
                         let tts: Vec<TypeId> = Vec.new()
                         let k0: u64 = 0u64
                         while k0 < v.tuple_types.len() {
-                            let tt: TypeId = if has_subst { substitute_ty(mut env.pool, v.tuple_types[k0], subst) } else { v.tuple_types[k0] }
-                            nested_tys.push(tt)
-                            tts.push(tt)
+                            nested_tys.push(v.tuple_types[k0])
+                            tts.push(v.tuple_types[k0])
                             k0 = k0 + 1u64
                         }
                         let fns: Vec<str> = Vec.new()
@@ -4543,9 +4541,8 @@ fn collect_variants_rec(
                         let k1: u64 = 0u64
                         while k1 < v.field_names.len() {
                             fns.push(v.field_names[k1].clone())
-                            let ft: TypeId = if has_subst { substitute_ty(mut env.pool, v.field_types[k1], subst) } else { v.field_types[k1] }
-                            nested_tys.push(ft)
-                            fts.push(ft)
+                            nested_tys.push(v.field_types[k1])
+                            fts.push(v.field_types[k1])
                             k1 = k1 + 1u64
                         }
                         out.push(MatchVariantSpec {
@@ -4585,34 +4582,20 @@ fn collect_variants_rec(
             }
         },
         TypeKind.Struct { def, args } => {
+            // Always recurse into concrete `args` first (strictly shrinks the type tree),
+            // and store unsubstituted `field_types` once per `def` so `patterns.blood`
+            // instantiates per-scrutinee types cleanly (`(Box(Int), Box(Color))`, `Box(Box(Int))`,
+            // `R4` non-regular recursion, `S4` `Box^65(Color)`).
+            let ai_arg: u32 = 0u32
+            while ai_arg < args.len {
+                collect_variants_rec(mut env, env.pool.id_at(args, ai_arg), mut out, mut seen_tys, mut seen_defs)
+                ai_arg = ai_arg + 1u32
+            }
             let st_key: u32 = (def.raw << 2u32) | 1u32
             if seen_defs.contains(st_key) {
-                // Do not re-enter the struct's own field definitions (prevents infinite recursion
-                // on non-regular polymorphic structs like `struct R(a) { l: R((a, a)) }`), while
-                // still visiting concrete type arguments (`Box^65(Color)`, `(Box(Int), Box(E))`).
-                let ai_r: u32 = 0u32
-                while ai_r < args.len {
-                    collect_variants_rec(mut env, env.pool.id_at(args, ai_r), mut out, mut seen_tys, mut seen_defs)
-                    ai_r = ai_r + 1u32
-                }
                 return
             }
             let _ = seen_defs.insert(st_key)
-            let subst: SubstMap = SubstMap.new()
-            let has_subst: bool = false
-            if args.len > 0u32 {
-                match env.payloads.struct_param_ids.get_view(def.raw) {
-                    Option.Some(pids) => {
-                        let pi: u32 = 0u32
-                        while pi < args.len && pi.to_u64() < pids.len() {
-                            subst.set(pids[pi.to_u64()], env.pool.id_at(args, pi))
-                            has_subst = true
-                            pi = pi + 1u32
-                        }
-                    },
-                    Option.None => {},
-                }
-            }
             let nested_tys: Vec<TypeId> = Vec.new()
             let si: u64 = 0u64
             while si < env.structs.len() {
@@ -4622,10 +4605,9 @@ fn collect_variants_rec(
                     let fts: Vec<TypeId> = Vec.new()
                     let k: u64 = 0u64
                     while k < s.field_names.len() {
-                        let ft: TypeId = if has_subst { substitute_ty(mut env.pool, s.field_types[k], subst) } else { s.field_types[k] }
-                        nested_tys.push(ft)
+                        nested_tys.push(s.field_types[k])
                         fns.push(s.field_names[k].clone())
-                        fts.push(ft)
+                        fts.push(s.field_types[k])
                         k = k + 1u64
                     }
                     let leaf: view str = taut_core.module_leaf_name(s.name)
@@ -5304,9 +5286,9 @@ fn check_match_expr(
         simple_arms.push(pat_to_simple(ctx.ast, arm.pat))
         si = si + 1u32
     }
-    let vars: Vec<MatchVariantSpec> = collect_variants_for_ty(mut ctx.env, sty)
+    let vars: Vec<MatchVariantSpec> = Vec.new()
     let scrut_outcome_err_ty: TypeId = TY_ERROR
-    if is_outcome_scrut && vars.len() == 0u64 {
+    if is_outcome_scrut {
         let o_ok: TypeId = match ctx.env.pool.kind(sty) {
             TypeKind.Adt { def: _, args, is_open: _ } => {
                 if args.len >= 1u32 { ctx.env.pool.id_at(args, 0u32) } else if ctx.outcome_ok_ty.raw != NO_TYPE { ctx.outcome_ok_ty } else { TY_ERROR }
@@ -5344,12 +5326,17 @@ fn check_match_expr(
             field_names: Vec.new(),
             field_types: Vec.new(),
         })
-        collect_variants_into(mut ctx.env, o_ok, mut vars)
-        collect_variants_into(mut ctx.env, o_err, mut vars)
+        let o_seen_tys: std.Set<u32> = std.Set.new()
+        let o_seen_defs: std.Set<u32> = std.Set.new()
+        collect_variants_rec(mut ctx.env, o_ok, mut vars, mut o_seen_tys, mut o_seen_defs)
+        collect_variants_rec(mut ctx.env, o_err, mut vars, mut o_seen_tys, mut o_seen_defs)
+    } else {
+        vars = collect_variants_for_ty(mut ctx.env, sty)
     }
     let compiled: CompiledMatchTree = compile_simple_match_ex(
-        ctx.env.pool,
+        mut ctx.env.pool,
         ctx.env.interner,
+        ctx.env.payloads,
         ctx.closed_tbl,
         mut ctx.tree_pool,
         sty,
@@ -5530,9 +5517,10 @@ fn check_pat_unit_parens(mut ctx: CheckCtx, pat_id: u32, scrut_ty: TypeId) {
                 let vi: u64 = 0u64
                 while vi < vars_p.len() {
                     if vars_p[vi].name == leaf {
+                        let inst_ptys_u: Vec<TypeId> = inst_variant_payload_tys(mut ctx.env.pool, ctx.env.payloads, true, vars_p[vi], scrut_ty)
                         let ai: u32 = 0u32
-                        while ai < args.len && ai.to_u64() < vars_p[vi].tuple_types.len() {
-                            check_pat_unit_parens(mut ctx, ctx.ast.id_pool[(args.start + ai).to_u64()], vars_p[vi].tuple_types[ai.to_u64()])
+                        while ai < args.len && ai.to_u64() < inst_ptys_u.len() {
+                            check_pat_unit_parens(mut ctx, ctx.ast.id_pool[(args.start + ai).to_u64()], inst_ptys_u[ai.to_u64()])
                             ai = ai + 1u32
                         }
                         break
@@ -5671,14 +5659,16 @@ fn check_try_catch_expr(
             si = si + 1u32
         }
         let vars: Vec<MatchVariantSpec> = Vec.new()
+        let try_seen_tys: std.Set<u32> = std.Set.new()
+        let try_seen_defs: std.Set<u32> = std.Set.new()
         let vdi: u64 = 0u64
         while vdi < uniq_defs.len() {
             let et: TypeId = ctx.env.pool.mk_error(uniq_defs[vdi])
-            collect_variants_into(mut ctx.env, et, mut vars)
+            collect_variants_rec(mut ctx.env, et, mut vars, mut try_seen_tys, mut try_seen_defs)
             vdi = vdi + 1u64
         }
         if uniq_defs.len() == 0u64 {
-            collect_variants_into(mut ctx.env, err_ty, mut vars)
+            collect_variants_rec(mut ctx.env, err_ty, mut vars, mut try_seen_tys, mut try_seen_defs)
         }
         let scrut_for_pat: TypeId = if uniq_defs.len() == 1u64 {
             ctx.env.pool.mk_error(uniq_defs[0u64])
@@ -5686,8 +5676,9 @@ fn check_try_catch_expr(
             err_ty
         }
         let compiled: CompiledMatchTree = compile_simple_match_ex(
-            ctx.env.pool,
+            mut ctx.env.pool,
             ctx.env.interner,
+            ctx.env.payloads,
             ctx.closed_tbl,
             mut ctx.tree_pool,
             scrut_for_pat,

@@ -983,6 +983,12 @@ function buildCommit87Matrix(): MatrixModule[] {
     `  invariant self != 0.01d`,
     `pub error E100 = | EA | EB`,
     `pub struct B100(a) { val: a, k: Int }`,
+    `pub type Color101 = | Red101 | Blue101`,
+    `pub struct Acc101 { c: Color101, k: Int }`,
+    `pub error E101A = | BadA(Color101)`,
+    `pub error E101B = | BadB(Color101)`,
+    `pub type Dis101A = | Same101`,
+    `pub type Dis101B = | Same101`,
     `pub struct Bx { v: Int }`,
     `pub struct BxD { v: (D, Int) }`,
     `pub struct Pair { a: D, b: D }`,
@@ -1156,6 +1162,8 @@ function buildCommit87Matrix(): MatrixModule[] {
     `fn mk_evendec100_tail() -> EvenDec100 = Array.fold([1, 2], init: 0.00d, step: fn(a: Decimal53(2), _i) => a + 0.01d)`,
     `fn chk_or100(o: Outcome(Int, E100)) -> Int\n  ensures match o { Ok(_) | Fail(_) => true, }\n  = 1`,
     `fn chk_ens_var100(n: Int) -> Int fails { E100 }\n  ensures match outcome { Ok(v) => v == 0, Fail(E100.EA) => true, Fail(E100.EB) => true, }\n  = { if n == 6 { fail E100.EA } else { 0 } }`,
+    `fn ens_dec53_101(n: Int) -> Decimal53(2)\n  ensures match outcome { Ok(1.00d) => false, Ok(_) => true, Fail(_) => true, }\n  = 1.00d`,
+    `fn es_fn101(n: Int) -> Int fails { E101A, E101B } = if n > 0 { fail E101A.BadA(Color101.Red101) } else { fail E101B.BadB(Color101.Blue101) }`,
     `fn val(v: a) -> a fails { E } = v`,
     `fn id(v: a) -> a = v`,
   ].join("\n");
@@ -1565,7 +1573,7 @@ function buildCommit87Matrix(): MatrixModule[] {
   }
   const staticTextMod: MatrixModule = {
     modName: "DM6_C98_ST",
-    header: [`level L1`, `realm shared`, `import Core.Array`, `fn sql_c98(q: StaticText) -> Int = 1`, `fn sql_len100(q: StaticText) -> Int = 8`, `fn step_st99(a: StaticText, s: Text) -> Text = s`, `fn g_text100(a: Text, v: Text) -> Text = a ++ v`].join("\n"),
+    header: [`level L1`, `realm shared`, `import Core.Array`, `fn sql_c98(q: StaticText) -> Int = 1`, `fn sql_len100(q: StaticText) -> Int = 8`, `fn step_st99(a: StaticText, s: Text) -> Text = s`, `fn g_text100(a: Text, v: Text) -> Text = a ++ v`, `fn g_st101(a: Text, v: Text) -> StaticText = "x"`].join("\n"),
     fns: [
       {
         id: "m6/c98/b2-rej-statictext-map",
@@ -1653,6 +1661,35 @@ function buildCommit87Matrix(): MatrixModule[] {
         nativeExpectInt: 1,
         srcBody: `pub export fn g_st11(n: Int) -> Int = { let s: Text = "x"\n  if ([s] |> Array.fold(init: "a", step: g_text100)) == "ax" { 1 } else { 0 } }`,
       },
+      // Commit 101: named -> StaticText fold step + block-tail Text fold step.
+      {
+        id: "m6/c101/st-acc-ret-st-dir",
+        fnName: "g_st12",
+        arg: 6,
+        nativeExpectInt: 1,
+        srcBody: `pub export fn g_st12(n: Int) -> Int = { let s: Text = "u"\n  let r: StaticText = Array.fold([s], init: "a", step: g_st101)\n  if sql_c98(q: r) == 1 { 1 } else { 0 } }`,
+      },
+      {
+        id: "m6/c101/st-acc-ret-st-pipe",
+        fnName: "g_st13",
+        arg: 6,
+        nativeExpectInt: 1,
+        srcBody: `pub export fn g_st13(n: Int) -> Int = { let s: Text = "u"\n  let r: StaticText = [s] |> Array.fold(init: "a", step: g_st101)\n  if sql_c98(q: r) == 1 { 1 } else { 0 } }`,
+      },
+      {
+        id: "m6/c101/st-acc-blk-tail-dir",
+        fnName: "g_st14",
+        arg: 6,
+        nativeExpectInt: 1,
+        srcBody: `pub export fn g_st14(n: Int) -> Int = { let s: Text = "x"\n  if Array.fold([s], init: "a", step: { fn(a: Text, v) => a ++ v }) == "ax" { 1 } else { 0 } }`,
+      },
+      {
+        id: "m6/c101/st-acc-blk-tail-pipe",
+        fnName: "g_st15",
+        arg: 6,
+        nativeExpectInt: 1,
+        srcBody: `pub export fn g_st15(n: Int) -> Int = { let s: Text = "x"\n  if ([s] |> Array.fold(init: "a", step: { fn(a: Text, v) => a ++ v })) == "ax" { 1 } else { 0 } }`,
+      },
     ],
   };
   // Commit 100 (non-StaticText): fast_add_rhs Opaque guard, double-discard invariant, CovPat.Record, generic struct pats, Outcome Or/variants.
@@ -1680,7 +1717,62 @@ function buildCommit87Matrix(): MatrixModule[] {
   pushC98(`m6/c100/outcome-acc-ens-var`, `try { chk_ens_var100(n: n)? } catch { EA => 1, EB => 2, }`);
   pushC98(`m6/c100/outcome-acc-exec-match`, `let o: Outcome(Int, E100) = Ok(n)\n  match o { Ok(v) => v, Fail(E100.EA) => 1, Fail(E100.EB) => 2, }`);
   pushC98(`m6/c100/outcome-rej-missing-eb`, `let o: Outcome(Int, E100) = Ok(n)\n  match o { Ok(v) => v, Fail(E100.EA) => 1, }`);
-  return [{ modName: "DM6_C87", header: HDR, fns }, staticTextMod];
+  // Commit 101: per-instantiation generic struct/ADT, Record real types & .., DecLit scale & contract-mode DecLit, ErrorSet payloads, fold inv traps.
+  pushC98(`m6/c101/gen-box-box-int-bool`, `let x: (Box99(Box99(Int)), Bool) = (Box99 { a: Box99 { a: n } }, true)\n  match x { (Box99 { a: Box99 { a: v } }, true) => v, _ => 0, }`);
+  pushC98(`m6/c101/gen-box-box-color`, `let b: Box99(Box99(Color101)) = Box99 { a: Box99 { a: Color101.Red101 } }\n  match b { Box99 { a: Box99 { a: Color101.Red101 } } => 1, Box99 { a: Box99 { a: Color101.Blue101 } } => 2, }`);
+  pushC98(`m6/c101/gen-box-int-color`, `let x: (Box99(Int), Box99(Color101)) = (Box99 { a: n }, Box99 { a: Color101.Blue101 })\n  match x { (Box99 { a: v }, Box99 { a: Color101.Red101 }) => v, (Box99 { a: v }, Box99 { a: Color101.Blue101 }) => v + 1, }`);
+  pushC98(`m6/c101/gen-box-color-int`, `let x: (Box99(Color101), Box99(Int)) = (Box99 { a: Color101.Red101 }, Box99 { a: n })\n  match x { (Box99 { a: Color101.Red101 }, Box99 { a: v }) => v, (Box99 { a: Color101.Blue101 }, Box99 { a: v }) => v + 1, }`);
+  pushC98(`m6/c101/gen-let-acc-wild`, `let Acc101 { c: _, k } = Acc101 { c: Color101.Red101, k: n }\n  k`);
+  pushC98(`m6/c101/gen-rej-or-mismatch`, `let x: (Bool, Box99(Int), Box99(Text)) = (true, Box99 { a: n }, Box99 { a: "abc" })\n  match x { (true, Box99 { a: v }, _) | (false, _, Box99 { a: v }) => v, _ => 0, }`);
+  pushC98(`m6/c101/gen-rej-closed-adt-single-arm`, `let b: Box99(Color101) = Box99 { a: Color101.Red101 }\n  match b { Box99 { a: x } => 1, }`);
+  pushC98(`m6/c101/rec-rej-or-mismatch`, `let r: { b: Bool, x: Int, y: Text } = { b: true, x: n, y: "abc" }\n  match r { { b: true, x: v, .. } | { b: false, y: v, .. } => v, }`);
+  pushC98(`m6/c101/rec-rej-dec-as-int`, `let p: Decimal53(2) = 0.05d\n  match { price: p } { { price: 5 } => 1, _ => 2, }`);
+  pushC98(`m6/c101/rec-rej-int-as-dec`, `match { a: n } { { a: 0.02d } => 1, _ => 2, }`);
+  pushC98(`m6/c101/rec-rej-closed-rest`, `let r = { c: Color101.Red101, k: n }\n  match r { { k: 1, .. } => 1, _ => 2, }`);
+  pushC98(`m6/c101/rec-rej-unknown-or-alt2`, `match { x: n } { { x: 1 } | { nope: 2 } => 1, _ => 2, }`);
+  pushC98(`m6/c101/rec-acc-tup-in-rec`, `match { p: (1, n) } { { p: (1, b) } => b, _ => 0, }`);
+  pushC98(`m6/c101/rec-acc-disambig`, `match { a: Dis101A.Same101, b: Dis101B.Same101 } { { a: Same101, b: Same101 } => 1, }`);
+  pushC98(`m6/c101/rec-acc-bigint`, `let b: BigInt = 100\n  match { b: b } { { b: 100 } => 1, _ => 2, }`);
+  pushC98(`m6/c101/rec-acc-decbig`, `let d: DecimalBig(2) = 1.25d\n  match { d: d } { { d: 1.25d } => 1, _ => 2, }`);
+  pushC98(`m6/c101/dec-rej-scale`, `let p: Decimal53(2) = 0.50d\n  match p { 0.5d => 1, _ => 0, }`);
+  pushC98(`m6/c101/dec-ens-ok-dec53-trap`, `if ens_dec53_101(n: n) == 1.00d { 1 } else { 0 }`);
+  pushC98(`m6/c101/errset-payload`, `try { es_fn101(n: n)? } catch { BadA(Color101.Red101) => 1, BadA(Color101.Blue101) => 2, BadB(Color101.Red101) => 3, BadB(Color101.Blue101) => 4, }`);
+  pushC98(`m6/c101/inv-div0-dir`, `Array.fold([1, 2], init: n, invariant (i, _a) => 1 / (i - i) == 0, step: fn(a, i) => a + i)`);
+  pushC98(`m6/c101/inv-oob-pipe`, `let xs = [10]\n  xs |> Array.fold(init: n, invariant (i, _a) => Array.get(xs, 99) == 0, step: fn(a, i) => a + i)`);
+  // Isolated modules for bare Ok/Fail/Ceil/Floor on user ADT & error types.
+  const c101HealthMod: MatrixModule = {
+    modName: "DM6_C101_H",
+    header: [`level L1`, `realm shared`, `pub type Health = | Ok | Down`, `pub type Dir = | Ceil | Floor`].join("\n"),
+    fns: [
+      { id: "m6/c101/user-health-ok", fnName: "h_ok", arg: 6, srcBody: `pub export fn h_ok(n: Int) -> Int = { let h: Health = Ok\n  match h { Ok => 200, Down => 503, } }` },
+      { id: "m6/c101/user-ceil-floor", fnName: "h_cf", arg: 6, srcBody: `pub export fn h_cf(n: Int) -> Int = { let d: Dir = Ceil\n  match d { Ceil => 11, Floor => 22, } }` },
+    ],
+  };
+  const c101ResMod: MatrixModule = {
+    modName: "DM6_C101_R",
+    header: [`level L1`, `realm shared`, `pub type Res = | Ok(Int) | Err(Int)`].join("\n"),
+    fns: [
+      { id: "m6/c101/user-res-ok-payload", fnName: "r_ok", arg: 6, srcBody: `pub export fn r_ok(n: Int) -> Int = match Res.Ok(42) { Ok(x) => x + 1, Err(y) => y, }` },
+    ],
+  };
+  const c101ErrMod: MatrixModule = {
+    modName: "DM6_C101_E",
+    header: [
+      `level L1`,
+      `realm shared`,
+      `pub error UE = | Boom | Ok`,
+      `pub error UE2 = | Boom2 | Ok2(Int)`,
+      `fn ens_fail_ok(n: Int) -> Int fails { UE }\n  ensures match outcome { Ok(_) => true, Fail(Ok) => false, Fail(_) => true, }\n  = fail UE.Ok`,
+      `fn mk_ue_ok(n: Int) -> Int fails { UE } = fail UE.Ok`,
+    ].join("\n"),
+    fns: [
+      { id: "m6/c101/user-err-ok-nullary", fnName: "e_ok", arg: 6, srcBody: `pub export fn e_ok(n: Int) -> Int = try { fail UE.Ok } catch { Boom => 100, Ok => 200, }` },
+      { id: "m6/c101/user-err-ok-payload", fnName: "e_ok2", arg: 6, srcBody: `pub export fn e_ok2(n: Int) -> Int = try { fail UE2.Ok2(42) } catch { Boom2 => 0, Ok2(v) => v, }` },
+      { id: "m6/c101/user-match-o-fail-ok", fnName: "e_mo", arg: 6, srcBody: `pub export fn e_mo(n: Int) -> Int = { let o: Outcome(Int, UE) = Fail(UE.Ok)\n  match o { Ok(v) => v, Fail(Boom) => 10, Fail(Ok) => 20, } }` },
+      { id: "m6/c101/user-ens-fail-ok-trap", fnName: "e_ens", arg: 6, srcBody: `pub export fn e_ens(n: Int) -> Int = try { ens_fail_ok(n: n)? } catch { Boom => 10, Ok => 20, }` },
+    ],
+  };
+  return [{ modName: "DM6_C87", header: HDR, fns }, staticTextMod, c101HealthMod, c101ResMod, c101ErrMod];
 }
 
 async function runOpaqueBuilderMatrix(

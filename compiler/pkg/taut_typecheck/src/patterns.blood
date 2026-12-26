@@ -561,6 +561,23 @@ fn find_variant_for_scrut(
                     i = i + 1u64
                 }
             },
+            TypeKind.ErrorSet { .. } => {
+                let defs: Vec<u32> = Vec.new()
+                collect_err_set_defs(pool, scrut_ty, mut defs)
+                let i: u64 = 0u64
+                while i < variants.len() {
+                    if variants[i].name == name {
+                        let di: u64 = 0u64
+                        while di < defs.len() {
+                            if variants[i].owner_def.raw == defs[di] {
+                                return .Some(i)
+                            }
+                            di = di + 1u64
+                        }
+                    }
+                    i = i + 1u64
+                }
+            },
             _ => {},
         }
     }
@@ -610,6 +627,26 @@ fn find_variant_for_scrut_count(
                 let i: u64 = 0u64
                 while i < variants.len() {
                     if variants[i].name == name && variants[i].owner_def.raw == def.raw { cnt = cnt + 1u32 }
+                    i = i + 1u64
+                }
+                if cnt > 0u32 { return cnt }
+            },
+            TypeKind.ErrorSet { .. } => {
+                let defs: Vec<u32> = Vec.new()
+                collect_err_set_defs(pool, scrut_ty, mut defs)
+                let cnt: u32 = 0u32
+                let i: u64 = 0u64
+                while i < variants.len() {
+                    if variants[i].name == name {
+                        let di: u64 = 0u64
+                        while di < defs.len() {
+                            if variants[i].owner_def.raw == defs[di] {
+                                cnt = cnt + 1u32
+                                break
+                            }
+                            di = di + 1u64
+                        }
+                    }
                     i = i + 1u64
                 }
                 if cnt > 0u32 { return cnt }
@@ -786,6 +823,159 @@ pub fn normalize_int_pat_key(pool: TypePool, scrut_ty: TypeId, raw: view str) ->
     }
 }
 
+pub fn inst_variant_payload_tys(
+    mut pool: TypePool,
+    payloads: NominalPayloadTable,
+    has_payloads: bool,
+    v: MatchVariantSpec,
+    scrut_ty: TypeId,
+) -> Vec<TypeId> {
+    let raw_slice: [TypeId] = if v.is_tuple {
+        v.tuple_types.view_of()
+    } else if v.is_record {
+        v.field_types.view_of()
+    } else {
+        []
+    }
+    let out: Vec<TypeId> = Vec.with_capacity(raw_slice.len())
+    if !has_payloads || raw_slice.len() == 0u64 || scrut_ty.raw == NO_TYPE {
+        let i: u64 = 0u64
+        while i < raw_slice.len() { out.push(raw_slice[i]); i = i + 1u64 }
+        return out
+    }
+    let subst: SubstMap = SubstMap.new()
+    let has_subst: bool = false
+    match pool.kind(scrut_ty) {
+        TypeKind.Struct { def, args } => {
+            if def.raw == v.owner_def.raw && args.len > 0u32 {
+                match payloads.struct_param_ids.get_view(def.raw) {
+                    Option.Some(pids) => {
+                        let pi: u32 = 0u32
+                        while pi < args.len && pi.to_u64() < pids.len() {
+                            subst.set(pids[pi.to_u64()], pool.id_at(args, pi))
+                            has_subst = true
+                            pi = pi + 1u32
+                        }
+                    },
+                    Option.None => {},
+                }
+            }
+        },
+        TypeKind.Adt { def, args, .. } => {
+            if def.raw == v.owner_def.raw && args.len > 0u32 {
+                match payloads.adt_param_ids.get_view(def.raw) {
+                    Option.Some(pids) => {
+                        let pi: u32 = 0u32
+                        while pi < args.len && pi.to_u64() < pids.len() {
+                            subst.set(pids[pi.to_u64()], pool.id_at(args, pi))
+                            has_subst = true
+                            pi = pi + 1u32
+                        }
+                    },
+                    Option.None => {
+                        // Builtin Core.Outcome(Ok, Err)
+                        if v.name == "Ok" && args.len >= 1u32 {
+                            out.push(pool.id_at(args, 0u32))
+                            return out
+                        }
+                        if v.name == "Fail" && args.len >= 2u32 {
+                            out.push(pool.id_at(args, 1u32))
+                            return out
+                        }
+                    },
+                }
+            }
+        },
+        _ => {},
+    }
+    let i: u64 = 0u64
+    while i < raw_slice.len() {
+        let rt: TypeId = raw_slice[i]
+        if has_subst {
+            out.push(substitute_ty(mut pool, rt, subst))
+        } else {
+            out.push(rt)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn lookup_rec_field_ty(
+    pool: TypePool,
+    interner: taut_base.Interner,
+    has_interner: bool,
+    scrut_ty: TypeId,
+    fname: view str,
+) -> Option<TypeId> {
+    if !has_interner || scrut_ty.raw == NO_TYPE {
+        return .None
+    }
+    match pool.kind(scrut_ty) {
+        TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                let fe: FieldEntry = pool.field_at(fields, i)
+                if interner.resolve(fe.name) == fname {
+                    return .Some(fe.ty)
+                }
+                i = i + 1u32
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+fn is_int_domain_base(pool: TypePool, base_ty: TypeId) -> bool {
+    match pool.kind(base_ty) {
+        TypeKind.Int => true,
+        TypeKind.Int32 => true,
+        TypeKind.WrapInt32 => true,
+        TypeKind.BigInt => true,
+        _ => false,
+    }
+}
+
+fn dec_scrut_scale(pool: TypePool, scrut_ty: TypeId) -> Option<u32> {
+    match pool.kind(scrut_ty) {
+        TypeKind.Decimal53 { scale } => .Some(scale.to_u32()),
+        TypeKind.DecimalBig { scale } => .Some(scale),
+        TypeKind.Domain { def, .. } => {
+            match pool.get_domain_meta(def) {
+                .Some(meta) => {
+                    match pool.kind(meta.base_ty) {
+                        TypeKind.Decimal53 { scale } => .Some(scale.to_u32()),
+                        TypeKind.DecimalBig { scale } => .Some(scale),
+                        _ => .None,
+                    }
+                },
+                .None => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+fn dec_pat_scale(raw: view str) -> u32 {
+    let clean = pat_strip_underscores(raw)
+    let end: u64 = clean.len()
+    if end > 0u64 {
+        let last = clean.byte(end - 1u64)
+        if last == 100u8 || last == 68u8 {
+            end = end - 1u64
+        }
+    }
+    let i: u64 = 0u64
+    while i < end {
+        if clean.byte(i) == 46u8 {
+            return (end - i - 1u64).to_u32()
+        }
+        i = i + 1u64
+    }
+    0u32
+}
+
 fn normalize_dec_pat_key(raw: view str) -> str {
     let clean = pat_strip_underscores(raw)
     // Strip trailing `d` / `D` if present
@@ -822,7 +1012,11 @@ fn push_pat_binding(
 }
 
 fn validate_and_collect_pat(
-    pool: TypePool,
+    mut pool: TypePool,
+    interner: taut_base.Interner,
+    has_interner: bool,
+    payloads: NominalPayloadTable,
+    has_payloads: bool,
     closed_tbl: ClosedSumTable,
     mut tp: DecisionTreePool,
     arm_idx: u32,
@@ -889,7 +1083,12 @@ fn validate_and_collect_pat(
                     TypeKind.Int32 => true,
                     TypeKind.WrapInt32 => true,
                     TypeKind.BigInt => true,
-                    TypeKind.Domain { .. } => true,
+                    TypeKind.Domain { def, .. } => {
+                        match pool.get_domain_meta(def) {
+                            .Some(meta) => is_int_domain_base(pool, meta.base_ty),
+                            .None => true,
+                        }
+                    },
                     _ => false,
                 }
                 if !is_int_scrut {
@@ -899,16 +1098,18 @@ fn validate_and_collect_pat(
                 }
             }
         }
-        SimplePatKind.Dec { .. } => {
+        SimplePatKind.Dec { raw } => {
             if !skip_lit_ty_check {
-                let is_dec_scrut: bool = match pool.kind(scrut_ty) {
-                    TypeKind.Decimal53 { .. } => true,
-                    TypeKind.DecimalBig { .. } => true,
-                    TypeKind.Domain { .. } => true,
-                    _ => false,
-                }
-                if !is_dec_scrut {
-                    diags.push(PatDiagnostic.new("PatternTypeMismatch", pat.line, pat.col, "Decimal pattern does not match scrutinee type"))
+                match dec_scrut_scale(pool, scrut_ty) {
+                    .None => {
+                        diags.push(PatDiagnostic.new("PatternTypeMismatch", pat.line, pat.col, "Decimal pattern does not match scrutinee type"))
+                    },
+                    .Some(exp_scale) => {
+                        let got_scale: u32 = dec_pat_scale(raw)
+                        if got_scale != exp_scale {
+                            diags.push(PatDiagnostic.new("PatternTypeMismatch", pat.line, pat.col, "Decimal pattern '${raw}' has scale ${got_scale}, expected scale ${exp_scale}"))
+                        }
+                    },
                 }
             }
         }
@@ -973,7 +1174,8 @@ fn validate_and_collect_pat(
                             ))
                         }
                     } else if v.is_tuple {
-                        if args.len() != v.tuple_types.len() {
+                        let inst_ptys = inst_variant_payload_tys(mut pool, payloads, has_payloads, v, scrut_ty)
+                        if args.len() != inst_ptys.len() {
                             diags.push(PatDiagnostic.new(
                                 "PatternPayloadMismatch",
                                 pat.line,
@@ -985,12 +1187,16 @@ fn validate_and_collect_pat(
                             while i < args.len() {
                                 cur_path.push(AccessStep.CtorPayload { idx: i.to_u32() })
                                 validate_and_collect_pat(
-                                    pool,
+                                    mut pool,
+                                    interner,
+                                    has_interner,
+                                    payloads,
+                                    has_payloads,
                                     closed_tbl,
                                     mut tp,
                                     arm_idx,
                                     args[i],
-                                    v.tuple_types[i],
+                                    inst_ptys[i],
                                     false,
                                     true,
                                     variants,
@@ -1005,6 +1211,9 @@ fn validate_and_collect_pat(
                             }
                         }
                     } else if v.is_record {
+                        let is_struct_scrut: bool = pool.kind(scrut_ty) is TypeKind.Struct { .. }
+                        let child_inside_adt: bool = if is_struct_scrut { inside_adt_payload } else { true }
+                        let inst_ftys = inst_variant_payload_tys(mut pool, payloads, has_payloads, v, scrut_ty)
                         let seen_f: Vec<str> = Vec.new()
                         let fi: u64 = 0u64
                         while fi < field_names.len() {
@@ -1028,14 +1237,18 @@ fn validate_and_collect_pat(
                                 .Some(fidx) => {
                                     cur_path.push(AccessStep.CtorField { idx: fidx.to_u32() })
                                     validate_and_collect_pat(
-                                        pool,
+                                        mut pool,
+                                        interner,
+                                        has_interner,
+                                        payloads,
+                                        has_payloads,
                                         closed_tbl,
                                         mut tp,
                                         arm_idx,
                                         field_pats[fi],
-                                        v.field_types[fidx],
+                                        inst_ftys[fidx],
                                         false,
-                                        true,
+                                        child_inside_adt,
                                         variants,
                                         mut bindings,
                                         mut cur_path,
@@ -1072,7 +1285,11 @@ fn validate_and_collect_pat(
                         while i < elems.len() {
                             cur_path.push(AccessStep.TupleIdx { idx: i.to_u32() })
                             validate_and_collect_pat(
-                                pool,
+                                mut pool,
+                                interner,
+                                has_interner,
+                                payloads,
+                                has_payloads,
                                 closed_tbl,
                                 mut tp,
                                 arm_idx,
@@ -1113,6 +1330,7 @@ fn validate_and_collect_pat(
                     owner_def: DefId { raw: NO_DEF },
                 })
             }
+            let is_rec_scrut: bool = has_interner && (pool.kind(scrut_ty) is TypeKind.Record { .. })
             let seen_rf: Vec<str> = Vec.new()
             let fi: u64 = 0u64
             while fi < field_names.len() {
@@ -1122,24 +1340,60 @@ fn validate_and_collect_pat(
                 } else {
                     seen_rf.push(fname.to_owned())
                 }
-                cur_path.push(AccessStep.StructField { idx: fi.to_u32() })
-                validate_and_collect_pat(
-                    pool,
-                    closed_tbl,
-                    mut tp,
-                    arm_idx,
-                    field_pats[fi],
-                    TY_INT,
-                    true,
-                    inside_adt_payload,
-                    variants,
-                    mut bindings,
-                    mut cur_path,
-                    emit_tree_bindings,
-                    mut bind_count,
-                    mut diags,
-                )
-                let _ = try { cur_path.pop()? } catch { NotFound { .. } => AccessStep.StructField { idx: 0u32 } }
+                if is_rec_scrut {
+                    match lookup_rec_field_ty(pool, interner, has_interner, scrut_ty, fname) {
+                        .None => {
+                            diags.push(PatDiagnostic.new("UnknownPatternField", field_pats[fi].line, field_pats[fi].col, "Record has no field '${fname}'"))
+                        },
+                        .Some(fty) => {
+                            cur_path.push(AccessStep.StructField { idx: fi.to_u32() })
+                            validate_and_collect_pat(
+                                mut pool,
+                                interner,
+                                has_interner,
+                                payloads,
+                                has_payloads,
+                                closed_tbl,
+                                mut tp,
+                                arm_idx,
+                                field_pats[fi],
+                                fty,
+                                false,
+                                inside_adt_payload,
+                                variants,
+                                mut bindings,
+                                mut cur_path,
+                                emit_tree_bindings,
+                                mut bind_count,
+                                mut diags,
+                            )
+                            let _ = try { cur_path.pop()? } catch { NotFound { .. } => AccessStep.StructField { idx: 0u32 } }
+                        },
+                    }
+                } else {
+                    cur_path.push(AccessStep.StructField { idx: fi.to_u32() })
+                    validate_and_collect_pat(
+                        mut pool,
+                        interner,
+                        has_interner,
+                        payloads,
+                        has_payloads,
+                        closed_tbl,
+                        mut tp,
+                        arm_idx,
+                        field_pats[fi],
+                        TY_INT,
+                        true,
+                        inside_adt_payload,
+                        variants,
+                        mut bindings,
+                        mut cur_path,
+                        emit_tree_bindings,
+                        mut bind_count,
+                        mut diags,
+                    )
+                    let _ = try { cur_path.pop()? } catch { NotFound { .. } => AccessStep.StructField { idx: 0u32 } }
+                }
                 fi = fi + 1u64
             }
         }
@@ -1148,11 +1402,11 @@ fn validate_and_collect_pat(
                 return
             }
             let first_b = ArmBindingInfo { names: Vec.new(), tys: Vec.new() }
-            validate_and_collect_pat(pool, closed_tbl, mut tp, arm_idx, alts[0], scrut_ty, skip_lit_ty_check, inside_adt_payload, variants, mut first_b, mut cur_path, emit_tree_bindings, mut bind_count, mut diags)
+            validate_and_collect_pat(mut pool, interner, has_interner, payloads, has_payloads, closed_tbl, mut tp, arm_idx, alts[0], scrut_ty, skip_lit_ty_check, inside_adt_payload, variants, mut first_b, mut cur_path, emit_tree_bindings, mut bind_count, mut diags)
             let a_idx: u64 = 1u64
             while a_idx < alts.len() {
                 let alt_b = ArmBindingInfo { names: Vec.new(), tys: Vec.new() }
-                validate_and_collect_pat(pool, closed_tbl, mut tp, arm_idx, alts[a_idx], scrut_ty, skip_lit_ty_check, inside_adt_payload, variants, mut alt_b, mut cur_path, false, mut bind_count, mut diags)
+                validate_and_collect_pat(mut pool, interner, has_interner, payloads, has_payloads, closed_tbl, mut tp, arm_idx, alts[a_idx], scrut_ty, skip_lit_ty_check, inside_adt_payload, variants, mut alt_b, mut cur_path, false, mut bind_count, mut diags)
                 // Check identical binding names & types across or-pattern alternatives!
                 if alt_b.names.len() != first_b.names.len() {
                     diags.push(PatDiagnostic.new(
@@ -1437,11 +1691,16 @@ fn cov_pat_key(p: CovPat) -> str {
     }
 }
 
-fn simple_to_single_cov(pool: TypePool, pat: SimplePat, variants: [MatchVariantSpec]) -> CovPat {
-    simple_to_single_cov_ty(pool, pat, TypeId { raw: NO_TYPE }, variants)
-}
-
-fn simple_to_single_cov_ty(pool: TypePool, pat: SimplePat, scrut_ty: TypeId, variants: [MatchVariantSpec]) -> CovPat {
+fn simple_to_single_cov_ty(
+    mut pool: TypePool,
+    interner: taut_base.Interner,
+    has_interner: bool,
+    payloads: NominalPayloadTable,
+    has_payloads: bool,
+    pat: SimplePat,
+    scrut_ty: TypeId,
+    variants: [MatchVariantSpec],
+) -> CovPat {
     match pat.kind {
         SimplePatKind.Wildcard => CovPat.Any,
         SimplePatKind.Var { .. } => CovPat.Any,
@@ -1459,7 +1718,7 @@ fn simple_to_single_cov_ty(pool: TypePool, pat: SimplePat, scrut_ty: TypeId, var
                         _ => TypeId { raw: NO_TYPE },
                     }
                 } else { TypeId { raw: NO_TYPE } }
-                out.push(simple_to_single_cov_ty(pool, elems[i], ety, variants))
+                out.push(simple_to_single_cov_ty(mut pool, interner, has_interner, payloads, has_payloads, elems[i], ety, variants))
                 i = i + 1u64
             }
             CovPat.Tuple { elems: out }
@@ -1473,12 +1732,13 @@ fn simple_to_single_cov_ty(pool: TypePool, pat: SimplePat, scrut_ty: TypeId, var
             match v_opt {
                 .Some(vi) => {
                     let v = variants[vi]
+                    let inst_ptys = inst_variant_payload_tys(mut pool, payloads, has_payloads, v, scrut_ty)
                     if v.is_tuple {
-                        let out: Vec<CovPat> = Vec.with_capacity(v.tuple_types.len())
+                        let out: Vec<CovPat> = Vec.with_capacity(inst_ptys.len())
                         let i: u64 = 0u64
-                        while i < v.tuple_types.len() {
+                        while i < inst_ptys.len() {
                             if i < args.len() {
-                                out.push(simple_to_single_cov_ty(pool, args[i], v.tuple_types[i], variants))
+                                out.push(simple_to_single_cov_ty(mut pool, interner, has_interner, payloads, has_payloads, args[i], inst_ptys[i], variants))
                             } else {
                                 out.push(CovPat.Any)
                             }
@@ -1490,12 +1750,12 @@ fn simple_to_single_cov_ty(pool: TypePool, pat: SimplePat, scrut_ty: TypeId, var
                         let fi: u64 = 0u64
                         while fi < v.field_names.len() {
                             let fname: view str = v.field_names[fi]
-                            let fty: TypeId = if fi < v.field_types.len() { v.field_types[fi] } else { TypeId { raw: NO_TYPE } }
+                            let fty: TypeId = if fi < inst_ptys.len() { inst_ptys[fi] } else { TypeId { raw: NO_TYPE } }
                             let cp: CovPat = CovPat.Any
                             let pi: u64 = 0u64
                             while pi < field_names.len() {
                                 if field_names[pi] == fname && pi < field_pats.len() {
-                                    cp = simple_to_single_cov_ty(pool, field_pats[pi], fty, variants)
+                                    cp = simple_to_single_cov_ty(mut pool, interner, has_interner, payloads, has_payloads, field_pats[pi], fty, variants)
                                     break
                                 }
                                 pi = pi + 1u64
@@ -1512,7 +1772,7 @@ fn simple_to_single_cov_ty(pool: TypePool, pat: SimplePat, scrut_ty: TypeId, var
                     let out: Vec<CovPat> = Vec.with_capacity(args.len())
                     let i: u64 = 0u64
                     while i < args.len() {
-                        out.push(simple_to_single_cov_ty(pool, args[i], TypeId { raw: NO_TYPE }, variants))
+                        out.push(simple_to_single_cov_ty(mut pool, interner, has_interner, payloads, has_payloads, args[i], TypeId { raw: NO_TYPE }, variants))
                         i = i + 1u64
                     }
                     CovPat.Ctor { name: okey, args: out }
@@ -1523,9 +1783,13 @@ fn simple_to_single_cov_ty(pool: TypePool, pat: SimplePat, scrut_ty: TypeId, var
             let out: Vec<CovField> = Vec.with_capacity(field_names.len())
             let i: u64 = 0u64
             while i < field_names.len() && i < field_pats.len() {
+                let fty: TypeId = match lookup_rec_field_ty(pool, interner, has_interner, scrut_ty, field_names[i]) {
+                    .Some(t) => t,
+                    .None => TypeId { raw: NO_TYPE },
+                }
                 out.push(CovField {
                     name: field_names[i].clone(),
-                    pat: simple_to_single_cov(pool, field_pats[i], variants),
+                    pat: simple_to_single_cov_ty(mut pool, interner, has_interner, payloads, has_payloads, field_pats[i], fty, variants),
                 })
                 i = i + 1u64
             }
@@ -1590,7 +1854,17 @@ fn count_pat_or_branches(pat: SimplePat) -> u64 {
     }
 }
 
-fn expand_or_cov(pool: TypePool, pat: SimplePat, scrut_ty: TypeId, variants: [MatchVariantSpec], mut out: Vec<CovPat>) {
+fn expand_or_cov(
+    mut pool: TypePool,
+    interner: taut_base.Interner,
+    has_interner: bool,
+    payloads: NominalPayloadTable,
+    has_payloads: bool,
+    pat: SimplePat,
+    scrut_ty: TypeId,
+    variants: [MatchVariantSpec],
+    mut out: Vec<CovPat>,
+) {
     if out.len() > MAX_OR_EXPANSION {
         return
     }
@@ -1598,7 +1872,7 @@ fn expand_or_cov(pool: TypePool, pat: SimplePat, scrut_ty: TypeId, variants: [Ma
         SimplePatKind.Or { alts } => {
             let i: u64 = 0u64
             while i < alts.len() && out.len() <= MAX_OR_EXPANSION {
-                expand_or_cov(pool, alts[i], scrut_ty, variants, mut out)
+                expand_or_cov(mut pool, interner, has_interner, payloads, has_payloads, alts[i], scrut_ty, variants, mut out)
                 i = i + 1u64
             }
         }
@@ -1613,7 +1887,7 @@ fn expand_or_cov(pool: TypePool, pat: SimplePat, scrut_ty: TypeId, variants: [Ma
                 i = i + 1u64
             }
             if !has_nested_or {
-                out.push(simple_to_single_cov_ty(pool, pat, scrut_ty, variants))
+                out.push(simple_to_single_cov_ty(mut pool, interner, has_interner, payloads, has_payloads, pat, scrut_ty, variants))
             } else {
                 let acc: Vec<Vec<CovPat>> = Vec.new()
                 acc.push(Vec.new())
@@ -1626,7 +1900,7 @@ fn expand_or_cov(pool: TypePool, pat: SimplePat, scrut_ty: TypeId, variants: [Ma
                         }
                     } else { TypeId { raw: NO_TYPE } }
                     let choices: Vec<CovPat> = Vec.new()
-                    expand_or_cov(pool, elems[ei], ety, variants, mut choices)
+                    expand_or_cov(mut pool, interner, has_interner, payloads, has_payloads, elems[ei], ety, variants, mut choices)
                     let next_acc: Vec<Vec<CovPat>> = Vec.new()
                     let ai: u64 = 0u64
                     while ai < acc.len() && next_acc.len() <= MAX_OR_EXPANSION {
@@ -1671,14 +1945,20 @@ fn expand_or_cov(pool: TypePool, pat: SimplePat, scrut_ty: TypeId, variants: [Ma
                 i = i + 1u64
             }
             if !has_nested_or {
-                out.push(simple_to_single_cov_ty(pool, pat, scrut_ty, variants))
+                out.push(simple_to_single_cov_ty(mut pool, interner, has_interner, payloads, has_payloads, pat, scrut_ty, variants))
             } else {
                 let acc: Vec<Vec<CovPat>> = Vec.new()
                 acc.push(Vec.new())
                 let ei: u64 = 0u64
                 while ei < field_pats.len() {
+                    let fty: TypeId = if ei < field_names.len() {
+                        match lookup_rec_field_ty(pool, interner, has_interner, scrut_ty, field_names[ei]) {
+                            .Some(t) => t,
+                            .None => TypeId { raw: NO_TYPE },
+                        }
+                    } else { TypeId { raw: NO_TYPE } }
                     let choices: Vec<CovPat> = Vec.new()
-                    expand_or_cov(pool, field_pats[ei], TypeId { raw: NO_TYPE }, variants, mut choices)
+                    expand_or_cov(mut pool, interner, has_interner, payloads, has_payloads, field_pats[ei], fty, variants, mut choices)
                     let next_acc: Vec<Vec<CovPat>> = Vec.new()
                     let ai: u64 = 0u64
                     while ai < acc.len() && next_acc.len() <= MAX_OR_EXPANSION {
@@ -1734,7 +2014,7 @@ fn expand_or_cov(pool: TypePool, pat: SimplePat, scrut_ty: TypeId, variants: [Ma
                 }
             }
             if !has_nested_or {
-                out.push(simple_to_single_cov_ty(pool, pat, scrut_ty, variants))
+                out.push(simple_to_single_cov_ty(mut pool, interner, has_interner, payloads, has_payloads, pat, scrut_ty, variants))
             } else {
                 let v_opt_e = find_variant_for_scrut(pool, variants, scrut_ty, name)
                 let okey: str = match v_opt_e {
@@ -1747,18 +2027,19 @@ fn expand_or_cov(pool: TypePool, pat: SimplePat, scrut_ty: TypeId, variants: [Ma
                         .Some(vi) => {
                             let v = variants[vi]
                             if v.is_record {
+                                let inst_ftys = inst_variant_payload_tys(mut pool, payloads, has_payloads, v, scrut_ty)
                                 let acc: Vec<Vec<CovPat>> = Vec.new()
                                 acc.push(Vec.new())
                                 let vfi: u64 = 0u64
                                 while vfi < v.field_names.len() {
                                     let fname: view str = v.field_names[vfi]
-                                    let fty: TypeId = if vfi < v.field_types.len() { v.field_types[vfi] } else { TypeId { raw: NO_TYPE } }
+                                    let fty: TypeId = if vfi < inst_ftys.len() { inst_ftys[vfi] } else { TypeId { raw: NO_TYPE } }
                                     let choices: Vec<CovPat> = Vec.new()
                                     let matched_fp: bool = false
                                     let pi: u64 = 0u64
                                     while pi < field_names.len() {
                                         if field_names[pi] == fname && pi < field_pats.len() {
-                                            expand_or_cov(pool, field_pats[pi], fty, variants, mut choices)
+                                            expand_or_cov(mut pool, interner, has_interner, payloads, has_payloads, field_pats[pi], fty, variants, mut choices)
                                             matched_fp = true
                                             break
                                         }
@@ -1803,19 +2084,20 @@ fn expand_or_cov(pool: TypePool, pat: SimplePat, scrut_ty: TypeId, variants: [Ma
                         }
                         .None => {}
                     }
-                    out.push(simple_to_single_cov_ty(pool, pat, scrut_ty, variants))
+                    out.push(simple_to_single_cov_ty(mut pool, interner, has_interner, payloads, has_payloads, pat, scrut_ty, variants))
                     return
+                }
+                let inst_ttys: Vec<TypeId> = match v_opt_e {
+                    .Some(vi) => inst_variant_payload_tys(mut pool, payloads, has_payloads, variants[vi], scrut_ty),
+                    .None => Vec.new(),
                 }
                 let acc: Vec<Vec<CovPat>> = Vec.new()
                 acc.push(Vec.new())
                 let ei: u64 = 0u64
                 while ei < args.len() {
-                    let arg_ty: TypeId = match v_opt_e {
-                        .Some(vi) => if ei < variants[vi].tuple_types.len() { variants[vi].tuple_types[ei] } else { TypeId { raw: NO_TYPE } },
-                        .None => TypeId { raw: NO_TYPE },
-                    }
+                    let arg_ty: TypeId = if ei < inst_ttys.len() { inst_ttys[ei] } else { TypeId { raw: NO_TYPE } }
                     let choices: Vec<CovPat> = Vec.new()
-                    expand_or_cov(pool, args[ei], arg_ty, variants, mut choices)
+                    expand_or_cov(mut pool, interner, has_interner, payloads, has_payloads, args[ei], arg_ty, variants, mut choices)
                     let next_acc: Vec<Vec<CovPat>> = Vec.new()
                     let ai: u64 = 0u64
                     while ai < acc.len() && next_acc.len() <= MAX_OR_EXPANSION {
@@ -1849,7 +2131,7 @@ fn expand_or_cov(pool: TypePool, pat: SimplePat, scrut_ty: TypeId, variants: [Ma
                 }
             }
         }
-        _ => out.push(simple_to_single_cov_ty(pool, pat, scrut_ty, variants)),
+        _ => out.push(simple_to_single_cov_ty(mut pool, interner, has_interner, payloads, has_payloads, pat, scrut_ty, variants)),
     }
 }
 
@@ -1995,7 +2277,11 @@ fn cov_pat_subsumes(a: CovPat, b: CovPat) -> bool {
 }
 
 fn check_arm_or_overlaps(
-    pool: TypePool,
+    mut pool: TypePool,
+    interner: taut_base.Interner,
+    has_interner: bool,
+    payloads: NominalPayloadTable,
+    has_payloads: bool,
     arm_pat: SimplePat,
     scrut_ty: TypeId,
     variants: [MatchVariantSpec],
@@ -2016,7 +2302,7 @@ fn check_arm_or_overlaps(
     }
     // Recurse into ANY arm containing nested `Or` (incl. `Some(Red | (Red | Blue))`, tuples, records!)
     let expanded: Vec<CovPat> = Vec.new()
-    expand_or_cov(pool, arm_pat, scrut_ty, variants, mut expanded)
+    expand_or_cov(mut pool, interner, has_interner, payloads, has_payloads, arm_pat, scrut_ty, variants, mut expanded)
     if expanded.len() > MAX_OR_EXPANSION {
         diags.push(PatDiagnostic.new(
             "PatternComplexityExceeded",
@@ -2101,24 +2387,22 @@ fn collect_err_set_defs(pool: TypePool, ty: TypeId, mut defs: Vec<u32>) {
 }
 
 fn has_uncovered_variants(
-    pool: TypePool,
+    mut pool: TypePool,
     interner: taut_base.Interner,
     has_interner: bool,
+    payloads: NominalPayloadTable,
+    has_payloads: bool,
+    scrut_ty: TypeId,
     variants: [MatchVariantSpec],
     vis: [u64],
     tail_tys: [TypeId],
     rows: [Vec<CovPat>],
+    depth: u32,
 ) -> bool {
     let vki: u64 = 0u64
     while vki < vis.len() {
         let v = variants[vis[vki]]
-        let ptys: [TypeId] = if v.is_tuple {
-            v.tuple_types.view_of()
-        } else if v.is_record {
-            v.field_types.view_of()
-        } else {
-            []
-        }
+        let ptys = inst_variant_payload_tys(mut pool, payloads, has_payloads, v, scrut_ty)
         let next_tys: Vec<TypeId> = Vec.with_capacity(ptys.len() + tail_tys.len())
         let pti: u64 = 0u64
         while pti < ptys.len() {
@@ -2163,7 +2447,7 @@ fn has_uncovered_variants(
             }
             ri = ri + 1u64
         }
-        if has_uncovered_rows(pool, interner, has_interner, variants, next_tys.view_of(), next_rows.view_of()) {
+        if has_uncovered_rows(mut pool, interner, has_interner, payloads, has_payloads, variants, next_tys.view_of(), next_rows.view_of(), depth + 1u32) {
             return true
         }
         vki = vki + 1u64
@@ -2174,18 +2458,25 @@ fn has_uncovered_variants(
 /// Sound Maranget-style uncovered-row check over `CovPat` matrices.
 /// Returns `true` iff at least one value of `col_tys` is NOT covered by `rows`.
 fn has_uncovered_rows(
-    pool: TypePool,
+    mut pool: TypePool,
     interner: taut_base.Interner,
     has_interner: bool,
+    payloads: NominalPayloadTable,
+    has_payloads: bool,
     variants: [MatchVariantSpec],
     col_tys: [TypeId],
     rows: [Vec<CovPat>],
+    depth: u32,
 ) -> bool {
     if rows.len() == 0u64 {
         return true
     }
     if col_tys.len() == 0u64 {
         return false
+    }
+    // Fail-closed depth guard prevents stack overflow on pathological recursive types.
+    if depth > 64u32 {
+        return true
     }
     // Perf #4: short-circuit immediately if any row is all wildcards (`bool-diag-22`: 2480ms -> <0.2ms!).
     if any_row_is_all_any(rows) {
@@ -2218,7 +2509,7 @@ fn has_uncovered_rows(
                     }
                     ri = ri + 1u64
                 }
-                return has_uncovered_rows(pool, interner, has_interner, variants, tail_tys, def_rows.view_of())
+                return has_uncovered_rows(mut pool, interner, has_interner, payloads, has_payloads, variants, tail_tys, def_rows.view_of(), depth + 1u32)
             }
             let t_rows: Vec<Vec<CovPat>> = Vec.new()
             let f_rows: Vec<Vec<CovPat>> = Vec.new()
@@ -2249,8 +2540,8 @@ fn has_uncovered_rows(
                 }
                 ri = ri + 1u64
             }
-            has_uncovered_rows(pool, interner, has_interner, variants, tail_tys, t_rows.view_of())
-                || has_uncovered_rows(pool, interner, has_interner, variants, tail_tys, f_rows.view_of())
+            has_uncovered_rows(mut pool, interner, has_interner, payloads, has_payloads, variants, tail_tys, t_rows.view_of(), depth + 1u32)
+                || has_uncovered_rows(mut pool, interner, has_interner, payloads, has_payloads, variants, tail_tys, f_rows.view_of(), depth + 1u32)
         }
         TypeKind.Tuple { elems } => {
             // Fast path: if every row is `Any` in col 0, drop col 0 without expanding!
@@ -2276,7 +2567,7 @@ fn has_uncovered_rows(
                     }
                     ri = ri + 1u64
                 }
-                return has_uncovered_rows(pool, interner, has_interner, variants, tail_tys, def_rows.view_of())
+                return has_uncovered_rows(mut pool, interner, has_interner, payloads, has_payloads, variants, tail_tys, def_rows.view_of(), depth + 1u32)
             }
             let next_tys: Vec<TypeId> = Vec.with_capacity(elems.len.to_u64() + tail_tys.len())
             let ei: u32 = 0u32
@@ -2322,7 +2613,7 @@ fn has_uncovered_rows(
                 }
                 ri = ri + 1u64
             }
-            has_uncovered_rows(pool, interner, has_interner, variants, next_tys.view_of(), next_rows.view_of())
+            has_uncovered_rows(mut pool, interner, has_interner, payloads, has_payloads, variants, next_tys.view_of(), next_rows.view_of(), depth + 1u32)
         }
         TypeKind.Record { fields } => {
             if !has_interner {
@@ -2337,7 +2628,7 @@ fn has_uncovered_rows(
                     }
                     ri = ri + 1u64
                 }
-                return has_uncovered_rows(pool, interner, has_interner, variants, tail_tys, def_rows.view_of())
+                return has_uncovered_rows(mut pool, interner, has_interner, payloads, has_payloads, variants, tail_tys, def_rows.view_of(), depth + 1u32)
             }
             let has_rec_pat: bool = false
             let chk: u64 = 0u64
@@ -2361,7 +2652,7 @@ fn has_uncovered_rows(
                     }
                     ri = ri + 1u64
                 }
-                return has_uncovered_rows(pool, interner, has_interner, variants, tail_tys, def_rows.view_of())
+                return has_uncovered_rows(mut pool, interner, has_interner, payloads, has_payloads, variants, tail_tys, def_rows.view_of(), depth + 1u32)
             }
             let next_tys: Vec<TypeId> = Vec.with_capacity(fields.len.to_u64() + tail_tys.len())
             let fi: u32 = 0u32
@@ -2426,19 +2717,38 @@ fn has_uncovered_rows(
                 }
                 ri = ri + 1u64
             }
-            has_uncovered_rows(pool, interner, has_interner, variants, next_tys.view_of(), next_rows.view_of())
+            has_uncovered_rows(mut pool, interner, has_interner, payloads, has_payloads, variants, next_tys.view_of(), next_rows.view_of(), depth + 1u32)
         }
         TypeKind.Struct { def, .. } => {
+            // Fast path: if every row is `Any` in col 0, drop col 0 without expanding!
+            let has_ctor_pat: bool = false
+            let chk_s: u64 = 0u64
+            while chk_s < rows.len() {
+                let row = rows[chk_s].view_of()
+                if row.len() > 0u64 && row[0] is CovPat.Ctor { .. } {
+                    has_ctor_pat = true
+                    break
+                }
+                chk_s = chk_s + 1u64
+            }
+            if !has_ctor_pat {
+                let def_rows: Vec<Vec<CovPat>> = Vec.new()
+                let ri: u64 = 0u64
+                while ri < rows.len() {
+                    let row = rows[ri].view_of()
+                    if row.len() > 0u64 && row[0] is CovPat.Any {
+                        let nr: Vec<CovPat> = Vec.new()
+                        push_tail_cols(row, 1u64, mut nr)
+                        def_rows.push(move nr)
+                    }
+                    ri = ri + 1u64
+                }
+                return has_uncovered_rows(mut pool, interner, has_interner, payloads, has_payloads, variants, tail_tys, def_rows.view_of(), depth + 1u32)
+            }
             let vis = find_matching_variant_indices(variants, def.raw)
             if vis.len() > 0u64 {
                 let v = variants[vis[0]]
-                let ptys: [TypeId] = if v.is_record {
-                    v.field_types.view_of()
-                } else if v.is_tuple {
-                    v.tuple_types.view_of()
-                } else {
-                    []
-                }
+                let ptys = inst_variant_payload_tys(mut pool, payloads, has_payloads, v, t0)
                 let next_tys: Vec<TypeId> = Vec.with_capacity(ptys.len() + tail_tys.len())
                 let pti: u64 = 0u64
                 while pti < ptys.len() {
@@ -2483,7 +2793,7 @@ fn has_uncovered_rows(
                     }
                     ri = ri + 1u64
                 }
-                return has_uncovered_rows(pool, interner, has_interner, variants, next_tys.view_of(), next_rows.view_of())
+                return has_uncovered_rows(mut pool, interner, has_interner, payloads, has_payloads, variants, next_tys.view_of(), next_rows.view_of(), depth + 1u32)
             }
             let def_rows: Vec<Vec<CovPat>> = Vec.new()
             let ri: u64 = 0u64
@@ -2496,13 +2806,37 @@ fn has_uncovered_rows(
                 }
                 ri = ri + 1u64
             }
-            has_uncovered_rows(pool, interner, has_interner, variants, tail_tys, def_rows.view_of())
+            has_uncovered_rows(mut pool, interner, has_interner, payloads, has_payloads, variants, tail_tys, def_rows.view_of(), depth + 1u32)
         }
         TypeKind.Adt { def, is_open, .. } => {
             if !is_open {
+                let has_ctor_a: bool = false
+                let chk_a: u64 = 0u64
+                while chk_a < rows.len() {
+                    let row = rows[chk_a].view_of()
+                    if row.len() > 0u64 && row[0] is CovPat.Ctor { .. } {
+                        has_ctor_a = true
+                        break
+                    }
+                    chk_a = chk_a + 1u64
+                }
+                if !has_ctor_a {
+                    let def_rows: Vec<Vec<CovPat>> = Vec.new()
+                    let ri: u64 = 0u64
+                    while ri < rows.len() {
+                        let row = rows[ri].view_of()
+                        if row.len() > 0u64 && row[0] is CovPat.Any {
+                            let nr: Vec<CovPat> = Vec.new()
+                            push_tail_cols(row, 1u64, mut nr)
+                            def_rows.push(move nr)
+                        }
+                        ri = ri + 1u64
+                    }
+                    return has_uncovered_rows(mut pool, interner, has_interner, payloads, has_payloads, variants, tail_tys, def_rows.view_of(), depth + 1u32)
+                }
                 let vis = find_matching_variant_indices(variants, def.raw)
                 if vis.len() > 0u64 {
-                    return has_uncovered_variants(pool, interner, has_interner, variants, vis.view_of(), tail_tys, rows)
+                    return has_uncovered_variants(mut pool, interner, has_interner, payloads, has_payloads, t0, variants, vis.view_of(), tail_tys, rows, depth)
                 }
             }
             // Open or unknown nested ADT: fail-closed, only `Any` covers default.
@@ -2517,12 +2851,12 @@ fn has_uncovered_rows(
                 }
                 ri = ri + 1u64
             }
-            has_uncovered_rows(pool, interner, has_interner, variants, tail_tys, def_rows.view_of())
+            has_uncovered_rows(mut pool, interner, has_interner, payloads, has_payloads, variants, tail_tys, def_rows.view_of(), depth + 1u32)
         }
         TypeKind.Error { def } => {
             let vis = find_matching_variant_indices(variants, def.raw)
             if vis.len() > 0u64 {
-                return has_uncovered_variants(pool, interner, has_interner, variants, vis.view_of(), tail_tys, rows)
+                return has_uncovered_variants(mut pool, interner, has_interner, payloads, has_payloads, t0, variants, vis.view_of(), tail_tys, rows, depth)
             }
             let def_rows: Vec<Vec<CovPat>> = Vec.new()
             let ri: u64 = 0u64
@@ -2535,7 +2869,7 @@ fn has_uncovered_rows(
                 }
                 ri = ri + 1u64
             }
-            has_uncovered_rows(pool, interner, has_interner, variants, tail_tys, def_rows.view_of())
+            has_uncovered_rows(mut pool, interner, has_interner, payloads, has_payloads, variants, tail_tys, def_rows.view_of(), depth + 1u32)
         }
         TypeKind.ErrorSet { .. } => {
             let defs: Vec<u32> = Vec.new()
@@ -2552,7 +2886,7 @@ fn has_uncovered_rows(
                 di = di + 1u64
             }
             if vis.len() > 0u64 {
-                return has_uncovered_variants(pool, interner, has_interner, variants, vis.view_of(), tail_tys, rows)
+                return has_uncovered_variants(mut pool, interner, has_interner, payloads, has_payloads, t0, variants, vis.view_of(), tail_tys, rows, depth)
             }
             let def_rows: Vec<Vec<CovPat>> = Vec.new()
             let ri: u64 = 0u64
@@ -2565,7 +2899,7 @@ fn has_uncovered_rows(
                 }
                 ri = ri + 1u64
             }
-            has_uncovered_rows(pool, interner, has_interner, variants, tail_tys, def_rows.view_of())
+            has_uncovered_rows(mut pool, interner, has_interner, payloads, has_payloads, variants, tail_tys, def_rows.view_of(), depth + 1u32)
         }
         _ => {
             // Infinite or unknown nested-variant domain: fail-closed, only `Any` covers default.
@@ -2585,7 +2919,7 @@ fn has_uncovered_rows(
                 }
                 ri = ri + 1u64
             }
-            has_uncovered_rows(pool, interner, has_interner, variants, tail_tys, def_rows.view_of())
+            has_uncovered_rows(mut pool, interner, has_interner, payloads, has_payloads, variants, tail_tys, def_rows.view_of(), depth + 1u32)
         }
     }
 }
@@ -2597,7 +2931,11 @@ struct TopPatEntry {
 }
 
 fn collect_top_entries(
-    pool: TypePool,
+    mut pool: TypePool,
+    interner: taut_base.Interner,
+    has_interner: bool,
+    payloads: NominalPayloadTable,
+    has_payloads: bool,
     scrut_ty: TypeId,
     pat: SimplePat,
     variants: [MatchVariantSpec],
@@ -2641,7 +2979,7 @@ fn collect_top_entries(
             let key = if irref {
                 owner_key.clone()
             } else {
-                "${owner_key}:${cov_pat_key(simple_to_single_cov_ty(pool, pat, scrut_ty, variants))}"
+                "${owner_key}:${cov_pat_key(simple_to_single_cov_ty(mut pool, interner, has_interner, payloads, has_payloads, pat, scrut_ty, variants))}"
             }
             out.push(TopPatEntry { key, ctor_name: owner_key, is_irref: irref })
         }
@@ -2650,7 +2988,7 @@ fn collect_top_entries(
             if irref {
                 has_wild = true
             } else {
-                let key = cov_pat_key(simple_to_single_cov(pool, pat, variants))
+                let key = cov_pat_key(simple_to_single_cov_ty(mut pool, interner, has_interner, payloads, has_payloads, pat, scrut_ty, variants))
                 out.push(TopPatEntry { key, ctor_name: "", is_irref: false })
             }
         }
@@ -2659,14 +2997,14 @@ fn collect_top_entries(
             if irref {
                 has_wild = true
             } else {
-                let key = cov_pat_key(simple_to_single_cov(pool, pat, variants))
+                let key = cov_pat_key(simple_to_single_cov_ty(mut pool, interner, has_interner, payloads, has_payloads, pat, scrut_ty, variants))
                 out.push(TopPatEntry { key, ctor_name: "", is_irref: false })
             }
         }
         SimplePatKind.Or { alts } => {
             let i: u64 = 0u64
             while i < alts.len() {
-                collect_top_entries(pool, scrut_ty, alts[i], variants, mut out, mut has_wild)
+                collect_top_entries(mut pool, interner, has_interner, payloads, has_payloads, scrut_ty, alts[i], variants, mut out, mut has_wild)
                 i = i + 1u64
             }
         }
@@ -2674,20 +3012,17 @@ fn collect_top_entries(
 }
 
 fn variant_is_exhaustive(
-    pool: TypePool,
+    mut pool: TypePool,
     interner: taut_base.Interner,
     has_interner: bool,
+    payloads: NominalPayloadTable,
+    has_payloads: bool,
+    scrut_ty: TypeId,
     variants: [MatchVariantSpec],
     v: MatchVariantSpec,
     all_covs: [CovPat],
 ) -> bool {
-    let payload_tys: [TypeId] = if v.is_tuple {
-        v.tuple_types.view_of()
-    } else if v.is_record {
-        v.field_types.view_of()
-    } else {
-        []
-    }
+    let payload_tys = inst_variant_payload_tys(mut pool, payloads, has_payloads, v, scrut_ty)
     let rows: Vec<Vec<CovPat>> = Vec.new()
     let ci: u64 = 0u64
     while ci < all_covs.len() {
@@ -2716,7 +3051,7 @@ fn variant_is_exhaustive(
     if rows.len() == 0u64 {
         return false
     }
-    !has_uncovered_rows(pool, interner, has_interner, variants, payload_tys, rows.view_of())
+    !has_uncovered_rows(mut pool, interner, has_interner, payloads, has_payloads, variants, payload_tys.view_of(), rows.view_of(), 0u32)
 }
 
 fn is_closed_sum_ty(pool: TypePool, ty: TypeId) -> bool {
@@ -2745,9 +3080,11 @@ fn has_wildcard_on_adt_diag(diags: [PatDiagnostic]) -> bool {
 /// row 0, no other compatible row may use a catch-all (`Var` / `_`) in that column.
 /// Mirrors Phase 0A `compileMatrixUncached` (`patterns.ts:1788-1801`).
 fn check_subcol_var_bypass(
-    pool: TypePool,
+    mut pool: TypePool,
     interner: taut_base.Interner,
     has_interner: bool,
+    payloads: NominalPayloadTable,
+    has_payloads: bool,
     variants: [MatchVariantSpec],
     col_tys: [TypeId],
     rows: [Vec<CovPat>],
@@ -2825,7 +3162,7 @@ fn check_subcol_var_bypass(
                         }
                         ri = ri + 1u64
                     }
-                    if check_subcol_var_bypass(pool, interner, has_interner, variants, sub_tys.view_of(), sub_rows.view_of(), depth + 1u32) {
+                    if check_subcol_var_bypass(mut pool, interner, has_interner, payloads, has_payloads, variants, sub_tys.view_of(), sub_rows.view_of(), depth + 1u32) {
                         return true
                     }
                 }
@@ -2871,28 +3208,28 @@ fn check_subcol_var_bypass(
                         }
                         ri = ri + 1u64
                     }
-                    if check_subcol_var_bypass(pool, interner, has_interner, variants, sub_tys.view_of(), sub_rows.view_of(), depth + 1u32) {
+                    if check_subcol_var_bypass(mut pool, interner, has_interner, payloads, has_payloads, variants, sub_tys.view_of(), sub_rows.view_of(), depth + 1u32) {
                         return true
                     }
                 }
             }
             TypeKind.Adt { def: scrut_def, .. } => {
-                if check_subcol_variant_bypass(pool, interner, has_interner, variants, scrut_def, true, rows, ci, depth + 1u32) {
+                if check_subcol_variant_bypass(mut pool, interner, has_interner, payloads, has_payloads, ct, variants, scrut_def, true, rows, ci, depth + 1u32) {
                     return true
                 }
             }
             TypeKind.Struct { def: scrut_def, .. } => {
-                if check_subcol_variant_bypass(pool, interner, has_interner, variants, scrut_def, true, rows, ci, depth + 1u32) {
+                if check_subcol_variant_bypass(mut pool, interner, has_interner, payloads, has_payloads, ct, variants, scrut_def, true, rows, ci, depth + 1u32) {
                     return true
                 }
             }
             TypeKind.Error { def: scrut_def } => {
-                if check_subcol_variant_bypass(pool, interner, has_interner, variants, scrut_def, true, rows, ci, depth + 1u32) {
+                if check_subcol_variant_bypass(mut pool, interner, has_interner, payloads, has_payloads, ct, variants, scrut_def, true, rows, ci, depth + 1u32) {
                     return true
                 }
             }
             TypeKind.ErrorSet { .. } => {
-                if check_subcol_variant_bypass(pool, interner, has_interner, variants, DefId { raw: 0u32 }, false, rows, ci, depth + 1u32) {
+                if check_subcol_variant_bypass(mut pool, interner, has_interner, payloads, has_payloads, ct, variants, DefId { raw: 0u32 }, false, rows, ci, depth + 1u32) {
                     return true
                 }
             }
@@ -2904,9 +3241,12 @@ fn check_subcol_var_bypass(
 }
 
 fn check_subcol_variant_bypass(
-    pool: TypePool,
+    mut pool: TypePool,
     interner: taut_base.Interner,
     has_interner: bool,
+    payloads: NominalPayloadTable,
+    has_payloads: bool,
+    scrut_ty: TypeId,
     variants: [MatchVariantSpec],
     scrut_def: DefId,
     filter_owner: bool,
@@ -2918,13 +3258,7 @@ fn check_subcol_variant_bypass(
     while vi < variants.len() {
         let v = variants[vi]
         if !filter_owner || v.owner_def.raw == scrut_def.raw {
-            let payload_tys: [TypeId] = if v.is_tuple {
-                v.tuple_types.view_of()
-            } else if v.is_record {
-                v.field_types.view_of()
-            } else {
-                []
-            }
+            let payload_tys = inst_variant_payload_tys(mut pool, payloads, has_payloads, v, scrut_ty)
             if payload_tys.len() > 0u64 {
                 let sub_rows: Vec<Vec<CovPat>> = Vec.new()
                 let ri: u64 = 0u64
@@ -2948,7 +3282,7 @@ fn check_subcol_variant_bypass(
                     }
                     ri = ri + 1u64
                 }
-                if check_subcol_var_bypass(pool, interner, has_interner, variants, payload_tys, sub_rows.view_of(), depth) {
+                if check_subcol_var_bypass(mut pool, interner, has_interner, payloads, has_payloads, variants, payload_tys.view_of(), sub_rows.view_of(), depth) {
                     return true
                 }
             }
@@ -2959,9 +3293,11 @@ fn check_subcol_variant_bypass(
 }
 
 fn is_pat_useful(
-    pool: TypePool,
+    mut pool: TypePool,
     interner: taut_base.Interner,
     has_interner: bool,
+    payloads: NominalPayloadTable,
+    has_payloads: bool,
     variants: [MatchVariantSpec],
     col_tys: [TypeId],
     prev_rows: [Vec<CovPat>],
@@ -3029,8 +3365,8 @@ fn is_pat_useful(
                         }
                         let q_tail: Vec<CovPat> = Vec.new()
                         push_tail_cols(target_row, 1u64, mut q_tail)
-                        return is_pat_useful(pool, interner, has_interner, variants, tail_tys, t_rows.view_of(), q_tail.view_of(), mut steps)
-                            || is_pat_useful(pool, interner, has_interner, variants, tail_tys, f_rows.view_of(), q_tail.view_of(), mut steps)
+                        return is_pat_useful(mut pool, interner, has_interner, payloads, has_payloads, variants, tail_tys, t_rows.view_of(), q_tail.view_of(), mut steps)
+                            || is_pat_useful(mut pool, interner, has_interner, payloads, has_payloads, variants, tail_tys, f_rows.view_of(), q_tail.view_of(), mut steps)
                     }
                     let def_rows: Vec<Vec<CovPat>> = Vec.new()
                     let rj: u64 = 0u64
@@ -3045,7 +3381,7 @@ fn is_pat_useful(
                     }
                     let q_tail: Vec<CovPat> = Vec.new()
                     push_tail_cols(target_row, 1u64, mut q_tail)
-                    is_pat_useful(pool, interner, has_interner, variants, tail_tys, def_rows.view_of(), q_tail.view_of(), mut steps)
+                    is_pat_useful(mut pool, interner, has_interner, payloads, has_payloads, variants, tail_tys, def_rows.view_of(), q_tail.view_of(), mut steps)
                 }
                 TypeKind.Tuple { elems } => {
                     let has_tup: bool = false
@@ -3072,7 +3408,7 @@ fn is_pat_useful(
                         }
                         let q_tail: Vec<CovPat> = Vec.new()
                         push_tail_cols(target_row, 1u64, mut q_tail)
-                        return is_pat_useful(pool, interner, has_interner, variants, tail_tys, def_rows.view_of(), q_tail.view_of(), mut steps)
+                        return is_pat_useful(mut pool, interner, has_interner, payloads, has_payloads, variants, tail_tys, def_rows.view_of(), q_tail.view_of(), mut steps)
                     }
                     let next_tys: Vec<TypeId> = Vec.with_capacity(elems.len.to_u64() + tail_tys.len())
                     let ei: u32 = 0u32
@@ -3110,7 +3446,7 @@ fn is_pat_useful(
                         }
                         rj = rj + 1u64
                     }
-                    is_pat_useful(pool, interner, has_interner, variants, next_tys.view_of(), next_rows.view_of(), q_next.view_of(), mut steps)
+                    is_pat_useful(mut pool, interner, has_interner, payloads, has_payloads, variants, next_tys.view_of(), next_rows.view_of(), q_next.view_of(), mut steps)
                 }
                 TypeKind.Record { fields } => {
                     let has_rec: bool = false
@@ -3139,7 +3475,7 @@ fn is_pat_useful(
                         }
                         let q_tail: Vec<CovPat> = Vec.new()
                         push_tail_cols(target_row, 1u64, mut q_tail)
-                        return is_pat_useful(pool, interner, has_interner, variants, tail_tys, def_rows.view_of(), q_tail.view_of(), mut steps)
+                        return is_pat_useful(mut pool, interner, has_interner, payloads, has_payloads, variants, tail_tys, def_rows.view_of(), q_tail.view_of(), mut steps)
                     }
                     let next_tys: Vec<TypeId> = Vec.with_capacity(fields.len.to_u64() + tail_tys.len())
                     let fi: u32 = 0u32
@@ -3182,7 +3518,7 @@ fn is_pat_useful(
                         }
                         rj = rj + 1u64
                     }
-                    is_pat_useful(pool, interner, has_interner, variants, next_tys.view_of(), next_rows.view_of(), q_next.view_of(), mut steps)
+                    is_pat_useful(mut pool, interner, has_interner, payloads, has_payloads, variants, next_tys.view_of(), next_rows.view_of(), q_next.view_of(), mut steps)
                 }
                 _ => {
                     let def_rows: Vec<Vec<CovPat>> = Vec.new()
@@ -3198,7 +3534,7 @@ fn is_pat_useful(
                     }
                     let q_tail: Vec<CovPat> = Vec.new()
                     push_tail_cols(target_row, 1u64, mut q_tail)
-                    is_pat_useful(pool, interner, has_interner, variants, tail_tys, def_rows.view_of(), q_tail.view_of(), mut steps)
+                    is_pat_useful(mut pool, interner, has_interner, payloads, has_payloads, variants, tail_tys, def_rows.view_of(), q_tail.view_of(), mut steps)
                 }
             }
         }
@@ -3228,7 +3564,7 @@ fn is_pat_useful(
             }
             let q_tail: Vec<CovPat> = Vec.new()
             push_tail_cols(target_row, 1u64, mut q_tail)
-            is_pat_useful(pool, interner, has_interner, variants, tail_tys, next_rows.view_of(), q_tail.view_of(), mut steps)
+            is_pat_useful(mut pool, interner, has_interner, payloads, has_payloads, variants, tail_tys, next_rows.view_of(), q_tail.view_of(), mut steps)
         }
         CovPat.Lit { key: qk } => {
             let next_rows: Vec<Vec<CovPat>> = Vec.new()
@@ -3256,7 +3592,7 @@ fn is_pat_useful(
             }
             let q_tail: Vec<CovPat> = Vec.new()
             push_tail_cols(target_row, 1u64, mut q_tail)
-            is_pat_useful(pool, interner, has_interner, variants, tail_tys, next_rows.view_of(), q_tail.view_of(), mut steps)
+            is_pat_useful(mut pool, interner, has_interner, payloads, has_payloads, variants, tail_tys, next_rows.view_of(), q_tail.view_of(), mut steps)
         }
         CovPat.Tuple { elems: qe } => {
             let next_tys: Vec<TypeId> = Vec.new()
@@ -3300,7 +3636,7 @@ fn is_pat_useful(
                 }
                 rj = rj + 1u64
             }
-            is_pat_useful(pool, interner, has_interner, variants, next_tys.view_of(), next_rows.view_of(), q_next.view_of(), mut steps)
+            is_pat_useful(mut pool, interner, has_interner, payloads, has_payloads, variants, next_tys.view_of(), next_rows.view_of(), q_next.view_of(), mut steps)
         }
         CovPat.Record { fields: qf } => {
             if !has_interner {
@@ -3356,20 +3692,15 @@ fn is_pat_useful(
                         }
                         rj = rj + 1u64
                     }
-                    is_pat_useful(pool, interner, has_interner, variants, next_tys.view_of(), next_rows.view_of(), q_next.view_of(), mut steps)
+                    is_pat_useful(mut pool, interner, has_interner, payloads, has_payloads, variants, next_tys.view_of(), next_rows.view_of(), q_next.view_of(), mut steps)
                 }
                 _ => true,
             }
         }
         CovPat.Ctor { name: qn, args: qa } => {
             let v_opt = find_variant_by_key(variants, qn)
-            let ptys: [TypeId] = match v_opt {
-                .Some(vi) => {
-                    let v = variants[vi]
-                    if v.is_tuple { v.tuple_types.view_of() }
-                    else if v.is_record { v.field_types.view_of() }
-                    else { [] }
-                }
+            let ptys: Vec<TypeId> = match v_opt {
+                .Some(vi) => inst_variant_payload_tys(mut pool, payloads, has_payloads, variants[vi], t0),
                 .None => return true,
             }
             if ptys.len() != qa.len() {
@@ -3411,7 +3742,7 @@ fn is_pat_useful(
                 }
                 rj = rj + 1u64
             }
-            is_pat_useful(pool, interner, has_interner, variants, next_tys.view_of(), next_rows.view_of(), q_next.view_of(), mut steps)
+            is_pat_useful(mut pool, interner, has_interner, payloads, has_payloads, variants, next_tys.view_of(), next_rows.view_of(), q_next.view_of(), mut steps)
         }
     }
 }
@@ -3419,7 +3750,7 @@ fn is_pat_useful(
 /// Compiles match arms into a flat-arena `DecisionTree` and validates exhaustiveness,
 /// reachability, or-pattern overlap/binding/type rules, and closed-ADT `_` bans.
 pub fn compile_simple_match(
-    pool: TypePool,
+    mut pool: TypePool,
     closed_tbl: ClosedSumTable,
     mut tp: DecisionTreePool,
     scrut_ty: TypeId,
@@ -3429,12 +3760,14 @@ pub fn compile_simple_match(
     col: u32,
 ) -> CompiledMatchTree {
     let empty_it: taut_base.Interner = taut_base.Interner.new()
-    compile_simple_match_inner(pool, empty_it, false, closed_tbl, mut tp, scrut_ty, arms, variants, line, col)
+    let empty_p: NominalPayloadTable = NominalPayloadTable.new()
+    compile_simple_match_inner(mut pool, empty_it, false, empty_p, false, closed_tbl, mut tp, scrut_ty, arms, variants, line, col)
 }
 
 pub fn compile_simple_match_ex(
-    pool: TypePool,
+    mut pool: TypePool,
     interner: taut_base.Interner,
+    payloads: NominalPayloadTable,
     closed_tbl: ClosedSumTable,
     mut tp: DecisionTreePool,
     scrut_ty: TypeId,
@@ -3443,13 +3776,15 @@ pub fn compile_simple_match_ex(
     line: u32,
     col: u32,
 ) -> CompiledMatchTree {
-    compile_simple_match_inner(pool, interner, true, closed_tbl, mut tp, scrut_ty, arms, variants, line, col)
+    compile_simple_match_inner(mut pool, interner, true, payloads, true, closed_tbl, mut tp, scrut_ty, arms, variants, line, col)
 }
 
 fn compile_simple_match_inner(
-    pool: TypePool,
+    mut pool: TypePool,
     interner: taut_base.Interner,
     has_interner: bool,
+    payloads: NominalPayloadTable,
+    has_payloads: bool,
     closed_tbl: ClosedSumTable,
     mut tp: DecisionTreePool,
     scrut_ty: TypeId,
@@ -3492,21 +3827,21 @@ fn compile_simple_match_inner(
             ai = ai + 1u64
             continue
         }
-        validate_and_collect_pat(pool, closed_tbl, mut tp, ai.to_u32(), arm_pat, scrut_ty, false, false, variants, mut bindings, mut cur_path, true, mut bind_count, mut diags)
+        validate_and_collect_pat(mut pool, interner, has_interner, payloads, has_payloads, closed_tbl, mut tp, ai.to_u32(), arm_pat, scrut_ty, false, false, variants, mut bindings, mut cur_path, true, mut bind_count, mut diags)
 
         // Expand this arm for nested exhaustiveness + Maranget redundancy checking (`#404`)
         let arm_covs: Vec<CovPat> = Vec.new()
-        expand_or_cov(pool, arm_pat, scrut_ty, variants, mut arm_covs)
+        expand_or_cov(mut pool, interner, has_interner, payloads, has_payloads, arm_pat, scrut_ty, variants, mut arm_covs)
         let diags_before_arm_ov: u64 = diags.len()
 
         // Check top-level overlap / reachability keys (payload-sensitive for Ctor + Tuple/Record + normalized literals!)
         let arm_entries: Vec<TopPatEntry> = Vec.new()
         let arm_wild: bool = false
-        collect_top_entries(pool, scrut_ty, arm_pat, variants, mut arm_entries, mut arm_wild)
+        collect_top_entries(mut pool, interner, has_interner, payloads, has_payloads, scrut_ty, arm_pat, variants, mut arm_entries, mut arm_wild)
 
         // Detect intra-arm overlapping or-pattern alternatives (subsumption-aware: catches `Some(true) | Some(_)`!)
         let arm_overlap_start: u64 = diags.len()
-        check_arm_or_overlaps(pool, arm_pat, scrut_ty, variants, mut diags)
+        check_arm_or_overlaps(mut pool, interner, has_interner, payloads, has_payloads, arm_pat, scrut_ty, variants, mut diags)
         let arm_reported_overlap: bool = diags.len() > arm_overlap_start
         let arm_seen: std.Set<str> = std.Set.new()
         let arm_irref_ctors: std.Set<str> = std.Set.new()
@@ -3567,7 +3902,7 @@ fn compile_simple_match_inner(
                 let qrow: Vec<CovPat> = Vec.with_capacity(1u64)
                 qrow.push(clone_cov_pat(arm_covs[aci]))
                 let steps: u32 = 0u32
-                if is_pat_useful(pool, interner, has_interner, variants, scrut_cols, prev_rows.view_of(), qrow.view_of(), mut steps) {
+                if is_pat_useful(mut pool, interner, has_interner, payloads, has_payloads, variants, scrut_cols, prev_rows.view_of(), qrow.view_of(), mut steps) {
                     any_useful = true
                     break
                 }
@@ -3673,7 +4008,7 @@ fn compile_simple_match_inner(
             bi_r = bi_r + 1u64
         }
         let scrut_cols_b: [TypeId; 1] = [scrut_ty]
-        if check_subcol_var_bypass(pool, interner, has_interner, variants, scrut_cols_b, bypass_rows.view_of(), 0u32) {
+        if check_subcol_var_bypass(mut pool, interner, has_interner, payloads, has_payloads, variants, scrut_cols_b, bypass_rows.view_of(), 0u32) {
             diags.push(PatDiagnostic.new(
                 "WildcardOnAdtForbidden",
                 line,
@@ -3702,7 +4037,7 @@ fn compile_simple_match_inner(
                     ci = ci + 1u64
                 }
                 let scrut_cols: [TypeId; 1] = [scrut_ty]
-                if has_uncovered_rows(pool, interner, has_interner, variants, scrut_cols, rows.view_of()) {
+                if has_uncovered_rows(mut pool, interner, has_interner, payloads, has_payloads, variants, scrut_cols, rows.view_of(), 0u32) {
                     diags.push(PatDiagnostic.new("NonExhaustiveMatch", line, col, "Non-exhaustive match on Tuple"))
                 }
             }
@@ -3717,7 +4052,7 @@ fn compile_simple_match_inner(
                         ci = ci + 1u64
                     }
                     let scrut_cols: [TypeId; 1] = [scrut_ty]
-                    if has_uncovered_rows(pool, interner, true, variants, scrut_cols, rows.view_of()) {
+                    if has_uncovered_rows(mut pool, interner, true, payloads, has_payloads, variants, scrut_cols, rows.view_of(), 0u32) {
                         diags.push(PatDiagnostic.new("NonExhaustiveMatch", line, col, "Non-exhaustive match on Record"))
                     }
                 } else {
@@ -3728,7 +4063,7 @@ fn compile_simple_match_inner(
                 let vi: u64 = 0u64
                 while vi < variants.len() {
                     if variants[vi].owner_def.raw == scrut_def.raw
-                        && !variant_is_exhaustive(pool, interner, has_interner, variants, variants[vi], all_covs.view_of())
+                        && !variant_is_exhaustive(mut pool, interner, has_interner, payloads, has_payloads, scrut_ty, variants, variants[vi], all_covs.view_of())
                     {
                         diags.push(PatDiagnostic.new(
                             "NonExhaustiveMatch",
@@ -3748,7 +4083,7 @@ fn compile_simple_match_inner(
                     let vi: u64 = 0u64
                     while vi < variants.len() {
                         if variants[vi].owner_def.raw == scrut_def.raw
-                            && !variant_is_exhaustive(pool, interner, has_interner, variants, variants[vi], all_covs.view_of())
+                            && !variant_is_exhaustive(mut pool, interner, has_interner, payloads, has_payloads, scrut_ty, variants, variants[vi], all_covs.view_of())
                         {
                             diags.push(PatDiagnostic.new(
                                 "NonExhaustiveMatch",
@@ -3766,7 +4101,7 @@ fn compile_simple_match_inner(
                 let vi: u64 = 0u64
                 while vi < variants.len() {
                     if variants[vi].owner_def.raw == scrut_def.raw
-                        && !variant_is_exhaustive(pool, interner, has_interner, variants, variants[vi], all_covs.view_of())
+                        && !variant_is_exhaustive(mut pool, interner, has_interner, payloads, has_payloads, scrut_ty, variants, variants[vi], all_covs.view_of())
                     {
                         diags.push(PatDiagnostic.new(
                             "NonExhaustiveMatch",
@@ -3780,9 +4115,20 @@ fn compile_simple_match_inner(
                 }
             }
             TypeKind.ErrorSet { .. } => {
+                let err_defs: Vec<u32> = Vec.new()
+                collect_err_set_defs(pool, scrut_ty, mut err_defs)
                 let vi: u64 = 0u64
                 while vi < variants.len() {
-                    if !variant_is_exhaustive(pool, interner, has_interner, variants, variants[vi], all_covs.view_of()) {
+                    let in_set: bool = false
+                    let di_e: u64 = 0u64
+                    while di_e < err_defs.len() {
+                        if variants[vi].owner_def.raw == err_defs[di_e] {
+                            in_set = true
+                            break
+                        }
+                        di_e = di_e + 1u64
+                    }
+                    if in_set && !variant_is_exhaustive(mut pool, interner, has_interner, payloads, has_payloads, scrut_ty, variants, variants[vi], all_covs.view_of()) {
                         diags.push(PatDiagnostic.new(
                             "NonExhaustiveMatch",
                             line,
@@ -3797,7 +4143,7 @@ fn compile_simple_match_inner(
             TypeKind.RoundingMode => {
                 let vi: u64 = 0u64
                 while vi < variants.len() {
-                    if !variant_is_exhaustive(pool, interner, has_interner, variants, variants[vi], all_covs.view_of()) {
+                    if !variant_is_exhaustive(mut pool, interner, has_interner, payloads, has_payloads, scrut_ty, variants, variants[vi], all_covs.view_of()) {
                         diags.push(PatDiagnostic.new(
                             "NonExhaustiveMatch",
                             line,
