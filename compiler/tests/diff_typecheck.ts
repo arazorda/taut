@@ -2060,6 +2060,102 @@ pub export fn f(a: Qty) -> Int = {
     { ok: true },
   );
 
+  // --- 19. Opus c67 mixed record array element join ---
+  add(
+    "domain/c67-record-array-mixed-len-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain Qty = Int in 0..=100
+pub export fn wrap(n: Int) -> Int uses {} = {
+  let a = Qty.from_int(n)
+  Array.len([{ q: a, k: 1 }, { q: a + a, k: 2 }])
+}
+`),
+    { ok: true },
+  );
+
+  // --- 20. Astra c67 #3 recursive compound deferred fold callback check ---
+  for (const [id, decl, accTy, initExpr] of [
+    ["domain/c67-fold-pair-unnarrowed-sfn-reject", "", "(D, Int)", "(a + a, 1)"],
+    ["domain/c67-fold-array-unnarrowed-sfn-reject", "", "Array(D)", "[a + a]"],
+    ["domain/c67-fold-record-unnarrowed-sfn-reject", "", "{ q: D }", "{ q: a + a }"],
+    ["domain/c67-fold-struct-unnarrowed-sfn-reject", "pub struct Box(t) { v: t }\n", "Box(D)", "Box { v: a + a }"],
+    ["domain/c67-fold-adt-unnarrowed-sfn-reject", "pub type Opt(t) = | None | Some(t)\n", "Opt(D)", "Some(a + a)"],
+  ] as const) {
+    add(
+      id,
+      "domain",
+      wrapMod(`
+import Core.Array
+pub domain D = Int in 0..=10
+${decl}fn sfn(acc: ${accTy}, x: Int) -> ${accTy} = { acc }
+pub export fn wrap(a: D) -> Int = {
+  let empty: Array(Int) = []
+  let result = Array.fold(empty, init: ${initExpr}, step: sfn)
+  0
+}
+`),
+      { ok: false, code: "TypeMismatch" },
+    );
+  }
+
+  // --- 21. Neon C67-1 Parts 2 & 3 + C67-4 Repros 2 & 3 ---
+  add(
+    "domain/c67-fold-nonlam-ret-unnarrowed-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain Qty = Int in 0..=10
+pub export fn f(a: Qty) -> Int = {
+  let s = fn(acc: Qty, x: Int) => acc + acc
+  let q = Array.fold([1], init: a, step: s)
+  0
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c67-fold-paren-lambda-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain Qty = Int in 0..=10
+pub export fn f(a: Qty) -> Int = {
+  let empty: Array(Int) = []
+  let q = Array.fold(empty, init: a + a, step: (fn(acc: Qty, x: Int) => acc))
+  0
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c67-record-array-reordered-push-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain Qty = Int in 0..=100
+pub export fn f(a: Qty) -> Int = {
+  let xs = [{ x: a, y: 1 }, { y: 2, x: a + a }]
+  Array.len(Array.push(xs, value: { x: a, y: 3 }))
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c67-secret-array-mixed-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain Qty = Int in 0..=100
+pub export fn f(a: Qty) -> Int = {
+  Array.len([Secret.wrap(a), Secret.wrap(a + a)])
+}
+`),
+    { ok: true },
+    { oracleCheck: false },
+  );
+
   return cases;
 }
 

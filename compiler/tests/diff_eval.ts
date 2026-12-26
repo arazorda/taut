@@ -2839,6 +2839,115 @@ pub export fn f(x0: Int) -> Int uses {} = {
       args: [vInt(1)],
       expectStatus: "ok",
     },
+
+    // --- 28. Opus c67: B6 resolve_mod_idx priority & B7 top-level let fn direct call ---
+    {
+      id: "multimod/c67-b6-root-leaf-shadow",
+      group: "multimod",
+      files: {
+        "src/Lib.tt": `module Lib
+level L1
+realm shared
+pub fn add(n: Int) -> Int = { 0 - 1 }
+pub fn ok(n: Int) -> Bool = { true }
+`,
+        "src/M/Lib.tt": `module M.Lib
+level L1
+realm shared
+pub fn add(n: Int) -> Int = { n + 1 }
+pub fn ok(n: Int) -> Bool = { n > 100 }
+`,
+        "src/M/Main.tt": `module M.Main
+level L1
+realm shared
+import M.Lib
+pub export fn main(n: Int) -> Int = { n |> Lib.add }
+`,
+      },
+      fn: "M.Main.main",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c67-b6-root-leaf-req-trap",
+      group: "contracts",
+      files: {
+        "src/Lib.tt": `module Lib
+level L1
+realm shared
+pub fn ok(n: Int) -> Bool = { true }
+`,
+        "src/M/Lib.tt": `module M.Lib
+level L1
+realm shared
+pub fn ok(n: Int) -> Bool = { n > 100 }
+`,
+        "src/M/Main.tt": `module M.Main
+level L1
+realm shared
+import M.Lib
+pub export fn main(n: Int) -> Int
+  requires Lib.ok(n: n)
+= { n }
+`,
+      },
+      fn: "M.Main.main",
+      args: [vInt(5)],
+      expectStatus: "trap",
+      expectTrapKind: "PreconditionViolation",
+    },
+    {
+      id: "multimod/c67-b6-self-leaf-import",
+      group: "multimod",
+      files: {
+        "src/M/Lib.tt": `module M.Lib
+level L1
+realm shared
+pub fn add(n: Int) -> Int = { n + 1 }
+`,
+        "src/App/Lib.tt": `module App.Lib
+level L1
+realm shared
+import M.Lib
+pub fn add(n: Int) -> Int = { 0 - 1 }
+pub export fn main(n: Int) -> Int = { Lib.add(n: n) }
+`,
+      },
+      fn: "App.Lib.main",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c67-b7-toplevel-let-fn-call",
+      group: "domain",
+      src: `module TopLetFn
+level L1
+realm shared
+fn inc(n: Int) -> Int = { n + 1 }
+let gg: fn(Int) -> Int = inc
+pub export fn main(n: Int) -> Int = { gg(n) }
+`,
+      fn: "TopLetFn.main",
+      args: [vInt(41)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c67-b7-toplevel-let-fn-req-trap",
+      group: "contracts",
+      src: `module TopLetFnReq
+level L1
+realm shared
+fn inc(n: Int) -> Int = { n + 1 }
+let gg: fn(Int) -> Int = inc
+pub export fn main(n: Int) -> Int
+  requires gg(n) > 10
+= { n }
+`,
+      fn: "TopLetFnReq.main",
+      args: [vInt(5)],
+      expectStatus: "trap",
+      expectTrapKind: "PreconditionViolation",
+    },
   ];
 }
 

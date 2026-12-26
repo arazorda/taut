@@ -1026,8 +1026,12 @@ fn check_array_fold(
                 if step_sink.raw != 0u32 && region_set_has_inner_than(ctx.env.pool, fold_regs, step_sink) {
                     ctx.diag("TypeMismatch", sp, "Inner-region value cannot escape into outer-region Array.fold step closure")
                 }
+                let eff_step_id: u32 = unwrap_paren_expr(ctx.ast, a.value)
+                let is_step_lam: bool = ctx.ast.exprs[eff_step_id.to_u64()].kind is taut_syntax.ExprKind.Lambda { .. }
                 if acc_ty.raw == NO_TYPE {
                     acc_ty = step_ty
+                } else if !is_step_lam {
+                    check_deferred_cb_param(mut ctx, acc_ty, step_ty, sp, "fold_step")
                 } else {
                     let _ = ctx.check_assign(acc_ty, step_ty, sp, "fold_step")
                 }
@@ -1079,7 +1083,8 @@ fn check_callback_2(
     sp: taut_syntax.NodeSpan,
     reason: view str,
 ) -> TypeId {
-    match ctx.ast.exprs[expr_id.to_u64()].kind {
+    let eff_expr_id: u32 = unwrap_paren_expr(ctx.ast, expr_id)
+    match ctx.ast.exprs[eff_expr_id.to_u64()].kind {
         taut_syntax.ExprKind.Lambda { params, ret, body } => {
             if params.len != 2u32 {
                 ctx.diag("ArityMismatch", sp, "Callback expects 2 parameters, got ${params.len}")
@@ -1144,6 +1149,124 @@ fn check_callback_2(
     }
 }
 
+fn has_deferred_dom_narrow_rec(
+    pool: TypePool,
+    actual: TypeId,
+    expected: TypeId,
+    mut seen: std.Set<u64>,
+) -> bool {
+    if actual.raw == expected.raw || actual.raw == NO_TYPE || expected.raw == NO_TYPE {
+        return false
+    }
+    let pk: u64 = (actual.raw.to_u64() << 32u64) | expected.raw.to_u64()
+    if seen.contains(pk) { return false }
+    let _ = seen.insert(pk)
+    match pool.kind(actual) {
+        TypeKind.Domain { def: ad, unnarrowed: au } => {
+            match pool.kind(expected) {
+                TypeKind.Domain { def: ed, unnarrowed: eu } => ad.raw == ed.raw && au && !eu,
+                _ => false,
+            }
+        },
+        TypeKind.Tuple { elems: ea } => {
+            match pool.kind(expected) {
+                TypeKind.Tuple { elems: eb } => {
+                    if ea.len != eb.len { return false }
+                    let i: u32 = 0u32
+                    while i < ea.len {
+                        if has_deferred_dom_narrow_rec(pool, pool.id_at(ea, i), pool.id_at(eb, i), mut seen) {
+                            return true
+                        }
+                        i = i + 1u32
+                    }
+                    false
+                },
+                _ => false,
+            }
+        },
+        TypeKind.Array { elem: ea } => {
+            match pool.kind(expected) {
+                TypeKind.Array { elem: eb } => has_deferred_dom_narrow_rec(pool, ea, eb, mut seen),
+                _ => false,
+            }
+        },
+        TypeKind.Record { fields: fa } => {
+            match pool.kind(expected) {
+                TypeKind.Record { fields: fb } => {
+                    if fa.len != fb.len { return false }
+                    let i: u32 = 0u32
+                    while i < fa.len {
+                        let fia: FieldEntry = pool.field_at(fa, i)
+                        let fib: FieldEntry = pool.field_at(fb, i)
+                        if fia.name.raw != fib.name.raw { return false }
+                        if has_deferred_dom_narrow_rec(pool, fia.ty, fib.ty, mut seen) {
+                            return true
+                        }
+                        i = i + 1u32
+                    }
+                    false
+                },
+                _ => false,
+            }
+        },
+        TypeKind.Struct { def: da, args: aa } => {
+            match pool.kind(expected) {
+                TypeKind.Struct { def: db, args: ab } => {
+                    if da.raw != db.raw || aa.len != ab.len { return false }
+                    let i: u32 = 0u32
+                    while i < aa.len {
+                        if has_deferred_dom_narrow_rec(pool, pool.id_at(aa, i), pool.id_at(ab, i), mut seen) {
+                            return true
+                        }
+                        i = i + 1u32
+                    }
+                    false
+                },
+                _ => false,
+            }
+        },
+        TypeKind.Adt { def: da, args: aa, is_open: _ } => {
+            match pool.kind(expected) {
+                TypeKind.Adt { def: db, args: ab, is_open: _ } => {
+                    if da.raw != db.raw || aa.len != ab.len { return false }
+                    let i: u32 = 0u32
+                    while i < aa.len {
+                        if has_deferred_dom_narrow_rec(pool, pool.id_at(aa, i), pool.id_at(ab, i), mut seen) {
+                            return true
+                        }
+                        i = i + 1u32
+                    }
+                    false
+                },
+                _ => false,
+            }
+        },
+        TypeKind.Opaque { def: da, args: aa } => {
+            match pool.kind(expected) {
+                TypeKind.Opaque { def: db, args: ab } => {
+                    if da.raw != db.raw || aa.len != ab.len { return false }
+                    let i: u32 = 0u32
+                    while i < aa.len {
+                        if has_deferred_dom_narrow_rec(pool, pool.id_at(aa, i), pool.id_at(ab, i), mut seen) {
+                            return true
+                        }
+                        i = i + 1u32
+                    }
+                    false
+                },
+                _ => false,
+            }
+        },
+        TypeKind.Secret { inner: ia } => {
+            match pool.kind(expected) {
+                TypeKind.Secret { inner: ib } => has_deferred_dom_narrow_rec(pool, ia, ib, mut seen),
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
 fn check_deferred_cb_param(
     mut ctx: CheckCtx,
     expected: TypeId,
@@ -1151,16 +1274,8 @@ fn check_deferred_cb_param(
     sp: taut_syntax.NodeSpan,
     reason: view str,
 ) {
-    let is_dom_narrow: bool = match ctx.env.pool.kind(actual) {
-        TypeKind.Domain { def: ad, unnarrowed: au } => {
-            match ctx.env.pool.kind(expected) {
-                TypeKind.Domain { def: ed, unnarrowed: eu } => ad.raw == ed.raw && au && !eu,
-                _ => false,
-            }
-        },
-        _ => false,
-    }
-    if is_dom_narrow {
+    let seen: std.Set<u64> = std.Set.new()
+    if has_deferred_dom_narrow_rec(ctx.env.pool, actual, expected, mut seen) {
         let as0: str = format_type(ctx.env.pool, ctx.env.interner, actual)
         let es0: str = format_type(ctx.env.pool, ctx.env.interner, expected)
         ctx.diag("TypeMismatch", sp, "Cannot implicitly narrow '${as0}' to '${es0}' inside a deferred function position")
@@ -3032,7 +3147,10 @@ pub fn check_pipe_call_rhs_ex(
                                             if step_sink.raw != 0u32 && region_set_has_inner_than(ctx.env.pool, fold_regs, step_sink) {
                                                 ctx.diag("TypeMismatch", sp, "Inner-region value cannot escape into outer-region Array.fold step closure")
                                             }
+                                            let eff_step_id_p: u32 = unwrap_paren_expr(ctx.ast, a.value)
+                                            let is_step_lam_p: bool = ctx.ast.exprs[eff_step_id_p.to_u64()].kind is taut_syntax.ExprKind.Lambda { .. }
                                             if acc_ty.raw == NO_TYPE { acc_ty = step_ty }
+                                            else if !is_step_lam_p { check_deferred_cb_param(mut ctx, acc_ty, step_ty, sp, "fold_step") }
                                             else { let _ = ctx.check_assign(acc_ty, step_ty, sp, "fold_step") }
                                         } else {
                                             ctx.diag("UnknownArgLabel", a.span, "Unknown label '${lbl}' in Array.fold (expected 'init' or 'step')")

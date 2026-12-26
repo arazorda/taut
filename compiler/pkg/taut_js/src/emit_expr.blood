@@ -761,23 +761,20 @@ fn split_last_dot(s: view str) -> Option<(view str, view str)> {
     }
 }
 
-/// Resolves a module qualifier (full name `"M.Lib"` or leaf segment `"Lib"`)
-/// strictly against `cur_mod`'s own name and its imports (Opus B5).
+/// Resolves a module qualifier with strict priority (Opus B6):
+/// (1) exact match among `cur_mod`'s direct imports,
+/// (2) leaf-name match among `cur_mod`'s direct imports,
+/// (3) `cur_mod`'s own exact full name,
+/// (4) global fallback (exact full name only).
 fn resolve_mod_idx_js(env: taut_typecheck.TypeEnv, cur_mod_idx: u32, mod_prefix: view str) -> Option<u32> {
     if mod_prefix.is_empty() { return .None }
-    match find_mod_idx(env, mod_prefix) {
-        .Some(mi) => return .Some(mi),
-        .None => {}
-    }
     if cur_mod_idx.to_u64() < env.modules.len() {
         let cm = env.modules[cur_mod_idx.to_u64()]
-        if mod_leaf_name(cm.name) == mod_prefix {
-            return .Some(cur_mod_idx)
-        }
+        // (1) Exact match among direct imports.
         let ii: u64 = 0u64
         while ii < cm.imports.len() {
             let imp = cm.imports[ii]
-            if mod_leaf_name(imp) == mod_prefix {
+            if imp == mod_prefix {
                 match find_mod_idx(env, imp) {
                     .Some(mi) => return .Some(mi),
                     .None => {}
@@ -785,8 +782,25 @@ fn resolve_mod_idx_js(env: taut_typecheck.TypeEnv, cur_mod_idx: u32, mod_prefix:
             }
             ii = ii + 1u64
         }
+        // (2) Leaf-name match among direct imports.
+        let ij: u64 = 0u64
+        while ij < cm.imports.len() {
+            let imp = cm.imports[ij]
+            if mod_leaf_name(imp) == mod_prefix {
+                match find_mod_idx(env, imp) {
+                    .Some(mi) => return .Some(mi),
+                    .None => {}
+                }
+            }
+            ij = ij + 1u64
+        }
+        // (3) Current module's own exact full name.
+        if cm.name == mod_prefix {
+            return .Some(cur_mod_idx)
+        }
     }
-    .None
+    // (4) Global fallback (exact full name only).
+    find_mod_idx(env, mod_prefix)
 }
 
 fn lookup_domain_by_name(ctx: JsEmitCtx, name: view str) -> Option<u32> {
@@ -3212,7 +3226,7 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                     match lookup_let_info(ctx, "", nm) {
                         .Some(li) => {
                             let l = ctx.type_env.lets[li.to_u64()]
-                            if ctx.contract_mode && l.ty.raw != taut_typecheck.NO_TYPE && (ctx.type_env.pool.kind(l.ty) is taut_typecheck.TypeKind.Fn { .. }) {
+                            if ctx.contract_mode && ty_contains_fn(ctx.type_env, l.ty) {
                                 let lmn: str = mod_name_of_idx(ctx.type_env, l.mod_idx).to_owned()
                                 let lsym_c: str = "_cLet$$${mangle_mod_prefix(lmn)}$$${l.name}"
                                 ctx.out.push_str(qualify_mod_sym(ctx, l.mod_idx, lsym_c))
@@ -3282,7 +3296,7 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
             match lookup_let_info(ctx, pre, last) {
                 .Some(li) => {
                     let l = ctx.type_env.lets[li.to_u64()]
-                    if ctx.contract_mode && l.ty.raw != taut_typecheck.NO_TYPE && (ctx.type_env.pool.kind(l.ty) is taut_typecheck.TypeKind.Fn { .. }) {
+                    if ctx.contract_mode && ty_contains_fn(ctx.type_env, l.ty) {
                         let lmn: str = mod_name_of_idx(ctx.type_env, l.mod_idx).to_owned()
                         let lsym_c: str = "_cLet$$${mangle_mod_prefix(lmn)}$$${l.name}"
                         ctx.out.push_str(qualify_mod_sym(ctx, l.mod_idx, lsym_c))
@@ -4795,7 +4809,7 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                         match lookup_let_info(ctx, pre, last) {
                             .Some(li) => {
                                 let l = ctx.type_env.lets[li.to_u64()]
-                                if ctx.contract_mode && l.ty.raw != taut_typecheck.NO_TYPE && (ctx.type_env.pool.kind(l.ty) is taut_typecheck.TypeKind.Fn { .. }) {
+                                if ctx.contract_mode && ty_contains_fn(ctx.type_env, l.ty) {
                                     let lmn: str = mod_name_of_idx(ctx.type_env, l.mod_idx).to_owned()
                                     let lsym_c: str = "_cLet$$${mangle_mod_prefix(lmn)}$$${l.name}"
                                     ctx.out.push_str(qualify_mod_sym(ctx, l.mod_idx, lsym_c))
@@ -7766,6 +7780,78 @@ fn ty_contains_domain_rec(
     }
     // Keep `ty.raw` permanently in `visiting` so shared DAGs run in O(|types|) instead of O(2^depth) (Astra #6)!
     found
+}
+
+fn ty_contains_fn_rec(
+    env: taut_typecheck.TypeEnv,
+    ty: taut_typecheck.TypeId,
+    mut seen: std.Set<u32>,
+) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE || seen.contains(ty.raw) { return false }
+    seen.insert(ty.raw)
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Fn { .. } => true,
+        taut_typecheck.TypeKind.Array { elem } => ty_contains_fn_rec(env, elem, mut seen),
+        taut_typecheck.TypeKind.Secret { inner } => ty_contains_fn_rec(env, inner, mut seen),
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if ty_contains_fn_rec(env, env.pool.id_at(elems, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_typecheck.TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                if ty_contains_fn_rec(env, env.pool.field_at(fields, i).ty, mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_typecheck.TypeKind.Struct { def, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_contains_fn_rec(env, env.pool.id_at(args, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            match env.struct_by_def.get_view(def.raw) {
+                .Some(si) => {
+                    let s = env.structs[si.to_owned().to_u64()]
+                    let fi: u64 = 0u64
+                    while fi < s.field_types.len() {
+                        if ty_contains_fn_rec(env, s.field_types[fi], mut seen) { return true }
+                        fi = fi + 1u64
+                    }
+                }
+                .None => {}
+            }
+            false
+        }
+        taut_typecheck.TypeKind.Adt { args, .. } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_contains_fn_rec(env, env.pool.id_at(args, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_typecheck.TypeKind.Opaque { args, .. } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_contains_fn_rec(env, env.pool.id_at(args, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+pub fn ty_contains_fn(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE { return false }
+    let seen: std.Set<u32> = std.Set.new()
+    ty_contains_fn_rec(env, ty, mut seen)
 }
 
 /// Fast-path predicate: returns `true` iff `ty` is or transitively contains a `Domain`.

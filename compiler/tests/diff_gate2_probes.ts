@@ -2374,6 +2374,67 @@ pub export fn caught(x: D) -> Int uses {} = {
     assertEq(m.cTwoLet!(5).value, 12, "cTwoLet must resolve P.Aa.b and Bb.b distinctly");
   });
 
+  // =========================================================================
+  // Section Y: #750 Opus 5.6 High Commit 67 Freeze Confirmation (B6 + bonuses)
+  // =========================================================================
+  add("c750/b6-self-leaf-and-unimported-root", async (b) => {
+    const proj = makeTempDir("c750-b6-");
+    mkdirSync(join(proj, "src/M"), { recursive: true });
+    mkdirSync(join(proj, "src/App"), { recursive: true });
+    writeFileSync(join(proj, "taut.toml"), `[package]\nname = "b6"\nversion = "0.1.0"\n`);
+    writeFileSync(join(proj, "src/Lib.tt"), `module Lib\nlevel L1\nrealm shared\npub fn add(n: Int) -> Int = { 0 - 999 }\npub fn ok(n: Int) -> Bool = { true }\npub let base: Int = 999\n`);
+    writeFileSync(join(proj, "src/M/Lib.tt"), `module M.Lib\nlevel L1\nrealm shared\npub fn add(n: Int) -> Int = { n + 1 }\npub fn ok(n: Int) -> Bool = { n > 100 }\npub let base: Int = 7\n`);
+    writeFileSync(join(proj, "src/App/Lib.tt"), `module App.Lib\nlevel L1\nrealm shared\nimport M.Lib\npub fn add(n: Int) -> Int = { 0 - 1 }\npub fn ok(n: Int) -> Bool = { true }\npub let base: Int = 88\npub export fn cAdd(n: Int) -> Int = { Lib.add(n: n) }\npub export fn cPipe(n: Int) -> Int = { n |> Lib.add }\npub export fn cLet(n: Int) -> Int = { Lib.base }\npub export fn cReq(n: Int) -> Int requires Lib.ok(n: n) = { n }\n`);
+    const outDir = join(proj, "out");
+    const br = runTautc(b, ["build", "--js", "--runtime-check-specs", "--out", outDir, proj]);
+    assert(br.signal === null && br.status === 0, `c750/b6 build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);
+    const m = (await import(`${pathToFileURL(join(outDir, "App.Lib.mjs")).href}?v=${Date.now()}-${seq++}`)) as Record<
+      string,
+      (n: number) => { ok: boolean; value?: number }
+    >;
+    assertEq(m.cAdd!(5).value, 6, "cAdd must resolve import M.Lib over self-leaf & unimported root Lib");
+    assertEq(m.cPipe!(5).value, 6, "cPipe must resolve import M.Lib");
+    assertEq(m.cLet!(5).value, 7, "cLet must resolve M.Lib.base");
+    assertEq(m.cReq!(5).ok, false, "cReq(5) must fail M.Lib.ok precondition");
+  });
+  add("c750/bonus-let-struct-fn-contract", (b) => {
+    const src = `module Opus750\nlevel L1\nrealm shared\npub struct Holder { f: fn(Int) -> Int }\nfn inc(x: Int) -> Int = { x + 1 }\nlet kk: Holder = Holder { f: inc }\npub export fn main(n: Int) -> Int requires (kk.f)(n + 1) > 5 = { n }\n`;
+    return run3WayCase(b, "c750/bonus-let-struct-fn-contract", src, "main", [vInt(10)], { isExport: true, specs: true });
+  });
+
+  // =========================================================================
+  // Section Z: #757 Astra 6.3 XHigh Commit 67 Freeze Confirmation (#2 / #5)
+  // =========================================================================
+  // Astra #2: top-level `let` initializer must flush `pending_stmts`
+  add("c757/a2-pipe-top-let", (b) => {
+    const src = `module PipeTop\nlevel L1\nrealm shared\nstruct K { f: fn(Int) -> Int }\nlet k: K = K { f: fn(x: Int) -> Int => x + 1 }\nlet offset: Int = 5 |> k.f\npub export fn main(n: Int) -> Int = { n + offset }\n`;
+    return run3WayCase(b, "c757/a2-pipe-top-let", src, "main", [vInt(10)], { isExport: true });
+  });
+  // Astra #5a: `pub let price: Decimal53(2) = 1.25d` exports formatted string `"1.25"` matching `.d.mts`
+  add("c757/a5-pub-let-money-egress", async (b) => {
+    const src = `module Money\nlevel L1\nrealm shared\npub let price: Decimal53(2) = 1.25d\npub export fn wrap(n: Int) -> Int = { n }\n`;
+    const outDir = makeTempDir("c757-money-");
+    const br = runTautc(b, ["build", "--js", "--stdin", "--out", outDir], src);
+    assert(br.signal === null && br.status === 0, `c757/money build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);
+    const mod = (await import(`${pathToFileURL(join(outDir, "Money.mjs")).href}?v=${Date.now()}-${seq++}`)) as { price: unknown };
+    assertEq(mod.price, "1.25", "pub let price: Decimal53(2) must export formatted string '1.25'");
+  });
+  // Astra #5b: `pub let item: Model.Item` imports `Item` in `Client.d.mts` & exports frozen plain object
+  add("c757/a5-pub-let-foreign-dts", async (b) => {
+    const proj = makeTempDir("c757-for-");
+    mkdirSync(join(proj, "src"), { recursive: true });
+    writeFileSync(join(proj, "taut.toml"), `[package]\nname = "forlet"\nversion = "0.1.0"\n`);
+    writeFileSync(join(proj, "src/Model.tt"), `module Model\nlevel L1\nrealm shared\npub struct Item { value: Int }\n`);
+    writeFileSync(join(proj, "src/Client.tt"), `module Client\nlevel L1\nrealm shared\nimport Model\npub let item: Model.Item = Model.Item { value: 7 }\n`);
+    const outDir = join(proj, "out");
+    const br = runTautc(b, ["build", "--js", "--out", outDir, proj]);
+    assert(br.signal === null && br.status === 0, `c757/foreign build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);
+    const dts = readFileSync(join(outDir, "Client.d.mts"), "utf8");
+    assert(dts.includes("export declare const item: Item;") || dts.includes("export declare const item: _imp_Model_Item;"), `Client.d.mts must declare imported Item type, got:\n${dts}`);
+    const mod = (await import(`${pathToFileURL(join(outDir, "Client.mjs")).href}?v=${Date.now()}-${seq++}`)) as { item: { value: number } };
+    assertEq(mod.item.value, 7, "Client.item.value == 7");
+  });
+
   return cases;
 }
 
