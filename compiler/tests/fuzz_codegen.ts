@@ -228,7 +228,7 @@ interface GenProg {
 function genProgram(idx: number, rng: Rng): GenProg {
   const modName = `Fuzz.P${idx}`;
   const hdr = `module ${modName}\nlevel L3\nrealm shared\nimport Core.Array\nimport Core.Decimal\n\n`;
-  const fam = idx % 43;
+  const fam = idx % 45;
 
   switch (fam) {
     case 0: {
@@ -878,7 +878,7 @@ pub export fn main(n: Int) -> Int
             : `${s2h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let y = match n { 9 => q, _ => if n > 5 { q } else { 5 }, }\n  if y == 5 { 1 } else { 2 }\n}\n`;
       return { family: "rec-spread-join-s2-r2s3", modName, src, args: [vInt(n)] };
     }
-    default: {
+    case 42: {
       // Generic HOF `um1` inside branches/generic args (R3/C80-6) & contextual `Array.map` inside `id` (C80-8)
       const n = rng.pick([3, 6]);
       const shape = rng.int(0, 4);
@@ -893,6 +893,38 @@ pub export fn main(n: Int) -> Int
               ? `${r3h}pub export fn main(n: Int) -> Int uses {} = {\n  let xs: Array(D) = id(v: Array.map([n], fn(i) => 11))\n  Array.len(xs)\n}\n`
               : `${r3h}pub export fn main(n: Int) -> Int uses {} = {\n  let xs: Array(D) = id(v: [n] |> Array.map(fn(i) => 11))\n  let yb: Array(B) = Array.map([n], fn(i) => 1)\n  Array.len(xs) + Array.len(yb)\n}\n`;
       return { family: "um1-map-ctx-r3-c806-c808", modName, src, args: [vInt(n)] };
+    }
+    case 43: {
+      // `Array.build` with `Int` & `D` builders (direct/piped pushes, readback — Opus C81 T1; helper `pu` covered 2-way in Section BN because Phase 0A rejects helper calls taking `ArrayBuilder`).
+      const n = rng.pick([3, 6]);
+      const shape = rng.int(0, 3);
+      const t1h = `${hdr}pub domain D = Int in 0..=10\n`;
+      const src = shape === 0
+        ? `${t1h}pub export fn main(n: Int) -> Int uses {} = {\n  let xs = Array.build(fn(b) => { ArrayBuilder.push(b, n)\n    ArrayBuilder.push(b, n + 1) })\n  Array.get(xs, 1)\n}\n`
+        : shape === 1
+          ? `${t1h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let xs: Array(D) = Array.build(fn(b) => { ArrayBuilder.push(b, q)\n    ArrayBuilder.push(b, q) })\n  Array.len(xs)\n}\n`
+          : shape === 2
+            ? `${t1h}pub export fn main(n: Int) -> Int uses {} = {\n  let xs = Array.build(fn(b) => { ArrayBuilder.push(b, n)\n    ArrayBuilder.push(b, n * 2) })\n  Array.get(xs, 0) + Array.get(xs, 1)\n}\n`
+            : `${t1h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let xs = Array.build(fn(b) => { ArrayBuilder.push(b, q)\n    ArrayBuilder.push(b, q + q) })\n  Array.len(xs)\n}\n`;
+      return { family: "builder-t1", modName, src, args: [vInt(n)] };
+    }
+    default: {
+      // Record spreads nested inside containers, blocks, `WR`, `Box`, and `if`/`match` branches (Opus C81 T2/T3/T6)
+      const n = rng.pick([3, 6]);
+      const shape = rng.int(0, 5);
+      const t2h = `${hdr}pub domain D = Int in 0..=10\npub struct RC { v: (D, Int) }\npub struct Box(a) { val: a }\npub type Wrap(a) = | W(a)\npub type WrapR(a) = | WR { f: a }\nfn id(v: a) -> a = v\n`;
+      const src = shape === 0
+        ? `${t2h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let x = id(v: WR { f: { ..r, a: q + q } })\n  1\n}\n`
+        : shape === 1
+          ? `${t2h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let r = { a: (q, 0), b: 1 }\n  let x = id(v: { ..r, a: (q + q, 1) })\n  if x.a.0 > D.max { 99 } else { 1 }\n}\n`
+          : shape === 2
+            ? `${t2h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let x = id(v: Box { val: { ..r, a: q + q } })\n  if x.val.a > D.max { 99 } else { 1 }\n}\n`
+            : shape === 3
+              ? `${t2h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let x = id(v: if n > 0 { { ..r, a: q + q } } else { r })\n  if x.a > D.max { 99 } else { 1 }\n}\n`
+              : shape === 4
+                ? `${t2h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let x = id(v: W(RC { v: (q + q, 1 / (n - n)) }))\n  1\n}\n`
+                : `${t2h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let x: WrapR(RC) = id(v: WR { f: RC { v: (q + q, 1 / (n - n)) } })\n  1\n}\n`;
+      return { family: "spread-nested-branches-t2t3t6", modName, src, args: [vInt(n)] };
     }
   }
 }

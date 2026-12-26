@@ -1774,7 +1774,7 @@ fn check_record_lit(
         ctx.hint_only = rec_hint_only
         let fty: TypeId = check_expr(mut ctx, fi.value, fhint_eff)
         ctx.hint_only = false
-        if spread_f_ty.raw != NO_TYPE && fty.raw != TY_ERROR.raw && !(ctx.env.pool.kind(fty) is TypeKind.Never) && !type_eq_strict(ctx.env.pool, spread_f_ty, fty) {
+        if !rec_hint_only && spread_f_ty.raw != NO_TYPE && fty.raw != TY_ERROR.raw && !(ctx.env.pool.kind(fty) is TypeKind.Never) && !type_eq_strict(ctx.env.pool, spread_f_ty, fty) {
             let _ = ctx.check_assign(spread_f_ty, fty, fi.span, "record_spread_override")
         }
         if !rec_hint_only && fhint.raw != NO_TYPE && fty.raw != fhint.raw && !contains_infer_var(ctx.env.pool, fhint) {
@@ -2114,18 +2114,21 @@ fn check_struct_lit(
         }
         return st_out
     }
-    // Check record-variant ADT constructor (`Node { left: ..., right: ... }` and qualified `A.Mk { x: n }`).
+    // Check record-variant ADT / Error constructor (`Node { ... }`, `A.Mk { ... }`, `E.Bad { ... }`).
     let rv_qual_segs: Vec<str> = split_dot_segs(pstr)
     let m: view ModuleEnv = ctx.env.modules[ctx.mod_idx.to_u64()]
     let rv_exp_adt_def: u32 = NO_TYPE
+    let rv_exp_err_def: u32 = NO_TYPE
     if _expected.raw != NO_TYPE {
         match ctx.env.pool.kind(_expected) {
             TypeKind.Adt { def: ed_r, .. } => { rv_exp_adt_def = ed_r.raw },
+            TypeKind.Error { def: eed_r } => { rv_exp_err_def = eed_r.raw },
             _ => {},
         }
     }
     let rv_match_count: u32 = 0u32
-    let rv_has_exp_match: bool = false
+    let rv_has_exp_adt_match: bool = false
+    let rv_has_exp_err_match: bool = false
     if rv_qual_segs.len() == 1u64 {
         let ai_c: u64 = 0u64
         while ai_c < m.adt_ids.len() {
@@ -2133,17 +2136,33 @@ fn check_struct_lit(
             let vi_c: u64 = 0u64
             while vi_c < ad_c.variants.len() {
                 let v_c: view VariantInfo = ad_c.variants[vi_c]
-                if v_c.name == pstr && v_c.is_record {
+                if v_c.name == pstr {
                     rv_match_count = rv_match_count + 1u32
-                    if rv_exp_adt_def != NO_TYPE && ad_c.def.raw == rv_exp_adt_def {
-                        rv_has_exp_match = true
+                    if v_c.is_record && rv_exp_adt_def != NO_TYPE && ad_c.def.raw == rv_exp_adt_def {
+                        rv_has_exp_adt_match = true
                     }
                 }
                 vi_c = vi_c + 1u64
             }
             ai_c = ai_c + 1u64
         }
-        if rv_match_count > 1u32 && !rv_has_exp_match {
+        let ei_c: u64 = 0u64
+        while ei_c < m.error_ids.len() {
+            let er_c: view ErrorInfo = ctx.env.errors[m.error_ids[ei_c].to_u64()]
+            let vi_c2: u64 = 0u64
+            while vi_c2 < er_c.variants.len() {
+                let v_c2: view VariantInfo = er_c.variants[vi_c2]
+                if v_c2.name == pstr {
+                    rv_match_count = rv_match_count + 1u32
+                    if v_c2.is_record && rv_exp_err_def != NO_TYPE && er_c.def.raw == rv_exp_err_def {
+                        rv_has_exp_err_match = true
+                    }
+                }
+                vi_c2 = vi_c2 + 1u64
+            }
+            ei_c = ei_c + 1u64
+        }
+        if rv_match_count > 1u32 && !rv_has_exp_adt_match && !rv_has_exp_err_match {
             ctx.diag("AmbiguousConstructor", sp, "Ambiguous bare constructor '${pstr}'; qualify with its declaring type name")
             return TY_ERROR
         }
@@ -2151,7 +2170,7 @@ fn check_struct_lit(
     let ai_r: u64 = 0u64
     while ai_r < m.adt_ids.len() {
         let ad: view AdtInfo = ctx.env.adts[m.adt_ids[ai_r].to_u64()]
-        if rv_qual_segs.len() == 1u64 && rv_match_count > 1u32 && ad.def.raw != rv_exp_adt_def {
+        if rv_qual_segs.len() == 1u64 && rv_match_count > 1u32 && (!rv_has_exp_adt_match || ad.def.raw != rv_exp_adt_def) {
             ai_r = ai_r + 1u64
             continue
         }
@@ -2183,7 +2202,7 @@ fn check_struct_lit(
                 while tpni < ad.type_params.len() { tp_names.push(ad.type_params[tpni].clone()); tpni = tpni + 1u64 }
                 let exp_subst: SubstMap = SubstMap.new()
                 let has_exp_subst: bool = false
-                if _expected.raw != NO_TYPE && rv_qual_segs.len() == 1u64 {
+                if _expected.raw != NO_TYPE && (rv_qual_segs.len() == 1u64 || !st_hint_only) {
                     match ctx.env.pool.kind(_expected) {
                         TypeKind.Adt { def: ed, args: ea, is_open: _ } => {
                             if ed.raw == adef.raw && ea.len.to_u64() == tp_names.len() {
@@ -2379,6 +2398,10 @@ fn check_struct_lit(
     let ei: u64 = 0u64
     while ei < m.error_ids.len() {
         let er: view ErrorInfo = ctx.env.errors[m.error_ids[ei].to_u64()]
+        if rv_qual_segs.len() == 1u64 && rv_match_count > 1u32 && (!rv_has_exp_err_match || er.def.raw != rv_exp_err_def) {
+            ei = ei + 1u64
+            continue
+        }
         let vi: u64 = 0u64
         while vi < er.variants.len() {
             let v: view VariantInfo = er.variants[vi]

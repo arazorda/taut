@@ -4111,6 +4111,165 @@ void bad; void badN;
     assertEq(jm.main(3).value, 7, "c802-pair-a17-q: value mismatch");
   });
 
+  // =========================================================================
+  // Section BM: #1138 Opus C81 T2, T3 (all 6 shapes), T6 (unann vs ann)
+  // =========================================================================
+  const C1138_HDR = `level L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub struct RC { v: (D, Int) }\npub struct Box(a) { val: a }\npub type Wrap(a) = | W(a)\npub type WrapR(a) = | WR { f: a }\nfn id(v: a) -> a = v\n`;
+  const C1138_3WAY: Array<[string, string, number]> = [
+    ["c1138/t2-wr-spread-oob", `module BM01\n${C1138_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let x = id(v: WR { f: { ..r, a: q + q } })\n  1\n}\n`, 6],
+    ["c1138/t3-1-tup-spread-oob", `module BM02\n${C1138_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: (q, 0), b: 1 }\n  let x = id(v: { ..r, a: (q + q, 1) })\n  if x.a.0 > D.max { 99 } else { 1 }\n}\n`, 6],
+    ["c1138/t3-2-rec-spread-oob", `module BM03\n${C1138_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: { c: q }, b: 1 }\n  let x = id(v: { ..r, a: { c: q + q } })\n  if x.a.c > D.max { 99 } else { 1 }\n}\n`, 6],
+    ["c1138/t3-3-blk-spread-oob", `module BM04\n${C1138_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let x = id(v: { let k = 1\n    { ..r, a: q + q } })\n  if x.a > D.max { 99 } else { 1 }\n}\n`, 6],
+    ["c1138/t3-4-box-spread-oob", `module BM05\n${C1138_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let x = id(v: Box { val: { ..r, a: q + q } })\n  if x.val.a > D.max { 99 } else { 1 }\n}\n`, 6],
+    ["c1138/t3-5-spread-oob-before-div0", `module BM06\n${C1138_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let x = id(v: { ..r, a: q + q, b: 1 / (n - n) })\n  1\n}\n`, 6],
+    ["c1138/t3-6-if-spread-ok99", `module BM07\n${C1138_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let x = id(v: if n > 0 { { ..r, a: q + q } } else { r })\n  if x.a > D.max { 99 } else { 1 }\n}\n`, 6],
+    ["c1138/t3-6-match-spread-ok99", `module BM08\n${C1138_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let x = id(v: match n { 6 => { ..r, a: q + q }, _ => r, })\n  if x.a > D.max { 99 } else { 1 }\n}\n`, 6],
+    ["c1138/t6-unann-box-oob", `module BM09\n${C1138_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let x = id(v: Box { val: RC { v: (q + q, 1 / (n - n)) } })\n  1\n}\n`, 6],
+    ["c1138/t6-unann-w-oob", `module BM10\n${C1138_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let x = id(v: W(RC { v: (q + q, 1 / (n - n)) }))\n  1\n}\n`, 6],
+    ["c1138/t6-unann-wr-oob", `module BM11\n${C1138_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let x = id(v: WR { f: RC { v: (q + q, 1 / (n - n)) } })\n  1\n}\n`, 6],
+    ["c1138/t6-ann-box-div0", `module BM12\n${C1138_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let x: Box(RC) = id(v: Box { val: RC { v: (q + q, 1 / (n - n)) } })\n  1\n}\n`, 6],
+    ["c1138/t6-ann-w-div0", `module BM13\n${C1138_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let x: Wrap(RC) = id(v: W(RC { v: (q + q, 1 / (n - n)) }))\n  1\n}\n`, 6],
+    ["c1138/t6-ann-wr-div0", `module BM14\n${C1138_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let x: WrapR(RC) = id(v: WR { f: RC { v: (q + q, 1 / (n - n)) } })\n  1\n}\n`, 6],
+  ];
+  for (const [id, src, arg] of C1138_3WAY) {
+    for (const specs of [false, true]) {
+      const tag = specs ? "specs" : "default";
+      add(`${id}-${tag}`, (b) => run3WayCase(b, `${id}-${tag}`, src, "main", [vInt(arg)], { isExport: true, specs }));
+    }
+  }
+
+  // =========================================================================
+  // Section BN: #1140 Opus C81 T1 (D-builder runtime narrowing) & T5
+  // =========================================================================
+  // T5: direct qualified generic record variant constructor (`ok: 1` 3-way)
+  for (const specs of [false, true]) {
+    const tag = specs ? "specs" : "default";
+    add(`c1140/t5-qual-rec-var-${tag}`, (b) =>
+      run3WayCase(
+        b,
+        `c1140/t5-qual-rec-var-${tag}`,
+        `module BN01\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub type A(a) = | Mk { x: a, y: Int }\npub export fn main(n: Int) -> Int = {\n  let z: A(D) = A.Mk { x: 5, y: 1 }\n  match z { Mk { y, .. } => y, }\n}\n`,
+        "main",
+        [vInt(3)],
+        { isExport: true, specs },
+      ),
+    );
+  }
+  // T1: 2-way `taut_interp` + `taut_js` (`pu` / `pu_d` / piped `b |> pu` — frozen Phase 0A rejects all helper calls taking `ArrayBuilder(...)`).
+  const C1140_2WAY: Array<[string, string, string, number, string, number]> = [
+    [
+      "c1140/t1-pu-d-99",
+      "BN02",
+      `module BN02\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\nfn pu(b: ArrayBuilder(a), v: a) -> () = ArrayBuilder.push(b, v)\npub export fn main(n: Int) -> Int = {\n  let xs = Array.build(fn(b) => { ArrayBuilder.push(b, D.from_int(n))\n    pu(b: b, v: 99) })\n  if Array.get(xs, 1) > D.max { 99 } else { 1 }\n}\n`,
+      3,
+      "DomainBoundViolation",
+      0,
+    ],
+    [
+      "c1140/t1-pipe-pu-d-99",
+      "BN03",
+      `module BN03\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\nfn pu(b: ArrayBuilder(a), v: a) -> () = ArrayBuilder.push(b, v)\npub export fn main(n: Int) -> Int = {\n  let xs = Array.build(fn(b) => { ArrayBuilder.push(b, D.from_int(n))\n    b |> pu(v: 99) })\n  if Array.get(xs, 1) > D.max { 99 } else { 1 }\n}\n`,
+      3,
+      "DomainBoundViolation",
+      0,
+    ],
+    [
+      "c1140/t1-pu-d-ok",
+      "BN04",
+      `module BN04\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\nfn pu(b: ArrayBuilder(a), v: a) -> () = ArrayBuilder.push(b, v)\npub export fn main(n: Int) -> Int = {\n  let xs = Array.build(fn(b) => { ArrayBuilder.push(b, D.from_int(n))\n    pu(b: b, v: 5) })\n  if Array.get(xs, 1) > D.max { 99 } else { 1 }\n}\n`,
+      3,
+      "",
+      1,
+    ],
+    [
+      "c1140/t1-pud-d-99",
+      "BN05",
+      `module BN05\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\nfn pud(b: ArrayBuilder(D), v: D) -> () = ArrayBuilder.push(b, v)\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let xs = Array.build(fn(b) => { ArrayBuilder.push(b, q)\n    pud(b: b, v: q + q) })\n  if Array.get(xs, 1) > D.max { 99 } else { 1 }\n}\n`,
+      6,
+      "DomainBoundViolation",
+      0,
+    ],
+  ];
+  for (const [id, modName, src, arg, expTrap, expVal] of C1140_2WAY) {
+    for (const specs of [false, true]) {
+      const tag = specs ? "specs" : "default";
+      add(`${id}-${tag}`, async (b) => {
+        const evFlags = ["__diff-eval", "--stdin", "--fn", `${modName}.main`, "--args", JSON.stringify([{ k: "Int", v: arg }])];
+        if (!specs) evFlags.push("--no-contracts");
+        const ev = spawnSync(b, evFlags, { input: src, encoding: "utf8" });
+        assertEq(ev.status, 0, `${id}-${tag}: __diff-eval failed`);
+        const evRes = JSON.parse(ev.stdout.trim()) as { status: string; kind?: string; value?: { v: string } };
+        if (expTrap) {
+          assertEq(evRes.status, "trap", `${id}-${tag}: interp status mismatch`);
+          assertEq(evRes.kind, expTrap, `${id}-${tag}: interp trap mismatch`);
+        } else {
+          assertEq(evRes.status, "ok", `${id}-${tag}: interp status mismatch`);
+          assertEq(evRes.value?.v, String(expVal), `${id}-${tag}: interp value mismatch`);
+        }
+        const outDir = mkdtempSync(join(tmpdir(), "taut_bn_"));
+        tempDirs.push(outDir);
+        const jsFlags = specs ? ["build", "--js", "--runtime-check-specs", "--stdin", "--out", outDir] : ["build", "--js", "--stdin", "--out", outDir];
+        const bp = spawnSync(b, jsFlags, { input: src, encoding: "utf8" });
+        assertEq(bp.status, 0, `${id}-${tag}: build --js failed: ${bp.stderr || bp.stdout}`);
+        const jm = (await import(pathToFileURL(join(outDir, `${modName}.mjs`)).href)) as { main: (x: number) => { ok: boolean; value: unknown } };
+        let caughtKind = "";
+        let retVal: unknown = null;
+        try { retVal = jm.main(arg); } catch (e) { caughtKind = (e as { kind?: string }).kind ?? String(e); }
+        assertEq(caughtKind, expTrap, `${id}-${tag}: JS trap mismatch`);
+        if (!expTrap) assertEq((retVal as { ok: boolean; value: unknown }).value, expVal, `${id}-${tag}: JS value mismatch`);
+      });
+    }
+  }
+
+  // =========================================================================
+  // Section BO: #1144 Astra C81 (C81-1, C81-3, C81-10) & Neon C81 (C81-2, C81-3, C81-5, C81-7)
+  // =========================================================================
+  const C1144_3WAY: Array<[string, string, number]> = [
+    ["c1144/c81-1-shared-mk-oob", `module BO01\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub type A = | Mk { x: Int }\npub type B = | Mk { x: D }\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let z: B = Mk { x: q + q }\n  match z { Mk { x } => if x > D.max { 99 } else { 1 }, }\n}\n`, 6],
+    ["c1144/c81-1-shared-mk-ok", `module BO02\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub type A = | Mk { x: Int }\npub type B = | Mk { x: D }\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let z: B = Mk { x: q + q }\n  match z { Mk { x } => if x > D.max { 99 } else { 1 }, }\n}\n`, 3],
+    ["c1144/c81-3-arr-get-oob", `module BO03\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let z: D = Array.get([q + q, q], 1)\n  1\n}\n`, 6],
+    ["c1144/c81-3-arr-get-div0", `module BO04\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let z: D = Array.get([q + q], 1 / (n - n))\n  1\n}\n`, 6],
+    ["c1144/c81-3-arr-get-idx2", `module BO05\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let z: D = Array.get([q + q], 2)\n  1\n}\n`, 6],
+    ["c1144/c81-10-dir-map-oob", `module BO06\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let z: Array(D) = Array.map([n, 0], fn(i) => if i == 0 { q + q } else { q / (q - q) })\n  Array.len(z)\n}\n`, 6],
+    ["c1144/c81-10-pipe-map-oob", `module BO07\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let z: Array(D) = [n, 0] |> Array.map(fn(i) => if i == 0 { q + q } else { q / (q - q) })\n  Array.len(z)\n}\n`, 6],
+    ["c1144/c81-10-id-dir-map-div0", `module BO08\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let z: Array(D) = id(v: Array.map([n, 0], fn(i) => if i == 0 { q / (q - q) } else { q + q }))\n  Array.len(z)\n}\n`, 6],
+    ["c1144/c81-10-id-pipe-map-div0", `module BO09\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let z: Array(D) = id(v: [n, 0] |> Array.map(fn(i) => if i == 0 { q / (q - q) } else { q + q }))\n  Array.len(z)\n}\n`, 6],
+    ["c1144/c81-5-p21-pipe-id-oob", `module BO10\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub struct RC { v: (D, Int) }\npub struct Box(a) { val: a }\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let y: Box(RC) = Box { val: RC { v: (q + q, 1 / (n - n)) } } |> id()\n  1\n}\n`, 6],
+    ["c1144/c81-3-neon-f2-rec-div0", `module BO11\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\nfn f2(x: a, y: D) -> Int = 1\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 0 }\n  f2(x: (1, { ..r, a: q + q, b: 1 / (n - n) }), y: 5)\n}\n`, 6],
+    ["c1144/c81-2-neon-box-spread-oob", `module BO12\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub struct RC { v: (D, Int) }\npub struct Box(a) { val: a }\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let b0 = Box { val: RC { v: (q, 1) } }\n  let y: Box(RC) = id(v: Box { ..b0, val: RC { v: (q + q, 1 / (n - n)) } })\n  1\n}\n`, 6],
+    ["c1144/c81-7-neon-qual-w-oob", `module BO13\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub struct RC { v: (D, Int) }\npub type Wrap(a) = | W(a)\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let y: Wrap(RC) = id(v: Wrap.W(RC { v: (q + q, 1 / (n - n)) }))\n  1\n}\n`, 6],
+  ];
+  for (const [id, src, arg] of C1144_3WAY) {
+    for (const specs of [false, true]) {
+      const tag = specs ? "specs" : "default";
+      add(`${id}-${tag}`, (b) => run3WayCase(b, `${id}-${tag}`, src, "main", [vInt(arg)], { isExport: true, specs }));
+    }
+  }
+  // #1154: Annotated bare error record variant resolves to exact error owner `BP01.F.Bad` (not `BP01.E.Bad`).
+  for (const specs of [false, true]) {
+    const tag = specs ? "specs" : "default";
+    add(`c1154/c8111-err-f-annotated-${tag}`, async (b) => {
+      const src = `module BP01\nlevel L1\nrealm shared\npub error E = | Bad { x: Int }\npub error F = | Bad { x: Int }\npub export fn main(n: Int) -> Int fails F = {\n  let z: F = Bad { x: n }\n  fail z\n}\n`;
+      const evFlags = ["__diff-eval", "--stdin", "--fn", "BP01.main", "--args", JSON.stringify([{ k: "Int", v: 5 }])];
+      if (!specs) evFlags.push("--no-contracts");
+      const ev = spawnSync(b, evFlags, { input: src, encoding: "utf8" });
+      assertEq(ev.status, 0, `c8111-err-f-annotated-${tag}: __diff-eval failed`);
+      const evRes = JSON.parse(ev.stdout.trim()) as { status: string; error?: { owner?: string; tag?: string } };
+      assertEq(evRes.status, "fail", `c8111-err-f-annotated-${tag}: interp status mismatch`);
+      assertEq(evRes.error?.owner, "BP01.F", `c8111-err-f-annotated-${tag}: interp owner mismatch`);
+      assertEq(evRes.error?.tag, "Bad", `c8111-err-f-annotated-${tag}: interp tag mismatch`);
+      const outDir = mkdtempSync(join(tmpdir(), "taut_bp_"));
+      tempDirs.push(outDir);
+      const jsFlags = specs ? ["build", "--js", "--runtime-check-specs", "--stdin", "--out", outDir] : ["build", "--js", "--stdin", "--out", outDir];
+      const bp = spawnSync(b, jsFlags, { input: src, encoding: "utf8" });
+      assertEq(bp.status, 0, `c8111-err-f-annotated-${tag}: build --js failed: ${bp.stderr || bp.stdout}`);
+      const jm = (await import(pathToFileURL(join(outDir, "BP01.mjs")).href)) as { main: (x: number) => { ok: boolean; error?: { kind?: string } } };
+      const r = jm.main(5);
+      assertEq(r.ok, false, `c8111-err-f-annotated-${tag}: JS ok mismatch`);
+      assertEq(r.error?.kind, "BP01.F.Bad", `c8111-err-f-annotated-${tag}: JS error kind mismatch`);
+    });
+  }
+
   return cases;
 }
 

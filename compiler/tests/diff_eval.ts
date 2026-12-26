@@ -5899,6 +5899,419 @@ pub export fn main(n: Int) -> Int = {
       expectStatus: "trap",
       expectTrapKind: "DomainBoundViolation",
     },
+
+    // --- C82 / #1136: Opus T2, T3 (all 6 shapes), T6 (unann vs ann) ---
+    {
+      id: "domain/c82-opus-t2-wr-rec-spread-bound",
+      group: "domain",
+      src: `module C82T2
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub type WrapR(a) = | WR { f: a }
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r = { a: q, b: 1 }
+  let x = id(v: WR { f: { ..r, a: q + q } })
+  match x { WR { f: g } => if g.a > D.max { 99 } else { 1 } }
+}
+`,
+      fn: "C82T2.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c82-opus-t3-1-tup-field-spread-bound",
+      group: "domain",
+      src: `module C82T3_1
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r = { a: (q, 0), b: 1 }
+  let x = id(v: { ..r, a: (q + q, 1) })
+  if x.a.0 > D.max { 99 } else { 1 }
+}
+`,
+      fn: "C82T3_1.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c82-opus-t3-2-rec-field-spread-bound",
+      group: "domain",
+      src: `module C82T3_2
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r = { a: { c: q }, b: 1 }
+  let x = id(v: { ..r, a: { c: q + q } })
+  if x.a.c > D.max { 99 } else { 1 }
+}
+`,
+      fn: "C82T3_2.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c82-opus-t3-3-block-spread-bound",
+      group: "domain",
+      src: `module C82T3_3
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r = { a: q, b: 1 }
+  let x = id(v: {
+    let k = 1
+    { ..r, a: q + q }
+  })
+  if x.a > D.max { 99 } else { 1 }
+}
+`,
+      fn: "C82T3_3.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c82-opus-t3-4-box-spread-bound",
+      group: "domain",
+      src: `module C82T3_4
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct Box(a) { val: a }
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r = { a: q, b: 1 }
+  let x = id(v: Box { val: { ..r, a: q + q } })
+  if x.val.a > D.max { 99 } else { 1 }
+}
+`,
+      fn: "C82T3_4.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c82-opus-t3-5-spread-before-div0",
+      group: "domain",
+      src: `module C82T3_5
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r = { a: q, b: 1 }
+  let x = id(v: { ..r, a: q + q, b: 1 / (n - n) })
+  if x.a > D.max { 99 } else { 1 }
+}
+`,
+      fn: "C82T3_5.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c82-opus-t3-6-if-spread-ok99",
+      group: "domain",
+      src: `module C82T3_6If
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r = { a: q, b: 1 }
+  let x = id(v: if n > 0 { { ..r, a: q + q } } else { r })
+  if x.a > D.max { 99 } else { 1 }
+}
+`,
+      fn: "C82T3_6If.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c82-opus-t3-6-match-spread-ok99",
+      group: "domain",
+      src: `module C82T3_6Match
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r = { a: q, b: 1 }
+  let x = id(v: match n { 0 => r, _ => { ..r, a: q + q }, })
+  if x.a > D.max { 99 } else { 1 }
+}
+`,
+      fn: "C82T3_6Match.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c82-opus-t6-unann-box-rc-bound",
+      group: "domain",
+      src: `module C82T6BoxUnann
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct RC { v: (D, Int) }
+pub struct Box(a) { val: a }
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let y = id(v: Box { val: RC { v: (q + q, 1 / (n - n)) } })
+  1
+}
+`,
+      fn: "C82T6BoxUnann.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c82-opus-t6-unann-w-rc-bound",
+      group: "domain",
+      src: `module C82T6WUnann
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct RC { v: (D, Int) }
+pub type Wrap(a) = | W(a)
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let y = id(v: W(RC { v: (q + q, 1 / (n - n)) }))
+  1
+}
+`,
+      fn: "C82T6WUnann.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c82-opus-t6-unann-wr-rc-bound",
+      group: "domain",
+      src: `module C82T6WrUnann
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct RC { v: (D, Int) }
+pub type WrapR(a) = | WR { f: a }
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let y = id(v: WR { f: RC { v: (q + q, 1 / (n - n)) } })
+  1
+}
+`,
+      fn: "C82T6WrUnann.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c82-opus-t6-ann-wr-rc-div0",
+      group: "domain",
+      src: `module C82T6WrAnn
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct RC { v: (D, Int) }
+pub type WrapR(a) = | WR { f: a }
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let y: WrapR(RC) = id(v: WR { f: RC { v: (q + q, 1 / (n - n)) } })
+  1
+}
+`,
+      fn: "C82T6WrAnn.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c82-astra-c81-10-pipe-map-id-div0",
+      group: "domain",
+      src: `module C82C81_10PipeMapIdDiv0
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let z: Array(D) = id(v: [n, 0] |> Array.map(fn(i) => if i == 0 { q / (q - q) } else { q + q }))
+  1
+}
+`,
+      fn: "C82C81_10PipeMapIdDiv0.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c82-astra-c81-10-pipe-map-oob-bound",
+      group: "domain",
+      src: `module C82C81_10PipeMapOob
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let z: Array(D) = id(v: [n, 0] |> Array.map(fn(i) => if i == 0 { q } else { q + q }))
+  1
+}
+`,
+      fn: "C82C81_10PipeMapOob.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c82-neon-p21-box-pipe-id-bound",
+      group: "domain",
+      src: `module C82NeonP21BoxPipeId
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct RC { v: (D, Int) }
+pub struct Box(a) { val: a }
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let y: Box(RC) = Box { val: RC { v: (q + q, 1 / (n - n)) } } |> id()
+  1
+}
+`,
+      fn: "C82NeonP21BoxPipeId.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c82-neon-c81-2-struct-spread-bound",
+      group: "domain",
+      src: `module C82NeonC81_2StructSpread
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct RC { v: (D, Int) }
+pub struct Box(a) { val: a }
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let b0 = Box { val: RC { v: (q, 1) } }
+  let y: Box(RC) = id(v: Box { ..b0, val: RC { v: (q + q, 1 / (n - n)) } })
+  1
+}
+`,
+      fn: "C82NeonC81_2StructSpread.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c82-neon-c81-7-qual-w-bound",
+      group: "domain",
+      src: `module C82NeonC81_7QualW
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct RC { v: (D, Int) }
+pub type Wrap(a) = | W(a)
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let y: Wrap(RC) = id(v: Wrap.W(RC { v: (q + q, 1 / (n - n)) }))
+  1
+}
+`,
+      fn: "C82NeonC81_7QualW.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c82-neon-c81-7-unqual-w-div0",
+      group: "domain",
+      src: `module C82NeonC81_7UnqualW
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct RC { v: (D, Int) }
+pub type Wrap(a) = | W(a)
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let y: Wrap(RC) = id(v: W(RC { v: (q + q, 1 / (n - n)) }))
+  1
+}
+`,
+      fn: "C82NeonC81_7UnqualW.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c82-astra-c81-1-mk-owner-match-ok",
+      group: "domain",
+      src: `module C82AstraC81_1Ok
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub type A = | Mk { x: Int }
+pub type B = | Mk { x: D }
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let z: B = Mk { x: q }
+  match z { Mk { x } => if x > 3 { 7 } else { 1 } }
+}
+`,
+      fn: "C82AstraC81_1Ok.main",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c82-astra-c81-1-mk-owner-oob-bound",
+      group: "domain",
+      src: `module C82AstraC81_1Oob
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub type A = | Mk { x: Int }
+pub type B = | Mk { x: D }
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let z: B = Mk { x: q + q }
+  match z { Mk { x } => if x > 3 { 7 } else { 1 } }
+}
+`,
+      fn: "C82AstraC81_1Oob.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
   ];
 }
 
