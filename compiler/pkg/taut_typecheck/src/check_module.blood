@@ -238,6 +238,63 @@ pub fn CheckCtx.has_import(ctx: CheckCtx, mod_name: view str) -> bool {
     false
 }
 
+fn collect_rigid_var_ids_rec(pool: TypePool, ty: TypeId, mut out: std.Set<u32>, mut seen: std.Set<u32>) {
+    if ty.raw == NO_TYPE || seen.contains(ty.raw) { return }
+    let _ = seen.insert(ty.raw)
+    match pool.kind(ty) {
+        TypeKind.TypeVar { id, is_infer } => {
+            if !is_infer { let _ = out.insert(id) }
+        },
+        TypeKind.Array { elem } => collect_rigid_var_ids_rec(pool, elem, mut out, mut seen),
+        TypeKind.ArrayBuilder { elem, .. } => collect_rigid_var_ids_rec(pool, elem, mut out, mut seen),
+        TypeKind.Secret { inner } => collect_rigid_var_ids_rec(pool, inner, mut out, mut seen),
+        TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                collect_rigid_var_ids_rec(pool, pool.id_at(elems, i), mut out, mut seen)
+                i = i + 1u32
+            }
+        },
+        TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                collect_rigid_var_ids_rec(pool, pool.field_at(fields, i).ty, mut out, mut seen)
+                i = i + 1u32
+            }
+        },
+        TypeKind.Struct { args, .. } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                collect_rigid_var_ids_rec(pool, pool.id_at(args, i), mut out, mut seen)
+                i = i + 1u32
+            }
+        },
+        TypeKind.Adt { args, .. } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                collect_rigid_var_ids_rec(pool, pool.id_at(args, i), mut out, mut seen)
+                i = i + 1u32
+            }
+        },
+        TypeKind.Opaque { args, .. } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                collect_rigid_var_ids_rec(pool, pool.id_at(args, i), mut out, mut seen)
+                i = i + 1u32
+            }
+        },
+        TypeKind.Fn { params, ret, .. } => {
+            let i: u32 = 0u32
+            while i < params.len {
+                collect_rigid_var_ids_rec(pool, pool.id_at(params, i), mut out, mut seen)
+                i = i + 1u32
+            }
+            collect_rigid_var_ids_rec(pool, ret, mut out, mut seen)
+        },
+        _ => {},
+    }
+}
+
 /// Checks whether a syntactic `TypeNode` maps to a nominal `Outcome` or `ArrayBuilder` helper
 /// for building `fn` types in `check_call` / `check_expr`.
 pub fn make_fn_type_from_info(mut env: TypeEnv, info: FnInfo) -> TypeId {
@@ -254,7 +311,32 @@ pub fn make_fn_type_from_info(mut env: TypeEnv, info: FnInfo) -> TypeId {
         uses_ids.push(sym.raw)
         ui = ui + 1u64
     }
-    env.pool.mk_fn(info.param_types.view_of(), info.ret_type, fails_ids.view_of(), uses_ids.view_of(), RegionSetId { raw: 0u32 })
+    let ret_ty: TypeId = info.ret_type
+    if info.where_var_names.len() == 0u64 {
+        let param_vars: std.Set<u32> = std.Set.new()
+        let pv_seen: std.Set<u32> = std.Set.new()
+        let pi: u64 = 0u64
+        while pi < info.param_types.len() {
+            collect_rigid_var_ids_rec(env.pool, info.param_types[pi], mut param_vars, mut pv_seen)
+            pi = pi + 1u64
+        }
+        let ret_vars: std.Set<u32> = std.Set.new()
+        let rv_seen: std.Set<u32> = std.Set.new()
+        collect_rigid_var_ids_rec(env.pool, info.ret_type, mut ret_vars, mut rv_seen)
+        let subst: SubstMap = SubstMap.new()
+        let has_ret_only: bool = false
+        for vid in ret_vars.items_view() {
+            let v: u32 = vid
+            if !param_vars.contains(v) {
+                subst.set(v, env.pool.mk_type_var("_fn_r", true))
+                has_ret_only = true
+            }
+        }
+        if has_ret_only {
+            ret_ty = substitute_ty(mut env.pool, ret_ty, subst)
+        }
+    }
+    env.pool.mk_fn(info.param_types.view_of(), ret_ty, fails_ids.view_of(), uses_ids.view_of(), RegionSetId { raw: 0u32 })
 }
 
 fn ty_contains_array_builder_rec(pool: TypePool, t: TypeId, mut seen: std.Set<u32>) -> bool {
@@ -321,6 +403,70 @@ fn ty_contains_array_builder_rec(pool: TypePool, t: TypeId, mut seen: std.Set<u3
         },
         _ => false,
     }
+}
+
+fn ty_contains_raw_array_builder_rec(pool: TypePool, t: TypeId, mut seen: std.Set<u32>) -> bool {
+    if t.raw == NO_TYPE || seen.contains(t.raw) { return false }
+    let _ = seen.insert(t.raw)
+    match pool.kind(t) {
+        TypeKind.ArrayBuilder { .. } => true,
+        TypeKind.Array { elem } => ty_contains_raw_array_builder_rec(pool, elem, mut seen),
+        TypeKind.Secret { inner } => ty_contains_raw_array_builder_rec(pool, inner, mut seen),
+        TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if ty_contains_raw_array_builder_rec(pool, pool.id_at(elems, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                if ty_contains_raw_array_builder_rec(pool, pool.field_at(fields, i).ty, mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Struct { def: _, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_contains_raw_array_builder_rec(pool, pool.id_at(args, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Adt { def: _, args, is_open: _ } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_contains_raw_array_builder_rec(pool, pool.id_at(args, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Opaque { def: _, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_contains_raw_array_builder_rec(pool, pool.id_at(args, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Fn { params, ret, fails: _, uses: _, regions: _ } => {
+            let i: u32 = 0u32
+            while i < params.len {
+                if ty_contains_raw_array_builder_rec(pool, pool.id_at(params, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            ty_contains_raw_array_builder_rec(pool, ret, mut seen)
+        },
+        _ => false,
+    }
+}
+
+fn ty_contains_raw_array_builder(pool: TypePool, t: TypeId) -> bool {
+    let seen: std.Set<u32> = std.Set.new()
+    ty_contains_raw_array_builder_rec(pool, t, mut seen)
 }
 
 fn ty_contains_array_builder(pool: TypePool, t: TypeId) -> bool {
@@ -955,20 +1101,16 @@ fn CheckCtx.check_assign_memo(
                                     TypeKind.Error { .. } => true,
                                     _ => false,
                                 }
-                                if !is_nom_act && (ty_contains_array_builder(ctx.env.pool, actual) || ty_contains_array_builder(ctx.env.pool, inst_base)) {
+                                // E2 / Opus Blocker 2: forbid opaque wrapping a raw `ArrayBuilder`
+                                // (`OneB`, `TwoB`), while allowing local non-escaping opaques
+                                // over closures/nominals (`CB`, `OF`, `OT`, `ORec`). Captured
+                                // regions are carried onto a fresh `TypeId` by `merge_reg_rec`
+                                // (never mutating `expected` in-place!).
+                                if !is_nom_act && (ty_contains_raw_array_builder(ctx.env.pool, actual) || ty_contains_raw_array_builder(ctx.env.pool, inst_base)) {
                                     let es_ab: str = format_type(ctx.env.pool, ctx.env.interner, expected)
                                     let as_ab: str = format_type(ctx.env.pool, ctx.env.interner, actual)
                                     ctx.diag("TypeMismatch", sp, "Type mismatch: expected '${es_ab}', got '${as_ab}'")
                                     return false
-                                }
-                                if is_nom_act {
-                                    let nom_ab_regs: RegionSetId = ctx.env.pool.union_regions(
-                                        collect_ty_regions(mut ctx.env.pool, actual),
-                                        collect_nominal_captured_regions(mut ctx.env.pool, actual),
-                                    )
-                                    if nom_ab_regs.raw != 0u32 {
-                                        ctx.env.pool.set_nominal_regions(expected, nom_ab_regs)
-                                    }
                                 }
                                 if type_eq_strict(ctx.env.pool, inst_base, actual)
                                     || (inst_base.raw == TY_TEXT.raw && actual.raw == TY_STATIC_TEXT.raw)

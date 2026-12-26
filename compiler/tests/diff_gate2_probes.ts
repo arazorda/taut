@@ -5243,6 +5243,134 @@ void bad; void badN;
     assertEq(jr.value, 17, `d4: JS expected 17`);
   });
 
+  // =========================================================================
+  // Section BY: Commit 88 (#1330–#1341) Neon E3a/§4, Opus B3/B4/Gap, Astra P0 #1/#2/#4/#5 & P1 #2
+  // =========================================================================
+  const C88_3WAY: Array<[string, string, number]> = [
+    [
+      "c1341/e3a-pipe-decbig-mul-int",
+      `module BY01\nlevel L1\nrealm shared\nimport Core.Decimal\npub export fn main(n: Int) -> Int = {\n  let a: DecimalBig(2) = 1.00d\n  let b: BigInt = 6\n  let z: DecimalBig(2) = a |> Decimal.mul_int(b)\n  if z == 6.00d { 1 } else { 0 }\n}\n`,
+      6,
+    ],
+    [
+      "c1341/e3a-pipe-decbig-mul",
+      `module BY02\nlevel L1\nrealm shared\nimport Core.Decimal\npub export fn main(n: Int) -> Int = {\n  let a: DecimalBig(2) = 1.00d\n  let b: DecimalBig(2) = 2.00d\n  let z: DecimalBig(2) = a |> Decimal.mul(b, to: 2, round: HalfEven)\n  if z == 2.00d { 1 } else { 0 }\n}\n`,
+      6,
+    ],
+    [
+      "c1341/e3a-pipe-decbig-div",
+      `module BY03\nlevel L1\nrealm shared\nimport Core.Decimal\npub export fn main(n: Int) -> Int = {\n  let a: DecimalBig(2) = 6.00d\n  let b: DecimalBig(2) = 3.00d\n  let z: DecimalBig(2) = a |> Decimal.div(divisor: b, to: 2, round: HalfEven)\n  if z == 2.00d { 1 } else { 0 }\n}\n`,
+      6,
+    ],
+    [
+      "c1341/s4-fc-text-all",
+      `module BY04\nlevel L1\nrealm shared\nimport Core.Text\npub export fn main(n: Int) -> Int = {\n  let f_e = Core.Text.is_empty\n  let f_16 = Core.Text.utf16_len\n  let f_8 = Core.Text.utf8_byte_len\n  let f_sc = Core.Text.scalar_count\n  let f_cs = Core.Text.compare_scalar\n  let f_cu = Core.Text.compare_utf16\n  let s = "𝄞"\n  let e_bit = if f_e("") { 10000 } else { 0 }\n  e_bit + f_16(s) * 1000 + f_8(s) * 100 + f_sc(s) * 10 + (f_cs("a", "b") + 1) + (f_cu("a", "b") + 1)\n}\n`,
+      6,
+    ],
+    [
+      "c1341/s4-fc-int-euclid",
+      `module BY05\nlevel L1\nrealm shared\nimport Core.Int\npub export fn main(n: Int) -> Int = {\n  let fd = Core.Int.div_euclid\n  let fr = Core.Int.rem_euclid\n  fd(-7, 3) * 10 + fr(-7, 3)\n}\n`,
+      6,
+    ],
+    [
+      "c1341/s4-fc-f64-total-cmp",
+      `module BY06\nlevel L1\nrealm shared\nimport Core.Float64\npub export fn main(n: Int) -> Int = {\n  let fc = Core.Float64.total_cmp\n  fc(-0.0, 0.0)\n}\n`,
+      6,
+    ],
+    [
+      "c1341/s4-consts-unqual",
+      `module BY07\nlevel L1\nrealm shared\nimport Core.Array\nimport Core.Int\nimport Core.Int32\npub export fn main(n: Int) -> Int = {\n  if Int.MIN < 0 && Int.MAX > 0 && Int32.MIN < 0 && Int32.MAX > 0 && Array.MAX_LEN == 4294967295 && Core.Int.MIN == Int.MIN && Core.Int.MAX == Int.MAX && Core.Int32.MIN == Int32.MIN && Core.Int32.MAX == Int32.MAX && Core.Array.MAX_LEN == Array.MAX_LEN { 1 } else { 0 }\n}\n`,
+      6,
+    ],
+    [
+      "c1341/b3-contains-tup-qq",
+      `module BY08\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if Array.contains([(q, q + q)], (q + q, q + q)) { 1 } else { 0 }\n}\n`,
+      6,
+    ],
+    [
+      "c1341/b3-contains-rec-qq",
+      `module BY09\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if Array.contains([{ a: q, b: q - q }], { a: q + q, b: q }) { 1 } else { 0 }\n}\n`,
+      6,
+    ],
+    [
+      "c1341/b3-contains-fold-ok",
+      `module BY10\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if Array.contains([q], Array.fold([1], init: q + q, step: fn(ac, x) => q)) { 1 } else { 0 }\n}\n`,
+      6,
+    ],
+    [
+      "c1341/b3-contains-tup-div0",
+      `module BY11\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if Array.contains([(q, 1)], (q + q, 1 / (n - n))) { 1 } else { 0 }\n}\n`,
+      6,
+    ],
+    [
+      "c1341/gap-arr-get-unannot",
+      `module BY12\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub type O(a) = | S(a) | N\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = Array.get([{ a: q, b: S(q + q) }, { a: q + q, b: N }], 0)\n  if r.a == q { 1 } else { 0 }\n}\n`,
+      6,
+    ],
+    [
+      "c1341/b4-eq-lhs-fold",
+      `module BY13\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if (Array.fold([1], init: q, step: fn(ac, x) => q + q), 1) == (q, 1) { 2 } else { 0 }\n}\n`,
+      6,
+    ],
+    [
+      "c1341/b4-arr-get-fold-oob",
+      `module BY14\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = Array.get([{ a: q - q, b: q - q }, Array.fold([1], init: { a: q, b: q }, step: fn(ac, x) => { a: q + q, b: q })], 1)\n  if r.a > 10 { 1 } else { 0 }\n}\n`,
+      6,
+    ],
+    [
+      "c1341/astra-p0-1-nested-len",
+      `module BY15\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let f: fn(Array(D)) -> Int = Array.get(Array.map([n], fn(i) => Array.len), 0)\n  f([q + q])\n}\n`,
+      6,
+    ],
+    [
+      "c1341/astra-p0-2-paren-contains",
+      `module BY16\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if (Array.contains)([q + q], q) { 1 } else { 7 }\n}\n`,
+      6,
+    ],
+    [
+      "c1341/astra-p0-2-spread-contains",
+      `module BY17\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { x: q, y: 1 }\n  if Array.contains([{ ..r, x: q + q }], { ..r, x: q + q }) { 1 } else { 0 }\n}\n`,
+      6,
+    ],
+    [
+      "c1341/astra-p0-4-tryprop-eq",
+      `module BY18\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub error E = | Boom\nfn val(v: a) -> a fails { E } = v\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { x: q, y: 1 }\n  if r == (try { val(v: { ..r, x: q + q })? } catch { Boom => r, }) { 1 } else { 7 }\n}\n`,
+      6,
+    ],
+    [
+      "c1341/astra-p1-2-pipe-fold-op",
+      `module BY19\nlevel L1\nrealm shared\nimport Core.Array\npub opaque type Pos = Int\n  invariant self > 0\nfn mk_p(n: Int) -> Pos = n\npub export fn main(n: Int) -> Int = {\n  let p = mk_p(n: n)\n  if ({ x: n }) == ([n] |> Array.fold(init: { x: p }, step: fn(a, i) => a)) { 1 } else { 7 }\n}\n`,
+      6,
+    ],
+  ];
+  for (const [id, src, arg] of C88_3WAY) {
+    for (const specs of [false, true]) {
+      const tag = specs ? "specs" : "default";
+      add(`${id}-${tag}`, (b) => run3WayCase(b, `${id}-${tag}`, src, "main", [vInt(arg)], { isExport: true, specs }));
+    }
+  }
+  // Astra P0 #5: user-defined `module Array` & `module Int` must not be shadowed by Core builtins.
+  add("c1341/astra-p0-5-user-mod-shadow", async (b) => {
+    const projDir = makeTempDir("c1341-p0-5-");
+    writeFileSync(join(projDir, "taut.toml"), `[project]\nname = "c1341p05"\n`);
+    mkdirSync(join(projDir, "src"), { recursive: true });
+    writeFileSync(join(projDir, "src", "Array.tt"), `module Array\nlevel L1\nrealm shared\npub fn contains(xs: Array(Int), x: Int) -> Int = 99\n`);
+    writeFileSync(join(projDir, "src", "Int.tt"), `module Int\nlevel L1\nrealm shared\npub fn div_euclid(a: Int, b: Int) -> Int = 77\n`);
+    writeFileSync(join(projDir, "src", "Main.tt"), `module Main\nlevel L1\nrealm shared\nimport Array\nimport Int\npub export fn main(n: Int) -> Int = {\n  let f: fn(Array(Int), Int) -> Int = Array.contains\n  let g: fn(Int, Int) -> Int = Int.div_euclid\n  f([n], n) * 100 + g(n, 2) + Array.contains(xs: [n], x: n) + Int.div_euclid(a: n, b: 2)\n}\n`);
+    const ir = runTautc(b, ["__diff-eval", projDir, "--fn", "Main.main", "--args", JSON.stringify([oracleToTagged(vInt(6))])], undefined);
+    assertEq(ir.status, 0, `p0-5: __diff-eval failed: ${ir.stderr || ir.stdout}`);
+    const ij = JSON.parse(ir.stdout.trim()) as EvalOutcome;
+    assertEq(ij.status, "ok", `p0-5: interp expected ok, got ${JSON.stringify(ij)}`);
+    assertEq(JSON.stringify(ij.value), JSON.stringify(oracleToTagged(vInt(10153))), `p0-5: interp expected 10153`);
+    const outDir = makeTempDir("c1341-p0-5-js-");
+    const br = runTautc(b, ["build", "--js", "--no-cache", projDir, "--out", outDir], undefined);
+    assertEq(br.status, 0, `p0-5: build --js failed: ${br.stderr || br.stdout}`);
+    const jm = (await import(pathToFileURL(join(outDir, "Main.mjs")).href)) as Record<string, (...a: unknown[]) => { ok: boolean; value: unknown }>;
+    const jr = jm.main!(6);
+    assertEq(jr.ok, true, `p0-5: JS expected ok`);
+    assertEq(jr.value, 10153, `p0-5: JS expected 10153`);
+  });
+
   return cases;
 }
 

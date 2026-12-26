@@ -984,6 +984,44 @@ fn interp_subst_ty(
 
 fn Interp.coerce_val_to_ty(mut rt: Interp, val_id: ValId, ty: taut_typecheck.TypeId) -> ValId fails { InterpTrap } {
     if ty.raw == taut_typecheck.NO_TYPE { return val_id }
+    // Astra P0 #1: propagate resolved `Fn` param types onto first-class stdlib builtin closures
+    // flowing through `Array.get([Array.len], 0)` / `Array.get(Array.map(..., Array.len), 0)` etc.
+    if !rt.in_contract {
+        match rt.vp.vals[val_id.raw.to_u64()] {
+            Value.Closure { info_idx } => {
+                let bn_len: u64 = rt.vp.closures[info_idx.to_u64()].builtin_name.len()
+                if bn_len > 0u64 && rt.vp.closures[info_idx.to_u64()].builtin_name != "ArrayBuilder.push" {
+                    match rt.env.pool.kind(ty) {
+                        taut_typecheck.TypeKind.Fn { params, .. } => {
+                            if params.len > 0u32 && !ty_has_typevar(rt.env.pool, ty, 0u32) {
+                                let new_pts: Vec<taut_typecheck.TypeId> = Vec.with_capacity(params.len.to_u64())
+                                let pi: u32 = 0u32
+                                while pi < params.len {
+                                    new_pts.push(rt.env.pool.id_at(params, pi))
+                                    pi = pi + 1u32
+                                }
+                                let old_bn: str = rt.vp.closures[info_idx.to_u64()].builtin_name.clone()
+                                let info = ClosureInfo {
+                                    mod_idx: 0u32,
+                                    fn_idx: 0u32,
+                                    is_lambda: false,
+                                    params: Vec.new(),
+                                    param_tys: new_pts,
+                                    ret_ty: taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE },
+                                    body: CoreId { raw: NO_CORE },
+                                    env_id: NO_VAL,
+                                    builtin_name: old_bn,
+                                }
+                                return rt.vp.mk_closure(move info)
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
     let is_op: bool = match rt.vp.vals[val_id.raw.to_u64()] {
         Value.Opaque { .. } => true,
         _ => false,
@@ -1782,7 +1820,7 @@ fn Interp.call_closure_with_ret(
         if found_dot {
             let bns: view str = bn[0u64..dot_pos]
             let bfn: view str = bn[(dot_pos + 1u64)..bn.len()]
-            let eff_args: Vec<ValId> = if !rt.in_contract && bns == "Array" && rt.vp.closures[cl_idx.to_u64()].param_tys.len() > 0u64 {
+            let eff_args: Vec<ValId> = if !rt.in_contract && (bns == "Array" || bns == "Text" || bns == "Int" || bns == "Float64") && rt.vp.closures[cl_idx.to_u64()].param_tys.len() > 0u64 {
                 let ca_out: Vec<ValId> = Vec.with_capacity(args.len())
                 let ai: u64 = 0u64
                 while ai < args.len() {
@@ -2515,13 +2553,14 @@ fn Interp.eval_field_on(mut rt: Interp, base_v: ValId, field: view str) -> ValId
 }
 
 fn Interp.resolve_named_const(mut rt: Interp, ns: view str, mem: view str) -> Option<ValId> {
-    if ns == "RoundingMode" {
+    let eff_ns: view str = if ns.starts_with("Core.") { ns[5u64..ns.len()] } else { ns }
+    if eff_ns == "RoundingMode" {
         if mem == "HalfEven" { return .Some(rt.vp.mk_rounding_mode(taut_base.RoundingMode.HalfEven)) }
         if mem == "Floor" { return .Some(rt.vp.mk_rounding_mode(taut_base.RoundingMode.Floor)) }
         if mem == "Ceil" { return .Some(rt.vp.mk_rounding_mode(taut_base.RoundingMode.Ceil)) }
         if mem == "Trunc" { return .Some(rt.vp.mk_rounding_mode(taut_base.RoundingMode.Trunc)) }
     }
-    if ns == "Int32" {
+    if eff_ns == "Int32" {
         if mem == "MIN" {
             return .Some(if rt.in_contract { rt.vp.mk_math_int(taut_base.BigInt.from_i64(-2147483648i64)) } else { rt.vp.mk_int32(-2147483648i64) })
         }
@@ -2529,7 +2568,7 @@ fn Interp.resolve_named_const(mut rt: Interp, ns: view str, mem: view str) -> Op
             return .Some(if rt.in_contract { rt.vp.mk_math_int(taut_base.BigInt.from_i64(2147483647i64)) } else { rt.vp.mk_int32(2147483647i64) })
         }
     }
-    if ns == "Int" {
+    if eff_ns == "Int" {
         if mem == "MIN" {
             return .Some(if rt.in_contract { rt.vp.mk_math_int(taut_base.BigInt.from_i64(-9007199254740991i64)) } else { rt.vp.mk_int(-9007199254740991i64) })
         }
@@ -2537,7 +2576,7 @@ fn Interp.resolve_named_const(mut rt: Interp, ns: view str, mem: view str) -> Op
             return .Some(if rt.in_contract { rt.vp.mk_math_int(taut_base.BigInt.from_i64(9007199254740991i64)) } else { rt.vp.mk_int(9007199254740991i64) })
         }
     }
-    if ns == "Array" && mem == "MAX_LEN" {
+    if eff_ns == "Array" && mem == "MAX_LEN" {
         return .Some(if rt.in_contract { rt.vp.mk_math_int(taut_base.BigInt.from_i64(4294967295i64)) } else { rt.vp.mk_int(4294967295i64) })
     }
     // Domain `.min` / `.max` / `.zero`
@@ -3225,6 +3264,14 @@ fn Interp.eval_hof(
         if exp_ty.raw != taut_typecheck.NO_TYPE && (eff_acc_ty.raw == taut_typecheck.NO_TYPE || ty_has_unnarrowed(rt.env.pool, eff_acc_ty, 0u32)) {
             eff_acc_ty = exp_ty
         }
+        // Opus Blocker 4: if `eff_acc_ty` is still unnarrowed (e.g. `Array.fold` under outer `==` or `Array.get`),
+        // honor a narrower static `init` type (e.g. `init: q` / `init: { a: q, b: q }`) for `step` narrowing.
+        if !rt.in_contract && (eff_acc_ty.raw == taut_typecheck.NO_TYPE || ty_has_unnarrowed(rt.env.pool, eff_acc_ty, 0u32)) && ie.raw != NO_CORE && ie.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
+            let init_sty = rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[ie.raw.to_u64()]
+            if init_sty.raw != taut_typecheck.NO_TYPE && !ty_has_typevar(rt.env.pool, init_sty, 0u32) && !ty_has_unnarrowed(rt.env.pool, init_sty, 0u32) {
+                eff_acc_ty = init_sty
+            }
+        }
         acc = rt.coerce_val_to_ty(acc, eff_acc_ty)?
         let arr_r: ValRange = match rt.vp.vals[arr_val.raw.to_u64()] {
             Value.Array { elems } => elems,
@@ -3239,6 +3286,7 @@ fn Interp.eval_hof(
             let ca: Vec<ValId> = Vec.new()
             ca.push(acc)
             ca.push(rt.vp.id_at(arr_r, i))
+            rt.in_generic_arg_hint = false
             let rs = rt.call_closure_with_ret(cl_idx, ca, eff_acc_ty)?
             if rs.kind != 0u8 { return rs }
             let rs = rt.narrow_closure_call_ret(rs, se, taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE })?
@@ -3838,22 +3886,35 @@ fn Interp.eval_field_arm(mut rt: Interp, field_expr_id: CoreId, exp_ty: taut_typ
                 },
                 .None => {},
             }
-            // Neon B6 / Astra P1 #3 / Neon D3: first-class `Array.*` builtin function values
-            // (`Array.map([[1, 2], [n]], Array.len)`, `let f = Array.len`, `Array.contains`),
+            // Neon B6 / Astra P1 #3 / Neon D3 / Commit 88 §4: first-class stdlib builtin function values
+            // (`Array.*`, `Text.*`, `Int.{div_euclid,rem_euclid}`, `Float64.total_cmp`),
             // preserving expected/resolved `Fn` param types so domain args narrow before builtin dispatch.
-            if (name == "Array" || name == "Core.Array") && (field == "len" || field == "get" || field == "set" || field == "push" || field == "concat" || field == "slice" || field == "map" || field == "count_by" || field == "all" || field == "contains") {
+            let fc_bns: view str = if name.starts_with("Core.") { name[5u64..name.len()] } else { name }
+            let is_fc_builtin: bool = (fc_bns == "Array" && (field == "len" || field == "get" || field == "set" || field == "push" || field == "concat" || field == "slice" || field == "map" || field == "count_by" || field == "all" || field == "contains"))
+                || (fc_bns == "Text" && (field == "is_empty" || field == "utf16_len" || field == "utf8_byte_len" || field == "scalar_count" || field == "compare_scalar" || field == "compare_utf16"))
+                || (fc_bns == "Int" && (field == "div_euclid" || field == "rem_euclid"))
+                || (fc_bns == "Float64" && field == "total_cmp")
+            if is_fc_builtin {
                 let pts_fn: Vec<taut_typecheck.TypeId> = Vec.new()
                 if !rt.in_contract {
-                    let fn_ty: taut_typecheck.TypeId = if field_expr_id.raw != NO_CORE && field_expr_id.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
-                        rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[field_expr_id.raw.to_u64()]
-                    } else {
-                        taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
-                    }
+                    let fn_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
                     if exp_ty.raw != taut_typecheck.NO_TYPE {
                         match rt.env.pool.kind(exp_ty) {
                             taut_typecheck.TypeKind.Fn { .. } => { fn_ty = exp_ty },
                             _ => {},
                         }
+                    }
+                    if fn_ty.raw == taut_typecheck.NO_TYPE && field_expr_id.raw != NO_CORE {
+                        let rec_exp_ty = rt.modules[rt.cur_mod_idx.to_u64()].expr_expected_ty_at(field_expr_id)
+                        if rec_exp_ty.raw != taut_typecheck.NO_TYPE {
+                            match rt.env.pool.kind(rec_exp_ty) {
+                                taut_typecheck.TypeKind.Fn { .. } => { fn_ty = rec_exp_ty },
+                                _ => {},
+                            }
+                        }
+                    }
+                    if fn_ty.raw == taut_typecheck.NO_TYPE && field_expr_id.raw != NO_CORE && field_expr_id.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
+                        fn_ty = rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[field_expr_id.raw.to_u64()]
                     }
                     if fn_ty.raw != taut_typecheck.NO_TYPE {
                         match rt.env.pool.kind(fn_ty) {
@@ -3877,7 +3938,7 @@ fn Interp.eval_field_arm(mut rt: Interp, field_expr_id: CoreId, exp_ty: taut_typ
                     ret_ty: taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE },
                     body: CoreId { raw: NO_CORE },
                     env_id: NO_VAL,
-                    builtin_name: "Array.${field}",
+                    builtin_name: "${fc_bns}.${field}",
                 }
                 return sig_ok(rt.vp.mk_closure(move info))
             }
@@ -4576,14 +4637,15 @@ fn Interp.eval_expr_inner(
             if segs.len() >= 2u64 {
                 let ns: str = segs[0u64].clone()
                 let mem: view str = segs[segs.len() - 1u64]
-                match rt.resolve_named_const(ns, mem) { .Some(v) => return sig_ok(v), .None => {} }
-                // Cross-module path (`Mod.Sub.item`)
+                // Cross-module path (`Mod.Sub.item` / `Core.Int.MAX` / `Core.Array.MAX_LEN`)
                 let mod_path: str = ns.clone()
                 let pi: u64 = 1u64
                 while pi + 1u64 < segs.len() {
                     mod_path = "${mod_path}.${segs[pi]}"
                     pi = pi + 1u64
                 }
+                match rt.resolve_named_const(mod_path, mem) { .Some(v) => return sig_ok(v), .None => {} }
+                match rt.resolve_named_const(ns, mem) { .Some(v) => return sig_ok(v), .None => {} }
                 match rt.resolve_mod_idx(mod_path) {
                     .Some(tmod) => {
                         match rt.modules[tmod.to_u64()].find_let(mem) {
@@ -6260,6 +6322,7 @@ fn Interp.eval_call_core(
                         let b_pns: Vec<str> = Vec.new()
                         let b_pts: Vec<taut_typecheck.TypeId> = Vec.new()
                         let builder_push_elem = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+                        let contains_tys: Vec<taut_typecheck.TypeId> = Vec.new()
                         if ns == "Array" && field == "get" && !rt.in_contract && !cur_gh && exp_ty.raw != taut_typecheck.NO_TYPE && ty_has_narrowed_domain(rt.env.pool, exp_ty, 0u32) {
                             let no_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
                             b_pns.push("xs"); b_pns.push("")
@@ -6298,12 +6361,11 @@ fn Interp.eval_call_core(
                                 }
                             }
                         } else if ns == "Array" && field == "contains" && !rt.in_contract {
-                            b_pns.push("xs"); b_pns.push("value")
                             match rt.lookup_inst_params(call_expr_id) {
                                 .Some(ip) => {
                                     if ip.len() >= 2u64 {
-                                        b_pts.push(ip[0u64])
-                                        b_pts.push(ip[1u64])
+                                        contains_tys.push(ip[0u64])
+                                        contains_tys.push(ip[1u64])
                                     }
                                 },
                                 .None => {},
@@ -6377,7 +6439,45 @@ fn Interp.eval_call_core(
                                 eff_args_r = CoreRange { start: args_r.start + 1u32, len: args_r.len - 1u32 }
                             }
                         }
-                        let (aborted, ab_sig, vals) = if builder_push_elem.raw != taut_typecheck.NO_TYPE && eff_args_r.len == (if eff_has_lhs { 1u32 } else { 2u32 }) {
+                        let (aborted, ab_sig, vals) = if contains_tys.len() == 2u64 && eff_args_r.len == (if eff_has_lhs { 1u32 } else { 2u32 }) {
+                            // Opus Blocker 3: evaluate BOTH `Array.contains` args with `in_generic_arg_hint = true,
+                            // pending_expect_ty = NO_TYPE`, then coerce completed values against `call_inst_params`.
+                            let cv: Vec<ValId> = Vec.with_capacity(2u64)
+                            if eff_has_lhs {
+                                let c0 = rt.coerce_val_to_ty(eff_lhs_val, contains_tys[0u64])?
+                                cv.push(c0)
+                                let a0: CoreCallArg = rt.modules[rt.cur_mod_idx.to_u64()].args[eff_args_r.start.to_u64()].clone()
+                                rt.in_generic_arg_hint = true
+                                rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+                                let s1 = rt.eval_expr(a0.value, env_id, false)?
+                                rt.in_generic_arg_hint = false
+                                rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+                                if s1.kind != 0u8 { return s1 }
+                                let c1 = rt.coerce_val_to_ty(s1.val, contains_tys[1u64])?
+                                cv.push(c1)
+                                (false, sig_ok(V_UNIT), cv)
+                            } else {
+                                let a0: CoreCallArg = rt.modules[rt.cur_mod_idx.to_u64()].args[eff_args_r.start.to_u64()].clone()
+                                let a1: CoreCallArg = rt.modules[rt.cur_mod_idx.to_u64()].args[(eff_args_r.start + 1u32).to_u64()].clone()
+                                rt.in_generic_arg_hint = true
+                                rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+                                let s0 = rt.eval_expr(a0.value, env_id, false)?
+                                rt.in_generic_arg_hint = false
+                                rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+                                if s0.kind != 0u8 { return s0 }
+                                let c0 = rt.coerce_val_to_ty(s0.val, contains_tys[0u64])?
+                                cv.push(c0)
+                                rt.in_generic_arg_hint = true
+                                rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+                                let s1 = rt.eval_expr(a1.value, env_id, false)?
+                                rt.in_generic_arg_hint = false
+                                rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+                                if s1.kind != 0u8 { return s1 }
+                                let c1 = rt.coerce_val_to_ty(s1.val, contains_tys[1u64])?
+                                cv.push(c1)
+                                (false, sig_ok(V_UNIT), cv)
+                            }
+                        } else if builder_push_elem.raw != taut_typecheck.NO_TYPE && eff_args_r.len == (if eff_has_lhs { 1u32 } else { 2u32 }) {
                             // Neon C83-4 / Monster Audit Bug B: evaluate `ArrayBuilder.push`'s `value`
                             // with `in_generic_arg_hint = true, pending_expect_ty = NO_TYPE` (matching Phase 0A
                             // `typecheck.ts:6396`, `unnarrowedHint`), then coerce the completed value against

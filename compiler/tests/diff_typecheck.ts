@@ -8631,6 +8631,551 @@ pub export fn wrap(n: Int) -> Int = {
     { ok: false, code: "TypeMismatch" },
   );
 
+  // --- Commit 88 (#1330 Neon E1-E5 + §4 & #1333 Opus Blockers 1-4) ---
+  add(
+    "region/c88-e1-exploita1-if-adt-escape-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+pub type E = | F(fn(Int) -> ()) | V(Int)
+pub export fn wrap(n: Int) -> () = {
+  let _xs = Array.build(fn(outer) => {
+    let _ys = Array.build(fn(inner) => {
+      let e = if n > 0 { E.F(fn(x) => inner.push(x)) } else { E.V(1) }
+      outer.push(e)
+    })
+    ()
+  })
+  ()
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "region/c88-e2-exploitb1-unwrap-escape-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+pub struct WrapF { f: fn(Int) -> () }
+pub opaque type OF = WrapF
+pub export fn wrap() -> () = {
+  let _xs = Array.build(fn(outer) => {
+    let _ys = Array.build(fn(inner) => {
+      let w: OF = WrapF { f: fn(x) => inner.push(x) }
+      let u: WrapF = w
+      outer.push(u)
+    })
+    ()
+  })
+  ()
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "region/c88-e2-ot-local-ok",
+    "region",
+    wrapMod(`
+import Core.Array
+pub struct WrapF { f: fn(Int) -> () }
+pub opaque type OT = (WrapF, Int)
+pub export fn wrap() -> Int = {
+  let _xs = Array.build(fn(inner) => {
+    let w: OT = (WrapF { f: fn(x) => inner.push(x) }, 1)
+    let _ = w
+    ()
+  })
+  0
+}
+`),
+    { ok: true },
+  );
+  add(
+    "region/c88-e2-ot-escape-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+pub struct WrapF { f: fn(Int) -> () }
+pub opaque type OT = (WrapF, Int)
+pub export fn wrap() -> () = {
+  let _xs = Array.build(fn(outer) => {
+    let _ys = Array.build(fn(inner) => {
+      let w: OT = (WrapF { f: fn(x) => inner.push(x) }, 1)
+      outer.push(w)
+    })
+    ()
+  })
+  ()
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "region/c88-e2-orec-local-ok",
+    "region",
+    wrapMod(`
+import Core.Array
+pub struct WrapF { f: fn(Int) -> () }
+pub opaque type ORec = { w: WrapF }
+pub export fn wrap() -> Int = {
+  let _xs = Array.build(fn(inner) => {
+    let w: ORec = { w: WrapF { f: fn(x) => inner.push(x) } }
+    let _ = w
+    ()
+  })
+  0
+}
+`),
+    { ok: true },
+  );
+  add(
+    "region/c88-e2-orec-escape-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+pub struct WrapF { f: fn(Int) -> () }
+pub opaque type ORec = { w: WrapF }
+pub export fn wrap() -> () = {
+  let _xs = Array.build(fn(outer) => {
+    let _ys = Array.build(fn(inner) => {
+      let w: ORec = { w: WrapF { f: fn(x) => inner.push(x) } }
+      outer.push(w)
+    })
+    ()
+  })
+  ()
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "region/c88-e2-c1p-pure-f2-ok",
+    "region",
+    wrapMod(`
+import Core.Array
+pub struct WrapF { f: fn(Int) -> () }
+pub opaque type OF = WrapF
+pub export fn wrap() -> () = {
+  let _xs = Array.build(fn(outer) => {
+    let _ys = Array.build(fn(inner) => {
+      let w: OF = WrapF { f: fn(x) => inner.push(x) }
+      let _ = w
+      ()
+    })
+    let f2: OF = WrapF { f: fn(_x) => () }
+    outer.push(f2)
+  })
+  ()
+}
+`),
+    { ok: true },
+  );
+  add(
+    "region/c88-opus1-annotated-if-escape-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+pub type AB = | HB(ArrayBuilder(Int)) | NB
+pub export fn wrap(n: Int) -> () = {
+  let _xs = Array.build(fn(outer) => {
+    let _ys = Array.build(fn(inner) => {
+      let w: AB = if n > 0 { AB.HB(inner) } else { AB.NB }
+      outer.push(w)
+    })
+    ()
+  })
+  ()
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "region/c88-opus1-annotated-if-reversed-escape-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+pub type AB = | HB(ArrayBuilder(Int)) | NB
+pub export fn wrap(n: Int) -> () = {
+  let _xs = Array.build(fn(outer) => {
+    let _ys = Array.build(fn(inner) => {
+      let w: AB = if n > 0 { AB.NB } else { AB.HB(inner) }
+      outer.push(w)
+    })
+    ()
+  })
+  ()
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "region/c88-opus1-match-nested-adt-escape-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+pub type O(a) = | S(a) | N
+pub export fn wrap() -> () = {
+  let _xs = Array.build(fn(outer) => {
+    let _ys = Array.build(fn(inner) => {
+      let w: O(ArrayBuilder(Int)) = match O.S(O.S(inner)) {
+        O.S(t) => t,
+        O.N => O.N,
+      }
+      outer.push(w)
+    })
+    ()
+  })
+  ()
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c88-e3a-pipe-decbig-mul-div-ok",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+pub export fn wrap(a: DecimalBig(2), b: DecimalBig(2), n: BigInt) -> DecimalBig(2) = {
+  let p = a |> Decimal.mul(b, to: 2, round: HalfEven)
+  let q = p |> Decimal.div(divisor: b, to: 2, round: HalfEven)
+  q |> Decimal.mul_int(n)
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c88-e3a-pipe-mix-dec53-decbig-reject",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+pub export fn wrap(a: Decimal53(2), b: DecimalBig(2)) -> DecimalBig(2) =
+  a |> Decimal.mul(b, to: 2, round: HalfEven)
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c88-e3a-direct-mix-dec53-decbig-reject",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+pub export fn wrap(a: Decimal53(2), b: DecimalBig(2)) -> DecimalBig(2) =
+  Decimal.mul(a, b, to: 2, round: HalfEven)
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c88-e3b-dmul-named-arg-reject",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+pub export fn wrap(a: Decimal53(2), n: Int) -> Decimal53(2) =
+  Decimal.mul_int(a, n: n)
+`),
+    { ok: false, code: "ArgumentOrderOrLabelMismatch" },
+  );
+  add(
+    "domain/c88-e3b-pipe-dmul-named-arg-reject",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+pub export fn wrap(a: Decimal53(2), n: Int) -> Decimal53(2) =
+  a |> Decimal.mul_int(n: n)
+`),
+    { ok: false, code: "ArgumentOrderOrLabelMismatch" },
+  );
+  add(
+    "domain/c88-e3b-dmul-try-domain-reject",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+domain Qty = Int in 1..=10
+error E = | Bad
+fn g(q: Qty) -> Qty fails { E } = q
+pub export fn wrap(a: Decimal53(2), q: Qty) -> Decimal53(2) fails { E } =
+  Decimal.mul_int(a, try g(q: q) catch { E.Bad => q })
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "domain/c88-e3b-pipe-dmul-try-domain-reject",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+domain Qty = Int in 1..=10
+error E = | Bad
+fn g(q: Qty) -> Qty fails { E } = q
+pub export fn wrap(a: Decimal53(2), q: Qty) -> Decimal53(2) fails { E } =
+  a |> Decimal.mul_int(try g(q: q) catch { E.Bad => q })
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "domain/c88-e4-map-nested-call-rec-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+domain Pos = Int in 1..=10
+fn id(v: { x: Int }) -> { x: Int } = v
+pub export fn wrap(p: Pos) -> Array({ x: Int }) =
+  Array.map([1], fn(_i) => id(v: { x: p }))
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "domain/c88-e4-map-nested-eq-rec-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+domain Pos = Int in 1..=10
+pub export fn wrap(p: Pos) -> Array(Bool) =
+  Array.map([1], fn(_i) => ({ x: 1 }) == ({ x: p }))
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c88-e4-map-nested-let-rec-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+domain Pos = Int in 1..=10
+fn id(v: { x: Int }) -> { x: Int } = v
+pub export fn wrap(p: Pos) -> Array({ x: Int }) =
+  Array.map([1], fn(_i) => {
+    let r: { x: Int } = id(v: { x: p })
+    r
+  })
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "domain/c88-e4-id-map-direct-rec-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+domain Pos = Int in 1..=10
+fn id(v: Array({ x: Int, d: Pos })) -> Array({ x: Int, d: Pos }) = v
+pub export fn wrap(n: Int, p: Int, q: Pos) -> Array({ x: Int, d: Pos }) =
+  id(v: Array.map([n], fn(_i) => { x: p, d: q }))
+`),
+    { ok: true },
+  );
+  add(
+    "type/c88-e5-contains-fc-opaque-elem-reject",
+    "type",
+    wrapMod(`
+import Core.Array
+pub opaque type O = Int
+pub export fn wrap() -> Int = {
+  let g: fn(Array(O), Int) -> Bool = Array.contains
+  let _ = g
+  0
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "type/c88-e5-contains-fc-opaque-val-reject",
+    "type",
+    wrapMod(`
+import Core.Array
+pub opaque type O = Int
+pub export fn wrap() -> Int = {
+  let g: fn(Array(Int), O) -> Bool = Array.contains
+  let _ = g
+  0
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "type/c88-e5-contains-fc-opaque-ret-reject",
+    "type",
+    wrapMod(`
+import Core.Array
+pub opaque type OBool = Bool
+pub export fn wrap() -> Int = {
+  let g: fn(Array(Int), Int) -> OBool = Array.contains
+  let _ = g
+  0
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "stdlib/c88-s4-fc-stdlib-fns-ok",
+    "stdlib",
+    wrapMod(`
+import Core.Text
+import Core.Int
+import Core.Float64
+pub export fn wrap() -> Int = {
+  let f1: fn(Text) -> Int = Text.utf16_len
+  let f2: fn(Text) -> Int = Core.Text.utf8_byte_len
+  let f3: fn(Text) -> Int = Text.scalar_count
+  let f4: fn(Text, Text) -> Int = Text.compare_scalar
+  let f5: fn(Text, Text) -> Int = Text.compare_utf16
+  let f6: fn(Int, Int) -> Int = Int.div_euclid
+  let f7: fn(Int, Int) -> Int = Core.Int.rem_euclid
+  let f8: fn(Float64, Float64) -> Int = Float64.total_cmp
+  let _ = (f1, f2, f3, f4, f5, f6, f7, f8)
+  0
+}
+`),
+    { ok: true },
+  );
+  add(
+    "stdlib/c88-s4-core-consts-ok",
+    "stdlib",
+    wrapMod(`
+import Core.Int
+import Core.Int32
+import Core.Array
+pub export fn wrap() -> Int = {
+  let a: Int = Core.Int.MIN
+  let b: Int = Core.Int.MAX
+  let c: Int32 = Core.Int32.MIN
+  let d: Int32 = Core.Int32.MAX
+  let e: Int = Core.Array.MAX_LEN
+  let _ = (a, b, c, d, e)
+  0
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c88-opus3-contains-none-some-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub type O(a) = | N | S(a)
+pub export fn wrap(n: Int) -> Bool = Array.contains([O.N], O.S(n))
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c88-opus3-contains-dom-lit-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+domain Pos = Int in 1..=10
+pub export fn wrap(x: Pos) -> Bool = Array.contains([x], 12)
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c88-opus3-eq-dom-id-reject",
+    "domain",
+    wrapMod(`
+domain Pos = Int in 1..=10
+fn id(v: Int) -> Int = v
+pub export fn wrap(x: Pos) -> Bool = x == id(v: 1)
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "domain/c88-astra-paren-contains-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+domain Pos = Int in 1..=10
+pub export fn wrap(q: Pos) -> Bool = (Array.contains)([q + q], q)
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c88-astra-contains-labeled-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub export fn wrap(n: Int) -> Bool = Array.contains([n], x: n)
+`),
+    { ok: false, code: "ArgumentOrderOrLabelMismatch" },
+  );
+  add(
+    "domain/c88-astra-pipe-fold-op-p-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub opaque type P = Int
+pub export fn wrap(n: Int, p: P) -> Bool =
+  ({ x: n }) == ([n] |> Array.fold(init: { x: p }, step: fn(a, _i) => a))
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c88-astra-pipe-fold-op-lhs-p-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub opaque type P = Int
+pub export fn wrap(n: Int, p: P) -> Bool =
+  ({ x: p }) == ([n] |> Array.fold(init: { x: n }, step: fn(a, _i) => a))
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c88-astra-dmul-user-fn-ok",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+domain Qty = Int in 1..=10
+fn g(n: Int) -> Qty = Qty.from_int(n)
+pub export fn wrap(a: Decimal53(2), n: Int) -> Decimal53(2) =
+  Decimal.mul_int(a, g(n: n))
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c88-astra-dmul-arr-get-reject",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+import Core.Array
+domain Qty = Int in 1..=10
+pub export fn wrap(a: Decimal53(2), q: Qty) -> Decimal53(2) =
+  Decimal.mul_int(a, Array.get([q], 0))
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "domain/c88-astra-dmul-pipe-get-reject",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+import Core.Array
+domain Qty = Int in 1..=10
+pub export fn wrap(a: Decimal53(2), n: Int) -> Decimal53(2) =
+  Decimal.mul_int(a, [Qty.from_int(n)] |> Array.get(0))
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "unify/c88-rev-447213-blk-boom-ok",
+    "unify",
+    `module Test.Int
+level L3
+realm shared
+pub error E =
+  | A
+pub fn boom() -> a fails E = { fail A }
+pub fn f() -> Int fails E = { { boom }()? }
+`,
+    { ok: true },
+  );
+  add(
+    "unify/c88-rev-447213-blk-boom-where-reject",
+    "unify",
+    `module Test.Int
+level L3
+realm shared
+pub error E =
+  | A
+pub fn boom() -> a where a: Eq fails E = { fail A }
+pub fn f() -> Int fails E = { { boom }()? }
+`,
+    { ok: false, code: "TypeMismatch" },
+  );
+
   return cases;
 }
 

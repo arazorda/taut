@@ -840,6 +840,40 @@ fn resolve_mod_idx_js(env: taut_typecheck.TypeEnv, cur_mod_idx: u32, mod_prefix:
     find_mod_idx(env, mod_prefix)
 }
 
+fn is_user_mod_prefix_js(ctx: JsEmitCtx, pre: view str) -> bool {
+    if pre.starts_with("Core.") { return false }
+    if ctx.mod_idx.to_u64() >= ctx.type_env.modules.len() { return false }
+    let cm = ctx.type_env.modules[ctx.mod_idx.to_u64()]
+    // (1) Exact match among direct imports (e.g. `import Array` vs `import Core.Array`).
+    let ii: u64 = 0u64
+    while ii < cm.imports.len() {
+        let imp = cm.imports[ii]
+        if imp == pre {
+            return !imp.starts_with("Core.")
+        }
+        ii = ii + 1u64
+    }
+    // (2) Leaf-name match among direct imports (e.g. `import Core.Array` -> false, `import Foo.Array` -> true).
+    let ij: u64 = 0u64
+    while ij < cm.imports.len() {
+        let imp = cm.imports[ij]
+        if mod_leaf_name(imp) == pre {
+            return !imp.starts_with("Core.")
+        }
+        ij = ij + 1u64
+    }
+    // (3) Current module's own exact full name.
+    if cm.name == pre {
+        return !cm.name.starts_with("Core.")
+    }
+    false
+}
+
+fn is_user_mod_sym_js(ctx: JsEmitCtx, pre: view str, name: view str) -> bool {
+    if !is_user_mod_prefix_js(ctx, pre) { return false }
+    !(lookup_fn_info(ctx, pre, name) is .None) || !(lookup_let_info(ctx, pre, name) is .None)
+}
+
 fn lookup_domain_by_name(ctx: JsEmitCtx, name: view str) -> Option<u32> {
     match split_last_dot(name) {
         .Some((mod_pre, dom_nm)) => {
@@ -3707,12 +3741,19 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                 }
             }
             if pre == "Int" || pre == "Core.Int" {
-                if last == "MIN" { ctx.out.push_str("-9007199254740991"); return }
-                if last == "MAX" { ctx.out.push_str("9007199254740991"); return }
+                if !is_user_mod_sym_js(ctx, pre, last) {
+                    if last == "MIN" { ctx.out.push_str("-9007199254740991"); return }
+                    if last == "MAX" { ctx.out.push_str("9007199254740991"); return }
+                }
             }
             if pre == "Int32" || pre == "Core.Int32" {
-                if last == "MIN" { ctx.out.push_str("-2147483648"); return }
-                if last == "MAX" { ctx.out.push_str("2147483647"); return }
+                if !is_user_mod_sym_js(ctx, pre, last) {
+                    if last == "MIN" { ctx.out.push_str("-2147483648"); return }
+                    if last == "MAX" { ctx.out.push_str("2147483647"); return }
+                }
+            }
+            if pre == "Array" || pre == "Core.Array" {
+                if last == "MAX_LEN" && !is_user_mod_sym_js(ctx, pre, last) { ctx.out.push_str("4294967295"); return }
             }
             let et_p = ctx.expr_ty(expr_id)
             let path_ty_h = if et_p.raw != taut_typecheck.NO_TYPE && ((ctx.type_env.pool.kind(unwrap_rep_ty(ctx.type_env, et_p)) is taut_typecheck.TypeKind.Adt { .. }) || (ctx.type_env.pool.kind(unwrap_rep_ty(ctx.type_env, et_p)) is taut_typecheck.TypeKind.Error { .. })) {
@@ -3836,8 +3877,15 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
             } else {
                 js_no_type()
             }
-            let arr_ho = cur_ho_expr || exp_ty_in.raw == taut_typecheck.NO_TYPE || ctx.expr_is_hint_only(expr_id)
-            if !cur_defer_cn && !ctx.expr_is_hint_only(expr_id) && ids.len() >= 1u64 && ty_needs_cbv_narrow_rec(ctx.type_env, elem_ty, 0u32) {
+            let any_el_ho: bool = false
+            let eh_i: u64 = 0u64
+            while eh_i < ids.len() {
+                if ctx.expr_is_hint_only(ids[eh_i]) { any_el_ho = true; break }
+                eh_i = eh_i + 1u64
+            }
+            let arr_ho = cur_ho_expr || exp_ty_in.raw == taut_typecheck.NO_TYPE || ctx.expr_is_hint_only(expr_id) || any_el_ho
+            let arr_skip_cbv = cur_defer_cn || cur_ho_expr || ctx.expr_is_hint_only(expr_id) || any_el_ho
+            if !arr_skip_cbv && ids.len() >= 1u64 && ty_needs_cbv_narrow_rec(ctx.type_env, elem_ty, 0u32) {
                 let etys: Vec<taut_typecheck.TypeId> = Vec.with_capacity(ids.len())
                 let ei: u64 = 0u64
                 while ei < ids.len() {
@@ -5542,16 +5590,24 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                         }
                     }
                     if pre == "Int" || pre == "Core.Int" {
-                        if last == "MIN" { ctx.out.push_str("-9007199254740991"); return }
-                        if last == "MAX" { ctx.out.push_str("9007199254740991"); return }
+                        if !is_user_mod_sym_js(ctx, pre, last) {
+                            if last == "MIN" { ctx.out.push_str("-9007199254740991"); return }
+                            if last == "MAX" { ctx.out.push_str("9007199254740991"); return }
+                        }
                     }
                     if pre == "Int32" || pre == "Core.Int32" {
-                        if last == "MIN" { ctx.out.push_str("-2147483648"); return }
-                        if last == "MAX" { ctx.out.push_str("2147483647"); return }
+                        if !is_user_mod_sym_js(ctx, pre, last) {
+                            if last == "MIN" { ctx.out.push_str("-2147483648"); return }
+                            if last == "MAX" { ctx.out.push_str("2147483647"); return }
+                        }
                     }
-                    // Bare first-class `Core.Array.*` builtin function values (`B6` / `D3`).
-                    if (pre == "Array" || pre == "Core.Array") && (ctx.lookup_local_idx(pre) is .None) {
-                        let arr_fn_sym: str = if last == "len" { "_arrLen" }
+                    if pre == "Array" || pre == "Core.Array" {
+                        if last == "MAX_LEN" && !is_user_mod_sym_js(ctx, pre, last) { ctx.out.push_str("4294967295"); return }
+                    }
+                    // Bare first-class stdlib builtin function values (`B6` / `D3` / C88 / Astra P0 #5).
+                    if (ctx.lookup_local_idx(pre) is .None) && !is_user_mod_sym_js(ctx, pre, last) {
+                        let stdlib_fn_sym: str = if pre == "Array" || pre == "Core.Array" {
+                            if last == "len" { "_arrLen" }
                             else if last == "get" { if ctx.contract_mode { "_cArrGet" } else { "_arrGet" } }
                             else if last == "set" { if ctx.contract_mode { "_cArrSet" } else { "_arrSet" } }
                             else if last == "push" { "_arrPush" }
@@ -5563,7 +5619,25 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                             else if last == "any" { "_arrAny" }
                             else if last == "contains" { "_arrContains" }
                             else { "" }
-                        if !arr_fn_sym.is_empty() {
+                        } else if pre == "Text" || pre == "Core.Text" {
+                            if last == "is_empty" { "_textIsEmpty" }
+                            else if last == "utf16_len" { "_textUtf16Len" }
+                            else if last == "utf8_byte_len" { "_textUtf8ByteLen" }
+                            else if last == "scalar_count" { "_textScalarCount" }
+                            else if last == "compare_scalar" { "_textCompareScalar" }
+                            else if last == "compare_utf16" { "_textCompareUtf16" }
+                            else { "" }
+                        } else if pre == "Int" || pre == "Core.Int" {
+                            if last == "div_euclid" { if ctx.contract_mode { "_cIntDivEuclid" } else { "_i53DivEuclid" } }
+                            else if last == "rem_euclid" { if ctx.contract_mode { "_cIntRemEuclid" } else { "_i53RemEuclid" } }
+                            else { "" }
+                        } else if pre == "Float64" || pre == "Core.Float64" {
+                            if last == "total_cmp" { "_float64TotalCmp" }
+                            else { "" }
+                        } else {
+                            ""
+                        }
+                        if !stdlib_fn_sym.is_empty() {
                             if !ctx.contract_mode {
                                 let t_exp = if exp_ty_in.raw != taut_typecheck.NO_TYPE { unwrap_rep_ty(ctx.type_env, exp_ty_in) } else { js_no_type() }
                                 let t_rec = {
@@ -5571,10 +5645,16 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                                     if r0.raw != taut_typecheck.NO_TYPE { unwrap_rep_ty(ctx.type_env, r0) } else { js_no_type() }
                                 }
                                 let t_expr = unwrap_rep_ty(ctx.type_env, ctx.expr_ty(expr_id))
-                                let eff_fn_ty = if t_exp.raw != taut_typecheck.NO_TYPE && (ctx.type_env.pool.kind(t_exp) is taut_typecheck.TypeKind.Fn { .. }) {
+                                let eff_fn_ty = if t_rec.raw != taut_typecheck.NO_TYPE && (ctx.type_env.pool.kind(t_rec) is taut_typecheck.TypeKind.Fn { .. }) && ty_contains_domain(ctx.type_env, t_rec) {
+                                    t_rec
+                                } else if t_exp.raw != taut_typecheck.NO_TYPE && (ctx.type_env.pool.kind(t_exp) is taut_typecheck.TypeKind.Fn { .. }) && ty_contains_domain(ctx.type_env, t_exp) {
                                     t_exp
+                                } else if t_expr.raw != taut_typecheck.NO_TYPE && (ctx.type_env.pool.kind(t_expr) is taut_typecheck.TypeKind.Fn { .. }) && ty_contains_domain(ctx.type_env, t_expr) {
+                                    t_expr
                                 } else if t_rec.raw != taut_typecheck.NO_TYPE && (ctx.type_env.pool.kind(t_rec) is taut_typecheck.TypeKind.Fn { .. }) {
                                     t_rec
+                                } else if t_exp.raw != taut_typecheck.NO_TYPE && (ctx.type_env.pool.kind(t_exp) is taut_typecheck.TypeKind.Fn { .. }) {
+                                    t_exp
                                 } else {
                                     t_expr
                                 }
@@ -5614,7 +5694,7 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                                                     if !p_njs[j_w].is_empty() { ctx.out.push_str(p_njs[j_w]) }
                                                     j_w = j_w + 1u64
                                                 }
-                                                ctx.out.push_str("return ${arr_fn_sym}(")
+                                                ctx.out.push_str("return ${stdlib_fn_sym}(")
                                                 j_w = 0u64
                                                 while j_w < p_tmps.len() {
                                                     if j_w > 0u64 { ctx.out.push_str(", ") }
@@ -5629,7 +5709,7 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                                     }
                                 }
                             }
-                            ctx.out.push_str(arr_fn_sym)
+                            ctx.out.push_str(stdlib_fn_sym)
                             return
                         }
                     }
@@ -6666,7 +6746,7 @@ fn emit_pipe_js(mut ctx: JsEmitCtx, left: u32, right: u32, pipe_expr_id: u32, ex
                         }
                         .None => {}
                     }
-                    if ctx.lookup_local_idx(pre) is .None {
+                    if (ctx.lookup_local_idx(pre) is .None) && !is_user_mod_sym_js(ctx, pre, fn_name) {
                         let one_arg: Vec<u32> = Vec.with_capacity(1u64)
                         one_arg.push(left)
                         let saved_pl_b = ctx.cur_pipe_left
@@ -7659,12 +7739,13 @@ fn emit_call_js(
     match field_chain_parts(ctx.ast, eff_callee) {
         .Some((pre, fn_name)) => {
             let mod_ns: view str = if pre.starts_with("Core.") { pre[5u64..] } else { pre }
-            if mod_ns == "Decimal" && (fn_name == "mul" || fn_name == "div" || fn_name == "rescale") {
+            let is_um_call: bool = is_user_mod_sym_js(ctx, pre, fn_name)
+            if !is_um_call && mod_ns == "Decimal" && (fn_name == "mul" || fn_name == "div" || fn_name == "rescale") {
                 if emit_decimal_op_js(mut ctx, fn_name, args, pipe_left) {
                     return
                 }
             }
-            if mod_ns == "Array" && fn_name == "get" && arg_ids.len() == 2u64 {
+            if !is_um_call && mod_ns == "Array" && fn_name == "get" && arg_ids.len() == 2u64 {
                 let eff_exp_ag = if exp_ty_in.raw != taut_typecheck.NO_TYPE { exp_ty_in } else { ctx.expr_recorded_expected(call_expr_id) }
                 let ag_ho = cur_defer_call || ctx.expr_is_hint_only(call_expr_id)
                 if !ctx.contract_mode && !ag_ho && eff_exp_ag.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, eff_exp_ag) {
@@ -7708,7 +7789,7 @@ fn emit_call_js(
                     return
                 }
             }
-            if mod_ns == "Array" && fn_name == "map" && arg_ids.len() == 2u64 && !cur_defer_call {
+            if !is_um_call && mod_ns == "Array" && fn_name == "map" && arg_ids.len() == 2u64 && !cur_defer_call {
                 let map_ret_elem: taut_typecheck.TypeId = {
                     let mt_in = if exp_ty_in.raw != taut_typecheck.NO_TYPE {
                         exp_ty_in
@@ -7747,7 +7828,7 @@ fn emit_call_js(
                     return
                 }
             }
-            if mod_ns == "Array" && fn_name == "fold" {
+            if !is_um_call && mod_ns == "Array" && fn_name == "fold" {
                 if ctx.runtime_check_specs {
                     if emit_array_fold_with_inv(mut ctx, call_expr_id, args, pipe_left) {
                         return
@@ -7757,7 +7838,7 @@ fn emit_call_js(
                     return
                 }
             }
-            if emit_builtin_call(mut ctx, pre, fn_name, arg_ids.view_of(), call_expr_id) {
+            if !is_um_call && emit_builtin_call(mut ctx, pre, fn_name, arg_ids.view_of(), call_expr_id) {
                 return
             }
             // Check Domain constructor (`Usd.from_int(x)`, `Usd.from_decimal(x)`).
@@ -8867,7 +8948,76 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
                 match ctx.type_env.lookup_call_inst_params(ctx.mod_idx, call_expr_id) {
                     .Some(inst_p) => {
                         if inst_p.len() >= 2u64 && (ty_contains_domain(ctx.type_env, inst_p[0]) || ty_contains_domain(ctx.type_env, inst_p[1])) {
-                            emit_generic_fn_call_cbv(mut ctx, "_arrContains(", arg_ids, inst_p.view_of(), ")")
+                            let has_dom_0 = ty_contains_domain(ctx.type_env, inst_p[0])
+                            let has_dom_1 = ty_contains_domain(ctx.type_env, inst_p[1])
+                            let any_try_c = !ctx.in_contract && (expr_has_fail_or_try(ctx.ast, arg_ids[0]) || expr_has_fail_or_try(ctx.ast, arg_ids[1]))
+                            let t0_c = ctx.fresh_tmp()
+                            let t1_c = ctx.fresh_tmp()
+                            let saved_ea_c = ctx.cur_expected_ty
+                            let saved_dcn_c = ctx.defer_compound_narrow
+                            let saved_ho_c = ctx.in_hint_only
+                            if any_try_c {
+                                ctx.cur_expected_ty = js_no_type()
+                                ctx.defer_compound_narrow = true
+                                ctx.in_hint_only = true
+                                let v0_c = capture_expr_js(mut ctx, arg_ids[0])
+                                ctx.in_hint_only = saved_ho_c
+                                ctx.defer_compound_narrow = saved_dcn_c
+                                ctx.cur_expected_ty = saved_ea_c
+                                ctx.pending_stmts.push_str("const ${t0_c} = ${v0_c};\n")
+                                if has_dom_0 {
+                                    ctx.pending_stmts.push_str(capture_narrow_js(mut ctx, t0_c, inst_p[0]))
+                                }
+                                ctx.cur_expected_ty = js_no_type()
+                                ctx.defer_compound_narrow = true
+                                ctx.in_hint_only = true
+                                let v1_c = capture_expr_js(mut ctx, arg_ids[1])
+                                ctx.in_hint_only = saved_ho_c
+                                ctx.defer_compound_narrow = saved_dcn_c
+                                ctx.cur_expected_ty = saved_ea_c
+                                ctx.pending_stmts.push_str("const ${t1_c} = ${v1_c};\n")
+                                if has_dom_1 {
+                                    ctx.pending_stmts.push_str(capture_narrow_js(mut ctx, t1_c, inst_p[1]))
+                                }
+                                ctx.out.push_str("_arrContains(${t0_c}, ${t1_c})")
+                            } else {
+                                let saved_pc = clone_bytes(ctx.pending_stmts)
+                                ctx.pending_stmts = std.bytes.Bytes.new()
+                                let stmts_cb: std.bytes.Bytes = std.bytes.Bytes.new()
+                                ctx.cur_expected_ty = js_no_type()
+                                ctx.defer_compound_narrow = true
+                                ctx.in_hint_only = true
+                                let v0_c = capture_expr_js(mut ctx, arg_ids[0])
+                                ctx.in_hint_only = saved_ho_c
+                                ctx.defer_compound_narrow = saved_dcn_c
+                                ctx.cur_expected_ty = saved_ea_c
+                                if ctx.pending_stmts.len() > 0u64 {
+                                    stmts_cb.push_bytes(ctx.pending_stmts.view_of())
+                                    ctx.pending_stmts = std.bytes.Bytes.new()
+                                }
+                                stmts_cb.push_str("const ${t0_c} = ${v0_c}; ")
+                                if has_dom_0 {
+                                    stmts_cb.push_str(capture_narrow_js(mut ctx, t0_c, inst_p[0]))
+                                }
+                                ctx.cur_expected_ty = js_no_type()
+                                ctx.defer_compound_narrow = true
+                                ctx.in_hint_only = true
+                                let v1_c = capture_expr_js(mut ctx, arg_ids[1])
+                                ctx.in_hint_only = saved_ho_c
+                                ctx.defer_compound_narrow = saved_dcn_c
+                                ctx.cur_expected_ty = saved_ea_c
+                                if ctx.pending_stmts.len() > 0u64 {
+                                    stmts_cb.push_bytes(ctx.pending_stmts.view_of())
+                                    ctx.pending_stmts = std.bytes.Bytes.new()
+                                }
+                                stmts_cb.push_str("const ${t1_c} = ${v1_c}; ")
+                                if has_dom_1 {
+                                    stmts_cb.push_str(capture_narrow_js(mut ctx, t1_c, inst_p[1]))
+                                }
+                                ctx.pending_stmts = move saved_pc
+                                let stmts_cs = bytes_to_str_lossy(stmts_cb)
+                                ctx.out.push_str("(() => { ${stmts_cs}return _arrContains(${t0_c}, ${t1_c}); })()")
+                            }
                             return true
                         }
                     }

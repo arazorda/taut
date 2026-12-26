@@ -8147,6 +8147,393 @@ pub export fn main(n: Int) -> Int = {
       args: [vInt(6)],
       expectStatus: "ok",
     },
+    // =========================================================================
+    // Commit 88 (`#1342`): Neon E3a / §4, Opus B3/B4, Astra P0 #1/#2/#4, P1 #2
+    // =========================================================================
+    {
+      id: "numerics/c88-neon-e3a-pipe-decbig-mul-int",
+      group: "numerics",
+      src: `module C88E3aMulInt
+level L1
+realm shared
+import Core.Decimal
+pub export fn main(n: Int) -> DecimalBig(2) = {
+  let a: DecimalBig(2) = 1.50d
+  let b: BigInt = 3
+  a |> Decimal.mul_int(b)
+}
+`,
+      fn: "C88E3aMulInt.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "numerics/c88-neon-e3a-pipe-decbig-mul",
+      group: "numerics",
+      src: `module C88E3aMul
+level L1
+realm shared
+import Core.Decimal
+pub export fn main(n: Int) -> DecimalBig(2) = {
+  let a: DecimalBig(2) = 1.50d
+  let b: DecimalBig(2) = 2.00d
+  a |> Decimal.mul(b, to: 2, round: HalfEven)
+}
+`,
+      fn: "C88E3aMul.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "numerics/c88-neon-e3a-pipe-decbig-div",
+      group: "numerics",
+      src: `module C88E3aDiv
+level L1
+realm shared
+import Core.Decimal
+pub export fn main(n: Int) -> DecimalBig(2) = {
+  let a: DecimalBig(2) = 3.00d
+  let b: DecimalBig(2) = 2.00d
+  a |> Decimal.div(divisor: b, to: 2, round: HalfEven)
+}
+`,
+      fn: "C88E3aDiv.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "text/c88-s4-fc-text-utf16-len",
+      group: "text",
+      src: `module C88TxtUtf16
+level L1
+realm shared
+import Core.Text
+pub export fn main(n: Int) -> Int = {
+  let f: fn(Text) -> Int = Text.utf16_len
+  f("abc")
+}
+`,
+      fn: "C88TxtUtf16.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "text/c88-s4-fc-core-text-utf8-byte-len",
+      group: "text",
+      src: `module C88TxtUtf8
+level L1
+realm shared
+import Core.Text
+pub export fn main(n: Int) -> Int = {
+  let f: fn(Text) -> Int = Core.Text.utf8_byte_len
+  f("abc")
+}
+`,
+      fn: "C88TxtUtf8.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "text/c88-s4-fc-text-scalar-count",
+      group: "text",
+      src: `module C88TxtScalar
+level L1
+realm shared
+import Core.Text
+pub export fn main(n: Int) -> Int = {
+  let f: fn(Text) -> Int = Text.scalar_count
+  f("abc")
+}
+`,
+      fn: "C88TxtScalar.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "text/c88-s4-fc-text-compare-scalar",
+      group: "text",
+      src: `module C88TxtCmpS
+level L1
+realm shared
+import Core.Text
+pub export fn main(n: Int) -> Int = {
+  let f: fn(Text, Text) -> Int = Text.compare_scalar
+  f("a", "b")
+}
+`,
+      fn: "C88TxtCmpS.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "text/c88-s4-fc-core-text-compare-utf16",
+      group: "text",
+      src: `module C88TxtCmpU
+level L1
+realm shared
+import Core.Text
+pub export fn main(n: Int) -> Int = {
+  let f: fn(Text, Text) -> Int = Core.Text.compare_utf16
+  f("b", "a")
+}
+`,
+      fn: "C88TxtCmpU.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "numerics/c88-s4-fc-int-div-rem-euclid",
+      group: "numerics",
+      src: `module C88IntEuclid
+level L1
+realm shared
+import Core.Int
+pub export fn main(n: Int) -> Int = {
+  let fd: fn(Int, Int) -> Int = Int.div_euclid
+  let fr: fn(Int, Int) -> Int = Core.Int.rem_euclid
+  fd(-7, 3) * 10 + fr(-7, 3)
+}
+`,
+      fn: "C88IntEuclid.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "numerics/c88-s4-fc-f64-total-cmp",
+      group: "numerics",
+      src: `module C88F64Cmp
+level L1
+realm shared
+import Core.Float64
+pub export fn main(n: Int) -> Int = {
+  let f: fn(Float64, Float64) -> Int = Float64.total_cmp
+  f(1.0, 2.0)
+}
+`,
+      fn: "C88F64Cmp.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "numerics/c88-s4-core-consts-int-i32-arr",
+      group: "numerics",
+      src: `module C88CoreConsts
+level L1
+realm shared
+import Core.Int
+import Core.Int32
+import Core.Array
+pub export fn main(n: Int) -> Int = {
+  if Core.Int.MAX == 9007199254740991 && Core.Int.MIN == -9007199254740991 && Core.Int32.MAX == 2147483647 && Core.Int32.MIN == -2147483648 {
+    Core.Array.MAX_LEN
+  } else {
+    0
+  }
+}
+`,
+      fn: "C88CoreConsts.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c88-opus-b3-contains-tup-qq",
+      group: "domain",
+      src: `module C88OpusB3Tup
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  Array.contains([(q, q + q)], (q + q, q + q))
+}
+`,
+      fn: "C88OpusB3Tup.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c88-opus-b3-contains-rec-qq",
+      group: "domain",
+      src: `module C88OpusB3Rec
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  Array.contains([{ a: q, b: q - q }], { a: q + q, b: q })
+}
+`,
+      fn: "C88OpusB3Rec.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c88-opus-b3-contains-fold-ok",
+      group: "domain",
+      src: `module C88OpusB3Fold
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  Array.contains([q], Array.fold([1], init: q + q, step: fn(ac, x) => q))
+}
+`,
+      fn: "C88OpusB3Fold.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c88-opus-b3-contains-tup-div0",
+      group: "domain",
+      src: `module C88OpusB3Div0
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  Array.contains([(q, 1)], (q + q, 1 / (n - n)))
+}
+`,
+      fn: "C88OpusB3Div0.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c88-opus-b4-eq-fold-oob",
+      group: "domain",
+      src: `module C88OpusB4Eq
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  if (Array.fold([1], init: q, step: fn(ac, x) => q + q), 1) == (q, 1) { 1 } else { 2 }
+}
+`,
+      fn: "C88OpusB4Eq.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c88-opus-b4-arr-get-fold-oob",
+      group: "domain",
+      src: `module C88OpusB4Get
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _x = Array.get([{ a: q - q, b: q - q }, Array.fold([1], init: { a: q, b: q }, step: fn(ac, x) => { a: q + q, b: q })], 1)
+  1
+}
+`,
+      fn: "C88OpusB4Get.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c88-astra-p0-1-nested-arr-len",
+      group: "domain",
+      src: `module C88AstraP0_1
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let f: fn(Array(D)) -> Int = Array.get(Array.map([n], fn(i) => Array.len), 0)
+  f([q + q])
+}
+`,
+      fn: "C88AstraP0_1.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c88-astra-p0-2-paren-contains",
+      group: "domain",
+      src: `module C88AstraP0_2P
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  if (Array.contains)([q + q], q) { 1 } else { 7 }
+}
+`,
+      fn: "C88AstraP0_2P.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c88-astra-p0-2-spread-contains",
+      group: "domain",
+      src: `module C88AstraP0_2S
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r = { x: q }
+  if Array.contains([{ ..r, x: q + q }], { ..r, x: q + q }) { 1 } else { 7 }
+}
+`,
+      fn: "C88AstraP0_2S.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c88-astra-p0-4-tryprop-eq",
+      group: "domain",
+      src: `module C88AstraP0_4T
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub error E = | Bad
+fn val(v: a) -> a fails { E } = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r = { x: q }
+  if r == (try { val(v: { ..r, x: q + q })? } catch { Bad => r, }) { 1 } else { 7 }
+}
+`,
+      fn: "C88AstraP0_4T.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c88-astra-p1-2-pipe-fold-op-eq",
+      group: "domain",
+      src: `module C88AstraP1_2
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = n
+  ({ x: n }) == ([n] |> Array.fold(init: { x: p }, step: fn(a, i) => a))
+}
+`,
+      fn: "C88AstraP1_2.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
   ];
 }
 

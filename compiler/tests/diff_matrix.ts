@@ -872,7 +872,11 @@ function buildCommit87Matrix(): MatrixModule[] {
     `pub struct BxD { v: (D, Int) }`,
     `pub type O(a) = | S(a) | N`,
     `pub error E = | Boom`,
+    `pub opaque type Pos = Int`,
+    `  invariant self > 0`,
+    `fn mk_p(n: Int) -> Pos = n`,
     `fn may(n: Int) -> Int fails { E } = { if n == 6 { fail E.Boom } else { n } }`,
+    `fn val(v: a) -> a fails { E } = v`,
     `fn id(v: a) -> a = v`,
   ].join("\n");
 
@@ -910,6 +914,24 @@ function buildCommit87Matrix(): MatrixModule[] {
     { id: "m6/b5/try-n-s", fnName: "g_26", arg: 6, srcBody: `pub export fn g_26(n: Int) -> Int = {\n  let y = try { let _ = may(n: n + 1)?\n    N } catch { Boom => S(n), }\n  match y { S(v) => v + 1, N => 0, }\n}` },
     { id: "m6/b5/arr-n-s", fnName: "g_27", arg: 6, srcBody: `pub export fn g_27(n: Int) -> Int = {\n  let ys = [N, S(n)]\n  match Array.get(ys, 1) { S(v) => v + 1, N => 0, }\n}` },
     { id: "m6/b5/map-n-s", fnName: "g_28", arg: 6, srcBody: `pub export fn g_28(n: Int) -> Int = {\n  let ys = Array.map([n], fn(i) => if i > 9 { N } else { S(i) })\n  match Array.get(ys, 0) { S(v) => v + 1, N => 0, }\n}` },
+    // Commit 88: Opus B3/B4/Small Gap + Astra P0 #1/#2/#4 + P1 #2.
+    { id: "m6/b3/contains-tup-qq", fnName: "g_29", arg: 6, srcBody: `pub export fn g_29(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if Array.contains([(q, q + q)], (q + q, q + q)) { 1 } else { 0 }\n}` },
+    { id: "m6/b3/contains-rec-qq", fnName: "g_30", arg: 6, srcBody: `pub export fn g_30(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if Array.contains([{ a: q, b: q - q }], { a: q + q, b: q }) { 1 } else { 0 }\n}` },
+    { id: "m6/b3/contains-fold-ok", fnName: "g_31", arg: 6, srcBody: `pub export fn g_31(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if Array.contains([q], Array.fold([1], init: q + q, step: fn(ac, x) => q)) { 1 } else { 0 }\n}` },
+    { id: "m6/b3/contains-tup-div0", fnName: "g_32", arg: 6, srcBody: `pub export fn g_32(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if Array.contains([(q, 1)], (q + q, 1 / (n - n))) { 1 } else { 0 }\n}` },
+    { id: "m6/a-p0-2/paren-contains", fnName: "g_33", arg: 6, srcBody: `pub export fn g_33(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if (Array.contains)([q + q], q) { 1 } else { 7 }\n}` },
+    { id: "m6/a-p0-2/spread-contains", fnName: "g_34", arg: 6, srcBody: `pub export fn g_34(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { x: q, y: 1 }\n  if Array.contains([{ ..r, x: q + q }], { ..r, x: q + q }) { 1 } else { 0 }\n}` },
+    { id: "m6/b4/eq-lhs-fold", fnName: "g_35", arg: 6, srcBody: `pub export fn g_35(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if (Array.fold([1], init: q, step: fn(ac, x) => q + q), 1) == (q, 1) { 2 } else { 0 }\n}` },
+    { id: "m6/b4/eq-rhs-fold", fnName: "g_36", arg: 6, srcBody: `pub export fn g_36(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if (q, 1) == (Array.fold([1], init: q, step: fn(ac, x) => q + q), 1) { 2 } else { 0 }\n}` },
+    { id: "m6/b4/neq-lhs-fold", fnName: "g_37", arg: 6, srcBody: `pub export fn g_37(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if (Array.fold([1], init: q, step: fn(ac, x) => q + q), 1) != (q, 1) { 2 } else { 0 }\n}` },
+    { id: "m6/b4/pipe-fold-eq", fnName: "g_38", arg: 6, srcBody: `pub export fn g_38(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if ([1] |> Array.fold(init: q, step: fn(ac, x) => q + q), 1) == (q, 1) { 2 } else { 0 }\n}` },
+    { id: "m6/b4/arr-get-fold-oob", fnName: "g_39", arg: 6, srcBody: `pub export fn g_39(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = Array.get([{ a: q - q, b: q - q }, Array.fold([1], init: { a: q, b: q }, step: fn(ac, x) => { a: q + q, b: q })], 1)\n  if r.a > 10 { 1 } else { 0 }\n}` },
+    { id: "m6/a-p0-4/tryprop-eq", fnName: "g_40", arg: 6, srcBody: `pub export fn g_40(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { x: q, y: 1 }\n  if r == (try { val(v: { ..r, x: q + q })? } catch { Boom => r, }) { 1 } else { 7 }\n}` },
+    { id: "m6/a-p0-4/tryprop-neq", fnName: "g_41", arg: 6, srcBody: `pub export fn g_41(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { x: q, y: 1 }\n  if r != (try { val(v: { ..r, x: q + q })? } catch { Boom => r, }) { 7 } else { 1 }\n}` },
+    { id: "m6/gap/arr-get-unannot", fnName: "g_42", arg: 6, srcBody: `pub export fn g_42(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = Array.get([{ a: q, b: S(q + q) }, { a: q + q, b: N }], 0)\n  if r.a == q { 1 } else { 0 }\n}` },
+    { id: "m6/a-p0-1/nested-arr-len", fnName: "g_43", arg: 6, srcBody: `pub export fn g_43(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let f: fn(Array(D)) -> Int = Array.get(Array.map([n], fn(i) => Array.len), 0)\n  f([q + q])\n}` },
+    { id: "m6/a-p0-1/arr-get-len", fnName: "g_44", arg: 6, srcBody: `pub export fn g_44(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let f: fn(Array(D)) -> Int = Array.get([Array.len], 0)\n  f([q + q])\n}` },
+    { id: "m6/a-p1-2/pipe-fold-op-rhs", fnName: "g_45", arg: 6, srcBody: `pub export fn g_45(n: Int) -> Int = {\n  let p = mk_p(n: n)\n  if ({ x: n }) == ([n] |> Array.fold(init: { x: p }, step: fn(a, i) => a)) { 1 } else { 7 }\n}` },
   ];
   return [{ modName: "DM6_C87", header: HDR, fns }];
 }
@@ -925,11 +947,20 @@ async function runOpaqueBuilderMatrix(
     `import Core.ArrayBuilder`,
     `pub struct WrapF { f: fn(Int) -> () }`,
     `pub struct SB { b: ArrayBuilder(Int) }`,
+    `pub type HB(a) = | HB(a) | NB`,
+    `pub type MOpt(a) = | S(a) | N`,
+    `pub type FV = | F(fn(Int) -> ()) | V(Int)`,
+    `pub error BE = | Boom`,
     `pub opaque type OneB = ArrayBuilder(Int)`,
     `pub opaque type TwoB = (ArrayBuilder(Int), ArrayBuilder(Int))`,
     `pub opaque type OF = WrapF`,
     `pub opaque type OS = SB`,
+    `pub opaque type CB = fn(Int) -> ()`,
+    `pub opaque type OArrB = Array(SB)`,
+    `pub opaque type OT = (WrapF, Int)`,
+    `pub opaque type ORec = { w: WrapF }`,
     `pub opaque type OWrap(a) = a`,
+    `fn c1p_f2(x: Int) -> Int = x + 1`,
   ].join("\n");
 
   const cases: Array<[string, string]> = [
@@ -939,6 +970,21 @@ async function runOpaqueBuilderMatrix(
     ["os-local-ok", `let _xs = Array.build(fn(inner: ArrayBuilder(Int)) => {\n  let w: OS = SB { b: inner }\n  let _ = w\n  ArrayBuilder.push(inner, 1)\n})`],
     ["os-escape-bad", `let _xs = Array.build(fn(outer) => {\n  let _ys = Array.build(fn(inner) => {\n    let w: OS = SB { b: inner }\n    ArrayBuilder.push(outer, w)\n  })\n  ()\n})`],
     ["owrap-escape-bad", `let _xs = Array.build(fn(outer) => {\n  let _ys = Array.build(fn(inner) => {\n    let w: OWrap(ArrayBuilder(Int)) = inner\n    ArrayBuilder.push(outer, w)\n  })\n  ()\n})`],
+    // Commit 88: Opus Blocker 1/2 + Neon E1/E2 escapes and valid local opaque wraps.
+    ["if-escape-bad", `let n = 1\n  let _xs = Array.build(fn(outer) => {\n    let _ys = Array.build(fn(inner) => {\n      let w: HB(ArrayBuilder(Int)) = if n > 0 { HB(inner) } else { NB }\n      ArrayBuilder.push(outer, w)\n    })\n    ()\n  })`],
+    ["match-escape-bad", `let n = 1\n  let _xs = Array.build(fn(outer) => {\n    let _ys = Array.build(fn(inner) => {\n      let w: MOpt(ArrayBuilder(Int)) = match n { 0 => N, _ => S(inner), }\n      ArrayBuilder.push(outer, w)\n    })\n    ()\n  })`],
+    ["nested-match-escape-bad", `let _xs = Array.build(fn(outer) => {\n    let _ys = Array.build(fn(inner) => {\n      let w: MOpt(ArrayBuilder(Int)) = match S(S(inner)) { S(t) => t, N => N, }\n      ArrayBuilder.push(outer, w)\n    })\n    ()\n  })`],
+    ["try-escape-bad", `let _xs = Array.build(fn(outer) => {\n    let _ys = Array.build(fn(inner) => {\n      let w: ArrayBuilder(Int) = try { inner } catch { Boom => inner, }\n      ArrayBuilder.push(outer, w)\n    })\n    ()\n  })`],
+    ["exploit-b1-unwrap-bad", `let _xs = Array.build(fn(outer) => {\n    let _ys = Array.build(fn(inner) => {\n      let w: OF = WrapF { f: fn(x) => ArrayBuilder.push(inner, x) }\n      let u: WrapF = w\n      ArrayBuilder.push(outer, u)\n    })\n    ()\n  })`],
+    ["exploit-a1-join-bad", `let n = 1\n  let _xs = Array.build(fn(outer) => {\n    let _ys = Array.build(fn(inner) => {\n      let e = if n > 0 { F(fn(x) => ArrayBuilder.push(inner, x)) } else { V(1) }\n      ArrayBuilder.push(outer, e)\n    })\n    ()\n  })`],
+    ["local-cb-ok", `let _xs = Array.build(fn(inner: ArrayBuilder(Int)) => {\n    let w: CB = fn(x) => ArrayBuilder.push(inner, x)\n    w(1)\n  })`],
+    ["local-arr-sb-ok", `let _xs = Array.build(fn(inner: ArrayBuilder(Int)) => {\n    let w: OArrB = [SB { b: inner }]\n    let _ = w\n    ArrayBuilder.push(inner, 1)\n  })`],
+    ["local-tup-sb-ok", `let _xs = Array.build(fn(inner: ArrayBuilder(Int)) => {\n    let w: (SB, Int) = (SB { b: inner }, 1)\n    let _ = w\n    ArrayBuilder.push(inner, 1)\n  })`],
+    ["local-ot-ok", `let _xs = Array.build(fn(inner: ArrayBuilder(Int)) => {\n    let w: OT = (WrapF { f: fn(x) => ArrayBuilder.push(inner, x) }, 1)\n    let _ = w\n    ArrayBuilder.push(inner, 1)\n  })`],
+    ["local-orec-ok", `let _xs = Array.build(fn(inner: ArrayBuilder(Int)) => {\n    let w: ORec = { w: WrapF { f: fn(x) => ArrayBuilder.push(inner, x) } }\n    let _ = w\n    ArrayBuilder.push(inner, 1)\n  })`],
+    ["ot-escape-bad", `let _xs = Array.build(fn(outer) => {\n    let _ys = Array.build(fn(inner) => {\n      let w: OT = (WrapF { f: fn(x) => ArrayBuilder.push(inner, x) }, 1)\n      ArrayBuilder.push(outer, w)\n    })\n    ()\n  })`],
+    ["orec-escape-bad", `let _xs = Array.build(fn(outer) => {\n    let _ys = Array.build(fn(inner) => {\n      let w: ORec = { w: WrapF { f: fn(x) => ArrayBuilder.push(inner, x) } }\n      ArrayBuilder.push(outer, w)\n    })\n    ()\n  })`],
+    ["c1p-pure-ok", `let _xs = Array.build(fn(b: ArrayBuilder(Int)) => {\n    let _p = WrapF { f: fn(x) => b.push(x) }\n    b.push(1)\n  })\n  let _ = c1p_f2(x: 1)`],
   ];
 
   const active = cases.filter(([name]) => !filter || `m7/${name}`.includes(filter));
