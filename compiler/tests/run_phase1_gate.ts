@@ -274,6 +274,24 @@ function main(): void {
       }
     }
 
+    // 3b. Additional unseen fuzz_typecheck seeds (Opus recommendation: 48,000 total checked mutants across 3 seeds)
+    const extraFuzzSeeds: Array<readonly ["bun" | "node", string, string]> = [
+      ["bun", "fuzz_typecheck_860001", "860001"],
+      ["node", "fuzz_typecheck_5550123", "5550123"],
+    ];
+    for (const [rt, id, seed] of extraFuzzSeeds) {
+      const rtPrefix = rt === "bun" ? ["run"] : [];
+      const r = runCmd(rt, [...rtPrefix, resolve(THIS_DIR, "fuzz_typecheck.ts"), OUT_BIN, "--mutants", "12000", "--seed", seed], REPO_ROOT, 180_000);
+      const ok = r.signal === null && r.status === 0;
+      let detail = summarizeSuiteJson(r.stdout);
+      if (!ok && r.stderr.trim().length > 0 && detail.length === 0) {
+        detail = r.stderr.trim().slice(0, 80);
+      }
+      const label = `${rt}: ${id}`;
+      steps.push({ name: label, ok, elapsedMs: r.elapsedMs, detail });
+      console.log(`${ok ? "PASS" : "FAIL"}  ${label.padEnd(36)} ${Math.round(r.elapsedMs).toString().padStart(6)} ms  ${detail}`);
+    }
+
     // 4. Dual-engine V8/JSC Benchmark Gate (12/12 <= 2.00x)
     for (const rt of ["bun", "node"] as const) {
       const rtPrefix = rt === "bun" ? ["run"] : [];

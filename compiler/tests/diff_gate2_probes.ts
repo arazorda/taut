@@ -5136,6 +5136,113 @@ void bad; void badN;
     assertEq(caught, "PreconditionViolation", `a3-req specs: expected PreconditionViolation, got ${caught}`);
   });
 
+  // =========================================================================
+  // Section BX: Commit 87 (#1303–#1315) Neon D3/D4, Opus B1/B3/B5, Astra P0 #4 & P1 #4
+  // =========================================================================
+  const C87_3WAY: Array<[string, string, number]> = [
+    [
+      "c1315/d3-contains-dir-r",
+      `module BX01\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if Array.contains([q], q + q) { 1 } else { 0 }\n}\n`,
+      6,
+    ],
+    [
+      "c1315/d3-contains-dir-l",
+      `module BX02\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if Array.contains([q + q], q) { 1 } else { 0 }\n}\n`,
+      6,
+    ],
+    [
+      "c1315/d3-contains-pipe-r",
+      `module BX03\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if [q] |> Array.contains(q + q) { 1 } else { 0 }\n}\n`,
+      6,
+    ],
+    [
+      "c1315/d3-contains-pipe-l",
+      `module BX04\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if [q + q] |> Array.contains(q) { 1 } else { 0 }\n}\n`,
+      6,
+    ],
+    [
+      "c1315/d3-fc-contains",
+      `module BX05\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let f: fn(Array(D), D) -> Bool = Array.contains\n  if f([q], q + q) { 1 } else { 0 }\n}\n`,
+      6,
+    ],
+    [
+      "c1315/d3-fc-len",
+      `module BX06\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let f: fn(Array(D)) -> Int = Array.len\n  f([q + q])\n}\n`,
+      6,
+    ],
+    [
+      "c1315/d3-fc-slice",
+      `module BX07\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let f: fn(Array(D), Int, Int) -> Array(D) = Array.slice\n  Array.len(f([q + q], 0, 1))\n}\n`,
+      6,
+    ],
+    [
+      "c1315/d3-fc-set",
+      `module BX08\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let f: fn(Array(D), Int, D) -> Array(D) = Array.set\n  Array.len(f([q], 0, q + q))\n}\n`,
+      6,
+    ],
+    [
+      "c1315/d3-fc-all",
+      `module BX09\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let f: fn(Array(D), fn(D) -> Bool) -> Bool = Array.all\n  if f([q + q], fn(x) => x >= 0) { 1 } else { 0 }\n}\n`,
+      6,
+    ],
+    [
+      "c1315/opus-b1-int32-eq-if",
+      `module BX10\nlevel L1\nrealm shared\npub export fn main(n: Int) -> Int = {\n  let x: Int32 = 1\n  if x == if n > 0 { 1 } else { x } { 7 } else { 0 }\n}\n`,
+      6,
+    ],
+    [
+      "c1315/opus-b1-bigint-eq-if",
+      `module BX11\nlevel L1\nrealm shared\npub export fn main(n: Int) -> Int = {\n  let x: BigInt = 1\n  if x == if n > 0 { 1 } else { x } { 7 } else { 0 }\n}\n`,
+      6,
+    ],
+    [
+      "c1315/opus-b3-pipe-k-push",
+      `module BX12\nlevel L1\nrealm shared\nimport Core.Array\nimport Core.ArrayBuilder\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let x = if n == 0 { r } else { Array.get(Array.build(fn(k) => { ..r, a: q + q } |> k.push()), 0) }\n  if x.a > 10 { 666 } else { 5 }\n}\n`,
+      6,
+    ],
+    [
+      "c1315/opus-b5-if-n-s",
+      `module BX13\nlevel L1\nrealm shared\npub type O(a) = | S(a) | N\npub export fn main(n: Int) -> Int = {\n  let y = if n > 9 { N } else { S(n) }\n  match y { S(v) => v + 1, N => 0, }\n}\n`,
+      6,
+    ],
+    [
+      "c1315/astra-p0-4-lhs-eq-spread",
+      `module BX14\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { x: q, y: 1 }\n  if ({ ..r, x: q + q }) == r { 1 } else { 7 }\n}\n`,
+      6,
+    ],
+    [
+      "c1315/astra-p1-4-opaque-eq-fold",
+      `module BX15\nlevel L1\nrealm shared\nimport Core.Array\npub opaque type Pos = Int\n  invariant self > 0\nfn mk_p(n: Int) -> Pos = n\npub export fn main(n: Int) -> Int = {\n  let p = mk_p(n: n)\n  if ({ x: p }) == ([n] |> Array.fold(init: { x: n }, step: fn(a, i) => a)) { 7 } else { 0 }\n}\n`,
+      6,
+    ],
+  ];
+  for (const [id, src, arg] of C87_3WAY) {
+    for (const specs of [false, true]) {
+      const tag = specs ? "specs" : "default";
+      add(`${id}-${tag}`, (b) => run3WayCase(b, `${id}-${tag}`, src, "main", [vInt(arg)], { isExport: true, specs }));
+    }
+  }
+  // Neon D4: shadowed `fail Bad(n)` in multi-module fn returning Int.
+  add("c1315/d4-fail-shadow", async (b) => {
+    const projDir = makeTempDir("c1315-d4-");
+    writeFileSync(join(projDir, "taut.toml"), `[project]\nname = "c1315d4"\n`);
+    mkdirSync(join(projDir, "src"), { recursive: true });
+    writeFileSync(join(projDir, "src", "ModB.tt"), `module ModB\nlevel L1\nrealm shared\npub error F = | Bad(Int)\n`);
+    writeFileSync(join(projDir, "src", "Main.tt"), `module Main\nlevel L1\nrealm shared\nimport ModB\npub error LocalE = | Bad(Text)\nfn g(n: Int) -> Int fails { ModB.F } = { fail Bad(n) }\npub export fn main(n: Int) -> Int = { try { g(n: n)? } catch { ModB.F.Bad(x) => x, } }\n`);
+    const ir = runTautc(b, ["__diff-eval", projDir, "--fn", "Main.main", "--args", JSON.stringify([oracleToTagged(vInt(17))])], undefined);
+    assertEq(ir.status, 0, `d4: __diff-eval failed: ${ir.stderr || ir.stdout}`);
+    const ij = JSON.parse(ir.stdout.trim()) as EvalOutcome;
+    assertEq(ij.status, "ok", `d4: interp expected ok`);
+    assertEq(JSON.stringify(ij.value), JSON.stringify(oracleToTagged(vInt(17))), `d4: interp expected 17`);
+    const outDir = makeTempDir("c1315-d4-js-");
+    const br = runTautc(b, ["build", "--js", "--no-cache", projDir, "--out", outDir], undefined);
+    assertEq(br.status, 0, `d4: build --js failed: ${br.stderr || br.stdout}`);
+    const jm = (await import(pathToFileURL(join(outDir, "Main.mjs")).href)) as Record<string, (...a: unknown[]) => { ok: boolean; value: unknown }>;
+    const jr = jm.main!(17);
+    assertEq(jr.ok, true, `d4: JS expected ok`);
+    assertEq(jr.value, 17, `d4: JS expected 17`);
+  });
+
   return cases;
 }
 

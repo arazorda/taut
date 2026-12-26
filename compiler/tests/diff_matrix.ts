@@ -122,6 +122,8 @@ interface Failure {
 
 const CONCURRENCY = 8;
 
+const RUNTIME_MATRIX_ALLOW_ACCEPT = new Set<string>([]);
+
 async function runRuntimeMatrix(
   bin: string,
   matrixName: string,
@@ -140,16 +142,17 @@ async function runRuntimeMatrix(
   let oracleRejected = 0;
 
   await mapLimit(filteredMods, 4, async (mod) => {
-    // 1. Validate each fn individually with Phase 0A (only include Phase 0A-accepted fns).
+    // 1. Validate each fn individually with Phase 0A; assert rejection parity for oracle-rejected fns!
     const validFns: Array<{ fn: MatrixFn; oracle: EvalOutcome }> = [];
+    const rejectedFns: Array<{ fn: MatrixFn; singleSrc: string; oraErr: string }> = [];
     for (const fn of mod.fns) {
       const singleSrc = `module ${mod.modName}\n${mod.header}\n${mod.extraDecls ?? ""}\n${fn.srcBody}\n`;
       let checked: ReturnType<typeof typecheckModule>;
       try {
         checked = typecheckModule(parseModule(singleSrc));
       } catch (err) {
-        // Record oracle rejection if a combination isn't valid in Phase 0A.
         oracleRejected++;
+        rejectedFns.push({ fn, singleSrc, oraErr: err instanceof Error ? err.message : String(err) });
         continue;
       }
       let oracle: EvalOutcome;
@@ -173,6 +176,27 @@ async function runRuntimeMatrix(
         }
       }
       validFns.push({ fn, oracle });
+    }
+    if (rejectedFns.length > 0) {
+      await mapLimit(rejectedFns, CONCURRENCY, async ({ fn, singleSrc, oraErr }) => {
+        total++;
+        const nat = await runTautcAsync(bin, ["__diff-typecheck", "--stdin"], singleSrc);
+        if (nat.status !== 0) {
+          failures.push({ id: `${fn.id}-reject`, detail: `__diff-typecheck exit ${nat.status}: ${(nat.stderr || nat.stdout).slice(0, 140)}` });
+          return;
+        }
+        let natOk = false;
+        try {
+          const j = JSON.parse(nat.stdout.trim()) as { ok?: boolean };
+          natOk = Boolean(j.ok);
+        } catch {
+          failures.push({ id: `${fn.id}-reject`, detail: `bad JSON from __diff-typecheck: ${nat.stdout.slice(0, 120)}` });
+          return;
+        }
+        if (natOk && !RUNTIME_MATRIX_ALLOW_ACCEPT.has(fn.id)) {
+          failures.push({ id: `${fn.id}-reject`, detail: `UNSOUND ACCEPT: oracle=ERR(${oraErr.slice(0, 90)}) vs tautc=OK` });
+        }
+      });
     }
     if (validFns.length === 0) return;
 
@@ -633,6 +657,10 @@ async function runBuilderAliasMatrix(
     ["w-bad", `let _xs = Array.build(fn(b) => {\n  let w0 = W { p: (b, 1) }\n  let w: W(Text) = w0\n  match w { W { p } => ArrayBuilder.push(p.0, "boo"), }\n  ArrayBuilder.push(b, 1)\n})`],
     ["h2-bad", `let _xs = Array.build(fn(b) => Array.build(fn(o) => {\n  let h = H2 { x: b, y: o }\n  let w: H2(Text, Int) = h\n  ArrayBuilder.push(w.x, "boo")\n  ArrayBuilder.push(b, 1)\n}))`],
     ["owrap-bad", `let _xs = Array.build(fn(b) => {\n  let ow: OWrap(ArrayBuilder(Int)) = b\n  let ow2: OWrap(ArrayBuilder(Text)) = ow\n  let _ = ow2\n  ArrayBuilder.push(b, 1)\n})`],
+    // Commit 87 (`D2` / `Opus B4`): opaque-wrapped builders (local non-escaping vs escaping).
+    ["oneb-bad", `let _xs = Array.build(fn(b) => {\n  let _o: OWrap(ArrayBuilder(Int)) = b\n  ()\n})`],
+    ["os-local-ok", `let _xs = Array.build(fn(b: ArrayBuilder(Int)) => {\n  let h = H { b: b }\n  ArrayBuilder.push(h.b, 1)\n})`],
+    ["of-escape-bad", `let _xs = Array.build(fn(outer) => {\n  let _ys = Array.build(fn(inner) => {\n    let w = Cf { f: fn(x) => ArrayBuilder.push(inner, x) }\n    ArrayBuilder.push(outer, w)\n  })\n  ()\n})`],
     // Region joins across if / match / array
     ["if-join-bad", `let _xs = Array.build(fn(b) => Array.build(fn(o) => {\n  let _j = if true { b } else { o }\n  ArrayBuilder.push(b, 1)\n}))`],
     ["match-join-bad", `let _xs = Array.build(fn(b) => Array.build(fn(o) => {\n  let _j = match 1 { 0 => b, _ => o, }\n  ArrayBuilder.push(b, 1)\n}))`],
@@ -829,6 +857,124 @@ function buildEqualityMatrix(): MatrixModule[] {
   return [{ modName: "DM5_EQ", header: HDR, fns }];
 }
 
+// =========================================================================
+// Matrix 6: Commit 87 (`#1315`) Symmetric Eq, Scalars, Structs, `Array.contains`,
+//           Piped Builder Push (`Opus B3`), Nullary-First Joins (`Opus B5`)
+// =========================================================================
+function buildCommit87Matrix(): MatrixModule[] {
+  const HDR = [
+    `level L1`,
+    `realm shared`,
+    `import Core.Array`,
+    `import Core.ArrayBuilder`,
+    `pub domain D = Int in 0..=10`,
+    `pub struct Bx { v: Int }`,
+    `pub struct BxD { v: (D, Int) }`,
+    `pub type O(a) = | S(a) | N`,
+    `pub error E = | Boom`,
+    `fn may(n: Int) -> Int fails { E } = { if n == 6 { fail E.Boom } else { n } }`,
+    `fn id(v: a) -> a = v`,
+  ].join("\n");
+
+  const fns: MatrixFn[] = [
+    // Opus B1: scalar `==`/`!=` against `if`/`match`.
+    { id: "m6/eq/int32-if", fnName: "g_01", arg: 6, srcBody: `pub export fn g_01(n: Int) -> Int = {\n  let x: Int32 = 1\n  if x == if n > 0 { 1 } else { x } { 7 } else { 0 }\n}` },
+    { id: "m6/neq/int32-if", fnName: "g_02", arg: 6, srcBody: `pub export fn g_02(n: Int) -> Int = {\n  let x: Int32 = 1\n  if x != if n > 0 { 2 } else { x } { 7 } else { 0 }\n}` },
+    { id: "m6/eq/wrap32-if", fnName: "g_03", arg: 6, srcBody: `pub export fn g_03(n: Int) -> Int = {\n  let x: WrapInt32 = 1\n  if x == if n > 0 { 1 } else { x } { 7 } else { 0 }\n}` },
+    { id: "m6/eq/bigint-if", fnName: "g_04", arg: 6, srcBody: `pub export fn g_04(n: Int) -> Int = {\n  let x: BigInt = 1\n  if x == if n > 0 { 1 } else { x } { 7 } else { 0 }\n}` },
+    { id: "m6/eq/decbig-if", fnName: "g_05", arg: 6, srcBody: `pub export fn g_05(n: Int) -> Int = {\n  let x: DecimalBig(2) = 1.00d\n  if x == if n > 0 { 1.00d } else { x } { 7 } else { 0 }\n}` },
+    { id: "m6/eq/int32-match", fnName: "g_06", arg: 6, srcBody: `pub export fn g_06(n: Int) -> Int = {\n  let x: Int32 = 1\n  if x == match n { 0 => x, _ => 1, } { 7 } else { 0 }\n}` },
+    // Struct equality + symmetric LHS (`Astra P0 #4`).
+    { id: "m6/eq/struct-bx", fnName: "g_07", arg: 6, srcBody: `pub export fn g_07(n: Int) -> Int = {\n  let x = Bx { v: 1 }\n  if x == Bx { v: 1 } { 7 } else { 0 }\n}` },
+    { id: "m6/eq/struct-bxd-id", fnName: "g_08", arg: 6, srcBody: `pub export fn g_08(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let x = BxD { v: (q, 1) }\n  if x == id(v: BxD { v: (q + q, 1) }) { 1 } else { 7 }\n}` },
+    { id: "m6/eq/sym-lhs-spread", fnName: "g_09", arg: 6, srcBody: `pub export fn g_09(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { x: q, y: 1 }\n  if ({ ..r, x: q + q }) == r { 1 } else { 7 }\n}` },
+    { id: "m6/neq/sym-lhs-spread", fnName: "g_10", arg: 6, srcBody: `pub export fn g_10(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { x: q, y: 1 }\n  if ({ ..r, x: q + q }) != r { 7 } else { 1 }\n}` },
+    { id: "m6/eq/sym-lhs-arr", fnName: "g_11", arg: 6, srcBody: `pub export fn g_11(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if id(v: [q + q]) == [q] { 1 } else { 7 }\n}` },
+    // Neon D3: `Array.contains` at domain types (direct, piped, first-class, tuple elem).
+    { id: "m6/d3/contains-dir-r", fnName: "g_12", arg: 6, srcBody: `pub export fn g_12(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if Array.contains([q], q + q) { 1 } else { 0 }\n}` },
+    { id: "m6/d3/contains-dir-l", fnName: "g_13", arg: 6, srcBody: `pub export fn g_13(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if Array.contains([q + q], q) { 1 } else { 0 }\n}` },
+    { id: "m6/d3/contains-pipe-r", fnName: "g_14", arg: 6, srcBody: `pub export fn g_14(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if [q] |> Array.contains(q + q) { 1 } else { 0 }\n}` },
+    { id: "m6/d3/contains-pipe-l", fnName: "g_15", arg: 6, srcBody: `pub export fn g_15(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if [q + q] |> Array.contains(q) { 1 } else { 0 }\n}` },
+    { id: "m6/d3/contains-fc", fnName: "g_16", arg: 6, srcBody: `pub export fn g_16(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let f: fn(Array(D), D) -> Bool = Array.contains\n  if f([q], q + q) { 1 } else { 0 }\n}` },
+    { id: "m6/d3/contains-tup-elem", fnName: "g_17", arg: 6, srcBody: `pub export fn g_17(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if Array.contains([(q, 1)], (q + q, 1)) { 1 } else { 0 }\n}` },
+    { id: "m6/d3/fc-len-dom", fnName: "g_18", arg: 6, srcBody: `pub export fn g_18(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let f: fn(Array(D)) -> Int = Array.len\n  f([q + q])\n}` },
+    { id: "m6/d3/fc-slice-dom", fnName: "g_19", arg: 6, srcBody: `pub export fn g_19(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let f: fn(Array(D), Int, Int) -> Array(D) = Array.slice\n  Array.len(f([q + q], 0, 1))\n}` },
+    { id: "m6/d3/fc-set-dom", fnName: "g_20", arg: 6, srcBody: `pub export fn g_20(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let f: fn(Array(D), Int, D) -> Array(D) = Array.set\n  Array.len(f([q], 0, q + q))\n}` },
+    { id: "m6/d3/fc-all-dom", fnName: "g_21", arg: 6, srcBody: `pub export fn g_21(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let f: fn(Array(D), fn(D) -> Bool) -> Bool = Array.all\n  if f([q + q], fn(x) => x >= 0) { 1 } else { 0 }\n}` },
+    // Opus B3: piped builder push that reads value back.
+    { id: "m6/b3/pipe-k-push-if", fnName: "g_22", arg: 6, srcBody: `pub export fn g_22(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let x = if n == 0 { r } else { Array.get(Array.build(fn(k) => { ..r, a: q + q } |> k.push()), 0) }\n  if x.a > 10 { 666 } else { 5 }\n}` },
+    { id: "m6/b3/dir-k-push-if", fnName: "g_23", arg: 6, srcBody: `pub export fn g_23(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let x = if n == 0 { r } else { Array.get(Array.build(fn(k) => k.push({ ..r, a: q + q })), 0) }\n  if x.a > 10 { 666 } else { 5 }\n}` },
+    // Opus B5: nullary-first joins (`if`, `match`, `try`, array, `Array.map`).
+    { id: "m6/b5/if-n-s", fnName: "g_24", arg: 6, srcBody: `pub export fn g_24(n: Int) -> Int = {\n  let y = if n > 9 { N } else { S(n) }\n  match y { S(v) => v + 1, N => 0, }\n}` },
+    { id: "m6/b5/match-n-s", fnName: "g_25", arg: 6, srcBody: `pub export fn g_25(n: Int) -> Int = {\n  let y = match n { 9 => N, _ => S(n), }\n  match y { S(v) => v + 1, N => 0, }\n}` },
+    { id: "m6/b5/try-n-s", fnName: "g_26", arg: 6, srcBody: `pub export fn g_26(n: Int) -> Int = {\n  let y = try { let _ = may(n: n + 1)?\n    N } catch { Boom => S(n), }\n  match y { S(v) => v + 1, N => 0, }\n}` },
+    { id: "m6/b5/arr-n-s", fnName: "g_27", arg: 6, srcBody: `pub export fn g_27(n: Int) -> Int = {\n  let ys = [N, S(n)]\n  match Array.get(ys, 1) { S(v) => v + 1, N => 0, }\n}` },
+    { id: "m6/b5/map-n-s", fnName: "g_28", arg: 6, srcBody: `pub export fn g_28(n: Int) -> Int = {\n  let ys = Array.map([n], fn(i) => if i > 9 { N } else { S(i) })\n  match Array.get(ys, 0) { S(v) => v + 1, N => 0, }\n}` },
+  ];
+  return [{ modName: "DM6_C87", header: HDR, fns }];
+}
+
+async function runOpaqueBuilderMatrix(
+  bin: string,
+  filter: string | null,
+): Promise<{ total: number; failures: Failure[] }> {
+  const HDR = [
+    `level L1`,
+    `realm shared`,
+    `import Core.Array`,
+    `import Core.ArrayBuilder`,
+    `pub struct WrapF { f: fn(Int) -> () }`,
+    `pub struct SB { b: ArrayBuilder(Int) }`,
+    `pub opaque type OneB = ArrayBuilder(Int)`,
+    `pub opaque type TwoB = (ArrayBuilder(Int), ArrayBuilder(Int))`,
+    `pub opaque type OF = WrapF`,
+    `pub opaque type OS = SB`,
+    `pub opaque type OWrap(a) = a`,
+  ].join("\n");
+
+  const cases: Array<[string, string]> = [
+    ["oneb-escape-bad", `let _xs = Array.build(fn(outer) => {\n  let _ys = Array.build(fn(inner) => {\n    let w: OneB = inner\n    ArrayBuilder.push(outer, w)\n  })\n  ()\n})`],
+    ["twob-escape-bad", `let _xs = Array.build(fn(outer) => {\n  let _ys = Array.build(fn(inner) => {\n    let w: TwoB = (inner, inner)\n    ArrayBuilder.push(outer, w)\n  })\n  ()\n})`],
+    ["of-escape-bad", `let _xs = Array.build(fn(outer) => {\n  let _ys = Array.build(fn(inner) => {\n    let w: OF = WrapF { f: fn(x) => ArrayBuilder.push(inner, x) }\n    ArrayBuilder.push(outer, w)\n  })\n  ()\n})`],
+    ["os-local-ok", `let _xs = Array.build(fn(inner: ArrayBuilder(Int)) => {\n  let w: OS = SB { b: inner }\n  let _ = w\n  ArrayBuilder.push(inner, 1)\n})`],
+    ["os-escape-bad", `let _xs = Array.build(fn(outer) => {\n  let _ys = Array.build(fn(inner) => {\n    let w: OS = SB { b: inner }\n    ArrayBuilder.push(outer, w)\n  })\n  ()\n})`],
+    ["owrap-escape-bad", `let _xs = Array.build(fn(outer) => {\n  let _ys = Array.build(fn(inner) => {\n    let w: OWrap(ArrayBuilder(Int)) = inner\n    ArrayBuilder.push(outer, w)\n  })\n  ()\n})`],
+  ];
+
+  const active = cases.filter(([name]) => !filter || `m7/${name}`.includes(filter));
+  const failures: Failure[] = [];
+  await mapLimit(active, CONCURRENCY, async ([name, body], idx) => {
+    const src = `module DM7_${idx}\n${HDR}\npub fn main() -> Int = {\n  ${body}\n  7\n}\n`;
+    let oraOk = true;
+    try {
+      typecheckModule(parseModule(src));
+    } catch {
+      oraOk = false;
+    }
+    const nat = await runTautcAsync(bin, ["__diff-typecheck", "--stdin"], src);
+    let natOk = false;
+    if (nat.status === 0) {
+      try {
+        natOk = Boolean((JSON.parse(nat.stdout.trim()) as { ok?: boolean }).ok);
+      } catch {
+        failures.push({ id: `m7/${name}`, detail: `bad JSON from __diff-typecheck` });
+        return;
+      }
+    } else {
+      failures.push({ id: `m7/${name}`, detail: `__diff-typecheck exit ${nat.status}` });
+      return;
+    }
+    if (oraOk !== natOk) {
+      failures.push({ id: `m7/${name}`, detail: `oracle=${oraOk ? "OK" : "ERR"} vs tautc=${natOk ? "OK" : "ERR"}` });
+    }
+  });
+  if (failures.length > 0) {
+    console.error(`[matrix7/opaque-builders] ${failures.length} failure(s) out of ${active.length}:`);
+    for (const f of failures) console.error(`  FAIL [${f.id}]: ${f.detail}`);
+  }
+  return { total: active.length, failures };
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   let binPath: string | null = null;
@@ -853,9 +999,11 @@ async function main(): Promise<void> {
     const m3 = await runBuilderAliasMatrix(binPath, filter);
     const m4 = await runRuntimeMatrix(binPath, "matrix4/c86-runtime", buildCommit86Matrix(), filter);
     const m5 = await runRuntimeMatrix(binPath, "matrix5/equality", buildEqualityMatrix(), filter);
+    const m6 = await runRuntimeMatrix(binPath, "matrix6/c87-runtime", buildCommit87Matrix(), filter);
+    const m7 = await runOpaqueBuilderMatrix(binPath, filter);
 
     const elapsedMs = Number((performance.now() - started).toFixed(1));
-    const totalFailures = m1.failures.length + m2.failures.length + m3.failures.length + m4.failures.length + m5.failures.length;
+    const totalFailures = m1.failures.length + m2.failures.length + m3.failures.length + m4.failures.length + m5.failures.length + m6.failures.length + m7.failures.length;
     const summary = {
       status: totalFailures === 0 ? "PASS" : "FAIL",
       runtime: typeof Bun !== "undefined" ? `bun-${Bun.version}` : `node-${process.version}`,
@@ -864,7 +1012,9 @@ async function main(): Promise<void> {
       matrix3: { checks: m3.total, failures: m3.failures.length },
       matrix4: { checks: m4.total, oracleRejected: m4.oracleRejected, failures: m4.failures.length },
       matrix5: { checks: m5.total, oracleRejected: m5.oracleRejected, failures: m5.failures.length },
-      totalChecks: m1.total + m2.total + m3.total + m4.total + m5.total,
+      matrix6: { checks: m6.total, oracleRejected: m6.oracleRejected, failures: m6.failures.length },
+      matrix7: { checks: m7.total, failures: m7.failures.length },
+      totalChecks: m1.total + m2.total + m3.total + m4.total + m5.total + m6.total + m7.total,
       totalFailures,
       elapsedMs,
     };

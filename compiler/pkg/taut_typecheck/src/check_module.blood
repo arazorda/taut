@@ -98,6 +98,7 @@ pub struct CheckCtx {
     pub pipe_lhs_is_lambda: bool,
     pub pipe_lhs_expr: u32,
     pub hint_only: bool,
+    pub in_map_record_cb: bool,
     pub expr_types: Vec<TypeId>,
     pub expr_hint_only: Vec<bool>,
     pub expr_expected_tys: Vec<TypeId>,
@@ -280,6 +281,7 @@ fn ty_contains_array_builder_rec(pool: TypePool, t: TypeId, mut seen: std.Set<u3
             false
         },
         TypeKind.Struct { def: _, args } => {
+            if pool.get_nominal_regions(t).raw != 0u32 { return true }
             let i: u32 = 0u32
             while i < args.len {
                 if ty_contains_array_builder_rec(pool, pool.id_at(args, i), mut seen) { return true }
@@ -288,6 +290,7 @@ fn ty_contains_array_builder_rec(pool: TypePool, t: TypeId, mut seen: std.Set<u3
             false
         },
         TypeKind.Adt { def: _, args, is_open: _ } => {
+            if pool.get_nominal_regions(t).raw != 0u32 { return true }
             let i: u32 = 0u32
             while i < args.len {
                 if ty_contains_array_builder_rec(pool, pool.id_at(args, i), mut seen) { return true }
@@ -296,12 +299,25 @@ fn ty_contains_array_builder_rec(pool: TypePool, t: TypeId, mut seen: std.Set<u3
             false
         },
         TypeKind.Opaque { def: _, args } => {
+            if pool.get_nominal_regions(t).raw != 0u32 { return true }
             let i: u32 = 0u32
             while i < args.len {
                 if ty_contains_array_builder_rec(pool, pool.id_at(args, i), mut seen) { return true }
                 i = i + 1u32
             }
             false
+        },
+        TypeKind.Error { .. } => {
+            pool.get_nominal_regions(t).raw != 0u32
+        },
+        TypeKind.Fn { params, ret, fails: _, uses: _, regions } => {
+            if regions.raw != 0u32 { return true }
+            let i: u32 = 0u32
+            while i < params.len {
+                if ty_contains_array_builder_rec(pool, pool.id_at(params, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            ty_contains_array_builder_rec(pool, ret, mut seen)
         },
         _ => false,
     }
@@ -932,11 +948,27 @@ fn CheckCtx.check_assign_memo(
                             if op.mod_idx == ctx.mod_idx && !op.is_foreign {
                                 let inst_base: TypeId = instantiate_opaque_base(mut ctx, op.def, op.base_ty, eargs)
                                 let op_name: str = op.name.clone()
-                                if ty_contains_array_builder(ctx.env.pool, actual) || ty_contains_array_builder(ctx.env.pool, inst_base) {
+                                let is_nom_act: bool = match ka {
+                                    TypeKind.Struct { .. } => true,
+                                    TypeKind.Adt { .. } => true,
+                                    TypeKind.Opaque { .. } => true,
+                                    TypeKind.Error { .. } => true,
+                                    _ => false,
+                                }
+                                if !is_nom_act && (ty_contains_array_builder(ctx.env.pool, actual) || ty_contains_array_builder(ctx.env.pool, inst_base)) {
                                     let es_ab: str = format_type(ctx.env.pool, ctx.env.interner, expected)
                                     let as_ab: str = format_type(ctx.env.pool, ctx.env.interner, actual)
                                     ctx.diag("TypeMismatch", sp, "Type mismatch: expected '${es_ab}', got '${as_ab}'")
                                     return false
+                                }
+                                if is_nom_act {
+                                    let nom_ab_regs: RegionSetId = ctx.env.pool.union_regions(
+                                        collect_ty_regions(mut ctx.env.pool, actual),
+                                        collect_nominal_captured_regions(mut ctx.env.pool, actual),
+                                    )
+                                    if nom_ab_regs.raw != 0u32 {
+                                        ctx.env.pool.set_nominal_regions(expected, nom_ab_regs)
+                                    }
                                 }
                                 if type_eq_strict(ctx.env.pool, inst_base, actual)
                                     || (inst_base.raw == TY_TEXT.raw && actual.raw == TY_STATIC_TEXT.raw)
@@ -1482,6 +1514,7 @@ pub fn check_files_reuse_asts(
             pipe_lhs_is_lambda: false,
             pipe_lhs_expr: taut_syntax.NO_ID,
             hint_only: false,
+            in_map_record_cb: false,
             expr_types: expr_types_init,
             expr_hint_only: expr_hint_only_init,
             expr_expected_tys: expr_expected_tys_init,

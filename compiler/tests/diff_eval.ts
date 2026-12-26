@@ -7854,6 +7854,299 @@ pub export fn main(n: Int) -> Int = {
       expectStatus: "trap",
       expectTrapKind: "DomainBoundViolation",
     },
+    // =========================================================================
+    // Commit 87 (`#1316`): Neon D3, Opus B1/B3/B5, Astra P0 #4 / P1 #4
+    // =========================================================================
+    {
+      id: "domain/c87-neon-d3-contains-dir-val",
+      group: "domain",
+      src: `module C87D3ContDirV
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  Array.contains([q], q + q)
+}
+`,
+      fn: "C87D3ContDirV.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c87-neon-d3-contains-dir-arr",
+      group: "domain",
+      src: `module C87D3ContDirA
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  Array.contains([q + q], q)
+}
+`,
+      fn: "C87D3ContDirA.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c87-neon-d3-contains-pipe-val",
+      group: "domain",
+      src: `module C87D3ContPipeV
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  [q] |> Array.contains(q + q)
+}
+`,
+      fn: "C87D3ContPipeV.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c87-neon-d3-contains-pipe-arr",
+      group: "domain",
+      src: `module C87D3ContPipeA
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  [q + q] |> Array.contains(q)
+}
+`,
+      fn: "C87D3ContPipeA.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c87-neon-d3-fc-contains",
+      group: "domain",
+      src: `module C87D3FcCont
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  let f: fn(Array(D), D) -> Bool = Array.contains
+  f([q], q + q)
+}
+`,
+      fn: "C87D3FcCont.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c87-neon-d3-fc-len",
+      group: "domain",
+      src: `module C87D3FcLen
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let f: fn(Array(D)) -> Int = Array.len
+  f([q + q])
+}
+`,
+      fn: "C87D3FcLen.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c87-neon-d3-fc-get",
+      group: "domain",
+      src: `module C87D3FcGet
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> D = {
+  let q = D.from_int(n)
+  let f: fn(Array(D), Int) -> D = Array.get
+  f([q + q], 0)
+}
+`,
+      fn: "C87D3FcGet.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c87-neon-d3-fc-slice",
+      group: "domain",
+      src: `module C87D3FcSlice
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Array(D) = {
+  let q = D.from_int(n)
+  let f: fn(Array(D), Int, Int) -> Array(D) = Array.slice
+  f([q + q], 0, 1)
+}
+`,
+      fn: "C87D3FcSlice.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c87-neon-d3-fc-set",
+      group: "domain",
+      src: `module C87D3FcSet
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Array(D) = {
+  let q = D.from_int(n)
+  let f: fn(Array(D), Int, D) -> Array(D) = Array.set
+  f([q], 0, q + q)
+}
+`,
+      fn: "C87D3FcSet.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c87-neon-d3-fc-all",
+      group: "domain",
+      src: `module C87D3FcAll
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  let f: fn(Array(D), fn(D) -> Bool) -> Bool = Array.all
+  f([q + q], fn(x) => x > 0)
+}
+`,
+      fn: "C87D3FcAll.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "numerics/c87-opus-b1-int32-eq-if",
+      group: "numerics",
+      src: `module C87OpusB1I32
+level L1
+realm shared
+pub export fn main(n: Int) -> Int = {
+  let x: Int32 = 1
+  if x == if n > 0 { 1 } else { x } { 7 } else { 0 }
+}
+`,
+      fn: "C87OpusB1I32.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "numerics/c87-opus-b1-bigint-eq-if",
+      group: "numerics",
+      src: `module C87OpusB1Big
+level L1
+realm shared
+pub export fn main(n: Int) -> Int = {
+  let x: BigInt = 1
+  if x == if n > 0 { 1 } else { x } { 7 } else { 0 }
+}
+`,
+      fn: "C87OpusB1Big.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c87-opus-b3-pipe-k-push-oob",
+      group: "domain",
+      src: `module C87OpusB3Pipe
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r = { a: q, b: 1 }
+  let x = if n == 0 { r } else { Array.get(Array.build(fn(k) => { ..r, a: q + q } |> k.push()), 0) }
+  if x.a > 10 { 666 } else { 5 }
+}
+`,
+      fn: "C87OpusB3Pipe.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "patterns/c87-opus-b5-if-n-s",
+      group: "patterns",
+      src: `module C87OpusB5Join
+level L1
+realm shared
+pub type O(a) = | S(a) | N
+pub export fn main(n: Int) -> Int = {
+  let y = if n > 9 { N } else { S(n) }
+  match y {
+    S(v) => v + 1,
+    N => 0,
+  }
+}
+`,
+      fn: "C87OpusB5Join.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c87-astra-p0-4-eq-lhs-spread",
+      group: "domain",
+      src: `module C87AstraP0_4
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r = { x: q }
+  if ({ ..r, x: q + q }) == r { 1 } else { 7 }
+}
+`,
+      fn: "C87AstraP0_4.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c87-astra-p1-4-eq-opaque-pipe-fold",
+      group: "domain",
+      src: `module C87AstraP1_4
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub export fn main(n: Int) -> Int = {
+  let p: Pos = n
+  if ({ x: p }) == ([n] |> Array.fold(init: { x: n }, step: fn(a, i) => a)) { 7 } else { 0 }
+}
+`,
+      fn: "C87AstraP1_4.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
   ];
 }
 

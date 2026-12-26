@@ -977,6 +977,10 @@ fn check_builtin_call(
     } else {
         qualifier
     }
+    if q == "Int" && (fn_name == "div_euclid" || fn_name == "rem_euclid") && !ctx.has_import("Core.Int") {
+        ctx.diag("UnknownConstructor", sp, "Unknown constructor or path '${qualifier}' (add 'import Core.Int')")
+        return Option.Some(TY_ERROR)
+    }
     if q == "Array" || q == "Text" || q == "Decimal" || q == "Float64" {
         if !qualifier.starts_with("Core.") {
             let shadow_segs: Vec<str> = Vec.new()
@@ -1254,6 +1258,19 @@ fn check_builtin_call(
                 Option.Some(elem_ty) => {
                     let t1: TypeId = check_expr(mut ctx, a1.value, elem_ty)
                     let _ = ctx.check_assign(elem_ty, t1, sp, "contains")
+                    let unif_elem_c: TypeId = if elem_ty.raw == t1.raw || (ctx.env.pool.kind(t1) is TypeKind.Never) || (ctx.env.pool.kind(t1) is TypeKind.ErrorTy) {
+                        elem_ty
+                    } else if (ctx.env.pool.kind(elem_ty) is TypeKind.Never) {
+                        t1
+                    } else if ty_has_unnarrowed_dom(ctx.env.pool, t1) && !ty_has_unnarrowed_dom(ctx.env.pool, elem_ty) {
+                        elem_ty
+                    } else if ty_has_unnarrowed_dom(ctx.env.pool, elem_ty) && !ty_has_unnarrowed_dom(ctx.env.pool, t1) {
+                        t1
+                    } else {
+                        meet_domain_narrowing(mut ctx.env.pool, elem_ty, t1)
+                    }
+                    let inst_c: [TypeId; 2] = [ctx.env.pool.mk_array(unif_elem_c), unif_elem_c]
+                    ctx.env.record_call_inst_params(ctx.mod_idx, ctx.cur_expr_id, inst_c)
                     let tr_res: TraitCheckResult = check_trait(ctx.env.pool, ctx.env.payloads, elem_ty, BuiltinTrait.Eq, ctx.where_bounds)
                     if tr_res != TraitCheckResult.Ok {
                         ctx.diag(TraitCheckResult.error_code(tr_res), sp, "Array.contains requires Eq element type")
@@ -1622,16 +1639,43 @@ fn check_builtin_call(
             let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
             let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
             let t0: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
-            let n_exp_m1: TypeId = if is_decimal_big_ty(ctx.env.pool, t0) { TY_BIGINT } else { TY_INT }
+            let is_big_m1: bool = is_decimal_big_ty(ctx.env.pool, t0)
+            let n_exp_m1: TypeId = if is_big_m1 { TY_BIGINT } else { TY_INT }
             let t1: TypeId = check_expr(mut ctx, a1.value, n_exp_m1)
-            if !is_integer_ty(ctx.env.pool, t1) && ctx.env.pool.kind(t1) != TypeKind.Never {
+            let t1_base_m1: TypeId = match ctx.env.pool.kind(t1) {
+                TypeKind.Domain { def: dm1, .. } => match ctx.env.pool.get_domain_meta(dm1) {
+                    Option.Some(mm1) => mm1.base_ty,
+                    Option.None => t1,
+                },
+                _ => t1,
+            }
+            let valid_m1: bool = ctx.env.pool.kind(t1) == TypeKind.Never
+                || ctx.env.pool.kind(t1) == TypeKind.ErrorTy
+                || (if is_big_m1 { t1_base_m1.raw == TY_BIGINT.raw } else { t1_base_m1.raw == TY_INT.raw })
+            if !valid_m1 {
                 let s1: str = format_type(ctx.env.pool, ctx.env.interner, t1)
-                ctx.diag("TypeMismatch", a1.span, "Decimal.mul_int expects integer multiplier, got '${s1}'")
+                let want_m1: view str = if is_big_m1 { "BigInt" } else { "Int" }
+                ctx.diag("TypeMismatch", a1.span, "Decimal.mul_int expects '${want_m1}' multiplier, got '${s1}'")
             } else if ctx.env.pool.kind(t1) is TypeKind.Domain { .. } {
-                let is_call_m1: bool = ctx.ast.exprs[unwrap_paren_expr(ctx.ast, a1.value).to_u64()].kind is taut_syntax.ExprKind.Call { .. }
-                if is_call_m1 {
+                let k_m1: taut_syntax.ExprKind = ctx.ast.exprs[unwrap_paren_expr(ctx.ast, a1.value).to_u64()].kind
+                let is_dom_conv_m1: bool = match k_m1 {
+                    taut_syntax.ExprKind.Call { callee: dc_m1, .. } => match ctx.ast.exprs[dc_m1.to_u64()].kind {
+                        taut_syntax.ExprKind.Field { field: df_m1, .. } => {
+                            let dfn: view str = ctx.ast.idents[df_m1.to_u64()].name
+                            dfn == "from_int" || dfn == "from_decimal"
+                        },
+                        _ => false,
+                    },
+                    _ => false,
+                }
+                let is_ctrl_or_call_m1: bool = !is_dom_conv_m1 && ((k_m1 is taut_syntax.ExprKind.Call { .. })
+                    || (k_m1 is taut_syntax.ExprKind.Block { .. })
+                    || (k_m1 is taut_syntax.ExprKind.If { .. })
+                    || (k_m1 is taut_syntax.ExprKind.Match { .. }))
+                if is_ctrl_or_call_m1 {
                     let s1: str = format_type(ctx.env.pool, ctx.env.interner, t1)
-                    ctx.diag("DomainMismatch", a1.span, "Cannot implicitly convert domain '${s1}' to 'Int'")
+                    let want_m1: view str = if is_big_m1 { "BigInt" } else { "Int" }
+                    ctx.diag("DomainMismatch", a1.span, "Cannot implicitly convert domain '${s1}' to '${want_m1}'")
                 }
             }
             match decimal_scale_of(ctx.env.pool, t0) {
@@ -2516,8 +2560,11 @@ fn check_array_map(
                 let diags_before_lam: u64 = ctx.env.diagnostics.len()
                 let elem_allow_ho_m: bool = elem_ret_hint.raw != NO_TYPE && (ctx.env.pool.kind(elem_ret_hint) is TypeKind.Record { .. }) && ty_has_any_domain(ctx.env.pool, elem_ret_hint)
                 let prev_ho_m1: bool = ctx.hint_only
+                let prev_mcb_m1: bool = ctx.in_map_record_cb
                 ctx.hint_only = map_hint_only && elem_allow_ho_m
+                ctx.in_map_record_cb = true
                 let rt_l: TypeId = check_callback_1(mut ctx, cb_unwrapped, elem_ty, elem_ret_hint, sp, "map")
+                ctx.in_map_record_cb = prev_mcb_m1
                 ctx.hint_only = prev_ho_m1
                 let lam_had_diags: bool = ctx.env.diagnostics.len() > diags_before_lam
                 let lam_errs: Vec<DefId> = Vec.with_capacity(ctx.try_body_errors.len())
@@ -2530,8 +2577,11 @@ fn check_array_map(
             } else {
                 let elem_allow_ho_m2: bool = elem_ret_hint.raw != NO_TYPE && (ctx.env.pool.kind(elem_ret_hint) is TypeKind.Record { .. }) && ty_has_any_domain(ctx.env.pool, elem_ret_hint)
                 let prev_ho_m2: bool = ctx.hint_only
+                let prev_mcb_m2: bool = ctx.in_map_record_cb
                 ctx.hint_only = map_hint_only && elem_allow_ho_m2
+                ctx.in_map_record_cb = true
                 let rt_m2: TypeId = check_callback_1(mut ctx, cb_unwrapped, elem_ty, elem_ret_hint, sp, "map")
+                ctx.in_map_record_cb = prev_mcb_m2
                 ctx.hint_only = prev_ho_m2
                 rt_m2
             }
@@ -3578,6 +3628,7 @@ fn check_ctor_call_prefixed(
                 let es_cnt: u32 = 0u32
                 let es_mod: u32 = 0u32
                 let es_nm: str = ""
+                let es_kind_ok: bool = false
                 let esi: u32 = 0u32
                 while esi < es_ct.len {
                     match ctx.env.pool.kind(ctx.env.pool.id_at(es_ct, esi)) {
@@ -3587,10 +3638,13 @@ fn check_ctor_call_prefixed(
                                     let er_ct: view ErrorInfo = ctx.env.errors[eidx_ct.to_owned().to_u64()]
                                     let vit: u64 = 0u64
                                     while vit < er_ct.variants.len() {
-                                        if er_ct.variants[vit].name == ctor_name && er_ct.variants[vit].is_tuple {
+                                        if er_ct.variants[vit].name == ctor_name {
                                             es_cnt = es_cnt + 1u32
-                                            es_mod = er_ct.mod_idx
-                                            es_nm = er_ct.name.clone()
+                                            if er_ct.variants[vit].is_tuple {
+                                                es_mod = er_ct.mod_idx
+                                                es_nm = er_ct.name.clone()
+                                                es_kind_ok = true
+                                            }
                                         }
                                         vit = vit + 1u64
                                     }
@@ -3606,7 +3660,7 @@ fn check_ctor_call_prefixed(
                     ctx.diag("AmbiguousConstructor", sp, "Ambiguous bare constructor '${ctor_name}'; qualify with its declaring error name")
                     return Option.Some(TY_ERROR)
                 }
-                if es_cnt == 1u32 {
+                if es_cnt == 1u32 && es_kind_ok {
                     eff_mod_idx = es_mod
                     owner_qual = es_nm
                 }
@@ -5888,8 +5942,9 @@ pub fn check_pipe_call_rhs_ex(
                                             } else {
                                                 acc_ty
                                             }
+                                            let exp_has_op_pfi: bool = expected.raw != NO_TYPE && { let _sop_pfi: std.Set<u32> = std.Set.new(); ty_contains_opaque(ctx.env.pool, expected, mut _sop_pfi) }
                                             let prev_ho_fip: bool = ctx.hint_only
-                                            ctx.hint_only = pipe_hint_only && expected.raw != NO_TYPE
+                                            ctx.hint_only = pipe_hint_only && expected.raw != NO_TYPE && !exp_has_op_pfi
                                             let it: TypeId = check_expr(mut ctx, a.value, init_hint_p)
                                             ctx.hint_only = prev_ho_fip
                                             fold_regs = ctx.env.pool.union_regions(fold_regs, collect_ty_regions(mut ctx.env.pool, it))
@@ -6117,8 +6172,11 @@ pub fn check_pipe_call_rhs_ex(
                                             ctx.try_body_errors = Vec.new()
                                             let diags_before_lamp: u64 = ctx.env.diagnostics.len()
                                             let elem_allow_ho_pm: bool = elem_ret_hint_p.raw != NO_TYPE && (ctx.env.pool.kind(elem_ret_hint_p) is TypeKind.Record { .. }) && ty_has_any_domain(ctx.env.pool, elem_ret_hint_p)
+                                            let prev_mcb_pm1: bool = ctx.in_map_record_cb
                                             ctx.hint_only = pipe_hint_only && elem_allow_ho_pm
+                                            ctx.in_map_record_cb = true
                                             let rt_lp: TypeId = check_callback_1(mut ctx, a0.value, elem_ty, elem_ret_hint_p, sp, "map")
+                                            ctx.in_map_record_cb = prev_mcb_pm1
                                             ctx.hint_only = false
                                             let lam_had_diags_p: bool = ctx.env.diagnostics.len() > diags_before_lamp
                                             let lam_errs_p: Vec<DefId> = Vec.with_capacity(ctx.try_body_errors.len())
@@ -6130,8 +6188,11 @@ pub fn check_pipe_call_rhs_ex(
                                             rt_lp
                                         } else {
                                             let elem_allow_ho_pm2: bool = elem_ret_hint_p.raw != NO_TYPE && (ctx.env.pool.kind(elem_ret_hint_p) is TypeKind.Record { .. }) && ty_has_any_domain(ctx.env.pool, elem_ret_hint_p)
+                                            let prev_mcb_pm2: bool = ctx.in_map_record_cb
                                             ctx.hint_only = pipe_hint_only && elem_allow_ho_pm2
+                                            ctx.in_map_record_cb = true
                                             let rt_lp2: TypeId = check_callback_1(mut ctx, a0.value, elem_ty, elem_ret_hint_p, sp, "map")
+                                            ctx.in_map_record_cb = prev_mcb_pm2
                                             ctx.hint_only = false
                                             rt_lp2
                                         }
@@ -6208,15 +6269,43 @@ pub fn check_pipe_call_rhs_ex(
                                     return TY_ERROR
                                 }
                                 let a0: view taut_syntax.CallArg = ctx.ast.call_args[args.start.to_u64()]
-                                let n_exp_pm1: TypeId = if is_decimal_big_ty(ctx.env.pool, lty) { TY_BIGINT } else { TY_INT }
+                                let is_big_pm1: bool = is_decimal_big_ty(ctx.env.pool, lty)
+                                let n_exp_pm1: TypeId = if is_big_pm1 { TY_BIGINT } else { TY_INT }
                                 let t1: TypeId = check_expr(mut ctx, a0.value, n_exp_pm1)
-                                if !is_integer_ty(ctx.env.pool, t1) && ctx.env.pool.kind(t1) != TypeKind.Never {
-                                    ctx.diag("TypeMismatch", a0.span, "Decimal.mul_int expects integer multiplier")
+                                let t1_base_pm1: TypeId = match ctx.env.pool.kind(t1) {
+                                    TypeKind.Domain { def: dpm1, .. } => match ctx.env.pool.get_domain_meta(dpm1) {
+                                        Option.Some(mpm1) => mpm1.base_ty,
+                                        Option.None => t1,
+                                    },
+                                    _ => t1,
+                                }
+                                let valid_pm1: bool = ctx.env.pool.kind(t1) == TypeKind.Never
+                                    || ctx.env.pool.kind(t1) == TypeKind.ErrorTy
+                                    || (if is_big_pm1 { t1_base_pm1.raw == TY_BIGINT.raw } else { t1_base_pm1.raw == TY_INT.raw })
+                                if !valid_pm1 {
+                                    let s1: str = format_type(ctx.env.pool, ctx.env.interner, t1)
+                                    let want_pm1: view str = if is_big_pm1 { "BigInt" } else { "Int" }
+                                    ctx.diag("TypeMismatch", a0.span, "Decimal.mul_int expects '${want_pm1}' multiplier, got '${s1}'")
                                 } else if ctx.env.pool.kind(t1) is TypeKind.Domain { .. } {
-                                    let is_call_pm1: bool = ctx.ast.exprs[unwrap_paren_expr(ctx.ast, a0.value).to_u64()].kind is taut_syntax.ExprKind.Call { .. }
-                                    if is_call_pm1 {
+                                    let k_pm1: taut_syntax.ExprKind = ctx.ast.exprs[unwrap_paren_expr(ctx.ast, a0.value).to_u64()].kind
+                                    let is_dom_conv_pm1: bool = match k_pm1 {
+                                        taut_syntax.ExprKind.Call { callee: dc_pm1, .. } => match ctx.ast.exprs[dc_pm1.to_u64()].kind {
+                                            taut_syntax.ExprKind.Field { field: df_pm1, .. } => {
+                                                let dfnp: view str = ctx.ast.idents[df_pm1.to_u64()].name
+                                                dfnp == "from_int" || dfnp == "from_decimal"
+                                            },
+                                            _ => false,
+                                        },
+                                        _ => false,
+                                    }
+                                    let is_ctrl_or_call_pm1: bool = !is_dom_conv_pm1 && ((k_pm1 is taut_syntax.ExprKind.Call { .. })
+                                        || (k_pm1 is taut_syntax.ExprKind.Block { .. })
+                                        || (k_pm1 is taut_syntax.ExprKind.If { .. })
+                                        || (k_pm1 is taut_syntax.ExprKind.Match { .. }))
+                                    if is_ctrl_or_call_pm1 {
                                         let s1: str = format_type(ctx.env.pool, ctx.env.interner, t1)
-                                        ctx.diag("DomainMismatch", a0.span, "Cannot implicitly convert domain '${s1}' to 'Int'")
+                                        let want_pm1: view str = if is_big_pm1 { "BigInt" } else { "Int" }
+                                        ctx.diag("DomainMismatch", a0.span, "Cannot implicitly convert domain '${s1}' to '${want_pm1}'")
                                     }
                                 }
                                 match decimal_scale_of(ctx.env.pool, lty) {
@@ -6236,6 +6325,19 @@ pub fn check_pipe_call_rhs_ex(
                                 let a0: view taut_syntax.CallArg = ctx.ast.call_args[args.start.to_u64()]
                                 let vty: TypeId = check_expr(mut ctx, a0.value, elem_ty)
                                 let _ = ctx.check_assign(elem_ty, vty, a0.span, "contains")
+                                let unif_elem_pc: TypeId = if elem_ty.raw == vty.raw || (ctx.env.pool.kind(vty) is TypeKind.Never) || (ctx.env.pool.kind(vty) is TypeKind.ErrorTy) {
+                                    elem_ty
+                                } else if (ctx.env.pool.kind(elem_ty) is TypeKind.Never) {
+                                    vty
+                                } else if ty_has_unnarrowed_dom(ctx.env.pool, vty) && !ty_has_unnarrowed_dom(ctx.env.pool, elem_ty) {
+                                    elem_ty
+                                } else if ty_has_unnarrowed_dom(ctx.env.pool, elem_ty) && !ty_has_unnarrowed_dom(ctx.env.pool, vty) {
+                                    vty
+                                } else {
+                                    meet_domain_narrowing(mut ctx.env.pool, elem_ty, vty)
+                                }
+                                let inst_pc: [TypeId; 2] = [ctx.env.pool.mk_array(unif_elem_pc), unif_elem_pc]
+                                ctx.env.record_call_inst_params(ctx.mod_idx, ctx.cur_expr_id, inst_pc)
                                 let tr = check_trait(ctx.env.pool, ctx.env.payloads, elem_ty, BuiltinTrait.Eq, ctx.where_bounds)
                                 if tr != TraitCheckResult.Ok {
                                     ctx.diag(TraitCheckResult.error_code(tr), sp, "Array.contains requires Eq element type")

@@ -8536,6 +8536,86 @@ pub export fn wrap(n: Int, q: D) -> Int = {
 `),
     { ok: true },
   );
+  // --- 72. Commit 87 #1303 Neon XHigh D1-D6 ---
+  add(
+    "region/c87-neon-d2-opaque-wrapf-escape-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+pub struct WrapF { f: fn(Int) -> () }
+pub opaque type OF = WrapF
+pub export fn wrap() -> Array(OF) = {
+  Array.build(fn(outer) => {
+    let _ys = Array.build(fn(inner) => {
+      let w: OF = WrapF { f: fn(x) => inner.push(x) }
+      outer.push(w)
+    })
+    ()
+  })
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c87-neon-d5-dmul-int32-reject",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+pub export fn wrap(x: Int32) -> Int = {
+  let _r = Decimal.mul_int(1.00d, x)
+  0
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c87-neon-d5-dmul-if-domain-reject",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int, q: D) -> Int = {
+  let _r = Decimal.mul_int(1.00d, if n > 0 { q } else { q })
+  0
+}
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "domain/c87-neon-d5-dmul-pipe-if-domain-reject",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int, q: D) -> Int = {
+  let _r = 1.00d |> Decimal.mul_int(if n > 0 { q } else { q })
+  0
+}
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "core/c87-neon-d6-fc-core-text-no-import-reject",
+    "core",
+    wrapMod(`
+pub export fn wrap() -> Bool = {
+  let f: fn(Text) -> Bool = Core.Text.is_empty
+  f("")
+}
+`),
+    { ok: false, code: "UnknownConstructor" },
+  );
+  add(
+    "core/c87-neon-d6-fc-arr-contains-no-import-reject",
+    "core",
+    wrapMod(`
+pub export fn wrap() -> Bool = {
+  let f: fn(Array(Int), Int) -> Bool = Array.contains
+  f([1], 1)
+}
+`),
+    { ok: false, code: "UnknownConstructor" },
+  );
   add(
     "domain/c84-c83-9-id-if-pos-int-reject",
     "domain",

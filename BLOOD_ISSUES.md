@@ -31,7 +31,7 @@ Track every suspected compiler bug, stdlib gap/defect, ergonomics issue, or work
 
 ### BI-001: `std.SecureMap.new()` requires `std.sys.Random` with no deterministic-seed constructor for pure compiler passes
 - **Kind:** `stdlib` / `workaround`
-- **Status:** `open`
+- **Status:** `resolved` — `std.SecureMap.with_key(std.crypto.SipKey.from_bytes([...]))` exists in stock Blood `0.0.22` with zero effects
 - **Blood Version:** `blood 0.0.22 (#609f4152, store vintage #97d9c993)`
 - **OS:** macOS (darwin)
 - **Location in `taut`:** `compiler/pkg/taut_base/src/intern.blood:17-24`
@@ -47,7 +47,7 @@ Track every suspected compiler bug, stdlib gap/defect, ergonomics issue, or work
 
 ### BI-002: `std.hash` lacks SHA-256 (required for `taut.contracts.lock` parity)
 - **Kind:** `stdlib`
-- **Status:** `open`
+- **Status:** `resolved` — `std.crypto.sha256` / `std.crypto.Sha256` exists in `std/crypto/sha256.blood`
 - **Blood Version:** `blood 0.0.22 (#609f4152, store vintage #97d9c993)`
 - **OS:** macOS (darwin)
 - **Location in `taut`:** `compiler/pkg/taut_base/src/hash.blood`
@@ -57,7 +57,7 @@ Track every suspected compiler bug, stdlib gap/defect, ergonomics issue, or work
 
 ### BI-003: `if ... { s[a..b] } else { s.clone() }` rejected as `unsupported ownership` pointing at `s.clone()`
 - **Kind:** `bug` / `workaround`
-- **Status:** `open`
+- **Status:** `upstreamed` — https://github.com/anomalyco/blood/issues/7331
 - **Blood Version:** `blood 0.0.22 (#609f4152, store vintage #97d9c993)`
 - **OS:** macOS (Darwin 27.0.0 arm64)
 - **Location in `taut`:** `compiler/pkg/taut_core/src/module_graph.blood:102-119` (`normalize_rel_path`)
@@ -90,7 +90,7 @@ Track every suspected compiler bug, stdlib gap/defect, ergonomics issue, or work
 
 ### BI-004: `[lower] unsupported construct: write_shape` when calling `.to_u64()` directly on `view u32`
 - **Kind:** `bug`
-- **Status:** `open`
+- **Status:** `fixed` upstream on `dev` — duplicate of https://github.com/anomalyco/blood/issues/645, fixed in PR `#6494` (`92c892c7`)
 - **Blood Version:** `blood 0.0.22 (#609f4152, store vintage #97d9c993)`
 - **OS:** macOS (Darwin 27.0.0 arm64)
 - **Location in `taut`:** `compiler/pkg/taut_typecheck/src/check_decls.blood` (7 `Map.get_view` `Option.Some(v)` sites)
@@ -118,7 +118,7 @@ Track every suspected compiler bug, stdlib gap/defect, ergonomics issue, or work
 
 ### BI-005: `blood profile --static` undercounts aarch64 multi-page stack probes
 - **Kind:** `bug` / `ergonomics`
-- **Status:** `open`
+- **Status:** `upstreamed` — https://github.com/anomalyco/blood/issues/7330
 - **Blood Version:** `blood 0.0.22 (#609f4152, store vintage #97d9c993)`
 - **OS:** macOS (Darwin 27.0.1 arm64)
 - **Location in `taut`:** `compiler/pkg/taut_js/src/emit_expr.blood` (`emit_expr_js`), `compiler/pkg/taut_interp/src/eval.blood` (`Interp.eval_expr`)
@@ -130,7 +130,7 @@ Track every suspected compiler bug, stdlib gap/defect, ergonomics issue, or work
 
 ### BI-006: `blood profile --release <target> --fn ... --asm -- --version` rejects flags after `--`
 - **Kind:** `bug` / `ergonomics`
-- **Status:** `open`
+- **Status:** `wont-file` — intended behavior for static `--asm`/`--static` modes; tracked in https://github.com/anomalyco/blood/issues/6997
 - **Blood Version:** `blood 0.0.22 (#609f4152, store vintage #97d9c993)`
 - **OS:** macOS (Darwin 27.0.1 arm64)
 - **Location in `taut`:** CLI invocation of `blood profile`
