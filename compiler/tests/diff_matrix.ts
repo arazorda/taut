@@ -989,6 +989,10 @@ function buildCommit87Matrix(): MatrixModule[] {
     `pub error E101B = | BadB(Color101)`,
     `pub type Dis101A = | Same101`,
     `pub type Dis101B = | Same101`,
+    `pub struct S102 { n: Int, c: Color101 }`,
+    `pub type W102 = | W({ c: Color101, x: Int })`,
+    `pub domain DecDom102 = Decimal53(2) in 0.00d..=1.00d`,
+    `pub struct Row65 { ${Array.from({ length: 65 }, (_, i) => `c${i}: Int`).join(", ")}, status: Color101 }`,
     `pub struct Bx { v: Int }`,
     `pub struct BxD { v: (D, Int) }`,
     `pub struct Pair { a: D, b: D }`,
@@ -1164,6 +1168,9 @@ function buildCommit87Matrix(): MatrixModule[] {
     `fn chk_ens_var100(n: Int) -> Int fails { E100 }\n  ensures match outcome { Ok(v) => v == 0, Fail(E100.EA) => true, Fail(E100.EB) => true, }\n  = { if n == 6 { fail E100.EA } else { 0 } }`,
     `fn ens_dec53_101(n: Int) -> Decimal53(2)\n  ensures match outcome { Ok(1.00d) => false, Ok(_) => true, Fail(_) => true, }\n  = 1.00d`,
     `fn es_fn101(n: Int) -> Int fails { E101A, E101B } = if n > 0 { fail E101A.BadA(Color101.Red101) } else { fail E101B.BadB(Color101.Blue101) }`,
+    `fn req_rm102(m: RoundingMode) -> Int\n  requires match m { Ceil => false, HalfEven | Floor | Trunc => true, }\n  = 1`,
+    `fn ens_qual_ok102(n: Int) -> Int\n  ensures match outcome { Outcome.Ok(6) => false, Ok(_) => true, Fail(_) => true, }\n  = n`,
+    `fn req_w32_102(x: WrapInt32) -> Int\n  requires match x { 4294967295 => false, _ => true, }\n  = 1`,
     `fn val(v: a) -> a fails { E } = v`,
     `fn id(v: a) -> a = v`,
   ].join("\n");
@@ -1739,6 +1746,32 @@ function buildCommit87Matrix(): MatrixModule[] {
   pushC98(`m6/c101/errset-payload`, `try { es_fn101(n: n)? } catch { BadA(Color101.Red101) => 1, BadA(Color101.Blue101) => 2, BadB(Color101.Red101) => 3, BadB(Color101.Blue101) => 4, }`);
   pushC98(`m6/c101/inv-div0-dir`, `Array.fold([1, 2], init: n, invariant (i, _a) => 1 / (i - i) == 0, step: fn(a, i) => a + i)`);
   pushC98(`m6/c101/inv-oob-pipe`, `let xs = [10]\n  xs |> Array.fold(init: n, invariant (i, _a) => Array.get(xs, 99) == 0, step: fn(a, i) => a + i)`);
+  // Commit 102: Or alt2+, R1/C101-NB1, width vs depth > 64, cross-column ctor, RoundingMode & nested Outcome, WrapInt32, 01, decimal bounds & -0.00d, struct unreach.
+  pushC98(`m6/c102/or-rej-int-rec`, `match n { 1 | { a: { b: 2 } } => 10, _ => 0, }`);
+  pushC98(`m6/c102/or-rej-tup-rec-rhs`, `match (true, n) { (true, v) | (false, { x: v }) => v, _ => 0, }`);
+  pushC98(`m6/c102/or-rej-rec-closed-rest`, `match { b: true, c: Color101.Red101 } { { b: true, c: Color101.Red101 } | { b: false, .. } => 1, _ => 0, }`);
+  pushC98(`m6/c102/or-rej-struct-closed-rest`, `let s = S102 { n: 1, c: Color101.Red101 }\n  match s { S102 { n: 1, c: Color101.Red101 } | S102 { n: 2, .. } => 10, _ => 0, }`);
+  pushC98(`m6/c102/or-rej-rec-missing-field`, `match { n: 1, m: 2 } { { n: 1, m: 2 } | { n: 2 } => 10, _ => 0, }`);
+  pushC98(`m6/c102/r1-adt-rec-rest`, `let t: W102 = W102.W({ c: Color101.Red101, x: n })\n  match t { W({ x, .. }) => x, }`);
+  pushC98(`m6/c102/nb1-let-rec-wild`, `let r = { n: n, c: Color101.Red101 }\n  let { n: v, c: _ } = r\n  v`);
+  pushC98(`m6/c102/nb1-let-struct-rest`, `let s = S102 { n: n, c: Color101.Red101 }\n  let S102 { n: v, .. } = s\n  v`);
+  pushC98(`m6/c102/depth-row65`, `let r = Row65 { ${Array.from({ length: 65 }, (_, i) => `c${i}: 0`).join(", ")}, status: Color101.Blue101 }\n  match r { Row65 { status: Color101.Red101, .. } => 1, Row65 { status: Color101.Blue101, .. } => 2, }`);
+  pushC98(`m6/c102/xcol-rej-ctor`, `match (Color101.Blue101, n) { (Blue101, Red101) => 3, (Red101, _) => 4, (Blue101, _) => 5, }`);
+  pushC98(`m6/c102/rm-unq-match`, `let m: RoundingMode = Ceil\n  match m { HalfEven => 1, Floor => 2, Ceil => 3, Trunc => 4, }`);
+  pushC98(`m6/c102/rm-core-match`, `let m: RoundingMode = Ceil\n  match m { Core.RoundingMode.HalfEven => 1, Core.RoundingMode.Floor => 2, Core.RoundingMode.Ceil => 3, Core.RoundingMode.Trunc => 4, }`, { int: 3 });
+  pushC98(`m6/c102/rm-requires-trap`, `req_rm102(m: Ceil)`);
+  pushC98(`m6/c102/rm-nested-tup`, `match (Floor, n) { (HalfEven, _) => 1, (Floor, v) => v, (Ceil, _) => 3, (Trunc, _) => 4, }`);
+  pushC98(`m6/c102/outcome-nested-tup`, `let o: Outcome(Int, E100) = Ok(n)\n  match (o, 1) { (Ok(v), _) => v, (Fail(E100.EA) | Fail(E100.EB), _) => 0, }`);
+  pushC98(`m6/c102/outcome-ens-qual-ok`, `ens_qual_ok102(n: n)`);
+  pushC98(`m6/c102/outcome-exec-qual`, `let o: Outcome(Int, E100) = Ok(n)\n  match o { Outcome.Ok(x) => x, Core.Outcome.Fail(E100.EA) | Core.Outcome.Fail(E100.EB) => 0, }`);
+  pushC98(`m6/c102/wrap32-exec`, `let x: WrapInt32 = -1\n  match x { 4294967295 => 1, _ => 2, }`);
+  pushC98(`m6/c102/wrap32-requires-trap`, `let x: WrapInt32 = -1\n  req_w32_102(x: x)`);
+  pushC98(`m6/c102/leading-zero-01`, `match 1 { 01 => 1, _ => 2, }`);
+  pushC98(`m6/c102/dec-rej-dom-oob`, `let x: DecDom102 = 0.50d\n  match x { 2.00d => 1, _ => 2, }`);
+  pushC98(`m6/c102/dec-rej-dec53-oob`, `let x: Decimal53(2) = 0.50d\n  match x { 90071992547409.92d => 1, _ => 2, }`);
+  pushC98(`m6/c102/dec-rej-negzero-or`, `let x: Decimal53(2) = 0.00d\n  match x { 0.00d | -0.00d => 1, _ => 2, }`);
+  pushC98(`m6/c102/dec-rej-negzero-unreach`, `let x: Decimal53(2) = 0.00d\n  match x { 0.00d => 1, -0.00d => 2, _ => 3, }`);
+  pushC98(`m6/c102/struct-rej-unreach`, `let b: Box99(Bool) = Box99 { a: true }\n  match b { Box99 { a: true } => 1, Box99 { a: false } => 2, _ => 3, }`);
   // Isolated modules for bare Ok/Fail/Ceil/Floor on user ADT & error types.
   const c101HealthMod: MatrixModule = {
     modName: "DM6_C101_H",
@@ -1746,6 +1779,7 @@ function buildCommit87Matrix(): MatrixModule[] {
     fns: [
       { id: "m6/c101/user-health-ok", fnName: "h_ok", arg: 6, srcBody: `pub export fn h_ok(n: Int) -> Int = { let h: Health = Ok\n  match h { Ok => 200, Down => 503, } }` },
       { id: "m6/c101/user-ceil-floor", fnName: "h_cf", arg: 6, srcBody: `pub export fn h_cf(n: Int) -> Int = { let d: Dir = Ceil\n  match d { Ceil => 11, Floor => 22, } }` },
+      { id: "m6/c102/rm-shadow-ceil", fnName: "h_rm", arg: 6, srcBody: `pub export fn h_rm(n: Int) -> Int = { let m: RoundingMode = Ceil\n  match m { HalfEven => 1, Floor => 2, Ceil => 3, Trunc => 4, } }` },
     ],
   };
   const c101ResMod: MatrixModule = {

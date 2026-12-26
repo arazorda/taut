@@ -550,6 +550,10 @@ fn check_ident_expr(
         Option.Some(ty) => return ty,
         Option.None => {},
     }
+    // 1b. If expected type is explicitly `RoundingMode`, prefer built-in rounding mode literals over shadowing user variants.
+    if expected.raw == TY_ROUNDING_MODE.raw && (nm == "HalfEven" || nm == "Floor" || nm == "Ceil" || nm == "Trunc") {
+        return TY_ROUNDING_MODE
+    }
     // 2. Top-level `let`, `fn`, or nullary ADT/Error constructor in current module (check BEFORE RoundingMode!)
     let segs: Vec<str> = Vec.new()
     segs.push(nm.to_owned())
@@ -3823,10 +3827,14 @@ fn check_block_expr(
 }
 
 fn bind_pattern(mut ctx: CheckCtx, pat_id: u32, ty: TypeId) {
-    bind_pattern_ex(mut ctx, pat_id, ty, false)
+    bind_pattern_full(mut ctx, pat_id, ty, false, false)
 }
 
 fn bind_pattern_ex(mut ctx: CheckCtx, pat_id: u32, ty: TypeId, is_let: bool) {
+    bind_pattern_full(mut ctx, pat_id, ty, is_let, false)
+}
+
+fn bind_pattern_full(mut ctx: CheckCtx, pat_id: u32, ty: TypeId, is_let: bool, inside_adt_payload: bool) {
     let sp: taut_syntax.NodeSpan = ctx.ast.pats[pat_id.to_u64()].span
     match ctx.ast.pats[pat_id.to_u64()].kind {
         taut_syntax.PatKind.Wildcard => {},
@@ -3841,7 +3849,7 @@ fn bind_pattern_ex(mut ctx: CheckCtx, pat_id: u32, ty: TypeId, is_let: bool) {
             // Bind names from the first alternative (patterns.blood verifies identical bindings across all alts!).
             if alts.len > 0u32 {
                 let a0: u32 = ctx.ast.id_pool[alts.start.to_u64()]
-                bind_pattern_ex(mut ctx, a0, ty, false)
+                bind_pattern_full(mut ctx, a0, ty, false, inside_adt_payload)
             }
         },
         taut_syntax.PatKind.Tuple { elems } => {
@@ -3855,7 +3863,7 @@ fn bind_pattern_ex(mut ctx: CheckCtx, pat_id: u32, ty: TypeId, is_let: bool) {
                     while i < elems.len {
                         let eid: u32 = ctx.ast.id_pool[(elems.start + i).to_u64()]
                         let ety: TypeId = if i < te.len { ctx.env.pool.id_at(te, i) } else { TY_ERROR }
-                        bind_pattern_ex(mut ctx, eid, ety, is_let)
+                        bind_pattern_full(mut ctx, eid, ety, is_let, inside_adt_payload)
                         i = i + 1u32
                     }
                 },
@@ -3863,7 +3871,7 @@ fn bind_pattern_ex(mut ctx: CheckCtx, pat_id: u32, ty: TypeId, is_let: bool) {
                     let i: u32 = 0u32
                     while i < elems.len {
                         let eid: u32 = ctx.ast.id_pool[(elems.start + i).to_u64()]
-                        bind_pattern_ex(mut ctx, eid, TY_NEVER, is_let)
+                        bind_pattern_full(mut ctx, eid, TY_NEVER, is_let, inside_adt_payload)
                         i = i + 1u32
                     }
                 },
@@ -3871,7 +3879,7 @@ fn bind_pattern_ex(mut ctx: CheckCtx, pat_id: u32, ty: TypeId, is_let: bool) {
                     let i: u32 = 0u32
                     while i < elems.len {
                         let eid: u32 = ctx.ast.id_pool[(elems.start + i).to_u64()]
-                        bind_pattern_ex(mut ctx, eid, TY_ERROR, is_let)
+                        bind_pattern_full(mut ctx, eid, TY_ERROR, is_let, inside_adt_payload)
                         i = i + 1u32
                     }
                 },
@@ -3881,7 +3889,7 @@ fn bind_pattern_ex(mut ctx: CheckCtx, pat_id: u32, ty: TypeId, is_let: bool) {
                     let i: u32 = 0u32
                     while i < elems.len {
                         let eid: u32 = ctx.ast.id_pool[(elems.start + i).to_u64()]
-                        bind_pattern_ex(mut ctx, eid, TY_ERROR, is_let)
+                        bind_pattern_full(mut ctx, eid, TY_ERROR, is_let, inside_adt_payload)
                         i = i + 1u32
                     }
                 },
@@ -3919,10 +3927,10 @@ fn bind_pattern_ex(mut ctx: CheckCtx, pat_id: u32, ty: TypeId, is_let: bool) {
                                 taut_syntax.PatKind.Wildcard => true,
                                 _ => false,
                             }
-                            if !ctx.in_contract && field_pat_violates_closed_sum(ctx.env.pool, ctx.closed_tbl, fty, is_w, false, false) {
+                            if !ctx.in_contract && !is_let && !inside_adt_payload && field_pat_violates_closed_sum(ctx.env.pool, ctx.closed_tbl, fty, is_w, false, false) {
                                 ctx.diag("WildcardOnAdtForbidden", fp.span, "Wildcard '_' is forbidden on closed ADT/error field '${fnm}'")
                             }
-                            bind_pattern_ex(mut ctx, fp.pat, fty, is_let)
+                            bind_pattern_full(mut ctx, fp.pat, fty, is_let, inside_adt_payload)
                         }
                         fi = fi + 1u32
                     }
@@ -3936,7 +3944,7 @@ fn bind_pattern_ex(mut ctx: CheckCtx, pat_id: u32, ty: TypeId, is_let: bool) {
                             }
                             ri = ri + 1u32
                         }
-                    } else if !is_let && !ctx.in_contract {
+                    } else if !is_let && !ctx.in_contract && !inside_adt_payload {
                         let ri: u32 = 0u32
                         while ri < rf.len {
                             let fe: FieldEntry = ctx.env.pool.field_at(rf, ri)
@@ -4052,10 +4060,10 @@ fn bind_pattern_ex(mut ctx: CheckCtx, pat_id: u32, ty: TypeId, is_let: bool) {
                                         taut_syntax.PatKind.Wildcard => true,
                                         _ => false,
                                     }
-                                    if !ctx.in_contract && !is_let && field_pat_violates_closed_sum(ctx.env.pool, ctx.closed_tbl, fty, is_w, false, false) {
+                                    if !ctx.in_contract && !is_let && !inside_adt_payload && field_pat_violates_closed_sum(ctx.env.pool, ctx.closed_tbl, fty, is_w, false, false) {
                                         ctx.diag("WildcardOnAdtForbidden", fp.span, "Wildcard '_' is forbidden on closed ADT/error field '${fnm}'")
                                     }
-                                    bind_pattern_ex(mut ctx, fp.pat, fty, is_let)
+                                    bind_pattern_full(mut ctx, fp.pat, fty, is_let, inside_adt_payload)
                                 }
                                 fi = fi + 1u32
                             }
@@ -4067,7 +4075,7 @@ fn bind_pattern_ex(mut ctx: CheckCtx, pat_id: u32, ty: TypeId, is_let: bool) {
                                     }
                                     fk = fk + 1u64
                                 }
-                            } else if !ctx.in_contract {
+                            } else if !ctx.in_contract && !is_let && !inside_adt_payload {
                                 // Reject `..` ignoring a field whose type contains a closed ADT/error sum!
                                 let fk: u64 = 0u64
                                 while fk < fnames.len() {
@@ -4142,7 +4150,7 @@ fn bind_pattern_ex(mut ctx: CheckCtx, pat_id: u32, ty: TypeId, is_let: bool) {
                             if fp.shorthand {
                                 ctx.bind_local(fnm, fty, fp.span)
                             } else {
-                                bind_pattern(mut ctx, fp.pat, fty)
+                                bind_pattern_full(mut ctx, fp.pat, fty, false, true)
                             }
                             fi = fi + 1u32
                         }
@@ -4154,7 +4162,7 @@ fn bind_pattern_ex(mut ctx: CheckCtx, pat_id: u32, ty: TypeId, is_let: bool) {
                             if nom_regs.raw != 0u32 {
                                 ety = propagate_regions_into_ty(mut ctx.env.pool, ety, nom_regs)
                             }
-                            bind_pattern(mut ctx, pid, ety)
+                            bind_pattern_full(mut ctx, pid, ety, false, true)
                             ai = ai + 1u32
                         }
                     }
@@ -4522,6 +4530,33 @@ fn collect_variants_rec(
                 return
             }
             let _ = seen_defs.insert(adt_key)
+            if def.raw == env.outcome_def.raw {
+                let ok_tts: Vec<TypeId> = Vec.new()
+                if args.len >= 1u32 { ok_tts.push(env.pool.id_at(args, 0u32)) } else { ok_tts.push(TY_ERROR) }
+                let fail_tts: Vec<TypeId> = Vec.new()
+                if args.len >= 2u32 { fail_tts.push(env.pool.id_at(args, 1u32)) } else { fail_tts.push(TY_ERROR) }
+                out.push(MatchVariantSpec {
+                    owner_def: def,
+                    variant_idx: 0u32,
+                    name: "Ok",
+                    is_tuple: true,
+                    is_record: false,
+                    tuple_types: ok_tts,
+                    field_names: Vec.new(),
+                    field_types: Vec.new(),
+                })
+                out.push(MatchVariantSpec {
+                    owner_def: def,
+                    variant_idx: 1u32,
+                    name: "Fail",
+                    is_tuple: true,
+                    is_record: false,
+                    tuple_types: fail_tts,
+                    field_names: Vec.new(),
+                    field_types: Vec.new(),
+                })
+                return
+            }
             let ai: u64 = 0u64
             let nested_tys: Vec<TypeId> = Vec.new()
             while ai < env.adts.len() {

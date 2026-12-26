@@ -15932,6 +15932,155 @@ pub export fn main(n: Int) -> Int = {
       args: [vInt(6)],
       expectTrapKind: "IndexOutOfBounds",
     },
+    // Commit 102 — RoundingMode matching (taut_interp) & Core.RoundingMode.* (taut_js)
+    {
+      id: "patterns/c102-rounding-mode-match-unq",
+      group: "patterns",
+      src: `module C102RMUnq
+level L1
+realm shared
+import Core.Decimal
+fn code(m: RoundingMode) -> Int = match m {
+  HalfEven => 1,
+  Floor => 2,
+  Ceil => 3,
+  Trunc => 4,
+}
+pub export fn main(n: Int) -> Int = code(m: HalfEven) * 1000 + code(m: Floor) * 100 + code(m: Ceil) * 10 + code(m: Trunc)
+`,
+      fn: "C102RMUnq.main",
+      args: [vInt(0)],
+    },
+    {
+      id: "patterns/c102-rounding-mode-match-qual-core",
+      group: "patterns",
+      src: `module C102RMCore
+level L1
+realm shared
+import Core.Decimal
+fn code(m: RoundingMode) -> Int = match m {
+  Core.RoundingMode.HalfEven => 1,
+  Core.RoundingMode.Floor => 2,
+  Core.RoundingMode.Ceil => 3,
+  RoundingMode.Trunc => 4,
+}
+pub export fn main(n: Int) -> Int = code(m: Ceil) * 10 + code(m: Trunc)
+`,
+      fn: "C102RMCore.main",
+      args: [vInt(0)],
+    },
+    {
+      id: "contracts/c102-rounding-mode-requires-trap",
+      group: "contracts",
+      src: `module C102RMReq
+level L1
+realm shared
+import Core.Decimal
+fn check(m: RoundingMode) -> Int
+  requires match m {
+    Ceil => false,
+    HalfEven | Floor | Trunc => true,
+  }
+= 1
+pub export fn main(n: Int) -> Int = check(m: Ceil)
+`,
+      fn: "C102RMReq.main",
+      args: [vInt(0)],
+      expectTrapKind: "PreconditionViolation",
+    },
+    // Commit 102 — Qualified Outcome.Ok / Core.Outcome.Ok / Outcome.Fail (Astra P0.3)
+    {
+      id: "contracts/c102-ensures-outcome-qual-ok-trap",
+      group: "contracts",
+      src: `module C102OutQualEns
+level L1
+realm shared
+pub error E = | Boom
+fn f(n: Int) -> Int fails E
+  ensures match outcome {
+    Outcome.Ok(6) => false,
+    Ok(_) => true,
+    Core.Outcome.Fail(_) => true,
+  }
+= n
+pub export fn main(n: Int) -> Int = try { f(n: n) } catch { Boom => 0, }
+`,
+      fn: "C102OutQualEns.main",
+      args: [vInt(6)],
+      expectTrapKind: "PostconditionViolation",
+    },
+    {
+      id: "contracts/c102-ensures-outcome-core-fail-trap",
+      group: "contracts",
+      src: `module C102OutCoreFailEns
+level L1
+realm shared
+pub error E = | Boom | Other
+fn f() -> Int fails E
+  ensures match outcome {
+    Outcome.Ok(_) => true,
+    Core.Outcome.Fail(E.Boom) => false,
+    Outcome.Fail(_) => true,
+  }
+= fail E.Boom
+pub export fn main(n: Int) -> Int = try { f() } catch { Boom => 9, Other => 1, }
+`,
+      fn: "C102OutCoreFailEns.main",
+      args: [vInt(0)],
+      expectTrapKind: "PostconditionViolation",
+    },
+    // Commit 102 — WrapInt32 literal pattern normalization (Astra P0.4)
+    {
+      id: "patterns/c102-wrap32-pat-exec",
+      group: "patterns",
+      src: `module C102W32Exec
+level L1
+realm shared
+pub export fn main(n: Int) -> Int = {
+  let x: WrapInt32 = -1
+  match x {
+    4294967295 => 1,
+    _ => 2,
+  }
+}
+`,
+      fn: "C102W32Exec.main",
+      args: [vInt(0)],
+    },
+    {
+      id: "contracts/c102-wrap32-pat-requires-trap",
+      group: "contracts",
+      src: `module C102W32Req
+level L1
+realm shared
+fn g(x: WrapInt32) -> Int
+  requires match x {
+    4294967295 => false,
+    _ => true,
+  }
+= 1
+pub export fn main(n: Int) -> Int = g(x: -1)
+`,
+      fn: "C102W32Req.main",
+      args: [vInt(0)],
+      expectTrapKind: "PreconditionViolation",
+    },
+    // Commit 102 — Leading-zero integer literals in patterns & expressions (Astra P0.5)
+    {
+      id: "patterns/c102-leading-zero-int-pat",
+      group: "patterns",
+      src: `module C102LeadZero
+level L1
+realm shared
+pub export fn main(n: Int) -> Int = match n {
+  01 => 100 + 01,
+  00 => 0,
+  _ => 2,
+}
+`,
+      fn: "C102LeadZero.main",
+      args: [vInt(1)],
+    },
     // Commit 96 — Neon C95-B3: Array.fold init-narrowing strictly before step evaluation
     {
       id: "domain/c96-neon-b3-fold-order-fail-direct-inv",

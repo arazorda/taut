@@ -11733,6 +11733,293 @@ pub fn f(user: Text) -> Text = Array.fold([user], init: "SELECT 1", invariant (i
     { oracleCheck: false },
   );
 
+  // --- Commit 102 (#1643): Or alt 2+ non-record/missing/closed-sum .., Astra R1, Neon NB1, width vs depth, cross-col ctor, nested RoundingMode/Outcome, Decimal bounds & -0.00d, NB4 Struct usefulness ---
+  const c102RowFields = Array.from({ length: 65 }, (_, i) => `c${i}: Int`).join(", ");
+  const c102RowPat = Array.from({ length: 65 }, (_, i) => `c${i}: _`).join(", ");
+  const c102Rec64Fields = Array.from({ length: 64 }, (_, i) => `x${i}: n`).join(", ");
+  const c102Rec64Pat = Array.from({ length: 64 }, (_, i) => `x${i}: _`).join(", ");
+  const c102S33Fields = Array.from({ length: 33 }, (_, i) => `f${i}: Int`).join(", ");
+  const c102S33Pat = Array.from({ length: 33 }, (_, i) => `f${i}: _`).join(", ");
+  add(
+    "pattern/c102-int-or-rec-reject",
+    "pattern",
+    wrapMod(`pub fn f(n: Int) -> Int = match n { 1 | { a: { b: 2 } } => 10, _ => 0, }`),
+    { ok: false, code: "PatternTypeMismatch" },
+  );
+  add(
+    "pattern/c102-tup-or-nonrec-reject",
+    "pattern",
+    wrapMod(`pub fn f(c: Bool, n: Int) -> Int = match (c, n) { (true, v) | (false, { x: v }) => v, }`),
+    { ok: false, code: "PatternTypeMismatch" },
+  );
+  add(
+    "pattern/c102-tup-or-nonrec-lhs-reject",
+    "pattern",
+    wrapMod(`pub fn f(n: Int) -> Int = match (n, 1) { (1, y) | ({ a: y }, 2) => y, _ => 0, }`),
+    { ok: false, code: "PatternTypeMismatch" },
+  );
+  add(
+    "pattern/c102-rec-or-missing-field-reject",
+    "pattern",
+    wrapMod(`pub fn f(r: { n: Int, m: Int }) -> Int = match r { { n: 1, m: 2 } | { n: 2 } => 10, _ => 0, }`),
+    { ok: false, code: "MissingPatternField" },
+  );
+  add(
+    "pattern/c102-rec-or-closed-rest-reject",
+    "pattern",
+    wrapMod(`
+pub type C = | A | B
+pub fn f(r: { b: Bool, c: C }) -> Int = match r { { b: true, c: A } | { b: false, .. } => 1, _ => 2, }
+`),
+    { ok: false, code: "WildcardOnAdtForbidden" },
+  );
+  add(
+    "pattern/c102-struct-or-closed-rest-reject",
+    "pattern",
+    wrapMod(`
+pub type C = | Red | Blue
+pub struct S { n: Int, c: C }
+pub fn f(s: S) -> Int = match s { S { n: 1, c: Red } | S { n: 2, .. } => 10, _ => 2, }
+`),
+    { ok: false, code: "WildcardOnAdtForbidden" },
+  );
+  add(
+    "pattern/c102-struct-or-missing-field-reject",
+    "pattern",
+    wrapMod(`
+pub struct S { n: Int, m: Int }
+pub fn f(s: S) -> Int = match s { S { n: 1, m: 2 } | S { n: 2 } => 10, _ => 0, }
+`),
+    { ok: false, code: "MissingPatternField" },
+  );
+  add(
+    "pattern/c102-astra-r1-adt-rec-rest-ok",
+    "pattern",
+    wrapMod(`
+pub type C = | A | B
+pub type T = | W({ c: C, x: Int })
+pub fn f(t: T) -> Int = match t { W({ x, .. }) => x, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c102-neon-nb1-let-rec-wild-ok",
+    "pattern",
+    wrapMod(`
+pub type C = | A | B
+pub fn f(r: { n: Int, c: C }) -> Int = { let { n, c: _ } = r
+  n }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c102-neon-nb1-let-struct-rest-ok",
+    "pattern",
+    wrapMod(`
+pub type C = | A | B
+pub struct S { n: Int, c: C }
+pub fn f(s: S) -> Int = { let S { n, .. } = s
+  n }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c102-row-65-fields-color-ok",
+    "pattern",
+    wrapMod(`
+pub type Color = | Red | Blue
+pub struct Row { ${c102RowFields}, status: Color }
+pub fn f(r: Row) -> Int = match r { Row { ${c102RowPat}, status: Color.Red } => 1, Row { ${c102RowPat}, status: Color.Blue } => 2, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c102-rec-64-fields-bool-ok",
+    "pattern",
+    wrapMod(`pub fn f(n: Int, z: Bool) -> Int = match { ${c102Rec64Fields}, z: z } { { ${c102Rec64Pat}, z: true } => 1, { ${c102Rec64Pat}, z: false } => 2, }`),
+    { ok: true },
+  );
+  add(
+    "pattern/c102-tup-two-33-structs-ok",
+    "pattern",
+    wrapMod(`
+pub type Color = | Red | Blue
+pub struct A { ${c102S33Fields} }
+pub struct B { ${c102S33Fields}, c: Color }
+pub fn f(a: A, b: B) -> Int = match (a, b) { (A { ${c102S33Pat} }, B { ${c102S33Pat}, c: Color.Red }) => 1, (A { ${c102S33Pat} }, B { ${c102S33Pat}, c: Color.Blue }) => 2, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c102-cross-col-ctor-reject",
+    "pattern",
+    wrapMod(`
+pub type C = | A | B
+pub fn f(n: Int) -> Int = match (C.B, n) { (B, A) => 3, (A, _) => 4, (B, _) => 5, }
+`),
+    { ok: false, code: "PatternTypeMismatch" },
+  );
+  add(
+    "pattern/c102-cross-col-qual-ctor-reject",
+    "pattern",
+    wrapMod(`
+pub type C = | A | B
+pub fn f(n: Int) -> Int = match (C.B, n) { (B, C.A) => 3, (A, _) => 4, (B, _) => 5, }
+`),
+    { ok: false, code: "PatternTypeMismatch" },
+  );
+  add(
+    "pattern/c102-tup-rm-int-exh-ok",
+    "pattern",
+    wrapMod(`
+import Core.Decimal
+pub fn f(m: RoundingMode, n: Int) -> Int = match (m, n) { (HalfEven, _) => 1, (Floor, _) => 2, (Ceil, _) => 3, (Trunc, _) => 4, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c102-tup-rm-int-nonexh-reject",
+    "pattern",
+    wrapMod(`
+import Core.Decimal
+pub fn f(m: RoundingMode, n: Int) -> Int = match (m, n) { (HalfEven, _) => 1, (Floor, _) => 2, (Ceil, _) => 3, }
+`),
+    { ok: false, code: "NonExhaustiveMatch" },
+  );
+  add(
+    "pattern/c102-outcome-rm-exh-ok",
+    "pattern",
+    wrapMod(`
+import Core.Decimal
+pub error E = | Bad
+pub fn f(o: Outcome(RoundingMode, E)) -> Int = match o { Ok(HalfEven) => 1, Ok(Floor) => 2, Ok(Ceil) => 3, Ok(Trunc) => 4, Fail(E.Bad) => 5, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c102-rec-rm-exh-ok",
+    "pattern",
+    wrapMod(`
+import Core.Decimal
+pub fn f(m: RoundingMode) -> Int = match { m: m } { { m: HalfEven } => 1, { m: Floor } => 2, { m: Ceil } => 3, { m: Trunc } => 4, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c102-box-rm-exh-ok",
+    "pattern",
+    wrapMod(`
+import Core.Decimal
+pub struct Box(a) { m: a }
+pub fn f(b: Box(RoundingMode)) -> Int = match b { Box { m: HalfEven } => 1, Box { m: Floor } => 2, Box { m: Ceil } => 3, Box { m: Trunc } => 4, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c102-tup-outcome-int-exh-ok",
+    "pattern",
+    wrapMod(`
+pub error E = | Bad
+pub fn f(o: Outcome(Int, E), n: Int) -> Int = match (o, n) { (Ok(x), _) => x, (Fail(E.Bad), _) => 0, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c102-ensures-tup-outcome-bool-ok",
+    "pattern",
+    wrapMod(`
+pub error E = | Bad
+pub fn f(n: Int) -> Int fails E ensures match (outcome, true) { (Ok(x), _) => x == n, (Fail(E.Bad), _) => true, } = n
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c102-box-outcome-exh-ok",
+    "pattern",
+    wrapMod(`
+pub error E = | Bad
+pub struct Box(a) { v: a }
+pub fn f(b: Box(Outcome(Int, E))) -> Int = match b { Box { v: Ok(x) } => x, Box { v: Fail(E.Bad) } => 0, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c102-rm-precedence-let-ok",
+    "pattern",
+    wrapMod(`
+import Core.Decimal
+pub type Dir = | Ceil | Floor
+pub fn f() -> RoundingMode = { let m: RoundingMode = Ceil
+  m }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c102-rm-precedence-div-ok",
+    "pattern",
+    wrapMod(`
+import Core.Decimal
+pub type Dir = | Ceil | Floor
+pub fn f(a: Decimal53(2), b: Decimal53(2)) -> Decimal53(2) = Decimal.div(a, divisor: b, to: 2, round: Ceil)
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c102-dec-neg-zero-or-overlap-reject",
+    "pattern",
+    wrapMod(`
+import Core.Decimal
+pub fn f(x: Decimal53(2)) -> Int = match x { 0.00d | -0.00d => 1, _ => 2, }
+`),
+    { ok: false, code: "OverlappingOrPattern" },
+  );
+  add(
+    "pattern/c102-dec-neg-zero-unreach-reject",
+    "pattern",
+    wrapMod(`
+import Core.Decimal
+pub fn f(x: Decimal53(2)) -> Int = match x { 0.00d => 1, -0.00d => 2, _ => 3, }
+`),
+    { ok: false, code: "UnreachablePattern" },
+  );
+  add(
+    "pattern/c102-dec53-oob-coeff-reject",
+    "pattern",
+    wrapMod(`
+import Core.Decimal
+pub fn f(x: Decimal53(2)) -> Int = match x { 90071992547409.92d => 1, _ => 2, }
+`),
+    { ok: false, code: "PatternTypeMismatch" },
+  );
+  add(
+    "pattern/c102-dec-dom-oob-reject",
+    "pattern",
+    wrapMod(`
+import Core.Decimal
+domain P = Decimal53(2) in 0.00d..=1.00d
+pub fn f(x: P) -> Int = match x { 2.00d => 1, _ => 2, }
+`),
+    { ok: false, code: "PatternTypeMismatch" },
+  );
+  add(
+    "pattern/c102-dec-leading-zero-overlap-reject",
+    "pattern",
+    wrapMod(`
+import Core.Decimal
+pub fn f(x: Decimal53(2)) -> Int = match x { 0.50d | 00.50d => 1, _ => 2, }
+`),
+    { ok: false, code: "OverlappingOrPattern" },
+  );
+  add(
+    "pattern/c102-neon-nb4-struct-bool-unreach-reject",
+    "pattern",
+    wrapMod(`
+pub struct Box(a) { val: a }
+pub fn f(b: Box(Bool)) -> Int = match b { Box { val: true } => 1, Box { val: false } => 2, _ => 3, }
+`),
+    { ok: false, code: "UnreachablePattern" },
+  );
+
   return cases;
 }
 

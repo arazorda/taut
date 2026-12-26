@@ -659,14 +659,48 @@ fn strip_num_literal(raw: view str) -> str {
         n = n - 1u64
     }
     let i: u64 = 0u64
+    let all_dec: bool = n > 0u64
     while i < n {
         let b = raw.byte(i)
         if b != 95u8 { // '_'
+            if b < 48u8 || b > 57u8 { all_dec = false }
             out.push_byte(b)
         }
         i = i + 1u64
     }
-    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "0" }
+    let s: str = try { std.bytes.Bytes.into_str(move out)? } catch { _ => "0" }
+    if all_dec && s.len() > 1u64 && s.byte(0u64) == 48u8 {
+        let zi: u64 = 0u64
+        while zi + 1u64 < s.len() && s.byte(zi) == 48u8 {
+            zi = zi + 1u64
+        }
+        let trimmed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() - zi)
+        let j: u64 = zi
+        while j < s.len() {
+            trimmed.push_byte(s.byte(j))
+            j = j + 1u64
+        }
+        return try { std.bytes.Bytes.into_str(move trimmed)? } catch { _ => "0" }
+    }
+    s
+}
+
+fn wrap_dec_lit_i32(raw: view str, neg: bool) -> Option<i32> {
+    let clean = strip_num_literal(raw)
+    if clean.len() == 0u64 { return .None }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < clean.len() {
+        let b = clean.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = (acc * 10u64 + (b - 48u8).to_u64()) % 4294967296u64
+        i = i + 1u64
+    }
+    if neg && acc != 0u64 {
+        acc = (4294967296u64 - acc) % 4294967296u64
+    }
+    let signed: i64 = if acc >= 2147483648u64 { acc.to_i64() - 4294967296i64 } else { acc.to_i64() }
+    .Some(signed.to_i32())
 }
 
 fn parse_dec_lit_parts(raw: view str) -> DecLitParts {
@@ -1086,6 +1120,28 @@ struct VariantHit {
     is_record: bool,
     is_nullary_data: bool,
     is_nullary_in_payload_adt: bool,
+}
+
+fn is_outcome_ctor_prefix(pre: view str) -> bool {
+    pre.is_empty() || pre == "Outcome" || pre == "Core.Outcome"
+}
+
+fn is_rounding_mode_ctor_prefix(pre: view str) -> bool {
+    pre == "RoundingMode" || pre == "Core.RoundingMode"
+}
+
+fn struct_matches_scrut_ty(ctx: JsEmitCtx, si: u32, scrut_ty: taut_typecheck.TypeId) -> bool {
+    if scrut_ty.raw == taut_typecheck.NO_TYPE {
+        return true
+    }
+    let rep = unwrap_rep_ty(ctx.type_env, scrut_ty)
+    match ctx.type_env.pool.kind(rep) {
+        taut_typecheck.TypeKind.Struct { def, .. } => ctx.type_env.structs[si.to_u64()].def.raw == def.raw,
+        taut_typecheck.TypeKind.Adt { .. } => false,
+        taut_typecheck.TypeKind.Error { .. } => false,
+        taut_typecheck.TypeKind.ErrorSet { .. } => false,
+        _ => true,
+    }
 }
 
 fn is_outcome_ty(ctx: JsEmitCtx, ty: taut_typecheck.TypeId) -> bool {
@@ -1884,7 +1940,7 @@ pub fn emit_expr_ty_hint(ctx: JsEmitCtx, expr_id: u32) -> taut_typecheck.TypeId 
         }
         taut_syntax.ExprKind.PathExpr { path } => {
             let (pre, last) = path_parts(ctx.ast, path)
-            if pre == "RoundingMode" {
+            if is_rounding_mode_ctor_prefix(pre) {
                 return taut_typecheck.TY_ROUNDING_MODE
             }
             if pre.is_empty() && !(rounding_mode_smi(last) is .None) {
@@ -2269,7 +2325,29 @@ pub fn emit_pat_match_cond(
             ctx.out.push_byte(41u8)
         }
         taut_syntax.PatKind.IntLit { raw, neg } => {
-            if ctx.contract_mode {
+            let is_w32 = rep_ty.raw != taut_typecheck.NO_TYPE && ctx.type_env.pool.kind(rep_ty) is taut_typecheck.TypeKind.WrapInt32
+            if is_w32 {
+                match wrap_dec_lit_i32(raw, neg) {
+                    .Some(w) => {
+                        if ctx.contract_mode {
+                            ctx.out.push_str("(BigInt.asIntN(32, BigInt(${scrut_js})) === ${w}n)")
+                        } else {
+                            ctx.out.push_str("(${scrut_js} === ${w})")
+                        }
+                    }
+                    .None => {
+                        if ctx.contract_mode {
+                            ctx.out.push_str("(BigInt.asIntN(32, BigInt(${scrut_js})) === BigInt.asIntN(32, ")
+                            push_pat_int_lit(mut ctx.out, raw, neg, true)
+                            ctx.out.push_str("))")
+                        } else {
+                            ctx.out.push_str("(${scrut_js} === Number(BigInt.asIntN(32, ")
+                            push_pat_int_lit(mut ctx.out, raw, neg, true)
+                            ctx.out.push_str(")))")
+                        }
+                    }
+                }
+            } else if ctx.contract_mode {
                 ctx.out.push_str("(BigInt(${scrut_js}) === ")
                 push_pat_int_lit(mut ctx.out, raw, neg, true)
                 ctx.out.push_byte(41u8)
@@ -2373,8 +2451,8 @@ pub fn emit_pat_match_cond(
         }
         taut_syntax.PatKind.Ctor { path, args, fields, .. } => {
             let (pre, vname) = path_parts(ctx.ast, path)
-            // Builtin Outcome constructors: `Ok(p)` / `Fail(p)` ONLY when scrutinee is Core.Outcome.
-            if pre.is_empty() && (vname == "Ok" || vname == "Fail") && is_outcome_ty(ctx, scrut_ty) {
+            // Builtin Outcome constructors: `Ok(p)` / `Fail(p)` (optionally `Outcome.` / `Core.Outcome.`) ONLY when scrutinee is Core.Outcome.
+            if is_outcome_ctor_prefix(pre) && (vname == "Ok" || vname == "Fail") && is_outcome_ty(ctx, scrut_ty) {
                 let is_ok = vname == "Ok"
                 let cls = if is_ok { "_Ok" } else { "_Err" }
                 let fld = if is_ok { "value" } else { "error" }
@@ -2389,7 +2467,7 @@ pub fn emit_pat_match_cond(
                 return
             }
             // RoundingMode nullary SMI match.
-            if (pre == "RoundingMode" || (pre.is_empty() && (is_rounding_mode_ty(ctx, scrut_ty) || (scrut_ty.raw == taut_typecheck.NO_TYPE && lookup_variant(ctx, "", vname) is .None)))) && !(rounding_mode_smi(vname) is .None) {
+            if (is_rounding_mode_ctor_prefix(pre) || (pre.is_empty() && (is_rounding_mode_ty(ctx, scrut_ty) || (scrut_ty.raw == taut_typecheck.NO_TYPE && lookup_variant(ctx, "", vname) is .None)))) && !(rounding_mode_smi(vname) is .None) {
                 match rounding_mode_smi(vname) {
                     .Some(smi) => {
                         ctx.out.push_str("(${scrut_js} === ${smi})")
@@ -2401,28 +2479,30 @@ pub fn emit_pat_match_cond(
             // Struct pattern match (always single constructor; check field conditions).
             match lookup_struct_info(ctx, pre, vname) {
                 .Some(si) => {
-                    if fields.len == 0u32 {
-                        ctx.out.push_str("true")
+                    if args.len == 0u32 && struct_matches_scrut_ty(ctx, si, scrut_ty) {
+                        if fields.len == 0u32 {
+                            ctx.out.push_str("true")
+                            return
+                        }
+                        ctx.out.push_byte(40u8)
+                        let i: u32 = 0u32
+                        while i < fields.len {
+                            if i > 0u32 {
+                                ctx.out.push_str(" && ")
+                            }
+                            let fp = ctx.ast.field_pats[(fields.start + i).to_u64()]
+                            let fname = ctx.ast.idents[fp.name.to_u64()].name
+                            let fty = struct_field_ty_for_owner(mut ctx, si, fname, scrut_ty)
+                            let acc: std.bytes.Bytes = std.bytes.Bytes.new()
+                            acc.push_str(scrut_js)
+                            push_prop_access(mut acc, fname)
+                            let acc_s = try { std.bytes.Bytes.into_str(move acc)? } catch { _ => scrut_js.to_owned() }
+                            emit_pat_match_cond(mut ctx, fp.pat, acc_s, fty)
+                            i = i + 1u32
+                        }
+                        ctx.out.push_byte(41u8)
                         return
                     }
-                    ctx.out.push_byte(40u8)
-                    let i: u32 = 0u32
-                    while i < fields.len {
-                        if i > 0u32 {
-                            ctx.out.push_str(" && ")
-                        }
-                        let fp = ctx.ast.field_pats[(fields.start + i).to_u64()]
-                        let fname = ctx.ast.idents[fp.name.to_u64()].name
-                        let fty = struct_field_ty_for_owner(mut ctx, si, fname, scrut_ty)
-                        let acc: std.bytes.Bytes = std.bytes.Bytes.new()
-                        acc.push_str(scrut_js)
-                        push_prop_access(mut acc, fname)
-                        let acc_s = try { std.bytes.Bytes.into_str(move acc)? } catch { _ => scrut_js.to_owned() }
-                        emit_pat_match_cond(mut ctx, fp.pat, acc_s, fty)
-                        i = i + 1u32
-                    }
-                    ctx.out.push_byte(41u8)
-                    return
                 }
                 .None => {}
             }
@@ -2534,7 +2614,7 @@ pub fn emit_pat_bindings(
         }
         taut_syntax.PatKind.Ctor { path, args, fields, .. } => {
             let (pre, vname) = path_parts(ctx.ast, path)
-            if pre.is_empty() && (vname == "Ok" || vname == "Fail") && is_outcome_ty(ctx, scrut_ty) {
+            if is_outcome_ctor_prefix(pre) && (vname == "Ok" || vname == "Fail") && is_outcome_ty(ctx, scrut_ty) {
                 let is_ok = vname == "Ok"
                 let fld = if is_ok { "value" } else { "error" }
                 if args.len == 1u32 {
@@ -2546,19 +2626,21 @@ pub fn emit_pat_bindings(
             }
             match lookup_struct_info(ctx, pre, vname) {
                 .Some(si) => {
-                    let i: u32 = 0u32
-                    while i < fields.len {
-                        let fp = ctx.ast.field_pats[(fields.start + i).to_u64()]
-                        let fname = ctx.ast.idents[fp.name.to_u64()].name
-                        let fty = struct_field_ty_for_owner(mut ctx, si, fname, scrut_ty)
-                        let acc: std.bytes.Bytes = std.bytes.Bytes.new()
-                        acc.push_str(scrut_js)
-                        push_prop_access(mut acc, fname)
-                        let acc_s = try { std.bytes.Bytes.into_str(move acc)? } catch { _ => scrut_js.to_owned() }
-                        emit_pat_bindings(mut ctx, fp.pat, acc_s, fty)
-                        i = i + 1u32
+                    if args.len == 0u32 && struct_matches_scrut_ty(ctx, si, scrut_ty) {
+                        let i: u32 = 0u32
+                        while i < fields.len {
+                            let fp = ctx.ast.field_pats[(fields.start + i).to_u64()]
+                            let fname = ctx.ast.idents[fp.name.to_u64()].name
+                            let fty = struct_field_ty_for_owner(mut ctx, si, fname, scrut_ty)
+                            let acc: std.bytes.Bytes = std.bytes.Bytes.new()
+                            acc.push_str(scrut_js)
+                            push_prop_access(mut acc, fname)
+                            let acc_s = try { std.bytes.Bytes.into_str(move acc)? } catch { _ => scrut_js.to_owned() }
+                            emit_pat_bindings(mut ctx, fp.pat, acc_s, fty)
+                            i = i + 1u32
+                        }
+                        return
                     }
-                    return
                 }
                 .None => {}
             }
@@ -2730,7 +2812,7 @@ fn emit_pat_assigns(
         }
         taut_syntax.PatKind.Ctor { path, args, fields, .. } => {
             let (pre, vname) = path_parts(ctx.ast, path)
-            if pre.is_empty() && (vname == "Ok" || vname == "Fail") && is_outcome_ty(ctx, scrut_ty) {
+            if is_outcome_ctor_prefix(pre) && (vname == "Ok" || vname == "Fail") && is_outcome_ty(ctx, scrut_ty) {
                 let is_ok = vname == "Ok"
                 let fld = if is_ok { "value" } else { "error" }
                 if args.len == 1u32 {
@@ -2741,19 +2823,21 @@ fn emit_pat_assigns(
             }
             match lookup_struct_info(ctx, pre, vname) {
                 .Some(si) => {
-                    let i: u32 = 0u32
-                    while i < fields.len {
-                        let fp = ctx.ast.field_pats[(fields.start + i).to_u64()]
-                        let fname = ctx.ast.idents[fp.name.to_u64()].name
-                        let fty = struct_field_ty_for_owner(mut ctx, si, fname, scrut_ty)
-                        let acc: std.bytes.Bytes = std.bytes.Bytes.new()
-                        acc.push_str(scrut_js)
-                        push_prop_access(mut acc, fname)
-                        let acc_s = try { std.bytes.Bytes.into_str(move acc)? } catch { _ => scrut_js.to_owned() }
-                        emit_pat_assigns(mut ctx, fp.pat, acc_s, fty)
-                        i = i + 1u32
+                    if args.len == 0u32 && struct_matches_scrut_ty(ctx, si, scrut_ty) {
+                        let i: u32 = 0u32
+                        while i < fields.len {
+                            let fp = ctx.ast.field_pats[(fields.start + i).to_u64()]
+                            let fname = ctx.ast.idents[fp.name.to_u64()].name
+                            let fty = struct_field_ty_for_owner(mut ctx, si, fname, scrut_ty)
+                            let acc: std.bytes.Bytes = std.bytes.Bytes.new()
+                            acc.push_str(scrut_js)
+                            push_prop_access(mut acc, fname)
+                            let acc_s = try { std.bytes.Bytes.into_str(move acc)? } catch { _ => scrut_js.to_owned() }
+                            emit_pat_assigns(mut ctx, fp.pat, acc_s, fty)
+                            i = i + 1u32
+                        }
+                        return
                     }
-                    return
                 }
                 .None => {}
             }
@@ -4100,7 +4184,7 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
         }
         taut_syntax.ExprKind.PathExpr { path } => {
             let (pre, last) = path_parts(ctx.ast, path)
-            if pre == "RoundingMode" {
+            if is_rounding_mode_ctor_prefix(pre) {
                 match rounding_mode_smi(last) {
                     .Some(smi) => {
                         ctx.out.push_str("${smi}")
@@ -6069,7 +6153,7 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
             // Check qualified static path (`RoundingMode.HalfEven`, `Int.MAX`, `Mod.Err.Var`).
             match field_chain_parts(ctx.ast, expr_id) {
                 .Some((pre, last)) => {
-                    if pre == "RoundingMode" {
+                    if is_rounding_mode_ctor_prefix(pre) {
                         match rounding_mode_smi(last) {
                             .Some(smi) => { ctx.out.push_str("${smi}"); return }
                             .None => {}
