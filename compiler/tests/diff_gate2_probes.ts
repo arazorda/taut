@@ -2184,6 +2184,73 @@ pub export fn caught(x: D) -> Int uses {} = {
     return run3WayCase(b, "c695/c64-4-contract-bigint-dom-bound-plain", src, "main", [vInt(1_000_000)], { isExport: true, specs: true });
   });
 
+  // =========================================================================
+  // Section T: #707 Astra 6.3 XHigh Commit 65 Freeze Confirmation (#1/#2/#3/#4/#6)
+  // =========================================================================
+  const Q707 = `module Astra707\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\n`;
+  add("c707/push-adt-mixed", (b) => {
+    const src = `${Q707}pub type Cell(a) = | Box(a)\npub export fn main(n: Int) -> Int = { let x = D.from_int(n)\n  Array.len(Array.push([Box(x + x)], value: Box(x))) }\n`;
+    return run3WayCase(b, "c707/push-adt-mixed", src, "main", [vInt(6)], { isExport: true });
+  });
+  add("c707/set-index-trap", (b) => {
+    const src = `${Q707}pub export fn main(n: Int) -> Int = { let x = D.from_int(n)\n  Array.len(Array.set([x + x], 1 / 0, value: x)) }\n`;
+    return run3WayCase(b, "c707/set-index-trap", src, "main", [vInt(6)], { isExport: true });
+  });
+  add("c707/concat-rhs-block", (b) => {
+    const src = `${Q707}pub export fn main(n: Int) -> Int = { let x = D.from_int(n)\n  Array.len(Array.concat([x + x], ys: { [x] })) }\n`;
+    return run3WayCase(b, "c707/concat-rhs-block", src, "main", [vInt(6)], { isExport: true });
+  });
+  add("c707/push-nested-mixed", (b) => {
+    const src = `${Q707}pub export fn main(n: Int) -> Int = { let x = D.from_int(n)\n  Array.len(Array.push([[x + x]], value: [x])) }\n`;
+    return run3WayCase(b, "c707/push-nested-mixed", src, "main", [vInt(6)], { isExport: true });
+  });
+  // Opus #712 B4: piping into a lambda must wrap callee in parens
+  add("c711/b4-pipe-into-lambda", (b) => {
+    const src = `module Opus712\nlevel L1\nrealm shared\npub export fn main(n: Int) -> Int = { n |> fn(b: Int) -> Int => b + 1 }\n`;
+    return run3WayCase(b, "c711/b4-pipe-into-lambda", src, "main", [vInt(41)], { isExport: true });
+  });
+
+  // =========================================================================
+  // Section U: #719 Neon XHigh Commit 65 Freeze Confirmation (C65-2/3/4)
+  // =========================================================================
+  const Q719 = `module Neon719\nlevel L1\nrealm shared\nimport Core.Array\npub domain Qty = Int in 0..=100\n`;
+  // C65-2: contract-mode fn values (`Array.fold` step_fn, `Array.map` inc in `requires`, >2^53)
+  add("c719/c65-2-contract-fold-step-fn", (b) => {
+    const src = `${Q719}fn step_int(acc: Int, x: Int) -> Int = { acc + x }\npub export fn main(n: Int) -> Int requires Array.fold([1, 2], init: n, step: step_int) == n + 3 = { n }\n`;
+    return run3WayCase(b, "c719/c65-2-contract-fold-step-fn", src, "main", [vInt(10)], { isExport: true, specs: true });
+  });
+  add("c719/c65-2-contract-map-fn-ref", (b) => {
+    const src = `${Q719}fn inc(x: Int) -> Int = { x + 1 }\npub export fn main(n: Int) -> Int requires Array.get(Array.map([1, 2], inc), 1) == 3 = { n }\n`;
+    return run3WayCase(b, "c719/c65-2-contract-map-fn-ref", src, "main", [vInt(10)], { isExport: true, specs: true });
+  });
+  // C65-3: qualified imported fn values (`Lib4.inc`, contract `Lib4B.step_fn`)
+  add("c719/c65-3-qualified-imported-fn-values", async (b) => {
+    const proj = makeTempDir("c65-3-");
+    mkdirSync(join(proj, "src"), { recursive: true });
+    writeFileSync(join(proj, "taut.toml"), `[package]\nname = "c653"\nversion = "0.1.0"\n`);
+    writeFileSync(join(proj, "src/Lib4.tt"), `module Lib4\nlevel L1\nrealm shared\npub domain Qty = Int in 0..=100\npub fn inc(x: Int) -> Int = { x + 1 }\npub fn step_fn(acc: Qty, x: Int) -> Qty = { acc + acc }\n`);
+    writeFileSync(join(proj, "src/App.tt"), `module App\nlevel L1\nrealm shared\nimport Core.Array\nimport Lib4\npub export fn mapped(n: Int) -> Int = { Array.get(Array.map([n, n + 1], Lib4.inc), 1) }\npub export fn foldReq(a: Lib4.Qty) -> Int requires Array.fold([1], init: a, step: Lib4.step_fn) >= a = { 1 }\n`);
+    const outDir = join(proj, "out");
+    const br = runTautc(b, ["build", "--js", "--runtime-check-specs", "--out", outDir, proj]);
+    assert(br.signal === null && br.status === 0, `c65-3 build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);
+    const mod = (await import(`${pathToFileURL(join(outDir, "App.mjs")).href}?v=${Date.now()}-${seq++}`)) as {
+      mapped: (n: number) => { ok: boolean; value?: number };
+      foldReq: (a: number) => { ok: boolean; value?: number };
+    };
+    const mr = mod.mapped(10);
+    assertEq(mr.ok, true, "mapped ok");
+    assertEq(mr.value, 12, "mapped(10) == 12");
+    assertEq(mod.foldReq(40).ok, true, "foldReq(40) ok");
+    let trapped = false;
+    try { const r = mod.foldReq(60); trapped = !r.ok; } catch (e) { trapped = String(e).includes("Qty"); }
+    assert(trapped, "foldReq(60) must trap Qty bound");
+  });
+  // C65-4: contract `Array.fold` 3-arg `fn_ref` isolates `pending_stmts` (`arr` div0 before `step` pending)
+  add("c719/c65-4-contract-fold-fnref-order", (b) => {
+    const src = `${Q719}fn sfn(acc: Qty, x: Int) -> Qty = { acc }\nfn pick(k: Int) -> fn(Qty, Int) -> Qty = { sfn }\nfn ok(a: Qty) -> Bool = { Array.fold([1 / 0], init: a, step: pick(k: Array.len(Array.set([a], 0, value: a + a)))) >= Qty.min }\npub export fn main(n: Int) -> Int requires ok(a: Qty.from_int(n)) = { n }\n`;
+    return run3WayCase(b, "c719/c65-4-contract-fold-fnref-order", src, "main", [vInt(60)], { isExport: true, specs: true });
+  });
+
   return cases;
 }
 

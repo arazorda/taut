@@ -849,6 +849,10 @@ fn Interp.coerce_val_to_ty(mut rt: Interp, val_id: ValId, ty: taut_typecheck.Typ
                     let qn: str = rt.domains[di_loop].qname.clone()
                     let bty: taut_typecheck.TypeId = rt.domains[di_loop].base_ty
                     let inner = unwrap_domain(rt.vp, val_id)
+                    if rt.in_contract {
+                        rt.check_domain_invs(di_loop.to_u32(), inner)?
+                        return rt.vp.mk_domain(qn, def.raw, inner)
+                    }
                     let coerced_inner = rt.coerce_val_to_ty(inner, bty)?
                     rt.check_domain_invs(di_loop.to_u32(), coerced_inner)?
                     return rt.vp.mk_domain(qn, def.raw, coerced_inner)
@@ -2942,6 +2946,32 @@ fn Interp.eval_field_arm(mut rt: Interp, target: CoreId, field: str, env_id: u32
                 .Some(cv) => return sig_ok(cv),
                 .None => {},
             }
+            match rt.resolve_mod_idx(name) {
+                .Some(tmod) => {
+                    match rt.modules[tmod.to_u64()].find_let(field) {
+                        .Some(li) => return sig_ok(rt.ensure_let_inited(tmod, li)?),
+                        .None => {},
+                    }
+                    match rt.modules[tmod.to_u64()].find_fn(field) {
+                        .Some(fi) => {
+                            let info = ClosureInfo {
+                                mod_idx: tmod,
+                                fn_idx: fi,
+                                is_lambda: false,
+                                params: Vec.new(),
+                                param_tys: Vec.new(),
+                                ret_ty: taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE },
+                                body: CoreId { raw: NO_CORE },
+                                env_id: NO_VAL,
+                                builtin_name: "",
+                            }
+                            return sig_ok(rt.vp.mk_closure(move info))
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
             let qtag: str = "${name}.${field}"
             match rt.eval_ctor(rt.cur_mod_idx, qtag, Vec.new(), Vec.new(), false)? {
                 .Some(cv) => return sig_ok(cv),
@@ -3072,11 +3102,27 @@ fn Interp.eval_pipe_arm(mut rt: Interp, left: CoreId, right: CoreId, env_id: u32
                         },
                         .None => {},
                     }
-                    let one: [ValId; 1] = [ls.val]
-                    let bv = call_builtin(mut rt.vp, name, field, one, rt.in_contract)?
-                    return sig_ok(bv)
+                    let ns: view str = if name.starts_with("Core.") { name[5u64..name.len()] } else { name }
+                    if ns == "Int" || ns == "Int32" || ns == "WrapInt32" || ns == "Decimal" || ns == "Decimal53" || ns == "DecimalBig" || ns == "Text" || ns == "Array" || ns == "ArrayBuilder" || ns == "Float64" || ns == "FiniteFloat" || ns == "Secret" {
+                        let one: [ValId; 1] = [ls.val]
+                        let bv = call_builtin(mut rt.vp, ns, field, one, rt.in_contract)?
+                        return sig_ok(bv)
+                    }
                 },
-                .None => fail InterpTrap.new(TrapKind.TypeError, "Invalid pipe field target"),
+                .None => {},
+            }
+            // Fall back to evaluating `target.field` as a closure value (e.g. `n |> k.f`).
+            let rs = rt.eval_expr(right, env_id, false)?
+            if rs.kind != 0u8 { return rs }
+            match rt.vp.vals[rs.val.raw.to_u64()] {
+                Value.Closure { info_idx } => {
+                    let (_, pts) = rt.closure_param_meta(info_idx)
+                    let arg0: ValId = if pts.len() > 0u64 { rt.coerce_val_to_ty(ls.val, pts[0u64])? } else { ls.val }
+                    let one: Vec<ValId> = Vec.new()
+                    one.push(arg0)
+                    rt.call_closure(info_idx, one)?
+                },
+                _ => fail InterpTrap.new(TrapKind.TypeError, "Pipe field target is not callable"),
             }
         },
         CoreExpr.Var { name } => {
@@ -4194,9 +4240,55 @@ fn Interp.eval_call_core(
                     }
                     // Builtin module call (`Int.*`, `Int32.*`, `Decimal.*`, `Text.*`, `Array.*`, `ArrayBuilder.*`, `Float64.*`, `Secret.*`)
                     if ns == "Int" || ns == "Int32" || ns == "WrapInt32" || ns == "Decimal" || ns == "Decimal53" || ns == "DecimalBig" || ns == "Text" || ns == "Array" || ns == "ArrayBuilder" || ns == "Float64" || ns == "FiniteFloat" || ns == "Secret" {
-                        let empty_n: Vec<str> = Vec.new()
-                        let empty_t: Vec<taut_typecheck.TypeId> = Vec.new()
-                        let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, empty_n, empty_t)?
+                        let b_pns: Vec<str> = Vec.new()
+                        let b_pts: Vec<taut_typecheck.TypeId> = Vec.new()
+                        if ns == "Array" && (field == "set" || field == "push" || (field == "concat" && !rt.in_contract)) {
+                            let arr_expr_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+                            let arr_expr_id: CoreId = if has_lhs {
+                                lhs_expr_id
+                            } else if args_r.len >= 1u32 {
+                                rt.modules[rt.cur_mod_idx.to_u64()].args[args_r.start.to_u64()].value
+                            } else {
+                                CoreId { raw: NO_CORE }
+                            }
+                            if arr_expr_id.raw != NO_CORE && arr_expr_id.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
+                                arr_expr_ty = rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[arr_expr_id.raw.to_u64()]
+                            }
+                            // Prefer the symmetrically joined `call_eff_ty` (`Array(D)`) over a single
+                            // operand's unnarrowed `Array(D~)`, falling back to `arr_expr_ty` if narrower.
+                            let arr_ty = if call_eff_ty.raw != taut_typecheck.NO_TYPE && !ty_has_typevar(rt.env.pool, call_eff_ty, 0u32) && !ty_has_unnarrowed(rt.env.pool, call_eff_ty, 0u32) {
+                                call_eff_ty
+                            } else if arr_expr_ty.raw != taut_typecheck.NO_TYPE && !ty_has_typevar(rt.env.pool, arr_expr_ty, 0u32) && !ty_has_unnarrowed(rt.env.pool, arr_expr_ty, 0u32) {
+                                arr_expr_ty
+                            } else if call_eff_ty.raw != taut_typecheck.NO_TYPE && !ty_has_typevar(rt.env.pool, call_eff_ty, 0u32) {
+                                call_eff_ty
+                            } else {
+                                arr_expr_ty
+                            }
+                            if arr_ty.raw != taut_typecheck.NO_TYPE {
+                                match rt.env.pool.kind(arr_ty) {
+                                    taut_typecheck.TypeKind.Array { elem } => {
+                                        // Pass operand types into `eval_call_args_in_order` so operand 0 (`xs`) is
+                                        // coerced IMMEDIATELY (in ordinary code only, matching Phase 0A
+                                        // `interpreter.ts:4024` & `:1894`), before evaluating later args like `1 / 0`.
+                                        let no_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+                                        let xs_ty = if rt.in_contract { no_ty } else { arr_ty }
+                                        if field == "set" {
+                                            b_pns.push("xs"); b_pns.push(""); b_pns.push("value")
+                                            b_pts.push(xs_ty); b_pts.push(no_ty); b_pts.push(elem)
+                                        } else if field == "push" {
+                                            b_pns.push("xs"); b_pns.push("value")
+                                            b_pts.push(xs_ty); b_pts.push(elem)
+                                        } else {
+                                            b_pns.push("xs"); b_pns.push("ys")
+                                            b_pts.push(xs_ty); b_pts.push(arr_ty)
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                            }
+                        }
+                        let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, b_pns, b_pts)?
                         if aborted { return ab_sig }
                         // Contract-mode `Decimal.mul_int` / `Decimal.mul` / `Decimal.div` on unbounded `MathDecimal` / `MathInt`.
                         if rt.in_contract && (ns == "Decimal" || ns == "Decimal53" || ns == "DecimalBig") {
@@ -4231,49 +4323,6 @@ fn Interp.eval_call_core(
                                         .None => {},
                                     },
                                     .None => {},
-                                }
-                            }
-                        }
-                        if ns == "Array" && (field == "set" && vals.len() == 3u64 || field == "push" && vals.len() == 2u64 || field == "concat" && vals.len() == 2u64 && !rt.in_contract) {
-                            let arr_expr_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
-                            let arr_expr_id: CoreId = if has_lhs {
-                                lhs_expr_id
-                            } else if args_r.len >= 1u32 {
-                                rt.modules[rt.cur_mod_idx.to_u64()].args[args_r.start.to_u64()].value
-                            } else {
-                                CoreId { raw: NO_CORE }
-                            }
-                            if arr_expr_id.raw != NO_CORE && arr_expr_id.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
-                                arr_expr_ty = rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[arr_expr_id.raw.to_u64()]
-                            }
-                            // Prefer the symmetrically joined `call_eff_ty` (`Array(D)`) over a single
-                            // operand's unnarrowed `Array(D~)`, falling back to `arr_expr_ty` if narrower.
-                            let arr_ty = if call_eff_ty.raw != taut_typecheck.NO_TYPE && !ty_has_typevar(rt.env.pool, call_eff_ty, 0u32) && !ty_has_unnarrowed(rt.env.pool, call_eff_ty, 0u32) {
-                                call_eff_ty
-                            } else if arr_expr_ty.raw != taut_typecheck.NO_TYPE && !ty_has_typevar(rt.env.pool, arr_expr_ty, 0u32) && !ty_has_unnarrowed(rt.env.pool, arr_expr_ty, 0u32) {
-                                arr_expr_ty
-                            } else if call_eff_ty.raw != taut_typecheck.NO_TYPE && !ty_has_typevar(rt.env.pool, call_eff_ty, 0u32) {
-                                call_eff_ty
-                            } else {
-                                arr_expr_ty
-                            }
-                            if arr_ty.raw != taut_typecheck.NO_TYPE {
-                                match rt.env.pool.kind(arr_ty) {
-                                    taut_typecheck.TypeKind.Array { elem } => {
-                                        // Coerce operand 0 (`xs`) first in source order (ordinary code only, matching Phase 0A
-                                        // `interpreter.ts:4024` & `:1894`), before `value`/`ys` and before `Array.set` bounds check.
-                                        if !rt.in_contract {
-                                            vals[0u64] = rt.coerce_val_to_ty(vals[0u64], arr_ty)?
-                                        }
-                                        if field == "set" {
-                                            vals[2u64] = rt.coerce_val_to_ty(vals[2u64], elem)?
-                                        } else if field == "push" {
-                                            vals[1u64] = rt.coerce_val_to_ty(vals[1u64], elem)?
-                                        } else {
-                                            vals[1u64] = rt.coerce_val_to_ty(vals[1u64], arr_ty)?
-                                        }
-                                    },
-                                    _ => {},
                                 }
                             }
                         }

@@ -1032,12 +1032,50 @@ pub fn extra() -> Int = { 20 }
       }
     }
 
+    // 26. Astra graph65.py: inlining ModA into ModB (same exports) & deleting ModA.tt MUST recompile ModC and drop _M$ModA
+    const gProj = join(workDir, "graph65-proj");
+    const gOut = join(workDir, "graph65-out");
+    const gClean = join(workDir, "graph65-clean");
+    const gCache = join(workDir, "graph65-cache");
+    mkdirSync(gOut, { recursive: true });
+    mkdirSync(gClean, { recursive: true });
+    mkdirSync(gCache, { recursive: true });
+    const gMod = (name: string, dep: string | null, add: number) =>
+      `module ${name}\nlevel L1\nrealm shared\n${dep ? `import ${dep}\n` : ""}pub export fn f(x: Int) -> Int uses {} = ${dep ? `${dep}.f(x: x)` : "x"} + ${add}\n`;
+    writeFiles(gProj, {
+      "src/ModA.tt": gMod("ModA", null, 1),
+      "src/ModB.tt": gMod("ModB", "ModA", 1),
+      "src/ModC.tt": gMod("ModC", "ModB", 1),
+    });
+    buildProject(binPath, gProj, gOut, gCache, false);
+    buildProject(binPath, gProj, gOut, gCache, false);
+    // Inline ModA into ModB (keeping ModB's signature identical) and delete ModA.tt
+    writeFiles(gProj, { "src/ModB.tt": gMod("ModB", null, 2) });
+    rmSync(join(gProj, "src/ModA.tt"), { force: true });
+    const gRebuilt = buildProject(binPath, gProj, gOut, gCache, false);
+    assert(
+      gRebuilt.meta.recompiled_modules.includes("ModB") && gRebuilt.meta.recompiled_modules.includes("ModC"),
+      `graph65: expected ModB and ModC recompiled, got ${JSON.stringify(gRebuilt.meta.recompiled_modules)}`,
+    );
+    assert(!existsSync(join(gOut, "ModA.mjs")), "graph65: ModA.mjs must be pruned");
+    for (const mf of ["ModC.mjs", "_internal/ModC.mjs"]) {
+      const txt = readFileSync(join(gOut, mf), "utf8");
+      assert(!txt.includes("_M$ModA"), `graph65: ${mf} must not import deleted _M$ModA`);
+    }
+    const gWarm = buildProject(binPath, gProj, gOut, gCache, false);
+    assertDeepEq(gWarm.meta.recompiled_modules, [], "graph65: subsequent warm build must be 0 recompiles");
+    buildProject(binPath, gProj, gClean, null, false);
+    assertDirsByteEqual(gOut, gClean, "graph65 clean parity");
+    const modCUrl = pathToFileURL(join(gOut, "ModC.mjs")).href;
+    const modC = (await import(modCUrl)) as { f: (x: number) => { ok: boolean; value: number } };
+    assertDeepEq(modC.f(1), { ok: true, value: 4 }, "graph65: ModC.f(1) must return { ok: true, value: 4 }");
+
     console.log(
       JSON.stringify(
         {
           status: "PASS",
           runtime: typeof Bun !== "undefined" ? `bun-${Bun.version}` : `node-${process.version}`,
-          tests: 25,
+          tests: 26,
           dagModules: 10,
           warmNoopMedianElapsedMs: Number(warmMedMs.toFixed(2)),
           warmNoopMedianWallMs: Number(warmWallMedMs.toFixed(2)),

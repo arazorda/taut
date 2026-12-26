@@ -1910,6 +1910,82 @@ pub fn bad(x: S) -> Bool = {
     { ok: false, code: "DomainMismatch" },
   );
 
+  // --- 15. Astra c64/c65 Array.{push,set,concat} label/order/type & DAG perf ---
+  for (const [id, expr, code] of [
+    ["core/array-set-wrong-first-label", "Array.len(Array.set(wrong: [1], 0, value: n))", "ArgumentOrderOrLabelMismatch"],
+    ["core/array-set-xs-first-label", "Array.len(Array.set(xs: [1], 0, value: n))", "ArgumentOrderOrLabelMismatch"],
+    ["core/array-push-wrong-first-label", "Array.len(Array.push(wrong: [1], value: n))", "ArgumentOrderOrLabelMismatch"],
+    ["core/array-push-xs-first-label", "Array.len(Array.push(xs: [1], value: n))", "ArgumentOrderOrLabelMismatch"],
+    ["core/array-concat-wrong-first-label", "Array.len(Array.concat(wrong: [1], ys: [n]))", "ArgumentOrderOrLabelMismatch"],
+    ["core/array-concat-xs-first-label", "Array.len(Array.concat(xs: [1], ys: [n]))", "ArgumentOrderOrLabelMismatch"],
+    ["core/array-concat-non-array", "Array.concat(n, ys: n)", "TypeMismatch"],
+    ["core/array-pipe-set-swapped", "Array.get([1] |> Array.set(value: n, i: 0), 0)", "ArgumentOrderOrLabelMismatch"],
+    ["core/array-pipe-concat-missing-ys", "Array.get([1] |> Array.concat([n]), 0)", "MissingArgumentLabel"],
+  ] as const) {
+    add(
+      id,
+      "core",
+      wrapMod(`
+import Core.Array
+pub fn bad(n: Int) -> Int = {
+  ${expr}
+}
+`),
+      { ok: false, code },
+    );
+  }
+  const dag28Lets = Array.from({ length: 28 }, (_, i) => `  let x${i + 1} = (x${i}, x${i})`).join("\n");
+  add(
+    "perf/28-level-tuple-dag-concat",
+    "perf",
+    wrapMod(`
+import Core.Array
+pub fn ok(x0: Int) -> Int = {
+${dag28Lets}
+  Array.len(Array.concat([x28], ys: [x28]))
+}
+`),
+    { ok: true },
+    { oracleCheck: false, maxElapsedMs: 250 },
+  );
+
+  // --- 16. Opus c65 B3 contextual Array.concat typing ---
+  add(
+    "domain/b3-concat-int-lit-rhs",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain Qty = Int in 0..=100
+pub fn ok(a: Qty) -> Int = {
+  Array.len(Array.concat([a + a], ys: [5]))
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/b3-concat-nested-empty-rhs",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain Qty = Int in 0..=100
+pub fn ok(a: Qty) -> Int = {
+  Array.len(Array.concat([[a + a]], ys: [[]]))
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/b3-concat-unann-lambda-rhs",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub fn ok() -> Int = {
+  Array.len(Array.concat([fn(x: Int) => x], ys: [fn(x) => x]))
+}
+`),
+    { ok: true },
+  );
+
   return cases;
 }
 

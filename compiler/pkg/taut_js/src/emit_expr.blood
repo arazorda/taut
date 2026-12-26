@@ -3030,6 +3030,12 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                     }
                     match lookup_fn_info(ctx, "", nm) {
                         .Some(fi) => {
+                            if ctx.contract_mode {
+                                match ensure_contract_fn_helper(mut ctx, fi) {
+                                    .Some(csym) => { ctx.out.push_str(csym); return }
+                                    .None => {}
+                                }
+                            }
                             let f = ctx.type_env.fns[fi.to_u64()]
                             let mn: str = mod_name_of_idx(ctx.type_env, f.mod_idx).to_owned()
                             ctx.out.push_str(qualify_mod_sym(ctx, f.mod_idx, fn_raw_sym(mn, f.name)))
@@ -3088,6 +3094,12 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
             }
             match lookup_fn_info(ctx, pre, last) {
                 .Some(fi) => {
+                    if ctx.contract_mode {
+                        match ensure_contract_fn_helper(mut ctx, fi) {
+                            .Some(csym) => { ctx.out.push_str(csym); return }
+                            .None => {}
+                        }
+                    }
                     let f = ctx.type_env.fns[fi.to_u64()]
                     let mn: str = mod_name_of_idx(ctx.type_env, f.mod_idx).to_owned()
                     ctx.out.push_str(qualify_mod_sym(ctx, f.mod_idx, fn_raw_sym(mn, f.name)))
@@ -4587,6 +4599,21 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                             }
                             .None => {}
                         }
+                        match lookup_fn_info(ctx, pre, last) {
+                            .Some(fi) => {
+                                if ctx.contract_mode {
+                                    match ensure_contract_fn_helper(mut ctx, fi) {
+                                        .Some(csym) => { ctx.out.push_str(csym); return }
+                                        .None => {}
+                                    }
+                                }
+                                let f = ctx.type_env.fns[fi.to_u64()]
+                                let mn: str = mod_name_of_idx(ctx.type_env, f.mod_idx).to_owned()
+                                ctx.out.push_str(qualify_mod_sym(ctx, f.mod_idx, fn_raw_sym(mn, f.name)))
+                                return
+                            }
+                            .None => {}
+                        }
                     }
                 }
                 .None => {}
@@ -5277,8 +5304,9 @@ fn emit_pipe_js(mut ctx: JsEmitCtx, left: u32, right: u32, pipe_expr_id: u32) {
             emit_call_js(mut ctx, callee, args, trailing_block, left, pipe_expr_id, js_no_type())
         }
         _ => {
-            emit_expr_js(mut ctx, right)
             ctx.out.push_byte(40u8)
+            emit_expr_js(mut ctx, right)
+            ctx.out.push_str(")(")
             emit_expr_js(mut ctx, left)
             ctx.out.push_byte(41u8)
         }
@@ -6351,16 +6379,21 @@ fn emit_call_js(
     ctx.out.push_byte(41u8)
 }
 
-fn ty_has_unnarrowed_js(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, depth: u32) -> bool {
-    if ty.raw == taut_typecheck.NO_TYPE || depth > 8u32 { return false }
+fn ty_has_unnarrowed_js_rec(
+    env: taut_typecheck.TypeEnv,
+    ty: taut_typecheck.TypeId,
+    mut seen: std.Set<u32>,
+) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE || seen.contains(ty.raw) { return false }
+    seen.insert(ty.raw)
     match env.pool.kind(ty) {
         taut_typecheck.TypeKind.Domain { unnarrowed, .. } => unnarrowed,
-        taut_typecheck.TypeKind.Array { elem } => ty_has_unnarrowed_js(env, elem, depth + 1u32),
-        taut_typecheck.TypeKind.Secret { inner } => ty_has_unnarrowed_js(env, inner, depth + 1u32),
+        taut_typecheck.TypeKind.Array { elem } => ty_has_unnarrowed_js_rec(env, elem, mut seen),
+        taut_typecheck.TypeKind.Secret { inner } => ty_has_unnarrowed_js_rec(env, inner, mut seen),
         taut_typecheck.TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
             while i < elems.len {
-                if ty_has_unnarrowed_js(env, env.pool.id_at(elems, i), depth + 1u32) { return true }
+                if ty_has_unnarrowed_js_rec(env, env.pool.id_at(elems, i), mut seen) { return true }
                 i = i + 1u32
             }
             false
@@ -6368,13 +6401,42 @@ fn ty_has_unnarrowed_js(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, 
         taut_typecheck.TypeKind.Record { fields } => {
             let i: u32 = 0u32
             while i < fields.len {
-                if ty_has_unnarrowed_js(env, env.pool.field_at(fields, i).ty, depth + 1u32) { return true }
+                if ty_has_unnarrowed_js_rec(env, env.pool.field_at(fields, i).ty, mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_typecheck.TypeKind.Struct { args, .. } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_has_unnarrowed_js_rec(env, env.pool.id_at(args, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_typecheck.TypeKind.Opaque { args, .. } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_has_unnarrowed_js_rec(env, env.pool.id_at(args, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_typecheck.TypeKind.Adt { args, .. } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_has_unnarrowed_js_rec(env, env.pool.id_at(args, i), mut seen) { return true }
                 i = i + 1u32
             }
             false
         }
         _ => false,
     }
+}
+
+fn ty_has_unnarrowed_js(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool {
+    let seen: std.Set<u32> = std.Set.new()
+    ty_has_unnarrowed_js_rec(env, ty, mut seen)
 }
 
 fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_ids: [u32], call_expr_id: u32) -> bool {
@@ -6403,7 +6465,7 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
             let ety = if aty.raw != taut_typecheck.NO_TYPE {
                 match ctx.type_env.pool.kind(aty) { taut_typecheck.TypeKind.Array { elem } => elem, _ => js_no_type() }
             } else { js_no_type() }
-            let need_arr_nar: bool = !ctx.contract_mode && aty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, aty) && (a0_ty.raw == taut_typecheck.NO_TYPE || ty_has_unnarrowed_js(ctx.type_env, a0_ty, 0u32))
+            let need_arr_nar: bool = !ctx.contract_mode && aty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, aty) && (a0_ty.raw == taut_typecheck.NO_TYPE || ty_has_unnarrowed_js(ctx.type_env, a0_ty))
             let set_ptys: Vec<taut_typecheck.TypeId> = Vec.with_capacity(3u64)
             set_ptys.push(js_no_type())
             set_ptys.push(js_no_type())
@@ -6433,7 +6495,7 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
             let ety = if aty.raw != taut_typecheck.NO_TYPE {
                 match ctx.type_env.pool.kind(aty) { taut_typecheck.TypeKind.Array { elem } => elem, _ => js_no_type() }
             } else { js_no_type() }
-            let need_arr_nar: bool = !ctx.contract_mode && aty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, aty) && (a0_ty.raw == taut_typecheck.NO_TYPE || ty_has_unnarrowed_js(ctx.type_env, a0_ty, 0u32))
+            let need_arr_nar: bool = !ctx.contract_mode && aty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, aty) && (a0_ty.raw == taut_typecheck.NO_TYPE || ty_has_unnarrowed_js(ctx.type_env, a0_ty))
             if ety.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, ety) {
                 let ajs = capture_expr_js(mut ctx, arg_ids[0])
                 let at = ctx.fresh_tmp()
@@ -6453,7 +6515,7 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
             let call_ty = if call_expr_id != taut_syntax.NO_ID { unwrap_rep_ty(ctx.type_env, ctx.expr_ty(call_expr_id)) } else { js_no_type() }
             let a0_ty = unwrap_rep_ty(ctx.type_env, ctx.expr_ty(arg_ids[0]))
             let aty = if call_ty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, call_ty) { call_ty } else { a0_ty }
-            let need_arr_nar: bool = !ctx.contract_mode && aty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, aty) && (a0_ty.raw == taut_typecheck.NO_TYPE || ty_has_unnarrowed_js(ctx.type_env, a0_ty, 0u32))
+            let need_arr_nar: bool = !ctx.contract_mode && aty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, aty) && (a0_ty.raw == taut_typecheck.NO_TYPE || ty_has_unnarrowed_js(ctx.type_env, a0_ty))
             if !ctx.contract_mode && aty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, aty) {
                 let ajs = capture_expr_js(mut ctx, arg_ids[0])
                 let at = ctx.fresh_tmp()
@@ -6483,11 +6545,19 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
                 let ac = ctx.fresh_tmp()
                 let ft = ctx.fresh_tmp()
                 let it = ctx.fresh_tmp()
+                let saved_fp = clone_bytes(ctx.pending_stmts)
+                ctx.pending_stmts = std.bytes.Bytes.new()
                 let ajs = capture_expr_js(mut ctx, arg_ids[0])
+                let p0 = bytes_to_str_lossy(ctx.pending_stmts)
+                ctx.pending_stmts = std.bytes.Bytes.new()
                 let ijs = capture_expr_js(mut ctx, arg_ids[1])
+                let p1 = bytes_to_str_lossy(ctx.pending_stmts)
+                ctx.pending_stmts = std.bytes.Bytes.new()
                 let fjs = capture_expr_js(mut ctx, arg_ids[2])
+                let p2 = bytes_to_str_lossy(ctx.pending_stmts)
+                ctx.pending_stmts = move saved_fp
                 let njs = capture_narrow_js(mut ctx, ac, init_ty_f)
-                ctx.out.push_str("(() => { const ${at} = ${ajs}; let ${ac} = ${ijs}; ${njs}const ${ft} = ${fjs}; for (let ${it} = 0; ${it} < ${at}.length; ${it}++) { ${ac} = ${ft}(${ac}, ${at}[${it}]); ${njs}} return ${ac}; })()")
+                ctx.out.push_str("(() => { ${p0}const ${at} = ${ajs}; ${p1}let ${ac} = ${ijs}; ${njs}${p2}const ${ft} = ${fjs}; for (let ${it} = 0; ${it} < ${at}.length; ${it}++) { ${ac} = ${ft}(${ac}, ${at}[${it}]); ${njs}} return ${ac}; })()")
                 return true
             }
             ctx.out.push_str("_arrFold("); emit_args_list(mut ctx, arg_ids); ctx.out.push_byte(41u8); return true
@@ -7985,7 +8055,8 @@ fn ensure_narrow_helper(
     if ty.raw == taut_typecheck.NO_TYPE || !ty_contains_domain(ctx.type_env, ty) {
         return .None
     }
-    let key = narrow_ty_key(ctx.type_env, ty)
+    let raw_key = narrow_ty_key(ctx.type_env, ty)
+    let key = if ctx.contract_mode { "c:${raw_key}" } else { "r:${raw_key}" }
     match ctx.narrow_helper_ids.get_view_str(key) {
         .Some(id_v) => return .Some(id_v.to_owned()),
         .None => {}

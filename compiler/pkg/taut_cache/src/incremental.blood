@@ -409,9 +409,66 @@ fn write_out_stamp(cache_dir: view str, out_dir: view str, mut stamp_map: std.Ma
             },
             .None => (),
         }
+        let tk: str = "@tdeps:${m}"
+        match stamp_map.get_view(tk.clone()) {
+            .Some(tv) => {
+                out.push_str(tk)
+                out.push_byte(9u8)
+                out.push_str(tv)
+                out.push_byte(10u8)
+            },
+            .None => (),
+        }
         i = i + 1u64
     }
     write_bytes_atomic(out_stamp_path(cache_dir, out_dir), out.view_of())?
+}
+
+fn compute_trans_deps_hex(
+    idx: u64,
+    deps: view Vec<Vec<u32>>,
+    mod_names: view Vec<str>,
+) -> str {
+    let n: u64 = mod_names.len()
+    let seen: Vec<bool> = Vec.with_capacity(n)
+    let si: u64 = 0u64
+    while si < n { seen.push(false); si = si + 1u64 }
+    seen[idx] = true
+    let stack: Vec<u64> = Vec.new()
+    let init_ds: view Vec<u32> = deps[idx]
+    let j: u64 = 0u64
+    while j < init_ds.len() {
+        let di: u64 = init_ds[j].to_u64()
+        if di < n && !seen[di] {
+            seen[di] = true
+            stack.push(di)
+        }
+        j = j + 1u64
+    }
+    let names: Vec<str> = Vec.new()
+    while stack.len() > 0u64 {
+        let cur: u64 = try { stack.pop()? } catch { std.NotFound { .. } => break }
+        names.push(mod_names[cur].clone())
+        let ds: view Vec<u32> = deps[cur]
+        let k: u64 = 0u64
+        while k < ds.len() {
+            let ni: u64 = ds[k].to_u64()
+            if ni < n && !seen[ni] {
+                seen[ni] = true
+                stack.push(ni)
+            }
+            k = k + 1u64
+        }
+    }
+    taut_core.sort_strs(mut names)
+    let buf = std.bytes.Bytes.new()
+    let m: u64 = 0u64
+    while m < names.len() {
+        if m > 0u64 { buf.push_byte(44u8) }
+        buf.push_str(names[m])
+        m = m + 1u64
+    }
+    digest_hex(taut_base.blake3_bytes(buf.view_of()))
 }
 
 fn mod_name_from_out_file(fname: view str) -> Option<str> {
@@ -581,6 +638,7 @@ fn cleanup_stale_outputs(
             remove_if_taut_module("${out_dir}/_internal", pm, mut diags)
             let _ = try { std.sys.Fs.remove("${cache_dir}/${cache_file_name(pm)}")? } catch { std.sys.IoError { .. } => () }
             let _ = out_stamp.remove(pm.to_owned())
+            let _ = out_stamp.remove("@tdeps:${pm}")
         }
         pmi = pmi + 1u64
     }
@@ -1130,20 +1188,23 @@ pub fn build_project_incremental(
         i = i + 1u64
     }
 
-    // Compute exact new `fp_deps_exports` and `fp_codegen` per module.
+    // Compute exact new `fp_deps_exports`, `fp_codegen`, and transitive non-Core import hash per module.
     let fp_deps_exports: Vec<[u8; 32]> = Vec.with_capacity(n)
     let fp_codegen: Vec<[u8; 32]> = Vec.with_capacity(n)
+    let tdeps_hexes: Vec<str> = Vec.with_capacity(n)
     i = 0u64
     while i < n {
         let dep_fp: [u8; 32] = compute_deps_exports_for(i, deps, mod_names, fp_exports)
         let cg_fp: [u8; 32] = compute_fp_codegen(fp_ast[i], dep_fp, runtime_check_specs, COMPILER_CACHE_VERSION)
         fp_deps_exports.push(dep_fp)
         fp_codegen.push(cg_fp)
+        tdeps_hexes.push(compute_trans_deps_hex(i, deps, mod_names))
         i = i + 1u64
     }
 
     // Determine exact dirty set:
-    // - Missing/corrupt `.tmi`, `flag_changed`, `fp_deps_exports` mismatch, or `fp_codegen` mismatch -> dirty
+    // - Missing/corrupt `.tmi`, `flag_changed`, `fp_deps_exports` mismatch, `fp_codegen` mismatch,
+    //   or transitive import closure change (`@tdeps:<mod>`) -> dirty
     // - `exports_changed` -> dirty + transitive closure over reverse deps
     // - Body-only edit (`ast_changed && !exports_changed`) -> ONLY that module dirty!
     // - Whitespace/comment-only edit (`ws_only_update`): re-emit ONLY that module
@@ -1161,12 +1222,16 @@ pub fn build_project_incremental(
                 p = true
             }
         } else {
+            let tdeps_same: bool = match out_stamp.get_view("@tdeps:${mod_names[i]}") {
+                .Some(prev_td) => prev_td == tdeps_hexes[i],
+                .None => false,
+            }
             match cached_entries[i] {
                 .Some(e) => {
                     if exports_changed[i] {
                         d = true
                         p = true
-                    } else if ast_changed[i] || ws_only_update[i] {
+                    } else if ast_changed[i] || ws_only_update[i] || !tdeps_same {
                         d = true
                     } else if !digest_eq(e.fps.fp_deps_exports, fp_deps_exports[i])
                         || !digest_eq(e.fps.fp_codegen, fp_codegen[i])
@@ -1375,6 +1440,7 @@ pub fn build_project_incremental(
                             f.internal_source_map.view_of(),
                         ),
                     )
+                    out_stamp.insert("@tdeps:${mname}", tdeps_hexes[i].clone())
                     let fps = ModuleFingerprints {
                         fp_source: fp_sources[i],
                         fp_ast: fp_ast[i],

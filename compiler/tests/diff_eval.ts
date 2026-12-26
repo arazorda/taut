@@ -2481,6 +2481,265 @@ pub export fn wrap(n: Int) -> Int uses {} = {
       args: [vInt(6)],
       expectStatus: "ok",
     },
+
+    // --- 25. Astra c65: coerce operand 0 of Array.{set,push,concat} BEFORE later trapping args ---
+    {
+      id: "domain/c65-set-index-div0-trap-order",
+      group: "domain",
+      src: `module SetIndexTrap
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int uses {} = {
+  let x = D.from_int(n)
+  Array.len(Array.set([x + x], 1 / 0, value: x))
+}
+`,
+      fn: "SetIndexTrap.wrap",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c65-pipe-set-index-div0-trap-order",
+      group: "domain",
+      src: `module PipeSetIndexTrap
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int uses {} = {
+  let x = D.from_int(n)
+  Array.len([x + x] |> Array.set(1 / 0, value: x))
+}
+`,
+      fn: "PipeSetIndexTrap.wrap",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c65-push-div0-trap-order",
+      group: "domain",
+      src: `module PushDiv0Trap
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int uses {} = {
+  let x = D.from_int(n)
+  Array.len(Array.push([x + x], value: {
+    let _ = 1 / 0
+    x
+  }))
+}
+`,
+      fn: "PushDiv0Trap.wrap",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c65-pipe-push-div0-trap-order",
+      group: "domain",
+      src: `module PipePushDiv0Trap
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int uses {} = {
+  let x = D.from_int(n)
+  Array.len([x + x] |> Array.push(value: {
+    let _ = 1 / 0
+    x
+  }))
+}
+`,
+      fn: "PipePushDiv0Trap.wrap",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c65-concat-div0-trap-order",
+      group: "domain",
+      src: `module ConcatDiv0Trap
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int uses {} = {
+  let x = D.from_int(n)
+  Array.len(Array.concat([x + x], ys: {
+    let _ = 1 / 0
+    [x]
+  }))
+}
+`,
+      fn: "ConcatDiv0Trap.wrap",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c65-pipe-concat-div0-trap-order",
+      group: "domain",
+      src: `module PipeConcatDiv0Trap
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int uses {} = {
+  let x = D.from_int(n)
+  Array.len([x + x] |> Array.concat(ys: {
+    let _ = 1 / 0
+    [x]
+  }))
+}
+`,
+      fn: "PipeConcatDiv0Trap.wrap",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c65-push-adt-mixed-trap",
+      group: "domain",
+      src: `module PushAdtMixed
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub type Cell(a) = | Box(a)
+pub export fn wrap(n: Int) -> Int uses {} = {
+  let x = D.from_int(n)
+  Array.len(Array.push([Box(x + x)], value: Box(x)))
+}
+`,
+      fn: "PushAdtMixed.wrap",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c65-pipe-into-struct-field-fn",
+      group: "domain",
+      src: `module PipeFieldFn
+level L1
+realm shared
+pub struct Holder { f: fn(Int) -> Int }
+pub export fn run(n: Int) -> Int uses {} = {
+  let k = Holder { f: fn(x: Int) -> Int => x + 1 }
+  n |> k.f
+}
+`,
+      fn: "PipeFieldFn.run",
+      args: [vInt(41)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c65-pipe-into-struct-field-fn-dom-trap",
+      group: "domain",
+      src: `module PipeFieldFnDom
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct Holder { f: fn(D) -> Int }
+pub export fn run(n: Int) -> Int uses {} = {
+  let a = D.from_int(n)
+  let k = Holder { f: fn(x: D) -> Int => 1 }
+  a + a |> k.f
+}
+`,
+      fn: "PipeFieldFnDom.run",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+
+    // --- 26. Neon c65: qualified imported fn values & contract Int32/Decimal53 domain bounds ---
+    {
+      id: "multimod/c65-3-qualified-fn-value-map",
+      group: "multimod",
+      files: {
+        "src/Lib4.tt": `module Lib4
+level L1
+realm shared
+pub fn inc(x: Int) -> Int = x + 1
+`,
+        "src/Main4.tt": `module Main4
+level L1
+realm shared
+import Core.Array
+import Lib4
+pub export fn run(n: Int) -> Int uses {} = {
+  let ys = Array.map([n, n + 10], Lib4.inc)
+  Array.fold(ys, init: 0, step: fn(acc: Int, x: Int) -> Int => acc + x)
+}
+`,
+      },
+      fn: "Main4.run",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c65-3-qualified-fn-value-fold-contract",
+      group: "contracts",
+      files: {
+        "src/Lib4B.tt": `module Lib4B
+level L1
+realm shared
+pub fn step_fn(acc: Int, x: Int) -> Int = acc + x
+`,
+        "src/Main4B.tt": `module Main4B
+level L1
+realm shared
+import Core.Array
+import Lib4B
+pub export fn run(n: Int) -> Int uses {}
+  requires Array.fold([1, 2], init: n, step: Lib4B.step_fn) == n + 3
+= n
+`,
+      },
+      fn: "Main4B.run",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c65-5-contract-int32-domain-bound-trap",
+      group: "contracts",
+      src: `module Small32Mod
+level L1
+realm shared
+pub domain Small32 = Int32 in 0..=2147483647
+fn id32(x: Small32) -> Small32 = x
+pub export fn f(n: Int32) -> Int uses {}
+  requires id32(x: Small32.from_int(n) + Small32.from_int(n)) >= Small32.min
+= 1
+`,
+      fn: "Small32Mod.f",
+      args: [{ kind: "Int32", value: 2_000_000_000 }],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "contracts/c65-5-contract-dec53-domain-bound-trap",
+      group: "contracts",
+      src: `module Dec53DomMod
+level L1
+realm shared
+pub domain D2 = Decimal53(2) in 0.00d..=90000000000000.00d
+fn idd(x: D2) -> D2 = x
+pub export fn f() -> Int uses {}
+  requires idd(x: D2.from_decimal(60000000000000.00d) + D2.from_decimal(60000000000000.00d)) >= D2.min
+= 1
+`,
+      fn: "Dec53DomMod.f",
+      args: [],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
   ];
 }
 

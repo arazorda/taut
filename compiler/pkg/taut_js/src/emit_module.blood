@@ -461,20 +461,25 @@ fn emit_module_js(
     ctx.emit_str(" (package-private; do NOT import from consumer TypeScript)\n")
     emit_runtime_imports_from(mut ctx.out, "../_runtime.mjs", false)
 
-    // Cross-module ESM imports inside `_internal/` (transitive closure for 3+-module chains, Neon C64-3).
+    // Record position for optional referenced transitive imports (spliced after body emission, Astra #1).
+    let int_imp_insert_pos: u64 = ctx.out.len()
+    let direct_set: std.Set<str> = std.Set.new()
     let trans_imports: Vec<str> = collect_transitive_imports(env, mod_idx)
     let ii: u64 = 0u64
-    while ii < trans_imports.len() {
-        let imp: view str = trans_imports[ii]
-        let imp_prefix: str = mangle_mod_prefix(imp)
-        ctx.emit_str("import * as _M$")
-        ctx.emit_str(imp_prefix)
-        ctx.emit_str(" from \"./")
-        ctx.emit_str(imp)
-        ctx.emit_str(".mjs\";\n")
+    while ii < m.imports.len() {
+        let imp: view str = m.imports[ii]
+        if !taut_core.is_core_module(imp) && !direct_set.contains(imp) {
+            direct_set.insert(imp.to_owned())
+            let imp_prefix: str = mangle_mod_prefix(imp)
+            ctx.emit_str("import * as _M$")
+            ctx.emit_str(imp_prefix)
+            ctx.emit_str(" from \"./")
+            ctx.emit_str(imp)
+            ctx.emit_str(".mjs\";\n")
+        }
         ii = ii + 1u64
     }
-    if trans_imports.len() > 0u64 {
+    if direct_set.len() > 0u64 {
         ctx.emit_str("\n")
     }
 
@@ -1285,8 +1290,47 @@ fn emit_module_js(
     ctx.emit_str("\n//# sourceMappingURL=")
     ctx.emit_str(mname)
     ctx.emit_str(".mjs.map\n")
-    let internal_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ctx.out.len())
-    internal_bytes.push_bytes(ctx.out.view_of())
+    let raw_int_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ctx.out.len())
+    raw_int_bytes.push_bytes(ctx.out.view_of())
+    let int_body_s: str = try { std.bytes.Bytes.into_str(move raw_int_bytes)? } catch { _ => "" }
+    let extra_int_imps: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ti_int: u64 = 0u64
+    while ti_int < trans_imports.len() {
+        let imp: view str = trans_imports[ti_int]
+        if !direct_set.contains(imp) {
+            let imp_prefix: str = mangle_mod_prefix(imp)
+            let nb: std.bytes.Bytes = std.bytes.Bytes.new()
+            nb.push_str("_M$$")
+            nb.push_str(imp_prefix)
+            nb.push_byte(46u8)
+            let needle: str = try { std.bytes.Bytes.into_str(move nb)? } catch { _ => "" }
+            if !needle.is_empty() && int_body_s.contains(needle) {
+                extra_int_imps.push_str("import * as _M$")
+                extra_int_imps.push_str(imp_prefix)
+                extra_int_imps.push_str(" from \"./")
+                extra_int_imps.push_str(imp)
+                extra_int_imps.push_str(".mjs\";\n")
+            }
+        }
+        ti_int = ti_int + 1u64
+    }
+    let internal_bytes: std.bytes.Bytes = if extra_int_imps.len() > 0u64 {
+        let extra_lines: u32 = count_newlines_u32(extra_int_imps.view_of())
+        let si_sm: u64 = 0u64
+        while si_sm < ctx.smap.segs.len() {
+            ctx.smap.segs[si_sm].gen_line = ctx.smap.segs[si_sm].gen_line + extra_lines
+            si_sm = si_sm + 1u64
+        }
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ctx.out.len() + extra_int_imps.len())
+        b.push_bytes(ctx.out.view_of()[0u64..int_imp_insert_pos])
+        b.push_bytes(extra_int_imps.view_of())
+        b.push_bytes(ctx.out.view_of()[int_imp_insert_pos..ctx.out.len()])
+        b
+    } else {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ctx.out.len())
+        b.push_bytes(ctx.out.view_of())
+        b
+    }
 
     // Assemble public facade `<Mod>.mjs` (NEVER exports `_fn$...$raw` or unvalidated non-`export` `pub fn`s!).
     let fac_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pub_ctx.out.len() + 512u64)
@@ -1308,15 +1352,29 @@ fn emit_module_js(
         fac_out.push_str(mname)
         fac_out.push_str(".mjs\";\n")
     }
+    let pub_scan_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        pub_ctx.out.len() + pub_ctx.narrow_helpers_out.len() + pub_ctx.contract_helpers_out.len()
+    )
+    pub_scan_b.push_bytes(pub_ctx.out.view_of())
+    pub_scan_b.push_bytes(pub_ctx.narrow_helpers_out.view_of())
+    pub_scan_b.push_bytes(pub_ctx.contract_helpers_out.view_of())
+    let pub_scan_s: str = try { std.bytes.Bytes.into_str(move pub_scan_b)? } catch { _ => "" }
     let pi_imp: u64 = 0u64
     while pi_imp < trans_imports.len() {
         let imp: view str = trans_imports[pi_imp]
         let imp_prefix: str = mangle_mod_prefix(imp)
-        fac_out.push_str("import * as _M$")
-        fac_out.push_str(imp_prefix)
-        fac_out.push_str(" from \"./_internal/")
-        fac_out.push_str(imp)
-        fac_out.push_str(".mjs\";\n")
+        let nb: std.bytes.Bytes = std.bytes.Bytes.new()
+        nb.push_str("_M$$")
+        nb.push_str(imp_prefix)
+        nb.push_byte(46u8)
+        let needle: str = try { std.bytes.Bytes.into_str(move nb)? } catch { _ => "" }
+        if direct_set.contains(imp) || (!needle.is_empty() && pub_scan_s.contains(needle)) {
+            fac_out.push_str("import * as _M$")
+            fac_out.push_str(imp_prefix)
+            fac_out.push_str(" from \"./_internal/")
+            fac_out.push_str(imp)
+            fac_out.push_str(".mjs\";\n")
+        }
         pi_imp = pi_imp + 1u64
     }
     if pub_reexports.len() > 0u64 {
