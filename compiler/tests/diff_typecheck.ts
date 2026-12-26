@@ -2533,6 +2533,325 @@ pub export fn f(q: Qty) -> Box(Qty) = { id_box(b: q + q) }
     { ok: true },
   );
 
+  // --- 28. Commit 71 #836 Astra c70 contextual typing, NoHint reject, and opaque invariance ---
+  add(
+    "domain/c71-pipe-contextual-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub opaque type Box(a) = a
+fn boxed(v: a) -> Box(a) = { v }
+pub export fn wrap(n: Int) -> Int = {
+  let x = D.from_int(6)
+  let b: Box(D) = (x + x) |> boxed()
+  n
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c71-rec-contextual-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub opaque type Box(a) = a
+fn boxed(v: a) -> Box(a) = { v }
+pub export fn wrap(n: Int) -> Int = {
+  let x = D.from_int(6)
+  let r: { b: Box(D) } = { b: boxed(v: x + x) }
+  n
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c71-direct-lambda-contextual-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub opaque type FnBox(a) = fn(Int) -> a
+fn mk(g: fn(Int) -> a) -> FnBox(a) = { g }
+pub export fn wrap(n: Int) -> Int = {
+  let x = D.from_int(6)
+  let b: FnBox(D) = mk(g: fn(i: Int) => x + x)
+  n
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c71-ctor-contextual-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub opaque type Box(a) = a
+pub type S(a) = | Mk(Box(a))
+pub export fn wrap(n: Int) -> Int = {
+  let x = D.from_int(6)
+  let s: S(D) = Mk(x + x)
+  n
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c71-struct-field-contextual-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub opaque type Box(a) = a
+pub struct S(a) { b: Box(a) }
+pub export fn wrap(n: Int) -> Int = {
+  let x = D.from_int(6)
+  let s: S(D) = S { b: x + x }
+  n
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c71-no-hint-opaque-infer-reject",
+    "domain",
+    wrapMod(`
+pub opaque type Box(a) = a
+fn id_box(b: Box(a)) -> Box(a) = { b }
+pub export fn wrap(n: Int) -> Int = {
+  let b = id_box(b: n)
+  n
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c71-nominal-opaque-invariance-reject",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub opaque type Box(a) = a
+fn boxed(v: a) -> Box(a) = { v }
+fn both(b: Box(a), y: a) -> Int = { 1 }
+pub export fn wrap(n: Int) -> Int = {
+  let x = D.from_int(6)
+  let raw = boxed(v: x + x)
+  let z = both(b: raw, y: x)
+  n
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  // --- 29. Commit 71 #845 Opus/Neon C70 blockers: C70-1, C70-2a, C70-2b, B14, C70-4, B12 ---
+  add(
+    "unify/c71-type-confusion2-never-fn-reject",
+    "unify",
+    wrapMod(`
+fn coerce(z: Never) -> Text = { z }
+fn forge(f: fn(a) -> Text, x: a) -> (a, Text) = { (x, f(x)) }
+pub export fn run(n: Int) -> Int = {
+  let pair: (Int, Text) = forge(f: coerce, x: n)
+  pair.0
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "unify/c71-static-sink-bypass-reject",
+    "unify",
+    wrapMod(`
+fn sql_sink(q: StaticText) -> Text = { q }
+fn bypass(f: fn(a) -> Text, x: a) -> (a, Text) = { (x, f(x)) }
+pub export fn run(user_sql: Text) -> Text = {
+  let r: (Text, Text) = bypass(f: sql_sink, x: user_sql)
+  r.1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+    { oracleCheck: false },
+  );
+  add(
+    "domain/c71-struct-fnbox-live-esc-reject",
+    "domain",
+    wrapMod(`
+pub domain Qty = Int in 0..=10
+pub opaque type FnBox(a) = fn(Int) -> a
+pub struct Wrap(a) { fb: FnBox(a) }
+fn mk_fb(g: fn(Int) -> a) -> FnBox(a) = { g }
+pub export fn run(q: Qty) -> Int = {
+  let f_un = fn(i: Int) => q + q
+  let fb_un = mk_fb(g: f_un)
+  let w_un = Wrap { fb: fb_un }
+  let w_nar: Wrap(Qty) = w_un
+  0
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c71-nested-struct-fn-variance-reject",
+    "domain",
+    wrapMod(`
+pub domain Qty = Int in 0..=10
+pub struct Inner(a) { f: fn(Int) -> a }
+pub struct Outer(a) { inn: Inner(a) }
+pub export fn run(q: Qty) -> Int = {
+  let f_un = fn(i: Int) => q + q
+  let inn = Inner { f: f_un }
+  let o_un = Outer { inn: inn }
+  let o_nar: Outer(Qty) = o_un
+  0
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c71-fn-join-take-order1-reject",
+    "domain",
+    wrapMod(`
+pub domain Qty = Int in 0..=10
+fn take(f: fn(Int) -> a, x: a) -> Int = { 0 }
+pub export fn run(q: Qty) -> Int = {
+  let g = fn(i: Int) => q + q
+  take(f: g, x: q)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c71-fn-join-take-order2-reject",
+    "domain",
+    wrapMod(`
+pub domain Qty = Int in 0..=10
+fn take(x: a, f: fn(Int) -> a) -> Int = { 0 }
+pub export fn run(q: Qty) -> Int = {
+  let g = fn(i: Int) => q + q
+  take(x: q, f: g)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c71-fnbox-join-take-reject",
+    "domain",
+    wrapMod(`
+pub domain Qty = Int in 0..=10
+pub opaque type FnBox(a) = fn(Int) -> a
+fn mk(g: fn(Int) -> a) -> FnBox(a) = { g }
+fn take(b: FnBox(a), x: a) -> Int = { 0 }
+pub export fn run(q: Qty) -> Int = {
+  let g = fn(i: Int) => q + q
+  take(b: mk(g: g), x: q)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c71-fn-contextual-take-reject",
+    "domain",
+    wrapMod(`
+pub domain Qty = Int in 0..=10
+fn take(f: fn(Int) -> a, x: a) -> (fn(Int) -> a, a) = { (f, x) }
+pub export fn run(q: Qty) -> Int = {
+  let g = fn(i: Int) => q + q + q
+  let p: (fn(Int) -> Qty, Qty) = take(f: g, x: q + q)
+  0
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c71-b14-tuple-lit-opaque-unwrap-ok",
+    "domain",
+    wrapMod(`
+pub opaque type Pos = Int invariant self > 0
+pub opaque type Id = Text
+pub export fn run(p: Pos, id: Id) -> ((Int, Int), (Text, Int)) = {
+  let a: (Int, Int) = (p, 1)
+  let b: (Text, Int) = (id, 2)
+  (a, b)
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c71-b14-tuple-var-opaque-unwrap-reject",
+    "domain",
+    wrapMod(`
+pub opaque type Pos = Int invariant self > 0
+pub export fn run(p: Pos) -> (Int, Int) = {
+  let t: (Pos, Int) = (p, 1)
+  t
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c71-b14-record-lit-opaque-unwrap-ok",
+    "domain",
+    wrapMod(`
+pub opaque type Pos = Int invariant self > 0
+pub export fn run(p: Pos) -> { x: Int } = {
+  let r: { x: Int } = { x: p }
+  r
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c71-b14-ctor-opaque-unwrap-ok",
+    "domain",
+    wrapMod(`
+pub opaque type Pos = Int invariant self > 0
+pub type Box(a) = | Mk(a)
+pub export fn run(p: Pos) -> Box(Int) = {
+  let b: Box(Int) = Mk(p)
+  b
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c71-c70-4-contextual-wrap-struct-ctor-ok",
+    "domain",
+    wrapMod(`
+pub opaque type Pos = Int invariant self > 0
+pub struct Wrap(a) { val: a }
+pub type Maybe(a) = | Just(a) | Nothing
+pub export fn run(n: Int) -> Int = {
+  let w: Wrap(Pos) = Wrap { val: n }
+  let m: Maybe(Pos) = Just(n)
+  n
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c71-b12e-struct-fn-hold-contextual-ok",
+    "domain",
+    wrapMod(`
+pub opaque type Pos = Int invariant self > 0
+pub struct W(a) { f: fn(Int) -> a }
+fn hold(x: a) -> fn(Int) -> a = { fn(i: Int) => x }
+pub export fn run(n: Int) -> Int = {
+  let w: W(Pos) = W { f: hold(x: n) }
+  n
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c71-adt-record-ctor-contextual-ok",
+    "domain",
+    wrapMod(`
+pub opaque type Pos = Int invariant self > 0
+pub type Maybe(a) = | Mk { val: a } | Empty
+pub export fn run(n: Int) -> Int = {
+  let m: Maybe(Pos) = Mk { val: n }
+  n
+}
+`),
+    { ok: true },
+  );
+
   return cases;
 }
 

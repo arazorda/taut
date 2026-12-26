@@ -89,6 +89,7 @@ pub struct CheckCtx {
     pub domains_with_invariants: std.Set<u32>,
     pub secret_exposures: Vec<SecretExposure>,
     pub retry_saw_non_idempotent: bool,
+    pub cur_expr_id: u32,
     pub expr_types: Vec<TypeId>,
 }
 
@@ -272,41 +273,6 @@ fn instantiate_opaque_base(mut ctx: CheckCtx, op_def: DefId, base_ty: TypeId, ar
         },
         Option.None => base_ty,
     }
-}
-
-pub fn unify_generic_or_opaque(
-    mut ctx: CheckCtx,
-    pat: TypeId,
-    actual: TypeId,
-    mut subst: SubstMap,
-    reason: view str,
-) -> bool {
-    if unify_generic(mut ctx.env.pool, pat, actual, mut subst, true) {
-        return true
-    }
-    if !(ctx.env.pool.kind(actual) is TypeKind.Opaque { .. }) {
-        match ctx.env.pool.kind(pat) {
-            TypeKind.Opaque { def: edef, args: eargs } => {
-                match ctx.env.opaque_by_def.get_view(edef.raw) {
-                    Option.Some(oidx_v) => {
-                        let op: view OpaqueInfo = ctx.env.opaques[oidx_v.to_owned().to_u64()]
-                        if op.mod_idx == ctx.mod_idx && !op.is_foreign {
-                            let inst_base: TypeId = instantiate_opaque_base(mut ctx, op.def, op.base_ty, eargs)
-                            if !(ctx.env.pool.kind(inst_base) is TypeKind.Opaque { .. }) {
-                                if unify_generic(mut ctx.env.pool, inst_base, actual, mut subst, true) {
-                                    ctx.record_opaque(op.name, reason)
-                                    return true
-                                }
-                            }
-                        }
-                    },
-                    Option.None => {},
-                }
-            },
-            _ => {},
-        }
-    }
-    false
 }
 
 fn CheckCtx.check_assign_memo(
@@ -912,6 +878,7 @@ pub fn check_files_reuse_asts(
             domains_with_invariants: std.Set.new(),
             secret_exposures: Vec.new(),
             retry_saw_non_idempotent: false,
+            cur_expr_id: taut_syntax.NO_ID,
             expr_types: expr_types_init,
         }
         // Check all decl invariants, top-level `let`s, and `fn` bodies in this module.
@@ -1422,6 +1389,16 @@ fn variance_bits_in_ty(
             }
             acc | variance_bits_in_ty(env, ret, var_id, neg, mut seen)
         },
+        TypeKind.Opaque { def: _, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if variance_bits_in_ty(env, env.pool.id_at(args, i), var_id, false, mut seen) != 0u8 {
+                    return 3u8
+                }
+                i = i + 1u32
+            }
+            0u8
+        },
         TypeKind.Struct { def, args } => {
             let acc: u8 = 0u8
             let i: u32 = 0u32
@@ -1538,15 +1515,18 @@ fn compute_param_variance(env: TypeEnv, is_struct: bool, def: DefId, param_idx: 
     compute_param_variance_rec(env, is_struct, def, param_idx, mut seen)
 }
 
-fn ty_contains_fn_var(pool: TypePool, ty: TypeId, var_id: u32, in_fn: bool) -> bool {
+fn ty_has_var_id(pool: TypePool, ty: TypeId, var_id: u32, mut seen: std.Set<u32>) -> bool {
+    if seen.contains(ty.raw) { return false }
+    let _ = seen.insert(ty.raw)
     match pool.kind(ty) {
-        TypeKind.TypeVar { id, is_infer: _ } => in_fn && id == var_id,
-        TypeKind.Array { elem } => ty_contains_fn_var(pool, elem, var_id, in_fn),
-        TypeKind.Secret { inner } => ty_contains_fn_var(pool, inner, var_id, in_fn),
+        TypeKind.TypeVar { id, is_infer: _ } => id == var_id,
+        TypeKind.Array { elem } => ty_has_var_id(pool, elem, var_id, mut seen),
+        TypeKind.ArrayBuilder { elem, reg: _ } => ty_has_var_id(pool, elem, var_id, mut seen),
+        TypeKind.Secret { inner } => ty_has_var_id(pool, inner, var_id, mut seen),
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
             while i < elems.len {
-                if ty_contains_fn_var(pool, pool.id_at(elems, i), var_id, in_fn) { return true }
+                if ty_has_var_id(pool, pool.id_at(elems, i), var_id, mut seen) { return true }
                 i = i + 1u32
             }
             false
@@ -1554,7 +1534,31 @@ fn ty_contains_fn_var(pool: TypePool, ty: TypeId, var_id: u32, in_fn: bool) -> b
         TypeKind.Record { fields } => {
             let i: u32 = 0u32
             while i < fields.len {
-                if ty_contains_fn_var(pool, pool.field_at(fields, i).ty, var_id, in_fn) { return true }
+                if ty_has_var_id(pool, pool.field_at(fields, i).ty, var_id, mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Struct { def: _, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_has_var_id(pool, pool.id_at(args, i), var_id, mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Adt { def: _, args, is_open: _ } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_has_var_id(pool, pool.id_at(args, i), var_id, mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Opaque { def: _, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_has_var_id(pool, pool.id_at(args, i), var_id, mut seen) { return true }
                 i = i + 1u32
             }
             false
@@ -1562,17 +1566,116 @@ fn ty_contains_fn_var(pool: TypePool, ty: TypeId, var_id: u32, in_fn: bool) -> b
         TypeKind.Fn { params, ret, fails: _, uses: _, regions: _ } => {
             let i: u32 = 0u32
             while i < params.len {
-                if ty_contains_fn_var(pool, pool.id_at(params, i), var_id, true) { return true }
+                if ty_has_var_id(pool, pool.id_at(params, i), var_id, mut seen) { return true }
                 i = i + 1u32
             }
-            ty_contains_fn_var(pool, ret, var_id, true)
+            ty_has_var_id(pool, ret, var_id, mut seen)
         },
         _ => false,
     }
 }
 
-fn param_inside_fn(env: TypeEnv, is_struct: bool, def: DefId, param_idx: u32) -> bool {
-    if is_struct {
+fn ty_contains_fn_var(
+    env: TypeEnv,
+    ty: TypeId,
+    var_id: u32,
+    in_fn: bool,
+    mut seen_defs: std.Set<u64>,
+) -> bool {
+    let tkey: u64 = (ty.raw.to_u64() << 3u64) | (if in_fn { 1u64 } else { 0u64 }) | (var_id.to_u64() << 34u64)
+    if seen_defs.contains(tkey) { return false }
+    let _ = seen_defs.insert(tkey)
+    match env.pool.kind(ty) {
+        TypeKind.TypeVar { id, is_infer: _ } => in_fn && id == var_id,
+        TypeKind.Array { elem } => ty_contains_fn_var(env, elem, var_id, in_fn, mut seen_defs),
+        TypeKind.Secret { inner } => ty_contains_fn_var(env, inner, var_id, in_fn, mut seen_defs),
+        TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if ty_contains_fn_var(env, env.pool.id_at(elems, i), var_id, in_fn, mut seen_defs) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                if ty_contains_fn_var(env, env.pool.field_at(fields, i).ty, var_id, in_fn, mut seen_defs) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Struct { def, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                let arg: TypeId = env.pool.id_at(args, i)
+                if ty_contains_fn_var(env, arg, var_id, in_fn, mut seen_defs) { return true }
+                let vs: std.Set<u32> = std.Set.new()
+                if ty_has_var_id(env.pool, arg, var_id, mut vs) {
+                    let dk: u64 = (def.raw.to_u64() << 3u64) | 2u64 | (i.to_u64() << 34u64)
+                    if !seen_defs.contains(dk) {
+                        let _ = seen_defs.insert(dk)
+                        if param_inside_fn_rec(env, 0u8, def, i, mut seen_defs) { return true }
+                    }
+                }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Adt { def, args, is_open: _ } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                let arg: TypeId = env.pool.id_at(args, i)
+                if ty_contains_fn_var(env, arg, var_id, in_fn, mut seen_defs) { return true }
+                let vs: std.Set<u32> = std.Set.new()
+                if ty_has_var_id(env.pool, arg, var_id, mut vs) {
+                    let dk: u64 = (def.raw.to_u64() << 3u64) | 4u64 | (i.to_u64() << 34u64)
+                    if !seen_defs.contains(dk) {
+                        let _ = seen_defs.insert(dk)
+                        if param_inside_fn_rec(env, 1u8, def, i, mut seen_defs) { return true }
+                    }
+                }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Opaque { def, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                let arg: TypeId = env.pool.id_at(args, i)
+                if ty_contains_fn_var(env, arg, var_id, in_fn, mut seen_defs) { return true }
+                let vs: std.Set<u32> = std.Set.new()
+                if ty_has_var_id(env.pool, arg, var_id, mut vs) {
+                    let dk: u64 = (def.raw.to_u64() << 3u64) | 6u64 | (i.to_u64() << 34u64)
+                    if !seen_defs.contains(dk) {
+                        let _ = seen_defs.insert(dk)
+                        if param_inside_fn_rec(env, 2u8, def, i, mut seen_defs) { return true }
+                    }
+                }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Fn { params, ret, fails: _, uses: _, regions: _ } => {
+            let i: u32 = 0u32
+            while i < params.len {
+                if ty_contains_fn_var(env, env.pool.id_at(params, i), var_id, true, mut seen_defs) { return true }
+                i = i + 1u32
+            }
+            ty_contains_fn_var(env, ret, var_id, true, mut seen_defs)
+        },
+        _ => false,
+    }
+}
+
+fn param_inside_fn_rec(
+    env: TypeEnv,
+    kind: u8,
+    def: DefId,
+    param_idx: u32,
+    mut seen_defs: std.Set<u64>,
+) -> bool {
+    if kind == 0u8 {
         match env.payloads.struct_param_ids.get_view(def.raw) {
             Option.Some(pids) => {
                 if param_idx.to_u64() >= pids.len() { return false }
@@ -1581,7 +1684,26 @@ fn param_inside_fn(env: TypeEnv, is_struct: bool, def: DefId, param_idx: u32) ->
                     Option.Some(ftys) => {
                         let i: u64 = 0u64
                         while i < ftys.len() {
-                            if ty_contains_fn_var(env.pool, ftys[i], vid, false) { return true }
+                            if ty_contains_fn_var(env, ftys[i], vid, false, mut seen_defs) { return true }
+                            i = i + 1u64
+                        }
+                    },
+                    Option.None => {},
+                }
+                false
+            },
+            Option.None => false,
+        }
+    } else if kind == 1u8 {
+        match env.payloads.adt_param_ids.get_view(def.raw) {
+            Option.Some(pids) => {
+                if param_idx.to_u64() >= pids.len() { return false }
+                let vid: u32 = pids[param_idx.to_u64()]
+                match env.payloads.adt_payloads.get_view(def.raw) {
+                    Option.Some(ptys) => {
+                        let i: u64 = 0u64
+                        while i < ptys.len() {
+                            if ty_contains_fn_var(env, ptys[i], vid, false, mut seen_defs) { return true }
                             i = i + 1u64
                         }
                     },
@@ -1592,25 +1714,29 @@ fn param_inside_fn(env: TypeEnv, is_struct: bool, def: DefId, param_idx: u32) ->
             Option.None => false,
         }
     } else {
-        match env.payloads.adt_param_ids.get_view(def.raw) {
+        match env.payloads.opaque_param_ids.get_view(def.raw) {
             Option.Some(pids) => {
                 if param_idx.to_u64() >= pids.len() { return false }
                 let vid: u32 = pids[param_idx.to_u64()]
-                match env.payloads.adt_payloads.get_view(def.raw) {
-                    Option.Some(ptys) => {
-                        let i: u64 = 0u64
-                        while i < ptys.len() {
-                            if ty_contains_fn_var(env.pool, ptys[i], vid, false) { return true }
-                            i = i + 1u64
-                        }
+                match env.opaque_by_def.get_view(def.raw) {
+                    Option.Some(oidx_v) => {
+                        let op: view OpaqueInfo = env.opaques[oidx_v.to_owned().to_u64()]
+                        ty_contains_fn_var(env, op.base_ty, vid, false, mut seen_defs)
                     },
-                    Option.None => {},
+                    Option.None => false,
                 }
-                false
             },
             Option.None => false,
         }
     }
+}
+
+fn param_inside_fn(env: TypeEnv, is_struct: bool, def: DefId, param_idx: u32) -> bool {
+    let seen_defs: std.Set<u64> = std.Set.new()
+    let kind: u8 = if is_struct { 0u8 } else { 1u8 }
+    let dk: u64 = (def.raw.to_u64() << 3u64) | (if is_struct { 2u64 } else { 4u64 }) | (param_idx.to_u64() << 34u64)
+    let _ = seen_defs.insert(dk)
+    param_inside_fn_rec(env, kind, def, param_idx, mut seen_defs)
 }
 
 fn check_variance_arg_memo(

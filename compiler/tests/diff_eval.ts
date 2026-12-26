@@ -3341,6 +3341,312 @@ pub export fn wrap(n: Int) -> Int = n
       expectStatus: "trap",
       expectTrapKind: "DomainBoundViolation",
     },
+
+    // --- 34. Astra c70: Mixed.tt recursive structural narrowing-meet ---
+    {
+      id: "domain/c70-mixed-meet-order-1-trap",
+      group: "domain",
+      src: `module Mixed1
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn both(a: p, b: p) -> Int = 1
+pub export fn wrap(n: Int) -> Int = {
+  let x = D.from_int(6)
+  let z = both(a: (x + x, x + x), b: (x, x + x))
+  n
+}
+`,
+      fn: "Mixed1.wrap",
+      args: [vInt(5)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c70-mixed-meet-order-2-trap",
+      group: "domain",
+      src: `module Mixed2
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn both(a: p, b: p) -> Int = 1
+pub export fn wrap(n: Int) -> Int = {
+  let x = D.from_int(6)
+  let z = both(a: (x, x + x), b: (x + x, x + x))
+  n
+}
+`,
+      fn: "Mixed2.wrap",
+      args: [vInt(5)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c70-mixed-meet-cross-slots-trap",
+      group: "domain",
+      src: `module MixedCross
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn both(a: p, b: p) -> Int = 1
+pub export fn wrap(n: Int) -> Int = {
+  let x = D.from_int(6)
+  let z = both(a: (x + x, x), b: (x, x + x))
+  n
+}
+`,
+      fn: "MixedCross.wrap",
+      args: [vInt(5)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c70-mixed-meet-cross-slots-rev-trap",
+      group: "domain",
+      src: `module MixedCrossRev
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn both(a: p, b: p) -> Int = 1
+pub export fn wrap(n: Int) -> Int = {
+  let x = D.from_int(6)
+  let z = both(a: (x, x + x), b: (x + x, x))
+  n
+}
+`,
+      fn: "MixedCrossRev.wrap",
+      args: [vInt(5)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+
+    // --- 35. Opus/Neon c71: B13 generic opaque unwrap at call return & use sites + C70-3 ret-before-args ---
+    {
+      id: "domain/c71-b13-un-mk-all-shapes",
+      group: "domain",
+      src: `module B13All
+level L1
+realm shared
+pub opaque type B(a) = a
+pub struct Pair { x: Int }
+fn mk(x: a) -> B(a) = x
+fn un(b: B(a)) -> a = b
+pub export fn run(n: Int) -> Int = {
+  let a1 = un(b: mk(x: n)) + 1
+  let a2 = if un(b: mk(x: n > 2)) { 10 } else { 0 }
+  let a3 = if un(b: mk(x: n)) > 2 { 100 } else { 0 }
+  let v = un(b: mk(x: n))
+  let a4 = if v == n { 1000 } else { 0 }
+  let a8 = (un(b: mk(x: Pair { x: n }))).x
+  let a9 = match un(b: mk(x: n)) { 5 => 50, _ => 0, }
+  a1 + a2 + a3 + a4 + a8 + a9
+}
+`,
+      fn: "B13All.run",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c71-b13-un-mk-compound-native",
+      group: "domain",
+      nativeOnly: true,
+      src: `module B13Comp
+level L1
+realm shared
+import Core.Array
+pub opaque type B(a) = a
+fn mk(x: a) -> B(a) = x
+fn un(b: B(a)) -> a = b
+fn inc(n: Int) -> Int = n + 1
+pub export fn run(n: Int) -> Int = {
+  let a5 = (un(b: mk(x: (n, 1)))).0
+  let a6 = Array.len(un(b: mk(x: [1, 2, 3])))
+  let a7 = (un(b: mk(x: inc)))(n)
+  a5 + a6 + a7
+}
+`,
+      fn: "B13Comp.run",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c71-c70-3-drop-it-maybe-pos-trap",
+      group: "domain",
+      src: `module C70DropIt
+level L1
+realm shared
+pub opaque type Pos = Int
+  invariant self > 0
+pub type Maybe(a) =
+  | Just(a)
+  | Nothing
+fn drop_it(v: a) -> Maybe(a) = Nothing
+pub export fn run(n: Int) -> Maybe(Pos) = {
+  let m: Maybe(Pos) = drop_it(v: n)
+  m
+}
+`,
+      fn: "C70DropIt.run",
+      args: [vInt(-5)],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c71-c70-4-wrap-struct-pos-trap",
+      group: "domain",
+      src: `module C70WrapPos
+level L1
+realm shared
+pub opaque type Pos = Int
+  invariant self > 0
+pub struct Wrap(a) { val: a }
+pub export fn run(n: Int) -> Wrap(Pos) = {
+  let w: Wrap(Pos) = Wrap { val: n }
+  w
+}
+`,
+      fn: "C70WrapPos.run",
+      args: [vInt(-5)],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c71-c70-4-just-adt-pos-trap",
+      group: "domain",
+      src: `module C70JustPos
+level L1
+realm shared
+pub opaque type Pos = Int
+  invariant self > 0
+pub type Maybe(a) =
+  | Just(a)
+  | Nothing
+pub export fn run(n: Int) -> Maybe(Pos) = {
+  let m: Maybe(Pos) = Just(n)
+  m
+}
+`,
+      fn: "C70JustPos.run",
+      args: [vInt(-5)],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c71-b12a-hold-fn-pos-trap",
+      group: "domain",
+      src: `module B12a
+level L1
+realm shared
+pub opaque type Pos = Int
+  invariant self > 0
+fn hold(x: a) -> fn(Int) -> a = fn(_: Int) -> a => x
+pub export fn main(n: Int) -> Int = {
+  let h: fn(Int) -> Pos = hold(x: n)
+  let _ = h(1)
+  99
+}
+`,
+      fn: "B12a.main",
+      args: [vInt(-3)],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c71-b12b-hold-fn-dom-trap",
+      group: "domain",
+      src: `module B12b
+level L1
+realm shared
+pub domain Q = Int in 0..=10
+fn hold(x: a) -> fn(Int) -> a = fn(_: Int) -> a => x
+pub export fn main(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let h: fn(Int) -> Q = hold(x: q + q)
+  let _ = h(1)
+  99
+}
+`,
+      fn: "B12b.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c71-b12d-mk-array-pos-trap",
+      group: "domain",
+      src: `module B12d
+level L1
+realm shared
+pub opaque type Pos = Int
+  invariant self > 0
+fn mk(x: a) -> Array(a) = [x]
+pub export fn main(n: Int) -> Int = {
+  let p: Array(Pos) = mk(x: n)
+  99
+}
+`,
+      fn: "B12d.main",
+      args: [vInt(-3)],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c71-b12d-ret-mk-array-pos-trap",
+      group: "domain",
+      src: `module B12dRet
+level L1
+realm shared
+pub opaque type Pos = Int
+  invariant self > 0
+fn mk(x: a) -> Array(a) = [x]
+pub export fn main(n: Int) -> Array(Pos) = mk(x: n)
+`,
+      fn: "B12dRet.main",
+      args: [vInt(-3)],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c71-b12e-struct-field-hold-pos-trap",
+      group: "domain",
+      src: `module B12e
+level L1
+realm shared
+pub opaque type Pos = Int
+  invariant self > 0
+pub struct W(a) { f: fn(Int) -> a }
+fn hold(x: a) -> fn(Int) -> a = fn(_: Int) -> a => x
+pub export fn main(n: Int) -> Int = {
+  let w: W(Pos) = W { f: hold(x: n) }
+  99
+}
+`,
+      fn: "B12e.main",
+      args: [vInt(-3)],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c71-n5-d18-d19-nested-opaque-tuple-unwrap",
+      group: "domain",
+      nativeOnly: true,
+      src: `module N5NestedOp
+level L1
+realm shared
+pub opaque type B(a) = a
+fn mk(x: a) -> B(a) = x
+fn go(b: B(a)) -> (a, Int) = {
+  let x: a = b
+  (x, 1)
+}
+pub export fn run(n: Int) -> Bool = {
+  (go(b: mk(x: n)).0 == n) && (go(b: mk(x: n)) == (n, 1))
+}
+`,
+      fn: "N5NestedOp.run",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
   ];
 }
 

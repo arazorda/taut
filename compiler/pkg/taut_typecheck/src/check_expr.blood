@@ -12,7 +12,10 @@ pub fn check_expr(mut ctx: CheckCtx, expr_id: u32, expected: TypeId) -> TypeId {
         return TY_NEVER
     }
     ctx.check_depth = ctx.check_depth + 1u32
+    let prev_expr_id: u32 = ctx.cur_expr_id
+    ctx.cur_expr_id = expr_id
     let out: TypeId = check_expr_inner(mut ctx, expr_id, expected)
+    ctx.cur_expr_id = prev_expr_id
     ctx.check_depth = ctx.check_depth - 1u32
     let eidx: u64 = expr_id.to_u64()
     if eidx < ctx.expr_types.len() {
@@ -1258,14 +1261,17 @@ fn check_pipe_expr(
     if is_left_pipe {
         let rhs_stack: Vec<u32> = Vec.new()
         let sp_stack: Vec<taut_syntax.NodeSpan> = Vec.new()
+        let pipe_stack: Vec<u32> = Vec.new()
         rhs_stack.push(right)
         sp_stack.push(sp)
+        pipe_stack.push(ctx.cur_expr_id)
         let cur: u32 = left
         while true {
             match ctx.ast.exprs[cur.to_u64()].kind {
                 taut_syntax.ExprKind.Pipe { left: pl, right: pr } => {
                     rhs_stack.push(pr)
                     sp_stack.push(ctx.ast.exprs[cur.to_u64()].span)
+                    pipe_stack.push(cur)
                     cur = pl
                 },
                 _ => break,
@@ -1275,6 +1281,7 @@ fn check_pipe_expr(
         ctx.retry_saw_non_idempotent = false
         let lty: TypeId = check_expr(mut ctx, cur, TypeId { raw: NO_TYPE })
         let saw_ni: bool = ctx.retry_saw_non_idempotent
+        let prev_eid_p: u32 = ctx.cur_expr_id
         let k: u64 = rhs_stack.len()
         while k > 0u64 {
             k = k - 1u64
@@ -1287,9 +1294,11 @@ fn check_pipe_expr(
             } else {
                 false
             }
+            ctx.cur_expr_id = pipe_stack[k]
             lty = check_pipe_call_rhs_ex(mut ctx, lty, saw_ni, left_is_blk, rhs_stack[k], sp_stack[k], step_exp)
             saw_ni = saw_ni || ctx.retry_saw_non_idempotent
         }
+        ctx.cur_expr_id = prev_eid_p
         ctx.retry_saw_non_idempotent = prev_ni || saw_ni
         return lty
     }
@@ -1316,14 +1325,11 @@ fn check_tuple_expr(
         }
         let eid: u32 = ctx.ast.id_pool[(elems.start + i).to_u64()]
         let ety: TypeId = check_expr(mut ctx, eid, ehint)
-        if ehint.raw != NO_TYPE {
-            match ctx.env.pool.kind(ehint) {
-                TypeKind.Opaque { def: _, args: _ } => {
-                    if ctx.check_assign(ehint, ety, ctx.ast.exprs[eid.to_u64()].span, "tuple_lit_elem") {
-                        ety = ehint
-                    }
-                },
-                _ => {},
+        if ehint.raw != NO_TYPE && ety.raw != ehint.raw && !contains_infer_var(ctx.env.pool, ehint) {
+            if (ctx.env.pool.kind(ehint) is TypeKind.Opaque { .. }) || (ctx.env.pool.kind(ety) is TypeKind.Opaque { .. }) {
+                if ctx.check_assign(ehint, ety, ctx.ast.exprs[eid.to_u64()].span, "tuple_lit_elem") {
+                    ety = ehint
+                }
             }
         }
         out.push(ety)
@@ -1433,7 +1439,7 @@ fn check_record_lit(
     spread: u32,
     fields: taut_syntax.SliceRange,
     sp: taut_syntax.NodeSpan,
-    _expected: TypeId,
+    expected: TypeId,
 ) -> TypeId {
     let _ = sp
     let entries: Vec<FieldEntry> = Vec.with_capacity(fields.len.to_u64())
@@ -1456,12 +1462,37 @@ fn check_record_lit(
             },
         }
     }
+    let has_exp_rec: bool = expected.raw != NO_TYPE && !ty_has_unnarrowed_dom(ctx.env.pool, expected) && (ctx.env.pool.kind(expected) is TypeKind.Record { .. })
     let seen_syms: std.Set<u32> = std.Set.new()
     let i: u32 = 0u32
     while i < fields.len {
         let fi: view taut_syntax.FieldInit = ctx.ast.field_inits[(fields.start + i).to_u64()]
         let fnm: view str = ctx.ast.idents[fi.name.to_u64()].name
-        let fty: TypeId = check_expr(mut ctx, fi.value, TypeId { raw: NO_TYPE })
+        let fhint: TypeId = TypeId { raw: NO_TYPE }
+        if has_exp_rec {
+            match ctx.env.pool.kind(expected) {
+                TypeKind.Record { fields: ef } => {
+                    let ei: u32 = 0u32
+                    while ei < ef.len {
+                        let fe: FieldEntry = ctx.env.pool.field_at(ef, ei)
+                        if ctx.env.interner.resolve(fe.name) == fnm {
+                            fhint = fe.ty
+                            break
+                        }
+                        ei = ei + 1u32
+                    }
+                },
+                _ => {},
+            }
+        }
+        let fty: TypeId = check_expr(mut ctx, fi.value, fhint)
+        if fhint.raw != NO_TYPE && fty.raw != fhint.raw && !contains_infer_var(ctx.env.pool, fhint) {
+            if (ctx.env.pool.kind(fhint) is TypeKind.Opaque { .. }) || (ctx.env.pool.kind(fty) is TypeKind.Opaque { .. }) {
+                if ctx.check_assign(fhint, fty, fi.span, "record_lit_field") {
+                    fty = fhint
+                }
+            }
+        }
         let sym: taut_base.Sym = ctx.env.interner.intern(fnm)
         let _ = seen_syms.insert(sym.raw)
         entries.push(FieldEntry { name: sym, ty: fty })
@@ -1543,10 +1574,19 @@ fn check_struct_lit(
                         let ss: str = format_type(ctx.env.pool, ctx.env.interner, sp_ty)
                         ctx.diag("TypeMismatch", ctx.ast.exprs[spread.to_u64()].span, "Struct spread type mismatch: expected '${es}', got '${ss}'")
                     } else {
+                        let spids_opt = ctx.env.payloads.struct_param_ids.get_view(sdef.raw)
                         let ai: u32 = 0u32
                         while ai < spa.len && ai.to_u64() < fresh_args.len() {
                             let sarg: TypeId = ctx.env.pool.id_at(spa, ai)
                             fresh_args[ai.to_u64()] = sarg
+                            match spids_opt {
+                                Option.Some(spids) => {
+                                    if ai.to_u64() < spids.len() {
+                                        st_subst.set(spids[ai.to_u64()], sarg)
+                                    }
+                                },
+                                Option.None => {},
+                            }
                             ai = ai + 1u32
                         }
                     }
@@ -1584,7 +1624,7 @@ fn check_struct_lit(
             let has_fvar: bool = if fhint.raw != NO_TYPE { ty_has_type_var(ctx.env.pool, fhint) } else { false }
             let f_exp_hint: TypeId = if has_fvar && has_exp_subst {
                 let sh: TypeId = substitute_ty(mut ctx.env.pool, fhint, exp_subst)
-                if sh.raw != fhint.raw && !ty_has_type_var(ctx.env.pool, sh) { sh } else { TypeId { raw: NO_TYPE } }
+                if sh.raw != fhint.raw && !contains_infer_var(ctx.env.pool, sh) { sh } else { TypeId { raw: NO_TYPE } }
             } else if has_fvar {
                 TypeId { raw: NO_TYPE }
             } else {
@@ -1597,10 +1637,43 @@ fn check_struct_lit(
             captured_regs = ctx.env.pool.union_regions(captured_regs, fr2)
             if fhint.raw != NO_TYPE {
                 if has_fvar {
-                    if !unify_generic_or_opaque(mut ctx, fhint, got, mut st_subst, "struct_field") {
-                        let ps: str = format_type(ctx.env.pool, ctx.env.interner, fhint)
-                        let gs: str = format_type(ctx.env.pool, ctx.env.interner, got)
-                        ctx.diag("TypeMismatch", fi.span, "Field '${fnm}' type '${gs}' does not match '${ps}' in struct '${pstr}'")
+                    if f_exp_hint.raw != NO_TYPE {
+                        let _ = ctx.check_assign(f_exp_hint, got, fi.span, "struct_field")
+                        let _ = unify_generic(mut ctx.env.pool, fhint, f_exp_hint, mut st_subst, false)
+                    } else {
+                        let prev_un_dom: Option<TypeId> = match ctx.env.pool.kind(fhint) {
+                            TypeKind.TypeVar { id: vid, is_infer: _ } => {
+                                match st_subst.get(vid) {
+                                    Option.Some(prev_t) => {
+                                        match ctx.env.pool.kind(prev_t) {
+                                            TypeKind.Domain { def: _, unnarrowed: pu } => {
+                                                if pu { Option.Some(prev_t) } else { Option.None }
+                                            },
+                                            _ => Option.None,
+                                        }
+                                    },
+                                    Option.None => Option.None,
+                                }
+                            },
+                            _ => Option.None,
+                        }
+                        if !unify_generic(mut ctx.env.pool, fhint, got, mut st_subst, true) {
+                            let ps: str = format_type(ctx.env.pool, ctx.env.interner, fhint)
+                            let gs: str = format_type(ctx.env.pool, ctx.env.interner, got)
+                            ctx.diag("TypeMismatch", fi.span, "Field '${fnm}' type '${gs}' does not match '${ps}' in struct '${pstr}'")
+                        } else {
+                            // Keep first-occurrence unnarrowed domain binding when there is no expected type
+                            // (matches Phase 0A `P2 { x: a + a, y: a }` -> `P2(Qty~)` and Commit 63 R2).
+                            match prev_un_dom {
+                                Option.Some(pd_t) => {
+                                    match ctx.env.pool.kind(fhint) {
+                                        TypeKind.TypeVar { id: vid, is_infer: _ } => st_subst.set(vid, pd_t),
+                                        _ => {},
+                                    }
+                                },
+                                Option.None => {},
+                            }
+                        }
                     }
                 } else {
                     let _ = ctx.check_assign(fhint, got, fi.span, "struct_field")
@@ -1634,6 +1707,15 @@ fn check_struct_lit(
             }
         }
         let st_out: TypeId = ctx.env.pool.mk_struct(sdef, fresh_args.view_of())
+        if tp_names.len() > 0u64 && ftypes_copy.len() > 0u64 {
+            let inst_ftys: Vec<TypeId> = Vec.with_capacity(ftypes_copy.len())
+            let ifi: u64 = 0u64
+            while ifi < ftypes_copy.len() {
+                inst_ftys.push(substitute_ty(mut ctx.env.pool, ftypes_copy[ifi], st_subst))
+                ifi = ifi + 1u64
+            }
+            ctx.env.record_call_inst_params(ctx.mod_idx, ctx.cur_expr_id, inst_ftys.view_of())
+        }
         if captured_regs.raw != 0u32 {
             ctx.env.pool.set_nominal_regions(st_out, captured_regs)
         }
@@ -1666,6 +1748,28 @@ fn check_struct_lit(
                 let tp_names: Vec<str> = Vec.with_capacity(ad.type_params.len())
                 let tpni: u64 = 0u64
                 while tpni < ad.type_params.len() { tp_names.push(ad.type_params[tpni].clone()); tpni = tpni + 1u64 }
+                let exp_subst: SubstMap = SubstMap.new()
+                let has_exp_subst: bool = false
+                if _expected.raw != NO_TYPE && !ty_has_unnarrowed_dom(ctx.env.pool, _expected) {
+                    match ctx.env.pool.kind(_expected) {
+                        TypeKind.Adt { def: ed, args: ea, is_open: _ } => {
+                            if ed.raw == adef.raw && ea.len.to_u64() == tp_names.len() {
+                                match ctx.env.payloads.adt_param_ids.get_view(adef.raw) {
+                                    Option.Some(apids) => {
+                                        let ei_a: u64 = 0u64
+                                        while ei_a < apids.len() && ei_a < ea.len.to_u64() {
+                                            exp_subst.set(apids[ei_a], ctx.env.pool.id_at(ea, ei_a.to_u32()))
+                                            ei_a = ei_a + 1u64
+                                        }
+                                        has_exp_subst = true
+                                    },
+                                    Option.None => {},
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
                 let seen_f: std.Set<str> = std.Set.new()
                 let i: u32 = 0u32
                 while i < fields.len {
@@ -1679,14 +1783,53 @@ fn check_struct_lit(
                         k = k + 1u64
                     }
                     let is_v: bool = if fhint.raw != NO_TYPE { ty_has_type_var(ctx.env.pool, fhint) } else { false }
-                    let got: TypeId = check_expr(mut ctx, fi.value, if is_v { TypeId { raw: NO_TYPE } } else { fhint })
+                    let f_exp_hint: TypeId = if is_v && has_exp_subst {
+                        let sh: TypeId = substitute_ty(mut ctx.env.pool, fhint, exp_subst)
+                        if sh.raw != fhint.raw && !contains_infer_var(ctx.env.pool, sh) { sh } else { TypeId { raw: NO_TYPE } }
+                    } else if is_v {
+                        TypeId { raw: NO_TYPE }
+                    } else {
+                        fhint
+                    }
+                    let got: TypeId = check_expr(mut ctx, fi.value, f_exp_hint)
                     captured_regs = ctx.env.pool.union_regions(captured_regs, collect_ty_regions(mut ctx.env.pool, got))
                     captured_regs = ctx.env.pool.union_regions(captured_regs, collect_nominal_captured_regions(mut ctx.env.pool, got))
                     if fhint.raw != NO_TYPE && is_v {
-                        if !unify_generic(mut ctx.env.pool, fhint, got, mut st_subst, true) {
-                            let ps: str = format_type(ctx.env.pool, ctx.env.interner, fhint)
-                            let gs: str = format_type(ctx.env.pool, ctx.env.interner, got)
-                            ctx.diag("TypeMismatch", fi.span, "Field '${fnm}' type '${gs}' does not match '${ps}' in variant '${pstr}'")
+                        if f_exp_hint.raw != NO_TYPE {
+                            let _ = ctx.check_assign(f_exp_hint, got, fi.span, "adt_field")
+                            let _ = unify_generic(mut ctx.env.pool, fhint, f_exp_hint, mut st_subst, false)
+                        } else {
+                            let prev_un_dom_ar: Option<TypeId> = match ctx.env.pool.kind(fhint) {
+                                TypeKind.TypeVar { id: vid, is_infer: _ } => {
+                                    match st_subst.get(vid) {
+                                        Option.Some(prev_t) => {
+                                            match ctx.env.pool.kind(prev_t) {
+                                                TypeKind.Domain { def: _, unnarrowed: pu } => {
+                                                    if pu { Option.Some(prev_t) } else { Option.None }
+                                                },
+                                                _ => Option.None,
+                                            }
+                                        },
+                                        Option.None => Option.None,
+                                    }
+                                },
+                                _ => Option.None,
+                            }
+                            if !unify_generic(mut ctx.env.pool, fhint, got, mut st_subst, true) {
+                                let ps: str = format_type(ctx.env.pool, ctx.env.interner, fhint)
+                                let gs: str = format_type(ctx.env.pool, ctx.env.interner, got)
+                                ctx.diag("TypeMismatch", fi.span, "Field '${fnm}' type '${gs}' does not match '${ps}' in variant '${pstr}'")
+                            } else {
+                                match prev_un_dom_ar {
+                                    Option.Some(pd_t) => {
+                                        match ctx.env.pool.kind(fhint) {
+                                            TypeKind.TypeVar { id: vid, is_infer: _ } => st_subst.set(vid, pd_t),
+                                            _ => {},
+                                        }
+                                    },
+                                    Option.None => {},
+                                }
+                            }
                         }
                     } else if fhint.raw != NO_TYPE {
                         let _ = ctx.check_assign(fhint, got, fi.span, "adt_field")
@@ -1715,6 +1858,15 @@ fn check_struct_lit(
                     mi = mi + 1u64
                 }
                 let out_adt: TypeId = ctx.env.pool.mk_adt(adef, fresh_args.view_of(), is_open)
+                if tp_names.len() > 0u64 && vf_tys.len() > 0u64 {
+                    let inst_ftys: Vec<TypeId> = Vec.with_capacity(vf_tys.len())
+                    let ifi: u64 = 0u64
+                    while ifi < vf_tys.len() {
+                        inst_ftys.push(substitute_ty(mut ctx.env.pool, vf_tys[ifi], st_subst))
+                        ifi = ifi + 1u64
+                    }
+                    ctx.env.record_call_inst_params(ctx.mod_idx, ctx.cur_expr_id, inst_ftys.view_of())
+                }
                 if captured_regs.raw != 0u32 { ctx.env.pool.set_nominal_regions(out_adt, captured_regs) }
                 return out_adt
             }

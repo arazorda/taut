@@ -2821,6 +2821,128 @@ pub export fn caught(x: D) -> Int uses {} = {
     ),
   );
 
+  // =========================================================================
+  // Section AH: #837 Astra Commit 70 Review (Mixed narrowing-meet, Order brand, Ctxt)
+  // =========================================================================
+  add("c837/mixed-narrow-meet-order-ab", (b) =>
+    run3WayCase(
+      b,
+      "c837/mixed-ab",
+      `module MixedAB\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\nfn both(a: p, b: p) -> Int = { 1 }\npub export fn wrap(n: Int) -> Int = { let x = D.from_int(6)\n  let z = both(a: (x + x, x + x), b: (x, x + x))\n  n }\n`,
+      "wrap",
+      [vInt(5)],
+      { isExport: true },
+    ),
+  );
+  add("c837/mixed-narrow-meet-order-ba", (b) =>
+    run3WayCase(
+      b,
+      "c837/mixed-ba",
+      `module MixedBA\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\nfn both(a: p, b: p) -> Int = { 1 }\npub export fn wrap(n: Int) -> Int = { let x = D.from_int(6)\n  let z = both(a: (x, x + x), b: (x + x, x + x))\n  n }\n`,
+      "wrap",
+      [vInt(5)],
+      { isExport: true },
+    ),
+  );
+  add("c837/mixed-narrow-meet-symmetric-slots", (b) =>
+    run3WayCase(
+      b,
+      "c837/mixed-sym",
+      `module MixedSym\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\nfn both(a: p, b: p) -> Int = { 1 }\npub export fn wrap(n: Int) -> Int = { let x = D.from_int(6)\n  let z = both(a: (x + x, x), b: (x, x + x))\n  n }\n`,
+      "wrap",
+      [vInt(5)],
+      { isExport: true },
+    ),
+  );
+  add("c837/order-nested-generic-brands-tsc", async (b) => {
+    const src = `module Order\nlevel L1\nrealm shared\npub domain Qty = Int in 0..=10\npub domain OtherQty = Int in 0..=10\npub opaque type A(a) = a\npub opaque type B(a) = a\npub opaque type PairBox(a, b) = (a, b)\npub let bq: B(Qty) = Qty.from_int(5)\npub export fn pass_ab(x: A(B(Int))) -> A(B(Int)) = { x }\npub export fn pass_ba(x: B(A(Int))) -> B(A(Int)) = { x }\npub export fn pass_aa(x: A(A(Int))) -> A(A(Int)) = { x }\npub export fn pass_pb(x: PairBox(Qty, Qty)) -> PairBox(Qty, Qty) = { x }\npub export fn mk_other(n: Int) -> OtherQty = { OtherQty.from_int(n) }\n`;
+    const outDir = makeTempDir("c837-order-");
+    const br = runTautc(b, ["build", "--js", "--stdin", "--out", outDir], src);
+    assert(br.signal === null && br.status === 0, `c837/order build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);
+    const tsc = findTscCommand();
+    writeFileSync(
+      join(outDir, "use.mts"),
+      `import { bq, pass_ab, pass_ba, pass_aa, pass_pb, mk_other, type A, type B, type PairBox, type Qty, type OtherQty } from "./Order.mjs";
+const s1: string = bq.toFixed(2);
+void s1;
+declare const ab: A<B<number>>;
+declare const ba: B<A<number>>;
+declare const aa: A<A<number>>;
+declare const aNum: A<number>;
+declare const q1: Qty;
+declare const q2: Qty;
+declare const pb: PairBox<Qty, Qty>;
+const s2: string = aa.toFixed(2);
+void s2;
+pass_ab(ab);
+pass_ba(ba);
+pass_ba(5);
+pass_aa(aa);
+pass_pb([5, 6]);
+pass_pb([q1, q2]);
+pass_pb(pb);
+// @ts-expect-error A<B<number>> must not be assignable to B<A<number>>
+const bad1: B<A<number>> = ab;
+// @ts-expect-error B<A<number>> must not be assignable to A<B<number>>
+const bad2: A<B<number>> = ba;
+void bad1; void bad2;
+// @ts-expect-error take expects B(A(Int)), not A(B(Int))
+pass_ba(ab);
+// @ts-expect-error pass_ab expects A(B(Int)), not B(A(Int))
+pass_ab(ba);
+// @ts-expect-error pass_ba expects B(A(Int)), not A(Int)
+pass_ba(aNum);
+const o = mk_other(3);
+if (o.ok) {
+  const ov: OtherQty = o.value;
+  // @ts-expect-error distinct nominal domains must stay incompatible
+  const qv: Qty = ov;
+  void qv;
+  // @ts-expect-error distinct nominal domains must not satisfy QtyInput
+  const qi: import("./Order.mjs").QtyInput = ov;
+  void qi;
+}
+`,
+    );
+    execFileSync(tsc[0]!, [...tsc.slice(1), "--noEmit", "--strict", "--module", "NodeNext", "--moduleResolution", "NodeNext", join(outDir, "use.mts")], { stdio: "pipe" });
+  });
+  add("c837/ctxt-pipe-rec-direct-ctxt-fld", async (b) => {
+    const cases: Array<[string, string]> = [
+      ["c837/pipe", `module P837\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub opaque type Box(a) = a\nfn boxed(v: a) -> Box(a) = { v }\npub export fn main(n: Int) -> Int = { let x = D.from_int(6)\n  let b: Box(D) = (x + x) |> boxed()\n  n }\n`],
+      ["c837/rec", `module R837\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub opaque type Box(a) = a\nfn boxed(v: a) -> Box(a) = { v }\npub export fn main(n: Int) -> Int = { let x = D.from_int(6)\n  let r: { b: Box(D) } = { b: boxed(v: x + x) }\n  n }\n`],
+      ["c837/direct", `module D837\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub opaque type FnBox(a) = fn(Int) -> a\nfn mk(g: fn(Int) -> a) -> FnBox(a) = { g }\npub export fn main(n: Int) -> Int = { let x = D.from_int(6)\n  let b: FnBox(D) = mk(g: fn(i: Int) => x + x)\n  let f: fn(Int) -> D = b\n  let y: D = f(1)\n  n }\n`],
+      ["c837/ctxt", `module C837\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub opaque type Box(a) = a\npub type S(a) = | Mk(Box(a))\npub export fn main(n: Int) -> Int = { let x = D.from_int(6)\n  let s: S(D) = Mk(x + x)\n  n }\n`],
+      ["c837/fld", `module F837\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub opaque type Box(a) = a\npub struct S(a) { b: Box(a) }\npub export fn main(n: Int) -> Int = { let x = D.from_int(6)\n  let s: S(D) = S { b: x + x }\n  n }\n`],
+    ];
+    for (const [id, src] of cases) {
+      await run3WayCase(b, id, src, "main", [vInt(5)], { isExport: true });
+    }
+  });
+
+  // =========================================================================
+  // Section AI: #848 Opus B12 (`lookup_call_inst_params`) + B14 + C70-4
+  // =========================================================================
+  const POS848 = `pub opaque type Pos = Int\n  invariant self > 3\n`;
+  const HO848 = `fn hold(x: a) -> fn(Int) -> a = { fn(k: Int) => x }\n`;
+  const B12_CASES: Array<[string, string, number]> = [
+    ["c848/b12a-hold-pos", `module B12a\nlevel L1\nrealm shared\n${POS848}${HO848}pub export fn main(n: Int) -> Int = { let h: fn(Int) -> Pos = hold(x: n)\n  let i: Int = h(1)\n  i }\n`, 3],
+    ["c848/b12b-hold-q", `module B12b\nlevel L1\nrealm shared\npub domain Q = Int in 0..=10\n${HO848}pub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let h: fn(Int) -> Q = hold(x: q + q)\n  if h(1) > Q.max { 99 } else { 1 } }\n`, 6],
+    ["c848/b12d-mk-array-pos", `module B12d\nlevel L1\nrealm shared\nimport Core.Array\n${POS848}fn mk(x: a) -> Array(a) = { [] }\npub export fn main(n: Int) -> Int = { let p: Array(Pos) = mk(x: n)\n  Array.len(p) }\n`, 3],
+    ["c848/b12d-ret-array-pos", `module B12dRet\nlevel L1\nrealm shared\nimport Core.Array\n${POS848}fn mk(x: a) -> Array(a) = { [] }\nfn g(n: Int) -> Array(Pos) = { mk(x: n) }\npub export fn main(n: Int) -> Int = { Array.len(g(n: n)) }\n`, 3],
+    ["c848/b12e-struct-hold-pos", `module B12e\nlevel L1\nrealm shared\n${POS848}${HO848}pub struct W(a) { f: fn(Int) -> a }\npub export fn main(n: Int) -> Int = { let w: W(Pos) = W { f: hold(x: n) }\n  let g = w.f\n  let i: Int = g(1)\n  i }\n`, 3],
+    ["c848/c70-4-wrap-pos-struct", `module C70Wrap\nlevel L1\nrealm shared\n${POS848}pub struct Wrap(a) { val: a }\npub export fn main(n: Int) -> Int = { let w: Wrap(Pos) = Wrap { val: n }\n  1 }\n`, 3],
+    ["c848/c70-4-just-pos-adt", `module C70Just\nlevel L1\nrealm shared\n${POS848}pub type Maybe(a) = | Just(a) | Nothing\npub export fn main(n: Int) -> Int = { let m: Maybe(Pos) = Just(n)\n  1 }\n`, 3],
+    ["c848/c70-4-pipe-id-box-q", `module C70PipeBox\nlevel L1\nrealm shared\npub domain Q = Int in 0..=10\npub opaque type Box(a) = a\nfn id_box(b: Box(a)) -> Box(a) = { b }\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let b: Box(Q) = (q + q) |> id_box()\n  1 }\n`, 6],
+    ["c848/b14-tuple-lit-unwrap", `module B14Tup\nlevel L1\nrealm shared\n${POS848}pub export fn main(n: Int) -> Int = { let p: Pos = n\n  let t: (Int, Int) = (p, 1)\n  t.0 }\n`, 6],
+    ["c848/b14r-record-lit-unwrap", `module B14Rec\nlevel L1\nrealm shared\n${POS848}pub export fn main(n: Int) -> Int = { let p: Pos = n\n  let t: { x: Int } = { x: p }\n  t.x }\n`, 6],
+  ];
+  for (const [id, src, arg] of B12_CASES) {
+    for (const specs of [false, true]) {
+      const tag = specs ? "specs" : "default";
+      add(`${id}-${tag}`, (b) => run3WayCase(b, `${id}-${tag}`, src, "main", [vInt(arg)], { isExport: true, specs }));
+    }
+  }
+
   return cases;
 }
 
