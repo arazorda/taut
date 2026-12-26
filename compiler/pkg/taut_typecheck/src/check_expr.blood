@@ -146,13 +146,14 @@ fn check_expr_inner(mut ctx: CheckCtx, expr_id: u32, expected: TypeId) -> TypeId
         taut_syntax.ExprKind.TryProp { target } => {
             let prev: bool = ctx.in_try_prop
             let prev_lf: bool = ctx.last_expr_fallible
+            let diags_before_tp: u64 = ctx.env.diagnostics.len()
             ctx.in_try_prop = true
             ctx.last_expr_fallible = false
             let res: TypeId = check_expr(mut ctx, target, expected)
             let was_fallible: bool = ctx.last_expr_fallible
             ctx.in_try_prop = prev
             ctx.last_expr_fallible = prev_lf
-            if !was_fallible {
+            if !was_fallible && ctx.env.diagnostics.len() == diags_before_tp {
                 ctx.diag("TypeMismatch", sp, "Postfix '?' applied to an infallible expression")
             }
             res
@@ -209,9 +210,41 @@ fn check_expr_inner(mut ctx: CheckCtx, expr_id: u32, expected: TypeId) -> TypeId
             r_m
         },
         taut_syntax.ExprKind.For { pat, iter, key, body } => check_for_expr(mut ctx, pat, iter, key, body, sp),
-        taut_syntax.ExprKind.TryCatch { body, arms } => check_try_catch_expr(mut ctx, body, arms, sp, expected),
+        taut_syntax.ExprKind.TryCatch { body, arms } => {
+            let prev_ho_tc: bool = ctx.hint_only
+            ctx.hint_only = cur_hint_only
+            let r_tc: TypeId = check_try_catch_expr(mut ctx, body, arms, sp, expected)
+            ctx.hint_only = prev_ho_tc
+            r_tc
+        },
         taut_syntax.ExprKind.Lambda { params, ret, body } => check_lambda_expr(mut ctx, params, ret, body, sp, expected),
     }
+}
+
+fn unwrap_same_mod_opaque_lit_target(ctx: CheckCtx, expected: TypeId) -> TypeId {
+    let cur: TypeId = expected
+    let depth: u32 = 0u32
+    while depth < 16u32 && cur.raw != NO_TYPE {
+        match ctx.env.pool.kind(cur) {
+            TypeKind.Opaque { def, args } => {
+                if args.len != 0u32 { return cur }
+                match ctx.env.opaque_by_def.get_view(def.raw) {
+                    Option.Some(oidx_v) => {
+                        let op: view OpaqueInfo = ctx.env.opaques[oidx_v.to_owned().to_u64()]
+                        if op.mod_idx == ctx.mod_idx && !op.is_foreign {
+                            cur = op.base_ty
+                        } else {
+                            return cur
+                        }
+                    },
+                    Option.None => return cur,
+                }
+            },
+            _ => return cur,
+        }
+        depth = depth + 1u32
+    }
+    cur
 }
 
 fn check_int_lit(
@@ -221,6 +254,7 @@ fn check_int_lit(
     sp: taut_syntax.NodeSpan,
     expected: TypeId,
 ) -> TypeId {
+    let expected: TypeId = unwrap_same_mod_opaque_lit_target(ctx, expected)
     let clean: str = strip_underscores(raw)
     let mag: taut_base.BigInt = parse_big_or_zero(clean)
     let v: taut_base.BigInt = if neg && !taut_base.BigInt.is_zero(mag) { taut_base.BigInt.neg(mag) } else { mag }
@@ -250,30 +284,32 @@ fn check_int_lit(
                     let dinfo: view DomainInfo = ctx.env.domains[di]
                     if dinfo.def.raw == def.raw && !dinfo.has_scale {
                         // Always enforce base representation bounds in executable code even under
-                        // `D~` or `ctx.hint_only` (`#2`, Phase 0A `typecheck.ts:3796`).
-                        match ctx.env.pool.kind(dinfo.base_ty) {
-                            TypeKind.Int32 => {
-                                let lo32 = parse_big_or_zero(INT32_MIN_STR)
-                                let hi32 = parse_big_or_zero(INT32_MAX_STR)
-                                if taut_base.BigInt.cmp(v, lo32) < 0i32 || taut_base.BigInt.cmp(v, hi32) > 0i32 {
-                                    ctx.diag("InvalidLiteralBounds", sp, "Int32 literal '${raw}' out of range")
-                                }
-                            },
-                            TypeKind.WrapInt32 => {
-                                let lo_w = parse_big_or_zero(INT32_MIN_STR)
-                                let hi_w = parse_big_or_zero("4294967295")
-                                if taut_base.BigInt.cmp(v, lo_w) < 0i32 || taut_base.BigInt.cmp(v, hi_w) > 0i32 {
-                                    ctx.diag("InvalidLiteralBounds", sp, "WrapInt32 literal '${raw}' exceeds 32-bit range")
-                                }
-                            },
-                            TypeKind.BigInt => {},
-                            _ => {
-                                let lo53 = parse_big_or_zero(INT53_MIN_STR)
-                                let hi53 = parse_big_or_zero(INT53_MAX_STR)
-                                if taut_base.BigInt.cmp(v, lo53) < 0i32 || taut_base.BigInt.cmp(v, hi53) > 0i32 {
-                                    ctx.diag("InvalidLiteralBounds", sp, "Int53 literal '${raw}' out of range")
-                                }
-                            },
+                        // `D~` or `ctx.hint_only` (`#2`), but skip in contracts per `SPEC §4.2` (`#7`).
+                        if !ctx.in_contract {
+                            match ctx.env.pool.kind(dinfo.base_ty) {
+                                TypeKind.Int32 => {
+                                    let lo32 = parse_big_or_zero(INT32_MIN_STR)
+                                    let hi32 = parse_big_or_zero(INT32_MAX_STR)
+                                    if taut_base.BigInt.cmp(v, lo32) < 0i32 || taut_base.BigInt.cmp(v, hi32) > 0i32 {
+                                        ctx.diag("InvalidLiteralBounds", sp, "Int32 literal '${raw}' out of range")
+                                    }
+                                },
+                                TypeKind.WrapInt32 => {
+                                    let lo_w = parse_big_or_zero(INT32_MIN_STR)
+                                    let hi_w = parse_big_or_zero("4294967295")
+                                    if taut_base.BigInt.cmp(v, lo_w) < 0i32 || taut_base.BigInt.cmp(v, hi_w) > 0i32 {
+                                        ctx.diag("InvalidLiteralBounds", sp, "WrapInt32 literal '${raw}' exceeds 32-bit range")
+                                    }
+                                },
+                                TypeKind.BigInt => {},
+                                _ => {
+                                    let lo53 = parse_big_or_zero(INT53_MIN_STR)
+                                    let hi53 = parse_big_or_zero(INT53_MAX_STR)
+                                    if taut_base.BigInt.cmp(v, lo53) < 0i32 || taut_base.BigInt.cmp(v, hi53) > 0i32 {
+                                        ctx.diag("InvalidLiteralBounds", sp, "Int53 literal '${raw}' out of range")
+                                    }
+                                },
+                            }
                         }
                         if !unnarrowed && !ctx.hint_only {
                             if taut_base.BigInt.cmp(v, dinfo.min_big) < 0i32 || taut_base.BigInt.cmp(v, dinfo.max_big) > 0i32 {
@@ -296,10 +332,12 @@ fn check_int_lit(
             _ => {},
         }
     }
-    let lo53 = parse_big_or_zero(INT53_MIN_STR)
-    let hi53 = parse_big_or_zero(INT53_MAX_STR)
-    if taut_base.BigInt.cmp(v, lo53) < 0i32 || taut_base.BigInt.cmp(v, hi53) > 0i32 {
-        ctx.diag("InvalidLiteralBounds", sp, "Int53 literal '${raw}' out of range")
+    if !ctx.in_contract {
+        let lo53 = parse_big_or_zero(INT53_MIN_STR)
+        let hi53 = parse_big_or_zero(INT53_MAX_STR)
+        if taut_base.BigInt.cmp(v, lo53) < 0i32 || taut_base.BigInt.cmp(v, hi53) > 0i32 {
+            ctx.diag("InvalidLiteralBounds", sp, "Int53 literal '${raw}' out of range")
+        }
     }
     TY_INT
 }
@@ -311,6 +349,7 @@ fn check_dec_lit(
     sp: taut_syntax.NodeSpan,
     expected: TypeId,
 ) -> TypeId {
+    let expected: TypeId = unwrap_same_mod_opaque_lit_target(ctx, expected)
     let bytes: [u8] = raw
     let end_i: u64 = bytes.len()
     if end_i > 0u64 && bytes[end_i - 1u64] == 100u8 { end_i = end_i - 1u64 }
@@ -343,7 +382,7 @@ fn check_dec_lit(
                     Option.Some(dm) => {
                         if dm.scale == scale {
                             let is_d53_dom: bool = ctx.env.pool.kind(dm.base_ty) is TypeKind.Decimal53 { .. }
-                            if is_d53_dom && !taut_base.BigInt.fits_int53(v) {
+                            if is_d53_dom && !ctx.in_contract && !taut_base.BigInt.fits_int53(v) {
                                 ctx.diag("InvalidLiteralBounds", sp, "Decimal53 literal '${raw}' overflows 53-bit representation")
                             } else if !unnarrowed && !ctx.hint_only {
                                 // Also verify nominal bounds from `DomainInfo` (using BigInt, never clamped i64!).
@@ -366,19 +405,31 @@ fn check_dec_lit(
                             } else {
                                 expected
                             }
+                        } else if is_decimal_ty(ctx.env.pool, dm.base_ty) {
+                            let dnm: view str = ctx.env.pool.def_name(def)
+                            ctx.diag("ScaleMismatch", sp, "Decimal literal '${raw}' has scale ${scale}, expected scale ${dm.scale} for domain '${dnm}'")
+                            return expected
                         }
                     },
                     Option.None => {},
                 }
             },
+            TypeKind.Decimal53 { scale: es } => {
+                if es != scale {
+                    ctx.diag("ScaleMismatch", sp, "Decimal literal '${raw}' has scale ${scale}, expected Decimal53(${es})")
+                    return expected
+                }
+            },
             TypeKind.DecimalBig { scale: es } => {
                 if es == scale { return expected }
+                ctx.diag("ScaleMismatch", sp, "Decimal literal '${raw}' has scale ${scale}, expected DecimalBig(${es})")
+                return expected
             },
             _ => {},
         }
     }
     if scale >= 1u8 && scale <= 6u8 {
-        if !taut_base.BigInt.fits_int53(v) {
+        if !ctx.in_contract && !taut_base.BigInt.fits_int53(v) {
             ctx.diag("InvalidLiteralBounds", sp, "Decimal53 literal '${raw}' exceeds 53-bit range")
         }
         ctx.env.pool.mk_decimal53(scale)
@@ -665,6 +716,39 @@ fn check_path_expr(
     TY_ERROR
 }
 
+fn unwrap_to_big_base(env: TypeEnv, ty: TypeId) -> Option<TypeId> {
+    let cur: TypeId = ty
+    let depth: u32 = 0u32
+    while depth < 16u32 {
+        match env.pool.kind(cur) {
+            TypeKind.BigInt => return Option.Some(cur),
+            TypeKind.DecimalBig { .. } => return Option.Some(cur),
+            TypeKind.Domain { def, .. } => {
+                let found: bool = false
+                let di: u64 = 0u64
+                while di < env.domains.len() {
+                    if env.domains[di].def.raw == def.raw {
+                        cur = env.domains[di].base_ty
+                        found = true
+                        break
+                    }
+                    di = di + 1u64
+                }
+                if !found { return Option.None }
+            },
+            TypeKind.Opaque { def, .. } => {
+                match env.payloads.opaque_bases.get_view(def.raw) {
+                    Option.Some(u_ty) => { cur = u_ty.to_owned() },
+                    Option.None => return Option.None,
+                }
+            },
+            _ => return Option.None,
+        }
+        depth = depth + 1u32
+    }
+    Option.None
+}
+
 fn check_unary_expr(
     mut ctx: CheckCtx,
     op: taut_syntax.UnOp,
@@ -682,15 +766,34 @@ fn check_unary_expr(
         return TY_BOOL
     }
     // Unary `-`: check negated literal directly against `expected` first!
+    // Record the inner operand's base type ONLY for `BigInt` / `DecimalBig` (incl. `Domain` &
+    // `Opaque` wrappers) so `taut_interp`/`taut_js` preserve BigInt/DecimalBig representation;
+    // do NOT record `Int32` or `-2147483648` traps (`B22b`).
     match ctx.ast.exprs[operand.to_u64()].kind {
         taut_syntax.ExprKind.IntLit { raw } => {
             let r = check_int_lit(mut ctx, raw, true, sp, expected)
+            match unwrap_to_big_base(ctx.env, r) {
+                Option.Some(bt) => {
+                    if operand.to_u64() < ctx.expr_types.len() {
+                        ctx.expr_types[operand.to_u64()] = bt
+                    }
+                },
+                Option.None => {},
+            }
             ctx.in_await_target = prev_aw_u
             ctx.last_expr_async = false
             return r
         },
         taut_syntax.ExprKind.DecLit { raw } => {
             let r = check_dec_lit(mut ctx, raw, true, sp, expected)
+            match unwrap_to_big_base(ctx.env, r) {
+                Option.Some(bt) => {
+                    if operand.to_u64() < ctx.expr_types.len() {
+                        ctx.expr_types[operand.to_u64()] = bt
+                    }
+                },
+                Option.None => {},
+            }
             ctx.in_await_target = prev_aw_u
             ctx.last_expr_async = false
             return r
@@ -1389,7 +1492,12 @@ fn check_pipe_expr(
         let prev_lf_outer: bool = ctx.last_expr_fallible
         ctx.retry_saw_non_idempotent = false
         ctx.in_try_prop = false
-        let lty: TypeId = check_expr(mut ctx, cur, TypeId { raw: NO_TYPE })
+        let lit_base_hint: TypeId = if is_literal_expr(ctx.ast, cur) && rhs_stack.len() > 0u64 {
+            try_resolve_pipe_domain_base(ctx, rhs_stack[rhs_stack.len() - 1u64])
+        } else {
+            TypeId { raw: NO_TYPE }
+        }
+        let lty: TypeId = check_expr(mut ctx, cur, lit_base_hint)
         let saw_ni: bool = ctx.retry_saw_non_idempotent
         let prev_eid_p: u32 = ctx.cur_expr_id
         let final_rhs_has_q: bool = rhs_stack.len() > 0u64 && match ctx.ast.exprs[rhs_stack[0u64].to_u64()].kind {
@@ -1779,7 +1887,12 @@ fn check_struct_lit(
             } else if has_fvar {
                 TypeId { raw: NO_TYPE }
             } else {
-                fhint
+                let seen_op_s: std.Set<u32> = std.Set.new()
+                if st_hint_only && !ty_contains_opaque(ctx.env.pool, fhint, mut seen_op_s) {
+                    unnarrow_hint_ty(mut ctx.env.pool, fhint)
+                } else {
+                    fhint
+                }
             }
             let f_lam_hint: TypeId = if has_fvar && f_exp_hint.raw == NO_TYPE {
                 let own_s: Vec<u32> = Vec.new()
@@ -1796,11 +1909,12 @@ fn check_struct_lit(
             }
             let f_sub_hint: TypeId = if has_fvar && f_exp_hint.raw == NO_TYPE && f_lam_hint.raw == NO_TYPE {
                 let shs: TypeId = substitute_ty(mut ctx.env.pool, fhint, st_subst)
-                if shs.raw != fhint.raw && !contains_infer_var(ctx.env.pool, shs) { shs } else { TypeId { raw: NO_TYPE } }
+                if shs.raw != fhint.raw && !contains_infer_var(ctx.env.pool, shs) && !ty_has_type_var(ctx.env.pool, shs) { shs } else { TypeId { raw: NO_TYPE } }
             } else {
                 TypeId { raw: NO_TYPE }
             }
-            if has_fvar && st_hint_only && f_exp_hint.raw != NO_TYPE {
+            let sub_before_s: TypeId = substitute_ty(mut ctx.env.pool, fhint, st_subst)
+            if has_fvar && st_hint_only && f_exp_hint.raw != NO_TYPE && ty_has_type_var(ctx.env.pool, sub_before_s) {
                 ctx.hint_only = true
             }
             let got: TypeId = check_expr(mut ctx, fi.value, if f_lam_hint.raw != NO_TYPE { f_lam_hint } else if f_sub_hint.raw != NO_TYPE { f_sub_hint } else { f_exp_hint })
@@ -1812,29 +1926,30 @@ fn check_struct_lit(
             st_field_tys.push(got)
             st_field_pats.push(fhint)
             st_field_spans.push(fi.span)
-            let use_ctx_s: bool = !st_hint_only && f_exp_hint.raw != NO_TYPE
+            let use_ctx_s: bool = (!st_hint_only || !ty_has_type_var(ctx.env.pool, sub_before_s)) && f_exp_hint.raw != NO_TYPE
             st_field_used_ctx.push(use_ctx_s)
             st_field_deferred.push(false)
             if fhint.raw != NO_TYPE {
                 if has_fvar {
                     if use_ctx_s {
                         let ok_assign_s: bool = ctx.check_assign(f_exp_hint, got, fi.span, "struct_field")
-                        // Mirror `#948` (`check_call.blood:2594`): when contextual hint has unnarrowed
-                        // `D~` but the field value itself is already concrete `D` (e.g. `CPushStruct`),
-                        // unify with `got` so `Cell { v: x }` stays `Cell(D)` while `S { v: 1 }` stays `S(D~)`.
+                        // Recursive per-component narrowing meet (`#3` `MixedStruct0`): preserve
+                        // concrete `D` leaves against `D~` hints while keeping `D~` leaves unnarrowed.
                         let unify_tgt_s: TypeId = if !has_spread_subst
                             && ok_assign_s
                             && ty_has_unnarrowed_dom(ctx.env.pool, f_exp_hint)
-                            && !ty_has_unnarrowed_dom(ctx.env.pool, got)
                             && !(ctx.env.pool.kind(got) is TypeKind.Never)
                             && !(ctx.env.pool.kind(got) is TypeKind.ErrorTy)
                             && !contains_infer_var(ctx.env.pool, got)
                         {
-                            got
+                            meet_domain_narrowing(mut ctx.env.pool, f_exp_hint, got)
                         } else {
                             f_exp_hint
                         }
-                        if !unify_generic(mut ctx.env.pool, fhint, unify_tgt_s, mut st_subst, false) {
+                        let prior_x_s: TypeId = substitute_ty(mut ctx.env.pool, fhint, st_subst)
+                        if prior_x_s.raw != fhint.raw {
+                            let _ = unify_ctor_prior_and_assign(mut ctx, fhint, got, mut st_subst, fi.span, "ctor_prior")
+                        } else if !unify_generic(mut ctx.env.pool, fhint, unify_tgt_s, mut st_subst, false) {
                             let ps: str = format_type(ctx.env.pool, ctx.env.interner, fhint)
                             let gs: str = format_type(ctx.env.pool, ctx.env.interner, unify_tgt_s)
                             ctx.diag("TypeMismatch", fi.span, "Field '${fnm}' type '${gs}' does not match '${ps}' in struct '${pstr}'")
@@ -2022,11 +2137,12 @@ fn check_struct_lit(
                     }
                     let f_sub_hint_ar: TypeId = if is_v && f_exp_hint.raw == NO_TYPE && f_lam_hint_ar.raw == NO_TYPE {
                         let sha: TypeId = substitute_ty(mut ctx.env.pool, fhint, st_subst)
-                        if sha.raw != fhint.raw && !contains_infer_var(ctx.env.pool, sha) { sha } else { TypeId { raw: NO_TYPE } }
+                        if sha.raw != fhint.raw && !contains_infer_var(ctx.env.pool, sha) && !ty_has_type_var(ctx.env.pool, sha) { sha } else { TypeId { raw: NO_TYPE } }
                     } else {
                         TypeId { raw: NO_TYPE }
                     }
-                    if is_v && st_hint_only && f_exp_hint.raw != NO_TYPE {
+                    let sub_before_ar: TypeId = substitute_ty(mut ctx.env.pool, fhint, st_subst)
+                    if is_v && st_hint_only && f_exp_hint.raw != NO_TYPE && ty_has_type_var(ctx.env.pool, sub_before_ar) {
                         ctx.hint_only = true
                     }
                     let got: TypeId = check_expr(mut ctx, fi.value, if f_lam_hint_ar.raw != NO_TYPE { f_lam_hint_ar } else if f_sub_hint_ar.raw != NO_TYPE { f_sub_hint_ar } else { f_exp_hint })
@@ -2036,26 +2152,27 @@ fn check_struct_lit(
                     ar_field_tys.push(got)
                     ar_field_pats.push(fhint)
                     ar_field_spans.push(fi.span)
-                    let use_ctx_ar: bool = !st_hint_only && f_exp_hint.raw != NO_TYPE
+                    let use_ctx_ar: bool = (!st_hint_only || !ty_has_type_var(ctx.env.pool, sub_before_ar)) && f_exp_hint.raw != NO_TYPE
                     ar_field_used_ctx.push(use_ctx_ar)
                     ar_field_deferred.push(false)
                     if fhint.raw != NO_TYPE && is_v {
                         if use_ctx_ar {
                             let ok_assign_ar: bool = ctx.check_assign(f_exp_hint, got, fi.span, "adt_field")
-                            // Mirror `#948` (`check_call.blood:2594`): keep concrete `D` on record variants
-                            // when contextual hint carries `D~` (fixes `CPushRecord`).
+                            // Recursive per-component narrowing meet (`#3` `MixedStruct0`) on record variants.
                             let unify_tgt_ar: TypeId = if ok_assign_ar
                                 && ty_has_unnarrowed_dom(ctx.env.pool, f_exp_hint)
-                                && !ty_has_unnarrowed_dom(ctx.env.pool, got)
                                 && !(ctx.env.pool.kind(got) is TypeKind.Never)
                                 && !(ctx.env.pool.kind(got) is TypeKind.ErrorTy)
                                 && !contains_infer_var(ctx.env.pool, got)
                             {
-                                got
+                                meet_domain_narrowing(mut ctx.env.pool, f_exp_hint, got)
                             } else {
                                 f_exp_hint
                             }
-                            if !unify_generic(mut ctx.env.pool, fhint, unify_tgt_ar, mut st_subst, false) {
+                            let prior_x_ar: TypeId = substitute_ty(mut ctx.env.pool, fhint, st_subst)
+                            if prior_x_ar.raw != fhint.raw {
+                                let _ = unify_ctor_prior_and_assign(mut ctx, fhint, got, mut st_subst, fi.span, "ctor_prior")
+                            } else if !unify_generic(mut ctx.env.pool, fhint, unify_tgt_ar, mut st_subst, false) {
                                 let ps: str = format_type(ctx.env.pool, ctx.env.interner, fhint)
                                 let gs: str = format_type(ctx.env.pool, ctx.env.interner, unify_tgt_ar)
                                 ctx.diag("TypeMismatch", fi.span, "Field '${fnm}' type '${gs}' does not match '${ps}' in variant '${pstr}'")
@@ -3978,6 +4095,8 @@ fn check_try_catch_expr(
     sp: taut_syntax.NodeSpan,
     expected: TypeId,
 ) -> TypeId {
+    let try_hint_only: bool = ctx.hint_only
+    ctx.hint_only = false
     let prev: bool = ctx.in_try_catch
     let prev_collect: bool = ctx.collect_try_errors
     let prev_errs: Vec<DefId> = Vec.with_capacity(ctx.try_body_errors.len())
@@ -3986,7 +4105,9 @@ fn check_try_catch_expr(
     ctx.in_try_catch = true
     ctx.collect_try_errors = true
     ctx.try_body_errors = Vec.new()
+    ctx.hint_only = try_hint_only
     let bty: TypeId = check_expr(mut ctx, body, expected)
+    ctx.hint_only = false
     let caught_defs: Vec<DefId> = Vec.with_capacity(ctx.try_body_errors.len())
     let cei: u64 = 0u64
     while cei < ctx.try_body_errors.len() { caught_defs.push(ctx.try_body_errors[cei]); cei = cei + 1u64 }
@@ -4075,7 +4196,9 @@ fn check_try_catch_expr(
         check_pat_unit_parens(mut ctx, arm.pat, err_ty)
         ctx.push_scope()
         bind_pattern(mut ctx, arm.pat, err_ty)
+        ctx.hint_only = try_hint_only
         let aty: TypeId = check_expr(mut ctx, arm.body, expected)
+        ctx.hint_only = false
         ctx.pop_scope()
         if ctx.env.pool.kind(joined) == TypeKind.Never {
             joined = aty

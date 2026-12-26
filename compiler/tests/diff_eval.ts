@@ -4590,6 +4590,247 @@ pub export fn main(n: Int) -> Int = {
       args: [vInt(5)],
       expectStatus: "ok",
     },
+    {
+      id: "domain/c77-b22a-struct-mixed-dom-both-orders",
+      group: "domain",
+      src: `module B22aStruct
+level L1
+realm shared
+import Core.Array
+pub domain Q = Int in 0..=10
+pub struct P(a) { v: a, u: a }
+pub export fn main(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let a = [P { v: q + 1, u: q + 1 }, P { v: q, u: q + 1 }]
+  let b = [P { v: q + 1, u: q + 1 }, P { v: q + 1, u: q }]
+  Array.len(a) + Array.len(b)
+}
+`,
+      fn: "B22aStruct.main",
+      args: [vInt(4)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c77-b22a-adt-rec-and-tuple-mixed-dom",
+      group: "domain",
+      src: `module B22aAdt
+level L1
+realm shared
+import Core.Array
+pub domain Q = Int in 0..=10
+pub type PR(a) = | Rk { v: a, u: a }
+pub type PT(a) = | Tk(a, a)
+pub export fn main(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let r1 = [Rk { v: q + 1, u: q + 1 }, Rk { v: q, u: q + 1 }]
+  let r2 = [Rk { v: q + 1, u: q + 1 }, Rk { v: q + 1, u: q }]
+  let t1 = [Tk(q + 1, q + 1), Tk(q, q + 1)]
+  let t2 = [Tk(q + 1, q + 1), Tk(q + 1, q)]
+  Array.len(r1) + Array.len(r2) + Array.len(t1) + Array.len(t2)
+}
+`,
+      fn: "B22aAdt.main",
+      args: [vInt(4)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c77-b22b-neg-bigint-let-match-huge",
+      group: "domain",
+      src: `module B22bBig
+level L1
+realm shared
+pub export fn main(n: Int) -> Int = {
+  let i: BigInt = -5
+  let m = match i {
+    -5 => 1,
+    _ => 2,
+  }
+  let huge: BigInt = -99999999999999999999
+  let ok_huge = if huge < -99999999999999999998 { 1 } else { 0 }
+  m + ok_huge + n
+}
+`,
+      fn: "B22bBig.main",
+      args: [vInt(0)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c77-b22b-neg-bigint-domain-opaque",
+      group: "domain",
+      src: `module B22bBigOp
+level L1
+realm shared
+pub domain B = BigInt in -100..=100
+pub opaque type OB = B
+pub export fn main(n: Int) -> Int = {
+  let d: B = -5
+  let o: OB = -5
+  let o2: B = o
+  if (d == B.from_int(-5)) && (o2 == d) { 1 + n } else { 0 }
+}
+`,
+      fn: "B22bBigOp.main",
+      args: [vInt(0)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c77-b22b-neg-decbig-and-i32min",
+      group: "domain",
+      src: `module B22bDecI32
+level L1
+realm shared
+pub export fn main(n: Int) -> Int = {
+  let v: DecimalBig(2) = -5.00d
+  let x: Int32 = -2147483648
+  let ok_d = if v == -5.00d { 1 } else { 0 }
+  let ok_i = if x < 0 { 1 } else { 0 }
+  ok_d + ok_i + n
+}
+`,
+      fn: "B22bDecI32.main",
+      args: [vInt(0)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c77-tm300-try-map-inline-fail",
+      group: "domain",
+      nativeOnly: true,
+      src: `module TM300Eval
+level L1
+realm shared
+import Core.Array
+pub error E = | Bad
+pub export fn wrap(n: Int) -> Int = {
+  try {
+    let _ = Array.try_map([n], fn(x: Int) => fail Bad)
+    7
+  } catch { Bad => 42 }
+}
+`,
+      fn: "TM300Eval.wrap",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c77-mixed-struct0-narrow-trap",
+      group: "domain",
+      src: `module MixedStruct0
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub struct S(a) { v: a }
+pub export fn wrap(n: Int) -> Int = {
+  let x = D.from_int(n)
+  Array.len(Array.push([S { v: (x + x, x - x) }], value: S { v: (x, x - x) }))
+}
+`,
+      fn: "MixedStruct0.wrap",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c77-piped-big-i32-decbig-literals",
+      group: "domain",
+      src: `module PipedBaseLits
+level L1
+realm shared
+pub domain B = BigInt in 0..=10
+pub domain I = Int32 in 0..=10
+pub domain DB = DecimalBig(2) in 0.00d..=10.00d
+pub export fn main(n: Int) -> Int = {
+  let b = 5 |> B.from_int
+  let i = 5 |> I.from_int
+  let d = 5.00d |> DB.from_decimal
+  let _ = b
+  let _ = i
+  let _ = d
+  n
+}
+`,
+      fn: "PipedBaseLits.main",
+      args: [vInt(7)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c77-cross-mod-libdom-from-decimal",
+      group: "domain",
+      files: {
+        "src/LibDec.tt": `module LibDec
+level L1
+realm shared
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+`,
+        "src/M.tt": `module M
+level L1
+realm shared
+import LibDec
+pub export fn main(n: Int) -> Int = {
+  let u1 = LibDec.Usd.from_decimal(5.00d)
+  let u2 = 5.00d |> LibDec.Usd.from_decimal()
+  let u3 = 5.00d |> LibDec.Usd.from_decimal
+  let _ = u1
+  let _ = u2
+  let _ = u3
+  n
+}
+`,
+      },
+      fn: "M.main",
+      args: [vInt(9)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c77-neg-int32-domain-from-int",
+      group: "domain",
+      src: `module NegInt32Dom
+level L1
+realm shared
+pub domain J = Int32 in -2147483648..=10
+pub export fn main(n: Int) -> Int = {
+  let z: J = 0
+  let j1 = J.from_int(-2147483648)
+  let j2 = -2147483648 |> J.from_int
+  let j3 = J.from_int(-5)
+  let j4 = -5 |> J.from_int
+  let ok1 = if j1 < 0 { 1 } else { 0 }
+  let ok2 = if j2 < z { 1 } else { 0 }
+  let ok3 = if j3 < 0 { 1 } else { 0 }
+  let ok4 = if j4 < z { 1 } else { 0 }
+  ok1 + ok2 + ok3 + ok4 + n
+}
+`,
+      fn: "NegInt32Dom.main",
+      args: [vInt(0)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c77-neg-bigint-decbig-domain-from",
+      group: "domain",
+      src: `module NegBigDecDom
+level L1
+realm shared
+pub domain B = BigInt in -100..=100
+pub domain DB = DecimalBig(2) in -100.00d..=100.00d
+pub export fn main(n: Int) -> Int = {
+  let bz: B = 0
+  let b1 = B.from_int(-5)
+  let b2 = -5 |> B.from_int
+  let dz: DB = 0.00d
+  let d1 = DB.from_decimal(-5.00d)
+  let d2 = -5.00d |> DB.from_decimal
+  let ok1 = if b1 < bz { 1 } else { 0 }
+  let ok2 = if b2 < bz { 1 } else { 0 }
+  let ok3 = if d1 < dz { 1 } else { 0 }
+  let ok4 = if d2 < dz { 1 } else { 0 }
+  ok1 + ok2 + ok3 + ok4 + n
+}
+`,
+      fn: "NegBigDecDom.main",
+      args: [vInt(0)],
+      expectStatus: "ok",
+    },
   ];
 }
 

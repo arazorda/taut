@@ -71,6 +71,7 @@ type TaggedVal =
   | { k: "WrapInt32"; v: number }
   | { k: "BigInt"; v: string }
   | { k: "Decimal53"; c: string; s: number }
+  | { k: "DecimalBig"; c: string; s: number }
   | { k: "Bool"; v: boolean }
   | { k: "Text"; v: string }
   | { k: "Unit" }
@@ -92,6 +93,7 @@ function oracleToTagged(v: TautValue): TaggedVal {
     case "WrapInt32": return { k: "WrapInt32", v: v.value | 0 };
     case "BigInt": return { k: "BigInt", v: v.value.toString() };
     case "Decimal53": return { k: "Decimal53", c: String(v.coeff), s: v.scale };
+    case "DecimalBig": return { k: "DecimalBig", c: v.coeff.toString(), s: v.scale };
     case "Bool": return { k: "Bool", v: v.value };
     case "Text": return { k: "Text", v: v.value };
     case "Unit": return { k: "Unit" };
@@ -142,11 +144,20 @@ function toJsFacadeArg(v: TautValue): unknown {
     case "Text":
       return v.value;
     case "Decimal53": return formatDecimal53(v.coeff, v.scale);
+    case "DecimalBig": return fmtDecBigStr(v.coeff, v.scale);
     case "Domain":
       return v.inner.kind === "Decimal53" ? formatDecimal53(v.inner.coeff, v.inner.scale) : v.inner.value;
     default:
       return undefined;
   }
+}
+
+function fmtDecBigStr(c: bigint, s: number): string {
+  const neg = c < 0n;
+  const abs = neg ? -c : c;
+  if (s === 0) return `${neg ? "-" : ""}${abs.toString()}`;
+  const digits = abs.toString().padStart(s + 1, "0");
+  return `${neg ? "-" : ""}${digits.slice(0, -s)}.${digits.slice(-s)}`;
 }
 
 function compareJsValue(actual: unknown, expected: TaggedVal): string | null {
@@ -165,6 +176,10 @@ function compareJsValue(actual: unknown, expected: TaggedVal): string | null {
     case "Decimal53": {
       const s = formatDecimal53(Number(expected.c), expected.s);
       return actual === s ? null : `expected Decimal53 "${s}", got ${JSON.stringify(actual)}`;
+    }
+    case "DecimalBig": {
+      const s = fmtDecBigStr(BigInt(expected.c), expected.s);
+      return actual === s ? null : `expected DecimalBig "${s}", got ${JSON.stringify(actual)}`;
     }
     case "Bool":
       return actual === expected.v ? null : `expected ${expected.v}, got ${String(actual)}`;
@@ -213,7 +228,7 @@ interface GenProg {
 function genProgram(idx: number, rng: Rng): GenProg {
   const modName = `Fuzz.P${idx}`;
   const hdr = `module ${modName}\nlevel L3\nrealm shared\nimport Core.Array\nimport Core.Decimal\n\n`;
-  const fam = idx % 33;
+  const fam = idx % 35;
 
   switch (fam) {
     case 0: {
@@ -689,7 +704,7 @@ pub export fn main(n: Int) -> Int
             : `${hdr}pub domain Q = Int in 0..=10\npub export fn main(n: Int) -> Int uses {} = {\n  let q = n |> Q.from_int\n  if q > Q.max { 99 } else { 1 }\n}\n`;
       return { family: "bare-pipe-domain-from-b20b", modName, src, args: [vInt(n)] };
     }
-    default: {
+    case 32: {
       // Piped lambdas into generic functions with opaque `Pos` returns (Opus C75 B21a)
       const n = rng.pick([3, 5]);
       const shape = rng.int(0, 4);
@@ -704,6 +719,41 @@ pub export fn main(n: Int) -> Int
               ? `${b21h}pub export fn main(n: Int) -> Int uses {} = {\n  let xs: Array(fn(Int) -> Pos) = (fn(z: Int) => n) |> wrarr\n  let g = Array.get(xs, 0)\n  let i: Int = g(1)\n  i\n}\n`
               : `${b21h}fn mk(n: Int) -> fn(Int) -> Pos = (fn(z: Int) => n) |> wr\npub export fn main(n: Int) -> Int uses {} = {\n  let g = mk(n: n)\n  let i: Int = g(1)\n  i\n}\n`;
       return { family: "pipe-lambda-opaque-ret-b21a", modName, src, args: [vInt(n)] };
+    }
+    case 33: {
+      // Negative `BigInt`, `DecimalBig`, and `Int32` literals in `let`, `match`, return, domain/opaque + `Int32` min (Opus C76 B22b / #999)
+      const n = rng.pick([0, 1]);
+      const shape = rng.int(0, 5);
+      const src = shape === 0
+        ? `${hdr}pub export fn main(n: Int) -> Int uses {} = {\n  let i: BigInt = -5\n  match i { -5 => 1, _ => 2, }\n}\n`
+        : shape === 1
+          ? `${hdr}pub export fn main(n: Int) -> BigInt uses {} = -5\n`
+          : shape === 2
+            ? `${hdr}pub domain B = BigInt in -100..=100\npub opaque type OB = B\npub export fn main(n: Int) -> B uses {} = {\n  let v: OB = -7\n  let b: B = v\n  b\n}\n`
+            : shape === 3
+              ? `${hdr}pub export fn main(n: Int) -> DecimalBig(2) uses {} = -5.00d\n`
+              : shape === 4
+                ? `${hdr}pub export fn main(n: Int) -> Int32 uses {} = -2147483648\n`
+                : `${hdr}pub domain J = Int32 in -2147483648..=10\npub export fn main(n: Int) -> Int uses {} = {\n  let j1 = -2147483648 |> J.from_int\n  let j2 = J.from_int(-5)\n  let z: J = 0\n  if j1 < 0 && j2 < z { 1 } else { 2 }\n}\n`;
+      return { family: "neg-bigint-decbig-b22b", modName, src, args: [vInt(n)] };
+    }
+    default: {
+      // Two-field generic structs / ADT ctors with mixed `D` and `D~` sharing a type param incl. OOB `q + q` traps (Opus C76 B22a / #1000)
+      const n = rng.pick([3, 6]);
+      const shape = rng.int(0, 5);
+      const b22h = `${hdr}pub domain Q = Int in 0..=10\npub struct P(a) { v: a, u: a }\npub type PR(a) = | MkR { v: a, u: a }\npub type PT(a) = | MkT(a, a)\n`;
+      const src = shape === 0
+        ? `${b22h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = Q.from_int(n)\n  let p = P { v: q, u: q + 1 }\n  if p.u > Q.max { 99 } else { 1 }\n}\n`
+        : shape === 1
+          ? `${b22h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = Q.from_int(n)\n  let p = P { v: q + 1, u: q }\n  if p.v > Q.max { 99 } else { 1 }\n}\n`
+          : shape === 2
+            ? `${b22h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = Q.from_int(n)\n  Array.len([P { v: q + q, u: q + q }, P { v: q, u: q + q }])\n}\n`
+            : shape === 3
+              ? `${b22h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = Q.from_int(n)\n  Array.len([MkR { v: q + q, u: q + q }, MkR { v: q, u: q + q }])\n}\n`
+              : shape === 4
+                ? `${b22h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = Q.from_int(n)\n  Array.len([MkT(q + q, q + q), MkT(q, q + q)])\n}\n`
+                : `${b22h}pub struct C(a, b) { first: a, pair: (a, b) }\npub export fn main(n: Int) -> Int uses {} = {\n  let q = Q.from_int(n)\n  Array.len([C { first: q + q, pair: (q + q, "a") }, C { first: q, pair: (q + q, "b") }])\n}\n`;
+      return { family: "mixed-dom-generic-ctor-b22a", modName, src, args: [vInt(n)] };
     }
   }
 }

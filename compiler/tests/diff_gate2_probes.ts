@@ -3492,6 +3492,124 @@ void bad; void badN;
     assertEq(trapped, "DomainBoundViolation", "d_pbare(99) must trap DomainBoundViolation");
   });
 
+  // =========================================================================
+  // Section AW: #992 Commit 77 (Astra C76 #988 + Opus B22a & B22b)
+  // =========================================================================
+  const B22A_HDR = `pub domain Q = Int in 0..=10\npub struct P(a) { v: a, u: a }\npub type PR(a) = | MkR { v: a, u: a }\npub type PT(a) = | MkT(a, a)\n`;
+  const C992_3WAY: Array<[string, string, number]> = [
+    ["c992/b22a-struct-v-first-ok", `module B22aSv\nlevel L1\nrealm shared\nimport Core.Array\n${B22A_HDR}pub export fn main(n: Int) -> Int = {\n  let q = Q.from_int(n)\n  let p = P { v: q, u: q + 1 }\n  if p.u > Q.max { 99 } else { 1 }\n}\n`, 4],
+    ["c992/b22a-struct-u-first-ok", `module B22aSu\nlevel L1\nrealm shared\nimport Core.Array\n${B22A_HDR}pub export fn main(n: Int) -> Int = {\n  let q = Q.from_int(n)\n  let p = P { v: q + 1, u: q }\n  if p.v > Q.max { 99 } else { 1 }\n}\n`, 4],
+    ["c992/b22a-struct-mixed-arr-trap", `module B22aSArr\nlevel L1\nrealm shared\nimport Core.Array\n${B22A_HDR}pub export fn main(n: Int) -> Int = {\n  let q = Q.from_int(n)\n  let xs = [P { v: q + q, u: q + q }, P { v: q, u: q + q }]\n  Array.len(xs)\n}\n`, 6],
+    ["c992/b22a-struct-mixed-struct0-trap", `module B22aMS0\nlevel L1\nrealm shared\nimport Core.Array\n${B22A_HDR}pub struct Outer(a) { x: a, y: a }\npub export fn main(n: Int) -> Int = {\n  let q = Q.from_int(n)\n  let o = Outer { x: (q, q + q), y: (q + q, q) }\n  let xs = [Outer { x: (q + q, q + q), y: (q + q, q + q) }, o]\n  Array.len(xs)\n}\n`, 6],
+    ["c992/b22a-adt-rec-mixed-trap", `module B22aRec\nlevel L1\nrealm shared\nimport Core.Array\n${B22A_HDR}pub export fn main(n: Int) -> Int = {\n  let q = Q.from_int(n)\n  let xs = [MkR { v: q + q, u: q + q }, MkR { v: q, u: q + q }]\n  Array.len(xs)\n}\n`, 6],
+    ["c992/b22a-adt-tuple-mixed-trap", `module B22aTup\nlevel L1\nrealm shared\nimport Core.Array\n${B22A_HDR}pub export fn main(n: Int) -> Int = {\n  let q = Q.from_int(n)\n  let xs = [MkT(q + q, q + q), MkT(q, q + q)]\n  Array.len(xs)\n}\n`, 6],
+    ["c992/b22a-partial-subst-struct-ok", `module B22aPsS\nlevel L1\nrealm shared\nimport Core.Array\n${B22A_HDR}pub struct C(a, b) { first: a, pair: (a, b) }\npub export fn main(n: Int) -> Int = {\n  let q = Q.from_int(n)\n  let xs = [C { first: q + 1, pair: (q + 1, "a") }, C { first: q, pair: (q + 1, "b") }]\n  Array.len(xs)\n}\n`, 3],
+    ["c992/b22a-partial-subst-struct-trap", `module B22aPsST\nlevel L1\nrealm shared\nimport Core.Array\n${B22A_HDR}pub struct C(a, b) { first: a, pair: (a, b) }\npub export fn main(n: Int) -> Int = {\n  let q = Q.from_int(n)\n  let xs = [C { first: q + q, pair: (q + q, "a") }, C { first: q, pair: (q + q, "b") }]\n  Array.len(xs)\n}\n`, 6],
+    ["c992/b22a-partial-subst-adt-rec-trap", `module B22aPsRT\nlevel L1\nrealm shared\nimport Core.Array\n${B22A_HDR}pub type CR(a, b) = | MkCR { first: a, pair: (a, b) }\npub export fn main(n: Int) -> Int = {\n  let q = Q.from_int(n)\n  let xs = [MkCR { first: q + q, pair: (q + q, "a") }, MkCR { first: q, pair: (q + q, "b") }]\n  Array.len(xs)\n}\n`, 6],
+    ["c992/b22a-partial-subst-adt-tuple-trap", `module B22aPsTT\nlevel L1\nrealm shared\nimport Core.Array\n${B22A_HDR}pub type CT(a, b) = | MkCT(a, (a, b))\npub export fn main(n: Int) -> Int = {\n  let q = Q.from_int(n)\n  let xs = [MkCT(q + q, (q + q, "a")), MkCT(q, (q + q, "b"))]\n  Array.len(xs)\n}\n`, 6],
+    ["c992/neg-int32-domain-from-int", `module NegI32Dom\nlevel L1\nrealm shared\npub domain J = Int32 in -2147483648..=10\npub export fn main(n: Int) -> Int = {\n  let j1 = J.from_int(-2147483648)\n  let j2 = -2147483648 |> J.from_int\n  let j3 = J.from_int(-5)\n  let j4 = -5 |> J.from_int\n  let z: J = 0\n  if j1 < 0 && j2 < z && j3 < 0 && j4 < z { 1 } else { 2 }\n}\n`, 0],
+    ["c992/neg-bigint-decbig-domain-from", `module NegBigDBDom\nlevel L1\nrealm shared\npub domain B = BigInt in -100..=100\npub domain DB = DecimalBig(2) in -100.00d..=100.00d\npub export fn main(n: Int) -> Int = {\n  let b1 = B.from_int(-5)\n  let b2 = -5 |> B.from_int\n  let d1 = DB.from_decimal(-5.00d)\n  let d2 = -5.00d |> DB.from_decimal\n  if b1 == b2 && d1 == d2 { 1 } else { 2 }\n}\n`, 0],
+    ["c992/b22b-neg-bigint-let-match", `module B22bMatch\nlevel L1\nrealm shared\npub export fn main(n: Int) -> Int = {\n  let i: BigInt = -5\n  match i { -5 => 1, _ => 2, }\n}\n`, 0],
+    ["c992/b22b-neg-huge-bigint", `module B22bHuge\nlevel L1\nrealm shared\npub export fn main(n: Int) -> BigInt = -99999999999999999999\n`, 0],
+    ["c992/b22b-neg-bigint-domain-opaque", `module B22bOBig\nlevel L1\nrealm shared\npub domain B = BigInt in -100..=100\npub opaque type OB = B\npub export fn main(n: Int) -> B = {\n  let v: OB = -5\n  let b: B = v\n  b\n}\n`, 0],
+    ["c992/b22b-neg-decimal-big", `module B22bDecBig\nlevel L1\nrealm shared\npub export fn main(n: Int) -> DecimalBig(2) = -5.00d\n`, 0],
+    ["c992/b22b-int32-min-control", `module B22bI32Min\nlevel L1\nrealm shared\npub export fn main(n: Int) -> Int32 = -2147483648\n`, 0],
+    ["c992/c988-piped-bigint-lit", `module C988PBig\nlevel L1\nrealm shared\npub domain B = BigInt in -100..=100\npub export fn main(n: Int) -> B = 5 |> B.from_int\n`, 0],
+    ["c992/c988-piped-int32-lit", `module C988PI32\nlevel L1\nrealm shared\npub domain I = Int32 in 0..=100\npub export fn main(n: Int) -> I = 5 |> I.from_int\n`, 0],
+    ["c992/c988-piped-decbig-lit", `module C988PDB\nlevel L1\nrealm shared\npub domain DB = DecimalBig(2) in 0.00d..=100.00d\npub export fn main(n: Int) -> DB = 1.00d |> DB.from_decimal\n`, 0],
+  ];
+  for (const [id, src, arg] of C992_3WAY) {
+    for (const specs of [false, true]) {
+      const tag = specs ? "specs" : "default";
+      add(`${id}-${tag}`, (b) => run3WayCase(b, `${id}-${tag}`, src, "main", [vInt(arg)], { isExport: true, specs }));
+    }
+  }
+  add("c992/b22b-neg-bigint-export-typeof-bigint", async (b) => {
+    const src = `module B22bExp\nlevel L1\nrealm shared\npub export fn main() -> BigInt = -5\n`;
+    const built = await buildStdin(b, src, false);
+    const res = built.mod.main();
+    assertEq(res.ok, true, "B22bExp.main() must return ok");
+    assertEq(typeof res.value, "bigint", "B22bExp.main() must return JS bigint (not number)");
+    assertEq(res.value, -5n, "B22bExp.main() must return -5n");
+  });
+  add("c992/c988-tm300-inline-try-map-fail", (b) =>
+    assertTryMap2Way(
+      b,
+      "C988Tm300",
+      `module C988Tm300\nlevel L1\nrealm shared\nimport Core.Array\npub error E = | Bad\npub export fn main(n: Int) -> Int = try {\n  let _ = Array.try_map([n, 1], fn(x: Int) => if x == 0 { fail Bad } else { x + 1 })\n  7\n} catch { Bad => 42 }\n`,
+      0,
+      42,
+    ),
+  );
+  add("c992/c988-tm300-pipe-inline-try-map-fail", (b) =>
+    assertTryMap2Way(
+      b,
+      "C988Tm300P",
+      `module C988Tm300P\nlevel L1\nrealm shared\nimport Core.Array\npub error E = | Bad\npub export fn main(n: Int) -> Int = try {\n  let _ = [n, 1] |> Array.try_map(fn(x: Int) => if x == 0 { fail Bad } else { x + 1 })\n  7\n} catch { Bad => 42 }\n`,
+      0,
+      42,
+    ),
+  );
+
+  // =========================================================================
+  // Section AX: #1010 Neon C76 Finding #5 (Paren Callee Self-Tail TCO)
+  // =========================================================================
+  const C1010_CASES: Array<[string, string]> = [
+    ["c1010/tail-paren-callee-try-50k", `module C1010PT\nlevel L1\nrealm shared\npub error E = | Bad\nfn down(i: Int) -> Int fails E = if i == 0 { 7 } else { ((down)(i - 1))? }\npub export fn wrap(n: Int) -> Int = try { down(i: n)? } catch { Bad => 42 }\n`],
+    ["c1010/tail-multi-paren-callee-try-50k", `module C1010MPT\nlevel L1\nrealm shared\npub error E = | Bad\nfn down(i: Int) -> Int fails E = if i == 0 { 7 } else { (((down))(i - 1))? }\npub export fn wrap(n: Int) -> Int = try { down(i: n)? } catch { Bad => 42 }\n`],
+    ["c1010/tail-paren-callee-infallible-50k", `module C1010PI\nlevel L1\nrealm shared\nfn down(i: Int) -> Int = if i == 0 { 7 } else { (down)(i - 1) }\npub export fn wrap(n: Int) -> Int = down(i: n)\n`],
+  ];
+  for (const [id, src] of C1010_CASES) {
+    for (const specs of [false, true]) {
+      const tag = specs ? "specs" : "default";
+      add(`${id}-${tag}`, async (b) => {
+        const built = await buildStdin(b, src, specs);
+        const res = built.mod.wrap(50_000);
+        assertEq(res.ok, true, `${id}-${tag}(50000) must return ok`);
+        assertEq(res.value, 7, `${id}-${tag}(50000) must return 7 without stack overflow`);
+      });
+    }
+  }
+
+  // =========================================================================
+  // Section AY: #1012 Neon C76 #2, #3, #4 (3-way JS Parity Probes)
+  // =========================================================================
+  const N2_HDR = `pub domain Q = Int in 0..=10\npub opaque type Pos = Int\n  invariant self > 3\nfn id(x: a) -> a = x\nfn id2(x: a, y: Int) -> a = x\nfn pick(x: a, y: a) -> a = x\nfn ap_div0(f: fn(Int) -> a) -> a = { let r = f(1)\n  let _ = 1 / 0\n  r }\npub struct Box(a) { v: a }\nfn ap_s(f: fn(Int) -> a) -> Box(a) = { let r = f(1)\n  let _ = 1 / 0\n  Box { v: r } }\nfn ap_pos(f: fn(Int) -> a) -> a = f(1)\n`;
+  const C1012_3WAY: Array<[string, string, number]> = [
+    ["c1012/n2-id-esc-q-trap", `module N2IdEsc\nlevel L1\nrealm shared\n${N2_HDR}pub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let g: fn(Int) -> Q = (fn(z: Int) => q + q) |> id\n  if g(1) > Q.max { 99 } else { 1 } }\n`, 6],
+    ["c1012/n2-id2-esc-q-trap", `module N2Id2Esc\nlevel L1\nrealm shared\n${N2_HDR}pub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let g: fn(Int) -> Q = (fn(z: Int) => q + q) |> id2(y: 1)\n  if g(1) > Q.max { 99 } else { 1 } }\n`, 6],
+    ["c1012/n2-pick-esc-q-trap", `module N2PickEsc\nlevel L1\nrealm shared\n${N2_HDR}pub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let g: fn(Int) -> Q = (fn(z: Int) => q + q) |> pick(y: fn(z: Int) => q)\n  if g(1) > Q.max { 99 } else { 1 } }\n`, 6],
+    ["c1012/n2-ap-div0-q-tup", `module N2ApDivQ\nlevel L1\nrealm shared\n${N2_HDR}pub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let v: (Q, Int) = (fn(z: Int) => (q + q, 1)) |> ap_div0\n  v.1 }\n`, 6],
+    ["c1012/n2-ap-div0-pos", `module N2ApDivPos\nlevel L1\nrealm shared\n${N2_HDR}pub export fn main(n: Int) -> Int = { let v: Pos = (fn(z: Int) => n) |> ap_div0\n  1 }\n`, 3],
+    ["c1012/n2-ap-s-div0-q", `module N2ApSDivQ\nlevel L1\nrealm shared\n${N2_HDR}pub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let s: Box(Q) = (fn(z: Int) => q + q) |> ap_s\n  1 }\n`, 6],
+    ["c1012/n2-ap-pos-inv-trap", `module N2ApPos\nlevel L1\nrealm shared\n${N2_HDR}pub export fn main(n: Int) -> Int = { let v: Pos = (fn(z: Int) => n) |> ap_pos\n  let i: Int = v\n  i }\n`, 3],
+    ["c1012/n41-try-dom-hint-ok", `module N41TryDomOk\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub error E = | Bad\nfn boom(x: Int) -> Int fails E = { if x == 0 { fail Bad } else { x } }\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = { let y: D = id(v: try { let _ = boom(x: n)?\n    11 } catch { Bad => 1 })\n  if y > D.max { 99 } else { 1 } }\n`, 0],
+    ["c1012/n41-try-dom-hint-trap", `module N41TryDom\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub error E = | Bad\nfn boom(x: Int) -> Int fails E = { if x == 0 { fail Bad } else { x } }\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = { let y: D = id(v: try { let _ = boom(x: n)?\n    11 } catch { Bad => 1 })\n  if y > D.max { 99 } else { 1 } }\n`, 5],
+    ["c1012/n42-tuple-div0-before-narrow", `module N42TupDiv\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = { let y: (D, Int) = id(v: (11, 1 / (n - n)))\n  y.1 }\n`, 5],
+    ["c1012/n42-array-div0-before-narrow", `module N42ArrDiv\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = { let y: Array(D) = id(v: [11, D.from_int(1 / (n - n))])\n  Array.len(y) }\n`, 5],
+    ["c1012/n42-record-div0-before-narrow", `module N42RecDiv\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = { let y: { a: D, b: Int } = id(v: { a: 11, b: 1 / (n - n) })\n  y.b }\n`, 5],
+    ["c1012/n42-tuple-oob-trap", `module N42TupOob\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = { let y: (D, Int) = id(v: (11, 1))\n  y.1 }\n`, 5],
+    ["c1012/n43-non-gen-struct-hint-trap", `module N43Struct\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub struct R { v: Array(D) }\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = { let y: R = id(v: R { v: [11] })\n  Array.len(y.v) }\n`, 5],
+  ];
+  for (const [id, src, arg] of C1012_3WAY) {
+    for (const specs of [false, true]) {
+      const tag = specs ? "specs" : "default";
+      add(`${id}-${tag}`, (b) => run3WayCase(b, `${id}-${tag}`, src, "main", [vInt(arg)], { isExport: true, specs }));
+    }
+  }
+  add("c1012/n3-try-map-dir-lam-q-fail", (b) =>
+    assertTryMap2Way(b, "N3TmDir", `module N3TmDir\nlevel L1\nrealm shared\nimport Core.Array\npub error E = | Bad\npub export fn main(n: Int) -> Int = try { let xs = Array.try_map([n, 1], fn(x: Int) => if x == 0 { fail Bad } else { x + 1 })?\n  Array.len(xs) } catch { Bad => 42 }\n`, 0, 42),
+  );
+  add("c1012/n3-try-map-dir-lam-q-ok", (b) =>
+    assertTryMap2Way(b, "N3TmDirOk", `module N3TmDirOk\nlevel L1\nrealm shared\nimport Core.Array\npub error E = | Bad\npub export fn main(n: Int) -> Int = try { let xs = Array.try_map([n, 1], fn(x: Int) => if x == 0 { fail Bad } else { x + 1 })?\n  Array.len(xs) } catch { Bad => 42 }\n`, 5, 2),
+  );
+  add("c1012/n3-try-map-pipe-lam-q-fail", (b) =>
+    assertTryMap2Way(b, "N3TmPipe", `module N3TmPipe\nlevel L1\nrealm shared\nimport Core.Array\npub error E = | Bad\npub error E2 = | Other\nfn boom(x: Int) -> Int fails E = { if x == 0 { fail Bad } else { x + 1 } }\npub export fn main(n: Int) -> Int = try { let xs = [n, 1] |> Array.try_map(fn(x: Int) => boom(x: x)?)?\n  Array.len(xs) } catch { Bad => 42 }\n`, 0, 42),
+  );
+  add("c1012/n3-try-map-pipe-lam-q-ok", (b) =>
+    assertTryMap2Way(b, "N3TmPipeOk", `module N3TmPipeOk\nlevel L1\nrealm shared\nimport Core.Array\npub error E = | Bad\nfn boom(x: Int) -> Int fails E = { if x == 0 { fail Bad } else { x + 1 } }\npub export fn main(n: Int) -> Int = try { let xs = [n, 1] |> Array.try_map(fn(x: Int) => boom(x: x)?)?\n  Array.len(xs) } catch { Bad => 42 }\n`, 5, 2),
+  );
+
   return cases;
 }
 

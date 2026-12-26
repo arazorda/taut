@@ -4689,6 +4689,573 @@ pub export fn wrap(n: Int) -> Int = {
     { ok: false, code: "TypeMismatch" },
   );
 
+  // --- 43. Commit 77 #985 Astra c76 findings (#1-#8) ---
+  add(
+    "domain/c77-wrong-unit-from-decimal-on-int-reject",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int = {
+  let y = D.from_decimal(0.05d)
+  n
+}
+`),
+    { ok: false, code: "UnknownField" },
+  );
+  add(
+    "domain/c77-from-int-labeled-arg-reject",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int = {
+  let y = D.from_int(x: 5)
+  n
+}
+`),
+    { ok: false, code: "ArityMismatch" },
+  );
+  add(
+    "core/c77-try-map-inline-lambda-unhandled-reject",
+    "core",
+    wrapMod(`
+import Core.Array
+pub error E = | Bad
+pub export fn wrap(n: Int) -> Int fails E = {
+  let y = Array.try_map([n], fn(x: Int) => fail Bad)
+  7
+}
+`),
+    { ok: false, code: "UnhandledFailure" },
+    { oracleCheck: false },
+  );
+  add(
+    "core/c77-pipe-try-map-inline-lambda-unhandled-reject",
+    "core",
+    wrapMod(`
+import Core.Array
+pub error E = | Bad
+pub export fn wrap(n: Int) -> Int fails E = {
+  let y = [n] |> Array.try_map(fn(x: Int) => fail Bad)
+  7
+}
+`),
+    { ok: false, code: "UnhandledFailure" },
+    { oracleCheck: false },
+  );
+  add(
+    "unify/c77-bad-try-opaque-wrap-reject",
+    "unify",
+    wrapMod(`
+pub opaque type B = Int
+fn id(v: a) -> a = { v }
+pub error E = | Bad
+pub export fn wrap(n: Int) -> Int = {
+  let y: Array(B) = id(v: try { fail Bad } catch { Bad => [n], })
+  n
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c77-bad-try-dom-lit-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = { v }
+pub error E = | Bad
+pub export fn wrap(n: Int) -> Int = {
+  let y: D = id(v: try { fail Bad } catch { Bad => 11, })
+  n
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+  add(
+    "domain/c77-pipe-lit-int32-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int32 in 0..=10
+pub export fn wrap(n: Int) -> Int = {
+  let q = 5 |> D.from_int
+  let q2 = 5 |> D.from_int()
+  n
+}
+`),
+    { ok: true, minNarrowings: 2 },
+  );
+  add(
+    "domain/c77-pipe-lit-bigint-ok",
+    "domain",
+    wrapMod(`
+pub domain D = BigInt in 0..=10
+pub export fn wrap(n: Int) -> Int = {
+  let q = 5 |> D.from_int
+  n
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+  add(
+    "domain/c77-pipe-lit-decbig-ok",
+    "domain",
+    wrapMod(`
+pub domain D = DecimalBig(2) in 0.00d..=10.00d
+pub export fn wrap(n: Int) -> Int = {
+  let q = 1.00d |> D.from_decimal
+  n
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+  add(
+    "domain/c77-contract-int53-overflow-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int
+  requires D.max < 9007199254740992
+= { n }
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c77-contract-int32-overflow-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int32 in 0..=10
+pub export fn wrap(n: Int) -> Int
+  requires D.max < 2147483648
+= { n }
+`),
+    { ok: true },
+  );
+  add(
+    "unify/c77-fixed-arg-struct-ok",
+    "unify",
+    wrapMod(`
+pub opaque type B = Int
+fn id(v: a) -> a = { v }
+pub struct S(a) { x: a, y: a }
+pub export fn wrap(n: Int) -> Int = {
+  let b: B = n
+  let r: S(Array(B)) = id(v: S { x: [b], y: [n] })
+  n
+}
+`),
+    { ok: true },
+  );
+  add(
+    "unify/c77-fixed-arg-adt-rec-ok",
+    "unify",
+    wrapMod(`
+pub opaque type B = Int
+fn id(v: a) -> a = { v }
+pub type M(a) = | Rec { x: a, y: a }
+pub export fn wrap(n: Int) -> Int = {
+  let b: B = n
+  let r: M(Array(B)) = id(v: Rec { x: [b], y: [n] })
+  n
+}
+`),
+    { ok: true },
+  );
+  add(
+    "unify/c77-fixed-arg-adt-tuple-ok",
+    "unify",
+    wrapMod(`
+pub opaque type B = Int
+fn id(v: a) -> a = { v }
+pub type M(a) = | Pair(a, a)
+pub export fn wrap(n: Int) -> Int = {
+  let b: B = n
+  let r: M(Array(B)) = id(v: Pair([b], [n]))
+  n
+}
+`),
+    { ok: true },
+  );
+
+  // --- 44. Commit 77 #989 Opus c76 blockers (B22a & B22b) ---
+  add(
+    "domain/c77-b22a-struct-pair-mixed-dom-ok",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+pub struct P(a) { v: a, u: a }
+pub export fn wrap(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let xs = [P { v: q + 1, u: q + 1 }, P { v: q, u: q + 1 }]
+  let ys = [P { v: q + 1, u: q + 1 }, P { v: q + 1, u: q }]
+  let p = xs[1]
+  if p.v == q { 1 } else { 0 }
+}
+`),
+    { ok: true, minNarrowings: 2 },
+  );
+  add(
+    "domain/c77-b22a-adt-rec-mixed-dom-ok",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+pub type M(a) = | Rec { v: a, u: a }
+pub export fn wrap(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let xs = [Rec { v: q + 1, u: q + 1 }, Rec { v: q, u: q + 1 }]
+  1
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+  add(
+    "domain/c77-b22a-adt-tuple-mixed-dom-ok",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+pub type M(a) = | Pair(a, a)
+pub export fn wrap(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let xs = [Pair(q + 1, q + 1), Pair(q, q + 1)]
+  1
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+  add(
+    "core/c77-b22b-neg-bigint-and-decbig-ok",
+    "core",
+    wrapMod(`
+pub domain B = BigInt in -100..=100
+pub opaque type OB = B
+pub domain DB = DecimalBig(2) in -100.00d..=100.00d
+pub export fn wrap(n: Int) -> Int = {
+  let i: BigInt = -5
+  let j: BigInt = -99999999999999999999
+  let b: B = -5
+  let ob: OB = -5
+  let db: DecimalBig(2) = -5.00d
+  let ddb: DB = -5.00d
+  let x: Int32 = -2147483648
+  match i { -5 => 1, _ => 2, }
+}
+`),
+    { ok: true },
+  );
+
+  // --- 45. Commit 77 #997 B22a partial substitution across compound fields ---
+  add(
+    "domain/c77-b22a-partial-subst-struct-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain Q = Int in 0..=10
+pub struct C(a, b) { first: a, pair: (a, b) }
+pub export fn wrap(n: Int) -> Int = {
+  let q = Q.from_int(3)
+  let xs = [C { first: q + 1, pair: (q + 1, "a") }, C { first: q, pair: (q + 1, "b") }]
+  Array.len(xs)
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c77-b22a-partial-subst-adt-rec-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain Q = Int in 0..=10
+pub type CR(a, b) = | MkCR { first: a, pair: (a, b) }
+pub export fn wrap(n: Int) -> Int = {
+  let q = Q.from_int(3)
+  let xs = [MkCR { first: q + 1, pair: (q + 1, "a") }, MkCR { first: q, pair: (q + 1, "b") }]
+  Array.len(xs)
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c77-b22a-partial-subst-adt-tuple-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain Q = Int in 0..=10
+pub type CT(a, b) = | MkCT(a, (a, b))
+pub export fn wrap(n: Int) -> Int = {
+  let q = Q.from_int(3)
+  let xs = [MkCT(q + 1, (q + 1, "a")), MkCT(q, (q + 1, "b"))]
+  Array.len(xs)
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c77-b22a-partial-subst-fn-field-spread-ok",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+pub struct W(a) { v: a, f: fn(Int) -> a }
+pub export fn wrap(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let s = W { v: q, f: fn(k: Int) => q }
+  let s2 = W { ..s, f: fn(k: Int) => q }
+  let s3: W(Q) = W { v: q, f: fn(k: Int) => q + q }
+  if s2.v > Q.max { 99 } else { 1 }
+}
+`),
+    { ok: true },
+  );
+
+  // --- 46. Commit 77 #1007 Secret/Opaque prior-subst, Fn contravariance, partial-subst hints ---
+  add(
+    "domain/c77-1007-secret-prior-subst-reject",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+pub struct CS(a, b) { first: a, pair: (Secret(a), b) }
+pub export fn wrap(n: Int, s: Secret(Int)) -> Int = {
+  let q = Q.from_int(n)
+  let _ = CS { first: q, pair: (s, "a") }
+  1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c77-1007-partial-subst-array-compound-ok",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+pub struct CA(a, b) { first: a, xs: Array((a, b)) }
+pub type Mb(x) = | None | Some(x)
+pub struct CAdt(a, b) { first: a, m: Mb((a, b)) }
+pub export fn wrap(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let arr = [(q + q, "a")]
+  let _ = CA { first: q, xs: arr }
+  let _ = CAdt { first: q, m: Some((q + q, "a")) }
+  1
+}
+`),
+    { ok: true, minNarrowings: 2 },
+  );
+  add(
+    "domain/c77-1007-partial-subst-inner-struct-ok",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+pub struct Inn(x, y) { x: x, y: y }
+pub struct CSt(a, b) { first: a, inner: Inn(a, b) }
+pub export fn wrap(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let _ = CSt { first: q, inner: Inn { x: q + q, y: "a" } }
+  1
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+  add(
+    "domain/c77-1007-fn-param-contravariant-ok",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+pub struct CF(a, b) { first: a, f: fn((a, Int)) -> b }
+pub export fn wrap(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let base = CF { first: q + q, f: fn(p) => 1 }
+  let _ = CF { first: q, f: base.f }
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c77-1007-fn-param-contravariant-narrow-reject",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+pub struct CF(a, b) { first: a, f: fn((a, Int)) -> b }
+pub export fn wrap(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let base = CF { first: q, f: fn(p) => 1 }
+  let _ = CF { first: q + q, f: base.f }
+  1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  // --- 47. Commit 77 #1009 Neon XHigh Commit 76 findings (#1-#4) ---
+  add(
+    "domain/c77-neon1-scale-mismatch-blk-if-pipe",
+    "domain",
+    wrapMod(`
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+pub export fn wrap(n: Int) -> Int = {
+  let _ = Usd.from_decimal({ 1.0000d })
+  1
+}
+`),
+    { ok: false, code: "ScaleMismatch" },
+  );
+  add(
+    "domain/c77-neon1-scale-mismatch-pipe-blk",
+    "domain",
+    wrapMod(`
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+pub export fn wrap(n: Int) -> Int = {
+  let _ = { 1.0000d } |> Usd.from_decimal
+  1
+}
+`),
+    { ok: false, code: "ScaleMismatch" },
+  );
+  add(
+    "domain/c77-neon43-scale-mismatch-lit-annot",
+    "domain",
+    wrapMod(`
+pub export fn wrap(n: Int) -> Int = {
+  let y: Decimal53(2) = 1.0000d
+  1
+}
+`),
+    { ok: false, code: "ScaleMismatch" },
+  );
+  add(
+    "domain/c77-neon43-scale-mismatch-decbig-annot",
+    "domain",
+    wrapMod(`
+pub export fn wrap(n: Int) -> Int = {
+  let y: DecimalBig(2) = 1.0000d
+  1
+}
+`),
+    { ok: false, code: "ScaleMismatch" },
+  );
+  add(
+    "domain/c77-neon43-scale-mismatch-id-usd",
+    "domain",
+    wrapMod(`
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+fn id(v: a) -> a = v
+pub export fn wrap(n: Int) -> Int = {
+  let y: Usd = id(v: 999.0000d)
+  1
+}
+`),
+    { ok: false, code: "ScaleMismatch" },
+  );
+  add(
+    "domain/c77-neon43-non-generic-struct-hint-only-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub struct R { v: Array(D) }
+fn id(v: a) -> a = v
+pub export fn wrap(n: Int) -> Int = {
+  let y: R = id(v: R { v: [11] })
+  1
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+  add(
+    "domain/c77-neon41-try-catch-hint-only-dom-ok",
+    "domain",
+    wrapMod(`
+pub error Bad = | Bad { msg: Text }
+fn boom(x: Int) -> Int fails Bad = { fail Bad { msg: "e" } }
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = v
+pub export fn wrap(n: Int) -> D = {
+  id(v: try {
+    let _ = boom(x: n)?
+    11
+  } catch { Bad { .. } => 1 })
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+  add(
+    "domain/c77-neon41-try-catch-hint-only-pos-reject",
+    "domain",
+    wrapMod(`
+pub error Bad = | Bad { msg: Text }
+fn boom(x: Int) -> Int fails Bad = { fail Bad { msg: "e" } }
+pub opaque type Pos = Int invariant self > 0
+fn id(v: a) -> a = v
+pub export fn wrap(n: Int) -> Array(Pos) = {
+  id(v: try {
+    let _ = boom(x: n)?
+    [n]
+  } catch { Bad { .. } => [n] })
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c77-neon2-pipe-lambda-id-escapes-ok",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+fn id(x: a) -> a = x
+pub export fn wrap(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let g: fn(Int) -> Q = (fn(z: Int) => q + q) |> id
+  let r: Q = g(1)
+  1
+}
+`),
+    { ok: true, minNarrowings: 2 },
+  );
+  add(
+    "domain/c77-neon2-pipe-lambda-ap-div0-ok",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+fn ap_div0(f: fn(Int) -> a) -> a = {
+  let r = f(1)
+  let _ = 1 / 0
+  r
+}
+pub export fn wrap(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let v: (Q, Int) = (fn(z: Int) => (q + q, 1)) |> ap_div0
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "core/c77-neon3-try-map-direct-and-piped-ok",
+    "core",
+    wrapMod(`
+import Core.Array
+pub error Bad = | Bad { msg: Text }
+fn boom(x: Int) -> Int fails Bad = { fail Bad { msg: "e" } }
+pub export fn wrap(n: Int) -> Int fails Bad = {
+  let xs = Array.try_map([n], fn(x: Int) => fail Bad { msg: "x" })?
+  let ys = [n] |> Array.try_map(fn(x: Int) => boom(x: x)?)?
+  Array.len(xs) + Array.len(ys)
+}
+`),
+    { ok: true },
+    { oracleCheck: false },
+  );
+  add(
+    "core/c77-neon3-try-map-pipe-boom-unhandled",
+    "core",
+    wrapMod(`
+import Core.Array
+pub error Bad = | Bad { msg: Text }
+fn boom(x: Int) -> Int fails Bad = { fail Bad { msg: "e" } }
+pub export fn wrap(n: Int) -> Int fails Bad = {
+  let xs = [n] |> Array.try_map(boom)
+  1
+}
+`),
+    { ok: false, code: "UnhandledFailure" },
+    { oracleCheck: false },
+  );
+
   return cases;
 }
 
