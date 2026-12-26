@@ -11866,6 +11866,942 @@ pub export fn main(n: Int) -> Int = {
       args: [vInt(6)],
       expectStatus: "ok",
     },
+    // Commit 93 — Opus 5.6 High Commit 92 (`b255cc4`) Review Regressions (`#1475`)
+    {
+      id: "domain/c93-ob1-eq-rhs-tup-fold",
+      group: "domain",
+      src: `module C93Ob1Tup
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  if (q + q, 1) == ([1] |> Array.fold(init: q, step: fn(a, x) => a + a), 1) { 1 } else { 0 }
+}
+`,
+      fn: "C93Ob1Tup.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93-ob1-eq-rhs-id-fold",
+      group: "domain",
+      src: `module C93Ob1Id
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  if q + q == id(v: [1] |> Array.fold(init: q, step: fn(a, x) => a + a)) { 1 } else { 0 }
+}
+`,
+      fn: "C93Ob1Id.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93-ob1-eq-rhs-arr-fold",
+      group: "domain",
+      src: `module C93Ob1Arr
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  if [q + q] == [[1] |> Array.fold(init: q, step: fn(a, x) => a + a)] { 1 } else { 0 }
+}
+`,
+      fn: "C93Ob1Arr.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93-ob1-eq-rhs-rec-fold",
+      group: "domain",
+      src: `module C93Ob1Rec
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  if { x: q + q } == { x: [1] |> Array.fold(init: q, step: fn(a, x) => a + a) } { 1 } else { 0 }
+}
+`,
+      fn: "C93Ob1Rec.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93-ob1-eq-rhs-var-fold",
+      group: "domain",
+      src: `module C93Ob1Var
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub type O(a) = | S(a)
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  if S(q + q) == S([1] |> Array.fold(init: q, step: fn(a, x) => a + a)) { 1 } else { 0 }
+}
+`,
+      fn: "C93Ob1Var.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93-ob1-eq-rhs-add-fold",
+      group: "domain",
+      src: `module C93Ob1Add
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  if q + q == ([1] |> Array.fold(init: q, step: fn(a, x) => a + a)) + q - q { 1 } else { 0 }
+}
+`,
+      fn: "C93Ob1Add.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93-ob1-eq-rhs-proj-fold",
+      group: "domain",
+      src: `module C93Ob1Proj
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  if 1 == ([1] |> Array.fold(init: q, step: fn(a, x) => q + q), 1).1 { 1 } else { 0 }
+}
+`,
+      fn: "C93Ob1Proj.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c93-ob1-eq-rhs-sub-fold",
+      group: "domain",
+      src: `module C93Ob1Sub
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  if 1 == (([1] |> Array.fold(init: q, step: fn(a, x) => q + q)) - 11) { 1 } else { 0 }
+}
+`,
+      fn: "C93Ob1Sub.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c93-ob2-contains-len-fold",
+      group: "domain",
+      src: `module C93Ob2Len
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  if Array.contains([1], Array.len([[1] |> Array.fold(init: q, step: fn(a, x) => a + a)])) { 1 } else { 0 }
+}
+`,
+      fn: "C93Ob2Len.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c93-ob2-contains-eq-fold",
+      group: "domain",
+      src: `module C93Ob2Eq
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  if Array.contains([true], 1 == ([1] |> Array.fold(init: q, step: fn(a, x) => a + a))) { 1 } else { 0 }
+}
+`,
+      fn: "C93Ob2Eq.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c93-ob2-contains-match-fold",
+      group: "domain",
+      src: `module C93Ob2Match
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  if Array.contains([1], (match ([1] |> Array.fold(init: q, step: fn(a, x) => a + a)) { 0 => 0, _ => 1 })) { 1 } else { 0 }
+}
+`,
+      fn: "C93Ob2Match.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "contracts/c93-s-scalar-inv-fold-rhs",
+      group: "contracts",
+      src: `module C93SInvRhs
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  if q + q == Array.fold([1], init: q, invariant (i, a) => i >= 0, step: fn(a, x) => q + q) { 1 } else { 0 }
+}
+`,
+      fn: "C93SInvRhs.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c93-s-push-eq-push-self",
+      group: "domain",
+      src: `module C93SPush2
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = n
+  (Array.push)([n], p) == (Array.push)([n], p)
+}
+`,
+      fn: "C93SPush2.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93-s-set-eq-set-self",
+      group: "domain",
+      src: `module C93SSet2
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = n
+  (Array.set)([n], 0, p) == (Array.set)([n], 0, p)
+}
+`,
+      fn: "C93SSet2.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c93-s-req-id-p-eq-p",
+      group: "contracts",
+      src: `module C93SIdEq
+level L1
+realm shared
+pub opaque type Pos = Int
+  invariant self > 0
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int
+  requires {
+    let p: Pos = n
+    id(v: p) == p
+  }
+= n
+`,
+      fn: "C93SIdEq.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93-s-contains-pick-false-inv",
+      group: "domain",
+      src: `module C93SPickFInv
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+fn pick(c: Bool, a: x, b: x) -> x = if c { a } else { b }
+pub export fn main(n: Int) -> Int = {
+  let p: Pos = n
+  if Array.contains([p], pick(c: false, a: 0 - n, b: p)) { 1 } else { 0 }
+}
+`,
+      fn: "C93SPickFInv.main",
+      args: [vInt(6)],
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c93-s-contains-pick-true-inv",
+      group: "domain",
+      src: `module C93SPickTInv
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+fn pick(c: Bool, a: x, b: x) -> x = if c { a } else { b }
+pub export fn main(n: Int) -> Int = {
+  let p: Pos = n
+  if Array.contains([p], pick(c: true, a: 0 - n, b: p)) { 1 } else { 0 }
+}
+`,
+      fn: "C93SPickTInv.main",
+      args: [vInt(6)],
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c93-s-push-id-p-eq",
+      group: "domain",
+      src: `module C93SPushId
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = n
+  (Array.push)([1], id(v: p)) == [1, 6]
+}
+`,
+      fn: "C93SPushId.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c93-s-wrap-adt-req",
+      group: "contracts",
+      src: `module C93SWrapSReq
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub type O(a) = | S(a)
+fn wrap_s(x: a) -> O(a) = S(x)
+pub export fn main(n: Int) -> Int
+  requires {
+    let p: Pos = n
+    !Array.contains([S(1)], wrap_s(x: p))
+  }
+= n
+`,
+      fn: "C93SWrapSReq.main",
+      args: [vInt(6)],
+      expectTrapKind: "ContractTypeMismatch",
+    },
+    {
+      id: "domain/c93-s-wrap-adt-body",
+      group: "domain",
+      src: `module C93SWrapSB
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub type O(a) = | S(a)
+fn wrap_s(x: a) -> O(a) = S(x)
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = n
+  Array.contains([S(1)], wrap_s(x: p))
+}
+`,
+      fn: "C93SWrapSB.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    // Commit 93 — Astra 6.3 XHigh & Neon XHigh Commit 92 (`b255cc4`) Review Regressions (`#1480`)
+    {
+      id: "multimod/c93b-nb1-pipe-let-fail",
+      group: "multimod",
+      files: {
+        "src/Foo.tt": `module Foo
+level L1
+realm shared
+pub error E = | Boom
+pub let f: fn(Int) -> Int fails E = fn(x) => fail Boom
+`,
+        "src/Probe.tt": `module Probe
+level L1
+realm shared
+import Foo
+pub export fn main(n: Int) -> Int = try {
+  let _y = n |> Foo.f()
+  42
+} catch { Boom => 99, }
+`,
+      },
+      fn: "Probe.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93b-p01-push-single-eval",
+      group: "domain",
+      src: `module C93BP01PushOnce
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub export fn main(n: Int) -> Int = {
+  let p: Pos = n
+  let xs = Array.build(fn(b) => {
+    let a = (Array.push)([1], {
+      b.push(n)
+      p
+    })
+    let _ok = a == [1, n]
+    ()
+  })
+  Array.len(xs)
+}
+`,
+      fn: "C93BP01PushOnce.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93b-p01-set-single-eval",
+      group: "domain",
+      src: `module C93BP01SetOnce
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub export fn main(n: Int) -> Int = {
+  let p: Pos = n
+  let xs = Array.build(fn(b) => {
+    let a = (Array.set)([1], 0, {
+      b.push(n)
+      p
+    })
+    let _ok = a == [n]
+    ()
+  })
+  Array.len(xs)
+}
+`,
+      fn: "C93BP01SetOnce.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93b-p03-contains-var-p",
+      group: "domain",
+      src: `module C93BP03CtAP
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = n
+  let a = (Array.push)([1], p)
+  Array.contains(a, p)
+}
+`,
+      fn: "C93BP03CtAP.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93b-p03-contains-var-raw",
+      group: "domain",
+      src: `module C93BP03CtARaw
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = n
+  let a = (Array.push)([1], p)
+  Array.contains(a, n)
+}
+`,
+      fn: "C93BP03CtARaw.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93b-p03-contains-inline-p",
+      group: "domain",
+      src: `module C93BP03CtInlP
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = n
+  Array.contains((Array.push)([1], p), p)
+}
+`,
+      fn: "C93BP03CtInlP.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93b-p03-contains-inline-raw",
+      group: "domain",
+      src: `module C93BP03CtInlRaw
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = n
+  Array.contains((Array.set)([1], 0, p), 1)
+}
+`,
+      fn: "C93BP03CtInlRaw.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93b-p03-chain-push-eq",
+      group: "domain",
+      src: `module C93BP03ChainEq
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = 2
+  let a = (Array.push)([1], p)
+  let c = (Array.push)(a, 3)
+  c == [1, 2, 3]
+}
+`,
+      fn: "C93BP03ChainEq.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93b-p03-get-eq",
+      group: "domain",
+      src: `module C93BP03GetEq
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = 1
+  let a = (Array.set)([1], 0, p)
+  Array.get(a, 0) == 1
+}
+`,
+      fn: "C93BP03GetEq.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93b-p03-id-arr-eq",
+      group: "domain",
+      src: `module C93BP03IdAEq
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = 1
+  let a = (Array.set)([1], 0, p)
+  id(v: a) == [1]
+}
+`,
+      fn: "C93BP03IdAEq.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c93b-p03-rev-push-req",
+      group: "contracts",
+      src: `module C93BP03RevPush
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub export fn main(n: Int) -> Int
+  requires {
+    let p: Pos = n
+    !((Array.push)([p], 1) == [p, p])
+  }
+= n
+`,
+      fn: "C93BP03RevPush.main",
+      args: [vInt(6)],
+      expectTrapKind: "ContractTypeMismatch",
+    },
+    {
+      id: "domain/c93b-p04-variant-q-dbv",
+      group: "domain",
+      src: `module C93BP04VQDbv
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub type Box(a) = | V(a)
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  Array.contains([V(q)], V(q + q))
+}
+`,
+      fn: "C93BP04VQDbv.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c93b-p04-id-arr-id-p",
+      group: "domain",
+      src: `module C93BP04IdArrIdP
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = 1
+  Array.contains([[1]], id(v: [id(v: p)]))
+}
+`,
+      fn: "C93BP04IdArrIdP.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93b-p04-id-tup-id-p",
+      group: "domain",
+      src: `module C93BP04IdTupIdP
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = 1
+  Array.contains([(1, 2)], id(v: (id(v: p), 2)))
+}
+`,
+      fn: "C93BP04IdTupIdP.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93b-nb6-contains-pick-dbv",
+      group: "domain",
+      src: `module C93BNb6PickDbv
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+fn pick(c: Bool, a: x, b: x) -> x = if c { a } else { b }
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  Array.contains([q], pick(c: true, a: q, b: q + q))
+}
+`,
+      fn: "C93BNb6PickDbv.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "contracts/c93b-p08-req-id-neg",
+      group: "contracts",
+      src: `module C93BP08ReqIdNeg
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int
+  requires {
+    let p: Pos = n
+    !Array.contains([p], id(v: 0 - n))
+  }
+= n
+`,
+      fn: "C93BP08ReqIdNeg.main",
+      args: [vInt(6)],
+      expectTrapKind: "ContractTypeMismatch",
+    },
+    {
+      id: "domain/c93b-p08-first-neg-inv",
+      group: "domain",
+      src: `module C93BP08FirstNeg
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+fn first(x: a, y: a) -> a = x
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = n
+  Array.contains([p], first(x: p, y: 0 - n))
+}
+`,
+      fn: "C93BP08FirstNeg.main",
+      args: [vInt(6)],
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c93b-nb5-pipe-first",
+      group: "domain",
+      src: `module C93BNb5PipeFirst
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+fn first(x: a, y: a) -> a = x
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = 1
+  Array.contains([1], p |> first(y: 1))
+}
+`,
+      fn: "C93BNb5PipeFirst.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93b-nb5-pipe-pick",
+      group: "domain",
+      src: `module C93BNb5PipePick
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+fn pick(c: Bool, a: x, b: x) -> x = if c { a } else { b }
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = 1
+  Array.contains([1], false |> pick(a: 1, b: p))
+}
+`,
+      fn: "C93BNb5PipePick.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93b-p05-id-pick-true",
+      group: "domain",
+      src: `module C93BP05IdPickT
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+fn id(v: a) -> a = v
+fn pick(c: Bool, a: x, b: x) -> x = if c { a } else { b }
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = 1
+  Array.contains([1], id(v: pick(c: true, a: p, b: 1)))
+}
+`,
+      fn: "C93BP05IdPickT.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93b-p05-wrap-rec-pick-false",
+      group: "domain",
+      src: `module C93BP05WrapRecPickF
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+fn pick(c: Bool, a: x, b: x) -> x = if c { a } else { b }
+fn wrap_rec(x: a) -> { v: a } = { v: x }
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = 1
+  Array.contains([{ v: 1 }], wrap_rec(x: pick(c: false, a: 1, b: p)))
+}
+`,
+      fn: "C93BP05WrapRecPickF.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93b-p05-wrap-rec-pick-true",
+      group: "domain",
+      src: `module C93BP05WrapRecPickT
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+fn pick(c: Bool, a: x, b: x) -> x = if c { a } else { b }
+fn wrap_rec(x: a) -> { v: a } = { v: x }
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = 1
+  Array.contains([{ v: 1 }], wrap_rec(x: pick(c: true, a: 1, b: p)))
+}
+`,
+      fn: "C93BP05WrapRecPickT.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93b-p05-wrap-tup-pick-false",
+      group: "domain",
+      src: `module C93BP05WrapTupPickF
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+fn pick(c: Bool, a: x, b: x) -> x = if c { a } else { b }
+fn wrap_tup(x: a) -> (a, Int) = (x, 0)
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = 1
+  Array.contains([(1, 0)], wrap_tup(x: pick(c: false, a: 1, b: p)))
+}
+`,
+      fn: "C93BP05WrapTupPickF.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93b-p05-wrap-arr-pick-false",
+      group: "domain",
+      src: `module C93BP05WrapArrPickF
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+fn pick(c: Bool, a: x, b: x) -> x = if c { a } else { b }
+fn wrap_arr(x: a) -> Array(a) = [x]
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = 1
+  Array.contains([[1]], wrap_arr(x: pick(c: false, a: 1, b: p)))
+}
+`,
+      fn: "C93BP05WrapArrPickF.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93b-p05-id-rec-pick-false",
+      group: "domain",
+      src: `module C93BP05IdRecPickF
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+fn id(v: a) -> a = v
+fn pick(c: Bool, a: x, b: x) -> x = if c { a } else { b }
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = 1
+  Array.contains([{ x: 1 }], id(v: { x: pick(c: false, a: 1, b: p) }))
+}
+`,
+      fn: "C93BP05IdRecPickF.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93b-p05-try-catch-opaque",
+      group: "domain",
+      src: `module C93BP05TryOp
+level L1
+realm shared
+import Core.Array
+pub error E = | Boom
+pub opaque type Pos = Int
+  invariant self > 0
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = 1
+  Array.contains([1], try { fail Boom } catch { Boom => p, })
+}
+`,
+      fn: "C93BP05TryOp.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c93b-nb4-slice-nonlit-1",
+      group: "domain",
+      src: `module C93BNb4Slice1
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Array(D) = {
+  let q = D.from_int(n)
+  let xs = [q + q, q]
+  (Array.slice)(xs, 1, 2)
+}
+`,
+      fn: "C93BNb4Slice1.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c93b-nb4-slice-nonlit-99",
+      group: "domain",
+      src: `module C93BNb4Slice99
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Array(D) = {
+  let q = D.from_int(n)
+  let xs = [q + q, q]
+  (Array.slice)(xs, 99, 100)
+}
+`,
+      fn: "C93BNb4Slice99.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c93b-p06-mixed-lhs-fold",
+      group: "domain",
+      src: `module C93BP06MixLhs
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  if (([1] |> Array.fold(init: (q, q + q), step: fn(a, i) => (q + q, q))), 1) == ((q, q), 1) { 1 } else { 7 }
+}
+`,
+      fn: "C93BP06MixLhs.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
   ];
 }
 

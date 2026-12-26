@@ -10252,15 +10252,14 @@ pub fn bad(r: { x: Int, y: Int }) -> { x: Int, y: Int } = {
     { ok: false, code: "TypeMismatch" },
   );
   add(
-    "unify/c92-rev-tc505051-nested-spread-override-eq-reject",
+    "unify/c92-rev-tc505051-nested-spread-override-eq-ok",
     "unify",
     wrapMod(`
-pub fn bad(r: { x: Int, y: Int }) -> Bool = {
+pub fn ok_eq(r: { x: Int, y: Int }) -> Bool = {
   { ..{ ..r, x: r }, x: 1 } == r
 }
 `),
-    { ok: false, code: "TypeMismatch" },
-    { oracleCheck: false },
+    { ok: true },
   );
   add(
     "domain/c92-rev-tc404040-prefix-sum-by-dec-lit-ok",
@@ -10270,6 +10269,98 @@ import Core.Array
 pub domain Usd = Decimal53(2) in 0.00d..=90_000_000_000_000.00d
 pub export fn f(items: Array(Int)) -> Usd = {
   Array.fold(items, init: 0.00d, invariant (i, acc) => acc <= Array.prefix_sum_by(items, i, fn(x) => 10_000_000_000_000.00d), step: fn(acc, x) => acc)
+}
+`),
+    { ok: true },
+  );
+
+  // Commit 93 (#1479): Neon C92-B1 (fallible imported `pub let` pipe callee type),
+  // C92-B8 #1/#2 (hint_only spread override, direct Array.len reject with user `pub let len`),
+  // Astra P0.7 + Neon C92-B7 (partial ret_subst on Adt/Struct and pipe LHS, NOT paren fc calls).
+  add(
+    "unify/c93-neon-b8-spread-override-eq-ok",
+    "unify",
+    wrapMod(`
+pub fn ok_eq() -> Bool = {
+  let r = { x: 1, y: 2 }
+  { ..r, x: "hi" } == { x: "hi", y: 2 }
+}
+`),
+    { ok: true },
+  );
+  cases.push({
+    id: "stdlib/c93-neon-b8-direct-array-let-len-reject",
+    group: "stdlib",
+    files: {
+      "src/Array.tt": `module Array\nlevel L0\npub let len: fn(Array(Int)) -> Int = fn(xs) => 999\n`,
+      "src/Main.tt": `module Main\nlevel L0\nimport Array\nimport Core.Array\npub export fn main() -> Int = Array.len([1, 2])\n`,
+    },
+    oracleCheck: true,
+    expected: { ok: false, code: "UnknownField" },
+  });
+  cases.push({
+    id: "stdlib/c93-neon-b1-pipe-fallible-let-closure-ok",
+    group: "stdlib",
+    files: {
+      "src/Foo.tt": `module Foo\nlevel L3\npub error E = | Boom\npub let f: fn(Int) -> Int fails E = fn(x) => { if x == 0 { fail E.Boom } else { x } }\n`,
+      "src/Main.tt": `module Main\nlevel L3\nimport Foo\npub export fn main(n: Int) -> Int = try { n |> Foo.f() } catch { Boom => 99 }\n`,
+    },
+    oracleCheck: true,
+    expected: { ok: true },
+  });
+  add(
+    "opaque/c93-astra-p07-fstp-adt-contains-reject",
+    "opaque",
+    wrapMod(`
+import Core.Array
+pub opaque type Pos = Int invariant self > 0
+pub type Pair(x, y) = | Pair(x, y)
+fn fstp(t: Pair(x, y)) -> x = match t { Pair.Pair(a, _) => a }
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = 1
+  Array.contains([n], fstp(t: Pair.Pair(p, 1)))
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "opaque/c93-neon-b7-pipe-fst2-contains-reject",
+    "opaque",
+    wrapMod(`
+import Core.Array
+pub opaque type Pos = Int invariant self > 0
+fn fst2(t: (x, y)) -> x = t.0
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = 1
+  Array.contains([n], (p, 1) |> fst2())
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "opaque/c93-neon-b7-pipe-bare-fst2-contains-reject",
+    "opaque",
+    wrapMod(`
+import Core.Array
+pub opaque type Pos = Int invariant self > 0
+fn fst2(t: (x, y)) -> x = t.0
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = 1
+  Array.contains([n], (p, 1) |> fst2)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "opaque/c93-neon-b7-paren-fc-fst2-contains-ok",
+    "opaque",
+    wrapMod(`
+import Core.Array
+pub opaque type Pos = Int invariant self > 0
+fn fst2(t: (x, y)) -> x = t.0
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = 1
+  Array.contains([n], (fst2)((p, 1)))
 }
 `),
     { ok: true },
