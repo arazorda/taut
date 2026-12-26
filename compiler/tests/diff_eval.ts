@@ -7128,6 +7128,454 @@ pub export fn main(n: Int) -> Int = {
       expectStatus: "trap",
       expectTrapKind: "DivByZero",
     },
+    // =========================================================================
+    // Commit 85 (`#1258`): Neon B3/B4/B6, Opus B3/B4/B5 (all 7 rows), Astra §3-§4
+    // =========================================================================
+    {
+      id: "domain/c85-neon-b3a-slice-direct-oob",
+      group: "domain",
+      src: `module C85B3aSliceDir
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _xs: Array(D) = Array.slice([q + q, q], start: 1, end: 2)
+  1
+}
+`,
+      fn: "C85B3aSliceDir.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c85-neon-b3a-slice-pipe-oob",
+      group: "domain",
+      src: `module C85B3aSlicePipe
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _xs: Array(D) = [q + q, q] |> Array.slice(start: 1, end: 2)
+  1
+}
+`,
+      fn: "C85B3aSlicePipe.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c85-neon-b3b-slice-start-div0-order",
+      group: "domain",
+      src: `module C85B3bSliceStart
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _xs: Array(D) = Array.slice([q + q, q], start: 1 / (n - n), end: 2)
+  1
+}
+`,
+      fn: "C85B3bSliceStart.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c85-neon-b4-dot-push-oob",
+      group: "domain",
+      src: `module C85B4DotPushOob
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _xs: Array(D) = Array.build(fn(b) => {
+    b.push(q + q)
+    let _ = 1 / (n - n)
+  })
+  1
+}
+`,
+      fn: "C85B4DotPushOob.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c85-neon-b4-dot-push-tup-div0",
+      group: "domain",
+      src: `module C85B4DotPushTup
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _xs: Array((D, Int)) = Array.build(fn(b) => b.push((q + q, 1 / (n - n))))
+  1
+}
+`,
+      fn: "C85B4DotPushTup.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c85-neon-b4-rec-b-push-oob",
+      group: "domain",
+      src: `module C85B4RecBPush
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _xs: Array(D) = Array.build(fn(b) => {
+    let r = { b: b }
+    (r.b).push(q + q)
+    let _ = 1 / (n - n)
+  })
+  1
+}
+`,
+      fn: "C85B4RecBPush.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c85-neon-b4-struct-b-push-oob",
+      group: "domain",
+      src: `module C85B4StructBPush
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub struct Holder { b: ArrayBuilder(D) }
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _xs: Array(D) = Array.build(fn(b) => {
+    let h = Holder { b: b }
+    h.b.push(q + q)
+    let _ = 1 / (n - n)
+  })
+  1
+}
+`,
+      fn: "C85B4StructBPush.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "array/c85-neon-b6-map-arr-len",
+      group: "array",
+      src: `module C85B6MapArrLen
+level L1
+realm shared
+import Core.Array
+pub export fn main(n: Int) -> Int = {
+  let ls = Array.map([[1, 2], [n]], Array.len)
+  Array.get(ls, 0) + Array.get(ls, 1)
+}
+`,
+      fn: "C85B6MapArrLen.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "array/c85-neon-b6-let-f-arr-len",
+      group: "array",
+      src: `module C85B6LetFArrLen
+level L1
+realm shared
+import Core.Array
+pub export fn main(n: Int) -> Int = {
+  let f: fn(Array(Int)) -> Int = Array.len
+  f([1, 2, n])
+}
+`,
+      fn: "C85B6LetFArrLen.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "array/c85-neon-b6-let-arr-push",
+      group: "array",
+      src: `module C85B6LetArrPush
+level L1
+realm shared
+import Core.Array
+pub export fn main(n: Int) -> Int = {
+  let _xs = Array.push
+  1
+}
+`,
+      fn: "C85B6LetArrPush.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c85-opus-b3-fold-init-oob",
+      group: "domain",
+      src: `module C85OpusB3FoldInit
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+fn tk(v: D) -> Int = 7
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  tk(v: Array.fold([1], init: q + q, step: fn(acc, x) => q))
+}
+`,
+      fn: "C85OpusB3FoldInit.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "patterns/c85-opus-b4-rec-var-if",
+      group: "patterns",
+      src: `module C85OpusB4RecVarIf
+level L1
+realm shared
+pub type A = | R { x: Int } | Z
+pub type B = | R { x: Int } | Z
+pub export fn main(n: Int) -> Int = {
+  let y = if n > 9 { B.Z } else { R { x: n } }
+  match y {
+    B.R { x } => x,
+    B.Z => 0,
+  }
+}
+`,
+      fn: "C85OpusB4RecVarIf.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c85-opus-b5-row1-pipe-fold-init",
+      group: "domain",
+      src: `module C85OpusB5R1
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 1..=10
+pub export fn main(n: Int) -> Int = {
+  let q: D = D.from_int(n)
+  let r = { a: q, b: 1 }
+  let _ = ([1] |> Array.fold(init: { ..r, a: q + q }, step: fn(acc, x) => r), 1)
+  1
+}
+`,
+      fn: "C85OpusB5R1.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c85-opus-b5-row2-unann-push",
+      group: "domain",
+      src: `module C85OpusB5R2
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 1..=10
+pub export fn main(n: Int) -> Int = {
+  let q: D = D.from_int(n)
+  let r = { a: q, b: 1 }
+  let _x = Array.build(fn(k) => ArrayBuilder.push(k, { ..r, a: q + q }))
+  1
+}
+`,
+      fn: "C85OpusB5R2.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c85-opus-b5-row3-catch-rc",
+      group: "domain",
+      src: `module C85OpusB5R3
+level L1
+realm shared
+pub domain D = Int in 1..=10
+pub error E = | Boom
+pub struct RC { v: (D, Int) }
+fn may(n: Int) -> Int fails { E } = { if n > 0 { fail Boom } else { n } }
+pub export fn main(n: Int) -> Int = {
+  let q: D = D.from_int(n)
+  let _ = try { RC { v: (D.from_int(may(n: n)?), 1) } } catch { Boom => RC { v: (q + q, 1 / (n - n)) }, }
+  1
+}
+`,
+      fn: "C85OpusB5R3.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c85-opus-b5-row4-box-spread",
+      group: "domain",
+      src: `module C85OpusB5R4
+level L1
+realm shared
+pub domain D = Int in 1..=10
+pub struct Box(a) { val: a }
+pub export fn main(n: Int) -> Int = {
+  let q: D = D.from_int(n)
+  let _ = (Box { ..Box { val: (q, 1) }, val: (q + q, 1 / (n - n)) }, 1)
+  1
+}
+`,
+      fn: "C85OpusB5R4.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c85-opus-b5-row5-arr-push-lit",
+      group: "domain",
+      src: `module C85OpusB5R5
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 1..=10
+pub export fn main(n: Int) -> Int = {
+  let q: D = D.from_int(n)
+  let _x: Array(Array(D)) = Array.build(fn(k) => ArrayBuilder.push(k, [q + q, D.from_int(1 / (n - n))]))
+  1
+}
+`,
+      fn: "C85OpusB5R5.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c85-opus-b5-row6-map-tup",
+      group: "domain",
+      src: `module C85OpusB5R6
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 1..=10
+pub export fn main(n: Int) -> Array((D, Int)) = {
+  let q: D = D.from_int(n)
+  Array.map([1], fn(k) => (q + q, 1 / (n - n)))
+}
+`,
+      fn: "C85OpusB5R6.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c85-opus-b5-row7-fold-step",
+      group: "domain",
+      src: `module C85OpusB5R7
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 1..=10
+pub export fn main(n: Int) -> Int = {
+  let q: D = D.from_int(n)
+  let _ = (Array.fold([1], init: (q, 1), step: fn(acc, x) => (q + q, 1 / (n - n))), 1)
+  1
+}
+`,
+      fn: "C85OpusB5R7.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c85-astra-reset-rec-spread",
+      group: "domain",
+      src: `module C85AstraResetSpread
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn reset(r: { x: D }) -> { x: Int } = { { ..r, x: 99 } }
+pub export fn main(n: Int) -> Int = {
+  let r = { x: D.from_int(n) }
+  reset(r: r).x
+}
+`,
+      fn: "C85AstraResetSpread.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c85-astra-rc-spread-arr-get-div0",
+      group: "domain",
+      src: `module C85AstraRcSpread
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub struct RC { v: (D, Int) }
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let rc = RC { v: (q, 1) }
+  let _z: RC = Array.get([RC { ..rc, v: (q + q, 1 / (n - n)) }, rc], 1)
+  1
+}
+`,
+      fn: "C85AstraRcSpread.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c85-astra-id-if-map-div0",
+      group: "domain",
+      src: `module C85AstraIdIfMap
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _z: Array(D) = id(v: if n > 0 { Array.map([n, 0], fn(i) => if i == 0 { q / (q - q) } else { q + q }) } else { [q] })
+  1
+}
+`,
+      fn: "C85AstraIdIfMap.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c85-astra-opaque-rec-map-ok7",
+      group: "domain",
+      src: `module C85AstraOpRecMap
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let p: Pos = n
+  let _z: Array({ x: Int }) = id(v: Array.map([n], fn(i) => if n > 0 { { x: p } } else { { x: 0 - n } }))
+  7
+}
+`,
+      fn: "C85AstraOpRecMap.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
   ];
 }
 

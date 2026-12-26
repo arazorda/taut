@@ -4735,6 +4735,204 @@ void bad; void badN;
     }
   }
 
+  // =========================================================================
+  // Section BV: Commit 85 (#1238–#1259) Neon B1–B6, Opus B2–B5, Astra §3–§4
+  // =========================================================================
+  const C85_3WAY: Array<[string, string, number]> = [
+    // B1 / Opus B2: TryCatch SSOT (`try_err_tys`) & `ErrorSet` dispatch.
+    [
+      "c1259/b1a-errorset-collider",
+      `module BV01\nlevel L1\nrealm shared\npub error E0 = | Bad(Text)\npub error E1 = | Bad(Int)\nfn f(n: Int) -> Int fails { E1 } = { if n > 0 { fail E1.Bad(7) } else { n } }\nfn wrap(n: Int) -> Int = {\n  try {\n    f(n: n)?\n  } catch {\n    E1.Bad(x) => x,\n  }\n}\npub export fn main(n: Int) -> Int = wrap(n: n)\n`,
+      6,
+    ],
+    [
+      "c1259/b1b-field-tail",
+      `module BV02\nlevel L1\nrealm shared\npub error E0 = | Bad\npub error E1 = | Bad\npub struct S { x: Int }\nfn mk(n: Int) -> S fails { E1 } = { if n > 0 { fail E1.Bad } else { S { x: n } } }\npub export fn main(n: Int) -> Int = {\n  try {\n    (mk(n: n)?).x\n  } catch {\n    Bad => 7,\n  }\n}\n`,
+      6,
+    ],
+    [
+      "c1259/b1b-field-expr",
+      `module BV03\nlevel L1\nrealm shared\npub error E0 = | Bad\npub error E1 = | Bad\npub struct S { x: Int }\nfn mk(n: Int) -> S fails { E1 } = { if n > 0 { fail E1.Bad } else { S { x: n } } }\npub export fn main(n: Int) -> Int = {\n  try {\n    let _r = (mk(n: n)?).x\n    9\n  } catch {\n    Bad => 7,\n  }\n}\n`,
+      6,
+    ],
+    [
+      "c1259/b1c-closure-cb",
+      `module BV04\nlevel L1\nrealm shared\npub error E0 = | Bad\npub error E1 = | Bad\nfn f(n: Int) -> Int fails { E1 } = { if n > 0 { fail E1.Bad } else { n } }\nfn run_cb(cb: fn() -> Int fails { E1 }) -> Int = { try { cb()? } catch { Bad => 7, } }\npub export fn main(n: Int) -> Int = run_cb(cb: fn() => f(n: n)?)\n`,
+      6,
+    ],
+    [
+      "c1259/b1d-pipe-f",
+      `module BV05\nlevel L1\nrealm shared\npub error E0 = | Bad\npub error E1 = | Bad\nfn f(n: Int) -> Int fails { E1 } = { if n > 0 { fail E1.Bad } else { n } }\npub export fn main(n: Int) -> Int = {\n  try {\n    (n |> f())?\n  } catch {\n    Bad => 7,\n  }\n}\n`,
+      6,
+    ],
+    [
+      "c1259/b2-tuple-proj",
+      `module BV07\nlevel L1\nrealm shared\npub error E = | Bad\nfn f(n: Int) -> (Int, Int) fails { E } = { if n > 0 { fail E.Bad } else { (n, 9) } }\npub export fn main(n: Int) -> Int = {\n  try { f(n: n)?.0 } catch { Bad => 7, }\n}\n`,
+      6,
+    ],
+    [
+      "c1259/b2-struct-field",
+      `module BV08\nlevel L1\nrealm shared\npub error E = | Bad\npub struct S { x: Int }\nfn f(n: Int) -> Int fails { E } = { if n > 0 { fail E.Bad } else { n } }\npub export fn main(n: Int) -> Int = {\n  try { (S { x: f(n: n)? }).x } catch { Bad => 7, }\n}\n`,
+      6,
+    ],
+    [
+      "c1259/b2-let-fn",
+      `module BV09\nlevel L1\nrealm shared\npub error E = | Bad\nfn f(n: Int) -> Int fails { E } = { if n > 0 { fail E.Bad } else { n } }\npub export fn main(n: Int) -> Int = {\n  let h = f\n  try { h(n)? } catch { Bad => 7, }\n}\n`,
+      6,
+    ],
+    // B3: Array.slice pre-slice narrowing.
+    [
+      "c1259/b3-slice-dir-oob",
+      `module BV10\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _x: Array(D) = Array.slice([q + q, q], start: 1, end: 2)\n  7\n}\n`,
+      6,
+    ],
+    [
+      "c1259/b3-slice-pipe-oob",
+      `module BV11\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _x: Array(D) = [q + q, q] |> Array.slice(start: 1, end: 2)\n  7\n}\n`,
+      6,
+    ],
+    [
+      "c1259/b3-slice-idx-div0-oob",
+      `module BV12\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _x: Array(D) = Array.slice([q + q, q], start: 1 / (n - n), end: 2)\n  7\n}\n`,
+      6,
+    ],
+    // B4: arbitrary ArrayBuilder receivers.
+    [
+      "c1259/b4-b-push-oob",
+      `module BV13\nlevel L1\nrealm shared\nimport Core.Array\nimport Core.ArrayBuilder\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _xs: Array(D) = Array.build(fn(b) => { b.push(q + q)\n    let _ = 1 / (n - n)\n    () })\n  7\n}\n`,
+      6,
+    ],
+    [
+      "c1259/b4-rb-push-oob",
+      `module BV14\nlevel L1\nrealm shared\nimport Core.Array\nimport Core.ArrayBuilder\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _xs: Array(D) = Array.build(fn(b) => { let r = { b: b }\n    (r.b).push(q + q)\n    let _ = 1 / (n - n)\n    () })\n  7\n}\n`,
+      6,
+    ],
+    [
+      "c1259/b4-hb-push-oob",
+      `module BV15\nlevel L1\nrealm shared\nimport Core.Array\nimport Core.ArrayBuilder\npub domain D = Int in 0..=10\npub struct H(a) { b: ArrayBuilder(a) }\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _xs: Array(D) = Array.build(fn(b) => { let h = H { b: b }\n    h.b.push(q + q)\n    let _ = 1 / (n - n)\n    () })\n  7\n}\n`,
+      6,
+    ],
+    // B6: first-class Array.* builtins.
+    [
+      "c1259/b6-map-arr-len",
+      `module BV16\nlevel L1\nrealm shared\nimport Core.Array\npub export fn main(n: Int) -> Int = {\n  let xs = Array.map([[1, 2], [n]], Array.len)\n  Array.get(xs, 0)\n}\n`,
+      6,
+    ],
+    [
+      "c1259/b6-let-arr-len",
+      `module BV17\nlevel L1\nrealm shared\nimport Core.Array\npub export fn main(n: Int) -> Int = {\n  let f: fn(Array(Int)) -> Int = Array.len\n  f([1, 2, n])\n}\n`,
+      6,
+    ],
+    [
+      "c1259/b6-let-arr-push",
+      `module BV18\nlevel L1\nrealm shared\nimport Core.Array\npub export fn main(n: Int) -> Int = {\n  let _xs = Array.push\n  1\n}\n`,
+      6,
+    ],
+    // Opus B3: Array.fold init: domain check.
+    [
+      "c1259/opus-b3-fold-init-arg",
+      `module BV19\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\nfn tk(v: D) -> Int = 7\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  tk(v: Array.fold([1], init: q + q, step: fn(acc, x) => q))\n}\n`,
+      6,
+    ],
+    // Opus B4: V4 for record variants in unannotated if.
+    [
+      "c1259/opus-b4-recvar-if",
+      `module BV20\nlevel L1\nrealm shared\npub type A = | R { x: Int } | Z\npub type B = | R { x: Int } | Z\npub export fn main(n: Int) -> Int = {\n  let y = if n > 9 { B.Z } else { R { x: n } }\n  match y { B.R { x } => x, B.Z => 0, }\n}\n`,
+      6,
+    ],
+    // Opus B5: all 7 rows.
+    [
+      "c1259/b5-row1-pipe-fold-init",
+      `module BV21\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let _x = ([1] |> Array.fold(init: { ..r, a: q + q }, step: fn(acc, x) => acc), 1)\n  7\n}\n`,
+      6,
+    ],
+    [
+      "c1259/b5-row2-unann-push",
+      `module BV22\nlevel L1\nrealm shared\nimport Core.Array\nimport Core.ArrayBuilder\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let _xs = Array.build(fn(k) => ArrayBuilder.push(k, { ..r, a: q + q }))\n  7\n}\n`,
+      6,
+    ],
+    [
+      "c1259/b5-row3-catch-rc",
+      `module BV23\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub struct RC { v: (D, Int) }\npub error E = | Boom\nfn may(n: Int) -> Int fails { E } = { if n == 6 { fail E.Boom } else { n } }\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _x = try { RC { v: (D.from_int(may(n: n)?), 1) } } catch { Boom => RC { v: (q + q, 1 / (n - n)) }, }\n  7\n}\n`,
+      6,
+    ],
+    [
+      "c1259/b5-row4-box-spread",
+      `module BV24\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub struct Box(a) { val: a }\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _x = (Box { ..Box { val: (q, 1) }, val: (q + q, 1 / (n - n)) }, 1)\n  7\n}\n`,
+      6,
+    ],
+    [
+      "c1259/b5-row5-arr-push-lit",
+      `module BV25\nlevel L1\nrealm shared\nimport Core.Array\nimport Core.ArrayBuilder\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _xs: Array(Array(D)) = Array.build(fn(k) => ArrayBuilder.push(k, [q + q, D.from_int(1 / (n - n))]))\n  7\n}\n`,
+      6,
+    ],
+    [
+      "c1259/b5-row6-ret-map-tup",
+      `module BV26\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\nfn ret(q: D, n: Int) -> Array((D, Int)) = Array.map([1], fn(k) => (q + q, 1 / (n - n)))\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _x = ret(q: q, n: n)\n  7\n}\n`,
+      6,
+    ],
+    [
+      "c1259/b5-row7-fold-step-tup",
+      `module BV27\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let p = (Array.fold([1], init: (q, 1), step: fn(acc, x) => (q + q, 1 / (n - n))), 1)\n  p.1\n}\n`,
+      6,
+    ],
+    // Astra §3–§4: record spread override, struct spread eval order, nested/generic Array.map, opaque record callback.
+    [
+      "c1259/astra-rec-spread-reset",
+      `module BV28\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\nfn reset(r: { x: D }) -> { x: Int } = { { ..r, x: 99 } }\npub export fn main(n: Int) -> Int = {\n  let r = { x: D.from_int(n) }\n  reset(r: r).x\n}\n`,
+      6,
+    ],
+    [
+      "c1259/astra-struct-spread-arrget",
+      `module BV29\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub struct RC { v: (D, Int) }\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let rc = RC { v: (q, 1) }\n  let _z: RC = Array.get([RC { ..rc, v: (q + q, 1 / (n - n)) }, rc], 1)\n  7\n}\n`,
+      6,
+    ],
+    [
+      "c1259/astra-map-if-id",
+      `module BV30\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _z: Array(D) = id(v: if n > 0 { Array.map([n, 0], fn(i) => if i == 0 { q / (q - q) } else { q + q }) } else { [q] })\n  7\n}\n`,
+      6,
+    ],
+    [
+      "c1259/astra-map-nested-id",
+      `module BV31\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _z: Array(Array(D)) = id(v: Array.map([1], fn(_) => Array.map([n, 0], fn(i) => if i == 0 { q / (q - q) } else { q + q })))\n  7\n}\n`,
+      6,
+    ],
+    [
+      "c1259/astra-opaque-rec-map",
+      `module BV32\nlevel L1\nrealm shared\nimport Core.Array\npub opaque type P = Int\n  invariant self > 0\nfn mk_p(n: Int) -> P = n\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = {\n  let p = mk_p(n: n)\n  let _z: Array({ x: Int }) = id(v: Array.map([n], fn(i) => if n > 0 { { x: p } } else { { x: 0 - n } }))\n  7\n}\n`,
+      6,
+    ],
+  ];
+  for (const [id, src, arg] of C85_3WAY) {
+    for (const specs of [false, true]) {
+      const tag = specs ? "specs" : "default";
+      add(`${id}-${tag}`, (b) => run3WayCase(b, `${id}-${tag}`, src, "main", [vInt(arg)], { isExport: true, specs }));
+    }
+  }
+  // Phase 1 extension (`Core.Array.try_map`) — 2-way `taut_interp` vs `taut_js` (`B1e`).
+  const b1eTryMapSrc = `module BV06\nlevel L1\nrealm shared\nimport Core.Array\npub error E0 = | Bad\npub error E1 = | Bad\nfn f(x: Int) -> Int fails { E1 } = { if x > 0 { fail E1.Bad } else { x } }\npub export fn main(n: Int) -> Int = {\n  let xs = try {\n    Array.try_map([n], f)?\n  } catch {\n    Bad => [7],\n  }\n  Array.get(xs, 0)\n}\n`;
+  for (const specs of [false, true]) {
+    const tag = specs ? "specs" : "default";
+    add(`c1259/b1e-try-map-${tag}`, async (b) => {
+      const projDir = makeTempDir(`c1259-b1e-${tag}-`);
+      writeFileSync(join(projDir, "taut.toml"), `[project]\nname = "b1e"\n`);
+      mkdirSync(join(projDir, "src"), { recursive: true });
+      writeFileSync(join(projDir, "src", "BV06.tt"), b1eTryMapSrc);
+      const ir = runTautc(b, ["__diff-eval", projDir, "--fn", "BV06.main", "--args", JSON.stringify([oracleToTagged(vInt(6))]), ...(specs ? [] : ["--no-contracts"])], undefined);
+      assertEq(ir.status, 0, `b1e-try-map-${tag}: __diff-eval failed: ${ir.stderr || ir.stdout}`);
+      const ij = JSON.parse(ir.stdout.trim()) as EvalOutcome;
+      assertEq(ij.status, "ok", `b1e-try-map-${tag}: interp expected ok, got ${ir.stdout.trim()}`);
+      assertEq(JSON.stringify(ij.value), JSON.stringify(oracleToTagged(vInt(7))), `b1e-try-map-${tag}: interp expected 7`);
+      const outDir = makeTempDir(`c1259-b1e-js-${tag}-`);
+      const br = runTautc(b, ["build", "--js", "--no-cache", ...(specs ? ["--runtime-check-specs"] : []), projDir, "--out", outDir], undefined);
+      assertEq(br.status, 0, `b1e-try-map-${tag}: build --js failed: ${br.stderr || br.stdout}`);
+      const jm = (await import(pathToFileURL(join(outDir, "BV06.mjs")).href)) as Record<string, (...a: unknown[]) => { ok: boolean; value: unknown }>;
+      const jr = jm.main!(6);
+      assertEq(jr.ok, true, `b1e-try-map-${tag}: JS expected ok`);
+      assertEq(jr.value, 7, `b1e-try-map-${tag}: JS expected 7`);
+    });
+  }
+
   return cases;
 }
 

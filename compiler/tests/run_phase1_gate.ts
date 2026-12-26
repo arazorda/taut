@@ -7,7 +7,7 @@
  *   1. `blood check --all-errors`, `blood test`, `blood test --asan`, `blood test --ubsan`
  *   2. Release build (`blood build --release --opt 3 --lto thin taut_driver.main -o /tmp/tautc_phase1_gate`),
  *      verifying binary size <= 8 MiB, libc-only dynamic linkage (`otool -L` / `ldd`), and peak RSS
- *   3. ALL 17 differential & fuzz suites on BOTH Bun 1.4.5 AND Node v26.15.1
+ *   3. ALL 18 differential & fuzz suites on BOTH Bun 1.4.5 AND Node v26.15.1
  *   4. `bench_js_v1.ts` on BOTH Bun 1.4.5 (JSC) AND Node v26.15.1 (V8) (12/12 <= 2.00x)
  *   5. Always removes `/tmp/tautc_phase1_gate` on exit
  *
@@ -60,6 +60,7 @@ const DIFF_SUITES: SuiteSpec[] = [
   { id: "diff_js_core", file: "diff_js_core.ts" },
   { id: "diff_js_boundary", file: "diff_js_boundary.ts" },
   { id: "diff_gate2_probes", file: "diff_gate2_probes.ts" },
+  { id: "diff_matrix", file: "diff_matrix.ts" },
   { id: "fuzz_typecheck", file: "fuzz_typecheck.ts", extraArgs: ["--mutants", "12000", "--seed", "4174196"] },
   { id: "fuzz_codegen", file: "fuzz_codegen.ts", extraArgs: ["--seed", "42", "--programs", "500"] },
   { id: "fuzz_codegen_nospecs", file: "fuzz_codegen.ts", extraArgs: ["--seed", "42", "--programs", "500", "--no-specs"] },
@@ -118,6 +119,7 @@ function summarizeSuiteJson(stdout: string): string {
   try {
     const j = JSON.parse(candidate) as Record<string, unknown>;
     if ("totalCases" in j && "status" in j) return `${j.status} (${j.totalCases} cases)`;
+    if ("totalChecks" in j && "totalFailures" in j) return `${j.status} (${j.totalChecks} checks, ${j.totalFailures} fail)`;
     if ("totalTests" in j && "status" in j) return `${j.status} (${j.totalTests} tests)`;
     if ("tested" in j && "discrepancies" in j) return `${j.status} (${j.tested} tested, ${j.discrepancies} disc)`;
     if ("mutated" in j && "unsound" in j) {
@@ -248,7 +250,7 @@ function main(): void {
       throw new Error("Release build failed; aborting remaining suites");
     }
 
-    // 3. All 17 differential & fuzz suites on BOTH Bun and Node v26
+    // 3. All 18 differential & fuzz suites on BOTH Bun and Node v26
     for (const rt of ["bun", "node"] as const) {
       const rtPrefix = rt === "bun" ? ["run"] : [];
       for (const s of DIFF_SUITES) {

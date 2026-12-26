@@ -1526,6 +1526,9 @@ fn check_builtin_call(
             }
             let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
             let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
+            if a0.kind == 1u8 || a1.kind == 1u8 {
+                ctx.diag("ArityMismatch", sp, "ArrayBuilder.push expects 2 positional arguments")
+            }
             let tb: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
             let elem: TypeId = match ctx.env.pool.kind(tb) {
                 TypeKind.ArrayBuilder { elem, reg: _ } => elem,
@@ -1538,8 +1541,12 @@ fn check_builtin_call(
                 TypeKind.ArrayBuilder { elem: _, reg } => reg,
                 _ => 0u32,
             }
-            let tv: TypeId = check_expr(mut ctx, a1.value, elem)
             let is_infer_elem_q: bool = match ctx.env.pool.kind(elem) { TypeKind.TypeVar { id: _, is_infer } => is_infer, _ => false }
+            let item_hint_q: TypeId = if is_infer_elem_q { TypeId { raw: NO_TYPE } } else { unnarrow_hint_ty(mut ctx.env.pool, elem) }
+            let prev_ho_q: bool = ctx.hint_only
+            ctx.hint_only = is_infer_elem_q
+            let tv: TypeId = check_expr(mut ctx, a1.value, item_hint_q)
+            ctx.hint_only = prev_ho_q
             if !is_infer_elem_q {
                 let _ = ctx.check_assign(elem, tv, sp, "push")
             }
@@ -1588,7 +1595,19 @@ fn check_builtin_call(
                 return Option.Some(TY_INT)
             }
             let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
-            let _ = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+            if a0.kind == 1u8 {
+                ctx.diag("ArityMismatch", sp, "ArrayBuilder.len expects 1 positional argument")
+            }
+            let tb: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+            match ctx.env.pool.kind(tb) {
+                TypeKind.ArrayBuilder { .. } => {},
+                TypeKind.Never => {},
+                TypeKind.ErrorTy => {},
+                _ => {
+                    let s0: str = format_type(ctx.env.pool, ctx.env.interner, tb)
+                    ctx.diag("TypeMismatch", a0.span, "ArrayBuilder.len expects ArrayBuilder, got '${s0}'")
+                },
+            }
             return Option.Some(TY_INT)
         }
     }
@@ -1603,26 +1622,11 @@ fn check_builtin_call(
             let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
             let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
             let t0: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
-            let t1: TypeId = check_expr(mut ctx, a1.value, TypeId { raw: NO_TYPE })
+            let n_exp_m1: TypeId = if is_decimal_big_ty(ctx.env.pool, t0) { TY_BIGINT } else { TY_INT }
+            let t1: TypeId = check_expr(mut ctx, a1.value, n_exp_m1)
             if !is_integer_ty(ctx.env.pool, t1) && ctx.env.pool.kind(t1) != TypeKind.Never {
                 let s1: str = format_type(ctx.env.pool, ctx.env.interner, t1)
                 ctx.diag("TypeMismatch", a1.span, "Decimal.mul_int expects integer multiplier, got '${s1}'")
-            } else {
-                let is_ctrl_m1: bool = match ctx.ast.exprs[unwrap_paren_expr(ctx.ast, a1.value).to_u64()].kind {
-                    taut_syntax.ExprKind.Block { .. } => true,
-                    taut_syntax.ExprKind.If { .. } => true,
-                    taut_syntax.ExprKind.Match { .. } => true,
-                    _ => false,
-                }
-                if is_ctrl_m1 {
-                    match ctx.env.pool.kind(t1) {
-                        TypeKind.Domain { .. } => {
-                            let s1: str = format_type(ctx.env.pool, ctx.env.interner, t1)
-                            ctx.diag("DomainMismatch", a1.span, "Cannot implicitly convert domain '${s1}' to 'Int'")
-                        },
-                        _ => {},
-                    }
-                }
             }
             match decimal_scale_of(ctx.env.pool, t0) {
                 Option.Some(sc) => {
@@ -2150,6 +2154,63 @@ fn check_deferred_cb_param(
     }
 }
 
+fn ty_has_any_domain_rec(pool: TypePool, t: TypeId, mut seen: std.Set<u32>) -> bool {
+    if t.raw == NO_TYPE || seen.contains(t.raw) { return false }
+    let _ = seen.insert(t.raw)
+    match pool.kind(t) {
+        TypeKind.Domain { .. } => true,
+        TypeKind.Array { elem } => ty_has_any_domain_rec(pool, elem, mut seen),
+        TypeKind.ArrayBuilder { elem, .. } => ty_has_any_domain_rec(pool, elem, mut seen),
+        TypeKind.Secret { inner } => ty_has_any_domain_rec(pool, inner, mut seen),
+        TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if ty_has_any_domain_rec(pool, pool.id_at(elems, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                if ty_has_any_domain_rec(pool, pool.field_at(fields, i).ty, mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Struct { def: _, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_has_any_domain_rec(pool, pool.id_at(args, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Adt { def: _, args, is_open: _ } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_has_any_domain_rec(pool, pool.id_at(args, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Opaque { def: _, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_has_any_domain_rec(pool, pool.id_at(args, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+fn ty_has_any_domain(pool: TypePool, t: TypeId) -> bool {
+    let seen: std.Set<u32> = std.Set.new()
+    ty_has_any_domain_rec(pool, t, mut seen)
+}
+
 fn check_callback_1(
     mut ctx: CheckCtx,
     expr_id: u32,
@@ -2167,11 +2228,29 @@ fn check_callback_1(
             }
             ctx.push_scope()
             let lp0: view taut_syntax.LambdaParam = ctx.ast.lambda_params[params.start.to_u64()]
+            let eff_p0_ty: TypeId = p0_ty
             if lp0.ty != taut_syntax.NO_ID && p0_ty.raw != NO_TYPE {
                 let ann0: TypeId = resolve_local_ty(mut ctx, lp0.ty)
                 let _ = ctx.check_assign(ann0, p0_ty, lp0.span, reason)
+                if reason == "build" {
+                    match ctx.env.pool.kind(ann0) {
+                        TypeKind.ArrayBuilder { elem: ae, reg: _ } => {
+                            match ctx.env.pool.kind(p0_ty) {
+                                TypeKind.ArrayBuilder { elem: _, reg: br } => {
+                                    let ae_inf: bool = match ctx.env.pool.kind(ae) { TypeKind.TypeVar { is_infer: i, .. } => i, _ => false }
+                                    if !ae_inf && br > 0u32 {
+                                        ctx.builder_elem_tys.insert(br, ae.raw)
+                                        eff_p0_ty = ctx.env.pool.mk_array_builder(ae, br)
+                                    }
+                                },
+                                _ => {},
+                            }
+                        },
+                        _ => {},
+                    }
+                }
             }
-            ctx.bind_local(ctx.ast.idents[lp0.name.to_u64()].name, p0_ty, lp0.span)
+            ctx.bind_local(ctx.ast.idents[lp0.name.to_u64()].name, eff_p0_ty, lp0.span)
             let has_ret_ann: bool = ret != taut_syntax.NO_ID
             let r_ann: TypeId = if has_ret_ann { resolve_local_ty(mut ctx, ret) } else { TypeId { raw: NO_TYPE } }
             let eff_ret_hint: TypeId = if has_ret_ann { r_ann } else { ret_hint }
@@ -2429,7 +2508,7 @@ fn check_array_map(
                 ctx.collect_try_errors = true
                 ctx.try_body_errors = Vec.new()
                 let diags_before_lam: u64 = ctx.env.diagnostics.len()
-                let elem_allow_ho_m: bool = elem_ret_hint.raw != NO_TYPE && (ctx.env.pool.kind(elem_ret_hint) is TypeKind.Record { .. })
+                let elem_allow_ho_m: bool = elem_ret_hint.raw != NO_TYPE && (ctx.env.pool.kind(elem_ret_hint) is TypeKind.Record { .. }) && ty_has_any_domain(ctx.env.pool, elem_ret_hint)
                 let prev_ho_m1: bool = ctx.hint_only
                 ctx.hint_only = map_hint_only && elem_allow_ho_m
                 let rt_l: TypeId = check_callback_1(mut ctx, cb_unwrapped, elem_ty, elem_ret_hint, sp, "map")
@@ -2443,7 +2522,7 @@ fn check_array_map(
                 check_try_map_err_defs(mut ctx, lam_errs.view_of(), direct_try_map, prev_tc_map, prev_fdefs_map.view_of(), lam_had_diags, sp)
                 rt_l
             } else {
-                let elem_allow_ho_m2: bool = elem_ret_hint.raw != NO_TYPE && (ctx.env.pool.kind(elem_ret_hint) is TypeKind.Record { .. })
+                let elem_allow_ho_m2: bool = elem_ret_hint.raw != NO_TYPE && (ctx.env.pool.kind(elem_ret_hint) is TypeKind.Record { .. }) && ty_has_any_domain(ctx.env.pool, elem_ret_hint)
                 let prev_ho_m2: bool = ctx.hint_only
                 ctx.hint_only = map_hint_only && elem_allow_ho_m2
                 let rt_m2: TypeId = check_callback_1(mut ctx, cb_unwrapped, elem_ty, elem_ret_hint, sp, "map")
@@ -2452,7 +2531,12 @@ fn check_array_map(
             }
         },
         _ => {
-            let ft: TypeId = check_expr(mut ctx, a1.value, TypeId { raw: NO_TYPE })
+            let cb_ps_m: [TypeId; 1] = [elem_ty]
+            let cb_ret_m: TypeId = ctx.env.pool.mk_type_var("_cb_r", true)
+            let cb_ef_m: [TypeId; 0] = []
+            let cb_eu_m: [u32; 0] = []
+            let cb_exp_m: TypeId = ctx.env.pool.mk_fn(cb_ps_m, cb_ret_m, cb_ef_m, cb_eu_m, RegionSetId { raw: 0u32 })
+            let ft: TypeId = check_expr(mut ctx, a1.value, cb_exp_m)
             match ctx.env.pool.kind(ft) {
                 TypeKind.Fn { params: fp, ret, fails, uses, regions: _ } => {
                     if fp.len != 1u32 {
@@ -2676,8 +2760,12 @@ fn check_call_expr_inner(
                             return TY_UNIT
                         }
                         let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
-                        let item_ty: TypeId = check_expr(mut ctx, a0.value, elem)
                         let is_infer_elem_m: bool = match ctx.env.pool.kind(elem) { TypeKind.TypeVar { id: _, is_infer } => is_infer, _ => false }
+                        let item_hint_m: TypeId = if is_infer_elem_m { TypeId { raw: NO_TYPE } } else { unnarrow_hint_ty(mut ctx.env.pool, elem) }
+                        let prev_ho_m: bool = ctx.hint_only
+                        ctx.hint_only = is_infer_elem_m
+                        let item_ty: TypeId = check_expr(mut ctx, a0.value, item_hint_m)
+                        ctx.hint_only = prev_ho_m
                         if !is_infer_elem_m {
                             let _ = ctx.check_assign(elem, item_ty, a0.span, "builder_push")
                         }
@@ -5663,8 +5751,8 @@ pub fn check_pipe_call_rhs_ex(
                         Option.Some(qual) => {
                             let q: view str = if qual.starts_with("Core.") { qual[5u64..qual.len()] } else { qual }
                             if q == "Array" && fn_nm == "len" && args.len == 0u32 {
-                                if !qual.starts_with("Core.") && !ctx.has_import("Core.Array") {
-                                    ctx.diag("UnknownConstructor", sp, "Unknown constructor or path 'Array' (add 'import Core.Array')")
+                                if !ctx.has_import("Core.Array") {
+                                    ctx.diag("UnknownConstructor", sp, "Unknown qualified path '${qual}' (add 'import Core.Array')")
                                     return TY_ERROR
                                 }
                                 let _ = expect_array_elem(mut ctx, lty, sp, "Array.len")
@@ -5720,14 +5808,9 @@ pub fn check_pipe_call_rhs_ex(
                                         if lbl == "init" {
                                             if has_init_p { ctx.diag("DuplicateArg", a.span, "Duplicate 'init' argument in Array.fold") }
                                             has_init_p = true
-                                            let init_hint_p: TypeId = if pipe_hint_only && expected.raw != NO_TYPE {
-                                                unnarrow_hint_ty(mut ctx.env.pool, expected)
-                                            } else {
-                                                acc_ty
-                                            }
                                             let prev_ho_fip: bool = ctx.hint_only
-                                            ctx.hint_only = pipe_hint_only
-                                            let it: TypeId = check_expr(mut ctx, a.value, init_hint_p)
+                                            ctx.hint_only = false
+                                            let it: TypeId = check_expr(mut ctx, a.value, acc_ty)
                                             ctx.hint_only = prev_ho_fip
                                             fold_regs = ctx.env.pool.union_regions(fold_regs, collect_ty_regions(mut ctx.env.pool, it))
                                             fold_regs = ctx.env.pool.union_regions(fold_regs, collect_nominal_captured_regions(mut ctx.env.pool, it))
@@ -5831,6 +5914,10 @@ pub fn check_pipe_call_rhs_ex(
                                 return check_callback_1(mut ctx, a1.value, elem_ty, expected, sp, "prefix_sum_by")
                             }
                             if q == "Array" && fn_nm == "all" && args.len == 1u32 {
+                                if !ctx.has_import("Core.Array") {
+                                    ctx.diag("UnknownConstructor", sp, "Unknown qualified path '${qual}' (add 'import Core.Array')")
+                                    return TY_ERROR
+                                }
                                 let elem_ty: TypeId = match expect_array_elem(mut ctx, lty, sp, "Array.all") {
                                     Option.Some(e) => e,
                                     Option.None => return TY_ERROR,
@@ -5841,6 +5928,10 @@ pub fn check_pipe_call_rhs_ex(
                                 return TY_BOOL
                             }
                             if q == "Array" && fn_nm == "count_by" && args.len == 1u32 {
+                                if !ctx.has_import("Core.Array") {
+                                    ctx.diag("UnknownConstructor", sp, "Unknown qualified path '${qual}' (add 'import Core.Array')")
+                                    return TY_ERROR
+                                }
                                 let elem_ty: TypeId = match expect_array_elem(mut ctx, lty, sp, "Array.count_by") {
                                     Option.Some(e) => e,
                                     Option.None => return TY_ERROR,
@@ -5851,6 +5942,10 @@ pub fn check_pipe_call_rhs_ex(
                                 return TY_INT
                             }
                             if q == "Array" && (fn_nm == "map" || fn_nm == "try_map") && args.len == 1u32 {
+                                if !ctx.has_import("Core.Array") {
+                                    ctx.diag("UnknownConstructor", sp, "Unknown qualified path '${qual}' (add 'import Core.Array')")
+                                    return TY_ERROR
+                                }
                                 let is_try_p: bool = fn_nm == "try_map"
                                 let elem_ty: TypeId = match expect_array_elem(mut ctx, lty, sp, if is_try_p { "Array.try_map" } else { "Array.map" }) {
                                     Option.Some(e) => e,
@@ -5933,7 +6028,7 @@ pub fn check_pipe_call_rhs_ex(
                                             ctx.collect_try_errors = true
                                             ctx.try_body_errors = Vec.new()
                                             let diags_before_lamp: u64 = ctx.env.diagnostics.len()
-                                            let elem_allow_ho_pm: bool = elem_ret_hint_p.raw != NO_TYPE && (ctx.env.pool.kind(elem_ret_hint_p) is TypeKind.Record { .. })
+                                            let elem_allow_ho_pm: bool = elem_ret_hint_p.raw != NO_TYPE && (ctx.env.pool.kind(elem_ret_hint_p) is TypeKind.Record { .. }) && ty_has_any_domain(ctx.env.pool, elem_ret_hint_p)
                                             ctx.hint_only = pipe_hint_only && elem_allow_ho_pm
                                             let rt_lp: TypeId = check_callback_1(mut ctx, a0.value, elem_ty, elem_ret_hint_p, sp, "map")
                                             ctx.hint_only = false
@@ -5946,7 +6041,7 @@ pub fn check_pipe_call_rhs_ex(
                                             check_try_map_err_defs(mut ctx, lam_errs_p.view_of(), direct_try_prop, prev_tc_pm, prev_fdefs_pm.view_of(), lam_had_diags_p, sp)
                                             rt_lp
                                         } else {
-                                            let elem_allow_ho_pm2: bool = elem_ret_hint_p.raw != NO_TYPE && (ctx.env.pool.kind(elem_ret_hint_p) is TypeKind.Record { .. })
+                                            let elem_allow_ho_pm2: bool = elem_ret_hint_p.raw != NO_TYPE && (ctx.env.pool.kind(elem_ret_hint_p) is TypeKind.Record { .. }) && ty_has_any_domain(ctx.env.pool, elem_ret_hint_p)
                                             ctx.hint_only = pipe_hint_only && elem_allow_ho_pm2
                                             let rt_lp2: TypeId = check_callback_1(mut ctx, a0.value, elem_ty, elem_ret_hint_p, sp, "map")
                                             ctx.hint_only = false
@@ -6247,8 +6342,12 @@ pub fn check_pipe_call_rhs_ex(
                                     TypeKind.ArrayBuilder { elem: _, reg } => reg,
                                     _ => 0u32,
                                 }
-                                let tv: TypeId = check_expr(mut ctx, a0.value, elem)
                                 let is_infer_elem_q: bool = match ctx.env.pool.kind(elem) { TypeKind.TypeVar { id: _, is_infer } => is_infer, _ => false }
+                                let item_hint_q: TypeId = if is_infer_elem_q { TypeId { raw: NO_TYPE } } else { unnarrow_hint_ty(mut ctx.env.pool, elem) }
+                                let prev_ho_q: bool = ctx.hint_only
+                                ctx.hint_only = is_infer_elem_q
+                                let tv: TypeId = check_expr(mut ctx, a0.value, item_hint_q)
+                                ctx.hint_only = prev_ho_q
                                 if !is_infer_elem_q {
                                     let _ = ctx.check_assign(elem, tv, sp, "push")
                                 }

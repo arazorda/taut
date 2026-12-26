@@ -1,0 +1,774 @@
+/**
+ * Taut Phase 1 — Permanent Generated Matrix Suite (`diff_matrix.ts`)
+ *
+ * Cross-runtime safe on BOTH Bun 1.4.5 (JSC) and Node v26.15.1 (V8).
+ *
+ * Exhaustively cross-checks **Phase 0A == `taut_interp` == `taut_js` (default & specs)**
+ * across three deterministic generated matrices:
+ *   1. Matrix 1 (Context × Shape Runtime Parity, ~560 programs, depth 0–2)
+ *   2. Matrix 2 (Opaque Type Conversion Matrix, ~160+ programs, both `Pos -> Int` & `Int -> Pos`)
+ *   3. Matrix 3 (`ArrayBuilder` Closure & Alias Soundness Matrix, ~60+ programs, vs Phase 0A)
+ *
+ * Usage:
+ *   bun run compiler/tests/diff_matrix.ts <path-to-tautc> [--filter <substr>]
+ *   node compiler/tests/diff_matrix.ts <path-to-tautc> [--filter <substr>]
+ *   bun run compiler/tests/diff_matrix.ts --tautc <path-to-tautc>
+ */
+
+import { execFileSync, spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { TautTrap } from "../../phase0/0a-kernel/src/errors.ts";
+import { type TautValue, runModuleFn, vInt } from "../../phase0/0a-kernel/src/interpreter.ts";
+import { parseModule } from "../../phase0/0a-kernel/src/parser.ts";
+import { typecheckModule } from "../../phase0/0a-kernel/src/typecheck.ts";
+
+const tempDirs: string[] = [];
+function makeTempDir(prefix: string): string {
+  const d = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(d);
+  return d;
+}
+
+type EvalOutcome =
+  | { status: "ok"; value: unknown }
+  | { status: "trap"; kind: string; message?: string };
+
+function oracleToTagged(v: TautValue): unknown {
+  switch (v.kind) {
+    case "Int":
+      return { k: "Int", v: String(v.value) };
+    case "Bool":
+      return { k: "Bool", v: v.value };
+    case "Text":
+      return { k: "Text", v: v.value };
+    default:
+      return v;
+  }
+}
+
+function isTrapKindCompat(ora: string, got: string): boolean {
+  if (ora === got) return true;
+  if (ora === "DivByZero" && got === "DivisionByZero") return true;
+  if (ora === "DivisionByZero" && got === "DivByZero") return true;
+  return false;
+}
+
+function runTautcAsync(bin: string, args: string[], stdin?: string): Promise<{ status: number; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (c: Buffer) => { stdout += c.toString("utf8"); });
+    child.stderr.on("data", (c: Buffer) => { stderr += c.toString("utf8"); });
+    child.on("close", (code) => resolve({ status: code ?? -1, stdout, stderr }));
+    child.on("error", (err) => resolve({ status: -1, stdout, stderr: String(err) }));
+    if (stdin !== undefined) {
+      child.stdin.write(stdin);
+    }
+    child.stdin.end();
+  });
+}
+
+function runTautcSync(bin: string, args: string[], stdin?: string): { status: number; stdout: string; stderr: string } {
+  try {
+    const stdout = execFileSync(bin, args, {
+      input: stdin,
+      encoding: "utf8",
+      stdio: ["pipe", "pipe", "pipe"],
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    return { status: 0, stdout, stderr: "" };
+  } catch (err) {
+    const e = err as { status?: number; stdout?: string; stderr?: string };
+    return { status: e.status ?? -1, stdout: e.stdout ?? "", stderr: e.stderr ?? "" };
+  }
+}
+
+async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T, idx: number) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (true) {
+      const i = next++;
+      if (i >= items.length) return;
+      out[i] = await fn(items[i]!, i);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+
+interface MatrixFn {
+  id: string;
+  fnName: string;
+  arg: number;
+  srcBody: string;
+}
+
+interface MatrixModule {
+  modName: string;
+  header: string;
+  fns: MatrixFn[];
+  extraDecls?: string;
+}
+
+interface Failure {
+  id: string;
+  detail: string;
+}
+
+const CONCURRENCY = 8;
+
+async function runRuntimeMatrix(
+  bin: string,
+  matrixName: string,
+  mods: MatrixModule[],
+  filter: string | null,
+): Promise<{ total: number; failures: Failure[]; oracleRejected: number }> {
+  const filteredMods = mods
+    .map((m) => ({
+      ...m,
+      fns: m.fns.filter((f) => !filter || f.id.includes(filter)),
+    }))
+    .filter((m) => m.fns.length > 0);
+
+  const failures: Failure[] = [];
+  let total = 0;
+  let oracleRejected = 0;
+
+  await mapLimit(filteredMods, 4, async (mod) => {
+    // 1. Validate each fn individually with Phase 0A (only include Phase 0A-accepted fns).
+    const validFns: Array<{ fn: MatrixFn; oracle: EvalOutcome }> = [];
+    for (const fn of mod.fns) {
+      const singleSrc = `module ${mod.modName}\n${mod.header}\n${mod.extraDecls ?? ""}\n${fn.srcBody}\n`;
+      let checked: ReturnType<typeof typecheckModule>;
+      try {
+        checked = typecheckModule(parseModule(singleSrc));
+      } catch (err) {
+        // Record oracle rejection if a combination isn't valid in Phase 0A.
+        oracleRejected++;
+        continue;
+      }
+      let oracle: EvalOutcome;
+      try {
+        const res = runModuleFn(checked, fn.fnName, [vInt(fn.arg)]) as unknown as
+          | { ok: true; value: TautValue }
+          | { ok: false; error: unknown };
+        if (res && typeof res === "object" && "ok" in res) {
+          oracle = res.ok
+            ? { status: "ok", value: oracleToTagged(res.value) }
+            : { status: "trap", kind: "Err", message: JSON.stringify(res.error) };
+        } else {
+          oracle = { status: "ok", value: oracleToTagged(res as unknown as TautValue) };
+        }
+      } catch (err) {
+        if (err instanceof TautTrap) {
+          oracle = { status: "trap", kind: err.kind, message: err.message };
+        } else {
+          const e = err as { kind?: string; name?: string; message?: string };
+          oracle = { status: "trap", kind: e.kind ?? e.name ?? "Error", message: e.message };
+        }
+      }
+      validFns.push({ fn, oracle });
+    }
+    if (validFns.length === 0) return;
+
+    // 2. Assemble one combined module for fast `taut_js` compilation + `taut_interp` evaluation.
+    const combinedSrc =
+      `module ${mod.modName}\n${mod.header}\n${mod.extraDecls ?? ""}\n` +
+      validFns.map((x) => x.fn.srcBody).join("\n") +
+      "\n";
+
+    // Confirm combined module also typechecks in Phase 0A; fall back to per-fn if needed.
+    let combinedOk = true;
+    try {
+      typecheckModule(parseModule(combinedSrc));
+    } catch {
+      combinedOk = false;
+    }
+
+    if (!combinedOk) {
+      // Fall back to per-fn verification so one bad interaction never hides others.
+      await mapLimit(validFns, CONCURRENCY, async ({ fn, oracle }) => {
+        total++;
+        const singleSrc = `module ${mod.modName}\n${mod.header}\n${mod.extraDecls ?? ""}\n${fn.srcBody}\n`;
+        for (const specs of [false, true]) {
+          const tag = specs ? "specs" : "default";
+          const evArgs = ["__diff-eval", "--stdin", "--fn", `${mod.modName}.${fn.fnName}`, "--args", JSON.stringify([oracleToTagged(vInt(fn.arg))])];
+          if (!specs) evArgs.push("--no-contracts");
+          const ev = await runTautcAsync(bin, evArgs, singleSrc);
+          if (ev.status !== 0) {
+            failures.push({ id: `${fn.id}-${tag}`, detail: `interp exit ${ev.status}: ${(ev.stderr || ev.stdout).trim().slice(0, 180)}` });
+            continue;
+          }
+          const nat = JSON.parse(ev.stdout.trim()) as EvalOutcome;
+          if (!outcomesMatch(oracle, nat)) {
+            failures.push({ id: `${fn.id}-${tag}`, detail: `interp mismatch: oracle=${fmtOut(oracle)} vs interp=${fmtOut(nat)}` });
+          }
+          const outDir = makeTempDir(`dm-${fn.fnName}-${tag}-`);
+          const bArgs = ["build", "--js", "--no-cache", "--stdin", "--out", outDir];
+          if (specs) bArgs.push("--runtime-check-specs");
+          const br = runTautcSync(bin, bArgs, singleSrc);
+          if (br.status !== 0) {
+            failures.push({ id: `${fn.id}-${tag}`, detail: `js build failed: ${(br.stderr || br.stdout).trim().slice(0, 180)}` });
+            continue;
+          }
+          const jm = (await import(pathToFileURL(join(outDir, `${mod.modName}.mjs`)).href)) as Record<string, (...a: unknown[]) => unknown>;
+          const jsOut = callJsExport(jm[fn.fnName]!, fn.arg);
+          if (!outcomesMatch(oracle, jsOut)) {
+            failures.push({ id: `${fn.id}-${tag}`, detail: `JS mismatch: oracle=${fmtOut(oracle)} vs js=${fmtOut(jsOut)}` });
+          }
+        }
+      });
+      return;
+    }
+
+    // 3. Build JS (`default` & `specs`) ONCE for the whole batch module!
+    const jsMods: Array<{ specs: boolean; exports: Record<string, (...a: unknown[]) => unknown> | null; err?: string }> = [];
+    for (const specs of [false, true]) {
+      const outDir = makeTempDir(`dm-${mod.modName}-${specs ? "s" : "d"}-`);
+      const bArgs = ["build", "--js", "--no-cache", "--stdin", "--out", outDir];
+      if (specs) bArgs.push("--runtime-check-specs");
+      const br = await runTautcAsync(bin, bArgs, combinedSrc);
+      if (br.status !== 0) {
+        jsMods.push({ specs, exports: null, err: (br.stderr || br.stdout).trim().slice(0, 220) });
+      } else {
+        try {
+          const jm = (await import(pathToFileURL(join(outDir, `${mod.modName}.mjs`)).href)) as Record<string, (...a: unknown[]) => unknown>;
+          jsMods.push({ specs, exports: jm });
+        } catch (err) {
+          jsMods.push({ specs, exports: null, err: String(err).slice(0, 220) });
+        }
+      }
+    }
+
+    // 4. Write combined module once to a temp file for fast `__diff-eval` without piping huge stdin each time.
+    const evalDir = makeTempDir(`dm-ev-${mod.modName}-`);
+    writeFileSync(join(evalDir, "taut.toml"), `[project]\nname = "dm"\n`);
+    mkdirSync(join(evalDir, "src"), { recursive: true });
+    writeFileSync(join(evalDir, "src", `${mod.modName}.tt`), combinedSrc);
+
+    // 5. Execute all functions in `taut_interp` (default & specs) and `taut_js` (default & specs).
+    await mapLimit(validFns, CONCURRENCY, async ({ fn, oracle }) => {
+      for (const jm of jsMods) {
+        const tag = jm.specs ? "specs" : "default";
+        total++;
+        // Check `taut_interp`.
+        const evArgs = ["__diff-eval", evalDir, "--fn", `${mod.modName}.${fn.fnName}`, "--args", JSON.stringify([oracleToTagged(vInt(fn.arg))])];
+        if (!jm.specs) evArgs.push("--no-contracts");
+        const ev = await runTautcAsync(bin, evArgs);
+        if (ev.status !== 0) {
+          failures.push({ id: `${fn.id}-${tag}`, detail: `interp exit ${ev.status}: ${(ev.stderr || ev.stdout).trim().slice(0, 180)}` });
+        } else {
+          const nat = JSON.parse(ev.stdout.trim()) as EvalOutcome;
+          if (!outcomesMatch(oracle, nat)) {
+            failures.push({ id: `${fn.id}-${tag}`, detail: `interp mismatch: oracle=${fmtOut(oracle)} vs interp=${fmtOut(nat)}` });
+          }
+        }
+        // Check `taut_js`.
+        if (!jm.exports) {
+          failures.push({ id: `${fn.id}-${tag}`, detail: `JS module build/load failed: ${jm.err}` });
+        } else {
+          const jsFn = jm.exports[fn.fnName];
+          if (!jsFn) {
+            failures.push({ id: `${fn.id}-${tag}`, detail: `JS export ${fn.fnName} missing` });
+          } else {
+            const jsOut = callJsExport(jsFn, fn.arg);
+            if (!outcomesMatch(oracle, jsOut)) {
+              failures.push({ id: `${fn.id}-${tag}`, detail: `JS mismatch: oracle=${fmtOut(oracle)} vs js=${fmtOut(jsOut)}` });
+            }
+          }
+        }
+      }
+    });
+  });
+
+  if (failures.length > 0) {
+    console.error(`[${matrixName}] ${failures.length} failure(s) out of ${total}:`);
+    for (const f of failures.slice(0, 25)) {
+      console.error(`  FAIL [${f.id}]: ${f.detail}`);
+    }
+    if (failures.length > 25) console.error(`  ... and ${failures.length - 25} more`);
+  }
+  return { total, failures, oracleRejected };
+}
+
+function callJsExport(fn: (...a: unknown[]) => unknown, arg: number): EvalOutcome {
+  try {
+    const r = fn(arg) as { ok?: boolean; value?: unknown; error?: unknown };
+    if (r && typeof r === "object" && "ok" in r) {
+      if (r.ok) return { status: "ok", value: { k: "Int", v: String(r.value) } };
+      return { status: "trap", kind: "Err", message: JSON.stringify(r.error) };
+    }
+    return { status: "ok", value: { k: "Int", v: String(r) } };
+  } catch (err) {
+    const e = err as { kind?: string; name?: string; message?: string };
+    return { status: "trap", kind: e.kind ?? e.name ?? "Error", message: e.message };
+  }
+}
+
+function outcomesMatch(ora: EvalOutcome, got: EvalOutcome): boolean {
+  if (ora.status !== got.status) return false;
+  if (ora.status === "ok" && got.status === "ok") {
+    return JSON.stringify(ora.value) === JSON.stringify(got.value);
+  }
+  if (ora.status === "trap" && got.status === "trap") {
+    return isTrapKindCompat(ora.kind, got.kind);
+  }
+  return false;
+}
+
+function fmtOut(o: EvalOutcome): string {
+  return o.status === "ok" ? `ok(${JSON.stringify(o.value)})` : `trap(${o.kind})`;
+}
+
+// =========================================================================
+// Matrix 1: Context × Shape Runtime Parity (depth 0–2)
+// =========================================================================
+function buildContextShapeMatrix(): MatrixModule[] {
+  const HDR = [
+    `level L1`,
+    `realm shared`,
+    `import Core.Array`,
+    `import Core.ArrayBuilder`,
+    `pub domain D = Int in 0..=10`,
+    `pub struct RC { v: (D, Int) }`,
+    `pub struct Box(a) { val: a }`,
+    `pub type W(a) = | W(a)`,
+    `pub type WR(a) = | WR { f: a }`,
+    `pub type WrapR(a) = | WR { f: a }`,
+    `pub error E = | Boom`,
+    `fn may(n: Int) -> Int fails { E } = { if n == 6 { fail E.Boom } else { n } }`,
+    `fn id(v: a) -> a = v`,
+    `fn sink(x: a) -> Int = 7`,
+    `fn tk(v: D) -> Int = 7`,
+  ].join("\n");
+
+  interface Shape {
+    name: string;
+    ty: string;
+    expr: string;
+    base: string;
+    setup: string;
+  }
+
+  const shapes: Shape[] = [
+    { name: "rc-lit", ty: "RC", expr: "RC { v: (q + q, 1 / (n - n)) }", base: "RC { v: (q, 1) }", setup: "" },
+    { name: "rc-spread", ty: "RC", expr: "RC { ..rc, v: (q + q, 1 / (n - n)) }", base: "rc", setup: "let rc = RC { v: (q, 1) }\n  " },
+    { name: "rec-spread", ty: "{ a: D, b: Int }", expr: "{ ..r, a: q + q }", base: "r", setup: "let r = { a: q, b: 1 }\n  " },
+    { name: "rec-spread-z", ty: "{ a: D, b: Int }", expr: "{ ..r, a: q + q, b: 1 / (n - n) }", base: "r", setup: "let r = { a: q, b: 1 }\n  " },
+    { name: "tup-dom-z", ty: "(D, Int)", expr: "(q + q, 1 / (n - n))", base: "(q, 1)", setup: "" },
+    { name: "rec-tup-z", ty: "{ p: (D, Int) }", expr: "{ p: (q + q, 1 / (n - n)) }", base: "{ p: (q, 1) }", setup: "" },
+    { name: "box-tup-z", ty: "Box((D, Int))", expr: "Box { val: (q + q, 1 / (n - n)) }", base: "Box { val: (q, 1) }", setup: "" },
+    { name: "box-spread", ty: "Box((D, Int))", expr: "Box { ..bx, val: (q + q, 1 / (n - n)) }", base: "bx", setup: "let bx = Box { val: (q, 1) }\n  " },
+    { name: "adt-w-tup", ty: "W((D, Int))", expr: "W((q + q, 1 / (n - n)))", base: "W((q, 1))", setup: "" },
+    { name: "adt-wr-sp", ty: "WR({ a: D, b: Int })", expr: "WR { f: { ..r, a: q + q } }", base: "WR { f: r }", setup: "let r = { a: q, b: 1 }\n  " },
+    { name: "adt-qwr-sp", ty: "WrapR({ a: D, b: Int })", expr: "WrapR.WR { f: { ..r, a: q + q } }", base: "WrapR.WR { f: r }", setup: "let r = { a: q, b: 1 }\n  " },
+    { name: "arr-dom-z", ty: "Array(D)", expr: "[q + q, D.from_int(1 / (n - n))]", base: "[q]", setup: "" },
+    { name: "arr-get-sp", ty: "{ a: D, b: Int }", expr: "Array.get([{ ..r, a: q + q }, r], 1)", base: "r", setup: "let r = { a: q, b: 1 }\n  " },
+    { name: "arr-get-rc", ty: "RC", expr: "Array.get([RC { v: (q + q, 1 / (n - n)) }], 0)", base: "RC { v: (q, 1) }", setup: "" },
+  ];
+
+  interface Ctx {
+    name: string;
+    build: (s: Shape, fnName: string) => string;
+  }
+
+  const contexts: Ctx[] = [
+    { name: "let-unann", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = ${s.expr}\n  7\n}` },
+    { name: "let-ann", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x: ${s.ty} = ${s.expr}\n  7\n}` },
+    { name: "ret-ann", build: (s, fn) => `fn h_${fn}(q: D, n: Int) -> ${s.ty} = {\n  ${s.setup}${s.expr}\n}\npub export fn ${fn}(n: Int) -> Int = {\n  let _x = h_${fn}(q: D.from_int(n), n: n)\n  7\n}` },
+    { name: "tup-left", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = (${s.expr}, 1)\n  7\n}` },
+    { name: "tup-ann", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x: (${s.ty}, Int) = (${s.expr}, 1)\n  7\n}` },
+    { name: "arr1-unann", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = [${s.expr}]\n  7\n}` },
+    { name: "arr1-ann", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x: Array(${s.ty}) = [${s.expr}]\n  7\n}` },
+    { name: "arr2-unann", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = [${s.base}, ${s.expr}]\n  7\n}` },
+    { name: "rec-unann", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = { p: ${s.expr}, k: 1 }\n  7\n}` },
+    { name: "if1-unann", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = if n > 0 { ${s.expr} } else { ${s.base} }\n  7\n}` },
+    { name: "if2-unann", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = if n == 0 { ${s.base} } else { ${s.expr} }\n  7\n}` },
+    { name: "match1-unann", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = match n { 6 => ${s.expr}, _ => ${s.base}, }\n  7\n}` },
+    { name: "match2-unann", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = match n { 0 => ${s.base}, _ => ${s.expr}, }\n  7\n}` },
+    { name: "try-body", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = try { let _ = may(n: n + 1)?\n    ${s.expr} } catch { Boom => ${s.base}, }\n  7\n}` },
+    { name: "catch-arm", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = try { let _ = may(n: n)?\n    ${s.base} } catch { Boom => ${s.expr}, }\n  7\n}` },
+    { name: "id-call", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = id(v: ${s.expr})\n  7\n}` },
+    { name: "id-id-call", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = id(v: id(v: ${s.expr}))\n  7\n}` },
+    { name: "sink-call", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}sink(x: ${s.expr})\n}` },
+    { name: "pipe-id", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = ${s.expr} |> id()\n  7\n}` },
+    { name: "arr-get-dir", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = Array.get([${s.expr}, ${s.base}], 1)\n  7\n}` },
+    { name: "arr-get-pipe", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = [${s.expr}, ${s.base}] |> Array.get(1)\n  7\n}` },
+    { name: "arr-slice-dir", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = Array.slice([${s.expr}, ${s.base}], start: 1, end: 2)\n  7\n}` },
+    { name: "arr-slice-pipe", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = [${s.expr}, ${s.base}] |> Array.slice(start: 1, end: 2)\n  7\n}` },
+    { name: "arr-map-dir", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = Array.map([n], fn(i) => ${s.expr})\n  7\n}` },
+    { name: "arr-map-pipe", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = [n] |> Array.map(fn(i) => ${s.expr})\n  7\n}` },
+    { name: "arr-map-tup", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = (Array.map([n], fn(i) => ${s.expr}), 1)\n  7\n}` },
+    { name: "arr-map-if", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = if n > 0 { Array.map([n], fn(i) => ${s.expr}) } else { [${s.base}] }\n  7\n}` },
+    { name: "arr-map-id", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = id(v: Array.map([n], fn(i) => ${s.expr}))\n  7\n}` },
+    { name: "arr-map-nested", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = Array.map([1], fn(j) => Array.map([n], fn(i) => ${s.expr}))\n  7\n}` },
+    { name: "arr-fold-init-dir", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = Array.fold([1], init: ${s.expr}, step: fn(acc, x) => acc)\n  7\n}` },
+    { name: "arr-fold-init-pipe", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = [1] |> Array.fold(init: ${s.expr}, step: fn(acc, x) => acc)\n  7\n}` },
+    { name: "arr-fold-step-dir", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = Array.fold([1], init: ${s.base}, step: fn(acc, x) => ${s.expr})\n  7\n}` },
+    { name: "arr-fold-step-pipe", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _x = [1] |> Array.fold(init: ${s.base}, step: fn(acc, x) => ${s.expr})\n  7\n}` },
+    { name: "ab-push-unann", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _xs = Array.build(fn(k) => ArrayBuilder.push(k, ${s.expr}))\n  7\n}` },
+    { name: "ab-dot-push-unann", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _xs = Array.build(fn(k) => k.push(${s.expr}))\n  7\n}` },
+    { name: "ab-rec-push-unann", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _xs = Array.build(fn(k) => { let rb = { b: k }\n    (rb.b).push(${s.expr}) })\n  7\n}` },
+    { name: "ab-push-ann", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _xs: Array(${s.ty}) = Array.build(fn(k) => ArrayBuilder.push(k, ${s.expr}))\n  7\n}` },
+    { name: "ab-dot-push-ann", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _xs: Array(${s.ty}) = Array.build(fn(k) => k.push(${s.expr}))\n  7\n}` },
+    { name: "ab-rec-push-ann", build: (s, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${s.setup}let _xs: Array(${s.ty}) = Array.build(fn(k) => { let rb = { b: k }\n    (rb.b).push(${s.expr}) })\n  7\n}` },
+  ];
+
+  // Pack 2 contexts per module (~28 fns per module -> ~20 modules total).
+  const mods: MatrixModule[] = [];
+  let modIdx = 0;
+  for (let ci = 0; ci < contexts.length; ci += 2) {
+    modIdx++;
+    const modName = `DM1_${String(modIdx).padStart(2, "0")}`;
+    const fns: MatrixFn[] = [];
+    for (let k = ci; k < Math.min(ci + 2, contexts.length); k++) {
+      const ctx = contexts[k]!;
+      for (const sh of shapes) {
+        const fnName = `f_${k}_${sh.name.replace(/-/g, "_")}`;
+        fns.push({
+          id: `m1/${ctx.name}/${sh.name}`,
+          fnName,
+          arg: 6,
+          srcBody: ctx.build(sh, fnName),
+        });
+      }
+    }
+    mods.push({ modName, header: HDR, fns });
+  }
+
+  // Focused extra shapes: `Array.slice`, `Array.fold` in `tk`, nested `Array.map`, `reset`.
+  const extras: MatrixFn[] = [
+    {
+      id: "m1/special/fold-init-tk",
+      fnName: "f_sp_01",
+      arg: 6,
+      srcBody: `pub export fn f_sp_01(n: Int) -> Int = {\n  let q = D.from_int(n)\n  tk(v: Array.fold([1], init: q + q, step: fn(acc, x) => q))\n}`,
+    },
+    {
+      id: "m1/special/pipe-fold-init-tk",
+      fnName: "f_sp_02",
+      arg: 6,
+      srcBody: `pub export fn f_sp_02(n: Int) -> Int = {\n  let q = D.from_int(n)\n  tk(v: [1] |> Array.fold(init: q + q, step: fn(acc, x) => q))\n}`,
+    },
+    {
+      id: "m1/special/slice-dir-oob",
+      fnName: "f_sp_03",
+      arg: 6,
+      srcBody: `pub export fn f_sp_03(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _x: Array(D) = Array.slice([q + q, q], start: 1, end: 2)\n  7\n}`,
+    },
+    {
+      id: "m1/special/slice-pipe-oob",
+      fnName: "f_sp_04",
+      arg: 6,
+      srcBody: `pub export fn f_sp_04(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _x: Array(D) = [q + q, q] |> Array.slice(start: 1, end: 2)\n  7\n}`,
+    },
+    {
+      id: "m1/special/slice-start-div0-oob",
+      fnName: "f_sp_05",
+      arg: 6,
+      srcBody: `pub export fn f_sp_05(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _x: Array(D) = Array.slice([q + q, q], start: 1 / (n - n), end: 2)\n  7\n}`,
+    },
+    {
+      id: "m1/special/map-if-id-div0",
+      fnName: "f_sp_06",
+      arg: 6,
+      srcBody: `pub export fn f_sp_06(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _z: Array(D) = id(v: if n > 0 { Array.map([n, 0], fn(i) => if i == 0 { q / (q - q) } else { q + q }) } else { [q] })\n  7\n}`,
+    },
+    {
+      id: "m1/special/map-nested-id-div0",
+      fnName: "f_sp_07",
+      arg: 6,
+      srcBody: `pub export fn f_sp_07(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _z: Array(Array(D)) = id(v: Array.map([1], fn(_) => Array.map([n, 0], fn(i) => if i == 0 { q / (q - q) } else { q + q })))\n  7\n}`,
+    },
+    {
+      id: "m1/special/map-ret-tup",
+      fnName: "f_sp_08",
+      arg: 6,
+      srcBody: `fn ret_sp08(q: D, n: Int) -> Array((D, Int)) = Array.map([1], fn(k) => (q + q, 1 / (n - n)))\npub export fn f_sp_08(n: Int) -> Int = {\n  let _z = ret_sp08(q: D.from_int(n), n: n)\n  7\n}`,
+    },
+    {
+      id: "m1/special/rec-spread-reset",
+      fnName: "f_sp_09",
+      arg: 6,
+      srcBody: `fn reset_sp09(r: { x: D }) -> { x: Int } = { { ..r, x: 99 } }\npub export fn f_sp_09(n: Int) -> Int = {\n  reset_sp09(r: { x: D.from_int(n) }).x\n}`,
+    },
+    {
+      id: "m1/special/arr-slice-rc-pipe",
+      fnName: "f_sp_10",
+      arg: 6,
+      srcBody: `pub export fn f_sp_10(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _x: Array(RC) = [RC { v: (q + q, 1 / (n - n)) }] |> Array.slice(start: 0, end: 1)\n  7\n}`,
+    },
+    {
+      id: "m1/special/fold-step-tup-in-tup",
+      fnName: "f_sp_11",
+      arg: 6,
+      srcBody: `pub export fn f_sp_11(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let p = (Array.fold([1], init: (q, 1), step: fn(acc, x) => (q + q, 1 / (n - n))), 1)\n  p.1\n}`,
+    },
+    {
+      id: "m1/special/recvar-if-b",
+      fnName: "f_sp_12",
+      arg: 6,
+      srcBody: `pub type A_sp = | R { x: Int } | Z\npub type B_sp = | R { x: Int } | Z\npub export fn f_sp_12(n: Int) -> Int = {\n  let y = if n > 9 { B_sp.Z } else { R { x: n } }\n  match y { B_sp.R { x } => x, B_sp.Z => 0, }\n}`,
+    },
+  ];
+  mods.push({ modName: "DM1_SP", header: HDR, fns: extras });
+  return mods;
+}
+
+// =========================================================================
+// Matrix 2: Opaque Type Conversion Matrix (`Pos -> Int` & `Int -> Pos`)
+// =========================================================================
+function buildOpaqueMatrix(): MatrixModule[] {
+  const HDR = [
+    `level L1`,
+    `realm shared`,
+    `import Core.Array`,
+    `pub opaque type Pos = Int`,
+    `  invariant self > 0`,
+    `fn mk_p(x: Int) -> Pos = x`,
+    `fn id(v: a) -> a = v`,
+  ].join("\n");
+
+  const dirs: Array<{ name: string; srcTy: string; dstTy: string; val: string; alt: string }> = [
+    { name: "p2i", srcTy: "Pos", dstTy: "Int", val: "p", alt: "n" },
+    { name: "i2p", srcTy: "Int", dstTy: "Pos", val: "n", alt: "p" },
+  ];
+
+  const shapes: Array<{ name: string; wrap: (e: string, a: string) => string; ty: (t: string) => string }> = [
+    { name: "scalar", wrap: (e) => e, ty: (t) => t },
+    { name: "tuple", wrap: (e, a) => `(${e}, ${a})`, ty: (t) => `(${t}, ${t})` },
+    { name: "record", wrap: (e) => `{ x: ${e} }`, ty: (t) => `{ x: ${t} }` },
+    { name: "array", wrap: (e, a) => `[${e}, ${a}]`, ty: (t) => `Array(${t})` },
+  ];
+
+  const contexts: Array<{ name: string; build: (sh: typeof shapes[number], d: typeof dirs[number], fn: string) => string }> = [
+    { name: "let", build: (sh, d, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let p = mk_p(x: n)\n  let _z: ${sh.ty(d.dstTy)} = ${sh.wrap(d.val, d.alt)}\n  7\n}` },
+    { name: "if", build: (sh, d, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let p = mk_p(x: n)\n  let _z: ${sh.ty(d.dstTy)} = if n > 0 { ${sh.wrap(d.val, d.alt)} } else { ${sh.wrap(d.alt, d.val)} }\n  7\n}` },
+    { name: "elseif", build: (sh, d, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let p = mk_p(x: n)\n  let _z: ${sh.ty(d.dstTy)} = if n == 0 { ${sh.wrap(d.alt, d.alt)} } else if n > 0 { ${sh.wrap(d.val, d.alt)} } else { ${sh.wrap(d.alt, d.val)} }\n  7\n}` },
+    { name: "match", build: (sh, d, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let p = mk_p(x: n)\n  let _z: ${sh.ty(d.dstTy)} = match n { 0 => ${sh.wrap(d.alt, d.alt)}, _ => ${sh.wrap(d.val, d.alt)}, }\n  7\n}` },
+    { name: "id", build: (sh, d, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let p = mk_p(x: n)\n  let _z: ${sh.ty(d.dstTy)} = id(v: ${sh.wrap(d.val, d.alt)})\n  7\n}` },
+    { name: "id-if", build: (sh, d, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let p = mk_p(x: n)\n  let _z: ${sh.ty(d.dstTy)} = id(v: if n > 0 { ${sh.wrap(d.val, d.alt)} } else { ${sh.wrap(d.alt, d.val)} })\n  7\n}` },
+    { name: "map-dir", build: (sh, d, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let p = mk_p(x: n)\n  let _z: Array(${sh.ty(d.dstTy)}) = Array.map([n], fn(i) => if n > 0 { ${sh.wrap(d.val, d.alt)} } else { ${sh.wrap(d.alt, d.val)} })\n  7\n}` },
+    { name: "map-pipe", build: (sh, d, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let p = mk_p(x: n)\n  let _z: Array(${sh.ty(d.dstTy)}) = [n] |> Array.map(fn(i) => if n > 0 { ${sh.wrap(d.val, d.alt)} } else { ${sh.wrap(d.alt, d.val)} })\n  7\n}` },
+    { name: "id-map-dir", build: (sh, d, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let p = mk_p(x: n)\n  let _z: Array(${sh.ty(d.dstTy)}) = id(v: Array.map([n], fn(i) => if n > 0 { ${sh.wrap(d.val, d.alt)} } else { ${sh.wrap(d.alt, d.val)} }))\n  7\n}` },
+    { name: "id-map-pipe", build: (sh, d, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let p = mk_p(x: n)\n  let _z: Array(${sh.ty(d.dstTy)}) = id(v: [n] |> Array.map(fn(i) => if n > 0 { ${sh.wrap(d.val, d.alt)} } else { ${sh.wrap(d.alt, d.val)} }))\n  7\n}` },
+    { name: "arrget-dir", build: (sh, d, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let p = mk_p(x: n)\n  let _z: ${sh.ty(d.dstTy)} = Array.get([${sh.wrap(d.val, d.alt)}, ${sh.wrap(d.alt, d.val)}], 0)\n  7\n}` },
+    { name: "arrget-pipe", build: (sh, d, fn) => `pub export fn ${fn}(n: Int) -> Int = {\n  let p = mk_p(x: n)\n  let _z: ${sh.ty(d.dstTy)} = [${sh.wrap(d.val, d.alt)}, ${sh.wrap(d.alt, d.val)}] |> Array.get(0)\n  7\n}` },
+  ];
+
+  // 2 directions × 4 shapes × 12 contexts = 96 combinations × 2 modes = 192 runtime checks.
+  const mods: MatrixModule[] = [];
+  for (let di = 0; di < dirs.length; di++) {
+    const d = dirs[di]!;
+    for (let si = 0; si < shapes.length; si++) {
+      const sh = shapes[si]!;
+      const modName = `DM2_${d.name}_${sh.name}`;
+      const fns: MatrixFn[] = contexts.map((ctx, ci) => {
+        const fnName = `o_${ci}`;
+        return {
+          id: `m2/${d.name}/${sh.name}/${ctx.name}`,
+          fnName,
+          arg: 6,
+          srcBody: ctx.build(sh, d, fnName),
+        };
+      });
+      mods.push({ modName, header: HDR, fns });
+    }
+  }
+  return mods;
+}
+
+// =========================================================================
+// Matrix 3: `ArrayBuilder` Closure & Alias Soundness Matrix (vs Phase 0A)
+// =========================================================================
+async function runBuilderAliasMatrix(
+  bin: string,
+  filter: string | null,
+): Promise<{ total: number; failures: Failure[] }> {
+  const HDR = [
+    `level L1`,
+    `realm shared`,
+    `import Core.Array`,
+    `import Core.ArrayBuilder`,
+    `pub struct H(a) { b: ArrayBuilder(a) }`,
+    `pub struct Cf(a) { f: fn(a) -> () }`,
+    `pub struct H2(a, c) { x: ArrayBuilder(a), y: ArrayBuilder(c) }`,
+    `pub type GB(a) = | GB(ArrayBuilder(a))`,
+    `pub type G(a) = | G(a)`,
+    `pub type W(a) = | W { p: (ArrayBuilder(a), Int) }`,
+    `pub opaque type OWrap(a) = a`,
+    `fn mkf(b: ArrayBuilder(a)) -> fn(a) -> () = fn(x) => ArrayBuilder.push(b, x)`,
+    `fn apply(f: fn(a) -> (), v: a) -> () = f(v)`,
+  ].join("\n");
+
+  const cases: Array<[string, string]> = [
+    // Closure alias unsound & sound
+    ["mkf-bad", `let _xs = Array.build(fn(b) => {\n  let tmp = mkf(b: b)\n  let w: fn(Text) -> () = tmp\n  w("boo")\n  ArrayBuilder.push(b, 1)\n})`],
+    ["mkf-ok", `let _xs = Array.build(fn(b) => {\n  let tmp = mkf(b: b)\n  let w: fn(Int) -> () = tmp\n  w(1)\n  ArrayBuilder.push(b, 2)\n})`],
+    ["mkf-rev-bad", `let _xs = Array.build(fn(b) => {\n  let tmp = mkf(b: b)\n  ArrayBuilder.push(b, 1)\n  let w: fn(Text) -> () = tmp\n  w("boo")\n})`],
+    ["ret-b-bad", `let _xs = Array.build(fn(b) => {\n  let tmp = fn() => b\n  let w: fn() -> ArrayBuilder(Text) = tmp\n  ArrayBuilder.push(w(), "boo")\n  ArrayBuilder.push(b, 1)\n})`],
+    ["ret-b-ok", `let _xs = Array.build(fn(b) => {\n  let tmp = fn() => b\n  let w: fn() -> ArrayBuilder(Int) = tmp\n  ArrayBuilder.push(w(), 1)\n  ArrayBuilder.push(b, 2)\n})`],
+    ["ret-b-rev-bad", `let _xs = Array.build(fn(b) => {\n  let tmp = fn() => b\n  ArrayBuilder.push(b, 1)\n  let w: fn() -> ArrayBuilder(Text) = tmp\n  ArrayBuilder.push(w(), "boo")\n})`],
+    ["cf-struct-bad", `let _xs = Array.build(fn(b) => {\n  let c = Cf { f: fn(x) => ArrayBuilder.push(b, x) }\n  let w: Cf(Text) = c\n  (w.f)("boo")\n  ArrayBuilder.push(b, 1)\n})`],
+    ["cf-struct-ok", `let _xs = Array.build(fn(b) => {\n  let c = Cf { f: fn(x) => ArrayBuilder.push(b, x) }\n  let w: Cf(Int) = c\n  (w.f)(1)\n  ArrayBuilder.push(b, 2)\n})`],
+    ["tup-fn-bad", `let _xs = Array.build(fn(b) => {\n  let t = (fn(x) => ArrayBuilder.push(b, x), 1)\n  let w: (fn(Text) -> (), Int) = t\n  (w.0)("boo")\n  ArrayBuilder.push(b, 1)\n})`],
+    ["tup-fn-ok", `let _xs = Array.build(fn(b) => {\n  let t = (fn(x) => ArrayBuilder.push(b, x), 1)\n  let w: (fn(Int) -> (), Int) = t\n  (w.0)(1)\n  ArrayBuilder.push(b, 2)\n})`],
+    ["rec-fn-bad", `let _xs = Array.build(fn(b) => {\n  let r = { f: fn(x) => ArrayBuilder.push(b, x) }\n  let w: { f: fn(Text) -> () } = r\n  (w.f)("boo")\n  ArrayBuilder.push(b, 1)\n})`],
+    ["rec-fn-ok", `let _xs = Array.build(fn(b) => {\n  let r = { f: fn(x) => ArrayBuilder.push(b, x) }\n  let w: { f: fn(Int) -> () } = r\n  (w.f)(1)\n  ArrayBuilder.push(b, 2)\n})`],
+    ["apply-bad", `let _xs = Array.build(fn(b) => {\n  apply(f: fn(x) => ArrayBuilder.push(b, x), v: "boo")\n  ArrayBuilder.push(b, 1)\n})`],
+    ["apply-ok", `let _xs = Array.build(fn(b) => {\n  apply(f: fn(x) => ArrayBuilder.push(b, x), v: 1)\n  ArrayBuilder.push(b, 2)\n})`],
+    ["two-arg-bad", `let _xs = Array.build(fn(b) => Array.build(fn(o) => {\n  let g = fn(x, y) => { ArrayBuilder.push(b, x)\n    ArrayBuilder.push(o, y) }\n  let w: fn(Text, Int) -> () = g\n  w("boo", 1)\n  ArrayBuilder.push(b, 2)\n}))`],
+    ["two-arg-ok", `let _xs = Array.build(fn(b) => Array.build(fn(o) => {\n  let g = fn(x, y) => { ArrayBuilder.push(b, x)\n    ArrayBuilder.push(o, y) }\n  let w: fn(Int, Text) -> () = g\n  w(1, "ok")\n  ArrayBuilder.push(b, 2)\n}))`],
+    // Container aliases
+    ["h-bad", `let _xs = Array.build(fn(b) => {\n  let h = H { b: b }\n  let w: H(Text) = h\n  ArrayBuilder.push(w.b, "boo")\n  ArrayBuilder.push(b, 1)\n})`],
+    ["h-ok", `let _xs = Array.build(fn(b) => {\n  let h = H { b: b }\n  let w: H(Int) = h\n  ArrayBuilder.push(w.b, 1)\n  ArrayBuilder.push(b, 2)\n})`],
+    ["gb-bad", `let _xs = Array.build(fn(b) => {\n  let g = GB(b)\n  let w: GB(Text) = g\n  match w { GB(x) => ArrayBuilder.push(x, "boo"), }\n  ArrayBuilder.push(b, 1)\n})`],
+    ["gb-ok", `let _xs = Array.build(fn(b) => {\n  let g = GB(b)\n  let w: GB(Int) = g\n  match w { GB(x) => ArrayBuilder.push(x, 1), }\n  ArrayBuilder.push(b, 2)\n})`],
+    ["gh-bad", `let _xs = Array.build(fn(b) => {\n  let g = G(H { b: b })\n  let w: G(H(Text)) = g\n  match w { G(h) => ArrayBuilder.push(h.b, "boo"), }\n  ArrayBuilder.push(b, 1)\n})`],
+    ["w-bad", `let _xs = Array.build(fn(b) => {\n  let w0 = W { p: (b, 1) }\n  let w: W(Text) = w0\n  match w { W { p } => ArrayBuilder.push(p.0, "boo"), }\n  ArrayBuilder.push(b, 1)\n})`],
+    ["h2-bad", `let _xs = Array.build(fn(b) => Array.build(fn(o) => {\n  let h = H2 { x: b, y: o }\n  let w: H2(Text, Int) = h\n  ArrayBuilder.push(w.x, "boo")\n  ArrayBuilder.push(b, 1)\n}))`],
+    ["owrap-bad", `let _xs = Array.build(fn(b) => {\n  let ow: OWrap(ArrayBuilder(Int)) = b\n  let ow2: OWrap(ArrayBuilder(Text)) = ow\n  let _ = ow2\n  ArrayBuilder.push(b, 1)\n})`],
+    // Region joins across if / match / array
+    ["if-join-bad", `let _xs = Array.build(fn(b) => Array.build(fn(o) => {\n  let _j = if true { b } else { o }\n  ArrayBuilder.push(b, 1)\n}))`],
+    ["match-join-bad", `let _xs = Array.build(fn(b) => Array.build(fn(o) => {\n  let _j = match 1 { 0 => b, _ => o, }\n  ArrayBuilder.push(b, 1)\n}))`],
+    ["arr-join-bad", `let _xs = Array.build(fn(b) => Array.build(fn(o) => {\n  let _j = [b, o]\n  ArrayBuilder.push(b, 1)\n}))`],
+    ["owrap-join-bad", `let _xs = Array.build(fn(b) => Array.build(fn(o) => {\n  let ab: OWrap(ArrayBuilder(Int)) = b\n  let ao: OWrap(ArrayBuilder(Int)) = o\n  let _j = if true { ab } else { ao }\n  ArrayBuilder.push(b, 1)\n}))`],
+    // Explicit annotation & method syntax
+    ["ann-b-bad", `let _xs = Array.build(fn(b: ArrayBuilder(Int)) => ArrayBuilder.push(b, true))`],
+    ["ann-b-ok", `let _xs = Array.build(fn(b: ArrayBuilder(Int)) => ArrayBuilder.push(b, 1))`],
+    ["dot-push-bad", `let _xs = Array.build(fn(b) => {\n  b.push(1)\n  b.push("boo")\n})`],
+    ["dot-push-ok", `let _xs = Array.build(fn(b) => {\n  b.push(1)\n  b.push(2)\n})`],
+    ["rec-dot-push-bad", `let _xs = Array.build(fn(b) => {\n  let r = { b: b }\n  (r.b).push(1)\n  (r.b).push("boo")\n})`],
+    ["rec-dot-push-ok", `let _xs = Array.build(fn(b) => {\n  let r = { b: b }\n  (r.b).push(1)\n  (r.b).push(2)\n})`],
+    ["h-dot-push-bad", `let _xs = Array.build(fn(b) => {\n  let h = H { b: b }\n  h.b.push(1)\n  h.b.push("boo")\n})`],
+    ["h-dot-push-ok", `let _xs = Array.build(fn(b) => {\n  let h = H { b: b }\n  h.b.push(1)\n  h.b.push(2)\n})`],
+    ["b-len-ok", `let _xs = Array.build(fn(b) => {\n  b.push(1)\n  let _n: Int = b.len()\n  ()\n})`],
+    ["rb-len-ok", `let _xs = Array.build(fn(b) => {\n  let r = { b: b }\n  (r.b).push(1)\n  let _n: Int = (r.b).len()\n  ()\n})`],
+    ["ab-len-int-bad", `let _n = ArrayBuilder.len(42)`],
+    ["ab-push-lbl-bad", `let _xs = Array.build(fn(b) => ArrayBuilder.push(b, item: 1))`],
+    ["ret-inner-escape-bad", `let _xs = Array.build(fn(outer) => {\n  let _ys = Array.build(fn(inner) => ArrayBuilder.push(outer, inner))\n  ()\n})`],
+    ["ret-inner-ok", `let _xs = Array.build(fn(outer) => {\n  let ys = Array.build(fn(inner) => ArrayBuilder.push(inner, 1))\n  ArrayBuilder.push(outer, ys)\n})`],
+    ["closure-local-b-ok", `let _xs = Array.build(fn(b) => {\n  let _f = fn() => b\n  let _g: fn() -> ArrayBuilder(Int) = _f\n  ArrayBuilder.push(b, 1)\n})`],
+    ["nested-escape-fn-bad", `let _xs = Array.build(fn(outer) => {\n  let _ys = Array.build(fn(inner) => {\n    let f = fn() => inner\n    ArrayBuilder.push(outer, f)\n  })\n  ()\n})`],
+    ["nested-escape-h-bad", `let _xs = Array.build(fn(outer) => {\n  let _ys = Array.build(fn(inner) => ArrayBuilder.push(outer, H { b: inner }))\n  ()\n})`],
+    ["dot-push-var-bad", `let _xs = Array.build(fn(b) => {\n  let t = 1\n  b.push(t)\n  let s = "x"\n  b.push(s)\n})`],
+    ["dot-push-if-ok", `let _xs = Array.build(fn(b) => {\n  if true { b.push(1) } else { b.push(2) }\n})`],
+    ["dot-push-if-bad", `let _xs = Array.build(fn(b) => {\n  if true { b.push(1) } else { b.push("x") }\n})`],
+    ["mkf-pipe-bad", `let _xs = Array.build(fn(b) => {\n  let tmp = b |> mkf()\n  let w: fn(Text) -> () = tmp\n  w("x")\n  ArrayBuilder.push(b, 1)\n})`],
+    ["mkf-pipe-ok", `let _xs = Array.build(fn(b) => {\n  let tmp = b |> mkf()\n  let w: fn(Int) -> () = tmp\n  w(1)\n  ArrayBuilder.push(b, 2)\n})`],
+    ["fn-alias-chain-bad", `let _xs = Array.build(fn(b) => {\n  let f1 = mkf(b: b)\n  let f2 = f1\n  let w: fn(Text) -> () = f2\n  w("x")\n  ArrayBuilder.push(b, 1)\n})`],
+    ["fn-alias-chain-ok", `let _xs = Array.build(fn(b) => {\n  let f1 = mkf(b: b)\n  let f2 = f1\n  let w: fn(Int) -> () = f2\n  w(1)\n  ArrayBuilder.push(b, 2)\n})`],
+    ["h-alias-chain-bad", `let _xs = Array.build(fn(b) => {\n  let h1 = H { b: b }\n  let h2 = h1\n  let w: H(Text) = h2\n  ArrayBuilder.push(w.b, "x")\n  ArrayBuilder.push(b, 1)\n})`],
+    ["rec-alias-chain-bad", `let _xs = Array.build(fn(b) => {\n  let r1 = { b: b }\n  let r2 = r1\n  let w: { b: ArrayBuilder(Text) } = r2\n  ArrayBuilder.push(w.b, "x")\n  ArrayBuilder.push(b, 1)\n})`],
+    ["tup-alias-chain-bad", `let _xs = Array.build(fn(b) => {\n  let t1 = (b, 1)\n  let t2 = t1\n  let w: (ArrayBuilder(Text), Int) = t2\n  ArrayBuilder.push(w.0, "x")\n  ArrayBuilder.push(b, 1)\n})`],
+    ["ab-push-in-rec-bad", `let _xs = Array.build(fn(b) => {\n  let r = { b: b }\n  ArrayBuilder.push(r.b, 1)\n  ArrayBuilder.push(r.b, "x")\n})`],
+  ];
+
+  // Sound Phase 1 accepts where frozen Phase 0A fails to unify unannotated `Array.build`
+  // `ArrayBuilder(?a#1)` with generic `?a#2` / `Int` (confirmed in #1268).
+  const PHASE1_ALLOW_ACCEPT = new Set<string>([
+    "mkf-ok",
+    "ret-b-ok",
+    "h-ok",
+    "gb-ok",
+    "h-dot-push-ok",
+    "closure-local-b-ok",
+    "mkf-pipe-ok",
+    "fn-alias-chain-ok",
+  ]);
+
+  const active = cases.filter(([name]) => !filter || `m3/${name}`.includes(filter));
+  const failures: Failure[] = [];
+
+  await mapLimit(active, CONCURRENCY, async ([name, body], idx) => {
+    const src = `module DM3_${idx}\n${HDR}\npub fn main() -> Int = {\n  ${body}\n  7\n}\n`;
+    let oraOk = true;
+    let oraErr = "";
+    try {
+      typecheckModule(parseModule(src));
+    } catch (err) {
+      oraOk = false;
+      oraErr = err instanceof Error ? err.message : String(err);
+    }
+    const nat = await runTautcAsync(bin, ["__diff-typecheck", "--stdin"], src);
+    let natOk = false;
+    let natErr = "";
+    if (nat.status === 0) {
+      try {
+        const j = JSON.parse(nat.stdout.trim()) as { ok?: boolean; diags?: Array<{ code?: string; message?: string }> };
+        natOk = Boolean(j.ok);
+        natErr = (j.diags ?? []).map((d) => `${d.code}:${d.message}`).join("; ");
+      } catch {
+        failures.push({ id: `m3/${name}`, detail: `bad JSON from __diff-typecheck: ${nat.stdout.slice(0, 120)}` });
+        return;
+      }
+    } else {
+      failures.push({ id: `m3/${name}`, detail: `__diff-typecheck exit ${nat.status}: ${(nat.stderr || nat.stdout).slice(0, 160)}` });
+      return;
+    }
+    const wantOk = PHASE1_ALLOW_ACCEPT.has(name) ? true : oraOk;
+    if (wantOk !== natOk) {
+      failures.push({
+        id: `m3/${name}`,
+        detail: `expected=${wantOk ? "OK" : `ERR(${oraErr.slice(0, 80)})`} vs tautc=${natOk ? "OK" : `ERR(${natErr.slice(0, 80)})`}`,
+      });
+    }
+  });
+
+  if (failures.length > 0) {
+    console.error(`[matrix3/builder-alias] ${failures.length} failure(s) out of ${active.length}:`);
+    for (const f of failures.slice(0, 25)) {
+      console.error(`  FAIL [${f.id}]: ${f.detail}`);
+    }
+  }
+  return { total: active.length, failures };
+}
+
+async function main(): Promise<void> {
+  const args = process.argv.slice(2);
+  let binPath: string | null = null;
+  let filter: string | null = null;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--tautc" && i + 1 < args.length) binPath = args[++i]!;
+    else if (a === "--filter" && i + 1 < args.length) filter = args[++i]!;
+    else if (!binPath) binPath = a;
+    else throw new Error(`Unexpected arg: ${a}`);
+  }
+  if (!binPath) {
+    console.error("Usage: bun run compiler/tests/diff_matrix.ts <path-to-tautc> [--filter <substr>]");
+    console.error("       node compiler/tests/diff_matrix.ts <path-to-tautc> [--filter <substr>]");
+    process.exit(2);
+  }
+
+  const started = performance.now();
+  try {
+    const m1 = await runRuntimeMatrix(binPath, "matrix1/ctx-shape", buildContextShapeMatrix(), filter);
+    const m2 = await runRuntimeMatrix(binPath, "matrix2/opaque", buildOpaqueMatrix(), filter);
+    const m3 = await runBuilderAliasMatrix(binPath, filter);
+
+    const elapsedMs = Number((performance.now() - started).toFixed(1));
+    const totalFailures = m1.failures.length + m2.failures.length + m3.failures.length;
+    const summary = {
+      status: totalFailures === 0 ? "PASS" : "FAIL",
+      runtime: typeof Bun !== "undefined" ? `bun-${Bun.version}` : `node-${process.version}`,
+      matrix1: { checks: m1.total, oracleRejected: m1.oracleRejected, failures: m1.failures.length },
+      matrix2: { checks: m2.total, oracleRejected: m2.oracleRejected, failures: m2.failures.length },
+      matrix3: { checks: m3.total, failures: m3.failures.length },
+      totalChecks: m1.total + m2.total + m3.total,
+      totalFailures,
+      elapsedMs,
+    };
+    console.log(JSON.stringify(summary, null, 2));
+    if (totalFailures > 0) process.exit(1);
+  } finally {
+    for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
+  }
+}
+
+void main();

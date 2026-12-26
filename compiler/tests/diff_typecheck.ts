@@ -8082,6 +8082,201 @@ pub export fn wrap() -> Int fails E = { fail { boom()? } }
 `),
     { ok: true },
   );
+
+  // --- 68. Commit 85 #1238 Neon XHigh B1/B2/B5/B6/B7 ---
+  add(
+    "domain/c85-b5-errset-nullary-ambig-reject",
+    "domain",
+    wrapMod(`
+pub error E1 = | Boom
+pub error E2 = | Boom
+pub export fn wrap() -> Int fails { E1, E2 } = { fail Boom }
+`),
+    { ok: false, code: "AmbiguousConstructor" },
+  );
+  add(
+    "domain/c85-b6-map-arr-len-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub export fn wrap(n: Int) -> Int = {
+  let xs = Array.map([[1, 2], [n]], Array.len)
+  let g: fn(Array(Int)) -> Int = Array.len
+  Array.len(xs) + g([1, 2])
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c85-b6-err-eq-boom-ok",
+    "domain",
+    wrapMod(`
+pub error E = | Boom | Other
+pub export fn wrap(e: E) -> Bool = e == Boom
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c85-b6-let-map-bad-arg-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub export fn wrap() -> Array(Text) = {
+  let g = Array.map
+  g([1], fn(x: Text) => x)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c85-b6-let-map-bad-ret-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub export fn wrap() -> Array(Int) = {
+  let g = Array.map
+  g([1], fn(x: Int) => "hi")
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c85-b6-let-all-bad-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub export fn wrap() -> Bool = {
+  let g = Array.all
+  g([1], fn(x: Text) => true)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  // --- 69. Commit 85 #1248 Opus 5.6 High & Astra 6.3 XHigh ---
+  add(
+    "region/c85-opus-b1-mkf-closure-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+import Core.ArrayBuilder
+pub fn mkf(b: ArrayBuilder(a)) -> fn(a) -> () = { fn(x) => ArrayBuilder.push(b, x) }
+pub export fn wrap() -> Array(Int) = {
+  Array.build(fn(b) => {
+    let tmp = mkf(b: b)
+    let w: fn(Text) -> () = tmp
+    w("boo")
+    ArrayBuilder.push(b, 1)
+    ()
+  })
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "region/c85-opus-b1-ret-builder-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+import Core.ArrayBuilder
+pub export fn wrap() -> Array(Int) = {
+  Array.build(fn(b) => {
+    let tmp = fn() => b
+    let w: fn() -> ArrayBuilder(Text) = tmp
+    ArrayBuilder.push(b, 1)
+    ()
+  })
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c85-astra4-op-rec-map-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub opaque type Pos = Int invariant self > 0
+pub fn id(v: a) -> a = { v }
+pub export fn wrap(n: Int, p: Pos) -> Array({ x: Int }) = {
+  id(v: Array.map([n], fn(i) => if n > 0 { { x: p } } else { { x: 0 - n } }))
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c85-astra4-dmul-id-reject",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+pub domain D = Int in 0..=10
+pub fn id(v: a) -> a = { v }
+pub export fn wrap(q: D) -> Int = {
+  let _x = Decimal.mul_int(1.00d, id(v: q))
+  0
+}
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "domain/c85-astra4-err-no-payload-reject",
+    "domain",
+    wrapMod(`
+pub error E = | Bad(Int)
+pub export fn wrap() -> E = {
+  let z: E = Bad
+  z
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "region/c85-astra4-ab-push-labeled-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+import Core.ArrayBuilder
+pub export fn wrap() -> Array(Int) = {
+  Array.build(fn(b) => { ArrayBuilder.push(b, item: 1) })
+}
+`),
+    { ok: false, code: "ArityMismatch" },
+  );
+  add(
+    "region/c85-astra4-ab-len-nonbuilder-reject",
+    "region",
+    wrapMod(`
+import Core.ArrayBuilder
+pub export fn wrap(n: Int) -> Int = { ArrayBuilder.len(n) }
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "region/c85-astra4-ab-ann-mismatch-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+import Core.ArrayBuilder
+pub export fn wrap() -> Array(Int) = {
+  Array.build(fn(b: ArrayBuilder(Int)) => ArrayBuilder.push(b, true))
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "core/c85-astra4-pipe-core-arr-no-import-reject",
+    "core",
+    wrapMod(`
+pub export fn wrap(n: Int) -> Int = { [n] |> Core.Array.len() }
+`),
+    { ok: false, code: "UnknownConstructor" },
+  );
+  add(
+    "core/c85-astra4-pipe-arr-map-no-import-reject",
+    "core",
+    wrapMod(`
+pub export fn wrap(n: Int) -> Array(Int) = { [n] |> Array.map(fn(x) => x + 1) }
+`),
+    { ok: false, code: "UnknownConstructor" },
+  );
   add(
     "domain/c84-c83-9-id-if-pos-int-reject",
     "domain",

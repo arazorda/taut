@@ -35,6 +35,7 @@ pub struct ModuleCheckReport {
     pub expr_types: Vec<TypeId>,
     pub expr_hint_only: Vec<bool>,
     pub expr_expected_tys: Vec<TypeId>,
+    pub try_err_tys: Vec<TypeId>,
 }
 
 pub struct ScopeFrame {
@@ -100,6 +101,7 @@ pub struct CheckCtx {
     pub expr_types: Vec<TypeId>,
     pub expr_hint_only: Vec<bool>,
     pub expr_expected_tys: Vec<TypeId>,
+    pub try_err_tys: Vec<TypeId>,
 }
 
 pub struct TypecheckResult {
@@ -282,6 +284,409 @@ fn instantiate_opaque_base(mut ctx: CheckCtx, op_def: DefId, base_ty: TypeId, ar
         },
         Option.None => base_ty,
     }
+}
+
+/// Recursively resolves bound inference `TypeVar`s via `ctx.infer_binds`.
+pub fn CheckCtx.resolve_infer_deep(mut ctx: CheckCtx, t: TypeId, depth: u32) -> TypeId {
+    if t.raw == NO_TYPE || depth >= 16u32 || ctx.infer_binds.len() == 0u64 { return t }
+    let memo: std.Map<u32, u32> = std.Map.new()
+    ctx.resolve_infer_deep_memo(t, depth, mut memo)
+}
+
+fn CheckCtx.resolve_infer_deep_memo(mut ctx: CheckCtx, t: TypeId, depth: u32, mut memo: std.Map<u32, u32>) -> TypeId {
+    if t.raw == NO_TYPE || depth >= 16u32 { return t }
+    match memo.get_view(t.raw) {
+        Option.Some(mv) => return TypeId { raw: mv.to_owned() },
+        Option.None => {},
+    }
+    let res: TypeId = match ctx.env.pool.kind(t) {
+        TypeKind.TypeVar { id: vid, is_infer } => {
+            if is_infer {
+                match ctx.infer_binds.get_view(vid) {
+                    Option.Some(bv) => {
+                        let next_t: TypeId = TypeId { raw: bv.to_owned() }
+                        if next_t.raw == t.raw { t } else { ctx.resolve_infer_deep_memo(next_t, depth + 1u32, mut memo) }
+                    },
+                    Option.None => t,
+                }
+            } else {
+                t
+            }
+        },
+        TypeKind.Array { elem } => {
+            let e2: TypeId = ctx.resolve_infer_deep_memo(elem, depth + 1u32, mut memo)
+            if e2.raw == elem.raw { t } else { ctx.env.pool.mk_array(e2) }
+        },
+        TypeKind.ArrayBuilder { elem, reg } => {
+            let e2: TypeId = ctx.resolve_infer_deep_memo(elem, depth + 1u32, mut memo)
+            if e2.raw == elem.raw { t } else { ctx.env.pool.mk_array_builder(e2, reg) }
+        },
+        TypeKind.Secret { inner } => {
+            let i2: TypeId = ctx.resolve_infer_deep_memo(inner, depth + 1u32, mut memo)
+            if i2.raw == inner.raw { t } else { ctx.env.pool.mk_secret(i2) }
+        },
+        TypeKind.Tuple { elems } => {
+            let changed: bool = false
+            let out: Vec<TypeId> = Vec.with_capacity(elems.len.to_u64())
+            let i: u32 = 0u32
+            while i < elems.len {
+                let ei: TypeId = ctx.env.pool.id_at(elems, i)
+                let e2: TypeId = ctx.resolve_infer_deep_memo(ei, depth + 1u32, mut memo)
+                if e2.raw != ei.raw { changed = true }
+                out.push(e2)
+                i = i + 1u32
+            }
+            if changed { ctx.env.pool.mk_tuple(out.view_of()) } else { t }
+        },
+        TypeKind.Record { fields } => {
+            let changed: bool = false
+            let out: Vec<FieldEntry> = Vec.with_capacity(fields.len.to_u64())
+            let i: u32 = 0u32
+            while i < fields.len {
+                let fi: FieldEntry = ctx.env.pool.field_at(fields, i)
+                let t2: TypeId = ctx.resolve_infer_deep_memo(fi.ty, depth + 1u32, mut memo)
+                if t2.raw != fi.ty.raw { changed = true }
+                out.push(FieldEntry { name: fi.name, ty: t2 })
+                i = i + 1u32
+            }
+            if changed { ctx.env.pool.mk_record(out.view_of()) } else { t }
+        },
+        TypeKind.Struct { def, args } => {
+            let changed: bool = false
+            let out: Vec<TypeId> = Vec.with_capacity(args.len.to_u64())
+            let i: u32 = 0u32
+            while i < args.len {
+                let ai: TypeId = ctx.env.pool.id_at(args, i)
+                let a2: TypeId = ctx.resolve_infer_deep_memo(ai, depth + 1u32, mut memo)
+                if a2.raw != ai.raw { changed = true }
+                out.push(a2)
+                i = i + 1u32
+            }
+            if changed { ctx.env.pool.mk_struct(def, out.view_of()) } else { t }
+        },
+        TypeKind.Adt { def, args, is_open } => {
+            let changed: bool = false
+            let out: Vec<TypeId> = Vec.with_capacity(args.len.to_u64())
+            let i: u32 = 0u32
+            while i < args.len {
+                let ai: TypeId = ctx.env.pool.id_at(args, i)
+                let a2: TypeId = ctx.resolve_infer_deep_memo(ai, depth + 1u32, mut memo)
+                if a2.raw != ai.raw { changed = true }
+                out.push(a2)
+                i = i + 1u32
+            }
+            if changed { ctx.env.pool.mk_adt(def, out.view_of(), is_open) } else { t }
+        },
+        TypeKind.Opaque { def, args } => {
+            let changed: bool = false
+            let out: Vec<TypeId> = Vec.with_capacity(args.len.to_u64())
+            let i: u32 = 0u32
+            while i < args.len {
+                let ai: TypeId = ctx.env.pool.id_at(args, i)
+                let a2: TypeId = ctx.resolve_infer_deep_memo(ai, depth + 1u32, mut memo)
+                if a2.raw != ai.raw { changed = true }
+                out.push(a2)
+                i = i + 1u32
+            }
+            if changed { ctx.env.pool.mk_opaque(def, out.view_of()) } else { t }
+        },
+        TypeKind.Fn { params, ret, fails, uses, regions } => {
+            let changed: bool = false
+            let out_p: Vec<TypeId> = Vec.with_capacity(params.len.to_u64())
+            let i: u32 = 0u32
+            while i < params.len {
+                let pi: TypeId = ctx.env.pool.id_at(params, i)
+                let p2: TypeId = ctx.resolve_infer_deep_memo(pi, depth + 1u32, mut memo)
+                if p2.raw != pi.raw { changed = true }
+                out_p.push(p2)
+                i = i + 1u32
+            }
+            let r2: TypeId = ctx.resolve_infer_deep_memo(ret, depth + 1u32, mut memo)
+            if r2.raw != ret.raw { changed = true }
+            if !changed { t } else {
+                let out_f: Vec<TypeId> = Vec.with_capacity(fails.len.to_u64())
+                let fi: u32 = 0u32
+                while fi < fails.len { out_f.push(ctx.env.pool.id_at(fails, fi)); fi = fi + 1u32 }
+                let out_u: Vec<u32> = Vec.with_capacity(uses.len.to_u64())
+                let ui: u32 = 0u32
+                while ui < uses.len { out_u.push(ctx.env.pool.u32_at(uses, ui)); ui = ui + 1u32 }
+                ctx.env.pool.mk_fn(out_p.view_of(), r2, out_f.view_of(), out_u.view_of(), regions)
+            }
+        },
+        _ => t,
+    }
+    memo.insert(t.raw, res.raw)
+    res
+}
+
+/// Synchronizes inference type variables and `ArrayBuilder` element types inside `Fn` params/returns
+/// (`Opus B1`: prevents `let tmp = mkf(b); let w: fn(Text) -> () = tmp; w("boo"); b.push(1)`).
+fn CheckCtx.sync_fn_infer_vars(
+    mut ctx: CheckCtx,
+    exp: TypeId,
+    act: TypeId,
+    sp: taut_syntax.NodeSpan,
+    reason: view str,
+    mut seen: std.Set<u64>,
+) -> bool {
+    if exp.raw == NO_TYPE || act.raw == NO_TYPE || exp.raw == act.raw { return true }
+    let pk: u64 = (exp.raw.to_u64() << 32u64) | act.raw.to_u64()
+    if seen.contains(pk) { return true }
+    let _ = seen.insert(pk)
+    let ke: TypeKind = ctx.env.pool.kind(exp)
+    let ka: TypeKind = ctx.env.pool.kind(act)
+    match ke {
+        TypeKind.TypeVar { id: eid, is_infer: einf } => {
+            if einf {
+                let ka_is_inf: bool = match ka {
+                    TypeKind.TypeVar { is_infer: ai, .. } => ai,
+                    TypeKind.Never => true,
+                    TypeKind.ErrorTy => true,
+                    _ => false,
+                }
+                if !ka_is_inf {
+                    if !ctx.sync_single_infer_var(eid, act, sp, reason, mut seen) { return false }
+                } else {
+                    match ka {
+                        TypeKind.TypeVar { id: aid, is_infer: ainf } => {
+                            if ainf {
+                                match ctx.infer_binds.get_view(aid) {
+                                    Option.Some(abv) => { return ctx.sync_single_infer_var(eid, TypeId { raw: abv.to_owned() }, sp, reason, mut seen) },
+                                    Option.None => {},
+                                }
+                                match ctx.infer_binds.get_view(eid) {
+                                    Option.Some(ebv) => { return ctx.sync_single_infer_var(aid, TypeId { raw: ebv.to_owned() }, sp, reason, mut seen) },
+                                    Option.None => {},
+                                }
+                                match ctx.infer_var_builder_reg.get_view(aid) {
+                                    Option.Some(areg_v) => {
+                                        let areg: u32 = areg_v.to_owned()
+                                        match ctx.builder_elem_tys.get_view(areg) {
+                                            Option.Some(pt_v) => { return ctx.sync_single_infer_var(eid, TypeId { raw: pt_v.to_owned() }, sp, reason, mut seen) },
+                                            Option.None => {},
+                                        }
+                                    },
+                                    Option.None => {},
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                return true
+            }
+        },
+        _ => {},
+    }
+    match ka {
+        TypeKind.TypeVar { id: aid, is_infer: ainf } => {
+            if ainf {
+                let ke_is_inf: bool = match ke {
+                    TypeKind.TypeVar { is_infer: ei, .. } => ei,
+                    TypeKind.Never => true,
+                    TypeKind.ErrorTy => true,
+                    _ => false,
+                }
+                if !ke_is_inf {
+                    return ctx.sync_single_infer_var(aid, exp, sp, reason, mut seen)
+                }
+                return true
+            }
+        },
+        _ => {},
+    }
+    match ke {
+        TypeKind.Array { elem: ee } => {
+            match ka {
+                TypeKind.Array { elem: ae } => return ctx.sync_fn_infer_vars(ee, ae, sp, reason, mut seen),
+                _ => return true,
+            }
+        },
+        TypeKind.ArrayBuilder { elem: ee, reg: er } => {
+            match ka {
+                TypeKind.ArrayBuilder { elem: ae, reg: ar } => {
+                    let ok_ab: bool = ctx.sync_fn_infer_vars(ee, ae, sp, reason, mut seen)
+                    let ee_r: TypeId = ctx.resolve_infer_deep(ee, 0u32)
+                    let ae_r: TypeId = ctx.resolve_infer_deep(ae, 0u32)
+                    let ee_inf: bool = match ctx.env.pool.kind(ee_r) { TypeKind.TypeVar { is_infer: i, .. } => i, TypeKind.Never => true, TypeKind.ErrorTy => true, _ => false }
+                    let ae_inf: bool = match ctx.env.pool.kind(ae_r) { TypeKind.TypeVar { is_infer: i, .. } => i, TypeKind.Never => true, TypeKind.ErrorTy => true, _ => false }
+                    if ar != IMPLICIT_PARAM_REGION && ar > 0u32 && !ee_inf {
+                        match ctx.builder_elem_tys.get_view(ar) {
+                            Option.Some(prev_v) => {
+                                let prev_t: TypeId = TypeId { raw: prev_v.to_owned() }
+                                if !ctx.check_assign_memo(prev_t, ee_r, sp, reason, mut seen) { ok_ab = false }
+                            },
+                            Option.None => {
+                                let _ = ctx.builder_strong_elem_regs.insert(ar)
+                                ctx.builder_elem_tys.insert(ar, ee_r.raw)
+                            },
+                        }
+                    }
+                    if er != IMPLICIT_PARAM_REGION && er > 0u32 && !ae_inf {
+                        match ctx.builder_elem_tys.get_view(er) {
+                            Option.Some(prev_v) => {
+                                let prev_t: TypeId = TypeId { raw: prev_v.to_owned() }
+                                if !ctx.check_assign_memo(prev_t, ae_r, sp, reason, mut seen) { ok_ab = false }
+                            },
+                            Option.None => {
+                                let _ = ctx.builder_strong_elem_regs.insert(er)
+                                ctx.builder_elem_tys.insert(er, ae_r.raw)
+                            },
+                        }
+                    }
+                    return ok_ab
+                },
+                _ => return true,
+            }
+        },
+        TypeKind.Secret { inner: ei } => {
+            match ka {
+                TypeKind.Secret { inner: ai } => return ctx.sync_fn_infer_vars(ei, ai, sp, reason, mut seen),
+                _ => return true,
+            }
+        },
+        TypeKind.Tuple { elems: ee } => {
+            match ka {
+                TypeKind.Tuple { elems: ae } => {
+                    let ok_t: bool = true
+                    let i: u32 = 0u32
+                    while i < ee.len && i < ae.len {
+                        if !ctx.sync_fn_infer_vars(ctx.env.pool.id_at(ee, i), ctx.env.pool.id_at(ae, i), sp, reason, mut seen) { ok_t = false }
+                        i = i + 1u32
+                    }
+                    return ok_t
+                },
+                _ => return true,
+            }
+        },
+        TypeKind.Record { fields: ef } => {
+            match ka {
+                TypeKind.Record { fields: af } => {
+                    let ok_r: bool = true
+                    let i: u32 = 0u32
+                    while i < ef.len {
+                        let efi: FieldEntry = ctx.env.pool.field_at(ef, i)
+                        let j: u32 = 0u32
+                        while j < af.len {
+                            let afj: FieldEntry = ctx.env.pool.field_at(af, j)
+                            if afj.name.raw == efi.name.raw {
+                                if !ctx.sync_fn_infer_vars(efi.ty, afj.ty, sp, reason, mut seen) { ok_r = false }
+                                break
+                            }
+                            j = j + 1u32
+                        }
+                        i = i + 1u32
+                    }
+                    return ok_r
+                },
+                _ => return true,
+            }
+        },
+        TypeKind.Struct { def: ed, args: ea } => {
+            match ka {
+                TypeKind.Struct { def: ad, args: aa } => {
+                    if ed.raw != ad.raw { return true }
+                    let ok_s: bool = true
+                    let i: u32 = 0u32
+                    while i < ea.len && i < aa.len {
+                        if !ctx.sync_fn_infer_vars(ctx.env.pool.id_at(ea, i), ctx.env.pool.id_at(aa, i), sp, reason, mut seen) { ok_s = false }
+                        i = i + 1u32
+                    }
+                    return ok_s
+                },
+                _ => return true,
+            }
+        },
+        TypeKind.Adt { def: ed, args: ea, is_open: _ } => {
+            match ka {
+                TypeKind.Adt { def: ad, args: aa, is_open: _ } => {
+                    if ed.raw != ad.raw { return true }
+                    let ok_a: bool = true
+                    let i: u32 = 0u32
+                    while i < ea.len && i < aa.len {
+                        if !ctx.sync_fn_infer_vars(ctx.env.pool.id_at(ea, i), ctx.env.pool.id_at(aa, i), sp, reason, mut seen) { ok_a = false }
+                        i = i + 1u32
+                    }
+                    return ok_a
+                },
+                _ => return true,
+            }
+        },
+        TypeKind.Opaque { def: ed, args: ea } => {
+            match ka {
+                TypeKind.Opaque { def: ad, args: aa } => {
+                    if ed.raw != ad.raw { return true }
+                    let ok_o: bool = true
+                    let i: u32 = 0u32
+                    while i < ea.len && i < aa.len {
+                        if !ctx.sync_fn_infer_vars(ctx.env.pool.id_at(ea, i), ctx.env.pool.id_at(aa, i), sp, reason, mut seen) { ok_o = false }
+                        i = i + 1u32
+                    }
+                    return ok_o
+                },
+                _ => return true,
+            }
+        },
+        TypeKind.Fn { params: ep, ret: er, .. } => {
+            match ka {
+                TypeKind.Fn { params: ap, ret: ar, .. } => {
+                    let ok_f: bool = true
+                    let i: u32 = 0u32
+                    while i < ep.len && i < ap.len {
+                        if !ctx.sync_fn_infer_vars(ctx.env.pool.id_at(ep, i), ctx.env.pool.id_at(ap, i), sp, reason, mut seen) { ok_f = false }
+                        i = i + 1u32
+                    }
+                    if !ctx.sync_fn_infer_vars(er, ar, sp, reason, mut seen) { ok_f = false }
+                    return ok_f
+                },
+                _ => return true,
+            }
+        },
+        _ => return true,
+    }
+}
+
+fn CheckCtx.sync_single_infer_var(
+    mut ctx: CheckCtx,
+    vid: u32,
+    concrete: TypeId,
+    sp: taut_syntax.NodeSpan,
+    reason: view str,
+    mut seen: std.Set<u64>,
+) -> bool {
+    let ok: bool = true
+    match ctx.infer_var_builder_reg.get_view(vid) {
+        Option.Some(breg_v) => {
+            let breg: u32 = breg_v.to_owned()
+            if breg > 0u32 {
+                match ctx.builder_elem_tys.get_view(breg) {
+                    Option.Some(prev_v) => {
+                        let prev_t: TypeId = TypeId { raw: prev_v.to_owned() }
+                        if !ctx.check_assign_memo(prev_t, concrete, sp, reason, mut seen) {
+                            ok = false
+                        }
+                    },
+                    Option.None => {
+                        let _ = ctx.builder_strong_elem_regs.insert(breg)
+                        ctx.builder_elem_tys.insert(breg, concrete.raw)
+                    },
+                }
+            }
+        },
+        Option.None => {},
+    }
+    match ctx.infer_binds.get_view(vid) {
+        Option.Some(bv) => {
+            let bound_t: TypeId = TypeId { raw: bv.to_owned() }
+            if !ctx.check_assign_memo(bound_t, concrete, sp, reason, mut seen) {
+                ok = false
+            }
+        },
+        Option.None => {
+            ctx.infer_binds.insert(vid, concrete.raw)
+        },
+    }
+    ok
 }
 
 fn CheckCtx.check_assign_memo(
@@ -578,22 +983,34 @@ fn CheckCtx.check_assign_memo(
                         return false
                     }
                     let ok: bool = true
+                    let sync_seen: std.Set<u64> = std.Set.new()
                     let i: u32 = 0u32
                     while i < ep.len {
-                        let eti: TypeId = ctx.env.pool.id_at(ep, i)
-                        let ati: TypeId = ctx.env.pool.id_at(ap, i)
+                        let eti: TypeId = ctx.resolve_infer_deep(ctx.env.pool.id_at(ep, i), 0u32)
+                        let ati: TypeId = ctx.resolve_infer_deep(ctx.env.pool.id_at(ap, i), 0u32)
                         if !fn_slot_compatible_dir(ctx.env, ctx.env.pool, eti, ati, true, false) {
                             let es: str = format_type(ctx.env.pool, ctx.env.interner, expected)
                             let as_s: str = format_type(ctx.env.pool, ctx.env.interner, actual)
                             ctx.diag("TypeMismatch", sp, "Function parameter type mismatch: expected '${es}', got '${as_s}'")
                             return false
                         }
+                        if !ctx.sync_fn_infer_vars(eti, ati, sp, reason, mut sync_seen) {
+                            ok = false
+                        }
                         i = i + 1u32
                     }
-                    if !fn_slot_compatible_dir(ctx.env, ctx.env.pool, er, ar, false, false) {
+                    let er_r: TypeId = ctx.resolve_infer_deep(er, 0u32)
+                    let ar_r: TypeId = ctx.resolve_infer_deep(ar, 0u32)
+                    if !fn_slot_compatible_dir(ctx.env, ctx.env.pool, er_r, ar_r, false, false) {
                         let es: str = format_type(ctx.env.pool, ctx.env.interner, expected)
                         let as_s: str = format_type(ctx.env.pool, ctx.env.interner, actual)
                         ctx.diag("TypeMismatch", sp, "Function return type mismatch (implicit domain narrowing forbidden): expected '${es}', got '${as_s}'")
+                        return false
+                    }
+                    if !ctx.sync_fn_infer_vars(er_r, ar_r, sp, reason, mut sync_seen) {
+                        ok = false
+                    }
+                    if !ok {
                         return false
                     }
                     let _ = ok
@@ -939,11 +1356,13 @@ pub fn check_files_reuse_asts(
         let expr_types_init: Vec<TypeId> = Vec.with_capacity(ast_owned.exprs.len())
         let expr_hint_only_init: Vec<bool> = Vec.with_capacity(ast_owned.exprs.len())
         let expr_expected_tys_init: Vec<TypeId> = Vec.with_capacity(ast_owned.exprs.len())
+        let try_err_tys_init: Vec<TypeId> = Vec.with_capacity(ast_owned.exprs.len())
         let eti: u64 = 0u64
         while eti < ast_owned.exprs.len() {
             expr_types_init.push(TypeId { raw: NO_TYPE })
             expr_hint_only_init.push(false)
             expr_expected_tys_init.push(TypeId { raw: NO_TYPE })
+            try_err_tys_init.push(TypeId { raw: NO_TYPE })
             eti = eti + 1u64
         }
         let ctx = CheckCtx {
@@ -1004,6 +1423,7 @@ pub fn check_files_reuse_asts(
             expr_types: expr_types_init,
             expr_hint_only: expr_hint_only_init,
             expr_expected_tys: expr_expected_tys_init,
+            try_err_tys: try_err_tys_init,
         }
         // Check all decl invariants, top-level `let`s, and `fn` bodies in this module.
         check_module_bodies(mut ctx)
@@ -1089,6 +1509,7 @@ pub fn check_files_reuse_asts(
             expr_types: ctx.expr_types,
             expr_hint_only: ctx.expr_hint_only,
             expr_expected_tys: ctx.expr_expected_tys,
+            try_err_tys: ctx.try_err_tys,
         })
         env = ctx.env
         closed_tbl = ctx.closed_tbl
@@ -1267,6 +1688,9 @@ fn check_fn_decl(mut ctx: CheckCtx, f: taut_syntax.FnDecl) {
     ctx.cur_var_names = Vec.new()
     ctx.cur_var_ids = Vec.new()
     ctx.next_builder_region = 0u32
+    ctx.infer_var_builder_reg = std.Map.new()
+    ctx.builder_elem_tys = std.Map.new()
+    ctx.builder_strong_elem_regs = std.Set.new()
 
     // Collect enclosing function's rigid TypeVars so lambda annotations (`fn(x: a) => ...`) resolve them!
     let tv_i: u64 = 0u64
