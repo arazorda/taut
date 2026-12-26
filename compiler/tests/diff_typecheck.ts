@@ -11007,6 +11007,431 @@ pub fn bad(e: Usd) -> Usd = { Core.Usd.from_decimal(e) }
     { ok: false, code: "UnknownConstructor" },
   );
 
+  // --- Commit 100 (#1612): StaticText fold ordering/named step, CovPat.Record, generic struct patterns, Outcome Or/nested variants ---
+  add(
+    "opaque/c100-fold-static-text-inv-before-step-reject",
+    "opaque",
+    wrapMod(`
+import Core.Array
+fn sql_len(q: StaticText) -> Int = 8
+pub fn main(user: Text) -> Text =
+  Array.fold([user], init: "SELECT 1", invariant (i, acc) => sql_len(q: acc) == 8, step: fn(a: Text, s) => s)
+`),
+    { ok: false, code: "TypeMismatch" },
+    { oracleCheck: false },
+  );
+  add(
+    "opaque/c100-pipe-fold-static-text-inv-before-step-reject",
+    "opaque",
+    wrapMod(`
+import Core.Array
+fn sql_len(q: StaticText) -> Int = 8
+pub fn main(user: Text) -> Text =
+  [user] |> Array.fold(init: "SELECT 1", invariant (i, acc) => sql_len(q: acc) == 8, step: fn(a: Text, s) => s)
+`),
+    { ok: false, code: "TypeMismatch" },
+    { oracleCheck: false },
+  );
+  add(
+    "opaque/c100-fold-named-text-step-ok",
+    "opaque",
+    wrapMod(`
+import Core.Array
+fn g(a: Text, v: Text) -> Text = a ++ v
+pub fn main(s: Text) -> Text = Array.fold([s], init: "a", step: g)
+`),
+    { ok: true },
+    { oracleCheck: false },
+  );
+  add(
+    "opaque/c100-pipe-fold-named-text-step-ok",
+    "opaque",
+    wrapMod(`
+import Core.Array
+fn g(a: Text, v: Text) -> Text = a ++ v
+pub fn main(s: Text) -> Text = [s] |> Array.fold(init: "a", step: g)
+`),
+    { ok: true },
+    { oracleCheck: false },
+  );
+  add(
+    "opaque/c100-fold-named-text-step-inv-sql-reject",
+    "opaque",
+    wrapMod(`
+import Core.Array
+fn sql_len(q: StaticText) -> Int = 8
+fn g(a: Text, v: Text) -> Text = a ++ v
+pub fn main(user: Text) -> Text =
+  Array.fold([user], init: "SELECT 1", invariant (i, acc) => sql_len(q: acc) == 8, step: g)
+`),
+    { ok: false, code: "TypeMismatch" },
+    { oracleCheck: false },
+  );
+  add(
+    "opaque/c100-fold-named-static-text-step-reject",
+    "opaque",
+    wrapMod(`
+import Core.Array
+fn step_st(a: StaticText, s: Text) -> Text = a ++ s
+pub fn main(s: Text) -> Text = Array.fold([s], init: "a", step: step_st)
+`),
+    { ok: false, code: "TypeMismatch" },
+    { oracleCheck: false },
+  );
+  add(
+    "opaque/c100-fold-named-opaque-text-step-ok",
+    "opaque",
+    wrapMod(`
+import Core.Array
+pub opaque type SqlBuf = Text
+fn g(a: SqlBuf, v: Text) -> SqlBuf = a
+pub fn main(s: Text) -> SqlBuf = Array.fold([s], init: "SELECT 1", step: g)
+`),
+    { ok: true },
+    { oracleCheck: false },
+  );
+  add(
+    "opaque/c100-fold-named-opaque-text-step-inv-sql-reject",
+    "opaque",
+    wrapMod(`
+import Core.Array
+fn sql_len(q: StaticText) -> Int = 8
+pub opaque type SqlBuf = Text
+fn g(a: SqlBuf, v: Text) -> SqlBuf = a
+pub fn main(user: Text) -> SqlBuf =
+  Array.fold([user], init: "SELECT 1", invariant (i, acc) => sql_len(q: acc) == 8, step: g)
+`),
+    { ok: false, code: "TypeMismatch" },
+    { oracleCheck: false },
+  );
+
+  // Item 2: CovPat.Record (Opus B1 & NB#3)
+  add(
+    "pattern/c100-some-rec-nonexh-reject",
+    "pattern",
+    wrapMod(`
+type Opt(a) = | Some(a) | None
+pub fn main(n: Int) -> Int = match Opt.Some({ x: n }) { Some({ x: 1 }) => 1, None => 2, }
+`),
+    { ok: false, code: "NonExhaustiveMatch" },
+  );
+  add(
+    "pattern/c100-some-rec-exh-ok",
+    "pattern",
+    wrapMod(`
+type Opt(a) = | Some(a) | None
+pub fn main(n: Int) -> Int = match Opt.Some({ x: n }) { Some({ x: 1 }) => 1, Some({ x: v }) => v, None => 2, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c100-top-rec-wild-ok",
+    "pattern",
+    wrapMod(`
+pub fn main(n: Int) -> Int = match { x: n } { { x: 1 } => 1, _ => 7, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c100-top-rec-nonexh-reject",
+    "pattern",
+    wrapMod(`
+pub fn main(n: Int) -> Int = match { x: n } { { x: 1 } => 1, }
+`),
+    { ok: false, code: "NonExhaustiveMatch" },
+  );
+  add(
+    "pattern/c100-tup-rec-ok",
+    "pattern",
+    wrapMod(`
+pub fn main(n: Int) -> Int = match ({ x: n }, 1) { ({ x: 1 }, 1) => 1, ({ x: 1 }, _) => 2, _ => 3, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c100-tup-rec-unreachable-reject",
+    "pattern",
+    wrapMod(`
+pub fn main(n: Int) -> Int = match ({ x: n }, 1) { ({ x: 1 }, _) => 1, ({ x: 1 }, 2) => 2, _ => 3, }
+`),
+    { ok: false, code: "UnreachablePattern" },
+  );
+  add(
+    "pattern/c100-ctor-rec-payload-ok",
+    "pattern",
+    wrapMod(`
+type Shape = | Circle { r: Int }
+pub fn main(s: Shape) -> Int = match s { Circle { r: 1 } => 1, Circle { r: v } => v, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c100-ctor-rec-payload-nonexh-reject",
+    "pattern",
+    wrapMod(`
+type Shape = | Circle { r: Int }
+pub fn main(s: Shape) -> Int = match s { Circle { r: 1 } => 1, }
+`),
+    { ok: false, code: "NonExhaustiveMatch" },
+  );
+  add(
+    "pattern/c100-nested-rec-ctor-ok",
+    "pattern",
+    wrapMod(`
+type Ev = | Click { at: { x: Int, y: Int } }
+pub fn main(e: Ev) -> Int = match e { Click { at: { x: 1, y: _ } } => 1, Click { at: { x: v, y: _ } } => v, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c100-nested-rec-ctor-or-overlap-reject",
+    "pattern",
+    wrapMod(`
+type Ev = | Click { at: { x: Int, y: Int } }
+pub fn main(e: Ev) -> Int = match e { Click { at: { x: 1 | 1, y: _ } } => 1, Click { at: _ } => 2, }
+`),
+    { ok: false, code: "OverlappingOrPattern" },
+  );
+  add(
+    "pattern/c100-rec-opt-nonexh-reject",
+    "pattern",
+    wrapMod(`
+type Opt(a) = | Some(a) | None
+pub fn main(o: Opt(Int)) -> Int = match ({ x: o }, 1) { ({ x: Some(v) }, _) => v, }
+`),
+    { ok: false, code: "NonExhaustiveMatch" },
+  );
+  add(
+    "pattern/c100-rec-or-ok",
+    "pattern",
+    wrapMod(`
+pub fn main(n: Int) -> Int = match ({ x: n }, 1) { ({ x: 1 | 2 }, _) => 1, _ => 2, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c100-nested-rec-in-tup-ok",
+    "pattern",
+    wrapMod(`
+pub fn main(n: Int) -> Int = match (1, { a: { b: n } }) { (_, { a: { b: 1 } }) => 1, _ => 2, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c100-some-rec-bool-exh-ok",
+    "pattern",
+    wrapMod(`
+type Opt(a) = | Some(a) | None
+pub fn main(b: Bool) -> Int = match Opt.Some({ x: b }) { Some({ x: true }) => 1, Some({ x: false }) => 2, None => 3, }
+`),
+    { ok: true },
+    { oracleCheck: false },
+  );
+  add(
+    "pattern/c100-rec-field-order-dup-reject",
+    "pattern",
+    wrapMod(`
+type Opt(a) = | Some(a) | None
+pub fn main(n: Int, m: Int) -> Int = match Opt.Some({ x: n, y: m }) { Some({ x: 1, y: 2 }) => 1, Some({ y: 2, x: 1 }) => 2, Some({ x: v, y: w }) => v + w, None => 0, }
+`),
+    { ok: false, code: "UnreachablePattern" },
+  );
+  add(
+    "pattern/c100-rec-closed-sum-bypass-reject",
+    "pattern",
+    wrapMod(`
+type Color = | Red | Blue
+pub fn main(c: Color) -> Int = match ({ c: c }, 1) { ({ c: Color.Red }, _) => 1, ({ c: x }, _) => 2, }
+`),
+    { ok: false, code: "WildcardOnAdtForbidden" },
+  );
+
+  // Item 3: Generic struct pattern type-arg substitution (Neon C99-B3 & Opus NB#2)
+  add(
+    "pattern/c100-generic-struct-rest-closed-err-reject",
+    "pattern",
+    wrapMod(`
+pub struct Box(a) { val: a, k: Int }
+pub error E = | A | B
+pub fn main(b: Box(E)) -> Int = match b { Box { k, .. } => k, }
+`),
+    { ok: false, code: "WildcardOnAdtForbidden" },
+  );
+  add(
+    "pattern/c100-generic-struct-wild-closed-err-reject",
+    "pattern",
+    wrapMod(`
+pub struct Box(a) { val: a, k: Int }
+pub error E = | A | B
+pub fn main(b: Box(E)) -> Int = match b { Box { val: _, k } => k, }
+`),
+    { ok: false, code: "WildcardOnAdtForbidden" },
+  );
+  add(
+    "pattern/c100-generic-struct-let-int-ok",
+    "pattern",
+    wrapMod(`
+pub struct Box(a) { val: a }
+pub fn main(n: Int) -> Int = { let Box { val } = Box { val: n }
+  val + 1 }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c100-generic-struct-match-err-exh-ok",
+    "pattern",
+    wrapMod(`
+pub struct Box(a) { val: a }
+pub error E = | A | B
+pub fn main(b: Box(E)) -> Int = match b { Box { val: E.A } => 1, Box { val: E.B } => 2, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c100-generic-struct-match-err-nonexh-reject",
+    "pattern",
+    wrapMod(`
+pub struct Box(a) { val: a }
+pub error E = | A | B
+pub fn main(b: Box(E)) -> Int = match b { Box { val: E.A } => 1, }
+`),
+    { ok: false, code: "NonExhaustiveMatch" },
+  );
+
+  // Item 4: Outcome PatKind.Or & nested variants (Astra P0.4, Neon §3, Opus NB#4)
+  add(
+    "pattern/c100-ensures-outcome-or-ok-fail-ok",
+    "pattern",
+    wrapMod(`
+pub error E = | A | B
+pub fn f(o: Outcome(Int, E)) -> Bool ensures match o { Ok(_) | Fail(_) => true, } = true
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c100-ensures-outcome-fail-vars-ok",
+    "pattern",
+    wrapMod(`
+pub error E = | A | B
+pub fn f(n: Int) -> Int fails E ensures match outcome { Ok(v) => v == 0, Fail(E.A) => true, Fail(E.B) => true, } = n
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c100-ensures-outcome-fail-vars-nonexh-reject",
+    "pattern",
+    wrapMod(`
+pub error E = | A | B
+pub fn f(n: Int) -> Int fails E ensures match outcome { Ok(v) => v == 0, Fail(E.A) => true, } = n
+`),
+    { ok: false, code: "NonExhaustiveMatch" },
+  );
+  add(
+    "pattern/c100-ensures-outcome-fail-or-vars-ok",
+    "pattern",
+    wrapMod(`
+pub error E = | A | B
+pub fn f(n: Int) -> Int fails E ensures match outcome { Ok(_) => true, Fail(E.A | E.B) => true, } = n
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c100-exec-outcome-fail-vars-ok",
+    "pattern",
+    wrapMod(`
+pub error E = | A | B
+pub fn f(o: Outcome(Int, E)) -> Int = match o { Ok(v) => v, Fail(E.A) => 1, Fail(E.B) => 2, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c100-exec-outcome-fail-vars-nonexh-reject",
+    "pattern",
+    wrapMod(`
+pub error E = | A | B
+pub fn f(o: Outcome(Int, E)) -> Int = match o { Ok(v) => v, Fail(E.A) => 1, }
+`),
+    { ok: false, code: "NonExhaustiveMatch" },
+  );
+  add(
+    "pattern/c100-ensures-outcome-errorset-ok",
+    "pattern",
+    wrapMod(`
+pub error E1 = | A1
+pub error E2 = | B1
+pub fn f(n: Int) -> Int fails { E1, E2 } ensures match outcome { Ok(_) => true, Fail(E1.A1) => true, Fail(E2.B1) => true, } = n
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c100-ensures-outcome-errorset-nonexh-reject",
+    "pattern",
+    wrapMod(`
+pub error E1 = | A1
+pub error E2 = | B1
+pub fn f(n: Int) -> Int fails { E1, E2 } ensures match outcome { Ok(_) => true, Fail(E2.B1) => true, } = n
+`),
+    { ok: false, code: "NonExhaustiveMatch" },
+  );
+  add(
+    "pattern/c100-ensures-outcome-ok-some-none-ok",
+    "pattern",
+    wrapMod(`
+type Opt(a) = | Some(a) | None
+pub error E = | A
+pub fn f(o: Outcome(Opt(Int), E)) -> Bool ensures match o { Ok(Some(_)) => true, Ok(None) => true, Fail(E.A) => true, } = true
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c100-ensures-outcome-err-named-ok-ok",
+    "pattern",
+    wrapMod(`
+pub error E = | Boom | Ok
+pub fn g(x: Int) -> Int fails E
+  ensures match outcome { Ok(v) => v == x, Fail(_) => true, }
+= x
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c100-exec-outcome-err-named-ok-exh-ok",
+    "pattern",
+    wrapMod(`
+pub error E = | Boom | Ok
+pub fn f(o: Outcome(Int, E)) -> Int = match o { Ok(v) => v, Fail(E.Boom) => 1, Fail(E.Ok) => 2, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c100-exec-outcome-err-named-ok-bare-ok",
+    "pattern",
+    wrapMod(`
+pub error E = | Boom | Ok
+pub fn f(o: Outcome(Int, E)) -> Int = match o { Ok(v) => v, Fail(Boom) => 1, Fail(Ok) => 2, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c100-r4-nonregular-recursive-struct-ok",
+    "pattern",
+    wrapMod(`
+pub struct R(a) { l: R((a, a)), r: R((a, Int)) }
+pub fn f(x: R(Int)) -> Int = match x { _ => 0 }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c100-s4-box65-closed-adt-reject",
+    "pattern",
+    wrapMod(`
+pub type Color = | Red | Blue
+pub struct Box(a) { v: a }
+pub fn f(x: ${"Box(".repeat(65)}Color${")".repeat(65)}) -> Int = match x { _ => 0 }
+`),
+    { ok: false, code: "WildcardOnAdtForbidden" },
+  );
+
   return cases;
 }
 

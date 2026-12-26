@@ -15553,6 +15553,110 @@ pub export fn main(n: Int) -> Int = {
       nativeOnly: true,
       expectStatus: "ok",
     },
+    // Commit 100 — Astra P0.2 & Neon C99-B1: fast_add_rhs must NOT skip Opaque invariants
+    {
+      id: "domain/c100-fast-add-even-int-direct",
+      group: "domain",
+      src: `module C100EvenDir
+level L1
+realm shared
+import Core.Array
+pub opaque type Even = Int invariant self % 2 == 0
+pub export fn main(n: Int) -> Int = {
+  let e: Even = Array.fold([1, 2], init: 0, step: fn(a: Int, _i) => a + 1)
+  let _x: Even = e
+  n
+}
+`,
+      fn: "C100EvenDir.main",
+      args: [vInt(6)],
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c100-fast-add-even-int-pipe",
+      group: "domain",
+      src: `module C100EvenPipe
+level L1
+realm shared
+import Core.Array
+pub opaque type Even = Int invariant self % 2 == 0
+pub export fn main(n: Int) -> Int = {
+  let e: Even = [1, 2] |> Array.fold(init: 0, step: fn(a: Int, _i) => a + 1)
+  let _x: Even = e
+  n
+}
+`,
+      fn: "C100EvenPipe.main",
+      args: [vInt(6)],
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c100-fast-add-even-int-tail-ret",
+      group: "domain",
+      src: `module C100EvenTail
+level L1
+realm shared
+import Core.Array
+pub opaque type Even = Int invariant self % 2 == 0
+fn mk() -> Even = Array.fold([1, 2], init: 0, step: fn(a: Int, _i) => a + 1)
+pub export fn main(n: Int) -> Int = {
+  let _e = mk()
+  n
+}
+`,
+      fn: "C100EvenTail.main",
+      args: [vInt(6)],
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c100-fast-add-even-dec53",
+      group: "domain",
+      src: `module C100EvenDec
+level L1
+realm shared
+import Core.Array
+import Core.Decimal
+pub opaque type EvenDec = Decimal53(2) invariant self != 0.01d
+pub export fn main(n: Int) -> Int = {
+  let _e: EvenDec = Array.fold([1, 2], init: 0.00d, step: fn(a: Decimal53(2), _i) => a + 0.01d)
+  n
+}
+`,
+      fn: "C100EvenDec.main",
+      args: [vInt(6)],
+      expectTrapKind: "InvariantViolation",
+    },
+    // Commit 100 — Astra P0.3: double-discard invariant (_, _) & fn(_, _) must not emit duplicate _unused
+    {
+      id: "contracts/c100-double-discard-inv-direct-pipe-nested",
+      group: "contracts",
+      src: `module C100DiscardInv
+level L1
+realm shared
+import Core.Array
+pub export fn main(n: Int) -> Int = {
+  let a = Array.fold([1, 2], init: n, invariant (_, _) => true, step: fn(acc, i) => acc + i)
+  let b = [1, 2] |> Array.fold(init: a, invariant (_, _) => true, step: fn(acc, i) => acc + i)
+  let c = Array.fold([1], init: b, invariant (_, _) => true, step: fn(acc, i) => Array.fold([i], init: acc, invariant (_, _) => true, step: fn(x, y) => x + y))
+  let f: fn(Int, Int) -> Int = fn(_, _) => c
+  f(1, 2)
+}
+`,
+      fn: "C100DiscardInv.main",
+      args: [vInt(6)],
+    },
+    {
+      id: "contracts/c100-double-discard-inv-expr-pos",
+      group: "contracts",
+      src: `module C100DiscardExpr
+level L1
+realm shared
+import Core.Array
+pub export fn main(n: Int) -> Int = (Array.fold([1, 2], init: n, invariant (_, _) => true, step: fn(acc, i) => acc + i)) + 1
+`,
+      fn: "C100DiscardExpr.main",
+      args: [vInt(6)],
+    },
     // Commit 96 — Neon C95-B3: Array.fold init-narrowing strictly before step evaluation
     {
       id: "domain/c96-neon-b3-fold-order-fail-direct-inv",

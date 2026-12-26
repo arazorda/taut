@@ -3975,7 +3975,7 @@ fn bind_pattern_ex(mut ctx: CheckCtx, pat_id: u32, ty: TypeId, is_let: bool) {
             let nom_regs: RegionSetId = ctx.env.pool.get_nominal_regions(ty)
             // Check Struct destructuring pattern (`let Account { id, .. } = a` / `match h { H { g } => ... }`)
             match ctx.env.pool.kind(ty) {
-                TypeKind.Struct { def, args: _ } => {
+                TypeKind.Struct { def, args: sargs } => {
                     let si: u64 = 0u64
                     while si < ctx.env.structs.len() {
                         if ctx.env.structs[si].def.raw == def.raw {
@@ -3985,12 +3985,29 @@ fn bind_pattern_ex(mut ctx: CheckCtx, pat_id: u32, ty: TypeId, is_let: bool) {
                                 ctx.diag("TypeMismatch", sp, "Struct pattern '${nm}' does not match type '${sname}'")
                                 return
                             }
+                            let s_subst: SubstMap = SubstMap.new()
+                            let s_has_subst: bool = false
+                            if sargs.len > 0u32 {
+                                match ctx.env.payloads.struct_param_ids.get_view(def.raw) {
+                                    Option.Some(pids) => {
+                                        let pi: u32 = 0u32
+                                        while pi < sargs.len && pi.to_u64() < pids.len() {
+                                            s_subst.set(pids[pi.to_u64()], ctx.env.pool.id_at(sargs, pi))
+                                            s_has_subst = true
+                                            pi = pi + 1u32
+                                        }
+                                    },
+                                    Option.None => {},
+                                }
+                            }
                             let fnames: Vec<str> = Vec.with_capacity(ctx.env.structs[si].field_names.len())
                             let ftypes: Vec<TypeId> = Vec.with_capacity(ctx.env.structs[si].field_types.len())
                             let k: u64 = 0u64
                             while k < ctx.env.structs[si].field_names.len() {
                                 fnames.push(ctx.env.structs[si].field_names[k].clone())
-                                ftypes.push(ctx.env.structs[si].field_types[k])
+                                let raw_ft: TypeId = ctx.env.structs[si].field_types[k]
+                                let inst_ft: TypeId = if s_has_subst { substitute_ty(mut ctx.env.pool, raw_ft, s_subst) } else { raw_ft }
+                                ftypes.push(inst_ft)
                                 k = k + 1u64
                             }
                             let seen_f: std.Set<str> = std.Set.new()
@@ -4019,6 +4036,13 @@ fn bind_pattern_ex(mut ctx: CheckCtx, pat_id: u32, ty: TypeId, is_let: bool) {
                                 if fp.shorthand {
                                     ctx.bind_local(fnm, fty, fp.span)
                                 } else {
+                                    let is_w: bool = match ctx.ast.pats[fp.pat.to_u64()].kind {
+                                        taut_syntax.PatKind.Wildcard => true,
+                                        _ => false,
+                                    }
+                                    if !ctx.in_contract && field_pat_violates_closed_sum(ctx.env.pool, ctx.closed_tbl, fty, is_w, false, false) {
+                                        ctx.diag("WildcardOnAdtForbidden", fp.span, "Wildcard '_' is forbidden on closed ADT/error field '${fnm}'")
+                                    }
                                     bind_pattern_ex(mut ctx, fp.pat, fty, is_let)
                                 }
                                 fi = fi + 1u32
@@ -4384,6 +4408,61 @@ fn collect_variants_into(mut env: TypeEnv, ty: TypeId, mut out: Vec<MatchVariant
     collect_variants_rec(mut env, ty, mut out, mut seen_tys, mut seen_defs)
 }
 
+fn scan_outcome_fail_inner_pat(
+    ast: taut_syntax.Ast,
+    pat_id: u32,
+    mut has_fail_catchall: bool,
+    mut covered_err_vars: std.Set<str>,
+) {
+    match ast.pats[pat_id.to_u64()].kind {
+        taut_syntax.PatKind.Wildcard => { has_fail_catchall = true },
+        taut_syntax.PatKind.Var { name: _ } => { has_fail_catchall = true },
+        taut_syntax.PatKind.Or { alts } => {
+            let oi: u32 = 0u32
+            while oi < alts.len {
+                let alt_id: u32 = ast.id_pool[(alts.start + oi).to_u64()]
+                scan_outcome_fail_inner_pat(ast, alt_id, mut has_fail_catchall, mut covered_err_vars)
+                oi = oi + 1u32
+            }
+        },
+        taut_syntax.PatKind.Ctor { path: ep, is_tuple: _, is_record: _, args: _, fields: _, has_rest: _ } => {
+            let ecp: view taut_syntax.Path = ast.paths[ep.to_u64()]
+            let enm: view str = ast.idents[(ecp.segs.start + ecp.segs.len - 1u32).to_u64()].name
+            let _ = covered_err_vars.insert(enm.to_owned())
+        },
+        _ => {},
+    }
+}
+
+fn scan_outcome_fail_pat(
+    ast: taut_syntax.Ast,
+    pat_id: u32,
+    mut has_fail_catchall: bool,
+    mut covered_err_vars: std.Set<str>,
+) {
+    match ast.pats[pat_id.to_u64()].kind {
+        taut_syntax.PatKind.Wildcard => { has_fail_catchall = true },
+        taut_syntax.PatKind.Var { name: _ } => { has_fail_catchall = true },
+        taut_syntax.PatKind.Or { alts } => {
+            let oi: u32 = 0u32
+            while oi < alts.len {
+                let alt_id: u32 = ast.id_pool[(alts.start + oi).to_u64()]
+                scan_outcome_fail_pat(ast, alt_id, mut has_fail_catchall, mut covered_err_vars)
+                oi = oi + 1u32
+            }
+        },
+        taut_syntax.PatKind.Ctor { path, is_tuple: _, is_record: _, args, fields: _, has_rest: _ } => {
+            let cp: view taut_syntax.Path = ast.paths[path.to_u64()]
+            let nm: view str = ast.idents[(cp.segs.start + cp.segs.len - 1u32).to_u64()].name
+            if nm == "Fail" && args.len == 1u32 {
+                let inner_id: u32 = ast.id_pool[args.start.to_u64()]
+                scan_outcome_fail_inner_pat(ast, inner_id, mut has_fail_catchall, mut covered_err_vars)
+            }
+        },
+        _ => {},
+    }
+}
+
 fn collect_variants_rec(
     mut env: TypeEnv,
     ty: TypeId,
@@ -4421,6 +4500,11 @@ fn collect_variants_rec(
         TypeKind.Adt { def, args, is_open: _ } => {
             let adt_key: u32 = def.raw << 2u32
             if seen_defs.contains(adt_key) {
+                let ai_r: u32 = 0u32
+                while ai_r < args.len {
+                    collect_variants_rec(mut env, env.pool.id_at(args, ai_r), mut out, mut seen_tys, mut seen_defs)
+                    ai_r = ai_r + 1u32
+                }
                 return
             }
             let _ = seen_defs.insert(adt_key)
@@ -4500,12 +4584,35 @@ fn collect_variants_rec(
                 i = i + 1u32
             }
         },
-        TypeKind.Struct { def, args: _ } => {
+        TypeKind.Struct { def, args } => {
             let st_key: u32 = (def.raw << 2u32) | 1u32
             if seen_defs.contains(st_key) {
+                // Do not re-enter the struct's own field definitions (prevents infinite recursion
+                // on non-regular polymorphic structs like `struct R(a) { l: R((a, a)) }`), while
+                // still visiting concrete type arguments (`Box^65(Color)`, `(Box(Int), Box(E))`).
+                let ai_r: u32 = 0u32
+                while ai_r < args.len {
+                    collect_variants_rec(mut env, env.pool.id_at(args, ai_r), mut out, mut seen_tys, mut seen_defs)
+                    ai_r = ai_r + 1u32
+                }
                 return
             }
             let _ = seen_defs.insert(st_key)
+            let subst: SubstMap = SubstMap.new()
+            let has_subst: bool = false
+            if args.len > 0u32 {
+                match env.payloads.struct_param_ids.get_view(def.raw) {
+                    Option.Some(pids) => {
+                        let pi: u32 = 0u32
+                        while pi < args.len && pi.to_u64() < pids.len() {
+                            subst.set(pids[pi.to_u64()], env.pool.id_at(args, pi))
+                            has_subst = true
+                            pi = pi + 1u32
+                        }
+                    },
+                    Option.None => {},
+                }
+            }
             let nested_tys: Vec<TypeId> = Vec.new()
             let si: u64 = 0u64
             while si < env.structs.len() {
@@ -4515,9 +4622,10 @@ fn collect_variants_rec(
                     let fts: Vec<TypeId> = Vec.new()
                     let k: u64 = 0u64
                     while k < s.field_names.len() {
+                        let ft: TypeId = if has_subst { substitute_ty(mut env.pool, s.field_types[k], subst) } else { s.field_types[k] }
+                        nested_tys.push(ft)
                         fns.push(s.field_names[k].clone())
-                        fts.push(s.field_types[k])
-                        nested_tys.push(s.field_types[k])
+                        fts.push(ft)
                         k = k + 1u64
                     }
                     let leaf: view str = taut_core.module_leaf_name(s.name)
@@ -4542,6 +4650,12 @@ fn collect_variants_rec(
             }
         },
         TypeKind.Error { def } => {
+            let err_key: u32 = (def.raw << 2u32) | 2u32
+            if seen_defs.contains(err_key) {
+                return
+            }
+            let _ = seen_defs.insert(err_key)
+            let nested_tys: Vec<TypeId> = Vec.new()
             let ei: u64 = 0u64
             while ei < env.errors.len() {
                 if env.errors[ei].def.raw == def.raw {
@@ -4550,12 +4664,17 @@ fn collect_variants_rec(
                         let v: view VariantInfo = env.errors[ei].variants[vi]
                         let tts: Vec<TypeId> = Vec.new()
                         let k0: u64 = 0u64
-                        while k0 < v.tuple_types.len() { tts.push(v.tuple_types[k0]); k0 = k0 + 1u64 }
+                        while k0 < v.tuple_types.len() {
+                            nested_tys.push(v.tuple_types[k0])
+                            tts.push(v.tuple_types[k0])
+                            k0 = k0 + 1u64
+                        }
                         let fns: Vec<str> = Vec.new()
                         let fts: Vec<TypeId> = Vec.new()
                         let k1: u64 = 0u64
                         while k1 < v.field_names.len() {
                             fns.push(v.field_names[k1].clone())
+                            nested_tys.push(v.field_types[k1])
                             fts.push(v.field_types[k1])
                             k1 = k1 + 1u64
                         }
@@ -4574,6 +4693,18 @@ fn collect_variants_rec(
                     break
                 }
                 ei = ei + 1u64
+            }
+            let ni: u64 = 0u64
+            while ni < nested_tys.len() {
+                collect_variants_rec(mut env, nested_tys[ni], mut out, mut seen_tys, mut seen_defs)
+                ni = ni + 1u64
+            }
+        },
+        TypeKind.ErrorSet { errs } => {
+            let i: u32 = 0u32
+            while i < errs.len {
+                collect_variants_rec(mut env, env.pool.id_at(errs, i), mut out, mut seen_tys, mut seen_defs)
+                i = i + 1u32
             }
         },
         _ => {},
@@ -5213,9 +5344,12 @@ fn check_match_expr(
             field_names: Vec.new(),
             field_types: Vec.new(),
         })
+        collect_variants_into(mut ctx.env, o_ok, mut vars)
+        collect_variants_into(mut ctx.env, o_err, mut vars)
     }
-    let compiled: CompiledMatchTree = compile_simple_match(
+    let compiled: CompiledMatchTree = compile_simple_match_ex(
         ctx.env.pool,
+        ctx.env.interner,
         ctx.closed_tbl,
         mut ctx.tree_pool,
         sty,
@@ -5239,28 +5373,7 @@ fn check_match_expr(
         let ai_o: u32 = 0u32
         while ai_o < arms.len {
             let ap: u32 = ctx.ast.match_arms[(arms.start + ai_o).to_u64()].pat
-            match ctx.ast.pats[ap.to_u64()].kind {
-                taut_syntax.PatKind.Wildcard => { has_fail_catchall = true },
-                taut_syntax.PatKind.Var { name: _ } => { has_fail_catchall = true },
-                taut_syntax.PatKind.Ctor { path, is_tuple: _, is_record: _, args, fields: _, has_rest: _ } => {
-                    let cp: view taut_syntax.Path = ctx.ast.paths[path.to_u64()]
-                    let nm: view str = ctx.ast.idents[(cp.segs.start + cp.segs.len - 1u32).to_u64()].name
-                    if nm == "Fail" && args.len == 1u32 {
-                        let inner_id: u32 = ctx.ast.id_pool[args.start.to_u64()]
-                        match ctx.ast.pats[inner_id.to_u64()].kind {
-                            taut_syntax.PatKind.Wildcard => { has_fail_catchall = true },
-                            taut_syntax.PatKind.Var { name: _ } => { has_fail_catchall = true },
-                            taut_syntax.PatKind.Ctor { path: ep, is_tuple: _, is_record: _, args: _, fields: _, has_rest: _ } => {
-                                let ecp: view taut_syntax.Path = ctx.ast.paths[ep.to_u64()]
-                                let enm: view str = ctx.ast.idents[(ecp.segs.start + ecp.segs.len - 1u32).to_u64()].name
-                                let _ = covered_err_vars.insert(enm.to_owned())
-                            },
-                            _ => {},
-                        }
-                    }
-                },
-                _ => {},
-            }
+            scan_outcome_fail_pat(ctx.ast, ap, mut has_fail_catchall, mut covered_err_vars)
             ai_o = ai_o + 1u32
         }
         if !has_fail_catchall && scrut_outcome_err_ty.raw != NO_TYPE && scrut_outcome_err_ty.raw != TY_NEVER.raw && scrut_outcome_err_ty.raw != TY_ERROR.raw {
@@ -5572,8 +5685,9 @@ fn check_try_catch_expr(
         } else {
             err_ty
         }
-        let compiled: CompiledMatchTree = compile_simple_match(
+        let compiled: CompiledMatchTree = compile_simple_match_ex(
             ctx.env.pool,
+            ctx.env.interner,
             ctx.closed_tbl,
             mut ctx.tree_pool,
             scrut_for_pat,

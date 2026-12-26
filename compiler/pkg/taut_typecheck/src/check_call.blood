@@ -2299,28 +2299,100 @@ fn check_pair_args_ty(
     let _ = ctx.check_assign(want1, g1, sp, fn_name)
 }
 
-fn pre_widen_static_text_fold_acc(mut ctx: CheckCtx, step_expr: u32, acc_ty: TypeId) -> TypeId {
-    if acc_ty.raw == NO_TYPE || ctx.env.pool.kind(acc_ty) != TypeKind.StaticText {
-        return acc_ty
-    }
+fn peek_fold_step_param0(mut ctx: CheckCtx, step_expr: u32) -> TypeId {
     let eff_step: u32 = unwrap_paren_expr(ctx.ast, step_expr)
     match ctx.ast.exprs[eff_step.to_u64()].kind {
         taut_syntax.ExprKind.Lambda { params, .. } => {
             if params.len != 2u32 {
-                return acc_ty
+                return TypeId { raw: NO_TYPE }
             }
             let lp0: view taut_syntax.LambdaParam = ctx.ast.lambda_params[params.start.to_u64()]
             if lp0.ty != taut_syntax.NO_ID {
-                let ann0: TypeId = resolve_local_ty(mut ctx, lp0.ty)
-                if ann0.raw == TY_TEXT.raw || is_same_mod_opaque_text(mut ctx, ann0) {
-                    let _ = ctx.check_assign(ann0, acc_ty, lp0.span, "fold_init")
-                    return ann0
+                return resolve_local_ty(mut ctx, lp0.ty)
+            }
+            TypeId { raw: NO_TYPE }
+        },
+        taut_syntax.ExprKind.Var { name } => {
+            let nm: view str = ctx.ast.idents[name.to_u64()].name
+            match ctx.lookup_local(nm) {
+                Option.Some(lty) => {
+                    match ctx.env.pool.kind(lty) {
+                        TypeKind.Fn { params, .. } => {
+                            if params.len == 2u32 { return ctx.env.pool.id_at(params, 0u32) }
+                        },
+                        _ => {},
+                    }
+                    return TypeId { raw: NO_TYPE }
+                },
+                Option.None => {},
+            }
+            let segs: Vec<str> = Vec.new()
+            segs.push(nm.to_owned())
+            let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, segs)
+            if lk.found && !lk.is_private {
+                if lk.kind == DECL_KIND_LET {
+                    let lty: TypeId = ctx.env.lets[lk.idx.to_u64()].ty
+                    match ctx.env.pool.kind(lty) {
+                        TypeKind.Fn { params, .. } => {
+                            if params.len == 2u32 { return ctx.env.pool.id_at(params, 0u32) }
+                        },
+                        _ => {},
+                    }
+                } else if lk.kind == DECL_KIND_FN {
+                    let finfo: view FnInfo = ctx.env.fns[lk.idx.to_u64()]
+                    if !finfo.is_spec && !finfo.has_requires && finfo.where_var_names.len() == 0u64 && finfo.param_types.len() == 2u64 {
+                        return finfo.param_types[0u64]
+                    }
                 }
             }
-            acc_ty
+            TypeId { raw: NO_TYPE }
         },
-        _ => acc_ty,
+        taut_syntax.ExprKind.PathExpr { path } => {
+            let cp: view taut_syntax.Path = ctx.ast.paths[path.to_u64()]
+            let segs: Vec<str> = Vec.with_capacity(cp.segs.len.to_u64())
+            let pi: u32 = 0u32
+            while pi < cp.segs.len {
+                segs.push(ctx.ast.idents[(cp.segs.start + pi).to_u64()].name.clone())
+                pi = pi + 1u32
+            }
+            let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, segs)
+            if lk.found && !lk.is_private {
+                if lk.kind == DECL_KIND_LET {
+                    let lty: TypeId = ctx.env.lets[lk.idx.to_u64()].ty
+                    match ctx.env.pool.kind(lty) {
+                        TypeKind.Fn { params, .. } => {
+                            if params.len == 2u32 { return ctx.env.pool.id_at(params, 0u32) }
+                        },
+                        _ => {},
+                    }
+                } else if lk.kind == DECL_KIND_FN {
+                    let finfo: view FnInfo = ctx.env.fns[lk.idx.to_u64()]
+                    if !finfo.is_spec && !finfo.has_requires && finfo.where_var_names.len() == 0u64 && finfo.param_types.len() == 2u64 {
+                        return finfo.param_types[0u64]
+                    }
+                }
+            }
+            TypeId { raw: NO_TYPE }
+        },
+        _ => TypeId { raw: NO_TYPE },
     }
+}
+
+fn pre_widen_static_text_fold_acc(mut ctx: CheckCtx, step_expr: u32, acc_ty: TypeId) -> TypeId {
+    if acc_ty.raw == NO_TYPE || ctx.env.pool.kind(acc_ty) != TypeKind.StaticText {
+        return acc_ty
+    }
+    let ann0: TypeId = peek_fold_step_param0(mut ctx, step_expr)
+    if ann0.raw == NO_TYPE {
+        return acc_ty
+    }
+    if ann0.raw == TY_TEXT.raw || is_same_mod_opaque_text(mut ctx, ann0) {
+        let eff_step: u32 = unwrap_paren_expr(ctx.ast, step_expr)
+        let sp: taut_syntax.NodeSpan = ctx.ast.exprs[eff_step.to_u64()].span
+        let _ = ctx.check_assign(ann0, acc_ty, sp, "fold_init")
+        return ann0
+    }
+    acc_ty
 }
 
 fn check_array_fold(
@@ -2397,6 +2469,12 @@ fn check_array_fold(
                     acc_ty = it
                 } else {
                     let _ = ctx.check_assign(acc_ty, it, sp, "fold_init")
+                }
+                if step_ok && acc_ty.raw != NO_TYPE {
+                    let init_step_acc_ty: TypeId = pre_widen_static_text_fold_acc(mut ctx, step_a.value, acc_ty)
+                    if init_step_acc_ty.raw != acc_ty.raw {
+                        acc_ty = init_step_acc_ty
+                    }
                 }
             } else if lbl == "step" {
                 if has_step { ctx.diag("DuplicateArg", a.span, "Duplicate 'step' argument in Array.fold") }
@@ -6947,6 +7025,12 @@ pub fn check_pipe_call_rhs_ex(
                                             fold_regs = ctx.env.pool.union_regions(fold_regs, collect_nominal_captured_regions(mut ctx.env.pool, it))
                                             if acc_ty.raw == NO_TYPE { acc_ty = it }
                                             else { let _ = ctx.check_assign(acc_ty, it, sp, "fold_init") }
+                                            if p_step_ok && acc_ty.raw != NO_TYPE {
+                                                let init_step_acc_ty_p: TypeId = pre_widen_static_text_fold_acc(mut ctx, p_step_a.value, acc_ty)
+                                                if init_step_acc_ty_p.raw != acc_ty.raw {
+                                                    acc_ty = init_step_acc_ty_p
+                                                }
+                                            }
                                         } else if lbl == "step" {
                                             if has_step_p { ctx.diag("DuplicateArg", a.span, "Duplicate 'step' argument in Array.fold") }
                                             has_step_p = true

@@ -977,6 +977,12 @@ function buildCommit87Matrix(): MatrixModule[] {
     `  invariant self % 2 == 0`,
     `pub struct Box99(a) { a: a }`,
     `pub type Opt99(a) = | Some99(a) | None99`,
+    `pub opaque type Even100 = Int`,
+    `  invariant self % 2 == 0`,
+    `pub opaque type EvenDec100 = Decimal53(2)`,
+    `  invariant self != 0.01d`,
+    `pub error E100 = | EA | EB`,
+    `pub struct B100(a) { val: a, k: Int }`,
     `pub struct Bx { v: Int }`,
     `pub struct BxD { v: (D, Int) }`,
     `pub struct Pair { a: D, b: D }`,
@@ -1146,6 +1152,10 @@ function buildCommit87Matrix(): MatrixModule[] {
     `fn mk_even98(k: D) -> Even98 = k`,
     `fn id_d98(x: D) -> D = x`,
     `fn chk_o98_ok(o: Outcome(Text, E)) -> Int\n  ensures match o { Ok(s) => s == "hi", Fail(_) => false, }\n  = 1`,
+    `fn mk_even100_tail() -> Even100 = Array.fold([1, 2], init: 0, step: fn(a: Int, _i) => a + 1)`,
+    `fn mk_evendec100_tail() -> EvenDec100 = Array.fold([1, 2], init: 0.00d, step: fn(a: Decimal53(2), _i) => a + 0.01d)`,
+    `fn chk_or100(o: Outcome(Int, E100)) -> Int\n  ensures match o { Ok(_) | Fail(_) => true, }\n  = 1`,
+    `fn chk_ens_var100(n: Int) -> Int fails { E100 }\n  ensures match outcome { Ok(v) => v == 0, Fail(E100.EA) => true, Fail(E100.EB) => true, }\n  = { if n == 6 { fail E100.EA } else { 0 } }`,
     `fn val(v: a) -> a fails { E } = v`,
     `fn id(v: a) -> a = v`,
   ].join("\n");
@@ -1555,7 +1565,7 @@ function buildCommit87Matrix(): MatrixModule[] {
   }
   const staticTextMod: MatrixModule = {
     modName: "DM6_C98_ST",
-    header: [`level L1`, `realm shared`, `import Core.Array`, `fn sql_c98(q: StaticText) -> Int = 1`, `fn step_st99(a: StaticText, s: Text) -> Text = s`].join("\n"),
+    header: [`level L1`, `realm shared`, `import Core.Array`, `fn sql_c98(q: StaticText) -> Int = 1`, `fn sql_len100(q: StaticText) -> Int = 8`, `fn step_st99(a: StaticText, s: Text) -> Text = s`, `fn g_text100(a: Text, v: Text) -> Text = a ++ v`].join("\n"),
     fns: [
       {
         id: "m6/c98/b2-rej-statictext-map",
@@ -1614,8 +1624,62 @@ function buildCommit87Matrix(): MatrixModule[] {
         nativeExpectInt: 1,
         srcBody: `pub export fn g_st7(n: Int) -> Int = { let u: Text = "x"\n  if Array.fold([u], init: "a", step: fn(a: Text, s) => a ++ s) == "ax" { 1 } else { 0 } }`,
       },
+      // Commit 100: StaticText fold invariant + named Text step.
+      {
+        id: "m6/c100/st-rej-inv-dir",
+        fnName: "g_st8",
+        arg: 6,
+        nativeExpectReject: true,
+        srcBody: `pub export fn g_st8(n: Int) -> Int = { let u: Text = "u"\n  let _r = Array.fold([u], init: "SELECT 1", invariant (i, acc) => sql_len100(q: acc) == 8, step: fn(a: Text, s) => s)\n  1 }`,
+      },
+      {
+        id: "m6/c100/st-rej-inv-pipe",
+        fnName: "g_st9",
+        arg: 6,
+        nativeExpectReject: true,
+        srcBody: `pub export fn g_st9(n: Int) -> Int = { let u: Text = "u"\n  let _r = [u] |> Array.fold(init: "SELECT 1", invariant (i, acc) => sql_len100(q: acc) == 8, step: fn(a: Text, s) => s)\n  1 }`,
+      },
+      {
+        id: "m6/c100/st-acc-named-dir",
+        fnName: "g_st10",
+        arg: 6,
+        nativeExpectInt: 1,
+        srcBody: `pub export fn g_st10(n: Int) -> Int = { let s: Text = "x"\n  if Array.fold([s], init: "a", step: g_text100) == "ax" { 1 } else { 0 } }`,
+      },
+      {
+        id: "m6/c100/st-acc-named-pipe",
+        fnName: "g_st11",
+        arg: 6,
+        nativeExpectInt: 1,
+        srcBody: `pub export fn g_st11(n: Int) -> Int = { let s: Text = "x"\n  if ([s] |> Array.fold(init: "a", step: g_text100)) == "ax" { 1 } else { 0 } }`,
+      },
     ],
   };
+  // Commit 100 (non-StaticText): fast_add_rhs Opaque guard, double-discard invariant, CovPat.Record, generic struct pats, Outcome Or/variants.
+  pushC98(`m6/c100/even-int-dir`, `let e: Even100 = Array.fold([1, 2], init: 0, step: fn(a: Int, _i) => a + 1)\n  let _x: Even100 = e\n  n`);
+  pushC98(`m6/c100/even-int-pipe`, `let e: Even100 = [1, 2] |> Array.fold(init: 0, step: fn(a: Int, _i) => a + 1)\n  let _x: Even100 = e\n  n`);
+  pushC98(`m6/c100/even-int-tail`, `let _e = mk_even100_tail()\n  n`);
+  pushC98(`m6/c100/even-dec-dir`, `let _e: EvenDec100 = Array.fold([1, 2], init: 0.00d, step: fn(a: Decimal53(2), _i) => a + 0.01d)\n  n`);
+  pushC98(`m6/c100/even-dec-pipe`, `let _e: EvenDec100 = [1, 2] |> Array.fold(init: 0.00d, step: fn(a: Decimal53(2), _i) => a + 0.01d)\n  n`);
+  pushC98(`m6/c100/even-dec-tail`, `let _e = mk_evendec100_tail()\n  n`);
+  pushC98(`m6/c100/discard-inv-dir`, `Array.fold([1, 2], init: n, invariant (_, _) => true, step: fn(acc, i) => acc + i)`);
+  pushC98(`m6/c100/discard-inv-pipe`, `[1, 2] |> Array.fold(init: n, invariant (_, _) => true, step: fn(acc, i) => acc + i)`);
+  pushC98(`m6/c100/discard-inv-expr`, `(Array.fold([1, 2], init: n, invariant (_, _) => true, step: fn(acc, i) => acc + i)) + 1`);
+  pushC98(`m6/c100/discard-inv-nested`, `let c = Array.fold([1], init: n, invariant (_, _) => true, step: fn(acc, i) => Array.fold([i], init: acc, invariant (_, _) => true, step: fn(x, y) => x + y))\n  let f: fn(Int, Int) -> Int = fn(_, _) => c\n  f(1, 2)`);
+  pushC98(`m6/c100/cov-rej-some-rec`, `let opt: Opt99({ x: Int }) = Some99({ x: n })\n  match opt { Some99({ x: 1 }) => 1, None99 => 2, }`);
+  pushC98(`m6/c100/cov-rej-tup-rec`, `match ({ x: n }, 1) { ({ x: 1 }, _) => 1, }`);
+  pushC98(`m6/c100/cov-rej-tup-rec-bool`, `match ({ x: n }, n > 1) { ({ x: 1 }, true) => 1, ({ x: 2 }, false) => 2, }`);
+  pushC98(`m6/c100/cov-rej-nested-rec`, `match (1, { a: { b: n } }) { (_, { a: { b: 1 } }) => 1, }`);
+  pushC98(`m6/c100/cov-acc-some-rec`, `let opt: Opt99({ x: Int }) = Some99({ x: n })\n  match opt { Some99({ x: 1 }) => 1, Some99({ x: v }) => v, None99 => 2, }`);
+  pushC98(`m6/c100/cov-acc-top-rec`, `match { x: n } { { x: 1 } => 1, _ => 7, }`);
+  pushC98(`m6/c100/genstruct-rej-rest`, `let b: B100(E100) = B100 { val: E100.EA, k: n }\n  match b { B100 { k, .. } => k, }`);
+  pushC98(`m6/c100/genstruct-rej-wild`, `let b: B100(E100) = B100 { val: E100.EA, k: n }\n  match b { B100 { val: _, k } => k, }`);
+  pushC98(`m6/c100/genstruct-acc-let`, `let Box99 { a } = Box99 { a: n }\n  a + 1`);
+  pushC98(`m6/c100/genstruct-acc-match-err`, `let b: B100(E100) = B100 { val: E100.EA, k: n }\n  match b { B100 { val: E100.EA, .. } => 1, B100 { val: E100.EB, .. } => 2, }`);
+  pushC98(`m6/c100/outcome-acc-or`, `let o: Outcome(Int, E100) = Ok(n)\n  chk_or100(o: o)`);
+  pushC98(`m6/c100/outcome-acc-ens-var`, `try { chk_ens_var100(n: n)? } catch { EA => 1, EB => 2, }`);
+  pushC98(`m6/c100/outcome-acc-exec-match`, `let o: Outcome(Int, E100) = Ok(n)\n  match o { Ok(v) => v, Fail(E100.EA) => 1, Fail(E100.EB) => 2, }`);
+  pushC98(`m6/c100/outcome-rej-missing-eb`, `let o: Outcome(Int, E100) = Ok(n)\n  match o { Ok(v) => v, Fail(E100.EA) => 1, }`);
   return [{ modName: "DM6_C87", header: HDR, fns }, staticTextMod];
 }
 
