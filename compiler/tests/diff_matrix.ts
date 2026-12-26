@@ -108,6 +108,7 @@ interface MatrixFn {
   srcBody: string;
   nativeExpectInt?: number;
   nativeExpectTrap?: string;
+  nativeExpectReject?: boolean;
 }
 
 interface MatrixModule {
@@ -152,6 +153,11 @@ async function runRuntimeMatrix(
       if (fn.nativeExpectInt !== undefined) {
         const okOut: EvalOutcome = { status: "ok", value: { k: "Int", v: String(fn.nativeExpectInt) } };
         nativeOnlyFns.push({ fn, oracleDefault: okOut, oracleSpecs: okOut });
+        continue;
+      }
+      if (fn.nativeExpectReject) {
+        const singleSrc = `module ${mod.modName}\n${mod.header}\n${mod.extraDecls ?? ""}\n${fn.srcBody}\n`;
+        rejectedFns.push({ fn, singleSrc, oraErr: "native-only reject (StaticText)" });
         continue;
       }
       if (fn.nativeExpectTrap !== undefined) {
@@ -965,6 +971,10 @@ function buildCommit87Matrix(): MatrixModule[] {
     `pub domain DN = Int in -20..=10`,
     `pub struct SD97 { v: D }`,
     `pub type Box97 = | Wrap97(D) | Empty97`,
+    `pub opaque type SmallD98 = D`,
+    `  invariant self < 5`,
+    `pub opaque type Even98 = D`,
+    `  invariant self % 2 == 0`,
     `pub struct Bx { v: Int }`,
     `pub struct BxD { v: (D, Int) }`,
     `pub struct Pair { a: D, b: D }`,
@@ -1130,6 +1140,10 @@ function buildCommit87Matrix(): MatrixModule[] {
     `fn h_b2_struct_c96b(n: Int) -> Int = { let q = D.from_int(5)\n  let f: fn(Int) -> Int fails { E } = fn(x: Int) => S96b { a: q, b: may(n: x)? }.b\n  try { f(n)? } catch { Boom => 99, } }`,
     `fn req_c96b_spread(n: Int) -> Int\n  requires h_b2_spread_c96b(n: n) == 99\n  = 1`,
     `fn req_c96b_struct(n: Int) -> Int\n  requires h_b2_struct_c96b(n: n) == 99\n  = 1`,
+    `fn mk_small98(k: D) -> SmallD98 = k`,
+    `fn mk_even98(k: D) -> Even98 = k`,
+    `fn id_d98(x: D) -> D = x`,
+    `fn chk_o98_ok(o: Outcome(Text, E)) -> Int\n  ensures match o { Ok(s) => s == "hi", Fail(_) => false, }\n  = 1`,
     `fn val(v: a) -> a fails { E } = v`,
     `fn id(v: a) -> a = v`,
   ].join("\n");
@@ -1459,7 +1473,61 @@ function buildCommit87Matrix(): MatrixModule[] {
     fnNameBase(`m6/c97/hof-trymap-${s.name}-dir`, `Array.get(Array.try_map(${s.arr}, fn(z: ${s.ty}) => ${s.iexpr}), 0)`, "DomainBoundViolation");
     fnNameBase(`m6/c97/hof-trymap-${s.name}-pipe`, `Array.get(${s.arr} |> Array.try_map(fn(z: ${s.ty}) => ${s.iexpr}), 0)`, "DomainBoundViolation");
   }
-  return [{ modName: "DM6_C87", header: HDR, fns }];
+  // Commit 98: Opus B1, Neon C97-B1..B3, Astra C97 regression.
+  const pushC98 = (id: string, body: string, opts?: { trap?: string; int?: number; rawFn?: boolean }) => {
+    const fnName = `g_${nextG++}`;
+    const srcBody = opts?.rawFn ? body.replaceAll("FN", fnName) : `pub export fn ${fnName}(n: Int) -> Int = {\n  ${body}\n}`;
+    const entry: MatrixFn = { id, fnName, arg: 6, srcBody };
+    if (opts?.trap) entry.nativeExpectTrap = opts.trap;
+    if (opts?.int !== undefined) entry.nativeExpectInt = opts.int;
+    fns.push(entry);
+  };
+  // 1. Opus B1: differing accumulator vs explicit return annotation in Array.fold.
+  for (const [sn, mk] of [["dir", (inv: string, st: string) => `Array.fold([1], init: mk_small98(k: D.from_int(3)),${inv} step: ${st})`], ["pipe", (inv: string, st: string) => `[1] |> Array.fold(init: mk_small98(k: D.from_int(3)),${inv} step: ${st})`]] as const) {
+    pushC98(`m6/c98/b1-smalld-let-${sn}`, `let q = D.from_int(n)\n  let z = ${mk("", "fn(a, _i) -> D => q")}\n  let d: D = z\n  if d > 5 { 99 } else { 1 }`);
+    pushC98(`m6/c98/b1-smalld-expr-${sn}`, `let q = D.from_int(n)\n  if id_d98(x: ${mk("", "fn(a, _i) -> D => q")}) > 5 { 99 } else { 1 }`);
+    pushC98(`m6/c98/b1-smalld-inv-${sn}`, `let q = D.from_int(n)\n  if id_d98(x: ${mk(" invariant (i, a) => i >= 0,", "fn(a: SmallD98, _i) -> D => q")}) > 5 { 99 } else { 1 }`, { trap: "InvariantViolation" });
+    pushC98(`m6/c98/b1-smalld-unann-inv-${sn}`, `let q = D.from_int(n)\n  let z = ${mk(" invariant (i, a) => i >= 0,", "fn(a, _i) -> D => q")}\n  let d: D = z\n  if d > 5 { 99 } else { 1 }`);
+  }
+  for (const [sn, fe] of [["dir", `Array.fold([1], init: mk_even98(k: D.from_int(2)), step: fn(a, _i) -> D => D.from_int(5))`], ["pipe", `[1] |> Array.fold(init: mk_even98(k: D.from_int(2)), step: fn(a, _i) -> D => D.from_int(5))`]] as const) {
+    pushC98(`m6/c98/b1-even-pos-${sn}`, `let _z: Even98 = ${fe}\n  1`);
+  }
+  // 2. Neon C97-B1: block-tail fold lambdas with `?`/`fail` and `1/(n-n)`.
+  for (const [sn, mk] of [["dir", (arr: string, inv: string, st: string) => `Array.fold(${arr}, init: q + q,${inv} step: ${st})`], ["pipe", (arr: string, inv: string, st: string) => `${arr} |> Array.fold(init: q + q,${inv} step: ${st})`]] as const) {
+    pushC98(`m6/c98/b1-boom-nonempty-${sn}`, `let q = D.from_int(n)\n  try { let _r = ${mk("[1]", "", "{ let _ = boom_c96()?\n    fn(a: D, i: Int) => a }")}\n    1 } catch { Boom => 99, }`);
+    pushC98(`m6/c98/b1-boom-empty-${sn}`, `let q = D.from_int(n)\n  let es: Array(Int) = []\n  try { let _r = ${mk("es", "", "{ let _ = boom_c96()?\n    fn(a: D, i: Int) => a }")}\n    1 } catch { Boom => 99, }`);
+    pushC98(`m6/c98/b1-boom-inv-${sn}`, `let q = D.from_int(n)\n  try { let _r = ${mk("[1]", " invariant (i, a) => i >= 0,", "{ let _ = boom_c96()?\n    fn(a: D, i: Int) => a }")}\n    1 } catch { Boom => 99, }`);
+    pushC98(`m6/c98/b1-boom-expr-${sn}`, `let q = D.from_int(n)\n  try { if (${mk("[1]", "", "{ let _ = boom_c96()?\n    fn(a: D, i: Int) => a }")}) == q { 1 } else { 2 } } catch { Boom => 99, }`);
+    pushC98(`m6/c98/b1-div0-nonempty-${sn}`, `let q = D.from_int(n)\n  let _r = ${mk("[1]", "", "{ let _ = 1 / (n - n)\n    fn(a: D, i: Int) => a }")}\n  1`);
+    pushC98(`m6/c98/b1-div0-empty-${sn}`, `let q = D.from_int(n)\n  let es: Array(Int) = []\n  let _r = ${mk("es", "", "{ let _ = 1 / (n - n)\n    fn(a: D, i: Int) => a }")}\n  1`);
+    pushC98(`m6/c98/b1-div0-inv-${sn}`, `let q = D.from_int(n)\n  let _r = ${mk("[1]", " invariant (i, a) => i >= 0,", "{ let _ = 1 / (n - n)\n    fn(a: D, i: Int) => a }")}\n  1`);
+    pushC98(`m6/c98/b1-div0-expr-${sn}`, `let q = D.from_int(n)\n  if (${mk("[1]", "", "{ let _ = 1 / (n - n)\n    fn(a: D, i: Int) => a }")}) == q { 1 } else { 2 }`);
+  }
+  // 3. Neon C97-B2: callback explicit param annotations (reject & accept parity).
+  pushC98(`m6/c98/b2-rej-pos-map`, `Array.get(Array.map([n], fn(z: Pos) => z + 1), 0)`);
+  pushC98(`m6/c98/b2-rej-pos-fold-acc`, `Array.fold([1], init: n, step: fn(a: Pos, i) => a + 1)`);
+  pushC98(`m6/c98/b2-rej-pos-fold-el`, `Array.fold([n], init: 0, step: fn(a, z: Pos) => a + z)`);
+  pushC98(`m6/c98/b2-acc-pos-as-int-map`, `let p: Pos = n\n  Array.get(Array.map([p], fn(z: Int) => z + 1), 0)`);
+  pushC98(`m6/c98/b2-acc-d-closure-map`, `let q = D.from_int(n)\n  let fs = Array.map([q - q], fn(z: D) => fn() => z)\n  let f: fn() -> D = Array.get(fs, 0)\n  if f() == 0 { 1 } else { 0 }`, { int: 1 });
+  // 4. Neon C97-B3: `ensures match` on `Outcome(Text, E)` param.
+  pushC98(`m6/c98/b3-rej-ensures-outcome-arith`, `pub export fn FN(o: Outcome(Text, E)) -> Int\n  ensures match o { Ok(s) => s + 1 == 2, Fail(_) => false, }\n  = 1`, { rawFn: true });
+  pushC98(`m6/c98/b3-acc-ensures-outcome-eq`, `let s: Text = "hi"\n  chk_o98_ok(o: Ok(s))`);
+  // 5. Astra C97 regression: reject parity on `(id)(12)` vs `D`.
+  pushC98(`m6/c98/astra-rej-lt-paren-id`, `if D.from_int(n) < (id)(12) { 1 } else { 0 }`);
+  pushC98(`m6/c98/astra-rej-paren-id-lt`, `if (id)(12) < D.from_int(n) { 1 } else { 0 }`);
+  pushC98(`m6/c98/astra-rej-eq-paren-id`, `if D.from_int(n) == (id)(12) { 1 } else { 0 }`);
+  const staticTextMod: MatrixModule = {
+    modName: "DM6_C98_ST",
+    header: [`level L1`, `realm shared`, `import Core.Array`, `fn sql_c98(q: StaticText) -> Int = 1`].join("\n"),
+    fns: [{
+      id: "m6/c98/b2-rej-statictext-map",
+      fnName: "g_st",
+      arg: 6,
+      nativeExpectReject: true,
+      srcBody: `pub export fn g_st(n: Int) -> Int = Array.get(Array.map(["hello"], fn(s: Text) => sql_c98(q: s)), 0)`,
+    }],
+  };
+  return [{ modName: "DM6_C87", header: HDR, fns }, staticTextMod];
 }
 
 async function runOpaqueBuilderMatrix(

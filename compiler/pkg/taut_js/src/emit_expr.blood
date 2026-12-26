@@ -12302,6 +12302,18 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
             }
             let ssot_acc_f = ctx.lookup_fold_acc_ty(call_expr_id)
             let has_ssot_f = ssot_acc_f.raw != taut_typecheck.NO_TYPE
+            let ssot_unn_dom_f = has_ssot_f && (ctx.type_env.pool.kind(ssot_acc_f) is taut_typecheck.TypeKind.Domain { unnarrowed: true, .. })
+            let pre_acc_ty_f: taut_typecheck.TypeId = if has_ssot_f {
+                if ssot_unn_dom_f { js_no_type() } else { ssot_acc_f }
+            } else if fold_exp_f.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, fold_exp_f) {
+                fold_exp_f
+            } else if fold_ty_f.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, fold_ty_f) {
+                fold_ty_f
+            } else if fold_exp_f.raw != taut_typecheck.NO_TYPE && ty_has_unnarrowed_js(ctx.type_env, fold_exp_f) {
+                js_no_type()
+            } else {
+                init_ty_f
+            }
             let acc_ty_f: taut_typecheck.TypeId = if p0_ann_f.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, p0_ann_f) {
                 p0_ann_f
             } else if step_acc_ty_f.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, step_acc_ty_f) && !ty_has_unnarrowed_js(ctx.type_env, step_acc_ty_f) {
@@ -12322,10 +12334,11 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
             } else if step_ret_ty_f.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, step_ret_ty_f) && !ty_has_unnarrowed_js(ctx.type_env, step_ret_ty_f) {
                 step_ret_ty_f
             } else {
-                acc_ty_f
+                js_no_type()
             }
             let need_dom_f = (ty_contains_domain(ctx.type_env, acc_ty_f) && !ty_has_unnarrowed_js(ctx.type_env, acc_ty_f))
                 || (ty_contains_domain(ctx.type_env, ret_acc_ty_f) && !ty_has_unnarrowed_js(ctx.type_env, ret_acc_ty_f))
+                || (acc_ty_f.raw != taut_typecheck.NO_TYPE && (ctx.type_env.pool.kind(acc_ty_f) is taut_typecheck.TypeKind.Opaque { .. }))
             if need_dom_f || ((ty_contains_domain(ctx.type_env, acc_ty_f) || ty_contains_domain(ctx.type_env, ret_acc_ty_f)) && ctx.contract_mode) {
                 let at = ctx.fresh_tmp()
                 let ac = ctx.fresh_tmp()
@@ -12362,21 +12375,31 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
                 let fjs = capture_expr_js(mut ctx, step_id)
                 let p2 = bytes_to_str_lossy(ctx.pending_stmts)
                 ctx.pending_stmts = move saved_fp
-                let njs = capture_narrow_js(mut ctx, ac, acc_ty_f)
-                let njs_ret = capture_narrow_js(mut ctx, ac, ret_acc_ty_f)
+                let njs = capture_narrow_or_opaque_js(mut ctx, ac, acc_ty_f)
+                let njs_ret = capture_narrow_or_opaque_js(mut ctx, ac, ret_acc_ty_f)
+                let njs_step: str = if !njs_ret.is_empty() && !njs.is_empty() && njs_ret != njs {
+                    "${njs_ret}${njs}"
+                } else if !njs_ret.is_empty() {
+                    njs_ret
+                } else {
+                    njs
+                }
                 if ctx.contract_mode || njs.len() > 0u64 || njs_ret.len() > 0u64 {
                     if !p0.is_empty() || !p1.is_empty() || !p2.is_empty() {
-                        let njs_init = capture_narrow_js(mut ctx, "_fi_${ac}", acc_ty_f)
+                        let njs_pre = capture_narrow_or_opaque_js(mut ctx, "_fi_${ac}", pre_acc_ty_f)
+                        let njs_post = if njs_pre.is_empty() || pre_acc_ty_f.raw != acc_ty_f.raw { njs.clone() } else { "" }
                         if !p0.is_empty() { ctx.pending_stmts.push_str(p0) }
                         ctx.pending_stmts.push_str("const ${at} = ${ajs};\n")
                         if !p1.is_empty() { ctx.pending_stmts.push_str(p1) }
                         ctx.pending_stmts.push_str("const _fi_${ac} = ${ijs};\n")
-                        if !njs_init.is_empty() { ctx.pending_stmts.push_str(njs_init) }
+                        if !njs_pre.is_empty() { ctx.pending_stmts.push_str(njs_pre) }
                         if !p2.is_empty() { ctx.pending_stmts.push_str(p2) }
                         ctx.pending_stmts.push_str("const ${ft} = ${fjs};\n")
-                        ctx.out.push_str("(() => { let ${ac} = _fi_${ac}; for (let ${it} = 0; ${it} < ${at}.length; ${it}++) { ${ac} = ${ft}(${ac}, ${at}[${it}]); ${njs_ret}} return ${ac}; })()")
+                        ctx.out.push_str("(() => { let ${ac} = _fi_${ac}; ${njs_post}for (let ${it} = 0; ${it} < ${at}.length; ${it}++) { ${ac} = ${ft}(${ac}, ${at}[${it}]); ${njs_step}} return ${ac}; })()")
                     } else {
-                        ctx.out.push_str("(() => { const ${at} = ${ajs}; let ${ac} = ${ijs}; ${njs}const ${ft} = ${fjs}; for (let ${it} = 0; ${it} < ${at}.length; ${it}++) { ${ac} = ${ft}(${ac}, ${at}[${it}]); ${njs_ret}} return ${ac}; })()")
+                        let njs_pre_e = capture_narrow_or_opaque_js(mut ctx, ac, pre_acc_ty_f)
+                        let njs_post_e = if njs_pre_e.is_empty() || pre_acc_ty_f.raw != acc_ty_f.raw { njs.clone() } else { "" }
+                        ctx.out.push_str("(() => { const ${at} = ${ajs}; let ${ac} = ${ijs}; ${njs_pre_e}const ${ft} = ${fjs}; ${njs_post_e}for (let ${it} = 0; ${it} < ${at}.length; ${it}++) { ${ac} = ${ft}(${ac}, ${at}[${it}]); ${njs_step}} return ${ac}; })()")
                     }
                     return true
                 }
@@ -13100,6 +13123,36 @@ fn unwrap_block_tail_lambda(ast: taut_syntax.Ast, id: u32) -> u32 {
     cur
 }
 
+fn capture_narrow_or_opaque_js(
+    mut ctx: JsEmitCtx,
+    var_js: view str,
+    ty: taut_typecheck.TypeId,
+) -> str {
+    if ty.raw == taut_typecheck.NO_TYPE {
+        return ""
+    }
+    if ty_contains_domain(ctx.type_env, ty) {
+        return capture_narrow_js(mut ctx, var_js, ty)
+    }
+    match ctx.type_env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Opaque { def, .. } => {
+            match ctx.type_env.opaque_by_def.get_view(def.raw) {
+                .Some(oi_v) => {
+                    let cp0 = ctx.smap_mark()
+                    emit_opaque_check_with_base(mut ctx, oi_v.to_owned().to_u64(), var_js, ty)
+                    let v0: [u8] = ctx.out.view_of()[cp0.out_len..ctx.out.len()]
+                    let cb = std.bytes.Bytes.with_capacity(v0.len())
+                    cb.push_bytes(v0)
+                    ctx.restore_smap(cp0)
+                    try { std.bytes.Bytes.into_str(move cb)? } catch { _ => "" }
+                }
+                .None => "",
+            }
+        }
+        _ => "",
+    }
+}
+
 fn capture_param_ann_check_js(
     mut ctx: JsEmitCtx,
     var_js: view str,
@@ -13281,6 +13334,14 @@ fn emit_array_fold_with_inv_stmt_args(
     }
     let ssot_acc_wi = ctx.lookup_fold_acc_ty(fold_expr_id)
     let has_ssot_wi = ssot_acc_wi.raw != taut_typecheck.NO_TYPE
+    let ssot_unn_dom_wi = has_ssot_wi && (ctx.type_env.pool.kind(ssot_acc_wi) is taut_typecheck.TypeKind.Domain { unnarrowed: true, .. })
+    let pre_acc_ty_wi: taut_typecheck.TypeId = if has_ssot_wi {
+        if ssot_unn_dom_wi { js_no_type() } else { ssot_acc_wi }
+    } else if fold_ty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, fold_ty) && !ty_has_unnarrowed_js(ctx.type_env, fold_ty) {
+        fold_ty
+    } else {
+        init_ty
+    }
     let acc_ty: taut_typecheck.TypeId = if p0_ann_ty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, p0_ann_ty) {
         p0_ann_ty
     } else if step_acc_ty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, step_acc_ty) && !ty_has_unnarrowed_js(ctx.type_env, step_acc_ty) {
@@ -13296,51 +13357,48 @@ fn emit_array_fold_with_inv_stmt_args(
         ret_ann_wi1
     } else if step_ret_ty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, step_ret_ty) && !ty_has_unnarrowed_js(ctx.type_env, step_ret_ty) {
         step_ret_ty
-    } else if has_ssot_wi {
-        acc_ty
-    } else if step_ret_ty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, step_ret_ty) {
-        step_ret_ty
     } else {
-        acc_ty
+        js_no_type()
     }
-    let narrow_init_js: str = if ty_contains_domain(ctx.type_env, acc_ty) {
-        capture_narrow_js(mut ctx, acc_js, acc_ty)
+    let narrow_init_js: str = capture_narrow_or_opaque_js(mut ctx, acc_js, acc_ty)
+    let narrow_fr_acc_js: str = capture_narrow_or_opaque_js(mut ctx, "_fr", acc_ty)
+    let narrow_fr_ret_js: str = capture_narrow_or_opaque_js(mut ctx, "_fr", ret_acc_ty)
+    let narrow_fr_js: str = if !narrow_fr_ret_js.is_empty() && !narrow_fr_acc_js.is_empty() && narrow_fr_ret_js != narrow_fr_acc_js {
+        "${narrow_fr_ret_js}${narrow_fr_acc_js}"
+    } else if !narrow_fr_ret_js.is_empty() {
+        narrow_fr_ret_js
     } else {
-        ""
-    }
-    let narrow_fr_js: str = if ty_contains_domain(ctx.type_env, ret_acc_ty) {
-        capture_narrow_js(mut ctx, "_fr", ret_acc_ty)
-    } else {
-        ""
+        narrow_fr_acc_js
     }
     let any_arg_p: bool = !arr_p.is_empty() || !init_p.is_empty() || !step_p.is_empty()
     if any_arg_p {
         let init_t = ctx.fresh_tmp()
-        let narrow_init_t_js: str = if ty_contains_domain(ctx.type_env, acc_ty) {
-            capture_narrow_js(mut ctx, init_t, acc_ty)
-        } else {
-            ""
-        }
+        let narrow_pre_init_js: str = capture_narrow_or_opaque_js(mut ctx, init_t, pre_acc_ty_wi)
+        let narrow_post_init_js: str = if narrow_pre_init_js.is_empty() || pre_acc_ty_wi.raw != acc_ty.raw { narrow_init_js } else { "" }
         if !arr_p.is_empty() { ctx.out.push_str(arr_p) }
         ctx.writeln("const ${arr_t} = ${arr_js};")
         if !init_p.is_empty() { ctx.out.push_str(init_p) }
         ctx.writeln("const ${init_t} = ${init_js};")
-        if !narrow_init_t_js.is_empty() { ctx.write_indent(); ctx.out.push_str(narrow_init_t_js) }
+        if !narrow_pre_init_js.is_empty() { ctx.write_indent(); ctx.out.push_str(narrow_pre_init_js) }
         if !step_p.is_empty() { ctx.out.push_str(step_p) }
         ctx.writeln("const ${fn_t} = ${step_chk_js};")
         ctx.writeln("const ${target_js} = (() => {")
         ctx.indent = ctx.indent + 1u32
         ctx.writeln("let ${acc_js} = ${init_t};")
+        if !narrow_post_init_js.is_empty() { ctx.write_indent(); ctx.out.push_str(narrow_post_init_js) }
     } else {
+        let narrow_pre_e1: str = capture_narrow_or_opaque_js(mut ctx, acc_js, pre_acc_ty_wi)
+        let narrow_post_e1: str = if narrow_pre_e1.is_empty() || pre_acc_ty_wi.raw != acc_ty.raw { narrow_init_js } else { "" }
         ctx.writeln("const ${target_js} = (() => {")
         ctx.indent = ctx.indent + 1u32
         ctx.writeln("const ${arr_t} = ${arr_js};")
         ctx.writeln("let ${acc_js} = ${init_js};")
-        if !narrow_init_js.is_empty() { ctx.write_indent(); ctx.out.push_str(narrow_init_js) }
+        if !narrow_pre_e1.is_empty() { ctx.write_indent(); ctx.out.push_str(narrow_pre_e1) }
         ctx.write_indent()
         ctx.out.push_str("const ${fn_t} = ")
         emit_expr_js(mut ctx, step_expr)
         ctx.out.push_str(";\n")
+        if !narrow_post_e1.is_empty() { ctx.write_indent(); ctx.out.push_str(narrow_post_e1) }
     }
     ctx.writeln("for (let ${i_js} = 0; ${i_js} < ${arr_t}.length; ${i_js}++) {")
     ctx.indent = ctx.indent + 1u32
@@ -13460,6 +13518,14 @@ fn emit_array_fold_with_inv(
     }
     let ssot_acc_wi2 = ctx.lookup_fold_acc_ty(call_expr_id)
     let has_ssot_wi2 = ssot_acc_wi2.raw != taut_typecheck.NO_TYPE
+    let ssot_unn_dom_wi2 = has_ssot_wi2 && (ctx.type_env.pool.kind(ssot_acc_wi2) is taut_typecheck.TypeKind.Domain { unnarrowed: true, .. })
+    let pre_acc_ty_wi2: taut_typecheck.TypeId = if has_ssot_wi2 {
+        if ssot_unn_dom_wi2 { js_no_type() } else { ssot_acc_wi2 }
+    } else if fold_ty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, fold_ty) && !ty_has_unnarrowed_js(ctx.type_env, fold_ty) {
+        fold_ty
+    } else {
+        init_ty
+    }
     let acc_ty: taut_typecheck.TypeId = if p0_ann_ty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, p0_ann_ty) {
         p0_ann_ty
     } else if step_acc_ty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, step_acc_ty) && !ty_has_unnarrowed_js(ctx.type_env, step_acc_ty) {
@@ -13475,22 +13541,18 @@ fn emit_array_fold_with_inv(
         ret_ann_wi2
     } else if step_ret_ty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, step_ret_ty) && !ty_has_unnarrowed_js(ctx.type_env, step_ret_ty) {
         step_ret_ty
-    } else if has_ssot_wi2 {
-        acc_ty
-    } else if step_ret_ty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, step_ret_ty) {
-        step_ret_ty
     } else {
-        acc_ty
+        js_no_type()
     }
-    let narrow_init_js: str = if ty_contains_domain(ctx.type_env, acc_ty) {
-        capture_narrow_js(mut ctx, acc_js, acc_ty)
+    let narrow_init_js: str = capture_narrow_or_opaque_js(mut ctx, acc_js, acc_ty)
+    let narrow_fr_acc_js: str = capture_narrow_or_opaque_js(mut ctx, "_fr", acc_ty)
+    let narrow_fr_ret_js: str = capture_narrow_or_opaque_js(mut ctx, "_fr", ret_acc_ty)
+    let narrow_fr_js: str = if !narrow_fr_ret_js.is_empty() && !narrow_fr_acc_js.is_empty() && narrow_fr_ret_js != narrow_fr_acc_js {
+        "${narrow_fr_ret_js}${narrow_fr_acc_js}"
+    } else if !narrow_fr_ret_js.is_empty() {
+        narrow_fr_ret_js
     } else {
-        ""
-    }
-    let narrow_fr_js: str = if ty_contains_domain(ctx.type_env, ret_acc_ty) {
-        capture_narrow_js(mut ctx, "_fr", ret_acc_ty)
-    } else {
-        ""
+        narrow_fr_acc_js
     }
     let step_body_id: u32 = match ctx.ast.exprs[step_expr.to_u64()].kind {
         taut_syntax.ExprKind.Lambda { body, .. } => body,
@@ -13498,21 +13560,20 @@ fn emit_array_fold_with_inv(
     }
     if !arr_p.is_empty() || !init_p.is_empty() || !step_p.is_empty() {
         let init_t = ctx.fresh_tmp()
-        let narrow_init_t_js: str = if ty_contains_domain(ctx.type_env, acc_ty) {
-            capture_narrow_js(mut ctx, init_t, acc_ty)
-        } else {
-            ""
-        }
+        let narrow_pre_init_js: str = capture_narrow_or_opaque_js(mut ctx, init_t, pre_acc_ty_wi2)
+        let narrow_post_init_js: str = if narrow_pre_init_js.is_empty() || pre_acc_ty_wi2.raw != acc_ty.raw { narrow_init_js } else { "" }
         if !arr_p.is_empty() { ctx.pending_stmts.push_str(arr_p) }
         ctx.pending_stmts.push_str("const ${arr_t} = ${arr_js};\n")
         if !init_p.is_empty() { ctx.pending_stmts.push_str(init_p) }
         ctx.pending_stmts.push_str("const ${init_t} = ${init_js};\n")
-        if !narrow_init_t_js.is_empty() { ctx.pending_stmts.push_str(narrow_init_t_js) }
+        if !narrow_pre_init_js.is_empty() { ctx.pending_stmts.push_str(narrow_pre_init_js) }
         if !step_p.is_empty() { ctx.pending_stmts.push_str(step_p) }
         ctx.pending_stmts.push_str("const ${fn_t} = ${step_js};\n")
-        ctx.out.push_str("(() => { let ${acc_js} = ${init_t}; for (let ${i_js} = 0; ${i_js} < ${arr_t}.length; ${i_js}++) { ${inv_p}if (!(${inv_js})) _trapLoopInvariant(\"Array.fold invariant violated\"); ")
+        ctx.out.push_str("(() => { let ${acc_js} = ${init_t}; ${narrow_post_init_js}for (let ${i_js} = 0; ${i_js} < ${arr_t}.length; ${i_js}++) { ${inv_p}if (!(${inv_js})) _trapLoopInvariant(\"Array.fold invariant violated\"); ")
     } else {
-        ctx.out.push_str("(() => { const ${arr_t} = ${arr_js}; let ${acc_js} = ${init_js}; ${narrow_init_js}const ${fn_t} = ${step_js}; for (let ${i_js} = 0; ${i_js} < ${arr_t}.length; ${i_js}++) { ${inv_p}if (!(${inv_js})) _trapLoopInvariant(\"Array.fold invariant violated\"); ")
+        let narrow_pre_e2: str = capture_narrow_or_opaque_js(mut ctx, acc_js, pre_acc_ty_wi2)
+        let narrow_post_e2: str = if narrow_pre_e2.is_empty() || pre_acc_ty_wi2.raw != acc_ty.raw { narrow_init_js } else { "" }
+        ctx.out.push_str("(() => { const ${arr_t} = ${arr_js}; let ${acc_js} = ${init_js}; ${narrow_pre_e2}const ${fn_t} = ${step_js}; ${narrow_post_e2}for (let ${i_js} = 0; ${i_js} < ${arr_t}.length; ${i_js}++) { ${inv_p}if (!(${inv_js})) _trapLoopInvariant(\"Array.fold invariant violated\"); ")
     }
     ctx.record_expr_span(step_body_id, "")
     ctx.out.push_str("const _fr = ${fn_t}(${acc_js}, ${arr_t}[${i_js}]); if (_fr && _fr._fail) return _fr; ${narrow_fr_js}${acc_js} = _fr; } const ${i_js} = ${arr_t}.length; ${inv_p}if (!(${inv_js})) _trapLoopInvariant(\"Array.fold invariant violated\"); return ${acc_js}; })()")
@@ -16319,20 +16380,16 @@ fn emit_array_fold_inline(
                     try { std.bytes.Bytes.into_str(move cb)? } catch { _ => "" }
                 }
                 .None => {
-                    if ty_contains_domain(ctx.type_env, eff_init_ty) {
-                        let cp0 = ctx.smap_mark()
-                        emit_narrow_val_for_ty(mut ctx, acc_js, eff_init_ty)
-                        let v0: [u8] = ctx.out.view_of()[cp0.out_len..ctx.out.len()]
-                        let cb = std.bytes.Bytes.with_capacity(v0.len())
-                        cb.push_bytes(v0)
-                        ctx.restore_smap(cp0)
-                        try { std.bytes.Bytes.into_str(move cb)? } catch { _ => "" }
-                    } else {
-                        ""
-                    }
+                    capture_narrow_or_opaque_js(mut ctx, acc_js, eff_init_ty)
                 }
             }
-            let step_dom_chk_fi: str = if !ret_chk_fi.is_empty() { ret_chk_fi } else { dom_chk_s }
+            let step_dom_chk_fi: str = if !ret_chk_fi.is_empty() && !dom_chk_s.is_empty() && ret_chk_fi != dom_chk_s {
+                "${ret_chk_fi}${dom_chk_s}"
+            } else if !ret_chk_fi.is_empty() {
+                ret_chk_fi
+            } else {
+                dom_chk_s
+            }
             ctx.pop_scope()
             if !arr_p.is_empty() || !init_p.is_empty() {
                 let init_t = ctx.fresh_tmp()
@@ -16691,7 +16748,9 @@ fn emit_array_fold_stmt_args(
                 ctx.writeln("${acc_tmp} = ${body_js};")
                 if !ret_chk_fs.is_empty() {
                     ctx.write_indent(); ctx.out.push_str(ret_chk_fs)
-                } else {
+                }
+                let need_acc_after_ret_fs: bool = ret_chk_fs.is_empty() || ret_ann_ty_fs.raw != acc_ty.raw
+                if need_acc_after_ret_fs {
                     match acc_dom_idx {
                         .Some(di) => {
                             let dinfo: view taut_typecheck.DomainInfo = ctx.type_env.domains[di.to_u64()]
@@ -16702,8 +16761,9 @@ fn emit_array_fold_stmt_args(
                                 emit_opaque_check_with_base(mut ctx, oi.to_u64(), acc_tmp, acc_ty)
                             }
                             .None => {
-                                if !ctx.contract_mode && ty_contains_domain(ctx.type_env, acc_ty) {
-                                    emit_narrow_val_for_ty(mut ctx, acc_tmp, acc_ty)
+                                let acc_chk_fs = capture_narrow_or_opaque_js(mut ctx, acc_tmp, acc_ty)
+                                if !acc_chk_fs.is_empty() && (!ctx.contract_mode || !ty_contains_domain(ctx.type_env, acc_ty)) {
+                                    ctx.write_indent(); ctx.out.push_str(acc_chk_fs)
                                 }
                             }
                         },

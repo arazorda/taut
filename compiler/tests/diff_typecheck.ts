@@ -10791,6 +10791,109 @@ pub fn f(o: Outcome(Int, Never)) -> Bool = match o {
     { ok: false, code: "PatternTypeMismatch" },
   );
 
+  // Commit 98 (#1584): Neon C97-B2 (explicit callback param ann), C97-B3 (ensures non-return Outcome),
+  // and Astra C97 regression (`D < (id)(12)` rejected matching Phase 0A).
+  add(
+    "opaque/c98-neon-b2-map-static-text-to-text-reject",
+    "opaque",
+    wrapMod(`
+import Core.Array
+fn sql(q: StaticText) -> Int = 1
+pub fn f() -> Array(Int) = Array.map(["hello"], fn(s: Text) => sql(q: s))
+`),
+    { ok: false, code: "TypeMismatch" },
+    { oracleCheck: false },
+  );
+  add(
+    "opaque/c98-neon-b2-map-pos-arith-reject",
+    "opaque",
+    wrapMod(`
+import Core.Array
+pub opaque type Pos = Int invariant self > 0
+pub fn f(n: Int) -> Array(Int) = Array.map([n], fn(z: Pos) => z + 1)
+`),
+    { ok: false, code: "TypeMismatch" },
+    { oracleCheck: false },
+  );
+  add(
+    "opaque/c98-neon-b2-map-pos-to-int-ok",
+    "opaque",
+    wrapMod(`
+import Core.Array
+pub opaque type Pos = Int invariant self > 0
+fn mk(n: Int) -> Pos = n
+pub fn f(n: Int) -> Int = {
+  let p: Pos = mk(n: n)
+  Array.get(Array.map([p], fn(z: Int) => z + 1), 0)
+}
+`),
+    { ok: true },
+    { oracleCheck: false },
+  );
+  add(
+    "domain/c98-neon-b2-map-z-d-closure-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain D = Int in 0..=10
+pub fn f(q: D) -> D = {
+  let fs = Array.map([q - q], fn(z: D) => fn() => z)
+  let g: fn() -> D = Array.get(fs, 0)
+  g()
+}
+`),
+    { ok: true },
+  );
+  add(
+    "type/c98-neon-b3-ensures-nonret-outcome-reject",
+    "type",
+    wrapMod(`
+pub error E = | Boom
+pub fn chk(o: Outcome(Text, E)) -> Int ensures match o { Ok(s) => s + 1 == 2, Fail(_) => false, } = 1
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "type/c98-neon-b3-ensures-nonret-outcome-ok",
+    "type",
+    wrapMod(`
+pub error E = | Boom
+pub fn chk(o: Outcome(Text, E)) -> Int ensures match o { Ok(s) => s == "hi", Fail(_) => false, } = 1
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c98-astra-d-lt-paren-id-lit-reject",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+fn id(x: a) -> a = x
+pub fn f(n: Int) -> Bool = D.from_int(n) < (id)(12)
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "domain/c98-astra-paren-id-lit-lt-d-reject",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+fn id(x: a) -> a = x
+pub fn f(n: Int) -> Bool = (id)(12) < D.from_int(n)
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "pattern/c98-fuzz-980202-let-ok-refutable-reject",
+    "pattern",
+    wrapMod(`
+pub fn f() -> Int = {
+  let Ok(1) = Ok(1)
+  1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
   return cases;
 }
 
