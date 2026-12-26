@@ -6791,28 +6791,87 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
             ctx.out.push_str("_arrMap("); emit_args_list(mut ctx, arg_ids); ctx.out.push_byte(41u8); return true
         }
         if fn_name == "fold" && arg_ids.len() == 3u64 {
-            let init_ty_f = ctx.expr_ty(arg_ids[1])
-            if ctx.contract_mode && ty_contains_domain(ctx.type_env, init_ty_f) {
+            let arr_id: u32 = arg_ids[0]
+            let init_id: u32 = arg_ids[1]
+            let step_id: u32 = arg_ids[2]
+            // C68-1 defensive hardening: resolve `init:` / `step:` by label (falling back to positional).
+            if call_expr_id != taut_syntax.NO_ID {
+                let c_args_opt: Option<taut_syntax.SliceRange> = match ctx.ast.exprs[call_expr_id.to_u64()].kind {
+                    taut_syntax.ExprKind.Call { args, .. } => .Some(args),
+                    taut_syntax.ExprKind.Pipe { right, .. } => {
+                        let ru = unwrap_paren_expr(ctx.ast, right)
+                        match ctx.ast.exprs[ru.to_u64()].kind {
+                            taut_syntax.ExprKind.Call { args, .. } => .Some(args),
+                            _ => .None,
+                        }
+                    }
+                    _ => .None,
+                }
+                match c_args_opt {
+                    .Some(args) => {
+                        let ai_l: u32 = 0u32
+                        let pos_l: u32 = if args.len == 2u32 { 1u32 } else { 0u32 }
+                        while ai_l < args.len {
+                            let ca = ctx.ast.call_args[(args.start + ai_l).to_u64()]
+                            if ca.label != taut_syntax.NO_ID {
+                                let lbl = ctx.ast.idents[ca.label.to_u64()].name
+                                if lbl == "init" { init_id = ca.value }
+                                else if lbl == "step" { step_id = ca.value }
+                            } else {
+                                if pos_l == 0u32 { arr_id = ca.value }
+                                else if pos_l == 1u32 { init_id = ca.value }
+                                else if pos_l == 2u32 { step_id = ca.value }
+                                pos_l = pos_l + 1u32
+                            }
+                            ai_l = ai_l + 1u32
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            let init_ty_f = ctx.expr_ty(init_id)
+            let fold_ty_f = if call_expr_id != taut_syntax.NO_ID { ctx.expr_ty(call_expr_id) } else { js_no_type() }
+            let step_u_f = unwrap_paren_expr(ctx.ast, step_id)
+            let p0_ann_f: taut_typecheck.TypeId = match ctx.ast.exprs[step_u_f.to_u64()].kind {
+                taut_syntax.ExprKind.Lambda { params, .. } => {
+                    if params.len >= 1u32 {
+                        let p0i = ctx.ast.lambda_params[params.start.to_u64()]
+                        if p0i.ty != taut_syntax.NO_ID { resolve_ann_ty_js(mut ctx, p0i.ty, 0u32) } else { js_no_type() }
+                    } else { js_no_type() }
+                }
+                _ => js_no_type(),
+            }
+            let acc_ty_f: taut_typecheck.TypeId = if p0_ann_f.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, p0_ann_f) {
+                p0_ann_f
+            } else if fold_ty_f.raw != taut_typecheck.NO_TYPE && ty_contains_domain(ctx.type_env, fold_ty_f) {
+                fold_ty_f
+            } else {
+                init_ty_f
+            }
+            let need_dom_f = ty_contains_domain(ctx.type_env, acc_ty_f)
+            if need_dom_f {
                 let at = ctx.fresh_tmp()
                 let ac = ctx.fresh_tmp()
                 let ft = ctx.fresh_tmp()
                 let it = ctx.fresh_tmp()
                 let saved_fp = clone_bytes(ctx.pending_stmts)
                 ctx.pending_stmts = std.bytes.Bytes.new()
-                let ajs = capture_expr_js(mut ctx, arg_ids[0])
+                let ajs = capture_expr_js(mut ctx, arr_id)
                 let p0 = bytes_to_str_lossy(ctx.pending_stmts)
                 ctx.pending_stmts = std.bytes.Bytes.new()
-                let ijs = capture_expr_js(mut ctx, arg_ids[1])
+                let ijs = capture_expr_js(mut ctx, init_id)
                 let p1 = bytes_to_str_lossy(ctx.pending_stmts)
                 ctx.pending_stmts = std.bytes.Bytes.new()
-                let fjs = capture_expr_js(mut ctx, arg_ids[2])
+                let fjs = capture_expr_js(mut ctx, step_id)
                 let p2 = bytes_to_str_lossy(ctx.pending_stmts)
                 ctx.pending_stmts = move saved_fp
-                let njs = capture_narrow_js(mut ctx, ac, init_ty_f)
-                ctx.out.push_str("(() => { ${p0}const ${at} = ${ajs}; ${p1}let ${ac} = ${ijs}; ${njs}${p2}const ${ft} = ${fjs}; for (let ${it} = 0; ${it} < ${at}.length; ${it}++) { ${ac} = ${ft}(${ac}, ${at}[${it}]); ${njs}} return ${ac}; })()")
-                return true
+                let njs = capture_narrow_js(mut ctx, ac, acc_ty_f)
+                if ctx.contract_mode || njs.len() > 0u64 {
+                    ctx.out.push_str("(() => { ${p0}const ${at} = ${ajs}; ${p1}let ${ac} = ${ijs}; ${njs}${p2}const ${ft} = ${fjs}; for (let ${it} = 0; ${it} < ${at}.length; ${it}++) { ${ac} = ${ft}(${ac}, ${at}[${it}]); ${njs}} return ${ac}; })()")
+                    return true
+                }
             }
-            ctx.out.push_str("_arrFold("); emit_args_list(mut ctx, arg_ids); ctx.out.push_byte(41u8); return true
+            ctx.out.push_str("_arrFold("); emit_args_list(mut ctx, [arr_id, init_id, step_id]); ctx.out.push_byte(41u8); return true
         }
         if fn_name == "filter" && arg_ids.len() == 2u64 {
             ctx.out.push_str("_arrFilter("); emit_args_list(mut ctx, arg_ids); ctx.out.push_byte(41u8); return true
@@ -7241,6 +7300,17 @@ fn emit_decimal_op_js(
     true
 }
 
+fn unwrap_paren_expr(ast: taut_syntax.Ast, id: u32) -> u32 {
+    let cur: u32 = id
+    while cur != taut_syntax.NO_ID {
+        match ast.exprs[cur.to_u64()].kind {
+            taut_syntax.ExprKind.Paren { inner } => { cur = inner }
+            _ => break,
+        }
+    }
+    cur
+}
+
 fn emit_array_fold_inv_stmt(
     mut ctx: JsEmitCtx,
     expr_id: u32,
@@ -7327,6 +7397,7 @@ fn emit_array_fold_with_inv_stmt_args(
     if inv_expr == taut_syntax.NO_ID || arr_expr == taut_syntax.NO_ID || init_expr == taut_syntax.NO_ID || step_expr == taut_syntax.NO_ID {
         return false
     }
+    step_expr = unwrap_paren_expr(ctx.ast, step_expr)
     let arr_t = ctx.fresh_tmp()
     let fn_t = ctx.fresh_tmp()
     let i_js = mangle_js_ident(inv_i_name)
@@ -7472,6 +7543,7 @@ fn emit_array_fold_with_inv(
     if inv_expr == taut_syntax.NO_ID || arr_expr == taut_syntax.NO_ID || init_expr == taut_syntax.NO_ID || step_expr == taut_syntax.NO_ID {
         return false
     }
+    step_expr = unwrap_paren_expr(ctx.ast, step_expr)
     let arr_t = ctx.fresh_tmp()
     let fn_t = ctx.fresh_tmp()
     let i_js = mangle_js_ident(inv_i_name)
@@ -7828,19 +7900,70 @@ fn ty_contains_fn_rec(
             }
             false
         }
-        taut_typecheck.TypeKind.Adt { args, .. } => {
+        taut_typecheck.TypeKind.Adt { def, args, .. } => {
             let i: u32 = 0u32
             while i < args.len {
                 if ty_contains_fn_rec(env, env.pool.id_at(args, i), mut seen) { return true }
                 i = i + 1u32
             }
+            let adt_idx: Option<u64> = match env.adt_by_def.get_view(def.raw) {
+                .Some(idx) => .Some(idx.to_owned().to_u64()),
+                .None => {
+                    let r: Option<u64> = .None
+                    let k: u64 = 0u64
+                    while k < env.adts.len() {
+                        if env.adts[k].def.raw == def.raw { r = .Some(k); break }
+                        k = k + 1u64
+                    }
+                    r
+                }
+            }
+            match adt_idx {
+                .Some(idx) => {
+                    let a = env.adts[idx]
+                    let vi: u64 = 0u64
+                    while vi < a.variants.len() {
+                        let v = a.variants[vi]
+                        let ti: u64 = 0u64
+                        while ti < v.tuple_types.len() {
+                            if ty_contains_fn_rec(env, v.tuple_types[ti], mut seen) { return true }
+                            ti = ti + 1u64
+                        }
+                        let fi: u64 = 0u64
+                        while fi < v.field_types.len() {
+                            if ty_contains_fn_rec(env, v.field_types[fi], mut seen) { return true }
+                            fi = fi + 1u64
+                        }
+                        vi = vi + 1u64
+                    }
+                }
+                .None => {}
+            }
             false
         }
-        taut_typecheck.TypeKind.Opaque { args, .. } => {
+        taut_typecheck.TypeKind.Opaque { def, args } => {
             let i: u32 = 0u32
             while i < args.len {
                 if ty_contains_fn_rec(env, env.pool.id_at(args, i), mut seen) { return true }
                 i = i + 1u32
+            }
+            let op_idx: Option<u64> = match env.opaque_by_def.get_view(def.raw) {
+                .Some(idx) => .Some(idx.to_owned().to_u64()),
+                .None => {
+                    let r: Option<u64> = .None
+                    let k: u64 = 0u64
+                    while k < env.opaques.len() {
+                        if env.opaques[k].def.raw == def.raw { r = .Some(k); break }
+                        k = k + 1u64
+                    }
+                    r
+                }
+            }
+            match op_idx {
+                .Some(idx) => {
+                    if ty_contains_fn_rec(env, env.opaques[idx].base_ty, mut seen) { return true }
+                }
+                .None => {}
             }
             false
         }
@@ -8295,11 +8418,31 @@ fn emit_narrow_child_into(
                 .None => {}
             }
         }
-        taut_typecheck.TypeKind.Opaque { def, .. } => {
+        taut_typecheck.TypeKind.Opaque { def, args } => {
             match ctx.type_env.opaque_by_def.get_view(def.raw) {
                 .Some(oidx_v) => {
-                    let oinfo: view taut_typecheck.OpaqueInfo = ctx.type_env.opaques[oidx_v.to_owned().to_u64()]
-                    if oinfo.invariants_desc.len() > 0u64 {
+                    let oidx_u = oidx_v.to_owned().to_u64()
+                    let has_inv: bool = ctx.type_env.opaques[oidx_u].invariants_desc.len() > 0u64
+                    let is_gen: bool = args.len > 0u32 && ctx.type_env.opaques[oidx_u].type_params.len() > 0u64
+                    if is_gen {
+                        let empty_tp: Vec<str> = Vec.new()
+                        let helper_name = ensure_generic_opaque_narrow_helper(mut ctx, def.raw)
+                        let cbs: Vec<str> = Vec.with_capacity(args.len.to_u64())
+                        let i: u32 = 0u32
+                        while i < args.len {
+                            cbs.push(emit_param_narrow_cb_expr(mut ctx, ctx.type_env.pool.id_at(args, i), empty_tp.view_of(), 0u32))
+                            i = i + 1u32
+                        }
+                        buf.push_str(indent_s)
+                        buf.push_str("${helper_name}(${val_js}")
+                        let j: u64 = 0u64
+                        while j < cbs.len() {
+                            buf.push_str(", ${cbs[j]}")
+                            j = j + 1u64
+                        }
+                        buf.push_str(");\n")
+                    } else if has_inv {
+                        let oinfo: view taut_typecheck.OpaqueInfo = ctx.type_env.opaques[oidx_u]
                         let cp = ctx.smap_mark()
                         let saved_ind = ctx.indent
                         ctx.indent = 0u32
@@ -8735,11 +8878,30 @@ fn emit_param_narrow_into(
                 }
             }
         }
-        taut_typecheck.TypeKind.Opaque { def, .. } => {
+        taut_typecheck.TypeKind.Opaque { def, args } => {
             match ctx.type_env.opaque_by_def.get_view(def.raw) {
                 .Some(oidx_v) => {
-                    let oinfo: view taut_typecheck.OpaqueInfo = ctx.type_env.opaques[oidx_v.to_owned().to_u64()]
-                    if oinfo.invariants_desc.len() > 0u64 {
+                    let oidx_u = oidx_v.to_owned().to_u64()
+                    let has_inv: bool = ctx.type_env.opaques[oidx_u].invariants_desc.len() > 0u64
+                    let is_gen: bool = args.len > 0u32 && ctx.type_env.opaques[oidx_u].type_params.len() > 0u64
+                    if is_gen {
+                        let helper_name = ensure_generic_opaque_narrow_helper(mut ctx, def.raw)
+                        let cbs: Vec<str> = Vec.with_capacity(args.len.to_u64())
+                        let i: u32 = 0u32
+                        while i < args.len {
+                            cbs.push(emit_param_narrow_cb_expr(mut ctx, ctx.type_env.pool.id_at(args, i), tparams, depth + 1u32))
+                            i = i + 1u32
+                        }
+                        buf.push_str(indent_s)
+                        buf.push_str("${helper_name}(${val_js}")
+                        let j: u64 = 0u64
+                        while j < cbs.len() {
+                            buf.push_str(", ${cbs[j]}")
+                            j = j + 1u64
+                        }
+                        buf.push_str(");\n")
+                    } else if has_inv {
+                        let oinfo: view taut_typecheck.OpaqueInfo = ctx.type_env.opaques[oidx_u]
                         let cp = ctx.smap_mark()
                         let saved_ind = ctx.indent
                         ctx.indent = 0u32
@@ -8831,6 +8993,60 @@ fn emit_param_narrow_into(
         }
         _ => {}
     }
+}
+
+/// Emits ONE parametric module-level helper `function _narrow$O<def_raw>(v, _n0, ...)` per generic
+/// `Opaque` definition so `Box(Qty)` and `PairBox(Qty, Qty)` narrow through `op.base_ty` cleanly.
+fn ensure_generic_opaque_narrow_helper(
+    mut ctx: JsEmitCtx,
+    def_raw: u32,
+) -> str {
+    let key = "O[${def_raw}]"
+    let sym = "_narrow$$O${def_raw}"
+    match ctx.narrow_helper_ids.get_view_str(key) {
+        .Some(_) => return sym,
+        .None => {}
+    }
+    ctx.narrow_helper_ids.insert(key, 1u32)
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    match ctx.type_env.opaque_by_def.get_view(def_raw) {
+        .Some(oi) => {
+            let oidx_u = oi.to_owned().to_u64()
+            let o_tparams: Vec<str> = ctx.type_env.opaques[oidx_u].type_params.clone()
+            let o_base: taut_typecheck.TypeId = ctx.type_env.opaques[oidx_u].base_ty
+            let has_inv: bool = ctx.type_env.opaques[oidx_u].invariants_desc.len() > 0u64
+            buf.push_str("function ${sym}(v")
+            let pi: u64 = 0u64
+            while pi < o_tparams.len() {
+                buf.push_str(", _n${pi}")
+                pi = pi + 1u64
+            }
+            buf.push_str(") {\n")
+            if has_inv {
+                let oinfo: view taut_typecheck.OpaqueInfo = ctx.type_env.opaques[oidx_u]
+                let cp = ctx.smap_mark()
+                let saved_ind = ctx.indent
+                ctx.indent = 0u32
+                emit_inline_opaque_check(mut ctx, oinfo, "v")
+                ctx.indent = saved_ind
+                let v: [u8] = ctx.out.view_of()[cp.out_len..ctx.out.len()]
+                let cb = std.bytes.Bytes.with_capacity(v.len())
+                cb.push_bytes(v)
+                ctx.restore_smap(cp)
+                let line_s = try { std.bytes.Bytes.into_str(move cb)? } catch { _ => "" }
+                buf.push_str("  ")
+                buf.push_str(line_s)
+            }
+            emit_param_narrow_into(mut ctx, mut buf, "v", o_base, o_tparams.view_of(), "  ", 0u32)
+            buf.push_str("}\n")
+        }
+        .None => {
+            buf.push_str("function ${sym}(v) {}\n")
+        }
+    }
+    ctx.narrow_helpers_out.push_bytes(buf.view_of())
+    sym
 }
 
 /// Emits ONE parametric module-level helper `function _narrow$T<def_raw>(v, _n0, ...)` per generic
@@ -8987,11 +9203,31 @@ pub fn emit_narrow_val_for_ty(
                 }
             }
         }
-        taut_typecheck.TypeKind.Opaque { def, .. } => {
+        taut_typecheck.TypeKind.Opaque { def, args } => {
             match ctx.type_env.opaque_by_def.get_view(def.raw) {
                 .Some(oidx_v) => {
-                    let oinfo: view taut_typecheck.OpaqueInfo = ctx.type_env.opaques[oidx_v.to_owned().to_u64()]
-                    if oinfo.invariants_desc.len() > 0u64 {
+                    let oidx_u = oidx_v.to_owned().to_u64()
+                    let has_inv: bool = ctx.type_env.opaques[oidx_u].invariants_desc.len() > 0u64
+                    let is_gen: bool = args.len > 0u32 && ctx.type_env.opaques[oidx_u].type_params.len() > 0u64
+                    if is_gen {
+                        let empty_tp: Vec<str> = Vec.new()
+                        let helper_name = ensure_generic_opaque_narrow_helper(mut ctx, def.raw)
+                        let cbs: Vec<str> = Vec.with_capacity(args.len.to_u64())
+                        let i: u32 = 0u32
+                        while i < args.len {
+                            cbs.push(emit_param_narrow_cb_expr(mut ctx, ctx.type_env.pool.id_at(args, i), empty_tp.view_of(), 0u32))
+                            i = i + 1u32
+                        }
+                        ctx.write_indent()
+                        ctx.out.push_str("${helper_name}(${val_js}")
+                        let j: u64 = 0u64
+                        while j < cbs.len() {
+                            ctx.out.push_str(", ${cbs[j]}")
+                            j = j + 1u64
+                        }
+                        ctx.out.push_str(");\n")
+                    } else if has_inv {
+                        let oinfo: view taut_typecheck.OpaqueInfo = ctx.type_env.opaques[oidx_u]
                         emit_inline_opaque_check(mut ctx, oinfo, val_js)
                     }
                 }
@@ -9082,6 +9318,7 @@ fn emit_array_fold_inline(
     if arr_expr == taut_syntax.NO_ID || init_expr == taut_syntax.NO_ID || step_expr == taut_syntax.NO_ID {
         return false
     }
+    step_expr = unwrap_paren_expr(ctx.ast, step_expr)
     let se = ctx.ast.exprs[step_expr.to_u64()]
     match se.kind {
         taut_syntax.ExprKind.Lambda { params, body, .. } => {
@@ -9283,6 +9520,7 @@ fn emit_array_fold_stmt_args(
     if has_inv || arr_expr == taut_syntax.NO_ID || init_expr == taut_syntax.NO_ID || step_expr == taut_syntax.NO_ID {
         return false
     }
+    step_expr = unwrap_paren_expr(ctx.ast, step_expr)
     let se = ctx.ast.exprs[step_expr.to_u64()]
     match se.kind {
         taut_syntax.ExprKind.Lambda { params, body, .. } => {

@@ -2156,6 +2156,179 @@ pub export fn f(a: Qty) -> Int = {
     { oracleCheck: false },
   );
 
+  // --- 22. Astra c68 #4 Array.fold order/import & #6 generic opaque ---
+  add(
+    "core/c68-fold-swapped-args-reject",
+    "core",
+    wrapMod(`
+import Core.Array
+fn plus(a: Int, b: Int) -> Int = { a + b }
+pub export fn wrap(n: Int) -> Int = { Array.fold([1], step: plus, init: n) }
+`),
+    { ok: false, code: "ArgumentOrderOrLabelMismatch" },
+  );
+  add(
+    "core/c68-fold-pipe-swapped-args-reject",
+    "core",
+    wrapMod(`
+import Core.Array
+fn plus(a: Int, b: Int) -> Int = { a + b }
+pub export fn wrap(n: Int) -> Int = { [1] |> Array.fold(step: plus, init: n) }
+`),
+    { ok: false, code: "ArgumentOrderOrLabelMismatch" },
+  );
+  add(
+    "core/c68-fold-pipe-no-import-reject",
+    "core",
+    wrapMod(`
+fn plus(a: Int, b: Int) -> Int = { a + b }
+pub export fn wrap(n: Int) -> Int = { [1] |> Array.fold(init: n, step: plus) }
+`),
+    { ok: false, code: "UnknownConstructor" },
+  );
+  add(
+    "domain/c68-generic-opaque-box-int-ok",
+    "domain",
+    wrapMod(`
+pub opaque type Box(a) = a
+pub fn boxed(n: Int) -> Box(Int) = { n }
+pub export fn wrap(n: Int) -> Int = {
+  let b = boxed(n: n)
+  n
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c68-generic-opaque-join-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain D = Int in 0..=10
+pub opaque type Box(a) = a
+fn boxed(v: a) -> Box(a) = { v }
+pub export fn wrap(n: Int) -> Int = {
+  let a = D.from_int(n)
+  Array.len([boxed(v: a), boxed(v: a + a)])
+}
+`),
+    { ok: true },
+  );
+
+  // --- 23. Commit 69 #780 #4a/#4b/#4c ---
+  add(
+    "domain/c69-opaque-box-domain-narrow-ok",
+    "domain",
+    wrapMod(`
+pub domain Qty = Int in 0..=10
+pub opaque type Box(a) = a
+pub export fn f(q: Qty) -> Box(Qty) = { q + q }
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c69-opaque-of-opaque-reject",
+    "domain",
+    wrapMod(`
+pub opaque type Inner = Int
+pub opaque type Outer = Inner
+pub fn mk(x: Int) -> Outer = {
+  let inn: Inner = x
+  let out: Outer = inn
+  out
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c69-generic-opaque-of-opaque-reject",
+    "domain",
+    wrapMod(`
+pub opaque type Inner(a) = a
+pub opaque type Outer(a) = Inner(a)
+pub fn mk(x: Int) -> Outer(Int) = {
+  let inn: Inner(Int) = x
+  let out: Outer(Int) = inn
+  out
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "core/c69-pipe-core-array-fold-no-import-reject",
+    "core",
+    wrapMod(`
+pub export fn f() -> Int = { [1, 2, 3] |> Core.Array.fold(init: 0, step: fn(a, x) => a + x) }
+`),
+    { ok: false, code: "UnknownConstructor" },
+  );
+  add(
+    "core/c69-pipe-core-array-fold-imported-ok",
+    "core",
+    wrapMod(`
+import Core.Array
+pub export fn f() -> Int = { [1, 2, 3] |> Core.Array.fold(init: 0, step: fn(a, x) => a + x) }
+`),
+    { ok: true },
+  );
+
+  // --- 24. Neon C68-4 generic Opaque & Secret structural assignability ---
+  add(
+    "domain/c69-opaque-arg-domain-narrow-ok",
+    "domain",
+    wrapMod(`
+pub domain Qty = Int in 0..=10
+pub opaque type Box(a) = a
+fn mk(x: a) -> Box(a) = { x }
+pub export fn f(a: Qty) -> Int = {
+  let b: Box(Qty) = mk(x: a + a)
+  0
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c69-opaque-array-push-mixed-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain Qty = Int in 0..=10
+pub opaque type Box(a) = a
+fn mk(x: a) -> Box(a) = { x }
+pub export fn f(a: Qty) -> Int = {
+  let xs = [mk(x: a), mk(x: a + a)]
+  Array.len(Array.push(xs, value: mk(x: a)))
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c69-secret-domain-narrow-ok",
+    "domain",
+    wrapMod(`
+pub domain Qty = Int in 0..=10
+pub export fn f(a: Qty) -> Int = {
+  let s: Secret(Qty) = Secret.wrap(a + a)
+  0
+}
+`),
+    { ok: true },
+    { oracleCheck: false },
+  );
+  add(
+    "domain/c69-secret-array-push-mixed-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain Qty = Int in 0..=10
+pub export fn f(a: Qty) -> Int = {
+  Array.len(Array.push([Secret.wrap(a), Secret.wrap(a + a)], value: Secret.wrap(a)))
+}
+`),
+    { ok: true },
+    { oracleCheck: false },
+  );
+
   return cases;
 }
 

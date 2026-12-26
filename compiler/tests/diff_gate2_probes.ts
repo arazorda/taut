@@ -613,7 +613,15 @@ async function run3WayCase(
     }
   }
 
-  const built = await buildStdin(bin, src, opts.specs ?? false);
+  let built: Awaited<ReturnType<typeof buildStdin>>;
+  try {
+    built = await buildStdin(bin, src, opts.specs ?? false);
+  } catch (err) {
+    const e = err as { kind?: string; name?: string; message?: string };
+    const jsKind = e.kind ?? e.name ?? "Unknown";
+    if (oracle.status === "trap" && isTrapKindCompat(oracle.kind, jsKind)) return;
+    fail(`[${id}] module load threw ${jsKind} (${e.message ?? ""}) vs oracle=${JSON.stringify(oracle)}`);
+  }
   const isExport = opts.isExport ?? new RegExp(`pub\\s+export\\s+fn\\s+${fnName}\\b`).test(src);
   let targetMod = built.mod;
   if (!isExport && typeof targetMod[fnName] !== "function") {
@@ -2433,6 +2441,229 @@ pub export fn caught(x: D) -> Int uses {} = {
     assert(dts.includes("export declare const item: Item;") || dts.includes("export declare const item: _imp_Model_Item;"), `Client.d.mts must declare imported Item type, got:\n${dts}`);
     const mod = (await import(`${pathToFileURL(join(outDir, "Client.mjs")).href}?v=${Date.now()}-${seq++}`)) as { item: { value: number } };
     assertEq(mod.item.value, 7, "Client.item.value == 7");
+  });
+
+  // =========================================================================
+  // Section AA: #768 Opus 5.6 High Final Freeze Confirmation (B8 + ADT fn let)
+  // =========================================================================
+  add("c767/b8-let-in-requires-and-body", (b) => {
+    const src = `module C767B8\nlevel L1\nrealm shared\nlet limit: Int = 5\npub export fn main(n: Int) -> Int\n  requires n >= limit\n  = { if limit == 5 { n + limit } else { 0 } }\n`;
+    return run3WayCase(b, "c767/b8-let-in-requires-and-body", src, "main", [vInt(10)], { isExport: true, specs: true });
+  });
+  add("c767/adt-payload-fn-let-contract", (b) => {
+    const src = `module C767AdtFn\nlevel L1\nrealm shared\npub type H = | Mk(fn(Int) -> Int) | Nn\nfn inc(x: Int) -> Int = { x + 1 }\nfn unh(h: H, n: Int) -> Int = { match h { Mk(f) => f(n), Nn => 0, } }\nlet hh: H = Mk(inc)\npub export fn main(n: Int) -> Int\n  requires unh(h: hh, n: n) > 5\n  = { n }\n`;
+    return run3WayCase(b, "c767/adt-payload-fn-let-contract", src, "main", [vInt(10)], { isExport: true, specs: true });
+  });
+
+  // =========================================================================
+  // Section AB: #773 Astra 6.3 XHigh Final Freeze Confirmation (C68)
+  // =========================================================================
+  add("c773/bound-top-trap", (b) => {
+    const src = `module BoundTop\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\nlet x: D = D.from_int(6)\npub let bad: D = x + x\npub export fn wrap(n: Int) -> Int = if bad > x { 1 } else { 0 }\n`;
+    return run3WayCase(b, "c773/bound-top-trap", src, "wrap", [vInt(1)], { isExport: true });
+  });
+  add("c773/unused-top-trap", (b) => {
+    const src = `module UnusedTop\nlevel L1\nrealm shared\nlet unused: Int = 1 / 0\npub export fn wrap(n: Int) -> Int = n\n`;
+    return run3WayCase(b, "c773/unused-top-trap", src, "wrap", [vInt(1)], { isExport: true });
+  });
+  add("c773/fn-opaque-let-contract", (b) => {
+    const src = `module FnOpaque\nlevel L1\nrealm shared\nimport Core.Array\nfn inc(acc: Int, x: Int) -> Int = acc + x\npub opaque type Box = fn(Int, Int) -> Int\nlet box: Box = inc\nlet step: fn(Int, Int) -> Int = box\npub export fn wrap(n: Int) -> Int uses {}\n  requires Array.fold([1, 2], init: 9007199254740991, step: step) == 9007199254740991 + 3\n= n\n`;
+    return run3WayCase(b, "c773/fn-opaque-let-contract", src, "wrap", [vInt(42)], { isExport: true, specs: true });
+  });
+  add("c773/money-fn-omitted-and-money-box-exported", async (b) => {
+    const fnSrc = `module MoneyFn\nlevel L1\nrealm shared\nfn fixed(n: Int) -> Decimal53(2) = 1.25d\npub let price: fn(Int) -> Decimal53(2) = fixed\n`;
+    const fnOut = makeTempDir("c773-moneyfn-");
+    const br1 = runTautc(b, ["build", "--js", "--stdin", "--out", fnOut], fnSrc);
+    assert(br1.signal === null && br1.status === 0, `c773/money-fn build failed: ${(br1.stderr || br1.stdout).slice(0, 300)}`);
+    const fnMod = (await import(`${pathToFileURL(join(fnOut, "MoneyFn.mjs")).href}?v=${Date.now()}-${seq++}`)) as Record<string, unknown>;
+    assertEq("price" in fnMod, false, "function-typed pub let price must NOT be exported on public MoneyFn.mjs");
+    const fnDts = readFileSync(join(fnOut, "MoneyFn.d.mts"), "utf8");
+    assertEq(fnDts.includes("price"), false, `MoneyFn.d.mts must NOT declare function-typed pub let price:\n${fnDts}`);
+
+    const boxSrc = `module MoneyBox\nlevel L1\nrealm shared\npub struct Price { amount: Decimal53(2) }\npub struct Box(t) { thing: t }\npub let box: Box(Price) = Box { thing: Price { amount: 1.25d } }\npub let pair: (Array(Price), Price) = ([box.thing], box.thing)\n`;
+    const boxOut = makeTempDir("c773-moneybox-");
+    const br2 = runTautc(b, ["build", "--js", "--stdin", "--out", boxOut], boxSrc);
+    assert(br2.signal === null && br2.status === 0, `c773/money-box build failed: ${(br2.stderr || br2.stdout).slice(0, 300)}`);
+    const boxMod = (await import(`${pathToFileURL(join(boxOut, "MoneyBox.mjs")).href}?v=${Date.now()}-${seq++}`)) as {
+      box: { thing: { amount: string } };
+      pair: [{ amount: string }[], { amount: string }];
+    };
+    assertEq(boxMod.box.thing.amount, "1.25", "MoneyBox.box.thing.amount == '1.25'");
+    assertEq(boxMod.pair[0]![0]!.amount, "1.25", "MoneyBox.pair[0][0].amount == '1.25'");
+    assertEq(boxMod.pair[1].amount, "1.25", "MoneyBox.pair[1].amount == '1.25'");
+  });
+  add("c773/jsname-reserved-pub-let", async (b) => {
+    const src = `module JsName\nlevel L1\nrealm shared\npub let class: Int = 1\npub export fn wrap(n: Int) -> Int = n\n`;
+    const outDir = makeTempDir("c773-jsname-");
+    const br = runTautc(b, ["build", "--js", "--stdin", "--out", outDir], src);
+    assert(br.signal === null && br.status === 0, `c773/jsname build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);
+    const mod = (await import(`${pathToFileURL(join(outDir, "JsName.mjs")).href}?v=${Date.now()}-${seq++}`)) as { _v$class: number; wrap: (n: number) => { ok: boolean; value: number } };
+    assertEq(mod._v$class, 1, "JsName._v$class == 1");
+    assertEq(mod.wrap(7).value, 7, "JsName.wrap(7) == 7");
+    const dts = readFileSync(join(outDir, "JsName.d.mts"), "utf8");
+    assert(dts.includes("as _v$class"), `JsName.d.mts must export reserved pub let as _v$class:\n${dts}`);
+  });
+  add("c773/tuple-array-fn-let-contract", (b) => {
+    const src = `module C773FnCtr\nlevel L1\nrealm shared\nimport Core.Array\nfn inc(acc: Int, x: Int) -> Int = acc + x\nlet tp: (fn(Int, Int) -> Int, Int) = (inc, 0)\nlet fs: Array(fn(Int, Int) -> Int) = [inc]\npub export fn wrap(n: Int) -> Int uses {}\n  requires Array.fold([1, 2], init: 9007199254740991, step: tp.0) == 9007199254740991 + 3 && Array.fold([1, 2], init: 9007199254740991, step: Array.get(fs, 0)) == 9007199254740991 + 3\n= n\n`;
+    return run3WayCase(b, "c773/tuple-array-fn-let-contract", src, "wrap", [vInt(9)], { isExport: true, specs: true });
+  });
+  add("c773/box-int-opaque-generic", (b) => {
+    const src = `module BoxInt\nlevel L1\nrealm shared\npub opaque type Box(a) = a\npub fn boxed(n: Int) -> Box(Int) = n\npub export fn wrap(n: Int) -> Int = { let b = boxed(n: n)\n  n }\n`;
+    return run3WayCase(b, "c773/box-int-opaque-generic", src, "wrap", [vInt(5)], { isExport: true });
+  });
+  add("c773/opaque-join-generic", (b) => {
+    const src = `module OpaqueJoin\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub opaque type Box(a) = a\nfn boxed(v: a) -> Box(a) = v\npub export fn wrap(n: Int) -> Int = {\n  let a = D.from_int(n)\n  Array.len([boxed(v: a), boxed(v: a + a)])\n}\n`;
+    return run3WayCase(b, "c773/opaque-join-generic", src, "wrap", [vInt(4)], { isExport: true });
+  });
+
+  // =========================================================================
+  // Section AC: #782 Reviewer Commit 69 Audit (Generic Opaque Egress/.d.mts + Top Invariants)
+  // =========================================================================
+  add("c782/gen-opaque-pub-let-egress-and-dts", async (b) => {
+    const src = `module GenOpFn\nlevel L1\nrealm shared\npub opaque type Wrap(a) = a\npub let pub_data: Wrap(Decimal53(2)) = 1.25d\npub export fn wrap_dec(x: Wrap(Decimal53(2))) -> Wrap(Decimal53(2)) = x\n`;
+    const outDir = makeTempDir("c782-genop-");
+    const br = runTautc(b, ["build", "--js", "--stdin", "--out", outDir], src);
+    assert(br.signal === null && br.status === 0, `c782/gen-opaque build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);
+    const mod = (await import(`${pathToFileURL(join(outDir, "GenOpFn.mjs")).href}?v=${Date.now()}-${seq++}`)) as {
+      pub_data: unknown;
+      wrap_dec: (x: string) => { ok: boolean; value?: string };
+    };
+    assertEq(mod.pub_data, "1.25", "generic opaque pub let pub_data: Wrap(Decimal53(2)) must export formatted '1.25', not raw 125");
+    assertEq(mod.wrap_dec("2.50").value, "2.50", "generic opaque Wrap(Decimal53(2)) facade ingress/egress roundtrip");
+    const dts = readFileSync(join(outDir, "GenOpFn.d.mts"), "utf8");
+    assert(dts.includes("export type Wrap<a> ="), `GenOpFn.d.mts must declare generic type param Wrap<a>:\n${dts}`);
+    assert(dts.includes("export declare const pub_data: Wrap<string &"), `GenOpFn.d.mts must apply type arg to Wrap<...>:\n${dts}`);
+    const tsc = findTscCommand();
+    writeFileSync(
+      join(outDir, "use.mts"),
+      `import { pub_data, wrap_dec, type Wrap } from "./GenOpFn.mjs";\nconst w: Wrap<string & { readonly __tautDec53: 2 }> = pub_data;\nconst r = wrap_dec(w);\nvoid r;\n`,
+    );
+    execFileSync(tsc[0]!, [...tsc.slice(1), "--noEmit", "--strict", "--module", "NodeNext", "--moduleResolution", "NodeNext", join(outDir, "use.mts")], { stdio: "pipe" });
+  });
+  add("c782/top-let-opaque-invariant-trap", (b) => {
+    const src = `module TopOpInv\nlevel L1\nrealm shared\npub opaque type Pos = Int\n  invariant self > 0\npub let bad: Pos = 0 - 1\npub export fn wrap(n: Int) -> Int = n\n`;
+    return run3WayCase(b, "c782/top-let-opaque-invariant-trap", src, "wrap", [vInt(1)], { isExport: true });
+  });
+  add("c782/top-let-struct-invariant-trap", (b) => {
+    const src = `module TopStInv\nlevel L1\nrealm shared\npub struct PosS { k: Int }\n  invariant self.k > 0\npub let bad: PosS = PosS { k: 0 - 1 }\npub export fn wrap(n: Int) -> Int = n\n`;
+    return run3WayCase(b, "c782/top-let-struct-invariant-trap", src, "wrap", [vInt(1)], { isExport: true });
+  });
+
+  // =========================================================================
+  // Section AD: #788 Generic Opaque Domain Narrowing (`DomBox`, `PairBox`, `pub let`)
+  // =========================================================================
+  add("c788/dom-box-return-trap", (b) => {
+    const src = `module DomBox\nlevel L1\nrealm shared\npub domain Qty = Int in 0..=10\npub opaque type Box(a) = a\npub export fn f(q: Qty) -> Box(Qty) = { q + q }\n`;
+    return run3WayCase(b, "c788/dom-box-return-trap", src, "f", [vDomain("DomBox", "Qty", vInt(6))], { isExport: true });
+  });
+  add("c788/dom-box-return-ok", (b) => {
+    const src = `module DomBoxOk\nlevel L1\nrealm shared\npub domain Qty = Int in 0..=10\npub opaque type Box(a) = a\npub export fn f(q: Qty) -> Box(Qty) = { q + q }\n`;
+    return run3WayCase(b, "c788/dom-box-return-ok", src, "f", [vDomain("DomBoxOk", "Qty", vInt(4))], { isExport: true });
+  });
+  add("c788/pair-box-domain-trap", (b) => {
+    const src = `module PairBoxDom\nlevel L1\nrealm shared\npub domain Qty = Int in 0..=10\npub opaque type PairBox(a, b) = (a, b)\npub export fn f(q: Qty) -> PairBox(Qty, Qty) = { (q, q + q) }\n`;
+    return run3WayCase(b, "c788/pair-box-domain-trap", src, "f", [vDomain("PairBoxDom", "Qty", vInt(6))], { isExport: true });
+  });
+  add("c788/pub-let-box-qty-trap", (b) => {
+    const src = `module TopBoxQty\nlevel L1\nrealm shared\npub domain Qty = Int in 0..=10\npub opaque type Box(a) = a\nlet q: Qty = Qty.from_int(6)\npub let bad: Box(Qty) = q + q\npub export fn wrap(n: Int) -> Int = n\n`;
+    return run3WayCase(b, "c788/pub-let-box-qty-trap", src, "wrap", [vInt(1)], { isExport: true });
+  });
+  add("c788/pub-let-wrap-fn-omitted-and-contract", async (b) => {
+    const src = `module WrapFnPub\nlevel L1\nrealm shared\nimport Core.Array\npub opaque type Wrap(a) = a\nfn inc(acc: Int, x: Int) -> Int = acc + x\npub let wf: Wrap(fn(Int, Int) -> Int) = inc\nlet step: fn(Int, Int) -> Int = wf\npub export fn wrap(n: Int) -> Int uses {}\n  requires Array.fold([1, 2], init: 9007199254740991, step: step) == 9007199254740991 + 3\n= n\n`;
+    const outDir = makeTempDir("c788-wrapfn-");
+    const br = runTautc(b, ["build", "--js", "--runtime-check-specs", "--stdin", "--out", outDir], src);
+    assert(br.signal === null && br.status === 0, `c788/wrap-fn build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);
+    const mod = (await import(`${pathToFileURL(join(outDir, "WrapFnPub.mjs")).href}?v=${Date.now()}-${seq++}`)) as Record<string, any>;
+    assertEq("wf" in mod, false, "pub let wf: Wrap(fn(...)) must NOT be exported on public WrapFnPub.mjs");
+    const dts = readFileSync(join(outDir, "WrapFnPub.d.mts"), "utf8");
+    assertEq(dts.includes("wf"), false, `WrapFnPub.d.mts must NOT declare wf:\n${dts}`);
+    assertEq(mod.wrap(7).value, 7, "WrapFnPub.wrap(7) == 7");
+  });
+
+  // =========================================================================
+  // Section AE: #793 Neon XHigh Commit 68 Review (C68-2 Paren Fold + C68-3 5-Shape)
+  // =========================================================================
+  const Q793 = `module Neon793\nlevel L1\nrealm shared\nimport Core.Array\npub domain Qty = Int in 0..=10\n`;
+  // Note: frozen Phase 0A `interpreter.ts` raises `TypeMismatch` on annotated empty-array fold
+  // accumulators (same quirk as `c654/n9-fold-inv-p0-ann`), so assert native `taut_interp` + `taut_js`
+  // both trap `DomainBoundViolation` directly.
+  const assertFoldParenTrap = async (b: string, id: string, src: string, specs: boolean) => {
+    const evFlags = ["__diff-eval", "--stdin", "--fn", "Neon793.main", "--args", JSON.stringify([oracleToTagged(vInt(8))])];
+    if (!specs) evFlags.push("--no-contracts");
+    const ev = runTautc(b, evFlags, src);
+    assert(ev.signal === null && ev.status === 0, `[${id}] __diff-eval crashed: ${(ev.stderr || ev.stdout).slice(0, 200)}`);
+    const evOut = JSON.parse(ev.stdout.trim()) as { status: string; kind?: string };
+    assertEq(evOut.status, "trap", `[${id}] taut_interp should trap`);
+    assertEq(evOut.kind, "DomainBoundViolation", `[${id}] taut_interp trap kind`);
+    const built = await buildStdin(b, src, specs);
+    let trapped = "";
+    try {
+      const r = built.mod.main(8);
+      if (r && r.ok === false) trapped = r.error?.kind ?? "";
+    } catch (err) {
+      trapped = (err as { kind?: string }).kind ?? "";
+    }
+    assert(
+      trapped === "DomainBoundViolation" || trapped === "Taut.Boundary.DomainBoundViolation",
+      `[${id}] taut_js must trap DomainBoundViolation, got '${trapped}'`,
+    );
+  };
+  add("c793/c68-2-paren-lambda-fold-direct", (b) =>
+    assertFoldParenTrap(
+      b,
+      "c793/c68-2-paren-lambda-fold-direct",
+      `${Q793}pub export fn main(n: Int) -> Bool = {\n  let a = Qty.from_int(n)\n  let empty: Array(Int) = []\n  let q = Array.fold(empty, init: a + a, step: (fn(acc: Qty, x: Int) => acc))\n  q <= Qty.from_int(10)\n}\n`,
+      false,
+    ),
+  );
+  add("c793/c68-2-paren-lambda-fold-pipe", (b) =>
+    assertFoldParenTrap(
+      b,
+      "c793/c68-2-paren-lambda-fold-pipe",
+      `${Q793}pub export fn main(n: Int) -> Bool = {\n  let a = Qty.from_int(n)\n  let empty: Array(Int) = []\n  let q = empty |> Array.fold(init: a + a, step: (fn(acc: Qty, x: Int) => acc))\n  q <= Qty.from_int(10)\n}\n`,
+      false,
+    ),
+  );
+  add("c793/c68-2-paren-lambda-fold-inv-direct", (b) =>
+    assertFoldParenTrap(
+      b,
+      "c793/c68-2-paren-lambda-fold-inv-direct",
+      `${Q793}pub export fn main(n: Int) -> Bool = {\n  let a = Qty.from_int(n)\n  let empty: Array(Int) = []\n  let q = Array.fold(empty, init: a + a, invariant (i, acc) => true, step: (fn(acc: Qty, x: Int) => acc))\n  q <= Qty.from_int(10)\n}\n`,
+      true,
+    ),
+  );
+  add("c793/c68-2-paren-lambda-fold-inv-pipe", (b) =>
+    assertFoldParenTrap(
+      b,
+      "c793/c68-2-paren-lambda-fold-inv-pipe",
+      `${Q793}pub export fn main(n: Int) -> Bool = {\n  let a = Qty.from_int(n)\n  let empty: Array(Int) = []\n  let q = empty |> Array.fold(init: a + a, invariant (i, acc) => true, step: (fn(acc: Qty, x: Int) => acc))\n  q <= Qty.from_int(10)\n}\n`,
+      true,
+    ),
+  );
+  add("c793/c68-2-fnvar-fold-fallback", (b) => {
+    const src = `${Q793}fn dbl(acc: Qty, x: Int) -> Qty = { acc + acc }\npub export fn main(n: Int) -> Bool = {\n  let a = Qty.from_int(n)\n  let q = Array.fold([1], init: a, step: dbl)\n  q <= Qty.from_int(10)\n}\n`;
+    return run3WayCase(b, "c793/c68-2-fnvar-fold-fallback", src, "main", [vInt(8)], { isExport: true });
+  });
+  // C68-3: 5 contract fn-container shapes under `--runtime-check-specs` (with 9007199254740991)
+  add("c793/c68-3-adt-tuple-fn-contract", (b) => {
+    const src = `module C793Tup\nlevel L1\nrealm shared\npub type Op = | Step(fn(Int) -> Int) | None\nfn inc(x: Int) -> Int = { x + 1 }\nfn run_op(o: Op, n: Int) -> Int = { match o { Step(f) => f(n), None => 0, } }\nlet op: Op = Step(inc)\npub export fn main(n: Int) -> Int requires run_op(o: op, n: n) > 9007199254740991 = n\n`;
+    return run3WayCase(b, "c793/c68-3-adt-tuple-fn-contract", src, "main", [vInt(9007199254740991)], { isExport: true, specs: true });
+  });
+  add("c793/c68-3-adt-record-fn-contract", (b) => {
+    const src = `module C793Rec\nlevel L1\nrealm shared\npub type Op = | Rec { f: fn(Int) -> Int } | None\nfn inc(x: Int) -> Int = { x + 1 }\nfn run_op(o: Op, n: Int) -> Int = { match o { Rec { f } => f(n), None => 0, } }\nlet op: Op = Rec { f: inc }\npub export fn main(n: Int) -> Int requires run_op(o: op, n: n) > 9007199254740991 = n\n`;
+    return run3WayCase(b, "c793/c68-3-adt-record-fn-contract", src, "main", [vInt(9007199254740991)], { isExport: true, specs: true });
+  });
+  add("c793/c68-3-struct-wrapping-adt-fn-contract", (b) => {
+    const src = `module C793Box\nlevel L1\nrealm shared\npub type Op = | Step(fn(Int) -> Int) | None\npub struct Box { op: Op }\nfn inc(x: Int) -> Int = { x + 1 }\nfn run_box(b0: Box, n: Int) -> Int = { match b0.op { Step(f) => f(n), None => 0, } }\nlet bx: Box = Box { op: Step(inc) }\npub export fn main(n: Int) -> Int requires run_box(b0: bx, n: n) > 9007199254740991 = n\n`;
+    return run3WayCase(b, "c793/c68-3-struct-wrapping-adt-fn-contract", src, "main", [vInt(9007199254740991)], { isExport: true, specs: true });
+  });
+  add("c793/c68-3-opaque-fn-contract", (b) => {
+    const src = `module C793WrapFn\nlevel L1\nrealm shared\npub opaque type WrapFn = fn(Int) -> Int\nfn inc(x: Int) -> Int = { x + 1 }\nlet wf: WrapFn = inc\nfn call_w(w: WrapFn, n: Int) -> Int = { let f: fn(Int) -> Int = w\n  f(n) }\npub export fn main(n: Int) -> Int requires call_w(w: wf, n: n) > 9007199254740991 = n\n`;
+    return run3WayCase(b, "c793/c68-3-opaque-fn-contract", src, "main", [vInt(9007199254740991)], { isExport: true, specs: true });
+  });
+  add("c793/c68-3-opaque-struct-fn-contract", (b) => {
+    const src = `module C793WrapH\nlevel L1\nrealm shared\npub struct Holder { f: fn(Int) -> Int }\npub opaque type WrapH = Holder\nfn inc(x: Int) -> Int = { x + 1 }\nlet wh: WrapH = Holder { f: inc }\nfn call_h(w: WrapH, n: Int) -> Int = { let h: Holder = w\n  (h.f)(n) }\npub export fn main(n: Int) -> Int requires call_h(w: wh, n: n) > 9007199254740991 = n\n`;
+    return run3WayCase(b, "c793/c68-3-opaque-struct-fn-contract", src, "main", [vInt(9007199254740991)], { isExport: true, specs: true });
   });
 
   return cases;

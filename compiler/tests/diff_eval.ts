@@ -2948,6 +2948,249 @@ pub export fn main(n: Int) -> Int
       expectStatus: "trap",
       expectTrapKind: "PreconditionViolation",
     },
+
+    // --- 29. Opus c68: B8 ensure_let_inited resets in_contract ---
+    {
+      id: "contracts/c68-b8-let-in-requires-and-body",
+      group: "contracts",
+      src: `module LetReqBody
+level L1
+realm shared
+let k: Int = 5
+pub export fn main(n: Int) -> Int
+  requires n > k
+= {
+  if k == 5 { n + k } else { 0 }
+}
+`,
+      fn: "LetReqBody.main",
+      args: [vInt(10)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c68-b8-let-overflow-in-requires",
+      group: "contracts",
+      src: `module LetReqOv
+level L1
+realm shared
+let big: Int = 9007199254740991 + 1
+pub export fn main(n: Int) -> Int
+  requires n < big
+= { n }
+`,
+      fn: "LetReqOv.main",
+      args: [vInt(10)],
+      expectStatus: "trap",
+      expectTrapKind: "IntOverflow",
+    },
+    {
+      id: "contracts/c68-b8-let-block-closure-in-requires",
+      group: "contracts",
+      src: `module LetReqBlkCl
+level L1
+realm shared
+let g: fn(Int) -> Int = {
+  let k = 4
+  fn(x: Int) -> Int => x + k
+}
+pub export fn main(n: Int) -> Int
+  requires g(n) > 1
+= { g(n) }
+`,
+      fn: "LetReqBlkCl.main",
+      args: [vInt(10)],
+      expectStatus: "ok",
+    },
+
+    // --- 30. Astra c68: annotated top-level let narrowing (BoundTop) & eager init (UnusedTop) ---
+    {
+      id: "domain/c68-bound-top-narrow-trap",
+      group: "domain",
+      src: `module BoundTop
+level L1
+realm shared
+pub domain D = Int in 0..=10
+let x: D = D.from_int(6)
+pub let bad: D = x + x
+pub export fn wrap(n: Int) -> Int = if bad > x { 1 } else { 0 }
+`,
+      fn: "BoundTop.wrap",
+      args: [vInt(1)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c68-unused-top-eager-div0-trap",
+      group: "domain",
+      src: `module UnusedTop
+level L1
+realm shared
+let unused: Int = 1 / 0
+pub export fn wrap(n: Int) -> Int = n
+`,
+      fn: "UnusedTop.wrap",
+      args: [vInt(1)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "contracts/c68-fn-opaque-let-contract",
+      group: "contracts",
+      src: `module FnOpaque
+level L1
+realm shared
+import Core.Array
+fn inc(acc: Int, x: Int) -> Int = acc + x
+pub opaque type Box = fn(Int, Int) -> Int
+let box: Box = inc
+let step: fn(Int, Int) -> Int = box
+pub export fn wrap(n: Int) -> Int uses {}
+  requires Array.fold([1, 2], init: 9007199254740991, step: step) == 9007199254740991 + 3
+= n
+`,
+      fn: "FnOpaque.wrap",
+      args: [vInt(42)],
+      expectStatus: "ok",
+    },
+
+    // --- 31. Reviewer c69: local opaque unwrap for fn, generic fn, and generic tuple + opaque inv top let ---
+    {
+      id: "domain/c69-opaque-fn-local-unwrap-fold",
+      group: "domain",
+      src: `module OpLocalFold
+level L1
+realm shared
+import Core.Array
+pub opaque type Box = fn(Int, Int) -> Int
+fn add(a: Int, b: Int) -> Int = { a + b }
+pub export fn f(x: Int) -> Int uses {} = {
+  let b: Box = add
+  let s: fn(Int, Int) -> Int = b
+  Array.fold([x], init: 0, step: s)
+}
+`,
+      fn: "OpLocalFold.f",
+      args: [vInt(42)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c69-opaque-fn-local-unwrap-call",
+      group: "domain",
+      src: `module OpLocalCall
+level L1
+realm shared
+pub opaque type Box = fn(Int, Int) -> Int
+fn add(a: Int, b: Int) -> Int = { a + b }
+pub export fn g(x: Int) -> Int uses {} = {
+  let b: Box = add
+  let s: fn(Int, Int) -> Int = b
+  s(x, 1)
+}
+`,
+      fn: "OpLocalCall.g",
+      args: [vInt(42)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c69-generic-opaque-fn-local-unwrap",
+      group: "domain",
+      src: `module GenOpFn
+level L1
+realm shared
+pub opaque type Wrap(a) = a
+fn id_fn(n: Int) -> Int = { n }
+pub export fn run(n: Int) -> Int uses {} = {
+  let w: Wrap(fn(Int) -> Int) = id_fn
+  let f: fn(Int) -> Int = w
+  f(n)
+}
+`,
+      fn: "GenOpFn.run",
+      args: [vInt(9007199254740991)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c69-generic-opaque-tuple-local-unwrap",
+      group: "domain",
+      src: `module GenOpMulti
+level L1
+realm shared
+pub opaque type PairBox(a, b) = (a, b)
+pub export fn mk_pair(x: Int, y: Text) -> Int uses {} = {
+  let p: PairBox(Int, Text) = (x, y)
+  let u: (Int, Text) = p
+  u.0
+}
+`,
+      fn: "GenOpMulti.mk_pair",
+      args: [vInt(7), { kind: "Text", value: "a" }],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c69-opaque-inv-toplevel-let-trap",
+      group: "domain",
+      src: `module OpInvTop
+level L1
+realm shared
+pub opaque type Pos = Int
+  invariant self > 0
+pub let bad: Pos = 0 - 1
+pub export fn wrap(n: Int) -> Int uses {} = n
+`,
+      fn: "OpInvTop.wrap",
+      args: [vInt(1)],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c69-generic-opaque-dombox-trap",
+      group: "domain",
+      src: `module DomBox
+level L1
+realm shared
+pub domain Qty = Int in 0..=10
+pub opaque type Box(a) = a
+fn f(q: Qty) -> Box(Qty) = { q + q }
+pub export fn wrap(n: Int) -> Box(Qty) = f(q: Qty.from_int(n))
+`,
+      fn: "DomBox.wrap",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c69-generic-opaque-pairbox-trap",
+      group: "domain",
+      src: `module PairDomBox
+level L1
+realm shared
+pub domain Qty = Int in 0..=10
+pub opaque type PairBox(a, b) = (a, b)
+fn f(q: Qty) -> PairBox(Qty, Qty) = { (q + q, q) }
+pub export fn wrap(n: Int) -> PairBox(Qty, Qty) = f(q: Qty.from_int(n))
+`,
+      fn: "PairDomBox.wrap",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c69-generic-opaque-toplevel-let-trap",
+      group: "domain",
+      src: `module DomBoxTop
+level L1
+realm shared
+pub domain Qty = Int in 0..=10
+pub opaque type Box(a) = a
+let q: Qty = Qty.from_int(6)
+pub let bad: Box(Qty) = q + q
+pub export fn wrap(n: Int) -> Int = n
+`,
+      fn: "DomBoxTop.wrap",
+      args: [vInt(1)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
   ];
 }
 

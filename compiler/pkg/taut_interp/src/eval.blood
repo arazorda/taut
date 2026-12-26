@@ -839,17 +839,23 @@ fn interp_subst_ty(
 
 fn Interp.coerce_val_to_ty(mut rt: Interp, val_id: ValId, ty: taut_typecheck.TypeId) -> ValId fails { InterpTrap } {
     if ty.raw == taut_typecheck.NO_TYPE { return val_id }
-    match rt.env.pool.kind(ty) {
-        taut_typecheck.TypeKind.Int
-        | taut_typecheck.TypeKind.Bool
-        | taut_typecheck.TypeKind.Text
-        | taut_typecheck.TypeKind.StaticText
-        | taut_typecheck.TypeKind.Unit
-        | taut_typecheck.TypeKind.Never
-        | taut_typecheck.TypeKind.BigInt
-        | taut_typecheck.TypeKind.Float64
-        | taut_typecheck.TypeKind.RoundingMode => return val_id,
-        _ => {},
+    let is_op: bool = match rt.vp.vals[val_id.raw.to_u64()] {
+        Value.Opaque { .. } => true,
+        _ => false,
+    }
+    if !is_op {
+        match rt.env.pool.kind(ty) {
+            taut_typecheck.TypeKind.Int
+            | taut_typecheck.TypeKind.Bool
+            | taut_typecheck.TypeKind.Text
+            | taut_typecheck.TypeKind.StaticText
+            | taut_typecheck.TypeKind.Unit
+            | taut_typecheck.TypeKind.Never
+            | taut_typecheck.TypeKind.BigInt
+            | taut_typecheck.TypeKind.Float64
+            | taut_typecheck.TypeKind.RoundingMode => return val_id,
+            _ => {},
+        }
     }
     let memo: std.Map<u64, u32> = std.Map.new()
     rt.coerce_val_to_ty_memo(val_id, ty, mut memo)?
@@ -863,6 +869,22 @@ fn Interp.coerce_val_to_ty_memo(
 ) -> ValId fails { InterpTrap } {
     if ty.raw == taut_typecheck.NO_TYPE { return val_id }
     let tk = rt.env.pool.kind(ty)
+    // Unwrap `Value.Opaque` whenever the target type is not itself an `Opaque`
+    // (typecheck only allows this inside the opaque's defining module), so local `let`
+    // unwraps work uniformly for `fn`, `Tuple`, `Array`, `Record`, `Struct`, `Adt`, etc.
+    let val_id: ValId = match tk {
+        taut_typecheck.TypeKind.Opaque { .. } => val_id,
+        _ => {
+            let cur: ValId = val_id
+            while true {
+                match rt.vp.vals[cur.raw.to_u64()] {
+                    Value.Opaque { inner, .. } => { cur = inner },
+                    _ => break,
+                }
+            }
+            cur
+        },
+    }
     match tk {
         taut_typecheck.TypeKind.Domain { def, unnarrowed } => {
             if unnarrowed { return val_id }
@@ -896,24 +918,53 @@ fn Interp.coerce_val_to_ty_memo(
                 di_loop = di_loop + 1u64
             }
         },
-        taut_typecheck.TypeKind.Opaque { def, .. } => {
+        taut_typecheck.TypeKind.Opaque { def, args } => {
+            let mk: u64 = (val_id.raw.to_u64() << 32u64) | ty.raw.to_u64()
+            match memo.get_view(mk) {
+                .Some(v) => return ValId { raw: v.to_owned() },
+                .None => {},
+            }
             match rt.env.opaque_by_def.get_view(def.raw) {
                 .Some(oidx_v) => {
                     let o_env: view taut_typecheck.OpaqueInfo = rt.env.opaques[oidx_v.to_owned().to_u64()]
                     let mname: str = rt.modules[o_env.mod_idx.to_u64()].name.clone()
                     let qn: str = "${mname}.${o_env.name}"
+                    let base_ty: taut_typecheck.TypeId = o_env.base_ty
+                    let tp_names: Vec<str> = Vec.with_capacity(o_env.type_params.len())
+                    let k: u64 = 0u64
+                    while k < o_env.type_params.len() { tp_names.push(o_env.type_params[k].clone()); k = k + 1u64 }
+                    let arg_tys: Vec<taut_typecheck.TypeId> = Vec.with_capacity(args.len.to_u64())
+                    let ai: u32 = 0u32
+                    while ai < args.len { arg_tys.push(rt.env.pool.id_at(args, ai)); ai = ai + 1u32 }
+                    if tp_names.len() > 0u64 && arg_tys.len() > 0u64 {
+                        base_ty = interp_subst_ty(mut rt.env.pool, base_ty, tp_names, arg_tys, 0u32)
+                    }
                     match rt.vp.vals[val_id.raw.to_u64()] {
-                        Value.Opaque { def_name, .. } => {
-                            if def_name == qn { return val_id }
+                        Value.Opaque { def_name, inner: cur_inner, .. } => {
+                            if def_name == qn {
+                                let new_inner = rt.coerce_val_to_ty_memo(cur_inner, base_ty, mut memo)?
+                                if new_inner.raw == cur_inner.raw {
+                                    memo.insert(mk, val_id.raw)
+                                    return val_id
+                                }
+                                let opv2 = rt.vp.mk_opaque(qn, def.raw, new_inner)
+                                match rt.opaque_by_qname.get_view(qn) {
+                                    .Some(ridx_v) => rt.check_opaque_invs(ridx_v.to_owned(), opv2)?,
+                                    .None => {},
+                                }
+                                memo.insert(mk, opv2.raw)
+                                return opv2
+                            }
                         },
                         _ => {},
                     }
-                    let inner = rt.coerce_val_to_ty_memo(val_id, o_env.base_ty, mut memo)?
+                    let inner = rt.coerce_val_to_ty_memo(val_id, base_ty, mut memo)?
                     let opv = rt.vp.mk_opaque(qn, def.raw, inner)
                     match rt.opaque_by_qname.get_view(qn) {
                         .Some(ridx_v) => rt.check_opaque_invs(ridx_v.to_owned(), opv)?,
                         .None => {},
                     }
+                    memo.insert(mk, opv.raw)
                     return opv
                 },
                 .None => {},
@@ -1263,15 +1314,27 @@ fn Interp.ensure_let_inited(mut rt: Interp, mod_idx: u32, let_idx: u32) -> ValId
     let lty: taut_typecheck.TypeId = rt.modules[mod_idx.to_u64()].lets[let_idx.to_u64()].ty
     let prev_mod: u32 = rt.cur_mod_idx
     let prev_tail: bool = rt.tail_active
+    let prev_ic: bool = rt.in_contract
     rt.cur_mod_idx = mod_idx
     rt.tail_active = false
-    let sig = rt.eval_expr(val_expr, NO_VAL, false)?
+    rt.in_contract = false
+    let coerced: ValId = try {
+        let sig = rt.eval_expr(val_expr, NO_VAL, false)?
+        if sig.kind != 0u8 {
+            fail InterpTrap.new(TrapKind.Internal, "Top-level let failed during initialization")
+        }
+        rt.coerce_val_to_ty(sig.val, lty)?
+    } catch {
+        e => {
+            rt.cur_mod_idx = prev_mod
+            rt.tail_active = prev_tail
+            rt.in_contract = prev_ic
+            fail e
+        },
+    }
     rt.cur_mod_idx = prev_mod
     rt.tail_active = prev_tail
-    if sig.kind != 0u8 {
-        fail InterpTrap.new(TrapKind.Internal, "Top-level let failed during initialization")
-    }
-    let coerced = rt.coerce_val_to_ty(sig.val, lty)?
+    rt.in_contract = prev_ic
     rt.globals.insert(key, coerced)
     coerced
 }
@@ -1328,6 +1391,17 @@ pub fn Interp.eval_entry(
     let fn_idx: u32 = match rt.modules[mod_idx.to_u64()].find_fn(fn_name) {
         .Some(v) => v,
         .None => fail InterpTrap.new(TrapKind.Internal, "Unknown function '${mod_name}.${fn_name}'"),
+    }
+    // Eagerly initialize all top-level `let` declarations across loaded modules
+    // (matches Phase 0A `interpreter.ts:879`, with `in_contract = false` inside `ensure_let_inited`).
+    let mi: u64 = 0u64
+    while mi < rt.modules.len() {
+        let li: u64 = 0u64
+        while li < rt.modules[mi].lets.len() {
+            let _ = rt.ensure_let_inited(mi.to_u32(), li.to_u32())?
+            li = li + 1u64
+        }
+        mi = mi + 1u64
     }
     // Always validate input nominal invariants even with `--no-contracts`!
     let visited: std.Set<u32> = std.Set.new()

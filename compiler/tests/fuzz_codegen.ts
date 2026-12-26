@@ -213,7 +213,7 @@ interface GenProg {
 function genProgram(idx: number, rng: Rng): GenProg {
   const modName = `Fuzz.P${idx}`;
   const hdr = `module ${modName}\nlevel L3\nrealm shared\nimport Core.Array\nimport Core.Decimal\n\n`;
-  const fam = idx % 24;
+  const fam = idx % 25;
 
   switch (fam) {
     case 0: {
@@ -545,7 +545,7 @@ pub export fn main(n: Int) -> Int
       const src = `${hdr}pub domain Qty = Int in 0..=100\npub error E = | Bad\nfn chk(n: Int) -> Int fails E = { if n == 60 { fail Bad }\n  n }\nfn go(q: Qty, k: Int, n: Int) -> Int fails E = { if k == 0 { 1 } else { go(q: q + q, k: k - 1, n: chk(n: n)?)? } }\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  try { go(q: a, k: 3, n: n)? } catch { Bad => 7, }\n}\n`;
       return { family: "tail-call-arg-order", modName, src, args: [vInt(n)] };
     }
-    default: {
+    case 23: {
       // Mixed `D`/`D~` in generics, spreads, `?`, record/struct params, and contract spreads (Opus B5 + R1-R4)
       const n = rng.pick([10, 60]);
       const shape = rng.int(0, 5);
@@ -561,6 +561,30 @@ pub export fn main(n: Int) -> Int
                 ? `${hdr}pub domain Qty = Int in 0..=100\npub export fn main(n: Int) -> Int\n  requires ({ ..{ q: Qty.from_int(1) }, q: Qty.from_int(2) }).q >= 0\n  uses {} = { n }\n`
                 : `${hdr}pub domain Qty = Int in 0..=100\npub error E = | Bad\nfn chk(n: Int) -> Int fails E = { if n == 99 { fail Bad }\n  n }\npub export fn main(n: Int) -> Bool uses {} = {\n  let a = Qty.from_int(n)\n  let r = { q: a, z: 1 }\n  try { let s = { ..r, q: a + a, z: chk(n: 1)? }\n    s.q > Qty.max } catch { Bad => false, }\n}\n`;
       return { family: "mixed-d-generics-spreads", modName, src, args: [vInt(n)] };
+    }
+    default: {
+      // Top-level `let` constants (`Int`, `Decimal53`, domain, fn-alias) used in BOTH `requires` and body (Opus C68 B8)
+      const n = rng.int(1, 20);
+      const shape = rng.int(0, 3);
+      let src: string;
+      if (shape === 0) {
+        const k = rng.int(1, 10);
+        src = `${hdr}let k: Int = ${k}\npub export fn main(n: Int) -> Int\n  requires k > 0 && k < n + 10\n  uses {} = { if k == ${k} { n + k } else { 0 } }\n`;
+      } else if (shape === 1) {
+        const c = rng.int(100, 350);
+        const s = `${Math.floor(c / 100)}.${String(c % 100).padStart(2, "0")}d`;
+        const c2 = c * 2;
+        const s2 = `${Math.floor(c2 / 100)}.${String(c2 % 100).padStart(2, "0")}d`;
+        src = `${hdr}let k: Decimal53(2) = ${s}\npub export fn main(n: Int) -> Int\n  requires k + k > 1.00d\n  uses {} = { if k == ${s} && k + k == ${s2} { n + 1 } else { 0 } }\n`;
+      } else if (shape === 2) {
+        const j = rng.int(0, 4);
+        const k = rng.int(j + 1, 8);
+        src = `${hdr}pub domain Q = Int in 0..=10\nlet k: Q = Q.from_int(${k})\nlet j: Q = Q.from_int(${j})\npub export fn main(n: Int) -> Int\n  requires k > j\n  uses {} = { let z: Q = k + j\n  n }\n`;
+      } else {
+        const d = rng.int(1, 5);
+        src = `${hdr}fn inc(x: Int) -> Int = { x + ${d} }\nlet f: fn(Int) -> Int = inc\npub export fn main(n: Int) -> Int\n  requires f(n) > 0\n  uses {} = { f(n) + 1 }\n`;
+      }
+      return { family: "top-level-let-in-contract", modName, src, args: [vInt(n)] };
     }
   }
 }

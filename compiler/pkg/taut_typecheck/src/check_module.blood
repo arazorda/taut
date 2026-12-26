@@ -257,6 +257,23 @@ pub fn CheckCtx.check_assign(
     ctx.check_assign_memo(expected, actual, sp, reason, mut seen)
 }
 
+fn instantiate_opaque_base(mut ctx: CheckCtx, op_def: DefId, base_ty: TypeId, args: TyRange) -> TypeId {
+    if args.len == 0u32 { return base_ty }
+    match ctx.env.payloads.opaque_param_ids.get_view(op_def.raw) {
+        Option.Some(pids) => {
+            if pids.len() != args.len.to_u64() { return base_ty }
+            let subst: SubstMap = SubstMap.new()
+            let i: u64 = 0u64
+            while i < pids.len() {
+                subst.set(pids[i], ctx.env.pool.id_at(args, i.to_u32()))
+                i = i + 1u64
+            }
+            substitute_ty(mut ctx.env.pool, base_ty, subst)
+        },
+        Option.None => base_ty,
+    }
+}
+
 fn CheckCtx.check_assign_memo(
     mut ctx: CheckCtx,
     expected: TypeId,
@@ -353,45 +370,63 @@ fn CheckCtx.check_assign_memo(
         && reason != "struct_arg"
         && reason != "adt_arg"
         && reason != "record_field"
+        && reason != "opaque_arg"
+        && reason != "secret_inner"
         && reason != "unannotated_branch"
     if allow_opaque_wrap {
+        let actual_is_opaque: bool = ka is TypeKind.Opaque { .. }
+        let expected_is_opaque: bool = ke is TypeKind.Opaque { .. }
         // Same-module non-foreign opaque unwrap (`Id -> Text`, no opaque obligation recorded on unwrap).
-        match ka {
-            TypeKind.Opaque { def: adef, args: _ } => {
-                match ctx.env.opaque_by_def.get_view(adef.raw) {
-                    Option.Some(oidx_v) => {
-                        let op: view OpaqueInfo = ctx.env.opaques[oidx_v.to_owned().to_u64()]
-                        if op.mod_idx == ctx.mod_idx && !op.is_foreign
-                            && (type_eq_strict(ctx.env.pool, op.base_ty, expected)
-                                || (op.base_ty.raw == TY_TEXT.raw && expected.raw == TY_STATIC_TEXT.raw))
-                        {
-                            return true
-                        }
-                    },
-                    Option.None => {},
-                }
-            },
-            _ => {},
-        }
-        match ke {
-            TypeKind.Opaque { def: edef, args: _ } => {
-                let oi: u64 = 0u64
-                while oi < ctx.env.opaques.len() {
-                    let op: view OpaqueInfo = ctx.env.opaques[oi]
-                    if op.def.raw == edef.raw {
-                        if op.mod_idx == ctx.mod_idx && !op.is_foreign
-                            && (type_eq_strict(ctx.env.pool, op.base_ty, actual)
-                                || (op.base_ty.raw == TY_TEXT.raw && actual.raw == TY_STATIC_TEXT.raw))
-                        {
-                            ctx.record_opaque(op.name, reason)
-                            return true
-                        }
-                        break
+        if actual_is_opaque && !expected_is_opaque {
+            match ka {
+                TypeKind.Opaque { def: adef, args: aargs } => {
+                    match ctx.env.opaque_by_def.get_view(adef.raw) {
+                        Option.Some(oidx_v) => {
+                            let op: view OpaqueInfo = ctx.env.opaques[oidx_v.to_owned().to_u64()]
+                            if op.mod_idx == ctx.mod_idx && !op.is_foreign {
+                                let inst_base: TypeId = instantiate_opaque_base(mut ctx, op.def, op.base_ty, aargs)
+                                if type_eq_strict(ctx.env.pool, inst_base, expected)
+                                    || (inst_base.raw == TY_TEXT.raw && expected.raw == TY_STATIC_TEXT.raw)
+                                {
+                                    return true
+                                }
+                            }
+                        },
+                        Option.None => {},
                     }
-                    oi = oi + 1u64
-                }
-            },
-            _ => {},
+                },
+                _ => {},
+            }
+        }
+        if expected_is_opaque && !actual_is_opaque {
+            match ke {
+                TypeKind.Opaque { def: edef, args: eargs } => {
+                    let oi: u64 = 0u64
+                    while oi < ctx.env.opaques.len() {
+                        let op: view OpaqueInfo = ctx.env.opaques[oi]
+                        if op.def.raw == edef.raw {
+                            if op.mod_idx == ctx.mod_idx && !op.is_foreign {
+                                let inst_base: TypeId = instantiate_opaque_base(mut ctx, op.def, op.base_ty, eargs)
+                                let op_name: str = op.name.clone()
+                                if type_eq_strict(ctx.env.pool, inst_base, actual)
+                                    || (inst_base.raw == TY_TEXT.raw && actual.raw == TY_STATIC_TEXT.raw)
+                                {
+                                    ctx.record_opaque(op_name, reason)
+                                    return true
+                                }
+                                if ctx.check_assign_memo(inst_base, actual, sp, reason, mut seen) {
+                                    ctx.record_opaque(op_name, reason)
+                                    return true
+                                }
+                                return false
+                            }
+                            break
+                        }
+                        oi = oi + 1u64
+                    }
+                },
+                _ => {},
+            }
         }
     }
     match ka {
@@ -644,6 +679,34 @@ fn CheckCtx.check_assign_memo(
                                 }
                                 if ok { return true }
                             }
+                        },
+                        _ => {},
+                    }
+                },
+                TypeKind.Opaque { def: ed, args: ea } => {
+                    match ka {
+                        TypeKind.Opaque { def: ad, args: aa } => {
+                            if ed.raw == ad.raw && ea.len == aa.len {
+                                let ok: bool = true
+                                let i: u32 = 0u32
+                                while i < ea.len {
+                                    let ev: TypeId = ctx.env.pool.id_at(ea, i)
+                                    let av: TypeId = ctx.env.pool.id_at(aa, i)
+                                    if !ctx.check_assign_memo(ev, av, sp, "opaque_arg", mut seen) {
+                                        ok = false
+                                    }
+                                    i = i + 1u32
+                                }
+                                return ok
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                TypeKind.Secret { inner: ei } => {
+                    match ka {
+                        TypeKind.Secret { inner: ai } => {
+                            return ctx.check_assign_memo(ei, ai, sp, "secret_inner", mut seen)
                         },
                         _ => {},
                     }
