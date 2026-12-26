@@ -975,6 +975,8 @@ function buildCommit87Matrix(): MatrixModule[] {
     `  invariant self < 5`,
     `pub opaque type Even98 = D`,
     `  invariant self % 2 == 0`,
+    `pub struct Box99(a) { a: a }`,
+    `pub type Opt99(a) = | Some99(a) | None99`,
     `pub struct Bx { v: Int }`,
     `pub struct BxD { v: (D, Int) }`,
     `pub struct Pair { a: D, b: D }`,
@@ -1516,16 +1518,103 @@ function buildCommit87Matrix(): MatrixModule[] {
   pushC98(`m6/c98/astra-rej-lt-paren-id`, `if D.from_int(n) < (id)(12) { 1 } else { 0 }`);
   pushC98(`m6/c98/astra-rej-paren-id-lt`, `if (id)(12) < D.from_int(n) { 1 } else { 0 }`);
   pushC98(`m6/c98/astra-rej-eq-paren-id`, `if D.from_int(n) == (id)(12) { 1 } else { 0 }`);
+  // Commit 99: Opus B1/Astra P0.1 (StaticText), Astra P0.2/Neon C98-B2 (nested let), Astra P0.3 (inline fold closures), Opus B2/Astra P0.4 (wider cb anns), Neon C98-B1 (compound init CBV order).
+  // 2. Astra P0.2 / Neon C98-B2: nested refutable `let` patterns (reject parity).
+  pushC98(`m6/c99/let-rej-rec-ok`, `let o: Outcome(Int, E) = Ok(n)\n  let { x: Ok(v) } = { x: o }\n  v`);
+  pushC98(`m6/c99/let-rej-struct-ok`, `let o: Outcome(Int, E) = Ok(n)\n  let Box99 { a: Ok(v) } = Box99 { a: o }\n  v`);
+  pushC98(`m6/c99/let-rej-rec-opt`, `let opt: Opt99(Int) = Some99(n)\n  let { a: Some99(x) } = { a: opt }\n  x`);
+  pushC98(`m6/c99/let-rej-rec-int`, `let { a: 1 } = { a: n }\n  1`);
+  pushC98(`m6/c99/let-rej-rec-or`, `let { a: 1 | 2 } = { a: n }\n  1`);
+  // 3. Astra P0.3: inline JS fold closures capturing immutable accumulator snapshot.
+  pushC98(`m6/c99/p03-tup-dir`, `let r = Array.fold([1], init: (n, fn() => n), step: fn(a, i) => (a.0 + i, fn() => a.0))\n  r.1()`);
+  pushC98(`m6/c99/p03-tup-pipe`, `let r = [1] |> Array.fold(init: (n, fn() => n), step: fn(a, i) => (a.0 + i, fn() => a.0))\n  r.1()`);
+  pushC98(`m6/c99/p03-fn-dir`, `let r = Array.fold([1, 2], init: fn() => n, step: fn(a, i) => fn() => a() + i)\n  r()`);
+  pushC98(`m6/c99/p03-fn-pipe`, `let r = [1, 2] |> Array.fold(init: fn() => n, step: fn(a, i) => fn() => a() + i)\n  r()`);
+  pushC98(`m6/c99/p03-rec-dir`, `let r = Array.fold([1], init: { v: n, f: fn() => n }, step: fn(a, i) => { v: a.v + i, f: fn() => a.v })\n  r.f()`);
+  pushC98(`m6/c99/p03-rec-pipe`, `let r = [1] |> Array.fold(init: { v: n, f: fn() => n }, step: fn(a, i) => { v: a.v + i, f: fn() => a.v })\n  r.f()`);
+  pushC98(`m6/c99/p03-nested-inv-dir`, `let r = Array.fold([1, 2], init: (n, fn() => fn() => n), invariant (i, a) => i >= 0, step: fn(a, i) => (a.0 + i, fn() => fn() => a.0))\n  let g = r.1()\n  g()`);
+  pushC98(`m6/c99/p03-nested-inv-pipe`, `let r = [1, 2] |> Array.fold(init: (n, fn() => fn() => n), invariant (i, a) => i >= 0, step: fn(a, i) => (a.0 + i, fn() => fn() => a.0))\n  let g = r.1()\n  g()`);
+  // 4. Opus B2 / Astra P0.4: wider callback annotations & differing opaque/domain annotations (direct & piped, with & without invariant).
+  for (const [sn, mk] of [["dir", (arr: string, init: string, inv: string, st: string) => `Array.fold(${arr}, init: ${init},${inv} step: ${st})`], ["pipe", (arr: string, init: string, inv: string, st: string) => `${arr} |> Array.fold(init: ${init},${inv} step: ${st})`]] as const) {
+    for (const [ivn, iv] of [["noinv", ""], ["inv", " invariant (i, a) => i >= 0,"]] as const) {
+      pushC98(`m6/c99/b2-small-p0d-${sn}-${ivn}`, `let z: SmallD98 = ${mk("[0]", "D.from_int(n)", iv, "fn(a: D, i) => D.from_int(2)")}\n  let d: D = z\n  if d > 5 { 99 } else { 1 }`, { trap: "InvariantViolation" });
+      pushC98(`m6/c99/b2-small-retd-${sn}-${ivn}`, `let q = D.from_int(n)\n  let z = ${mk("[1]", "mk_small98(k: D.from_int(3))", iv, "fn(a: D, _i) -> D => q")}\n  let d: D = z\n  if d > 5 { 99 } else { 1 }`, { trap: "InvariantViolation" });
+      pushC98(`m6/c99/b2-pos-p0int-${sn}-${ivn}`, `let z = ${mk("[1]", "mk_p(n: 2)", iv, "fn(a: Int, _i) => a - 5")}\n  let _p: Pos = z\n  1`, { trap: "InvariantViolation" });
+      pushC98(`m6/c99/b2-pos-retint-${sn}-${ivn}`, `let z: Pos = ${mk("[0, 1]", "n", iv, "fn(a: Int, i) -> Int => if i == 0 { 0 } else { n }")}\n  1`, { trap: "InvariantViolation" });
+      pushC98(`m6/c99/b2-even-small-${sn}-${ivn}`, `let q = D.from_int(n)\n  let z = ${mk("[1]", "D.from_int(2)", iv, "fn(a: Even98, _i) -> SmallD98 => q")}\n  let d: D = z\n  if d > 5 { 99 } else { 1 }`, { trap: "InvariantViolation" });
+    }
+  }
+  // 5. Neon C98-B1: compound `init` CBV eval order in block-tail `Array.fold`.
+  for (const [sn, mk] of [["dir", (init: string, inv: string, st: string) => `Array.fold([1], init: ${init},${inv} step: ${st})`], ["pipe", (init: string, inv: string, st: string) => `[1] |> Array.fold(init: ${init},${inv} step: ${st})`]] as const) {
+    for (const [ivn, iv] of [["noinv", ""], ["inv", " invariant (i, a) => i >= 0,"]] as const) {
+      pushC98(`m6/c99/c98b1-tup-boom-${sn}-${ivn}`, `let q = D.from_int(n)\n  try { let _r = ${mk("(q + q, q + q)", iv, "{ let _ = boom_c96()?\n    fn(a: (D, D), i: Int) => a }")}\n    1 } catch { Boom => 99, }`, { int: 99 });
+      pushC98(`m6/c99/c98b1-tup-div0-${sn}-${ivn}`, `let q = D.from_int(n)\n  let _r = ${mk("(q + q, q + q)", iv, "{ let _ = 1 / (n - n)\n    fn(a: (D, D), i: Int) => a }")}\n  1`, { trap: "DivByZero" });
+      pushC98(`m6/c99/c98b1-rec-boom-${sn}-${ivn}`, `let q = D.from_int(n)\n  try { let _r = ${mk("{ x: q + q, y: q + q }", iv, "{ let _ = boom_c96()?\n    fn(a: { x: D, y: D }, i: Int) => a }")}\n    1 } catch { Boom => 99, }`, { int: 99 });
+      pushC98(`m6/c99/c98b1-rec-div0-${sn}-${ivn}`, `let q = D.from_int(n)\n  let _r = ${mk("{ x: q + q, y: q + q }", iv, "{ let _ = 1 / (n - n)\n    fn(a: { x: D, y: D }, i: Int) => a }")}\n  1`, { trap: "DivByZero" });
+    }
+  }
   const staticTextMod: MatrixModule = {
     modName: "DM6_C98_ST",
-    header: [`level L1`, `realm shared`, `import Core.Array`, `fn sql_c98(q: StaticText) -> Int = 1`].join("\n"),
-    fns: [{
-      id: "m6/c98/b2-rej-statictext-map",
-      fnName: "g_st",
-      arg: 6,
-      nativeExpectReject: true,
-      srcBody: `pub export fn g_st(n: Int) -> Int = Array.get(Array.map(["hello"], fn(s: Text) => sql_c98(q: s)), 0)`,
-    }],
+    header: [`level L1`, `realm shared`, `import Core.Array`, `fn sql_c98(q: StaticText) -> Int = 1`, `fn step_st99(a: StaticText, s: Text) -> Text = s`].join("\n"),
+    fns: [
+      {
+        id: "m6/c98/b2-rej-statictext-map",
+        fnName: "g_st",
+        arg: 6,
+        nativeExpectReject: true,
+        srcBody: `pub export fn g_st(n: Int) -> Int = Array.get(Array.map(["hello"], fn(s: Text) => sql_c98(q: s)), 0)`,
+      },
+      // 1. Opus B1 / Astra P0.1: `StaticText` fold widening safety.
+      {
+        id: "m6/c99/st-rej-unann-sink",
+        fnName: "g_st1",
+        arg: 6,
+        nativeExpectReject: true,
+        srcBody: `pub export fn g_st1(n: Int) -> Int = { let u: Text = "u"\n  let _r = Array.fold([u, u], init: "SELECT 1", step: fn(a, s) => if sql_c98(q: a) == 666 { "X" } else { s })\n  1 }`,
+      },
+      {
+        id: "m6/c99/st-rej-ann-dir",
+        fnName: "g_st2",
+        arg: 6,
+        nativeExpectReject: true,
+        srcBody: `pub export fn g_st2(n: Int) -> Int = { let s: Text = "u"\n  let _r = Array.fold([0, 1], init: "a", step: fn(a: StaticText, i) => if i == 0 { s } else { let _ = sql_c98(q: a)\n    "b" })\n  1 }`,
+      },
+      {
+        id: "m6/c99/st-rej-ann-pipe",
+        fnName: "g_st3",
+        arg: 6,
+        nativeExpectReject: true,
+        srcBody: `pub export fn g_st3(n: Int) -> Int = { let s: Text = "u"\n  let _r = [0, 1] |> Array.fold(init: "a", step: fn(a: StaticText, i) => if i == 0 { s } else { let _ = sql_c98(q: a)\n    "b" })\n  1 }`,
+      },
+      {
+        id: "m6/c99/st-rej-ret-text-sink",
+        fnName: "g_st4",
+        arg: 6,
+        nativeExpectReject: true,
+        srcBody: `pub export fn g_st4(n: Int) -> Int = { let u: Text = "u"\n  let _r = Array.fold([u, u], init: "SELECT 1", step: fn(a, s) -> Text => if sql_c98(q: a) == 666 { "X" } else { s })\n  1 }`,
+      },
+      {
+        id: "m6/c99/st-rej-named-dir",
+        fnName: "g_st5",
+        arg: 6,
+        nativeExpectReject: true,
+        srcBody: `pub export fn g_st5(n: Int) -> Int = { let u: Text = "u"\n  let _r = Array.fold([u], init: "a", step: step_st99)\n  1 }`,
+      },
+      {
+        id: "m6/c99/st-rej-named-pipe",
+        fnName: "g_st6",
+        arg: 6,
+        nativeExpectReject: true,
+        srcBody: `pub export fn g_st6(n: Int) -> Int = { let u: Text = "u"\n  let _r = [u] |> Array.fold(init: "a", step: step_st99)\n  1 }`,
+      },
+      {
+        id: "m6/c99/st-acc-text-concat",
+        fnName: "g_st7",
+        arg: 6,
+        nativeExpectInt: 1,
+        srcBody: `pub export fn g_st7(n: Int) -> Int = { let u: Text = "x"\n  if Array.fold([u], init: "a", step: fn(a: Text, s) => a ++ s) == "ax" { 1 } else { 0 } }`,
+      },
+    ],
   };
   return [{ modName: "DM6_C87", header: HDR, fns }, staticTextMod];
 }

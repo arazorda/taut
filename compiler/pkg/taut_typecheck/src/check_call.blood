@@ -2202,15 +2202,15 @@ fn check_builtin_call(
 
     // --- Domain.from_int / Domain.from_decimal ---
     if fn_name == "from_int" || fn_name == "from_decimal" {
-        let segs: Vec<str> = split_dot_segs(q)
+        let segs: Vec<str> = split_dot_segs(qualifier)
         let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, segs)
         if lk.found && lk.kind == DECL_KIND_DOMAIN {
             let dinfo: DomainInfo = ctx.env.domains[lk.idx.to_u64()]
-            if !check_domain_method_avail(mut ctx, dinfo, q, fn_name, sp) {
+            if !check_domain_method_avail(mut ctx, dinfo, qualifier, fn_name, sp) {
                 return Option.Some(ctx.env.pool.mk_domain(dinfo.def, false))
             }
             if args_sr.len != 1u32 || ctx.ast.call_args[args_sr.start.to_u64()].kind != 0u8 {
-                ctx.diag("ArityMismatch", sp, "${q}.${fn_name} expects 1 positional argument")
+                ctx.diag("ArityMismatch", sp, "${qualifier}.${fn_name} expects 1 positional argument")
                 return Option.Some(ctx.env.pool.mk_domain(dinfo.def, false))
             }
             let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
@@ -2222,9 +2222,9 @@ fn check_builtin_call(
                 _ => false,
             }
             if a0_is_blk_or_if {
-                check_domain_from_blk_or_if(mut ctx, dinfo, q, fn_name, t0, a0.span, "${fn_name}_arg")
+                check_domain_from_blk_or_if(mut ctx, dinfo, qualifier, fn_name, t0, a0.span, "${fn_name}_arg")
             } else {
-                check_domain_from_arg_ty(mut ctx, dinfo, q, fn_name, t0, a0.span)
+                check_domain_from_arg_ty(mut ctx, dinfo, qualifier, fn_name, t0, a0.span)
             }
             ctx.record_narrowing(dinfo.name, fn_name)
             return Option.Some(ctx.env.pool.mk_domain(dinfo.def, false))
@@ -2297,6 +2297,30 @@ fn check_pair_args_ty(
     let g1: TypeId = check_expr(mut ctx, a1.value, want1)
     let _ = ctx.check_assign(want0, g0, sp, fn_name)
     let _ = ctx.check_assign(want1, g1, sp, fn_name)
+}
+
+fn pre_widen_static_text_fold_acc(mut ctx: CheckCtx, step_expr: u32, acc_ty: TypeId) -> TypeId {
+    if acc_ty.raw == NO_TYPE || ctx.env.pool.kind(acc_ty) != TypeKind.StaticText {
+        return acc_ty
+    }
+    let eff_step: u32 = unwrap_paren_expr(ctx.ast, step_expr)
+    match ctx.ast.exprs[eff_step.to_u64()].kind {
+        taut_syntax.ExprKind.Lambda { params, .. } => {
+            if params.len != 2u32 {
+                return acc_ty
+            }
+            let lp0: view taut_syntax.LambdaParam = ctx.ast.lambda_params[params.start.to_u64()]
+            if lp0.ty != taut_syntax.NO_ID {
+                let ann0: TypeId = resolve_local_ty(mut ctx, lp0.ty)
+                if ann0.raw == TY_TEXT.raw || is_same_mod_opaque_text(mut ctx, ann0) {
+                    let _ = ctx.check_assign(ann0, acc_ty, lp0.span, "fold_init")
+                    return ann0
+                }
+            }
+            acc_ty
+        },
+        _ => acc_ty,
+    }
 }
 
 fn check_array_fold(
@@ -2389,6 +2413,10 @@ fn check_array_fold(
                     ctx.current_fails = Vec.new()
                     ctx.current_fails_defs = Vec.new()
                 }
+                let step_acc_ty: TypeId = pre_widen_static_text_fold_acc(mut ctx, a.value, acc_ty)
+                if step_acc_ty.raw != acc_ty.raw {
+                    acc_ty = step_acc_ty
+                }
                 let step_ty: TypeId = check_callback_2(mut ctx, a.value, acc_ty, elem_ty, acc_ty, sp, "fold_step")
                 ctx.in_try_catch = prev_tc_f
                 ctx.current_fails = prev_fails_f
@@ -2402,9 +2430,6 @@ fn check_array_fold(
                 }
                 let is_step_lam: bool = is_block_tail_lambda(ctx.ast, a.value)
                 if acc_ty.raw == NO_TYPE {
-                    acc_ty = step_ty
-                } else if ctx.env.pool.kind(acc_ty) == TypeKind.StaticText && (step_ty.raw == TY_TEXT.raw || is_same_mod_opaque_text(mut ctx, step_ty)) {
-                    let _ = ctx.check_assign(step_ty, acc_ty, sp, "fold_step")
                     acc_ty = step_ty
                 } else if !is_step_lam {
                     check_deferred_cb_param(mut ctx, acc_ty, step_ty, sp, "fold_step")
@@ -6939,6 +6964,10 @@ pub fn check_pipe_call_rhs_ex(
                                             }
                                             let prev_upf_pf: bool = ctx.in_unnarrowed_pipe_fold
                                             ctx.in_unnarrowed_pipe_fold = pipe_hint_only && expected.raw != NO_TYPE && !exp_has_op_pfi
+                                            let step_acc_ty_p: TypeId = pre_widen_static_text_fold_acc(mut ctx, a.value, acc_ty)
+                                            if step_acc_ty_p.raw != acc_ty.raw {
+                                                acc_ty = step_acc_ty_p
+                                            }
                                             let step_ty: TypeId = check_callback_2(mut ctx, a.value, acc_ty, elem_ty, acc_ty, sp, "fold_step")
                                             ctx.in_unnarrowed_pipe_fold = prev_upf_pf
                                             ctx.in_try_catch = prev_tc_pf
@@ -6953,10 +6982,6 @@ pub fn check_pipe_call_rhs_ex(
                                             }
                                             let is_step_lam_p: bool = is_block_tail_lambda(ctx.ast, a.value)
                                             if acc_ty.raw == NO_TYPE { acc_ty = step_ty }
-                                            else if ctx.env.pool.kind(acc_ty) == TypeKind.StaticText && (step_ty.raw == TY_TEXT.raw || is_same_mod_opaque_text(mut ctx, step_ty)) {
-                                                let _ = ctx.check_assign(step_ty, acc_ty, sp, "fold_step")
-                                                acc_ty = step_ty
-                                            }
                                             else if !is_step_lam_p { check_deferred_cb_param(mut ctx, acc_ty, step_ty, sp, "fold_step") }
                                             else { let _ = ctx.check_assign(acc_ty, step_ty, sp, "fold_step") }
                                         } else {

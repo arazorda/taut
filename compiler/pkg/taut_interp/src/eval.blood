@@ -1944,7 +1944,7 @@ fn Interp.call_closure_with_ret(
     let ret_ty: taut_typecheck.TypeId = if cl_ret_ty.raw != taut_typecheck.NO_TYPE && (
         override_ret_ty.raw == taut_typecheck.NO_TYPE
         || (!ty_has_unnarrowed(rt.env.pool, cl_ret_ty, 0u32) && ty_has_unnarrowed(rt.env.pool, override_ret_ty, 0u32))
-        || ((rt.env.pool.kind(cl_ret_ty) is taut_typecheck.TypeKind.Opaque { .. }) && !(rt.env.pool.kind(override_ret_ty) is taut_typecheck.TypeKind.Opaque { .. }))
+        || ((rt.env.pool.kind(cl_ret_ty) is taut_typecheck.TypeKind.Opaque { .. }) && cl_ret_ty.raw != override_ret_ty.raw)
         || (ty_has_narrowed_domain(rt.env.pool, cl_ret_ty, 0u32) && !ty_has_narrowed_domain(rt.env.pool, override_ret_ty, 0u32))
     ) {
         cl_ret_ty
@@ -3328,9 +3328,14 @@ fn Interp.eval_hof(
             t0_acc
         }
         let acc: ValId = isig.val
+        let pre_acc_ty: taut_typecheck.TypeId = if has_ssot_acc && ssot_is_unn_dom {
+            taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+        } else {
+            acc_ty
+        }
         let pre_coerced: bool = false
-        if !rt.in_contract && acc_ty.raw != taut_typecheck.NO_TYPE && !(has_ssot_acc && ssot_is_unn_dom) {
-            acc = rt.coerce_val_to_ty(acc, acc_ty)?
+        if !rt.in_contract && pre_acc_ty.raw != taut_typecheck.NO_TYPE {
+            acc = rt.coerce_val_to_ty(acc, pre_acc_ty)?
             pre_coerced = true
         }
         let ssig = rt.eval_expr(se, env_id, false)?
@@ -3340,22 +3345,25 @@ fn Interp.eval_hof(
             _ => fail InterpTrap.new(TrapKind.TypeError, "Array.fold step must be a closure"),
         }
         let (_, step_ptys) = rt.closure_param_meta(cl_idx)
-        let eff_acc_ty: taut_typecheck.TypeId = if has_ssot_acc {
-            if step_ptys.len() > 0u64 && step_ptys[0u64].raw != taut_typecheck.NO_TYPE && !ty_has_unnarrowed(rt.env.pool, step_ptys[0u64], 0u32) {
-                step_ptys[0u64]
-            } else {
-                ssot_acc_ty
-            }
-        } else if step_ptys.len() > 0u64 && step_ptys[0u64].raw != taut_typecheck.NO_TYPE {
+        let step_p0_ty: taut_typecheck.TypeId = if step_ptys.len() > 0u64 {
             step_ptys[0u64]
         } else {
+            taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+        }
+        let step_ret_ty: taut_typecheck.TypeId = rt.vp.closures[cl_idx.to_u64()].ret_ty
+        let rec_acc_ty: taut_typecheck.TypeId = if has_ssot_acc && ssot_is_unn_dom {
+            taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+        } else if acc_ty.raw != taut_typecheck.NO_TYPE {
             acc_ty
+        } else {
+            exp_ty
         }
-        if !has_ssot_acc && exp_ty.raw != taut_typecheck.NO_TYPE && (eff_acc_ty.raw == taut_typecheck.NO_TYPE || ty_has_unnarrowed(rt.env.pool, eff_acc_ty, 0u32)) {
-            eff_acc_ty = exp_ty
+        // Check `init` against BOTH `rec_acc_ty` (pre_acc_ty) AND explicit `step_p0_ty` — never let a wider `p0` weaken `Small`/`Pos`!
+        if !pre_coerced && rec_acc_ty.raw != taut_typecheck.NO_TYPE {
+            acc = rt.coerce_val_to_ty(acc, rec_acc_ty)?
         }
-        if !pre_coerced || eff_acc_ty.raw != acc_ty.raw {
-            acc = rt.coerce_val_to_ty(acc, eff_acc_ty)?
+        if step_p0_ty.raw != taut_typecheck.NO_TYPE && (!pre_coerced || step_p0_ty.raw != pre_acc_ty.raw) {
+            acc = rt.coerce_val_to_ty(acc, step_p0_ty)?
         }
         let arr_r: ValRange = match rt.vp.vals[arr_val.raw.to_u64()] {
             Value.Array { elems } => elems,
@@ -3365,16 +3373,33 @@ fn Interp.eval_hof(
         if check_inv {
             rt.check_fold_inv(inv_expr, inv_params, env_id, acc, 0u32)?
         }
+        let call_ret_ty: taut_typecheck.TypeId = if step_ret_ty.raw != taut_typecheck.NO_TYPE {
+            step_ret_ty
+        } else if step_p0_ty.raw != taut_typecheck.NO_TYPE {
+            step_p0_ty
+        } else {
+            rec_acc_ty
+        }
         let i: u32 = 0u32
         while i < arr_r.len {
             let ca: Vec<ValId> = Vec.new()
             ca.push(acc)
             ca.push(rt.vp.id_at(arr_r, i))
             rt.in_generic_arg_hint = false
-            let rs = rt.call_closure_with_ret(cl_idx, ca, eff_acc_ty)?
+            // Unified order: 1. explicit return `-> T`, 2. parameter `a: T`, 3. recorded accumulator type (`ssot_acc`/`exp_ty`).
+            let rs = rt.call_closure_with_ret(cl_idx, ca, call_ret_ty)?
             if rs.kind != 0u8 { return rs }
             let rs = rt.narrow_closure_call_ret(rs, se, taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE })?
-            let next_acc: ValId = rt.coerce_val_to_ty(rs.val, eff_acc_ty)?
+            let next_acc: ValId = rs.val
+            if step_ret_ty.raw != taut_typecheck.NO_TYPE {
+                next_acc = rt.coerce_val_to_ty(next_acc, step_ret_ty)?
+            }
+            if step_p0_ty.raw != taut_typecheck.NO_TYPE && step_p0_ty.raw != step_ret_ty.raw {
+                next_acc = rt.coerce_val_to_ty(next_acc, step_p0_ty)?
+            }
+            if rec_acc_ty.raw != taut_typecheck.NO_TYPE && rec_acc_ty.raw != step_ret_ty.raw && rec_acc_ty.raw != step_p0_ty.raw {
+                next_acc = rt.coerce_val_to_ty(next_acc, rec_acc_ty)?
+            }
             acc = next_acc
             i = i + 1u32
             if check_inv {

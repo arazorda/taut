@@ -10894,6 +10894,119 @@ pub fn f() -> Int = {
     { ok: false, code: "TypeMismatch" },
   );
 
+  // Commit 99 (#1598): Opus B1 & Astra P0.1 — Array.fold StaticText widening must never leak Text into StaticText sink.
+  add(
+    "opaque/c99-opus-b1-fold-static-text-leak-reject",
+    "opaque",
+    wrapMod(`
+import Core.Array
+fn sql(q: StaticText) -> Int = 1
+pub fn f(user: Text) -> Text = Array.fold([user, user], init: "SELECT 1", step: fn(a, s) => if sql(q: a) == 666 { "X" } else { s })
+`),
+    { ok: false, code: "TypeMismatch" },
+    { oracleCheck: false },
+  );
+  add(
+    "opaque/c99-astra-p01-fold-static-text-ann-dir-reject",
+    "opaque",
+    wrapMod(`
+import Core.Array
+fn take_static(s: StaticText) -> Text = "ok"
+pub fn f(s: Text) -> Text = Array.fold([0, 1], init: "a", step: fn(a: StaticText, i) => if i == 0 { s } else { take_static(s: a) })
+`),
+    { ok: false, code: "TypeMismatch" },
+    { oracleCheck: false },
+  );
+  add(
+    "opaque/c99-astra-p01-fold-static-text-ann-pipe-reject",
+    "opaque",
+    wrapMod(`
+import Core.Array
+fn take_static(s: StaticText) -> Text = "ok"
+pub fn f(s: Text) -> Text = [0, 1] |> Array.fold(init: "a", step: fn(a: StaticText, i) => if i == 0 { s } else { take_static(s: a) })
+`),
+    { ok: false, code: "TypeMismatch" },
+    { oracleCheck: false },
+  );
+  add(
+    "opaque/c99-opus-b1-fold-named-static-text-reject",
+    "opaque",
+    wrapMod(`
+import Core.Array
+fn step_st(a: StaticText, s: Text) -> Text = s
+pub fn f(user: Text) -> Text = Array.fold([user], init: "a", step: step_st)
+`),
+    { ok: false, code: "TypeMismatch" },
+    { oracleCheck: false },
+  );
+  add(
+    "opaque/c99-opus-b1-fold-ann-text-ok",
+    "opaque",
+    wrapMod(`
+import Core.Array
+pub fn f(user: Text) -> Text = Array.fold([user], init: "a", step: fn(a: Text, s) => a ++ s)
+`),
+    { ok: true },
+    { oracleCheck: false },
+  );
+
+  // Commit 99 (#1598): Astra P0.2 & Neon C98-B2 — preserve is_let in Record & Struct patterns.
+  add(
+    "pattern/c99-astra-p02-let-rec-ok-reject",
+    "pattern",
+    wrapMod(`
+pub fn f(o: Outcome(Int, Never)) -> Int = {
+  let { x: Ok(v) } = { x: o }
+  v
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "pattern/c99-neon-b2-let-struct-ok-reject",
+    "pattern",
+    wrapMod(`
+pub struct Box { a: Outcome(Int, Never) }
+pub fn f(o: Outcome(Int, Never)) -> Int = {
+  let Box { a: Ok(v) } = Box { a: o }
+  v
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "pattern/c99-astra-p02-let-rec-lit-reject",
+    "pattern",
+    wrapMod(`
+pub fn f(n: Int) -> Int = {
+  let { a: 1 } = { a: n }
+  n
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "pattern/c99-astra-p02-let-rec-or-reject",
+    "pattern",
+    wrapMod(`
+pub fn f(n: Int) -> Int = {
+  let { a: 1 | 2 } = { a: n }
+  n
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c99-rev-991101-fake-core-prefix-reject",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+pub fn bad(e: Usd) -> Usd = { Core.Usd.from_decimal(e) }
+`),
+    { ok: false, code: "UnknownConstructor" },
+  );
+
   return cases;
 }
 

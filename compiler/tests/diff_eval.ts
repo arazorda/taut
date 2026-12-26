@@ -15357,6 +15357,202 @@ pub export fn main(n: Int) -> Int = {
       expectStatus: "trap",
       expectTrapKind: "InvariantViolation",
     },
+    // Commit 99 — Astra P0.3: inline JS fold closures must capture immutable accumulator snapshot
+    {
+      id: "array/c99-p03-fold-closure-tuple-direct",
+      group: "array",
+      src: `module C99P03TupDir
+level L1
+realm shared
+import Core.Array
+pub export fn main(n: Int) -> Int = {
+  let r = Array.fold([1], init: (n, fn() => n), step: fn(a, i) => (a.0 + i, fn() => a.0))
+  r.1()
+}
+`,
+      fn: "C99P03TupDir.main",
+      args: [vInt(6)],
+    },
+    {
+      id: "array/c99-p03-fold-closure-fn-pipe",
+      group: "array",
+      src: `module C99P03FnPipe
+level L1
+realm shared
+import Core.Array
+pub export fn main(n: Int) -> Int = {
+  let r = [1, 2] |> Array.fold(init: fn() => n, step: fn(a, i) => fn() => a() + i)
+  r()
+}
+`,
+      fn: "C99P03FnPipe.main",
+      args: [vInt(6)],
+    },
+    // Commit 99 — Opus B2 & Astra P0.4: wider callback annotations must NOT weaken accumulator invariants
+    {
+      id: "domain/c99-b2-wider-p0-d-vs-small-init",
+      group: "domain",
+      src: `module C99B2WiderP0Init
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub opaque type Small = D invariant self < 5
+pub export fn main(n: Int) -> Int = {
+  let z: Small = Array.fold([0], init: D.from_int(n), step: fn(a: D, i) => D.from_int(2))
+  let d: D = z
+  if d > 5 { 99 } else { 1 }
+}
+`,
+      fn: "C99B2WiderP0Init.main",
+      args: [vInt(6)],
+      nativeOnly: true,
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c99-b2-wider-d-ret-d-vs-small",
+      group: "domain",
+      src: `module C99B2WiderRetSmall
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub opaque type SmallD = D invariant self < 5
+fn small(k: D) -> SmallD = k
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let z = Array.fold([1], init: small(k: D.from_int(3)), step: fn(a: D, _i) -> D => q)
+  let d: D = z
+  if d > 5 { 99 } else { 1 }
+}
+`,
+      fn: "C99B2WiderRetSmall.main",
+      args: [vInt(6)],
+      nativeOnly: true,
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c99-b2-wider-int-vs-pos",
+      group: "domain",
+      src: `module C99B2WiderIntPos
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int invariant self > 0
+fn pos(k: Int) -> Pos = k
+pub export fn main(n: Int) -> Int = {
+  let z = Array.fold([1], init: pos(k: 2), step: fn(a: Int, _i) => a - 5)
+  let _p: Pos = z
+  1
+}
+`,
+      fn: "C99B2WiderIntPos.main",
+      args: [vInt(6)],
+      nativeOnly: true,
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c99-b2-even-ret-smalld",
+      group: "domain",
+      src: `module C99B2EvenRetSmallD
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub opaque type SmallD = D invariant self < 5
+pub opaque type EvenD = D invariant self % 2 == 0
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let z = Array.fold([1], init: D.from_int(2), step: fn(a: EvenD, _i) -> SmallD => q)
+  let d: D = z
+  if d > 5 { 99 } else { 1 }
+}
+`,
+      fn: "C99B2EvenRetSmallD.main",
+      args: [vInt(6)],
+      nativeOnly: true,
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    // Commit 99 — Neon C98-B1: compound init CBV eval order in block-tail Array.fold
+    {
+      id: "errors/c99-c98b1-tup-init-boom-direct",
+      group: "errors",
+      src: `module C99NB1TupBoomDir
+level L1
+realm shared
+import Core.Array
+error E = | Boom
+pub domain D = Int in 0..=10
+fn boom() -> Int fails E = fail E.Boom
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  try {
+    let _r = Array.fold([1], init: (q + q, q + q), step: {
+      let _ = boom()?
+      fn(a: (D, D), i: Int) => a
+    })
+    1
+  } catch { Boom => 99, }
+}
+`,
+      fn: "C99NB1TupBoomDir.main",
+      args: [vInt(6)],
+      nativeOnly: true,
+      expectStatus: "ok",
+    },
+    {
+      id: "errors/c99-c98b1-tup-init-div0-direct",
+      group: "errors",
+      src: `module C99NB1TupDiv0Dir
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _r = Array.fold([1], init: (q + q, q + q), step: {
+    let _ = 1 / (n - n)
+    fn(a: (D, D), i: Int) => a
+  })
+  1
+}
+`,
+      fn: "C99NB1TupDiv0Dir.main",
+      args: [vInt(6)],
+      nativeOnly: true,
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "errors/c99-c98b1-rec-init-boom-pipe",
+      group: "errors",
+      src: `module C99NB1RecBoomPipe
+level L1
+realm shared
+import Core.Array
+error E = | Boom
+pub domain D = Int in 0..=10
+fn boom() -> Int fails E = fail E.Boom
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  try {
+    let _r = [1] |> Array.fold(init: { x: q + q, y: q + q }, step: {
+      let _ = boom()?
+      fn(a: { x: D, y: D }, i: Int) => a
+    })
+    1
+  } catch { Boom => 99, }
+}
+`,
+      fn: "C99NB1RecBoomPipe.main",
+      args: [vInt(6)],
+      nativeOnly: true,
+      expectStatus: "ok",
+    },
     // Commit 96 — Neon C95-B3: Array.fold init-narrowing strictly before step evaluation
     {
       id: "domain/c96-neon-b3-fold-order-fail-direct-inv",
