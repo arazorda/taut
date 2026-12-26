@@ -1782,6 +1782,23 @@ fn Interp.call_closure_with_ret(
         if found_dot {
             let bns: view str = bn[0u64..dot_pos]
             let bfn: view str = bn[(dot_pos + 1u64)..bn.len()]
+            if bns == "ArrayBuilder" && bfn == "push" && args.len() == 1u64 {
+                let cl_env: u32 = rt.vp.closures[cl_idx.to_u64()].env_id
+                let bv: ValId = match rt.lookup_local(cl_env, "__b") {
+                    .Some(v) => v,
+                    .None => fail InterpTrap.new(TrapKind.TypeError, "Missing captured ArrayBuilder for push closure"),
+                }
+                let pv: ValId = args[0u64]
+                if !rt.in_contract && rt.vp.closures[cl_idx.to_u64()].param_tys.len() > 0u64 {
+                    let ety = rt.vp.closures[cl_idx.to_u64()].param_tys[0u64]
+                    if ety.raw != taut_typecheck.NO_TYPE {
+                        pv = rt.coerce_val_to_ty(pv, ety)?
+                    }
+                }
+                let pair: [ValId; 2] = [bv, pv]
+                let out = call_builtin(mut rt.vp, "ArrayBuilder", "push", pair, rt.in_contract)?
+                return sig_ok(out)
+            }
             if bns == "Array" && (bfn == "map" || bfn == "count_by" || bfn == "all") && args.len() == 2u64 {
                 let arr_r: ValRange = match rt.vp.vals[args[0u64].raw.to_u64()] {
                     Value.Array { elems } => elems,
@@ -2465,6 +2482,13 @@ fn Interp.eval_field_on(mut rt: Interp, base_v: ValId, field: view str) -> ValId
             if rt.in_contract { rt.eval_field_on(inner, field)? }
             else { fail InterpTrap.new(TrapKind.TypeError, "Cannot access field '${field}' on opaque value") }
         },
+        Value.ArrayBuilder { .. } => {
+            if field == "len" {
+                let one: [ValId; 1] = [base_v]
+                return call_builtin(mut rt.vp, "ArrayBuilder", "len", one, rt.in_contract)?
+            }
+            fail InterpTrap.new(TrapKind.TypeError, "Cannot access field '${field}' on ArrayBuilder")
+        },
         _ => fail InterpTrap.new(TrapKind.TypeError, "Cannot access field '${field}' on non-record value"),
     }
 }
@@ -2780,6 +2804,14 @@ fn Interp.subst_ctor_field_tys(
 fn Interp.closure_param_meta(rt: Interp, cl_idx: u32) -> (Vec<str>, Vec<taut_typecheck.TypeId>) {
     let pns: Vec<str> = Vec.new()
     let pts: Vec<taut_typecheck.TypeId> = Vec.new()
+    if rt.vp.closures[cl_idx.to_u64()].builtin_name.len() > 0u64 {
+        let i: u64 = 0u64
+        while i < rt.vp.closures[cl_idx.to_u64()].param_tys.len() {
+            pts.push(rt.vp.closures[cl_idx.to_u64()].param_tys[i])
+            i = i + 1u64
+        }
+        return (pns, pts)
+    }
     let is_lam: bool = rt.vp.closures[cl_idx.to_u64()].is_lambda
     if is_lam {
         let i: u64 = 0u64
@@ -3252,7 +3284,7 @@ fn Interp.eval_record_arm(mut rt: Interp, expr_id: CoreId, exp_ty: taut_typechec
     // Opus B5: if no explicit expected record type, inherit field types from the spread record's static type.
     if spread.raw != NO_CORE && spread.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
         let use_spread: bool = match rec_ty_opt { .None => true, _ => false }
-        if use_spread || exp_ty.raw == taut_typecheck.NO_TYPE {
+        if use_spread {
             let sty = rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[spread.raw.to_u64()]
             if sty.raw != taut_typecheck.NO_TYPE {
                 match rt.env.pool.kind(sty) {
@@ -3785,8 +3817,8 @@ fn Interp.eval_field_arm(mut rt: Interp, target: CoreId, field: str, env_id: u32
                 },
                 .None => {},
             }
-            // Neon B6: first-class `Array.*` builtin function values (`Array.map([[1, 2], [n]], Array.len)`, `let f = Array.len`).
-            if (name == "Array" || name == "Core.Array") && (field == "len" || field == "get" || field == "set" || field == "push" || field == "concat" || field == "slice" || field == "map" || field == "count_by" || field == "all") {
+            // Neon B6 / Astra P1 #3: first-class `Array.*` builtin function values (`Array.map([[1, 2], [n]], Array.len)`, `let f = Array.len`, `Array.contains`).
+            if (name == "Array" || name == "Core.Array") && (field == "len" || field == "get" || field == "set" || field == "push" || field == "concat" || field == "slice" || field == "map" || field == "count_by" || field == "all" || field == "contains") {
                 let info = ClosureInfo {
                     mod_idx: 0u32,
                     fn_idx: 0u32,
@@ -3810,6 +3842,44 @@ fn Interp.eval_field_arm(mut rt: Interp, target: CoreId, field: str, env_id: u32
     }
     let ts = rt.eval_expr(target, env_id, false)?
     if ts.kind != 0u8 { return ts }
+    match rt.vp.vals[ts.val.raw.to_u64()] {
+        Value.ArrayBuilder { .. } => {
+            if field == "len" {
+                let one: [ValId; 1] = [ts.val]
+                return sig_ok(call_builtin(mut rt.vp, "ArrayBuilder", "len", one, rt.in_contract)?)
+            }
+            if field == "push" {
+                let elem_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+                if !rt.in_contract && target.raw != NO_CORE && target.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
+                    let b_ty = rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[target.raw.to_u64()]
+                    if b_ty.raw != taut_typecheck.NO_TYPE {
+                        match rt.env.pool.kind(b_ty) {
+                            taut_typecheck.TypeKind.ArrayBuilder { elem, .. } => { elem_ty = elem },
+                            _ => {},
+                        }
+                    }
+                }
+                let benv: u32 = rt.push_env(NO_VAL)
+                rt.bind(benv, "__b", ts.val)
+                let pts_b: Vec<taut_typecheck.TypeId> = Vec.new()
+                if elem_ty.raw != taut_typecheck.NO_TYPE { pts_b.push(elem_ty) }
+                let info = ClosureInfo {
+                    mod_idx: 0u32,
+                    fn_idx: 0u32,
+                    is_lambda: false,
+                    params: Vec.new(),
+                    param_tys: pts_b,
+                    ret_ty: taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE },
+                    body: CoreId { raw: NO_CORE },
+                    env_id: benv,
+                    builtin_name: "ArrayBuilder.push",
+                }
+                return sig_ok(rt.vp.mk_closure(move info))
+            }
+            fail InterpTrap.new(TrapKind.TypeError, "Cannot access field '${field}' on ArrayBuilder")
+        },
+        _ => {},
+    }
     sig_ok(rt.eval_field_on(ts.val, field)?)
 }
 
@@ -4679,9 +4749,15 @@ fn Interp.eval_expr_inner(
                 if lb { return sig_ok(V_TRUE) }
                 return rt.eval_expr(right, env_id, is_tail)?
             }
+            let l_gh: bool = rt.modules[rt.cur_mod_idx.to_u64()].expr_hint_only_at(left)
+            rt.in_generic_arg_hint = l_gh
             let ls = rt.eval_expr(left, env_id, false)?
+            rt.in_generic_arg_hint = false
             if ls.kind != 0u8 { return ls }
+            let r_gh: bool = rt.modules[rt.cur_mod_idx.to_u64()].expr_hint_only_at(right)
+            rt.in_generic_arg_hint = r_gh
             let rs = rt.eval_expr(right, env_id, false)?
+            rt.in_generic_arg_hint = false
             if rs.kind != 0u8 { return rs }
             sig_ok(rt.eval_binop(op, ls.val, rs.val)?)
         },
@@ -4726,7 +4802,7 @@ fn Interp.eval_expr_inner(
             let cu = unwrap_opaque_val(rt.vp, cs.val)
             let cb: bool = match rt.vp.vals[cu.raw.to_u64()] { Value.Bool { val } => val, _ => fail InterpTrap.new(TrapKind.TypeError, "If condition must be Bool") }
             if cb {
-                let b_gh: bool = rt.modules[rt.cur_mod_idx.to_u64()].expr_hint_only_at(then_e)
+                let b_gh: bool = cur_gh || rt.modules[rt.cur_mod_idx.to_u64()].expr_hint_only_at(then_e)
                 rt.pending_expect_ty = exp_ty
                 rt.in_generic_arg_hint = b_gh
                 let ts = rt.eval_expr(then_e, env_id, is_tail)?
@@ -4734,7 +4810,7 @@ fn Interp.eval_expr_inner(
                 rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
                 ts
             } else if else_e.raw != NO_CORE {
-                let b_gh: bool = rt.modules[rt.cur_mod_idx.to_u64()].expr_hint_only_at(else_e)
+                let b_gh: bool = cur_gh || rt.modules[rt.cur_mod_idx.to_u64()].expr_hint_only_at(else_e)
                 rt.pending_expect_ty = exp_ty
                 rt.in_generic_arg_hint = b_gh
                 let es = rt.eval_expr(else_e, env_id, is_tail)?
@@ -4753,7 +4829,7 @@ fn Interp.eval_expr_inner(
                 let arm: CoreMatchArm = rt.modules[rt.cur_mod_idx.to_u64()].arms[(arms.start + ai).to_u64()].clone()
                 let aenv: u32 = rt.push_env(env_id)
                 if rt.bind_pat(arm.pat_id, ss.val, aenv) {
-                    let b_gh: bool = rt.modules[rt.cur_mod_idx.to_u64()].expr_hint_only_at(arm.body)
+                    let b_gh: bool = cur_gh || rt.modules[rt.cur_mod_idx.to_u64()].expr_hint_only_at(arm.body)
                     rt.pending_expect_ty = exp_ty
                     rt.in_generic_arg_hint = b_gh
                     let rs = rt.eval_expr(arm.body, aenv, is_tail)?
@@ -6006,11 +6082,13 @@ fn Interp.eval_builder_method(
     field: view str,
     args_r: CoreRange,
     env_id: u32,
+    has_lhs: bool,
+    lhs_val: ValId,
 ) -> EvalSig fails { InterpTrap } {
-    // Neon B4: handle `b.push(v)`, `(r.b).push(v)`, `h.b.push(v)` uniformly.
+    // Neon B4 / Astra P0 #2: handle `b.push(v)`, `(r.b).push(v)`, `h.b.push(v)`, and `v |> b.push()` uniformly.
     // Match `ArrayBuilder.push`: evaluate `v` under `in_generic_arg_hint = true, pending_expect_ty = NO_TYPE`,
     // then coerce the completed value against the builder's element type before pushing.
-    if field == "push" && args_r.len == 1u32 {
+    if field == "push" && ((has_lhs && args_r.len == 0u32) || (!has_lhs && args_r.len == 1u32)) {
         let elem_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
         if !rt.in_contract && target_expr_id.raw != NO_CORE && target_expr_id.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
             let b_ty = rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[target_expr_id.raw.to_u64()]
@@ -6021,17 +6099,22 @@ fn Interp.eval_builder_method(
                 }
             }
         }
-        let a0: CoreCallArg = rt.modules[rt.cur_mod_idx.to_u64()].args[args_r.start.to_u64()].clone()
-        rt.in_generic_arg_hint = true
-        rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
-        let vs = rt.eval_expr(a0.value, env_id, false)?
-        rt.in_generic_arg_hint = false
-        rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
-        if vs.kind != 0u8 { return vs }
-        let pv: ValId = if !rt.in_contract && elem_ty.raw != taut_typecheck.NO_TYPE {
-            rt.coerce_val_to_ty(vs.val, elem_ty)?
+        let raw_v: ValId = if has_lhs {
+            lhs_val
         } else {
+            let a0: CoreCallArg = rt.modules[rt.cur_mod_idx.to_u64()].args[args_r.start.to_u64()].clone()
+            rt.in_generic_arg_hint = true
+            rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+            let vs = rt.eval_expr(a0.value, env_id, false)?
+            rt.in_generic_arg_hint = false
+            rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+            if vs.kind != 0u8 { return vs }
             vs.val
+        }
+        let pv: ValId = if !rt.in_contract && elem_ty.raw != taut_typecheck.NO_TYPE {
+            rt.coerce_val_to_ty(raw_v, elem_ty)?
+        } else {
+            raw_v
         }
         let pair: [ValId; 2] = [bv, pv]
         let out = call_builtin(mut rt.vp, "ArrayBuilder", "push", pair, rt.in_contract)?
@@ -6315,12 +6398,12 @@ fn Interp.eval_call_core(
                         let out = call_builtin(mut rt.vp, ns, field, vals.view_of(), rt.in_contract)?
                         return sig_ok(out)
                     }
-                    // Builder method call `b.push(x)` / `b.len()`
+                    // Builder method call `b.push(x)` / `b.len()` / `x |> b.push()`
                     match rt.lookup_local(env_id, ns_raw) {
                         .Some(bv) => {
                             match rt.vp.vals[bv.raw.to_u64()] {
                                 Value.ArrayBuilder { .. } => {
-                                    return rt.eval_builder_method(bv, target, field, args_r, env_id)?
+                                    return rt.eval_builder_method(bv, target, field, args_r, env_id, has_lhs, lhs_val)?
                                 },
                                 _ => {},
                             }
@@ -6540,7 +6623,7 @@ fn Interp.eval_call_core(
             if ts.kind != 0u8 { return ts }
             match rt.vp.vals[ts.val.raw.to_u64()] {
                 Value.ArrayBuilder { .. } => {
-                    return rt.eval_builder_method(ts.val, target, field, args_r, env_id)?
+                    return rt.eval_builder_method(ts.val, target, field, args_r, env_id, has_lhs, lhs_val)?
                 },
                 _ => {},
             }

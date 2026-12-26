@@ -7576,6 +7576,284 @@ pub export fn main(n: Int) -> Int = {
       args: [vInt(6)],
       expectStatus: "ok",
     },
+    // =========================================================================
+    // Commit 86 (`#1289`): Astra P0 #1/#2/#3, Neon C5, Opus R1/R2/R4/R5/Gap #1
+    // =========================================================================
+    {
+      id: "array/c86-astra-b-push-b-len",
+      group: "array",
+      src: `module C86BPushBLen
+level L1
+realm shared
+import Core.Array
+pub export fn main(n: Int) -> Int = {
+  let xs: Array(Int) = Array.build(fn(b) => b.push(b.len))
+  Array.get(xs, 0)
+}
+`,
+      fn: "C86BPushBLen.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "array/c86-astra-let-put-b-push",
+      group: "array",
+      src: `module C86LetPutBPush
+level L1
+realm shared
+import Core.Array
+pub export fn main(n: Int) -> Int = {
+  let xs: Array(Int) = Array.build(fn(b) => {
+    let put = b.push
+    put(n)
+  })
+  Array.get(xs, 0)
+}
+`,
+      fn: "C86LetPutBPush.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c86-astra-let-put-b-push-oob",
+      group: "domain",
+      src: `module C86LetPutOob
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _xs: Array(D) = Array.build(fn(b) => {
+    let put = b.push
+    put(q + q)
+  })
+  1
+}
+`,
+      fn: "C86LetPutOob.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "array/c86-astra-pipe-b-push-call",
+      group: "array",
+      src: `module C86PipeBPush
+level L1
+realm shared
+import Core.Array
+pub export fn main(n: Int) -> Int = {
+  let xs: Array(Int) = Array.build(fn(b) => n |> b.push())
+  Array.get(xs, 0)
+}
+`,
+      fn: "C86PipeBPush.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "array/c86-astra-contains-direct",
+      group: "array",
+      src: `module C86ContainsDir
+level L1
+realm shared
+import Core.Array
+pub export fn main(n: Int) -> Bool = Array.contains([n], n)
+`,
+      fn: "C86ContainsDir.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "array/c86-astra-contains-first-class",
+      group: "array",
+      src: `module C86ContainsFC
+level L1
+realm shared
+import Core.Array
+pub export fn main(n: Int) -> Bool = {
+  let f: fn(Array(Int), Int) -> Bool = Array.contains
+  f([n], n)
+}
+`,
+      fn: "C86ContainsFC.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c86-opus-r1-id-fold",
+      group: "domain",
+      src: `module C86OpusR1
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _d: D = id(v: Array.fold([1, 2], init: q + q, step: fn(ac, x) => q))
+  61
+}
+`,
+      fn: "C86OpusR1.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c86-opus-r2-match-pipe-fold",
+      group: "domain",
+      src: `module C86OpusR2
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r = { a: q, b: 1 }
+  let y = match n {
+    0 => r,
+    _ => [1] |> Array.fold(init: { ..r, a: q + q }, step: fn(ac, x) => r),
+  }
+  if y.a == 6 { 6 } else { 0 }
+}
+`,
+      fn: "C86OpusR2.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c86-opus-r4-k-push-if-spread",
+      group: "domain",
+      src: `module C86OpusR4
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r = { a: q, b: 1 }
+  let y: Array({ a: Int, b: Int }) = Array.build(fn(k) => k.push(if n > 0 { { ..r, a: 99 } } else { { a: 1, b: 2 } }))
+  Array.get(y, 0).a
+}
+`,
+      fn: "C86OpusR4.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c86-opus-r5-catch-spread",
+      group: "domain",
+      src: `module C86OpusR5
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub error E = | Boom
+fn mk(n: Int) -> { a: Int, b: Int } fails { E } = { if n > 0 { fail Boom } else { { a: 1, b: 2 } } }
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r = { a: q, b: 1 }
+  let y: { g: { a: Int, b: Int }, h: Int } = { g: try { mk(n: n)? } catch { Boom => { ..r, a: 99 }, }, h: 1 }
+  y.g.a
+}
+`,
+      fn: "C86OpusR5.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c86-astra-eq-id-arr",
+      group: "domain",
+      src: `module C86EqIdArr
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  if [q] == id(v: [q + q]) { 1 } else { 7 }
+}
+`,
+      fn: "C86EqIdArr.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c86-astra-eq-arr",
+      group: "domain",
+      src: `module C86EqArr
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  if [q] == [q + q] { 1 } else { 7 }
+}
+`,
+      fn: "C86EqArr.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c86-neon-c5-fc-arr-push-oob",
+      group: "domain",
+      src: `module C86NeonC5Push
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let f: fn(Array(D), D) -> Array(D) = Array.push
+  let _xs = f([q], q + q)
+  1
+}
+`,
+      fn: "C86NeonC5Push.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c86-astra-mixed-dom-opaque-rec",
+      group: "domain",
+      src: `module C86MixDomOp
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub opaque type Pos = Int
+  invariant self > 0
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let p: Pos = n
+  let q = D.from_int(n)
+  let _z: Array({ x: Int, d: D }) = id(v: Array.map([n], fn(i) => { x: p, d: q }))
+  7
+}
+`,
+      fn: "C86MixDomOp.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c86-opus-gap1-two-field-rec",
+      group: "domain",
+      src: `module C86OpusGap1
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _x: { g: (D, Int), h: Int } = { g: (q + q, 1 / (n - n)), h: 1 }
+  1
+}
+`,
+      fn: "C86OpusGap1.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
   ];
 }
 

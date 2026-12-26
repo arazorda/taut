@@ -256,6 +256,62 @@ pub fn make_fn_type_from_info(mut env: TypeEnv, info: FnInfo) -> TypeId {
     env.pool.mk_fn(info.param_types.view_of(), info.ret_type, fails_ids.view_of(), uses_ids.view_of(), RegionSetId { raw: 0u32 })
 }
 
+fn ty_contains_array_builder_rec(pool: TypePool, t: TypeId, mut seen: std.Set<u32>) -> bool {
+    if t.raw == NO_TYPE || seen.contains(t.raw) { return false }
+    let _ = seen.insert(t.raw)
+    match pool.kind(t) {
+        TypeKind.ArrayBuilder { .. } => true,
+        TypeKind.Array { elem } => ty_contains_array_builder_rec(pool, elem, mut seen),
+        TypeKind.Secret { inner } => ty_contains_array_builder_rec(pool, inner, mut seen),
+        TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if ty_contains_array_builder_rec(pool, pool.id_at(elems, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                if ty_contains_array_builder_rec(pool, pool.field_at(fields, i).ty, mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Struct { def: _, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_contains_array_builder_rec(pool, pool.id_at(args, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Adt { def: _, args, is_open: _ } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_contains_array_builder_rec(pool, pool.id_at(args, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Opaque { def: _, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_contains_array_builder_rec(pool, pool.id_at(args, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+fn ty_contains_array_builder(pool: TypePool, t: TypeId) -> bool {
+    let seen: std.Set<u32> = std.Set.new()
+    ty_contains_array_builder_rec(pool, t, mut seen)
+}
+
 /// Checks whether assigning `actual` into `expected` is valid (allowing `D~ -> D` with recorded
 /// narrowing obligation, `Never` -> anything, and `StaticText -> Text`).
 pub fn CheckCtx.check_assign(
@@ -876,6 +932,12 @@ fn CheckCtx.check_assign_memo(
                             if op.mod_idx == ctx.mod_idx && !op.is_foreign {
                                 let inst_base: TypeId = instantiate_opaque_base(mut ctx, op.def, op.base_ty, eargs)
                                 let op_name: str = op.name.clone()
+                                if ty_contains_array_builder(ctx.env.pool, actual) || ty_contains_array_builder(ctx.env.pool, inst_base) {
+                                    let es_ab: str = format_type(ctx.env.pool, ctx.env.interner, expected)
+                                    let as_ab: str = format_type(ctx.env.pool, ctx.env.interner, actual)
+                                    ctx.diag("TypeMismatch", sp, "Type mismatch: expected '${es_ab}', got '${as_ab}'")
+                                    return false
+                                }
                                 if type_eq_strict(ctx.env.pool, inst_base, actual)
                                     || (inst_base.raw == TY_TEXT.raw && actual.raw == TY_STATIC_TEXT.raw)
                                 {
@@ -1858,6 +1920,10 @@ fn fn_slot_compatible_memo(
         res = true
         decided = true
     }
+    if !decided { match ka {
+        TypeKind.TypeVar { id: _, is_infer } => { if is_infer { res = true; decided = true } },
+        _ => {},
+    } }
     if !decided { match ke {
         TypeKind.TypeVar { id: _, is_infer } => { if is_infer { res = true; decided = true } },
         TypeKind.Domain { def: ed, unnarrowed: eu } => {

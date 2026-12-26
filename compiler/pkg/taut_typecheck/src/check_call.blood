@@ -1627,6 +1627,12 @@ fn check_builtin_call(
             if !is_integer_ty(ctx.env.pool, t1) && ctx.env.pool.kind(t1) != TypeKind.Never {
                 let s1: str = format_type(ctx.env.pool, ctx.env.interner, t1)
                 ctx.diag("TypeMismatch", a1.span, "Decimal.mul_int expects integer multiplier, got '${s1}'")
+            } else if ctx.env.pool.kind(t1) is TypeKind.Domain { .. } {
+                let is_call_m1: bool = ctx.ast.exprs[unwrap_paren_expr(ctx.ast, a1.value).to_u64()].kind is taut_syntax.ExprKind.Call { .. }
+                if is_call_m1 {
+                    let s1: str = format_type(ctx.env.pool, ctx.env.interner, t1)
+                    ctx.diag("DomainMismatch", a1.span, "Cannot implicitly convert domain '${s1}' to 'Int'")
+                }
             }
             match decimal_scale_of(ctx.env.pool, t0) {
                 Option.Some(sc) => {
@@ -2760,6 +2766,9 @@ fn check_call_expr_inner(
                             return TY_UNIT
                         }
                         let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+                        if a0.kind == 1u8 && a0.label != taut_syntax.NO_ID {
+                            ctx.diag("ArityMismatch", a0.span, "ArrayBuilder.push expects 1 positional argument")
+                        }
                         let is_infer_elem_m: bool = match ctx.env.pool.kind(elem) { TypeKind.TypeVar { id: _, is_infer } => is_infer, _ => false }
                         let item_hint_m: TypeId = if is_infer_elem_m { TypeId { raw: NO_TYPE } } else { unnarrow_hint_ty(mut ctx.env.pool, elem) }
                         let prev_ho_m: bool = ctx.hint_only
@@ -3544,6 +3553,67 @@ fn check_ctor_call_prefixed(
             Option.None => {},
         }
     }
+    if mod_prefix.len() == 0u64 && owner_qual.is_empty() && ct_exp_err_def != NO_TYPE {
+        match ctx.env.error_by_def.get_view(ct_exp_err_def) {
+            Option.Some(eidx_v) => {
+                let er_e: view ErrorInfo = ctx.env.errors[eidx_v.to_owned().to_u64()]
+                if er_e.mod_idx != ctx.mod_idx && er_e.is_pub {
+                    let vi_e: u64 = 0u64
+                    while vi_e < er_e.variants.len() {
+                        if er_e.variants[vi_e].name == ctor_name && er_e.variants[vi_e].is_tuple {
+                            eff_mod_idx = er_e.mod_idx
+                            owner_qual = er_e.name.clone()
+                            break
+                        }
+                        vi_e = vi_e + 1u64
+                    }
+                }
+            },
+            Option.None => {},
+        }
+    }
+    if mod_prefix.len() == 0u64 && owner_qual.is_empty() && expected.raw != NO_TYPE {
+        match ctx.env.pool.kind(expected) {
+            TypeKind.ErrorSet { errs: es_ct } => {
+                let es_cnt: u32 = 0u32
+                let es_mod: u32 = 0u32
+                let es_nm: str = ""
+                let esi: u32 = 0u32
+                while esi < es_ct.len {
+                    match ctx.env.pool.kind(ctx.env.pool.id_at(es_ct, esi)) {
+                        TypeKind.Error { def: ed_ct } => {
+                            match ctx.env.error_by_def.get_view(ed_ct.raw) {
+                                Option.Some(eidx_ct) => {
+                                    let er_ct: view ErrorInfo = ctx.env.errors[eidx_ct.to_owned().to_u64()]
+                                    let vit: u64 = 0u64
+                                    while vit < er_ct.variants.len() {
+                                        if er_ct.variants[vit].name == ctor_name && er_ct.variants[vit].is_tuple {
+                                            es_cnt = es_cnt + 1u32
+                                            es_mod = er_ct.mod_idx
+                                            es_nm = er_ct.name.clone()
+                                        }
+                                        vit = vit + 1u64
+                                    }
+                                },
+                                Option.None => {},
+                            }
+                        },
+                        _ => {},
+                    }
+                    esi = esi + 1u32
+                }
+                if es_cnt > 1u32 {
+                    ctx.diag("AmbiguousConstructor", sp, "Ambiguous bare constructor '${ctor_name}'; qualify with its declaring error name")
+                    return Option.Some(TY_ERROR)
+                }
+                if es_cnt == 1u32 {
+                    eff_mod_idx = es_mod
+                    owner_qual = es_nm
+                }
+            },
+            _ => {},
+        }
+    }
     let m: view ModuleEnv = ctx.env.modules[eff_mod_idx.to_u64()]
     let ct_match_count: u32 = 0u32
     let ct_has_exp_adt: bool = false
@@ -3850,14 +3920,19 @@ fn check_ctor_call_prefixed(
                 let ttys: Vec<TypeId> = Vec.new()
                 let k: u64 = 0u64
                 while k < v.tuple_types.len() { ttys.push(v.tuple_types[k]); k = k + 1u64 }
+                let err_regs_t: RegionSetId = RegionSetId { raw: 0u32 }
                 let i: u32 = 0u32
                 while i < args_sr.len && i.to_u64() < ttys.len() {
                     let a: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + i).to_u64()]
                     let aty: TypeId = check_expr(mut ctx, a.value, ttys[i.to_u64()])
+                    err_regs_t = ctx.env.pool.union_regions(err_regs_t, collect_ty_regions(mut ctx.env.pool, aty))
+                    err_regs_t = ctx.env.pool.union_regions(err_regs_t, collect_nominal_captured_regions(mut ctx.env.pool, aty))
                     let _ = ctx.check_assign(ttys[i.to_u64()], aty, a.span, "error_ctor")
                     i = i + 1u32
                 }
-                return Option.Some(ctx.env.pool.mk_error(edef))
+                let err_out_t: TypeId = ctx.env.pool.mk_error(edef)
+                if err_regs_t.raw != 0u32 { ctx.env.pool.set_nominal_regions(err_out_t, err_regs_t) }
+                return Option.Some(err_out_t)
             }
             vi = vi + 1u64
         }
@@ -5808,9 +5883,14 @@ pub fn check_pipe_call_rhs_ex(
                                         if lbl == "init" {
                                             if has_init_p { ctx.diag("DuplicateArg", a.span, "Duplicate 'init' argument in Array.fold") }
                                             has_init_p = true
+                                            let init_hint_p: TypeId = if pipe_hint_only && expected.raw != NO_TYPE {
+                                                unnarrow_hint_ty(mut ctx.env.pool, expected)
+                                            } else {
+                                                acc_ty
+                                            }
                                             let prev_ho_fip: bool = ctx.hint_only
-                                            ctx.hint_only = false
-                                            let it: TypeId = check_expr(mut ctx, a.value, acc_ty)
+                                            ctx.hint_only = pipe_hint_only && expected.raw != NO_TYPE
+                                            let it: TypeId = check_expr(mut ctx, a.value, init_hint_p)
                                             ctx.hint_only = prev_ho_fip
                                             fold_regs = ctx.env.pool.union_regions(fold_regs, collect_ty_regions(mut ctx.env.pool, it))
                                             fold_regs = ctx.env.pool.union_regions(fold_regs, collect_nominal_captured_regions(mut ctx.env.pool, it))
@@ -5887,6 +5967,10 @@ pub fn check_pipe_call_rhs_ex(
                                 }
                             }
                             if q == "Array" && fn_nm == "sum_by" && args.len == 1u32 {
+                                if !ctx.has_import("Core.Array") {
+                                    ctx.diag("UnknownConstructor", sp, "Unknown qualified path '${qual}' (add 'import Core.Array')")
+                                    return TY_ERROR
+                                }
                                 if !ctx.in_contract {
                                     ctx.diag("ContractOnlyBuiltin", sp, "'Array.sum_by' is a specification measure valid only inside contracts")
                                     return TY_ERROR
@@ -5899,6 +5983,10 @@ pub fn check_pipe_call_rhs_ex(
                                 return check_callback_1(mut ctx, a0.value, elem_ty, expected, sp, "sum_by")
                             }
                             if q == "Array" && fn_nm == "prefix_sum_by" && args.len == 2u32 {
+                                if !ctx.has_import("Core.Array") {
+                                    ctx.diag("UnknownConstructor", sp, "Unknown qualified path '${qual}' (add 'import Core.Array')")
+                                    return TY_ERROR
+                                }
                                 if !ctx.in_contract {
                                     ctx.diag("ContractOnlyBuiltin", sp, "'Array.prefix_sum_by' is a specification measure valid only inside contracts")
                                     return TY_ERROR
@@ -6049,7 +6137,12 @@ pub fn check_pipe_call_rhs_ex(
                                         }
                                     },
                                     _ => {
-                                        let ft: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+                                        let cb_ps_pm: [TypeId; 1] = [elem_ty]
+                                        let cb_ret_pm: TypeId = ctx.env.pool.mk_type_var("_cb_r", true)
+                                        let cb_ef_pm: [TypeId; 0] = []
+                                        let cb_eu_pm: [u32; 0] = []
+                                        let cb_exp_pm: TypeId = ctx.env.pool.mk_fn(cb_ps_pm, cb_ret_pm, cb_ef_pm, cb_eu_pm, RegionSetId { raw: 0u32 })
+                                        let ft: TypeId = check_expr(mut ctx, a0.value, cb_exp_pm)
                                         match ctx.env.pool.kind(ft) {
                                             TypeKind.Fn { params: fp, ret, fails, uses, regions: _ } => {
                                                 if is_try_p {
@@ -6086,6 +6179,10 @@ pub fn check_pipe_call_rhs_ex(
                                 return ctx.env.pool.mk_array(rty)
                             }
                             if q == "Decimal" && (fn_nm == "mul" || fn_nm == "div") && args.len == 3u32 {
+                                if !ctx.has_import("Core.Decimal") {
+                                    ctx.diag("UnknownConstructor", sp, "Unknown qualified path '${qual}' (add 'import Core.Decimal')")
+                                    return TY_ERROR
+                                }
                                 let a0: view taut_syntax.CallArg = ctx.ast.call_args[args.start.to_u64()]
                                 let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args.start + 1u32).to_u64()]
                                 let a2: view taut_syntax.CallArg = ctx.ast.call_args[(args.start + 2u32).to_u64()]
@@ -6106,25 +6203,20 @@ pub fn check_pipe_call_rhs_ex(
                                 return ctx.env.pool.mk_decimal53(to_scale)
                             }
                             if q == "Decimal" && fn_nm == "mul_int" && args.len == 1u32 {
+                                if !ctx.has_import("Core.Decimal") {
+                                    ctx.diag("UnknownConstructor", sp, "Unknown qualified path '${qual}' (add 'import Core.Decimal')")
+                                    return TY_ERROR
+                                }
                                 let a0: view taut_syntax.CallArg = ctx.ast.call_args[args.start.to_u64()]
-                                let t1: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+                                let n_exp_pm1: TypeId = if is_decimal_big_ty(ctx.env.pool, lty) { TY_BIGINT } else { TY_INT }
+                                let t1: TypeId = check_expr(mut ctx, a0.value, n_exp_pm1)
                                 if !is_integer_ty(ctx.env.pool, t1) && ctx.env.pool.kind(t1) != TypeKind.Never {
                                     ctx.diag("TypeMismatch", a0.span, "Decimal.mul_int expects integer multiplier")
-                                } else {
-                                    let is_ctrl_pm1: bool = match ctx.ast.exprs[unwrap_paren_expr(ctx.ast, a0.value).to_u64()].kind {
-                                        taut_syntax.ExprKind.Block { .. } => true,
-                                        taut_syntax.ExprKind.If { .. } => true,
-                                        taut_syntax.ExprKind.Match { .. } => true,
-                                        _ => false,
-                                    }
-                                    if is_ctrl_pm1 {
-                                        match ctx.env.pool.kind(t1) {
-                                            TypeKind.Domain { .. } => {
-                                                let s1: str = format_type(ctx.env.pool, ctx.env.interner, t1)
-                                                ctx.diag("DomainMismatch", a0.span, "Cannot implicitly convert domain '${s1}' to 'Int'")
-                                            },
-                                            _ => {},
-                                        }
+                                } else if ctx.env.pool.kind(t1) is TypeKind.Domain { .. } {
+                                    let is_call_pm1: bool = ctx.ast.exprs[unwrap_paren_expr(ctx.ast, a0.value).to_u64()].kind is taut_syntax.ExprKind.Call { .. }
+                                    if is_call_pm1 {
+                                        let s1: str = format_type(ctx.env.pool, ctx.env.interner, t1)
+                                        ctx.diag("DomainMismatch", a0.span, "Cannot implicitly convert domain '${s1}' to 'Int'")
                                     }
                                 }
                                 match decimal_scale_of(ctx.env.pool, lty) {
@@ -6133,6 +6225,10 @@ pub fn check_pipe_call_rhs_ex(
                                 }
                             }
                             if q == "Array" && fn_nm == "contains" && args.len == 1u32 {
+                                if !ctx.has_import("Core.Array") {
+                                    ctx.diag("UnknownConstructor", sp, "Unknown qualified path '${qual}' (add 'import Core.Array')")
+                                    return TY_ERROR
+                                }
                                 let elem_ty: TypeId = match expect_array_elem(mut ctx, lty, sp, "Array.contains") {
                                     Option.Some(e) => e,
                                     Option.None => return TY_ERROR,
@@ -6147,8 +6243,8 @@ pub fn check_pipe_call_rhs_ex(
                                 return TY_BOOL
                             }
                             if q == "Array" && fn_nm == "set" && args.len == 2u32 {
-                                if !qual.starts_with("Core.") && !ctx.has_import("Core.Array") {
-                                    ctx.diag("UnknownConstructor", sp, "Unknown constructor or path 'Array' (add 'import Core.Array')")
+                                if !ctx.has_import("Core.Array") {
+                                    ctx.diag("UnknownConstructor", sp, "Unknown qualified path '${qual}' (add 'import Core.Array')")
                                     return TY_ERROR
                                 }
                                 let elem_ty: TypeId = match expect_array_elem(mut ctx, lty, sp, "Array.set") {
@@ -6181,8 +6277,8 @@ pub fn check_pipe_call_rhs_ex(
                                 return lty
                             }
                             if q == "Array" && fn_nm == "push" && args.len == 1u32 {
-                                if !qual.starts_with("Core.") && !ctx.has_import("Core.Array") {
-                                    ctx.diag("UnknownConstructor", sp, "Unknown constructor or path 'Array' (add 'import Core.Array')")
+                                if !ctx.has_import("Core.Array") {
+                                    ctx.diag("UnknownConstructor", sp, "Unknown qualified path '${qual}' (add 'import Core.Array')")
                                     return TY_ERROR
                                 }
                                 let elem_ty: TypeId = match expect_array_elem(mut ctx, lty, sp, "Array.push") {
@@ -6209,8 +6305,8 @@ pub fn check_pipe_call_rhs_ex(
                                 return lty
                             }
                             if q == "Array" && fn_nm == "concat" && args.len == 1u32 {
-                                if !qual.starts_with("Core.") && !ctx.has_import("Core.Array") {
-                                    ctx.diag("UnknownConstructor", sp, "Unknown constructor or path 'Array' (add 'import Core.Array')")
+                                if !ctx.has_import("Core.Array") {
+                                    ctx.diag("UnknownConstructor", sp, "Unknown qualified path '${qual}' (add 'import Core.Array')")
                                     return TY_ERROR
                                 }
                                 let _ = match expect_array_elem(mut ctx, lty, sp, "Array.concat") {
@@ -6307,8 +6403,8 @@ pub fn check_pipe_call_rhs_ex(
                                 return elem_ty
                             }
                             if q == "Array" && fn_nm == "slice" && args.len == 2u32 {
-                                if !qual.starts_with("Core.") && !ctx.has_import("Core.Array") {
-                                    ctx.diag("UnknownConstructor", sp, "Unknown constructor or path 'Array' (add 'import Core.Array')")
+                                if !ctx.has_import("Core.Array") {
+                                    ctx.diag("UnknownConstructor", sp, "Unknown qualified path '${qual}' (add 'import Core.Array')")
                                     return TY_ERROR
                                 }
                                 let _ = match expect_array_elem(mut ctx, lty, sp, "Array.slice") {

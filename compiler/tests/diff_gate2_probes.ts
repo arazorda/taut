@@ -4933,6 +4933,209 @@ void bad; void badN;
     });
   }
 
+  // =========================================================================
+  // Section BW: Commit 86 (#1275–#1288) Neon C1/C3/C5, Astra P0 #2 & §3, Opus R1–R5 & Gap #1
+  // =========================================================================
+  const C86_3WAY: Array<[string, string, number]> = [
+    [
+      "c1288/c5-push-fc-dom-oob",
+      `module BW01\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let f: fn(Array(D), D) -> Array(D) = Array.push\n  let _xs = f([q], q + q)\n  7\n}\n`,
+      6,
+    ],
+    [
+      "c1288/c5-core-arr-len",
+      `module BW02\nlevel L1\nrealm shared\nimport Core.Array\npub export fn main(n: Int) -> Int = {\n  let f: fn(Array(Int)) -> Int = Core.Array.len\n  f([1, 2, n])\n}\n`,
+      6,
+    ],
+    [
+      "c1288/c5-map-arr-arr-int",
+      `module BW03\nlevel L1\nrealm shared\nimport Core.Array\npub export fn main(n: Int) -> Int = {\n  let xs: Array(Int) = Array.map([[1, 2], [n]], Array.len)\n  Array.get(xs, 0)\n}\n`,
+      6,
+    ],
+    [
+      "c1288/a2-b-len-prop",
+      `module BW04\nlevel L1\nrealm shared\nimport Core.Array\nimport Core.ArrayBuilder\npub export fn main(n: Int) -> Int = {\n  let xs = Array.build(fn(b) => {\n    b.push(b.len)\n  })\n  Array.get(xs, 0)\n}\n`,
+      6,
+    ],
+    [
+      "c1288/a2-let-put-b-push",
+      `module BW05\nlevel L1\nrealm shared\nimport Core.Array\nimport Core.ArrayBuilder\npub export fn main(n: Int) -> Int = {\n  let xs: Array(Int) = Array.build(fn(b) => {\n    let put = b.push\n    put(n)\n  })\n  Array.get(xs, 0)\n}\n`,
+      6,
+    ],
+    [
+      "c1288/a2-pipe-b-push",
+      `module BW06\nlevel L1\nrealm shared\nimport Core.Array\nimport Core.ArrayBuilder\npub export fn main(n: Int) -> Int = {\n  let xs: Array(Int) = Array.build(fn(b) => {\n    n |> b.push()\n  })\n  Array.get(xs, 0)\n}\n`,
+      6,
+    ],
+    [
+      "c1288/a3-arr-contains-dir",
+      `module BW07\nlevel L1\nrealm shared\nimport Core.Array\npub export fn main(n: Int) -> Int = {\n  if Array.contains([n], n) { 1 } else { 0 }\n}\n`,
+      6,
+    ],
+    [
+      "c1288/a3-arr-contains-fc",
+      `module BW08\nlevel L1\nrealm shared\nimport Core.Array\npub export fn main(n: Int) -> Int = {\n  let f: fn(Array(Int), Int) -> Bool = Array.contains\n  if f([n], n) { 1 } else { 0 }\n}\n`,
+      6,
+    ],
+    [
+      "c1288/a3-mixed-dom-opaque",
+      `module BW09\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub opaque type Pos = Int\n  invariant self > 0\nfn mk_p(n: Int) -> Pos = n\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = {\n  let p = mk_p(n: n)\n  let q = D.from_int(n)\n  let _z: Array({ x: Int, d: D }) = id(v: Array.map([n], fn(i) => { x: p, d: q }))\n  7\n}\n`,
+      6,
+    ],
+    [
+      "c1288/opus-r1-id-fold-dir",
+      `module BW10\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _d: D = id(v: Array.fold([1, 2], init: q + q, step: fn(ac, x) => q))\n  61\n}\n`,
+      6,
+    ],
+    [
+      "c1288/opus-r2-match-pipe-fold",
+      `module BW11\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let _y = match n { 0 => r, _ => [1] |> Array.fold(init: { ..r, a: q + q }, step: fn(ac, x) => r), }\n  6\n}\n`,
+      6,
+    ],
+    [
+      "c1288/opus-r4-k-push-if-widen",
+      `module BW12\nlevel L1\nrealm shared\nimport Core.Array\nimport Core.ArrayBuilder\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let y: Array({ a: Int, b: Int }) = Array.build(fn(k) => k.push(if n > 0 { { ..r, a: 99 } } else { { a: 1, b: 2 } }))\n  Array.get(y, 0).a\n}\n`,
+      6,
+    ],
+    [
+      "c1288/opus-r5-try-catch-widen",
+      `module BW13\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub error E = | Boom\nfn mk(n: Int) -> { a: Int, b: Int } fails { E } = { if n > 0 { fail E.Boom } else { { a: 1, b: 2 } } }\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let y: { g: { a: Int, b: Int }, h: Int } = { g: try { mk(n: n)? } catch { Boom => { ..r, a: 99 }, }, h: 1 }\n  y.g.a\n}\n`,
+      6,
+    ],
+    [
+      "c1288/opus-gap1-2field-rec",
+      `module BW14\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _x: { g: (D, Int), h: Int } = { g: (q + q, 1 / (n - n)), h: 1 }\n  7\n}\n`,
+      6,
+    ],
+  ];
+  for (const [id, src, arg] of C86_3WAY) {
+    for (const specs of [false, true]) {
+      const tag = specs ? "specs" : "default";
+      add(`${id}-${tag}`, (b) => run3WayCase(b, `${id}-${tag}`, src, "main", [vInt(arg)], { isExport: true, specs }));
+    }
+  }
+
+  // Multi-module Commit 86 probes (`Neon C1` / `Astra P0 #4`, `Neon C3`, `Opus R3`, default-mode internal `requires`).
+  const C86_MULTIMOD: Array<[string, Record<string, string>, string, string, number, number]> = [
+    [
+      "c1288/c1-local-vs-modA-err",
+      {
+        "ModA.tt": `module ModA\nlevel L1\nrealm shared\npub error E = | Bad(Int)\npub fn f(n: Int) -> Int fails { E } = { fail E.Bad(n) }\n`,
+        "Main.tt": `module Main\nlevel L1\nrealm shared\nimport ModA\npub error E = | Bad(Text)\npub export fn main(n: Int) -> Int = { try { ModA.f(n: n)? } catch { E.Bad(x) => x, } }\n`,
+      },
+      "Main",
+      "main",
+      7,
+      7,
+    ],
+    [
+      "c1288/c1-modA-vs-modB-err",
+      {
+        "ModA.tt": `module ModA\nlevel L1\nrealm shared\npub error E = | Bad(Text)\n`,
+        "ModB.tt": `module ModB\nlevel L1\nrealm shared\npub error E = | Bad(Int)\npub fn f(n: Int) -> Int fails { E } = { fail E.Bad(n) }\n`,
+        "Main.tt": `module Main\nlevel L1\nrealm shared\nimport ModA\nimport ModB\npub export fn main(n: Int) -> Int = { try { ModB.f(n: n)? } catch { E.Bad(x) => x, } }\n`,
+      },
+      "Main",
+      "main",
+      7,
+      7,
+    ],
+    [
+      "c1288/c1-modA-vs-modB-adt",
+      {
+        "ModA.tt": `module ModA\nlevel L1\nrealm shared\npub type T = | Mk(Text)\n`,
+        "ModB.tt": `module ModB\nlevel L1\nrealm shared\npub type T = | Mk(Int)\npub fn mk(n: Int) -> T = T.Mk(n)\n`,
+        "Main.tt": `module Main\nlevel L1\nrealm shared\nimport ModA\nimport ModB\npub export fn main(n: Int) -> Int = { match ModB.mk(n: n) { T.Mk(x) => x, } }\n`,
+      },
+      "Main",
+      "main",
+      7,
+      7,
+    ],
+    [
+      "c1288/c1-modA-vs-modB-recvar",
+      {
+        "ModA.tt": `module ModA\nlevel L1\nrealm shared\npub type T = | R { x: Text }\n`,
+        "ModB.tt": `module ModB\nlevel L1\nrealm shared\npub type T = | R { x: Int }\npub fn mk(n: Int) -> T = T.R { x: n }\n`,
+        "Main.tt": `module Main\nlevel L1\nrealm shared\nimport ModA\nimport ModB\npub export fn main(n: Int) -> Int = { match ModB.mk(n: n) { T.R { x } => x, } }\n`,
+      },
+      "Main",
+      "main",
+      7,
+      7,
+    ],
+    [
+      "c1288/opus-r3-lib-g-gr-empty",
+      {
+        "Lib.tt": `module Lib\nlevel L1\nrealm shared\npub type G(a) = | GR { x: a, ys: Array(a) } | GN\n`,
+        "Main.tt": `module Main\nlevel L1\nrealm shared\nimport Lib\npub export fn main(n: Int) -> Int = { match (Lib.G.GR { x: n, ys: [] }) { Lib.G.GR { x, ys } => x, Lib.G.GN => 0, } }\n`,
+      },
+      "Main",
+      "main",
+      6,
+      6,
+    ],
+  ];
+  for (const [id, files, entryMod, fnName, arg, expectVal] of C86_MULTIMOD) {
+    add(id, async (b) => {
+      const projDir = makeTempDir(`c1288-mm-`);
+      writeFileSync(join(projDir, "taut.toml"), `[project]\nname = "c1288"\n`);
+      mkdirSync(join(projDir, "src"), { recursive: true });
+      for (const [k, v] of Object.entries(files)) writeFileSync(join(projDir, "src", k), v);
+      const ir = runTautc(b, ["__diff-eval", projDir, "--fn", `${entryMod}.${fnName}`, "--args", JSON.stringify([oracleToTagged(vInt(arg))])], undefined);
+      assertEq(ir.status, 0, `${id}: __diff-eval failed: ${ir.stderr || ir.stdout}`);
+      const ij = JSON.parse(ir.stdout.trim()) as EvalOutcome;
+      assertEq(ij.status, "ok", `${id}: interp expected ok, got ${ir.stdout.trim()}`);
+      assertEq(JSON.stringify(ij.value), JSON.stringify(oracleToTagged(vInt(expectVal))), `${id}: interp value mismatch`);
+      const outDir = makeTempDir(`c1288-mm-js-`);
+      const br = runTautc(b, ["build", "--js", "--no-cache", projDir, "--out", outDir], undefined);
+      assertEq(br.status, 0, `${id}: build --js failed: ${br.stderr || br.stdout}`);
+      const jm = (await import(pathToFileURL(join(outDir, `${entryMod}.mjs`)).href)) as Record<string, (...a: unknown[]) => { ok: boolean; value: unknown }>;
+      const jr = jm[fnName]!(arg);
+      assertEq(jr.ok, true, `${id}: JS expected ok`);
+      assertEq(jr.value, expectVal, `${id}: JS value mismatch`);
+    });
+  }
+  // Neon C3: 3-seg cross-module generic record variant under `id(v: ...)` traps `DivByZero` (not `DomainBoundViolation`).
+  add("c1288/c3-modA-box-mk-id-div0", async (b) => {
+    const projDir = makeTempDir("c1288-c3-");
+    writeFileSync(join(projDir, "taut.toml"), `[project]\nname = "c1288c3"\n`);
+    mkdirSync(join(projDir, "src"), { recursive: true });
+    writeFileSync(join(projDir, "src", "ModA.tt"), `module ModA\nlevel L1\nrealm shared\npub type Box(a) = | Mk { val: a }\n`);
+    writeFileSync(join(projDir, "src", "Main.tt"), `module Main\nlevel L1\nrealm shared\nimport ModA\npub domain D = Int in 0..=10\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _x: ModA.Box((D, Int)) = id(v: ModA.Box.Mk { val: (q + q, 1 / (n - n)) })\n  7\n}\n`);
+    const ir = runTautc(b, ["__diff-eval", projDir, "--fn", "Main.main", "--args", JSON.stringify([oracleToTagged(vInt(6))])], undefined);
+    assertEq(ir.status, 0, `c3: __diff-eval failed: ${ir.stderr || ir.stdout}`);
+    const ij = JSON.parse(ir.stdout.trim()) as EvalOutcome;
+    assertEq(ij.status, "trap", `c3: interp expected trap`);
+    assert(isTrapKindCompat("DivByZero", ij.kind), `c3: interp expected DivByZero, got ${ij.kind}`);
+    const outDir = makeTempDir("c1288-c3-js-");
+    const br = runTautc(b, ["build", "--js", "--no-cache", projDir, "--out", outDir], undefined);
+    assertEq(br.status, 0, `c3: build --js failed: ${br.stderr || br.stdout}`);
+    const jm = (await import(pathToFileURL(join(outDir, "Main.mjs")).href)) as Record<string, (...a: unknown[]) => unknown>;
+    let caught = "";
+    try { jm.main!(6); } catch (e) { caught = String((e as { kind?: string; name?: string }).kind ?? (e as { name?: string }).name ?? ""); }
+    assert(isTrapKindCompat("DivByZero", caught), `c3: JS expected DivByZero, got ${caught}`);
+  });
+  // Astra §3: default-mode internal wrapper does NOT enforce `requires Array.len(xs) <= 1` when `!runtime_check_specs`.
+  add("c1288/a3-internal-req-default-vs-specs", async (b) => {
+    const projDir = makeTempDir("c1288-req-");
+    writeFileSync(join(projDir, "taut.toml"), `[project]\nname = "c1288req"\n`);
+    mkdirSync(join(projDir, "src"), { recursive: true });
+    writeFileSync(join(projDir, "src", "Main.tt"), `module Main\nlevel L1\nrealm shared\nimport Core.Array\npub fn f(xs: Array(Int)) -> Int requires Array.len(xs) <= 1 = 7\n`);
+    const outDef = makeTempDir("c1288-req-d-");
+    const bDef = runTautc(b, ["build", "--js", "--no-cache", projDir, "--out", outDef], undefined);
+    assertEq(bDef.status, 0, `a3-req default build failed: ${bDef.stderr || bDef.stdout}`);
+    const jmDef = (await import(pathToFileURL(join(outDef, "_internal", "Main.mjs")).href)) as Record<string, (...a: unknown[]) => unknown>;
+    assertEq(jmDef.f!([6, 6]), 7, "a3-req default: expected 7");
+    const outSp = makeTempDir("c1288-req-s-");
+    const bSp = runTautc(b, ["build", "--js", "--no-cache", "--runtime-check-specs", projDir, "--out", outSp], undefined);
+    assertEq(bSp.status, 0, `a3-req specs build failed: ${bSp.stderr || bSp.stdout}`);
+    const jmSp = (await import(pathToFileURL(join(outSp, "_internal", "Main.mjs")).href)) as Record<string, (...a: unknown[]) => unknown>;
+    let caught = "";
+    try { jmSp.f!([6, 6]); } catch (e) { caught = String((e as { kind?: string; name?: string }).kind ?? (e as { name?: string }).name ?? ""); }
+    assertEq(caught, "PreconditionViolation", `a3-req specs: expected PreconditionViolation, got ${caught}`);
+  });
+
   return cases;
 }
 

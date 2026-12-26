@@ -501,7 +501,85 @@ fn check_ident_expr(
         match ctx.env.pool.kind(expected) {
             TypeKind.Adt { def: ed_u, .. } => { u_exp_adt_def = ed_u.raw },
             TypeKind.Error { def: eed_u } => { u_exp_err_def = eed_u.raw },
+            TypeKind.ErrorSet { errs: u_errs_top } => {
+                let ues_cnt: u32 = 0u32
+                let ues_def: u32 = NO_TYPE
+                let ues_ti: u32 = 0u32
+                while ues_ti < u_errs_top.len {
+                    match ctx.env.pool.kind(ctx.env.pool.id_at(u_errs_top, ues_ti)) {
+                        TypeKind.Error { def: ed_top } => {
+                            match ctx.env.error_by_def.get_view(ed_top.raw) {
+                                Option.Some(eidx_top) => {
+                                    let er_top: view ErrorInfo = ctx.env.errors[eidx_top.to_owned().to_u64()]
+                                    let vit: u64 = 0u64
+                                    while vit < er_top.variants.len() {
+                                        let vt: view VariantInfo = er_top.variants[vit]
+                                        if vt.name == nm && !vt.is_tuple && !vt.is_record {
+                                            ues_cnt = ues_cnt + 1u32
+                                            ues_def = er_top.def.raw
+                                        }
+                                        vit = vit + 1u64
+                                    }
+                                },
+                                Option.None => {},
+                            }
+                        },
+                        _ => {},
+                    }
+                    ues_ti = ues_ti + 1u32
+                }
+                if ues_cnt > 1u32 {
+                    ctx.diag("AmbiguousConstructor", sp, "Ambiguous bare constructor '${nm}'; qualify with its declaring error name")
+                    return TY_ERROR
+                }
+                if ues_cnt == 1u32 {
+                    return ctx.env.pool.mk_error(DefId { raw: ues_def })
+                }
+            },
             _ => {},
+        }
+    }
+    // Check explicit expected imported ADT / Error BEFORE local module scan (`Opus #1283`: local `Z` must not hide `Lib.T.Z`).
+    if u_exp_adt_def != NO_TYPE {
+        match ctx.env.adt_by_def.get_view(u_exp_adt_def) {
+            Option.Some(aidx_pre) => {
+                let ad_pre: view AdtInfo = ctx.env.adts[aidx_pre.to_owned().to_u64()]
+                if ad_pre.mod_idx != ctx.mod_idx && ad_pre.is_pub {
+                    let ivi_pre: u64 = 0u64
+                    while ivi_pre < ad_pre.variants.len() {
+                        let v_pre: view VariantInfo = ad_pre.variants[ivi_pre]
+                        if v_pre.name == nm && !v_pre.is_tuple && !v_pre.is_record {
+                            let fresh_pre: Vec<TypeId> = Vec.with_capacity(ad_pre.type_params.len())
+                            let tpi_pre: u64 = 0u64
+                            while tpi_pre < ad_pre.type_params.len() {
+                                fresh_pre.push(ctx.env.pool.mk_type_var("_adt", true))
+                                tpi_pre = tpi_pre + 1u64
+                            }
+                            return ctx.env.pool.mk_adt(ad_pre.def, fresh_pre.view_of(), ad_pre.is_open)
+                        }
+                        ivi_pre = ivi_pre + 1u64
+                    }
+                }
+            },
+            Option.None => {},
+        }
+    }
+    if u_exp_err_def != NO_TYPE {
+        match ctx.env.error_by_def.get_view(u_exp_err_def) {
+            Option.Some(eidx_pre) => {
+                let er_pre: view ErrorInfo = ctx.env.errors[eidx_pre.to_owned().to_u64()]
+                if er_pre.mod_idx != ctx.mod_idx && er_pre.is_pub {
+                    let ivi_epre: u64 = 0u64
+                    while ivi_epre < er_pre.variants.len() {
+                        let v_epre: view VariantInfo = er_pre.variants[ivi_epre]
+                        if v_epre.name == nm && !v_epre.is_tuple && !v_epre.is_record {
+                            return ctx.env.pool.mk_error(er_pre.def)
+                        }
+                        ivi_epre = ivi_epre + 1u64
+                    }
+                }
+            },
+            Option.None => {},
         }
     }
     let u_match_count: u32 = 0u32
@@ -1376,7 +1454,7 @@ fn check_binary_expr(
                     match ctx.env.pool.kind(lt) {
                         TypeKind.Domain { def, unnarrowed: _ } => ctx.env.pool.mk_domain(def, true),
                         TypeKind.Opaque { .. } => TypeId { raw: NO_TYPE },
-                        _ => lt,
+                        _ => if op == taut_syntax.BinOp.Eq || op == taut_syntax.BinOp.Neq { TypeId { raw: NO_TYPE } } else { lt },
                     }
                 }
             },
@@ -1426,18 +1504,25 @@ fn check_binary_expr(
             _ => lt,
         }
     }
-    let rt_hint: TypeId = if rt_hint_base.raw == NO_TYPE && (op == taut_syntax.BinOp.Eq || op == taut_syntax.BinOp.Neq) {
+    let rt_hint_eq_ho: bool = rt_hint_base.raw == NO_TYPE && (op == taut_syntax.BinOp.Eq || op == taut_syntax.BinOp.Neq) && (
         match ctx.env.pool.kind(lt) {
-            TypeKind.Adt { .. } => lt,
-            TypeKind.Error { .. } => lt,
-            TypeKind.Array { .. } => lt,
-            TypeKind.Tuple { .. } => lt,
-            _ => rt_hint_base,
+            TypeKind.Adt { .. } => true,
+            TypeKind.Error { .. } => true,
+            TypeKind.Array { .. } => true,
+            TypeKind.Tuple { .. } => true,
+            TypeKind.Record { .. } => true,
+            _ => false,
         }
+    )
+    let rt_hint: TypeId = if rt_hint_eq_ho {
+        unnarrow_hint_ty(mut ctx.env.pool, lt)
     } else {
         rt_hint_base
     }
+    let prev_ho_eq: bool = ctx.hint_only
+    if rt_hint_eq_ho { ctx.hint_only = true }
     let rt: TypeId = check_expr(mut ctx, right, rt_hint)
+    ctx.hint_only = prev_ho_eq
     if left_is_lit && !right_is_lit {
         let left_is_float_lit: bool = match ctx.ast.exprs[unwrap_paren_expr(ctx.ast, left).to_u64()].kind {
             taut_syntax.ExprKind.FloatLit { .. } => true,
@@ -2032,15 +2117,21 @@ fn check_record_lit(
         } else {
             fhint
         }
-        ctx.hint_only = rec_hint_only || fhint_eff.raw == NO_TYPE || contains_infer_var(ctx.env.pool, fhint_eff)
+        let f_is_scalar_rl: bool = fhint_eff.raw == TY_INT.raw
+            || fhint_eff.raw == TY_INT32.raw
+            || fhint_eff.raw == TY_BIGINT.raw
+            || fhint_eff.raw == TY_TEXT.raw
+            || fhint_eff.raw == TY_BOOL.raw
+            || fhint_eff.raw == TY_FLOAT64.raw
+        ctx.hint_only = (rec_hint_only && !f_is_scalar_rl) || fhint_eff.raw == NO_TYPE || contains_infer_var(ctx.env.pool, fhint_eff)
         let fty: TypeId = check_expr(mut ctx, fi.value, fhint_eff)
         ctx.hint_only = false
         if !rec_hint_only && !has_exp_rec && spread_f_ty.raw != NO_TYPE && fty.raw != TY_ERROR.raw && !(ctx.env.pool.kind(fty) is TypeKind.Never) && !type_eq_strict(ctx.env.pool, spread_f_ty, fty) {
             let _ = ctx.check_assign(spread_f_ty, fty, fi.span, "record_spread_override")
         }
-        if !rec_hint_only && fhint.raw != NO_TYPE && fty.raw != fhint.raw && !contains_infer_var(ctx.env.pool, fhint) {
+        if fhint.raw != NO_TYPE && fty.raw != fhint.raw && !contains_infer_var(ctx.env.pool, fhint) {
             if (ctx.env.pool.kind(fhint) is TypeKind.Opaque { .. }) || (ctx.env.pool.kind(fty) is TypeKind.Opaque { .. }) {
-                if ctx.check_assign(fhint, fty, fi.span, "record_lit_field") {
+                if (!rec_hint_only || f_is_scalar_rl) && ctx.check_assign(fhint, fty, fi.span, "record_lit_field") {
                     fty = fhint
                 }
             }
@@ -2387,6 +2478,269 @@ fn check_struct_lit(
             _ => {},
         }
     }
+    // Check unqualified record-variant Error / ADT constructors exported from imported modules (Opus #10, B6 import-order independence, C2/C3/C6).
+    if segs.len() == 1u64 {
+        if _expected.raw != NO_TYPE {
+            match ctx.env.pool.kind(_expected) {
+                TypeKind.ErrorSet { errs: es_rv } => {
+                    let es_cnt: u32 = 0u32
+                    let es_match_idx: u32 = 0u32
+                    let es_match_vi: u64 = 0u64
+                    let es_i: u32 = 0u32
+                    while es_i < es_rv.len {
+                        match ctx.env.pool.kind(ctx.env.pool.id_at(es_rv, es_i)) {
+                            TypeKind.Error { def: eed_es } => {
+                                match ctx.env.error_by_def.get_view(eed_es.raw) {
+                                    Option.Some(eidx_es) => {
+                                        let er_es: view ErrorInfo = ctx.env.errors[eidx_es.to_owned().to_u64()]
+                                        let vi_es: u64 = 0u64
+                                        while vi_es < er_es.variants.len() {
+                                            let v_es: view VariantInfo = er_es.variants[vi_es]
+                                            if v_es.name == pstr && v_es.is_record {
+                                                es_cnt = es_cnt + 1u32
+                                                es_match_idx = eidx_es.to_owned()
+                                                es_match_vi = vi_es
+                                            }
+                                            vi_es = vi_es + 1u64
+                                        }
+                                    },
+                                    Option.None => {},
+                                }
+                            },
+                            _ => {},
+                        }
+                        es_i = es_i + 1u32
+                    }
+                    if es_cnt > 1u32 {
+                        ctx.diag("AmbiguousConstructor", sp, "Ambiguous bare record constructor '${pstr}'; qualify with its declaring error name")
+                        return TY_ERROR
+                    }
+                    if es_cnt == 1u32 {
+                        let er_rv: view ErrorInfo = ctx.env.errors[es_match_idx.to_u64()]
+                        let v_rv: view VariantInfo = er_rv.variants[es_match_vi]
+                        if spread != taut_syntax.NO_ID {
+                            ctx.diag("TypeMismatch", sp, "Record update '..base' is only allowed on structs and records, not variant constructors")
+                        }
+                        let seen_rv: std.Set<str> = std.Set.new()
+                        let err_regs_es: RegionSetId = RegionSetId { raw: 0u32 }
+                        let i_rv: u32 = 0u32
+                        while i_rv < fields.len {
+                            let fi_rv: view taut_syntax.FieldInit = ctx.ast.field_inits[(fields.start + i_rv).to_u64()]
+                            let fnm_rv: view str = ctx.ast.idents[fi_rv.name.to_u64()].name
+                            if seen_rv.contains(fnm_rv.to_owned()) {
+                                ctx.diag("DuplicateField", fi_rv.span, "Duplicate field '${fnm_rv}' in error constructor '${pstr}'")
+                            } else {
+                                let _ = seen_rv.insert(fnm_rv.to_owned())
+                            }
+                            let fhint_rv: TypeId = TypeId { raw: NO_TYPE }
+                            let k_rv: u64 = 0u64
+                            while k_rv < v_rv.field_names.len() {
+                                if v_rv.field_names[k_rv] == fnm_rv { fhint_rv = v_rv.field_types[k_rv]; break }
+                                k_rv = k_rv + 1u64
+                            }
+                            let got_rv: TypeId = check_expr(mut ctx, fi_rv.value, fhint_rv)
+                            err_regs_es = ctx.env.pool.union_regions(err_regs_es, collect_ty_regions(mut ctx.env.pool, got_rv))
+                            err_regs_es = ctx.env.pool.union_regions(err_regs_es, collect_nominal_captured_regions(mut ctx.env.pool, got_rv))
+                            if fhint_rv.raw != NO_TYPE {
+                                let _ = ctx.check_assign(fhint_rv, got_rv, fi_rv.span, "error_field")
+                            } else {
+                                ctx.diag("UnknownField", fi_rv.span, "Error variant '${pstr}' has no field '${fnm_rv}'")
+                            }
+                            i_rv = i_rv + 1u32
+                        }
+                        let mi_rv: u64 = 0u64
+                        while mi_rv < v_rv.field_names.len() {
+                            if !seen_rv.contains(v_rv.field_names[mi_rv].clone()) {
+                                ctx.diag("MissingField", sp, "Missing field '${v_rv.field_names[mi_rv]}' in error constructor '${pstr}'")
+                            }
+                            mi_rv = mi_rv + 1u64
+                        }
+                        let err_out_es: TypeId = ctx.env.pool.mk_error(er_rv.def)
+                        if err_regs_es.raw != 0u32 { ctx.env.pool.set_nominal_regions(err_out_es, err_regs_es) }
+                        return err_out_es
+                    }
+                },
+                TypeKind.Error { def: eed_rv } => {
+                    match ctx.env.error_by_def.get_view(eed_rv.raw) {
+                        Option.Some(eidx_rv) => {
+                            let er_rv: view ErrorInfo = ctx.env.errors[eidx_rv.to_owned().to_u64()]
+                            if er_rv.mod_idx != ctx.mod_idx && er_rv.is_pub {
+                                let ivi_rv: u64 = 0u64
+                                while ivi_rv < er_rv.variants.len() {
+                                    let v_rv: view VariantInfo = er_rv.variants[ivi_rv]
+                                    if v_rv.name == pstr && v_rv.is_record {
+                                        if spread != taut_syntax.NO_ID {
+                                            ctx.diag("TypeMismatch", sp, "Record update '..base' is only allowed on structs and records, not variant constructors")
+                                        }
+                                        let seen_rv: std.Set<str> = std.Set.new()
+                                        let err_regs_rv: RegionSetId = RegionSetId { raw: 0u32 }
+                                        let i_rv: u32 = 0u32
+                                        while i_rv < fields.len {
+                                            let fi_rv: view taut_syntax.FieldInit = ctx.ast.field_inits[(fields.start + i_rv).to_u64()]
+                                            let fnm_rv: view str = ctx.ast.idents[fi_rv.name.to_u64()].name
+                                            if seen_rv.contains(fnm_rv.to_owned()) {
+                                                ctx.diag("DuplicateField", fi_rv.span, "Duplicate field '${fnm_rv}' in error constructor '${pstr}'")
+                                            } else {
+                                                let _ = seen_rv.insert(fnm_rv.to_owned())
+                                            }
+                                            let fhint_rv: TypeId = TypeId { raw: NO_TYPE }
+                                            let k_rv: u64 = 0u64
+                                            while k_rv < v_rv.field_names.len() {
+                                                if v_rv.field_names[k_rv] == fnm_rv { fhint_rv = v_rv.field_types[k_rv]; break }
+                                                k_rv = k_rv + 1u64
+                                            }
+                                            let got_rv: TypeId = check_expr(mut ctx, fi_rv.value, fhint_rv)
+                                            err_regs_rv = ctx.env.pool.union_regions(err_regs_rv, collect_ty_regions(mut ctx.env.pool, got_rv))
+                                            err_regs_rv = ctx.env.pool.union_regions(err_regs_rv, collect_nominal_captured_regions(mut ctx.env.pool, got_rv))
+                                            if fhint_rv.raw != NO_TYPE {
+                                                let _ = ctx.check_assign(fhint_rv, got_rv, fi_rv.span, "error_field")
+                                            } else {
+                                                ctx.diag("UnknownField", fi_rv.span, "Error variant '${pstr}' has no field '${fnm_rv}'")
+                                            }
+                                            i_rv = i_rv + 1u32
+                                        }
+                                        let mi_rv: u64 = 0u64
+                                        while mi_rv < v_rv.field_names.len() {
+                                            if !seen_rv.contains(v_rv.field_names[mi_rv].clone()) {
+                                                ctx.diag("MissingField", sp, "Missing field '${v_rv.field_names[mi_rv]}' in error constructor '${pstr}'")
+                                            }
+                                            mi_rv = mi_rv + 1u64
+                                        }
+                                        let err_out_rv: TypeId = ctx.env.pool.mk_error(er_rv.def)
+                                        if err_regs_rv.raw != 0u32 { ctx.env.pool.set_nominal_regions(err_out_rv, err_regs_rv) }
+                                        return err_out_rv
+                                    }
+                                    ivi_rv = ivi_rv + 1u64
+                                }
+                            }
+                        },
+                        Option.None => {},
+                    }
+                },
+                TypeKind.Adt { def: ead_rv, args: ea_rv, is_open: _ } => {
+                    match ctx.env.adt_by_def.get_view(ead_rv.raw) {
+                        Option.Some(aidx_rv) => {
+                            let ad_rv: view AdtInfo = ctx.env.adts[aidx_rv.to_owned().to_u64()]
+                            if ad_rv.mod_idx != ctx.mod_idx && ad_rv.is_pub {
+                                let ivi_rv: u64 = 0u64
+                                while ivi_rv < ad_rv.variants.len() {
+                                    let v_rv: view VariantInfo = ad_rv.variants[ivi_rv]
+                                    if v_rv.name == pstr && v_rv.is_record {
+                                        if spread != taut_syntax.NO_ID {
+                                            ctx.diag("TypeMismatch", sp, "Record update '..base' is only allowed on structs and records, not variant constructors")
+                                        }
+                                        let fresh_rv: Vec<TypeId> = Vec.with_capacity(ad_rv.type_params.len())
+                                        let tpi_rv: u64 = 0u64
+                                        while tpi_rv < ad_rv.type_params.len() {
+                                            fresh_rv.push(if tpi_rv < ea_rv.len.to_u64() { ctx.env.pool.id_at(ea_rv, tpi_rv.to_u32()) } else { ctx.env.pool.mk_type_var("_adt", true) })
+                                            tpi_rv = tpi_rv + 1u64
+                                        }
+                                        let exp_s_rv: SubstMap = SubstMap.new()
+                                        match ctx.env.payloads.adt_param_ids.get_view(ad_rv.def.raw) {
+                                            Option.Some(apids_rv) => {
+                                                let ei_rv: u64 = 0u64
+                                                while ei_rv < apids_rv.len() && ei_rv < ea_rv.len.to_u64() {
+                                                    exp_s_rv.set(apids_rv[ei_rv], ctx.env.pool.id_at(ea_rv, ei_rv.to_u32()))
+                                                    ei_rv = ei_rv + 1u64
+                                                }
+                                            },
+                                            Option.None => {},
+                                        }
+                                        let captured_rv: RegionSetId = RegionSetId { raw: 0u32 }
+                                        let st_subst_rv: SubstMap = SubstMap.new()
+                                        let seen_rv: std.Set<str> = std.Set.new()
+                                        let rv_field_tys: Vec<TypeId> = Vec.with_capacity(fields.len.to_u64())
+                                        let rv_field_pats: Vec<TypeId> = Vec.with_capacity(fields.len.to_u64())
+                                        let rv_field_spans: Vec<taut_syntax.NodeSpan> = Vec.with_capacity(fields.len.to_u64())
+                                        let rv_field_used_ctx: Vec<bool> = Vec.with_capacity(fields.len.to_u64())
+                                        let rv_start_nar_len: u64 = ctx.narrowings.len()
+                                        let i_rv: u32 = 0u32
+                                        while i_rv < fields.len {
+                                            let fi_rv: view taut_syntax.FieldInit = ctx.ast.field_inits[(fields.start + i_rv).to_u64()]
+                                            let fnm_rv: view str = ctx.ast.idents[fi_rv.name.to_u64()].name
+                                            if seen_rv.contains(fnm_rv.to_owned()) {
+                                                ctx.diag("DuplicateField", fi_rv.span, "Duplicate field '${fnm_rv}' in variant '${pstr}'")
+                                            } else {
+                                                let _ = seen_rv.insert(fnm_rv.to_owned())
+                                            }
+                                            let fhint_rv: TypeId = TypeId { raw: NO_TYPE }
+                                            let k_rv: u64 = 0u64
+                                            while k_rv < v_rv.field_names.len() {
+                                                if v_rv.field_names[k_rv] == fnm_rv { fhint_rv = v_rv.field_types[k_rv]; break }
+                                                k_rv = k_rv + 1u64
+                                            }
+                                            let is_v_rv: bool = fhint_rv.raw != NO_TYPE && ty_has_type_var(ctx.env.pool, fhint_rv)
+                                            let f_exp_rv: TypeId = if is_v_rv {
+                                                let sh_rv: TypeId = substitute_ty(mut ctx.env.pool, fhint_rv, exp_s_rv)
+                                                if sh_rv.raw != fhint_rv.raw && !contains_infer_var(ctx.env.pool, sh_rv) { sh_rv } else { TypeId { raw: NO_TYPE } }
+                                            } else { fhint_rv }
+                                            let f_ho_rv: bool = is_v_rv && st_hint_only
+                                            let prev_ho_rv: bool = ctx.hint_only
+                                            ctx.hint_only = f_ho_rv
+                                            let eff_hint_rv: TypeId = if f_ho_rv && f_exp_rv.raw != NO_TYPE { unnarrow_hint_ty(mut ctx.env.pool, f_exp_rv) } else { f_exp_rv }
+                                            let got_rv: TypeId = check_expr(mut ctx, fi_rv.value, eff_hint_rv)
+                                            ctx.hint_only = prev_ho_rv
+                                            captured_rv = ctx.env.pool.union_regions(captured_rv, collect_ty_regions(mut ctx.env.pool, got_rv))
+                                            captured_rv = ctx.env.pool.union_regions(captured_rv, collect_nominal_captured_regions(mut ctx.env.pool, got_rv))
+                                            let use_ctx_rv: bool = is_v_rv && f_exp_rv.raw != NO_TYPE && !f_ho_rv
+                                            rv_field_tys.push(got_rv)
+                                            rv_field_pats.push(fhint_rv)
+                                            rv_field_spans.push(fi_rv.span)
+                                            rv_field_used_ctx.push(use_ctx_rv)
+                                            if fhint_rv.raw != NO_TYPE {
+                                                if is_v_rv {
+                                                    if use_ctx_rv {
+                                                        let _ = ctx.check_assign(f_exp_rv, got_rv, fi_rv.span, "adt_field")
+                                                        let _ = unify_generic(mut ctx.env.pool, fhint_rv, f_exp_rv, mut st_subst_rv, false)
+                                                    } else if !unify_generic_first_occ(mut ctx.env.pool, fhint_rv, got_rv, mut st_subst_rv) {
+                                                        let ps_rv: str = format_type(ctx.env.pool, ctx.env.interner, fhint_rv)
+                                                        let gs_rv: str = format_type(ctx.env.pool, ctx.env.interner, got_rv)
+                                                        ctx.diag("TypeMismatch", fi_rv.span, "Field '${fnm_rv}' type '${gs_rv}' does not match '${ps_rv}' in variant '${pstr}'")
+                                                    }
+                                                } else {
+                                                    let _ = ctx.check_assign(fhint_rv, got_rv, fi_rv.span, "adt_field")
+                                                }
+                                            } else {
+                                                ctx.diag("UnknownField", fi_rv.span, "Variant '${pstr}' has no field '${fnm_rv}'")
+                                            }
+                                            i_rv = i_rv + 1u32
+                                        }
+                                        let mi_rv: u64 = 0u64
+                                        while mi_rv < v_rv.field_names.len() {
+                                            if !seen_rv.contains(v_rv.field_names[mi_rv].clone()) {
+                                                ctx.diag("MissingField", sp, "Missing field '${v_rv.field_names[mi_rv]}' in variant '${pstr}'")
+                                            }
+                                            mi_rv = mi_rv + 1u64
+                                        }
+                                        let rvk: u64 = 0u64
+                                        while rvk < rv_field_tys.len() {
+                                            let fpat_rv: TypeId = rv_field_pats[rvk]
+                                            if fpat_rv.raw != NO_TYPE && !rv_field_used_ctx[rvk] && ty_has_type_var(ctx.env.pool, fpat_rv) {
+                                                let final_frv: TypeId = substitute_ty(mut ctx.env.pool, fpat_rv, st_subst_rv)
+                                                if !(ctx.env.pool.kind(final_frv) is TypeKind.TypeVar { is_infer: true, .. }) {
+                                                    let prev_nar_rv: u64 = ctx.narrowings.len()
+                                                    let prev_op_rv: u64 = ctx.opaque_obligations.len()
+                                                    let ok_rv: bool = ctx.check_assign(final_frv, rv_field_tys[rvk], rv_field_spans[rvk], "adt_field")
+                                                    dedup_post_unify_narrowings(mut ctx, rv_start_nar_len, prev_nar_rv, prev_op_rv, ok_rv)
+                                                }
+                                            }
+                                            rvk = rvk + 1u64
+                                        }
+                                        let out_rv: TypeId = ctx.env.pool.mk_adt(ad_rv.def, fresh_rv.view_of(), ad_rv.is_open)
+                                        if captured_rv.raw != 0u32 { ctx.env.pool.set_nominal_regions(out_rv, captured_rv) }
+                                        return out_rv
+                                    }
+                                    ivi_rv = ivi_rv + 1u64
+                                }
+                            }
+                        },
+                        Option.None => {},
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
     let rv_match_count: u32 = 0u32
     let rv_has_exp_adt_match: bool = false
     let rv_has_exp_err_match: bool = false
@@ -2672,6 +3026,7 @@ fn check_struct_lit(
                     ctx.diag("TypeMismatch", sp, "Record update '..base' is only allowed on structs and records, not variant constructors")
                 }
                 let seen_err_f: std.Set<str> = std.Set.new()
+                let err_regs_l: RegionSetId = RegionSetId { raw: 0u32 }
                 let i: u32 = 0u32
                 while i < fields.len {
                     let fi: view taut_syntax.FieldInit = ctx.ast.field_inits[(fields.start + i).to_u64()]
@@ -2691,6 +3046,8 @@ fn check_struct_lit(
                         k = k + 1u64
                     }
                     let got: TypeId = check_expr(mut ctx, fi.value, fhint)
+                    err_regs_l = ctx.env.pool.union_regions(err_regs_l, collect_ty_regions(mut ctx.env.pool, got))
+                    err_regs_l = ctx.env.pool.union_regions(err_regs_l, collect_nominal_captured_regions(mut ctx.env.pool, got))
                     if fhint.raw != NO_TYPE {
                         let _ = ctx.check_assign(fhint, got, fi.span, "error_field")
                     } else {
@@ -2705,248 +3062,13 @@ fn check_struct_lit(
                     }
                     mi = mi + 1u64
                 }
-                return ctx.env.pool.mk_error(er.def)
+                let err_out_l: TypeId = ctx.env.pool.mk_error(er.def)
+                if err_regs_l.raw != 0u32 { ctx.env.pool.set_nominal_regions(err_out_l, err_regs_l) }
+                return err_out_l
             }
             vi = vi + 1u64
         }
         ei = ei + 1u64
-    }
-    // Check unqualified record-variant Error / ADT constructors exported from imported modules (Opus #10, B6 import-order independence).
-    if segs.len() == 1u64 {
-        if _expected.raw != NO_TYPE {
-            match ctx.env.pool.kind(_expected) {
-                TypeKind.Error { def: eed_rv } => {
-                    match ctx.env.error_by_def.get_view(eed_rv.raw) {
-                        Option.Some(eidx_rv) => {
-                            let er_rv: view ErrorInfo = ctx.env.errors[eidx_rv.to_owned().to_u64()]
-                            if er_rv.mod_idx != ctx.mod_idx && er_rv.is_pub {
-                                let ivi_rv: u64 = 0u64
-                                while ivi_rv < er_rv.variants.len() {
-                                    let v_rv: view VariantInfo = er_rv.variants[ivi_rv]
-                                    if v_rv.name == pstr && v_rv.is_record {
-                                        if spread != taut_syntax.NO_ID {
-                                            ctx.diag("TypeMismatch", sp, "Record update '..base' is only allowed on structs and records, not variant constructors")
-                                        }
-                                        let seen_rv: std.Set<str> = std.Set.new()
-                                        let i_rv: u32 = 0u32
-                                        while i_rv < fields.len {
-                                            let fi_rv: view taut_syntax.FieldInit = ctx.ast.field_inits[(fields.start + i_rv).to_u64()]
-                                            let fnm_rv: view str = ctx.ast.idents[fi_rv.name.to_u64()].name
-                                            if seen_rv.contains(fnm_rv.to_owned()) {
-                                                ctx.diag("DuplicateField", fi_rv.span, "Duplicate field '${fnm_rv}' in error constructor '${pstr}'")
-                                            } else {
-                                                let _ = seen_rv.insert(fnm_rv.to_owned())
-                                            }
-                                            let fhint_rv: TypeId = TypeId { raw: NO_TYPE }
-                                            let k_rv: u64 = 0u64
-                                            while k_rv < v_rv.field_names.len() {
-                                                if v_rv.field_names[k_rv] == fnm_rv { fhint_rv = v_rv.field_types[k_rv]; break }
-                                                k_rv = k_rv + 1u64
-                                            }
-                                            let got_rv: TypeId = check_expr(mut ctx, fi_rv.value, fhint_rv)
-                                            if fhint_rv.raw != NO_TYPE {
-                                                let _ = ctx.check_assign(fhint_rv, got_rv, fi_rv.span, "error_field")
-                                            } else {
-                                                ctx.diag("UnknownField", fi_rv.span, "Error variant '${pstr}' has no field '${fnm_rv}'")
-                                            }
-                                            i_rv = i_rv + 1u32
-                                        }
-                                        let mi_rv: u64 = 0u64
-                                        while mi_rv < v_rv.field_names.len() {
-                                            if !seen_rv.contains(v_rv.field_names[mi_rv].clone()) {
-                                                ctx.diag("MissingField", sp, "Missing field '${v_rv.field_names[mi_rv]}' in error constructor '${pstr}'")
-                                            }
-                                            mi_rv = mi_rv + 1u64
-                                        }
-                                        return ctx.env.pool.mk_error(er_rv.def)
-                                    }
-                                    ivi_rv = ivi_rv + 1u64
-                                }
-                            }
-                        },
-                        Option.None => {},
-                    }
-                },
-                TypeKind.Adt { def: ead_rv, args: ea_rv, is_open: _ } => {
-                    match ctx.env.adt_by_def.get_view(ead_rv.raw) {
-                        Option.Some(aidx_rv) => {
-                            let ad_rv: view AdtInfo = ctx.env.adts[aidx_rv.to_owned().to_u64()]
-                            if ad_rv.mod_idx != ctx.mod_idx && ad_rv.is_pub {
-                                let ivi_rv: u64 = 0u64
-                                while ivi_rv < ad_rv.variants.len() {
-                                    let v_rv: view VariantInfo = ad_rv.variants[ivi_rv]
-                                    if v_rv.name == pstr && v_rv.is_record {
-                                        if spread != taut_syntax.NO_ID {
-                                            ctx.diag("TypeMismatch", sp, "Record update '..base' is only allowed on structs and records, not variant constructors")
-                                        }
-                                        let fresh_rv: Vec<TypeId> = Vec.with_capacity(ad_rv.type_params.len())
-                                        let tpi_rv: u64 = 0u64
-                                        while tpi_rv < ad_rv.type_params.len() {
-                                            fresh_rv.push(if tpi_rv < ea_rv.len.to_u64() { ctx.env.pool.id_at(ea_rv, tpi_rv.to_u32()) } else { ctx.env.pool.mk_type_var("_adt", true) })
-                                            tpi_rv = tpi_rv + 1u64
-                                        }
-                                        let exp_s_rv: SubstMap = SubstMap.new()
-                                        match ctx.env.payloads.adt_param_ids.get_view(ad_rv.def.raw) {
-                                            Option.Some(apids_rv) => {
-                                                let ei_rv: u64 = 0u64
-                                                while ei_rv < apids_rv.len() && ei_rv < ea_rv.len.to_u64() {
-                                                    exp_s_rv.set(apids_rv[ei_rv], ctx.env.pool.id_at(ea_rv, ei_rv.to_u32()))
-                                                    ei_rv = ei_rv + 1u64
-                                                }
-                                            },
-                                            Option.None => {},
-                                        }
-                                        let captured_rv: RegionSetId = RegionSetId { raw: 0u32 }
-                                        let seen_rv: std.Set<str> = std.Set.new()
-                                        let i_rv: u32 = 0u32
-                                        while i_rv < fields.len {
-                                            let fi_rv: view taut_syntax.FieldInit = ctx.ast.field_inits[(fields.start + i_rv).to_u64()]
-                                            let fnm_rv: view str = ctx.ast.idents[fi_rv.name.to_u64()].name
-                                            if seen_rv.contains(fnm_rv.to_owned()) {
-                                                ctx.diag("DuplicateField", fi_rv.span, "Duplicate field '${fnm_rv}' in variant '${pstr}'")
-                                            } else {
-                                                let _ = seen_rv.insert(fnm_rv.to_owned())
-                                            }
-                                            let fhint_rv: TypeId = TypeId { raw: NO_TYPE }
-                                            let k_rv: u64 = 0u64
-                                            while k_rv < v_rv.field_names.len() {
-                                                if v_rv.field_names[k_rv] == fnm_rv { fhint_rv = v_rv.field_types[k_rv]; break }
-                                                k_rv = k_rv + 1u64
-                                            }
-                                            let f_exp_rv: TypeId = if fhint_rv.raw != NO_TYPE && ty_has_type_var(ctx.env.pool, fhint_rv) {
-                                                substitute_ty(mut ctx.env.pool, fhint_rv, exp_s_rv)
-                                            } else { fhint_rv }
-                                            let got_rv: TypeId = check_expr(mut ctx, fi_rv.value, f_exp_rv)
-                                            captured_rv = ctx.env.pool.union_regions(captured_rv, collect_ty_regions(mut ctx.env.pool, got_rv))
-                                            captured_rv = ctx.env.pool.union_regions(captured_rv, collect_nominal_captured_regions(mut ctx.env.pool, got_rv))
-                                            if f_exp_rv.raw != NO_TYPE {
-                                                let _ = ctx.check_assign(f_exp_rv, got_rv, fi_rv.span, "adt_field")
-                                            } else {
-                                                ctx.diag("UnknownField", fi_rv.span, "Variant '${pstr}' has no field '${fnm_rv}'")
-                                            }
-                                            i_rv = i_rv + 1u32
-                                        }
-                                        let mi_rv: u64 = 0u64
-                                        while mi_rv < v_rv.field_names.len() {
-                                            if !seen_rv.contains(v_rv.field_names[mi_rv].clone()) {
-                                                ctx.diag("MissingField", sp, "Missing field '${v_rv.field_names[mi_rv]}' in variant '${pstr}'")
-                                            }
-                                            mi_rv = mi_rv + 1u64
-                                        }
-                                        let out_rv: TypeId = ctx.env.pool.mk_adt(ad_rv.def, fresh_rv.view_of(), ad_rv.is_open)
-                                        if captured_rv.raw != 0u32 { ctx.env.pool.set_nominal_regions(out_rv, captured_rv) }
-                                        return out_rv
-                                    }
-                                    ivi_rv = ivi_rv + 1u64
-                                }
-                            }
-                        },
-                        Option.None => {},
-                    }
-                },
-                _ => {},
-            }
-        }
-        let imps_r: Vec<str> = Vec.new()
-        let imi_r: u64 = 0u64
-        while imi_r < ctx.env.modules[ctx.mod_idx.to_u64()].imports.len() {
-            imps_r.push(ctx.env.modules[ctx.mod_idx.to_u64()].imports[imi_r].clone())
-            imi_r = imi_r + 1u64
-        }
-        let ir: u64 = 0u64
-        while ir < imps_r.len() {
-            let imp_nm: view str = imps_r[ir]
-            if !imp_nm.starts_with("Core.") {
-                match ctx.env.mod_name_to_idx.get_view(imp_nm) {
-                    Option.Some(tidx_v) => {
-                        let im: view ModuleEnv = ctx.env.modules[tidx_v.to_owned().to_u64()]
-                        let iei: u64 = 0u64
-                        while iei < im.error_ids.len() {
-                            let er: view ErrorInfo = ctx.env.errors[im.error_ids[iei].to_u64()]
-                            if er.is_pub {
-                                let ivi: u64 = 0u64
-                                while ivi < er.variants.len() {
-                                    let v: view VariantInfo = er.variants[ivi]
-                                    if v.name == pstr && v.is_record {
-                                        let seen_ef: std.Set<str> = std.Set.new()
-                                        let i: u32 = 0u32
-                                        while i < fields.len {
-                                            let fi: view taut_syntax.FieldInit = ctx.ast.field_inits[(fields.start + i).to_u64()]
-                                            let fnm: view str = ctx.ast.idents[fi.name.to_u64()].name
-                                            let _ = seen_ef.insert(fnm.to_owned())
-                                            let fhint: TypeId = TypeId { raw: NO_TYPE }
-                                            let k: u64 = 0u64
-                                            while k < v.field_names.len() {
-                                                if v.field_names[k] == fnm { fhint = v.field_types[k]; break }
-                                                k = k + 1u64
-                                            }
-                                            let got: TypeId = check_expr(mut ctx, fi.value, fhint)
-                                            if fhint.raw != NO_TYPE {
-                                                let _ = ctx.check_assign(fhint, got, fi.span, "error_field")
-                                            } else {
-                                                ctx.diag("UnknownField", fi.span, "Error variant '${pstr}' has no field '${fnm}'")
-                                            }
-                                            i = i + 1u32
-                                        }
-                                        let mi: u64 = 0u64
-                                        while mi < v.field_names.len() {
-                                            if !seen_ef.contains(v.field_names[mi].clone()) {
-                                                ctx.diag("MissingField", sp, "Missing field '${v.field_names[mi]}' in error constructor '${pstr}'")
-                                            }
-                                            mi = mi + 1u64
-                                        }
-                                        return ctx.env.pool.mk_error(er.def)
-                                    }
-                                    ivi = ivi + 1u64
-                                }
-                            }
-                            iei = iei + 1u64
-                        }
-                        let iai: u64 = 0u64
-                        while iai < im.adt_ids.len() {
-                            let ad: view AdtInfo = ctx.env.adts[im.adt_ids[iai].to_u64()]
-                            if ad.is_pub {
-                                let ivi: u64 = 0u64
-                                while ivi < ad.variants.len() {
-                                    let v: view VariantInfo = ad.variants[ivi]
-                                    if v.name == pstr && v.is_record {
-                                        let fresh_args: Vec<TypeId> = Vec.with_capacity(ad.type_params.len())
-                                        let tpi: u64 = 0u64
-                                        while tpi < ad.type_params.len() {
-                                            fresh_args.push(ctx.env.pool.mk_type_var("_adt", true))
-                                            tpi = tpi + 1u64
-                                        }
-                                        let i: u32 = 0u32
-                                        while i < fields.len {
-                                            let fi: view taut_syntax.FieldInit = ctx.ast.field_inits[(fields.start + i).to_u64()]
-                                            let fnm: view str = ctx.ast.idents[fi.name.to_u64()].name
-                                            let fhint: TypeId = TypeId { raw: NO_TYPE }
-                                            let k: u64 = 0u64
-                                            while k < v.field_names.len() {
-                                                if v.field_names[k] == fnm { fhint = v.field_types[k]; break }
-                                                k = k + 1u64
-                                            }
-                                            let got: TypeId = check_expr(mut ctx, fi.value, fhint)
-                                            if fhint.raw != NO_TYPE {
-                                                let _ = ctx.check_assign(fhint, got, fi.span, "adt_field")
-                                            } else {
-                                                ctx.diag("UnknownField", fi.span, "Variant '${pstr}' has no field '${fnm}'")
-                                            }
-                                            i = i + 1u32
-                                        }
-                                        return ctx.env.pool.mk_adt(ad.def, fresh_args.view_of(), ad.is_open)
-                                    }
-                                    ivi = ivi + 1u64
-                                }
-                            }
-                            iai = iai + 1u64
-                        }
-                    },
-                    Option.None => {},
-                }
-            }
-            ir = ir + 1u64
-        }
     }
     // Check cross-module qualified record-variant ADT / Error constructor (`ModA.Box.Mk { ... }`, `ModA.E.Bad { ... }`).
     if rv_qual_segs.len() >= 3u64 {
@@ -3037,10 +3159,22 @@ fn check_struct_lit(
                         } else {
                             fhint_xm
                         }
-                        let f_ho_xm: bool = is_v_xm && st_hint_only && (f_exp_xm.raw == NO_TYPE || contains_infer_var(ctx.env.pool, f_exp_xm))
+                        let f_ho_xm: bool = is_v_xm && st_hint_only
+                        let f_sub_xm: TypeId = if is_v_xm && f_exp_xm.raw == NO_TYPE {
+                            let shs_xm: TypeId = substitute_ty(mut ctx.env.pool, fhint_xm, st_subst_xm)
+                            if shs_xm.raw != fhint_xm.raw && !contains_infer_var(ctx.env.pool, shs_xm) && !ty_has_type_var(ctx.env.pool, shs_xm) { shs_xm } else { TypeId { raw: NO_TYPE } }
+                        } else {
+                            TypeId { raw: NO_TYPE }
+                        }
                         let prev_ho_xm: bool = ctx.hint_only
                         ctx.hint_only = f_ho_xm
-                        let eff_hint_xm: TypeId = if f_ho_xm && f_exp_xm.raw != NO_TYPE { unnarrow_hint_ty(mut ctx.env.pool, f_exp_xm) } else { f_exp_xm }
+                        let eff_hint_xm: TypeId = if f_sub_xm.raw != NO_TYPE {
+                            f_sub_xm
+                        } else if f_ho_xm && f_exp_xm.raw != NO_TYPE {
+                            unnarrow_hint_ty(mut ctx.env.pool, f_exp_xm)
+                        } else {
+                            f_exp_xm
+                        }
                         let got_xm: TypeId = check_expr(mut ctx, fi_xm.value, eff_hint_xm)
                         ctx.hint_only = prev_ho_xm
                         captured_regs_xm = ctx.env.pool.union_regions(captured_regs_xm, collect_ty_regions(mut ctx.env.pool, got_xm))
@@ -3117,6 +3251,7 @@ fn check_struct_lit(
                         ctx.diag("TypeMismatch", sp, "Record update '..base' is only allowed on structs and records, not variant constructors")
                     }
                     let seen_xme: std.Set<str> = std.Set.new()
+                    let err_regs_xme: RegionSetId = RegionSetId { raw: 0u32 }
                     let i_xme: u32 = 0u32
                     while i_xme < fields.len {
                         let fi_xme: view taut_syntax.FieldInit = ctx.ast.field_inits[(fields.start + i_xme).to_u64()]
@@ -3133,6 +3268,8 @@ fn check_struct_lit(
                             kk = kk + 1u64
                         }
                         let got_xme: TypeId = check_expr(mut ctx, fi_xme.value, fhint_xme)
+                        err_regs_xme = ctx.env.pool.union_regions(err_regs_xme, collect_ty_regions(mut ctx.env.pool, got_xme))
+                        err_regs_xme = ctx.env.pool.union_regions(err_regs_xme, collect_nominal_captured_regions(mut ctx.env.pool, got_xme))
                         if fhint_xme.raw != NO_TYPE {
                             let _ = ctx.check_assign(fhint_xme, got_xme, fi_xme.span, "error_field")
                         } else {
@@ -3147,7 +3284,9 @@ fn check_struct_lit(
                         }
                         mi_xme = mi_xme + 1u64
                     }
-                    return ctx.env.pool.mk_error(er_xm.def)
+                    let err_out_xme: TypeId = ctx.env.pool.mk_error(er_xm.def)
+                    if err_regs_xme.raw != 0u32 { ctx.env.pool.set_nominal_regions(err_out_xme, err_regs_xme) }
+                    return err_out_xme
                 }
                 vi_xme = vi_xme + 1u64
             }
@@ -3209,7 +3348,7 @@ fn check_field_expr(
             if q == "Int" && (fnm == "MIN" || fnm == "MAX") { return TY_INT }
             if q == "Int32" && (fnm == "MIN" || fnm == "MAX") { return TY_INT32 }
             if q == "Array" && fnm == "MAX_LEN" { return TY_INT }
-            if q == "Array" && ctx.has_import("Core.Array") && (fnm == "len" || fnm == "get" || fnm == "set" || fnm == "push" || fnm == "concat" || fnm == "slice" || fnm == "map" || fnm == "count_by" || fnm == "all") {
+            if (q == "Array" || q == "Core.Array") && ctx.has_import("Core.Array") && (fnm == "len" || fnm == "get" || fnm == "set" || fnm == "push" || fnm == "concat" || fnm == "slice" || fnm == "map" || fnm == "count_by" || fnm == "all") {
                 let arr_tv_infer: bool = expected.raw != NO_TYPE && (ctx.env.pool.kind(expected) is TypeKind.Fn { .. })
                 let tv_a: TypeId = ctx.env.pool.mk_type_var("a", arr_tv_infer)
                 let arr_a: TypeId = ctx.env.pool.mk_array(tv_a)

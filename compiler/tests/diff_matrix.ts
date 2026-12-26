@@ -647,8 +647,8 @@ async function runBuilderAliasMatrix(
     ["rec-dot-push-ok", `let _xs = Array.build(fn(b) => {\n  let r = { b: b }\n  (r.b).push(1)\n  (r.b).push(2)\n})`],
     ["h-dot-push-bad", `let _xs = Array.build(fn(b) => {\n  let h = H { b: b }\n  h.b.push(1)\n  h.b.push("boo")\n})`],
     ["h-dot-push-ok", `let _xs = Array.build(fn(b) => {\n  let h = H { b: b }\n  h.b.push(1)\n  h.b.push(2)\n})`],
-    ["b-len-ok", `let _xs = Array.build(fn(b) => {\n  b.push(1)\n  let _n: Int = b.len()\n  ()\n})`],
-    ["rb-len-ok", `let _xs = Array.build(fn(b) => {\n  let r = { b: b }\n  (r.b).push(1)\n  let _n: Int = (r.b).len()\n  ()\n})`],
+    ["b-len-ok", `let _xs = Array.build(fn(b) => {\n  b.push(1)\n  let _n: Int = b.len\n  ()\n})`],
+    ["rb-len-ok", `let _xs = Array.build(fn(b) => {\n  let r = { b: b }\n  (r.b).push(1)\n  let _n: Int = (r.b).len\n  ()\n})`],
     ["ab-len-int-bad", `let _n = ArrayBuilder.len(42)`],
     ["ab-push-lbl-bad", `let _xs = Array.build(fn(b) => ArrayBuilder.push(b, item: 1))`],
     ["ret-inner-escape-bad", `let _xs = Array.build(fn(outer) => {\n  let _ys = Array.build(fn(inner) => ArrayBuilder.push(outer, inner))\n  ()\n})`],
@@ -729,6 +729,106 @@ async function runBuilderAliasMatrix(
   return { total: active.length, failures };
 }
 
+// =========================================================================
+// Matrix 4: Commit 86 Runtime Matrix (builder methods, R1/R2/R4/R5, 2-field records)
+// =========================================================================
+function buildCommit86Matrix(): MatrixModule[] {
+  const HDR = [
+    `level L1`,
+    `realm shared`,
+    `import Core.Array`,
+    `import Core.ArrayBuilder`,
+    `pub domain D = Int in 0..=10`,
+    `pub error E = | Boom`,
+    `fn id(v: a) -> a = v`,
+    `fn mk(n: Int) -> { a: Int, b: Int } fails { E } = { if n > 0 { fail E.Boom } else { { a: 1, b: 2 } } }`,
+    `fn h_ret_rec2(q: D, n: Int) -> { g: (D, Int), h: Int } = { g: (q + q, 1 / (n - n)), h: 1 }`,
+  ].join("\n");
+
+  const fns: MatrixFn[] = [
+    // Astra P0 #2: builder `b.len` property, first-class `b.push`, piped `b.push()`.
+    { id: "m4/builder/b-len-prop", fnName: "c_01", arg: 6, srcBody: `pub export fn c_01(n: Int) -> Int = {\n  let xs = Array.build(fn(b) => {\n    b.push(b.len)\n  })\n  Array.get(xs, 0)\n}` },
+    { id: "m4/builder/rb-len-prop", fnName: "c_02", arg: 6, srcBody: `pub export fn c_02(n: Int) -> Int = {\n  let xs = Array.build(fn(b) => {\n    let r = { b: b }\n    (r.b).push((r.b).len)\n  })\n  Array.get(xs, 0)\n}` },
+    { id: "m4/builder/let-put-b-push", fnName: "c_03", arg: 6, srcBody: `pub export fn c_03(n: Int) -> Int = {\n  let xs: Array(Int) = Array.build(fn(b) => {\n    let put = b.push\n    put(n)\n  })\n  Array.get(xs, 0)\n}` },
+    { id: "m4/builder/let-put-dom-oob", fnName: "c_04", arg: 6, srcBody: `pub export fn c_04(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _xs: Array(D) = Array.build(fn(b) => {\n    let put = b.push\n    put(q + q)\n  })\n  7\n}` },
+    { id: "m4/builder/pipe-b-push", fnName: "c_05", arg: 6, srcBody: `pub export fn c_05(n: Int) -> Int = {\n  let xs: Array(Int) = Array.build(fn(b) => {\n    n |> b.push()\n  })\n  Array.get(xs, 0)\n}` },
+    { id: "m4/builder/pipe-b-push-dom-oob", fnName: "c_06", arg: 6, srcBody: `pub export fn c_06(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _xs: Array(D) = Array.build(fn(b) => {\n    (q + q) |> b.push()\n  })\n  7\n}` },
+    // Opus R4: field-widening record spread inside `k.push`/`ArrayBuilder.push` with `if`/`match`.
+    { id: "m4/r4/k-push-if-widen", fnName: "c_07", arg: 6, srcBody: `pub export fn c_07(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let y: Array({ a: Int, b: Int }) = Array.build(fn(k) => k.push(if n > 0 { { ..r, a: 99 } } else { { a: 1, b: 2 } }))\n  Array.get(y, 0).a\n}` },
+    { id: "m4/r4/k-push-match-widen", fnName: "c_08", arg: 6, srcBody: `pub export fn c_08(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let y: Array({ a: Int, b: Int }) = Array.build(fn(k) => k.push(match n { 0 => { a: 1, b: 2 }, _ => { ..r, a: 99 }, }))\n  Array.get(y, 0).a\n}` },
+    { id: "m4/r4/ab-push-if-widen", fnName: "c_09", arg: 6, srcBody: `pub export fn c_09(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let y: Array({ a: Int, b: Int }) = Array.build(fn(k) => ArrayBuilder.push(k, if n > 0 { { ..r, a: 99 } } else { { a: 1, b: 2 } }))\n  Array.get(y, 0).a\n}` },
+    // Opus R5: field-widening record spread inside `try/catch` in 2-field records & arrays.
+    { id: "m4/r5/rec-try-catch-widen", fnName: "c_10", arg: 6, srcBody: `pub export fn c_10(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let y: { g: { a: Int, b: Int }, h: Int } = { g: try { mk(n: n)? } catch { Boom => { ..r, a: 99 }, }, h: 1 }\n  y.g.a\n}` },
+    { id: "m4/r5/arr-rec-try-catch-widen", fnName: "c_11", arg: 6, srcBody: `pub export fn c_11(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let ys: Array({ g: { a: Int, b: Int }, h: Int }) = [{ g: try { mk(n: n)? } catch { Boom => { ..r, a: 99 }, }, h: 1 }]\n  Array.get(ys, 0).g.a\n}` },
+    // Opus Small Gap #1: 2-field non-spread records `{ g: (q + q, Z), h: 1 }`.
+    { id: "m4/gap1/rec2-let", fnName: "c_12", arg: 6, srcBody: `pub export fn c_12(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _x: { g: (D, Int), h: Int } = { g: (q + q, 1 / (n - n)), h: 1 }\n  7\n}` },
+    { id: "m4/gap1/rec2-tup", fnName: "c_13", arg: 6, srcBody: `pub export fn c_13(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _x: ({ g: (D, Int), h: Int }, Int) = ({ g: (q + q, 1 / (n - n)), h: 1 }, 2)\n  7\n}` },
+    { id: "m4/gap1/rec2-arr", fnName: "c_14", arg: 6, srcBody: `pub export fn c_14(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _x: Array({ g: (D, Int), h: Int }) = [{ g: (q + q, 1 / (n - n)), h: 1 }]\n  7\n}` },
+    { id: "m4/gap1/rec2-if", fnName: "c_15", arg: 6, srcBody: `pub export fn c_15(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _x: { g: (D, Int), h: Int } = if n > 0 { { g: (q + q, 1 / (n - n)), h: 1 } } else { { g: (q, 0), h: 2 } }\n  7\n}` },
+    { id: "m4/gap1/rec2-match", fnName: "c_16", arg: 6, srcBody: `pub export fn c_16(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _x: { g: (D, Int), h: Int } = match n { 0 => { g: (q, 0), h: 2 }, _ => { g: (q + q, 1 / (n - n)), h: 1 }, }\n  7\n}` },
+    { id: "m4/gap1/rec2-ret", fnName: "c_17", arg: 6, srcBody: `pub export fn c_17(n: Int) -> Int = {\n  let _x = h_ret_rec2(q: D.from_int(n), n: n)\n  7\n}` },
+    // Opus R1 & R2: `Array.fold` under `id`, `if`, and `match` (direct & piped).
+    { id: "m4/r1/id-fold-dir", fnName: "c_18", arg: 6, srcBody: `pub export fn c_18(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _d: D = id(v: Array.fold([1, 2], init: q + q, step: fn(ac, x) => q))\n  61\n}` },
+    { id: "m4/r1/id-fold-pipe", fnName: "c_19", arg: 6, srcBody: `pub export fn c_19(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _d: D = id(v: [1, 2] |> Array.fold(init: q + q, step: fn(ac, x) => q))\n  61\n}` },
+    { id: "m4/r2/match-pipe-fold-spread", fnName: "c_20", arg: 6, srcBody: `pub export fn c_20(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let _y = match n { 0 => r, _ => [1] |> Array.fold(init: { ..r, a: q + q }, step: fn(ac, x) => r), }\n  6\n}` },
+    { id: "m4/r2/if-pipe-fold-widen", fnName: "c_21", arg: 6, srcBody: `pub export fn c_21(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let _y = if n < 0 { { a: 1, b: 2 } } else { [1] |> Array.fold(init: { ..r, a: 99 }, step: fn(ac, x) => { a: 1, b: 2 }) }\n  6\n}` },
+    { id: "m4/r2/match-dir-fold-spread", fnName: "c_22", arg: 6, srcBody: `pub export fn c_22(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let _y = match n { 0 => r, _ => Array.fold([1], init: { ..r, a: q + q }, step: fn(ac, x) => r), }\n  6\n}` },
+  ];
+  return [{ modName: "DM4_C86", header: HDR, fns }];
+}
+
+// =========================================================================
+// Matrix 5: Equality Narrowing & Constructor Disambiguation (`Astra P0 #1`)
+// =========================================================================
+function buildEqualityMatrix(): MatrixModule[] {
+  const HDR = [
+    `level L1`,
+    `realm shared`,
+    `import Core.Array`,
+    `pub domain D = Int in 0..=10`,
+    `pub type A = | Mk(Int) | Z`,
+    `pub type B = | Mk(Int) | Z`,
+    `fn id(v: a) -> a = v`,
+  ].join("\n");
+
+  const pairs: Array<[string, string, string]> = [
+    ["arr-qq", "[q]", "[q + q]"],
+    ["arr-id-qq", "[q]", "id(v: [q + q])"],
+    ["arr-arrget-qq", "[q]", "Array.get([[q + q]], 0)"],
+    ["arr-if-qq", "[q]", "if n > 0 { [q + q] } else { [q] }"],
+    ["tup-qq", "(q, n)", "(q + q, n)"],
+    ["tup-id-qq", "(q, n)", "id(v: (q + q, n))"],
+    ["tup-arrget-qq", "(q, n)", "Array.get([(q + q, n)], 0)"],
+    ["rec-qq", "{ a: q }", "{ a: q + q }"],
+    ["rec-id-qq", "{ a: q }", "id(v: { a: q + q })"],
+    ["rec-spread-qq", "{ a: q, b: 1 }", "{ ..r, a: q + q }"],
+    ["rec-id-spread-qq", "{ a: q, b: 1 }", "id(v: { ..r, a: q + q })"],
+    ["adt-mk", "B.Mk(n)", "Mk(n)"],
+    ["adt-z", "B.Z", "Z"],
+    ["arr-adt-z", "[B.Z]", "[Z]"],
+    ["tup-adt-z", "(B.Z, 1)", "(Z, 1)"],
+    ["rec-adt-mk", "{ a: B.Mk(n) }", "{ a: Mk(n) }"],
+    ["rec-adt-z", "{ a: B.Z }", "{ a: Z }"],
+  ];
+
+  const fns: MatrixFn[] = [];
+  let idx = 0;
+  for (const op of ["==", "!="]) {
+    const opTag = op === "==" ? "eq" : "neq";
+    for (const [name, lhs, rhs] of pairs) {
+      idx++;
+      const fnName = `e_${idx}`;
+      fns.push({
+        id: `m5/${opTag}/${name}`,
+        fnName,
+        arg: 6,
+        srcBody: `pub export fn ${fnName}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  if (${lhs} ${op} ${rhs}) { 1 } else { 7 }\n}`,
+      });
+    }
+  }
+  return [{ modName: "DM5_EQ", header: HDR, fns }];
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   let binPath: string | null = null;
@@ -751,16 +851,20 @@ async function main(): Promise<void> {
     const m1 = await runRuntimeMatrix(binPath, "matrix1/ctx-shape", buildContextShapeMatrix(), filter);
     const m2 = await runRuntimeMatrix(binPath, "matrix2/opaque", buildOpaqueMatrix(), filter);
     const m3 = await runBuilderAliasMatrix(binPath, filter);
+    const m4 = await runRuntimeMatrix(binPath, "matrix4/c86-runtime", buildCommit86Matrix(), filter);
+    const m5 = await runRuntimeMatrix(binPath, "matrix5/equality", buildEqualityMatrix(), filter);
 
     const elapsedMs = Number((performance.now() - started).toFixed(1));
-    const totalFailures = m1.failures.length + m2.failures.length + m3.failures.length;
+    const totalFailures = m1.failures.length + m2.failures.length + m3.failures.length + m4.failures.length + m5.failures.length;
     const summary = {
       status: totalFailures === 0 ? "PASS" : "FAIL",
       runtime: typeof Bun !== "undefined" ? `bun-${Bun.version}` : `node-${process.version}`,
       matrix1: { checks: m1.total, oracleRejected: m1.oracleRejected, failures: m1.failures.length },
       matrix2: { checks: m2.total, oracleRejected: m2.oracleRejected, failures: m2.failures.length },
       matrix3: { checks: m3.total, failures: m3.failures.length },
-      totalChecks: m1.total + m2.total + m3.total,
+      matrix4: { checks: m4.total, oracleRejected: m4.oracleRejected, failures: m4.failures.length },
+      matrix5: { checks: m5.total, oracleRejected: m5.oracleRejected, failures: m5.failures.length },
+      totalChecks: m1.total + m2.total + m3.total + m4.total + m5.total,
       totalFailures,
       elapsedMs,
     };

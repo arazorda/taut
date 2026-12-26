@@ -8277,6 +8277,265 @@ pub export fn wrap(n: Int) -> Array(Int) = { [n] |> Array.map(fn(x) => x + 1) }
 `),
     { ok: false, code: "UnknownConstructor" },
   );
+  // --- 70. Commit 86 #1276 Neon XHigh C2-C6 ---
+  add(
+    "region/c86-neon-c4-oneb-escape-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+pub opaque type OneB = ArrayBuilder(Int)
+pub export fn wrap() -> Array(OneB) = {
+  Array.build(fn(outer) => {
+    let _ys = Array.build(fn(inner) => {
+      let t: OneB = inner
+      outer.push(t)
+    })
+    ()
+  })
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "region/c86-neon-c4-oneb-join-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+pub opaque type OneB = ArrayBuilder(Int)
+pub export fn wrap(n: Int) -> Array(Int) = {
+  Array.build(fn(b1) => {
+    let _y = Array.build(fn(b2) => {
+      let o1: OneB = b1
+      let o2: OneB = b2
+      let _j = if n > 0 { o1 } else { o2 }
+      ()
+    })
+    ()
+  })
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "region/c86-neon-c4-twob-escape-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+pub opaque type TwoB = (ArrayBuilder(Int), ArrayBuilder(Int))
+pub export fn wrap() -> Array(TwoB) = {
+  Array.build(fn(outer) => {
+    let _ys = Array.build(fn(inner) => {
+      let t: TwoB = (outer, inner)
+      outer.push(t)
+    })
+    ()
+  })
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c86-neon-c5-arr-push-d-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn wrap(q: D) -> Array(D) = {
+  let fp: fn(Array(D), D) -> Array(D) = Array.push
+  fp([q], q + q)
+}
+`),
+    { ok: true },
+  );
+  add(
+    "core/c86-neon-c5-core-arr-len-ok",
+    "core",
+    wrapMod(`
+import Core.Array
+pub export fn wrap() -> Int = {
+  let fl: fn(Array(Int)) -> Int = Core.Array.len
+  fl([1, 2])
+}
+`),
+    { ok: true },
+  );
+  add(
+    "core/c86-neon-c5-arr-map-tup-ok",
+    "core",
+    wrapMod(`
+import Core.Array
+pub export fn wrap() -> Array((Int, Int)) = {
+  let fm: fn(Array((Int, Int)), fn((Int, Int)) -> (Int, Int)) -> Array((Int, Int)) = Array.map
+  fm([(1, 2)], fn(p) => p)
+}
+`),
+    { ok: true },
+  );
+  // --- 71. Commit 86 #1280 Astra & #1283 Opus ---
+  add(
+    "region/c86-astra-err-rec-leak-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+import Core.ArrayBuilder
+pub error E = | Leak { b: ArrayBuilder(E) }
+pub export fn wrap() -> Array(E) = {
+  Array.build(fn(b) => { ArrayBuilder.push(b, Leak { b: b }) })
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "region/c86-astra-err-tup-leak-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+import Core.ArrayBuilder
+pub error E = | Leak(ArrayBuilder(E))
+pub export fn wrap() -> Array(E) = {
+  Array.build(fn(b) => { ArrayBuilder.push(b, Leak(b)) })
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "region/c86-astra-b-props-ok",
+    "region",
+    wrapMod(`
+import Core.Array
+pub export fn wrap(n: Int) -> Array(Int) = {
+  Array.build(fn(b) => {
+    b.push(b.len)
+    let put = b.push
+    put(n)
+    n |> b.push()
+  })
+}
+`),
+    { ok: true },
+  );
+  add(
+    "region/c86-astra-b-let-put-bad-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+pub export fn wrap() -> Array(Int) = {
+  Array.build(fn(b) => {
+    let put = b.push
+    put("s")
+    b.push(1)
+  })
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "region/c86-astra-b-push-labeled-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+pub export fn wrap(n: Int) -> Array(Int) = {
+  Array.build(fn(b) => { b.push(item: n) })
+}
+`),
+    { ok: false, code: "ArityMismatch" },
+  );
+  add(
+    "core/c86-astra-pipe-map-len-ok",
+    "core",
+    wrapMod(`
+import Core.Array
+pub export fn wrap(n: Int) -> Array(Int) = { [[n]] |> Array.map(Array.len) }
+`),
+    { ok: true },
+  );
+  add(
+    "core/c86-astra-let-contains-ok",
+    "core",
+    wrapMod(`
+import Core.Array
+pub export fn wrap(n: Int) -> Bool = {
+  let c: fn(Array(Int), Int) -> Bool = Array.contains
+  c([n], n)
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c86-astra-dmul-arr-get-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+import Core.Decimal
+pub domain D = Int in 0..=10
+pub export fn wrap(q: D) -> Int = {
+  let _x = Decimal.mul_int(1.00d, Array.get([q], 0))
+  0
+}
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "domain/c86-astra-dmul-pipe-id-reject",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+pub domain D = Int in 0..=10
+pub fn id(v: a) -> a = { v }
+pub export fn wrap(q: D) -> Int = {
+  let _x = 1.00d |> Decimal.mul_int(id(v: q))
+  0
+}
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "core/c86-opus-pipe-no-dec-reject",
+    "core",
+    wrapMod(`
+pub export fn wrap(n: Int) -> Int = {
+  let _x = 1.00d |> Decimal.mul_int(n)
+  0
+}
+`),
+    { ok: false, code: "UnknownConstructor" },
+  );
+  add(
+    "core/c86-astra-pipe-no-arr-push-reject",
+    "core",
+    wrapMod(`
+pub export fn wrap(n: Int) -> Array(Int) = { [n] |> Core.Array.push(value: n) }
+`),
+    { ok: false, code: "UnknownConstructor" },
+  );
+  add(
+    "domain/c86-astra-mix-op-dom-map-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain D = Int in 0..=10
+pub opaque type Pos = Int invariant self > 0
+pub fn id(v: a) -> a = { v }
+pub export fn wrap(n: Int, p: Pos, q: D) -> Array({ x: Int, d: D }) = {
+  id(v: Array.map([n], fn(i) => { x: p, d: q }))
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c86-opus-r2-pipe-fold-match-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int, q: D) -> Int = {
+  let r = { a: q, b: 1 }
+  let _y = match n { 0 => r, _ => [1] |> Array.fold(init: { ..r, a: q + q }, step: fn(ac, x) => r), }
+  6
+}
+`),
+    { ok: true },
+  );
   add(
     "domain/c84-c83-9-id-if-pos-int-reject",
     "domain",
