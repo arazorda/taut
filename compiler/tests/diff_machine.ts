@@ -380,6 +380,43 @@ pub export machine Counter {
     const decTsc = spawnSync(tscBin, ["--noEmit", "--strict", "--module", "nodenext", "--moduleResolution", "nodenext", "--target", "es2022", join(decDir, "use_dec.ts")], { encoding: "utf8" });
     assert(decTsc.status === 0, `Decimal53 cmd tsc --strict failed:\n${decTsc.stdout}\n${decTsc.stderr}`);
 
+    // Commit 109 regression: Decimal53(2) STATE must NOT be wrapped in Readonly<...> (TS2322 fix)
+    const dstDir = join(dir, "dec_state_mach");
+    const dstOut = join(dir, "dec_state_out");
+    mkdirSync(join(dstDir, "src/Dec"), { recursive: true });
+    mkdirSync(dstOut, { recursive: true });
+    writeFileSync(
+      join(dstDir, "src/Dec/Balance.tt"),
+      `module Dec.Balance
+level L3
+realm shared
+pub type Msg = | Deposit(Decimal53(2))
+fn b_init() -> (Decimal53(2), Array(Int)) = (0.00d, [])
+fn b_update(s: Decimal53(2), m: Msg) -> (Decimal53(2), Array(Int)) = match m {
+  Deposit(amt) => (s + amt, []),
+}
+pub export machine Wallet {
+  state: Decimal53(2),
+  msg: Msg,
+  cmd: Int,
+  init: b_init,
+  update: b_update,
+}
+`,
+    );
+    const dstBld = spawnSync(binPath, ["build", "--js", "--no-cache", "--out", dstOut, dstDir], { encoding: "utf8" });
+    assert(dstBld.status === 0, `Decimal53 state machine build failed: ${dstBld.stderr || dstBld.stdout}`);
+    const dstDts = readFileSync(join(dstOut, "Dec.Balance.d.ts"), "utf8");
+    assert(!dstDts.includes("Readonly<string"), `Decimal53 state must not be wrapped in Readonly<...>:\n${dstDts}`);
+    writeFileSync(join(dstOut, "package.json"), JSON.stringify({ type: "module" }));
+    writeFileSync(join(dstDir, "package.json"), JSON.stringify({ type: "module" }));
+    writeFileSync(
+      join(dstDir, "use_wallet.ts"),
+      `import { createWallet } from "./../dec_state_out/Dec.Balance.mjs";\nconst w = createWallet();\nconst s: string = w.getSnapshot();\nconst srv: string = w.getServerSnapshot();\nconst r = w.dispatch({ tag: "Deposit", value: "1.25" });\nif (r.ok) { const next: string = r.value.state; void next; }\nvoid s;\nvoid srv;\n`,
+    );
+    const dstTsc = spawnSync(tscBin, ["--noEmit", "--strict", "--module", "nodenext", "--moduleResolution", "nodenext", "--target", "es2022", join(dstDir, "use_wallet.ts")], { encoding: "utf8" });
+    assert(dstTsc.status === 0, `Decimal53 state tsc --strict failed:\n${dstTsc.stdout}\n${dstTsc.stderr}`);
+
     // Commit 108 regression: imported state/msg/cmd `.d.ts` (Pass 2b scans m.machine_ids, no `unknown` erasure)
     const impDir = join(dir, "imp_mach");
     const impOut = join(dir, "imp_out");

@@ -1891,3 +1891,294 @@ pub fn make_r(x: Int, y: Int) -> R
         assert mrep.killed >= 2u64
     }
 }
+
+test "verify_c109_fail_prop_neg_dec_round_and_callbacks" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let opts = VerifyOptions.default()
+
+        // 1. Uniform `is_fail`/`may_fail` propagation (incl. `let _ = if ... { fail }`, valid no-double-wrap `if/else`)
+        let fp_src = r#"module C109.FailProp
+level L3
+realm shared
+pub error E = | Boom
+pub fn valid_branch(x: Int) -> Int fails E
+  ensures match outcome { Ok(r) => x != 0 && r == 1, Fail(_) => x == 0 }
+= if x == 0 { fail Boom } else { 1 }
+pub fn let_fail_drop(x: Int) -> Int fails E
+  ensures match outcome { Ok(r) => x != 0 && r == 7, Fail(_) => x == 0 }
+= {
+  let _ = if x == 0 { fail Boom } else { 0 }
+  7
+}
+pub fn let_fail_bug(x: Int) -> Int fails E
+  ensures match outcome { Ok(_) => true, Fail(_) => false }
+= {
+  let _ = if x == 0 { fail Boom } else { 0 }
+  7
+}
+pub fn match_fail_bug(x: Int) -> Int fails E
+  ensures match outcome { Ok(_) => true, Fail(_) => false }
+= {
+  match x {
+    0 => fail Boom,
+    _ => 1,
+  }
+}
+pub fn if_cond_fail_bug(x: Int) -> Int fails E
+  ensures match outcome { Ok(_) => true, Fail(_) => false }
+= {
+  if ({
+    if x > 0 { fail Boom }
+    true
+  }) { () }
+  42
+}
+pub fn match_arm_may_fail_bug(x: Int, y: Int) -> Int fails E
+  ensures match outcome { Ok(_) => true, Fail(_) => false }
+= {
+  match x {
+    0 => {
+      if y > 0 { fail Boom }
+      ()
+    },
+    _ => (),
+  }
+  42
+}
+"#
+        let r_fp = verify_source("src/C109/FailProp.tt", fp_src, opts)?
+        if r_fp.functions.len() == 0u64 {
+            assert r_fp.z3_version == ""
+        }
+        assert r_fp.functions.len() == 6u64
+        assert test_fn_status(r_fp.functions.view_of(), "valid_branch") is EvidenceStatus.Proved
+        assert test_fn_status(r_fp.functions.view_of(), "let_fail_drop") is EvidenceStatus.Proved
+        assert test_fn_status(r_fp.functions.view_of(), "let_fail_bug") is EvidenceStatus.Refuted
+        assert test_fn_status(r_fp.functions.view_of(), "match_fail_bug") is EvidenceStatus.Refuted
+        assert test_fn_status(r_fp.functions.view_of(), "if_cond_fail_bug") is EvidenceStatus.Refuted
+        assert test_fn_status(r_fp.functions.view_of(), "match_arm_may_fail_bug") is EvidenceStatus.Refuted
+
+        // 2. Negated decimal literal preserves scale (`-0.03d`) & dynamic rounding mode fails closed (`Unknown`)
+        let dec_src = r#"module C109.NegDec
+level L3
+realm shared
+import Core.Decimal
+pub fn neg_mul() -> Decimal53(2)
+  ensures match outcome { Ok(r) => r == -0.02d, Fail(_) => false }
+= Decimal.mul(-0.03d, 0.50d, to: 2, round: Floor)
+pub fn dyn_round(a: Decimal53(2), b: Decimal53(2), rm: RoundingMode) -> Decimal53(2)
+  requires a >= 0.00d
+  requires a <= 10.00d
+  requires b >= 0.00d
+  requires b <= 10.00d
+= Decimal.mul(a, b, to: 2, round: rm)
+"#
+        let r_dc = verify_source("src/C109/NegDec.tt", dec_src, opts)?
+        assert r_dc.functions.len() == 2u64
+        let nms = test_fn_status(r_dc.functions.view_of(), "neg_mul")
+        assert EvidenceStatus.as_str(nms) == "Proved"
+        let dr_s = test_fn_status(r_dc.functions.view_of(), "dyn_round")
+        assert EvidenceStatus.as_str(dr_s) == "Unknown"
+
+        // 3. `sum_by` distinct callbacks (`p.0` vs `p.1`) never collide; `prefix_sum_by` bounds WD
+        let cb_src = r#"module C109.SumCb
+level L3
+realm shared
+import Core.Array
+pub fn sum_bad_idx(xs: Array(Int)) -> Int
+  ensures match outcome { Ok(r) => r == Array.prefix_sum_by(xs, Array.len(xs) + 1, fn(x) => x), Fail(_) => false }
+= 0
+pub fn cb_dist(xs: Array((Int, Int))) -> Int
+  requires Array.len(xs) == 0
+  ensures match outcome { Ok(_) => Array.sum_by(xs, fn(p) => p.0) == Array.sum_by(xs, fn(p) => p.1), Fail(_) => false }
+= 0
+"#
+        let r_cb = verify_source("src/C109/SumCb.tt", cb_src, opts)?
+        assert r_cb.functions.len() == 2u64
+        assert test_fn_status(r_cb.functions.view_of(), "sum_bad_idx") is EvidenceStatus.Refuted
+    }
+}
+
+test "verify_c109_scoping_narrowing_sccs_and_machines" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let opts = VerifyOptions.default()
+
+        // 1. Discarded annotated `let _: Small = x + 1`, `Array.push` element narrowing, `Domain` invariant, `from_int` in `ensures`
+        let nar_src = r#"module C109.Narrow
+level L3
+realm shared
+import Core.Array
+pub domain Small = Int in 0..=10
+pub domain Even = Int in 0..=10 invariant self % 2 == 0
+pub fn disc_let(x: Small) -> Int
+= {
+  let _: Small = x + 1
+  0
+}
+pub fn push_bad(xs: Array(Small), x: Small) -> Array(Small)
+  requires Array.len(xs) < Array.MAX_LEN
+= Array.push(xs, value: x + 1)
+pub fn even_bad() -> Even = Even.from_int(3)
+pub fn ensures_cast_bad() -> Int
+  ensures match outcome { Ok(_) => Small.from_int(12) == 12, Fail(_) => false }
+= 0
+"#
+        let r_nar = verify_source("src/C109/Narrow.tt", nar_src, opts)?
+        if r_nar.functions.len() == 0u64 {
+            assert r_nar.z3_version == ""
+        }
+        assert r_nar.functions.len() == 4u64
+        let dl_s = test_fn_status(r_nar.functions.view_of(), "disc_let")
+        assert EvidenceStatus.as_str(dl_s) == "Refuted"
+        assert test_fn_status(r_nar.functions.view_of(), "push_bad") is EvidenceStatus.Refuted
+        assert test_fn_status(r_nar.functions.view_of(), "even_bad") is EvidenceStatus.Refuted
+        assert test_fn_status(r_nar.functions.view_of(), "ensures_cast_bad") is EvidenceStatus.Refuted
+
+        // 2. Two modules defining same bare `Small` do NOT collide via `get_domain_const` or `find_type_decl_invariants`!
+        let mod_a = r#"module C109.ModA
+level L3
+realm shared
+pub domain Small = Int in 1..=5
+pub fn max_a() -> Small
+  ensures match outcome { Ok(r) => r == 5, Fail(_) => false }
+= Small.max
+"#
+        let mod_b = r#"module C109.ModB
+level L3
+realm shared
+pub domain Small = Int in 1..=100
+pub fn max_b() -> Small
+  ensures match outcome { Ok(r) => r == 100, Fail(_) => false }
+= Small.max
+"#
+        let ps: Vec<str> = Vec.new(); ps.push("src/C109/ModA.tt"); ps.push("src/C109/ModB.tt")
+        let cs: Vec<str> = Vec.new(); cs.push(mod_a); cs.push(mod_b)
+        let r_ab = verify_project(ps, cs, opts)?
+        if !r_ab.all_proved {
+            assert r_ab.z3_version == ""
+        }
+        assert r_ab.all_proved
+
+        // 3. `TopDecl.Machine` `init: 1 / 0` fails verification!
+        let bad_mach = r#"module C109.BadMach
+level L3
+realm shared
+pub type Msg = | Ping
+pub fn upd(s: Int, m: Msg) -> (Int, Array(Msg)) = (s, [])
+pub export machine M {
+  state: Int,
+  msg: Msg,
+  cmd: Msg,
+  init: 1 / 0,
+  update: upd,
+}
+"#
+        let r_bm = verify_source("src/C109/BadMach.tt", bad_mach, opts)?
+        assert !r_bm.all_proved
+    }
+}
+
+test "verify_c109_lockfile_audit_diff_and_mutate_unspaced" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let opts = VerifyOptions.default()
+
+        // 1. Foreign npm package change (`"foo"` -> `"bar"`) on 0-pub-fn module BLOCKED!
+        let fk_old = r#"module C109.FfiPkg
+level L3
+realm server
+foreign npm "foo" as Pkg
+foreign fn Pkg.work(a: Int) -> Int access read idempotent true
+"#
+        let fk_new = r#"module C109.FfiPkg
+level L3
+realm server
+foreign npm "bar" as Pkg
+foreign fn Pkg.work(a: Int) -> Int access read idempotent true
+"#
+        let rfo = verify_source("src/C109/FfiPkg.tt", fk_old, opts)?
+        let rfn = verify_source("src/C109/FfiPkg.tt", fk_new, opts)?
+        let d_fk = diff_source_contracts("src/C109/FfiPkg.tt", fk_old, rfo, "src/C109/FfiPkg.tt", fk_new, rfn, opts)?
+        assert !d_fk.approved
+
+        // 2. 0-pub-fn `L2 -> L3` level change BLOCKED!
+        let l_old = "module C109.Lvl\nlevel L2\nrealm shared\n"
+        let l_new = "module C109.Lvl\nlevel L3\nrealm shared\n"
+        let rlo = verify_source("src/C109/Lvl.tt", l_old, opts)?
+        let rln = verify_source("src/C109/Lvl.tt", l_new, opts)?
+        let d_lv = diff_source_contracts("src/C109/Lvl.tt", l_old, rlo, "src/C109/Lvl.tt", l_new, rln, opts)?
+        assert !d_lv.approved
+
+        // 3. Transitive `body_hash` (`f -> g -> h`, edit `h`) detects change while keeping `contract_hash` stable!
+        let tr_old = r#"module C109.Trans
+level L3
+realm shared
+fn h(x: Int) -> Int = x + 1
+fn g(x: Int) -> Int = h(x: x)
+pub fn f(x: Int) -> Int
+  requires x >= 0
+  requires x < 100
+  ensures match outcome { Ok(r) => r >= x, Fail(_) => false }
+= g(x: x)
+"#
+        let tr_new = r#"module C109.Trans
+level L3
+realm shared
+fn h(x: Int) -> Int = x + 2
+fn g(x: Int) -> Int = h(x: x)
+pub fn f(x: Int) -> Int
+  requires x >= 0
+  requires x < 100
+  ensures match outcome { Ok(r) => r >= x, Fail(_) => false }
+= g(x: x)
+"#
+        let rto = verify_source("src/C109/Trans.tt", tr_old, opts)?
+        let rtn = verify_source("src/C109/Trans.tt", tr_new, opts)?
+        let lf_o = build_lockfile_from_source("src/C109/Trans.tt", tr_old, rto)
+        let lf_n = build_lockfile_from_source("src/C109/Trans.tt", tr_new, rtn)
+        assert lf_o.modules[0u64].functions[0u64].body_hash != lf_n.modules[0u64].functions[0u64].body_hash
+        assert lf_o.modules[0u64].functions[0u64].contract_hash == lf_n.modules[0u64].functions[0u64].contract_hash
+
+        // 4. Unspaced operators in `mutate.blood`: `R { a: x+1, b: y+1 }` emits 2 `ArithmeticFlip` mutants and skips `=>`/`->`/`..`/comments/strings!
+        let unsp_src = r#"module C109.UnspMut
+level L3
+realm shared
+pub struct R { a: Int, b: Int }
+pub fn make_r(x: Int, y: Int) -> R
+  requires x >= 0
+  requires x <= 10
+  requires y >= 0
+  requires y <= 10
+  ensures match outcome { Ok(r) => r.a == x+1 && r.b == y+1, Fail(_) => false }
+= {
+  // ignored + comment - here
+  R { a: x+1, b: y+1 }
+}
+"#
+        let muts = generate_source_mutants(unsp_src, 20u64)
+        let acnt: u64 = 0u64
+        let mi: u64 = 0u64
+        while mi < muts.len() {
+            if muts[mi].kind == "ArithmeticFlip" { acnt = acnt + 1u64 }
+            mi = mi + 1u64
+        }
+        assert acnt == 2u64
+
+        // 5. Weak-spec `R { a: x + 1, b: y }` (`ensures r.a == x + 1` only) MUST have a surviving mutant (`kill_rate_pct < 100`)!
+        let weak_r_src = r#"module C109.WeakRec
+level L3
+realm shared
+pub struct R { a: Int, b: Int }
+pub fn make_weak(x: Int, y: Int) -> R
+  requires x >= 0
+  requires x <= 10
+  requires y >= 0
+  requires y <= 10
+  ensures match outcome { Ok(r) => r.a == x + 1, Fail(_) => false }
+= R { a: x + 1, b: y }
+"#
+        let wrep = mutate_spec_source("src/C109/WeakRec.tt", weak_r_src, opts, 20u64)?
+        assert wrep.total >= 2u64
+        assert wrep.survived >= 1u64
+        assert wrep.kill_rate_pct < 100u64
+    }
+}

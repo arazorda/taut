@@ -413,6 +413,92 @@ pub fn canon_lock_expr(ast: taut_syntax.Ast, expr_id: u32) -> str {
     }
 }
 
+priv fn canon_lock_type(ast: taut_syntax.Ast, ty_id: u32) -> str {
+    if ty_id == taut_syntax.NO_ID || ty_id.to_u64() >= ast.types.len() { return "" }
+    match ast.types[ty_id.to_u64()].kind {
+        taut_syntax.TypeKind.Named { path, args } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str(ast.path_str(path))
+            if args.len > 0u32 {
+                b.push_byte(40u8)
+                let i: u32 = 0u32
+                while i < args.len {
+                    if i > 0u32 { b.push_byte(44u8) }
+                    let a = ast.type_args[(args.start + i).to_u64()]
+                    if a.is_int { b.push_str(a.int_raw) } else { b.push_str(canon_lock_type(ast, a.ty)) }
+                    i = i + 1u32
+                }
+                b.push_byte(41u8)
+            }
+            try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "" }
+        },
+        taut_syntax.TypeKind.Var { name } => ast.idents[name.to_u64()].name.clone(),
+        taut_syntax.TypeKind.Tuple { elems } => {
+            let b = std.bytes.Bytes.new()
+            b.push_byte(40u8)
+            let i: u32 = 0u32
+            while i < elems.len {
+                if i > 0u32 { b.push_byte(44u8) }
+                b.push_str(canon_lock_type(ast, ast.id_pool[(elems.start + i).to_u64()]))
+                i = i + 1u32
+            }
+            b.push_byte(41u8)
+            try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "" }
+        },
+        taut_syntax.TypeKind.Record { fields } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("{")
+            let i: u32 = 0u32
+            while i < fields.len {
+                if i > 0u32 { b.push_byte(44u8) }
+                let fd = ast.field_decls[(fields.start + i).to_u64()]
+                b.push_str(ast.idents[fd.name.to_u64()].name)
+                b.push_byte(58u8)
+                b.push_str(canon_lock_type(ast, fd.ty))
+                i = i + 1u32
+            }
+            b.push_str("}")
+            try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "" }
+        },
+        taut_syntax.TypeKind.FnTy { params, ret, .. } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("fn(")
+            let i: u32 = 0u32
+            while i < params.len {
+                if i > 0u32 { b.push_byte(44u8) }
+                b.push_str(canon_lock_type(ast, ast.id_pool[(params.start + i).to_u64()]))
+                i = i + 1u32
+            }
+            b.push_str(")->")
+            b.push_str(canon_lock_type(ast, ret))
+            try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "" }
+        },
+    }
+}
+
+priv fn machine_fn_target_hash(ast: taut_syntax.Ast, expr_id: u32) -> str {
+    let base = canon_lock_expr(ast, expr_id)
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() { return base }
+    let target_name = match ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name.clone(),
+        _ => return base,
+    }
+    let di: u64 = 0u64
+    while di < ast.decls.len() {
+        match ast.decls[di] {
+            taut_syntax.TopDecl.Fn(fd) => {
+                if ast.idents[fd.name.to_u64()].name == target_name {
+                    let dh = compute_fn_deps_hash(taut_typecheck.TypeEnv.new(), ast, fd)
+                    return "${base}|fn:${target_name}|req:${fd.req_clauses.len}|ens:${fd.ens_clauses.len}|body:${canon_lock_expr(ast, fd.body)}|deps:${dh}"
+                }
+            },
+            _ => {},
+        }
+        di = di + 1u64
+    }
+    base
+}
+
 priv fn compute_types_and_invariants_hash(tenv: taut_typecheck.TypeEnv, mod_idx: u64, ast: taut_syntax.Ast) -> (str, str) {
     let type_parts: Vec<str> = Vec.new()
     let inv_parts: Vec<str> = Vec.new()
@@ -501,8 +587,8 @@ priv fn compute_types_and_invariants_hash(tenv: taut_typecheck.TypeEnv, mod_idx:
             let st_s = taut_typecheck.format_type(tenv.pool, tenv.interner, mc.state_ty)
             let mg_s = taut_typecheck.format_type(tenv.pool, tenv.interner, mc.msg_ty)
             let cm_s = taut_typecheck.format_type(tenv.pool, tenv.interner, mc.cmd_ty)
-            let init_s = canon_lock_expr(ast, mc.init_expr)
-            let upd_s = canon_lock_expr(ast, mc.update_expr)
+            let init_s = machine_fn_target_hash(ast, mc.init_expr)
+            let upd_s = machine_fn_target_hash(ast, mc.update_expr)
             type_parts.push("machine:${mc.name}:state=${st_s},msg=${mg_s},cmd=${cm_s},init=${init_s},update=${upd_s}")
         }
         mci = mci + 1u64
@@ -588,36 +674,63 @@ priv fn find_fn_report(rep: ModuleVerifyReport, fn_name: view str) -> Option<u64
     Option.None
 }
 
-priv fn compute_fn_deps_hash(tenv: taut_typecheck.TypeEnv, ast: taut_syntax.Ast, fd: taut_syntax.FnDecl) -> str {
-    // Hash transitive canonical text of all referenced local non-recursive helper defs in contracts
-    let parts: Vec<str> = Vec.new()
-    let req_s = std.bytes.Bytes.new()
+priv fn compute_fn_deps_hash_mode(tenv: taut_typecheck.TypeEnv, ast: taut_syntax.Ast, fd: taut_syntax.FnDecl, include_body: bool) -> str {
+    // Full transitive fixed-point closure over ALL reachable local helper functions.
+    // `include_body == false`: contract deps (`req`/`ens` only) -> never churns `contract_hash` on private body `uses`!
+    // `include_body == true`: body deps (`body` + transitive helpers) -> feeds `body_hash` so `f -> g -> h` edits are caught!
+    let visited: std.Set<str> = std.Set.new()
+    let work: Vec<str> = Vec.new()
+    let root_name = ast.idents[fd.name.to_u64()].name.clone()
+    visited.insert(root_name)
+    let seed_b = std.bytes.Bytes.new()
     let ri: u32 = 0u32
     while ri < fd.req_clauses.len {
-        req_s.push_str(canon_lock_expr(ast, ast.id_pool[(fd.req_clauses.start + ri).to_u64()]))
+        seed_b.push_str(canon_lock_expr(ast, ast.id_pool[(fd.req_clauses.start + ri).to_u64()]))
         ri = ri + 1u32
     }
-    let ens_s = std.bytes.Bytes.new()
     let ei: u32 = 0u32
     while ei < fd.ens_clauses.len {
-        ens_s.push_str(canon_lock_expr(ast, ast.id_pool[(fd.ens_clauses.start + ei).to_u64()]))
+        seed_b.push_str(canon_lock_expr(ast, ast.id_pool[(fd.ens_clauses.start + ei).to_u64()]))
         ei = ei + 1u32
     }
-    let req_txt = try { std.bytes.Bytes.into_str(move req_s)? } catch { std.Malformed { .. } => "" }
-    let ens_txt = try { std.bytes.Bytes.into_str(move ens_s)? } catch { std.Malformed { .. } => "" }
-    let di: u64 = 0u64
-    while di < ast.decls.len() {
-        match ast.decls[di] {
-            taut_syntax.TopDecl.Fn(other) => {
-                let oname = ast.idents[other.name.to_u64()].name
-                let needle = "Var(${oname})"
-                if req_txt.contains(needle) || ens_txt.contains(needle) {
-                    parts.push("fn:${oname}|req:${other.req_clauses.len}|ens:${other.ens_clauses.len}|body:${canon_lock_expr(ast, other.body)}")
-                }
-            },
-            _ => {},
+    if include_body {
+        seed_b.push_str(canon_lock_expr(ast, fd.body))
+    }
+    let seed_txt = try { std.bytes.Bytes.into_str(move seed_b)? } catch { std.Malformed { .. } => "" }
+    work.push(seed_txt)
+
+    let parts: Vec<str> = Vec.new()
+    while work.len() > 0u64 {
+        let cur_txt = try { work.pop()? } catch { std.NotFound { .. } => break }
+        let di: u64 = 0u64
+        while di < ast.decls.len() {
+            match ast.decls[di] {
+                taut_syntax.TopDecl.Fn(other) => {
+                    let oname = ast.idents[other.name.to_u64()].name.clone()
+                    if !visited.contains(oname) && cur_txt.contains("Var(${oname})") {
+                        visited.insert(oname.clone())
+                        let o_b = std.bytes.Bytes.new()
+                        let r2: u32 = 0u32
+                        while r2 < other.req_clauses.len {
+                            o_b.push_str(canon_lock_expr(ast, ast.id_pool[(other.req_clauses.start + r2).to_u64()]))
+                            r2 = r2 + 1u32
+                        }
+                        let e2: u32 = 0u32
+                        while e2 < other.ens_clauses.len {
+                            o_b.push_str(canon_lock_expr(ast, ast.id_pool[(other.ens_clauses.start + e2).to_u64()]))
+                            e2 = e2 + 1u32
+                        }
+                        let obody = canon_lock_expr(ast, other.body)
+                        o_b.push_str(obody)
+                        let otxt = try { std.bytes.Bytes.into_str(move o_b)? } catch { std.Malformed { .. } => "" }
+                        parts.push("fn:${oname}|req:${other.req_clauses.len}|ens:${other.ens_clauses.len}|body:${otxt}")
+                        work.push(otxt)
+                    }
+                },
+                _ => {},
+            }
+            di = di + 1u64
         }
-        di = di + 1u64
     }
     let _ = tenv
     sort_str_vec(mut parts)
@@ -630,6 +743,10 @@ priv fn compute_fn_deps_hash(tenv: taut_typecheck.TypeEnv, ast: taut_syntax.Ast,
     }
     let txt = try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "" }
     sha256_hex_safe(txt)
+}
+
+priv fn compute_fn_deps_hash(tenv: taut_typecheck.TypeEnv, ast: taut_syntax.Ast, fd: taut_syntax.FnDecl) -> str {
+    compute_fn_deps_hash_mode(tenv, ast, fd, true)
 }
 
 /// Builds a deterministic `ModuleContractLock` for a single module (`pub`/`export`/`remote` functions ONLY).
@@ -686,10 +803,12 @@ pub fn build_module_lock(
                 while pi < fi.param_names.len() && pi < fi.param_types.len() {
                     if pi > 0u64 { sig_b.push_byte(44u8) }
                     let tstr = taut_typecheck.format_type(tenv.pool, tenv.interner, fi.param_types[pi])
+                    let is_pos = if pi < fd.params.len.to_u64() { ast.fn_params[(fd.params.start.to_u64() + pi)].positional } else { false }
+                    if is_pos { sig_b.push_str("pos:") }
                     sig_b.push_str(fi.param_names[pi])
                     sig_b.push_byte(58u8)
                     sig_b.push_str(tstr)
-                    params.push(ParamLock { name: fi.param_names[pi].clone(), positional: false, ty_str: tstr })
+                    params.push(ParamLock { name: fi.param_names[pi].clone(), positional: is_pos, ty_str: tstr })
                     pi = pi + 1u64
                 }
                 let ret_str = taut_typecheck.format_type(tenv.pool, tenv.interner, fi.ret_type)
@@ -722,10 +841,10 @@ pub fn build_module_lock(
                 let req_txt = try { std.bytes.Bytes.into_str(move req_b)? } catch { std.Malformed { .. } => "" }
                 let ens_txt = try { std.bytes.Bytes.into_str(move ens_b)? } catch { std.Malformed { .. } => "" }
                 let sig_txt = try { std.bytes.Bytes.into_str(move sig_b)? } catch { std.Malformed { .. } => "" }
-                let body_txt = canon_lock_expr(ast, fd.body)
-                let deps_hash = compute_fn_deps_hash(tenv, ast, fd)
-
-                let body_txt = "${canon_lock_expr(ast, fd.body)}|deps:${deps_hash}"
+                let contract_deps_hash = compute_fn_deps_hash_mode(tenv, ast, fd, false)
+                let body_deps_hash = compute_fn_deps_hash_mode(tenv, ast, fd, true)
+                let body_txt = "${canon_lock_expr(ast, fd.body)}|cdeps:${contract_deps_hash}|bdeps:${body_deps_hash}"
+                let deps_hash = contract_deps_hash
                 let req_hash = sha256_hex_safe(req_txt)
                 let ens_hash = sha256_hex_safe(ens_txt)
                 let sig_hash = sha256_hex_safe(sig_txt)
@@ -799,6 +918,18 @@ pub fn build_module_lock(
         i = i + 1u64
     }
 
+    let npm_pkgs: std.Map<str, str> = std.Map.new()
+    let np_i: u64 = 0u64
+    while np_i < ast.decls.len() {
+        match ast.decls[np_i] {
+            taut_syntax.TopDecl.ForeignNpm(fnm) => {
+                let bind = ast.idents[fnm.binding.to_u64()].name.clone()
+                npm_pkgs.insert(bind, fnm.pkg_name.clone())
+            },
+            _ => {},
+        }
+        np_i = np_i + 1u64
+    }
     let ffi_approvals: Vec<FfiApprovalLock> = Vec.new()
     let fi_decl: u64 = 0u64
     while fi_decl < ast.decls.len() {
@@ -808,6 +939,55 @@ pub fn build_module_lock(
                 let access = if ff.has_uses { "write" } else { "read" }
                 let idempotent = false
                 let clauses: Vec<str> = Vec.new()
+                // Include npm package string if target starts with a bound npm package name
+                let fdot: i64 = -1i64
+                let fk: u64 = 0u64
+                while fk < target_name.len() {
+                    if target_name.byte(fk) == 46u8 { fdot = fk.to_i64(); break }
+                    fk = fk + 1u64
+                }
+                if fdot > 0i64 {
+                    let bprefix = target_name[0u64..fdot.to_u64()]
+                    match npm_pkgs.get_view_str(bprefix) {
+                        Option.Some(pkg_v) => clauses.push("pkg=${pkg_v}"),
+                        Option.None => {},
+                    }
+                }
+                // Include full foreign function signature (params, ret, fails, uses)
+                let fsig_b = std.bytes.Bytes.new()
+                fsig_b.push_str("sig=(")
+                let fpi: u32 = 0u32
+                while fpi < ff.params.len {
+                    if fpi > 0u32 { fsig_b.push_byte(44u8) }
+                    let fp = ast.fn_params[(ff.params.start + fpi).to_u64()]
+                    if fp.positional { fsig_b.push_str("pos:") }
+                    fsig_b.push_str(ast.idents[fp.name.to_u64()].name)
+                    fsig_b.push_byte(58u8)
+                    fsig_b.push_str(canon_lock_type(ast, fp.ty))
+                    fpi = fpi + 1u32
+                }
+                fsig_b.push_str(")->")
+                fsig_b.push_str(canon_lock_type(ast, ff.ret_type))
+                if ff.fails.len > 0u32 {
+                    fsig_b.push_str("|fails:")
+                    let fli: u32 = 0u32
+                    while fli < ff.fails.len {
+                        if fli > 0u32 { fsig_b.push_byte(44u8) }
+                        fsig_b.push_str(ast.path_str(ast.id_pool[(ff.fails.start + fli).to_u64()]))
+                        fli = fli + 1u32
+                    }
+                }
+                if ff.has_uses {
+                    fsig_b.push_str("|uses:")
+                    let fui: u32 = 0u32
+                    while fui < ff.uses.len {
+                        if fui > 0u32 { fsig_b.push_byte(44u8) }
+                        fsig_b.push_str(ast.path_str(ast.id_pool[(ff.uses.start + fui).to_u64()]))
+                        fui = fui + 1u32
+                    }
+                }
+                let fsig_s = try { std.bytes.Bytes.into_str(move fsig_b)? } catch { std.Malformed { .. } => "" }
+                clauses.push(fsig_s)
                 let ai_f: u32 = 0u32
                 while ai_f < ff.attrs.len {
                     let at = ast.attrs[(ff.attrs.start + ai_f).to_u64()]

@@ -204,13 +204,48 @@ priv fn resolve_syntax_ty_opt(mut ctx: VcCtx, ty_id: u32) -> Option<taut_typeche
             if dot > 0i64 {
                 let owner = full[0u64..dot.to_u64()]
                 member = full[(dot.to_u64() + 1u64)..full.len()].clone()
+                let found_mod = false
                 let mi: u64 = 0u64
                 while mi < ctx.tenv.modules.len() {
                     if ctx.tenv.modules[mi].name == owner {
                         target_midx = mi
+                        found_mod = true
                         break
                     }
                     mi = mi + 1u64
+                }
+                if !found_mod {
+                    let ii: u64 = 0u64
+                    let ambiguous = false
+                    let matched: Option<u64> = Option.None
+                    while ii < ctx.ast.imports.len() {
+                        let imp_path = ctx.ast.path_str(ctx.ast.imports[ii].path)
+                        let ld: i64 = -1i64
+                        let j: u64 = 0u64
+                        while j < imp_path.len() {
+                            if imp_path.byte(j) == 46u8 { ld = j.to_i64() }
+                            j = j + 1u64
+                        }
+                        let tail = if ld >= 0i64 { imp_path[(ld.to_u64() + 1u64)..imp_path.len()].clone() } else { imp_path.clone() }
+                        if tail == owner {
+                            let mk: u64 = 0u64
+                            while mk < ctx.tenv.modules.len() {
+                                if ctx.tenv.modules[mk].name == imp_path {
+                                    match matched {
+                                        Option.None => { matched = Option.Some(mk) },
+                                        Option.Some(prev) => { if prev != mk { ambiguous = true } },
+                                    }
+                                }
+                                mk = mk + 1u64
+                            }
+                        }
+                        ii = ii + 1u64
+                    }
+                    if ambiguous { return Option.None }
+                    match matched {
+                        Option.Some(m) => { target_midx = m; found_mod = true },
+                        Option.None => return Option.None,
+                    }
                 }
             }
             if target_midx < ctx.tenv.modules.len() {
@@ -441,61 +476,51 @@ priv fn sym_unknown(mut ctx: VcCtx, ty: taut_typecheck.TypeId, label: view str) 
     let s = ctx.enc.sort_of(ctx.tenv, ty)
     ctx.base_decls.push(smt_declare_const(fname.clone(), s))
     let e = smt_sym(mut ctx.enc.pool, fname)
+    // Constrain fresh unknown symbol to its basic representation range so downstream
+    // type-check VCs don't produce spurious `Refuted` (status remains `Unknown` via `has_unknown`).
+    let binvs: Vec<SmtExpr> = Vec.new()
+    emit_type_bounds_only(mut ctx, ty, e, mut binvs)
+    let bi: u64 = 0u64
+    while bi < binvs.len() {
+        ctx.extra_axioms.push(binvs[bi])
+        bi = bi + 1u64
+    }
     sym_ok(e, ty)
 }
 
-priv fn find_type_decl_invariants(ctx: VcCtx, is_struct: bool, def_name: view str) -> Vec<(u64, u32)> {
-    // Returns `(ast_idx_plus_1, expr_id)`: 0 means `ctx.ast`, `i + 1` means `ctx.all_asts[i]`.
+priv fn find_type_decl_invariants(ctx: VcCtx, kind_tag: u8, def_mod_idx: u32, def_name: view str) -> Vec<(u64, u32)> {
+    // Strictly look up ONLY the type's defining module (`def_mod_idx`) via `path_to_ast` — NEVER scan by bare name!
+    // `kind_tag`: `0u8 = Struct`, `1u8 = Opaque`, `2u8 = Domain`.
     let out: Vec<(u64, u32)> = Vec.new()
-    let di: u64 = 0u64
-    while di < ctx.ast.decls.len() {
-        match ctx.ast.decls[di] {
-            taut_syntax.TopDecl.Struct(sd) => {
-                if is_struct && ctx.ast.idents[sd.name.to_u64()].name == def_name {
-                    let ii: u32 = 0u32
-                    while ii < sd.invariants.len {
-                        out.push((0u64, ctx.ast.id_pool[(sd.invariants.start + ii).to_u64()]))
-                        ii = ii + 1u32
-                    }
-                    return out
-                }
-            },
-            taut_syntax.TopDecl.Opaque(od) => {
-                if !is_struct && ctx.ast.idents[od.name.to_u64()].name == def_name {
-                    let ii: u32 = 0u32
-                    while ii < od.invariants.len {
-                        out.push((0u64, ctx.ast.id_pool[(od.invariants.start + ii).to_u64()]))
-                        ii = ii + 1u32
-                    }
-                    return out
-                }
-            },
-            _ => {},
-        }
-        di = di + 1u64
-    }
-    // Cross-module fallback across all loaded ASTs
-    let ai: u64 = 0u64
-    while ai < ctx.all_asts.len() {
-        let a = ctx.all_asts[ai]
-        let d2: u64 = 0u64
-        while d2 < a.decls.len() {
-            match a.decls[d2] {
+    if def_mod_idx == ctx.mod_idx {
+        let di: u64 = 0u64
+        while di < ctx.ast.decls.len() {
+            match ctx.ast.decls[di] {
                 taut_syntax.TopDecl.Struct(sd) => {
-                    if is_struct && a.idents[sd.name.to_u64()].name == def_name {
+                    if kind_tag == 0u8 && ctx.ast.idents[sd.name.to_u64()].name == def_name {
                         let ii: u32 = 0u32
                         while ii < sd.invariants.len {
-                            out.push((ai + 1u64, a.id_pool[(sd.invariants.start + ii).to_u64()]))
+                            out.push((0u64, ctx.ast.id_pool[(sd.invariants.start + ii).to_u64()]))
                             ii = ii + 1u32
                         }
                         return out
                     }
                 },
                 taut_syntax.TopDecl.Opaque(od) => {
-                    if !is_struct && a.idents[od.name.to_u64()].name == def_name {
+                    if kind_tag == 1u8 && ctx.ast.idents[od.name.to_u64()].name == def_name {
                         let ii: u32 = 0u32
                         while ii < od.invariants.len {
-                            out.push((ai + 1u64, a.id_pool[(od.invariants.start + ii).to_u64()]))
+                            out.push((0u64, ctx.ast.id_pool[(od.invariants.start + ii).to_u64()]))
+                            ii = ii + 1u32
+                        }
+                        return out
+                    }
+                },
+                taut_syntax.TopDecl.Domain(dd) => {
+                    if kind_tag == 2u8 && ctx.ast.idents[dd.name.to_u64()].name == def_name {
+                        let ii: u32 = 0u32
+                        while ii < dd.invariants.len {
+                            out.push((0u64, ctx.ast.id_pool[(dd.invariants.start + ii).to_u64()]))
                             ii = ii + 1u32
                         }
                         return out
@@ -503,9 +528,59 @@ priv fn find_type_decl_invariants(ctx: VcCtx, is_struct: bool, def_name: view st
                 },
                 _ => {},
             }
-            d2 = d2 + 1u64
+            di = di + 1u64
         }
-        ai = ai + 1u64
+        return out
+    }
+    if def_mod_idx.to_u64() >= ctx.tenv.modules.len() {
+        return out
+    }
+    let mp = ctx.tenv.modules[def_mod_idx.to_u64()].path
+    match ctx.path_to_ast.get_view_str(mp) {
+        Option.Some(aidx_v) => {
+            let ai = aidx_v.to_owned()
+            if ai < ctx.all_asts.len() {
+                let a = ctx.all_asts[ai]
+                let d2: u64 = 0u64
+                while d2 < a.decls.len() {
+                    match a.decls[d2] {
+                        taut_syntax.TopDecl.Struct(sd) => {
+                            if kind_tag == 0u8 && a.idents[sd.name.to_u64()].name == def_name {
+                                let ii: u32 = 0u32
+                                while ii < sd.invariants.len {
+                                    out.push((ai + 1u64, a.id_pool[(sd.invariants.start + ii).to_u64()]))
+                                    ii = ii + 1u32
+                                }
+                                return out
+                            }
+                        },
+                        taut_syntax.TopDecl.Opaque(od) => {
+                            if kind_tag == 1u8 && a.idents[od.name.to_u64()].name == def_name {
+                                let ii: u32 = 0u32
+                                while ii < od.invariants.len {
+                                    out.push((ai + 1u64, a.id_pool[(od.invariants.start + ii).to_u64()]))
+                                    ii = ii + 1u32
+                                }
+                                return out
+                            }
+                        },
+                        taut_syntax.TopDecl.Domain(dd) => {
+                            if kind_tag == 2u8 && a.idents[dd.name.to_u64()].name == def_name {
+                                let ii: u32 = 0u32
+                                while ii < dd.invariants.len {
+                                    out.push((ai + 1u64, a.id_pool[(dd.invariants.start + ii).to_u64()]))
+                                    ii = ii + 1u32
+                                }
+                                return out
+                            }
+                        },
+                        _ => {},
+                    }
+                    d2 = d2 + 1u64
+                }
+            }
+        },
+        Option.None => {},
     }
     out
 }
@@ -630,6 +705,27 @@ priv fn emit_type_invariants(
                     Option.Some(di) => {
                         let d = ctx.tenv.domains[di.to_owned().to_u64()]
                         out.push(smt_in_range_big(mut ctx.enc.pool, val, d.min_big, d.max_big))
+                        let invs = find_type_decl_invariants(ctx, 2u8, d.mod_idx, d.name)
+                        if invs.len() > 0u64 {
+                            let saved_in_c = ctx.in_contract
+                            let saved_self = ctx.self_expr
+                            let saved_self_ty = ctx.self_ty
+                            ctx.in_contract = true
+                            ctx.self_expr = val
+                            ctx.self_ty = d.base_ty
+                            let lmark = ctx.locals.len()
+                            push_local(mut ctx, "self", val, d.base_ty)
+                            let ii: u64 = 0u64
+                            while ii < invs.len() {
+                                let r = sym_exec_inv_expr(mut ctx, invs[ii], true)
+                                out.push(r.expr)
+                                ii = ii + 1u64
+                            }
+                            restore_locals(mut ctx, lmark)
+                            ctx.self_expr = saved_self
+                            ctx.self_ty = saved_self_ty
+                            ctx.in_contract = saved_in_c
+                        }
                     },
                     Option.None => {},
                 }
@@ -648,7 +744,7 @@ priv fn emit_type_invariants(
                     let op = ctx.tenv.opaques[oi.to_owned().to_u64()]
                     if !op.is_foreign {
                         emit_type_invariants(mut ctx, op.base_ty, val, depth + 1u32, mut out)
-                        let invs = find_type_decl_invariants(ctx, false, op.name)
+                        let invs = find_type_decl_invariants(ctx, 1u8, op.mod_idx, op.name)
                         if invs.len() > 0u64 {
                             let saved_in_c = ctx.in_contract
                             let saved_self = ctx.self_expr
@@ -695,7 +791,7 @@ priv fn emit_type_invariants(
                             fi = fi + 1u64
                         }
                     }
-                    let invs = find_type_decl_invariants(ctx, true, st.name)
+                    let invs = find_type_decl_invariants(ctx, 0u8, st.mod_idx, st.name)
                     if invs.len() > 0u64 {
                         let saved_in_c = ctx.in_contract
                         let saved_self = ctx.self_expr
@@ -756,6 +852,28 @@ priv fn emit_type_invariants(
                         let conj = smt_and(mut ctx.enc.pool, fail_invs.view_of())
                         out.push(smt_implies(mut ctx.enc.pool, is_fail, conj))
                     }
+                }
+            } else if depth <= 3u32 {
+                let info_idx = ctx.enc.info_idx(ctx.tenv, ty)
+                let info = clone_encoded_type_info(ctx.enc.infos[info_idx.to_u64()])
+                let ci: u64 = 0u64
+                while ci < info.ctors.len() {
+                    let c = info.ctors[ci]
+                    if c.fields.len() > 0u64 {
+                        let finvs: Vec<SmtExpr> = Vec.new()
+                        let fi: u64 = 0u64
+                        while fi < c.fields.len() {
+                            let fval = smt_app1(mut ctx.enc.pool, c.fields[fi].accessor, val)
+                            emit_type_invariants(mut ctx, c.fields[fi].ty, fval, depth + 1u32, mut finvs)
+                            fi = fi + 1u64
+                        }
+                        if finvs.len() > 0u64 {
+                            let is_c = smt_is_ctor(mut ctx.enc.pool, c.smt_name, val)
+                            let conj = smt_and(mut ctx.enc.pool, finvs.view_of())
+                            out.push(smt_implies(mut ctx.enc.pool, is_c, conj))
+                        }
+                    }
+                    ci = ci + 1u64
                 }
             }
         },
@@ -1211,6 +1329,18 @@ priv fn emit_ty_check_vcs(
     span: taut_syntax.NodeSpan,
     label: view str,
 ) {
+    emit_ty_check_vcs_d(mut ctx, ty, val, span, label, 0u32)
+}
+
+priv fn emit_ty_check_vcs_d(
+    mut ctx: VcCtx,
+    ty: taut_typecheck.TypeId,
+    val: SmtExpr,
+    span: taut_syntax.NodeSpan,
+    label: view str,
+    depth: u32,
+) {
+    if depth > 4u32 { return }
     match ctx.tenv.pool.kind(ty) {
         taut_typecheck.TypeKind.Domain { def, unnarrowed } => {
             if !unnarrowed {
@@ -1219,6 +1349,27 @@ priv fn emit_ty_check_vcs(
                         let d = ctx.tenv.domains[di.to_owned().to_u64()]
                         let claim = smt_in_range_big(mut ctx.enc.pool, val, d.min_big, d.max_big)
                         emit_vc(mut ctx, VcKind.DomainBound, "${label}: value in ${d.name}", span, claim, true, false)
+                        let invs = find_type_decl_invariants(ctx, 2u8, d.mod_idx, d.name)
+                        if invs.len() > 0u64 {
+                            let saved_in_c = ctx.in_contract
+                            let saved_self = ctx.self_expr
+                            let saved_self_ty = ctx.self_ty
+                            ctx.in_contract = true
+                            ctx.self_expr = val
+                            ctx.self_ty = d.base_ty
+                            let lmark = ctx.locals.len()
+                            push_local(mut ctx, "self", val, d.base_ty)
+                            let ii: u64 = 0u64
+                            while ii < invs.len() {
+                                let r = sym_exec_inv_expr(mut ctx, invs[ii], true)
+                                emit_vc(mut ctx, VcKind.DomainBound, "${label}: invariant of ${d.name}", span, r.expr, true, false)
+                                ii = ii + 1u64
+                            }
+                            restore_locals(mut ctx, lmark)
+                            ctx.self_expr = saved_self
+                            ctx.self_ty = saved_self_ty
+                            ctx.in_contract = saved_in_c
+                        }
                     },
                     Option.None => {},
                 }
@@ -1229,8 +1380,8 @@ priv fn emit_ty_check_vcs(
                 Option.Some(oi) => {
                     let op = ctx.tenv.opaques[oi.to_owned().to_u64()]
                     if !op.is_foreign {
-                        emit_ty_check_vcs(mut ctx, op.base_ty, val, span, label)
-                        let invs = find_type_decl_invariants(ctx, false, op.name)
+                        emit_ty_check_vcs_d(mut ctx, op.base_ty, val, span, label, depth + 1u32)
+                        let invs = find_type_decl_invariants(ctx, 1u8, op.mod_idx, op.name)
                         if invs.len() > 0u64 {
                             let saved_in_c = ctx.in_contract
                             let saved_self = ctx.self_expr
@@ -1256,6 +1407,38 @@ priv fn emit_ty_check_vcs(
                 Option.None => {},
             }
         },
+        taut_typecheck.TypeKind.Struct { def, .. } => {
+            match ctx.tenv.struct_by_def.get_view(def.raw) {
+                Option.Some(si) => {
+                    let _ = ctx.tenv.structs[si.to_owned().to_u64()]
+                    let info_idx = ctx.enc.info_idx(ctx.tenv, ty)
+                    let info = clone_encoded_type_info(ctx.enc.infos[info_idx.to_u64()])
+                    if info.ctors.len() > 0u64 {
+                        let c = info.ctors[0u64]
+                        let fi: u64 = 0u64
+                        while fi < c.fields.len() {
+                            let fval = smt_app1(mut ctx.enc.pool, c.fields[fi].accessor, val)
+                            emit_ty_check_vcs_d(mut ctx, c.fields[fi].ty, fval, span, "${label}.${c.fields[fi].name}", depth + 1u32)
+                            fi = fi + 1u64
+                        }
+                    }
+                },
+                Option.None => {},
+            }
+        },
+        taut_typecheck.TypeKind.Tuple { .. } | taut_typecheck.TypeKind.Record { .. } => {
+            let info_idx = ctx.enc.info_idx(ctx.tenv, ty)
+            let info = clone_encoded_type_info(ctx.enc.infos[info_idx.to_u64()])
+            if info.ctors.len() > 0u64 {
+                let c = info.ctors[0u64]
+                let fi: u64 = 0u64
+                while fi < c.fields.len() {
+                    let fval = smt_app1(mut ctx.enc.pool, c.fields[fi].accessor, val)
+                    emit_ty_check_vcs_d(mut ctx, c.fields[fi].ty, fval, span, "${label}.${c.fields[fi].name}", depth + 1u32)
+                    fi = fi + 1u64
+                }
+            }
+        },
         taut_typecheck.TypeKind.Int => {
             let claim = smt_in_range(mut ctx.enc.pool, val, INT53_MIN, INT53_MAX)
             emit_vc(mut ctx, VcKind.IntOverflow, "${label}: Int in 53-bit range", span, claim, true, false)
@@ -1272,7 +1455,7 @@ priv fn emit_ty_check_vcs(
     }
 }
 
-priv fn canon_cb_key(ast: taut_syntax.Ast, cb_id: u32) -> str {
+priv fn canon_cb_key_opt(ast: taut_syntax.Ast, cb_id: u32) -> Option<str> {
     let cid = unwrap_paren_blk(ast, cb_id)
     let out = std.bytes.Bytes.new()
     match ast.exprs[cid.to_u64()].kind {
@@ -1281,29 +1464,41 @@ priv fn canon_cb_key(ast: taut_syntax.Ast, cb_id: u32) -> str {
                 ast.idents[ast.lambda_params[params.start.to_u64()].name.to_u64()].name
             } else { "_" }
             out.push_str("LAM(")
-            norm_cb_body(ast, body, p0_name, mut out)
+            if !norm_cb_body_opt(ast, body, p0_name, mut out) {
+                return Option.None
+            }
             out.push_byte(41u8)
         },
-        _ => out.push_str("CB_UNK"),
+        _ => return Option.None,
     }
-    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "CB_UNK" }
+    try { Option.Some(std.bytes.Bytes.into_str(move out)?) } catch { std.Malformed { .. } => Option.None }
 }
 
-priv fn norm_cb_body(ast: taut_syntax.Ast, id: u32, p0: view str, mut out: std.bytes.Bytes) {
+priv fn norm_cb_body_opt(ast: taut_syntax.Ast, id: u32, p0: view str, mut out: std.bytes.Bytes) -> bool {
     let eid = unwrap_paren_blk(ast, id)
-    if eid == taut_syntax.NO_ID { return }
+    if eid == taut_syntax.NO_ID { return false }
     match ast.exprs[eid.to_u64()].kind {
         taut_syntax.ExprKind.Var { name } => {
             let nm = ast.idents[name.to_u64()].name
-            if nm == p0 { out.push_str("$0") } else { out.push_str(nm) }
+            if nm == p0 {
+                out.push_str("$0")
+                return true
+            }
+            false
         },
-        taut_syntax.ExprKind.IntLit { raw } => { out.push_str("I:"); out.push_str(raw) },
-        taut_syntax.ExprKind.DecLit { raw } => { out.push_str("D:"); out.push_str(raw) },
-        taut_syntax.ExprKind.BoolLit { val } => { out.push_str(if val { "T" } else { "F" }) },
+        taut_syntax.ExprKind.IntLit { raw } => { out.push_str("I:"); out.push_str(raw); true },
+        taut_syntax.ExprKind.DecLit { raw } => { out.push_str("D:"); out.push_str(raw); true },
+        taut_syntax.ExprKind.BoolLit { val } => { out.push_str(if val { "T" } else { "F" }); true },
         taut_syntax.ExprKind.Field { target, field } => {
-            norm_cb_body(ast, target, p0, mut out)
+            if !norm_cb_body_opt(ast, target, p0, mut out) { return false }
             out.push_byte(46u8)
             out.push_str(ast.idents[field.to_u64()].name)
+            true
+        },
+        taut_syntax.ExprKind.TupleIndex { target, index } => {
+            if !norm_cb_body_opt(ast, target, p0, mut out) { return false }
+            out.push_str(".${index}")
+            true
         },
         taut_syntax.ExprKind.Unary { op, operand } => {
             out.push_str("(")
@@ -1311,31 +1506,48 @@ priv fn norm_cb_body(ast: taut_syntax.Ast, id: u32, p0: view str, mut out: std.b
                 taut_syntax.UnOp.Neg => out.push_str("neg "),
                 taut_syntax.UnOp.Not => out.push_str("not "),
             }
-            norm_cb_body(ast, operand, p0, mut out)
+            if !norm_cb_body_opt(ast, operand, p0, mut out) { return false }
             out.push_str(")")
+            true
         },
         taut_syntax.ExprKind.Binary { op, left, right } => {
             out.push_str("(")
             out.push_str(taut_syntax.BinOp.as_str(op))
             out.push_str(" ")
-            norm_cb_body(ast, left, p0, mut out)
+            if !norm_cb_body_opt(ast, left, p0, mut out) { return false }
             out.push_str(" ")
-            norm_cb_body(ast, right, p0, mut out)
+            if !norm_cb_body_opt(ast, right, p0, mut out) { return false }
             out.push_str(")")
+            true
         },
         taut_syntax.ExprKind.Call { callee, args, .. } => {
-            norm_cb_body(ast, callee, p0, mut out)
+            let cname = callee_name_str(ast, callee)
+            if cname.len() == 0u64 { return false }
+            out.push_str(cname)
             out.push_byte(40u8)
             let i: u32 = 0u32
             while i < args.len {
                 if i > 0u32 { out.push_byte(44u8) }
-                norm_cb_body(ast, ast.call_args[(args.start + i).to_u64()].value, p0, mut out)
+                let ca = ast.call_args[(args.start + i).to_u64()]
+                if ca.kind == 1u8 && ca.label != taut_syntax.NO_ID {
+                    out.push_str(ast.idents[ca.label.to_u64()].name)
+                    out.push_byte(58u8)
+                }
+                if !norm_cb_body_opt(ast, ca.value, p0, mut out) { return false }
                 i = i + 1u32
             }
             out.push_byte(41u8)
+            true
         },
-        taut_syntax.ExprKind.PathExpr { path } => out.push_str(ast.path_str(path)),
-        _ => out.push_str("?"),
+        taut_syntax.ExprKind.PathExpr { path } => {
+            let ps = ast.path_str(path)
+            if ps.contains(".") {
+                out.push_str(ps)
+                return true
+            }
+            false
+        },
+        _ => false,
     }
 }
 
@@ -1346,7 +1558,10 @@ priv fn ensure_sum_entry(
     val_ty: taut_typecheck.TypeId,
     cb_id: u32,
 ) -> u64 {
-    let key = "${arr_ty.raw}:${canon_cb_key(ctx.ast, cb_id)}"
+    let key = match canon_cb_key_opt(ctx.ast, cb_id) {
+        Option.Some(ck) => "${arr_ty.raw}:${ck}",
+        Option.None => "${arr_ty.raw}:CB_FRESH_${fresh_sym(mut ctx, "__cb")}",
+    }
     let i: u64 = 0u64
     while i < ctx.sum_entries.len() {
         if ctx.sum_entries[i].key == key { return i }
@@ -1413,16 +1628,80 @@ priv fn get_domain_const(mut ctx: VcCtx, path_s: view str) -> Option<(taut_base.
     if owner == "Array" && mem == "MAX_LEN" {
         return Option.Some((taut_base.BigInt.from_i64(ARRAY_MAX_LEN), taut_typecheck.TY_INT))
     }
-    let di: u64 = 0u64
-    while di < ctx.tenv.domains.len() {
-        let d = ctx.tenv.domains[di]
-        if d.name == owner || "Core.${d.name}" == owner {
-            let dty = ctx.tenv.pool.mk_domain(d.def, false)
-            if mem == "min" { return Option.Some((taut_base.BigInt.clone_val(d.min_big), dty)) }
-            if mem == "max" { return Option.Some((taut_base.BigInt.clone_val(d.max_big), dty)) }
-            if mem == "zero" && d.has_zero { return Option.Some((taut_base.BigInt.zero(), dty)) }
+    let d_dot: i64 = -1i64
+    let d_i: u64 = 0u64
+    while d_i < owner.len() {
+        if owner.byte(d_i) == 46u8 { d_dot = d_i.to_i64() }
+        d_i = d_i + 1u64
+    }
+    let resolved_mod: Option<u64> = Option.None
+    let d_name = owner.clone()
+    if d_dot <= 0i64 {
+        resolved_mod = Option.Some(ctx.mod_idx.to_u64())
+    } else {
+        let mod_qual = owner[0u64..d_dot.to_u64()]
+        d_name = owner[(d_dot.to_u64() + 1u64)..owner.len()].clone()
+        let mi: u64 = 0u64
+        while mi < ctx.tenv.modules.len() {
+            if ctx.tenv.modules[mi].name == mod_qual {
+                resolved_mod = Option.Some(mi)
+                break
+            }
+            mi = mi + 1u64
         }
-        di = di + 1u64
+        if resolved_mod is Option.None {
+            let ii: u64 = 0u64
+            let ambiguous = false
+            while ii < ctx.ast.imports.len() {
+                let imp_path = ctx.ast.path_str(ctx.ast.imports[ii].path)
+                let ld: i64 = -1i64
+                let j: u64 = 0u64
+                while j < imp_path.len() {
+                    if imp_path.byte(j) == 46u8 { ld = j.to_i64() }
+                    j = j + 1u64
+                }
+                let tail = if ld >= 0i64 { imp_path[(ld.to_u64() + 1u64)..imp_path.len()].clone() } else { imp_path.clone() }
+                if tail == mod_qual {
+                    let mk: u64 = 0u64
+                    while mk < ctx.tenv.modules.len() {
+                        if ctx.tenv.modules[mk].name == imp_path {
+                            match resolved_mod {
+                                Option.None => { resolved_mod = Option.Some(mk) },
+                                Option.Some(prev) => { if prev != mk { ambiguous = true } },
+                            }
+                        }
+                        mk = mk + 1u64
+                    }
+                }
+                ii = ii + 1u64
+            }
+            if ambiguous { return Option.None }
+        }
+    }
+    match resolved_mod {
+        Option.Some(tmi) => {
+            if tmi < ctx.tenv.modules.len() {
+                let m = ctx.tenv.modules[tmi]
+                match m.name_to_kind.get_view_str(d_name) {
+                    Option.Some(k) => {
+                        if k == taut_typecheck.DECL_KIND_DOMAIN {
+                            match m.name_to_idx.get_view_str(d_name) {
+                                Option.Some(di_v) => {
+                                    let d = ctx.tenv.domains[di_v.to_owned().to_u64()]
+                                    let dty = ctx.tenv.pool.mk_domain(d.def, false)
+                                    if mem == "min" { return Option.Some((taut_base.BigInt.clone_val(d.min_big), dty)) }
+                                    if mem == "max" { return Option.Some((taut_base.BigInt.clone_val(d.max_big), dty)) }
+                                    if mem == "zero" && d.has_zero { return Option.Some((taut_base.BigInt.zero(), dty)) }
+                                },
+                                Option.None => {},
+                            }
+                        }
+                    },
+                    Option.None => {},
+                }
+            }
+        },
+        Option.None => {},
     }
     Option.None
 }
@@ -1440,7 +1719,7 @@ priv fn get_rm_ctor(mut ctx: VcCtx, name: view str) -> Option<SmtExpr> {
     Option.None
 }
 
-priv fn parse_round_mode_expr(ast: taut_syntax.Ast, id: u32) -> SmtRoundingMode {
+priv fn parse_round_mode_expr_opt(ast: taut_syntax.Ast, id: u32) -> Option<SmtRoundingMode> {
     let eid = unwrap_paren_blk(ast, id)
     let nm = match ast.exprs[eid.to_u64()].kind {
         taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name,
@@ -1452,10 +1731,11 @@ priv fn parse_round_mode_expr(ast: taut_syntax.Ast, id: u32) -> SmtRoundingMode 
         },
         _ => "",
     }
-    if nm == "Floor" { return SmtRoundingMode.Floor }
-    if nm == "Ceil" { return SmtRoundingMode.Ceil }
-    if nm == "Trunc" { return SmtRoundingMode.Trunc }
-    SmtRoundingMode.HalfEven
+    if nm == "HalfEven" { return Option.Some(SmtRoundingMode.HalfEven) }
+    if nm == "Floor" { return Option.Some(SmtRoundingMode.Floor) }
+    if nm == "Ceil" { return Option.Some(SmtRoundingMode.Ceil) }
+    if nm == "Trunc" { return Option.Some(SmtRoundingMode.Trunc) }
+    Option.None
 }
 
 priv fn find_named_arg(ast: taut_syntax.Ast, args: taut_syntax.SliceRange, label: view str, pos_fallback: u32) -> u32 {
@@ -1779,7 +2059,7 @@ priv fn sym_exec_struct_lit(
                         match ctx.tenv.struct_by_def.get_view(def.raw) {
                             Option.Some(si) => {
                                 let st = ctx.tenv.structs[si.to_owned().to_u64()]
-                                let invs = find_type_decl_invariants(ctx, true, st.name)
+                                let invs = find_type_decl_invariants(ctx, 0u8, st.mod_idx, st.name)
                                 if invs.len() > 0u64 {
                                     let saved_in_c = ctx.in_contract
                                     let saved_self = ctx.self_expr
@@ -2199,16 +2479,21 @@ priv fn sym_exec_call_builtin(
         if a0 != taut_syntax.NO_ID && a1 != taut_syntax.NO_ID {
             let arr_r = sym_exec_expr(mut ctx, a0, suppress_vcs)
             let val_r = sym_exec_expr(mut ctx, a1, suppress_vcs)
-            let info = ctx.enc.infos[ctx.enc.info_idx(ctx.tenv, arr_r.ty).to_u64()]
-            let len_e = smt_app1(mut ctx.enc.pool, info.arr_len_acc.clone(), arr_r.expr)
+            let info_idx = ctx.enc.info_idx(ctx.tenv, arr_r.ty)
+            let len_acc = ctx.enc.infos[info_idx.to_u64()].arr_len_acc.clone()
+            let data_acc = ctx.enc.infos[info_idx.to_u64()].arr_data_acc.clone()
+            let arr_ctor = ctx.enc.infos[info_idx.to_u64()].arr_ctor.clone()
+            let elem_ty = ctx.enc.infos[info_idx.to_u64()].arr_elem_ty
+            let len_e = smt_app1(mut ctx.enc.pool, len_acc, arr_r.expr)
             if !suppress_vcs {
                 let claim = smt_lt(mut ctx.enc.pool, len_e, smt_int(mut ctx.enc.pool, ARRAY_MAX_LEN))
                 emit_vc(mut ctx, VcKind.ArrayMaxLen, "Array.push length < ARRAY_MAX_LEN", span, claim, true, false)
+                emit_ty_check_vcs(mut ctx, elem_ty, val_r.expr, span, "Array.push value")
             }
-            let data_e = smt_app1(mut ctx.enc.pool, info.arr_data_acc.clone(), arr_r.expr)
+            let data_e = smt_app1(mut ctx.enc.pool, data_acc, arr_r.expr)
             let new_len = smt_add(mut ctx.enc.pool, len_e, smt_int(mut ctx.enc.pool, 1i64))
             let new_data = smt_store(mut ctx.enc.pool, data_e, len_e, val_r.expr)
-            return Option.Some(sym_ok(smt_app2(mut ctx.enc.pool, info.arr_ctor.clone(), new_len, new_data), arr_r.ty))
+            return Option.Some(sym_ok(smt_app2(mut ctx.enc.pool, arr_ctor, new_len, new_data), arr_r.ty))
         }
     }
     if cname == "Array.concat" || cname == "Core.Array.concat" {
@@ -2303,6 +2588,10 @@ priv fn sym_exec_call_builtin(
             let p0 = smt_app2(mut ctx.enc.pool, psfn, arr_r.expr, smt_int(mut ctx.enc.pool, 0i64))
             ctx.extra_axioms.push(smt_eq(mut ctx.enc.pool, p0, smt_int(mut ctx.enc.pool, 0i64)))
             let len_e = smt_app1(mut ctx.enc.pool, arr_len_acc, arr_r.expr)
+            if !suppress_vcs {
+                let b_ok = smt_and2(mut ctx.enc.pool, smt_ge(mut ctx.enc.pool, idx_r.expr, smt_int(mut ctx.enc.pool, 0i64)), smt_le(mut ctx.enc.pool, idx_r.expr, len_e))
+                emit_vc(mut ctx, if ctx.in_contract { VcKind.ContractWD } else { VcKind.ArrayBounds }, "Array.prefix_sum_by count in [0, len]", span, b_ok, true, false)
+            }
             ctx.extra_axioms.push(smt_eq(mut ctx.enc.pool, smt_app2(mut ctx.enc.pool, psfn, arr_r.expr, len_e), smt_app1(mut ctx.enc.pool, sfn, arr_r.expr)))
             return Option.Some(sym_ok(res_e, val_ty))
         }
@@ -2357,7 +2646,12 @@ priv fn sym_exec_call_builtin(
             } else {
                 match ty_decimal_scale(ctx.tenv, res_ty) { Option.Some(s) => s, Option.None => sa + sb }
             }
-            let mode = if rnd_e != taut_syntax.NO_ID { parse_round_mode_expr(ctx.ast, rnd_e) } else { SmtRoundingMode.HalfEven }
+            let mode = if rnd_e != taut_syntax.NO_ID {
+                match parse_round_mode_expr_opt(ctx.ast, rnd_e) {
+                    Option.Some(m) => m,
+                    Option.None => return Option.Some(sym_unknown(mut ctx, res_ty, "dynamic_round_mode")),
+                }
+            } else { SmtRoundingMode.HalfEven }
             let prod = smt_mul(mut ctx.enc.pool, r0.expr, r1.expr)
             let res_e = if sa + sb > s_to {
                 let denom = smt_pow10((sa + sb) - s_to)
@@ -2410,7 +2704,12 @@ priv fn sym_exec_call_builtin(
             } else {
                 match ty_decimal_scale(ctx.tenv, res_ty) { Option.Some(s) => s, Option.None => sa }
             }
-            let mode = if rnd_e != taut_syntax.NO_ID { parse_round_mode_expr(ctx.ast, rnd_e) } else { SmtRoundingMode.HalfEven }
+            let mode = if rnd_e != taut_syntax.NO_ID {
+                match parse_round_mode_expr_opt(ctx.ast, rnd_e) {
+                    Option.Some(m) => m,
+                    Option.None => return Option.Some(sym_unknown(mut ctx, res_ty, "dynamic_round_mode")),
+                }
+            } else { SmtRoundingMode.HalfEven }
             let num_exp = (s_to + sb).to_i64() - sa.to_i64()
             let (scaled_num, scaled_den) = if num_exp >= 0i64 {
                 let f = smt_int_big(mut ctx.enc.pool, smt_pow10(num_exp.to_u32()))
@@ -2446,15 +2745,31 @@ priv fn sym_exec_call_builtin(
             }
         }
     }
-    if cname.contains(".from_int") || cname.contains(".from_decimal") {
-        let a0 = if has_lhs { lhs_id } else { if args.len > 0u32 { ctx.ast.call_args[args.start.to_u64()].value } else { taut_syntax.NO_ID } }
-        if a0 != taut_syntax.NO_ID {
-            let r = sym_exec_expr(mut ctx, a0, suppress_vcs)
-            let res_ty = expr_ty(ctx, expr_id)
-            if !suppress_vcs && !ctx.in_contract {
-                emit_ty_check_vcs(mut ctx, res_ty, r.expr, span, cname)
+    if cname.ends_with(".from_int") || cname.ends_with(".from_decimal") {
+        let fdot: i64 = -1i64
+        let fk: u64 = 0u64
+        while fk < cname.len() {
+            if cname.byte(fk) == 46u8 { fdot = fk.to_i64() }
+            fk = fk + 1u64
+        }
+        if fdot > 0i64 {
+            let f_owner = cname[0u64..fdot.to_u64()]
+            let is_domain_cast = false
+            match get_domain_const(mut ctx, "${f_owner}.min") {
+                Option.Some(_) => { is_domain_cast = true },
+                Option.None => {},
             }
-            return Option.Some(sym_ok(r.expr, res_ty))
+            if is_domain_cast {
+                let a0 = if has_lhs { lhs_id } else { if args.len > 0u32 { ctx.ast.call_args[args.start.to_u64()].value } else { taut_syntax.NO_ID } }
+                if a0 != taut_syntax.NO_ID {
+                    let r = sym_exec_expr(mut ctx, a0, suppress_vcs)
+                    let res_ty = expr_ty(ctx, expr_id)
+                    if !suppress_vcs {
+                        emit_ty_check_vcs(mut ctx, res_ty, r.expr, span, cname)
+                    }
+                    return Option.Some(sym_ok(r.expr, res_ty))
+                }
+            }
         }
     }
     if cname == "use_lemma" && args.len > 0u32 {
@@ -2775,7 +3090,8 @@ priv fn sym_exec_user_fn_call(
 
     // Fallback: uninterpreted function symbol
     let res_ty = expr_ty(ctx, expr_id)
-    let uf_name = "uf_${smt_safe_id(fn_name)}"
+    let def_mod_name = if target_midx.to_u64() < ctx.tenv.modules.len() { ctx.tenv.modules[target_midx.to_u64()].name.clone() } else { "unk" }
+    let uf_name = "uf_${smt_safe_id(def_mod_name)}_${smt_safe_id(tail_name)}"
     if !ctx.uf_decls.contains(uf_name) {
         ctx.uf_decls.insert(uf_name.clone())
         let ps: Vec<SmtSortId> = Vec.with_capacity(fi_param_types.len())
@@ -2859,8 +3175,8 @@ priv fn sym_exec_block_outcome(
         } else {
             sym_exec_expr(mut ctx, tail, suppress_vcs)
         }
-        if tr.is_fail {
-            return if wrap_outcome { tr } else { tr }
+        if tr.is_fail || tr.may_fail {
+            return tr
         }
         if wrap_outcome {
             return sym_ok(make_outcome_ok(mut ctx, tr.expr), ctx.outcome_ty)
@@ -2871,26 +3187,42 @@ priv fn sym_exec_block_outcome(
     match st.kind {
         taut_syntax.StmtKind.Let { pat, ty, value } => {
             let vr = sym_exec_expr(mut ctx, value, suppress_vcs)
+            if vr.is_fail && vr.terminated {
+                return sym_term(vr.expr, ctx.outcome_ty, true)
+            }
             let bind_ty = if ty != taut_syntax.NO_ID {
                 match resolve_syntax_ty_opt(mut ctx, ty) {
                     Option.Some(rt) => rt,
                     Option.None => expr_ty(ctx, value),
                 }
             } else { vr.ty }
+            let val_e = if vr.may_fail { emit_outcome_ok_val(mut ctx, vr.expr) } else { vr.expr }
             let pn = ctx.ast.pats[pat.to_u64()]
+            let pmark_let = ctx.path_conds.len()
+            let lmark_let = ctx.locals.len()
+            if vr.may_fail {
+                ctx.path_conds.push(emit_outcome_is_ok(mut ctx, vr.expr))
+            }
             match pn.kind {
                 taut_syntax.PatKind.Var { name } => {
                     let nm = ctx.ast.idents[name.to_u64()].name.clone()
+                    if !suppress_vcs && !ctx.in_contract && (ty != taut_syntax.NO_ID || nm != "_") {
+                        emit_ty_check_vcs(mut ctx, bind_ty, val_e, st.span, "let ${nm}")
+                    }
                     if nm != "_" {
-                        let target_ty = bind_ty
-                        if !suppress_vcs && !ctx.in_contract {
-                            emit_ty_check_vcs(mut ctx, target_ty, vr.expr, st.span, "let ${nm}")
-                        }
-                        push_local(mut ctx, nm, vr.expr, target_ty)
+                        push_local(mut ctx, nm, val_e, bind_ty)
+                    }
+                },
+                taut_syntax.PatKind.Wildcard => {
+                    if !suppress_vcs && !ctx.in_contract && ty != taut_syntax.NO_ID {
+                        emit_ty_check_vcs(mut ctx, bind_ty, val_e, st.span, "let _")
                     }
                 },
                 _ => {
-                    let matches = sym_exec_pat_match(mut ctx, pat, vr.expr, vr.ty)
+                    if !suppress_vcs && !ctx.in_contract && ty != taut_syntax.NO_ID {
+                        emit_ty_check_vcs(mut ctx, bind_ty, val_e, st.span, "let")
+                    }
+                    let matches = sym_exec_pat_match(mut ctx, pat, val_e, vr.ty)
                     if matches.len() > 0u64 {
                         let bi: u64 = 0u64
                         while bi < matches[0u64].1.len() {
@@ -2900,7 +3232,22 @@ priv fn sym_exec_block_outcome(
                     }
                 },
             }
-            sym_exec_block_outcome(mut ctx, stmts, idx + 1u32, tail, wrap_outcome, suppress_vcs)
+            let cont = sym_exec_block_outcome(mut ctx, stmts, idx + 1u32, tail, wrap_outcome, suppress_vcs)
+            restore_locals(mut ctx, lmark_let)
+            restore_paths(mut ctx, pmark_let)
+            if vr.may_fail {
+                let ok_c = emit_outcome_is_ok(mut ctx, vr.expr)
+                let ok_alt = if wrap_outcome || cont.is_fail || cont.may_fail {
+                    cont.expr
+                } else {
+                    let dsym = fresh_sym(mut ctx, "__pf_ok")
+                    let dsort = ctx.enc.sort_of(ctx.tenv, ctx.ok_ty)
+                    ctx.base_decls.push(smt_declare_const(dsym, dsort))
+                    make_outcome_ok(mut ctx, smt_sym(mut ctx.enc.pool, dsym))
+                }
+                return sym_partial_fail(smt_ite(mut ctx.enc.pool, ok_c, ok_alt, vr.expr), ctx.outcome_ty)
+            }
+            cont
         },
         taut_syntax.StmtKind.Expr { expr } => {
             let eid = unwrap_paren_blk(ctx.ast, expr)
@@ -2910,9 +3257,15 @@ priv fn sym_exec_block_outcome(
                 taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
                     if else_expr == taut_syntax.NO_ID {
                         let cr = sym_exec_expr(mut ctx, cond, suppress_vcs)
+                        if cr.is_fail && cr.terminated {
+                            return sym_term(cr.expr, ctx.outcome_ty, true)
+                        }
+                        let c_val = if cr.may_fail { emit_outcome_ok_val(mut ctx, cr.expr) } else { cr.expr }
+                        let pmark_c_ok = ctx.path_conds.len()
+                        if cr.may_fail { ctx.path_conds.push(emit_outcome_is_ok(mut ctx, cr.expr)) }
                         let pmark_t = ctx.path_conds.len()
                         let lmark_t = ctx.locals.len()
-                        ctx.path_conds.push(cr.expr)
+                        ctx.path_conds.push(c_val)
                         let tr = sym_exec_expr(mut ctx, then_blk, suppress_vcs)
                         restore_locals(mut ctx, lmark_t)
                         restore_paths(mut ctx, pmark_t)
@@ -2922,13 +3275,14 @@ priv fn sym_exec_block_outcome(
                         let pmark_e = ctx.path_conds.len()
                         let lmark_e = ctx.locals.len()
                         if tr.is_fail && tr.terminated {
-                            ctx.path_conds.push(smt_not(mut ctx.enc.pool, cr.expr))
+                            ctx.path_conds.push(smt_not(mut ctx.enc.pool, c_val))
                         }
                         let er = sym_exec_block_outcome(mut ctx, stmts, idx + 1u32, tail, wrap_outcome, suppress_vcs)
                         restore_locals(mut ctx, lmark_e)
                         restore_paths(mut ctx, pmark_e)
+                        restore_paths(mut ctx, pmark_c_ok)
 
-                        if tr.is_fail {
+                        let if_res = if tr.is_fail {
                             let ok_alt = if wrap_outcome || er.is_fail || er.may_fail {
                                 er.expr
                             } else {
@@ -2937,113 +3291,154 @@ priv fn sym_exec_block_outcome(
                                 ctx.base_decls.push(smt_declare_const(dsym, dsort))
                                 make_outcome_ok(mut ctx, smt_sym(mut ctx.enc.pool, dsym))
                             }
-                            let merged = smt_ite(mut ctx.enc.pool, cr.expr, tr.expr, ok_alt)
-                            return sym_partial_fail(merged, ctx.outcome_ty)
-                        }
-                        if tr.may_fail {
+                            let merged = smt_ite(mut ctx.enc.pool, c_val, tr.expr, ok_alt)
+                            sym_partial_fail(merged, ctx.outcome_ty)
+                        } else if tr.may_fail {
                             let t_ok = emit_outcome_is_ok(mut ctx, tr.expr)
                             if wrap_outcome {
                                 let t_branch = smt_ite(mut ctx.enc.pool, t_ok, er.expr, tr.expr)
-                                let merged = smt_ite(mut ctx.enc.pool, cr.expr, t_branch, er.expr)
-                                return sym_partial_fail(merged, ctx.outcome_ty)
+                                let merged = smt_ite(mut ctx.enc.pool, c_val, t_branch, er.expr)
+                                sym_partial_fail(merged, ctx.outcome_ty)
+                            } else {
+                                let ok_alt = if er.is_fail || er.may_fail {
+                                    er.expr
+                                } else {
+                                    let dsym = fresh_sym(mut ctx, "__pf_ok")
+                                    let dsort = ctx.enc.sort_of(ctx.tenv, ctx.ok_ty)
+                                    ctx.base_decls.push(smt_declare_const(dsym, dsort))
+                                    make_outcome_ok(mut ctx, smt_sym(mut ctx.enc.pool, dsym))
+                                }
+                                let t_branch = smt_ite(mut ctx.enc.pool, t_ok, ok_alt, tr.expr)
+                                let merged = smt_ite(mut ctx.enc.pool, c_val, t_branch, ok_alt)
+                                sym_partial_fail(merged, ctx.outcome_ty)
                             }
-                            let ok_alt = if er.is_fail || er.may_fail {
-                                er.expr
+                        } else {
+                            er
+                        }
+                        if cr.may_fail {
+                            let c_ok = emit_outcome_is_ok(mut ctx, cr.expr)
+                            let ok_alt = if wrap_outcome || if_res.is_fail || if_res.may_fail {
+                                if_res.expr
                             } else {
                                 let dsym = fresh_sym(mut ctx, "__pf_ok")
                                 let dsort = ctx.enc.sort_of(ctx.tenv, ctx.ok_ty)
                                 ctx.base_decls.push(smt_declare_const(dsym, dsort))
                                 make_outcome_ok(mut ctx, smt_sym(mut ctx.enc.pool, dsym))
                             }
-                            let t_branch = smt_ite(mut ctx.enc.pool, t_ok, ok_alt, tr.expr)
-                            let merged = smt_ite(mut ctx.enc.pool, cr.expr, t_branch, ok_alt)
-                            return sym_partial_fail(merged, ctx.outcome_ty)
+                            return sym_partial_fail(smt_ite(mut ctx.enc.pool, c_ok, ok_alt, cr.expr), ctx.outcome_ty)
                         }
-                        return er
+                        return if_res
                     } else {
                         let cr = sym_exec_expr(mut ctx, cond, suppress_vcs)
+                        if cr.is_fail && cr.terminated {
+                            return sym_term(cr.expr, ctx.outcome_ty, true)
+                        }
+                        let c_val = if cr.may_fail { emit_outcome_ok_val(mut ctx, cr.expr) } else { cr.expr }
+                        let pmark_c_ok = ctx.path_conds.len()
+                        if cr.may_fail { ctx.path_conds.push(emit_outcome_is_ok(mut ctx, cr.expr)) }
                         let pmark_t = ctx.path_conds.len()
                         let lmark_t = ctx.locals.len()
-                        ctx.path_conds.push(cr.expr)
+                        ctx.path_conds.push(c_val)
                         let tr = sym_exec_expr(mut ctx, then_blk, suppress_vcs)
                         restore_locals(mut ctx, lmark_t)
                         restore_paths(mut ctx, pmark_t)
 
                         let pmark_el = ctx.path_conds.len()
                         let lmark_el = ctx.locals.len()
-                        ctx.path_conds.push(smt_not(mut ctx.enc.pool, cr.expr))
+                        ctx.path_conds.push(smt_not(mut ctx.enc.pool, c_val))
                         let elr = sym_exec_expr(mut ctx, else_expr, suppress_vcs)
                         restore_locals(mut ctx, lmark_el)
                         restore_paths(mut ctx, pmark_el)
 
-                        if tr.is_fail && tr.terminated && elr.is_fail && elr.terminated {
-                            let merged = smt_ite(mut ctx.enc.pool, cr.expr, tr.expr, elr.expr)
-                            return sym_term(merged, ctx.outcome_ty, true)
-                        }
-                        let t_may = tr.is_fail || tr.may_fail
-                        let e_may = elr.is_fail || elr.may_fail
-                        if t_may && !e_may {
-                            let pmark_c = ctx.path_conds.len()
-                            if tr.is_fail && tr.terminated {
-                                ctx.path_conds.push(smt_not(mut ctx.enc.pool, cr.expr))
+                        let if_res = if tr.is_fail && tr.terminated && elr.is_fail && elr.terminated {
+                            let merged = smt_ite(mut ctx.enc.pool, c_val, tr.expr, elr.expr)
+                            sym_term(merged, ctx.outcome_ty, true)
+                        } else {
+                            let t_may = tr.is_fail || tr.may_fail
+                            let e_may = elr.is_fail || elr.may_fail
+                            if t_may && !e_may {
+                                let pmark_c = ctx.path_conds.len()
+                                if tr.is_fail && tr.terminated {
+                                    ctx.path_conds.push(smt_not(mut ctx.enc.pool, c_val))
+                                }
+                                let cont = sym_exec_block_outcome(mut ctx, stmts, idx + 1u32, tail, wrap_outcome, suppress_vcs)
+                                restore_paths(mut ctx, pmark_c)
+                                let t_b = if tr.is_fail && tr.terminated {
+                                    tr.expr
+                                } else if wrap_outcome {
+                                    let t_ok = emit_outcome_is_ok(mut ctx, tr.expr)
+                                    smt_ite(mut ctx.enc.pool, t_ok, cont.expr, tr.expr)
+                                } else { cont.expr }
+                                sym_partial_fail(smt_ite(mut ctx.enc.pool, c_val, t_b, cont.expr), if wrap_outcome { ctx.outcome_ty } else { cont.ty })
+                            } else if !t_may && e_may {
+                                let pmark_c = ctx.path_conds.len()
+                                if elr.is_fail && elr.terminated {
+                                    ctx.path_conds.push(c_val)
+                                }
+                                let cont = sym_exec_block_outcome(mut ctx, stmts, idx + 1u32, tail, wrap_outcome, suppress_vcs)
+                                restore_paths(mut ctx, pmark_c)
+                                let e_b = if elr.is_fail && elr.terminated {
+                                    elr.expr
+                                } else if wrap_outcome {
+                                    let e_ok = emit_outcome_is_ok(mut ctx, elr.expr)
+                                    smt_ite(mut ctx.enc.pool, e_ok, cont.expr, elr.expr)
+                                } else { cont.expr }
+                                sym_partial_fail(smt_ite(mut ctx.enc.pool, c_val, cont.expr, e_b), if wrap_outcome { ctx.outcome_ty } else { cont.ty })
+                            } else if t_may && e_may {
+                                let cont = sym_exec_block_outcome(mut ctx, stmts, idx + 1u32, tail, wrap_outcome, suppress_vcs)
+                                let t_b = if tr.is_fail && tr.terminated {
+                                    tr.expr
+                                } else if wrap_outcome {
+                                    let t_ok = emit_outcome_is_ok(mut ctx, tr.expr)
+                                    smt_ite(mut ctx.enc.pool, t_ok, cont.expr, tr.expr)
+                                } else { tr.expr }
+                                let e_b = if elr.is_fail && elr.terminated {
+                                    elr.expr
+                                } else if wrap_outcome {
+                                    let e_ok = emit_outcome_is_ok(mut ctx, elr.expr)
+                                    smt_ite(mut ctx.enc.pool, e_ok, cont.expr, elr.expr)
+                                } else { elr.expr }
+                                sym_partial_fail(smt_ite(mut ctx.enc.pool, c_val, t_b, e_b), if wrap_outcome { ctx.outcome_ty } else { cont.ty })
+                            } else {
+                                sym_exec_block_outcome(mut ctx, stmts, idx + 1u32, tail, wrap_outcome, suppress_vcs)
                             }
-                            let cont = sym_exec_block_outcome(mut ctx, stmts, idx + 1u32, tail, wrap_outcome, suppress_vcs)
-                            restore_paths(mut ctx, pmark_c)
-                            let t_b = if tr.is_fail && tr.terminated {
-                                tr.expr
-                            } else if wrap_outcome {
-                                let t_ok = emit_outcome_is_ok(mut ctx, tr.expr)
-                                smt_ite(mut ctx.enc.pool, t_ok, cont.expr, tr.expr)
-                            } else { cont.expr }
-                            return sym_partial_fail(smt_ite(mut ctx.enc.pool, cr.expr, t_b, cont.expr), if wrap_outcome { ctx.outcome_ty } else { cont.ty })
                         }
-                        if !t_may && e_may {
-                            let pmark_c = ctx.path_conds.len()
-                            if elr.is_fail && elr.terminated {
-                                ctx.path_conds.push(cr.expr)
+                        restore_paths(mut ctx, pmark_c_ok)
+                        if cr.may_fail {
+                            let c_ok = emit_outcome_is_ok(mut ctx, cr.expr)
+                            let ok_alt = if wrap_outcome || if_res.is_fail || if_res.may_fail {
+                                if_res.expr
+                            } else {
+                                let dsym = fresh_sym(mut ctx, "__pf_ok")
+                                let dsort = ctx.enc.sort_of(ctx.tenv, ctx.ok_ty)
+                                ctx.base_decls.push(smt_declare_const(dsym, dsort))
+                                make_outcome_ok(mut ctx, smt_sym(mut ctx.enc.pool, dsym))
                             }
-                            let cont = sym_exec_block_outcome(mut ctx, stmts, idx + 1u32, tail, wrap_outcome, suppress_vcs)
-                            restore_paths(mut ctx, pmark_c)
-                            let e_b = if elr.is_fail && elr.terminated {
-                                elr.expr
-                            } else if wrap_outcome {
-                                let e_ok = emit_outcome_is_ok(mut ctx, elr.expr)
-                                smt_ite(mut ctx.enc.pool, e_ok, cont.expr, elr.expr)
-                            } else { cont.expr }
-                            return sym_partial_fail(smt_ite(mut ctx.enc.pool, cr.expr, cont.expr, e_b), if wrap_outcome { ctx.outcome_ty } else { cont.ty })
+                            return sym_partial_fail(smt_ite(mut ctx.enc.pool, c_ok, ok_alt, cr.expr), ctx.outcome_ty)
                         }
-                        if t_may && e_may {
-                            let cont = sym_exec_block_outcome(mut ctx, stmts, idx + 1u32, tail, wrap_outcome, suppress_vcs)
-                            let t_b = if tr.is_fail && tr.terminated {
-                                tr.expr
-                            } else if wrap_outcome {
-                                let t_ok = emit_outcome_is_ok(mut ctx, tr.expr)
-                                smt_ite(mut ctx.enc.pool, t_ok, cont.expr, tr.expr)
-                            } else { tr.expr }
-                            let e_b = if elr.is_fail && elr.terminated {
-                                elr.expr
-                            } else if wrap_outcome {
-                                let e_ok = emit_outcome_is_ok(mut ctx, elr.expr)
-                                smt_ite(mut ctx.enc.pool, e_ok, cont.expr, elr.expr)
-                            } else { elr.expr }
-                            return sym_partial_fail(smt_ite(mut ctx.enc.pool, cr.expr, t_b, e_b), if wrap_outcome { ctx.outcome_ty } else { cont.ty })
-                        }
-                        return sym_exec_block_outcome(mut ctx, stmts, idx + 1u32, tail, wrap_outcome, suppress_vcs)
+                        return if_res
                     }
                 },
                 taut_syntax.ExprKind.Match { scrutinee, arms } => {
                     if arms.len > 0u32 {
                         let sr = sym_exec_expr(mut ctx, scrutinee, suppress_vcs)
+                        if sr.is_fail && sr.terminated {
+                            return sym_term(sr.expr, ctx.outcome_ty, true)
+                        }
+                        let s_val = if sr.may_fail { emit_outcome_ok_val(mut ctx, sr.expr) } else { sr.expr }
+                        let pmark_s_ok = ctx.path_conds.len()
+                        if sr.may_fail { ctx.path_conds.push(emit_outcome_is_ok(mut ctx, sr.expr)) }
                         let flat_conds: Vec<SmtExpr> = Vec.new()
                         let flat_exprs: Vec<SmtExpr> = Vec.new()
-                        let flat_fails: Vec<bool> = Vec.new()
+                        let flat_term_fail: Vec<bool> = Vec.new()
+                        let flat_may_fail: Vec<bool> = Vec.new()
                         let prior_neg = smt_bool(ctx.enc.pool, true)
                         let any_fail = false
-                        let all_fail = true
+                        let all_term_fail = true
                         let ai: u32 = 0u32
                         while ai < arms.len {
                             let arm = ctx.ast.match_arms[(arms.start + ai).to_u64()]
-                            let alts = sym_exec_pat_match(mut ctx, arm.pat, sr.expr, sr.ty)
+                            let alts = sym_exec_pat_match(mut ctx, arm.pat, s_val, sr.ty)
                             let ji: u64 = 0u64
                             while ji < alts.len() {
                                 let alt_cond = alts[ji].0
@@ -3066,31 +3461,34 @@ priv fn sym_exec_block_outcome(
                                 let br = sym_exec_expr(mut ctx, arm.body, suppress_vcs)
                                 restore_locals(mut ctx, lmark)
                                 restore_paths(mut ctx, pmark)
-                                if br.is_fail { any_fail = true } else { all_fail = false }
+                                let b_term = br.is_fail && br.terminated
+                                let b_may = br.is_fail || br.may_fail
+                                if b_may { any_fail = true }
+                                if !b_term { all_term_fail = false }
                                 flat_conds.push(alt_cond)
                                 flat_exprs.push(br.expr)
-                                flat_fails.push(br.is_fail)
+                                flat_term_fail.push(b_term)
+                                flat_may_fail.push(b_may)
                                 prior_neg = smt_and2(mut ctx.enc.pool, prior_neg, smt_not(mut ctx.enc.pool, alt_cond))
                                 ji = ji + 1u64
                             }
                             ai = ai + 1u32
                         }
-                        if all_fail && flat_exprs.len() > 0u64 {
+                        let m_res = if all_term_fail && flat_exprs.len() > 0u64 {
                             let acc = flat_exprs[flat_exprs.len() - 1u64]
                             let ri = flat_exprs.len() - 1u64
                             while ri > 0u64 {
                                 ri = ri - 1u64
                                 acc = smt_ite(mut ctx.enc.pool, flat_conds[ri], flat_exprs[ri], acc)
                             }
-                            return sym_term(acc, ctx.outcome_ty, true)
-                        }
-                        if any_fail && flat_exprs.len() > 0u64 {
+                            sym_term(acc, ctx.outcome_ty, true)
+                        } else if any_fail && flat_exprs.len() > 0u64 {
                             let non_fail_disj = smt_bool(ctx.enc.pool, false)
                             let p_neg = smt_bool(ctx.enc.pool, true)
                             let fi: u64 = 0u64
                             while fi < flat_conds.len() {
                                 let eff = smt_and2(mut ctx.enc.pool, p_neg, flat_conds[fi])
-                                if !flat_fails[fi] {
+                                if !flat_term_fail[fi] {
                                     non_fail_disj = smt_or2(mut ctx.enc.pool, non_fail_disj, eff)
                                 }
                                 p_neg = smt_and2(mut ctx.enc.pool, p_neg, smt_not(mut ctx.enc.pool, flat_conds[fi]))
@@ -3100,22 +3498,74 @@ priv fn sym_exec_block_outcome(
                             ctx.path_conds.push(non_fail_disj)
                             let cont = sym_exec_block_outcome(mut ctx, stmts, idx + 1u32, tail, wrap_outcome, suppress_vcs)
                             restore_paths(mut ctx, pmark_c)
+                            let ok_alt = if wrap_outcome || cont.is_fail || cont.may_fail {
+                                cont.expr
+                            } else {
+                                let dsym = fresh_sym(mut ctx, "__pf_ok")
+                                let dsort = ctx.enc.sort_of(ctx.tenv, ctx.ok_ty)
+                                ctx.base_decls.push(smt_declare_const(dsym, dsort))
+                                make_outcome_ok(mut ctx, smt_sym(mut ctx.enc.pool, dsym))
+                            }
                             let last_i = flat_exprs.len() - 1u64
-                            let acc = if flat_fails[last_i] { flat_exprs[last_i] } else { cont.expr }
+                            let acc = if flat_term_fail[last_i] {
+                                flat_exprs[last_i]
+                            } else if flat_may_fail[last_i] {
+                                let b_ok = emit_outcome_is_ok(mut ctx, flat_exprs[last_i])
+                                smt_ite(mut ctx.enc.pool, b_ok, ok_alt, flat_exprs[last_i])
+                            } else { ok_alt }
                             let ri = last_i
                             while ri > 0u64 {
                                 ri = ri - 1u64
-                                let br_e = if flat_fails[ri] { flat_exprs[ri] } else { cont.expr }
+                                let br_e = if flat_term_fail[ri] {
+                                    flat_exprs[ri]
+                                } else if flat_may_fail[ri] {
+                                    let b_ok = emit_outcome_is_ok(mut ctx, flat_exprs[ri])
+                                    smt_ite(mut ctx.enc.pool, b_ok, ok_alt, flat_exprs[ri])
+                                } else { ok_alt }
                                 acc = smt_ite(mut ctx.enc.pool, flat_conds[ri], br_e, acc)
                             }
-                            return sym_ok(acc, if wrap_outcome { ctx.outcome_ty } else { cont.ty })
+                            sym_partial_fail(acc, ctx.outcome_ty)
+                        } else {
+                            sym_exec_block_outcome(mut ctx, stmts, idx + 1u32, tail, wrap_outcome, suppress_vcs)
                         }
-                        return sym_exec_block_outcome(mut ctx, stmts, idx + 1u32, tail, wrap_outcome, suppress_vcs)
+                        restore_paths(mut ctx, pmark_s_ok)
+                        if sr.may_fail {
+                            let s_ok = emit_outcome_is_ok(mut ctx, sr.expr)
+                            let ok_alt = if wrap_outcome || m_res.is_fail || m_res.may_fail {
+                                m_res.expr
+                            } else {
+                                let dsym = fresh_sym(mut ctx, "__pf_ok")
+                                let dsort = ctx.enc.sort_of(ctx.tenv, ctx.ok_ty)
+                                ctx.base_decls.push(smt_declare_const(dsym, dsort))
+                                make_outcome_ok(mut ctx, smt_sym(mut ctx.enc.pool, dsym))
+                            }
+                            return sym_partial_fail(smt_ite(mut ctx.enc.pool, s_ok, ok_alt, sr.expr), ctx.outcome_ty)
+                        }
+                        return m_res
                     }
                 },
                 _ => {},
             }
-            let _ = sym_exec_expr(mut ctx, expr, suppress_vcs)
+            let stmt_r = sym_exec_expr(mut ctx, expr, suppress_vcs)
+            if stmt_r.is_fail && stmt_r.terminated {
+                return sym_term(stmt_r.expr, ctx.outcome_ty, true)
+            }
+            if stmt_r.is_fail || stmt_r.may_fail {
+                let s_ok = emit_outcome_is_ok(mut ctx, stmt_r.expr)
+                let pmark_s = ctx.path_conds.len()
+                ctx.path_conds.push(s_ok)
+                let cont = sym_exec_block_outcome(mut ctx, stmts, idx + 1u32, tail, wrap_outcome, suppress_vcs)
+                restore_paths(mut ctx, pmark_s)
+                let ok_alt = if wrap_outcome || cont.is_fail || cont.may_fail {
+                    cont.expr
+                } else {
+                    let dsym = fresh_sym(mut ctx, "__pf_ok")
+                    let dsort = ctx.enc.sort_of(ctx.tenv, ctx.ok_ty)
+                    ctx.base_decls.push(smt_declare_const(dsym, dsort))
+                    make_outcome_ok(mut ctx, smt_sym(mut ctx.enc.pool, dsym))
+                }
+                return sym_partial_fail(smt_ite(mut ctx.enc.pool, s_ok, ok_alt, stmt_r.expr), ctx.outcome_ty)
+            }
             sym_exec_block_outcome(mut ctx, stmts, idx + 1u32, tail, wrap_outcome, suppress_vcs)
         },
     }
@@ -3207,19 +3657,44 @@ priv fn sym_exec_expr(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymRe
             sym_ok(smt_sym(mut ctx.enc.pool, smt_safe_id(ps)), ty)
         },
         taut_syntax.ExprKind.Unary { op, operand } => {
-            let r = sym_exec_expr(mut ctx, operand, suppress_vcs)
+            let eff_ty = expr_ty(ctx, expr_id)
             match op {
-                taut_syntax.UnOp.Not => sym_ok(smt_not(mut ctx.enc.pool, r.expr), taut_typecheck.TY_BOOL),
+                taut_syntax.UnOp.Not => {
+                    let r = sym_exec_expr(mut ctx, operand, suppress_vcs)
+                    sym_ok(smt_not(mut ctx.enc.pool, r.expr), taut_typecheck.TY_BOOL)
+                },
                 taut_syntax.UnOp.Neg => {
-                    if ty_is_wrap32(ctx.tenv, r.ty) {
-                        return sym_ok(smt_bv_neg(mut ctx.enc.pool, r.expr), r.ty)
+                    let oid = unwrap_paren_blk(ctx.ast, operand)
+                    match ctx.ast.exprs[oid.to_u64()].kind {
+                        taut_syntax.ExprKind.DecLit { raw } => {
+                            let (bv, ls) = parse_dec_lit_big(raw)
+                            let ts = match ty_decimal_scale(ctx.tenv, eff_ty) { Option.Some(s) => s, Option.None => ls }
+                            let res_ty = if eff_ty.raw != taut_typecheck.TY_ERROR.raw { eff_ty } else { expr_ty(ctx, oid) }
+                            return sym_ok(smt_int_big(mut ctx.enc.pool, taut_base.BigInt.neg(rescale_big(bv, ls, ts))), res_ty)
+                        },
+                        taut_syntax.ExprKind.IntLit { raw } => {
+                            let bv = taut_base.BigInt.neg(parse_int_lit_big(raw))
+                            let res_ty = if eff_ty.raw != taut_typecheck.TY_ERROR.raw { eff_ty } else { expr_ty(ctx, oid) }
+                            if ty_is_wrap32(ctx.tenv, res_ty) {
+                                let s = try { taut_base.BigInt.to_str(bv)? } catch { _ => "0" }
+                                let iv = match parse_smt_i64(s) { Option.Some(v) => v, Option.None => 0i64 }
+                                return sym_ok(smt_bv32(mut ctx.enc.pool, iv), res_ty)
+                            }
+                            return sym_ok(smt_int_big(mut ctx.enc.pool, bv), res_ty)
+                        },
+                        _ => {},
+                    }
+                    let r = sym_exec_expr(mut ctx, operand, suppress_vcs)
+                    let res_ty = if eff_ty.raw != taut_typecheck.TY_ERROR.raw { eff_ty } else { r.ty }
+                    if ty_is_wrap32(ctx.tenv, res_ty) {
+                        return sym_ok(smt_bv_neg(mut ctx.enc.pool, r.expr), res_ty)
                     }
                     let res = smt_neg(mut ctx.enc.pool, r.expr)
-                    if !suppress_vcs && !ctx.in_contract && ty_is_int32(ctx.tenv, r.ty) {
+                    if !suppress_vcs && !ctx.in_contract && ty_is_int32(ctx.tenv, res_ty) {
                         let claim = smt_in_range(mut ctx.enc.pool, res, INT32_MIN, INT32_MAX)
                         emit_vc(mut ctx, VcKind.IntOverflow, "unary negation Int32 overflow", span, claim, true, false)
                     }
-                    sym_ok(res, r.ty)
+                    sym_ok(res, res_ty)
                 },
             }
         },
@@ -3466,11 +3941,15 @@ priv fn sym_exec_expr(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymRe
                         j = j + 1u32
                     }
                     let fv = if fv_id != taut_syntax.NO_ID {
-                        sym_exec_expr(mut ctx, fv_id, suppress_vcs).expr
+                        let fr = sym_exec_expr(mut ctx, fv_id, suppress_vcs)
+                        if !suppress_vcs {
+                            emit_ty_check_vcs(mut ctx, ef.ty, fr.expr, ctx.ast.exprs[fv_id.to_u64()].span, "record.${ef.name}")
+                        }
+                        fr.expr
                     } else {
                         match sp_e {
                             Option.Some(se) => smt_app1(mut ctx.enc.pool, ef.accessor, se),
-                            Option.None => smt_int(mut ctx.enc.pool, 0i64),
+                            Option.None => sym_unknown(mut ctx, ef.ty, "record_missing_field").expr,
                         }
                     }
                     cargs.push(fv)
@@ -3478,7 +3957,7 @@ priv fn sym_exec_expr(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymRe
                 }
                 return sym_ok(smt_app(mut ctx.enc.pool, c.smt_name, cargs.view_of()), ty)
             }
-            sym_ok(smt_int(mut ctx.enc.pool, 0i64), ty)
+            sym_unknown(mut ctx, ty, "record_empty_info")
         },
         taut_syntax.ExprKind.Assume { id, body } => {
             ctx.cur_fn_uses_assume = true
@@ -3501,51 +3980,78 @@ priv fn sym_exec_expr(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymRe
         },
         taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
             let cr = sym_exec_expr(mut ctx, cond, suppress_vcs)
+            if cr.is_fail && cr.terminated {
+                return sym_term(cr.expr, ctx.outcome_ty, true)
+            }
+            let c_val = if cr.may_fail { emit_outcome_ok_val(mut ctx, cr.expr) } else { cr.expr }
+            let pmark_c_ok = ctx.path_conds.len()
+            if cr.may_fail { ctx.path_conds.push(emit_outcome_is_ok(mut ctx, cr.expr)) }
             let pmark_t = ctx.path_conds.len()
             let lmark_t = ctx.locals.len()
-            ctx.path_conds.push(cr.expr)
+            ctx.path_conds.push(c_val)
             let tr = sym_exec_expr(mut ctx, then_blk, suppress_vcs)
             restore_locals(mut ctx, lmark_t)
             restore_paths(mut ctx, pmark_t)
 
-            if else_expr == taut_syntax.NO_ID {
+            let if_res = if else_expr == taut_syntax.NO_ID {
                 if tr.is_fail || tr.may_fail {
                     let dsym = fresh_sym(mut ctx, "__pf_ok")
                     let dsort = ctx.enc.sort_of(ctx.tenv, ctx.ok_ty)
                     ctx.base_decls.push(smt_declare_const(dsym, dsort))
                     let ok_alt = make_outcome_ok(mut ctx, smt_sym(mut ctx.enc.pool, dsym))
-                    return sym_partial_fail(smt_ite(mut ctx.enc.pool, cr.expr, tr.expr, ok_alt), ctx.outcome_ty)
+                    sym_partial_fail(smt_ite(mut ctx.enc.pool, c_val, tr.expr, ok_alt), ctx.outcome_ty)
+                } else {
+                    tr
                 }
-                return tr
+            } else {
+                let pmark_e = ctx.path_conds.len()
+                let lmark_e = ctx.locals.len()
+                ctx.path_conds.push(smt_not(mut ctx.enc.pool, c_val))
+                let er = sym_exec_expr(mut ctx, else_expr, suppress_vcs)
+                restore_locals(mut ctx, lmark_e)
+                restore_paths(mut ctx, pmark_e)
+                if tr.is_fail && tr.terminated && er.is_fail && er.terminated {
+                    sym_term(smt_ite(mut ctx.enc.pool, c_val, tr.expr, er.expr), ctx.outcome_ty, true)
+                } else if tr.is_fail || tr.may_fail || er.is_fail || er.may_fail {
+                    let t_e = if tr.is_fail || tr.may_fail { tr.expr } else { make_outcome_ok(mut ctx, tr.expr) }
+                    let e_e = if er.is_fail || er.may_fail { er.expr } else { make_outcome_ok(mut ctx, er.expr) }
+                    sym_partial_fail(smt_ite(mut ctx.enc.pool, c_val, t_e, e_e), ctx.outcome_ty)
+                } else {
+                    sym_ok(smt_ite(mut ctx.enc.pool, c_val, tr.expr, er.expr), ty)
+                }
             }
-            let pmark_e = ctx.path_conds.len()
-            let lmark_e = ctx.locals.len()
-            ctx.path_conds.push(smt_not(mut ctx.enc.pool, cr.expr))
-            let er = sym_exec_expr(mut ctx, else_expr, suppress_vcs)
-            restore_locals(mut ctx, lmark_e)
-            restore_paths(mut ctx, pmark_e)
-            if tr.is_fail && tr.terminated && er.is_fail && er.terminated {
-                return sym_term(smt_ite(mut ctx.enc.pool, cr.expr, tr.expr, er.expr), ctx.outcome_ty, true)
+            restore_paths(mut ctx, pmark_c_ok)
+            if cr.may_fail {
+                let c_ok = emit_outcome_is_ok(mut ctx, cr.expr)
+                let ok_alt = if if_res.is_fail || if_res.may_fail { if_res.expr } else { make_outcome_ok(mut ctx, if_res.expr) }
+                return sym_partial_fail(smt_ite(mut ctx.enc.pool, c_ok, ok_alt, cr.expr), ctx.outcome_ty)
             }
-            if tr.is_fail || tr.may_fail || er.is_fail || er.may_fail {
-                let t_e = if tr.is_fail || tr.may_fail { tr.expr } else { make_outcome_ok(mut ctx, tr.expr) }
-                let e_e = if er.is_fail || er.may_fail { er.expr } else { make_outcome_ok(mut ctx, er.expr) }
-                return sym_partial_fail(smt_ite(mut ctx.enc.pool, cr.expr, t_e, e_e), ctx.outcome_ty)
-            }
-            sym_ok(smt_ite(mut ctx.enc.pool, cr.expr, tr.expr, er.expr), ty)
+            if_res
         },
         taut_syntax.ExprKind.Match { scrutinee, arms } => {
             let sr = sym_exec_expr(mut ctx, scrutinee, suppress_vcs)
+            if sr.is_fail && sr.terminated {
+                return sym_term(sr.expr, ctx.outcome_ty, true)
+            }
+            let s_val = if sr.may_fail { emit_outcome_ok_val(mut ctx, sr.expr) } else { sr.expr }
+            let pmark_s_ok = ctx.path_conds.len()
+            if sr.may_fail { ctx.path_conds.push(emit_outcome_is_ok(mut ctx, sr.expr)) }
             let n = arms.len
-            if n == 0u32 { return sym_ok(smt_int(mut ctx.enc.pool, 0i64), ty) }
-            // Collect per-alternative (cond, body_expr) so `PatKind.Or` NEVER merges refinements!
+            if n == 0u32 {
+                restore_paths(mut ctx, pmark_s_ok)
+                return sym_unknown(mut ctx, ty, "empty_match")
+            }
             let flat_conds: Vec<SmtExpr> = Vec.new()
             let flat_bodies: Vec<SmtExpr> = Vec.new()
+            let flat_is_fail: Vec<bool> = Vec.new()
+            let flat_may_fail: Vec<bool> = Vec.new()
+            let any_fail = false
+            let all_term_fail = true
             let prior_neg = smt_bool(ctx.enc.pool, true)
             let ai: u32 = 0u32
             while ai < n {
                 let arm = ctx.ast.match_arms[(arms.start + ai).to_u64()]
-                let alts = sym_exec_pat_match(mut ctx, arm.pat, sr.expr, sr.ty)
+                let alts = sym_exec_pat_match(mut ctx, arm.pat, s_val, sr.ty)
                 let ji: u64 = 0u64
                 while ji < alts.len() {
                     let alt_cond = alts[ji].0
@@ -3571,20 +4077,55 @@ priv fn sym_exec_expr(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymRe
                     let br = sym_exec_expr(mut ctx, arm.body, suppress_vcs)
                     restore_locals(mut ctx, lmark)
                     restore_paths(mut ctx, pmark)
+                    if br.is_fail || br.may_fail { any_fail = true }
+                    if !(br.is_fail && br.terminated) { all_term_fail = false }
                     flat_conds.push(alt_cond)
                     flat_bodies.push(br.expr)
+                    flat_is_fail.push(br.is_fail)
+                    flat_may_fail.push(br.may_fail)
                     prior_neg = smt_and2(mut ctx.enc.pool, prior_neg, smt_not(mut ctx.enc.pool, alt_cond))
                     ji = ji + 1u64
                 }
                 ai = ai + 1u32
             }
-            let acc = flat_bodies[flat_bodies.len() - 1u64]
-            let ri = flat_bodies.len() - 1u64
-            while ri > 0u64 {
-                ri = ri - 1u64
-                acc = smt_ite(mut ctx.enc.pool, flat_conds[ri], flat_bodies[ri], acc)
+            if flat_bodies.len() == 0u64 {
+                restore_paths(mut ctx, pmark_s_ok)
+                return sym_unknown(mut ctx, ty, "match_no_alts")
             }
-            sym_ok(acc, ty)
+            let m_res = if all_term_fail {
+                let acc = flat_bodies[flat_bodies.len() - 1u64]
+                let ri = flat_bodies.len() - 1u64
+                while ri > 0u64 {
+                    ri = ri - 1u64
+                    acc = smt_ite(mut ctx.enc.pool, flat_conds[ri], flat_bodies[ri], acc)
+                }
+                sym_term(acc, ctx.outcome_ty, true)
+            } else if any_fail {
+                let last_i = flat_bodies.len() - 1u64
+                let acc = if flat_is_fail[last_i] || flat_may_fail[last_i] { flat_bodies[last_i] } else { make_outcome_ok(mut ctx, flat_bodies[last_i]) }
+                let ri = last_i
+                while ri > 0u64 {
+                    ri = ri - 1u64
+                    let b_e = if flat_is_fail[ri] || flat_may_fail[ri] { flat_bodies[ri] } else { make_outcome_ok(mut ctx, flat_bodies[ri]) }
+                    acc = smt_ite(mut ctx.enc.pool, flat_conds[ri], b_e, acc)
+                }
+                sym_partial_fail(acc, ctx.outcome_ty)
+            } else {
+                let acc = flat_bodies[flat_bodies.len() - 1u64]
+                let ri = flat_bodies.len() - 1u64
+                while ri > 0u64 {
+                    ri = ri - 1u64
+                    acc = smt_ite(mut ctx.enc.pool, flat_conds[ri], flat_bodies[ri], acc)
+                }
+                sym_ok(acc, ty)
+            }
+            restore_paths(mut ctx, pmark_s_ok)
+            if sr.may_fail {
+                let s_ok = emit_outcome_is_ok(mut ctx, sr.expr)
+                let ok_alt = if m_res.is_fail || m_res.may_fail { m_res.expr } else { make_outcome_ok(mut ctx, m_res.expr) }
+                return sym_partial_fail(smt_ite(mut ctx.enc.pool, s_ok, ok_alt, sr.expr), ctx.outcome_ty)
+            }
+            m_res
         },
         taut_syntax.ExprKind.Pipe { left, right } => {
             let rid = unwrap_paren_blk(ctx.ast, right)
@@ -3889,7 +4430,7 @@ priv fn verify_single_fn(
                     },
                     _ => sym_exec_expr(mut ctx, bid, false),
                 }
-                if r.is_fail { r } else { sym_ok(make_outcome_ok(mut ctx, r.expr), ctx.outcome_ty) }
+                if r.is_fail || r.may_fail { r } else { sym_ok(make_outcome_ok(mut ctx, r.expr), ctx.outcome_ty) }
             },
         }
         // Emit return-type DomainBound/OpaqueInvariant VCs on Ok value
@@ -4484,9 +5025,24 @@ priv fn compute_fn_sccs(
                                 match tenv.modules[mi].name_to_idx.get_view_str(fn_name) {
                                     Option.Some(fidx_v) => {
                                         let fidx = fidx_v.to_owned().to_u64()
-                                        if fidx < n && fd.body != taut_syntax.NO_ID {
+                                        if fidx < n {
                                             let es: Vec<u32> = Vec.new()
-                                            collect_expr_callees(a, tenv, mi.to_u32(), fd.body, mut es)
+                                            if fd.body != taut_syntax.NO_ID {
+                                                collect_expr_callees(a, tenv, mi.to_u32(), fd.body, mut es)
+                                            }
+                                            let rci: u32 = 0u32
+                                            while rci < fd.req_clauses.len {
+                                                collect_expr_callees(a, tenv, mi.to_u32(), a.id_pool[(fd.req_clauses.start + rci).to_u64()], mut es)
+                                                rci = rci + 1u32
+                                            }
+                                            let eci: u32 = 0u32
+                                            while eci < fd.ens_clauses.len {
+                                                collect_expr_callees(a, tenv, mi.to_u32(), a.id_pool[(fd.ens_clauses.start + eci).to_u64()], mut es)
+                                                eci = eci + 1u32
+                                            }
+                                            if fd.decreases != taut_syntax.NO_ID {
+                                                collect_expr_callees(a, tenv, mi.to_u32(), fd.decreases, mut es)
+                                            }
                                             let ei: u64 = 0u64
                                             while ei < es.len() {
                                                 adj[fidx].push(es[ei])
@@ -4751,7 +5307,7 @@ priv fn check_module_type_invariants(
                         want_model: false,
                         rlimit: opts.rlimit,
                     })
-                    if !(inh_zr.status is Z3SatStatus.Sat) {
+                    if ctx.has_unknown || !(inh_zr.status is Z3SatStatus.Sat) {
                         uninhabited.push(tname)
                     }
                     cur_tenv = ctx.tenv
@@ -4765,6 +5321,114 @@ priv fn check_module_type_invariants(
             }
         }
         di = di + 1u64
+    }
+    // Also verify `TopDecl.Machine` `init` and `update` expressions for safety VCs (e.g., `init: 1 / 0`)
+    let mci: u64 = 0u64
+    while mci < cur_tenv.machines.len() {
+        let mc = cur_tenv.machines[mci]
+        if mc.mod_idx == mod_idx {
+            let mname = mc.name.clone()
+            let m_init = mc.init_expr
+            let m_upd = mc.update_expr
+            let mctx = VcCtx {
+                enc: SmtTypeEncoder.new(),
+                tenv: cur_tenv,
+                mod_idx,
+                ast: cur_ast,
+                report: cur_rep,
+                all_asts: cur_aa,
+                all_reports: cur_ar,
+                path_to_ast: cur_p2a,
+                opts: clone_verify_options(opts),
+                fn_info_idx: 0u32,
+                fn_name: "machine:${mname}",
+                outcome_ty: taut_typecheck.TY_INT,
+                ok_ty: taut_typecheck.TY_INT,
+                err_ty: taut_typecheck.TY_NEVER,
+                has_fails: false,
+                self_expr: smt_sym(mut SmtPool.new(), "self"),
+                self_ty: taut_typecheck.TY_ERROR,
+                locals: Vec.new(),
+                path_conds: Vec.new(),
+                base_decls: Vec.new(),
+                base_assums: Vec.new(),
+                extra_axioms: Vec.new(),
+                pending_vcs: Vec.new(),
+                sum_entries: Vec.new(),
+                count_entries: Vec.new(),
+                all_entries: Vec.new(),
+                contains_entries: Vec.new(),
+                uf_decls: std.Set.new(),
+                let_counter: 0u32,
+                vc_counter: 0u32,
+                in_contract: false,
+                in_requires: false,
+                in_ensures: false,
+                cur_decreases_expr: taut_syntax.NO_ID,
+                cur_decreases_init: smt_sym(mut SmtPool.new(), "0"),
+                cur_decreases_ty: taut_typecheck.TY_INT,
+                has_decreases: false,
+                inline_depth: 0u32,
+                cur_fn_uses_assume: false,
+                has_unknown: false,
+                unverified_deps: Vec.new(),
+                assumed_deps: Vec.new(),
+                scc_ids: Vec.new(),
+                fn_statuses: std.Map.new(),
+                called_fn_idxs: Vec.new(),
+                param_names: Vec.new(),
+                param_types: Vec.new(),
+                use_octagon: false,
+                oct: Octagon.new(1u32),
+                oct_vars: std.Map.new(),
+                oct_next_var: 0u32,
+                oct_max_vars: 1u32,
+            }
+            if m_init != taut_syntax.NO_ID {
+                let _ = sym_exec_expr(mut mctx, m_init, false)
+            }
+            if m_upd != taut_syntax.NO_ID {
+                let _ = sym_exec_expr(mut mctx, m_upd, false)
+            }
+            let mvi: u64 = 0u64
+            while mvi < mctx.pending_vcs.len() {
+                let pv = mctx.pending_vcs[mvi]
+                let zr = Z3Session.check(mut sess, Z3Query {
+                    id: pv.id.clone(),
+                    smt_body: pv.smt_body.clone(),
+                    want_model: pv.want_model,
+                    rlimit: opts.rlimit,
+                })
+                if !(zr.status is Z3SatStatus.Unsat) {
+                    failed_wd_vcs.push(VcResult {
+                        id: pv.id.clone(),
+                        kind: pv.kind,
+                        description: "machine ${mname}: ${pv.description}",
+                        line: pv.line,
+                        col: pv.col,
+                        passed: false,
+                        z3_status: zr.status,
+                        discharged_by: "z3",
+                        duration_ms: zr.duration_ms,
+                        duration_ns: zr.duration_ns,
+                        model: zr.model,
+                        has_model: zr.has_model,
+                        raw_model: zr.raw_model,
+                        error_message: zr.error_message,
+                        modular_spec_gap: false,
+                        replay_detail: "",
+                    })
+                }
+                mvi = mvi + 1u64
+            }
+            cur_tenv = mctx.tenv
+            cur_ast = mctx.ast
+            cur_rep = mctx.report
+            cur_aa = mctx.all_asts
+            cur_ar = mctx.all_reports
+            cur_p2a = mctx.path_to_ast
+        }
+        mci = mci + 1u64
     }
     (uninhabited, failed_wd_vcs, cur_tenv, cur_ast, cur_rep, cur_aa, cur_ar, cur_p2a)
 }

@@ -57,23 +57,19 @@ priv fn find_substr_after(hay: view str, needle: view str, start: u64) -> Option
     Option.None
 }
 
+priv fn is_unary_prev(b: u8) -> bool {
+    b == 40u8 || b == 91u8 || b == 123u8 || b == 44u8 || b == 58u8 || b == 59u8
+        || b == 61u8 || b == 60u8 || b == 62u8 || b == 43u8 || b == 45u8
+        || b == 42u8 || b == 47u8 || b == 37u8 || b == 33u8 || b == 38u8 || b == 124u8
+}
+
 /// Generates a bounded, deterministic set of concrete mutants across ALL function bodies (`= {` or `= `).
+/// Scans tokens cleanly without requiring surrounding whitespace (skipping comments, strings, `=>`, `->`, `..`, and unary `-`).
 pub fn generate_source_mutants(src: view str, max_mutants: u64) -> Vec<SourceMutant> {
     let mutants: Vec<SourceMutant> = Vec.new()
     let idx: u64 = 0u64
     let scan_from: u64 = 0u64
-    let rel_pairs: [(str, str); 4] = [
-        (" < ", " <= "),
-        (" > ", " >= "),
-        (" == ", " != "),
-        (" != ", " == "),
-    ]
-    let arith_pairs: [(str, str); 2] = [
-        (" + ", " - "),
-        (" - ", " + "),
-    ]
 
-    // Walk every function body occurrence (`= {` or `= `) across the module!
     while mutants.len() < max_mutants && scan_from < src.len() {
         let p_blk = find_substr_after(src, "= {", scan_from)
         let p_eq = find_substr_after(src, "\n= ", scan_from)
@@ -87,7 +83,6 @@ pub fn generate_source_mutants(src: view str, max_mutants: u64) -> Vec<SourceMut
             Option.Some(p) => p,
             Option.None => break,
         }
-        // Bound this body scan to the next top-level `fn ` / `pub ` decl (or EOF)
         let next_fn = match find_substr_after(src, "\npub ", body_start + 3u64) {
             Option.Some(p) => p,
             Option.None => match find_substr_after(src, "\nfn ", body_start + 3u64) {
@@ -97,53 +92,94 @@ pub fn generate_source_mutants(src: view str, max_mutants: u64) -> Vec<SourceMut
         }
         let body_slice = src[0u64..next_fn]
 
-        // 1. Relational operator flips inside this body (ALL occurrences up to max_mutants)
-        let ri: u64 = 0u64
-        while ri < 4u64 && mutants.len() < max_mutants {
-            let (from_s, to_s) = rel_pairs[ri]
-            let rpos = body_start
-            while mutants.len() < max_mutants {
-                match find_substr_after(body_slice, from_s, rpos) {
-                    Option.Some(p) => {
-                        mutants.push(SourceMutant {
-                            id: "m_${idx}",
-                            kind: "RelationalFlip",
-                            description: "replace '${from_s.trim()}' with '${to_s.trim()}'",
-                            mutated_src: replace_first_at(src, p, from_s, to_s),
-                        })
-                        idx = idx + 1u64
-                        rpos = p + from_s.len()
-                    },
-                    Option.None => break,
-                }
+        // 1. Lexer-aware relational & arithmetic operator flips (works with OR without spaces, e.g. `y+1`!)
+        let pos = body_start + 1u64
+        let prev_non_ws: u8 = 61u8
+        while pos < next_fn && mutants.len() < max_mutants {
+            let b = src.byte(pos)
+            // Skip line comments `//...\n`
+            if b == 47u8 && pos + 1u64 < next_fn && src.byte(pos + 1u64) == 47u8 {
+                pos = pos + 2u64
+                while pos < next_fn && src.byte(pos) != 10u8 { pos = pos + 1u64 }
+                continue
             }
-            ri = ri + 1u64
+            // Skip string literals `"..."`
+            if b == 34u8 {
+                pos = pos + 1u64
+                while pos < next_fn {
+                    let sb = src.byte(pos)
+                    if sb == 92u8 { pos = pos + 2u64; continue }
+                    pos = pos + 1u64
+                    if sb == 34u8 { break }
+                }
+                prev_non_ws = 34u8
+                continue
+            }
+            // Skip whitespace
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+                pos = pos + 1u64
+                continue
+            }
+            let b2: u8 = if pos + 1u64 < next_fn { src.byte(pos + 1u64) } else { 0u8 }
+            // Skip `=>`, `->`, `..`, `&&`, `||`
+            if (b == 61u8 && b2 == 62u8) || (b == 45u8 && b2 == 62u8) || (b == 46u8 && b2 == 46u8)
+                || (b == 38u8 && b2 == 38u8) || (b == 124u8 && b2 == 124u8) {
+                pos = pos + 2u64
+                prev_non_ws = b2
+                continue
+            }
+            // 2-char relational flips: `<=`, `>=`, `==`, `!=`
+            if b == 60u8 && b2 == 61u8 {
+                mutants.push(SourceMutant { id: "m_${idx}", kind: "RelationalFlip", description: "replace '<=' with '<'", mutated_src: replace_first_at(src, pos, "<=", "<") })
+                idx = idx + 1u64; pos = pos + 2u64; prev_non_ws = 61u8; continue
+            }
+            if b == 62u8 && b2 == 61u8 {
+                mutants.push(SourceMutant { id: "m_${idx}", kind: "RelationalFlip", description: "replace '>=' with '>'", mutated_src: replace_first_at(src, pos, ">=", ">") })
+                idx = idx + 1u64; pos = pos + 2u64; prev_non_ws = 61u8; continue
+            }
+            if b == 61u8 && b2 == 61u8 {
+                mutants.push(SourceMutant { id: "m_${idx}", kind: "RelationalFlip", description: "replace '==' with '!='", mutated_src: replace_first_at(src, pos, "==", "!=") })
+                idx = idx + 1u64; pos = pos + 2u64; prev_non_ws = 61u8; continue
+            }
+            if b == 33u8 && b2 == 61u8 {
+                mutants.push(SourceMutant { id: "m_${idx}", kind: "RelationalFlip", description: "replace '!=' with '=='", mutated_src: replace_first_at(src, pos, "!=", "==") })
+                idx = idx + 1u64; pos = pos + 2u64; prev_non_ws = 61u8; continue
+            }
+            // 1-char relational flips: `<`, `>`
+            if b == 60u8 {
+                mutants.push(SourceMutant { id: "m_${idx}", kind: "RelationalFlip", description: "replace '<' with '<='", mutated_src: replace_first_at(src, pos, "<", "<=") })
+                idx = idx + 1u64; pos = pos + 1u64; prev_non_ws = b; continue
+            }
+            if b == 62u8 {
+                mutants.push(SourceMutant { id: "m_${idx}", kind: "RelationalFlip", description: "replace '>' with '>='", mutated_src: replace_first_at(src, pos, ">", ">=") })
+                idx = idx + 1u64; pos = pos + 1u64; prev_non_ws = b; continue
+            }
+            // Arithmetic flips: `+`, `-` (non-unary), `*`, `/`, `%`
+            if b == 43u8 {
+                mutants.push(SourceMutant { id: "m_${idx}", kind: "ArithmeticFlip", description: "replace '+' with '-'", mutated_src: replace_first_at(src, pos, "+", "-") })
+                idx = idx + 1u64; pos = pos + 1u64; prev_non_ws = b; continue
+            }
+            if b == 45u8 && !is_unary_prev(prev_non_ws) {
+                mutants.push(SourceMutant { id: "m_${idx}", kind: "ArithmeticFlip", description: "replace '-' with '+'", mutated_src: replace_first_at(src, pos, "-", "+") })
+                idx = idx + 1u64; pos = pos + 1u64; prev_non_ws = b; continue
+            }
+            if b == 42u8 {
+                mutants.push(SourceMutant { id: "m_${idx}", kind: "ArithmeticFlip", description: "replace '*' with '/'", mutated_src: replace_first_at(src, pos, "*", "/") })
+                idx = idx + 1u64; pos = pos + 1u64; prev_non_ws = b; continue
+            }
+            if b == 47u8 {
+                mutants.push(SourceMutant { id: "m_${idx}", kind: "ArithmeticFlip", description: "replace '/' with '*'", mutated_src: replace_first_at(src, pos, "/", "*") })
+                idx = idx + 1u64; pos = pos + 1u64; prev_non_ws = b; continue
+            }
+            if b == 37u8 {
+                mutants.push(SourceMutant { id: "m_${idx}", kind: "ArithmeticFlip", description: "replace '%' with '*'", mutated_src: replace_first_at(src, pos, "%", "*") })
+                idx = idx + 1u64; pos = pos + 1u64; prev_non_ws = b; continue
+            }
+            prev_non_ws = b
+            pos = pos + 1u64
         }
 
-        // 2. Arithmetic operator flips inside this body (ALL occurrences up to max_mutants)
-        let ai: u64 = 0u64
-        while ai < 2u64 && mutants.len() < max_mutants {
-            let (from_s, to_s) = arith_pairs[ai]
-            let apos = body_start
-            while mutants.len() < max_mutants {
-                match find_substr_after(body_slice, from_s, apos) {
-                    Option.Some(p) => {
-                        mutants.push(SourceMutant {
-                            id: "m_${idx}",
-                            kind: "ArithmeticFlip",
-                            description: "replace '${from_s.trim()}' with '${to_s.trim()}'",
-                            mutated_src: replace_first_at(src, p, from_s, to_s),
-                        })
-                        idx = idx + 1u64
-                        apos = p + from_s.len()
-                    },
-                    Option.None => break,
-                }
-            }
-            ai = ai + 1u64
-        }
-
-        // 3. Record base swap (`..from` -> `..to`)
+        // 2. Record base swap (`..from` -> `..to`)
         if mutants.len() < max_mutants {
             match find_substr_after(body_slice, "..from", body_start) {
                 Option.Some(p) => {
@@ -159,7 +195,7 @@ pub fn generate_source_mutants(src: view str, max_mutants: u64) -> Vec<SourceMut
             }
         }
 
-        // 4. Guard deletion (`if cond { fail ... }` -> `if false { fail ... }`)
+        // 3. Guard deletion (`if cond { fail ... }` -> `if false { fail ... }`)
         let gpos = body_start
         let gcount: u64 = 0u64
         while gcount < 2u64 && mutants.len() < max_mutants {
@@ -188,19 +224,138 @@ pub fn generate_source_mutants(src: view str, max_mutants: u64) -> Vec<SourceMut
             }
         }
 
-        // 5. Increment mutation (`+ 1` -> `+ 2`)
+        // 4. Increment mutation (`+ 1` -> `+ 2`, `+1` -> `+2`)
         if mutants.len() < max_mutants {
             match find_substr_after(body_slice, "+ 1", body_start) {
                 Option.Some(p) => {
-                    mutants.push(SourceMutant {
-                        id: "m_${idx}",
-                        kind: "ConstantShift",
-                        description: "replace '+ 1' with '+ 2'",
-                        mutated_src: replace_first_at(src, p, "+ 1", "+ 2"),
-                    })
+                    mutants.push(SourceMutant { id: "m_${idx}", kind: "ConstantShift", description: "replace '+ 1' with '+ 2'", mutated_src: replace_first_at(src, p, "+ 1", "+ 2") })
                     idx = idx + 1u64
                 },
-                Option.None => {},
+                Option.None => match find_substr_after(body_slice, "+1", body_start) {
+                    Option.Some(p2) => {
+                        mutants.push(SourceMutant { id: "m_${idx}", kind: "ConstantShift", description: "replace '+1' with '+2'", mutated_src: replace_first_at(src, p2, "+1", "+2") })
+                        idx = idx + 1u64
+                    },
+                    Option.None => {},
+                },
+            }
+        }
+
+        // 5. Record/struct field initializer zeroing (`field: ident` -> `field: 0`, catching missing field specs like `R { a: x+1, b: y }`!)
+        let fpos = body_start
+        while mutants.len() < max_mutants {
+            match find_substr_after(body_slice, ": ", fpos) {
+                Option.Some(cp) => {
+                    // Check preceded by lowercase identifier char (and not `init:`, `step:`, `value:`, `to:`, `round:`)
+                    let id_end = cp
+                    let id_start = id_end
+                    while id_start > body_start {
+                        let cb = src.byte(id_start - 1u64)
+                        if (cb >= 97u8 && cb <= 122u8) || (cb >= 48u8 && cb <= 57u8) || cb == 95u8 {
+                            id_start = id_start - 1u64
+                        } else {
+                            break
+                        }
+                    }
+                    let fname = src[id_start..id_end]
+                    let is_kw = fname == "init" || fname == "step" || fname == "value" || fname == "to"
+                        || fname == "round" || fname == "divisor" || fname == "invariant" || fname == "f"
+                    let vstart = cp + 2u64
+                    let vend = vstart
+                    while vend < next_fn {
+                        let vb = src.byte(vend)
+                        if (vb >= 97u8 && vb <= 122u8) || (vb >= 48u8 && vb <= 57u8) || vb == 95u8 {
+                            vend = vend + 1u64
+                        } else {
+                            break
+                        }
+                    }
+                    if !is_kw && fname.len() > 0u64 && vend > vstart && vend < next_fn {
+                        let vstr = src[vstart..vend]
+                        let fb = vstr.byte(0u64)
+                        let after_b = src.byte(vend)
+                        let is_var_end = after_b == 44u8 || after_b == 125u8 || after_b == 32u8
+                        let is_lower_id = fb >= 97u8 && fb <= 122u8 && vstr != "true" && vstr != "false" && vstr != "from" && vstr != "to"
+                        if is_lower_id && is_var_end {
+                            mutants.push(SourceMutant {
+                                id: "m_${idx}",
+                                kind: "RecordFieldZero",
+                                description: "replace '${fname}: ${vstr}' with '${fname}: 0'",
+                                mutated_src: replace_first_at(src, vstart, vstr, "0"),
+                            })
+                            idx = idx + 1u64
+                        }
+                    }
+                    fpos = cp + 2u64
+                },
+                Option.None => break,
+            }
+        }
+
+        // 6. Error variant swap (`fail ErrA` -> `fail ErrB` when module defines >= 2 error variants)
+        let err_vars: Vec<str> = Vec.new()
+        let evp: u64 = 0u64
+        while evp < src.len() {
+            match find_substr_after(src, "| ", evp) {
+                Option.Some(p) => {
+                    let vs = p + 2u64
+                    let ve = vs
+                    while ve < src.len() {
+                        let eb = src.byte(ve)
+                        if (eb >= 65u8 && eb <= 90u8) || (eb >= 97u8 && eb <= 122u8) || (eb >= 48u8 && eb <= 57u8) || eb == 95u8 {
+                            ve = ve + 1u64
+                        } else {
+                            break
+                        }
+                    }
+                    if ve > vs && src.byte(vs) >= 65u8 && src.byte(vs) <= 90u8 {
+                        let vname = src[vs..ve]
+                        let dup = false
+                        let di: u64 = 0u64
+                        while di < err_vars.len() { if err_vars[di] == vname { dup = true; break }; di = di + 1u64 }
+                        if !dup { err_vars.push(vname.clone()) }
+                    }
+                    evp = p + 2u64
+                },
+                Option.None => break,
+            }
+        }
+        if err_vars.len() >= 2u64 && mutants.len() < max_mutants {
+            let fep = body_start
+            while mutants.len() < max_mutants {
+                match find_substr_after(body_slice, "fail ", fep) {
+                    Option.Some(p) => {
+                        let vs = p + 5u64
+                        let ve = vs
+                        while ve < next_fn {
+                            let eb = src.byte(ve)
+                            if (eb >= 65u8 && eb <= 90u8) || (eb >= 97u8 && eb <= 122u8) || (eb >= 48u8 && eb <= 57u8) || eb == 95u8 {
+                                ve = ve + 1u64
+                            } else {
+                                break
+                            }
+                        }
+                        if ve > vs {
+                            let cur_v = src[vs..ve]
+                            let sw: u64 = 0u64
+                            while sw < err_vars.len() {
+                                if err_vars[sw] != cur_v {
+                                    mutants.push(SourceMutant {
+                                        id: "m_${idx}",
+                                        kind: "ErrorVariantSwap",
+                                        description: "replace 'fail ${cur_v}' with 'fail ${err_vars[sw]}'",
+                                        mutated_src: replace_first_at(src, vs, cur_v, err_vars[sw]),
+                                    })
+                                    idx = idx + 1u64
+                                    break
+                                }
+                                sw = sw + 1u64
+                            }
+                        }
+                        fep = p + 5u64
+                    },
+                    Option.None => break,
+                }
             }
         }
 

@@ -32,7 +32,8 @@ fn sig_bounce(move args: Vec<ValId>) -> EvalSig {
     EvalSig { kind: 2u8, val: V_UNIT, err: V_UNIT, bounce_args: args }
 }
 
-pub const MAX_EVAL_DEPTH: u32 = 600u32
+pub const MAX_EVAL_DEPTH: u32 = 240u32
+pub const MAX_CALL_DEPTH: u32 = 64u32
 
 pub struct Interp {
     pub env: taut_typecheck.TypeEnv,
@@ -61,6 +62,7 @@ pub struct Interp {
     pub poly_zero_ids: std.Set<u32>,
     pub step_count: u64,
     pub eval_depth: u32,
+    pub call_depth: u32,
     pub pending_expect_ty: taut_typecheck.TypeId,
     pub in_generic_arg_hint: bool,
     pub in_contains_arg: bool,
@@ -481,6 +483,7 @@ pub fn Interp.new_with_reports(
         poly_zero_ids: std.Set.new(),
         step_count: 0u64,
         eval_depth: 0u32,
+        call_depth: 0u32,
         pending_expect_ty: taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE },
         in_generic_arg_hint: false,
         in_contains_arg: false,
@@ -1637,6 +1640,28 @@ fn Interp.call_fn(
     fn_idx: u32,
     args: Vec<ValId>,
 ) -> EvalSig fails { InterpTrap } {
+    if rt.call_depth >= MAX_CALL_DEPTH {
+        fail InterpTrap.new(TrapKind.StackOverflow, "StackOverflow: maximum call depth exceeded")
+    }
+    rt.call_depth = rt.call_depth + 1u32
+    let res: EvalSig = try {
+        rt.call_fn_inner(mod_idx, fn_idx, args)?
+    } catch {
+        e => {
+            rt.call_depth = rt.call_depth - 1u32
+            fail e
+        }
+    }
+    rt.call_depth = rt.call_depth - 1u32
+    res
+}
+
+fn Interp.call_fn_inner(
+    mut rt: Interp,
+    mod_idx: u32,
+    fn_idx: u32,
+    args: Vec<ValId>,
+) -> EvalSig fails { InterpTrap } {
     let prev_ica: bool = rt.in_contains_arg
     rt.in_contains_arg = false
     let prev_eq_r: bool = rt.in_eq_rhs
@@ -1974,18 +1999,34 @@ fn Interp.call_closure_with_ret(
         rt.bind(e_id, pnames[ai], av)
         ai = ai + 1u64
     }
+    if rt.call_depth >= MAX_CALL_DEPTH {
+        fail InterpTrap.new(TrapKind.StackOverflow, "StackOverflow: maximum call depth exceeded")
+    }
     let prev_mod: u32 = rt.cur_mod_idx
     let prev_tail: bool = rt.tail_active
     let prev_eq_r: bool = rt.in_eq_rhs
+    rt.call_depth = rt.call_depth + 1u32
     rt.cur_mod_idx = mod_idx
     rt.tail_active = false
     rt.in_eq_rhs = false
     rt.pending_expect_ty = ret_ty
-    let sig = rt.eval_expr(body, e_id, false)?
+    let sig: EvalSig = try {
+        rt.eval_expr(body, e_id, false)?
+    } catch {
+        e => {
+            rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+            rt.cur_mod_idx = prev_mod
+            rt.tail_active = prev_tail
+            rt.in_eq_rhs = prev_eq_r
+            rt.call_depth = rt.call_depth - 1u32
+            fail e
+        }
+    }
     rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
     rt.cur_mod_idx = prev_mod
     rt.tail_active = prev_tail
     rt.in_eq_rhs = prev_eq_r
+    rt.call_depth = rt.call_depth - 1u32
     if sig.kind == 0u8 && ret_ty.raw != taut_typecheck.NO_TYPE {
         return sig_ok(rt.coerce_val_to_ty(sig.val, ret_ty)?)
     }
@@ -4662,23 +4703,8 @@ fn Interp.eval_expr(
     res
 }
 
-fn Interp.eval_expr_inner(
-    mut rt: Interp,
-    expr_id: CoreId,
-    env_id: u32,
-    is_tail: bool,
-) -> EvalSig fails { InterpTrap } {
-    let exp_ty: taut_typecheck.TypeId = rt.pending_expect_ty
-    rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
-    let cur_gh: bool = rt.in_generic_arg_hint
-    rt.in_generic_arg_hint = false
-    let e: CoreExpr = rt.modules[rt.cur_mod_idx.to_u64()].exprs[expr_id.raw.to_u64()].clone()
-    match e {
-        CoreExpr.LitUnit => sig_ok(V_UNIT),
-        CoreExpr.LitBool { val } => sig_ok(rt.vp.mk_bool(val)),
-        CoreExpr.LitStr { val } => sig_ok(rt.vp.mk_text(val)),
-        CoreExpr.Unreachable => fail InterpTrap.new(TrapKind.Unreachable, "UnreachableExecuted"),
-        CoreExpr.LitInt { raw } => {
+@inline(never)
+fn Interp.eval_lit_int_arm(mut rt: Interp, expr_id: CoreId, raw: str) -> EvalSig fails { InterpTrap } {
             let ety: taut_typecheck.TypeId = if expr_id.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
                 rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[expr_id.raw.to_u64()]
             } else {
@@ -4723,8 +4749,10 @@ fn Interp.eval_expr_inner(
                 }
                 sig_ok(rt.vp.mk_int(parse_i64_lit(raw)?))
             }
-        },
-        CoreExpr.LitDec { raw } => {
+}
+
+@inline(never)
+fn Interp.eval_lit_dec_arm(mut rt: Interp, expr_id: CoreId, raw: str) -> EvalSig fails { InterpTrap } {
             let (coeff, sc) = parse_dec_lit_parts(raw)?
             if rt.in_contract {
                 sig_ok(rt.vp.mk_math_dec(coeff, sc))
@@ -4760,72 +4788,10 @@ fn Interp.eval_expr_inner(
                     std.Overflow { .. } => sig_ok(rt.vp.mk_dec_big(coeff, sc)),
                 }
             }
-        },
-        CoreExpr.LitFloat { raw } => {
-            let fv: f64 = parse_f64_lit(raw)?
-            if expr_id.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
-                let fty = rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[expr_id.raw.to_u64()]
-                if fty.raw != taut_typecheck.NO_TYPE {
-                    let eff_fty = fty
-                    match rt.env.pool.kind(eff_fty) {
-                        taut_typecheck.TypeKind.Domain { def, .. } => {
-                            match rt.env.pool.get_domain_meta(def) {
-                                .Some(dm) => { eff_fty = dm.base_ty },
-                                .None => {},
-                            }
-                        },
-                        _ => {},
-                    }
-                    if rt.env.pool.kind(eff_fty) is taut_typecheck.TypeKind.FiniteFloat {
-                        if fv != fv || fv == (1.0 / 0.0) || fv == (-1.0 / 0.0) {
-                            fail InterpTrap.new(TrapKind.TypeError, "Non-finite Float64 cannot convert to FiniteFloat")
-                        }
-                        return sig_ok(rt.vp.mk_finite_f64(fv))
-                    }
-                }
-            }
-            sig_ok(rt.vp.mk_f64(fv))
-        },
-        CoreExpr.Var { name } => {
-            match rt.lookup_local(env_id, name) {
-                .Some(v) => return sig_ok(v),
-                .None => {},
-            }
-            match rt.modules[rt.cur_mod_idx.to_u64()].find_let(name) {
-                .Some(li) => return sig_ok(rt.ensure_let_inited(rt.cur_mod_idx, li)?),
-                .None => {},
-            }
-            match rt.modules[rt.cur_mod_idx.to_u64()].find_fn(name) {
-                .Some(fi) => {
-                    let info = ClosureInfo {
-                        mod_idx: rt.cur_mod_idx,
-                        fn_idx: fi,
-                        is_lambda: false,
-                        params: Vec.new(),
-                        param_tys: Vec.new(),
-                        ret_ty: taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE },
-                        body: CoreId { raw: NO_CORE },
-                        env_id: NO_VAL,
-                        builtin_name: "",
-                    }
-                    return sig_ok(rt.vp.mk_closure(move info))
-                },
-                .None => {},
-            }
-            let eff_ty: taut_typecheck.TypeId = if exp_ty.raw != taut_typecheck.NO_TYPE {
-                exp_ty
-            } else if expr_id.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
-                rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[expr_id.raw.to_u64()]
-            } else {
-                taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
-            }
-            match rt.eval_ctor_for_ty(rt.cur_mod_idx, name, Vec.new(), Vec.new(), false, eff_ty)? {
-                .Some(cv) => return sig_ok(cv),
-                .None => {},
-            }
-            fail InterpTrap.new(TrapKind.TypeError, "UnknownIdentifier '${name}'")
-        },
-        CoreExpr.Path { segs } => {
+}
+
+@inline(never)
+fn Interp.eval_path_arm(mut rt: Interp, segs: Vec<str>, exp_ty: taut_typecheck.TypeId, env_id: u32, expr_id: CoreId) -> EvalSig fails { InterpTrap } {
             if segs.len() == 1u64 {
                 let nm: view str = segs[0u64]
                 match rt.lookup_local(env_id, nm) { .Some(v) => return sig_ok(v), .None => {} }
@@ -4897,8 +4863,10 @@ fn Interp.eval_expr_inner(
                 match rt.eval_ctor_for_ty(rt.cur_mod_idx, qtag2, Vec.new(), Vec.new(), false, eff_ty)? { .Some(cv) => return sig_ok(cv), .None => {} }
             }
             fail InterpTrap.new(TrapKind.TypeError, "Unknown path")
-        },
-        CoreExpr.Tuple { elems } => {
+}
+
+@inline(never)
+fn Interp.eval_tuple_arm(mut rt: Interp, expr_id: CoreId, exp_ty: taut_typecheck.TypeId, elems: CoreRange, env_id: u32, cur_gh: bool) -> EvalSig fails { InterpTrap } {
             // Strict L->R CBV: coerce each element against its expected tuple element type
             // immediately after evaluation, before evaluating subsequent elements.
             let eff_ty: taut_typecheck.TypeId = if exp_ty.raw != taut_typecheck.NO_TYPE {
@@ -4950,8 +4918,10 @@ fn Interp.eval_expr_inner(
                 i = i + 1u32
             }
             sig_ok(rt.vp.mk_tuple(vals.view_of()))
-        },
-        CoreExpr.Array { elems } => {
+}
+
+@inline(never)
+fn Interp.eval_array_arm(mut rt: Interp, expr_id: CoreId, exp_ty: taut_typecheck.TypeId, elems: CoreRange, env_id: u32, cur_gh: bool) -> EvalSig fails { InterpTrap } {
             // Strict L->R CBV: coerce each element against its expected array element type immediately.
             let eff_ty: taut_typecheck.TypeId = if exp_ty.raw != taut_typecheck.NO_TYPE {
                 exp_ty
@@ -4992,10 +4962,10 @@ fn Interp.eval_expr_inner(
                 i = i + 1u32
             }
             sig_ok(rt.vp.mk_array(vals.view_of()))
-        },
-        CoreExpr.Record { spread, fields } => rt.eval_record_arm(expr_id, exp_ty, spread, fields, env_id, cur_gh)?,
-        CoreExpr.StructLit { segs, spread, fields } => rt.eval_struct_lit_arm(expr_id, exp_ty, segs, spread, fields, env_id, cur_gh)?,
-        CoreExpr.Unary { op, operand } => {
+}
+
+@inline(never)
+fn Interp.eval_unary_arm(mut rt: Interp, op: taut_syntax.UnOp, operand: CoreId, exp_ty: taut_typecheck.TypeId, expr_id: CoreId, env_id: u32) -> EvalSig fails { InterpTrap } {
             let os = rt.eval_expr(operand, env_id, false)?
             if os.kind != 0u8 { return os }
             match op {
@@ -5053,8 +5023,10 @@ fn Interp.eval_expr_inner(
                     sig_ok(neg_v)
                 },
             }
-        },
-        CoreExpr.Binary { op, left, right } => {
+}
+
+@inline(never)
+fn Interp.eval_binary_arm(mut rt: Interp, op: taut_syntax.BinOp, left: CoreId, right: CoreId, env_id: u32, expr_id: CoreId, exp_ty: taut_typecheck.TypeId, cur_gh: bool, is_tail: bool) -> EvalSig fails { InterpTrap } {
             if op == taut_syntax.BinOp.And {
                 let ls = rt.eval_expr(left, env_id, false)?
                 if ls.kind != 0u8 { return ls }
@@ -5101,7 +5073,146 @@ fn Interp.eval_expr_inner(
             rt.in_eq_lhs = saved_eq_l
             if rs.kind != 0u8 { return rs }
             sig_ok(rt.eval_binop(op, ls.val, rs.val)?)
+}
+
+@inline(never)
+fn Interp.eval_lambda_arm(mut rt: Interp, params: Vec<CoreLambdaParam>, lam_ret_ty: taut_typecheck.TypeId, body: CoreId, env_id: u32, expr_id: CoreId) -> EvalSig fails { InterpTrap } {
+            let pnames: Vec<str> = Vec.with_capacity(params.len())
+            let ptys: Vec<taut_typecheck.TypeId> = Vec.new()
+            let rty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+            if expr_id.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
+                let lty = rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[expr_id.raw.to_u64()]
+                if lty.raw != taut_typecheck.NO_TYPE {
+                    match rt.env.pool.kind(lty) {
+                        taut_typecheck.TypeKind.Fn { params: fp, ret: fr, .. } => {
+                            let fi: u32 = 0u32
+                            while fi < fp.len { ptys.push(rt.env.pool.id_at(fp, fi)); fi = fi + 1u32 }
+                            rty = fr
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            if lam_ret_ty.raw != taut_typecheck.NO_TYPE {
+                rty = lam_ret_ty
+            }
+            let pi: u64 = 0u64
+            while pi < params.len() {
+                pnames.push(params[pi].name.clone())
+                if params[pi].ty.raw != taut_typecheck.NO_TYPE {
+                    if pi < ptys.len() {
+                        ptys[pi] = params[pi].ty
+                    } else {
+                        while ptys.len() < pi { ptys.push(taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }) }
+                        ptys.push(params[pi].ty)
+                    }
+                }
+                pi = pi + 1u64
+            }
+            let info = ClosureInfo {
+                mod_idx: rt.cur_mod_idx,
+                fn_idx: 0u32,
+                is_lambda: true,
+                params: pnames,
+                param_tys: ptys,
+                ret_ty: rty,
+                body,
+                env_id,
+                builtin_name: "",
+            }
+            sig_ok(rt.vp.mk_closure(move info))
+}
+
+@inline(never)
+fn Interp.eval_expr_inner(
+    mut rt: Interp,
+    expr_id: CoreId,
+    env_id: u32,
+    is_tail: bool,
+) -> EvalSig fails { InterpTrap } {
+    let exp_ty: taut_typecheck.TypeId = rt.pending_expect_ty
+    rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+    let cur_gh: bool = rt.in_generic_arg_hint
+    rt.in_generic_arg_hint = false
+    let e: CoreExpr = rt.modules[rt.cur_mod_idx.to_u64()].exprs[expr_id.raw.to_u64()].clone()
+    match e {
+        CoreExpr.LitUnit => sig_ok(V_UNIT),
+        CoreExpr.LitBool { val } => sig_ok(rt.vp.mk_bool(val)),
+        CoreExpr.LitStr { val } => sig_ok(rt.vp.mk_text(val)),
+        CoreExpr.Unreachable => fail InterpTrap.new(TrapKind.Unreachable, "UnreachableExecuted"),
+        CoreExpr.LitInt { raw } => rt.eval_lit_int_arm(expr_id, raw)?,
+        CoreExpr.LitDec { raw } => rt.eval_lit_dec_arm(expr_id, raw)?,
+        CoreExpr.LitFloat { raw } => {
+            let fv: f64 = parse_f64_lit(raw)?
+            if expr_id.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
+                let fty = rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[expr_id.raw.to_u64()]
+                if fty.raw != taut_typecheck.NO_TYPE {
+                    let eff_fty = fty
+                    match rt.env.pool.kind(eff_fty) {
+                        taut_typecheck.TypeKind.Domain { def, .. } => {
+                            match rt.env.pool.get_domain_meta(def) {
+                                .Some(dm) => { eff_fty = dm.base_ty },
+                                .None => {},
+                            }
+                        },
+                        _ => {},
+                    }
+                    if rt.env.pool.kind(eff_fty) is taut_typecheck.TypeKind.FiniteFloat {
+                        if fv != fv || fv == (1.0 / 0.0) || fv == (-1.0 / 0.0) {
+                            fail InterpTrap.new(TrapKind.TypeError, "Non-finite Float64 cannot convert to FiniteFloat")
+                        }
+                        return sig_ok(rt.vp.mk_finite_f64(fv))
+                    }
+                }
+            }
+            sig_ok(rt.vp.mk_f64(fv))
         },
+        CoreExpr.Var { name } => {
+            match rt.lookup_local(env_id, name) {
+                .Some(v) => return sig_ok(v),
+                .None => {},
+            }
+            match rt.modules[rt.cur_mod_idx.to_u64()].find_let(name) {
+                .Some(li) => return sig_ok(rt.ensure_let_inited(rt.cur_mod_idx, li)?),
+                .None => {},
+            }
+            match rt.modules[rt.cur_mod_idx.to_u64()].find_fn(name) {
+                .Some(fi) => {
+                    let info = ClosureInfo {
+                        mod_idx: rt.cur_mod_idx,
+                        fn_idx: fi,
+                        is_lambda: false,
+                        params: Vec.new(),
+                        param_tys: Vec.new(),
+                        ret_ty: taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE },
+                        body: CoreId { raw: NO_CORE },
+                        env_id: NO_VAL,
+                        builtin_name: "",
+                    }
+                    return sig_ok(rt.vp.mk_closure(move info))
+                },
+                .None => {},
+            }
+            let eff_ty: taut_typecheck.TypeId = if exp_ty.raw != taut_typecheck.NO_TYPE {
+                exp_ty
+            } else if expr_id.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
+                rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[expr_id.raw.to_u64()]
+            } else {
+                taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+            }
+            match rt.eval_ctor_for_ty(rt.cur_mod_idx, name, Vec.new(), Vec.new(), false, eff_ty)? {
+                .Some(cv) => return sig_ok(cv),
+                .None => {},
+            }
+            fail InterpTrap.new(TrapKind.TypeError, "UnknownIdentifier '${name}'")
+        },
+        CoreExpr.Path { segs } => rt.eval_path_arm(segs, exp_ty, env_id, expr_id)?,
+        CoreExpr.Tuple { elems } => rt.eval_tuple_arm(expr_id, exp_ty, elems, env_id, cur_gh)?,
+        CoreExpr.Array { elems } => rt.eval_array_arm(expr_id, exp_ty, elems, env_id, cur_gh)?,
+        CoreExpr.Record { spread, fields } => rt.eval_record_arm(expr_id, exp_ty, spread, fields, env_id, cur_gh)?,
+        CoreExpr.StructLit { segs, spread, fields } => rt.eval_struct_lit_arm(expr_id, exp_ty, segs, spread, fields, env_id, cur_gh)?,
+        CoreExpr.Unary { op, operand } => rt.eval_unary_arm(op, operand, exp_ty, expr_id, env_id)?,
+        CoreExpr.Binary { op, left, right } => rt.eval_binary_arm(op, left, right, env_id, expr_id, exp_ty, cur_gh, is_tail)?,
         CoreExpr.Field { target, field } => rt.eval_field_arm(expr_id, exp_ty, target, field, env_id)?,
         CoreExpr.TupleIndex { target, index } => {
             let ts = rt.eval_expr(target, env_id, false)?
@@ -5221,52 +5332,7 @@ fn Interp.eval_expr_inner(
             // Uncaught error propagates out.
             bs
         },
-        CoreExpr.Lambda { params, ret_ty: lam_ret_ty, body } => {
-            let pnames: Vec<str> = Vec.with_capacity(params.len())
-            let ptys: Vec<taut_typecheck.TypeId> = Vec.new()
-            let rty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
-            if expr_id.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
-                let lty = rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[expr_id.raw.to_u64()]
-                if lty.raw != taut_typecheck.NO_TYPE {
-                    match rt.env.pool.kind(lty) {
-                        taut_typecheck.TypeKind.Fn { params: fp, ret: fr, .. } => {
-                            let fi: u32 = 0u32
-                            while fi < fp.len { ptys.push(rt.env.pool.id_at(fp, fi)); fi = fi + 1u32 }
-                            rty = fr
-                        },
-                        _ => {},
-                    }
-                }
-            }
-            if lam_ret_ty.raw != taut_typecheck.NO_TYPE {
-                rty = lam_ret_ty
-            }
-            let pi: u64 = 0u64
-            while pi < params.len() {
-                pnames.push(params[pi].name.clone())
-                if params[pi].ty.raw != taut_typecheck.NO_TYPE {
-                    if pi < ptys.len() {
-                        ptys[pi] = params[pi].ty
-                    } else {
-                        while ptys.len() < pi { ptys.push(taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }) }
-                        ptys.push(params[pi].ty)
-                    }
-                }
-                pi = pi + 1u64
-            }
-            let info = ClosureInfo {
-                mod_idx: rt.cur_mod_idx,
-                fn_idx: 0u32,
-                is_lambda: true,
-                params: pnames,
-                param_tys: ptys,
-                ret_ty: rty,
-                body,
-                env_id,
-                builtin_name: "",
-            }
-            sig_ok(rt.vp.mk_closure(move info))
-        },
+        CoreExpr.Lambda { params, ret_ty: lam_ret_ty, body } => rt.eval_lambda_arm(params, lam_ret_ty, body, env_id, expr_id)?,
         CoreExpr.For { pat_id, iter, body } => rt.eval_for_arm(pat_id, iter, body, env_id)?,
         CoreExpr.Pipe { left, right } => rt.eval_pipe_arm(left, right, env_id, is_tail, expr_id, exp_ty, cur_gh)?,
         CoreExpr.Call { callee, args, .. } => {
@@ -7026,9 +7092,11 @@ fn Interp.coerce_contains_val_memo_non_lit(mut rt: Interp, val_id: ValId, ty: ta
     rt.coerce_contains_val_memo(val_id, ty, mut memo, !is_lit)?
 }
 
-fn Interp.eval_call_core(
+@inline(never)
+fn Interp.eval_call_ns_field_arm(
     mut rt: Interp,
-    callee: CoreId,
+    target: CoreId,
+    field: str,
     args_r: CoreRange,
     env_id: u32,
     has_lhs: bool,
@@ -7037,18 +7105,10 @@ fn Interp.eval_call_core(
     is_tail: bool,
     call_expr_id: CoreId,
     exp_ty: taut_typecheck.TypeId,
+    call_eff_ty: taut_typecheck.TypeId,
+    callee: CoreId,
     cur_gh: bool,
-) -> EvalSig fails { InterpTrap } {
-    let call_eff_ty: taut_typecheck.TypeId = if exp_ty.raw != taut_typecheck.NO_TYPE {
-        exp_ty
-    } else if call_expr_id.raw != NO_CORE && call_expr_id.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
-        rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[call_expr_id.raw.to_u64()]
-    } else {
-        taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
-    }
-    let ce: CoreExpr = rt.modules[rt.cur_mod_idx.to_u64()].exprs[callee.raw.to_u64()].clone()
-    match ce {
-        CoreExpr.Field { target, field } => {
+) -> Option<EvalSig> fails { InterpTrap } {
             let ns_opt: Option<str> = rt.field_chain_ns(target, env_id, false)
             match ns_opt {
                 .Some(ns_raw) => {
@@ -7063,11 +7123,11 @@ fn Interp.eval_call_core(
                                 let empty_n: Vec<str> = Vec.new()
                                 let empty_t: Vec<taut_typecheck.TypeId> = Vec.new()
                                 let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, empty_n, empty_t)?
-                                if aborted { return ab_sig }
+                                if aborted { return Option.Some(ab_sig)}
                                 let raw_inner = unwrap_domain(rt.vp, vals[0u64])
                                 let inner = if rt.in_contract { raw_inner } else { rt.coerce_val_to_ty(raw_inner, bty)? }
                                 rt.check_domain_invs(didx, inner)?
-                                return sig_ok(rt.vp.mk_domain(dq, ddef, inner))
+                                return Option.Some(sig_ok(rt.vp.mk_domain(dq, ddef, inner)))
                             },
                             .None => {},
                         }
@@ -7090,12 +7150,12 @@ fn Interp.eval_call_core(
                                     let pts_raw = pts.clone()
                                     let pts = rt.lookup_fn_call_param_tys(call_expr_id, args_r, has_lhs, lhs_expr_id, pns, pts, rty_c, call_eff_ty)
                                     let (aborted, ab_sig, vals) = rt.eval_call_args_in_order_raw(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, pns, pts, pts_raw, rty_c)?
-                                    if aborted { return ab_sig }
+                                    if aborted { return Option.Some(ab_sig)}
                                     if is_tail && rt.tail_active && rt.tail_mod_idx == tmod && rt.tail_fn_idx == fi {
-                                        return sig_bounce(vals)
+                                        return Option.Some(sig_bounce(vals))
                                     }
                                     let rs_f = rt.call_fn(tmod, fi, vals)?
-                                    return rt.unwrap_call_ret_if_concrete(rs_f, call_eff_ty)?
+                                    return Option.Some(rt.unwrap_call_ret_if_concrete(rs_f, call_eff_ty)?)
                                 },
                                 .None => {},
                             }
@@ -7107,9 +7167,9 @@ fn Interp.eval_call_core(
                                         Value.Closure { info_idx } => {
                                             let (pns, pts) = rt.closure_param_meta(info_idx)
                                             let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, pns, pts)?
-                                            if aborted { return ab_sig }
+                                            if aborted { return Option.Some(ab_sig)}
                                             let cs_l = rt.call_closure(info_idx, vals)?
-                                            return rt.narrow_closure_call_ret(cs_l, callee, call_eff_ty)?
+                                            return Option.Some(rt.narrow_closure_call_ret(cs_l, callee, call_eff_ty)?)
                                         },
                                         _ => fail InterpTrap.new(TrapKind.TypeError, "Value '${ns_raw}.${field}' is not callable"),
                                     }
@@ -7120,7 +7180,7 @@ fn Interp.eval_call_core(
                         .None => {},
                     }
                     if is_hof_builtin(ns, field) {
-                        return rt.eval_hof(ns, field, args_r, env_id, has_lhs, lhs_val, call_expr_id, exp_ty, cur_gh)?
+                        return Option.Some(rt.eval_hof(ns, field, args_r, env_id, has_lhs, lhs_val, call_expr_id, exp_ty, cur_gh)?)
                     }
                     // Builtin module call (`Int.*`, `Int32.*`, `Decimal.*`, `Text.*`, `Array.*`, `ArrayBuilder.*`, `Float64.*`, `Secret.*`)
                     if ns == "Int" || ns == "Int32" || ns == "WrapInt32" || ns == "Decimal" || ns == "Decimal53" || ns == "DecimalBig" || ns == "Text" || ns == "Array" || ns == "ArrayBuilder" || ns == "Float64" || ns == "FiniteFloat" || ns == "Secret" {
@@ -7233,7 +7293,7 @@ fn Interp.eval_call_core(
                             if a0_ca.kind != 2u8 {
                                 rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
                                 let a0_sig = rt.eval_expr(a0_ca.value, env_id, false)?
-                                if a0_sig.kind != 0u8 { return a0_sig }
+                                if a0_sig.kind != 0u8 { return Option.Some(a0_sig)}
                                 eff_lhs_val = if b_pts[0u64].raw != taut_typecheck.NO_TYPE {
                                     rt.coerce_val_to_ty(a0_sig.val, b_pts[0u64])?
                                 } else {
@@ -7260,7 +7320,7 @@ fn Interp.eval_call_core(
                                 rt.in_generic_arg_hint = false
                                 rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
                                 rt.in_contains_arg = saved_ica_c
-                                if s1.kind != 0u8 { return s1 }
+                                if s1.kind != 0u8 { return Option.Some(s1)}
                                 let c1 = rt.coerce_contains_val_for_expr(s1.val, contains_tys[1u64], a0.value)?
                                 cv.push(c1)
                                 (false, sig_ok(V_UNIT), cv)
@@ -7275,7 +7335,7 @@ fn Interp.eval_call_core(
                                 rt.in_generic_arg_hint = false
                                 rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
                                 rt.in_contains_arg = saved_ica_c0
-                                if s0.kind != 0u8 { return s0 }
+                                if s0.kind != 0u8 { return Option.Some(s0)}
                                 let c0 = rt.coerce_contains_val_memo_non_lit(s0.val, contains_tys[0u64], a0.value)?
                                 cv.push(c0)
                                 let saved_ica_c1: bool = rt.in_contains_arg
@@ -7286,7 +7346,7 @@ fn Interp.eval_call_core(
                                 rt.in_generic_arg_hint = false
                                 rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
                                 rt.in_contains_arg = saved_ica_c1
-                                if s1.kind != 0u8 { return s1 }
+                                if s1.kind != 0u8 { return Option.Some(s1)}
                                 let c1 = rt.coerce_contains_val_for_expr(s1.val, contains_tys[1u64], a1.value)?
                                 cv.push(c1)
                                 (false, sig_ok(V_UNIT), cv)
@@ -7306,7 +7366,7 @@ fn Interp.eval_call_core(
                                 let s1 = rt.eval_expr(a0.value, env_id, false)?
                                 rt.in_generic_arg_hint = false
                                 rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
-                                if s1.kind != 0u8 { return s1 }
+                                if s1.kind != 0u8 { return Option.Some(s1)}
                                 pv.push(s1.val)
                                 (false, sig_ok(V_UNIT), pv)
                             } else {
@@ -7315,14 +7375,14 @@ fn Interp.eval_call_core(
                                 rt.in_generic_arg_hint = false
                                 rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
                                 let s0 = rt.eval_expr(a0.value, env_id, false)?
-                                if s0.kind != 0u8 { return s0 }
+                                if s0.kind != 0u8 { return Option.Some(s0)}
                                 pv.push(s0.val)
                                 rt.in_generic_arg_hint = true
                                 rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
                                 let s1 = rt.eval_expr(a1.value, env_id, false)?
                                 rt.in_generic_arg_hint = false
                                 rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
-                                if s1.kind != 0u8 { return s1 }
+                                if s1.kind != 0u8 { return Option.Some(s1)}
                                 pv.push(s1.val)
                                 (false, sig_ok(V_UNIT), pv)
                             }
@@ -7339,7 +7399,7 @@ fn Interp.eval_call_core(
                         } else {
                             rt.eval_call_args_in_order(eff_args_r, env_id, eff_has_lhs, eff_lhs_val, lhs_expr_id, b_pns, b_pts)?
                         }
-                        if aborted { return ab_sig }
+                        if aborted { return Option.Some(ab_sig)}
                         if builder_push_elem.raw != taut_typecheck.NO_TYPE && vals.len() == 2u64 {
                             vals[1u64] = rt.coerce_val_to_ty(vals[1u64], builder_push_elem)?
                         }
@@ -7348,7 +7408,7 @@ fn Interp.eval_call_core(
                             if field == "mul_int" && vals.len() == 2u64 {
                                 match val_as_math_dec(rt.vp, vals[0u64]) {
                                     .Some((dc, ds)) => match val_as_math_int(rt.vp, vals[1u64]) {
-                                        .Some(iv) => return sig_ok(rt.vp.mk_math_dec(dc.mul(iv), ds)),
+                                        .Some(iv) => return Option.Some(sig_ok(rt.vp.mk_math_dec(dc.mul(iv), ds))),
                                         .None => {},
                                     },
                                     .None => {},
@@ -7369,7 +7429,7 @@ fn Interp.eval_call_core(
                                                 } catch {
                                                     e => fail InterpTrap.new(num_error_to_trap_kind(e), e.as_str()),
                                                 }
-                                                return sig_ok(rt.vp.mk_math_dec(rc, to_s))
+                                                return Option.Some(sig_ok(rt.vp.mk_math_dec(rc, to_s)))
                                             },
                                             .None => {},
                                         },
@@ -7380,14 +7440,14 @@ fn Interp.eval_call_core(
                             }
                         }
                         let out = call_builtin(mut rt.vp, ns, field, vals.view_of(), rt.in_contract)?
-                        return sig_ok(out)
+                        return Option.Some(sig_ok(out))
                     }
                     // Builder method call `b.push(x)` / `b.len()` / `x |> b.push()`
                     match rt.lookup_local(env_id, ns_raw) {
                         .Some(bv) => {
                             match rt.vp.vals[bv.raw.to_u64()] {
                                 Value.ArrayBuilder { .. } => {
-                                    return rt.eval_builder_method(bv, target, field, args_r, env_id, has_lhs, lhs_val)?
+                                    return Option.Some(rt.eval_builder_method(bv, target, field, args_r, env_id, has_lhs, lhs_val)?)
                                 },
                                 _ => {},
                             }
@@ -7419,9 +7479,9 @@ fn Interp.eval_call_core(
                 c_tys
             }
             let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, empty_n, eff_c_tys)?
-                            if aborted { return ab_sig }
+                            if aborted { return Option.Some(ab_sig)}
                             match rt.eval_ctor_for_ty(rt.cur_mod_idx, qtag, vals, Vec.new(), false, call_eff_ty)? {
-                                .Some(cv) => return sig_ok(cv),
+                                .Some(cv) => return Option.Some(sig_ok(cv)),
                                 .None => {},
                             }
                         },
@@ -7430,8 +7490,23 @@ fn Interp.eval_call_core(
                 },
                 .None => {},
             }
-        },
-        CoreExpr.Path { segs } => {
+    Option.None
+}
+
+@inline(never)
+fn Interp.eval_call_path_arm(
+    mut rt: Interp,
+    segs: Vec<str>,
+    args_r: CoreRange,
+    env_id: u32,
+    has_lhs: bool,
+    lhs_val: ValId,
+    lhs_expr_id: CoreId,
+    is_tail: bool,
+    call_expr_id: CoreId,
+    exp_ty: taut_typecheck.TypeId,
+    call_eff_ty: taut_typecheck.TypeId,
+) -> Option<EvalSig> fails { InterpTrap } {
             if segs.len() == 1u64 {
                 let nm: view str = segs[0u64]
                 let empty_n: Vec<str> = Vec.new()
@@ -7453,9 +7528,9 @@ fn Interp.eval_call_core(
                 c_tys
             }
             let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, empty_n, eff_c_tys)?
-                if aborted { return ab_sig }
+                if aborted { return Option.Some(ab_sig)}
                 match rt.eval_ctor_for_ty(rt.cur_mod_idx, nm, vals, Vec.new(), false, call_eff_ty)? {
-                    .Some(cv) => return sig_ok(cv),
+                    .Some(cv) => return Option.Some(sig_ok(cv)),
                     .None => {},
                 }
             } else if segs.len() >= 2u64 {
@@ -7483,12 +7558,12 @@ fn Interp.eval_call_core(
                                 let pts_raw = pts.clone()
                                 let pts = rt.lookup_fn_call_param_tys(call_expr_id, args_r, has_lhs, lhs_expr_id, pns, pts, rty_c, call_eff_ty)
                                 let (aborted, ab_sig, vals) = rt.eval_call_args_in_order_raw(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, pns, pts, pts_raw, rty_c)?
-                                if aborted { return ab_sig }
+                                if aborted { return Option.Some(ab_sig)}
                                 if is_tail && rt.tail_active && rt.tail_mod_idx == tmod && rt.tail_fn_idx == fi {
-                                    return sig_bounce(vals)
+                                    return Option.Some(sig_bounce(vals))
                                 }
                                 let rs_p2 = rt.call_fn(tmod, fi, vals)?
-                                return rt.unwrap_call_ret_if_concrete(rs_p2, call_eff_ty)?
+                                return Option.Some(rt.unwrap_call_ret_if_concrete(rs_p2, call_eff_ty)?)
                             },
                             .None => {},
                         }
@@ -7517,17 +7592,33 @@ fn Interp.eval_call_core(
                 c_tys
             }
             let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, empty_n, eff_c_tys)?
-                        if aborted { return ab_sig }
+                        if aborted { return Option.Some(ab_sig)}
                         match rt.eval_ctor_for_ty(rt.cur_mod_idx, qtag, vals, Vec.new(), false, call_eff_ty)? {
-                            .Some(cv) => return sig_ok(cv),
+                            .Some(cv) => return Option.Some(sig_ok(cv)),
                             .None => {},
                         }
                     },
                     .None => {},
                 }
             }
-        },
-        CoreExpr.Var { name } => {
+    Option.None
+}
+
+@inline(never)
+fn Interp.eval_call_var_arm(
+    mut rt: Interp,
+    name: str,
+    args_r: CoreRange,
+    env_id: u32,
+    has_lhs: bool,
+    lhs_val: ValId,
+    lhs_expr_id: CoreId,
+    is_tail: bool,
+    call_expr_id: CoreId,
+    exp_ty: taut_typecheck.TypeId,
+    call_eff_ty: taut_typecheck.TypeId,
+    callee: CoreId,
+) -> Option<EvalSig> fails { InterpTrap } {
             // Local closure variable shadows module fn/ctor.
             match rt.lookup_local(env_id, name) {
                 .Some(fv) => {
@@ -7537,21 +7628,21 @@ fn Interp.eval_call_core(
                             let empty_n: Vec<str> = Vec.new()
                             let empty_t: Vec<taut_typecheck.TypeId> = Vec.new()
                             let (aborted, ab_sig, _) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, empty_n, empty_t)?
-                            if aborted { return ab_sig }
+                            if aborted { return Option.Some(ab_sig)}
                             fail InterpTrap.new(TrapKind.TypeError, "Value '${name}' is not callable")
                         },
                     }
                     let (pns, pts) = rt.closure_param_meta(cl_idx)
                     let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, pns, pts)?
-                    if aborted { return ab_sig }
+                    if aborted { return Option.Some(ab_sig)}
                     let cs_v = rt.call_closure(cl_idx, vals)?
-                    return rt.narrow_closure_call_ret(cs_v, callee, call_eff_ty)?
+                    return Option.Some(rt.narrow_closure_call_ret(cs_v, callee, call_eff_ty)?)
                 },
                 .None => {
                     // Ghost `use_lemma(...)` is a runtime no-op returning `()` (SPEC.md §4.2):
                     // do not evaluate ghost lemma arguments or body at runtime.
                     if name == "use_lemma" {
-                        return sig_ok(V_UNIT)
+                        return Option.Some(sig_ok(V_UNIT))
                     }
                 },
             }
@@ -7570,12 +7661,12 @@ fn Interp.eval_call_core(
                     let pts_raw = pts.clone()
                     let pts = rt.lookup_fn_call_param_tys(call_expr_id, args_r, has_lhs, lhs_expr_id, pns, pts, rty_c, call_eff_ty)
                     let (aborted, ab_sig, vals) = rt.eval_call_args_in_order_raw(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, pns, pts, pts_raw, rty_c)?
-                    if aborted { return ab_sig }
+                    if aborted { return Option.Some(ab_sig)}
                     if is_tail && rt.tail_active && rt.tail_mod_idx == rt.cur_mod_idx && rt.tail_fn_idx == fi {
-                        return sig_bounce(vals)
+                        return Option.Some(sig_bounce(vals))
                     }
                     let rs_v = rt.call_fn(rt.cur_mod_idx, fi, vals)?
-                    return rt.unwrap_call_ret_if_concrete(rs_v, call_eff_ty)?
+                    return Option.Some(rt.unwrap_call_ret_if_concrete(rs_v, call_eff_ty)?)
                 },
                 .None => {},
             }
@@ -7588,15 +7679,15 @@ fn Interp.eval_call_core(
                             let empty_n: Vec<str> = Vec.new()
                             let empty_t: Vec<taut_typecheck.TypeId> = Vec.new()
                             let (aborted, ab_sig, _) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, empty_n, empty_t)?
-                            if aborted { return ab_sig }
+                            if aborted { return Option.Some(ab_sig)}
                             fail InterpTrap.new(TrapKind.TypeError, "Value '${name}' is not callable")
                         },
                     }
                     let (pns, pts) = rt.closure_param_meta(cl_idx)
                     let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, pns, pts)?
-                    if aborted { return ab_sig }
+                    if aborted { return Option.Some(ab_sig)}
                     let cs_l = rt.call_closure(cl_idx, vals)?
-                    return rt.narrow_closure_call_ret(cs_l, callee, call_eff_ty)?
+                    return Option.Some(rt.narrow_closure_call_ret(cs_l, callee, call_eff_ty)?)
                 },
                 .None => {},
             }
@@ -7619,10 +7710,53 @@ fn Interp.eval_call_core(
                 c_tys
             }
             let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, empty_n, eff_c_tys)?
-            if aborted { return ab_sig }
+            if aborted { return Option.Some(ab_sig)}
             match rt.eval_ctor_for_ty(rt.cur_mod_idx, name, vals, Vec.new(), false, call_eff_ty)? {
-                .Some(cv) => return sig_ok(cv),
+                .Some(cv) => return Option.Some(sig_ok(cv)),
                 .None => fail InterpTrap.new(TrapKind.TypeError, "UnknownFunction '${name}'"),
+            }
+    Option.None
+}
+
+@inline(never)
+fn Interp.eval_call_core(
+    mut rt: Interp,
+    callee: CoreId,
+    args_r: CoreRange,
+    env_id: u32,
+    has_lhs: bool,
+    lhs_val: ValId,
+    lhs_expr_id: CoreId,
+    is_tail: bool,
+    call_expr_id: CoreId,
+    exp_ty: taut_typecheck.TypeId,
+    cur_gh: bool,
+) -> EvalSig fails { InterpTrap } {
+    let call_eff_ty: taut_typecheck.TypeId = if exp_ty.raw != taut_typecheck.NO_TYPE {
+        exp_ty
+    } else if call_expr_id.raw != NO_CORE && call_expr_id.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
+        rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[call_expr_id.raw.to_u64()]
+    } else {
+        taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+    }
+    let ce: CoreExpr = rt.modules[rt.cur_mod_idx.to_u64()].exprs[callee.raw.to_u64()].clone()
+    match ce {
+        CoreExpr.Field { target, field } => {
+            match rt.eval_call_ns_field_arm(target, field, args_r, env_id, has_lhs, lhs_val, lhs_expr_id, is_tail, call_expr_id, exp_ty, call_eff_ty, callee, cur_gh)? {
+                .Some(rs) => return rs,
+                .None => {},
+            }
+        },
+        CoreExpr.Path { segs } => {
+            match rt.eval_call_path_arm(segs, args_r, env_id, has_lhs, lhs_val, lhs_expr_id, is_tail, call_expr_id, exp_ty, call_eff_ty)? {
+                .Some(rs) => return rs,
+                .None => {},
+            }
+        },
+        CoreExpr.Var { name } => {
+            match rt.eval_call_var_arm(name, args_r, env_id, has_lhs, lhs_val, lhs_expr_id, is_tail, call_expr_id, exp_ty, call_eff_ty, callee)? {
+                .Some(rs) => return rs,
+                .None => {},
             }
         },
         _ => {},

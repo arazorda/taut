@@ -955,15 +955,15 @@ async function main(): Promise<void> {
     });
 
     check("c108/audit-diff-ci-bypass-and-multi-mutate", () => {
-      // 1. foreign fn lockfile/audit diff no crash + trust flip BLOCKED
+      // 1. foreign fn lockfile/audit diff no crash + trust flip BLOCKED (valid syntax!)
       const ffiBase = writeProj(join(work, "ffi_base"), {
-        "src/F.tt": `module F\nlevel L1\nrealm server\nforeign npm "foo" as foo {\n  fn bar(x: Int) -> Int access read idempotent true timeout 1000\n}\npub fn id(x: Int) -> Int = x\n`,
+        "src/F.tt": `module F\nlevel L1\nrealm server\nforeign npm "foo" as Foo\nforeign fn Foo.bar(x: Int) -> Int\n  access read\n  idempotent true\n  timeout 1000\npub fn id(x: Int) -> Int = x\n`,
       });
       const ffiHead = writeProj(join(work, "ffi_head"), {
-        "src/F.tt": `module F\nlevel L1\nrealm server\nforeign npm "foo" as foo {\n  fn bar(x: Int) -> Int access write idempotent false timeout 5000\n}\npub fn id(x: Int) -> Int = x\n`,
+        "src/F.tt": `module F\nlevel L1\nrealm server\nforeign npm "foo" as Foo\nforeign fn Foo.bar(x: Int) -> Int\n  access write\n  idempotent false\n  timeout 5000\npub fn id(x: Int) -> Int = x\n`,
       });
       const fLk = runBin(binPath, ["lock", "--out", join(work, "ffi.lock"), "--json", ffiBase]);
-      assert(fLk.status === 0, `foreign fn lock must not crash: ${fLk.stderr || fLk.stdout}`);
+      assert(fLk.status === 0, `foreign fn lock must succeed: ${fLk.stderr || fLk.stdout}`);
       const fDiff = runBin(binPath, ["audit", "--diff", ffiBase, "--z3", "--json", ffiHead]);
       assert(fDiff.status === 1, `foreign fn trust flip must be BLOCKED: ${fDiff.stdout}`);
 
@@ -1010,6 +1010,104 @@ async function main(): Promise<void> {
     });
 
     sectionMs.commit108 = Math.round(performance.now() - s6);
+
+    // -----------------------------------------------------------------------
+    // 7. Commit 109 Final Phase 2 Soundness & Completeness Closure
+    // -----------------------------------------------------------------------
+    const s7 = performance.now();
+
+    check("c109/fail-prop-and-no-double-wrap", () => {
+      const r = verifyOne(
+        "c109_fail",
+        `module C109.FailProp\nlevel L3\nrealm shared\npub error E = | Boom\npub fn valid_branch(x: Int) -> Int fails E\n  ensures match outcome { Ok(v) => x != 0 && v == 1, Fail(_) => x == 0 }\n= if x == 0 { fail Boom } else { 1 }\npub fn let_fail_bug(x: Int) -> Int fails E\n  ensures match outcome { Ok(v) => v == 42, Fail(_) => false }\n= {\n  let _ = if x == 0 { fail Boom } else { 0 }\n  42\n}\npub fn match_fail_bug(x: Int) -> Int fails E\n  ensures match outcome { Ok(v) => v == 42, Fail(_) => false }\n= {\n  match x { 0 => fail Boom, _ => () }\n  42\n}\npub fn direct_fail_bug() -> Int fails E\n  ensures match outcome { Ok(v) => v == 0, Fail(_) => false }\n= {\n  fail Boom\n  0\n}\n`,
+        "C109/FailProp.tt",
+      );
+      const j = parseJson<ProjectVerifyJson>(r, "c109/fail-prop");
+      assert(j.modules.length === 1, `c109/fail-prop load failed: ${r.stdout}`);
+      assert(findFn(j, "valid_branch")?.status === "Proved", `valid_branch must be Proved: ${r.stdout}`);
+      assert(findFn(j, "let_fail_bug")?.status === "Refuted", `let_fail_bug must be Refuted: ${r.stdout}`);
+      assert(findFn(j, "match_fail_bug")?.status === "Refuted", `match_fail_bug must be Refuted: ${r.stdout}`);
+      assert(findFn(j, "direct_fail_bug")?.status === "Refuted", `direct_fail_bug must be Refuted: ${r.stdout}`);
+    });
+
+    check("c109/neg-dec-dynamic-round-and-callbacks", () => {
+      const r = verifyOne(
+        "c109_dec_cb",
+        `module C109.DecCb\nlevel L3\nrealm shared\nimport Core.Decimal\nimport Core.Array\npub fn neg_mul() -> Decimal53(2)\n  ensures match outcome { Ok(v) => v == -0.02d, Fail(_) => false }\n= Decimal.mul(-0.03d, 0.50d, to: 2, round: Floor)\npub fn dyn_round(a: Decimal53(2), b: Decimal53(2), rm: RoundingMode) -> Decimal53(2)\n  ensures match outcome { Ok(_) => true, Fail(_) => false }\n= Decimal.mul(a, b, to: 2, round: rm)\npub fn distinct_if_cb(xs: Array(Int)) -> Int\n  requires Array.len(xs) == 1\n  ensures match outcome { Ok(_) => Array.sum_by(xs, fn(x) => if x > 0 { 1 } else { 2 }) == Array.sum_by(xs, fn(x) => if x > 0 { 1 } else { 3 }), Fail(_) => false }\n= 0\n`,
+        "C109/DecCb.tt",
+      );
+      const j = parseJson<ProjectVerifyJson>(r, "c109/dec-cb");
+      assert(j.modules.length === 1, `c109/dec-cb load failed: ${r.stdout}`);
+      assert(findFn(j, "neg_mul")?.status === "Proved", `neg_mul must be Proved: ${r.stdout}`);
+      assert(findFn(j, "dyn_round")?.status === "Unknown", `dyn_round must fail closed to Unknown: ${r.stdout}`);
+      assert(findFn(j, "distinct_if_cb")?.status !== "Proved", `distinct_if_cb must not collide: ${r.stdout}`);
+    });
+
+    check("c109/narrowing-wildcard-push-record-and-machine", () => {
+      const r = verifyOne(
+        "c109_nar",
+        `module C109.Nar\nlevel L3\nrealm shared\nimport Core.Array\npub domain Small = Int in 0..=10\npub fn wild_let(x: Small) -> Int = {\n  let _: Small = x + 1\n  0\n}\npub fn bad_push(xs: Array(Small), x: Small) -> Array(Small) = Array.push(xs, value: x + 1)\npub fn bad_rec(x: Small) -> { a: Small } = { a: x + 1 }\npub fn bad_prefix(xs: Array(Int), n: Int) -> Int\n  ensures match outcome { Ok(_) => Array.prefix_sum_by(xs, n, fn(x) => x) >= 0, Fail(_) => false }\n= 0\npub domain Even = Int in 0..=10 invariant self % 2 == 0\npub fn bad_even(x: Even) -> Even = x + 1\npub fn bad_cast_ens() -> Int\n  ensures match outcome { Ok(_) => Small.from_int(12) == 12, Fail(_) => false }\n= 0\n`,
+        "C109/Nar.tt",
+      );
+      const j = parseJson<ProjectVerifyJson>(r, "c109/nar");
+      assert(j.modules.length === 1, `c109/nar load failed: ${r.stdout}`);
+      assert(findFn(j, "wild_let")?.status !== "Proved", "wild_let must catch DomainBound");
+      assert(findFn(j, "bad_push")?.status !== "Proved", "bad_push must catch DomainBound");
+      assert(findFn(j, "bad_rec")?.status !== "Proved", "bad_rec must catch DomainBound");
+      assert(findFn(j, "bad_prefix")?.status !== "Proved", "bad_prefix must catch OOB");
+      assert(findFn(j, "bad_even")?.status !== "Proved", "bad_even must catch Even invariant");
+      assert(findFn(j, "bad_cast_ens")?.status !== "Proved", "bad_cast_ens must catch Small.from_int(12) WD");
+
+      // Machine with init: 1 / 0 must fail verification
+      const mRes = verifyOne(
+        "c109_mach_bad",
+        `module C109.BadMach\nlevel L3\nrealm shared\npub type Msg = | Go\nfn m_init() -> (Int, Array(Int)) = (1 / 0, [])\nfn m_update(s: Int, m: Msg) -> (Int, Array(Int)) = (s, [])\npub export machine M { state: Int, msg: Msg, cmd: Int, init: m_init, update: m_update }\n`,
+        "C109/BadMach.tt",
+      );
+      assert(mRes.status !== 0, `machine with 1/0 init must fail verify: ${mRes.stdout}`);
+
+      // Contract-position mutual recursion must not SIGSEGV
+      const crRes = verifyOne(
+        "c109_crec",
+        `module C109.CRec\nlevel L3\nrealm shared\npub spec fn sf(n: Int) -> Bool\n  requires sg(n: n)\n= n > 0\npub spec fn sg(n: Int) -> Bool\n  requires sf(n: n)\n= n > 0\npub fn ok() -> Int = 1\n`,
+        "C109/CRec.tt",
+      );
+      assert(crRes.signal === null && crRes.status !== 0, `contract mutual recursion must fail cleanly without SIGSEGV: sig=${crRes.signal} ${crRes.stdout}`);
+    });
+
+    check("c109/lock-rejects-errors-and-audit-diff-and-unspaced-mutate", () => {
+      // 1. tautc lock rejects parse/typecheck errors and writes NO lockfile
+      const badDir = writeProj(join(work, "c109_bad_lock"), {
+        "src/Bad.tt": `module Bad\nlevel L3\nrealm shared\npub fn f(x: Int) -> Bool = x + 1\n`,
+      });
+      const badLockOut = join(work, "should_not_exist.lock");
+      const bl = runBin(binPath, ["lock", "--out", badLockOut, "--json", badDir]);
+      assert(bl.status === 1, `tautc lock must exit 1 on typecheck error, got ${bl.status}: ${bl.stdout}`);
+      assert(!existsSync(badLockOut), "tautc lock must NOT write lockfile on typecheck error");
+
+      // 2. 0-pub-fn L2 -> L3 blocked
+      const lvBase = writeProj(join(work, "c109_lv_b"), { "src/T.tt": `module T\nlevel L2\nrealm shared\npub struct S { x: Int }\n` });
+      const lvHead = writeProj(join(work, "c109_lv_h"), { "src/T.tt": `module T\nlevel L3\nrealm shared\npub struct S { x: Int }\n` });
+      assert(runBin(binPath, ["audit", "--diff", lvBase, "--z3", "--json", lvHead]).status === 1, "0-pub-fn L2->L3 must be BLOCKED");
+
+      // 3. unspaced `y+1` mutated by mutate-spec
+      const umProj = writeProj(join(work, "c109_umut"), {
+        "src/UM.tt": `module UM\nlevel L3\nrealm shared\npub fn f(y: Int) -> Int\n  requires y >= 0\n  requires y < 10\n  ensures match outcome { Ok(r) => r == y+1, Fail(_) => false }\n= y+1\n`,
+      });
+      const umRes = parseJson<MutateJson>(runBin(binPath, ["mutate-spec", "--json", umProj]), "c109/unspaced-mut");
+      assert(umRes.total >= 1 && umRes.killed === umRes.total, `unspaced y+1 must produce mutants: ${JSON.stringify(umRes)}`);
+    });
+
+    check("c109/imported-recursive-fn-in-escaping-lambda", () => {
+      const proj = writeProj(join(work, "c109_rec_lam"), {
+        "src/P/RecMod.tt": `module P.RecMod\nlevel L3\nrealm shared\npub fn rec_fn(n: Int) -> Int\n  requires n >= 0\n  decreases n\n= if n == 0 { 0 } else { rec_fn(n: n - 1) }\n`,
+        "src/P/Caller.tt": `module P.Caller\nlevel L3\nrealm shared\nimport P.RecMod\npub fn escape() -> fn(Int) -> Int = fn(x: Int) => RecMod.rec_fn(n: x)\n`,
+      });
+      const r = runBin(binPath, ["check", "--json", proj]);
+      assert(r.status !== 0 && r.stdout.includes("RecursiveFnAsValueForbidden"), `imported recursive fn in escaping lambda must be rejected: ${r.stdout}`);
+    });
+
+    sectionMs.commit109 = Math.round(performance.now() - s7);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
