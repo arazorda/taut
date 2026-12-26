@@ -514,6 +514,24 @@ fn find_variant_by_name(variants: [MatchVariantSpec], name: view str) -> Option<
     .None
 }
 
+fn is_rounding_mode_qual_name(name: view str) -> bool {
+    let last_dot: Option<u64> = .None
+    let bi: u64 = 0u64
+    while bi < name.len() {
+        if name.byte(bi) == 46u8 {
+            last_dot = .Some(bi)
+        }
+        bi = bi + 1u64
+    }
+    match last_dot {
+        .None => true,
+        .Some(di) => {
+            let qual: view str = name[0u64..di]
+            qual == "RoundingMode" || qual == "Core.RoundingMode"
+        }
+    }
+}
+
 fn find_variant_for_scrut(
     pool: TypePool,
     variants: [MatchVariantSpec],
@@ -615,10 +633,15 @@ fn find_variant_for_scrut(
                 return .None
             },
             TypeKind.RoundingMode => {
+                if !is_rounding_mode_qual_name(name) {
+                    return .None
+                }
                 let rm_nm: view str = strip_ctor_qual(name)
                 let i: u64 = 0u64
                 while i < variants.len() {
-                    if variants[i].name == rm_nm { return .Some(i) }
+                    if variants[i].name == rm_nm && ctor_qual_matches_owner(pool, "Core.RoundingMode", variants[i].owner_def) {
+                        return .Some(i)
+                    }
                     i = i + 1u64
                 }
                 return .None
@@ -700,7 +723,21 @@ fn find_variant_for_scrut_count(
                 }
                 return cnt
             },
-            TypeKind.RoundingMode => return 1u32,
+            TypeKind.RoundingMode => {
+                if !is_rounding_mode_qual_name(name) {
+                    return 0u32
+                }
+                let rm_nm: view str = strip_ctor_qual(name)
+                let cnt: u32 = 0u32
+                let i: u64 = 0u64
+                while i < variants.len() {
+                    if variants[i].name == rm_nm && ctor_qual_matches_owner(pool, "Core.RoundingMode", variants[i].owner_def) {
+                        cnt = cnt + 1u32
+                    }
+                    i = i + 1u64
+                }
+                return cnt
+            },
             TypeKind.TypeVar { .. } => {},
             TypeKind.ErrorTy => {},
             TypeKind.Never => {},
@@ -1029,9 +1066,8 @@ fn dec_pat_scale(raw: view str) -> u32 {
     0u32
 }
 
-fn normalize_dec_pat_key(raw: view str) -> str {
+fn dec_pat_canonical_body(raw: view str) -> str {
     let clean = pat_strip_underscores(raw)
-    // Strip trailing `d` / `D` if present
     let end: u64 = clean.len()
     if end > 0u64 {
         let last = clean.byte(end - 1u64)
@@ -1043,7 +1079,6 @@ fn normalize_dec_pat_key(raw: view str) -> str {
     let neg: bool = body.len() > 0u64 && body.byte(0u64) == 45u8
     let start: u64 = if neg { 1u64 } else { 0u64 }
     let digits = body[start..]
-    // Canonicalize leading zeros in integer part (`00.50` -> `0.50`) and `-0.00` -> `0.00`!
     let dot_idx: u64 = digits.len()
     let all_zero: bool = true
     let k: u64 = 0u64
@@ -1064,37 +1099,32 @@ fn normalize_dec_pat_key(raw: view str) -> str {
     }
     let norm_int = if int_part.len() == 0u64 { "0" } else { int_part[lz..] }
     let b = std.bytes.Bytes.new()
-    b.push_str("d:")
     if neg && !all_zero {
         b.push_byte(45u8)
     }
     b.push_str(norm_int)
     b.push_str(frac_part)
-    try { b.to_str()? } catch { std.Malformed { .. } => "d:${body}" }
+    try { b.to_str()? } catch { std.Malformed { .. } => body.clone() }
+}
+
+fn normalize_dec_pat_key(raw: view str) -> str {
+    "d:${dec_pat_canonical_body(raw)}"
 }
 
 fn dec_pat_fits_bounds(pool: TypePool, scrut_ty: TypeId, raw: view str, exp_scale: u32) -> Option<str> {
-    let clean = pat_strip_underscores(raw)
-    let end: u64 = clean.len()
-    if end > 0u64 {
-        let last = clean.byte(end - 1u64)
-        if last == 100u8 || last == 68u8 {
-            end = end - 1u64
-        }
-    }
-    let body = clean[0u64..end]
+    let body = dec_pat_canonical_body(raw)
     match pool.kind(scrut_ty) {
         TypeKind.Decimal53 { scale } => {
             let _ = try { taut_base.parse_decimal_strict(body, scale.to_u32())? } catch { _ => return .Some("Decimal pattern '${raw}' is out of range for Decimal53(${scale})") }
             .None
         },
-        TypeKind.Domain { def, .. } => {
+        TypeKind.Domain { def, unnarrowed } => {
             match pool.get_domain_meta(def) {
                 .Some(meta) => {
                     match pool.kind(meta.base_ty) {
                         TypeKind.Decimal53 { scale } => {
                             let coeff: i64 = try { taut_base.parse_decimal_strict(body, scale.to_u32())? } catch { _ => return .Some("Decimal pattern '${raw}' is out of range for Decimal53(${scale})") }
-                            if coeff < meta.min_val || coeff > meta.max_val {
+                            if !unnarrowed && (coeff < meta.min_val || coeff > meta.max_val) {
                                 return .Some("Decimal pattern '${raw}' is out of bounds for domain")
                             }
                             .None
@@ -2688,6 +2718,39 @@ fn has_uncovered_rows(
     if any_row_is_all_any(rows) {
         return false
     }
+    // Iteratively skip consecutive leading all-`Any` columns in O(width * rows) with a single
+    // slice instead of recursing + copying per column (fixes 4,096-field record SIGSEGV & RSS).
+    let skip_cols: u64 = 0u64
+    while skip_cols < col_tys.len() {
+        let all_any_col: bool = true
+        let chk_aa: u64 = 0u64
+        while chk_aa < rows.len() {
+            let row = rows[chk_aa].view_of()
+            if skip_cols >= row.len() || !(row[skip_cols] is CovPat.Any) {
+                all_any_col = false
+                break
+            }
+            chk_aa = chk_aa + 1u64
+        }
+        if !all_any_col {
+            break
+        }
+        skip_cols = skip_cols + 1u64
+    }
+    if skip_cols >= col_tys.len() {
+        return false
+    }
+    if skip_cols > 0u64 {
+        let sliced_rows: Vec<Vec<CovPat>> = Vec.with_capacity(rows.len())
+        let ri_s: u64 = 0u64
+        while ri_s < rows.len() {
+            let nr: Vec<CovPat> = Vec.new()
+            push_tail_cols(rows[ri_s].view_of(), skip_cols, mut nr)
+            sliced_rows.push(move nr)
+            ri_s = ri_s + 1u64
+        }
+        return has_uncovered_rows(mut pool, interner, has_interner, payloads, has_payloads, variants, col_tys[skip_cols..], sliced_rows.view_of(), depth)
+    }
     let t0 = col_tys[0]
     let tail_tys = col_tys[1..]
     match pool.kind(t0) {
@@ -3582,6 +3645,44 @@ fn is_pat_useful(
     steps = steps + 1u32
     if steps > 20000u32 {
         return true
+    }
+    // Iteratively skip consecutive leading columns where every `prev_row` AND `target_row` is `Any`
+    // (prevents 4,096-field record stack overflow & RSS blowup inside `is_pat_useful`!).
+    let skip_cols_u: u64 = 0u64
+    while skip_cols_u < col_tys.len() && skip_cols_u < target_row.len() {
+        if !(target_row[skip_cols_u] is CovPat.Any) {
+            break
+        }
+        let all_any_u: bool = true
+        let chk_u: u64 = 0u64
+        while chk_u < prev_rows.len() {
+            let r = prev_rows[chk_u].view_of()
+            if skip_cols_u >= r.len() || !(r[skip_cols_u] is CovPat.Any) {
+                all_any_u = false
+                break
+            }
+            chk_u = chk_u + 1u64
+        }
+        if !all_any_u {
+            break
+        }
+        skip_cols_u = skip_cols_u + 1u64
+    }
+    if skip_cols_u >= col_tys.len() || skip_cols_u >= target_row.len() {
+        return false
+    }
+    if skip_cols_u > 0u64 {
+        let sliced_prev: Vec<Vec<CovPat>> = Vec.with_capacity(prev_rows.len())
+        let ri_u: u64 = 0u64
+        while ri_u < prev_rows.len() {
+            let nr: Vec<CovPat> = Vec.new()
+            push_tail_cols(prev_rows[ri_u].view_of(), skip_cols_u, mut nr)
+            sliced_prev.push(move nr)
+            ri_u = ri_u + 1u64
+        }
+        let q_sliced: Vec<CovPat> = Vec.new()
+        push_tail_cols(target_row, skip_cols_u, mut q_sliced)
+        return is_pat_useful(mut pool, interner, has_interner, payloads, has_payloads, variants, col_tys[skip_cols_u..], sliced_prev.view_of(), q_sliced.view_of(), mut steps)
     }
     let t0 = col_tys[0]
     let tail_tys = col_tys[1..]

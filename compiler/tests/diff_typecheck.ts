@@ -12020,6 +12020,159 @@ pub fn f(b: Box(Bool)) -> Int = match b { Box { val: true } => 1, Box { val: fal
     { ok: false, code: "UnreachablePattern" },
   );
 
+  // --- Commit 103 (#1656): RoundingMode qualifier/owner filter, nested Outcome dedup, dec_pat_fits_bounds canonical/unnarrowed, Outcome payload inside_adt_payload, 4096-field iterative skip ---
+  add(
+    "pattern/c103-bogus-ceil-reject",
+    "pattern",
+    wrapMod(`
+import Core.Decimal
+pub fn f(m: RoundingMode) -> Int = match m { Bogus.Ceil => 1, Floor => 2, HalfEven => 3, Trunc => 4, }
+`),
+    { ok: false, code: "UnknownPatternConstructor" },
+  );
+  add(
+    "pattern/c103-dir-floor-reject",
+    "pattern",
+    wrapMod(`
+import Core.Decimal
+pub type Dir = | Floor(Int) | Ceil
+pub fn f(m: RoundingMode) -> Int = match m { Dir.Floor => 1, _ => 2, }
+`),
+    { ok: false, code: "UnknownPatternConstructor" },
+  );
+  add(
+    "pattern/c103-foo-rm-ceil-reject",
+    "pattern",
+    wrapMod(`
+import Core.Decimal
+pub fn f(m: RoundingMode) -> Int = match m { Foo.RoundingMode.Ceil => 1, _ => 2, }
+`),
+    { ok: false, code: "UnknownPatternConstructor" },
+  );
+  add(
+    "pattern/c103-rm-floor-with-user-dir-ok",
+    "pattern",
+    wrapMod(`
+import Core.Decimal
+pub type Dir = | Floor(Int) | Ceil
+pub fn f(m: RoundingMode) -> Int = match m { RoundingMode.HalfEven => 1, RoundingMode.Floor => 2, RoundingMode.Ceil => 3, RoundingMode.Trunc => 4, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c103-core-rm-floor-with-user-dir-ok",
+    "pattern",
+    wrapMod(`
+import Core.Decimal
+pub type Dir = | Floor(Int) | Ceil
+pub fn f(m: RoundingMode) -> Int = match m { Core.RoundingMode.HalfEven => 1, Core.RoundingMode.Floor => 2, Core.RoundingMode.Ceil => 3, Core.RoundingMode.Trunc => 4, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c103-ensures-ret-outcome-ok",
+    "pattern",
+    wrapMod(`
+pub error E = | X
+pub fn g(n: Int) -> Outcome(Int, E) ensures match outcome { Ok(_) => true, Fail(_) => true, } = Ok(n)
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c103-nested-outcome-match-ok",
+    "pattern",
+    wrapMod(`
+pub error E = | X
+pub fn f(o: Outcome(Outcome(Int, E), E)) -> Int = match o { Ok(Ok(x)) => x, Ok(Fail(E.X)) => 1, Fail(E.X) => 2, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c103-nested-outcome-match-nonexh-reject",
+    "pattern",
+    wrapMod(`
+pub error E = | X
+pub fn f(o: Outcome(Outcome(Int, E), E)) -> Int = match o { Ok(Ok(x)) => x, Fail(E.X) => 2, }
+`),
+    { ok: false, code: "NonExhaustiveMatch" },
+  );
+  add(
+    "pattern/c103-dec-leading-zeros-ok",
+    "pattern",
+    wrapMod(`
+import Core.Decimal
+pub fn f(x: Decimal53(2)) -> Int = match x { 00.50d => 1, 01.00d => 2, -01.00d => 3, 0_2.00d => 4, _ => 5, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c103-dec-dom-01-50-oob-reject",
+    "pattern",
+    wrapMod(`
+import Core.Decimal
+domain P = Decimal53(2) in 0.00d..=1.00d
+pub fn f(x: P) -> Int = match x { 01.50d => 1, _ => 2, }
+`),
+    { ok: false, code: "PatternTypeMismatch" },
+  );
+  add(
+    "pattern/c103-dec-dom-unnarrowed-ok",
+    "pattern",
+    wrapMod(`
+import Core.Decimal
+domain P = Decimal53(2) in 0.00d..=1.00d
+pub fn f(x: P) -> Int = match x + x { 1.50d => 1, _ => 2, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c103-outcome-ok-rec-rest-ok",
+    "pattern",
+    wrapMod(`
+pub type C = | A | B
+pub error E = | Bad
+pub fn f(o: Outcome({ c: C, x: Int }, E)) -> Int = match o { Ok({ x, .. }) => x, Fail(E.Bad) => 0, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c103-outcome-ok-struct-rest-ok",
+    "pattern",
+    wrapMod(`
+pub type C = | A | B
+pub struct S { c: C, x: Int }
+pub error E = | Bad
+pub fn f(o: Outcome(S, E)) -> Int = match o { Ok(S { x, .. }) => x, Fail(E.Bad) => 0, }
+`),
+    { ok: true },
+  );
+  add(
+    "pattern/c103-outcome-fail-rec-rest-ok",
+    "pattern",
+    wrapMod(`
+pub type C = | A | B
+pub error E = | Bad({ c: C, x: Int })
+pub fn f(o: Outcome(Int, E)) -> Int = match o { Ok(v) => v, Fail(E.Bad({ x, .. })) => x, }
+`),
+    { ok: true },
+  );
+  const c103Fields4096 = Array.from({ length: 4096 }, (_, i) => `f${i}: Int`).join(", ");
+  const c103Pat4096 = Array.from({ length: 4096 }, (_, i) => `f${i}: _`).join(", ");
+  add(
+    "pattern/c103-rec-4096-incomplete-reject",
+    "pattern",
+    wrapMod(`pub fn f(r: { ${c103Fields4096}, b: Bool }) -> Int = match r { { ${c103Pat4096}, b: true } => 1, }`),
+    { ok: false, code: "NonExhaustiveMatch" },
+    { oracleCheck: false, maxElapsedMs: 250 },
+  );
+  add(
+    "pattern/c103-rec-4096-complete-ok",
+    "pattern",
+    wrapMod(`pub fn f(r: { ${c103Fields4096}, b: Bool }) -> Int = match r { { ${c103Pat4096}, b: true } => 1, { ${c103Pat4096}, b: false } => 2, }`),
+    { ok: true },
+    { oracleCheck: false, maxElapsedMs: 250 },
+  );
+
   return cases;
 }
 

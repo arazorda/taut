@@ -1171,6 +1171,7 @@ function buildCommit87Matrix(): MatrixModule[] {
     `fn req_rm102(m: RoundingMode) -> Int\n  requires match m { Ceil => false, HalfEven | Floor | Trunc => true, }\n  = 1`,
     `fn ens_qual_ok102(n: Int) -> Int\n  ensures match outcome { Outcome.Ok(6) => false, Ok(_) => true, Fail(_) => true, }\n  = n`,
     `fn req_w32_102(x: WrapInt32) -> Int\n  requires match x { 4294967295 => false, _ => true, }\n  = 1`,
+    `fn g_ens_out103(n: Int) -> Outcome(Int, E100)\n  ensures match outcome { Ok(_) => true, Fail(_) => true, }\n  = Ok(n)`,
     `fn val(v: a) -> a fails { E } = v`,
     `fn id(v: a) -> a = v`,
   ].join("\n");
@@ -1772,6 +1773,25 @@ function buildCommit87Matrix(): MatrixModule[] {
   pushC98(`m6/c102/dec-rej-negzero-or`, `let x: Decimal53(2) = 0.00d\n  match x { 0.00d | -0.00d => 1, _ => 2, }`);
   pushC98(`m6/c102/dec-rej-negzero-unreach`, `let x: Decimal53(2) = 0.00d\n  match x { 0.00d => 1, -0.00d => 2, _ => 3, }`);
   pushC98(`m6/c102/struct-rej-unreach`, `let b: Box99(Bool) = Box99 { a: true }\n  match b { Box99 { a: true } => 1, Box99 { a: false } => 2, _ => 3, }`);
+  // Commit 103: RoundingMode qualifier/owner filter, nested Outcome, dec_pat_fits_bounds (P~ & leading zeros), Outcome Ok({ x, .. }).
+  pushC98(`m6/c103/outcome-ens-returns-outcome`, `match g_ens_out103(n: n) { Ok(v) => v, Fail(E100.EA) => 1, Fail(E100.EB) => 2, }`);
+  pushC98(`m6/c103/outcome-nested-match`, `let inner: Outcome(Int, E100) = Ok(n)\n  let o: Outcome(Outcome(Int, E100), E100) = Ok(inner)\n  match o { Ok(Ok(x)) => x, Ok(Fail(E100.EA) | Fail(E100.EB)) => 1, Fail(E100.EA) | Fail(E100.EB) => 2, }`);
+  pushC98(`m6/c103/dec-unnarrowed-p-tilde`, `let x: DecDom102 = 0.75d\n  match x + x { 1.50d => 1, _ => 2, }`);
+  pushC98(`m6/c103/dec-leading-01`, `let d: Decimal53(2) = 1.00d\n  match d { 01.00d => 1, _ => 2, }`);
+  pushC98(`m6/c103/dec-leading-0050`, `let d: Decimal53(2) = 0.50d\n  match d { 00.50d => 1, _ => 2, }`);
+  pushC98(`m6/c103/dec-leading-neg01`, `let d: Decimal53(2) = -1.00d\n  match d { -01.00d => 1, _ => 2, }`);
+  pushC98(`m6/c103/dec-leading-0_1`, `let d: Decimal53(2) = 1.00d\n  match d { 0_1.00d => 1, _ => 2, }`);
+  pushC98(`m6/c103/outcome-ok-rec-rest`, `let o: Outcome({ x: Int, c: Color101 }, E100) = Ok({ x: n, c: Color101.Red101 })\n  match o { Ok({ x, .. }) => x, Fail(E100.EA) | Fail(E100.EB) => 0, }`);
+  pushC98(`m6/c103/outcome-ok-struct-rest`, `let os: Outcome(S102, E100) = Ok(S102 { n: n, c: Color101.Red101 })\n  match os { Ok(S102 { n: x, .. }) => x, Fail(E100.EA) | Fail(E100.EB) => 0, }`);
+  const c103RmMod: MatrixModule = {
+    modName: "DM6_C103_RM",
+    header: [`level L1`, `realm shared`, `pub type Dir = | Floor(Int) | Ceil`].join("\n"),
+    fns: [
+      { id: "m6/c103/rm-rej-bogus-ceil", fnName: "rm_b", arg: 6, srcBody: `pub export fn rm_b(n: Int) -> Int = { let m: RoundingMode = Ceil\n  match m { Bogus.Ceil => 3, HalfEven => 1, Floor => 2, Trunc => 4, } }` },
+      { id: "m6/c103/rm-rej-dir-floor-payload", fnName: "rm_d", arg: 6, srcBody: `pub export fn rm_d(n: Int) -> Int = { let m: RoundingMode = Ceil\n  match (Dir.Ceil, m) { (Ceil, Floor(1)) => 99, (Ceil, HalfEven) => 1, (Ceil, Floor) => 2, (Ceil, Ceil) => 3, (Ceil, Trunc) => 4, (Floor(_), _) => 5, } }` },
+      { id: "m6/c103/rm-acc-dir-floor-and-rm", fnName: "rm_ok", arg: 6, srcBody: `pub export fn rm_ok(n: Int) -> Int = { let m: RoundingMode = Floor\n  match (Dir.Floor(n), m) { (Floor(k), Floor) => k + 1, (Floor(k), HalfEven | Ceil | Trunc) => k, (Ceil, HalfEven | Floor | Ceil | Trunc) => 0, } }` },
+    ],
+  };
   // Isolated modules for bare Ok/Fail/Ceil/Floor on user ADT & error types.
   const c101HealthMod: MatrixModule = {
     modName: "DM6_C101_H",
@@ -1806,7 +1826,7 @@ function buildCommit87Matrix(): MatrixModule[] {
       { id: "m6/c101/user-ens-fail-ok-trap", fnName: "e_ens", arg: 6, srcBody: `pub export fn e_ens(n: Int) -> Int = try { ens_fail_ok(n: n)? } catch { Boom => 10, Ok => 20, }` },
     ],
   };
-  return [{ modName: "DM6_C87", header: HDR, fns }, staticTextMod, c101HealthMod, c101ResMod, c101ErrMod];
+  return [{ modName: "DM6_C87", header: HDR, fns }, staticTextMod, c101HealthMod, c101ResMod, c101ErrMod, c103RmMod];
 }
 
 async function runOpaqueBuilderMatrix(
