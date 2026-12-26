@@ -1831,7 +1831,14 @@ fn check_builtin_call(
                 }
                 let t1: TypeId = check_expr(mut ctx, a1.value, TY_INT)
                 let _ = ctx.check_assign(TY_INT, t1, a1.span, "Array.set")
-                val_ty = check_expr(mut ctx, a2.value, elem_ty)
+                let val_hint_set: TypeId = if arr_ho_sp && arr_exp_sp.raw != NO_TYPE {
+                    unnarrow_hint_ty(mut ctx.env.pool, elem_ty)
+                } else {
+                    elem_ty
+                }
+                ctx.hint_only = arr_ho_sp && arr_exp_sp.raw != NO_TYPE
+                val_ty = check_expr(mut ctx, a2.value, val_hint_set)
+                ctx.hint_only = false
                 let _ = ctx.check_assign(elem_ty, val_ty, a2.span, "Array.set")
             } else {
                 let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
@@ -1843,7 +1850,14 @@ fn check_builtin_call(
                 } else {
                     ctx.diag("MissingArgumentLabel", a1.span, "Second argument to 'Array.push' must be named 'value:'")
                 }
-                val_ty = check_expr(mut ctx, a1.value, elem_ty)
+                let val_hint_push: TypeId = if arr_ho_sp && arr_exp_sp.raw != NO_TYPE {
+                    unnarrow_hint_ty(mut ctx.env.pool, elem_ty)
+                } else {
+                    elem_ty
+                }
+                ctx.hint_only = arr_ho_sp && arr_exp_sp.raw != NO_TYPE
+                val_ty = check_expr(mut ctx, a1.value, val_hint_push)
+                ctx.hint_only = false
                 let _ = ctx.check_assign(elem_ty, val_ty, a1.span, "Array.push")
             }
             if ctx.env.pool.kind(t0) is TypeKind.Array { .. } {
@@ -1885,7 +1899,14 @@ fn check_builtin_call(
             } else {
                 ctx.diag("MissingArgumentLabel", a1.span, "Second argument to 'Array.concat' must be named 'ys:'")
             }
-            let t1: TypeId = check_expr(mut ctx, a1.value, t0)
+            let ys_hint_cc: TypeId = if arr_ho_cc && arr_exp_cc.raw != NO_TYPE {
+                unnarrow_hint_ty(mut ctx.env.pool, t0)
+            } else {
+                t0
+            }
+            ctx.hint_only = arr_ho_cc && arr_exp_cc.raw != NO_TYPE
+            let t1: TypeId = check_expr(mut ctx, a1.value, ys_hint_cc)
+            ctx.hint_only = false
             match elem0_opt {
                 Option.Some(_) => {
                     let _ = ctx.check_assign(t0, t1, a1.span, "Array.concat")
@@ -2463,12 +2484,18 @@ fn check_callback_2(
             ctx.hint_only = false
             let bty: TypeId = check_expr(mut ctx, body, ret_hint)
             ctx.hint_only = prev_ho_cb2
-            if ret != taut_syntax.NO_ID {
+            let out_cb2_ret: TypeId = if ret != taut_syntax.NO_ID {
                 let r_ann: TypeId = resolve_local_ty(mut ctx, ret)
-                let _ = ctx.check_assign(r_ann, bty, sp, reason)
+                if ctx.check_assign(r_ann, bty, sp, reason) {
+                    merge_regions_into_expected(mut ctx.env.pool, r_ann, bty)
+                } else {
+                    r_ann
+                }
+            } else {
+                bty
             }
             ctx.pop_scope()
-            bty
+            out_cb2_ret
         },
         _ => {
             let tail_is_lam: bool = is_block_tail_lambda(ctx.ast, expr_id)
@@ -5029,7 +5056,7 @@ fn check_user_fn_call_pipe_ex(
     }
     let subst: SubstMap = SubstMap.new()
     let ret_subst: SubstMap = SubstMap.new()
-    let has_ret_subst: bool = quant_ids.len() > 0u64 && eff_ret_exp.raw != NO_TYPE && (call_hint_only || !ty_has_unnarrowed_dom(ctx.env.pool, eff_ret_exp))
+    let has_ret_subst: bool = (!ignore_labels || !call_hint_only) && quant_ids.len() > 0u64 && eff_ret_exp.raw != NO_TYPE && (call_hint_only || !ty_has_unnarrowed_dom(ctx.env.pool, eff_ret_exp))
     if has_ret_subst {
         let inst_ret_hint: TypeId = instantiate_type_vars(mut ctx.env.pool, finfo.ret_type, quant_ids.view_of(), mut inst_map)
         let _ = unify_generic(mut ctx.env.pool, inst_ret_hint, eff_ret_exp, mut ret_subst, false)
@@ -5109,7 +5136,12 @@ fn check_user_fn_call_pipe_ex(
             } else {
                 let _ = ctx.check_assign(ctx_sub_p0, pipe_lhs_ty, sp, "pipe")
             }
-            if !unify_generic(mut ctx.env.pool, p0, ctx_sub_p0, mut subst, false) {
+            let unif_p0_ty: TypeId = if call_hint_only && !direct_pipe_lam && ty_has_unnarrowed_dom(ctx.env.pool, ctx_sub_p0) && !(ctx.env.pool.kind(pipe_lhs_ty) is TypeKind.Never) && !(ctx.env.pool.kind(pipe_lhs_ty) is TypeKind.ErrorTy) {
+                narrow_if_either_dom(mut ctx.env.pool, ctx_sub_p0, pipe_lhs_ty)
+            } else {
+                ctx_sub_p0
+            }
+            if !unify_generic(mut ctx.env.pool, p0, unif_p0_ty, mut subst, false) {
                 let ps: str = format_type(ctx.env.pool, ctx.env.interner, p0)
                 let cs: str = format_type(ctx.env.pool, ctx.env.interner, ctx_sub_p0)
                 ctx.diag("TypeMismatch", sp, "Cannot unify contextual piped argument type '${cs}' with parameter type '${ps}' in call to '${finfo.name}'")
@@ -5166,8 +5198,12 @@ fn check_user_fn_call_pipe_ex(
         }
         let allow_ctx_sub_p: bool = !(ctx.env.pool.kind(pty) is TypeKind.Fn { .. }) || is_lambda_arg
         let ctx_sub_p: TypeId = if param_has_var && allow_ctx_sub_p {
-            let sp_cand: TypeId = substitute_ty(mut ctx.env.pool, pty, ret_subst)
-            if sp_cand.raw != pty.raw && !contains_infer_var(ctx.env.pool, sp_cand) {
+            let sp_cand: TypeId = if is_lambda_arg && call_hint_only && subst.map.len() > 0u64 {
+                TypeId { raw: NO_TYPE }
+            } else {
+                substitute_ty(mut ctx.env.pool, pty, ret_subst)
+            }
+            if sp_cand.raw != NO_TYPE && sp_cand.raw != pty.raw && !contains_infer_var(ctx.env.pool, sp_cand) {
                 sp_cand
             } else {
                 TypeId { raw: NO_TYPE }
@@ -7381,7 +7417,11 @@ pub fn check_pipe_call_rhs_ex(
                                 }
                                 let t1: TypeId = check_expr(mut ctx, a0.value, TY_INT)
                                 let _ = ctx.check_assign(TY_INT, t1, a0.span, "Array.set")
-                                let t2: TypeId = check_expr(mut ctx, a1.value, elem_ty)
+                                let pset_ho: bool = pipe_hint_only && expected.raw != NO_TYPE && (ctx.env.pool.kind(expected) is TypeKind.Array { .. })
+                                let pset_hint: TypeId = if pset_ho { unnarrow_hint_ty(mut ctx.env.pool, elem_ty) } else { elem_ty }
+                                ctx.hint_only = pset_ho
+                                let t2: TypeId = check_expr(mut ctx, a1.value, pset_hint)
+                                ctx.hint_only = false
                                 let _ = ctx.check_assign(elem_ty, t2, a1.span, "Array.set")
                                 if ctx.env.pool.kind(lty) is TypeKind.Array { .. } {
                                     let joined_elem: TypeId = join_generic_domains(mut ctx.env.pool, elem_ty, t2)
@@ -7411,7 +7451,11 @@ pub fn check_pipe_call_rhs_ex(
                                 } else {
                                     ctx.diag("MissingArgumentLabel", a0.span, "Second argument to 'Array.push' must be named 'value:'")
                                 }
-                                let t1: TypeId = check_expr(mut ctx, a0.value, elem_ty)
+                                let ppush_ho: bool = pipe_hint_only && expected.raw != NO_TYPE && (ctx.env.pool.kind(expected) is TypeKind.Array { .. })
+                                let ppush_hint: TypeId = if ppush_ho { unnarrow_hint_ty(mut ctx.env.pool, elem_ty) } else { elem_ty }
+                                ctx.hint_only = ppush_ho
+                                let t1: TypeId = check_expr(mut ctx, a0.value, ppush_hint)
+                                ctx.hint_only = false
                                 let _ = ctx.check_assign(elem_ty, t1, a0.span, "Array.push")
                                 if ctx.env.pool.kind(lty) is TypeKind.Array { .. } {
                                     let joined_elem: TypeId = join_generic_domains(mut ctx.env.pool, elem_ty, t1)
@@ -7441,7 +7485,11 @@ pub fn check_pipe_call_rhs_ex(
                                 } else {
                                     ctx.diag("MissingArgumentLabel", a0.span, "Second argument to 'Array.concat' must be named 'ys:'")
                                 }
-                                let t1: TypeId = check_expr(mut ctx, a0.value, lty)
+                                let pcc_ho: bool = pipe_hint_only && expected.raw != NO_TYPE && (ctx.env.pool.kind(expected) is TypeKind.Array { .. })
+                                let pcc_hint: TypeId = if pcc_ho { unnarrow_hint_ty(mut ctx.env.pool, lty) } else { lty }
+                                ctx.hint_only = pcc_ho
+                                let t1: TypeId = check_expr(mut ctx, a0.value, pcc_hint)
+                                ctx.hint_only = false
                                 let _ = ctx.check_assign(lty, t1, a0.span, "Array.concat")
                                 if (ctx.env.pool.kind(lty) is TypeKind.Array { .. }) && (ctx.env.pool.kind(t1) is TypeKind.Array { .. }) {
                                     let jc_p: TypeId = join_generic_domains(mut ctx.env.pool, lty, t1)

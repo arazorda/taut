@@ -14704,6 +14704,426 @@ pub export fn main(n: Int) -> Int requires h(n: n) == 99 = 1
       nativeOnly: true,
       expectStatus: "ok",
     },
+    // Commit 97 — Opus B2 & Astra P0.5: explicit HOF element-parameter narrowing
+    {
+      id: "domain/c97-b2-fold-elem-d-direct",
+      group: "domain",
+      src: `module C97B2FoldElemDDir
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  Array.fold([q + q], init: false, step: fn(a, i: D) => i > D.max)
+}
+`,
+      fn: "C97B2FoldElemDDir.main",
+      args: [vInt(6)],
+      nativeOnly: true,
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c97-b2-fold-elem-d-pipe",
+      group: "domain",
+      src: `module C97B2FoldElemDPipe
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  [q + q] |> Array.fold(init: false, step: fn(a, i: D) => i > D.max)
+}
+`,
+      fn: "C97B2FoldElemDPipe.main",
+      args: [vInt(6)],
+      nativeOnly: true,
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c97-b2-fold-elem-d-let-stmt",
+      group: "domain",
+      src: `module C97B2FoldElemDLet
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  let r = Array.fold([q + q], init: false, step: fn(a, i: D) => i > D.max)
+  r
+}
+`,
+      fn: "C97B2FoldElemDLet.main",
+      args: [vInt(6)],
+      nativeOnly: true,
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c97-b2-fold-elem-tup-dd-direct",
+      group: "domain",
+      src: `module C97B2FoldElemTupDir
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  Array.fold([(q, q + q)], init: 0, step: fn(a, z: (D, D)) => a + (if z.1 > D.max { 99 } else { 1 }))
+}
+`,
+      fn: "C97B2FoldElemTupDir.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c97-b2-fold-elem-tup-dd-pipe",
+      group: "domain",
+      src: `module C97B2FoldElemTupPipe
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  [(q, q + q)] |> Array.fold(init: 0, step: fn(a, z: (D, D)) => a + (if z.1 > D.max { 99 } else { 1 }))
+}
+`,
+      fn: "C97B2FoldElemTupPipe.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c97-b2-fold-elem-arr-d",
+      group: "domain",
+      src: `module C97B2FoldElemArr
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  Array.fold([[q + q]], init: 0, step: fn(a, z: Array(D)) => a + (if Array.get(z, 0) > D.max { 99 } else { 1 }))
+}
+`,
+      fn: "C97B2FoldElemArr.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c97-b2-fold-elem-rec-d",
+      group: "domain",
+      src: `module C97B2FoldElemRec
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  Array.fold([{ x: q + q }], init: 0, step: fn(a, z: { x: D }) => a + (if z.x > D.max { 99 } else { 1 }))
+}
+`,
+      fn: "C97B2FoldElemRec.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c97-b2-fold-elem-struct-d",
+      group: "domain",
+      src: `module C97B2FoldElemStruct
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub struct S { v: D }
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  Array.fold([S { v: q + q }], init: 0, step: fn(a, z: S) => a + (if z.v > D.max { 99 } else { 1 }))
+}
+`,
+      fn: "C97B2FoldElemStruct.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c97-b2-fold-elem-adt-d",
+      group: "domain",
+      src: `module C97B2FoldElemAdt
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub type Box = | Wrap(D) | Empty
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  Array.fold([Wrap(q + q)], init: 0, step: fn(a, z: Box) => a + match z { Wrap(v) => if v > D.max { 99 } else { 1 }, Empty => 0, })
+}
+`,
+      fn: "C97B2FoldElemAdt.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c97-b2-map-elem-arr-d-direct",
+      group: "domain",
+      src: `module C97B2MapElemArrDir
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  Array.get(Array.map([[q + q]], fn(z: Array(D)) => if Array.get(z, 0) > D.max { 99 } else { 1 }), 0)
+}
+`,
+      fn: "C97B2MapElemArrDir.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c97-b2-map-elem-arr-d-pipe",
+      group: "domain",
+      src: `module C97B2MapElemArrPipe
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  Array.get([[q + q]] |> Array.map(fn(z: Array(D)) => if Array.get(z, 0) > D.max { 99 } else { 1 }), 0)
+}
+`,
+      fn: "C97B2MapElemArrPipe.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c97-b2-all-elem-d-pipe",
+      group: "domain",
+      src: `module C97B2AllElemDPipe
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  [q + q] |> Array.all(fn(z: D) => z > D.max)
+}
+`,
+      fn: "C97B2AllElemDPipe.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c97-b2-countby-elem-d-pipe",
+      group: "domain",
+      src: `module C97B2CntElemDPipe
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  [q + q] |> Array.count_by(fn(z: D) => z > D.max)
+}
+`,
+      fn: "C97B2CntElemDPipe.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c97-b2-trymap-elem-d",
+      group: "domain",
+      src: `module C97B2TryMapElemD
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  Array.get(Array.try_map([q + q], fn(z: D) => if z > D.max { 99 } else { 1 }), 0)
+}
+`,
+      fn: "C97B2TryMapElemD.main",
+      args: [vInt(6)],
+      nativeOnly: true,
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    // Commit 97 — Opus B3, Astra P0.3, Opus NB#2: explicit callback `-> D` / `-> Pos` return annotations
+    {
+      id: "domain/c97-b3-map-ret-d-eq",
+      group: "domain",
+      src: `module C97B3MapRetEq
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  Array.map([q], fn(z: D) -> D => z + z) == [q]
+}
+`,
+      fn: "C97B3MapRetEq.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c97-p03-fold-ret-d-direct",
+      group: "domain",
+      src: `module C97P03FoldRetDir
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r = Array.fold([1], init: q - q, step: fn(a, i) -> D => q + q)
+  if r == q { 1 } else { 0 }
+}
+`,
+      fn: "C97P03FoldRetDir.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c97-p03-fold-ret-d-pipe",
+      group: "domain",
+      src: `module C97P03FoldRetPipe
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r = [1] |> Array.fold(init: q - q, step: fn(a, i) -> D => q + q)
+  if r == q { 1 } else { 0 }
+}
+`,
+      fn: "C97P03FoldRetPipe.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c97-nb2-fold-ret-pos-direct",
+      group: "domain",
+      src: `module C97NB2FoldRetPosDir
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int invariant self > 0
+pub export fn main(n: Int) -> Int = {
+  let _r = Array.fold([1], init: n - 5, step: fn(z: Int, _w) -> Pos => z)
+  1
+}
+`,
+      fn: "C97NB2FoldRetPosDir.main",
+      args: [vInt(3)],
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c97-nb2-fold-ret-pos-pipe",
+      group: "domain",
+      src: `module C97NB2FoldRetPosPipe
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int invariant self > 0
+pub export fn main(n: Int) -> Int = {
+  let _r = [1] |> Array.fold(init: n - 5, step: fn(z: Int, _w) -> Pos => z)
+  1
+}
+`,
+      fn: "C97NB2FoldRetPosPipe.main",
+      args: [vInt(3)],
+      expectTrapKind: "InvariantViolation",
+    },
+    // Commit 97 — Neon C96-B1 & Astra P0.4: block-tail fold lambdas
+    {
+      id: "domain/c97-c96b1-blk-fold-nonempty-direct",
+      group: "domain",
+      src: `module C97B1BlkNonEmptyDir
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _r = Array.fold([1], init: q - q, step: { fn(a: D, i: Int) => q + q })
+  1
+}
+`,
+      fn: "C97B1BlkNonEmptyDir.main",
+      args: [vInt(6)],
+      nativeOnly: true,
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c97-c96b1-blk-fold-empty-direct",
+      group: "domain",
+      src: `module C97B1BlkEmptyDir
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let es: Array(Int) = []
+  let _r = Array.fold(es, init: q + q, step: { fn(a: D, i: Int) => a })
+  1
+}
+`,
+      fn: "C97B1BlkEmptyDir.main",
+      args: [vInt(6)],
+      nativeOnly: true,
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c97-c96b1c-blk-fold-inv-direct",
+      group: "domain",
+      src: `module C97B1BlkInvDir
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _r = Array.fold([1], init: q - q, invariant (i, a) => a >= 0 && a <= 10, step: { fn(a: D, i: Int) => q + q })
+  1
+}
+`,
+      fn: "C97B1BlkInvDir.main",
+      args: [vInt(6)],
+      nativeOnly: true,
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c97-c96b1c-blk-fold-inv-pipe",
+      group: "domain",
+      src: `module C97B1BlkInvPipe
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _r = [1] |> Array.fold(init: q - q, invariant (i, a) => a >= 0 && a <= 10, step: { fn(a: D, i: Int) => q + q })
+  1
+}
+`,
+      fn: "C97B1BlkInvPipe.main",
+      args: [vInt(6)],
+      nativeOnly: true,
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
     // Commit 96 — Neon C95-B3: Array.fold init-narrowing strictly before step evaluation
     {
       id: "domain/c96-neon-b3-fold-order-fail-direct-inv",

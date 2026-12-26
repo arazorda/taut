@@ -107,6 +107,7 @@ interface MatrixFn {
   arg: number;
   srcBody: string;
   nativeExpectInt?: number;
+  nativeExpectTrap?: string;
 }
 
 interface MatrixModule {
@@ -151,6 +152,11 @@ async function runRuntimeMatrix(
       if (fn.nativeExpectInt !== undefined) {
         const okOut: EvalOutcome = { status: "ok", value: { k: "Int", v: String(fn.nativeExpectInt) } };
         nativeOnlyFns.push({ fn, oracleDefault: okOut, oracleSpecs: okOut });
+        continue;
+      }
+      if (fn.nativeExpectTrap !== undefined) {
+        const trapOut: EvalOutcome = { status: "trap", kind: fn.nativeExpectTrap };
+        nativeOnlyFns.push({ fn, oracleDefault: trapOut, oracleSpecs: trapOut });
         continue;
       }
       const singleSrc = `module ${mod.modName}\n${mod.header}\n${mod.extraDecls ?? ""}\n${fn.srcBody}\n`;
@@ -956,6 +962,9 @@ function buildCommit87Matrix(): MatrixModule[] {
     `import Core.ArrayBuilder`,
     `import Core.Decimal`,
     `pub domain D = Int in 0..=10`,
+    `pub domain DN = Int in -20..=10`,
+    `pub struct SD97 { v: D }`,
+    `pub type Box97 = | Wrap97(D) | Empty97`,
     `pub struct Bx { v: Int }`,
     `pub struct BxD { v: (D, Int) }`,
     `pub struct Pair { a: D, b: D }`,
@@ -1384,7 +1393,72 @@ function buildCommit87Matrix(): MatrixModule[] {
     { id: "m6/c96b/b3-fold-order-fail-pipe", fnName: "g_239", arg: 6, srcBody: `pub export fn g_239(n: Int) -> Int = {\n  let q = D.from_int(n)\n  try { let res: D = [1] |> Array.fold(init: q + q, step: { let _ = may(n: n)?\n      fn(a: D, x: Int) => a })\n    if res == q { 1 } else { 0 } } catch { Boom => 99, }\n}` },
     { id: "m6/c96b/b3-fold-order-div0-dir", fnName: "g_240", arg: 6, srcBody: `pub export fn g_240(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let res: D = Array.fold([1], init: q + q, step: mk_step_c96b(k: 1 / (n - n)))\n  if res == q { 1 } else { 0 }\n}` },
     { id: "m6/c96b/b3-fold-order-div0-pipe", fnName: "g_241", arg: 6, srcBody: `pub export fn g_241(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let res: D = [1] |> Array.fold(init: q + q, step: mk_step_c96b(k: 1 / (n - n)))\n  if res == q { 1 } else { 0 }\n}` },
+    // Commit 97: cmp/arith/unary/call fold contexts, HOF x compound param annotations, explicit lambda returns, block-tail folds, apply.
+    { id: "m6/c97/q-lt-paren-T", fnName: "g_242", arg: 6, srcBody: `pub export fn g_242(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if q < (Array.fold([0, 1], init: q, step: fn(a, i) => if i == 0 { q + q } else { q })) { 1 } else { 0 }\n}` },
+    { id: "m6/c97/q-sub-T", fnName: "g_243", arg: 6, srcBody: `pub export fn g_243(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = q - Array.fold([0, 1], init: q, step: fn(a, i) => if i == 0 { q + q } else { q })\n  if r == 0 { 1 } else { 0 }\n}` },
+    { id: "m6/c97/chain-T-sub-q-sub-q-add-q", fnName: "g_244", arg: 6, srcBody: `pub export fn g_244(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r: D = Array.fold([0, 1], init: q, step: fn(a, i) => if i == 0 { q + q } else { q }) - q - q + q\n  if r == 0 { 1 } else { 0 }\n}` },
+    { id: "m6/c97/chain-q-add-q-sub-T", fnName: "g_245", arg: 6, srcBody: `pub export fn g_245(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r: D = q + q - Array.fold([0, 1], init: q, step: fn(a, i) => if i == 0 { q + q } else { q })\n  if r == 0 { 1 } else { 0 }\n}` },
+    { id: "m6/c97/unary-neg-dir", fnName: "g_246", arg: 6, srcBody: `pub export fn g_246(n: Int) -> Int = {\n  let qn = DN.from_int(n)\n  let r: DN = -(Array.fold([1], init: qn + qn, step: fn(a, i) => a))\n  if r == DN.from_int(-12) { 1 } else { 0 }\n}` },
+    { id: "m6/c97/unary-neg-pipe", fnName: "g_247", arg: 6, srcBody: `pub export fn g_247(n: Int) -> Int = {\n  let qn = DN.from_int(n)\n  let r: DN = -([1] |> Array.fold(init: qn, step: fn(a, i) => a + a))\n  if r == DN.from_int(-12) { 1 } else { 0 }\n}` },
+    { id: "m6/c97/q-eq-paren-id-F", fnName: "g_248", arg: 6, srcBody: `pub export fn g_248(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if q == (id)([0, 1] |> Array.fold(init: q, step: fn(a, i) => if i == 0 { q + q } else { q })) { 1 } else { 0 }\n}` },
+    { id: "m6/c97/contains-q-paren-id-F", fnName: "g_249", arg: 6, srcBody: `pub export fn g_249(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if Array.contains([q], (id)([0, 1] |> Array.fold(init: q, step: fn(a, i) => if i == 0 { q + q } else { q }))) { 1 } else { 0 }\n}` },
+    { id: "m6/c97/arr-q-eq-set-val-F", fnName: "g_250", arg: 6, srcBody: `pub export fn g_250(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if [q] == Array.set([q], 0, value: [0, 1] |> Array.fold(init: q, step: fn(a, i) => if i == 0 { q + q } else { q })) { 1 } else { 0 }\n}` },
+    { id: "m6/c97/arr-q-eq-push-val-F", fnName: "g_251", arg: 6, srcBody: `pub export fn g_251(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if [q] == Array.push([q], value: [0, 1] |> Array.fold(init: q, step: fn(a, i) => if i == 0 { q + q } else { q })) { 1 } else { 0 }\n}` },
+    { id: "m6/c97/arr-q-eq-concat-ys-F", fnName: "g_252", arg: 6, srcBody: `pub export fn g_252(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if [q] == Array.concat([q], ys: [[0, 1] |> Array.fold(init: q, step: fn(a, i) => if i == 0 { q + q } else { q })]) { 1 } else { 0 }\n}` },
+    { id: "m6/c97/ret-map-d-eq", fnName: "g_253", arg: 6, srcBody: `pub export fn g_253(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if Array.map([q], fn(z: D) -> D => z + z) == [q] { 1 } else { 0 }\n}` },
+    { id: "m6/c97/ret-fold-d-dir", fnName: "g_254", arg: 6, srcBody: `pub export fn g_254(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = Array.fold([1], init: q - q, step: fn(a, i) -> D => q + q)\n  if r == q { 1 } else { 0 }\n}` },
+    { id: "m6/c97/ret-fold-d-pipe", fnName: "g_255", arg: 6, srcBody: `pub export fn g_255(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = [1] |> Array.fold(init: q - q, step: fn(a, i) -> D => q + q)\n  if r == q { 1 } else { 0 }\n}` },
+    { id: "m6/c97/ret-fold-pos-dir", fnName: "g_256", arg: 6, srcBody: `pub export fn g_256(n: Int) -> Int = {\n  let _r = Array.fold([1], init: n - 8, step: fn(z: Int, _w) -> Pos => z)\n  1\n}` },
+    { id: "m6/c97/ret-fold-pos-pipe", fnName: "g_257", arg: 6, srcBody: `pub export fn g_257(n: Int) -> Int = {\n  let _r = [1] |> Array.fold(init: n - 8, step: fn(z: Int, _w) -> Pos => z)\n  1\n}` },
+    { id: "m6/c97/blk-fold-empty-dir", fnName: "g_258", arg: 6, nativeExpectTrap: "DomainBoundViolation", srcBody: `pub export fn g_258(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let es: Array(Int) = []\n  let _r = Array.fold(es, init: q + q, step: { fn(a: D, i: Int) => a })\n  1\n}` },
+    { id: "m6/c97/blk-fold-empty-pipe", fnName: "g_259", arg: 6, nativeExpectTrap: "DomainBoundViolation", srcBody: `pub export fn g_259(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let es: Array(Int) = []\n  let _r = es |> Array.fold(init: q + q, step: { fn(a: D, i: Int) => a })\n  1\n}` },
+    { id: "m6/c97/blk-fold-nonempty-dir", fnName: "g_260", arg: 6, nativeExpectTrap: "DomainBoundViolation", srcBody: `pub export fn g_260(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _r = Array.fold([1], init: q - q, step: { fn(a: D, i: Int) => q + q })\n  1\n}` },
+    { id: "m6/c97/blk-fold-nonempty-pipe", fnName: "g_261", arg: 6, nativeExpectTrap: "DomainBoundViolation", srcBody: `pub export fn g_261(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _r = [1] |> Array.fold(init: q - q, step: { fn(a: D, i: Int) => q + q })\n  1\n}` },
+    { id: "m6/c97/blk-fold-inv-dir", fnName: "g_262", arg: 6, nativeExpectTrap: "DomainBoundViolation", srcBody: `pub export fn g_262(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _r = Array.fold([1], init: q - q, invariant (i, a) => a >= 0 && a <= 10, step: { fn(a: D, i: Int) => q + q })\n  1\n}` },
+    { id: "m6/c97/blk-fold-inv-pipe", fnName: "g_263", arg: 6, nativeExpectTrap: "DomainBoundViolation", srcBody: `pub export fn g_263(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _r = [1] |> Array.fold(init: q - q, invariant (i, a) => a >= 0 && a <= 10, step: { fn(a: D, i: Int) => q + q })\n  1\n}` },
+    { id: "m6/c97/apply-dir-ann-add", fnName: "g_264", arg: 6, srcBody: `pub export fn g_264(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if q == apply_c96(x: q, f: fn(x: D) => x + q) { 1 } else { 0 }\n}` },
+    { id: "m6/c97/apply-pipe-ann-add", fnName: "g_265", arg: 6, srcBody: `pub export fn g_265(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if q == (q |> apply_c96(f: fn(x: D) => x + q)) { 1 } else { 0 }\n}` },
+    { id: "m6/c97/apply-dir-unann-add", fnName: "g_266", arg: 6, srcBody: `pub export fn g_266(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if q == apply_c96(x: q, f: fn(x) => x + q) { 1 } else { 0 }\n}` },
+    { id: "m6/c97/apply-pipe-unann-add", fnName: "g_267", arg: 6, srcBody: `pub export fn g_267(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if q == (q |> apply_c96(f: fn(x) => x + q)) { 1 } else { 0 }\n}` },
+    { id: "m6/c97/apply-pipe-ann-id", fnName: "g_268", arg: 6, srcBody: `pub export fn g_268(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if q == (q |> apply_c96(f: fn(x: D) => x)) { 1 } else { 0 }\n}` },
   ];
+  let nextG = 269;
+  const fDir = `Array.fold([0, 1], init: q, step: fn(a, i) => if i == 0 { q + q } else { q })`;
+  const fPipe = `[0, 1] |> Array.fold(init: q, step: fn(a, i) => if i == 0 { q + q } else { q })`;
+  const cmpOps: Array<[string, string]> = [["eq", "=="], ["neq", "!="], ["lt", "<"], ["le", "<="], ["gt", ">"], ["ge", ">="]];
+  for (const [on, op] of cmpOps) {
+    for (const [sn, fe] of [["dir", fDir], ["pipe", fPipe]] as const) {
+      fns.push({ id: `m6/c97/cmp-${on}-${sn}-rhs`, fnName: `g_${nextG++}`, arg: 6, srcBody: `pub export fn g_${nextG - 1}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if q ${op} (${fe}) { 1 } else { 0 }\n}` });
+      fns.push({ id: `m6/c97/cmp-${on}-${sn}-lhs`, fnName: `g_${nextG++}`, arg: 6, srcBody: `pub export fn g_${nextG - 1}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if (${fe}) ${op} q { 1 } else { 0 }\n}` });
+    }
+  }
+  const shapes: Array<{ name: string; arr: string; ty: string; pred: string; iexpr: string }> = [
+    { name: "d", arr: `[q + q]`, ty: `D`, pred: `z > D.max`, iexpr: `if z > D.max { 99 } else { 1 }` },
+    { name: "tup", arr: `[(q, q + q)]`, ty: `(D, D)`, pred: `z.1 > D.max`, iexpr: `if z.1 > D.max { 99 } else { 1 }` },
+    { name: "arr", arr: `[[q + q]]`, ty: `Array(D)`, pred: `Array.get(z, 0) > D.max`, iexpr: `if Array.get(z, 0) > D.max { 99 } else { 1 }` },
+    { name: "rec", arr: `[{ x: q + q }]`, ty: `{ x: D }`, pred: `z.x > D.max`, iexpr: `if z.x > D.max { 99 } else { 1 }` },
+    { name: "struct", arr: `[SD97 { v: q + q }]`, ty: `SD97`, pred: `z.v > D.max`, iexpr: `if z.v > D.max { 99 } else { 1 }` },
+    { name: "adt", arr: `[Wrap97(q + q)]`, ty: `Box97`, pred: `match z { Wrap97(v) => v > D.max, Empty97 => false, }`, iexpr: `match z { Wrap97(v) => if v > D.max { 99 } else { 1 }, Empty97 => 0, }` },
+  ];
+  for (const s of shapes) {
+    const fnNameBase = (id: string, body: string, nativeTrap?: string) => {
+      const fnName = `g_${nextG++}`;
+      const entry: MatrixFn = { id, fnName, arg: 6, srcBody: `pub export fn ${fnName}(n: Int) -> Int = {\n  let q = D.from_int(n)\n  ${body}\n}` };
+      if (nativeTrap) entry.nativeExpectTrap = nativeTrap;
+      fns.push(entry);
+    };
+    const isScalar = s.name === "d";
+    fnNameBase(`m6/c97/hof-fold-${s.name}-dir`, `Array.fold(${s.arr}, init: 0, step: fn(a, z: ${s.ty}) => a + (${s.iexpr}))`, isScalar ? "DomainBoundViolation" : undefined);
+    fnNameBase(`m6/c97/hof-fold-${s.name}-pipe`, `${s.arr} |> Array.fold(init: 0, step: fn(a, z: ${s.ty}) => a + (${s.iexpr}))`, isScalar ? "DomainBoundViolation" : undefined);
+    fnNameBase(`m6/c97/hof-map-${s.name}-dir`, `Array.get(Array.map(${s.arr}, fn(z: ${s.ty}) => ${s.iexpr}), 0)`, isScalar ? "DomainBoundViolation" : undefined);
+    fnNameBase(`m6/c97/hof-map-${s.name}-pipe`, `Array.get(${s.arr} |> Array.map(fn(z: ${s.ty}) => ${s.iexpr}), 0)`, isScalar ? "DomainBoundViolation" : undefined);
+    fnNameBase(`m6/c97/hof-all-${s.name}-dir`, `if Array.all(${s.arr}, fn(z: ${s.ty}) => ${s.pred}) { 1 } else { 0 }`, isScalar ? "DomainBoundViolation" : undefined);
+    fnNameBase(`m6/c97/hof-all-${s.name}-pipe`, `if (${s.arr} |> Array.all(fn(z: ${s.ty}) => ${s.pred})) { 1 } else { 0 }`, isScalar ? "DomainBoundViolation" : undefined);
+    fnNameBase(`m6/c97/hof-countby-${s.name}-dir`, `Array.count_by(${s.arr}, fn(z: ${s.ty}) => ${s.pred})`, isScalar ? "DomainBoundViolation" : undefined);
+    fnNameBase(`m6/c97/hof-countby-${s.name}-pipe`, `${s.arr} |> Array.count_by(fn(z: ${s.ty}) => ${s.pred})`, isScalar ? "DomainBoundViolation" : undefined);
+    fnNameBase(`m6/c97/hof-trymap-${s.name}-dir`, `Array.get(Array.try_map(${s.arr}, fn(z: ${s.ty}) => ${s.iexpr}), 0)`, "DomainBoundViolation");
+    fnNameBase(`m6/c97/hof-trymap-${s.name}-pipe`, `Array.get(${s.arr} |> Array.try_map(fn(z: ${s.ty}) => ${s.iexpr}), 0)`, "DomainBoundViolation");
+  }
   return [{ modName: "DM6_C87", header: HDR, fns }];
 }
 

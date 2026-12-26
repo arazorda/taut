@@ -1110,7 +1110,15 @@ fn check_unary_expr(
         },
         _ => {},
     }
-    let ty: TypeId = check_expr(mut ctx, operand, expected)
+    let un_exp_neg: TypeId = if expected.raw != NO_TYPE {
+        unnarrow_hint_ty(mut ctx.env.pool, expected)
+    } else {
+        TypeId { raw: NO_TYPE }
+    }
+    let prev_ho_un_op: bool = ctx.hint_only
+    ctx.hint_only = true
+    let ty: TypeId = check_expr(mut ctx, operand, un_exp_neg)
+    ctx.hint_only = prev_ho_un_op
     ctx.in_await_target = prev_aw_u
     ctx.last_expr_async = false
     match ctx.env.pool.kind(ty) {
@@ -1318,7 +1326,10 @@ fn check_binary_expr_inner(
             } else {
                 TypeId { raw: NO_TYPE }
             }
+            let prev_ho_chain_l: bool = ctx.hint_only
+            ctx.hint_only = true
             let acc_ty: TypeId = check_expr(mut ctx, cur, first_hint)
+            ctx.hint_only = prev_ho_chain_l
             let k: u64 = ops_stack.len()
             while k > 0u64 {
                 k = k - 1u64
@@ -1343,7 +1354,10 @@ fn check_binary_expr_inner(
                         TypeKind.Domain { def, unnarrowed: _ } => ctx.env.pool.mk_domain(def, true),
                         _ => acc_ty,
                     }
+                    let prev_ho_chain_r: bool = ctx.hint_only
+                    ctx.hint_only = true
                     let rt: TypeId = check_expr(mut ctx, krhs, rh)
+                    ctx.hint_only = prev_ho_chain_r
                     if is_distinct_domain_pair(ctx.env.pool, acc_ty, rt) {
                         let ls: str = format_type(ctx.env.pool, ctx.env.interner, acc_ty)
                         let rs: str = format_type(ctx.env.pool, ctx.env.interner, rt)
@@ -1526,42 +1540,35 @@ fn check_binary_expr_inner(
             _ => lt,
         }
     }
-    let rt_hint_eq_ho: bool = rt_hint_base.raw == NO_TYPE && (op == taut_syntax.BinOp.Eq || op == taut_syntax.BinOp.Neq) && (
-        match ctx.env.pool.kind(lt) {
-            TypeKind.Adt { .. } => true,
-            TypeKind.Error { .. } => true,
-            TypeKind.Struct { .. } => true,
-            TypeKind.Array { .. } => true,
-            TypeKind.Tuple { .. } => true,
-            TypeKind.Record { .. } => true,
-            TypeKind.Int32 => true,
-            TypeKind.WrapInt32 => true,
-            TypeKind.BigInt => true,
-            TypeKind.Decimal53 { .. } => true,
-            TypeKind.DecimalBig { .. } => true,
-            TypeKind.Domain { .. } => true,
-            _ => false,
-        }
+    let rt_hint_eq_ho: bool = rt_hint_base.raw == NO_TYPE && (
+        (op == taut_syntax.BinOp.Eq || op == taut_syntax.BinOp.Neq) && (
+            match ctx.env.pool.kind(lt) {
+                TypeKind.Adt { .. } => true,
+                TypeKind.Error { .. } => true,
+                TypeKind.Struct { .. } => true,
+                TypeKind.Array { .. } => true,
+                TypeKind.Tuple { .. } => true,
+                TypeKind.Record { .. } => true,
+                TypeKind.Int32 => true,
+                TypeKind.WrapInt32 => true,
+                TypeKind.BigInt => true,
+                TypeKind.Decimal53 { .. } => true,
+                TypeKind.DecimalBig { .. } => true,
+                TypeKind.Domain { .. } => true,
+                _ => false,
+            }
+        )
+        || (is_cmp && (ctx.env.pool.kind(lt) is TypeKind.Domain { .. }))
     )
     let rt_hint: TypeId = if rt_hint_eq_ho {
         unnarrow_hint_ty(mut ctx.env.pool, lt)
+    } else if rt_hint_base.raw != NO_TYPE {
+        unnarrow_hint_ty(mut ctx.env.pool, rt_hint_base)
     } else {
         rt_hint_base
     }
-    let rt_is_eq_fold_or_if: bool = (op == taut_syntax.BinOp.Eq || op == taut_syntax.BinOp.Neq) && (
-        match ctx.ast.exprs[right.to_u64()].kind {
-            taut_syntax.ExprKind.Call { callee: rc_f, .. } => {
-                match ctx.ast.exprs[rc_f.to_u64()].kind {
-                    taut_syntax.ExprKind.Field { field: rf_f, .. } => ctx.ast.idents[rf_f.to_u64()].name == "fold",
-                    _ => false,
-                }
-            },
-            taut_syntax.ExprKind.If { .. } => true,
-            _ => false,
-        }
-    )
     let prev_ho_eq: bool = ctx.hint_only
-    if rt_hint_eq_ho || rt_is_eq_fold_or_if { ctx.hint_only = true }
+    ctx.hint_only = true
     let rt: TypeId = check_expr(mut ctx, right, rt_hint)
     ctx.hint_only = prev_ho_eq
     if left_is_lit && !right_is_lit {
@@ -5155,10 +5162,26 @@ fn check_match_expr(
     }
     let vars: Vec<MatchVariantSpec> = collect_variants_for_ty(mut ctx.env, sty)
     if is_outcome_scrut && vars.len() == 0u64 {
+        let o_ok: TypeId = if ctx.outcome_ok_ty.raw != NO_TYPE {
+            ctx.outcome_ok_ty
+        } else {
+            match ctx.env.pool.kind(sty) {
+                TypeKind.Adt { def: _, args, is_open: _ } => if args.len >= 1u32 { ctx.env.pool.id_at(args, 0u32) } else { TY_ERROR },
+                _ => TY_ERROR,
+            }
+        }
+        let o_err: TypeId = if ctx.outcome_err_ty.raw != NO_TYPE {
+            ctx.outcome_err_ty
+        } else {
+            match ctx.env.pool.kind(sty) {
+                TypeKind.Adt { def: _, args, is_open: _ } => if args.len >= 2u32 { ctx.env.pool.id_at(args, 1u32) } else { TY_ERROR },
+                _ => TY_ERROR,
+            }
+        }
         let ok_tts: Vec<TypeId> = Vec.new()
-        ok_tts.push(ctx.outcome_ok_ty)
+        ok_tts.push(o_ok)
         let fail_tts: Vec<TypeId> = Vec.new()
-        fail_tts.push(ctx.outcome_err_ty)
+        fail_tts.push(o_err)
         vars.push(MatchVariantSpec {
             owner_def: ctx.env.outcome_def,
             variant_idx: 0u32,

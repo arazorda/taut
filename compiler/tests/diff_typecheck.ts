@@ -10738,6 +10738,59 @@ pub fn f() -> Int = try {
     { oracleCheck: false },
   );
 
+  // Commit 97 (#1568): uniform hint_only / unnarrow_hint_ty, P0.2 apply return narrowing, P0.3 explicit fold -> D.
+  add(
+    "domain/c97-neon-b2-unary-neg-fold-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain DN = Int in -20..=10
+pub fn f(q: DN) -> DN = -(Array.fold([1], init: q + q, step: fn(a, i) => a))
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c97-astra-p02-apply-return-narrow-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+fn apply(x: a, f: fn(a) -> a) -> a = f(x)
+pub fn run(q: D) -> Bool = q == (q |> apply(f: fn(x: D) => x + q))
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c97-astra-p03-fold-ret-ann-d-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain D = Int in 0..=10
+pub fn f(q: D) -> D = Array.fold([1], init: q - q, step: fn(a, i) -> D => q + q)
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c97-opus-nb2-fold-ret-ann-mismatch-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain Pos = Int in 1..=100
+pub fn f(n: Int) -> Int = Array.fold([1], init: n - 5, step: fn(z: Int, _w) -> Pos => z)
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "pattern/c97-rev-971101-fail-empty-rec-never-reject",
+    "pattern",
+    wrapMod(`
+pub fn f(o: Outcome(Int, Never)) -> Bool = match o {
+  Ok(_) => true,
+  Fail({}) => false,
+}
+`),
+    { ok: false, code: "PatternTypeMismatch" },
+  );
+
   return cases;
 }
 
