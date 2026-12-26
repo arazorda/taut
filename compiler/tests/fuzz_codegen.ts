@@ -228,7 +228,7 @@ interface GenProg {
 function genProgram(idx: number, rng: Rng): GenProg {
   const modName = `Fuzz.P${idx}`;
   const hdr = `module ${modName}\nlevel L3\nrealm shared\nimport Core.Array\nimport Core.Decimal\n\n`;
-  const fam = idx % 49;
+  const fam = idx % 50;
 
   switch (fam) {
     case 0: {
@@ -1006,7 +1006,7 @@ pub export fn main(n: Int) -> Int
                       : `let _z = [RC { v: (q, n) }, RC { v: (q + q, 1 / (n - n)) }]\n  1`;
       return { family: "ssot-depth2-builtins-c84", modName, src: `${h47}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let rx = { x: q }\n  ${body}\n}\n`, args: [vInt(n)] };
     }
-    default: {
+    case 48: {
       // Family 49: contract & invariant `Array.contains` (literals, arithmetic, tuples, domains, piped/paren, opaque OB)
       const n = rng.pick([2, 5, 6]);
       const k = rng.int(0, 7);
@@ -1027,6 +1027,28 @@ pub export fn main(n: Int) -> Int
                     ? `${h48}fn chk(n: Int) -> Int\n  requires { let b: OB = true\n    Array.contains([true], b) }\n  = n\npub export fn main(n: Int) -> Int uses {} = chk(n: n)\n`
                     : `${h48}fn chk(n: Int) -> Int\n  requires { let b: OB = true\n    (Array.contains)([b], true) }\n  = n\npub export fn main(n: Int) -> Int uses {} = chk(n: n)\n`;
       return { family: "contract-contains-c90", modName, src, args: [vInt(n)] };
+    }
+    default: {
+      // Family 50: parenthesized `(Array.{contains,push,set,concat})` with `?`/`fail` and domain-bounded `q`/`q+q`
+      const n = rng.pick([3, 6]);
+      const k = rng.int(0, 7);
+      const h49 = `${hdr}pub domain D = Int in 0..=10\npub opaque type Pos = Int\n  invariant self > 0\npub error E = | Boom\nfn mk_p(x: Int) -> Pos = x\nfn may(x: Int) -> Int fails { E } = { if x == 6 { fail E.Boom } else { x } }\n`;
+      const body = k === 0
+        ? `try { if (Array.contains)([n], if may(x: n)? == 5 { p } else { n }) { 1 } else { 0 } } catch { Boom => 9, }`
+        : k === 1
+          ? `if (Array.contains)([{ x: n, y: q }], if n == 6 { { x: n, y: q + q } } else { { x: p, y: q } }) { 1 } else { 0 }`
+          : k === 2
+            ? `Array.len((Array.push)([q], q + q))`
+            : k === 3
+              ? `Array.len((Array.push)([q + q], q))`
+              : k === 4
+                ? `Array.len((Array.set)([q], 0, q + q))`
+                : k === 5
+                  ? `Array.len((Array.set)([q + q], 0, q))`
+                  : k === 6
+                    ? `Array.len((Array.concat)([q + q], [q]))`
+                    : `try { if (Array.contains)([1], { let _ = may(x: n)?\n    p }) { 1 } else { 7 } } catch { Boom => 8, }`;
+      return { family: "paren-array-ops-c91", modName, src: `${h49}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let p = mk_p(x: n)\n  ${body}\n}\n`, args: [vInt(n)] };
     }
   }
 }

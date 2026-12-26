@@ -9871,6 +9871,247 @@ pub export fn main() -> Int = {
     { ok: true },
   );
 
+  // Commit 91 (#1429): Astra P0.1 (parenthesized (Array.*) must not shadow imported user-module
+  // `let` values or missing members), P0.5 (directional (Array.{push,set,concat})), and P0.6
+  // (piped Array.fold under ==/!= preserves unnarrowed domain leaves).
+  cases.push({
+    id: "stdlib/c91-astra-p01-paren-user-mod-let-fn-reject",
+    group: "stdlib",
+    files: {
+      "src/Array.tt": `module Array\nlevel L0\npub let push: fn(Array(Int), Int) -> Bool = fn(xs, x) => true\n`,
+      "src/Probe.tt": `module Probe\nlevel L0\nimport Array\nimport Core.Array\npub export fn main(n: Int) -> Int = Core.Array.len((Array.push)([n], n))\n`,
+    },
+    oracleCheck: true,
+    expected: { ok: false, code: "TypeMismatch" },
+  });
+  cases.push({
+    id: "stdlib/c91-astra-p01-paren-user-mod-let-int-reject",
+    group: "stdlib",
+    files: {
+      "src/Array.tt": `module Array\nlevel L0\npub let push: Int = 1\n`,
+      "src/Probe.tt": `module Probe\nlevel L0\nimport Array\nimport Core.Array\npub export fn main(n: Int) -> Int = Core.Array.len((Array.push)([n], n))\n`,
+    },
+    oracleCheck: true,
+    expected: { ok: false, code: "NonCallableType" },
+  });
+  for (const [m, args] of [
+    ["push", "[n], n"],
+    ["set", "[n], 0, n"],
+    ["slice", "[n], 0, 1"],
+    ["concat", "[n], [n]"],
+    ["contains", "[n], n"],
+  ] as const) {
+    cases.push({
+      id: `stdlib/c91-astra-p01-paren-user-mod-missing-${m}-reject`,
+      group: "stdlib",
+      files: {
+        "src/Array.tt": `module Array\nlevel L0\npub fn other() -> Int = 1\n`,
+        "src/Probe.tt": `module Probe\nlevel L0\nimport Array\nimport Core.Array\npub export fn main(n: Int) -> Int = {\n  let _ = (Array.${m})(${args})\n  1\n}\n`,
+      },
+      oracleCheck: true,
+      expected: { ok: false, code: "UnknownField" },
+    });
+  }
+  add(
+    "domain/c91-astra-p05-paren-push-dir-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q: D = D.from_int(n)
+  Array.len((Array.push)([q + q], q))
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c91-astra-p06-pipe-fold-eq-pair-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+domain D = Int in 0..=10
+pub type Pair(t) = Pair { l: t, r: t }
+pub export fn main(n: Int) -> Int = {
+  let q: D = D.from_int(n)
+  if (Pair { l: q, r: q } == ([1] |> Array.fold(init: Pair { l: q, r: q + q }, step: fn(a, i) => Pair { l: q + q, r: q }))) { 1 } else { 7 }
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c91-astra-p06-pipe-fold-eq-adt-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+domain D = Int in 0..=10
+pub type V(t) = | V(t, t)
+pub export fn main(n: Int) -> Int = {
+  let q: D = D.from_int(n)
+  if V.V(q, q) == ([1] |> Array.fold(init: V.V(q, q + q), step: fn(a, i) => V.V(q + q, q))) { 1 } else { 7 }
+}
+`),
+    { ok: true },
+  );
+
+  // Commit 91 (#1433): Neon B2 #2 + Opus safe-callback on ArrayBuilder(Int) (direct & piped),
+  // Neon B2 #1 wrapped region-carrying sinks, Neon M1 3+ term `_fn_r` chains, and Opus #4 checks.
+  add(
+    "region/c91-safe-direct-call-builder-int-ok",
+    "region",
+    wrapMod(`
+import Core.Array
+import Core.ArrayBuilder
+pub export fn main() -> Int = {
+  let _xs: Array(Int) = Array.build(fn(b: ArrayBuilder(Int)) => {
+    let p = fn(c: fn() -> Int) => { b.push(c()) }
+    let _ys: Array(Int) = Array.build(fn(i: ArrayBuilder(Int)) => {
+      p(fn() => i.len)
+    })
+    ()
+  })
+  0
+}
+`),
+    { ok: true },
+  );
+  add(
+    "region/c91-safe-pipe-call-builder-int-ok",
+    "region",
+    wrapMod(`
+import Core.Array
+import Core.ArrayBuilder
+pub export fn main() -> Int = {
+  let _xs: Array(Int) = Array.build(fn(b: ArrayBuilder(Int)) => {
+    let p = fn(c: fn() -> Int) => { b.push(c()) }
+    let _ys: Array(Int) = Array.build(fn(i: ArrayBuilder(Int)) => {
+      (fn() => i.len) |> p
+    })
+    ()
+  })
+  0
+}
+`),
+    { ok: true },
+  );
+  add(
+    "region/c91-neon-b2-wrapped-wrapf-sink-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+import Core.ArrayBuilder
+pub type WrapF = WrapF { f: fn(Int) -> Unit }
+pub export fn main() -> Int = {
+  let _xs = Array.build(fn(o) => {
+    let _ys: Array(Int) = Array.build(fn(i: ArrayBuilder(Int)) => {
+      let ws: Array(WrapF) = Array.build(fn(b: ArrayBuilder(WrapF)) => {
+        b.push(WrapF { f: fn(k: Int) => () })
+        let f = fn(g: fn(Int) -> Unit) => b.push(WrapF { f: g })
+        f(fn(k: Int) => i.push(k))
+      })
+      ArrayBuilder.push(o, Array.get(ws, 0))
+    })
+    ()
+  })
+  0
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+    { oracleCheck: false },
+  );
+  add(
+    "region/c91-neon-b2-wrapped-of-tuple-sink-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+import Core.ArrayBuilder
+pub type WrapF = WrapF { f: fn(Int) -> Unit }
+pub opaque type OF = WrapF
+pub export fn main() -> Int = {
+  let _xs = Array.build(fn(o) => {
+    let _ys: Array(Int) = Array.build(fn(i: ArrayBuilder(Int)) => {
+      let ws: Array((OF, Int)) = Array.build(fn(b: ArrayBuilder((OF, Int))) => {
+        b.push((WrapF { f: fn(k: Int) => () }, 1))
+        let f = fn(g: fn(Int) -> Unit) => b.push((WrapF { f: g }, 1))
+        f(fn(k: Int) => i.push(k))
+      })
+      ArrayBuilder.push(o, Array.get(ws, 0))
+    })
+    ()
+  })
+  0
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+    { oracleCheck: false },
+  );
+  add(
+    "region/c91-neon-b2-wrapped-of-record-sink-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+import Core.ArrayBuilder
+pub type WrapF = WrapF { f: fn(Int) -> Unit }
+pub opaque type OF = WrapF
+pub export fn main() -> Int = {
+  let _xs = Array.build(fn(o) => {
+    let _ys: Array(Int) = Array.build(fn(i: ArrayBuilder(Int)) => {
+      let ws: Array({ w: OF }) = Array.build(fn(b: ArrayBuilder({ w: OF })) => {
+        b.push({ w: WrapF { f: fn(k: Int) => () } })
+        let f = fn(g: fn(Int) -> Unit) => b.push({ w: WrapF { f: g } })
+        f(fn(k: Int) => i.push(k))
+      })
+      ArrayBuilder.push(o, Array.get(ws, 0))
+    })
+    ()
+  })
+  0
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+    { oracleCheck: false },
+  );
+  add(
+    "unify/c91-neon-m1-chain-fn-r-mid-ok",
+    "unify",
+    `module Test.Mod
+level L3
+realm shared
+pub error E =
+  | A
+pub fn boom() -> a fails E = { fail A }
+pub fn f() -> Int fails E = { 1 + { { boom }()? } + 2 }
+`,
+    { ok: true },
+  );
+  add(
+    "unify/c91-neon-m1-chain-fn-r-end-ok",
+    "unify",
+    `module Test.Mod
+level L3
+realm shared
+pub error E =
+  | A
+pub fn boom() -> a fails E = { fail A }
+pub fn f() -> Int fails E = { 1 + 2 + { { boom }()? } }
+`,
+    { ok: true },
+  );
+  add(
+    "opaque/c91-opus-fst2-contains-reject",
+    "opaque",
+    wrapMod(`
+import Core.Array
+pub opaque type Pos = Int invariant self > 0
+fn fst2(t: (a, Int)) -> a = t.0
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = 1
+  Array.contains([n], fst2(t: (p, 1)))
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
   return cases;
 }
 

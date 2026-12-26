@@ -228,6 +228,20 @@ fn call_wrap32_builtin(mut vp: ValPool, fn_name: view str, args: [ValId]) -> Val
     vp.mk_wrap32(r)
 }
 
+fn expect_int_or_math(vp: ValPool, id: ValId) -> i64 fails { InterpTrap } {
+    match vp.vals[id.raw.to_u64()] {
+        Value.Int53 { val } => val,
+        Value.Int32 { val } => val,
+        Value.MathInt { val } => {
+            try { val.to_i64_checked()? } catch {
+                std.Overflow { .. } => fail InterpTrap.new(TrapKind.IntOverflow, "Integer out of i64 range"),
+            }
+        }
+        Value.Domain { inner, .. } => expect_int_or_math(vp, inner)?,
+        _ => fail InterpTrap.new(TrapKind.TypeError, "Expected Int"),
+    }
+}
+
 fn call_decimal_builtin(mut vp: ValPool, fn_name: view str, args: [ValId]) -> ValId fails { InterpTrap } {
     if fn_name == "mul_int" {
         expect_arity(args, 2u64, "Decimal.mul_int")?
@@ -245,7 +259,7 @@ fn call_decimal_builtin(mut vp: ValPool, fn_name: view str, args: [ValId]) -> Va
         }
         match vp.vals[args[0].raw.to_u64()] {
             Value.Dec53 { coeff, scale } => {
-                let n = expect_int53(vp, args[1])?
+                let n = expect_int_or_math(vp, args[1])?
                 let r = try { taut_base.decimal53_mul_int(coeff, n)? } catch { e => fail InterpTrap.new(num_error_to_trap_kind(e), e.as_str()) }
                 return vp.mk_dec53(r, scale)
             }
@@ -257,12 +271,20 @@ fn call_decimal_builtin(mut vp: ValPool, fn_name: view str, args: [ValId]) -> Va
                 let r = coeff.mul(n_big)
                 return vp.mk_dec_big(move r, scale)
             }
+            Value.MathDecimal { coeff, scale } => {
+                let n_big: taut_base.BigInt = match val_as_math_int(vp, args[1]) {
+                    .Some(b) => b,
+                    .None => fail InterpTrap.new(TrapKind.TypeError, "Decimal.mul_int expects integer multiplier"),
+                }
+                let r = coeff.mul(n_big)
+                return vp.mk_math_dec(move r, scale)
+            }
             _ => fail InterpTrap.new(TrapKind.TypeError, "Decimal.mul_int expects Decimal"),
         }
     }
     if fn_name == "mul" || fn_name == "div" {
         expect_arity(args, 4u64, "Decimal.${fn_name}")?
-        let to_scale: i64 = expect_int53(vp, args[2])?
+        let to_scale: i64 = expect_int_or_math(vp, args[2])?
         if to_scale < 0i64 {
             fail InterpTrap.new(TrapKind.InvalidDecimalScale, "Decimal target scale must be >= 0")
         }
@@ -280,6 +302,20 @@ fn call_decimal_builtin(mut vp: ValPool, fn_name: view str, args: [ValId]) -> Va
         match ub {
             Value.Domain { inner, .. } => { b_id = inner }
             _ => {}
+        }
+        let any_math: bool = (vp.vals[a_id.raw.to_u64()] is Value.MathDecimal { .. }) || (vp.vals[b_id.raw.to_u64()] is Value.MathDecimal { .. })
+        if any_math {
+            match (val_as_math_dec(vp, a_id), val_as_math_dec(vp, b_id)) {
+                (.Some((ca, sa)), .Some((cb, sb))) => {
+                    let r = if fn_name == "mul" {
+                        try { taut_base.decimal_big_mul(ca, sa, cb, sb, s_out, mode)? } catch { e => fail InterpTrap.new(num_error_to_trap_kind(e), e.as_str()) }
+                    } else {
+                        try { taut_base.decimal_big_div(ca, sa, cb, sb, s_out, mode)? } catch { e => fail InterpTrap.new(num_error_to_trap_kind(e), e.as_str()) }
+                    }
+                    return vp.mk_math_dec(move r, s_out)
+                }
+                _ => fail InterpTrap.new(TrapKind.TypeError, "Decimal.${fn_name} expects Decimal operands"),
+            }
         }
         match vp.vals[a_id.raw.to_u64()] {
             Value.Dec53 { coeff: ca, scale: sa } => {
@@ -321,7 +357,7 @@ fn call_decimal_builtin(mut vp: ValPool, fn_name: view str, args: [ValId]) -> Va
                 }
                 return vp.mk_text(s)
             }
-            Value.DecBig { coeff, scale } => {
+            Value.DecBig { coeff, scale } | Value.MathDecimal { coeff, scale } => {
                 let s = try { taut_base.format_decimal_big(coeff, scale)? } catch { Malformed => fail InterpTrap.new(TrapKind.MalformedText, "Malformed DecimalBig") }
                 return vp.mk_text(s)
             }
@@ -330,8 +366,8 @@ fn call_decimal_builtin(mut vp: ValPool, fn_name: view str, args: [ValId]) -> Va
     }
     if fn_name == "from_int" {
         expect_arity(args, 2u64, "Decimal.from_int")?
-        let n = expect_int53(vp, args[0])?
-        let s = expect_int53(vp, args[1])?
+        let n = expect_int_or_math(vp, args[0])?
+        let s = expect_int_or_math(vp, args[1])?
         if s < 1i64 || s > 6i64 {
             fail InterpTrap.new(TrapKind.InvalidDecimalScale, "Decimal53 scale must be 1..=6")
         }

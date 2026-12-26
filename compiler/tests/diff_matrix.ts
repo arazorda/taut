@@ -913,10 +913,13 @@ function buildCommit87Matrix(): MatrixModule[] {
     `realm shared`,
     `import Core.Array`,
     `import Core.ArrayBuilder`,
+    `import Core.Decimal`,
     `pub domain D = Int in 0..=10`,
     `pub struct Bx { v: Int }`,
     `pub struct BxD { v: (D, Int) }`,
     `pub struct Pair { a: D, b: D }`,
+    `pub struct GP(x, y) { a: x, b: y }`,
+    `pub type V(x, y) = | V(x, y)`,
     `pub type O(a) = | S(a) | N`,
     `pub error E = | Boom`,
     `pub opaque type Pos = Int`,
@@ -927,9 +930,12 @@ function buildCommit87Matrix(): MatrixModule[] {
     `  invariant !Array.contains(self, 0)`,
     `pub opaque type OB = Bool`,
     `pub opaque type OT = Text`,
+    `pub opaque type OW = WrapInt32`,
     `fn mk_p(n: Int) -> Pos = n`,
     `fn mk_ev(x: Int) -> Ev = x`,
     `fn mk_noz(xs: Array(Int)) -> NoZ = xs`,
+    `fn first(a: x, b: Int) -> x = a`,
+    `fn h_no_leak(n: Int) -> Int = { let q = D.from_int(n)\n  let _x = (q, q)\n  0 }`,
     `fn req_in(n: Int) -> Int`,
     `  requires Array.contains([1, 6], n)`,
     `  = n`,
@@ -941,6 +947,21 @@ function buildCommit87Matrix(): MatrixModule[] {
     `  = n`,
     `fn req_t2e(n: Int) -> Int`,
     `  requires { let b: OB = true\n    Array.contains([b], true) }`,
+    `  = n`,
+    `fn req_w32(n: Int) -> Int`,
+    `  requires { let w: OW = 1\n    let xs: Array(WrapInt32) = [1]\n    !Array.contains(xs, w) }`,
+    `  = n`,
+    `fn req_rec_ord1(n: Int) -> Int`,
+    `  requires { let p: Pos = 1\n    !(Array.contains)([{ x: 1, y: 0 }], { x: p, y: 2 }) }`,
+    `  = n`,
+    `fn req_rec_ord2(n: Int) -> Int`,
+    `  requires { let p: Pos = 1\n    !(Array.contains)([{ a: 0, x: 1 }], { a: 2, x: p }) }`,
+    `  = n`,
+    `fn req_rev_id(n: Int) -> Int`,
+    `  requires { let p: Pos = 1\n    !Array.contains([p], id(v: 1)) }`,
+    `  = n`,
+    `fn req_rev_if(n: Int) -> Int`,
+    `  requires { let b: OB = true\n    !(Array.contains)([b], if n > 0 { true } else { b }) }`,
     `  = n`,
     `fn may(n: Int) -> Int fails { E } = { if n == 6 { fail E.Boom } else { n } }`,
     `fn val(v: a) -> a fails { E } = v`,
@@ -1014,6 +1035,32 @@ function buildCommit87Matrix(): MatrixModule[] {
     { id: "m6/c90/b3-contains-id-pipe", fnName: "g_57", arg: 6, srcBody: `pub export fn g_57(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if [q + q] |> Array.contains(id(v: q)) { 1 } else { 0 }\n}` },
     { id: "m6/c90/b3-pair-fold-unn", fnName: "g_58", arg: 6, srcBody: `pub export fn g_58(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if (Array.contains)([Pair { a: q + q, b: q + q }], Array.fold([1], init: Pair { a: q + q, b: q + q }, step: fn(ac, x) => ac)) { 1 } else { 0 }\n}` },
     { id: "m6/c90/b3-rec-fold-unn", fnName: "g_59", arg: 6, srcBody: `pub export fn g_59(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if (Array.contains)([{ a: q + q, b: q + q }], Array.fold([1], init: { a: q + q, b: q + q }, step: fn(ac, x) => ac)) { 1 } else { 0 }\n}` },
+    // Commit 91: Neon B1/B3/B4, Opus B1/B2/B4, Astra P0.3/P0.4/P0.5/P0.6.
+    { id: "m6/c91/b1-decbig-to19", fnName: "g_60", arg: 6, srcBody: `pub export fn g_60(n: Int) -> Int = {\n  let a: DecimalBig(2) = 1.50d\n  let b: DecimalBig(19) = Decimal.mul(a, a, to: 19, round: HalfEven)\n  let one: DecimalBig(2) = 1.00d\n  let c: DecimalBig(2) = Decimal.div(b, divisor: one, to: 2, round: HalfEven)\n  if c == 2.25d { 1 } else { 0 }\n}` },
+    { id: "m6/c91/b1-decbig-to256", fnName: "g_61", arg: 6, srcBody: `pub export fn g_61(n: Int) -> Int = {\n  let a: DecimalBig(2) = 1.50d\n  let b: DecimalBig(256) = Decimal.mul(a, a, to: 256, round: HalfEven)\n  let one: DecimalBig(2) = 1.00d\n  let c: DecimalBig(2) = Decimal.div(b, divisor: one, to: 2, round: HalfEven)\n  if c == 2.25d { 1 } else { 0 }\n}` },
+    { id: "m6/c91/o-b1-tryprop", fnName: "g_62", arg: 6, srcBody: `pub export fn g_62(n: Int) -> Int = {\n  let p = mk_p(n: n)\n  try { if (Array.contains)([n], if may(n: n)? == 5 { p } else { n }) { 1 } else { 0 } } catch { Boom => 9, }\n}` },
+    { id: "m6/c91/o-b2-branch-dom", fnName: "g_63", arg: 6, srcBody: `pub export fn g_63(n: Int) -> Int = {\n  let p = mk_p(n: n)\n  let q = D.from_int(n)\n  if (Array.contains)([{ x: n, y: q }], if n == 6 { { x: n, y: q + q } } else { { x: p, y: q } }) { 1 } else { 0 }\n}` },
+    { id: "m6/c91/p05-push-q-qq", fnName: "g_64", arg: 6, srcBody: `pub export fn g_64(n: Int) -> Int = {\n  let q = D.from_int(n)\n  Array.len((Array.push)([q], q + q))\n}` },
+    { id: "m6/c91/p05-push-qq-q", fnName: "g_65", arg: 6, srcBody: `pub export fn g_65(n: Int) -> Int = {\n  let q = D.from_int(n)\n  Array.len((Array.push)([q + q], q))\n}` },
+    { id: "m6/c91/p05-set-q-qq", fnName: "g_66", arg: 6, srcBody: `pub export fn g_66(n: Int) -> Int = {\n  let q = D.from_int(n)\n  Array.len((Array.set)([q], 0, q + q))\n}` },
+    { id: "m6/c91/p05-set-qq-q", fnName: "g_67", arg: 6, srcBody: `pub export fn g_67(n: Int) -> Int = {\n  let q = D.from_int(n)\n  Array.len((Array.set)([q + q], 0, q))\n}` },
+    { id: "m6/c91/p05-concat-qq-q", fnName: "g_68", arg: 6, srcBody: `pub export fn g_68(n: Int) -> Int = {\n  let q = D.from_int(n)\n  Array.len((Array.concat)([q + q], [q]))\n}` },
+    { id: "m6/c91/req-w32-opaque", fnName: "g_69", arg: 6, srcBody: `pub export fn g_69(n: Int) -> Int = req_w32(n: 6)` },
+    { id: "m6/c91/req-rec-ord1", fnName: "g_70", arg: 6, srcBody: `pub export fn g_70(n: Int) -> Int = req_rec_ord1(n: 6)` },
+    { id: "m6/c91/req-rec-ord2", fnName: "g_71", arg: 6, srcBody: `pub export fn g_71(n: Int) -> Int = req_rec_ord2(n: 6)` },
+    { id: "m6/c91/req-rev-id", fnName: "g_72", arg: 6, srcBody: `pub export fn g_72(n: Int) -> Int = req_rev_id(n: 6)` },
+    { id: "m6/c91/req-rev-if", fnName: "g_73", arg: 6, srcBody: `pub export fn g_73(n: Int) -> Int = req_rev_if(n: 6)` },
+    { id: "m6/c91/o-b4-block-stmts", fnName: "g_74", arg: 6, srcBody: `pub export fn g_74(n: Int) -> Int = {\n  let p = mk_p(n: n)\n  if (Array.contains)([1], { let x = 1\n    if n > 0 { p } else { x } }) { 1 } else { 7 }\n}` },
+    { id: "m6/c91/o-b4-spread-op", fnName: "g_75", arg: 6, srcBody: `pub export fn g_75(n: Int) -> Int = {\n  let p = mk_p(n: n)\n  if (Array.contains)([{ x: n, y: 1 }], { ..{ x: p, y: 2 }, y: 1 }) { 1 } else { 0 }\n}` },
+    { id: "m6/c91/p03-pipe-id", fnName: "g_76", arg: 6, srcBody: `pub export fn g_76(n: Int) -> Int = {\n  let p = mk_p(n: 1)\n  if Array.contains([1], p |> id()) { 1 } else { 7 }\n}` },
+    { id: "m6/c91/p03-first-2arg", fnName: "g_77", arg: 6, srcBody: `pub export fn g_77(n: Int) -> Int = {\n  let p = mk_p(n: 1)\n  if Array.contains([1], first(a: p, b: 0)) { 1 } else { 7 }\n}` },
+    { id: "m6/c91/b4-fold-inv-unn", fnName: "g_78", arg: 6, srcBody: `pub export fn g_78(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if (Array.contains)([{ a: q + q, b: q + q }], Array.fold([1], init: { a: q, b: q }, invariant (i, ac) => i >= 0, step: fn(ac, x) => { a: q + q, b: q })) { 1 } else { 7 }\n}` },
+    { id: "m6/c91/p06-rhs-scalar", fnName: "g_79", arg: 6, srcBody: `pub export fn g_79(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if (q + q) == ([1] |> Array.fold(init: q, step: fn(ac, x) => q + q)) { 1 } else { 7 }\n}` },
+    { id: "m6/c91/p06-rhs-tup", fnName: "g_80", arg: 6, srcBody: `pub export fn g_80(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if (q, q) == ([1] |> Array.fold(init: (q, q + q), step: fn(a, i) => (q + q, q))) { 1 } else { 7 }\n}` },
+    { id: "m6/c91/p06-rhs-rec", fnName: "g_81", arg: 6, srcBody: `pub export fn g_81(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if { a: q + q, b: q + q } == ([1] |> Array.fold(init: { a: q, b: q }, step: fn(ac, x) => { a: q + q, b: q })) { 1 } else { 7 }\n}` },
+    { id: "m6/c91/p06-rhs-adt", fnName: "g_82", arg: 6, srcBody: `pub export fn g_82(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if V(q, q) == ([1] |> Array.fold(init: V(q, q + q), step: fn(a, i) => V(q + q, q))) { 1 } else { 7 }\n}` },
+    { id: "m6/c91/p06-rhs-struct", fnName: "g_83", arg: 6, srcBody: `pub export fn g_83(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if (GP { a: q, b: q }) == ([1] |> Array.fold(init: GP { a: q, b: q + q }, step: fn(a, i) => GP { a: q + q, b: q })) { 1 } else { 7 }\n}` },
+    { id: "m6/c91/b4-no-leak", fnName: "g_84", arg: 6, srcBody: `pub export fn g_84(n: Int) -> Int = {\n  if 0 == h_no_leak(n: n) { 1 } else { 7 }\n}` },
   ];
   return [{ modName: "DM6_C87", header: HDR, fns }];
 }
@@ -1098,10 +1145,14 @@ async function runOpaqueBuilderMatrix(
     // Commit 90: Opus safe callback on ArrayBuilder(Int) & Neon B4 P6f opaque ArrayBuilder(OF) sink.
     ["safe-map-int-ok", `let _xs: Array(Int) = Array.build(fn(b: ArrayBuilder(Int)) => {\n    let p = fn(c: fn() -> Int) => { b.push(c()) }\n    let _ys = Array.map([fn() => 1], p)\n    ()\n  })`],
     ["p6f-of-sink-bad", `let _xs = Array.build(fn(o) => {\n    let _ys: Array(Int) = Array.build(fn(i: ArrayBuilder(Int)) => {\n      let ws: Array(OF) = Array.build(fn(b: ArrayBuilder(OF)) => {\n        b.push(WrapF { f: fn(k: Int) => () })\n        let f = fn(w: WrapF) => b.push(w)\n        f(WrapF { f: fn(k: Int) => i.push(k) })\n      })\n      ArrayBuilder.push(o, Array.get(ws, 0))\n    })\n    ()\n  })`],
+    // Commit 91: Neon B2 safe direct & piped callbacks on ArrayBuilder(Int) + F2a WrapF sink escape.
+    ["safe-dir-p-ok", `let _xs: Array(Int) = Array.build(fn(b: ArrayBuilder(Int)) => {\n    let p = fn(c: fn() -> Int) => { b.push(c()) }\n    let _ys: Array(Int) = Array.build(fn(i: ArrayBuilder(Int)) => {\n      p(fn() => i.len)\n      i.push(1)\n    })\n    ()\n  })`],
+    ["safe-pipe-p-ok", `let _xs: Array(Int) = Array.build(fn(b: ArrayBuilder(Int)) => {\n    let p = fn(c: fn() -> Int) => { b.push(c()) }\n    let _ys: Array(Int) = Array.build(fn(i: ArrayBuilder(Int)) => {\n      (fn() => i.len) |> p\n      i.push(1)\n    })\n    ()\n  })`],
+    ["f2a-wrapf-sink-bad", `let _xs = Array.build(fn(o) => {\n    let _ys: Array(Int) = Array.build(fn(i: ArrayBuilder(Int)) => {\n      let ws: Array(WrapF) = Array.build(fn(b: ArrayBuilder(WrapF)) => {\n        b.push(WrapF { f: fn(k: Int) => () })\n        let f = fn(g: fn(Int) -> ()) => b.push(WrapF { f: g })\n        f(fn(k: Int) => i.push(k))\n      })\n      ArrayBuilder.push(o, Array.get(ws, 0))\n    })\n    ()\n  })`],
   ];
 
-  // Phase 1 strict soundness rejects where frozen Phase 0A misses a nested opaque sink escape.
-  const PHASE1_ALLOW_REJECT = new Set<string>(["p6f-of-sink-bad"]);
+  // Phase 1 strict soundness rejects where frozen Phase 0A misses a nested opaque/wrapped sink escape.
+  const PHASE1_ALLOW_REJECT = new Set<string>(["p6f-of-sink-bad", "f2a-wrapf-sink-bad"]);
 
   const active = cases.filter(([name]) => !filter || `m7/${name}`.includes(filter));
   const failures: Failure[] = [];

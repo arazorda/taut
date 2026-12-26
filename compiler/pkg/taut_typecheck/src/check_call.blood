@@ -1235,12 +1235,14 @@ fn propagate_sink_regions_to_builders(
     while ri < regs_copy.len() {
         let b_reg: u32 = regs_copy[ri]
         if b_reg > 0u32 {
+            let b_can_carry: bool = false
             let should_merge: bool = match ctx.builder_elem_tys.get_view(b_reg) {
                 Option.Some(raw_e) => {
                     let be: TypeId = TypeId { raw: raw_e.to_owned() }
                     if !ty_can_carry_region_payload(ctx.env.pool, ctx.env.payloads, be) {
                         false
                     } else {
+                        b_can_carry = true
                         (ctx.env.pool.kind(be) is TypeKind.TypeVar { is_infer: true, .. })
                             || type_eq_strict(ctx.env.pool, be, pty)
                             || type_eq_strict(ctx.env.pool, be, aty)
@@ -1253,6 +1255,29 @@ fn propagate_sink_regions_to_builders(
             }
             if should_merge {
                 record_builder_push_elem(mut ctx, b_reg, pty, aty, is_inf_p, sp)
+            } else if b_can_carry {
+                // Neon B2 #1: wrapped region-carrying sinks (`WrapF`, `(WrapF, Int)`, `(OF, Int)`, `{ w: OF }`).
+                // Only propagate when `all_a` carries an external region (`!= b_reg`), preserving
+                // Commit 90's runtime `BuilderFinished` trap test `c90-astra-p0-1-builder-len-closed`.
+                let has_non_self_r: bool = false
+                let av_r: view std.Vec<u32> = ctx.env.pool.region_sets[all_a.raw.to_u64()]
+                let ai_r: u64 = 0u64
+                while ai_r < av_r.len() {
+                    if av_r[ai_r] != b_reg { has_non_self_r = true; break }
+                    ai_r = ai_r + 1u64
+                }
+                if has_non_self_r {
+                    match ctx.builder_elem_tys.get_view(b_reg) {
+                        Option.Some(raw_e2) => {
+                            let be2: TypeId = TypeId { raw: raw_e2.to_owned() }
+                            let updated_be: TypeId = propagate_regions_into_ty(mut ctx.env.pool, be2, all_a)
+                            if updated_be.raw != be2.raw {
+                                ctx.builder_elem_tys.insert(b_reg, updated_be.raw)
+                            }
+                        },
+                        Option.None => {},
+                    }
+                }
             }
         }
         ri = ri + 1u64
@@ -3413,7 +3438,24 @@ fn check_call_expr_inner(
                 }
                 match qual_opt {
                     Option.Some(qual) => {
-                        if (qual == "Array" || qual == "Core.Array") && fn_nm == "contains" {
+                        let q_chk_p: view str = if qual.starts_with("Core.") { qual[5u64..qual.len()] } else { qual }
+                        let is_imp_user_p: bool = !qual.starts_with("Core.")
+                            && (q_chk_p == "Array" || q_chk_p == "Int" || q_chk_p == "Text" || q_chk_p == "Decimal" || q_chk_p == "Float64")
+                            && is_imported_user_mod(ctx.env, ctx.mod_idx, q_chk_p)
+                        let is_imp_let_p: bool = false
+                        if is_imp_user_p {
+                            let u_segs_p: Vec<str> = Vec.new()
+                            u_segs_p.push(q_chk_p.to_owned())
+                            u_segs_p.push(fn_nm.clone())
+                            let u_lk_p: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, u_segs_p)
+                            if u_lk_p.found && !u_lk_p.is_private && u_lk_p.kind == DECL_KIND_LET {
+                                is_imp_let_p = true
+                            } else {
+                                ctx.diag("UnknownField", sp, "Module '${q_chk_p}' exports no function/member '${fn_nm}'")
+                                return TY_ERROR
+                            }
+                        }
+                        if !is_imp_let_p && (qual == "Array" || qual == "Core.Array") && fn_nm == "contains" {
                             if !ctx.has_import("Core.Array") {
                                 ctx.diag("UnknownConstructor", sp, "Unknown constructor or path '${qual}' (add 'import Core.Array')")
                                 return TY_ERROR
@@ -3454,7 +3496,7 @@ fn check_call_expr_inner(
                             }
                             return TY_BOOL
                         }
-                        if (qual == "Array" || qual == "Core.Array") && (fn_nm == "push" || fn_nm == "set" || fn_nm == "slice" || fn_nm == "concat") {
+                        if !is_imp_let_p && (qual == "Array" || qual == "Core.Array") && (fn_nm == "push" || fn_nm == "set" || fn_nm == "slice" || fn_nm == "concat") {
                             if !ctx.has_import("Core.Array") {
                                 ctx.diag("UnknownConstructor", sp, "Unknown constructor or path '${qual}' (add 'import Core.Array')")
                                 return TY_ERROR
@@ -3491,8 +3533,14 @@ fn check_call_expr_inner(
                                     Option.Some(_) => {
                                         let _ = ctx.check_assign(t0_pa, t1_pa, a1_pa.span, "Array.concat")
                                         if (ctx.env.pool.kind(t0_pa) is TypeKind.Array { .. }) && (ctx.env.pool.kind(t1_pa) is TypeKind.Array { .. }) {
-                                            let jc_pa: TypeId = join_generic_domains(mut ctx.env.pool, t0_pa, t1_pa)
-                                            let mc_pa: TypeId = merge_regions_into_expected(mut ctx.env.pool, jc_pa, t0_pa)
+                                            let base_c_pa: TypeId = if contains_infer_var(ctx.env.pool, t0_pa) {
+                                                join_generic_domains(mut ctx.env.pool, t0_pa, t1_pa)
+                                            } else {
+                                                t0_pa
+                                            }
+                                            let inst_cc_pa: [TypeId; 2] = [base_c_pa, base_c_pa]
+                                            ctx.env.record_call_inst_params(ctx.mod_idx, ctx.cur_expr_id, inst_cc_pa)
+                                            let mc_pa: TypeId = merge_regions_into_expected(mut ctx.env.pool, base_c_pa, t0_pa)
                                             return merge_regions_into_expected(mut ctx.env.pool, mc_pa, t1_pa)
                                         }
                                         return t0_pa
@@ -3524,9 +3572,21 @@ fn check_call_expr_inner(
                                 let _ = ctx.check_assign(elem_pa, tv_pa, a1_pa.span, "Array.push")
                                 tv_pa
                             }
+                            let base_e_pa: TypeId = if contains_infer_var(ctx.env.pool, elem_pa) {
+                                join_generic_domains(mut ctx.env.pool, elem_pa, val_ty_pa)
+                            } else {
+                                elem_pa
+                            }
+                            let arr_base_pa: TypeId = if base_e_pa.raw != elem_pa.raw { ctx.env.pool.mk_array(base_e_pa) } else { t0_pa }
+                            if fn_nm == "set" {
+                                let inst_ps_pa: [TypeId; 3] = [arr_base_pa, TY_INT, base_e_pa]
+                                ctx.env.record_call_inst_params(ctx.mod_idx, ctx.cur_expr_id, inst_ps_pa)
+                            } else {
+                                let inst_pp_pa: [TypeId; 2] = [arr_base_pa, base_e_pa]
+                                ctx.env.record_call_inst_params(ctx.mod_idx, ctx.cur_expr_id, inst_pp_pa)
+                            }
                             if ctx.env.pool.kind(t0_pa) is TypeKind.Array { .. } {
-                                let je_pa: TypeId = join_generic_domains(mut ctx.env.pool, elem_pa, val_ty_pa)
-                                let me1_pa: TypeId = merge_regions_into_expected(mut ctx.env.pool, je_pa, elem_pa)
+                                let me1_pa: TypeId = merge_regions_into_expected(mut ctx.env.pool, base_e_pa, elem_pa)
                                 let me2_pa: TypeId = merge_regions_into_expected(mut ctx.env.pool, me1_pa, val_ty_pa)
                                 if me2_pa.raw != elem_pa.raw {
                                     return ctx.env.pool.mk_array(me2_pa)
@@ -3534,7 +3594,7 @@ fn check_call_expr_inner(
                             }
                             return t0_pa
                         }
-                        if (qual == "Array" || qual == "Core.Array") && fn_nm == "try_map" {
+                        if !is_imp_let_p && (qual == "Array" || qual == "Core.Array") && fn_nm == "try_map" {
                             if !ctx.has_import("Core.Array") {
                                 ctx.diag("UnknownConstructor", sp, "Unknown constructor or path '${qual}' (add 'import Core.Array')")
                                 return TY_ERROR
@@ -3542,7 +3602,7 @@ fn check_call_expr_inner(
                             ctx.diag("UnknownField", sp, "Module 'Core.Array' exports no member 'try_map'")
                             return TY_ERROR
                         }
-                        if fn_nm != "from_int" && fn_nm != "from_decimal" && fn_nm != "build"
+                        if !is_imp_let_p && fn_nm != "from_int" && fn_nm != "from_decimal" && fn_nm != "build"
                             && fn_nm != "fold" && fn_nm != "sum_by" && fn_nm != "prefix_sum_by"
                             && !(qual == "Decimal" && (fn_nm == "mul" || fn_nm == "div" || fn_nm == "mul_int" || fn_nm == "rescale"))
                             && !(qual == "Core.Decimal" && (fn_nm == "mul" || fn_nm == "div" || fn_nm == "mul_int" || fn_nm == "rescale"))
@@ -3610,7 +3670,7 @@ fn check_call_expr_inner(
                 let aty: TypeId = check_expr(mut ctx, a.value, pty)
                 let _ = ctx.check_assign(pty, aty, a.span, "call")
                 // Enforce outer-region closure sink check (cannot capture inner builder into outer closure!).
-                if sink_regs.raw != 0u32 {
+                if sink_regs.raw != 0u32 && sink_regs_can_carry_region_payload(ctx, sink_regs) {
                     let aregs: RegionSetId = collect_ty_regions(mut ctx.env.pool, aty)
                     let anom: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, aty)
                     let all_a: RegionSetId = ctx.env.pool.union_regions(aregs, anom)
@@ -4283,7 +4343,7 @@ fn check_ctor_call_prefixed(
                 while k < v.tuple_types.len() { ttys.push(v.tuple_types[k]); k = k + 1u64 }
                 let exp_subst: SubstMap = SubstMap.new()
                 let has_exp_subst: bool = false
-                if expected.raw != NO_TYPE && (mod_prefix.len() == 0u64 || !ctor_hint_only) {
+                if expected.raw != NO_TYPE && (mod_prefix.len() == 0u64 || !ctor_hint_only || ctx.in_unnarrowed_pipe_fold) {
                     match ctx.env.pool.kind(expected) {
                         TypeKind.Adt { def: ed, args: ea, is_open: _ } => {
                             if ed.raw == adef.raw && ea.len.to_u64() == tp_names.len() {
@@ -4378,7 +4438,7 @@ fn check_ctor_call_prefixed(
                     ctor_arg_tys.push(aty)
                     ctor_arg_pats.push(raw_t)
                     ctor_arg_spans.push(a.span)
-                    let use_ctx_c: bool = (!ctor_hint_only || !ty_has_type_var(ctx.env.pool, sub_before_c)) && ctx_sub_t.raw != NO_TYPE
+                    let use_ctx_c: bool = ((!ctor_hint_only || ctx.in_unnarrowed_pipe_fold) || !ty_has_type_var(ctx.env.pool, sub_before_c)) && ctx_sub_t.raw != NO_TYPE
                     ctor_arg_used_ctx.push(use_ctx_c)
                     ctor_arg_deferred.push(false)
                     if has_v {
@@ -4387,6 +4447,7 @@ fn check_ctor_call_prefixed(
                             // Recursive per-component narrowing meet (`#3` `MixedStruct0`): preserve
                             // concrete `D` leaves against `D~` hints while keeping `D~` leaves unnarrowed.
                             let unify_tgt_c: TypeId = if ok_assign_c
+                                && !ctx.in_unnarrowed_pipe_fold
                                 && ty_has_unnarrowed_dom(ctx.env.pool, ctx_sub_t)
                                 && !(ctx.env.pool.kind(aty) is TypeKind.Never)
                                 && !(ctx.env.pool.kind(aty) is TypeKind.ErrorTy)
@@ -6275,7 +6336,7 @@ fn check_pipe_fn_value_call(
                 let _ = ctx.check_assign(ctx.env.pool.id_at(params, 0u32), lty, sp, "pipe")
             }
             let sink_regs_p: RegionSetId = collect_sink_regions(mut ctx.env.pool, fty)
-            if sink_regs_p.raw != 0u32 {
+            if sink_regs_p.raw != 0u32 && sink_regs_can_carry_region_payload(ctx, sink_regs_p) {
                 let lregs_p: RegionSetId = collect_ty_regions(mut ctx.env.pool, lty)
                 let lnom_p: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, lty)
                 let all_lp: RegionSetId = ctx.env.pool.union_regions(lregs_p, lnom_p)
@@ -6521,7 +6582,16 @@ pub fn check_pipe_call_rhs_ex(
                                 }
                                 let fold_regs: RegionSetId = collect_ty_regions(mut ctx.env.pool, elem_ty)
                                 fold_regs = ctx.env.pool.union_regions(fold_regs, collect_nominal_captured_regions(mut ctx.env.pool, elem_ty))
-                                let acc_ty: TypeId = if pipe_hint_only { TypeId { raw: NO_TYPE } } else { expected }
+                                let exp_has_op_pfi: bool = expected.raw != NO_TYPE && { let _sop_pfi: std.Set<u32> = std.Set.new(); ty_contains_opaque(ctx.env.pool, expected, mut _sop_pfi) }
+                                let acc_ty: TypeId = if pipe_hint_only {
+                                    if expected.raw != NO_TYPE && !exp_has_op_pfi {
+                                        unnarrow_hint_ty(mut ctx.env.pool, expected)
+                                    } else {
+                                        TypeId { raw: NO_TYPE }
+                                    }
+                                } else {
+                                    expected
+                                }
                                 let has_init_p: bool = false
                                 let has_step_p: bool = false
                                 let i: u32 = 0u32
@@ -6537,12 +6607,14 @@ pub fn check_pipe_call_rhs_ex(
                                             } else {
                                                 acc_ty
                                             }
-                                            let exp_has_op_pfi: bool = expected.raw != NO_TYPE && { let _sop_pfi: std.Set<u32> = std.Set.new(); ty_contains_opaque(ctx.env.pool, expected, mut _sop_pfi) }
                                             let prev_ho_fip: bool = ctx.hint_only
                                             let prev_mcb_fip: bool = ctx.in_map_record_cb
+                                            let prev_upf_fip: bool = ctx.in_unnarrowed_pipe_fold
                                             ctx.hint_only = pipe_hint_only && expected.raw != NO_TYPE && !exp_has_op_pfi
                                             ctx.in_map_record_cb = pipe_hint_only && expected.raw != NO_TYPE
+                                            ctx.in_unnarrowed_pipe_fold = pipe_hint_only && expected.raw != NO_TYPE && !exp_has_op_pfi
                                             let it: TypeId = check_expr(mut ctx, a.value, init_hint_p)
+                                            ctx.in_unnarrowed_pipe_fold = prev_upf_fip
                                             ctx.in_map_record_cb = prev_mcb_fip
                                             ctx.hint_only = prev_ho_fip
                                             fold_regs = ctx.env.pool.union_regions(fold_regs, collect_ty_regions(mut ctx.env.pool, it))
@@ -6562,7 +6634,10 @@ pub fn check_pipe_call_rhs_ex(
                                             ctx.in_try_catch = false
                                             ctx.current_fails = Vec.new()
                                             ctx.current_fails_defs = Vec.new()
+                                            let prev_upf_pf: bool = ctx.in_unnarrowed_pipe_fold
+                                            ctx.in_unnarrowed_pipe_fold = pipe_hint_only && expected.raw != NO_TYPE && !exp_has_op_pfi
                                             let step_ty: TypeId = check_callback_2(mut ctx, a.value, acc_ty, elem_ty, acc_ty, sp, "fold_step")
+                                            ctx.in_unnarrowed_pipe_fold = prev_upf_pf
                                             ctx.in_try_catch = prev_tc_pf
                                             ctx.current_fails = prev_fails_pf
                                             ctx.current_fails_defs = prev_fdefs_pf
@@ -7473,7 +7548,7 @@ pub fn check_pipe_call_rhs_ex(
                     } else {
                         let _ = ctx.check_assign(ctx.env.pool.id_at(params, 0u32), lty, sp, "pipe")
                         let sink_regs_p: RegionSetId = collect_sink_regions(mut ctx.env.pool, fty)
-                        if sink_regs_p.raw != 0u32 {
+                        if sink_regs_p.raw != 0u32 && sink_regs_can_carry_region_payload(ctx, sink_regs_p) {
                             let lregs_p: RegionSetId = collect_ty_regions(mut ctx.env.pool, lty)
                             let lnom_p: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, lty)
                             let all_lp: RegionSetId = ctx.env.pool.union_regions(lregs_p, lnom_p)
