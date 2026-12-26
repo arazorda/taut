@@ -6642,6 +6642,492 @@ pub export fn main(n: Int) -> Int = n |> Int.div_euclid(rhs: 2)
       args: [vInt(6)],
       expectStatus: "ok",
     },
+    // --- C84 / #1208: Neon C83-2 (R28), C83-4 (B3a), C83-5 (bare 1-arg pipes), C83-6 ---
+    {
+      id: "domain/c84-c83-2-r28-dir-map-rc-bound",
+      group: "domain",
+      src: `module C84R28Dir
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub struct RC { v: (D, Int) }
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _xs: Array(RC) = id(v: Array.map([n], fn(i) => RC { v: (q + q, 1 / (i - i)) }))
+  1
+}
+`,
+      fn: "C84R28Dir.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c84-c83-2-r28-pipe-map-rc-bound",
+      group: "domain",
+      src: `module C84R28Pipe
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub struct RC { v: (D, Int) }
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _xs: Array(RC) = id(v: [n] |> Array.map(fn(i) => RC { v: (q + q, 1 / (i - i)) }))
+  1
+}
+`,
+      fn: "C84R28Pipe.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c84-c83-2-r28-box-rc-bound",
+      group: "domain",
+      src: `module C84R28Box
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub struct RC { v: (D, Int) }
+pub struct Box(a) { val: a }
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _xs: Array(Box(RC)) = id(v: Array.map([n], fn(i) => Box { val: RC { v: (q + q, 1 / (i - i)) } }))
+  1
+}
+`,
+      fn: "C84R28Box.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c84-c83-2-r28-wr-rc-bound",
+      group: "domain",
+      src: `module C84R28Wr
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub struct RC { v: (D, Int) }
+pub type WrapR(a) = | WR { f: a }
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _xs: Array(WrapR(RC)) = id(v: Array.map([n], fn(i) => WR { f: RC { v: (q + q, 1 / (i - i)) } }))
+  1
+}
+`,
+      fn: "C84R28Wr.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c84-c83-4-b3a-dir-push-bound",
+      group: "domain",
+      src: `module C84B3aDir
+level L1
+realm shared
+import Core.Array
+import Core.ArrayBuilder
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let xs: Array(D) = Array.build(fn(b) => {
+    ArrayBuilder.push(b, q + q)
+    let _ = 1 / (n - n)
+    ()
+  })
+  Array.len(xs)
+}
+`,
+      fn: "C84B3aDir.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c84-c83-4-b3a-pipe-push-bound",
+      group: "domain",
+      src: `module C84B3aPipe
+level L1
+realm shared
+import Core.Array
+import Core.ArrayBuilder
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let xs: Array(D) = Array.build(fn(b) => {
+    b |> ArrayBuilder.push(q + q)
+    let _ = 1 / (n - n)
+    ()
+  })
+  Array.len(xs)
+}
+`,
+      fn: "C84B3aPipe.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "text/c84-c83-5-bare-pipe-utf8-len",
+      group: "text",
+      src: `module C84BareUtf8
+level L1
+realm shared
+import Core.Text
+pub export fn main(n: Int) -> Int = "hello" |> Text.utf8_byte_len
+`,
+      fn: "C84BareUtf8.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "array/c84-c83-5-bare-pipe-arr-and-builder-len",
+      group: "array",
+      src: `module C84BareArrBld
+level L1
+realm shared
+import Core.Array
+import Core.ArrayBuilder
+pub export fn main(n: Int) -> Int = {
+  let a = [1, 2] |> Array.len
+  let xs: Array(Int) = Array.build(fn(b) => {
+    ArrayBuilder.push(b, b |> ArrayBuilder.len)
+    ()
+  })
+  a + Array.get(xs, 0) + 1
+}
+`,
+      fn: "C84BareArrBld.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c84-c83-6-opaque-elseif-match-tup-map",
+      group: "domain",
+      src: `module C84C83_6Opaque
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let p: Pos = 1
+  let xs: Array((Int, Int)) = id(v: Array.map([n], fn(i) =>
+    if i == 0 { (1, 1) } else if i > 0 { (p, 1) } else { match i { _ => (1, 1), } },
+  ))
+  Array.get(xs, 0).0
+}
+`,
+      fn: "C84C83_6Opaque.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c84-c83-6-errorset-fail-boom",
+      group: "domain",
+      src: `module C84C83_6ErrSet
+level L1
+realm shared
+pub type A = | Boom
+pub error E = | Boom
+pub error F = | Other
+pub export fn main(n: Int) -> Int fails { E, F } = {
+  if n == 0 { fail Other } else { fail Boom }
+}
+`,
+      fn: "C84C83_6ErrSet.main",
+      args: [vInt(6)],
+      expectStatus: "fail",
+    },
+    // --- C84 / #1223: Opus V2, V3, V4, V5 (all 5), and Astra C83-4..C83-6 ---
+    {
+      id: "domain/c84-opus-v2-tup-map-spread-bound",
+      group: "domain",
+      src: `module C84V2MapSpread
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r = { a: q, b: 1 }
+  let _ = (Array.map([n], fn(k) => { ..r, a: q + q }), 1)
+  99
+}
+`,
+      fn: "C84V2MapSpread.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c84-opus-v3-tup-wrapr-wr-spread-ok99",
+      group: "domain",
+      src: `module C84V3TupWrapR
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub type WrapR(a) = | WR { f: a }
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r = { a: q, b: 1 }
+  let _ = (WrapR.WR { f: { ..r, a: q + q } }, 1)
+  99
+}
+`,
+      fn: "C84V3TupWrapR.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c84-opus-v3-id-w-mk-spread-div0",
+      group: "domain",
+      src: `module C84V3IdWMk
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub type W(a) = | Mk { x: a }
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r = { v: (q, 1) }
+  let _z: W({ v: (D, Int) }) = id(v: W.Mk { x: { ..r, v: (q + q, 1 / (n - n)) } })
+  1
+}
+`,
+      fn: "C84V3IdWMk.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c84-opus-v3-id-wrapr-rc-bound",
+      group: "domain",
+      src: `module C84V3IdWrapRRc
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct RC { v: (D, Int) }
+pub type WrapR(a) = | WR { f: a }
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _y: WrapR(RC) = id(v: WrapR.WR { f: RC { v: (q + q, 1 / (n - n)) } })
+  1
+}
+`,
+      fn: "C84V3IdWrapRRc.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c84-opus-v4-if-b-mk-or-z-ok42",
+      group: "domain",
+      src: `module C84V4IfBMkZ
+level L1
+realm shared
+pub type A = | Mk(Int) | Z
+pub type B = | Mk(Int) | Z
+fn tb(b: B) -> Int = match b {
+  Mk(x) => x,
+  Z => 42,
+}
+pub export fn main(n: Int) -> Int = {
+  let z = if n > 0 { B.Mk(n) } else { Z }
+  tb(b: z)
+}
+`,
+      fn: "C84V4IfBMkZ.main",
+      args: [vInt(-5)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c84-opus-v5-fold-init-tup-bound",
+      group: "domain",
+      src: `module C84V5FoldInit
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _x: (D, Int) = Array.fold([1], init: (q + q, 1 / (n - n)), step: fn(acc, x) => acc)
+  1
+}
+`,
+      fn: "C84V5FoldInit.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c84-opus-v5-slice-arr-rc-div0",
+      group: "domain",
+      src: `module C84V5SliceRc
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub struct RC { v: (D, Int) }
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _x: Array(RC) = Array.slice([RC { v: (q + q, 1 / (n - n)) }], start: 0, end: 1)
+  1
+}
+`,
+      fn: "C84V5SliceRc.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c84-opus-v5-arr-1elem-tup-bound",
+      group: "domain",
+      src: `module C84V5Arr1Tup
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _x: Array((D, Int)) = [(q + q, 1 / (n - n))]
+  1
+}
+`,
+      fn: "C84V5Arr1Tup.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c84-opus-v5-ret-rec-tup-bound",
+      group: "domain",
+      src: `module C84V5RetRecTup
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn f(n: Int) -> { p: (D, Int) } = {
+  let q = D.from_int(n)
+  { p: (q + q, 1 / (n - n)) }
+}
+pub export fn main(n: Int) -> Int = {
+  let _ = f(n: n)
+  1
+}
+`,
+      fn: "C84V5RetRecTup.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c84-opus-v5-arr-get-rc-div0",
+      group: "domain",
+      src: `module C84V5ArrGetRc
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub struct RC { v: (D, Int) }
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _x: RC = Array.get([RC { v: (q + q, 1 / (n - n)) }], 0)
+  1
+}
+`,
+      fn: "C84V5ArrGetRc.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c84-astra-c83-4-map-arr-get-spread-bound",
+      group: "domain",
+      src: `module C84C83_4MapArrGet
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r = { x: q }
+  let _z: Array({ x: D }) = Array.map([n], fn(i) => Array.get([{ ..r, x: q + q }, r], 1))
+  7
+}
+`,
+      fn: "C84C83_4MapArrGet.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c84-astra-c83-5-id-if-arr-get-ok7",
+      group: "domain",
+      src: `module C84C83_5IdIfArrGet
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _z: D = id(v: if n > 0 { Array.get([q + q, q], 1) } else { q })
+  7
+}
+`,
+      fn: "C84C83_5IdIfArrGet.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c84-astra-c83-6-if-2nd-rc-div0",
+      group: "domain",
+      src: `module C84C83_6If2ndRc
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct RC { v: (D, Int) }
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _z = if n == 0 { RC { v: (q, n) } } else { RC { v: (q + q, 1 / (n - n)) } }
+  1
+}
+`,
+      fn: "C84C83_6If2ndRc.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c84-astra-c83-6-arr-2nd-rc-div0",
+      group: "domain",
+      src: `module C84C83_6Arr2ndRc
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct RC { v: (D, Int) }
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _z = [RC { v: (q, n) }, RC { v: (q + q, 1 / (n - n)) }]
+  1
+}
+`,
+      fn: "C84C83_6Arr2ndRc.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
   ];
 }
 

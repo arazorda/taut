@@ -7471,6 +7471,632 @@ pub export fn wrap() -> Int = 1.0 |> Float64.total_cmp(2.0)
     { ok: false, code: "MissingArgumentLabel" },
   );
 
+  // --- 65. Commit 84 #1201 Neon XHigh C83 blockers ---
+  add(
+    "domain/c84-c83-1-adt-tuple-wrap-direct-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub type H(a) = | Mk(ArrayBuilder(a))
+fn pu_g(h: H(a), v: a) -> () = match h { Mk(b) => ArrayBuilder.push(b, v) }
+pub export fn wrap(n: Int) -> Int = {
+  let arr = Array.build(fn(b) => {
+    pu_g(h: Mk(b), v: "s")
+    ArrayBuilder.push(b, n)
+  })
+  Array.len(arr)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c84-c83-1-adt-tuple-wrap-local-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub type H(a) = | Mk(ArrayBuilder(a))
+fn pu_h(h: H(Text)) -> () = match h { Mk(b) => ArrayBuilder.push(b, "s") }
+pub export fn wrap(n: Int) -> Int = {
+  let arr = Array.build(fn(b) => {
+    let h = Mk(b)
+    pu_h(h: h)
+    ArrayBuilder.push(b, n)
+  })
+  Array.len(arr)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c84-c83-1-adt-tuple-wrap-rev-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub type H(a) = | Mk(ArrayBuilder(a))
+fn pu_h(h: H(Text)) -> () = match h { Mk(b) => ArrayBuilder.push(b, "s") }
+pub export fn wrap(n: Int) -> Int = {
+  let arr = Array.build(fn(b) => {
+    let h = Mk(b)
+    ArrayBuilder.push(b, n)
+    pu_h(h: h)
+  })
+  Array.len(arr)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c84-c83-1-adt-rec-wrap-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub type H(a) = | Mk { b: ArrayBuilder(a) }
+fn pu_h(h: H(Text)) -> () = match h { Mk { b } => ArrayBuilder.push(b, "s") }
+pub export fn wrap(n: Int) -> Int = {
+  let arr = Array.build(fn(b) => {
+    let h = Mk { b: b }
+    pu_h(h: h)
+    ArrayBuilder.push(b, n)
+  })
+  Array.len(arr)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c84-c83-1-struct-2lvl-mono-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub struct H(a) { b: ArrayBuilder(a) }
+pub struct G(a) { h: H(a) }
+fn pu_g(g: G(Text)) -> () = ArrayBuilder.push(g.h.b, "s")
+pub export fn wrap(n: Int) -> Int = {
+  let arr = Array.build(fn(b) => {
+    let g = G { h: H { b: b } }
+    pu_g(g: g)
+    ArrayBuilder.push(b, n)
+  })
+  Array.len(arr)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c84-c83-1-struct-2lvl-gen-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub struct H(a) { b: ArrayBuilder(a) }
+pub struct G(a) { h: H(a) }
+fn pu_g(g: G(a), v: a) -> () = ArrayBuilder.push(g.h.b, v)
+pub export fn wrap(n: Int) -> Int = {
+  let arr = Array.build(fn(b) => {
+    let g = G { h: H { b: b } }
+    pu_g(g: g, v: "s")
+    ArrayBuilder.push(b, n)
+  })
+  Array.len(arr)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c84-c83-1-struct-tup-wrap-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub struct W(a) { p: (ArrayBuilder(a), Int) }
+fn pu_w(w: W(Text)) -> () = ArrayBuilder.push(w.p.0, "s")
+pub export fn wrap(n: Int) -> Int = {
+  let arr = Array.build(fn(b) => {
+    let w = W { p: (b, 1) }
+    pu_w(w: w)
+    ArrayBuilder.push(b, n)
+  })
+  Array.len(arr)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c84-c83-1-struct-rec-wrap-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub struct R(a) { r: { b: ArrayBuilder(a) } }
+fn pu_r(r: R(Text)) -> () = ArrayBuilder.push(r.r.b, "s")
+pub export fn wrap(n: Int) -> Int = {
+  let arr = Array.build(fn(b) => {
+    let r = R { r: { b: b } }
+    pu_r(r: r)
+    ArrayBuilder.push(b, n)
+  })
+  Array.len(arr)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c84-c83-1-struct-arr-wrap-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub struct A(a) { bs: Array(ArrayBuilder(a)) }
+fn pu_a(a: A(Text)) -> () = ArrayBuilder.push(Array.get(a.bs, 0), "s")
+pub export fn wrap(n: Int) -> Int = {
+  let arr = Array.build(fn(b) => {
+    let a = A { bs: [b] }
+    pu_a(a: a)
+    ArrayBuilder.push(b, n)
+  })
+  Array.len(arr)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c84-c83-5-pipe-arr-is-empty-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub export fn wrap() -> Bool = [1, 2] |> Array.is_empty()
+`),
+    { ok: false, code: "UnknownField" },
+  );
+  add(
+    "domain/c84-c83-5-pipe-bare-1arg-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+import Core.Text
+pub export fn wrap() -> Int = {
+  let a = "hello" |> Text.utf8_byte_len
+  let b = [1, 2] |> Array.len
+  let c = if "hi" |> Text.is_empty { 1 } else { 0 }
+  a + b + c
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c84-c83-5-pipe-int-no-import-reject",
+    "domain",
+    wrapMod(`
+pub export fn wrap(n: Int) -> Int = n |> Int.div_euclid(rhs: 2)
+`),
+    { ok: false, code: "UnknownConstructor" },
+  );
+  add(
+    "domain/c84-c83-5-pipe-f64-no-import-reject",
+    "domain",
+    wrapMod(`
+pub export fn wrap() -> Int = 1.0 |> Float64.total_cmp(rhs: 2.0)
+`),
+    { ok: false, code: "UnknownConstructor" },
+  );
+  add(
+    "domain/c84-c83-5-pipe-core-text-no-import-reject",
+    "domain",
+    wrapMod(`
+pub export fn wrap() -> Int = "hi" |> Core.Text.utf8_byte_len()
+`),
+    { ok: false, code: "UnknownConstructor" },
+  );
+  add(
+    "domain/c84-c83-5-arr-get-labeled-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub export fn wrap() -> Int = Array.get([1, 2], i: 0)
+`),
+    { ok: false, code: "ArgumentOrderOrLabelMismatch" },
+  );
+  add(
+    "domain/c84-c83-5-pipe-arr-get-labeled-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub export fn wrap() -> Int = [1, 2] |> Array.get(i: 0)
+`),
+    { ok: false, code: "ArgumentOrderOrLabelMismatch" },
+  );
+  add(
+    "domain/c84-c83-5-pipe-builder-push-labeled-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub export fn wrap() -> Int = Array.len(Array.build(fn(b) => { b |> ArrayBuilder.push(item: 1) }))
+`),
+    { ok: false, code: "ArityMismatch" },
+  );
+  add(
+    "domain/c84-c83-6-if-elseif-match-compound-opaque-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub opaque type Pos = Int invariant self > 0
+fn id(v: a) -> a = v
+pub export fn wrap(n: Int) -> Int = {
+  let p: Pos = 1
+  let z1: Array(Int) = id(v: Array.map([n], fn(i) => if i > 10 { p } else if i > 0 { p } else { 1 }))
+  let z2: Array((Int, Int)) = id(v: Array.map([n], fn(i) => if i > 0 { (p, 1) } else { (1, 1) }))
+  let z3: Array(Int) = id(v: Array.map([n], fn(i) => match i { 0 => 1, _ => p }))
+  Array.len(z1) + Array.len(z2) + Array.len(z3)
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c84-c83-6-errset-nullary-ok",
+    "domain",
+    wrapMod(`
+pub type A = | Boom
+pub error E = | Boom
+pub error F = | Other
+pub export fn wrap() -> Int fails { E, F } = {
+  fail Boom
+}
+`),
+    { ok: true },
+  );
+
+  // --- 66. Commit 84 #1213 Opus V1-V6 + Astra C83-2/3/8/9/10/11/12 ---
+  add(
+    "domain/c84-v1-let-alias-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub struct H(a) { b: ArrayBuilder(a) }
+pub export fn wrap(n: Int) -> Int = {
+  let arr = Array.build(fn(b) => {
+    let tmp = H { b: b }
+    let w: H(Bool) = tmp
+    ArrayBuilder.push(w.b, true)
+    ArrayBuilder.push(b, n)
+  })
+  Array.len(arr)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c84-v1-ret-closure-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+fn mkf(b: ArrayBuilder(a)) -> fn(a) -> () = fn(x) => ArrayBuilder.push(b, x)
+pub export fn wrap(n: Int) -> Int = {
+  let arr = Array.build(fn(b) => {
+    mkf(b: b)("s")
+    ArrayBuilder.push(b, n)
+  })
+  Array.len(arr)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c84-v1-if-struct-2b-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub struct H(a) { b: ArrayBuilder(a) }
+pub export fn wrap(n: Int) -> Int = {
+  let a1 = Array.build(fn(b) => {
+    let a2 = Array.build(fn(o) => {
+      let x = if n > 0 { H { b: b } } else { H { b: o } }
+      ArrayBuilder.push(x.b, 1)
+      ()
+    })
+    ArrayBuilder.push(b, Array.len(a2))
+  })
+  Array.len(a1)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c84-v1-arr-struct-2b-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub struct H(a) { b: ArrayBuilder(a) }
+pub export fn wrap(n: Int) -> Int = {
+  let a1 = Array.build(fn(b) => {
+    let a2 = Array.build(fn(o) => {
+      let xs = [H { b: b }, H { b: o }]
+      ArrayBuilder.push(Array.get(xs, 0).b, 1)
+      ()
+    })
+    ArrayBuilder.push(b, Array.len(a2))
+  })
+  Array.len(a1)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c84-v1-h2-2param-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub struct H2(a, b) { x: ArrayBuilder(a), y: ArrayBuilder(b) }
+fn pu(h: H2(Text, Bool)) -> () = {
+  ArrayBuilder.push(h.x, "s")
+  ArrayBuilder.push(h.y, true)
+}
+pub export fn wrap(n: Int) -> Int = {
+  let a1 = Array.build(fn(b) => {
+    let a2 = Array.build(fn(o) => {
+      let h = H2 { x: b, y: o }
+      pu(h: h)
+      ArrayBuilder.push(b, n)
+      ()
+    })
+    Array.len(a2)
+    ()
+  })
+  Array.len(a1)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c84-c83-2-ambig-catch-reject",
+    "domain",
+    wrapMod(`
+pub error E = | Bad(Int)
+pub error F = | Bad(Int)
+fn boom(n: Int) -> Int fails { E, F } = fail E.Bad(n)
+pub export fn wrap(n: Int) -> Int = {
+  try { boom(n: n)? } catch { Bad(x) => x, }
+}
+`),
+    { ok: false, code: "UnknownPatternConstructor" },
+  );
+  add(
+    "domain/c84-c83-11-nonunit-err-val-reject",
+    "domain",
+    wrapMod(`
+pub error E = | Bad(Int)
+pub export fn wrap() -> Int = {
+  let z = E.Bad
+  1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c84-c83-10-pipe-get-arity-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub export fn wrap(n: Int) -> Int = [n] |> Array.get()
+`),
+    { ok: false, code: "ArityMismatch" },
+  );
+  add(
+    "domain/c84-c83-12-rec-spread-chg-ok",
+    "domain",
+    wrapMod(`
+fn reset(r: { x: Bool }) -> { x: Int } = { { ..r, x: 1 } }
+pub export fn wrap() -> Int = 1
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c84-v6-boom-plus-fail-ok",
+    "domain",
+    wrapMod(`
+pub error A = | A
+fn boom() -> Int fails A = fail A
+pub export fn wrap() -> Int fails A = boom()? + { fail A }
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c84-v6-neg-boom-ok",
+    "domain",
+    wrapMod(`
+pub error A = | A
+fn boom() -> Int fails A = fail A
+pub export fn wrap() -> Int fails A = - { boom()? }
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c84-v6-neg-generic-boom-ok",
+    "domain",
+    wrapMod(`
+pub error E = | A
+pub fn boom() -> a fails E = { fail A }
+pub export fn wrap() -> Int fails E = - { boom()? }
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c84-v6-fail-bad-unambig-ok",
+    "domain",
+    wrapMod(`
+pub error E = | Bad(Int)
+pub error F = | Bad(Int)
+pub export fn wrap(n: Int) -> Int fails F = { fail Bad(n) }
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c84-v6-catch-bad-unambig-ok",
+    "domain",
+    wrapMod(`
+pub error E = | Bad(Int)
+pub error F = | Bad(Int)
+fn boom(n: Int) -> Int fails F = fail F.Bad(n)
+pub export fn wrap(n: Int) -> Int = { try { boom(n: n)? } catch { Bad(x) => x, } }
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c84-v6-eq-z-Z-ok",
+    "domain",
+    wrapMod(`
+pub type A = | Mk(Int) | Z
+pub type B = | Mk(Int) | Z
+pub export fn wrap(n: Int) -> Bool = {
+  let z: B = B.Mk(n)
+  z == Z
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c84-v6-eq-Z-z-reject",
+    "domain",
+    wrapMod(`
+pub type A = | Mk(Int) | Z
+pub type B = | Mk(Int) | Z
+pub export fn wrap(n: Int) -> Bool = {
+  let z: B = B.Mk(n)
+  Z == z
+}
+`),
+    { ok: false, code: "AmbiguousConstructor" },
+  );
+  add(
+    "domain/c84-c83-9-map-tup-match-pos-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub opaque type Pos = Int invariant self > 0
+fn id(v: a) -> a = v
+pub export fn wrap(n: Int) -> Int = {
+  let p: Pos = 1
+  let z1: Array((Int, Int)) = id(v: Array.map([n], fn(i) => (p, i)))
+  let z2: Array(Int) = id(v: Array.map([n], fn(i) => match i { 0 => 1, _ => p, }))
+  Array.len(z1) + Array.len(z2)
+}
+`),
+    { ok: true },
+  );
+
+  // --- 67. Commit 84 #1228 Monster Audit Bug C, E, F ---
+  add(
+    "domain/c84-rev-e-id-match-pos-int-reject",
+    "domain",
+    wrapMod(`
+pub opaque type Pos = Int invariant self > 0
+fn id(v: a) -> a = v
+pub export fn wrap(n: Int) -> Int = {
+  let p: Pos = 1
+  let _z: Int = id(v: match n { 0 => 1, 1 => 2, _ => p, })
+  1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c84-rev-e-id-tup-pos-int-reject",
+    "domain",
+    wrapMod(`
+pub opaque type Pos = Int invariant self > 0
+fn id(v: a) -> a = v
+pub export fn wrap() -> Int = {
+  let p: Pos = 1
+  let _z: (Int, Int) = id(v: (p, 1))
+  1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c84-rev-e-arr-get-tup-pos-int-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub opaque type Pos = Int invariant self > 0
+pub export fn wrap() -> Int = {
+  let p: Pos = 1
+  let _z: (Int, Text) = Array.get([(p, "a")], 0)
+  1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c84-rev-f-101010-match-async-call-ok",
+    "domain",
+    wrapMod(`
+pub fn h() -> Int uses { Async } = { 1 }
+pub export fn wrap() -> Int uses { Async } = { (match 1 { _ => h, })().await }
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c84-rev-f-202020-gen-boom-plus-fail-ok",
+    "domain",
+    wrapMod(`
+pub error E = | A
+pub fn boom() -> a fails E = { fail A }
+pub export fn wrap() -> Int fails E = { boom()? + { fail A } }
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c84-rev-f-5551234-ver-eq-if-add-ok",
+    "domain",
+    wrapMod(`
+pub domain Version = Int in 1..=100
+pub struct Row { version: Version }
+pub export fn wrap(row: Row, next: Row) -> Bool = next.version == if true { 1 } else { row.version } + 1
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c84-rev-f-424242-arr-push-val-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub export fn wrap() -> Int = {
+  let _xs = Array.push
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c84-rev-f-424242-lit-cmp-if-dom-ok",
+    "domain",
+    wrapMod(`
+pub domain S = Int in 0..=100
+pub export fn wrap(x: S) -> Bool = { 500 < if true { x } else { 1 } }
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c84-rev-f-987654-fail-gen-boom-ok",
+    "domain",
+    wrapMod(`
+pub error E = | A
+pub fn boom() -> a fails E = { fail A }
+pub export fn wrap() -> Int fails E = { fail { boom()? } }
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c84-c83-9-id-if-pos-int-reject",
+    "domain",
+    wrapMod(`
+pub opaque type Pos = Int invariant self > 0
+fn id(v: a) -> a = v
+pub export fn wrap(n: Int) -> Int = {
+  let p: Pos = 1
+  let z: Int = id(v: if n > 0 { p } else { 1 })
+  z
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
   return cases;
 }
 

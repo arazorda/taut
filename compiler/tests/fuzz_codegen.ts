@@ -228,7 +228,7 @@ interface GenProg {
 function genProgram(idx: number, rng: Rng): GenProg {
   const modName = `Fuzz.P${idx}`;
   const hdr = `module ${modName}\nlevel L3\nrealm shared\nimport Core.Array\nimport Core.Decimal\n\n`;
-  const fam = idx % 47;
+  const fam = idx % 48;
 
   switch (fam) {
     case 0: {
@@ -966,7 +966,7 @@ pub export fn main(n: Int) -> Int
                           : `let _z: D = Array.get([q + q, q / (q - q)], 0)\n  1`;
       return { family: "ssot-ctx-shape-c82", modName, src: `${h45}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  ${body}\n}\n`, args: [vInt(n)] };
     }
-    default: {
+    case 46: {
       // Family 47: shared bare/qualified ADT & Error ctors + error-union catch + piped builtins (C82-2/7/10/11/13)
       const n = rng.pick([-5, 5, 6]);
       const variant = rng.int(0, 4);
@@ -981,6 +981,30 @@ pub export fn main(n: Int) -> Int
               ? `${h46}pub export fn main(n: Int) -> Int uses {} = {\n  let s = Array.len([1, 2, 3] |> Array.slice(start: 0, end: 2))\n  let t = "hello" |> Text.utf8_byte_len()\n  s + t + ([n, 2] |> Array.get(0))\n}\n`
               : `${h46}pub export fn main(n: Int) -> Int uses {} = (n |> Int.div_euclid(rhs: 2)) + (n |> Int.rem_euclid(rhs: 3))\n`;
       return { family: "shared-ctor-err-union-piped-c82", modName, src, args: [vInt(n)] };
+    }
+    default: {
+      // Family 48: annotated let/return, Array.{map,fold,slice}, ArrayBuilder.push, and depth-2 SSOT nesting (Opus V2–V5, Astra C83-4..C83-8)
+      const n = rng.pick([3, 6]);
+      const k = rng.int(0, 8);
+      const h47 = `${hdr}pub domain D = Int in 0..=10\npub struct RC { v: (D, Int) }\npub struct Box(a) { val: a }\npub type WrapR(a) = | WR { f: a }\nfn id(v: a) -> a = v\nfn ret_rec(n: Int) -> { p: (D, Int) } = {\n  let q = D.from_int(n)\n  { p: (q + q, 1 / (n - n)) }\n}\n`;
+      const body = k === 0
+        ? `let _x: Array((D, Int)) = [(q + q, 1 / (n - n))]\n  1`
+        : k === 1
+          ? `let _r = ret_rec(n: n)\n  1`
+          : k === 2
+            ? `let _x: (D, Int) = Array.fold([1], init: (q + q, 1 / (n - n)), step: fn(acc, x) => acc)\n  1`
+            : k === 3
+              ? `let _x: Array(RC) = Array.slice([RC { v: (q + q, 1 / (n - n)) }], start: 0, end: 1)\n  1`
+              : k === 4
+                ? `let _xs: Array(D) = Array.build(fn(b) => { b |> ArrayBuilder.push(q + q)\n    let _ = 1 / (n - n)\n    () })\n  1`
+                : k === 5
+                  ? `let _z: D = id(v: if n > 0 { Array.get([q + q, q], 1) } else { q })\n  7`
+                  : k === 6
+                    ? `let _z: Array({ x: D }) = id(v: Array.map([n], fn(i) => Array.get([{ ..rx, x: q + q }, rx], 1)))\n  7`
+                    : k === 7
+                      ? `let _x = (WrapR.WR { f: { ..r, a: q + q } }, 1)\n  99`
+                      : `let _z = [RC { v: (q, n) }, RC { v: (q + q, 1 / (n - n)) }]\n  1`;
+      return { family: "ssot-depth2-builtins-c84", modName, src: `${h47}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let rx = { x: q }\n  ${body}\n}\n`, args: [vInt(n)] };
     }
   }
 }

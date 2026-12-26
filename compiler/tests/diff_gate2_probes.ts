@@ -2362,7 +2362,7 @@ pub export fn caught(x: D) -> Int uses {} = {
     writeFileSync(join(proj, "src/P/Aa.tt"), `module P.Aa\nlevel L1\nrealm shared\npub fn f(n: Int) -> Int = { 1 }\npub let b: Int = 1\n`);
     writeFileSync(join(proj, "src/P/Bb.tt"), `module P.Bb\nlevel L1\nrealm shared\npub fn f(n: Int) -> Int = { 2 }\npub let b: Int = 2\n`);
     writeFileSync(join(proj, "src/Q/Aa.tt"), `module Q.Aa\nlevel L1\nrealm shared\npub fn f(n: Int) -> Int = { 3 }\n`);
-    writeFileSync(join(proj, "src/M/Main.tt"), `module M.Main\nlevel L1\nrealm shared\nimport Core.Array\nimport M.Lib\nimport P.Aa\nimport P.Bb\nimport Q.Aa\ndomain Qty = Int in 0..=3\nstruct S { k: Int }\n  invariant self.k < 2\ntype T = | Mk(Int) | Nil\nlet base: Int = 99\nfn ok(n: Int) -> Bool = { true }\nfn add(n: Int) -> Int = { Lib.add(n: n) }\npub export fn cCall(n: Int) -> Int = { if Lib.ok(n: n) { 1 } else { 0 } }\npub export fn cPipe(n: Int) -> Int = { n |> Lib.add }\npub export fn cVal(n: Int) -> Int = { Array.get(Array.map([n], Lib.add), 0) }\npub export fn cLet(n: Int) -> Int = { Lib.base }\npub export fn cStruct(n: Int) -> Int = { Lib.sk(s: Lib.S { k: n }) }\npub export fn cCtor(n: Int) -> Int = { Lib.un(t: Lib.Mk(n)) }\npub export fn cReq(n: Int) -> Int requires Lib.ok(n: n) = { n }\npub export fn cWrap(n: Int) -> Int = { add(n: n) }\npub export fn cWrapReq(n: Int) -> Int requires add(n: n) > n = { n }\npub export fn cTwoImp(n: Int) -> Int = { P.Aa.f(n: n) * 100 + Bb.f(n: n) * 10 + Q.Aa.f(n: n) }\npub export fn cTwoLet(n: Int) -> Int = { P.Aa.b * 10 + Bb.b }\n`);
+    writeFileSync(join(proj, "src/M/Main.tt"), `module M.Main\nlevel L1\nrealm shared\nimport Core.Array\nimport M.Lib\nimport P.Aa\nimport P.Bb\nimport Q.Aa\ndomain Qty = Int in 0..=3\nstruct S { k: Int }\n  invariant self.k < 2\ntype T = | Mk(Int) | Nil\nlet base: Int = 99\nfn ok(n: Int) -> Bool = { true }\nfn add(n: Int) -> Int = { Lib.add(n: n) }\npub export fn cCall(n: Int) -> Int = { if Lib.ok(n: n) { 1 } else { 0 } }\npub export fn cPipe(n: Int) -> Int = { n |> Lib.add }\npub export fn cVal(n: Int) -> Int = { Array.get(Array.map([n], Lib.add), 0) }\npub export fn cLet(n: Int) -> Int = { Lib.base }\npub export fn cStruct(n: Int) -> Int = { Lib.sk(s: Lib.S { k: n }) }\npub export fn cCtor(n: Int) -> Int = { Lib.un(t: Lib.T.Mk(n)) }\npub export fn cReq(n: Int) -> Int requires Lib.ok(n: n) = { n }\npub export fn cWrap(n: Int) -> Int = { add(n: n) }\npub export fn cWrapReq(n: Int) -> Int requires add(n: n) > n = { n }\npub export fn cTwoImp(n: Int) -> Int = { P.Aa.f(n: n) * 100 + Bb.f(n: n) * 10 + Q.Aa.f(n: n) }\npub export fn cTwoLet(n: Int) -> Int = { P.Aa.b * 10 + Bb.b }\n`);
     const outDir = join(proj, "out");
     const br = runTautc(b, ["build", "--js", "--runtime-check-specs", "--out", outDir, proj]);
     assert(br.signal === null && br.status === 0, `c738/b5 build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);
@@ -4523,6 +4523,217 @@ void bad; void badN;
       { isExport: true, specs: true },
     ),
   );
+
+  // =========================================================================
+  // Section BT: #1207 Neon Commit 83 Review Fixes (C83-2, C83-4, C83-5, C83-6, 3-way)
+  // =========================================================================
+  const C83_3WAY: Array<[string, string, number]> = [
+    // C83-2: `check_array_map` must not leak `hint_only` into nominal callback bodies (`R28`).
+    [
+      "c1207/c83-2-r28-dir-rc",
+      `module BT01\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub struct RC { v: (D, Int) }\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _xs: Array(RC) = id(v: Array.map([n], fn(i) => RC { v: (q + q, 1 / (i - i)) }))\n  1\n}\n`,
+      6,
+    ],
+    [
+      "c1207/c83-2-r28-pipe-rc",
+      `module BT02\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub struct RC { v: (D, Int) }\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _xs: Array(RC) = id(v: [n] |> Array.map(fn(i) => RC { v: (q + q, 1 / (i - i)) }))\n  1\n}\n`,
+      6,
+    ],
+    [
+      "c1207/c83-2-r28-dir-box-rc",
+      `module BT03\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub struct RC { v: (D, Int) }\npub struct Box(a) { val: a }\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _xs: Array(Box(RC)) = id(v: Array.map([n], fn(i) => Box { val: RC { v: (q + q, 1 / (i - i)) } }))\n  1\n}\n`,
+      6,
+    ],
+    [
+      "c1207/c83-2-r28-dir-wr-rc",
+      `module BT04\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub struct RC { v: (D, Int) }\npub type WrapR(a) = | WR { f: a }\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _xs: Array(WrapR(RC)) = id(v: Array.map([n], fn(i) => WR { f: RC { v: (q + q, 1 / (i - i)) } }))\n  1\n}\n`,
+      6,
+    ],
+    // C83-4: `ArrayBuilder.push` eager `D~ -> D` narrowing (`B3a`).
+    [
+      "c1207/c83-4-b3a-dir-push",
+      `module BT05\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _xs: Array(D) = Array.build(fn(b) => { ArrayBuilder.push(b, q + q)\n    let _ = 1 / (n - n)\n    () })\n  1\n}\n`,
+      6,
+    ],
+    [
+      "c1207/c83-4-b3a-pipe-push",
+      `module BT06\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _xs: Array(D) = Array.build(fn(b) => { b |> ArrayBuilder.push(q + q)\n    let _ = 1 / (n - n)\n    () })\n  1\n}\n`,
+      6,
+    ],
+    [
+      "c1207/c83-4-b3a-tup-push",
+      `module BT07\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _xs: Array((D, Int)) = Array.build(fn(b) => { ArrayBuilder.push(b, (q + q, 1 / (n - n)))\n    () })\n  1\n}\n`,
+      6,
+    ],
+    // C83-5: bare 1-arg piped builtins without `()`.
+    [
+      "c1207/c83-5-bare-text-utf8",
+      `module BT08\nlevel L1\nrealm shared\nimport Core.Text\npub export fn main(n: Int) -> Int = "hello" |> Text.utf8_byte_len\n`,
+      6,
+    ],
+    [
+      "c1207/c83-5-bare-arr-len",
+      `module BT09\nlevel L1\nrealm shared\nimport Core.Array\npub export fn main(n: Int) -> Int = [1, 2] |> Array.len\n`,
+      6,
+    ],
+    [
+      "c1207/c83-5-bare-builder-len",
+      `module BT10\nlevel L1\nrealm shared\nimport Core.Array\npub export fn main(n: Int) -> Int = {\n  let xs = Array.build(fn(b) => { b |> ArrayBuilder.push(n)\n    let k = b |> ArrayBuilder.len\n    b |> ArrayBuilder.push(k) })\n  Array.get(xs, 1)\n}\n`,
+      6,
+    ],
+    [
+      "c1207/c83-5-bare-text-empty",
+      `module BT11\nlevel L1\nrealm shared\nimport Core.Text\npub export fn main(n: Int) -> Int = if ("" |> Text.is_empty) { 1 } else { 0 }\n`,
+      6,
+    ],
+    // C83-6: `else if`, `match`, compound `(p, 1)` opaque coercion + `ErrorSet` nullary `fail Boom`.
+    [
+      "c1207/c83-6-elif-opaque-map",
+      `module BT12\nlevel L1\nrealm shared\nimport Core.Array\npub opaque type Pos = Int\n  invariant self > 0\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = {\n  let p: Pos = 1\n  let xs: Array(Int) = id(v: Array.map([n], fn(i) => if i > 9 { 2 } else if i > 0 { p } else { 3 }))\n  Array.get(xs, 0)\n}\n`,
+      5,
+    ],
+    [
+      "c1207/c83-6-match-opaque-map",
+      `module BT13\nlevel L1\nrealm shared\nimport Core.Array\npub opaque type Pos = Int\n  invariant self > 0\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = {\n  let p: Pos = 1\n  let xs: Array(Int) = id(v: Array.map([n], fn(i) => match i { 5 => p, _ => 3, }))\n  Array.get(xs, 0)\n}\n`,
+      5,
+    ],
+    [
+      "c1207/c83-6-compound-tup-opaque-map",
+      `module BT14\nlevel L1\nrealm shared\nimport Core.Array\npub opaque type Pos = Int\n  invariant self > 0\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = {\n  let p: Pos = 1\n  let xs: Array((Int, Int)) = id(v: Array.map([n], fn(i) => if i > 0 { (p, 1) } else { (2, 1) }))\n  (Array.get(xs, 0)).0 + (Array.get(xs, 0)).1\n}\n`,
+      5,
+    ],
+    [
+      "c1207/c83-6-fail-boom-errorset",
+      `module BT15\nlevel L1\nrealm shared\npub type A = | Boom\npub error E = | Boom\npub error F = | Other\nfn go(n: Int) -> Int fails { E, F } = if n > 0 { fail Boom } else { fail Other }\npub export fn main(n: Int) -> Int = try { go(n: n)? } catch { E.Boom => 77, F.Other => 88, }\n`,
+      5,
+    ],
+  ];
+  for (const [id, src, arg] of C83_3WAY) {
+    for (const specs of [false, true]) {
+      const tag = specs ? "specs" : "default";
+      add(`${id}-${tag}`, (b) => run3WayCase(b, `${id}-${tag}`, src, "main", [vInt(arg)], { isExport: true, specs }));
+    }
+  }
+
+  // =========================================================================
+  // Section BU: #1222 Opus V2–V5 & Astra C83-4..C83-8 (3-way)
+  // =========================================================================
+  const C84_3WAY: Array<[string, string, number]> = [
+    // Opus V2: `Array.map` callback must NOT inherit outer `hint_only`.
+    [
+      "c1222/v2-map-spread-dir",
+      `module BU01\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let _x = (Array.map([n], fn(k) => { ..r, a: q + q }), 1)\n  99\n}\n`,
+      6,
+    ],
+    [
+      "c1222/v2-map-spread-pipe",
+      `module BU02\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let _x = ([n] |> Array.map(fn(k) => { ..r, a: q + q }), 1)\n  99\n}\n`,
+      6,
+    ],
+    [
+      "c1222/v2-map-if-spread",
+      `module BU03\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let _x = if n > 0 { Array.map([n], fn(k) => { ..r, a: q + q }) } else { [r] }\n  99\n}\n`,
+      6,
+    ],
+    // Opus V3 / Astra C83-8: qualified record variants.
+    [
+      "c1222/v3-qual-wr-sp-ok99",
+      `module BU04\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub type WrapR(a) = | WR { f: a }\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let _x = (WrapR.WR { f: { ..r, a: q + q } }, 1)\n  99\n}\n`,
+      6,
+    ],
+    [
+      "c1222/v3-qual-w-id-div0",
+      `module BU05\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub type W(a) = | Mk { x: a }\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { v: (q, 0) }\n  let _z: W({ v: (D, Int) }) = id(v: W.Mk { x: { ..r, v: (q + q, 1 / (n - n)) } })\n  1\n}\n`,
+      6,
+    ],
+    [
+      "c1222/v3-qual-wrapr-rc-oob",
+      `module BU06\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub struct RC { v: (D, Int) }\npub type WrapR(a) = | WR { val: a }\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _y: WrapR(RC) = id(v: WrapR.WR { val: RC { v: (q + q, 1 / (n - n)) } })\n  1\n}\n`,
+      6,
+    ],
+    // Opus V4: shared nullary `Z` in unannotated `if`.
+    [
+      "c1222/v4-if-b-mk-z",
+      `module BU07\nlevel L1\nrealm shared\npub type A = | Mk(Int) | Z\npub type B = | Mk(Int) | Z\nfn tb(b: B) -> Int = match b { Mk(x) => x, Z => 42, }\npub export fn main(n: Int) -> Int = {\n  let z = if n > 0 { B.Mk(n) } else { Z }\n  tb(b: z)\n}\n`,
+      -5,
+    ],
+    // Opus V5: all 5 annotated trap-order cases.
+    [
+      "c1222/v5-arr1-tup",
+      `module BU08\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _x: Array((D, Int)) = [(q + q, 1 / (n - n))]\n  1\n}\n`,
+      6,
+    ],
+    [
+      "c1222/v5-ret-rec-tup",
+      `module BU09\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\nfn f(n: Int) -> { p: (D, Int) } = {\n  let q = D.from_int(n)\n  { p: (q + q, 1 / (n - n)) }\n}\npub export fn main(n: Int) -> Int = {\n  let _r = f(n: n)\n  1\n}\n`,
+      6,
+    ],
+    [
+      "c1222/v5-arrget-rc",
+      `module BU10\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub struct RC { v: (D, Int) }\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _x: RC = Array.get([RC { v: (q + q, 1 / (n - n)) }], 0)\n  1\n}\n`,
+      6,
+    ],
+    [
+      "c1222/v5-fold-init",
+      `module BU11\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _x: (D, Int) = Array.fold([1], init: (q + q, 1 / (n - n)), step: fn(acc, x) => acc)\n  1\n}\n`,
+      6,
+    ],
+    [
+      "c1222/v5-slice-rc",
+      `module BU12\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub struct RC { v: (D, Int) }\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _x: Array(RC) = Array.slice([RC { v: (q + q, 1 / (n - n)) }], start: 0, end: 1)\n  1\n}\n`,
+      6,
+    ],
+    // Astra C83-4: `Array.get` domain check inside `Array.map` callback.
+    [
+      "c1222/c83-4-map-arrget-dir",
+      `module BU13\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { x: q }\n  let _z: Array({ x: D }) = Array.map([n], fn(i) => Array.get([{ ..r, x: q + q }, r], 1))\n  7\n}\n`,
+      6,
+    ],
+    [
+      "c1222/c83-4-map-arrget-pipe",
+      `module BU14\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { x: q }\n  let _z: Array({ x: D }) = Array.map([n], fn(i) => [{ ..r, x: q + q }, r] |> Array.get(1))\n  7\n}\n`,
+      6,
+    ],
+    // Astra C83-5: `Array.get` inside `hint_only` `id(v: if/match ...)`.
+    [
+      "c1222/c83-5-id-if-arrget",
+      `module BU15\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _z: D = id(v: if n > 0 { Array.get([q + q, q], 1) } else { q })\n  7\n}\n`,
+      6,
+    ],
+    [
+      "c1222/c83-5-id-match-arrget",
+      `module BU16\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _z: D = id(v: match n { 6 => Array.get([q + q, q], 1), _ => q, })\n  7\n}\n`,
+      6,
+    ],
+    // Astra C83-6: `if`/`match`/2nd array elem `RC` trap order (`DivByZero`).
+    [
+      "c1222/c83-6-if-rc-2nd",
+      `module BU17\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub struct RC { v: (D, Int) }\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _z = if n == 0 { RC { v: (q, n) } } else { RC { v: (q + q, 1 / (n - n)) } }\n  1\n}\n`,
+      6,
+    ],
+    [
+      "c1222/c83-6-match-rc-2nd",
+      `module BU18\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub struct RC { v: (D, Int) }\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _z = match n { 0 => RC { v: (q, n) }, _ => RC { v: (q + q, 1 / (n - n)) }, }\n  1\n}\n`,
+      6,
+    ],
+    [
+      "c1222/c83-6-arr-rc-2nd",
+      `module BU19\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub struct RC { v: (D, Int) }\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _z = [RC { v: (q, n) }, RC { v: (q + q, 1 / (n - n)) }]\n  1\n}\n`,
+      6,
+    ],
+    // Astra C83-7: piped `Array.slice` on `RC` array.
+    [
+      "c1222/c83-7-arr-slice-rc-pipe",
+      `module BU20\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub struct RC { v: (D, Int) }\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _x: Array(RC) = [RC { v: (q + q, 1 / (n - n)) }] |> Array.slice(start: 0, end: 1)\n  1\n}\n`,
+      6,
+    ],
+  ];
+  for (const [id, src, arg] of C84_3WAY) {
+    for (const specs of [false, true]) {
+      const tag = specs ? "specs" : "default";
+      add(`${id}-${tag}`, (b) => run3WayCase(b, `${id}-${tag}`, src, "main", [vInt(arg)], { isExport: true, specs }));
+    }
+  }
 
   return cases;
 }
