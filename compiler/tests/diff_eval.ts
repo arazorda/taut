@@ -381,7 +381,7 @@ function buildCases(): EvalCase[] {
       id: "tco/sum-50000",
       group: "tco",
       src: `module Tco.Sum
-level L3
+level L1
 realm shared
 
 pub fn sum_to(n: Int, acc: Int) -> Int = {
@@ -400,7 +400,7 @@ pub fn sum_to(n: Int, acc: Int) -> Int = {
       id: "tco/match-and-try-prop",
       group: "tco",
       src: `module Tco.Match
-level L3
+level L1
 realm shared
 
 pub error E =
@@ -776,7 +776,7 @@ pub fn run(x: Int) -> Int = {
       id: "tco/non-tail-sum-500-no-sigsegv",
       group: "tco",
       src: `module Tco.NonTail
-level L3
+level L1
 realm shared
 
 pub fn sum_nt(n: Int) -> Int = {

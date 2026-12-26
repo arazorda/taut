@@ -30,6 +30,8 @@ fn check_expr_inner(mut ctx: CheckCtx, expr_id: u32, expected: TypeId) -> TypeId
     // (`B21b`, matching Phase 0A `typecheck.ts:3495`).
     let cur_hint_only: bool = ctx.hint_only
     ctx.hint_only = false
+    let cur_ghost_stmt: bool = ctx.in_ghost_stmt
+    ctx.in_ghost_stmt = false
     let eidx_h: u64 = expr_id.to_u64()
     if eidx_h < ctx.expr_hint_only.len() {
         ctx.expr_hint_only[eidx_h] = cur_hint_only
@@ -64,8 +66,11 @@ fn check_expr_inner(mut ctx: CheckCtx, expr_id: u32, expected: TypeId) -> TypeId
         },
         taut_syntax.ExprKind.Paren { inner } => {
             let prev_ho_p: bool = ctx.hint_only
+            let prev_gs_p: bool = ctx.in_ghost_stmt
             ctx.hint_only = cur_hint_only
+            ctx.in_ghost_stmt = cur_ghost_stmt
             let r_p: TypeId = check_expr(mut ctx, inner, expected)
+            ctx.in_ghost_stmt = prev_gs_p
             ctx.hint_only = prev_ho_p
             r_p
         },
@@ -140,7 +145,11 @@ fn check_expr_inner(mut ctx: CheckCtx, expr_id: u32, expected: TypeId) -> TypeId
                 ctx.diag("ArityMismatch", sp, "Unexpected trailing block argument")
                 return TY_NEVER
             }
-            check_call_expr_ex(mut ctx, callee, args, sp, expected, cur_hint_only)
+            let prev_gs_c: bool = ctx.in_ghost_stmt
+            ctx.in_ghost_stmt = cur_ghost_stmt
+            let r_c: TypeId = check_call_expr_ex(mut ctx, callee, args, sp, expected, cur_hint_only)
+            ctx.in_ghost_stmt = prev_gs_c
+            r_c
         },
         taut_syntax.ExprKind.Await { target } => {
             let prev_aw: bool = ctx.in_await_target
@@ -221,6 +230,22 @@ fn check_expr_inner(mut ctx: CheckCtx, expr_id: u32, expected: TypeId) -> TypeId
                 },
             }
             TY_NEVER
+        },
+        taut_syntax.ExprKind.Assume { id, body } => {
+            let aid: u32 = ctx.env.assumes.len().to_u32()
+            ctx.env.assumes.push(AssumeInfo {
+                mod_idx: ctx.mod_idx,
+                name: id.clone(),
+                id: id.clone(),
+                is_decl: false,
+                is_pub: false,
+                line: sp.line,
+                col: sp.col,
+                body_expr: body,
+            })
+            ctx.env.modules[ctx.mod_idx.to_u64()].assume_ids.push(aid)
+            ctx.cur_fn_has_assume = true
+            check_expr(mut ctx, body, expected)
         },
         taut_syntax.ExprKind.Block { stmts, tail, is_view: _ } => {
             let prev_ho_b: bool = ctx.hint_only
@@ -474,6 +499,11 @@ fn check_fn_as_value(
     sp: taut_syntax.NodeSpan,
     expected: TypeId,
 ) -> TypeId {
+    let mlevel: taut_syntax.AssuranceLevel = ctx.env.modules[ctx.mod_idx.to_u64()].level
+    if finfo.in_recursive_scc && (mlevel == taut_syntax.AssuranceLevel.L2 || mlevel == taut_syntax.AssuranceLevel.L3) {
+        ctx.diag("RecursiveFnAsValueForbidden", sp, "Recursive function '${finfo.name}' cannot escape as a first-class value in L2/L3 modules")
+        return TY_NEVER
+    }
     if finfo.where_var_names.len() == 0u64 {
         return make_fn_type_from_info(mut ctx.env, finfo)
     }
@@ -3805,7 +3835,10 @@ fn check_block_expr(
                 }
             },
             taut_syntax.StmtKind.Expr { expr } => {
+                let prev_gs: bool = ctx.in_ghost_stmt
+                ctx.in_ghost_stmt = true
                 let _ = check_expr(mut ctx, expr, TypeId { raw: NO_TYPE })
+                ctx.in_ghost_stmt = prev_gs
             },
         }
         i = i + 1u32

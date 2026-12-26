@@ -732,15 +732,17 @@ fn parse_fn_decl(
     modifier: FnModifier,
     start_sp: NodeSpan,
 ) -> TopDecl fails { SyntaxDiag } {
-    let _ = p_expect(mut p, TokenKind.KwFn, "'fn'")?
-    let name: u32 = p_expect_ident(mut p, "function name")?
+    if modifier != FnModifier.ProofLaw {
+        let _ = p_expect(mut p, TokenKind.KwFn, "'fn'")?
+    }
+    let name: u32 = p_expect_ident(mut p, if modifier == FnModifier.ProofLaw { "law name" } else { "function name" })?
     let params: SliceRange = parse_fn_params(mut p, is_pub || is_export)?
     let ret_type: u32 = NO_ID
     let end_sp: NodeSpan = NodeSpan.from_tok(p_prev(p))
     if p_match(mut p, TokenKind.Arrow) {
         ret_type = p_parse_type(mut p)?
         end_sp = p.ast.types[ret_type.to_u64()].span
-    } else if is_pub || is_export {
+    } else if (is_pub || is_export) && modifier != FnModifier.ProofLaw {
         fail p_err_at(SyntaxCode.MissingTypeAnnotation, "Public function requires an explicit '-> ReturnType' signature", p_peek(p, 0i64))
     }
 
@@ -828,7 +830,7 @@ fn parse_fn_decl(
     if p_match(mut p, TokenKind.Eq) {
         body = p_parse_expr(mut p)?
         end_sp = p.ast.exprs[body.to_u64()].span
-    } else if modifier != FnModifier.Remote {
+    } else if modifier != FnModifier.Remote && modifier != FnModifier.ProofLaw {
         fail p_err_at(SyntaxCode.ExpectedToken, "Expected '=' and function body", p_peek(p, 0i64))
     }
 
@@ -991,10 +993,70 @@ fn parse_top_decl(mut p: Parser) -> TopDecl fails { SyntaxDiag } {
             let _ = p_advance(mut p)
             return parse_fn_decl(mut p, attrs, is_pub, true, FnModifier.Remote, start_sp)?
         }
+        if p_is_ctx(p, "machine", 0i64) {
+            let _ = p_advance(mut p)
+            let name: u32 = p_expect_upper(mut p, "machine name")?
+            let open: Token = p_expect(mut p, TokenKind.LBrace, "'{'")?
+            let state_ty: u32 = NO_ID
+            let msg_ty: u32 = NO_ID
+            let cmd_ty: u32 = NO_ID
+            let init_expr: u32 = NO_ID
+            let update_expr: u32 = NO_ID
+            let field_count: u64 = 0u64
+            let has_tc: bool = false
+            let first_sp: NodeSpan = NodeSpan.from_tok(open)
+            let last_sp: NodeSpan = first_sp
+            while !p_check(p, TokenKind.RBrace, 0i64) && !p_is_end(p) {
+                has_tc = false
+                let ftok: Token = p_expect(mut p, TokenKind.Ident, "machine field ('state', 'msg', 'cmd', 'init', 'update')")?
+                let fname: str = p_text(p, ftok).to_owned()
+                let fsp: NodeSpan = NodeSpan.from_tok(ftok)
+                if field_count == 0u64 { first_sp = fsp }
+                let _ = p_expect(mut p, TokenKind.Colon, "':'")?
+                let vsp: NodeSpan = fsp
+                if fname == "state" {
+                    if state_ty != NO_ID { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'state' field in machine declaration", ftok) }
+                    state_ty = p_parse_type(mut p)?
+                    vsp = p.ast.types[state_ty.to_u64()].span
+                } else if fname == "msg" {
+                    if msg_ty != NO_ID { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'msg' field in machine declaration", ftok) }
+                    msg_ty = p_parse_type(mut p)?
+                    vsp = p.ast.types[msg_ty.to_u64()].span
+                } else if fname == "cmd" {
+                    if cmd_ty != NO_ID { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'cmd' field in machine declaration", ftok) }
+                    cmd_ty = p_parse_type(mut p)?
+                    vsp = p.ast.types[cmd_ty.to_u64()].span
+                } else if fname == "init" {
+                    if init_expr != NO_ID { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'init' field in machine declaration", ftok) }
+                    init_expr = p_parse_expr(mut p)?
+                    vsp = p.ast.exprs[init_expr.to_u64()].span
+                } else if fname == "update" {
+                    if update_expr != NO_ID { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'update' field in machine declaration", ftok) }
+                    update_expr = p_parse_expr(mut p)?
+                    vsp = p.ast.exprs[update_expr.to_u64()].span
+                } else {
+                    fail p_err_at(SyntaxCode.UnexpectedToken, "Unknown machine field '${fname}' (expected 'state', 'msg', 'cmd', 'init', or 'update')", ftok)
+                }
+                last_sp = vsp
+                field_count = field_count + 1u64
+                if p_match(mut p, TokenKind.Comma) {
+                    has_tc = true
+                } else {
+                    break
+                }
+            }
+            let close: Token = p_expect(mut p, TokenKind.RBrace, "'}'")?
+            p_check_trailing_comma(mut p, "machine declaration", open, close, field_count, first_sp, last_sp, has_tc, false)?
+            return TopDecl.Machine(MachineDecl {
+                attrs, is_pub, is_export: true, name,
+                state_ty, msg_ty, cmd_ty, init_expr, update_expr,
+                span: NodeSpan.merge(start_sp, NodeSpan.from_tok(close)),
+            })
+        }
         if p_check(p, TokenKind.KwFn, 0i64) {
             return parse_fn_decl(mut p, attrs, is_pub, true, FnModifier.Fn, start_sp)?
         }
-        fail p_err_at(SyntaxCode.ExpectedToken, "Expected 'fn' after 'export'", p_peek(p, 0i64))
+        fail p_err_at(SyntaxCode.ExpectedToken, "Expected 'fn' or 'machine' after 'export'", p_peek(p, 0i64))
     }
 
     if p_is_ctx(p, "remote", 0i64) && p_check(p, TokenKind.KwFn, 1i64) {
@@ -1005,9 +1067,52 @@ fn parse_top_decl(mut p: Parser) -> TopDecl fails { SyntaxDiag } {
         let _ = p_advance(mut p)
         return parse_fn_decl(mut p, attrs, is_pub, false, FnModifier.Spec, start_sp)?
     }
+    if p_is_ctx(p, "proof", 0i64) && p_is_ctx(p, "law", 1i64) {
+        let _ = p_advance(mut p)
+        let _ = p_advance(mut p)
+        return parse_fn_decl(mut p, attrs, is_pub, false, FnModifier.ProofLaw, start_sp)?
+    }
     if p_is_ctx(p, "proof", 0i64) && p_check(p, TokenKind.KwFn, 1i64) {
         let _ = p_advance(mut p)
         return parse_fn_decl(mut p, attrs, is_pub, false, FnModifier.Proof, start_sp)?
+    }
+    if p_is_ctx(p, "assume", 0i64) && (p_check(p, TokenKind.Ident, 1i64) || p_check(p, TokenKind.UpperIdent, 1i64)) {
+        let _ = p_advance(mut p)
+        let name: u32 = p_expect_ident(mut p, "assume declaration name")?
+        let params: SliceRange = if p_check(p, TokenKind.LParen, 0i64) {
+            parse_fn_params(mut p, false)?
+        } else {
+            SliceRange.empty()
+        }
+        let ret_type: u32 = NO_ID
+        if p_match(mut p, TokenKind.Arrow) {
+            ret_type = p_parse_type(mut p)?
+        }
+        let req_ids: Vec<u32> = Vec.new()
+        let ens_ids: Vec<u32> = Vec.new()
+        loop {
+            if p_match(mut p, TokenKind.KwRequires) {
+                let e: u32 = p_parse_contract_expr(mut p)?
+                req_ids.push(e)
+            } else if p_match(mut p, TokenKind.KwEnsures) {
+                let e: u32 = p_parse_contract_expr(mut p)?
+                ens_ids.push(e)
+            } else {
+                break
+            }
+        }
+        if !p_match(mut p, TokenKind.Eq) && !p_match(mut p, TokenKind.Colon) {
+            fail p_err_at(SyntaxCode.ExpectedToken, "Expected '=' or ':' and assumption expression", p_peek(p, 0i64))
+        }
+        let body: u32 = p_parse_contract_expr(mut p)?
+        let end_sp: NodeSpan = p.ast.exprs[body.to_u64()].span
+        return TopDecl.Assume(AssumeDecl {
+            attrs, is_pub, name, params, ret_type,
+            req_clauses: p_push_id_slice(mut p, req_ids),
+            ens_clauses: p_push_id_slice(mut p, ens_ids),
+            body,
+            span: NodeSpan.merge(start_sp, end_sp),
+        })
     }
     if p_check(p, TokenKind.KwFn, 0i64) {
         return parse_fn_decl(mut p, attrs, is_pub, false, FnModifier.Fn, start_sp)?

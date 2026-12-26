@@ -1,0 +1,265 @@
+namespace taut_verify
+
+// Phase 2 Milestone 2.1 unit tests: SMT-LIB2 builder/serializer, persistent Z3 session,
+// and sound in-process Octagon/DBM prover cross-checked live against Z3.
+
+fn z3_query(id: view str, smt_body: view str, want_model: bool, rlimit: u64) -> Z3Query {
+    Z3Query { id: id.to_owned(), smt_body: smt_body.to_owned(), want_model, rlimit }
+}
+
+test "smt_serialize_and_escape" {
+    let p = SmtPool.new()
+    assert smt_safe_id("Billing.Invoice$$total") == "Billing_Invoice_total"
+    assert smt_escape_symbol("foo") == "foo"
+    assert smt_escape_symbol("foo.bar") == "|foo.bar|"
+    assert smt_escape_symbol("1abc") == "|1abc|"
+
+    let t = smt_bool(p, true)
+    let f = smt_bool(p, false)
+    assert serialize_expr(p, smt_not(mut p, t)) == "false"
+    assert serialize_expr(p, smt_not(mut p, smt_not(mut p, smt_sym(mut p, "x")))) == "x"
+
+    let xs: Vec<SmtExpr> = Vec.new()
+    xs.push(t)
+    xs.push(smt_sym(mut p, "a"))
+    xs.push(smt_and2(mut p, smt_sym(mut p, "b"), smt_sym(mut p, "c")))
+    assert serialize_expr(p, smt_and(mut p, xs.view_of())) == "(and a b c)"
+
+    let xs2: Vec<SmtExpr> = Vec.new()
+    xs2.push(f)
+    xs2.push(smt_sym(mut p, "a"))
+    assert serialize_expr(p, smt_or(mut p, xs2.view_of())) == "a"
+
+    let arr_sort = smt_array_sort(mut p, p.int_sort, p.int_sort)
+    assert serialize_sort(p, arr_sort) == "(Array Int Int)"
+
+    let neg7 = smt_int(mut p, -7i64)
+    assert serialize_expr(p, neg7) == "(- 7)"
+    assert serialize_expr(p, smt_bv32(mut p, -1i64)) == "(_ bv4294967295 32)"
+
+    let sel = smt_select(mut p, smt_store(mut p, smt_sym(mut p, "arr"), smt_int(mut p, 0i64), smt_int(mut p, 99i64)), smt_int(mut p, 0i64))
+    assert serialize_expr(p, sel) == "(select (store arr 0 99) 0)"
+
+    let fields: Vec<SmtDatatypeField> = Vec.new()
+    fields.push(SmtDatatypeField { name: "val", sort: p.int_sort })
+    let ctors: Vec<SmtDatatypeCtor> = Vec.new()
+    ctors.push(SmtDatatypeCtor { name: "Ok", fields })
+    ctors.push(SmtDatatypeCtor { name: "None", fields: Vec.new() })
+    let dt = smt_datatype("MyOpt", move ctors)
+    assert serialize_decl(p, dt) == "(declare-datatypes ((MyOpt 0)) (((Ok (val Int)) (None))))"
+
+    let script = SmtScript.new()
+    script.has_logic = true
+    script.logic = "QF_LIA"
+    script.has_rlimit = true
+    script.rlimit = 100000u64
+    script.decls.push(smt_declare_const("x", p.int_sort))
+    script.assertions.push(smt_eq(mut p, smt_sym(mut p, "x"), smt_int(mut p, 42i64)))
+    let s = serialize_script(p, script)
+    assert s.contains("(set-logic QF_LIA)")
+    assert s.contains("(set-option :random-seed 0)")
+    assert s.contains("(set-option :rlimit 100000)")
+    assert s.contains("(declare-const x Int)")
+    assert s.contains("(assert (= x 42))")
+}
+
+test "smt_trunc_and_rounding_vs_z3" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let sess = Z3Session.open(Z3SessionOptions.default())?
+        let p = SmtPool.new()
+
+        // Truncating div/rem: -7 / 3 == -2, -7 % 3 == -1, 7 / -3 == -2, 7 % -3 == 1
+        let d0 = smt_trunc_div(mut p, smt_int(mut p, -7i64), smt_int(mut p, 3i64), "__t0")
+        let r0 = smt_trunc_rem(mut p, smt_int(mut p, -7i64), smt_int(mut p, 3i64), "__r0")
+        let d1 = smt_trunc_div(mut p, smt_int(mut p, 7i64), smt_int(mut p, -3i64), "__t1")
+        let r1 = smt_trunc_rem(mut p, smt_int(mut p, 7i64), smt_int(mut p, -3i64), "__r1")
+
+        // Symbolic truncating div/rem
+        let dv = smt_trunc_div(mut p, smt_sym(mut p, "a"), smt_sym(mut p, "b"), "__tv")
+        let rv = smt_trunc_rem(mut p, smt_sym(mut p, "a"), smt_sym(mut p, "b"), "__rv")
+
+        // Rounding modes on ties: 5/2 -> HalfEven=2, Floor=2, Ceil=3, Trunc=2
+        //                         7/2 -> HalfEven=4, -5/2 -> HalfEven=-2, Floor=-3, Ceil=-2, Trunc=-2
+        let he5 = smt_div_round_const(mut p, smt_int(mut p, 5i64), 2i64, SmtRoundingMode.HalfEven, "__he5")
+        let he7 = smt_div_round_const(mut p, smt_int(mut p, 7i64), 2i64, SmtRoundingMode.HalfEven, "__he7")
+        let hen5 = smt_div_round_const(mut p, smt_int(mut p, -5i64), 2i64, SmtRoundingMode.HalfEven, "__hen5")
+        let fln5 = smt_div_round_const(mut p, smt_int(mut p, -5i64), 2i64, SmtRoundingMode.Floor, "__fln5")
+        let cln5 = smt_div_round_const(mut p, smt_int(mut p, -5i64), 2i64, SmtRoundingMode.Ceil, "__cln5")
+        let trn5 = smt_div_round_const(mut p, smt_int(mut p, -5i64), 2i64, SmtRoundingMode.Trunc, "__trn5")
+
+        let checks: Vec<SmtExpr> = Vec.new()
+        checks.push(smt_eq(mut p, d0, smt_int(mut p, -2i64)))
+        checks.push(smt_eq(mut p, r0, smt_int(mut p, -1i64)))
+        checks.push(smt_eq(mut p, d1, smt_int(mut p, -2i64)))
+        checks.push(smt_eq(mut p, r1, smt_int(mut p, 1i64)))
+        checks.push(smt_eq(mut p, dv, smt_int(mut p, -2i64)))
+        checks.push(smt_eq(mut p, rv, smt_int(mut p, -1i64)))
+        checks.push(smt_eq(mut p, he5, smt_int(mut p, 2i64)))
+        checks.push(smt_eq(mut p, he7, smt_int(mut p, 4i64)))
+        checks.push(smt_eq(mut p, hen5, smt_int(mut p, -2i64)))
+        checks.push(smt_eq(mut p, fln5, smt_int(mut p, -3i64)))
+        checks.push(smt_eq(mut p, cln5, smt_int(mut p, -2i64)))
+        checks.push(smt_eq(mut p, trn5, smt_int(mut p, -2i64)))
+
+        let neg_claim = smt_not(mut p, smt_and(mut p, checks.view_of()))
+        let sc = SmtScript.new()
+        sc.omit_options = true
+        sc.decls.push(smt_declare_const("a", p.int_sort))
+        sc.decls.push(smt_declare_const("b", p.int_sort))
+        sc.assertions.push(smt_eq(mut p, smt_sym(mut p, "a"), smt_int(mut p, -7i64)))
+        sc.assertions.push(smt_eq(mut p, smt_sym(mut p, "b"), smt_int(mut p, 3i64)))
+        sc.assertions.push(neg_claim)
+
+        let res = Z3Session.check(mut sess, z3_query("round_trunc", serialize_script(p, sc), false, 0u64))
+        assert res.status is Z3SatStatus.Unsat
+        Z3Session.close(move sess)
+    }
+}
+
+test "z3_session_unsat_sat_model_unknown_and_reset" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let ver = get_z3_version("")?
+        assert ver.contains("Z3 version")
+
+        let sess = Z3Session.open(Z3SessionOptions.default())?
+
+        // 1. unsat + poison state
+        let r1 = Z3Session.check(mut sess, z3_query("q1", "(declare-const x Int)\n(assert (= x 42))\n(assert (< x 10))", false, 0u64))
+        assert r1.status is Z3SatStatus.Unsat
+        assert !r1.has_model
+
+        // 2. (reset) isolation + sat with model parsing (incl. negative int & Bool & Array)
+        let r2 = Z3Session.check(
+            mut sess,
+            z3_query(
+                "q2",
+                "(declare-const x Int)\n(declare-const y Int)\n(declare-const flag Bool)\n(assert (= x 7))\n(assert (= y (- 5)))\n(assert flag)",
+                true,
+                0u64,
+            ),
+        )
+        assert r2.status is Z3SatStatus.Sat
+        assert r2.has_model
+        assert (r2.model.get_view("x") ?? "") == "7"
+        assert (r2.model.get_view("y") ?? "") == "(- 5)"
+        assert (r2.model.get_view("flag") ?? "") == "true"
+
+        // 3. Invalid SMT returns Error (never sat/unsat)
+        let r3 = Z3Session.check(mut sess, z3_query("q3", "(assert (not-a-real-op 1 2))", false, 0u64))
+        assert r3.status is Z3SatStatus.Error
+        assert r3.error_message.len() > 0u64
+
+        // 4. Tiny rlimit yields Unknown on non-trivial integer constraint
+        let r4 = Z3Session.check(
+            mut sess,
+            z3_query(
+                "q4",
+                "(declare-const a Int)\n(declare-const b Int)\n(declare-const c Int)\n(assert (> a 10))\n(assert (> b 10))\n(assert (> c 10))\n(assert (= (+ (* a a a) (* b b b)) (* c c c)))",
+                false,
+                1u64,
+            ),
+        )
+        assert r4.status is Z3SatStatus.Unknown
+
+        Z3Session.close(move sess)
+
+        // Direct model parser check with Array sort and |quoted| symbol with spaces
+        let m = parse_z3_model("(model\n  (define-fun arr () (Array Int Int) ((as const (Array Int Int)) 0))\n  (define-fun |quoted sym| () |Sort (with parens)| 99)\n  (define-fun k () Int (- 12))\n)")
+        assert (m.get_view("k") ?? "") == "(- 12)"
+        assert (m.get_view("arr") ?? "").contains("const")
+        assert (m.get_view("|quoted sym|") ?? "") == "99"
+    }
+}
+
+test "z3_batch_20_queries_fast" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let qs: Vec<Z3Query> = Vec.new()
+        let i: i64 = 0i64
+        while i < 20i64 {
+            let body = "(declare-const x Int)\n(assert (= x ${i}))\n(assert (not (= x ${i})))"
+            qs.push(z3_query("b_${i}", body, false, 0u64))
+            i = i + 1i64
+        }
+        let t0 = std.sys.Clock.now()
+        let results = run_z3_queries(qs.view_of(), Z3SessionOptions.default())?
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
+        assert results.len() == 20u64
+        let j: u64 = 0u64
+        while j < results.len() {
+            assert results[j].status is Z3SatStatus.Unsat
+            j = j + 1u64
+        }
+        assert elapsed_ms < 200u64
+    }
+}
+
+test "octagon_bounds_conservation_and_overflow_soundness" {
+    // 1. x == y + 3, 0 <= y <= 10 => 3 <= x <= 13
+    let o = Octagon.new(2u32)
+    o.add_ge_const(1u32, 0i64)
+    o.add_le_const(1u32, 10i64)
+    o.add_eq_add_const(0u32, 1u32, 3i64)
+    assert o.check_bound(0u32, 3i64, 13i64) is OctResult.Proved
+    assert o.check_bound(0u32, 4i64, 13i64) is OctResult.Unknown
+    assert o.check_le(0u32, 1u32, 3i64) is OctResult.Proved
+    assert o.check_le(0u32, 1u32, 2i64) is OctResult.Unknown
+
+    // 2. Miné strengthening with negative odd sum: x + y <= -3, x - y <= 0 => 2*x <= -3 => x <= -2
+    let o2 = Octagon.new(2u32)
+    o2.add_add_le(0u32, 1u32, -3i64)
+    o2.add_sub_le(0u32, 1u32, 0i64)
+    assert o2.check_le_const(0u32, -2i64) is OctResult.Proved
+    assert o2.check_le_const(0u32, -3i64) is OctResult.Unknown
+
+    // 3. Conservation: a >= 0, b >= 0, a + b <= 100 => a <= 100, b <= 100
+    let o3 = Octagon.new(2u32)
+    o3.add_ge_const(0u32, 0i64)
+    o3.add_ge_const(1u32, 0i64)
+    o3.add_add_le(0u32, 1u32, 100i64)
+    assert o3.check_bound(0u32, 0i64, 100i64) is OctResult.Proved
+    assert o3.check_bound(1u32, 0i64, 100i64) is OctResult.Proved
+    assert o3.check_le_const(0u32, 99i64) is OctResult.Unknown
+
+    // 4. Overflow safety: i64::MAX / i64::MIN never trap and never falsely prove
+    let o4 = Octagon.new(2u32)
+    o4.add_le_const(0u32, 9223372036854775807i64)
+    o4.add_ge_const(0u32, -9223372036854775807i64 - 1i64)
+    assert o4.check_le_const(0u32, 0i64) is OctResult.Unknown
+    assert o4.check_ge_const(0u32, 0i64) is OctResult.Unknown
+    assert !o4.is_unsat()
+
+    // 5. Contradiction: x <= 5 && x >= 6 => unsat => vacuously Proved
+    let o5 = Octagon.new(1u32)
+    o5.add_le_const(0u32, 5i64)
+    o5.add_ge_const(0u32, 6i64)
+    assert o5.is_unsat()
+    assert o5.check_le_const(0u32, 0i64) is OctResult.Proved
+}
+
+test "octagon_cross_check_against_z3" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let o = Octagon.new(3u32)
+        // x0 >= 0, x1 >= 0, x0 + x1 <= 50, x2 == x0 + 5
+        o.add_ge_const(0u32, 0i64)
+        o.add_ge_const(1u32, 0i64)
+        o.add_add_le(0u32, 1u32, 50i64)
+        o.add_eq_add_const(2u32, 0u32, 5i64)
+
+        let proved_hi = o.check_le_const(2u32, 55i64)
+        let refutable_hi = o.check_le_const(2u32, 54i64)
+        let proved_diff = o.check_le(2u32, 0u32, 5i64)
+        assert proved_hi is OctResult.Proved
+        assert refutable_hi is OctResult.Unknown
+        assert proved_diff is OctResult.Proved
+
+        let sess = Z3Session.open(Z3SessionOptions.default())?
+        let base = "(declare-const x0 Int)\n(declare-const x1 Int)\n(declare-const x2 Int)\n(assert (>= x0 0))\n(assert (>= x1 0))\n(assert (<= (+ x0 x1) 50))\n(assert (= x2 (+ x0 5)))\n"
+        let r_hi = Z3Session.check(mut sess, z3_query("oct_hi", "${base}(assert (not (<= x2 55)))", false, 0u64))
+        let r_ref = Z3Session.check(mut sess, z3_query("oct_ref", "${base}(assert (not (<= x2 54)))", true, 0u64))
+        let r_diff = Z3Session.check(mut sess, z3_query("oct_diff", "${base}(assert (not (<= (- x2 x0) 5)))", false, 0u64))
+        assert r_hi.status is Z3SatStatus.Unsat
+        assert r_ref.status is Z3SatStatus.Sat
+        assert r_diff.status is Z3SatStatus.Unsat
+        Z3Session.close(move sess)
+    }
+}

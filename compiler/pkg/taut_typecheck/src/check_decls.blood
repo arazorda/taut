@@ -628,6 +628,7 @@ fn collect_expr_refs(
         taut_syntax.ExprKind.Await { target } => collect_expr_refs(ast, target, mut refs),
         taut_syntax.ExprKind.TryProp { target } => collect_expr_refs(ast, target, mut refs),
         taut_syntax.ExprKind.Fail { error } => collect_expr_refs(ast, error, mut refs),
+        taut_syntax.ExprKind.Assume { body, .. } => collect_expr_refs(ast, body, mut refs),
         taut_syntax.ExprKind.Block { stmts, tail, is_view: _ } => {
             let i: u32 = 0u32
             while i < stmts.len {
@@ -1409,6 +1410,16 @@ pub fn check_files_decls_reuse_asts(
                     let qname: str = "${rm.name}.${name}"
                     let def: DefId = env.pool.register_def(qname)
                     let idx: u32 = env.fns.len().to_u32()
+                    let is_proof_law: bool = f.modifier == taut_syntax.FnModifier.ProofLaw
+                    let is_proof: bool = f.modifier == taut_syntax.FnModifier.Proof
+                    let is_spec: bool = f.modifier == taut_syntax.FnModifier.Spec || is_proof || is_proof_law
+                    let unspec_names: Vec<str> = Vec.with_capacity(f.unspecified.len.to_u64())
+                    let ui0: u32 = 0u32
+                    while ui0 < f.unspecified.len {
+                        let uid: u32 = ast.id_pool[(f.unspecified.start + ui0).to_u64()]
+                        unspec_names.push(ast.idents[uid.to_u64()].name.clone())
+                        ui0 = ui0 + 1u32
+                    }
                     env.fns.push(FnInfo {
                         def,
                         mod_idx,
@@ -1416,7 +1427,9 @@ pub fn check_files_decls_reuse_asts(
                         is_pub: f.is_pub,
                         is_export: f.is_export,
                         is_commutative: has_attr(ast, f.attrs, "commutative"),
-                        is_spec: f.modifier == taut_syntax.FnModifier.Spec || f.modifier == taut_syntax.FnModifier.Proof,
+                        is_spec,
+                        is_proof,
+                        is_proof_law,
                         has_requires: f.req_clauses.len > 0u32,
                         param_names: Vec.new(),
                         param_positional: Vec.new(),
@@ -1428,6 +1441,10 @@ pub fn check_files_decls_reuse_asts(
                         where_var_names: Vec.new(),
                         where_bits: Vec.new(),
                         has_ensures: f.ens_clauses.len > 0u32,
+                        decreases_expr: f.decreases,
+                        unspecified_fields: unspec_names,
+                        in_recursive_scc: false,
+                        has_assume: false,
                         body_expr: f.body,
                     })
                     env.modules[mod_idx.to_u64()].fn_ids.push(idx)
@@ -1448,6 +1465,8 @@ pub fn check_files_decls_reuse_asts(
                         is_export: false,
                         is_commutative: false,
                         is_spec: false,
+                        is_proof: false,
+                        is_proof_law: false,
                         has_requires: false,
                         param_names: Vec.new(),
                         param_positional: Vec.new(),
@@ -1459,6 +1478,10 @@ pub fn check_files_decls_reuse_asts(
                         where_var_names: Vec.new(),
                         where_bits: Vec.new(),
                         has_ensures: false,
+                        decreases_expr: taut_syntax.NO_ID,
+                        unspecified_fields: Vec.new(),
+                        in_recursive_scc: false,
+                        has_assume: false,
                         body_expr: taut_syntax.NO_ID,
                     })
                     env.modules[mod_idx.to_u64()].fn_ids.push(idx)
@@ -1484,6 +1507,18 @@ pub fn check_files_decls_reuse_asts(
                     env.modules[mod_idx.to_u64()].name_to_kind.insert(name.to_owned(), DECL_KIND_LET)
                     env.modules[mod_idx.to_u64()].name_to_idx.insert(name.to_owned(), idx)
                     env.modules[mod_idx.to_u64()].name_to_pub.insert(name.to_owned(), l.is_pub)
+                },
+                taut_syntax.TopDecl.Assume(a) => {
+                    let name: view str = ast.idents[a.name.to_u64()].name
+                    env.modules[mod_idx.to_u64()].name_to_kind.insert(name.to_owned(), DECL_KIND_ASSUME)
+                    env.modules[mod_idx.to_u64()].name_to_idx.insert(name.to_owned(), env.assumes.len().to_u32())
+                    env.modules[mod_idx.to_u64()].name_to_pub.insert(name.to_owned(), a.is_pub)
+                },
+                taut_syntax.TopDecl.Machine(mc) => {
+                    let name: view str = ast.idents[mc.name.to_u64()].name
+                    env.modules[mod_idx.to_u64()].name_to_kind.insert(name.to_owned(), DECL_KIND_MACHINE)
+                    env.modules[mod_idx.to_u64()].name_to_idx.insert(name.to_owned(), env.machines.len().to_u32())
+                    env.modules[mod_idx.to_u64()].name_to_pub.insert(name.to_owned(), mc.is_pub)
                 },
                 _ => {},
             }
@@ -1780,10 +1815,12 @@ pub fn check_files_decls_reuse_asts(
                 taut_syntax.TopDecl.Fn(f) => {
                     validate_version_attr(mut env, ast, f.attrs, mpath)
                     let fname: view str = ast.idents[f.name.to_u64()].name
-                    if (f.modifier == taut_syntax.FnModifier.Spec || f.modifier == taut_syntax.FnModifier.Proof)
+                    if (f.modifier == taut_syntax.FnModifier.Spec
+                        || f.modifier == taut_syntax.FnModifier.Proof
+                        || f.modifier == taut_syntax.FnModifier.ProofLaw)
                         && (f.uses.len > 0u32 || f.fails.len > 0u32)
                     {
-                        env.push_diag("ImpureContractExpr", mpath, f.span.line, f.span.col, "spec/proof fn '${fname}' must be pure (uses {}) and infallible (fails {})")
+                        env.push_diag("ImpureContractExpr", mpath, f.span.line, f.span.col, "spec/proof fn or law '${fname}' must be pure (uses {}) and infallible (fails {})")
                     }
                     if fname == "outcome" && f.ens_clauses.len > 0u32 {
                         env.push_diag("VariableShadowingForbidden", mpath, f.span.line, f.span.col, "Top-level declaration 'outcome' conflicts with 'outcome' binding inside 'ensures' clause")
@@ -1860,7 +1897,7 @@ pub fn check_files_decls_reuse_asts(
                         }
                     }
                     let rty: TypeId = if f.ret_type == taut_syntax.NO_ID {
-                        TY_UNIT
+                        if f.modifier == taut_syntax.FnModifier.ProofLaw { TY_BOOL } else { TY_UNIT }
                     } else {
                         resolve_type_node(mut env, ast, mod_idx, mpath, f.ret_type, mut tps, mut tvars, true)
                     }
@@ -2025,6 +2062,8 @@ pub fn check_files_decls_reuse_asts(
             di = di + 1u64
         }
         check_top_level_lets_order(mut env, mod_idx, ast)
+        check_strict_positivity_module(mut env, mod_idx)
+        check_unified_termination_graph(mut env, mod_idx, ast)
         mi = mi + 1u64
     }
     (env, asts, path_to_ast)

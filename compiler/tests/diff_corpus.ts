@@ -40,6 +40,18 @@ const PHASE1_EXT_ALLOWLIST = new Set<string>([
   "typecheck.test.ts:2148", // Phase 1 supports `remote fn`; Phase 0A rejects as UnsupportedDeclaration.
 ]);
 
+// Intentional Phase 2 (SPEC §4.2) enforcement: L2/L3 recursive functions require `decreases`.
+// Frozen Phase 0A accepted these snippets without termination checks; allow ONLY `MissingDecreases`.
+const PHASE2_L2_DECREASES_ALLOWLIST = new Set<string>([
+  "typecheck.test.ts:2189",
+  "interpreter.test.ts:1331",
+  "interpreter.test.ts:1349",
+  "interpreter.test.ts:1363",
+  "interpreter.test.ts:1444",
+  "interpreter.test.ts:1852",
+  "interpreter.test.ts:1998",
+]);
+
 interface CorpusItem {
   id: string;
   origin: string;
@@ -633,14 +645,22 @@ function main(): void {
           tcCounts.Agree++;
         }
       } else if (oracleTcOk !== null && !tcRes.ok) {
-        const d0 = tcRes.diagnostics[0];
-        tcCounts.FalseReject++;
-        recordSample(
-          "typecheck",
-          "FalseReject",
-          item.origin,
-          `oracle=ok tautc=${d0?.code ?? "?"} (${d0?.line}:${d0?.col}): ${d0?.message ?? ""}`,
-        );
+        if (
+          PHASE2_L2_DECREASES_ALLOWLIST.has(item.origin) &&
+          tcRes.diagnostics.length > 0 &&
+          tcRes.diagnostics.every((d) => d.code === "MissingDecreases")
+        ) {
+          tcCounts.Agree++;
+        } else {
+          const d0 = tcRes.diagnostics[0];
+          tcCounts.FalseReject++;
+          recordSample(
+            "typecheck",
+            "FalseReject",
+            item.origin,
+            `oracle=ok tautc=${d0?.code ?? "?"} (${d0?.line}:${d0?.col}): ${d0?.message ?? ""}`,
+          );
+        }
       } else if (oracleTcErr !== null && tcRes.ok) {
         tcCounts.UnsoundAccept++;
         recordSample(

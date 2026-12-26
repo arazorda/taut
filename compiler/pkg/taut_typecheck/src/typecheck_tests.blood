@@ -1409,3 +1409,136 @@ test "Commit 50 Blocker 4/5/6: NO_TYPE safe kind, Ord alignment, qualified ctors
     assert r_ts.diagnostics.len() >= 1u64
     assert r_ts.diagnostics[0].code == "PatternTypeMismatch"
 }
+
+fn tc_check_one(src: view str) -> TypecheckResult {
+    let lines: [u8] = src
+    let i: u64 = 7u64 // skip "module "
+    let out = std.bytes.Bytes.new()
+    out.push_str("src/")
+    while i < lines.len() && lines[i] != 10u8 && lines[i] != 32u8 {
+        if lines[i] == 46u8 {
+            out.push_byte(47u8)
+        } else {
+            out.push_byte(lines[i])
+        }
+        i = i + 1u64
+    }
+    out.push_str(".tt")
+    let path: str = try { out.to_str()? } catch { std.Malformed { .. } => "src/Main.tt" }
+    let paths: Vec<str> = Vec.new()
+    paths.push(path)
+    let contents: Vec<str> = Vec.new()
+    contents.push(src.to_owned())
+    check_files(paths, contents)
+}
+
+fn tc_has_diag(res: TypecheckResult, code: view str) -> bool {
+    let i: u64 = 0u64
+    while i < res.env.diagnostics.len() {
+        if res.env.diagnostics[i].code == code { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+test "phase 2 M2.2: spec/proof/law purity, runtime ban, use_lemma, and assume TCB" {
+    // 1. Valid spec fn, proof fn, proof law, use_lemma in contract & L3 ghost stmt, assume decl/expr
+    let ok_src = "module P2.Valid\nlevel L3\nrealm shared\n\npub spec fn is_pos(x: Int) -> Bool = x > 0\n\npub proof law comm(a: Int, b: Int)\n  ensures a + b == b + a\n\npub proof fn lemma_pos(x: Int) -> ()\n  requires is_pos(x: x)\n  ensures x >= 1\n= {\n  use_lemma(comm, a: x, b: 1)\n}\n\npub assume ext_axiom(x: Int) -> Bool = x >= 0\n\npub fn compute(x: Int) -> Int\n  requires is_pos(x: x)\n  ensures match outcome { Ok(r) => r == x, Fail(_) => false }\n= {\n  use_lemma(lemma_pos, x: x)\n  use_lemma(comm(a: x, b: 0))\n  assume(\"tcb-1\") x\n}\n"
+    let r_ok = tc_check_one(ok_src)
+    assert r_ok.env.diagnostics.len() == 0u64
+    assert r_ok.env.assumes.len() == 2u64
+    let fi: u64 = 0u64
+    let saw_compute_assume: bool = false
+    let saw_law: bool = false
+    while fi < r_ok.env.fns.len() {
+        if r_ok.env.fns[fi].name == "compute" && r_ok.env.fns[fi].has_assume {
+            saw_compute_assume = true
+        }
+        if r_ok.env.fns[fi].name == "comm" && r_ok.env.fns[fi].is_proof_law {
+            saw_law = true
+        }
+        fi = fi + 1u64
+    }
+    assert saw_compute_assume
+    assert saw_law
+
+    // 2. Impure proof law rejected
+    let r_imp = tc_check_one("module P2.Imp\nlevel L3\nrealm shared\npub proof law bad_law(x: Int)\n  uses { Clock }\n  ensures x == x\n")
+    assert tc_has_diag(r_imp, "ImpureContractExpr")
+
+    // 3. Direct runtime call to spec fn rejected
+    let r_rt = tc_check_one("module P2.Rt\nlevel L3\nrealm shared\nspec fn s(x: Int) -> Int = x + 1\npub fn f(x: Int) -> Int = s(x: x)\n")
+    assert tc_has_diag(r_rt, "ContractOnlyBuiltin")
+
+    // 4. use_lemma in non-statement runtime expression rejected
+    let r_ul_expr = tc_check_one("module P2.UlExpr\nlevel L3\nrealm shared\npub proof law l(x: Int)\n  ensures x == x\npub fn id(u: ()) -> Int = 1\npub fn f(x: Int) -> Int = {\n  id(u: use_lemma(l, x: x))\n}\n")
+    assert tc_has_diag(r_ul_expr, "ContractOnlyBuiltin")
+
+    // 5. use_lemma in L1 module rejected
+    let r_ul_l1 = tc_check_one("module P2.UlL1\nlevel L1\nrealm shared\npub proof law l(x: Int)\n  ensures x == x\npub fn f(x: Int) -> Int = {\n  use_lemma(l, x: x)\n  x\n}\n")
+    assert tc_has_diag(r_ul_l1, "ContractOnlyBuiltin")
+}
+
+test "phase 2 M2.2: decreases, unified termination SCCs, and escaping recursive fn" {
+    // 1. Valid decreases types: Int, Tuple, Domain, ADT
+    let ok_dec = tc_check_one("module P2.DecOk\nlevel L3\nrealm shared\npub domain Nat = Int in 0..=100\npub fn down(n: Nat) -> Int\n  decreases n\n= {\n  if n <= 0 { 0 } else { down(n: n - 1) }\n}\npub fn ack(m: Int, n: Int) -> Int\n  decreases (m, n)\n= {\n  if m <= 0 { n + 1 } else if n <= 0 { ack(m: m - 1, n: 1) } else { ack(m: m - 1, n: ack(m: m, n: n - 1)) }\n}\n")
+    assert ok_dec.env.diagnostics.len() == 0u64
+    assert ok_dec.env.tot_sccs.len() == 2u64
+
+    // 2. Invalid decreases type (Bool / Text / Float64 / Decimal53)
+    assert tc_has_diag(tc_check_one("module P2.DecB\nlevel L3\nrealm shared\npub fn f(b: Bool) -> Int decreases b = 0\n"), "InvalidDecreasesType")
+    assert tc_has_diag(tc_check_one("module P2.DecT\nlevel L3\nrealm shared\npub fn f(s: Text) -> Int decreases s = 0\n"), "InvalidDecreasesType")
+    assert tc_has_diag(tc_check_one("module P2.DecF\nlevel L3\nrealm shared\npub fn f(x: Float64) -> Int decreases x = 0\n"), "InvalidDecreasesType")
+
+    // 3. Cyclic spec fn without decreases rejected (even in L1!)
+    assert tc_has_diag(tc_check_one("module P2.SpecCyc\nlevel L1\nrealm shared\nspec fn bad(x: Int) -> Int = bad(x: x) + 1\n"), "MissingDecreases")
+
+    // 4. Mutual proof law cycle without decreases rejected
+    assert tc_has_diag(tc_check_one("module P2.LawCyc\nlevel L3\nrealm shared\nproof law a(x: Int) ensures b(x: x)\nproof law b(x: Int) ensures a(x: x)\n"), "MissingDecreases")
+
+    // 5. Recursive fn in L3 without decreases rejected
+    assert tc_has_diag(tc_check_one("module P2.FnCyc\nlevel L3\nrealm shared\npub fn loop(n: Int) -> Int = loop(n: n)\n"), "MissingDecreases")
+
+    // 6. Self-cycle via use_lemma rejected
+    assert tc_has_diag(tc_check_one("module P2.LemmaCyc\nlevel L3\nrealm shared\nproof fn p(n: Int) = {\n  use_lemma(p, n: n)\n}\n"), "MissingDecreases")
+
+    // 7. Escaping recursive Tot fn as value in L3 rejected
+    assert tc_has_diag(tc_check_one("module P2.Esc\nlevel L3\nrealm shared\npub fn f(n: Int) -> Int decreases n = {\n  if n <= 0 { 0 } else { f(n: n - 1) }\n}\npub fn g() -> fn(Int) -> Int = f\n"), "RecursiveFnAsValueForbidden")
+}
+
+test "phase 2 M2.2: strict positivity (negative recursion ban)" {
+    // 1. Direct negative recursion on ADT
+    assert tc_has_diag(tc_check_one("module P2.Neg1\nlevel L3\nrealm shared\npub type Bad = | Mk(fn(Bad) -> Int)\n"), "NegativeRecursion")
+    // 2. Double-negative (still non-strictly-positive!)
+    assert tc_has_diag(tc_check_one("module P2.Neg2\nlevel L3\nrealm shared\npub type Bad = | Mk(fn(fn(Bad) -> Int) -> Int)\n"), "NegativeRecursion")
+    // 3. Mutual negative recursion
+    assert tc_has_diag(tc_check_one("module P2.Neg3\nlevel L3\nrealm shared\npub type A = | MA(B)\npub type B = | MB(fn(A) -> Int)\n"), "NegativeRecursion")
+    // 4. Generic wrapper negative recursion
+    assert tc_has_diag(tc_check_one("module P2.Neg4\nlevel L3\nrealm shared\npub type Wrap(a) = | W(fn(a) -> Int)\npub type Bad = | B(Wrap(Bad))\n"), "NegativeRecursion")
+    // 5. Struct negative recursion
+    assert tc_has_diag(tc_check_one("module P2.Neg5\nlevel L3\nrealm shared\npub struct BadS {\n  f: fn(BadS) -> Int,\n}\n"), "NegativeRecursion")
+    // 6. Strictly positive types accepted
+    let r_pos = tc_check_one("module P2.Pos\nlevel L3\nrealm shared\npub type Tree = | Leaf(Int) | Node(Tree, Tree)\npub type Cont = | Done | Next(fn(Int) -> Cont)\npub type Good(a) = | G(fn(Int) -> a)\npub type WrapGood = | WG(Good(WrapGood))\n")
+    assert r_pos.env.diagnostics.len() == 0u64
+}
+
+test "phase 2 M2.2: pub export machine and unspecified field validation" {
+    // 1. Valid pub export machine
+    let m_ok = tc_check_one("module P2.MachOk\nlevel L3\nrealm shared\npub struct State {\n  n: Int,\n}\npub type Msg = | Inc\npub type Cmd = | Noop\npub fn init() -> State = State { n: 0 }\npub fn update(s: State, m: Msg) -> (State, Array(Cmd)) = {\n  match m {\n    Inc => (State { n: s.n + 1 }, []),\n  }\n}\npub export machine Counter {\n  state: State,\n  msg: Msg,\n  cmd: Cmd,\n  init: init,\n  update: update,\n}\n")
+    assert m_ok.env.diagnostics.len() == 0u64
+    assert m_ok.env.machines.len() == 1u64
+
+    // 2. Machine missing field rejected
+    assert tc_has_diag(tc_check_one("module P2.MachMiss\nlevel L3\nrealm shared\npub type S = | A\npub type M = | B\npub type C = | D\npub fn i() -> S = A\npub export machine Bad {\n  state: S,\n  msg: M,\n  cmd: C,\n  init: i,\n}\n"), "InvalidMachineDecl")
+
+    // 3. Machine with impure update rejected
+    assert tc_has_diag(tc_check_one("module P2.MachImp\nlevel L3\nrealm server\npub type S = | A\npub type M = | B\npub type C = | D\npub fn i() -> S = A\npub fn u(s: S, m: M) -> (S, Array(C)) uses { Clock } = (s, [])\npub export machine Bad {\n  state: S,\n  msg: M,\n  cmd: C,\n  init: i,\n  update: u,\n}\n"), "InvalidMachineDecl")
+
+    // 4. unspecified valid struct field accepted, invalid rejected
+    let u_ok = tc_check_one("module P2.UnspecOk\nlevel L3\nrealm shared\npub struct Out {\n  val: Int,\n  trace_id: Text,\n}\npub fn f(x: Int) -> Out\n  unspecified trace_id\n= Out { val: x, trace_id: \"t\" }\n")
+    assert u_ok.env.diagnostics.len() == 0u64
+    let u_bad = tc_check_one("module P2.UnspecBad\nlevel L3\nrealm shared\npub struct Out {\n  val: Int,\n}\npub fn f(x: Int) -> Out\n  unspecified missing_field\n= Out { val: x }\n")
+    assert tc_has_diag(u_bad, "InvalidUnspecifiedField")
+    let u_scalar = tc_check_one("module P2.UnspecScalar\nlevel L3\nrealm shared\npub fn f(x: Int) -> Int\n  unspecified trace_id\n= x\n")
+    assert tc_has_diag(u_scalar, "InvalidUnspecifiedField")
+}

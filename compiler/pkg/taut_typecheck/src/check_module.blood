@@ -58,8 +58,11 @@ pub struct CheckCtx {
     pub builder_elem_tys: std.Map<u32, u32>,
     pub builder_strong_elem_regs: std.Set<u32>,
     pub in_contract: bool,
+    pub in_ghost_stmt: bool,
+    pub cur_fn_has_assume: bool,
     pub in_ensures: bool,
     pub in_invariant: bool,
+    pub cur_fn_idx: u32,
     pub in_try_prop: bool,
     pub in_try_catch: bool,
     pub collect_try_errors: bool,
@@ -1653,8 +1656,11 @@ pub fn check_files_reuse_asts(
             builder_elem_tys: std.Map.new(),
             builder_strong_elem_regs: std.Set.new(),
             in_contract: false,
+            in_ghost_stmt: false,
+            cur_fn_has_assume: false,
             in_ensures: false,
             in_invariant: false,
+            cur_fn_idx: NO_DEF,
             in_try_prop: false,
             in_try_catch: false,
             collect_try_errors: false,
@@ -1702,6 +1708,8 @@ pub fn check_files_reuse_asts(
         }
         // Check all decl invariants, top-level `let`s, and `fn` bodies in this module.
         check_module_bodies(mut ctx)
+        // Emit `MissingDecreases` after body checking so body errors (e.g. `TypeMismatch`) are never preempted.
+        report_missing_decreases(mut ctx.env, ctx.mod_idx, ctx.ast)
         // Resolve any inference TypeVars recorded in `expr_types`.
         let r_i: u64 = 0u64
         while r_i < ctx.expr_types.len() {
@@ -1939,6 +1947,12 @@ fn check_module_bodies(mut ctx: CheckCtx) {
             taut_syntax.TopDecl.Fn(f) => {
                 check_fn_decl(mut ctx, f)
             },
+            taut_syntax.TopDecl.Assume(a) => {
+                check_assume_decl(mut ctx, a)
+            },
+            taut_syntax.TopDecl.Machine(mc) => {
+                check_machine_decl(mut ctx, mc)
+            },
             _ => {},
         }
         di = di + 1u64
@@ -1952,6 +1966,8 @@ fn check_fn_decl(mut ctx: CheckCtx, f: taut_syntax.FnDecl) {
         Option.None => return,
     }
     let finfo: FnInfo = ctx.env.fns[fidx]
+    ctx.cur_fn_idx = fidx.to_u32()
+    ctx.cur_fn_has_assume = false
     ctx.current_fn_name = fname.clone()
     ctx.current_fails = finfo.fails_names
     ctx.current_fails_defs = finfo.fails_defs
@@ -2076,15 +2092,28 @@ fn check_fn_decl(mut ctx: CheckCtx, f: taut_syntax.FnDecl) {
         ctx.outcome_err_ty = TypeId { raw: NO_TYPE }
     }
 
-    // Check executable body.
+    // Check `decreases` & `unspecified` clauses.
+    check_decreases_and_unspecified(mut ctx, f, finfo.ret_type)
+
+    // Check executable body (spec/proof/law bodies run in contract mode).
     if f.body != taut_syntax.NO_ID {
+        let is_contract_fn: bool = finfo.is_spec || finfo.is_proof || finfo.is_proof_law
+        let prev_ic_body: bool = ctx.in_contract
+        if is_contract_fn {
+            ctx.in_contract = true
+        }
         let bty: TypeId = check_expr(mut ctx, f.body, finfo.ret_type)
         if ctx.has_ret_ty {
             let _ = ctx.check_assign(finfo.ret_type, bty, ctx.ast.exprs[f.body.to_u64()].span, "return")
         }
+        ctx.in_contract = prev_ic_body
+    }
+    if ctx.cur_fn_has_assume {
+        ctx.env.fns[fidx].has_assume = true
     }
 
     ctx.pop_scope()
+    ctx.cur_fn_idx = NO_DEF
     ctx.current_fn_name = ""
     ctx.current_uses = Vec.new()
     ctx.current_fails = Vec.new()

@@ -902,7 +902,7 @@ pub fn rec(p: ArrayBuilder(fn() -> ()), x: fn() -> (), go: Bool) -> () = {
     ()
   }
 }
-`),
+`, "module Test.Mod\nlevel L1\nrealm shared\n"),
     { ok: false, code: "TypeMismatch" },
   );
 
@@ -921,7 +921,7 @@ pub fn rec(p: ArrayBuilder(fn() -> ()), x: fn() -> (), go: Bool) -> () = {
     ()
   }
 }
-`),
+`, "module Test.Mod\nlevel L1\nrealm shared\n"),
     { ok: true },
   );
 
