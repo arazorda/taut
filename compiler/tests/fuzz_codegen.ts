@@ -213,7 +213,7 @@ interface GenProg {
 function genProgram(idx: number, rng: Rng): GenProg {
   const modName = `Fuzz.P${idx}`;
   const hdr = `module ${modName}\nlevel L3\nrealm shared\nimport Core.Array\nimport Core.Decimal\n\n`;
-  const fam = idx % 28;
+  const fam = idx % 29;
 
   switch (fam) {
     case 0: {
@@ -610,7 +610,7 @@ pub export fn main(n: Int) -> Int
           : `${hdr}pub domain Q = Int in 0..=10\npub struct W(a) { v: a, f: fn(Int) -> a }\npub export fn main(n: Int) -> Int uses {} = {\n  let q = Q.from_int(n)\n  let s: W(Q) = W { v: q, f: fn(k: Int) => q + q }\n  let g = s.f\n  if g(1) > Q.max { 99 } else { 1 }\n}\n`;
       return { family: "fn-field-gen-struct-spread", modName, src, args: [vInt(n)] };
     }
-    default: {
+    case 27: {
       // Nested generic opaques (Opus C71 B17)
       const n = rng.pick([4, 6]);
       const shape = rng.int(0, 2);
@@ -620,6 +620,28 @@ pub export fn main(n: Int) -> Int
           ? `${hdr}pub opaque type Pos = Int\n  invariant self > 3\npub opaque type B(a) = a\nfn mk(x: a) -> B(a) = { x }\nfn un(b: B(a)) -> a = { b }\npub export fn main(n: Int) -> Int uses {} = {\n  let p: Pos = n\n  let v = un(b: mk(x: p))\n  if v == p { 1 } else { 0 }\n}\n`
           : `${hdr}pub opaque type B(a) = a\nfn mk(x: a) -> B(a) = { x }\nfn un(b: B(a)) -> a = { b }\npub export fn main(n: Int) -> Int uses {} = {\n  if un(b: mk(x: mk(x: mk(x: n)))) == mk(x: mk(x: n)) { 1 } else { 0 }\n}\n`;
       return { family: "nested-gen-opaque-b17", modName, src, args: [vInt(n)] };
+    }
+    default: {
+      // Bare, parenthesised pipe targets & `(fn)(arg)` calls hiding `a` in a closure or phantom Array(a) (Opus C72 B18)
+      const n = rng.pick([2, 4, 6]);
+      const shape = rng.int(0, 7);
+      const b18h = `${hdr}pub domain Q = Int in 0..=10\npub opaque type Pos = Int\n  invariant self > 3\nfn hold(x: a) -> fn(Int) -> a = fn(k: Int) => x\nfn em(x: a) -> Array(a) = []\n`;
+      const src = shape === 0
+        ? `${b18h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = Q.from_int(n)\n  let h: fn(Int) -> Q = (q + q) |> hold\n  if h(1) > Q.max { 99 } else { 1 }\n}\n`
+        : shape === 1
+          ? `${b18h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = Q.from_int(n)\n  let h: fn(Int) -> Q = ((hold))(q + q)\n  if h(1) > Q.max { 99 } else { 1 }\n}\n`
+          : shape === 2
+            ? `${b18h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = Q.from_int(n)\n  let h: fn(Int) -> Q = (hold)(q + q)\n  if h(1) > Q.max { 99 } else { 1 }\n}\n`
+            : shape === 3
+              ? `${b18h}pub export fn main(n: Int) -> Int uses {} = {\n  let h: fn(Int) -> Pos = (0 - n) |> hold\n  let i: Int = h(1)\n  i\n}\n`
+              : shape === 4
+                ? `${b18h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = Q.from_int(n)\n  let xs: Array(Q) = (q + q) |> em\n  Array.len(xs)\n}\n`
+                : shape === 5
+                  ? `${b18h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = Q.from_int(n)\n  let h: fn(Int) -> Q = (q + q) |> hold()\n  if h(1) > Q.max { 99 } else { 1 }\n}\n`
+                  : shape === 6
+                    ? `${b18h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = Q.from_int(n)\n  let h: fn(Int) -> Q = if n > 0 { (q + q) |> hold } else { hold(x: q) }\n  if h(1) > Q.max { 99 } else { 1 }\n}\n`
+                    : `${b18h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = Q.from_int(n)\n  let h: fn(Int) -> Q = { let a = q + q\n    a |> hold }\n  if h(1) > Q.max { 99 } else { 1 }\n}\n`;
+      return { family: "bare-paren-pipe-closure-phantom-b18", modName, src, args: [vInt(n)] };
     }
   }
 }

@@ -5561,9 +5561,21 @@ fn emit_pipe_js(mut ctx: JsEmitCtx, left: u32, right: u32, pipe_expr_id: u32) {
             emit_call_js(mut ctx, callee, args, trailing_block, left, pipe_expr_id, js_no_type())
         }
         _ => {
+            let l_pty: taut_typecheck.TypeId = match ctx.type_env.lookup_call_inst_params(ctx.mod_idx, pipe_expr_id) {
+                .Some(inst_p) => if inst_p.len() > 0u64 { inst_p[0] } else { js_no_type() },
+                .None => js_no_type(),
+            }
+            let need_l_narrow: bool = !ctx.contract_mode
+                && l_pty.raw != taut_typecheck.NO_TYPE
+                && ty_contains_domain(ctx.type_env, l_pty)
             let saved_pp = clone_bytes(ctx.pending_stmts)
             ctx.pending_stmts = std.bytes.Bytes.new()
+            let saved_ea = ctx.cur_expected_ty
+            if l_pty.raw != taut_typecheck.NO_TYPE {
+                ctx.cur_expected_ty = l_pty
+            }
             let l_js = capture_expr_js(mut ctx, left)
+            ctx.cur_expected_ty = saved_ea
             let l_p = bytes_to_str_lossy(ctx.pending_stmts)
             ctx.pending_stmts = std.bytes.Bytes.new()
             let r_js = capture_expr_js(mut ctx, right)
@@ -5574,7 +5586,31 @@ fn emit_pipe_js(mut ctx: JsEmitCtx, left: u32, right: u32, pipe_expr_id: u32) {
                 taut_syntax.ExprKind.Var { .. } => true,
                 _ => false,
             }
-            if r_is_trivial {
+            if need_l_narrow {
+                let any_try: bool = !l_p.is_empty() || !r_p.is_empty()
+                    || expr_has_fail_or_try(ctx.ast, left)
+                    || expr_has_fail_or_try(ctx.ast, right)
+                let pl = ctx.fresh_tmp()
+                let njs = capture_narrow_js(mut ctx, pl, l_pty)
+                if any_try {
+                    if !l_p.is_empty() { ctx.pending_stmts.push_str(l_p) }
+                    ctx.pending_stmts.push_str("const ${pl} = ${l_js};\n")
+                    ctx.pending_stmts.push_str(njs)
+                    if r_is_trivial {
+                        ctx.out.push_str("(${r_js})(${pl})")
+                    } else {
+                        let pr = ctx.fresh_tmp()
+                        if !r_p.is_empty() { ctx.pending_stmts.push_str(r_p) }
+                        ctx.pending_stmts.push_str("const ${pr} = ${r_js};\n")
+                        ctx.out.push_str("${pr}(${pl})")
+                    }
+                } else if r_is_trivial {
+                    ctx.out.push_str("(() => { const ${pl} = ${l_js}; ${njs}return (${r_js})(${pl}); })()")
+                } else {
+                    let pr = ctx.fresh_tmp()
+                    ctx.out.push_str("(() => { const ${pl} = ${l_js}; ${njs}const ${pr} = ${r_js}; return ${pr}(${pl}); })()")
+                }
+            } else if r_is_trivial {
                 if !l_p.is_empty() { ctx.pending_stmts.push_str(l_p) }
                 ctx.out.push_str("(${r_js})(${l_js})")
             } else {
@@ -6551,16 +6587,29 @@ fn emit_call_js(
     }
     let callee_ty = unwrap_rep_ty(ctx.type_env, ctx.expr_ty(callee))
     let c_ptys: Vec<taut_typecheck.TypeId> = Vec.new()
-    if callee_ty.raw != taut_typecheck.NO_TYPE {
-        match ctx.type_env.pool.kind(callee_ty) {
-            taut_typecheck.TypeKind.Fn { params: cp, .. } => {
-                let ci: u32 = 0u32
-                while ci < cp.len {
-                    c_ptys.push(ctx.type_env.pool.id_at(cp, ci))
-                    ci = ci + 1u32
+    let has_inst_p: bool = false
+    match ctx.type_env.lookup_call_inst_params(ctx.mod_idx, call_expr_id) {
+        .Some(inst_p) => {
+            has_inst_p = true
+            let ii: u64 = 0u64
+            while ii < inst_p.len() {
+                c_ptys.push(inst_p[ii])
+                ii = ii + 1u64
+            }
+        }
+        .None => {
+            if callee_ty.raw != taut_typecheck.NO_TYPE {
+                match ctx.type_env.pool.kind(callee_ty) {
+                    taut_typecheck.TypeKind.Fn { params: cp, .. } => {
+                        let ci: u32 = 0u32
+                        while ci < cp.len {
+                            c_ptys.push(ctx.type_env.pool.id_at(cp, ci))
+                            ci = ci + 1u32
+                        }
+                    }
+                    _ => {}
                 }
             }
-            _ => {}
         }
     }
     // Capture callee and EVERY argument EXACTLY ONCE (fixes Opus B4 O(2^depth) compile-time blowup!).
@@ -6591,6 +6640,17 @@ fn emit_call_js(
         k = k + 1u64
     }
     ctx.pending_stmts = move saved_cp
+    let any_inst_cbv: bool = false
+    if has_inst_p && !ctx.contract_mode {
+        let ii: u64 = 0u64
+        while ii < arg_ids.len() && ii < c_ptys.len() {
+            if ty_contains_domain(ctx.type_env, c_ptys[ii]) {
+                any_inst_cbv = true
+                break
+            }
+            ii = ii + 1u64
+        }
+    }
     let has_earlier_cbv: bool = false
     if arg_ids.len() > 1u64 {
         let i: u64 = 0u64
@@ -6612,14 +6672,19 @@ fn emit_call_js(
     if any_arg_p || has_later_try {
         let cf = ctx.fresh_tmp()
         ctx.pending_stmts.push_str("const ${cf} = ${callee_js};\n")
-        if has_later_try || any_later_p || has_earlier_cbv {
+        if has_later_try || any_later_p || has_earlier_cbv || any_inst_cbv {
             let tmps: Vec<str> = Vec.with_capacity(arg_ids.len())
             let i: u64 = 0u64
             while i < arg_ids.len() {
                 if !arg_ps_v[i].is_empty() { ctx.pending_stmts.push_str(arg_ps_v[i]) }
                 let t = ctx.fresh_tmp()
                 ctx.pending_stmts.push_str("const ${t} = ${arg_js_v[i]};\n")
-                if i < c_ptys.len() && ty_needs_cbv_narrow_rec(ctx.type_env, c_ptys[i], 0u32) {
+                let need_narrow_i: bool = if any_inst_cbv {
+                    i < c_ptys.len() && ty_contains_domain(ctx.type_env, c_ptys[i])
+                } else {
+                    i < c_ptys.len() && ty_needs_cbv_narrow_rec(ctx.type_env, c_ptys[i], 0u32)
+                }
+                if need_narrow_i {
                     let njs = capture_narrow_js(mut ctx, t, c_ptys[i])
                     ctx.pending_stmts.push_str(njs)
                 }
@@ -6648,7 +6713,7 @@ fn emit_call_js(
         ctx.out.push_byte(41u8)
         return
     }
-    if has_earlier_cbv {
+    if has_earlier_cbv || any_inst_cbv {
         let cf = ctx.fresh_tmp()
         let stmts_b: std.bytes.Bytes = std.bytes.Bytes.new()
         stmts_b.push_str("const ${cf} = ${callee_js}; ")
@@ -6657,7 +6722,12 @@ fn emit_call_js(
         while i < arg_ids.len() {
             let t = ctx.fresh_tmp()
             stmts_b.push_str("const ${t} = ${arg_js_v[i]}; ")
-            if i + 1u64 < arg_ids.len() && i < c_ptys.len() && ty_needs_cbv_narrow_rec(ctx.type_env, c_ptys[i], 0u32) {
+            let need_narrow_i: bool = if any_inst_cbv {
+                i < c_ptys.len() && ty_contains_domain(ctx.type_env, c_ptys[i])
+            } else {
+                i + 1u64 < arg_ids.len() && i < c_ptys.len() && ty_needs_cbv_narrow_rec(ctx.type_env, c_ptys[i], 0u32)
+            }
+            if need_narrow_i {
                 let njs = capture_narrow_js(mut ctx, t, c_ptys[i])
                 stmts_b.push_str(njs)
             }

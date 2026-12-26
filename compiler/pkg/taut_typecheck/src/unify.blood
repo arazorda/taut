@@ -694,6 +694,8 @@ fn join_ranges(
 }
 
 /// B2 + S5 generic unification (DAG-memoized; never launders distinct nominal domains).
+/// `join_mode`: 0 = strict (domain unnarrowed flags must match), 1 = symmetric join (upgrade `D~ -> D`),
+/// 2 = first-occurrence retention (allow `D~` and `D` of the same domain def without overwriting).
 pub fn unify_generic(
     mut pool: TypePool,
     pattern: TypeId,
@@ -702,7 +704,19 @@ pub fn unify_generic(
     join_domains: bool,
 ) -> bool {
     let seen: std.Set<u64> = std.Set.new()
-    unify_rec(mut pool, pattern, actual, mut subst, mut seen, join_domains, true)
+    let mode: u8 = if join_domains { 1u8 } else { 0u8 }
+    unify_rec(mut pool, pattern, actual, mut subst, mut seen, mode, true)
+}
+
+/// First-occurrence generic unification for generic constructors (`PairOnly.tt`, `Constructor.tt`).
+pub fn unify_generic_first_occ(
+    mut pool: TypePool,
+    pattern: TypeId,
+    actual: TypeId,
+    mut subst: SubstMap,
+) -> bool {
+    let seen: std.Set<u64> = std.Set.new()
+    unify_rec(mut pool, pattern, actual, mut subst, mut seen, 2u8, true)
 }
 
 fn unify_rec(
@@ -711,7 +725,7 @@ fn unify_rec(
     actual: TypeId,
     mut subst: SubstMap,
     mut seen: std.Set<u64>,
-    join_domains: bool,
+    join_mode: u8,
     bind_rigid_pattern: bool,
 ) -> bool {
     let kp: TypeKind = pool.kind(pattern)
@@ -778,8 +792,8 @@ fn unify_rec(
                             match ka {
                                 TypeKind.Domain { def: ad, unnarrowed: au } => {
                                     if ed.raw != ad.raw { return false }
-                                    if !join_domains { return eu == au }
-                                    if eu && !au {
+                                    if join_mode == 0u8 { return eu == au }
+                                    if join_mode == 1u8 && eu && !au {
                                         subst.set(id, actual)
                                     }
                                     return true
@@ -803,7 +817,7 @@ fn unify_rec(
                         _ => {}
                     }
                     if type_eq_strict(pool, existing, actual) {
-                        if join_domains {
+                        if join_mode == 1u8 {
                             let joined = join_generic_domains(mut pool, existing, actual)
                             if joined.raw != existing.raw { subst.set(id, joined) }
                         }
@@ -811,24 +825,24 @@ fn unify_rec(
                     }
                     // B2: Structural unification of compound bindings ONLY when an inference var is present!
                     // Pass `bind_rigid_pattern = false` so caller rigid vars (e.g. `evil_cast(x: a)`) NEVER bind!
-                    if join_domains
+                    if join_mode != 0u8
                         && type_tag(ke) == type_tag(ka)
                         && (contains_infer_var(pool, existing) || contains_infer_var(pool, actual))
-                        && unify_rec(mut pool, existing, actual, mut subst, mut seen, true, false)
+                        && unify_rec(mut pool, existing, actual, mut subst, mut seen, join_mode, false)
                     {
                         let sub_existing = substitute_ty(mut pool, existing, subst)
-                        let joined = join_generic_domains(mut pool, sub_existing, actual)
+                        let joined = if join_mode == 1u8 { join_generic_domains(mut pool, sub_existing, actual) } else { sub_existing }
                         if !occurs_in(pool, id, joined, subst) {
                             subst.set(id, joined)
                         }
                         return true
                     }
                     // S5: Symmetric domain narrowing join across compounds
-                    if join_domains {
+                    if join_mode != 0u8 {
                         let ja = join_generic_domains(mut pool, existing, actual)
                         let jb = join_generic_domains(mut pool, actual, existing)
                         if type_eq_strict(pool, ja, jb) {
-                            if !occurs_in(pool, id, ja, subst) {
+                            if join_mode == 1u8 && !occurs_in(pool, id, ja, subst) {
                                 subst.set(id, ja)
                             }
                             return true
@@ -858,7 +872,7 @@ fn unify_rec(
     if seen.contains(pk) { return true }
     seen.insert(pk)
 
-    unify_compound(mut pool, kp, ka, mut subst, mut seen, join_domains, bind_rigid_pattern)
+    unify_compound(mut pool, kp, ka, mut subst, mut seen, join_mode, bind_rigid_pattern)
 }
 
 @inline(never)
@@ -868,7 +882,7 @@ fn unify_compound(
     ka: TypeKind,
     mut subst: SubstMap,
     mut seen: std.Set<u64>,
-    join_domains: bool,
+    join_mode: u8,
     bind_rigid_pattern: bool,
 ) -> bool {
     match kp {
@@ -888,7 +902,7 @@ fn unify_compound(
             match ka {
                 TypeKind.Domain { def: db, unnarrowed: ub } => {
                     if def.raw != db.raw { return false }
-                    if join_domains { true } else { unnarrowed == ub }
+                    if join_mode != 0u8 { true } else { unnarrowed == ub }
                 }
                 _ => false,
             }
@@ -901,21 +915,21 @@ fn unify_compound(
         }
         TypeKind.Array { elem } => {
             match ka {
-                TypeKind.Array { elem: eb } => unify_rec(mut pool, elem, eb, mut subst, mut seen, join_domains, bind_rigid_pattern),
+                TypeKind.Array { elem: eb } => unify_rec(mut pool, elem, eb, mut subst, mut seen, join_mode, bind_rigid_pattern),
                 _ => false,
             }
         }
         TypeKind.ArrayBuilder { elem, reg } => {
             match ka {
                 TypeKind.ArrayBuilder { elem: eb, reg: rb } => {
-                    reg == rb && unify_rec(mut pool, elem, eb, mut subst, mut seen, join_domains, bind_rigid_pattern)
+                    reg == rb && unify_rec(mut pool, elem, eb, mut subst, mut seen, join_mode, bind_rigid_pattern)
                 }
                 _ => false,
             }
         }
         TypeKind.Tuple { elems } => {
             match ka {
-                TypeKind.Tuple { elems: eb } => unify_ranges(mut pool, elems, eb, mut subst, mut seen, join_domains, bind_rigid_pattern),
+                TypeKind.Tuple { elems: eb } => unify_ranges(mut pool, elems, eb, mut subst, mut seen, join_mode, bind_rigid_pattern),
                 _ => false,
             }
         }
@@ -928,7 +942,7 @@ fn unify_compound(
                         let fa = pool.field_at(fields, i)
                         let fb_i = pool.field_at(fb, i)
                         if fa.name.raw != fb_i.name.raw { return false }
-                        if !unify_rec(mut pool, fa.ty, fb_i.ty, mut subst, mut seen, join_domains, bind_rigid_pattern) {
+                        if !unify_rec(mut pool, fa.ty, fb_i.ty, mut subst, mut seen, join_mode, bind_rigid_pattern) {
                             return false
                         }
                         i = i + 1u32
@@ -941,7 +955,7 @@ fn unify_compound(
         TypeKind.Opaque { def, args } => {
             match ka {
                 TypeKind.Opaque { def: db, args: ab } => {
-                    def.raw == db.raw && unify_ranges(mut pool, args, ab, mut subst, mut seen, join_domains, bind_rigid_pattern)
+                    def.raw == db.raw && unify_ranges(mut pool, args, ab, mut subst, mut seen, join_mode, bind_rigid_pattern)
                 }
                 _ => false,
             }
@@ -949,7 +963,7 @@ fn unify_compound(
         TypeKind.Struct { def, args } => {
             match ka {
                 TypeKind.Struct { def: db, args: ab } => {
-                    def.raw == db.raw && unify_ranges(mut pool, args, ab, mut subst, mut seen, join_domains, bind_rigid_pattern)
+                    def.raw == db.raw && unify_ranges(mut pool, args, ab, mut subst, mut seen, join_mode, bind_rigid_pattern)
                 }
                 _ => false,
             }
@@ -959,7 +973,7 @@ fn unify_compound(
                 TypeKind.Adt { def: db, args: ab, is_open: ob } => {
                     def.raw == db.raw
                         && is_open == ob
-                        && unify_ranges(mut pool, args, ab, mut subst, mut seen, join_domains, bind_rigid_pattern)
+                        && unify_ranges(mut pool, args, ab, mut subst, mut seen, join_mode, bind_rigid_pattern)
                 }
                 _ => false,
             }
@@ -967,8 +981,8 @@ fn unify_compound(
         TypeKind.Fn { params, ret, fails, uses, .. } => {
             match ka {
                 TypeKind.Fn { params: pb, ret: rb, fails: fb, uses: ub, .. } => {
-                    unify_ranges(mut pool, params, pb, mut subst, mut seen, join_domains, bind_rigid_pattern)
-                        && unify_rec(mut pool, ret, rb, mut subst, mut seen, join_domains, bind_rigid_pattern)
+                    unify_ranges(mut pool, params, pb, mut subst, mut seen, join_mode, bind_rigid_pattern)
+                        && unify_rec(mut pool, ret, rb, mut subst, mut seen, join_mode, bind_rigid_pattern)
                         && ranges_eq(pool, fails, fb, mut seen)
                         && u32_ranges_eq(pool, uses, ub)
                 }
@@ -977,16 +991,16 @@ fn unify_compound(
         }
         TypeKind.Secret { inner } => {
             match ka {
-                TypeKind.Secret { inner: ib } => unify_rec(mut pool, inner, ib, mut subst, mut seen, join_domains, bind_rigid_pattern),
+                TypeKind.Secret { inner: ib } => unify_rec(mut pool, inner, ib, mut subst, mut seen, join_mode, bind_rigid_pattern),
                 _ => false,
             }
         }
         TypeKind.Schema { inner, rd, re } => {
             match ka {
                 TypeKind.Schema { inner: ib, rd: rdb, re: reb } => {
-                    unify_rec(mut pool, inner, ib, mut subst, mut seen, join_domains, bind_rigid_pattern)
-                        && unify_rec(mut pool, rd, rdb, mut subst, mut seen, join_domains, bind_rigid_pattern)
-                        && unify_rec(mut pool, re, reb, mut subst, mut seen, join_domains, bind_rigid_pattern)
+                    unify_rec(mut pool, inner, ib, mut subst, mut seen, join_mode, bind_rigid_pattern)
+                        && unify_rec(mut pool, rd, rdb, mut subst, mut seen, join_mode, bind_rigid_pattern)
+                        && unify_rec(mut pool, re, reb, mut subst, mut seen, join_mode, bind_rigid_pattern)
                 }
                 _ => false,
             }
@@ -1001,13 +1015,13 @@ fn unify_ranges(
     b: TyRange,
     mut subst: SubstMap,
     mut seen: std.Set<u64>,
-    join_domains: bool,
+    join_mode: u8,
     bind_rigid_pattern: bool,
 ) -> bool {
     if a.len != b.len { return false }
     let i: u32 = 0u32
     while i < a.len {
-        if !unify_rec(mut pool, pool.id_at(a, i), pool.id_at(b, i), mut subst, mut seen, join_domains, bind_rigid_pattern) {
+        if !unify_rec(mut pool, pool.id_at(a, i), pool.id_at(b, i), mut subst, mut seen, join_mode, bind_rigid_pattern) {
             return false
         }
         i = i + 1u32

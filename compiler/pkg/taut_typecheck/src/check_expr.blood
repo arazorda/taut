@@ -1584,7 +1584,11 @@ fn check_struct_lit(
                             match spids_opt {
                                 Option.Some(spids) => {
                                     if ai.to_u64() < spids.len() {
-                                        st_subst.set(spids[ai.to_u64()], sarg)
+                                        // Only seed `st_subst` from spread when there is no explicit expected type
+                                        // (`b5-bx-spread` keeps `Qty`; `Overwrite.tt` `let s: S(D) = S { ..init, v: q }` succeeds).
+                                        if !has_exp_subst {
+                                            st_subst.set(spids[ai.to_u64()], sarg)
+                                        }
                                         spread_subst.set(spids[ai.to_u64()], sarg)
                                         has_spread_subst = true
                                     }
@@ -1640,7 +1644,12 @@ fn check_struct_lit(
             } else {
                 fhint
             }
-            let got: TypeId = check_expr(mut ctx, fi.value, f_exp_hint)
+            let f_lam_hint: TypeId = if has_fvar && f_exp_hint.raw == NO_TYPE {
+                make_lambda_subst_hint(mut ctx, fhint, fi.value, st_subst)
+            } else {
+                TypeId { raw: NO_TYPE }
+            }
+            let got: TypeId = check_expr(mut ctx, fi.value, if f_lam_hint.raw != NO_TYPE { f_lam_hint } else { f_exp_hint })
             let fr1: RegionSetId = collect_ty_regions(mut ctx.env.pool, got)
             let fr2: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, got)
             captured_regs = ctx.env.pool.union_regions(captured_regs, fr1)
@@ -1659,22 +1668,20 @@ fn check_struct_lit(
                             let gs: str = format_type(ctx.env.pool, ctx.env.interner, f_exp_hint)
                             ctx.diag("TypeMismatch", fi.span, "Field '${fnm}' type '${gs}' does not match '${ps}' in struct '${pstr}'")
                         }
-                    } else {
-                        let snap_ids: Vec<u32> = Vec.new()
-                        let snap_tys: Vec<TypeId> = Vec.new()
-                        snapshot_unnarrowed_bindings(ctx.env.pool, st_subst, mut snap_ids, mut snap_tys)
-                        if !unify_generic(mut ctx.env.pool, fhint, got, mut st_subst, true) {
-                            if is_same_mod_opaque_wrap_candidate(ctx, fhint, got) {
-                                st_field_deferred[st_field_deferred.len() - 1u64] = true
-                            } else {
-                                let ps: str = format_type(ctx.env.pool, ctx.env.interner, fhint)
-                                let gs: str = format_type(ctx.env.pool, ctx.env.interner, got)
-                                ctx.diag("TypeMismatch", fi.span, "Field '${fnm}' type '${gs}' does not match '${ps}' in struct '${pstr}'")
-                            }
+                    } else if !unify_generic_first_occ(mut ctx.env.pool, fhint, got, mut st_subst) {
+                        // Check in order (no deferral for generic constructors; matches Phase 0A
+                        // `LaterStruct.tt` / `LaterDomStruct.tt` reject and `SolvedS.tt` / `RigidStruct.tt` accept).
+                        let sub_now_s: TypeId = substitute_ty(mut ctx.env.pool, fhint, st_subst)
+                        if sub_now_s.raw != fhint.raw
+                            && !contains_infer_var(ctx.env.pool, sub_now_s)
+                            && is_same_mod_opaque_wrap_candidate(ctx, sub_now_s, got)
+                        {
+                            let _ = ctx.check_assign(sub_now_s, got, fi.span, "struct_field")
                         } else {
-                            // Keep first-occurrence unnarrowed domain bindings recursively when unannotated
-                            // (matches Phase 0A `SeqPairUnused.tt` / `c647/r2-first-occ-struct`).
-                            restore_unnarrowed_bindings(mut st_subst, snap_ids.view_of(), snap_tys.view_of())
+                            let code_s: view str = if ctx.env.pool.kind(got) is TypeKind.Domain { .. } && is_same_mod_opaque_wrap_candidate(ctx, fhint, got) { "DomainMismatch" } else { "TypeMismatch" }
+                            let ps: str = format_type(ctx.env.pool, ctx.env.interner, fhint)
+                            let gs: str = format_type(ctx.env.pool, ctx.env.interner, got)
+                            ctx.diag(code_s, fi.span, "Field '${fnm}' type '${gs}' does not match '${ps}' in struct '${pstr}'")
                         }
                     }
                 } else {
@@ -1685,30 +1692,18 @@ fn check_struct_lit(
             }
             i = i + 1u32
         }
-        // Post-unification validation: catch incompatible earlier function fields (`ReturnType.tt`)
-        // and resolve deferred same-module opaque wraps (`SolvedS.tt`).
+        // Post-unification validation: validate solved components even if a sibling type var
+        // remains unresolved (closes `ReverseStruct.tt`, `ReturnType.tt`).
         let sfk: u64 = 0u64
         while sfk < st_field_tys.len() {
             let fpat: TypeId = st_field_pats[sfk]
-            if fpat.raw != NO_TYPE {
-                if st_field_deferred[sfk] {
-                    let final_f: TypeId = substitute_ty(mut ctx.env.pool, fpat, st_subst)
-                    if !contains_infer_var(ctx.env.pool, final_f) && !ty_has_type_var(ctx.env.pool, final_f) {
-                        let _ = ctx.check_assign(final_f, st_field_tys[sfk], st_field_spans[sfk], "struct_field")
-                    } else {
-                        let code_s: view str = if ctx.env.pool.kind(st_field_tys[sfk]) is TypeKind.Domain { .. } { "DomainMismatch" } else { "TypeMismatch" }
-                        let ps: str = format_type(ctx.env.pool, ctx.env.interner, fpat)
-                        let gs: str = format_type(ctx.env.pool, ctx.env.interner, st_field_tys[sfk])
-                        ctx.diag(code_s, st_field_spans[sfk], "Field type '${gs}' does not match '${ps}' in struct '${pstr}'")
-                    }
-                } else if !st_field_used_ctx[sfk] && ty_has_type_var(ctx.env.pool, fpat) {
-                    let final_f: TypeId = substitute_ty(mut ctx.env.pool, fpat, st_subst)
-                    if !contains_infer_var(ctx.env.pool, final_f) {
-                        let prev_nar_s: u64 = ctx.narrowings.len()
-                        let prev_op_s: u64 = ctx.opaque_obligations.len()
-                        let ok_s: bool = ctx.check_assign(final_f, st_field_tys[sfk], st_field_spans[sfk], "struct_field")
-                        dedup_post_unify_narrowings(mut ctx, st_start_nar_len, prev_nar_s, prev_op_s, ok_s)
-                    }
+            if fpat.raw != NO_TYPE && !st_field_used_ctx[sfk] && ty_has_type_var(ctx.env.pool, fpat) {
+                let final_f: TypeId = substitute_ty(mut ctx.env.pool, fpat, st_subst)
+                if !(ctx.env.pool.kind(final_f) is TypeKind.TypeVar { is_infer: true, .. }) {
+                    let prev_nar_s: u64 = ctx.narrowings.len()
+                    let prev_op_s: u64 = ctx.opaque_obligations.len()
+                    let ok_s: bool = ctx.check_assign(final_f, st_field_tys[sfk], st_field_spans[sfk], "struct_field")
+                    dedup_post_unify_narrowings(mut ctx, st_start_nar_len, prev_nar_s, prev_op_s, ok_s)
                 }
             }
             sfk = sfk + 1u64
@@ -1841,7 +1836,12 @@ fn check_struct_lit(
                     } else {
                         fhint
                     }
-                    let got: TypeId = check_expr(mut ctx, fi.value, f_exp_hint)
+                    let f_lam_hint_ar: TypeId = if is_v && f_exp_hint.raw == NO_TYPE {
+                        make_lambda_subst_hint(mut ctx, fhint, fi.value, st_subst)
+                    } else {
+                        TypeId { raw: NO_TYPE }
+                    }
+                    let got: TypeId = check_expr(mut ctx, fi.value, if f_lam_hint_ar.raw != NO_TYPE { f_lam_hint_ar } else { f_exp_hint })
                     captured_regs = ctx.env.pool.union_regions(captured_regs, collect_ty_regions(mut ctx.env.pool, got))
                     captured_regs = ctx.env.pool.union_regions(captured_regs, collect_nominal_captured_regions(mut ctx.env.pool, got))
                     ar_field_tys.push(got)
@@ -1857,20 +1857,20 @@ fn check_struct_lit(
                                 let gs: str = format_type(ctx.env.pool, ctx.env.interner, f_exp_hint)
                                 ctx.diag("TypeMismatch", fi.span, "Field '${fnm}' type '${gs}' does not match '${ps}' in variant '${pstr}'")
                             }
-                        } else {
-                            let snap_ids: Vec<u32> = Vec.new()
-                            let snap_tys: Vec<TypeId> = Vec.new()
-                            snapshot_unnarrowed_bindings(ctx.env.pool, st_subst, mut snap_ids, mut snap_tys)
-                            if !unify_generic(mut ctx.env.pool, fhint, got, mut st_subst, true) {
-                                if is_same_mod_opaque_wrap_candidate(ctx, fhint, got) {
-                                    ar_field_deferred[ar_field_deferred.len() - 1u64] = true
-                                } else {
-                                    let ps: str = format_type(ctx.env.pool, ctx.env.interner, fhint)
-                                    let gs: str = format_type(ctx.env.pool, ctx.env.interner, got)
-                                    ctx.diag("TypeMismatch", fi.span, "Field '${fnm}' type '${gs}' does not match '${ps}' in variant '${pstr}'")
-                                }
+                        } else if !unify_generic_first_occ(mut ctx.env.pool, fhint, got, mut st_subst) {
+                            // Check in order (no deferral for generic constructors; matches Phase 0A
+                            // `LaterRecord.tt` reject and `PriorRecord.tt` / `RigidRecord.tt` accept).
+                            let sub_now_ar: TypeId = substitute_ty(mut ctx.env.pool, fhint, st_subst)
+                            if sub_now_ar.raw != fhint.raw
+                                && !contains_infer_var(ctx.env.pool, sub_now_ar)
+                                && is_same_mod_opaque_wrap_candidate(ctx, sub_now_ar, got)
+                            {
+                                let _ = ctx.check_assign(sub_now_ar, got, fi.span, "adt_field")
                             } else {
-                                restore_unnarrowed_bindings(mut st_subst, snap_ids.view_of(), snap_tys.view_of())
+                                let code_ar: view str = if ctx.env.pool.kind(got) is TypeKind.Domain { .. } && is_same_mod_opaque_wrap_candidate(ctx, fhint, got) { "DomainMismatch" } else { "TypeMismatch" }
+                                let ps: str = format_type(ctx.env.pool, ctx.env.interner, fhint)
+                                let gs: str = format_type(ctx.env.pool, ctx.env.interner, got)
+                                ctx.diag(code_ar, fi.span, "Field '${fnm}' type '${gs}' does not match '${ps}' in variant '${pstr}'")
                             }
                         }
                     } else if fhint.raw != NO_TYPE {
@@ -1880,30 +1880,18 @@ fn check_struct_lit(
                     }
                     i = i + 1u32
                 }
-                // Post-unification validation: catch incompatible earlier function fields (`ForgeRecord.tt`)
-                // and resolve deferred same-module opaque wraps (`PriorRecord.tt`).
+                // Post-unification validation: validate solved components even if a sibling type var
+                // remains unresolved (closes `ReverseRecord.tt`, `ForgeRecord.tt`).
                 let ark: u64 = 0u64
                 while ark < ar_field_tys.len() {
                     let fpat_ar: TypeId = ar_field_pats[ark]
-                    if fpat_ar.raw != NO_TYPE {
-                        if ar_field_deferred[ark] {
-                            let final_ar: TypeId = substitute_ty(mut ctx.env.pool, fpat_ar, st_subst)
-                            if !contains_infer_var(ctx.env.pool, final_ar) && !ty_has_type_var(ctx.env.pool, final_ar) {
-                                let _ = ctx.check_assign(final_ar, ar_field_tys[ark], ar_field_spans[ark], "adt_field")
-                            } else {
-                                let code_ar: view str = if ctx.env.pool.kind(ar_field_tys[ark]) is TypeKind.Domain { .. } { "DomainMismatch" } else { "TypeMismatch" }
-                                let ps: str = format_type(ctx.env.pool, ctx.env.interner, fpat_ar)
-                                let gs: str = format_type(ctx.env.pool, ctx.env.interner, ar_field_tys[ark])
-                                ctx.diag(code_ar, ar_field_spans[ark], "Field type '${gs}' does not match '${ps}' in variant '${pstr}'")
-                            }
-                        } else if !ar_field_used_ctx[ark] && ty_has_type_var(ctx.env.pool, fpat_ar) {
-                            let final_ar: TypeId = substitute_ty(mut ctx.env.pool, fpat_ar, st_subst)
-                            if !contains_infer_var(ctx.env.pool, final_ar) {
-                                let prev_nar_ar: u64 = ctx.narrowings.len()
-                                let prev_op_ar: u64 = ctx.opaque_obligations.len()
-                                let ok_ar: bool = ctx.check_assign(final_ar, ar_field_tys[ark], ar_field_spans[ark], "adt_field")
-                                dedup_post_unify_narrowings(mut ctx, ar_start_nar_len, prev_nar_ar, prev_op_ar, ok_ar)
-                            }
+                    if fpat_ar.raw != NO_TYPE && !ar_field_used_ctx[ark] && ty_has_type_var(ctx.env.pool, fpat_ar) {
+                        let final_ar: TypeId = substitute_ty(mut ctx.env.pool, fpat_ar, st_subst)
+                        if !(ctx.env.pool.kind(final_ar) is TypeKind.TypeVar { is_infer: true, .. }) {
+                            let prev_nar_ar: u64 = ctx.narrowings.len()
+                            let prev_op_ar: u64 = ctx.opaque_obligations.len()
+                            let ok_ar: bool = ctx.check_assign(final_ar, ar_field_tys[ark], ar_field_spans[ark], "adt_field")
+                            dedup_post_unify_narrowings(mut ctx, ar_start_nar_len, prev_nar_ar, prev_op_ar, ok_ar)
                         }
                     }
                     ark = ark + 1u64

@@ -2851,10 +2851,6 @@ fn Interp.eval_record_arm(mut rt: Interp, expr_id: CoreId, exp_ty: taut_typechec
     let fi: u32 = 0u32
     while fi < fields.len {
         let cf: CoreField = rt.modules[rt.cur_mod_idx.to_u64()].fields[(fields.start + fi).to_u64()].clone()
-        let fv_sig = rt.eval_expr(cf.value, env_id, false)?
-        if fv_sig.kind != 0u8 { return fv_sig }
-        // Strict L->R CBV: coerce each record field against its expected type immediately.
-        let fv: ValId = fv_sig.val
         let matched_fty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
         match rec_ty_opt {
             .Some(rf) => {
@@ -2900,6 +2896,12 @@ fn Interp.eval_record_arm(mut rt: Interp, expr_id: CoreId, exp_ty: taut_typechec
                 }
             }
         }
+        rt.pending_expect_ty = matched_fty
+        let fv_sig = rt.eval_expr(cf.value, env_id, false)?
+        rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+        if fv_sig.kind != 0u8 { return fv_sig }
+        // Strict L->R CBV: coerce each record field against its expected type immediately.
+        let fv: ValId = fv_sig.val
         if matched_fty.raw != taut_typecheck.NO_TYPE {
             fv = rt.coerce_val_to_ty(fv, matched_fty)?
         }
@@ -3407,28 +3409,45 @@ fn Interp.eval_pipe_arm(mut rt: Interp, left: CoreId, right: CoreId, env_id: u32
     let re: CoreExpr = rt.modules[rt.cur_mod_idx.to_u64()].exprs[right.raw.to_u64()].clone()
     match re {
         CoreExpr.TryProp { target } => {
-            let te: CoreExpr = rt.modules[rt.cur_mod_idx.to_u64()].exprs[target.raw.to_u64()].clone()
-            match te {
-                CoreExpr.Call { callee, args, .. } => rt.eval_call_core(callee, args, env_id, true, ls.val, left, is_tail, pipe_expr_id, exp_ty)?,
-                _ => fail InterpTrap.new(TrapKind.TypeError, "Unsupported piped TryProp target"),
-            }
+            re = rt.modules[rt.cur_mod_idx.to_u64()].exprs[target.raw.to_u64()].clone()
         },
+        _ => {},
+    }
+    match re {
+        CoreExpr.TryProp { .. } => fail InterpTrap.new(TrapKind.TypeError, "Unsupported nested piped TryProp target"),
         CoreExpr.Call { callee, args, .. } => rt.eval_call_core(callee, args, env_id, true, ls.val, left, is_tail, pipe_expr_id, exp_ty)?,
         CoreExpr.Field { target, field } => {
-            let te: CoreExpr = rt.modules[rt.cur_mod_idx.to_u64()].exprs[target.raw.to_u64()].clone()
-            let ns_opt: Option<str> = match te {
-                CoreExpr.Var { name } => .Some(name),
-                CoreExpr.Path { segs } => {
-                    if segs.len() > 0u64 {
-                        let acc: str = segs[0u64].clone()
-                        let si: u64 = 1u64
-                        while si < segs.len() { acc = "${acc}.${segs[si]}"; si = si + 1u64 }
-                        .Some(acc)
-                    } else {
-                        .None
+            let ns_opt: Option<str> = {
+                let parts: Vec<str> = Vec.new()
+                let cur_id: CoreId = target
+                let ok_ns: bool = true
+                while true {
+                    let cur_e: CoreExpr = rt.modules[rt.cur_mod_idx.to_u64()].exprs[cur_id.raw.to_u64()].clone()
+                    match cur_e {
+                        CoreExpr.Var { name } => { parts.push(name); break },
+                        CoreExpr.Path { segs } => {
+                            let si: u64 = segs.len()
+                            while si > 0u64 { si = si - 1u64; parts.push(segs[si].clone()) }
+                            break
+                        },
+                        CoreExpr.Field { target: inner_t, field: inner_f } => {
+                            parts.push(inner_f)
+                            cur_id = inner_t
+                        },
+                        _ => { ok_ns = false; break },
                     }
-                },
-                _ => .None,
+                }
+                if ok_ns && parts.len() > 0u64 {
+                    let idx_p: u64 = parts.len() - 1u64
+                    let acc: str = parts[idx_p].clone()
+                    while idx_p > 0u64 {
+                        idx_p = idx_p - 1u64
+                        acc = "${acc}.${parts[idx_p]}"
+                    }
+                    .Some(acc)
+                } else {
+                    .None
+                }
             }
             match ns_opt {
                 .Some(name) => {
@@ -3450,7 +3469,7 @@ fn Interp.eval_pipe_arm(mut rt: Interp, left: CoreId, right: CoreId, env_id: u32
                                 .Some(fi) => {
                                     let p0_val: ValId = if !rt.in_contract {
                                         match rt.lookup_inst_params(pipe_expr_id) {
-                                            .Some(ip) => if ip.len() > 0u64 { rt.coerce_val_to_ty(ls.val, ip[0u64])? } else { ls.val },
+                                            .Some(ip) => if ip.len() > 0u64 { rt.adjust_and_coerce_pipe_arg(ls.val, left, ip[0u64])? } else { ls.val },
                                             .None => ls.val,
                                         }
                                     } else {
@@ -3485,7 +3504,25 @@ fn Interp.eval_pipe_arm(mut rt: Interp, left: CoreId, right: CoreId, env_id: u32
             match rt.vp.vals[rf_u.raw.to_u64()] {
                 Value.Closure { info_idx } => {
                     let (_, pts) = rt.closure_param_meta(info_idx)
-                    let arg0: ValId = if pts.len() > 0u64 { rt.coerce_val_to_ty(ls.val, pts[0u64])? } else { ls.val }
+                    let arg0: ValId = {
+                        let used_ip: bool = false
+                        let out_a: ValId = ls.val
+                        if !rt.in_contract {
+                            match rt.lookup_inst_params(pipe_expr_id) {
+                                .Some(ip) => {
+                                    if ip.len() > 0u64 {
+                                        out_a = rt.adjust_and_coerce_pipe_arg(ls.val, left, ip[0u64])?
+                                        used_ip = true
+                                    }
+                                },
+                                .None => {},
+                            }
+                        }
+                        if !used_ip && pts.len() > 0u64 {
+                            out_a = rt.adjust_and_coerce_pipe_arg(ls.val, left, pts[0u64])?
+                        }
+                        out_a
+                    }
                     let one: Vec<ValId> = Vec.new()
                     one.push(arg0)
                     let cs_p = rt.call_closure(info_idx, one)?
@@ -3499,7 +3536,7 @@ fn Interp.eval_pipe_arm(mut rt: Interp, left: CoreId, right: CoreId, env_id: u32
                 .Some(fi) => {
                     let p0_val: ValId = if !rt.in_contract {
                         match rt.lookup_inst_params(pipe_expr_id) {
-                            .Some(ip) => if ip.len() > 0u64 { rt.coerce_val_to_ty(ls.val, ip[0u64])? } else { ls.val },
+                            .Some(ip) => if ip.len() > 0u64 { rt.adjust_and_coerce_pipe_arg(ls.val, left, ip[0u64])? } else { ls.val },
                             .None => ls.val,
                         }
                     } else {
@@ -3520,8 +3557,28 @@ fn Interp.eval_pipe_arm(mut rt: Interp, left: CoreId, right: CoreId, env_id: u32
             let rv_u: ValId = unwrap_opaque_val(rt.vp, rs.val)
             match rt.vp.vals[rv_u.raw.to_u64()] {
                 Value.Closure { info_idx } => {
+                    let (_, pts) = rt.closure_param_meta(info_idx)
+                    let arg0: ValId = {
+                        let used_ip: bool = false
+                        let out_a: ValId = ls.val
+                        if !rt.in_contract {
+                            match rt.lookup_inst_params(pipe_expr_id) {
+                                .Some(ip) => {
+                                    if ip.len() > 0u64 {
+                                        out_a = rt.adjust_and_coerce_pipe_arg(ls.val, left, ip[0u64])?
+                                        used_ip = true
+                                    }
+                                },
+                                .None => {},
+                            }
+                        }
+                        if !used_ip && pts.len() > 0u64 {
+                            out_a = rt.adjust_and_coerce_pipe_arg(ls.val, left, pts[0u64])?
+                        }
+                        out_a
+                    }
                     let one: Vec<ValId> = Vec.new()
-                    one.push(ls.val)
+                    one.push(arg0)
                     let cs_p = rt.call_closure(info_idx, one)?
                     rt.unwrap_call_ret_if_concrete(cs_p, pipe_eff_ty)?
                 },
@@ -3534,8 +3591,28 @@ fn Interp.eval_pipe_arm(mut rt: Interp, left: CoreId, right: CoreId, env_id: u32
             let rg_u: ValId = unwrap_opaque_val(rt.vp, rs.val)
             match rt.vp.vals[rg_u.raw.to_u64()] {
                 Value.Closure { info_idx } => {
+                    let (_, pts) = rt.closure_param_meta(info_idx)
+                    let arg0: ValId = {
+                        let used_ip: bool = false
+                        let out_a: ValId = ls.val
+                        if !rt.in_contract {
+                            match rt.lookup_inst_params(pipe_expr_id) {
+                                .Some(ip) => {
+                                    if ip.len() > 0u64 {
+                                        out_a = rt.adjust_and_coerce_pipe_arg(ls.val, left, ip[0u64])?
+                                        used_ip = true
+                                    }
+                                },
+                                .None => {},
+                            }
+                        }
+                        if !used_ip && pts.len() > 0u64 {
+                            out_a = rt.adjust_and_coerce_pipe_arg(ls.val, left, pts[0u64])?
+                        }
+                        out_a
+                    }
                     let one: Vec<ValId> = Vec.new()
-                    one.push(ls.val)
+                    one.push(arg0)
                     let cs_p = rt.call_closure(info_idx, one)?
                     rt.unwrap_call_ret_if_concrete(cs_p, pipe_eff_ty)?
                 },
@@ -4159,12 +4236,24 @@ fn Interp.eval_expr_inner(
     }
 }
 
+fn Interp.adjust_and_coerce_pipe_arg(
+    mut rt: Interp,
+    val_id: ValId,
+    expr_id: CoreId,
+    target_ty: taut_typecheck.TypeId,
+) -> ValId fails { InterpTrap } {
+    if target_ty.raw == taut_typecheck.NO_TYPE { return val_id }
+    let adj = rt.adjust_opaque_typevar_boundary(val_id, expr_id, target_ty)?
+    rt.coerce_val_to_ty(adj, target_ty)?
+}
+
 fn Interp.eval_call_args_in_order(
     mut rt: Interp,
     args_r: CoreRange,
     env_id: u32,
     has_lhs: bool,
     lhs_val: ValId,
+    lhs_expr_id: CoreId,
     param_names: view Vec<str>,
     param_tys: view Vec<taut_typecheck.TypeId>,
 ) -> (bool, EvalSig, Vec<ValId>) fails { InterpTrap } {
@@ -4173,7 +4262,7 @@ fn Interp.eval_call_args_in_order(
     let raw_vals: Vec<ValId> = Vec.new()
     if has_lhs {
         raw_labels.push("")
-        let coerced = if param_tys.len() > 0u64 { rt.coerce_val_to_ty(lhs_val, param_tys[0u64])? } else { lhs_val }
+        let coerced = if param_tys.len() > 0u64 { rt.adjust_and_coerce_pipe_arg(lhs_val, lhs_expr_id, param_tys[0u64])? } else { lhs_val }
         raw_vals.push(coerced)
     }
     let ai: u32 = 0u32
@@ -4967,7 +5056,7 @@ fn Interp.eval_call_core(
                                 let ddef: u32 = rt.domains[didx.to_u64()].def_id
                                 let empty_n: Vec<str> = Vec.new()
                                 let empty_t: Vec<taut_typecheck.TypeId> = Vec.new()
-                                let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, empty_n, empty_t)?
+                                let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, empty_n, empty_t)?
                                 if aborted { return ab_sig }
                                 let inner = unwrap_domain(rt.vp, vals[0u64])
                                 rt.check_domain_invs(didx, inner)?
@@ -4992,7 +5081,7 @@ fn Interp.eval_call_core(
                                     }
                                     let rty_c: taut_typecheck.TypeId = rt.modules[tmod.to_u64()].fns[fi.to_u64()].ret_ty
                                     let pts = rt.lookup_fn_call_param_tys(call_expr_id, args_r, has_lhs, lhs_expr_id, pns, pts, rty_c, call_eff_ty)
-                                    let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, pns, pts)?
+                                    let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, pns, pts)?
                                     if aborted { return ab_sig }
                                     if is_tail && rt.tail_active && rt.tail_mod_idx == tmod && rt.tail_fn_idx == fi {
                                         return sig_bounce(vals)
@@ -5078,7 +5167,7 @@ fn Interp.eval_call_core(
                                 eff_args_r = CoreRange { start: args_r.start + 1u32, len: args_r.len - 1u32 }
                             }
                         }
-                        let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(eff_args_r, env_id, eff_has_lhs, eff_lhs_val, b_pns, b_pts)?
+                        let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(eff_args_r, env_id, eff_has_lhs, eff_lhs_val, lhs_expr_id, b_pns, b_pts)?
                         if aborted { return ab_sig }
                         // Contract-mode `Decimal.mul_int` / `Decimal.mul` / `Decimal.div` on unbounded `MathDecimal` / `MathInt`.
                         if rt.in_contract && (ns == "Decimal" || ns == "Decimal53" || ns == "DecimalBig") {
@@ -5126,7 +5215,7 @@ fn Interp.eval_call_core(
                                 Value.ArrayBuilder { .. } => {
                                     let empty_n: Vec<str> = Vec.new()
                                     let empty_t: Vec<taut_typecheck.TypeId> = Vec.new()
-                                    let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, true, bv, empty_n, empty_t)?
+                                    let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, true, bv, CoreId { raw: NO_CORE }, empty_n, empty_t)?
                                     if aborted { return ab_sig }
                                     let out = call_builtin(mut rt.vp, "ArrayBuilder", field, vals.view_of(), rt.in_contract)?
                                     return sig_ok(out)
@@ -5155,7 +5244,7 @@ fn Interp.eval_call_core(
                                     }
                                 },
                             }
-                            let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, empty_n, c_tys)?
+                            let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, empty_n, c_tys)?
                             if aborted { return ab_sig }
                             match rt.eval_ctor(rt.cur_mod_idx, qtag, vals, Vec.new(), false)? {
                                 .Some(cv) => return sig_ok(cv),
@@ -5184,7 +5273,7 @@ fn Interp.eval_call_core(
                         }
                     },
                 }
-                let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, empty_n, c_tys)?
+                let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, empty_n, c_tys)?
                 if aborted { return ab_sig }
                 match rt.eval_ctor(rt.cur_mod_idx, nm, vals, Vec.new(), false)? {
                     .Some(cv) => return sig_ok(cv),
@@ -5213,7 +5302,7 @@ fn Interp.eval_call_core(
                                 }
                                 let rty_c: taut_typecheck.TypeId = rt.modules[tmod.to_u64()].fns[fi.to_u64()].ret_ty
                                 let pts = rt.lookup_fn_call_param_tys(call_expr_id, args_r, has_lhs, lhs_expr_id, pns, pts, rty_c, call_eff_ty)
-                                let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, pns, pts)?
+                                let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, pns, pts)?
                                 if aborted { return ab_sig }
                                 if is_tail && rt.tail_active && rt.tail_mod_idx == tmod && rt.tail_fn_idx == fi {
                                     return sig_bounce(vals)
@@ -5242,7 +5331,7 @@ fn Interp.eval_call_core(
                                 }
                             },
                         }
-                        let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, empty_n, c_tys)?
+                        let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, empty_n, c_tys)?
                         if aborted { return ab_sig }
                         match rt.eval_ctor(rt.cur_mod_idx, qtag, vals, Vec.new(), false)? {
                             .Some(cv) => return sig_ok(cv),
@@ -5262,13 +5351,13 @@ fn Interp.eval_call_core(
                         _ => {
                             let empty_n: Vec<str> = Vec.new()
                             let empty_t: Vec<taut_typecheck.TypeId> = Vec.new()
-                            let (aborted, ab_sig, _) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, empty_n, empty_t)?
+                            let (aborted, ab_sig, _) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, empty_n, empty_t)?
                             if aborted { return ab_sig }
                             fail InterpTrap.new(TrapKind.TypeError, "Value '${name}' is not callable")
                         },
                     }
                     let (pns, pts) = rt.closure_param_meta(cl_idx)
-                    let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, pns, pts)?
+                    let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, pns, pts)?
                     if aborted { return ab_sig }
                     let cs_v = rt.call_closure(cl_idx, vals)?
                     return rt.unwrap_call_ret_if_concrete(cs_v, call_eff_ty)?
@@ -5288,7 +5377,7 @@ fn Interp.eval_call_core(
                     }
                     let rty_c: taut_typecheck.TypeId = rt.modules[rt.cur_mod_idx.to_u64()].fns[fi.to_u64()].ret_ty
                     let pts = rt.lookup_fn_call_param_tys(call_expr_id, args_r, has_lhs, lhs_expr_id, pns, pts, rty_c, call_eff_ty)
-                    let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, pns, pts)?
+                    let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, pns, pts)?
                     if aborted { return ab_sig }
                     if is_tail && rt.tail_active && rt.tail_mod_idx == rt.cur_mod_idx && rt.tail_fn_idx == fi {
                         return sig_bounce(vals)
@@ -5306,13 +5395,13 @@ fn Interp.eval_call_core(
                         _ => {
                             let empty_n: Vec<str> = Vec.new()
                             let empty_t: Vec<taut_typecheck.TypeId> = Vec.new()
-                            let (aborted, ab_sig, _) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, empty_n, empty_t)?
+                            let (aborted, ab_sig, _) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, empty_n, empty_t)?
                             if aborted { return ab_sig }
                             fail InterpTrap.new(TrapKind.TypeError, "Value '${name}' is not callable")
                         },
                     }
                     let (pns, pts) = rt.closure_param_meta(cl_idx)
-                    let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, pns, pts)?
+                    let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, pns, pts)?
                     if aborted { return ab_sig }
                     let cs_l = rt.call_closure(cl_idx, vals)?
                     return rt.unwrap_call_ret_if_concrete(cs_l, call_eff_ty)?
@@ -5332,7 +5421,7 @@ fn Interp.eval_call_core(
                     }
                 },
             }
-            let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, empty_n, c_tys)?
+            let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, empty_n, c_tys)?
             if aborted { return ab_sig }
             match rt.eval_ctor(rt.cur_mod_idx, name, vals, Vec.new(), false)? {
                 .Some(cv) => return sig_ok(cv),
@@ -5349,13 +5438,21 @@ fn Interp.eval_call_core(
         _ => {
             let empty_n: Vec<str> = Vec.new()
             let empty_t: Vec<taut_typecheck.TypeId> = Vec.new()
-            let (aborted, ab_sig, _) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, empty_n, empty_t)?
+            let (aborted, ab_sig, _) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, empty_n, empty_t)?
             if aborted { return ab_sig }
             fail InterpTrap.new(TrapKind.TypeError, "Callee is not callable")
         },
     }
-    let (pns, pts) = rt.closure_param_meta(cl_idx)
-    let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, pns, pts)?
+    let (pns, pts_raw) = rt.closure_param_meta(cl_idx)
+    let pts: Vec<taut_typecheck.TypeId> = if !rt.in_contract {
+        match rt.lookup_inst_params(call_expr_id) {
+            .Some(ip) => if ip.len() == pts_raw.len() { ip } else { pts_raw },
+            .None => pts_raw,
+        }
+    } else {
+        pts_raw
+    }
+    let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, pns, pts)?
     if aborted { return ab_sig }
     let cs_g = rt.call_closure(cl_idx, vals)?
     rt.unwrap_call_ret_if_concrete(cs_g, call_eff_ty)?

@@ -3827,6 +3827,269 @@ pub export fn main(n: Int) -> Int = {
       expectStatus: "trap",
       expectTrapKind: "InvariantViolation",
     },
+    {
+      id: "domain/c73-b18-a-bare-pipe-hold",
+      group: "domain",
+      src: `module B18Bare
+level L1
+realm shared
+pub domain Q = Int in 0..=10
+fn hold(x: a) -> fn(Int) -> a = fn(k: Int) => x
+pub export fn main(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let h: fn(Int) -> Q = (q + q) |> hold
+  if h(1) > Q.max { 99 } else { 1 }
+}
+`,
+      fn: "B18Bare.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c73-b18-c-paren-callee-hold",
+      group: "domain",
+      src: `module B18Paren
+level L1
+realm shared
+pub domain Q = Int in 0..=10
+fn hold(x: a) -> fn(Int) -> a = fn(k: Int) => x
+pub export fn main(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let h: fn(Int) -> Q = (hold)(q + q)
+  if h(1) > Q.max { 99 } else { 1 }
+}
+`,
+      fn: "B18Paren.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c73-b18-d-pos-bare-pipe-opaque",
+      group: "domain",
+      src: `module B18Pos
+level L1
+realm shared
+pub opaque type Pos = Int
+  invariant self > 3
+fn hold(x: a) -> fn(Int) -> a = fn(k: Int) => x
+pub export fn main(n: Int) -> Int = {
+  let h: fn(Int) -> Pos = (0 - n) |> hold
+  let i: Int = h(1)
+  i
+}
+`,
+      fn: "B18Pos.main",
+      args: [vInt(5)],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c73-b18-bare-pipe-phantom-em",
+      group: "domain",
+      src: `module B18Em
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 3
+fn em(x: a) -> Array(a) = []
+pub export fn main(n: Int) -> Int = {
+  let a: Array(Pos) = n |> em
+  Array.len(a)
+}
+`,
+      fn: "B18Em.main",
+      args: [vInt(1)],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c73-b18-multimod-l-hold-pipe",
+      group: "domain",
+      files: {
+        "src/L.tt": `module L
+level L1
+realm shared
+pub fn hold(x: a) -> fn(Int) -> a = fn(k: Int) => x
+`,
+        "src/M.tt": `module M
+level L1
+realm shared
+import L
+pub domain Q = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let h: fn(Int) -> Q = (q + q) |> L.hold
+  if h(1) > Q.max { 99 } else { 1 }
+}
+`,
+      },
+      fn: "M.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c73-b18-multimod-pl-hold-pipe",
+      group: "domain",
+      files: {
+        "src/P/L.tt": `module P.L
+level L1
+realm shared
+pub fn hold(x: a) -> fn(Int) -> a = fn(k: Int) => x
+`,
+        "src/M.tt": `module M
+level L1
+realm shared
+import P.L
+pub domain Q = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let h: fn(Int) -> Q = (q + q) |> P.L.hold
+  if h(1) > Q.max { 99 } else { 1 }
+}
+`,
+      },
+      fn: "M.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c73-pipe-wrap",
+      group: "domain",
+      src: `module PipeWrap
+level L1
+realm shared
+pub opaque type B(a) = a
+fn mk(v: a) -> B(a) = v
+fn id(v: a) -> a = v
+fn add(x: a) -> B(a) = x |> id
+pub export fn wrap(n: Int) -> Int = {
+  if add(x: mk(v: n)) == mk(v: mk(v: n)) { 1 } else { 0 }
+}
+`,
+      fn: "PipeWrap.wrap",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c73-pipe-wrap-call",
+      group: "domain",
+      src: `module PipeWrapCall
+level L1
+realm shared
+pub opaque type B(a) = a
+fn mk(v: a) -> B(a) = v
+fn id(v: a) -> a = v
+fn add(x: a) -> B(a) = x |> id()
+pub export fn wrap(n: Int) -> Int = {
+  if add(x: mk(v: n)) == mk(v: mk(v: n)) { 1 } else { 0 }
+}
+`,
+      fn: "PipeWrapCall.wrap",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c73-pipe-peel",
+      group: "domain",
+      src: `module PipePeel
+level L1
+realm shared
+pub opaque type B(a) = a
+fn mk(v: a) -> B(a) = v
+fn id(v: a) -> a = v
+fn extract(x: B(a)) -> a = x |> id
+pub export fn wrap(n: Int) -> Int = {
+  if extract(x: mk(v: mk(v: n))) == mk(v: n) { 1 } else { 0 }
+}
+`,
+      fn: "PipePeel.wrap",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c73-let-tuple-peel",
+      group: "domain",
+      src: `module LetTuple
+level L1
+realm shared
+pub opaque type B(a) = a
+fn mk(v: a) -> B(a) = v
+fn extract(x: B(a)) -> a = {
+  let y: (a, Int) = (x, 1)
+  y.0
+}
+pub export fn wrap(n: Int) -> Int = {
+  if extract(x: mk(v: mk(v: n))) == mk(v: n) { 1 } else { 0 }
+}
+`,
+      fn: "LetTuple.wrap",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c73-c72-1-bare-pipe-try-prop",
+      group: "domain",
+      src: `module BarePipeTryProp
+level L1
+realm shared
+pub error E =
+  | Bad
+fn boom(x: Int) -> Int fails E = {
+  fail Bad
+}
+pub export fn main(n: Int) -> Int = {
+  try { n |> boom? } catch { Bad => 42 }
+}
+`,
+      fn: "BarePipeTryProp.main",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c73-c72-2-record-field-opaque-adjust",
+      group: "domain",
+      src: `module RecOpaqueAdj
+level L1
+realm shared
+pub opaque type B(a) = a
+fn mk(v: a) -> B(a) = v
+fn un_rec(b: B(a)) -> { v: a } = { v: b }
+fn mk_rec(x: a) -> { v: B(a) } = { v: x }
+pub export fn main(n: Int) -> Int = {
+  let ok1 = un_rec(b: mk(v: mk(v: n))).v == mk(v: n)
+  let ok2 = mk_rec(x: mk(v: n)).v == mk(v: mk(v: n))
+  if ok1 && ok2 { 1 } else { 0 }
+}
+`,
+      fn: "RecOpaqueAdj.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c73-c72-2-record-param-typevar-collect",
+      group: "domain",
+      src: `module RecParamTv
+level L1
+realm shared
+pub opaque type B(a) = a
+fn mk(v: a) -> B(a) = v
+fn un_rp(r: { b: B(a), y: a }) -> Bool where a: Eq = {
+  let z: a = r.b
+  z == r.y
+}
+pub export fn main(n: Int) -> Int = {
+  if un_rp(r: { b: mk(v: mk(v: n)), y: mk(v: n) }) { 1 } else { 0 }
+}
+`,
+      fn: "RecParamTv.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
   ];
 }
 

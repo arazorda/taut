@@ -1916,6 +1916,14 @@ pub fn check_call_expr(
                                 Option.None => {},
                             }
                         }
+                        let imp_segs: Vec<str> = Vec.new()
+                        imp_segs.push(qual)
+                        imp_segs.push(fn_nm)
+                        let ilk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, imp_segs)
+                        if ilk.found && !ilk.is_private && ilk.kind == DECL_KIND_FN {
+                            let finfo: FnInfo = ctx.env.fns[ilk.idx.to_u64()]
+                            return check_user_fn_call_pipe_ex(mut ctx, finfo, false, TypeId { raw: NO_TYPE }, args_sr, sp, true, expected)
+                        }
                     },
                     Option.None => {},
                 }
@@ -2192,6 +2200,71 @@ pub fn dedup_post_unify_narrowings(
     }
 }
 
+pub fn make_lambda_subst_hint(
+    mut ctx: CheckCtx,
+    pat: TypeId,
+    arg_expr: u32,
+    subst: SubstMap,
+) -> TypeId {
+    let lam_node: u32 = unwrap_paren_expr(ctx.ast, arg_expr)
+    let lps: taut_syntax.SliceRange = match ctx.ast.exprs[lam_node.to_u64()].kind {
+        taut_syntax.ExprKind.Lambda { params, ret: _, body: _ } => params,
+        _ => return TypeId { raw: NO_TYPE },
+    }
+    match ctx.env.pool.kind(pat) {
+        TypeKind.Fn { params: fp_l, ret: fr_l, fails: ff_l, uses: fu_l, regions: frg_l } => {
+            // Seed a local subst with existing bindings plus any explicitly annotated lambda params
+            // (so `Wm(fn(z: Q) => z + z, q)` and `W { f: fn(z: Q) => z + z, v: q }` self-infer `a = Q`).
+            let pre_subst: SubstMap = SubstMap.new()
+            for kv in subst.map.keys_view() {
+                match subst.get(kv) {
+                    Option.Some(vt) => pre_subst.set(kv, vt),
+                    Option.None => {},
+                }
+            }
+            let pi_pre: u32 = 0u32
+            while pi_pre < fp_l.len && pi_pre < lps.len {
+                let lp_pre: view taut_syntax.LambdaParam = ctx.ast.lambda_params[(lps.start + pi_pre).to_u64()]
+                if lp_pre.ty != taut_syntax.NO_ID {
+                    let ann_ty: TypeId = resolve_local_ty(mut ctx, lp_pre.ty)
+                    let _ = unify_generic(mut ctx.env.pool, ctx.env.pool.id_at(fp_l, pi_pre), ann_ty, mut pre_subst, false)
+                }
+                pi_pre = pi_pre + 1u32
+            }
+            let sr_l: TypeId = substitute_ty(mut ctx.env.pool, fr_l, pre_subst)
+            if sr_l.raw != fr_l.raw && !contains_infer_var(ctx.env.pool, sr_l) && !ty_has_unnarrowed_dom(ctx.env.pool, sr_l) {
+                let all_params_safe: bool = true
+                let sp_v: Vec<TypeId> = Vec.with_capacity(fp_l.len.to_u64())
+                let li: u32 = 0u32
+                while li < fp_l.len {
+                    let lp_sub: TypeId = substitute_ty(mut ctx.env.pool, ctx.env.pool.id_at(fp_l, li), pre_subst)
+                    if contains_infer_var(ctx.env.pool, lp_sub) {
+                        let has_ann: bool = if li < lps.len {
+                            ctx.ast.lambda_params[(lps.start + li).to_u64()].ty != taut_syntax.NO_ID
+                        } else {
+                            false
+                        }
+                        if !has_ann { all_params_safe = false }
+                    }
+                    sp_v.push(lp_sub)
+                    li = li + 1u32
+                }
+                if all_params_safe {
+                    let ef_v: Vec<TypeId> = Vec.new()
+                    let eu_v: Vec<u32> = Vec.new()
+                    let fi_l: u32 = 0u32
+                    while fi_l < ff_l.len { ef_v.push(ctx.env.pool.id_at(ff_l, fi_l)); fi_l = fi_l + 1u32 }
+                    let ui_l: u32 = 0u32
+                    while ui_l < fu_l.len { eu_v.push(ctx.env.pool.u32_at(fu_l, ui_l)); ui_l = ui_l + 1u32 }
+                    return ctx.env.pool.mk_fn(sp_v.view_of(), sr_l, ef_v.view_of(), eu_v.view_of(), frg_l)
+                }
+            }
+            TypeId { raw: NO_TYPE }
+        },
+        _ => TypeId { raw: NO_TYPE },
+    }
+}
+
 fn check_ctor_call_prefixed(
     mut ctx: CheckCtx,
     mod_prefix: Vec<str>,
@@ -2304,8 +2377,15 @@ fn check_ctor_call_prefixed(
                     } else {
                         TypeId { raw: NO_TYPE }
                     }
+                    let lam_hint_c: TypeId = if has_v && ctx_sub_t.raw == NO_TYPE {
+                        make_lambda_subst_hint(mut ctx, raw_t, a.value, subst)
+                    } else {
+                        TypeId { raw: NO_TYPE }
+                    }
                     let arg_hint: TypeId = if ctx_sub_t.raw != NO_TYPE {
                         ctx_sub_t
+                    } else if lam_hint_c.raw != NO_TYPE {
+                        lam_hint_c
                     } else if has_v {
                         TypeId { raw: NO_TYPE }
                     } else {
@@ -2332,22 +2412,20 @@ fn check_ctor_call_prefixed(
                                 let gs: str = format_type(ctx.env.pool, ctx.env.interner, ctx_sub_t)
                                 ctx.diag("TypeMismatch", a.span, "Constructor '${ctor_name}' argument type '${gs}' does not match '${es}'")
                             }
-                        } else {
-                            let snap_ids: Vec<u32> = Vec.new()
-                            let snap_tys: Vec<TypeId> = Vec.new()
-                            snapshot_unnarrowed_bindings(ctx.env.pool, subst, mut snap_ids, mut snap_tys)
-                            if !unify_generic(mut ctx.env.pool, raw_t, aty, mut subst, true) {
-                                if is_same_mod_opaque_wrap_candidate(ctx, raw_t, aty) {
-                                    ctor_arg_deferred[ctor_arg_deferred.len() - 1u64] = true
-                                } else {
-                                    let es: str = format_type(ctx.env.pool, ctx.env.interner, raw_t)
-                                    let gs: str = format_type(ctx.env.pool, ctx.env.interner, aty)
-                                    ctx.diag("TypeMismatch", a.span, "Constructor '${ctor_name}' argument type '${gs}' does not match '${es}'")
-                                }
+                        } else if !unify_generic_first_occ(mut ctx.env.pool, raw_t, aty, mut subst) {
+                            // Check in order (no deferral for generic constructors; matches Phase 0A
+                            // `LaterTuple.tt` reject and `PriorTuple.tt` / `RigidTuple.tt` accept).
+                            let sub_now_c: TypeId = substitute_ty(mut ctx.env.pool, raw_t, subst)
+                            if sub_now_c.raw != raw_t.raw
+                                && !contains_infer_var(ctx.env.pool, sub_now_c)
+                                && is_same_mod_opaque_wrap_candidate(ctx, sub_now_c, aty)
+                            {
+                                let _ = ctx.check_assign(sub_now_c, aty, a.span, "ctor")
                             } else {
-                                // Keep first-occurrence unnarrowed domain bindings recursively when unannotated
-                                // (matches Phase 0A `Constructor.tt` / `c647/r2-first-occ-adt`).
-                                restore_unnarrowed_bindings(mut subst, snap_ids.view_of(), snap_tys.view_of())
+                                let code_c: view str = if ctx.env.pool.kind(aty) is TypeKind.Domain { .. } && is_same_mod_opaque_wrap_candidate(ctx, raw_t, aty) { "DomainMismatch" } else { "TypeMismatch" }
+                                let es: str = format_type(ctx.env.pool, ctx.env.interner, raw_t)
+                                let gs: str = format_type(ctx.env.pool, ctx.env.interner, aty)
+                                ctx.diag(code_c, a.span, "Constructor '${ctor_name}' argument type '${gs}' does not match '${es}'")
                             }
                         }
                     } else {
@@ -2355,24 +2433,14 @@ fn check_ctor_call_prefixed(
                     }
                     i = i + 1u32
                 }
-                // Post-unification validation: catch incompatible earlier function args (`ForgeTuple.tt`)
-                // and resolve deferred same-module opaque wraps (`PriorTuple.tt`).
+                // Post-unification validation: validate solved components even if a sibling type var
+                // remains unresolved (closes `ReverseTuple.tt`, `ForgeTuple.tt`).
                 let cok: u64 = 0u64
                 while cok < ctor_arg_tys.len() {
                     let pat_c: TypeId = ctor_arg_pats[cok]
-                    if ctor_arg_deferred[cok] {
+                    if !ctor_arg_used_ctx[cok] && ty_has_type_var(ctx.env.pool, pat_c) {
                         let final_c: TypeId = substitute_ty(mut ctx.env.pool, pat_c, subst)
-                        if !contains_infer_var(ctx.env.pool, final_c) && !ty_has_type_var(ctx.env.pool, final_c) {
-                            let _ = ctx.check_assign(final_c, ctor_arg_tys[cok], ctor_arg_spans[cok], "ctor")
-                        } else {
-                            let code_c: view str = if ctx.env.pool.kind(ctor_arg_tys[cok]) is TypeKind.Domain { .. } { "DomainMismatch" } else { "TypeMismatch" }
-                            let es: str = format_type(ctx.env.pool, ctx.env.interner, pat_c)
-                            let gs: str = format_type(ctx.env.pool, ctx.env.interner, ctor_arg_tys[cok])
-                            ctx.diag(code_c, ctor_arg_spans[cok], "Constructor '${ctor_name}' argument type '${gs}' does not match '${es}'")
-                        }
-                    } else if !ctor_arg_used_ctx[cok] && ty_has_type_var(ctx.env.pool, pat_c) {
-                        let final_c: TypeId = substitute_ty(mut ctx.env.pool, pat_c, subst)
-                        if !contains_infer_var(ctx.env.pool, final_c) {
+                        if !(ctx.env.pool.kind(final_c) is TypeKind.TypeVar { is_infer: true, .. }) {
                             let prev_nar_c: u64 = ctx.narrowings.len()
                             let prev_op_c: u64 = ctx.opaque_obligations.len()
                             let ok_c: bool = ctx.check_assign(final_c, ctor_arg_tys[cok], ctor_arg_spans[cok], "ctor")
@@ -2752,49 +2820,7 @@ fn check_user_fn_call_pipe_ex(
             TypeId { raw: NO_TYPE }
         }
         let lam_sub_hint: TypeId = if ctx_sub_p.raw == NO_TYPE && param_has_var && is_lambda_arg {
-            match ctx.env.pool.kind(pty) {
-                TypeKind.Fn { params: fp_l, ret: fr_l, fails: ff_l, uses: fu_l, regions: frg_l } => {
-                    let sr_l: TypeId = substitute_ty(mut ctx.env.pool, fr_l, subst)
-                    if sr_l.raw != fr_l.raw && !contains_infer_var(ctx.env.pool, sr_l) && !ty_has_unnarrowed_dom(ctx.env.pool, sr_l) {
-                        let lam_node: u32 = unwrap_paren_expr(ctx.ast, a.value)
-                        let all_params_safe: bool = true
-                        let sp_v: Vec<TypeId> = Vec.with_capacity(fp_l.len.to_u64())
-                        let li: u32 = 0u32
-                        while li < fp_l.len {
-                            let lp_sub: TypeId = substitute_ty(mut ctx.env.pool, ctx.env.pool.id_at(fp_l, li), subst)
-                            if contains_infer_var(ctx.env.pool, lp_sub) {
-                                let has_ann: bool = match ctx.ast.exprs[lam_node.to_u64()].kind {
-                                    taut_syntax.ExprKind.Lambda { params: lps, ret: _, body: _ } => {
-                                        if li < lps.len {
-                                            ctx.ast.lambda_params[(lps.start + li).to_u64()].ty != taut_syntax.NO_ID
-                                        } else {
-                                            false
-                                        }
-                                    },
-                                    _ => false,
-                                }
-                                if !has_ann { all_params_safe = false }
-                            }
-                            sp_v.push(lp_sub)
-                            li = li + 1u32
-                        }
-                        if all_params_safe {
-                            let ef_v: Vec<TypeId> = Vec.new()
-                            let eu_v: Vec<u32> = Vec.new()
-                            let fi_l: u32 = 0u32
-                            while fi_l < ff_l.len { ef_v.push(ctx.env.pool.id_at(ff_l, fi_l)); fi_l = fi_l + 1u32 }
-                            let ui_l: u32 = 0u32
-                            while ui_l < fu_l.len { eu_v.push(ctx.env.pool.u32_at(fu_l, ui_l)); ui_l = ui_l + 1u32 }
-                            ctx.env.pool.mk_fn(sp_v.view_of(), sr_l, ef_v.view_of(), eu_v.view_of(), frg_l)
-                        } else {
-                            TypeId { raw: NO_TYPE }
-                        }
-                    } else {
-                        TypeId { raw: NO_TYPE }
-                    }
-                },
-                _ => TypeId { raw: NO_TYPE },
-            }
+            make_lambda_subst_hint(mut ctx, pty, a.value, subst)
         } else {
             TypeId { raw: NO_TYPE }
         }
@@ -2920,7 +2946,7 @@ fn check_user_fn_call_pipe_ex(
                 ctx.diag(code_d, arg_spans[oik], "Cannot unify argument type '${as_s}' with parameter type '${ps}' in call to '${finfo.name}'")
             }
         } else if !arg_used_ctx_sub[oik] && ty_has_type_var(ctx.env.pool, inst_params[oik]) {
-            if !contains_infer_var(ctx.env.pool, final_pty) {
+            if !(ctx.env.pool.kind(final_pty) is TypeKind.TypeVar { is_infer: true, .. }) {
                 let prev_nar_len: u64 = ctx.narrowings.len()
                 let prev_op_len: u64 = ctx.opaque_obligations.len()
                 let ok_post: bool = ctx.check_assign(final_pty, arg_tys[oik], arg_spans[oik], "arg")
@@ -3431,6 +3457,97 @@ fn check_pipe_fn_value_call(
     }
 }
 
+fn compute_pipe_lambda_lhs_hint(
+    mut ctx: CheckCtx,
+    left: u32,
+    right: u32,
+    expected: TypeId,
+) -> TypeId {
+    if expected.raw == NO_TYPE || ty_has_unnarrowed_dom(ctx.env.pool, expected) {
+        return TypeId { raw: NO_TYPE }
+    }
+    let is_lam_left: bool = match ctx.ast.exprs[unwrap_paren_expr(ctx.ast, left).to_u64()].kind {
+        taut_syntax.ExprKind.Lambda { .. } => true,
+        _ => false,
+    }
+    if !is_lam_left {
+        return TypeId { raw: NO_TYPE }
+    }
+    let eff_r: u32 = right
+    match ctx.ast.exprs[eff_r.to_u64()].kind {
+        taut_syntax.ExprKind.TryProp { target } => { eff_r = target },
+        _ => {},
+    }
+    let callee_id: u32 = match ctx.ast.exprs[eff_r.to_u64()].kind {
+        taut_syntax.ExprKind.Call { callee, args: _, trailing_block: _ } => callee,
+        _ => eff_r,
+    }
+    let fn_idx_opt: Option<u32> = match ctx.ast.exprs[callee_id.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => {
+            let nm: str = ctx.ast.idents[name.to_u64()].name.clone()
+            let is_loc_fn: bool = match ctx.lookup_local(nm) {
+                Option.Some(fty_l) => ctx.env.pool.kind(fty_l) is TypeKind.Fn { .. },
+                Option.None => false,
+            }
+            if is_loc_fn {
+                Option.None
+            } else {
+                let segs: Vec<str> = Vec.new()
+                segs.push(nm)
+                let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, segs)
+                if lk.found && lk.kind == DECL_KIND_FN { Option.Some(lk.idx) } else { Option.None }
+            }
+        },
+        taut_syntax.ExprKind.Field { target, field } => {
+            let fn_nm: str = ctx.ast.idents[field.to_u64()].name.clone()
+            let qual_opt: Option<str> = match ctx.ast.exprs[target.to_u64()].kind {
+                taut_syntax.ExprKind.Var { name } => Option.Some(ctx.ast.idents[name.to_u64()].name.clone()),
+                taut_syntax.ExprKind.PathExpr { path } => Option.Some(taut_syntax.Ast.path_str(ctx.ast, path)),
+                _ => Option.None,
+            }
+            match qual_opt {
+                Option.Some(qual) => {
+                    let segs: Vec<str> = Vec.new()
+                    segs.push(qual)
+                    segs.push(fn_nm)
+                    let ilk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, segs)
+                    if ilk.found && !ilk.is_private && ilk.kind == DECL_KIND_FN { Option.Some(ilk.idx) } else { Option.None }
+                },
+                Option.None => Option.None,
+            }
+        },
+        _ => Option.None,
+    }
+    let fn_idx: u32 = match fn_idx_opt {
+        Option.Some(fi) => fi,
+        Option.None => return TypeId { raw: NO_TYPE },
+    }
+    let finfo: view FnInfo = ctx.env.fns[fn_idx.to_u64()]
+    if finfo.param_types.len() < 1u64 { return TypeId { raw: NO_TYPE } }
+    let p0_raw: TypeId = finfo.param_types[0u64]
+    if !(ctx.env.pool.kind(p0_raw) is TypeKind.Fn { .. }) { return TypeId { raw: NO_TYPE } }
+    let quant_ids: Vec<u32> = Vec.new()
+    let qpi: u64 = 0u64
+    while qpi < finfo.param_types.len() {
+        collect_quant_var_ids(ctx.env.pool, finfo.param_types[qpi], mut quant_ids)
+        qpi = qpi + 1u64
+    }
+    collect_quant_var_ids(ctx.env.pool, finfo.ret_type, mut quant_ids)
+    if quant_ids.len() > 0u64 {
+        let imap: SubstMap = SubstMap.new()
+        let ir: TypeId = instantiate_type_vars(mut ctx.env.pool, finfo.ret_type, quant_ids.view_of(), mut imap)
+        let ip0: TypeId = instantiate_type_vars(mut ctx.env.pool, p0_raw, quant_ids.view_of(), mut imap)
+        let rs: SubstMap = SubstMap.new()
+        if unify_generic(mut ctx.env.pool, ir, expected, mut rs, false) {
+            let cand: TypeId = substitute_ty(mut ctx.env.pool, ip0, rs)
+            if cand.raw != ip0.raw && !contains_infer_var(ctx.env.pool, cand) {
+                return cand
+            }
+        }
+    }
+    TypeId { raw: NO_TYPE }
+}
+
 pub fn check_pipe_call(
     mut ctx: CheckCtx,
     left: u32,
@@ -3439,10 +3556,12 @@ pub fn check_pipe_call(
     expected: TypeId,
 ) -> TypeId {
     // Evaluate `left` EXACTLY ONCE and independently (matching Phase 0A `typecheck.ts:7608`,
-    // closing `Cast.tt` and `InnerIdPipe.tt` while keeping `Pipe.tt` working via `ret_subst`!).
+    // closing `Cast.tt` and `InnerIdPipe.tt`), while allowing contextual `Fn` hints on lambda
+    // literals (`PipeFnCall.tt`, `PipeFnBare.tt`).
+    let lam_lhs_hint: TypeId = compute_pipe_lambda_lhs_hint(mut ctx, left, right, expected)
     let prev_ni: bool = ctx.retry_saw_non_idempotent
     ctx.retry_saw_non_idempotent = false
-    let lty: TypeId = check_expr(mut ctx, left, TypeId { raw: NO_TYPE })
+    let lty: TypeId = check_expr(mut ctx, left, lam_lhs_hint)
     let left_saw_ni: bool = ctx.retry_saw_non_idempotent
     ctx.retry_saw_non_idempotent = prev_ni || left_saw_ni
     let left_is_block: bool = match ctx.ast.exprs[left.to_u64()].kind {
@@ -3480,20 +3599,10 @@ pub fn check_pipe_call_rhs_ex(
             return out
         },
         taut_syntax.ExprKind.Call { callee, args, trailing_block: _ } => {
+            // Do NOT unwrap `ExprKind.Block` or `ExprKind.Paren` around pipe targets (`B18b`):
+            // `(q + q) |> { hold }()`, `(q + q) |> (hold)()`, and `n |> { df }()` treat the
+            // callee as a first-class function value (matching Phase 0A).
             let eff_callee_p: u32 = callee
-            while true {
-                match ctx.ast.exprs[eff_callee_p.to_u64()].kind {
-                    taut_syntax.ExprKind.Paren { inner } => { eff_callee_p = inner },
-                    taut_syntax.ExprKind.Block { stmts, tail, is_view: _ } => {
-                        if stmts.len == 0u32 && tail != taut_syntax.NO_ID {
-                            eff_callee_p = tail
-                        } else {
-                            break
-                        }
-                    },
-                    _ => break,
-                }
-            }
             let ckind: taut_syntax.ExprKind = ctx.ast.exprs[eff_callee_p.to_u64()].kind
             match ckind {
                 taut_syntax.ExprKind.Field { target, field } => {
@@ -4081,21 +4190,9 @@ pub fn check_pipe_call_rhs_ex(
                 _ => {},
             }
             // Handle bare generic/top-level function pipe target (`(0 - n) |> id`, `6 |> use`, `PosPipe.tt`).
-            let eff_bare_r: u32 = right
-            while true {
-                match ctx.ast.exprs[eff_bare_r.to_u64()].kind {
-                    taut_syntax.ExprKind.Paren { inner } => { eff_bare_r = inner },
-                    taut_syntax.ExprKind.Block { stmts, tail, is_view: _ } => {
-                        if stmts.len == 0u32 && tail != taut_syntax.NO_ID {
-                            eff_bare_r = tail
-                        } else {
-                            break
-                        }
-                    },
-                    _ => break,
-                }
-            }
-            match ctx.ast.exprs[eff_bare_r.to_u64()].kind {
+            // Do NOT unwrap `ExprKind.Block` or `ExprKind.Paren` (`B18b`): `{ hold }` / `(hold)` / `{ df }` / `(df)`
+            // are first-class function values (matching Phase 0A).
+            match ctx.ast.exprs[right.to_u64()].kind {
                 taut_syntax.ExprKind.Var { name } => {
                     let nm_b: str = ctx.ast.idents[name.to_u64()].name.clone()
                     let is_local_fn_b: bool = match ctx.lookup_local(nm_b) {

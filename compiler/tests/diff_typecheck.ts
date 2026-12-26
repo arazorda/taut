@@ -3202,6 +3202,357 @@ pub export fn main(n: Int) -> Int = {
     { ok: false, code: "TypeMismatch" },
   );
 
+  // --- 33. Commit 73 #895 Opus c72 B18b (no Block/Paren unwrap on pipe targets) & fo27-fo29 ---
+  add(
+    "domain/c73-b18b-pipe-block-reject",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+fn hold(x: a) -> fn(Int) -> a = { fn(k: Int) => x }
+pub export fn main(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let h: fn(Int) -> Q = (q + q) |> { hold }
+  if h(1) > Q.max { 99 } else { 1 }
+}
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "domain/c73-b18b-pipe-block-call-reject",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+fn hold(x: a) -> fn(Int) -> a = { fn(k: Int) => x }
+pub export fn main(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let h: fn(Int) -> Q = (q + q) |> { hold }()
+  if h(1) > Q.max { 99 } else { 1 }
+}
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "domain/c73-b18b-pipe-paren-reject",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+fn hold(x: a) -> fn(Int) -> a = { fn(k: Int) => x }
+pub export fn main(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let h: fn(Int) -> Q = (q + q) |> (hold)
+  if h(1) > Q.max { 99 } else { 1 }
+}
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "domain/c73-b18b-pipe-paren-call-reject",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+fn hold(x: a) -> fn(Int) -> a = { fn(k: Int) => x }
+pub export fn main(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let h: fn(Int) -> Q = (q + q) |> (hold)()
+  if h(1) > Q.max { 99 } else { 1 }
+}
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "core/c73-b18b-pipe-requires-block-reject",
+    "core",
+    wrapMod(`
+fn df(x: Int) -> Int requires x > 0 = { x }
+pub export fn main(n: Int) -> Int = { n |> { df } }
+`),
+    { ok: false, code: "RequiresFunctionAsValueForbidden" },
+  );
+  add(
+    "core/c73-b18b-pipe-requires-paren-reject",
+    "core",
+    wrapMod(`
+fn df(x: Int) -> Int requires x > 0 = { x }
+pub export fn main(n: Int) -> Int = { n |> (df) }
+`),
+    { ok: false, code: "RequiresFunctionAsValueForbidden" },
+  );
+  add(
+    "domain/c73-fo27-adt-tuple-lambda-ok",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+pub type W(a) = | Wm(fn(a) -> a, a)
+fn t(z: Q) -> Int = { 1 }
+pub export fn main(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let s = Wm(fn(z: Q) => z + z, q)
+  match s { Wm(g, v) => t(z: g(v)), }
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c73-fo28-struct-lambda-first-ok",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+pub struct W(a) { f: fn(a) -> a, v: a }
+fn t(z: Q) -> Int = { 1 }
+pub export fn main(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let s = W { f: fn(z: Q) => z + z, v: q }
+  let g = s.f
+  t(z: g(s.v))
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c73-fo29-struct-lambda-second-ok",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+pub struct W(a) { v: a, f: fn(a) -> a }
+fn t(z: Q) -> Int = { 1 }
+pub export fn main(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let s = W { v: q, f: fn(z: Q) => z + z }
+  let g = s.f
+  t(z: g(s.v))
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c73-fo-adt-record-lambda-ok",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+pub type W(a) = | Mk { f: fn(a) -> a, v: a }
+fn t(z: Q) -> Int = { 1 }
+pub export fn main(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let s = Mk { f: fn(z: Q) => z + z, v: q }
+  match s { Mk { f, v } => t(z: f(v)), }
+}
+`),
+    { ok: true },
+  );
+
+  // --- 34. Commit 73 #903 Astra c72 findings (#1, #3, #5, #6) ---
+  add(
+    "unify/c73-reverse-struct-never-fn-reject",
+    "unify",
+    wrapMod(`
+pub type Opt(b) = | Just(b) | Nothing
+fn coerce(z: Never) -> Text = { z }
+pub struct S(a, b) { f: (fn(a) -> Text, Opt(b)), v: a }
+pub export fn wrap(n: Int) -> Text = {
+  let s = S { v: n, f: (coerce, Nothing) }
+  s.f.0(s.v)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "unify/c73-reverse-record-never-fn-reject",
+    "unify",
+    wrapMod(`
+pub type Opt(b) = | Just(b) | Nothing
+fn coerce(z: Never) -> Text = { z }
+pub type S(a, b) = | Mk { f: (fn(a) -> Text, Opt(b)), v: a }
+pub export fn wrap(n: Int) -> Text = {
+  let s = Mk { v: n, f: (coerce, Nothing) }
+  match s { Mk { f, v } => f.0(v), }
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "unify/c73-reverse-tuple-never-fn-reject",
+    "unify",
+    wrapMod(`
+pub type Opt(b) = | Just(b) | Nothing
+fn coerce(z: Never) -> Text = { z }
+pub type S(a, b) = | Mk(a, (fn(a) -> Text, Opt(b)))
+pub export fn wrap(n: Int) -> Text = {
+  let s = Mk(n, (coerce, Nothing))
+  match s { Mk(v, f) => f.0(v), }
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "unify/c73-reverse-fn-never-fn-reject",
+    "unify",
+    wrapMod(`
+pub type Opt(b) = | Just(b) | Nothing
+fn coerce(z: Never) -> Text = { z }
+fn call(v: a, f: (fn(a) -> Text, Opt(b))) -> Text = { f.0(v) }
+pub export fn wrap(n: Int) -> Text = {
+  let s = call(v: n, f: (coerce, Nothing))
+  s
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c73-later-tuple-reject",
+    "domain",
+    wrapMod(`
+pub opaque type B(a) = a
+pub type S(a) = | Mk(B(a), a)
+pub export fn wrap(n: Int) -> Int = {
+  let s = Mk(n, n)
+  1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c73-later-struct-reject",
+    "domain",
+    wrapMod(`
+pub opaque type B(a) = a
+pub struct S(a) { v: B(a), b: a }
+pub export fn wrap(n: Int) -> Int = {
+  let s = S { v: n, b: n }
+  1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c73-later-record-reject",
+    "domain",
+    wrapMod(`
+pub opaque type B(a) = a
+pub type S(a) = | Mk { v: B(a), b: a }
+pub export fn wrap(n: Int) -> Int = {
+  let s = Mk { v: n, b: n }
+  1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c73-later-dom-struct-reject",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub opaque type B(a) = a
+pub struct S(a) { v: B(a), b: a }
+pub export fn wrap(n: Int) -> Int = {
+  let x = D.from_int(6)
+  let s = S { v: x + x, b: x }
+  1
+}
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "domain/c73-rigid-tuple-ok",
+    "domain",
+    wrapMod(`
+pub opaque type B(a) = a
+pub type S(a) = | Mk(a, B(a))
+fn go(n: t) -> Int = {
+  let s = Mk(n, n)
+  1
+}
+pub export fn wrap(n: Int) -> Int = { go(n: n) }
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c73-rigid-struct-ok",
+    "domain",
+    wrapMod(`
+pub opaque type B(a) = a
+pub struct S(a) { v: a, b: B(a) }
+fn go(n: t) -> Int = {
+  let s = S { v: n, b: n }
+  1
+}
+pub export fn wrap(n: Int) -> Int = { go(n: n) }
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c73-rigid-record-ok",
+    "domain",
+    wrapMod(`
+pub opaque type B(a) = a
+pub type S(a) = | Mk { v: a, b: B(a) }
+fn go(n: t) -> Int = {
+  let s = Mk { v: n, b: n }
+  1
+}
+pub export fn wrap(n: Int) -> Int = { go(n: n) }
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c73-lambda-dom-struct-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub struct S(a) { v: a, b: fn(Int) -> a }
+pub export fn wrap(n: Int) -> Int = {
+  let x = D.from_int(6)
+  let s = S { v: x, b: fn(i: Int) => x + x }
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c73-pipe-fn-call-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub opaque type F(a) = fn(Int) -> a
+fn mk(g: fn(Int) -> a) -> F(a) = { g }
+pub export fn wrap(n: Int) -> Int = {
+  let x = D.from_int(6)
+  let a: F(D) = (fn(i: Int) => x + x) |> mk()
+  n
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c73-pipe-fn-bare-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub opaque type F(a) = fn(Int) -> a
+fn mk(g: fn(Int) -> a) -> F(a) = { g }
+pub export fn wrap(n: Int) -> Int = {
+  let x = D.from_int(6)
+  let a: F(D) = (fn(i: Int) => x + x) |> mk
+  n
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c73-spread-overwrite-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub struct S(a) { v: a }
+pub export fn wrap(n: Int) -> Int = {
+  let q = D.from_int(6)
+  let init = S { v: q + q }
+  let s: S(D) = S { ..init, v: q }
+  n
+}
+`),
+    { ok: true },
+  );
+
   return cases;
 }
 

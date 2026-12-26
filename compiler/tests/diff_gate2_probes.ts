@@ -3041,6 +3041,128 @@ if (tp.ok) {
     ),
   );
 
+  // =========================================================================
+  // Section AL: #896 Opus C72 Review (B18a Bare/Paren Pipes & B18c Paren Calls)
+  // =========================================================================
+  const B18_HDR = `pub domain Q = Int in 0..=10\npub opaque type Pos = Int\n  invariant self > 3\nfn hold(x: a) -> fn(Int) -> a = fn(k: Int) => x\nfn em(x: a) -> Array(a) = []\n`;
+  const B18_CASES: Array<[string, string, number]> = [
+    ["c896/b18a-bare-pipe-q", `module B18aBare\nlevel L1\nrealm shared\nimport Core.Array\n${B18_HDR}pub export fn main(n: Int) -> Int = {\n  let q = Q.from_int(n)\n  let h: fn(Int) -> Q = (q + q) |> hold\n  if h(1) > Q.max { 99 } else { 1 }\n}\n`, 6],
+    ["c896/b18a-bare-pipe-pos", `module B18aPos\nlevel L1\nrealm shared\nimport Core.Array\n${B18_HDR}pub export fn main(n: Int) -> Int = {\n  let h: fn(Int) -> Pos = (0 - n) |> hold\n  let i: Int = h(1)\n  i\n}\n`, 5],
+    ["c896/b18a-pipe-call-q", `module B18aPipeCall\nlevel L1\nrealm shared\nimport Core.Array\n${B18_HDR}pub export fn main(n: Int) -> Int = {\n  let q = Q.from_int(n)\n  let h: fn(Int) -> Q = (q + q) |> hold()\n  if h(1) > Q.max { 99 } else { 1 }\n}\n`, 6],
+    ["c896/b18a-phantom-em-pos", `module B18aEmPos\nlevel L1\nrealm shared\nimport Core.Array\n${B18_HDR}pub export fn main(n: Int) -> Int = {\n  let xs: Array(Pos) = n |> em\n  Array.len(xs)\n}\n`, 2],
+    ["c896/b18a-phantom-em-q", `module B18aEmQ\nlevel L1\nrealm shared\nimport Core.Array\n${B18_HDR}pub export fn main(n: Int) -> Int = {\n  let q = Q.from_int(n)\n  let xs: Array(Q) = (q + q) |> em\n  Array.len(xs)\n}\n`, 6],
+    ["c896/b18a-bare-pipe-if-tail", `module B18aIfTail\nlevel L1\nrealm shared\nimport Core.Array\n${B18_HDR}pub export fn main(n: Int) -> Int = {\n  let q = Q.from_int(n)\n  let h: fn(Int) -> Q = if n > 0 { (q + q) |> hold } else { hold(x: q) }\n  if h(1) > Q.max { 99 } else { 1 }\n}\n`, 6],
+    ["c896/b18a-bare-pipe-block-tail", `module B18aBlockTail\nlevel L1\nrealm shared\nimport Core.Array\n${B18_HDR}pub export fn main(n: Int) -> Int = {\n  let q = Q.from_int(n)\n  let h: fn(Int) -> Q = { let a = q + q\n    a |> hold }\n  if h(1) > Q.max { 99 } else { 1 }\n}\n`, 6],
+    ["c896/b18a-bare-pipe-adt-fn", `module B18aAdtFn\nlevel L1\nrealm shared\nimport Core.Array\n${B18_HDR}pub type W(a) = | Mk(fn(Int) -> a)\nfn wrap_fn(x: a) -> W(a) = Mk(fn(k: Int) => x)\npub export fn main(n: Int) -> Int = {\n  let q = Q.from_int(n)\n  let w: W(Q) = (q + q) |> wrap_fn\n  match w { Mk(f) => if f(1) > Q.max { 99 } else { 1 }, }\n}\n`, 6],
+    ["c896/b18c-paren-call-q", `module B18cParen\nlevel L1\nrealm shared\nimport Core.Array\n${B18_HDR}pub export fn main(n: Int) -> Int = {\n  let q = Q.from_int(n)\n  let h: fn(Int) -> Q = (hold)(q + q)\n  if h(1) > Q.max { 99 } else { 1 }\n}\n`, 6],
+    ["c896/b18c-double-paren-call-q", `module B18cDParen\nlevel L1\nrealm shared\nimport Core.Array\n${B18_HDR}pub export fn main(n: Int) -> Int = {\n  let q = Q.from_int(n)\n  let h: fn(Int) -> Q = ((hold))(q + q)\n  if h(1) > Q.max { 99 } else { 1 }\n}\n`, 6],
+  ];
+  for (const [id, src, arg] of B18_CASES) {
+    for (const specs of [false, true]) {
+      const tag = specs ? "specs" : "default";
+      add(`${id}-${tag}`, (b) => run3WayCase(b, `${id}-${tag}`, src, "main", [vInt(arg)], { isExport: true, specs }));
+    }
+  }
+  add("c896/b18-cross-mod-qual-pipe-and-paren-call", async (b) => {
+    const proj = makeTempDir("c896-xmod-");
+    mkdirSync(join(proj, "src"), { recursive: true });
+    writeFileSync(join(proj, "taut.toml"), `[package]\nname = "b18xmod"\nversion = "0.1.0"\n`);
+    writeFileSync(join(proj, "src/L.tt"), `module L\nlevel L1\nrealm shared\npub fn hold(x: a) -> fn(Int) -> a = fn(k: Int) => x\n`);
+    writeFileSync(
+      join(proj, "src/M.tt"),
+      `module M\nlevel L1\nrealm shared\nimport L\npub domain Q = Int in 0..=10\npub export fn p_bare(n: Int) -> Int = {\n  let q = Q.from_int(n)\n  let h: fn(Int) -> Q = (q + q) |> L.hold\n  if h(1) > Q.max { 99 } else { 1 }\n}\npub export fn p_paren_call(n: Int) -> Int = {\n  let q = Q.from_int(n)\n  let h: fn(Int) -> Q = (L.hold)(q + q)\n  if h(1) > Q.max { 99 } else { 1 }\n}\npub export fn p_ok(n: Int) -> Int = {\n  let q = Q.from_int(n)\n  let h: fn(Int) -> Q = (q + q) |> L.hold\n  if h(1) > Q.max { 99 } else { 1 }\n}\n`,
+    );
+    const outDir = join(proj, "out");
+    const br = runTautc(b, ["build", "--js", "--out", outDir, proj]);
+    assert(br.signal === null && br.status === 0, `c896/xmod build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);
+    const m = (await import(`${pathToFileURL(join(outDir, "M.mjs")).href}?v=${Date.now()}-${seq++}`)) as Record<
+      string,
+      (n: number) => { ok: boolean; value?: number; error?: { kind?: string } }
+    >;
+    const expectTrap = (fn: (n: number) => { ok: boolean; value?: number }, arg: number, label: string) => {
+      let trapped = "";
+      try {
+        fn(arg);
+      } catch (err) {
+        trapped = (err as { kind?: string }).kind ?? "";
+      }
+      assertEq(trapped, "DomainBoundViolation", `${label} must trap DomainBoundViolation`);
+    };
+    expectTrap(m.p_bare!, 6, "p_bare(6)");
+    expectTrap(m.p_paren_call!, 6, "p_paren_call(6)");
+    assertEq(m.p_ok!(4).value, 1, "p_ok(4) must succeed with 1");
+  });
+
+  // =========================================================================
+  // Section AM: #905 Astra Commit 72 Review (#7 __taut_raw & Dual ADT Input)
+  // =========================================================================
+  add("c905/dts-pair-simple-adtbrand-nested-strict-tsc", async (b) => {
+    const outDir = makeTempDir("c905-dts-");
+    const mods: Array<[string, string]> = [
+      ["Pair", `module Pair\nlevel L1\nrealm shared\npub opaque type A(a) = a\npub opaque type P = (Int, Text)\npub export fn pass(x: A(P)) -> A(P) = x\n`],
+      ["Simple", `module Simple\nlevel L1\nrealm shared\npub opaque type A(a) = a\npub type M(a) = | Just(a) | Nothing\npub struct S(a) { v: M(a) }\npub export fn pass(x: S(A(Int))) -> S(A(Int)) = x\n`],
+      ["AdtBrand", `module AdtBrand\nlevel L1\nrealm shared\npub opaque type A(a) = a\npub opaque type B(a) = a\npub type P(a) = | Mk { v: B(a) }\npub export fn pass(x: P(A(Int))) -> P(A(Int)) = x\npub export fn mk_ab(x: A(B(Int))) -> A(B(Int)) = x\n`],
+      ["Nested", `module Nested\nlevel L1\nrealm shared\npub opaque type A(a) = a\npub opaque type B(a) = a\npub opaque type Pair = (Int, Text)\npub export fn pass(x: A(Pair)) -> A(Pair) = x\npub export fn single(x: Pair) -> Pair = x\npub export fn pack(x: B(A((Int, Text)))) -> B(A((Int, Text))) = x\n`],
+      ["Adt", `module Adt\nlevel L1\nrealm shared\npub opaque type A(a) = a\npub opaque type B(a) = a\npub type M(a) = | Just(a) | Nothing\npub type P(a) = | Mk { v: B(a) }\npub opaque type O(a) = M(a)\npub export fn pass(x: O(A(Int))) -> O(A(Int)) = x\npub export fn take(x: P(A(Int))) -> Int = 1\npub export fn out(x: A(B(Int))) -> A(B(Int)) = x\n`],
+    ];
+    for (const [name, src] of mods) {
+      const br = runTautc(b, ["build", "--js", "--stdin", "--out", outDir], src);
+      assert(br.signal === null && br.status === 0, `c905/${name} build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);
+    }
+    const tsc = findTscCommand();
+    writeFileSync(
+      join(outDir, "Check.mts"),
+      `import { pass } from "./Pair.mjs";\nconst x = pass([5, "ok"]);\nif (x.ok) { const u: string = x.value[1].toUpperCase(); void u; }\n`,
+    );
+    writeFileSync(
+      join(outDir, "Input.mts"),
+      `import { pass } from "./Simple.mjs";\nconst r = pass({ v: { tag: "Just", value: 5 } });\nvoid r;\n`,
+    );
+    writeFileSync(
+      join(outDir, "RoundTrip.mts"),
+      `import { pass, mk_ab } from "./AdtBrand.mjs";\nconst x = pass({ tag: "Mk", v: 5 });\nif (x.ok) { const r = pass({ tag: "Mk", v: x.value.v }); void r; }\nconst ab = mk_ab(5);\nif (ab.ok) {\n  // @ts-expect-error Expected B(A(Int)), got A(B(Int))\n  pass({ tag: "Mk", v: ab.value });\n}\n`,
+    );
+    writeFileSync(
+      join(outDir, "Consumer.mts"),
+      `import { pass, single, pack } from "./Nested.mjs";\nimport { pass as adt, take as adtTake, out as adtOut } from "./Adt.mjs";\nimport { pass as simple } from "./Simple.mjs";\nconst t = pass([5, "ok"]);\nif (t.ok) { const p: readonly [number, string] = t.value; t.value[1].toUpperCase(); void p; }\nconst u = single([5, "ok"]);\nif (u.ok) { const p: readonly [number, string] = u.value; u.value[1].toUpperCase(); void p; }\nconst v = pack([5, "ok"]);\nif (v.ok) { const p: readonly [number, string] = v.value; v.value[1].toUpperCase(); void p; }\nconst r1 = adt({ tag: "Just", value: 5 });\nconst r2 = simple({ v: { tag: "Just", value: 5 } });\nconst o = adtOut(5);\nif (o.ok) {\n  // @ts-expect-error Expected B(A(Int)), got A(B(Int))\n  adtTake({ tag: "Mk", v: o.value });\n}\nvoid r1; void r2;\n`,
+    );
+    for (const file of ["Check.mts", "Input.mts", "RoundTrip.mts", "Consumer.mts"]) {
+      execFileSync(tsc[0]!, [...tsc.slice(1), "--noEmit", "--strict", "--module", "NodeNext", "--moduleResolution", "NodeNext", join(outDir, file)], { stdio: "pipe" });
+    }
+  });
+
+  // =========================================================================
+  // Section AN: #913 Neon C72-3 (OpaqueUnit) & C72-1 (BarePipeTrap Order)
+  // =========================================================================
+  add("c913/dts-opaque-unit-strict-tsc", async (b) => {
+    const outDir = makeTempDir("c913-unit-");
+    const src = `module OpaqueUnit\nlevel L1\nrealm shared\npub opaque type U = Unit\npub opaque type U2 = U\npub export fn pass(x: U) -> U = { x }\npub export fn pass2(x: U2) -> U2 = { x }\n`;
+    const br = runTautc(b, ["build", "--js", "--stdin", "--out", outDir], src);
+    assert(br.signal === null && br.status === 0, `c913/opaque-unit build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);
+    const tsc = findTscCommand();
+    writeFileSync(
+      join(outDir, "use.mts"),
+      `import { pass, pass2, type U, type U2 } from "./OpaqueUnit.mjs";\nconst r = pass(undefined);\nif (r.ok) { const u: U = r.value; pass(u); }\nconst r2 = pass2(undefined);\nif (r2.ok) { const u2: U2 = r2.value; pass2(u2); }\n`,
+    );
+    execFileSync(tsc[0]!, [...tsc.slice(1), "--noEmit", "--strict", "--module", "NodeNext", "--moduleResolution", "NodeNext", join(outDir, "use.mts")], { stdio: "pipe" });
+    const mod = (await import(`${pathToFileURL(join(outDir, "OpaqueUnit.mjs")).href}?v=${Date.now()}-${seq++}`)) as {
+      pass: (x: undefined) => { ok: boolean; value?: undefined };
+      pass2: (x: undefined) => { ok: boolean; value?: undefined };
+    };
+    assertEq(mod.pass(undefined).ok, true, "pass(undefined) must succeed");
+    assertEq(mod.pass2(undefined).ok, true, "pass2(undefined) must succeed");
+  });
+  add("c913/c72-1-bare-pipe-trap-before-divzero", (b) =>
+    run3WayCase(
+      b,
+      "c913/bare-pipe-trap",
+      `module BarePipeTrap\nlevel L1\nrealm shared\npub opaque type Pos = Int\n  invariant self > 0\nfn boom(x: a) -> fn(Int) -> a = { let d = 1 / 0\n  fn(k: Int) => x }\npub export fn main(n: Int) -> Int = {\n  let h: fn(Int) -> Pos = (0 - n) |> boom\n  let i: Int = h(1)\n  i\n}\n`,
+      "main",
+      [vInt(5)],
+      { isExport: true },
+    ),
+  );
+
   return cases;
 }
 

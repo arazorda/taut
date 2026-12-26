@@ -452,12 +452,20 @@ fn resolve_ann_ty(
     mod_idx: u32,
     mut env: taut_typecheck.TypeEnv,
     tid: u32,
+    tv_map: view std.Map<str, taut_typecheck.TypeId>,
     depth: u32,
 ) -> u32 {
     if tid == taut_syntax.NO_ID || tid.to_u64() >= ast.types.len() || depth > 16u32 {
         return taut_typecheck.NO_TYPE
     }
     match ast.types[tid.to_u64()].kind {
+        taut_syntax.TypeKind.Var { name } => {
+            let vn: view str = ast.idents[name.to_u64()].name
+            match tv_map.get_view_str(vn) {
+                .Some(tv) => tv.raw,
+                .None => taut_typecheck.NO_TYPE,
+            }
+        },
         taut_syntax.TypeKind.Named { path, args } => {
             let ps: str = taut_syntax.Ast.path_str(ast, path)
             if ps == "Int" { return taut_typecheck.TY_INT.raw }
@@ -472,7 +480,7 @@ fn resolve_ann_ty(
             if ps == "Array" && args.len == 1u32 {
                 let ta0: view taut_syntax.TypeArg = ast.type_args[args.start.to_u64()]
                 if !ta0.is_int {
-                    let el = resolve_ann_ty(ast, mod_idx, mut env, ta0.ty, depth + 1u32)
+                    let el = resolve_ann_ty(ast, mod_idx, mut env, ta0.ty, tv_map, depth + 1u32)
                     if el != taut_typecheck.NO_TYPE {
                         return env.pool.mk_array(taut_typecheck.TypeId { raw: el }).raw
                     }
@@ -482,7 +490,7 @@ fn resolve_ann_ty(
             if (ps == "Secret" || ps == "Core.Secret") && args.len == 1u32 {
                 let ta0: view taut_syntax.TypeArg = ast.type_args[args.start.to_u64()]
                 if !ta0.is_int {
-                    let el = resolve_ann_ty(ast, mod_idx, mut env, ta0.ty, depth + 1u32)
+                    let el = resolve_ann_ty(ast, mod_idx, mut env, ta0.ty, tv_map, depth + 1u32)
                     if el != taut_typecheck.NO_TYPE {
                         return env.pool.mk_secret(taut_typecheck.TypeId { raw: el }).raw
                     }
@@ -500,7 +508,7 @@ fn resolve_ann_ty(
                     while ai < args.len {
                         let ta: view taut_syntax.TypeArg = ast.type_args[(args.start + ai).to_u64()]
                         let ar = if !ta.is_int {
-                            resolve_ann_ty(ast, mod_idx, mut env, ta.ty, depth + 1u32)
+                            resolve_ann_ty(ast, mod_idx, mut env, ta.ty, tv_map, depth + 1u32)
                         } else {
                             taut_typecheck.NO_TYPE
                         }
@@ -519,6 +527,12 @@ fn resolve_ann_ty(
                     }
                 }
             }
+            if args.len == 0u32 {
+                match tv_map.get_view_str(ps) {
+                    .Some(tv) => return tv.raw,
+                    .None => {},
+                }
+            }
             taut_typecheck.NO_TYPE
         },
         taut_syntax.TypeKind.Tuple { elems } => {
@@ -526,7 +540,7 @@ fn resolve_ann_ty(
             let any_ok: bool = false
             let ei: u32 = 0u32
             while ei < elems.len {
-                let er = resolve_ann_ty(ast, mod_idx, mut env, ast.id_pool[(elems.start + ei).to_u64()], depth + 1u32)
+                let er = resolve_ann_ty(ast, mod_idx, mut env, ast.id_pool[(elems.start + ei).to_u64()], tv_map, depth + 1u32)
                 if er != taut_typecheck.NO_TYPE { any_ok = true }
                 ids.push(er)
                 ei = ei + 1u32
@@ -543,7 +557,7 @@ fn resolve_ann_ty(
             let fi: u32 = 0u32
             while fi < fields.len {
                 let f = ast.field_decls[(fields.start + fi).to_u64()]
-                let fr = resolve_ann_ty(ast, mod_idx, mut env, f.ty, depth + 1u32)
+                let fr = resolve_ann_ty(ast, mod_idx, mut env, f.ty, tv_map, depth + 1u32)
                 if fr != taut_typecheck.NO_TYPE { any_ok = true }
                 let sym = env.interner.intern(ast.idents[f.name.to_u64()].name)
                 fs.push(taut_typecheck.FieldEntry { name: sym, ty: taut_typecheck.TypeId { raw: fr } })
@@ -559,11 +573,11 @@ fn resolve_ann_ty(
             let p_ids: Vec<taut_typecheck.TypeId> = Vec.with_capacity(params.len.to_u64())
             let pi: u32 = 0u32
             while pi < params.len {
-                let pr = resolve_ann_ty(ast, mod_idx, mut env, ast.id_pool[(params.start + pi).to_u64()], depth + 1u32)
+                let pr = resolve_ann_ty(ast, mod_idx, mut env, ast.id_pool[(params.start + pi).to_u64()], tv_map, depth + 1u32)
                 p_ids.push(taut_typecheck.TypeId { raw: pr })
                 pi = pi + 1u32
             }
-            let rr = resolve_ann_ty(ast, mod_idx, mut env, ret, depth + 1u32)
+            let rr = resolve_ann_ty(ast, mod_idx, mut env, ret, tv_map, depth + 1u32)
             let empty_t: Vec<taut_typecheck.TypeId> = Vec.new()
             let empty_u: Vec<u32> = Vec.new()
             env.pool.mk_fn(
@@ -574,7 +588,117 @@ fn resolve_ann_ty(
                 taut_typecheck.RegionSetId { raw: 0u32 },
             ).raw
         },
-        _ => taut_typecheck.NO_TYPE,
+    }
+}
+
+fn preindex_expr_let_types(
+    mut m: CoreModule,
+    ast: taut_syntax.Ast,
+    mod_idx: u32,
+    mut env: taut_typecheck.TypeEnv,
+    expr_id: u32,
+    depth: u32,
+) {
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 256u32 { return }
+    match ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.Paren { inner } => preindex_expr_let_types(mut m, ast, mod_idx, mut env, inner, depth + 1u32),
+        taut_syntax.ExprKind.Tuple { elems } | taut_syntax.ExprKind.Array { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                preindex_expr_let_types(mut m, ast, mod_idx, mut env, ast.id_pool[(elems.start + i).to_u64()], depth + 1u32)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.ExprKind.RecordLit { spread, fields } | taut_syntax.ExprKind.StructLit { spread, fields, .. } => {
+            preindex_expr_let_types(mut m, ast, mod_idx, mut env, spread, depth + 1u32)
+            let i: u32 = 0u32
+            while i < fields.len {
+                preindex_expr_let_types(mut m, ast, mod_idx, mut env, ast.field_inits[(fields.start + i).to_u64()].value, depth + 1u32)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.ExprKind.Unary { operand, .. } => preindex_expr_let_types(mut m, ast, mod_idx, mut env, operand, depth + 1u32),
+        taut_syntax.ExprKind.Binary { left, right, .. } | taut_syntax.ExprKind.Pipe { left, right } => {
+            preindex_expr_let_types(mut m, ast, mod_idx, mut env, left, depth + 1u32)
+            preindex_expr_let_types(mut m, ast, mod_idx, mut env, right, depth + 1u32)
+        },
+        taut_syntax.ExprKind.Field { target, .. }
+        | taut_syntax.ExprKind.TupleIndex { target, .. }
+        | taut_syntax.ExprKind.Await { target }
+        | taut_syntax.ExprKind.TryProp { target } => preindex_expr_let_types(mut m, ast, mod_idx, mut env, target, depth + 1u32),
+        taut_syntax.ExprKind.Index { target, index } => {
+            preindex_expr_let_types(mut m, ast, mod_idx, mut env, target, depth + 1u32)
+            preindex_expr_let_types(mut m, ast, mod_idx, mut env, index, depth + 1u32)
+        },
+        taut_syntax.ExprKind.Fail { error } => preindex_expr_let_types(mut m, ast, mod_idx, mut env, error, depth + 1u32),
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            preindex_expr_let_types(mut m, ast, mod_idx, mut env, callee, depth + 1u32)
+            let i: u32 = 0u32
+            while i < args.len {
+                preindex_expr_let_types(mut m, ast, mod_idx, mut env, ast.call_args[(args.start + i).to_u64()].value, depth + 1u32)
+                i = i + 1u32
+            }
+            preindex_expr_let_types(mut m, ast, mod_idx, mut env, trailing_block, depth + 1u32)
+        },
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let si: u32 = 0u32
+            while si < stmts.len {
+                match ast.stmts[(stmts.start + si).to_u64()].kind {
+                    taut_syntax.StmtKind.Let { ty, value, .. } => {
+                        if ty != taut_syntax.NO_ID {
+                            let r: u32 = resolve_ann_ty(ast, mod_idx, mut env, ty, m.cur_fn_tv_map, 0u32)
+                            if r != taut_typecheck.NO_TYPE {
+                                m.let_ty_map.insert(ty, taut_typecheck.TypeId { raw: r })
+                            }
+                        }
+                        preindex_expr_let_types(mut m, ast, mod_idx, mut env, value, depth + 1u32)
+                    },
+                    taut_syntax.StmtKind.Expr { expr } => preindex_expr_let_types(mut m, ast, mod_idx, mut env, expr, depth + 1u32),
+                }
+                si = si + 1u32
+            }
+            preindex_expr_let_types(mut m, ast, mod_idx, mut env, tail, depth + 1u32)
+        },
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            preindex_expr_let_types(mut m, ast, mod_idx, mut env, cond, depth + 1u32)
+            preindex_expr_let_types(mut m, ast, mod_idx, mut env, then_blk, depth + 1u32)
+            preindex_expr_let_types(mut m, ast, mod_idx, mut env, else_expr, depth + 1u32)
+        },
+        taut_syntax.ExprKind.Match { scrutinee, arms } => {
+            preindex_expr_let_types(mut m, ast, mod_idx, mut env, scrutinee, depth + 1u32)
+            let i: u32 = 0u32
+            while i < arms.len {
+                preindex_expr_let_types(mut m, ast, mod_idx, mut env, ast.match_arms[(arms.start + i).to_u64()].body, depth + 1u32)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.ExprKind.TryCatch { body, arms } => {
+            preindex_expr_let_types(mut m, ast, mod_idx, mut env, body, depth + 1u32)
+            let i: u32 = 0u32
+            while i < arms.len {
+                preindex_expr_let_types(mut m, ast, mod_idx, mut env, ast.match_arms[(arms.start + i).to_u64()].body, depth + 1u32)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.ExprKind.For { iter, body, .. } => {
+            preindex_expr_let_types(mut m, ast, mod_idx, mut env, iter, depth + 1u32)
+            preindex_expr_let_types(mut m, ast, mod_idx, mut env, body, depth + 1u32)
+        },
+        taut_syntax.ExprKind.Lambda { params, body, .. } => {
+            let pi: u32 = 0u32
+            while pi < params.len {
+                let lty: u32 = ast.lambda_params[(params.start + pi).to_u64()].ty
+                if lty != taut_syntax.NO_ID {
+                    let r: u32 = resolve_ann_ty(ast, mod_idx, mut env, lty, m.cur_fn_tv_map, 0u32)
+                    if r != taut_typecheck.NO_TYPE {
+                        m.let_ty_map.insert(lty, taut_typecheck.TypeId { raw: r })
+                    }
+                }
+                pi = pi + 1u32
+            }
+            preindex_expr_let_types(mut m, ast, mod_idx, mut env, body, depth + 1u32)
+        },
+        _ => {},
     }
 }
 
@@ -596,6 +720,10 @@ fn collect_typevars_into(
         taut_typecheck.TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
             while i < elems.len { collect_typevars_into(mut m, pool, pool.id_at(elems, i), depth + 1u32); i = i + 1u32 }
+        },
+        taut_typecheck.TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len { collect_typevars_into(mut m, pool, pool.field_at(fields, i).ty, depth + 1u32); i = i + 1u32 }
         },
         taut_typecheck.TypeKind.Opaque { args, .. } => {
             let i: u32 = 0u32
@@ -624,9 +752,10 @@ fn preindex_let_ann_types(
     mod_idx: u32,
     mut env: taut_typecheck.TypeEnv,
 ) {
+    let empty_tvs: std.Map<str, taut_typecheck.TypeId> = std.Map.new()
     let ti: u64 = 0u64
     while ti < ast.types.len() {
-        let resolved: u32 = resolve_ann_ty(ast, mod_idx, mut env, ti.to_u32(), 0u32)
+        let resolved: u32 = resolve_ann_ty(ast, mod_idx, mut env, ti.to_u32(), empty_tvs, 0u32)
         if resolved != taut_typecheck.NO_TYPE {
             m.let_ty_map.insert(ti.to_u32(), taut_typecheck.TypeId { raw: resolved })
         }
@@ -697,6 +826,9 @@ pub fn lower_module_with_types(
                     tvi = tvi + 1u64
                 }
                 collect_typevars_into(mut m, env.pool, ret_ty, 0u32)
+                if m.cur_fn_tv_map.len() > 0u64 {
+                    preindex_expr_let_types(mut m, ast, mod_idx, mut env, f.body, 0u32)
+                }
                 let req_r = lower_expr_list(mut m, ast, f.req_clauses)
                 let ens_r = lower_expr_list(mut m, ast, f.ens_clauses)
                 let body_id = lower_expr(mut m, ast, f.body)

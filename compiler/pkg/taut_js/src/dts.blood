@@ -312,6 +312,26 @@ fn format_dts_ty_ex(
                 .Some(nm) => {
                     if args.len == 0u32 {
                         nm.to_owned()
+                    } else if is_input {
+                        // Emit `MInput<OutArgs..., InArgs...>` matching generic `Opaque`/`Struct` (Astra Simple.tt / AdtBrand.tt!).
+                        let empty_tv: Vec<str> = Vec.new()
+                        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                        out.push_str(nm)
+                        out.push_byte(60u8)
+                        let i: u32 = 0u32
+                        while i < args.len {
+                            if i > 0u32 { out.push_str(", ") }
+                            out.push_str(format_dts_ty_ex(env, env.pool.id_at(args, i), false, is_internal, out_names, in_names, empty_tv.view_of(), depth + 1u32))
+                            i = i + 1u32
+                        }
+                        i = 0u32
+                        while i < args.len {
+                            out.push_str(", ")
+                            out.push_str(format_dts_ty_ex(env, env.pool.id_at(args, i), true, is_internal, out_names, in_names, tvar_in_names, depth + 1u32))
+                            i = i + 1u32
+                        }
+                        out.push_byte(62u8)
+                        try { std.bytes.Bytes.into_str(move out)? } catch { _ => nm.to_owned() }
                     } else {
                         let out: std.bytes.Bytes = std.bytes.Bytes.new()
                         out.push_str(nm)
@@ -319,7 +339,7 @@ fn format_dts_ty_ex(
                         let i: u32 = 0u32
                         while i < args.len {
                             if i > 0u32 { out.push_str(", ") }
-                            out.push_str(format_dts_ty(env, env.pool.id_at(args, i), is_input, is_internal, out_names, in_names, depth + 1u32))
+                            out.push_str(format_dts_ty_ex(env, env.pool.id_at(args, i), false, is_internal, out_names, in_names, tvar_in_names, depth + 1u32))
                             i = i + 1u32
                         }
                         out.push_byte(62u8)
@@ -853,10 +873,10 @@ export type Outcome<T, E> =
     }
     if foreign_defs.len() > 0u64 { out.push_byte(10u8) }
 
-    // Emit `__TautUnbrand<T>` once when any Domain or Opaque is declared so invariant `__taut_stack`
-    // brands never collapse to `never` when nested (e.g. `Box<Qty>`, `A<A<number>>`, `A<PairBox<number, number>>`).
+    // Emit `__TautUnbrand<T>` once when any Domain or Opaque is declared via phantom `__taut_raw: () => R`.
+    // Preserves exact tuple/object/decimal types without widening (Astra Pair.tt!) and prevents brand collapse.
     if m.domain_ids.len() > 0u64 || m.opaque_ids.len() > 0u64 {
-        out.push_str("type __TautUnbrand<T> = T extends number ? number : T extends string & { readonly __tautDec53: infer S } ? string & { readonly __tautDec53: S } : T extends string & { readonly __tautDecBig: infer S } ? string & { readonly __tautDecBig: S } : T extends string ? string : T extends boolean ? boolean : T extends bigint ? bigint : T extends readonly [infer H, ...infer R] ? readonly [H, ...R] : T extends readonly [] ? readonly [] : T extends readonly (infer E)[] ? readonly E[] : Omit<T, \"__taut_brand\" | \"__taut_stack\">;\n\n")
+        out.push_str("type __TautUnbrand<T> = T extends { readonly __taut_raw: () => infer R } ? R : T;\n\n")
     }
 
     // Emit Domain declarations (nominal invariant brand on output; accepts brand or unbranded raw on input!).
@@ -871,7 +891,7 @@ export type Outcome<T, E> =
         let kw = if d.is_pub { "export type " } else { "type " }
         let base_out_p = if bt_out.contains(" | ") { "(${bt_out})" } else { bt_out.clone() }
         let base_in_p = if bt_in.contains(" | ") { "(${bt_in})" } else { bt_in.clone() }
-        out.push_str("${kw}${onm} = __TautUnbrand<${base_out_p}> & { readonly __taut_brand: true; readonly __taut_stack: (x: \"${brand}\") => \"${brand}\" };\n")
+        out.push_str("${kw}${onm} = __TautUnbrand<${base_out_p}> & { readonly __taut_brand: true; readonly __taut_raw: () => __TautUnbrand<${base_out_p}>; readonly __taut_stack: (x: \"${brand}\") => \"${brand}\" };\n")
         out.push_str("${kw}${inm} = ${onm} | (${base_in_p} & { readonly __taut_brand?: never });\n")
         di = di + 1u64
     }
@@ -898,7 +918,12 @@ export type Outcome<T, E> =
         let kw = if op.is_pub { "export type " } else { "type " }
         let base_out_p = if bt_out.contains(" | ") { "(${bt_out})" } else { bt_out.clone() }
         let base_in_p = if bt_in.contains(" | ") { "(${bt_in})" } else { bt_in.clone() }
-        if op.type_params.len() > 0u64 {
+        if !op.is_foreign && dts_resolves_to_unit(env, op.base_ty, 0u32) {
+            // `undefined & { ... }` collapses to `never` under `--strictNullChecks` (Neon C72-3 `OpaqueUnit.tt`!).
+            let tparams_in_u = dts_input_type_params_str(op.type_params.view_of())
+            out.push_str("${kw}${onm}${tparams} = undefined;\n")
+            out.push_str("${kw}${inm}${tparams_in_u} = ${onm}${tparams} | undefined;\n")
+        } else if op.type_params.len() > 0u64 {
             let tup = std.bytes.Bytes.new()
             tup.push_str("readonly [\"${brand}\"")
             let tpi: u64 = 0u64
@@ -908,29 +933,15 @@ export type Outcome<T, E> =
             }
             tup.push_byte(93u8)
             let tup_s = try { std.bytes.Bytes.into_str(move tup)? } catch { _ => "\"${brand}\"" }
-            out.push_str("${kw}${onm}${tparams} = __TautUnbrand<${base_out_p}> & { readonly __taut_brand: true; readonly __taut_stack: (x: ${tup_s}) => ${tup_s} };\n")
-            let tin_b = std.bytes.Bytes.new()
-            tin_b.push_byte(60u8)
-            tpi = 0u64
-            while tpi < op.type_params.len() {
-                if tpi > 0u64 { tin_b.push_str(", ") }
-                tin_b.push_str(op.type_params[tpi])
-                tpi = tpi + 1u64
-            }
-            tpi = 0u64
-            while tpi < op.type_params.len() {
-                tin_b.push_str(", __ti_${tpi} = ${op.type_params[tpi]}")
-                tpi = tpi + 1u64
-            }
-            tin_b.push_byte(62u8)
-            let tparams_in = try { std.bytes.Bytes.into_str(move tin_b)? } catch { _ => tparams.clone() }
+            out.push_str("${kw}${onm}${tparams} = __TautUnbrand<${base_out_p}> & { readonly __taut_brand: true; readonly __taut_raw: () => __TautUnbrand<${base_out_p}>; readonly __taut_stack: (x: ${tup_s}) => ${tup_s} };\n")
+            let tparams_in = dts_input_type_params_str(op.type_params.view_of())
             if bt_in == "unknown" {
                 out.push_str("${kw}${inm}${tparams_in} = ${onm}${tparams} | unknown;\n")
             } else {
                 out.push_str("${kw}${inm}${tparams_in} = ${onm}${tparams} | (${base_in_p} & { readonly __taut_brand?: never });\n")
             }
         } else {
-            out.push_str("${kw}${onm} = __TautUnbrand<${base_out_p}> & { readonly __taut_brand: true; readonly __taut_stack: (x: \"${brand}\") => \"${brand}\" };\n")
+            out.push_str("${kw}${onm} = __TautUnbrand<${base_out_p}> & { readonly __taut_brand: true; readonly __taut_raw: () => __TautUnbrand<${base_out_p}>; readonly __taut_stack: (x: \"${brand}\") => \"${brand}\" };\n")
             if bt_in == "unknown" {
                 out.push_str("${kw}${inm} = ${onm} | unknown;\n")
             } else {
@@ -948,25 +959,7 @@ export type Outcome<T, E> =
         let onm = out_names.get_view(s.def.raw) ?? continue
         let inm = in_names.get_view(s.def.raw) ?? continue
         let tparams = dts_type_params_str(s.type_params.view_of())
-        let tparams_in: str = if s.type_params.len() > 0u64 {
-            let tin_b = std.bytes.Bytes.new()
-            tin_b.push_byte(60u8)
-            let tpi: u64 = 0u64
-            while tpi < s.type_params.len() {
-                if tpi > 0u64 { tin_b.push_str(", ") }
-                tin_b.push_str(s.type_params[tpi])
-                tpi = tpi + 1u64
-            }
-            tpi = 0u64
-            while tpi < s.type_params.len() {
-                tin_b.push_str(", __ti_${tpi} = ${s.type_params[tpi]}")
-                tpi = tpi + 1u64
-            }
-            tin_b.push_byte(62u8)
-            try { std.bytes.Bytes.into_str(move tin_b)? } catch { _ => tparams.clone() }
-        } else {
-            ""
-        }
+        let tparams_in = dts_input_type_params_str(s.type_params.view_of())
         let kw = if s.is_pub { "export interface " } else { "interface " }
         if s.field_names.len() == 0u64 {
             let tkw = if s.is_pub { "export type " } else { "type " }
@@ -993,13 +986,14 @@ export type Outcome<T, E> =
         si = si + 1u64
     }
 
-    // Emit ADT declarations (preserving generic type parameters `<a, ...>`).
+    // Emit ADT declarations (preserving generic type parameters `<a, ...>` and dual `(Out, In)` params on `Input`).
     ai = 0u64
     while ai < m.adt_ids.len() {
         let a = env.adts[m.adt_ids[ai].to_u64()]
         let onm = out_names.get_view(a.def.raw) ?? continue
         let inm = in_names.get_view(a.def.raw) ?? continue
         let tparams = dts_type_params_str(a.type_params.view_of())
+        let tparams_in = dts_input_type_params_str(a.type_params.view_of())
         let all_nullary: bool = true
         let vi: u64 = 0u64
         while vi < a.variants.len() {
@@ -1017,10 +1011,11 @@ export type Outcome<T, E> =
                 out.push_str(" | \"${a.variants[vi].name}\"")
                 vi = vi + 1u64
             }
-            out.push_str(";\n${kw}${inm}${tparams} = ${onm};\n\n")
+            out.push_str(";\n${kw}${inm}${tparams_in} = ${onm}${tparams};\n\n")
         } else {
-            emit_dts_variant_union(mut out, env, a.variants.view_of(), "${kw}${onm}${tparams}", "", false, out_names, in_names)
-            emit_dts_variant_union(mut out, env, a.variants.view_of(), "${kw}${inm}${tparams}", "", true, out_names, in_names)
+            let empty_tv: Vec<str> = Vec.new()
+            emit_dts_variant_union(mut out, env, a.variants.view_of(), "${kw}${onm}${tparams}", "", false, out_names, in_names, empty_tv.view_of())
+            emit_dts_variant_union(mut out, env, a.variants.view_of(), "${kw}${inm}${tparams_in}", "", true, out_names, in_names, a.type_params.view_of())
             out.push_byte(10u8)
         }
         ai = ai + 1u64
@@ -1138,6 +1133,25 @@ export type Outcome<T, E> =
     out
 }
 
+fn dts_resolves_to_unit(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, depth: u32) -> bool {
+    if depth > 16u32 || ty.raw == taut_typecheck.NO_TYPE { return false }
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Unit => true,
+        taut_typecheck.TypeKind.Opaque { def, .. } => match env.opaque_by_def.get_view(def.raw) {
+            .Some(oi) => {
+                let op = env.opaques[oi.to_owned().to_u64()]
+                !op.is_foreign && dts_resolves_to_unit(env, op.base_ty, depth + 1u32)
+            }
+            .None => false,
+        },
+        taut_typecheck.TypeKind.Domain { def, .. } => match env.domain_by_def.get_view(def.raw) {
+            .Some(di) => dts_resolves_to_unit(env, env.domains[di.to_owned().to_u64()].base_ty, depth + 1u32),
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
 fn dts_type_params_str(type_params: [str]) -> str {
     if type_params.len() == 0u64 {
         return ""
@@ -1154,6 +1168,27 @@ fn dts_type_params_str(type_params: [str]) -> str {
     try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
 }
 
+fn dts_input_type_params_str(type_params: [str]) -> str {
+    if type_params.len() == 0u64 {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(60u8)
+    let i: u64 = 0u64
+    while i < type_params.len() {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str(type_params[i])
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < type_params.len() {
+        out.push_str(", __ti_${i} = ${type_params[i]}")
+        i = i + 1u64
+    }
+    out.push_byte(62u8)
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => dts_type_params_str(type_params) }
+}
+
 fn emit_dts_variant_union(
     mut out: std.bytes.Bytes,
     env: taut_typecheck.TypeEnv,
@@ -1163,6 +1198,7 @@ fn emit_dts_variant_union(
     is_input: bool,
     out_names: std.Map<u32, str>,
     in_names: std.Map<u32, str>,
+    tvar_in_names: [str],
 ) {
     out.push_str("${header} =\n")
     let vi: u64 = 0u64
@@ -1173,14 +1209,14 @@ fn emit_dts_variant_union(
             out.push_str("  | { readonly tag: \"${tag_s}\" }\n")
         } else if v.is_tuple {
             if v.tuple_types.len() == 1u64 {
-                let vt = format_dts_ty(env, v.tuple_types[0], is_input, false, out_names, in_names, 0u32)
+                let vt = format_dts_ty_ex(env, v.tuple_types[0], is_input, false, out_names, in_names, tvar_in_names, 0u32)
                 out.push_str("  | { readonly tag: \"${tag_s}\"; readonly value: ${vt} }\n")
             } else {
                 out.push_str("  | { readonly tag: \"${tag_s}\"; readonly values: readonly [")
                 let ti: u64 = 0u64
                 while ti < v.tuple_types.len() {
                     if ti > 0u64 { out.push_str(", ") }
-                    out.push_str(format_dts_ty(env, v.tuple_types[ti], is_input, false, out_names, in_names, 0u32))
+                    out.push_str(format_dts_ty_ex(env, v.tuple_types[ti], is_input, false, out_names, in_names, tvar_in_names, 0u32))
                     ti = ti + 1u64
                 }
                 out.push_str("] }\n")
@@ -1189,7 +1225,7 @@ fn emit_dts_variant_union(
             out.push_str("  | { readonly tag: \"${tag_s}\"")
             let fi: u64 = 0u64
             while fi < v.field_names.len() {
-                let ft = format_dts_ty(env, v.field_types[fi], is_input, false, out_names, in_names, 0u32)
+                let ft = format_dts_ty_ex(env, v.field_types[fi], is_input, false, out_names, in_names, tvar_in_names, 0u32)
                 let fk = if v.field_names[fi] == "tag" { "$$tag" } else { v.field_names[fi] }
                 out.push_str("; readonly ${dts_prop_key(fk)}: ${ft}")
                 fi = fi + 1u64
