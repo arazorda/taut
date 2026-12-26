@@ -213,7 +213,7 @@ interface GenProg {
 function genProgram(idx: number, rng: Rng): GenProg {
   const modName = `Fuzz.P${idx}`;
   const hdr = `module ${modName}\nlevel L3\nrealm shared\nimport Core.Array\nimport Core.Decimal\n\n`;
-  const fam = idx % 30;
+  const fam = idx % 32;
 
   switch (fam) {
     case 0: {
@@ -643,10 +643,10 @@ pub export fn main(n: Int) -> Int
                     : `${b18h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = Q.from_int(n)\n  let h: fn(Int) -> Q = { let a = q + q\n    a |> hold }\n  if h(1) > Q.max { 99 } else { 1 }\n}\n`;
       return { family: "bare-paren-pipe-closure-phantom-b18", modName, src, args: [vInt(n)] };
     }
-    default: {
-      // Pipe `TryProp` chains (`|> f?`, `|> f()?`, `|> f(k: ...)?`) with ok & failing inputs (Opus C73 B19 / Astra C73 #1)
+    case 29: {
+      // Pipe `TryProp` chains (`|> f?`, `|> f()?`, `|> f(k: ...)?`) & implicit non-`?` fallible calls in `try` (Opus C73 B19 / Astra C73 #1 / Neon C74-1)
       const n = rng.pick([0, 3, 7]);
-      const shape = rng.int(0, 5);
+      const shape = rng.int(0, 7);
       const b19h = `${hdr}pub error E = | Bad\nfn f(x: Int) -> Int fails E = { if x == 3 { fail Bad } else { x + 2 } }\nfn f2(x: Int, k: Int) -> Int fails E = { if x == 3 { fail Bad } else { x + k } }\n`;
       const src = shape === 0
         ? `${b19h}pub export fn main(n: Int) -> Int uses {} = {\n  try { let j = n |> f?\n    j + 1 } catch { Bad => 42 }\n}\n`
@@ -658,8 +658,36 @@ pub export fn main(n: Int) -> Int
               ? `${b19h}pub export fn main(n: Int) -> Int uses {} = {\n  try { (n |> f?) + 1 } catch { Bad => 42 }\n}\n`
               : shape === 4
                 ? `${b19h}fn run(n: Int) -> Int fails E = { n |> f? }\npub export fn main(n: Int) -> Int uses {} = {\n  try { run(n: n) } catch { Bad => 42 }\n}\n`
-                : `${b19h}pub export fn main(n: Int) -> Int uses {} = {\n  try { let j = n |> f2(k: 2)?\n    j + 10 } catch { Bad => 42 }\n}\n`;
+                : shape === 5
+                  ? `${b19h}pub export fn main(n: Int) -> Int uses {} = {\n  try { let j = n |> f2(k: 2)?\n    j + 10 } catch { Bad => 42 }\n}\n`
+                  : shape === 6
+                    ? `${b19h}pub export fn main(n: Int) -> Int uses {} = {\n  try { let _ = f(x: n)\n    7 } catch { Bad => 42 }\n}\n`
+                    : `${b19h}pub export fn main(n: Int) -> (Int, Int) uses {} = {\n  try { (f(x: n), 1) } catch { Bad => (42, 0) }\n}\n`;
       return { family: "pipe-try-prop-b19", modName, src, args: [vInt(n)] };
+    }
+    case 30: {
+      // Generic structs/ctors with unannotated function fields (Opus C74 B20a)
+      const n = rng.pick([2, 5, 9]);
+      const shape = rng.int(0, 2);
+      const src = shape === 0
+        ? `${hdr}pub struct F(a, b) { f: fn(a) -> b }\npub export fn main(n: Int) -> Int uses {} = {\n  let s = F { f: fn(z: Int) => z + 1 }\n  let g = s.f\n  g(n)\n}\n`
+        : shape === 1
+          ? `${hdr}pub type W(a, b) = | Mk(fn(a) -> b, a)\npub export fn main(n: Int) -> Int uses {} = {\n  let w = Mk(fn(z: Int) => z + 2, n)\n  match w { Mk(f, x) => f(x), }\n}\n`
+          : `${hdr}pub struct PairF(a, b) { enc: fn(a) -> b, dec: fn(b) -> a }\npub export fn main(n: Int) -> Int uses {} = {\n  let p = PairF { enc: fn(z: Int) => z + 1, dec: fn(z: Int) => z - 1 }\n  let e = p.enc\n  let d = p.dec\n  d(e(n))\n}\n`;
+      return { family: "gen-fn-field-unann-b20a", modName, src, args: [vInt(n)] };
+    }
+    default: {
+      // Bare `|> Q.from_int` / `|> Usd.from_decimal` domain pipes incl. `requires` (Opus C74 B20b)
+      const n = rng.pick([2, 5, 15]);
+      const shape = rng.int(0, 3);
+      const src = shape === 0
+        ? `${hdr}pub domain Q = Int in 0..=10\npub export fn main(n: Int) -> Q uses {} = n |> Q.from_int\n`
+        : shape === 1
+          ? `${hdr}pub domain Usd = Decimal53(2) in 0.00d..=100.00d\npub export fn main(n: Int) -> Usd uses {} = {\n  let a = Decimal.mul_int(1.00d, n)\n  a |> Decimal.mul(2.50d, to: 2, round: HalfEven) |> Usd.from_decimal\n}\n`
+          : shape === 2
+            ? `${hdr}pub domain Q = Int in 0..=10\npub export fn main(n: Int) -> Int\n  requires (n |> Q.from_int) >= Q.min\n  uses {} = n\n`
+            : `${hdr}pub domain Q = Int in 0..=10\npub export fn main(n: Int) -> Int uses {} = {\n  let q = n |> Q.from_int\n  if q > Q.max { 99 } else { 1 }\n}\n`;
+      return { family: "bare-pipe-domain-from-b20b", modName, src, args: [vInt(n)] };
     }
   }
 }

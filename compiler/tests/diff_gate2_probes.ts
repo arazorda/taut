@@ -3280,6 +3280,110 @@ if (tp.ok) {
     ),
   );
 
+  // =========================================================================
+  // Section AQ: #941 Astra Commit 74 Review (Pipe TCO & NeverArray)
+  // =========================================================================
+  add("c941/tail-try-pipe-50k", async (b) => {
+    const src = `module TailTry\nlevel L1\nrealm shared\npub error E = | Bad\nfn down(i: Int) -> Int fails E = if i == 0 { 7 } else { (i - 1) |> down? }\npub export fn wrap(n: Int) -> Int = try { down(i: n)? } catch { Bad => 42 }\n`;
+    const built = await buildStdin(b, src, false);
+    const res = built.mod.wrap(50_000);
+    assertEq(res.ok, true, "TailTry(50000) must return ok");
+    assertEq(res.value, 7, "TailTry(50000) must return 7 without stack overflow");
+  });
+  add("c941/tail-bare-pipe-50k", async (b) => {
+    const src = `module TailBare\nlevel L1\nrealm shared\nfn down(i: Int) -> Int = if i == 0 { 7 } else { (i - 1) |> down }\npub export fn wrap(n: Int) -> Int = down(i: n)\n`;
+    const built = await buildStdin(b, src, false);
+    const res = built.mod.wrap(50_000);
+    assertEq(res.ok, true, "TailBare(50000) must return ok");
+    assertEq(res.value, 7, "TailBare(50000) must return 7 without stack overflow");
+  });
+  add("c941/tail-paren-pipe-500", async (b) => {
+    const src = `module TailParen\nlevel L1\nrealm shared\nfn down(i: Int) -> Int = if i == 0 { 7 } else { (i - 1) |> (down) }\npub export fn wrap(n: Int) -> Int = down(i: n)\n`;
+    const built = await buildStdin(b, src, false);
+    const res = built.mod.wrap(500);
+    assertEq(res.ok, true, "TailParen(500) must return ok");
+    assertEq(res.value, 7, "TailParen(500) must return 7");
+  });
+  add("c941/dts-never-array-and-unit-strict-tsc", async (b) => {
+    const outDir = makeTempDir("c941-never-");
+    const mods: Array<[string, string]> = [
+      ["NeverArray", `module NeverArray\nlevel L1\nrealm shared\npub opaque type A(a) = a\npub opaque type N = Never\npub export fn pass(x: Array(A(Never))) -> Array(A(Never)) = x\npub export fn passn(x: Array(N)) -> Array(N) = x\n`],
+      ["DirectUnit", `module DirectUnit\nlevel L1\nrealm shared\npub opaque type U = Unit\npub export fn pass(x: U) -> U = x\n`],
+    ];
+    for (const [name, src] of mods) {
+      const br = runTautc(b, ["build", "--js", "--stdin", "--out", outDir], src);
+      assert(br.signal === null && br.status === 0, `c941/${name} build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);
+    }
+    const tsc = findTscCommand();
+    writeFileSync(
+      join(outDir, "NeverArrayUse.mts"),
+      `import { pass, passn, type A, type N } from "./NeverArray.mjs";
+const good = pass([]);
+if (good.ok) { const elts: readonly never[] = good.value; void elts; }
+// @ts-expect-error Nothing inhabits A<never>.
+const bad: A<never> = undefined;
+// @ts-expect-error Nothing inhabits N.
+const badN: N = undefined;
+// @ts-expect-error An undefined element cannot inhabit an array of A<never>.
+pass([undefined]);
+// @ts-expect-error An undefined element cannot inhabit an array of N.
+passn([undefined]);
+void bad; void badN;
+`,
+    );
+    writeFileSync(
+      join(outDir, "DirectUnitUse.mts"),
+      `import { pass, type U } from "./DirectUnit.mjs";\nconst r = pass(undefined);\nif (r.ok) { const u: U = r.value; pass(u); }\n`,
+    );
+    for (const file of ["NeverArrayUse.mts", "DirectUnitUse.mts"]) {
+      execFileSync(tsc[0]!, [...tsc.slice(1), "--noEmit", "--strict", "--module", "NodeNext", "--moduleResolution", "NodeNext", join(outDir, file)], { stdio: "pipe" });
+    }
+  });
+
+  // =========================================================================
+  // Section AR: #950 Opus C74 Review (B20b Bare Domain Pipe & Named Tail Pipe)
+  // =========================================================================
+  const B20B_CASES: Array<[string, string, number]> = [
+    ["c950/b20b-bare-pipe-q-from-int-ok", `module B20bOk\nlevel L1\nrealm shared\npub domain Q = Int in 0..=10\npub export fn main(n: Int) -> Q = n |> Q.from_int\n`, 5],
+    ["c950/b20b-bare-pipe-q-from-int-trap", `module B20bTrap\nlevel L1\nrealm shared\npub domain Q = Int in 0..=10\npub export fn main(n: Int) -> Q = n |> Q.from_int\n`, 99],
+    ["c950/b20b-bare-pipe-usd-from-dec", `module B20bDec\nlevel L1\nrealm shared\nimport Core.Decimal\npub domain Usd = Decimal53(2) in 0.00d..=100.00d\npub export fn main(n: Int) -> Usd = { let a = Decimal.mul_int(1.00d, n)\n  a |> Decimal.mul(2.50d, to: 2, round: HalfEven) |> Usd.from_decimal }\n`, 4],
+    ["c950/b20b-bare-pipe-usd-from-dec-trap", `module B20bDecTrap\nlevel L1\nrealm shared\nimport Core.Decimal\npub domain Usd = Decimal53(2) in 0.00d..=100.00d\npub export fn main(n: Int) -> Usd = { let a = Decimal.mul_int(1.00d, n)\n  a |> Decimal.mul(2.50d, to: 2, round: HalfEven) |> Usd.from_decimal }\n`, 50],
+    ["c950/b20b-bare-pipe-q-in-requires", `module B20bReq\nlevel L1\nrealm shared\npub domain Q = Int in 0..=10\npub export fn main(n: Int) -> Int requires (n |> Q.from_int) >= Q.min = n\n`, 5],
+    ["c950/b20b-bare-pipe-q-in-opaque-inv", `module B20bInv\nlevel L1\nrealm shared\npub domain Q = Int in 0..=10\npub opaque type Pos = Int\n  invariant (self |> Q.from_int) > Q.min\npub export fn main(n: Int) -> Int = { let p: Pos = n\n  n }\n`, 5],
+  ];
+  for (const [id, src, arg] of B20B_CASES) {
+    for (const specs of [false, true]) {
+      const tag = specs ? "specs" : "default";
+      add(`${id}-${tag}`, (b) => run3WayCase(b, `${id}-${tag}`, src, "main", [vInt(arg)], { isExport: true, specs }));
+    }
+  }
+  add("c950/piped-self-tail-named-arg-50k", async (b) => {
+    const src = `module TailNamed\nlevel L1\nrealm shared\nfn lp(n: Int, k: Int) -> Int = if k == 0 { n } else { n |> lp(k: k - 1) }\npub export fn main(n: Int) -> Int = lp(n: n, k: 50000)\n`;
+    const built = await buildStdin(b, src, false);
+    const res = built.mod.main(7);
+    assertEq(res.ok, true, "TailNamed(7, 50000) must return ok");
+    assertEq(res.value, 7, "TailNamed(7, 50000) must return 7 without stack overflow");
+  });
+
+  // =========================================================================
+  // Section AS: #953 Neon C74-1 Implicit Try Propagation (no `?`) Inside `try`
+  // =========================================================================
+  const C953_HDR = `pub error E = | Bad\nfn boom(x: Int) -> Int fails E = { if x == 0 { fail Bad } else { x + 1 } }\n`;
+  const C953_CASES: Array<[string, string, number]> = [
+    ["c953/c74-1-try-let-discard-no-q", `module C953Let\nlevel L1\nrealm shared\n${C953_HDR}pub export fn main(n: Int) -> Int = try { let _ = boom(x: n)\n  7 } catch { Bad => 42 }\n`, 0],
+    ["c953/c74-1-try-let-use-no-q", `module C953Use\nlevel L1\nrealm shared\n${C953_HDR}pub export fn main(n: Int) -> Int = try { let j = boom(x: n)\n  j + 1 } catch { Bad => 42 }\n`, 0],
+    ["c953/c74-1-try-let-use-ok-no-q", `module C953UseOk\nlevel L1\nrealm shared\n${C953_HDR}pub export fn main(n: Int) -> Int = try { let j = boom(x: n)\n  j + 1 } catch { Bad => 42 }\n`, 5],
+    ["c953/c74-1-try-tuple-no-q", `module C953Tup\nlevel L1\nrealm shared\n${C953_HDR}pub export fn main(n: Int) -> (Int, Int) = try { (boom(x: n), 1) } catch { Bad => (42, 0) }\n`, 0],
+    ["c953/c74-1-try-bare-pipe-no-q", `module C953Bare\nlevel L1\nrealm shared\n${C953_HDR}pub export fn main(n: Int) -> Int = try { let _ = n |> boom\n  7 } catch { Bad => 42 }\n`, 0],
+    ["c953/c74-1-try-pipe-call-no-q", `module C953PCall\nlevel L1\nrealm shared\n${C953_HDR}pub export fn main(n: Int) -> Int = try { let _ = n |> boom()\n  7 } catch { Bad => 42 }\n`, 0],
+    ["c953/c74-1-try-closure-call-no-q", `module C953Clos\nlevel L1\nrealm shared\n${C953_HDR}pub export fn main(n: Int) -> Int = try { let f = boom\n  let _ = f(n)\n  7 } catch { Bad => 42 }\n`, 0],
+    ["c953/c74-1-try-nested-lambda-fails", `module C953Lam\nlevel L1\nrealm shared\n${C953_HDR}pub export fn main(n: Int) -> Int = {\n  try {\n    let f = fn(x: Int) => { try { boom(x: x) } catch { Bad => 99 } }\n    let r = f(n)\n    if n == 99 { fail Bad } else { r }\n  } catch { Bad => 42 }\n}\n`, 0],
+    ["c953/c74-1-try-outer-q-inner-no-q", `module C953Nest\nlevel L1\nrealm shared\n${C953_HDR}pub export fn main(n: Int) -> Int = try { boom(x: boom(x: n))? } catch { Bad => 42 }\n`, 0],
+  ];
+  for (const [id, src, arg] of C953_CASES) {
+    add(id, (b) => run3WayCase(b, id, src, "main", [vInt(arg)], { isExport: true }));
+  }
+
   return cases;
 }
 

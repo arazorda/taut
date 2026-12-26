@@ -1325,7 +1325,7 @@ fn check_tuple_expr(
         }
         let eid: u32 = ctx.ast.id_pool[(elems.start + i).to_u64()]
         let ety: TypeId = check_expr(mut ctx, eid, ehint)
-        if ehint.raw != NO_TYPE && ety.raw != ehint.raw && !contains_infer_var(ctx.env.pool, ehint) {
+        if !ctx.hint_only && ehint.raw != NO_TYPE && ety.raw != ehint.raw && !contains_infer_var(ctx.env.pool, ehint) {
             if (ctx.env.pool.kind(ehint) is TypeKind.Opaque { .. }) || (ctx.env.pool.kind(ety) is TypeKind.Opaque { .. }) {
                 if ctx.check_assign(ehint, ety, ctx.ast.exprs[eid.to_u64()].span, "tuple_lit_elem") {
                     ety = ehint
@@ -1368,7 +1368,7 @@ fn check_array_expr(
         }
     }
     let ehint_is_unnarrowed: bool = ehint.raw != NO_TYPE && ty_has_unnarrowed_dom(ctx.env.pool, ehint)
-    let elem_ty: TypeId = if ehint_is_unnarrowed && elems.len > 0u32 { TypeId { raw: NO_TYPE } } else { ehint }
+    let elem_ty: TypeId = if (ehint_is_unnarrowed || ctx.hint_only) && elems.len > 0u32 { TypeId { raw: NO_TYPE } } else { ehint }
     let i: u32 = 0u32
     while i < elems.len {
         let eid: u32 = ctx.ast.id_pool[(elems.start + i).to_u64()]
@@ -1386,7 +1386,7 @@ fn check_array_expr(
                 let _ = ctx.check_assign(ehint, t, esp, "array_elem")
             }
             elem_ty = t
-        } else if ehint.raw != NO_TYPE && !ehint_is_unnarrowed {
+        } else if ehint.raw != NO_TYPE && !ehint_is_unnarrowed && !ctx.hint_only {
             let _ = ctx.check_assign(ehint, t, esp, "array_lit_elem")
             let t_regs: RegionSetId = ctx.env.pool.union_regions(
                 collect_ty_regions(mut ctx.env.pool, t),
@@ -1486,7 +1486,7 @@ fn check_record_lit(
             }
         }
         let fty: TypeId = check_expr(mut ctx, fi.value, fhint)
-        if fhint.raw != NO_TYPE && fty.raw != fhint.raw && !contains_infer_var(ctx.env.pool, fhint) {
+        if !ctx.hint_only && fhint.raw != NO_TYPE && fty.raw != fhint.raw && !contains_infer_var(ctx.env.pool, fhint) {
             if (ctx.env.pool.kind(fhint) is TypeKind.Opaque { .. }) || (ctx.env.pool.kind(fty) is TypeKind.Opaque { .. }) {
                 if ctx.check_assign(fhint, fty, fi.span, "record_lit_field") {
                     fty = fhint
@@ -1544,7 +1544,7 @@ fn check_struct_lit(
         let st_subst: SubstMap = SubstMap.new()
         let exp_subst: SubstMap = SubstMap.new()
         let has_exp_subst: bool = false
-        if _expected.raw != NO_TYPE && !ty_has_unnarrowed_dom(ctx.env.pool, _expected) {
+        if _expected.raw != NO_TYPE {
             match ctx.env.pool.kind(_expected) {
                 TypeKind.Struct { def: ed, args: ea } => {
                     if ed.raw == sdef.raw && ea.len.to_u64() == tp_names.len() {
@@ -1584,30 +1584,10 @@ fn check_struct_lit(
                             match spids_opt {
                                 Option.Some(spids) => {
                                     if ai.to_u64() < spids.len() {
-                                        // Preserve spread evidence (`Retain.tt`, `ChangeType.tt`, `C71-2`),
-                                        // while allowing same-domain narrowing upgrade (`Overwrite.tt`: `S(D~)` -> `S(D)`).
-                                        let seed_ty: TypeId = if has_exp_subst {
-                                            match exp_subst.get(spids[ai.to_u64()]) {
-                                                Option.Some(exp_a) => {
-                                                    let is_dom_up: bool = match ctx.env.pool.kind(sarg) {
-                                                        TypeKind.Domain { def: sd, unnarrowed: su } => {
-                                                            match ctx.env.pool.kind(exp_a) {
-                                                                TypeKind.Domain { def: ed, unnarrowed: eu } => {
-                                                                    sd.raw == ed.raw && su && !eu
-                                                                },
-                                                                _ => false,
-                                                            }
-                                                        },
-                                                        _ => false,
-                                                    }
-                                                    if is_dom_up { exp_a } else { sarg }
-                                                },
-                                                Option.None => sarg,
-                                            }
-                                        } else {
-                                            sarg
-                                        }
-                                        st_subst.set(spids[ai.to_u64()], seed_ty)
+                                        // Match Phase 0A `typecheck.ts:5792`: always preserve spread's exact
+                                        // argument (incl. `D~`) during field checking (`SpreadOrder`, `SpreadLiteral`,
+                                        // `Overwrite`, `Retain`, `ChangeType`, `C71-2`).
+                                        st_subst.set(spids[ai.to_u64()], sarg)
                                         spread_subst.set(spids[ai.to_u64()], sarg)
                                         has_spread_subst = true
                                     }
@@ -1655,7 +1635,10 @@ fn check_struct_lit(
                 k = k + 1u64
             }
             let has_fvar: bool = if fhint.raw != NO_TYPE { ty_has_type_var(ctx.env.pool, fhint) } else { false }
-            let f_exp_hint: TypeId = if has_fvar && has_exp_subst {
+            let f_exp_hint: TypeId = if has_fvar && has_spread_subst {
+                let sh_sp: TypeId = substitute_ty(mut ctx.env.pool, fhint, st_subst)
+                if sh_sp.raw != fhint.raw && !contains_infer_var(ctx.env.pool, sh_sp) { sh_sp } else { TypeId { raw: NO_TYPE } }
+            } else if has_fvar && has_exp_subst {
                 let sh: TypeId = substitute_ty(mut ctx.env.pool, fhint, exp_subst)
                 if sh.raw != fhint.raw && !contains_infer_var(ctx.env.pool, sh) { sh } else { TypeId { raw: NO_TYPE } }
             } else if has_fvar {
@@ -1664,7 +1647,15 @@ fn check_struct_lit(
                 fhint
             }
             let f_lam_hint: TypeId = if has_fvar && f_exp_hint.raw == NO_TYPE {
-                make_lambda_subst_hint(mut ctx, fhint, fi.value, st_subst)
+                let own_s: Vec<u32> = Vec.new()
+                match ctx.env.payloads.struct_param_ids.get_view(sdef.raw) {
+                    Option.Some(spids) => {
+                        let oi: u64 = 0u64
+                        while oi < spids.len() { own_s.push(spids[oi]); oi = oi + 1u64 }
+                    },
+                    Option.None => {},
+                }
+                make_lambda_subst_hint(mut ctx, fhint, fi.value, st_subst, own_s)
             } else {
                 TypeId { raw: NO_TYPE }
             }
@@ -1814,7 +1805,7 @@ fn check_struct_lit(
                 while tpni < ad.type_params.len() { tp_names.push(ad.type_params[tpni].clone()); tpni = tpni + 1u64 }
                 let exp_subst: SubstMap = SubstMap.new()
                 let has_exp_subst: bool = false
-                if _expected.raw != NO_TYPE && !ty_has_unnarrowed_dom(ctx.env.pool, _expected) {
+                if _expected.raw != NO_TYPE {
                     match ctx.env.pool.kind(_expected) {
                         TypeKind.Adt { def: ed, args: ea, is_open: _ } => {
                             if ed.raw == adef.raw && ea.len.to_u64() == tp_names.len() {
@@ -1862,7 +1853,15 @@ fn check_struct_lit(
                         fhint
                     }
                     let f_lam_hint_ar: TypeId = if is_v && f_exp_hint.raw == NO_TYPE {
-                        make_lambda_subst_hint(mut ctx, fhint, fi.value, st_subst)
+                        let own_ar: Vec<u32> = Vec.new()
+                        match ctx.env.payloads.adt_param_ids.get_view(adef.raw) {
+                            Option.Some(apids) => {
+                                let oi: u64 = 0u64
+                                while oi < apids.len() { own_ar.push(apids[oi]); oi = oi + 1u64 }
+                            },
+                            Option.None => {},
+                        }
+                        make_lambda_subst_hint(mut ctx, fhint, fi.value, st_subst, own_ar)
                     } else {
                         TypeId { raw: NO_TYPE }
                     }
@@ -3967,7 +3966,7 @@ fn check_lambda_expr(
         let lp: view taut_syntax.LambdaParam = ctx.ast.lambda_params[(params.start + i).to_u64()]
         let pty: TypeId = if lp.ty != taut_syntax.NO_ID {
             resolve_local_ty(mut ctx, lp.ty)
-        } else if has_exp_fn && i.to_u64() < exp_params.len() {
+        } else if has_exp_fn && i.to_u64() < exp_params.len() && !contains_infer_var(ctx.env.pool, exp_params[i.to_u64()]) {
             exp_params[i.to_u64()]
         } else {
             let pnm: view str = ctx.ast.idents[lp.name.to_u64()].name
@@ -3980,7 +3979,7 @@ fn check_lambda_expr(
     }
     let ret_hint: TypeId = if ret != taut_syntax.NO_ID {
         resolve_local_ty(mut ctx, ret)
-    } else if has_exp_fn {
+    } else if has_exp_fn && !contains_infer_var(ctx.env.pool, exp_ret) {
         exp_ret
     } else {
         TypeId { raw: NO_TYPE }
@@ -4027,7 +4026,10 @@ fn check_lambda_expr(
         ctx.current_fails = Vec.new()
         ctx.current_fails_defs = Vec.new()
     }
+    let prev_hint_only_lam: bool = ctx.hint_only
+    ctx.hint_only = false
     let bty: TypeId = check_expr(mut ctx, body, ret_hint)
+    ctx.hint_only = prev_hint_only_lam
     ctx.current_uses = prev_uses_lam
     ctx.current_fails = prev_fails_lam
     ctx.current_fails_defs = prev_fdefs_lam

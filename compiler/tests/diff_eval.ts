@@ -4206,6 +4206,95 @@ pub export fn main(n: Int) -> Int = {
       args: [vInt(5)],
       expectStatus: "ok",
     },
+    {
+      id: "tco/c75-tail-paren-pipe-500",
+      group: "tco",
+      src: `module TailParen
+level L1
+realm shared
+fn down(i: Int) -> Int = if i == 0 { 7 } else { (i - 1) |> (down) }
+pub export fn wrap(n: Int) -> Int = down(i: n)
+`,
+      fn: "TailParen.wrap",
+      args: [vInt(500)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c75-deep-prop-33",
+      group: "domain",
+      src: `module DeepProp
+level L1
+realm shared
+pub error E = | Bad
+fn boom(x: Int) -> Int fails E = fail Bad
+pub export fn wrap(n: Int) -> Int = {
+  try { n |> boom????????????????????????????????? } catch { Bad => 42 }
+}
+`,
+      fn: "DeepProp.wrap",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c75-spread-order-divzero-first",
+      group: "domain",
+      src: `module SpreadOrder
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct S(a) { v: a, w: Int }
+pub export fn wrap(n: Int) -> Int = {
+  let q = D.from_int(6)
+  let init = S { v: q + q, w: n }
+  let s: S(D) = S { ..init, v: q + q, w: n / 0 }
+  n
+}
+`,
+      fn: "SpreadOrder.wrap",
+      args: [vInt(5)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c75-spread-order4-domain-first",
+      group: "domain",
+      src: `module SpreadOrder4
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct S(a) { v: a, w: Int }
+pub export fn wrap(n: Int) -> Int = {
+  let q = D.from_int(6)
+  let init = S { v: q, w: n }
+  let s: S(D) = S { ..init, v: q + q, w: n / 0 }
+  n
+}
+`,
+      fn: "SpreadOrder4.wrap",
+      args: [vInt(5)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c75-spread-literal-domain-trap",
+      group: "domain",
+      src: `module SpreadLiteral
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct S(a) { v: a }
+pub export fn wrap(n: Int) -> Int = {
+  let q = D.from_int(6)
+  let init = S { v: q + q }
+  let s: S(D) = S { ..init, v: 11 }
+  n
+}
+`,
+      fn: "SpreadLiteral.wrap",
+      args: [vInt(5)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
   ];
 }
 
