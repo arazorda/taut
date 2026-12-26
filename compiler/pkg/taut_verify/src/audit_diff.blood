@@ -21,6 +21,7 @@ pub enum BlockReason {
     RealmWidened,
     RealmExposure,
     ExposureIncreased,
+    ExposureChanged,
     LevelDowngraded,
     EvidenceDowngraded,
     TrustIncreased,
@@ -48,6 +49,7 @@ pub fn BlockReason.as_str(r: BlockReason) -> str {
         BlockReason.RealmWidened => "RealmWidened",
         BlockReason.RealmExposure => "RealmExposure",
         BlockReason.ExposureIncreased => "ExposureIncreased",
+        BlockReason.ExposureChanged => "ExposureChanged",
         BlockReason.LevelDowngraded => "LevelDowngraded",
         BlockReason.EvidenceDowngraded => "EvidenceDowngraded",
         BlockReason.TrustIncreased => "TrustIncreased",
@@ -293,6 +295,14 @@ priv fn check_fn_metadata_blocks(
     }
     if (!of.is_export && nf.is_export) || (!of.is_pub && nf.is_pub) || (!of.is_remote && nf.is_remote) {
         push_reason(mut rs, BlockReason.ExposureIncreased)
+    } else if (of.is_export != nf.is_export) || (of.is_pub != nf.is_pub) || (of.is_remote != nf.is_remote) {
+        push_reason(mut rs, BlockReason.ExposureChanged)
+    }
+    if nf.waivers.len() > 0u64 {
+        push_reason(mut rs, BlockReason.WaiverAdded)
+    }
+    if nf.determinacy != "Complete" {
+        push_reason(mut rs, BlockReason.UnderdeterminedBodyChange)
     }
     if !of.unchecked_export && nf.unchecked_export {
         push_reason(mut rs, BlockReason.TrustIncreased)
@@ -563,6 +573,17 @@ pub fn diff_project_contracts(
         random_seed: opts.random_seed,
     })?
 
+    if !old_vrep.all_proved || !new_vrep.all_proved {
+        all_ok = false
+        let rs_ap: Vec<BlockReason> = Vec.new()
+        push_reason(mut rs_ap, BlockReason.EvidenceNotProved)
+        reports.push(FunctionDiffReport {
+            module_name: "<project>", fn_name: "<all_proved>", approved: false,
+            block_reasons: rs_ap, pre_relation: EntailRelation.Unknown, post_relation: EntailRelation.Unknown,
+            summary: "[BLOCKED] EvidenceNotProved (project not fully proved, incl. private helpers)", total_duration_ms: 0u64,
+        })
+    }
+
     // Compare every module in `new_lf` against `old_lf`
     let nm_i: u64 = 0u64
     while nm_i < new_lf.modules.len() {
@@ -610,17 +631,57 @@ pub fn diff_project_contracts(
                     Option.Some(v) => v.to_owned(), Option.None => 0u64,
                 }
 
-                // Types-only module change check (when module has 0 public functions)
-                if nm.functions.len() == 0u64 && (om.types_hash != nm.types_hash || om.invariants_hash != nm.invariants_hash) {
-                    all_ok = false
-                    let rs: Vec<BlockReason> = Vec.new()
-                    if om.types_hash != nm.types_hash { push_reason(mut rs, BlockReason.TypesChanged) }
-                    if om.invariants_hash != nm.invariants_hash { push_reason(mut rs, BlockReason.InvariantChanged) }
-                    reports.push(FunctionDiffReport {
-                        module_name: nm.module_name.clone(), fn_name: "<module>", approved: false,
-                        block_reasons: rs, pre_relation: EntailRelation.Unknown, post_relation: EntailRelation.Unknown,
-                        summary: "[BLOCKED] module types/invariants changed", total_duration_ms: 0u64,
-                    })
+                // Types-only / machine-only module check (always check realm, level, types, invariants even with 0 public functions!)
+                if nm.functions.len() == 0u64 {
+                    let rs_m: Vec<BlockReason> = Vec.new()
+                    if is_realm_widened(om.realm, nm.realm) {
+                        push_reason(mut rs_m, BlockReason.RealmWidened)
+                        push_reason(mut rs_m, BlockReason.RealmExposure)
+                    } else if om.realm != nm.realm {
+                        push_reason(mut rs_m, BlockReason.RealmExposure)
+                    }
+                    if level_rank(nm.level) < level_rank(om.level) {
+                        push_reason(mut rs_m, BlockReason.LevelDowngraded)
+                    }
+                    if nm.level != "L3" {
+                        push_reason(mut rs_m, BlockReason.LevelNotL3)
+                    }
+                    if om.types_hash != nm.types_hash { push_reason(mut rs_m, BlockReason.TypesChanged) }
+                    if om.invariants_hash != nm.invariants_hash { push_reason(mut rs_m, BlockReason.InvariantChanged) }
+                    // Also check `ffi_approvals` on 0-pub-fn modules (catching FFI-only `access`/`idempotent`/clause/removal changes!)
+                    let nfa_i: u64 = 0u64
+                    while nfa_i < nm.ffi_approvals.len() {
+                        let nf_a = nm.ffi_approvals[nfa_i]
+                        let found_old_a = false
+                        let ofa_i: u64 = 0u64
+                        while ofa_i < om.ffi_approvals.len() {
+                            let of_a = om.ffi_approvals[ofa_i]
+                            if of_a.name == nf_a.name {
+                                found_old_a = true
+                                if of_a.access != nf_a.access || of_a.idempotent != nf_a.idempotent
+                                    || !str_is_subset(nf_a.clauses.view_of(), of_a.clauses.view_of())
+                                    || !str_is_subset(of_a.clauses.view_of(), nf_a.clauses.view_of()) {
+                                    push_reason(mut rs_m, BlockReason.TrustIncreased)
+                                }
+                            }
+                            ofa_i = ofa_i + 1u64
+                        }
+                        if !found_old_a {
+                            push_reason(mut rs_m, BlockReason.TrustIncreased)
+                        }
+                        nfa_i = nfa_i + 1u64
+                    }
+                    if nm.ffi_approvals.len() != om.ffi_approvals.len() {
+                        push_reason(mut rs_m, BlockReason.TrustIncreased)
+                    }
+                    if rs_m.len() > 0u64 {
+                        all_ok = false
+                        reports.push(FunctionDiffReport {
+                            module_name: nm.module_name.clone(), fn_name: "<module>", approved: false,
+                            block_reasons: rs_m, pre_relation: EntailRelation.Unknown, post_relation: EntailRelation.Unknown,
+                            summary: "[BLOCKED] module metadata/types/invariants changed", total_duration_ms: 0u64,
+                        })
+                    }
                 }
 
                 let nfi: u64 = 0u64
@@ -705,8 +766,12 @@ pub fn diff_project_contracts(
                                     has_decreases: false,
                                     inline_depth: 0u32,
                                     cur_fn_uses_assume: false,
+                                    has_unknown: false,
                                     unverified_deps: Vec.new(),
                                     assumed_deps: Vec.new(),
+                                    scc_ids: Vec.new(),
+                                    fn_statuses: std.Map.new(),
+                                    called_fn_idxs: Vec.new(),
                                     param_names: pnames,
                                     param_types: ptypes,
                                     use_octagon: false,

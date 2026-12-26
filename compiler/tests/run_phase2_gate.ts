@@ -201,15 +201,40 @@ function checkLibcOnly(binPath: string): { ok: boolean; libs: string[] } {
 }
 
 function checkZeroZombieZ3(): { ok: boolean; detail: string } {
-  const r = runCmd("pgrep", ["-x", "z3"], REPO_ROOT, 10_000);
-  if (r.status === 1 && r.stdout.trim().length === 0) {
-    return { ok: true, detail: "0 zombie z3 processes" };
+  const r = runCmd("ps", ["-eo", "pid,ppid,comm"], REPO_ROOT, 10_000);
+  if (r.status !== 0) {
+    return { ok: false, detail: `ps exit=${r.status}: ${r.stderr.trim()}` };
   }
-  if (r.status === 0) {
-    const pids = r.stdout.trim().split(/\s+/).filter(Boolean);
-    return { ok: false, detail: `found ${pids.length} zombie z3 process(es): ${pids.join(",")}` };
+  const children = new Map<number, number[]>();
+  const commByPid = new Map<number, string>();
+  for (const line of r.stdout.trim().split("\n").slice(1)) {
+    const m = line.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const ppid = Number(m[2]);
+    const comm = m[3]!.trim();
+    commByPid.set(pid, comm);
+    const list = children.get(ppid);
+    if (list) list.push(pid);
+    else children.set(ppid, [pid]);
   }
-  return { ok: false, detail: `pgrep exit=${r.status}: ${r.stderr.trim()}` };
+  const z3Pids: number[] = [];
+  const stack = [...(children.get(process.pid) ?? [])];
+  const seen = new Set<number>();
+  while (stack.length > 0) {
+    const pid = stack.pop()!;
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    const comm = commByPid.get(pid) ?? "";
+    const base = comm.split("/").pop() ?? comm;
+    if (base === "z3") z3Pids.push(pid);
+    const kids = children.get(pid);
+    if (kids) stack.push(...kids);
+  }
+  if (z3Pids.length === 0) {
+    return { ok: true, detail: "0 zombie z3 processes (runner PID tree)" };
+  }
+  return { ok: false, detail: `found ${z3Pids.length} zombie z3 process(es) under runner PID: ${z3Pids.join(",")}` };
 }
 
 function logStep(step: StepResult): void {

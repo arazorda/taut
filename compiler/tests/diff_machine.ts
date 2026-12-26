@@ -179,6 +179,7 @@ if (r.ok) {
     assert(s1.items.length === 2, "2 items added");
     assert(s1.subtotal === "25.00", `expected subtotal 25.00, got ${s1.subtotal}`);
     assert(s1.phase.tag === "Idle", "still Idle");
+    assert(Object.is(s1.phase, s0.phase), "nullary mixed-ADT subtree identity: Idle preserved across AddItem");
     assert(rAdd.value.commands.length === 0, "AddItem emits no commands");
     assertThrowsTypeError(() => { s1.items.sort(); }, "sort non-empty items");
     assertThrowsTypeError(() => { s1.items[0].sku = "EVIL"; }, "mutate line item");
@@ -300,6 +301,132 @@ if (r.ok) {
     assert(sf.getSnapshot().phase.tag === "Pending", "FIFO final state Pending");
     assert(rFifo.value.commands.length === 1 && rFifo.value.commands[0].amount === "15.00", "FIFO merged command");
     unsubSf();
+
+    // Commit 108 regression: double-subscribe + single-unsubscribe removes only ONE registration
+    const ds = mod.createCheckout();
+    let dsHits = 0;
+    const dsListener = () => { dsHits++; };
+    const dsUnsub1 = ds.subscribe(dsListener);
+    const dsUnsub2 = ds.subscribe(dsListener);
+    const rDs1 = ds.dispatch({ tag: "AddItem", sku: "D-1", price: "1.00", qty: 1 });
+    assert(rDs1.ok === true && dsHits === 2, `double-subscribe expected 2 hits, got ${dsHits}`);
+    dsUnsub1();
+    const rDs2 = ds.dispatch({ tag: "AddItem", sku: "D-2", price: "2.00", qty: 1 });
+    assert(rDs2.ok === true && dsHits === 3, `after single unsubscribe expected 3 hits, got ${dsHits}`);
+    dsUnsub1(); // idempotent
+    dsUnsub2();
+    const rDs3 = ds.dispatch({ tag: "AddItem", sku: "D-3", price: "3.00", qty: 1 });
+    assert(rDs3.ok === true && dsHits === 3, `after second unsubscribe expected 3 hits, got ${dsHits}`);
+
+    // Commit 108 regression: subscriber exception safety (remaining subscribers run, FIFO drained, commands preserved)
+    const es = mod.createCheckout();
+    const esTrace: string[] = [];
+    let esQueued = false;
+    const esU1 = es.subscribe(() => {
+      esTrace.push(`throw:${es.getSnapshot().phase.tag}`);
+      throw new Error("subscriber boom");
+    });
+    const esU2 = es.subscribe(() => {
+      const st = es.getSnapshot();
+      esTrace.push(`ok:${st.phase.tag}:${st.items.length}`);
+      if (!esQueued && st.phase.tag === "Idle" && st.items.length === 1) {
+        esQueued = true;
+        const rr = es.dispatch({ tag: "PayPressed" });
+        assert(rr.ok === true, "re-entrant PayPressed accepted after throw");
+      }
+    });
+    const rEs = es.dispatch({ tag: "AddItem", sku: "E-1", price: "7.00", qty: 2 });
+    assert(rEs.ok === true, "dispatch succeeds despite throwing subscriber");
+    assert(es.getSnapshot().phase.tag === "Pending", "re-entrant transition completed despite throw");
+    assert(rEs.value.commands.length === 1 && rEs.value.commands[0].amount === "14.00", "commands preserved despite throwing subscriber");
+    assert(esTrace.join(",") === "throw:Idle,ok:Idle:1,throw:Pending,ok:Pending:1", `exception trace mismatch: ${esTrace.join(",")}`);
+    esU1();
+    esU2();
+
+    // Commit 108 regression: Decimal53(2) cmd `.d.ts` parenthesization (no TS1354)
+    const decDir = join(dir, "dec_mach");
+    const decOut = join(dir, "dec_out");
+    mkdirSync(join(decDir, "src/Dec"), { recursive: true });
+    mkdirSync(decOut, { recursive: true });
+    writeFileSync(
+      join(decDir, "src/Dec/Mach.tt"),
+      `module Dec.Mach
+level L3
+realm shared
+pub type Msg = | Bump
+fn m_init() -> (Int, Array(Decimal53(2))) = (0, [])
+fn m_update(s: Int, m: Msg) -> (Int, Array(Decimal53(2))) = match m {
+  Bump => (s + 1, [1.50d]),
+}
+pub export machine Counter {
+  state: Int,
+  msg: Msg,
+  cmd: Decimal53(2),
+  init: m_init,
+  update: m_update,
+}
+`,
+    );
+    const decBld = spawnSync(binPath, ["build", "--js", "--no-cache", "--out", decOut, decDir], { encoding: "utf8" });
+    assert(decBld.status === 0, `Decimal53 cmd machine build failed: ${decBld.stderr || decBld.stdout}`);
+    const decDts = readFileSync(join(decOut, "Dec.Mach.d.ts"), "utf8");
+    assert(decDts.includes("readonly (string & { readonly __tautDec53: 2 })[]"), `Expected parenthesized Decimal53 cmd array in .d.ts:\n${decDts}`);
+    writeFileSync(join(decOut, "package.json"), JSON.stringify({ type: "module" }));
+    writeFileSync(join(decDir, "package.json"), JSON.stringify({ type: "module" }));
+    writeFileSync(
+      join(decDir, "use_dec.ts"),
+      `import { createCounter } from "./../dec_out/Dec.Mach.mjs";\nconst c = createCounter();\nconst r = c.dispatch("Bump");\nif (r.ok) { const cmds: readonly string[] = r.value.commands; void cmds; }\n`,
+    );
+    const decTsc = spawnSync(tscBin, ["--noEmit", "--strict", "--module", "nodenext", "--moduleResolution", "nodenext", "--target", "es2022", join(decDir, "use_dec.ts")], { encoding: "utf8" });
+    assert(decTsc.status === 0, `Decimal53 cmd tsc --strict failed:\n${decTsc.stdout}\n${decTsc.stderr}`);
+
+    // Commit 108 regression: imported state/msg/cmd `.d.ts` (Pass 2b scans m.machine_ids, no `unknown` erasure)
+    const impDir = join(dir, "imp_mach");
+    const impOut = join(dir, "imp_out");
+    mkdirSync(join(impDir, "src/Imp"), { recursive: true });
+    mkdirSync(impOut, { recursive: true });
+    writeFileSync(
+      join(impDir, "src/Imp/Types.tt"),
+      `module Imp.Types
+level L3
+realm shared
+pub struct MState { count: Int }
+pub type MMsg = | Inc
+pub type MCmd = | Log(Int)
+`,
+    );
+    writeFileSync(
+      join(impDir, "src/Imp/App.tt"),
+      `module Imp.App
+level L3
+realm shared
+import Imp.Types
+fn a_init() -> (Types.MState, Array(Types.MCmd)) = (Types.MState { count: 0 }, [])
+fn a_update(s: Types.MState, m: Types.MMsg) -> (Types.MState, Array(Types.MCmd)) = match m {
+  Types.MMsg.Inc => (Types.MState { count: s.count + 1 }, [Types.MCmd.Log(s.count + 1)]),
+}
+pub export machine App {
+  state: Types.MState,
+  msg: Types.MMsg,
+  cmd: Types.MCmd,
+  init: a_init,
+  update: a_update,
+}
+`,
+    );
+    const impBld = spawnSync(binPath, ["build", "--js", "--no-cache", "--out", impOut, impDir], { encoding: "utf8" });
+    assert(impBld.status === 0, `Imported-types machine build failed: ${impBld.stderr || impBld.stdout}`);
+    const impDts = readFileSync(join(impOut, "Imp.App.d.ts"), "utf8");
+    assert(impDts.includes("import type") && impDts.includes("Imp.Types.mjs"), `Expected import type in Imp.App.d.ts:\n${impDts}`);
+    assert(!impDts.includes("Readonly<unknown>") && !impDts.includes("dispatch(msg: unknown)"), `Unexpected unknown erasure in Imp.App.d.ts:\n${impDts}`);
+    writeFileSync(join(impOut, "package.json"), JSON.stringify({ type: "module" }));
+    writeFileSync(join(impDir, "package.json"), JSON.stringify({ type: "module" }));
+    writeFileSync(
+      join(impDir, "use_imp.ts"),
+      `import { createApp } from "./../imp_out/Imp.App.mjs";\nconst a = createApp();\nconst r = a.dispatch("Inc");\nif (r.ok) { const n: number = r.value.state.count; void n; }\n`,
+    );
+    const impTsc = spawnSync(tscBin, ["--noEmit", "--strict", "--module", "nodenext", "--moduleResolution", "nodenext", "--target", "es2022", join(impDir, "use_imp.ts")], { encoding: "utf8" });
+    assert(impTsc.status === 0, `Imported-types machine tsc --strict failed:\n${impTsc.stdout}\n${impTsc.stderr}`);
 
     const elapsedMs = Number((performance.now() - started).toFixed(1));
     console.log(

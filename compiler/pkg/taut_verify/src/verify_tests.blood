@@ -1452,3 +1452,442 @@ pub fn bad(n: Int) -> Int
         assert t_rep.functions[0u64].status is EvidenceStatus.Refuted
     }
 }
+
+priv fn test_fn_status(fns: [FnVerifyReport], name: view str) -> EvidenceStatus {
+    let i: u64 = 0u64
+    while i < fns.len() {
+        if fns[i].fn_name == name {
+            return fns[i].status
+        }
+        i = i + 1u64
+    }
+    EvidenceStatus.Unchecked
+}
+
+test "verify_c108_vcgen_soundness_and_arithmetic" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let opts = VerifyOptions.default()
+
+        // 1. Standalone `if true { () }` and `if x == 0 { () }` must NOT assume `not cond` afterwards!
+        let stand_src = r#"module C108.StandIf
+level L3
+realm shared
+pub fn bad_const() -> Int
+= {
+  if true { () }
+  let _ = 1 / 0
+  0
+}
+pub fn bad_cond(x: Int) -> Int
+  requires x >= 0
+  requires x <= 10
+= {
+  if x == 0 { () }
+  let _ = 10 / x
+  0
+}
+"#
+        let r_stand = verify_source("src/C108/StandIf.tt", stand_src, opts)?
+        assert !r_stand.all_proved
+        let s_const = test_fn_status(r_stand.functions.view_of(), "bad_const")
+        let s_cond = test_fn_status(r_stand.functions.view_of(), "bad_cond")
+        assert s_const is EvidenceStatus.Refuted
+        assert s_cond is EvidenceStatus.Refuted
+
+        // 2. Statement-position `if cond { fail E1 } else { fail E2 }` propagates fail path!
+        let stmt_fail_src = r#"module C108.StmtFail
+level L3
+realm shared
+pub error E1 = | ErrA
+pub error E2 = | ErrB
+pub fn always_fail(b: Bool) -> Int fails { E1, E2 }
+  ensures match outcome { Ok(_) => false, Fail(_) => true }
+= {
+  if b { fail ErrA } else { fail ErrB }
+  1
+}
+pub fn maybe_fail(b: Bool) -> Int fails E1
+  ensures match outcome { Ok(r) => !b && r == 1, Fail(_) => b }
+= {
+  if b { fail ErrA }
+  1
+}
+pub fn nested_if_fail(outer: Bool, inner: Bool) -> Int fails E1
+  ensures match outcome { Ok(r) => r == 42 && !(outer && inner), Fail(_) => outer && inner }
+= {
+  if outer { if inner { fail ErrA } }
+  42
+}
+"#
+        let r_sf = verify_source("src/C108/StmtFail.tt", stmt_fail_src, opts)?
+        assert r_sf.functions.len() == 3u64
+        assert !r_sf.functions[0u64].ok_reachable.passed
+        assert test_fn_status(r_sf.functions.view_of(), "maybe_fail") is EvidenceStatus.Proved
+        let nf_st = test_fn_status(r_sf.functions.view_of(), "nested_if_fail")
+        assert EvidenceStatus.as_str(nf_st) == "Proved"
+
+        // 3. `Array(Small)` vs `Array(Int)` and `(Small, Small)` vs `(Int, Int)` cache isolation!
+        let cache_src = r#"module C108.CacheIso
+level L3
+realm shared
+import Core.Array
+pub domain Small = Int in 1..=10
+pub fn arr_leak(xs: Array(Small), ys: Array(Int)) -> Int
+  requires Array.len(xs) > 0
+  requires Array.len(ys) > 0
+= {
+  let _ = Array.get(xs, 0)
+  100 / Array.get(ys, 0)
+}
+pub fn tup_leak(a: (Small, Small), b: (Int, Int)) -> Int
+= {
+  let _ = a.0
+  100 / b.0
+}
+"#
+        let r_cache = verify_source("src/C108/CacheIso.tt", cache_src, opts)?
+        assert !r_cache.all_proved
+        assert test_fn_status(r_cache.functions.view_of(), "arr_leak") is EvidenceStatus.Refuted
+        assert test_fn_status(r_cache.functions.view_of(), "tup_leak") is EvidenceStatus.Refuted
+
+        // 4. Mutual recursion non-decreasing `decreases` -> Refuted without hanging!
+        let mut_rec_src = r#"module C108.MutRec
+level L3
+realm shared
+pub fn ping(n: Int) -> Int
+  requires n >= 0
+  decreases n
+= {
+  if n == 0 { 0 } else { pong(n: n) }
+}
+pub fn pong(n: Int) -> Int
+  requires n >= 0
+  decreases n
+= {
+  if n == 0 { 0 } else { ping(n: n) }
+}
+"#
+        let r_mr = verify_source("src/C108/MutRec.tt", mut_rec_src, opts)?
+        assert !r_mr.all_proved
+        assert test_fn_status(r_mr.functions.view_of(), "ping") is EvidenceStatus.Refuted
+        assert test_fn_status(r_mr.functions.view_of(), "pong") is EvidenceStatus.Refuted
+
+        // 5. Arithmetic safety: Decimal.mul_int overflow, Decimal.div rescale, Int32.MIN / -1, WrapInt32 / & %
+        let arith_src = r#"module C108.Arith
+level L3
+realm shared
+import Core.Decimal
+pub fn mul_ovf(a: Decimal53(2), b: Int) -> Decimal53(2)
+  requires a >= 0.00d
+  requires b >= 0
+= Decimal.mul_int(a, b)
+pub fn dec_div_ok() -> Decimal53(2)
+  ensures match outcome { Ok(r) => r == 2.50d, Fail(_) => false }
+= Decimal.div(5.00d, divisor: 2.00d, to: 2, round: HalfEven)
+pub fn i32_min_div(a: Int32, b: Int32) -> Int32
+  requires b != 0
+= a / b
+pub fn wrap_div_zero(a: WrapInt32, b: WrapInt32) -> WrapInt32
+= a / b
+pub fn wrap_rem_zero(a: WrapInt32, b: WrapInt32) -> WrapInt32
+= a % b
+"#
+        let r_ar = verify_source("src/C108/Arith.tt", arith_src, opts)?
+        assert !r_ar.all_proved
+        assert test_fn_status(r_ar.functions.view_of(), "mul_ovf") is EvidenceStatus.Refuted
+        assert test_fn_status(r_ar.functions.view_of(), "dec_div_ok") is EvidenceStatus.Proved
+        assert test_fn_status(r_ar.functions.view_of(), "i32_min_div") is EvidenceStatus.Refuted
+        assert test_fn_status(r_ar.functions.view_of(), "wrap_div_zero") is EvidenceStatus.Refuted
+        assert test_fn_status(r_ar.functions.view_of(), "wrap_rem_zero") is EvidenceStatus.Refuted
+
+        // 6. Unmodelled builtin/expr fails closed to Unknown (never Proved)!
+        let unk_src = r#"module C108.Unk
+level L3
+realm shared
+import Core.Text
+pub fn call_unk(s: Text) -> Int
+= Text.byte_len(s)
+"#
+        let r_unk = verify_source("src/C108/Unk.tt", unk_src, opts)?
+        if r_unk.functions.len() > 0u64 {
+            assert !(r_unk.functions[0u64].status is EvidenceStatus.Proved)
+        } else {
+            assert !r_unk.all_proved
+        }
+    }
+}
+
+test "verify_c108_invariants_lemmas_fold_and_attrs" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let opts = VerifyOptions.default()
+
+        // 1. Uninhabited struct & domain invariants
+        let empty_src = r#"module C108.EmptyInv
+level L3
+realm shared
+pub struct Empty { v: Int } invariant false
+pub fn id_int(x: Int) -> Int
+  ensures match outcome { Ok(r) => r == x, Fail(_) => false }
+= x
+"#
+        let r_empty = verify_source("src/C108/EmptyInv.tt", empty_src, opts)?
+        assert !r_empty.all_proved
+        assert r_empty.functions.len() > 0u64
+        assert !r_empty.functions[0u64].inhabitation.passed
+
+        let bad_dom_src = r#"module C108.BadDom
+level L3
+realm shared
+pub domain BadDom = Int in 0..=10 invariant self > 20
+pub fn id_int(x: Int) -> Int
+  ensures match outcome { Ok(r) => r == x, Fail(_) => false }
+= x
+"#
+        let r_bd = verify_source("src/C108/BadDom.tt", bad_dom_src, opts)?
+        assert !r_bd.all_proved
+        assert r_bd.functions.len() > 0u64
+        assert !r_bd.functions[0u64].inhabitation.passed
+
+        // 2. Ill-defined struct invariant `1 / self.v == 1 / self.v` -> ContractWD Refuted
+        let bad_inv_src = r#"module C108.BadInv
+level L3
+realm shared
+pub struct BadInv { v: Int } invariant 1 / self.v == 1 / self.v
+pub fn id_int(x: Int) -> Int
+  ensures match outcome { Ok(r) => r == x, Fail(_) => false }
+= x
+"#
+        let r_bi = verify_source("src/C108/BadInv.tt", bad_inv_src, opts)?
+        assert !r_bi.all_proved
+        assert r_bi.functions.len() > 0u64
+        assert r_bi.functions[0u64].status is EvidenceStatus.Refuted
+
+        // 3. StructLit invariant checked inside `ensures` (`PosBox { v: 0 }`)
+        let ens_inv_src = r#"module C108.EnsInv
+level L3
+realm shared
+pub struct PosBox { v: Int } invariant self.v > 0
+pub fn make_ok(b: PosBox) -> PosBox
+  ensures match outcome { Ok(r) => r == PosBox { v: 0 }, Fail(_) => false }
+= b
+"#
+        let r_ei = verify_source("src/C108/EnsInv.tt", ens_inv_src, opts)?
+        assert !r_ei.all_proved
+        assert r_ei.functions[0u64].status is EvidenceStatus.Refuted
+
+        // 4. Annotated `let y: Small = x` narrowing VC + `bad_tup` tuple element narrowing
+        let let_nar_src = r#"module C108.LetNarrow
+level L3
+realm shared
+pub domain Small = Int in 1..=10
+pub fn bad_let(x: Int) -> Small
+  requires x >= 0
+  requires x <= 20
+= {
+  let y: Small = Small.from_int(x)
+  y
+}
+pub fn bad_tup(x: Small) -> (Small, Int) = (x + 1, 0)
+"#
+        let r_ln = verify_source("src/C108/LetNarrow.tt", let_nar_src, opts)?
+        assert !r_ln.all_proved
+        assert test_fn_status(r_ln.functions.view_of(), "bad_let") is EvidenceStatus.Refuted
+        assert test_fn_status(r_ln.functions.view_of(), "bad_tup") is EvidenceStatus.Refuted
+
+        // 5. `@complete` without `ensures` -> Underdetermined; `@commutative` asymmetric requires -> Refuted
+        let attr_src = r#"module C108.Attrs
+level L3
+realm shared
+@complete
+pub fn no_ens(x: Int) -> Int
+= x
+@commutative
+pub fn asym_req(a: Int, b: Int) -> Int
+  requires a >= 0
+  requires a <= 10
+  requires b <= 10
+= a + b
+"#
+        let r_at = verify_source("src/C108/Attrs.tt", attr_src, opts)?
+        assert !r_at.all_proved
+        assert test_fn_status(r_at.functions.view_of(), "no_ens") is EvidenceStatus.Underdetermined
+        assert test_fn_status(r_at.functions.view_of(), "asym_req") is EvidenceStatus.Refuted
+
+        // 6. `Array.fold` without invariant catches `1 / x`; `Array.sum_by` callback WD catches `1 / x`; nested `PatKind.Or`
+        let fold_or_src = r#"module C108.FoldOr
+level L3
+realm shared
+import Core.Array
+pub type Opt = | Some { v: Int } | None
+pub fn bad_fold(xs: Array(Int)) -> Int
+= Array.fold(xs, init: 0, step: fn(a, x) => 100 / x)
+pub fn bad_sum(xs: Array(Int)) -> Int
+  ensures match outcome { Ok(r) => r == Array.sum_by(xs, fn(x) => 100 / x), Fail(_) => false }
+= 0
+pub fn nested_or(o: Opt) -> Int
+= match o {
+  Some { v: 0 | 1 } => 100 / 0,
+  Some { v: _ } => 1,
+  None => 1,
+}
+"#
+        let r_fo = verify_source("src/C108/FoldOr.tt", fold_or_src, opts)?
+        assert r_fo.functions.len() == 3u64
+        assert !r_fo.all_proved
+        let s_bf = test_fn_status(r_fo.functions.view_of(), "bad_fold")
+        assert EvidenceStatus.as_str(s_bf) == "Refuted"
+        let s_bs = test_fn_status(r_fo.functions.view_of(), "bad_sum")
+        assert EvidenceStatus.as_str(s_bs) == "Refuted"
+        let s_no = test_fn_status(r_fo.functions.view_of(), "nested_or")
+        assert EvidenceStatus.as_str(s_no) == "Refuted"
+
+        // 7. Refuted `proof fn` must NOT prove caller via `use_lemma`, and transitive `ProvedModulo` propagates!
+        let lem_src = r#"module C108.LemmaSound
+level L3
+realm shared
+proof fn bad_lem(x: Int) -> ()
+  ensures x == x + 1
+= ()
+pub fn uses_bad(x: Int) -> Int
+  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
+= {
+  use_lemma(bad_lem, x: x)
+  x
+}
+pub fn c_assume(x: Int) -> Int
+  requires x >= 0
+= assume("tcb-1") x
+pub fn b_calls_c(x: Int) -> Int
+  requires x >= 0
+= c_assume(x: x)
+pub fn a_calls_b(x: Int) -> Int
+  requires x >= 0
+= b_calls_c(x: x)
+"#
+        let r_ls = verify_source("src/C108/LemmaSound.tt", lem_src, opts)?
+        assert r_ls.functions.len() == 5u64
+        assert !r_ls.all_proved
+        assert !(test_fn_status(r_ls.functions.view_of(), "bad_lem") is EvidenceStatus.Proved)
+        assert !(test_fn_status(r_ls.functions.view_of(), "uses_bad") is EvidenceStatus.Proved)
+        assert test_fn_status(r_ls.functions.view_of(), "c_assume") is EvidenceStatus.ProvedModulo
+        assert test_fn_status(r_ls.functions.view_of(), "b_calls_c") is EvidenceStatus.ProvedModulo
+        assert test_fn_status(r_ls.functions.view_of(), "a_calls_b") is EvidenceStatus.ProvedModulo
+    }
+}
+
+test "verify_c108_lockfile_audit_diff_and_mutate" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let opts = VerifyOptions.default()
+
+        // 1. Lockfile handles `ForeignFnDecl` clauses (`ast.foreign_clauses`) without OOB crash!
+        let ffi_src = r#"module C108.FfiLock
+level L1
+realm server
+foreign npm "pkg" as Pkg
+foreign fn Pkg.read_val(a: Int) -> Int access read idempotent true
+pub fn call_it(x: Int) -> Int = x
+"#
+        let r_ffi = verify_source("src/C108/FfiLock.tt", ffi_src, opts)?
+        let lf_ffi = build_lockfile_from_source("src/C108/FfiLock.tt", ffi_src, r_ffi)
+        assert lf_ffi.modules.len() == 1u64
+
+        // 2. `audit_diff` blocks when private helper is Refuted, `export` removed, 0-pub-fn realm/level changed,
+        //    and private helper body changed under an underdetermined public function!
+        let base_p = r#"module C108.DiffBase
+level L3
+realm shared
+fn helper(x: Int) -> Int = x + 1
+@complete
+pub export fn api(x: Int) -> Int
+  requires x >= 0
+  requires x < 100
+  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
+= helper(x: x)
+"#
+        let bad_priv = r#"module C108.DiffBase
+level L3
+realm shared
+fn helper(x: Int) -> Int = 100 / x
+@complete
+pub export fn api(x: Int) -> Int
+  requires x >= 0
+  requires x < 100
+  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
+= helper(x: x)
+"#
+        let drop_exp = r#"module C108.DiffBase
+level L3
+realm shared
+fn helper(x: Int) -> Int = x + 1
+@complete
+pub fn api(x: Int) -> Int
+  requires x >= 0
+  requires x < 100
+  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
+= helper(x: x)
+"#
+        let rb = verify_source("src/C108/DiffBase.tt", base_p, opts)?
+        let rp = verify_source("src/C108/DiffBase.tt", bad_priv, opts)?
+        let d_priv = diff_source_contracts("src/C108/DiffBase.tt", base_p, rb, "src/C108/DiffBase.tt", bad_priv, rp, opts)?
+        assert !d_priv.approved
+
+        let rb2 = verify_source("src/C108/DiffBase.tt", base_p, opts)?
+        let re = verify_source("src/C108/DiffBase.tt", drop_exp, opts)?
+        let d_exp = diff_source_contracts("src/C108/DiffBase.tt", base_p, rb2, "src/C108/DiffBase.tt", drop_exp, re, opts)?
+        assert !d_exp.approved
+
+        let m0_old = r#"module C108.EmptyMod
+level L3
+realm server
+"#
+        let m0_new = r#"module C108.EmptyMod
+level L2
+realm client
+"#
+        let r0o = verify_source("src/C108/EmptyMod.tt", m0_old, opts)?
+        let r0n = verify_source("src/C108/EmptyMod.tt", m0_new, opts)?
+        let d_m0 = diff_source_contracts("src/C108/EmptyMod.tt", m0_old, r0o, "src/C108/EmptyMod.tt", m0_new, r0n, opts)?
+        assert !d_m0.approved
+
+        // 0-pub-fn module FFI approval flip (`access read -> write`)
+        let f0_old = r#"module C108.FfiOnly
+level L3
+realm server
+foreign npm "pkg" as Pkg
+foreign fn Pkg.read_val(a: Int) -> Int access read idempotent true
+"#
+        let f0_new = r#"module C108.FfiOnly
+level L3
+realm server
+foreign npm "pkg" as Pkg
+foreign fn Pkg.read_val(a: Int) -> Int access write idempotent true
+"#
+        let rf0o = verify_source("src/C108/FfiOnly.tt", f0_old, opts)?
+        let rf0n = verify_source("src/C108/FfiOnly.tt", f0_new, opts)?
+        let d_f0 = diff_source_contracts("src/C108/FfiOnly.tt", f0_old, rf0o, "src/C108/FfiOnly.tt", f0_new, rf0n, opts)?
+        assert !d_f0.approved
+
+        // 3. `mutate.blood` mutates ALL occurrences of `+` in `R { a: x + 1, b: y + 1 }`!
+        let mut_src = r#"module C108.MutAll
+level L3
+realm shared
+pub struct R { a: Int, b: Int }
+pub fn make_r(x: Int, y: Int) -> R
+  requires x >= 0
+  requires x <= 10
+  requires y >= 0
+  requires y <= 10
+  ensures match outcome { Ok(r) => r.a == x + 1 && r.b == y + 1, Fail(_) => false }
+= R { a: x + 1, b: y + 1 }
+"#
+        let mrep = mutate_spec_source("src/C108/MutAll.tt", mut_src, opts, 20u64)?
+        let arith_cnt: u64 = 0u64
+        let mri: u64 = 0u64
+        while mri < mrep.results.len() {
+            if mrep.results[mri].kind == "ArithmeticFlip" { arith_cnt = arith_cnt + 1u64 }
+            mri = mri + 1u64
+        }
+        assert arith_cnt >= 2u64
+        assert mrep.killed >= 2u64
+    }
+}

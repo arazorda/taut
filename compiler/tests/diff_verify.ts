@@ -178,12 +178,35 @@ function findFn(rep: ProjectVerifyJson, fnName: string): FnVerifyJson | undefine
 }
 
 function countZombieZ3(): number {
-  const r = spawnSync("pgrep", ["-x", "z3"], { encoding: "utf8" });
+  const r = spawnSync("ps", ["-eo", "pid,ppid,comm"], { encoding: "utf8" });
   if (r.status !== 0 || !r.stdout.trim()) return 0;
-  return r.stdout
-    .trim()
-    .split("\n")
-    .filter((l) => l.trim().length > 0).length;
+  const children = new Map<number, number[]>();
+  const commByPid = new Map<number, string>();
+  for (const line of r.stdout.trim().split("\n").slice(1)) {
+    const m = line.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const ppid = Number(m[2]);
+    const comm = m[3]!.trim();
+    commByPid.set(pid, comm);
+    const list = children.get(ppid);
+    if (list) list.push(pid);
+    else children.set(ppid, [pid]);
+  }
+  let count = 0;
+  const stack = [...(children.get(process.pid) ?? [])];
+  const seen = new Set<number>();
+  while (stack.length > 0) {
+    const pid = stack.pop()!;
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    const comm = commByPid.get(pid) ?? "";
+    const base = comm.split("/").pop() ?? comm;
+    if (base === "z3") count++;
+    const kids = children.get(pid);
+    if (kids) stack.push(...kids);
+  }
+  return count;
 }
 
 function findMjsFiles(dir: string): string[] {
@@ -780,6 +803,213 @@ async function main(): Promise<void> {
       assert(bu.status !== 0 && findMjsFiles(odirUnp).length === 0, "unproved build --verified must fail with 0 .mjs");
     });
     sectionMs.cacheAndBuild = Math.round(performance.now() - s5);
+
+    // -----------------------------------------------------------------------
+    // 6. Commit 108 External Freeze Audit Hardening Regressions
+    // -----------------------------------------------------------------------
+    const s6 = performance.now();
+    const verifyOne = (name: string, src: string, modFile = "Mod.tt"): CmdResult => {
+      const p = writeProj(join(work, `c108_${name}`), { [`src/${modFile}`]: src });
+      return runBin(binPath, ["verify", "--no-cache", "--json", p]);
+    };
+
+    check("c108/standalone-if-fallthrough-1-div-0", () => {
+      const r = verifyOne(
+        "if_fall",
+        `module C108.IfFall\nlevel L3\nrealm shared\npub fn f(x: Int) -> Int = {\n  if x == 0 { () }\n  1 / x\n}\n`,
+        "C108/IfFall.tt",
+      );
+      const j = parseJson<ProjectVerifyJson>(r, "c108/if-fall");
+      assert(r.status !== 0 && !j.allProved && findFn(j, "f")?.status !== "Proved", `standalone if fallthrough must not prove 1/x: ${r.stdout}`);
+    });
+
+    check("c108/smt-type-encoder-no-invariant-leak", () => {
+      const r = verifyOne(
+        "enc_leak",
+        `module C108.EncLeak\nlevel L3\nrealm shared\nimport Core.Array\npub domain Small = Int in 0..=10\npub fn pair_leak(p: (Small, Small), q: (Int, Int)) -> Bool\n  ensures match outcome { Ok(b) => b, Fail(_) => false }\n= q.0 >= 0\npub fn arr_leak(a: Array(Small), b: Array(Int)) -> Bool\n  requires Array.len(b) > 0\n  ensures match outcome { Ok(r) => r, Fail(_) => false }\n= Array.get(b, 0) >= 0\n`,
+        "C108/EncLeak.tt",
+      );
+      const j = parseJson<ProjectVerifyJson>(r, "c108/enc-leak");
+      assert(j.modules.length === 1 && !j.allProved, `Small invariant must not leak onto (Int, Int) or Array(Int): ${r.stdout}`);
+      assert(findFn(j, "pair_leak")?.status !== "Proved", "pair_leak must not be Proved");
+      assert(findFn(j, "arr_leak")?.status !== "Proved", "arr_leak must not be Proved");
+    });
+
+    check("c108/decimal-div-mul-overflow", () => {
+      const r = verifyOne(
+        "dec",
+        `module C108.Dec\nlevel L3\nrealm shared\nimport Core.Decimal\npub fn bad_div(a: Decimal53(2), b: Decimal53(2)) -> Decimal53(2)\n  requires b != 0.00d\n= Decimal.div(a, divisor: b, to: 2, round: HalfEven)\npub fn bad_mul_int(a: Decimal53(2), n: Int) -> Decimal53(2) = Decimal.mul_int(a, n)\npub fn bad_mul(a: Decimal53(2), b: Decimal53(2)) -> Decimal53(2) = Decimal.mul(a, b, to: 2, round: HalfEven)\n`,
+        "C108/Dec.tt",
+      );
+      const j = parseJson<ProjectVerifyJson>(r, "c108/dec");
+      assert(j.modules.length === 1 && !j.allProved, `unbounded Decimal ops must not prove: ${r.stdout}`);
+      assert(findFn(j, "bad_div")?.status !== "Proved", "bad_div must not prove");
+      assert(findFn(j, "bad_mul_int")?.status !== "Proved", "bad_mul_int must not prove");
+      assert(findFn(j, "bad_mul")?.status !== "Proved", "bad_mul must not prove");
+    });
+
+    check("c108/int32-min-div-neg1-and-wrap-div-rem", () => {
+      const r = verifyOne(
+        "i32",
+        `module C108.I32\nlevel L3\nrealm shared\npub fn i32_div(x: Int32, y: Int32) -> Int32\n  requires y != 0\n= x / y\npub fn wrap_div(x: WrapInt32, y: WrapInt32) -> WrapInt32 = x / y\npub fn wrap_rem(x: WrapInt32, y: WrapInt32) -> WrapInt32 = x % y\n`,
+        "C108/I32.tt",
+      );
+      const j = parseJson<ProjectVerifyJson>(r, "c108/i32");
+      assert(j.modules.length === 1 && !j.allProved, `Int32.MIN/-1 and WrapInt32 div/rem without guard must not prove: ${r.stdout}`);
+      assert(findFn(j, "i32_div")?.status !== "Proved", "i32_div must catch INT32_MIN/-1");
+      assert(findFn(j, "wrap_div")?.status !== "Proved", "wrap_div must catch y==0");
+      assert(findFn(j, "wrap_rem")?.status !== "Proved", "wrap_rem must catch y==0");
+    });
+
+    check("c108/unmodelled-exprs-fail-closed-unknown", () => {
+      const r = verifyOne(
+        "unmod",
+        `module C108.Unmod\nlevel L3\nrealm shared\nimport Core.Text\nimport Core.Array\npub fn u_text(s: Text) -> Int\n  ensures match outcome { Ok(r) => r == 0, Fail(_) => false }\n= Text.utf16_len(s)\npub fn u_count(xs: Array(Int)) -> Int\n  ensures match outcome { Ok(r) => r == 0, Fail(_) => false }\n= Array.count_by(xs, fn(x) => x > 0)\npub fn u_map(xs: Array(Int)) -> Array(Int) = Array.map(xs, fn(x) => x + 1)\npub fn u_for(xs: Array(Int)) -> Int = {\n  for x in xs { () }\n  0\n}\n`,
+        "C108/Unmod.tt",
+      );
+      const j = parseJson<ProjectVerifyJson>(r, "c108/unmod");
+      assert(j.modules.length === 1 && !j.allProved, `unmodelled calls/exprs must fail closed: ${r.stdout}`);
+      for (const fn of ["u_text", "u_count", "u_map", "u_for"]) {
+        const st = findFn(j, fn)?.status;
+        assert(st !== "Proved", `${fn} must not be Proved, got ${st}`);
+      }
+    });
+
+    check("c108/index-and-array-set-oob", () => {
+      const r = verifyOne(
+        "arr_idx",
+        `module C108.ArrIdx\nlevel L3\nrealm shared\nimport Core.Array\npub fn bad_idx(xs: Array(Int), i: Int) -> Int = xs[i]\npub fn bad_set(xs: Array(Int), i: Int) -> Array(Int) = Array.set(xs, i, value: 0)\n`,
+        "C108/ArrIdx.tt",
+      );
+      const j = parseJson<ProjectVerifyJson>(r, "c108/arr-idx");
+      assert(j.modules.length === 1, `arr-idx failed to load: ${r.stdout}`);
+      assert(findFn(j, "bad_idx")?.status === "Refuted", `bad_idx must be Refuted: ${r.stdout}`);
+      assert(findFn(j, "bad_set")?.status === "Refuted", `bad_set must be Refuted: ${r.stdout}`);
+    });
+
+    check("c108/fold-sum-by-and-nested-or", () => {
+      const r = verifyOne(
+        "fold",
+        `module C108.Fold\nlevel L3\nrealm shared\nimport Core.Array\npub type Pair = | A | B\npub fn bad_fold_no_inv(xs: Array(Int)) -> Int =\n  Array.fold(xs, init: 0, step: fn(acc, x) => acc + (1 / x))\npub fn bad_sum_by(xs: Array(Int)) -> Int\n  ensures match outcome { Ok(_) => Array.sum_by(xs, fn(x) => 1 / x) >= 0, Fail(_) => false }\n= 0\npub fn distinct_sum_by(xs: Array(Int)) -> Int\n  requires Array.len(xs) == 1\n  ensures match outcome { Ok(_) => Array.sum_by(xs, fn(x) => -1) == Array.sum_by(xs, fn(x) => -2), Fail(_) => false }\n= 0\npub fn nested_or(p: (Pair, Int)) -> Int\n  ensures match outcome { Ok(r) => r == 1, Fail(_) => false }\n= match p {\n  (A | B, 0) => 1,\n  (A, _) => 1,\n  (B, _) => 2,\n}\n`,
+        "C108/Fold.tt",
+      );
+      const j = parseJson<ProjectVerifyJson>(r, "c108/fold");
+      assert(j.modules.length === 1, `fold failed to load: ${r.stdout}`);
+      assert(findFn(j, "bad_fold_no_inv")?.status !== "Proved", "bad_fold_no_inv must not prove");
+      assert(findFn(j, "bad_sum_by")?.status !== "Proved", "bad_sum_by must not prove");
+      assert(findFn(j, "distinct_sum_by")?.status !== "Proved", "distinct_sum_by must not collide");
+      assert(findFn(j, "nested_or")?.status !== "Proved", "nested_or alt B must not prove r==1");
+    });
+
+    check("c108/mutual-recursion-decreases-and-replay-guard", () => {
+      const r = verifyOne(
+        "mut_rec",
+        `module C108.MutRec\nlevel L3\nrealm shared\npub fn ping(n: Int) -> Int\n  requires n >= 0\n  decreases n\n= if n == 0 { 0 } else { pong(n: n) }\npub fn pong(n: Int) -> Int\n  requires n >= 0\n  decreases n\n= if n == 0 { 0 } else { ping(n: n) }\n`,
+        "C108/MutRec.tt",
+      );
+      assert(r.signal === null, `mutual recursion must not SIGSEGV/hang (signal=${r.signal})`);
+      const j = parseJson<ProjectVerifyJson>(r, "c108/mut-rec");
+      assert(j.modules.length === 1 && !j.allProved, `non-decreasing mutual recursion must fail: ${r.stdout}`);
+    });
+
+    check("c108/transitive-proved-modulo-and-refuted-lemma", () => {
+      const r = verifyOne(
+        "taint",
+        `module C108.Taint\nlevel L3\nrealm shared\npub proof fn bad_lem(x: Int) -> ()\n  ensures x > x + 1\n= ()\npub fn h(x: Int) -> Int\n  requires x >= 0\n  requires x < 10\n  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }\n= {\n  let _ = assume("tcb") true\n  x + 1\n}\npub fn g(x: Int) -> Int\n  requires x >= 0\n  requires x < 10\n  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }\n= h(x: x)\npub fn f(x: Int) -> Int\n  requires x >= 0\n  requires x < 10\n  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }\n= g(x: x)\npub fn uses_bad(x: Int) -> Int\n  ensures match outcome { Ok(r) => r > x + 1, Fail(_) => false }\n= {\n  use_lemma(bad_lem, x: x)\n  x\n}\n`,
+        "C108/Taint.tt",
+      );
+      const j = parseJson<ProjectVerifyJson>(r, "c108/taint");
+      assert(j.modules.length === 1, `taint failed to load: ${r.stdout}`);
+      assert(findFn(j, "h")?.status === "ProvedModulo", `h must be ProvedModulo: ${r.stdout}`);
+      assert(findFn(j, "g")?.status === "ProvedModulo", `g must inherit ProvedModulo: ${r.stdout}`);
+      assert(findFn(j, "f")?.status === "ProvedModulo", `f must transitively inherit ProvedModulo: ${r.stdout}`);
+      assert(findFn(j, "uses_bad")?.status !== "Proved", `caller of refuted lemma must not prove: ${r.stdout}`);
+    });
+
+    check("c108/invariants-inhabitation-wd-complete-and-comm", () => {
+      const r = verifyOne(
+        "attrs",
+        `module C108.Attrs\nlevel L3\nrealm shared\npub domain Small = Int in 0..=10\npub struct Empty { v: Int } invariant false\npub struct BadWd { v: Int } invariant 1 / self.v == 1 / self.v\npub fn bad_let(x: Small) -> Int = {\n  let y: Small = x + 1\n  0\n}\npub fn bad_arr(x: Small) -> Array(Small) = [x + 1]\npub fn bad_tup(x: Small) -> (Small, Int) = (x + 1, 0)\n@complete\npub fn inc_no_ens(x: Int) -> Int = x\n@commutative\npub fn asym_req(a: Int, b: Int) -> Int\n  requires a >= 0\n  ensures match outcome { Ok(r) => r == a + b, Fail(_) => false }\n= a + b\n`,
+        "C108/Attrs.tt",
+      );
+      const j = parseJson<ProjectVerifyJson>(r, "c108/attrs");
+      assert(j.modules.length === 1 && !j.allProved, `invariant/inhabitation/WD/complete/commutative checks must fail: ${r.stdout}`);
+      assert(findFn(j, "bad_let")?.status !== "Proved", "bad_let must catch DomainBound");
+      assert(findFn(j, "bad_arr")?.status !== "Proved", "bad_arr must catch DomainBound");
+      assert(findFn(j, "bad_tup")?.status !== "Proved", "bad_tup must catch DomainBound");
+      assert(findFn(j, "inc_no_ens")?.status !== "Proved", "inc_no_ens must fail @complete");
+      assert(findFn(j, "asym_req")?.status !== "Proved", "asym_req must fail @commutative requires symmetry");
+    });
+
+    check("c108/use-lemma-ghost-erasure-js-and-interp", () => {
+      const proj = writeProj(join(work, "ul_proj"), {
+        "src/UseLem.tt": `module UseLem\nlevel L3\nrealm shared\npub proof law add_comm(a: Int, b: Int)\n  ensures a + b == b + a\npub fn add_ok(a: Int, b: Int) -> Int\n  requires a >= 0\n  requires a < 100\n  requires b >= 0\n  requires b < 100\n  ensures match outcome { Ok(r) => r == a + b, Fail(_) => false }\n= {\n  use_lemma(add_comm(a: a, b: b))\n  use_lemma(add_comm, a: a, b: b)\n  a + b\n}\n`,
+      });
+      const odir = join(work, "ul_out");
+      const b = runBin(binPath, ["build", "--js", "--verified", "--ci", "--no-cache", "--out", odir, proj]);
+      assert(b.status === 0, `use_lemma verified build failed: ${b.stderr || b.stdout}`);
+      const mjs = readFileSync(join(odir, "UseLem.mjs"), "utf8");
+      assert(!mjs.includes("use_lemma"), "use_lemma must be erased from emitted JS");
+      const rn = runBin(binPath, ["run", proj, "--fn", "UseLem.add_ok", "--args", JSON.stringify([{ k: "Int", v: "3" }, { k: "Int", v: "4" }]), "--json"]);
+      assert(rn.status === 0 && rn.stdout.includes("\"7\""), `tautc run use_lemma failed: ${rn.status} ${rn.stdout} ${rn.stderr}`);
+    });
+
+    check("c108/audit-diff-ci-bypass-and-multi-mutate", () => {
+      // 1. foreign fn lockfile/audit diff no crash + trust flip BLOCKED
+      const ffiBase = writeProj(join(work, "ffi_base"), {
+        "src/F.tt": `module F\nlevel L1\nrealm server\nforeign npm "foo" as foo {\n  fn bar(x: Int) -> Int access read idempotent true timeout 1000\n}\npub fn id(x: Int) -> Int = x\n`,
+      });
+      const ffiHead = writeProj(join(work, "ffi_head"), {
+        "src/F.tt": `module F\nlevel L1\nrealm server\nforeign npm "foo" as foo {\n  fn bar(x: Int) -> Int access write idempotent false timeout 5000\n}\npub fn id(x: Int) -> Int = x\n`,
+      });
+      const fLk = runBin(binPath, ["lock", "--out", join(work, "ffi.lock"), "--json", ffiBase]);
+      assert(fLk.status === 0, `foreign fn lock must not crash: ${fLk.stderr || fLk.stdout}`);
+      const fDiff = runBin(binPath, ["audit", "--diff", ffiBase, "--z3", "--json", ffiHead]);
+      assert(fDiff.status === 1, `foreign fn trust flip must be BLOCKED: ${fDiff.stdout}`);
+
+      // 2. Module-level realm change on 0-pub-fn module -> BLOCKED
+      const rmBase = writeProj(join(work, "rm_base"), {
+        "src/Types.tt": `module Types\nlevel L3\nrealm client\npub struct S { x: Int }\n`,
+      });
+      const rmHead = writeProj(join(work, "rm_head"), {
+        "src/Types.tt": `module Types\nlevel L3\nrealm server\npub struct S { x: Int }\n`,
+      });
+      const rmDiff = runBin(binPath, ["audit", "--diff", rmBase, "--z3", "--json", rmHead]);
+      assert(rmDiff.status === 1, "0-pub-fn realm change must be BLOCKED");
+
+      // 3. Export removal -> BLOCKED
+      const exBase = writeProj(join(work, "ex_base"), {
+        "src/E.tt": `module E\nlevel L3\nrealm shared\npub export fn f(x: Int) -> Int\n  requires x >= 0\n  requires x < 10\n  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }\n= x + 1\n`,
+      });
+      const exHead = writeProj(join(work, "ex_head"), {
+        "src/E.tt": `module E\nlevel L3\nrealm shared\npub fn f(x: Int) -> Int\n  requires x >= 0\n  requires x < 10\n  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }\n= x + 1\n`,
+      });
+      const exDiff = runBin(binPath, ["audit", "--diff", exBase, "--z3", "--json", exHead]);
+      assert(exDiff.status === 1, "export removal must be BLOCKED");
+
+      // 4. --verified --ci codegen cache bypass (recompiled_modules non-empty!)
+      const ciProj = writeProj(join(work, "ci_cg_proj"), {
+        "src/C.tt": `module C\nlevel L3\nrealm shared\npub fn inc(x: Int) -> Int\n  requires x >= 0\n  requires x < 10\n  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }\n= x + 1\n`,
+      });
+      const ciCache = join(work, "ci_cg_cache");
+      const ciOut = join(work, "ci_cg_out");
+      runBin(binPath, ["build", "--js", "--verified", "--cache-dir", ciCache, "--out", ciOut, ciProj]);
+      const ciRes = parseJson<{ ok: boolean; recompiled_modules?: string[] }>(
+        runBin(binPath, ["build", "--js", "--verified", "--ci", "--cache-dir", ciCache, "--out", ciOut, "--json", ciProj]),
+        "c108/ci-bypass",
+      );
+      assert(ciRes.ok && (ciRes.recompiled_modules?.length ?? 0) >= 1, `--verified --ci must bypass codegen cache: ${JSON.stringify(ciRes)}`);
+
+      // 5. Multi-occurrence mutate-spec: R { a: x + 1, b: y + 1 } mutates BOTH `+` sites
+      const mProj = writeProj(join(work, "mmut_proj"), {
+        "src/M.tt": `module M\nlevel L3\nrealm shared\npub struct R { a: Int, b: Int }\npub fn mk(x: Int, y: Int) -> R\n  requires x >= 0\n  requires x < 10\n  requires y >= 0\n  requires y < 10\n  ensures match outcome { Ok(r) => r.a == x + 1 && r.b == y + 1, Fail(_) => false }\n= R { a: x + 1, b: y + 1 }\n`,
+      });
+      const mRes = parseJson<MutateJson & { results?: Array<{ kind: string; description: string }> }>(runBin(binPath, ["mutate-spec", "--json", mProj]), "c108/multi-mutate");
+      const plusFlips = (mRes.results ?? []).filter((x) => x.kind === "ArithmeticFlip").length;
+      assert(mRes.total >= 3 && plusFlips >= 2 && mRes.killed === mRes.total, `expected >=2 ArithmeticFlip mutants (both + sites), got ${JSON.stringify(mRes)}`);
+    });
+
+    sectionMs.commit108 = Math.round(performance.now() - s6);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
