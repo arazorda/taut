@@ -1387,7 +1387,7 @@ fn check_builtin_call(
         user_segs.push(q.to_owned())
         user_segs.push(fn_name.to_owned())
         let user_lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, user_segs)
-        if user_lk.found && !user_lk.is_private && user_lk.kind == DECL_KIND_FN {
+        if user_lk.found && !user_lk.is_private && (user_lk.kind == DECL_KIND_FN || user_lk.kind == DECL_KIND_LET) {
             return Option.None
         }
         if is_imported_user_mod(ctx.env, ctx.mod_idx, q) {
@@ -3514,9 +3514,22 @@ fn check_call_expr_inner(
                                 }
                                 ai_pa = ai_pa + 1u32
                             }
+                            let exp_arr_pa: TypeId = if expected.raw != NO_TYPE
+                                && !ctx.hint_only
+                                && !contains_infer_var(ctx.env.pool, expected)
+                                && (ctx.env.pool.kind(expected) is TypeKind.Array { .. })
+                            {
+                                expected
+                            } else {
+                                TypeId { raw: NO_TYPE }
+                            }
                             let a0_pa: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
-                            let t0_pa: TypeId = check_expr(mut ctx, a0_pa.value, TypeId { raw: NO_TYPE })
-                            let elem_pa_opt: Option<TypeId> = expect_array_elem(mut ctx, t0_pa, a0_pa.span, "Array.${fn_nm}")
+                            let t0_pa: TypeId = check_expr(mut ctx, a0_pa.value, exp_arr_pa)
+                            let eff_arr_pa: TypeId = if exp_arr_pa.raw != NO_TYPE { exp_arr_pa } else { t0_pa }
+                            let elem_pa_opt: Option<TypeId> = expect_array_elem(mut ctx, eff_arr_pa, a0_pa.span, "Array.${fn_nm}")
+                            if exp_arr_pa.raw != NO_TYPE {
+                                let _ = ctx.check_assign(exp_arr_pa, t0_pa, a0_pa.span, "Array.${fn_nm}")
+                            }
                             if fn_nm == "slice" {
                                 let a1_pa: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
                                 let a2_pa: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 2u32).to_u64()]
@@ -3524,26 +3537,31 @@ fn check_call_expr_inner(
                                 let t2_pa: TypeId = check_expr(mut ctx, a2_pa.value, TY_INT)
                                 let _ = ctx.check_assign(TY_INT, t1_pa, a1_pa.span, "Array.slice")
                                 let _ = ctx.check_assign(TY_INT, t2_pa, a2_pa.span, "Array.slice")
-                                return if elem_pa_opt.is_some() { t0_pa } else { TY_ERROR }
+                                if elem_pa_opt.is_some() {
+                                    let inst_sl_pa: [TypeId; 3] = [eff_arr_pa, TY_INT, TY_INT]
+                                    ctx.env.record_call_inst_params(ctx.mod_idx, ctx.cur_expr_id, inst_sl_pa)
+                                    return merge_regions_into_expected(mut ctx.env.pool, eff_arr_pa, t0_pa)
+                                }
+                                return TY_ERROR
                             }
                             if fn_nm == "concat" {
                                 let a1_pa: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
-                                let t1_pa: TypeId = check_expr(mut ctx, a1_pa.value, t0_pa)
+                                let t1_pa: TypeId = check_expr(mut ctx, a1_pa.value, eff_arr_pa)
                                 match elem_pa_opt {
                                     Option.Some(_) => {
-                                        let _ = ctx.check_assign(t0_pa, t1_pa, a1_pa.span, "Array.concat")
-                                        if (ctx.env.pool.kind(t0_pa) is TypeKind.Array { .. }) && (ctx.env.pool.kind(t1_pa) is TypeKind.Array { .. }) {
-                                            let base_c_pa: TypeId = if contains_infer_var(ctx.env.pool, t0_pa) {
-                                                join_generic_domains(mut ctx.env.pool, t0_pa, t1_pa)
+                                        let _ = ctx.check_assign(eff_arr_pa, t1_pa, a1_pa.span, "Array.concat")
+                                        if (ctx.env.pool.kind(eff_arr_pa) is TypeKind.Array { .. }) && (ctx.env.pool.kind(t1_pa) is TypeKind.Array { .. }) {
+                                            let base_c_pa: TypeId = if contains_infer_var(ctx.env.pool, eff_arr_pa) {
+                                                join_generic_domains(mut ctx.env.pool, eff_arr_pa, t1_pa)
                                             } else {
-                                                t0_pa
+                                                eff_arr_pa
                                             }
                                             let inst_cc_pa: [TypeId; 2] = [base_c_pa, base_c_pa]
                                             ctx.env.record_call_inst_params(ctx.mod_idx, ctx.cur_expr_id, inst_cc_pa)
                                             let mc_pa: TypeId = merge_regions_into_expected(mut ctx.env.pool, base_c_pa, t0_pa)
                                             return merge_regions_into_expected(mut ctx.env.pool, mc_pa, t1_pa)
                                         }
-                                        return t0_pa
+                                        return eff_arr_pa
                                     },
                                     Option.None => return TY_ERROR,
                                 }
@@ -3577,7 +3595,7 @@ fn check_call_expr_inner(
                             } else {
                                 elem_pa
                             }
-                            let arr_base_pa: TypeId = if base_e_pa.raw != elem_pa.raw { ctx.env.pool.mk_array(base_e_pa) } else { t0_pa }
+                            let arr_base_pa: TypeId = if base_e_pa.raw != elem_pa.raw { ctx.env.pool.mk_array(base_e_pa) } else { eff_arr_pa }
                             if fn_nm == "set" {
                                 let inst_ps_pa: [TypeId; 3] = [arr_base_pa, TY_INT, base_e_pa]
                                 ctx.env.record_call_inst_params(ctx.mod_idx, ctx.cur_expr_id, inst_ps_pa)
@@ -3585,14 +3603,14 @@ fn check_call_expr_inner(
                                 let inst_pp_pa: [TypeId; 2] = [arr_base_pa, base_e_pa]
                                 ctx.env.record_call_inst_params(ctx.mod_idx, ctx.cur_expr_id, inst_pp_pa)
                             }
-                            if ctx.env.pool.kind(t0_pa) is TypeKind.Array { .. } {
-                                let me1_pa: TypeId = merge_regions_into_expected(mut ctx.env.pool, base_e_pa, elem_pa)
+                            if ctx.env.pool.kind(eff_arr_pa) is TypeKind.Array { .. } {
+                                let me1_pa: TypeId = merge_regions_into_expected(mut ctx.env.pool, base_e_pa, t0_pa)
                                 let me2_pa: TypeId = merge_regions_into_expected(mut ctx.env.pool, me1_pa, val_ty_pa)
                                 if me2_pa.raw != elem_pa.raw {
                                     return ctx.env.pool.mk_array(me2_pa)
                                 }
                             }
-                            return t0_pa
+                            return eff_arr_pa
                         }
                         if !is_imp_let_p && (qual == "Array" || qual == "Core.Array") && fn_nm == "try_map" {
                             if !ctx.has_import("Core.Array") {
@@ -4757,6 +4775,76 @@ fn check_user_fn_call_pipe(
     check_user_fn_call_pipe_ex(mut ctx, finfo, has_pipe_lhs, pipe_lhs_ty, args_sr, sp, false, TypeId { raw: NO_TYPE })
 }
 
+fn check_partial_ret_subst_assign(
+    mut ctx: CheckCtx,
+    sp_part: TypeId,
+    aty: TypeId,
+    sp: taut_syntax.NodeSpan,
+) {
+    if !contains_infer_var(ctx.env.pool, sp_part) {
+        let _ = ctx.check_assign(sp_part, aty, sp, "tuple_elem")
+        return
+    }
+    match ctx.env.pool.kind(sp_part) {
+        TypeKind.Tuple { elems: pe } => {
+            match ctx.env.pool.kind(aty) {
+                TypeKind.Tuple { elems: ae } => {
+                    let i: u32 = 0u32
+                    while i < pe.len && i < ae.len {
+                        let pi: TypeId = ctx.env.pool.id_at(pe, i)
+                        let ai: TypeId = ctx.env.pool.id_at(ae, i)
+                        if !ty_has_type_var(ctx.env.pool, pi) {
+                            let _ = ctx.check_assign(pi, ai, sp, "tuple_elem")
+                        } else if !(ctx.env.pool.kind(pi) is TypeKind.TypeVar { .. }) {
+                            check_partial_ret_subst_assign(mut ctx, pi, ai, sp)
+                        }
+                        i = i + 1u32
+                    }
+                },
+                _ => {},
+            }
+        },
+        TypeKind.Record { fields: pf } => {
+            match ctx.env.pool.kind(aty) {
+                TypeKind.Record { fields: af } => {
+                    let i: u32 = 0u32
+                    while i < pf.len {
+                        let pfi: FieldEntry = ctx.env.pool.field_at(pf, i)
+                        let j: u32 = 0u32
+                        while j < af.len {
+                            let afj: FieldEntry = ctx.env.pool.field_at(af, j)
+                            if afj.name.raw == pfi.name.raw {
+                                if !ty_has_type_var(ctx.env.pool, pfi.ty) {
+                                    let _ = ctx.check_assign(pfi.ty, afj.ty, sp, "record_field")
+                                } else if !(ctx.env.pool.kind(pfi.ty) is TypeKind.TypeVar { .. }) {
+                                    check_partial_ret_subst_assign(mut ctx, pfi.ty, afj.ty, sp)
+                                }
+                                break
+                            }
+                            j = j + 1u32
+                        }
+                        i = i + 1u32
+                    }
+                },
+                _ => {},
+            }
+        },
+        TypeKind.Array { elem: pe } => {
+            match ctx.env.pool.kind(aty) {
+                TypeKind.Array { elem: ae } => {
+                    if !ty_has_type_var(ctx.env.pool, pe) {
+                        let _ = ctx.check_assign(pe, ae, sp, "array_elem")
+                    } else if !(ctx.env.pool.kind(pe) is TypeKind.TypeVar { .. }) {
+                        check_partial_ret_subst_assign(mut ctx, pe, ae, sp)
+                    }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+}
+
 fn check_user_fn_call_pipe_ex(
     mut ctx: CheckCtx,
     finfo: FnInfo,
@@ -5072,6 +5160,13 @@ fn check_user_fn_call_pipe_ex(
                     let ps: str = format_type(ctx.env.pool, ctx.env.interner, pty)
                     let as_s: str = format_type(ctx.env.pool, ctx.env.interner, aty)
                     ctx.diag("TypeMismatch", a.span, "Cannot unify argument type '${as_s}' with parameter type '${ps}' in call to '${finfo.name}'")
+                }
+            } else if has_ret_subst && param_has_var && allow_ctx_sub_p {
+                // Opus C92 #2: enforce concrete leaves of partial `ret_subst` (e.g. `fst2(t: (x, y)) -> x`
+                // receiving `(Pos, Int)` when caller expects `Int` -> reject `tuple_elem` opaque unwrap!).
+                let sp_part: TypeId = substitute_ty(mut ctx.env.pool, pty, ret_subst)
+                if sp_part.raw != pty.raw && contains_infer_var(ctx.env.pool, sp_part) {
+                    check_partial_ret_subst_assign(mut ctx, sp_part, aty, a.span)
                 }
             }
         }
@@ -6530,6 +6625,10 @@ pub fn check_pipe_call_rhs_ex(
                                     ctx.in_try_prop = direct_try_prop
                                     return check_user_fn_call_pipe_ex(mut ctx, p_finfo, true, lty, args, sp, false, expected)
                                 }
+                                if p_user_lk.found && !p_user_lk.is_private && p_user_lk.kind == DECL_KIND_LET {
+                                    let fty_pu: TypeId = ctx.env.lets[p_user_lk.idx.to_u64()].ty
+                                    return check_pipe_fn_value_call(mut ctx, fty_pu, lty, args, sp, direct_try_prop)
+                                }
                                 if is_imported_user_mod(ctx.env, ctx.mod_idx, q) {
                                     ctx.diag("UnknownField", sp, "Module '${q}' exports no function/member '${fn_nm}'")
                                     return TY_ERROR
@@ -7338,6 +7437,10 @@ pub fn check_pipe_call_rhs_ex(
                                 ctx.in_try_prop = direct_try_prop
                                 return check_user_fn_call_pipe_ex(mut ctx, finfo, true, lty, args, sp, eff_callee_p != callee, expected)
                             }
+                            if ilk.found && !ilk.is_private && ilk.kind == DECL_KIND_LET {
+                                let fty_pl: TypeId = ctx.env.lets[ilk.idx.to_u64()].ty
+                                return check_pipe_fn_value_call(mut ctx, fty_pl, lty, args, sp, direct_try_prop)
+                            }
                         },
                         Option.None => {},
                     }
@@ -7428,6 +7531,11 @@ pub fn check_pipe_call_rhs_ex(
                                         let empty_args: taut_syntax.SliceRange = taut_syntax.SliceRange { start: 0u32, len: 0u32 }
                                         ctx.in_try_prop = direct_try_prop
                                         return check_user_fn_call_pipe_ex(mut ctx, f_finfo, true, lty, empty_args, sp, true, expected)
+                                    }
+                                    if f_ulk.found && !f_ulk.is_private && f_ulk.kind == DECL_KIND_LET {
+                                        let fty_pb: TypeId = ctx.env.lets[f_ulk.idx.to_u64()].ty
+                                        let empty_args_pb: taut_syntax.SliceRange = taut_syntax.SliceRange { start: 0u32, len: 0u32 }
+                                        return check_pipe_fn_value_call(mut ctx, fty_pb, lty, empty_args_pb, sp, direct_try_prop)
                                     }
                                     if is_imported_user_mod(ctx.env, ctx.mod_idx, tq) {
                                         ctx.diag("UnknownField", sp, "Module '${tq}' exports no function/member '${mem}'")

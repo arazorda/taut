@@ -1029,10 +1029,10 @@ pub export fn main(n: Int) -> Int
       return { family: "contract-contains-c90", modName, src, args: [vInt(n)] };
     }
     default: {
-      // Family 50: parenthesized `(Array.{contains,push,set,concat})` with `?`/`fail` and domain-bounded `q`/`q+q`
+      // Family 50: parenthesized `(Array.{contains,push,set,concat})` with `?`/`fail`, domain `q`/`q+q` + second trap, and body-mode opaqueArray `Array.contains`
       const n = rng.pick([3, 6]);
-      const k = rng.int(0, 7);
-      const h49 = `${hdr}pub domain D = Int in 0..=10\npub opaque type Pos = Int\n  invariant self > 0\npub error E = | Boom\nfn mk_p(x: Int) -> Pos = x\nfn may(x: Int) -> Int fails { E } = { if x == 6 { fail E.Boom } else { x } }\n`;
+      const k = rng.int(0, 12);
+      const h49 = `${hdr}pub domain D = Int in 0..=10\npub opaque type Pos = Int\n  invariant self > 0\npub error E = | Boom\nfn mk_p(x: Int) -> Pos = x\nfn has_p(ps: Array(Pos), x: Int) -> Bool = Array.contains(ps, x)\nfn may(x: Int) -> Int fails { E } = { if x == 6 { fail E.Boom } else { x } }\n`;
       const body = k === 0
         ? `try { if (Array.contains)([n], if may(x: n)? == 5 { p } else { n }) { 1 } else { 0 } } catch { Boom => 9, }`
         : k === 1
@@ -1047,7 +1047,17 @@ pub export fn main(n: Int) -> Int
                   ? `Array.len((Array.set)([q + q], 0, q))`
                   : k === 6
                     ? `Array.len((Array.concat)([q + q], [q]))`
-                    : `try { if (Array.contains)([1], { let _ = may(x: n)?\n    p }) { 1 } else { 7 } } catch { Boom => 8, }`;
+                    : k === 7
+                      ? `try { if (Array.contains)([1], { let _ = may(x: n)?\n    p }) { 1 } else { 7 } } catch { Boom => 8, }`
+                      : k === 8
+                        ? `if has_p(ps: [1, 3, 6], x: n) { 1 } else { 0 }`
+                        : k === 9
+                          ? `if has_p(ps: [1, 3, 6], x: 0 - n) { 1 } else { 0 }`
+                          : k === 10
+                            ? `try { Array.len((Array.push)([(q, 1)], (q + q, may(x: n)?))) } catch { Boom => 9, }`
+                            : k === 11
+                              ? `Array.len((Array.set)([(q, 1)], 0, (q + q, 1 / (n - n))))`
+                              : `Array.len((Array.concat)([(q, 1)], [(q + q, 1 / (n - n))]))`;
       return { family: "paren-array-ops-c91", modName, src: `${h49}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let p = mk_p(x: n)\n  ${body}\n}\n`, args: [vInt(n)] };
     }
   }

@@ -10112,6 +10112,169 @@ pub export fn main(n: Int) -> Bool = {
     { ok: false, code: "TypeMismatch" },
   );
 
+  // Commit 92 (#1450): piping into imported `pub let` closure in user `module Array` (and Foo),
+  // plus 2-type-param `fn fst2(t: (x, y)) -> x = t.0` inside `Array.contains`.
+  cases.push({
+    id: "stdlib/c92-pipe-imported-array-let-closure-ok",
+    group: "stdlib",
+    files: {
+      "src/Array.tt": `module Array\nlevel L0\npub let f: fn(Int, Int) -> Int = fn(a, b) => a * 10 + b\n`,
+      "src/Main.tt": `module Main\nlevel L0\nimport Array\npub export fn main(n: Int) -> Int = n |> Array.f(2)\n`,
+    },
+    oracleCheck: true,
+    expected: { ok: true },
+  });
+  cases.push({
+    id: "stdlib/c92-pipe-imported-foo-let-closure-ok",
+    group: "stdlib",
+    files: {
+      "src/Foo.tt": `module Foo\nlevel L0\npub let f: fn(Int, Int) -> Int = fn(a, b) => a * 10 + b\n`,
+      "src/Main.tt": `module Main\nlevel L0\nimport Foo\npub export fn main(n: Int) -> Int = n |> Foo.f(2)\n`,
+    },
+    oracleCheck: true,
+    expected: { ok: true },
+  });
+  add(
+    "opaque/c92-opus-fst2-xy-contains-reject",
+    "opaque",
+    wrapMod(`
+import Core.Array
+pub opaque type Pos = Int invariant self > 0
+fn fst2(t: (x, y)) -> x = t.0
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = 1
+  Array.contains([n], fst2(t: (p, 1)))
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "opaque/c92-opus-fst2-xy-par-contains-reject",
+    "opaque",
+    wrapMod(`
+import Core.Array
+pub opaque type Pos = Int invariant self > 0
+fn fst2(t: (x, y)) -> x = t.0
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = 1
+  (Array.contains)([n], fst2(t: (p, 1)))
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "opaque/c92-opus-fst2-xy-second-pos-ok",
+    "opaque",
+    wrapMod(`
+import Core.Array
+pub opaque type Pos = Int invariant self > 0
+fn fst2(t: (x, y)) -> x = t.0
+pub export fn main(n: Int) -> Bool = {
+  let p: Pos = 1
+  Array.contains([n], fst2(t: (n, p)))
+}
+`),
+    { ok: true },
+  );
+
+  // Commit 92 (#1457): Neon C91-B4 (parenthesized (Array.{push,set,concat,slice}) honoring
+  // non-hint expected Array(T)) & Neon C91-B5 (user module Array `pub let len`/`pub let foo`).
+  add(
+    "stdlib/c92-neon-b4-paren-push-i32-ok",
+    "stdlib",
+    wrapMod(`
+import Core.Array
+pub export fn mk1() -> Array(Int32) = (Array.push)([1], 2)
+`),
+    { ok: true },
+  );
+  add(
+    "stdlib/c92-neon-b4-paren-set-i32-ok",
+    "stdlib",
+    wrapMod(`
+import Core.Array
+pub export fn mk2() -> Array(Int32) = (Array.set)([1], 0, 2)
+`),
+    { ok: true },
+  );
+  add(
+    "stdlib/c92-neon-b4-paren-concat-i32-ok",
+    "stdlib",
+    wrapMod(`
+import Core.Array
+pub export fn mk3() -> Array(Int32) = (Array.concat)([1], [2])
+`),
+    { ok: true },
+  );
+  add(
+    "stdlib/c92-neon-b4-paren-slice-i32-ok",
+    "stdlib",
+    wrapMod(`
+import Core.Array
+pub export fn mk4() -> Array(Int32) = (Array.slice)([1], 0, 1)
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c92-neon-b4-paren-push-empty-dom-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+domain D = Int in 0..=10
+pub export fn mk5(n: Int) -> Array(D) = {
+  let q = D.from_int(n)
+  (Array.push)([], q + q)
+}
+`),
+    { ok: true, minNarrowings: 2 },
+  );
+  cases.push({
+    id: "stdlib/c92-neon-b5-user-array-let-pipes-ok",
+    group: "stdlib",
+    files: {
+      "src/Array.tt": `module Array\nlevel L0\npub let len: fn(Array(Int)) -> Int = fn(xs) => 999\npub let foo: fn(Int) -> Int = fn(x) => x + 1\n`,
+      "src/Main.tt": `module Main\nlevel L0\nimport Array\nimport Core.Array\npub export fn main(n: Int) -> Int = ([1, 2] |> Array.len) + ([1, 2] |> Array.len()) + (n |> Array.foo()) + (n |> Array.foo)\n`,
+    },
+    oracleCheck: true,
+    expected: { ok: true },
+  });
+
+  // Commit 92 (#1466): @reviewer unseen fuzz bugs TC 505051 (nested record spread override)
+  // and TC 404040 (unannotated Decimal literal in Array.prefix_sum_by compared to Domain).
+  add(
+    "unify/c92-rev-tc505051-nested-spread-override-reject",
+    "unify",
+    wrapMod(`
+pub fn bad(r: { x: Int, y: Int }) -> { x: Int, y: Int } = {
+  { ..{ ..r, x: r }, x: 1 }
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "unify/c92-rev-tc505051-nested-spread-override-eq-reject",
+    "unify",
+    wrapMod(`
+pub fn bad(r: { x: Int, y: Int }) -> Bool = {
+  { ..{ ..r, x: r }, x: 1 } == r
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+    { oracleCheck: false },
+  );
+  add(
+    "domain/c92-rev-tc404040-prefix-sum-by-dec-lit-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain Usd = Decimal53(2) in 0.00d..=90_000_000_000_000.00d
+pub export fn f(items: Array(Int)) -> Usd = {
+  Array.fold(items, init: 0.00d, invariant (i, acc) => acc <= Array.prefix_sum_by(items, i, fn(x) => 10_000_000_000_000.00d), step: fn(acc, x) => acc)
+}
+`),
+    { ok: true },
+  );
+
   return cases;
 }
 
