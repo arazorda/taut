@@ -788,3 +788,595 @@ pub fn caller_gap(n: Int) -> Int
         assert saw_gap
     }
 }
+
+test "verify_checkout_machine_and_seed_stability" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let ledger_src = read_phase0b_core("ledger.tt")?
+        let inv_src = read_phase0b_core("inventory.tt")?
+        let invoice_src = read_phase0b_core("invoice.tt")?
+        let cm_src = std.sys.Fs.read_text("tests/phase2_cores/checkout_machine.tt")?
+
+        let seeds: [u64; 5] = [0u64, 1u64, 7u64, 42u64, 999u64]
+        let si: u64 = 0u64
+        while si < 5u64 {
+            let opts = VerifyOptions.default()
+            opts.random_seed = seeds[si]
+            let r_cm = verify_source("src/Checkout/Machine.tt", cm_src, opts)?
+            assert r_cm.all_proved
+            let r_l = verify_source("src/Billing/Ledger.tt", ledger_src, opts)?
+            assert r_l.all_proved
+            let r_i = verify_source("src/Inventory/Reserve.tt", inv_src, opts)?
+            assert r_i.all_proved
+            let r_v = verify_source("src/Billing/Invoice.tt", invoice_src, opts)?
+            assert r_v.all_proved
+            si = si + 1u64
+        }
+
+        // Also check multi-module `verify_project` wrapper + JSON reporter
+        let ps: Vec<str> = Vec.new()
+        ps.push("src/Checkout/Machine.tt")
+        let cs: Vec<str> = Vec.new()
+        cs.push(cm_src)
+        let proj = verify_project(ps, cs, VerifyOptions.default())?
+        assert proj.all_proved
+        let pjs = dump_project_verify_json(proj)
+        assert pjs.contains("\"allProved\":true")
+        assert pjs.contains("\"module\":\"Checkout.Machine\"")
+    }
+}
+
+test "verify_lockfile_roundtrip_and_private_uses_non_churn" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let src_a = r#"module Billing.Fee
+level L3
+realm server
+
+fn private_helper(x: Int) -> Int
+  requires x >= 0
+  requires x <= 1000
+  ensures match outcome {
+    Ok(r) => r == x + 1,
+    Fail(_) => false,
+  }
+= x + 1
+
+@complete
+pub fn fee(amount: Int) -> Int
+  requires amount >= 0
+  requires amount <= 1000
+  ensures match outcome {
+    Ok(r) => r == amount + 1,
+    Fail(_) => false,
+  }
+= private_helper(x: amount)
+"#
+        let src_b = r#"module Billing.Fee
+level L3
+realm server
+
+fn private_helper(x: Int) -> Int
+  requires x >= 0
+  requires x <= 1000
+  uses { Clock }
+= x + 1
+
+@complete
+pub fn fee(amount: Int) -> Int
+  requires amount >= 0
+  requires amount <= 1000
+  ensures match outcome {
+    Ok(r) => r == amount + 1,
+    Fail(_) => false,
+  }
+= amount + 1
+"#
+        let ra = verify_source("src/Billing/Fee.tt", src_a, VerifyOptions.default())?
+        let rb = verify_source("src/Billing/Fee.tt", src_b, VerifyOptions.default())?
+        assert ra.all_proved
+        assert rb.all_proved
+
+        let lf_a = build_lockfile_from_source("src/Billing/Fee.tt", src_a, ra)
+        let lf_b = build_lockfile_from_source("src/Billing/Fee.tt", src_b, rb)
+
+        let ser1 = serialize_lockfile(lf_a)
+        let parsed = parse_lockfile(ser1)
+        let ser2 = serialize_lockfile(parsed)
+        assert ser2 == ser1
+        assert hash_lockfile(parsed) == hash_lockfile(lf_a)
+
+        // Private helper excluded; contract_hash unchanged across private helper `uses` edit
+        assert lf_a.modules.len() == 1u64
+        assert lf_a.modules[0u64].functions.len() == 1u64
+        assert lf_a.modules[0u64].functions[0u64].name == "fee"
+        assert lf_a.modules[0u64].functions[0u64].contract_hash == lf_b.modules[0u64].functions[0u64].contract_hash
+        assert lf_a.modules[0u64].functions[0u64].evidence == "Proved"
+        assert lf_a.modules[0u64].functions[0u64].determinacy == "Complete"
+    }
+}
+
+fn diff_has_reason(f: FunctionDiffReport, r: BlockReason) -> bool {
+    let i: u64 = 0u64
+    while i < f.block_reasons.len() {
+        if f.block_reasons[i] == r { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+test "verify_audit_diff_auto_approve_and_all_blocks" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let opts = VerifyOptions.default()
+
+        // 1. AUTO-APPROVED equivalent refactor
+        let eq_old = r#"module Pay.Calc
+level L3
+realm server
+
+@complete
+pub fn total(price: Int, qty: Int) -> Int
+  requires price >= 0
+  requires price <= 100
+  requires qty >= 0
+  requires qty <= 10
+  ensures match outcome {
+    Ok(r) => r == price + qty,
+    Fail(_) => false,
+  }
+= price + qty
+"#
+        let eq_new = r#"module Pay.Calc
+level L3
+realm server
+
+@complete
+pub fn total(price: Int, qty: Int) -> Int
+  requires qty >= 0
+  requires price >= 0
+  requires qty <= 10
+  requires price <= 100
+  ensures match outcome {
+    Ok(r) => r == qty + price,
+    Fail(_) => false,
+  }
+= {
+  let sum = qty + price
+  sum
+}
+"#
+        let r_eo = verify_source("src/Pay/Calc.tt", eq_old, opts)?
+        let r_en = verify_source("src/Pay/Calc.tt", eq_new, opts)?
+        let d_eq = diff_source_contracts("src/Pay/Calc.tt", eq_old, r_eo, "src/Pay/Calc.tt", eq_new, r_en, opts)?
+        assert d_eq.approved
+        assert d_eq.functions.len() == 1u64
+        assert d_eq.functions[0u64].pre_relation is EntailRelation.Equivalent
+        assert d_eq.functions[0u64].post_relation is EntailRelation.Equivalent
+        assert dump_semantic_diff_json(d_eq).contains("\"verdict\":\"AUTO-APPROVED\"")
+
+        // 2. DomainWidened (removed RBAC/spending-cap guard)
+        let pay_old = r#"module Auth.Payout
+level L3
+realm server
+
+@complete
+pub fn payout(approved: Bool, amount: Int, limit: Int) -> Int
+  requires approved
+  requires amount <= limit
+  requires amount > 0
+  requires limit <= 10000
+  ensures match outcome {
+    Ok(r) => r == amount,
+    Fail(_) => false,
+  }
+= amount
+"#
+        let pay_new = r#"module Auth.Payout
+level L3
+realm server
+
+@complete
+pub fn payout(approved: Bool, amount: Int, limit: Int) -> Int
+  requires amount > 0
+  requires limit <= 10000
+  requires amount <= 10000
+  ensures match outcome {
+    Ok(r) => r == amount,
+    Fail(_) => false,
+  }
+= amount
+"#
+        let r_po = verify_source("src/Auth/Payout.tt", pay_old, opts)?
+        let r_pn = verify_source("src/Auth/Payout.tt", pay_new, opts)?
+        let d_pay = diff_source_contracts("src/Auth/Payout.tt", pay_old, r_po, "src/Auth/Payout.tt", pay_new, r_pn, opts)?
+        assert !d_pay.approved
+        assert diff_has_reason(d_pay.functions[0u64], BlockReason.DomainWidened)
+
+        // 3. Weakened & Strengthened postconditions
+        let b_src = r#"module Math.Bound
+level L3
+realm shared
+
+pub fn clamp_pos(x: Int) -> Int
+  requires x >= 0
+  requires x <= 100
+  ensures match outcome {
+    Ok(r) => r >= 0 && r <= x,
+    Fail(_) => false,
+  }
+= x
+"#
+        let w_src = r#"module Math.Bound
+level L3
+realm shared
+
+pub fn clamp_pos(x: Int) -> Int
+  requires x >= 0
+  requires x <= 100
+  ensures match outcome {
+    Ok(r) => r >= 0 && r <= 100,
+    Fail(_) => false,
+  }
+= x
+"#
+        let s_src = r#"module Math.Bound
+level L3
+realm shared
+
+pub fn clamp_pos(x: Int) -> Int
+  requires x >= 0
+  requires x <= 100
+  ensures match outcome {
+    Ok(r) => r == x,
+    Fail(_) => false,
+  }
+= x
+"#
+        let r_b = verify_source("src/Math/Bound.tt", b_src, opts)?
+        let r_w = verify_source("src/Math/Bound.tt", w_src, opts)?
+        let r_s = verify_source("src/Math/Bound.tt", s_src, opts)?
+        let d_w = diff_source_contracts("src/Math/Bound.tt", b_src, r_b, "src/Math/Bound.tt", w_src, r_w, opts)?
+        assert !d_w.approved
+        assert diff_has_reason(d_w.functions[0u64], BlockReason.Weakened)
+        let r_b2 = verify_source("src/Math/Bound.tt", b_src, opts)?
+        let d_s = diff_source_contracts("src/Math/Bound.tt", b_src, r_b2, "src/Math/Bound.tt", s_src, r_s, opts)?
+        assert !d_s.approved
+        assert diff_has_reason(d_s.functions[0u64], BlockReason.Strengthened)
+
+        // 4. UnderdeterminedBodyChange
+        let u_old = r#"module Cap.Fee
+level L3
+realm server
+
+pub fn fee(cap: Int) -> Int
+  requires cap >= 0
+  requires cap <= 100
+  ensures match outcome {
+    Ok(r) => r >= 0 && r <= cap,
+    Fail(_) => false,
+  }
+= cap
+"#
+        let u_new = r#"module Cap.Fee
+level L3
+realm server
+
+pub fn fee(cap: Int) -> Int
+  requires cap >= 0
+  requires cap <= 100
+  ensures match outcome {
+    Ok(r) => r >= 0 && r <= cap,
+    Fail(_) => false,
+  }
+= 0
+"#
+        let r_uo = verify_source("src/Cap/Fee.tt", u_old, opts)?
+        let r_un = verify_source("src/Cap/Fee.tt", u_new, opts)?
+        let d_u = diff_source_contracts("src/Cap/Fee.tt", u_old, r_uo, "src/Cap/Fee.tt", u_new, r_un, opts)?
+        assert !d_u.approved
+        assert diff_has_reason(d_u.functions[0u64], BlockReason.UnderdeterminedBodyChange)
+
+        // 5. Metadata blocks: RealmWidened, ExposureIncreased, LevelDowngraded, EvidenceDowngraded, WaiverAdded, TrustIncreased
+        let g_base = r#"module Sec.Gate
+level L3
+realm server
+
+@complete
+pub fn check_val(x: Int) -> Int
+  requires x >= 0
+  requires x <= 10
+  ensures match outcome {
+    Ok(r) => r == x,
+    Fail(_) => false,
+  }
+= x
+"#
+        let g_shared = r#"module Sec.Gate
+level L3
+realm shared
+
+@complete
+pub fn check_val(x: Int) -> Int
+  requires x >= 0
+  requires x <= 10
+  ensures match outcome {
+    Ok(r) => r == x,
+    Fail(_) => false,
+  }
+= x
+"#
+        let g_l0 = r#"module Sec.Gate
+level L0
+realm server
+
+@complete
+pub fn check_val(x: Int) -> Int
+  requires x >= 0
+  requires x <= 10
+  ensures match outcome {
+    Ok(r) => r == x,
+    Fail(_) => false,
+  }
+= x
+"#
+        let g_exp = r#"module Sec.Gate
+level L3
+realm server
+
+@complete
+pub export fn check_val(x: Int) -> Int
+  requires x >= 0
+  requires x <= 10
+  ensures match outcome {
+    Ok(r) => r == x,
+    Fail(_) => false,
+  }
+= x
+"#
+        let r_gb1 = verify_source("src/Sec/Gate.tt", g_base, opts)?
+        let r_gs = verify_source("src/Sec/Gate.tt", g_shared, opts)?
+        let d_rlm = diff_source_contracts("src/Sec/Gate.tt", g_base, r_gb1, "src/Sec/Gate.tt", g_shared, r_gs, opts)?
+        assert !d_rlm.approved
+        assert diff_has_reason(d_rlm.functions[0u64], BlockReason.RealmWidened)
+
+        let r_gb2 = verify_source("src/Sec/Gate.tt", g_base, opts)?
+        let r_gl0 = verify_source("src/Sec/Gate.tt", g_l0, opts)?
+        let d_lvl = diff_source_contracts("src/Sec/Gate.tt", g_base, r_gb2, "src/Sec/Gate.tt", g_l0, r_gl0, opts)?
+        assert !d_lvl.approved
+        assert diff_has_reason(d_lvl.functions[0u64], BlockReason.LevelDowngraded)
+
+        let r_gb3 = verify_source("src/Sec/Gate.tt", g_base, opts)?
+        let r_gexp = verify_source("src/Sec/Gate.tt", g_exp, opts)?
+        let d_exp = diff_source_contracts("src/Sec/Gate.tt", g_base, r_gb3, "src/Sec/Gate.tt", g_exp, r_gexp, opts)?
+        assert !d_exp.approved
+        assert diff_has_reason(d_exp.functions[0u64], BlockReason.ExposureIncreased)
+
+        // Metadata-only lockfile diff: EvidenceDowngraded + TrustIncreased + WaiverAdded
+        let r_gb4 = verify_source("src/Sec/Gate.tt", g_base, opts)?
+        let lf_old = build_lockfile_from_source("src/Sec/Gate.tt", g_base, r_gb4)
+        let lf_new = build_lockfile_from_source("src/Sec/Gate.tt", g_exp, verify_source("src/Sec/Gate.tt", g_exp, opts)?)
+        lf_new.modules[0u64].functions[0u64].evidence = "ProvedModulo"
+        lf_new.modules[0u64].functions[0u64].proved_modulo_deps.push("assume:ext_rate")
+        lf_new.modules[0u64].functions[0u64].waivers.push("trace_id")
+        let mdiff = diff_lockfiles_metadata(lf_old, lf_new)
+        assert mdiff.len() == 1u64
+        assert diff_has_reason(mdiff[0u64], BlockReason.ExposureIncreased)
+        assert diff_has_reason(mdiff[0u64], BlockReason.EvidenceDowngraded)
+        assert diff_has_reason(mdiff[0u64], BlockReason.TrustIncreased)
+        assert diff_has_reason(mdiff[0u64], BlockReason.WaiverAdded)
+    }
+}
+
+test "verify_mutate_spec_kills_ledger_and_inventory_mutants" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let ledger_src = read_phase0b_core("ledger.tt")?
+        let inv_src = read_phase0b_core("inventory.tt")?
+        let opts = VerifyOptions.default()
+        let ml = mutate_spec_source("src/Billing/Ledger.tt", ledger_src, opts, 6u64)?
+        assert ml.total > 0u64
+        assert ml.killed == ml.total
+        assert ml.kill_rate_pct == 100u64
+        assert dump_mutate_report_json(ml).contains("\"killRatePct\":100")
+
+        let mi = mutate_spec_source("src/Inventory/Reserve.tt", inv_src, opts, 6u64)?
+        assert mi.total > 0u64
+        assert mi.killed == mi.total
+        assert mi.kill_rate_pct == 100u64
+    }
+}
+
+test "verify_review_fixes_multimod_diff_lock_types_ffi_mutate_and_parse_checked" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let opts = VerifyOptions.default()
+
+        // 1. `parse_lockfile_checked` rejects malformed / truncated / trailing-garbage JSON
+        assert parse_lockfile_checked("{bad") is Option.None
+        assert parse_lockfile_checked("{\"schemaVersion\":1}") is Option.None
+        assert parse_lockfile_checked("{\"schemaVersion\":1,\"modules\":{}} trailing") is Option.None
+        assert !(parse_lockfile_checked("{\"schemaVersion\":1,\"modules\":{}}\n") is Option.None)
+
+        // 2. `types_hash` catches Adt variant, Error variant, and Opaque base-type changes
+        let adt_old = r#"module Lock.Types
+level L3
+realm shared
+pub type Status = | Open | Closed
+pub error Err = | Bad { code: Int }
+pub opaque type Token = Int
+@complete
+pub fn id(x: Int) -> Int
+  requires x >= 0
+  requires x <= 10
+  ensures match outcome { Ok(r) => r == x, Fail(_) => false }
+= x
+"#
+        let adt_new = r#"module Lock.Types
+level L3
+realm shared
+pub type Status = | Open | Pending | Closed
+pub error Err = | Bad { code: Int }
+pub opaque type Token = Int
+@complete
+pub fn id(x: Int) -> Int
+  requires x >= 0
+  requires x <= 10
+  ensures match outcome { Ok(r) => r == x, Fail(_) => false }
+= x
+"#
+        let err_new = r#"module Lock.Types
+level L3
+realm shared
+pub type Status = | Open | Closed
+pub error Err = | Bad { code: Int } | Fatal
+pub opaque type Token = Int
+@complete
+pub fn id(x: Int) -> Int
+  requires x >= 0
+  requires x <= 10
+  ensures match outcome { Ok(r) => r == x, Fail(_) => false }
+= x
+"#
+        let opq_new = r#"module Lock.Types
+level L3
+realm shared
+pub type Status = | Open | Closed
+pub error Err = | Bad { code: Int }
+pub opaque type Token = Text
+@complete
+pub fn id(x: Int) -> Int
+  requires x >= 0
+  requires x <= 10
+  ensures match outcome { Ok(r) => r == x, Fail(_) => false }
+= x
+"#
+        let lf0 = build_lockfile_from_source("src/Lock/Types.tt", adt_old, verify_source("src/Lock/Types.tt", adt_old, opts)?)
+        let lf_adt = build_lockfile_from_source("src/Lock/Types.tt", adt_new, verify_source("src/Lock/Types.tt", adt_new, opts)?)
+        let lf_err = build_lockfile_from_source("src/Lock/Types.tt", err_new, verify_source("src/Lock/Types.tt", err_new, opts)?)
+        let lf_opq = build_lockfile_from_source("src/Lock/Types.tt", opq_new, verify_source("src/Lock/Types.tt", opq_new, opts)?)
+        assert lf0.modules[0u64].types_hash != lf_adt.modules[0u64].types_hash
+        assert lf0.modules[0u64].types_hash != lf_err.modules[0u64].types_hash
+        assert lf0.modules[0u64].types_hash != lf_opq.modules[0u64].types_hash
+
+        // 3. `ffi_approvals` round-trips through JSON and triggers `TrustIncreased` on widening
+        lf0.modules[0u64].ffi_approvals.push(FfiApprovalLock { name: "Stripe.charge", access: "read", idempotent: false, clauses: Vec.new() })
+        let fser = serialize_lockfile(lf0)
+        let fparsed = match parse_lockfile_checked(fser) {
+            Option.Some(lf) => lf,
+            Option.None => { assert false; return },
+        }
+        assert fparsed.modules[0u64].ffi_approvals.len() == 1u64
+        assert fparsed.modules[0u64].ffi_approvals[0u64].name == "Stripe.charge"
+        let lf_ffi_widen = parse_lockfile(fser)
+        lf_ffi_widen.modules[0u64].ffi_approvals[0u64].access = "write"
+        let fd_ffi = diff_lockfiles_metadata(fparsed, lf_ffi_widen)
+        assert fd_ffi.len() == 1u64
+        assert diff_has_reason(fd_ffi[0u64], BlockReason.TrustIncreased)
+
+        // 4. Multi-module `diff_project_contracts` + `mutate_spec_project`
+        let lib_src = r#"module Demo.Lib
+level L3
+realm shared
+pub domain Small = Int in 0..=100
+@complete
+pub fn clamp(x: Small) -> Small
+  ensures match outcome { Ok(r) => r == x, Fail(_) => false }
+= x
+"#
+        let app_src = r#"module Demo.App
+level L3
+realm shared
+import Demo.Lib
+@complete
+pub fn use_lib(a: Int) -> Int
+  requires a >= 0
+  requires a <= 50
+  ensures match outcome { Ok(r) => r == a + 1, Fail(_) => false }
+= a + 1
+
+@complete
+pub fn second_fn(b: Int) -> Int
+  requires b >= 0
+  requires b <= 20
+  ensures match outcome { Ok(r) => r == b + 2, Fail(_) => false }
+= b + 2
+"#
+        let p_o: Vec<str> = Vec.new(); p_o.push("src/Demo/Lib.tt"); p_o.push("src/Demo/App.tt")
+        let c_o: Vec<str> = Vec.new(); c_o.push(lib_src.clone()); c_o.push(app_src.clone())
+        let vp_o = verify_project(p_o, c_o, opts)?
+        assert vp_o.all_proved
+        let p_n: Vec<str> = Vec.new(); p_n.push("src/Demo/Lib.tt"); p_n.push("src/Demo/App.tt")
+        let c_n: Vec<str> = Vec.new(); c_n.push(lib_src.clone()); c_n.push(app_src.clone())
+        let vp_n = verify_project(p_n, c_n, opts)?
+        let pd_o: Vec<str> = Vec.new(); pd_o.push("src/Demo/Lib.tt"); pd_o.push("src/Demo/App.tt")
+        let cd_o: Vec<str> = Vec.new(); cd_o.push(lib_src.clone()); cd_o.push(app_src.clone())
+        let pd_n: Vec<str> = Vec.new(); pd_n.push("src/Demo/Lib.tt"); pd_n.push("src/Demo/App.tt")
+        let cd_n: Vec<str> = Vec.new(); cd_n.push(lib_src.clone()); cd_n.push(app_src.clone())
+        let p_diff = diff_project_contracts(pd_o, cd_o, vp_o, pd_n, cd_n, vp_n, opts)?
+        assert p_diff.approved
+
+        // Multi-module `mutate_spec_project` does NOT report fake TypeRejected on cross-module imports
+        let mp: Vec<str> = Vec.new(); mp.push("src/Demo/Lib.tt"); mp.push("src/Demo/App.tt")
+        let mc: Vec<str> = Vec.new(); mc.push(lib_src); mc.push(app_src)
+        let mrep_proj = mutate_spec_project(mp, mc, opts, 6u64)?
+        assert mrep_proj.total >= 2u64
+        let mri: u64 = 0u64
+        while mri < mrep_proj.results.len() {
+            assert mrep_proj.results[mri].status != "TypeRejected"
+            mri = mri + 1u64
+        }
+
+        // Broken baseline (missing import) reports `total == 0` / `kill_rate_pct == 0` (never fake 100%)
+        let broken_src = r#"module Broken.Mod
+level L3
+realm shared
+import NonExistent.Mod
+pub fn f(x: Int) -> Int = { x + 1 }
+"#
+        let m_brk = mutate_spec_source("src/Broken/Mod.tt", broken_src, opts, 4u64)?
+        assert m_brk.total == 0u64
+        assert m_brk.kill_rate_pct == 0u64
+
+        // Type-valid but unproved baseline (`Bad.Mut`) MUST NOT report fake 100% kill rate
+        let bad_mut_src = r#"module Bad.Mut
+level L3
+realm shared
+pub fn broken(x: Int) -> Int
+  requires x >= 0
+  requires x < 100
+  ensures match outcome { Ok(r) => r > x + 10, Fail(_) => false }
+= x + 1
+"#
+        let m_bad = mutate_spec_source("src/Bad/Mut.tt", bad_mut_src, opts, 4u64)?
+        assert m_bad.total == 0u64
+        assert m_bad.kill_rate_pct == 0u64
+
+        // Cross-module callee resolution (`Dep.A.inc` called from `Dep.B.use_inc` via alias `A.inc` and qualified `Dep.A.inc`)
+        let dep_a = r#"module Dep.A
+level L3
+realm shared
+pub fn inc(x: Int) -> Int
+  requires x >= 0
+  requires x < 100
+  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
+= x + 1
+"#
+        let dep_b = r#"module Dep.B
+level L3
+realm shared
+import Dep.A
+pub fn use_inc(x: Int) -> Int
+  requires x >= 0
+  requires x < 100
+  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
+= A.inc(x: x)
+
+pub fn use_inc_qual(x: Int) -> Int
+  requires x >= 0
+  requires x < 100
+  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
+= Dep.A.inc(x: x)
+"#
+        let dp: Vec<str> = Vec.new(); dp.push("src/Dep/A.tt"); dp.push("src/Dep/B.tt")
+        let dc: Vec<str> = Vec.new(); dc.push(dep_a); dc.push(dep_b)
+        let dep_rep = verify_project(dp, dc, opts)?
+        assert dep_rep.all_proved
+        assert dep_rep.modules.len() == 2u64
+    }
+}

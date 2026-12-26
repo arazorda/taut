@@ -3,18 +3,21 @@ namespace taut_cache
 // Commit 54: Binary `.tmi` incremental cache format (`TMI1`).
 // Layout:
 //   [0..4]   magic "TMI1"
-//   [4..8]   version u32 LE (1)
-//   [8..12]  flags u32 LE (bit 0 = runtime_check_specs)
+//   [4..8]   version u32 LE (2)
+//   [8..12]  flags u32 LE (bit 0 = runtime_check_specs, bit 1 = proved_by_z3_only)
 //   [12..16] payload_len u32 LE
 //   [16..20] CRC32C (Castagnoli) over payload[20..20+payload_len]
-//   [20..]   payload (8 × 32-byte digests, metadata strings, cached js/dts/map bytes,
+//   [20..]   payload (8 × 32-byte digests, evidence_tag u8, metadata strings, cached js/dts/map bytes,
 //            exports list, hoisted_len_caps list)
 //
 // Strict validation on read: ANY truncated, corrupt, bit-flipped, version-mismatched,
-// or trailing-byte buffer returns `Option.None` (clean cache miss, ZERO traps/panics!).
+// invalid evidence_tag, or trailing-byte buffer returns `Option.None` (clean cache miss, ZERO traps/panics!).
 
-pub const TMI_VERSION: u32 = 1u32
+pub const TMI_VERSION: u32 = 2u32
 pub const TMI_HEADER_LEN: u64 = 20u64
+
+pub const TMI_FLAG_RUNTIME_CHECK_SPECS: u32 = 1u32
+pub const TMI_FLAG_PROVED_BY_Z3_ONLY: u32 = 2u32
 
 pub struct TmiEntry {
     pub module_name: str,
@@ -22,6 +25,8 @@ pub struct TmiEntry {
     pub dts_file_name: str,
     pub map_file_name: str,
     pub runtime_check_specs: bool,
+    pub evidence_tag: u8,
+    pub proved_by_z3_only: bool,
     pub fps: ModuleFingerprints,
     pub js_bytes: std.bytes.Bytes,
     pub dts_bytes: std.bytes.Bytes,
@@ -138,6 +143,7 @@ pub fn encode_tmi(entry: TmiEntry) -> std.bytes.Bytes {
     tmi_write_digest(mut payload, entry.fps.fp_codegen)
     tmi_write_digest(mut payload, entry.fps.fp_proof_local)
     tmi_write_digest(mut payload, entry.fps.fp_proof_transitive)
+    payload.push_byte(entry.evidence_tag)
 
     tmi_write_str(mut payload, entry.module_name)
     tmi_write_str(mut payload, entry.file_name)
@@ -165,11 +171,13 @@ pub fn encode_tmi(entry: TmiEntry) -> std.bytes.Bytes {
         hi = hi + 1u64
     }
 
+    let flags: u32 = (if entry.runtime_check_specs { TMI_FLAG_RUNTIME_CHECK_SPECS } else { 0u32 })
+        | (if entry.proved_by_z3_only { TMI_FLAG_PROVED_BY_Z3_ONLY } else { 0u32 })
     let csum = crc32c(payload.view_of())
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(TMI_HEADER_LEN + payload.len())
     out.push_str("TMI1")
     tmi_write_u32_le(mut out, TMI_VERSION)
-    tmi_write_u32_le(mut out, if entry.runtime_check_specs { 1u32 } else { 0u32 })
+    tmi_write_u32_le(mut out, flags)
     tmi_write_u32_le(mut out, payload.len().to_u32())
     tmi_write_u32_le(mut out, csum)
     out.push_bytes(payload.view_of())
@@ -210,6 +218,14 @@ pub fn decode_tmi(data: [u8]) -> Option<TmiEntry> {
     let fp_codegen = match tmi_read_digest(payload, mut p) { .Some(d) => d, .None => return .None }
     let fp_proof_local = match tmi_read_digest(payload, mut p) { .Some(d) => d, .None => return .None }
     let fp_proof_transitive = match tmi_read_digest(payload, mut p) { .Some(d) => d, .None => return .None }
+    if p >= payload.len() {
+        return .None
+    }
+    let evidence_tag: u8 = payload[p]
+    p = p + 1u64
+    if !is_valid_evidence_tag(evidence_tag) {
+        return .None
+    }
 
     let module_name = match tmi_read_str(payload, mut p) { .Some(s) => s, .None => return .None }
     let file_name = match tmi_read_str(payload, mut p) { .Some(s) => s, .None => return .None }
@@ -257,7 +273,9 @@ pub fn decode_tmi(data: [u8]) -> Option<TmiEntry> {
         file_name,
         dts_file_name,
         map_file_name,
-        runtime_check_specs: (flags & 1u32) != 0u32,
+        runtime_check_specs: (flags & TMI_FLAG_RUNTIME_CHECK_SPECS) != 0u32,
+        evidence_tag,
+        proved_by_z3_only: (flags & TMI_FLAG_PROVED_BY_Z3_ONLY) != 0u32,
         fps: ModuleFingerprints {
             fp_source,
             fp_ast,

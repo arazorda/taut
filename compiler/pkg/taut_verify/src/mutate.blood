@@ -1,0 +1,344 @@
+namespace taut_verify
+
+// Taut Phase 2 — Contract/Body Mutation Tester (`tautc mutate-spec`).
+// Reference: `SPEC.md` §4.5.3.
+//
+// Generates concrete source mutants (relational flips, arithmetic flips, guard
+// deletions, record-base swaps `..from` <-> `..to`, field mutations), verifies each
+// mutant via `verify_source`, and reports kill rate & surviving mutants.
+
+pub struct SourceMutant {
+    pub id: str,
+    pub kind: str,
+    pub description: str,
+    pub mutated_src: str,
+}
+
+pub struct MutantResult {
+    pub id: str,
+    pub kind: str,
+    pub description: str,
+    pub killed: bool,
+    pub status: str,
+    pub duration_ms: u64,
+}
+
+pub struct MutateReport {
+    pub module_path: str,
+    pub total: u64,
+    pub killed: u64,
+    pub survived: u64,
+    pub kill_rate_pct: u64,
+    pub results: Vec<MutantResult>,
+    pub total_duration_ms: u64,
+}
+
+priv fn replace_first_at(src: view str, pos: u64, old_s: view str, new_s: view str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(src[0u64..pos])
+    out.push_str(new_s)
+    out.push_str(src[(pos + old_s.len())..src.len()])
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => src.to_owned() }
+}
+
+priv fn find_substr_after(hay: view str, needle: view str, start: u64) -> Option<u64> {
+    if needle.len() == 0u64 || start + needle.len() > hay.len() { return Option.None }
+    let i = start
+    while i + needle.len() <= hay.len() {
+        let matched = true
+        let j: u64 = 0u64
+        while j < needle.len() {
+            if hay.byte(i + j) != needle.byte(j) { matched = false; break }
+            j = j + 1u64
+        }
+        if matched { return Option.Some(i) }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+/// Generates a bounded, deterministic set of concrete mutants across ALL function bodies (`= {` or `= `).
+pub fn generate_source_mutants(src: view str, max_mutants: u64) -> Vec<SourceMutant> {
+    let mutants: Vec<SourceMutant> = Vec.new()
+    let idx: u64 = 0u64
+    let scan_from: u64 = 0u64
+    let rel_pairs: [(str, str); 4] = [
+        (" < ", " <= "),
+        (" > ", " >= "),
+        (" == ", " != "),
+        (" != ", " == "),
+    ]
+    let arith_pairs: [(str, str); 2] = [
+        (" + ", " - "),
+        (" - ", " + "),
+    ]
+
+    // Walk every function body occurrence (`= {` or `= `) across the module!
+    while mutants.len() < max_mutants && scan_from < src.len() {
+        let p_blk = find_substr_after(src, "= {", scan_from)
+        let p_eq = find_substr_after(src, "\n= ", scan_from)
+        let body_start_opt: Option<u64> = match (p_blk, p_eq) {
+            (Option.Some(a), Option.Some(b)) => if a < b { Option.Some(a) } else { Option.Some(b + 1u64) },
+            (Option.Some(a), Option.None) => Option.Some(a),
+            (Option.None, Option.Some(b)) => Option.Some(b + 1u64),
+            (Option.None, Option.None) => Option.None,
+        }
+        let body_start = match body_start_opt {
+            Option.Some(p) => p,
+            Option.None => break,
+        }
+        // Bound this body scan to the next top-level `fn ` / `pub ` decl (or EOF)
+        let next_fn = match find_substr_after(src, "\npub ", body_start + 3u64) {
+            Option.Some(p) => p,
+            Option.None => match find_substr_after(src, "\nfn ", body_start + 3u64) {
+                Option.Some(p2) => p2,
+                Option.None => src.len(),
+            },
+        }
+        let body_slice = src[0u64..next_fn]
+
+        // 1. Relational operator flips inside this body
+        let ri: u64 = 0u64
+        while ri < 4u64 && mutants.len() < max_mutants {
+            let (from_s, to_s) = rel_pairs[ri]
+            match find_substr_after(body_slice, from_s, body_start) {
+                Option.Some(p) => {
+                    mutants.push(SourceMutant {
+                        id: "m_${idx}",
+                        kind: "RelationalFlip",
+                        description: "replace '${from_s.trim()}' with '${to_s.trim()}'",
+                        mutated_src: replace_first_at(src, p, from_s, to_s),
+                    })
+                    idx = idx + 1u64
+                },
+                Option.None => {},
+            }
+            ri = ri + 1u64
+        }
+
+        // 2. Arithmetic operator flips inside this body
+        let ai: u64 = 0u64
+        while ai < 2u64 && mutants.len() < max_mutants {
+            let (from_s, to_s) = arith_pairs[ai]
+            match find_substr_after(body_slice, from_s, body_start) {
+                Option.Some(p) => {
+                    mutants.push(SourceMutant {
+                        id: "m_${idx}",
+                        kind: "ArithmeticFlip",
+                        description: "replace '${from_s.trim()}' with '${to_s.trim()}'",
+                        mutated_src: replace_first_at(src, p, from_s, to_s),
+                    })
+                    idx = idx + 1u64
+                },
+                Option.None => {},
+            }
+            ai = ai + 1u64
+        }
+
+        // 3. Record base swap (`..from` -> `..to`)
+        if mutants.len() < max_mutants {
+            match find_substr_after(body_slice, "..from", body_start) {
+                Option.Some(p) => {
+                    mutants.push(SourceMutant {
+                        id: "m_${idx}",
+                        kind: "RecordBaseSwap",
+                        description: "replace '..from' with '..to'",
+                        mutated_src: replace_first_at(src, p, "..from", "..to"),
+                    })
+                    idx = idx + 1u64
+                },
+                Option.None => {},
+            }
+        }
+
+        // 4. Guard deletion (`if cond { fail ... }` -> `if false { fail ... }`)
+        let gpos = body_start
+        let gcount: u64 = 0u64
+        while gcount < 2u64 && mutants.len() < max_mutants {
+            match find_substr_after(body_slice, "if ", gpos) {
+                Option.Some(p) => {
+                    match find_substr_after(body_slice, " { fail", p) {
+                        Option.Some(ep) => {
+                            let cond_len = ep - (p + 3u64)
+                            if cond_len > 0u64 && cond_len < 64u64 {
+                                let old_cond = src[(p + 3u64)..ep]
+                                mutants.push(SourceMutant {
+                                    id: "m_${idx}",
+                                    kind: "GuardDelete",
+                                    description: "delete guard '${old_cond}'",
+                                    mutated_src: replace_first_at(src, p + 3u64, old_cond, "false"),
+                                })
+                                idx = idx + 1u64
+                                gcount = gcount + 1u64
+                            }
+                            gpos = ep + 6u64
+                        },
+                        Option.None => break,
+                    }
+                },
+                Option.None => break,
+            }
+        }
+
+        // 5. Increment mutation (`+ 1` -> `+ 2`)
+        if mutants.len() < max_mutants {
+            match find_substr_after(body_slice, "+ 1", body_start) {
+                Option.Some(p) => {
+                    mutants.push(SourceMutant {
+                        id: "m_${idx}",
+                        kind: "ConstantShift",
+                        description: "replace '+ 1' with '+ 2'",
+                        mutated_src: replace_first_at(src, p, "+ 1", "+ 2"),
+                    })
+                    idx = idx + 1u64
+                },
+                Option.None => {},
+            }
+        }
+
+        scan_from = next_fn + 1u64
+    }
+
+    mutants
+}
+
+/// Runs mutation testing on a single module source and computes exact kill rate.
+/// Checks the baseline first so a broken/unresolved-import baseline NEVER reports fake 100%!
+pub fn mutate_spec_source(
+    rel_path: view str,
+    src: view str,
+    opts: VerifyOptions,
+    max_mutants: u64,
+) -> MutateReport needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let ps: Vec<str> = Vec.new(); ps.push(rel_path.to_owned())
+    let cs: Vec<str> = Vec.new(); cs.push(src.to_owned())
+    mutate_spec_project(ps, cs, opts, max_mutants)?
+}
+
+/// Runs mutation testing across a multi-module project using `verify_project` so cross-module
+/// imports typecheck cleanly instead of falsely reporting `TypeRejected` = 100% killed!
+pub fn mutate_spec_project(
+    rel_paths: Vec<str>,
+    contents: Vec<str>,
+    opts: VerifyOptions,
+    max_mutants: u64,
+) -> MutateReport needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let t0 = std.sys.Clock.now()
+    let label_path = if rel_paths.len() > 0u64 { rel_paths[0u64].clone() } else { "<empty>" }
+    let mopts = clone_verify_options(opts)
+    mopts.replay_counterexamples = false
+
+    // Verify baseline first — refuse to report a fake 100% kill rate if baseline fails typecheck!
+    let base_ps: Vec<str> = Vec.with_capacity(rel_paths.len())
+    let base_cs: Vec<str> = Vec.with_capacity(contents.len())
+    let bi: u64 = 0u64
+    while bi < rel_paths.len() && bi < contents.len() {
+        base_ps.push(rel_paths[bi].clone())
+        base_cs.push(contents[bi].clone())
+        bi = bi + 1u64
+    }
+    let base_rep = verify_project(base_ps, base_cs, mopts)?
+    if base_rep.modules.len() == 0u64 || !base_rep.all_proved {
+        return MutateReport {
+            module_path: label_path,
+            total: 0u64,
+            killed: 0u64,
+            survived: 0u64,
+            kill_rate_pct: 0u64,
+            results: Vec.new(),
+            total_duration_ms: (std.sys.Clock.now() - t0) / 1000000u64,
+        }
+    }
+
+    let results: Vec<MutantResult> = Vec.new()
+    let killed: u64 = 0u64
+    let survived: u64 = 0u64
+    let total: u64 = 0u64
+
+    let fi: u64 = 0u64
+    while fi < rel_paths.len() && fi < contents.len() && total < max_mutants {
+        let remaining = max_mutants - total
+        let mutants = generate_source_mutants(contents[fi], remaining)
+        let mi: u64 = 0u64
+        while mi < mutants.len() {
+            let m = mutants[mi]
+            let mt0 = std.sys.Clock.now()
+            let mp: Vec<str> = Vec.with_capacity(rel_paths.len())
+            let mc: Vec<str> = Vec.with_capacity(contents.len())
+            let ci: u64 = 0u64
+            while ci < rel_paths.len() && ci < contents.len() {
+                mp.push(rel_paths[ci].clone())
+                mc.push(if ci == fi { m.mutated_src.clone() } else { contents[ci].clone() })
+                ci = ci + 1u64
+            }
+            let rep = verify_project(mp, mc, mopts)?
+            let is_killed = !rep.all_proved
+            if is_killed { killed = killed + 1u64 } else { survived = survived + 1u64 }
+            let st_str = if is_killed {
+                if rep.modules.len() == 0u64 { "TypeRejected" } else { "Killed" }
+            } else {
+                "Survived"
+            }
+            results.push(MutantResult {
+                id: "f${fi}_${m.id}",
+                kind: m.kind.clone(),
+                description: m.description.clone(),
+                killed: is_killed,
+                status: st_str,
+                duration_ms: (std.sys.Clock.now() - mt0) / 1000000u64,
+            })
+            total = total + 1u64
+            mi = mi + 1u64
+        }
+        fi = fi + 1u64
+    }
+
+    let kill_rate = if total == 0u64 { 0u64 } else { (killed * 100u64) / total }
+    MutateReport {
+        module_path: label_path,
+        total,
+        killed,
+        survived,
+        kill_rate_pct: kill_rate,
+        results,
+        total_duration_ms: (std.sys.Clock.now() - t0) / 1000000u64,
+    }
+}
+
+pub fn dump_mutate_report_json(rep: MutateReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"module\":")
+    push_json_str(mut out, rep.module_path)
+    out.push_str(",\"total\":")
+    push_json_u64(mut out, rep.total)
+    out.push_str(",\"killed\":")
+    push_json_u64(mut out, rep.killed)
+    out.push_str(",\"survived\":")
+    push_json_u64(mut out, rep.survived)
+    out.push_str(",\"killRatePct\":")
+    push_json_u64(mut out, rep.kill_rate_pct)
+    out.push_str(",\"totalDurationMs\":")
+    push_json_u64(mut out, rep.total_duration_ms)
+    out.push_str(",\"results\":[")
+    let i: u64 = 0u64
+    while i < rep.results.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let r = rep.results[i]
+        out.push_str("{\"id\":")
+        push_json_str(mut out, r.id)
+        out.push_str(",\"kind\":")
+        push_json_str(mut out, r.kind)
+        out.push_str(",\"description\":")
+        push_json_str(mut out, r.description)
+        out.push_str(",\"killed\":")
+        out.push_str(if r.killed { "true" } else { "false" })
+        out.push_str(",\"status\":")
+        push_json_str(mut out, r.status)
+        out.push_str(",\"durationMs\":")
+        push_json_u64(mut out, r.duration_ms)
+        out.push_byte(125u8)
+        i = i + 1u64
+    }
+    out.push_str("]}")
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{}" }
+}

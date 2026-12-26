@@ -1,0 +1,1039 @@
+namespace taut_driver
+
+// Phase 2 CLI subcommands & `.tmi` FP#7 proof-cache integration:
+//   - `tautc verify [--ci] [--z3-only] [--seed <N>] [--rlimit <N>] [--cache-dir <dir> | --no-cache] [--json] <file-or-dir>`
+//   - `tautc lock [--check] [--out <path>] [--z3-only] [--seed <N>] [--rlimit <N>] [--json] <file-or-dir>`
+//   - `tautc audit --diff <base-file-or-dir> [--z3] [--seed <N>] [--rlimit <N>] [--json] <file-or-dir>`
+//   - `tautc mutate-spec [--max-mutants <N>] [--seed <N>] [--rlimit <N>] [--json] <file-or-dir>`
+
+fn parse_u64_strict(s: view str) -> Option<u64> {
+    if s.len() == 0u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let d: u64 = (b - 48u8).to_u64()
+        if acc > (18446744073709551615u64 - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        i = i + 1u64
+    }
+    .Some(acc)
+}
+
+fn parent_dir_of(path: view str) -> str {
+    let last_slash: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path.byte(i) == 47u8 {
+            last_slash = .Some(i)
+        }
+        i = i + 1u64
+    }
+    match last_slash {
+        .Some(pos) => {
+            if pos == 0u64 { "/" } else { path[0u64..pos] }
+        },
+        .None => ".",
+    }
+}
+
+fn strip_trailing_slash(path: view str) -> str {
+    let end: u64 = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    path[0u64..end]
+}
+
+struct LoadedTtInputs {
+    pub ok: bool,
+    pub err_msg: str,
+    pub is_file: bool,
+    pub default_dir: str,
+    pub rel_paths: Vec<str>,
+    pub contents: Vec<str>,
+}
+
+fn load_tt_inputs(target: view str) -> LoadedTtInputs needs { std.sys.Host } fails { std.sys.IoError } {
+    let target_s: str = target.to_owned()
+    if target_s.ends_with(".tt") {
+        let text: str = try {
+            std.sys.Fs.read_text(target_s)?
+        } catch {
+            std.Malformed { .. } => {
+                return LoadedTtInputs {
+                    ok: false,
+                    err_msg: "file is not valid UTF-8: ${target_s}",
+                    is_file: true,
+                    default_dir: parent_dir_of(target_s),
+                    rel_paths: Vec.new(),
+                    contents: Vec.new(),
+                }
+            },
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        let rel: str = try {
+            let ast: taut_syntax.Ast = taut_syntax.parse_module(text, false)?
+            taut_core.expected_rel_path(taut_syntax.Ast.path_str(ast, ast.header.name))
+        } catch {
+            taut_syntax.SyntaxDiag { .. } => target_s.clone(),
+        }
+        let rps: Vec<str> = Vec.new()
+        let cts: Vec<str> = Vec.new()
+        rps.push(rel)
+        cts.push(text)
+        return LoadedTtInputs {
+            ok: true,
+            err_msg: "",
+            is_file: true,
+            default_dir: parent_dir_of(target_s),
+            rel_paths: rps,
+            contents: cts,
+        }
+    }
+    let clean_dir: str = strip_trailing_slash(target_s)
+    let files: Vec<str> = taut_core.collect_tt_files(clean_dir)?
+    taut_core.sort_strs(mut files)
+    let rps: Vec<str> = Vec.with_capacity(files.len())
+    let cts: Vec<str> = Vec.with_capacity(files.len())
+    let i: u64 = 0u64
+    while i < files.len() {
+        let rel: view str = files[i]
+        let text: str = try {
+            std.sys.Fs.read_text("${clean_dir}/${rel}")?
+        } catch {
+            std.Malformed { .. } => {
+                return LoadedTtInputs {
+                    ok: false,
+                    err_msg: "file is not valid UTF-8: ${clean_dir}/${rel}",
+                    is_file: false,
+                    default_dir: clean_dir,
+                    rel_paths: Vec.new(),
+                    contents: Vec.new(),
+                }
+            },
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        rps.push(rel.to_owned())
+        cts.push(text)
+        i = i + 1u64
+    }
+    LoadedTtInputs {
+        ok: true,
+        err_msg: "",
+        is_file: false,
+        default_dir: clean_dir,
+        rel_paths: rps,
+        contents: cts,
+    }
+}
+
+fn status_to_evidence_tag(s: taut_verify.EvidenceStatus) -> u8 {
+    match s {
+        taut_verify.EvidenceStatus.Proved => taut_cache.EVIDENCE_PROVED,
+        taut_verify.EvidenceStatus.ProvedModulo => taut_cache.EVIDENCE_PROVED_MODULO,
+        taut_verify.EvidenceStatus.Refuted => taut_cache.EVIDENCE_REFUTED,
+        taut_verify.EvidenceStatus.Unknown => taut_cache.EVIDENCE_UNKNOWN,
+        taut_verify.EvidenceStatus.Vacuous => taut_cache.EVIDENCE_VACUOUS,
+        taut_verify.EvidenceStatus.Underdetermined => taut_cache.EVIDENCE_UNDERDETERMINED,
+        taut_verify.EvidenceStatus.ResourceLimit => taut_cache.EVIDENCE_RESOURCE_LIMIT,
+        taut_verify.EvidenceStatus.Unchecked => taut_cache.EVIDENCE_UNCHECKED,
+    }
+}
+
+fn mod_evidence_tag(mrep: view taut_verify.ModuleVerifyReport) -> u8 {
+    if mrep.functions.len() == 0u64 {
+        return if mrep.all_proved { taut_cache.EVIDENCE_PROVED } else { taut_cache.EVIDENCE_UNCHECKED }
+    }
+    let worst: u8 = taut_cache.EVIDENCE_PROVED
+    let i: u64 = 0u64
+    while i < mrep.functions.len() {
+        let t: u8 = status_to_evidence_tag(mrep.functions[i].status)
+        if t == taut_cache.EVIDENCE_PROVED {
+            // keep worst
+        } else if t == taut_cache.EVIDENCE_PROVED_MODULO {
+            if worst == taut_cache.EVIDENCE_PROVED {
+                worst = taut_cache.EVIDENCE_PROVED_MODULO
+            }
+        } else {
+            return t
+        }
+        i = i + 1u64
+    }
+    worst
+}
+
+fn evidence_tag_to_status(tag: u8) -> taut_verify.EvidenceStatus {
+    if tag == taut_cache.EVIDENCE_PROVED {
+        taut_verify.EvidenceStatus.Proved
+    } else if tag == taut_cache.EVIDENCE_PROVED_MODULO {
+        taut_verify.EvidenceStatus.ProvedModulo
+    } else if tag == taut_cache.EVIDENCE_REFUTED {
+        taut_verify.EvidenceStatus.Refuted
+    } else if tag == taut_cache.EVIDENCE_UNKNOWN {
+        taut_verify.EvidenceStatus.Unknown
+    } else if tag == taut_cache.EVIDENCE_VACUOUS {
+        taut_verify.EvidenceStatus.Vacuous
+    } else if tag == taut_cache.EVIDENCE_UNDERDETERMINED {
+        taut_verify.EvidenceStatus.Underdetermined
+    } else if tag == taut_cache.EVIDENCE_RESOURCE_LIMIT {
+        taut_verify.EvidenceStatus.ResourceLimit
+    } else {
+        taut_verify.EvidenceStatus.Unchecked
+    }
+}
+
+struct ModFp7Info {
+    pub mod_name: str,
+    pub level: str,
+    pub fp_ast: [u8; 32],
+    pub fp_exports: [u8; 32],
+    pub fp_proof_local: [u8; 32],
+    pub fp_proof_transitive: [u8; 32],
+    pub imports: Vec<str>,
+    pub raw_src: str,
+}
+
+fn compute_fp7_map(
+    rel_paths: [str],
+    contents: [str],
+    z3_ver: view str,
+    opts: taut_verify.VerifyOptions,
+    cache_dir: view str,
+    actual_tags: std.Map<str, u8>,
+    has_actual_tags: bool,
+) -> Option<Vec<ModFp7Info>> needs { std.sys.Host } fails { std.sys.IoError } {
+    let items: Vec<ModFp7Info> = Vec.with_capacity(rel_paths.len())
+    let name_to_idx: std.Map<str, u64> = std.Map.new()
+    let mod_tags: Vec<u8> = Vec.with_capacity(rel_paths.len())
+    let i: u64 = 0u64
+    while i < rel_paths.len() && i < contents.len() {
+        let src: view str = contents[i]
+        let ast: taut_syntax.Ast = try {
+            taut_syntax.parse_module(src, false)?
+        } catch {
+            taut_syntax.SyntaxDiag { .. } => return .None,
+        }
+        let mname: str = taut_syntax.Ast.path_str(ast, ast.header.name)
+        let lvl: str = taut_syntax.AssuranceLevel.as_str(ast.header.level)
+        let fp_ast: [u8; 32] = taut_cache.compute_fp_ast(ast)
+        let fp_exports: [u8; 32] = taut_cache.compute_fp_exports(ast)
+        let fp_local: [u8; 32] = taut_cache.compute_fp_proof_local(
+            fp_ast,
+            fp_exports,
+            z3_ver,
+            opts.rlimit,
+            opts.random_seed,
+            taut_cache.COMPILER_CACHE_VERSION,
+            opts.z3_only,
+        )
+        let ev_tag: u8 = if has_actual_tags {
+            match actual_tags.get_view(mname) {
+                .Some(tv) => tv.to_owned(),
+                .None => taut_cache.EVIDENCE_UNCHECKED,
+            }
+        } else if cache_dir.len() > 0u64 {
+            match read_tmi_if_exists(cache_dir, mname)? {
+                .Some(tmi) => tmi.evidence_tag,
+                .None => taut_cache.EVIDENCE_UNCHECKED,
+            }
+        } else {
+            taut_cache.EVIDENCE_UNCHECKED
+        }
+        let imps: Vec<str> = Vec.with_capacity(ast.imports.len())
+        let ji: u64 = 0u64
+        while ji < ast.imports.len() {
+            imps.push(taut_syntax.Ast.path_str(ast, ast.imports[ji].path))
+            ji = ji + 1u64
+        }
+        name_to_idx.insert(mname.clone(), items.len())
+        mod_tags.push(ev_tag)
+        items.push(ModFp7Info {
+            mod_name: mname,
+            level: lvl,
+            fp_ast,
+            fp_exports,
+            fp_proof_local: fp_local,
+            fp_proof_transitive: fp_local,
+            imports: imps,
+            raw_src: src.to_owned(),
+        })
+        i = i + 1u64
+    }
+    // Fixed-point propagation of transitive assurance fingerprints using ACTUAL per-module evidence tags.
+    let iter: u64 = 0u64
+    let max_iters: u64 = items.len() + 2u64
+    while iter < max_iters {
+        let changed: bool = false
+        let mi: u64 = 0u64
+        while mi < items.len() {
+            let dep_names: Vec<str> = Vec.new()
+            let dep_fps: Vec<[u8; 32]> = Vec.new()
+            let dep_tags: Vec<u8> = Vec.new()
+            let ji: u64 = 0u64
+            while ji < items[mi].imports.len() {
+                let imp: view str = items[mi].imports[ji]
+                match name_to_idx.get_view(imp) {
+                    .Some(di_v) => {
+                        let di: u64 = di_v.to_owned()
+                        if di != mi {
+                            dep_names.push(imp.to_owned())
+                            dep_fps.push(items[di].fp_proof_transitive)
+                            dep_tags.push(mod_tags[di])
+                        }
+                    },
+                    .None => {},
+                }
+                ji = ji + 1u64
+            }
+            let next_tfp: [u8; 32] = taut_cache.compute_fp_assurance_transitive(
+                items[mi].fp_proof_local,
+                dep_names.view_of(),
+                dep_fps.view_of(),
+                dep_tags.view_of(),
+            )
+            if !taut_cache.digest_eq(items[mi].fp_proof_transitive, next_tfp) {
+                items[mi].fp_proof_transitive = next_tfp
+                changed = true
+            }
+            mi = mi + 1u64
+        }
+        if !changed {
+            break
+        }
+        iter = iter + 1u64
+    }
+    .Some(items)
+}
+
+fn read_tmi_if_exists(cache_dir: view str, mod_name: view str) -> Option<taut_cache.TmiEntry> needs { std.sys.Host } fails { std.sys.IoError } {
+    let p: str = "${cache_dir}/${taut_cache.cache_file_name(mod_name)}"
+    if !std.sys.Fs.exists(p)? {
+        return .None
+    }
+    let bytes: Vec<u8> = std.sys.Fs.read(p)?
+    taut_cache.decode_tmi(bytes.view_of())
+}
+
+fn write_fp7_tmi_update(
+    cache_dir: view str,
+    info: view ModFp7Info,
+    ev_tag: u8,
+    proved_by_z3_only: bool,
+) needs { std.sys.Host } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cache_dir)?
+    let p: str = "${cache_dir}/${taut_cache.cache_file_name(info.mod_name)}"
+    let existing: Option<taut_cache.TmiEntry> = read_tmi_if_exists(cache_dir, info.mod_name)?
+    let entry: taut_cache.TmiEntry = match existing {
+        .Some(old) => {
+            let new_fps = taut_cache.ModuleFingerprints {
+                fp_source: old.fps.fp_source,
+                fp_ast: info.fp_ast,
+                fp_exports: info.fp_exports,
+                fp_contracts: old.fps.fp_contracts,
+                fp_deps_exports: old.fps.fp_deps_exports,
+                fp_codegen: old.fps.fp_codegen,
+                fp_proof_local: info.fp_proof_local,
+                fp_proof_transitive: info.fp_proof_transitive,
+            }
+            taut_cache.TmiEntry {
+                module_name: old.module_name,
+                file_name: old.file_name,
+                dts_file_name: old.dts_file_name,
+                map_file_name: old.map_file_name,
+                runtime_check_specs: old.runtime_check_specs,
+                evidence_tag: ev_tag,
+                proved_by_z3_only,
+                fps: new_fps,
+                js_bytes: old.js_bytes,
+                dts_bytes: old.dts_bytes,
+                map_bytes: old.map_bytes,
+                exports: old.exports,
+                hoisted_len_caps: old.hoisted_len_caps,
+            }
+        },
+        .None => {
+            let zero: [u8; 32] = taut_cache.zero_digest()
+            let new_fps = taut_cache.ModuleFingerprints {
+                fp_source: taut_cache.compute_fp_source(std.bytes.of_str(info.raw_src).view_of()),
+                fp_ast: info.fp_ast,
+                fp_exports: info.fp_exports,
+                fp_contracts: zero,
+                fp_deps_exports: zero,
+                fp_codegen: zero,
+                fp_proof_local: info.fp_proof_local,
+                fp_proof_transitive: info.fp_proof_transitive,
+            }
+            taut_cache.TmiEntry {
+                module_name: info.mod_name.clone(),
+                file_name: "${info.mod_name}.mjs",
+                dts_file_name: "${info.mod_name}.d.ts",
+                map_file_name: "${info.mod_name}.mjs.map",
+                runtime_check_specs: false,
+                evidence_tag: ev_tag,
+                proved_by_z3_only,
+                fps: new_fps,
+                js_bytes: std.bytes.Bytes.new(),
+                dts_bytes: std.bytes.Bytes.new(),
+                map_bytes: std.bytes.Bytes.new(),
+                exports: Vec.new(),
+                hoisted_len_caps: Vec.new(),
+            }
+        },
+    }
+    let enc: std.bytes.Bytes = taut_cache.encode_tmi(entry)
+    std.sys.Fs.write_atomic(p, enc.view_of())?
+}
+
+struct CachedVerifyResult {
+    pub report: taut_verify.ProjectVerifyReport,
+    pub cache_hits: u64,
+    pub from_cache: bool,
+    pub fp7_infos: Option<Vec<ModFp7Info>>,
+}
+
+pub fn verify_with_fp7_cache(
+    rel_paths: Vec<str>,
+    contents: Vec<str>,
+    cache_dir: view str,
+    cache_enabled: bool,
+    opts: taut_verify.VerifyOptions,
+) -> CachedVerifyResult needs { std.sys.Host } fails { std.sys.IoError } {
+    let eff_opts = taut_verify.VerifyOptions {
+        z3_only: opts.z3_only || opts.ci_mode,
+        ci_mode: opts.ci_mode,
+        random_seed: opts.random_seed,
+        rlimit: opts.rlimit,
+        z3_path: opts.z3_path.clone(),
+        replay_counterexamples: opts.replay_counterexamples,
+    }
+    let z3_ver: str = taut_verify.get_z3_version(eff_opts.z3_path)?
+    let empty_tags: std.Map<str, u8> = std.Map.new()
+    let fp7_lookup: Option<Vec<ModFp7Info>> = if cache_enabled && !eff_opts.ci_mode {
+        compute_fp7_map(rel_paths.view_of(), contents.view_of(), z3_ver, eff_opts, cache_dir, empty_tags, false)?
+    } else {
+        .None
+    }
+
+    // Try full FP#7 proof-cache hit ONLY for bare EVIDENCE_PROVED modules when `!ci_mode`!
+    // Never launder EVIDENCE_PROVED_MODULO into `all_proved: true` or `EVIDENCE_PROVED`.
+    if cache_enabled && !eff_opts.ci_mode {
+        match fp7_lookup {
+            .Some(infos) => {
+                if infos.len() > 0u64 {
+                    let hits: u64 = 0u64
+                    let cached_mods: Vec<taut_verify.ModuleVerifyReport> = Vec.with_capacity(infos.len())
+                    let i: u64 = 0u64
+                    while i < infos.len() {
+                        let info: view ModFp7Info = infos[i]
+                        match read_tmi_if_exists(cache_dir, info.mod_name)? {
+                            .Some(tmi) => {
+                                if tmi.evidence_tag == taut_cache.EVIDENCE_PROVED
+                                    && taut_cache.can_reuse_local_proof(
+                                        tmi,
+                                        info.fp_proof_local,
+                                        info.fp_proof_transitive,
+                                        eff_opts.ci_mode,
+                                        eff_opts.z3_only,
+                                    )
+                                {
+                                    hits = hits + 1u64
+                                    cached_mods.push(taut_verify.ModuleVerifyReport {
+                                        module_name: info.mod_name.clone(),
+                                        level: info.level.clone(),
+                                        all_proved: true,
+                                        z3_version: z3_ver.clone(),
+                                        functions: Vec.new(),
+                                        total_duration_ms: 0u64,
+                                    })
+                                } else {
+                                    break
+                                }
+                            },
+                            .None => break,
+                        }
+                        i = i + 1u64
+                    }
+                    if hits == infos.len() {
+                        return CachedVerifyResult {
+                            report: taut_verify.ProjectVerifyReport {
+                                all_proved: true,
+                                z3_version: z3_ver,
+                                modules: cached_mods,
+                                total_duration_ms: 0u64,
+                            },
+                            cache_hits: hits,
+                            from_cache: true,
+                            fp7_infos: fp7_lookup,
+                        }
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+
+    let saved_paths: Vec<str> = rel_paths.clone()
+    let saved_contents: Vec<str> = contents.clone()
+    let rep: taut_verify.ProjectVerifyReport = taut_verify.verify_project(rel_paths, contents, eff_opts)?
+    // Recompute FP#7 transitive fingerprints from ACTUAL post-verification per-module evidence tags.
+    let fp7_actual: Option<Vec<ModFp7Info>> = if cache_enabled && !eff_opts.ci_mode {
+        let actual_tags: std.Map<str, u8> = std.Map.new()
+        let mi: u64 = 0u64
+        while mi < rep.modules.len() {
+            let mrep: view taut_verify.ModuleVerifyReport = rep.modules[mi]
+            actual_tags.insert(mrep.module_name.clone(), mod_evidence_tag(mrep))
+            mi = mi + 1u64
+        }
+        let recomputed = compute_fp7_map(saved_paths.view_of(), saved_contents.view_of(), z3_ver, eff_opts, cache_dir, actual_tags, true)?
+        persist_fp7_proof_entries(cache_dir, recomputed, rep, eff_opts.z3_only)?
+        recomputed
+    } else {
+        .None
+    }
+    CachedVerifyResult {
+        report: rep,
+        cache_hits: 0u64,
+        from_cache: false,
+        fp7_infos: fp7_actual,
+    }
+}
+
+pub fn persist_fp7_proof_entries(
+    cache_dir: view str,
+    fp7_opt: view Option<Vec<ModFp7Info>>,
+    rep: view taut_verify.ProjectVerifyReport,
+    proved_by_z3_only: bool,
+) needs { std.sys.Host } fails { std.sys.IoError } {
+    match fp7_opt {
+        .Some(infos) => {
+            let mi: u64 = 0u64
+            while mi < rep.modules.len() {
+                let mrep: view taut_verify.ModuleVerifyReport = rep.modules[mi]
+                let ev_tag: u8 = mod_evidence_tag(mrep)
+                let ii: u64 = 0u64
+                while ii < infos.len() {
+                    if infos[ii].mod_name == mrep.module_name {
+                        write_fp7_tmi_update(cache_dir, infos[ii], ev_tag, proved_by_z3_only)?
+                        break
+                    }
+                    ii = ii + 1u64
+                }
+                mi = mi + 1u64
+            }
+        },
+        .None => {},
+    }
+}
+
+fn print_verify_human(rep: view taut_verify.ProjectVerifyReport, cache_hits: u64) needs { std.sys.Host } fails { std.sys.IoError } {
+    let mi: u64 = 0u64
+    while mi < rep.modules.len() {
+        let m: view taut_verify.ModuleVerifyReport = rep.modules[mi]
+        let ok_s: view str = if m.all_proved { "PROVED" } else { "FAILED" }
+        std.sys.Stdio.write_out("${ok_s} ${m.module_name} (${m.level}, ${m.total_duration_ms} ms)\n")?
+        let fi: u64 = 0u64
+        while fi < m.functions.len() {
+            let f: view taut_verify.FnVerifyReport = m.functions[fi]
+            let st_s: str = taut_verify.EvidenceStatus.as_str(f.status)
+            std.sys.Stdio.write_out("  ${st_s} ${f.fn_name} (${f.vcs.len()} VCs, ${f.total_duration_ms} ms)\n")?
+            let vi: u64 = 0u64
+            while vi < f.vcs.len() {
+                let v: view taut_verify.VcResult = f.vcs[vi]
+                if !v.passed {
+                    std.sys.Stdio.write_out("    [${v.discharged_by}] ${v.id}: ${v.description} ${v.error_message}\n")?
+                }
+                vi = vi + 1u64
+            }
+            fi = fi + 1u64
+        }
+        mi = mi + 1u64
+    }
+    if cache_hits > 0u64 {
+        std.sys.Stdio.write_out("cache_hits: ${cache_hits}\n")?
+    }
+}
+
+pub fn run_verify_cli(args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let ci_mode: bool = false
+    let z3_only: bool = false
+    let seed: u64 = 0u64
+    let rlimit: u64 = 1000000u64
+    let cache_dir: str = ""
+    let no_cache: bool = false
+    let emit_json: bool = false
+    let target_path: str = ""
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: view str = args[i]
+        if a == "--ci" {
+            ci_mode = true
+        } else if a == "--z3-only" {
+            z3_only = true
+        } else if a == "--no-cache" {
+            no_cache = true
+        } else if a == "--json" {
+            emit_json = true
+        } else if a == "--seed" && i + 1u64 < args.len() {
+            match parse_u64_strict(args[i + 1u64]) {
+                .Some(n) => seed = n,
+                .None => {
+                    std.sys.Stdio.eprintln("tautc verify: invalid --seed '${args[i + 1u64]}'")
+                    return 2u8
+                },
+            }
+            i = i + 1u64
+        } else if a == "--rlimit" && i + 1u64 < args.len() {
+            match parse_u64_strict(args[i + 1u64]) {
+                .Some(n) => rlimit = n,
+                .None => {
+                    std.sys.Stdio.eprintln("tautc verify: invalid --rlimit '${args[i + 1u64]}'")
+                    return 2u8
+                },
+            }
+            i = i + 1u64
+        } else if a == "--cache-dir" && i + 1u64 < args.len() {
+            cache_dir = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if target_path.len() == 0u64 {
+            target_path = a.to_owned()
+        } else {
+            std.sys.Stdio.eprintln("tautc verify: unexpected argument '${a}'")
+            return 2u8
+        }
+        i = i + 1u64
+    }
+    if target_path.len() == 0u64 {
+        std.sys.Stdio.eprintln("tautc verify: <file-or-dir> is required")
+        return 2u8
+    }
+    let loaded = load_tt_inputs(target_path)?
+    if !loaded.ok {
+        std.sys.Stdio.eprintln("tautc verify: ${loaded.err_msg}")
+        return 1u8
+    }
+    let eff_cache_enabled: bool = !no_cache && !ci_mode
+    let eff_cache_dir: str = if cache_dir.len() > 0u64 { cache_dir } else { "${loaded.default_dir}/.taut-cache" }
+    let opts = taut_verify.VerifyOptions {
+        z3_only: z3_only || ci_mode,
+        ci_mode,
+        random_seed: seed,
+        rlimit,
+        z3_path: "",
+        replay_counterexamples: true,
+    }
+    let res = verify_with_fp7_cache(loaded.rel_paths, loaded.contents, eff_cache_dir, eff_cache_enabled, opts)?
+    if emit_json {
+        let j: str = taut_verify.dump_project_verify_json(res.report)
+        if j.ends_with("}") {
+            let trimmed: view str = j[0u64..(j.len() - 1u64)]
+            std.sys.Stdio.write_out("${trimmed},\"cache_hits\":${res.cache_hits}}\n")?
+        } else {
+            std.sys.Stdio.write_out("${j}\n")?
+        }
+    } else {
+        print_verify_human(res.report, res.cache_hits)?
+    }
+    if res.report.all_proved { 0u8 } else { 1u8 }
+}
+
+fn find_mod_report_idx(vrep: view taut_verify.ProjectVerifyReport, mod_name: view str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < vrep.modules.len() {
+        if vrep.modules[i].module_name == mod_name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn clone_module_vrep_cli(m: view taut_verify.ModuleVerifyReport) -> taut_verify.ModuleVerifyReport {
+    let fns: Vec<taut_verify.FnVerifyReport> = Vec.with_capacity(m.functions.len())
+    let i: u64 = 0u64
+    while i < m.functions.len() {
+        let f: view taut_verify.FnVerifyReport = m.functions[i]
+        let vcs: Vec<taut_verify.VcResult> = Vec.with_capacity(f.vcs.len())
+        let vi: u64 = 0u64
+        while vi < f.vcs.len() {
+            let v: view taut_verify.VcResult = f.vcs[vi]
+            vcs.push(taut_verify.VcResult {
+                id: v.id.clone(),
+                kind: v.kind,
+                description: v.description.clone(),
+                line: v.line,
+                col: v.col,
+                passed: v.passed,
+                z3_status: v.z3_status,
+                discharged_by: v.discharged_by.clone(),
+                duration_ms: v.duration_ms,
+                duration_ns: v.duration_ns,
+                model: v.model.clone(),
+                has_model: v.has_model,
+                raw_model: v.raw_model.clone(),
+                error_message: v.error_message.clone(),
+                modular_spec_gap: v.modular_spec_gap,
+                replay_detail: v.replay_detail.clone(),
+            })
+            vi = vi + 1u64
+        }
+        fns.push(taut_verify.FnVerifyReport {
+            module_name: f.module_name.clone(),
+            fn_name: f.fn_name.clone(),
+            level: f.level.clone(),
+            status: f.status,
+            vcs,
+            vacuity: taut_verify.CheckReport {
+                passed: f.vacuity.passed,
+                z3_status: f.vacuity.z3_status,
+                duration_ms: f.vacuity.duration_ms,
+                message: f.vacuity.message.clone(),
+                model: f.vacuity.model.clone(),
+                has_model: f.vacuity.has_model,
+            },
+            ok_reachable: taut_verify.CheckReport {
+                passed: f.ok_reachable.passed,
+                z3_status: f.ok_reachable.z3_status,
+                duration_ms: f.ok_reachable.duration_ms,
+                message: f.ok_reachable.message.clone(),
+                model: f.ok_reachable.model.clone(),
+                has_model: f.ok_reachable.has_model,
+            },
+            inhabitation: taut_verify.CheckReport {
+                passed: f.inhabitation.passed,
+                z3_status: f.inhabitation.z3_status,
+                duration_ms: f.inhabitation.duration_ms,
+                message: f.inhabitation.message.clone(),
+                model: f.inhabitation.model.clone(),
+                has_model: f.inhabitation.has_model,
+            },
+            determinacy: taut_verify.DeterminacyReport {
+                status: f.determinacy.status,
+                is_complete_attr: f.determinacy.is_complete_attr,
+                z3_status: f.determinacy.z3_status,
+                duration_ms: f.determinacy.duration_ms,
+                differences: f.determinacy.differences.clone(),
+                unspecified_fields: f.determinacy.unspecified_fields.clone(),
+                has_model: f.determinacy.has_model,
+                raw_model: f.determinacy.raw_model.clone(),
+                message: f.determinacy.message.clone(),
+            },
+            spec_mirrors_body: taut_verify.SpecMirrorsBodyReport {
+                mirrors_body: f.spec_mirrors_body.mirrors_body,
+                matching_ensures_indices: f.spec_mirrors_body.matching_ensures_indices.clone(),
+                has_independent_ensures: f.spec_mirrors_body.has_independent_ensures,
+            },
+            unverified_deps: f.unverified_deps.clone(),
+            assumed_deps: f.assumed_deps.clone(),
+            modular_spec_gaps: f.modular_spec_gaps.clone(),
+            total_duration_ms: f.total_duration_ms,
+        })
+        i = i + 1u64
+    }
+    taut_verify.ModuleVerifyReport {
+        module_name: m.module_name.clone(),
+        level: m.level.clone(),
+        all_proved: m.all_proved,
+        z3_version: m.z3_version.clone(),
+        functions: fns,
+        total_duration_ms: m.total_duration_ms,
+    }
+}
+
+fn empty_mod_vrep(mod_name: view str, level: view str, z3_ver: view str) -> taut_verify.ModuleVerifyReport {
+    taut_verify.ModuleVerifyReport {
+        module_name: mod_name.to_owned(),
+        level: level.to_owned(),
+        all_proved: false,
+        z3_version: z3_ver.to_owned(),
+        functions: Vec.new(),
+        total_duration_ms: 0u64,
+    }
+}
+
+fn build_project_lockfile(
+    rel_paths: Vec<str>,
+    contents: Vec<str>,
+    vrep: view taut_verify.ProjectVerifyReport,
+) -> taut_verify.ContractLockfile {
+    let (tc_res, asts, path_to_ast) = taut_typecheck.check_files_reuse_asts(rel_paths, contents)
+    let mods: Vec<taut_verify.ModuleContractLock> = Vec.with_capacity(tc_res.env.modules.len())
+    let mi: u64 = 0u64
+    while mi < tc_res.env.modules.len() {
+        let m: view taut_typecheck.ModuleEnv = tc_res.env.modules[mi]
+        let ast_idx: u64 = match path_to_ast.get_view(m.path) {
+            .Some(idx_v) => idx_v.to_owned(),
+            .None => if mi < asts.len() { mi } else { 0u64 },
+        }
+        let mr: taut_verify.ModuleVerifyReport = match find_mod_report_idx(vrep, m.name) {
+            .Some(ri) => clone_module_vrep_cli(vrep.modules[ri]),
+            .None => empty_mod_vrep(m.name, taut_syntax.AssuranceLevel.as_str(m.level), vrep.z3_version),
+        }
+        mods.push(taut_verify.build_module_lock(tc_res.env, mi, asts[ast_idx], mr))
+        mi = mi + 1u64
+    }
+    taut_verify.build_lockfile(move mods)
+}
+
+pub fn run_lock_cli(args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let do_check: bool = false
+    let out_path: str = ""
+    let z3_only: bool = false
+    let seed: u64 = 0u64
+    let rlimit: u64 = 1000000u64
+    let emit_json: bool = false
+    let target_path: str = ""
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: view str = args[i]
+        if a == "--check" {
+            do_check = true
+        } else if a == "--z3-only" {
+            z3_only = true
+        } else if a == "--json" {
+            emit_json = true
+        } else if a == "--out" && i + 1u64 < args.len() {
+            out_path = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a == "--seed" && i + 1u64 < args.len() {
+            match parse_u64_strict(args[i + 1u64]) {
+                .Some(n) => seed = n,
+                .None => {
+                    std.sys.Stdio.eprintln("tautc lock: invalid --seed '${args[i + 1u64]}'")
+                    return 2u8
+                },
+            }
+            i = i + 1u64
+        } else if a == "--rlimit" && i + 1u64 < args.len() {
+            match parse_u64_strict(args[i + 1u64]) {
+                .Some(n) => rlimit = n,
+                .None => {
+                    std.sys.Stdio.eprintln("tautc lock: invalid --rlimit '${args[i + 1u64]}'")
+                    return 2u8
+                },
+            }
+            i = i + 1u64
+        } else if target_path.len() == 0u64 {
+            target_path = a.to_owned()
+        } else {
+            std.sys.Stdio.eprintln("tautc lock: unexpected argument '${a}'")
+            return 2u8
+        }
+        i = i + 1u64
+    }
+    if target_path.len() == 0u64 {
+        std.sys.Stdio.eprintln("tautc lock: <file-or-dir> is required")
+        return 2u8
+    }
+    let loaded = load_tt_inputs(target_path)?
+    if !loaded.ok {
+        std.sys.Stdio.eprintln("tautc lock: ${loaded.err_msg}")
+        return 1u8
+    }
+    let lock_path: str = if out_path.len() > 0u64 { out_path } else { "${loaded.default_dir}/taut.contracts.lock" }
+    let opts = taut_verify.VerifyOptions {
+        z3_only,
+        ci_mode: false,
+        random_seed: seed,
+        rlimit,
+        z3_path: "",
+        replay_counterexamples: true,
+    }
+    let vp_paths: Vec<str> = loaded.rel_paths.clone()
+    let vp_srcs: Vec<str> = loaded.contents.clone()
+    let vrep: taut_verify.ProjectVerifyReport = taut_verify.verify_project(vp_paths, vp_srcs, opts)?
+    let lf: taut_verify.ContractLockfile = build_project_lockfile(loaded.rel_paths, loaded.contents, vrep)
+    let serialized: str = taut_verify.serialize_lockfile(lf)
+    let lhash: str = taut_verify.hash_lockfile(lf)
+
+    if do_check {
+        if !std.sys.Fs.exists(lock_path)? {
+            if emit_json {
+                std.sys.Stdio.write_out("{\"ok\":false,\"status\":\"missing\",\"path\":\"${lock_path}\",\"hash\":\"${lhash}\"}\n")?
+            } else {
+                std.sys.Stdio.eprintln("tautc lock --check: missing lockfile '${lock_path}'")
+            }
+            return 1u8
+        }
+        let existing_txt: str = try {
+            std.sys.Fs.read_text(lock_path)?
+        } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("tautc lock --check: lockfile '${lock_path}' is not valid UTF-8")
+                return 1u8
+            },
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        let old_lf: taut_verify.ContractLockfile = match taut_verify.parse_lockfile_checked(existing_txt) {
+            .Some(parsed) => parsed,
+            .None => {
+                if emit_json {
+                    std.sys.Stdio.write_out("{\"ok\":false,\"status\":\"invalid\",\"path\":\"${lock_path}\",\"hash\":\"${lhash}\"}\n")?
+                } else {
+                    std.sys.Stdio.eprintln("tautc lock --check: malformed lockfile JSON at '${lock_path}'")
+                }
+                return 1u8
+            },
+        }
+        let old_hash: str = taut_verify.hash_lockfile(old_lf)
+        let matched: bool = existing_txt == serialized || old_hash == lhash
+        if emit_json {
+            let ok_s: view str = if matched { "true" } else { "false" }
+            let st_s: view str = if matched { "ok" } else { "drift" }
+            std.sys.Stdio.write_out("{\"ok\":${ok_s},\"status\":\"${st_s}\",\"path\":\"${lock_path}\",\"hash\":\"${lhash}\",\"existing_hash\":\"${old_hash}\"}\n")?
+        } else if !matched {
+            std.sys.Stdio.eprintln("tautc lock --check: lockfile drift detected at '${lock_path}' (expected ${old_hash}, got ${lhash})")
+        }
+        return if matched { 0u8 } else { 1u8 }
+    }
+
+    std.sys.Fs.write_atomic(lock_path, std.bytes.of_str(serialized).view_of())?
+    if emit_json {
+        let all_s: view str = if vrep.all_proved { "true" } else { "false" }
+        std.sys.Stdio.write_out("{\"ok\":true,\"status\":\"written\",\"path\":\"${lock_path}\",\"hash\":\"${lhash}\",\"all_proved\":${all_s}}\n")?
+    } else {
+        std.sys.Stdio.write_out("wrote ${lock_path} (${lhash})\n")?
+    }
+    0u8
+}
+
+pub fn run_audit_diff_cli(
+    root_path: view str,
+    diff_base: view str,
+    use_z3: bool,
+    seed: u64,
+    rlimit: u64,
+    emit_json: bool,
+) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let _ = use_z3
+    let t0: u64 = std.sys.Clock.now()
+    let base_in = load_tt_inputs(diff_base)?
+    if !base_in.ok {
+        std.sys.Stdio.eprintln("tautc audit --diff: ${base_in.err_msg}")
+        return 1u8
+    }
+    let cur_in = load_tt_inputs(root_path)?
+    if !cur_in.ok {
+        std.sys.Stdio.eprintln("tautc audit --diff: ${cur_in.err_msg}")
+        return 1u8
+    }
+    let opts = taut_verify.VerifyOptions {
+        z3_only: true,
+        ci_mode: true,
+        random_seed: seed,
+        rlimit,
+        z3_path: "",
+        replay_counterexamples: true,
+    }
+    let base_vp_p: Vec<str> = base_in.rel_paths.clone()
+    let base_vp_s: Vec<str> = base_in.contents.clone()
+    let base_vrep: taut_verify.ProjectVerifyReport = taut_verify.verify_project(base_vp_p, base_vp_s, opts)?
+    let cur_vp_p: Vec<str> = cur_in.rel_paths.clone()
+    let cur_vp_s: Vec<str> = cur_in.contents.clone()
+    let cur_vrep: taut_verify.ProjectVerifyReport = taut_verify.verify_project(cur_vp_p, cur_vp_s, opts)?
+
+    let combined = taut_verify.diff_project_contracts(
+        base_in.rel_paths,
+        base_in.contents,
+        base_vrep,
+        cur_in.rel_paths,
+        cur_in.contents,
+        cur_vrep,
+        opts,
+    )?
+    if emit_json {
+        let j: str = taut_verify.dump_semantic_diff_json(combined)
+        std.sys.Stdio.write_out("${j}\n")?
+    } else {
+        let verdict: view str = if combined.approved { "AUTO-APPROVED" } else { "BLOCKED" }
+        std.sys.Stdio.write_out("${verdict} (${combined.functions.len()} functions, ${combined.total_duration_ms} ms)\n")?
+        let ri: u64 = 0u64
+        while ri < combined.functions.len() {
+            let f: view taut_verify.FunctionDiffReport = combined.functions[ri]
+            let fst: view str = if f.approved { "OK" } else { "BLOCKED" }
+            std.sys.Stdio.write_out("  ${fst} ${f.module_name}.${f.fn_name}: ${f.summary}\n")?
+            ri = ri + 1u64
+        }
+    }
+    if combined.approved { 0u8 } else { 1u8 }
+}
+
+pub fn run_mutate_spec_cli(args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let max_mutants: u64 = 25u64
+    let seed: u64 = 0u64
+    let rlimit: u64 = 1000000u64
+    let emit_json: bool = false
+    let target_path: str = ""
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: view str = args[i]
+        if a == "--json" {
+            emit_json = true
+        } else if a == "--max-mutants" && i + 1u64 < args.len() {
+            match parse_u64_strict(args[i + 1u64]) {
+                .Some(n) => max_mutants = n,
+                .None => {
+                    std.sys.Stdio.eprintln("tautc mutate-spec: invalid --max-mutants '${args[i + 1u64]}'")
+                    return 2u8
+                },
+            }
+            i = i + 1u64
+        } else if a == "--seed" && i + 1u64 < args.len() {
+            match parse_u64_strict(args[i + 1u64]) {
+                .Some(n) => seed = n,
+                .None => {
+                    std.sys.Stdio.eprintln("tautc mutate-spec: invalid --seed '${args[i + 1u64]}'")
+                    return 2u8
+                },
+            }
+            i = i + 1u64
+        } else if a == "--rlimit" && i + 1u64 < args.len() {
+            match parse_u64_strict(args[i + 1u64]) {
+                .Some(n) => rlimit = n,
+                .None => {
+                    std.sys.Stdio.eprintln("tautc mutate-spec: invalid --rlimit '${args[i + 1u64]}'")
+                    return 2u8
+                },
+            }
+            i = i + 1u64
+        } else if target_path.len() == 0u64 {
+            target_path = a.to_owned()
+        } else {
+            std.sys.Stdio.eprintln("tautc mutate-spec: unexpected argument '${a}'")
+            return 2u8
+        }
+        i = i + 1u64
+    }
+    if target_path.len() == 0u64 {
+        std.sys.Stdio.eprintln("tautc mutate-spec: <file-or-dir> is required")
+        return 2u8
+    }
+    let loaded = load_tt_inputs(target_path)?
+    if !loaded.ok {
+        std.sys.Stdio.eprintln("tautc mutate-spec: ${loaded.err_msg}")
+        return 1u8
+    }
+    let opts = taut_verify.VerifyOptions {
+        z3_only: false,
+        ci_mode: false,
+        random_seed: seed,
+        rlimit,
+        z3_path: "",
+        replay_counterexamples: false,
+    }
+    let rep = taut_verify.mutate_spec_project(loaded.rel_paths, loaded.contents, opts, max_mutants)?
+    if emit_json {
+        let j: str = taut_verify.dump_mutate_report_json(rep)
+        std.sys.Stdio.write_out("${j}\n")?
+    } else {
+        std.sys.Stdio.write_out("${rep.module_path}: killed ${rep.killed}/${rep.total} (${rep.kill_rate_pct}%), survived ${rep.survived}\n")?
+    }
+    if rep.survived == 0u64 && rep.total > 0u64 { 0u8 } else { 1u8 }
+}

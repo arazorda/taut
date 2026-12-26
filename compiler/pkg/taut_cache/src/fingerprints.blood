@@ -10,7 +10,21 @@ namespace taut_cache
 // - Public signature / domain / contract edits change `fp_exports` -> exact minimal
 //   transitive dependent rebuild!
 
-pub const COMPILER_CACHE_VERSION: str = "tautc-phase2-c105"
+pub const COMPILER_CACHE_VERSION: str = "tautc-phase2-c106"
+
+/// Evidence tags stored in `.tmi` Fingerprint #7 (`TMI_VERSION = 2`).
+pub const EVIDENCE_UNCHECKED: u8 = 0u8
+pub const EVIDENCE_PROVED: u8 = 1u8
+pub const EVIDENCE_PROVED_MODULO: u8 = 2u8
+pub const EVIDENCE_REFUTED: u8 = 3u8
+pub const EVIDENCE_UNKNOWN: u8 = 4u8
+pub const EVIDENCE_VACUOUS: u8 = 5u8
+pub const EVIDENCE_UNDERDETERMINED: u8 = 6u8
+pub const EVIDENCE_RESOURCE_LIMIT: u8 = 7u8
+
+pub fn is_valid_evidence_tag(tag: u8) -> bool {
+    tag <= EVIDENCE_RESOURCE_LIMIT
+}
 
 @derive(Copy, Eq)
 pub struct ModuleFingerprints {
@@ -44,6 +58,11 @@ fn push_u32_le(mut out: std.bytes.Bytes, v: u32) {
     out.push_byte(((v >> 8u32) & 0xffu32).to_u8())
     out.push_byte(((v >> 16u32) & 0xffu32).to_u8())
     out.push_byte(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+fn push_u64_le(mut out: std.bytes.Bytes, v: u64) {
+    push_u32_le(mut out, (v & 0xffffffffu64).to_u32())
+    push_u32_le(mut out, ((v >> 32u64) & 0xffffffffu64).to_u32())
 }
 
 fn push_lp_str(mut out: std.bytes.Bytes, s: view str) {
@@ -770,6 +789,80 @@ pub fn compute_fp_codegen(
     out.push_byte(if runtime_check_specs { 1u8 } else { 0u8 })
     push_digest(mut out, fp_ast)
     push_digest(mut out, fp_deps_exports)
+    taut_base.blake3_bytes(out.view_of())
+}
+
+/// 7a. `fp_proof_local`: Local Proof Validity fingerprint (SPEC.md §4.3).
+/// Sensitive to `fp_ast`, `fp_exports`, `z3_version`, `rlimit`, `random_seed`,
+/// `compiler_version`, and `z3_only` mode.
+pub fn compute_fp_proof_local(
+    fp_ast: [u8; 32],
+    fp_exports: [u8; 32],
+    z3_version: view str,
+    rlimit: u64,
+    random_seed: u64,
+    compiler_version: view str,
+    z3_only: bool,
+) -> [u8; 32] {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("PL1:")
+    push_digest(mut out, fp_ast)
+    push_digest(mut out, fp_exports)
+    push_lp_str(mut out, z3_version)
+    push_u64_le(mut out, rlimit)
+    push_u64_le(mut out, random_seed)
+    push_lp_str(mut out, compiler_version)
+    out.push_byte(if z3_only { 1u8 } else { 0u8 })
+    taut_base.blake3_bytes(out.view_of())
+}
+
+/// 7b. `fp_assurance_transitive`: Transitive Assurance Validity fingerprint (SPEC.md §4.3).
+/// Combines `fp_proof_local` with sorted `(dep_name, dep_trans_fp, dep_evidence_tag)` tuples
+/// from all imported modules. Order-independent across `dep_names`.
+pub fn compute_fp_assurance_transitive(
+    fp_proof_local: [u8; 32],
+    dep_names: [str],
+    dep_trans_fps: [[u8; 32]],
+    dep_evidence_tags: [u8],
+) -> [u8; 32] {
+    let n = dep_names.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        order.push(i)
+        i = i + 1u64
+    }
+    let a: u64 = 1u64
+    while a < n {
+        let key_idx = order[a]
+        let b: u64 = a
+        while b > 0u64 && dep_names[order[b - 1u64]] > dep_names[key_idx] {
+            order[b] = order[b - 1u64]
+            b = b - 1u64
+        }
+        order[b] = key_idx
+        a = a + 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 52u64 + 48u64)
+    out.push_str("PA1:")
+    push_digest(mut out, fp_proof_local)
+    push_u32_le(mut out, n.to_u32())
+    let k: u64 = 0u64
+    while k < n {
+        let idx = order[k]
+        push_lp_str(mut out, dep_names[idx])
+        if idx < dep_trans_fps.len() {
+            push_digest(mut out, dep_trans_fps[idx])
+        } else {
+            push_digest(mut out, zero_digest())
+        }
+        if idx < dep_evidence_tags.len() {
+            out.push_byte(dep_evidence_tags[idx])
+        } else {
+            out.push_byte(EVIDENCE_UNCHECKED)
+        }
+        k = k + 1u64
+    }
     taut_base.blake3_bytes(out.view_of())
 }
 

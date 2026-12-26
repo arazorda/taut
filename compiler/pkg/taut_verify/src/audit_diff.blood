@@ -1,0 +1,982 @@
+namespace taut_verify
+
+// Taut Phase 2 — Strict `Equivalent`-only Z3 Semantic Contract Differ (`tautc audit --diff`).
+// Port of `phase0/0b-verify/src/audit_diff.ts` (`SPEC.md` §4.5.4).
+//
+// `AUTO-APPROVED` ONLY when:
+//   1. `P_old <=> P_new` (mutual precondition entailment proved UNSAT in Z3)
+//   2. `Q_old <=> Q_new` (mutual outcome entailment proved UNSAT in Z3 under `inv(x) && inv(out) && P_old`)
+//   3. `level == L3`, `evidence == Proved`, `determinacy == Complete` (for body changes),
+//      `fails`/`uses` unchanged or shrunk, realm/exposure/waivers/assumes/types/invariants unchanged.
+// Everything else is `BLOCKED` with exact `BlockReason`s.
+
+@derive(std.Eq, Copy)
+pub enum BlockReason {
+    DomainWidened,
+    Weakened,
+    Strengthened,
+    Incomparable,
+    Unknown,
+    UnderdeterminedBodyChange,
+    RealmWidened,
+    RealmExposure,
+    ExposureIncreased,
+    LevelDowngraded,
+    EvidenceDowngraded,
+    TrustIncreased,
+    WaiverAdded,
+    FailsWidened,
+    UsesWidened,
+    TypesChanged,
+    InvariantChanged,
+    ContractDepChanged,
+    SignatureChanged,
+    FunctionAdded,
+    FunctionRemoved,
+    LevelNotL3,
+    EvidenceNotProved,
+}
+
+pub fn BlockReason.as_str(r: BlockReason) -> str {
+    match r {
+        BlockReason.DomainWidened => "DomainWidened",
+        BlockReason.Weakened => "Weakened",
+        BlockReason.Strengthened => "Strengthened",
+        BlockReason.Incomparable => "Incomparable",
+        BlockReason.Unknown => "Unknown",
+        BlockReason.UnderdeterminedBodyChange => "UnderdeterminedBodyChange",
+        BlockReason.RealmWidened => "RealmWidened",
+        BlockReason.RealmExposure => "RealmExposure",
+        BlockReason.ExposureIncreased => "ExposureIncreased",
+        BlockReason.LevelDowngraded => "LevelDowngraded",
+        BlockReason.EvidenceDowngraded => "EvidenceDowngraded",
+        BlockReason.TrustIncreased => "TrustIncreased",
+        BlockReason.WaiverAdded => "WaiverAdded",
+        BlockReason.FailsWidened => "FailsWidened",
+        BlockReason.UsesWidened => "UsesWidened",
+        BlockReason.TypesChanged => "TypesChanged",
+        BlockReason.InvariantChanged => "InvariantChanged",
+        BlockReason.ContractDepChanged => "ContractDepChanged",
+        BlockReason.SignatureChanged => "SignatureChanged",
+        BlockReason.FunctionAdded => "FunctionAdded",
+        BlockReason.FunctionRemoved => "FunctionRemoved",
+        BlockReason.LevelNotL3 => "LevelNotL3",
+        BlockReason.EvidenceNotProved => "EvidenceNotProved",
+    }
+}
+
+@derive(std.Eq, Copy)
+pub enum EntailRelation {
+    Equivalent,
+    WidenedOrWeakened,
+    TightenedOrStrengthened,
+    Incomparable,
+    Unknown,
+}
+
+pub fn EntailRelation.as_str(r: EntailRelation) -> str {
+    match r {
+        EntailRelation.Equivalent => "Equivalent",
+        EntailRelation.WidenedOrWeakened => "Weakened",
+        EntailRelation.TightenedOrStrengthened => "Strengthened",
+        EntailRelation.Incomparable => "Incomparable",
+        EntailRelation.Unknown => "Unknown",
+    }
+}
+
+pub struct FunctionDiffReport {
+    pub module_name: str,
+    pub fn_name: str,
+    pub approved: bool,
+    pub block_reasons: Vec<BlockReason>,
+    pub pre_relation: EntailRelation,
+    pub post_relation: EntailRelation,
+    pub summary: str,
+    pub total_duration_ms: u64,
+}
+
+pub struct ProgramDiffReport {
+    pub approved: bool,
+    pub functions: Vec<FunctionDiffReport>,
+    pub total_duration_ms: u64,
+}
+
+priv fn push_reason(mut rs: Vec<BlockReason>, r: BlockReason) {
+    let i: u64 = 0u64
+    while i < rs.len() {
+        if rs[i] == r { return }
+        i = i + 1u64
+    }
+    rs.push(r)
+}
+
+priv fn level_rank(s: view str) -> i32 {
+    if s == "L3" { 3i32 } else if s == "L2" { 2i32 } else if s == "L1" { 1i32 } else { 0i32 }
+}
+
+priv fn evidence_rank(s: view str) -> i32 {
+    if s == "Proved" || s == "Exhaustive" { 3i32 }
+    else if s == "ProvedModulo" { 2i32 }
+    else if s == "Unknown" || s == "ResourceLimit" { 1i32 }
+    else { 0i32 }
+}
+
+priv fn is_realm_widened(old_r: view str, new_r: view str) -> bool {
+    if old_r == new_r { return false }
+    if new_r == "shared" { return true }
+    if old_r == "server" && new_r == "client" { return true }
+    false
+}
+
+priv fn str_is_subset(sub: [str], sup: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < sub.len() {
+        let found = false
+        let j: u64 = 0u64
+        while j < sup.len() {
+            if sup[j] == sub[i] { found = true; break }
+            j = j + 1u64
+        }
+        if !found { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn find_mod_in_lock(lf: ContractLockfile, name: view str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < lf.modules.len() {
+        if lf.modules[i].module_name == name { return Option.Some(i) }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+priv fn find_fn_in_mod_lock(ml: ModuleContractLock, name: view str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < ml.functions.len() {
+        if ml.functions[i].name == name { return Option.Some(i) }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+/// Fast metadata-only lockfile diff (realm, exposure, level, evidence, waivers, FFI, assumes, removed/added).
+pub fn diff_lockfiles_metadata(old_lf: ContractLockfile, new_lf: ContractLockfile) -> Vec<FunctionDiffReport> {
+    let findings: Vec<FunctionDiffReport> = Vec.new()
+    // Check modules/functions in new_lf against old_lf
+    let nmi: u64 = 0u64
+    while nmi < new_lf.modules.len() {
+        let nm = new_lf.modules[nmi]
+        match find_mod_in_lock(old_lf, nm.module_name) {
+            Option.None => {
+                let nfi: u64 = 0u64
+                while nfi < nm.functions.len() {
+                    let rs: Vec<BlockReason> = Vec.new()
+                    rs.push(BlockReason.FunctionAdded)
+                    findings.push(FunctionDiffReport {
+                        module_name: nm.module_name.clone(),
+                        fn_name: nm.functions[nfi].name.clone(),
+                        approved: false,
+                        block_reasons: rs,
+                        pre_relation: EntailRelation.Unknown,
+                        post_relation: EntailRelation.Unknown,
+                        summary: "[BLOCKED] FunctionAdded",
+                        total_duration_ms: 0u64,
+                    })
+                    nfi = nfi + 1u64
+                }
+            },
+            Option.Some(omi) => {
+                let om = old_lf.modules[omi]
+                let nfi: u64 = 0u64
+                while nfi < nm.functions.len() {
+                    let nf = nm.functions[nfi]
+                    match find_fn_in_mod_lock(om, nf.name) {
+                        Option.None => {
+                            let rs: Vec<BlockReason> = Vec.new()
+                            rs.push(BlockReason.FunctionAdded)
+                            findings.push(FunctionDiffReport {
+                                module_name: nm.module_name.clone(),
+                                fn_name: nf.name.clone(),
+                                approved: false,
+                                block_reasons: rs,
+                                pre_relation: EntailRelation.Unknown,
+                                post_relation: EntailRelation.Unknown,
+                                summary: "[BLOCKED] FunctionAdded",
+                                total_duration_ms: 0u64,
+                            })
+                        },
+                        Option.Some(ofi) => {
+                            let of = om.functions[ofi]
+                            let rs: Vec<BlockReason> = Vec.new()
+                            check_fn_metadata_blocks(om, of, nm, nf, mut rs)
+                            if rs.len() > 0u64 {
+                                findings.push(FunctionDiffReport {
+                                    module_name: nm.module_name.clone(),
+                                    fn_name: nf.name.clone(),
+                                    approved: false,
+                                    block_reasons: rs,
+                                    pre_relation: EntailRelation.Unknown,
+                                    post_relation: EntailRelation.Unknown,
+                                    summary: "[BLOCKED] metadata changed",
+                                    total_duration_ms: 0u64,
+                                })
+                            }
+                        },
+                    }
+                    nfi = nfi + 1u64
+                }
+                // Removed functions
+                let ofi2: u64 = 0u64
+                while ofi2 < om.functions.len() {
+                    let of2 = om.functions[ofi2]
+                    if find_fn_in_mod_lock(nm, of2.name) is Option.None {
+                        let rs: Vec<BlockReason> = Vec.new()
+                        rs.push(BlockReason.FunctionRemoved)
+                        findings.push(FunctionDiffReport {
+                            module_name: om.module_name.clone(),
+                            fn_name: of2.name.clone(),
+                            approved: false,
+                            block_reasons: rs,
+                            pre_relation: EntailRelation.Unknown,
+                            post_relation: EntailRelation.Unknown,
+                            summary: "[BLOCKED] FunctionRemoved",
+                            total_duration_ms: 0u64,
+                        })
+                    }
+                    ofi2 = ofi2 + 1u64
+                }
+            },
+        }
+        nmi = nmi + 1u64
+    }
+    // Check completely removed modules
+    let omi2: u64 = 0u64
+    while omi2 < old_lf.modules.len() {
+        let om2 = old_lf.modules[omi2]
+        if find_mod_in_lock(new_lf, om2.module_name) is Option.None {
+            let ofi3: u64 = 0u64
+            while ofi3 < om2.functions.len() {
+                let rs: Vec<BlockReason> = Vec.new()
+                rs.push(BlockReason.FunctionRemoved)
+                findings.push(FunctionDiffReport {
+                    module_name: om2.module_name.clone(),
+                    fn_name: om2.functions[ofi3].name.clone(),
+                    approved: false,
+                    block_reasons: rs,
+                    pre_relation: EntailRelation.Unknown,
+                    post_relation: EntailRelation.Unknown,
+                    summary: "[BLOCKED] FunctionRemoved",
+                    total_duration_ms: 0u64,
+                })
+                ofi3 = ofi3 + 1u64
+            }
+        }
+        omi2 = omi2 + 1u64
+    }
+    findings
+}
+
+priv fn check_fn_metadata_blocks(
+    om: ModuleContractLock,
+    of: FunctionContractLock,
+    nm: ModuleContractLock,
+    nf: FunctionContractLock,
+    mut rs: Vec<BlockReason>,
+) {
+    if is_realm_widened(om.realm, nm.realm) {
+        push_reason(mut rs, BlockReason.RealmWidened)
+        push_reason(mut rs, BlockReason.RealmExposure)
+    } else if om.realm != nm.realm {
+        push_reason(mut rs, BlockReason.RealmExposure)
+    }
+    if (!of.is_export && nf.is_export) || (!of.is_pub && nf.is_pub) || (!of.is_remote && nf.is_remote) {
+        push_reason(mut rs, BlockReason.ExposureIncreased)
+    }
+    if !of.unchecked_export && nf.unchecked_export {
+        push_reason(mut rs, BlockReason.TrustIncreased)
+    }
+    if !str_is_subset(nm.machines.view_of(), om.machines.view_of()) || !str_is_subset(om.machines.view_of(), nm.machines.view_of()) {
+        push_reason(mut rs, BlockReason.ExposureIncreased)
+    }
+    // Check FFI approval trust widening (`access: read -> write`, `idempotent: false -> true`, new FFI, clause changes)
+    let nfi_a: u64 = 0u64
+    while nfi_a < nm.ffi_approvals.len() {
+        let nf_a = nm.ffi_approvals[nfi_a]
+        let found_old = false
+        let ofi_a: u64 = 0u64
+        while ofi_a < om.ffi_approvals.len() {
+            let of_a = om.ffi_approvals[ofi_a]
+            if of_a.name == nf_a.name {
+                found_old = true
+                if of_a.access != nf_a.access || (!of_a.idempotent && nf_a.idempotent)
+                    || !str_is_subset(nf_a.clauses.view_of(), of_a.clauses.view_of())
+                    || !str_is_subset(of_a.clauses.view_of(), nf_a.clauses.view_of()) {
+                    push_reason(mut rs, BlockReason.TrustIncreased)
+                }
+            }
+            ofi_a = ofi_a + 1u64
+        }
+        if !found_old {
+            push_reason(mut rs, BlockReason.TrustIncreased)
+        }
+        nfi_a = nfi_a + 1u64
+    }
+    if level_rank(nf.level) < level_rank(of.level) {
+        push_reason(mut rs, BlockReason.LevelDowngraded)
+    }
+    if nf.level != "L3" {
+        push_reason(mut rs, BlockReason.LevelNotL3)
+    }
+    if evidence_rank(nf.evidence) < evidence_rank(of.evidence) {
+        push_reason(mut rs, BlockReason.EvidenceDowngraded)
+    }
+    if nf.evidence != "Proved" {
+        push_reason(mut rs, BlockReason.EvidenceNotProved)
+    }
+    if !str_is_subset(nf.proved_modulo_deps.view_of(), of.proved_modulo_deps.view_of()) {
+        push_reason(mut rs, BlockReason.TrustIncreased)
+    }
+    if !str_is_subset(nm.assumes.view_of(), om.assumes.view_of()) {
+        push_reason(mut rs, BlockReason.TrustIncreased)
+    }
+    if !str_is_subset(nf.waivers.view_of(), of.waivers.view_of()) {
+        push_reason(mut rs, BlockReason.WaiverAdded)
+    }
+    if !str_is_subset(nf.fails.view_of(), of.fails.view_of()) {
+        push_reason(mut rs, BlockReason.FailsWidened)
+    }
+    if !str_is_subset(nf.uses.view_of(), of.uses.view_of()) {
+        push_reason(mut rs, BlockReason.UsesWidened)
+    }
+    if om.types_hash != nm.types_hash {
+        push_reason(mut rs, BlockReason.TypesChanged)
+    }
+    if om.invariants_hash != nm.invariants_hash {
+        push_reason(mut rs, BlockReason.InvariantChanged)
+    }
+    if of.contract_deps_hash != nf.contract_deps_hash {
+        push_reason(mut rs, BlockReason.ContractDepChanged)
+    }
+    if of.signature_hash != nf.signature_hash {
+        push_reason(mut rs, BlockReason.SignatureChanged)
+    }
+    if of.body_hash != nf.body_hash && nf.determinacy != "Complete" {
+        push_reason(mut rs, BlockReason.UnderdeterminedBodyChange)
+    }
+}
+
+priv fn find_fn_decl_in_ast(ast: taut_syntax.Ast, name: view str) -> Option<taut_syntax.FnDecl> {
+    let i: u64 = 0u64
+    while i < ast.decls.len() {
+        match ast.decls[i] {
+            taut_syntax.TopDecl.Fn(fd) => {
+                if ast.idents[fd.name.to_u64()].name == name {
+                    return Option.Some(fd)
+                }
+            },
+            _ => {},
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+/// Evaluates `requires` and `ensures` of `fd` inside a shared `VcCtx`,
+/// temporarily binding `other_env`, `other_ast`, and `other_rep` so report/def IDs
+/// ALWAYS resolve against the exact `TypeEnv` that produced them!
+priv fn lower_fn_contract_pair(
+    mut ctx: VcCtx,
+    move other_env: taut_typecheck.TypeEnv,
+    other_mod_idx: u32,
+    move other_ast: taut_syntax.Ast,
+    move other_rep: taut_typecheck.ModuleCheckReport,
+    fd: taut_syntax.FnDecl,
+    out_expr: SmtExpr,
+    out_ty: taut_typecheck.TypeId,
+) -> (SmtExpr, SmtExpr, taut_typecheck.TypeEnv) {
+    let saved_env = ctx.tenv.clone()
+    let saved_midx = ctx.mod_idx
+    let saved_ast = ctx.ast.clone()
+    let saved_rep = ctx.report.clone()
+    ctx.tenv = other_env
+    ctx.mod_idx = other_mod_idx
+    ctx.ast = other_ast
+    ctx.report = other_rep
+    ctx.in_contract = true
+    ctx.in_requires = true
+    let pre_parts: Vec<SmtExpr> = Vec.new()
+    let ri: u32 = 0u32
+    while ri < fd.req_clauses.len {
+        let rr = sym_exec_expr(mut ctx, ctx.ast.id_pool[(fd.req_clauses.start + ri).to_u64()], true)
+        pre_parts.push(rr.expr)
+        ri = ri + 1u32
+    }
+    ctx.in_requires = false
+    ctx.in_ensures = true
+    let lmark = ctx.locals.len()
+    push_local(mut ctx, "outcome", out_expr, out_ty)
+    let post_parts: Vec<SmtExpr> = Vec.new()
+    let ei: u32 = 0u32
+    while ei < fd.ens_clauses.len {
+        let er = sym_exec_expr(mut ctx, ctx.ast.id_pool[(fd.ens_clauses.start + ei).to_u64()], true)
+        post_parts.push(er.expr)
+        ei = ei + 1u32
+    }
+    restore_locals(mut ctx, lmark)
+    ctx.in_ensures = false
+    ctx.in_contract = false
+    let pre_e = smt_and(mut ctx.enc.pool, pre_parts.view_of())
+    let post_e = smt_and(mut ctx.enc.pool, post_parts.view_of())
+    let ret_env = ctx.tenv.clone()
+    ctx.tenv = saved_env
+    ctx.mod_idx = saved_midx
+    ctx.ast = saved_ast
+    ctx.report = saved_rep
+    (pre_e, post_e, ret_env)
+}
+
+/// Checks semantic contract equivalence between two source versions of a module using Z3 dual entailments.
+pub fn diff_source_contracts(
+    old_path: view str,
+    old_src: view str,
+    old_vrep: ModuleVerifyReport,
+    new_path: view str,
+    new_src: view str,
+    new_vrep: ModuleVerifyReport,
+    opts: VerifyOptions,
+) -> ProgramDiffReport needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let op: Vec<str> = Vec.new(); op.push(old_path.to_owned())
+    let oc: Vec<str> = Vec.new(); oc.push(old_src.to_owned())
+    let np: Vec<str> = Vec.new(); np.push(new_path.to_owned())
+    let nc: Vec<str> = Vec.new(); nc.push(new_src.to_owned())
+    let om_list: Vec<ModuleVerifyReport> = Vec.new(); om_list.push(clone_mod_vrep(old_vrep))
+    let nm_list: Vec<ModuleVerifyReport> = Vec.new(); nm_list.push(clone_mod_vrep(new_vrep))
+    let old_proj = ProjectVerifyReport { all_proved: om_list[0u64].all_proved, z3_version: om_list[0u64].z3_version.clone(), modules: om_list, total_duration_ms: 0u64 }
+    let new_proj = ProjectVerifyReport { all_proved: nm_list[0u64].all_proved, z3_version: nm_list[0u64].z3_version.clone(), modules: nm_list, total_duration_ms: 0u64 }
+    diff_project_contracts(op, oc, old_proj, np, nc, new_proj, opts)?
+}
+
+priv fn find_mod_vrep(proj: ProjectVerifyReport, mod_name: view str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < proj.modules.len() {
+        if proj.modules[i].module_name == mod_name { return Option.Some(i) }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+priv fn empty_mod_vrep(mod_name: view str) -> ModuleVerifyReport {
+    ModuleVerifyReport {
+        module_name: mod_name.to_owned(),
+        level: "L0",
+        all_proved: false,
+        z3_version: "",
+        functions: Vec.new(),
+        total_duration_ms: 0u64,
+    }
+}
+
+/// Checks semantic contract equivalence across full multi-module projects (preserving cross-module imports!).
+/// Lowers `old` contracts strictly against `old_tc.env` and `new` contracts strictly against `new_tc.env`,
+/// blocks added/removed modules & functions, and enforces strict `Equivalent`-only `AUTO-APPROVED`.
+pub fn diff_project_contracts(
+    old_paths: Vec<str>,
+    old_srcs: Vec<str>,
+    old_vrep: ProjectVerifyReport,
+    new_paths: Vec<str>,
+    new_srcs: Vec<str>,
+    new_vrep: ProjectVerifyReport,
+    opts: VerifyOptions,
+) -> ProgramDiffReport needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let t0 = std.sys.Clock.now()
+    let reports: Vec<FunctionDiffReport> = Vec.new()
+    let all_ok = true
+
+    let (old_tc, old_asts, old_p2a) = taut_typecheck.check_files_reuse_asts(old_paths, old_srcs)
+    let (new_tc, new_asts, new_p2a) = taut_typecheck.check_files_reuse_asts(new_paths, new_srcs)
+    if old_tc.env.diagnostics.len() > 0u64 || new_tc.env.diagnostics.len() > 0u64
+        || old_tc.env.modules.len() == 0u64 || new_tc.env.modules.len() == 0u64 {
+        let rs: Vec<BlockReason> = Vec.new()
+        rs.push(BlockReason.Unknown)
+        reports.push(FunctionDiffReport {
+            module_name: "<project>",
+            fn_name: "<module>",
+            approved: false,
+            block_reasons: rs,
+            pre_relation: EntailRelation.Unknown,
+            post_relation: EntailRelation.Unknown,
+            summary: "[BLOCKED] failed to typecheck one or both project sides",
+            total_duration_ms: 0u64,
+        })
+        return ProgramDiffReport { approved: false, functions: reports, total_duration_ms: (std.sys.Clock.now() - t0) / 1000000u64 }
+    }
+
+    // Build full lockfiles across all modules in both projects
+    let old_mod_locks: Vec<ModuleContractLock> = Vec.new()
+    let omi: u64 = 0u64
+    while omi < old_tc.env.modules.len() {
+        let mp = old_tc.env.modules[omi].path.clone()
+        let mn = old_tc.env.modules[omi].name.clone()
+        match old_p2a.get_view_str(mp) {
+            Option.Some(aidx_v) => {
+                let aidx = aidx_v.to_owned()
+                if aidx < old_asts.len() {
+                    let mv = match find_mod_vrep(old_vrep, mn) {
+                        Option.Some(idx) => clone_mod_vrep(old_vrep.modules[idx]),
+                        Option.None => empty_mod_vrep(mn),
+                    }
+                    old_mod_locks.push(build_module_lock(old_tc.env, omi, old_asts[aidx], mv))
+                }
+            },
+            Option.None => {},
+        }
+        omi = omi + 1u64
+    }
+    let new_mod_locks: Vec<ModuleContractLock> = Vec.new()
+    let nmi: u64 = 0u64
+    while nmi < new_tc.env.modules.len() {
+        let mp = new_tc.env.modules[nmi].path.clone()
+        let mn = new_tc.env.modules[nmi].name.clone()
+        match new_p2a.get_view_str(mp) {
+            Option.Some(aidx_v) => {
+                let aidx = aidx_v.to_owned()
+                if aidx < new_asts.len() {
+                    let mv = match find_mod_vrep(new_vrep, mn) {
+                        Option.Some(idx) => clone_mod_vrep(new_vrep.modules[idx]),
+                        Option.None => empty_mod_vrep(mn),
+                    }
+                    new_mod_locks.push(build_module_lock(new_tc.env, nmi, new_asts[aidx], mv))
+                }
+            },
+            Option.None => {},
+        }
+        nmi = nmi + 1u64
+    }
+    let old_lf = build_lockfile(move old_mod_locks)
+    let new_lf = build_lockfile(move new_mod_locks)
+
+    let sess = Z3Session.open(Z3SessionOptions {
+        z3_path: opts.z3_path.clone(),
+        default_rlimit: opts.rlimit,
+        random_seed: opts.random_seed,
+    })?
+
+    // Compare every module in `new_lf` against `old_lf`
+    let nm_i: u64 = 0u64
+    while nm_i < new_lf.modules.len() {
+        let nm = new_lf.modules[nm_i]
+        match find_mod_in_lock(old_lf, nm.module_name) {
+            Option.None => {
+                all_ok = false
+                if nm.functions.len() == 0u64 {
+                    let rs: Vec<BlockReason> = Vec.new()
+                    rs.push(BlockReason.FunctionAdded)
+                    reports.push(FunctionDiffReport {
+                        module_name: nm.module_name.clone(), fn_name: "<module>", approved: false,
+                        block_reasons: rs, pre_relation: EntailRelation.Unknown, post_relation: EntailRelation.Unknown,
+                        summary: "[BLOCKED] ModuleAdded", total_duration_ms: 0u64,
+                    })
+                } else {
+                    let f_i: u64 = 0u64
+                    while f_i < nm.functions.len() {
+                        let rs: Vec<BlockReason> = Vec.new()
+                        rs.push(BlockReason.FunctionAdded)
+                        reports.push(FunctionDiffReport {
+                            module_name: nm.module_name.clone(), fn_name: nm.functions[f_i].name.clone(), approved: false,
+                            block_reasons: rs, pre_relation: EntailRelation.Unknown, post_relation: EntailRelation.Unknown,
+                            summary: "[BLOCKED] FunctionAdded", total_duration_ms: 0u64,
+                        })
+                        f_i = f_i + 1u64
+                    }
+                }
+            },
+            Option.Some(om_idx) => {
+                let om = old_lf.modules[om_idx]
+                // Locate TypeEnv module indices & AST indices for both sides
+                let old_mi: u64 = 0u64
+                while old_mi < old_tc.env.modules.len() && old_tc.env.modules[old_mi].name != om.module_name {
+                    old_mi = old_mi + 1u64
+                }
+                let new_mi: u64 = 0u64
+                while new_mi < new_tc.env.modules.len() && new_tc.env.modules[new_mi].name != nm.module_name {
+                    new_mi = new_mi + 1u64
+                }
+                let old_ast_idx: u64 = match old_p2a.get_view_str(old_tc.env.modules[old_mi].path) {
+                    Option.Some(v) => v.to_owned(), Option.None => 0u64,
+                }
+                let new_ast_idx: u64 = match new_p2a.get_view_str(new_tc.env.modules[new_mi].path) {
+                    Option.Some(v) => v.to_owned(), Option.None => 0u64,
+                }
+
+                // Types-only module change check (when module has 0 public functions)
+                if nm.functions.len() == 0u64 && (om.types_hash != nm.types_hash || om.invariants_hash != nm.invariants_hash) {
+                    all_ok = false
+                    let rs: Vec<BlockReason> = Vec.new()
+                    if om.types_hash != nm.types_hash { push_reason(mut rs, BlockReason.TypesChanged) }
+                    if om.invariants_hash != nm.invariants_hash { push_reason(mut rs, BlockReason.InvariantChanged) }
+                    reports.push(FunctionDiffReport {
+                        module_name: nm.module_name.clone(), fn_name: "<module>", approved: false,
+                        block_reasons: rs, pre_relation: EntailRelation.Unknown, post_relation: EntailRelation.Unknown,
+                        summary: "[BLOCKED] module types/invariants changed", total_duration_ms: 0u64,
+                    })
+                }
+
+                let nfi: u64 = 0u64
+                while nfi < nm.functions.len() {
+                    let ft0 = std.sys.Clock.now()
+                    let nf = nm.functions[nfi]
+                    match find_fn_in_mod_lock(om, nf.name) {
+                        Option.None => {
+                            let rs: Vec<BlockReason> = Vec.new()
+                            rs.push(BlockReason.FunctionAdded)
+                            all_ok = false
+                            reports.push(FunctionDiffReport {
+                                module_name: nm.module_name.clone(), fn_name: nf.name.clone(), approved: false,
+                                block_reasons: rs, pre_relation: EntailRelation.Unknown, post_relation: EntailRelation.Unknown,
+                                summary: "[BLOCKED] FunctionAdded", total_duration_ms: 0u64,
+                            })
+                        },
+                        Option.Some(ofi) => {
+                            let of = om.functions[ofi]
+                            let rs: Vec<BlockReason> = Vec.new()
+                            check_fn_metadata_blocks(om, of, nm, nf, mut rs)
+
+                            let pre_rel = EntailRelation.Unknown
+                            let post_rel = EntailRelation.Unknown
+
+                            let old_fd_opt = find_fn_decl_in_ast(old_asts[old_ast_idx], nf.name)
+                            let new_fd_opt = find_fn_decl_in_ast(new_asts[new_ast_idx], nf.name)
+                            let new_idx_opt = new_tc.env.modules[new_mi].name_to_idx.get_view_str(nf.name)
+                            if !(old_fd_opt is Option.None) && !(new_fd_opt is Option.None) && !(new_idx_opt is Option.None) {
+                                let old_fd = match old_fd_opt { Option.Some(d) => d, Option.None => break }
+                                let new_fd = match new_fd_opt { Option.Some(d) => d, Option.None => break }
+                                let fn_idx = match new_idx_opt { Option.Some(i) => i.to_owned(), Option.None => break }
+
+                                let ctx_env = new_tc.env.clone()
+                                let err_ty = make_err_ty_for_fn(mut ctx_env, ctx_env.fns[fn_idx.to_u64()])
+                                let ret_ty = ctx_env.fns[fn_idx.to_u64()].ret_type
+                                let outcome_ty = make_outcome_ty(mut ctx_env, ret_ty, err_ty)
+                                let pnames: Vec<str> = clone_str_vec_ad(ctx_env.fns[fn_idx.to_u64()].param_names.view_of())
+                                let ptypes: Vec<taut_typecheck.TypeId> = Vec.with_capacity(ctx_env.fns[fn_idx.to_u64()].param_types.len())
+                                let pti: u64 = 0u64
+                                while pti < ctx_env.fns[fn_idx.to_u64()].param_types.len() {
+                                    ptypes.push(ctx_env.fns[fn_idx.to_u64()].param_types[pti])
+                                    pti = pti + 1u64
+                                }
+                                let ctx = VcCtx {
+                                    enc: SmtTypeEncoder.new(),
+                                    tenv: ctx_env,
+                                    mod_idx: new_mi.to_u32(),
+                                    ast: new_asts[new_ast_idx].clone(),
+                                    report: new_tc.reports[new_mi].clone(),
+                                    all_asts: Vec.new(),
+                                    all_reports: Vec.new(),
+                                    path_to_ast: std.Map.new(),
+                                    opts: clone_verify_options(opts),
+                                    fn_info_idx: fn_idx,
+                                    fn_name: nf.name.clone(),
+                                    outcome_ty,
+                                    ok_ty: ret_ty,
+                                    err_ty,
+                                    has_fails: false,
+                                    self_expr: smt_sym(mut SmtPool.new(), "self"),
+                                    self_ty: taut_typecheck.TY_ERROR,
+                                    locals: Vec.new(),
+                                    path_conds: Vec.new(),
+                                    base_decls: Vec.new(),
+                                    base_assums: Vec.new(),
+                                    extra_axioms: Vec.new(),
+                                    pending_vcs: Vec.new(),
+                                    sum_entries: Vec.new(),
+                                    count_entries: Vec.new(),
+                                    all_entries: Vec.new(),
+                                    contains_entries: Vec.new(),
+                                    uf_decls: std.Set.new(),
+                                    let_counter: 0u32,
+                                    vc_counter: 0u32,
+                                    in_contract: false,
+                                    in_requires: false,
+                                    in_ensures: false,
+                                    cur_decreases_expr: taut_syntax.NO_ID,
+                                    cur_decreases_init: smt_sym(mut SmtPool.new(), "0"),
+                                    cur_decreases_ty: taut_typecheck.TY_INT,
+                                    has_decreases: false,
+                                    inline_depth: 0u32,
+                                    cur_fn_uses_assume: false,
+                                    unverified_deps: Vec.new(),
+                                    assumed_deps: Vec.new(),
+                                    param_names: pnames,
+                                    param_types: ptypes,
+                                    use_octagon: false,
+                                    oct: Octagon.new(1u32),
+                                    oct_vars: std.Map.new(),
+                                    oct_next_var: 0u32,
+                                    oct_max_vars: 1u32,
+                                }
+                                let pi: u64 = 0u64
+                                while pi < ctx.param_names.len() {
+                                    let psym = "p_${smt_safe_id(ctx.param_names[pi])}"
+                                    let psort = ctx.enc.sort_of(ctx.tenv, ctx.param_types[pi])
+                                    ctx.base_decls.push(smt_declare_const(psym, psort))
+                                    let pe = smt_sym(mut ctx.enc.pool, psym)
+                                    push_local(mut ctx, ctx.param_names[pi], pe, ctx.param_types[pi])
+                                    let pinvs: Vec<SmtExpr> = Vec.new()
+                                    emit_type_invariants(mut ctx, ctx.param_types[pi], pe, 0u32, mut pinvs)
+                                    let ii: u64 = 0u64
+                                    while ii < pinvs.len() { ctx.base_assums.push(pinvs[ii]); ii = ii + 1u64 }
+                                    pi = pi + 1u64
+                                }
+                                let os = ctx.enc.sort_of(ctx.tenv, ctx.outcome_ty)
+                                ctx.base_decls.push(smt_declare_const("__diff_out", os))
+                                let out_e = smt_sym(mut ctx.enc.pool, "__diff_out")
+                                let out_invs: Vec<SmtExpr> = Vec.new()
+                                emit_type_invariants(mut ctx, ctx.outcome_ty, out_e, 0u32, mut out_invs)
+
+                                // Lower `old` strictly against `old_tc.env`, `new` strictly against `new_tc.env`
+                                let old_env_copy = old_tc.env.clone()
+                                let new_env_copy = ctx.tenv.clone()
+                                let (p_old, q_old, ret_old_env) = lower_fn_contract_pair(
+                                    mut ctx, move old_env_copy, old_mi.to_u32(), old_asts[old_ast_idx].clone(), old_tc.reports[old_mi].clone(), old_fd, out_e, ctx.outcome_ty,
+                                )
+                                old_tc.env = ret_old_env
+                                let (p_new, q_new, ret_new_env) = lower_fn_contract_pair(
+                                    mut ctx, move new_env_copy, new_mi.to_u32(), new_asts[new_ast_idx].clone(), new_tc.reports[new_mi].clone(), new_fd, out_e, ctx.outcome_ty,
+                                )
+                                let _ = ret_new_env
+
+                                let n_o2n = smt_and2(mut ctx.enc.pool, p_old, smt_not(mut ctx.enc.pool, p_new))
+                                let n_n2o = smt_and2(mut ctx.enc.pool, p_new, smt_not(mut ctx.enc.pool, p_old))
+                                let r_o2n = Z3Session.check(mut sess, Z3Query {
+                                    id: "${nm.module_name}.${nf.name}:pre_old_to_new",
+                                    smt_body: build_current_smt_body(mut ctx, n_o2n),
+                                    want_model: false, rlimit: opts.rlimit,
+                                })
+                                let r_n2o = Z3Session.check(mut sess, Z3Query {
+                                    id: "${nm.module_name}.${nf.name}:pre_new_to_old",
+                                    smt_body: build_current_smt_body(mut ctx, n_n2o),
+                                    want_model: false, rlimit: opts.rlimit,
+                                })
+                                pre_rel = classify_mutual_entail(r_o2n.status, r_n2o.status)
+                                match pre_rel {
+                                    EntailRelation.Equivalent => {},
+                                    EntailRelation.WidenedOrWeakened => push_reason(mut rs, BlockReason.DomainWidened),
+                                    EntailRelation.TightenedOrStrengthened => push_reason(mut rs, BlockReason.Strengthened),
+                                    EntailRelation.Incomparable => push_reason(mut rs, BlockReason.Incomparable),
+                                    EntailRelation.Unknown => push_reason(mut rs, BlockReason.Unknown),
+                                }
+
+                                let o_conj = smt_and(mut ctx.enc.pool, out_invs.view_of())
+                                let ctx_guard = smt_and2(mut ctx.enc.pool, p_old, o_conj)
+                                let q_o2n_neg = smt_and2(mut ctx.enc.pool, ctx_guard, smt_and2(mut ctx.enc.pool, q_old, smt_not(mut ctx.enc.pool, q_new)))
+                                let q_n2o_neg = smt_and2(mut ctx.enc.pool, ctx_guard, smt_and2(mut ctx.enc.pool, q_new, smt_not(mut ctx.enc.pool, q_old)))
+                                let qr_o2n = Z3Session.check(mut sess, Z3Query {
+                                    id: "${nm.module_name}.${nf.name}:post_old_to_new",
+                                    smt_body: build_current_smt_body(mut ctx, q_o2n_neg),
+                                    want_model: false, rlimit: opts.rlimit,
+                                })
+                                let qr_n2o = Z3Session.check(mut sess, Z3Query {
+                                    id: "${nm.module_name}.${nf.name}:post_new_to_old",
+                                    smt_body: build_current_smt_body(mut ctx, q_n2o_neg),
+                                    want_model: false, rlimit: opts.rlimit,
+                                })
+                                post_rel = classify_mutual_entail(qr_o2n.status, qr_n2o.status)
+                                match post_rel {
+                                    EntailRelation.Equivalent => {},
+                                    EntailRelation.WidenedOrWeakened => push_reason(mut rs, BlockReason.Weakened),
+                                    EntailRelation.TightenedOrStrengthened => push_reason(mut rs, BlockReason.Strengthened),
+                                    EntailRelation.Incomparable => push_reason(mut rs, BlockReason.Incomparable),
+                                    EntailRelation.Unknown => push_reason(mut rs, BlockReason.Unknown),
+                                }
+                            }
+
+                            let approved = rs.len() == 0u64 && (pre_rel is EntailRelation.Equivalent) && (post_rel is EntailRelation.Equivalent)
+                            if !approved { all_ok = false }
+                            let summary = if approved {
+                                "[AUTO-APPROVED] ${nm.module_name}.${nf.name}: Equivalent (Complete Proved L3)"
+                            } else {
+                                let sb = std.bytes.Bytes.new()
+                                sb.push_str("[BLOCKED] ${nm.module_name}.${nf.name}: ")
+                                let bi: u64 = 0u64
+                                while bi < rs.len() {
+                                    if bi > 0u64 { sb.push_str(", ") }
+                                    sb.push_str(BlockReason.as_str(rs[bi]))
+                                    bi = bi + 1u64
+                                }
+                                try { std.bytes.Bytes.into_str(move sb)? } catch { std.Malformed { .. } => "[BLOCKED]" }
+                            }
+                            reports.push(FunctionDiffReport {
+                                module_name: nm.module_name.clone(), fn_name: nf.name.clone(), approved,
+                                block_reasons: rs, pre_relation: pre_rel, post_relation: post_rel,
+                                summary, total_duration_ms: (std.sys.Clock.now() - ft0) / 1000000u64,
+                            })
+                        },
+                    }
+                    nfi = nfi + 1u64
+                }
+
+                // Removed functions in this module
+                let ofi2: u64 = 0u64
+                while ofi2 < om.functions.len() {
+                    let of2 = om.functions[ofi2]
+                    if find_fn_in_mod_lock(nm, of2.name) is Option.None {
+                        let rs: Vec<BlockReason> = Vec.new()
+                        rs.push(BlockReason.FunctionRemoved)
+                        all_ok = false
+                        reports.push(FunctionDiffReport {
+                            module_name: om.module_name.clone(), fn_name: of2.name.clone(), approved: false,
+                            block_reasons: rs, pre_relation: EntailRelation.Unknown, post_relation: EntailRelation.Unknown,
+                            summary: "[BLOCKED] FunctionRemoved", total_duration_ms: 0u64,
+                        })
+                    }
+                    ofi2 = ofi2 + 1u64
+                }
+            },
+        }
+        nm_i = nm_i + 1u64
+    }
+
+    // Completely removed modules
+    let om_r: u64 = 0u64
+    while om_r < old_lf.modules.len() {
+        let om2 = old_lf.modules[om_r]
+        if find_mod_in_lock(new_lf, om2.module_name) is Option.None {
+            all_ok = false
+            if om2.functions.len() == 0u64 {
+                let rs: Vec<BlockReason> = Vec.new()
+                rs.push(BlockReason.FunctionRemoved)
+                reports.push(FunctionDiffReport {
+                    module_name: om2.module_name.clone(), fn_name: "<module>", approved: false,
+                    block_reasons: rs, pre_relation: EntailRelation.Unknown, post_relation: EntailRelation.Unknown,
+                    summary: "[BLOCKED] ModuleRemoved", total_duration_ms: 0u64,
+                })
+            } else {
+                let ofi3: u64 = 0u64
+                while ofi3 < om2.functions.len() {
+                    let rs: Vec<BlockReason> = Vec.new()
+                    rs.push(BlockReason.FunctionRemoved)
+                    reports.push(FunctionDiffReport {
+                        module_name: om2.module_name.clone(), fn_name: om2.functions[ofi3].name.clone(), approved: false,
+                        block_reasons: rs, pre_relation: EntailRelation.Unknown, post_relation: EntailRelation.Unknown,
+                        summary: "[BLOCKED] FunctionRemoved", total_duration_ms: 0u64,
+                    })
+                    ofi3 = ofi3 + 1u64
+                }
+            }
+        }
+        om_r = om_r + 1u64
+    }
+
+    Z3Session.close(move sess)
+    ProgramDiffReport {
+        approved: all_ok,
+        functions: reports,
+        total_duration_ms: (std.sys.Clock.now() - t0) / 1000000u64,
+    }
+}
+
+priv fn classify_mutual_entail(old_to_new: Z3SatStatus, new_to_old: Z3SatStatus) -> EntailRelation {
+    if (old_to_new is Z3SatStatus.Unsat) && (new_to_old is Z3SatStatus.Unsat) {
+        return EntailRelation.Equivalent
+    }
+    if (old_to_new is Z3SatStatus.Unsat) && (new_to_old is Z3SatStatus.Sat) {
+        // new is strictly weaker than old (allows more inputs/outputs)
+        return EntailRelation.WidenedOrWeakened
+    }
+    if (old_to_new is Z3SatStatus.Sat) && (new_to_old is Z3SatStatus.Unsat) {
+        // new is strictly stronger/tighter than old
+        return EntailRelation.TightenedOrStrengthened
+    }
+    if (old_to_new is Z3SatStatus.Sat) && (new_to_old is Z3SatStatus.Sat) {
+        return EntailRelation.Incomparable
+    }
+    EntailRelation.Unknown
+}
+
+priv fn clone_str_vec_ad(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() { out.push(xs[i].clone()); i = i + 1u64 }
+    out
+}
+
+priv fn clone_mod_vrep(rep: ModuleVerifyReport) -> ModuleVerifyReport {
+    let fns: Vec<FnVerifyReport> = Vec.with_capacity(rep.functions.len())
+    let i: u64 = 0u64
+    while i < rep.functions.len() {
+        let f = rep.functions[i]
+        fns.push(FnVerifyReport {
+            module_name: f.module_name.clone(),
+            fn_name: f.fn_name.clone(),
+            level: f.level.clone(),
+            status: f.status,
+            vcs: Vec.new(),
+            vacuity: CheckReport { passed: f.vacuity.passed, z3_status: f.vacuity.z3_status, duration_ms: f.vacuity.duration_ms, message: f.vacuity.message.clone(), model: std.Map.new(), has_model: false },
+            ok_reachable: CheckReport { passed: f.ok_reachable.passed, z3_status: f.ok_reachable.z3_status, duration_ms: f.ok_reachable.duration_ms, message: f.ok_reachable.message.clone(), model: std.Map.new(), has_model: false },
+            inhabitation: CheckReport { passed: f.inhabitation.passed, z3_status: f.inhabitation.z3_status, duration_ms: f.inhabitation.duration_ms, message: f.inhabitation.message.clone(), model: std.Map.new(), has_model: false },
+            determinacy: DeterminacyReport {
+                status: f.determinacy.status, is_complete_attr: f.determinacy.is_complete_attr,
+                z3_status: f.determinacy.z3_status, duration_ms: f.determinacy.duration_ms,
+                differences: clone_str_vec_ad(f.determinacy.differences.view_of()),
+                unspecified_fields: clone_str_vec_ad(f.determinacy.unspecified_fields.view_of()),
+                has_model: false, raw_model: "", message: f.determinacy.message.clone(),
+            },
+            spec_mirrors_body: SpecMirrorsBodyReport {
+                mirrors_body: f.spec_mirrors_body.mirrors_body,
+                matching_ensures_indices: Vec.new(),
+                has_independent_ensures: f.spec_mirrors_body.has_independent_ensures,
+            },
+            unverified_deps: clone_str_vec_ad(f.unverified_deps.view_of()),
+            assumed_deps: clone_str_vec_ad(f.assumed_deps.view_of()),
+            modular_spec_gaps: clone_str_vec_ad(f.modular_spec_gaps.view_of()),
+            total_duration_ms: f.total_duration_ms,
+        })
+        i = i + 1u64
+    }
+    ModuleVerifyReport {
+        module_name: rep.module_name.clone(),
+        level: rep.level.clone(),
+        all_proved: rep.all_proved,
+        z3_version: rep.z3_version.clone(),
+        functions: fns,
+        total_duration_ms: rep.total_duration_ms,
+    }
+}
+
+pub fn dump_semantic_diff_json(diff: ProgramDiffReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"verdict\":")
+    push_json_str(mut out, if diff.approved { "AUTO-APPROVED" } else { "BLOCKED" })
+    out.push_str(",\"totalDurationMs\":")
+    push_json_u64(mut out, diff.total_duration_ms)
+    out.push_str(",\"functions\":[")
+    let i: u64 = 0u64
+    while i < diff.functions.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let f = diff.functions[i]
+        out.push_str("{\"module\":")
+        push_json_str(mut out, f.module_name)
+        out.push_str(",\"fnName\":")
+        push_json_str(mut out, f.fn_name)
+        out.push_str(",\"verdict\":")
+        push_json_str(mut out, if f.approved { "AUTO-APPROVED" } else { "BLOCKED" })
+        out.push_str(",\"preconditionRelation\":")
+        push_json_str(mut out, EntailRelation.as_str(f.pre_relation))
+        out.push_str(",\"postconditionRelation\":")
+        push_json_str(mut out, EntailRelation.as_str(f.post_relation))
+        out.push_str(",\"blockReasons\":[")
+        let bi: u64 = 0u64
+        while bi < f.block_reasons.len() {
+            if bi > 0u64 { out.push_byte(44u8) }
+            push_json_str(mut out, BlockReason.as_str(f.block_reasons[bi]))
+            bi = bi + 1u64
+        }
+        out.push_str("],\"summary\":")
+        push_json_str(mut out, f.summary)
+        out.push_byte(125u8)
+        i = i + 1u64
+    }
+    out.push_str("]}")
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{}" }
+}
