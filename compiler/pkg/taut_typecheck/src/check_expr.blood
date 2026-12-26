@@ -413,6 +413,10 @@ fn check_dec_lit(
                     ctx.diag("ScaleMismatch", sp, "Decimal literal '${raw}' has scale ${scale}, expected Decimal53(${es})")
                     return expected
                 }
+                if !taut_base.BigInt.fits_int53(v) {
+                    ctx.diag("InvalidLiteralBounds", sp, "Decimal53 literal '${raw}' exceeds 53-bit range")
+                }
+                return expected
             },
             TypeKind.DecimalBig { scale: es } => {
                 if es == scale { return expected }
@@ -422,10 +426,8 @@ fn check_dec_lit(
             _ => {},
         }
     }
-    if scale >= 1u8 && scale <= 6u8 {
-        if !taut_base.BigInt.fits_int53(v) {
-            ctx.diag("InvalidLiteralBounds", sp, "Decimal53 literal '${raw}' exceeds 53-bit range")
-        }
+    // Unannotated >53-bit decimal literals promote to DecimalBig (matching Phase 0A `typecheck.ts:3911-3914`, `C78-6b`).
+    if scale >= 1u8 && scale <= 6u8 && taut_base.BigInt.fits_int53(v) {
         ctx.env.pool.mk_decimal53(scale)
     } else {
         ctx.env.pool.mk_decimal_big(scale)
@@ -822,6 +824,7 @@ fn is_numeric_literal_expr(ast: taut_syntax.Ast, eid: u32) -> bool {
     match ast.exprs[eid.to_u64()].kind {
         taut_syntax.ExprKind.IntLit { raw: _ } => true,
         taut_syntax.ExprKind.DecLit { raw: _ } => true,
+        taut_syntax.ExprKind.FloatLit { raw: _ } => true,
         taut_syntax.ExprKind.Paren { inner } => is_numeric_literal_expr(ast, inner),
         taut_syntax.ExprKind.Unary { op, operand } => {
             op == taut_syntax.UnOp.Neg && is_numeric_literal_expr(ast, operand)
@@ -834,6 +837,7 @@ fn is_literal_expr(ast: taut_syntax.Ast, eid: u32) -> bool {
     match ast.exprs[eid.to_u64()].kind {
         taut_syntax.ExprKind.IntLit { raw: _ } => true,
         taut_syntax.ExprKind.DecLit { raw: _ } => true,
+        taut_syntax.ExprKind.FloatLit { raw: _ } => true,
         taut_syntax.ExprKind.Paren { inner } => is_literal_expr(ast, inner),
         taut_syntax.ExprKind.If { cond: _, then_blk, else_expr } => {
             else_expr != taut_syntax.NO_ID && is_literal_expr(ast, then_blk) && is_literal_expr(ast, else_expr)
@@ -1113,7 +1117,11 @@ fn check_binary_expr(
     let right_is_lit: bool = if is_cmp { is_cmp_literal_expr(ctx.ast, right) } else { is_literal_expr(ctx.ast, right) }
     let rt_hint: TypeId = if is_cmp && right_is_lit {
         if left_is_lit {
-            TypeId { raw: NO_TYPE }
+            match ctx.env.pool.kind(lt) {
+                TypeKind.Decimal53 { .. } => lt,
+                TypeKind.DecimalBig { .. } => lt,
+                _ => TypeId { raw: NO_TYPE },
+            }
         } else {
             match ctx.env.pool.kind(lt) {
                 TypeKind.Domain { def, unnarrowed: _ } => ctx.env.pool.mk_domain(def, true),
@@ -1696,7 +1704,8 @@ fn check_record_lit(
             },
         }
     }
-    let has_exp_rec: bool = expected.raw != NO_TYPE && !ty_has_unnarrowed_dom(ctx.env.pool, expected) && (ctx.env.pool.kind(expected) is TypeKind.Record { .. })
+    // Preserve record shape even when fields contain `D~` so `{ x: 5 }` gets `D~` per field (`Astra #6`).
+    let has_exp_rec: bool = expected.raw != NO_TYPE && (ctx.env.pool.kind(expected) is TypeKind.Record { .. })
     let seen_syms: std.Set<u32> = std.Set.new()
     let i: u32 = 0u32
     while i < fields.len {
@@ -1719,8 +1728,14 @@ fn check_record_lit(
                 _ => {},
             }
         }
+        let seen_op_rf: std.Set<u32> = std.Set.new()
+        let fhint_eff: TypeId = if fhint.raw != NO_TYPE && rec_hint_only && !ty_contains_opaque(ctx.env.pool, fhint, mut seen_op_rf) {
+            unnarrow_hint_ty(mut ctx.env.pool, fhint)
+        } else {
+            fhint
+        }
         ctx.hint_only = rec_hint_only
-        let fty: TypeId = check_expr(mut ctx, fi.value, fhint)
+        let fty: TypeId = check_expr(mut ctx, fi.value, fhint_eff)
         ctx.hint_only = false
         if !rec_hint_only && fhint.raw != NO_TYPE && fty.raw != fhint.raw && !contains_infer_var(ctx.env.pool, fhint) {
             if (ctx.env.pool.kind(fhint) is TypeKind.Opaque { .. }) || (ctx.env.pool.kind(fty) is TypeKind.Opaque { .. }) {
@@ -1878,7 +1893,8 @@ fn check_struct_lit(
                 if sh_sp.raw != fhint.raw && !contains_infer_var(ctx.env.pool, sh_sp) { sh_sp } else { TypeId { raw: NO_TYPE } }
             } else if has_fvar && has_exp_subst {
                 let sh: TypeId = substitute_ty(mut ctx.env.pool, fhint, exp_subst)
-                if sh.raw != fhint.raw && !contains_infer_var(ctx.env.pool, sh) { sh } else { TypeId { raw: NO_TYPE } }
+                let seen_op_shv: std.Set<u32> = std.Set.new()
+                if sh.raw != fhint.raw && (!contains_infer_var(ctx.env.pool, sh) || (st_hint_only && !ty_contains_opaque(ctx.env.pool, sh, mut seen_op_shv))) { sh } else { TypeId { raw: NO_TYPE } }
             } else if has_fvar {
                 TypeId { raw: NO_TYPE }
             } else {
@@ -1913,8 +1929,7 @@ fn check_struct_lit(
                 ctx.hint_only = true
             }
             let s_raw_hint: TypeId = if f_lam_hint.raw != NO_TYPE { f_lam_hint } else if f_sub_hint.raw != NO_TYPE { f_sub_hint } else { f_exp_hint }
-            let seen_op_sh: std.Set<u32> = std.Set.new()
-            let s_eff_hint: TypeId = if st_hint_only && s_raw_hint.raw != NO_TYPE && !ty_contains_opaque(ctx.env.pool, s_raw_hint, mut seen_op_sh) {
+            let s_eff_hint: TypeId = if st_hint_only && s_raw_hint.raw != NO_TYPE {
                 unnarrow_hint_ty(mut ctx.env.pool, s_raw_hint)
             } else {
                 s_raw_hint
@@ -1928,7 +1943,7 @@ fn check_struct_lit(
             st_field_tys.push(got)
             st_field_pats.push(fhint)
             st_field_spans.push(fi.span)
-            let use_ctx_s: bool = (!st_hint_only || !ty_has_type_var(ctx.env.pool, sub_before_s)) && f_exp_hint.raw != NO_TYPE
+            let use_ctx_s: bool = (!st_hint_only || !ty_has_type_var(ctx.env.pool, sub_before_s)) && f_exp_hint.raw != NO_TYPE && !contains_infer_var(ctx.env.pool, f_exp_hint)
             st_field_used_ctx.push(use_ctx_s)
             st_field_deferred.push(false)
             if fhint.raw != NO_TYPE {
@@ -1950,7 +1965,8 @@ fn check_struct_lit(
                         }
                         let prior_x_s: TypeId = substitute_ty(mut ctx.env.pool, fhint, st_subst)
                         if prior_x_s.raw != fhint.raw {
-                            if has_exp_subst && ok_assign_s && ty_has_unnarrowed_dom(ctx.env.pool, f_exp_hint) && ty_contains_fn_with_payloads(ctx.env, fhint) {
+                            let is_lam_s: bool = ctx.ast.exprs[unwrap_paren_expr(ctx.ast, fi.value).to_u64()].kind is taut_syntax.ExprKind.Lambda { .. }
+                            if has_exp_subst && ok_assign_s && ty_has_unnarrowed_dom(ctx.env.pool, f_exp_hint) && (ctx.env.pool.kind(fhint) is TypeKind.Fn { .. }) && is_lam_s {
                                 let _ = unify_generic(mut ctx.env.pool, fhint, unify_tgt_s, mut st_subst, true)
                             } else {
                                 let _ = unify_ctor_prior_and_assign(mut ctx, fhint, got, mut st_subst, fi.span, "ctor_prior")
@@ -2152,8 +2168,7 @@ fn check_struct_lit(
                         ctx.hint_only = true
                     }
                     let ar_raw_hint: TypeId = if f_lam_hint_ar.raw != NO_TYPE { f_lam_hint_ar } else if f_sub_hint_ar.raw != NO_TYPE { f_sub_hint_ar } else { f_exp_hint }
-                    let seen_op_arh: std.Set<u32> = std.Set.new()
-                    let ar_eff_hint: TypeId = if st_hint_only && ar_raw_hint.raw != NO_TYPE && !ty_contains_opaque(ctx.env.pool, ar_raw_hint, mut seen_op_arh) {
+                    let ar_eff_hint: TypeId = if st_hint_only && is_v && ar_raw_hint.raw != NO_TYPE {
                         unnarrow_hint_ty(mut ctx.env.pool, ar_raw_hint)
                     } else {
                         ar_raw_hint
@@ -2184,7 +2199,8 @@ fn check_struct_lit(
                             }
                             let prior_x_ar: TypeId = substitute_ty(mut ctx.env.pool, fhint, st_subst)
                             if prior_x_ar.raw != fhint.raw {
-                                if has_exp_subst && ok_assign_ar && ty_has_unnarrowed_dom(ctx.env.pool, f_exp_hint) && ty_contains_fn_with_payloads(ctx.env, fhint) {
+                                let is_lam_ar: bool = ctx.ast.exprs[unwrap_paren_expr(ctx.ast, fi.value).to_u64()].kind is taut_syntax.ExprKind.Lambda { .. }
+                                if has_exp_subst && ok_assign_ar && ty_has_unnarrowed_dom(ctx.env.pool, f_exp_hint) && (ctx.env.pool.kind(fhint) is TypeKind.Fn { .. }) && is_lam_ar {
                                     let _ = unify_generic(mut ctx.env.pool, fhint, unify_tgt_ar, mut st_subst, true)
                                 } else {
                                     let _ = unify_ctor_prior_and_assign(mut ctx, fhint, got, mut st_subst, fi.span, "ctor_prior")
@@ -3482,19 +3498,9 @@ fn unnarrow_hint_rec(mut pool: TypePool, ty: TypeId, mut memo: std.Map<u32, u32>
             }
             if changed { pool.mk_struct(def, res.view_of()) } else { ty }
         },
-        TypeKind.Opaque { def, args } => {
-            let changed: bool = false
-            let res: Vec<TypeId> = Vec.with_capacity(args.len.to_u64())
-            let i: u32 = 0u32
-            while i < args.len {
-                let ai: TypeId = pool.id_at(args, i)
-                let ni: TypeId = unnarrow_hint_rec(mut pool, ai, mut memo)
-                if ni.raw != ai.raw { changed = true }
-                res.push(ni)
-                i = i + 1u32
-            }
-            if changed { pool.mk_opaque(def, res.view_of()) } else { ty }
-        },
+        // Do NOT recurse into `Opaque` args (keeps `FixedArg*` rejecting while unnarrowing
+        // sibling `Domain` leaves in mixed `(Pos, Q)` payloads, `C78-5`).
+        TypeKind.Opaque { .. } => ty,
         TypeKind.Secret { inner } => {
             let ni: TypeId = unnarrow_hint_rec(mut pool, inner, mut memo)
             if ni.raw == inner.raw { ty } else { pool.mk_secret(ni) }

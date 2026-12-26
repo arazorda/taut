@@ -705,10 +705,10 @@ pub export fn main(n: Int) -> Int
       return { family: "bare-pipe-domain-from-b20b", modName, src, args: [vInt(n)] };
     }
     case 32: {
-      // Piped lambdas into generic functions with opaque `Pos` returns (Opus C75 B21a)
-      const n = rng.pick([3, 5]);
-      const shape = rng.int(0, 4);
-      const b21h = `${hdr}pub opaque type Pos = Int\n  invariant self > 3\nfn wr(f: fn(Int) -> a) -> fn(Int) -> a = f\nfn wr2(f: fn(Int) -> a, k: Int) -> fn(Int) -> a = f\npub struct W(a) { f: fn(Int) -> a }\nfn wrmk(f: fn(Int) -> a) -> W(a) = W { f: f }\nfn wrarr(f: fn(Int) -> a) -> Array(fn(Int) -> a) = [f]\n`;
+      // Piped lambdas into generic functions with opaque `Pos` returns (Opus C75 B21a + Astra #1 + Neon C78-2)
+      const n = rng.pick([3, 5, 6]);
+      const shape = rng.int(0, 6);
+      const b21h = `${hdr}pub domain D = Int in 1..=10\npub opaque type Pos = Int\n  invariant self > 3\nfn wr(f: fn(Int) -> a) -> fn(Int) -> a = f\nfn wr2(f: fn(Int) -> a, k: Int) -> fn(Int) -> a = f\npub struct W(a) { f: fn(Int) -> a }\nfn wrmk(f: fn(Int) -> a) -> W(a) = W { f: f }\nfn wrarr(f: fn(Int) -> a) -> Array(fn(Int) -> a) = [f]\nfn chkd(g: fn(Int) -> D) -> Int\n  requires g(1) > 0\n  uses {} = 5\nfn chkp(g: fn(Int) -> Pos) -> Int\n  requires g(1) == g(1)\n  uses {} = 5\n`;
       const src = shape === 0
         ? `${b21h}pub export fn main(n: Int) -> Int uses {} = {\n  let g: fn(Int) -> Pos = (fn(z: Int) => n) |> wr\n  let i: Int = g(1)\n  i\n}\n`
         : shape === 1
@@ -717,7 +717,15 @@ pub export fn main(n: Int) -> Int
             ? `${b21h}pub export fn main(n: Int) -> Int uses {} = {\n  let w: W(Pos) = (fn(z: Int) => n) |> wrmk\n  let g = w.f\n  let i: Int = g(1)\n  i\n}\n`
             : shape === 3
               ? `${b21h}pub export fn main(n: Int) -> Int uses {} = {\n  let xs: Array(fn(Int) -> Pos) = (fn(z: Int) => n) |> wrarr\n  let g = Array.get(xs, 0)\n  let i: Int = g(1)\n  i\n}\n`
-              : `${b21h}fn mk(n: Int) -> fn(Int) -> Pos = (fn(z: Int) => n) |> wr\npub export fn main(n: Int) -> Int uses {} = {\n  let g = mk(n: n)\n  let i: Int = g(1)\n  i\n}\n`;
+              : shape === 4
+                ? `${b21h}fn mk(n: Int) -> fn(Int) -> Pos = (fn(z: Int) => n) |> wr\npub export fn main(n: Int) -> Int uses {} = {\n  let g = mk(n: n)\n  let i: Int = g(1)\n  i\n}\n`
+                : shape === 5
+                  ? (rng.bool()
+                    ? `${b21h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let g: fn(Int) -> D = (fn(z: Int) => q + q) |> wr\n  Array.len(Array.map([n], g))\n}\n`
+                    : `${b21h}pub export fn main(n: Int) -> Int uses {} = {\n  let g: fn(Int) -> Pos = (fn(z: Int) => n) |> wr\n  Array.len([n] |> Array.map(g))\n}\n`)
+                  : (rng.bool()
+                    ? `${b21h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let g: fn(Int) -> D = (fn(z: Int) => q + q) |> wr\n  chkd(g: g)\n}\n`
+                    : `${b21h}pub export fn main(n: Int) -> Int uses {} = {\n  let g: fn(Int) -> Pos = (fn(z: Int) => n) |> wr\n  chkp(g: g)\n}\n`);
       return { family: "pipe-lambda-opaque-ret-b21a", modName, src, args: [vInt(n)] };
     }
     case 33: {
@@ -756,10 +764,10 @@ pub export fn main(n: Int) -> Int
       return { family: "mixed-dom-generic-ctor-b22a", modName, src, args: [vInt(n)] };
     }
     case 35: {
-      // Generic calls with compound tuple/array/record args and expected `Op(Q)` / `Array(D)` / CBV eval order (Opus C77 B23a)
+      // Generic calls with compound tuple/array/record/if/block/match/try/ctor/struct args (Opus C77 B23a + C78 B24a/B24b)
       const n = rng.pick([3, 6]);
-      const shape = rng.int(0, 4);
-      const b23h = `${hdr}pub domain D = Int in 0..=10\npub opaque type B = Int\n  invariant self >= 0\npub opaque type Op(a) = (a, Int)\nfn hd(p: (a, Int)) -> (a, Int) = p\nfn hd2(p: (a, Int), k: Int) -> (a, Int) = p\nfn pick(x: Array(a), y: Array(a)) -> Array(a) = x\nfn id(v: a) -> a = v\n`;
+      const shape = rng.int(0, 9);
+      const b23h = `${hdr}pub domain D = Int in 0..=10\npub opaque type B = Int\n  invariant self >= 0\npub opaque type Op(a) = (a, Int)\npub type A(a) = | AT(a)\npub type AM = | AR { v: (D, Int) }\npub struct RC { v: (D, Int) }\nfn hd(p: (a, Int)) -> (a, Int) = p\nfn hd2(p: (a, Int), k: Int) -> (a, Int) = p\nfn pick(x: Array(a), y: Array(a)) -> Array(a) = x\nfn id(v: a) -> a = v\n`;
       const src = shape === 0
         ? `${b23h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let v: Op(D) = hd(p: (q + q, 1))\n  let t: (D, Int) = v\n  t.1\n}\n`
         : shape === 1
@@ -768,7 +776,17 @@ pub export fn main(n: Int) -> Int
             ? `${b23h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let v: Array(D) = pick(x: [q], y: [11])\n  Array.len(v)\n}\n`
             : shape === 3
               ? `${b23h}pub export fn main(n: Int) -> Int uses {} = {\n  let b: B = 1\n  let y: (D, B, Int) = id(v: (11, b, 1 / (n - n)))\n  y.2\n}\n`
-              : `${b23h}pub export fn main(n: Int) -> Int uses {} = {\n  let y: { a: D, b: Int } = id(v: { a: 11, b: 1 / (n - n) })\n  y.b\n}\n`;
+              : shape === 4
+                ? `${b23h}pub export fn main(n: Int) -> Int uses {} = {\n  let y: { a: D, b: Int } = id(v: { a: 11, b: 1 / (n - n) })\n  y.b\n}\n`
+                : shape === 5
+                  ? `${b23h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let z: A((D, Int)) = AT((q + q, 1 / (n - n)))\n  1\n}\n`
+                  : shape === 6
+                    ? `${b23h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let z = AR { v: (q + q, 1 / (n - n)) }\n  1\n}\n`
+                    : shape === 7
+                      ? `${b23h}pub export fn main(n: Int) -> Int uses {} = {\n  let y: (D, Int) = id(v: if n > 0 { (11, 1 / (n - n)) } else { (1, 1) })\n  y.1\n}\n`
+                      : shape === 8
+                        ? `${b23h}pub export fn main(n: Int) -> Int uses {} = {\n  let y: (D, Int) = id(v: { let k = n - n\n    match n { 3 => (11, 1 / k), _ => (1, 1), } })\n  y.1\n}\n`
+                        : `${b23h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let y = RC { v: (q + q, 1 / (n - n)) }\n  1\n}\n`;
       return { family: "gen-compound-b23a", modName, src, args: [vInt(n)] };
     }
     default: {

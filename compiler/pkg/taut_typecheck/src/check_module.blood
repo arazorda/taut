@@ -1264,167 +1264,246 @@ fn fn_slot_compatible(env: TypeEnv, pool: TypePool, exp: TypeId, act: TypeId) ->
 
 fn fn_slot_compatible_dir(env: TypeEnv, pool: TypePool, exp: TypeId, act: TypeId, contra: bool, invariant: bool) -> bool {
     if exp.raw == act.raw { return true }
+    let memo: std.Map<u64, bool> = std.Map.new()
+    fn_slot_compatible_memo(env, pool, exp, act, contra, invariant, mut memo)
+}
+
+fn fn_slot_compatible_memo(
+    env: TypeEnv,
+    pool: TypePool,
+    exp: TypeId,
+    act: TypeId,
+    contra: bool,
+    invariant: bool,
+    mut memo: std.Map<u64, bool>,
+) -> bool {
+    if exp.raw == act.raw { return true }
+    let flags: u64 = (if contra { 1u64 } else { 0u64 }) | (if invariant { 2u64 } else { 0u64 })
+    let key: u64 = (exp.raw.to_u64() * 2147483648u64 + act.raw.to_u64()) * 4u64 + flags
+    match memo.get_view(key) {
+        Option.Some(cv) => return cv.to_owned(),
+        Option.None => {},
+    }
     let ke: TypeKind = pool.kind(exp)
     let ka: TypeKind = pool.kind(act)
+    let res: bool = false
+    let decided: bool = false
     match ke {
-        TypeKind.TypeVar { id: _, is_infer } => { if is_infer { return true } },
+        TypeKind.TypeVar { id: _, is_infer } => { if is_infer { res = true; decided = true } },
         TypeKind.Domain { def: ed, unnarrowed: eu } => {
             match ka {
                 TypeKind.Domain { def: ad, unnarrowed: au } => {
-                    if ed.raw != ad.raw { return false }
-                    if eu == au { return true }
-                    if invariant { return false }
-                    // Allow widening `D -> D~` (covariant: `!au && eu`; contravariant: `!eu && au`);
-                    // reject deferred narrowing `D~ -> D`.
-                    return if contra { !eu && au } else { !au && eu }
+                    res = if ed.raw != ad.raw {
+                        false
+                    } else if eu == au {
+                        true
+                    } else if invariant {
+                        false
+                    } else if contra {
+                        !eu && au
+                    } else {
+                        !au && eu
+                    }
+                    decided = true
                 },
-                _ => return false,
+                _ => { res = false; decided = true },
             }
         },
         TypeKind.ArrayBuilder { elem: ee, reg: _ } => {
             match ka {
-                TypeKind.ArrayBuilder { elem: ae, reg: _ } => return fn_slot_compatible_dir(env, pool, ee, ae, false, true),
-                _ => return false,
+                TypeKind.ArrayBuilder { elem: ae, reg: _ } => {
+                    res = fn_slot_compatible_memo(env, pool, ee, ae, false, true, mut memo)
+                    decided = true
+                },
+                _ => { res = false; decided = true },
             }
         },
         TypeKind.Tuple { elems: ee } => {
             match ka {
                 TypeKind.Tuple { elems: ae } => {
-                    if ee.len != ae.len { return false }
-                    let i: u32 = 0u32
-                    while i < ee.len {
-                        if !fn_slot_compatible_dir(env, pool, pool.id_at(ee, i), pool.id_at(ae, i), contra, invariant) { return false }
-                        i = i + 1u32
+                    if ee.len != ae.len {
+                        res = false
+                    } else {
+                        let ok_t: bool = true
+                        let i: u32 = 0u32
+                        while i < ee.len {
+                            if !fn_slot_compatible_memo(env, pool, pool.id_at(ee, i), pool.id_at(ae, i), contra, invariant, mut memo) {
+                                ok_t = false
+                                break
+                            }
+                            i = i + 1u32
+                        }
+                        res = ok_t
                     }
-                    return true
+                    decided = true
                 },
-                _ => return false,
+                _ => { res = false; decided = true },
             }
         },
         TypeKind.Array { elem: ee } => {
             match ka {
-                TypeKind.Array { elem: ae } => return fn_slot_compatible_dir(env, pool, ee, ae, contra, invariant),
-                _ => return false,
+                TypeKind.Array { elem: ae } => {
+                    res = fn_slot_compatible_memo(env, pool, ee, ae, contra, invariant, mut memo)
+                    decided = true
+                },
+                _ => { res = false; decided = true },
             }
         },
         TypeKind.Record { fields: ef } => {
             match ka {
                 TypeKind.Record { fields: af } => {
-                    if ef.len != af.len { return false }
-                    let i: u32 = 0u32
-                    while i < ef.len {
-                        let efi: FieldEntry = pool.field_at(ef, i)
-                        let matched: bool = false
-                        let j: u32 = 0u32
-                        while j < af.len {
-                            let afj: FieldEntry = pool.field_at(af, j)
-                            if afj.name.raw == efi.name.raw {
-                                if !fn_slot_compatible_dir(env, pool, efi.ty, afj.ty, contra, invariant) { return false }
-                                matched = true
-                                break
+                    if ef.len != af.len {
+                        res = false
+                    } else {
+                        let ok_r: bool = true
+                        let i: u32 = 0u32
+                        while i < ef.len {
+                            let efi: FieldEntry = pool.field_at(ef, i)
+                            let matched: bool = false
+                            let j: u32 = 0u32
+                            while j < af.len {
+                                let afj: FieldEntry = pool.field_at(af, j)
+                                if afj.name.raw == efi.name.raw {
+                                    if !fn_slot_compatible_memo(env, pool, efi.ty, afj.ty, contra, invariant, mut memo) {
+                                        ok_r = false
+                                    }
+                                    matched = true
+                                    break
+                                }
+                                j = j + 1u32
                             }
-                            j = j + 1u32
+                            if !matched || !ok_r { ok_r = false; break }
+                            i = i + 1u32
                         }
-                        if !matched { return false }
-                        i = i + 1u32
+                        res = ok_r
                     }
-                    return true
+                    decided = true
                 },
-                _ => return false,
+                _ => { res = false; decided = true },
             }
         },
         TypeKind.Struct { def: ed, args: ea } => {
             match ka {
                 TypeKind.Struct { def: ad, args: aa } => {
-                    if ed.raw != ad.raw || ea.len != aa.len { return false }
-                    let i: u32 = 0u32
-                    while i < ea.len {
-                        let vkind: u8 = compute_param_variance(env, true, ed, i)
-                        let ok_arg: bool = if vkind == 1u8 {
-                            fn_slot_compatible_dir(env, pool, pool.id_at(ea, i), pool.id_at(aa, i), contra, invariant)
-                        } else if vkind == 2u8 {
-                            fn_slot_compatible_dir(env, pool, pool.id_at(ea, i), pool.id_at(aa, i), !contra, invariant)
-                        } else {
-                            fn_slot_compatible_dir(env, pool, pool.id_at(ea, i), pool.id_at(aa, i), false, true)
+                    if ed.raw != ad.raw || ea.len != aa.len {
+                        res = false
+                    } else {
+                        let ok_s: bool = true
+                        let i: u32 = 0u32
+                        while i < ea.len {
+                            let vkind: u8 = compute_param_variance(env, true, ed, i)
+                            let ok_arg: bool = if vkind == 1u8 {
+                                fn_slot_compatible_memo(env, pool, pool.id_at(ea, i), pool.id_at(aa, i), contra, invariant, mut memo)
+                            } else if vkind == 2u8 {
+                                fn_slot_compatible_memo(env, pool, pool.id_at(ea, i), pool.id_at(aa, i), !contra, invariant, mut memo)
+                            } else {
+                                fn_slot_compatible_memo(env, pool, pool.id_at(ea, i), pool.id_at(aa, i), false, true, mut memo)
+                            }
+                            if !ok_arg { ok_s = false; break }
+                            i = i + 1u32
                         }
-                        if !ok_arg { return false }
-                        i = i + 1u32
+                        res = ok_s
                     }
-                    return true
+                    decided = true
                 },
-                _ => return false,
+                _ => { res = false; decided = true },
             }
         },
         TypeKind.Adt { def: ed, args: ea, is_open: _ } => {
             match ka {
                 TypeKind.Adt { def: ad, args: aa, is_open: _ } => {
-                    if ed.raw != ad.raw || ea.len != aa.len { return false }
-                    let i: u32 = 0u32
-                    while i < ea.len {
-                        let vkind: u8 = compute_param_variance(env, false, ed, i)
-                        let ok_arg: bool = if vkind == 1u8 {
-                            fn_slot_compatible_dir(env, pool, pool.id_at(ea, i), pool.id_at(aa, i), contra, invariant)
-                        } else if vkind == 2u8 {
-                            fn_slot_compatible_dir(env, pool, pool.id_at(ea, i), pool.id_at(aa, i), !contra, invariant)
-                        } else {
-                            fn_slot_compatible_dir(env, pool, pool.id_at(ea, i), pool.id_at(aa, i), false, true)
+                    if ed.raw != ad.raw || ea.len != aa.len {
+                        res = false
+                    } else {
+                        let ok_a: bool = true
+                        let i: u32 = 0u32
+                        while i < ea.len {
+                            let vkind: u8 = compute_param_variance(env, false, ed, i)
+                            let ok_arg: bool = if vkind == 1u8 {
+                                fn_slot_compatible_memo(env, pool, pool.id_at(ea, i), pool.id_at(aa, i), contra, invariant, mut memo)
+                            } else if vkind == 2u8 {
+                                fn_slot_compatible_memo(env, pool, pool.id_at(ea, i), pool.id_at(aa, i), !contra, invariant, mut memo)
+                            } else {
+                                fn_slot_compatible_memo(env, pool, pool.id_at(ea, i), pool.id_at(aa, i), false, true, mut memo)
+                            }
+                            if !ok_arg { ok_a = false; break }
+                            i = i + 1u32
                         }
-                        if !ok_arg { return false }
-                        i = i + 1u32
+                        res = ok_a
                     }
-                    return true
+                    decided = true
                 },
-                _ => return false,
+                _ => { res = false; decided = true },
             }
         },
         TypeKind.Fn { params: ep, ret: er, fails: ef, uses: eu, regions: _ } => {
             match ka {
                 TypeKind.Fn { params: ap, ret: ar, fails: af, uses: au, regions: _ } => {
-                    if ep.len != ap.len { return false }
-                    let i: u32 = 0u32
-                    while i < ep.len {
-                        if !fn_slot_compatible_dir(env, pool, pool.id_at(ep, i), pool.id_at(ap, i), !contra, invariant) { return false }
-                        i = i + 1u32
-                    }
-                    if !fn_slot_compatible_dir(env, pool, er, ar, contra, invariant) { return false }
-                    // Every `uses` capability in `actual` must be allowed by `expected`.
-                    let ui: u32 = 0u32
-                    while ui < au.len {
-                        let au_sym: u32 = pool.u32_at(au, ui)
-                        let found_u: bool = false
-                        let ej: u32 = 0u32
-                        while ej < eu.len {
-                            if pool.u32_at(eu, ej) == au_sym { found_u = true; break }
-                            ej = ej + 1u32
+                    let ok_f: bool = true
+                    if ep.len != ap.len {
+                        ok_f = false
+                    } else {
+                        let i: u32 = 0u32
+                        while i < ep.len {
+                            if !fn_slot_compatible_memo(env, pool, pool.id_at(ep, i), pool.id_at(ap, i), !contra, invariant, mut memo) {
+                                ok_f = false
+                                break
+                            }
+                            i = i + 1u32
                         }
-                        if !found_u { return false }
-                        ui = ui + 1u32
-                    }
-                    // Every `fails` error in `actual` must be allowed by `expected`.
-                    let fi: u32 = 0u32
-                    while fi < af.len {
-                        let af_ty: TypeId = pool.id_at(af, fi)
-                        let found_f: bool = false
-                        let ej: u32 = 0u32
-                        while ej < ef.len {
-                            if type_eq_strict(pool, pool.id_at(ef, ej), af_ty) { found_f = true; break }
-                            ej = ej + 1u32
+                        if ok_f && !fn_slot_compatible_memo(env, pool, er, ar, contra, invariant, mut memo) {
+                            ok_f = false
                         }
-                        if !found_f { return false }
-                        fi = fi + 1u32
+                        if ok_f {
+                            // Every `uses` capability in `actual` must be allowed by `expected`.
+                            let ui: u32 = 0u32
+                            while ui < au.len {
+                                let au_sym: u32 = pool.u32_at(au, ui)
+                                let found_u: bool = false
+                                let ej: u32 = 0u32
+                                while ej < eu.len {
+                                    if pool.u32_at(eu, ej) == au_sym { found_u = true; break }
+                                    ej = ej + 1u32
+                                }
+                                if !found_u { ok_f = false; break }
+                                ui = ui + 1u32
+                            }
+                        }
+                        if ok_f {
+                            // Every `fails` error in `actual` must be allowed by `expected`.
+                            let fi: u32 = 0u32
+                            while fi < af.len {
+                                let af_ty: TypeId = pool.id_at(af, fi)
+                                let found_f: bool = false
+                                let ej: u32 = 0u32
+                                while ej < ef.len {
+                                    if type_eq_strict(pool, pool.id_at(ef, ej), af_ty) { found_f = true; break }
+                                    ej = ej + 1u32
+                                }
+                                if !found_f { ok_f = false; break }
+                                fi = fi + 1u32
+                            }
+                        }
                     }
-                    return true
+                    res = ok_f
+                    decided = true
                 },
-                _ => return false,
+                _ => { res = false; decided = true },
             }
         },
         _ => {},
     }
-    match ka {
-        TypeKind.TypeVar { id: _, is_infer } => { if is_infer { return true } },
-        _ => {},
+    if !decided {
+        match ka {
+            TypeKind.TypeVar { id: _, is_infer } => { if is_infer { res = true; decided = true } },
+            _ => {},
+        }
     }
-    type_eq_strict(pool, exp, act)
+    if !decided {
+        res = type_eq_strict(pool, exp, act)
+    }
+    memo.insert(key, res)
+    res
 }
 
 // Variance bitmask: 0 = unused/phantom (invariant), 1 = covariant, 2 = contravariant, 3 = invariant.

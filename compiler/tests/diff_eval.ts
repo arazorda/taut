@@ -5185,6 +5185,309 @@ pub export fn main(n: Int) -> Int = {
       args: [vInt(0)],
       expectStatus: "ok",
     },
+
+    // --- C79 / #1055: Generic fn concrete param uses deferred compound eval; mono stays strict ---
+    {
+      id: "domain/c79-gen-fn-concrete-param-div0",
+      group: "domain",
+      src: `module C79GenConcrete
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn g1(x: (D, Int), y: a) -> Int = x.1
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  g1(x: (q + q, 1 / (n - n)), y: 1)
+}
+`,
+      fn: "C79GenConcrete.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c79-gen-fn-concrete-param-bound-before-arg2",
+      group: "domain",
+      src: `module C79GenConcrete2
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn g1(x: (D, Int), y: a) -> Int = x.1
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  g1(x: (q + q, 1), y: 1 / (n - n))
+}
+`,
+      fn: "C79GenConcrete2.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c79-mono-fn-concrete-param-strict-bound",
+      group: "domain",
+      src: `module C79MonoStrict
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn mono(x: (D, Int)) -> Int = x.1
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  mono(x: (q + q, 1 / (n - n)))
+}
+`,
+      fn: "C79MonoStrict.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+
+    // --- C79 / #1061: Astra #2, #8, #9, #10 ---
+    {
+      id: "domain/c79-astra2-depth15-closure-return-trap",
+      group: "domain",
+      src: `module C79Depth15Closure
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let g: fn(Int) -> Array(Array(Array(Array(Array(Array(Array(Array(Array(Array(Array(Array(Array(Array(Array(D))))))))))))))) =
+    (fn(i: Int) => [[[[[[[[[[[[[[[q + q]]]]]]]]]]]]]]]) |> id
+  let _ = g(0)
+  5
+}
+`,
+      fn: "C79Depth15Closure.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c79-astra8-depth14-4tuple-dag-fast",
+      group: "domain",
+      src: `module C79Dag14
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let a0 = (q, q)
+  let a1 = (a0, a0, a0, a0)
+  let a2 = (a1, a1, a1, a1)
+  let a3 = (a2, a2, a2, a2)
+  let a4 = (a3, a3, a3, a3)
+  let a5 = (a4, a4, a4, a4)
+  let a6 = (a5, a5, a5, a5)
+  let a7 = (a6, a6, a6, a6)
+  let a8 = (a7, a7, a7, a7)
+  let a9 = (a8, a8, a8, a8)
+  let a10 = (a9, a9, a9, a9)
+  let a11 = (a10, a10, a10, a10)
+  let a12 = (a11, a11, a11, a11)
+  let a13 = (a12, a12, a12, a12)
+  let a14 = (a13, a13, a13, a13)
+  let _ = id(v: (a14, a14))
+  7
+}
+`,
+      fn: "C79Dag14.main",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c79-astra9-array16-generic-div0",
+      group: "domain",
+      src: `module C79Arr16
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r: (Array(Array(Array(Array(Array(Array(Array(Array(Array(Array(Array(Array(Array(Array(Array(Array(D)))))))))))))))), Int) =
+    id(v: ([[[[[[[[[[[[[[[[q + q]]]]]]]]]]]]]]]], 1 / (n - n)))
+  r.1
+}
+`,
+      fn: "C79Arr16.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c79-astra9-65param-generic-div0",
+      group: "domain",
+      src: `module C79Param65
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn f65(
+  a0: Int, a1: Int, a2: Int, a3: Int, a4: Int, a5: Int, a6: Int, a7: Int,
+  a8: Int, a9: Int, a10: Int, a11: Int, a12: Int, a13: Int, a14: Int, a15: Int,
+  a16: Int, a17: Int, a18: Int, a19: Int, a20: Int, a21: Int, a22: Int, a23: Int,
+  a24: Int, a25: Int, a26: Int, a27: Int, a28: Int, a29: Int, a30: Int, a31: Int,
+  a32: Int, a33: Int, a34: Int, a35: Int, a36: Int, a37: Int, a38: Int, a39: Int,
+  a40: Int, a41: Int, a42: Int, a43: Int, a44: Int, a45: Int, a46: Int, a47: Int,
+  a48: Int, a49: Int, a50: Int, a51: Int, a52: Int, a53: Int, a54: Int, a55: Int,
+  a56: Int, a57: Int, a58: Int, a59: Int, a60: Int, a61: Int, a62: Int, a63: Int,
+  p: a,
+) -> a = p
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r: (D, Int) = f65(
+    a0: 0, a1: 0, a2: 0, a3: 0, a4: 0, a5: 0, a6: 0, a7: 0,
+    a8: 0, a9: 0, a10: 0, a11: 0, a12: 0, a13: 0, a14: 0, a15: 0,
+    a16: 0, a17: 0, a18: 0, a19: 0, a20: 0, a21: 0, a22: 0, a23: 0,
+    a24: 0, a25: 0, a26: 0, a27: 0, a28: 0, a29: 0, a30: 0, a31: 0,
+    a32: 0, a33: 0, a34: 0, a35: 0, a36: 0, a37: 0, a38: 0, a39: 0,
+    a40: 0, a41: 0, a42: 0, a43: 0, a44: 0, a45: 0, a46: 0, a47: 0,
+    a48: 0, a49: 0, a50: 0, a51: 0, a52: 0, a53: 0, a54: 0, a55: 0,
+    a56: 0, a57: 0, a58: 0, a59: 0, a60: 0, a61: 0, a62: 0, a63: 0,
+    p: (q + q, 1 / (n - n)),
+  )
+  r.1
+}
+`,
+      fn: "C79Param65.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "numerics/c79-astra10-decbig-domain-min-max-zero",
+      group: "numerics",
+      src: `module C79DecBigBounds
+level L1
+realm shared
+pub domain B = DecimalBig(2) in -1.00d..=1.00d
+pub export fn main(n: Int) -> Int = {
+  let x = { -1.00d } |> B.from_decimal
+  let y = { 1.00d } |> B.from_decimal
+  let z = { 0.00d } |> B.from_decimal
+  if x == B.min && y == B.max && z == B.zero { 1 } else { 2 }
+}
+`,
+      fn: "C79DecBigBounds.main",
+      args: [vInt(0)],
+      expectStatus: "ok",
+    },
+
+    // --- C79 / #1068: Contract-mode indirect closure return narrowing (Neon C78-2) ---
+    {
+      id: "contracts/c79-c78-2-requires-closure-q-trap",
+      group: "contracts",
+      src: `module C79ReqClosQ
+level L1
+realm shared
+pub domain Q = Int in 1..=10
+fn id(v: a) -> a = v
+fn chk(g: fn(Int) -> Q) -> Int
+  requires g(1) > 0
+= 5
+pub export fn main(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let f: fn(Int) -> Q = (fn(i: Int) => q + q) |> id
+  chk(g: f)
+}
+`,
+      fn: "C79ReqClosQ.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "contracts/c79-c78-2-ensures-closure-q-trap",
+      group: "contracts",
+      src: `module C79EnsClosQ
+level L1
+realm shared
+pub domain Q = Int in 1..=10
+fn id(v: a) -> a = v
+fn chk(g: fn(Int) -> Q) -> Int
+  ensures g(1) > 0
+= 5
+pub export fn main(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let f: fn(Int) -> Q = (fn(i: Int) => q + q) |> id
+  chk(g: f)
+}
+`,
+      fn: "C79EnsClosQ.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "contracts/c79-c78-2-requires-closure-pos-trap",
+      group: "contracts",
+      src: `module C79ReqClosPos
+level L1
+realm shared
+pub opaque type Pos = Int
+  invariant self > 3
+fn id(v: a) -> a = v
+fn chk(g: fn(Int) -> Pos) -> Int
+  requires g(1) == g(1)
+= 5
+pub export fn main(n: Int) -> Int = {
+  let f: fn(Int) -> Pos = (fn(i: Int) => n) |> id
+  chk(g: f)
+}
+`,
+      fn: "C79ReqClosPos.main",
+      args: [vInt(2)],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "contracts/c79-c78-2-requires-sum-by-closure-q-trap",
+      group: "contracts",
+      src: `module C79ReqSumByQ
+level L1
+realm shared
+import Core.Array
+pub domain Q = Int in 1..=10
+fn id(v: a) -> a = v
+fn chk(g: fn(Int) -> Q) -> Int
+  requires Array.sum_by([1], g) > 0
+= 5
+pub export fn main(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let f: fn(Int) -> Q = (fn(i: Int) => q + q) |> id
+  chk(g: f)
+}
+`,
+      fn: "C79ReqSumByQ.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "contracts/c79-c78-2-requires-prefix-sum-by-closure-q-trap",
+      group: "contracts",
+      src: `module C79ReqPrefixSumByQ
+level L1
+realm shared
+import Core.Array
+pub domain Q = Int in 1..=10
+fn id(v: a) -> a = v
+fn chk(g: fn(Int) -> Q) -> Int
+  requires Array.prefix_sum_by([1], 1, g) > 0
+= 5
+pub export fn main(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let f: fn(Int) -> Q = (fn(i: Int) => q + q) |> id
+  chk(g: f)
+}
+`,
+      fn: "C79ReqPrefixSumByQ.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
   ];
 }
 

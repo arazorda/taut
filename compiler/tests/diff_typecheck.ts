@@ -5523,6 +5523,224 @@ pub export fn wrap(n: Int) -> Int = {
     { ok: false, code: "InvalidLiteralBounds" },
   );
 
+  // --- 50. Commit 79 #1056 Opus C78 generic fn hint_only & nested (D, a) ---
+  add(
+    "domain/c79-opus-gen-concrete-param-hint-only-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+fn g1(x: (D, Int), y: a) -> Int = x.1
+pub export fn wrap(n: Int) -> Int = {
+  g1(x: (11, 1 / (n - n)), y: 1)
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+  add(
+    "domain/c79-opus-mono-concrete-param-oob-reject",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+fn mono(x: (D, Int)) -> Int = x.1
+pub export fn wrap(n: Int) -> Int = {
+  mono(x: (11, 1 / (n - n)))
+}
+`),
+    { ok: false, code: "InvalidLiteralBounds" },
+  );
+  add(
+    "domain/c79-opus-gen-nested-d-a-array-and-struct-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub struct R(a) { v: a }
+fn fa(xs: Array((D, a))) -> Int = 1
+fn fr(r: R((D, a))) -> Int = 1
+pub export fn wrap(n: Int) -> Int = {
+  let _ = fa(xs: [(11, 1)])
+  let _ = fr(r: R { v: (11, 1) })
+  1
+}
+`),
+    { ok: true, minNarrowings: 2 },
+  );
+
+  // --- 51. Commit 79 #1062 Astra C78 findings (#5, #6, #7, #11) ---
+  add(
+    "domain/c79-astra5-concrete-adt-tuple-oob-reject",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub type A = | Mk(D)
+fn id(v: a) -> a = v
+pub export fn wrap(n: Int) -> Int = {
+  let s: A = id(v: Mk(11))
+  1
+}
+`),
+    { ok: false, code: "InvalidLiteralBounds" },
+  );
+  add(
+    "domain/c79-astra5-concrete-adt-rec-oob-reject",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub type A = | Mk { x: D }
+fn id(v: a) -> a = v
+pub export fn wrap(n: Int) -> Int = {
+  let s: A = id(v: Mk { x: 11 })
+  1
+}
+`),
+    { ok: false, code: "InvalidLiteralBounds" },
+  );
+  add(
+    "domain/c79-astra6-gen-struct-adt-record-hint-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub struct S(a) { v: a }
+pub type AT(a) = | MkT(a)
+pub type AR(a) = | MkR { v: a }
+fn id(v: a) -> a = v
+pub export fn wrap(n: Int) -> Int = {
+  let r1: S({ x: D }) = id(v: S { v: { x: 5 } })
+  let r2: AT({ x: D }) = id(v: MkT({ x: 5 }))
+  let r3: AR({ x: D }) = id(v: MkR { v: { x: 5 } })
+  1
+}
+`),
+    { ok: true, minNarrowings: 3 },
+  );
+  add(
+    "perf/c79-astra7-fn-slot-compat-rec-dag18",
+    "perf",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+pub struct S(a, b) { first: a, f: fn(a) -> b }
+pub export fn wrap(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let a0 = q + q
+  let b0 = q
+  let a1 = { l: a0, r: a0, m: a0 }
+  let b1 = { l: b0, r: b0, m: b0 }
+  let a2 = { l: a1, r: a1, m: a1 }
+  let b2 = { l: b1, r: b1, m: b1 }
+  let a3 = { l: a2, r: a2, m: a2 }
+  let b3 = { l: b2, r: b2, m: b2 }
+  let a4 = { l: a3, r: a3, m: a3 }
+  let b4 = { l: b3, r: b3, m: b3 }
+  let a5 = { l: a4, r: a4, m: a4 }
+  let b5 = { l: b4, r: b4, m: b4 }
+  let a6 = { l: a5, r: a5, m: a5 }
+  let b6 = { l: b5, r: b5, m: b5 }
+  let a7 = { l: a6, r: a6, m: a6 }
+  let b7 = { l: b6, r: b6, m: b6 }
+  let a8 = { l: a7, r: a7, m: a7 }
+  let b8 = { l: b7, r: b7, m: b7 }
+  let a9 = { l: a8, r: a8, m: a8 }
+  let b9 = { l: b8, r: b8, m: b8 }
+  let a10 = { l: a9, r: a9, m: a9 }
+  let b10 = { l: b9, r: b9, m: b9 }
+  let a11 = { l: a10, r: a10, m: a10 }
+  let b11 = { l: b10, r: b10, m: b10 }
+  let a12 = { l: a11, r: a11, m: a11 }
+  let b12 = { l: b11, r: b11, m: b11 }
+  let a13 = { l: a12, r: a12, m: a12 }
+  let b13 = { l: b12, r: b12, m: b12 }
+  let a14 = { l: a13, r: a13, m: a13 }
+  let b14 = { l: b13, r: b13, m: b13 }
+  let a15 = { l: a14, r: a14, m: a14 }
+  let b15 = { l: b14, r: b14, m: b14 }
+  let a16 = { l: a15, r: a15, m: a15 }
+  let b16 = { l: b15, r: b15, m: b15 }
+  let a17 = { l: a16, r: a16, m: a16 }
+  let b17 = { l: b16, r: b16, m: b16 }
+  let a18 = { l: a17, r: a17, m: a17 }
+  let b18 = { l: b17, r: b17, m: b17 }
+  let s = S { first: a18, f: fn(x) => 1 }
+  let _ = S { first: b18, f: s.f }
+  1
+}
+`),
+    { ok: true },
+    { maxElapsedMs: 250 },
+  );
+  add(
+    "domain/c79-astra11-finite-float-cmp-lit-ok",
+    "domain",
+    wrapMod(`
+pub opaque type X(a) = a
+pub export fn wrap(n: Int) -> Int = {
+  let x: X(FiniteFloat) = 1.25
+  let y: FiniteFloat = x
+  if y == 1.25 && y > -1.25 { 1 } else { 2 }
+}
+`),
+    { ok: true },
+  );
+
+  // --- 52. Commit 79 #1070 Neon C78 blockers (#4.1, #5, #6a, #6b) ---
+  add(
+    "domain/c79-neon-c78-41-nested-gen-call-hint-only-ok",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+fn id(v: a) -> a = v
+pub export fn wrap(n: Int) -> Int = {
+  let y: ((Q, Int), Int) = id(v: (id(v: (11, 1)), 1 / (n - n)))
+  1
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+  add(
+    "domain/c79-neon-c78-5-mixed-opaque-domain-hint-only-ok",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+pub opaque type Pos = Int invariant self > 0
+pub struct Pair(a) { x: a, y: a }
+pub type AT(a) = | MkT(a, a)
+pub type AR(a) = | MkR { x: a, y: a }
+fn id(v: a) -> a = v
+pub export fn wrap(n: Int) -> Int = {
+  let p: Pos = n
+  let q = Q.from_int(n)
+  let r1: Pair((Pos, Q)) = id(v: Pair { x: (p, q), y: (p, 11) })
+  let r2: AT((Pos, Q)) = id(v: MkT((p, q), (p, 11)))
+  let r3: AR((Pos, Q)) = id(v: MkR { x: (p, q), y: (p, 11) })
+  1
+}
+`),
+    { ok: true, minNarrowings: 3 },
+  );
+  add(
+    "domain/c79-neon-c78-6a-nested-tuple-fn-field-reject",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+pub struct STup(a) { x: a, p: (Int, fn(Int) -> a) }
+pub export fn wrap(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let base = STup { x: q + q, p: (1, fn(i: Int) => q + q) }
+  let xs = [base, STup { x: q, p: (2, fn(i: Int) => q + q) }]
+  1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c79-neon-c78-6b-contract-unann-decbig-ok",
+    "domain",
+    wrapMod(`
+pub export fn wrap(n: Int) -> Int
+  requires 90071992547409.92d > 0.00d
+= { n }
+`),
+    { ok: true },
+  );
+
   return cases;
 }
 

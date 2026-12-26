@@ -3674,6 +3674,107 @@ void bad; void badN;
     }
   }
 
+  // =========================================================================
+  // Section BB: #1054 Opus B24a/B24b + StructLit/RecordVariant trap order
+  // =========================================================================
+  const B24_HDR = `level L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\nfn id(v: a) -> a = v\n`;
+  const C1054_3WAY: Array<[string, string, number]> = [
+    ["c1054/b24a-adt-tup-gen", `module BB01\n${B24_HDR}pub type A(a) = | AT(a)\npub export fn main(n: Int) -> Int = { let q = D.from_int(n)\n  let z: A((D, Int)) = AT((q + q, 1 / (n - n)))\n  1 }\n`, 6],
+    ["c1054/b24a-adt-tup-mono", `module BB02\n${B24_HDR}pub type A = | AT((D, Int))\npub export fn main(n: Int) -> Int = { let q = D.from_int(n)\n  let z = AT((q + q, 1 / (n - n)))\n  1 }\n`, 6],
+    ["c1054/b24a-adt-arr-gen", `module BB03\n${B24_HDR}pub type A(a) = | AT(a)\npub export fn main(n: Int) -> Int = { let q = D.from_int(n)\n  let z: A(Array(D)) = AT([q + q, D.from_int(1 / (n - n))])\n  1 }\n`, 6],
+    ["c1054/b24a-adt-rec-gen", `module BB04\n${B24_HDR}pub type A(a) = | AT(a)\npub export fn main(n: Int) -> Int = { let q = D.from_int(n)\n  let z: A({ a: D, b: Int }) = AT({ a: q + q, b: 1 / (n - n) })\n  1 }\n`, 6],
+    ["c1054/b24a-adt-recvar-mono", `module BB05\n${B24_HDR}pub type A = | AR { v: (D, Int) }\npub export fn main(n: Int) -> Int = { let q = D.from_int(n)\n  let z = AR { v: (q + q, 1 / (n - n)) }\n  1 }\n`, 6],
+    ["c1054/b24b-id-if-tup", `module BB06\n${B24_HDR}pub export fn main(n: Int) -> Int = { let y: (D, Int) = id(v: if n > 0 { (11, 1 / (n - n)) } else { (1, 1) })\n  y.1 }\n`, 5],
+    ["c1054/b24b-id-if-rec", `module BB07\n${B24_HDR}pub export fn main(n: Int) -> Int = { let y: { a: D, b: Int } = id(v: if n > 0 { { a: 11, b: 1 / (n - n) } } else { { a: 1, b: 1 } })\n  y.b }\n`, 5],
+    ["c1054/b24b-id-block-tup", `module BB08\n${B24_HDR}pub export fn main(n: Int) -> Int = { let y: (D, Int) = id(v: { let k = n - n\n    (11, 1 / k) })\n  y.1 }\n`, 5],
+    ["c1054/b24b-id-match-tup", `module BB09\n${B24_HDR}pub export fn main(n: Int) -> Int = { let y: (D, Int) = id(v: match n { 5 => (11, 1 / (n - n)), _ => (1, 1), })\n  y.1 }\n`, 5],
+    ["c1054/b24b-id-try-tup", `module BB10\n${B24_HDR}pub error E = | Bad\nfn okv(n: Int) -> Int fails E = { if n == 0 { fail Bad } else { n } }\npub export fn main(n: Int) -> Int = { let y: (D, Int) = id(v: try { let _ = okv(n: n)?\n    (11, 1 / (n - n)) } catch { Bad => (1, 1) })\n  y.1 }\n`, 5],
+    ["c1054/b24b-direct-if-tup-oob", `module BB11\n${B24_HDR}pub export fn main(n: Int) -> Int = { let q = D.from_int(n)\n  let y: (D, Int) = if n > 0 { (q + q, 1 / (n - n)) } else { (q, 1) }\n  y.1 }\n`, 6],
+    ["c1054/struct-rc-mono-oob", `module BB12\n${B24_HDR}pub struct RC { v: (D, Int) }\npub export fn main(n: Int) -> Int = { let q = D.from_int(n)\n  let y = RC { v: (q + q, 1 / (n - n)) }\n  1 }\n`, 6],
+    ["c1054/struct-rc-mono-2f-oob", `module BB13\n${B24_HDR}pub struct RC2 { v: (D, Int), k: Int }\npub export fn main(n: Int) -> Int = { let q = D.from_int(n)\n  let y = RC2 { v: (q + q, 1 / (n - n)), k: 2 }\n  1 }\n`, 6],
+    ["c1054/struct-rg-gen-oob", `module BB14\n${B24_HDR}pub struct RG(a) { v: a }\npub export fn main(n: Int) -> Int = { let q = D.from_int(n)\n  let y: RG((D, Int)) = RG { v: (q + q, 1 / (n - n)) }\n  1 }\n`, 6],
+    ["c1054/struct-id-rc-div0", `module BB15\n${B24_HDR}pub struct RC { v: (D, Int) }\npub export fn main(n: Int) -> Int = { let y: RC = id(v: RC { v: (11, 1 / (n - n)) })\n  1 }\n`, 5],
+    ["c1054/struct-id-r2-scalar-oob", `module BB16\n${B24_HDR}pub struct R2 { d: D, n: Int }\npub export fn main(n: Int) -> Int = { let y: R2 = id(v: R2 { d: 11, n: 1 / (n - n) })\n  1 }\n`, 5],
+  ];
+  for (const [id, src, arg] of C1054_3WAY) {
+    for (const specs of [false, true]) {
+      const tag = specs ? "specs" : "default";
+      add(`${id}-${tag}`, (b) => run3WayCase(b, `${id}-${tag}`, src, "main", [vInt(arg)], { isExport: true, specs }));
+    }
+  }
+
+  // =========================================================================
+  // Section BC: #1060 Astra C78 #1 (HOF callback ret), #3, #9 + g1 concrete
+  // =========================================================================
+  const A1_HDR = `level L1\nrealm shared\nimport Core.Array\npub domain D = Int in 1..=10\npub opaque type B = Int\n  invariant self > 0\nfn id(v: a) -> a = v\n`;
+  const C1060_3WAY: Array<[string, string, number]> = [
+    ["c1060/a1-map-dir-d", `module BC01\n${A1_HDR}pub export fn main(n: Int) -> Int = { let q = D.from_int(n)\n  let g: fn(Int) -> D = (fn(i: Int) => q + q) |> id\n  Array.len(Array.map([n], g)) }\n`, 6],
+    ["c1060/a1-map-pipe-d", `module BC02\n${A1_HDR}pub export fn main(n: Int) -> Int = { let q = D.from_int(n)\n  let g: fn(Int) -> D = (fn(i: Int) => q + q) |> id\n  Array.len([n] |> Array.map(g)) }\n`, 6],
+    ["c1060/a1-map-dir-b", `module BC03\n${A1_HDR}pub export fn main(n: Int) -> Int = { let g: fn(Int) -> B = (fn(i: Int) => 0) |> id\n  Array.len(Array.map([n], g)) }\n`, 6],
+    ["c1060/a1-map-pipe-b", `module BC04\n${A1_HDR}pub export fn main(n: Int) -> Int = { let g: fn(Int) -> B = (fn(i: Int) => 0) |> id\n  Array.len([n] |> Array.map(g)) }\n`, 6],
+    ["c1060/a1-fold-step-d", `module BC05\n${A1_HDR}pub export fn main(n: Int) -> Int = { let q = D.from_int(n)\n  let g: fn(D, Int) -> D = (fn(a: D, i: Int) => a + q) |> id\n  let r = Array.fold([1], init: q, step: g)\n  if r > D.max { 99 } else { 1 } }\n`, 6],
+    ["c1060/a1-fold-step-b", `module BC06\n${A1_HDR}pub export fn main(n: Int) -> Int = { let b: B = 1\n  let g: fn(B, Int) -> B = (fn(a: B, i: Int) => 0) |> id\n  let r: B = Array.fold([1], init: b, step: g)\n  let i: Int = r\n  i }\n`, 6],
+    ["c1060/a1-map-ok-d", `module BC07\n${A1_HDR}pub export fn main(n: Int) -> Int = { let q = D.from_int(n)\n  let g: fn(Int) -> D = (fn(i: Int) => q) |> id\n  Array.len(Array.map([n], g)) }\n`, 6],
+    ["c1060/a1-map-ok-b", `module BC08\n${A1_HDR}pub export fn main(n: Int) -> Int = { let g: fn(Int) -> B = (fn(i: Int) => 1) |> id\n  Array.len(Array.map([n], g)) }\n`, 6],
+    ["c1060/a3-id-block-try-q", `module BC09\n${A1_HDR}pub error E = | Bad\nfn boom(n: Int) -> Int fails E = { if n == 0 { fail Bad } else { n } }\npub export fn main(n: Int) -> Int = try { let y: (D, Int) = id(v: { (11, boom(n: n)?) })\n  y.1 } catch { Bad => 42 }\n`, 0],
+    ["c1060/a9-arr8-a-div0", `module BC10\n${A1_HDR}fn f8(x: (Array(Array(Array(Array(Array(Array(Array(Array(a)))))))), Int)) -> Int = x.1\npub export fn main(n: Int) -> Int = { let q = D.from_int(n)\n  f8(x: ([[[[[[[[q + q]]]]]]]], 1 / (n - n))) }\n`, 6],
+    ["c1060/a9-arr16-d-div0", `module BC11\n${A1_HDR}pub export fn main(n: Int) -> Int = { let q = D.from_int(n)\n  let y: (Array(Array(Array(Array(Array(Array(Array(Array(Array(Array(Array(Array(Array(Array(Array(Array(D)))))))))))))))), Int) = id(v: ([[[[[[[[[[[[[[[[q + q]]]]]]]]]]]]]]]], 1 / (n - n)))\n  y.1 }\n`, 6],
+    ["c1060/opus-g1-lit-div0", `module BC12\n${A1_HDR}fn g1(x: (D, Int), y: a) -> Int = x.1\npub export fn main(n: Int) -> Int = g1(x: (11, 1 / (n - n)), y: 1)\n`, 5],
+  ];
+  for (const [id, src, arg] of C1060_3WAY) {
+    for (const specs of [false, true]) {
+      const tag = specs ? "specs" : "default";
+      add(`${id}-${tag}`, (b) => run3WayCase(b, `${id}-${tag}`, src, "main", [vInt(arg)], { isExport: true, specs }));
+    }
+  }
+
+  // =========================================================================
+  // Section BD: #1069 Neon C78-2 (contract closure ret) + C78-3e..3g
+  // =========================================================================
+  const C782_HDR = `level L1\nrealm shared\nimport Core.Array\npub domain Q = Int in 1..=10\npub domain Dec = Decimal53(2) in 0.00d..=10.00d\npub opaque type Pos = Int\n  invariant self > 0\nfn id(v: a) -> a = v\n`;
+  const C1069_3WAY: Array<[string, string, number]> = [
+    ["c1069/c782-req-q", `module BD01\n${C782_HDR}fn chk(g: fn(Int) -> Q) -> Int\n  requires g(1) > 0\n= 5\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let f: fn(Int) -> Q = (fn(i: Int) => q + q) |> id\n  chk(g: f) }\n`, 6],
+    ["c1069/c782-ens-q", `module BD02\n${C782_HDR}fn chk(g: fn(Int) -> Q) -> Int\n  ensures g(1) > 0\n= 5\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let f: fn(Int) -> Q = (fn(i: Int) => q + q) |> id\n  chk(g: f) }\n`, 6],
+    ["c1069/c782-req-pos", `module BD03\n${C782_HDR}fn chk(g: fn(Int) -> Pos) -> Int\n  requires g(1) == g(1)\n= 5\npub export fn main(n: Int) -> Int = { let f: fn(Int) -> Pos = (fn(i: Int) => 0) |> id\n  chk(g: f) }\n`, 6],
+    ["c1069/c782-req-pipe-q", `module BD04\n${C782_HDR}fn chk(g: fn(Int) -> Q) -> Int\n  requires (1 |> g) > 0\n= 5\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let f: fn(Int) -> Q = (fn(i: Int) => q + q) |> id\n  chk(g: f) }\n`, 6],
+    ["c1069/c782-req-sumby-q", `module BD05\n${C782_HDR}fn chk(g: fn(Int) -> Q) -> Int\n  requires Array.sum_by([1], g) > 0\n= 5\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let f: fn(Int) -> Q = (fn(i: Int) => q + q) |> id\n  chk(g: f) }\n`, 6],
+    ["c1069/c782-req-psumby-1-q", `module BD06\n${C782_HDR}fn chk(g: fn(Int) -> Q) -> Int\n  requires Array.prefix_sum_by([1], 1, g) > 0\n= 5\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let f: fn(Int) -> Q = (fn(i: Int) => q + q) |> id\n  chk(g: f) }\n`, 6],
+    ["c1069/c782-req-dec", `module BD07\n${C782_HDR}fn chk(g: fn(Int) -> Dec) -> Int\n  requires g(1) > 0.00d\n= 5\npub export fn main(n: Int) -> Int = { let d = Dec.from_decimal(6.00d)\n  let f: fn(Int) -> Dec = (fn(i: Int) => d + d) |> id\n  chk(g: f) }\n`, 6],
+    ["c1069/c782-req-q-ok", `module BD08\n${C782_HDR}fn chk(g: fn(Int) -> Q) -> Int\n  requires g(1) > 0\n= 5\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let f: fn(Int) -> Q = (fn(i: Int) => q) |> id\n  chk(g: f) }\n`, 6],
+    ["c1069/c782-req-pos-ok", `module BD09\n${C782_HDR}fn chk(g: fn(Int) -> Pos) -> Int\n  requires g(1) == g(1)\n= 5\npub export fn main(n: Int) -> Int = { let f: fn(Int) -> Pos = (fn(i: Int) => 1) |> id\n  chk(g: f) }\n`, 6],
+    ["c1069/c782-req-sumby-ok", `module BD10\n${C782_HDR}fn chk(g: fn(Int) -> Q) -> Int\n  requires Array.sum_by([1], g) > 0\n= 5\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let f: fn(Int) -> Q = (fn(i: Int) => q) |> id\n  chk(g: f) }\n`, 6],
+    ["c1069/c783e-reordered", `module BD11\n${C782_HDR}pub struct R2 { v: (Q, Int), w: Int }\npub export fn main(n: Int) -> Int = { let y: R2 = id(v: R2 { w: 1, v: (11, 1 / (n - n)) })\n  y.w }\n`, 6],
+    ["c1069/c783f-spread", `module BD12\n${C782_HDR}pub struct R2 { v: (Q, Int), w: Int }\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let base = R2 { v: (q, 1), w: 1 }\n  let y: R2 = id(v: R2 { ..base, v: (11, 1 / (n - n)) })\n  y.w }\n`, 6],
+    ["c1069/c783g-try-spill", `module BD13\n${C782_HDR}pub error E = | Bad\nfn okv(n: Int) -> Int fails E = { if n == 0 { fail Bad } else { n } }\npub struct R2 { v: (Q, Int), w: Int }\npub export fn main(n: Int) -> Int = try { let y: R2 = id(v: R2 { v: (11, 1 / (n - n)), w: okv(n: n)? })\n  y.w } catch { Bad => 99 }\n`, 6],
+  ];
+  for (const [id, src, arg] of C1069_3WAY) {
+    for (const specs of [false, true]) {
+      const tag = specs ? "specs" : "default";
+      add(`${id}-${tag}`, (b) => run3WayCase(b, `${id}-${tag}`, src, "main", [vInt(arg)], { isExport: true, specs }));
+    }
+  }
+
+  // =========================================================================
+  // Section BE: #1074 Neon C78-4.1, C78-5, Astra #10 & #11
+  // =========================================================================
+  const C1074_HDR = `level L1\nrealm shared\npub domain Q = Int in 1..=10\npub opaque type Pos = Int\n  invariant self > 0\npub opaque type Op(a) = (a, Int)\nfn id(v: a) -> a = v\nfn hd(p: (a, Int)) -> (a, Int) = p\n`;
+  const C1074_3WAY: Array<[string, string, number]> = [
+    ["c1074/c7841-nested-id-div0", `module BE01\n${C1074_HDR}pub export fn main(n: Int) -> Int = { let y: ((Q, Int), Int) = id(v: (id(v: (11, 1)), 1 / (n - n)))\n  y.1 }\n`, 5],
+    ["c1074/c7841-nested-id-oob", `module BE02\n${C1074_HDR}pub export fn main(n: Int) -> Int = { let y: ((Q, Int), Int) = id(v: (id(v: (11, 1)), 2))\n  y.1 }\n`, 5],
+    ["c1074/c7841-hd-id-op-q-oob", `module BE03\n${C1074_HDR}pub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let v: Op(Q) = hd(p: id(v: (q + q, 1)))\n  let t: (Q, Int) = v\n  t.1 }\n`, 6],
+    ["c1074/c785-pair-pos-q-oob", `module BE04\n${C1074_HDR}pub struct Pair(a) { x: a, y: a }\npub export fn main(n: Int) -> Int = { let p: Pos = 1\n  let q = Q.from_int(n)\n  let r: Pair((Pos, Q)) = id(v: Pair { x: (p, q), y: (p, 11) })\n  1 }\n`, 6],
+    ["c1074/c785-mkt-pos-q-oob", `module BE05\n${C1074_HDR}pub type PT(a) = | MkT(a, a)\npub export fn main(n: Int) -> Int = { let p: Pos = 1\n  let q = Q.from_int(n)\n  let r: PT((Pos, Q)) = id(v: MkT((p, q), (p, 11)))\n  1 }\n`, 6],
+    ["c1074/c785-mkr-pos-q-oob", `module BE06\n${C1074_HDR}pub type PR(a) = | MkR { x: a, y: a }\npub export fn main(n: Int) -> Int = { let p: Pos = 1\n  let q = Q.from_int(n)\n  let r: PR((Pos, Q)) = id(v: MkR { x: (p, q), y: (p, 11) })\n  1 }\n`, 6],
+    ["c1074/a10-decbig-min-eq", `module BE07\nlevel L1\nrealm shared\npub domain B = DecimalBig(2) in -1.00d..=1.00d\npub export fn main(n: Int) -> Int = { let x = { -1.00d } |> B.from_decimal\n  if x == B.min { 1 } else { 2 } }\n`, 0],
+    ["c1074/a11-opaque-ff-inv-eq", `module BE08\nlevel L1\nrealm shared\npub opaque type OFP = FiniteFloat\n  invariant self > 0.0\npub export fn main(n: Int) -> Int = { let x: OFP = 1.5\n  let y: FiniteFloat = x\n  if y == 1.5 { 1 } else { 2 } }\n`, 0],
+  ];
+  for (const [id, src, arg] of C1074_3WAY) {
+    for (const specs of [false, true]) {
+      const tag = specs ? "specs" : "default";
+      add(`${id}-${tag}`, (b) => run3WayCase(b, `${id}-${tag}`, src, "main", [vInt(arg)], { isExport: true, specs }));
+    }
+  }
+
   return cases;
 }
 
