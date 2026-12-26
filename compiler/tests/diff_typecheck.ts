@@ -10366,6 +10366,25 @@ pub export fn main(n: Int) -> Bool = {
     { ok: true },
   );
 
+  // Commit 94 (#1495): Neon C93-B1 (local fallible closure pipe records `expr_types[callee]`).
+  add(
+    "stdlib/c94-neon-c93-b1-local-fallible-closure-pipe-ok",
+    "stdlib",
+    `module Test.Mod
+level L3
+realm shared
+pub error E = | Boom
+pub export fn main(n: Int) -> Int = {
+  let f: fn(Int) -> Int fails E = fn(x) => fail E.Boom
+  try {
+    let _y = n |> f()
+    42
+  } catch { Boom => 99 }
+}
+`,
+    { ok: true },
+  );
+
   return cases;
 }
 
