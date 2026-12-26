@@ -3318,7 +3318,7 @@ fn Interp.eval_hof(
             } else {
                 eff_acc_ty
             }
-        } else if !rt.in_contains_arg && !rt.in_contract && (eff_acc_ty.raw == taut_typecheck.NO_TYPE || ty_has_unnarrowed(rt.env.pool, eff_acc_ty, 0u32)) && ie.raw != NO_CORE && ie.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
+        } else if (!rt.in_contains_arg || (!has_lhs && (acc_ty.raw == taut_typecheck.NO_TYPE || (rt.env.pool.kind(acc_ty) is taut_typecheck.TypeKind.Domain { .. })))) && !rt.in_contract && (eff_acc_ty.raw == taut_typecheck.NO_TYPE || ty_has_unnarrowed(rt.env.pool, eff_acc_ty, 0u32)) && ie.raw != NO_CORE && ie.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
             let init_sty = rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[ie.raw.to_u64()]
             // Astra P0.6: only skip mixed-domain narrowing on `in_eq_rhs` / `in_contains_arg`;
             // `(([1] |> Array.fold(init: (q, q + q), ...)), 1) == ((q, q), 1)` on LHS narrows component 0!
@@ -5291,6 +5291,73 @@ fn ty_has_any_tvar(pool: taut_typecheck.TypePool, ty: taut_typecheck.TypeId, dep
     }
 }
 
+fn collect_ty_var_ids_interp(pool: taut_typecheck.TypePool, ty: taut_typecheck.TypeId, mut out: Vec<u32>, depth: u32) {
+    if depth > 16u32 || ty.raw == taut_typecheck.NO_TYPE { return }
+    match pool.kind(ty) {
+        taut_typecheck.TypeKind.TypeVar { id, .. } => {
+            let k: u64 = 0u64
+            while k < out.len() { if out[k] == id { return }; k = k + 1u64 }
+            out.push(id)
+        }
+        taut_typecheck.TypeKind.Array { elem } => collect_ty_var_ids_interp(pool, elem, mut out, depth + 1u32),
+        taut_typecheck.TypeKind.ArrayBuilder { elem, .. } => collect_ty_var_ids_interp(pool, elem, mut out, depth + 1u32),
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len { collect_ty_var_ids_interp(pool, pool.id_at(elems, i), mut out, depth + 1u32); i = i + 1u32 }
+        }
+        taut_typecheck.TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len { collect_ty_var_ids_interp(pool, pool.field_at(fields, i).ty, mut out, depth + 1u32); i = i + 1u32 }
+        }
+        taut_typecheck.TypeKind.Adt { args, .. } => {
+            let i: u32 = 0u32
+            while i < args.len { collect_ty_var_ids_interp(pool, pool.id_at(args, i), mut out, depth + 1u32); i = i + 1u32 }
+        }
+        taut_typecheck.TypeKind.Struct { args, .. } => {
+            let i: u32 = 0u32
+            while i < args.len { collect_ty_var_ids_interp(pool, pool.id_at(args, i), mut out, depth + 1u32); i = i + 1u32 }
+        }
+        taut_typecheck.TypeKind.Opaque { args, .. } => {
+            let i: u32 = 0u32
+            while i < args.len { collect_ty_var_ids_interp(pool, pool.id_at(args, i), mut out, depth + 1u32); i = i + 1u32 }
+        }
+        _ => {}
+    }
+}
+
+fn fn_slot_keeps_eq_rhs_interp(
+    pool: taut_typecheck.TypePool,
+    raw_ptys: view Vec<taut_typecheck.TypeId>,
+    raw_rty: taut_typecheck.TypeId,
+    slot: u64,
+) -> bool {
+    let ret_tvs: Vec<u32> = Vec.new()
+    collect_ty_var_ids_interp(pool, raw_rty, mut ret_tvs, 0u32)
+    let fn_is_gen: bool = ret_tvs.len() > 0u64
+    if !fn_is_gen {
+        let k: u64 = 0u64
+        while k < raw_ptys.len() {
+            if ty_has_any_tvar(pool, raw_ptys[k], 0u32) { fn_is_gen = true; break }
+            k = k + 1u64
+        }
+    }
+    if !fn_is_gen { return false }
+    if slot >= raw_ptys.len() { return false }
+    let p_tvs: Vec<u32> = Vec.new()
+    collect_ty_var_ids_interp(pool, raw_ptys[slot], mut p_tvs, 0u32)
+    if p_tvs.len() == 0u64 { return true }
+    let i: u64 = 0u64
+    while i < p_tvs.len() {
+        let j: u64 = 0u64
+        while j < ret_tvs.len() {
+            if ret_tvs[j] == p_tvs[i] { return true }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    false
+}
+
 fn Interp.eval_call_args_in_order(
     mut rt: Interp,
     args_r: CoreRange,
@@ -5301,7 +5368,7 @@ fn Interp.eval_call_args_in_order(
     param_names: view Vec<str>,
     param_tys: view Vec<taut_typecheck.TypeId>,
 ) -> (bool, EvalSig, Vec<ValId>) fails { InterpTrap } {
-    rt.eval_call_args_in_order_raw(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, param_names, param_tys, param_tys)?
+    rt.eval_call_args_in_order_raw(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, param_names, param_tys, param_tys, taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE })?
 }
 
 fn Interp.eval_call_args_in_order_raw(
@@ -5314,6 +5381,7 @@ fn Interp.eval_call_args_in_order_raw(
     param_names: view Vec<str>,
     param_tys: view Vec<taut_typecheck.TypeId>,
     raw_param_tys: view Vec<taut_typecheck.TypeId>,
+    raw_ret_ty: taut_typecheck.TypeId,
 ) -> (bool, EvalSig, Vec<ValId>) fails { InterpTrap } {
     // Evaluate arguments strictly left-to-right, reordering named args to declaration order.
     let raw_labels: Vec<str> = Vec.new()
@@ -5336,7 +5404,13 @@ fn Interp.eval_call_args_in_order_raw(
                 pi = pi + 1u64
             }
         }
-        let slot_keep_eq: bool = saved_eq_ca && (slot >= raw_param_tys.len() || ty_has_any_tvar(rt.env.pool, raw_param_tys[slot], 0u32))
+        let slot_keep_eq: bool = saved_eq_ca && if raw_param_tys.len() == 0u64 {
+            true
+        } else if raw_ret_ty.raw != taut_typecheck.NO_TYPE {
+            fn_slot_keeps_eq_rhs_interp(rt.env.pool, raw_param_tys, raw_ret_ty, slot)
+        } else {
+            slot < raw_param_tys.len() && ty_has_any_tvar(rt.env.pool, raw_param_tys[slot], 0u32)
+        }
         rt.in_eq_rhs = slot_keep_eq
         // Single source of truth from `taut_typecheck` (`ModuleCheckReport.expr_hint_only`).
         let defer_domain: bool = rt.modules[rt.cur_mod_idx.to_u64()].expr_hint_only_at(ca.value) && slot < param_tys.len() && param_tys[slot].raw != taut_typecheck.NO_TYPE
@@ -6927,7 +7001,7 @@ fn Interp.eval_call_core(
                                     let rty_c: taut_typecheck.TypeId = rt.modules[tmod.to_u64()].fns[fi.to_u64()].ret_ty
                                     let pts_raw = pts.clone()
                                     let pts = rt.lookup_fn_call_param_tys(call_expr_id, args_r, has_lhs, lhs_expr_id, pns, pts, rty_c, call_eff_ty)
-                                    let (aborted, ab_sig, vals) = rt.eval_call_args_in_order_raw(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, pns, pts, pts_raw)?
+                                    let (aborted, ab_sig, vals) = rt.eval_call_args_in_order_raw(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, pns, pts, pts_raw, rty_c)?
                                     if aborted { return ab_sig }
                                     if is_tail && rt.tail_active && rt.tail_mod_idx == tmod && rt.tail_fn_idx == fi {
                                         return sig_bounce(vals)
@@ -7320,7 +7394,7 @@ fn Interp.eval_call_core(
                                 let rty_c: taut_typecheck.TypeId = rt.modules[tmod.to_u64()].fns[fi.to_u64()].ret_ty
                                 let pts_raw = pts.clone()
                                 let pts = rt.lookup_fn_call_param_tys(call_expr_id, args_r, has_lhs, lhs_expr_id, pns, pts, rty_c, call_eff_ty)
-                                let (aborted, ab_sig, vals) = rt.eval_call_args_in_order_raw(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, pns, pts, pts_raw)?
+                                let (aborted, ab_sig, vals) = rt.eval_call_args_in_order_raw(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, pns, pts, pts_raw, rty_c)?
                                 if aborted { return ab_sig }
                                 if is_tail && rt.tail_active && rt.tail_mod_idx == tmod && rt.tail_fn_idx == fi {
                                     return sig_bounce(vals)
@@ -7401,7 +7475,7 @@ fn Interp.eval_call_core(
                     let rty_c: taut_typecheck.TypeId = rt.modules[rt.cur_mod_idx.to_u64()].fns[fi.to_u64()].ret_ty
                     let pts_raw = pts.clone()
                     let pts = rt.lookup_fn_call_param_tys(call_expr_id, args_r, has_lhs, lhs_expr_id, pns, pts, rty_c, call_eff_ty)
-                    let (aborted, ab_sig, vals) = rt.eval_call_args_in_order_raw(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, pns, pts, pts_raw)?
+                    let (aborted, ab_sig, vals) = rt.eval_call_args_in_order_raw(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, pns, pts, pts_raw, rty_c)?
                     if aborted { return ab_sig }
                     if is_tail && rt.tail_active && rt.tail_mod_idx == rt.cur_mod_idx && rt.tail_fn_idx == fi {
                         return sig_bounce(vals)
@@ -7673,7 +7747,15 @@ fn Interp.eval_call_core(
         let cs_g = rt.call_closure(cl_idx, cv)?
         return rt.narrow_closure_call_ret(cs_g, callee, call_eff_ty)?
     }
+    let saved_eq_cl: bool = rt.in_eq_rhs
+    let saved_ica_cl: bool = rt.in_contains_arg
+    if cl_bn == "Array.get" {
+        rt.in_eq_rhs = false
+        rt.in_contains_arg = false
+    }
     let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, pns, pts)?
+    rt.in_eq_rhs = saved_eq_cl
+    rt.in_contains_arg = saved_ica_cl
     if aborted { return ab_sig }
     let cs_g = rt.call_closure(cl_idx, vals)?
     rt.narrow_closure_call_ret(cs_g, callee, call_eff_ty)?

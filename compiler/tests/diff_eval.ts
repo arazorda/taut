@@ -13525,6 +13525,583 @@ pub export fn main(n: Int) -> Int
       args: [vInt(-1)],
       expectStatus: "ok",
     },
+    // =========================================================================
+    // Commit 95 (`#1518`): Astra Commit 94 P0.1–P0.6 regressions
+    // =========================================================================
+    {
+      id: "domain/c95-p01-pipe-arr-get-fold-dbv",
+      group: "domain",
+      src: `module C95P01PipeGet
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  q == ([[1] |> Array.fold(init: q, step: fn(a, i) => a + a)] |> Array.get(0))
+}
+`,
+      fn: "C95P01PipeGet.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c95-p01-paren-arr-get-fold-dbv",
+      group: "domain",
+      src: `module C95P01ParenGet
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  q == (Array.get)([[1] |> Array.fold(init: q, step: fn(a, i) => a + a)], 0)
+}
+`,
+      fn: "C95P01ParenGet.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c95-p02-first-x-y-fold-ok",
+      group: "domain",
+      src: `module C95P02First
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+fn first(x: a, y: D) -> a = x
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  q == first(x: q, y: [0, 1] |> Array.fold(init: q, step: fn(a, i) => if i == 0 { q + q } else { q }))
+}
+`,
+      fn: "C95P02First.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c95-p02-fst-x-y-fold-dbv",
+      group: "domain",
+      src: `module C95P02Fst
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+fn fst(x: a, y: b) -> a = x
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  q == fst(x: q, y: [0, 1] |> Array.fold(init: q, step: fn(a, i) => if i == 0 { q + q } else { q }))
+}
+`,
+      fn: "C95P02Fst.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c95-p02-pipe-id-fold-dbv",
+      group: "domain",
+      src: `module C95P02PipeId
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+fn id(x: a) -> a = x
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  q == ([0, 1] |> Array.fold(init: q, step: fn(a, i) => if i == 0 { q + q } else { q }) |> id())
+}
+`,
+      fn: "C95P02PipeId.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c95-p02-paren-contains-fold-dbv",
+      group: "domain",
+      src: `module C95P02ParCont
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  (Array.contains)([q], [0, 1] |> Array.fold(init: q, step: fn(a, i) => if i == 0 { q + q } else { q }))
+}
+`,
+      fn: "C95P02ParCont.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c95-p05-contains-id-direct-fold-dbv",
+      group: "domain",
+      src: `module C95P05ContIdG
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+fn id(x: a) -> a = x
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  Array.contains([q], id(x: Array.fold([0, 1], init: q, step: fn(a, i) => if i == 0 { q + q } else { q })))
+}
+`,
+      fn: "C95P05ContIdG.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c95-p05-contains-arr-get-pipe-fold-ok",
+      group: "domain",
+      src: `module C95P05ContGetF
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  Array.contains([q], Array.get([[0, 1] |> Array.fold(init: q, step: fn(a, i) => if i == 0 { q + q } else { q })], 0))
+}
+`,
+      fn: "C95P05ContGetF.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c95-p03-struct-spread-try-req",
+      group: "contracts",
+      src: `module C95P03SpreadTry
+level L1
+realm shared
+pub error E = | Boom
+pub struct R { x: Int }
+fn boom(n: Int) -> Int fails { E } = { if n < 0 { fail E.Boom } else { n } }
+fn h(n: Int) -> Int = try {
+  let _ = R { ..R { x: 0 }, x: boom(n: n)? }
+  1
+} catch { E.Boom => 2, }
+pub export fn main(n: Int) -> Int
+  requires h(n: n) == 1
+= 42
+`,
+      fn: "C95P03SpreadTry.main",
+      args: [vInt(-1)],
+      expectTrapKind: "PreconditionViolation",
+    },
+    {
+      id: "contracts/c95-p03-struct-spread-imp-req",
+      group: "contracts",
+      src: `module C95P03SpreadImp
+level L1
+realm shared
+pub error E = | Boom
+pub struct R { x: Int }
+fn boom(n: Int) -> Int fails { E } = { if n < 0 { fail E.Boom } else { n } }
+fn h(n: Int) -> Int = try {
+  let _ = R { ..R { x: 0 }, x: boom(n: n) }
+  1
+} catch { E.Boom => 2, }
+pub export fn main(n: Int) -> Int
+  requires h(n: n) == 1
+= 42
+`,
+      fn: "C95P03SpreadImp.main",
+      args: [vInt(-1)],
+      expectTrapKind: "PreconditionViolation",
+    },
+    {
+      id: "errors/c95-p04-fold-cb-block-try-ok",
+      group: "errors",
+      src: `module C95P04FoldCbTry
+level L1
+realm shared
+import Core.Array
+pub error E = | Boom
+fn boom(n: Int) -> Int fails { E } = { if n < 0 { fail E.Boom } else { n } }
+pub export fn main(n: Int) -> Int = try {
+  Array.fold([1], init: 0, step: {
+    let _ = boom(n: n)?
+    fn(a: Int, i: Int) => a + i
+  })
+} catch { E.Boom => 2, }
+`,
+      fn: "C95P04FoldCbTry.main",
+      args: [vInt(-1)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c95-p06-set-div0-before-bad",
+      group: "domain",
+      src: `module C95P06SetOrder
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub error E = | Boom
+fn bad(n: Int) -> Int fails { E } = { if n > 0 { fail E.Boom } else { n } }
+pub export fn main(n: Int) -> Int = {
+  let p: Pos = 2
+  let a = (Array.push)([1], p)
+  try {
+    let _ = (Array.set)(a, 1 / (n - n), bad(n: n)?) == [1]
+    1
+  } catch { E.Boom => 2, }
+}
+`,
+      fn: "C95P06SetOrder.main",
+      args: [vInt(6)],
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "contracts/c95-p06-stop-op-mut-req-trap",
+      group: "contracts",
+      src: `module C95P06StopOpMut
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub error E = | Boom
+fn stop(x: a) -> a fails { E } = { fail E.Boom }
+fn h() -> Int = {
+  let p: Pos = 2
+  try {
+    let _ = stop(x: (Array.push)([1], p)) == [1]
+    1
+  } catch { E.Boom => 2, }
+}
+pub export fn main(n: Int) -> Int
+  requires h() == 1
+= 42
+`,
+      fn: "C95P06StopOpMut.main",
+      args: [vInt(6)],
+      expectTrapKind: "PreconditionViolation",
+    },
+    // =========================================================================
+    // Commit 95 (`#1522`): Opus Blocker 1–3 + Neon C94-B1–B4 regressions
+    // =========================================================================
+    {
+      id: "contracts/c95-neon-b3-1-fail-skip",
+      group: "contracts",
+      src: `module C95NeonB31FailSkip
+level L1
+realm shared
+pub error E = | Boom
+fn cf(n: Int) -> Int fails { E } = {
+  let _x: Int = fail E.Boom
+  42
+}
+fn h(n: Int) -> Int = try { cf(n: n) } catch { E.Boom => 99, }
+pub export fn main(n: Int) -> Int
+  requires h(n: n) == 99
+= 6
+`,
+      fn: "C95NeonB31FailSkip.main",
+      args: [vInt(-1)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c95-opus-b1-struct-req-trap",
+      group: "contracts",
+      src: `module C95OpusB1Struct
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub error E = | Boom
+pub struct S { a: D, b: Int }
+fn may(n: Int) -> Int fails { E } = { if n < 0 { fail E.Boom } else { n } }
+fn cf(n: Int) -> S fails { E } = {
+  let q: D = 2
+  S { a: q, b: may(n: n)? }
+}
+fn h(n: Int) -> Int = try { let _ = cf(n: n)
+ 1 } catch { E.Boom => 99, }
+pub export fn main(n: Int) -> Int
+  requires h(n: n) == 1
+= 6
+`,
+      fn: "C95OpusB1Struct.main",
+      args: [vInt(-1)],
+      expectTrapKind: "PreconditionViolation",
+    },
+    {
+      id: "contracts/c95-opus-b1-rec-req-ok",
+      group: "contracts",
+      src: `module C95OpusB1Rec
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub error E = | Boom
+fn may(n: Int) -> Int fails { E } = { if n < 0 { fail E.Boom } else { n } }
+fn cf(n: Int) -> { a: D, b: Int } fails { E } = {
+  let q: D = 2
+  { a: q, b: may(n: n)? }
+}
+fn h(n: Int) -> Int = try { let _ = cf(n: n)
+ 1 } catch { E.Boom => 99, }
+pub export fn main(n: Int) -> Int
+  requires h(n: n) == 99
+= 6
+`,
+      fn: "C95OpusB1Rec.main",
+      args: [vInt(-1)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c95-opus-b1-tup-req-ok",
+      group: "contracts",
+      src: `module C95OpusB1Tup
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub error E = | Boom
+fn may(n: Int) -> Int fails { E } = { if n < 0 { fail E.Boom } else { n } }
+fn cf(n: Int) -> (D, Int) fails { E } = {
+  let q: D = 2
+  (q, may(n: n)?)
+}
+fn h(n: Int) -> Int = try { let _ = cf(n: n)
+ 1 } catch { E.Boom => 99, }
+pub export fn main(n: Int) -> Int
+  requires h(n: n) == 99
+= 6
+`,
+      fn: "C95OpusB1Tup.main",
+      args: [vInt(-1)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c95-opus-b1-adt-req-ok",
+      group: "contracts",
+      src: `module C95OpusB1Adt
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub error E = | Boom
+pub type W = | Mk { a: D, b: Int }
+fn may(n: Int) -> Int fails { E } = { if n < 0 { fail E.Boom } else { n } }
+fn cf(n: Int) -> W fails { E } = {
+  let q: D = 2
+  W.Mk { a: q, b: may(n: n)? }
+}
+fn h(n: Int) -> Int = try { let _ = cf(n: n)
+ 1 } catch { E.Boom => 99, }
+pub export fn main(n: Int) -> Int
+  requires h(n: n) == 99
+= 6
+`,
+      fn: "C95OpusB1Adt.main",
+      args: [vInt(-1)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c95-neon-b3-3-paren-contains-req-ok",
+      group: "contracts",
+      src: `module C95NeonB33ParenCont
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub error E = | Boom
+fn first_f(a: a, n: Int) -> a fails { E } = { if n < 0 { fail E.Boom } else { a } }
+fn cf(n: Int) -> Bool fails { E } = {
+  let p: Pos = 2
+  (Array.contains)([1], first_f(a: p, n: n)?)
+}
+fn h(n: Int) -> Int = try { let _ = cf(n: n)
+ 1 } catch { E.Boom => 99, }
+pub export fn main(n: Int) -> Int
+  requires h(n: n) == 99
+= 6
+`,
+      fn: "C95NeonB33ParenCont.main",
+      args: [vInt(-1)],
+      expectStatus: "ok",
+    },
+    {
+      id: "errors/c95-neon-b1-fold-dom-arr-fail",
+      group: "errors",
+      src: `module C95NeonB1FoldArr
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub error E = | Boom
+fn may(n: Int) -> Int fails { E } = { if n < 0 { fail E.Boom } else { n } }
+pub export fn main(n: Int) -> D fails { E } = {
+  let q: D = 2
+  let g: fn(D, Int) -> D = fn(a, x) => a
+  Array.fold([may(n: n)?], init: q, step: g)
+}
+`,
+      fn: "C95NeonB1FoldArr.main",
+      args: [vInt(-1)],
+      expectStatus: "fail",
+    },
+    {
+      id: "errors/c95-neon-b1-fold-dom-try-catch",
+      group: "errors",
+      src: `module C95NeonB1FoldTry
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub error E = | Boom
+fn may(n: Int) -> Int fails { E } = { if n < 0 { fail E.Boom } else { n } }
+pub export fn main(n: Int) -> Int = {
+  let q: D = 2
+  let g: fn(D, Int) -> D = fn(a, x) => a
+  try {
+    let _ = Array.fold([may(n: n)?], init: q, step: g)
+    1
+  } catch { E.Boom => 99, }
+}
+`,
+      fn: "C95NeonB1FoldTry.main",
+      args: [vInt(-1)],
+      expectStatus: "ok",
+    },
+    {
+      id: "errors/c95-neon-b2-closure-tup-call",
+      group: "errors",
+      src: `module C95NeonB2ClosTup
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub error E = | Boom
+pub export fn main(n: Int) -> Int = {
+  let g: fn(Int) -> ((D, Int), Int) fails { E } = fn(x) => if x < 0 { fail E.Boom } else { ((D.from_int(x), 1), 2) }
+  try { let _y = g(n)
+ 42 } catch { E.Boom => 99, }
+}
+`,
+      fn: "C95NeonB2ClosTup.main",
+      args: [vInt(-1)],
+      expectStatus: "ok",
+    },
+    {
+      id: "errors/c95-neon-b2-closure-tup-pipe",
+      group: "errors",
+      src: `module C95NeonB2ClosPipe
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub error E = | Boom
+pub export fn main(n: Int) -> Int = {
+  let g: fn(Int) -> ((D, Int), Int) fails { E } = fn(x) => if x < 0 { fail E.Boom } else { ((D.from_int(x), 1), 2) }
+  try { let _y = n |> g()
+ 42 } catch { E.Boom => 99, }
+}
+`,
+      fn: "C95NeonB2ClosPipe.main",
+      args: [vInt(-1)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c95-neon-b2-named-may-tup-req",
+      group: "contracts",
+      src: `module C95NeonB2MayTup
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub error E = | Boom
+fn may_tup(n: Int) -> ((D, Int), Int) fails { E } = { if n < 0 { fail E.Boom } else { ((D.from_int(n), 1), 2) } }
+fn h(n: Int) -> Int = try { let _ = may_tup(n: n)
+ 1 } catch { E.Boom => 99, }
+pub export fn main(n: Int) -> Int
+  requires h(n: n) == 99
+= 6
+`,
+      fn: "C95NeonB2MayTup.main",
+      args: [vInt(-1)],
+      expectStatus: "ok",
+    },
+    {
+      id: "errors/c95-neon-b4-1-contains-first-f",
+      group: "errors",
+      src: `module C95NeonB41FirstF
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub error E = | Boom
+fn first_f(a: a, n: Int) -> a fails { E } = { if n < 0 { fail E.Boom } else { a } }
+pub export fn main(n: Int) -> Int = {
+  let p: Pos = 2
+  try {
+    if Array.contains([1], first_f(a: p, n: n)) { 1 } else { 2 }
+  } catch { E.Boom => 77, }
+}
+`,
+      fn: "C95NeonB41FirstF.main",
+      args: [vInt(-1)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c95-neon-b4-3-let-set-div0",
+      group: "domain",
+      src: `module C95NeonB43SetDiv0
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub error E = | Boom
+fn may(n: Int) -> Int fails { E } = { if n < 0 { fail E.Boom } else { n } }
+pub export fn main(n: Int) -> Int = {
+  let p: Pos = 2
+  try {
+    let _a = (Array.set)([1], 1 / (n - n), { let _ = may(n: n)?
+ p })
+    1
+  } catch { E.Boom => 2, }
+}
+`,
+      fn: "C95NeonB43SetDiv0.main",
+      args: [vInt(-1)],
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c95-opus-b2-contains-tup-fold-dbv",
+      group: "domain",
+      src: `module C95OpusB2TupFold
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  Array.contains([(q, 1)], (Array.fold([0, 1], init: q, step: fn(a, i) => if i == 0 { q + q } else { q }), 1))
+}
+`,
+      fn: "C95OpusB2TupFold.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c95-opus-b3-wrap-hd-fold-inv-dbv",
+      group: "domain",
+      src: `module C95OpusB3WrapHd
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+fn hd(xs: Array(t)) -> t = Array.get(xs, 0)
+fn wrap_tup(x: a) -> (a, Int) = (x, 1)
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  Array.contains([(q, 1)], wrap_tup(x: hd(xs: [Array.fold([0, 1], init: q, invariant (i, a) => i >= 0, step: fn(a, i) => if i == 0 { q + q } else { q })])))
+}
+`,
+      fn: "C95OpusB3WrapHd.main",
+      args: [vInt(6)],
+      expectTrapKind: "DomainBoundViolation",
+    },
   ];
 }
 

@@ -10385,6 +10385,134 @@ pub export fn main(n: Int) -> Int = {
     { ok: true },
   );
 
+  // Commit 95 (#1517): Astra P0.4 (non-lambda callback construction evaluates in enclosing fails/try ctx).
+  add(
+    "stdlib/c95-astra-p04-fold-step-block-try-ok",
+    "stdlib",
+    `module Test.Mod
+level L3
+realm shared
+import Core.Array
+pub error E = | Boom
+fn boom() -> Int fails E = fail E.Boom
+pub export fn main(n: Int) -> Int = try {
+  Array.fold([1], init: 0, step: {
+    let _ = boom()?
+    fn(a: Int, i: Int) => a + i
+  })
+} catch { Boom => 2 }
+`,
+    { ok: true },
+  );
+  add(
+    "stdlib/c95-astra-p04-pipe-fold-step-block-try-ok",
+    "stdlib",
+    `module Test.Mod
+level L3
+realm shared
+import Core.Array
+pub error E = | Boom
+fn boom() -> Int fails E = fail E.Boom
+pub export fn main(n: Int) -> Int = try {
+  [1] |> Array.fold(init: 0, step: {
+    let _ = boom()?
+    fn(a: Int, i: Int) => a + i
+  })
+} catch { Boom => 2 }
+`,
+    { ok: true },
+  );
+  add(
+    "stdlib/c95-astra-p04-map-cb-block-try-ok",
+    "stdlib",
+    `module Test.Mod
+level L3
+realm shared
+import Core.Array
+pub error E = | Boom
+fn boom() -> Int fails E = fail E.Boom
+pub export fn main(n: Int) -> Int = try {
+  Array.len(Array.map([1], {
+    let _ = boom()?
+    fn(x: Int) => x + 1
+  }))
+} catch { Boom => 2 }
+`,
+    { ok: true },
+  );
+  add(
+    "stdlib/c95-astra-p04-pipe-map-cb-block-try-ok",
+    "stdlib",
+    `module Test.Mod
+level L3
+realm shared
+import Core.Array
+pub error E = | Boom
+fn boom() -> Int fails E = fail E.Boom
+pub export fn main(n: Int) -> Int = try {
+  Array.len([1] |> Array.map({
+    let _ = boom()?
+    fn(x: Int) => x + 1
+  }))
+} catch { Boom => 2 }
+`,
+    { ok: true },
+  );
+
+  // Commit 95 (#1521): Opus non-blocking #1 (piped Array.fold inside generic call w/ unbound TypeVar).
+  add(
+    "unify/c95-opus-pipe-fold-generic-call-ok",
+    "unify",
+    wrapMod(`
+import Core.Array
+fn hd(xs: Array(t)) -> t = Array.get(xs, 0)
+pub export fn main(n: Int) -> Int = {
+  let z = hd(xs: [[1, 2] |> Array.fold(init: 0, step: fn(acc, x) => acc + x)])
+  z
+}
+`),
+    { ok: true },
+  );
+
+  // Commit 95 (#1528): fuzz_typecheck seed 950101 — unannotated `if { lit } else { dom } - dom`
+  // must NOT peek RHS domain as binding `arith_hint` for LHS `if` (matches Phase 0A).
+  add(
+    "domain/c95-950101-nested-if-sub-reject",
+    "domain",
+    wrapMod(`
+pub domain Usd = Int in 0..=100
+pub fn f(a: Usd, b: Usd) -> Usd = {
+  let y = if true { if true { 1 } else { a } } else { a } - b
+  a
+}
+`),
+    { ok: false },
+  );
+  add(
+    "domain/c95-950101-if-lit-var-sub-reject",
+    "domain",
+    wrapMod(`
+pub domain Usd = Int in 0..=100
+pub fn f(a: Usd, b: Usd) -> Usd = {
+  let y = if true { 1 } else { a } - b
+  a
+}
+`),
+    { ok: false },
+  );
+  add(
+    "domain/c95-950101-if-var-lit-sub-ok",
+    "domain",
+    wrapMod(`
+pub domain Usd = Int in 0..=100
+pub fn f(a: Usd, b: Usd) -> Usd = {
+  let y = if true { a } else { 1 } - b
+  a
+}
+`),
+    { ok: true },
+  );
+
   return cases;
 }
 
