@@ -765,7 +765,7 @@ pub fn shadow(xs: Array(Int)) -> Int = {
   add("astra/shadow-fold-dest", (b) => run3WayCase(b, "astra/shadow", ASTRA_SHADOW, "shadow", [vArray([vInt(2), vInt(3)])]));
 
   const ASTRA_LOOP = `module Loop
-level L3
+level L1
 realm shared
 import Core.Array
 pub domain Positive = Int32 in 0..=2147483647
@@ -847,7 +847,7 @@ pub fn bound(x: Tiny) -> Int = { let y: Tiny = x + x
   add("astra/domain-let-narrow", (b) => run3WayCase(b, "astra/domain-let", ASTRA_DOMAIN, "bound", [vDomain("Domain", "Tiny", vInt(6))]));
 
   const ASTRA_EXTRA = `module Extra
-level L3
+level L1
 realm shared
 pub error Problem = | Nope
 pub fn guarded(n: Int) -> Int requires n > 0 = if n == 0 { 1 } else { guarded(n: n - 1) }
@@ -1307,7 +1307,7 @@ pub fn bounce(xs: Array(Qty)) -> Qty = Array.fold(xs, init: Qty.zero, invariant 
   add("gate3/astra-foldmore-no-hoist-impure-len", (b) => run3WayCase(b, "gate3/fm-lower", FOLDMORE_SRC, "lower", [vArray([vInt(1), vInt(2)]), vInt(0)], { specs: true }));
 
   const MORECHECKS_SRC = `module MoreChecks
-level L3
+level L1
 realm shared
 pub domain Small = Int in 0..=10
 pub struct Bucket { x: Small, y: Small }

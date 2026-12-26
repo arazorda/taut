@@ -52,6 +52,11 @@ const PHASE1_ALLOWLIST = new Set<string>([
   "y:push-self-method-inner", // Phase 0A oracle misses inner builder method value escaping via `o.push(i.push)`.
   "y:pushval-tuple-escape", // Phase 0A oracle misses inner builder method value escaping inside tuple `o.push((1, i.push))`.
   "y:put-pipe", // Phase 0A oracle misses `(fn() => i.push(1)) |> put` escaping inner builder `i` to outer builder `o`.
+  // Intentional Phase 2 SPEC §4.2 enforcement: L2/L3 recursive functions require `decreases`
+  // (frozen Phase 0A does not check `MissingDecreases`).
+  "d:polyrec-swap",
+  "d:polyrec-swap-ret",
+  "d:polyrec-grow",
 ]);
 
 function main(): void {

@@ -278,12 +278,21 @@ function main(): void {
           continue;
         }
         // Known Phase 2 SPEC §4.2 enforcement where frozen Phase 0A did not check termination
-        // or escaping recursive `Tot` SCC functions in L2/L3 modules. Allow ONLY when EVERY
-        // diagnostic emitted by `tautc` is one of these exact two Phase 2 codes.
+        // or escaping recursive `Tot` SCC functions in L2/L3 modules. Allow ONLY on L2/L3 modules
+        // when every diagnostic is one of these exact two Phase 2 codes (or a direct `<error>`/`Never`
+        // poison cascade after `RecursiveFnAsValueForbidden`).
+        const isL2OrL3 = /^level\s+L[23]\b/m.test(src);
+        const hasRecValForbidden = j.diagnostics.some((d) => d.code === "RecursiveFnAsValueForbidden");
         if (
+          isL2OrL3 &&
           j.diagnostics.length > 0 &&
           j.diagnostics.every(
-            (d) => d.code === "MissingDecreases" || d.code === "RecursiveFnAsValueForbidden",
+            (d) =>
+              d.code === "MissingDecreases" ||
+              d.code === "RecursiveFnAsValueForbidden" ||
+              (hasRecValForbidden &&
+                ((d.code === "NonCallableType" && d.message.includes("'Never'")) ||
+                  (d.code === "TypeMismatch" && d.message.includes("'<error>'")))),
           )
         ) {
           continue;

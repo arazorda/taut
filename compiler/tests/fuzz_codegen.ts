@@ -313,17 +313,18 @@ pub export fn main(n: Int) -> Int fails E uses {} = {
       return { family: "errors-try-q", modName, src, args: [vInt(n)] };
     }
     case 5: {
-      // Tail recursion with closure capture (direct & tuple)
+      // Tail recursion with closure capture (direct & tuple) — L1 (Phase 2 requires `decreases` on L2/L3)
       const n = rng.int(0, 12);
       const inTuple = rng.bool();
+      const l1hdr = hdr.replace("level L3", "level L1");
       const src = inTuple
-        ? `${hdr}fn go(n: Int, p: (Int, fn(Int) -> Int)) -> Int = {
+        ? `${l1hdr}fn go(n: Int, p: (Int, fn(Int) -> Int)) -> Int = {
   if n == 0 { let (_, f) = p
     f(0) } else { go(n: n - 1, p: (0, fn(y: Int) => y + n)) }
 }
 pub export fn main(n: Int) -> Int uses {} = { go(n: n, p: (0, fn(z: Int) => z)) }
 `
-        : `${hdr}fn go(n: Int, k: fn(Int) -> Int) -> Int = {
+        : `${l1hdr}fn go(n: Int, k: fn(Int) -> Int) -> Int = {
   if n == 0 { k(0) } else { go(n: n - 1, k: fn(y: Int) => y + n) }
 }
 pub export fn main(n: Int) -> Int uses {} = { go(n: n, k: fn(z: Int) => z) }
@@ -555,9 +556,10 @@ pub export fn main(n: Int) -> Int
       return { family: "ann-fold-acc", modName, src, args: [vInt(n)] };
     }
     case 22: {
-      // Tail-call argument narrowing order (Opus B4)
+      // Tail-call argument narrowing order (Opus B4) — L1 (Phase 2 requires `decreases` on L2/L3)
       const n = rng.pick([10, 60]);
-      const src = `${hdr}pub domain Qty = Int in 0..=100\npub error E = | Bad\nfn chk(n: Int) -> Int fails E = { if n == 60 { fail Bad }\n  n }\nfn go(q: Qty, k: Int, n: Int) -> Int fails E = { if k == 0 { 1 } else { go(q: q + q, k: k - 1, n: chk(n: n)?)? } }\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  try { go(q: a, k: 3, n: n)? } catch { Bad => 7, }\n}\n`;
+      const l1hdr = hdr.replace("level L3", "level L1");
+      const src = `${l1hdr}pub domain Qty = Int in 0..=100\npub error E = | Bad\nfn chk(n: Int) -> Int fails E = { if n == 60 { fail Bad }\n  n }\nfn go(q: Qty, k: Int, n: Int) -> Int fails E = { if k == 0 { 1 } else { go(q: q + q, k: k - 1, n: chk(n: n)?)? } }\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  try { go(q: a, k: 3, n: n)? } catch { Bad => 7, }\n}\n`;
       return { family: "tail-call-arg-order", modName, src, args: [vInt(n)] };
     }
     case 23: {

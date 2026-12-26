@@ -2135,18 +2135,12 @@ priv fn resolve_callee_fn(ctx: VcCtx, fn_name: view str) -> Option<(u32, u32, st
     if dot <= 0i64 { return Option.None }
     let owner = fn_name[0u64..dot.to_u64()]
     let member = fn_name[(dot.to_u64() + 1u64)..fn_name.len()]
+
+    // 2a. Exact qualified module name match (`Foo.Util.f` or `Bar.Util.f`)
     let mi: u64 = 0u64
     while mi < ctx.tenv.modules.len() {
         let m = ctx.tenv.modules[mi]
-        let mname = m.name
-        let last_dot: i64 = -1i64
-        let j: u64 = 0u64
-        while j < mname.len() {
-            if mname.byte(j) == 46u8 { last_dot = j.to_i64() }
-            j = j + 1u64
-        }
-        let tail = if last_dot >= 0i64 { mname[(last_dot.to_u64() + 1u64)..mname.len()] } else { mname }
-        if mname == owner || tail == owner {
+        if m.name == owner {
             match m.name_to_kind.get_view_str(member) {
                 Option.Some(k) => {
                     if k == taut_typecheck.DECL_KIND_FN {
@@ -2160,6 +2154,52 @@ priv fn resolve_callee_fn(ctx: VcCtx, fn_name: view str) -> Option<(u32, u32, st
             }
         }
         mi = mi + 1u64
+    }
+
+    // 2b. Short-tail alias match disambiguated strictly via calling module's `ast.imports`
+    let matched_mod: Option<u64> = Option.None
+    let ambiguous = false
+    let ii: u64 = 0u64
+    while ii < ctx.ast.imports.len() {
+        let imp_path = ctx.ast.path_str(ctx.ast.imports[ii].path)
+        let last_dot: i64 = -1i64
+        let j: u64 = 0u64
+        while j < imp_path.len() {
+            if imp_path.byte(j) == 46u8 { last_dot = j.to_i64() }
+            j = j + 1u64
+        }
+        let imp_tail = if last_dot >= 0i64 { imp_path[(last_dot.to_u64() + 1u64)..imp_path.len()].clone() } else { imp_path.clone() }
+        if imp_tail == owner {
+            let mk: u64 = 0u64
+            while mk < ctx.tenv.modules.len() {
+                if ctx.tenv.modules[mk].name == imp_path {
+                    match matched_mod {
+                        Option.None => { matched_mod = Option.Some(mk) },
+                        Option.Some(prev) => { if prev != mk { ambiguous = true } },
+                    }
+                }
+                mk = mk + 1u64
+            }
+        }
+        ii = ii + 1u64
+    }
+    if ambiguous { return Option.None }
+    match matched_mod {
+        Option.Some(target_mi) => {
+            let m = ctx.tenv.modules[target_mi]
+            match m.name_to_kind.get_view_str(member) {
+                Option.Some(k) => {
+                    if k == taut_typecheck.DECL_KIND_FN {
+                        match m.name_to_idx.get_view_str(member) {
+                            Option.Some(idx) => return Option.Some((target_mi.to_u32(), idx.to_owned(), member.clone())),
+                            Option.None => {},
+                        }
+                    }
+                },
+                Option.None => {},
+            }
+        },
+        Option.None => {},
     }
     Option.None
 }
@@ -3557,6 +3597,19 @@ priv fn replay_refuted_vcs_project(
     mut fn_reports: Vec<FnVerifyReport>,
     fn_param_names: [Vec<str>],
 ) {
+    // Never replay concrete counterexamples if ANY `Decreases` VC in this module is unproved
+    // (otherwise calling `taut_interp.eval_entry` on a diverging mutant like `bad(n: n)` hangs!).
+    let md_i: u64 = 0u64
+    while md_i < fn_reports.len() {
+        let vc_i: u64 = 0u64
+        while vc_i < fn_reports[md_i].vcs.len() {
+            if (fn_reports[md_i].vcs[vc_i].kind is VcKind.Decreases) && !fn_reports[md_i].vcs[vc_i].passed {
+                return
+            }
+            vc_i = vc_i + 1u64
+        }
+        md_i = md_i + 1u64
+    }
     let fi: u64 = 0u64
     while fi < fn_reports.len() && fi < fn_param_names.len() {
         let fr_status = fn_reports[fi].status
@@ -3572,6 +3625,7 @@ priv fn replay_refuted_vcs_project(
                 && fn_reports[fi].vcs[vi].z3_status is Z3SatStatus.Sat
                 && fn_reports[fi].vcs[vi].has_model
                 && !(fn_reports[fi].vcs[vi].kind is VcKind.ContractWD)
+                && !(fn_reports[fi].vcs[vi].kind is VcKind.Decreases)
             if !should_replay {
                 vi = vi + 1u64
                 continue
