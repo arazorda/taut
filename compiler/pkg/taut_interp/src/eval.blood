@@ -839,23 +839,59 @@ fn interp_subst_ty(
 
 fn Interp.coerce_val_to_ty(mut rt: Interp, val_id: ValId, ty: taut_typecheck.TypeId) -> ValId fails { InterpTrap } {
     if ty.raw == taut_typecheck.NO_TYPE { return val_id }
+    match rt.env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Int
+        | taut_typecheck.TypeKind.Bool
+        | taut_typecheck.TypeKind.Text
+        | taut_typecheck.TypeKind.StaticText
+        | taut_typecheck.TypeKind.Unit
+        | taut_typecheck.TypeKind.Never
+        | taut_typecheck.TypeKind.BigInt
+        | taut_typecheck.TypeKind.Float64
+        | taut_typecheck.TypeKind.RoundingMode => return val_id,
+        _ => {},
+    }
+    let memo: std.Map<u64, u32> = std.Map.new()
+    rt.coerce_val_to_ty_memo(val_id, ty, mut memo)?
+}
+
+fn Interp.coerce_val_to_ty_memo(
+    mut rt: Interp,
+    val_id: ValId,
+    ty: taut_typecheck.TypeId,
+    mut memo: std.Map<u64, u32>,
+) -> ValId fails { InterpTrap } {
+    if ty.raw == taut_typecheck.NO_TYPE { return val_id }
     let tk = rt.env.pool.kind(ty)
     match tk {
         taut_typecheck.TypeKind.Domain { def, unnarrowed } => {
             if unnarrowed { return val_id }
+            let mk: u64 = (val_id.raw.to_u64() << 32u64) | ty.raw.to_u64()
+            match memo.get_view(mk) {
+                .Some(v) => return ValId { raw: v.to_owned() },
+                .None => {},
+            }
             let di_loop: u64 = 0u64
             while di_loop < rt.domains.len() {
                 if rt.domains[di_loop].def_id == def.raw {
                     let qn: str = rt.domains[di_loop].qname.clone()
                     let bty: taut_typecheck.TypeId = rt.domains[di_loop].base_ty
+                    let already_wrapped: bool = match rt.vp.vals[val_id.raw.to_u64()] {
+                        Value.Domain { def_id: cur_def, .. } => cur_def == def.raw,
+                        _ => false,
+                    }
                     let inner = unwrap_domain(rt.vp, val_id)
                     if rt.in_contract {
                         rt.check_domain_invs(di_loop.to_u32(), inner)?
-                        return rt.vp.mk_domain(qn, def.raw, inner)
+                        let res = if already_wrapped { val_id } else { rt.vp.mk_domain(qn, def.raw, inner) }
+                        memo.insert(mk, res.raw)
+                        return res
                     }
-                    let coerced_inner = rt.coerce_val_to_ty(inner, bty)?
+                    let coerced_inner = rt.coerce_val_to_ty_memo(inner, bty, mut memo)?
                     rt.check_domain_invs(di_loop.to_u32(), coerced_inner)?
-                    return rt.vp.mk_domain(qn, def.raw, coerced_inner)
+                    let res = if already_wrapped && coerced_inner.raw == inner.raw { val_id } else { rt.vp.mk_domain(qn, def.raw, coerced_inner) }
+                    memo.insert(mk, res.raw)
+                    return res
                 }
                 di_loop = di_loop + 1u64
             }
@@ -872,7 +908,7 @@ fn Interp.coerce_val_to_ty(mut rt: Interp, val_id: ValId, ty: taut_typecheck.Typ
                         },
                         _ => {},
                     }
-                    let inner = rt.coerce_val_to_ty(val_id, o_env.base_ty)?
+                    let inner = rt.coerce_val_to_ty_memo(val_id, o_env.base_ty, mut memo)?
                     let opv = rt.vp.mk_opaque(qn, def.raw, inner)
                     match rt.opaque_by_qname.get_view(qn) {
                         .Some(ridx_v) => rt.check_opaque_invs(ridx_v.to_owned(), opv)?,
@@ -923,6 +959,12 @@ fn Interp.coerce_val_to_ty(mut rt: Interp, val_id: ValId, ty: taut_typecheck.Typ
             }
         },
         taut_typecheck.TypeKind.Tuple { elems } => {
+            let mk: u64 = (val_id.raw.to_u64() << 32u64) | ty.raw.to_u64()
+            match memo.get_view(mk) {
+                .Some(v) => return ValId { raw: v.to_owned() },
+                .None => {},
+            }
+            let res: ValId = val_id
             match rt.vp.vals[val_id.raw.to_u64()] {
                 Value.Tuple { elems: ve } => {
                     if ve.len == elems.len {
@@ -931,18 +973,26 @@ fn Interp.coerce_val_to_ty(mut rt: Interp, val_id: ValId, ty: taut_typecheck.Typ
                         let i: u32 = 0u32
                         while i < ve.len {
                             let ev = rt.vp.id_at(ve, i)
-                            let nv = rt.coerce_val_to_ty(ev, rt.env.pool.id_at(elems, i))?
+                            let nv = rt.coerce_val_to_ty_memo(ev, rt.env.pool.id_at(elems, i), mut memo)?
                             if nv.raw != ev.raw { changed = true }
                             out.push(nv)
                             i = i + 1u32
                         }
-                        if changed { return rt.vp.mk_tuple(out.view_of()) }
+                        if changed { res = rt.vp.mk_tuple(out.view_of()) }
                     }
                 },
                 _ => {},
             }
+            memo.insert(mk, res.raw)
+            return res
         },
         taut_typecheck.TypeKind.Array { elem } => {
+            let mk: u64 = (val_id.raw.to_u64() << 32u64) | ty.raw.to_u64()
+            match memo.get_view(mk) {
+                .Some(v) => return ValId { raw: v.to_owned() },
+                .None => {},
+            }
+            let res: ValId = val_id
             match rt.vp.vals[val_id.raw.to_u64()] {
                 Value.Array { elems: ve } => {
                     let out: Vec<ValId> = Vec.with_capacity(ve.len.to_u64())
@@ -950,26 +1000,42 @@ fn Interp.coerce_val_to_ty(mut rt: Interp, val_id: ValId, ty: taut_typecheck.Typ
                     let i: u32 = 0u32
                     while i < ve.len {
                         let ev = rt.vp.id_at(ve, i)
-                        let nv = rt.coerce_val_to_ty(ev, elem)?
+                        let nv = rt.coerce_val_to_ty_memo(ev, elem, mut memo)?
                         if nv.raw != ev.raw { changed = true }
                         out.push(nv)
                         i = i + 1u32
                     }
-                    if changed { return rt.vp.mk_array(out.view_of()) }
+                    if changed { res = rt.vp.mk_array(out.view_of()) }
                 },
                 _ => {},
             }
+            memo.insert(mk, res.raw)
+            return res
         },
         taut_typecheck.TypeKind.Secret { inner } => {
+            let mk: u64 = (val_id.raw.to_u64() << 32u64) | ty.raw.to_u64()
+            match memo.get_view(mk) {
+                .Some(v) => return ValId { raw: v.to_owned() },
+                .None => {},
+            }
+            let res: ValId = val_id
             match rt.vp.vals[val_id.raw.to_u64()] {
                 Value.Secret { inner: sv } => {
-                    let nv = rt.coerce_val_to_ty(sv, inner)?
-                    if nv.raw != sv.raw { return rt.vp.mk_secret(nv) }
+                    let nv = rt.coerce_val_to_ty_memo(sv, inner, mut memo)?
+                    if nv.raw != sv.raw { res = rt.vp.mk_secret(nv) }
                 },
                 _ => {},
             }
+            memo.insert(mk, res.raw)
+            return res
         },
         taut_typecheck.TypeKind.Record { fields } => {
+            let mk: u64 = (val_id.raw.to_u64() << 32u64) | ty.raw.to_u64()
+            match memo.get_view(mk) {
+                .Some(v) => return ValId { raw: v.to_owned() },
+                .None => {},
+            }
+            let res: ValId = val_id
             match rt.vp.vals[val_id.raw.to_u64()] {
                 Value.Record { fields: vf } => {
                     let names: Vec<str> = Vec.with_capacity(vf.len.to_u64())
@@ -990,18 +1056,26 @@ fn Interp.coerce_val_to_ty(mut rt: Interp, val_id: ValId, ty: taut_typecheck.Typ
                             }
                             j = j + 1u32
                         }
-                        let nv = if target_ty.raw != taut_typecheck.NO_TYPE { rt.coerce_val_to_ty(fv, target_ty)? } else { fv }
+                        let nv = if target_ty.raw != taut_typecheck.NO_TYPE { rt.coerce_val_to_ty_memo(fv, target_ty, mut memo)? } else { fv }
                         if nv.raw != fv.raw { changed = true }
                         names.push(fnm)
                         vals.push(nv)
                         i = i + 1u32
                     }
-                    if changed { return rt.vp.mk_record(names.view_of(), vals.view_of()) }
+                    if changed { res = rt.vp.mk_record(names.view_of(), vals.view_of()) }
                 },
                 _ => {},
             }
+            memo.insert(mk, res.raw)
+            return res
         },
         taut_typecheck.TypeKind.Struct { def, args } => {
+            let mk: u64 = (val_id.raw.to_u64() << 32u64) | ty.raw.to_u64()
+            match memo.get_view(mk) {
+                .Some(v) => return ValId { raw: v.to_owned() },
+                .None => {},
+            }
+            let res: ValId = val_id
             match rt.vp.vals[val_id.raw.to_u64()] {
                 Value.Struct { def_name, def_id, fields: vf } => {
                     let sdef_name: str = def_name.clone()
@@ -1049,7 +1123,7 @@ fn Interp.coerce_val_to_ty(mut rt: Interp, val_id: ValId, ty: taut_typecheck.Typ
                             }
                             j = j + 1u64
                         }
-                        let nv = if target_ty.raw != taut_typecheck.NO_TYPE { rt.coerce_val_to_ty(fv, target_ty)? } else { fv }
+                        let nv = if target_ty.raw != taut_typecheck.NO_TYPE { rt.coerce_val_to_ty_memo(fv, target_ty, mut memo)? } else { fv }
                         if nv.raw != fv.raw { changed = true }
                         names.push(fnm)
                         vals.push(nv)
@@ -1061,13 +1135,21 @@ fn Interp.coerce_val_to_ty(mut rt: Interp, val_id: ValId, ty: taut_typecheck.Typ
                             .Some(sidx) => rt.check_struct_invs(sidx, sv)?,
                             .None => {},
                         }
-                        return sv
+                        res = sv
                     }
                 },
                 _ => {},
             }
+            memo.insert(mk, res.raw)
+            return res
         },
         taut_typecheck.TypeKind.Adt { def, args, .. } => {
+            let mk: u64 = (val_id.raw.to_u64() << 32u64) | ty.raw.to_u64()
+            match memo.get_view(mk) {
+                .Some(v) => return ValId { raw: v.to_owned() },
+                .None => {},
+            }
+            let res: ValId = val_id
             match rt.vp.vals[val_id.raw.to_u64()] {
                 Value.Variant { owner_name, owner_id, tag, payload } => {
                     let vowner: str = owner_name.clone()
@@ -1119,7 +1201,7 @@ fn Interp.coerce_val_to_ty(mut rt: Interp, val_id: ValId, ty: taut_typecheck.Typ
                                 let av = rt.vp.id_at(va, i)
                                 let nv = if i.to_u64() < tup_tys.len() {
                                     let sty = interp_subst_ty(mut rt.env.pool, tup_tys[i.to_u64()], tp_names, arg_tys, 0u32)
-                                    rt.coerce_val_to_ty(av, sty)?
+                                    rt.coerce_val_to_ty_memo(av, sty, mut memo)?
                                 } else {
                                     av
                                 }
@@ -1127,7 +1209,7 @@ fn Interp.coerce_val_to_ty(mut rt: Interp, val_id: ValId, ty: taut_typecheck.Typ
                                 out.push(nv)
                                 i = i + 1u32
                             }
-                            if changed { return rt.vp.mk_variant_tuple(vowner, vdef_id, vtag, out.view_of()) }
+                            if changed { res = rt.vp.mk_variant_tuple(vowner, vdef_id, vtag, out.view_of()) }
                         },
                         VariantPayload.Record { fields: vf } => {
                             let names: Vec<str> = Vec.with_capacity(vf.len.to_u64())
@@ -1147,18 +1229,20 @@ fn Interp.coerce_val_to_ty(mut rt: Interp, val_id: ValId, ty: taut_typecheck.Typ
                                     }
                                     j = j + 1u64
                                 }
-                                let nv = if target_ty.raw != taut_typecheck.NO_TYPE { rt.coerce_val_to_ty(fv, target_ty)? } else { fv }
+                                let nv = if target_ty.raw != taut_typecheck.NO_TYPE { rt.coerce_val_to_ty_memo(fv, target_ty, mut memo)? } else { fv }
                                 if nv.raw != fv.raw { changed = true }
                                 names.push(fnm)
                                 vals.push(nv)
                                 i = i + 1u32
                             }
-                            if changed { return rt.vp.mk_variant_record(vowner, vdef_id, vtag, names.view_of(), vals.view_of()) }
+                            if changed { res = rt.vp.mk_variant_record(vowner, vdef_id, vtag, names.view_of(), vals.view_of()) }
                         },
                     }
                 },
                 _ => {},
             }
+            memo.insert(mk, res.raw)
+            return res
         },
         _ => {},
     }
@@ -4288,7 +4372,30 @@ fn Interp.eval_call_core(
                                 }
                             }
                         }
-                        let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, b_pns, b_pts)?
+                        let eff_has_lhs: bool = has_lhs
+                        let eff_lhs_val: ValId = lhs_val
+                        let eff_args_r: CoreRange = args_r
+                        // Astra #3: for direct `Array.{set,push,concat}`, evaluate arg 0 (`xs`) with
+                        // `pending_expect_ty = NO_TYPE` so internal traps inside `xs` (e.g.
+                        // `Array.push([x + x, D.from_int(1 / 0)], value: x)`) fire in source order,
+                        // then immediately coerce `xs` before evaluating later args (`1 / 0` / `value` / `ys`).
+                        if ns == "Array" && !has_lhs && args_r.len >= 1u32 && b_pts.len() > 0u64 {
+                            let a0_ca: CoreCallArg = rt.modules[rt.cur_mod_idx.to_u64()].args[args_r.start.to_u64()].clone()
+                            if a0_ca.kind != 2u8 {
+                                rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+                                let a0_sig = rt.eval_expr(a0_ca.value, env_id, false)?
+                                if a0_sig.kind != 0u8 { return a0_sig }
+                                eff_lhs_val = if b_pts[0u64].raw != taut_typecheck.NO_TYPE {
+                                    rt.coerce_val_to_ty(a0_sig.val, b_pts[0u64])?
+                                } else {
+                                    a0_sig.val
+                                }
+                                b_pts[0u64] = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+                                eff_has_lhs = true
+                                eff_args_r = CoreRange { start: args_r.start + 1u32, len: args_r.len - 1u32 }
+                            }
+                        }
+                        let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(eff_args_r, env_id, eff_has_lhs, eff_lhs_val, b_pns, b_pts)?
                         if aborted { return ab_sig }
                         // Contract-mode `Decimal.mul_int` / `Decimal.mul` / `Decimal.div` on unbounded `MathDecimal` / `MathInt`.
                         if rt.in_contract && (ns == "Decimal" || ns == "Decimal53" || ns == "DecimalBig") {

@@ -1986,6 +1986,80 @@ pub fn ok() -> Int = {
     { ok: true },
   );
 
+  // --- 17. Astra c66 #2 multi-element compound array joins ---
+  add(
+    "domain/c66-multi-nested-array-concat",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int uses {} = {
+  let x = D.from_int(n)
+  Array.len(Array.concat([[x + x]], ys: [[x], [x + x]]))
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c66-pair-nested-array-push",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int uses {} = {
+  let x = D.from_int(n)
+  Array.len(Array.push([[x], [x + x]], value: [x]))
+}
+`),
+    { ok: true },
+  );
+
+  // --- 18. Neon C66-3 Array.fold init: D~ with narrowed step fn value ---
+  add(
+    "domain/c66-fold-init-unnarrowed-sfn-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain Qty = Int in 0..=10
+fn sfn(acc: Qty, x: Int) -> Qty = { acc }
+pub export fn f(a: Qty) -> Int = {
+  let empty: Array(Int) = []
+  let q = Array.fold(empty, init: a + a, step: sfn)
+  0
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c66-pipe-fold-init-unnarrowed-sfn-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain Qty = Int in 0..=10
+fn sfn(acc: Qty, x: Int) -> Qty = { acc }
+pub export fn f(a: Qty) -> Int = {
+  let empty: Array(Int) = []
+  let q = empty |> Array.fold(init: a + a, step: sfn)
+  0
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c66-fold-init-unnarrowed-lam-ann-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain Qty = Int in 0..=10
+pub export fn f(a: Qty) -> Int = {
+  let empty: Array(Int) = []
+  let q = Array.fold(empty, init: a + a, step: fn(acc: Qty, x: Int) => acc)
+  0
+}
+`),
+    { ok: true },
+  );
+
   return cases;
 }
 

@@ -222,20 +222,21 @@ fn count_newlines_u32(data: [u8]) -> u32 {
     cnt
 }
 
-fn ty_needs_raw_domain_check(
+fn ty_needs_raw_domain_check_memo(
     env: taut_typecheck.TypeEnv,
     ty: taut_typecheck.TypeId,
-    depth: u32,
+    mut seen: std.Set<u32>,
 ) -> bool {
-    if ty.raw == taut_typecheck.NO_TYPE || depth > 16u32 { return false }
+    if ty.raw == taut_typecheck.NO_TYPE || seen.contains(ty.raw) { return false }
+    seen.insert(ty.raw)
     match env.pool.kind(ty) {
         taut_typecheck.TypeKind.Domain { unnarrowed, .. } => !unnarrowed,
-        taut_typecheck.TypeKind.Secret { inner } => ty_needs_raw_domain_check(env, inner, depth + 1u32),
-        taut_typecheck.TypeKind.Array { elem } => ty_needs_raw_domain_check(env, elem, depth + 1u32),
+        taut_typecheck.TypeKind.Secret { inner } => ty_needs_raw_domain_check_memo(env, inner, mut seen),
+        taut_typecheck.TypeKind.Array { elem } => ty_needs_raw_domain_check_memo(env, elem, mut seen),
         taut_typecheck.TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
             while i < elems.len {
-                if ty_needs_raw_domain_check(env, env.pool.id_at(elems, i), depth + 1u32) { return true }
+                if ty_needs_raw_domain_check_memo(env, env.pool.id_at(elems, i), mut seen) { return true }
                 i = i + 1u32
             }
             false
@@ -243,7 +244,7 @@ fn ty_needs_raw_domain_check(
         taut_typecheck.TypeKind.Record { fields } => {
             let i: u32 = 0u32
             while i < fields.len {
-                if ty_needs_raw_domain_check(env, env.pool.field_at(fields, i).ty, depth + 1u32) { return true }
+                if ty_needs_raw_domain_check_memo(env, env.pool.field_at(fields, i).ty, mut seen) { return true }
                 i = i + 1u32
             }
             false
@@ -257,7 +258,7 @@ fn ty_needs_raw_domain_check(
             }
             let i: u32 = 0u32
             while i < args.len {
-                if ty_needs_raw_domain_check(env, env.pool.id_at(args, i), depth + 1u32) { return true }
+                if ty_needs_raw_domain_check_memo(env, env.pool.id_at(args, i), mut seen) { return true }
                 i = i + 1u32
             }
             false
@@ -268,7 +269,7 @@ fn ty_needs_raw_domain_check(
             if args.len == 0u32 { return false }
             let i: u32 = 0u32
             while i < args.len {
-                if ty_needs_raw_domain_check(env, env.pool.id_at(args, i), depth + 1u32) { return true }
+                if ty_needs_raw_domain_check_memo(env, env.pool.id_at(args, i), mut seen) { return true }
                 i = i + 1u32
             }
             false
@@ -277,13 +278,23 @@ fn ty_needs_raw_domain_check(
             if args.len == 0u32 { return false }
             let i: u32 = 0u32
             while i < args.len {
-                if ty_needs_raw_domain_check(env, env.pool.id_at(args, i), depth + 1u32) { return true }
+                if ty_needs_raw_domain_check_memo(env, env.pool.id_at(args, i), mut seen) { return true }
                 i = i + 1u32
             }
             false
         },
         _ => false,
     }
+}
+
+fn ty_needs_raw_domain_check(
+    env: taut_typecheck.TypeEnv,
+    ty: taut_typecheck.TypeId,
+    _depth: u32,
+) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE { return false }
+    let seen: std.Set<u32> = std.Set.new()
+    ty_needs_raw_domain_check_memo(env, ty, mut seen)
 }
 
 fn emit_domain_check_for_ty(
@@ -1252,12 +1263,43 @@ fn emit_module_js(
                             pub_reexports.push(lsym.clone())
                             exports.push(lsym.clone())
                         } else {
-                            ctx.emit_str("const ")
+                            // Package-private export so public facade contracts can read private top-level `let`s (Astra #5a).
+                            ctx.emit_str("export const ")
+                            internal_exports.push(lsym.clone())
                         }
                         ctx.emit_str(lsym)
                         ctx.emit_str(" = ")
                         emit_expr_js(mut ctx, ld.value)
                         ctx.emit_str(";\n")
+                        // Emit exact-BigInt contract-mode binding for function-typed top-level `let`s (Astra #4).
+                        let let_is_fn: bool = {
+                            let r: bool = false
+                            let lii: u64 = 0u64
+                            while lii < m.let_ids.len() {
+                                let linfo = env.lets[m.let_ids[lii].to_u64()]
+                                if linfo.name == lnm {
+                                    r = linfo.ty.raw != taut_typecheck.NO_TYPE && (env.pool.kind(linfo.ty) is taut_typecheck.TypeKind.Fn { .. })
+                                    break
+                                }
+                                lii = lii + 1u64
+                            }
+                            r
+                        }
+                        if let_is_fn {
+                            let clet_sym: str = "_cLet$$${mprefix}$$${lnm}"
+                            internal_exports.push(clet_sym.clone())
+                            let prev_c: bool = ctx.in_contract
+                            let prev_cm: bool = ctx.contract_mode
+                            ctx.in_contract = true
+                            ctx.contract_mode = true
+                            ctx.emit_str("export const ")
+                            ctx.emit_str(clet_sym)
+                            ctx.emit_str(" = ")
+                            emit_expr_js(mut ctx, ld.value)
+                            ctx.emit_str(";\n")
+                            ctx.in_contract = prev_c
+                            ctx.contract_mode = prev_cm
+                        }
                     },
                     _ => {},
                 }

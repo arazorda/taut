@@ -1333,10 +1333,7 @@ fn check_array_expr(
         let elem_hint: TypeId = if ehint.raw != NO_TYPE {
             ehint
         } else if elem_ty.raw != NO_TYPE {
-            match ctx.env.pool.kind(elem_ty) {
-                TypeKind.Domain { def, unnarrowed: _ } => ctx.env.pool.mk_domain(def, true),
-                _ => elem_ty,
-            }
+            unnarrow_hint_ty(mut ctx.env.pool, elem_ty)
         } else {
             TypeId { raw: NO_TYPE }
         }
@@ -1377,10 +1374,11 @@ fn check_array_expr(
                             collect_nominal_captured_regions(mut ctx.env.pool, t),
                         ),
                     )
+                    let joined: TypeId = join_branch_ty(mut ctx.env.pool, elem_ty, t)
                     if r_u2.raw != 0u32 {
-                        propagate_regions_into_ty(mut ctx.env.pool, elem_ty, r_u2)
+                        propagate_regions_into_ty(mut ctx.env.pool, joined, r_u2)
                     } else {
-                        join_branch_regions(mut ctx.env.pool, elem_ty, t)
+                        joined
                     }
                 },
             }
@@ -2789,6 +2787,100 @@ fn collect_variants_rec(
     }
 }
 
+fn unnarrow_hint_ty(mut pool: TypePool, ty: TypeId) -> TypeId {
+    let memo: std.Map<u32, u32> = std.Map.new()
+    unnarrow_hint_rec(mut pool, ty, mut memo)
+}
+
+fn unnarrow_hint_rec(mut pool: TypePool, ty: TypeId, mut memo: std.Map<u32, u32>) -> TypeId {
+    if ty.raw == NO_TYPE { return ty }
+    match memo.get_view(ty.raw) {
+        Option.Some(v) => return TypeId { raw: v.to_owned() },
+        Option.None => {},
+    }
+    let out: TypeId = match pool.kind(ty) {
+        TypeKind.Domain { def, unnarrowed } => {
+            if unnarrowed { ty } else { pool.mk_domain(def, true) }
+        },
+        TypeKind.Array { elem } => {
+            let ne: TypeId = unnarrow_hint_rec(mut pool, elem, mut memo)
+            if ne.raw == elem.raw { ty } else { pool.mk_array(ne) }
+        },
+        TypeKind.Tuple { elems } => {
+            let changed: bool = false
+            let res: Vec<TypeId> = Vec.with_capacity(elems.len.to_u64())
+            let i: u32 = 0u32
+            while i < elems.len {
+                let ei: TypeId = pool.id_at(elems, i)
+                let ni: TypeId = unnarrow_hint_rec(mut pool, ei, mut memo)
+                if ni.raw != ei.raw { changed = true }
+                res.push(ni)
+                i = i + 1u32
+            }
+            if changed { pool.mk_tuple(res.view_of()) } else { ty }
+        },
+        TypeKind.Record { fields } => {
+            let changed: bool = false
+            let res: Vec<FieldEntry> = Vec.with_capacity(fields.len.to_u64())
+            let i: u32 = 0u32
+            while i < fields.len {
+                let fi: FieldEntry = pool.field_at(fields, i)
+                let ni: TypeId = unnarrow_hint_rec(mut pool, fi.ty, mut memo)
+                if ni.raw != fi.ty.raw { changed = true }
+                res.push(FieldEntry { name: fi.name, ty: ni })
+                i = i + 1u32
+            }
+            if changed { pool.mk_record(res.view_of()) } else { ty }
+        },
+        TypeKind.Adt { def, args, is_open } => {
+            let changed: bool = false
+            let res: Vec<TypeId> = Vec.with_capacity(args.len.to_u64())
+            let i: u32 = 0u32
+            while i < args.len {
+                let ai: TypeId = pool.id_at(args, i)
+                let ni: TypeId = unnarrow_hint_rec(mut pool, ai, mut memo)
+                if ni.raw != ai.raw { changed = true }
+                res.push(ni)
+                i = i + 1u32
+            }
+            if changed { pool.mk_adt(def, res.view_of(), is_open) } else { ty }
+        },
+        TypeKind.Struct { def, args } => {
+            let changed: bool = false
+            let res: Vec<TypeId> = Vec.with_capacity(args.len.to_u64())
+            let i: u32 = 0u32
+            while i < args.len {
+                let ai: TypeId = pool.id_at(args, i)
+                let ni: TypeId = unnarrow_hint_rec(mut pool, ai, mut memo)
+                if ni.raw != ai.raw { changed = true }
+                res.push(ni)
+                i = i + 1u32
+            }
+            if changed { pool.mk_struct(def, res.view_of()) } else { ty }
+        },
+        TypeKind.Opaque { def, args } => {
+            let changed: bool = false
+            let res: Vec<TypeId> = Vec.with_capacity(args.len.to_u64())
+            let i: u32 = 0u32
+            while i < args.len {
+                let ai: TypeId = pool.id_at(args, i)
+                let ni: TypeId = unnarrow_hint_rec(mut pool, ai, mut memo)
+                if ni.raw != ai.raw { changed = true }
+                res.push(ni)
+                i = i + 1u32
+            }
+            if changed { pool.mk_opaque(def, res.view_of()) } else { ty }
+        },
+        TypeKind.Secret { inner } => {
+            let ni: TypeId = unnarrow_hint_rec(mut pool, inner, mut memo)
+            if ni.raw == inner.raw { ty } else { pool.mk_secret(ni) }
+        },
+        _ => ty,
+    }
+    memo.insert(ty.raw, out.raw)
+    out
+}
+
 fn join_branch_ty(mut pool: TypePool, a: TypeId, b: TypeId) -> TypeId {
     if (pool.kind(a) == TypeKind.Text || pool.kind(a) == TypeKind.StaticText)
         && (pool.kind(b) == TypeKind.Text || pool.kind(b) == TypeKind.StaticText)
@@ -2920,6 +3012,37 @@ fn join_dom_unnarrowed(mut pool: TypePool, a: TypeId, b: TypeId, mut memo: std.M
                         }
                         if changed { pool.mk_struct(da, res.view_of()) } else { a }
                     }
+                },
+                _ => a,
+            }
+        },
+        TypeKind.Opaque { def: da, args: aa } => {
+            match kb {
+                TypeKind.Opaque { def: db, args: ab } => {
+                    if da.raw != db.raw || aa.len != ab.len {
+                        a
+                    } else {
+                        let changed: bool = false
+                        let res: Vec<TypeId> = Vec.with_capacity(aa.len.to_u64())
+                        let i: u32 = 0u32
+                        while i < aa.len {
+                            let ai: TypeId = pool.id_at(aa, i)
+                            let ni: TypeId = join_dom_unnarrowed(mut pool, ai, pool.id_at(ab, i), mut memo)
+                            if ni.raw != ai.raw { changed = true }
+                            res.push(ni)
+                            i = i + 1u32
+                        }
+                        if changed { pool.mk_opaque(da, res.view_of()) } else { a }
+                    }
+                },
+                _ => a,
+            }
+        },
+        TypeKind.Secret { inner: ia } => {
+            match kb {
+                TypeKind.Secret { inner: ib } => {
+                    let ni: TypeId = join_dom_unnarrowed(mut pool, ia, ib, mut memo)
+                    if ni.raw != ia.raw { pool.mk_secret(ni) } else { a }
                 },
                 _ => a,
             }

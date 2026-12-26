@@ -2740,6 +2740,105 @@ pub export fn f() -> Int uses {}
       expectStatus: "trap",
       expectTrapKind: "DomainBoundViolation",
     },
+
+    // --- 27. Astra c66: direct Array.{push,set,concat} arg-0 eval completes before narrowing + shared DAG memo ---
+    {
+      id: "domain/c66-order-simple-direct-push-div0",
+      group: "domain",
+      src: `module OrderSimpleDirectPush
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int uses {} = {
+  let x = D.from_int(n)
+  Array.len(Array.push([x + x, D.from_int(1 / 0)], value: x))
+}
+`,
+      fn: "OrderSimpleDirectPush.wrap",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c66-order-simple-direct-set-div0",
+      group: "domain",
+      src: `module OrderSimpleDirectSet
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int uses {} = {
+  let x = D.from_int(n)
+  Array.len(Array.set([x + x, D.from_int(1 / 0)], 0, value: x))
+}
+`,
+      fn: "OrderSimpleDirectSet.wrap",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c66-order-simple-direct-concat-div0",
+      group: "domain",
+      src: `module OrderSimpleDirectConcat
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int uses {} = {
+  let x = D.from_int(n)
+  Array.len(Array.concat([x + x, D.from_int(1 / 0)], ys: [x]))
+}
+`,
+      fn: "OrderSimpleDirectConcat.wrap",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c66-dag-direct-28",
+      group: "domain",
+      src: `module SharedDag28
+level L1
+realm shared
+import Core.Array
+pub export fn f(x0: Int) -> Int uses {} = {
+  let x1 = (x0, x0)
+  let x2 = (x1, x1)
+  let x3 = (x2, x2)
+  let x4 = (x3, x3)
+  let x5 = (x4, x4)
+  let x6 = (x5, x5)
+  let x7 = (x6, x6)
+  let x8 = (x7, x7)
+  let x9 = (x8, x8)
+  let x10 = (x9, x9)
+  let x11 = (x10, x10)
+  let x12 = (x11, x11)
+  let x13 = (x12, x12)
+  let x14 = (x13, x13)
+  let x15 = (x14, x14)
+  let x16 = (x15, x15)
+  let x17 = (x16, x16)
+  let x18 = (x17, x17)
+  let x19 = (x18, x18)
+  let x20 = (x19, x19)
+  let x21 = (x20, x20)
+  let x22 = (x21, x21)
+  let x23 = (x22, x22)
+  let x24 = (x23, x23)
+  let x25 = (x24, x24)
+  let x26 = (x25, x25)
+  let x27 = (x26, x26)
+  let x28 = (x27, x27)
+  Array.len(Array.concat([x28], ys: [x28]))
+}
+`,
+      fn: "SharedDag28.f",
+      args: [vInt(1)],
+      expectStatus: "ok",
+    },
   ];
 }
 

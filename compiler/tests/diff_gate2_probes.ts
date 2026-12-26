@@ -2251,6 +2251,129 @@ pub export fn caught(x: D) -> Int uses {} = {
     return run3WayCase(b, "c719/c65-4-contract-fold-fnref-order", src, "main", [vInt(60)], { isExport: true, specs: true });
   });
 
+  // =========================================================================
+  // Section V: #730 Astra 6.3 XHigh Commit 66 Freeze Confirmation (#1/#4/#5/#6)
+  // =========================================================================
+  const Q730 = `module Astra730\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\n`;
+  add("c730/a1-helper-ab", (b) => {
+    const src = `${Q730}pub export fn main(n: Int) -> Int = { let x = D.from_int(n)\n  Array.len(Array.push([(x, x + x)], value: (x, x + x))) + Array.len(Array.push([(x, x + x)], value: (x, x))) }\n`;
+    return run3WayCase(b, "c730/a1-helper-ab", src, "main", [vInt(6)], { isExport: true });
+  });
+  add("c730/a1-helper-ac", (b) => {
+    const src = `${Q730}pub export fn main(n: Int) -> Int = { let x = D.from_int(n)\n  Array.len(Array.push([(x, x + x)], value: (x, x + x))) + Array.len(Array.push([(x + x, x)], value: (x + x, x))) }\n`;
+    return run3WayCase(b, "c730/a1-helper-ac", src, "main", [vInt(6)], { isExport: true });
+  });
+  add("c730/a4-public-alias-map", (b) => {
+    const src = `${Q730}fn inc(x: Int) -> Int = { x + 1 }\npub let step: fn(Int) -> Int = inc\npub export fn main(n: Int) -> Int requires Array.get(Array.map([1], step), 0) == 2 = { n }\n`;
+    return run3WayCase(b, "c730/a4-public-alias-map", src, "main", [vInt(5)], { isExport: true, specs: true });
+  });
+  add("c730/a4-contract-fold-alias", (b) => {
+    const src = `${Q730}fn inc(acc: Int, x: Int) -> Int = { acc + x }\npub let step: fn(Int, Int) -> Int = inc\npub export fn main(n: Int) -> Int requires Array.fold([1, 2], init: 9007199254740991, step: step) == 9007199254740991 + 3 = { n }\n`;
+    return run3WayCase(b, "c730/a4-contract-fold-alias", src, "main", [vInt(5)], { isExport: true, specs: true });
+  });
+  add("c730/a4-imported-alias", async (b) => {
+    const proj = makeTempDir("c730-a4-imp-");
+    mkdirSync(join(proj, "src"), { recursive: true });
+    writeFileSync(join(proj, "taut.toml"), `[package]\nname = "impalias"\nversion = "0.1.0"\n`);
+    writeFileSync(join(proj, "src/Lib.tt"), `module Lib\nlevel L1\nrealm shared\npub fn inc(x: Int) -> Int = { x + 1 }\npub let step: fn(Int) -> Int = inc\n`);
+    writeFileSync(join(proj, "src/Client.tt"), `module Client\nlevel L1\nrealm shared\nimport Core.Array\nimport Lib\npub export fn wrap(n: Int) -> Int requires Array.get(Array.map([1], Lib.step), 0) == 2 = { n }\n`);
+    const outDir = join(proj, "out");
+    const br = runTautc(b, ["build", "--js", "--runtime-check-specs", "--out", outDir, proj]);
+    assert(br.signal === null && br.status === 0, `a4-imported-alias build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);
+    const mod = (await import(`${pathToFileURL(join(outDir, "Client.mjs")).href}?v=${Date.now()}-${seq++}`)) as {
+      wrap: (n: number) => { ok: boolean; value?: number };
+    };
+    const r = mod.wrap(7);
+    assertEq(r.ok, true, "wrap(7) ok");
+    assertEq(r.value, 7, "wrap(7) == 7");
+  });
+  add("c730/a5-private-limit-and-pub-dts", async (b) => {
+    const src = `module PrivLim\nlevel L1\nrealm shared\nlet limit: Int = 1\npub let pub_limit: Int = 2\npub export fn wrap(n: Int) -> Int requires n > limit = { n }\n`;
+    const outDir = makeTempDir("c730-a5-");
+    const br = runTautc(b, ["build", "--js", "--runtime-check-specs", "--stdin", "--out", outDir], src);
+    assert(br.signal === null && br.status === 0, `a5 build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);
+    const mod = (await import(`${pathToFileURL(join(outDir, "PrivLim.mjs")).href}?v=${Date.now()}-${seq++}`)) as {
+      pub_limit: number;
+      limit?: number;
+      wrap: (n: number) => { ok: boolean; value?: number };
+    };
+    assertEq(mod.limit, undefined, "private let limit MUST NOT be re-exported from public facade");
+    assertEq(mod.pub_limit, 2, "pub_limit must be exported");
+    assertEq(mod.wrap(2).ok, true, "wrap(2) must pass n > limit");
+    assertEq(mod.wrap(1).ok, false, "wrap(1) must fail n > limit");
+    const dts = readFileSync(join(outDir, "PrivLim.d.mts"), "utf8");
+    assert(dts.includes("export declare const pub_limit: number;"), `PrivLim.d.mts missing pub_limit decl:\n${dts}`);
+    assert(!dts.includes("const limit: number;"), `PrivLim.d.mts must not declare private limit:\n${dts}`);
+  });
+  add("c730/a6-dag-28-linear", async (b) => {
+    const lines = ["module Dag28", "level L1", "realm shared", "import Core.Array", "pub export fn f(n: Int) -> Int = {", "  let x0 = (n, n)"];
+    for (let i = 1; i <= 28; i++) lines.push(`  let x${i} = (x${i - 1}, x${i - 1})`);
+    lines.push("  Array.len(Array.concat([x28], ys: [x28]))", "}");
+    const outDir = makeTempDir("c730-dag28-");
+    const t0 = performance.now();
+    const br = runTautc(b, ["build", "--js", "--stdin", "--out", outDir], lines.join("\n"));
+    const ms = performance.now() - t0;
+    assert(br.signal === null && br.status === 0, `dag28 build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);
+    assert(ms < 500, `c730/a6 dag65-direct-28 took ${ms.toFixed(1)} ms (expected < 500 ms)`);
+  });
+
+  // =========================================================================
+  // Section W: #737 Neon XHigh Commit 66 Freeze Confirmation (C66-1 / C66-4)
+  // =========================================================================
+  const Q736 = `module Neon736\nlevel L1\nrealm shared\nimport Core.Array\npub domain Qty = Int in 0..=100\n`;
+  // C66-4: strict L->R evaluation order in `emit_pipe_js` `_ =>` arm
+  add("c736/c66-4-pipe-lhs-before-rhs", (b) => {
+    const src = `${Q736}pub struct K { f: fn(Int) -> Int }\nfn mk(n: Int) -> K = { K { f: fn(x: Int) -> Int => x + n } }\npub export fn main(n: Int) -> Int = { (1 / (n - n)) |> (mk(n: Array.get([1], 99))).f }\n`;
+    return run3WayCase(b, "c736/c66-4-pipe-lhs-before-rhs", src, "main", [vInt(5)], { isExport: true });
+  });
+  add("c736/c66-4-pipe-lhs-before-rhs-set", (b) => {
+    const src = `${Q736}pub struct K { f: fn(Int) -> Int }\nfn mk(n: Int) -> K = { K { f: fn(x: Int) -> Int => x + n } }\npub export fn main(n: Int) -> Int = { (1 / (n - n)) |> (mk(n: Array.len(Array.set([1], 99, value: 2)))).f }\n`;
+    return run3WayCase(b, "c736/c66-4-pipe-lhs-before-rhs-set", src, "main", [vInt(5)], { isExport: true });
+  });
+  // C66-1: compound array element join & push narrowing
+  add("c736/c66-1-compound-array-push-trap", (b) => {
+    const src = `${Q736}pub export fn main(n: Int) -> Int = { let a = Qty.from_int(n)\n  let xs = [(a, 1), (a + a, 2)]\n  Array.len(Array.push(xs, value: (a, 3))) }\n`;
+    return run3WayCase(b, "c736/c66-1-compound-array-push-trap", src, "main", [vInt(60)], { isExport: true });
+  });
+  add("c736/c66-1-box-array-len-ok", (b) => {
+    const src = `${Q736}pub struct Box { val: Qty }\npub export fn main(n: Int) -> Int = { let a = Qty.from_int(n)\n  let xs = [Box { val: a }, Box { val: a + a }]\n  Array.len(xs) }\n`;
+    return run3WayCase(b, "c736/c66-1-box-array-len-ok", src, "main", [vInt(60)], { isExport: true });
+  });
+
+  // =========================================================================
+  // Section X: #738 Opus 5.6 High B5 — Leaf-qualified dotted-module lookups
+  // =========================================================================
+  add("c738/b5-dotted-leaf-matrix", async (b) => {
+    const proj = makeTempDir("c738-b5-");
+    mkdirSync(join(proj, "src/M"), { recursive: true });
+    mkdirSync(join(proj, "src/P"), { recursive: true });
+    mkdirSync(join(proj, "src/Q"), { recursive: true });
+    writeFileSync(join(proj, "taut.toml"), `[package]\nname = "b5"\nversion = "0.1.0"\n`);
+    writeFileSync(join(proj, "src/M/Lib.tt"), `module M.Lib\nlevel L1\nrealm shared\npub domain Qty = Int in 0..=100\npub struct S { k: Int }\n  invariant self.k < 50\npub type T = | Mk(Int) | Nil\npub let base: Int = 7\npub fn ok(n: Int) -> Bool = { n > 100 }\npub fn add(n: Int) -> Int = { n + 1 }\npub fn un(t: T) -> Int = { match t { Mk(k) => k + 1000, Nil => 0, } }\npub fn sk(s: S) -> Int = { s.k }\npub fn qt(q: Qty) -> Int = { 1 }\n`);
+    writeFileSync(join(proj, "src/P/Aa.tt"), `module P.Aa\nlevel L1\nrealm shared\npub fn f(n: Int) -> Int = { 1 }\npub let b: Int = 1\n`);
+    writeFileSync(join(proj, "src/P/Bb.tt"), `module P.Bb\nlevel L1\nrealm shared\npub fn f(n: Int) -> Int = { 2 }\npub let b: Int = 2\n`);
+    writeFileSync(join(proj, "src/Q/Aa.tt"), `module Q.Aa\nlevel L1\nrealm shared\npub fn f(n: Int) -> Int = { 3 }\n`);
+    writeFileSync(join(proj, "src/M/Main.tt"), `module M.Main\nlevel L1\nrealm shared\nimport Core.Array\nimport M.Lib\nimport P.Aa\nimport P.Bb\nimport Q.Aa\ndomain Qty = Int in 0..=3\nstruct S { k: Int }\n  invariant self.k < 2\ntype T = | Mk(Int) | Nil\nlet base: Int = 99\nfn ok(n: Int) -> Bool = { true }\nfn add(n: Int) -> Int = { Lib.add(n: n) }\npub export fn cCall(n: Int) -> Int = { if Lib.ok(n: n) { 1 } else { 0 } }\npub export fn cPipe(n: Int) -> Int = { n |> Lib.add }\npub export fn cVal(n: Int) -> Int = { Array.get(Array.map([n], Lib.add), 0) }\npub export fn cLet(n: Int) -> Int = { Lib.base }\npub export fn cStruct(n: Int) -> Int = { Lib.sk(s: Lib.S { k: n }) }\npub export fn cCtor(n: Int) -> Int = { Lib.un(t: Lib.Mk(n)) }\npub export fn cReq(n: Int) -> Int requires Lib.ok(n: n) = { n }\npub export fn cWrap(n: Int) -> Int = { add(n: n) }\npub export fn cWrapReq(n: Int) -> Int requires add(n: n) > n = { n }\npub export fn cTwoImp(n: Int) -> Int = { P.Aa.f(n: n) * 100 + Bb.f(n: n) * 10 + Q.Aa.f(n: n) }\npub export fn cTwoLet(n: Int) -> Int = { P.Aa.b * 10 + Bb.b }\n`);
+    const outDir = join(proj, "out");
+    const br = runTautc(b, ["build", "--js", "--runtime-check-specs", "--out", outDir, proj]);
+    assert(br.signal === null && br.status === 0, `c738/b5 build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);
+    const m = (await import(`${pathToFileURL(join(outDir, "M.Main.mjs")).href}?v=${Date.now()}-${seq++}`)) as Record<
+      string,
+      (n: number) => { ok: boolean; value?: number | boolean }
+    >;
+    assertEq(m.cCall!(5).value, 0, "cCall must invoke M.Lib.ok (not local ok)");
+    assertEq(m.cPipe!(5).value, 6, "cPipe must invoke M.Lib.add");
+    assertEq(m.cVal!(5).value, 6, "cVal must pass M.Lib.add");
+    assertEq(m.cLet!(5).value, 7, "cLet must read M.Lib.base (not local 99)");
+    assertEq(m.cStruct!(5).value, 5, "cStruct must construct M.Lib.S (inv < 50, not local < 2)");
+    assertEq(m.cCtor!(5).value, 1005, "cCtor must construct M.Lib.Mk");
+    assertEq(m.cReq!(5).ok, false, "cReq(5) must fail M.Lib.ok precondition");
+    assertEq(m.cWrap!(5).value, 6, "cWrap must call M.Lib.add (no self-recursion)");
+    assertEq(m.cWrapReq!(5).ok, true, "cWrapReq must evaluate M.Lib.add in requires");
+    assertEq(m.cTwoImp!(5).value, 123, "cTwoImp must resolve P.Aa, Bb, Q.Aa distinctly");
+    assertEq(m.cTwoLet!(5).value, 12, "cTwoLet must resolve P.Aa.b and Bb.b distinctly");
+  });
+
   return cases;
 }
 

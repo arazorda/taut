@@ -733,7 +733,83 @@ fn mod_name_of_idx(env: taut_typecheck.TypeEnv, mod_idx: u32) -> view str {
     }
 }
 
+fn mod_leaf_name(full: view str) -> view str {
+    let last: u64 = 0u64
+    let i: u64 = 0u64
+    while i < full.len() {
+        if full.byte(i) == 46u8 { last = i + 1u64 }
+        i = i + 1u64
+    }
+    full[last..full.len()]
+}
+
+fn split_last_dot(s: view str) -> Option<(view str, view str)> {
+    let last: u64 = 0u64
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 46u8 {
+            last = i
+            found = true
+        }
+        i = i + 1u64
+    }
+    if found {
+        .Some((s[0u64..last], s[(last + 1u64)..s.len()]))
+    } else {
+        .None
+    }
+}
+
+/// Resolves a module qualifier (full name `"M.Lib"` or leaf segment `"Lib"`)
+/// strictly against `cur_mod`'s own name and its imports (Opus B5).
+fn resolve_mod_idx_js(env: taut_typecheck.TypeEnv, cur_mod_idx: u32, mod_prefix: view str) -> Option<u32> {
+    if mod_prefix.is_empty() { return .None }
+    match find_mod_idx(env, mod_prefix) {
+        .Some(mi) => return .Some(mi),
+        .None => {}
+    }
+    if cur_mod_idx.to_u64() < env.modules.len() {
+        let cm = env.modules[cur_mod_idx.to_u64()]
+        if mod_leaf_name(cm.name) == mod_prefix {
+            return .Some(cur_mod_idx)
+        }
+        let ii: u64 = 0u64
+        while ii < cm.imports.len() {
+            let imp = cm.imports[ii]
+            if mod_leaf_name(imp) == mod_prefix {
+                match find_mod_idx(env, imp) {
+                    .Some(mi) => return .Some(mi),
+                    .None => {}
+                }
+            }
+            ii = ii + 1u64
+        }
+    }
+    .None
+}
+
 fn lookup_domain_by_name(ctx: JsEmitCtx, name: view str) -> Option<u32> {
+    match split_last_dot(name) {
+        .Some((mod_pre, dom_nm)) => {
+            match resolve_mod_idx_js(ctx.type_env, ctx.mod_idx, mod_pre) {
+                .Some(mi) => {
+                    let m = ctx.type_env.modules[mi.to_u64()]
+                    let i: u64 = 0u64
+                    while i < m.domain_ids.len() {
+                        let di = m.domain_ids[i]
+                        if ctx.type_env.domains[di.to_u64()].name == dom_nm {
+                            return .Some(di)
+                        }
+                        i = i + 1u64
+                    }
+                }
+                .None => {}
+            }
+            return .None
+        }
+        .None => {}
+    }
     if ctx.mod_idx.to_u64() < ctx.type_env.modules.len() {
         let m = ctx.type_env.modules[ctx.mod_idx.to_u64()]
         let i: u64 = 0u64
@@ -744,26 +820,37 @@ fn lookup_domain_by_name(ctx: JsEmitCtx, name: view str) -> Option<u32> {
             }
             i = i + 1u64
         }
-    }
-    let j: u64 = 0u64
-    while j < ctx.type_env.domains.len() {
-        if ctx.type_env.domains[j].name == name {
-            return .Some(j.to_u32())
+        let ii: u64 = 0u64
+        while ii < m.imports.len() {
+            match find_mod_idx(ctx.type_env, m.imports[ii]) {
+                .Some(imi) => {
+                    let im = ctx.type_env.modules[imi.to_u64()]
+                    let ki: u64 = 0u64
+                    while ki < im.domain_ids.len() {
+                        let di = im.domain_ids[ki]
+                        if ctx.type_env.domains[di.to_u64()].name == name {
+                            return .Some(di)
+                        }
+                        ki = ki + 1u64
+                    }
+                }
+                .None => {}
+            }
+            ii = ii + 1u64
         }
-        j = j + 1u64
     }
     .None
 }
 
 fn lookup_fn_info(ctx: JsEmitCtx, mod_hint: view str, name: view str) -> Option<u32> {
     if !mod_hint.is_empty() {
-        match find_mod_idx(ctx.type_env, mod_hint) {
+        match resolve_mod_idx_js(ctx.type_env, ctx.mod_idx, mod_hint) {
             .Some(mi) => {
                 let m = ctx.type_env.modules[mi.to_u64()]
                 let i: u64 = 0u64
                 while i < m.fn_ids.len() {
                     let fi = m.fn_ids[i]
-                    if ctx.type_env.fns[fi.to_u64()].name == name {
+                    if ctx.type_env.fns[fi.to_u64()].name == name && (mi == ctx.mod_idx || ctx.type_env.fns[fi.to_u64()].is_pub) {
                         return .Some(fi)
                     }
                     i = i + 1u64
@@ -771,6 +858,7 @@ fn lookup_fn_info(ctx: JsEmitCtx, mod_hint: view str, name: view str) -> Option<
             }
             .None => {}
         }
+        return .None
     }
     // Check current module first.
     if ctx.mod_idx.to_u64() < ctx.type_env.modules.len() {
@@ -808,13 +896,13 @@ fn lookup_fn_info(ctx: JsEmitCtx, mod_hint: view str, name: view str) -> Option<
 
 fn lookup_let_info(ctx: JsEmitCtx, mod_hint: view str, name: view str) -> Option<u32> {
     if !mod_hint.is_empty() {
-        match find_mod_idx(ctx.type_env, mod_hint) {
+        match resolve_mod_idx_js(ctx.type_env, ctx.mod_idx, mod_hint) {
             .Some(mi) => {
                 let m = ctx.type_env.modules[mi.to_u64()]
                 let i: u64 = 0u64
                 while i < m.let_ids.len() {
                     let li = m.let_ids[i]
-                    if ctx.type_env.lets[li.to_u64()].name == name {
+                    if ctx.type_env.lets[li.to_u64()].name == name && (mi == ctx.mod_idx || ctx.type_env.lets[li.to_u64()].is_pub) {
                         return .Some(li)
                     }
                     i = i + 1u64
@@ -822,6 +910,7 @@ fn lookup_let_info(ctx: JsEmitCtx, mod_hint: view str, name: view str) -> Option
             }
             .None => {}
         }
+        return .None
     }
     if ctx.mod_idx.to_u64() < ctx.type_env.modules.len() {
         let m = ctx.type_env.modules[ctx.mod_idx.to_u64()]
@@ -1004,32 +1093,126 @@ fn lookup_variant_in_err(ctx: JsEmitCtx, err_idx: u32, var_name: view str) -> Op
 }
 
 fn lookup_variant(ctx: JsEmitCtx, owner_hint: view str, var_name: view str) -> Option<VariantHit> {
-    // Direct lookup by owner hint if present.
+    // Direct lookup by owner hint if present (NEVER fall through to current module / unrelated import, Opus B5!).
     if !owner_hint.is_empty() {
-        let i: u64 = 0u64
-        while i < ctx.type_env.adts.len() {
-            let a = ctx.type_env.adts[i]
-            let mn = mod_name_of_idx(ctx.type_env, a.mod_idx)
-            if a.name == owner_hint || "${mn}.${a.name}" == owner_hint || mn == owner_hint {
-                match lookup_variant_in_adt(ctx, i.to_u32(), var_name) {
-                    .Some(h) => return .Some(h),
+        // 1. Module qualifier (`Lib.Mk(n)` or `M.Lib.Mk(n)`).
+        match resolve_mod_idx_js(ctx.type_env, ctx.mod_idx, owner_hint) {
+            .Some(mi) => {
+                let m = ctx.type_env.modules[mi.to_u64()]
+                let ai: u64 = 0u64
+                while ai < m.adt_ids.len() {
+                    match lookup_variant_in_adt(ctx, m.adt_ids[ai], var_name) {
+                        .Some(h) => return .Some(h),
+                        .None => {}
+                    }
+                    ai = ai + 1u64
+                }
+                let ei: u64 = 0u64
+                while ei < m.error_ids.len() {
+                    match lookup_variant_in_err(ctx, m.error_ids[ei], var_name) {
+                        .Some(h) => return .Some(h),
+                        .None => {}
+                    }
+                    ei = ei + 1u64
+                }
+                return .None
+            }
+            .None => {}
+        }
+        // 2. Module + Type qualifier (`Lib.MyAdt.Mk(n)` or `M.Lib.MyAdt.Mk(n)`).
+        match split_last_dot(owner_hint) {
+            .Some((mod_pre, type_nm)) => {
+                match resolve_mod_idx_js(ctx.type_env, ctx.mod_idx, mod_pre) {
+                    .Some(mi) => {
+                        let m = ctx.type_env.modules[mi.to_u64()]
+                        let ai: u64 = 0u64
+                        while ai < m.adt_ids.len() {
+                            let idx = m.adt_ids[ai]
+                            if ctx.type_env.adts[idx.to_u64()].name == type_nm {
+                                match lookup_variant_in_adt(ctx, idx, var_name) {
+                                    .Some(h) => return .Some(h),
+                                    .None => {}
+                                }
+                            }
+                            ai = ai + 1u64
+                        }
+                        let ei: u64 = 0u64
+                        while ei < m.error_ids.len() {
+                            let idx = m.error_ids[ei]
+                            if ctx.type_env.errors[idx.to_u64()].name == type_nm {
+                                match lookup_variant_in_err(ctx, idx, var_name) {
+                                    .Some(h) => return .Some(h),
+                                    .None => {}
+                                }
+                            }
+                            ei = ei + 1u64
+                        }
+                        return .None
+                    }
                     .None => {}
                 }
             }
-            i = i + 1u64
+            .None => {}
         }
-        let j: u64 = 0u64
-        while j < ctx.type_env.errors.len() {
-            let e = ctx.type_env.errors[j]
-            let mn = mod_name_of_idx(ctx.type_env, e.mod_idx)
-            if e.name == owner_hint || "${mn}.${e.name}" == owner_hint || mn == owner_hint {
-                match lookup_variant_in_err(ctx, j.to_u32(), var_name) {
-                    .Some(h) => return .Some(h),
+        // 3. Unqualified Type name (`MyAdt.Mk(n)`): current module first, then imports.
+        if ctx.mod_idx.to_u64() < ctx.type_env.modules.len() {
+            let m = ctx.type_env.modules[ctx.mod_idx.to_u64()]
+            let ai: u64 = 0u64
+            while ai < m.adt_ids.len() {
+                let idx = m.adt_ids[ai]
+                if ctx.type_env.adts[idx.to_u64()].name == owner_hint {
+                    match lookup_variant_in_adt(ctx, idx, var_name) {
+                        .Some(h) => return .Some(h),
+                        .None => {}
+                    }
+                }
+                ai = ai + 1u64
+            }
+            let ei: u64 = 0u64
+            while ei < m.error_ids.len() {
+                let idx = m.error_ids[ei]
+                if ctx.type_env.errors[idx.to_u64()].name == owner_hint {
+                    match lookup_variant_in_err(ctx, idx, var_name) {
+                        .Some(h) => return .Some(h),
+                        .None => {}
+                    }
+                }
+                ei = ei + 1u64
+            }
+            let ii: u64 = 0u64
+            while ii < m.imports.len() {
+                match find_mod_idx(ctx.type_env, m.imports[ii]) {
+                    .Some(imi) => {
+                        let im = ctx.type_env.modules[imi.to_u64()]
+                        let kai: u64 = 0u64
+                        while kai < im.adt_ids.len() {
+                            let idx = im.adt_ids[kai]
+                            if ctx.type_env.adts[idx.to_u64()].name == owner_hint {
+                                match lookup_variant_in_adt(ctx, idx, var_name) {
+                                    .Some(h) => return .Some(h),
+                                    .None => {}
+                                }
+                            }
+                            kai = kai + 1u64
+                        }
+                        let kei: u64 = 0u64
+                        while kei < im.error_ids.len() {
+                            let idx = im.error_ids[kei]
+                            if ctx.type_env.errors[idx.to_u64()].name == owner_hint {
+                                match lookup_variant_in_err(ctx, idx, var_name) {
+                                    .Some(h) => return .Some(h),
+                                    .None => {}
+                                }
+                            }
+                            kei = kei + 1u64
+                        }
+                    }
                     .None => {}
                 }
+                ii = ii + 1u64
             }
-            j = j + 1u64
         }
+        return .None
     }
     // Unqualified search: current module first, then imported modules.
     if ctx.mod_idx.to_u64() < ctx.type_env.modules.len() {
@@ -1082,15 +1265,21 @@ fn lookup_variant(ctx: JsEmitCtx, owner_hint: view str, var_name: view str) -> O
 
 fn lookup_struct_info(ctx: JsEmitCtx, mod_hint: view str, name: view str) -> Option<u32> {
     if !mod_hint.is_empty() {
-        let i: u64 = 0u64
-        while i < ctx.type_env.structs.len() {
-            let s = ctx.type_env.structs[i]
-            let mn = mod_name_of_idx(ctx.type_env, s.mod_idx)
-            if s.name == name && mn == mod_hint {
-                return .Some(i.to_u32())
+        match resolve_mod_idx_js(ctx.type_env, ctx.mod_idx, mod_hint) {
+            .Some(mi) => {
+                let m = ctx.type_env.modules[mi.to_u64()]
+                let i: u64 = 0u64
+                while i < m.struct_ids.len() {
+                    let si = m.struct_ids[i]
+                    if ctx.type_env.structs[si.to_u64()].name == name {
+                        return .Some(si)
+                    }
+                    i = i + 1u64
+                }
             }
-            i = i + 1u64
+            .None => {}
         }
+        return .None
     }
     if ctx.mod_idx.to_u64() < ctx.type_env.modules.len() {
         let m = ctx.type_env.modules[ctx.mod_idx.to_u64()]
@@ -3023,6 +3212,12 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                     match lookup_let_info(ctx, "", nm) {
                         .Some(li) => {
                             let l = ctx.type_env.lets[li.to_u64()]
+                            if ctx.contract_mode && l.ty.raw != taut_typecheck.NO_TYPE && (ctx.type_env.pool.kind(l.ty) is taut_typecheck.TypeKind.Fn { .. }) {
+                                let lmn: str = mod_name_of_idx(ctx.type_env, l.mod_idx).to_owned()
+                                let lsym_c: str = "_cLet$$${mangle_mod_prefix(lmn)}$$${l.name}"
+                                ctx.out.push_str(qualify_mod_sym(ctx, l.mod_idx, lsym_c))
+                                return
+                            }
                             ctx.out.push_str(qualify_mod_sym(ctx, l.mod_idx, mangle_js_ident(l.name)))
                             return
                         }
@@ -3087,6 +3282,12 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
             match lookup_let_info(ctx, pre, last) {
                 .Some(li) => {
                     let l = ctx.type_env.lets[li.to_u64()]
+                    if ctx.contract_mode && l.ty.raw != taut_typecheck.NO_TYPE && (ctx.type_env.pool.kind(l.ty) is taut_typecheck.TypeKind.Fn { .. }) {
+                        let lmn: str = mod_name_of_idx(ctx.type_env, l.mod_idx).to_owned()
+                        let lsym_c: str = "_cLet$$${mangle_mod_prefix(lmn)}$$${l.name}"
+                        ctx.out.push_str(qualify_mod_sym(ctx, l.mod_idx, lsym_c))
+                        return
+                    }
                     ctx.out.push_str(qualify_mod_sym(ctx, l.mod_idx, mangle_js_ident(l.name)))
                     return
                 }
@@ -4594,6 +4795,12 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                         match lookup_let_info(ctx, pre, last) {
                             .Some(li) => {
                                 let l = ctx.type_env.lets[li.to_u64()]
+                                if ctx.contract_mode && l.ty.raw != taut_typecheck.NO_TYPE && (ctx.type_env.pool.kind(l.ty) is taut_typecheck.TypeKind.Fn { .. }) {
+                                    let lmn: str = mod_name_of_idx(ctx.type_env, l.mod_idx).to_owned()
+                                    let lsym_c: str = "_cLet$$${mangle_mod_prefix(lmn)}$$${l.name}"
+                                    ctx.out.push_str(qualify_mod_sym(ctx, l.mod_idx, lsym_c))
+                                    return
+                                }
                                 ctx.out.push_str(qualify_mod_sym(ctx, l.mod_idx, mangle_js_ident(l.name)))
                                 return
                             }
@@ -5304,11 +5511,31 @@ fn emit_pipe_js(mut ctx: JsEmitCtx, left: u32, right: u32, pipe_expr_id: u32) {
             emit_call_js(mut ctx, callee, args, trailing_block, left, pipe_expr_id, js_no_type())
         }
         _ => {
-            ctx.out.push_byte(40u8)
-            emit_expr_js(mut ctx, right)
-            ctx.out.push_str(")(")
-            emit_expr_js(mut ctx, left)
-            ctx.out.push_byte(41u8)
+            let saved_pp = clone_bytes(ctx.pending_stmts)
+            ctx.pending_stmts = std.bytes.Bytes.new()
+            let l_js = capture_expr_js(mut ctx, left)
+            let l_p = bytes_to_str_lossy(ctx.pending_stmts)
+            ctx.pending_stmts = std.bytes.Bytes.new()
+            let r_js = capture_expr_js(mut ctx, right)
+            let r_p = bytes_to_str_lossy(ctx.pending_stmts)
+            ctx.pending_stmts = move saved_pp
+            let r_is_trivial: bool = r_p.is_empty() && match ctx.ast.exprs[right.to_u64()].kind {
+                taut_syntax.ExprKind.Lambda { .. } => true,
+                taut_syntax.ExprKind.Var { .. } => true,
+                _ => false,
+            }
+            if r_is_trivial {
+                if !l_p.is_empty() { ctx.pending_stmts.push_str(l_p) }
+                ctx.out.push_str("(${r_js})(${l_js})")
+            } else {
+                let pl = ctx.fresh_tmp()
+                let pr = ctx.fresh_tmp()
+                if !l_p.is_empty() { ctx.pending_stmts.push_str(l_p) }
+                ctx.pending_stmts.push_str("const ${pl} = ${l_js};\n")
+                if !r_p.is_empty() { ctx.pending_stmts.push_str(r_p) }
+                ctx.pending_stmts.push_str("const ${pr} = ${r_js};\n")
+                ctx.out.push_str("${pr}(${pl})")
+            }
         }
     }
 }
@@ -5345,12 +5572,13 @@ fn capture_narrow_js(mut ctx: JsEmitCtx, val_js: view str, ty: taut_typecheck.Ty
     try { std.bytes.Bytes.into_str(move cb)? } catch { _ => "" }
 }
 
-fn ty_needs_cbv_narrow_rec(
+fn ty_needs_cbv_narrow_rec_memo(
     env: taut_typecheck.TypeEnv,
     ty: taut_typecheck.TypeId,
-    depth: u32,
+    mut seen: std.Set<u32>,
 ) -> bool {
-    if ty.raw == taut_typecheck.NO_TYPE || depth > 16u32 { return false }
+    if ty.raw == taut_typecheck.NO_TYPE || seen.contains(ty.raw) { return false }
+    seen.insert(ty.raw)
     match env.pool.kind(ty) {
         taut_typecheck.TypeKind.Domain { unnarrowed, .. } => !unnarrowed,
         taut_typecheck.TypeKind.Opaque { def, args } => {
@@ -5362,17 +5590,17 @@ fn ty_needs_cbv_narrow_rec(
             }
             let i: u32 = 0u32
             while i < args.len {
-                if ty_needs_cbv_narrow_rec(env, env.pool.id_at(args, i), depth + 1u32) { return true }
+                if ty_needs_cbv_narrow_rec_memo(env, env.pool.id_at(args, i), mut seen) { return true }
                 i = i + 1u32
             }
             false
         }
-        taut_typecheck.TypeKind.Secret { inner } => ty_needs_cbv_narrow_rec(env, inner, depth + 1u32),
-        taut_typecheck.TypeKind.Array { elem } => ty_needs_cbv_narrow_rec(env, elem, depth + 1u32),
+        taut_typecheck.TypeKind.Secret { inner } => ty_needs_cbv_narrow_rec_memo(env, inner, mut seen),
+        taut_typecheck.TypeKind.Array { elem } => ty_needs_cbv_narrow_rec_memo(env, elem, mut seen),
         taut_typecheck.TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
             while i < elems.len {
-                if ty_needs_cbv_narrow_rec(env, env.pool.id_at(elems, i), depth + 1u32) { return true }
+                if ty_needs_cbv_narrow_rec_memo(env, env.pool.id_at(elems, i), mut seen) { return true }
                 i = i + 1u32
             }
             false
@@ -5380,7 +5608,7 @@ fn ty_needs_cbv_narrow_rec(
         taut_typecheck.TypeKind.Record { fields } => {
             let i: u32 = 0u32
             while i < fields.len {
-                if ty_needs_cbv_narrow_rec(env, env.pool.field_at(fields, i).ty, depth + 1u32) { return true }
+                if ty_needs_cbv_narrow_rec_memo(env, env.pool.field_at(fields, i).ty, mut seen) { return true }
                 i = i + 1u32
             }
             false
@@ -5390,7 +5618,7 @@ fn ty_needs_cbv_narrow_rec(
             if args.len == 0u32 { return false }
             let i: u32 = 0u32
             while i < args.len {
-                if ty_needs_cbv_narrow_rec(env, env.pool.id_at(args, i), depth + 1u32) { return true }
+                if ty_needs_cbv_narrow_rec_memo(env, env.pool.id_at(args, i), mut seen) { return true }
                 i = i + 1u32
             }
             false
@@ -5399,13 +5627,23 @@ fn ty_needs_cbv_narrow_rec(
             if args.len == 0u32 { return false }
             let i: u32 = 0u32
             while i < args.len {
-                if ty_needs_cbv_narrow_rec(env, env.pool.id_at(args, i), depth + 1u32) { return true }
+                if ty_needs_cbv_narrow_rec_memo(env, env.pool.id_at(args, i), mut seen) { return true }
                 i = i + 1u32
             }
             false
         }
         _ => false,
     }
+}
+
+fn ty_needs_cbv_narrow_rec(
+    env: taut_typecheck.TypeEnv,
+    ty: taut_typecheck.TypeId,
+    _depth: u32,
+) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE { return false }
+    let seen: std.Set<u32> = std.Set.new()
+    ty_needs_cbv_narrow_rec_memo(env, ty, mut seen)
 }
 
 pub fn ensure_contract_fn_helper(
@@ -7526,7 +7764,7 @@ fn ty_contains_domain_rec(
         }
         _ => false,
     }
-    let _ = visiting.remove(ty.raw)
+    // Keep `ty.raw` permanently in `visiting` so shared DAGs run in O(|types|) instead of O(2^depth) (Astra #6)!
     found
 }
 
@@ -7546,7 +7784,7 @@ fn narrow_ty_key_rec(
     if visiting.contains(ty.raw) { return "C[${ty.raw}]" }
     visiting.insert(ty.raw)
     let res: str = match env.pool.kind(ty) {
-        taut_typecheck.TypeKind.Domain { def, .. } => "D[${def.raw}]",
+        taut_typecheck.TypeKind.Domain { def, unnarrowed } => if unnarrowed { "D[${def.raw}]~" } else { "D[${def.raw}]" },
         taut_typecheck.TypeKind.Secret { inner } => "Sec[${narrow_ty_key_rec(env, inner, mut visiting)}]",
         taut_typecheck.TypeKind.Array { elem } => "Arr[${narrow_ty_key_rec(env, elem, mut visiting)}]",
         taut_typecheck.TypeKind.Tuple { elems } => {
@@ -8055,8 +8293,9 @@ fn ensure_narrow_helper(
     if ty.raw == taut_typecheck.NO_TYPE || !ty_contains_domain(ctx.type_env, ty) {
         return .None
     }
-    let raw_key = narrow_ty_key(ctx.type_env, ty)
-    let key = if ctx.contract_mode { "c:${raw_key}" } else { "r:${raw_key}" }
+    // Key directly by `(mode, TypeId.raw)` so shared DAGs (e.g. narrowed `dag28`) are O(1) per node
+    // with zero 2^N string blowup, while `(D, D~)` vs `(D, D)` stay distinct (Opus/Astra/Reviewer #742)!
+    let key = if ctx.contract_mode { "c:id:${ty.raw}" } else { "r:id:${ty.raw}" }
     match ctx.narrow_helper_ids.get_view_str(key) {
         .Some(id_v) => return .Some(id_v.to_owned()),
         .None => {}
