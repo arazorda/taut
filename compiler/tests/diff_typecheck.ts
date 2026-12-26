@@ -5256,6 +5256,273 @@ pub export fn wrap(n: Int) -> Int fails Bad = {
     { oracleCheck: false },
   );
 
+  // --- 48. Commit 78 #1020 Astra C77 findings (#2, #4, #7, #8, #9) ---
+  add(
+    "domain/c78-astra2-contract-int53-overflow-reject",
+    "domain",
+    wrapMod(`
+pub export fn wrap(n: Int) -> Int
+  requires n < 9007199254740992
+= { n }
+`),
+    { ok: false, code: "InvalidLiteralBounds" },
+  );
+  add(
+    "domain/c78-astra2-contract-dec53-overflow-reject",
+    "domain",
+    wrapMod(`
+pub export fn wrap(n: Int) -> Int
+  requires 1.00d < 90071992547409.92d
+= { n }
+`),
+    { ok: false, code: "InvalidLiteralBounds" },
+  );
+  add(
+    "perf/c78-astra4-meet-domain-narrowing-dag24",
+    "perf",
+    wrapMod(`
+import Core.Array
+pub domain Q = Int in 0..=10
+pub struct S(a) { v: a }
+pub export fn wrap(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let a0 = q + q
+  let b0 = q
+  let a1 = (a0, a0)
+  let b1 = (b0, b0)
+  let a2 = (a1, a1)
+  let b2 = (b1, b1)
+  let a3 = (a2, a2)
+  let b3 = (b2, b2)
+  let a4 = (a3, a3)
+  let b4 = (b3, b3)
+  let a5 = (a4, a4)
+  let b5 = (b4, b4)
+  let a6 = (a5, a5)
+  let b6 = (b5, b5)
+  let a7 = (a6, a6)
+  let b7 = (b6, b6)
+  let a8 = (a7, a7)
+  let b8 = (b7, b7)
+  let a9 = (a8, a8)
+  let b9 = (b8, b8)
+  let a10 = (a9, a9)
+  let b10 = (b9, b9)
+  let a11 = (a10, a10)
+  let b11 = (b10, b10)
+  let a12 = (a11, a11)
+  let b12 = (b11, b11)
+  let a13 = (a12, a12)
+  let b13 = (b12, b12)
+  let a14 = (a13, a13)
+  let b14 = (b13, b13)
+  let a15 = (a14, a14)
+  let b15 = (b14, b14)
+  let a16 = (a15, a15)
+  let b16 = (b15, b15)
+  let a17 = (a16, a16)
+  let b17 = (b16, b16)
+  let a18 = (a17, a17)
+  let b18 = (b17, b17)
+  let a19 = (a18, a18)
+  let b19 = (b18, b18)
+  let a20 = (a19, a19)
+  let b20 = (b19, b19)
+  let a21 = (a20, a20)
+  let b21 = (b20, b20)
+  let a22 = (a21, a21)
+  let b22 = (b21, b21)
+  let a23 = (a22, a22)
+  let b23 = (b22, b22)
+  let a24 = (a23, a23)
+  let b24 = (b23, b23)
+  let xs = Array.push([S { v: a24 }], value: S { v: b24 })
+  Array.len(xs)
+}
+`),
+    { ok: true },
+    { maxElapsedMs: 250 },
+  );
+  add(
+    "domain/c78-astra7-pipe-block-if-match-domain-from-ok",
+    "domain",
+    wrapMod(`
+pub domain B = BigInt in -100..=100
+pub domain I32 = Int32 in -100..=100
+pub domain DB = DecimalBig(2) in -100.00d..=100.00d
+pub export fn wrap(n: Int) -> Int = {
+  let _ = { 5 } |> B.from_int
+  let _ = (if n == 5 { 5 } else { -5 }) |> B.from_int
+  let _ = match n { 5 => 5, _ => -5, } |> B.from_int
+  let _ = { 5 } |> I32.from_int
+  let _ = (if n == 5 { 1.00d } else { -1.00d }) |> DB.from_decimal
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c78-astra8-generic-same-mod-opaque-lit-ok",
+    "domain",
+    wrapMod(`
+pub opaque type X(a) = a
+pub export fn wrap(n: Int) -> Int = {
+  let x1: X(BigInt) = -5
+  let x2: X(Int32) = -5
+  let x3: X(DecimalBig(2)) = -1.00d
+  let x4: X(BigInt) = 5
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "core/c78-astra9-try-map-dedup-error-defs",
+    "core",
+    wrapMod(`
+import Core.Array
+pub error Bad = | Bad { msg: Text }
+pub export fn wrap(n: Int) -> Int fails Bad = {
+  let xs = Array.try_map([n], fn(x: Int) => if x > 1 { fail Bad { msg: "a" } } else { fail Bad { msg: "b" } })?
+  Array.len(xs)
+}
+`),
+    { ok: true },
+    { oracleCheck: false },
+  );
+
+  // --- 49. Commit 78 #1042 Neon XHigh Commit 77 blockers (#1-#5) ---
+  add(
+    "domain/c78-neon1-ap-discard-d-and-pos-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub opaque type Pos = Int invariant self > 3
+fn ap(g: fn(Int) -> a, x: a) -> fn(Int) -> a = {
+  let y = g(0)
+  fn(j: Int) => x
+}
+pub export fn wrap(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let a: fn(Int) -> D = (fn(i: Int) => q + q) |> ap(x: q)
+  let b: fn(Int) -> Pos = (fn(i: Int) => 1) |> ap(x: n)
+  n
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c78-neon2-hint-only-prior-field-ctors-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub struct Pair(a) { x: a, y: a }
+pub type R(a) = | MkR { x: a, y: a }
+pub type T(a) = | MkT(a, a)
+fn id(v: a) -> a = v
+pub export fn wrap(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let p: Pair(D) = id(v: Pair { x: q, y: 11 })
+  let r: R(D) = id(v: MkR { x: q, y: 11 })
+  let t: T(D) = id(v: MkT(q, 11))
+  let pa: Pair(Array(D)) = id(v: Pair { x: [q], y: [11] })
+  1
+}
+`),
+    { ok: true, minNarrowings: 4 },
+  );
+  add(
+    "domain/c78-neon31-fn-slot-variance-compounds-ok",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+pub struct Box(a) { v: a }
+pub type Mb(a) = | None | Some(a)
+pub struct CF(a, b) { first: a, f: fn(Box(a)) -> b }
+pub struct CR(a, b) { first: a, f: fn({ a: a }) -> b }
+pub struct CM(a, b) { first: a, f: fn(Mb(a)) -> b }
+pub struct CO(a, b) { first: a, f: fn(Int) -> { a: a } }
+pub export fn wrap(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let base_b = CF { first: q + q, f: fn(b) => 1 }
+  let _ = CF { first: q, f: base_b.f }
+  let base_r = CR { first: q + q, f: fn(r) => 1 }
+  let _ = CR { first: q, f: base_r.f }
+  let base_m = CM { first: q + q, f: fn(m) => 1 }
+  let _ = CM { first: q, f: base_m.f }
+  let base_o = CO { first: q, f: fn(i: Int) => { a: q } }
+  let _ = CO { first: q + q, f: base_o.f }
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c78-neon31-fn-slot-sink-contra-reject",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+pub struct Sink(a) { put: fn(a) -> Int }
+pub struct CS(a, b) { first: a, f: fn(Sink(a)) -> b }
+pub export fn wrap(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let base = CS { first: q + q, f: fn(s) => 1 }
+  let _ = CS { first: q, f: base.f }
+  1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c78-neon32-arr-join-fn-field-qtilde-ok",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+pub struct S(a) { x: a, f: fn(Int) -> a }
+pub type R(a) = | MkR { x: a, f: fn(Int) -> a }
+pub type T(a) = | MkT(a, fn(Int) -> a)
+pub export fn wrap(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let bs = S { x: q + q, f: fn(i: Int) => q + q }
+  let xs = [bs, S { x: q, f: fn(i: Int) => q + q }]
+  let br = MkR { x: q + q, f: fn(i: Int) => q + q }
+  let rs = [br, MkR { x: q, f: fn(i: Int) => q + q }]
+  let bt = MkT(q + q, fn(i: Int) => q + q)
+  let ts = [bt, MkT(q, fn(i: Int) => q + q)]
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c78-neon42-opaque-float-lit-ok",
+    "domain",
+    wrapMod(`
+pub opaque type OF = FiniteFloat
+pub opaque type OG(a) = a
+pub export fn wrap(n: Int) -> Int = {
+  let x1: OF = 1.5
+  let x2: OF = -1.5
+  let x3: OG(FiniteFloat) = 2.5
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c78-neon43-opaque-chain-single-layer-reject",
+    "domain",
+    wrapMod(`
+pub opaque type O1 = BigInt
+pub opaque type O2 = O1
+pub export fn wrap(n: Int) -> Int = {
+  let x: O2 = -99999999999999999999
+  1
+}
+`),
+    { ok: false, code: "InvalidLiteralBounds" },
+  );
+
   return cases;
 }
 

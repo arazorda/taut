@@ -4831,6 +4831,360 @@ pub export fn main(n: Int) -> Int = {
       args: [vInt(0)],
       expectStatus: "ok",
     },
+
+    // --- C78 / #1021: Generic-arg compound literal evaluation order (Astra #1, #3, #6; Neon #4.2) ---
+    {
+      id: "domain/c78-gen-struct-tup-div0",
+      group: "domain",
+      src: `module C78GenStructTup
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct R { v: (D, Int) }
+pub fn id(v: a) -> a = v
+pub export fn main() -> Int = {
+  let r: R = id(v: R { v: (11, 1 / 0) })
+  1
+}
+`,
+      fn: "C78GenStructTup.main",
+      args: [],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c78-gen-tup-opaque-div0",
+      group: "domain",
+      src: `module C78GenTupOp
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub opaque type B = Int
+pub fn id(v: a) -> a = v
+pub export fn main(b: B) -> Int = {
+  let r: (D, B, Int) = id(v: (11, b, 1 / 0))
+  1
+}
+`,
+      fn: "C78GenTupOp.main",
+      args: [vOpaque("C78GenTupOp", "B", vInt(1))],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c78-gen-tup-div0",
+      group: "domain",
+      src: `module C78GenTup
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub fn id(v: a) -> a = v
+pub export fn main() -> Int = {
+  let y: (D, Int) = id(v: (11, 1 / 0))
+  1
+}
+`,
+      fn: "C78GenTup.main",
+      args: [],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c78-gen-arr-div0",
+      group: "domain",
+      src: `module C78GenArr
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub fn id(v: a) -> a = v
+pub export fn main() -> Int = {
+  let y: Array(D) = id(v: [11, 1 / 0])
+  1
+}
+`,
+      fn: "C78GenArr.main",
+      args: [],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c78-gen-rec-div0",
+      group: "domain",
+      src: `module C78GenRec
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub fn id(v: a) -> a = v
+pub export fn main() -> Int = {
+  let y: { a: D, b: Int } = id(v: { a: 11, b: 1 / 0 })
+  1
+}
+`,
+      fn: "C78GenRec.main",
+      args: [],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c78-gen-pick-arr-bound",
+      group: "domain",
+      src: `module C78PickArr
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub fn pick(x: a, y: a) -> a = y
+pub export fn main(q: D) -> Int = {
+  let y: Array(D) = pick(x: [q], y: [11])
+  1
+}
+`,
+      fn: "C78PickArr.main",
+      args: [vDomain("C78PickArr", "D", vInt(5))],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c78-gen-tup-bound",
+      group: "domain",
+      src: `module C78GenTupBound
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub fn id(v: a) -> a = v
+pub export fn main() -> Int = {
+  let y: (D, Int) = id(v: (11, 1))
+  1
+}
+`,
+      fn: "C78GenTupBound.main",
+      args: [],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c78-gen-struct-arr-bound",
+      group: "domain",
+      src: `module C78GenStructArrBound
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub struct R { v: Array(D) }
+pub fn id(v: a) -> a = v
+pub export fn main() -> Int = {
+  let y: R = id(v: R { v: [11] })
+  1
+}
+`,
+      fn: "C78GenStructArrBound.main",
+      args: [],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c78-gen-struct-scalar-bound",
+      group: "domain",
+      src: `module C78GenStructScalar
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct R2 { d: D, n: Int }
+pub fn id(v: a) -> a = v
+pub export fn main() -> Int = {
+  let y: R2 = id(v: R2 { d: 11, n: 1 / 0 })
+  1
+}
+`,
+      fn: "C78GenStructScalar.main",
+      args: [],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c78-gen-nested-struct-if-and-arr",
+      group: "domain",
+      src: `module C78GenNested
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub struct R { v: (D, Int) }
+pub fn id(v: a) -> a = v
+pub export fn if_tup() -> Int = {
+  let r: R = id(v: R { v: if true { (11, 1 / 0) } else { (0, 0) } })
+  1
+}
+pub export fn arr_struct_tup() -> Int = {
+  let r: Array(R) = id(v: [R { v: (11, 1 / 0) }])
+  1
+}
+pub export fn tup_struct_bound() -> Int = {
+  let r: (R, Int) = id(v: (R { v: (11, 0) }, 1 / 0))
+  1
+}
+`,
+      fn: "C78GenNested.if_tup",
+      args: [],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c78-gen-arr-struct-tup-div0",
+      group: "domain",
+      src: `module C78GenNested2
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub struct R { v: (D, Int) }
+pub fn id(v: a) -> a = v
+pub export fn main() -> Int = {
+  let r: Array(R) = id(v: [R { v: (11, 1 / 0) }])
+  1
+}
+`,
+      fn: "C78GenNested2.main",
+      args: [],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c78-gen-tup-struct-bound",
+      group: "domain",
+      src: `module C78GenNested3
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct R { v: (D, Int) }
+pub fn id(v: a) -> a = v
+pub export fn main() -> Int = {
+  let r: (R, Int) = id(v: (R { v: (11, 0) }, 1 / 0))
+  1
+}
+`,
+      fn: "C78GenNested3.main",
+      args: [],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+
+    // --- C78 / Opus B23a, B23b, B23c ---
+    {
+      id: "domain/c78-b23a-drop-generic-tup-bound",
+      group: "domain",
+      src: `module C78B23a
+level L1
+realm shared
+pub domain Q = Int in 0..=10
+pub type Op(a) = | No | So(a)
+fn hd(p: (a, Int)) -> Op(a) = No
+pub export fn main(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let v: Op(Q) = hd(p: (q + q, 1))
+  1
+}
+`,
+      fn: "C78B23a.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c78-b23a-drop-generic-tup-before-div0",
+      group: "domain",
+      src: `module C78B23a2
+level L1
+realm shared
+pub domain Q = Int in 0..=10
+pub type Op(a) = | No | So(a)
+fn hd(p: (a, Int), k: Int) -> Op(a) = No
+pub export fn main() -> Int = {
+  let v: Op(Q) = hd(p: (12, 1), k: 1 / 0)
+  1
+}
+`,
+      fn: "C78B23a2.main",
+      args: [],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "numerics/c78-b23b-int32-neg-lit-ops",
+      group: "numerics",
+      src: `module C78B23b
+level L1
+realm shared
+pub export fn main(n: Int) -> Int = {
+  let i1: Int32 = -5
+  let r1 = if i1 == -5 { 1 } else { 0 }
+  let i2: Int32 = 7
+  let r2 = if -5 < i2 { 1 } else { 0 }
+  let r3 = if i2 + -5 == 2 { 1 } else { 0 }
+  let r4 = if i2 != -5 { 1 } else { 0 }
+  r1 + r2 + r3 + r4 + n
+}
+`,
+      fn: "C78B23b.main",
+      args: [vInt(0)],
+      expectStatus: "ok",
+    },
+    {
+      id: "numerics/c78-b23c-wrap32-neg-min",
+      group: "numerics",
+      src: `module C78B23c
+level L1
+realm shared
+pub export fn main(n: Int) -> Int = {
+  let w: WrapInt32 = -2147483648
+  let v = -w
+  if v == w { 1 } else { 2 }
+}
+`,
+      fn: "C78B23c.main",
+      args: [vInt(0)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c78-b23c-wrap32-requires-min",
+      group: "contracts",
+      src: `module C78B23cReq
+level L1
+realm shared
+pub export fn f(i: WrapInt32) -> WrapInt32
+  requires i > -2147483648
+= -i
+`,
+      fn: "C78B23cReq.f",
+      args: [vWrapInt32(1)],
+      expectStatus: "ok",
+    },
+    {
+      id: "numerics/c78-opaque-finite-float-unwrap-cmp",
+      group: "numerics",
+      src: `module C78OpaqueFF
+level L1
+realm shared
+pub opaque type OF = FiniteFloat
+pub opaque type OB = Bool
+pub opaque type OT = Text
+pub export fn main(n: Int) -> Int = {
+  let a: OF = 1.5
+  let b: OF = -1.5
+  let x: FiniteFloat = a
+  let y: FiniteFloat = b
+  let ob: OB = true
+  let xb: Bool = ob
+  let ot: OT = "hi"
+  let xt: Text = ot
+  if x > y && xb && xt == "hi" { 1 } else { 2 }
+}
+`,
+      fn: "C78OpaqueFF.main",
+      args: [vInt(0)],
+      expectStatus: "ok",
+    },
   ];
 }
 

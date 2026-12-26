@@ -38,7 +38,8 @@ fn check_expr_inner(mut ctx: CheckCtx, expr_id: u32, expected: TypeId) -> TypeId
         taut_syntax.ExprKind.StrLit { val: _ } => TY_STATIC_TEXT,
         taut_syntax.ExprKind.MultilineStrLit { val: _, lines: _ } => TY_STATIC_TEXT,
         taut_syntax.ExprKind.FloatLit { raw: _ } => {
-            if expected.raw == TY_FINITE_FLOAT.raw { TY_FINITE_FLOAT } else { TY_FLOAT64 }
+            let ef: TypeId = unwrap_same_mod_opaque_lit_target(mut ctx, expected)
+            if ef.raw == TY_FINITE_FLOAT.raw { TY_FINITE_FLOAT } else { TY_FLOAT64 }
         },
         taut_syntax.ExprKind.IntLit { raw } => {
             let prev_ho_il: bool = ctx.hint_only
@@ -221,30 +222,24 @@ fn check_expr_inner(mut ctx: CheckCtx, expr_id: u32, expected: TypeId) -> TypeId
     }
 }
 
-fn unwrap_same_mod_opaque_lit_target(ctx: CheckCtx, expected: TypeId) -> TypeId {
-    let cur: TypeId = expected
-    let depth: u32 = 0u32
-    while depth < 16u32 && cur.raw != NO_TYPE {
-        match ctx.env.pool.kind(cur) {
-            TypeKind.Opaque { def, args } => {
-                if args.len != 0u32 { return cur }
-                match ctx.env.opaque_by_def.get_view(def.raw) {
-                    Option.Some(oidx_v) => {
-                        let op: view OpaqueInfo = ctx.env.opaques[oidx_v.to_owned().to_u64()]
-                        if op.mod_idx == ctx.mod_idx && !op.is_foreign {
-                            cur = op.base_ty
-                        } else {
-                            return cur
-                        }
-                    },
-                    Option.None => return cur,
-                }
-            },
-            _ => return cur,
-        }
-        depth = depth + 1u32
+fn unwrap_same_mod_opaque_lit_target(mut ctx: CheckCtx, expected: TypeId) -> TypeId {
+    if expected.raw == NO_TYPE { return expected }
+    // Single-layer unwrap matching Phase 0A `typecheck.ts:3499-3513` (`Neon #4.3`).
+    match ctx.env.pool.kind(expected) {
+        TypeKind.Opaque { def, args } => {
+            match ctx.env.opaque_by_def.get_view(def.raw) {
+                Option.Some(oidx_v) => {
+                    let op: view OpaqueInfo = ctx.env.opaques[oidx_v.to_owned().to_u64()]
+                    if op.mod_idx == ctx.mod_idx && !op.is_foreign {
+                        return instantiate_opaque_base(mut ctx, op.def, op.base_ty, args)
+                    }
+                    expected
+                },
+                Option.None => expected,
+            }
+        },
+        _ => expected,
     }
-    cur
 }
 
 fn check_int_lit(
@@ -254,7 +249,7 @@ fn check_int_lit(
     sp: taut_syntax.NodeSpan,
     expected: TypeId,
 ) -> TypeId {
-    let expected: TypeId = unwrap_same_mod_opaque_lit_target(ctx, expected)
+    let expected: TypeId = unwrap_same_mod_opaque_lit_target(mut ctx, expected)
     let clean: str = strip_underscores(raw)
     let mag: taut_base.BigInt = parse_big_or_zero(clean)
     let v: taut_base.BigInt = if neg && !taut_base.BigInt.is_zero(mag) { taut_base.BigInt.neg(mag) } else { mag }
@@ -332,12 +327,11 @@ fn check_int_lit(
             _ => {},
         }
     }
-    if !ctx.in_contract {
-        let lo53 = parse_big_or_zero(INT53_MIN_STR)
-        let hi53 = parse_big_or_zero(INT53_MAX_STR)
-        if taut_base.BigInt.cmp(v, lo53) < 0i32 || taut_base.BigInt.cmp(v, hi53) > 0i32 {
-            ctx.diag("InvalidLiteralBounds", sp, "Int53 literal '${raw}' out of range")
-        }
+    // Always enforce Int53 representation bounds (including inside contracts; matches Phase 0A `Astra #2`).
+    let lo53 = parse_big_or_zero(INT53_MIN_STR)
+    let hi53 = parse_big_or_zero(INT53_MAX_STR)
+    if taut_base.BigInt.cmp(v, lo53) < 0i32 || taut_base.BigInt.cmp(v, hi53) > 0i32 {
+        ctx.diag("InvalidLiteralBounds", sp, "Int53 literal '${raw}' out of range")
     }
     TY_INT
 }
@@ -349,7 +343,7 @@ fn check_dec_lit(
     sp: taut_syntax.NodeSpan,
     expected: TypeId,
 ) -> TypeId {
-    let expected: TypeId = unwrap_same_mod_opaque_lit_target(ctx, expected)
+    let expected: TypeId = unwrap_same_mod_opaque_lit_target(mut ctx, expected)
     let bytes: [u8] = raw
     let end_i: u64 = bytes.len()
     if end_i > 0u64 && bytes[end_i - 1u64] == 100u8 { end_i = end_i - 1u64 }
@@ -429,7 +423,7 @@ fn check_dec_lit(
         }
     }
     if scale >= 1u8 && scale <= 6u8 {
-        if !ctx.in_contract && !taut_base.BigInt.fits_int53(v) {
+        if !taut_base.BigInt.fits_int53(v) {
             ctx.diag("InvalidLiteralBounds", sp, "Decimal53 literal '${raw}' exceeds 53-bit range")
         }
         ctx.env.pool.mk_decimal53(scale)
@@ -1492,7 +1486,8 @@ fn check_pipe_expr(
         let prev_lf_outer: bool = ctx.last_expr_fallible
         ctx.retry_saw_non_idempotent = false
         ctx.in_try_prop = false
-        let lit_base_hint: TypeId = if is_literal_expr(ctx.ast, cur) && rhs_stack.len() > 0u64 {
+        // Forward `Domain.from_*` base type to ANY pipe LHS expression (blocks, `if`, `match`, parens; `Astra #7`).
+        let lit_base_hint: TypeId = if rhs_stack.len() > 0u64 {
             try_resolve_pipe_domain_base(ctx, rhs_stack[rhs_stack.len() - 1u64])
         } else {
             TypeId { raw: NO_TYPE }
@@ -1917,7 +1912,14 @@ fn check_struct_lit(
             if has_fvar && st_hint_only && f_exp_hint.raw != NO_TYPE && ty_has_type_var(ctx.env.pool, sub_before_s) {
                 ctx.hint_only = true
             }
-            let got: TypeId = check_expr(mut ctx, fi.value, if f_lam_hint.raw != NO_TYPE { f_lam_hint } else if f_sub_hint.raw != NO_TYPE { f_sub_hint } else { f_exp_hint })
+            let s_raw_hint: TypeId = if f_lam_hint.raw != NO_TYPE { f_lam_hint } else if f_sub_hint.raw != NO_TYPE { f_sub_hint } else { f_exp_hint }
+            let seen_op_sh: std.Set<u32> = std.Set.new()
+            let s_eff_hint: TypeId = if st_hint_only && s_raw_hint.raw != NO_TYPE && !ty_contains_opaque(ctx.env.pool, s_raw_hint, mut seen_op_sh) {
+                unnarrow_hint_ty(mut ctx.env.pool, s_raw_hint)
+            } else {
+                s_raw_hint
+            }
+            let got: TypeId = check_expr(mut ctx, fi.value, s_eff_hint)
             ctx.hint_only = false
             let fr1: RegionSetId = collect_ty_regions(mut ctx.env.pool, got)
             let fr2: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, got)
@@ -1948,7 +1950,11 @@ fn check_struct_lit(
                         }
                         let prior_x_s: TypeId = substitute_ty(mut ctx.env.pool, fhint, st_subst)
                         if prior_x_s.raw != fhint.raw {
-                            let _ = unify_ctor_prior_and_assign(mut ctx, fhint, got, mut st_subst, fi.span, "ctor_prior")
+                            if has_exp_subst && ok_assign_s && ty_has_unnarrowed_dom(ctx.env.pool, f_exp_hint) && ty_contains_fn_with_payloads(ctx.env, fhint) {
+                                let _ = unify_generic(mut ctx.env.pool, fhint, unify_tgt_s, mut st_subst, true)
+                            } else {
+                                let _ = unify_ctor_prior_and_assign(mut ctx, fhint, got, mut st_subst, fi.span, "ctor_prior")
+                            }
                         } else if !unify_generic(mut ctx.env.pool, fhint, unify_tgt_s, mut st_subst, false) {
                             let ps: str = format_type(ctx.env.pool, ctx.env.interner, fhint)
                             let gs: str = format_type(ctx.env.pool, ctx.env.interner, unify_tgt_s)
@@ -2145,7 +2151,14 @@ fn check_struct_lit(
                     if is_v && st_hint_only && f_exp_hint.raw != NO_TYPE && ty_has_type_var(ctx.env.pool, sub_before_ar) {
                         ctx.hint_only = true
                     }
-                    let got: TypeId = check_expr(mut ctx, fi.value, if f_lam_hint_ar.raw != NO_TYPE { f_lam_hint_ar } else if f_sub_hint_ar.raw != NO_TYPE { f_sub_hint_ar } else { f_exp_hint })
+                    let ar_raw_hint: TypeId = if f_lam_hint_ar.raw != NO_TYPE { f_lam_hint_ar } else if f_sub_hint_ar.raw != NO_TYPE { f_sub_hint_ar } else { f_exp_hint }
+                    let seen_op_arh: std.Set<u32> = std.Set.new()
+                    let ar_eff_hint: TypeId = if st_hint_only && ar_raw_hint.raw != NO_TYPE && !ty_contains_opaque(ctx.env.pool, ar_raw_hint, mut seen_op_arh) {
+                        unnarrow_hint_ty(mut ctx.env.pool, ar_raw_hint)
+                    } else {
+                        ar_raw_hint
+                    }
+                    let got: TypeId = check_expr(mut ctx, fi.value, ar_eff_hint)
                     ctx.hint_only = false
                     captured_regs = ctx.env.pool.union_regions(captured_regs, collect_ty_regions(mut ctx.env.pool, got))
                     captured_regs = ctx.env.pool.union_regions(captured_regs, collect_nominal_captured_regions(mut ctx.env.pool, got))
@@ -2171,7 +2184,11 @@ fn check_struct_lit(
                             }
                             let prior_x_ar: TypeId = substitute_ty(mut ctx.env.pool, fhint, st_subst)
                             if prior_x_ar.raw != fhint.raw {
-                                let _ = unify_ctor_prior_and_assign(mut ctx, fhint, got, mut st_subst, fi.span, "ctor_prior")
+                                if has_exp_subst && ok_assign_ar && ty_has_unnarrowed_dom(ctx.env.pool, f_exp_hint) && ty_contains_fn_with_payloads(ctx.env, fhint) {
+                                    let _ = unify_generic(mut ctx.env.pool, fhint, unify_tgt_ar, mut st_subst, true)
+                                } else {
+                                    let _ = unify_ctor_prior_and_assign(mut ctx, fhint, got, mut st_subst, fi.span, "ctor_prior")
+                                }
                             } else if !unify_generic(mut ctx.env.pool, fhint, unify_tgt_ar, mut st_subst, false) {
                                 let ps: str = format_type(ctx.env.pool, ctx.env.interner, fhint)
                                 let gs: str = format_type(ctx.env.pool, ctx.env.interner, unify_tgt_ar)

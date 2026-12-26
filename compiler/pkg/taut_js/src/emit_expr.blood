@@ -48,6 +48,7 @@ pub struct JsEmitCtx {
     pub cur_fn_has_fails: bool,
     pub in_try_body: bool,
     pub suppress_implicit_try: bool,
+    pub defer_compound_narrow: bool,
     pub pending_stmts: std.bytes.Bytes,
     pub expr_types: Vec<taut_typecheck.TypeId>,
     pub smap: SourceMapBuilder,
@@ -287,6 +288,7 @@ pub fn JsEmitCtx.new(
         cur_fn_has_fails: false,
         in_try_body: false,
         suppress_implicit_try: false,
+        defer_compound_narrow: false,
         pending_stmts: std.bytes.Bytes.new(),
         expr_types: Vec.new(),
         smap: SourceMapBuilder.new("", "", ""),
@@ -2421,20 +2423,23 @@ fn emit_for_stmt_js(
     ctx.writeln("}")
 }
 
-fn emit_expr_js_seq_into(mut ctx: JsEmitCtx, elem_ids: [u32], open_s: view str, close_s: view str) {
+fn emit_expr_js_seq_into(mut ctx: JsEmitCtx, elem_ids: [u32], open_s: view str, close_s: view str, defer_cn: bool) {
     if elem_ids.len() == 0u64 {
         ctx.out.push_str(open_s)
         ctx.out.push_str(close_s)
         return
     }
     let saved_p = clone_bytes(ctx.pending_stmts)
+    let saved_dcn = ctx.defer_compound_narrow
     let elem_js: Vec<str> = Vec.with_capacity(elem_ids.len())
     let elem_ps: Vec<str> = Vec.with_capacity(elem_ids.len())
     let any_later_pending: bool = false
     let i: u64 = 0u64
     while i < elem_ids.len() {
         ctx.pending_stmts = std.bytes.Bytes.new()
+        ctx.defer_compound_narrow = defer_cn
         let ejs = capture_expr_js(mut ctx, elem_ids[i])
+        ctx.defer_compound_narrow = false
         let ep_len = ctx.pending_stmts.len()
         if i > 0u64 && (ep_len > 0u64 || (!ctx.in_contract && expr_has_fail_or_try(ctx.ast, elem_ids[i]))) {
             any_later_pending = true
@@ -2443,6 +2448,7 @@ fn emit_expr_js_seq_into(mut ctx: JsEmitCtx, elem_ids: [u32], open_s: view str, 
         elem_js.push(ejs)
         i = i + 1u64
     }
+    ctx.defer_compound_narrow = saved_dcn
     ctx.pending_stmts = move saved_p
     if any_later_pending {
         let tmps: Vec<str> = Vec.with_capacity(elem_ids.len())
@@ -3274,6 +3280,8 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
     ctx.cur_expected_ty = js_no_type()
     let cur_suppress_itry = ctx.suppress_implicit_try
     ctx.suppress_implicit_try = false
+    let cur_defer_cn = ctx.defer_compound_narrow
+    ctx.defer_compound_narrow = false
     if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ctx.ast.exprs.len() {
         ctx.out.push_str("undefined")
         return
@@ -3322,6 +3330,7 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
             ctx.out.push_byte(40u8)
             ctx.cur_expected_ty = exp_ty_in
             ctx.suppress_implicit_try = cur_suppress_itry
+            ctx.defer_compound_narrow = cur_defer_cn
             emit_expr_js(mut ctx, inner)
             ctx.out.push_byte(41u8)
         }
@@ -3490,10 +3499,10 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                     _ => {}
                 }
             }
-            if etys.len() > 1u64 {
+            if !cur_defer_cn && etys.len() > 1u64 {
                 emit_call_cbv_inplace(mut ctx, "[", ids.view_of(), etys.view_of(), "]")
             } else {
-                emit_expr_js_seq_into(mut ctx, ids.view_of(), "[", "]")
+                emit_expr_js_seq_into(mut ctx, ids.view_of(), "[", "]", cur_defer_cn)
             }
         }
         taut_syntax.ExprKind.Array { elems } => {
@@ -3520,7 +3529,7 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
             } else {
                 js_no_type()
             }
-            if ids.len() > 1u64 && ty_needs_cbv_narrow_rec(ctx.type_env, elem_ty, 0u32) {
+            if !cur_defer_cn && ids.len() > 1u64 && ty_needs_cbv_narrow_rec(ctx.type_env, elem_ty, 0u32) {
                 let etys: Vec<taut_typecheck.TypeId> = Vec.with_capacity(ids.len())
                 let ei: u64 = 0u64
                 while ei < ids.len() {
@@ -3529,7 +3538,7 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                 }
                 emit_call_cbv_inplace(mut ctx, "[", ids.view_of(), etys.view_of(), "]")
             } else {
-                emit_expr_js_seq_into(mut ctx, ids.view_of(), "[", "]")
+                emit_expr_js_seq_into(mut ctx, ids.view_of(), "[", "]", cur_defer_cn)
             }
         }
         taut_syntax.ExprKind.RecordLit { spread, fields } => {
@@ -3560,7 +3569,7 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                                 }
                                 rj = rj + 1u32
                             }
-                            if i + 1u32 < fields.len && ty_needs_cbv_narrow_rec(ctx.type_env, fty, 0u32) {
+                            if !cur_defer_cn && i + 1u32 < fields.len && ty_needs_cbv_narrow_rec(ctx.type_env, fty, 0u32) {
                                 has_rec_cbv = true
                             }
                             r_ftys.push(fty)
@@ -3598,9 +3607,14 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                     let fi = ctx.ast.field_inits[(fields.start + i).to_u64()]
                     let fnm = ctx.ast.idents[fi.name.to_u64()].name
                     let t = ctx.fresh_tmp()
+                    let saved_dcn = ctx.defer_compound_narrow
+                    ctx.defer_compound_narrow = cur_defer_cn
                     let vjs = capture_expr_js(mut ctx, fi.value)
+                    ctx.defer_compound_narrow = saved_dcn
                     ctx.pending_stmts.push_str("const ${t} = ${vjs};\n")
-                    let f_nty: taut_typecheck.TypeId = if i.to_u64() < r_ftys.len() && ty_needs_cbv_narrow_rec(ctx.type_env, r_ftys[i.to_u64()], 0u32) {
+                    let f_nty: taut_typecheck.TypeId = if cur_defer_cn {
+                        js_no_type()
+                    } else if i.to_u64() < r_ftys.len() && ty_needs_cbv_narrow_rec(ctx.type_env, r_ftys[i.to_u64()], 0u32) {
                         r_ftys[i.to_u64()]
                     } else if spread_ty.raw != taut_typecheck.NO_TYPE {
                         match ctx.type_env.pool.kind(spread_ty) {
@@ -3716,13 +3730,16 @@ pub fn emit_expr_js(mut ctx: JsEmitCtx, expr_id: u32) {
                     let fi = ctx.ast.field_inits[(fields.start + i).to_u64()]
                     let fnm = ctx.ast.idents[fi.name.to_u64()].name
                     ctx.pending_stmts = std.bytes.Bytes.new()
+                    let saved_dcn = ctx.defer_compound_narrow
+                    ctx.defer_compound_narrow = cur_defer_cn
                     let vj = capture_expr_js(mut ctx, fi.value)
+                    ctx.defer_compound_narrow = saved_dcn
                     let vp_len = ctx.pending_stmts.len()
                     if (spread != taut_syntax.NO_ID || i > 0u32) && vp_len > 0u64 { any_lp = true }
                     f_ps.push(if vp_len > 0u64 { bytes_to_str_lossy(ctx.pending_stmts) } else { "" })
                     f_js.push(vj)
                     // Record spread narrowing parity (`{ ..r, q: a + a }` where `r.q: Qty`, Opus B5).
-                    let n_ty: taut_typecheck.TypeId = if spread_ty.raw != taut_typecheck.NO_TYPE {
+                    let n_ty: taut_typecheck.TypeId = if !cur_defer_cn && spread_ty.raw != taut_typecheck.NO_TYPE {
                         match ctx.type_env.pool.kind(spread_ty) {
                             taut_typecheck.TypeKind.Record { fields: sf } => {
                                 let ft = js_no_type()
@@ -5841,16 +5858,31 @@ fn emit_pipe_js(mut ctx: JsEmitCtx, left: u32, right: u32, pipe_expr_id: u32) {
             let saved_pp = clone_bytes(ctx.pending_stmts)
             ctx.pending_stmts = std.bytes.Bytes.new()
             let saved_ea = ctx.cur_expected_ty
+            let saved_dcn = ctx.defer_compound_narrow
             if l_pty.raw != taut_typecheck.NO_TYPE {
                 ctx.cur_expected_ty = l_pty
             }
+            ctx.defer_compound_narrow = need_l_narrow
             let l_js = capture_expr_js(mut ctx, left)
+            ctx.defer_compound_narrow = saved_dcn
             ctx.cur_expected_ty = saved_ea
             let l_p = bytes_to_str_lossy(ctx.pending_stmts)
             ctx.pending_stmts = std.bytes.Bytes.new()
             let r_js = capture_expr_js(mut ctx, right)
             let r_p = bytes_to_str_lossy(ctx.pending_stmts)
             ctx.pending_stmts = move saved_pp
+            let r_ty = unwrap_rep_ty(ctx.type_env, ctx.expr_ty(right))
+            let r_ret_ty: taut_typecheck.TypeId = if r_ty.raw != taut_typecheck.NO_TYPE {
+                match ctx.type_env.pool.kind(r_ty) {
+                    taut_typecheck.TypeKind.Fn { ret: rr, .. } => rr,
+                    _ => js_no_type(),
+                }
+            } else {
+                js_no_type()
+            }
+            let need_r_ret_narrow: bool = !ctx.contract_mode
+                && r_ret_ty.raw != taut_typecheck.NO_TYPE
+                && ty_contains_domain(ctx.type_env, r_ret_ty)
             let r_is_trivial: bool = r_p.is_empty() && match ctx.ast.exprs[right.to_u64()].kind {
                 taut_syntax.ExprKind.Lambda { .. } => true,
                 taut_syntax.ExprKind.Var { .. } => true,
@@ -5866,23 +5898,49 @@ fn emit_pipe_js(mut ctx: JsEmitCtx, left: u32, right: u32, pipe_expr_id: u32) {
                     if !l_p.is_empty() { ctx.pending_stmts.push_str(l_p) }
                     ctx.pending_stmts.push_str("const ${pl} = ${l_js};\n")
                     ctx.pending_stmts.push_str(njs)
-                    if r_is_trivial {
-                        ctx.out.push_str("(${r_js})(${pl})")
+                    let call_expr_js: str = if r_is_trivial {
+                        "(${r_js})(${pl})"
                     } else {
                         let pr = ctx.fresh_tmp()
                         if !r_p.is_empty() { ctx.pending_stmts.push_str(r_p) }
                         ctx.pending_stmts.push_str("const ${pr} = ${r_js};\n")
-                        ctx.out.push_str("${pr}(${pl})")
+                        "${pr}(${pl})"
+                    }
+                    if need_r_ret_narrow {
+                        let rt = ctx.fresh_tmp()
+                        ctx.pending_stmts.push_str("const ${rt} = ${call_expr_js};\n")
+                        ctx.pending_stmts.push_str(capture_narrow_js(mut ctx, rt, r_ret_ty))
+                        ctx.out.push_str(rt)
+                    } else {
+                        ctx.out.push_str(call_expr_js)
                     }
                 } else if r_is_trivial {
-                    ctx.out.push_str("(() => { const ${pl} = ${l_js}; ${njs}return (${r_js})(${pl}); })()")
+                    if need_r_ret_narrow {
+                        let rt = ctx.fresh_tmp()
+                        let rnjs = capture_narrow_js(mut ctx, rt, r_ret_ty)
+                        ctx.out.push_str("(() => { const ${pl} = ${l_js}; ${njs}const ${rt} = (${r_js})(${pl}); ${rnjs}return ${rt}; })()")
+                    } else {
+                        ctx.out.push_str("(() => { const ${pl} = ${l_js}; ${njs}return (${r_js})(${pl}); })()")
+                    }
                 } else {
                     let pr = ctx.fresh_tmp()
-                    ctx.out.push_str("(() => { const ${pl} = ${l_js}; ${njs}const ${pr} = ${r_js}; return ${pr}(${pl}); })()")
+                    if need_r_ret_narrow {
+                        let rt = ctx.fresh_tmp()
+                        let rnjs = capture_narrow_js(mut ctx, rt, r_ret_ty)
+                        ctx.out.push_str("(() => { const ${pl} = ${l_js}; ${njs}const ${pr} = ${r_js}; const ${rt} = ${pr}(${pl}); ${rnjs}return ${rt}; })()")
+                    } else {
+                        ctx.out.push_str("(() => { const ${pl} = ${l_js}; ${njs}const ${pr} = ${r_js}; return ${pr}(${pl}); })()")
+                    }
                 }
             } else if r_is_trivial {
                 if !l_p.is_empty() { ctx.pending_stmts.push_str(l_p) }
-                ctx.out.push_str("(${r_js})(${l_js})")
+                if need_r_ret_narrow {
+                    let rt = ctx.fresh_tmp()
+                    let rnjs = capture_narrow_js(mut ctx, rt, r_ret_ty)
+                    ctx.out.push_str("(() => { const ${rt} = (${r_js})(${l_js}); ${rnjs}return ${rt}; })()")
+                } else {
+                    ctx.out.push_str("(${r_js})(${l_js})")
+                }
             } else {
                 let pl = ctx.fresh_tmp()
                 let pr = ctx.fresh_tmp()
@@ -5890,7 +5948,15 @@ fn emit_pipe_js(mut ctx: JsEmitCtx, left: u32, right: u32, pipe_expr_id: u32) {
                 ctx.pending_stmts.push_str("const ${pl} = ${l_js};\n")
                 if !r_p.is_empty() { ctx.pending_stmts.push_str(r_p) }
                 ctx.pending_stmts.push_str("const ${pr} = ${r_js};\n")
-                ctx.out.push_str("${pr}(${pl})")
+                if need_r_ret_narrow {
+                    let rt = ctx.fresh_tmp()
+                    let rnjs = capture_narrow_js(mut ctx, rt, r_ret_ty)
+                    ctx.pending_stmts.push_str("const ${rt} = ${pr}(${pl});\n")
+                    ctx.pending_stmts.push_str(rnjs)
+                    ctx.out.push_str(rt)
+                } else {
+                    ctx.out.push_str("${pr}(${pl})")
+                }
             }
         }
     }
@@ -6253,20 +6319,39 @@ fn emit_generic_call_cbv(
             i = i + 1u64
         }
     }
-    if !any_dom || any_try {
-        if any_dom && any_try && arg_ids.len() == 1u64 && param_tys.len() >= 1u64 && ty_contains_domain(ctx.type_env, param_tys[0]) {
+    if !any_dom {
+        emit_call_cbv_inplace(mut ctx, open_js, arg_ids, param_tys, close_js)
+        return
+    }
+    if any_try {
+        let tmps: Vec<str> = Vec.with_capacity(arg_ids.len())
+        let i: u64 = 0u64
+        while i < arg_ids.len() {
             let t = ctx.fresh_tmp()
             let saved_ea = ctx.cur_expected_ty
-            ctx.cur_expected_ty = param_tys[0]
-            let vjs = capture_expr_js(mut ctx, arg_ids[0])
+            let saved_dcn = ctx.defer_compound_narrow
+            let arg_has_dom = i < param_tys.len() && ty_contains_domain(ctx.type_env, param_tys[i])
+            ctx.cur_expected_ty = if i < param_tys.len() { param_tys[i] } else { js_no_type() }
+            ctx.defer_compound_narrow = arg_has_dom
+            let vjs = capture_expr_js(mut ctx, arg_ids[i])
+            ctx.defer_compound_narrow = saved_dcn
             ctx.cur_expected_ty = saved_ea
             ctx.pending_stmts.push_str("const ${t} = ${vjs};\n")
-            let njs = capture_narrow_js(mut ctx, t, param_tys[0])
-            ctx.pending_stmts.push_str(njs)
-            ctx.out.push_str("${open_js}${t}${close_js}")
-            return
+            if arg_has_dom {
+                let njs = capture_narrow_js(mut ctx, t, param_tys[i])
+                ctx.pending_stmts.push_str(njs)
+            }
+            tmps.push(t)
+            i = i + 1u64
         }
-        emit_call_cbv_inplace(mut ctx, open_js, arg_ids, param_tys, close_js)
+        ctx.out.push_str(open_js)
+        let j: u64 = 0u64
+        while j < tmps.len() {
+            if j > 0u64 { ctx.out.push_str(", ") }
+            ctx.out.push_str(tmps[j])
+            j = j + 1u64
+        }
+        ctx.out.push_str(close_js)
         return
     }
     let saved_p = clone_bytes(ctx.pending_stmts)
@@ -6277,15 +6362,19 @@ fn emit_generic_call_cbv(
     while i < arg_ids.len() {
         let t = ctx.fresh_tmp()
         let saved_ea = ctx.cur_expected_ty
+        let saved_dcn = ctx.defer_compound_narrow
+        let arg_has_dom = i < param_tys.len() && ty_contains_domain(ctx.type_env, param_tys[i])
         ctx.cur_expected_ty = if i < param_tys.len() { param_tys[i] } else { js_no_type() }
+        ctx.defer_compound_narrow = arg_has_dom
         let vjs = capture_expr_js(mut ctx, arg_ids[i])
+        ctx.defer_compound_narrow = saved_dcn
         ctx.cur_expected_ty = saved_ea
         if ctx.pending_stmts.len() > 0u64 {
             stmts_b.push_bytes(ctx.pending_stmts.view_of())
             ctx.pending_stmts = std.bytes.Bytes.new()
         }
         stmts_b.push_str("const ${t} = ${vjs}; ")
-        if i < param_tys.len() && ty_contains_domain(ctx.type_env, param_tys[i]) {
+        if arg_has_dom {
             stmts_b.push_str(capture_narrow_js(mut ctx, t, param_tys[i]))
         }
         tmps.push(t)
@@ -6857,6 +6946,17 @@ fn emit_call_js(
         }
     }
     let callee_ty = unwrap_rep_ty(ctx.type_env, ctx.expr_ty(callee))
+    let c_rty: taut_typecheck.TypeId = if callee_ty.raw != taut_typecheck.NO_TYPE {
+        match ctx.type_env.pool.kind(callee_ty) {
+            taut_typecheck.TypeKind.Fn { ret: cr, .. } => cr,
+            _ => js_no_type(),
+        }
+    } else {
+        js_no_type()
+    }
+    let need_ret_narrow: bool = !ctx.contract_mode
+        && c_rty.raw != taut_typecheck.NO_TYPE
+        && ty_contains_domain(ctx.type_env, c_rty)
     let c_ptys: Vec<taut_typecheck.TypeId> = Vec.new()
     let has_inst_p: bool = false
     match ctx.type_env.lookup_call_inst_params(ctx.mod_idx, call_expr_id) {
@@ -6898,8 +6998,11 @@ fn emit_call_js(
         }
         ctx.pending_stmts = std.bytes.Bytes.new()
         let saved_ea = ctx.cur_expected_ty
+        let saved_dcn = ctx.defer_compound_narrow
         ctx.cur_expected_ty = if k < c_ptys.len() { c_ptys[k] } else { js_no_type() }
+        ctx.defer_compound_narrow = !ctx.contract_mode && has_inst_p && k < c_ptys.len() && ty_contains_domain(ctx.type_env, c_ptys[k])
         let ajs = capture_expr_js(mut ctx, arg_ids[k])
+        ctx.defer_compound_narrow = saved_dcn
         ctx.cur_expected_ty = saved_ea
         let ap_len = ctx.pending_stmts.len()
         if ap_len > 0u64 {
@@ -6962,26 +7065,54 @@ fn emit_call_js(
                 tmps.push(t)
                 i = i + 1u64
             }
-            ctx.out.push_str("${cf}(")
-            let j: u64 = 0u64
-            while j < tmps.len() {
-                if j > 0u64 { ctx.out.push_str(", ") }
-                ctx.out.push_str(tmps[j])
-                j = j + 1u64
+            if need_ret_narrow {
+                let rt = ctx.fresh_tmp()
+                ctx.pending_stmts.push_str("const ${rt} = ${cf}(")
+                let j: u64 = 0u64
+                while j < tmps.len() {
+                    if j > 0u64 { ctx.pending_stmts.push_str(", ") }
+                    ctx.pending_stmts.push_str(tmps[j])
+                    j = j + 1u64
+                }
+                ctx.pending_stmts.push_str(");\n")
+                ctx.pending_stmts.push_str(capture_narrow_js(mut ctx, rt, c_rty))
+                ctx.out.push_str(rt)
+            } else {
+                ctx.out.push_str("${cf}(")
+                let j: u64 = 0u64
+                while j < tmps.len() {
+                    if j > 0u64 { ctx.out.push_str(", ") }
+                    ctx.out.push_str(tmps[j])
+                    j = j + 1u64
+                }
+                ctx.out.push_byte(41u8)
             }
-            ctx.out.push_byte(41u8)
             return
         }
         // Only arg 0 has pending_stmts; reuse captured strings directly.
         if arg_ps_v.len() > 0u64 && !arg_ps_v[0].is_empty() { ctx.pending_stmts.push_str(arg_ps_v[0]) }
-        ctx.out.push_str("${cf}(")
-        let j: u64 = 0u64
-        while j < arg_js_v.len() {
-            if j > 0u64 { ctx.out.push_str(", ") }
-            ctx.out.push_str(arg_js_v[j])
-            j = j + 1u64
+        if need_ret_narrow {
+            let rt = ctx.fresh_tmp()
+            ctx.pending_stmts.push_str("const ${rt} = ${cf}(")
+            let j: u64 = 0u64
+            while j < arg_js_v.len() {
+                if j > 0u64 { ctx.pending_stmts.push_str(", ") }
+                ctx.pending_stmts.push_str(arg_js_v[j])
+                j = j + 1u64
+            }
+            ctx.pending_stmts.push_str(");\n")
+            ctx.pending_stmts.push_str(capture_narrow_js(mut ctx, rt, c_rty))
+            ctx.out.push_str(rt)
+        } else {
+            ctx.out.push_str("${cf}(")
+            let j: u64 = 0u64
+            while j < arg_js_v.len() {
+                if j > 0u64 { ctx.out.push_str(", ") }
+                ctx.out.push_str(arg_js_v[j])
+                j = j + 1u64
+            }
+            ctx.out.push_byte(41u8)
         }
-        ctx.out.push_byte(41u8)
         return
     }
     if has_earlier_cbv || any_inst_cbv {
@@ -7006,14 +7137,40 @@ fn emit_call_js(
             i = i + 1u64
         }
         let stmts_s = bytes_to_str_lossy(stmts_b)
-        ctx.out.push_str("(() => { ${stmts_s}return ${cf}(")
+        if need_ret_narrow {
+            let rt = ctx.fresh_tmp()
+            let rnjs = capture_narrow_js(mut ctx, rt, c_rty)
+            ctx.out.push_str("(() => { ${stmts_s}const ${rt} = ${cf}(")
+            let j: u64 = 0u64
+            while j < tmps.len() {
+                if j > 0u64 { ctx.out.push_str(", ") }
+                ctx.out.push_str(tmps[j])
+                j = j + 1u64
+            }
+            ctx.out.push_str("); ${rnjs}return ${rt}; })()")
+        } else {
+            ctx.out.push_str("(() => { ${stmts_s}return ${cf}(")
+            let j: u64 = 0u64
+            while j < tmps.len() {
+                if j > 0u64 { ctx.out.push_str(", ") }
+                ctx.out.push_str(tmps[j])
+                j = j + 1u64
+            }
+            ctx.out.push_str("); })()")
+        }
+        return
+    }
+    if need_ret_narrow {
+        let rt = ctx.fresh_tmp()
+        let rnjs = capture_narrow_js(mut ctx, rt, c_rty)
+        ctx.out.push_str("(() => { const ${rt} = ${callee_js}(")
         let j: u64 = 0u64
-        while j < tmps.len() {
+        while j < arg_js_v.len() {
             if j > 0u64 { ctx.out.push_str(", ") }
-            ctx.out.push_str(tmps[j])
+            ctx.out.push_str(arg_js_v[j])
             j = j + 1u64
         }
-        ctx.out.push_str("); })()")
+        ctx.out.push_str("); ${rnjs}return ${rt}; })()")
         return
     }
     ctx.out.push_str("${callee_js}(")

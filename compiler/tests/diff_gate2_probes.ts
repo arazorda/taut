@@ -3610,6 +3610,70 @@ void bad; void badN;
     assertTryMap2Way(b, "N3TmPipeOk", `module N3TmPipeOk\nlevel L1\nrealm shared\nimport Core.Array\npub error E = | Bad\nfn boom(x: Int) -> Int fails E = { if x == 0 { fail Bad } else { x + 1 } }\npub export fn main(n: Int) -> Int = try { let xs = [n, 1] |> Array.try_map(fn(x: Int) => boom(x: x)?)?\n  Array.len(xs) } catch { Bad => 42 }\n`, 5, 2),
   );
 
+  // =========================================================================
+  // Section AZ: #1023 Generic-arg compound eval order + Astra #5 closure ret
+  // =========================================================================
+  const C1023_HDR = `level L1\nrealm shared\nimport Core.Array\npub domain D = Int in 1..=10\npub opaque type B = Int\n  invariant self >= 0\nfn id(v: a) -> a = v\n`;
+  const C1023_3WAY: Array<[string, string, number]> = [
+    ["c1023/n42-tuple-opaque-b-div0", `module Z01\n${C1023_HDR}pub export fn main(n: Int) -> Int = { let b: B = 1\n  let y: (D, B, Int) = id(v: (11, b, 1 / (n - n)))\n  y.2 }\n`, 5],
+    ["c1023/nested-tup-arr-div0", `module Z02\n${C1023_HDR}pub export fn main(n: Int) -> Int = { let q: D = D.from_int(6)\n  let y: (Array(D), Int) = id(v: ([q + q], 1 / (n - n)))\n  y.1 }\n`, 5],
+    ["c1023/nested-tup-rec-div0", `module Z03\n${C1023_HDR}pub export fn main(n: Int) -> Int = { let q: D = D.from_int(6)\n  let y: ({ x: D }, Int) = id(v: ({ x: q + q }, 1 / (n - n)))\n  y.1 }\n`, 5],
+    ["c1023/nested-tup-tup-div0", `module Z04\n${C1023_HDR}pub export fn main(n: Int) -> Int = { let q: D = D.from_int(6)\n  let y: ((D, Int), Int) = id(v: ((q + q, 1), 1 / (n - n)))\n  y.1 }\n`, 5],
+    ["c1023/nested-rec-spread-div0", `module Z05\n${C1023_HDR}pub export fn main(n: Int) -> Int = { let q: D = D.from_int(6)\n  let base: { a: D, b: Int } = { a: q, b: 1 }\n  let y: ({ a: D, b: Int }, Int) = id(v: ({ ..base, a: q + q, b: 1 }, 1 / (n - n)))\n  y.1 }\n`, 5],
+    ["c1023/gen-two-args-tup-div0", `module Z06\n${C1023_HDR}fn fst2(x: a, y: b) -> b = y\npub export fn main(n: Int) -> Int = { let q: D = D.from_int(6)\n  fst2(x: (q + q, 1 / (n - n)), y: 2) }\n`, 5],
+    ["c1023/gen-two-args-tup-then-div0", `module Z07\n${C1023_HDR}fn fst2(x: a, y: b) -> a = x\npub export fn main(n: Int) -> Int = { let q: D = D.from_int(6)\n  let r: (D, Int) = fst2(x: (q + q, 1), y: 1 / (n - n))\n  r.1 }\n`, 5],
+    ["c1023/gen-struct-r-tup-div0", `module Z08\n${C1023_HDR}pub struct R { v: (D, Int) }\npub export fn main(n: Int) -> Int = { let y: R = id(v: R { v: (11, 1 / (n - n)) })\n  1 }\n`, 5],
+    ["c1023/gen-tup-try-ok", `module Z09\n${C1023_HDR}pub error E = | Bad\nfn boom(n: Int) -> Int fails E = { if n == 0 { fail Bad } else { n } }\npub export fn main(n: Int) -> Int = try { let t: (D, Int) = id(v: (11, boom(n: n)?))\n  t.1 } catch { Bad => 99 }\n`, 0],
+    ["c1023/gen-tup-try-trap", `module Z10\n${C1023_HDR}pub error E = | Bad\nfn boom(n: Int) -> Int fails E = { if n == 0 { fail Bad } else { n } }\npub export fn main(n: Int) -> Int = try { let t: (D, Int) = id(v: (11, boom(n: n)?))\n  t.1 } catch { Bad => 99 }\n`, 5],
+    ["c1023/a5-id-call-alias-d", `module Z11\n${C1023_HDR}pub export fn main(n: Int) -> Int = { let q = D.from_int(n)\n  let g: fn(Int) -> D = (fn(z: Int) => q + q) |> id\n  let h = g\n  if h(1) > D.max { 99 } else { 1 } }\n`, 6],
+    ["c1023/a5-wrap-fst-call-d", `module Z12\n${C1023_HDR}fn wr(f: a) -> (a, Int) = (f, 7)\npub export fn main(n: Int) -> Int = { let q = D.from_int(n)\n  let t: (fn(Int) -> D, Int) = (fn(z: Int) => q + q) |> wr\n  let g = t.0\n  if g(1) > D.max { 99 } else { 1 } }\n`, 6],
+    ["c1023/a5-id-ignore-d", `module Z13\n${C1023_HDR}pub export fn main(n: Int) -> Int = { let q = D.from_int(n)\n  let g: fn(Int) -> D = (fn(z: Int) => q + q) |> id\n  7 }\n`, 6],
+    ["c1023/a5-id-ignore-pos", `module Z14\n${C1023_HDR}pub export fn main(n: Int) -> Int = { let g: fn(Int) -> B = (fn(z: Int) => n) |> id\n  7 }\n`, -1],
+    ["c1023/a5-wrap-unused-d", `module Z15\n${C1023_HDR}fn wr(f: a) -> (a, Int) = (f, 7)\npub export fn main(n: Int) -> Int = { let q = D.from_int(n)\n  let t: (fn(Int) -> D, Int) = (fn(z: Int) => q + q) |> wr\n  t.1 }\n`, 6],
+    ["c1023/a5-pipe-call-d", `module Z16\n${C1023_HDR}pub export fn main(n: Int) -> Int = { let q = D.from_int(n)\n  let g: fn(Int) -> D = (fn(z: Int) => q + q) |> id\n  let r: D = 1 |> g\n  if r > D.max { 99 } else { 1 } }\n`, 6],
+    ["c1023/a5-ap-discard-d", `module Z17\n${C1023_HDR}fn ap(g: fn(Int) -> a, x: a) -> fn(Int) -> a = { let _ = g(0)\n  fn(j: Int) => x }\npub export fn main(n: Int) -> Int = { let q = D.from_int(n)\n  let a: fn(Int) -> D = (fn(i: Int) => q + q) |> ap(x: q)\n  if a(0) > D.max { 99 } else { 5 } }\n`, 6],
+    ["c1023/a5-ap-discard-pos", `module Z18\n${C1023_HDR}pub opaque type Pos = Int\n  invariant self > 3\nfn ap(g: fn(Int) -> a, x: a) -> fn(Int) -> a = { let _ = g(0)\n  fn(j: Int) => x }\npub export fn main(n: Int) -> Int = { let p: Pos = 5\n  let a: fn(Int) -> Pos = (fn(i: Int) => n) |> ap(x: p)\n  let r: Int = a(0)\n  r }\n`, 3],
+    ["c1023/a5-ap-tuple-unrelated-fn", `module Z19\n${C1023_HDR}fn ap_tup(g: fn(Int) -> a, x: a) -> (fn(Int) -> a, fn(Int) -> Int) = { let _ = g(0)\n  (fn(j: Int) => x, fn(k: Int) => k + 5) }\npub export fn main(n: Int) -> Int = { let q = D.from_int(n)\n  let t: (fn(Int) -> D, fn(Int) -> Int) = (fn(i: Int) => q + q) |> ap_tup(x: q)\n  let f = t.1\n  f(0) }\n`, 6],
+    ["c1023/a7-pipe-b-block-if-match", `module Z20\nlevel L1\nrealm shared\npub domain B = BigInt in -100..=100\npub export fn main(n: Int) -> Int = { let a = { 5 } |> B.from_int\n  let b = (if n == 5 { 5 } else { -5 }) |> B.from_int\n  let c = match n { 5 => 5, _ => -5, } |> B.from_int\n  if a == 5 && b == 5 && c == 5 { 1 } else { 2 } }\n`, 5],
+    ["c1023/a7-pipe-b-else-branch", `module Z21\nlevel L1\nrealm shared\npub domain B = BigInt in -100..=100\npub export fn main(n: Int) -> Int = { let b = (if n == 5 { 5 } else { -5 }) |> B.from_int\n  let c = match n { 5 => 5, _ => -5, } |> B.from_int\n  if b == -5 && c == -5 { 7 } else { 2 } }\n`, 1],
+    ["c1023/a7-pipe-i32-block-if-match", `module Z22\nlevel L1\nrealm shared\npub domain I32 = Int32 in -100..=100\npub export fn main(n: Int) -> Int = { let a = { 5 } |> I32.from_int\n  let b = (if n == 5 { 5 } else { -5 }) |> I32.from_int\n  let c = match n { 5 => 5, _ => -5, } |> I32.from_int\n  if a == 5 && b == -5 && c == -5 { 3 } else { 4 } }\n`, 1],
+    ["c1023/a7-pipe-decbig-block-if-match", `module Z23\nlevel L1\nrealm shared\npub domain DB = DecimalBig(2) in -100.00d..=100.00d\npub export fn main(n: Int) -> Int = { let a = { 1.00d } |> DB.from_decimal\n  let b = (if n == 5 { 1.00d } else { -1.00d }) |> DB.from_decimal\n  let c = match n { 5 => 1.00d, _ => -1.00d, } |> DB.from_decimal\n  if a == 1.00d && b == -1.00d && c == -1.00d { 9 } else { 0 } }\n`, 1],
+    ["c1023/a8-generic-opaque-lits", `module Z24\nlevel L1\nrealm shared\npub opaque type X(a) = a\npub export fn main(n: Int) -> Int = { let x1: X(BigInt) = -5\n  let x2: X(BigInt) = 5\n  let x3: X(Int32) = -5\n  let x4: X(DecimalBig(2)) = -1.00d\n  let i1: BigInt = x1\n  let i2: BigInt = x2\n  let i3: Int32 = x3\n  let d4: DecimalBig(2) = x4\n  if i1 == -5 && i2 == 5 && i3 == -5 && d4 == -1.00d { 42 } else { 0 } }\n`, 5],
+  ];
+  for (const [id, src, arg] of C1023_3WAY) {
+    for (const specs of [false, true]) {
+      const tag = specs ? "specs" : "default";
+      add(`${id}-${tag}`, (b) => run3WayCase(b, `${id}-${tag}`, src, "main", [vInt(arg)], { isExport: true, specs }));
+    }
+  }
+
+  // =========================================================================
+  // Section BA: #1045 Opus B23a/B23b/B23c + Neon #1-#4 (3-way JS Parity)
+  // =========================================================================
+  const B23A_HDR = `level L1\nrealm shared\nimport Core.Array\npub domain Q = Int in 0..=10\npub opaque type Op(a) = (a, Int)\nfn hd(p: (a, Int)) -> (a, Int) = p\nfn hd2(p: (a, Int), k: Int) -> (a, Int) = p\nfn two(p: (a, Int), r: (a, Int)) -> (a, Int) = r\nfn pick(x: Array(a), y: Array(a)) -> Array(a) = x\n`;
+  const C1045_3WAY: Array<[string, string, number]> = [
+    ["c1045/b23a-hd-op-q-trap", `module BA01\n${B23A_HDR}pub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let v: Op(Q) = hd(p: (q + q, 1))\n  let t: (Q, Int) = v\n  t.1 }\n`, 6],
+    ["c1045/b23a-hd2-div0-order", `module BA02\n${B23A_HDR}pub export fn main(n: Int) -> Int = { let v: (Q, Int) = hd2(p: (12, 1), k: 1 / (n - n))\n  v.1 }\n`, 5],
+    ["c1045/b23a-two-second-oob", `module BA03\n${B23A_HDR}pub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let v: (Q, Int) = two(p: (3, 1), r: (q + q, 1))\n  v.1 }\n`, 6],
+    ["c1045/b23a-pick-arr-oob", `module BA04\n${B23A_HDR}pub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let v: Array(Q) = pick(x: [q], y: [11])\n  Array.len(v) }\n`, 6],
+    ["c1045/b23b-i32-neg-ops", `module BA05\nlevel L1\nrealm shared\npub export fn main(n: Int) -> Int = { let i: Int32 = -5\n  let j: Int32 = 7\n  let eq = i == -5\n  let ne = j != -5\n  let lt = -5 < j\n  let s = j + -5\n  if eq && ne && lt && s == 2 { 1 } else { 2 } }\n`, 0],
+    ["c1045/b23c-wrap32-neg-min", `module BA06\nlevel L1\nrealm shared\npub export fn main(n: Int) -> Int = { let w: WrapInt32 = -2147483648\n  let v = -w\n  if v == w { 1 } else { 2 } }\n`, 0],
+    ["c1045/b23c-wrap32-requires-min", `module BA07\nlevel L1\nrealm shared\nfn chk(i: WrapInt32) -> Int\n  requires i > -2147483648\n= 1\npub export fn main(n: Int) -> Int = { let w: WrapInt32 = 0\n  chk(i: w) }\n`, 0],
+    ["c1045/n1-s2-unrel-fn-div0", `module BA08\nlevel L1\nrealm shared\npub domain Q = Int in 0..=10\npub struct S2(a) { val: a, dummy: fn(Int) -> Int }\nfn ap_div0(f: fn(Int) -> a) -> a = { let r = f(1)\n  let _ = 1 / 0\n  r }\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let s: S2(Q) = (fn(i: Int) => S2 { val: q + q, dummy: fn(k: Int) => k }) |> ap_div0\n  1 }\n`, 6],
+    ["c1045/n2-id-pair-ctor-oob", `module BA09\nlevel L1\nrealm shared\npub domain Q = Int in 0..=10\npub struct Pair(a) { x: a, y: a }\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let p: Pair(Q) = id(v: Pair { x: q, y: 11 })\n  1 }\n`, 6],
+    ["c1045/n2-id-mkr-ctor-oob", `module BA10\nlevel L1\nrealm shared\npub domain Q = Int in 0..=10\npub type PR(a) = | MkR { x: a, y: a }\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let p: PR(Q) = id(v: MkR { x: q, y: 11 })\n  1 }\n`, 6],
+    ["c1045/n2-id-mkt-ctor-oob", `module BA11\nlevel L1\nrealm shared\npub domain Q = Int in 0..=10\npub type PT(a) = | MkT(a, a)\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let p: PT(Q) = id(v: MkT(q, 11))\n  1 }\n`, 6],
+    ["c1045/n2-id-pair-arr-oob", `module BA12\nlevel L1\nrealm shared\nimport Core.Array\npub domain Q = Int in 0..=10\npub struct Pair(a) { x: a, y: a }\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let p: Pair(Array(Q)) = id(v: Pair { x: [q], y: [11] })\n  Array.len(p.x) }\n`, 6],
+    ["c1045/n32-arr-join-fn-field-qtilde", `module BA13\nlevel L1\nrealm shared\nimport Core.Array\npub domain Q = Int in 0..=10\npub struct S(a) { x: a, f: fn(Int) -> a }\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let base = S { x: q + q, f: fn(i: Int) => q + q }\n  let xs = [base, S { x: q, f: fn(i: Int) => q + q }]\n  let s = Array.get(xs, 1)\n  let g = s.f\n  if g(1) > Q.max { 99 } else { 1 } }\n`, 6],
+    ["c1045/n42-opaque-float-lits", `module BA14\nlevel L1\nrealm shared\npub opaque type OF = FiniteFloat\npub opaque type OG(a) = a\npub export fn main(n: Int) -> (FiniteFloat, FiniteFloat, FiniteFloat) = { let a: OF = 1.5\n  let b: OF = -1.5\n  let c: OG(FiniteFloat) = 2.5\n  let fa: FiniteFloat = a\n  let fb: FiniteFloat = b\n  let fc: FiniteFloat = c\n  (fa, fb, fc) }\n`, 0],
+  ];
+  for (const [id, src, arg] of C1045_3WAY) {
+    for (const specs of [false, true]) {
+      const tag = specs ? "specs" : "default";
+      add(`${id}-${tag}`, (b) => run3WayCase(b, `${id}-${tag}`, src, "main", [vInt(arg)], { isExport: true, specs }));
+    }
+  }
+
   return cases;
 }
 

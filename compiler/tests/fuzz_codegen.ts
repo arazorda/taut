@@ -228,7 +228,7 @@ interface GenProg {
 function genProgram(idx: number, rng: Rng): GenProg {
   const modName = `Fuzz.P${idx}`;
   const hdr = `module ${modName}\nlevel L3\nrealm shared\nimport Core.Array\nimport Core.Decimal\n\n`;
-  const fam = idx % 35;
+  const fam = idx % 37;
 
   switch (fam) {
     case 0: {
@@ -737,7 +737,7 @@ pub export fn main(n: Int) -> Int
                 : `${hdr}pub domain J = Int32 in -2147483648..=10\npub export fn main(n: Int) -> Int uses {} = {\n  let j1 = -2147483648 |> J.from_int\n  let j2 = J.from_int(-5)\n  let z: J = 0\n  if j1 < 0 && j2 < z { 1 } else { 2 }\n}\n`;
       return { family: "neg-bigint-decbig-b22b", modName, src, args: [vInt(n)] };
     }
-    default: {
+    case 34: {
       // Two-field generic structs / ADT ctors with mixed `D` and `D~` sharing a type param incl. OOB `q + q` traps (Opus C76 B22a / #1000)
       const n = rng.pick([3, 6]);
       const shape = rng.int(0, 5);
@@ -754,6 +754,35 @@ pub export fn main(n: Int) -> Int
                 ? `${b22h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = Q.from_int(n)\n  Array.len([MkT(q + q, q + q), MkT(q, q + q)])\n}\n`
                 : `${b22h}pub struct C(a, b) { first: a, pair: (a, b) }\npub export fn main(n: Int) -> Int uses {} = {\n  let q = Q.from_int(n)\n  Array.len([C { first: q + q, pair: (q + q, "a") }, C { first: q, pair: (q + q, "b") }])\n}\n`;
       return { family: "mixed-dom-generic-ctor-b22a", modName, src, args: [vInt(n)] };
+    }
+    case 35: {
+      // Generic calls with compound tuple/array/record args and expected `Op(Q)` / `Array(D)` / CBV eval order (Opus C77 B23a)
+      const n = rng.pick([3, 6]);
+      const shape = rng.int(0, 4);
+      const b23h = `${hdr}pub domain D = Int in 0..=10\npub opaque type B = Int\n  invariant self >= 0\npub opaque type Op(a) = (a, Int)\nfn hd(p: (a, Int)) -> (a, Int) = p\nfn hd2(p: (a, Int), k: Int) -> (a, Int) = p\nfn pick(x: Array(a), y: Array(a)) -> Array(a) = x\nfn id(v: a) -> a = v\n`;
+      const src = shape === 0
+        ? `${b23h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let v: Op(D) = hd(p: (q + q, 1))\n  let t: (D, Int) = v\n  t.1\n}\n`
+        : shape === 1
+          ? `${b23h}pub export fn main(n: Int) -> Int uses {} = {\n  let v: (D, Int) = hd2(p: (12, 1), k: 1 / (n - n))\n  v.1\n}\n`
+          : shape === 2
+            ? `${b23h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let v: Array(D) = pick(x: [q], y: [11])\n  Array.len(v)\n}\n`
+            : shape === 3
+              ? `${b23h}pub export fn main(n: Int) -> Int uses {} = {\n  let b: B = 1\n  let y: (D, B, Int) = id(v: (11, b, 1 / (n - n)))\n  y.2\n}\n`
+              : `${b23h}pub export fn main(n: Int) -> Int uses {} = {\n  let y: { a: D, b: Int } = id(v: { a: 11, b: 1 / (n - n) })\n  y.b\n}\n`;
+      return { family: "gen-compound-b23a", modName, src, args: [vInt(n)] };
+    }
+    default: {
+      // Negative `Int32` & `WrapInt32` literals in `==`/`!=`/`<`/`+`, wrapping `-w` at MIN, and `requires` (Opus C77 B23b/B23c)
+      const n = rng.pick([0, 7]);
+      const shape = rng.int(0, 3);
+      const src = shape === 0
+        ? `${hdr}pub export fn main(n: Int) -> Int uses {} = {\n  let i: Int32 = -5\n  let j: Int32 = 7\n  if i == -5 && j != -5 && -5 < j && j + -5 == 2 { 1 } else { 2 }\n}\n`
+        : shape === 1
+          ? `${hdr}pub export fn main(n: Int) -> Int uses {} = {\n  let w: WrapInt32 = -2147483648\n  let v = -w\n  if v == w { 1 } else { 2 }\n}\n`
+          : shape === 2
+            ? `${hdr}fn chk(i: WrapInt32) -> Int\n  requires i > -2147483648\n  uses {} = 1\npub export fn main(n: Int) -> Int uses {} = {\n  let w: WrapInt32 = 0\n  chk(i: w)\n}\n`
+            : `${hdr}pub domain J = Int32 in -100..=100\npub export fn main(n: Int) -> Int uses {} = {\n  let a = { 5 } |> J.from_int\n  let b = (if n == 0 { 5 } else { -5 }) |> J.from_int\n  let c = match n { 0 => 5, _ => -5, } |> J.from_int\n  if a == 5 && b == (if n == 0 { 5 } else { -5 }) && c == (if n == 0 { 5 } else { -5 }) { 1 } else { 2 }\n}\n`;
+      return { family: "neg-i32-wrap32-b23bc", modName, src, args: [vInt(n)] };
     }
   }
 }
