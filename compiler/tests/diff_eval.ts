@@ -5488,6 +5488,221 @@ pub export fn main(n: Int) -> Int = {
       expectStatus: "trap",
       expectTrapKind: "DomainBoundViolation",
     },
+
+    // --- C80 / #1082: Astra C79 B3, B6, B7 ---
+    {
+      id: "domain/c80-b3-fn-typevar-generic-div0",
+      group: "domain",
+      src: `module C80B3FnTv
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn f(v: (D, Int), k: fn(Int) -> a) -> Int = v.1
+pub export fn main(n: Int) -> Int = f(v: (11, 1 / (n - n)), k: fn(i: Int) => i)
+`,
+      fn: "C80B3FnTv.main",
+      args: [vInt(5)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "contracts/c80-b3-contract-generic-defer-div0",
+      group: "contracts",
+      src: `module C80B3Contract
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn f(v: (D, Int), k: a) -> Int = v.1
+pub export fn main(n: Int) -> Int
+  requires f(v: (11, 1 / (n - n)), k: n) > 0
+= 5
+`,
+      fn: "C80B3Contract.main",
+      args: [vInt(5)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "numerics/c80-b6-finite-float-arith-ops",
+      group: "numerics",
+      src: `module C80B6FF
+level L1
+realm shared
+pub export fn main(n: Int) -> Int = {
+  let y: FiniteFloat = 1.25
+  let r1 = if y + 1.25 == 2.5 { 1 } else { 0 }
+  let r2 = if y - 0.25 == 1.0 { 1 } else { 0 }
+  let r3 = if y * 2.0 == 2.5 { 1 } else { 0 }
+  let r4 = if y / 0.5 == 2.5 { 1 } else { 0 }
+  let r5 = if y % 1.0 == 0.25 { 1 } else { 0 }
+  r1 + r2 + r3 + r4 + r5 + n
+}
+`,
+      fn: "C80B6FF.main",
+      args: [vInt(0)],
+      expectStatus: "ok",
+    },
+    {
+      id: "numerics/c80-b6-finite-float-div-zero",
+      group: "numerics",
+      src: `module C80B6FFDiv0
+level L1
+realm shared
+pub export fn main() -> Int = {
+  let y: FiniteFloat = 1.25
+  if y / 0.0 > 1.0 { 1 } else { 2 }
+}
+`,
+      fn: "C80B6FFDiv0.main",
+      args: [],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "numerics/c80-b6-finite-float-rem-zero",
+      group: "numerics",
+      src: `module C80B6FFRem0
+level L1
+realm shared
+pub export fn main() -> Int = {
+  let y: FiniteFloat = 1.25
+  if y % 0.0 > 1.0 { 1 } else { 2 }
+}
+`,
+      fn: "C80B6FFRem0.main",
+      args: [],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "numerics/c80-b6-finite-float-overflow",
+      group: "numerics",
+      src: `module C80B6FFOvf
+level L1
+realm shared
+pub export fn main() -> FiniteFloat = {
+  let a: FiniteFloat = 1.0e308
+  a + a
+}
+`,
+      fn: "C80B6FFOvf.main",
+      args: [],
+      expectStatus: "trap",
+      expectTrapKind: "NonFiniteFloat",
+    },
+    {
+      id: "patterns/c80-b7-qualified-record-variant",
+      group: "patterns",
+      src: `module C80B7QualRecVar
+level L1
+realm shared
+pub type A = | Mk { x: Int }
+pub type B = | Mk { y: Int }
+pub export fn main(n: Int) -> Int = {
+  let v: A = A.Mk { x: n }
+  match v {
+    A.Mk { x } => x + 1,
+  }
+}
+`,
+      fn: "C80B7QualRecVar.main",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
+
+    // --- C80 / #1095: Neon C79-2 & C79-6 ---
+    {
+      id: "domain/c80-c79-2-pipe-paren-call-closure-trap",
+      group: "domain",
+      src: `module C80C792Exec
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = v
+fn pickf(f: fn(Int) -> D) -> fn(Int) -> D = f
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let f: fn(Int) -> D = (fn(i: Int) => q + q) |> id
+  let r = 1 |> (pickf(f: f))
+  if r > D.max { 999 } else { 1 }
+}
+`,
+      fn: "C80C792Exec.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+      // Frozen Phase 0A mis-desugars `1 |> (pickf(f: f))` as `pickf(1, f: f)`; both native backends trap DomainBoundViolation.
+      nativeOnly: true,
+    },
+    {
+      id: "contracts/c80-c79-2-requires-pipe-paren-pickf-trap",
+      group: "contracts",
+      src: `module C80C792ReqPickf
+level L1
+realm shared
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = v
+fn pickf(f: fn(Int) -> D) -> fn(Int) -> D = f
+fn chk(g: fn(Int) -> D) -> Int
+  requires (1 |> (pickf(f: g))) > 0
+= 5
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let f: fn(Int) -> D = (fn(i: Int) => q + q) |> id
+  chk(g: f)
+}
+`,
+      fn: "C80C792ReqPickf.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+      nativeOnly: true,
+    },
+    {
+      id: "contracts/c80-c79-2-requires-pipe-paren-arr-get-trap",
+      group: "contracts",
+      src: `module C80C792ReqArrGet
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = v
+fn chk(fs: Array(fn(Int) -> D)) -> Int
+  requires (1 |> (Array.get(fs, 0))) > 0
+= 5
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let f: fn(Int) -> D = (fn(i: Int) => q + q) |> id
+  chk(fs: [f])
+}
+`,
+      fn: "C80C792ReqArrGet.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+      nativeOnly: true,
+    },
+    {
+      id: "domain/c80-c79-6-nested-mono-struct-bound",
+      group: "domain",
+      src: `module C80C796NestedMono
+level L1
+realm shared
+pub domain D0 = Int in 0..=10
+pub struct Inner { v: (D0, Int) }
+pub struct Outer { inn: Inner, k: Int }
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D0.from_int(n)
+  let y: Outer = id(v: Outer { inn: Inner { v: (q + q, 1 / (n - n)) }, k: 1 })
+  y.k
+}
+`,
+      fn: "C80C796NestedMono.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
   ];
 }
 

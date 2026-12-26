@@ -5741,6 +5741,496 @@ pub export fn wrap(n: Int) -> Int
     { ok: true },
   );
 
+  // --- 53. Commit 80 #1083 Astra C79 blockers (B4–B7) ---
+  add(
+    "domain/c80-b4-gen-adt-tup-hint-only-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub type A(a) = | Mk(D, a)
+fn id(v: a) -> a = v
+pub export fn wrap(n: Int) -> Int = {
+  let z: A(Int) = id(v: Mk(11, n))
+  1
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+  add(
+    "domain/c80-b4-gen-adt-rec-matches-p0a-reject",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub type A(a) = | Mk { d: D, v: a }
+fn id(v: a) -> a = v
+pub export fn wrap(n: Int) -> Int = {
+  let z: A(Int) = id(v: Mk { d: 11, v: n })
+  1
+}
+`),
+    { ok: false, code: "InvalidLiteralBounds" },
+  );
+  add(
+    "domain/c80-b5-1-gen-empty-arr-hint-ok",
+    "domain",
+    wrapMod(`
+fn f(x: a, y: a) -> Int = 7
+pub export fn wrap(n: Int) -> Int = f(x: [n], y: [])
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c80-b5-2-gen-dom-arr-hint-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+fn f(x: a, y: a) -> Int = 7
+pub export fn wrap(n: Int) -> Int = f(x: [D.from_int(n)], y: [5])
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c80-b5-3-gen-tuple-opaque-pos-reject",
+    "domain",
+    wrapMod(`
+pub opaque type Pos = Int invariant self > 0
+fn f(v: (Pos, Int), k: a) -> Int = 7
+pub export fn wrap(n: Int) -> Int = f(v: (1, 2), k: n)
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c80-b5-4-gen-tuple-dom-opaque-hint-only-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub opaque type Pos = Int invariant self > 0
+fn f(v: (D, Pos), k: a) -> Int = 7
+pub export fn wrap(n: Int) -> Int = {
+  let p: Pos = n
+  f(v: (11, p), k: n)
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+  add(
+    "domain/c80-b6-finite-float-rev-eq-reject",
+    "domain",
+    wrapMod(`
+pub export fn wrap(y: FiniteFloat) -> Bool = 1.25 == y
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c80-b6-finite-float-rev-add-reject",
+    "domain",
+    wrapMod(`
+pub export fn wrap(y: FiniteFloat) -> Bool = 1.25 + y > 0.0
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c80-b6-finite-float-fwd-ops-ok",
+    "domain",
+    wrapMod(`
+pub export fn wrap(y: FiniteFloat) -> Bool = y == 1.25 && y + 1.25 == 2.5 && y / 0.0 > 1.0 && y % 0.0 > 1.0
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c80-b7-dup-rec-field-reject",
+    "domain",
+    wrapMod(`
+pub export fn wrap() -> Int = {
+  let r = { x: 1, x: 2 }
+  r.x
+}
+`),
+    { ok: false, code: "DuplicateField" },
+  );
+  add(
+    "domain/c80-b7-dup-var-field-reject",
+    "domain",
+    wrapMod(`
+pub type A = | Mk { x: Int }
+pub export fn wrap() -> Int = {
+  let v = Mk { x: 1, x: 2 }
+  1
+}
+`),
+    { ok: false, code: "DuplicateField" },
+  );
+  add(
+    "domain/c80-b7-spread-oob-lit-reject",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int = {
+  let b = { x: D.from_int(n) }
+  let c = { ..b, x: 11 }
+  1
+}
+`),
+    { ok: false, code: "InvalidLiteralBounds" },
+  );
+  add(
+    "domain/c80-b7-spread-base-hint-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int = {
+  let c: { x: D, y: Int } = { ..{ x: 5, y: n }, y: 2 }
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c80-b7-qual-rec-var-ok",
+    "domain",
+    wrapMod(`
+pub type A = | Mk { x: Int }
+pub export fn wrap(n: Int) -> Int = {
+  let v = A.Mk { x: n }
+  1
+}
+`),
+    { ok: true },
+  );
+
+  // --- 54. Commit 80 #1089 Opus C79 blockers (B25a, B25c, B25d, B25e) ---
+  add(
+    "domain/c80-b25a-map-lambda-ret-domain-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let _ = Array.map([n], fn(i: Int) -> D => q + q)
+  1
+}
+`),
+    { ok: true, minNarrowings: 2 },
+  );
+  add(
+    "domain/c80-b25a-map-lambda-ret-opaque-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub opaque type B = Int invariant self > 0
+pub export fn wrap(n: Int) -> Int = {
+  let _ = Array.map([n], fn(i: Int) -> B => 0 - i)
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c80-b25c-map-ret-ann-dom-lit-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int = {
+  let _ = Array.map([n], fn(i: Int) -> D => 5)
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c80-b25c-map-expected-array-dom-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int = {
+  let y: Array(D) = Array.map([n], fn(i) => 5)
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c80-b25c-pipe-map-expected-array-dom-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int = {
+  let y: Array(D) = [n] |> Array.map(fn(i) => 5)
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c80-b25c-map-expected-array-opaque-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub opaque type B = Int invariant self > 0
+pub export fn wrap(n: Int) -> Int = {
+  let y: Array(B) = Array.map([n], fn(i: Int) -> B => i)
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c80-b25c-map-expected-array-i32-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub export fn wrap(n: Int) -> Int = {
+  let y: Array(Int32) = Array.map([n], fn(i) => 5)
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c80-b25c-map-expected-array-dom-oob-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int = {
+  let y: Array(D) = Array.map([n], fn(i) => 11)
+  1
+}
+`),
+    { ok: false, code: "InvalidLiteralBounds" },
+  );
+  add(
+    "domain/c80-b25d-if-unann-dom-lit-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let y = if n > 0 { q } else { 5 }
+  1
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+  add(
+    "domain/c80-b25d-if-unann-tup-lit-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let y = if n > 0 { (q, 1) } else { (5, 1) }
+  1
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+  add(
+    "domain/c80-b25d-if-unann-arr-lit-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let y = if n > 0 { [q] } else { [5] }
+  1
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+  add(
+    "domain/c80-b25d-match-unann-dom-tup-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub export fn wrap(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let y = match n {
+    0 => q,
+    _ => 5,
+  }
+  let z = match n {
+    0 => (q, 1),
+    _ => (5, 1),
+  }
+  1
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+  add(
+    "domain/c80-b25d-if-unann-opaque-lit-reject",
+    "domain",
+    wrapMod(`
+pub opaque type Pos = Int invariant self > 0
+pub export fn wrap(n: Int) -> Int = {
+  let p: Pos = n
+  let y = if n > 0 { p } else { 5 }
+  1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c80-b25d-if-unann-tup-opaque-lit-reject",
+    "domain",
+    wrapMod(`
+pub opaque type Pos = Int invariant self > 0
+pub export fn wrap(n: Int) -> Int = {
+  let p: Pos = n
+  let y = if n > 0 { (p, 1) } else { (5, 1) }
+  1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c80-b25d-match-unann-opaque-lit-reject",
+    "domain",
+    wrapMod(`
+pub opaque type Pos = Int invariant self > 0
+pub export fn wrap(n: Int) -> Int = {
+  let p: Pos = n
+  let y = match n {
+    0 => p,
+    _ => 5,
+  }
+  1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c80-b25e-gen-hof-lambda-ret-dom-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+fn um1(x: a, g: fn(a) -> b) -> b = g(x)
+pub export fn wrap(n: Int) -> Int = {
+  let y: D = um1(x: n, g: fn(i) => 5)
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c80-b25e-gen-hof-lambda-ret-dom-oob-reject",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+fn um1(x: a, g: fn(a) -> b) -> b = g(x)
+pub export fn wrap(n: Int) -> Int = {
+  let y: D = um1(x: n, g: fn(i) => 11)
+  1
+}
+`),
+    { ok: false, code: "InvalidLiteralBounds" },
+  );
+  add(
+    "domain/c80-b25e-gen-hof-lambda-ret-dom-narrow-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+fn um1(x: a, g: fn(a) -> b) -> b = g(x)
+pub export fn wrap(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let y: D = um1(x: n, g: fn(i) => q + q)
+  1
+}
+`),
+    { ok: true, minNarrowings: 2 },
+  );
+
+  // --- 55. Commit 80 #1097 Neon C79-7/C79-8 audit ---
+  add(
+    "domain/c80-c79-7-mixop-rec-box-fn-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub opaque type Pos = Int invariant self > 0
+pub struct Box(a) { v: a }
+fn id(v: a) -> a = v
+fn mixop(x: a, y: (Pos, D)) -> Int = 1
+pub export fn wrap(n: Int) -> Int = {
+  let p: Pos = n
+  let r: { a: (Pos, D) } = id(v: { a: (p, 11) })
+  let b: Box((Pos, D)) = id(v: Box { v: (p, 11) })
+  mixop(x: 1, y: (p, 11))
+}
+`),
+    { ok: true, minNarrowings: 3 },
+  );
+  add(
+    "domain/c80-c79-8-ofp-inv-rev-reject",
+    "domain",
+    `module Test.Mod level L1
+
+pub opaque type OFP = FiniteFloat invariant 0.0 < self
+`,
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  // --- 56. Commit 80 #1104 Reviewer recursive/mutual ADT variance ---
+  add(
+    "domain/c80-rev-rec-list-dom-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub type List(a) = | Nil | Cons(a, List(a))
+fn id(v: a) -> a = v
+pub export fn wrap(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let xs: List(D) = id(v: Cons(q + q, Nil))
+  1
+}
+`),
+    { ok: true, minNarrowings: 2 },
+  );
+  add(
+    "domain/c80-rev-mutual-adt-dom-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub type A(a) = | NA | CA(a, B(a))
+pub type B(a) = | NB | CB(a, A(a))
+fn id(v: a) -> a = v
+pub export fn wrap(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let a: A(D) = id(v: CA(q, CB(q + q, NA)))
+  1
+}
+`),
+    { ok: true, minNarrowings: 2 },
+  );
+  add(
+    "domain/c80-rev-sink-list-contra-reject",
+    "domain",
+    wrapMod(`
+pub type SinkList(a) = | SNil | SCons(fn(a) -> Int, SinkList(a))
+pub export fn wrap(s: SinkList(Int)) -> Int = {
+  let bad: SinkList(Never) = s
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c80-rev-sink-list-cov-reject",
+    "domain",
+    wrapMod(`
+pub type SinkList(a) = | SNil | SCons(fn(a) -> Int, SinkList(a))
+pub export fn wrap(s: SinkList(Never)) -> Int = {
+  let bad: SinkList(Int) = s
+  1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
   return cases;
 }
 

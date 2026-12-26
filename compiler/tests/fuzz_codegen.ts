@@ -228,7 +228,7 @@ interface GenProg {
 function genProgram(idx: number, rng: Rng): GenProg {
   const modName = `Fuzz.P${idx}`;
   const hdr = `module ${modName}\nlevel L3\nrealm shared\nimport Core.Array\nimport Core.Decimal\n\n`;
-  const fam = idx % 37;
+  const fam = idx % 40;
 
   switch (fam) {
     case 0: {
@@ -789,7 +789,7 @@ pub export fn main(n: Int) -> Int
                         : `${b23h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let y = RC { v: (q + q, 1 / (n - n)) }\n  1\n}\n`;
       return { family: "gen-compound-b23a", modName, src, args: [vInt(n)] };
     }
-    default: {
+    case 36: {
       // Negative `Int32` & `WrapInt32` literals in `==`/`!=`/`<`/`+`, wrapping `-w` at MIN, and `requires` (Opus C77 B23b/B23c)
       const n = rng.pick([0, 7]);
       const shape = rng.int(0, 3);
@@ -801,6 +801,54 @@ pub export fn main(n: Int) -> Int
             ? `${hdr}fn chk(i: WrapInt32) -> Int\n  requires i > -2147483648\n  uses {} = 1\npub export fn main(n: Int) -> Int uses {} = {\n  let w: WrapInt32 = 0\n  chk(i: w)\n}\n`
             : `${hdr}pub domain J = Int32 in -100..=100\npub export fn main(n: Int) -> Int uses {} = {\n  let a = { 5 } |> J.from_int\n  let b = (if n == 0 { 5 } else { -5 }) |> J.from_int\n  let c = match n { 0 => 5, _ => -5, } |> J.from_int\n  if a == 5 && b == (if n == 0 { 5 } else { -5 }) && c == (if n == 0 { 5 } else { -5 }) { 1 } else { 2 }\n}\n`;
       return { family: "neg-i32-wrap32-b23bc", modName, src, args: [vInt(n)] };
+    }
+    case 37: {
+      // Annotated (`-> D` / `-> B`) & contextual (`: Array(D)` / `: Array(Int32)`) `Array.map` / `try_map` lambdas (Opus C79 B25a/B25c)
+      const n = rng.pick([3, 6]);
+      const shape = rng.int(0, 5);
+      const b25h = `${hdr}pub domain D = Int in 1..=10\npub opaque type B = Int\n  invariant self > 0\npub error E = | Bad\n`;
+      const src = shape === 0
+        ? `${b25h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  Array.len(Array.map([n], fn(i: Int) -> D => q + q))\n}\n`
+        : shape === 1
+          ? `${b25h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  Array.len([n] |> Array.map(fn(i: Int) -> D => q + q))\n}\n`
+          : shape === 2
+            ? `${b25h}pub export fn main(n: Int) -> Int uses {} = Array.len(Array.map([n], fn(i: Int) -> B => 0 - i))\n`
+            : shape === 3
+              ? `${b25h}pub export fn main(n: Int) -> Int uses {} = {\n  let y: Array(B) = Array.map([n], fn(i: Int) -> B => i)\n  Array.len(y)\n}\n`
+              : shape === 4
+                ? `${b25h}pub export fn main(n: Int) -> Int uses {} = {\n  let y: Array(D) = [n] |> Array.map(fn(i) => 5)\n  Array.len(y)\n}\n`
+                : `${b25h}pub export fn main(n: Int) -> Int uses {} = {\n  let y: Array(Int32) = Array.map([n], fn(i) => 5)\n  Array.len(y)\n}\n`;
+      return { family: "map-ann-ctx-b25ac", modName, src, args: [vInt(n)] };
+    }
+    case 38: {
+      // Unannotated `if` & `match` branch joins mixing `D`/`D~` with literals (Opus C79 B25d)
+      const n = rng.pick([0, 6]);
+      const shape = rng.int(0, 3);
+      const b25dh = `${hdr}pub domain D = Int in 1..=10\n`;
+      const src = shape === 0
+        ? `${b25dh}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(if n > 0 { n } else { 3 })\n  let a = if n > 0 { q } else { 5 }\n  if a == 5 { 1 } else { 2 }\n}\n`
+        : shape === 1
+          ? `${b25dh}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(if n > 0 { n } else { 3 })\n  let b = if n > 0 { (q, 1) } else { (5, 1) }\n  b.1\n}\n`
+          : shape === 2
+            ? `${b25dh}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(if n > 0 { n } else { 3 })\n  let c = if n > 0 { [q] } else { [5] }\n  Array.len(c)\n}\n`
+            : `${b25dh}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(if n > 0 { n } else { 3 })\n  let a = match n { 6 => q, _ => 5, }\n  let b = match n { 6 => (q, 1), _ => (5, 1), }\n  let c = match n { 6 => [q], _ => [5], }\n  if a == 5 { b.1 } else { Array.len(c) }\n}\n`;
+      return { family: "if-match-dom-lit-join-b25d", modName, src, args: [vInt(n)] };
+    }
+    default: {
+      // Structs nested inside containers & struct spreads passed to generic calls (Opus C79 B25b + Astra C79 B1)
+      const n = rng.pick([3, 6]);
+      const shape = rng.int(0, 4);
+      const b25bh = `${hdr}pub domain D = Int in 0..=10\npub struct RC { v: (D, Int) }\npub struct S { v: (D, Int), w: Int }\nfn id(v: a) -> a = v\n`;
+      const src = shape === 0
+        ? `${b25bh}pub export fn main(n: Int) -> Int uses {} = {\n  let y: (RC, Int) = id(v: (RC { v: (11, 1 / (n - n)) }, 1))\n  y.1\n}\n`
+        : shape === 1
+          ? `${b25bh}pub export fn main(n: Int) -> Int uses {} = {\n  let y: Array(RC) = id(v: [RC { v: (11, 1 / (n - n)) }])\n  Array.len(y)\n}\n`
+          : shape === 2
+            ? `${b25bh}pub export fn main(n: Int) -> Int uses {} = {\n  let y: { a: RC } = id(v: { a: RC { v: (11, 1 / (n - n)) } })\n  1\n}\n`
+            : shape === 3
+              ? `${b25bh}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let b = S { v: (q, 1), w: 1 }\n  let z: S = id(v: S { ..b, v: (11, 1) })\n  z.w\n}\n`
+              : `${b25bh}pub export fn main(n: Int) -> Int uses {} = {\n  let z: S = id(v: S { v: (11, 1), w: 1 / (n - n) })\n  z.w\n}\n`;
+      return { family: "nested-struct-spread-b25b-b1", modName, src, args: [vInt(n)] };
     }
   }
 }

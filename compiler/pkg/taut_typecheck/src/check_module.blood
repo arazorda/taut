@@ -614,7 +614,14 @@ fn CheckCtx.check_assign_memo(
                                     let av: TypeId = ctx.env.pool.id_at(aa, i)
                                     let vkind: u8 = compute_param_variance(ctx.env, true, ed, i)
                                     let in_fn: bool = param_inside_fn(ctx.env, true, ed, i)
-                                    if in_fn && !fn_slot_compatible(ctx.env, ctx.env.pool, ev, av) {
+                                    let slot_ok_v: bool = if vkind == 1u8 {
+                                        fn_slot_compatible_dir(ctx.env, ctx.env.pool, ev, av, false, false)
+                                    } else if vkind == 2u8 {
+                                        fn_slot_compatible_dir(ctx.env, ctx.env.pool, ev, av, true, false)
+                                    } else {
+                                        fn_slot_compatible(ctx.env, ctx.env.pool, ev, av)
+                                    }
+                                    if in_fn && !slot_ok_v {
                                         let es: str = format_type(ctx.env.pool, ctx.env.interner, expected)
                                         let as_s: str = format_type(ctx.env.pool, ctx.env.interner, actual)
                                         ctx.diag("TypeMismatch", sp, "Implicit narrowing forbidden inside function wrapper: expected '${es}', got '${as_s}'")
@@ -642,7 +649,14 @@ fn CheckCtx.check_assign_memo(
                                     let av: TypeId = ctx.env.pool.id_at(aa, i)
                                     let vkind: u8 = compute_param_variance(ctx.env, false, ed, i)
                                     let in_fn: bool = param_inside_fn(ctx.env, false, ed, i)
-                                    if in_fn && !fn_slot_compatible(ctx.env, ctx.env.pool, ev, av) {
+                                    let slot_ok_v: bool = if vkind == 1u8 {
+                                        fn_slot_compatible_dir(ctx.env, ctx.env.pool, ev, av, false, false)
+                                    } else if vkind == 2u8 {
+                                        fn_slot_compatible_dir(ctx.env, ctx.env.pool, ev, av, true, false)
+                                    } else {
+                                        fn_slot_compatible(ctx.env, ctx.env.pool, ev, av)
+                                    }
+                                    if in_fn && !slot_ok_v {
                                         let es: str = format_type(ctx.env.pool, ctx.env.interner, expected)
                                         let as_s: str = format_type(ctx.env.pool, ctx.env.interner, actual)
                                         ctx.diag("TypeMismatch", sp, "Implicit narrowing forbidden inside function wrapper: expected '${es}', got '${as_s}'")
@@ -1288,7 +1302,14 @@ fn fn_slot_compatible_memo(
     let ka: TypeKind = pool.kind(act)
     let res: bool = false
     let decided: bool = false
-    match ke {
+    if !invariant && !contra && ka == TypeKind.Never {
+        res = true
+        decided = true
+    } else if !invariant && contra && ke == TypeKind.Never {
+        res = true
+        decided = true
+    }
+    if !decided { match ke {
         TypeKind.TypeVar { id: _, is_infer } => { if is_infer { res = true; decided = true } },
         TypeKind.Domain { def: ed, unnarrowed: eu } => {
             match ka {
@@ -1492,7 +1513,7 @@ fn fn_slot_compatible_memo(
             }
         },
         _ => {},
-    }
+    } }
     if !decided {
         match ka {
             TypeKind.TypeVar { id: _, is_infer } => { if is_infer { res = true; decided = true } },
@@ -1507,116 +1528,12 @@ fn fn_slot_compatible_memo(
 }
 
 // Variance bitmask: 0 = unused/phantom (invariant), 1 = covariant, 2 = contravariant, 3 = invariant.
-fn variance_bits_in_ty(
-    env: TypeEnv,
-    ty: TypeId,
-    var_id: u32,
-    neg: bool,
-    mut seen: std.Set<u32>,
-) -> u8 {
-    match env.pool.kind(ty) {
-        TypeKind.TypeVar { id, is_infer: _ } => {
-            if id == var_id {
-                if neg { 2u8 } else { 1u8 }
-            } else {
-                0u8
-            }
-        },
-        TypeKind.Array { elem } => variance_bits_in_ty(env, elem, var_id, neg, mut seen),
-        TypeKind.ArrayBuilder { elem, reg: _ } => {
-            // Mutable builder element is invariant.
-            if variance_bits_in_ty(env, elem, var_id, neg, mut seen) != 0u8 { 3u8 } else { 0u8 }
-        },
-        TypeKind.Secret { inner } => variance_bits_in_ty(env, inner, var_id, neg, mut seen),
-        TypeKind.Tuple { elems } => {
-            let acc: u8 = 0u8
-            let i: u32 = 0u32
-            while i < elems.len {
-                acc = acc | variance_bits_in_ty(env, env.pool.id_at(elems, i), var_id, neg, mut seen)
-                i = i + 1u32
-            }
-            acc
-        },
-        TypeKind.Record { fields } => {
-            let acc: u8 = 0u8
-            let i: u32 = 0u32
-            while i < fields.len {
-                acc = acc | variance_bits_in_ty(env, env.pool.field_at(fields, i).ty, var_id, neg, mut seen)
-                i = i + 1u32
-            }
-            acc
-        },
-        TypeKind.Fn { params, ret, fails: _, uses: _, regions: _ } => {
-            let acc: u8 = 0u8
-            let i: u32 = 0u32
-            while i < params.len {
-                acc = acc | variance_bits_in_ty(env, env.pool.id_at(params, i), var_id, !neg, mut seen)
-                i = i + 1u32
-            }
-            acc | variance_bits_in_ty(env, ret, var_id, neg, mut seen)
-        },
-        TypeKind.Opaque { def: _, args } => {
-            let i: u32 = 0u32
-            while i < args.len {
-                if variance_bits_in_ty(env, env.pool.id_at(args, i), var_id, false, mut seen) != 0u8 {
-                    return 3u8
-                }
-                i = i + 1u32
-            }
-            0u8
-        },
-        TypeKind.Struct { def, args } => {
-            let acc: u8 = 0u8
-            let i: u32 = 0u32
-            while i < args.len {
-                let sub: u8 = variance_bits_in_ty(env, env.pool.id_at(args, i), var_id, false, mut seen)
-                if sub != 0u8 {
-                    let key: u32 = (def.raw << 1u32) | 1u32
-                    if seen.contains(key) {
-                        acc = acc | 3u8
-                    } else {
-                        let _ = seen.insert(key)
-                        let pv: u8 = compute_param_variance_rec(env, true, def, i, mut seen)
-                        if pv == 1u8 {
-                            acc = acc | (if neg { flip_variance(sub) } else { sub })
-                        } else if pv == 2u8 {
-                            acc = acc | (if neg { sub } else { flip_variance(sub) })
-                        } else {
-                            acc = acc | 3u8
-                        }
-                    }
-                }
-                i = i + 1u32
-            }
-            acc
-        },
-        TypeKind.Adt { def, args, is_open: _ } => {
-            let acc: u8 = 0u8
-            let i: u32 = 0u32
-            while i < args.len {
-                let sub: u8 = variance_bits_in_ty(env, env.pool.id_at(args, i), var_id, false, mut seen)
-                if sub != 0u8 {
-                    let key: u32 = def.raw << 1u32
-                    if seen.contains(key) {
-                        acc = acc | 3u8
-                    } else {
-                        let _ = seen.insert(key)
-                        let pv: u8 = compute_param_variance_rec(env, false, def, i, mut seen)
-                        if pv == 1u8 {
-                            acc = acc | (if neg { flip_variance(sub) } else { sub })
-                        } else if pv == 2u8 {
-                            acc = acc | (if neg { sub } else { flip_variance(sub) })
-                        } else {
-                            acc = acc | 3u8
-                        }
-                    }
-                }
-                i = i + 1u32
-            }
-            acc
-        },
-        _ => 0u8,
-    }
+struct VarianceEntry {
+    pub is_struct: bool,
+    pub def: DefId,
+    pub param_ids: Vec<u32>,
+    pub body_tys: Vec<TypeId>,
+    pub vars: Vec<u8>,
 }
 
 fn flip_variance(v: u8) -> u8 {
@@ -1625,60 +1542,276 @@ fn flip_variance(v: u8) -> u8 {
     else { v }
 }
 
-fn compute_param_variance_rec(
+fn compose_variance(polarity: u8, tv: u8) -> u8 {
+    if polarity == 0u8 || tv == 0u8 { 0u8 }
+    else if polarity == 3u8 || tv == 3u8 { 3u8 }
+    else if tv == 1u8 { polarity }
+    else { flip_variance(polarity) }
+}
+
+fn variance_enqueue(
     env: TypeEnv,
     is_struct: bool,
     def: DefId,
-    param_idx: u32,
-    mut seen: std.Set<u32>,
-) -> u8 {
+    mut entries: Vec<VarianceEntry>,
+    mut key_to_idx: std.Map<u32, u64>,
+    mut seen_tys: std.Set<u32>,
+) {
+    let key: u32 = (def.raw << 1u32) | (if is_struct { 1u32 } else { 0u32 })
+    if key_to_idx.contains(key) { return }
+    let pids: Vec<u32> = Vec.new()
+    let btys: Vec<TypeId> = Vec.new()
     if is_struct {
         match env.payloads.struct_param_ids.get_view(def.raw) {
-            Option.Some(pids) => {
-                if param_idx.to_u64() >= pids.len() { return 3u8 }
-                let vid: u32 = pids[param_idx.to_u64()]
-                let acc: u8 = 0u8
-                match env.payloads.struct_fields.get_view(def.raw) {
-                    Option.Some(ftys) => {
-                        let i: u64 = 0u64
-                        while i < ftys.len() {
-                            acc = acc | variance_bits_in_ty(env, ftys[i], vid, false, mut seen)
-                            i = i + 1u64
-                        }
-                    },
-                    Option.None => {},
-                }
-                acc
+            Option.Some(ps) => {
+                let i: u64 = 0u64
+                while i < ps.len() { pids.push(ps[i]); i = i + 1u64 }
             },
-            Option.None => 3u8,
+            Option.None => {},
+        }
+        match env.payloads.struct_fields.get_view(def.raw) {
+            Option.Some(fs) => {
+                let i: u64 = 0u64
+                while i < fs.len() { btys.push(fs[i]); i = i + 1u64 }
+            },
+            Option.None => {},
         }
     } else {
         match env.payloads.adt_param_ids.get_view(def.raw) {
-            Option.Some(pids) => {
-                if param_idx.to_u64() >= pids.len() { return 3u8 }
-                let vid: u32 = pids[param_idx.to_u64()]
-                let acc: u8 = 0u8
-                match env.payloads.adt_payloads.get_view(def.raw) {
-                    Option.Some(ptys) => {
-                        let i: u64 = 0u64
-                        while i < ptys.len() {
-                            acc = acc | variance_bits_in_ty(env, ptys[i], vid, false, mut seen)
-                            i = i + 1u64
-                        }
-                    },
-                    Option.None => {},
-                }
-                acc
+            Option.Some(ps) => {
+                let i: u64 = 0u64
+                while i < ps.len() { pids.push(ps[i]); i = i + 1u64 }
             },
-            Option.None => 3u8,
+            Option.None => {},
         }
+        match env.payloads.adt_payloads.get_view(def.raw) {
+            Option.Some(ts) => {
+                let i: u64 = 0u64
+                while i < ts.len() { btys.push(ts[i]); i = i + 1u64 }
+            },
+            Option.None => {},
+        }
+    }
+    let vars_init: Vec<u8> = Vec.with_capacity(pids.len())
+    let vi: u64 = 0u64
+    while vi < pids.len() {
+        vars_init.push(0u8)
+        vi = vi + 1u64
+    }
+    let idx: u64 = entries.len()
+    key_to_idx.insert(key, idx)
+    entries.push(VarianceEntry {
+        is_struct: is_struct,
+        def: def,
+        param_ids: pids,
+        body_tys: btys,
+        vars: vars_init,
+    })
+    let bi: u64 = 0u64
+    while bi < entries[idx].body_tys.len() {
+        let bt: TypeId = entries[idx].body_tys[bi]
+        variance_discover_ty(env, bt, mut entries, mut key_to_idx, mut seen_tys)
+        bi = bi + 1u64
+    }
+}
+
+fn variance_discover_ty(
+    env: TypeEnv,
+    ty: TypeId,
+    mut entries: Vec<VarianceEntry>,
+    mut key_to_idx: std.Map<u32, u64>,
+    mut seen_tys: std.Set<u32>,
+) {
+    if seen_tys.contains(ty.raw) { return }
+    let _ = seen_tys.insert(ty.raw)
+    match env.pool.kind(ty) {
+        TypeKind.Array { elem } => variance_discover_ty(env, elem, mut entries, mut key_to_idx, mut seen_tys),
+        TypeKind.ArrayBuilder { elem, reg: _ } => variance_discover_ty(env, elem, mut entries, mut key_to_idx, mut seen_tys),
+        TypeKind.Secret { inner } => variance_discover_ty(env, inner, mut entries, mut key_to_idx, mut seen_tys),
+        TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                variance_discover_ty(env, env.pool.id_at(elems, i), mut entries, mut key_to_idx, mut seen_tys)
+                i = i + 1u32
+            }
+        },
+        TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                variance_discover_ty(env, env.pool.field_at(fields, i).ty, mut entries, mut key_to_idx, mut seen_tys)
+                i = i + 1u32
+            }
+        },
+        TypeKind.Fn { params, ret, fails: _, uses: _, regions: _ } => {
+            let i: u32 = 0u32
+            while i < params.len {
+                variance_discover_ty(env, env.pool.id_at(params, i), mut entries, mut key_to_idx, mut seen_tys)
+                i = i + 1u32
+            }
+            variance_discover_ty(env, ret, mut entries, mut key_to_idx, mut seen_tys)
+        },
+        TypeKind.Opaque { def: _, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                variance_discover_ty(env, env.pool.id_at(args, i), mut entries, mut key_to_idx, mut seen_tys)
+                i = i + 1u32
+            }
+        },
+        TypeKind.Struct { def, args } => {
+            variance_enqueue(env, true, def, mut entries, mut key_to_idx, mut seen_tys)
+            let i: u32 = 0u32
+            while i < args.len {
+                variance_discover_ty(env, env.pool.id_at(args, i), mut entries, mut key_to_idx, mut seen_tys)
+                i = i + 1u32
+            }
+        },
+        TypeKind.Adt { def, args, is_open: _ } => {
+            variance_enqueue(env, false, def, mut entries, mut key_to_idx, mut seen_tys)
+            let i: u32 = 0u32
+            while i < args.len {
+                variance_discover_ty(env, env.pool.id_at(args, i), mut entries, mut key_to_idx, mut seen_tys)
+                i = i + 1u32
+            }
+        },
+        _ => {},
+    }
+}
+
+fn variance_walk_fp(
+    env: TypeEnv,
+    ty: TypeId,
+    polarity: u8,
+    entry_idx: u64,
+    mut entries: Vec<VarianceEntry>,
+    key_to_idx: std.Map<u32, u64>,
+    mut changed: bool,
+) {
+    match env.pool.kind(ty) {
+        TypeKind.TypeVar { id, is_infer: _ } => {
+            let pi: u64 = 0u64
+            while pi < entries[entry_idx].param_ids.len() {
+                if entries[entry_idx].param_ids[pi] == id {
+                    let prev_v: u8 = entries[entry_idx].vars[pi]
+                    let next_v: u8 = prev_v | polarity
+                    if next_v != prev_v {
+                        entries[entry_idx].vars[pi] = next_v
+                        changed = true
+                    }
+                    break
+                }
+                pi = pi + 1u64
+            }
+        },
+        TypeKind.Array { elem } => variance_walk_fp(env, elem, polarity, entry_idx, mut entries, key_to_idx, mut changed),
+        TypeKind.ArrayBuilder { elem, reg: _ } => variance_walk_fp(env, elem, 3u8, entry_idx, mut entries, key_to_idx, mut changed),
+        TypeKind.Secret { inner } => variance_walk_fp(env, inner, polarity, entry_idx, mut entries, key_to_idx, mut changed),
+        TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                variance_walk_fp(env, env.pool.id_at(elems, i), polarity, entry_idx, mut entries, key_to_idx, mut changed)
+                i = i + 1u32
+            }
+        },
+        TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                variance_walk_fp(env, env.pool.field_at(fields, i).ty, polarity, entry_idx, mut entries, key_to_idx, mut changed)
+                i = i + 1u32
+            }
+        },
+        TypeKind.Fn { params, ret, fails: _, uses: _, regions: _ } => {
+            let fpol: u8 = flip_variance(polarity)
+            let i: u32 = 0u32
+            while i < params.len {
+                variance_walk_fp(env, env.pool.id_at(params, i), fpol, entry_idx, mut entries, key_to_idx, mut changed)
+                i = i + 1u32
+            }
+            variance_walk_fp(env, ret, polarity, entry_idx, mut entries, key_to_idx, mut changed)
+        },
+        TypeKind.Opaque { def: _, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                variance_walk_fp(env, env.pool.id_at(args, i), 3u8, entry_idx, mut entries, key_to_idx, mut changed)
+                i = i + 1u32
+            }
+        },
+        TypeKind.Struct { def, args } => {
+            if args.len == 0u32 { return }
+            let key: u32 = (def.raw << 1u32) | 1u32
+            match key_to_idx.get_view(key) {
+                Option.Some(t_idx_v) => {
+                    let t_idx: u64 = t_idx_v.to_owned()
+                    let i: u32 = 0u32
+                    while i < args.len {
+                        let tv: u8 = if i.to_u64() < entries[t_idx].vars.len() { entries[t_idx].vars[i.to_u64()] } else { 3u8 }
+                        if tv != 0u8 {
+                            variance_walk_fp(env, env.pool.id_at(args, i), compose_variance(polarity, tv), entry_idx, mut entries, key_to_idx, mut changed)
+                        }
+                        i = i + 1u32
+                    }
+                },
+                Option.None => {
+                    let i: u32 = 0u32
+                    while i < args.len {
+                        variance_walk_fp(env, env.pool.id_at(args, i), 3u8, entry_idx, mut entries, key_to_idx, mut changed)
+                        i = i + 1u32
+                    }
+                },
+            }
+        },
+        TypeKind.Adt { def, args, is_open: _ } => {
+            if args.len == 0u32 { return }
+            let key: u32 = def.raw << 1u32
+            match key_to_idx.get_view(key) {
+                Option.Some(t_idx_v) => {
+                    let t_idx: u64 = t_idx_v.to_owned()
+                    let i: u32 = 0u32
+                    while i < args.len {
+                        let tv: u8 = if i.to_u64() < entries[t_idx].vars.len() { entries[t_idx].vars[i.to_u64()] } else { 3u8 }
+                        if tv != 0u8 {
+                            variance_walk_fp(env, env.pool.id_at(args, i), compose_variance(polarity, tv), entry_idx, mut entries, key_to_idx, mut changed)
+                        }
+                        i = i + 1u32
+                    }
+                },
+                Option.None => {
+                    let i: u32 = 0u32
+                    while i < args.len {
+                        variance_walk_fp(env, env.pool.id_at(args, i), 3u8, entry_idx, mut entries, key_to_idx, mut changed)
+                        i = i + 1u32
+                    }
+                },
+            }
+        },
+        _ => {},
     }
 }
 
 fn compute_param_variance(env: TypeEnv, is_struct: bool, def: DefId, param_idx: u32) -> u8 {
-    let seen: std.Set<u32> = std.Set.new()
-    let _ = seen.insert((def.raw << 1u32) | (if is_struct { 1u32 } else { 0u32 }))
-    compute_param_variance_rec(env, is_struct, def, param_idx, mut seen)
+    let entries: Vec<VarianceEntry> = Vec.new()
+    let key_to_idx: std.Map<u32, u64> = std.Map.new()
+    let seen_tys: std.Set<u32> = std.Set.new()
+    variance_enqueue(env, is_struct, def, mut entries, mut key_to_idx, mut seen_tys)
+    if entries.len() == 0u64 || param_idx.to_u64() >= entries[0u64].vars.len() {
+        return 3u8
+    }
+    let changed: bool = true
+    while changed {
+        changed = false
+        let ei: u64 = 0u64
+        while ei < entries.len() {
+            if entries[ei].param_ids.len() > 0u64 {
+                let bi: u64 = 0u64
+                while bi < entries[ei].body_tys.len() {
+                    let bt: TypeId = entries[ei].body_tys[bi]
+                    variance_walk_fp(env, bt, 1u8, ei, mut entries, key_to_idx, mut changed)
+                    bi = bi + 1u64
+                }
+            }
+            ei = ei + 1u64
+        }
+    }
+    entries[0u64].vars[param_idx.to_u64()]
 }
 
 fn ty_has_var_id(pool: TypePool, ty: TypeId, var_id: u32, mut seen: std.Set<u32>) -> bool {
