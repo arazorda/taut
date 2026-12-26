@@ -598,16 +598,18 @@ async function main(): Promise<void> {
   let binPath: string | null = null;
   let seed0 = 42;
   let totalPrograms = 500;
+  let noSpecs = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (a === "--seed" && i + 1 < args.length) seed0 = Number.parseInt(args[++i]!, 10);
     else if (a === "--programs" && i + 1 < args.length) totalPrograms = Number.parseInt(args[++i]!, 10);
+    else if (a === "--no-specs") noSpecs = true;
     else if (!binPath) binPath = a;
     else throw new Error(`Unexpected arg: ${a}`);
   }
   if (!binPath) {
-    console.error("Usage: bun run compiler/tests/fuzz_codegen.ts <path-to-tautc> [--seed N] [--programs N]");
-    console.error("       node compiler/tests/fuzz_codegen.ts <path-to-tautc> [--seed N] [--programs N]");
+    console.error("Usage: bun run compiler/tests/fuzz_codegen.ts <path-to-tautc> [--seed N] [--programs N] [--no-specs]");
+    console.error("       node compiler/tests/fuzz_codegen.ts <path-to-tautc> [--seed N] [--programs N] [--no-specs]");
     process.exit(2);
   }
 
@@ -624,6 +626,12 @@ async function main(): Promise<void> {
     for (let i = 0; i < totalPrograms; i++) {
       const prog = genProgram(i, rng);
 
+      // Skip `pub export fn` contract-testing programs under `--no-specs` because the public JS facade
+      // still enforces `requires` at the untrusted boundary even without `--runtime-check-specs`.
+      if (noSpecs && /\b(requires|ensures)\b/.test(prog.src)) {
+        continue;
+      }
+
       // 1. Frozen Phase 0A Oracle
       let checked;
       try {
@@ -637,7 +645,7 @@ async function main(): Promise<void> {
       }
       let oracle: EvalRes;
       try {
-        const out = runModuleFn(checked, "main", prog.args, { checkContracts: true });
+        const out = runModuleFn(checked, "main", prog.args, { checkContracts: !noSpecs });
         oracle = out.ok
           ? { status: "ok", value: oracleToTagged(out.value) }
           : { status: "fail", error: oracleToTagged(out.error) };
@@ -650,9 +658,11 @@ async function main(): Promise<void> {
 
       // 2. Native Blood `taut_interp`
       const argsJson = JSON.stringify(prog.args.map(oracleToTagged));
+      const evFlags = ["__diff-eval", "--stdin", "--fn", `${prog.modName}.main`, "--args", argsJson];
+      if (noSpecs) evFlags.push("--no-contracts");
       const evProc = spawnSync(
         binPath,
-        ["__diff-eval", "--stdin", "--fn", `${prog.modName}.main`, "--args", argsJson],
+        evFlags,
         { input: prog.src, encoding: "utf8", maxBuffer: 8 * 1024 * 1024, timeout: 10_000 },
       );
       if (evProc.signal !== null || evProc.status !== 0) {
@@ -672,12 +682,15 @@ async function main(): Promise<void> {
         continue;
       }
 
-      // 3. Native Blood `taut_js` (`--runtime-check-specs`)
+      // 3. Native Blood `taut_js` (`--runtime-check-specs` unless `--no-specs`)
       const outDir = join(workDir, `p${i}`);
       mkdirSync(outDir, { recursive: true });
+      const jsFlags = noSpecs
+        ? ["build", "--js", "--stdin", "--out", outDir]
+        : ["build", "--js", "--runtime-check-specs", "--stdin", "--out", outDir];
       const jsProc = spawnSync(
         binPath,
-        ["build", "--js", "--runtime-check-specs", "--stdin", "--out", outDir],
+        jsFlags,
         { input: prog.src, encoding: "utf8", maxBuffer: 8 * 1024 * 1024, timeout: 10_000 },
       );
       if (jsProc.signal !== null || jsProc.status !== 0) {
@@ -739,12 +752,13 @@ async function main(): Promise<void> {
   }
 
   const elapsedMs = performance.now() - started;
-  const ok = discrepancies === 0 && oracleSkipped === 0 && tested === totalPrograms;
+  const ok = discrepancies === 0 && oracleSkipped === 0 && (noSpecs ? tested > 0 : tested === totalPrograms);
   console.log(
     JSON.stringify(
       {
         status: ok ? "PASS" : "FAIL",
         runtime: typeof Bun !== "undefined" ? `bun-${Bun.version}` : `node-${process.version}`,
+        specs: !noSpecs,
         seed: seed0,
         requested: totalPrograms,
         tested,

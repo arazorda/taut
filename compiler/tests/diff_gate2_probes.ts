@@ -2666,6 +2666,161 @@ pub export fn caught(x: D) -> Int uses {} = {
     return run3WayCase(b, "c793/c68-3-opaque-struct-fn-contract", src, "main", [vInt(9007199254740991)], { isExport: true, specs: true });
   });
 
+  // =========================================================================
+  // Section AF: #804 Opus 5.6 High Commit 69 Review (B9, B10, P2)
+  // =========================================================================
+  // B9: Array.fold with `invariant` and non-lambda `step`, both default (no specs) & --runtime-check-specs
+  const B9_SRC = `module Opus804B9\nlevel L1\nrealm shared\nimport Core.Array\nfn add(a: Int, x: Int) -> Int = { a + x }\npub export fn direct(n: Int) -> Int = { Array.fold([1, 2], init: n, invariant (i, a) => i >= 0, step: add) }\npub export fn piped(n: Int) -> Int = { [1, 2] |> Array.fold(init: n, invariant (i, a) => i >= 0, step: add) }\npub export fn in_req(n: Int) -> Int requires Array.fold([1, 2], init: n, invariant (i, a) => i >= 0, step: add) > 5 = { n }\n`;
+  for (const specs of [false, true]) {
+    const tag = specs ? "specs" : "default";
+    add(`c804/b9-fold-inv-nonlam-direct-${tag}`, (b) => run3WayCase(b, `c804/b9-direct-${tag}`, B9_SRC, "direct", [vInt(10)], { isExport: true, specs }));
+    add(`c804/b9-fold-inv-nonlam-pipe-${tag}`, (b) => run3WayCase(b, `c804/b9-pipe-${tag}`, B9_SRC, "piped", [vInt(10)], { isExport: true, specs }));
+  }
+  add("c804/b9-fold-inv-nonlam-req", (b) => run3WayCase(b, "c804/b9-req", B9_SRC, "in_req", [vInt(4)], { isExport: true, specs: true }));
+
+  // B10: Non-generic opaque over a domain across all shapes + base-before-invariant check order
+  const Q804 = `module Opus804B10\nlevel L1\nrealm shared\nimport Core.Array\npub domain Q = Int in 0..=10\n`;
+  add("c804/b10-opdom-let-and-ret", (b) =>
+    run3WayCase(b, "c804/b10-ret", `${Q804}pub opaque type B = Q\nfn f(q: Q) -> B = { q + q }\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let b = f(q: q)\n  1 }\n`, "main", [vInt(6)], { isExport: true }),
+  );
+  add("c804/b10-opdom-local-let", (b) =>
+    run3WayCase(b, "c804/b10-let", `${Q804}pub opaque type B = Q\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let b: B = q + q\n  1 }\n`, "main", [vInt(6)], { isExport: true }),
+  );
+  add("c804/b10-opdom-top-let", (b) =>
+    run3WayCase(b, "c804/b10-top", `${Q804}pub opaque type B = Q\nlet a: Q = Q.from_int(6)\nlet b: B = a + a\npub export fn main(n: Int) -> Int = { n }\n`, "main", [vInt(1)], { isExport: true }),
+  );
+  add("c804/b10-opdom-inv-order", (b) =>
+    run3WayCase(b, "c804/b10-inv-order", `${Q804}pub opaque type B = Q\n  invariant self > Q.min\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let b: B = q + q\n  1 }\n`, "main", [vInt(6)], { isExport: true }),
+  );
+  add("c804/b10-genop-inv-order", (b) =>
+    run3WayCase(b, "c804/b10-genop-inv-order", `${Q804}pub opaque type B(a) = Array(a)\n  invariant Array.len(self) > 0\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let b: Array(B(Q)) = [[q + q]]\n  1 }\n`, "main", [vInt(6)], { isExport: true }),
+  );
+  add("c804/b10-opdom-tuple", (b) =>
+    run3WayCase(b, "c804/b10-tup", `${Q804}pub opaque type B = (Q, Q)\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let b: B = (q, q + q)\n  1 }\n`, "main", [vInt(6)], { isExport: true }),
+  );
+  add("c804/b10-opdom-array", (b) =>
+    run3WayCase(b, "c804/b10-arr", `${Q804}pub opaque type B = Array(Q)\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let b: B = [q, q + q]\n  1 }\n`, "main", [vInt(6)], { isExport: true }),
+  );
+  add("c804/b10-opdom-struct-field", (b) =>
+    run3WayCase(b, "c804/b10-field", `${Q804}pub opaque type B = Q\npub struct S { b: B }\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let s = S { b: q + q }\n  1 }\n`, "main", [vInt(6)], { isExport: true }),
+  );
+  add("c804/b10-opdom-struct-spread", (b) =>
+    run3WayCase(b, "c804/b10-spread", `${Q804}pub opaque type B = Q\npub struct S { b: B, k: Int }\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let s = S { b: q, k: 1 }\n  let s2 = S { ..s, b: q + q }\n  s2.k }\n`, "main", [vInt(6)], { isExport: true }),
+  );
+  add("c804/b10-opdom-adt", (b) =>
+    run3WayCase(b, "c804/b10-adt", `${Q804}pub opaque type B = Q\npub type T = | Mk(B) | No\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let s = Mk(q + q)\n  1 }\n`, "main", [vInt(6)], { isExport: true }),
+  );
+  add("c804/b10-opdom-tail-arg", (b) =>
+    run3WayCase(b, "c804/b10-tail", `${Q804}pub opaque type B = Q\nfn g(b: B, k: Int) -> Int = { if k == 0 { 1 } else { g(b: b, k: k - 1) } }\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  g(b: q + q, k: 2) }\n`, "main", [vInt(6)], { isExport: true }),
+  );
+
+  // P2: Generic call arg narrowing when type param `a` is inferred from a `fn(a) -> Int` argument
+  add("c804/p2-gen-fn-param-infer-domain", (b) =>
+    run3WayCase(
+      b,
+      "c804/p2-h4",
+      `${Q804}fn s(q: Q) -> Int = { 1 }\nfn t(q: Q) -> Int = { if q > Q.max { 99 } else { 1 } }\nfn ap(i: a, f: fn(a) -> Int) -> a = { i }\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let z = ap(i: q + q, f: s)\n  t(q: q) + (if z > Q.max { 90 } else { 0 }) }\n`,
+      "main",
+      [vInt(6)],
+      { isExport: true },
+    ),
+  );
+  add("c804/p2-gen-fn-param-reversed", (b) =>
+    run3WayCase(
+      b,
+      "c804/p2-rev",
+      `${Q804}fn s(q: Q) -> Int = { 1 }\nfn ap(f: fn(a) -> Int, i: a) -> a = { i }\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let z = ap(f: s, i: q + q)\n  if z > Q.max { 90 } else { 1 } }\n`,
+      "main",
+      [vInt(6)],
+      { isExport: true },
+    ),
+  );
+  add("c804/p2-gen-fn-param-compound", (b) =>
+    run3WayCase(
+      b,
+      "c804/p2-cmp",
+      `${Q804}fn s(p: (Q, Int)) -> Int = { p.1 }\nfn ap(i: a, f: fn(a) -> Int) -> a = { i }\npub export fn main(n: Int) -> Int = { let q = Q.from_int(n)\n  let z = ap(i: (q + q, 1), f: s)\n  if z.0 > Q.max { 90 } else { 1 } }\n`,
+      "main",
+      [vInt(6)],
+      { isExport: true },
+    ),
+  );
+
+  // =========================================================================
+  // Section AG: #820 Astra & Neon Commit 69 Review (Brands, Foreign Opaque, C69-6)
+  // =========================================================================
+  add("c820/brand-box-qty-no-never-collapse", async (b) => {
+    const src = `module Brand\nlevel L1\nrealm shared\npub domain Qty = Int in 0..=10\npub domain OtherQty = Int in 0..=10\npub opaque type Box(a) = a\npub let q: Box(Qty) = Qty.from_int(5)\npub export fn mk_other(n: Int) -> OtherQty = { OtherQty.from_int(n) }\n`;
+    const outDir = makeTempDir("c820-brand-");
+    const br = runTautc(b, ["build", "--js", "--stdin", "--out", outDir], src);
+    assert(br.signal === null && br.status === 0, `c820/brand build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);
+    const tsc = findTscCommand();
+    writeFileSync(
+      join(outDir, "use.mts"),
+      `import { q, mk_other, type Qty, type OtherQty } from "./Brand.mjs";\nconst s: string = q.toFixed(2);\nvoid s;\nconst o = mk_other(3);\nif (o.ok) {\n  const ov: OtherQty = o.value;\n  // @ts-expect-error distinct nominal domains must stay incompatible\n  const qv: Qty = ov;\n  void qv;\n}\n`,
+    );
+    execFileSync(tsc[0]!, [...tsc.slice(1), "--noEmit", "--strict", "--module", "NodeNext", "--moduleResolution", "NodeNext", join(outDir, "use.mts")], { stdio: "pipe" });
+  });
+  add("c820/foreign-opaque-base-dts-import", async (b) => {
+    const proj = makeTempDir("c820-hold-");
+    mkdirSync(join(proj, "src"), { recursive: true });
+    writeFileSync(join(proj, "taut.toml"), `[package]\nname = "holdop"\nversion = "0.1.0"\n`);
+    writeFileSync(join(proj, "src/ModA.tt"), `module ModA\nlevel L1\nrealm shared\npub struct Item { value: Int }\n`);
+    writeFileSync(join(proj, "src/ModB.tt"), `module ModB\nlevel L1\nrealm shared\nimport ModA\npub opaque type HoldItem = ModA.Item\npub export fn wrap(x: HoldItem) -> HoldItem = { x }\n`);
+    const outDir = join(proj, "out");
+    const br = runTautc(b, ["build", "--js", "--out", outDir, proj]);
+    assert(br.signal === null && br.status === 0, `c820/hold build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);
+    const dts = readFileSync(join(outDir, "ModB.d.mts"), "utf8");
+    assert(dts.includes("import type") && dts.includes("Item"), `ModB.d.mts must import ModA.Item for HoldItem:\n${dts}`);
+    assert(!dts.includes("HoldItem = unknown"), `ModB.d.mts must not degrade HoldItem to unknown:\n${dts}`);
+    const tsc = findTscCommand();
+    writeFileSync(
+      join(outDir, "use.mts"),
+      `import { wrap } from "./ModB.mjs";\nconst r = wrap({ value: 42 });\nif (r.ok) { const v: number = r.value.value; void v; }\n`,
+    );
+    execFileSync(tsc[0]!, [...tsc.slice(1), "--noEmit", "--strict", "--module", "NodeNext", "--moduleResolution", "NodeNext", join(outDir, "use.mts")], { stdio: "pipe" });
+  });
+  add("c820/phantom-opaque-top-let-trap", (b) =>
+    run3WayCase(
+      b,
+      "c820/phantom",
+      `module Phantom\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub opaque type Box(a) = (a, D)\nlet x: D = D.from_int(6)\npub let bad: Box(Int) = (1, x + x)\npub export fn wrap(n: Int) -> Int = { n }\n`,
+      "wrap",
+      [vInt(1)],
+      { isExport: true },
+    ),
+  );
+  add("c820/genop-inv-local-let-order", (b) =>
+    run3WayCase(
+      b,
+      "c820/genop-inv-let",
+      `module GenOpInvLet\nlevel L1\nrealm shared\npub domain Qty = Int in 0..=10\npub opaque type PosBox(a) = (a, Int)\n  invariant self.1 > 0\npub export fn main(n: Int) -> Int = { let q = Qty.from_int(n)\n  let b: PosBox(Qty) = (q + q, 5)\n  1 }\n`,
+      "main",
+      [vInt(6)],
+      { isExport: true },
+    ),
+  );
+  add("c820/genop-id-box-fn-param", (b) =>
+    run3WayCase(
+      b,
+      "c820/id-box",
+      `module GenOpIdBox\nlevel L1\nrealm shared\npub domain Qty = Int in 0..=10\npub opaque type Box(a) = a\nfn id_box(b: Box(a)) -> Box(a) = { b }\npub export fn main(n: Int) -> Int = { let q = Qty.from_int(n)\n  let b: Box(Qty) = id_box(b: q)\n  n }\n`,
+      "main",
+      [vInt(5)],
+      { isExport: true },
+    ),
+  );
+  add("c820/hold-struct-and-adt-generic-opaque", (b) =>
+    run3WayCase(
+      b,
+      "c820/hold-s-adt",
+      `module HoldSAdt\nlevel L1\nrealm shared\npub opaque type Box(a) = a\npub struct Hold(a) { bx: Box(a) }\npub type HoldT(a) = | Wrap(Box(a)) | Empty\npub export fn main(n: Int) -> Int = {\n  let b0: Box(Int) = n\n  let h = Hold { bx: b0 }\n  let t: HoldT(Int) = Wrap(b0)\n  match t { Wrap(b) => { let x: Int = b\n    let y: Int = h.bx\n    x + y }, Empty => 0, }\n}\n`,
+      "main",
+      [vInt(7)],
+      { isExport: true },
+    ),
+  );
+
   return cases;
 }
 

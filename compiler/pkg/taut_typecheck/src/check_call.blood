@@ -184,16 +184,18 @@ fn check_builtin_call(
     } else {
         qualifier
     }
-    if !qualifier.starts_with("Core.") && (q == "Array" || q == "Text" || q == "Decimal" || q == "Float64") {
-        let shadow_segs: Vec<str> = Vec.new()
-        shadow_segs.push(q.to_owned())
-        let shadow_lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, shadow_segs)
-        if shadow_lk.found && shadow_lk.kind == DECL_KIND_DOMAIN && fn_name != "from_int" && fn_name != "from_decimal" {
-            ctx.diag("UnknownField", sp, "Domain '${q}' has no function '${fn_name}'")
-            return Option.Some(TY_ERROR)
+    if q == "Array" || q == "Text" || q == "Decimal" || q == "Float64" {
+        if !qualifier.starts_with("Core.") {
+            let shadow_segs: Vec<str> = Vec.new()
+            shadow_segs.push(q.to_owned())
+            let shadow_lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, shadow_segs)
+            if shadow_lk.found && shadow_lk.kind == DECL_KIND_DOMAIN && fn_name != "from_int" && fn_name != "from_decimal" {
+                ctx.diag("UnknownField", sp, "Domain '${q}' has no function '${fn_name}'")
+                return Option.Some(TY_ERROR)
+            }
         }
         if !(q == "Decimal" && fn_name == "decimal_string_schema") && !ctx.has_import("Core.${q}") {
-            ctx.diag("UnknownConstructor", sp, "Unknown constructor or path '${q}' (add 'import Core.${q}')")
+            ctx.diag("UnknownConstructor", sp, "Unknown constructor or path '${qualifier}' (add 'import Core.${q}')")
             return Option.Some(TY_ERROR)
         }
     }
@@ -976,7 +978,7 @@ fn check_array_fold(
         return if expected.raw != NO_TYPE { expected } else { TY_NEVER }
     }
     let xs_arg: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
-    if xs_arg.kind == 1u8 && xs_arg.label != taut_syntax.NO_ID {
+    if xs_arg.kind != 0u8 || xs_arg.label != taut_syntax.NO_ID {
         ctx.diag("ArgumentOrderOrLabelMismatch", xs_arg.span, "First argument to 'Array.fold' must be positional")
     }
     let init_a: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
@@ -1684,7 +1686,7 @@ pub fn check_call_expr(
                     let ff_lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, ff_segs)
                     if ff_lk.found && ff_lk.kind == DECL_KIND_FN {
                         let finfo: FnInfo = ctx.env.fns[ff_lk.idx.to_u64()]
-                        return check_user_fn_call(mut ctx, finfo, args_sr, sp)
+                        return check_user_fn_call(mut ctx, finfo, args_sr, sp, expected)
                     }
                     // Check user module `Mod.fn(...)` or local `fn`.
                     let segs: Vec<str> = Vec.new()
@@ -1693,7 +1695,7 @@ pub fn check_call_expr(
                     let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, segs)
                     if lk.found && !lk.is_private && lk.kind == DECL_KIND_FN {
                         let finfo: FnInfo = ctx.env.fns[lk.idx.to_u64()]
-                        return check_user_fn_call(mut ctx, finfo, args_sr, sp)
+                        return check_user_fn_call(mut ctx, finfo, args_sr, sp, expected)
                     }
                     // Check local/imported ADT tuple ctor `Opt.Some(1)` / `Sh.Ci(3)` / `One.N("x")`!
                     let q_lk: SymbolLookup = {
@@ -1860,13 +1862,13 @@ pub fn check_call_expr(
                 let ff_lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, ff_segs)
                 if ff_lk.found && ff_lk.kind == DECL_KIND_FN {
                     let finfo: FnInfo = ctx.env.fns[ff_lk.idx.to_u64()]
-                    return check_user_fn_call(mut ctx, finfo, args_sr, sp)
+                    return check_user_fn_call(mut ctx, finfo, args_sr, sp, expected)
                 }
             }
             let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, segs)
             if lk.found && !lk.is_private && lk.kind == DECL_KIND_FN {
                 let finfo: FnInfo = ctx.env.fns[lk.idx.to_u64()]
-                return check_user_fn_call(mut ctx, finfo, args_sr, sp)
+                return check_user_fn_call(mut ctx, finfo, args_sr, sp, expected)
             }
             if segs.len() >= 1u64 {
                 let last_nm: str = segs[segs.len() - 1u64].clone()
@@ -2182,7 +2184,7 @@ fn check_ctor_call_prefixed(
                         ctx.diag("UnexpectedArgLabel", a.span, "Tuple constructor '${ctor_name}' does not accept labeled arguments")
                     }
                     if has_v {
-                        if !unify_generic(mut ctx.env.pool, raw_t, aty, mut subst, true) {
+                        if !unify_generic_or_opaque(mut ctx, raw_t, aty, mut subst, "ctor") {
                             let es: str = format_type(ctx.env.pool, ctx.env.interner, raw_t)
                             let gs: str = format_type(ctx.env.pool, ctx.env.interner, aty)
                             ctx.diag("TypeMismatch", a.span, "Constructor '${ctor_name}' argument type '${gs}' does not match '${es}'")
@@ -2330,6 +2332,14 @@ fn ty_has_type_var_rec(pool: TypePool, ty: TypeId, mut seen: std.Set<u32>) -> bo
             }
             false
         },
+        TypeKind.Opaque { def: _, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_has_type_var_rec(pool, pool.id_at(args, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        },
         TypeKind.Adt { def: _, args, is_open: _ } => {
             let i: u32 = 0u32
             while i < args.len {
@@ -2374,6 +2384,10 @@ fn collect_quant_var_ids(pool: TypePool, ty: TypeId, mut out: Vec<u32>) {
             let i: u32 = 0u32
             while i < args.len { collect_quant_var_ids(pool, pool.id_at(args, i), mut out); i = i + 1u32 }
         },
+        TypeKind.Opaque { def: _, args } => {
+            let i: u32 = 0u32
+            while i < args.len { collect_quant_var_ids(pool, pool.id_at(args, i), mut out); i = i + 1u32 }
+        },
         TypeKind.Adt { def: _, args, is_open: _ } => {
             let i: u32 = 0u32
             while i < args.len { collect_quant_var_ids(pool, pool.id_at(args, i), mut out); i = i + 1u32 }
@@ -2392,8 +2406,9 @@ fn check_user_fn_call(
     finfo: FnInfo,
     args_sr: taut_syntax.SliceRange,
     sp: taut_syntax.NodeSpan,
+    ret_expected: TypeId,
 ) -> TypeId {
-    check_user_fn_call_pipe(mut ctx, finfo, false, TypeId { raw: NO_TYPE }, args_sr, sp)
+    check_user_fn_call_pipe_ex(mut ctx, finfo, false, TypeId { raw: NO_TYPE }, args_sr, sp, false, ret_expected)
 }
 
 fn check_user_fn_call_pipe(
@@ -2446,6 +2461,11 @@ fn check_user_fn_call_pipe_ex(
         ipi = ipi + 1u64
     }
     let subst: SubstMap = SubstMap.new()
+    let ret_subst: SubstMap = SubstMap.new()
+    if quant_ids.len() > 0u64 && ret_expected.raw != NO_TYPE && !ty_has_unnarrowed_dom(ctx.env.pool, ret_expected) {
+        let inst_ret_hint: TypeId = instantiate_type_vars(mut ctx.env.pool, finfo.ret_type, quant_ids.view_of(), mut inst_map)
+        let _ = unify_generic(mut ctx.env.pool, inst_ret_hint, ret_expected, mut ret_subst, false)
+    }
     let arg_tys: Vec<TypeId> = Vec.with_capacity(total_args)
     let param_offset: u64 = if has_pipe_lhs { 1u64 } else { 0u64 }
     if has_pipe_lhs && inst_params.len() >= 1u64 {
@@ -2484,7 +2504,19 @@ fn check_user_fn_call_pipe_ex(
             continue
         }
         let param_has_var: bool = ty_has_type_var(ctx.env.pool, pty)
-        let arg_hint: TypeId = if param_has_var {
+        let ctx_sub_p: TypeId = if param_has_var && !(ctx.env.pool.kind(pty) is TypeKind.Fn { .. }) {
+            let sp_cand: TypeId = substitute_ty(mut ctx.env.pool, pty, ret_subst)
+            if sp_cand.raw != pty.raw && !ty_has_type_var(ctx.env.pool, sp_cand) {
+                sp_cand
+            } else {
+                TypeId { raw: NO_TYPE }
+            }
+        } else {
+            TypeId { raw: NO_TYPE }
+        }
+        let arg_hint: TypeId = if ctx_sub_p.raw != NO_TYPE {
+            ctx_sub_p
+        } else if param_has_var {
             match ctx.env.pool.kind(pty) {
                 TypeKind.TypeVar { id, is_infer: _ } => {
                     match subst.get(id) {
@@ -2526,6 +2558,9 @@ fn check_user_fn_call_pipe_ex(
         arg_tys.push(aty)
         if !param_has_var {
             let _ = ctx.check_assign(pty, aty, a.span, "arg")
+        } else if ctx_sub_p.raw != NO_TYPE {
+            let _ = ctx.check_assign(ctx_sub_p, aty, a.span, "arg")
+            let _ = unify_generic_or_opaque(mut ctx, pty, ctx_sub_p, mut subst, "call_arg")
         } else {
             // Track S5 symmetric domain narrowing when joining `D` and `D~` across generic args (including compounds!).
             let lit_dom_promoted: bool = false
@@ -2555,7 +2590,7 @@ fn check_user_fn_call_pipe_ex(
                 },
                 _ => {},
             }
-            if !lit_dom_promoted && !unify_generic(mut ctx.env.pool, pty, aty, mut subst, true) {
+            if !lit_dom_promoted && !unify_generic_or_opaque(mut ctx, pty, aty, mut subst, "call_arg") {
                 let ps: str = format_type(ctx.env.pool, ctx.env.interner, pty)
                 let as_s: str = format_type(ctx.env.pool, ctx.env.interner, aty)
                 ctx.diag("TypeMismatch", a.span, "Cannot unify argument type '${as_s}' with parameter type '${ps}' in call to '${finfo.name}'")
@@ -2924,6 +2959,15 @@ fn find_subst_for_var_name(
             Option.None
         },
         TypeKind.Struct { def: _, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                let r = find_subst_for_var_name(pool, pool.id_at(args, i), want_name, subst)
+                if r.is_some() { return r }
+                i = i + 1u32
+            }
+            Option.None
+        },
+        TypeKind.Opaque { def: _, args } => {
             let i: u32 = 0u32
             while i < args.len {
                 let r = find_subst_for_var_name(pool, pool.id_at(args, i), want_name, subst)

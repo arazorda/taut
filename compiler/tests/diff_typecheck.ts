@@ -2272,35 +2272,21 @@ pub export fn f() -> Int = { [1, 2, 3] |> Core.Array.fold(init: 0, step: fn(a, x
     { ok: true },
   );
 
-  // --- 24. Neon C68-4 generic Opaque & Secret structural assignability ---
+  // --- 24. Neon C69-1 Split.tt generic Opaque mismatch (matches Phase 0A: reject) & Secret structural assignability ---
   add(
-    "domain/c69-opaque-arg-domain-narrow-ok",
+    "domain/c69-opaque-split-reject",
     "domain",
     wrapMod(`
-pub domain Qty = Int in 0..=10
+pub domain D = Int in 0..=10
 pub opaque type Box(a) = a
-fn mk(x: a) -> Box(a) = { x }
-pub export fn f(a: Qty) -> Int = {
-  let b: Box(Qty) = mk(x: a + a)
+fn boxed(v: a) -> Box(a) = { v }
+pub export fn f(x: D) -> Int = {
+  let raw = boxed(v: x + x)
+  let b: Box(D) = raw
   0
 }
 `),
-    { ok: true },
-  );
-  add(
-    "domain/c69-opaque-array-push-mixed-ok",
-    "domain",
-    wrapMod(`
-import Core.Array
-pub domain Qty = Int in 0..=10
-pub opaque type Box(a) = a
-fn mk(x: a) -> Box(a) = { x }
-pub export fn f(a: Qty) -> Int = {
-  let xs = [mk(x: a), mk(x: a + a)]
-  Array.len(Array.push(xs, value: mk(x: a)))
-}
-`),
-    { ok: true },
+    { ok: false, code: "TypeMismatch" },
   );
   add(
     "domain/c69-secret-domain-narrow-ok",
@@ -2327,6 +2313,224 @@ pub export fn f(a: Qty) -> Int = {
 `),
     { ok: true },
     { oracleCheck: false },
+  );
+
+  // --- 25. Opus c69 B11 disallow double opaque wrap ---
+  add(
+    "domain/c69-b11-outer-pos-double-wrap-reject",
+    "domain",
+    wrapMod(`
+pub opaque type Pos = Int
+  invariant self > 0
+pub opaque type Outer = Pos
+pub export fn f(n: Int) -> Outer = { n }
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c69-b11-generic-o-pos-double-wrap-reject",
+    "domain",
+    wrapMod(`
+pub opaque type Pos = Int
+  invariant self > 0
+pub opaque type O(a) = a
+pub export fn g(n: Int) -> O(Pos) = { n }
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c69-b11-non-generic-opaque-domain-ok",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+pub opaque type B = Q
+pub export fn f(q: Q) -> B = { q + q }
+`),
+    { ok: true },
+  );
+
+  // --- 26. Astra c69 / Neon C69-1/4b/6/7 ---
+  add(
+    "core/c69-fold-invariant-first-arg-reject",
+    "core",
+    wrapMod(`
+import Core.Array
+pub export fn f(n: Int) -> Int = {
+  Array.fold(invariant (i, a) => [1], init: n, step: fn(a, b) => a + b)
+}
+`),
+    { ok: false, code: "ArgumentOrderOrLabelMismatch" },
+  );
+  add(
+    "domain/c69-outer-flip-reject",
+    "domain",
+    wrapMod(`
+pub opaque type Inner = Int
+pub opaque type Outer = Inner
+pub fn wrong(x: Outer) -> Inner = { x }
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c69-arr-opaque-unwrap-reject",
+    "domain",
+    wrapMod(`
+pub opaque type Id = Int
+pub fn f(xs: Array(Id)) -> Array(Int) = { xs }
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c69-fnbox-esc1a-reject",
+    "domain",
+    wrapMod(`
+pub domain Qty = Int in 0..=10
+pub opaque type FnBox(a) = fn(Int) -> a
+fn mk(g: fn(Int) -> a) -> FnBox(a) = { g }
+pub export fn f(q: Qty) -> Int = {
+  let g = fn(_: Int) => q + q
+  let b: FnBox(Qty) = mk(g: g)
+  0
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c69-opaque-static-text-unwrap-reject",
+    "domain",
+    wrapMod(`
+pub opaque type Box(a) = a
+pub fn convert(b: Box(Text)) -> StaticText = { b }
+`),
+    { ok: false, code: "TypeMismatch" },
+    { oracleCheck: false },
+  );
+  add(
+    "domain/c69-hold-struct-opaque-tvar-ok",
+    "domain",
+    wrapMod(`
+pub opaque type Box(a) = a
+pub struct Hold(a) { b: Box(a) }
+pub fn mk(x: a) -> Hold(a) = { Hold { b: x } }
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c69-hold-adt-opaque-tvar-ok",
+    "domain",
+    wrapMod(`
+pub opaque type Box(a) = a
+pub type Hold(a) = | Mk(Box(a))
+pub fn mk(x: a) -> Hold(a) = { Mk(x) }
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c69-gen-op-fn-param-ok",
+    "domain",
+    wrapMod(`
+pub opaque type Box(a) = a
+fn id_box(b: Box(a)) -> Box(a) = { b }
+pub domain Qty = Int in 0..=10
+pub export fn f(q: Qty) -> Int = {
+  let b: Box(Qty) = q
+  let r = id_box(b: b)
+  0
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c69-gen-op-id-box-raw-arg-ok",
+    "domain",
+    wrapMod(`
+pub opaque type Box(a) = a
+fn id_box(b: Box(a)) -> Box(a) = { b }
+pub domain Qty = Int in 0..=10
+pub export fn f(q: Qty) -> Int = {
+  let b: Box(Qty) = id_box(b: q)
+  0
+}
+`),
+    { ok: true },
+  );
+  add(
+    "core/c69-direct-core-array-fold-no-import-reject",
+    "core",
+    wrapMod(`
+pub export fn f() -> Int = { Core.Array.fold([1, 2], init: 0, step: fn(a, b) => a + b) }
+`),
+    { ok: false, code: "UnknownConstructor" },
+  );
+
+  // --- 27. Commit 70 #829 contextual generic call/struct return propagation (MaybeBox, InnerTuple, GenStruct, StructGen, U1) ---
+  add(
+    "domain/c70-maybe-box-contextual-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub opaque type Box(a) = a
+fn boxed(v: a) -> Box(a) = { v }
+let x: D = D.from_int(6)
+pub let bad: Box(D) = boxed(v: x + x)
+pub export fn wrap(n: Int) -> Int = { n }
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c70-inner-tuple-contextual-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub opaque type Box(a) = a
+fn boxed(v: a) -> Box(a) = { v }
+let x: D = D.from_int(6)
+let bad: (Box(D), Int) = (boxed(v: x + x), 1)
+pub export fn wrap(n: Int) -> Int = { n }
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c70-gen-struct-contextual-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub opaque type Box(a) = a
+pub struct S(a) { b: Box(a) }
+fn boxed(v: a) -> Box(a) = { v }
+let x: D = D.from_int(6)
+let bad: S(D) = S { b: boxed(v: x + x) }
+pub export fn wrap(n: Int) -> Int = { n }
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c70-struct-gen-contextual-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub opaque type Box(a) = a
+pub struct S(a) { b: Box(a) }
+fn boxed(v: a) -> S(a) = {
+  let b: Box(a) = v
+  S { b: b }
+}
+let x: D = D.from_int(6)
+let bad: S(D) = boxed(v: x + x)
+pub export fn wrap(n: Int) -> Int = { n }
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c70-u1-id-box-return-contextual-ok",
+    "domain",
+    wrapMod(`
+pub domain Qty = Int in 0..=10
+pub opaque type Box(a) = a
+fn id_box(b: Box(a)) -> Box(a) = { b }
+pub export fn f(q: Qty) -> Box(Qty) = { id_box(b: q + q) }
+`),
+    { ok: true },
   );
 
   return cases;

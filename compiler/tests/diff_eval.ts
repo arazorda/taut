@@ -3191,6 +3191,156 @@ pub export fn wrap(n: Int) -> Int = n
       expectStatus: "trap",
       expectTrapKind: "DomainBoundViolation",
     },
+
+    // --- 32. Opus c69: P1 val_eq domain vs raw + B10 opaque-over-domain check order ---
+    {
+      id: "domain/c69-p1-eq-domain-vs-unnarrowed",
+      group: "domain",
+      src: `module DomEqRaw
+level L1
+realm shared
+pub domain Q = Int in 0..=10
+pub export fn f(n: Int) -> Bool = {
+  let q = Q.from_int(n)
+  let s = Q.from_int(6)
+  (s == q + q) && (q + q == s) && !(s != q + q) && ((s, 1) == (q + q, 1)) && ([s] == [q + q])
+}
+`,
+      fn: "DomEqRaw.f",
+      args: [vInt(3)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c69-p1-eq-dec53-domain-vs-unnarrowed",
+      group: "domain",
+      src: `module DomEqDec
+level L1
+realm shared
+pub domain D = Decimal53(2) in 0.00d..=10.00d
+pub export fn f() -> Bool = {
+  let a = D.from_decimal(1.25d)
+  let b = D.from_decimal(2.50d)
+  (b == a + a) && (a + a == b)
+}
+`,
+      fn: "DomEqDec.f",
+      args: [],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c69-b10-opaque-domain-bound-before-inv",
+      group: "domain",
+      src: `module OpDomOrder
+level L1
+realm shared
+pub domain Q = Int in 0..=10
+pub opaque type B = Q
+  invariant self > Q.min
+fn mk(q: Q) -> B = { q + q }
+pub export fn wrap(n: Int) -> B = mk(q: Q.from_int(n))
+`,
+      fn: "OpDomOrder.wrap",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c69-b10-generic-opaque-domain-bound-before-inv",
+      group: "domain",
+      src: `module GenOpDomOrder
+level L1
+realm shared
+pub domain Q = Int in 0..=10
+pub opaque type Box(a) = a
+  invariant true
+fn mk(q: Q) -> Box(Q) = { q + q }
+pub export fn wrap(n: Int) -> Box(Q) = mk(q: Q.from_int(n))
+`,
+      fn: "GenOpDomOrder.wrap",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c69-p2-gen-fn-param-compound-trap",
+      group: "domain",
+      src: `module P2Compound
+level L1
+realm shared
+pub domain Q = Int in 0..=10
+fn s(p: (Q, Int)) -> Int = { p.1 }
+fn ap(i: a, f: fn(a) -> Int) -> a = { i }
+pub export fn main(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let z = ap(i: (q + q, 1), f: s)
+  if z.0 > Q.max { 90 } else { 1 }
+}
+`,
+      fn: "P2Compound.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+
+    // --- 33. Neon c69: C69-3 preserve Value.Opaque across TypeVar + InnerWrap ---
+    {
+      id: "domain/c69-3-generic-id-preserves-opaque-eq",
+      group: "domain",
+      src: `module OpIdEq
+level L1
+realm shared
+pub opaque type Pos = Int
+  invariant self > 0
+fn id(x: a) -> a = { x }
+pub export fn run(n: Int) -> Bool = {
+  let p: Pos = n
+  let r = id(x: p)
+  r == p
+}
+`,
+      fn: "OpIdEq.run",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c69-inner-wrap-tuple-domain-trap",
+      group: "domain",
+      src: `module InnerWrap
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub opaque type Box(a) = a
+fn need(p: (Box(D), Int)) -> Int = p.1
+pub export fn run(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let b: Box(D) = q + q
+  need(p: (b, 1))
+}
+`,
+      fn: "InnerWrap.run",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c69-gen-struct-opaque-field-trap",
+      group: "domain",
+      src: `module GenStruct
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub opaque type Box(a) = a
+pub struct S(a) { b: Box(a) }
+fn boxed(v: a) -> Box(a) = v
+let x: D = D.from_int(6)
+let bad: S(D) = S { b: boxed(v: x + x) }
+pub export fn wrap(n: Int) -> Int = n
+`,
+      fn: "GenStruct.wrap",
+      args: [vInt(1)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
   ];
 }
 

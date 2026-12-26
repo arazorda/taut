@@ -61,6 +61,7 @@ const DIFF_SUITES: SuiteSpec[] = [
   { id: "diff_js_boundary", file: "diff_js_boundary.ts" },
   { id: "diff_gate2_probes", file: "diff_gate2_probes.ts" },
   { id: "fuzz_codegen", file: "fuzz_codegen.ts", extraArgs: ["--seed", "42", "--programs", "500"] },
+  { id: "fuzz_codegen_nospecs", file: "fuzz_codegen.ts", extraArgs: ["--seed", "42", "--programs", "500", "--no-specs"] },
   {
     id: "diff_cache",
     file: "diff_cache.ts",
