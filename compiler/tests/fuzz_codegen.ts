@@ -213,7 +213,7 @@ interface GenProg {
 function genProgram(idx: number, rng: Rng): GenProg {
   const modName = `Fuzz.P${idx}`;
   const hdr = `module ${modName}\nlevel L3\nrealm shared\nimport Core.Array\nimport Core.Decimal\n\n`;
-  const fam = idx % 29;
+  const fam = idx % 30;
 
   switch (fam) {
     case 0: {
@@ -621,7 +621,7 @@ pub export fn main(n: Int) -> Int
           : `${hdr}pub opaque type B(a) = a\nfn mk(x: a) -> B(a) = { x }\nfn un(b: B(a)) -> a = { b }\npub export fn main(n: Int) -> Int uses {} = {\n  if un(b: mk(x: mk(x: mk(x: n)))) == mk(x: mk(x: n)) { 1 } else { 0 }\n}\n`;
       return { family: "nested-gen-opaque-b17", modName, src, args: [vInt(n)] };
     }
-    default: {
+    case 28: {
       // Bare, parenthesised pipe targets & `(fn)(arg)` calls hiding `a` in a closure or phantom Array(a) (Opus C72 B18)
       const n = rng.pick([2, 4, 6]);
       const shape = rng.int(0, 7);
@@ -642,6 +642,24 @@ pub export fn main(n: Int) -> Int
                     ? `${b18h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = Q.from_int(n)\n  let h: fn(Int) -> Q = if n > 0 { (q + q) |> hold } else { hold(x: q) }\n  if h(1) > Q.max { 99 } else { 1 }\n}\n`
                     : `${b18h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = Q.from_int(n)\n  let h: fn(Int) -> Q = { let a = q + q\n    a |> hold }\n  if h(1) > Q.max { 99 } else { 1 }\n}\n`;
       return { family: "bare-paren-pipe-closure-phantom-b18", modName, src, args: [vInt(n)] };
+    }
+    default: {
+      // Pipe `TryProp` chains (`|> f?`, `|> f()?`, `|> f(k: ...)?`) with ok & failing inputs (Opus C73 B19 / Astra C73 #1)
+      const n = rng.pick([0, 3, 7]);
+      const shape = rng.int(0, 5);
+      const b19h = `${hdr}pub error E = | Bad\nfn f(x: Int) -> Int fails E = { if x == 3 { fail Bad } else { x + 2 } }\nfn f2(x: Int, k: Int) -> Int fails E = { if x == 3 { fail Bad } else { x + k } }\n`;
+      const src = shape === 0
+        ? `${b19h}pub export fn main(n: Int) -> Int uses {} = {\n  try { let j = n |> f?\n    j + 1 } catch { Bad => 42 }\n}\n`
+        : shape === 1
+          ? `${b19h}pub export fn main(n: Int) -> Int uses {} = {\n  try { n |> f()? } catch { Bad => 42 }\n}\n`
+          : shape === 2
+            ? `${b19h}pub export fn main(n: Int) -> Int uses {} = {\n  try { n |> f2(k: 3)? } catch { Bad => 42 }\n}\n`
+            : shape === 3
+              ? `${b19h}pub export fn main(n: Int) -> Int uses {} = {\n  try { (n |> f?) + 1 } catch { Bad => 42 }\n}\n`
+              : shape === 4
+                ? `${b19h}fn run(n: Int) -> Int fails E = { n |> f? }\npub export fn main(n: Int) -> Int uses {} = {\n  try { run(n: n) } catch { Bad => 42 }\n}\n`
+                : `${b19h}pub export fn main(n: Int) -> Int uses {} = {\n  try { let j = n |> f2(k: 2)?\n    j + 10 } catch { Bad => 42 }\n}\n`;
+      return { family: "pipe-try-prop-b19", modName, src, args: [vInt(n)] };
     }
   }
 }

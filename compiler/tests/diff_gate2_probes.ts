@@ -3163,6 +3163,123 @@ if (tp.ok) {
     ),
   );
 
+  // =========================================================================
+  // Section AO: #919 Astra Commit 73 Review (#1 Pipe TryProp, #4 GenericUnit)
+  // =========================================================================
+  add("c919/try-bare-pipe-let", (b) =>
+    run3WayCase(
+      b,
+      "c919/try-bare-let",
+      `module TryBareLet\nlevel L1\nrealm shared\npub error E = | Bad\nfn boom(x: Int) -> Int fails E = fail Bad\npub export fn wrap(n: Int) -> Int = {\n  try { let j = n |> boom?\n    7 } catch { Bad => 42 }\n}\n`,
+      "wrap",
+      [vInt(5)],
+      { isExport: true },
+    ),
+  );
+  add("c919/try-bare-pipe-arg", (b) =>
+    run3WayCase(
+      b,
+      "c919/try-bare-arg",
+      `module TryBareArg\nlevel L1\nrealm shared\npub error E = | Bad\nfn boom(x: Int) -> Int fails E = fail Bad\npub export fn wrap(n: Int) -> Int = {\n  try { (n |> boom?) + 1 } catch { Bad => 42 }\n}\n`,
+      "wrap",
+      [vInt(5)],
+      { isExport: true },
+    ),
+  );
+  add("c919/good-pipe-call-try", (b) =>
+    run3WayCase(
+      b,
+      "c919/good-call",
+      `module GoodCall\nlevel L1\nrealm shared\npub error E = | Bad\nfn boom(x: Int) -> Int fails E = x + 2\npub export fn wrap(n: Int) -> Int = {\n  try { n |> boom()? } catch { Bad => 42 }\n}\n`,
+      "wrap",
+      [vInt(5)],
+      { isExport: true },
+    ),
+  );
+  add("c919/try-nested-pipe-tail", async (b) => {
+    const src = `module TryNestedTail\nlevel L1\nrealm shared\npub error E = | Bad\nfn boom(x: Int) -> Int fails E = fail Bad\npub export fn wrap(n: Int) -> Int = {\n  try { n |> boom?? } catch { Bad => 42 }\n}\n`;
+    await run3WayCase(b, "c919/try-nested-tail", src, "wrap", [vInt(5)], { isExport: true });
+  });
+  add("c919/dts-generic-unit-strict-tsc", async (b) => {
+    const outDir = makeTempDir("c919-genunit-");
+    const src = `module GenericUnit\nlevel L1\nrealm shared\npub opaque type A(a) = a\npub opaque type U = Unit\npub opaque type O = A(Unit)\npub export fn pass(x: A(Unit)) -> A(Unit) = x\npub export fn pass_aa(x: A(A(Unit))) -> A(A(Unit)) = x\npub export fn pass_au(x: A(U)) -> A(U) = x\npub export fn pass_o(x: O) -> O = x\n`;
+    const br = runTautc(b, ["build", "--js", "--stdin", "--out", outDir], src);
+    assert(br.signal === null && br.status === 0, `c919/generic-unit build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);
+    const tsc = findTscCommand();
+    writeFileSync(
+      join(outDir, "GenericUnitUse.mts"),
+      `import { pass, pass_aa, pass_au, pass_o, type A, type O } from "./GenericUnit.mjs";\nconst r = pass(undefined);\nif (r.ok) { const u: A<undefined> = r.value; pass(u); }\nconst r2 = pass_aa(undefined);\nif (r2.ok) { const u2: A<A<undefined>> = r2.value; pass_aa(u2); }\nconst r3 = pass_au(undefined);\nif (r3.ok) { const u3: A<undefined> = r3.value; pass_au(u3); }\nconst r4 = pass_o(undefined);\nif (r4.ok) { const o: O = r4.value; pass_o(o); }\n`,
+    );
+    execFileSync(tsc[0]!, [...tsc.slice(1), "--noEmit", "--strict", "--module", "NodeNext", "--moduleResolution", "NodeNext", join(outDir, "GenericUnitUse.mts")], { stdio: "pipe" });
+    const mod = (await import(`${pathToFileURL(join(outDir, "GenericUnit.mjs")).href}?v=${Date.now()}-${seq++}`)) as {
+      pass: (x: undefined) => { ok: boolean; value?: undefined };
+      pass_aa: (x: undefined) => { ok: boolean; value?: undefined };
+      pass_au: (x: undefined) => { ok: boolean; value?: undefined };
+      pass_o: (x: undefined) => { ok: boolean; value?: undefined };
+    };
+    assertEq(mod.pass(undefined).ok, true, "pass(undefined) must succeed");
+    assertEq(mod.pass_aa(undefined).ok, true, "pass_aa(undefined) must succeed");
+    assertEq(mod.pass_au(undefined).ok, true, "pass_au(undefined) must succeed");
+    assertEq(mod.pass_o(undefined).ok, true, "pass_o(undefined) must succeed");
+  });
+
+  // =========================================================================
+  // Section AP: #932 Opus & Neon Commit 73 Review (C73-4, Paren Builtin, C73-1)
+  // =========================================================================
+  // C73-4: `n |> (mk_add(k: 5))` — frozen Phase 0A has a `ParenExpr` bug here, so assert `taut_interp` + `taut_js` both return 15.
+  add("c932/c73-4-pipe-paren-call-closure", async (b) => {
+    const src = `module C932PipeParen\nlevel L1\nrealm shared\nfn mk_add(k: Int) -> fn(Int) -> Int = fn(x: Int) => x + k\npub export fn main(n: Int) -> Int = n |> (mk_add(k: 5))\n`;
+    const built = await buildStdin(b, src, false);
+    const res = built.mod.main(10);
+    assertEq(res.ok, true, "c932/pipe-paren must return ok");
+    assertEq(res.value, 15, "c932/pipe-paren(10) must return 15");
+    const ev = runTautc(b, ["__diff-eval", "--stdin", "--fn", "C932PipeParen.main", "--args", JSON.stringify([oracleToTagged(vInt(10))])], src);
+    assert(ev.signal === null && ev.status === 0, `c932/pipe-paren __diff-eval failed: ${(ev.stderr || ev.stdout).slice(0, 200)}`);
+    const evOut = JSON.parse(ev.stdout.trim()) as { status: string; value?: { v?: string | number } };
+    assertEq(evOut.status, "ok", "c932/pipe-paren taut_interp ok");
+    assertEq(Number(evOut.value?.v), 15, "c932/pipe-paren taut_interp(10) == 15");
+  });
+  add("c932/paren-array-len", (b) =>
+    run3WayCase(
+      b,
+      "c932/paren-arr-len",
+      `module C932ParenLen\nlevel L1\nrealm shared\nimport Core.Array\npub export fn main(n: Int) -> Int = (Array.len)([n, n + 1])\n`,
+      "main",
+      [vInt(7)],
+      { isExport: true },
+    ),
+  );
+  add("c932/paren-array-get", (b) =>
+    run3WayCase(
+      b,
+      "c932/paren-arr-get",
+      `module C932ParenGet\nlevel L1\nrealm shared\nimport Core.Array\npub export fn main(n: Int) -> Int = (Array.get)([n, n + 10], 1)\n`,
+      "main",
+      [vInt(7)],
+      { isExport: true },
+    ),
+  );
+  add("c932/c73-1-bare-pipe-try-mid", (b) =>
+    run3WayCase(
+      b,
+      "c932/bare-try-mid",
+      `module C932TryMid\nlevel L1\nrealm shared\npub error E = | Bad\nfn boom(x: Int) -> Int fails E = { if x == 0 { fail Bad } else { x + 1 } }\npub export fn main(n: Int) -> Int = try { let a = n |> boom?\n  a + 1 } catch { Bad => 42 }\n`,
+      "main",
+      [vInt(0)],
+      { isExport: true },
+    ),
+  );
+  add("c932/c73-1-pipe-call-try-ok", (b) =>
+    run3WayCase(
+      b,
+      "c932/call-try-ok",
+      `module C932TryOk\nlevel L1\nrealm shared\npub error E = | Bad\nfn add_k(x: Int, k: Int) -> Int fails E = { if x == 0 { fail Bad } else { x + k } }\npub export fn main(n: Int) -> Int = try { n |> add_k(k: 10)? } catch { Bad => 42 }\n`,
+      "main",
+      [vInt(5)],
+      { isExport: true },
+    ),
+  );
+
   return cases;
 }
 

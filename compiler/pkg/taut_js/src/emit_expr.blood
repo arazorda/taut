@@ -5554,9 +5554,43 @@ fn emit_binary_js(mut ctx: JsEmitCtx, op: taut_syntax.BinOp, left: u32, right: u
 }
 
 fn emit_pipe_js(mut ctx: JsEmitCtx, left: u32, right: u32, pipe_expr_id: u32) {
+    let eff_r: u32 = right
+    let try_depth: u32 = 0u32
+    while true {
+        match ctx.ast.exprs[eff_r.to_u64()].kind {
+            taut_syntax.ExprKind.TryProp { target } => {
+                try_depth = try_depth + 1u32
+                eff_r = target
+            }
+            _ => break,
+        }
+    }
+    if try_depth > 0u32 {
+        let saved_p = clone_bytes(ctx.pending_stmts)
+        ctx.pending_stmts = std.bytes.Bytes.new()
+        let cp = ctx.smap_mark()
+        emit_pipe_js(mut ctx, left, eff_r, pipe_expr_id)
+        let v0: [u8] = ctx.out.view_of()[cp.out_len..ctx.out.len()]
+        let cb = std.bytes.Bytes.with_capacity(v0.len())
+        cb.push_bytes(v0)
+        ctx.restore_smap(cp)
+        let call_js = try { std.bytes.Bytes.into_str(move cb)? } catch { _ => "undefined" }
+        let call_p = bytes_to_str_lossy(ctx.pending_stmts)
+        ctx.pending_stmts = move saved_p
+        if !call_p.is_empty() { ctx.pending_stmts.push_str(call_p) }
+        let cur_js: str = call_js
+        let ti: u32 = 0u32
+        while ti < try_depth {
+            let tmp = ctx.fresh_tmp()
+            ctx.pending_stmts.push_str("const ${tmp} = ${cur_js};\nif (${tmp} && ${tmp}._fail) return ${tmp};\n")
+            cur_js = tmp
+            ti = ti + 1u32
+        }
+        ctx.out.push_str(cur_js)
+        return
+    }
     let re = ctx.ast.exprs[right.to_u64()]
     match re.kind {
-        taut_syntax.ExprKind.Paren { inner } => emit_pipe_js(mut ctx, left, inner, pipe_expr_id),
         taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
             emit_call_js(mut ctx, callee, args, trailing_block, left, pipe_expr_id, js_no_type())
         }
@@ -6227,7 +6261,8 @@ fn emit_call_js(
     // (Handled after checking builtin/decimal/fold special forms below.)
 
     // 1. Check module/builtin qualified calls (`Decimal.*`, `Array.*`, `Text.*`, `Int.*`, etc.)
-    match field_chain_parts(ctx.ast, callee) {
+    let eff_callee = unwrap_paren_expr(ctx.ast, callee)
+    match field_chain_parts(ctx.ast, eff_callee) {
         .Some((pre, fn_name)) => {
             let mod_ns: view str = if pre.starts_with("Core.") { pre[5u64..] } else { pre }
             if mod_ns == "Decimal" && (fn_name == "mul" || fn_name == "div" || fn_name == "rescale") {

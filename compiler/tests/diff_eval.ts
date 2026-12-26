@@ -4090,6 +4090,122 @@ pub export fn main(n: Int) -> Int = {
       args: [vInt(6)],
       expectStatus: "ok",
     },
+    {
+      id: "domain/c74-try-bare-let",
+      group: "domain",
+      src: `module TryBareLet
+level L1
+realm shared
+pub error E = | Bad
+fn boom(x: Int) -> Int fails E = fail Bad
+pub export fn wrap(n: Int) -> Int = {
+  try {
+    let j = n |> boom?
+    7
+  } catch { Bad => 42 }
+}
+`,
+      fn: "TryBareLet.wrap",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c74-try-bare-arg",
+      group: "domain",
+      src: `module TryBareArg
+level L1
+realm shared
+pub error E = | Bad
+fn boom(x: Int) -> Int fails E = fail Bad
+pub export fn wrap(n: Int) -> Int = {
+  try { (n |> boom?) + 1 } catch { Bad => 42 }
+}
+`,
+      fn: "TryBareArg.wrap",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c74-good-call-pipe-try",
+      group: "domain",
+      src: `module GoodCall
+level L1
+realm shared
+pub error E = | Bad
+fn boom(x: Int) -> Int fails E = x + 2
+pub export fn wrap(n: Int) -> Int = {
+  try { n |> boom()? } catch { Bad => 42 }
+}
+`,
+      fn: "GoodCall.wrap",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c74-try-nested-tail",
+      group: "domain",
+      src: `module TryNestedTail
+level L1
+realm shared
+pub error E = | Bad
+fn boom(x: Int) -> Int fails E = fail Bad
+pub export fn wrap(n: Int) -> Int = {
+  try { n |> boom?? } catch { Bad => 42 }
+}
+`,
+      fn: "TryNestedTail.wrap",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c74-c73-4-pipe-paren-closure-call",
+      group: "domain",
+      nativeOnly: true,
+      src: `module PipeParenClosure
+level L1
+realm shared
+fn mk_add(k: Int) -> fn(Int) -> Int = fn(x: Int) => x + k
+pub export fn main(n: Int) -> Int = {
+  n |> (mk_add(k: 5))
+}
+`,
+      fn: "PipeParenClosure.main",
+      args: [vInt(10)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c74-paren-array-len-call",
+      group: "domain",
+      src: `module ParenArrayLen
+level L1
+realm shared
+import Core.Array
+pub export fn main(n: Int) -> Int = {
+  (Array.len)([n])
+}
+`,
+      fn: "ParenArrayLen.main",
+      args: [vInt(7)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c74-pipe-try-prop-named-arg",
+      group: "domain",
+      src: `module PipeTryNamed
+level L1
+realm shared
+pub error E = | Bad
+fn add_k(x: Int, k: Int) -> Int fails E = {
+  if x < 0 { fail Bad } else { x + k }
+}
+pub export fn main(n: Int) -> Int = {
+  try { n |> add_k(k: 10)? } catch { Bad => 42 }
+}
+`,
+      fn: "PipeTryNamed.main",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
   ];
 }
 

@@ -1904,6 +1904,49 @@ pub fn check_call_expr(
                     taut_syntax.ExprKind.PathExpr { path } => Option.Some(taut_syntax.Ast.path_str(ctx.ast, path)),
                     _ => Option.None,
                 }
+                let segs_f: Vec<str> = Vec.new()
+                let cur_t: u32 = target
+                let rev_segs: Vec<str> = Vec.new()
+                let field_chain_ok: bool = true
+                while true {
+                    match ctx.ast.exprs[cur_t.to_u64()].kind {
+                        taut_syntax.ExprKind.Var { name } => {
+                            rev_segs.push(ctx.ast.idents[name.to_u64()].name.clone())
+                            break
+                        },
+                        taut_syntax.ExprKind.PathExpr { path } => {
+                            let psegs: Vec<str> = path_to_segs(ctx.ast, path)
+                            let psi: u64 = psegs.len()
+                            while psi > 0u64 {
+                                psi = psi - 1u64
+                                rev_segs.push(psegs[psi].clone())
+                            }
+                            break
+                        },
+                        taut_syntax.ExprKind.Field { target: sub_t, field: sub_f } => {
+                            rev_segs.push(ctx.ast.idents[sub_f.to_u64()].name.clone())
+                            cur_t = sub_t
+                        },
+                        _ => { field_chain_ok = false; break },
+                    }
+                }
+                if field_chain_ok && rev_segs.len() > 0u64 {
+                    let ri_f: u64 = rev_segs.len()
+                    while ri_f > 0u64 {
+                        ri_f = ri_f - 1u64
+                        segs_f.push(rev_segs[ri_f].clone())
+                    }
+                    segs_f.push(fn_nm.clone())
+                    let ilk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, segs_f)
+                    if ilk.found && !ilk.is_private && ilk.kind == DECL_KIND_FN {
+                        let finfo: FnInfo = ctx.env.fns[ilk.idx.to_u64()]
+                        if finfo.has_requires && !ctx.in_contract {
+                            ctx.diag("RequiresFunctionAsValueForbidden", sp, "Function '${finfo.name}' declares 'requires' precondition and cannot be used as a first-class value")
+                            return TY_NEVER
+                        }
+                        return check_user_fn_call_pipe_ex(mut ctx, finfo, false, TypeId { raw: NO_TYPE }, args_sr, sp, true, expected)
+                    }
+                }
                 match qual_opt {
                     Option.Some(qual) => {
                         if fn_nm != "from_int" && fn_nm != "from_decimal" && fn_nm != "build"
@@ -1916,14 +1959,6 @@ pub fn check_call_expr(
                                 Option.None => {},
                             }
                         }
-                        let imp_segs: Vec<str> = Vec.new()
-                        imp_segs.push(qual)
-                        imp_segs.push(fn_nm)
-                        let ilk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, imp_segs)
-                        if ilk.found && !ilk.is_private && ilk.kind == DECL_KIND_FN {
-                            let finfo: FnInfo = ctx.env.fns[ilk.idx.to_u64()]
-                            return check_user_fn_call_pipe_ex(mut ctx, finfo, false, TypeId { raw: NO_TYPE }, args_sr, sp, true, expected)
-                        }
                     },
                     Option.None => {},
                 }
@@ -1931,10 +1966,14 @@ pub fn check_call_expr(
             taut_syntax.ExprKind.Var { name } => {
                 let nm: str = ctx.ast.idents[name.to_u64()].name.clone()
                 let segs: Vec<str> = Vec.new()
-                segs.push(nm)
+                segs.push(nm.clone())
                 let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, segs)
                 if lk.found && lk.kind == DECL_KIND_FN {
                     let finfo: FnInfo = ctx.env.fns[lk.idx.to_u64()]
+                    if finfo.has_requires && !ctx.in_contract {
+                        ctx.diag("RequiresFunctionAsValueForbidden", sp, "Function '${nm}' declares 'requires' precondition and cannot be used as a first-class value")
+                        return TY_NEVER
+                    }
                     return check_user_fn_call_pipe_ex(mut ctx, finfo, false, TypeId { raw: NO_TYPE }, args_sr, sp, true, expected)
                 }
             },
@@ -1943,6 +1982,10 @@ pub fn check_call_expr(
                 let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, segs)
                 if lk.found && !lk.is_private && lk.kind == DECL_KIND_FN {
                     let finfo: FnInfo = ctx.env.fns[lk.idx.to_u64()]
+                    if finfo.has_requires && !ctx.in_contract {
+                        ctx.diag("RequiresFunctionAsValueForbidden", sp, "Function '${finfo.name}' declares 'requires' precondition and cannot be used as a first-class value")
+                        return TY_NEVER
+                    }
                     return check_user_fn_call_pipe_ex(mut ctx, finfo, false, TypeId { raw: NO_TYPE }, args_sr, sp, true, expected)
                 }
             },
@@ -2140,6 +2183,58 @@ pub fn restore_unnarrowed_bindings(
     }
 }
 
+pub fn is_same_mod_opaque_coerce_candidate(
+    ctx: CheckCtx,
+    expected: TypeId,
+    actual: TypeId,
+) -> bool {
+    is_same_mod_opaque_wrap_candidate(ctx, expected, actual)
+        || is_same_mod_opaque_wrap_candidate(ctx, actual, expected)
+}
+
+fn ty_contains_opaque(pool: TypePool, ty: TypeId, mut seen: std.Set<u32>) -> bool {
+    if seen.contains(ty.raw) { return false }
+    let _ = seen.insert(ty.raw)
+    match pool.kind(ty) {
+        TypeKind.Opaque { .. } => true,
+        TypeKind.Array { elem } => ty_contains_opaque(pool, elem, mut seen),
+        TypeKind.Secret { inner } => ty_contains_opaque(pool, inner, mut seen),
+        TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if ty_contains_opaque(pool, pool.id_at(elems, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                if ty_contains_opaque(pool, pool.field_at(fields, i).ty, mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Struct { def: _, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_contains_opaque(pool, pool.id_at(args, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Adt { def: _, args, is_open: _ } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_contains_opaque(pool, pool.id_at(args, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
 pub fn is_same_mod_opaque_wrap_candidate(
     ctx: CheckCtx,
     pat: TypeId,
@@ -2232,12 +2327,15 @@ pub fn make_lambda_subst_hint(
                 pi_pre = pi_pre + 1u32
             }
             let sr_l: TypeId = substitute_ty(mut ctx.env.pool, fr_l, pre_subst)
-            if sr_l.raw != fr_l.raw && !contains_infer_var(ctx.env.pool, sr_l) && !ty_has_unnarrowed_dom(ctx.env.pool, sr_l) {
+            let changed_any: bool = sr_l.raw != fr_l.raw
+            if !contains_infer_var(ctx.env.pool, sr_l) && !ty_has_unnarrowed_dom(ctx.env.pool, sr_l) {
                 let all_params_safe: bool = true
                 let sp_v: Vec<TypeId> = Vec.with_capacity(fp_l.len.to_u64())
                 let li: u32 = 0u32
                 while li < fp_l.len {
-                    let lp_sub: TypeId = substitute_ty(mut ctx.env.pool, ctx.env.pool.id_at(fp_l, li), pre_subst)
+                    let orig_lp: TypeId = ctx.env.pool.id_at(fp_l, li)
+                    let lp_sub: TypeId = substitute_ty(mut ctx.env.pool, orig_lp, pre_subst)
+                    if lp_sub.raw != orig_lp.raw { changed_any = true }
                     if contains_infer_var(ctx.env.pool, lp_sub) {
                         let has_ann: bool = if li < lps.len {
                             ctx.ast.lambda_params[(lps.start + li).to_u64()].ty != taut_syntax.NO_ID
@@ -2249,7 +2347,7 @@ pub fn make_lambda_subst_hint(
                     sp_v.push(lp_sub)
                     li = li + 1u32
                 }
-                if all_params_safe {
+                if changed_any && all_params_safe {
                     let ef_v: Vec<TypeId> = Vec.new()
                     let eu_v: Vec<u32> = Vec.new()
                     let fi_l: u32 = 0u32
@@ -2382,10 +2480,18 @@ fn check_ctor_call_prefixed(
                     } else {
                         TypeId { raw: NO_TYPE }
                     }
+                    let sub_hint_c: TypeId = if has_v && ctx_sub_t.raw == NO_TYPE && lam_hint_c.raw == NO_TYPE {
+                        let shc: TypeId = substitute_ty(mut ctx.env.pool, raw_t, subst)
+                        if shc.raw != raw_t.raw && !contains_infer_var(ctx.env.pool, shc) { shc } else { TypeId { raw: NO_TYPE } }
+                    } else {
+                        TypeId { raw: NO_TYPE }
+                    }
                     let arg_hint: TypeId = if ctx_sub_t.raw != NO_TYPE {
                         ctx_sub_t
                     } else if lam_hint_c.raw != NO_TYPE {
                         lam_hint_c
+                    } else if sub_hint_c.raw != NO_TYPE {
+                        sub_hint_c
                     } else if has_v {
                         TypeId { raw: NO_TYPE }
                     } else {
@@ -2418,7 +2524,7 @@ fn check_ctor_call_prefixed(
                             let sub_now_c: TypeId = substitute_ty(mut ctx.env.pool, raw_t, subst)
                             if sub_now_c.raw != raw_t.raw
                                 && !contains_infer_var(ctx.env.pool, sub_now_c)
-                                && is_same_mod_opaque_wrap_candidate(ctx, sub_now_c, aty)
+                                && is_same_mod_opaque_coerce_candidate(ctx, sub_now_c, aty)
                             {
                                 let _ = ctx.check_assign(sub_now_c, aty, a.span, "ctor")
                             } else {
@@ -2824,7 +2930,26 @@ fn check_user_fn_call_pipe_ex(
         } else {
             TypeId { raw: NO_TYPE }
         }
-        let arg_hint: TypeId = if ctx_sub_p.raw != NO_TYPE {
+        let is_compound_opaque_ctx: bool = if ctx_sub_p.raw != NO_TYPE && (ctx.env.pool.kind(pty) is TypeKind.TypeVar { .. }) {
+            let is_cmp_k: bool = match ctx.env.pool.kind(ctx_sub_p) {
+                TypeKind.Tuple { .. } => true,
+                TypeKind.Record { .. } => true,
+                TypeKind.Array { .. } => true,
+                TypeKind.Struct { .. } => true,
+                TypeKind.Adt { .. } => true,
+                _ => false,
+            }
+            if is_cmp_k {
+                let s_op: std.Set<u32> = std.Set.new()
+                ty_contains_opaque(ctx.env.pool, ctx_sub_p, mut s_op)
+                    || ty_has_type_var(ctx.env.pool, ctx_sub_p)
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        let arg_hint: TypeId = if ctx_sub_p.raw != NO_TYPE && !is_compound_opaque_ctx {
             ctx_sub_p
         } else if lam_sub_hint.raw != NO_TYPE {
             lam_sub_hint
@@ -2910,7 +3035,8 @@ fn check_user_fn_call_pipe_ex(
                 _ => {},
             }
             if !lit_dom_promoted && !unify_generic(mut ctx.env.pool, pty, aty, mut subst, true) {
-                if is_same_mod_opaque_wrap_candidate(ctx, pty, aty) {
+                let sub_pty_now: TypeId = substitute_ty(mut ctx.env.pool, pty, subst)
+                if is_same_mod_opaque_coerce_candidate(ctx, sub_pty_now, aty) {
                     arg_deferred[arg_deferred.len() - 1u64] = true
                 } else {
                     let ps: str = format_type(ctx.env.pool, ctx.env.interner, pty)
@@ -3466,8 +3592,23 @@ fn compute_pipe_lambda_lhs_hint(
     if expected.raw == NO_TYPE || ty_has_unnarrowed_dom(ctx.env.pool, expected) {
         return TypeId { raw: NO_TYPE }
     }
-    let is_lam_left: bool = match ctx.ast.exprs[unwrap_paren_expr(ctx.ast, left).to_u64()].kind {
-        taut_syntax.ExprKind.Lambda { .. } => true,
+    let lam_node_l: u32 = unwrap_paren_expr(ctx.ast, left)
+    let is_lam_left: bool = match ctx.ast.exprs[lam_node_l.to_u64()].kind {
+        taut_syntax.ExprKind.Lambda { params: lps, ret: _, body: lbody } => {
+            // Reject unannotated lambda params (`HintPlainBare.tt`, `HintPlainCall.tt`) and
+            // literal lambda bodies (`PipeLiteral.tt`) so pipe LHS stays independently typed
+            // matching Phase 0A, while keeping `PipeFnCall.tt`/`PipeFnBare.tt` (`fn(i: Int) => x + x`).
+            let all_ann: bool = true
+            let lpi: u32 = 0u32
+            while lpi < lps.len {
+                if ctx.ast.lambda_params[(lps.start + lpi).to_u64()].ty == taut_syntax.NO_ID {
+                    all_ann = false
+                    break
+                }
+                lpi = lpi + 1u32
+            }
+            all_ann && !is_literal_expr(ctx.ast, unwrap_paren_expr(ctx.ast, lbody))
+        },
         _ => false,
     }
     if !is_lam_left {
@@ -3592,7 +3733,7 @@ pub fn check_pipe_call_rhs_ex(
             let out: TypeId = check_pipe_call_rhs_ex(mut ctx, lty, left_saw_ni, left_is_block, target, sp, expected)
             let was_fallible_pipe: bool = ctx.last_expr_fallible
             ctx.in_try_prop = prev
-            ctx.last_expr_fallible = prev_lf
+            ctx.last_expr_fallible = prev_lf || was_fallible_pipe
             if !was_fallible_pipe {
                 ctx.diag("TypeMismatch", sp, "Postfix '?' applied to an infallible pipe target")
             }

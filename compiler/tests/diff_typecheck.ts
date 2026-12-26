@@ -3553,6 +3553,309 @@ pub export fn wrap(n: Int) -> Int = {
     { ok: true },
   );
 
+  // --- 35. Commit 74 #920 Astra c73 findings (#2, #3, #5) ---
+  add(
+    "unify/c74-spread-retain-ok",
+    "unify",
+    wrapMod(`
+pub struct S(a) { v: a, b: Bool }
+pub export fn wrap(n: Int) -> Int = {
+  let init = S { v: n, b: true }
+  let s: S(Int) = S { ..init, b: false }
+  s.v
+}
+`),
+    { ok: true },
+  );
+  add(
+    "unify/c74-spread-change-type-reject",
+    "unify",
+    wrapMod(`
+pub struct S(a) { v: a }
+pub export fn wrap(n: Int) -> Int = {
+  let init = S { v: true }
+  let s: S(Int) = S { ..init, v: n }
+  s.v
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "unify/c74-hint-plain-bare-reject",
+    "unify",
+    wrapMod(`
+fn ap(g: fn(Int) -> a) -> a = { g(1) }
+pub export fn wrap(n: Int) -> Int = {
+  let y: Int = (fn(i) => i + n) |> ap
+  y
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "unify/c74-hint-plain-call-reject",
+    "unify",
+    wrapMod(`
+fn ap(g: fn(Int) -> a) -> a = { g(1) }
+pub export fn wrap(n: Int) -> Int = {
+  let y: Int = (fn(i) => i + n) |> ap()
+  y
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c74-pipe-literal-reject",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+fn ap(g: fn(Int) -> a) -> a = { g(0) }
+pub export fn wrap(n: Int) -> Int = {
+  let y: D = (fn(i: Int) => 1) |> ap
+  n
+}
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "core/c74-try-nested-pipe-ok",
+    "core",
+    wrapMod(`
+pub error E = | Bad
+fn boom(x: Int) -> Int fails E = { fail Bad }
+pub export fn wrap(n: Int) -> Int = {
+  try { n |> boom?? } catch { Bad => 42, }
+}
+`),
+    { ok: true },
+  );
+  add(
+    "unify/c74-fixed-return-lambda-ok",
+    "unify",
+    wrapMod(`
+pub struct S(a) { v: a, f: fn(a) -> Int }
+pub export fn wrap(n: Int) -> Int = {
+  let s = S { v: n, f: fn(i) => 1 }
+  n
+}
+`),
+    { ok: true },
+  );
+  add(
+    "unify/c74-unann01-tuple-lambda-ok",
+    "unify",
+    wrapMod(`
+pub type S(a) = | Mk(a, fn(a) -> Int)
+pub export fn wrap(n: Int) -> Int = {
+  let s = Mk(n, fn(i) => 1)
+  n
+}
+`),
+    { ok: true },
+  );
+  add(
+    "unify/c74-unann02-record-lambda-ok",
+    "unify",
+    wrapMod(`
+pub type S(a) = | Mk { v: a, f: fn(a) -> Int }
+pub export fn wrap(n: Int) -> Int = {
+  let s = Mk { v: n, f: fn(i) => 1 }
+  n
+}
+`),
+    { ok: true },
+  );
+  add(
+    "unify/c74-unann03-call-lambda-ok",
+    "unify",
+    wrapMod(`
+fn g(v: a, f: fn(a) -> Int) -> Int = { 1 }
+pub export fn wrap(n: Int) -> Int = {
+  let s = g(v: n, f: fn(i) => 1)
+  n
+}
+`),
+    { ok: true },
+  );
+  add(
+    "unify/c74-empty-struct-hint-ok",
+    "unify",
+    wrapMod(`
+pub struct S(a) { v: a, b: a }
+pub export fn wrap(n: Int) -> Int = {
+  let s = S { v: [n], b: [] }
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c74-literal-struct-hint-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub struct S(a) { v: a, b: a }
+pub export fn wrap(n: Int) -> Int = {
+  let x = D.from_int(6)
+  let s = S { v: x, b: 1 }
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c74-peel-struct-ok",
+    "domain",
+    wrapMod(`
+pub opaque type B(a) = a
+fn go(m: a) -> B(a) = { m }
+pub struct S(a) { v: a, b: a }
+pub export fn wrap(n: Int) -> Int = {
+  let r = go(m: n)
+  let s = S { v: n, b: r }
+  n
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c74-peel-fn-ok",
+    "domain",
+    wrapMod(`
+pub opaque type B(a) = a
+fn go(m: a) -> B(a) = { m }
+fn f(v: a, b: a) -> Int = { 1 }
+pub export fn wrap(n: Int) -> Int = {
+  let r = go(m: n)
+  let s = f(v: n, b: r)
+  n
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c74-reverse-peel-fn-ok",
+    "domain",
+    wrapMod(`
+pub opaque type B(a) = a
+fn go(m: a) -> B(a) = { m }
+fn f(v: a, b: a) -> Int = { 1 }
+pub export fn wrap(n: Int) -> Int = {
+  let r = go(m: n)
+  let s = f(v: r, b: n)
+  n
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c74-direct-compound-reject",
+    "domain",
+    wrapMod(`
+pub opaque type B = Int
+fn id(v: a) -> a = { v }
+pub export fn wrap(n: Int) -> Int = {
+  let y: (B, Int) = id(v: (n, n))
+  y.1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c74-peel-tuple-direct-reject",
+    "domain",
+    wrapMod(`
+pub opaque type B(a) = a
+fn mk(v: a) -> B(a) = { v }
+fn id(v: a) -> a = { v }
+fn take(x: B(a)) -> a = {
+  let y: (a, Int) = id(v: (x, 1))
+  y.0
+}
+pub export fn wrap(n: Int) -> Int = {
+  if take(x: mk(v: mk(v: n))) == mk(v: n) { 1 } else { 0 }
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  // --- 36. Commit 74 #930 Opus B19c (parenthesized requires fn) & Neon C73-2 spread confirmations ---
+  add(
+    "core/c74-b19c-paren-requires-local-reject",
+    "core",
+    wrapMod(`
+fn df(x: Int) -> Int requires x > 0 = { x }
+pub export fn main(n: Int) -> Int = { (df)(n) }
+`),
+    { ok: false, code: "RequiresFunctionAsValueForbidden" },
+  );
+  add(
+    "core/c74-b19c-double-paren-requires-local-reject",
+    "core",
+    wrapMod(`
+fn df(x: Int) -> Int requires x > 0 = { x }
+pub export fn main(n: Int) -> Int = { ((df))(n) }
+`),
+    { ok: false, code: "RequiresFunctionAsValueForbidden" },
+  );
+  add(
+    "unify/c74-c73-2-spread-untouched-ok",
+    "unify",
+    wrapMod(`
+pub struct S(a) { v: a, w: Int }
+pub export fn wrap(n: Int) -> Int = {
+  let init = S { v: n, w: 1 }
+  let s: S(Int) = S { ..init, w: 2 }
+  s.v
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c74-c73-2-spread-2param-partial-override-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub struct S(a, b) { v: a, w: b }
+pub export fn wrap(n: Int) -> Int = {
+  let q = D.from_int(6)
+  let init = S { v: q + q, w: n }
+  let s: S(D, Int) = S { ..init, v: q }
+  s.w
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c74-c73-2-spread-zero-explicit-narrow-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub struct S(a) { v: a }
+pub export fn wrap(n: Int) -> Int = {
+  let q = D.from_int(6)
+  let init = S { v: q + q }
+  let s: S(D) = S { ..init }
+  n
+}
+`),
+    { ok: true },
+  );
+  add(
+    "unify/c74-c73-2-spread-untouched-fn-ok",
+    "unify",
+    wrapMod(`
+pub struct S(a) { f: fn(a) -> Int, x: Int }
+pub export fn wrap(n: Int) -> Int = {
+  let init = S { f: fn(v: Int) => v + 1, x: 1 }
+  let s: S(Int) = S { ..init, x: 2 }
+  let g = s.f
+  g(n)
+}
+`),
+    { ok: true },
+  );
+
   return cases;
 }
 
