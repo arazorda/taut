@@ -277,6 +277,17 @@ function main(): void {
         ) {
           continue;
         }
+        // Known Phase 2 SPEC §4.2 enforcement where frozen Phase 0A did not check termination
+        // or escaping recursive `Tot` SCC functions in L2/L3 modules. Allow ONLY when EVERY
+        // diagnostic emitted by `tautc` is one of these exact two Phase 2 codes.
+        if (
+          j.diagnostics.length > 0 &&
+          j.diagnostics.every(
+            (d) => d.code === "MissingDecreases" || d.code === "RecursiveFnAsValueForbidden",
+          )
+        ) {
+          continue;
+        }
         falserej++;
         key = `FALSEREJ ${td.replace(/'[^']*'/g, "'_'").replace(/\d+/g, "#")}`;
       }

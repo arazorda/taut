@@ -1,0 +1,1337 @@
+namespace taut_verify
+
+// Taut Phase 2 — Verification IR (VIR), SMT Type/Sort Encoder,
+// `SpecMirrorsBody` Normalized-AST Checker, and Canonical JSON Reporter.
+// Reference: `phase0/0b-verify/src/vcgen.ts` & `SPEC.md` §4.
+
+pub const ARRAY_MAX_LEN: i64 = 4294967295i64
+pub const INT53_MAX: i64 = 9007199254740991i64
+pub const INT53_MIN: i64 = -9007199254740991i64
+pub const INT32_MAX: i64 = 2147483647i64
+pub const INT32_MIN: i64 = -2147483648i64
+
+// ============================================================================
+// Verification Report Types
+// ============================================================================
+
+@derive(std.Eq, Copy)
+pub enum VcKind {
+    IntOverflow,
+    DivByZero,
+    ArrayBounds,
+    ArrayMaxLen,
+    DomainBound,
+    OpaqueInvariant,
+    StructInvariant,
+    CalleePrecondition,
+    Unreachable,
+    Decreases,
+    ContractWD,
+    Ensures,
+    ProofLaw,
+    Commutative,
+}
+
+pub fn VcKind.as_str(k: VcKind) -> str {
+    match k {
+        VcKind.IntOverflow => "IntOverflow",
+        VcKind.DivByZero => "DivByZero",
+        VcKind.ArrayBounds => "ArrayBounds",
+        VcKind.ArrayMaxLen => "ArrayMaxLen",
+        VcKind.DomainBound => "DomainBound",
+        VcKind.OpaqueInvariant => "OpaqueInvariant",
+        VcKind.StructInvariant => "StructInvariant",
+        VcKind.CalleePrecondition => "CalleePrecondition",
+        VcKind.Unreachable => "Unreachable",
+        VcKind.Decreases => "Decreases",
+        VcKind.ContractWD => "ContractWD",
+        VcKind.Ensures => "Ensures",
+        VcKind.ProofLaw => "ProofLaw",
+        VcKind.Commutative => "Commutative",
+    }
+}
+
+@derive(std.Eq, Copy)
+pub enum EvidenceStatus {
+    Proved,
+    ProvedModulo,
+    Refuted,
+    Unknown,
+    ResourceLimit,
+    Vacuous,
+    Underdetermined,
+    Unchecked,
+}
+
+pub fn EvidenceStatus.as_str(s: EvidenceStatus) -> str {
+    match s {
+        EvidenceStatus.Proved => "Proved",
+        EvidenceStatus.ProvedModulo => "ProvedModulo",
+        EvidenceStatus.Refuted => "Refuted",
+        EvidenceStatus.Unknown => "Unknown",
+        EvidenceStatus.ResourceLimit => "ResourceLimit",
+        EvidenceStatus.Vacuous => "Vacuous",
+        EvidenceStatus.Underdetermined => "Underdetermined",
+        EvidenceStatus.Unchecked => "Unchecked",
+    }
+}
+
+@derive(std.Eq, Copy)
+pub enum DeterminacyStatus {
+    Complete,
+    Underdetermined,
+    Unchecked,
+    Unknown,
+}
+
+pub fn DeterminacyStatus.as_str(s: DeterminacyStatus) -> str {
+    match s {
+        DeterminacyStatus.Complete => "Complete",
+        DeterminacyStatus.Underdetermined => "Underdetermined",
+        DeterminacyStatus.Unchecked => "Unchecked",
+        DeterminacyStatus.Unknown => "Unknown",
+    }
+}
+
+pub struct VcResult {
+    pub id: str,
+    pub kind: VcKind,
+    pub description: str,
+    pub line: u32,
+    pub col: u32,
+    pub passed: bool,
+    pub z3_status: Z3SatStatus,
+    pub discharged_by: str,
+    pub duration_ms: u64,
+    pub duration_ns: u64,
+    pub model: std.Map<str, str>,
+    pub has_model: bool,
+    pub raw_model: str,
+    pub error_message: str,
+    pub modular_spec_gap: bool,
+    pub replay_detail: str,
+}
+
+pub struct CheckReport {
+    pub passed: bool,
+    pub z3_status: Z3SatStatus,
+    pub duration_ms: u64,
+    pub message: str,
+    pub model: std.Map<str, str>,
+    pub has_model: bool,
+}
+
+pub fn CheckReport.ok(msg: view str) -> CheckReport {
+    CheckReport {
+        passed: true,
+        z3_status: Z3SatStatus.Sat,
+        duration_ms: 0u64,
+        message: msg.to_owned(),
+        model: std.Map.new(),
+        has_model: false,
+    }
+}
+
+pub struct DeterminacyReport {
+    pub status: DeterminacyStatus,
+    pub is_complete_attr: bool,
+    pub z3_status: Z3SatStatus,
+    pub duration_ms: u64,
+    pub differences: Vec<str>,
+    pub unspecified_fields: Vec<str>,
+    pub has_model: bool,
+    pub raw_model: str,
+    pub message: str,
+}
+
+pub fn DeterminacyReport.unchecked() -> DeterminacyReport {
+    DeterminacyReport {
+        status: DeterminacyStatus.Unchecked,
+        is_complete_attr: false,
+        z3_status: Z3SatStatus.Unknown,
+        duration_ms: 0u64,
+        differences: Vec.new(),
+        unspecified_fields: Vec.new(),
+        has_model: false,
+        raw_model: "",
+        message: "",
+    }
+}
+
+pub struct SpecMirrorsBodyReport {
+    pub mirrors_body: bool,
+    pub matching_ensures_indices: Vec<u32>,
+    pub has_independent_ensures: bool,
+}
+
+pub struct FnVerifyReport {
+    pub module_name: str,
+    pub fn_name: str,
+    pub level: str,
+    pub status: EvidenceStatus,
+    pub vcs: Vec<VcResult>,
+    pub vacuity: CheckReport,
+    pub ok_reachable: CheckReport,
+    pub inhabitation: CheckReport,
+    pub determinacy: DeterminacyReport,
+    pub spec_mirrors_body: SpecMirrorsBodyReport,
+    pub unverified_deps: Vec<str>,
+    pub assumed_deps: Vec<str>,
+    pub modular_spec_gaps: Vec<str>,
+    pub total_duration_ms: u64,
+}
+
+pub struct ModuleVerifyReport {
+    pub module_name: str,
+    pub level: str,
+    pub all_proved: bool,
+    pub z3_version: str,
+    pub functions: Vec<FnVerifyReport>,
+    pub total_duration_ms: u64,
+}
+
+pub struct VerifyOptions {
+    pub z3_only: bool,
+    pub ci_mode: bool,
+    pub random_seed: u64,
+    pub rlimit: u64,
+    pub z3_path: str,
+    pub replay_counterexamples: bool,
+}
+
+pub fn VerifyOptions.default() -> VerifyOptions {
+    VerifyOptions {
+        z3_only: false,
+        ci_mode: false,
+        random_seed: 0u64,
+        rlimit: 1000000u64,
+        z3_path: "",
+        replay_counterexamples: true,
+    }
+}
+
+// ============================================================================
+// Encoded SMT Type Metadata (for constructors, accessors, and invariants)
+// ============================================================================
+
+pub struct EncodedField {
+    pub name: str,
+    pub accessor: str,
+    pub ty: taut_typecheck.TypeId,
+    pub sort: SmtSortId,
+}
+
+pub struct EncodedCtor {
+    pub taut_name: str,
+    pub smt_name: str,
+    pub is_record: bool,
+    pub is_tuple: bool,
+    pub fields: Vec<EncodedField>,
+}
+
+pub struct EncodedTypeInfo {
+    pub sort: SmtSortId,
+    pub is_array: bool,
+    pub is_struct: bool,
+    pub is_adt: bool,
+    pub is_outcome: bool,
+    pub is_tuple: bool,
+    pub is_record: bool,
+    pub is_unit: bool,
+    pub is_rounding_mode: bool,
+    pub arr_ctor: str,
+    pub arr_len_acc: str,
+    pub arr_data_acc: str,
+    pub arr_elem_ty: taut_typecheck.TypeId,
+    pub arr_elem_sort: SmtSortId,
+    pub outcome_ok_ty: taut_typecheck.TypeId,
+    pub outcome_err_ty: taut_typecheck.TypeId,
+    pub ctors: Vec<EncodedCtor>,
+}
+
+pub fn EncodedTypeInfo.plain(sort: SmtSortId) -> EncodedTypeInfo {
+    EncodedTypeInfo {
+        sort,
+        is_array: false,
+        is_struct: false,
+        is_adt: false,
+        is_outcome: false,
+        is_tuple: false,
+        is_record: false,
+        is_unit: false,
+        is_rounding_mode: false,
+        arr_ctor: "",
+        arr_len_acc: "",
+        arr_data_acc: "",
+        arr_elem_ty: taut_typecheck.TY_ERROR,
+        arr_elem_sort: sort,
+        outcome_ok_ty: taut_typecheck.TY_ERROR,
+        outcome_err_ty: taut_typecheck.TY_ERROR,
+        ctors: Vec.new(),
+    }
+}
+
+pub struct SmtTypeEncoder {
+    pub pool: SmtPool,
+    pub decls: Vec<SmtDecl>,
+    pub ty_map: std.Map<u32, u32>,
+    pub infos: Vec<EncodedTypeInfo>,
+    pub text_sort_declared: bool,
+    pub unit_sort_declared: bool,
+    pub rm_sort_declared: bool,
+    pub text_len_declared: bool,
+    pub str_lits: std.Map<str, str>,
+    pub str_lit_order: Vec<str>,
+    pub next_str_id: u32,
+    pub next_sort_id: u32,
+    pub encoding_active: std.Set<u32>,
+    pub err_cache: std.Map<u32, u32>,
+    pub struct_cache: std.Map<u32, u32>,
+    pub adt_cache: std.Map<u32, u32>,
+    pub outcome_cache: std.Map<str, u32>,
+    pub tuple_cache: std.Map<str, u32>,
+    pub array_cache: std.Map<u32, u32>,
+}
+
+pub fn SmtTypeEncoder.new() -> SmtTypeEncoder {
+    SmtTypeEncoder {
+        pool: SmtPool.new(),
+        decls: Vec.new(),
+        ty_map: std.Map.new(),
+        infos: Vec.new(),
+        text_sort_declared: false,
+        unit_sort_declared: false,
+        rm_sort_declared: false,
+        text_len_declared: false,
+        str_lits: std.Map.new(),
+        str_lit_order: Vec.new(),
+        next_str_id: 0u32,
+        next_sort_id: 0u32,
+        encoding_active: std.Set.new(),
+        err_cache: std.Map.new(),
+        struct_cache: std.Map.new(),
+        adt_cache: std.Map.new(),
+        outcome_cache: std.Map.new(),
+        tuple_cache: std.Map.new(),
+        array_cache: std.Map.new(),
+    }
+}
+
+priv fn ensure_text_sort(mut enc: SmtTypeEncoder) -> SmtSortId {
+    if !enc.text_sort_declared {
+        enc.text_sort_declared = true
+        enc.decls.push(smt_declare_sort("Taut_Text", 0u32))
+    }
+    if !enc.text_len_declared {
+        enc.text_len_declared = true
+        let ps: Vec<SmtSortId> = Vec.new()
+        ps.push(enc.pool.text_sort)
+        enc.decls.push(smt_declare_fun("taut_text_len", move ps, enc.pool.int_sort))
+    }
+    enc.pool.text_sort
+}
+
+priv fn ensure_unit_sort(mut enc: SmtTypeEncoder) -> SmtSortId {
+    if !enc.unit_sort_declared {
+        enc.unit_sort_declared = true
+        let ctors: Vec<SmtDatatypeCtor> = Vec.new()
+        ctors.push(SmtDatatypeCtor { name: "taut_unit", fields: Vec.new() })
+        enc.decls.push(smt_datatype("Taut_Unit", move ctors))
+    }
+    enc.pool.unit_sort
+}
+
+priv fn ensure_rm_sort(mut enc: SmtTypeEncoder) -> SmtSortId {
+    if !enc.rm_sort_declared {
+        enc.rm_sort_declared = true
+        let rm_s = smt_sort(mut enc.pool, "Taut_RoundingMode")
+        let ctors: Vec<SmtDatatypeCtor> = Vec.new()
+        ctors.push(SmtDatatypeCtor { name: "RM_HalfEven", fields: Vec.new() })
+        ctors.push(SmtDatatypeCtor { name: "RM_Floor", fields: Vec.new() })
+        ctors.push(SmtDatatypeCtor { name: "RM_Ceil", fields: Vec.new() })
+        ctors.push(SmtDatatypeCtor { name: "RM_Trunc", fields: Vec.new() })
+        enc.decls.push(smt_datatype("Taut_RoundingMode", move ctors))
+        let info = EncodedTypeInfo.plain(rm_s)
+        info.is_rounding_mode = true
+        let idx = enc.infos.len().to_u32()
+        enc.infos.push(move info)
+        enc.ty_map.insert(taut_typecheck.TY_ROUNDING_MODE.raw, idx)
+        return rm_s
+    }
+    match enc.ty_map.get_view(taut_typecheck.TY_ROUNDING_MODE.raw) {
+        Option.Some(idx) => enc.infos[idx.to_owned().to_u64()].sort,
+        Option.None => enc.pool.int_sort,
+    }
+}
+
+pub fn SmtTypeEncoder.intern_str_lit(mut enc: SmtTypeEncoder, val: view str) -> SmtExpr {
+    let _ = ensure_text_sort(mut enc)
+    match enc.str_lits.get_view_str(val) {
+        Option.Some(sym) => return smt_sym(mut enc.pool, sym),
+        Option.None => {},
+    }
+    let id = enc.next_str_id
+    enc.next_str_id = id + 1u32
+    let sym = "__taut_str_${id}"
+    enc.str_lits.insert(val.to_owned(), sym.clone())
+    enc.str_lit_order.push(val.to_owned())
+    enc.decls.push(smt_declare_const(sym, enc.pool.text_sort))
+    smt_sym(mut enc.pool, sym)
+}
+
+/// Computes `str_lit_len` (UTF-8 scalar count for ASCII/UTF-8 strings) for `taut_text_len` axioms.
+pub fn utf8_scalar_count(s: view str) -> i64 {
+    let cnt: i64 = 0i64
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if (b & 192u8) != 128u8 {
+            cnt = cnt + 1i64
+        }
+        i = i + 1u64
+    }
+    cnt
+}
+
+/// Emits ground axioms for all interned string literals (lengths & pairwise distinctness).
+pub fn SmtTypeEncoder.str_lit_axioms(mut enc: SmtTypeEncoder) -> Vec<SmtExpr> {
+    let out: Vec<SmtExpr> = Vec.new()
+    let n = enc.str_lit_order.len()
+    let syms: Vec<SmtExpr> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let val = enc.str_lit_order[i]
+        let sym_name = match enc.str_lits.get_view_str(val) {
+            Option.Some(s) => s.to_owned(),
+            Option.None => "",
+        }
+        let s_expr = smt_sym(mut enc.pool, sym_name)
+        syms.push(s_expr)
+        let len_app = smt_app1(mut enc.pool, "taut_text_len", s_expr)
+        let len_val = smt_int(mut enc.pool, utf8_scalar_count(val))
+        out.push(smt_eq(mut enc.pool, len_app, len_val))
+        i = i + 1u64
+    }
+    if syms.len() > 1u64 && syms.len() <= 32u64 {
+        out.push(smt_distinct(mut enc.pool, syms.view_of()))
+    }
+    out
+}
+
+priv fn push_info(mut enc: SmtTypeEncoder, ty_raw: u32, move info: EncodedTypeInfo) -> u32 {
+    let idx = enc.infos.len().to_u32()
+    enc.infos.push(move info)
+    enc.ty_map.insert(ty_raw, idx)
+    idx
+}
+
+pub fn SmtTypeEncoder.info_idx(mut enc: SmtTypeEncoder, tenv: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> u32 {
+    match enc.ty_map.get_view(ty.raw) {
+        Option.Some(idx) => return idx.to_owned(),
+        Option.None => {},
+    }
+    if enc.encoding_active.contains(ty.raw) {
+        let s = enc.pool.int_sort
+        return push_info(mut enc, ty.raw, EncodedTypeInfo.plain(s))
+    }
+    enc.encoding_active.insert(ty.raw)
+    let kind = tenv.pool.kind(ty)
+    let result_idx: u32 = match kind {
+        taut_typecheck.TypeKind.Int
+        | taut_typecheck.TypeKind.Int32
+        | taut_typecheck.TypeKind.BigInt
+        | taut_typecheck.TypeKind.Decimal53 { .. }
+        | taut_typecheck.TypeKind.DecimalBig { .. } => {
+            push_info(mut enc, ty.raw, EncodedTypeInfo.plain(enc.pool.int_sort))
+        },
+        taut_typecheck.TypeKind.WrapInt32 => {
+            push_info(mut enc, ty.raw, EncodedTypeInfo.plain(enc.pool.bv32_sort))
+        },
+        taut_typecheck.TypeKind.Bool => {
+            push_info(mut enc, ty.raw, EncodedTypeInfo.plain(enc.pool.bool_sort))
+        },
+        taut_typecheck.TypeKind.Text | taut_typecheck.TypeKind.StaticText => {
+            let ts = ensure_text_sort(mut enc)
+            push_info(mut enc, ty.raw, EncodedTypeInfo.plain(ts))
+        },
+        taut_typecheck.TypeKind.Unit => {
+            let us = ensure_unit_sort(mut enc)
+            let info = EncodedTypeInfo.plain(us)
+            info.is_unit = true
+            push_info(mut enc, ty.raw, move info)
+        },
+        taut_typecheck.TypeKind.RoundingMode => {
+            let _ = ensure_rm_sort(mut enc)
+            match enc.ty_map.get_view(ty.raw) {
+                Option.Some(i) => i.to_owned(),
+                Option.None => push_info(mut enc, ty.raw, EncodedTypeInfo.plain(enc.pool.int_sort)),
+            }
+        },
+        taut_typecheck.TypeKind.Domain { def, .. } => {
+            match tenv.domain_by_def.get_view(def.raw) {
+                Option.Some(di) => {
+                    let base_ty = tenv.domains[di.to_owned().to_u64()].base_ty
+                    let base_idx = enc.info_idx(tenv, base_ty)
+                    let base_sort = enc.infos[base_idx.to_u64()].sort
+                    push_info(mut enc, ty.raw, EncodedTypeInfo.plain(base_sort))
+                },
+                Option.None => push_info(mut enc, ty.raw, EncodedTypeInfo.plain(enc.pool.int_sort)),
+            }
+        },
+        taut_typecheck.TypeKind.Opaque { def, args } => {
+            match tenv.opaque_by_def.get_view(def.raw) {
+                Option.Some(oi) => {
+                    let op = tenv.opaques[oi.to_owned().to_u64()]
+                    if op.is_foreign {
+                        let fs = smt_sort(mut enc.pool, "Taut_Foreign_${smt_safe_id(op.name)}")
+                        enc.decls.push(smt_declare_sort("Taut_Foreign_${smt_safe_id(op.name)}", 0u32))
+                        push_info(mut enc, ty.raw, EncodedTypeInfo.plain(fs))
+                    } else {
+                        let _ = args
+                        let base_idx = enc.info_idx(tenv, op.base_ty)
+                        let base_sort = enc.infos[base_idx.to_u64()].sort
+                        push_info(mut enc, ty.raw, EncodedTypeInfo.plain(base_sort))
+                    }
+                },
+                Option.None => push_info(mut enc, ty.raw, EncodedTypeInfo.plain(enc.pool.int_sort)),
+            }
+        },
+        taut_typecheck.TypeKind.Array { elem } => {
+            let e_idx = enc.info_idx(tenv, elem)
+            let e_sort = enc.infos[e_idx.to_u64()].sort
+            match enc.array_cache.get_view(e_sort.raw) {
+                Option.Some(cached_v) => {
+                    let c_idx = cached_v.to_owned()
+                    enc.ty_map.insert(ty.raw, c_idx)
+                    enc.encoding_active.remove(ty.raw)
+                    return c_idx
+                },
+                Option.None => {},
+            }
+            let sid = enc.next_sort_id
+            enc.next_sort_id = sid + 1u32
+            let s_name = "Taut_Arr_${sid}"
+            let ctor_name = "mk_arr_${sid}"
+            let len_acc = "arr_len_${sid}"
+            let data_acc = "arr_data_${sid}"
+            let arr_map_sort = smt_array_sort(mut enc.pool, enc.pool.int_sort, e_sort)
+            let fields: Vec<SmtDatatypeField> = Vec.new()
+            fields.push(SmtDatatypeField { name: len_acc.clone(), sort: enc.pool.int_sort })
+            fields.push(SmtDatatypeField { name: data_acc.clone(), sort: arr_map_sort })
+            let ctors: Vec<SmtDatatypeCtor> = Vec.new()
+            ctors.push(SmtDatatypeCtor { name: ctor_name.clone(), fields })
+            enc.decls.push(smt_datatype(s_name, move ctors))
+            let sort = smt_sort(mut enc.pool, s_name)
+            let info = EncodedTypeInfo.plain(sort)
+            info.is_array = true
+            info.arr_ctor = ctor_name
+            info.arr_len_acc = len_acc
+            info.arr_data_acc = data_acc
+            info.arr_elem_ty = elem
+            info.arr_elem_sort = e_sort
+            let pidx = push_info(mut enc, ty.raw, move info)
+            enc.array_cache.insert(e_sort.raw, pidx)
+            pidx
+        },
+        taut_typecheck.TypeKind.Struct { def, .. } => {
+            match enc.struct_cache.get_view(def.raw) {
+                Option.Some(cached_v) => {
+                    let c_idx = cached_v.to_owned()
+                    enc.ty_map.insert(ty.raw, c_idx)
+                    enc.encoding_active.remove(ty.raw)
+                    return c_idx
+                },
+                Option.None => {},
+            }
+            match tenv.struct_by_def.get_view(def.raw) {
+                Option.Some(si) => {
+                    let st = tenv.structs[si.to_owned().to_u64()]
+                    let sid = enc.next_sort_id
+                    enc.next_sort_id = sid + 1u32
+                    let safe_n = smt_safe_id(st.name)
+                    let s_name = "S_${safe_n}_${sid}"
+                    let c_name = "mk_S_${safe_n}_${sid}"
+                    let dt_fields: Vec<SmtDatatypeField> = Vec.new()
+                    let enc_fields: Vec<EncodedField> = Vec.new()
+                    let fi: u64 = 0u64
+                    while fi < st.field_names.len() {
+                        let fname = st.field_names[fi]
+                        let fty = st.field_types[fi]
+                        let f_idx = enc.info_idx(tenv, fty)
+                        let f_sort = enc.infos[f_idx.to_u64()].sort
+                        let acc = "f_${safe_n}_${sid}_${smt_safe_id(fname)}"
+                        dt_fields.push(SmtDatatypeField { name: acc.clone(), sort: f_sort })
+                        enc_fields.push(EncodedField { name: fname.clone(), accessor: acc, ty: fty, sort: f_sort })
+                        fi = fi + 1u64
+                    }
+                    let ctors: Vec<SmtDatatypeCtor> = Vec.new()
+                    ctors.push(SmtDatatypeCtor { name: c_name.clone(), fields: dt_fields })
+                    enc.decls.push(smt_datatype(s_name, move ctors))
+                    let sort = smt_sort(mut enc.pool, s_name)
+                    let info = EncodedTypeInfo.plain(sort)
+                    info.is_struct = true
+                    info.ctors.push(EncodedCtor { taut_name: st.name.clone(), smt_name: c_name, is_record: true, is_tuple: false, fields: enc_fields })
+                    let pidx = push_info(mut enc, ty.raw, move info)
+                    enc.struct_cache.insert(def.raw, pidx)
+                    pidx
+                },
+                Option.None => push_info(mut enc, ty.raw, EncodedTypeInfo.plain(enc.pool.int_sort)),
+            }
+        },
+        taut_typecheck.TypeKind.Adt { def, args, .. } => {
+            if def.raw == tenv.outcome_def.raw && args.len >= 2u32 {
+                let ok_ty = tenv.pool.id_at(args, 0u32)
+                let err_ty = tenv.pool.id_at(args, 1u32)
+                let ok_s = enc.infos[enc.info_idx(tenv, ok_ty).to_u64()].sort
+                let err_s = enc.infos[enc.info_idx(tenv, err_ty).to_u64()].sort
+                let ok_key = "${ok_s.raw}:${err_s.raw}"
+                match enc.outcome_cache.get_view_str(ok_key) {
+                    Option.Some(cached_v) => {
+                        let c_idx = cached_v.to_owned()
+                        enc.ty_map.insert(ty.raw, c_idx)
+                        enc.encoding_active.remove(ty.raw)
+                        return c_idx
+                    },
+                    Option.None => {},
+                }
+                let sid = enc.next_sort_id
+                enc.next_sort_id = sid + 1u32
+                let s_name = "Taut_Outcome_${sid}"
+                let ok_c = "Ok_${sid}"
+                let fail_c = "Fail_${sid}"
+                let ok_acc = "ok_val_${sid}"
+                let fail_acc = "fail_err_${sid}"
+                let ok_fs: Vec<SmtDatatypeField> = Vec.new()
+                ok_fs.push(SmtDatatypeField { name: ok_acc.clone(), sort: ok_s })
+                let fail_fs: Vec<SmtDatatypeField> = Vec.new()
+                fail_fs.push(SmtDatatypeField { name: fail_acc.clone(), sort: err_s })
+                let ctors: Vec<SmtDatatypeCtor> = Vec.new()
+                ctors.push(SmtDatatypeCtor { name: ok_c.clone(), fields: ok_fs })
+                ctors.push(SmtDatatypeCtor { name: fail_c.clone(), fields: fail_fs })
+                enc.decls.push(smt_datatype(s_name, move ctors))
+                let sort = smt_sort(mut enc.pool, s_name)
+                let info = EncodedTypeInfo.plain(sort)
+                info.is_outcome = true
+                info.outcome_ok_ty = ok_ty
+                info.outcome_err_ty = err_ty
+                let ef_ok: Vec<EncodedField> = Vec.new()
+                ef_ok.push(EncodedField { name: "0", accessor: ok_acc, ty: ok_ty, sort: ok_s })
+                let ef_fail: Vec<EncodedField> = Vec.new()
+                ef_fail.push(EncodedField { name: "0", accessor: fail_acc, ty: err_ty, sort: err_s })
+                info.ctors.push(EncodedCtor { taut_name: "Ok", smt_name: ok_c, is_record: false, is_tuple: true, fields: ef_ok })
+                info.ctors.push(EncodedCtor { taut_name: "Fail", smt_name: fail_c, is_record: false, is_tuple: true, fields: ef_fail })
+                let pidx = push_info(mut enc, ty.raw, move info)
+                enc.outcome_cache.insert(ok_key, pidx)
+                pidx
+            } else {
+                match enc.adt_cache.get_view(def.raw) {
+                    Option.Some(cached_v) => {
+                        let c_idx = cached_v.to_owned()
+                        enc.ty_map.insert(ty.raw, c_idx)
+                        enc.encoding_active.remove(ty.raw)
+                        return c_idx
+                    },
+                    Option.None => {},
+                }
+                let pidx = encode_adt_or_error_info(mut enc, tenv, ty.raw, def, false)
+                enc.adt_cache.insert(def.raw, pidx)
+                pidx
+            }
+        },
+        taut_typecheck.TypeKind.Error { def } => {
+            match enc.err_cache.get_view(def.raw) {
+                Option.Some(cached_v) => {
+                    let c_idx = cached_v.to_owned()
+                    enc.ty_map.insert(ty.raw, c_idx)
+                    enc.encoding_active.remove(ty.raw)
+                    return c_idx
+                },
+                Option.None => {},
+            }
+            let pidx = encode_adt_or_error_info(mut enc, tenv, ty.raw, def, true)
+            enc.err_cache.insert(def.raw, pidx)
+            pidx
+        },
+        taut_typecheck.TypeKind.ErrorSet { errs } => {
+            if errs.len == 1u32 {
+                let inner_ty = tenv.pool.id_at(errs, 0u32)
+                let inner_idx = enc.info_idx(tenv, inner_ty)
+                let cloned = clone_encoded_type_info(enc.infos[inner_idx.to_u64()])
+                push_info(mut enc, ty.raw, move cloned)
+            } else {
+                // Multi-error union datatype combining variants from all errors in the set
+                let sid = enc.next_sort_id
+                enc.next_sort_id = sid + 1u32
+                let s_name = "Taut_ErrSet_${sid}"
+                let dt_ctors: Vec<SmtDatatypeCtor> = Vec.new()
+                let enc_ctors: Vec<EncodedCtor> = Vec.new()
+                let ei: u32 = 0u32
+                while ei < errs.len {
+                    let ety = tenv.pool.id_at(errs, ei)
+                    match tenv.pool.kind(ety) {
+                        taut_typecheck.TypeKind.Error { def } => {
+                            match tenv.error_by_def.get_view(def.raw) {
+                                Option.Some(err_idx) => {
+                                    let einfo = tenv.errors[err_idx.to_owned().to_u64()]
+                                    append_variants_to_dt(mut enc, tenv, einfo.variants.view_of(), "ES_${sid}_${smt_safe_id(einfo.name)}", mut dt_ctors, mut enc_ctors)
+                                },
+                                Option.None => {},
+                            }
+                        },
+                        _ => {},
+                    }
+                    ei = ei + 1u32
+                }
+                if dt_ctors.len() == 0u64 {
+                    dt_ctors.push(SmtDatatypeCtor { name: "es_empty_${sid}", fields: Vec.new() })
+                }
+                enc.decls.push(smt_datatype(s_name, move dt_ctors))
+                let sort = smt_sort(mut enc.pool, s_name)
+                let info = EncodedTypeInfo.plain(sort)
+                info.is_adt = true
+                info.ctors = move enc_ctors
+                push_info(mut enc, ty.raw, move info)
+            }
+        },
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            let key_b = std.bytes.Bytes.new()
+            let tki: u32 = 0u32
+            while tki < elems.len {
+                let ety = tenv.pool.id_at(elems, tki)
+                let es = enc.infos[enc.info_idx(tenv, ety).to_u64()].sort
+                if tki > 0u32 { key_b.push_byte(58u8) }
+                key_b.push_str("${es.raw}")
+                tki = tki + 1u32
+            }
+            let tup_key = try { std.bytes.Bytes.into_str(move key_b)? } catch { std.Malformed { .. } => "" }
+            match enc.tuple_cache.get_view_str(tup_key) {
+                Option.Some(cached_v) => {
+                    let c_idx = cached_v.to_owned()
+                    enc.ty_map.insert(ty.raw, c_idx)
+                    enc.encoding_active.remove(ty.raw)
+                    return c_idx
+                },
+                Option.None => {},
+            }
+            let sid = enc.next_sort_id
+            enc.next_sort_id = sid + 1u32
+            let s_name = "Taut_Tup_${sid}"
+            let c_name = "mk_tup_${sid}"
+            let dt_fields: Vec<SmtDatatypeField> = Vec.new()
+            let enc_fields: Vec<EncodedField> = Vec.new()
+            let ti: u32 = 0u32
+            while ti < elems.len {
+                let ety = tenv.pool.id_at(elems, ti)
+                let es = enc.infos[enc.info_idx(tenv, ety).to_u64()].sort
+                let acc = "tup_${sid}_${ti}"
+                dt_fields.push(SmtDatatypeField { name: acc.clone(), sort: es })
+                enc_fields.push(EncodedField { name: "${ti}", accessor: acc, ty: ety, sort: es })
+                ti = ti + 1u32
+            }
+            let ctors: Vec<SmtDatatypeCtor> = Vec.new()
+            ctors.push(SmtDatatypeCtor { name: c_name.clone(), fields: dt_fields })
+            enc.decls.push(smt_datatype(s_name, move ctors))
+            let sort = smt_sort(mut enc.pool, s_name)
+            let info = EncodedTypeInfo.plain(sort)
+            info.is_tuple = true
+            info.ctors.push(EncodedCtor { taut_name: s_name, smt_name: c_name, is_record: false, is_tuple: true, fields: enc_fields })
+            let pidx = push_info(mut enc, ty.raw, move info)
+            enc.tuple_cache.insert(tup_key, pidx)
+            pidx
+        },
+        taut_typecheck.TypeKind.Record { fields } => {
+            let sid = enc.next_sort_id
+            enc.next_sort_id = sid + 1u32
+            let s_name = "Taut_Rec_${sid}"
+            let c_name = "mk_rec_${sid}"
+            let dt_fields: Vec<SmtDatatypeField> = Vec.new()
+            let enc_fields: Vec<EncodedField> = Vec.new()
+            let fi: u32 = 0u32
+            while fi < fields.len {
+                let fe = tenv.pool.field_at(fields, fi)
+                let fname = tenv.interner.resolve(fe.name).to_owned()
+                let es = enc.infos[enc.info_idx(tenv, fe.ty).to_u64()].sort
+                let acc = "rec_${sid}_${smt_safe_id(fname)}"
+                dt_fields.push(SmtDatatypeField { name: acc.clone(), sort: es })
+                enc_fields.push(EncodedField { name: fname, accessor: acc, ty: fe.ty, sort: es })
+                fi = fi + 1u32
+            }
+            let ctors: Vec<SmtDatatypeCtor> = Vec.new()
+            ctors.push(SmtDatatypeCtor { name: c_name.clone(), fields: dt_fields })
+            enc.decls.push(smt_datatype(s_name, move ctors))
+            let sort = smt_sort(mut enc.pool, s_name)
+            let info = EncodedTypeInfo.plain(sort)
+            info.is_record = true
+            info.ctors.push(EncodedCtor { taut_name: s_name, smt_name: c_name, is_record: true, is_tuple: false, fields: enc_fields })
+            push_info(mut enc, ty.raw, move info)
+        },
+        taut_typecheck.TypeKind.Never => {
+            let sid = enc.next_sort_id
+            enc.next_sort_id = sid + 1u32
+            let s_name = "Taut_Never_${sid}"
+            let ctors: Vec<SmtDatatypeCtor> = Vec.new()
+            ctors.push(SmtDatatypeCtor { name: "never_dummy_${sid}", fields: Vec.new() })
+            enc.decls.push(smt_datatype(s_name, move ctors))
+            let ns = smt_sort(mut enc.pool, s_name)
+            push_info(mut enc, ty.raw, EncodedTypeInfo.plain(ns))
+        },
+        _ => {
+            push_info(mut enc, ty.raw, EncodedTypeInfo.plain(enc.pool.int_sort))
+        },
+    }
+    let _ = enc.encoding_active.remove(ty.raw)
+    result_idx
+}
+
+pub fn clone_encoded_type_info(info: EncodedTypeInfo) -> EncodedTypeInfo {
+    let ctors: Vec<EncodedCtor> = Vec.new()
+    let ci: u64 = 0u64
+    while ci < info.ctors.len() {
+        let c = info.ctors[ci]
+        let fs: Vec<EncodedField> = Vec.new()
+        let fi: u64 = 0u64
+        while fi < c.fields.len() {
+            fs.push(EncodedField {
+                name: c.fields[fi].name.clone(),
+                accessor: c.fields[fi].accessor.clone(),
+                ty: c.fields[fi].ty,
+                sort: c.fields[fi].sort,
+            })
+            fi = fi + 1u64
+        }
+        ctors.push(EncodedCtor {
+            taut_name: c.taut_name.clone(),
+            smt_name: c.smt_name.clone(),
+            is_record: c.is_record,
+            is_tuple: c.is_tuple,
+            fields: fs,
+        })
+        ci = ci + 1u64
+    }
+    EncodedTypeInfo {
+        sort: info.sort,
+        is_array: info.is_array,
+        is_struct: info.is_struct,
+        is_adt: info.is_adt,
+        is_outcome: info.is_outcome,
+        is_tuple: info.is_tuple,
+        is_record: info.is_record,
+        is_unit: info.is_unit,
+        is_rounding_mode: info.is_rounding_mode,
+        arr_ctor: info.arr_ctor.clone(),
+        arr_len_acc: info.arr_len_acc.clone(),
+        arr_data_acc: info.arr_data_acc.clone(),
+        arr_elem_ty: info.arr_elem_ty,
+        arr_elem_sort: info.arr_elem_sort,
+        outcome_ok_ty: info.outcome_ok_ty,
+        outcome_err_ty: info.outcome_err_ty,
+        ctors,
+    }
+}
+
+priv fn append_variants_to_dt(
+    mut enc: SmtTypeEncoder,
+    tenv: taut_typecheck.TypeEnv,
+    variants: [taut_typecheck.VariantInfo],
+    prefix: view str,
+    mut dt_ctors: Vec<SmtDatatypeCtor>,
+    mut enc_ctors: Vec<EncodedCtor>,
+) {
+    let vi: u64 = 0u64
+    while vi < variants.len() {
+        let v = variants[vi]
+        let vc_name = "${prefix}_${smt_safe_id(v.name)}"
+        let dt_fields: Vec<SmtDatatypeField> = Vec.new()
+        let enc_fields: Vec<EncodedField> = Vec.new()
+        if v.is_record {
+            let fi: u64 = 0u64
+            while fi < v.field_names.len() {
+                let fn_s = v.field_names[fi]
+                let fty = v.field_types[fi]
+                let fs = enc.infos[enc.info_idx(tenv, fty).to_u64()].sort
+                let acc = "${vc_name}_f_${smt_safe_id(fn_s)}"
+                dt_fields.push(SmtDatatypeField { name: acc.clone(), sort: fs })
+                enc_fields.push(EncodedField { name: fn_s.clone(), accessor: acc, ty: fty, sort: fs })
+                fi = fi + 1u64
+            }
+        } else if v.is_tuple {
+            let ti: u64 = 0u64
+            while ti < v.tuple_types.len() {
+                let tty = v.tuple_types[ti]
+                let ts = enc.infos[enc.info_idx(tenv, tty).to_u64()].sort
+                let acc = "${vc_name}_${ti}"
+                dt_fields.push(SmtDatatypeField { name: acc.clone(), sort: ts })
+                enc_fields.push(EncodedField { name: "${ti}", accessor: acc, ty: tty, sort: ts })
+                ti = ti + 1u64
+            }
+        }
+        dt_ctors.push(SmtDatatypeCtor { name: vc_name.clone(), fields: dt_fields })
+        enc_ctors.push(EncodedCtor { taut_name: v.name.clone(), smt_name: vc_name, is_record: v.is_record, is_tuple: v.is_tuple, fields: enc_fields })
+        vi = vi + 1u64
+    }
+}
+
+priv fn encode_adt_or_error_info(
+    mut enc: SmtTypeEncoder,
+    tenv: taut_typecheck.TypeEnv,
+    ty_raw: u32,
+    def: taut_typecheck.DefId,
+    is_err: bool,
+) -> u32 {
+    let sid = enc.next_sort_id
+    enc.next_sort_id = sid + 1u32
+    let dt_ctors: Vec<SmtDatatypeCtor> = Vec.new()
+    let enc_ctors: Vec<EncodedCtor> = Vec.new()
+    let s_name: str = if is_err {
+        match tenv.error_by_def.get_view(def.raw) {
+            Option.Some(ei) => {
+                let einfo = tenv.errors[ei.to_owned().to_u64()]
+                let safe_n = smt_safe_id(einfo.name)
+                let sn = "E_${safe_n}_${sid}"
+                append_variants_to_dt(mut enc, tenv, einfo.variants.view_of(), sn, mut dt_ctors, mut enc_ctors)
+                sn
+            },
+            Option.None => "E_unk_${sid}",
+        }
+    } else {
+        match tenv.adt_by_def.get_view(def.raw) {
+            Option.Some(ai) => {
+                let ainfo = tenv.adts[ai.to_owned().to_u64()]
+                let safe_n = smt_safe_id(ainfo.name)
+                let sn = "A_${safe_n}_${sid}"
+                append_variants_to_dt(mut enc, tenv, ainfo.variants.view_of(), sn, mut dt_ctors, mut enc_ctors)
+                sn
+            },
+            Option.None => "A_unk_${sid}",
+        }
+    }
+    if dt_ctors.len() == 0u64 {
+        dt_ctors.push(SmtDatatypeCtor { name: "${s_name}_empty", fields: Vec.new() })
+    }
+    enc.decls.push(smt_datatype(s_name, move dt_ctors))
+    let sort = smt_sort(mut enc.pool, s_name)
+    let info = EncodedTypeInfo.plain(sort)
+    info.is_adt = true
+    info.ctors = move enc_ctors
+    push_info(mut enc, ty_raw, move info)
+}
+
+pub fn SmtTypeEncoder.sort_of(mut enc: SmtTypeEncoder, tenv: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> SmtSortId {
+    let idx = enc.info_idx(tenv, ty)
+    enc.infos[idx.to_u64()].sort
+}
+
+pub fn find_encoded_ctor(info: EncodedTypeInfo, variant_name: view str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < info.ctors.len() {
+        if info.ctors[i].taut_name == variant_name {
+            return Option.Some(i)
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+pub fn find_encoded_field(ctor: EncodedCtor, field_name: view str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < ctor.fields.len() {
+        if ctor.fields[i].name == field_name {
+            return Option.Some(i)
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+// ============================================================================
+// Normalized-AST `SpecMirrorsBody` Checker
+// ============================================================================
+
+priv fn unwrap_norm_expr(ast: taut_syntax.Ast, id: u32) -> u32 {
+    let cur = id
+    let guard: u32 = 0u32
+    while guard < 32u32 && cur != taut_syntax.NO_ID {
+        match ast.exprs[cur.to_u64()].kind {
+            taut_syntax.ExprKind.Paren { inner } => { cur = inner },
+            taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+                if stmts.len == 0u32 && tail != taut_syntax.NO_ID {
+                    cur = tail
+                } else {
+                    break
+                }
+            },
+            _ => break,
+        }
+        guard = guard + 1u32
+    }
+    cur
+}
+
+priv fn norm_expr_key(ast: taut_syntax.Ast, id: u32, mut out: std.bytes.Bytes) {
+    let eid = unwrap_norm_expr(ast, id)
+    if eid == taut_syntax.NO_ID {
+        out.push_str("NONE")
+        return
+    }
+    match ast.exprs[eid.to_u64()].kind {
+        taut_syntax.ExprKind.IntLit { raw } => { out.push_str("I("); out.push_str(raw); out.push_byte(41u8) },
+        taut_syntax.ExprKind.DecLit { raw } => { out.push_str("D("); out.push_str(raw); out.push_byte(41u8) },
+        taut_syntax.ExprKind.BoolLit { val } => { if val { out.push_str("B(1)") } else { out.push_str("B(0)") } },
+        taut_syntax.ExprKind.StrLit { val } => { out.push_str("S("); out.push_str(val); out.push_byte(41u8) },
+        taut_syntax.ExprKind.UnitLit => out.push_str("U"),
+        taut_syntax.ExprKind.Var { name } => {
+            out.push_str("V(")
+            out.push_str(ast.idents[name.to_u64()].name)
+            out.push_byte(41u8)
+        },
+        taut_syntax.ExprKind.PathExpr { path } => {
+            let ps = ast.path_str(path)
+            out.push_str("P(")
+            out.push_str(ps)
+            out.push_byte(41u8)
+        },
+        taut_syntax.ExprKind.Unary { op, operand } => {
+            match op {
+                taut_syntax.UnOp.Neg => out.push_str("NEG("),
+                taut_syntax.UnOp.Not => out.push_str("NOT("),
+            }
+            norm_expr_key(ast, operand, mut out)
+            out.push_byte(41u8)
+        },
+        taut_syntax.ExprKind.Binary { op, left, right } => {
+            out.push_str("BIN(")
+            out.push_str(taut_syntax.BinOp.as_str(op))
+            out.push_byte(44u8)
+            norm_expr_key(ast, left, mut out)
+            out.push_byte(44u8)
+            norm_expr_key(ast, right, mut out)
+            out.push_byte(41u8)
+        },
+        taut_syntax.ExprKind.Field { target, field } => {
+            out.push_str("F(")
+            norm_expr_key(ast, target, mut out)
+            out.push_byte(46u8)
+            out.push_str(ast.idents[field.to_u64()].name)
+            out.push_byte(41u8)
+        },
+        taut_syntax.ExprKind.TupleIndex { target, index } => {
+            out.push_str("TI(")
+            norm_expr_key(ast, target, mut out)
+            out.push_str(".${index})")
+        },
+        taut_syntax.ExprKind.Tuple { elems } => {
+            out.push_str("T(")
+            let i: u32 = 0u32
+            while i < elems.len {
+                if i > 0u32 { out.push_byte(44u8) }
+                norm_expr_key(ast, ast.id_pool[(elems.start + i).to_u64()], mut out)
+                i = i + 1u32
+            }
+            out.push_byte(41u8)
+        },
+        taut_syntax.ExprKind.StructLit { path, spread, fields } => {
+            out.push_str("ST(")
+            out.push_str(ast.path_str(path))
+            out.push_byte(124u8)
+            if spread != taut_syntax.NO_ID {
+                out.push_str("..")
+                norm_expr_key(ast, spread, mut out)
+            }
+            let i: u32 = 0u32
+            while i < fields.len {
+                out.push_byte(44u8)
+                let f = ast.field_inits[(fields.start + i).to_u64()]
+                out.push_str(ast.idents[f.name.to_u64()].name)
+                out.push_byte(61u8)
+                norm_expr_key(ast, f.value, mut out)
+                i = i + 1u32
+            }
+            out.push_byte(41u8)
+        },
+        taut_syntax.ExprKind.Fail { error } => {
+            out.push_str("FAIL(")
+            norm_expr_key(ast, error, mut out)
+            out.push_byte(41u8)
+        },
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            out.push_str("IF(")
+            norm_expr_key(ast, cond, mut out)
+            out.push_byte(44u8)
+            norm_expr_key(ast, then_blk, mut out)
+            out.push_byte(44u8)
+            norm_expr_key(ast, else_expr, mut out)
+            out.push_byte(41u8)
+        },
+        taut_syntax.ExprKind.Call { callee, args, .. } => {
+            out.push_str("C(")
+            norm_expr_key(ast, callee, mut out)
+            let i: u32 = 0u32
+            while i < args.len {
+                out.push_byte(44u8)
+                let a = ast.call_args[(args.start + i).to_u64()]
+                if a.label != taut_syntax.NO_ID {
+                    out.push_str(ast.idents[a.label.to_u64()].name)
+                    out.push_byte(58u8)
+                }
+                norm_expr_key(ast, a.value, mut out)
+                i = i + 1u32
+            }
+            out.push_byte(41u8)
+        },
+        _ => out.push_str("OTHER"),
+    }
+}
+
+priv fn norm_outcome_body_key(ast: taut_syntax.Ast, body_id: u32, mut out: std.bytes.Bytes) {
+    let bid = unwrap_norm_expr(ast, body_id)
+    if bid == taut_syntax.NO_ID { out.push_str("NONE"); return }
+    match ast.exprs[bid.to_u64()].kind {
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            // Convert sequential `if cond { fail E }` guards into `IF(cond, FAIL(E), rest)`
+            norm_stmt_seq_key(ast, stmts, 0u32, tail, mut out)
+        },
+        taut_syntax.ExprKind.Fail { error } => {
+            out.push_str("FAIL(")
+            norm_expr_key(ast, error, mut out)
+            out.push_byte(41u8)
+        },
+        _ => {
+            out.push_str("OK(")
+            norm_expr_key(ast, bid, mut out)
+            out.push_byte(41u8)
+        },
+    }
+}
+
+priv fn norm_stmt_seq_key(ast: taut_syntax.Ast, stmts: taut_syntax.SliceRange, idx: u32, tail: u32, mut out: std.bytes.Bytes) {
+    if idx >= stmts.len {
+        let tid = unwrap_norm_expr(ast, tail)
+        if tid != taut_syntax.NO_ID {
+            match ast.exprs[tid.to_u64()].kind {
+                taut_syntax.ExprKind.Fail { error } => {
+                    out.push_str("FAIL(")
+                    norm_expr_key(ast, error, mut out)
+                    out.push_byte(41u8)
+                    return
+                },
+                _ => {},
+            }
+        }
+        out.push_str("OK(")
+        norm_expr_key(ast, tail, mut out)
+        out.push_byte(41u8)
+        return
+    }
+    let st = ast.stmts[(stmts.start + idx).to_u64()]
+    match st.kind {
+        taut_syntax.StmtKind.Expr { expr } => {
+            let eid = unwrap_norm_expr(ast, expr)
+            match ast.exprs[eid.to_u64()].kind {
+                taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+                    if else_expr == taut_syntax.NO_ID {
+                        let tb = unwrap_norm_expr(ast, then_blk)
+                        match ast.exprs[tb.to_u64()].kind {
+                            taut_syntax.ExprKind.Fail { error } => {
+                                out.push_str("IF(")
+                                norm_expr_key(ast, cond, mut out)
+                                out.push_str(",FAIL(")
+                                norm_expr_key(ast, error, mut out)
+                                out.push_str("),")
+                                norm_stmt_seq_key(ast, stmts, idx + 1u32, tail, mut out)
+                                out.push_byte(41u8)
+                                return
+                            },
+                            _ => {},
+                        }
+                    }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    out.push_str("SEQ")
+}
+
+priv fn norm_spec_outcome_rhs_key(ast: taut_syntax.Ast, rhs_id: u32, mut out: std.bytes.Bytes) {
+    let rid = unwrap_norm_expr(ast, rhs_id)
+    if rid == taut_syntax.NO_ID { out.push_str("NONE"); return }
+    match ast.exprs[rid.to_u64()].kind {
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            out.push_str("IF(")
+            norm_expr_key(ast, cond, mut out)
+            out.push_byte(44u8)
+            norm_spec_outcome_rhs_key(ast, then_blk, mut out)
+            out.push_byte(44u8)
+            norm_spec_outcome_rhs_key(ast, else_expr, mut out)
+            out.push_byte(41u8)
+        },
+        taut_syntax.ExprKind.Call { callee, args, .. } => {
+            let cid = unwrap_norm_expr(ast, callee)
+            let cname = match ast.exprs[cid.to_u64()].kind {
+                taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name.clone(),
+                taut_syntax.ExprKind.PathExpr { path } => ast.path_str(path),
+                _ => "",
+            }
+            if (cname == "Fail" || cname == "Outcome.Fail") && args.len == 1u32 {
+                out.push_str("FAIL(")
+                norm_expr_key(ast, ast.call_args[args.start.to_u64()].value, mut out)
+                out.push_byte(41u8)
+            } else if (cname == "Ok" || cname == "Outcome.Ok") && args.len == 1u32 {
+                out.push_str("OK(")
+                norm_expr_key(ast, ast.call_args[args.start.to_u64()].value, mut out)
+                out.push_byte(41u8)
+            } else {
+                out.push_str("OTHER")
+            }
+        },
+        _ => out.push_str("OTHER"),
+    }
+}
+
+pub fn check_spec_mirrors_body(ast: taut_syntax.Ast, fn_decl: taut_syntax.FnDecl) -> SpecMirrorsBodyReport {
+    let body_b = std.bytes.Bytes.new()
+    norm_outcome_body_key(ast, fn_decl.body, mut body_b)
+    let body_key = try { std.bytes.Bytes.into_str(move body_b)? } catch { std.Malformed { .. } => "" }
+
+    let matching: Vec<u32> = Vec.new()
+    let has_indep = false
+    let ei: u32 = 0u32
+    while ei < fn_decl.ens_clauses.len {
+        let e_id = unwrap_norm_expr(ast, ast.id_pool[(fn_decl.ens_clauses.start + ei).to_u64()])
+        let is_match = false
+        match ast.exprs[e_id.to_u64()].kind {
+            taut_syntax.ExprKind.Binary { op, left, right } => {
+                if op is taut_syntax.BinOp.Eq {
+                    let lid = unwrap_norm_expr(ast, left)
+                    let is_outcome_lhs = match ast.exprs[lid.to_u64()].kind {
+                        taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name == "outcome",
+                        _ => false,
+                    }
+                    if is_outcome_lhs {
+                        let rb = std.bytes.Bytes.new()
+                        norm_spec_outcome_rhs_key(ast, right, mut rb)
+                        let rhs_key = try { std.bytes.Bytes.into_str(move rb)? } catch { std.Malformed { .. } => "" }
+                        if rhs_key == body_key && body_key != "SEQ" && body_key.len() > 0u64 {
+                            is_match = true
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+        if is_match {
+            matching.push(ei)
+        } else {
+            has_indep = true
+        }
+        ei = ei + 1u32
+    }
+    SpecMirrorsBodyReport {
+        mirrors_body: matching.len() > 0u64,
+        matching_ensures_indices: matching,
+        has_independent_ensures: has_indep,
+    }
+}
+
+// ============================================================================
+// Canonical JSON Verification Report Serializer
+// ============================================================================
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: view str) {
+    out.push_byte(34u8)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else { out.push_byte(b) }
+        i = i + 1u64
+    }
+    out.push_byte(34u8)
+}
+
+priv fn push_json_u64(mut out: std.bytes.Bytes, v: u64) {
+    out.push_str("${v}")
+}
+
+priv fn push_json_str_vec(mut out: std.bytes.Bytes, xs: [str]) {
+    out.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_str(mut out, xs[i])
+        i = i + 1u64
+    }
+    out.push_byte(93u8)
+}
+
+pub fn dump_verify_report_json(report: ModuleVerifyReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"module\":")
+    push_json_str(mut out, report.module_name)
+    out.push_str(",\"level\":")
+    push_json_str(mut out, report.level)
+    out.push_str(",\"allProved\":")
+    out.push_str(if report.all_proved { "true" } else { "false" })
+    out.push_str(",\"z3Version\":")
+    push_json_str(mut out, report.z3_version)
+    out.push_str(",\"totalDurationMs\":")
+    push_json_u64(mut out, report.total_duration_ms)
+    out.push_str(",\"functions\":[")
+    let fi: u64 = 0u64
+    while fi < report.functions.len() {
+        if fi > 0u64 { out.push_byte(44u8) }
+        let fr = report.functions[fi]
+        out.push_str("{\"fnName\":")
+        push_json_str(mut out, fr.fn_name)
+        out.push_str(",\"status\":")
+        push_json_str(mut out, EvidenceStatus.as_str(fr.status))
+        out.push_str(",\"vacuity\":{\"passed\":")
+        out.push_str(if fr.vacuity.passed { "true" } else { "false" })
+        out.push_str("},\"okReachable\":{\"passed\":")
+        out.push_str(if fr.ok_reachable.passed { "true" } else { "false" })
+        out.push_str("},\"determinacy\":{\"status\":")
+        push_json_str(mut out, DeterminacyStatus.as_str(fr.determinacy.status))
+        out.push_str(",\"differences\":")
+        push_json_str_vec(mut out, fr.determinacy.differences.view_of())
+        out.push_str("},\"specMirrorsBody\":{\"mirrorsBody\":")
+        out.push_str(if fr.spec_mirrors_body.mirrors_body { "true" } else { "false" })
+        out.push_str(",\"hasIndependentEnsures\":")
+        out.push_str(if fr.spec_mirrors_body.has_independent_ensures { "true" } else { "false" })
+        out.push_str("},\"assumedDeps\":")
+        push_json_str_vec(mut out, fr.assumed_deps.view_of())
+        out.push_str(",\"unverifiedDeps\":")
+        push_json_str_vec(mut out, fr.unverified_deps.view_of())
+        out.push_str(",\"modularSpecGaps\":")
+        push_json_str_vec(mut out, fr.modular_spec_gaps.view_of())
+        out.push_str(",\"vcs\":[")
+        let vi: u64 = 0u64
+        while vi < fr.vcs.len() {
+            if vi > 0u64 { out.push_byte(44u8) }
+            let vc = fr.vcs[vi]
+            out.push_str("{\"id\":")
+            push_json_str(mut out, vc.id)
+            out.push_str(",\"kind\":")
+            push_json_str(mut out, VcKind.as_str(vc.kind))
+            out.push_str(",\"passed\":")
+            out.push_str(if vc.passed { "true" } else { "false" })
+            out.push_str(",\"dischargedBy\":")
+            push_json_str(mut out, vc.discharged_by)
+            out.push_str(",\"durationMs\":")
+            push_json_u64(mut out, vc.duration_ms)
+            out.push_str(",\"modularSpecGap\":")
+            out.push_str(if vc.modular_spec_gap { "true" } else { "false" })
+            out.push_byte(125u8)
+            vi = vi + 1u64
+        }
+        out.push_str("]}")
+        fi = fi + 1u64
+    }
+    out.push_str("]}")
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{}" }
+}

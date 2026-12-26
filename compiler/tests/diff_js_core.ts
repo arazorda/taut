@@ -1015,7 +1015,7 @@ pub fn run(x: Int) -> Int = {
       id: "tco/sum-50000-while-true",
       group: "tco",
       src: `module Tco.Sum
-level L3
+level L1
 realm shared
 
 pub fn sum_to(n: Int, acc: Int) -> Int = {
@@ -1039,7 +1039,7 @@ pub fn sum_to(n: Int, acc: Int) -> Int = {
       id: "tco/closure-capture-in-tail-loop-50000",
       group: "tco",
       src: `module Tco.Cap
-level L3
+level L1
 realm shared
 
 pub fn apply_fn(f: fn(Int) -> Int, x: Int) -> Int = { f(x) }
@@ -1075,7 +1075,7 @@ pub fn run(n: Int) -> Int = {
       id: "tco/match-and-try-prop-50000",
       group: "tco",
       src: `module Tco.Match
-level L3
+level L1
 realm shared
 
 pub error E =

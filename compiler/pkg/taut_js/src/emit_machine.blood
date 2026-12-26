@@ -1,0 +1,497 @@
+namespace taut_js
+
+// Phase 2 Milestone 2.5 Part A: `pub export machine` ESM codegen (SPEC §5.4).
+// Generates:
+// - Internal `_mach$<mp>$<Name>()` in `_internal/<Mod>.mjs` returning `[initVal, updateFn]`.
+// - Public `export function create<Name>()` and `export const <Name> = Object.freeze({ create: create<Name> })`
+//   in `<Mod>.mjs` with:
+//   - Private internal Taut state inside the store closure (never exposed directly).
+//   - `WeakMap`-cached per-subtree deep-frozen detached snapshots (`getSnapshot()` returns the
+//     bare cached frozen snapshot so `Object.is(s.getSnapshot(), s.getSnapshot()) === true` and
+//     unchanged subtrees preserve `Object.is` identity across state transitions).
+//   - `getServerSnapshot()` returning the deep-frozen initial snapshot for SSR.
+//   - `dispatch(rawMsg)` validating `rawMsg` via `FacadeGen` ingress, serializing re-entrant
+//     dispatches via a FIFO queue, deep-freezing returned commands, and notifying subscribers
+//     strictly when state changed.
+//   - `subscribe(listener)` returning an idempotent `unsubscribe()`.
+
+fn is_machine_init_pair(
+    env: taut_typecheck.TypeEnv,
+    init_expr_ty: taut_typecheck.TypeId,
+    state_ty: taut_typecheck.TypeId,
+) -> bool {
+    if init_expr_ty.raw == taut_typecheck.NO_TYPE {
+        return false
+    }
+    let eff: taut_typecheck.TypeId = match env.pool.kind(init_expr_ty) {
+        taut_typecheck.TypeKind.Fn { ret, .. } => ret,
+        _ => init_expr_ty,
+    }
+    if eff.raw == taut_typecheck.NO_TYPE || taut_typecheck.type_eq_strict(env.pool, eff, state_ty) {
+        return false
+    }
+    match env.pool.kind(eff) {
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            elems.len == 2u32
+                && taut_typecheck.type_eq_strict(env.pool, env.pool.id_at(elems, 0u32), state_ty)
+                && (env.pool.kind(env.pool.id_at(elems, 1u32)) is taut_typecheck.TypeKind.Array { .. })
+        }
+        _ => false,
+    }
+}
+
+/// Emits `export function _mach$<mprefix>$<Name>() { ... }` into the internal module context.
+/// Returns `(helper_sym, init_is_pair)`.
+pub fn emit_machine_internal_init(
+    mut ctx: JsEmitCtx,
+    minfo: view taut_typecheck.MachineInfo,
+    mprefix: view str,
+) -> (str, bool) {
+    let sym: str = "_mach$$${mprefix}$$${minfo.name}"
+    let init_ty: taut_typecheck.TypeId = {
+        let t = ctx.expr_ty(minfo.init_expr)
+        if t.raw != taut_typecheck.NO_TYPE {
+            t
+        } else {
+            let h = emit_expr_ty_hint(ctx, minfo.init_expr)
+            if h.raw != taut_typecheck.NO_TYPE {
+                h
+            } else if minfo.init_expr != taut_syntax.NO_ID && minfo.init_expr.to_u64() < ctx.ast.exprs.len() {
+                match ctx.ast.exprs[minfo.init_expr.to_u64()].kind {
+                    taut_syntax.ExprKind.PathExpr { path } => {
+                        let (pre, last) = path_parts(ctx.ast, path)
+                        match lookup_fn_info(ctx, pre, last) {
+                            .Some(fi) => ctx.type_env.fns[fi.to_u64()].ret_type,
+                            .None => js_no_type(),
+                        }
+                    }
+                    _ => js_no_type(),
+                }
+            } else {
+                js_no_type()
+            }
+        }
+    }
+    let init_is_pair: bool = is_machine_init_pair(ctx.type_env, init_ty, minfo.state_ty)
+
+    let saved_p = clone_bytes(ctx.pending_stmts)
+    let saved_ic = ctx.in_contract
+    let saved_cm = ctx.contract_mode
+    ctx.pending_stmts = std.bytes.Bytes.new()
+    ctx.in_contract = false
+    ctx.contract_mode = false
+
+    let init_js: str = capture_expr_js(mut ctx, minfo.init_expr)
+    let init_p: str = bytes_to_str_lossy(ctx.pending_stmts)
+    ctx.pending_stmts = std.bytes.Bytes.new()
+
+    let upd_js: str = capture_expr_js(mut ctx, minfo.update_expr)
+    let upd_p: str = bytes_to_str_lossy(ctx.pending_stmts)
+
+    ctx.pending_stmts = move saved_p
+    ctx.in_contract = saved_ic
+    ctx.contract_mode = saved_cm
+
+    ctx.emit_str("export function ${sym}() {\n")
+    if !init_p.is_empty() { ctx.emit_str(init_p) }
+    ctx.emit_str("  const _iv = ${init_js};\n")
+    if !upd_p.is_empty() { ctx.emit_str(upd_p) }
+    ctx.emit_str("  const _uf = ${upd_js};\n")
+    ctx.emit_str("  return [typeof _iv === \"function\" ? _iv() : _iv, _uf];\n")
+    ctx.emit_str("}\n")
+    (sym, init_is_pair)
+}
+
+fn ensure_snap_fn(
+    mut fg: FacadeGen,
+    env: taut_typecheck.TypeEnv,
+    ty: taut_typecheck.TypeId,
+    mut snap_gen: std.Set<str>,
+    mut snap_fns: Vec<str>,
+) -> str {
+    let rty = fg_unwrap_rep_ty(env, fg.pool, ty)
+    if rty.raw == taut_typecheck.NO_TYPE {
+        return ""
+    }
+    match fg.pool.kind(rty) {
+        taut_typecheck.TypeKind.Struct { def, .. } => {
+            let si_opt = env.struct_by_def.get_view(def.raw)
+            let si: u64 = match si_opt {
+                .Some(i) => i.to_owned().to_u64(),
+                .None => return "",
+            }
+            let key = "SnapS:${fg_ty_key(fg, env, rty)}"
+            let id = fg.ty_key_id(key)
+            let fn_nm = "_snap$$${fg.helper_ns}$$S$$${id}"
+            if snap_gen.contains(key) { return fn_nm }
+            snap_gen.insert(key)
+
+            let s = env.structs[si]
+            let arg_tys = fg_collect_args(fg.pool, rty)
+            let cls = "_SnapS$$${fg.helper_ns}$$${id}"
+            let has_then: bool = false
+            let b = std.bytes.Bytes.new()
+            b.push_str("class ${cls} {\n  constructor(")
+            let fi: u64 = 0u64
+            while fi < s.field_names.len() {
+                if fi > 0u64 { b.push_str(", ") }
+                if s.field_names[fi] == "then" { has_then = true }
+                b.push_str("_f${fi}")
+                fi = fi + 1u64
+            }
+            b.push_str(") {\n")
+            fi = 0u64
+            while fi < s.field_names.len() {
+                b.push_str(fg_assign_own_prop(s.field_names[fi], "_f${fi}", "    ", false))
+                fi = fi + 1u64
+            }
+            b.push_str("  }\n}\n")
+            b.push_str(fg_freeze_proto(cls, has_then))
+            b.push_str("function ${fn_nm}(v, _wm) {\n")
+            b.push_str("  if (v !== null && typeof v === \"object\") { const _h = _wm.get(v); if (_h !== undefined) return _h; }\n")
+            b.push_str("  const _out = Object.freeze(new ${cls}(")
+            fi = 0u64
+            while fi < s.field_names.len() {
+                if fi > 0u64 { b.push_str(", ") }
+                let mf = mangle_js_field(s.field_names[fi])
+                let fty = fg_subst_ty_rec(mut fg.pool, s.field_types[fi], s.type_params.view_of(), arg_tys.view_of(), 0u32)
+                let fexpr = fg_prop_access("v", mf)
+                b.push_str(emit_snap_expr(mut fg, env, fty, fexpr, mut snap_gen, mut snap_fns))
+                fi = fi + 1u64
+            }
+            b.push_str("));\n")
+            b.push_str("  if (v !== null && typeof v === \"object\") _wm.set(v, _out);\n")
+            b.push_str("  return _out;\n}\n")
+            snap_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+            fn_nm
+        }
+        taut_typecheck.TypeKind.Record { fields } => {
+            let key = "SnapRec:${fg_ty_key(fg, env, rty)}"
+            let id = fg.ty_key_id(key)
+            let fn_nm = "_snap$$${fg.helper_ns}$$R$$${id}"
+            if snap_gen.contains(key) { return fn_nm }
+            snap_gen.insert(key)
+
+            let cls = "_SnapR$$${fg.helper_ns}$$${id}"
+            let has_then: bool = false
+            let b = std.bytes.Bytes.new()
+            b.push_str("class ${cls} {\n  constructor(")
+            let fi: u32 = 0u32
+            while fi < fields.len {
+                if fi > 0u32 { b.push_str(", ") }
+                let f = fg.pool.field_at(fields, fi)
+                if env.interner.resolve(f.name) == "then" { has_then = true }
+                b.push_str("_f${fi}")
+                fi = fi + 1u32
+            }
+            b.push_str(") {\n")
+            fi = 0u32
+            while fi < fields.len {
+                let f = fg.pool.field_at(fields, fi)
+                b.push_str(fg_assign_own_prop(env.interner.resolve(f.name), "_f${fi}", "    ", false))
+                fi = fi + 1u32
+            }
+            b.push_str("  }\n}\n")
+            b.push_str(fg_freeze_proto(cls, has_then))
+            b.push_str("function ${fn_nm}(v, _wm) {\n")
+            b.push_str("  if (v !== null && typeof v === \"object\") { const _h = _wm.get(v); if (_h !== undefined) return _h; }\n")
+            b.push_str("  const _out = Object.freeze(new ${cls}(")
+            fi = 0u32
+            while fi < fields.len {
+                if fi > 0u32 { b.push_str(", ") }
+                let f = fg.pool.field_at(fields, fi)
+                let mf = mangle_js_field(env.interner.resolve(f.name))
+                let fexpr = fg_prop_access("v", mf)
+                b.push_str(emit_snap_expr(mut fg, env, f.ty, fexpr, mut snap_gen, mut snap_fns))
+                fi = fi + 1u32
+            }
+            b.push_str("));\n")
+            b.push_str("  if (v !== null && typeof v === \"object\") _wm.set(v, _out);\n")
+            b.push_str("  return _out;\n}\n")
+            snap_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+            fn_nm
+        }
+        taut_typecheck.TypeKind.Array { elem } => {
+            let key = "SnapArr:${fg_ty_key(fg, env, rty)}"
+            let id = fg.ty_key_id(key)
+            let fn_nm = "_snap$$${fg.helper_ns}$$A$$${id}"
+            if snap_gen.contains(key) { return fn_nm }
+            snap_gen.insert(key)
+
+            let elem_expr = emit_snap_expr(mut fg, env, elem, "v[_i]", mut snap_gen, mut snap_fns)
+            let b = std.bytes.Bytes.new()
+            b.push_str("function ${fn_nm}(v, _wm) {\n")
+            b.push_str("  if (v !== null && typeof v === \"object\") { const _h = _wm.get(v); if (_h !== undefined) return _h; }\n")
+            b.push_str("  const _out = [];\n")
+            b.push_str("  for (let _i = 0, _n = v.length; _i < _n; _i++) _out.push(${elem_expr});\n")
+            b.push_str("  Object.freeze(_out);\n")
+            b.push_str("  if (v !== null && typeof v === \"object\") _wm.set(v, _out);\n")
+            b.push_str("  return _out;\n}\n")
+            snap_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+            fn_nm
+        }
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            let key = "SnapTup:${fg_ty_key(fg, env, rty)}"
+            let id = fg.ty_key_id(key)
+            let fn_nm = "_snap$$${fg.helper_ns}$$T$$${id}"
+            if snap_gen.contains(key) { return fn_nm }
+            snap_gen.insert(key)
+
+            let b = std.bytes.Bytes.new()
+            b.push_str("function ${fn_nm}(v, _wm) {\n")
+            b.push_str("  if (v !== null && typeof v === \"object\") { const _h = _wm.get(v); if (_h !== undefined) return _h; }\n")
+            b.push_str("  const _out = Object.freeze([")
+            let i: u32 = 0u32
+            while i < elems.len {
+                if i > 0u32 { b.push_str(", ") }
+                b.push_str(emit_snap_expr(mut fg, env, fg.pool.id_at(elems, i), "v[${i}]", mut snap_gen, mut snap_fns))
+                i = i + 1u32
+            }
+            b.push_str("]);\n")
+            b.push_str("  if (v !== null && typeof v === \"object\") _wm.set(v, _out);\n")
+            b.push_str("  return _out;\n}\n")
+            snap_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+            fn_nm
+        }
+        taut_typecheck.TypeKind.Adt { def, .. } => {
+            let ai: u64 = match fg_find_adt_idx(env, def) {
+                .Some(i) => i,
+                .None => return "",
+            }
+            let a = env.adts[ai]
+            let all_nullary: bool = true
+            let ki: u64 = 0u64
+            while ki < a.variants.len() {
+                if a.variants[ki].is_tuple || a.variants[ki].is_record {
+                    all_nullary = false
+                    break
+                }
+                ki = ki + 1u64
+            }
+            if all_nullary {
+                return ""
+            }
+            let key = "SnapAdt:${fg_ty_key(fg, env, rty)}"
+            let id = fg.ty_key_id(key)
+            let fn_nm = "_snap$$${fg.helper_ns}$$D$$${id}"
+            if snap_gen.contains(key) { return fn_nm }
+            snap_gen.insert(key)
+
+            let arg_tys = fg_collect_args(fg.pool, rty)
+            let mn = mod_name_of_idx(env, a.mod_idx)
+            let mp = mangle_mod_prefix(mn)
+            let b = std.bytes.Bytes.new()
+            let pre_classes = std.bytes.Bytes.new()
+            b.push_str("function ${fn_nm}(v, _wm) {\n")
+            b.push_str("  if (v !== null && typeof v === \"object\") { const _h = _wm.get(v); if (_h !== undefined) return _h; }\n")
+            let vi: u64 = 0u64
+            while vi < a.variants.len() {
+                let v = a.variants[vi]
+                if !v.is_tuple && !v.is_record {
+                    let vsym = if a.mod_idx == fg.mod_idx { "_V$$${mp}$$${a.name}$$${v.name}" } else { "_M$$${mp}._V$$${mp}$$${a.name}$$${v.name}" }
+                    b.push_str("  if (v === ${vsym}) return Object.freeze(new _TagObj(${fg_json_str(v.name)}));\n")
+                } else if v.is_tuple {
+                    let cls = if a.mod_idx == fg.mod_idx { "_A$$${mp}$$${a.name}$$${v.name}" } else { "_M$$${mp}._A$$${mp}$$${a.name}$$${v.name}" }
+                    b.push_str("  if (v instanceof ${cls}) {\n")
+                    if v.tuple_types.len() == 1u64 {
+                        let vt = fg_subst_ty_rec(mut fg.pool, v.tuple_types[0], a.type_params.view_of(), arg_tys.view_of(), 0u32)
+                        let ve = emit_snap_expr(mut fg, env, vt, "v._0", mut snap_gen, mut snap_fns)
+                        b.push_str("    const _out = Object.freeze(new _TagValObj(${fg_json_str(v.name)}, ${ve}));\n")
+                    } else {
+                        b.push_str("    const _out = Object.freeze(new _TagValsObj(${fg_json_str(v.name)}, Object.freeze([")
+                        let ti: u64 = 0u64
+                        while ti < v.tuple_types.len() {
+                            if ti > 0u64 { b.push_str(", ") }
+                            let vt = fg_subst_ty_rec(mut fg.pool, v.tuple_types[ti], a.type_params.view_of(), arg_tys.view_of(), 0u32)
+                            b.push_str(emit_snap_expr(mut fg, env, vt, "v._${ti}", mut snap_gen, mut snap_fns))
+                            ti = ti + 1u64
+                        }
+                        b.push_str("])));\n")
+                    }
+                    b.push_str("    _wm.set(v, _out); return _out;\n  }\n")
+                } else {
+                    let cls = if a.mod_idx == fg.mod_idx { "_A$$${mp}$$${a.name}$$${v.name}" } else { "_M$$${mp}._A$$${mp}$$${a.name}$$${v.name}" }
+                    let rcls = "_SnapAR$$${fg.helper_ns}$$${id}$$${vi}"
+                    let has_then: bool = false
+                    pre_classes.push_str("class ${rcls} {\n  constructor(_tag")
+                    let fi: u64 = 0u64
+                    while fi < v.field_names.len() {
+                        if v.field_names[fi] == "then" { has_then = true }
+                        pre_classes.push_str(", _f${fi}")
+                        fi = fi + 1u64
+                    }
+                    pre_classes.push_str(") {\n    this.tag = _tag;\n")
+                    fi = 0u64
+                    while fi < v.field_names.len() {
+                        let wk = if v.field_names[fi] == "tag" { "$$tag" } else { v.field_names[fi] }
+                        pre_classes.push_str(fg_assign_own_prop(wk, "_f${fi}", "    ", false))
+                        fi = fi + 1u64
+                    }
+                    pre_classes.push_str("  }\n}\n")
+                    pre_classes.push_str(fg_freeze_proto(rcls, has_then))
+
+                    b.push_str("  if (v instanceof ${cls}) {\n")
+                    b.push_str("    const _out = Object.freeze(new ${rcls}(${fg_json_str(v.name)}")
+                    fi = 0u64
+                    while fi < v.field_names.len() {
+                        let mf = mangle_js_field(v.field_names[fi])
+                        let fty = fg_subst_ty_rec(mut fg.pool, v.field_types[fi], a.type_params.view_of(), arg_tys.view_of(), 0u32)
+                        b.push_str(", ")
+                        b.push_str(emit_snap_expr(mut fg, env, fty, fg_prop_access("v", mf), mut snap_gen, mut snap_fns))
+                        fi = fi + 1u64
+                    }
+                    b.push_str("));\n    _wm.set(v, _out); return _out;\n  }\n")
+                }
+                vi = vi + 1u64
+            }
+            b.push_str("  return v;\n}\n")
+            let full = std.bytes.Bytes.with_capacity(pre_classes.len() + b.len())
+            full.push_bytes(pre_classes.view_of())
+            full.push_bytes(b.view_of())
+            snap_fns.push(try { std.bytes.Bytes.into_str(move full)? } catch { _ => "" })
+            fn_nm
+        }
+        _ => "",
+    }
+}
+
+fn emit_snap_expr(
+    mut fg: FacadeGen,
+    env: taut_typecheck.TypeEnv,
+    ty: taut_typecheck.TypeId,
+    var_js: view str,
+    mut snap_gen: std.Set<str>,
+    mut snap_fns: Vec<str>,
+) -> str {
+    let fn_nm = ensure_snap_fn(mut fg, env, ty, mut snap_gen, mut snap_fns)
+    if !fn_nm.is_empty() {
+        return "${fn_nm}(${var_js}, _wm)"
+    }
+    fg_emit_egress_call(mut fg, env, ty, var_js)
+}
+
+/// Emits public factory `create<Name>()` and `export const <Name> = Object.freeze({ create: create<Name> });`
+/// into the public facade `<Mod>.mjs`. Returns the 0-based line number of `export function create<Name>`.
+pub fn emit_machine_facade(
+    mut ctx: JsEmitCtx,
+    minfo: view taut_typecheck.MachineInfo,
+    mprefix: view str,
+    mach_sym: view str,
+    init_is_pair: bool,
+) -> u32 {
+    let fg: FacadeGen = FacadeGen.new(ctx.type_env, ctx.mod_name, mprefix, "mach$$${minfo.name}", ctx.mod_idx, ctx.runtime_check_specs)
+    let needs_budget = fg_needs_budget(ctx.type_env, minfo.msg_ty, 0u32)
+    let budget_js: view str = if needs_budget { "_b" } else { "null" }
+
+    let msg_in_call = fg_emit_ingress_call(mut fg, ctx.type_env, minfo.msg_ty, "rawMsg", "0", budget_js, "false")
+    let msg_fail_gd = fg_ingress_fail_guard(ctx.type_env, fg.pool, minfo.msg_ty, "_d")
+
+    let snap_gen: std.Set<str> = std.Set.new()
+    let snap_fns: Vec<str> = Vec.new()
+    let state_snap_expr = emit_snap_expr(mut fg, ctx.type_env, minfo.state_ty, "_state", mut snap_gen, mut snap_fns)
+
+    let arr_cmd_ty = fg.pool.mk_array(minfo.cmd_ty)
+    let cmd_eg_expr = fg_emit_egress_call(mut fg, ctx.type_env, arr_cmd_ty, "_rawCmds")
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("export function create${minfo.name}() {\n")
+    b.push_str("  const _initPair = ${mach_sym}();\n")
+    b.push_str("  const _update = _initPair[1];\n")
+    b.push_str("  const _wm = new WeakMap();\n")
+    if init_is_pair {
+        b.push_str("  let _state = _initPair[0][0];\n")
+    } else {
+        b.push_str("  let _state = _initPair[0];\n")
+    }
+    b.push_str("  const _serverSnap = ${state_snap_expr};\n")
+    b.push_str("  let _curSnap = _serverSnap;\n")
+    b.push_str("  const _subs = new Set();\n")
+    b.push_str("  const _queue = [];\n")
+    b.push_str("  let _dispatching = false;\n")
+    b.push_str("  function _notify() {\n")
+    b.push_str("    const _arr = Array.from(_subs);\n")
+    b.push_str("    for (let _i = 0; _i < _arr.length; _i++) {\n")
+    b.push_str("      if (_subs.has(_arr[_i])) _arr[_i]();\n")
+    b.push_str("    }\n")
+    b.push_str("  }\n")
+    b.push_str("  function _apply(_msg) {\n")
+    b.push_str("    const _step = _update(_state, _msg);\n")
+    b.push_str("    const _nextState = _step[0];\n")
+    b.push_str("    const _rawCmds = _step[1];\n")
+    b.push_str("    const _changed = _nextState !== _state && !_tautEq(_nextState, _state);\n")
+    b.push_str("    if (_changed) {\n")
+    b.push_str("      _state = _nextState;\n")
+    b.push_str("      _curSnap = ${state_snap_expr};\n")
+    b.push_str("    }\n")
+    b.push_str("    const _cmds = ${cmd_eg_expr};\n")
+    b.push_str("    if (_changed) _notify();\n")
+    b.push_str("    return _cmds;\n")
+    b.push_str("  }\n")
+    b.push_str("  function getSnapshot() { return _curSnap; }\n")
+    b.push_str("  function getServerSnapshot() { return _serverSnap; }\n")
+    b.push_str("  function subscribe(listener) {\n")
+    b.push_str("    if (typeof listener !== \"function\") throw new TypeError(\"subscribe listener must be a function\");\n")
+    b.push_str("    _subs.add(listener);\n")
+    b.push_str("    let _active = true;\n")
+    b.push_str("    return function unsubscribe() { if (_active) { _active = false; _subs.delete(listener); } };\n")
+    b.push_str("  }\n")
+    b.push_str("  function dispatch(rawMsg) {\n")
+    b.push_str("    let _msg;\n")
+    b.push_str("    try {\n")
+    if needs_budget {
+        b.push_str("      const _b = new _Budget();\n")
+    }
+    b.push_str("      const _d = ${msg_in_call};\n")
+    b.push_str("      if (${msg_fail_gd}) return _toBndErr(_d.root(\"msg\"));\n")
+    b.push_str("      _msg = _d;\n")
+    b.push_str("    } catch {\n")
+    b.push_str("      return _toBndErr(_bfType(\"valid input\", false));\n")
+    b.push_str("    }\n")
+    b.push_str("    if (_dispatching) {\n")
+    b.push_str("      _queue.push(_msg);\n")
+    b.push_str("      return Object.freeze(new _Ok(Object.freeze({ state: _curSnap, commands: Object.freeze([]) })));\n")
+    b.push_str("    }\n")
+    b.push_str("    _dispatching = true;\n")
+    b.push_str("    let _allCmds;\n")
+    b.push_str("    try {\n")
+    b.push_str("      const _firstCmds = _apply(_msg);\n")
+    b.push_str("      if (_queue.length === 0) {\n")
+    b.push_str("        _allCmds = _firstCmds;\n")
+    b.push_str("      } else {\n")
+    b.push_str("        const _merged = [];\n")
+    b.push_str("        for (let _i = 0; _i < _firstCmds.length; _i++) _merged.push(_firstCmds[_i]);\n")
+    b.push_str("        while (_queue.length > 0) {\n")
+    b.push_str("          const _nc = _apply(_queue.shift());\n")
+    b.push_str("          for (let _j = 0; _j < _nc.length; _j++) _merged.push(_nc[_j]);\n")
+    b.push_str("        }\n")
+    b.push_str("        _allCmds = Object.freeze(_merged);\n")
+    b.push_str("      }\n")
+    b.push_str("    } finally {\n")
+    b.push_str("      _dispatching = false;\n")
+    b.push_str("      _queue.length = 0;\n")
+    b.push_str("    }\n")
+    b.push_str("    return Object.freeze(new _Ok(Object.freeze({ state: _curSnap, commands: _allCmds })));\n")
+    b.push_str("  }\n")
+    b.push_str("  return Object.freeze({ getSnapshot, getServerSnapshot, dispatch, subscribe });\n")
+    b.push_str("}\n")
+    b.push_str("export const ${minfo.name} = Object.freeze({ create: create${minfo.name} });\n\n")
+
+    let ii: u64 = 0u64
+    while ii < fg.ingress_fns.len() {
+        ctx.emit_str(fg.ingress_fns[ii])
+        ii = ii + 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < fg.egress_fns.len() {
+        ctx.emit_str(fg.egress_fns[ei])
+        ei = ei + 1u64
+    }
+    let si: u64 = 0u64
+    while si < snap_fns.len() {
+        ctx.emit_str(snap_fns[si])
+        si = si + 1u64
+    }
+    let export_line: u32 = count_newlines_u32(ctx.out.view_of())
+    ctx.out.push_bytes(b.view_of())
+    export_line
+}

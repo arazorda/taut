@@ -47,6 +47,7 @@ const ledgerBatchSrc = `${ledgerSrc}
 fn bench_loop(n: Int, from: Account, to: Account, amount: Usd) -> (Account, Account)
   fails TransferError
   uses {}
+  decreases n
 = {
   if n == 0 {
     (from, to)
@@ -71,6 +72,7 @@ const inventoryBatchSrc = `${inventorySrc}
 fn bench_loop(n: Int, row: StockRow, qty: Units) -> StockRow
   fails ReserveError
   uses {}
+  decreases n
 = {
   if n == 0 {
     row
@@ -93,6 +95,7 @@ const invoiceBatchSrc = `${invoiceSrc}
 
 fn bench_loop(n: Int, items: Array(LineItem), tax_rate: TaxRate, acc: InvoiceTotals) -> InvoiceTotals
   uses {}
+  decreases n
 = {
   if n == 0 {
     acc

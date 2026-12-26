@@ -263,3 +263,528 @@ test "octagon_cross_check_against_z3" {
         Z3Session.close(move sess)
     }
 }
+
+// ============================================================================
+// Phase 2 Milestone 2.3 verification tests: 3 Phase 0B cores + adversarial
+// ============================================================================
+
+fn read_phase0b_core(name: view str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("../phase0/0b-verify/cores/${name}")?
+}
+
+test "verify_phase0b_ledger_core_proved" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let src = read_phase0b_core("ledger.tt")?
+        let mrep = verify_source("src/Billing/Ledger.tt", src, VerifyOptions.default())?
+        let js = dump_verify_report_json(mrep)
+        assert js.contains("\"module\":\"Billing.Ledger\"")
+        assert mrep.functions.len() == 1u64
+        let fr = mrep.functions[0u64]
+        assert fr.fn_name == "transfer"
+        assert fr.status is EvidenceStatus.Proved
+        assert mrep.all_proved
+        assert fr.vacuity.passed
+        assert fr.ok_reachable.passed
+        assert fr.determinacy.status is DeterminacyStatus.Complete
+        assert fr.spec_mirrors_body.mirrors_body
+        assert fr.spec_mirrors_body.has_independent_ensures
+        assert fr.spec_mirrors_body.matching_ensures_indices.len() == 1u64
+        assert fr.spec_mirrors_body.matching_ensures_indices[0u64] == 0u32
+    }
+}
+
+test "verify_phase0b_inventory_core_proved" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let src = read_phase0b_core("inventory.tt")?
+        let mrep = verify_source("src/Inventory/Reserve.tt", src, VerifyOptions.default())?
+        let js = dump_verify_report_json(mrep)
+        assert js.contains("\"module\":\"Inventory.Reserve\"")
+        assert mrep.functions.len() == 1u64
+        let fr = mrep.functions[0u64]
+        assert fr.fn_name == "reserve"
+        assert fr.status is EvidenceStatus.Proved
+        assert mrep.all_proved
+        assert fr.vacuity.passed
+        assert fr.ok_reachable.passed
+        assert fr.determinacy.status is DeterminacyStatus.Complete
+        assert fr.spec_mirrors_body.mirrors_body
+        assert fr.spec_mirrors_body.has_independent_ensures
+        assert fr.spec_mirrors_body.matching_ensures_indices.len() == 1u64
+        assert fr.spec_mirrors_body.matching_ensures_indices[0u64] == 0u32
+    }
+}
+
+test "verify_phase0b_invoice_core_proved" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let src = read_phase0b_core("invoice.tt")?
+        let mrep = verify_source("src/Billing/Invoice.tt", src, VerifyOptions.default())?
+        let js = dump_verify_report_json(mrep)
+        assert js.contains("\"module\":\"Billing.Invoice\"")
+        assert mrep.functions.len() == 1u64
+        let fr = mrep.functions[0u64]
+        assert fr.fn_name == "compute_totals"
+        assert fr.status is EvidenceStatus.Proved
+        assert mrep.all_proved
+        assert fr.vacuity.passed
+        assert fr.ok_reachable.passed
+        assert fr.determinacy.status is DeterminacyStatus.Complete
+    }
+}
+
+test "verify_adversarial_mutants_refuted" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        // 1. Transfer overflow mutant (missing `to.balance > Usd.max - amount` guard)
+        let mut_ledger = r#"module Billing.LedgerMut
+level L3
+realm shared
+
+import Core.Text
+
+pub domain Usd = Decimal53(2) in 0.00d..=100_000_000_000.00d
+
+pub opaque type AccountId = Text
+  invariant !Text.is_empty(self)
+
+pub struct Account {
+  id: AccountId,
+  balance: Usd,
+  frozen: Bool,
+}
+
+pub error TransferError =
+  | SameAccount
+  | AccountFrozen { id: AccountId }
+  | InsufficientFunds { available: Usd, requested: Usd }
+
+pub fn transfer(from: Account, to: Account, amount: Usd) -> (Account, Account)
+  fails TransferError
+  uses {}
+  requires amount > 0.00d
+= {
+  if from.id == to.id { fail SameAccount }
+  if from.frozen { fail AccountFrozen { id: from.id } }
+  if to.frozen { fail AccountFrozen { id: to.id } }
+  if from.balance < amount { fail InsufficientFunds { available: from.balance, requested: amount } }
+  (
+    Account { ..from, balance: from.balance - amount },
+    Account { ..to,   balance: to.balance + amount },
+  )
+}
+"#
+        let fr1 = verify_source_fn("src/Billing/LedgerMut.tt", mut_ledger, "transfer", VerifyOptions.default())?
+        assert fr1.status is EvidenceStatus.Refuted
+        let saw_amount = false
+        let i: u64 = 0u64
+        while i < fr1.vcs.len() {
+            let vc = fr1.vcs[i]
+            if !vc.passed && vc.kind is VcKind.DomainBound {
+                if vc.raw_model.contains("p_amount") { saw_amount = true }
+            }
+            i = i + 1u64
+        }
+        assert saw_amount
+
+        // 2. Inventory version-overflow mutant (missing `row.version == Version.max`)
+        let mut_inv = r#"module Inventory.ReserveMut
+level L3
+realm shared
+
+pub domain Units = Int in 0..=1_000_000_000
+pub domain Version = Int in 0..=1_000_000_000_000
+
+pub struct StockRow {
+  available: Units,
+  reserved: Units,
+  version: Version,
+}
+  invariant self.available + self.reserved <= Units.max
+
+pub error ReserveError =
+  | VersionConflict { expected: Version, actual: Version }
+  | InsufficientStock { available: Units, requested: Units }
+
+pub fn reserve(row: StockRow, expected_version: Version, qty: Units) -> StockRow
+  fails ReserveError
+  uses {}
+  requires qty > 0
+= {
+  if row.version != expected_version { fail VersionConflict { expected: expected_version, actual: row.version } }
+  if row.available < qty { fail InsufficientStock { available: row.available, requested: qty } }
+  StockRow {
+    available: row.available - qty,
+    reserved: row.reserved + qty,
+    version: row.version + 1,
+  }
+}
+"#
+        let fr2 = verify_source_fn("src/Inventory/ReserveMut.tt", mut_inv, "reserve", VerifyOptions.default())?
+        assert fr2.status is EvidenceStatus.Refuted
+        let saw_ver_max = false
+        let j: u64 = 0u64
+        while j < fr2.vcs.len() {
+            let vc = fr2.vcs[j]
+            if !vc.passed && vc.kind is VcKind.DomainBound {
+                if vc.raw_model.contains("1000000000000") { saw_ver_max = true }
+            }
+            j = j + 1u64
+        }
+        assert saw_ver_max
+    }
+}
+
+test "verify_anti_gaming_determinacy_vacuity_and_wd" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        // 1. Under-determined deposit (omits `frozen` frame) -> Underdetermined
+        let underdet_src = r#"module AntiGaming.Det
+level L3
+realm shared
+
+pub domain Bal = Int in 0..=1000
+pub struct Acc { balance: Bal, frozen: Bool }
+
+@complete
+pub fn deposit(a: Acc, amt: Bal) -> Acc
+  requires amt > 0
+  requires a.balance <= Bal.max - amt
+  ensures match outcome {
+    Ok(next) => next.balance == a.balance + amt,
+    Fail(_) => false,
+  }
+= Acc { ..a, balance: a.balance + amt }
+"#
+        let fd1 = verify_source_fn("src/AntiGaming/Det.tt", underdet_src, "deposit", VerifyOptions.default())?
+        assert fd1.determinacy.status is DeterminacyStatus.Underdetermined
+        assert fd1.status is EvidenceStatus.Underdetermined
+
+        // 2. Vacuous precondition (`x > 10 && x < 5`) -> Vacuous
+        let vac_src = r#"module AntiGaming.Vac
+level L3
+realm shared
+
+pub fn impossible(x: Int) -> Int
+  requires x > 10
+  requires x < 5
+  ensures match outcome {
+    Ok(r) => r == x + 1,
+    Fail(_) => false,
+  }
+= x + 1
+"#
+        let fv = verify_source_fn("src/AntiGaming/Vac.tt", vac_src, "impossible", VerifyOptions.default())?
+        assert !fv.vacuity.passed
+        assert fv.status is EvidenceStatus.Vacuous
+
+        // 3. ContractWD: `1 / x - 1 / x` is NOT well-defined at x == 0
+        let wd_bad = r#"module AntiGaming.WdBad
+level L3
+realm shared
+
+pub fn tricky(x: Int) -> Int
+  ensures match outcome {
+    Ok(r) => r == 1 / x - 1 / x,
+    Fail(_) => false,
+  }
+= 0
+"#
+        let fwd = verify_source_fn("src/AntiGaming/WdBad.tt", wd_bad, "tricky", VerifyOptions.default())?
+        assert fwd.status is EvidenceStatus.Refuted
+        let saw_wd = false
+        let wi: u64 = 0u64
+        while wi < fwd.vcs.len() {
+            if fwd.vcs[wi].kind is VcKind.ContractWD && !fwd.vcs[wi].passed {
+                saw_wd = true
+                assert (fwd.vcs[wi].model.get_view("p_x") ?? "") == "0"
+            }
+            wi = wi + 1u64
+        }
+        assert saw_wd
+
+        // 4. Guarded ContractWD: `if x == 0 { r == 0 } else { r == 100 / x }` -> Proved
+        let wd_good = r#"module AntiGaming.WdGood
+level L3
+realm shared
+
+pub fn safe_div(x: Int) -> Int
+  ensures match outcome {
+    Ok(r) => if x == 0 { r == 0 } else { r == 100 / x },
+    Fail(_) => false,
+  }
+= if x == 0 { 0 } else { 100 / x }
+"#
+        let fwd_ok = verify_source_fn("src/AntiGaming/WdGood.tt", wd_good, "safe_div", VerifyOptions.default())?
+        assert fwd_ok.status is EvidenceStatus.Proved
+    }
+}
+
+test "verify_arrays_or_pat_opaque_decreases_lemmas_and_assume" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        // 1. Array.push & Array.concat unguarded vs guarded
+        let arr_src = r#"module Verify.Arr
+level L3
+realm shared
+
+import Core.Array
+
+pub fn bad_push(xs: Array(Int), v: Int) -> Array(Int) = Array.push(xs, v)
+pub fn good_push(xs: Array(Int), v: Int) -> Array(Int)
+  requires Array.len(xs) < Array.MAX_LEN
+= Array.push(xs, v)
+pub fn bad_concat(xs: Array(Int), ys: Array(Int)) -> Array(Int) = Array.concat(xs, ys)
+pub fn good_concat(xs: Array(Int), ys: Array(Int)) -> Array(Int)
+  requires Array.len(xs) + Array.len(ys) <= Array.MAX_LEN
+= Array.concat(xs, ys)
+"#
+        let ma = verify_source("src/Verify/Arr.tt", arr_src, VerifyOptions.default())?
+        let i: u64 = 0u64
+        while i < ma.functions.len() {
+            let f = ma.functions[i]
+            if f.fn_name == "bad_push" || f.fn_name == "bad_concat" {
+                assert f.status is EvidenceStatus.Refuted
+            } else {
+                assert f.status is EvidenceStatus.Proved
+            }
+            i = i + 1u64
+        }
+
+        // 2. Or-pattern per-alternative VCs
+        let or_src = r#"module Verify.OrPat
+level L3
+realm shared
+
+pub type Entry =
+  | Good { n: Int }
+  | Bad { n: Int }
+
+pub fn div_entry(e: Entry) -> Int
+  requires match e {
+    Good { n } => n != 0,
+    Bad { n } => true,
+  }
+= match e {
+    Good { n } | Bad { n } => 100 / n,
+  }
+"#
+        let fo = verify_source_fn("src/Verify/OrPat.tt", or_src, "div_entry", VerifyOptions.default())?
+        assert fo.status is EvidenceStatus.Refuted
+        let div_vcs = 0u32
+        let div_pass = 0u32
+        let div_fail = 0u32
+        let oi: u64 = 0u64
+        while oi < fo.vcs.len() {
+            if fo.vcs[oi].kind is VcKind.DivByZero {
+                div_vcs = div_vcs + 1u32
+                if fo.vcs[oi].passed { div_pass = div_pass + 1u32 }
+                if !fo.vcs[oi].passed && fo.vcs[oi].z3_status is Z3SatStatus.Sat { div_fail = div_fail + 1u32 }
+            }
+            oi = oi + 1u64
+        }
+        assert div_vcs == 2u32
+        assert div_pass == 1u32
+        assert div_fail == 1u32
+
+        // 3. OpaqueInvariant: empty Text rejected, non-empty accepted
+        let op_src = r#"module Verify.Op
+level L3
+realm shared
+
+import Core.Text
+
+pub opaque type NonEmpty = Text
+  invariant !Text.is_empty(self)
+
+pub fn bad_ne() -> NonEmpty = NonEmpty.make("")
+pub fn good_ne() -> NonEmpty = NonEmpty.make("hello")
+"#
+        let mop = verify_source("src/Verify/Op.tt", op_src, VerifyOptions.default())?
+        let k: u64 = 0u64
+        while k < mop.functions.len() {
+            let f = mop.functions[k]
+            if f.fn_name == "bad_ne" { assert f.status is EvidenceStatus.Refuted }
+            if f.fn_name == "good_ne" { assert f.status is EvidenceStatus.Proved }
+            k = k + 1u64
+        }
+
+        // 4. `decreases` good vs bad
+        let dec_src = r#"module Verify.Dec
+level L3
+realm shared
+
+pub fn good_cd(n: Int) -> Int
+  requires n >= 0
+  decreases n
+= if n == 0 { 0 } else { good_cd(n - 1) }
+
+pub fn bad_cd(n: Int) -> Int
+  requires n >= 0
+  decreases n
+= if n == 0 { 0 } else { bad_cd(n) }
+"#
+        let mdec = verify_source("src/Verify/Dec.tt", dec_src, VerifyOptions.default())?
+        let di: u64 = 0u64
+        while di < mdec.functions.len() {
+            let f = mdec.functions[di]
+            if f.fn_name == "good_cd" { assert f.status is EvidenceStatus.Proved }
+            if f.fn_name == "bad_cd" { assert f.status is EvidenceStatus.Refuted }
+            di = di + 1u64
+        }
+
+        // 5. `proof fn` / `assume` tainting caller as `ProvedModulo`
+        let ass_src = r#"module Verify.Ass
+level L3
+realm shared
+
+pub fn helper_assumed(x: Int) -> Int
+  requires x >= 0
+  ensures match outcome {
+    Ok(r) => r >= x,
+    Fail(_) => false,
+  }
+= {
+  assume x >= 0
+  x + 1
+}
+
+pub fn caller(x: Int) -> Int
+  requires x >= 0
+  ensures match outcome {
+    Ok(r) => r >= x,
+    Fail(_) => false,
+  }
+= helper_assumed(x)
+"#
+        let mass = verify_source("src/Verify/Ass.tt", ass_src, VerifyOptions.default())?
+        let ai: u64 = 0u64
+        while ai < mass.functions.len() {
+            let f = mass.functions[ai]
+            assert f.status is EvidenceStatus.ProvedModulo
+            ai = ai + 1u64
+        }
+    }
+}
+
+test "verify_octagon_vs_z3_only_mode" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let src = r#"module Verify.Oct
+level L3
+realm shared
+
+pub domain Small = Int in 0..=100
+
+pub fn add_small(a: Small, b: Small) -> Small
+  requires a <= 40
+  requires b <= 50
+= a + b
+"#
+        let f_oct = verify_source_fn("src/Verify/Oct.tt", src, "add_small", VerifyOptions.default())?
+        assert f_oct.status is EvidenceStatus.Proved
+        let oct_opts = VerifyOptions.default()
+        oct_opts.z3_only = true
+        let f_z3 = verify_source_fn("src/Verify/Oct.tt", src, "add_small", oct_opts)?
+        assert f_z3.status is EvidenceStatus.Proved
+        let i: u64 = 0u64
+        while i < f_z3.vcs.len() {
+            assert f_z3.vcs[i].discharged_by == "z3"
+            i = i + 1u64
+        }
+    }
+}
+
+test "verify_unspecified_proof_law_and_modular_spec_gap_replay" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        // 1. `unspecified frozen` lets `@complete` deposit pass determinacy
+        let unspec_src = r#"module Verify.Unspec
+level L3
+realm shared
+
+pub domain Bal = Int in 0..=1000
+pub struct Acc { balance: Bal, frozen: Bool }
+
+@complete
+pub fn deposit(a: Acc, amt: Bal) -> Acc
+  requires amt > 0
+  requires a.balance <= Bal.max - amt
+  unspecified frozen
+  ensures match outcome {
+    Ok(next) => next.balance == a.balance + amt,
+    Fail(_) => false,
+  }
+= Acc { ..a, balance: a.balance + amt }
+"#
+        let fu = verify_source_fn("src/Verify/Unspec.tt", unspec_src, "deposit", VerifyOptions.default())?
+        assert fu.determinacy.status is DeterminacyStatus.Complete
+        assert fu.status is EvidenceStatus.Proved
+
+        // 2. `proof law` + `use_lemma`
+        let lemma_src = r#"module Verify.Lemma
+level L3
+realm shared
+
+pub proof law comm_add(a: Int, b: Int)
+  ensures a + b == b + a
+
+pub proof fn add_pos_lemma(a: Int, b: Int) -> ()
+  requires a >= 0
+  requires a < 1000
+  requires b > 0
+  requires b < 1000
+  ensures a + b > 0
+= {
+  use_lemma(comm_add(a: a, b: b))
+}
+
+pub fn use_add_pos(a: Int, b: Int) -> Int
+  requires a >= 0
+  requires a < 1000
+  requires b > 0
+  requires b < 1000
+  ensures match outcome {
+    Ok(r) => r > 0,
+    Fail(_) => false,
+  }
+= {
+  use_lemma(add_pos_lemma(a: a, b: b))
+  a + b
+}
+"#
+        let fl = verify_source_fn("src/Verify/Lemma.tt", lemma_src, "use_add_pos", VerifyOptions.default())?
+        assert fl.status is EvidenceStatus.Proved
+
+        // 3. `ModularSpecGap`: Z3 refutes caller from weak recursive callee spec, `taut_interp` replays concrete input and succeeds!
+        let gap_src = r#"module Verify.SpecGap
+level L3
+realm shared
+
+pub fn weak_rec(n: Int) -> Int
+  requires n >= 0
+  requires n < 10
+  decreases n
+  ensures match outcome {
+    Ok(r) => r >= 0,
+    Fail(_) => false,
+  }
+= if n == 0 { 1 } else { 1 + weak_rec(n: n - 1) }
+
+pub fn caller_gap(n: Int) -> Int
+  requires n >= 0
+  requires n < 10
+  ensures match outcome {
+    Ok(r) => r > 0,
+    Fail(_) => false,
+  }
+= weak_rec(n: n)
+"#
+        let fg = verify_source_fn("src/Verify/SpecGap.tt", gap_src, "caller_gap", VerifyOptions.default())?
+        assert fg.status is EvidenceStatus.Refuted
+        assert fg.modular_spec_gaps.len() > 0u64
+        let saw_gap = false
+        let gi: u64 = 0u64
+        while gi < fg.vcs.len() {
+            if fg.vcs[gi].modular_spec_gap {
+                saw_gap = true
+                assert fg.vcs[gi].replay_detail.contains("ModularSpecGap")
+            }
+            gi = gi + 1u64
+        }
+        assert saw_gap
+    }
+}

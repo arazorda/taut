@@ -12173,6 +12173,139 @@ pub fn f(o: Outcome(Int, E)) -> Int = match o { Ok(v) => v, Fail(E.Bad({ x, .. }
     { oracleCheck: false, maxElapsedMs: 250 },
   );
 
+  // --- Phase 2 Backlog Fixes (Unnarrowed D~, Record Rest Overlap, Nested Outcome, is_pat_useful, Interleaved Diag) ---
+  add(
+    "domain/unnarrowed-int-pat-in-match",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub fn f(a: D) -> Int = {
+  match a - 1 {
+    -1 => 1,
+    _ => 0,
+  }
+}
+`),
+    { ok: true },
+  );
+
+  add(
+    "pattern/record-rest-or-overlap",
+    "pattern",
+    wrapMod(`
+pub fn f(r: { a: Int, b: Int }) -> Int = {
+  match r {
+    { a: 1, .. } | { b: 2, .. } => 1,
+    _ => 0,
+  }
+}
+`),
+    { ok: false, code: "OverlappingOrPattern" },
+  );
+
+  add(
+    "pattern/record-rest-or-disjoint",
+    "pattern",
+    wrapMod(`
+pub fn f(r: { a: Int, b: Int }) -> Int = {
+  match r {
+    { a: 1, .. } | { a: 2, .. } => 1,
+    _ => 0,
+  }
+}
+`),
+    { ok: true },
+  );
+
+  add(
+    "type/nested-outcome-ok-ok",
+    "type",
+    wrapMod(`
+pub error E =
+  | A
+  | B
+pub fn f() -> Outcome(Outcome(Int, E), E) = {
+  Ok(Ok(5))
+}
+`),
+    { ok: true },
+  );
+
+  add(
+    "type/nested-outcome-ok-fail",
+    "type",
+    wrapMod(`
+pub error E =
+  | A
+  | B
+pub fn f() -> Outcome(Outcome(Int, E), E) = {
+  Ok(Fail(E.A))
+}
+`),
+    { ok: true },
+  );
+
+  add(
+    "type/outcome-bigint-domain-ok",
+    "type",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub error E =
+  | A
+pub fn f1() -> Outcome(BigInt, E) = {
+  Ok(5)
+}
+pub fn f2() -> Outcome(D, E) = {
+  Ok(5)
+}
+`),
+    { ok: true },
+  );
+
+  add(
+    "pattern/is-pat-useful-exhaustive-sum-in-tuple",
+    "pattern",
+    wrapMod(`
+pub type C =
+  | Red
+  | Blue
+pub fn f(x: C, y: Bool) -> Int = {
+  match (x, y) {
+    (Red, true) => 1,
+    (Blue, true) => 2,
+    (Red, false) => 3,
+    (Blue, false) => 4,
+    _ => 5,
+  }
+}
+`),
+    { ok: false, code: "UnreachablePattern" },
+  );
+
+  const hdN = 20;
+  const hdTy = "(" + Array.from({ length: hdN }, (_, i) => (i % 2 === 0 ? "Int" : "Bool")).join(", ") + ")";
+  const hdArms = Array.from({ length: hdN }, (_, i) => {
+    const r = Array.from({ length: hdN }, (_, j) => {
+      if (j === i) return j % 2 === 0 ? "1" : "true";
+      if (j === (i + hdN / 2) % hdN) return j % 2 === 0 ? "2" : "false";
+      return "_";
+    });
+    return `    (${r.join(", ")}) => ${i},`;
+  }).join("\n");
+  add(
+    "pattern/interleaved-diag-20-complexity",
+    "pattern",
+    wrapMod(`
+pub fn f(x: ${hdTy}) -> Int = {
+  match x {
+${hdArms}
+    _ => 99,
+  }
+}
+`),
+    { ok: false, code: "PatternComplexityExceeded" },
+  );
+
   return cases;
 }
 
