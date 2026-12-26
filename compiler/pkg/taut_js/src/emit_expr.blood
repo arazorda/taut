@@ -7717,6 +7717,66 @@ fn emit_args_list(mut ctx: JsEmitCtx, arg_ids: [u32]) {
     emit_args_cbv_checked(mut ctx, arg_ids, empty.view_of())
 }
 
+fn is_opaque_unwrapped_mismatch(env: taut_typecheck.TypeEnv, elem_ty: taut_typecheck.TypeId, val_ty: taut_typecheck.TypeId, depth: u32) -> bool {
+    if depth > 32u32 || elem_ty.raw == taut_typecheck.NO_TYPE || val_ty.raw == taut_typecheck.NO_TYPE {
+        return false
+    }
+    let ek = env.pool.kind(elem_ty)
+    let vk = env.pool.kind(val_ty)
+    if vk is taut_typecheck.TypeKind.Opaque { .. } {
+        return !(ek is taut_typecheck.TypeKind.Opaque { .. })
+    }
+    match (ek, vk) {
+        (taut_typecheck.TypeKind.Tuple { elems: ee }, taut_typecheck.TypeKind.Tuple { elems: ve }) => {
+            if ee.len != ve.len { return false }
+            let i: u32 = 0u32
+            while i < ee.len {
+                if is_opaque_unwrapped_mismatch(env, env.pool.id_at(ee, i), env.pool.id_at(ve, i), depth + 1u32) {
+                    return true
+                }
+                i = i + 1u32
+            }
+            false
+        }
+        (taut_typecheck.TypeKind.Array { elem: ea }, taut_typecheck.TypeKind.Array { elem: va }) => {
+            is_opaque_unwrapped_mismatch(env, ea, va, depth + 1u32)
+        }
+        (taut_typecheck.TypeKind.Record { fields: ef }, taut_typecheck.TypeKind.Record { fields: vf }) => {
+            if ef.len != vf.len { return false }
+            let i: u32 = 0u32
+            while i < ef.len {
+                let fe = env.pool.field_at(ef, i)
+                let j: u32 = 0u32
+                while j < vf.len {
+                    let fv = env.pool.field_at(vf, j)
+                    if fv.name.raw == fe.name.raw {
+                        if is_opaque_unwrapped_mismatch(env, fe.ty, fv.ty, depth + 1u32) {
+                            return true
+                        }
+                        break
+                    }
+                    j = j + 1u32
+                }
+                i = i + 1u32
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn contains_arg_has_opaque_mismatch(ctx: JsEmitCtx, arg0_id: u32, arg1_id: u32) -> bool {
+    let a0_ty = ctx.expr_ty(arg0_id)
+    let a1_ty = ctx.expr_ty(arg1_id)
+    if a0_ty.raw == taut_typecheck.NO_TYPE || a1_ty.raw == taut_typecheck.NO_TYPE {
+        return false
+    }
+    match ctx.type_env.pool.kind(a0_ty) {
+        taut_typecheck.TypeKind.Array { elem } => is_opaque_unwrapped_mismatch(ctx.type_env, elem, a1_ty, 0u32),
+        _ => false,
+    }
+}
+
 fn emit_call_js(
     mut ctx: JsEmitCtx,
     callee: u32,
@@ -7736,6 +7796,7 @@ fn emit_call_js(
 
     // 1. Check module/builtin qualified calls (`Decimal.*`, `Array.*`, `Text.*`, `Int.*`, etc.)
     let eff_callee = unwrap_paren_expr(ctx.ast, callee)
+    let is_paren_callee: bool = eff_callee != callee
     match field_chain_parts(ctx.ast, eff_callee) {
         .Some((pre, fn_name)) => {
             let mod_ns: view str = if pre.starts_with("Core.") { pre[5u64..] } else { pre }
@@ -7835,6 +7896,69 @@ fn emit_call_js(
                     }
                 }
                 if emit_array_fold_inline(mut ctx, call_expr_id, args, pipe_left, exp_ty_in) {
+                    return
+                }
+            }
+            if !is_um_call && is_paren_callee && mod_ns == "Array" && fn_name == "contains" && arg_ids.len() == 2u64 {
+                let op_mis_pc = contains_arg_has_opaque_mismatch(ctx, arg_ids[0], arg_ids[1])
+                match ctx.type_env.lookup_call_inst_params(ctx.mod_idx, call_expr_id) {
+                    .Some(inst_p) => {
+                        if inst_p.len() >= 2u64 {
+                            let has_unn_0 = ty_has_unnarrowed_js(ctx.type_env, inst_p[0])
+                            let has_unn_1 = ty_has_unnarrowed_js(ctx.type_env, inst_p[1])
+                            if op_mis_pc || has_unn_0 || has_unn_1 || ty_contains_domain(ctx.type_env, inst_p[0]) || ty_contains_domain(ctx.type_env, inst_p[1]) {
+                                if ctx.contract_mode {
+                                    let d0_pcm = has_unn_0 || !ty_contains_domain(ctx.type_env, inst_p[0])
+                                    let d1_pcm = has_unn_1 || !ty_contains_domain(ctx.type_env, inst_p[1])
+                                    let saved_ea_pcm = ctx.cur_expected_ty
+                                    let saved_dcn_pcm = ctx.defer_compound_narrow
+                                    let saved_p_pcm = clone_bytes(ctx.pending_stmts)
+                                    ctx.pending_stmts = std.bytes.Bytes.new()
+                                    let stmts_pcm: std.bytes.Bytes = std.bytes.Bytes.new()
+                                    let t0_pcm = ctx.fresh_tmp()
+                                    ctx.cur_expected_ty = inst_p[0]
+                                    ctx.defer_compound_narrow = d0_pcm
+                                    let v0_pcm = capture_expr_js(mut ctx, arg_ids[0])
+                                    if ctx.pending_stmts.len() > 0u64 {
+                                        stmts_pcm.push_bytes(ctx.pending_stmts.view_of())
+                                        ctx.pending_stmts = std.bytes.Bytes.new()
+                                    }
+                                    stmts_pcm.push_str("const ${t0_pcm} = ${v0_pcm}; ")
+                                    let t1_pcm = ctx.fresh_tmp()
+                                    ctx.cur_expected_ty = inst_p[1]
+                                    ctx.defer_compound_narrow = d1_pcm
+                                    let v1_pcm = capture_expr_js(mut ctx, arg_ids[1])
+                                    if ctx.pending_stmts.len() > 0u64 {
+                                        stmts_pcm.push_bytes(ctx.pending_stmts.view_of())
+                                        ctx.pending_stmts = std.bytes.Bytes.new()
+                                    }
+                                    stmts_pcm.push_str("const ${t1_pcm} = ${v1_pcm}; ")
+                                    ctx.cur_expected_ty = saved_ea_pcm
+                                    ctx.defer_compound_narrow = saved_dcn_pcm
+                                    ctx.pending_stmts = move saved_p_pcm
+                                    let spcm = bytes_to_str_lossy(stmts_pcm)
+                                    let call_pcm = if op_mis_pc { "false" } else { "_arrContains(${t0_pcm}, ${t1_pcm})" }
+                                    ctx.out.push_str("(() => { ${spcm}return ${call_pcm}; })()")
+                                    return
+                                }
+                                let dmask_pc: Vec<bool> = Vec.with_capacity(2u64)
+                                dmask_pc.push(has_unn_0)
+                                dmask_pc.push(has_unn_1)
+                                if op_mis_pc {
+                                    emit_generic_call_cbv_mask(mut ctx, "((_a, _b) => false)(", arg_ids.view_of(), inst_p.view_of(), ")", has_unn_0 || has_unn_1, dmask_pc.view_of())
+                                } else {
+                                    emit_generic_call_cbv_mask(mut ctx, "_arrContains(", arg_ids.view_of(), inst_p.view_of(), ")", has_unn_0 || has_unn_1, dmask_pc.view_of())
+                                }
+                                return
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+                if op_mis_pc {
+                    ctx.out.push_str("((_a, _b) => false)(")
+                    emit_args_list(mut ctx, arg_ids)
+                    ctx.out.push_byte(41u8)
                     return
                 }
             }
@@ -8944,10 +9068,11 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
             ctx.out.push_str("_arrAny("); emit_args_list(mut ctx, arg_ids); ctx.out.push_byte(41u8); return true
         }
         if fn_name == "contains" && arg_ids.len() == 2u64 {
+            let op_mis_c = !ctx.contract_mode && contains_arg_has_opaque_mismatch(ctx, arg_ids[0], arg_ids[1])
             if !ctx.contract_mode {
                 match ctx.type_env.lookup_call_inst_params(ctx.mod_idx, call_expr_id) {
                     .Some(inst_p) => {
-                        if inst_p.len() >= 2u64 && (ty_contains_domain(ctx.type_env, inst_p[0]) || ty_contains_domain(ctx.type_env, inst_p[1])) {
+                        if inst_p.len() >= 2u64 && (op_mis_c || ty_contains_domain(ctx.type_env, inst_p[0]) || ty_contains_domain(ctx.type_env, inst_p[1])) {
                             let has_dom_0 = ty_contains_domain(ctx.type_env, inst_p[0])
                             let has_dom_1 = ty_contains_domain(ctx.type_env, inst_p[1])
                             let any_try_c = !ctx.in_contract && (expr_has_fail_or_try(ctx.ast, arg_ids[0]) || expr_has_fail_or_try(ctx.ast, arg_ids[1]))
@@ -8979,7 +9104,7 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
                                 if has_dom_1 {
                                     ctx.pending_stmts.push_str(capture_narrow_js(mut ctx, t1_c, inst_p[1]))
                                 }
-                                ctx.out.push_str("_arrContains(${t0_c}, ${t1_c})")
+                                ctx.out.push_str(if op_mis_c { "false" } else { "_arrContains(${t0_c}, ${t1_c})" })
                             } else {
                                 let saved_pc = clone_bytes(ctx.pending_stmts)
                                 ctx.pending_stmts = std.bytes.Bytes.new()
@@ -9016,13 +9141,39 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
                                 }
                                 ctx.pending_stmts = move saved_pc
                                 let stmts_cs = bytes_to_str_lossy(stmts_cb)
-                                ctx.out.push_str("(() => { ${stmts_cs}return _arrContains(${t0_c}, ${t1_c}); })()")
+                                if op_mis_c {
+                                    ctx.out.push_str("(() => { ${stmts_cs}return false; })()")
+                                } else {
+                                    ctx.out.push_str("(() => { ${stmts_cs}return _arrContains(${t0_c}, ${t1_c}); })()")
+                                }
                             }
                             return true
                         }
                     }
                     .None => {}
                 }
+            }
+            if op_mis_c {
+                ctx.out.push_str("((_a, _b) => false)("); emit_args_list(mut ctx, arg_ids); ctx.out.push_byte(41u8); return true
+            }
+            let defer_cm_c: bool = if ctx.contract_mode {
+                match ctx.type_env.lookup_call_inst_params(ctx.mod_idx, call_expr_id) {
+                    .Some(inst_p) => inst_p.len() >= 2u64 && (ty_has_unnarrowed_js(ctx.type_env, inst_p[0]) || ty_has_unnarrowed_js(ctx.type_env, inst_p[1])),
+                    .None => false,
+                }
+            } else {
+                false
+            }
+            if defer_cm_c {
+                let dmask_cm: Vec<bool> = Vec.with_capacity(arg_ids.len())
+                let di_cm: u64 = 0u64
+                while di_cm < arg_ids.len() {
+                    dmask_cm.push(true)
+                    di_cm = di_cm + 1u64
+                }
+                let empty_pt: Vec<taut_typecheck.TypeId> = Vec.new()
+                emit_generic_call_cbv_mask(mut ctx, "_arrContains(", arg_ids, empty_pt.view_of(), ")", true, dmask_cm.view_of())
+                return true
             }
             ctx.out.push_str("_arrContains("); emit_args_list(mut ctx, arg_ids); ctx.out.push_byte(41u8); return true
         }
@@ -9516,7 +9667,7 @@ fn emit_array_fold_inv_stmt(
             match field_chain_parts(ctx.ast, callee) {
                 .Some((pre, fn_name)) => {
                     let mod_ns: view str = if pre.starts_with("Core.") { pre[5u64..] } else { pre }
-                    if mod_ns != "Array" || fn_name != "fold" { return false }
+                    if mod_ns != "Array" || fn_name != "fold" || is_user_mod_sym_js(ctx, pre, fn_name) { return false }
                     emit_array_fold_with_inv_stmt_args(mut ctx, expr_id, args, taut_syntax.NO_ID, target_js)
                 }
                 .None => false,
@@ -9530,7 +9681,7 @@ fn emit_array_fold_inv_stmt(
                     match field_chain_parts(ctx.ast, callee) {
                         .Some((pre, fn_name)) => {
                             let mod_ns: view str = if pre.starts_with("Core.") { pre[5u64..] } else { pre }
-                            if mod_ns != "Array" || fn_name != "fold" { return false }
+                            if mod_ns != "Array" || fn_name != "fold" || is_user_mod_sym_js(ctx, pre, fn_name) { return false }
                             emit_array_fold_with_inv_stmt_args(mut ctx, expr_id, args, left, target_js)
                         }
                         .None => false,
@@ -12573,7 +12724,7 @@ fn emit_array_fold_stmt(
             match field_chain_parts(ctx.ast, callee) {
                 .Some((pre, fn_name)) => {
                     let mod_ns: view str = if pre.starts_with("Core.") { pre[5u64..] } else { pre }
-                    if mod_ns != "Array" || fn_name != "fold" {
+                    if mod_ns != "Array" || fn_name != "fold" || is_user_mod_sym_js(ctx, pre, fn_name) {
                         return false
                     }
                     emit_array_fold_stmt_args(mut ctx, expr_id, args, taut_syntax.NO_ID, target_js, is_return)
@@ -12589,7 +12740,7 @@ fn emit_array_fold_stmt(
                     match field_chain_parts(ctx.ast, callee) {
                         .Some((pre, fn_name)) => {
                             let mod_ns: view str = if pre.starts_with("Core.") { pre[5u64..] } else { pre }
-                            if mod_ns != "Array" || fn_name != "fold" {
+                            if mod_ns != "Array" || fn_name != "fold" || is_user_mod_sym_js(ctx, pre, fn_name) {
                                 return false
                             }
                             emit_array_fold_stmt_args(mut ctx, expr_id, args, left, target_js, is_return)
@@ -12959,7 +13110,7 @@ fn expr_i64_bounds(ctx: JsEmitCtx, expr_id: u32) -> Option<(i64, i64)> {
             match field_chain_parts(ctx.ast, callee) {
                 .Some((pre, fn_name)) => {
                     let mod_ns: view str = if pre.starts_with("Core.") { pre[5u64..] } else { pre }
-                    if mod_ns == "Decimal" && fn_name == "mul_int" && args.len == 2u32 {
+                    if mod_ns == "Decimal" && fn_name == "mul_int" && args.len == 2u32 && !is_user_mod_sym_js(ctx, pre, fn_name) {
                         let a0 = ctx.ast.call_args[args.start.to_u64()].value
                         let a1 = ctx.ast.call_args[(args.start + 1u32).to_u64()].value
                         match (expr_i64_bounds(ctx, a0), expr_i64_bounds(ctx, a1)) {

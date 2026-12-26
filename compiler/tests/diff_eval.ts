@@ -8534,6 +8534,422 @@ pub export fn main(n: Int) -> Bool = {
       args: [vInt(6)],
       expectStatus: "ok",
     },
+    // =========================================================================
+    // Commit 89 (`#1359`): Neon F3 (partial fold init), F5 (user Array HOF), F6 (MathInt euclid)
+    // =========================================================================
+    {
+      id: "domain/c89-neon-f3-fold-partial-narrow-eq",
+      group: "domain",
+      src: `module C89NeonF3
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  if ({ a: q, b: q }, 1) == (Array.fold([1], init: { a: q, b: q + q }, step: fn(ac, x) => { a: q + q, b: q }), 1) { 1 } else { 7 }
+}
+`,
+      fn: "C89NeonF3.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "multimod/c89-neon-f5-user-array-map-fold",
+      group: "multimod",
+      files: {
+        "src/Array.tt": `module Array
+level L1
+realm shared
+pub fn map(xs: Int, y: Int) -> Int = xs + y
+pub fn fold(xs: Int, init: Int) -> Int = xs + init
+`,
+        "src/Main.tt": `module Main
+level L1
+realm shared
+import Array
+pub export fn main(n: Int) -> Int = Array.map(xs: n, y: 4) + Array.fold(xs: n, init: 5)
+`,
+      },
+      fn: "Main.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c89-neon-f6-req-div-euclid-big",
+      group: "contracts",
+      src: `module C89NeonF6Big
+level L1
+realm shared
+import Core.Int
+pub export fn main(n: Int) -> Int
+  requires Int.div_euclid(lhs: Core.Int.MAX + 100, rhs: 3) > 0
+= 7
+`,
+      fn: "C89NeonF6Big.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c89-neon-f6-req-fc-div-euclid",
+      group: "contracts",
+      src: `module C89NeonF6Fc
+level L1
+realm shared
+import Core.Int
+pub export fn main(n: Int) -> Int
+  requires {
+    let fi: fn(Int, Int) -> Int = Int.div_euclid
+    fi(7, 2) == 3
+  }
+= 7
+`,
+      fn: "C89NeonF6Fc.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c89-neon-f6-req-euclid-neg-signs",
+      group: "contracts",
+      src: `module C89NeonF6Neg
+level L1
+realm shared
+import Core.Int
+pub export fn main(n: Int) -> Int
+  requires Int.div_euclid(lhs: -7, rhs: 3) == -3
+    && Int.rem_euclid(lhs: -7, rhs: 3) == 2
+    && Int.div_euclid(lhs: 7, rhs: -3) == -2
+    && Int.rem_euclid(lhs: 7, rhs: -3) == 1
+    && Int.div_euclid(lhs: -7, rhs: -3) == 3
+    && Int.rem_euclid(lhs: -7, rhs: -3) == 2
+= 7
+`,
+      fn: "C89NeonF6Neg.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c89-neon-f6-req-div-euclid-zero",
+      group: "contracts",
+      src: `module C89NeonF6Zero
+level L1
+realm shared
+import Core.Int
+pub export fn main(n: Int) -> Int
+  requires Int.div_euclid(lhs: n, rhs: 0) == 0
+= 7
+`,
+      fn: "C89NeonF6Zero.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "contracts/c89-neon-f6-req-rem-euclid-big",
+      group: "contracts",
+      src: `module C89NeonF6RemBig
+level L1
+realm shared
+import Core.Int
+pub export fn main(n: Int) -> Int
+  requires Int.rem_euclid(lhs: 0 - (Core.Int.MAX + 100), rhs: -3) >= 0
+    && Int.rem_euclid(lhs: 0 - (Core.Int.MAX + 100), rhs: -3) < 3
+= 7
+`,
+      fn: "C89NeonF6RemBig.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c89-neon-f4-paren-contains-q-qq",
+      group: "domain",
+      src: `module C89NeonF4QQ
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  (Array.contains)([q], q + q)
+}
+`,
+      fn: "C89NeonF4QQ.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c89-neon-f4-paren-contains-tup-div0",
+      group: "domain",
+      src: `module C89NeonF4Div0
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Bool = {
+  let q = D.from_int(n)
+  (Array.contains)([(q, 1)], (q + q, 1 / (n - n)))
+}
+`,
+      fn: "C89NeonF4Div0.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "multimod/c89-neon-f5-pipe-user-array-contains",
+      group: "multimod",
+      files: {
+        "src/Array.tt": `module Array
+level L1
+realm shared
+pub fn contains(xs: Array(Int), x: Int) -> Int = 97
+`,
+        "src/Main.tt": `module Main
+level L1
+realm shared
+import Array
+pub export fn main(n: Int) -> Int = [n] |> Array.contains(x: n)
+`,
+      },
+      fn: "Main.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "multimod/c89-astra-p0-2-user-array-fold-prefix",
+      group: "multimod",
+      files: {
+        "src/Array.tt": `module Array
+level L1
+realm shared
+pub fn fold(xs: Array(Int), init: Int, step: fn(Int, Int) -> Int) -> Int = 99
+pub fn prefix_sum_by(xs: Array(Int), init: Int, f: fn(Int) -> Int) -> Int = 88
+`,
+        "src/Main.tt": `module Main
+level L1
+realm shared
+import Array
+pub export fn main(n: Int) -> Int = Array.fold(xs: [n], init: 0, step: fn(a: Int, i: Int) => a + i) * 100 + Array.prefix_sum_by(xs: [n], init: 0, f: fn(i: Int) => i)
+`,
+      },
+      fn: "Main.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c89-astra-p0-3-paren-spread-contains",
+      group: "domain",
+      src: `module C89AstraP0_3
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r = { x: q }
+  if (Array.contains)([{ ..r, x: q + q }], { ..r, x: q + q }) { 1 } else { 7 }
+}
+`,
+      fn: "C89AstraP0_3.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c89-astra-p0-5-req-let-euclid",
+      group: "contracts",
+      src: `module C89AstraP0_5
+level L1
+realm shared
+import Core.Int
+pub export fn main(n: Int) -> Int
+  requires {
+    let f = Int.div_euclid
+    let g = Int.rem_euclid
+    f(6, 2) == 3 && g(-7, 3) == 2
+  }
+= 7
+`,
+      fn: "C89AstraP0_5.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c89-astra-p0-4-contains-1-pos-dir",
+      group: "domain",
+      src: `module C89P04Dir
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub export fn main(n: Int) -> Int = {
+  let p: Pos = 1
+  if Array.contains([1], p) { 1 } else { 7 }
+}
+`,
+      fn: "C89P04Dir.main",
+      args: [vInt(1)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c89-astra-p0-4-contains-1-pos-paren",
+      group: "domain",
+      src: `module C89P04Par
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub export fn main(n: Int) -> Int = {
+  let p: Pos = 1
+  if (Array.contains)([1], p) { 1 } else { 7 }
+}
+`,
+      fn: "C89P04Par.main",
+      args: [vInt(1)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c89-astra-p0-4-contains-1-pos-pipe",
+      group: "domain",
+      src: `module C89P04Pip
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub export fn main(n: Int) -> Int = {
+  let p: Pos = 1
+  if [1] |> Array.contains(p) { 1 } else { 7 }
+}
+`,
+      fn: "C89P04Pip.main",
+      args: [vInt(1)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c89-astra-p0-4-contains-pos-1-dir",
+      group: "domain",
+      src: `module C89P04Rev
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 0
+pub export fn main(n: Int) -> Int = {
+  let p: Pos = 1
+  if Array.contains([p], 1) { 1 } else { 7 }
+}
+`,
+      fn: "C89P04Rev.main",
+      args: [vInt(1)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c89-rev-req-paren-contains-spread-qq",
+      group: "contracts",
+      src: `module C89RevReqSpreadQQ
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+fn f(n: Int) -> Int
+  requires {
+    let q = D.from_int(n)
+    let r = { x: q }
+    (Array.contains)([{ ..r, x: q + q }], { ..r, x: q + q })
+  }
+= 7
+pub export fn main(n: Int) -> Int = f(n: n)
+`,
+      fn: "C89RevReqSpreadQQ.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c89-rev-req-paren-contains-spread-12",
+      group: "contracts",
+      src: `module C89RevReqSpread12
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+fn f(n: Int) -> Int
+  requires {
+    let q = D.from_int(n)
+    let r = { x: q }
+    (Array.contains)([{ ..r, x: q + q }], { ..r, x: 12 })
+  }
+= 7
+pub export fn main(n: Int) -> Int = f(n: n)
+`,
+      fn: "C89RevReqSpread12.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c89-rev-ens-paren-contains-spread-qq",
+      group: "contracts",
+      src: `module C89RevEnsSpreadQQ
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+fn f(n: Int) -> Int
+  ensures {
+    let q = D.from_int(n)
+    let r = { x: q }
+    (Array.contains)([{ ..r, x: q + q }], { ..r, x: q + q })
+  }
+= 7
+pub export fn main(n: Int) -> Int = f(n: n)
+`,
+      fn: "C89RevEnsSpreadQQ.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "contracts/c89-rev-req-paren-contains-q-qq",
+      group: "contracts",
+      src: `module C89RevReqQQ
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+fn f(n: Int) -> Int
+  requires {
+    let q = D.from_int(n)
+    (Array.contains)([q], q + q)
+  }
+= 7
+pub export fn main(n: Int) -> Int = f(n: n)
+`,
+      fn: "C89RevReqQQ.main",
+      args: [vInt(6)],
+      expectStatus: "fail",
+    },
+    {
+      id: "contracts/c89-rev-req-paren-contains-tup-div0",
+      group: "contracts",
+      src: `module C89RevReqTupDiv0
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+fn f(n: Int) -> Int
+  requires {
+    let q = D.from_int(n)
+    (Array.contains)([(q, 1)], (q + q, 1 / (n - n)))
+  }
+= 7
+pub export fn main(n: Int) -> Int = f(n: n)
+`,
+      fn: "C89RevReqTupDiv0.main",
+      args: [vInt(6)],
+      expectStatus: "fail",
+    },
   ];
 }
 

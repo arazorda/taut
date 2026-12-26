@@ -554,7 +554,9 @@ function buildOpaqueMatrix(): MatrixModule[] {
     `import Core.Array`,
     `pub opaque type Pos = Int`,
     `  invariant self > 0`,
+    `pub error OE = | Boom`,
     `fn mk_p(x: Int) -> Pos = x`,
+    `fn may_o(n: Int) -> Int fails { OE } = { if n == 6 { fail OE.Boom } else { n } }`,
     `fn id(v: a) -> a = v`,
   ].join("\n");
 
@@ -604,6 +606,37 @@ function buildOpaqueMatrix(): MatrixModule[] {
       mods.push({ modName, header: HDR, fns });
     }
   }
+  // Commit 88 (Opus): `try`/`catch` opaque conversions (`Int -> Pos` & `Pos -> Int`).
+  mods.push({
+    modName: "DM2_TRY_OP",
+    header: HDR,
+    fns: [
+      {
+        id: "m2/try/i2p-scalar",
+        fnName: "ot_0",
+        arg: 6,
+        srcBody: `pub export fn ot_0(n: Int) -> Int = {\n  let _p: Pos = try { let _ = may_o(n: n)?\n    mk_p(x: 1) } catch { Boom => 5, }\n  7\n}`,
+      },
+      {
+        id: "m2/try/p2i-scalar",
+        fnName: "ot_1",
+        arg: 6,
+        srcBody: `pub export fn ot_1(n: Int) -> Int = {\n  let _x: Int = try { let _ = may_o(n: n)?\n    5 } catch { Boom => mk_p(x: 1), }\n  7\n}`,
+      },
+      {
+        id: "m2/try/i2p-rec",
+        fnName: "ot_2",
+        arg: 6,
+        srcBody: `pub export fn ot_2(n: Int) -> Int = {\n  let _p: { x: Pos } = try { let _ = may_o(n: n)?\n    { x: mk_p(x: 1) } } catch { Boom => { x: 5 }, }\n  7\n}`,
+      },
+      {
+        id: "m2/try/p2i-rec",
+        fnName: "ot_3",
+        arg: 6,
+        srcBody: `pub export fn ot_3(n: Int) -> Int = {\n  let _x: { x: Int } = try { let _ = may_o(n: n)?\n    { x: 5 } } catch { Boom => { x: mk_p(x: 1) }, }\n  7\n}`,
+      },
+    ],
+  });
   return mods;
 }
 
@@ -639,15 +672,15 @@ async function runBuilderAliasMatrix(
     ["ret-b-ok", `let _xs = Array.build(fn(b) => {\n  let tmp = fn() => b\n  let w: fn() -> ArrayBuilder(Int) = tmp\n  ArrayBuilder.push(w(), 1)\n  ArrayBuilder.push(b, 2)\n})`],
     ["ret-b-rev-bad", `let _xs = Array.build(fn(b) => {\n  let tmp = fn() => b\n  ArrayBuilder.push(b, 1)\n  let w: fn() -> ArrayBuilder(Text) = tmp\n  ArrayBuilder.push(w(), "boo")\n})`],
     ["cf-struct-bad", `let _xs = Array.build(fn(b) => {\n  let c = Cf { f: fn(x) => ArrayBuilder.push(b, x) }\n  let w: Cf(Text) = c\n  (w.f)("boo")\n  ArrayBuilder.push(b, 1)\n})`],
-    ["cf-struct-ok", `let _xs = Array.build(fn(b) => {\n  let c = Cf { f: fn(x) => ArrayBuilder.push(b, x) }\n  let w: Cf(Int) = c\n  (w.f)(1)\n  ArrayBuilder.push(b, 2)\n})`],
+    ["cf-struct-ok", `let _xs: Array(Int) = Array.build(fn(b: ArrayBuilder(Int)) => {\n  let c = Cf { f: fn(x: Int) => ArrayBuilder.push(b, x) }\n  let w: Cf(Int) = c\n  (w.f)(1)\n  ArrayBuilder.push(b, 2)\n})`],
     ["tup-fn-bad", `let _xs = Array.build(fn(b) => {\n  let t = (fn(x) => ArrayBuilder.push(b, x), 1)\n  let w: (fn(Text) -> (), Int) = t\n  (w.0)("boo")\n  ArrayBuilder.push(b, 1)\n})`],
-    ["tup-fn-ok", `let _xs = Array.build(fn(b) => {\n  let t = (fn(x) => ArrayBuilder.push(b, x), 1)\n  let w: (fn(Int) -> (), Int) = t\n  (w.0)(1)\n  ArrayBuilder.push(b, 2)\n})`],
+    ["tup-fn-ok", `let _xs: Array(Int) = Array.build(fn(b: ArrayBuilder(Int)) => {\n  let t = (fn(x: Int) => ArrayBuilder.push(b, x), 1)\n  let w: (fn(Int) -> (), Int) = t\n  (w.0)(1)\n  ArrayBuilder.push(b, 2)\n})`],
     ["rec-fn-bad", `let _xs = Array.build(fn(b) => {\n  let r = { f: fn(x) => ArrayBuilder.push(b, x) }\n  let w: { f: fn(Text) -> () } = r\n  (w.f)("boo")\n  ArrayBuilder.push(b, 1)\n})`],
-    ["rec-fn-ok", `let _xs = Array.build(fn(b) => {\n  let r = { f: fn(x) => ArrayBuilder.push(b, x) }\n  let w: { f: fn(Int) -> () } = r\n  (w.f)(1)\n  ArrayBuilder.push(b, 2)\n})`],
+    ["rec-fn-ok", `let _xs: Array(Int) = Array.build(fn(b: ArrayBuilder(Int)) => {\n  let r = { f: fn(x: Int) => ArrayBuilder.push(b, x) }\n  let w: { f: fn(Int) -> () } = r\n  (w.f)(1)\n  ArrayBuilder.push(b, 2)\n})`],
     ["apply-bad", `let _xs = Array.build(fn(b) => {\n  apply(f: fn(x) => ArrayBuilder.push(b, x), v: "boo")\n  ArrayBuilder.push(b, 1)\n})`],
-    ["apply-ok", `let _xs = Array.build(fn(b) => {\n  apply(f: fn(x) => ArrayBuilder.push(b, x), v: 1)\n  ArrayBuilder.push(b, 2)\n})`],
+    ["apply-ok", `let _xs: Array(Int) = Array.build(fn(b: ArrayBuilder(Int)) => {\n  apply(f: fn(x: Int) => ArrayBuilder.push(b, x), v: 1)\n  ArrayBuilder.push(b, 2)\n})`],
     ["two-arg-bad", `let _xs = Array.build(fn(b) => Array.build(fn(o) => {\n  let g = fn(x, y) => { ArrayBuilder.push(b, x)\n    ArrayBuilder.push(o, y) }\n  let w: fn(Text, Int) -> () = g\n  w("boo", 1)\n  ArrayBuilder.push(b, 2)\n}))`],
-    ["two-arg-ok", `let _xs = Array.build(fn(b) => Array.build(fn(o) => {\n  let g = fn(x, y) => { ArrayBuilder.push(b, x)\n    ArrayBuilder.push(o, y) }\n  let w: fn(Int, Text) -> () = g\n  w(1, "ok")\n  ArrayBuilder.push(b, 2)\n}))`],
+    ["two-arg-ok", `let _xs: Array(Int) = Array.build(fn(b: ArrayBuilder(Int)) => {\n  let _ys: Array(Text) = Array.build(fn(o: ArrayBuilder(Text)) => {\n    let g = fn(x: Int, y: Text) => { ArrayBuilder.push(b, x)\n      ArrayBuilder.push(o, y) }\n    let w: fn(Int, Text) -> () = g\n    w(1, "ok")\n    ArrayBuilder.push(b, 2)\n  })\n  ()\n})`],
     // Container aliases
     ["h-bad", `let _xs = Array.build(fn(b) => {\n  let h = H { b: b }\n  let w: H(Text) = h\n  ArrayBuilder.push(w.b, "boo")\n  ArrayBuilder.push(b, 1)\n})`],
     ["h-ok", `let _xs = Array.build(fn(b) => {\n  let h = H { b: b }\n  let w: H(Int) = h\n  ArrayBuilder.push(w.b, 1)\n  ArrayBuilder.push(b, 2)\n})`],
@@ -659,7 +692,7 @@ async function runBuilderAliasMatrix(
     ["owrap-bad", `let _xs = Array.build(fn(b) => {\n  let ow: OWrap(ArrayBuilder(Int)) = b\n  let ow2: OWrap(ArrayBuilder(Text)) = ow\n  let _ = ow2\n  ArrayBuilder.push(b, 1)\n})`],
     // Commit 87 (`D2` / `Opus B4`): opaque-wrapped builders (local non-escaping vs escaping).
     ["oneb-bad", `let _xs = Array.build(fn(b) => {\n  let _o: OWrap(ArrayBuilder(Int)) = b\n  ()\n})`],
-    ["os-local-ok", `let _xs = Array.build(fn(b: ArrayBuilder(Int)) => {\n  let h = H { b: b }\n  ArrayBuilder.push(h.b, 1)\n})`],
+    ["os-local-ok", `let _xs: Array(Int) = Array.build(fn(b: ArrayBuilder(Int)) => {\n  let h = H { b: b }\n  ArrayBuilder.push(h.b, 1)\n})`],
     ["of-escape-bad", `let _xs = Array.build(fn(outer) => {\n  let _ys = Array.build(fn(inner) => {\n    let w = Cf { f: fn(x) => ArrayBuilder.push(inner, x) }\n    ArrayBuilder.push(outer, w)\n  })\n  ()\n})`],
     // Region joins across if / match / array
     ["if-join-bad", `let _xs = Array.build(fn(b) => Array.build(fn(o) => {\n  let _j = if true { b } else { o }\n  ArrayBuilder.push(b, 1)\n}))`],
@@ -668,7 +701,7 @@ async function runBuilderAliasMatrix(
     ["owrap-join-bad", `let _xs = Array.build(fn(b) => Array.build(fn(o) => {\n  let ab: OWrap(ArrayBuilder(Int)) = b\n  let ao: OWrap(ArrayBuilder(Int)) = o\n  let _j = if true { ab } else { ao }\n  ArrayBuilder.push(b, 1)\n}))`],
     // Explicit annotation & method syntax
     ["ann-b-bad", `let _xs = Array.build(fn(b: ArrayBuilder(Int)) => ArrayBuilder.push(b, true))`],
-    ["ann-b-ok", `let _xs = Array.build(fn(b: ArrayBuilder(Int)) => ArrayBuilder.push(b, 1))`],
+    ["ann-b-ok", `let _xs: Array(Int) = Array.build(fn(b: ArrayBuilder(Int)) => ArrayBuilder.push(b, 1))`],
     ["dot-push-bad", `let _xs = Array.build(fn(b) => {\n  b.push(1)\n  b.push("boo")\n})`],
     ["dot-push-ok", `let _xs = Array.build(fn(b) => {\n  b.push(1)\n  b.push(2)\n})`],
     ["rec-dot-push-bad", `let _xs = Array.build(fn(b) => {\n  let r = { b: b }\n  (r.b).push(1)\n  (r.b).push("boo")\n})`],
@@ -739,11 +772,23 @@ async function runBuilderAliasMatrix(
       failures.push({ id: `m3/${name}`, detail: `__diff-typecheck exit ${nat.status}: ${(nat.stderr || nat.stdout).slice(0, 160)}` });
       return;
     }
+    const expOk = name.endsWith("-ok") ? true : name.endsWith("-bad") ? false : null;
+    if (expOk === null) {
+      failures.push({ id: `m3/${name}`, detail: `case name must end with -ok or -bad` });
+      return;
+    }
     const wantOk = PHASE1_ALLOW_ACCEPT.has(name) ? true : oraOk;
-    if (wantOk !== natOk) {
+    if (wantOk !== expOk) {
       failures.push({
         id: `m3/${name}`,
-        detail: `expected=${wantOk ? "OK" : `ERR(${oraErr.slice(0, 80)})`} vs tautc=${natOk ? "OK" : `ERR(${natErr.slice(0, 80)})`}`,
+        detail: `expected ${expOk ? "ACCEPT" : "REJECT"}, oracle=${oraOk ? "OK" : `ERR(${oraErr.slice(0, 80)})`}`,
+      });
+      return;
+    }
+    if (natOk !== expOk) {
+      failures.push({
+        id: `m3/${name}`,
+        detail: `expected ${expOk ? "ACCEPT" : "REJECT"}, tautc=${natOk ? "OK" : `ERR(${natErr.slice(0, 80)})`}`,
       });
     }
   });
@@ -959,6 +1004,7 @@ async function runOpaqueBuilderMatrix(
     `pub opaque type OArrB = Array(SB)`,
     `pub opaque type OT = (WrapF, Int)`,
     `pub opaque type ORec = { w: WrapF }`,
+    `pub opaque type OThunk = fn() -> Int`,
     `pub opaque type OWrap(a) = a`,
     `fn c1p_f2(x: Int) -> Int = x + 1`,
   ].join("\n");
@@ -967,7 +1013,7 @@ async function runOpaqueBuilderMatrix(
     ["oneb-escape-bad", `let _xs = Array.build(fn(outer) => {\n  let _ys = Array.build(fn(inner) => {\n    let w: OneB = inner\n    ArrayBuilder.push(outer, w)\n  })\n  ()\n})`],
     ["twob-escape-bad", `let _xs = Array.build(fn(outer) => {\n  let _ys = Array.build(fn(inner) => {\n    let w: TwoB = (inner, inner)\n    ArrayBuilder.push(outer, w)\n  })\n  ()\n})`],
     ["of-escape-bad", `let _xs = Array.build(fn(outer) => {\n  let _ys = Array.build(fn(inner) => {\n    let w: OF = WrapF { f: fn(x) => ArrayBuilder.push(inner, x) }\n    ArrayBuilder.push(outer, w)\n  })\n  ()\n})`],
-    ["os-local-ok", `let _xs = Array.build(fn(inner: ArrayBuilder(Int)) => {\n  let w: OS = SB { b: inner }\n  let _ = w\n  ArrayBuilder.push(inner, 1)\n})`],
+    ["os-local-ok", `let _xs: Array(Int) = Array.build(fn(inner: ArrayBuilder(Int)) => {\n  let w: OS = SB { b: inner }\n  let _ = w\n  ArrayBuilder.push(inner, 1)\n})`],
     ["os-escape-bad", `let _xs = Array.build(fn(outer) => {\n  let _ys = Array.build(fn(inner) => {\n    let w: OS = SB { b: inner }\n    ArrayBuilder.push(outer, w)\n  })\n  ()\n})`],
     ["owrap-escape-bad", `let _xs = Array.build(fn(outer) => {\n  let _ys = Array.build(fn(inner) => {\n    let w: OWrap(ArrayBuilder(Int)) = inner\n    ArrayBuilder.push(outer, w)\n  })\n  ()\n})`],
     // Commit 88: Opus Blocker 1/2 + Neon E1/E2 escapes and valid local opaque wraps.
@@ -977,14 +1023,41 @@ async function runOpaqueBuilderMatrix(
     ["try-escape-bad", `let _xs = Array.build(fn(outer) => {\n    let _ys = Array.build(fn(inner) => {\n      let w: ArrayBuilder(Int) = try { inner } catch { Boom => inner, }\n      ArrayBuilder.push(outer, w)\n    })\n    ()\n  })`],
     ["exploit-b1-unwrap-bad", `let _xs = Array.build(fn(outer) => {\n    let _ys = Array.build(fn(inner) => {\n      let w: OF = WrapF { f: fn(x) => ArrayBuilder.push(inner, x) }\n      let u: WrapF = w\n      ArrayBuilder.push(outer, u)\n    })\n    ()\n  })`],
     ["exploit-a1-join-bad", `let n = 1\n  let _xs = Array.build(fn(outer) => {\n    let _ys = Array.build(fn(inner) => {\n      let e = if n > 0 { F(fn(x) => ArrayBuilder.push(inner, x)) } else { V(1) }\n      ArrayBuilder.push(outer, e)\n    })\n    ()\n  })`],
-    ["local-cb-ok", `let _xs = Array.build(fn(inner: ArrayBuilder(Int)) => {\n    let w: CB = fn(x) => ArrayBuilder.push(inner, x)\n    w(1)\n  })`],
-    ["local-arr-sb-ok", `let _xs = Array.build(fn(inner: ArrayBuilder(Int)) => {\n    let w: OArrB = [SB { b: inner }]\n    let _ = w\n    ArrayBuilder.push(inner, 1)\n  })`],
-    ["local-tup-sb-ok", `let _xs = Array.build(fn(inner: ArrayBuilder(Int)) => {\n    let w: (SB, Int) = (SB { b: inner }, 1)\n    let _ = w\n    ArrayBuilder.push(inner, 1)\n  })`],
-    ["local-ot-ok", `let _xs = Array.build(fn(inner: ArrayBuilder(Int)) => {\n    let w: OT = (WrapF { f: fn(x) => ArrayBuilder.push(inner, x) }, 1)\n    let _ = w\n    ArrayBuilder.push(inner, 1)\n  })`],
-    ["local-orec-ok", `let _xs = Array.build(fn(inner: ArrayBuilder(Int)) => {\n    let w: ORec = { w: WrapF { f: fn(x) => ArrayBuilder.push(inner, x) } }\n    let _ = w\n    ArrayBuilder.push(inner, 1)\n  })`],
+    ["local-cb-ok", `let _xs: Array(Int) = Array.build(fn(inner: ArrayBuilder(Int)) => {\n    let w: CB = fn(x: Int) => ArrayBuilder.push(inner, x)\n    let f: fn(Int) -> () = w\n    f(1)\n    ArrayBuilder.push(inner, 1)\n  })`],
+    ["local-arr-sb-ok", `let _xs: Array(Int) = Array.build(fn(inner: ArrayBuilder(Int)) => {\n    let w: OArrB = [SB { b: inner }]\n    let _ = w\n    ArrayBuilder.push(inner, 1)\n  })`],
+    ["local-tup-sb-ok", `let _xs: Array(Int) = Array.build(fn(inner: ArrayBuilder(Int)) => {\n    let w: (SB, Int) = (SB { b: inner }, 1)\n    let _ = w\n    ArrayBuilder.push(inner, 1)\n  })`],
+    ["local-ot-ok", `let _xs: Array(Int) = Array.build(fn(inner: ArrayBuilder(Int)) => {\n    let w: OT = (WrapF { f: fn(x: Int) => ArrayBuilder.push(inner, x) }, 1)\n    let _ = w\n    ArrayBuilder.push(inner, 1)\n  })`],
+    ["local-orec-ok", `let _xs: Array(Int) = Array.build(fn(inner: ArrayBuilder(Int)) => {\n    let w: ORec = { w: WrapF { f: fn(x: Int) => ArrayBuilder.push(inner, x) } }\n    let _ = w\n    ArrayBuilder.push(inner, 1)\n  })`],
     ["ot-escape-bad", `let _xs = Array.build(fn(outer) => {\n    let _ys = Array.build(fn(inner) => {\n      let w: OT = (WrapF { f: fn(x) => ArrayBuilder.push(inner, x) }, 1)\n      ArrayBuilder.push(outer, w)\n    })\n    ()\n  })`],
     ["orec-escape-bad", `let _xs = Array.build(fn(outer) => {\n    let _ys = Array.build(fn(inner) => {\n      let w: ORec = { w: WrapF { f: fn(x) => ArrayBuilder.push(inner, x) } }\n      ArrayBuilder.push(outer, w)\n    })\n    ()\n  })`],
-    ["c1p-pure-ok", `let _xs = Array.build(fn(b: ArrayBuilder(Int)) => {\n    let _p = WrapF { f: fn(x) => b.push(x) }\n    b.push(1)\n  })\n  let _ = c1p_f2(x: 1)`],
+    ["c1p-pure-ok", `let _xs: Array(Int) = Array.build(fn(b: ArrayBuilder(Int)) => {\n    let _p = WrapF { f: fn(x: Int) => b.push(x) }\n    b.push(1)\n  })\n  let _ = c1p_f2(x: 1)`],
+    // Opus Blocker 1 & Blocker 2: opaque conversion & Array.build element region escapes.
+    ["tup-cb-escape-bad", `let _xs = Array.build(fn(o) => {\n    let _ys = Array.build(fn(i: ArrayBuilder(Int)) => {\n      let t: (CB, Int) = (fn(k: Int) => ArrayBuilder.push(i, k), 1)\n      ArrayBuilder.push(o, t.0)\n    })\n    ()\n  })`],
+    ["rec-cb-escape-bad", `let _xs = Array.build(fn(o) => {\n    let _ys = Array.build(fn(i: ArrayBuilder(Int)) => {\n      let r: { c: CB } = { c: fn(k: Int) => ArrayBuilder.push(i, k) }\n      ArrayBuilder.push(o, r.c)\n    })\n    ()\n  })`],
+    ["map-cb-escape-bad", `let _xs = Array.build(fn(o) => {\n    let _ys = Array.build(fn(i: ArrayBuilder(Int)) => {\n      let ws: Array(CB) = Array.map([1], fn(z: Int) => fn(k: Int) => ArrayBuilder.push(i, k))\n      ArrayBuilder.push(o, Array.get(ws, 0))\n    })\n    ()\n  })`],
+    ["arr-get-cb-escape-bad", `let _xs = Array.build(fn(o) => {\n    let _ys = Array.build(fn(i: ArrayBuilder(Int)) => {\n      let cs: Array(CB) = [fn(k: Int) => ArrayBuilder.push(i, k)]\n      let c: CB = Array.get(cs, 0)\n      ArrayBuilder.push(o, c)\n    })\n    ()\n  })`],
+    ["arr-get-pipe-cb-escape-bad", `let _xs = Array.build(fn(o) => {\n    let _ys = Array.build(fn(i: ArrayBuilder(Int)) => {\n      let cs: Array(CB) = [fn(k: Int) => ArrayBuilder.push(i, k)]\n      let c: CB = cs |> Array.get(0)\n      ArrayBuilder.push(o, c)\n    })\n    ()\n  })`],
+    ["arr-set-cb-escape-bad", `let _xs = Array.build(fn(o) => {\n    let _ys = Array.build(fn(i: ArrayBuilder(Int)) => {\n      let base: Array(CB) = [fn(k: Int) => ()]\n      let ws: Array(CB) = Array.set(base, 0, value: fn(k: Int) => ArrayBuilder.push(i, k))\n      ArrayBuilder.push(o, Array.get(ws, 0))\n    })\n    ()\n  })`],
+    ["arr-push-cb-escape-bad", `let _xs = Array.build(fn(o) => {\n    let _ys = Array.build(fn(i: ArrayBuilder(Int)) => {\n      let base: Array(CB) = [fn(k: Int) => ()]\n      let ws: Array(CB) = Array.push(base, value: fn(k: Int) => ArrayBuilder.push(i, k))\n      ArrayBuilder.push(o, Array.get(ws, 1))\n    })\n    ()\n  })`],
+    ["arr-concat-cb-escape-bad", `let _xs = Array.build(fn(o) => {\n    let _ys = Array.build(fn(i: ArrayBuilder(Int)) => {\n      let a: Array(CB) = [fn(k: Int) => ()]\n      let b: Array(CB) = [fn(k: Int) => ArrayBuilder.push(i, k)]\n      let ws: Array(CB) = Array.concat(a, ys: b)\n      ArrayBuilder.push(o, Array.get(ws, 1))\n    })\n    ()\n  })`],
+    ["a1-build-escape-bad", `let _xs = Array.build(fn(o) => {\n    let _ys = Array.build(fn(i: ArrayBuilder(Int)) => {\n      let ws: Array(fn(Int) -> ()) = Array.build(fn(b: ArrayBuilder(fn(Int) -> ())) => ArrayBuilder.push(b, fn(k: Int) => ArrayBuilder.push(i, k)))\n      ArrayBuilder.push(o, Array.get(ws, 0))\n    })\n    ()\n  })`],
+    ["a2-build-second-push-escape-bad", `let _xs = Array.build(fn(o) => {\n    let _ys = Array.build(fn(i: ArrayBuilder(Int)) => {\n      let ws: Array(WrapF) = Array.build(fn(b: ArrayBuilder(WrapF)) => {\n        b.push(WrapF { f: fn(k: Int) => () })\n        b.push(WrapF { f: fn(k: Int) => ArrayBuilder.push(i, k) })\n      })\n      ArrayBuilder.push(o, Array.get(ws, 1))\n    })\n    ()\n  })`],
+    // Neon F1 & F2: record/tuple wrap/unwrap/spread, Array.push/set/concat, and non-poisoning guards.
+    ["f1-rec-wrap-bad", `let _xs = Array.build(fn(o) => {\n    let _ys = Array.build(fn(i: ArrayBuilder(Int)) => {\n      let r: { x: OF } = { x: WrapF { f: fn(k: Int) => ArrayBuilder.push(i, k) } }\n      ArrayBuilder.push(o, r.x)\n    })\n    ()\n  })`],
+    ["f1-rec-unwrap-bad", `let _xs = Array.build(fn(o) => {\n    let _ys = Array.build(fn(i: ArrayBuilder(Int)) => {\n      let w: OF = WrapF { f: fn(k: Int) => ArrayBuilder.push(i, k) }\n      let r: { x: WrapF } = { x: w }\n      ArrayBuilder.push(o, r.x)\n    })\n    ()\n  })`],
+    ["f1-rec-spread-wrap-bad", `let _xs = Array.build(fn(o) => {\n    let _ys = Array.build(fn(i: ArrayBuilder(Int)) => {\n      let base: { x: OF, y: Int } = { x: WrapF { f: fn(k: Int) => () }, y: 1 }\n      let r: { x: OF, y: Int } = { ..base, x: WrapF { f: fn(k: Int) => ArrayBuilder.push(i, k) } }\n      ArrayBuilder.push(o, r.x)\n    })\n    ()\n  })`],
+    ["f1-tup-wrap-bad", `let _xs = Array.build(fn(o) => {\n    let _ys = Array.build(fn(i: ArrayBuilder(Int)) => {\n      let t: (OF, Int) = (WrapF { f: fn(k: Int) => ArrayBuilder.push(i, k) }, 1)\n      ArrayBuilder.push(o, t.0)\n    })\n    ()\n  })`],
+    ["f1-tup-unwrap-bad", `let _xs = Array.build(fn(o) => {\n    let _ys = Array.build(fn(i: ArrayBuilder(Int)) => {\n      let w: OF = WrapF { f: fn(k: Int) => ArrayBuilder.push(i, k) }\n      let t: (WrapF, Int) = (w, 1)\n      ArrayBuilder.push(o, t.0)\n    })\n    ()\n  })`],
+    ["f2-push-wf-bad", `let empty: Array(WrapF) = []\n  let _xs = Array.build(fn(o) => {\n    let _ys = Array.build(fn(i: ArrayBuilder(Int)) => {\n      let xs = Array.push(empty, value: WrapF { f: fn(k: Int) => ArrayBuilder.push(i, k) })\n      ArrayBuilder.push(o, Array.get(xs, 0))\n    })\n    ()\n  })`],
+    ["f2-push-mixed-of-bad", `let empty: Array(WrapF) = []\n  let _xs = Array.build(fn(o) => {\n    let _ys = Array.build(fn(i: ArrayBuilder(Int)) => {\n      let w: OF = WrapF { f: fn(k: Int) => ArrayBuilder.push(i, k) }\n      let xs: Array(WrapF) = Array.push(empty, value: w)\n      ArrayBuilder.push(o, Array.get(xs, 0))\n    })\n    ()\n  })`],
+    ["f2-pipe-push-wf-bad", `let empty: Array(WrapF) = []\n  let _xs = Array.build(fn(o) => {\n    let _ys = Array.build(fn(i: ArrayBuilder(Int)) => {\n      let xs = empty |> Array.push(value: WrapF { f: fn(k: Int) => ArrayBuilder.push(i, k) })\n      ArrayBuilder.push(o, Array.get(xs, 0))\n    })\n    ()\n  })`],
+    ["f2-set-wf-bad", `let base: Array(WrapF) = [WrapF { f: fn(k: Int) => () }]\n  let _xs = Array.build(fn(o) => {\n    let _ys = Array.build(fn(i: ArrayBuilder(Int)) => {\n      let xs = Array.set(base, 0, value: WrapF { f: fn(k: Int) => ArrayBuilder.push(i, k) })\n      ArrayBuilder.push(o, Array.get(xs, 0))\n    })\n    ()\n  })`],
+    ["f2-pipe-set-wf-bad", `let base: Array(WrapF) = [WrapF { f: fn(k: Int) => () }]\n  let _xs = Array.build(fn(o) => {\n    let _ys = Array.build(fn(i: ArrayBuilder(Int)) => {\n      let xs = base |> Array.set(0, value: WrapF { f: fn(k: Int) => ArrayBuilder.push(i, k) })\n      ArrayBuilder.push(o, Array.get(xs, 0))\n    })\n    ()\n  })`],
+    ["f2-no-poison-push-ok", `let empty: Array(WrapF) = []\n  let _xs: Array(Array(WrapF)) = Array.build(fn(o: ArrayBuilder(Array(WrapF))) => {\n    let _ys: Array(Int) = Array.build(fn(i: ArrayBuilder(Int)) => {\n      let _zs = Array.push(empty, value: WrapF { f: fn(k: Int) => ArrayBuilder.push(i, k) })\n      ArrayBuilder.push(i, 1)\n    })\n    ArrayBuilder.push(o, empty)\n  })`],
+    ["f2-no-poison-concat-ok", `let empty: Array(WrapF) = []\n  let _xs: Array(Array(WrapF)) = Array.build(fn(o: ArrayBuilder(Array(WrapF))) => {\n    let _ys: Array(Int) = Array.build(fn(i: ArrayBuilder(Int)) => {\n      let cap: Array(WrapF) = [WrapF { f: fn(k: Int) => ArrayBuilder.push(i, k) }]\n      let _zs = Array.concat(empty, ys: cap)\n      ArrayBuilder.push(i, 1)\n    })\n    ArrayBuilder.push(o, empty)\n  })`],
+    // Astra P0.1: nested `Array.map`/`Array.build` closures returning `b.len`.
+    ["astra-p0-1-map-opaque-bad", `let n = 1\n  let _xs: Array(OThunk) = Array.build(fn(b: ArrayBuilder(OThunk)) => {\n    let w: OThunk = Array.get(Array.map([n], fn(i: Int) => fn() => b.len), 0)\n    b.push(w)\n  })`],
+    ["astra-p0-1-nested-build-bad", `let _xs: Array(fn() -> Int) = Array.build(fn(b: ArrayBuilder(fn() -> Int)) => {\n    let z: fn() -> Int = Array.get(Array.build(fn(a: ArrayBuilder(fn() -> Int)) => a.push(fn() => b.len)), 0)\n    b.push(z)\n  })`],
   ];
 
   const active = cases.filter(([name]) => !filter || `m7/${name}`.includes(filter));
@@ -992,16 +1065,21 @@ async function runOpaqueBuilderMatrix(
   await mapLimit(active, CONCURRENCY, async ([name, body], idx) => {
     const src = `module DM7_${idx}\n${HDR}\npub fn main() -> Int = {\n  ${body}\n  7\n}\n`;
     let oraOk = true;
+    let oraErr = "";
     try {
       typecheckModule(parseModule(src));
-    } catch {
+    } catch (err) {
       oraOk = false;
+      oraErr = err instanceof Error ? err.message : String(err);
     }
     const nat = await runTautcAsync(bin, ["__diff-typecheck", "--stdin"], src);
     let natOk = false;
+    let natErr = "";
     if (nat.status === 0) {
       try {
-        natOk = Boolean((JSON.parse(nat.stdout.trim()) as { ok?: boolean }).ok);
+        const j = JSON.parse(nat.stdout.trim()) as { ok?: boolean; diags?: Array<{ code?: string; message?: string }> };
+        natOk = Boolean(j.ok);
+        natErr = (j.diags ?? []).map((d) => `${d.code}:${d.message}`).join("; ");
       } catch {
         failures.push({ id: `m7/${name}`, detail: `bad JSON from __diff-typecheck` });
         return;
@@ -1010,8 +1088,16 @@ async function runOpaqueBuilderMatrix(
       failures.push({ id: `m7/${name}`, detail: `__diff-typecheck exit ${nat.status}` });
       return;
     }
-    if (oraOk !== natOk) {
-      failures.push({ id: `m7/${name}`, detail: `oracle=${oraOk ? "OK" : "ERR"} vs tautc=${natOk ? "OK" : "ERR"}` });
+    const expOk = name.endsWith("-ok") ? true : name.endsWith("-bad") ? false : null;
+    if (expOk === null) {
+      failures.push({ id: `m7/${name}`, detail: `case name must end with -ok or -bad` });
+      return;
+    }
+    if (oraOk !== expOk || natOk !== expOk) {
+      failures.push({
+        id: `m7/${name}`,
+        detail: `expected=${expOk ? "OK" : "ERR"} oracle=${oraOk ? "OK" : `ERR(${oraErr.slice(0, 70)})`} tautc=${natOk ? "OK" : `ERR(${natErr.slice(0, 70)})`}`,
+      });
     }
   });
   if (failures.length > 0) {

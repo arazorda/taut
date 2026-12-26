@@ -9176,6 +9176,473 @@ pub fn f() -> Int fails E = { { boom }()? }
     { ok: false, code: "TypeMismatch" },
   );
 
+  // --- Commit 89 (#1356 Opus Commit 88 Review Fixes) ---
+  add(
+    "region/c89-opus1-tuple-cb-escape-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+pub opaque type CB = fn(Int) -> ()
+pub export fn wrap() -> () = {
+  let _xs: Array(Int) = Array.build(fn(o) => {
+    let _ys: Array(Int) = Array.build(fn(i) => {
+      let t: (CB, Int) = (fn(k: Int) => ArrayBuilder.push(i, k), 1)
+      ArrayBuilder.push(o, t.0)
+    })
+    o.push(1)
+  })
+  ()
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "region/c89-opus1-record-cb-escape-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+pub opaque type CB = fn(Int) -> ()
+pub export fn wrap() -> () = {
+  let _xs: Array(CB) = Array.build(fn(o) => {
+    let _ys: Array(Int) = Array.build(fn(i) => {
+      let r: { c: CB } = { c: fn(k: Int) => ArrayBuilder.push(i, k) }
+      ArrayBuilder.push(o, r.c)
+    })
+    ()
+  })
+  ()
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "region/c89-opus1-map-cb-escape-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+pub opaque type CB = fn(Int) -> ()
+pub export fn wrap() -> () = {
+  let _xs: Array(CB) = Array.build(fn(o) => {
+    let _ys: Array(Int) = Array.build(fn(i) => {
+      let cs: Array(CB) = Array.map([1], fn(_z) => fn(k: Int) => ArrayBuilder.push(i, k))
+      let c: CB = Array.get(cs, 0)
+      ArrayBuilder.push(o, c)
+    })
+    ()
+  })
+  ()
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "region/c89-opus1-arr-get-opaque-escape-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+pub opaque type CB = fn(Int) -> ()
+pub export fn wrap() -> () = {
+  let _xs: Array(CB) = Array.build(fn(o) => {
+    let _ys: Array(Int) = Array.build(fn(i) => {
+      let cs: Array(fn(Int) -> ()) = [fn(k: Int) => ArrayBuilder.push(i, k)]
+      let c: CB = Array.get(cs, 0)
+      ArrayBuilder.push(o, c)
+    })
+    ()
+  })
+  ()
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "region/c89-opus1-arr-push-escape-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+pub opaque type CB = fn(Int) -> ()
+pub export fn wrap() -> () = {
+  let _xs: Array(CB) = Array.build(fn(o) => {
+    let _ys: Array(Int) = Array.build(fn(i) => {
+      let base: Array(CB) = [fn(_k: Int) => ()]
+      let next: Array(CB) = Array.push(base, value: fn(k: Int) => ArrayBuilder.push(i, k))
+      ArrayBuilder.push(o, Array.get(next, 1))
+    })
+    ()
+  })
+  ()
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "region/c89-opus1-arr-concat-escape-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+pub opaque type CB = fn(Int) -> ()
+pub export fn wrap() -> () = {
+  let _xs: Array(CB) = Array.build(fn(o) => {
+    let _ys: Array(Int) = Array.build(fn(i) => {
+      let a: Array(CB) = [fn(_k: Int) => ()]
+      let b: Array(CB) = [fn(k: Int) => ArrayBuilder.push(i, k)]
+      let c: Array(CB) = Array.concat(a, ys: b)
+      ArrayBuilder.push(o, Array.get(c, 1))
+    })
+    ()
+  })
+  ()
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "region/c89-opus2-a1-build-annot-escape-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+pub export fn wrap() -> () = {
+  let _xs: Array(fn(Int) -> ()) = Array.build(fn(o) => {
+    let _ys: Array(Int) = Array.build(fn(i) => {
+      let ws: Array(fn(Int) -> ()) = Array.build(fn(b) => {
+        ArrayBuilder.push(b, fn(k: Int) => ArrayBuilder.push(i, k))
+      })
+      ArrayBuilder.push(o, Array.get(ws, 0))
+    })
+    ()
+  })
+  ()
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "region/c89-opus2-a2-build-second-push-escape-reject",
+    "region",
+    wrapMod(`
+import Core.Array
+pub struct WrapF { f: fn(Int) -> () }
+pub export fn wrap() -> () = {
+  let _xs: Array(WrapF) = Array.build(fn(o) => {
+    let _ys: Array(Int) = Array.build(fn(i) => {
+      let ws = Array.build(fn(b) => {
+        b.push(WrapF { f: fn(_k) => () })
+        b.push(WrapF { f: fn(k) => i.push(k) })
+      })
+      ArrayBuilder.push(o, Array.get(ws, 0))
+    })
+    ()
+  })
+  ()
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c89-opus-try-catch-pos-ok",
+    "domain",
+    wrapMod(`
+domain Pos = Int in 1..=10
+error Boom = | E
+fn may(n: Int) -> Int fails Boom = { if n == 0 { fail E } else { n } }
+fn mk_p(n: Int) -> Pos = Pos.from_int(n)
+pub export fn wrap(n: Int) -> Pos =
+  try { let _ = may(n: n)?
+    mk_p(n: 1) } catch { Boom.E => 5, }
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c89-opus-contains-int-pos-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+domain Pos = Int in 1..=10
+pub export fn wrap(n: Int, p: Pos) -> Bool = Array.contains([n], p)
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "stdlib/c89-opus-paren-div-euclid-ok",
+    "stdlib",
+    wrapMod(`
+import Core.Int
+pub export fn wrap() -> Int = (Int.div_euclid)(7, 2)
+`),
+    { ok: true },
+  );
+  add(
+    "trait/c89-opus-let-wr-uninst-reject",
+    "trait",
+    wrapMod(`
+pub fn wr(x: a) -> Bool where a: Eq = x == x
+pub export fn wrap() -> Int = { let g = wr
+  let _ = g
+  0 }
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "trait/c89-opus-let-wr-annot-ok",
+    "trait",
+    wrapMod(`
+pub fn wr(x: a) -> Bool where a: Eq = x == x
+pub export fn wrap() -> Bool = { let g: fn(Int) -> Bool = wr
+  g(1) }
+`),
+    { ok: true },
+  );
+
+  // --- Commit 89 Addendum (#1358 Neon F2, F4, F7, F8, F9) ---
+  add(
+    "region/c89-neon-f2-empty-arr-not-poisoned-ok",
+    "region",
+    wrapMod(`
+import Core.Array
+pub struct WrapF { f: fn(Int) -> () }
+pub export fn wrap() -> () = {
+  let _xs: Array(Array(WrapF)) = Array.build(fn(outer) => {
+    let empty: Array(WrapF) = []
+    let _ys: Array(Int) = Array.build(fn(inner) => {
+      let _p = Array.push(empty, value: WrapF { f: fn(k) => inner.push(k) })
+      let _c = Array.concat(empty, ys: [WrapF { f: fn(k) => inner.push(k) }])
+      ()
+    })
+    outer.push(empty)
+  })
+  ()
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c89-neon-f4-paren-contains-lit-oob-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+domain D = Int in 1..=10
+pub export fn wrap(q: D) -> Bool = (Array.contains)([q], 12)
+`),
+    { ok: false, code: "InvalidLiteralBounds" },
+  );
+  add(
+    "domain/c89-neon-f7-pipe-div-missing-divisor-reject",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+pub export fn wrap(a: Decimal53(2), b: Decimal53(2)) -> Decimal53(2) =
+  a |> Decimal.div(b, to: 2, round: HalfEven)
+`),
+    { ok: false, code: "ArgumentOrderOrLabelMismatch" },
+  );
+  add(
+    "domain/c89-neon-f7-pipe-mul-unexpected-b-reject",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+pub export fn wrap(a: Decimal53(2), b: Decimal53(2)) -> Decimal53(2) =
+  a |> Decimal.mul(b: b, to: 2, round: HalfEven)
+`),
+    { ok: false, code: "ArgumentOrderOrLabelMismatch" },
+  );
+  add(
+    "domain/c89-neon-f8-dmul-tryprop-ok",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+domain D = Int in 1..=10
+error E = | Bad
+fn g(q: D) -> D fails E = q
+pub export fn wrap(a: Decimal53(2), q: D) -> Decimal53(2) fails E =
+  Decimal.mul_int(a, g(q: q)?)
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c89-neon-f8-decbig-scale-40-ok",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+pub export fn wrap(a: DecimalBig(2), b: DecimalBig(2)) -> DecimalBig(40) =
+  Decimal.mul(a, b, to: 40, round: HalfEven)
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c89-neon-f8-pipe-decbig-scale-40-ok",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+pub export fn wrap(a: DecimalBig(2), b: DecimalBig(2)) -> DecimalBig(40) =
+  a |> Decimal.mul(b, to: 40, round: HalfEven)
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c89-neon-f9-fc-contains-dom-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+domain D = Int in 1..=10
+pub export fn wrap() -> Int = { let g: fn(Array(D), Int) -> Bool = Array.contains
+  let _ = g
+  0 }
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+
+  // --- Commit 89 Astra Final Deltas (#1369) ---
+  add(
+    "domain/c89-astra-p04-contains-int-op-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub opaque type Pos = Int invariant self > 0
+pub export fn wrap(n: Int) -> Bool = {
+  let p: Pos = 1
+  Array.contains([1], p) && Array.contains([n], p) && (Array.contains)([1], p) && ([1] |> Array.contains(p))
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c89-astra-p1a-dmul-pipe-from-int-ok",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+domain D = Int in 1..=10
+pub export fn wrap(n: Int) -> Decimal53(2) = Decimal.mul_int(1.00d, n |> D.from_int)
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c89-astra-p1a-pipe-dmul-pipe-g-ok",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+domain D = Int in 1..=10
+fn g(n: Int) -> D = D.from_int(n)
+pub export fn wrap(n: Int) -> Decimal53(2) = 1.00d |> Decimal.mul_int(n |> g())
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c89-astra-p1a-dmul-paren-arr-get-reject",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+import Core.Array
+domain D = Int in 1..=10
+pub export fn wrap(n: Int) -> Decimal53(2) = Decimal.mul_int(1.00d, (Array.get)([D.from_int(n)], 0))
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "domain/c89-astra-p1b-dir-mul-unexpected-b-reject",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+pub export fn wrap() -> Decimal53(2) = Decimal.mul(1.00d, b: 2.00d, to: 2, round: HalfEven)
+`),
+    { ok: false, code: "ArgumentOrderOrLabelMismatch" },
+  );
+  add(
+    "domain/c89-astra-p1b-dir-decbig-39-ok",
+    "domain",
+    wrapMod(`
+import Core.Decimal
+pub export fn wrap(x: DecimalBig(2)) -> DecimalBig(39) = Decimal.mul(x, x, to: 39, round: HalfEven)
+`),
+    { ok: true },
+  );
+  add(
+    "type/c89-astra-p1c-fail-nullary-args-reject",
+    "type",
+    wrapMod(`
+error Bad = | E
+pub export fn wrap() -> Int fails Bad = { fail E(7) }
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  // --- Commit 89 Reviewer A2 First-Class/Piped `b.push` Escape Fixes (#1378) ---
+  for (const [id, pushLine] of [
+    ["pipe-call", `WrapF { f: fn(k: Int) => i.push(k) } |> b.push()`],
+    ["pipe-bare", `WrapF { f: fn(k: Int) => i.push(k) } |> b.push`],
+    ["paren", `(b.push)(WrapF { f: fn(k: Int) => i.push(k) })`],
+    ["let-fc", `let p = b.push\n        p(WrapF { f: fn(k: Int) => i.push(k) })`],
+  ] as const) {
+    add(
+      `region/c89-rev-a2-fc-bpush-${id}-escape-reject`,
+      "region",
+      wrapMod(`
+import Core.Array
+pub struct WrapF { f: fn(Int) -> () }
+pub export fn wrap() -> () = {
+  let _xs: Array(WrapF) = Array.build(fn(o) => {
+    let _ys: Array(Int) = Array.build(fn(i) => {
+      let ws: Array(WrapF) = Array.build(fn(b) => {
+        b.push(WrapF { f: fn(_k: Int) => () })
+        ${pushLine}
+      })
+      o.push(Array.get(ws, 1))
+    })
+    ()
+  })
+  ()
+}
+`),
+      { ok: false, code: "TypeMismatch" },
+      { oracleCheck: false },
+    );
+  }
+
+  // --- Commit 89 Reviewer Round 2 HOF Callback Value `A2` Escapes + `(Array.try_map)` (#1382) ---
+  for (const [id, pushExpr] of [
+    ["map-bpush", `let _ = Array.map([WrapF { f: fn(k: Int) => i.push(k) }], b.push)`],
+    ["pipe-map-bpush", `let _ = [WrapF { f: fn(k: Int) => i.push(k) }] |> Array.map(b.push)`],
+    ["paren-map-bpush", `let _ = (Array.map)([WrapF { f: fn(k: Int) => i.push(k) }], b.push)`],
+    ["map-let-f", `let f = fn(w: WrapF) => b.push(w)\n        let _ = Array.map([WrapF { f: fn(k: Int) => i.push(k) }], f)`],
+    ["all-let-f", `let f = fn(w: WrapF) => { b.push(w)\n true }\n        let _ = Array.all([WrapF { f: fn(k: Int) => i.push(k) }], f)`],
+    ["count-let-f", `let f = fn(w: WrapF) => { b.push(w)\n true }\n        let _ = Array.count_by([WrapF { f: fn(k: Int) => i.push(k) }], f)`],
+    ["fold-elem", `let f = fn(_a: (), w: WrapF) => b.push(w)\n        let _ = Array.fold([WrapF { f: fn(k: Int) => i.push(k) }], init: (), step: f)`],
+    ["fold-acc", `let f = fn(a: WrapF, _x: Int) => { b.push(a)\n a }\n        let _ = Array.fold([1], init: WrapF { f: fn(k: Int) => i.push(k) }, step: f)`],
+  ] as const) {
+    add(
+      `region/c89-rev-r2-hof-${id}-escape-reject`,
+      "region",
+      wrapMod(`
+import Core.Array
+pub struct WrapF { f: fn(Int) -> () }
+pub export fn wrap() -> () = {
+  let _xs: Array(WrapF) = Array.build(fn(o) => {
+    let _ys: Array(Int) = Array.build(fn(i) => {
+      let ws: Array(WrapF) = Array.build(fn(b) => {
+        b.push(WrapF { f: fn(_k: Int) => () })
+        ${pushExpr}
+        ()
+      })
+      o.push(Array.get(ws, 1))
+    })
+    ()
+  })
+  ()
+}
+`),
+      { ok: false, code: "TypeMismatch" },
+      { oracleCheck: false },
+    );
+  }
+  add(
+    "type/c89-rev-r2-paren-try-map-reject",
+    "type",
+    wrapMod(`
+import Core.Array
+pub export fn wrap(n: Int) -> Array(Int) = (Array.try_map)([1, 2], fn(x) => x + n)
+`),
+    { ok: false, code: "UnknownField" },
+  );
+
   return cases;
 }
 

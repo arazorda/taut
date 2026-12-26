@@ -1171,6 +1171,149 @@ fn check_try_map_fn_fails(
     }
 }
 
+fn check_callback_sink_arg(
+    mut ctx: CheckCtx,
+    cb_fty: TypeId,
+    pty: TypeId,
+    aty: TypeId,
+    sp: taut_syntax.NodeSpan,
+) {
+    let sink_regs: RegionSetId = collect_sink_regions(mut ctx.env.pool, cb_fty)
+    if sink_regs.raw == 0u32 { return }
+    let aregs: RegionSetId = collect_ty_regions(mut ctx.env.pool, aty)
+    let anom: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, aty)
+    let all_a: RegionSetId = ctx.env.pool.union_regions(aregs, anom)
+    if all_a.raw == 0u32 { return }
+    if region_set_has_inner_than(ctx.env.pool, all_a, sink_regs) {
+        ctx.diag("TypeMismatch", sp, "Scoped ArrayBuilder or closure capturing it cannot escape into an outer-region closure")
+    } else {
+        propagate_sink_regions_to_builders(mut ctx, sink_regs, pty, aty, all_a, sp)
+    }
+}
+
+fn propagate_sink_regions_to_builders(
+    mut ctx: CheckCtx,
+    sink_regs: RegionSetId,
+    pty: TypeId,
+    aty: TypeId,
+    all_a: RegionSetId,
+    sp: taut_syntax.NodeSpan,
+) {
+    if sink_regs.raw == 0u32 || all_a.raw == 0u32 { return }
+    let src_v: view std.Vec<u32> = ctx.env.pool.region_sets[sink_regs.raw.to_u64()]
+    let regs_copy: Vec<u32> = Vec.with_capacity(src_v.len())
+    let k: u64 = 0u64
+    while k < src_v.len() {
+        regs_copy.push(src_v[k])
+        k = k + 1u64
+    }
+    let is_inf_p: bool = ctx.env.pool.kind(pty) is TypeKind.TypeVar { is_infer: true, .. }
+    let ri: u64 = 0u64
+    while ri < regs_copy.len() {
+        let b_reg: u32 = regs_copy[ri]
+        if b_reg > 0u32 {
+            let should_merge: bool = match ctx.builder_elem_tys.get_view(b_reg) {
+                Option.Some(raw_e) => {
+                    let be: TypeId = TypeId { raw: raw_e.to_owned() }
+                    (ctx.env.pool.kind(be) is TypeKind.TypeVar { is_infer: true, .. })
+                        || type_eq_strict(ctx.env.pool, be, pty)
+                        || type_eq_strict(ctx.env.pool, be, aty)
+                        || (type_tag(ctx.env.pool.kind(be)) == type_tag(ctx.env.pool.kind(pty)) && ctx.env.pool.kind(be) == ctx.env.pool.kind(pty))
+                },
+                Option.None => true,
+            }
+            if should_merge {
+                record_builder_push_elem(mut ctx, b_reg, pty, aty, is_inf_p, sp)
+            }
+        }
+        ri = ri + 1u64
+    }
+}
+
+fn record_builder_push_elem(
+    mut ctx: CheckCtx,
+    b_reg: u32,
+    elem: TypeId,
+    tv: TypeId,
+    is_infer: bool,
+    sp: taut_syntax.NodeSpan,
+) {
+    if b_reg == 0u32 { return }
+    if is_infer { let _ = ctx.builder_strong_elem_regs.insert(b_reg) }
+    match ctx.builder_elem_tys.get_view(b_reg) {
+        Option.Some(prev_raw) => {
+            let prev_t: TypeId = TypeId { raw: prev_raw.to_owned() }
+            let next_t: TypeId = prev_t
+            if is_infer {
+                match ctx.env.pool.kind(prev_t) {
+                    TypeKind.Domain { def: pd, unnarrowed: pu } => {
+                        match ctx.env.pool.kind(tv) {
+                            TypeKind.Domain { def: td, unnarrowed: tu } => {
+                                if pd.raw == td.raw {
+                                    if pu != tu { next_t = ctx.env.pool.mk_domain(pd, true) }
+                                } else {
+                                    let _ = ctx.check_assign(prev_t, tv, sp, "builder_push")
+                                }
+                            },
+                            _ => { let _ = ctx.check_assign(prev_t, tv, sp, "builder_push") },
+                        }
+                    },
+                    _ => { let _ = ctx.check_assign(prev_t, tv, sp, "builder_push") },
+                }
+            }
+            let merged_t: TypeId = merge_regions_into_expected(mut ctx.env.pool, next_t, tv)
+            if merged_t.raw != prev_t.raw {
+                ctx.builder_elem_tys.insert(b_reg, merged_t.raw)
+            }
+        },
+        Option.None => {
+            if is_infer {
+                ctx.builder_elem_tys.insert(b_reg, tv.raw)
+            } else {
+                let merged_t: TypeId = merge_regions_into_expected(mut ctx.env.pool, elem, tv)
+                ctx.builder_elem_tys.insert(b_reg, merged_t.raw)
+            }
+        },
+    }
+}
+
+fn is_decimal_mul_int_forbidden_dom_expr(ast: taut_syntax.Ast, expr_id: u32) -> bool {
+    let cur: u32 = unwrap_paren_expr(ast, expr_id)
+    while true {
+        match ast.exprs[cur.to_u64()].kind {
+            taut_syntax.ExprKind.Pipe { right, .. } => {
+                cur = unwrap_paren_expr(ast, right)
+            },
+            taut_syntax.ExprKind.Call { callee, .. } => {
+                let c_unw: u32 = unwrap_paren_expr(ast, callee)
+                return match ast.exprs[c_unw.to_u64()].kind {
+                    taut_syntax.ExprKind.Field { target: gt, field: gf } => {
+                        let gfn: view str = ast.idents[gf.to_u64()].name
+                        if gfn == "get" {
+                            match collect_field_chain_segs(ast, gt) {
+                                Option.Some(gsegs) => {
+                                    (gsegs.len() == 1u64 && gsegs[0] == "Array")
+                                        || (gsegs.len() == 2u64 && gsegs[0] == "Core" && gsegs[1] == "Array")
+                                },
+                                Option.None => false,
+                            }
+                        } else {
+                            false
+                        }
+                    },
+                    _ => false,
+                }
+            },
+            taut_syntax.ExprKind.Block { .. } => return true,
+            taut_syntax.ExprKind.If { .. } => return true,
+            taut_syntax.ExprKind.Match { .. } => return true,
+            taut_syntax.ExprKind.TryCatch { .. } => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn check_builtin_call(
     mut ctx: CheckCtx,
     qualifier: view str,
@@ -1559,7 +1702,7 @@ fn check_builtin_call(
                         if !check_array_get_opaque_assign(mut ctx, expected, elem, a0.span) {
                             TY_ERROR
                         } else {
-                            expected
+                            merge_regions_into_expected(mut ctx.env.pool, expected, elem)
                         }
                     } else {
                         elem
@@ -1633,8 +1776,10 @@ fn check_builtin_call(
             }
             if ctx.env.pool.kind(t0) is TypeKind.Array { .. } {
                 let joined_elem: TypeId = join_generic_domains(mut ctx.env.pool, elem_ty, val_ty)
-                if joined_elem.raw != elem_ty.raw {
-                    return Option.Some(ctx.env.pool.mk_array(joined_elem))
+                let m_e1: TypeId = merge_regions_into_expected(mut ctx.env.pool, joined_elem, elem_ty)
+                let m_e2: TypeId = merge_regions_into_expected(mut ctx.env.pool, m_e1, val_ty)
+                if m_e2.raw != elem_ty.raw {
+                    return Option.Some(ctx.env.pool.mk_array(m_e2))
                 }
             }
             return Option.Some(t0)
@@ -1670,7 +1815,9 @@ fn check_builtin_call(
                 },
             }
             if (ctx.env.pool.kind(t0) is TypeKind.Array { .. }) && (ctx.env.pool.kind(t1) is TypeKind.Array { .. }) {
-                return Option.Some(join_generic_domains(mut ctx.env.pool, t0, t1))
+                let jc: TypeId = join_generic_domains(mut ctx.env.pool, t0, t1)
+                let mc1: TypeId = merge_regions_into_expected(mut ctx.env.pool, jc, t0)
+                return Option.Some(merge_regions_into_expected(mut ctx.env.pool, mc1, t1))
             }
             return Option.Some(t0)
         }
@@ -1803,32 +1950,7 @@ fn check_builtin_call(
             } else if b_reg > 0u32 && region_set_has_gt(ctx.env.pool, all_item_regs, b_reg - 1u32) {
                 ctx.diag("TypeMismatch", sp, "Cannot push closure capturing ArrayBuilder into itself")
             }
-            if is_infer_elem_q {
-                if b_reg > 0u32 { let _ = ctx.builder_strong_elem_regs.insert(b_reg) }
-                match ctx.builder_elem_tys.get_view(b_reg) {
-                    Option.Some(prev_raw) => {
-                        let prev_t: TypeId = TypeId { raw: prev_raw.to_owned() }
-                        match ctx.env.pool.kind(prev_t) {
-                            TypeKind.Domain { def: pd, unnarrowed: pu } => {
-                                match ctx.env.pool.kind(tv) {
-                                    TypeKind.Domain { def: td, unnarrowed: tu } => {
-                                        if pd.raw == td.raw {
-                                            if pu != tu { ctx.builder_elem_tys.insert(b_reg, ctx.env.pool.mk_domain(pd, true).raw) }
-                                        } else {
-                                            let _ = ctx.check_assign(prev_t, tv, sp, "builder_push")
-                                        }
-                                    },
-                                    _ => { let _ = ctx.check_assign(prev_t, tv, sp, "builder_push") },
-                                }
-                            },
-                            _ => { let _ = ctx.check_assign(prev_t, tv, sp, "builder_push") },
-                        }
-                    },
-                    Option.None => {
-                        if b_reg > 0u32 { ctx.builder_elem_tys.insert(b_reg, tv.raw) }
-                    },
-                }
-            }
+            record_builder_push_elem(mut ctx, b_reg, elem, tv, is_infer_elem_q, sp)
             return Option.Some(TY_UNIT)
         }
         if fn_name == "len" {
@@ -1885,44 +2007,7 @@ fn check_builtin_call(
                 let want_m1: view str = if is_big_m1 { "BigInt" } else { "Int" }
                 ctx.diag("TypeMismatch", a1.span, "Decimal.mul_int expects '${want_m1}' multiplier, got '${s1}'")
             } else if ctx.env.pool.kind(t1) is TypeKind.Domain { .. } {
-                let k_m1: taut_syntax.ExprKind = ctx.ast.exprs[unwrap_paren_expr(ctx.ast, a1.value).to_u64()].kind
-                let is_dom_conv_m1: bool = match k_m1 {
-                    taut_syntax.ExprKind.Call { callee: dc_m1, .. } => match ctx.ast.exprs[dc_m1.to_u64()].kind {
-                        taut_syntax.ExprKind.Field { field: df_m1, .. } => {
-                            let dfn: view str = ctx.ast.idents[df_m1.to_u64()].name
-                            dfn == "from_int" || dfn == "from_decimal"
-                        },
-                        _ => false,
-                    },
-                    _ => false,
-                }
-                let is_ctrl_or_call_m1: bool = !is_dom_conv_m1 && (match k_m1 {
-                    taut_syntax.ExprKind.Call { callee: gc_m1, .. } => match ctx.ast.exprs[gc_m1.to_u64()].kind {
-                        taut_syntax.ExprKind.Field { target: gt_m1, field: gf_m1 } => {
-                            let gfn: view str = ctx.ast.idents[gf_m1.to_u64()].name
-                            if gfn == "get" {
-                                match collect_field_chain_segs(ctx.ast, gt_m1) {
-                                    Option.Some(gsegs) => {
-                                        (gsegs.len() == 1u64 && gsegs[0] == "Array")
-                                            || (gsegs.len() == 2u64 && gsegs[0] == "Core" && gsegs[1] == "Array")
-                                    },
-                                    Option.None => false,
-                                }
-                            } else {
-                                false
-                            }
-                        },
-                        _ => false,
-                    },
-                    taut_syntax.ExprKind.Pipe { .. } => true,
-                    taut_syntax.ExprKind.Block { .. } => true,
-                    taut_syntax.ExprKind.If { .. } => true,
-                    taut_syntax.ExprKind.Match { .. } => true,
-                    taut_syntax.ExprKind.TryCatch { .. } => true,
-                    taut_syntax.ExprKind.TryProp { .. } => true,
-                    _ => false,
-                })
-                if is_ctrl_or_call_m1 {
+                if is_decimal_mul_int_forbidden_dom_expr(ctx.ast, a1.value) {
                     let s1: str = format_type(ctx.env.pool, ctx.env.interner, t1)
                     let want_m1: view str = if is_big_m1 { "BigInt" } else { "Int" }
                     ctx.diag("DomainMismatch", a1.span, "Cannot implicitly convert domain '${s1}' to '${want_m1}'")
@@ -1950,6 +2035,9 @@ fn check_builtin_call(
             let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
             let a2: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 2u32).to_u64()]
             let a3: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 3u32).to_u64()]
+            if a0.kind != 0u8 {
+                ctx.diag("ArgumentOrderOrLabelMismatch", a0.span, "First argument to 'Decimal.${fn_name}' must be positional")
+            }
             if fn_name == "div" {
                 let lbl_ok: bool = if a1.kind == 1u8 && a1.label != taut_syntax.NO_ID {
                     ctx.ast.idents[a1.label.to_u64()].name == "divisor"
@@ -1959,6 +2047,8 @@ fn check_builtin_call(
                 if !lbl_ok {
                     ctx.diag("ArgumentOrderOrLabelMismatch", a1.span, "Second argument to 'Decimal.div' must be named 'divisor:'")
                 }
+            } else if a1.kind != 0u8 {
+                ctx.diag("ArgumentOrderOrLabelMismatch", a1.span, "Second argument to '@commutative' 'Decimal.mul' must be positional")
             }
             if fn_name == "mul" || fn_name == "div" {
                 let to_ok: bool = if a2.kind == 1u8 && a2.label != taut_syntax.NO_ID { ctx.ast.idents[a2.label.to_u64()].name == "to" } else { false }
@@ -1990,8 +2080,8 @@ fn check_builtin_call(
             let to_scale: u8 = extract_int_arg_u8(ctx.ast, a2.value)
             let use_big: bool = is_decimal_big_ty(ctx.env.pool, t0) || is_decimal_big_ty(ctx.env.pool, t1)
             if use_big {
-                if to_scale < 1u8 || to_scale > 38u8 {
-                    ctx.diag("InvalidDecimalScale", sp, "Decimal.${fn_name} 'to:' scale must be in 1..=38 for DecimalBig")
+                if to_scale < 1u8 {
+                    ctx.diag("InvalidDecimalScale", sp, "Decimal.${fn_name} 'to:' scale must be >= 1 for DecimalBig")
                     return Option.Some(TY_NEVER)
                 }
                 return Option.Some(ctx.env.pool.mk_decimal_big(to_scale))
@@ -2301,6 +2391,8 @@ fn check_callback_2(
                         let fp1: TypeId = ctx.env.pool.id_at(fp, 1u32)
                         check_deferred_cb_param(mut ctx, fp0, p0_ty, sp, reason)
                         check_deferred_cb_param(mut ctx, fp1, p1_ty, sp, reason)
+                        check_callback_sink_arg(mut ctx, fty, fp0, p0_ty, sp)
+                        check_callback_sink_arg(mut ctx, fty, fp1, p1_ty, sp)
                     }
                     if fails.len > 0u32 {
                         ctx.diag("TypeMismatch", sp, "Callback cannot fail")
@@ -2584,7 +2676,7 @@ fn check_callback_1(
                 }
             } else if eff_ret_hint.raw != NO_TYPE && bty.raw != eff_ret_hint.raw && (eff_ret_has_op || bty_has_op) {
                 if ctx.check_assign(eff_ret_hint, bty, sp, reason) {
-                    eff_ret_hint
+                    merge_regions_into_expected(mut ctx.env.pool, eff_ret_hint, bty)
                 } else {
                     bty
                 }
@@ -2651,7 +2743,9 @@ fn check_callback_1(
                     if fp.len != 1u32 {
                         ctx.diag("ArityMismatch", sp, "Callback expects 1 parameter, got ${fp.len}")
                     } else {
-                        let _ = ctx.check_assign(ctx.env.pool.id_at(fp, 0u32), p0_ty, sp, reason)
+                        let fp0_c1: TypeId = ctx.env.pool.id_at(fp, 0u32)
+                        let _ = ctx.check_assign(fp0_c1, p0_ty, sp, reason)
+                        check_callback_sink_arg(mut ctx, fty, fp0_c1, p0_ty, sp)
                     }
                     check_callback_uses_and_fails(mut ctx, fails, uses, false, sp, reason)
                     ret
@@ -2856,7 +2950,9 @@ fn check_array_map(
                     if fp.len != 1u32 {
                         ctx.diag("ArityMismatch", sp, "Array.map callback expects 1 parameter, got ${fp.len}")
                     } else {
-                        let _ = ctx.check_assign(ctx.env.pool.id_at(fp, 0u32), elem_ty, sp, "map")
+                        let fp0_m: TypeId = ctx.env.pool.id_at(fp, 0u32)
+                        let _ = ctx.check_assign(fp0_m, elem_ty, sp, "map")
+                        check_callback_sink_arg(mut ctx, ft, fp0_m, elem_ty, sp)
                     }
                     if is_try {
                         check_try_map_fails(mut ctx, fails, direct_try_map, prev_tc_map, prev_fdefs_map.view_of(), sp)
@@ -3100,32 +3196,7 @@ fn check_call_expr_inner(
                         } else if reg > 0u32 && region_set_has_gt(ctx.env.pool, all_item_regs, reg - 1u32) {
                             ctx.diag("TypeMismatch", sp, "Cannot push closure capturing ArrayBuilder into itself")
                         }
-                        if is_infer_elem_m {
-                            if reg > 0u32 { let _ = ctx.builder_strong_elem_regs.insert(reg) }
-                            match ctx.builder_elem_tys.get_view(reg) {
-                                Option.Some(prev_raw) => {
-                                    let prev_t: TypeId = TypeId { raw: prev_raw.to_owned() }
-                                    match ctx.env.pool.kind(prev_t) {
-                                        TypeKind.Domain { def: pd, unnarrowed: pu } => {
-                                            match ctx.env.pool.kind(item_ty) {
-                                                TypeKind.Domain { def: td, unnarrowed: tu } => {
-                                                    if pd.raw == td.raw {
-                                                        if pu != tu { ctx.builder_elem_tys.insert(reg, ctx.env.pool.mk_domain(pd, true).raw) }
-                                                    } else {
-                                                        let _ = ctx.check_assign(prev_t, item_ty, a0.span, "builder_push")
-                                                    }
-                                                },
-                                                _ => { let _ = ctx.check_assign(prev_t, item_ty, a0.span, "builder_push") },
-                                            }
-                                        },
-                                        _ => { let _ = ctx.check_assign(prev_t, item_ty, a0.span, "builder_push") },
-                                    }
-                                },
-                                Option.None => {
-                                    if reg > 0u32 { ctx.builder_elem_tys.insert(reg, item_ty.raw) }
-                                },
-                            }
-                        }
+                        record_builder_push_elem(mut ctx, reg, elem, item_ty, is_infer_elem_m, a0.span)
                         return TY_UNIT
                     },
                     _ => {},
@@ -3319,26 +3390,38 @@ fn check_call_expr_inner(
                                 ctx.diag("ArgumentOrderOrLabelMismatch", sp, "First-class function values erase parameter labels; pass positional arguments")
                             }
                             let t0_pc: TypeId = check_expr(mut ctx, a0_pc.value, TypeId { raw: NO_TYPE })
-                            let t1_pc: TypeId = check_expr(mut ctx, a1_pc.value, TypeId { raw: NO_TYPE })
                             match expect_array_elem(mut ctx, t0_pc, a0_pc.span, "Array.contains") {
                                 Option.Some(elem_pc) => {
+                                    // Neon F4: parenthesized `(Array.contains)(xs, x)` binds `a` from
+                                    // `xs` first and checks `x` directly against `elem_pc` (matching
+                                    // Phase 0A `typecheck.ts:6200-6215`).
+                                    let t1_pc: TypeId = check_expr(mut ctx, a1_pc.value, elem_pc)
                                     let _ = ctx.check_assign(elem_pc, t1_pc, a1_pc.span, "contains")
-                                    let joined_pc: TypeId = join_branch_ty(mut ctx.env.pool, elem_pc, t1_pc)
-                                    let tr_pc: TraitCheckResult = check_trait(ctx.env.pool, ctx.env.payloads, joined_pc, BuiltinTrait.Eq, ctx.where_bounds)
+                                    let tr_pc: TraitCheckResult = check_trait(ctx.env.pool, ctx.env.payloads, elem_pc, BuiltinTrait.Eq, ctx.where_bounds)
                                     if tr_pc != TraitCheckResult.Ok {
                                         ctx.diag(TraitCheckResult.error_code(tr_pc), sp, "Array.contains requires Eq element type")
                                     }
-                                    let inst_pc_p: [TypeId; 2] = [ctx.env.pool.mk_array(joined_pc), joined_pc]
+                                    let inst_pc_p: [TypeId; 2] = [ctx.env.pool.mk_array(elem_pc), elem_pc]
                                     ctx.env.record_call_inst_params(ctx.mod_idx, ctx.cur_expr_id, inst_pc_p)
                                 },
-                                Option.None => return TY_ERROR,
+                                Option.None => {
+                                    let _ = check_expr(mut ctx, a1_pc.value, TypeId { raw: NO_TYPE })
+                                    return TY_ERROR
+                                },
                             }
                             return TY_BOOL
+                        }
+                        if (qual == "Array" || qual == "Core.Array") && fn_nm == "try_map" {
+                            ctx.diag("UnknownField", sp, "Module 'Core.Array' exports no member 'try_map'")
+                            return TY_ERROR
                         }
                         if fn_nm != "from_int" && fn_nm != "from_decimal" && fn_nm != "build"
                             && fn_nm != "fold" && fn_nm != "sum_by" && fn_nm != "prefix_sum_by"
                             && !(qual == "Decimal" && (fn_nm == "mul" || fn_nm == "div" || fn_nm == "mul_int" || fn_nm == "rescale"))
                             && !(qual == "Core.Decimal" && (fn_nm == "mul" || fn_nm == "div" || fn_nm == "mul_int" || fn_nm == "rescale"))
+                            && !((qual == "Int" || qual == "Core.Int") && (fn_nm == "div_euclid" || fn_nm == "rem_euclid"))
+                            && !((qual == "Float64" || qual == "Core.Float64") && fn_nm == "total_cmp")
+                            && !((qual == "Text" || qual == "Core.Text") && (fn_nm == "is_empty" || fn_nm == "utf16_len" || fn_nm == "utf8_byte_len" || fn_nm == "scalar_count" || fn_nm == "compare_scalar" || fn_nm == "compare_utf16"))
                         {
                             match check_builtin_call(mut ctx, qual, fn_nm, args_sr, sp, expected) {
                                 Option.Some(res) => return res,
@@ -3406,6 +3489,8 @@ fn check_call_expr_inner(
                     let all_a: RegionSetId = ctx.env.pool.union_regions(aregs, anom)
                     if region_set_has_inner_than(ctx.env.pool, all_a, sink_regs) {
                         ctx.diag("TypeMismatch", sp, "Scoped ArrayBuilder or closure capturing it cannot escape into an outer-region closure")
+                    } else {
+                        propagate_sink_regions_to_builders(mut ctx, sink_regs, pty, aty, all_a, sp)
                     }
                 }
                 arg_tys.push(aty)
@@ -3482,6 +3567,10 @@ fn check_call_expr_inner(
             } else {
                 ret
             }
+        },
+        TypeKind.Error { .. } => {
+            ctx.diag("TypeMismatch", sp, "Nullary error variant does not take positional tuple arguments")
+            TY_ERROR
         },
         TypeKind.Never => {
             ctx.diag("NonCallableType", sp, "Cannot call value of non-function type 'Never'")
@@ -5126,15 +5215,18 @@ fn replace_implicit_builder_reg_rec(mut ctx: CheckCtx, ty: TypeId, target_reg: u
                 res.push(ni)
                 i = i + 1u32
             }
-            let out_s: TypeId = if changed { ctx.env.pool.mk_struct(def, res.view_of()) } else { ty }
             let seen_d: std.Set<u32> = std.Set.new()
-            if ty_contains_builder_def(ctx.env.structs.view_of(), ctx.env.adts.view_of(), ctx.env.pool, out_s, mut seen_d) {
-                let cur_nom: RegionSetId = ctx.env.pool.get_nominal_regions(out_s)
-                let add_r: RegionSetId = region_set_from_single(mut ctx.env.pool, target_reg)
-                let merged_nom: RegionSetId = ctx.env.pool.union_regions(cur_nom, add_r)
-                ctx.env.pool.set_nominal_regions(out_s, merged_nom)
+            let cur_nom_s: RegionSetId = ctx.env.pool.get_nominal_regions(ty)
+            let need_r_s: bool = ty_contains_builder_def(ctx.env.structs.view_of(), ctx.env.adts.view_of(), ctx.env.pool, ty, mut seen_d)
+            let add_r_s: RegionSetId = if need_r_s { region_set_from_single(mut ctx.env.pool, target_reg) } else { RegionSetId { raw: 0u32 } }
+            let merged_nom_s: RegionSetId = if need_r_s { ctx.env.pool.union_regions(cur_nom_s, add_r_s) } else { cur_nom_s }
+            if !changed && merged_nom_s.raw == cur_nom_s.raw {
+                ty
+            } else {
+                let out_s: TypeId = ctx.env.pool.mk_struct(def, res.view_of())
+                if merged_nom_s.raw != 0u32 { ctx.env.pool.set_nominal_regions(out_s, merged_nom_s) }
+                out_s
             }
-            out_s
         },
         TypeKind.Adt { def, args, is_open } => {
             let changed: bool = false
@@ -5147,15 +5239,18 @@ fn replace_implicit_builder_reg_rec(mut ctx: CheckCtx, ty: TypeId, target_reg: u
                 res.push(ni)
                 i = i + 1u32
             }
-            let out_a: TypeId = if changed { ctx.env.pool.mk_adt(def, res.view_of(), is_open) } else { ty }
             let seen_d: std.Set<u32> = std.Set.new()
-            if ty_contains_builder_def(ctx.env.structs.view_of(), ctx.env.adts.view_of(), ctx.env.pool, out_a, mut seen_d) {
-                let cur_nom: RegionSetId = ctx.env.pool.get_nominal_regions(out_a)
-                let add_r: RegionSetId = region_set_from_single(mut ctx.env.pool, target_reg)
-                let merged_nom: RegionSetId = ctx.env.pool.union_regions(cur_nom, add_r)
-                ctx.env.pool.set_nominal_regions(out_a, merged_nom)
+            let cur_nom_a: RegionSetId = ctx.env.pool.get_nominal_regions(ty)
+            let need_r_a: bool = ty_contains_builder_def(ctx.env.structs.view_of(), ctx.env.adts.view_of(), ctx.env.pool, ty, mut seen_d)
+            let add_r_a: RegionSetId = if need_r_a { region_set_from_single(mut ctx.env.pool, target_reg) } else { RegionSetId { raw: 0u32 } }
+            let merged_nom_a: RegionSetId = if need_r_a { ctx.env.pool.union_regions(cur_nom_a, add_r_a) } else { cur_nom_a }
+            if !changed && merged_nom_a.raw == cur_nom_a.raw {
+                ty
+            } else {
+                let out_a: TypeId = ctx.env.pool.mk_adt(def, res.view_of(), is_open)
+                if merged_nom_a.raw != 0u32 { ctx.env.pool.set_nominal_regions(out_a, merged_nom_a) }
+                out_a
             }
-            out_a
         },
         _ => ty,
     }
@@ -6030,6 +6125,8 @@ fn check_pipe_fn_value_call(
                 let all_lp: RegionSetId = ctx.env.pool.union_regions(lregs_p, lnom_p)
                 if region_set_has_inner_than(ctx.env.pool, all_lp, sink_regs_p) {
                     ctx.diag("TypeMismatch", sp, "Scoped ArrayBuilder or closure capturing it cannot escape into an outer-region closure")
+                } else if params.len >= 1u32 {
+                    propagate_sink_regions_to_builders(mut ctx, sink_regs_p, ctx.env.pool.id_at(params, 0u32), lty, all_lp, sp)
                 }
             }
             let ai_l: u32 = 0u32
@@ -6205,6 +6302,17 @@ pub fn check_pipe_call_rhs_ex(
                     match qual_opt {
                         Option.Some(qual) => {
                             let q: view str = if qual.starts_with("Core.") { qual[5u64..qual.len()] } else { qual }
+                            // Neon F5: never shadow an imported user-defined module in pipe position!
+                            if !qual.starts_with("Core.") && (q == "Array" || q == "Int" || q == "Text" || q == "Decimal" || q == "Float64") {
+                                let p_user_segs: Vec<str> = Vec.new()
+                                p_user_segs.push(q.to_owned())
+                                p_user_segs.push(fn_nm.clone())
+                                let p_user_lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, p_user_segs)
+                                if p_user_lk.found && !p_user_lk.is_private && p_user_lk.kind == DECL_KIND_FN {
+                                    let p_finfo: FnInfo = ctx.env.fns[p_user_lk.idx.to_u64()]
+                                    return check_user_fn_call_pipe_ex(mut ctx, p_finfo, true, lty, args, sp, false, expected)
+                                }
+                            }
                             if q == "Array" && fn_nm == "len" && args.len == 0u32 {
                                 if !ctx.has_import("Core.Array") {
                                     ctx.diag("UnknownConstructor", sp, "Unknown qualified path '${qual}' (add 'import Core.Array')")
@@ -6552,7 +6660,9 @@ pub fn check_pipe_call_rhs_ex(
                                                     ui = ui + 1u32
                                                 }
                                                 if fp.len == 1u32 {
-                                                    let _ = ctx.check_assign(ctx.env.pool.id_at(fp, 0u32), elem_ty, sp, "map")
+                                                    let fp0_pm: TypeId = ctx.env.pool.id_at(fp, 0u32)
+                                                    let _ = ctx.check_assign(fp0_pm, elem_ty, sp, "map")
+                                                    check_callback_sink_arg(mut ctx, ft, fp0_pm, elem_ty, sp)
                                                 }
                                                 ret
                                             },
@@ -6576,6 +6686,35 @@ pub fn check_pipe_call_rhs_ex(
                                 let a0: view taut_syntax.CallArg = ctx.ast.call_args[args.start.to_u64()]
                                 let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args.start + 1u32).to_u64()]
                                 let a2: view taut_syntax.CallArg = ctx.ast.call_args[(args.start + 2u32).to_u64()]
+                                // Neon F7: validate argument labels on piped `Decimal.mul`/`Decimal.div`.
+                                if fn_nm == "div" {
+                                    let lbl_ok_p: bool = if a0.kind == 1u8 && a0.label != taut_syntax.NO_ID {
+                                        ctx.ast.idents[a0.label.to_u64()].name == "divisor"
+                                    } else {
+                                        false
+                                    }
+                                    if !lbl_ok_p {
+                                        ctx.diag("ArgumentOrderOrLabelMismatch", a0.span, "Second argument to 'Decimal.div' must be named 'divisor:'")
+                                    }
+                                } else if a0.kind != 0u8 {
+                                    ctx.diag("ArgumentOrderOrLabelMismatch", a0.span, "Second argument to '@commutative' 'Decimal.mul' must be positional")
+                                }
+                                let to_ok_p: bool = if a1.kind == 1u8 && a1.label != taut_syntax.NO_ID {
+                                    ctx.ast.idents[a1.label.to_u64()].name == "to"
+                                } else {
+                                    false
+                                }
+                                let round_ok_p: bool = if a2.kind == 1u8 && a2.label != taut_syntax.NO_ID {
+                                    ctx.ast.idents[a2.label.to_u64()].name == "round"
+                                } else {
+                                    false
+                                }
+                                if !to_ok_p {
+                                    ctx.diag("ArgumentOrderOrLabelMismatch", a1.span, "Third argument to 'Decimal.${fn_nm}' must be named 'to:'")
+                                }
+                                if !round_ok_p {
+                                    ctx.diag("ArgumentOrderOrLabelMismatch", a2.span, "Fourth argument to 'Decimal.${fn_nm}' must be named 'round:'")
+                                }
                                 let t1: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
                                 if !is_decimal_ty(ctx.env.pool, lty) && ctx.env.pool.kind(lty) != TypeKind.Never {
                                     ctx.diag("TypeMismatch", sp, "Decimal.${fn_nm} expects Decimal lhs")
@@ -6593,8 +6732,8 @@ pub fn check_pipe_call_rhs_ex(
                                 let to_scale: u8 = extract_int_arg_u8(ctx.ast, a1.value)
                                 let use_big_p: bool = is_decimal_big_ty(ctx.env.pool, lty) || is_decimal_big_ty(ctx.env.pool, t1)
                                 if use_big_p {
-                                    if to_scale < 1u8 || to_scale > 38u8 {
-                                        ctx.diag("InvalidDecimalScale", sp, "Decimal.${fn_nm} 'to:' scale must be in 1..=38 for DecimalBig")
+                                    if to_scale < 1u8 {
+                                        ctx.diag("InvalidDecimalScale", sp, "Decimal.${fn_nm} 'to:' scale must be >= 1 for DecimalBig")
                                         return TY_NEVER
                                     }
                                     return ctx.env.pool.mk_decimal_big(to_scale)
@@ -6632,44 +6771,7 @@ pub fn check_pipe_call_rhs_ex(
                                     let want_pm1: view str = if is_big_pm1 { "BigInt" } else { "Int" }
                                     ctx.diag("TypeMismatch", a0.span, "Decimal.mul_int expects '${want_pm1}' multiplier, got '${s1}'")
                                 } else if ctx.env.pool.kind(t1) is TypeKind.Domain { .. } {
-                                    let k_pm1: taut_syntax.ExprKind = ctx.ast.exprs[unwrap_paren_expr(ctx.ast, a0.value).to_u64()].kind
-                                    let is_dom_conv_pm1: bool = match k_pm1 {
-                                        taut_syntax.ExprKind.Call { callee: dc_pm1, .. } => match ctx.ast.exprs[dc_pm1.to_u64()].kind {
-                                            taut_syntax.ExprKind.Field { field: df_pm1, .. } => {
-                                                let dfnp: view str = ctx.ast.idents[df_pm1.to_u64()].name
-                                                dfnp == "from_int" || dfnp == "from_decimal"
-                                            },
-                                            _ => false,
-                                        },
-                                        _ => false,
-                                    }
-                                    let is_ctrl_or_call_pm1: bool = !is_dom_conv_pm1 && (match k_pm1 {
-                                        taut_syntax.ExprKind.Call { callee: gc_pm1, .. } => match ctx.ast.exprs[gc_pm1.to_u64()].kind {
-                                            taut_syntax.ExprKind.Field { target: gt_pm1, field: gf_pm1 } => {
-                                                let gfnp: view str = ctx.ast.idents[gf_pm1.to_u64()].name
-                                                if gfnp == "get" {
-                                                    match collect_field_chain_segs(ctx.ast, gt_pm1) {
-                                                        Option.Some(gsegsp) => {
-                                                            (gsegsp.len() == 1u64 && gsegsp[0] == "Array")
-                                                                || (gsegsp.len() == 2u64 && gsegsp[0] == "Core" && gsegsp[1] == "Array")
-                                                        },
-                                                        Option.None => false,
-                                                    }
-                                                } else {
-                                                    false
-                                                }
-                                            },
-                                            _ => false,
-                                        },
-                                        taut_syntax.ExprKind.Pipe { .. } => true,
-                                        taut_syntax.ExprKind.Block { .. } => true,
-                                        taut_syntax.ExprKind.If { .. } => true,
-                                        taut_syntax.ExprKind.Match { .. } => true,
-                                        taut_syntax.ExprKind.TryCatch { .. } => true,
-                                        taut_syntax.ExprKind.TryProp { .. } => true,
-                                        _ => false,
-                                    })
-                                    if is_ctrl_or_call_pm1 {
+                                    if is_decimal_mul_int_forbidden_dom_expr(ctx.ast, a0.value) {
                                         let s1: str = format_type(ctx.env.pool, ctx.env.interner, t1)
                                         let want_pm1: view str = if is_big_pm1 { "BigInt" } else { "Int" }
                                         ctx.diag("DomainMismatch", a0.span, "Cannot implicitly convert domain '${s1}' to '${want_pm1}'")
@@ -6748,8 +6850,10 @@ pub fn check_pipe_call_rhs_ex(
                                 let _ = ctx.check_assign(elem_ty, t2, a1.span, "Array.set")
                                 if ctx.env.pool.kind(lty) is TypeKind.Array { .. } {
                                     let joined_elem: TypeId = join_generic_domains(mut ctx.env.pool, elem_ty, t2)
-                                    if joined_elem.raw != elem_ty.raw {
-                                        return ctx.env.pool.mk_array(joined_elem)
+                                    let m_e1: TypeId = merge_regions_into_expected(mut ctx.env.pool, joined_elem, elem_ty)
+                                    let m_e2: TypeId = merge_regions_into_expected(mut ctx.env.pool, m_e1, t2)
+                                    if m_e2.raw != elem_ty.raw {
+                                        return ctx.env.pool.mk_array(m_e2)
                                     }
                                 }
                                 return lty
@@ -6776,8 +6880,10 @@ pub fn check_pipe_call_rhs_ex(
                                 let _ = ctx.check_assign(elem_ty, t1, a0.span, "Array.push")
                                 if ctx.env.pool.kind(lty) is TypeKind.Array { .. } {
                                     let joined_elem: TypeId = join_generic_domains(mut ctx.env.pool, elem_ty, t1)
-                                    if joined_elem.raw != elem_ty.raw {
-                                        return ctx.env.pool.mk_array(joined_elem)
+                                    let m_e1: TypeId = merge_regions_into_expected(mut ctx.env.pool, joined_elem, elem_ty)
+                                    let m_e2: TypeId = merge_regions_into_expected(mut ctx.env.pool, m_e1, t1)
+                                    if m_e2.raw != elem_ty.raw {
+                                        return ctx.env.pool.mk_array(m_e2)
                                     }
                                 }
                                 return lty
@@ -6803,7 +6909,9 @@ pub fn check_pipe_call_rhs_ex(
                                 let t1: TypeId = check_expr(mut ctx, a0.value, lty)
                                 let _ = ctx.check_assign(lty, t1, a0.span, "Array.concat")
                                 if (ctx.env.pool.kind(lty) is TypeKind.Array { .. }) && (ctx.env.pool.kind(t1) is TypeKind.Array { .. }) {
-                                    return join_generic_domains(mut ctx.env.pool, lty, t1)
+                                    let jc_p: TypeId = join_generic_domains(mut ctx.env.pool, lty, t1)
+                                    let mc_p1: TypeId = merge_regions_into_expected(mut ctx.env.pool, jc_p, lty)
+                                    return merge_regions_into_expected(mut ctx.env.pool, mc_p1, t1)
                                 }
                                 return lty
                             }
@@ -6875,7 +6983,7 @@ pub fn check_pipe_call_rhs_ex(
                                         if !check_array_get_opaque_assign(mut ctx, expected, elem_ty, sp) {
                                             return TY_ERROR
                                         }
-                                        return expected
+                                        return merge_regions_into_expected(mut ctx.env.pool, expected, elem_ty)
                                     }
                                 }
                                 return elem_ty
@@ -6936,32 +7044,7 @@ pub fn check_pipe_call_rhs_ex(
                                 } else if b_reg > 0u32 && region_set_has_gt(ctx.env.pool, all_item_regs, b_reg - 1u32) {
                                     ctx.diag("TypeMismatch", sp, "Cannot push closure capturing ArrayBuilder into itself")
                                 }
-                                if is_infer_elem_q {
-                                    if b_reg > 0u32 { let _ = ctx.builder_strong_elem_regs.insert(b_reg) }
-                                    match ctx.builder_elem_tys.get_view(b_reg) {
-                                        Option.Some(prev_raw) => {
-                                            let prev_t: TypeId = TypeId { raw: prev_raw.to_owned() }
-                                            match ctx.env.pool.kind(prev_t) {
-                                                TypeKind.Domain { def: pd, unnarrowed: pu } => {
-                                                    match ctx.env.pool.kind(tv) {
-                                                        TypeKind.Domain { def: td, unnarrowed: tu } => {
-                                                            if pd.raw == td.raw {
-                                                                if pu != tu { ctx.builder_elem_tys.insert(b_reg, ctx.env.pool.mk_domain(pd, true).raw) }
-                                                            } else {
-                                                                let _ = ctx.check_assign(prev_t, tv, sp, "builder_push")
-                                                            }
-                                                        },
-                                                        _ => { let _ = ctx.check_assign(prev_t, tv, sp, "builder_push") },
-                                                    }
-                                                },
-                                                _ => { let _ = ctx.check_assign(prev_t, tv, sp, "builder_push") },
-                                            }
-                                        },
-                                        Option.None => {
-                                            if b_reg > 0u32 { ctx.builder_elem_tys.insert(b_reg, tv.raw) }
-                                        },
-                                    }
-                                }
+                                record_builder_push_elem(mut ctx, b_reg, elem, tv, is_infer_elem_q, sp)
                                 return TY_UNIT
                             }
                             if q == "ArrayBuilder" && fn_nm == "len" && args.len == 0u32 {
@@ -7094,6 +7177,17 @@ pub fn check_pipe_call_rhs_ex(
                         }
                         match tqopt {
                             Option.Some(tq) => {
+                                if !tq.starts_with("Core.") && (tq == "Array" || tq == "Text") {
+                                    let f_usegs: Vec<str> = Vec.new()
+                                    f_usegs.push(tq.clone())
+                                    f_usegs.push(mem.to_owned())
+                                    let f_ulk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, f_usegs)
+                                    if f_ulk.found && !f_ulk.is_private && f_ulk.kind == DECL_KIND_FN {
+                                        let f_finfo: FnInfo = ctx.env.fns[f_ulk.idx.to_u64()]
+                                        let empty_args: taut_syntax.SliceRange = taut_syntax.SliceRange { start: 0u32, len: 0u32 }
+                                        return check_user_fn_call_pipe_ex(mut ctx, f_finfo, true, lty, empty_args, sp, false, expected)
+                                    }
+                                }
                                 if (tq == "Text" || tq == "Core.Text") && (mem == "is_empty" || mem == "utf16_len" || mem == "utf8_byte_len" || mem == "scalar_count") {
                                     if !ctx.has_import("Core.Text") {
                                         ctx.diag("UnknownConstructor", sp, "Unknown qualified path '${tq}' (add 'import Core.Text')")
@@ -7214,6 +7308,8 @@ pub fn check_pipe_call_rhs_ex(
                             let all_lp: RegionSetId = ctx.env.pool.union_regions(lregs_p, lnom_p)
                             if region_set_has_inner_than(ctx.env.pool, all_lp, sink_regs_p) {
                                 ctx.diag("TypeMismatch", sp, "Scoped ArrayBuilder or closure capturing it cannot escape into an outer-region closure")
+                            } else {
+                                propagate_sink_regions_to_builders(mut ctx, sink_regs_p, ctx.env.pool.id_at(params, 0u32), lty, all_lp, sp)
                             }
                         }
                     }

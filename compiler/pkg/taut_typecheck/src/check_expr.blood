@@ -464,6 +464,77 @@ fn check_dec_lit(
     }
 }
 
+fn check_fn_as_value(
+    mut ctx: CheckCtx,
+    finfo: FnInfo,
+    sp: taut_syntax.NodeSpan,
+    expected: TypeId,
+) -> TypeId {
+    if finfo.where_var_names.len() == 0u64 {
+        return make_fn_type_from_info(mut ctx.env, finfo)
+    }
+    if expected.raw != NO_TYPE {
+        match ctx.env.pool.kind(expected) {
+            TypeKind.Fn { params: ep, ret: er, fails: _, uses: _, regions: _ } => {
+                if ep.len == finfo.param_types.len().to_u32() {
+                    let subst: SubstMap = SubstMap.new()
+                    let pi: u32 = 0u32
+                    while pi < ep.len {
+                        let _ = unify_generic(mut ctx.env.pool, finfo.param_types[pi.to_u64()], ctx.env.pool.id_at(ep, pi), mut subst, false)
+                        pi = pi + 1u32
+                    }
+                    let _ = unify_generic(mut ctx.env.pool, finfo.ret_type, er, mut subst, false)
+                    let wi: u64 = 0u64
+                    while wi < finfo.where_var_names.len() {
+                        let wn: view str = finfo.where_var_names[wi]
+                        let wbits: u8 = finfo.where_bits[wi]
+                        let matched_ty: Option<TypeId> = Option.None
+                        let pk: u64 = 0u64
+                        while pk < finfo.param_types.len() && matched_ty.is_none() {
+                            matched_ty = find_subst_for_var_name(ctx.env.pool, finfo.param_types[pk], wn, subst)
+                            pk = pk + 1u64
+                        }
+                        if matched_ty.is_none() {
+                            matched_ty = find_subst_for_var_name(ctx.env.pool, finfo.ret_type, wn, subst)
+                        }
+                        match matched_ty {
+                            Option.Some(sty) => {
+                                if (wbits & BOUND_EQ) != 0u8 {
+                                    let r = check_trait(ctx.env.pool, ctx.env.payloads, sty, BuiltinTrait.Eq, ctx.where_bounds)
+                                    if r != TraitCheckResult.Ok { ctx.diag(TraitCheckResult.error_code(r), sp, "Type argument for '${wn}' in '${finfo.name}' must satisfy Eq") }
+                                }
+                                if (wbits & BOUND_ORD) != 0u8 {
+                                    let r = check_trait(ctx.env.pool, ctx.env.payloads, sty, BuiltinTrait.Ord, ctx.where_bounds)
+                                    if r != TraitCheckResult.Ok { ctx.diag(TraitCheckResult.error_code(r), sp, "Type argument for '${wn}' in '${finfo.name}' must satisfy Ord") }
+                                }
+                                if (wbits & BOUND_HASH) != 0u8 {
+                                    let r = check_trait(ctx.env.pool, ctx.env.payloads, sty, BuiltinTrait.Hash, ctx.where_bounds)
+                                    if r != TraitCheckResult.Ok { ctx.diag(TraitCheckResult.error_code(r), sp, "Type argument for '${wn}' in '${finfo.name}' must satisfy Hash") }
+                                }
+                                if (wbits & BOUND_DEBUG) != 0u8 {
+                                    let r = check_trait(ctx.env.pool, ctx.env.payloads, sty, BuiltinTrait.Debug, ctx.where_bounds)
+                                    if r != TraitCheckResult.Ok { ctx.diag(TraitCheckResult.error_code(r), sp, "Type argument for '${wn}' in '${finfo.name}' must satisfy Debug") }
+                                }
+                            },
+                            Option.None => {
+                                ctx.diag("TypeMismatch", sp, "Cannot resolve type parameter '${wn}' for `where` bound on '${finfo.name}'")
+                            },
+                        }
+                        wi = wi + 1u64
+                    }
+                    let base_fn_ty: TypeId = make_fn_type_from_info(mut ctx.env, finfo)
+                    let inst_fn_ty: TypeId = substitute_ty(mut ctx.env.pool, base_fn_ty, subst)
+                    let _ = ctx.check_assign(expected, inst_fn_ty, sp, "fn_value")
+                    return expected
+                }
+            },
+            _ => {},
+        }
+    }
+    ctx.diag("TypeMismatch", sp, "Cannot reference generic function '${finfo.name}' with 'where' bounds as an uninstantiated first-class value")
+    TY_NEVER
+}
+
 fn check_ident_expr(
     mut ctx: CheckCtx,
     nm: view str,
@@ -493,7 +564,7 @@ fn check_ident_expr(
                 ctx.diag("RequiresFunctionAsValueForbidden", sp, "Function '${nm}' declares 'requires' precondition and cannot be used as a first-class value")
                 return TY_NEVER
             }
-            return make_fn_type_from_info(mut ctx.env, finfo)
+            return check_fn_as_value(mut ctx, finfo, sp, expected)
         }
     }
     // Check nullary ADT / Error constructors (with ambiguity check for shared bare names, `C82-11`!).
@@ -936,7 +1007,7 @@ fn check_path_expr(
         }
         if lk.kind == DECL_KIND_FN {
             let finfo: FnInfo = ctx.env.fns[lk.idx.to_u64()]
-            return make_fn_type_from_info(mut ctx.env, finfo)
+            return check_fn_as_value(mut ctx, finfo, sp, expected)
         }
     }
     let pb = std.bytes.Bytes.new()
@@ -1912,7 +1983,7 @@ fn check_tuple_expr(
         if !tup_hint_only && ehint.raw != NO_TYPE && ety.raw != ehint.raw && !contains_infer_var(ctx.env.pool, ehint) {
             if (ctx.env.pool.kind(ehint) is TypeKind.Opaque { .. }) || (ctx.env.pool.kind(ety) is TypeKind.Opaque { .. }) {
                 if ctx.check_assign(ehint, ety, ctx.ast.exprs[eid.to_u64()].span, "tuple_lit_elem") {
-                    ety = ehint
+                    ety = merge_regions_into_expected(mut ctx.env.pool, ehint, ety)
                 }
             }
         }
@@ -2121,7 +2192,7 @@ fn check_record_lit(
         if fhint.raw != NO_TYPE && fty.raw != fhint.raw && !contains_infer_var(ctx.env.pool, fhint) {
             if (ctx.env.pool.kind(fhint) is TypeKind.Opaque { .. }) || (ctx.env.pool.kind(fty) is TypeKind.Opaque { .. }) {
                 if (!rec_hint_only || allow_map_scalar_rl) && ctx.check_assign(fhint, fty, fi.span, "record_lit_field") {
-                    fty = fhint
+                    fty = merge_regions_into_expected(mut ctx.env.pool, fhint, fty)
                 }
             }
         }
@@ -3453,7 +3524,7 @@ fn check_field_expr(
                             ctx.diag("RequiresFunctionAsValueForbidden", sp, "Function '${q}.${fnm}' has 'requires' and cannot be used as value")
                             return TY_ERROR
                         }
-                        return make_fn_type_from_info(mut ctx.env, finfo)
+                        return check_fn_as_value(mut ctx, finfo, sp, expected)
                     }
                 }
             }
@@ -3523,7 +3594,12 @@ fn check_field_expr(
                                         if !type_eq_strict(ctx.env.pool, elem, t1) {
                                             let se: str = format_type(ctx.env.pool, ctx.env.interner, elem)
                                             let st1: str = format_type(ctx.env.pool, ctx.env.interner, t1)
-                                            ctx.diag("TypeMismatch", sp, "Type mismatch: expected '${se}', got '${st1}'")
+                                            let code_fc: view str = if (ctx.env.pool.kind(elem) is TypeKind.Domain { .. }) || (ctx.env.pool.kind(t1) is TypeKind.Domain { .. }) {
+                                                "DomainMismatch"
+                                            } else {
+                                                "TypeMismatch"
+                                            }
+                                            ctx.diag(code_fc, sp, "Type mismatch: expected '${se}', got '${st1}'")
                                         }
                                     },
                                     _ => {
@@ -5483,7 +5559,12 @@ fn check_try_catch_expr(
             pdi = pdi + 1u64
         }
     }
-    let joined: TypeId = bty
+    let joined: TypeId = if expected.raw != NO_TYPE && !eff_try_ho && ctx.env.pool.kind(bty) != TypeKind.Never {
+        let _ = ctx.check_assign(expected, bty, sp, "branch")
+        merge_regions_into_expected(mut ctx.env.pool, expected, bty)
+    } else {
+        bty
+    }
     let i: u32 = 0u32
     while i < arms.len {
         let arm: view taut_syntax.MatchArm = ctx.ast.match_arms[(arms.start + i).to_u64()]
@@ -5502,7 +5583,13 @@ fn check_try_catch_expr(
         let aty: TypeId = check_expr(mut ctx, arm.body, catch_exp)
         ctx.hint_only = false
         ctx.pop_scope()
-        if ctx.env.pool.kind(joined) == TypeKind.Never {
+        if expected.raw != NO_TYPE && !eff_try_ho {
+            if ctx.env.pool.kind(aty) != TypeKind.Never {
+                let _ = ctx.check_assign(expected, aty, sp, "branch")
+                let base_tc: TypeId = if ctx.env.pool.kind(joined) == TypeKind.Never { expected } else { joined }
+                joined = merge_regions_into_expected(mut ctx.env.pool, base_tc, aty)
+            }
+        } else if ctx.env.pool.kind(joined) == TypeKind.Never {
             joined = aty
         } else if ctx.env.pool.kind(aty) != TypeKind.Never {
             if !cmp_types_compatible(ctx.env.pool, joined, aty)
