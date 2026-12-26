@@ -4012,29 +4012,11 @@ void bad; void badN;
       add(`${id}-${tag}`, (b) => run3WayCase(b, `${id}-${tag}`, src, "main", [vInt(arg)], { isExport: true, specs }));
     }
   }
-  // 2-way `taut_interp` + `taut_js` soundness check for piped `Array.fold` in later `if` branch
-  // (frozen Phase 0A returns `ok: 99`, whereas both native `taut_interp` and `taut_js` trap `DomainBoundViolation`).
+  // 3-way parity check for piped `Array.fold` in later `if` branch (`y: D~` -> `ok: 99`, matching frozen Phase 0A via SSOT `fold_acc_tys`).
   for (const specs of [false, true]) {
     const tag = specs ? "specs" : "default";
-    add(`c1119/r1-pipe-fold-oob-${tag}`, async (b) => {
-      const src = `module BK16\n${C1119_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let y = if n > 9 { q } else { [n] |> Array.fold(init: q, step: fn(acc, i) => acc + acc) }\n  if y > D.max { 99 } else { 1 }\n}\n`;
-      const evFlags = ["__diff-eval", "--stdin", "--fn", "BK16.main", "--args", JSON.stringify([{ k: "Int", v: 6 }])];
-      if (!specs) evFlags.push("--no-contracts");
-      const ev = spawnSync(b, evFlags, { input: src, encoding: "utf8" });
-      assertEq(ev.status, 0, `r1-pipe-fold-oob-${tag}: __diff-eval failed`);
-      const evRes = JSON.parse(ev.stdout.trim()) as { status: string; kind?: string };
-      assertEq(evRes.status, "trap", `r1-pipe-fold-oob-${tag}: interp status mismatch`);
-      assertEq(evRes.kind, "DomainBoundViolation", `r1-pipe-fold-oob-${tag}: interp trap mismatch`);
-      const outDir = mkdtempSync(join(tmpdir(), "taut_bk_"));
-      tempDirs.push(outDir);
-      const jsFlags = specs ? ["build", "--js", "--runtime-check-specs", "--stdin", "--out", outDir] : ["build", "--js", "--stdin", "--out", outDir];
-      const bp = spawnSync(b, jsFlags, { input: src, encoding: "utf8" });
-      assertEq(bp.status, 0, `r1-pipe-fold-oob-${tag}: build --js failed`);
-      const jm = (await import(pathToFileURL(join(outDir, "BK16.mjs")).href)) as { main: (x: number) => unknown };
-      let caughtKind = "";
-      try { jm.main(6); } catch (e) { caughtKind = (e as { kind?: string }).kind ?? String(e); }
-      assertEq(caughtKind, "DomainBoundViolation", `r1-pipe-fold-oob-${tag}: JS trap mismatch`);
-    });
+    const src = `module BK16\n${C1119_HDR}pub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let y = if n > 9 { q } else { [n] |> Array.fold(init: q, step: fn(acc, i) => acc + acc) }\n  if y > D.max { 99 } else { 1 }\n}\n`;
+    add(`c1119/r1-pipe-fold-oob-${tag}`, (b) => run3WayCase(b, `c1119/r1-pipe-fold-oob-${tag}`, src, "main", [vInt(6)], { isExport: true, specs }));
   }
 
   // =========================================================================

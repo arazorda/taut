@@ -106,6 +106,7 @@ interface MatrixFn {
   fnName: string;
   arg: number;
   srcBody: string;
+  nativeExpectInt?: number;
 }
 
 interface MatrixModule {
@@ -144,8 +145,14 @@ async function runRuntimeMatrix(
   await mapLimit(filteredMods, 4, async (mod) => {
     // 1. Validate each fn individually with Phase 0A; assert rejection parity for oracle-rejected fns!
     const validFns: Array<{ fn: MatrixFn; oracleDefault: EvalOutcome; oracleSpecs: EvalOutcome }> = [];
+    const nativeOnlyFns: Array<{ fn: MatrixFn; oracleDefault: EvalOutcome; oracleSpecs: EvalOutcome }> = [];
     const rejectedFns: Array<{ fn: MatrixFn; singleSrc: string; oraErr: string }> = [];
     for (const fn of mod.fns) {
+      if (fn.nativeExpectInt !== undefined) {
+        const okOut: EvalOutcome = { status: "ok", value: { k: "Int", v: String(fn.nativeExpectInt) } };
+        nativeOnlyFns.push({ fn, oracleDefault: okOut, oracleSpecs: okOut });
+        continue;
+      }
       const singleSrc = `module ${mod.modName}\n${mod.header}\n${mod.extraDecls ?? ""}\n${fn.srcBody}\n`;
       let checked: ReturnType<typeof typecheckModule>;
       try {
@@ -194,6 +201,40 @@ async function runRuntimeMatrix(
         }
         if (natOk && !RUNTIME_MATRIX_ALLOW_ACCEPT.has(fn.id)) {
           failures.push({ id: `${fn.id}-reject`, detail: `UNSOUND ACCEPT: oracle=ERR(${oraErr.slice(0, 90)}) vs tautc=OK` });
+        }
+      });
+    }
+    if (nativeOnlyFns.length > 0) {
+      await mapLimit(nativeOnlyFns, CONCURRENCY, async ({ fn, oracleDefault, oracleSpecs }) => {
+        const singleSrc = `module ${mod.modName}\n${mod.header}\n${mod.extraDecls ?? ""}\n${fn.srcBody}\n`;
+        for (const specs of [false, true]) {
+          total++;
+          const tag = specs ? "specs" : "default";
+          const expected = specs ? oracleSpecs : oracleDefault;
+          const evArgs = ["__diff-eval", "--stdin", "--fn", `${mod.modName}.${fn.fnName}`, "--args", JSON.stringify([oracleToTagged(vInt(fn.arg))])];
+          if (!specs) evArgs.push("--no-contracts");
+          const ev = await runTautcAsync(bin, evArgs, singleSrc);
+          if (ev.status !== 0) {
+            failures.push({ id: `${fn.id}-${tag}`, detail: `interp exit ${ev.status}: ${(ev.stderr || ev.stdout).trim().slice(0, 180)}` });
+            continue;
+          }
+          const nat = JSON.parse(ev.stdout.trim()) as EvalOutcome;
+          if (!outcomesMatch(expected, nat)) {
+            failures.push({ id: `${fn.id}-${tag}`, detail: `interp mismatch: expected=${fmtOut(expected)} vs interp=${fmtOut(nat)}` });
+          }
+          const outDir = makeTempDir(`dm-${fn.fnName}-${tag}-`);
+          const bArgs = ["build", "--js", "--no-cache", "--stdin", "--out", outDir];
+          if (specs) bArgs.push("--runtime-check-specs");
+          const br = runTautcSync(bin, bArgs, singleSrc);
+          if (br.status !== 0) {
+            failures.push({ id: `${fn.id}-${tag}`, detail: `js build failed: ${(br.stderr || br.stdout).trim().slice(0, 180)}` });
+            continue;
+          }
+          const jm = (await import(pathToFileURL(join(outDir, `${mod.modName}.mjs`)).href)) as Record<string, (...a: unknown[]) => unknown>;
+          const jsOut = callJsExport(jm[fn.fnName]!, fn.arg);
+          if (!outcomesMatch(expected, jsOut)) {
+            failures.push({ id: `${fn.id}-${tag}`, detail: `JS mismatch: expected=${fmtOut(expected)} vs js=${fmtOut(jsOut)}` });
+          }
         }
       });
     }
@@ -921,6 +962,9 @@ function buildCommit87Matrix(): MatrixModule[] {
     `pub struct GP(x, y) { a: x, b: y }`,
     `pub struct W(a) { v: a, w: Int }`,
     `pub struct R95 { x: Int }`,
+    `pub struct P96 { a: Int, b: Int }`,
+    `pub struct S96b { a: D, b: Int }`,
+    `pub type Box96 = | Wrap96 { a: Int, b: Int } | Pair96(Int, Int) | Empty96`,
     `pub type TV95 = | TV { x: Int }`,
     `pub type V(x, y) = | V(x, y)`,
     `pub type O(a) = | S(a) | N`,
@@ -1053,6 +1097,30 @@ function buildCommit87Matrix(): MatrixModule[] {
     `fn mk_set(n: Int) -> Array(D) = { let q = D.from_int(n)\n  (Array.set)([q + q], 99, q) }`,
     `fn mk_slc(n: Int) -> Array(D) = { let q = D.from_int(n)\n  (Array.slice)([q + q], 99, 100) }`,
     `fn may(n: Int) -> Int fails { E } = { if n == 6 { fail E.Boom } else { n } }`,
+    `fn boom_c96() -> Int fails { E } = fail E.Boom`,
+    `fn div_c96(n: Int) -> Pos = 10 / n`,
+    `fn apply_c96(x: a, f: fn(a) -> a) -> a = f(x)`,
+    `fn keep_c96(x: Int, y: D) -> D = y`,
+    `fn second_c96(a: a, b: b) -> b = b`,
+    `fn app_c96(f: fn(Int) -> Int, y: D) -> D = y`,
+    `fn valid_c96(n: Int) -> Bool = { let check: fn(Int) -> Bool fails { E } = fn(x: Int) => { let _p = P96 { a: 1, b: may(n: x)? }\n  true }\n  try { check(n)? } catch { Boom => false, } }`,
+    `fn price_c96(n: Int) -> Int = { let f: fn(Int) -> Int fails { E } = fn(x: Int) => P96 { a: x, b: may(n: x)? }.b\n  try { f(n)? + 1 } catch { Boom => 0, } }`,
+    `fn price_rec_c96(n: Int) -> Int = { let f: fn(Int) -> Int fails { E } = fn(x: Int) => { a: x, b: may(n: x)? }.b\n  try { f(n)? + 1 } catch { Boom => 0, } }`,
+    `fn price_tup_c96(n: Int) -> Int = { let f: fn(Int) -> (Int, Int) fails { E } = fn(x: Int) => (x, may(n: x)?)\n  try { f(n)?.1 } catch { Boom => 0, } }`,
+    `fn price_adtsv_c96(n: Int) -> Int = { let f: fn(Int) -> Box96 fails { E } = fn(x: Int) => Wrap96 { a: x, b: may(n: x)? }\n  try { match f(n)? { Wrap96 { b, .. } => b, Pair96(_, b) => b, Empty96 => -1, } } catch { Boom => 0, } }`,
+    `fn price_adtpv_c96(n: Int) -> Int = { let f: fn(Int) -> Box96 fails { E } = fn(x: Int) => Pair96(x, may(n: x)?)\n  try { match f(n)? { Wrap96 { b, .. } => b, Pair96(_, b) => b, Empty96 => -1, } } catch { Boom => 0, } }`,
+    `fn req_c96_valid(n: Int) -> Int\n  requires valid_c96(n: n)\n  = n`,
+    `fn req_c96_price(n: Int) -> Int\n  requires price_c96(n: n) == 0\n  = n`,
+    `fn req_c96_price_rec(n: Int) -> Int\n  requires price_rec_c96(n: n) == 0\n  = n`,
+    `fn req_c96_price_tup(n: Int) -> Int\n  requires price_tup_c96(n: n) == 0\n  = n`,
+    `fn req_c96_price_adtsv(n: Int) -> Int\n  requires price_adtsv_c96(n: n) == 0\n  = n`,
+    `fn req_c96_price_adtpv(n: Int) -> Int\n  requires price_adtpv_c96(n: n) == 0\n  = n`,
+    `fn add2_c96b(a: Int, b: Int) -> Int = a + b`,
+    `fn mk_step_c96b(k: Int) -> fn(D, Int) -> D = fn(a: D, x: Int) => a`,
+    `fn h_b2_spread_c96b(n: Int) -> Int = { let f: fn(Int) -> Int fails { E } = fn(x: Int) => R95 { ..R95 { x: 0 }, x: may(n: x)? }.x\n  try { f(n)? } catch { Boom => 99, } }`,
+    `fn h_b2_struct_c96b(n: Int) -> Int = { let q = D.from_int(5)\n  let f: fn(Int) -> Int fails { E } = fn(x: Int) => S96b { a: q, b: may(n: x)? }.b\n  try { f(n)? } catch { Boom => 99, } }`,
+    `fn req_c96b_spread(n: Int) -> Int\n  requires h_b2_spread_c96b(n: n) == 99\n  = 1`,
+    `fn req_c96b_struct(n: Int) -> Int\n  requires h_b2_struct_c96b(n: n) == 99\n  = 1`,
     `fn val(v: a) -> a fails { E } = v`,
     `fn id(v: a) -> a = v`,
   ].join("\n");
@@ -1270,6 +1338,52 @@ function buildCommit87Matrix(): MatrixModule[] {
     { id: "m6/c95/contains-first-f", fnName: "g_195", arg: 6, srcBody: `pub export fn g_195(n: Int) -> Int = {\n  let p = mk_p(n: 1)\n  try { if Array.contains([1], first_f(a: p, n: n)) { 1 } else { 2 } } catch { Boom => 77, }\n}` },
     { id: "m6/c95/set-div0-before-try", fnName: "g_196", arg: 6, srcBody: `pub export fn g_196(n: Int) -> Int = {\n  let p = mk_p(n: 1)\n  try { let _a = (Array.set)([1], 1 / (n - n), { let _ = may(n: n)?\n      p })\n    1 } catch { Boom => 2, }\n}` },
     { id: "m6/c95/fold-cb-blk-try", fnName: "g_197", arg: 6, srcBody: `pub export fn g_197(n: Int) -> Int = {\n  try { Array.fold([1], init: 0, step: { let _ = may(n: n)?\n    fn(a: Int, i: Int) => a + i }) } catch { Boom => 2, }\n}` },
+    // Commit 96: Opus B1 fallible closures in contracts, Astra P0.3–P0.5, SSOT Array.fold parity (Astra P0.1/P0.2/P0.6 + Opus B2).
+    { id: "m6/c96/req-b1-valid", fnName: "g_198", arg: 6, srcBody: `pub export fn g_198(n: Int) -> Int = req_c96_valid(n: n)` },
+    { id: "m6/c96/req-b1-price", fnName: "g_199", arg: 6, srcBody: `pub export fn g_199(n: Int) -> Int = req_c96_price(n: n)` },
+    { id: "m6/c96/req-b1-price-rec", fnName: "g_200", arg: 6, srcBody: `pub export fn g_200(n: Int) -> Int = req_c96_price_rec(n: n)` },
+    { id: "m6/c96/req-b1-price-tup", fnName: "g_201", arg: 6, srcBody: `pub export fn g_201(n: Int) -> Int = req_c96_price_tup(n: n)` },
+    { id: "m6/c96/req-b1-price-adtsv", fnName: "g_202", arg: 6, srcBody: `pub export fn g_202(n: Int) -> Int = req_c96_price_adtsv(n: n)` },
+    { id: "m6/c96/req-b1-price-adtpv", fnName: "g_203", arg: 6, srcBody: `pub export fn g_203(n: Int) -> Int = req_c96_price_adtpv(n: n)` },
+    { id: "m6/c96/p03-contains-direct", fnName: "g_204", arg: 6, srcBody: `pub export fn g_204(n: Int) -> Int = {\n  try { let _ = Array.contains([div_c96(n: n - n)], boom_c96()?)\n    1 } catch { Boom => 2, }\n}` },
+    { id: "m6/c96/p03-contains-paren", fnName: "g_205", arg: 6, srcBody: `pub export fn g_205(n: Int) -> Int = {\n  try { let _ = (Array.contains)([div_c96(n: n - n)], boom_c96()?)\n    1 } catch { Boom => 2, }\n}` },
+    { id: "m6/c96/p03-contains-pipe", fnName: "g_206", arg: 6, srcBody: `pub export fn g_206(n: Int) -> Int = {\n  try { let _ = [div_c96(n: n - n)] |> Array.contains(boom_c96()?)\n    1 } catch { Boom => 2, }\n}` },
+    { id: "m6/c96/p03-contains-implicit", fnName: "g_207", arg: 6, srcBody: `pub export fn g_207(n: Int) -> Int = {\n  try { let _ = Array.contains([div_c96(n: n - n)], boom_c96())\n    1 } catch { Boom => 2, }\n}` },
+    { id: "m6/c96/p04-apply-lam-d", fnName: "g_208", arg: 6, srcBody: `pub export fn g_208(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if q == apply_c96(x: q, f: fn(x: D) => x) { 1 } else { 0 }\n}` },
+    { id: "m6/c96/p05-fold-blk-lam-d", fnName: "g_209", arg: 6, srcBody: `pub export fn g_209(n: Int) -> Int = {\n  let q = D.from_int(n)\n  try { let _ = Array.fold([1], init: q - q, step: { let _ = boom_c96()?\n      fn(a: D, i: Int) => a })\n    1 } catch { Boom => 2, }\n}` },
+    { id: "m6/c96/ssot-fold-sub-q", fnName: "g_210", arg: 6, srcBody: `pub export fn g_210(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if q == ([1] |> Array.fold(init: q, step: fn(a, i) => a + a)) - q { 1 } else { 0 }\n}` },
+    { id: "m6/c96/ssot-paren-contains-id-F", fnName: "g_211", arg: 6, srcBody: `pub export fn g_211(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if (Array.contains)([q], id(v: [0, 1] |> Array.fold(init: q, step: fn(a, i) => if i == 0 { q + q } else { q }))) { 1 } else { 0 }\n}` },
+    { id: "m6/c96/ssot-q-eq-keep-F", fnName: "g_212", arg: 6, srcBody: `pub export fn g_212(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if q == keep_c96(x: n, y: [0, 1] |> Array.fold(init: q, step: fn(a, i) => if i == 0 { q + q } else { q })) { 1 } else { 0 }\n}` },
+    { id: "m6/c96/ssot-first-q-F-eq-q", fnName: "g_213", arg: 6, srcBody: `pub export fn g_213(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if first_d(x: q, y: [0, 1] |> Array.fold(init: q, step: fn(a, i) => if i == 0 { q + q } else { q })) == q { 1 } else { 0 }\n}` },
+    { id: "m6/c96/ssot-contains-fst-q-F", fnName: "g_214", arg: 6, srcBody: `pub export fn g_214(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if Array.contains([q], fst_ab(x: q, y: [0, 1] |> Array.fold(init: q, step: fn(a, i) => if i == 0 { q + q } else { q }))) { 1 } else { 0 }\n}` },
+    { id: "m6/c96/ssot-contains-F-pipe-id", fnName: "g_215", arg: 6, srcBody: `pub export fn g_215(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if Array.contains([q], ([0, 1] |> Array.fold(init: q, step: fn(a, i) => if i == 0 { q + q } else { q })) |> id()) { 1 } else { 0 }\n}` },
+    { id: "m6/c96/ssot-contains-arr-F-q", fnName: "g_216", arg: 6, srcBody: `pub export fn g_216(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if Array.contains([[0, 1] |> Array.fold(init: q, step: fn(a, i) => if i == 0 { q + q } else { q })], q) { 1 } else { 0 }\n}` },
+    { id: "m6/c96/ssot-arr-q-eq-map-F", fnName: "g_217", arg: 6, srcBody: `pub export fn g_217(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if [q] == Array.map([[0, 1] |> Array.fold(init: q, step: fn(a, i) => if i == 0 { q + q } else { q })], fn(x) => x) { 1 } else { 0 }\n}` },
+    { id: "m6/c96/ssot-arr-q-eq-set-F", fnName: "g_218", arg: 6, srcBody: `pub export fn g_218(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if [q] == Array.set([[0, 1] |> Array.fold(init: q, step: fn(a, i) => if i == 0 { q + q } else { q })], 0, value: q) { 1 } else { 0 }\n}` },
+    { id: "m6/c96/ssot-arr-q-eq-push-F", fnName: "g_219", arg: 6, srcBody: `pub export fn g_219(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if [q] == Array.push([[0, 1] |> Array.fold(init: q, step: fn(a, i) => if i == 0 { q + q } else { q })], value: q) { 1 } else { 0 }\n}` },
+    { id: "m6/c96/ssot-arr-q-eq-concat-F", fnName: "g_220", arg: 6, srcBody: `pub export fn g_220(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if [q] == Array.concat([[0, 1] |> Array.fold(init: q, step: fn(a, i) => if i == 0 { q + q } else { q })], ys: [q]) { 1 } else { 0 }\n}` },
+    { id: "m6/c96/ssot-q-eq-paren-id-T", fnName: "g_221", arg: 6, srcBody: `pub export fn g_221(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if q == (id)(Array.fold([0, 1], init: q, step: fn(a, i) => if i == 0 { q + q } else { q })) { 1 } else { 0 }\n}` },
+    { id: "m6/c96/ssot-contains-q-pipe-second-F", fnName: "g_222", arg: 6, srcBody: `pub export fn g_222(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if Array.contains([q], q |> second_c96(b: [0, 1] |> Array.fold(init: q, step: fn(a, i) => if i == 0 { q + q } else { q }))) { 1 } else { 0 }\n}` },
+    { id: "m6/c96/ssot-q-eq-app-F", fnName: "g_223", arg: 6, srcBody: `pub export fn g_223(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if q == app_c96(f: fn(x: Int) => x, y: [0, 1] |> Array.fold(init: q, step: fn(a, i) => if i == 0 { q + q } else { q })) { 1 } else { 0 }\n}` },
+    { id: "m6/c96/ssot-contains-q-second-F-q", fnName: "g_224", arg: 6, srcBody: `pub export fn g_224(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if Array.contains([q], second_c96(a: [0, 1] |> Array.fold(init: q, step: fn(a, i) => if i == 0 { q + q } else { q }), b: q)) { 1 } else { 0 }\n}` },
+    { id: "m6/c96/ssot-q-eq-paren-get-Finv", fnName: "g_225", arg: 6, srcBody: `pub export fn g_225(n: Int) -> Int = {\n  let q = D.from_int(n)\n  if q == (Array.get)([[0, 1] |> Array.fold(init: q, invariant (i, a) => i >= 0, step: fn(a, i) => if i == 0 { q + q } else { q })], 0) { 1 } else { 0 }\n}` },
+    // Commit 96 addendum (Neon C95-B1, C95-B2, C95-B3).
+    { id: "m6/c96b/b1-pipe-all-fail", fnName: "g_226", arg: 6, srcBody: `pub export fn g_226(n: Int) -> Int = {\n  if ([1] |> Array.all(fn(x) => { fail E.Boom })) { 1 } else { 0 }\n}` },
+    { id: "m6/c96b/b1-pipe-all-try-q", fnName: "g_227", arg: 6, srcBody: `pub export fn g_227(n: Int) -> Int = {\n  try { if ([1] |> Array.all(fn(x) => { let _ = may(n: n)?\n      true })) { 1 } else { 0 } } catch { Boom => 99, }\n}` },
+    { id: "m6/c96b/b1-pipe-countby-fail", fnName: "g_228", arg: 6, srcBody: `pub export fn g_228(n: Int) -> Int = [1] |> Array.count_by(fn(x) => { fail E.Boom })` },
+    { id: "m6/c96b/b1-pipe-countby-try-q", fnName: "g_229", arg: 6, srcBody: `pub export fn g_229(n: Int) -> Int = {\n  try { [1] |> Array.count_by(fn(x) => { let _ = may(n: n)?\n      true }) } catch { Boom => 99, }\n}` },
+    { id: "m6/c96b/b2-lam-fail-let", fnName: "g_230", arg: 6, srcBody: `pub export fn g_230(n: Int) -> Int = {\n  let f: fn(Int) -> Int fails { E } = fn(x: Int) => { let _y: Int = fail E.Boom\n    42 }\n  try { f(n)? } catch { Boom => 99, }\n}` },
+    { id: "m6/c96b/b2-lam-fail-compound", fnName: "g_231", arg: 6, srcBody: `pub export fn g_231(n: Int) -> Int = {\n  let f_if: fn(Int) -> Int fails { E } = fn(x: Int) => if (fail E.Boom) { 1 } else { 2 }\n  let f_st: fn(Int) -> Int fails { E } = fn(x: Int) => R95 { x: fail E.Boom }.x\n  let f_tp: fn(Int) -> Int fails { E } = fn(x: Int) => (1, fail E.Boom).1\n  let f_rc: fn(Int) -> Int fails { E } = fn(x: Int) => { a: fail E.Boom }.a\n  let f_cl: fn(Int) -> Int fails { E } = fn(x: Int) => add2_c96b(a: 1, b: fail E.Boom)\n  let r1 = try { f_if(n)? } catch { Boom => 1, }\n  let r2 = try { f_st(n)? } catch { Boom => 2, }\n  let r3 = try { f_tp(n)? } catch { Boom => 4, }\n  let r4 = try { f_rc(n)? } catch { Boom => 8, }\n  let r5 = try { f_cl(n)? } catch { Boom => 16, }\n  r1 + r2 + r3 + r4 + r5\n}` },
+    { id: "m6/c96b/b2-req-lam-spread", fnName: "g_232", arg: 6, srcBody: `pub export fn g_232(n: Int) -> Int = req_c96b_spread(n: n)` },
+    { id: "m6/c96b/b2-req-lam-struct", fnName: "g_233", arg: 6, srcBody: `pub export fn g_233(n: Int) -> Int = req_c96b_struct(n: n)` },
+    { id: "m6/c96b/b2-trymap-direct-fail", fnName: "g_234", arg: 6, nativeExpectInt: 15, srcBody: `pub export fn g_234(n: Int) -> Int = {\n  let a = try { let _ = Array.try_map([1], fn(x) => { let _y: Int = fail E.Boom\n      x + 1 })?\n    0 } catch { Boom => 1, }\n  let b = try { let _ = Array.try_map([1], fn(x) => if (fail E.Boom) { 1 } else { 2 })?\n    0 } catch { Boom => 2, }\n  let c = try { let _ = Array.try_map([1], fn(x) => R95 { x: fail E.Boom }.x)?\n    0 } catch { Boom => 4, }\n  let d = try { let _ = Array.try_map([1], fn(x) => add2_c96b(a: 1, b: fail E.Boom))?\n    0 } catch { Boom => 8, }\n  a + b + c + d\n}` },
+    { id: "m6/c96b/b2-trymap-pipe-fail", fnName: "g_235", arg: 6, nativeExpectInt: 99, srcBody: `pub export fn g_235(n: Int) -> Int = {\n  try { let _ = [1] |> Array.try_map(fn(x) => { let _y: Int = fail E.Boom\n      x + 1 })?\n    0 } catch { Boom => 99, }\n}` },
+    { id: "m6/c96b/b3-fold-order-fail-dir-inv", fnName: "g_236", arg: 6, srcBody: `pub export fn g_236(n: Int) -> Int = {\n  let q = D.from_int(n)\n  try { let res: D = Array.fold([1], init: q + q, invariant (i, a) => i >= 0, step: { let _ = may(n: n)?\n      fn(a: D, x: Int) => a })\n    if res == q { 1 } else { 0 } } catch { Boom => 99, }\n}` },
+    { id: "m6/c96b/b3-fold-order-fail-dir", fnName: "g_237", arg: 6, srcBody: `pub export fn g_237(n: Int) -> Int = {\n  let q = D.from_int(n)\n  try { let res: D = Array.fold([1], init: q + q, step: { let _ = may(n: n)?\n      fn(a: D, x: Int) => a })\n    if res == q { 1 } else { 0 } } catch { Boom => 99, }\n}` },
+    { id: "m6/c96b/b3-fold-order-fail-pipe-inv", fnName: "g_238", arg: 6, srcBody: `pub export fn g_238(n: Int) -> Int = {\n  let q = D.from_int(n)\n  try { let res: D = [1] |> Array.fold(init: q + q, invariant (i, a) => i >= 0, step: { let _ = may(n: n)?\n      fn(a: D, x: Int) => a })\n    if res == q { 1 } else { 0 } } catch { Boom => 99, }\n}` },
+    { id: "m6/c96b/b3-fold-order-fail-pipe", fnName: "g_239", arg: 6, srcBody: `pub export fn g_239(n: Int) -> Int = {\n  let q = D.from_int(n)\n  try { let res: D = [1] |> Array.fold(init: q + q, step: { let _ = may(n: n)?\n      fn(a: D, x: Int) => a })\n    if res == q { 1 } else { 0 } } catch { Boom => 99, }\n}` },
+    { id: "m6/c96b/b3-fold-order-div0-dir", fnName: "g_240", arg: 6, srcBody: `pub export fn g_240(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let res: D = Array.fold([1], init: q + q, step: mk_step_c96b(k: 1 / (n - n)))\n  if res == q { 1 } else { 0 }\n}` },
+    { id: "m6/c96b/b3-fold-order-div0-pipe", fnName: "g_241", arg: 6, srcBody: `pub export fn g_241(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let res: D = [1] |> Array.fold(init: q + q, step: mk_step_c96b(k: 1 / (n - n)))\n  if res == q { 1 } else { 0 }\n}` },
   ];
   return [{ modName: "DM6_C87", header: HDR, fns }];
 }

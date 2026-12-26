@@ -10513,6 +10513,231 @@ pub fn f(a: Usd, b: Usd) -> Usd = {
     { ok: true },
   );
 
+  // Commit 96 (#1535): Astra P0.4 — direct explicitly-typed lambda in generic call (`fn(D) -> D~` vs `fn(D~) -> D~`).
+  add(
+    "domain/c96-astra-p04-direct-lam-apply-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=100
+fn apply(x: a, f: fn(a) -> a) -> a = f(x)
+pub fn test(q: D) -> Bool = q == apply(x: q, f: fn(x: D) => x)
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c96-astra-p04-direct-lam-wrong-param-reject",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=100
+fn apply(x: a, f: fn(a) -> a) -> a = f(x)
+pub fn test(q: D) -> Bool = q == apply(x: q, f: fn(x: Int) => q)
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+
+  // Commit 96 (#1535): Astra P0.5 — callback-constructing block ending in lambda in direct & piped Array.fold.
+  add(
+    "domain/c96-astra-p05-fold-block-lam-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain D = Int in 0..=100
+pub error E = | Boom
+fn boom() -> Int fails E = fail E.Boom
+pub export fn main(n: Int) -> Int = try {
+  let q: D = 5
+  let _ = Array.fold([1], init: q - q, step: {
+    let _ = boom()?
+    fn(a: D, i: Int) => a
+  })
+  1
+} catch { Boom => 2 }
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c96-astra-p05-pipe-fold-block-lam-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain D = Int in 0..=100
+pub error E = | Boom
+fn boom() -> Int fails E = fail E.Boom
+pub export fn main(n: Int) -> Int = try {
+  let q: D = 5
+  let _ = [1] |> Array.fold(init: q - q, step: {
+    let _ = boom()?
+    fn(a: D, i: Int) => a
+  })
+  1
+} catch { Boom => 2 }
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c96-astra-p05-fold-block-var-step-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain D = Int in 0..=100
+pub error E = | Boom
+fn boom() -> Int fails E = fail E.Boom
+pub export fn main(n: Int) -> Int = try {
+  let q: D = 5
+  let _ = Array.fold([1], init: q - q, step: {
+    let _ = boom()?
+    let g = fn(a: D, i: Int) => a
+    g
+  })
+  1
+} catch { Boom => 2 }
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  // Commit 96 (#1538): Opus non-blocking #2 & #3.
+  add(
+    "domain/c96-opus-nb2-fold-block-unann-lam-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub fn f() -> Int = Array.fold([0, 1], init: 0, step: { fn(a, i) => a + i })
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c96-opus-nb2-pipe-fold-block-unann-lam-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub fn f() -> Int = [0, 1] |> Array.fold(init: 0, step: { fn(a, i) => a + i })
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c96-opus-nb3-toplevel-let-fallible-fn-ok",
+    "domain",
+    wrapMod(`
+pub error E = | Boom
+fn may(n: Int) -> Int fails E = fail E.Boom
+pub let chk: fn(Int) -> Int fails E = fn(x: Int) => may(n: x)?
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c96-opus-nb3-toplevel-let-direct-call-reject",
+    "domain",
+    wrapMod(`
+pub error E = | Boom
+fn may(n: Int) -> Int fails E = fail E.Boom
+pub let bad: Int = may(n: 1)
+`),
+    { ok: false, code: "UnhandledFailure" },
+  );
+
+  // Commit 96 (#1552): Neon C95-B1 — piped Array.all & Array.count_by must reset failure context on Lambda.
+  add(
+    "stdlib/c96-neon-c95b1-pipe-all-fail-reject",
+    "stdlib",
+    wrapMod(`
+import Core.Array
+pub error E = | Boom
+pub fn f() -> Bool = [1] |> Array.all(fn(x) => { fail E.Boom })
+`),
+    { ok: false },
+  );
+  add(
+    "stdlib/c96-neon-c95b1-pipe-all-try-q-reject",
+    "stdlib",
+    wrapMod(`
+import Core.Array
+pub error E = | Boom
+fn may(n: Int) -> Int fails E = fail E.Boom
+pub fn f(n: Int) -> Int = try {
+  if ([1] |> Array.all(fn(x) => { let _ = may(n: n)?
+    true })) { 1 } else { 0 }
+} catch { Boom => 99 }
+`),
+    { ok: false, code: "UnhandledFailure" },
+  );
+  add(
+    "stdlib/c96-neon-c95b1-pipe-count-by-fail-reject",
+    "stdlib",
+    wrapMod(`
+import Core.Array
+pub error E = | Boom
+pub fn f() -> Int = [1] |> Array.count_by(fn(x) => { fail E.Boom })
+`),
+    { ok: false },
+    { oracleCheck: false },
+  );
+  add(
+    "stdlib/c96-neon-c95b1-pipe-count-by-try-q-reject",
+    "stdlib",
+    wrapMod(`
+import Core.Array
+pub error E = | Boom
+fn may(n: Int) -> Int fails E = fail E.Boom
+pub fn f(n: Int) -> Int = try {
+  if (([1] |> Array.count_by(fn(x) => { let _ = may(n: n)?
+    true })) > 0) { 1 } else { 0 }
+} catch { Boom => 99 }
+`),
+    { ok: false, code: "UnhandledFailure" },
+    { oracleCheck: false },
+  );
+  add(
+    "stdlib/c96-neon-c95b1-pipe-all-pure-ok",
+    "stdlib",
+    wrapMod(`
+import Core.Array
+pub fn f() -> Bool = [1, 2] |> Array.all(fn(x) => x > 0)
+`),
+    { ok: true },
+  );
+  add(
+    "stdlib/c96-neon-c95b1-pipe-count-by-pure-ok",
+    "stdlib",
+    wrapMod(`
+import Core.Array
+pub fn f() -> Int = [1, 2] |> Array.count_by(fn(x) => x > 0)
+`),
+    { ok: true },
+    { oracleCheck: false },
+  );
+
+  // Commit 96 (#1552): Neon C95-B2 — fallible lambda & Array.try_map preserve fails/uses on TypeKind.Fn.
+  add(
+    "stdlib/c96-neon-c95b2-try-map-fail-ok",
+    "stdlib",
+    wrapMod(`
+import Core.Array
+pub error E = | Boom
+pub fn f() -> Int = try {
+  let _ = Array.try_map([1], fn(x) => { let _y: Int = fail E.Boom
+    x + 1 })?
+  1
+} catch { Boom => 99 }
+`),
+    { ok: true },
+    { oracleCheck: false },
+  );
+  add(
+    "stdlib/c96-neon-c95b2-pipe-try-map-fail-ok",
+    "stdlib",
+    wrapMod(`
+import Core.Array
+pub error E = | Boom
+pub fn f() -> Int = try {
+  let _ = ([1] |> Array.try_map(fn(x) => { let _y: Int = fail E.Boom
+    x + 1 }))?
+  1
+} catch { Boom => 99 }
+`),
+    { ok: true },
+    { oracleCheck: false },
+  );
+
   return cases;
 }
 
