@@ -213,7 +213,7 @@ interface GenProg {
 function genProgram(idx: number, rng: Rng): GenProg {
   const modName = `Fuzz.P${idx}`;
   const hdr = `module ${modName}\nlevel L3\nrealm shared\nimport Core.Array\nimport Core.Decimal\n\n`;
-  const fam = idx % 25;
+  const fam = idx % 28;
 
   switch (fam) {
     case 0: {
@@ -562,7 +562,7 @@ pub export fn main(n: Int) -> Int
                 : `${hdr}pub domain Qty = Int in 0..=100\npub error E = | Bad\nfn chk(n: Int) -> Int fails E = { if n == 99 { fail Bad }\n  n }\npub export fn main(n: Int) -> Bool uses {} = {\n  let a = Qty.from_int(n)\n  let r = { q: a, z: 1 }\n  try { let s = { ..r, q: a + a, z: chk(n: 1)? }\n    s.q > Qty.max } catch { Bad => false, }\n}\n`;
       return { family: "mixed-d-generics-spreads", modName, src, args: [vInt(n)] };
     }
-    default: {
+    case 24: {
       // Top-level `let` constants (`Int`, `Decimal53`, domain, fn-alias) used in BOTH `requires` and body (Opus C68 B8)
       const n = rng.int(1, 20);
       const shape = rng.int(0, 3);
@@ -585,6 +585,41 @@ pub export fn main(n: Int) -> Int
         src = `${hdr}fn inc(x: Int) -> Int = { x + ${d} }\nlet f: fn(Int) -> Int = inc\npub export fn main(n: Int) -> Int\n  requires f(n) > 0\n  uses {} = { f(n) + 1 }\n`;
       }
       return { family: "top-level-let-in-contract", modName, src, args: [vInt(n)] };
+    }
+    case 25: {
+      // Compound-field generic constructors in both field orders (Opus C71 B15)
+      const n = rng.pick([3, 6]);
+      const shape = rng.int(0, 3);
+      const src = shape === 0
+        ? `${hdr}pub domain Q = Int in 0..=10\npub struct P2(a) { x: a, y: a }\npub export fn main(n: Int) -> Int uses {} = {\n  let q = Q.from_int(n)\n  let s = P2 { x: (q + q, 1), y: (q, 1) }\n  s.y.1\n}\n`
+        : shape === 1
+          ? `${hdr}pub domain Q = Int in 0..=10\npub struct P2(a) { x: a, y: a }\npub export fn main(n: Int) -> Int uses {} = {\n  let q = Q.from_int(n)\n  let s = P2 { y: (q, 1), x: (q + q, 1) }\n  s.y.1\n}\n`
+          : shape === 2
+            ? `${hdr}pub domain Q = Int in 0..=10\npub type Pair(a) = | Mk(a, a)\npub export fn main(n: Int) -> Int uses {} = {\n  let q = Q.from_int(n)\n  let m = Mk([q + q], [q])\n  match m { Mk(xs, ys) => Array.len(xs) + Array.len(ys), }\n}\n`
+            : `${hdr}pub domain Q = Int in 0..=10\npub struct Rk(a) { x: a, y: a }\npub export fn main(n: Int) -> Int uses {} = {\n  let q = Q.from_int(n)\n  let r = Rk { x: { v: q + q }, y: { v: q } }\n  if r.x.v > Q.max { 1 } else { 0 }\n}\n`;
+      return { family: "compound-gen-ctor-b15", modName, src, args: [vInt(n)] };
+    }
+    case 26: {
+      // Function-field generic struct & spread literals (Opus C71 B16 valid forms)
+      const n = rng.pick([3, 6]);
+      const shape = rng.int(0, 2);
+      const src = shape === 0
+        ? `${hdr}pub domain Q = Int in 0..=10\npub struct W(a) { v: a, f: fn(Int) -> a }\npub export fn main(n: Int) -> Int uses {} = {\n  let q = Q.from_int(n)\n  let s = W { v: q, f: fn(k: Int) => q }\n  let s2 = W { ..s, f: fn(k: Int) => q }\n  if s2.v > Q.max { 99 } else { 1 }\n}\n`
+        : shape === 1
+          ? `${hdr}pub domain Q = Int in 0..=10\npub struct W(a) { f: fn(Int) -> a, v: a }\npub export fn main(n: Int) -> Int uses {} = {\n  let q = Q.from_int(n)\n  let s = W { f: fn(k: Int) => q, v: q }\n  let g = s.f\n  if g(1) > Q.max { 99 } else { 1 }\n}\n`
+          : `${hdr}pub domain Q = Int in 0..=10\npub struct W(a) { v: a, f: fn(Int) -> a }\npub export fn main(n: Int) -> Int uses {} = {\n  let q = Q.from_int(n)\n  let s: W(Q) = W { v: q, f: fn(k: Int) => q + q }\n  let g = s.f\n  if g(1) > Q.max { 99 } else { 1 }\n}\n`;
+      return { family: "fn-field-gen-struct-spread", modName, src, args: [vInt(n)] };
+    }
+    default: {
+      // Nested generic opaques (Opus C71 B17)
+      const n = rng.pick([4, 6]);
+      const shape = rng.int(0, 2);
+      const src = shape === 0
+        ? `${hdr}pub opaque type B(a) = a\nfn mk(x: a) -> B(a) = { x }\nfn un(b: B(a)) -> a = { b }\npub export fn main(n: Int) -> Int uses {} = {\n  if un(b: mk(x: mk(x: n))) == mk(x: n) { 1 } else { 0 }\n}\n`
+        : shape === 1
+          ? `${hdr}pub opaque type Pos = Int\n  invariant self > 3\npub opaque type B(a) = a\nfn mk(x: a) -> B(a) = { x }\nfn un(b: B(a)) -> a = { b }\npub export fn main(n: Int) -> Int uses {} = {\n  let p: Pos = n\n  let v = un(b: mk(x: p))\n  if v == p { 1 } else { 0 }\n}\n`
+          : `${hdr}pub opaque type B(a) = a\nfn mk(x: a) -> B(a) = { x }\nfn un(b: B(a)) -> a = { b }\npub export fn main(n: Int) -> Int uses {} = {\n  if un(b: mk(x: mk(x: mk(x: n)))) == mk(x: mk(x: n)) { 1 } else { 0 }\n}\n`;
+      return { family: "nested-gen-opaque-b17", modName, src, args: [vInt(n)] };
     }
   }
 }

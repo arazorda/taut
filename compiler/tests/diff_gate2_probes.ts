@@ -2943,6 +2943,104 @@ if (o.ok) {
     }
   }
 
+  // =========================================================================
+  // Section AJ: #872 Astra Commit 71 Review (OuterInput, OuterOrder, Repeat, Tuple Brand)
+  // =========================================================================
+  add("c872/dts-outer-input-order-repeat-and-tuple", async (b) => {
+    const outDir = makeTempDir("c872-dts-");
+    const mods: Array<[string, string]> = [
+      ["OuterInput", `module OuterInput\nlevel L1\nrealm shared\npub opaque type A(a) = a\npub struct S(a) { v: a }\npub opaque type O(a) = S(a)\npub export fn pass(x: O(A(Int))) -> O(A(Int)) = { x }\n`],
+      ["OuterOrder", `module OuterOrder\nlevel L1\nrealm shared\npub opaque type A(a) = a\npub opaque type B(a) = a\npub struct S(a) { v: B(a) }\npub export fn pass(x: A(B(Int))) -> A(B(Int)) = { x }\npub export fn take(x: S(A(Int))) -> Int = { 1 }\n`],
+      ["Repeat", `module Repeat\nlevel L1\nrealm shared\npub opaque type A(a) = a\npub export fn pass(x: A(A(Int))) -> A(A(Int)) = { x }\npub export fn take(x: A(Int)) -> Int = { 1 }\n`],
+      ["TupBrand", `module TupBrand\nlevel L1\nrealm shared\npub opaque type A(a) = a\npub opaque type PairBox(a, b) = (a, b)\npub export fn wrap_pb(x: A(PairBox(Int, Int))) -> A(PairBox(Int, Int)) = { x }\n`],
+    ];
+    for (const [name, src] of mods) {
+      const br = runTautc(b, ["build", "--js", "--stdin", "--out", outDir], src);
+      assert(br.signal === null && br.status === 0, `c872/${name} build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);
+    }
+    const tsc = findTscCommand();
+    writeFileSync(
+      join(outDir, "Consumer.mts"),
+      `import { pass as outer } from "./OuterInput.mjs";
+import { pass as ab, take as nested } from "./OuterOrder.mjs";
+import { pass as aa, take as single, type A as RepA } from "./Repeat.mjs";
+import { wrap_pb } from "./TupBrand.mjs";
+const oRes = outer({ v: 5 });
+void oRes;
+const out = ab(5);
+if (out.ok) {
+  // @ts-expect-error Expected B(A(Int)), got A(B(Int))
+  nested({ v: out.value });
+}
+const rep = aa(5);
+if (rep.ok) {
+  const s2: string = rep.value.toFixed(2);
+  void s2;
+  // @ts-expect-error Expected A(Int), got A(A(Int))
+  single(rep.value);
+  // @ts-expect-error A<A<number>> must not be assignable to A<number>
+  const bad1: RepA<number> = rep.value;
+  void bad1;
+}
+declare const oneA: RepA<number>;
+// @ts-expect-error A<number> must not be assignable to A<A<number>>
+const bad2: RepA<RepA<number>> = oneA;
+void bad2;
+const tp = wrap_pb([1, 2]);
+if (tp.ok) {
+  const s3: string = tp.value[0].toFixed(2);
+  void s3;
+}
+`,
+    );
+    execFileSync(tsc[0]!, [...tsc.slice(1), "--noEmit", "--strict", "--module", "NodeNext", "--moduleResolution", "NodeNext", join(outDir, "Consumer.mts")], { stdio: "pipe" });
+  });
+
+  // =========================================================================
+  // Section AK: #888 Neon C71-3 Qualified Generic ADT Tuple Ctor CBV Trap Order
+  // =========================================================================
+  const P888 = `pub opaque type Pos = Int\n  invariant self > 0\n`;
+  add("c888/c71-3-qual-adt-tuple-cbv-order", (b) =>
+    run3WayCase(
+      b,
+      "c888/qual-tuple",
+      `module C888QT\nlevel L1\nrealm shared\n${P888}pub type Pair(a) = | Mk(a, Int)\npub export fn main(n: Int) -> Int = { let r: { a: Pair(Pos) } = { a: Pair.Mk(n, 1 / 0) }\n  1 }\n`,
+      "main",
+      [vInt(-5)],
+      { isExport: true },
+    ),
+  );
+  add("c888/c71-3-unqual-adt-tuple-cbv-order", (b) =>
+    run3WayCase(
+      b,
+      "c888/unqual-tuple",
+      `module C888UT\nlevel L1\nrealm shared\n${P888}pub type Pair(a) = | Mk(a, Int)\npub export fn main(n: Int) -> Int = { let r: { a: Pair(Pos) } = { a: Mk(n, 1 / 0) }\n  1 }\n`,
+      "main",
+      [vInt(-5)],
+      { isExport: true },
+    ),
+  );
+  add("c888/c71-3-adt-record-cbv-order", (b) =>
+    run3WayCase(
+      b,
+      "c888/adt-rec",
+      `module C888AR\nlevel L1\nrealm shared\n${P888}pub type Pair(a) = | Mk { x: a, y: Int }\npub export fn main(n: Int) -> Int = { let r: { a: Pair(Pos) } = { a: Mk { x: n, y: 1 / 0 } }\n  1 }\n`,
+      "main",
+      [vInt(-5)],
+      { isExport: true },
+    ),
+  );
+  add("c888/c71-3-struct-cbv-order", (b) =>
+    run3WayCase(
+      b,
+      "c888/struct",
+      `module C888ST\nlevel L1\nrealm shared\n${P888}pub struct Pair(a) { x: a, y: Int }\npub export fn main(n: Int) -> Int = { let r: { a: Pair(Pos) } = { a: Pair { x: n, y: 1 / 0 } }\n  1 }\n`,
+      "main",
+      [vInt(-5)],
+      { isExport: true },
+    ),
+  );
+
   return cases;
 }
 

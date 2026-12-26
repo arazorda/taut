@@ -3647,6 +3647,186 @@ pub export fn run(n: Int) -> Bool = {
       args: [vInt(5)],
       expectStatus: "ok",
     },
+    {
+      id: "domain/c72-b17-nested-opaque-bb-eq",
+      group: "domain",
+      src: `module B17BB
+level L1
+realm shared
+pub opaque type B(a) = a
+fn mk(x: a) -> B(a) = x
+fn un(b: B(a)) -> a = b
+pub export fn main(n: Int) -> Int = {
+  if un(b: mk(x: mk(x: n))) == mk(x: n) { 1 } else { 0 }
+}
+`,
+      fn: "B17BB.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c72-b17-nested-opaque-b-pos-eq",
+      group: "domain",
+      src: `module B17BPos
+level L1
+realm shared
+pub opaque type Pos = Int
+pub opaque type B(a) = a
+fn mk(x: a) -> B(a) = x
+fn un(b: B(a)) -> a = b
+pub export fn main(n: Int) -> Int = {
+  let p: Pos = n
+  let v = un(b: mk(x: p))
+  if v == p { 1 } else { 0 }
+}
+`,
+      fn: "B17BPos.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c72-b17-nested-opaque-b3-and-id-preserve",
+      group: "domain",
+      src: `module B17B3
+level L1
+realm shared
+pub opaque type Pos = Int
+pub opaque type B(a) = a
+fn mk(x: a) -> B(a) = x
+fn un(b: B(a)) -> a = b
+fn id(x: a) -> a = x
+fn keep_box(b: B(a)) -> B(a) = id(x: b)
+fn un_let(b: B(a)) -> a = {
+  let y: a = b
+  y
+}
+fn un_if(flag: Bool, b: B(a)) -> a = {
+  if flag { b } else { b }
+}
+fn un_call_id(b: B(a)) -> a = id(x: b)
+pub export fn main(n: Int) -> Int = {
+  let p: Pos = n
+  let b3 = mk(x: mk(x: mk(x: n)))
+  let ok1 = un(b: b3) == mk(x: mk(x: n))
+  let ok2 = un(b: un(b: b3)) == mk(x: n)
+  let ok3 = id(x: p) == p
+  let ok4 = keep_box(b: mk(x: n)) == mk(x: n)
+  let ok5 = un_let(b: mk(x: mk(x: n))) == mk(x: n)
+  let ok6 = un_if(flag: true, b: mk(x: mk(x: n))) == mk(x: n)
+  let ok7 = un_call_id(b: mk(x: mk(x: n))) == mk(x: n)
+  if ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 { 1 } else { 0 }
+}
+`,
+      fn: "B17B3.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c72-b15-compound-field-generic-ctors",
+      group: "domain",
+      src: `module B15Compound
+level L1
+realm shared
+import Core.Array
+pub domain Q = Int in 0..=10
+pub struct P2(a) { x: a, y: a }
+pub type T2(a) = | Mk(a, a)
+pub type R2(a) = | Rk { x: a, y: a }
+pub export fn main(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let s1 = P2 { x: (q + q, 1), y: (q, 1) }
+  let s2 = Mk((q + q, 1), (q, 1))
+  let s3 = Rk { x: { v: q + q }, y: { v: q } }
+  let s4 = P2 { x: [q + q], y: [q] }
+  let _ = s2
+  let _ = s3
+  s1.y.1 + Array.len(s4.x)
+}
+`,
+      fn: "B15Compound.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c72-c71-3-qual-adt-tuple-cbv-trap-order",
+      group: "domain",
+      src: `module C713QualTuple
+level L1
+realm shared
+pub opaque type Pos = Int
+  invariant self > 0
+pub type Pair(a) = | Mk(a, Int)
+pub export fn main(n: Int) -> Int = {
+  let r: { a: Pair(Pos) } = { a: Pair.Mk(n, 1 / 0) }
+  let _ = r
+  0
+}
+`,
+      fn: "C713QualTuple.main",
+      args: [vInt(-5)],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c72-c71-3-unqual-adt-tuple-cbv-trap-order",
+      group: "domain",
+      src: `module C713UnqualTuple
+level L1
+realm shared
+pub opaque type Pos = Int
+  invariant self > 0
+pub type Pair(a) = | Mk(a, Int)
+pub export fn main(n: Int) -> Int = {
+  let r: { a: Pair(Pos) } = { a: Mk(n, 1 / 0) }
+  let _ = r
+  0
+}
+`,
+      fn: "C713UnqualTuple.main",
+      args: [vInt(-5)],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c72-c71-3-adt-record-cbv-trap-order",
+      group: "domain",
+      src: `module C713AdtRec
+level L1
+realm shared
+pub opaque type Pos = Int
+  invariant self > 0
+pub type Pair(a) = | Mk { x: a, y: Int }
+pub export fn main(n: Int) -> Int = {
+  let r: { a: Pair(Pos) } = { a: Mk { x: n, y: 1 / 0 } }
+  let _ = r
+  0
+}
+`,
+      fn: "C713AdtRec.main",
+      args: [vInt(-5)],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c72-c71-3-struct-cbv-trap-order",
+      group: "domain",
+      src: `module C713Struct
+level L1
+realm shared
+pub opaque type Pos = Int
+  invariant self > 0
+pub struct Pair(a) { x: a, y: Int }
+pub export fn main(n: Int) -> Int = {
+  let r: { a: Pair(Pos) } = { a: Pair { x: n, y: 1 / 0 } }
+  let _ = r
+  0
+}
+`,
+      fn: "C713Struct.main",
+      args: [vInt(-5)],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
   ];
 }
 

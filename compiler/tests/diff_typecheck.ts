@@ -2852,6 +2852,356 @@ pub export fn run(n: Int) -> Int = {
     { ok: true },
   );
 
+  // --- 30. Commit 72 #871 Astra c71 findings (#1, #3, #4, #5, #6) ---
+  add(
+    "unify/c72-return-type-struct-never-fn-reject",
+    "unify",
+    wrapMod(`
+pub struct S(a) { f: fn(a) -> Text, v: a }
+fn coerce(z: Never) -> Text = { z }
+pub export fn run(n: Int) -> Text = {
+  let s = S { f: coerce, v: n }
+  s.f(s.v)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "unify/c72-forge-record-never-fn-reject",
+    "unify",
+    wrapMod(`
+fn coerce(z: Never) -> Text = { z }
+pub type S(a) = | Mk { f: fn(a) -> Text, v: a }
+pub export fn wrap(n: Int) -> Int = {
+  let x = n
+  let a = Mk { f: coerce, v: x }
+  n
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "unify/c72-forge-tuple-never-fn-reject",
+    "unify",
+    wrapMod(`
+fn coerce(z: Never) -> Text = { z }
+pub type S(a) = | Mk(fn(a) -> Text, a)
+pub export fn wrap(n: Int) -> Int = {
+  let x = n
+  let a = Mk(coerce, x)
+  n
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c72-solved-opaque-arg-ok",
+    "domain",
+    wrapMod(`
+pub opaque type B(a) = a
+fn f(b: B(a), y: a) -> Int = { 1 }
+pub export fn wrap(n: Int) -> Int = { f(b: n, y: n) }
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c72-box-arg-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub opaque type Box(a) = a
+fn ignore(b: Box(a), y: a) -> Int = { 1 }
+pub export fn wrap(n: Int) -> Int = {
+  let x = D.from_int(6)
+  let s = ignore(b: x + x, y: x)
+  n
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c72-box-arg-rev-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub opaque type Box(a) = a
+fn ignore(y: a, b: Box(a)) -> Int = { 1 }
+pub export fn wrap(n: Int) -> Int = {
+  let x = D.from_int(6)
+  let s = ignore(y: x, b: x + x)
+  n
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c72-solved-struct-ok",
+    "domain",
+    wrapMod(`
+pub opaque type B(a) = a
+pub struct S(a) { v: a, b: B(a) }
+pub export fn wrap(n: Int) -> Int = {
+  let s = S { v: n, b: n }
+  n
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c72-prior-tuple-ok",
+    "domain",
+    wrapMod(`
+pub opaque type Box(a) = a
+pub type S(a) = | Mk(a, Box(a))
+pub export fn wrap(n: Int) -> Int = {
+  let s = Mk(n, n)
+  n
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c72-prior-record-ok",
+    "domain",
+    wrapMod(`
+pub opaque type Box(a) = a
+pub type S(a) = | Mk { v: a, b: Box(a) }
+pub export fn wrap(n: Int) -> Int = {
+  let s = Mk { v: n, b: n }
+  n
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c72-auto-plain-domain-mismatch-reject",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub opaque type Box(a) = a
+fn id_box(b: Box(a)) -> Box(a) = { b }
+pub export fn wrap(n: Int) -> Int = {
+  let x = D.from_int(6)
+  let b = id_box(b: x)
+  n
+}
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "domain/c72-join-opaque-constrains-plain-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub opaque type B(a) = a
+fn f(y: a, b: B(a)) -> Int = { 1 }
+pub export fn wrap(n: Int) -> Int = {
+  let x = D.from_int(6)
+  let b: B(D) = x
+  f(y: x + x, b: b)
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c72-cast-pipe-call-reject",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+fn use(d: D) -> Int = { 1 }
+pub export fn wrap(n: Int) -> Int = { 6 |> use() }
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "domain/c72-inner-id-pipe-reject",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub opaque type Box(a) = a
+fn boxed(v: a) -> Box(a) = { v }
+fn id(v: a) -> a = { v }
+pub export fn wrap(n: Int) -> Int = {
+  let x = D.from_int(6)
+  let b: Box(D) = boxed(v: x + x) |> id()
+  n
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c72-pos-bare-pipe-ok",
+    "domain",
+    wrapMod(`
+pub opaque type Pos = Int invariant self > 0
+fn id(x: a) -> a = { x }
+pub export fn wrap(n: Int) -> Int = {
+  let p: Pos = (0 - n) |> id
+  n
+}
+`),
+    { ok: true },
+  );
+
+  // --- 31. Commit 72 #879 Opus c71 B16a/B16b/B16c + f22 ---
+  add(
+    "domain/c72-b16a-struct-fn-narrow-reject",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+pub struct W(a) { v: a, f: fn(Int) -> a }
+fn u(w: W(Q)) -> Int = {
+  let g = w.f
+  if g(1) > Q.max { 99 } else { 1 }
+}
+pub export fn main(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let g0 = fn(k: Int) => q + q
+  let s = W { v: q, f: g0 }
+  u(w: s)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c72-b16b-struct-spread-fn-narrow-reject",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+pub struct W(a) { v: a, f: fn(Int) -> a }
+fn u(w: W(Q)) -> Int = {
+  let g = w.f
+  if g(1) > Q.max { 99 } else { 1 }
+}
+pub export fn main(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let g0 = fn(k: Int) => q + q
+  let s = W { v: q, f: fn(k: Int) => q }
+  let s2 = W { ..s, f: g0 }
+  u(w: s2)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "unify/c72-b16c-struct-spread-never-fn-reject",
+    "unify",
+    wrapMod(`
+fn nev(z: Never) -> Text = { z }
+pub struct Z(a) { f: fn(a) -> Text, x: a }
+pub export fn main(n: Int) -> Text = {
+  let z = Z { f: fn(a: Int) => "ok", x: n }
+  let z2 = Z { ..z, f: nev }
+  let f = z2.f
+  f(z2.x)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c72-f22-compose-lambda-subst-hint-ok",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+fn t(q: Q) -> Int = { if q > Q.max { 99 } else { 1 } }
+fn cmp(f: fn(b) -> c, g: fn(a) -> b, x: a) -> c = { f(g(x)) }
+pub export fn main(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  cmp(f: t, g: fn(v: Q) => v + v, x: q)
+}
+`),
+    { ok: true },
+  );
+
+  // --- 32. Commit 72 #886 Neon C71-1 (find_subst_for_var_name Fn/Secret/ArrayBuilder) & C71-2 (spread base) ---
+  add(
+    "unify/c72-c71-1-boxfn-mismatch-reject",
+    "unify",
+    wrapMod(`
+pub struct BoxFn(a, b) { f: fn(a) -> b }
+pub export fn main() -> Int = {
+  let bf: BoxFn(Text, Bool) = BoxFn { f: fn(x: Int) => x + 1 }
+  0
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "unify/c72-c71-1-boxfn-adt-tuple-mismatch-reject",
+    "unify",
+    wrapMod(`
+pub type BoxFn(a, b) = | Mk(fn(a) -> b)
+pub export fn main() -> Int = {
+  let bf: BoxFn(Text, Bool) = Mk(fn(x: Int) => x + 1)
+  0
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "unify/c72-c71-1-boxfn-adt-record-mismatch-reject",
+    "unify",
+    wrapMod(`
+pub type BoxFn(a, b) = | Mk { f: fn(a) -> b }
+pub export fn main() -> Int = {
+  let bf: BoxFn(Text, Bool) = Mk { f: fn(x: Int) => x + 1 }
+  0
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "unify/c72-c71-1-boxfn-static-sink-reject",
+    "unify",
+    wrapMod(`
+fn sql_sink(q: StaticText) -> Text = { q }
+pub struct BoxFn(a) { f: fn(a) -> Text }
+pub export fn main() -> Int = {
+  let bf: BoxFn(Text) = BoxFn { f: sql_sink }
+  0
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+    { oracleCheck: false },
+  );
+  add(
+    "unify/c72-c71-1-boxsec-mismatch-reject",
+    "unify",
+    wrapMod(`
+pub struct BoxSec(a) { s: Secret(a) }
+pub export fn main(n: Int) -> Int = {
+  let bs: BoxSec(Text) = BoxSec { s: Secret.wrap(n) }
+  0
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+    { oracleCheck: false },
+  );
+  add(
+    "trait/c72-c71-1-need-eq-fn-ret-ok",
+    "trait",
+    wrapMod(`
+fn need_eq(f: fn(Int) -> a) -> Int where a: Eq = { 1 }
+pub export fn main() -> Int = { need_eq(f: fn(i: Int) => i + 1) }
+`),
+    { ok: true },
+  );
+  add(
+    "unify/c72-c71-2-spread-base-never-fn-reject",
+    "unify",
+    wrapMod(`
+fn coerce(z: Never) -> Text = { z }
+pub type Opt(a) = | Just(a) | Nothing
+pub struct S(a) { f: fn(a) -> Text, x: Opt(a) }
+pub export fn main(n: Int) -> Int = {
+  let base: S(Never) = S { f: coerce, x: Nothing }
+  let s: S(Int) = S { ..base, x: Just(n) }
+  0
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
   return cases;
 }
 

@@ -269,6 +269,26 @@ fn format_dts_ty_ex(
                 .Some(nm) => {
                     if args.len == 0u32 {
                         nm.to_owned()
+                    } else if is_input {
+                        // Emit `SInput<OutArgs..., InArgs...>` so `OInput`/`SInput` preserve brand ordering (Astra OuterInput/OuterOrder!).
+                        let empty_tv: Vec<str> = Vec.new()
+                        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                        out.push_str(nm)
+                        out.push_byte(60u8)
+                        let i: u32 = 0u32
+                        while i < args.len {
+                            if i > 0u32 { out.push_str(", ") }
+                            out.push_str(format_dts_ty_ex(env, env.pool.id_at(args, i), false, is_internal, out_names, in_names, empty_tv.view_of(), depth + 1u32))
+                            i = i + 1u32
+                        }
+                        i = 0u32
+                        while i < args.len {
+                            out.push_str(", ")
+                            out.push_str(format_dts_ty_ex(env, env.pool.id_at(args, i), true, is_internal, out_names, in_names, tvar_in_names, depth + 1u32))
+                            i = i + 1u32
+                        }
+                        out.push_byte(62u8)
+                        try { std.bytes.Bytes.into_str(move out)? } catch { _ => nm.to_owned() }
                     } else {
                         let out: std.bytes.Bytes = std.bytes.Bytes.new()
                         out.push_str(nm)
@@ -276,7 +296,7 @@ fn format_dts_ty_ex(
                         let i: u32 = 0u32
                         while i < args.len {
                             if i > 0u32 { out.push_str(", ") }
-                            out.push_str(format_dts_ty(env, env.pool.id_at(args, i), is_input, is_internal, out_names, in_names, depth + 1u32))
+                            out.push_str(format_dts_ty_ex(env, env.pool.id_at(args, i), false, is_internal, out_names, in_names, tvar_in_names, depth + 1u32))
                             i = i + 1u32
                         }
                         out.push_byte(62u8)
@@ -833,7 +853,13 @@ export type Outcome<T, E> =
     }
     if foreign_defs.len() > 0u64 { out.push_byte(10u8) }
 
-    // Emit Domain declarations (nominal brand on output; accepts brand or unbranded raw on input!).
+    // Emit `__TautUnbrand<T>` once when any Domain or Opaque is declared so invariant `__taut_stack`
+    // brands never collapse to `never` when nested (e.g. `Box<Qty>`, `A<A<number>>`, `A<PairBox<number, number>>`).
+    if m.domain_ids.len() > 0u64 || m.opaque_ids.len() > 0u64 {
+        out.push_str("type __TautUnbrand<T> = T extends number ? number : T extends string & { readonly __tautDec53: infer S } ? string & { readonly __tautDec53: S } : T extends string & { readonly __tautDecBig: infer S } ? string & { readonly __tautDecBig: S } : T extends string ? string : T extends boolean ? boolean : T extends bigint ? bigint : T extends readonly [infer H, ...infer R] ? readonly [H, ...R] : T extends readonly [] ? readonly [] : T extends readonly (infer E)[] ? readonly E[] : Omit<T, \"__taut_brand\" | \"__taut_stack\">;\n\n")
+    }
+
+    // Emit Domain declarations (nominal invariant brand on output; accepts brand or unbranded raw on input!).
     di = 0u64
     while di < m.domain_ids.len() {
         let d = env.domains[m.domain_ids[di].to_u64()]
@@ -845,13 +871,13 @@ export type Outcome<T, E> =
         let kw = if d.is_pub { "export type " } else { "type " }
         let base_out_p = if bt_out.contains(" | ") { "(${bt_out})" } else { bt_out.clone() }
         let base_in_p = if bt_in.contains(" | ") { "(${bt_in})" } else { bt_in.clone() }
-        out.push_str("${kw}${onm} = ${base_out_p} & { readonly __taut_brand: true; readonly \"__taut_brand:${brand}\": true };\n")
+        out.push_str("${kw}${onm} = __TautUnbrand<${base_out_p}> & { readonly __taut_brand: true; readonly __taut_stack: (x: \"${brand}\") => \"${brand}\" };\n")
         out.push_str("${kw}${inm} = ${onm} | (${base_in_p} & { readonly __taut_brand?: never });\n")
         di = di + 1u64
     }
     if m.domain_ids.len() > 0u64 { out.push_byte(10u8) }
 
-    // Emit Opaque declarations (nominal brand on output; accepts brand or unbranded raw on input!).
+    // Emit Opaque declarations (nominal invariant brand on output; accepts brand or unbranded raw on input!).
     oi = 0u64
     while oi < m.opaque_ids.len() {
         let op = env.opaques[m.opaque_ids[oi].to_u64()]
@@ -881,8 +907,8 @@ export type Outcome<T, E> =
                 tpi = tpi + 1u64
             }
             tup.push_byte(93u8)
-            let tup_s = try { std.bytes.Bytes.into_str(move tup)? } catch { _ => "true" }
-            out.push_str("${kw}${onm}${tparams} = ${base_out_p} & { readonly __taut_brand: true; readonly \"__taut_brand:${brand}\": ${tup_s} };\n")
+            let tup_s = try { std.bytes.Bytes.into_str(move tup)? } catch { _ => "\"${brand}\"" }
+            out.push_str("${kw}${onm}${tparams} = __TautUnbrand<${base_out_p}> & { readonly __taut_brand: true; readonly __taut_stack: (x: ${tup_s}) => ${tup_s} };\n")
             let tin_b = std.bytes.Bytes.new()
             tin_b.push_byte(60u8)
             tpi = 0u64
@@ -904,7 +930,7 @@ export type Outcome<T, E> =
                 out.push_str("${kw}${inm}${tparams_in} = ${onm}${tparams} | (${base_in_p} & { readonly __taut_brand?: never });\n")
             }
         } else {
-            out.push_str("${kw}${onm} = ${base_out_p} & { readonly __taut_brand: true; readonly \"__taut_brand:${brand}\": true };\n")
+            out.push_str("${kw}${onm} = __TautUnbrand<${base_out_p}> & { readonly __taut_brand: true; readonly __taut_stack: (x: \"${brand}\") => \"${brand}\" };\n")
             if bt_in == "unknown" {
                 out.push_str("${kw}${inm} = ${onm} | unknown;\n")
             } else {
@@ -915,18 +941,37 @@ export type Outcome<T, E> =
     }
     if m.opaque_ids.len() > 0u64 { out.push_byte(10u8) }
 
-    // Emit Struct declarations (preserving generic type parameters `<a, ...>`).
+    // Emit Struct declarations (preserving generic type parameters `<a, ...>` and dual `(Out, In)` params on `Input`).
     si = 0u64
     while si < m.struct_ids.len() {
         let s = env.structs[m.struct_ids[si].to_u64()]
         let onm = out_names.get_view(s.def.raw) ?? continue
         let inm = in_names.get_view(s.def.raw) ?? continue
         let tparams = dts_type_params_str(s.type_params.view_of())
+        let tparams_in: str = if s.type_params.len() > 0u64 {
+            let tin_b = std.bytes.Bytes.new()
+            tin_b.push_byte(60u8)
+            let tpi: u64 = 0u64
+            while tpi < s.type_params.len() {
+                if tpi > 0u64 { tin_b.push_str(", ") }
+                tin_b.push_str(s.type_params[tpi])
+                tpi = tpi + 1u64
+            }
+            tpi = 0u64
+            while tpi < s.type_params.len() {
+                tin_b.push_str(", __ti_${tpi} = ${s.type_params[tpi]}")
+                tpi = tpi + 1u64
+            }
+            tin_b.push_byte(62u8)
+            try { std.bytes.Bytes.into_str(move tin_b)? } catch { _ => tparams.clone() }
+        } else {
+            ""
+        }
         let kw = if s.is_pub { "export interface " } else { "interface " }
         if s.field_names.len() == 0u64 {
             let tkw = if s.is_pub { "export type " } else { "type " }
             out.push_str("${tkw}${onm}${tparams} = { readonly [x: string]: never };\n")
-            out.push_str("${tkw}${inm}${tparams} = { readonly [x: string]: never };\n\n")
+            out.push_str("${tkw}${inm}${tparams_in} = { readonly [x: string]: never };\n\n")
         } else {
             out.push_str("${kw}${onm}${tparams} {\n")
             let fi: u64 = 0u64
@@ -936,10 +981,10 @@ export type Outcome<T, E> =
                 fi = fi + 1u64
             }
             out.push_str("}\n")
-            out.push_str("${kw}${inm}${tparams} {\n")
+            out.push_str("${kw}${inm}${tparams_in} {\n")
             fi = 0u64
             while fi < s.field_names.len() {
-                let ft = format_dts_ty(env, s.field_types[fi], true, false, out_names, in_names, 0u32)
+                let ft = format_dts_ty_ex(env, s.field_types[fi], true, false, out_names, in_names, s.type_params.view_of(), 0u32)
                 out.push_str("  readonly ${dts_prop_key(s.field_names[fi])}: ${ft};\n")
                 fi = fi + 1u64
             }
