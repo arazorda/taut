@@ -479,12 +479,75 @@ fn Interp.find_domain_idx(rt: Interp, mod_idx: u32, name: view str) -> Option<u3
         .Some(v) => return .Some(v.to_owned()),
         .None => {},
     }
+    let last_dot: u64 = name.len()
+    let di: u64 = 0u64
+    let nb: [u8] = name
+    while di < nb.len() {
+        if nb[di] == 46u8 { last_dot = di }
+        di = di + 1u64
+    }
+    if last_dot < name.len() {
+        let mod_part: view str = name[0u64..last_dot]
+        let dom_part: view str = name[(last_dot + 1u64)..name.len()]
+        match rt.resolve_mod_idx(mod_part) {
+            .Some(tmod) => {
+                let tmname: view str = rt.modules[tmod.to_u64()].name
+                match rt.domain_by_qname.get_view("${tmname}.${dom_part}") {
+                    .Some(v) => return .Some(v.to_owned()),
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
     let i: u64 = 0u64
     while i < rt.domains.len() {
         if rt.domains[i].name == name { return .Some(i.to_u32()) }
         i = i + 1u64
     }
     .None
+}
+
+fn Interp.field_chain_ns(rt: Interp, target: CoreId, env_id: u32, check_local: bool) -> Option<str> {
+    let parts: Vec<str> = Vec.new()
+    let cur_id: CoreId = target
+    let ok_ns: bool = true
+    while true {
+        let cur_e: CoreExpr = rt.modules[rt.cur_mod_idx.to_u64()].exprs[cur_id.raw.to_u64()].clone()
+        match cur_e {
+            CoreExpr.Var { name } => {
+                if check_local {
+                    match rt.lookup_local(env_id, name) {
+                        .Some(_) => { ok_ns = false; break },
+                        .None => {},
+                    }
+                }
+                parts.push(name)
+                break
+            },
+            CoreExpr.Path { segs } => {
+                let si: u64 = segs.len()
+                while si > 0u64 { si = si - 1u64; parts.push(segs[si].clone()) }
+                break
+            },
+            CoreExpr.Field { target: inner_t, field: inner_f } => {
+                parts.push(inner_f)
+                cur_id = inner_t
+            },
+            _ => { ok_ns = false; break },
+        }
+    }
+    if ok_ns && parts.len() > 0u64 {
+        let idx_p: u64 = parts.len() - 1u64
+        let acc: str = parts[idx_p].clone()
+        while idx_p > 0u64 {
+            idx_p = idx_p - 1u64
+            acc = "${acc}.${parts[idx_p]}"
+        }
+        .Some(acc)
+    } else {
+        .None
+    }
 }
 
 fn Interp.find_struct_by_def(rt: Interp, def_id: u32) -> Option<u32> {
@@ -3269,26 +3332,7 @@ fn Interp.eval_struct_lit_arm(mut rt: Interp, expr_id: CoreId, exp_ty: taut_type
 
 @inline(never)
 fn Interp.eval_field_arm(mut rt: Interp, target: CoreId, field: str, env_id: u32) -> EvalSig fails { InterpTrap } {
-    let te: CoreExpr = rt.modules[rt.cur_mod_idx.to_u64()].exprs[target.raw.to_u64()].clone()
-    let ns_field_opt: Option<str> = match te {
-        CoreExpr.Var { name } => {
-            match rt.lookup_local(env_id, name) {
-                .None => .Some(name),
-                .Some(_) => .None,
-            }
-        },
-        CoreExpr.Path { segs } => {
-            if segs.len() > 0u64 {
-                let acc: str = segs[0u64].clone()
-                let si: u64 = 1u64
-                while si < segs.len() { acc = "${acc}.${segs[si]}"; si = si + 1u64 }
-                .Some(acc)
-            } else {
-                .None
-            }
-        },
-        _ => .None,
-    }
+    let ns_field_opt: Option<str> = rt.field_chain_ns(target, env_id, true)
     match ns_field_opt {
         .Some(name) => {
             match rt.resolve_named_const(name, field) {
@@ -3417,41 +3461,10 @@ fn Interp.eval_pipe_arm(mut rt: Interp, left: CoreId, right: CoreId, env_id: u32
         CoreExpr.TryProp { .. } => fail InterpTrap.new(TrapKind.TypeError, "Unsupported nested piped TryProp target"),
         CoreExpr.Call { callee, args, .. } => rt.eval_call_core(callee, args, env_id, true, ls.val, left, is_tail, pipe_expr_id, exp_ty)?,
         CoreExpr.Field { target, field } => {
-            let ns_opt: Option<str> = {
-                let parts: Vec<str> = Vec.new()
-                let cur_id: CoreId = target
-                let ok_ns: bool = true
-                while true {
-                    let cur_e: CoreExpr = rt.modules[rt.cur_mod_idx.to_u64()].exprs[cur_id.raw.to_u64()].clone()
-                    match cur_e {
-                        CoreExpr.Var { name } => { parts.push(name); break },
-                        CoreExpr.Path { segs } => {
-                            let si: u64 = segs.len()
-                            while si > 0u64 { si = si - 1u64; parts.push(segs[si].clone()) }
-                            break
-                        },
-                        CoreExpr.Field { target: inner_t, field: inner_f } => {
-                            parts.push(inner_f)
-                            cur_id = inner_t
-                        },
-                        _ => { ok_ns = false; break },
-                    }
-                }
-                if ok_ns && parts.len() > 0u64 {
-                    let idx_p: u64 = parts.len() - 1u64
-                    let acc: str = parts[idx_p].clone()
-                    while idx_p > 0u64 {
-                        idx_p = idx_p - 1u64
-                        acc = "${acc}.${parts[idx_p]}"
-                    }
-                    .Some(acc)
-                } else {
-                    .None
-                }
-            }
+            let ns_opt: Option<str> = rt.field_chain_ns(target, env_id, false)
             match ns_opt {
                 .Some(name) => {
-                    if field == "from_int" || field == "from_decimal" {
+                    if field == "from_int" || field == "from_decimal" || field == "from_bigint" || field == "from_int32" || field == "from_text" || field == "from_float64" {
                         match rt.find_domain_idx(rt.cur_mod_idx, name) {
                             .Some(didx) => {
                                 let dq: str = rt.domains[didx.to_u64()].qname.clone()
@@ -5027,29 +5040,15 @@ fn Interp.eval_call_core(
     let ce: CoreExpr = rt.modules[rt.cur_mod_idx.to_u64()].exprs[callee.raw.to_u64()].clone()
     match ce {
         CoreExpr.Field { target, field } => {
-            let te: CoreExpr = rt.modules[rt.cur_mod_idx.to_u64()].exprs[target.raw.to_u64()].clone()
-            let ns_opt: Option<str> = match te {
-                CoreExpr.Var { name } => .Some(name),
-                CoreExpr.Path { segs } => {
-                    if segs.len() > 0u64 {
-                        let acc: str = segs[0u64].clone()
-                        let i: u64 = 1u64
-                        while i < segs.len() { acc = "${acc}.${segs[i]}"; i = i + 1u64 }
-                        .Some(acc)
-                    } else {
-                        .None
-                    }
-                },
-                _ => .None,
-            }
+            let ns_opt: Option<str> = rt.field_chain_ns(target, env_id, false)
             match ns_opt {
                 .Some(ns_raw) => {
                     let ns: view str = if ns_raw.starts_with("Core.") { ns_raw[5u64..ns_raw.len()] } else { ns_raw }
                     if is_hof_builtin(ns, field) {
                         return rt.eval_hof(ns, field, args_r, env_id, has_lhs, lhs_val, call_expr_id, exp_ty)?
                     }
-                    // Domain.from_int / from_decimal
-                    if field == "from_int" || field == "from_decimal" {
+                    // Domain.from_int / from_decimal / ...
+                    if field == "from_int" || field == "from_decimal" || field == "from_bigint" || field == "from_int32" || field == "from_text" || field == "from_float64" {
                         match rt.find_domain_idx(rt.cur_mod_idx, ns) {
                             .Some(didx) => {
                                 let dq: str = rt.domains[didx.to_u64()].qname.clone()

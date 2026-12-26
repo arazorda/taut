@@ -213,7 +213,7 @@ interface GenProg {
 function genProgram(idx: number, rng: Rng): GenProg {
   const modName = `Fuzz.P${idx}`;
   const hdr = `module ${modName}\nlevel L3\nrealm shared\nimport Core.Array\nimport Core.Decimal\n\n`;
-  const fam = idx % 32;
+  const fam = idx % 33;
 
   switch (fam) {
     case 0: {
@@ -676,7 +676,7 @@ pub export fn main(n: Int) -> Int
           : `${hdr}pub struct PairF(a, b) { enc: fn(a) -> b, dec: fn(b) -> a }\npub export fn main(n: Int) -> Int uses {} = {\n  let p = PairF { enc: fn(z: Int) => z + 1, dec: fn(z: Int) => z - 1 }\n  let e = p.enc\n  let d = p.dec\n  d(e(n))\n}\n`;
       return { family: "gen-fn-field-unann-b20a", modName, src, args: [vInt(n)] };
     }
-    default: {
+    case 31: {
       // Bare `|> Q.from_int` / `|> Usd.from_decimal` domain pipes incl. `requires` (Opus C74 B20b)
       const n = rng.pick([2, 5, 15]);
       const shape = rng.int(0, 3);
@@ -688,6 +688,22 @@ pub export fn main(n: Int) -> Int
             ? `${hdr}pub domain Q = Int in 0..=10\npub export fn main(n: Int) -> Int\n  requires (n |> Q.from_int) >= Q.min\n  uses {} = n\n`
             : `${hdr}pub domain Q = Int in 0..=10\npub export fn main(n: Int) -> Int uses {} = {\n  let q = n |> Q.from_int\n  if q > Q.max { 99 } else { 1 }\n}\n`;
       return { family: "bare-pipe-domain-from-b20b", modName, src, args: [vInt(n)] };
+    }
+    default: {
+      // Piped lambdas into generic functions with opaque `Pos` returns (Opus C75 B21a)
+      const n = rng.pick([3, 5]);
+      const shape = rng.int(0, 4);
+      const b21h = `${hdr}pub opaque type Pos = Int\n  invariant self > 3\nfn wr(f: fn(Int) -> a) -> fn(Int) -> a = f\nfn wr2(f: fn(Int) -> a, k: Int) -> fn(Int) -> a = f\npub struct W(a) { f: fn(Int) -> a }\nfn wrmk(f: fn(Int) -> a) -> W(a) = W { f: f }\nfn wrarr(f: fn(Int) -> a) -> Array(fn(Int) -> a) = [f]\n`;
+      const src = shape === 0
+        ? `${b21h}pub export fn main(n: Int) -> Int uses {} = {\n  let g: fn(Int) -> Pos = (fn(z: Int) => n) |> wr\n  let i: Int = g(1)\n  i\n}\n`
+        : shape === 1
+          ? `${b21h}pub export fn main(n: Int) -> Int uses {} = {\n  let g: fn(Int) -> Pos = (fn(z: Int) => n) |> wr2(k: 1)\n  let i: Int = g(1)\n  i\n}\n`
+          : shape === 2
+            ? `${b21h}pub export fn main(n: Int) -> Int uses {} = {\n  let w: W(Pos) = (fn(z: Int) => n) |> wrmk\n  let g = w.f\n  let i: Int = g(1)\n  i\n}\n`
+            : shape === 3
+              ? `${b21h}pub export fn main(n: Int) -> Int uses {} = {\n  let xs: Array(fn(Int) -> Pos) = (fn(z: Int) => n) |> wrarr\n  let g = Array.get(xs, 0)\n  let i: Int = g(1)\n  i\n}\n`
+              : `${b21h}fn mk(n: Int) -> fn(Int) -> Pos = (fn(z: Int) => n) |> wr\npub export fn main(n: Int) -> Int uses {} = {\n  let g = mk(n: n)\n  let i: Int = g(1)\n  i\n}\n`;
+      return { family: "pipe-lambda-opaque-ret-b21a", modName, src, args: [vInt(n)] };
     }
   }
 }

@@ -4295,6 +4295,301 @@ pub export fn wrap(n: Int) -> Int = {
       expectStatus: "trap",
       expectTrapKind: "DomainBoundViolation",
     },
+    {
+      id: "domain/c76-b21a-pipe-lam-wr-pos-trap",
+      group: "domain",
+      src: `module B21aWr
+level L1
+realm shared
+pub opaque type Pos = Int
+  invariant self > 3
+fn wr(f: fn(Int) -> a) -> fn(Int) -> a = f
+pub export fn main(n: Int) -> Int = {
+  let g: fn(Int) -> Pos = (fn(z: Int) => n) |> wr
+  let i: Int = g(1)
+  i
+}
+`,
+      fn: "B21aWr.main",
+      args: [vInt(3)],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c76-b21a-pipe-lam-wr2-pos-trap",
+      group: "domain",
+      src: `module B21aWr2
+level L1
+realm shared
+pub opaque type Pos = Int
+  invariant self > 3
+fn wr2(f: fn(Int) -> a, k: Int) -> fn(Int) -> a = f
+pub export fn main(n: Int) -> Int = {
+  let g: fn(Int) -> Pos = (fn(z: Int) => n) |> wr2(k: 1)
+  let i: Int = g(1)
+  i
+}
+`,
+      fn: "B21aWr2.main",
+      args: [vInt(3)],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c76-b21a-pipe-lam-struct-pos-trap",
+      group: "domain",
+      src: `module B21aStruct
+level L1
+realm shared
+pub opaque type Pos = Int
+  invariant self > 3
+pub struct W(a) { f: fn(Int) -> a }
+fn wrap_w(f: fn(Int) -> a) -> W(a) = W { f: f }
+pub export fn main(n: Int) -> Int = {
+  let w: W(Pos) = (fn(z: Int) => n) |> wrap_w
+  let g = w.f
+  let i: Int = g(1)
+  i
+}
+`,
+      fn: "B21aStruct.main",
+      args: [vInt(3)],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c76-b21a-pipe-lam-array-pos-trap",
+      group: "domain",
+      src: `module B21aArr
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 3
+fn wrap_a(f: fn(Int) -> a) -> Array(fn(Int) -> a) = [f]
+pub export fn main(n: Int) -> Int = {
+  let arr: Array(fn(Int) -> Pos) = (fn(z: Int) => n) |> wrap_a
+  let g = Array.get(arr, 0)
+  let i: Int = g(1)
+  i
+}
+`,
+      fn: "B21aArr.main",
+      args: [vInt(3)],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c76-b21a-pipe-lam-fn-ret-pos-trap",
+      group: "domain",
+      src: `module B21aRetPos
+level L1
+realm shared
+pub opaque type Pos = Int
+  invariant self > 3
+fn wr(f: fn(Int) -> a) -> fn(Int) -> a = f
+fn make(n: Int) -> fn(Int) -> Pos = (fn(z: Int) => n) |> wr
+pub export fn main(n: Int) -> Int = {
+  let g = make(n: n)
+  let i: Int = g(1)
+  i
+}
+`,
+      fn: "B21aRetPos.main",
+      args: [vInt(3)],
+      expectStatus: "trap",
+      expectTrapKind: "InvariantViolation",
+    },
+    {
+      id: "domain/c76-b21a-pipe-lam-dom-narrow-trap",
+      group: "domain",
+      src: `module B21aDom
+level L1
+realm shared
+pub domain Q = Int in 0..=10
+fn wr(f: fn(Int) -> a) -> fn(Int) -> a = f
+pub export fn main(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let g: fn(Int) -> Q = (fn(z: Int) => q + q) |> wr
+  if g(1) > Q.max { 99 } else { 1 }
+}
+`,
+      fn: "B21aDom.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c76-b21b-struct-array-opaque-ok",
+      group: "domain",
+      src: `module B21bArr
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 3
+pub struct R { v: Array(Pos) }
+fn id(x: a) -> a = x
+pub export fn main(n: Int) -> Int = {
+  let r: R = id(x: R { v: [n] })
+  Array.len(r.v)
+}
+`,
+      fn: "B21bArr.main",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c76-b21b-struct-tuple-record-opaque-ok",
+      group: "domain",
+      src: `module B21bTupRec
+level L1
+realm shared
+pub opaque type Pos = Int
+  invariant self > 3
+pub struct R1 { v: (Pos, Int) }
+pub struct R2 { v: { a: Pos } }
+fn id(x: a) -> a = x
+pub export fn main(n: Int) -> Int = {
+  let r1: R1 = id(x: R1 { v: (n, 1) })
+  let r2: R2 = id(x: R2 { v: { a: n } })
+  let p1: Int = r1.v.0
+  let p2: Int = r2.v.a
+  p1 + p2
+}
+`,
+      fn: "B21bTupRec.main",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c76-b21b-if-let-array-opaque-ok",
+      group: "domain",
+      src: `module B21bIf
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 3
+fn id(x: a) -> a = x
+pub export fn main(n: Int) -> Int = {
+  let r: Int = id(x: if n > 0 {
+    let t: Array(Pos) = [n]
+    Array.len(t)
+  } else {
+    0
+  })
+  r
+}
+`,
+      fn: "B21bIf.main",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c76-b21b-match-let-array-opaque-ok",
+      group: "domain",
+      src: `module B21bMatch
+level L1
+realm shared
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 3
+fn id(x: a) -> a = x
+pub export fn main(n: Int) -> Int = {
+  let r: Int = id(x: match n {
+    0 => 0,
+    _ => {
+      let t: Array(Pos) = [n]
+      Array.len(t)
+    },
+  })
+  r
+}
+`,
+      fn: "B21bMatch.main",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c76-cross-mod-domain-from-int-and-max",
+      group: "domain",
+      files: {
+        "src/LibDom.tt": `module LibDom
+level L1
+realm shared
+pub domain Q = Int in 0..=10
+`,
+        "src/M.tt": `module M
+level L1
+realm shared
+import LibDom
+pub export fn main(n: Int) -> Int = {
+  let q1 = LibDom.Q.from_int(n)
+  let q2 = n |> LibDom.Q.from_int()
+  let q3 = n |> LibDom.Q.from_int
+  let m = LibDom.Q.max
+  if q1 + q2 + q3 > m { 1 } else { 0 }
+}
+`,
+      },
+      fn: "M.main",
+      args: [vInt(4)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c76-array-try-map-direct-and-piped",
+      group: "domain",
+      nativeOnly: true,
+      src: `module TryMapCheck
+level L1
+realm shared
+import Core.Array
+pub error E = | Bad
+fn boom(x: Int) -> Int fails E = if x < 0 { fail Bad } else { x + 1 }
+fn run_direct(n: Int) -> Int fails E = {
+  let xs = Array.try_map([n, 1], boom)?
+  Array.len(xs)
+}
+fn run_piped(n: Int) -> Int fails E = {
+  let xs = [n, 1] |> Array.try_map(boom)?
+  Array.len(xs)
+}
+pub export fn main(n: Int) -> Int = {
+  let a = try {
+    let _ = Array.try_map([n, 1], boom)
+    7
+  } catch { Bad => 42 }
+  let b = try {
+    let _ = [n, 1] |> Array.try_map(boom)
+    7
+  } catch { Bad => 42 }
+  let c = try { run_direct(n: n) } catch { Bad => 42 }
+  let d = try { run_piped(n: n) } catch { Bad => 42 }
+  a + b + c + d
+}
+`,
+      fn: "TryMapCheck.main",
+      args: [vInt(-1)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c76-chain-outer-ok-pipe",
+      group: "domain",
+      src: `module ChainOuterOk
+level L1
+realm shared
+pub error E = | Bad
+fn inc(x: Int) -> Int = x + 1
+fn boom(x: Int) -> Int fails E = if x > 5 { fail Bad } else { x }
+pub export fn main(n: Int) -> Int = {
+  try { (n |> inc |> boom)? } catch { Bad => 42 }
+}
+`,
+      fn: "ChainOuterOk.main",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
   ];
 }
 

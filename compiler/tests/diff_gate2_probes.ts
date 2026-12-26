@@ -3384,6 +3384,114 @@ void bad; void badN;
     add(id, (b) => run3WayCase(b, id, src, "main", [vInt(arg)], { isExport: true }));
   }
 
+  // =========================================================================
+  // Section AT: #963 Astra Commit 75 Review (#5 Outer-Paren TryProp TCO)
+  // =========================================================================
+  const C963_CASES: Array<[string, string]> = [
+    ["c963/tail-outer-pipe-50k", `module CtailOuter\nlevel L1\nrealm shared\npub error E = | Bad\nfn down(i: Int) -> Int fails E = if i == 0 { 7 } else { ((i - 1) |> down)? }\npub export fn wrap(n: Int) -> Int = try { down(i: n)? } catch { Bad => 42 }\n`],
+    ["c963/tail-outer-pipe-call-50k", `module CtailOuterCall\nlevel L1\nrealm shared\npub error E = | Bad\nfn down(i: Int) -> Int fails E = if i == 0 { 7 } else { ((i - 1) |> down())? }\npub export fn wrap(n: Int) -> Int = try { down(i: n)? } catch { Bad => 42 }\n`],
+    ["c963/tail-outer-direct-50k", `module CtailOuterDirect\nlevel L1\nrealm shared\npub error E = | Bad\nfn down(i: Int) -> Int fails E = if i == 0 { 7 } else { (down(i: i - 1))? }\npub export fn wrap(n: Int) -> Int = try { down(i: n)? } catch { Bad => 42 }\n`],
+  ];
+  for (const [id, src] of C963_CASES) {
+    add(id, async (b) => {
+      const built = await buildStdin(b, src, false);
+      const res = built.mod.wrap(50_000);
+      assertEq(res.ok, true, `${id}(50000) must return ok`);
+      assertEq(res.value, 7, `${id}(50000) must return 7 without stack overflow`);
+    });
+  }
+
+  // =========================================================================
+  // Section AU: #971 Opus C75 Review (B21a Pipe Lambda Opaque Ret & B21b Hint)
+  // =========================================================================
+  const B21_HDR = `pub opaque type Pos = Int\n  invariant self > 3\npub domain Q = Int in 0..=10\nfn wr(f: fn(Int) -> a) -> fn(Int) -> a = f\nfn wr2(f: fn(Int) -> a, k: Int) -> fn(Int) -> a = f\npub struct W(a) { f: fn(Int) -> a }\nfn wrmk(f: fn(Int) -> a) -> W(a) = W { f: f }\nfn wrarr(f: fn(Int) -> a) -> Array(fn(Int) -> a) = [f]\n`;
+  const B21_CASES: Array<[string, string, number]> = [
+    ["c971/b21a-pipe-lam-wr-trap", `module B21aWr\nlevel L1\nrealm shared\nimport Core.Array\n${B21_HDR}pub export fn main(n: Int) -> Int = {\n  let g: fn(Int) -> Pos = (fn(z: Int) => n) |> wr\n  let i: Int = g(1)\n  i\n}\n`, 3],
+    ["c971/b21a-pipe-lam-wr-ok", `module B21aWrOk\nlevel L1\nrealm shared\nimport Core.Array\n${B21_HDR}pub export fn main(n: Int) -> Int = {\n  let g: fn(Int) -> Pos = (fn(z: Int) => n) |> wr\n  let i: Int = g(1)\n  i\n}\n`, 5],
+    ["c971/b21a-pipe-lam-wr2-trap", `module B21aWr2\nlevel L1\nrealm shared\nimport Core.Array\n${B21_HDR}pub export fn main(n: Int) -> Int = {\n  let g: fn(Int) -> Pos = (fn(z: Int) => n) |> wr2(k: 1)\n  let i: Int = g(1)\n  i\n}\n`, 3],
+    ["c971/b21a-pipe-lam-struct-trap", `module B21aStruct\nlevel L1\nrealm shared\nimport Core.Array\n${B21_HDR}pub export fn main(n: Int) -> Int = {\n  let w: W(Pos) = (fn(z: Int) => n) |> wrmk\n  let g = w.f\n  let i: Int = g(1)\n  i\n}\n`, 3],
+    ["c971/b21a-pipe-lam-array-trap", `module B21aArr\nlevel L1\nrealm shared\nimport Core.Array\n${B21_HDR}pub export fn main(n: Int) -> Int = {\n  let xs: Array(fn(Int) -> Pos) = (fn(z: Int) => n) |> wrarr\n  let g = Array.get(xs, 0)\n  let i: Int = g(1)\n  i\n}\n`, 3],
+    ["c971/b21a-pipe-lam-fn-ret-trap", `module B21aRet\nlevel L1\nrealm shared\nimport Core.Array\n${B21_HDR}fn mk(n: Int) -> fn(Int) -> Pos = (fn(z: Int) => n) |> wr\npub export fn main(n: Int) -> Int = {\n  let g = mk(n: n)\n  let i: Int = g(1)\n  i\n}\n`, 3],
+    ["c971/b21a-pipe-lam-dom-narrow-trap", `module B21aDom\nlevel L1\nrealm shared\nimport Core.Array\n${B21_HDR}pub export fn main(n: Int) -> Int = {\n  let q = Q.from_int(n)\n  let g: fn(Int) -> Q = (fn(z: Int) => q + q) |> wr\n  if g(1) > Q.max { 99 } else { 1 }\n}\n`, 6],
+    ["c971/b21b-struct-arr-pos", `module B21bArr\nlevel L1\nrealm shared\nimport Core.Array\n${B21_HDR}pub struct R { v: Array(Pos) }\nfn id(x: a) -> a = x\npub export fn main(n: Int) -> Int = {\n  let r: R = id(x: R { v: [n] })\n  Array.len(r.v)\n}\n`, 3],
+    ["c971/b21b-struct-tup-pos", `module B21bTup\nlevel L1\nrealm shared\nimport Core.Array\n${B21_HDR}pub struct R { v: (Pos, Int) }\nfn id(x: a) -> a = x\npub export fn main(n: Int) -> Int = {\n  let r: R = id(x: R { v: (n, 1) })\n  r.v.1\n}\n`, 3],
+    ["c971/b21b-struct-rec-pos", `module B21bRec\nlevel L1\nrealm shared\nimport Core.Array\n${B21_HDR}pub struct R { v: { a: Pos } }\nfn id(x: a) -> a = x\npub export fn main(n: Int) -> Int = {\n  let r: R = id(x: R { v: { a: n } })\n  1\n}\n`, 3],
+    ["c971/b21b-if-let-arr-pos", `module B21bIf\nlevel L1\nrealm shared\nimport Core.Array\n${B21_HDR}fn id(x: a) -> a = x\npub export fn main(n: Int) -> Int = {\n  let k: Int = id(x: if n > 0 { let t: Array(Pos) = [n]\n    Array.len(t) } else { 0 })\n  k\n}\n`, 3],
+    ["c971/b21b-match-let-arr-pos", `module B21bMatch\nlevel L1\nrealm shared\nimport Core.Array\n${B21_HDR}fn id(x: a) -> a = x\npub export fn main(n: Int) -> Int = {\n  let k: Int = id(x: match n { _ => { let t: Array(Pos) = [n]\n    Array.len(t) }, })\n  k\n}\n`, 3],
+  ];
+  for (const [id, src, arg] of B21_CASES) {
+    for (const specs of [false, true]) {
+      const tag = specs ? "specs" : "default";
+      add(`${id}-${tag}`, (b) => run3WayCase(b, `${id}-${tag}`, src, "main", [vInt(arg)], { isExport: true, specs }));
+    }
+  }
+
+  // =========================================================================
+  // Section AV: #977 Neon C75 Review (Array.try_map, Cross-Mod Domain, Chain)
+  // =========================================================================
+  const C977_TM = `pub error E = | Bad\nfn boom(x: Int) -> Int fails E = { if x == 0 { fail Bad } else { x + 1 } }\n`;
+  // Note: frozen Phase 0A `Core.Array` omits `try_map`, so assert native `taut_interp` + `taut_js` directly.
+  const assertTryMap2Way = async (b: string, id: string, src: string, arg: number, want: number) => {
+    const ev = runTautc(b, ["__diff-eval", "--stdin", "--fn", `${id}.main`, "--args", JSON.stringify([oracleToTagged(vInt(arg))])], src);
+    assert(ev.signal === null && ev.status === 0, `[${id}] __diff-eval crashed: ${(ev.stderr || ev.stdout).slice(0, 200)}`);
+    const evOut = JSON.parse(ev.stdout.trim()) as { status: string; value?: { v?: string | number } };
+    assertEq(evOut.status, "ok", `[${id}] taut_interp status`);
+    assertEq(Number(evOut.value?.v), want, `[${id}] taut_interp value`);
+    const built = await buildStdin(b, src, false);
+    const r = built.mod.main(arg);
+    assertEq(r.ok, true, `[${id}] taut_js ok`);
+    assertEq(r.value, want, `[${id}] taut_js value`);
+  };
+  add("c977/try-map-direct-no-q-fail", (b) =>
+    assertTryMap2Way(b, "C977Tm1", `module C977Tm1\nlevel L1\nrealm shared\nimport Core.Array\n${C977_TM}pub export fn main(n: Int) -> Int = try { let _ = Array.try_map([n, 1], boom)\n  7 } catch { Bad => 42 }\n`, 0, 42),
+  );
+  add("c977/try-map-pipe-no-q-fail", (b) =>
+    assertTryMap2Way(b, "C977Tm2", `module C977Tm2\nlevel L1\nrealm shared\nimport Core.Array\n${C977_TM}pub export fn main(n: Int) -> Int = try { let _ = [n, 1] |> Array.try_map(boom)\n  7 } catch { Bad => 42 }\n`, 0, 42),
+  );
+  add("c977/try-map-pipe-q-fail", (b) =>
+    assertTryMap2Way(b, "C977Tm3", `module C977Tm3\nlevel L1\nrealm shared\nimport Core.Array\n${C977_TM}pub export fn main(n: Int) -> Int = try { let xs = [n, 1] |> Array.try_map(boom)?\n  Array.len(xs) } catch { Bad => 42 }\n`, 0, 42),
+  );
+  add("c977/try-map-pipe-q-ok", (b) =>
+    assertTryMap2Way(b, "C977Tm4", `module C977Tm4\nlevel L1\nrealm shared\nimport Core.Array\n${C977_TM}pub export fn main(n: Int) -> Int = try { let xs = [n, 1] |> Array.try_map(boom)?\n  Array.len(xs) } catch { Bad => 42 }\n`, 5, 2),
+  );
+  add("c977/chain-outer-try-ok", (b) =>
+    run3WayCase(b, "c977/chain-ok", `module C977Chain\nlevel L1\nrealm shared\n${C977_TM}fn inc(x: Int) -> Int = x + 1\npub export fn main(n: Int) -> Int = try { (n |> inc |> boom)? } catch { Bad => 42 }\n`, "main", [vInt(-1)], { isExport: true }),
+  );
+  add("c977/cbound-dec-and-neg-int", (b) =>
+    run3WayCase(b, "c977/cbound-dec", `module C977Dec\nlevel L1\nrealm shared\npub domain Usd = Decimal53(2) in 0.00d..=100.00d\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Usd = { let y: Usd = id(v: 999.00d)\n  y }\n`, "main", [vInt(0)], { isExport: true }),
+  );
+  add("c977/cbound-neg-int-tuple", (b) =>
+    run3WayCase(b, "c977/cbound-neg", `module C977Neg\nlevel L1\nrealm shared\npub opaque type B = Int\npub domain D = Int in 0..=10\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = { let x: B = n\n  let y: (B, D) = id(v: (x, 0 - 5))\n  1 }\n`, "main", [vInt(1)], { isExport: true }),
+  );
+  add("c977/cross-mod-libdom-from-int-and-max", async (b) => {
+    const proj = makeTempDir("c977-libdom-");
+    mkdirSync(join(proj, "src"), { recursive: true });
+    writeFileSync(join(proj, "taut.toml"), `[package]\nname = "libdom"\nversion = "0.1.0"\n`);
+    writeFileSync(join(proj, "src/LibDom.tt"), `module LibDom\nlevel L1\nrealm shared\npub domain Q = Int in 0..=10\n`);
+    writeFileSync(
+      join(proj, "src/Main.tt"),
+      `module Main\nlevel L1\nrealm shared\nimport LibDom\npub export fn d_dir(n: Int) -> LibDom.Q = LibDom.Q.from_int(n)\npub export fn d_pcall(n: Int) -> LibDom.Q = n |> LibDom.Q.from_int()\npub export fn d_pbare(n: Int) -> LibDom.Q = n |> LibDom.Q.from_int\npub export fn d_max(n: Int) -> Int = if (n |> LibDom.Q.from_int) <= LibDom.Q.max && LibDom.Q.min == 0 && LibDom.Q.zero == 0 { 1 } else { 0 }\n`,
+    );
+    const outDir = join(proj, "out");
+    const br = runTautc(b, ["build", "--js", "--out", outDir, proj]);
+    assert(br.signal === null && br.status === 0, `c977/libdom build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);
+    const m = (await import(`${pathToFileURL(join(outDir, "Main.mjs")).href}?v=${Date.now()}-${seq++}`)) as Record<
+      string,
+      (n: number) => { ok: boolean; value?: number }
+    >;
+    assertEq(m.d_dir!(5).value, 5, "d_dir(5) == 5");
+    assertEq(m.d_pcall!(5).value, 5, "d_pcall(5) == 5");
+    assertEq(m.d_pbare!(5).value, 5, "d_pbare(5) == 5");
+    assertEq(m.d_max!(5).value, 1, "d_max(5) == 1");
+    let trapped = "";
+    try {
+      m.d_pbare!(99);
+    } catch (err) {
+      trapped = (err as { kind?: string }).kind ?? "";
+    }
+    assertEq(trapped, "DomainBoundViolation", "d_pbare(99) must trap DomainBoundViolation");
+  });
+
   return cases;
 }
 

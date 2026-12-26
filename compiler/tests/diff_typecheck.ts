@@ -4241,6 +4241,454 @@ pub export fn wrap(n: Int) -> Int = {
     { ok: false, code: "TypeMismatch" },
   );
 
+  // --- 40. Commit 76 #962 Astra c75 findings (#1, #2, #3, #4, #6) ---
+  add(
+    "domain/c76-overflow-spread-literal-reject",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub struct S(a) { v: a }
+pub export fn wrap(n: Int) -> Int = {
+  let q = D.from_int(6)
+  let init = S { v: q + q }
+  let s: S(D) = S { ..init, v: 9007199254740992 }
+  n
+}
+`),
+    { ok: false, code: "InvalidLiteralBounds" },
+  );
+  add(
+    "domain/c76-overflow-nested-struct-reject",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub struct S(a) { v: a }
+pub struct T(a) { v: a, w: S(a) }
+pub export fn wrap(n: Int) -> Int = {
+  let q = D.from_int(6)
+  let s = T { v: q + q, w: S { v: 9007199254740992 } }
+  n
+}
+`),
+    { ok: false, code: "InvalidLiteralBounds" },
+  );
+  add(
+    "domain/c76-overflow-nested-adt-reject",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub type M(a) = | Just(a) | Nothing
+pub struct T(a) { v: a, w: M(a) }
+pub export fn wrap(n: Int) -> Int = {
+  let q = D.from_int(6)
+  let s = T { v: q + q, w: Just(9007199254740992) }
+  n
+}
+`),
+    { ok: false, code: "InvalidLiteralBounds" },
+  );
+  add(
+    "domain/c76-bound-simple-generic-lit-ok",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = { v }
+pub export fn wrap(n: Int) -> Int = {
+  let y: D = id(v: 11)
+  n
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+  add(
+    "unify/c76-gen-struct-direct-opaque-reject",
+    "unify",
+    wrapMod(`
+pub opaque type B = Int
+fn id(v: a) -> a = { v }
+pub struct S(a) { x: a }
+pub export fn wrap(n: Int) -> Int = {
+  let y: S(B) = id(v: S { x: n })
+  n
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "unify/c76-gen-adt-direct-opaque-reject",
+    "unify",
+    wrapMod(`
+pub opaque type B = Int
+fn id(v: a) -> a = { v }
+pub type M(a) = | Just(a) | Nothing
+pub export fn wrap(n: Int) -> Int = {
+  let y: M(B) = id(v: Just(n))
+  n
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "unify/c76-gen-adt-rec-direct-opaque-reject",
+    "unify",
+    wrapMod(`
+pub opaque type B = Int
+fn id(v: a) -> a = { v }
+pub type M(a) = | Rec { x: a } | Nothing
+pub export fn wrap(n: Int) -> Int = {
+  let y: M(B) = id(v: Rec { x: n })
+  n
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "unify/c76-scope-block-stmt-let-ok",
+    "unify",
+    wrapMod(`
+pub opaque type B = Int
+fn id(v: a) -> a = { v }
+pub export fn wrap(n: Int) -> Int = {
+  id(v: {
+    let x: Array(B) = [n]
+    n
+  })
+}
+`),
+    { ok: true },
+  );
+  add(
+    "unify/c76-scope-tuple-inner-let-ok",
+    "unify",
+    wrapMod(`
+pub opaque type B = Int
+fn id(v: a) -> a = { v }
+pub export fn wrap(n: Int) -> Int = {
+  let y: (B, Int) = id(v: {
+    let x: (B, Int) = (n, n)
+    x
+  })
+  n
+}
+`),
+    { ok: true },
+  );
+  add(
+    "unify/c76-scope-record-inner-let-ok",
+    "unify",
+    wrapMod(`
+pub opaque type B = Int
+fn id(v: a) -> a = { v }
+pub export fn wrap(n: Int) -> Int = {
+  let y: { x: B, y: Int } = id(v: {
+    let x: { x: B, y: Int } = { x: n, y: n }
+    x
+  })
+  n
+}
+`),
+    { ok: true },
+  );
+
+  // --- 41. Commit 76 #968 Opus c75 regressions (B21a & B21b) ---
+  add(
+    "domain/c76-b21a-pipe-lam-opaque-inv-ok",
+    "domain",
+    wrapMod(`
+pub opaque type Pos = Int
+  invariant self > 3
+fn wr(f: fn(Int) -> a) -> fn(Int) -> a = { f }
+pub export fn wrap(n: Int) -> Int = {
+  let g: fn(Int) -> Pos = (fn(z: Int) => n) |> wr
+  let i: Int = g(1)
+  i
+}
+`),
+    { ok: true, minOpaqueObligations: 1 },
+  );
+  add(
+    "domain/c76-b21a-pipe-lam-tuple-opaque-reject",
+    "domain",
+    wrapMod(`
+pub opaque type Pos = Int
+  invariant self > 3
+fn ap(f: fn(Int) -> a) -> a = { f(1) }
+pub export fn wrap(n: Int) -> Int = {
+  let v: (Pos, Int) = (fn(z: Int) => (n, 1)) |> ap
+  v.0
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c76-b21a-pipe-lam-array-opaque-reject",
+    "domain",
+    wrapMod(`
+pub opaque type Pos = Int
+  invariant self > 3
+fn ap(f: fn(Int) -> a) -> a = { f(1) }
+pub export fn wrap(n: Int) -> Int = {
+  let v: Array(Pos) = (fn(z: Int) => [n]) |> ap
+  let i: Int = v[0]
+  i
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c76-b21a-pipe-lam-dom-mismatch-reject",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+fn t(z: Q) -> Int = { if z > Q.max { 99 } else { 1 } }
+fn rt(f: fn(a) -> Int) -> fn(a) -> Int = { f }
+pub export fn wrap(n: Int) -> Int = {
+  let q = Q.from_int(n)
+  let g: fn(Int) -> Int = (fn(z: Q) => t(z: z)) |> rt
+  g(50)
+}
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "domain/c76-b21b-non-generic-struct-array-opaque-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub opaque type Pos = Int
+  invariant self > 3
+pub struct R { v: Array(Pos) }
+fn id(x: a) -> a = { x }
+pub export fn wrap(n: Int) -> Int = {
+  let r: R = id(x: R { v: [n] })
+  Array.len(r.v)
+}
+`),
+    { ok: true, minOpaqueObligations: 1 },
+  );
+  add(
+    "domain/c76-b21b-non-generic-struct-tuple-opaque-ok",
+    "domain",
+    wrapMod(`
+pub opaque type Pos = Int
+  invariant self > 3
+pub struct R { v: (Pos, Int) }
+fn id(x: a) -> a = { x }
+pub export fn wrap(n: Int) -> Int = {
+  let r: R = id(x: R { v: (n, 1) })
+  1
+}
+`),
+    { ok: true, minOpaqueObligations: 1 },
+  );
+  add(
+    "domain/c76-b21b-non-generic-struct-record-opaque-ok",
+    "domain",
+    wrapMod(`
+pub opaque type Pos = Int
+  invariant self > 3
+pub struct R { v: { a: Pos } }
+fn id(x: a) -> a = { x }
+pub export fn wrap(n: Int) -> Int = {
+  let r: R = id(x: R { v: { a: n } })
+  1
+}
+`),
+    { ok: true, minOpaqueObligations: 1 },
+  );
+  add(
+    "domain/c76-b21b-if-let-array-opaque-ok",
+    "domain",
+    wrapMod(`
+pub opaque type Pos = Int
+  invariant self > 3
+fn id(x: a) -> a = { x }
+pub export fn wrap(n: Int) -> Int = {
+  id(x: if n > 0 {
+    let t: Array(Pos) = [n]
+    1
+  } else {
+    2
+  })
+}
+`),
+    { ok: true, minOpaqueObligations: 1 },
+  );
+  add(
+    "domain/c76-b21b-match-let-array-opaque-ok",
+    "domain",
+    wrapMod(`
+pub opaque type Pos = Int
+  invariant self > 3
+fn id(x: a) -> a = { x }
+pub export fn wrap(n: Int) -> Int = {
+  id(x: match n {
+    6 => {
+      let t: Array(Pos) = [n]
+      1
+    },
+    _ => {
+      let t: Array(Pos) = [n]
+      2
+    },
+  })
+}
+`),
+    { ok: true, minOpaqueObligations: 1 },
+  );
+
+  // --- 42. Commit 76 #976 Neon c75 findings (#1, #2, #3 residual, #4, #5) ---
+  add(
+    "domain/c76-from-decimal-pipe-scale-mismatch-reject",
+    "domain",
+    wrapMod(`
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+pub export fn wrap(n: Int) -> Int = {
+  let u = 1.0000d |> Usd.from_decimal
+  n
+}
+`),
+    { ok: false, code: "ScaleMismatch" },
+  );
+  add(
+    "domain/c76-from-decimal-pipe-big-vs-d53-reject",
+    "domain",
+    wrapMod(`
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+pub export fn wrap(n: Int) -> Int = {
+  let x: DecimalBig(2) = 1.00d
+  let u = x |> Usd.from_decimal
+  n
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c76-from-int-direct-bigint-reject",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+pub export fn wrap(n: Int) -> Int = {
+  let x: BigInt = 5
+  let q = Q.from_int(x)
+  n
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c76-from-int-pipe-int32-reject",
+    "domain",
+    wrapMod(`
+pub domain Q = Int in 0..=10
+pub export fn wrap(n: Int) -> Int = {
+  let x: Int32 = 5
+  let q = x |> Q.from_int
+  n
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "core/c76-pipe-try-map-unhandled-failure-reject",
+    "core",
+    wrapMod(`
+import Core.Array
+pub error E = | Bad
+fn boom(x: Int) -> Int fails E = { fail Bad }
+pub export fn wrap(n: Int) -> Int = {
+  let ys = [n] |> Array.try_map(boom)
+  Array.len(ys)
+}
+`),
+    { ok: false, code: "UnhandledFailure" },
+    { oracleCheck: false },
+  );
+  add(
+    "core/c76-pipe-try-map-prop-ok",
+    "core",
+    wrapMod(`
+import Core.Array
+pub error E = | Bad
+fn boom(x: Int) -> Int fails E = { fail Bad }
+pub export fn wrap(n: Int) -> Int fails E = {
+  let ys = ([n] |> Array.try_map(boom))?
+  Array.len(ys)
+}
+`),
+    { ok: true },
+    { oracleCheck: false },
+  );
+  add(
+    "core/c76-direct-try-map-prop-ok",
+    "core",
+    wrapMod(`
+import Core.Array
+pub error E = | Bad
+fn boom(x: Int) -> Int fails E = { fail Bad }
+pub export fn wrap(n: Int) -> Int fails E = {
+  let ys = Array.try_map([n], boom)?
+  Array.len(ys)
+}
+`),
+    { ok: true },
+    { oracleCheck: false },
+  );
+  add(
+    "domain/c76-dec-lit-generic-hint-only-ok",
+    "domain",
+    wrapMod(`
+pub domain Usd = Decimal53(2) in 0.00d..=100.00d
+fn id(v: a) -> a = { v }
+pub export fn wrap(n: Int) -> Int = {
+  let y: Usd = id(v: 999.00d)
+  n
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+  add(
+    "domain/c76-neg-int-lit-generic-tuple-hint-ok",
+    "domain",
+    wrapMod(`
+pub opaque type B = Int
+pub domain D = Int in 0..=10
+fn id(v: a) -> a = { v }
+pub export fn wrap(n: Int) -> Int = {
+  let x: B = n
+  let y: (B, D) = id(v: (x, -5))
+  n
+}
+`),
+    { ok: true, minNarrowings: 1 },
+  );
+  add(
+    "core/c76-chain-outer-prop-ok",
+    "core",
+    wrapMod(`
+pub error E = | Bad
+fn inc(x: Int) -> Int = { x + 1 }
+fn boom(x: Int) -> Int fails E = { fail Bad }
+pub export fn wrap(n: Int) -> Int = {
+  try { (n |> inc |> boom)? } catch { Bad => 42, }
+}
+`),
+    { ok: true },
+  );
+  add(
+    "core/c76-chain-inner-q-outer-q-reject",
+    "core",
+    wrapMod(`
+pub error E = | Bad
+fn inc(x: Int) -> Int = { x + 1 }
+fn boom(x: Int) -> Int fails E = { fail Bad }
+pub export fn wrap(n: Int) -> Int = {
+  try { (n |> inc |> boom?)? } catch { Bad => 42, }
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
   return cases;
 }
 
