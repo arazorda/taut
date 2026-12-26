@@ -6312,6 +6312,336 @@ pub export fn main(n: Int) -> Int = {
       expectStatus: "trap",
       expectTrapKind: "DomainBoundViolation",
     },
+    // --- C83 / #1188: Neon C82-2, X06, X01, C82-7/C82-13 piped builtins ---
+    {
+      id: "domain/c83-c82-2-b04-err-tuple-bound",
+      group: "domain",
+      src: `module C83B04
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub error E = | Bad(D)
+pub error F = | Bad(Int)
+pub export fn main(n: Int) -> Int fails { E, F } = {
+  let q = D.from_int(n)
+  let z: E = Bad(q + q)
+  fail z
+}
+`,
+      fn: "C83B04.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c83-c82-2-x03-big-small-ok2",
+      group: "domain",
+      src: `module C83X03
+level L1
+realm shared
+pub domain Big = Int in 0..=100
+pub domain Small = Int in 0..=5
+pub type B = | Mk(Big)
+pub type A = | Mk(Small)
+pub export fn main(n: Int) -> Int = {
+  let bg = Big.from_int(n)
+  let z: B = Mk(bg + bg)
+  match z { Mk(x) => if x > 10 { 2 } else { 1 }, }
+}
+`,
+      fn: "C83X03.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c83-c82-2-b01-adt-tuple-order",
+      group: "domain",
+      src: `module C83B01
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub type B = | Mk(D, Int)
+pub type A = | Mk(Int, Int)
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let z: B = Mk(q + q, 1 / (n - n))
+  1
+}
+`,
+      fn: "C83B01.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c83-c82-2-b03-err-rec-owner",
+      group: "domain",
+      src: `module C83B03
+level L1
+realm shared
+pub error E = | Bad { x: Int }
+pub error F = | Bad { x: Int }
+pub export fn main(n: Int) -> Int fails E = {
+  let z: E = Bad { x: n }
+  fail z
+}
+`,
+      fn: "C83B03.main",
+      args: [vInt(5)],
+      expectStatus: "fail",
+    },
+    {
+      id: "domain/c83-c82-2-b02-adt-rec-order",
+      group: "domain",
+      src: `module C83B02
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub type B = | Mk { a: D, b: Int }
+pub type A = | Mk { a: Int, b: Int }
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let z: B = Mk { a: q + q, b: 1 / (n - n) }
+  1
+}
+`,
+      fn: "C83B02.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "domain/c83-c82-2-b05-err-nullary-owner",
+      group: "domain",
+      src: `module C83B05
+level L1
+realm shared
+pub error E = | Boom
+pub error F = | Boom
+pub export fn main(n: Int) -> Int fails E = {
+  let z: E = Boom
+  fail z
+}
+`,
+      fn: "C83B05.main",
+      args: [vInt(1)],
+      expectStatus: "fail",
+    },
+    {
+      id: "domain/c83-c82-2-b09-adt-nullary-owner",
+      group: "domain",
+      src: `module C83B09
+level L1
+realm shared
+pub type A = | Z
+pub type B = | Z
+pub export fn main(n: Int) -> A = {
+  let z: A = Z
+  z
+}
+`,
+      fn: "C83B09.main",
+      args: [vInt(1)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c83-c82-2-b08-catch-f-205",
+      group: "domain",
+      src: `module C83B08F
+level L1
+realm shared
+pub error E = | Bad(Int)
+pub error F = | Bad(Int)
+fn boom(n: Int) -> Int fails { E, F } = if n > 0 { fail F.Bad(n) } else { fail E.Bad(n) }
+pub export fn main(n: Int) -> Int = try { boom(n: n)? } catch {
+  E.Bad(x) => 100 + x,
+  F.Bad(x) => 200 + x,
+}
+`,
+      fn: "C83B08F.main",
+      args: [vInt(5)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c83-c82-2-b08-catch-e-95",
+      group: "domain",
+      src: `module C83B08E
+level L1
+realm shared
+pub error E = | Bad(Int)
+pub error F = | Bad(Int)
+fn boom(n: Int) -> Int fails { E, F } = if n > 0 { fail F.Bad(n) } else { fail E.Bad(n) }
+pub export fn main(n: Int) -> Int = try { boom(n: n)? } catch {
+  E.Bad(x) => 100 + x,
+  F.Bad(x) => 200 + x,
+}
+`,
+      fn: "C83B08E.main",
+      args: [vInt(-5)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c83-c82-3-x06-try-spread-ok99",
+      group: "domain",
+      src: `module C83X06Ok
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub error Err = | Boom
+fn may(n: Int) -> Int fails Err = if n == 0 { fail Boom } else { n }
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r = { a: q, b: 1 }
+  let o = try {
+    let _ = may(n: n)?
+    { ..r, a: q + q }
+  } catch {
+    Boom => r,
+  }
+  if o.a > D.max { 99 } else { 1 }
+}
+`,
+      fn: "C83X06Ok.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c83-c82-3-x06-try-spread-div0",
+      group: "domain",
+      src: `module C83X06Div0
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub error Err = | Boom
+fn may(n: Int) -> Int fails Err = if n == 0 { fail Boom } else { n }
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let r = { a: q, b: 1 }
+  let o = try {
+    let _ = may(n: n)?
+    { ..r, a: q + q, b: 1 / (n - n) }
+  } catch {
+    Boom => r,
+  }
+  if o.a > D.max { 99 } else { 1 }
+}
+`,
+      fn: "C83X06Div0.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c83-c82-5-x01-qual-wr-rc-bound",
+      group: "domain",
+      src: `module C83X01
+level L1
+realm shared
+pub domain D = Int in 0..=10
+pub struct RC { v: (D, Int) }
+pub type WrapR(a) = | WR { val: a }
+fn id(v: a) -> a = v
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let y: WrapR(RC) = id(v: WrapR.WR { val: RC { v: (q + q, 1 / (n - n)) } })
+  1
+}
+`,
+      fn: "C83X01.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "array/c83-c82-7-pipe-arr-get-ok",
+      group: "array",
+      src: `module C83PipeGetOk
+level L1
+realm shared
+import Core.Array
+pub export fn main(n: Int) -> Int = [n, 2] |> Array.get(0)
+`,
+      fn: "C83PipeGetOk.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "domain/c83-c82-7-pipe-arr-get-div0",
+      group: "domain",
+      src: `module C83PipeGetDiv0
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let z: D = [q + q, q / (q - q)] |> Array.get(0)
+  1
+}
+`,
+      fn: "C83PipeGetDiv0.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DivByZero",
+    },
+    {
+      id: "domain/c83-c82-7-pipe-arr-get-bound",
+      group: "domain",
+      src: `module C83PipeGetBound
+level L1
+realm shared
+import Core.Array
+pub domain D = Int in 0..=10
+pub export fn main(n: Int) -> Int = {
+  let q = D.from_int(n)
+  let z: D = [q + q] |> Array.get(1 / (n - n))
+  1
+}
+`,
+      fn: "C83PipeGetBound.main",
+      args: [vInt(6)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
+      id: "array/c83-c82-7-pipe-arr-slice-ok",
+      group: "array",
+      src: `module C83PipeSliceOk
+level L1
+realm shared
+import Core.Array
+pub export fn main(n: Int) -> Int = Array.len([1, 2, 3] |> Array.slice(start: 0, end: 2))
+`,
+      fn: "C83PipeSliceOk.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "text/c83-c82-7-pipe-text-utf8-ok",
+      group: "text",
+      src: `module C83PipeUtf8Ok
+level L1
+realm shared
+import Core.Text
+pub export fn main(n: Int) -> Int = "hello" |> Text.utf8_byte_len()
+`,
+      fn: "C83PipeUtf8Ok.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
+    {
+      id: "numerics/c83-c82-7-pipe-int-div-euclid-ok",
+      group: "numerics",
+      src: `module C83PipeDivEucOk
+level L1
+realm shared
+import Core.Int
+pub export fn main(n: Int) -> Int = n |> Int.div_euclid(rhs: 2)
+`,
+      fn: "C83PipeDivEucOk.main",
+      args: [vInt(6)],
+      expectStatus: "ok",
+    },
   ];
 }
 

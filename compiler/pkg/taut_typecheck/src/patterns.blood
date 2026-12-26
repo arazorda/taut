@@ -540,6 +540,33 @@ fn find_variant_qualified(pool: TypePool, variants: [MatchVariantSpec], name: vi
     }
 }
 
+fn variant_owner_key(v: MatchVariantSpec) -> str {
+    if v.owner_def.raw != NO_DEF {
+        "${v.owner_def.raw}:${v.name}"
+    } else {
+        v.name.clone()
+    }
+}
+
+fn find_variant_by_key(variants: [MatchVariantSpec], key: view str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < variants.len() {
+        if variant_owner_key(variants[i]) == key {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    find_variant_by_name(variants, key)
+}
+
+fn ctor_pat_owner_key(pool: TypePool, variants: [MatchVariantSpec], name: view str) -> str {
+    let bare: view str = strip_ctor_qual(name)
+    match find_variant_qualified(pool, variants, name) {
+        .Some(vi) => variant_owner_key(variants[vi]),
+        .None => bare.to_owned(),
+    }
+}
+
 fn has_name(names: [str], target: view str) -> bool {
     let i: u64 = 0u64
     while i < names.len() {
@@ -1152,7 +1179,7 @@ fn cov_pat_key(p: CovPat) -> str {
     }
 }
 
-fn simple_to_single_cov(pat: SimplePat, variants: [MatchVariantSpec]) -> CovPat {
+fn simple_to_single_cov(pool: TypePool, pat: SimplePat, variants: [MatchVariantSpec]) -> CovPat {
     match pat.kind {
         SimplePatKind.Wildcard => CovPat.Any,
         SimplePatKind.Var { .. } => CovPat.Any,
@@ -1164,14 +1191,14 @@ fn simple_to_single_cov(pat: SimplePat, variants: [MatchVariantSpec]) -> CovPat 
             let out: Vec<CovPat> = Vec.with_capacity(elems.len())
             let i: u64 = 0u64
             while i < elems.len() {
-                out.push(simple_to_single_cov(elems[i], variants))
+                out.push(simple_to_single_cov(pool, elems[i], variants))
                 i = i + 1u64
             }
             CovPat.Tuple { elems: out }
         }
         SimplePatKind.Ctor { name, args, field_names, field_pats, .. } => {
-            let bare: view str = strip_ctor_qual(name)
-            match find_variant_by_name(variants, bare) {
+            let okey: str = ctor_pat_owner_key(pool, variants, name)
+            match find_variant_qualified(pool, variants, name) {
                 .Some(vi) => {
                     let v = variants[vi]
                     if v.is_tuple {
@@ -1179,13 +1206,13 @@ fn simple_to_single_cov(pat: SimplePat, variants: [MatchVariantSpec]) -> CovPat 
                         let i: u64 = 0u64
                         while i < v.tuple_types.len() {
                             if i < args.len() {
-                                out.push(simple_to_single_cov(args[i], variants))
+                                out.push(simple_to_single_cov(pool, args[i], variants))
                             } else {
                                 out.push(CovPat.Any)
                             }
                             i = i + 1u64
                         }
-                        CovPat.Ctor { name: bare.to_owned(), args: out }
+                        CovPat.Ctor { name: okey, args: out }
                     } else if v.is_record {
                         let out: Vec<CovPat> = Vec.with_capacity(v.field_names.len())
                         let fi: u64 = 0u64
@@ -1195,7 +1222,7 @@ fn simple_to_single_cov(pat: SimplePat, variants: [MatchVariantSpec]) -> CovPat 
                             let pi: u64 = 0u64
                             while pi < field_names.len() {
                                 if field_names[pi] == fname && pi < field_pats.len() {
-                                    cp = simple_to_single_cov(field_pats[pi], variants)
+                                    cp = simple_to_single_cov(pool, field_pats[pi], variants)
                                     break
                                 }
                                 pi = pi + 1u64
@@ -1203,19 +1230,19 @@ fn simple_to_single_cov(pat: SimplePat, variants: [MatchVariantSpec]) -> CovPat 
                             out.push(move cp)
                             fi = fi + 1u64
                         }
-                        CovPat.Ctor { name: bare.to_owned(), args: out }
+                        CovPat.Ctor { name: okey, args: out }
                     } else {
-                        CovPat.Ctor { name: bare.to_owned(), args: Vec.new() }
+                        CovPat.Ctor { name: okey, args: Vec.new() }
                     }
                 }
                 .None => {
                     let out: Vec<CovPat> = Vec.with_capacity(args.len())
                     let i: u64 = 0u64
                     while i < args.len() {
-                        out.push(simple_to_single_cov(args[i], variants))
+                        out.push(simple_to_single_cov(pool, args[i], variants))
                         i = i + 1u64
                     }
-                    CovPat.Ctor { name: bare.to_owned(), args: out }
+                    CovPat.Ctor { name: okey, args: out }
                 }
             }
         }
@@ -1267,7 +1294,7 @@ fn count_pat_or_branches(pat: SimplePat) -> u64 {
     }
 }
 
-fn expand_or_cov(pat: SimplePat, variants: [MatchVariantSpec], mut out: Vec<CovPat>) {
+fn expand_or_cov(pool: TypePool, pat: SimplePat, variants: [MatchVariantSpec], mut out: Vec<CovPat>) {
     if out.len() > MAX_OR_EXPANSION {
         return
     }
@@ -1275,7 +1302,7 @@ fn expand_or_cov(pat: SimplePat, variants: [MatchVariantSpec], mut out: Vec<CovP
         SimplePatKind.Or { alts } => {
             let i: u64 = 0u64
             while i < alts.len() && out.len() <= MAX_OR_EXPANSION {
-                expand_or_cov(alts[i], variants, mut out)
+                expand_or_cov(pool, alts[i], variants, mut out)
                 i = i + 1u64
             }
         }
@@ -1290,14 +1317,14 @@ fn expand_or_cov(pat: SimplePat, variants: [MatchVariantSpec], mut out: Vec<CovP
                 i = i + 1u64
             }
             if !has_nested_or {
-                out.push(simple_to_single_cov(pat, variants))
+                out.push(simple_to_single_cov(pool, pat, variants))
             } else {
                 let acc: Vec<Vec<CovPat>> = Vec.new()
                 acc.push(Vec.new())
                 let ei: u64 = 0u64
                 while ei < elems.len() {
                     let choices: Vec<CovPat> = Vec.new()
-                    expand_or_cov(elems[ei], variants, mut choices)
+                    expand_or_cov(pool, elems[ei], variants, mut choices)
                     let next_acc: Vec<Vec<CovPat>> = Vec.new()
                     let ai: u64 = 0u64
                     while ai < acc.len() && next_acc.len() <= MAX_OR_EXPANSION {
@@ -1343,14 +1370,14 @@ fn expand_or_cov(pat: SimplePat, variants: [MatchVariantSpec], mut out: Vec<CovP
                 i = i + 1u64
             }
             if !has_nested_or {
-                out.push(simple_to_single_cov(pat, variants))
+                out.push(simple_to_single_cov(pool, pat, variants))
             } else {
                 let acc: Vec<Vec<CovPat>> = Vec.new()
                 acc.push(Vec.new())
                 let ei: u64 = 0u64
                 while ei < args.len() {
                     let choices: Vec<CovPat> = Vec.new()
-                    expand_or_cov(args[ei], variants, mut choices)
+                    expand_or_cov(pool, args[ei], variants, mut choices)
                     let next_acc: Vec<Vec<CovPat>> = Vec.new()
                     let ai: u64 = 0u64
                     while ai < acc.len() && next_acc.len() <= MAX_OR_EXPANSION {
@@ -1371,6 +1398,7 @@ fn expand_or_cov(pat: SimplePat, variants: [MatchVariantSpec], mut out: Vec<CovP
                     acc = next_acc
                     ei = ei + 1u64
                 }
+                let okey: str = ctor_pat_owner_key(pool, variants, name)
                 let fi: u64 = 0u64
                 while fi < acc.len() && out.len() <= MAX_OR_EXPANSION {
                     let cp_args: Vec<CovPat> = Vec.with_capacity(acc[fi].len())
@@ -1379,12 +1407,12 @@ fn expand_or_cov(pat: SimplePat, variants: [MatchVariantSpec], mut out: Vec<CovP
                         cp_args.push(clone_cov_pat(acc[fi][ri]))
                         ri = ri + 1u64
                     }
-                    out.push(CovPat.Ctor { name: strip_ctor_qual(name).to_owned(), args: cp_args })
+                    out.push(CovPat.Ctor { name: okey.clone(), args: cp_args })
                     fi = fi + 1u64
                 }
             }
         }
-        _ => out.push(simple_to_single_cov(pat, variants)),
+        _ => out.push(simple_to_single_cov(pool, pat, variants)),
     }
 }
 
@@ -1493,6 +1521,7 @@ fn cov_pat_subsumes(a: CovPat, b: CovPat) -> bool {
 }
 
 fn check_arm_or_overlaps(
+    pool: TypePool,
     arm_pat: SimplePat,
     variants: [MatchVariantSpec],
     mut diags: Vec<PatDiagnostic>,
@@ -1512,7 +1541,7 @@ fn check_arm_or_overlaps(
     }
     // Recurse into ANY arm containing nested `Or` (incl. `Some(Red | (Red | Blue))`, tuples, records!)
     let expanded: Vec<CovPat> = Vec.new()
-    expand_or_cov(arm_pat, variants, mut expanded)
+    expand_or_cov(pool, arm_pat, variants, mut expanded)
     if expanded.len() > MAX_OR_EXPANSION {
         diags.push(PatDiagnostic.new(
             "PatternComplexityExceeded",
@@ -1764,7 +1793,7 @@ fn has_uncovered_rows(
                                 next_rows.push(move nr)
                             }
                             CovPat.Ctor { name, args } => {
-                                if name == v.name && args.len() == ptys.len() {
+                                if name == variant_owner_key(v) && args.len() == ptys.len() {
                                     let nr: Vec<CovPat> = Vec.with_capacity(args.len() + row.len() - 1u64)
                                     let ai: u64 = 0u64
                                     while ai < args.len() {
@@ -1837,7 +1866,7 @@ fn has_uncovered_rows(
                                         next_rows.push(move nr)
                                     }
                                     CovPat.Ctor { name, args } => {
-                                        if name == v.name && args.len() == ptys.len() {
+                                        if name == variant_owner_key(v) && args.len() == ptys.len() {
                                             let nr: Vec<CovPat> = Vec.with_capacity(args.len() + row.len() - 1u64)
                                             let ai: u64 = 0u64
                                             while ai < args.len() {
@@ -1935,20 +1964,30 @@ fn collect_top_entries(
         }
         SimplePatKind.Ctor { name, .. } => {
             let bare: view str = strip_ctor_qual(name)
+            let owner_key: str = match find_variant_qualified(pool, variants, name) {
+                .Some(vi) => {
+                    if variants[vi].owner_def.raw != NO_DEF {
+                        "${variants[vi].owner_def.raw}:${variants[vi].name}"
+                    } else {
+                        bare.to_owned()
+                    }
+                },
+                .None => bare.to_owned(),
+            }
             let irref = ctor_payload_is_irrefutable(pat)
             let key = if irref {
-                bare.to_owned()
+                owner_key.clone()
             } else {
-                cov_pat_key(simple_to_single_cov(pat, variants))
+                "${owner_key}:${cov_pat_key(simple_to_single_cov(pool, pat, variants))}"
             }
-            out.push(TopPatEntry { key, ctor_name: bare.to_owned(), is_irref: irref })
+            out.push(TopPatEntry { key, ctor_name: owner_key, is_irref: irref })
         }
         SimplePatKind.Tuple { .. } => {
             let irref = pat_is_irrefutable(pat)
             if irref {
                 has_wild = true
             } else {
-                let key = cov_pat_key(simple_to_single_cov(pat, variants))
+                let key = cov_pat_key(simple_to_single_cov(pool, pat, variants))
                 out.push(TopPatEntry { key, ctor_name: "", is_irref: false })
             }
         }
@@ -1964,7 +2003,7 @@ fn collect_top_entries(
                     s.push(field_names[fi])
                     s.push(":")
                     if fi < field_pats.len() {
-                        s.push(cov_pat_key(simple_to_single_cov(field_pats[fi], variants)))
+                        s.push(cov_pat_key(simple_to_single_cov(pool, field_pats[fi], variants)))
                     }
                     fi = fi + 1u64
                 }
@@ -2001,7 +2040,7 @@ fn variant_is_exhaustive(
         match all_covs[ci] {
             CovPat.Any => return true,
             CovPat.Ctor { name, args } => {
-                if name == v.name {
+                if name == variant_owner_key(v) {
                     if payload_tys.len() == 0u64 {
                         return true
                     }
@@ -2190,7 +2229,7 @@ fn check_subcol_variant_bypass(
                     if ci < r.len() {
                         match r[ci] {
                             CovPat.Ctor { name, args } => {
-                                if name == v.name && args.len() == payload_tys.len() {
+                                if name == variant_owner_key(v) && args.len() == payload_tys.len() {
                                     let nr: Vec<CovPat> = Vec.with_capacity(args.len())
                                     let ai: u64 = 0u64
                                     while ai < args.len() {
@@ -2486,7 +2525,7 @@ fn is_pat_useful(
             is_pat_useful(pool, variants, next_tys.view_of(), next_rows.view_of(), q_next.view_of(), mut steps)
         }
         CovPat.Ctor { name: qn, args: qa } => {
-            let v_opt = find_variant_by_name(variants, qn)
+            let v_opt = find_variant_by_key(variants, qn)
             let ptys: [TypeId] = match v_opt {
                 .Some(vi) => {
                     let v = variants[vi]
@@ -2590,7 +2629,7 @@ pub fn compile_simple_match(
 
         // Expand this arm for nested exhaustiveness + Maranget redundancy checking (`#404`)
         let arm_covs: Vec<CovPat> = Vec.new()
-        expand_or_cov(arm_pat, variants, mut arm_covs)
+        expand_or_cov(pool, arm_pat, variants, mut arm_covs)
         let diags_before_arm_ov: u64 = diags.len()
 
         // Check top-level overlap / reachability keys (payload-sensitive for Ctor + Tuple/Record + normalized literals!)
@@ -2600,7 +2639,7 @@ pub fn compile_simple_match(
 
         // Detect intra-arm overlapping or-pattern alternatives (subsumption-aware: catches `Some(true) | Some(_)`!)
         let arm_overlap_start: u64 = diags.len()
-        check_arm_or_overlaps(arm_pat, variants, mut diags)
+        check_arm_or_overlaps(pool, arm_pat, variants, mut diags)
         let arm_reported_overlap: bool = diags.len() > arm_overlap_start
         let arm_seen: std.Set<str> = std.Set.new()
         let arm_irref_ctors: std.Set<str> = std.Set.new()
@@ -2719,7 +2758,7 @@ pub fn compile_simple_match(
                         TypeKind.Text => SwitchTest.StrLit { val: cname.to_owned() },
                         TypeKind.StaticText => SwitchTest.StrLit { val: cname.to_owned() },
                         _ => {
-                            match find_variant_qualified(pool, variants, cname) {
+                            match find_variant_by_key(variants, cname) {
                                 .Some(vi) => SwitchTest.Ctor {
                                     owner_def: variants[vi].owner_def,
                                     variant_idx: variants[vi].variant_idx,

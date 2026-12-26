@@ -30,6 +30,13 @@ fn check_expr_inner(mut ctx: CheckCtx, expr_id: u32, expected: TypeId) -> TypeId
     // (`B21b`, matching Phase 0A `typecheck.ts:3495`).
     let cur_hint_only: bool = ctx.hint_only
     ctx.hint_only = false
+    let eidx_h: u64 = expr_id.to_u64()
+    if eidx_h < ctx.expr_hint_only.len() {
+        ctx.expr_hint_only[eidx_h] = cur_hint_only
+    }
+    if eidx_h < ctx.expr_expected_tys.len() {
+        ctx.expr_expected_tys[eidx_h] = expected
+    }
     let sp: taut_syntax.NodeSpan = ctx.ast.exprs[expr_id.to_u64()].span
     match ctx.ast.exprs[expr_id.to_u64()].kind {
         taut_syntax.ExprKind.UnitLit => TY_UNIT,
@@ -472,11 +479,63 @@ fn check_ident_expr(
             return make_fn_type_from_info(mut ctx.env, finfo)
         }
     }
-    // Check nullary ADT / Error constructors (instantiate fresh inference vars for generic ADTs!).
+    // Check nullary ADT / Error constructors (with ambiguity check for shared bare names, `C82-11`!).
     let m: view ModuleEnv = ctx.env.modules[ctx.mod_idx.to_u64()]
+    let u_exp_adt_def: u32 = NO_TYPE
+    let u_exp_err_def: u32 = NO_TYPE
+    if expected.raw != NO_TYPE {
+        match ctx.env.pool.kind(expected) {
+            TypeKind.Adt { def: ed_u, .. } => { u_exp_adt_def = ed_u.raw },
+            TypeKind.Error { def: eed_u } => { u_exp_err_def = eed_u.raw },
+            _ => {},
+        }
+    }
+    let u_match_count: u32 = 0u32
+    let u_has_exp_adt: bool = false
+    let u_has_exp_err: bool = false
+    let ai_uc: u64 = 0u64
+    while ai_uc < m.adt_ids.len() {
+        let ad_uc: view AdtInfo = ctx.env.adts[m.adt_ids[ai_uc].to_u64()]
+        let vi_uc: u64 = 0u64
+        while vi_uc < ad_uc.variants.len() {
+            let v_uc: view VariantInfo = ad_uc.variants[vi_uc]
+            if v_uc.name == nm {
+                u_match_count = u_match_count + 1u32
+                if !v_uc.is_tuple && !v_uc.is_record && u_exp_adt_def != NO_TYPE && ad_uc.def.raw == u_exp_adt_def {
+                    u_has_exp_adt = true
+                }
+            }
+            vi_uc = vi_uc + 1u64
+        }
+        ai_uc = ai_uc + 1u64
+    }
+    let ei_uc: u64 = 0u64
+    while ei_uc < m.error_ids.len() {
+        let er_uc: view ErrorInfo = ctx.env.errors[m.error_ids[ei_uc].to_u64()]
+        let vi_uc2: u64 = 0u64
+        while vi_uc2 < er_uc.variants.len() {
+            let v_uc2: view VariantInfo = er_uc.variants[vi_uc2]
+            if v_uc2.name == nm {
+                u_match_count = u_match_count + 1u32
+                if !v_uc2.is_tuple && !v_uc2.is_record && u_exp_err_def != NO_TYPE && er_uc.def.raw == u_exp_err_def {
+                    u_has_exp_err = true
+                }
+            }
+            vi_uc2 = vi_uc2 + 1u64
+        }
+        ei_uc = ei_uc + 1u64
+    }
+    if u_match_count > 1u32 && !u_has_exp_adt && !u_has_exp_err {
+        ctx.diag("AmbiguousConstructor", sp, "Ambiguous bare constructor '${nm}'; qualify with its declaring type name")
+        return TY_ERROR
+    }
     let ai: u64 = 0u64
     while ai < m.adt_ids.len() {
         let ad: view AdtInfo = ctx.env.adts[m.adt_ids[ai].to_u64()]
+        if u_match_count > 1u32 && (!u_has_exp_adt || ad.def.raw != u_exp_adt_def) {
+            ai = ai + 1u64
+            continue
+        }
         let vi: u64 = 0u64
         while vi < ad.variants.len() {
             let v: view VariantInfo = ad.variants[vi]
@@ -496,6 +555,10 @@ fn check_ident_expr(
     let ei: u64 = 0u64
     while ei < m.error_ids.len() {
         let er: view ErrorInfo = ctx.env.errors[m.error_ids[ei].to_u64()]
+        if u_match_count > 1u32 && (!u_has_exp_err || er.def.raw != u_exp_err_def) {
+            ei = ei + 1u64
+            continue
+        }
         let vi: u64 = 0u64
         while vi < er.variants.len() {
             let v: view VariantInfo = er.variants[vi]
@@ -1574,7 +1637,7 @@ fn check_tuple_expr(
             TypeId { raw: NO_TYPE }
         }
         let eid: u32 = ctx.ast.id_pool[(elems.start + i).to_u64()]
-        ctx.hint_only = tup_hint_only
+        ctx.hint_only = tup_hint_only || ehint.raw == NO_TYPE || contains_infer_var(ctx.env.pool, ehint)
         let ety: TypeId = check_expr(mut ctx, eid, ehint)
         ctx.hint_only = false
         if !tup_hint_only && ehint.raw != NO_TYPE && ety.raw != ehint.raw && !contains_infer_var(ctx.env.pool, ehint) {
@@ -1634,7 +1697,7 @@ fn check_array_expr(
         } else {
             TypeId { raw: NO_TYPE }
         }
-        ctx.hint_only = arr_hint_only || (ehint.raw == NO_TYPE && elem_ty.raw != NO_TYPE)
+        ctx.hint_only = arr_hint_only || ehint.raw == NO_TYPE || contains_infer_var(ctx.env.pool, ehint)
         let t: TypeId = check_expr(mut ctx, eid, elem_hint)
         ctx.hint_only = false
         if elem_ty.raw == NO_TYPE {
@@ -1771,7 +1834,7 @@ fn check_record_lit(
         } else {
             fhint
         }
-        ctx.hint_only = rec_hint_only
+        ctx.hint_only = rec_hint_only || fhint_eff.raw == NO_TYPE || contains_infer_var(ctx.env.pool, fhint_eff)
         let fty: TypeId = check_expr(mut ctx, fi.value, fhint_eff)
         ctx.hint_only = false
         if !rec_hint_only && spread_f_ty.raw != NO_TYPE && fty.raw != TY_ERROR.raw && !(ctx.env.pool.kind(fty) is TypeKind.Never) && !type_eq_strict(ctx.env.pool, spread_f_ty, fty) {
@@ -1945,7 +2008,7 @@ fn check_struct_lit(
             } else if has_fvar {
                 TypeId { raw: NO_TYPE }
             } else {
-                if st_hint_only {
+                if st_hint_only && _expected.raw != NO_TYPE {
                     unnarrow_hint_ty(mut ctx.env.pool, fhint)
                 } else {
                     fhint
@@ -1971,11 +2034,11 @@ fn check_struct_lit(
                 TypeId { raw: NO_TYPE }
             }
             let sub_before_s: TypeId = substitute_ty(mut ctx.env.pool, fhint, st_subst)
-            if has_fvar && st_hint_only && f_exp_hint.raw != NO_TYPE && ty_has_type_var(ctx.env.pool, sub_before_s) {
+            if has_fvar && st_hint_only && (f_exp_hint.raw == NO_TYPE || ty_has_type_var(ctx.env.pool, sub_before_s)) {
                 ctx.hint_only = true
             }
             let s_raw_hint: TypeId = if f_lam_hint.raw != NO_TYPE { f_lam_hint } else if f_sub_hint.raw != NO_TYPE { f_sub_hint } else { f_exp_hint }
-            let s_eff_hint: TypeId = if st_hint_only && s_raw_hint.raw != NO_TYPE {
+            let s_eff_hint: TypeId = if st_hint_only && (has_fvar || _expected.raw != NO_TYPE) && s_raw_hint.raw != NO_TYPE {
                 unnarrow_hint_ty(mut ctx.env.pool, s_raw_hint)
             } else {
                 s_raw_hint
@@ -2273,11 +2336,11 @@ fn check_struct_lit(
                         TypeId { raw: NO_TYPE }
                     }
                     let sub_before_ar: TypeId = substitute_ty(mut ctx.env.pool, fhint, st_subst)
-                    if is_v && st_hint_only && f_exp_hint.raw != NO_TYPE && ty_has_type_var(ctx.env.pool, sub_before_ar) {
+                    if is_v && rv_qual_segs.len() == 1u64 && st_hint_only && (f_exp_hint.raw == NO_TYPE || ty_has_type_var(ctx.env.pool, sub_before_ar)) {
                         ctx.hint_only = true
                     }
                     let ar_raw_hint: TypeId = if f_lam_hint_ar.raw != NO_TYPE { f_lam_hint_ar } else if f_sub_hint_ar.raw != NO_TYPE { f_sub_hint_ar } else { f_exp_hint }
-                    let ar_eff_hint: TypeId = if st_hint_only && is_v && ar_raw_hint.raw != NO_TYPE {
+                    let ar_eff_hint: TypeId = if rv_qual_segs.len() == 1u64 && st_hint_only && is_v && ar_raw_hint.raw != NO_TYPE {
                         unnarrow_hint_ty(mut ctx.env.pool, ar_raw_hint)
                     } else {
                         ar_raw_hint
@@ -3098,7 +3161,12 @@ fn bind_pattern_ex(mut ctx: CheckCtx, pat_id: u32, ty: TypeId, is_let: bool) {
                 ctx.diag("TypeMismatch", sp, "Refutable constructor patterns cannot be used in 'let'; use 'match' instead")
                 return
             }
-            let vopt: Option<VariantInfo> = lookup_variant_for_ty(mut ctx.env, ty, nm)
+            let vopt: Option<VariantInfo> = if cp.segs.len >= 2u32 {
+                let q_nm: view str = ctx.ast.idents[(last_idx - 1u32).to_u64()].name
+                lookup_variant_for_ty_qual(mut ctx.env, ty, q_nm, nm)
+            } else {
+                lookup_variant_for_ty(mut ctx.env, ty, nm)
+            }
             if vopt.is_none() && ctx.env.pool.kind(ty) == TypeKind.Never {
                 // In `try ... catch { BadInput { code } => ... }`, scan module errors to bind variant fields.
                 let m_err_ids: Vec<u32> = Vec.new()
@@ -3253,7 +3321,61 @@ fn lookup_variant_for_ty(mut env: TypeEnv, ty: TypeId, vname: view str) -> Optio
             }
             Option.None
         },
+        TypeKind.ErrorSet { errs } => {
+            let i: u32 = 0u32
+            while i < errs.len {
+                match lookup_variant_for_ty(mut env, env.pool.id_at(errs, i), vname) {
+                    Option.Some(vi) => return Option.Some(vi),
+                    Option.None => {},
+                }
+                i = i + 1u32
+            }
+            Option.None
+        },
         _ => Option.None,
+    }
+}
+
+fn lookup_variant_for_ty_qual(mut env: TypeEnv, ty: TypeId, qname: view str, vname: view str) -> Option<VariantInfo> {
+    match env.pool.kind(ty) {
+        TypeKind.ErrorSet { errs } => {
+            let i: u32 = 0u32
+            while i < errs.len {
+                match lookup_variant_for_ty_qual(mut env, env.pool.id_at(errs, i), qname, vname) {
+                    Option.Some(vi) => return Option.Some(vi),
+                    Option.None => {},
+                }
+                i = i + 1u32
+            }
+            Option.None
+        },
+        TypeKind.Error { def } => {
+            let ei: u64 = 0u64
+            while ei < env.errors.len() {
+                if env.errors[ei].def.raw == def.raw {
+                    if env.errors[ei].name == qname {
+                        return lookup_variant_for_ty(mut env, ty, vname)
+                    }
+                    return Option.None
+                }
+                ei = ei + 1u64
+            }
+            Option.None
+        },
+        TypeKind.Adt { def, .. } => {
+            let ai: u64 = 0u64
+            while ai < env.adts.len() {
+                if env.adts[ai].def.raw == def.raw {
+                    if env.adts[ai].name == qname {
+                        return lookup_variant_for_ty(mut env, ty, vname)
+                    }
+                    return Option.None
+                }
+                ai = ai + 1u64
+            }
+            Option.None
+        },
+        _ => lookup_variant_for_ty(mut env, ty, vname),
     }
 }
 
@@ -3631,6 +3753,41 @@ fn unnarrow_hint_rec(mut pool: TypePool, ty: TypeId, mut memo: std.Map<u32, u32>
     out
 }
 
+fn preserve_builder_reg(mut pool: TypePool, exp: TypeId, act: TypeId) -> TypeId {
+    match pool.kind(exp) {
+        TypeKind.ArrayBuilder { elem: ee, reg: er } => {
+            if er == IMPLICIT_PARAM_REGION {
+                match pool.kind(act) {
+                    TypeKind.ArrayBuilder { elem: _, reg: ar } => {
+                        if ar != IMPLICIT_PARAM_REGION {
+                            return pool.mk_array_builder(ee, ar)
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            exp
+        },
+        _ => exp,
+    }
+}
+
+fn check_distinct_builder_regions(mut ctx: CheckCtx, a: TypeId, b: TypeId, sp: taut_syntax.NodeSpan) {
+    match ctx.env.pool.kind(a) {
+        TypeKind.ArrayBuilder { elem: _, reg: ra } => {
+            match ctx.env.pool.kind(b) {
+                TypeKind.ArrayBuilder { elem: _, reg: rb } => {
+                    if ra != IMPLICIT_PARAM_REGION && rb != IMPLICIT_PARAM_REGION && ra != rb {
+                        ctx.diag("TypeMismatch", sp, "Cannot join ArrayBuilder values from distinct regions")
+                    }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+}
+
 fn join_branch_ty(mut pool: TypePool, a: TypeId, b: TypeId) -> TypeId {
     if (pool.kind(a) == TypeKind.Text || pool.kind(a) == TypeKind.StaticText)
         && (pool.kind(b) == TypeKind.Text || pool.kind(b) == TypeKind.StaticText)
@@ -3831,7 +3988,7 @@ fn check_if_expr(
             ctx.hint_only = true
             check_expr(mut ctx, cur_then, th_hint)
         } else {
-            ctx.hint_only = if_hint_only
+            ctx.hint_only = if_hint_only || expected.raw == NO_TYPE
             check_expr(mut ctx, cur_then, expected)
         }
         ctx.hint_only = false
@@ -3847,6 +4004,7 @@ fn check_if_expr(
         } else if ctx.env.pool.kind(acc_ty) == TypeKind.Never {
             acc_ty = tty
         } else if ctx.env.pool.kind(tty) != TypeKind.Never {
+            check_distinct_builder_regions(mut ctx, acc_ty, tty, cur_sp)
             if !cmp_types_compatible(ctx.env.pool, acc_ty, tty)
                 || contains_infer_var(ctx.env.pool, acc_ty)
                 || contains_infer_var(ctx.env.pool, tty)
@@ -3854,7 +4012,7 @@ fn check_if_expr(
                 if expected.raw != NO_TYPE && !if_hint_only {
                     let _ = ctx.check_assign(expected, acc_ty, cur_sp, "branch")
                     let _ = ctx.check_assign(expected, tty, cur_sp, "branch")
-                    acc_ty = expected
+                    acc_ty = preserve_builder_reg(mut ctx.env.pool, expected, acc_ty)
                 } else {
                     let _ = ctx.check_assign(acc_ty, tty, cur_sp, "unannotated_branch")
                     acc_ty = join_branch_ty(mut ctx.env.pool, acc_ty, tty)
@@ -3889,7 +4047,7 @@ fn check_if_expr(
         ctx.hint_only = true
         check_expr(mut ctx, cur_else, e_hint)
     } else {
-        ctx.hint_only = if_hint_only
+        ctx.hint_only = if_hint_only || expected.raw == NO_TYPE
         check_expr(mut ctx, cur_else, expected)
     }
     ctx.hint_only = false
@@ -3903,6 +4061,7 @@ fn check_if_expr(
     if ctx.env.pool.kind(ety) == TypeKind.Never {
         return acc_ty
     }
+    check_distinct_builder_regions(mut ctx, acc_ty, ety, sp)
     if !cmp_types_compatible(ctx.env.pool, acc_ty, ety)
         || contains_infer_var(ctx.env.pool, acc_ty)
         || contains_infer_var(ctx.env.pool, ety)
@@ -3910,7 +4069,12 @@ fn check_if_expr(
         if expected.raw != NO_TYPE && !if_hint_only {
             let _ = ctx.check_assign(expected, acc_ty, sp, "branch")
             let _ = ctx.check_assign(expected, ety, sp, "branch")
-            return expected
+            return preserve_builder_reg(mut ctx.env.pool, expected, acc_ty)
+        }
+        if if_hint_only && expected.raw != NO_TYPE && !(ctx.env.pool.kind(expected) is TypeKind.Opaque { .. }) {
+            let ok_a: bool = ctx.check_assign(expected, acc_ty, sp, "branch")
+            let ok_e: bool = ctx.check_assign(expected, ety, sp, "branch")
+            if ok_a && ok_e { return expected }
         }
         let _ = ctx.check_assign(acc_ty, ety, sp, "unannotated_branch")
     } else if expected.raw != NO_TYPE && !if_hint_only {
@@ -4072,7 +4236,7 @@ fn check_match_expr(
             ctx.hint_only = true
             check_expr(mut ctx, arm.body, arm_hint)
         } else {
-            ctx.hint_only = m_hint_only
+            ctx.hint_only = m_hint_only || expected.raw == NO_TYPE
             check_expr(mut ctx, arm.body, expected)
         }
         ctx.hint_only = false
@@ -4081,11 +4245,13 @@ fn check_match_expr(
             let _ = ctx.check_assign(expected, bty, sp, "branch")
             joined = expected
         } else if expected.raw != NO_TYPE && !m_hint_only && !cmp_types_compatible(ctx.env.pool, if joined.raw == NO_TYPE { expected } else { joined }, bty) {
+            if joined.raw != NO_TYPE { check_distinct_builder_regions(mut ctx, joined, bty, sp) }
             let _ = ctx.check_assign(expected, bty, sp, "branch")
-            joined = expected
+            joined = preserve_builder_reg(mut ctx.env.pool, expected, bty)
         } else if joined.raw == NO_TYPE || ctx.env.pool.kind(joined) == TypeKind.Never {
             joined = bty
         } else if ctx.env.pool.kind(bty) != TypeKind.Never {
+            check_distinct_builder_regions(mut ctx, joined, bty, sp)
             if !cmp_types_compatible(ctx.env.pool, joined, bty)
                 || contains_infer_var(ctx.env.pool, joined)
                 || contains_infer_var(ctx.env.pool, bty)
@@ -4259,7 +4425,8 @@ fn check_try_catch_expr(
     ctx.in_try_catch = true
     ctx.collect_try_errors = true
     ctx.try_body_errors = Vec.new()
-    ctx.hint_only = try_hint_only
+    let eff_try_ho: bool = try_hint_only || expected.raw == NO_TYPE
+    ctx.hint_only = eff_try_ho
     let bty: TypeId = check_expr(mut ctx, body, expected)
     ctx.hint_only = false
     let caught_defs: Vec<DefId> = Vec.with_capacity(ctx.try_body_errors.len())
@@ -4350,7 +4517,7 @@ fn check_try_catch_expr(
         check_pat_unit_parens(mut ctx, arm.pat, err_ty)
         ctx.push_scope()
         bind_pattern(mut ctx, arm.pat, err_ty)
-        ctx.hint_only = try_hint_only
+        ctx.hint_only = eff_try_ho
         let aty: TypeId = check_expr(mut ctx, arm.body, expected)
         ctx.hint_only = false
         ctx.pop_scope()

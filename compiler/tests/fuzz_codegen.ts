@@ -228,7 +228,7 @@ interface GenProg {
 function genProgram(idx: number, rng: Rng): GenProg {
   const modName = `Fuzz.P${idx}`;
   const hdr = `module ${modName}\nlevel L3\nrealm shared\nimport Core.Array\nimport Core.Decimal\n\n`;
-  const fam = idx % 45;
+  const fam = idx % 47;
 
   switch (fam) {
     case 0: {
@@ -908,7 +908,7 @@ pub export fn main(n: Int) -> Int
             : `${t1h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let xs = Array.build(fn(b) => { ArrayBuilder.push(b, q)\n    ArrayBuilder.push(b, q + q) })\n  Array.len(xs)\n}\n`;
       return { family: "builder-t1", modName, src, args: [vInt(n)] };
     }
-    default: {
+    case 44: {
       // Record spreads nested inside containers, blocks, `WR`, `Box`, and `if`/`match` branches (Opus C81 T2/T3/T6)
       const n = rng.pick([3, 6]);
       const shape = rng.int(0, 5);
@@ -925,6 +925,62 @@ pub export fn main(n: Int) -> Int
                 ? `${t2h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let x = id(v: W(RC { v: (q + q, 1 / (n - n)) }))\n  1\n}\n`
                 : `${t2h}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let x: WrapR(RC) = id(v: WR { f: RC { v: (q + q, 1 / (n - n)) } })\n  1\n}\n`;
       return { family: "spread-nested-branches-t2t3t6", modName, src, args: [vInt(n)] };
+    }
+    case 45: {
+      // Family 46: random context × narrowing/trap shape (SSOT `expr_hint_only` + C82-3/5/6)
+      const n = rng.pick([3, 6]);
+      const ctxKind = rng.int(0, 10);
+      const shapeKind = rng.int(0, 5);
+      const h45 = `${hdr}pub domain D = Int in 0..=10\npub struct RC { v: (D, Int) }\npub struct Box(a) { val: a }\npub type Wrap(a) = | W(a)\npub type WrapR(a) = | WR { f: a }\npub error Boom = | Boom\nfn id(v: a) -> a = v\nfn sink(v: a) -> Int = 1\nfn may(n: Int) -> Int fails Boom = if n < 0 { fail Boom } else { n }\n`;
+      const shapeExpr = shapeKind === 0
+        ? `RC { v: (q + q, 1 / (n - n)) }`
+        : shapeKind === 1
+          ? `{ ..r, a: q + q }`
+          : shapeKind === 2
+            ? `Box { val: RC { v: (q + q, 1 / (n - n)) } }`
+            : shapeKind === 3
+              ? `W(RC { v: (q + q, 1 / (n - n)) })`
+              : shapeKind === 4
+                ? `WR { f: RC { v: (q + q, 1 / (n - n)) } }`
+                : `WrapR.WR { f: RC { v: (q + q, 1 / (n - n)) } }`;
+      const body = ctxKind === 0
+        ? `let _x = ${shapeExpr}\n  1`
+        : ctxKind === 1
+          ? `let _x = (${shapeExpr}, 1)\n  1`
+          : ctxKind === 2
+            ? `let _x = [${shapeExpr}]\n  1`
+            : ctxKind === 3
+              ? `let _x = { p: ${shapeExpr} }\n  1`
+              : ctxKind === 4
+                ? `let _x = if n > 0 { ${shapeExpr} } else { ${shapeExpr} }\n  1`
+                : ctxKind === 5
+                  ? `let _x = match n { 6 => ${shapeExpr}, _ => ${shapeExpr}, }\n  1`
+                  : ctxKind === 6
+                    ? `let _x = try { let _ = may(n: n)?\n    ${shapeExpr} } catch { Boom => ${shapeExpr}, }\n  1`
+                    : ctxKind === 7
+                      ? `let _x = id(v: ${shapeExpr})\n  1`
+                      : ctxKind === 8
+                        ? `sink(v: ${shapeExpr})`
+                        : ctxKind === 9
+                          ? `let _x = ${shapeExpr} |> id()\n  1`
+                          : `let _z: D = Array.get([q + q, q / (q - q)], 0)\n  1`;
+      return { family: "ssot-ctx-shape-c82", modName, src: `${h45}pub export fn main(n: Int) -> Int uses {} = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  ${body}\n}\n`, args: [vInt(n)] };
+    }
+    default: {
+      // Family 47: shared bare/qualified ADT & Error ctors + error-union catch + piped builtins (C82-2/7/10/11/13)
+      const n = rng.pick([-5, 5, 6]);
+      const variant = rng.int(0, 4);
+      const h46 = `${hdr}import Core.Text\nimport Core.Int\npub domain D = Int in 0..=10\npub type A = | Mk(Int) | Z\npub type B = | Mk(Int) | Z\npub error E = | Bad(Int)\npub error F = | Bad(Int)\nfn boom(n: Int) -> Int fails { E, F } = if n > 0 { fail F.Bad(n) } else { fail E.Bad(n) }\n`;
+      const src = variant === 0
+        ? `${h46}pub export fn main(n: Int) -> Int uses {} = {\n  let z = B.Mk(n)\n  match z { Mk(x) => x, Z => 0, }\n}\n`
+        : variant === 1
+          ? `${h46}pub export fn main(n: Int) -> Int uses {} = {\n  let z: A = Z\n  match z { Z => 11, Mk(x) => x, }\n}\n`
+          : variant === 2
+            ? `${h46}pub export fn main(n: Int) -> Int uses {} = try { boom(n: n)? } catch { E.Bad(x) => 100 + x, F.Bad(x) => 200 + x, }\n`
+            : variant === 3
+              ? `${h46}pub export fn main(n: Int) -> Int uses {} = {\n  let s = Array.len([1, 2, 3] |> Array.slice(start: 0, end: 2))\n  let t = "hello" |> Text.utf8_byte_len()\n  s + t + ([n, 2] |> Array.get(0))\n}\n`
+              : `${h46}pub export fn main(n: Int) -> Int uses {} = (n |> Int.div_euclid(rhs: 2)) + (n |> Int.rem_euclid(rhs: 3))\n`;
+      return { family: "shared-ctor-err-union-piped-c82", modName, src, args: [vInt(n)] };
     }
   }
 }

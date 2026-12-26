@@ -7008,6 +7008,469 @@ pub export fn wrap(n: Int) -> Int = {
     { ok: false, code: "AmbiguousConstructor" },
   );
 
+  // --- 63. Commit 83 #1161 Opus U1 ArrayBuilder region preservation ---
+  add(
+    "domain/c83-u1-builder-if-pt-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+fn pt(b: ArrayBuilder(Text)) -> () = ArrayBuilder.push(b, "s")
+pub export fn wrap(n: Int) -> Int = {
+  let arr = Array.build(fn(b) => {
+    ArrayBuilder.push(b, n)
+    pt(b: if n > 0 { b } else { b })
+  })
+  Array.len(arr)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c83-u1-builder-match-pt-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+fn pt(b: ArrayBuilder(Text)) -> () = ArrayBuilder.push(b, "s")
+pub export fn wrap(n: Int) -> Int = {
+  let arr = Array.build(fn(b) => {
+    ArrayBuilder.push(b, n)
+    pt(b: match n {
+      0 => b,
+      _ => b,
+    })
+  })
+  Array.len(arr)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c83-u1-builder-ret-pt-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+fn pt(b: ArrayBuilder(Text)) -> () = ArrayBuilder.push(b, "s")
+fn ret(b: ArrayBuilder(a)) -> ArrayBuilder(a) = b
+pub export fn wrap(n: Int) -> Int = {
+  let arr = Array.build(fn(b) => {
+    ArrayBuilder.push(b, n)
+    let c = ret(b: b)
+    pt(b: c)
+  })
+  Array.len(arr)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c83-u1-builder-ret-push-mismatch-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+fn ret(b: ArrayBuilder(a)) -> ArrayBuilder(a) = b
+pub export fn wrap(n: Int) -> Int = {
+  let arr = Array.build(fn(b) => {
+    let c = ret(b: b)
+    ArrayBuilder.push(c, "s")
+    ArrayBuilder.push(b, n)
+  })
+  Array.len(arr)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+
+  // --- 64. Commit 83 #1180 Astra/Neon C82 typechecker blockers ---
+  add(
+    "domain/c83-c82-1-builder-deferred-push-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+fn pu(b: ArrayBuilder(a), v: a) -> () = ArrayBuilder.push(b, v)
+pub export fn wrap(n: Int) -> Int = {
+  let arr = Array.build(fn(b) => {
+    pu(b: b, v: {
+      ArrayBuilder.push(b, n)
+      true
+    })
+  })
+  Array.len(arr)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c83-c82-1-builder-tup-wrapper-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+fn pu_tup(p: (ArrayBuilder(Text), Int)) -> () = ArrayBuilder.push(p.0, "s")
+pub export fn wrap(n: Int) -> Int = {
+  let arr = Array.build(fn(b) => {
+    pu_tup(p: (b, 1))
+    ArrayBuilder.push(b, n)
+  })
+  Array.len(arr)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c83-c82-1-builder-struct-wrapper-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub struct H(a) { b: ArrayBuilder(a) }
+fn pu_h(h: H(Text)) -> () = ArrayBuilder.push(h.b, "s")
+pub export fn wrap(n: Int) -> Int = {
+  let arr = Array.build(fn(b) => {
+    pu_h(h: H { b: b })
+    ArrayBuilder.push(b, n)
+  })
+  Array.len(arr)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c83-c82-1-builder-struct-local-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub struct H(a) { b: ArrayBuilder(a) }
+fn pu_h(h: H(Text)) -> () = ArrayBuilder.push(h.b, "s")
+pub export fn wrap(n: Int) -> Int = {
+  let arr = Array.build(fn(b) => {
+    let h = H { b: b }
+    pu_h(h: h)
+    ArrayBuilder.push(b, n)
+  })
+  Array.len(arr)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c83-c82-5-wrapr-qual-id-oob-reject",
+    "domain",
+    wrapMod(`
+pub domain D = Int in 0..=10
+pub struct RC { v: (D, Int) }
+pub type WrapR(a) = | WR { val: a }
+fn id(v: a) -> a = v
+pub export fn wrap(n: Int) -> Int = {
+  let y: WrapR(RC) = id(v: WrapR.WR { val: RC { v: (11, 1 / (n - n)) } })
+  1
+}
+`),
+    { ok: false, code: "InvalidLiteralBounds" },
+  );
+  add(
+    "domain/c83-c82-10-qual-tup-owner-reject",
+    "domain",
+    wrapMod(`
+pub type A = | Mk(Int)
+pub type B = | Mk(Int)
+pub export fn wrap(n: Int) -> Int = {
+  let z: B = B.Mk(n)
+  let bad: A = B.Mk(n)
+  1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c83-c82-10-qual-err-owner-ok",
+    "domain",
+    wrapMod(`
+pub error E = | Bad(Int)
+pub error F = | Bad(Int)
+pub export fn wrap(n: Int) -> Int = {
+  let z: F = F.Bad(n)
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c83-c82-11-unit-shared-unann-reject",
+    "domain",
+    wrapMod(`
+pub type A = | Mk
+pub type B = | Mk
+pub export fn wrap() -> Int = {
+  let z = Mk
+  1
+}
+`),
+    { ok: false, code: "AmbiguousConstructor" },
+  );
+  add(
+    "domain/c83-c82-11-unit-shared-ann-ok",
+    "domain",
+    wrapMod(`
+pub type A = | Mk
+pub type B = | Mk
+pub export fn wrap() -> Int = {
+  let z: B = Mk
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c83-c82-2-b08-err-union-catch-ok",
+    "domain",
+    wrapMod(`
+pub error E = | Bad(Int)
+pub error F = | Bad(Int)
+fn boom(n: Int) -> Int fails { E, F } = if n > 0 { fail F.Bad(n) } else { fail E.Bad(n) }
+pub export fn wrap(n: Int) -> Int = {
+  try {
+    boom(n: n)?
+  } catch {
+    E.Bad(x) => 100 + x,
+    F.Bad(x) => 200 + x,
+  }
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c83-c82-12-array-get-tup-text-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub opaque type Pos = Int invariant self > 0
+pub export fn wrap(n: Int) -> Int = {
+  let p: Pos = 1
+  let z: (Pos, Text) = Array.get([(p, "a")], 0)
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c83-c82-12-array-get-tup-dom-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub domain D = Int in 0..=10
+pub opaque type Pos = Int invariant self > 0
+pub export fn wrap(n: Int) -> Int = {
+  let p: Pos = 1
+  let z: (Pos, D) = Array.get([(p, n)], 0)
+  1
+}
+`),
+    { ok: false, code: "DomainMismatch" },
+  );
+  add(
+    "domain/c83-c82-12-array-get-pos-to-int-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub opaque type Pos = Int invariant self > 0
+pub export fn wrap(n: Int) -> Int = {
+  let p: Pos = 1
+  let z: Int = Array.get([p], 0)
+  1
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c83-c82-8-map-nested-opaque-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub opaque type Pos = Int invariant self > 0
+pub export fn wrap(n: Int) -> Int = {
+  let p: Pos = 1
+  let x1 = if n > 9 { [(p, 1)] } else { Array.map([n], fn(i) => (1, i)) }
+  let x2 = if n > 9 { [[p]] } else { Array.map([n], fn(i) => [1]) }
+  let x3 = if n > 9 { [{ k: p }] } else { Array.map([n], fn(i) => { k: 1 }) }
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c83-c82-13-map-id-if-int-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub opaque type Pos = Int invariant self > 0
+fn id(v: a) -> a = v
+pub export fn wrap(n: Int) -> Int = {
+  let p: Pos = 1
+  let z: Array(Int) = id(v: Array.map([n], fn(i) => if i > 0 { p } else { 1 }))
+  let z2: Array(Int) = id(v: [n] |> Array.map(fn(i) => if i > 0 { p } else { 1 }))
+  1
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c83-c82-13-piped-builtins-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+import Core.Int
+import Core.Text
+pub export fn wrap(n: Int) -> Int = {
+  let a = [n, 2] |> Array.get(0)
+  let b = [1, 2, 3] |> Array.slice(start: 0, end: 2)
+  let c = "hello" |> Text.utf8_byte_len()
+  let d = n |> Int.div_euclid(rhs: 2)
+  a + Array.len(b) + c + d
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c83-pipe-builder-push-ok",
+    "domain",
+    wrapMod(`
+import Core.Array
+import Core.Float64
+pub export fn wrap(n: Int) -> Int = {
+  let arr: Array(Int) = Array.build(fn(b) => {
+    b |> ArrayBuilder.push(n)
+    let _k = b |> ArrayBuilder.len()
+    ()
+  })
+  let _cmp = 1.0 |> Float64.total_cmp(rhs: 2.0)
+  Array.len(arr) + _cmp
+}
+`),
+    { ok: true },
+  );
+  add(
+    "domain/c83-pipe-builder-push-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub export fn wrap(n: Int) -> Int = {
+  let arr: Array(Int) = Array.build(fn(b) => {
+    b |> ArrayBuilder.push("bad")
+  })
+  Array.len(arr)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c83-rev-builder-ret-struct-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub struct H(a) { b: ArrayBuilder(a) }
+fn rh(b: ArrayBuilder(a)) -> H(a) = H { b: b }
+pub export fn wrap(n: Int) -> Int = {
+  let arr = Array.build(fn(b) => {
+    let h = rh(b: b)
+    ArrayBuilder.push(h.b, "s")
+    ArrayBuilder.push(b, n)
+  })
+  Array.len(arr)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c83-rev-builder-ret-struct-tup-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub struct H(a) { b: ArrayBuilder(a) }
+fn rh(b: ArrayBuilder(a)) -> (H(a), Int) = (H { b: b }, 1)
+pub export fn wrap(n: Int) -> Int = {
+  let arr = Array.build(fn(b) => {
+    let p = rh(b: b)
+    ArrayBuilder.push(p.0.b, "s")
+    ArrayBuilder.push(b, n)
+  })
+  Array.len(arr)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c83-rev-builder-ret-nested-struct-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub struct H(a) { b: ArrayBuilder(a) }
+pub struct G(a) { h: H(a) }
+fn rg(b: ArrayBuilder(a)) -> G(a) = G { h: H { b: b } }
+pub export fn wrap(n: Int) -> Int = {
+  let arr = Array.build(fn(b) => {
+    ArrayBuilder.push(rg(b: b).h.b, "s")
+    ArrayBuilder.push(b, n)
+  })
+  Array.len(arr)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c83-rev-builder-ret-adt-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub type W(a) = | W(ArrayBuilder(a))
+fn rw(b: ArrayBuilder(a)) -> W(a) = W(b)
+pub export fn wrap(n: Int) -> Int = {
+  let arr = Array.build(fn(b) => {
+    let w = rw(b: b)
+    match w {
+      W(b2) => ArrayBuilder.push(b2, "s"),
+    }
+    ArrayBuilder.push(b, n)
+  })
+  Array.len(arr)
+}
+`),
+    { ok: false, code: "TypeMismatch" },
+  );
+  add(
+    "domain/c83-rev-slice-pipe-order-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub export fn wrap() -> Array(Int) = [1, 2, 3] |> Array.slice(end: 2, start: 0)
+`),
+    { ok: false, code: "ArgumentOrderOrLabelMismatch" },
+  );
+  add(
+    "domain/c83-rev-slice-pipe-missing-label-reject",
+    "domain",
+    wrapMod(`
+import Core.Array
+pub export fn wrap() -> Array(Int) = [1, 2, 3] |> Array.slice(0, 2)
+`),
+    { ok: false, code: "MissingArgumentLabel" },
+  );
+  add(
+    "domain/c83-rev-text-cmp-missing-label-reject",
+    "domain",
+    wrapMod(`
+import Core.Text
+pub export fn wrap() -> Int = Text.compare_scalar("a", "b")
+`),
+    { ok: false, code: "MissingArgumentLabel" },
+  );
+  add(
+    "domain/c83-rev-f64-cmp-pipe-missing-label-reject",
+    "domain",
+    wrapMod(`
+import Core.Float64
+pub export fn wrap() -> Int = 1.0 |> Float64.total_cmp(2.0)
+`),
+    { ok: false, code: "MissingArgumentLabel" },
+  );
+
   return cases;
 }
 

@@ -33,6 +33,8 @@ pub struct ModuleCheckReport {
     pub secret_exposures: Vec<SecretExposure>,
     pub ffi_bindings: Vec<FfiBindingInfo>,
     pub expr_types: Vec<TypeId>,
+    pub expr_hint_only: Vec<bool>,
+    pub expr_expected_tys: Vec<TypeId>,
 }
 
 pub struct ScopeFrame {
@@ -94,6 +96,8 @@ pub struct CheckCtx {
     pub pipe_lhs_expr: u32,
     pub hint_only: bool,
     pub expr_types: Vec<TypeId>,
+    pub expr_hint_only: Vec<bool>,
+    pub expr_expected_tys: Vec<TypeId>,
 }
 
 pub struct TypecheckResult {
@@ -455,13 +459,49 @@ fn CheckCtx.check_assign_memo(
         },
         _ => {},
     }
-    // ArrayBuilder assignability ignores region tag mismatch here; region soundness is enforced
-    // by `assert_no_inner_outer_region_args` and `builder_push` (#214b).
+    // Enforce ArrayBuilder region element-type soundness on assignment (`U1`!):
+    // if `actual` carries a real region with a recorded element type in `builder_elem_tys`,
+    // check `ee` against that recorded type instead of the raw `?build_elem` infer var!
     match ke {
-        TypeKind.ArrayBuilder { elem: ee, reg: _ } => {
+        TypeKind.ArrayBuilder { elem: ee, reg: er } => {
             match ka {
-                TypeKind.ArrayBuilder { elem: ae, reg: _ } => {
-                    let ok: bool = ctx.check_assign_memo(ee, ae, sp, reason, mut seen)
+                TypeKind.ArrayBuilder { elem: ae, reg: ar } => {
+                    let eff_ae: TypeId = if ar != IMPLICIT_PARAM_REGION {
+                        match ctx.builder_elem_tys.get_view(ar) {
+                            Option.Some(b_raw) => TypeId { raw: b_raw.to_owned() },
+                            Option.None => ae,
+                        }
+                    } else {
+                        ae
+                    }
+                    let eff_ee: TypeId = if er != IMPLICIT_PARAM_REGION {
+                        match ctx.builder_elem_tys.get_view(er) {
+                            Option.Some(eb_raw) => TypeId { raw: eb_raw.to_owned() },
+                            Option.None => ee,
+                        }
+                    } else {
+                        ee
+                    }
+                    let ee_is_inf: bool = match ctx.env.pool.kind(eff_ee) {
+                        TypeKind.TypeVar { is_infer, .. } => is_infer,
+                        TypeKind.Never => true,
+                        TypeKind.ErrorTy => true,
+                        _ => false,
+                    }
+                    let ae_is_inf: bool = match ctx.env.pool.kind(eff_ae) {
+                        TypeKind.TypeVar { is_infer, .. } => is_infer,
+                        TypeKind.Never => true,
+                        TypeKind.ErrorTy => true,
+                        _ => false,
+                    }
+                    if reason != "build" {
+                        if ar != IMPLICIT_PARAM_REGION && ctx.builder_elem_tys.get_view(ar).is_none() && !ee_is_inf {
+                            ctx.builder_elem_tys.insert(ar, eff_ee.raw)
+                        } else if er != IMPLICIT_PARAM_REGION && ctx.builder_elem_tys.get_view(er).is_none() && !ae_is_inf {
+                            ctx.builder_elem_tys.insert(er, eff_ae.raw)
+                        }
+                    }
+                    let ok: bool = ctx.check_assign_memo(eff_ee, eff_ae, sp, reason, mut seen)
                     let _ = merge_regions_into_expected(mut ctx.env.pool, expected, actual)
                     return ok
                 },
@@ -841,9 +881,13 @@ pub fn check_files_reuse_asts(
         }
         let ast_owned: taut_syntax.Ast = parsed_asts[ast_idx].clone()
         let expr_types_init: Vec<TypeId> = Vec.with_capacity(ast_owned.exprs.len())
+        let expr_hint_only_init: Vec<bool> = Vec.with_capacity(ast_owned.exprs.len())
+        let expr_expected_tys_init: Vec<TypeId> = Vec.with_capacity(ast_owned.exprs.len())
         let eti: u64 = 0u64
         while eti < ast_owned.exprs.len() {
             expr_types_init.push(TypeId { raw: NO_TYPE })
+            expr_hint_only_init.push(false)
+            expr_expected_tys_init.push(TypeId { raw: NO_TYPE })
             eti = eti + 1u64
         }
         let ctx = CheckCtx {
@@ -900,6 +944,8 @@ pub fn check_files_reuse_asts(
             pipe_lhs_expr: taut_syntax.NO_ID,
             hint_only: false,
             expr_types: expr_types_init,
+            expr_hint_only: expr_hint_only_init,
+            expr_expected_tys: expr_expected_tys_init,
         }
         // Check all decl invariants, top-level `let`s, and `fn` bodies in this module.
         check_module_bodies(mut ctx)
@@ -924,6 +970,25 @@ pub fn check_files_reuse_asts(
                     hops = hops + 1u32
                 }
                 ctx.expr_types[r_i] = cur_t
+            }
+            let exp_t: TypeId = ctx.expr_expected_tys[r_i]
+            if exp_t.raw != NO_TYPE {
+                let hops_e: u32 = 0u32
+                while hops_e < 16u32 {
+                    match ctx.env.pool.kind(exp_t) {
+                        TypeKind.TypeVar { id: vid, is_infer } => {
+                            if is_infer {
+                                match ctx.infer_binds.get_view(vid) {
+                                    Option.Some(bv) => { exp_t = TypeId { raw: bv.to_owned() } },
+                                    Option.None => break,
+                                }
+                            } else { break }
+                        },
+                        _ => break,
+                    }
+                    hops_e = hops_e + 1u32
+                }
+                ctx.expr_expected_tys[r_i] = exp_t
             }
             r_i = r_i + 1u64
         }
@@ -964,6 +1029,8 @@ pub fn check_files_reuse_asts(
             secret_exposures: ctx.secret_exposures,
             ffi_bindings: mod_ffi,
             expr_types: ctx.expr_types,
+            expr_hint_only: ctx.expr_hint_only,
+            expr_expected_tys: ctx.expr_expected_tys,
         })
         env = ctx.env
         closed_tbl = ctx.closed_tbl

@@ -4270,6 +4270,260 @@ void bad; void badN;
     });
   }
 
+  // =========================================================================
+  // Section BP: #1164 Opus U2–U5 Single-Source-of-Truth `expr_hint_only` Matrix (23 cases, 3-way)
+  // =========================================================================
+  const U2U5_PRELUDE = `level L1\nrealm shared\npub domain D = Int in 0..=10\npub struct Box(a) { val: a }\npub struct RC { v: (D, Int) }\npub type Wrap(a) = | WR { f: a }\nfn id(v: a) -> a = v\nfn app(v: a) -> Int = 99\nfn cnt2(v: a, w: a) -> Int = 99\nfn snd(v: a, w: a) -> a = w\n`;
+  const U2U5_3WAY: Array<[string, string]> = [
+    ["c1164/u2-app-sp", `let q = D.from_int(n)\n  let r = { a: q }\n  app(v: { ..r, a: q + q })`],
+    ["c1164/u2-app-box-sp", `let q = D.from_int(n)\n  let r = { a: q }\n  app(v: Box { val: { ..r, a: q + q } })`],
+    ["c1164/u2-id-id-sp", `let q = D.from_int(n)\n  let r = { a: q }\n  let _ = id(v: id(v: { ..r, a: q + q }))\n  99`],
+    ["c1164/u2-id-id-sp-tup", `let q = D.from_int(n)\n  let r = { a: (q, 1) }\n  let _ = id(v: id(v: { ..r, a: (q + q, 1) }))\n  99`],
+    ["c1164/u2-id-id-wr-sp", `let q = D.from_int(n)\n  let r = { a: q }\n  let _ = id(v: id(v: WR { f: { ..r, a: q + q } }))\n  99`],
+    ["c1164/u2-id-id-box-sp", `let q = D.from_int(n)\n  let r = { a: q }\n  let _ = id(v: id(v: Box { val: { ..r, a: q + q } }))\n  99`],
+    ["c1164/u3-cnt2-dir", `let q = D.from_int(n)\n  cnt2(v: (q, 1), w: (q + q, 1 / (n - n)))`],
+    ["c1164/u3-cnt2-pipe", `let q = D.from_int(n)\n  (q, 1) |> cnt2(w: (q + q, 1 / (n - n)))`],
+    ["c1164/u3-snd-sp", `let q = D.from_int(n)\n  let r = { a: q }\n  let _x: { a: D } = snd(v: { a: q }, w: { ..r, a: q + q })\n  99`],
+    ["c1164/u4-dir-tup", `let q = D.from_int(n)\n  let r = { a: q }\n  let _ = ({ ..r, a: q + q }, 1)\n  99`],
+    ["c1164/u4-dir-arr", `let q = D.from_int(n)\n  let r = { a: q }\n  let _ = [{ ..r, a: q + q }]\n  99`],
+    ["c1164/u4-dir-rec", `let q = D.from_int(n)\n  let r = { a: q }\n  let _ = { p: { ..r, a: q + q } }\n  99`],
+    ["c1164/u4-dir-blk-if", `let q = D.from_int(n)\n  let r = { a: q }\n  let _ = {\n    let k = 1\n    if n > 0 { { ..r, a: q + q } } else { r }\n  }\n  99`],
+    ["c1164/u4-id-tup", `let q = D.from_int(n)\n  let r = { a: q }\n  let _ = id(v: ({ ..r, a: q + q }, 1))\n  99`],
+    ["c1164/u4-id-arr", `let q = D.from_int(n)\n  let r = { a: q }\n  let _ = id(v: [{ ..r, a: q + q }])\n  99`],
+    ["c1164/u4-id-rec", `let q = D.from_int(n)\n  let r = { a: q }\n  let _ = id(v: { p: { ..r, a: q + q } })\n  99`],
+    ["c1164/u4-id-blk-if", `let q = D.from_int(n)\n  let r = { a: q }\n  let _ = id(v: {\n    let k = 1\n    if n > 0 { { ..r, a: q + q } } else { r }\n  })\n  99`],
+    ["c1164/u5-dir-if-rc", `let q = D.from_int(n)\n  let r0 = RC { v: (q, 0) }\n  let _ = if n > 0 { RC { v: (q + q, 1 / (n - n)) } } else { r0 }\n  99`],
+    ["c1164/u5-dir-arr-rc", `let q = D.from_int(n)\n  let _ = [RC { v: (q + q, 1 / (n - n)) }]\n  99`],
+    ["c1164/u5-dir-sp-tup", `let q = D.from_int(n)\n  let r = { a: (q, 0) }\n  let _ = { ..r, a: (q + q, 1 / (n - n)) }\n  99`],
+    ["c1164/u5-id-if-rc", `let q = D.from_int(n)\n  let r0 = RC { v: (q, 0) }\n  let _ = id(v: if n > 0 { RC { v: (q + q, 1 / (n - n)) } } else { r0 })\n  99`],
+    ["c1164/u5-id-arr-rc", `let q = D.from_int(n)\n  let _ = id(v: [RC { v: (q + q, 1 / (n - n)) }])\n  99`],
+    ["c1164/u5-id-sp-tup", `let q = D.from_int(n)\n  let r = { a: (q, 0) }\n  let _ = id(v: { ..r, a: (q + q, 1 / (n - n)) })\n  99`],
+  ];
+  for (let ui = 0; ui < U2U5_3WAY.length; ui++) {
+    const [id, body] = U2U5_3WAY[ui]!;
+    const modName = `BQ${String(ui + 1).padStart(2, "0")}`;
+    const src = `module ${modName}\n${U2U5_PRELUDE}pub export fn main(n: Int) -> Int = {\n  ${body}\n}\n`;
+    for (const specs of [false, true]) {
+      const tag = specs ? "specs" : "default";
+      add(`${id}-${tag}`, (b) => run3WayCase(b, `${id}-${tag}`, src, "main", [vInt(6)], { isExport: true, specs }));
+    }
+  }
+  // #1174: `pipe_left` evaluates under unnarrowed `expected = NO_TYPE` (matching `check_pipe_call`).
+  const PIPE_LHS_PRELUDE = `${U2U5_PRELUDE}fn ftup(x: (D, Int)) -> Int = 1\nfn grec(x: { a: D, b: Int }) -> Int = 1\n`;
+  const PIPE_LHS_3WAY: Array<[string, string]> = [
+    ["c1174/pipe-id-tup-div0", `let q = D.from_int(n)\n  let _x: (D, Int) = (q + q, 1 / (n - n)) |> id()\n  1`],
+    ["c1174/pipe-id-rec-div0", `let q = D.from_int(n)\n  let _x: { a: D, b: Int } = { a: q + q, b: 1 / (n - n) } |> id()\n  1`],
+    ["c1174/pipe-nong-tup-div0", `let q = D.from_int(n)\n  (q + q, 1 / (n - n)) |> ftup()`],
+    ["c1174/pipe-nong-rec-div0", `let q = D.from_int(n)\n  { a: q + q, b: 1 / (n - n) } |> grec()`],
+    ["c1174/pipe-id-p21-oob", `let q = D.from_int(n)\n  let _x: Box(RC) = Box { val: RC { v: (q + q, 1 / (n - n)) } } |> id()\n  1`],
+    ["c1174/pipe-id-sp-tup-oob", `let q = D.from_int(n)\n  let r = { a: (q, 0) }\n  let _x: { a: (D, Int) } = { ..r, a: (q + q, 1 / (n - n)) } |> id()\n  1`],
+  ];
+  for (let pi = 0; pi < PIPE_LHS_3WAY.length; pi++) {
+    const [id, body] = PIPE_LHS_3WAY[pi]!;
+    const modName = `BR${String(pi + 1).padStart(2, "0")}`;
+    const src = `module ${modName}\n${PIPE_LHS_PRELUDE}pub export fn main(n: Int) -> Int = {\n  ${body}\n}\n`;
+    for (const specs of [false, true]) {
+      const tag = specs ? "specs" : "default";
+      add(`${id}-${tag}`, (b) => run3WayCase(b, `${id}-${tag}`, src, "main", [vInt(6)], { isExport: true, specs }));
+    }
+  }
+
+  // =========================================================================
+  // Section BS: #1187 Commit 82 Review Fixes (Astra/Neon C82-2..C82-13, 3-way)
+  // =========================================================================
+  const C82_3WAY: Array<[string, string, string, number]> = [
+    // C82-2: Shared bare ADT/Error constructors (first-declared owner) + B08 qualified catch
+    [
+      "c1187/c82-2-b01-adt-tup-first",
+      "BS01",
+      `module BS01\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub type B = | Mk(D, Int)\npub type A = | Mk(Int, Int)\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _z: B = Mk(q + q, 1 / (n - n))\n  1\n}\n`,
+      6,
+    ],
+    [
+      "c1187/c82-2-b02-adt-rec-first",
+      "BS02",
+      `module BS02\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub type B = | Mk { x: D, y: Int }\npub type A = | Mk { x: Int, y: Int }\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _z: B = Mk { x: q + q, y: 1 / (n - n) }\n  1\n}\n`,
+      6,
+    ],
+    [
+      "c1187/c82-2-b03-err-rec-first",
+      "BS03",
+      `module BS03\nlevel L1\nrealm shared\npub error E = | Bad { x: Int }\npub error F = | Bad { x: Int }\npub export fn main(n: Int) -> Int fails E = {\n  let z: E = Bad { x: n }\n  fail z\n}\n`,
+      5,
+    ],
+    [
+      "c1187/c82-2-b04-err-tup-first",
+      "BS04",
+      `module BS04\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub error E = | Bad(D)\npub error F = | Bad(Int)\npub export fn main(n: Int) -> Int fails E = {\n  let q = D.from_int(n)\n  let z: E = Bad(q + q)\n  fail z\n}\n`,
+      6,
+    ],
+    [
+      "c1187/c82-2-b05-err-nullary-first",
+      "BS05",
+      `module BS05\nlevel L1\nrealm shared\npub error E = | Boom\npub error F = | Boom\npub export fn main(n: Int) -> Int fails E = {\n  let z: E = Boom\n  fail z\n}\n`,
+      5,
+    ],
+    [
+      "c1187/c82-2-b08-catch-f",
+      "BS06",
+      `module BS06\nlevel L1\nrealm shared\npub error E = | Bad(Int)\npub error F = | Bad(Int)\nfn boom(n: Int) -> Int fails { E, F } = if n > 0 { fail F.Bad(n) } else { fail E.Bad(n) }\npub export fn main(n: Int) -> Int = try { boom(n: n)? } catch { E.Bad(x) => 100 + x, F.Bad(x) => 200 + x, }\n`,
+      5,
+    ],
+    [
+      "c1187/c82-2-b08-catch-e",
+      "BS07",
+      `module BS07\nlevel L1\nrealm shared\npub error E = | Bad(Int)\npub error F = | Bad(Int)\nfn boom(n: Int) -> Int fails { E, F } = if n > 0 { fail F.Bad(n) } else { fail E.Bad(n) }\npub export fn main(n: Int) -> Int = try { boom(n: n)? } catch { E.Bad(x) => 100 + x, F.Bad(x) => 200 + x, }\n`,
+      -5,
+    ],
+    [
+      "c1187/c82-2-b09-adt-nullary-first",
+      "BS08",
+      `module BS08\nlevel L1\nrealm shared\npub type A = | Z\npub type B = | Z\npub export fn main(n: Int) -> Int = {\n  let z: A = Z\n  match z { Z => 42, }\n}\n`,
+      6,
+    ],
+    [
+      "c1187/c82-2-x03-big-small-tup",
+      "BS09",
+      `module BS09\nlevel L1\nrealm shared\npub domain Big = Int in 0..=100\npub domain Small = Int in 0..=5\npub type B = | Mk(Big)\npub type A = | Mk(Small)\npub export fn main(n: Int) -> Int = {\n  let bg = Big.from_int(n)\n  let z: B = Mk(bg + bg)\n  match z { Mk(x) => if x > 10 { 2 } else { 1 }, }\n}\n`,
+      6,
+    ],
+    // C82-3 / X06: unannotated TryCatch & containers around record spread
+    [
+      "c1187/c82-3-x06-try-spread-ok99",
+      "BS10",
+      `module BS10\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub error Boom = | Boom\nfn may(n: Int) -> Int fails Boom = if n < 0 { fail Boom } else { n }\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let o = try { let _ = may(n: n)?\n    { ..r, a: q + q } } catch { Boom => r, }\n  if o.a > D.max { 99 } else { 1 }\n}\n`,
+      6,
+    ],
+    [
+      "c1187/c82-3-x06-try-spread-div0",
+      "BS11",
+      `module BS11\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub error Boom = | Boom\nfn may(n: Int) -> Int fails Boom = if n < 0 { fail Boom } else { n }\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let o = try { let _ = may(n: n)?\n    { ..r, a: q + q, b: 1 / (n - n) } } catch { Boom => r, }\n  if o.a > D.max { 99 } else { 1 }\n}\n`,
+      6,
+    ],
+    [
+      "c1187/c82-3-unann-box-wr-w-sp",
+      "BS12",
+      `module BS12\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub struct Box(a) { val: a }\npub type WrapR(a) = | WR { f: a }\npub type Wrap(a) = | W(a)\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let r = { a: q, b: 1 }\n  let x1 = (Box { val: { ..r, a: q + q } }, 1)\n  let x2 = [WR { f: { ..r, a: q + q } }]\n  let x3 = { p: W({ ..r, a: q + q }) }\n  if x1.0.val.a > D.max { 99 } else { 1 }\n}\n`,
+      6,
+    ],
+    // C82-4 / C82-6 / B24: Array.get element-1 trap order
+    [
+      "c1187/c82-6-b24-arrget-elem1-div0",
+      "BS13",
+      `module BS13\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _z: D = Array.get([q + q, q / (q - q)], 0)\n  1\n}\n`,
+      6,
+    ],
+    [
+      "c1187/c82-6-arrget-idx-div0-oob",
+      "BS14",
+      `module BS14\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _z: D = Array.get([q + q], 1 / (n - n))\n  1\n}\n`,
+      6,
+    ],
+    // C82-5 / X01: qualified record-variant WrapR.WR under id(v: ...)
+    [
+      "c1187/c82-5-wrapr-qual-id-oob",
+      "BS15",
+      `module BS15\nlevel L1\nrealm shared\npub domain D = Int in 0..=10\npub struct RC { v: (D, Int) }\npub type WrapR(a) = | WR { val: a }\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _y: WrapR(RC) = id(v: WrapR.WR { val: RC { v: (q + q, 1 / (n - n)) } })\n  1\n}\n`,
+      6,
+    ],
+    // C82-10 / C82-11: qualified tuple ctor & shared nullary ctor
+    [
+      "c1187/c82-10-qual-b-mk",
+      "BS16",
+      `module BS16\nlevel L1\nrealm shared\npub type A = | Mk(Int)\npub type B = | Mk(Int)\npub export fn main(n: Int) -> Int = {\n  let z = B.Mk(n)\n  match z { Mk(x) => x, }\n}\n`,
+      7,
+    ],
+    [
+      "c1187/c82-11-shared-nullary-b",
+      "BS17",
+      `module BS17\nlevel L1\nrealm shared\npub type A = | Mk\npub type B = | Mk\npub export fn main(n: Int) -> Int = {\n  let z: B = Mk\n  match z { Mk => 11, }\n}\n`,
+      7,
+    ],
+    // C82-7 / C82-13: piped builtins
+    [
+      "c1187/c82-7-pipe-arrget-ok",
+      "BS18",
+      `module BS18\nlevel L1\nrealm shared\nimport Core.Array\npub export fn main(n: Int) -> Int = [n, 2] |> Array.get(0)\n`,
+      6,
+    ],
+    [
+      "c1187/c82-7-pipe-arrget-elem1-div0",
+      "BS19",
+      `module BS19\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _z: D = [q + q, q / (q - q)] |> Array.get(0)\n  1\n}\n`,
+      6,
+    ],
+    [
+      "c1187/c82-7-pipe-arrget-idx-oob",
+      "BS20",
+      `module BS20\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int = {\n  let q = D.from_int(n)\n  let _z: D = [q + q] |> Array.get(1 / (n - n))\n  1\n}\n`,
+      6,
+    ],
+    [
+      "c1187/c82-7-pipe-arr-slice",
+      "BS21",
+      `module BS21\nlevel L1\nrealm shared\nimport Core.Array\npub export fn main(n: Int) -> Int = Array.len([1, 2, 3] |> Array.slice(start: 0, end: 2))\n`,
+      6,
+    ],
+    [
+      "c1187/c82-7-pipe-text-utf8",
+      "BS22",
+      `module BS22\nlevel L1\nrealm shared\nimport Core.Text\npub export fn main(n: Int) -> Int = "hello" |> Text.utf8_byte_len()\n`,
+      6,
+    ],
+    [
+      "c1187/c82-7-pipe-int-div-euc",
+      "BS23",
+      `module BS23\nlevel L1\nrealm shared\nimport Core.Int\npub export fn main(n: Int) -> Int = n |> Int.div_euclid(rhs: 2)\n`,
+      6,
+    ],
+    // C82-8 & C82-13 part 2: recursive opaque map in `if` + `Pos` coerced to `Int`
+    [
+      "c1187/c82-8-opaque-map-if-ok",
+      "BS24",
+      `module BS24\nlevel L1\nrealm shared\nimport Core.Array\npub opaque type Pos = Int\n  invariant self > 0\npub export fn main(n: Int) -> Int = {\n  let p: Pos = 1\n  let xs = if n > 9 { [(p, 1)] } else { Array.map([n], fn(i) => (i, 1)) }\n  Array.len(xs)\n}\n`,
+      5,
+    ],
+    [
+      "c1187/c82-8-opaque-map-if-inv",
+      "BS25",
+      `module BS25\nlevel L1\nrealm shared\nimport Core.Array\npub opaque type Pos = Int\n  invariant self > 0\npub export fn main(n: Int) -> Int = {\n  let p: Pos = 1\n  let xs = if n > 9 { [(p, 1)] } else { Array.map([n], fn(i) => (0 - i, i)) }\n  Array.len(xs)\n}\n`,
+      5,
+    ],
+    [
+      "c1187/c82-13-pos-int-if-map",
+      "BS26",
+      `module BS26\nlevel L1\nrealm shared\nimport Core.Array\npub opaque type Pos = Int\n  invariant self > 0\nfn id(v: a) -> a = v\npub export fn main(n: Int) -> Int = {\n  let p: Pos = 1\n  let xs: Array(Int) = id(v: Array.map([n], fn(i) => if i > 0 { p } else { 1 }))\n  Array.get(xs, 0)\n}\n`,
+      5,
+    ],
+  ];
+  for (const [id, _mn, src, arg] of C82_3WAY) {
+    for (const specs of [false, true]) {
+      const tag = specs ? "specs" : "default";
+      add(`${id}-${tag}`, (b) => run3WayCase(b, `${id}-${tag}`, src, "main", [vInt(arg)], { isExport: true, specs }));
+    }
+  }
+  // C82-9 / X12: contract-mode Array.get must NOT prematurely narrow arg 0.
+  add("c1187/c82-9-arrget-req-specs", (b) =>
+    run3WayCase(
+      b,
+      "c1187/c82-9-arrget-req-specs",
+      `module BS27\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int\n  requires {\n    let z: D = Array.get([D.max + D.max, D.max], 1)\n    z <= D.max\n  }\n= 1\n`,
+      "main",
+      [vInt(6)],
+      { isExport: true, specs: true },
+    ),
+  );
+  add("c1187/c82-9-arrget-ens-specs", (b) =>
+    run3WayCase(
+      b,
+      "c1187/c82-9-arrget-ens-specs",
+      `module BS28\nlevel L1\nrealm shared\nimport Core.Array\npub domain D = Int in 0..=10\npub export fn main(n: Int) -> Int\n  ensures {\n    let q = D.from_int(n)\n    let z: D = Array.get([q + q], 1 / (n - n))\n    z >= 0\n  }\n= 1\n`,
+      "main",
+      [vInt(6)],
+      { isExport: true, specs: true },
+    ),
+  );
+
   return cases;
 }
 
