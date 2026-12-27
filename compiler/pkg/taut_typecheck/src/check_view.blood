@@ -298,12 +298,22 @@ fn is_img_alt_ty(env: TypeEnv, ty: TypeId) -> bool {
     }
 }
 
+@inline(never)
+fn emit_wire_limit_diag(
+    mut env: TypeEnv,
+    file: view str,
+    sp: taut_syntax.NodeSpan,
+    ctx_label: view str,
+) {
+    env.push_diag("WireIncompatible", file, sp.line, sp.col, "Recursive or exponentially expanding generic type exceeds wire serialization limit in ${ctx_label}")
+}
+
 /// Validates that `ty` is wire-serializable for `remote fn` parameters and return values.
 /// Rejects `Fn`, `View`, `Scope`, `Ref`, `Task`, `ArrayBuilder`, `Secret`, `Schema`, and `TypeVar`
 /// recursively. Memoizes by structural canonical ID (`canon_id`) so repeated types (e.g. wide
-/// structs with 1,000+ `Array(Int)` fields) check in O(1), and counts depth/re-entry visits ONLY
-/// on actively growing recursive generic re-entries (`active_defs`), so wide structs and acyclic
-/// generic expansions pass while branching non-regular generics abort immediately.
+/// structs with 1,000+ `Array(Int)` fields) check in O(1), counts depth/re-entry visits ONLY on
+/// active recursive generic re-entries (`active_defs`), and caps total unique generic nominal
+/// instantiations at `65536` (`gen_insts`) to stop exponential acyclic generic expansions cleanly.
 pub fn check_wire_serializable_ty(
     mut env: TypeEnv,
     ty: TypeId,
@@ -317,8 +327,9 @@ pub fn check_wire_serializable_ty(
     let cids: std.Map<u32, u32> = std.Map.new()
     let cint: std.Map<str, u32> = std.Map.new()
     let rec_visits: u32 = 0u32
+    let gen_insts: u32 = 0u32
     let aborted: bool = false
-    check_wire_ty_rec(mut env, ty, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut active_defs, mut cids, mut cint, 0u32, mut rec_visits, mut aborted)
+    check_wire_ty_rec(mut env, ty, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut active_defs, mut cids, mut cint, 0u32, mut rec_visits, mut gen_insts, mut aborted)
 }
 
 fn check_wire_ty_rec(
@@ -334,6 +345,7 @@ fn check_wire_ty_rec(
     mut cint: std.Map<str, u32>,
     depth: u32,
     mut rec_visits: u32,
+    mut gen_insts: u32,
     mut aborted: bool,
 ) -> bool {
     if aborted { return false }
@@ -379,12 +391,12 @@ fn check_wire_ty_rec(
             env.push_diag("WireIncompatible", file, sp.line, sp.col, "Generic type parameter is not wire-serializable in ${ctx_label}")
             false
         },
-        TypeKind.Array { elem } => check_wire_ty_rec(mut env, elem, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut active_defs, mut cids, mut cint, depth, mut rec_visits, mut aborted),
+        TypeKind.Array { elem } => check_wire_ty_rec(mut env, elem, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut active_defs, mut cids, mut cint, depth, mut rec_visits, mut gen_insts, mut aborted),
         TypeKind.Tuple { elems } => {
             let ok: bool = true
             let i: u32 = 0u32
             while i < elems.len && !aborted {
-                if !check_wire_ty_rec(mut env, env.pool.id_at(elems, i), file, sp, ctx_label, mut seen_tys, mut seen_cids, mut active_defs, mut cids, mut cint, depth, mut rec_visits, mut aborted) { ok = false }
+                if !check_wire_ty_rec(mut env, env.pool.id_at(elems, i), file, sp, ctx_label, mut seen_tys, mut seen_cids, mut active_defs, mut cids, mut cint, depth, mut rec_visits, mut gen_insts, mut aborted) { ok = false }
                 i = i + 1u32
             }
             if aborted { false } else { ok }
@@ -393,7 +405,7 @@ fn check_wire_ty_rec(
             let ok: bool = true
             let i: u32 = 0u32
             while i < fields.len && !aborted {
-                if !check_wire_ty_rec(mut env, env.pool.field_at(fields, i).ty, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut active_defs, mut cids, mut cint, depth, mut rec_visits, mut aborted) { ok = false }
+                if !check_wire_ty_rec(mut env, env.pool.field_at(fields, i).ty, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut active_defs, mut cids, mut cint, depth, mut rec_visits, mut gen_insts, mut aborted) { ok = false }
                 i = i + 1u32
             }
             if aborted { false } else { ok }
@@ -402,7 +414,7 @@ fn check_wire_ty_rec(
             let ok: bool = true
             let i: u32 = 0u32
             while i < args.len && !aborted {
-                if !check_wire_ty_rec(mut env, env.pool.id_at(args, i), file, sp, ctx_label, mut seen_tys, mut seen_cids, mut active_defs, mut cids, mut cint, depth, mut rec_visits, mut aborted) { ok = false }
+                if !check_wire_ty_rec(mut env, env.pool.id_at(args, i), file, sp, ctx_label, mut seen_tys, mut seen_cids, mut active_defs, mut cids, mut cint, depth, mut rec_visits, mut gen_insts, mut aborted) { ok = false }
                 i = i + 1u32
             }
             if aborted { return false }
@@ -410,12 +422,18 @@ fn check_wire_ty_rec(
             let next_depth: u32 = depth
             let inserted_active: bool = false
             if args.len > 0u32 {
+                gen_insts = gen_insts + 1u32
+                if gen_insts > 65536u32 {
+                    aborted = true
+                    emit_wire_limit_diag(mut env, file, sp, ctx_label)
+                    return false
+                }
                 if active_defs.contains(dk) {
                     rec_visits = rec_visits + 1u32
                     next_depth = depth + 1u32
                     if next_depth > 64u32 || rec_visits > 1024u32 {
                         aborted = true
-                        env.push_diag("WireIncompatible", file, sp.line, sp.col, "Recursive generic type exceeds wire serialization depth limit in ${ctx_label}")
+                        emit_wire_limit_diag(mut env, file, sp, ctx_label)
                         return false
                     }
                 } else {
@@ -453,7 +471,7 @@ fn check_wire_ty_rec(
                 } else {
                     fs_c[j]
                 }
-                if !check_wire_ty_rec(mut env, fty, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut active_defs, mut cids, mut cint, next_depth, mut rec_visits, mut aborted) { ok = false }
+                if !check_wire_ty_rec(mut env, fty, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut active_defs, mut cids, mut cint, next_depth, mut rec_visits, mut gen_insts, mut aborted) { ok = false }
                 j = j + 1u64
             }
             if inserted_active {
@@ -465,7 +483,7 @@ fn check_wire_ty_rec(
             let ok: bool = true
             let i: u32 = 0u32
             while i < args.len && !aborted {
-                if !check_wire_ty_rec(mut env, env.pool.id_at(args, i), file, sp, ctx_label, mut seen_tys, mut seen_cids, mut active_defs, mut cids, mut cint, depth, mut rec_visits, mut aborted) { ok = false }
+                if !check_wire_ty_rec(mut env, env.pool.id_at(args, i), file, sp, ctx_label, mut seen_tys, mut seen_cids, mut active_defs, mut cids, mut cint, depth, mut rec_visits, mut gen_insts, mut aborted) { ok = false }
                 i = i + 1u32
             }
             if aborted { return false }
@@ -473,12 +491,18 @@ fn check_wire_ty_rec(
             let next_depth: u32 = depth
             let inserted_active: bool = false
             if args.len > 0u32 {
+                gen_insts = gen_insts + 1u32
+                if gen_insts > 65536u32 {
+                    aborted = true
+                    emit_wire_limit_diag(mut env, file, sp, ctx_label)
+                    return false
+                }
                 if active_defs.contains(dk) {
                     rec_visits = rec_visits + 1u32
                     next_depth = depth + 1u32
                     if next_depth > 64u32 || rec_visits > 1024u32 {
                         aborted = true
-                        env.push_diag("WireIncompatible", file, sp.line, sp.col, "Recursive generic type exceeds wire serialization depth limit in ${ctx_label}")
+                        emit_wire_limit_diag(mut env, file, sp, ctx_label)
                         return false
                     }
                 } else {
@@ -516,7 +540,7 @@ fn check_wire_ty_rec(
                 } else {
                     ps_c[j]
                 }
-                if !check_wire_ty_rec(mut env, pty, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut active_defs, mut cids, mut cint, next_depth, mut rec_visits, mut aborted) { ok = false }
+                if !check_wire_ty_rec(mut env, pty, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut active_defs, mut cids, mut cint, next_depth, mut rec_visits, mut gen_insts, mut aborted) { ok = false }
                 j = j + 1u64
             }
             if inserted_active {
@@ -528,7 +552,7 @@ fn check_wire_ty_rec(
             let ok: bool = true
             let i: u32 = 0u32
             while i < args.len && !aborted {
-                if !check_wire_ty_rec(mut env, env.pool.id_at(args, i), file, sp, ctx_label, mut seen_tys, mut seen_cids, mut active_defs, mut cids, mut cint, depth, mut rec_visits, mut aborted) { ok = false }
+                if !check_wire_ty_rec(mut env, env.pool.id_at(args, i), file, sp, ctx_label, mut seen_tys, mut seen_cids, mut active_defs, mut cids, mut cint, depth, mut rec_visits, mut gen_insts, mut aborted) { ok = false }
                 i = i + 1u32
             }
             if aborted { return false }
@@ -536,12 +560,18 @@ fn check_wire_ty_rec(
             let next_depth: u32 = depth
             let inserted_active: bool = false
             if args.len > 0u32 {
+                gen_insts = gen_insts + 1u32
+                if gen_insts > 65536u32 {
+                    aborted = true
+                    emit_wire_limit_diag(mut env, file, sp, ctx_label)
+                    return false
+                }
                 if active_defs.contains(dk) {
                     rec_visits = rec_visits + 1u32
                     next_depth = depth + 1u32
                     if next_depth > 64u32 || rec_visits > 1024u32 {
                         aborted = true
-                        env.push_diag("WireIncompatible", file, sp.line, sp.col, "Recursive generic type exceeds wire serialization depth limit in ${ctx_label}")
+                        emit_wire_limit_diag(mut env, file, sp, ctx_label)
                         return false
                     }
                 } else {
@@ -575,7 +605,7 @@ fn check_wire_ty_rec(
                     } else {
                         bt
                     }
-                    if !check_wire_ty_rec(mut env, bty, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut active_defs, mut cids, mut cint, next_depth, mut rec_visits, mut aborted) { ok = false }
+                    if !check_wire_ty_rec(mut env, bty, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut active_defs, mut cids, mut cint, next_depth, mut rec_visits, mut gen_insts, mut aborted) { ok = false }
                 },
                 .None => {},
             }

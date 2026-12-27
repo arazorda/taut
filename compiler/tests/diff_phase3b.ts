@@ -1090,6 +1090,23 @@ pub remote fn f_ac(x: L0(Int)) -> Int uses { Async }
 `,
         );
         check((JSON.parse(acycR.stdout) as { ok: boolean }).ok, `5-level acyclic generic expansion must pass wire check: ${acycR.stdout}`);
+
+        // Commit 140 — 12-level acyclic generic expansion PASSES; n=24 exponential acyclic aborts fast with WireIncompatible
+        const makeAcyc = (n: number): string => {
+          const lines: string[] = [`pub type Opt(a) = | None | Some(a)`, `pub type Pair(a, b) = | Mk(a, b)`, `pub type L${n}(a) = | V${n}(a)`];
+          for (let i = n - 1; i >= 0; i--) {
+            lines.push(`pub type L${i}(a) = | V${i}(Pair(L${i + 1}(Array(a)), L${i + 1}(Opt(a))))`);
+          }
+          lines.push(`pub remote fn f_ac(x: L0(Int)) -> Int uses { Async }`);
+          return `module Acyc${n}\nlevel L1\nrealm shared\n${lines.join("\n")}\n`;
+        };
+        const ac12R = runBin(bin, ["__diff-typecheck", "--stdin"], makeAcyc(12));
+        check((JSON.parse(ac12R.stdout) as { ok: boolean }).ok, `12-level acyclic generic expansion must pass wire check: ${ac12R.stdout}`);
+        const ac24T0 = Date.now();
+        const ac24R = runBin(bin, ["__diff-typecheck", "--stdin"], makeAcyc(24));
+        const ac24Ms = Date.now() - ac24T0;
+        const ac24J = JSON.parse(ac24R.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
+        check(ac24Ms < 5000 && !ac24J.ok && ac24J.diagnostics.some((d) => d.code.includes("WireIncompatible")), `n=24 exponential acyclic generic must abort fast (${ac24Ms}ms) with WireIncompatible: ${ac24R.stdout}`);
       }
 
       // Hostile payloads MUST return 400 InvalidInput before reaching impl
