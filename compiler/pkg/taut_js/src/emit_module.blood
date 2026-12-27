@@ -802,7 +802,7 @@ fn emit_foreign_fn_wrapper(
     is_async_ff
 }
 
-fn emit_module_js(
+fn emit_module_js_opt(
     env: taut_typecheck.TypeEnv,
     mod_idx: u64,
     ast: taut_syntax.Ast,
@@ -814,6 +814,7 @@ fn emit_module_js(
     source_path: view str,
     source_content: view str,
     sim_runtime_import: bool,
+    opt: JsOptConfig,
 ) -> EmittedJsFile {
     let m: view taut_typecheck.ModuleEnv = env.modules[mod_idx]
     let mname: str = m.name.clone()
@@ -870,6 +871,7 @@ fn emit_module_js(
 
     let ctx: JsEmitCtx = JsEmitCtx.new(mname, env, ast, mod_idx.to_u32(), runtime_check_specs)
     ctx.sim_runtime_import = sim_runtime_import
+    ctx.opt = opt.duplicate()
     ctx.expr_types = mod_expr_types.clone()
     ctx.expr_hint_only = mod_expr_hint_only.clone()
     ctx.expr_expected_tys = mod_expr_expected_tys.clone()
@@ -1407,8 +1409,14 @@ fn emit_module_js(
                         ctx.push_scope()
                         ctx.cur_fn_ret_ty = finfo.ret_type
                         ctx.cur_fn_has_fails = finfo.fails_defs.len() > 0u64
-                        let is_tail_rec: bool = !is_async_fn && expr_has_self_tail_call(ctx, fd.body, finfo.name)
-                        let captures_lam: bool = is_tail_rec && expr_contains_lambda(ctx, fd.body)
+                        let prev_bare_proved: bool = ctx.cur_fn_bare_proved
+                        ctx.cur_fn_bare_proved = !finfo.is_spec && !finfo.is_proof && !finfo.is_remote && opt.is_fn_bare_proved(mname, finfo.name)
+                        if ctx.cur_fn_bare_proved {
+                            ctx.erased_proved_fns.push("${mname}.${finfo.name}")
+                        }
+                        let is_tail_rec_raw: bool = !is_async_fn && expr_has_self_tail_call(ctx, fd.body, finfo.name)
+                        let captures_lam: bool = is_tail_rec_raw && expr_contains_lambda(ctx, fd.body)
+                        let is_tail_rec: bool = is_tail_rec_raw && !captures_lam
                         let prev_loop_active: bool = ctx.loop_active
                         let prev_loop_used: bool = ctx.loop_tail_used
                         ctx.loop_active = is_tail_rec
@@ -1637,6 +1645,7 @@ fn emit_module_js(
                         ctx.emit_str("}\n")
                         ctx.in_async_fn = prev_in_async
                         ctx.box_async_return = prev_box_ret
+                        ctx.cur_fn_bare_proved = prev_bare_proved
 
                         // Exported / module-level entry:
                         // - `pub export fn` -> full hostile-JS dual-entry public facade emitted into `<Mod>.mjs`!
@@ -1740,6 +1749,7 @@ fn emit_module_js(
                             exports.push(pub_sym)
                         }
                         if finfo.is_pub && finfo.uses_names.len() == 0u64 && finfo.fails_defs.len() == 0u64 {
+                            ctx.cur_fn_bare_proved = false
                             let _ = ensure_contract_fn_helper(mut ctx, m.fn_ids[fi])
                         }
                         if finfo.is_remote && !finfo.is_remote_stub {
@@ -1970,6 +1980,7 @@ fn emit_module_js(
     }
 
     // Emit `pub export machine` internal init/update wrappers and public store facades (SPEC §5.4).
+    ctx.cur_fn_bare_proved = false
     let mi_mach: u64 = 0u64
     while mi_mach < m.machine_ids.len() {
         let minfo: view taut_typecheck.MachineInfo = env.machines[m.machine_ids[mi_mach].to_u64()]
@@ -1984,6 +1995,7 @@ fn emit_module_js(
     }
 
     // Phase 3B.2: Emit `foreign component` wrappers, `view` declarations, and server RPC handler map.
+    ctx.cur_fn_bare_proved = false
     let fci_loop: u64 = 0u64
     while fci_loop < env.foreign_comps.len() {
         let fci = env.foreign_comps[fci_loop]
@@ -2055,6 +2067,9 @@ fn emit_module_js(
     raw_int_bytes.push_bytes(ctx.out.view_of())
     let int_body_s: str = try { std.bytes.Bytes.into_str(move raw_int_bytes)? } catch { _ => "" }
     let extra_int_imps: std.bytes.Bytes = std.bytes.Bytes.new()
+    if ctx.erased_proved_fns.len() > 0u64 {
+        extra_int_imps.push_str(format_erased_proved_header(opt, ctx.erased_proved_fns.view_of()))
+    }
     let needs_async_rt: bool = ctx.uses_async_runtime || pub_ctx.uses_async_runtime
     if ctx.uses_async_runtime {
         let rt_file: view str = if sim_runtime_import { "../_taut_sim.mjs" } else { "../_taut_async.mjs" }
@@ -2231,13 +2246,14 @@ fn emit_module_js(
     }
 }
 
-pub fn build_js_files_only_ex(
+pub fn build_js_files_only_ex_opt(
     rel_paths: Vec<str>,
     contents: Vec<str>,
     runtime_check_specs: bool,
     only_emit: std.Set<str>,
     filter_emit: bool,
     sim_runtime_import: bool,
+    opt: JsOptConfig,
 ) -> JsBuildResult {
     // 1. Single-pass parse + decls + full typecheck reusing checked ASTs!
     let src_by_path: std.Map<str, str> = std.Map.new()
@@ -2311,7 +2327,7 @@ pub fn build_js_files_only_ex(
             }
             rep_i = rep_i + 1u64
         }
-        let f: EmittedJsFile = emit_module_js(env, mi, parsed_asts[ast_idx], mod_etys, mod_eho, mod_eexp, mod_try_errs, runtime_check_specs, mpath, src_txt, sim_runtime_import)
+        let f: EmittedJsFile = emit_module_js_opt(env, mi, parsed_asts[ast_idx], mod_etys, mod_eho, mod_eexp, mod_try_errs, runtime_check_specs, mpath, src_txt, sim_runtime_import, opt.duplicate())
         if f.needs_async_runtime { any_async = true }
         files.push(f)
         mi = mi + 1u64
@@ -2323,6 +2339,37 @@ pub fn build_js_files_only_ex(
         diagnostics: Vec.new(),
         needs_async_runtime: any_async,
     }
+}
+
+pub fn build_js_files_only_ex(
+    rel_paths: Vec<str>,
+    contents: Vec<str>,
+    runtime_check_specs: bool,
+    only_emit: std.Set<str>,
+    filter_emit: bool,
+    sim_runtime_import: bool,
+) -> JsBuildResult {
+    build_js_files_only_ex_opt(rel_paths, contents, runtime_check_specs, only_emit, filter_emit, sim_runtime_import, JsOptConfig.none())
+}
+
+pub fn build_js_files_only_opt(
+    rel_paths: Vec<str>,
+    contents: Vec<str>,
+    runtime_check_specs: bool,
+    only_emit: std.Set<str>,
+    filter_emit: bool,
+    opt: JsOptConfig,
+) -> JsBuildResult {
+    build_js_files_only_ex_opt(rel_paths, contents, runtime_check_specs, only_emit, filter_emit, false, opt)
+}
+
+pub fn build_js_files_opt(
+    rel_paths: Vec<str>,
+    contents: Vec<str>,
+    runtime_check_specs: bool,
+    opt: JsOptConfig,
+) -> JsBuildResult {
+    build_js_files_only_opt(rel_paths, contents, runtime_check_specs, std.Set.new(), false, opt)
 }
 
 pub fn build_js_files_only(

@@ -1167,6 +1167,150 @@ pub export machine UiFlow {
     assert ui_pos < ex_pos
 }
 
+test "phase 4 c142: bare-Proved safety-check erasure and TCO soundness guards" {
+    let src = """
+module OptMod142
+level L1
+realm shared
+import Core.Array
+
+pub domain Small = Int in 0..=100
+pub error E = | Bad
+
+pub export fn proved_math(a: Small, b: Small, x: Int, y: Int, xs: Array(Int)) -> Int = {
+  let _s: Small = a + b
+  (x + y - 1) * 2 + xs[0]
+}
+
+pub export fn unproved_math(a: Small, b: Small, x: Int, y: Int, xs: Array(Int)) -> Int = {
+  let _s: Small = a + b
+  (x + y - 1) * 2 + xs[0]
+}
+
+pub export fn sum_tail(n: Int, acc: Int) -> Int =
+  if n <= 0 { acc } else { sum_tail(n: n - 1, acc: acc + n) }
+
+pub export fn sum_try_tail(n: Int, acc: Int) -> Int fails { E } =
+  if n < 0 {
+    fail Bad
+  } else if n == 0 {
+    acc
+  } else {
+    sum_try_tail(n: n - 1, acc: acc + n)?
+  }
+
+pub export fn lam_rec(n: Int) -> Int = {
+  let _f = fn() => n
+  if n <= 0 { _f() } else { lam_rec(n: n - 1) }
+}
+
+pub export fn catch_rec(n: Int) -> Int fails { E } =
+  if n <= 0 {
+    0
+  } else {
+    try {
+      catch_rec(n: n - 1)?
+    } catch {
+      Bad => 99,
+    }
+  }
+"""
+    // 1. opt_only() MUST NOT erase any safety checks
+    let opt_only_res = build_js_files_opt(["src/OptMod142.tt"], [src.clone()], false, JsOptConfig.opt_only())
+    assert opt_only_res.ok
+    let oo_int = bytes_to_str_lossy(opt_only_res.files[0].internal_js)
+    assert !oo_int.contains("// taut-opt: mode=verified-opt")
+    assert oo_int.contains("_i53Add(")
+    assert oo_int.contains("_arrGet(")
+
+    // 2. verified-opt erases checks ONLY inside OptMod142.proved_math (never unproved_math or public facade!)
+    let proved: std.Set<str> = std.Set.new()
+    proved.insert("OptMod142.proved_math")
+    let v_opt = JsOptConfig { enable_opt: true, erase_proved_checks: true, proved_fns: proved }
+    let v_res = build_js_files_opt(["src/OptMod142.tt"], [src], false, v_opt)
+    assert v_res.ok
+    let v_int = bytes_to_str_lossy(v_res.files[0].internal_js)
+    let v_pub = bytes_to_str_lossy(v_res.files[0].js)
+    assert v_int.contains("// taut-opt: mode=verified-opt erased-proved=[OptMod142.proved_math]")
+
+    // Slice proved_math and unproved_math bodies from internal JS
+    let p_start: u64 = try { v_int.find("function _fn$$OptMod142$$proved_math$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    let u_start: u64 = try { v_int.find("function _fn$$OptMod142$$unproved_math$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    let s_start: u64 = try { v_int.find("function _fn$$OptMod142$$sum_tail$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    let st_start: u64 = try { v_int.find("function _fn$$OptMod142$$sum_try_tail$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    let l_start: u64 = try { v_int.find("function _fn$$OptMod142$$lam_rec$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    let c_start: u64 = try { v_int.find("function _fn$$OptMod142$$catch_rec$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    assert p_start > 0u64 && u_start > p_start && s_start > u_start && st_start > s_start && l_start > st_start && c_start > l_start
+
+    let proved_body = v_int[p_start..u_start]
+    let unproved_body = v_int[u_start..s_start]
+    let sum_tail_body = v_int[s_start..st_start]
+    let sum_try_body = v_int[st_start..l_start]
+    let lam_rec_body = v_int[l_start..c_start]
+    let c_end_rel: u64 = try { v_int[c_start..].find("\n}\n")? } catch { std.NotFound { .. } => v_int.len() - c_start }
+    let catch_rec_body = v_int[c_start..(c_start + c_end_rel)]
+
+    assert !proved_body.contains("_i53Add(")
+    assert !proved_body.contains("_i53Sub(")
+    assert !proved_body.contains("_i53Mul(")
+    assert !proved_body.contains("_arrGet(")
+    assert !proved_body.contains("_trapDomInt(")
+
+    assert unproved_body.contains("_i53Add(")
+    assert unproved_body.contains("_i53Sub(")
+    assert unproved_body.contains("_i53Mul(")
+    assert unproved_body.contains("_arrGet(")
+    assert unproved_body.contains("_trapDomInt(")
+
+    // Public facade ALWAYS validates external JS Domain bounds
+    assert v_pub.contains("_inInt(")
+    assert v_pub.contains("0, 100")
+
+    // TCO lowers plain tail recursion and `?` tail recursion, skips lambda-capturing and try/catch recursion
+    assert sum_tail_body.contains("while (true)")
+    assert sum_try_body.contains("while (true)")
+    assert !lam_rec_body.contains("while (true)")
+    assert !catch_rec_body.contains("while (true)")
+
+    // Regression (#2245): bare-Proved flag must NOT leak out of `pub export fn` into subsequent view/machine.
+    let leak_src = """
+module ViewLeak142
+level L1
+realm shared
+
+pub export fn bare_ok(n: Int) -> Int = n + 1
+
+pub type LMsg = | Go
+
+pub export machine LeakFlow {
+  state: Int,
+  msg: LMsg,
+  cmd: Int,
+  init: 0,
+  update: fn(s: Int, m: LMsg) => (s + 1, [s]),
+}
+
+pub view v(n: Int) -> View(LMsg) content { Phrasing } = {
+  span(title: n + 1) {
+    "hi"
+  }
+}
+"""
+    let lp: std.Set<str> = std.Set.new()
+    lp.insert("ViewLeak142.bare_ok")
+    let l_opt = JsOptConfig { enable_opt: true, erase_proved_checks: true, proved_fns: lp }
+    let l_res = build_js_files_opt(["src/ViewLeak142.tt"], [leak_src], false, l_opt)
+    assert l_res.ok
+    let l_int = bytes_to_str_lossy(l_res.files[0].internal_js)
+    let b_pos: u64 = try { l_int.find("function _fn$$ViewLeak142$$bare_ok$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    let m_pos: u64 = try { l_int.find("function _mach$$ViewLeak142$$LeakFlow")? } catch { std.NotFound { .. } => 0u64 }
+    let v_pos: u64 = try { l_int.find("function _view$$ViewLeak142$$v")? } catch { std.NotFound { .. } => 0u64 }
+    assert b_pos > 0u64 && m_pos > b_pos && v_pos > m_pos
+    assert !l_int[b_pos..m_pos].contains("_i53Add(")
+    assert l_int[m_pos..v_pos].contains("_i53Add(")
+    assert l_int[v_pos..].contains("_i53Add(")
+}
+
 test "phase 3B.1: emit_ui_runtime_js and emit_rpc_runtime_js exports and size budgets" {
     let ui_js = emit_ui_runtime_js()
     assert ui_js.len() > 2000u64

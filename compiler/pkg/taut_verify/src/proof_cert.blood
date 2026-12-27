@@ -1,0 +1,199 @@
+namespace taut_verify
+
+// Phase 4 (Milestone 4.1) — Proof Certification for Bare-`Proved` Safety-Check Erasure.
+//
+// Soundness rule (SPEC §3.2, §4.4, §6.2 #6):
+// A function "<Mod>.<fn>" is eligible for Phase 4 runtime safety-check erasure IF AND ONLY IF:
+// 1. Both its module and function assurance level are `L2` or `L3` (never `L0` or `L1`).
+// 2. Its verification status is EXACTLY bare `EvidenceStatus.Proved` (never `ProvedModulo`,
+//    `Refuted`, `Unknown`, `ResourceLimit`, `Vacuous`, `Underdetermined`, or `Unchecked`).
+// 3. It has zero `unverified_deps` and zero `assumed_deps` (fail-closed taint check).
+// 4. Every individual VC in `fr.vcs` passed (`vc.passed == true`).
+// 5. It is pure and synchronous (`uses {}`, not a `remote` stub, not a `spec`/`proof` fn) —
+//    verified directly from the module AST when provided, or fail-closed otherwise.
+
+pub struct ProvedErasureSet {
+    pub proved_fns: std.Set<str>,
+    pub proved_fn_list: Vec<str>,
+    pub skipped_modulo_count: u64,
+    pub skipped_unproved_count: u64,
+}
+
+pub fn ProvedErasureSet.empty() -> ProvedErasureSet {
+    ProvedErasureSet {
+        proved_fns: std.Set.new(),
+        proved_fn_list: Vec.new(),
+        skipped_modulo_count: 0u64,
+        skipped_unproved_count: 0u64,
+    }
+}
+
+fn is_high_assurance_level(lvl: view str) -> bool {
+    lvl == "L2" || lvl == "L3"
+}
+
+fn all_vcs_passed(vcs: [VcResult]) -> bool {
+    let i: u64 = 0u64
+    while i < vcs.len() {
+        if !vcs[i].passed {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Extracts the certified bare-`Proved` erasure set from a `ProjectVerifyReport` alone.
+/// Note: callers that also have source ASTs should prefer `extract_bare_proved_fns_checked`
+/// so pure-sync (`uses {}`, non-remote-stub, non-spec/proof) eligibility is double-checked.
+pub fn extract_bare_proved_fns(rep: ProjectVerifyReport) -> ProvedErasureSet {
+    let proved_fns: std.Set<str> = std.Set.new()
+    let proved_fn_list: Vec<str> = Vec.new()
+    let skipped_modulo: u64 = 0u64
+    let skipped_unproved: u64 = 0u64
+
+    let mi: u64 = 0u64
+    while mi < rep.modules.len() {
+        let m: view ModuleVerifyReport = rep.modules[mi]
+        let mod_ok: bool = is_high_assurance_level(m.level)
+        let fi: u64 = 0u64
+        while fi < m.functions.len() {
+            let fr: view FnVerifyReport = m.functions[fi]
+            if fr.status is EvidenceStatus.ProvedModulo {
+                skipped_modulo = skipped_modulo + 1u64
+                fi = fi + 1u64
+                continue
+            }
+            let status_ok: bool = fr.status is EvidenceStatus.Proved
+            let fn_lvl_ok: bool = is_high_assurance_level(fr.level)
+            let deps_clean: bool = fr.unverified_deps.len() == 0u64 && fr.assumed_deps.len() == 0u64
+            let vcs_ok: bool = all_vcs_passed(fr.vcs.view_of())
+            if mod_ok && fn_lvl_ok && status_ok && deps_clean && vcs_ok {
+                let qn: str = "${fr.module_name}.${fr.fn_name}"
+                if !proved_fns.contains(qn.clone()) {
+                    let _ = proved_fns.insert(qn.clone())
+                    proved_fn_list.push(qn)
+                }
+            } else {
+                skipped_unproved = skipped_unproved + 1u64
+            }
+            fi = fi + 1u64
+        }
+        mi = mi + 1u64
+    }
+
+    taut_core.sort_strs(mut proved_fn_list)
+    ProvedErasureSet {
+        proved_fns,
+        proved_fn_list,
+        skipped_modulo_count: skipped_modulo,
+        skipped_unproved_count: skipped_unproved,
+    }
+}
+
+/// Filters a `ProvedErasureSet` against parsed source files, keeping only pure synchronous
+/// executable functions (`uses {}`, not `remote`, not `spec`/`proof`/`proof_law`).
+pub fn filter_erasure_set_pure_sync(
+    es: ProvedErasureSet,
+    contents: [str],
+) -> ProvedErasureSet {
+    let eligible: std.Set<str> = std.Set.new()
+    let ci: u64 = 0u64
+    while ci < contents.len() {
+        let ast_opt: Option<taut_syntax.Ast> = try {
+            Option.Some(taut_syntax.parse_module(contents[ci], false)?)
+        } catch {
+            taut_syntax.SyntaxDiag { .. } => Option.None,
+        }
+        match ast_opt {
+            Option.Some(ast) => {
+                let mname: str = taut_syntax.Ast.path_str(ast, ast.header.name)
+                let di: u64 = 0u64
+                while di < ast.decls.len() {
+                    match ast.decls[di] {
+                        taut_syntax.TopDecl.Fn(f) => {
+                            let is_plain: bool = f.modifier is taut_syntax.FnModifier.Fn
+                            let is_pure: bool = f.uses.len == 0u32
+                            let has_body: bool = f.body != taut_syntax.NO_ID
+                            if is_plain && is_pure && has_body {
+                                let fname: view str = ast.idents[f.name.to_u64()].name
+                                let _ = eligible.insert("${mname}.${fname}")
+                            }
+                        },
+                        _ => {},
+                    }
+                    di = di + 1u64
+                }
+            },
+            Option.None => {},
+        }
+        ci = ci + 1u64
+    }
+
+    let out_set: std.Set<str> = std.Set.new()
+    let out_list: Vec<str> = Vec.new()
+    let extra_skipped: u64 = 0u64
+    let i: u64 = 0u64
+    while i < es.proved_fn_list.len() {
+        let qn: view str = es.proved_fn_list[i]
+        if eligible.contains(qn.to_owned()) {
+            let _ = out_set.insert(qn.to_owned())
+            out_list.push(qn.to_owned())
+        } else {
+            extra_skipped = extra_skipped + 1u64
+        }
+        i = i + 1u64
+    }
+    ProvedErasureSet {
+        proved_fns: out_set,
+        proved_fn_list: out_list,
+        skipped_modulo_count: es.skipped_modulo_count,
+        skipped_unproved_count: es.skipped_unproved_count + extra_skipped,
+    }
+}
+
+/// Computes a deterministic SHA-256 hex digest over the sorted `ProvedErasureSet` for cache keying.
+pub fn format_erasure_set_hash(es: ProvedErasureSet) -> str {
+    if es.proved_fn_list.len() == 0u64 {
+        return "empty"
+    }
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < es.proved_fn_list.len() {
+        if i > 0u64 { b.push_byte(10u8) }
+        b.push_str(es.proved_fn_list[i])
+        i = i + 1u64
+    }
+    let s: str = try { b.to_str()? } catch { std.Malformed { .. } => "" }
+    sha256_hex_safe(s)
+}
+
+fn push_cert_json_str(mut out: std.bytes.Bytes, s: view str) {
+    out.push_byte(34u8)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch: u8 = s.byte(i)
+        if ch == 34u8 { out.push_str("\\\"") }
+        else if ch == 92u8 { out.push_str("\\\\") }
+        else if ch == 10u8 { out.push_str("\\n") }
+        else if ch == 13u8 { out.push_str("\\r") }
+        else if ch == 9u8 { out.push_str("\\t") }
+        else { out.push_byte(ch) }
+        i = i + 1u64
+    }
+    out.push_byte(34u8)
+}
+
+/// Formats `proved_fn_list` as a JSON string array (`["Mod.f","Mod.g"]`).
+pub fn format_erasure_set_json_array(es: ProvedErasureSet) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < es.proved_fn_list.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_cert_json_str(mut out, es.proved_fn_list[i])
+        i = i + 1u64
+    }
+    out.push_byte(93u8)
+    try { out.to_str()? } catch { std.Malformed { .. } => "[]" }
+}

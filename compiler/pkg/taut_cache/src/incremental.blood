@@ -1229,14 +1229,24 @@ fn extract_imports_from_ast(ast: taut_syntax.Ast) -> Vec<str> {
     imports
 }
 
+fn eff_opt_cache_ver(opt: taut_js.JsOptConfig, erasure_hash: view str) -> str {
+    let opt_mode: u8 = if opt.erase_proved_checks { 2u8 } else if opt.enable_opt { 1u8 } else { 0u8 }
+    if opt_mode == 0u8 {
+        COMPILER_CACHE_VERSION
+    } else {
+        "${COMPILER_CACHE_VERSION}:opt=${opt_mode}:es=${erasure_hash}"
+    }
+}
+
 fn build_cold_uncached(
     paths: Vec<str>,
     contents: Vec<str>,
     out_dir: view str,
     runtime_check_specs: bool,
+    opt: taut_js.JsOptConfig,
     timer: std.time.Timer,
 ) -> IncrementalBuildResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let res: taut_js.JsBuildResult = taut_js.build_js_files(paths, contents, runtime_check_specs)
+    let res: taut_js.JsBuildResult = taut_js.build_js_files_opt(paths, contents, runtime_check_specs, opt)
     let recompiled: Vec<str> = Vec.new()
     let unlink_diags: Vec<taut_typecheck.DeclDiag> = Vec.new()
     if res.ok {
@@ -1302,7 +1312,20 @@ pub fn build_project_incremental(
     cache_enabled: bool,
     runtime_check_specs: bool,
 ) -> IncrementalBuildResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    build_project_incremental_opt(root, out_dir, cache_dir, cache_enabled, runtime_check_specs, taut_js.JsOptConfig.none(), "")?
+}
+
+pub fn build_project_incremental_opt(
+    root: view str,
+    out_dir: view str,
+    cache_dir: view str,
+    cache_enabled: bool,
+    runtime_check_specs: bool,
+    opt: taut_js.JsOptConfig,
+    erasure_hash: view str,
+) -> IncrementalBuildResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let timer: std.time.Timer = std.time.Timer.start()
+    let eff_ver: str = eff_opt_cache_ver(opt, erasure_hash)
     let collected: Vec<str> = taut_core.collect_tt_files(root)?
     taut_core.sort_strs(mut collected)
     let n: u64 = collected.len()
@@ -1341,7 +1364,7 @@ pub fn build_project_incremental(
     }
 
     if !cache_enabled {
-        return build_cold_uncached(paths, contents, out_dir, runtime_check_specs, timer)?
+        return build_cold_uncached(paths, contents, out_dir, runtime_check_specs, opt, timer)?
     }
 
     // Phase 1: compute raw source digests, peek headers, load cached `.tmi`s,
@@ -1377,7 +1400,7 @@ pub fn build_project_incremental(
         match entry_opt {
             .Some(e) => {
                 if e.module_name == mname {
-                    let expected_cg: [u8; 32] = compute_fp_codegen(e.fps.fp_ast, e.fps.fp_deps_exports, runtime_check_specs, COMPILER_CACHE_VERSION)
+                    let expected_cg: [u8; 32] = compute_fp_codegen(e.fps.fp_ast, e.fps.fp_deps_exports, runtime_check_specs, eff_ver)
                     let out_ok: bool = check_out_stamp_matches(out_dir, mname, out_stamp, e.fps.fp_source, e.fps.fp_codegen)
                     if out_ok {
                         valid = true
@@ -1645,7 +1668,7 @@ pub fn build_project_incremental(
     i = 0u64
     while i < n {
         let dep_fp: [u8; 32] = compute_deps_exports_for(i, deps, mod_names, fp_exports)
-        let cg_fp: [u8; 32] = compute_fp_codegen(fp_ast[i], dep_fp, runtime_check_specs, COMPILER_CACHE_VERSION)
+        let cg_fp: [u8; 32] = compute_fp_codegen(fp_ast[i], dep_fp, runtime_check_specs, eff_ver)
         fp_deps_exports.push(dep_fp)
         fp_codegen.push(cg_fp)
         tdeps_hexes.push(compute_trans_deps_hex(i, deps, mod_names))
@@ -1837,7 +1860,7 @@ pub fn build_project_incremental(
         }
         i = i + 1u64
     }
-    let res: taut_js.JsBuildResult = taut_js.build_js_files_only(paths, contents, runtime_check_specs, only_emit, true)
+    let res: taut_js.JsBuildResult = taut_js.build_js_files_only_opt(paths, contents, runtime_check_specs, only_emit, true, opt)
     if !res.ok {
         return IncrementalBuildResult {
             ok: false,
@@ -2068,6 +2091,18 @@ pub fn dump_incremental_build_json(
     out_dir: view str,
     runtime_check_specs: bool,
 ) -> str {
+    dump_incremental_build_json_opt(res, out_dir, runtime_check_specs, false, "none", "[]", 0u64)
+}
+
+pub fn dump_incremental_build_json_opt(
+    res: IncrementalBuildResult,
+    out_dir: view str,
+    runtime_check_specs: bool,
+    include_opt_fields: bool,
+    opt_mode_label: view str,
+    erased_fns_json: view str,
+    skipped_modulo_count: u64,
+) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"ok\":")
     out.push_str(if res.ok { "true" } else { "false" })
@@ -2075,6 +2110,14 @@ pub fn dump_incremental_build_json(
     push_json_str(mut out, out_dir)
     out.push_str(",\"runtime_check_specs\":")
     out.push_str(if runtime_check_specs { "true" } else { "false" })
+    if include_opt_fields {
+        out.push_str(",\"opt_mode\":")
+        push_json_str(mut out, opt_mode_label)
+        out.push_str(",\"erased_proved_fns\":")
+        out.push_str(erased_fns_json)
+        out.push_str(",\"skipped_modulo_count\":")
+        out.push_u64(skipped_modulo_count)
+    }
     out.push_str(",\"cache_dir\":")
     push_json_str(mut out, res.cache_dir)
     out.push_str(",\"cache_enabled\":")
