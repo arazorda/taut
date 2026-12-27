@@ -194,6 +194,25 @@ fn expr_contains_await(ast: taut_syntax.Ast, eid: u32) -> bool {
             false
         },
         taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            let is_wl_call: bool = match ast.exprs[unwrap_paren_expr(ast, callee).to_u64()].kind {
+                taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name == "with_layer",
+                taut_syntax.ExprKind.PathExpr { path } => taut_syntax.Ast.path_str(ast, path) == "with_layer",
+                _ => false,
+            }
+            if is_wl_call && args.len == 2u32 {
+                let a1_w: view taut_syntax.CallArg = ast.call_args[(args.start + 1u32).to_u64()]
+                let a1_unw: u32 = unwrap_paren_expr(ast, a1_w.value)
+                match ast.exprs[a1_unw.to_u64()].kind {
+                    taut_syntax.ExprKind.Lambda { body, .. } => {
+                        if expr_contains_await(ast, body) { return true }
+                    },
+                    _ => {
+                        if expr_contains_await(ast, a1_w.value) { return true }
+                    },
+                }
+                let a0_w: view taut_syntax.CallArg = ast.call_args[args.start.to_u64()]
+                return expr_contains_await(ast, a0_w.value)
+            }
             if expr_contains_await(ast, callee) || expr_contains_await(ast, trailing_block) { return true }
             let i: u32 = 0u32
             while i < args.len {
@@ -1743,7 +1762,9 @@ fn check_builtin_call(
             _ => (false, false),
         }
         let prev_ni: bool = ctx.retry_saw_non_idempotent
+        let prev_ra: bool = ctx.retry_saw_async
         ctx.retry_saw_non_idempotent = false
+        ctx.retry_saw_async = false
         let r_uses: Vec<u32> = Vec.with_capacity(ctx.current_uses.len())
         let rui: u64 = 0u64
         while rui < ctx.current_uses.len() {
@@ -1761,13 +1782,15 @@ fn check_builtin_call(
         let thunk_hint: TypeId = ctx.env.pool.mk_fn(empty_p, r_ret_hint, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
         let t0: TypeId = check_expr(mut ctx, a0.value, thunk_hint)
         let saw_ni: bool = ctx.retry_saw_non_idempotent
+        let saw_async_rt: bool = ctx.retry_saw_async
         ctx.retry_saw_non_idempotent = prev_ni || saw_ni
+        ctx.retry_saw_async = prev_ra || saw_async_rt
         match ctx.env.pool.kind(t0) {
             TypeKind.Fn { params, ret, fails, uses, regions: _ } => {
                 if params.len != 0u32 {
                     ctx.diag("ArityMismatch", a0.span, "Schedule.retry expects a zero-argument function, got ${params.len} parameter(s)")
                 }
-                let cb_is_async: bool = lam_has_await
+                let cb_is_async: bool = lam_has_await || saw_async_rt
                 if !is_lam_rt {
                     let ui: u32 = 0u32
                     while ui < uses.len {
@@ -4001,8 +4024,10 @@ fn check_ref_new(
         vty
     }
     let res_ref: TypeId = ctx.env.pool.mk_ref(res_elem)
-    let r_reg_rs: RegionSetId = region_set_from_single(mut ctx.env.pool, ctx.current_scope_reg)
-    ctx.env.pool.set_nominal_regions(res_ref, r_reg_rs)
+    if ty_can_carry_region_payload(ctx.env.pool, ctx.env.payloads, res_elem) {
+        let r_reg_rs: RegionSetId = region_set_from_single(mut ctx.env.pool, ctx.current_scope_reg)
+        ctx.env.pool.set_nominal_regions(res_ref, r_reg_rs)
+    }
     res_ref
 }
 
@@ -4186,10 +4211,33 @@ fn check_with_layer(
     let cb_hint: TypeId = ctx.env.pool.mk_fn(empty_p, ret_hint, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
     let cb_ty: TypeId = check_expr(mut ctx, a1.value, cb_hint)
     ctx.current_uses = prev_uses
+    let a1_unw_wl: u32 = unwrap_paren_expr(ctx.ast, a1.value)
+    let (is_lam_wl, lam_aw_wl): (bool, bool) = match ctx.ast.exprs[a1_unw_wl.to_u64()].kind {
+        taut_syntax.ExprKind.Lambda { body, .. } => (true, expr_contains_await(ctx.ast, body)),
+        _ => (false, false),
+    }
     match ctx.env.pool.kind(cb_ty) {
-        TypeKind.Fn { params: _, ret, fails: _, uses: _, regions: _ } => {
+        TypeKind.Fn { params: _, ret, fails: _, uses: cb_uses, regions: _ } => {
             let cb_chk: TypeId = ctx.env.pool.mk_fn(empty_p, ret, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
             let _ = ctx.check_assign(cb_chk, cb_ty, a1.span, "with_layer")
+            let wl_is_async: bool = lam_aw_wl
+            if !is_lam_wl {
+                let wui: u32 = 0u32
+                while wui < cb_uses.len {
+                    if ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(cb_uses, wui) }) == "Async" {
+                        wl_is_async = true
+                        break
+                    }
+                    wui = wui + 1u32
+                }
+            }
+            if wl_is_async {
+                if ctx.in_sync_cb {
+                    ctx.diag("TypeMismatch", sp, "Cannot call async 'with_layer' inside a synchronous callback (use 'Array.map_seq_async' or 'Array.map_par_async')")
+                }
+                ctx.last_expr_async = true
+                ctx.retry_saw_async = true
+            }
             ret
         },
         _ => {
@@ -4949,7 +4997,7 @@ fn check_call_expr_inner(
                 }
                 ctx.last_expr_fallible = true
             }
-            match assert_no_inner_outer_region_args(mut ctx.env.pool, arg_tys.view_of()) {
+            match assert_no_inner_outer_region_args_env(mut ctx.env.pool, ctx.env.payloads, arg_tys.view_of()) {
                 Option.Some(msg) => ctx.diag("TypeMismatch", sp, msg),
                 Option.None => {},
             }
@@ -6516,7 +6564,7 @@ fn check_user_fn_call_pipe_ex(
     }
     // Enforce inner/outer ArrayBuilder region argument exclusion (#208 / #214 / #214b),
     // including single-argument Tuple/Record/Array containers (e.g. `pt((o, c))`, `pr({ u: ..., x: c })`).
-    match assert_no_inner_outer_region_args(mut ctx.env.pool, arg_tys.view_of()) {
+    match assert_no_inner_outer_region_args_env(mut ctx.env.pool, ctx.env.payloads, arg_tys.view_of()) {
         Option.Some(msg) => ctx.diag("TypeMismatch", sp, msg),
         Option.None => {},
     }
@@ -7547,7 +7595,7 @@ fn check_container_inner_outer_regions(mut ctx: CheckCtx, ty: TypeId, sp: taut_s
                 let parts: Vec<TypeId> = Vec.with_capacity(elems.len.to_u64())
                 let i: u32 = 0u32
                 while i < elems.len { parts.push(ctx.env.pool.id_at(elems, i)); i = i + 1u32 }
-                match assert_no_inner_outer_region_args(mut ctx.env.pool, parts.view_of()) {
+                match assert_no_inner_outer_region_args_env(mut ctx.env.pool, ctx.env.payloads, parts.view_of()) {
                     Option.Some(msg) => ctx.diag("TypeMismatch", sp, msg),
                     Option.None => {},
                 }
@@ -7558,7 +7606,7 @@ fn check_container_inner_outer_regions(mut ctx: CheckCtx, ty: TypeId, sp: taut_s
                 let parts: Vec<TypeId> = Vec.with_capacity(fields.len.to_u64())
                 let i: u32 = 0u32
                 while i < fields.len { parts.push(ctx.env.pool.field_at(fields, i).ty); i = i + 1u32 }
-                match assert_no_inner_outer_region_args(mut ctx.env.pool, parts.view_of()) {
+                match assert_no_inner_outer_region_args_env(mut ctx.env.pool, ctx.env.payloads, parts.view_of()) {
                     Option.Some(msg) => ctx.diag("TypeMismatch", sp, msg),
                     Option.None => {},
                 }

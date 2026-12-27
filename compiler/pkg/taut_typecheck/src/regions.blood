@@ -106,12 +106,8 @@ fn collect_ty_regions_rec(
         }
         TypeKind.Ref { elem } => {
             let er = collect_ty_regions_rec(mut pool, elem, mut seen)
-            if ref_elem_can_carry_region(pool, elem) {
-                let nom = pool.get_nominal_regions(ty)
-                pool.union_regions(nom, er)
-            } else {
-                er
-            }
+            let nom = pool.get_nominal_regions(ty)
+            pool.union_regions(nom, er)
         },
         TypeKind.Array { elem } => collect_ty_regions_rec(mut pool, elem, mut seen),
         TypeKind.Tuple { elems } => collect_ty_regions_range(mut pool, elems, mut seen),
@@ -208,12 +204,8 @@ fn collect_nom_rec(mut pool: TypePool, ty: TypeId, mut seen: std.Set<u32>) -> Re
         }
         TypeKind.Ref { elem } => {
             let er = collect_nom_rec(mut pool, elem, mut seen)
-            if ref_elem_can_carry_region(pool, elem) {
-                let nom = pool.get_nominal_regions(ty)
-                pool.union_regions(nom, er)
-            } else {
-                er
-            }
+            let nom = pool.get_nominal_regions(ty)
+            pool.union_regions(nom, er)
         },
         TypeKind.Tuple { elems } => collect_nom_range(mut pool, elems, mut seen),
         TypeKind.Record { fields } => {
@@ -276,13 +268,8 @@ fn collect_sink_rec(mut pool: TypePool, ty: TypeId, mut seen: std.Set<u32>) -> R
         }
         TypeKind.Ref { elem } => {
             let er = collect_sink_rec(mut pool, elem, mut seen)
-            if ref_elem_can_carry_region(pool, elem) {
-                let nom = pool.get_nominal_regions(ty)
-                let self_r = if nom.raw != 0u32 { nom } else { region_set_from_single(mut pool, IMPLICIT_PARAM_REGION) }
-                pool.union_regions(self_r, er)
-            } else {
-                er
-            }
+            let nom = pool.get_nominal_regions(ty)
+            pool.union_regions(nom, er)
         },
         TypeKind.Fn { regions, params, ret, .. } => {
             let acc = regions
@@ -321,49 +308,6 @@ fn collect_sink_rec(mut pool: TypePool, ty: TypeId, mut seen: std.Set<u32>) -> R
         TypeKind.Secret { inner } => collect_sink_rec(mut pool, inner, mut seen),
         TypeKind.Schema { inner, .. } => collect_sink_rec(mut pool, inner, mut seen),
         _ => RegionSetId { raw: 0u32 },
-    }
-}
-
-fn ref_elem_can_carry_region(pool: TypePool, ty: TypeId) -> bool {
-    let seen: std.Set<u32> = std.Set.new()
-    ref_elem_can_carry_rec(pool, ty, mut seen)
-}
-
-fn ref_elem_can_carry_rec(pool: TypePool, ty: TypeId, mut seen: std.Set<u32>) -> bool {
-    if ty.raw == NO_TYPE || seen.contains(ty.raw) { return false }
-    seen.insert(ty.raw)
-    match pool.kind(ty) {
-        TypeKind.Fn { .. } => true,
-        TypeKind.Scope { .. } => true,
-        TypeKind.Task { .. } => true,
-        TypeKind.ArrayBuilder { .. } => true,
-        TypeKind.TypeVar { .. } => true,
-        TypeKind.Struct { .. } => true,
-        TypeKind.Adt { .. } => true,
-        TypeKind.Opaque { .. } => true,
-        TypeKind.Error { .. } => true,
-        TypeKind.ErrorSet { .. } => true,
-        TypeKind.Array { elem } => ref_elem_can_carry_rec(pool, elem, mut seen),
-        TypeKind.Ref { elem } => ref_elem_can_carry_rec(pool, elem, mut seen),
-        TypeKind.Secret { inner } => ref_elem_can_carry_rec(pool, inner, mut seen),
-        TypeKind.Schema { inner, .. } => ref_elem_can_carry_rec(pool, inner, mut seen),
-        TypeKind.Tuple { elems } => {
-            let i: u32 = 0u32
-            while i < elems.len {
-                if ref_elem_can_carry_rec(pool, pool.id_at(elems, i), mut seen) { return true }
-                i = i + 1u32
-            }
-            false
-        },
-        TypeKind.Record { fields } => {
-            let i: u32 = 0u32
-            while i < fields.len {
-                if ref_elem_can_carry_rec(pool, pool.field_at(fields, i).ty, mut seen) { return true }
-                i = i + 1u32
-            }
-            false
-        },
-        _ => false,
     }
 }
 
@@ -999,6 +943,204 @@ fn merge_reg_ranges(
 pub fn join_branch_regions(mut pool: TypePool, a: TypeId, b: TypeId) -> TypeId {
     let j1 = merge_regions_into_expected(mut pool, a, b)
     merge_regions_into_expected(mut pool, j1, a)
+}
+
+/// Payload-aware sink region collector: walks nominal `Struct`/`Adt`/`Opaque` definitions and
+/// treats `Ref(elem)` as a region sink ONLY when `ty_can_carry_region_payload(elem)` is true.
+pub fn collect_sink_regions_env(
+    mut pool: TypePool,
+    payloads: NominalPayloadTable,
+    ty: TypeId,
+) -> RegionSetId {
+    let seen_tys: std.Set<u32> = std.Set.new()
+    let seen_defs: std.Set<u64> = std.Set.new()
+    collect_sink_env_rec(mut pool, payloads, ty, mut seen_tys, mut seen_defs)
+}
+
+fn collect_sink_env_range(
+    mut pool: TypePool,
+    payloads: NominalPayloadTable,
+    r: TyRange,
+    mut seen_tys: std.Set<u32>,
+    mut seen_defs: std.Set<u64>,
+) -> RegionSetId {
+    let acc = RegionSetId { raw: 0u32 }
+    let i: u32 = 0u32
+    while i < r.len {
+        let sub = collect_sink_env_rec(mut pool, payloads, pool.id_at(r, i), mut seen_tys, mut seen_defs)
+        acc = pool.union_regions(acc, sub)
+        i = i + 1u32
+    }
+    acc
+}
+
+fn collect_sink_env_rec(
+    mut pool: TypePool,
+    payloads: NominalPayloadTable,
+    ty: TypeId,
+    mut seen_tys: std.Set<u32>,
+    mut seen_defs: std.Set<u64>,
+) -> RegionSetId {
+    if ty.raw == NO_TYPE || seen_tys.contains(ty.raw) {
+        return RegionSetId { raw: 0u32 }
+    }
+    seen_tys.insert(ty.raw)
+    match pool.kind(ty) {
+        TypeKind.ArrayBuilder { elem, reg } => {
+            let sr = region_set_from_single(mut pool, reg)
+            let nom = pool.get_nominal_regions(ty)
+            let acc = pool.union_regions(sr, nom)
+            let er = collect_sink_env_rec(mut pool, payloads, elem, mut seen_tys, mut seen_defs)
+            pool.union_regions(acc, er)
+        },
+        TypeKind.Scope { reg } => {
+            let sr = region_set_from_single(mut pool, reg)
+            let nom = pool.get_nominal_regions(ty)
+            pool.union_regions(sr, nom)
+        },
+        TypeKind.Task { elem, reg } => {
+            let sr = region_set_from_single(mut pool, reg)
+            let nom = pool.get_nominal_regions(ty)
+            let acc = pool.union_regions(sr, nom)
+            let er = collect_sink_env_rec(mut pool, payloads, elem, mut seen_tys, mut seen_defs)
+            pool.union_regions(acc, er)
+        },
+        TypeKind.Ref { elem } => {
+            let er = collect_sink_env_rec(mut pool, payloads, elem, mut seen_tys, mut seen_defs)
+            if ty_can_carry_region_payload(pool, payloads, elem) {
+                let nom = pool.get_nominal_regions(ty)
+                let self_r = if nom.raw != 0u32 { nom } else { region_set_from_single(mut pool, IMPLICIT_PARAM_REGION) }
+                pool.union_regions(self_r, er)
+            } else {
+                er
+            }
+        },
+        TypeKind.Fn { regions, params, ret, .. } => {
+            let acc = regions
+            let pr = collect_sink_env_range(mut pool, payloads, params, mut seen_tys, mut seen_defs)
+            acc = pool.union_regions(acc, pr)
+            let rr = collect_sink_env_rec(mut pool, payloads, ret, mut seen_tys, mut seen_defs)
+            pool.union_regions(acc, rr)
+        },
+        TypeKind.Struct { def, args } => {
+            let acc = pool.get_nominal_regions(ty)
+            let ar = collect_sink_env_range(mut pool, payloads, args, mut seen_tys, mut seen_defs)
+            acc = pool.union_regions(acc, ar)
+            let dk: u64 = (1u64 << 32u64) | def.raw.to_u64()
+            if !seen_defs.contains(dk) {
+                seen_defs.insert(dk)
+                match payloads.struct_fields.get_view(def.raw) {
+                    .Some(fs) => {
+                        let j: u64 = 0u64
+                        while j < fs.len() {
+                            let fr = collect_sink_env_rec(mut pool, payloads, fs[j], mut seen_tys, mut seen_defs)
+                            acc = pool.union_regions(acc, fr)
+                            j = j + 1u64
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            acc
+        },
+        TypeKind.Adt { def, args, .. } => {
+            let acc = pool.get_nominal_regions(ty)
+            let ar = collect_sink_env_range(mut pool, payloads, args, mut seen_tys, mut seen_defs)
+            acc = pool.union_regions(acc, ar)
+            let dk: u64 = (2u64 << 32u64) | def.raw.to_u64()
+            if !seen_defs.contains(dk) {
+                seen_defs.insert(dk)
+                match payloads.adt_payloads.get_view(def.raw) {
+                    .Some(ps) => {
+                        let j: u64 = 0u64
+                        while j < ps.len() {
+                            let pr = collect_sink_env_rec(mut pool, payloads, ps[j], mut seen_tys, mut seen_defs)
+                            acc = pool.union_regions(acc, pr)
+                            j = j + 1u64
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            acc
+        },
+        TypeKind.Opaque { def, args } => {
+            let acc = pool.get_nominal_regions(ty)
+            let ar = collect_sink_env_range(mut pool, payloads, args, mut seen_tys, mut seen_defs)
+            acc = pool.union_regions(acc, ar)
+            let dk: u64 = (4u64 << 32u64) | def.raw.to_u64()
+            if !seen_defs.contains(dk) {
+                seen_defs.insert(dk)
+                match payloads.opaque_bases.get_view(def.raw) {
+                    .Some(base) => {
+                        let br = collect_sink_env_rec(mut pool, payloads, base.to_owned(), mut seen_tys, mut seen_defs)
+                        acc = pool.union_regions(acc, br)
+                    },
+                    .None => {},
+                }
+            }
+            acc
+        },
+        TypeKind.Array { elem } => collect_sink_env_rec(mut pool, payloads, elem, mut seen_tys, mut seen_defs),
+        TypeKind.Tuple { elems } => collect_sink_env_range(mut pool, payloads, elems, mut seen_tys, mut seen_defs),
+        TypeKind.Record { fields } => {
+            let acc = RegionSetId { raw: 0u32 }
+            let i: u32 = 0u32
+            while i < fields.len {
+                let fr = collect_sink_env_rec(mut pool, payloads, pool.field_at(fields, i).ty, mut seen_tys, mut seen_defs)
+                acc = pool.union_regions(acc, fr)
+                i = i + 1u32
+            }
+            acc
+        },
+        TypeKind.Secret { inner } => collect_sink_env_rec(mut pool, payloads, inner, mut seen_tys, mut seen_defs),
+        TypeKind.Schema { inner, .. } => collect_sink_env_rec(mut pool, payloads, inner, mut seen_tys, mut seen_defs),
+        _ => RegionSetId { raw: 0u32 },
+    }
+}
+
+/// Payload-aware version of `assert_no_inner_outer_region_args` that detects nominal `Ref` sinks.
+pub fn assert_no_inner_outer_region_args_env(
+    mut pool: TypePool,
+    payloads: NominalPayloadTable,
+    arg_tys: [TypeId],
+) -> Option<str> {
+    if arg_tys.len() < 2u64 {
+        return .None
+    }
+    let sinks: Vec<RegionSetId> = Vec.with_capacity(arg_tys.len())
+    let has_sink: bool = false
+    let i: u64 = 0u64
+    while i < arg_tys.len() {
+        let sr = collect_sink_regions_env(mut pool, payloads, arg_tys[i])
+        if sr.raw != 0u32 {
+            has_sink = true
+        }
+        sinks.push(sr)
+        i = i + 1u64
+    }
+    if !has_sink {
+        return .None
+    }
+    let j: u64 = 0u64
+    while j < arg_tys.len() {
+        let ar = collect_ty_regions(mut pool, arg_tys[j])
+        if ar.raw != 0u32 {
+            let other_sinks = RegionSetId { raw: 0u32 }
+            let k: u64 = 0u64
+            while k < sinks.len() {
+                if k != j && sinks[k].raw != 0u32 {
+                    other_sinks = pool.union_regions(other_sinks, sinks[k])
+                }
+                k = k + 1u64
+            }
+            if region_set_has_inner_than(pool, ar, other_sinks) {
+                return .Some("Inner-region value cannot be passed alongside an outer-region sink")
+            }
+        }
+        j = j + 1u64
+    }
+    .None
 }
 
 /// Rejects passing an inner-region argument alongside an outer-region `Fn` or `ArrayBuilder` sink.

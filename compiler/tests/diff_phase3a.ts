@@ -168,12 +168,36 @@ async function runSuite(): Promise<void> {
       check(existsSync(asyncRtPath), "async project must emit _taut_async.mjs");
       const asyncEmitGz = gzipSync(readFileSync(asyncRtPath), { level: 9 }).length;
 
+      // Commit 122: cold -> warm -> import async build keeps _taut_async.mjs intact (even w/ multi-line import headers)
+      const asyncCache = join(asyncProj, ".taut-cache");
+      const asyncOutW = join(asyncProj, "out_warm");
+      const bw1 = runBin(bin, ["build", "--js", "--cache-dir", asyncCache, asyncProj, "--out", asyncOutW]);
+      check(bw1.status === 0 && existsSync(join(asyncOutW, "_taut_async.mjs")), `async cold cached build missing _taut_async.mjs: ${bw1.stderr}`);
+      const bw2 = runBin(bin, ["build", "--js", "--cache-dir", asyncCache, asyncProj, "--out", asyncOutW]);
+      check(bw2.status === 0 && existsSync(join(asyncOutW, "_taut_async.mjs")), `async warm rebuild deleted _taut_async.mjs: ${bw2.stderr}`);
+      const wMod = await import(pathToFileURL(join(asyncOutW, "_internal/Order.Service.mjs")).href);
+      const wRt = await import(pathToFileURL(join(asyncOutW, "_taut_async.mjs")).href);
+      check((await wRt.runAsync((c: unknown) => wMod.run_order_service(c, [1, 2, 3]))) === 46, "warm async build import failed");
+      // Tampered _taut_async.mjs must be overwritten on warm rebuild via BLAKE3 stamp
+      writeFileSync(join(asyncOutW, "_taut_async.mjs"), "// CORRUPTED\n", "utf8");
+      const bw3 = runBin(bin, ["build", "--js", "--cache-dir", asyncCache, asyncProj, "--out", asyncOutW]);
+      check(bw3.status === 0 && !readFileSync(join(asyncOutW, "_taut_async.mjs"), "utf8").includes("CORRUPTED"), "warm rebuild failed to overwrite tampered _taut_async.mjs");
+      // Mixed sync/async partial rebuild preserves _taut_async.mjs
+      const mixProj = mkTmp("taut_p3a_mix_");
+      const mixOut = join(mixProj, "out");
+      const mixCache = join(mixProj, ".taut-cache");
+      writeProjFile(mixProj, "src/Mix/A.tt", `module Mix.A\nlevel L1\nrealm server\npub fn slow(x: Int) -> Int uses { Async } = Scope.step_read("m", fn() => x).await\n`);
+      writeProjFile(mixProj, "src/Mix/B.tt", `module Mix.B\nlevel L1\nrealm shared\npub export fn inc(x: Int) -> Int = x + 1\n`);
+      check(runBin(bin, ["build", "--js", "--cache-dir", mixCache, mixProj, "--out", mixOut]).status === 0, "mixed cold build failed");
+      writeProjFile(mixProj, "src/Mix/B.tt", `module Mix.B\nlevel L1\nrealm shared\npub export fn inc(x: Int) -> Int = x + 2\n`);
+      check(runBin(bin, ["build", "--js", "--cache-dir", mixCache, mixProj, "--out", mixOut]).status === 0 && existsSync(join(mixOut, "_taut_async.mjs")), "mixed partial rebuild deleted _taut_async.mjs");
+
       const simRtBlood = readFileSync(resolve(__dirname, "../pkg/taut_js/src/sim_runtime.blood"), "utf8");
       const simMatch = simRtBlood.match(/r#"([\s\S]*?)"#/);
       check(simMatch !== null, "could not extract sim_runtime.blood JS payload");
       const simGz = gzipSync(Buffer.from(simMatch![1], "utf8"), { level: 9 }).length;
       check(asyncEmitGz + simGz <= 7168, `combined async(${asyncEmitGz}) + sim(${simGz}) = ${asyncEmitGz + simGz} B > 7168 B`);
-      console.log(`  [§1] runtime sizes: sync=0B(cold+warm), async=${asyncEmitGz}B gz, sim=${simGz}B gz, combined=${asyncEmitGz + simGz}B gz`);
+      console.log(`  [§1] runtime sizes: sync=0B(cold+warm), async=${asyncEmitGz}B gz, sim=${simGz}B gz, combined=${asyncEmitGz + simGz}B gz, warm/mixed/stamp=OK`);
     }
 
     // -------------------------------------------------------------------------
@@ -384,6 +408,30 @@ export async function merge(r1, r2) { try { r1.id = 666; } catch {} try { r2.id 
       }
       check(!thrownFailThrew && (thrownFailOut as any)?._tautFail === true && (thrownFailOut as any)?.error?._kind === "M.E.ThrownFail",
         `thrown _Fail in unjoined spawn + scheduleRetry must return _Fail, got threw=${thrownFailThrew} val=${String(thrownFailOut)}`);
+
+      // Commit 122: immediately joined synchronous throw of _Fail in spawn (runAsync === true)
+      const syncJoinProd = await rt.runAsync((ctx: any) => ctx.withScope(async (s: any) => {
+        const t = s.spawn(() => { throw { _tautFail: true, _fail: true, error: { _kind: "E.Bad" } }; });
+        try { await t.join(); } catch {}
+        return !s.aborted;
+      }));
+      check(syncJoinProd === true, `runAsync immediately joined sync-throw _Fail must return true, got ${syncJoinProd}`);
+
+      // Commit 122: cross-module qualified `encode Req.schema` must NOT encode `Other.Req`
+      const qencProj = mkTmp("taut_p3a_qenc_");
+      const qencOut = join(qencProj, "out");
+      writeProjFile(qencProj, "src/Other/Types.tt", `module Other.Types\nlevel L1\nrealm server\npub struct Req {\n  n: Int,\n}\n`);
+      writeProjFile(
+        qencProj,
+        "src/Main/App.tt",
+        `module Main.App\nlevel L1\nrealm server\nimport Other.Types\npub struct Req {\n  id: Int,\n}\nforeign npm "./mock_q.mjs" as Mock\nforeign fn Mock.read(a: Req, b: Types.Req) -> Int\n  via Promise\n  uses { Async }\n  access read\n  idempotent true\n  encode Req.schema\npub export fn call_read(a: Int, b: Int) -> Int uses { Async } = {\n  let x = Req { id: a }\n  let y = Types.Req { n: b }\n  Mock.read(a: x, b: y).await\n}\n`,
+      );
+      const bqe = runBin(bin, ["build", "--js", "--no-cache", qencProj, "--out", qencOut]);
+      check(bqe.status === 0, `qualified encode build failed: ${bqe.stdout}\n${bqe.stderr}`);
+      writeFileSync(join(qencOut, "_internal/mock_q.mjs"), `export async function read(a, b) { if (!Object.isFrozen(a)) throw new Error("a:Req must be encoded/frozen"); if (Object.isFrozen(b)) throw new Error("b:Other.Req must NOT be encoded by Main.Req schema"); return b.n; }\n`, "utf8");
+      const qeMod = await import(pathToFileURL(join(qencOut, "Main.App.mjs")).href);
+      const qeRes = await qeMod.call_read(10, 42);
+      check(qeRes.ok && qeRes.value === 42, `qualified encode corrupted Other.Req (expected 42, got ${JSON.stringify(qeRes)})`);
       let sawAbort = false;
       try {
         await rt.runAsync((ctx: { callForeign: (...a: unknown[]) => Promise<unknown> }) =>
@@ -473,6 +521,10 @@ export async function merge(r1, r2) { try { r1.id = 666; } catch {} try { r2.id 
         ["ref_record_put_escape", `module Neg.RefRecPut\nlevel L1\nrealm server\npub fn bad() -> () uses { Async } = {\n  let box = { c: Ref.new(fn() => ()) }\n  let put = fn(g: fn() -> ()) => Ref.set(box.c, g)\n  with_scope(fn(s) => {\n    put(fn() => Scope.on_abort(s, fn() => ()))\n  }).await\n}\n`, ""],
         ["ref_struct_put_escape", `module Neg.RefStructPut\nlevel L1\nrealm server\npub struct Holder {\n  c: Ref(fn() -> ()),\n}\npub fn bad() -> () uses { Async } = {\n  let box = Holder { c: Ref.new(fn() => ()) }\n  let put = fn(g: fn() -> ()) => Ref.set(box.c, g)\n  with_scope(fn(s) => {\n    put(fn() => Scope.on_abort(s, fn() => ()))\n  }).await\n}\n`, ""],
         ["ref_adt_put_escape", `module Neg.RefAdtPut\nlevel L1\nrealm server\npub type Holder = | Wrap(Ref(fn() -> ()))\npub fn bad() -> () uses { Async } = {\n  let box = Wrap(Ref.new(fn() => ()))\n  let put = fn(g: fn() -> ()) => match box {\n    Wrap(r) => Ref.set(r, g),\n  }\n  with_scope(fn(s) => {\n    put(fn() => Scope.on_abort(s, fn() => ()))\n  }).await\n}\n`, ""],
+        ["ref_struct_param_stash", `module Neg.RefStParam\nlevel L1\nrealm server\npub struct Holder {\n  c: Ref(fn() -> ()),\n}\nfn stash(h: Holder, s: Scope) -> () = Ref.set(h.c, fn() => Scope.on_abort(s, fn() => ()))\npub fn bad() -> () uses { Async } = {\n  let box = Holder { c: Ref.new(fn() => ()) }\n  with_scope(fn(s) => stash(h: box, s: s)).await\n}\n`, "TypeMismatch"],
+        ["ref_adt_param_stash", `module Neg.RefAdtParam\nlevel L1\nrealm server\npub type Holder = | Wrap(Ref(fn() -> ()))\nfn stash(h: Holder, s: Scope) -> () = match h {\n  Wrap(r) => Ref.set(r, fn() => Scope.on_abort(s, fn() => ())),\n}\npub fn bad() -> () uses { Async } = {\n  let box = Wrap(Ref.new(fn() => ()))\n  with_scope(fn(s) => stash(h: box, s: s)).await\n}\n`, "TypeMismatch"],
+        ["ref_opaque_param_stash", `module Neg.RefOpParam\nlevel L1\nrealm server\nopaque type Holder = Ref(fn() -> ())\nfn stash(h: Holder, s: Scope) -> () = Ref.set(h, fn() => Scope.on_abort(s, fn() => ()))\npub fn bad(box: Holder) -> () uses { Async } = {\n  with_scope(fn(s) => stash(h: box, s: s)).await\n}\n`, "TypeMismatch"],
+        ["sync_map_with_layer_async", `module Neg.MapLayerAsync\nlevel L1\nrealm server\nimport Core.Array\npub cap C in realm server\npub layer L provides { C } = { C: 1, }\nfn an(x: Int) -> Int uses { C, Async } = Scope.step_read("k", fn() => x).await\npub fn bad() -> Array(Int) uses { Async } = Array.map([1, 2], fn(x) => with_layer(L, fn() => an(x: 5).await))\n`, ""],
       ];
       for (const [name, src, expectedSub] of negCases) {
         const r = runBin(bin, ["__diff-typecheck", "--stdin"], src);
@@ -486,11 +538,11 @@ export async function merge(r1, r2) { try { r1.id = 666; } catch {} try { r2.id 
           );
         }
       }
-      // Positive ergonomics: `fn body(s: Scope) -> Int = 1; with_scope(body).await`, `let t: Task(Int)`, and `Ref(Int)` pair/return
+      // Positive ergonomics: `fn body(s: Scope) -> Int = 1; with_scope(body).await`, `let t: Task(Int)`, and `Ref(Int)` / `Ref(Foo)` pair/return
       const posErg = runBin(
         bin,
         ["__diff-typecheck", "--stdin"],
-        `module Pos.Erg\nlevel L1\nrealm server\nfn body(s: Scope) -> Int = 1\npub fn pair(s: Scope, r: Ref(Int)) -> Int = Ref.get(r)\npub fn ok1() -> Int uses { Async } = with_scope(body).await\npub fn ok2() -> Int uses { Async } = with_scope(fn(s) => {\n  let t: Task(Int) = Scope.spawn(s, fn() => 42)\n  t.await\n}).await\npub fn ok3() -> Int uses { Async } = {\n  let v = Ref.new(42)\n  with_scope(fn(s) => pair(s: s, r: v)).await\n}\npub fn ok4() -> Int uses { Async } = {\n  let r = with_scope(fn(s) => Ref.new(7)).await\n  Ref.get(r)\n}\n`,
+        `module Pos.Erg\nlevel L1\nrealm server\npub struct Foo {\n  n: Int,\n}\nfn body(s: Scope) -> Int = 1\npub fn pair(s: Scope, r: Ref(Int)) -> Int = Ref.get(r)\npub fn ok1() -> Int uses { Async } = with_scope(body).await\npub fn ok2() -> Int uses { Async } = with_scope(fn(s) => {\n  let t: Task(Int) = Scope.spawn(s, fn() => 42)\n  t.await\n}).await\npub fn ok3() -> Int uses { Async } = {\n  let v = Ref.new(42)\n  with_scope(fn(s) => pair(s: s, r: v)).await\n}\npub fn ok4() -> Int uses { Async } = {\n  let r = with_scope(fn(s) => Ref.new(7)).await\n  Ref.get(r)\n}\npub fn ok5() -> Int uses { Async } = {\n  let r = with_scope(fn(s) => Ref.new(Foo { n: 1 })).await\n  Ref.get(r).n\n}\n`,
       );
       const posJ = JSON.parse(posErg.stdout) as { ok: boolean; diagnostics: Array<{ code: string; message: string }> };
       check(posJ.ok, `positive Scope/Task ergonomics failed: ${JSON.stringify(posJ.diagnostics)}`);
@@ -773,6 +825,40 @@ pub fn a6_tail_try_thenable(x: a) -> a uses { Async } fails Boom = try {
 } catch {
   Boom.Bad => x,
 }
+fn read_lcap_async() -> Int uses { LCap, Async } = async_num(x: read_lcap()).await
+pub fn layer_named_async_in_ctrl(flag: Bool) -> Int uses { Async } = {
+  let a = if flag { with_layer(CLayer, read_lcap_async) } else { 0 }
+  let b = match flag {
+    true => with_layer(CLayer, read_lcap_async),
+    false => 0,
+  }
+  let c = { with_layer(CLayer, read_lcap_async) }
+  a + b + c
+}
+pub fn sync_layer_making_async_lambda_in_match() -> Int = match 1 {
+  1 => with_layer(CLayer, fn() => {
+    let g: fn() -> Int uses { Async } = fn() => async_num(x: 1).await
+    42
+  }),
+  _ => 0,
+}
+pub fn sync_retry_making_async_lambda() -> Int = Schedule.retry(2, fn() => {
+  let g: fn() -> Int uses { Async } = fn() => async_num(x: 1).await
+  42
+}) + 1
+pub domain Pos = Int in 1..=100
+fn a_pos(x: Pos) -> Pos uses { Async } = Scope.step_read("ap", fn() => x).await
+pub fn async_lambda_pos_domain(x: Pos) -> Pos uses { Async } = {
+  let g: fn(Pos) -> Pos uses { Async } = fn(p) => a_pos(x: p).await
+  g(x).await
+}
+pub struct Foo {
+  n: Int,
+}
+pub fn safe_nominal_ref_in_scope() -> Int uses { Async } = {
+  let r = with_scope(fn(s) => Ref.new(Foo { n: 1 })).await
+  Ref.get(r).n
+}
 `,
       );
       const be2e = runBin(bin, ["build", "--js", "--no-cache", e2eProj, "--out", e2eOut]);
@@ -857,6 +943,16 @@ pub fn a6_tail_try_thenable(x: a) -> a uses { Async } fails Boom = try {
       const rcsRt = await import(pathToFileURL(join(rcsOut, "_taut_async.mjs")).href);
       const rcsVal = await rcsRt.runAsync((c: unknown) => rcsMod.id_ens(c, 55));
       check(rcsRt._tautUnbox(rcsVal) === 55, `id_ens --runtime-check-specs expected 55, got ${rcsVal}`);
+
+      // Commit 122 e2e checks
+      const lnac = await rt.runAsync((c: unknown) => em.layer_named_async_in_ctrl(c, true));
+      check(lnac === 15, `layer_named_async_in_ctrl(true) expected 15, got ${lnac}`);
+      check(em.sync_layer_making_async_lambda_in_match() === 42, "sync_layer_making_async_lambda_in_match expected 42");
+      check(em.sync_retry_making_async_lambda() === 43, "sync_retry_making_async_lambda expected 43");
+      const alpd = await rt.runAsync((c: unknown) => em.async_lambda_pos_domain(c, 7));
+      check(alpd === 7, `async_lambda_pos_domain expected 7, got ${alpd}`);
+      const snr = await rt.runAsync((c: unknown) => em.safe_nominal_ref_in_scope(c));
+      check(snr === 1, `safe_nominal_ref_in_scope expected 1, got ${snr}`);
       console.log("  [§5] e2e async control-flow, scoping, lambdas, layers, retries, _Fail, on_abort & nested thenables: OK");
     }
 
@@ -962,7 +1058,9 @@ simulate "nested_spawn_race" uses { Async } = {
         const jx = JSON.parse(sx.stdout) as TestSuiteJson;
         check(jx.diagnostics.length === 0, `Sim.Extra diags (seed=${seed}): ${JSON.stringify(jx.diagnostics)}`);
         check(byFn(jx, "ret_false")?.ok === false, `ret_false must fail (seed=${seed}): ${JSON.stringify(byFn(jx, "ret_false"))}`);
-        check(byFn(jx, "ret_fail")?.ok === false, `ret_fail must fail (seed=${seed})`);
+        const rfCase = byFn(jx, "ret_fail");
+        check(rfCase?.ok === false && rfCase.message.includes("E.Bad") && !rfCase.message.includes("[object Object]"),
+          `ret_fail must fail with readable E.Bad (seed=${seed}): ${JSON.stringify(rfCase)}`);
         check(byFn(jx, "nest8")?.ok === true, `nest8 must pass without Deadlock (seed=${seed}): ${JSON.stringify(byFn(jx, "nest8"))}`);
         const nr = byFn(jx, "nested_spawn_race");
         check(nr !== undefined && !nr.ok && nr.message.includes("nested race detected"), `nested_spawn_race missed on seed=${seed}: ${JSON.stringify(nr)}`);
@@ -1007,6 +1105,14 @@ simulate "nested_spawn_race" uses { Async } = {
         return v === 7 && gcDone;
       }), { maxSchedules: 1 });
       check(gj.ok && gcDone, `sim t.join() did not wait for grandchildren: ${JSON.stringify(gj)}`);
+
+      // Commit 122: immediately joined synchronous throw of _Fail in spawn (runSimulation === true)
+      const syncJoinSim = await sr.runSimulation(async (ctx: any) => ctx.withScope(async (s: any) => {
+        const t = s.spawn(() => { throw { _tautFail: true, _fail: true, error: { _kind: "E.Bad" } }; });
+        try { await t.join(); } catch {}
+        return !s.aborted;
+      }), { maxSchedules: 1 });
+      check(syncJoinSim.ok === true, `runSimulation immediately joined sync-throw _Fail must pass, got ${JSON.stringify(syncJoinSim)}`);
 
       // t.cancel() without t.join()
       const cwj = await sr.runSimulation(async (ctx: any) => ctx.withScope(async (s: any) => {

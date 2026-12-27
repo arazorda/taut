@@ -487,6 +487,103 @@ fn expr_contains_await(ast: taut_syntax.Ast, expr_id: u32) -> bool {
     }
 }
 
+fn expr_contains_await_ctx(ctx: JsEmitCtx, expr_id: u32) -> bool {
+    let ast = ctx.ast
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() { return false }
+    match ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.Await { .. } => true,
+        taut_syntax.ExprKind.Lambda { .. } => false,
+        taut_syntax.ExprKind.Paren { inner } => expr_contains_await_ctx(ctx, inner),
+        taut_syntax.ExprKind.Assume { body, .. } => expr_contains_await_ctx(ctx, body),
+        taut_syntax.ExprKind.TryProp { target } => expr_contains_await_ctx(ctx, target),
+        taut_syntax.ExprKind.Fail { error } => expr_contains_await_ctx(ctx, error),
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            match ast.exprs[unwrap_paren_expr(ast, callee).to_u64()].kind {
+                taut_syntax.ExprKind.Var { name } => {
+                    if ast.idents[name.to_u64()].name == "with_layer" && args.len == 2u32 {
+                        let cb_wl = ast.call_args[(args.start + 1u32).to_u64()].value
+                        if expr_cb_uses_async(ctx, cb_wl) { return true }
+                    }
+                },
+                _ => {},
+            }
+            if expr_contains_await_ctx(ctx, callee) { return true }
+            if trailing_block != taut_syntax.NO_ID && expr_contains_await_ctx(ctx, trailing_block) { return true }
+            let i: u32 = 0u32
+            while i < args.len {
+                if expr_contains_await_ctx(ctx, ast.call_args[(args.start + i).to_u64()].value) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.Pipe { left, right } => expr_contains_await_ctx(ctx, left) || expr_contains_await_ctx(ctx, right),
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let i: u32 = 0u32
+            while i < stmts.len {
+                match ast.stmts[(stmts.start + i).to_u64()].kind {
+                    taut_syntax.StmtKind.Let { value, .. } => if expr_contains_await_ctx(ctx, value) { return true },
+                    taut_syntax.StmtKind.Expr { expr } => if expr_contains_await_ctx(ctx, expr) { return true },
+                }
+                i = i + 1u32
+            }
+            expr_contains_await_ctx(ctx, tail)
+        }
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            expr_contains_await_ctx(ctx, cond) || expr_contains_await_ctx(ctx, then_blk) || expr_contains_await_ctx(ctx, else_expr)
+        }
+        taut_syntax.ExprKind.Match { scrutinee, arms } => {
+            if expr_contains_await_ctx(ctx, scrutinee) { return true }
+            let i: u32 = 0u32
+            while i < arms.len {
+                if expr_contains_await_ctx(ctx, ast.match_arms[(arms.start + i).to_u64()].body) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.TryCatch { body, arms } => {
+            if expr_contains_await_ctx(ctx, body) { return true }
+            let i: u32 = 0u32
+            while i < arms.len {
+                if expr_contains_await_ctx(ctx, ast.match_arms[(arms.start + i).to_u64()].body) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.Binary { left, right, .. } => expr_contains_await_ctx(ctx, left) || expr_contains_await_ctx(ctx, right),
+        taut_syntax.ExprKind.Unary { operand, .. } => expr_contains_await_ctx(ctx, operand),
+        taut_syntax.ExprKind.Tuple { elems } | taut_syntax.ExprKind.Array { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if expr_contains_await_ctx(ctx, ast.id_pool[(elems.start + i).to_u64()]) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.RecordLit { spread, fields } => {
+            if expr_contains_await_ctx(ctx, spread) { return true }
+            let i: u32 = 0u32
+            while i < fields.len {
+                if expr_contains_await_ctx(ctx, ast.field_inits[(fields.start + i).to_u64()].value) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.StructLit { spread, fields, .. } => {
+            if expr_contains_await_ctx(ctx, spread) { return true }
+            let i: u32 = 0u32
+            while i < fields.len {
+                if expr_contains_await_ctx(ctx, ast.field_inits[(fields.start + i).to_u64()].value) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.Field { target, .. } | taut_syntax.ExprKind.TupleIndex { target, .. } => expr_contains_await_ctx(ctx, target),
+        taut_syntax.ExprKind.Index { target, index } => expr_contains_await_ctx(ctx, target) || expr_contains_await_ctx(ctx, index),
+        taut_syntax.ExprKind.For { iter, body, .. } => expr_contains_await_ctx(ctx, iter) || expr_contains_await_ctx(ctx, body),
+        _ => false,
+    }
+}
+
 fn fn_ty_uses_async(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool {
     if ty.raw == taut_typecheck.NO_TYPE { return false }
     match env.pool.kind(unwrap_rep_ty(env, ty)) {
@@ -506,7 +603,7 @@ fn fn_ty_uses_async(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> b
 fn expr_cb_uses_async(ctx: JsEmitCtx, cb_id: u32) -> bool {
     let ucb = unwrap_paren_expr(ctx.ast, cb_id)
     match ctx.ast.exprs[ucb.to_u64()].kind {
-        taut_syntax.ExprKind.Lambda { body, .. } => expr_uses_async(ctx.ast, body),
+        taut_syntax.ExprKind.Lambda { body, .. } => expr_contains_await_ctx(ctx, body),
         _ => {
             if fn_ty_uses_async(ctx.type_env, ctx.expr_ty(cb_id)) { return true }
             match lookup_callee_fn_info(ctx, ucb) {
@@ -3784,14 +3881,16 @@ pub fn emit_block_as_body(mut ctx: JsEmitCtx, expr_id: u32, ret_is_tail: bool) {
             let saved_loop = ctx.loop_active
             ctx.loop_active = false
             ctx.in_try_body = true
-            let tc_has_await = expr_contains_await(ctx.ast, body)
+            let tc_has_await = expr_contains_await_ctx(ctx, body)
             let saved_tc_box = ctx.box_async_return
+            let saved_tc_async = ctx.in_async_fn
             if tc_has_await {
                 ctx.uses_async_runtime = true
                 ctx.box_async_return = true
                 ctx.writeln("const ${tr_tmp} = _tautUnbox(await (async () => {")
             } else {
                 ctx.box_async_return = false
+                ctx.in_async_fn = false
                 ctx.writeln("const ${tr_tmp} = (() => {")
             }
             ctx.indent = ctx.indent + 1u32
@@ -3800,6 +3899,7 @@ pub fn emit_block_as_body(mut ctx: JsEmitCtx, expr_id: u32, ret_is_tail: bool) {
             ctx.in_hint_only = cur_ho_bb
             emit_block_as_body(mut ctx, body, true)
             ctx.box_async_return = saved_tc_box
+            ctx.in_async_fn = saved_tc_async
             ctx.indent = ctx.indent - 1u32
             ctx.writeln(if tc_has_await { "})());" } else { "})();" })
             ctx.in_try_body = saved_in_try
@@ -7095,7 +7195,7 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
                 },
                 _ => false,
             }
-            let inner_has_await = expr_contains_await(ctx.ast, target)
+            let inner_has_await = expr_contains_await_ctx(ctx, target)
             let aw_js: str = if already_sched || (inner_has_await && !is_task_val) {
                 let inner = capture_expr_js(mut ctx, target)
                 "_tautUnbox(await ${inner})"
@@ -7115,6 +7215,7 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
             ctx.suppress_implicit_try = saved_sit_a
             let may_fail_a: bool = (ctx.in_try_body || ctx.cur_fn_has_fails) && !cur_suppress_itry && (already_sched || is_task_val || is_task_join_call || match ctx.ast.exprs[unwrap_paren_expr(ctx.ast, target).to_u64()].kind {
                 taut_syntax.ExprKind.Call { callee, .. } => is_callee_fallible_js(ctx, callee),
+                taut_syntax.ExprKind.Pipe { .. } => true,
                 _ => false,
             })
             if may_fail_a {
@@ -7160,15 +7261,17 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
             ctx.pending_stmts = std.bytes.Bytes.new()
             let saved_loop = ctx.loop_active
             ctx.loop_active = false
-            let blk_has_await = expr_contains_await(ctx.ast, expr_id)
+            let blk_has_await = expr_contains_await_ctx(ctx, expr_id)
             let iife_cp = ctx.smap_mark()
             let saved_blk_box = ctx.box_async_return
+            let saved_blk_async = ctx.in_async_fn
             if blk_has_await {
                 ctx.uses_async_runtime = true
                 ctx.box_async_return = true
                 ctx.out.push_str("_tautUnbox(await (async () => {\n")
             } else {
                 ctx.box_async_return = false
+                ctx.in_async_fn = false
                 ctx.out.push_str("(() => {\n")
             }
             ctx.indent = ctx.indent + 1u32
@@ -7178,6 +7281,7 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
             ctx.cur_ctor_ty_hint = cur_ch_expr
             emit_block_as_body(mut ctx, expr_id, true)
             ctx.box_async_return = saved_blk_box
+            ctx.in_async_fn = saved_blk_async
             ctx.cur_ctor_ty_hint = js_no_type()
             ctx.defer_compound_narrow = false
             ctx.in_hint_only = false
@@ -7256,7 +7360,7 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
             if !t_has_p && !e_has_p {
                 ctx.out.push_str("(${cjs} ? ${tjs} : ${ejs})")
             } else {
-                let if_has_await = expr_contains_await(ctx.ast, then_blk) || expr_contains_await(ctx.ast, else_expr)
+                let if_has_await = expr_contains_await_ctx(ctx, then_blk) || expr_contains_await_ctx(ctx, else_expr)
                 let iife_cp = ctx.smap_mark()
                 if if_has_await {
                     ctx.uses_async_runtime = true
@@ -7306,8 +7410,9 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
             ctx.pending_stmts = std.bytes.Bytes.new()
             let saved_loop = ctx.loop_active
             ctx.loop_active = false
-            let mt_has_await = expr_contains_await(ctx.ast, expr_id)
+            let mt_has_await = expr_contains_await_ctx(ctx, expr_id)
             let saved_mt_box = ctx.box_async_return
+            let saved_mt_async = ctx.in_async_fn
             let iife_cp = ctx.smap_mark()
             if mt_has_await {
                 ctx.uses_async_runtime = true
@@ -7315,6 +7420,7 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
                 ctx.out.push_str("_tautUnbox(await (async () => {\n")
             } else {
                 ctx.box_async_return = false
+                ctx.in_async_fn = false
                 ctx.out.push_str("(() => {\n")
             }
             ctx.indent = ctx.indent + 1u32
@@ -7323,6 +7429,7 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
             ctx.in_hint_only = cur_ho_expr || exp_ty_in.raw == taut_typecheck.NO_TYPE
             emit_block_as_body(mut ctx, expr_id, true)
             ctx.box_async_return = saved_mt_box
+            ctx.in_async_fn = saved_mt_async
             ctx.defer_compound_narrow = false
             ctx.in_hint_only = false
             ctx.cur_expected_ty = js_no_type()
@@ -7350,15 +7457,17 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
             ctx.pending_stmts = std.bytes.Bytes.new()
             let saved_loop = ctx.loop_active
             ctx.loop_active = false
-            let blk_has_await = expr_contains_await(ctx.ast, expr_id)
+            let blk_has_await = expr_contains_await_ctx(ctx, expr_id)
             let iife_cp = ctx.smap_mark()
             let saved_blk_box = ctx.box_async_return
+            let saved_blk_async = ctx.in_async_fn
             if blk_has_await {
                 ctx.uses_async_runtime = true
                 ctx.box_async_return = true
                 ctx.out.push_str("_tautUnbox(await (async () => {\n")
             } else {
                 ctx.box_async_return = false
+                ctx.in_async_fn = false
                 ctx.out.push_str("(() => {\n")
             }
             ctx.indent = ctx.indent + 1u32
@@ -7368,6 +7477,7 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
             ctx.cur_ctor_ty_hint = cur_ch_expr
             emit_block_as_body(mut ctx, expr_id, true)
             ctx.box_async_return = saved_blk_box
+            ctx.in_async_fn = saved_blk_async
             ctx.cur_ctor_ty_hint = js_no_type()
             ctx.defer_compound_narrow = false
             ctx.in_hint_only = false
@@ -7396,15 +7506,17 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
             ctx.pending_stmts = std.bytes.Bytes.new()
             let saved_loop = ctx.loop_active
             ctx.loop_active = false
-            let blk_has_await = expr_contains_await(ctx.ast, expr_id)
+            let blk_has_await = expr_contains_await_ctx(ctx, expr_id)
             let iife_cp = ctx.smap_mark()
             let saved_blk_box = ctx.box_async_return
+            let saved_blk_async = ctx.in_async_fn
             if blk_has_await {
                 ctx.uses_async_runtime = true
                 ctx.box_async_return = true
                 ctx.out.push_str("_tautUnbox(await (async () => {\n")
             } else {
                 ctx.box_async_return = false
+                ctx.in_async_fn = false
                 ctx.out.push_str("(() => {\n")
             }
             ctx.indent = ctx.indent + 1u32
@@ -7414,6 +7526,7 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
             ctx.cur_ctor_ty_hint = cur_ch_expr
             emit_block_as_body(mut ctx, expr_id, true)
             ctx.box_async_return = saved_blk_box
+            ctx.in_async_fn = saved_blk_async
             ctx.cur_ctor_ty_hint = js_no_type()
             ctx.defer_compound_narrow = false
             ctx.in_hint_only = false
@@ -7448,7 +7561,7 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
             let saved_ica_lam = ctx.in_contains_arg
             let saved_lam_async = ctx.in_async_fn
             let saved_lam_box = ctx.box_async_return
-            let lam_is_async = expr_contains_await(ctx.ast, body)
+            let lam_is_async = expr_contains_await_ctx(ctx, body)
             if lam_is_async {
                 ctx.uses_async_runtime = true
                 ctx.in_async_fn = true
@@ -7565,7 +7678,11 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
             ctx.record_expr_span(body, "")
             if need_ret_narrow {
                 let lres = ctx.fresh_tmp()
-                ctx.writeln("const ${lres} = (() => {")
+                if lam_is_async {
+                    ctx.writeln("const ${lres} = _tautUnbox(await (async () => {")
+                } else {
+                    ctx.writeln("const ${lres} = (() => {")
+                }
                 ctx.indent = ctx.indent + 1u32
                 let body_exp_l = ctx.expr_recorded_expected(body)
                 let body_ho_l = ctx.expr_is_hint_only(body)
@@ -7586,7 +7703,7 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
                 ctx.defer_compound_narrow = saved_dcn_l
                 ctx.cur_expected_ty = saved_el
                 ctx.indent = ctx.indent - 1u32
-                ctx.writeln("})();")
+                ctx.writeln(if lam_is_async { "})());" } else { "})();" })
                 if fn_has_fails || lam_in_try || expr_has_fail_or_try(ctx.ast, body) {
                     ctx.writeln("if (${lres} && ${lres}._fail) return ${lres};")
                 }
@@ -8731,6 +8848,7 @@ pub fn ensure_contract_fn_helper(
     mut ctx: JsEmitCtx,
     fi: u32,
 ) -> Option<str> {
+    if fn_info_is_async(ctx.type_env.fns[fi.to_u64()]) { return .None }
     let f_mod_idx = ctx.type_env.fns[fi.to_u64()].mod_idx
     let f_name: str = ctx.type_env.fns[fi.to_u64()].name.clone()
     let mn: str = mod_name_of_idx(ctx.type_env, f_mod_idx).to_owned()
@@ -11246,7 +11364,7 @@ fn emit_contains_op_arg_stmt_js(mut ctx: JsEmitCtx, elem_ty: taut_typecheck.Type
                 let body_s = bytes_to_str_lossy(ctx.pending_stmts)
                 ctx.pending_stmts = move saved_p_tb
                 ctx.in_try_body = saved_in_try
-                let try_fn_s = if expr_contains_await(ctx.ast, body) {
+                let try_fn_s = if expr_contains_await_ctx(ctx, body) {
                     ctx.uses_async_runtime = true
                     "_tautUnbox(await (async () => { ${body_s}return (${b_dest} && ${b_dest}._tautFail) ? ${b_dest} : _tautBox(${b_dest}); })())"
                 } else {
@@ -11570,7 +11688,7 @@ fn emit_contains_op_arg_js(mut ctx: JsEmitCtx, elem_ty: taut_typecheck.TypeId, e
                 let bjs = capture_contains_op_arg_js(mut ctx, elem_ty, body, depth + 1u32)
                 let bp = if ctx.pending_stmts.len() > 0u64 { bytes_to_str_lossy(ctx.pending_stmts) } else { "" }
                 ctx.pending_stmts = move saved_p
-                let tc2_await = expr_contains_await(ctx.ast, eu)
+                let tc2_await = expr_contains_await_ctx(ctx, eu)
                 if tc2_await {
                     ctx.uses_async_runtime = true
                     ctx.out.push_str("_tautUnbox(await (async () => { ${bp}const ${bt} = ${bjs}; if (${bt} && ${bt}._fail) { const _te = ${bt}.error; ")
@@ -12486,7 +12604,7 @@ fn emit_call_js(
                                 f_ptys_raw.clone()
                             },
                         }
-                        if ctx.contract_mode {
+                        if ctx.contract_mode && !fn_info_is_async(f) {
                             match ensure_contract_fn_helper(mut ctx, fi) {
                                 .Some(csym) => {
                                     if f_tps.len() > 0u64 {
@@ -12744,7 +12862,7 @@ fn emit_call_js(
                         f_ptys_raw.clone()
                     },
                 }
-                if ctx.contract_mode {
+                if ctx.contract_mode && !fn_info_is_async(f) {
                     // Use memoized contract-mode helper (`_cFn$<Mod>$<fn>`) so invariant callees
                     // enforce `requires` transitively, run exact BigInt math, and suppress `ensures`!
                     match ensure_contract_fn_helper(mut ctx, fi) {
