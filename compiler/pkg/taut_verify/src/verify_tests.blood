@@ -3123,3 +3123,120 @@ proof fn lemma_id(x: Int) -> Bool = x == x
         assert bad_muts.len() == 0u64
     }
 }
+
+test "verify_c116_backlog_tidyups" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let opts = VerifyOptions.default()
+        opts.replay_counterexamples = false
+
+        // 1. `sym_exec_struct_lit` runs VC check AFTER record coercion:
+        //    `good_small` (with `requires x < 10`) -> `Proved`, `bad_small` (without) -> NOT `Proved`!
+        let rec_coerce = r#"module C116.RecCoerce
+level L3
+realm shared
+pub domain Small = Int in 0..=10
+pub struct Box(a) { r: { x: a } }
+pub fn good_small(x: Small) -> Box(Small)
+  requires x < 10
+= Box { r: { x: x + 1 } }
+pub fn bad_small(x: Small) -> Box(Small)
+= Box { r: { x: x + 1 } }
+"#
+        let r_rc = verify_source("src/C116/RecCoerce.tt", rec_coerce, opts)?
+        assert !r_rc.all_proved
+        assert test_fn_status(r_rc.functions.view_of(), "good_small") is EvidenceStatus.Proved
+        assert !(test_fn_status(r_rc.functions.view_of(), "bad_small") is EvidenceStatus.Proved)
+
+        // 2. `mutate.blood`: `++` and `|>` are skipped (not burned as ArithmeticFlip / RelationalFlip)
+        let op_skip = r#"module C116.OpSkip
+level L3
+realm shared
+fn inc(n: Int) -> Int = n + 1
+pub fn fmt(a: Text, b: Text) -> Text = a ++ b
+pub fn piped(x: Int) -> Int = x |> inc
+"#
+        let skip_muts = generate_source_mutants(op_skip, 20u64)
+        let si: u64 = 0u64
+        let inc_seen = false
+        while si < skip_muts.len() {
+            let desc = skip_muts[si].description
+            if desc.contains("replace '+'") {
+                assert !skip_muts[si].mutated_src.contains("a -+ b")
+                assert !skip_muts[si].mutated_src.contains("a +- b")
+                inc_seen = true
+            }
+            assert !skip_muts[si].mutated_src.contains("|>= inc")
+            si = si + 1u64
+        }
+        assert inc_seen
+
+        // 3. `mutate.blood`: `ErrorVariantSwap` swaps strictly within the SAME `ErrorDecl`!
+        let err_grp_src = r#"module C116.ErrGroups
+level L3
+realm shared
+pub error ErrA = A1 | A2
+pub error ErrB = B1 | B2
+pub error ErrSingle = Only
+pub fn f_single(x: Int) -> Int fails { ErrSingle } = {
+  if x < 0 { fail Only }
+  x
+}
+pub fn f_pair(x: Int) -> Int fails { ErrA } = {
+  if x < 0 { fail A1 }
+  x
+}
+"#
+        let eg_muts = generate_source_mutants(err_grp_src, 30u64)
+        let ei: u64 = 0u64
+        let saw_a1_a2 = false
+        while ei < eg_muts.len() {
+            if eg_muts[ei].kind == "ErrorVariantSwap" {
+                let d = eg_muts[ei].description
+                // Single-variant `Only` MUST NOT swap to `A1`/`B1`!
+                assert !d.contains("fail Only")
+                // `A1` MUST swap to sibling `A2`, never `B1`/`B2`/`Only`!
+                if d.contains("fail A1") {
+                    assert d.contains("fail A2")
+                    saw_a1_a2 = true
+                }
+            }
+            ei = ei + 1u64
+        }
+        assert saw_a1_a2
+
+        // 4. `format_type_lock` stability: reordering an unrelated private helper struct across `pub domain Small`
+        //    shifts `DefId.raw` but MUST leave `types_hash`, `signature_hash`, `contract_hash`, `params[0].ty_str`, and `audit --diff` unchanged!
+        let lock_old = r#"module C116.LockStab
+level L3
+realm shared
+pub domain Small = Int in 0..=10
+struct PrivateHelper { a: Int, b: Int }
+pub fn inc_s(x: Small) -> Small
+  requires x < 10
+  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
+= x + 1
+"#
+        let lock_new = r#"module C116.LockStab
+level L3
+realm shared
+struct PrivateHelper { a: Int, b: Int }
+pub domain Small = Int in 0..=10
+pub fn inc_s(x: Small) -> Small
+  requires x < 10
+  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
+= x + 1
+"#
+        let r_lo = verify_source("src/C116/LockStab.tt", lock_old, opts)?
+        let r_ln = verify_source("src/C116/LockStab.tt", lock_new, opts)?
+        let lf_old = build_lockfile_from_source("src/C116/LockStab.tt", lock_old, r_lo)
+        let lf_new = build_lockfile_from_source("src/C116/LockStab.tt", lock_new, r_ln)
+        assert lf_old.modules.len() == 1u64 && lf_new.modules.len() == 1u64
+        assert lf_old.modules[0u64].types_hash == lf_new.modules[0u64].types_hash
+        assert lf_old.modules[0u64].functions[0u64].signature_hash == lf_new.modules[0u64].functions[0u64].signature_hash
+        assert lf_old.modules[0u64].functions[0u64].contract_hash == lf_new.modules[0u64].functions[0u64].contract_hash
+        assert lf_old.modules[0u64].functions[0u64].params[0u64].ty_str == lf_new.modules[0u64].functions[0u64].params[0u64].ty_str
+        assert !lf_old.modules[0u64].functions[0u64].params[0u64].ty_str.contains("#")
+        let diff_rep = diff_source_contracts("src/C116/LockStab.tt", lock_old, r_lo, "src/C116/LockStab.tt", lock_new, r_ln, opts)?
+        assert diff_rep.approved
+    }
+}
