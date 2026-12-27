@@ -1231,6 +1231,67 @@ async function main(): Promise<void> {
     });
 
     sectionMs.commit110 = Math.round(performance.now() - s8);
+
+    // -----------------------------------------------------------------------
+    // 9. Commit 111 Final 6 Surgical Soundness Fixes
+    // -----------------------------------------------------------------------
+    const s9 = performance.now();
+
+    check("c111/nested-generic-narrowing-and-idr", () => {
+      const r = verifyOne(
+        "c111_gen",
+        `module C111.Gen\nlevel L3\nrealm shared\nimport Core.Array\npub domain Small = Int in 0..=10\npub type Opt(a) = | Non | Som(a)\npub struct Box(a) { items: Array(a) }\npub struct Nested(a) { o: Opt(a) }\npub fn idr(x: a, n: Int) -> a = x\npub fn bad_arr_opt(x: Small, c: Bool) -> Array(Opt(Small)) = if c { [Som(x + 1)] } else { [Non] }\npub fn bad_box(x: Small) -> Box(Small) = Box { items: [x + 1] }\npub fn bad_nested(x: Small) -> Nested(Small) = Nested { o: Som(x + 1) }\npub fn bad_idr(x: Small) -> Small = idr(x: x + 1, n: 3)\n`,
+        "C111/Gen.tt",
+      );
+      const j = parseJson<ProjectVerifyJson>(r, "c111/gen");
+      assert(j.modules.length === 1 && !j.allProved, `nested generic narrowing must fail: ${r.stdout}`);
+      for (const fn of ["bad_arr_opt", "bad_box", "bad_nested", "bad_idr"]) {
+        assert(findFn(j, fn)?.status !== "Proved", `${fn} must not be Proved: ${r.stdout}`);
+      }
+    });
+
+    check("c111/foreign-fn-effectful-and-proved-modulo", () => {
+      const r = verifyOne(
+        "c111_ffi",
+        `module C111.Ffi\nlevel L2\nrealm server\npub cap RndCap in realm server\nforeign npm "rng" as Rnd\nforeign fn Rnd.next(x: Int) -> Int\n  access read\n  idempotent false\n  uses { RndCap }\npub fn same_twice(x: Int) -> Bool uses { RndCap, NonIdempotent }\n  ensures match outcome { Ok(b) => b, Fail(_) => false }\n= Rnd.next(x: x) == Rnd.next(x: x)\npub fn call_one(x: Int) -> Int uses { RndCap, NonIdempotent } = Rnd.next(x: x)\n`,
+        "C111/Ffi.tt",
+      );
+      const j = parseJson<ProjectVerifyJson>(r, "c111/ffi");
+      assert(j.modules.length === 1, `c111/ffi load failed: ${r.stdout}`);
+      assert(findFn(j, "same_twice")?.status !== "Proved", `Rnd.next(x) == Rnd.next(x) must not prove: ${r.stdout}`);
+      assert(findFn(j, "call_one")?.status === "ProvedModulo", `foreign fn caller must be ProvedModulo: ${r.stdout}`);
+    });
+
+    check("c111/subexpr-fail-builtins-fold-tuple-and-machine-narrow", () => {
+      const r = verifyOne(
+        "c111_sf",
+        `module C111.Sf\nlevel L3\nrealm shared\nimport Core.Array\npub error E = | Bad\npub fn fail_len(xs: Array(Int), c: Bool) -> Int fails E\n  ensures match outcome { Ok(_) => true, Fail(_) => false }\n= Array.len(if c { fail Bad } else { xs })\npub fn fail_fold(xs: Array(Int), c: Bool) -> Int fails E\n  ensures match outcome { Ok(_) => true, Fail(_) => false }\n= Array.fold(xs, init: if c { fail Bad } else { 0 }, step: fn(a, x) => a + x)\npub fn fail_tup(c: Bool) -> (Int, Int) fails E\n  ensures match outcome { Ok(_) => true, Fail(_) => false }\n= (if c { fail Bad } else { 0 }, 1)\n`,
+        "C111/Sf.tt",
+      );
+      const j = parseJson<ProjectVerifyJson>(r, "c111/sf");
+      assert(j.modules.length === 1 && !j.allProved, `builtin/fold/tuple fail must not prove: ${r.stdout}`);
+      for (const fn of ["fail_len", "fail_fold", "fail_tup"]) {
+        assert(findFn(j, fn)?.status !== "Proved", `${fn} must not be Proved`);
+      }
+
+      const mr = verifyOne(
+        "c111_mach",
+        `module C111.MachNar\nlevel L3\nrealm shared\npub domain Small = Int in 0..=10\npub type Msg = | Go\npub export machine M {\n  state: Small,\n  msg: Msg,\n  cmd: Int,\n  init: (20, []),\n  update: fn(s: Small, m: Msg) => (s, []),\n}\n`,
+        "C111/MachNar.tt",
+      );
+      assert(mr.status !== 0, `machine init out-of-range Small must fail: ${mr.stdout}`);
+    });
+
+    check("c111/mutate-literal-string-and-bool-fields", () => {
+      const mProj = writeProj(join(work, "c111_mut_lit"), {
+        "src/ML.tt": `module ML\nlevel L3\nrealm shared\npub struct R { a: Int, b: Text, c: Bool }\npub fn mk(x: Int) -> R\n  requires x >= 0\n  requires x < 10\n  ensures match outcome { Ok(r) => r.a == x + 1, Fail(_) => false }\n= R { a: x + 1, b: "k", c: true }\n`,
+      });
+      const mr = runBin(binPath, ["mutate-spec", "--json", mProj]);
+      const mj = parseJson<MutateJson>(mr, "c111/mut-lit");
+      assert(mr.status === 1 && mj.survived >= 2 && mj.killRatePct < 100, `literal b/c fields must survive mutation: ${mr.stdout}`);
+    });
+
+    sectionMs.commit111 = Math.round(performance.now() - s9);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

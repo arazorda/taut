@@ -840,6 +840,162 @@ pub fn clone_encoded_type_info(info: EncodedTypeInfo) -> EncodedTypeInfo {
     }
 }
 
+pub fn ty_contains_tyvar(tenv: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, depth: u32) -> bool {
+    if depth > 16u32 { return true }
+    match tenv.pool.kind(ty) {
+        taut_typecheck.TypeKind.TypeVar { .. } => true,
+        taut_typecheck.TypeKind.Array { elem } => ty_contains_tyvar(tenv, elem, depth + 1u32),
+        taut_typecheck.TypeKind.ArrayBuilder { elem, .. } => ty_contains_tyvar(tenv, elem, depth + 1u32),
+        taut_typecheck.TypeKind.Secret { inner } => ty_contains_tyvar(tenv, inner, depth + 1u32),
+        taut_typecheck.TypeKind.Schema { inner, .. } => ty_contains_tyvar(tenv, inner, depth + 1u32),
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if ty_contains_tyvar(tenv, tenv.pool.id_at(elems, i), depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_typecheck.TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                if ty_contains_tyvar(tenv, tenv.pool.field_at(fields, i).ty, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_typecheck.TypeKind.Struct { args, .. }
+        | taut_typecheck.TypeKind.Adt { args, .. }
+        | taut_typecheck.TypeKind.Opaque { args, .. } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_contains_tyvar(tenv, tenv.pool.id_at(args, i), depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+pub fn subst_ty_params_pool(
+    mut pool: taut_typecheck.TypePool,
+    fty: taut_typecheck.TypeId,
+    type_params: [str],
+    args: taut_typecheck.TyRange,
+    depth: u32,
+) -> (taut_typecheck.TypeId, bool) {
+    if depth > 12u32 { return (fty, true) }
+    if args.len == 0u32 || type_params.len() == 0u64 {
+        return (fty, false)
+    }
+    match pool.kind(fty) {
+        taut_typecheck.TypeKind.TypeVar { id, .. } => {
+            let vn = pool.var_name(id)
+            let pi: u64 = 0u64
+            while pi < type_params.len() && pi.to_u32() < args.len {
+                if type_params[pi] == vn {
+                    return (pool.id_at(args, pi.to_u32()), false)
+                }
+                pi = pi + 1u64
+            }
+            (fty, false)
+        },
+        taut_typecheck.TypeKind.Array { elem } => {
+            let (ne, capped) = subst_ty_params_pool(mut pool, elem, type_params, args, depth + 1u32)
+            if ne.raw == elem.raw { (fty, capped) } else { (pool.mk_array(ne), capped) }
+        },
+        taut_typecheck.TypeKind.ArrayBuilder { elem, reg } => {
+            let (ne, capped) = subst_ty_params_pool(mut pool, elem, type_params, args, depth + 1u32)
+            if ne.raw == elem.raw { (fty, capped) } else { (pool.mk_array_builder(ne, reg), capped) }
+        },
+        taut_typecheck.TypeKind.Secret { inner } => {
+            let (ni, capped) = subst_ty_params_pool(mut pool, inner, type_params, args, depth + 1u32)
+            if ni.raw == inner.raw { (fty, capped) } else { (pool.mk_secret(ni), capped) }
+        },
+        taut_typecheck.TypeKind.Schema { inner, rd, re } => {
+            let (ni, capped) = subst_ty_params_pool(mut pool, inner, type_params, args, depth + 1u32)
+            if ni.raw == inner.raw { (fty, capped) } else { (pool.mk_schema(ni, rd, re), capped) }
+        },
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            let next: Vec<taut_typecheck.TypeId> = Vec.with_capacity(elems.len.to_u64())
+            let changed = false
+            let any_cap = false
+            let i: u32 = 0u32
+            while i < elems.len {
+                let et = pool.id_at(elems, i)
+                let (nt, c) = subst_ty_params_pool(mut pool, et, type_params, args, depth + 1u32)
+                if c { any_cap = true }
+                if nt.raw != et.raw { changed = true }
+                next.push(nt)
+                i = i + 1u32
+            }
+            if !changed { (fty, any_cap) } else { (pool.mk_tuple(next.view_of()), any_cap) }
+        },
+        taut_typecheck.TypeKind.Record { fields } => {
+            let next: Vec<taut_typecheck.FieldEntry> = Vec.with_capacity(fields.len.to_u64())
+            let changed = false
+            let any_cap = false
+            let i: u32 = 0u32
+            while i < fields.len {
+                let fe = pool.field_at(fields, i)
+                let (nt, c) = subst_ty_params_pool(mut pool, fe.ty, type_params, args, depth + 1u32)
+                if c { any_cap = true }
+                if nt.raw != fe.ty.raw { changed = true }
+                next.push(taut_typecheck.FieldEntry { name: fe.name, ty: nt })
+                i = i + 1u32
+            }
+            if !changed { (fty, any_cap) } else { (pool.mk_record(next.view_of()), any_cap) }
+        },
+        taut_typecheck.TypeKind.Struct { def, args: sargs } => {
+            let next: Vec<taut_typecheck.TypeId> = Vec.with_capacity(sargs.len.to_u64())
+            let changed = false
+            let any_cap = false
+            let i: u32 = 0u32
+            while i < sargs.len {
+                let at = pool.id_at(sargs, i)
+                let (nt, c) = subst_ty_params_pool(mut pool, at, type_params, args, depth + 1u32)
+                if c { any_cap = true }
+                if nt.raw != at.raw { changed = true }
+                next.push(nt)
+                i = i + 1u32
+            }
+            if !changed { (fty, any_cap) } else { (pool.mk_struct(def, next.view_of()), any_cap) }
+        },
+        taut_typecheck.TypeKind.Adt { def, args: aargs, is_open } => {
+            let next: Vec<taut_typecheck.TypeId> = Vec.with_capacity(aargs.len.to_u64())
+            let changed = false
+            let any_cap = false
+            let i: u32 = 0u32
+            while i < aargs.len {
+                let at = pool.id_at(aargs, i)
+                let (nt, c) = subst_ty_params_pool(mut pool, at, type_params, args, depth + 1u32)
+                if c { any_cap = true }
+                if nt.raw != at.raw { changed = true }
+                next.push(nt)
+                i = i + 1u32
+            }
+            if !changed { (fty, any_cap) } else { (pool.mk_adt(def, next.view_of(), is_open), any_cap) }
+        },
+        taut_typecheck.TypeKind.Opaque { def, args: oargs } => {
+            let next: Vec<taut_typecheck.TypeId> = Vec.with_capacity(oargs.len.to_u64())
+            let changed = false
+            let any_cap = false
+            let i: u32 = 0u32
+            while i < oargs.len {
+                let at = pool.id_at(oargs, i)
+                let (nt, c) = subst_ty_params_pool(mut pool, at, type_params, args, depth + 1u32)
+                if c { any_cap = true }
+                if nt.raw != at.raw { changed = true }
+                next.push(nt)
+                i = i + 1u32
+            }
+            if !changed { (fty, any_cap) } else { (pool.mk_opaque(def, next.view_of()), any_cap) }
+        },
+        _ => (fty, false),
+    }
+}
+
 priv fn subst_direct_ty_param(
     tenv: taut_typecheck.TypeEnv,
     fty: taut_typecheck.TypeId,

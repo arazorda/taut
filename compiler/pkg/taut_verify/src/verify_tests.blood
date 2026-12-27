@@ -2520,3 +2520,146 @@ pub fn make_mixed(x: Int, y: Text, z: Bool) -> Mixed
         assert sl_muts.len() >= 1u64
     }
 }
+
+test "verify_c111_all_six_soundness_fixes" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let opts = VerifyOptions.default()
+
+        // 1 & 2. `Array(Opt(Small))` through `if/else`, nested generic `Box(Small)`/`Nested(Small)`, and generic `idr`!
+        let gen_src = r#"module C111.Generic
+level L3
+realm shared
+pub domain Small = Int in 0..=10
+pub type Opt(a) =
+  | Some { v: a }
+  | None
+pub struct Box(a) { items: Array(a) }
+pub struct Nested(a) { o: Opt(a) }
+pub fn arr_opt_bad(b: Bool, x: Small) -> Array(Opt(Small))
+= if b { [Opt.Some { v: x + 1 }] } else { [Opt.None] }
+pub fn box_bad(x: Small) -> Box(Small)
+= Box { items: [x + 1] }
+pub fn nested_bad(x: Small) -> Nested(Small)
+= Nested { o: Opt.Some { v: x + 1 } }
+pub fn idr(x: a, n: Int) -> a
+  requires n >= 0
+= x
+pub fn idr_bad(x: Small) -> Small
+= idr(x: x + 1, n: 3)
+"#
+        let r_gen = verify_source("src/C111/Generic.tt", gen_src, opts)?
+        assert !r_gen.all_proved
+        assert r_gen.functions.len() == 5u64
+        assert !(test_fn_status(r_gen.functions.view_of(), "arr_opt_bad") is EvidenceStatus.Proved)
+        assert !(test_fn_status(r_gen.functions.view_of(), "box_bad") is EvidenceStatus.Proved)
+        assert !(test_fn_status(r_gen.functions.view_of(), "nested_bad") is EvidenceStatus.Proved)
+        assert !(test_fn_status(r_gen.functions.view_of(), "idr_bad") is EvidenceStatus.Proved)
+
+        // 3. `foreign fn` calls are effectful (fresh symbol, never `f(x) == f(x)`) and taint caller as `ProvedModulo`!
+        let ffi_src = r#"module C111.FfiEff
+level L3
+realm server
+pub cap RndCap in realm server
+foreign npm "rnd" as Rnd
+foreign fn Rnd.next(x: Int) -> Int access read idempotent false uses { RndCap }
+pub fn same_rnd(x: Int) -> Bool
+  uses { RndCap, NonIdempotent }
+  ensures match outcome { Ok(r) => r, Fail(_) => false }
+= Rnd.next(x: x) == Rnd.next(x: x)
+pub fn use_rnd(x: Int) -> Int
+  uses { RndCap, NonIdempotent }
+= Rnd.next(x: x)
+"#
+        let r_ffi = verify_source("src/C111/FfiEff.tt", ffi_src, opts)?
+        assert !r_ffi.all_proved
+        assert r_ffi.functions.len() == 2u64
+        assert !(test_fn_status(r_ffi.functions.view_of(), "same_rnd") is EvidenceStatus.Proved)
+        assert !(test_fn_status(r_ffi.functions.view_of(), "use_rnd") is EvidenceStatus.Proved)
+
+        // 4. Remaining `check_subexpr_fail` sites: `Array.len`, `Text.is_empty`, `Array.fold`, tuple fast-path!
+        let sub_src = r#"module C111.SubFail
+level L3
+realm shared
+import Core.Array
+import Core.Text
+pub error E = | Boom
+pub fn hide_len() -> Int fails E
+  ensures match outcome { Ok(r) => r == 1, Fail(_) => false }
+= {
+  let _ = Array.len([fail Boom])
+  1
+}
+pub fn hide_empty(b: Bool) -> Int fails E
+  ensures match outcome { Ok(r) => r == 1, Fail(_) => false }
+= {
+  let _ = Text.is_empty(if b { fail Boom } else { "" })
+  1
+}
+pub fn hide_fold() -> Int fails E
+  ensures match outcome { Ok(_) => true, Fail(_) => false }
+= Array.fold([1, 2], init: fail Boom, step: fn(acc, el) => acc + el)
+pub fn hide_tup() -> (Int, Int) fails E
+  ensures match outcome { Ok(_) => true, Fail(_) => false }
+= (fail Boom, 1)
+"#
+        let r_sub = verify_source("src/C111/SubFail.tt", sub_src, opts)?
+        assert !r_sub.all_proved
+        assert r_sub.functions.len() == 4u64
+        assert !(test_fn_status(r_sub.functions.view_of(), "hide_len") is EvidenceStatus.Proved)
+        assert !(test_fn_status(r_sub.functions.view_of(), "hide_empty") is EvidenceStatus.Proved)
+        assert !(test_fn_status(r_sub.functions.view_of(), "hide_fold") is EvidenceStatus.Proved)
+        assert !(test_fn_status(r_sub.functions.view_of(), "hide_tup") is EvidenceStatus.Proved)
+
+        // 5a. `TopDecl.Machine` `init`/`update` return narrowing (`state: Small`, returning `99`)!
+        let m_nar = r#"module C111.MachNar
+level L3
+realm shared
+pub domain Small = Int in 0..=10
+pub type Msg = | Ping
+pub export machine M {
+  state: Small,
+  msg: Msg,
+  cmd: Msg,
+  init: 99,
+  update: fn(s: Small, m: Msg) => (99, []),
+}
+"#
+        let r_mn = verify_source("src/C111/MachNar.tt", m_nar, opts)?
+        assert !r_mn.all_proved
+
+        // 5b. `TopDecl.Machine` calling `foreign fn` fails bare `Proved`!
+        let m_ffi = r#"module C111.MachFfi
+level L3
+realm server
+pub cap RndCap in realm server
+foreign npm "rnd" as Rnd
+foreign fn Rnd.next(x: Int) -> Int access read idempotent false uses { RndCap }
+pub type Msg = | Ping
+pub export machine M {
+  state: Int,
+  msg: Msg,
+  cmd: Msg,
+  init: Rnd.next(x: 1),
+  update: fn(s: Int, m: Msg) => (s, []),
+}
+"#
+        let r_mf = verify_source("src/C111/MachFfi.tt", m_ffi, opts)?
+        assert !r_mf.all_proved
+
+        // 6. `mutate.blood` literal record/struct field mutations (`b: "k"` -> `""`, `c: true` -> `false`)!
+        let mut_lit = r#"module C111.MutLit
+level L3
+realm shared
+pub struct S { a: Int, b: Text, c: Bool }
+pub fn mk(x: Int) -> S
+  requires x >= 0
+  requires x <= 10
+  ensures match outcome { Ok(r) => r.a == x + 1, Fail(_) => false }
+= S { a: x + 1, b: "k", c: true }
+"#
+        let mrep = mutate_spec_source("src/C111/MutLit.tt", mut_lit, opts, 20u64)?
+        assert mrep.total >= 2u64
+        assert mrep.survived >= 2u64
+        assert mrep.kill_rate_pct < 100u64
+    }
+}

@@ -1,6 +1,6 @@
 # Taut Phase 2 Exit-Gate Report (`tautc` Native Blood L2/L3 Verifier, Machine Export & Governance CLI)
 
-> **Status:** **PASS — 54/54 exit-gate steps green (`45/45` Phase 1 + `9/9` Phase 2, `261.9 s` total) — Release Candidate (Commit 110)**
+> **Status:** **PASS — 54/54 exit-gate steps green (`45/45` Phase 1 + `9/9` Phase 2, `263.8 s` total) — Release Candidate (Commit 111)**
 > **Commit Series:**
 > - **Commit 104 (`8b9a764`):** `taut_verify` SMT-LIB2 / persistent Z3 / Octagon DBM foundation + Phase 2 syntax & L2/L3 static checks (`taut_typecheck/src/l2_checks.blood`)
 > - **Commit 105 (`16fc774`):** Native VIR & Z3/Octagon VC generator (`vir.blood`, `vcgen.blood` — 3 Phase 0B cores bare `Proved` L3), `pub export machine` ESM + `.d.ts` (`emit_machine.blood`, `checkout_machine.tt`, `diff_machine.ts`), and Phase 1 §7 backlog cleanups
@@ -8,7 +8,8 @@
 > - **Commit 107 (`a863c46`):** Import-alias disambiguation (`resolve_callee_fn`), `Adv.Term` replay divergence guard, `diff_verify.ts`, `run_phase2_gate.ts`, Phase 1 L2/L3 suite adaptations, and `PHASE2_REPORT.md`
 > - **Commit 108 (`16acbaa`):** External freeze-audit hardening (fail-closed VCGen, canonical-type `SmtTypeEncoder` keys, Tarjan SCC mutual-recursion `decreases` + project-wide replay guard, transitive `ProvedModulo` + two-phase lemma soundness, `Decimal`/`Int32`/`WrapInt32` numerics, full narrowing incl. `bad_tup` + Z3 inhabitation + `ContractWD`, `ForeignFnDecl` `foreign_clauses` fix, `machine`/private-helper/waiver `audit_diff`, multi-occurrence `mutate-spec`, escaping recursive-`Tot` lambda check, ghost `use_lemma` erasure, `emit_machine` / `dts` fixes, `--ci` codegen cache bypass, and PID-scoped zombie `z3` checks)
 > - **Commit 109 (`9df9c74`):** Final Phase 2 soundness & completeness closure (uniform `is_fail`/`may_fail` propagation, negated literals & fail-closed dynamic rounding / `sum_by` callbacks, defining-module-scoped lookups, `Domain` & ADT payload invariants + recursive narrowing + `prefix_sum_by` bounds, contract-recursion SCCs + `taut_interp` call-depth cap, `TopDecl.Machine` verification + full FFI package/signature + transitive `body_deps_hash` lockfile/audit_diff, lexer-aware compact `mutate.blood`, imported recursive-`Tot` lambda check, `dts.blood` primitive `Readonly` fix, and `tautc lock` error exit)
-> - **Commit 110 (this commit):** Structural fail-closed closure (centralized `check_subexpr_fail` & `wrap_outcome == false` nested `if/else`, exhaustive `PatKind.StrLit`, user-before-Core builtin resolution, `sym_exec_inv_expr` `mod_idx`/`all_reports` swap, full `resolve_syntax_ty_opt` + quantifier-free `emit_array_ty_check_d` + `TypeKind.Adt` narrowing + generic `Struct`/`Adt` type-arg substitution in `vir.blood`, `TopDecl.Machine` lambdas + `TopDecl.Let` initializers + module failure downgrade + `mod_evidence_tag` `!mrep.all_proved`, non-circular `Domain` WD + named `spec fn` `sum_by`/`prefix_sum_by` callback WD, transitive `machine_fn_target_hash` / `TopDecl.Let` / `TopDecl.Assume` body lockfile & public-fn `L2 -> L3` `audit_diff`, `TypeRejected`-excluded `mutate.blood` with unspaced `b:y` & single-line bodies, `dts.blood` `TypeKind.Opaque` unwrap, and `eval.blood` zero-stmt `CoreExpr.Block` O(1) unwrap enabling `deep(60) == 60`) *(cache version bumped to `COMPILER_CACHE_VERSION = "tautc-phase2-c110"` by `@git-keeper` at commit time)*
+> - **Commit 110 (`d7c2ac2`):** Structural fail-closed closure (centralized `check_subexpr_fail` & `wrap_outcome == false` nested `if/else`, exhaustive `PatKind.StrLit`, user-before-Core builtin resolution, `sym_exec_inv_expr` `mod_idx`/`all_reports` swap, full `resolve_syntax_ty_opt` + quantifier-free `emit_array_ty_check_d` + `TypeKind.Adt` narrowing + generic `Struct`/`Adt` type-arg substitution in `vir.blood`, `TopDecl.Machine` lambdas + `TopDecl.Let` initializers + module failure downgrade + `mod_evidence_tag` `!mrep.all_proved`, non-circular `Domain` WD + named `spec fn` `sum_by`/`prefix_sum_by` callback WD, transitive `machine_fn_target_hash` / `TopDecl.Let` / `TopDecl.Assume` body lockfile & public-fn `L2 -> L3` `audit_diff`, `TypeRejected`-excluded `mutate.blood` with unspaced `b:y` & single-line bodies, `dts.blood` `TypeKind.Opaque` unwrap, and `eval.blood` zero-stmt `CoreExpr.Block` O(1) unwrap enabling `deep(60) == 60`)
+> - **Commit 111 (this commit):** Final 6 surgical soundness fixes (fail-closed depth caps in `emit_ty_check_vcs_d`/`emit_array_ty_check_d`/`TypeKind.Adt` with depth-free `Outcome` unwrap, recursive `subst_ty_params_pool` + call-site `lookup_call_inst_params` instantiation, effectful `foreign fn` fresh symbols + `ProvedModulo` tainting, remaining `check_subexpr_fail` sites in `sym_exec_fold`/`sym_exec_call_builtin`/`ExprKind.Tuple` fast-paths, `TopDecl.Machine` `init`/`update` return narrowing + `assumed_deps`/`unverified_deps` checks, and `mutate.blood` literal string/bool field mutations) *(cache version bumped to `COMPILER_CACHE_VERSION = "tautc-phase2-c111"` by `@git-keeper` at commit time)*
 > **Toolchain:** `blood 0.0.22` · `Z3 5.5.0 - 64 bit` · `darwin/arm64` · `bun 1.4.5` (JSC) · `node v26.15.1` (V8)
 > **Runner:** `bun run test:phase2` (`package.json` → `compiler/tests/run_phase2_gate.ts`, automatic temp binary & scratch cleanup)
 > **Frozen Baseline:** `compiler/PHASE1_REPORT.md` (Commit 103, `a6b01b5`) and `phase0/` untouched.
@@ -42,37 +43,37 @@ Phase 2 adds full native L2/L3 formal verification, reactive headless state-mach
 | Gate | Command / Metric | Measured Result | Target | Status |
 |---|---|---|---|---|
 | Static check | `blood check --all-errors` | `ok: check` | 0 errors | PASS |
-| Unit tests | `blood test` (incl. `29/29` `taut_verify`, `4/4` `taut_interp`) | **`100/100 passed`** (`0` fail/skip/refused) | 100% pass | PASS |
-| ASan | `blood test --asan` | **`100/100 passed`** (`0` leaks/ASan issues) | 0 ASan issues | PASS |
-| UBSan | `blood test --ubsan` | **`100/100 passed`** (`0` UB) | 0 UBSan issues | PASS |
-| Release binary size | `blood build --release --opt 3 --lto thin taut_driver.main` | **`6.29 MiB`** (`<= 8 MiB`) | `<= 8 MiB` | PASS |
+| Unit tests | `blood test` (incl. `30/30` `taut_verify`, `4/4` `taut_interp`) | **`101/101 passed`** (`0` fail/skip/refused) | 100% pass | PASS |
+| ASan | `blood test --asan` | **`101/101 passed`** (`0` leaks/ASan issues) | 0 ASan issues | PASS |
+| UBSan | `blood test --ubsan` | **`101/101 passed`** (`0` UB) | 0 UBSan issues | PASS |
+| Release binary size | `blood build --release --opt 3 --lto thin taut_driver.main` | **`6.33 MiB`** (`<= 8 MiB`) | `<= 8 MiB` | PASS |
 | Dynamic linkage | `otool -L` | `/usr/lib/libSystem.B.dylib` only | libc-only | PASS |
-| Build time / RSS | `run_phase2_gate.ts` release build | **`493 ms`**, **`peakRSS = 294.4 MiB`** | measured | PASS |
+| Build time / RSS | `run_phase2_gate.ts` release build | **`494 ms`**, **`peakRSS = 296.9 MiB`** | measured | PASS |
 | Zombie Z3 check | PID-scoped descendant check (`ps -eo pid,ppid,comm`) | **`0` zombie processes** | `0` | PASS |
-| Bun benchmarks (`JSC`) | `bench_js_v1.ts` (6/6) | **`peak = 1.93x`** (`ledger(f): 1.19x`, `inventory(f): 1.87x`, `invoice(f): 1.22x`, `ledger(i): 1.93x`, `inventory(i): 1.28x`, `invoice(i): 1.40x`) | `<= 2.00x` | PASS |
-| Node benchmarks (`V8`) | `bench_js_v1.ts` (6/6) | **`peak = 1.92x`** (`ledger(f): 1.34x`, `inventory(f): 1.61x`, `invoice(f): 1.32x`, `ledger(i): 1.45x`, `inventory(i): 1.90x`, `invoice(i): 1.92x`) | `<= 2.00x` | PASS |
+| Bun benchmarks (`JSC`) | `bench_js_v1.ts` (6/6) | **`peak = 1.96x`** (`ledger(f): 1.20x`, `inventory(f): 1.88x`, `invoice(f): 1.23x`, `ledger(i): 1.96x`, `inventory(i): 1.25x`, `invoice(i): 1.26x`) | `<= 2.00x` | PASS |
+| Node benchmarks (`V8`) | `bench_js_v1.ts` (6/6) | **`peak = 1.91x`** (`ledger(f): 1.34x`, `inventory(f): 1.57x`, `invoice(f): 1.28x`, `ledger(i): 1.44x`, `inventory(i): 1.91x`, `invoice(i): 1.90x`) | `<= 2.00x` | PASS |
 
 ---
 
-## 3. Master Phase 2 Exit Gate (`bun run test:phase2` — `54/54` Steps, `261.9 s`)
+## 3. Master Phase 2 Exit Gate (`bun run test:phase2` — `54/54` Steps, `263.8 s`)
 
 ### 3.1 Phase 2 Verification & Machine Steps (`9/9` PASS)
 
 | Step | Runtime / Mode | Measured Result | Status |
 |---|---|---|---|
-| `diff_verify.ts` (incl. §6 c108, §7 c109, §8 c110) | Bun 1.4.5 (JSC) | `PASS` (`74/74`), `zombieZ3: 0` (`10,684 ms`) | PASS |
-| `diff_verify.ts` (incl. §6 c108, §7 c109, §8 c110) | Node v26.15.1 (V8) | `PASS` (`74/74`), `zombieZ3: 0` (`10,748 ms`) | PASS |
-| `diff_machine.ts` | Bun 1.4.5 (JSC) | `PASS`, `tscStrict = OK` (`1,631 ms`) | PASS |
-| `diff_machine.ts` | Node v26.15.1 (V8) | `PASS`, `tscStrict = OK` (`1,676 ms`) | PASS |
+| `diff_verify.ts` (incl. §6 c108, §7 c109, §8 c110, §9 c111) | Bun 1.4.5 (JSC) | `PASS` (`78/78`), `zombieZ3: 0` (`10,774 ms`) | PASS |
+| `diff_verify.ts` (incl. §6 c108, §7 c109, §8 c110, §9 c111) | Node v26.15.1 (V8) | `PASS` (`78/78`), `zombieZ3: 0` (`10,881 ms`) | PASS |
+| `diff_machine.ts` | Bun 1.4.5 (JSC) | `PASS`, `tscStrict = OK` (`1,630 ms`) | PASS |
+| `diff_machine.ts` | Node v26.15.1 (V8) | `PASS`, `tscStrict = OK` (`1,660 ms`) | PASS |
 | `build --js --verified --ci` | `ledger.tt` (`Billing.Ledger`) | `PASS` (`67 ms`, `node import OK`) | PASS |
-| `build --js --verified --ci` | `inventory.tt` (`Inventory.Reserve`) | `PASS` (`61 ms`, `node import OK`) | PASS |
-| `build --js --verified --ci` | `invoice.tt` (`Billing.Invoice`) | `PASS` (`148 ms`, `node import OK`) | PASS |
-| `build --js --verified --ci` | `checkout_machine.tt` (`Checkout.Machine`) | `PASS` (`691 ms`, `node import OK`) | PASS |
+| `build --js --verified --ci` | `inventory.tt` (`Inventory.Reserve`) | `PASS` (`60 ms`, `node import OK`) | PASS |
+| `build --js --verified --ci` | `invoice.tt` (`Billing.Invoice`) | `PASS` (`149 ms`, `node import OK`) | PASS |
+| `build --js --verified --ci` | `checkout_machine.tt` (`Checkout.Machine`) | `PASS` (`678 ms`, `node import OK`) | PASS |
 | Zombie `z3` check | PID-scoped runner tree (`ps -eo pid,ppid,comm`) | `PASS` (`0`) | PASS |
 
 ### 3.2 Phase 1 Regression Steps (`45/45` PASS, Dual-Runtime Bun & Node)
 
-- `diff_numerics.ts`, `diff_syntax.ts`, `diff_resolve.ts`, `diff_typecheck_decls.ts`, `diff_typecheck.ts`, `diff_corpus.ts`, `diff_opus_probes.ts`, `diff_l1_trust.ts`, `diff_eval.ts` (`818`), `diff_js_core.ts`, `diff_js_boundary.ts`, `diff_gate2_probes.ts` (`1,328`), `diff_matrix.ts` (`2,506`), `fuzz_typecheck.ts` (`4` seeds, `0` uns/`0` fr/`0` cr), `fuzz_codegen.ts` (`500`, `0` disc) & `--no-specs` (`447`, `0` disc), `diff_cache.ts` (warm `1 ms`, body `3 ms`), `diff_audit_cli.ts`, plus `blood check --all-errors`, `blood test`/`--asan`/`--ubsan` (`100/100`), release build (`6.29 MiB` libc-only), and `bench_js_v1.ts` (`12/12 <= 2.00x`).
+- `diff_numerics.ts`, `diff_syntax.ts`, `diff_resolve.ts`, `diff_typecheck_decls.ts`, `diff_typecheck.ts`, `diff_corpus.ts`, `diff_opus_probes.ts`, `diff_l1_trust.ts`, `diff_eval.ts` (`818`), `diff_js_core.ts`, `diff_js_boundary.ts`, `diff_gate2_probes.ts` (`1,328`), `diff_matrix.ts` (`2,506`), `fuzz_typecheck.ts` (`4` seeds, `0` uns/`0` fr/`0` cr), `fuzz_codegen.ts` (`500`, `0` disc) & `--no-specs` (`447`, `0` disc), `diff_cache.ts` (warm `1 ms`, body `3 ms`), `diff_audit_cli.ts`, plus `blood check --all-errors`, `blood test`/`--asan`/`--ubsan` (`101/101`), release build (`6.33 MiB` libc-only), and `bench_js_v1.ts` (`12/12 <= 2.00x`).
 
 ---
 
@@ -86,7 +87,7 @@ Phase 2 adds full native L2/L3 formal verification, reactive headless state-mach
   - Differential match against frozen `phase0/0b-verify` on the 3 frozen cores (`Proved`, `Complete`).
   - All 4 cores pass under default (Octagon + Z3), `--z3-only` (`0` octagon discharges), and `--ci` (`0` octagon discharges, `0` cache hits).
 - [x] **Headless `Checkout.Machine` + React `useSyncExternalStore` + `tsc --noEmit --strict`**: `Object.is` snapshot stability, `WeakMap` subtree identity preservation, deep-frozen detached snapshots (hostile mutation throws `TypeError`), SSR `getServerSnapshot`, FIFO re-entrant dispatch, invalid/proto-polluted rejection, double-pay blocking, stale `(op_key, gen)` rejection, `Ambiguous` retry reusing exact `op_key` & `amount`.
-- [x] **Full Adversarial Verifier Suite (`diff_verify.ts` `74/74` on Bun & Node)**: `IntOverflow`, `DivByZero`, `ArrayBounds`, `ArrayMaxLen`, `DomainBound`, `Decimal` div-by-zero, `ContractWD` (`1/x - 1/x`), `MissingDecreases` (direct & mutual), non-decreasing `Decreases` (`Adv.Term`, replay divergence guard), `NegativeRecursion`, `RecursiveFnAsValueForbidden`, circular `spec fn`/`proof fn`/`proof law`, `Vacuous`, unreachable `Ok`, `Underdetermined` `@complete` (and `unspecified` waivers), `ModularSpecGap` concrete `taut_interp` replay, and transitive `ProvedModulo` taint (cold & warm `verify` and `build --js --verified` refuse `ProvedModulo`).
+- [x] **Full Adversarial Verifier Suite (`diff_verify.ts` `78/78` on Bun & Node)**: `IntOverflow`, `DivByZero`, `ArrayBounds`, `ArrayMaxLen`, `DomainBound`, `Decimal` div-by-zero, `ContractWD` (`1/x - 1/x`), `MissingDecreases` (direct & mutual), non-decreasing `Decreases` (`Adv.Term`, replay divergence guard), `NegativeRecursion`, `RecursiveFnAsValueForbidden`, circular `spec fn`/`proof fn`/`proof law`, `Vacuous`, unreachable `Ok`, `Underdetermined` `@complete` (and `unspecified` waivers), `ModularSpecGap` concrete `taut_interp` replay, and transitive `ProvedModulo` taint (cold & warm `verify` and `build --js --verified` refuse `ProvedModulo`).
 - [x] **Contract Lockfile (`tautc lock`)**: deterministic round-trip, `--check` match/drift/malformed JSON rejection (`parse_lockfile_checked`), private helper `uses` non-churn, complete hashing of `domains`, `structs`, `opaques`, `adts`, `errors`, `machines`, `invariants`, `ffi_approvals`, `is_remote`, `unchecked_export`.
 - [x] **Strict `Equivalent`-only Z3 Semantic Diff (`tautc audit --diff --z3`)**: `AUTO-APPROVED` on single- & multi-module equivalent refactors; `BLOCKED` on `DomainWidened`, `Weakened`, `Strengthened`, `UnderdeterminedBodyChange`, `RealmWidened`, `LevelDowngraded`, `EvidenceDowngraded`, `TrustIncreased`, `TypesChanged`, `InvariantChanged`, `FunctionAdded`, `FunctionRemoved` (lowering `old` strictly under `old_tc.env` and `new` strictly under `new_tc.env`).
 - [x] **Mutation Testing (`tautc mutate-spec`)**: `ledger.tt` & `inventory.tt` `100%` kill rate (`exit 0`), weak-spec survivor (`exit 1`), broken or unproved baseline `0/0` (`exit 1`, never fake `100%`), multi-module `mutate_spec_project`.
@@ -144,4 +145,16 @@ Because Phase 2 enforces `MissingDecreases` and `RecursiveFnAsValueForbidden` on
 - **Scoping & narrowing (`vcgen.blood`, `vir.blood`):** resolved user callees BEFORE Core builtin matching (unless `Core.` prefixed) so `Lib.Array.len` is never hijacked; fixed `sym_exec_inv_expr` to swap `ctx.mod_idx` and index `all_reports[def_mod_idx]`; extended `resolve_syntax_ty_opt` to `Array`, `Tuple`, `Record`, and generic `Opaque`/`Struct`/`Adt` (explicit `let` annotation resolving to `None` fails closed); added quantifier-free `emit_array_ty_check_d` (walking `store` chains, unwrapping `Outcome_ok_val(Outcome_ok(...))`, skipping exact-type `Sym`/non-`Outcome` field accessors via `is_known_exact_ty_expr`), `TypeKind.Adt` guarded payload narrowing, and `subst_direct_ty_param` for generic `Struct`/`Adt` payload fields in `vir.blood`.
 - **Module-level verification & WD (`vcgen.blood`, `verify_cli.blood`):** `TopDecl.Machine` binds lambda params with invariants and checks `has_unknown || cur_fn_uses_assume`; verifies `TopDecl.Let` initializers; downgrades `fn_reports[0].status` on module-level failure; `mod_evidence_tag` returns `EVIDENCE_REFUTED` immediately when `!mrep.all_proved` (blocking FP#7 cache poisoning); `TopDecl.Domain` checks `base_ty` + range bounds only before `ContractWD` on `dd.invariants` (no circular self-assumption); `Array.sum_by`/`prefix_sum_by` check named `spec fn` callback `requires` + body WD (or fail closed if unresolved).
 - **Lockfile, audit diff, mutation & JS/interp (`lockfile.blood`, `audit_diff.blood`, `mutate.blood`, `dts.blood`, `eval.blood`):** transitive `machine_fn_target_hash` helper closure (`(start)`, `fn => priv_upd(...)`); `TopDecl.Let` & full `TopDecl.Assume` body hashing + 0-pub-fn `assumes` diff; public-fn `L2 -> L3` upgrade blocked; `TypeRejected` excluded from `mutate.blood` `total`/`killed`/`kill_rate_pct` with unspaced `b:y`, `0`/`""`/`false` variants, and single-line fn bodies; `dts_is_primitive_or_branded` unwraps `TypeKind.Opaque` (primitive/branded opaque states omit `Readonly<...>`); `eval.blood` unwraps zero-stmt `CoreExpr.Block` in O(1) (`deep(60) == 60`, `4/4` `taut_interp` normal/ASan/UBSan).
-- **Pending Commit 110 Hygiene Note:** `@git-keeper` will bump `COMPILER_CACHE_VERSION` from `"tautc-phase2-c109"` to `"tautc-phase2-c110"` in `compiler/pkg/taut_cache/src/fingerprints.blood` and `compiler/pkg/taut_cache/src/cache_tests.blood` when committing Commit 110, then re-run `blood check --all-errors` and `blood test` (`100/100`).
+- **Commit 110 Hygiene Note:** `@git-keeper` bumped `COMPILER_CACHE_VERSION` to `"tautc-phase2-c110"` in `d7c2ac2`.
+
+---
+
+## 9. Commit 111 Final 6 Surgical Soundness Fixes
+
+- **Fail-closed depth caps (`vcgen.blood`):** raised `emit_ty_check_vcs_d` & `emit_array_ty_check_d` caps to `depth > 12u32` and `TypeKind.Adt` cap to `depth <= 8u32` — all set `ctx.has_unknown = true` when exceeded (never silent return); unwrapping `Outcome_ok_val(Outcome_ok(...))` in `emit_array_ty_check_d` no longer burns depth.
+- **Recursive generic `TypeVar` substitution (`vir.blood`, `vcgen.blood`):** added `ty_contains_tyvar` and recursive `subst_ty_params_pool` across `Array`, `ArrayBuilder`, `Secret`, `Schema`, `Tuple`, `Record`, `Struct`, `Adt`, and `Opaque` (closing `Box(Small)` w/ `items: Array(a)` and `Nested(Small)` w/ `o: Opt(a)`); `sym_exec_user_fn_call` instantiates call-site parameter types via `TypeEnv.lookup_call_inst_params(ctx.tenv, ctx.mod_idx, expr_id)` and fails closed if any `TypeVar` remains (closing `idr(x: x + 1, n: 3)` returning `Small`).
+- **Effectful `foreign fn` calls (`vcgen.blood`):** added `is_foreign_fn_callee` + `sym_exec_foreign_fn_call` in `ExprKind.Call`/`Pipe` — evaluates all args with `check_subexpr_fail`, emits a fresh unconstrained symbol per call (never a deterministic UF, so `Rnd.next(x) == Rnd.next(x)` is NOT `true`), emits basic `emit_type_invariants`, and taints `ctx.assumed_deps` + `ctx.unverified_deps` (`ProvedModulo`, never bare `Proved`).
+- **Remaining `check_subexpr_fail` sites (`vcgen.blood`):** wired in `sym_exec_fold` (`arr_r`, `init_r`, `step_r`), all evaluated args of `sym_exec_call_builtin`, and both `ExprKind.Tuple` return fast-paths.
+- **`TopDecl.Machine` return narrowing & dep tainting (`vcgen.blood`):** captures `init_r`/`upd_r`, calls `check_subexpr_fail` and `emit_ty_check_vcs` against `mc_state_ty` (skipping bare `Fn` refs) and `(mc_state_ty, Array(mc_cmd_ty))`; fails module verification if `mctx`/`lctx` has `assumed_deps.len() > 0 || unverified_deps.len() > 0`.
+- **Literal record/struct field mutations (`mutate.blood`):** mutates literal string fields (`b: "k"` -> `b: ""`) and literal bool fields (`c: true` -> `c: false`, `c: false` -> `c: true`).
+- **Pending Commit 111 Hygiene Note:** `@git-keeper` will bump `COMPILER_CACHE_VERSION` from `"tautc-phase2-c110"` to `"tautc-phase2-c111"` in `compiler/pkg/taut_cache/src/fingerprints.blood` and `compiler/pkg/taut_cache/src/cache_tests.blood` when committing Commit 111, then re-run `blood check --all-errors` and `blood test` (`101/101`).
