@@ -840,10 +840,23 @@ priv fn emit_type_invariants(
             let len_e = smt_app1(mut ctx.enc.pool, len_acc, val)
             out.push(smt_in_range(mut ctx.enc.pool, len_e, 0i64, ARRAY_MAX_LEN))
         },
-        taut_typecheck.TypeKind.Struct { def, .. } => {
+        taut_typecheck.TypeKind.Struct { def, args } => {
             match ctx.tenv.struct_by_def.get_view(def.raw) {
                 Option.Some(si) => {
-                    let st = ctx.tenv.structs[si.to_owned().to_u64()]
+                    let st_mod_idx = ctx.tenv.structs[si.to_owned().to_u64()].mod_idx
+                    let st_name = ctx.tenv.structs[si.to_owned().to_u64()].name.clone()
+                    let st_tp: Vec<str> = Vec.with_capacity(ctx.tenv.structs[si.to_owned().to_u64()].type_params.len())
+                    let tpi: u64 = 0u64
+                    while tpi < ctx.tenv.structs[si.to_owned().to_u64()].type_params.len() {
+                        st_tp.push(ctx.tenv.structs[si.to_owned().to_u64()].type_params[tpi].clone())
+                        tpi = tpi + 1u64
+                    }
+                    let st_ft: Vec<taut_typecheck.TypeId> = Vec.with_capacity(ctx.tenv.structs[si.to_owned().to_u64()].field_types.len())
+                    let fti: u64 = 0u64
+                    while fti < ctx.tenv.structs[si.to_owned().to_u64()].field_types.len() {
+                        st_ft.push(ctx.tenv.structs[si.to_owned().to_u64()].field_types[fti])
+                        fti = fti + 1u64
+                    }
                     let info_idx = ctx.enc.info_idx(ctx.tenv, ty)
                     let info = clone_encoded_type_info(ctx.enc.infos[info_idx.to_u64()])
                     if info.ctors.len() > 0u64 {
@@ -851,11 +864,13 @@ priv fn emit_type_invariants(
                         let fi: u64 = 0u64
                         while fi < c.fields.len() {
                             let fval = smt_app1(mut ctx.enc.pool, c.fields[fi].accessor, val)
-                            emit_type_invariants(mut ctx, c.fields[fi].ty, fval, depth + 1u32, mut out)
+                            let raw_fty = if fi < st_ft.len() { st_ft[fi] } else { c.fields[fi].ty }
+                            let (sub_fty, _cap) = subst_ty_params_pool(mut ctx.tenv.pool, raw_fty, st_tp.view_of(), args, 0u32)
+                            emit_type_invariants(mut ctx, sub_fty, fval, depth + 1u32, mut out)
                             fi = fi + 1u64
                         }
                     }
-                    let invs = find_type_decl_invariants(ctx, 0u8, st.mod_idx, st.name)
+                    let invs = find_type_decl_invariants(ctx, 0u8, st_mod_idx, st_name)
                     if invs.len() > 0u64 {
                         let saved_in_c = ctx.in_contract
                         let saved_self = ctx.self_expr
@@ -918,6 +933,19 @@ priv fn emit_type_invariants(
                     }
                 }
             } else if depth <= 3u32 {
+                let adt_tp: Vec<str> = Vec.new()
+                let adt_idx_opt = ctx.tenv.adt_by_def.get_view(def.raw)
+                match adt_idx_opt {
+                    Option.Some(ai_v) => {
+                        let ai = ai_v.to_owned().to_u64()
+                        let tpi: u64 = 0u64
+                        while tpi < ctx.tenv.adts[ai].type_params.len() {
+                            adt_tp.push(ctx.tenv.adts[ai].type_params[tpi].clone())
+                            tpi = tpi + 1u64
+                        }
+                    },
+                    Option.None => {},
+                }
                 let info_idx = ctx.enc.info_idx(ctx.tenv, ty)
                 let info = clone_encoded_type_info(ctx.enc.infos[info_idx.to_u64()])
                 let ci: u64 = 0u64
@@ -928,7 +956,22 @@ priv fn emit_type_invariants(
                         let fi: u64 = 0u64
                         while fi < c.fields.len() {
                             let fval = smt_app1(mut ctx.enc.pool, c.fields[fi].accessor, val)
-                            emit_type_invariants(mut ctx, c.fields[fi].ty, fval, depth + 1u32, mut finvs)
+                            let raw_fty = match adt_idx_opt {
+                                Option.Some(ai_v) => {
+                                    let ai = ai_v.to_owned().to_u64()
+                                    if ci < ctx.tenv.adts[ai].variants.len() {
+                                        let vi = ctx.tenv.adts[ai].variants[ci]
+                                        if vi.is_record && fi < vi.field_types.len() {
+                                            vi.field_types[fi]
+                                        } else if vi.is_tuple && fi < vi.tuple_types.len() {
+                                            vi.tuple_types[fi]
+                                        } else { c.fields[fi].ty }
+                                    } else { c.fields[fi].ty }
+                                },
+                                Option.None => c.fields[fi].ty,
+                            }
+                            let (sub_fty, _cap) = subst_ty_params_pool(mut ctx.tenv.pool, raw_fty, adt_tp.view_of(), args, 0u32)
+                            emit_type_invariants(mut ctx, sub_fty, fval, depth + 1u32, mut finvs)
                             fi = fi + 1u64
                         }
                         if finvs.len() > 0u64 {
@@ -1396,20 +1439,38 @@ priv fn emit_ty_check_vcs(
     emit_ty_check_vcs_d(mut ctx, ty, val, span, label, 0u32)
 }
 
-priv fn is_known_exact_ty_expr(ctx: VcCtx, expected_ty: taut_typecheck.TypeId, val: SmtExpr) -> bool {
-    match ctx.enc.pool.nodes[val.raw.to_u64()] {
+priv fn same_canonical_ty(ctx: VcCtx, a: taut_typecheck.TypeId, b: taut_typecheck.TypeId) -> bool {
+    if a.raw == b.raw { return true }
+    match (ctx.tenv.pool.kind(a), ctx.tenv.pool.kind(b)) {
+        (taut_typecheck.TypeKind.Struct { .. }, taut_typecheck.TypeKind.Struct { .. })
+        | (taut_typecheck.TypeKind.Adt { .. }, taut_typecheck.TypeKind.Adt { .. })
+        | (taut_typecheck.TypeKind.Array { .. }, taut_typecheck.TypeKind.Array { .. })
+        | (taut_typecheck.TypeKind.Tuple { .. }, taut_typecheck.TypeKind.Tuple { .. }) => {
+            taut_typecheck.format_type(ctx.tenv.pool, ctx.tenv.interner, a) == taut_typecheck.format_type(ctx.tenv.pool, ctx.tenv.interner, b)
+        },
+        _ => false,
+    }
+}
+
+priv fn is_known_exact_ty_owner(ctx: VcCtx, owner_ii: u64, owner: SmtExpr, depth: u32) -> bool {
+    if depth > 8u32 { return false }
+    match ctx.enc.pool.nodes[owner.raw.to_u64()] {
         SmtNode.Sym { .. } => {
             let li: u64 = 0u64
             while li < ctx.locals.len() {
-                if ctx.locals[li].expr.raw == val.raw && ctx.locals[li].ty.raw == expected_ty.raw {
-                    return true
+                if ctx.locals[li].expr.raw == owner.raw {
+                    match ctx.enc.ty_map.get_view(ctx.locals[li].ty.raw) {
+                        Option.Some(lv) => return lv.to_owned().to_u64() == owner_ii,
+                        Option.None => return false,
+                    }
                 }
                 li = li + 1u64
             }
             false
         },
-        SmtNode.App { op, arg_len, .. } => {
+        SmtNode.App { op, arg_start, arg_len } => {
             if arg_len == 1u32 {
+                let inner_owner = ctx.enc.pool.expr_args[arg_start.to_u64()]
                 let ii: u64 = 0u64
                 while ii < ctx.enc.infos.len() {
                     let info = ctx.enc.infos[ii]
@@ -1419,8 +1480,57 @@ priv fn is_known_exact_ty_expr(ctx: VcCtx, expected_ty: taut_typecheck.TypeId, v
                             let c = info.ctors[ci]
                             let fi: u64 = 0u64
                             while fi < c.fields.len() {
-                                if c.fields[fi].accessor == op && c.fields[fi].ty.raw == expected_ty.raw {
-                                    return true
+                                if c.fields[fi].accessor == op {
+                                    match ctx.enc.ty_map.get_view(c.fields[fi].ty.raw) {
+                                        Option.Some(fv) => {
+                                            if fv.to_owned().to_u64() == owner_ii {
+                                                return is_known_exact_ty_owner(ctx, ii, inner_owner, depth + 1u32)
+                                            }
+                                        },
+                                        Option.None => {},
+                                    }
+                                    return false
+                                }
+                                fi = fi + 1u64
+                            }
+                            ci = ci + 1u64
+                        }
+                    }
+                    ii = ii + 1u64
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn is_known_exact_ty_expr(ctx: VcCtx, expected_ty: taut_typecheck.TypeId, val: SmtExpr) -> bool {
+    match ctx.enc.pool.nodes[val.raw.to_u64()] {
+        SmtNode.Sym { .. } => {
+            let li: u64 = 0u64
+            while li < ctx.locals.len() {
+                if ctx.locals[li].expr.raw == val.raw && same_canonical_ty(ctx, ctx.locals[li].ty, expected_ty) {
+                    return true
+                }
+                li = li + 1u64
+            }
+            false
+        },
+        SmtNode.App { op, arg_start, arg_len } => {
+            if arg_len == 1u32 {
+                let owner = ctx.enc.pool.expr_args[arg_start.to_u64()]
+                let ii: u64 = 0u64
+                while ii < ctx.enc.infos.len() {
+                    let info = ctx.enc.infos[ii]
+                    if !info.is_outcome {
+                        let ci: u64 = 0u64
+                        while ci < info.ctors.len() {
+                            let c = info.ctors[ci]
+                            let fi: u64 = 0u64
+                            while fi < c.fields.len() {
+                                if c.fields[fi].accessor == op && same_canonical_ty(ctx, c.fields[fi].ty, expected_ty) {
+                                    return is_known_exact_ty_owner(ctx, ii, owner, 0u32)
                                 }
                                 fi = fi + 1u64
                             }
@@ -1561,6 +1671,21 @@ priv fn emit_array_ty_check_d(
     restore_paths(mut ctx, pmark)
 }
 
+priv fn project_ctor_field(mut ctx: VcCtx, c: EncodedCtor, fi: u64, val: SmtExpr) -> SmtExpr {
+    let direct_opt: Option<SmtExpr> = match ctx.enc.pool.nodes[val.raw.to_u64()] {
+        SmtNode.App { op, arg_start, arg_len } => {
+            if op == c.smt_name && fi < arg_len.to_u64() {
+                Option.Some(ctx.enc.pool.expr_args[arg_start.to_u64() + fi])
+            } else { Option.None }
+        },
+        _ => Option.None,
+    }
+    match direct_opt {
+        Option.Some(d) => d,
+        Option.None => smt_app1(mut ctx.enc.pool, c.fields[fi].accessor, val),
+    }
+}
+
 priv fn emit_ty_check_vcs_d(
     mut ctx: VcCtx,
     ty: taut_typecheck.TypeId,
@@ -1571,6 +1696,64 @@ priv fn emit_ty_check_vcs_d(
 ) {
     if depth > 12u32 {
         ctx.has_unknown = true
+        return
+    }
+    // Unwrap `Outcome_ok_val(Outcome_ok(inner))` so exact-type local/param checks work on return values.
+    let (has_ok_u, inner_u) = match ctx.enc.pool.nodes[val.raw.to_u64()] {
+        SmtNode.App { op, arg_start, arg_len } => {
+            if arg_len == 1u32 {
+                let out_arg = ctx.enc.pool.expr_args[arg_start.to_u64()]
+                let fi_e = val
+                let ok_m = false
+                match ctx.enc.pool.nodes[out_arg.raw.to_u64()] {
+                    SmtNode.App { op: ctor_op, arg_start: cs, arg_len: cl } => {
+                        if cl == 1u32 {
+                            let ii: u64 = 0u64
+                            while ii < ctx.enc.infos.len() {
+                                let info = ctx.enc.infos[ii]
+                                if info.is_outcome && info.ctors.len() > 0u64 && info.ctors[0u64].fields.len() > 0u64 {
+                                    if info.ctors[0u64].fields[0u64].accessor == op && info.ctors[0u64].smt_name == ctor_op {
+                                        fi_e = ctx.enc.pool.expr_args[cs.to_u64()]
+                                        ok_m = true
+                                        break
+                                    }
+                                }
+                                ii = ii + 1u64
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+                (ok_m, fi_e)
+            } else { (false, val) }
+        },
+        _ => (false, val),
+    }
+    if has_ok_u {
+        emit_ty_check_vcs_d(mut ctx, ty, inner_u, span, label, depth)
+        return
+    }
+    if is_known_exact_ty_expr(ctx, ty, val) {
+        return
+    }
+    // Split `ite(c, t, e)` cleanly so `Struct`/`Array`/`Tuple` field projections see constructors directly!
+    let (is_ite_val, iv_c, iv_t, iv_e) = match ctx.enc.pool.nodes[val.raw.to_u64()] {
+        SmtNode.App { op, arg_start, arg_len } => {
+            if op == "ite" && arg_len == 3u32 {
+                (true, ctx.enc.pool.expr_args[arg_start.to_u64()], ctx.enc.pool.expr_args[(arg_start + 1u32).to_u64()], ctx.enc.pool.expr_args[(arg_start + 2u32).to_u64()])
+            } else { (false, val, val, val) }
+        },
+        _ => (false, val, val, val),
+    }
+    if is_ite_val {
+        let pmark_it = ctx.path_conds.len()
+        ctx.path_conds.push(iv_c)
+        emit_ty_check_vcs_d(mut ctx, ty, iv_t, span, label, depth)
+        restore_paths(mut ctx, pmark_it)
+        let pmark_ie = ctx.path_conds.len()
+        ctx.path_conds.push(smt_not(mut ctx.enc.pool, iv_c))
+        emit_ty_check_vcs_d(mut ctx, ty, iv_e, span, label, depth)
+        restore_paths(mut ctx, pmark_ie)
         return
     }
     match ctx.tenv.pool.kind(ty) {
@@ -1660,7 +1843,7 @@ priv fn emit_ty_check_vcs_d(
                         let c = info.ctors[0u64]
                         let fi: u64 = 0u64
                         while fi < c.fields.len() {
-                            let fval = smt_app1(mut ctx.enc.pool, c.fields[fi].accessor, val)
+                            let fval = project_ctor_field(mut ctx, c, fi, val)
                             let raw_fty = if fi < st_ft.len() { st_ft[fi] } else { c.fields[fi].ty }
                             let (sub_fty, capped) = subst_ty_params_pool(mut ctx.tenv.pool, raw_fty, st_tp.view_of(), args, 0u32)
                             if capped { ctx.has_unknown = true }
@@ -1679,7 +1862,7 @@ priv fn emit_ty_check_vcs_d(
                 let c = info.ctors[0u64]
                 let fi: u64 = 0u64
                 while fi < c.fields.len() {
-                    let fval = smt_app1(mut ctx.enc.pool, c.fields[fi].accessor, val)
+                    let fval = project_ctor_field(mut ctx, c, fi, val)
                     emit_ty_check_vcs_d(mut ctx, c.fields[fi].ty, fval, span, "${label}.${c.fields[fi].name}", depth + 1u32)
                     fi = fi + 1u64
                 }
@@ -1724,12 +1907,33 @@ priv fn emit_ty_check_vcs_d(
                     let ci: u64 = 0u64
                     while ci < info.ctors.len() {
                         let c = info.ctors[ci]
-                        if c.fields.len() > 0u64 {
+                        let known_other_ctor = match ctx.enc.pool.nodes[val.raw.to_u64()] {
+                            SmtNode.Sym { name } => {
+                                let oth = false
+                                let ok_i: u64 = 0u64
+                                while ok_i < info.ctors.len() {
+                                    if ok_i != ci && info.ctors[ok_i].smt_name == name { oth = true; break }
+                                    ok_i = ok_i + 1u64
+                                }
+                                oth
+                            },
+                            SmtNode.App { op, .. } => {
+                                let oth = false
+                                let ok_i: u64 = 0u64
+                                while ok_i < info.ctors.len() {
+                                    if ok_i != ci && info.ctors[ok_i].smt_name == op { oth = true; break }
+                                    ok_i = ok_i + 1u64
+                                }
+                                oth
+                            },
+                            _ => false,
+                        }
+                        if !known_other_ctor && c.fields.len() > 0u64 {
                             let pmark = ctx.path_conds.len()
                             ctx.path_conds.push(smt_is_ctor(mut ctx.enc.pool, c.smt_name, val))
                             let fi: u64 = 0u64
                             while fi < c.fields.len() {
-                                let fval = smt_app1(mut ctx.enc.pool, c.fields[fi].accessor, val)
+                                let fval = project_ctor_field(mut ctx, c, fi, val)
                                 let raw_fty = match adt_idx_opt {
                                     Option.Some(ai_v) => {
                                         let ai = ai_v.to_owned().to_u64()
@@ -2355,12 +2559,52 @@ priv fn sym_exec_struct_lit(
                     j = j + 1u32
                 }
                 let fv: SmtExpr = if found_val != taut_syntax.NO_ID {
-                    let r = sym_exec_expr(mut ctx, found_val, suppress_vcs)
-                    check_subexpr_fail(mut ctx, r)
-                    if !suppress_vcs {
-                        emit_ty_check_vcs(mut ctx, ef.ty, r.expr, span, "${tail}.${ef.name}")
+                    // Check if `found_val` is a nullary ADT ctor (e.g., `Opt.Non` inside `Nested { o: Opt.Non }`)
+                    // whose inferred type had an ununified `TypeVar` — coerce to `ef.sort`'s exact ctor symbol!
+                    let coerced_ctor: Option<SmtExpr> = {
+                        let fv_nm = callee_name_str(ctx.ast, found_val)
+                        let f_dot: i64 = -1i64
+                        let fk: u64 = 0u64
+                        while fk < fv_nm.len() {
+                            if fv_nm.byte(fk) == 46u8 { f_dot = fk.to_i64() }
+                            fk = fk + 1u64
+                        }
+                        let f_tail = if f_dot >= 0i64 { fv_nm[(f_dot.to_u64() + 1u64)..fv_nm.len()].clone() } else { fv_nm.clone() }
+                        let found_sym: Option<str> = Option.None
+                        if f_tail.len() > 0u64 {
+                            let ii: u64 = 0u64
+                            while ii < ctx.enc.infos.len() {
+                                let ef_info = ctx.enc.infos[ii]
+                                if ef_info.is_adt && ef_info.sort.raw == ef.sort.raw {
+                                    let eci: u64 = 0u64
+                                    while eci < ef_info.ctors.len() {
+                                        if ef_info.ctors[eci].taut_name == f_tail && ef_info.ctors[eci].fields.len() == 0u64 {
+                                            found_sym = Option.Some(ef_info.ctors[eci].smt_name.clone())
+                                            break
+                                        }
+                                        eci = eci + 1u64
+                                    }
+                                    break
+                                }
+                                ii = ii + 1u64
+                            }
+                        }
+                        match found_sym {
+                            Option.Some(sn) => Option.Some(smt_sym(mut ctx.enc.pool, sn)),
+                            Option.None => Option.None,
+                        }
                     }
-                    r.expr
+                    match coerced_ctor {
+                        Option.Some(ce) => ce,
+                        Option.None => {
+                            let r = sym_exec_expr(mut ctx, found_val, suppress_vcs)
+                            check_subexpr_fail(mut ctx, r)
+                            if !suppress_vcs {
+                                emit_ty_check_vcs(mut ctx, ef.ty, r.expr, span, "${tail}.${ef.name}")
+                            }
+                            r.expr
+                        },
+                    }
                 } else {
                     match spread_expr {
                         Option.Some(sp_e) => smt_app1(mut ctx.enc.pool, ef.accessor, sp_e),
@@ -2667,6 +2911,7 @@ priv fn sym_exec_fold(
         if acc_p_name != "_" { push_local(mut ctx, acc_p_name, a_e, res_ty) }
         if elem_p_name != "_" { push_local(mut ctx, elem_p_name, el_e, elem_ty) }
         let step_r = sym_exec_expr(mut ctx, step_body, false)
+        check_subexpr_fail(mut ctx, step_r)
         emit_ty_check_vcs(mut ctx, res_ty, step_r.expr, span, "Array.fold step result")
         restore_locals(mut ctx, lmk3)
 
@@ -3372,7 +3617,7 @@ priv fn is_foreign_fn_callee(ctx: VcCtx, fn_name: view str) -> Option<(u32, str)
         },
         Option.None => {},
     }
-    // 2. Qualified `Pkg.f` / `Mod.Pkg.f` in same module or imported module
+    // 2. Qualified `Pkg.f` / `Mod.Pkg.f` strictly scoped to current module or `ctx.ast.imports`!
     let dot: i64 = -1i64
     let i: u64 = 0u64
     while i < fn_name.len() {
@@ -3382,6 +3627,16 @@ priv fn is_foreign_fn_callee(ctx: VcCtx, fn_name: view str) -> Option<(u32, str)
     if dot > 0i64 {
         let owner = fn_name[0u64..dot.to_u64()]
         let member = fn_name[(dot.to_u64() + 1u64)..fn_name.len()]
+        // 2a. Check `ffi_bindings` strictly in the calling module first
+        let fi: u64 = 0u64
+        while fi < ctx.tenv.ffi_bindings.len() {
+            let fb = ctx.tenv.ffi_bindings[fi]
+            if fb.mod_idx == ctx.mod_idx && fb.name == fn_name {
+                return Option.Some((fb.mod_idx, fb.name.clone()))
+            }
+            fi = fi + 1u64
+        }
+        // 2b. Check exact qualified module name match (only when NOT shadowed by a user pure fn)
         let mi: u64 = 0u64
         while mi < ctx.tenv.modules.len() {
             let m = ctx.tenv.modules[mi]
@@ -3397,17 +3652,55 @@ priv fn is_foreign_fn_callee(ctx: VcCtx, fn_name: view str) -> Option<(u32, str)
             }
             mi = mi + 1u64
         }
-        // Check `ffi_bindings` in current module (e.g., `Rnd.next` where `fb.name == "Rnd.next"`)
-        let fi: u64 = 0u64
-        while fi < ctx.tenv.ffi_bindings.len() {
-            let fb = ctx.tenv.ffi_bindings[fi]
-            if fb.name == fn_name {
-                return Option.Some((fb.mod_idx, fb.name.clone()))
-            }
-            fi = fi + 1u64
-        }
     }
     Option.None
+}
+
+priv fn find_foreign_fn_param_types(mut ctx: VcCtx, def_mod_idx: u32, fn_name: view str) -> Vec<taut_typecheck.TypeId> {
+    let out: Vec<taut_typecheck.TypeId> = Vec.new()
+    if def_mod_idx.to_u64() >= ctx.tenv.modules.len() { return out }
+    let mod_path = ctx.tenv.modules[def_mod_idx.to_u64()].path
+    let src_ast_opt: Option<taut_syntax.Ast> = if def_mod_idx == ctx.mod_idx {
+        Option.Some(ctx.ast.clone())
+    } else {
+        match ctx.path_to_ast.get_view_str(mod_path) {
+            Option.Some(av) => {
+                let ai = av.to_owned()
+                if ai < ctx.all_asts.len() { Option.Some(ctx.all_asts[ai].clone()) } else { Option.None }
+            },
+            Option.None => Option.None,
+        }
+    }
+    let src_ast = match src_ast_opt { Option.Some(a) => a, Option.None => return out }
+    let di: u64 = 0u64
+    while di < src_ast.decls.len() {
+        match src_ast.decls[di] {
+            taut_syntax.TopDecl.ForeignFn(ffd) => {
+                let full_n = src_ast.path_str(ffd.target)
+                if full_n == fn_name {
+                    let saved_ast = ctx.ast.clone()
+                    let saved_midx = ctx.mod_idx
+                    ctx.ast = src_ast.clone()
+                    ctx.mod_idx = def_mod_idx
+                    let pi: u32 = 0u32
+                    while pi < ffd.params.len {
+                        let fp = src_ast.fn_params[(ffd.params.start + pi).to_u64()]
+                        match resolve_syntax_ty_opt(mut ctx, fp.ty) {
+                            Option.Some(pt) => out.push(pt),
+                            Option.None => out.push(taut_typecheck.TY_ERROR),
+                        }
+                        pi = pi + 1u32
+                    }
+                    ctx.ast = saved_ast
+                    ctx.mod_idx = saved_midx
+                    return out
+                }
+            },
+            _ => {},
+        }
+        di = di + 1u64
+    }
+    out
 }
 
 priv fn sym_exec_foreign_fn_call(
@@ -3419,18 +3712,28 @@ priv fn sym_exec_foreign_fn_call(
     lhs_id: u32,
     suppress_vcs: bool,
 ) -> Option<SymResult> {
-    match is_foreign_fn_callee(ctx, fn_name) {
-        Option.Some(_) => {},
+    let (def_mod_idx, _fname) = match is_foreign_fn_callee(ctx, fn_name) {
+        Option.Some(t) => t,
         Option.None => return Option.None,
     }
+    let param_tys = find_foreign_fn_param_types(mut ctx, def_mod_idx, fn_name)
     if has_lhs && lhs_id != taut_syntax.NO_ID {
         let lr = sym_exec_expr(mut ctx, lhs_id, suppress_vcs)
         check_subexpr_fail(mut ctx, lr)
+        if !suppress_vcs && param_tys.len() > 0u64 && param_tys[0u64].raw != taut_typecheck.TY_ERROR.raw {
+            emit_ty_check_vcs(mut ctx, param_tys[0u64], lr.expr, ctx.ast.exprs[lhs_id.to_u64()].span, "${fn_name}(arg0)")
+        }
     }
+    let off: u64 = if has_lhs { 1u64 } else { 0u64 }
     let ai: u32 = 0u32
     while ai < args.len {
-        let ar = sym_exec_expr(mut ctx, ctx.ast.call_args[(args.start + ai).to_u64()].value, suppress_vcs)
+        let aid = ctx.ast.call_args[(args.start + ai).to_u64()].value
+        let ar = sym_exec_expr(mut ctx, aid, suppress_vcs)
         check_subexpr_fail(mut ctx, ar)
+        let pidx = off + ai.to_u64()
+        if !suppress_vcs && pidx < param_tys.len() && param_tys[pidx].raw != taut_typecheck.TY_ERROR.raw {
+            emit_ty_check_vcs(mut ctx, param_tys[pidx], ar.expr, ctx.ast.exprs[aid.to_u64()].span, "${fn_name}(arg${pidx})")
+        }
         ai = ai + 1u32
     }
     // Foreign calls are effectful/nondeterministic: emit a fresh unconstrained symbol per call
@@ -3444,9 +3747,10 @@ priv fn sym_exec_foreign_fn_call(
     let fe = smt_sym(mut ctx.enc.pool, fs)
     let invs: Vec<SmtExpr> = Vec.new()
     emit_type_invariants(mut ctx, res_ty, fe, 0u32, mut invs)
+    // Put return invariants in `extra_axioms` (NOT `path_conds`!) so branch-local calls stay `ProvedModulo`!
     let ii: u64 = 0u64
     while ii < invs.len() {
-        ctx.path_conds.push(invs[ii])
+        ctx.extra_axioms.push(invs[ii])
         ii = ii + 1u64
     }
     Option.Some(sym_ok(fe, res_ty))
@@ -3476,9 +3780,16 @@ priv fn sym_exec_user_fn_call(
         fpi = fpi + 1u64
     }
     // Instantiate generic parameter types from the typechecker's call-site map if present.
-    let has_uninst_tyvar = false
+    let callee_is_generic = false
+    let gti: u64 = 0u64
+    while gti < fi_param_types.len() {
+        if ty_contains_tyvar(ctx.tenv, fi_param_types[gti], 0u32) { callee_is_generic = true }
+        gti = gti + 1u64
+    }
+    let had_inst_map = false
     match taut_typecheck.TypeEnv.lookup_call_inst_params(ctx.tenv, ctx.mod_idx, expr_id) {
         Option.Some(inst_pts) => {
+            had_inst_map = true
             let ipi: u64 = 0u64
             while ipi < inst_pts.len() && ipi < fi_param_types.len() {
                 fi_param_types[ipi] = inst_pts[ipi]
@@ -3487,13 +3798,6 @@ priv fn sym_exec_user_fn_call(
         },
         Option.None => {},
     }
-    let tvi: u64 = 0u64
-    while tvi < fi_param_types.len() {
-        if ty_contains_tyvar(ctx.tenv, fi_param_types[tvi], 0u32) {
-            has_uninst_tyvar = true
-        }
-        tvi = tvi + 1u64
-    }
     let fi_ret_type = ctx.tenv.fns[fn_idx.to_u64()].ret_type
     if ty_contains_tyvar(ctx.tenv, fi_ret_type, 0u32) {
         let call_ret_ty = expr_ty(ctx, expr_id)
@@ -3501,7 +3805,8 @@ priv fn sym_exec_user_fn_call(
             fi_ret_type = call_ret_ty
         }
     }
-    if has_uninst_tyvar {
+    // Fail closed if a generic callee has no call-site instantiation map!
+    if callee_is_generic && !had_inst_map {
         ctx.has_unknown = true
     }
     let fi_has_assume = ctx.tenv.fns[fn_idx.to_u64()].has_assume
@@ -3523,6 +3828,12 @@ priv fn sym_exec_user_fn_call(
         if aid != taut_syntax.NO_ID {
             let ar = sym_exec_expr(mut ctx, aid, suppress_vcs)
             check_subexpr_fail(mut ctx, ar)
+            if pi < fi_param_types.len() && ty_contains_tyvar(ctx.tenv, fi_param_types[pi], 0u32) {
+                // Allow rigid caller-scoped TypeVar pass-through when arg has exact same TypeVar!
+                if ar.ty.raw != fi_param_types[pi].raw {
+                    ctx.has_unknown = true
+                }
+            }
             if !suppress_vcs && pi < fi_param_types.len() {
                 emit_ty_check_vcs(mut ctx, fi_param_types[pi], ar.expr, ctx.ast.exprs[aid.to_u64()].span, "${fn_name}(${fi_param_names[pi]})")
             }
@@ -6092,17 +6403,27 @@ priv fn check_module_type_invariants(
                         }
                         let init_r = sym_exec_expr(mut mctx, body, false)
                         check_subexpr_fail(mut mctx, init_r)
-                        let init_exp_ty = match mctx.tenv.pool.kind(init_r.ty) {
-                            taut_typecheck.TypeKind.Tuple { .. } => {
-                                let cmd_arr_ty = mctx.tenv.pool.mk_array(mc_cmd_ty)
-                                let pts: Vec<taut_typecheck.TypeId> = Vec.new()
-                                pts.push(mc_state_ty)
-                                pts.push(cmd_arr_ty)
-                                mctx.tenv.pool.mk_tuple(pts.view_of())
+                        let init_is_state_cmd = init_r.ty.raw != mc_state_ty.raw && match mctx.tenv.pool.kind(init_r.ty) {
+                            taut_typecheck.TypeKind.Tuple { elems } => {
+                                elems.len == 2u32 && match mctx.tenv.pool.kind(mctx.tenv.pool.id_at(elems, 1u32)) {
+                                    taut_typecheck.TypeKind.Array { .. } => true,
+                                    _ => false,
+                                }
                             },
-                            _ => mc_state_ty,
+                            _ => false,
                         }
-                        emit_ty_check_vcs(mut mctx, init_exp_ty, init_r.expr, mctx.ast.exprs[body.to_u64()].span, "machine ${mname} init")
+                        if init_is_state_cmd {
+                            let cmd_arr_ty = mctx.tenv.pool.mk_array(mc_cmd_ty)
+                            let i_info = clone_encoded_type_info(mctx.enc.infos[mctx.enc.info_idx(mctx.tenv, init_r.ty).to_u64()])
+                            if i_info.ctors.len() > 0u64 && i_info.ctors[0u64].fields.len() == 2u64 {
+                                let st_v = smt_app1(mut mctx.enc.pool, i_info.ctors[0u64].fields[0u64].accessor, init_r.expr)
+                                let cm_v = smt_app1(mut mctx.enc.pool, i_info.ctors[0u64].fields[1u64].accessor, init_r.expr)
+                                emit_ty_check_vcs(mut mctx, mc_state_ty, st_v, mctx.ast.exprs[body.to_u64()].span, "machine ${mname} init.state")
+                                emit_ty_check_vcs(mut mctx, cmd_arr_ty, cm_v, mctx.ast.exprs[body.to_u64()].span, "machine ${mname} init.cmds")
+                            }
+                        } else {
+                            emit_ty_check_vcs(mut mctx, mc_state_ty, init_r.expr, mctx.ast.exprs[body.to_u64()].span, "machine ${mname} init")
+                        }
                         restore_locals(mut mctx, lmark)
                         restore_paths(mut mctx, pmark)
                     },
@@ -6114,17 +6435,27 @@ priv fn check_module_type_invariants(
                             _ => false,
                         }
                         if !is_fn_ref {
-                            let init_exp_ty = match mctx.tenv.pool.kind(init_r.ty) {
-                                taut_typecheck.TypeKind.Tuple { .. } => {
-                                    let cmd_arr_ty = mctx.tenv.pool.mk_array(mc_cmd_ty)
-                                    let pts: Vec<taut_typecheck.TypeId> = Vec.new()
-                                    pts.push(mc_state_ty)
-                                    pts.push(cmd_arr_ty)
-                                    mctx.tenv.pool.mk_tuple(pts.view_of())
+                            let init_is_state_cmd = init_r.ty.raw != mc_state_ty.raw && match mctx.tenv.pool.kind(init_r.ty) {
+                                taut_typecheck.TypeKind.Tuple { elems } => {
+                                    elems.len == 2u32 && match mctx.tenv.pool.kind(mctx.tenv.pool.id_at(elems, 1u32)) {
+                                        taut_typecheck.TypeKind.Array { .. } => true,
+                                        _ => false,
+                                    }
                                 },
-                                _ => mc_state_ty,
+                                _ => false,
                             }
-                            emit_ty_check_vcs(mut mctx, init_exp_ty, init_r.expr, mctx.ast.exprs[m_init.to_u64()].span, "machine ${mname} init")
+                            if init_is_state_cmd {
+                                let cmd_arr_ty = mctx.tenv.pool.mk_array(mc_cmd_ty)
+                                let i_info = clone_encoded_type_info(mctx.enc.infos[mctx.enc.info_idx(mctx.tenv, init_r.ty).to_u64()])
+                                if i_info.ctors.len() > 0u64 && i_info.ctors[0u64].fields.len() == 2u64 {
+                                    let st_v = smt_app1(mut mctx.enc.pool, i_info.ctors[0u64].fields[0u64].accessor, init_r.expr)
+                                    let cm_v = smt_app1(mut mctx.enc.pool, i_info.ctors[0u64].fields[1u64].accessor, init_r.expr)
+                                    emit_ty_check_vcs(mut mctx, mc_state_ty, st_v, mctx.ast.exprs[m_init.to_u64()].span, "machine ${mname} init.state")
+                                    emit_ty_check_vcs(mut mctx, cmd_arr_ty, cm_v, mctx.ast.exprs[m_init.to_u64()].span, "machine ${mname} init.cmds")
+                                }
+                            } else {
+                                emit_ty_check_vcs(mut mctx, mc_state_ty, init_r.expr, mctx.ast.exprs[m_init.to_u64()].span, "machine ${mname} init")
+                            }
                         }
                     },
                 }
@@ -6158,11 +6489,19 @@ priv fn check_module_type_invariants(
                         let upd_r = sym_exec_expr(mut mctx, body, false)
                         check_subexpr_fail(mut mctx, upd_r)
                         let cmd_arr_ty = mctx.tenv.pool.mk_array(mc_cmd_ty)
-                        let pts: Vec<taut_typecheck.TypeId> = Vec.new()
-                        pts.push(mc_state_ty)
-                        pts.push(cmd_arr_ty)
-                        let upd_exp_ty = mctx.tenv.pool.mk_tuple(pts.view_of())
-                        emit_ty_check_vcs(mut mctx, upd_exp_ty, upd_r.expr, mctx.ast.exprs[body.to_u64()].span, "machine ${mname} update")
+                        let u_info = clone_encoded_type_info(mctx.enc.infos[mctx.enc.info_idx(mctx.tenv, upd_r.ty).to_u64()])
+                        if u_info.ctors.len() > 0u64 && u_info.ctors[0u64].fields.len() == 2u64 {
+                            let st_v = smt_app1(mut mctx.enc.pool, u_info.ctors[0u64].fields[0u64].accessor, upd_r.expr)
+                            let cm_v = smt_app1(mut mctx.enc.pool, u_info.ctors[0u64].fields[1u64].accessor, upd_r.expr)
+                            emit_ty_check_vcs(mut mctx, mc_state_ty, st_v, mctx.ast.exprs[body.to_u64()].span, "machine ${mname} update.state")
+                            emit_ty_check_vcs(mut mctx, cmd_arr_ty, cm_v, mctx.ast.exprs[body.to_u64()].span, "machine ${mname} update.cmds")
+                        } else {
+                            let pts: Vec<taut_typecheck.TypeId> = Vec.new()
+                            pts.push(mc_state_ty)
+                            pts.push(cmd_arr_ty)
+                            let upd_exp_ty = mctx.tenv.pool.mk_tuple(pts.view_of())
+                            emit_ty_check_vcs(mut mctx, upd_exp_ty, upd_r.expr, mctx.ast.exprs[body.to_u64()].span, "machine ${mname} update")
+                        }
                         restore_locals(mut mctx, lmark)
                         restore_paths(mut mctx, pmark)
                     },

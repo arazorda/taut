@@ -1292,6 +1292,81 @@ async function main(): Promise<void> {
     });
 
     sectionMs.commit111 = Math.round(performance.now() - s9);
+
+    // -----------------------------------------------------------------------
+    // 10. Commit 112 Scoped Soundness & Must-Prove Fixes
+    // -----------------------------------------------------------------------
+    const s10 = performance.now();
+
+    check("c112/recursive-generic-smt-encoder-must-prove", () => {
+      const r = verifyOne(
+        "c112_gen_ok",
+        `module C112.GenOk\nlevel L3\nrealm shared\nimport Core.Array\npub domain Small = Int in 0..=10\npub type Opt(a) = | Non | Som(a)\npub struct Box(a) { items: Array(a) }\npub struct Nested(a) { o: Opt(a) }\npub fn id_nr(x: a) -> a = x\npub fn wrap_poly(x: a) -> a = id_nr(x: x)\npub fn use_nested_int(n: Nested(Int)) -> Nested(Int) = n\npub fn good_box(x: Small) -> Box(Small) = Box { items: [x] }\npub fn good_nested(x: Small) -> Nested(Small) = Nested { o: Som(x) }\npub fn empty_box() -> Box(Small) = Box { items: [] }\npub fn none_nested() -> Nested(Small) = Nested { o: Non }\npub fn bad_rec_nest(x: Small) -> { a: Array(Array(Small)) } = {\n  let r = { a: [[x + 1]] }\n  r\n}\n`,
+        "C112/GenOk.tt",
+      );
+      const j = parseJson<ProjectVerifyJson>(r, "c112/gen-ok");
+      assert(j.modules.length === 1, `c112/gen-ok load failed: ${r.stdout}`);
+      for (const fn of ["wrap_poly", "use_nested_int", "good_box", "good_nested", "empty_box", "none_nested"]) {
+        assert(findFn(j, fn)?.status === "Proved", `${fn} must prove Proved: ${r.stdout}`);
+      }
+      assert(findFn(j, "bad_rec_nest")?.status !== "Proved", `bad_rec_nest must NOT prove: ${r.stdout}`);
+    });
+
+    check("c112/scoped-foreign-and-arg-narrowing-and-extra-axioms", () => {
+      const proj = writeProj(join(work, "c112_ffi_scope"), {
+        "src/Lib/Rnd.tt": `module Lib.Rnd\nlevel L3\nrealm shared\npub fn next(x: Int) -> Int\n  requires x >= 0\n  requires x < 10\n  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }\n= x + 1\n`,
+        "src/PureUser.tt": `module PureUser\nlevel L3\nrealm shared\nimport Lib.Rnd\npub fn use_pure(x: Int) -> Int\n  requires x >= 0\n  requires x < 10\n  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }\n= Rnd.next(x: x)\n`,
+        "src/Other.tt": `module Other\nlevel L2\nrealm server\npub cap OtherCap in realm server\nforeign npm "other" as Rnd\nforeign fn Rnd.next(x: Int) -> Int\n  access read\n  idempotent true\n  uses { OtherCap }\npub fn call_o(x: Int) -> Int uses { OtherCap } = Rnd.next(x: x)\n`,
+      });
+      const r = runBin(binPath, ["verify", "--no-cache", "--json", proj]);
+      const j = parseJson<ProjectVerifyJson>(r, "c112/ffi-scope");
+      assert(findFn(j, "use_pure")?.status === "Proved", `PureUser.use_pure must prove Proved despite unrelated Other.Rnd: ${r.stdout}`);
+      assert(findFn(j, "call_o")?.status === "ProvedModulo", `Other.call_o must be ProvedModulo: ${r.stdout}`);
+
+      const fArg = verifyOne(
+        "c112_ffi_arg",
+        `module C112.FfiArg\nlevel L2\nrealm server\npub domain Small = Int in 0..=10\npub cap FC in realm server\nforeign npm "pp" as Pp\nforeign fn Pp.g(x: Small) -> Small\n  access read\n  idempotent true\n  uses { FC }\npub fn bad_arg(x: Small) -> Small uses { FC } = Pp.g(x: x + 1)\npub fn branch_ok(b: Bool, x: Small) -> Small uses { FC } = if b { Pp.g(x: x) } else { x }\n`,
+        "C112/FfiArg.tt",
+      );
+      const fj = parseJson<ProjectVerifyJson>(fArg, "c112/ffi-arg");
+      assert(findFn(fj, "bad_arg")?.status === "Refuted", `bad_arg must be Refuted (DomainBound): ${fArg.stdout}`);
+      assert(findFn(fj, "branch_ok")?.status === "ProvedModulo", `branch_ok must be ProvedModulo (extra_axioms): ${fArg.stdout}`);
+    });
+
+    check("c112/machine-tuple-state-and-unann-var-must-prove", () => {
+      const mTup = verifyOne(
+        "c112_mach_tup",
+        `module C112.MachTup\nlevel L3\nrealm shared\npub type Msg = | Go\npub export machine T {\n  state: (Int, Int),\n  msg: Msg,\n  cmd: Int,\n  init: (1, 2),\n  update: fn(s: (Int, Int), m: Msg) => {\n    let cmds: Array(Int) = []\n    (s, cmds)\n  },\n}\n`,
+        "C112/MachTup.tt",
+      );
+      assert(mTup.status === 0, `machine with state:(Int,Int) and init:(1,2) must prove: ${mTup.stdout}`);
+
+      const mVar = verifyOne(
+        "c112_mach_var",
+        `module C112.MachVar\nlevel L3\nrealm shared\npub domain Small = Int in 0..=10\npub type Msg = | Go\nfn empty() -> Array(Int) = []\nfn init_s() -> (Small, Array(Int)) = (0, empty())\nfn upd_s(s: Small, m: Msg) -> (Small, Array(Int)) = {\n  let next_s: Small = if s < 10 { s + 1 } else { s }\n  let p = (next_s, empty())\n  p\n}\npub export machine V {\n  state: Small,\n  msg: Msg,\n  cmd: Int,\n  init: init_s,\n  update: upd_s,\n}\n`,
+        "C112/MachVar.tt",
+      );
+      assert(mVar.status === 0, `machine with unannotated tuple var p must prove: ${mVar.stdout}`);
+    });
+
+    check("c112/assume-sig-diff-and-mutate-after-domain", () => {
+      const asB = writeProj(join(work, "c112_as_b"), {
+        "src/A.tt": `module A\nlevel L3\nrealm shared\npub domain Small = Int in 0..=10\npub assume pos(x: Small) -> Bool = x >= 0\n`,
+      });
+      const asH = writeProj(join(work, "c112_as_h"), {
+        "src/A.tt": `module A\nlevel L3\nrealm shared\npub domain Small = Int in 0..=10\npub assume pos(x: Int) -> Bool = x >= 0\n`,
+      });
+      assert(runBin(binPath, ["audit", "--diff", asB, "--z3", "--json", asH]).status === 1, "TopDecl.Assume param type change must be BLOCKED");
+
+      const mProj = writeProj(join(work, "c112_mut_dom"), {
+        "src/MD.tt": `module MD\nlevel L3\nrealm shared\npub domain Small = Int in 0..=10\npub fn weak(x: Int) -> Int = if x > 0 { 1 } else { 2 }\n`,
+      });
+      const mr = runBin(binPath, ["mutate-spec", "--json", mProj]);
+      const mj = parseJson<MutateJson>(mr, "c112/mut-dom");
+      assert(mr.status === 1 && mj.total >= 1 && mj.survived >= 1, `single-line weak fn after domain must be mutated: ${mr.stdout}`);
+    });
+
+    sectionMs.commit112 = Math.round(performance.now() - s10);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

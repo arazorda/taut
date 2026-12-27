@@ -2663,3 +2663,180 @@ pub fn mk(x: Int) -> S
         assert mrep.kill_rate_pct < 100u64
     }
 }
+
+test "verify_c112_scoped_fixes_and_must_prove" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let opts = VerifyOptions.default()
+
+        // 1. Recursive generic `SmtTypeEncoder` (`Nested(Int)`, `Nested(Small)`, `Box(Small)`) must-prove cases!
+        let gen_ok = r#"module C112.GenOk
+level L3
+realm shared
+pub domain Small = Int in 0..=10
+pub type Opt(a) = | Som(a) | Non
+pub struct Box(a) { items: Array(a) }
+pub struct Nested(a) { o: Opt(a) }
+pub fn use_nested_int(n: Nested(Int)) -> Nested(Int) = n
+pub fn mk_nested_int(x: Int) -> Nested(Int) = Nested { o: Opt.Som(x) }
+pub fn good_box(x: Small) -> Box(Small) = Box { items: [x] }
+pub fn good_nested(x: Small) -> Nested(Small) = Nested { o: Opt.Som(x) }
+pub fn pass_box(b: Box(Small)) -> Box(Small) = b
+pub fn empty_box() -> Box(Small) = Box { items: [] }
+pub fn none_nested() -> Nested(Small) = Nested { o: Opt.Non }
+"#
+        let r_go = verify_source("src/C112/GenOk.tt", gen_ok, opts)?
+        assert r_go.functions.len() == 7u64
+        assert r_go.all_proved
+
+        // 2. Scoped `is_foreign_fn_callee`: unrelated module's `foreign fn Rnd.next` MUST NOT hijack pure `Lib.Rnd.next`!
+        let pure_lib = r#"module Lib.Rnd
+level L3
+realm shared
+pub fn next(x: Int) -> Int
+  requires x >= 0
+  requires x < 100
+  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
+= x + 1
+"#
+        let other_ffi = r#"module Other.Ffi
+level L3
+realm server
+pub cap RndCap in realm server
+foreign npm "rnd" as Rnd
+foreign fn Rnd.next(x: Int) -> Int access read idempotent false uses { RndCap }
+"#
+        let pure_user = r#"module App.PureUser
+level L3
+realm shared
+import Lib.Rnd
+pub fn use_pure(x: Int) -> Int
+  requires x >= 0
+  requires x < 100
+  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
+= Rnd.next(x: x)
+"#
+        let ps2: Vec<str> = Vec.new(); ps2.push("src/Lib/Rnd.tt"); ps2.push("src/Other/Ffi.tt"); ps2.push("src/App/PureUser.tt")
+        let cs2: Vec<str> = Vec.new(); cs2.push(pure_lib); cs2.push(other_ffi); cs2.push(pure_user)
+        let r_pu = verify_project(ps2, cs2, opts)?
+        assert r_pu.all_proved
+
+        // 3. `sym_exec_foreign_fn_call`: arg narrowing (`Refuted`) + branch-local `extra_axioms` (`ProvedModulo`, NOT `Refuted`)!
+        let ffi_arg = r#"module C112.FfiArg
+level L3
+realm server
+pub cap PpCap in realm server
+pub domain Small = Int in 0..=10
+foreign npm "pp" as Pp
+foreign fn Pp.g(x: Small) -> Int access read idempotent true uses { PpCap }
+pub fn bad_arg(x: Small) -> Int
+  uses { PpCap }
+= Pp.g(x: x + 1)
+pub fn branch_ffi(b: Bool, x: Small) -> Int
+  uses { PpCap }
+= if b { Pp.g(x: x) } else { 0 }
+"#
+        let r_fa = verify_source("src/C112/FfiArg.tt", ffi_arg, opts)?
+        assert !r_fa.all_proved
+        assert r_fa.functions.len() == 2u64
+        assert test_fn_status(r_fa.functions.view_of(), "bad_arg") is EvidenceStatus.Refuted
+        assert test_fn_status(r_fa.functions.view_of(), "branch_ffi") is EvidenceStatus.ProvedModulo
+
+        // 4. Caller-scoped rigid `TypeVar` pass-through (`wrap_poly` `Proved`, `idr_bad` `Refuted`/`Unknown`)!
+        let poly_src = r#"module C112.Poly
+level L3
+realm shared
+pub domain Small = Int in 0..=10
+pub fn id_nr(x: a) -> a = x
+pub fn wrap_poly(x: a) -> a = id_nr(x: x)
+pub fn idr(x: a, n: Int) -> a
+  requires n >= 0
+= x
+pub fn idr_bad(x: Small) -> Small = idr(x: x + 1, n: 3)
+"#
+        let r_pl = verify_source("src/C112/Poly.tt", poly_src, opts)?
+        assert !r_pl.all_proved
+        assert test_fn_status(r_pl.functions.view_of(), "wrap_poly") is EvidenceStatus.Proved
+        assert !(test_fn_status(r_pl.functions.view_of(), "idr_bad") is EvidenceStatus.Proved)
+
+        // 5a. `TopDecl.Machine` with tuple `state: (Int, Int)` and `init: (1, 2)` MUST prove `Proved`!
+        let m_tup = r#"module C112.MachTup
+level L3
+realm shared
+pub type Msg = | Ping
+pub export machine M {
+  state: (Int, Int),
+  msg: Msg,
+  cmd: Msg,
+  init: (1, 2),
+  update: fn(s: (Int, Int), m: Msg) => {
+    let empty: Array(Msg) = []
+    (s, empty)
+  },
+}
+"#
+        let r_mt = verify_source("src/C112/MachTup.tt", m_tup, opts)?
+        assert r_mt.all_proved
+
+        // 5b. `TopDecl.Machine` with unannotated tuple var `let p = (s, empty); p` MUST prove `Proved`!
+        let m_var = r#"module C112.MachVar
+level L3
+realm shared
+pub domain Small = Int in 0..=10
+pub type Msg = | Ping
+pub export machine M {
+  state: Small,
+  msg: Msg,
+  cmd: Msg,
+  init: Small.from_int(0),
+  update: fn(s: Small, m: Msg) => {
+    let empty: Array(Msg) = []
+    let next_s: Small = if s < 10 { s + 1 } else { s }
+    let p = (next_s, empty)
+    p
+  },
+}
+"#
+        let r_mv = verify_source("src/C112/MachVar.tt", m_var, opts)?
+        assert r_mv.all_proved
+
+        // 6. `lockfile.blood`: `TopDecl.Assume` param/return type & referenced helper edit caught!
+        let as_o = r#"module C112.AssumeSig
+level L3
+realm shared
+pub domain Small = Int in 0..=10
+spec fn helper(x: Int) -> Bool = x > 0
+assume positive(x: Small) -> Bool = helper(x: x)
+"#
+        let as_n = r#"module C112.AssumeSig
+level L3
+realm shared
+pub domain Small = Int in 0..=10
+spec fn helper(x: Int) -> Bool = x >= 0
+assume positive(x: Small) -> Bool = helper(x: x)
+"#
+        let rao = verify_source("src/C112/AssumeSig.tt", as_o, opts)?
+        let ran = verify_source("src/C112/AssumeSig.tt", as_n, opts)?
+        let dao = diff_source_contracts("src/C112/AssumeSig.tt", as_o, rao, "src/C112/AssumeSig.tt", as_n, ran, opts)?
+        assert !dao.approved
+
+        // 7. `mutate.blood`: preceding `pub domain Small = Int in 0..=10` MUST NOT hide following single-line `weak`!
+        let dom_sl = "module C112.DomSl\nlevel L3\nrealm shared\npub domain Small = Int in 0..=10\npub fn weak(x: Int) -> Int = if x > 0 { 1 } else { 2 }\n"
+        let dm = generate_source_mutants(dom_sl, 20u64)
+        assert dm.len() >= 1u64
+
+        // 8. `is_known_exact_ty_expr` MUST NOT trust field accessor on freshly constructed unnarrowed record!
+        let rec_nest = r#"module C112.RecNest
+level L3
+realm shared
+pub domain Small = Int in 0..=10
+pub fn bad_rec(x: Small) -> Array(Array(Small))
+= {
+  let r = { a: [[x + 1]] }
+  r.a
+}
+"#
+        let r_rn = verify_source("src/C112/RecNest.tt", rec_nest, opts)?
+        assert !r_rn.all_proved
+        assert !(test_fn_status(r_rn.functions.view_of(), "bad_rec") is EvidenceStatus.Proved)
+    }
+}
