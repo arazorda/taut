@@ -1429,14 +1429,140 @@ pub export fn fused_rec_spread(xs: Array(Int)) -> Bool =
     assert int_js[tax..finv].contains("_d53MulHalfEven(")
     assert int_js[tax..finv].contains(", 10000, 10000n)")
 
-    // #2266 / #2273 regressions: invariant/domain StructLit, overflowing Int32, and trapping RecordLit spread MUST NOT fuse outside bare-Proved
+    // #2266 / #2273 / #2289 regressions: invariant/domain StructLit, overflowing Int32, unnarrowed-domain Int32 arith, and trapping RecordLit spread MUST NOT fuse outside bare-Proved
     assert !int_js[finv..fdom].contains("/* taut-fused */")
     assert !int_js[fdom..fbig32].contains("/* taut-fused */")
     assert !int_js[fbig32..fsmall32].contains("/* taut-fused */")
-    // Bounded safe Int32 DOES fuse
-    assert int_js[fsmall32..fspread].contains("/* taut-fused */")
+    assert !int_js[fsmall32..fspread].contains("/* taut-fused */")
     // RecordLit spread with div trap MUST NOT fuse
     assert !int_js[fspread..].contains("/* taut-fused */")
+}
+
+test "phase 4 c144: lambda narrow checks, await/try fold order, and shadowed Array.len facade guard" {
+    let src = r#"module Opt144
+level L1
+realm shared
+import Core.Array
+
+pub error Bad = | Oops
+
+pub domain Pos = Int in 1..=100
+pub struct Box144 { v: Pos }
+
+fn may_fail() -> Int fails Bad = { fail Oops }
+
+pub export fn pipe_pos_cb(xs: Array(Pos)) -> Int =
+  xs |> Array.map(fn(x) => x * 2) |> Array.count_by(fn(y: Pos) => y > 3)
+
+pub export fn map_pos_ret(xs: Array(Pos)) -> Array(Pos) =
+  Array.map(xs, fn(x: Pos) -> Pos => x - 1)
+
+pub export fn map_tup_ret(xs: Array(Pos)) -> Array((Pos, Int)) =
+  Array.map(xs, fn(x: Pos) -> (Pos, Int) => (x - 1, 0))
+
+pub export fn map_rec_ret(xs: Array(Pos)) -> Array({ v: Pos }) =
+  Array.map(xs, fn(x: Pos) -> { v: Pos } => { v: x - 1 })
+
+pub export fn fold_pos_cb(xs: Array(Pos)) -> Pos =
+  Array.fold(xs, init: Pos.from_int(1), step: fn(acc: Pos, y: Pos) -> Pos => y - acc)
+
+pub export fn fuse_bench_count(xs: Array(Box144)) -> Int =
+  xs |> Array.map(fn(b) => b.v) |> Array.count_by(fn(y) => y > 5)
+
+pub export fn fuse_bench_all(xs: Array(Box144)) -> Bool =
+  xs |> Array.map(fn(b) => b.v) |> Array.all(fn(y) => y >= 1)
+
+pub export fn fold_try_order(xss: Array(Array(Int))) -> Int fails Bad =
+  xss[0] |> Array.map(fn(x) => x) |> Array.fold(init: may_fail()?, step: fn(acc, y) => acc + y)
+"#
+    let res = build_js_files_opt(["src/Opt144.tt"], [src], false, JsOptConfig.opt_only())
+    assert res.ok
+    let js = bytes_to_str_lossy(res.files[0].internal_js)
+
+    let p1 = try { js.find("function _fn$$Opt144$$pipe_pos_cb$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    let p2 = try { js.find("function _fn$$Opt144$$map_pos_ret$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    let p3 = try { js.find("function _fn$$Opt144$$map_tup_ret$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    let p4 = try { js.find("function _fn$$Opt144$$map_rec_ret$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    let p5 = try { js.find("function _fn$$Opt144$$fold_pos_cb$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    let p6 = try { js.find("function _fn$$Opt144$$fuse_bench_count$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    let p7 = try { js.find("function _fn$$Opt144$$fuse_bench_all$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    let p8 = try { js.find("function _fn$$Opt144$$fold_try_order$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    assert p1 > 0u64 && p2 > p1 && p3 > p2 && p4 > p3 && p5 > p4 && p6 > p5 && p7 > p6 && p8 > p7
+
+    // Narrowing lambdas MUST NOT fuse or inline; MUST keep _trapDomInt checks
+    assert !js[p1..p2].contains("/* taut-fused */")
+    assert js[p1..p2].contains("_trapDomInt(")
+    assert js[p2..p3].contains("_arrMap(") && js[p2..p3].contains("_trapDomInt(")
+    assert js[p3..p4].contains("_arrMap(") && js[p3..p4].contains("_trapDomInt(")
+    assert js[p4..p5].contains("_arrMap(") && js[p4..p5].contains("_trapDomInt(")
+    assert !js[p5..p6].contains("/* taut-fused */") && js[p5..p6].contains("_trapDomInt(")
+
+    // FusionBench-shape pipelines with unannotated already-validated Box fields STILL fuse!
+    assert js[p6..p7].contains("/* taut-fused */")
+    assert js[p7..p8].contains("/* taut-fused */")
+
+    // Fold with `?` in init MUST NOT fuse (evaluates xss[0] strictly before may_fail()?)
+    assert !js[p8..].contains("/* taut-fused */")
+    let get_pos: u64 = try { js[p8..].find("_arrGet(")? } catch { std.NotFound { .. } => 999999u64 }
+    let fail_pos: u64 = try { js[p8..].find("_fn$$Opt144$$may_fail$$raw(")? } catch { std.NotFound { .. } => 0u64 }
+    assert get_pos < fail_pos
+
+    // Fix #4: shadowed user My.Array module MUST bypass fast `_p0.length` facade guard
+    let mod_arr = r#"module My.Array
+level L1
+realm shared
+
+pub fn len(_ xs: Array(Int)) -> Int = 0
+"#
+    let mod_g = r#"module ShadowG
+level L1
+realm shared
+import My.Array
+
+pub export fn chk(ys: Array(Int)) -> Int
+  requires Array.len(ys) > 0
+= {
+  0
+}
+"#
+    let r_sh = build_js_files_opt(["src/My/Array.tt", "src/ShadowG.tt"], [mod_arr, mod_g], false, JsOptConfig.opt_only())
+    assert r_sh.ok
+    let pub_g = bytes_to_str_lossy(r_sh.files[1].js)
+    assert !pub_g.contains("if (!(_p0.length > 0))")
+    assert pub_g.contains("_M$$My_DArray._cFn$$My_DArray$$len(_p0)") && pub_g.contains("try {")
+
+    // Fix #2: `await` in Array HOF source MUST bail out (never emit `await` inside non-async IIFE)
+    let async_src = r#"module Async144
+level L1
+realm server
+import Core.Array
+
+pub domain Pos = Int in 1..=100
+fn load_xs(n: Int) -> Array(Int) uses { Async } = [n]
+fn load_init(n: Int) -> Pos uses { Async } = Pos.from_int(n)
+fn pick_y(acc: Pos, y: Pos) -> Pos = y
+
+pub export fn map_await(n: Int) -> Array(Int) uses { Async } =
+  Array.map(load_xs(n: n).await, fn(x) => x + 1)
+
+pub export fn fold_await_init(xs: Array(Pos), n: Int) -> Pos uses { Async } =
+  Array.fold(xs, init: load_init(n: n).await, step: pick_y)
+"#
+    let r_as = build_js_files_opt(["src/Async144.tt"], [async_src.clone()], false, JsOptConfig.opt_only())
+    assert r_as.ok
+    let js_as = bytes_to_str_lossy(r_as.files[0].internal_js)
+    assert js_as.contains("_arrMap(")
+    assert !js_as.contains("(() => { const _t")
+    assert js_as.contains("const _fi_") && js_as.contains("await ")
+    // Also verify default (non-opt) build hoists `await` out of the domain-narrowed Array.fold IIFE
+    let r_as_def = build_js_files_opt(["src/Async144.tt"], [async_src], false, JsOptConfig.none())
+    assert r_as_def.ok
+    let js_as_def = bytes_to_str_lossy(r_as_def.files[0].internal_js)
+    let f_start: u64 = try { js_as_def.find("function _fn$$Async144$$fold_await_init$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    let f_body = js_as_def[f_start..]
+    let aw_pos: u64 = try { f_body.find("await ")? } catch { std.NotFound { .. } => 999999u64 }
+    let iife_pos: u64 = try { f_body.find("(() => { let ")? } catch { std.NotFound { .. } => 0u64 }
+    assert f_start > 0u64 && f_body.contains("const _fi_") && aw_pos < iife_pos
 }
 
 test "phase 3B.1: emit_ui_runtime_js and emit_rpc_runtime_js exports and size budgets" {

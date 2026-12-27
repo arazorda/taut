@@ -1346,6 +1346,404 @@ console.log("=== STEADY_STATE_END ===", w ^ s);
       console.log(`  [§6] V8 --trace-deopt audit: skipped (running on ${runtimeFlag})`);
     }
 
+    // =========================================================================
+    // §7 Commit 144 External-Audit Regressions (All 7 Blockers)
+    // =========================================================================
+    {
+      const tmp = mkTmp("taut_p4_s7_");
+
+      // 7.1 Opus #1: L3 `view` calling L3 `dv` (requires b != 0) & L1 `view` calling L3 `fn`
+      //     MUST exclude those callees (and transitive callees) from `erased-proved`!
+      const vProj = join(tmp, "v_taint");
+      writeProjFile(
+        vProj,
+        "src/Vt/Tgt.tt",
+        `module Vt.Tgt
+level L3
+realm shared
+
+pub type Msg = | Ping
+
+pub export fn dv(a: Int, b: Int) -> Int
+  requires b != 0 && a >= 0 && a <= 100 && b >= -10 && b <= 10
+= a / b
+
+pub export fn from_l1_view(a: Int) -> Int
+  requires a >= 0 && a <= 100
+= a + 1
+
+pub export fn pure_untouched(a: Int) -> Int
+  requires a >= 0 && a <= 100
+= a + 2
+
+pub view sv(a: Int) -> View(Msg) content { Flow } = {
+  div() {
+    if dv(a: a, b: 0) > 3 { "bigger" } else { "smaller" }
+  }
+}
+`,
+      );
+      writeProjFile(
+        vProj,
+        "src/Vt/LowView.tt",
+        `module Vt.LowView
+level L1
+realm shared
+
+import Vt.Tgt
+
+pub type LMsg = | Go
+
+pub view lv(a: Int) -> View(LMsg) content { Flow } = {
+  div() {
+    if Vt.Tgt.from_l1_view(a: a) > 5 { "hi" } else { "lo" }
+  }
+}
+`,
+      );
+      const vOut = join(tmp, "v_taint_out");
+      const vDefOut = join(tmp, "v_taint_def");
+      const vRes = runBin(bin, ["build", "--js", "--verified", "--opt", vProj, "--out", vOut]);
+      check(vRes.status === 0, `§7.1 view-taint --verified --opt failed: ${vRes.stderr}\n${vRes.stdout}`);
+      check(runBin(bin, ["build", "--js", vProj, "--out", vDefOut]).status === 0, `§7.1 default build failed`);
+      const vtInt = readFileSync(join(vOut, "_internal/Vt.Tgt.mjs"), "utf8");
+      const vtErased = parseErasedList(vtInt) ?? [];
+      check(vtErased.includes("Vt.Tgt.pure_untouched"), `§7.1 pure_untouched should be erased: ${JSON.stringify(vtErased)}`);
+      check(!vtErased.includes("Vt.Tgt.dv"), `§7.1 dv (called from L3 view) MUST NOT be erased: ${JSON.stringify(vtErased)}`);
+      check(!vtErased.includes("Vt.Tgt.from_l1_view"), `§7.1 from_l1_view (called from L1 view) MUST NOT be erased: ${JSON.stringify(vtErased)}`);
+      const dvBody = sliceFnBody(vtInt, "function _fn$Vt_DTgt$dv$raw");
+      check(dvBody.includes("_i53Div("), `§7.1 dv body must keep checked _i53Div(`);
+      const vtModDef = await importFresh(join(vDefOut, "Vt.Tgt.mjs"));
+      const vtModOpt = await importFresh(join(vOut, "Vt.Tgt.mjs"));
+      assertJsEquiv(check, "§7.1 dv(10, 0) def==vopt", callJsSafely(vtModDef.dv, [10, 0]), callJsSafely(vtModOpt.dv, [10, 0]));
+      const vtIntMod = await importFresh(join(vOut, "_internal/Vt.Tgt.mjs"));
+      const dvRawRes = callJsSafely(vtIntMod._fn$Vt_DTgt$dv$raw, [10, 0]);
+      check(!dvRawRes.ok && isTrapCompat(dvRawRes.kind, "DivisionByZero"), `§7.1 raw dv(10, 0) must still trap DivByZero, got ${JSON.stringify(dvRawRes)}`);
+
+      // 7.2 Opus #2: `.await` in `Array.map` source must NOT emit unparseable JS inside non-async IIFE
+      const awProj = join(tmp, "aw_src");
+      writeProjFile(
+        awProj,
+        "src/Aw144.tt",
+        `module Aw144
+level L1
+realm shared
+
+import Core.Array
+
+pub fn src(n: Int) -> Array(Int) uses { Async } = [n]
+
+pub export fn run_map(n: Int) -> Array(Int) uses { Async } =
+  Array.map(src(n: n).await, fn(x) => x + 1)
+`,
+      );
+      const awDefOut = join(tmp, "aw_def");
+      const awOptOut = join(tmp, "aw_opt");
+      check(runBin(bin, ["build", "--js", awProj, "--out", awDefOut]).status === 0, `§7.2 aw default build failed`);
+      check(runBin(bin, ["build", "--js", "--opt", awProj, "--out", awOptOut]).status === 0, `§7.2 aw --opt build failed`);
+      const awDefMod = await importFresh(join(awDefOut, "Aw144.mjs"));
+      const awOptMod = await importFresh(join(awOptOut, "Aw144.mjs"));
+      const awDefVal = await awDefMod.run_map(1);
+      const awOptVal = await awOptMod.run_map(1);
+      check(
+        awDefVal.ok === true && awOptVal.ok === true && JSON.stringify(awOptVal.value) === JSON.stringify([2]) && JSON.stringify(awDefVal.value) === JSON.stringify(awOptVal.value),
+        `§7.2 aw run_map(1) mismatch: def=${JSON.stringify(awDefVal)} opt=${JSON.stringify(awOptVal)}`,
+      );
+
+      // 7.3 Opus #3 + Astra #1: shadowed user `My.Array.len` MUST bypass fast `requires` guard
+      const shProj = join(tmp, "shadow_arr");
+      writeProjFile(
+        shProj,
+        "src/My/Array.tt",
+        `module My.Array
+level L1
+realm shared
+
+pub fn len(xs: Array(Int)) -> Int = 0
+`,
+      );
+      writeProjFile(
+        shProj,
+        "src/ShG.tt",
+        `module ShG
+level L1
+realm shared
+
+import My.Array
+
+pub export fn sh(ys: Array(Int)) -> Int
+  requires Array.len(xs: ys) > 0
+= 1
+
+pub export fn sh0(ys: Array(Int)) -> Int
+  requires Array.len(xs: ys) == 0
+= 1
+`,
+      );
+      const shDefOut = join(tmp, "sh_def");
+      const shOptOut = join(tmp, "sh_opt");
+      const shDefRes = runBin(bin, ["build", "--js", shProj, "--out", shDefOut]);
+      const shOptRes = runBin(bin, ["build", "--js", "--opt", shProj, "--out", shOptOut]);
+      check(shDefRes.status === 0, `§7.3 shadow default failed: ${shDefRes.stderr}\n${shDefRes.stdout}`);
+      check(shOptRes.status === 0, `§7.3 shadow --opt failed: ${shOptRes.stderr}\n${shOptRes.stdout}`);
+      const shDefMod = await importFresh(join(shDefOut, "ShG.mjs"));
+      const shOptMod = await importFresh(join(shOptOut, "ShG.mjs"));
+      const sh1D = callJsSafely(shDefMod.sh, [[1]]);
+      const sh1O = callJsSafely(shOptMod.sh, [[1]]);
+      check(!sh1D.ok && !sh1O.ok, `§7.3 sh([1]) must reject PreconditionViolation via My.Array.len==0`);
+      assertJsEquiv(check, "§7.3 sh([1]) def==opt", sh1D, sh1O);
+      const sh0D = callJsSafely(shDefMod.sh0, [[1]]);
+      const sh0O = callJsSafely(shOptMod.sh0, [[1]]);
+      check(sh0D.ok && sh0O.ok && (sh0O as any).value === 1, `§7.3 sh0([1]) must return 1 via My.Array.len==0`);
+      assertJsEquiv(check, "§7.3 sh0([1]) def==opt", sh0D, sh0O);
+
+      // 7.4 Opus #4 + Neon #1 + Astra #2: annotated `Array` HOF callbacks keep Domain/Opaque/Struct checks
+      const cbProj = join(tmp, "cb_narrow");
+      writeProjFile(
+        cbProj,
+        "src/Cb144.tt",
+        `module Cb144
+level L1
+realm shared
+
+import Core.Array
+import Core.Text
+
+pub domain Pos = Int in 1..=100
+pub opaque type NonEmpty = Text
+  invariant !Text.is_empty(self)
+
+pub export fn single_map_dom(xs: Array(Pos)) -> Array(Pos) =
+  Array.map(xs, fn(x: Pos) -> Pos => x - 1)
+
+pub export fn map_tuple_dom(xs: Array(Pos)) -> Array((Pos, Int)) =
+  Array.map(xs, fn(x: Pos) -> (Pos, Int) => (x - 1, 0))
+
+pub export fn fused_dom_all(xs: Array(Pos)) -> Bool =
+  xs |> Array.map(fn(x) => x - 1) |> Array.all(fn(y: Pos) => false)
+
+pub export fn fused_rec_dom_all(xs: Array(Pos)) -> Bool =
+  xs |> Array.map(fn(x) => { v: x - 1 }) |> Array.all(fn(r: { v: Pos }) => false)
+
+pub export fn single_map_opaque(xs: Array(Text)) -> Array(NonEmpty) =
+  Array.map(xs, fn(s: Text) -> NonEmpty => s)
+
+pub export fn fused_opaque_all(xs: Array(Text)) -> Bool =
+  xs |> Array.map(fn(s) => s) |> Array.all(fn(ne: NonEmpty) => false)
+
+pub export fn fused_fold_mid_trap(xs: Array(Pos)) -> Int =
+  xs |> Array.map(fn(x) => x * 2) |> Array.count_by(fn(y: Pos) => y > 3)
+`,
+      );
+      const cbDefOut = join(tmp, "cb_def");
+      const cbOptOut = join(tmp, "cb_opt");
+      const cbDefRes = runBin(bin, ["build", "--js", cbProj, "--out", cbDefOut]);
+      const cbOptRes = runBin(bin, ["build", "--js", "--opt", cbProj, "--out", cbOptOut]);
+      check(cbDefRes.status === 0, `§7.4 cb default failed: ${cbDefRes.stderr}\n${cbDefRes.stdout}`);
+      check(cbOptRes.status === 0, `§7.4 cb --opt failed: ${cbOptRes.stderr}\n${cbOptRes.stdout}`);
+      const cbDef = await importFresh(join(cbDefOut, "Cb144.mjs"));
+      const cbOpt = await importFresh(join(cbOptOut, "Cb144.mjs"));
+      for (const [fnName, arg] of [
+        ["single_map_dom", [1]],
+        ["map_tuple_dom", [1]],
+        ["fused_dom_all", [1, 10]],
+        ["fused_rec_dom_all", [1, 10]],
+        ["single_map_opaque", [""]],
+        ["fused_opaque_all", ["", "ok"]],
+        ["fused_fold_mid_trap", [60]],
+      ] as const) {
+        const rd = callJsSafely(cbDef[fnName]!, [arg]);
+        const ro = callJsSafely(cbOpt[fnName]!, [arg]);
+        check(!rd.ok && !ro.ok, `§7.4 ${fnName}(${JSON.stringify(arg)}) must trap on def & opt (got def=${JSON.stringify(rd)} opt=${JSON.stringify(ro)})`);
+        assertJsEquiv(check, `§7.4 ${fnName} def==opt`, rd, ro);
+      }
+      // Short-circuit parity: element 0 valid (`9`), element 1 invalid (`0`) -> def & opt both return false
+      assertJsEquiv(check, "§7.4 fused_dom_all([10, 1]) short-circuit parity", callJsSafely(cbDef.fused_dom_all, [[10, 1]]), callJsSafely(cbOpt.fused_dom_all, [[10, 1]]));
+      // Confirm none of the narrowing-check callbacks fused under `--opt`
+      const cbOptInt = readFileSync(join(cbOptOut, "_internal/Cb144.mjs"), "utf8");
+      for (const fnName of ["single_map_dom", "map_tuple_dom", "fused_dom_all", "fused_rec_dom_all", "single_map_opaque", "fused_opaque_all", "fused_fold_mid_trap"]) {
+        check(!sliceFnBody(cbOptInt, `function _fn$Cb144$${fnName}$raw`).includes("/* taut-fused */"), `§7.4 ${fnName} must NOT fuse`);
+      }
+
+      // 7.5 Opus #5 + Neon #3: `fold` `init` pending `?` MUST NOT run before source `cur` trap
+      const foProj = join(tmp, "fold_ord");
+      writeProjFile(
+        foProj,
+        "src/Fo144.tt",
+        `module Fo144
+level L1
+realm shared
+
+import Core.Array
+
+pub error Boom = | Bad
+pub domain Small = Int in 0..=100
+pub struct Box { v: Small }
+
+pub fn may_fail() -> Int fails Boom = fail Boom.Bad
+
+pub export fn idx_before_init(xss: Array(Array(Box))) -> Int fails Boom =
+  xss[99] |> Array.map(fn(b) => b.v) |> Array.fold(init: may_fail()?, step: fn(acc, y) => acc)
+
+pub export fn div_before_init(n: Int) -> Int fails Boom =
+  [10 / n] |> Array.fold(init: may_fail()?, step: fn(acc, y) => acc)
+`,
+      );
+      const foDefOut = join(tmp, "fo_def");
+      const foOptOut = join(tmp, "fo_opt");
+      const foDefRes = runBin(bin, ["build", "--js", foProj, "--out", foDefOut]);
+      const foOptRes = runBin(bin, ["build", "--js", "--opt", foProj, "--out", foOptOut]);
+      check(foDefRes.status === 0, `§7.5 fo default failed: ${foDefRes.stderr}\n${foDefRes.stdout}`);
+      check(foOptRes.status === 0, `§7.5 fo --opt failed: ${foOptRes.stderr}\n${foOptRes.stdout}`);
+      const foDef = await importFresh(join(foDefOut, "Fo144.mjs"));
+      const foOpt = await importFresh(join(foOptOut, "Fo144.mjs"));
+      const f1d = callJsSafely(foDef.idx_before_init, [[]]);
+      const f1o = callJsSafely(foOpt.idx_before_init, [[]]);
+      check(!f1o.ok && isTrapCompat(f1o.kind, "IndexOutOfBounds"), `§7.5 idx_before_init must trap IndexOutOfBounds before may_fail(), got ${JSON.stringify(f1o)}`);
+      assertJsEquiv(check, "§7.5 idx_before_init def==opt", f1d, f1o);
+      const f2d = callJsSafely(foDef.div_before_init, [0]);
+      const f2o = callJsSafely(foOpt.div_before_init, [0]);
+      check(!f2o.ok && isTrapCompat(f2o.kind, "DivisionByZero"), `§7.5 div_before_init must trap DivisionByZero before may_fail(), got ${JSON.stringify(f2o)}`);
+      assertJsEquiv(check, "§7.5 div_before_init def==opt", f2d, f2o);
+
+      // 7.6 Neon #2a/#2b: `resolve_callee_qns` same-leaf-segment & unimported top-level collision
+      const colProj = join(tmp, "col_qns");
+      writeProjFile(
+        colProj,
+        "src/C/B.tt",
+        `module C.B
+level L1
+realm shared
+
+pub fn l1_add(x: Int) -> Int
+  requires x >= 0 && x <= 100
+= x + 1
+`,
+      );
+      writeProjFile(
+        colProj,
+        "src/A/B.tt",
+        `module A.B
+level L3
+realm shared
+
+import C.B
+
+pub export fn call_cb(x: Int) -> Int
+  requires x >= 0 && x <= 100
+= B.l1_add(x: x) + 1
+
+pub export fn ab_pure(x: Int) -> Int
+  requires x >= 0 && x <= 100
+= x + 2
+`,
+      );
+      writeProjFile(
+        colProj,
+        "src/Util.tt",
+        `module Util
+level L3
+realm shared
+
+pub fn bump(x: Int) -> Int
+  requires x >= 0 && x <= 100
+= x + 10
+`,
+      );
+      writeProjFile(
+        colProj,
+        "src/Low/Util.tt",
+        `module Low.Util
+level L1
+realm shared
+
+pub fn bump(x: Int) -> Int
+  requires x >= 0 && x <= 100
+= x + 1
+`,
+      );
+      writeProjFile(
+        colProj,
+        "src/Caller.tt",
+        `module Caller
+level L3
+realm shared
+
+import Low.Util
+
+pub export fn call_low(x: Int) -> Int
+  requires x >= 0 && x <= 100
+= Util.bump(x: x) + 1
+
+pub export fn caller_pure(x: Int) -> Int
+  requires x >= 0 && x <= 100
+= x + 3
+`,
+      );
+      const colOut = join(tmp, "col_out");
+      const colRes = runBin(bin, ["build", "--js", "--verified", "--opt", colProj, "--out", colOut]);
+      check(colRes.status === 0, `§7.6 col --verified --opt failed: ${colRes.stderr}\n${colRes.stdout}`);
+      const abInt = readFileSync(join(colOut, "_internal/A.B.mjs"), "utf8");
+      const abErased = parseErasedList(abInt) ?? [];
+      check(abErased.includes("A.B.ab_pure"), `§7.6 ab_pure should be erased: ${JSON.stringify(abErased)}`);
+      check(!abErased.includes("A.B.call_cb"), `§7.6 A.B.call_cb (same-leaf C.B L1) MUST NOT be erased: ${JSON.stringify(abErased)}`);
+      check(sliceFnBody(abInt, "function _fn$A_DB$call_cb$raw").includes("_i53Add("), `§7.6 A.B.call_cb must keep _i53Add(`);
+
+      const clInt = readFileSync(join(colOut, "_internal/Caller.mjs"), "utf8");
+      const clErased = parseErasedList(clInt) ?? [];
+      check(clErased.includes("Caller.caller_pure"), `§7.6 caller_pure should be erased: ${JSON.stringify(clErased)}`);
+      check(!clErased.includes("Caller.call_low"), `§7.6 Caller.call_low (unimported Util collision) MUST NOT be erased: ${JSON.stringify(clErased)}`);
+      check(sliceFnBody(clInt, "function _fn$Caller$call_low$raw").includes("_i53Add("), `§7.6 Caller.call_low must keep _i53Add(`);
+
+      // 7.7 Neon #4: warm FP7 cache preserves `erased_proved_fns` & erased JS with cache_hits >= 1
+      const wProj = join(tmp, "warm_fp7");
+      writeProjFile(
+        wProj,
+        "src/Warm3.tt",
+        `module Warm3
+level L3
+realm shared
+
+pub export fn add_ok(a: Int, b: Int) -> Int
+  requires a >= 0 && a <= 1000 && b >= 0 && b <= 1000
+= a + b
+`,
+      );
+      const cA = join(tmp, "cA");
+      const oA = join(tmp, "oA");
+      for (const runIdx of [1, 2, 3]) {
+        const wr = runBin(bin, ["build", "--js", "--verified", "--opt", "--cache-dir", cA, "--json", wProj, "--out", oA]);
+        check(wr.status === 0, `§7.7a run ${runIdx} failed: ${wr.stderr}\n${wr.stdout}`);
+        const wj = JSON.parse(wr.stdout.trim()) as { erased_proved_fns: string[]; cache_hits: number; recompiled_modules: string[] };
+        check(
+          wj.erased_proved_fns.includes("Warm3.add_ok"),
+          `§7.7a run ${runIdx} dropped erased_proved_fns: ${wr.stdout}`,
+        );
+        if (runIdx >= 2) {
+          check(
+            wj.cache_hits >= 1 && wj.recompiled_modules.length === 0,
+            `§7.7a run ${runIdx} expected warm cache hit with 0 recompiles, got: ${wr.stdout}`,
+          );
+        }
+        const wijs = readFileSync(join(oA, "_internal/Warm3.mjs"), "utf8");
+        check(wijs.includes("mode=verified-opt erased-proved=[Warm3.add_ok]"), `§7.7a run ${runIdx} missing erased header`);
+        check(!wijs.includes("_i53Add("), `§7.7a run ${runIdx} unexpectedly reverted to _i53Add(`);
+      }
+
+      const cB = join(tmp, "cB");
+      const oB = join(tmp, "oB");
+      const vrB = runBin(bin, ["verify", "--cache-dir", cB, "--json", wProj]);
+      check(vrB.status === 0, `§7.7b verify failed: ${vrB.stderr}\n${vrB.stdout}`);
+      const brB = runBin(bin, ["build", "--js", "--verified", "--opt", "--cache-dir", cB, "--json", wProj, "--out", oB]);
+      check(brB.status === 0, `§7.7b build after verify failed: ${brB.stderr}\n${brB.stdout}`);
+      const bjB = JSON.parse(brB.stdout.trim()) as { erased_proved_fns: string[] };
+      check(bjB.erased_proved_fns.includes("Warm3.add_ok"), `§7.7b first build after verify dropped erased_proved_fns: ${brB.stdout}`);
+      const bijs = readFileSync(join(oB, "_internal/Warm3.mjs"), "utf8");
+      check(bijs.includes("mode=verified-opt erased-proved=[Warm3.add_ok]") && !bijs.includes("_i53Add("), `§7.7b first build after verify must emit erased JS`);
+
+      console.log(`  [§7] Commit 144 external-audit regressions (7/7 blockers): OK`);
+    }
+
     const z3Left = countZombieZ3();
     check(z3Left === 0, `lingering zombie z3 processes: ${z3Left}`);
     console.log(`PASS diff_phase4 (${runtimeFlag}): ${checks}/${checks} checks, zombieZ3=${z3Left}`);
