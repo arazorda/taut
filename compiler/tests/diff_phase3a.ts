@@ -586,6 +586,8 @@ export async function merge(r1, r2) { try { r1.id = 666; } catch {} try { r2.id 
         ["c128_dmap_unify", `module Neg.C128DMapUnify\nlevel L1\nrealm server\nimport Core.Array\npub fn only_pair(p: (a, a)) -> a where a: Eq = p.0\npub fn bad() -> Array(Int) = Array.map([(1, "x")], (only_pair))\n`, "TypeMismatch"],
         ["c128_pmap_async", `module Neg.C128PMapAsync\nlevel L1\nrealm server\nimport Core.Array\npub fn later(x: a) -> a where a: Eq uses { Async } = x\npub fn bad() -> Array(Int) uses { Async } = [1] |> Array.map((later))\n`, "TypeMismatch"],
         ["c128_dmap_async", `module Neg.C128DMapAsync\nlevel L1\nrealm server\nimport Core.Array\npub fn later(x: a) -> a where a: Eq uses { Async } = x\npub fn bad() -> Array(Int) uses { Async } = Array.map([1], (later))\n`, "TypeMismatch"],
+        ["c129_req_dmap_async", `module Neg.C129ReqDMapAsync\nlevel L1\nrealm server\nimport Core.Array\npub fn later(x: a) -> a where a: Eq uses { Async } = x\npub export fn demo() -> Int requires Array.map([1], (later)) == [1] = 2\n`, "TypeMismatch"],
+        ["c129_req_pmap_async", `module Neg.C129ReqPMapAsync\nlevel L1\nrealm server\nimport Core.Array\npub fn later(x: a) -> a where a: Eq uses { Async } = x\npub export fn demo() -> Int requires ([1] |> Array.map((later))) == [1] = 2\n`, "TypeMismatch"],
       ];
       for (const [name, src, expectedSub] of negCases) {
         check(expectedSub.length > 0, `neg case ${name} must specify non-empty expectedSub`);
@@ -618,6 +620,15 @@ export async function merge(r1, r2) { try { r1.id = 666; } catch {} try { r2.id 
       const dagJ = JSON.parse(dagRes.stdout) as { ok: boolean; diagnostics: Array<{ code: string; message: string }> };
       check(dagJ.ok, `c128_dag17 failed: ${JSON.stringify(dagJ.diagnostics)}`);
       check(dagMs < 1000, `c128_dag17 too slow: ${dagMs.toFixed(1)} ms (expected < 1000 ms)`);
+
+      // Commit 129: generic recursive L(d(d(d(1)))) (125-leaf 5-tuple cubed) with s: Scope
+      const l125Res = runBin(
+        bin,
+        ["__diff-typecheck", "--stdin"],
+        `module Pos.C129L125\nlevel L1\nrealm server\npub type L(a) = | Nil | Cons(a, L(a))\npub fn d(x: a) -> (a, a, a, a, a) = (x, x, x, x, x)\npub fn pair(xs: L(a), s: Scope) -> Int = 1\npub fn ok() -> Int uses { Async } = {\n  let big = d(x: d(x: d(x: 1)))\n  let xs = L.Cons(big, L.Nil)\n  with_scope(fn(s) => pair(xs: xs, s: s)).await\n}\n`,
+      );
+      const l125J = JSON.parse(l125Res.stdout) as { ok: boolean; diagnostics: Array<{ code: string; message: string }> };
+      check(l125J.ok, `c129_l125 failed: ${JSON.stringify(l125J.diagnostics)}`);
 
       // Cross-module `with_layer(Leaf.MyLayer, ...)`
       const xmProj = mkTmp("taut_p3a_xmlay_");
