@@ -41,14 +41,64 @@ priv fn replace_first_at(src: view str, pos: u64, old_s: view str, new_s: view s
     try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => src.to_owned() }
 }
 
-priv fn find_substr_after(hay: view str, needle: view str, start: u64) -> Option<u64> {
-    if needle.len() == 0u64 || start + needle.len() > hay.len() { return Option.None }
+priv fn is_unary_prev(b: u8) -> bool {
+    b == 40u8 || b == 91u8 || b == 123u8 || b == 44u8 || b == 58u8 || b == 59u8
+        || b == 61u8 || b == 60u8 || b == 62u8 || b == 43u8 || b == 45u8
+        || b == 42u8 || b == 47u8 || b == 37u8 || b == 33u8 || b == 38u8 || b == 124u8
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+/// If `pos` starts a Taut `--` line comment, `\\` multiline string line, or `"..."` string literal,
+/// returns the index immediately after it (clamped to `end`).
+priv fn skip_comment_or_str(src: view str, pos: u64, end: u64) -> Option<u64> {
+    if pos >= end { return Option.None }
+    let b = src.byte(pos)
+    // Taut line comment `--...\n`
+    if b == 45u8 && pos + 1u64 < end && src.byte(pos + 1u64) == 45u8 {
+        let p = pos + 2u64
+        while p < end && src.byte(p) != 10u8 && src.byte(p) != 13u8 { p = p + 1u64 }
+        return Option.Some(p)
+    }
+    // Taut multiline string line `\\...\n`
+    if b == 92u8 && pos + 1u64 < end && src.byte(pos + 1u64) == 92u8 {
+        let p = pos + 2u64
+        while p < end && src.byte(p) != 10u8 && src.byte(p) != 13u8 { p = p + 1u64 }
+        return Option.Some(p)
+    }
+    // String literal `"..."` with `\` escapes
+    if b == 34u8 {
+        let p = pos + 1u64
+        while p < end {
+            let sb = src.byte(p)
+            if sb == 92u8 {
+                p = if p + 2u64 <= end { p + 2u64 } else { end }
+                continue
+            }
+            p = p + 1u64
+            if sb == 34u8 { break }
+        }
+        return Option.Some(p)
+    }
+    Option.None
+}
+
+/// Finds `needle` in `src[start..end]`, skipping Taut `--` comments, `\\` multiline strings, and `"..."` literals.
+priv fn find_code_substr_after(src: view str, needle: view str, start: u64, end: u64) -> Option<u64> {
+    if needle.len() == 0u64 || start + needle.len() > end { return Option.None }
     let i = start
-    while i + needle.len() <= hay.len() {
+    while i < end {
+        match skip_comment_or_str(src, i, end) {
+            Option.Some(next_i) => { i = next_i; continue },
+            Option.None => {},
+        }
+        if i + needle.len() > end { break }
         let matched = true
         let j: u64 = 0u64
         while j < needle.len() {
-            if hay.byte(i + j) != needle.byte(j) { matched = false; break }
+            if src.byte(i + j) != needle.byte(j) { matched = false; break }
             j = j + 1u64
         }
         if matched { return Option.Some(i) }
@@ -57,165 +107,101 @@ priv fn find_substr_after(hay: view str, needle: view str, start: u64) -> Option
     Option.None
 }
 
-priv fn is_unary_prev(b: u8) -> bool {
-    b == 40u8 || b == 91u8 || b == 123u8 || b == 44u8 || b == 58u8 || b == 59u8
-        || b == 61u8 || b == 60u8 || b == 62u8 || b == 43u8 || b == 45u8
-        || b == 42u8 || b == 47u8 || b == 37u8 || b == 33u8 || b == 38u8 || b == 124u8
-}
-
-/// Generates a bounded, deterministic set of concrete mutants across ALL function bodies (`= {` or `= `).
-/// Scans tokens cleanly without requiring surrounding whitespace (skipping comments, strings, `=>`, `->`, `..`, and unary `-`).
+/// Generates a bounded, deterministic set of concrete mutants strictly inside executable
+/// `TopDecl.Fn` (`FnModifier.Fn`) body spans parsed from the real Taut AST.
+/// Skips `--` line comments, `\\` multiline strings, `"..."` string literals, `=>`, `->`, `..`, and unary `-`.
 pub fn generate_source_mutants(src: view str, max_mutants: u64) -> Vec<SourceMutant> {
     let mutants: Vec<SourceMutant> = Vec.new()
-    let idx: u64 = 0u64
-    let scan_from: u64 = 0u64
+    if max_mutants == 0u64 { return mutants }
 
-    while mutants.len() < max_mutants && scan_from < src.len() {
-        let p_eq_line: Option<u64> = {
-            let lscan = scan_from
-            let found_line: Option<u64> = Option.None
-            while lscan < src.len() {
-                match find_substr_after(src, " = ", lscan) {
-                    Option.Some(p) => {
-                        let ls = p
-                        while ls > 0u64 && src.byte(ls - 1u64) != 10u8 { ls = ls - 1u64 }
-                        let hdr = src[ls..p]
-                        if hdr.contains("->") && !hdr.contains("--") && !hdr.contains("domain ") && !hdr.contains("type ") && !hdr.contains("opaque ") && !hdr.contains("error ") && !hdr.contains("struct ") && !hdr.contains("let ") && !hdr.contains("assume ") {
-                            found_line = Option.Some(p)
-                            break
+    let ast = try {
+        taut_syntax.parse_module(src, false)?
+    } catch {
+        taut_syntax.SyntaxDiag { .. } => return mutants,
+    }
+
+    // Collect declared error variant names directly from the AST (never scan raw `| `).
+    let err_vars: Vec<str> = Vec.new()
+    let ed_i: u64 = 0u64
+    while ed_i < ast.decls.len() {
+        match ast.decls[ed_i] {
+            taut_syntax.TopDecl.Error(ed) => {
+                let vi: u32 = 0u32
+                while vi < ed.variants.len {
+                    let v_idx = (ed.variants.start + vi).to_u64()
+                    if v_idx < ast.variants.len() {
+                        let vn_id = ast.variants[v_idx].name.to_u64()
+                        if vn_id < ast.idents.len() {
+                            let vname = ast.idents[vn_id].name
+                            let dup = false
+                            let ddi: u64 = 0u64
+                            while ddi < err_vars.len() {
+                                if err_vars[ddi] == vname { dup = true; break }
+                                ddi = ddi + 1u64
+                            }
+                            if !dup { err_vars.push(vname.clone()) }
                         }
-                        lscan = p + 3u64
-                    },
-                    Option.None => break,
-                }
-            }
-            found_line
-        }
-        let p_eq_sp: Option<u64> = {
-            let sscan = scan_from
-            let found_sp: Option<u64> = Option.None
-            while sscan < src.len() {
-                match find_substr_after(src, ") = ", sscan) {
-                    Option.Some(p) => {
-                        let ls = p
-                        while ls > 0u64 && src.byte(ls - 1u64) != 10u8 { ls = ls - 1u64 }
-                        let hdr = src[ls..p]
-                        if hdr.contains("fn ") && !hdr.contains("--") && !hdr.contains("let ") && !hdr.contains("assume ") {
-                            found_sp = Option.Some(p)
-                            break
-                        }
-                        sscan = p + 4u64
-                    },
-                    Option.None => break,
-                }
-            }
-            found_sp
-        }
-        let p_eq_nl: Option<u64> = {
-            let nscan = scan_from
-            let found_nl: Option<u64> = Option.None
-            while nscan < src.len() {
-                match find_substr_after(src, "\n= ", nscan) {
-                    Option.Some(p) => {
-                        let prev = p
-                        while prev > 0u64 && src.byte(prev - 1u64) != 10u8 { prev = prev - 1u64 }
-                        let prev_line = src[prev..p]
-                        if !prev_line.contains("--") && !prev_line.contains("domain ") && !prev_line.contains("type ") && !prev_line.contains("opaque ") && !prev_line.contains("error ") && !prev_line.contains("struct ") && !prev_line.contains("let ") && !prev_line.contains("assume ") {
-                            found_nl = Option.Some(p)
-                            break
-                        }
-                        nscan = p + 3u64
-                    },
-                    Option.None => break,
-                }
-            }
-            found_nl
-        }
-        let p_blk: Option<u64> = {
-            let bscan = scan_from
-            let found_blk: Option<u64> = Option.None
-            while bscan < src.len() {
-                match find_substr_after(src, "= {", bscan) {
-                    Option.Some(p) => {
-                        let ls = p
-                        while ls > 0u64 && src.byte(ls - 1u64) != 10u8 { ls = ls - 1u64 }
-                        let hdr = src[ls..p]
-                        if !hdr.contains("--") && !hdr.contains("domain ") && !hdr.contains("type ") && !hdr.contains("opaque ") && !hdr.contains("error ") && !hdr.contains("struct ") && !hdr.contains("let ") && !hdr.contains("assume ") {
-                            found_blk = Option.Some(p)
-                            break
-                        }
-                        bscan = p + 3u64
-                    },
-                    Option.None => break,
-                }
-            }
-            found_blk
-        }
-        let body_start_opt: Option<u64> = Option.None
-        match p_blk {
-            Option.Some(a) => { body_start_opt = Option.Some(a) },
-            Option.None => {},
-        }
-        match p_eq_nl {
-            Option.Some(b) => {
-                let bp = b + 1u64
-                match body_start_opt {
-                    Option.Some(cur) => { if bp < cur { body_start_opt = Option.Some(bp) } },
-                    Option.None => { body_start_opt = Option.Some(bp) },
+                    }
+                    vi = vi + 1u32
                 }
             },
-            Option.None => {},
+            _ => {},
         }
-        match p_eq_sp {
-            Option.Some(c) => {
-                let cp = c + 2u64
-                match body_start_opt {
-                    Option.Some(cur) => { if cp < cur { body_start_opt = Option.Some(cp) } },
-                    Option.None => { body_start_opt = Option.Some(cp) },
+        ed_i = ed_i + 1u64
+    }
+
+    let idx: u64 = 0u64
+    let src_len = src.len()
+    let decl_i: u64 = 0u64
+    while decl_i < ast.decls.len() && mutants.len() < max_mutants {
+        let mut_span_opt: Option<(u64, u64)> = match ast.decls[decl_i] {
+            taut_syntax.TopDecl.Fn(fd) => {
+                if (fd.modifier is taut_syntax.FnModifier.Fn) && fd.body != taut_syntax.NO_ID && fd.body.to_u64() < ast.exprs.len() {
+                    let sp = ast.exprs[fd.body.to_u64()].span
+                    let raw_start = sp.start.to_u64()
+                    let raw_end = sp.end.to_u64()
+                    let s = if raw_start > src_len { src_len } else { raw_start }
+                    let e = if raw_end > src_len { src_len } else { raw_end }
+                    if s < e { Option.Some((s, e)) } else { Option.None }
+                } else {
+                    Option.None
                 }
             },
-            Option.None => {},
+            _ => Option.None,
         }
-        match p_eq_line {
-            Option.Some(d) => {
-                let dp = d + 1u64
-                match body_start_opt {
-                    Option.Some(cur) => { if dp < cur { body_start_opt = Option.Some(dp) } },
-                    Option.None => { body_start_opt = Option.Some(dp) },
-                }
-            },
-            Option.None => {},
+        decl_i = decl_i + 1u64
+        let (body_start, body_end) = match mut_span_opt {
+            Option.Some(pair) => pair,
+            Option.None => continue,
         }
-        let body_start = match body_start_opt {
-            Option.Some(p) => p,
-            Option.None => break,
-        }
-        let next_fn = match find_substr_after(src, "\npub ", body_start + 3u64) {
-            Option.Some(p) => p,
-            Option.None => match find_substr_after(src, "\nfn ", body_start + 3u64) {
-                Option.Some(p2) => p2,
-                Option.None => src.len(),
-            },
-        }
-        let body_slice = src[0u64..next_fn]
 
         // 1. Lexer-aware relational & arithmetic operator flips (works with OR without spaces, e.g. `y+1`!)
-        let pos = body_start + 1u64
+        let pos = body_start
         let prev_non_ws: u8 = 61u8
-        while pos < next_fn && mutants.len() < max_mutants {
+        while pos < body_end && mutants.len() < max_mutants {
             let b = src.byte(pos)
-            // Skip line comments `//...\n`
-            if b == 47u8 && pos + 1u64 < next_fn && src.byte(pos + 1u64) == 47u8 {
+            // Skip Taut `--` line comments (without changing `prev_non_ws`)
+            if b == 45u8 && pos + 1u64 < body_end && src.byte(pos + 1u64) == 45u8 {
                 pos = pos + 2u64
-                while pos < next_fn && src.byte(pos) != 10u8 { pos = pos + 1u64 }
+                while pos < body_end && src.byte(pos) != 10u8 && src.byte(pos) != 13u8 { pos = pos + 1u64 }
+                continue
+            }
+            // Skip Taut `\\` multiline string lines
+            if b == 92u8 && pos + 1u64 < body_end && src.byte(pos + 1u64) == 92u8 {
+                pos = pos + 2u64
+                while pos < body_end && src.byte(pos) != 10u8 && src.byte(pos) != 13u8 { pos = pos + 1u64 }
+                prev_non_ws = 34u8
                 continue
             }
             // Skip string literals `"..."`
             if b == 34u8 {
                 pos = pos + 1u64
-                while pos < next_fn {
+                while pos < body_end {
                     let sb = src.byte(pos)
-                    if sb == 92u8 { pos = pos + 2u64; continue }
+                    if sb == 92u8 {
+                        pos = if pos + 2u64 <= body_end { pos + 2u64 } else { body_end }
+                        continue
+                    }
                     pos = pos + 1u64
                     if sb == 34u8 { break }
                 }
@@ -227,7 +213,7 @@ pub fn generate_source_mutants(src: view str, max_mutants: u64) -> Vec<SourceMut
                 pos = pos + 1u64
                 continue
             }
-            let b2: u8 = if pos + 1u64 < next_fn { src.byte(pos + 1u64) } else { 0u8 }
+            let b2: u8 = if pos + 1u64 < body_end { src.byte(pos + 1u64) } else { 0u8 }
             // Skip `=>`, `->`, `..`, `&&`, `||`
             if (b == 61u8 && b2 == 62u8) || (b == 45u8 && b2 == 62u8) || (b == 46u8 && b2 == 46u8)
                 || (b == 38u8 && b2 == 38u8) || (b == 124u8 && b2 == 124u8) {
@@ -288,7 +274,7 @@ pub fn generate_source_mutants(src: view str, max_mutants: u64) -> Vec<SourceMut
 
         // 2. Record base swap (`..from` -> `..to`)
         if mutants.len() < max_mutants {
-            match find_substr_after(body_slice, "..from", body_start) {
+            match find_code_substr_after(src, "..from", body_start, body_end) {
                 Option.Some(p) => {
                     mutants.push(SourceMutant {
                         id: "m_${idx}",
@@ -306,9 +292,9 @@ pub fn generate_source_mutants(src: view str, max_mutants: u64) -> Vec<SourceMut
         let gpos = body_start
         let gcount: u64 = 0u64
         while gcount < 2u64 && mutants.len() < max_mutants {
-            match find_substr_after(body_slice, "if ", gpos) {
+            match find_code_substr_after(src, "if ", gpos, body_end) {
                 Option.Some(p) => {
-                    match find_substr_after(body_slice, " { fail", p) {
+                    match find_code_substr_after(src, " { fail", p, body_end) {
                         Option.Some(ep) => {
                             let cond_len = ep - (p + 3u64)
                             if cond_len > 0u64 && cond_len < 64u64 {
@@ -333,12 +319,12 @@ pub fn generate_source_mutants(src: view str, max_mutants: u64) -> Vec<SourceMut
 
         // 4. Increment mutation (`+ 1` -> `+ 2`, `+1` -> `+2`)
         if mutants.len() < max_mutants {
-            match find_substr_after(body_slice, "+ 1", body_start) {
+            match find_code_substr_after(src, "+ 1", body_start, body_end) {
                 Option.Some(p) => {
                     mutants.push(SourceMutant { id: "m_${idx}", kind: "ConstantShift", description: "replace '+ 1' with '+ 2'", mutated_src: replace_first_at(src, p, "+ 1", "+ 2") })
                     idx = idx + 1u64
                 },
-                Option.None => match find_substr_after(body_slice, "+1", body_start) {
+                Option.None => match find_code_substr_after(src, "+1", body_start, body_end) {
                     Option.Some(p2) => {
                         mutants.push(SourceMutant { id: "m_${idx}", kind: "ConstantShift", description: "replace '+1' with '+2'", mutated_src: replace_first_at(src, p2, "+1", "+2") })
                         idx = idx + 1u64
@@ -351,7 +337,7 @@ pub fn generate_source_mutants(src: view str, max_mutants: u64) -> Vec<SourceMut
         // 5. Record/struct field initializer mutation (`field: ident` or `field:ident` -> `0`, `""`, `false`)
         let fpos = body_start
         while mutants.len() < max_mutants {
-            match find_substr_after(body_slice, ":", fpos) {
+            match find_code_substr_after(src, ":", fpos, body_end) {
                 Option.Some(cp) => {
                     // Check preceded by lowercase identifier char (and not `init:`, `step:`, `value:`, `to:`, `round:`)
                     let id_end = cp
@@ -368,19 +354,22 @@ pub fn generate_source_mutants(src: view str, max_mutants: u64) -> Vec<SourceMut
                     let is_kw = fname == "init" || fname == "step" || fname == "value" || fname == "to"
                         || fname == "round" || fname == "divisor" || fname == "invariant" || fname == "f"
                     let vstart = cp + 1u64
-                    while vstart < next_fn && (src.byte(vstart) == 32u8 || src.byte(vstart) == 9u8) {
+                    while vstart < body_end && (src.byte(vstart) == 32u8 || src.byte(vstart) == 9u8) {
                         vstart = vstart + 1u64
                     }
                     // Literal string field mutation (`b: "k"` -> `b: ""`)
-                    if !is_kw && fname.len() > 0u64 && vstart < next_fn && src.byte(vstart) == 34u8 {
+                    if !is_kw && fname.len() > 0u64 && vstart < body_end && src.byte(vstart) == 34u8 {
                         let se = vstart + 1u64
-                        while se < next_fn {
+                        while se < body_end {
                             let sb = src.byte(se)
-                            if sb == 92u8 { se = se + 2u64; continue }
+                            if sb == 92u8 {
+                                se = if se + 2u64 <= body_end { se + 2u64 } else { body_end }
+                                continue
+                            }
                             if sb == 34u8 { se = se + 1u64; break }
                             se = se + 1u64
                         }
-                        if se > vstart + 2u64 && se <= next_fn {
+                        if se > vstart + 2u64 && se <= body_end {
                             let slit = src[vstart..se]
                             mutants.push(SourceMutant {
                                 id: "m_${idx}",
@@ -394,7 +383,7 @@ pub fn generate_source_mutants(src: view str, max_mutants: u64) -> Vec<SourceMut
                         continue
                     }
                     let vend = vstart
-                    while vend < next_fn {
+                    while vend < body_end {
                         let vb = src.byte(vend)
                         if (vb >= 97u8 && vb <= 122u8) || (vb >= 48u8 && vb <= 57u8) || vb == 95u8 {
                             vend = vend + 1u64
@@ -402,11 +391,15 @@ pub fn generate_source_mutants(src: view str, max_mutants: u64) -> Vec<SourceMut
                             break
                         }
                     }
-                    if !is_kw && fname.len() > 0u64 && vend > vstart && vend < next_fn {
+                    if !is_kw && fname.len() > 0u64 && vend > vstart && vend <= body_end {
                         let vstr = src[vstart..vend]
                         let fb = vstr.byte(0u64)
-                        let after_b = src.byte(vend)
-                        let is_var_end = after_b == 44u8 || after_b == 125u8 || after_b == 32u8 || after_b == 10u8
+                        let is_var_end = if vend >= body_end {
+                            true
+                        } else {
+                            let after_b = src.byte(vend)
+                            after_b == 44u8 || after_b == 125u8 || after_b == 41u8 || after_b == 32u8 || after_b == 10u8 || after_b == 13u8
+                        }
                         if is_var_end && (vstr == "true" || vstr == "false") {
                             let flipped = if vstr == "true" { "false" } else { "true" }
                             mutants.push(SourceMutant {
@@ -455,43 +448,20 @@ pub fn generate_source_mutants(src: view str, max_mutants: u64) -> Vec<SourceMut
         }
 
         // 6. Error variant swap (`fail ErrA` -> `fail ErrB` when module defines >= 2 error variants)
-        let err_vars: Vec<str> = Vec.new()
-        let evp: u64 = 0u64
-        while evp < src.len() {
-            match find_substr_after(src, "| ", evp) {
-                Option.Some(p) => {
-                    let vs = p + 2u64
-                    let ve = vs
-                    while ve < src.len() {
-                        let eb = src.byte(ve)
-                        if (eb >= 65u8 && eb <= 90u8) || (eb >= 97u8 && eb <= 122u8) || (eb >= 48u8 && eb <= 57u8) || eb == 95u8 {
-                            ve = ve + 1u64
-                        } else {
-                            break
-                        }
-                    }
-                    if ve > vs && src.byte(vs) >= 65u8 && src.byte(vs) <= 90u8 {
-                        let vname = src[vs..ve]
-                        let dup = false
-                        let di: u64 = 0u64
-                        while di < err_vars.len() { if err_vars[di] == vname { dup = true; break }; di = di + 1u64 }
-                        if !dup { err_vars.push(vname.clone()) }
-                    }
-                    evp = p + 2u64
-                },
-                Option.None => break,
-            }
-        }
         if err_vars.len() >= 2u64 && mutants.len() < max_mutants {
             let fep = body_start
             while mutants.len() < max_mutants {
-                match find_substr_after(body_slice, "fail ", fep) {
+                match find_code_substr_after(src, "fail ", fep, body_end) {
                     Option.Some(p) => {
+                        if p > body_start && is_ident_byte(src.byte(p - 1u64)) {
+                            fep = p + 5u64
+                            continue
+                        }
                         let vs = p + 5u64
                         let ve = vs
-                        while ve < next_fn {
+                        while ve < body_end {
                             let eb = src.byte(ve)
-                            if (eb >= 65u8 && eb <= 90u8) || (eb >= 97u8 && eb <= 122u8) || (eb >= 48u8 && eb <= 57u8) || eb == 95u8 {
+                            if is_ident_byte(eb) {
                                 ve = ve + 1u64
                             } else {
                                 break
@@ -520,8 +490,6 @@ pub fn generate_source_mutants(src: view str, max_mutants: u64) -> Vec<SourceMut
                 }
             }
         }
-
-        scan_from = next_fn + 1u64
     }
 
     mutants

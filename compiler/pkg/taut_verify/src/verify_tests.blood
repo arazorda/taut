@@ -2150,7 +2150,7 @@ pub fn make_r(x: Int, y: Int) -> R
   requires y <= 10
   ensures match outcome { Ok(r) => r.a == x+1 && r.b == y+1, Fail(_) => false }
 = {
-  // ignored + comment - here
+  -- ignored + comment - here
   R { a: x+1, b: y+1 }
 }
 "#
@@ -2991,5 +2991,135 @@ pub fn strong(x: Int) -> Bool
         let ml3 = "module C114.Ml3\nlevel L3\nrealm shared\npub fn weak(x: Int)\n  -> Array(Int) = if x > 0 { [1] } else { [2] }\n"
         let mr_3 = mutate_spec_source("src/C114/Ml3.tt", ml3, opts, 20u64)?
         assert mr_3.survived >= 1u64
+    }
+}
+
+test "verify_c115_ast_span_mutate_comments_and_multiline" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let opts = VerifyOptions.default()
+        opts.replay_counterexamples = false
+
+        // 1. Multiline return type `->\n  Array(Int) = ...` paired with strong `positive`
+        let ml_arr = r#"module C115.MlArr
+level L3
+realm shared
+pub fn positive(x: Int) -> Bool
+  ensures match outcome { Ok(r) => r == (x > 0), Fail(_) => false }
+= x > 0
+pub fn weak(x: Int) ->
+  Array(Int) = if x > 0 { [1] } else { [2] }
+"#
+        let mr_ml = mutate_spec_source("src/C115/MlArr.tt", ml_arr, opts, 20u64)?
+        assert mr_ml.survived >= 1u64
+        assert mr_ml.kill_rate_pct < 100u64
+
+        // 2. Trailing comments before `\n= ` on strong & weak functions
+        let two_fns_weak = r#"module C115.TwoFnsWeak
+level L3
+realm shared
+pub fn strong_note(x: Int) -> Int
+  requires x >= 0
+  requires x <= 100
+  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false } -- postcondition
+= x + 1
+pub fn weak_ret(x: Int) -> Int -- picks
+= if x > 0 { 1 } else { 2 }
+"#
+        let mr_tfw = mutate_spec_source("src/C115/TwoFnsWeak.tt", two_fns_weak, opts, 20u64)?
+        assert mr_tfw.survived >= 1u64
+
+        let two_strong = r#"module C115.TwoStrong
+level L3
+realm shared
+pub fn a(x: Int) -> Int -- note
+  requires x >= 0 && x <= 100 -- non-negative
+  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false } -- postcondition
+= x + 1
+pub fn b(y: Int) -> Bool -- picks
+  requires y >= 0 -- non-negative
+  ensures match outcome { Ok(r) => r == (y > 0), Fail(_) => false } -- postcondition
+= y > 0
+"#
+        let mr_ts = mutate_spec_source("src/C115/TwoStrong.tt", two_strong, opts, 20u64)?
+        assert mr_ts.total >= 2u64
+        assert mr_ts.survived == 0u64
+        assert mr_ts.kill_rate_pct == 100u64
+
+        // 3. Parameters named `outlet : Int` and `my_error : Int` (note spaces before `:`)
+        // previously triggered `hdr.contains("let ")` / `hdr.contains("error ")`!
+        let param_outlet = r#"module C115.ParamOutlet
+level L3
+realm shared
+pub fn weak_outlet(outlet : Int) -> Int = if outlet > 0 { 1 } else { 2 }
+"#
+        let mr_out = mutate_spec_source("src/C115/ParamOutlet.tt", param_outlet, opts, 20u64)?
+        assert mr_out.survived >= 1u64
+
+        let param_error = r#"module C115.ParamError
+level L3
+realm shared
+pub fn weak_error(my_error : Int) -> Int = if my_error > 0 { 1 } else { 2 }
+"#
+        let mr_err = mutate_spec_source("src/C115/ParamError.tt", param_error, opts, 20u64)?
+        assert mr_err.survived >= 1u64
+
+        // 4. Trailing `-- comment + 1 > 0` INSIDE a strong function body MUST NOT be mutated!
+        let inner_cmt = r#"module C115.InnerCmt
+level L3
+realm shared
+pub fn strong_inner(x: Int) -> Int
+  requires x >= 0
+  requires x <= 100
+  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
+= {
+  let y = x + 1 -- comment + 1 > 0
+  y
+}
+"#
+        let mr_ic = mutate_spec_source("src/C115/InnerCmt.tt", inner_cmt, opts, 20u64)?
+        assert mr_ic.total >= 1u64
+        assert mr_ic.survived == 0u64
+        assert mr_ic.kill_rate_pct == 100u64
+
+        // 5. Leading `-- positive(x) = x > 0`, `pub let`, `pub domain`, and `assume` before strong & weak fns
+        let decls_strong = r#"module C115.DeclsStrong
+level L3
+realm shared
+-- positive(x) = x > 0
+pub let c: Array(Int) = [1 + 2]
+pub domain Small = Int in 0..=10
+assume ax(n: Int) -> Bool = n + 1 > n
+pub fn strong(x: Small) -> Bool
+  ensures match outcome { Ok(r) => r == (x > 0), Fail(_) => false }
+= x > 0
+"#
+        let mr_ds = mutate_spec_source("src/C115/DeclsStrong.tt", decls_strong, opts, 20u64)?
+        assert mr_ds.total >= 1u64
+        assert mr_ds.survived == 0u64
+        assert mr_ds.kill_rate_pct == 100u64
+
+        let decls_weak = r#"module C115.DeclsWeak
+level L3
+realm shared
+-- positive(x) = x > 0
+pub let c: Array(Int) = [1 + 2]
+pub domain Small = Int in 0..=10
+assume ax(n: Int) -> Bool = n + 1 > n
+pub fn weak(x: Small) -> Int = if x > 0 { 1 } else { 2 }
+"#
+        let mr_dw = mutate_spec_source("src/C115/DeclsWeak.tt", decls_weak, opts, 20u64)?
+        assert mr_dw.survived >= 1u64
+
+        // 6. Spec/proof functions MUST NOT be mutated, and invalid syntax returns empty mutants
+        let spec_only = r#"module C115.SpecOnly
+level L3
+realm shared
+spec fn helper(x: Int) -> Int = x + 1
+proof fn lemma_id(x: Int) -> Bool = x == x
+"#
+        let spec_muts = generate_source_mutants(spec_only, 20u64)
+        assert spec_muts.len() == 0u64
+        let bad_muts = generate_source_mutants("module Broken\nfn (", 20u64)
+        assert bad_muts.len() == 0u64
     }
 }

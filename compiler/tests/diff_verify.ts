@@ -1454,6 +1454,39 @@ async function main(): Promise<void> {
     });
 
     sectionMs.commit114 = Math.round(performance.now() - s12);
+
+    // -----------------------------------------------------------------------
+    // 13. Commit 115 AST-Span mutate.blood (Comments, Multiline & Param Names)
+    // -----------------------------------------------------------------------
+    const s13 = performance.now();
+
+    check("c115/ast-span-mutate-multiline-comments-and-params", () => {
+      // 1. Multiline `->\n  Array(Int) = ...` weak fn paired with strong fn
+      const mlProj = writeProj(join(work, "c115_ml"), {
+        "src/ML.tt": `module ML\nlevel L3\nrealm shared\npub fn positive(x: Int) -> Bool\n  ensures match outcome { Ok(r) => r == (x > 0), Fail(_) => false }\n= x > 0\npub fn weak(x: Int) ->\n  Array(Int) = if x > 0 { [1] } else { [2] }\n`,
+      });
+      const rMl = runBin(binPath, ["mutate-spec", "--json", mlProj]);
+      const jMl = parseJson<MutateJson>(rMl, "c115/ml");
+      assert(rMl.status === 1 && jMl.survived >= 1 && jMl.killRatePct < 100, `multiline ->\\nArray(Int) weak fn must survive: ${rMl.stdout}`);
+
+      // 2. Trailing `--` comments inside strong fn body and before `\n= `
+      const cmtProj = writeProj(join(work, "c115_cmt"), {
+        "src/CM.tt": `module CM\nlevel L3\nrealm shared\n-- positive(x) = x > 0\npub let c: Array(Int) = [1 + 2]\npub fn inc(x: Int) -> Int -- picks next\n  requires x >= 0 -- non-negative\n  requires x < 10\n  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false } -- postcondition\n= {\n  -- comment + 1 > 0\n  x + 1\n}\n`,
+      });
+      const rCmt = runBin(binPath, ["mutate-spec", "--json", cmtProj]);
+      const jCmt = parseJson<MutateJson>(rCmt, "c115/cmt");
+      assert(rCmt.status === 0 && jCmt.total >= 2 && jCmt.survived === 0 && jCmt.killRatePct === 100, `strong fn with -- comments must be 100% killed: ${rCmt.stdout}`);
+
+      // 3. Params named `outlet` / `my_error` must not confuse AST-span mutate
+      const nmProj = writeProj(join(work, "c115_nm"), {
+        "src/NM.tt": `module NM\nlevel L3\nrealm shared\npub fn weak_names(outlet: Int, my_error: Int) -> Int = if outlet > my_error { 1 } else { 2 }\n`,
+      });
+      const rNm = runBin(binPath, ["mutate-spec", "--json", nmProj]);
+      const jNm = parseJson<MutateJson>(rNm, "c115/nm");
+      assert(rNm.status === 1 && jNm.survived >= 1 && jNm.killRatePct < 100, `weak fn with outlet/my_error params must survive: ${rNm.stdout}`);
+    });
+
+    sectionMs.commit115 = Math.round(performance.now() - s13);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
