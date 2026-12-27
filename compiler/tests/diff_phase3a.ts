@@ -630,6 +630,34 @@ export async function merge(r1, r2) { try { r1.id = 666; } catch {} try { r2.id 
       const l125J = JSON.parse(l125Res.stdout) as { ok: boolean; diagnostics: Array<{ code: string; message: string }> };
       check(l125J.ok, `c129_l125 failed: ${JSON.stringify(l125J.diagnostics)}`);
 
+      // Commit 130: canon_id hash-consing positive controls
+      const labRes = runBin(
+        bin,
+        ["__diff-typecheck", "--stdin"],
+        `module Pos.C130Lab\nlevel L1\nrealm server\npub type L(a, b) = | Nil | Cons(a, b, L(a, Array(a)))\npub fn take(s: Scope, xs: L(Int, Text)) -> Int = 1\npub fn ok(xs: L(Int, Text)) -> Int uses { Async } = with_scope(fn(s) => take(s: s, xs: xs)).await\n`,
+      );
+      const labJ = JSON.parse(labRes.stdout) as { ok: boolean; diagnostics: Array<{ code: string; message: string }> };
+      check(labJ.ok, `c130_lab failed: ${JSON.stringify(labJ.diagnostics)}`);
+
+      const fanT0 = performance.now();
+      const fanRes = runBin(
+        bin,
+        ["__diff-typecheck", "--stdin"],
+        `module Pos.C130Fan15\nlevel L1\nrealm server\npub struct S0(a) {\n  x: a,\n}\npub struct S1(a) {\n  x: S0(Array(a)),\n  y: S0(Array(a)),\n  z: S0(Array(a)),\n}\npub struct S2(a) {\n  x: S1(Array(a)),\n  y: S1(Array(a)),\n  z: S1(Array(a)),\n}\npub struct S3(a) {\n  x: S2(Array(a)),\n  y: S2(Array(a)),\n  z: S2(Array(a)),\n}\npub struct S4(a) {\n  x: S3(Array(a)),\n  y: S3(Array(a)),\n  z: S3(Array(a)),\n}\npub struct S5(a) {\n  x: S4(Array(a)),\n  y: S4(Array(a)),\n  z: S4(Array(a)),\n}\npub struct S6(a) {\n  x: S5(Array(a)),\n  y: S5(Array(a)),\n  z: S5(Array(a)),\n}\npub struct S7(a) {\n  x: S6(Array(a)),\n  y: S6(Array(a)),\n  z: S6(Array(a)),\n}\npub struct S8(a) {\n  x: S7(Array(a)),\n  y: S7(Array(a)),\n  z: S7(Array(a)),\n}\npub struct S9(a) {\n  x: S8(Array(a)),\n  y: S8(Array(a)),\n  z: S8(Array(a)),\n}\npub struct S10(a) {\n  x: S9(Array(a)),\n  y: S9(Array(a)),\n  z: S9(Array(a)),\n}\npub struct S11(a) {\n  x: S10(Array(a)),\n  y: S10(Array(a)),\n  z: S10(Array(a)),\n}\npub struct S12(a) {\n  x: S11(Array(a)),\n  y: S11(Array(a)),\n  z: S11(Array(a)),\n}\npub struct S13(a) {\n  x: S12(Array(a)),\n  y: S12(Array(a)),\n  z: S12(Array(a)),\n}\npub struct S14(a) {\n  x: S13(Array(a)),\n  y: S13(Array(a)),\n  z: S13(Array(a)),\n}\npub struct S15(a) {\n  x: S14(Array(a)),\n  y: S14(Array(a)),\n  z: S14(Array(a)),\n}\npub fn pair(x: S15(Int), s: Scope) -> Int = 1\npub fn ok(x: S15(Int)) -> Int uses { Async } = with_scope(fn(s) => pair(x: x, s: s)).await\n`,
+      );
+      const fanMs = performance.now() - fanT0;
+      const fanJ = JSON.parse(fanRes.stdout) as { ok: boolean; diagnostics: Array<{ code: string; message: string }> };
+      check(fanJ.ok, `c130_fan15 failed: ${JSON.stringify(fanJ.diagnostics)}`);
+      check(fanMs < 1000, `c130_fan15 too slow: ${fanMs.toFixed(1)} ms (expected < 1000 ms)`);
+
+      const expl125Res = runBin(
+        bin,
+        ["__diff-typecheck", "--stdin"],
+        `module Pos.C130Expl125\nlevel L1\nrealm server\npub type L(a) = | Nil | Cons(a, L(a))\npub fn pair(p: L((((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int)), ((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int)), ((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int)), ((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int)), ((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int)))), s: Scope) -> Int = 1\npub fn ok(p: L((((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int)), ((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int)), ((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int)), ((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int)), ((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int))))) -> Int uses { Async } = with_scope(fn(s) => pair(p: p, s: s)).await\n`,
+      );
+      const expl125J = JSON.parse(expl125Res.stdout) as { ok: boolean; diagnostics: Array<{ code: string; message: string }> };
+      check(expl125J.ok, `c130_expl125 failed: ${JSON.stringify(expl125J.diagnostics)}`);
+
       // Cross-module `with_layer(Leaf.MyLayer, ...)`
       const xmProj = mkTmp("taut_p3a_xmlay_");
       const xmOut = join(xmProj, "out");

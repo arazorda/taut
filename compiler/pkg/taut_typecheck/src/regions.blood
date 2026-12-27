@@ -1337,66 +1337,216 @@ fn stamp_outer_sinks_range(
     (changed, out)
 }
 
-/// O(arity) exact instantiation key for generic nominals (`(kind_tag, def.raw, args[i].raw...)`).
-/// Never truncates, handles arbitrarily large `TypeId` arguments (e.g. 125-leaf tuples), and
-/// terminates generic recursive types (`List(T)`, `Even(T)`/`Odd(T)`) on the very first revisit.
-fn nominal_inst_key(pool: TypePool, tag: u8, def: DefId, args: TyRange) -> str {
-    let b = std.bytes.Bytes.new()
-    b.push_byte(tag)
-    b.push_u64(def.raw.to_u64())
-    b.push_byte(40u8)
-    let i: u32 = 0u32
-    while i < args.len {
-        if i > 0u32 { b.push_byte(44u8) }
-        b.push_u64(pool.id_at(args, i).raw.to_u64())
-        i = i + 1u32
+/// Exact structural hash-consing for `TypePool` nodes (memoized in `cids` and interned in `cint`).
+/// Never truncates, runs in O(direct children) per node, ignores region IDs (only structural
+/// `Ref` reachability matters for `nominal_has_carryable_ref`), and collapses freshly allocated
+/// compound type arguments (`Array(Int)`, `S_{i-1}(Array(a))`) to unique `u32` equivalence classes.
+fn canon_id(
+    pool: TypePool,
+    ty: TypeId,
+    mut cids: std.Map<u32, u32>,
+    mut cint: std.Map<str, u32>,
+) -> u32 {
+    if ty.raw == NO_TYPE {
+        return 0u32
     }
-    b.push_byte(41u8)
-    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+    match cids.get_view(ty.raw) {
+        .Some(v) => return v.to_owned(),
+        .None => {}
+    }
+    let b = std.bytes.Bytes.new()
+    match pool.kind(ty) {
+        TypeKind.Int => b.push_byte(73u8),
+        TypeKind.Int32 => { b.push_byte(73u8); b.push_byte(51u8) },
+        TypeKind.WrapInt32 => { b.push_byte(87u8); b.push_byte(51u8) },
+        TypeKind.BigInt => b.push_byte(71u8),
+        TypeKind.Decimal53 { scale } => { b.push_byte(68u8); b.push_u64(scale.to_u64()) },
+        TypeKind.DecimalBig { scale } => { b.push_byte(100u8); b.push_u64(scale.to_u64()) },
+        TypeKind.Float64 => b.push_byte(70u8),
+        TypeKind.FiniteFloat => { b.push_byte(70u8); b.push_byte(102u8) },
+        TypeKind.Bool => b.push_byte(66u8),
+        TypeKind.Text => b.push_byte(84u8),
+        TypeKind.StaticText => { b.push_byte(84u8); b.push_byte(115u8) },
+        TypeKind.Unit => b.push_byte(85u8),
+        TypeKind.Never => b.push_byte(78u8),
+        TypeKind.RoundingMode => b.push_byte(77u8),
+        TypeKind.ErrorTy => b.push_byte(69u8),
+        TypeKind.Scope { .. } => b.push_byte(112u8),
+        TypeKind.Domain { def, .. } => { b.push_byte(109u8); b.push_u64(def.raw.to_u64()) },
+        TypeKind.Error { def } => { b.push_byte(101u8); b.push_u64(def.raw.to_u64()) },
+        TypeKind.TypeVar { id, .. } => { b.push_byte(118u8); b.push_u64(id.to_u64()) },
+        TypeKind.Array { elem } => {
+            b.push_byte(91u8)
+            b.push_u64(canon_id(pool, elem, mut cids, mut cint).to_u64())
+        },
+        TypeKind.Ref { elem } => {
+            b.push_byte(114u8)
+            b.push_u64(canon_id(pool, elem, mut cids, mut cint).to_u64())
+        },
+        TypeKind.ArrayBuilder { elem, .. } => {
+            b.push_byte(98u8)
+            b.push_u64(canon_id(pool, elem, mut cids, mut cint).to_u64())
+        },
+        TypeKind.Task { elem, .. } => {
+            b.push_byte(107u8)
+            b.push_u64(canon_id(pool, elem, mut cids, mut cint).to_u64())
+        },
+        TypeKind.Secret { inner } => {
+            b.push_byte(120u8)
+            b.push_u64(canon_id(pool, inner, mut cids, mut cint).to_u64())
+        },
+        TypeKind.Schema { inner, .. } => {
+            b.push_byte(122u8)
+            b.push_u64(canon_id(pool, inner, mut cids, mut cint).to_u64())
+        },
+        TypeKind.Tuple { elems } => {
+            b.push_byte(40u8)
+            let i: u32 = 0u32
+            while i < elems.len {
+                if i > 0u32 { b.push_byte(44u8) }
+                b.push_u64(canon_id(pool, pool.id_at(elems, i), mut cids, mut cint).to_u64())
+                i = i + 1u32
+            }
+            b.push_byte(41u8)
+        },
+        TypeKind.Record { fields } => {
+            b.push_byte(123u8)
+            let i: u32 = 0u32
+            while i < fields.len {
+                if i > 0u32 { b.push_byte(44u8) }
+                let fe = pool.field_at(fields, i)
+                b.push_u64(fe.name.raw.to_u64())
+                b.push_byte(58u8)
+                b.push_u64(canon_id(pool, fe.ty, mut cids, mut cint).to_u64())
+                i = i + 1u32
+            }
+            b.push_byte(125u8)
+        },
+        TypeKind.Fn { params, ret, .. } => {
+            b.push_byte(102u8)
+            b.push_byte(40u8)
+            let i: u32 = 0u32
+            while i < params.len {
+                if i > 0u32 { b.push_byte(44u8) }
+                b.push_u64(canon_id(pool, pool.id_at(params, i), mut cids, mut cint).to_u64())
+                i = i + 1u32
+            }
+            b.push_byte(62u8)
+            b.push_u64(canon_id(pool, ret, mut cids, mut cint).to_u64())
+            b.push_byte(41u8)
+        },
+        TypeKind.Struct { def, args } => {
+            b.push_byte(83u8)
+            b.push_u64(def.raw.to_u64())
+            b.push_byte(40u8)
+            let i: u32 = 0u32
+            while i < args.len {
+                if i > 0u32 { b.push_byte(44u8) }
+                b.push_u64(canon_id(pool, pool.id_at(args, i), mut cids, mut cint).to_u64())
+                i = i + 1u32
+            }
+            b.push_byte(41u8)
+        },
+        TypeKind.Adt { def, args, .. } => {
+            b.push_byte(65u8)
+            b.push_u64(def.raw.to_u64())
+            b.push_byte(40u8)
+            let i: u32 = 0u32
+            while i < args.len {
+                if i > 0u32 { b.push_byte(44u8) }
+                b.push_u64(canon_id(pool, pool.id_at(args, i), mut cids, mut cint).to_u64())
+                i = i + 1u32
+            }
+            b.push_byte(41u8)
+        },
+        TypeKind.Opaque { def, args } => {
+            b.push_byte(79u8)
+            b.push_u64(def.raw.to_u64())
+            b.push_byte(40u8)
+            let i: u32 = 0u32
+            while i < args.len {
+                if i > 0u32 { b.push_byte(44u8) }
+                b.push_u64(canon_id(pool, pool.id_at(args, i), mut cids, mut cint).to_u64())
+                i = i + 1u32
+            }
+            b.push_byte(41u8)
+        },
+        TypeKind.ErrorSet { errs } => {
+            b.push_byte(113u8)
+            b.push_byte(40u8)
+            let i: u32 = 0u32
+            while i < errs.len {
+                if i > 0u32 { b.push_byte(44u8) }
+                b.push_u64(canon_id(pool, pool.id_at(errs, i), mut cids, mut cint).to_u64())
+                i = i + 1u32
+            }
+            b.push_byte(41u8)
+        },
+    }
+    let key: str = try { b.to_str()? } catch { std.Malformed { .. } => "" }
+    if key.len() == 0u64 {
+        return ty.raw
+    }
+    let cid: u32 = match cint.get_view(key) {
+        .Some(existing) => existing.to_owned(),
+        .None => {
+            let next_id: u32 = cint.len().to_u32() + 1u32
+            cint.insert(key, next_id)
+            next_id
+        },
+    }
+    cids.insert(ty.raw, cid)
+    cid
 }
 
 /// True if `ty` recursively contains a `Ref(elem)` whose `elem` can carry a region payload
 /// (never traverses `Fn.params`, substitutes generic nominal type arguments when inspecting
-/// template definitions, keys `seen_keys` on the canonical structural type key so generic
-/// recursive `List(Int)`/`Tree(Int)` return false immediately while `Cell(Int)`/`Cell(fn()->())`
-/// stay distinct, and increments `depth` ONLY on generic nominal unrolls, failing closed at
-/// `depth > 16u32` for genuine polymorphic recursion).
+/// template definitions, hash-conses structurally equal types via `canon_id` into `seen_cids`
+/// so generic recursive `P(k, Array(k))` / `List(T)` / 3-way fan-out `S15(Int)` terminate in
+/// linear time while `Cell(Int)`/`Cell(fn()->())` stay distinct, and increments `depth` ONLY
+/// on generic nominal unrolls, failing closed at `depth > 16u32` for polymorphic recursion).
 pub fn nominal_has_carryable_ref(
     mut pool: TypePool,
     payloads: NominalPayloadTable,
     ty: TypeId,
 ) -> bool {
-    let seen_tys: std.Set<u32> = std.Set.new()
+    let seen_cids: std.Set<u32> = std.Set.new()
     let seen_defs: std.Set<u64> = std.Set.new()
-    let seen_keys: std.Set<str> = std.Set.new()
-    nominal_has_ref_rec(mut pool, payloads, ty, mut seen_tys, mut seen_defs, mut seen_keys, 0u32)
+    let cids: std.Map<u32, u32> = std.Map.new()
+    let cint: std.Map<str, u32> = std.Map.new()
+    nominal_has_ref_rec(mut pool, payloads, ty, mut seen_cids, mut seen_defs, mut cids, mut cint, 0u32)
 }
 
 fn nominal_has_ref_rec(
     mut pool: TypePool,
     payloads: NominalPayloadTable,
     ty: TypeId,
-    mut seen_tys: std.Set<u32>,
+    mut seen_cids: std.Set<u32>,
     mut seen_defs: std.Set<u64>,
-    mut seen_keys: std.Set<str>,
+    mut cids: std.Map<u32, u32>,
+    mut cint: std.Map<str, u32>,
     depth: u32,
 ) -> bool {
-    if ty.raw == NO_TYPE || seen_tys.contains(ty.raw) {
+    if ty.raw == NO_TYPE {
         return false
     }
-    seen_tys.insert(ty.raw)
+    let cid: u32 = canon_id(pool, ty, mut cids, mut cint)
+    if seen_cids.contains(cid) {
+        return false
+    }
+    seen_cids.insert(cid)
     match pool.kind(ty) {
         TypeKind.Ref { elem } => ty_can_carry_region_payload(pool, payloads, elem),
-        TypeKind.Fn { ret, .. } => nominal_has_ref_rec(mut pool, payloads, ret, mut seen_tys, mut seen_defs, mut seen_keys, depth),
-        TypeKind.Array { elem } => nominal_has_ref_rec(mut pool, payloads, elem, mut seen_tys, mut seen_defs, mut seen_keys, depth),
-        TypeKind.ArrayBuilder { elem, .. } => nominal_has_ref_rec(mut pool, payloads, elem, mut seen_tys, mut seen_defs, mut seen_keys, depth),
-        TypeKind.Task { elem, .. } => nominal_has_ref_rec(mut pool, payloads, elem, mut seen_tys, mut seen_defs, mut seen_keys, depth),
-        TypeKind.Secret { inner } => nominal_has_ref_rec(mut pool, payloads, inner, mut seen_tys, mut seen_defs, mut seen_keys, depth),
-        TypeKind.Schema { inner, .. } => nominal_has_ref_rec(mut pool, payloads, inner, mut seen_tys, mut seen_defs, mut seen_keys, depth),
+        TypeKind.Fn { ret, .. } => nominal_has_ref_rec(mut pool, payloads, ret, mut seen_cids, mut seen_defs, mut cids, mut cint, depth),
+        TypeKind.Array { elem } => nominal_has_ref_rec(mut pool, payloads, elem, mut seen_cids, mut seen_defs, mut cids, mut cint, depth),
+        TypeKind.ArrayBuilder { elem, .. } => nominal_has_ref_rec(mut pool, payloads, elem, mut seen_cids, mut seen_defs, mut cids, mut cint, depth),
+        TypeKind.Task { elem, .. } => nominal_has_ref_rec(mut pool, payloads, elem, mut seen_cids, mut seen_defs, mut cids, mut cint, depth),
+        TypeKind.Secret { inner } => nominal_has_ref_rec(mut pool, payloads, inner, mut seen_cids, mut seen_defs, mut cids, mut cint, depth),
+        TypeKind.Schema { inner, .. } => nominal_has_ref_rec(mut pool, payloads, inner, mut seen_cids, mut seen_defs, mut cids, mut cint, depth),
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
             while i < elems.len {
-                if nominal_has_ref_rec(mut pool, payloads, pool.id_at(elems, i), mut seen_tys, mut seen_defs, mut seen_keys, depth) { return true }
+                if nominal_has_ref_rec(mut pool, payloads, pool.id_at(elems, i), mut seen_cids, mut seen_defs, mut cids, mut cint, depth) { return true }
                 i = i + 1u32
             }
             false
@@ -1404,7 +1554,7 @@ fn nominal_has_ref_rec(
         TypeKind.Record { fields } => {
             let i: u32 = 0u32
             while i < fields.len {
-                if nominal_has_ref_rec(mut pool, payloads, pool.field_at(fields, i).ty, mut seen_tys, mut seen_defs, mut seen_keys, depth) { return true }
+                if nominal_has_ref_rec(mut pool, payloads, pool.field_at(fields, i).ty, mut seen_cids, mut seen_defs, mut cids, mut cint, depth) { return true }
                 i = i + 1u32
             }
             false
@@ -1412,11 +1562,6 @@ fn nominal_has_ref_rec(
         TypeKind.Struct { def, args } => {
             if args.len > 0u32 {
                 if depth > 16u32 { return true }
-                let ck: str = nominal_inst_key(pool, 83u8, def, args)
-                if ck.len() > 0u64 {
-                    if seen_keys.contains(ck.clone()) { return false }
-                    seen_keys.insert(ck)
-                }
             } else {
                 let dk: u64 = (1u64 << 32u64) | def.raw.to_u64()
                 if seen_defs.contains(dk) { return false }
@@ -1424,7 +1569,7 @@ fn nominal_has_ref_rec(
             }
             let i: u32 = 0u32
             while i < args.len {
-                if nominal_has_ref_rec(mut pool, payloads, pool.id_at(args, i), mut seen_tys, mut seen_defs, mut seen_keys, depth) { return true }
+                if nominal_has_ref_rec(mut pool, payloads, pool.id_at(args, i), mut seen_cids, mut seen_defs, mut cids, mut cint, depth) { return true }
                 i = i + 1u32
             }
             let nd: u32 = if args.len > 0u32 { depth + 1u32 } else { depth }
@@ -1448,7 +1593,7 @@ fn nominal_has_ref_rec(
                     let j: u64 = 0u64
                     while j < fs.len() {
                         let ft = if has_subst { substitute_ty(mut pool, fs[j], subst) } else { fs[j] }
-                        if nominal_has_ref_rec(mut pool, payloads, ft, mut seen_tys, mut seen_defs, mut seen_keys, nd) { return true }
+                        if nominal_has_ref_rec(mut pool, payloads, ft, mut seen_cids, mut seen_defs, mut cids, mut cint, nd) { return true }
                         j = j + 1u64
                     }
                 }
@@ -1459,11 +1604,6 @@ fn nominal_has_ref_rec(
         TypeKind.Adt { def, args, .. } => {
             if args.len > 0u32 {
                 if depth > 16u32 { return true }
-                let ck: str = nominal_inst_key(pool, 65u8, def, args)
-                if ck.len() > 0u64 {
-                    if seen_keys.contains(ck.clone()) { return false }
-                    seen_keys.insert(ck)
-                }
             } else {
                 let dk: u64 = (2u64 << 32u64) | def.raw.to_u64()
                 if seen_defs.contains(dk) { return false }
@@ -1471,7 +1611,7 @@ fn nominal_has_ref_rec(
             }
             let i: u32 = 0u32
             while i < args.len {
-                if nominal_has_ref_rec(mut pool, payloads, pool.id_at(args, i), mut seen_tys, mut seen_defs, mut seen_keys, depth) { return true }
+                if nominal_has_ref_rec(mut pool, payloads, pool.id_at(args, i), mut seen_cids, mut seen_defs, mut cids, mut cint, depth) { return true }
                 i = i + 1u32
             }
             let nd: u32 = if args.len > 0u32 { depth + 1u32 } else { depth }
@@ -1495,7 +1635,7 @@ fn nominal_has_ref_rec(
                     let j: u64 = 0u64
                     while j < ps.len() {
                         let pt = if has_subst { substitute_ty(mut pool, ps[j], subst) } else { ps[j] }
-                        if nominal_has_ref_rec(mut pool, payloads, pt, mut seen_tys, mut seen_defs, mut seen_keys, nd) { return true }
+                        if nominal_has_ref_rec(mut pool, payloads, pt, mut seen_cids, mut seen_defs, mut cids, mut cint, nd) { return true }
                         j = j + 1u64
                     }
                 }
@@ -1506,11 +1646,6 @@ fn nominal_has_ref_rec(
         TypeKind.Opaque { def, args } => {
             if args.len > 0u32 {
                 if depth > 16u32 { return true }
-                let ck: str = nominal_inst_key(pool, 79u8, def, args)
-                if ck.len() > 0u64 {
-                    if seen_keys.contains(ck.clone()) { return false }
-                    seen_keys.insert(ck)
-                }
             } else {
                 let dk: u64 = (4u64 << 32u64) | def.raw.to_u64()
                 if seen_defs.contains(dk) { return false }
@@ -1518,7 +1653,7 @@ fn nominal_has_ref_rec(
             }
             let i: u32 = 0u32
             while i < args.len {
-                if nominal_has_ref_rec(mut pool, payloads, pool.id_at(args, i), mut seen_tys, mut seen_defs, mut seen_keys, depth) { return true }
+                if nominal_has_ref_rec(mut pool, payloads, pool.id_at(args, i), mut seen_cids, mut seen_defs, mut cids, mut cint, depth) { return true }
                 i = i + 1u32
             }
             let nd: u32 = if args.len > 0u32 { depth + 1u32 } else { depth }
@@ -1540,7 +1675,7 @@ fn nominal_has_ref_rec(
             match payloads.opaque_bases.get_view(def.raw) {
                 .Some(base) => {
                     let bt = if has_subst { substitute_ty(mut pool, base.to_owned(), subst) } else { base.to_owned() }
-                    nominal_has_ref_rec(mut pool, payloads, bt, mut seen_tys, mut seen_defs, mut seen_keys, nd)
+                    nominal_has_ref_rec(mut pool, payloads, bt, mut seen_cids, mut seen_defs, mut cids, mut cint, nd)
                 }
                 .None => false,
             }
