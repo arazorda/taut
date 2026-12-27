@@ -122,7 +122,7 @@ test "cache_seven_fingerprint_invariance_rules" {
 }
 
 test "cache_gate3_version_and_fails_uses_id_pool_exports" {
-    assert COMPILER_CACHE_VERSION == "tautc-phase3b-c131"
+    assert COMPILER_CACHE_VERSION == "tautc-phase3b-c132"
     let s1 = "module M\nlevel L1\nrealm server\npub cap Db in realm server\npub cap Net in realm server\npub error E = | X\npub error F = | Y\npub export fn g(n: Int) -> Int fails E uses { Db } = { n }\n"
     let s2 = "module M\nlevel L1\nrealm server\npub cap Db in realm server\npub cap Net in realm server\npub error E = | X\npub error F = | Y\npub export fn g(n: Int) -> Int fails F uses { Db } = { n }\n"
     let s3 = "module M\nlevel L1\nrealm server\npub cap Db in realm server\npub cap Net in realm server\npub error E = | X\npub error F = | Y\npub export fn g(n: Int) -> Int fails E uses { Net } = { n }\n"
@@ -316,5 +316,127 @@ test "cache_fp7_proof_local_transitive_ci_and_z3_only" {
         }
         assert !can_reuse_local_proof(te, pl_base, pa_1, false, false)
         ti = ti + 1u64
+    }
+}
+
+test "phase 3B.2: leading_imports_have_ui and leading_imports_have_rpc" {
+    // Single-line and multi-line UI imports
+    let ui_single: str = "import { el as _ui_el } from \"./_taut_ui.mjs\";\nexport function v() { return _ui_el(\"div\", {}, []); }\n"
+    assert leading_imports_have_ui(ui_single)
+    assert !leading_imports_have_rpc(ui_single)
+    assert !leading_imports_have_async(ui_single)
+
+    let ui_multi: str = "// generated\nimport {\n  el as _ui_el,\n  text as _ui_text,\n} from './_taut_ui.mjs';\nexport const x = 1;\n"
+    assert leading_imports_have_ui(ui_multi)
+    assert !leading_imports_have_rpc(ui_multi)
+
+    let ui_rel: str = "import {\n  empty as _ui_empty,\n} from \"../_taut_ui.mjs\";\nexport const y = 2;\n"
+    assert leading_imports_have_ui(ui_rel)
+
+    // Single-line and multi-line RPC imports
+    let rpc_single: str = "import { createRemoteClient as _rc } from \"./_taut_rpc.mjs\";\nexport const c = _rc;\n"
+    assert leading_imports_have_rpc(rpc_single)
+    assert !leading_imports_have_ui(rpc_single)
+    assert !leading_imports_have_async(rpc_single)
+
+    let rpc_multi: str = "/* block\ncomment */\nimport {\n  createRemoteHandler,\n  TautFail,\n} from '../_taut_rpc.mjs';\nexport const h = 1;\n"
+    assert leading_imports_have_rpc(rpc_multi)
+    assert !leading_imports_have_ui(rpc_multi)
+
+    // Negative: string literals in module body MUST NOT trigger emission!
+    let body_lit_ui: str = "import { _TautTrap } from \"./_runtime.mjs\";\nexport const s = \"import { el } from './_taut_ui.mjs'\";\n"
+    assert !leading_imports_have_ui(body_lit_ui)
+    assert !leading_imports_have_rpc(body_lit_ui)
+
+    let body_lit_rpc: str = "import { _TautTrap } from \"./_runtime.mjs\";\nexport function s() { return 'from \"./_taut_rpc.mjs\"'; }\n"
+    assert !leading_imports_have_rpc(body_lit_rpc)
+    assert !leading_imports_have_ui(body_lit_rpc)
+}
+
+test "phase 3B.2: pay-as-you-go UI/RPC runtime emission, refresh, and cold/warm cleanup" {
+    provide { std.sys.Host } {
+        let td = try { std.r#test.TempDir.with_prefix("taut_cache_3b2_")? } catch { _ => { assert false; return } }
+        let base: str = td.path().clone()
+        let src_sync: str = "${base}/sync/src"
+        let out_sync: str = "${base}/sync/out"
+        let cache_sync: str = "${base}/sync/cache"
+        let src_async: str = "${base}/async/src"
+        let out_async: str = "${base}/async/out"
+        let cache_async: str = "${base}/async/cache"
+        let _ = try { std.sys.Fs.make_dir_all(src_sync)? } catch { _ => { assert false; return } }
+        let _ = try { std.sys.Fs.make_dir_all(src_async)? } catch { _ => { assert false; return } }
+        let sync_src: [u8] = "module Main\nlevel L1\nrealm shared\npub fn add(a: Int, b: Int) -> Int = a + b\n"
+        let async_src: [u8] = "module Main\nlevel L1\nrealm server\npub fn later(a: Int) -> Int uses { Async } = with_scope(fn(s) => a).await\n"
+        let stale_b: [u8] = "stale"
+        let _ = try { std.sys.Fs.write_atomic("${src_sync}/Main.tt", sync_src)? } catch { _ => { assert false; return } }
+        let _ = try { std.sys.Fs.write_atomic("${src_async}/Main.tt", async_src)? } catch { _ => { assert false; return } }
+
+        // 1. Sync-only cold build + stale artifact cleanup + warm rebuild
+        let r_s1 = try { build_project_incremental("${base}/sync", out_sync, cache_sync, true, false)? } catch { _ => { assert false; return } }
+        assert r_s1.ok
+        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_async.mjs")? } catch { _ => true })
+        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_ui.mjs")? } catch { _ => true })
+        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_ui.d.ts")? } catch { _ => true })
+        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_rpc.mjs")? } catch { _ => true })
+        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_rpc.d.ts")? } catch { _ => true })
+
+        // Plant stale UI/RPC artifacts and confirm warm rebuild removes them!
+        let _ = try { std.sys.Fs.write_atomic("${out_sync}/_taut_ui.mjs", stale_b)? } catch { _ => () }
+        let _ = try { std.sys.Fs.write_atomic("${out_sync}/_taut_ui.d.ts", stale_b)? } catch { _ => () }
+        let _ = try { std.sys.Fs.write_atomic("${out_sync}/_taut_ui.d.mts", stale_b)? } catch { _ => () }
+        let _ = try { std.sys.Fs.write_atomic("${out_sync}/_taut_rpc.mjs", stale_b)? } catch { _ => () }
+        let _ = try { std.sys.Fs.write_atomic("${out_sync}/_taut_rpc.d.ts", stale_b)? } catch { _ => () }
+        let _ = try { std.sys.Fs.write_atomic("${out_sync}/_taut_rpc.d.mts", stale_b)? } catch { _ => () }
+        let r_s2 = try { build_project_incremental("${base}/sync", out_sync, cache_sync, true, false)? } catch { _ => { assert false; return } }
+        assert r_s2.ok
+        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_ui.mjs")? } catch { _ => true })
+        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_ui.d.ts")? } catch { _ => true })
+        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_ui.d.mts")? } catch { _ => true })
+        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_rpc.mjs")? } catch { _ => true })
+        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_rpc.d.ts")? } catch { _ => true })
+        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_rpc.d.mts")? } catch { _ => true })
+
+        // 2. Async-only cold + warm rebuild: _taut_async.mjs present, 0 UI/RPC files
+        let r_a1 = try { build_project_incremental("${base}/async", out_async, cache_async, true, false)? } catch { _ => { assert false; return } }
+        assert r_a1.ok
+        assert (try { std.sys.Fs.exists("${out_async}/_taut_async.mjs")? } catch { _ => false })
+        assert !(try { std.sys.Fs.exists("${out_async}/_taut_ui.mjs")? } catch { _ => true })
+        assert !(try { std.sys.Fs.exists("${out_async}/_taut_ui.d.ts")? } catch { _ => true })
+        assert !(try { std.sys.Fs.exists("${out_async}/_taut_rpc.mjs")? } catch { _ => true })
+        assert !(try { std.sys.Fs.exists("${out_async}/_taut_rpc.d.ts")? } catch { _ => true })
+
+        let r_a2 = try { build_project_incremental("${base}/async", out_async, cache_async, true, false)? } catch { _ => { assert false; return } }
+        assert r_a2.ok
+        assert (try { std.sys.Fs.exists("${out_async}/_taut_async.mjs")? } catch { _ => false })
+        assert !(try { std.sys.Fs.exists("${out_async}/_taut_ui.mjs")? } catch { _ => true })
+        assert !(try { std.sys.Fs.exists("${out_async}/_taut_rpc.mjs")? } catch { _ => true })
+
+        // 3. Direct emit + freshness + removal cycle for UI and RPC pairs
+        let stamp: std.Map<str, str> = std.Map.new()
+        let c1 = try { ensure_ui_runtime_fresh(out_sync, true, mut stamp)? } catch { _ => { assert false; return } }
+        let c2 = try { ensure_ui_runtime_fresh(out_sync, true, mut stamp)? } catch { _ => { assert false; return } }
+        assert c1
+        assert !c2
+        assert (try { std.sys.Fs.exists("${out_sync}/_taut_ui.mjs")? } catch { _ => false })
+        assert (try { std.sys.Fs.exists("${out_sync}/_taut_ui.d.ts")? } catch { _ => false })
+        assert (try { std.sys.Fs.exists("${out_sync}/_taut_ui.d.mts")? } catch { _ => false })
+        let c3 = try { ensure_rpc_runtime_fresh(out_sync, true, mut stamp)? } catch { _ => { assert false; return } }
+        let c4 = try { ensure_rpc_runtime_fresh(out_sync, true, mut stamp)? } catch { _ => { assert false; return } }
+        assert c3
+        assert !c4
+        assert (try { std.sys.Fs.exists("${out_sync}/_taut_rpc.mjs")? } catch { _ => false })
+        assert (try { std.sys.Fs.exists("${out_sync}/_taut_rpc.d.ts")? } catch { _ => false })
+        assert (try { std.sys.Fs.exists("${out_sync}/_taut_rpc.d.mts")? } catch { _ => false })
+        let c5 = try { ensure_ui_runtime_fresh(out_sync, false, mut stamp)? } catch { _ => { assert false; return } }
+        let c6 = try { ensure_rpc_runtime_fresh(out_sync, false, mut stamp)? } catch { _ => { assert false; return } }
+        assert c5
+        assert c6
+        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_ui.mjs")? } catch { _ => true })
+        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_ui.d.ts")? } catch { _ => true })
+        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_ui.d.mts")? } catch { _ => true })
+        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_rpc.mjs")? } catch { _ => true })
+        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_rpc.d.ts")? } catch { _ => true })
+        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_rpc.d.mts")? } catch { _ => true })
+        let _ = try { td.close()? } catch { _ => () }
     }
 }

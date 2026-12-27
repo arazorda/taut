@@ -839,6 +839,10 @@ fn emit_module_js(
     let layer_decl_idxs: Vec<u64> = Vec.new()
     let test_decl_idxs: Vec<(u64, bool)> = Vec.new()
     let let_decl_map: std.Map<str, u64> = std.Map.new()
+    let view_decl_map: std.Map<str, u64> = std.Map.new()
+    let fc_decl_map: std.Map<str, u64> = std.Map.new()
+    let fc_imports_out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let remote_handler_entries: Vec<(str, str)> = Vec.new()
     let td_i: u64 = 0u64
     while td_i < ast.decls.len() {
         match ast.decls[td_i] {
@@ -846,6 +850,8 @@ fn emit_module_js(
             taut_syntax.TopDecl.Opaque(o) => op_decl_map.insert(ast.idents[o.name.to_u64()].name.clone(), td_i),
             taut_syntax.TopDecl.Struct(s) => st_decl_map.insert(ast.idents[s.name.to_u64()].name.clone(), td_i),
             taut_syntax.TopDecl.Fn(f) => fn_decl_map.insert(ast.idents[f.name.to_u64()].name.clone(), td_i),
+            taut_syntax.TopDecl.View(v) => view_decl_map.insert(ast.idents[v.name.to_u64()].name.clone(), td_i),
+            taut_syntax.TopDecl.ForeignComponent(fc) => fc_decl_map.insert(ast.idents[fc.name.to_u64()].name.clone(), td_i),
             taut_syntax.TopDecl.ForeignFn(ff) => foreign_fn_map.insert(taut_syntax.Ast.path_str(ast, ff.target), td_i),
             taut_syntax.TopDecl.ForeignNpm(fnm) => {
                 let bnm = ast.idents[fnm.binding.to_u64()].name.clone()
@@ -1323,6 +1329,11 @@ fn emit_module_js(
             Option.Some(decl_iv) => {
                 match ast.decls[decl_iv.to_owned()] {
                     taut_syntax.TopDecl.Fn(fd) => {
+                        if finfo.is_remote_stub {
+                            emit_remote_stub_facade(mut ctx, env, finfo, mprefix, mname, mut internal_exports, mut exports, mut pub_ctx)
+                            fi = fi + 1u64
+                            continue
+                        }
                         if finfo.is_spec {
                             let prev_c: bool = ctx.in_contract
                             let prev_cm: bool = ctx.contract_mode
@@ -1730,6 +1741,9 @@ fn emit_module_js(
                         if finfo.is_pub && finfo.uses_names.len() == 0u64 && finfo.fails_defs.len() == 0u64 {
                             let _ = ensure_contract_fn_helper(mut ctx, m.fn_ids[fi])
                         }
+                        if finfo.is_remote && !finfo.is_remote_stub {
+                            emit_remote_handler_facade(mut pub_ctx, env, finfo, mname, mprefix, raw_sym, is_async_fn, mut exports, mut remote_handler_entries)
+                        }
                     },
                     _ => {},
                 }
@@ -1968,6 +1982,51 @@ fn emit_module_js(
         mi_mach = mi_mach + 1u64
     }
 
+    // Phase 3B.2: Emit `foreign component` wrappers, `view` declarations, and server RPC handler map.
+    let fci_loop: u64 = 0u64
+    while fci_loop < env.foreign_comps.len() {
+        let fci = env.foreign_comps[fci_loop]
+        if fci.mod_idx == mod_idx.to_u32() {
+            match fc_decl_map.get_view(fci.name) {
+                .Some(fc_iv) => match ast.decls[fc_iv.to_owned()] {
+                    taut_syntax.TopDecl.ForeignComponent(fcd) => {
+                        emit_foreign_component_js(mut ctx, ast, fci, fcd, mprefix, foreign_npm_bindings, mut fc_imports_out, mut internal_exports, mut exports, mut pub_ctx)
+                    },
+                    _ => {},
+                },
+                .None => {},
+            }
+        }
+        fci_loop = fci_loop + 1u64
+    }
+    let vi_loop: u64 = 0u64
+    while vi_loop < env.views.len() {
+        let vinfo = env.views[vi_loop]
+        if vinfo.mod_idx == mod_idx.to_u32() {
+            match view_decl_map.get_view(vinfo.name) {
+                .Some(v_iv) => match ast.decls[v_iv.to_owned()] {
+                    taut_syntax.TopDecl.View(vd) => {
+                        emit_view_decl_js(mut ctx, vinfo, vd, mprefix, mut internal_exports, mut exports, mut pub_ctx)
+                    },
+                    _ => {},
+                },
+                .None => {},
+            }
+        }
+        vi_loop = vi_loop + 1u64
+    }
+    if remote_handler_entries.len() > 0u64 {
+        pub_ctx.emit_str("export const __tautRemoteHandlers = {\n")
+        let rhi: u64 = 0u64
+        while rhi < remote_handler_entries.len() {
+            let (rqnm, rhsym) = remote_handler_entries[rhi]
+            pub_ctx.emit_str("  ${json_quote_str(rqnm)}: ${rhsym},\n")
+            rhi = rhi + 1u64
+        }
+        pub_ctx.emit_str("};\n\n")
+        exports.push("__tautRemoteHandlers")
+    }
+
     // Assemble `_internal/<Mod>.mjs` bytes and finalize real AST-span VLQ sourcemap.
     ctx.sync_smap()
     if ctx.narrow_helpers_out.len() > 0u64 {
@@ -1999,6 +2058,15 @@ fn emit_module_js(
     if ctx.uses_async_runtime {
         let rt_file: view str = if sim_runtime_import { "../_taut_sim.mjs" } else { "../_taut_async.mjs" }
         extra_int_imps.push_str("import { _tautBox, _tautUnbox } from \"${rt_file}\";\n")
+    }
+    if ctx.uses_ui_runtime {
+        emit_ui_runtime_imports(mut extra_int_imps, "../_taut_ui.mjs")
+    }
+    if ctx.uses_rpc_runtime {
+        emit_rpc_runtime_imports(mut extra_int_imps, "../_taut_rpc.mjs")
+    }
+    if fc_imports_out.len() > 0u64 {
+        extra_int_imps.push_bytes(fc_imports_out.view_of())
     }
     let ti_int: u64 = 0u64
     while ti_int < trans_imports.len() {
@@ -2050,6 +2118,12 @@ fn emit_module_js(
         } else {
             fac_out.push_str("import { _tautBox, _tautUnbox, runAsync } from \"./_taut_async.mjs\";\n")
         }
+    }
+    if pub_ctx.uses_ui_runtime {
+        emit_ui_runtime_imports(mut fac_out, "./_taut_ui.mjs")
+    }
+    if pub_ctx.uses_rpc_runtime {
+        emit_rpc_runtime_imports(mut fac_out, "./_taut_rpc.mjs")
     }
     if internal_exports.len() > 0u64 {
         fac_out.push_str("import {\n")

@@ -1,0 +1,1019 @@
+namespace taut_js
+
+// Phase 3B.2 (Commit 132) — Pay-as-you-go JS codegen for `view` blocks,
+// `foreign component` wrappers, and `remote fn` client stubs + server handlers.
+// Zero `_taut_ui.mjs` or `_taut_rpc.mjs` overhead on non-UI / non-RPC modules.
+
+pub fn is_ui_html_elem(name: view str) -> bool {
+    name == "div" || name == "span" || name == "p"
+        || name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "h5" || name == "h6"
+        || name == "section" || name == "article" || name == "header" || name == "footer"
+        || name == "nav" || name == "main" || name == "aside"
+        || name == "ul" || name == "ol" || name == "li"
+        || name == "a" || name == "button" || name == "form" || name == "label"
+        || name == "input" || name == "textarea" || name == "select" || name == "option"
+        || name == "img" || name == "table" || name == "thead" || name == "tbody"
+        || name == "tr" || name == "th" || name == "td"
+        || name == "strong" || name == "em" || name == "code" || name == "pre"
+        || name == "br" || name == "hr" || name == "small"
+        || name == "figure" || name == "figcaption"
+        || name == "dl" || name == "dt" || name == "dd" || name == "dialog"
+}
+
+pub fn is_ui_builtin_ty(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, target_def: u32) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE { return false }
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Opaque { def, .. } => def.raw == target_def,
+        taut_typecheck.TypeKind.Adt { def, .. } => def.raw == target_def,
+        _ => false,
+    }
+}
+
+pub fn is_button_kind_ty(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool {
+    is_ui_builtin_ty(env, ty, env.button_kind_def.raw)
+}
+
+pub fn is_img_alt_ty(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool {
+    is_ui_builtin_ty(env, ty, env.img_alt_def.raw)
+}
+
+pub fn lookup_view_info(ctx: JsEmitCtx, mod_prefix: view str, name: view str) -> Option<u32> {
+    let target_mi: u32 = if mod_prefix.is_empty() {
+        ctx.mod_idx
+    } else {
+        match resolve_mod_idx_js(ctx.type_env, ctx.mod_idx, mod_prefix) {
+            .Some(mi) => mi,
+            .None => return .None,
+        }
+    }
+    let i: u64 = 0u64
+    while i < ctx.type_env.views.len() {
+        let v = ctx.type_env.views[i]
+        if v.mod_idx == target_mi && v.name == name {
+            return .Some(i.to_u32())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn lookup_foreign_comp_info(ctx: JsEmitCtx, mod_prefix: view str, name: view str) -> Option<u32> {
+    let target_mi: u32 = if mod_prefix.is_empty() {
+        ctx.mod_idx
+    } else {
+        match resolve_mod_idx_js(ctx.type_env, ctx.mod_idx, mod_prefix) {
+            .Some(mi) => mi,
+            .None => return .None,
+        }
+    }
+    let i: u64 = 0u64
+    while i < ctx.type_env.foreign_comps.len() {
+        let fc = ctx.type_env.foreign_comps[i]
+        if fc.mod_idx == target_mi && fc.name == name {
+            return .Some(i.to_u32())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn view_raw_sym(mod_name: view str, name: view str) -> str {
+    "_view$$${mangle_mod_prefix(mod_name)}$$${name}"
+}
+
+pub fn fc_raw_sym(mod_name: view str, name: view str) -> str {
+    "_fc$$${mangle_mod_prefix(mod_name)}$$${name}"
+}
+
+pub fn remote_client_fn_name(name: view str) -> str {
+    if name.len() == 0u64 { return "createRemoteClient" }
+    let first: u8 = name.byte(0u64)
+    if first >= 97u8 && first <= 122u8 {
+        let b = std.bytes.Bytes.new()
+        b.push_str("create")
+        b.push_byte(first - 32u8)
+        b.push_str(name[1u64..])
+        b.push_str("Client")
+        return try { std.bytes.Bytes.into_str(move b)? } catch { _ => "create${name}Client" }
+    }
+    "create${name}Client"
+}
+
+fn push_ui_json_str(mut out: std.bytes.Bytes, s: view str) {
+    let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opts)
+}
+
+pub fn emit_ui_runtime_imports(mut out: std.bytes.Bytes, path: view str) {
+    out.push_str("import { el as _ui_el, text as _ui_text, frag as _ui_frag, empty as _ui_empty, mapView as _ui_mapView, keyedList as _ui_keyedList, foreignEl as _ui_foreignEl, classList as _ui_classList, urlVal as _ui_urlVal } from \"${path}\";\n")
+}
+
+pub fn emit_rpc_runtime_imports(mut out: std.bytes.Bytes, path: view str) {
+    out.push_str("import { createRemoteClient as _rpc_createRemoteClient, createRemoteHandler as _rpc_createRemoteHandler, TautDefect as _rpc_TautDefect } from \"${path}\";\n")
+}
+
+fn unwrap_paren_str_val(ast: taut_syntax.Ast, expr_id: u32) -> Option<str> {
+    let cur: u32 = expr_id
+    let guard: u32 = 0u32
+    while cur != taut_syntax.NO_ID && cur.to_u64() < ast.exprs.len() && guard < 64u32 {
+        match ast.exprs[cur.to_u64()].kind {
+            taut_syntax.ExprKind.Paren { inner } => {
+                cur = inner
+                guard = guard + 1u32
+            },
+            taut_syntax.ExprKind.StrLit { val } => return .Some(val.clone()),
+            taut_syntax.ExprKind.MultilineStrLit { val, .. } => return .Some(val.clone()),
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+fn emit_view_children_array_js(mut ctx: JsEmitCtx, blk_id: u32) {
+    if blk_id == taut_syntax.NO_ID || blk_id.to_u64() >= ctx.ast.exprs.len() {
+        ctx.out.push_str("[]")
+        return
+    }
+    match ctx.ast.exprs[blk_id.to_u64()].kind {
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let has_let: bool = false
+            let i: u32 = 0u32
+            while i < stmts.len {
+                if ctx.ast.stmts[(stmts.start + i).to_u64()].kind is taut_syntax.StmtKind.Let { .. } {
+                    has_let = true
+                    break
+                }
+                i = i + 1u32
+            }
+            if has_let {
+                ctx.out.push_str("[")
+                emit_view_block_js(mut ctx, blk_id)
+                ctx.out.push_str("]")
+                return
+            }
+            ctx.out.push_str("[")
+            let first: bool = true
+            i = 0u32
+            while i < stmts.len {
+                match ctx.ast.stmts[(stmts.start + i).to_u64()].kind {
+                    taut_syntax.StmtKind.Expr { expr } => {
+                        if !first { ctx.out.push_str(", ") }
+                        emit_view_child_js(mut ctx, expr)
+                        first = false
+                    },
+                    taut_syntax.StmtKind.Let { .. } => {},
+                }
+                i = i + 1u32
+            }
+            if tail != taut_syntax.NO_ID {
+                if !first { ctx.out.push_str(", ") }
+                emit_view_child_js(mut ctx, tail)
+            }
+            ctx.out.push_str("]")
+        },
+        _ => {
+            ctx.out.push_str("[")
+            emit_view_child_js(mut ctx, blk_id)
+            ctx.out.push_str("]")
+        },
+    }
+}
+
+pub fn emit_view_block_js(mut ctx: JsEmitCtx, blk_id: u32) {
+    ctx.uses_ui_runtime = true
+    if blk_id == taut_syntax.NO_ID || blk_id.to_u64() >= ctx.ast.exprs.len() {
+        ctx.out.push_str("_ui_empty()")
+        return
+    }
+    match ctx.ast.exprs[blk_id.to_u64()].kind {
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let let_count: u32 = 0u32
+            let child_ids: Vec<u32> = Vec.new()
+            let i: u32 = 0u32
+            while i < stmts.len {
+                match ctx.ast.stmts[(stmts.start + i).to_u64()].kind {
+                    taut_syntax.StmtKind.Let { .. } => { let_count = let_count + 1u32 },
+                    taut_syntax.StmtKind.Expr { expr } => child_ids.push(expr),
+                }
+                i = i + 1u32
+            }
+            if tail != taut_syntax.NO_ID {
+                child_ids.push(tail)
+            }
+            if let_count == 0u32 {
+                if child_ids.len() == 0u64 {
+                    ctx.out.push_str("_ui_empty()")
+                    return
+                }
+                if child_ids.len() == 1u64 {
+                    emit_view_child_js(mut ctx, child_ids[0])
+                    return
+                }
+                ctx.out.push_str("_ui_frag([")
+                let ci: u64 = 0u64
+                while ci < child_ids.len() {
+                    if ci > 0u64 { ctx.out.push_str(", ") }
+                    emit_view_child_js(mut ctx, child_ids[ci])
+                    ci = ci + 1u64
+                }
+                ctx.out.push_str("])")
+                return
+            }
+            ctx.out.push_str("(() => {\n")
+            ctx.indent = ctx.indent + 1u32
+            ctx.push_scope()
+            let saved_iv: bool = ctx.in_view_emit
+            i = 0u32
+            while i < stmts.len {
+                match ctx.ast.stmts[(stmts.start + i).to_u64()].kind {
+                    taut_syntax.StmtKind.Let { .. } => {
+                        ctx.in_view_emit = false
+                        emit_stmt_js(mut ctx, stmts.start + i)
+                    },
+                    taut_syntax.StmtKind.Expr { .. } => {},
+                }
+                i = i + 1u32
+            }
+            ctx.in_view_emit = true
+            ctx.write_indent()
+            ctx.out.push_str("return ")
+            if child_ids.len() == 0u64 {
+                ctx.out.push_str("_ui_empty()")
+            } else if child_ids.len() == 1u64 {
+                emit_view_child_js(mut ctx, child_ids[0])
+            } else {
+                ctx.out.push_str("_ui_frag([")
+                let ci: u64 = 0u64
+                while ci < child_ids.len() {
+                    if ci > 0u64 { ctx.out.push_str(", ") }
+                    emit_view_child_js(mut ctx, child_ids[ci])
+                    ci = ci + 1u64
+                }
+                ctx.out.push_str("])")
+            }
+            ctx.out.push_str(";\n")
+            ctx.in_view_emit = saved_iv
+            ctx.pop_scope()
+            ctx.indent = ctx.indent - 1u32
+            ctx.write_indent()
+            ctx.out.push_str("})()")
+        },
+        _ => emit_view_child_js(mut ctx, blk_id),
+    }
+}
+
+fn emit_view_html_props_js(mut ctx: JsEmitCtx, elem_name: view str, args: taut_syntax.SliceRange) {
+    let saved_iv: bool = ctx.in_view_emit
+    ctx.in_view_emit = false
+    if args.len == 0u32 {
+        ctx.out.push_str("{}")
+        ctx.in_view_emit = saved_iv
+        return
+    }
+    ctx.out.push_str("{ ")
+    let i: u32 = 0u32
+    while i < args.len {
+        if i > 0u32 { ctx.out.push_str(", ") }
+        let ca: view taut_syntax.CallArg = ctx.ast.call_args[(args.start + i).to_u64()]
+        if ca.kind == 1u8 {
+            let lnm: view str = ctx.ast.idents[ca.label.to_u64()].name
+            push_ui_json_str(mut ctx.out, lnm)
+            ctx.out.push_str(": ")
+            if elem_name == "button" && lnm == "kind" {
+                emit_button_kind_arg_js(mut ctx, ca.value)
+            } else if elem_name == "img" && lnm == "alt" {
+                emit_img_alt_arg_js(mut ctx, ca.value)
+            } else {
+                emit_expr_js(mut ctx, ca.value)
+            }
+        } else {
+            let k_s = "_p${i}"
+            push_ui_json_str(mut ctx.out, k_s)
+            ctx.out.push_str(": ")
+            emit_expr_js(mut ctx, ca.value)
+        }
+        i = i + 1u32
+    }
+    ctx.out.push_str(" }")
+    ctx.in_view_emit = saved_iv
+}
+
+fn emit_button_kind_arg_js(mut ctx: JsEmitCtx, expr_id: u32) {
+    let eu: u32 = unwrap_paren_expr(ctx.ast, expr_id)
+    match ctx.ast.exprs[eu.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => {
+            let nm = ctx.ast.idents[name.to_u64()].name
+            if nm == "Button" || nm == "Submit" || nm == "Reset" {
+                push_ui_json_str(mut ctx.out, nm)
+                return
+            }
+        },
+        taut_syntax.ExprKind.PathExpr { path } => {
+            let (_, last) = path_parts(ctx.ast, path)
+            if last == "Button" || last == "Submit" || last == "Reset" {
+                push_ui_json_str(mut ctx.out, last)
+                return
+            }
+        },
+        _ => {},
+    }
+    emit_expr_js(mut ctx, expr_id)
+}
+
+fn emit_img_alt_arg_js(mut ctx: JsEmitCtx, expr_id: u32) {
+    let eu: u32 = unwrap_paren_expr(ctx.ast, expr_id)
+    match ctx.ast.exprs[eu.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => {
+            if ctx.ast.idents[name.to_u64()].name == "Decorative" {
+                ctx.out.push_str("{ tag: \"Decorative\" }")
+                return
+            }
+        },
+        taut_syntax.ExprKind.PathExpr { path } => {
+            let (_, last) = path_parts(ctx.ast, path)
+            if last == "Decorative" {
+                ctx.out.push_str("{ tag: \"Decorative\" }")
+                return
+            }
+        },
+        _ => {},
+    }
+    emit_expr_js(mut ctx, expr_id)
+}
+
+pub fn emit_view_builtin_call_js(
+    mut ctx: JsEmitCtx,
+    callee: u32,
+    args: taut_syntax.SliceRange,
+    trailing_block: u32,
+    pipe_left: u32,
+) -> bool {
+    let eff: u32 = unwrap_paren_expr(ctx.ast, callee)
+    let arg_ids: Vec<u32> = collect_arg_expr_ids(ctx.ast, args, pipe_left)
+    match field_chain_parts(ctx.ast, eff) {
+        .Some((pre, fn_name)) => {
+            let mod_ns: view str = if pre.starts_with("Core.") { pre[5u64..] } else { pre }
+            if mod_ns == "View" && !is_user_mod_sym_js(ctx, pre, fn_name) {
+                ctx.uses_ui_runtime = true
+                let saved_iv = ctx.in_view_emit
+                ctx.in_view_emit = false
+                if fn_name == "fragment" && arg_ids.len() == 1u64 {
+                    ctx.out.push_str("_ui_frag(")
+                    emit_expr_js(mut ctx, arg_ids[0])
+                    ctx.out.push_str(")")
+                    ctx.in_view_emit = saved_iv
+                    return true
+                }
+                if fn_name == "map" && arg_ids.len() == 2u64 {
+                    ctx.out.push_str("_ui_mapView(")
+                    emit_expr_js(mut ctx, arg_ids[0])
+                    ctx.out.push_str(", ")
+                    emit_expr_js(mut ctx, arg_ids[1])
+                    ctx.out.push_str(")")
+                    ctx.in_view_emit = saved_iv
+                    return true
+                }
+                ctx.in_view_emit = saved_iv
+            }
+            if mod_ns == "ImgAlt" && fn_name == "Description" && arg_ids.len() == 1u64 {
+                let saved_iv = ctx.in_view_emit
+                ctx.in_view_emit = false
+                ctx.out.push_str("({ tag: \"Description\", value: ")
+                emit_expr_js(mut ctx, arg_ids[0])
+                ctx.out.push_str(" })")
+                ctx.in_view_emit = saved_iv
+                return true
+            }
+            if mod_ns == "Url" && arg_ids.len() == 1u64 {
+                if fn_name == "parse_literal" {
+                    let saved_iv = ctx.in_view_emit
+                    ctx.in_view_emit = false
+                    emit_expr_js(mut ctx, arg_ids[0])
+                    ctx.in_view_emit = saved_iv
+                    return true
+                }
+                if fn_name == "parse" {
+                    ctx.uses_ui_runtime = true
+                    let saved_iv = ctx.in_view_emit
+                    ctx.in_view_emit = false
+                    ctx.out.push_str("_ui_urlVal(")
+                    emit_expr_js(mut ctx, arg_ids[0])
+                    ctx.out.push_str(")")
+                    ctx.in_view_emit = saved_iv
+                    return true
+                }
+            }
+            if mod_ns == "ClassList" {
+                let saved_iv = ctx.in_view_emit
+                ctx.in_view_emit = false
+                if fn_name == "of" && arg_ids.len() == 1u64 {
+                    emit_expr_js(mut ctx, arg_ids[0])
+                    ctx.in_view_emit = saved_iv
+                    return true
+                }
+                if fn_name == "from" && arg_ids.len() == 1u64 {
+                    ctx.uses_ui_runtime = true
+                    ctx.out.push_str("_ui_classList(")
+                    emit_expr_js(mut ctx, arg_ids[0])
+                    ctx.out.push_str(")")
+                    ctx.in_view_emit = saved_iv
+                    return true
+                }
+                if fn_name == "join" && arg_ids.len() == 2u64 {
+                    ctx.uses_ui_runtime = true
+                    ctx.out.push_str("((_a, _b) => _ui_classList([_a?._c ? _a.value : _a, _b?._c ? _b.value : _b]))(")
+                    emit_expr_js(mut ctx, arg_ids[0])
+                    ctx.out.push_str(", ")
+                    emit_expr_js(mut ctx, arg_ids[1])
+                    ctx.out.push_str(")")
+                    ctx.in_view_emit = saved_iv
+                    return true
+                }
+                ctx.in_view_emit = saved_iv
+            }
+            // Qualified call to another module's `view` or `foreign component`.
+            match lookup_view_info(ctx, pre, fn_name) {
+                .Some(vi) => {
+                    ctx.uses_ui_runtime = true
+                    let vinfo = ctx.type_env.views[vi.to_u64()]
+                    let vmn = mod_name_of_idx(ctx.type_env, vinfo.mod_idx)
+                    let vsym = qualify_mod_sym(ctx, vinfo.mod_idx, view_raw_sym(vmn, vinfo.name))
+                    let ordered = collect_ordered_arg_ids(ctx.ast, args, pipe_left, vinfo.param_names.view_of())
+                    let saved_iv = ctx.in_view_emit
+                    ctx.in_view_emit = false
+                    ctx.out.push_str("${vsym}(")
+                    let ai: u64 = 0u64
+                    while ai < ordered.len() {
+                        if ai > 0u64 { ctx.out.push_str(", ") }
+                        emit_expr_js(mut ctx, ordered[ai])
+                        ai = ai + 1u64
+                    }
+                    ctx.out.push_str(")")
+                    ctx.in_view_emit = saved_iv
+                    return true
+                },
+                .None => {},
+            }
+            match lookup_foreign_comp_info(ctx, pre, fn_name) {
+                .Some(fci_idx) => {
+                    ctx.uses_ui_runtime = true
+                    let fci = ctx.type_env.foreign_comps[fci_idx.to_u64()]
+                    let fmn = mod_name_of_idx(ctx.type_env, fci.mod_idx)
+                    let fsym = qualify_mod_sym(ctx, fci.mod_idx, fc_raw_sym(fmn, fci.name))
+                    let ordered = collect_ordered_arg_ids(ctx.ast, args, pipe_left, fci.param_names.view_of())
+                    let saved_iv = ctx.in_view_emit
+                    ctx.in_view_emit = false
+                    ctx.out.push_str("${fsym}(")
+                    let ai: u64 = 0u64
+                    while ai < ordered.len() {
+                        if ai > 0u64 { ctx.out.push_str(", ") }
+                        emit_expr_js(mut ctx, ordered[ai])
+                        ai = ai + 1u64
+                    }
+                    if trailing_block != taut_syntax.NO_ID {
+                        if ordered.len() > 0u64 { ctx.out.push_str(", ") }
+                        ctx.in_view_emit = true
+                        emit_view_children_array_js(mut ctx, trailing_block)
+                    }
+                    ctx.out.push_str(")")
+                    ctx.in_view_emit = saved_iv
+                    return true
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    // Bare `Var` calls (`text(...)`, `div(...) { ... }`, local `view`, local `foreign component`).
+    match ctx.ast.exprs[eff.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => {
+            let nm: view str = ctx.ast.idents[name.to_u64()].name
+            if nm == "text" && arg_ids.len() == 1u64 && trailing_block == taut_syntax.NO_ID {
+                if lookup_fn_info(ctx, "", "text") is .None {
+                    ctx.uses_ui_runtime = true
+                    let saved_iv = ctx.in_view_emit
+                    ctx.in_view_emit = false
+                    ctx.out.push_str("_ui_text(")
+                    emit_expr_js(mut ctx, arg_ids[0])
+                    ctx.out.push_str(")")
+                    ctx.in_view_emit = saved_iv
+                    return true
+                }
+            }
+            if ctx.in_view_emit && is_ui_html_elem(nm) && (lookup_fn_info(ctx, "", nm) is .None) {
+                ctx.uses_ui_runtime = true
+                ctx.out.push_str("_ui_el(")
+                push_ui_json_str(mut ctx.out, nm)
+                ctx.out.push_str(", ")
+                emit_view_html_props_js(mut ctx, nm, args)
+                ctx.out.push_str(", ")
+                if trailing_block != taut_syntax.NO_ID {
+                    emit_view_children_array_js(mut ctx, trailing_block)
+                } else {
+                    ctx.out.push_str("[]")
+                }
+                ctx.out.push_str(")")
+                return true
+            }
+            match lookup_view_info(ctx, "", nm) {
+                .Some(vi) => {
+                    ctx.uses_ui_runtime = true
+                    let vinfo = ctx.type_env.views[vi.to_u64()]
+                    let vmn = mod_name_of_idx(ctx.type_env, vinfo.mod_idx)
+                    let vsym = qualify_mod_sym(ctx, vinfo.mod_idx, view_raw_sym(vmn, vinfo.name))
+                    let ordered = collect_ordered_arg_ids(ctx.ast, args, pipe_left, vinfo.param_names.view_of())
+                    let saved_iv = ctx.in_view_emit
+                    ctx.in_view_emit = false
+                    ctx.out.push_str("${vsym}(")
+                    let ai: u64 = 0u64
+                    while ai < ordered.len() {
+                        if ai > 0u64 { ctx.out.push_str(", ") }
+                        emit_expr_js(mut ctx, ordered[ai])
+                        ai = ai + 1u64
+                    }
+                    ctx.out.push_str(")")
+                    ctx.in_view_emit = saved_iv
+                    return true
+                },
+                .None => {},
+            }
+            match lookup_foreign_comp_info(ctx, "", nm) {
+                .Some(fci_idx) => {
+                    ctx.uses_ui_runtime = true
+                    let fci = ctx.type_env.foreign_comps[fci_idx.to_u64()]
+                    let fmn = mod_name_of_idx(ctx.type_env, fci.mod_idx)
+                    let fsym = qualify_mod_sym(ctx, fci.mod_idx, fc_raw_sym(fmn, fci.name))
+                    let ordered = collect_ordered_arg_ids(ctx.ast, args, pipe_left, fci.param_names.view_of())
+                    let saved_iv = ctx.in_view_emit
+                    ctx.in_view_emit = false
+                    ctx.out.push_str("${fsym}(")
+                    let ai: u64 = 0u64
+                    while ai < ordered.len() {
+                        if ai > 0u64 { ctx.out.push_str(", ") }
+                        emit_expr_js(mut ctx, ordered[ai])
+                        ai = ai + 1u64
+                    }
+                    if trailing_block != taut_syntax.NO_ID {
+                        if ordered.len() > 0u64 { ctx.out.push_str(", ") }
+                        ctx.in_view_emit = true
+                        emit_view_children_array_js(mut ctx, trailing_block)
+                    }
+                    ctx.out.push_str(")")
+                    ctx.in_view_emit = saved_iv
+                    return true
+                },
+                .None => {},
+            }
+        },
+        taut_syntax.ExprKind.PathExpr { path } => {
+            let (pre, last) = path_parts(ctx.ast, path)
+            match lookup_view_info(ctx, pre, last) {
+                .Some(vi) => {
+                    ctx.uses_ui_runtime = true
+                    let vinfo = ctx.type_env.views[vi.to_u64()]
+                    let vmn = mod_name_of_idx(ctx.type_env, vinfo.mod_idx)
+                    let vsym = qualify_mod_sym(ctx, vinfo.mod_idx, view_raw_sym(vmn, vinfo.name))
+                    let ordered = collect_ordered_arg_ids(ctx.ast, args, pipe_left, vinfo.param_names.view_of())
+                    let saved_iv = ctx.in_view_emit
+                    ctx.in_view_emit = false
+                    ctx.out.push_str("${vsym}(")
+                    let ai: u64 = 0u64
+                    while ai < ordered.len() {
+                        if ai > 0u64 { ctx.out.push_str(", ") }
+                        emit_expr_js(mut ctx, ordered[ai])
+                        ai = ai + 1u64
+                    }
+                    ctx.out.push_str(")")
+                    ctx.in_view_emit = saved_iv
+                    return true
+                },
+                .None => {},
+            }
+            match lookup_foreign_comp_info(ctx, pre, last) {
+                .Some(fci_idx) => {
+                    ctx.uses_ui_runtime = true
+                    let fci = ctx.type_env.foreign_comps[fci_idx.to_u64()]
+                    let fmn = mod_name_of_idx(ctx.type_env, fci.mod_idx)
+                    let fsym = qualify_mod_sym(ctx, fci.mod_idx, fc_raw_sym(fmn, fci.name))
+                    let ordered = collect_ordered_arg_ids(ctx.ast, args, pipe_left, fci.param_names.view_of())
+                    let saved_iv = ctx.in_view_emit
+                    ctx.in_view_emit = false
+                    ctx.out.push_str("${fsym}(")
+                    let ai: u64 = 0u64
+                    while ai < ordered.len() {
+                        if ai > 0u64 { ctx.out.push_str(", ") }
+                        emit_expr_js(mut ctx, ordered[ai])
+                        ai = ai + 1u64
+                    }
+                    if trailing_block != taut_syntax.NO_ID {
+                        if ordered.len() > 0u64 { ctx.out.push_str(", ") }
+                        ctx.in_view_emit = true
+                        emit_view_children_array_js(mut ctx, trailing_block)
+                    }
+                    ctx.out.push_str(")")
+                    ctx.in_view_emit = saved_iv
+                    return true
+                },
+                .None => {},
+            }
+        },
+        _ => {},
+    }
+    false
+}
+
+pub fn emit_view_child_js(mut ctx: JsEmitCtx, expr_id: u32) {
+    ctx.uses_ui_runtime = true
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ctx.ast.exprs.len() {
+        ctx.out.push_str("_ui_empty()")
+        return
+    }
+    match unwrap_paren_str_val(ctx.ast, expr_id) {
+        .Some(sv) => {
+            ctx.out.push_str("_ui_text(")
+            push_ui_json_str(mut ctx.out, sv)
+            ctx.out.push_str(")")
+            return
+        },
+        .None => {},
+    }
+    let saved_iv: bool = ctx.in_view_emit
+    ctx.in_view_emit = true
+    match ctx.ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.Block { .. } => emit_view_block_js(mut ctx, expr_id),
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            ctx.in_view_emit = false
+            ctx.out.push_str("((")
+            emit_expr_js(mut ctx, cond)
+            ctx.out.push_str(") ? (")
+            ctx.in_view_emit = true
+            emit_view_block_js(mut ctx, then_blk)
+            ctx.out.push_str(") : (")
+            if else_expr != taut_syntax.NO_ID {
+                emit_view_child_js(mut ctx, else_expr)
+            } else {
+                ctx.out.push_str("_ui_empty()")
+            }
+            ctx.out.push_str("))")
+        },
+        taut_syntax.ExprKind.Match { scrutinee, arms } => {
+            let mv: str = ctx.fresh_tmp()
+            let scr_ty: taut_typecheck.TypeId = ctx.expr_ty(scrutinee)
+            ctx.out.push_str("(() => {\n")
+            ctx.indent = ctx.indent + 1u32
+            ctx.write_indent()
+            ctx.in_view_emit = false
+            ctx.out.push_str("const ${mv} = ")
+            emit_expr_js(mut ctx, scrutinee)
+            ctx.out.push_str(";\n")
+            let ai: u32 = 0u32
+            while ai < arms.len {
+                let arm = ctx.ast.match_arms[(arms.start + ai).to_u64()]
+                ctx.write_indent()
+                ctx.out.push_str(if ai == 0u32 { "if (" } else { "} else if (" })
+                emit_pat_match_cond(mut ctx, arm.pat, mv, scr_ty)
+                ctx.out.push_str(") {\n")
+                ctx.indent = ctx.indent + 1u32
+                ctx.push_scope()
+                emit_pat_bindings(mut ctx, arm.pat, mv, scr_ty)
+                ctx.write_indent()
+                ctx.out.push_str("return ")
+                ctx.in_view_emit = true
+                emit_view_child_js(mut ctx, arm.body)
+                ctx.out.push_str(";\n")
+                ctx.in_view_emit = false
+                ctx.pop_scope()
+                ctx.indent = ctx.indent - 1u32
+                ai = ai + 1u32
+            }
+            if arms.len > 0u32 {
+                ctx.write_indent()
+                ctx.out.push_str("}\n")
+            }
+            ctx.write_indent()
+            ctx.out.push_str("return _ui_empty();\n")
+            ctx.indent = ctx.indent - 1u32
+            ctx.write_indent()
+            ctx.out.push_str("})()")
+        },
+        taut_syntax.ExprKind.For { pat, iter, key, body } => {
+            let iter_ty: taut_typecheck.TypeId = unwrap_rep_ty(ctx.type_env, ctx.expr_ty(iter))
+            let elem_ty: taut_typecheck.TypeId = match ctx.type_env.pool.kind(iter_ty) {
+                taut_typecheck.TypeKind.Array { elem } => elem,
+                _ => js_no_type(),
+            }
+            let kf: str = ctx.fresh_tmp()
+            let kb: str = ctx.fresh_tmp()
+            ctx.out.push_str("_ui_keyedList(")
+            ctx.in_view_emit = false
+            emit_expr_js(mut ctx, iter)
+            ctx.out.push_str(", (${kf}) => {\n")
+            ctx.indent = ctx.indent + 1u32
+            ctx.push_scope()
+            emit_pat_bindings(mut ctx, pat, kf, elem_ty)
+            ctx.write_indent()
+            ctx.out.push_str("return ")
+            if key != taut_syntax.NO_ID {
+                emit_expr_js(mut ctx, key)
+            } else {
+                ctx.out.push_str("undefined")
+            }
+            ctx.out.push_str(";\n")
+            ctx.pop_scope()
+            ctx.indent = ctx.indent - 1u32
+            ctx.write_indent()
+            ctx.out.push_str("}, (${kb}) => {\n")
+            ctx.indent = ctx.indent + 1u32
+            ctx.push_scope()
+            emit_pat_bindings(mut ctx, pat, kb, elem_ty)
+            ctx.write_indent()
+            ctx.out.push_str("return ")
+            ctx.in_view_emit = true
+            emit_view_block_js(mut ctx, body)
+            ctx.out.push_str(";\n")
+            ctx.in_view_emit = false
+            ctx.pop_scope()
+            ctx.indent = ctx.indent - 1u32
+            ctx.write_indent()
+            ctx.out.push_str("})")
+        },
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            if !emit_view_builtin_call_js(mut ctx, callee, args, trailing_block, taut_syntax.NO_ID) {
+                ctx.in_view_emit = false
+                emit_expr_js(mut ctx, expr_id)
+            }
+        },
+        _ => {
+            ctx.in_view_emit = false
+            emit_expr_js(mut ctx, expr_id)
+        },
+    }
+    ctx.in_view_emit = saved_iv
+}
+
+pub fn emit_view_decl_js(
+    mut ctx: JsEmitCtx,
+    vinfo: taut_typecheck.ViewInfo,
+    vd: taut_syntax.ViewDecl,
+    mprefix: view str,
+    mut internal_exports: Vec<str>,
+    mut pub_exports: Vec<str>,
+    mut pub_ctx: JsEmitCtx,
+) {
+    ctx.uses_ui_runtime = true
+    let raw_sym: str = "_view$$${mprefix}$$${vinfo.name}"
+    let pub_sym: str = mangle_js_ident(vinfo.name)
+    internal_exports.push(raw_sym.clone())
+    ctx.emit_str("export function ${raw_sym}(")
+    let pi: u64 = 0u64
+    while pi < vinfo.param_names.len() {
+        if pi > 0u64 { ctx.emit_str(", ") }
+        ctx.emit_str(mangle_js_ident(vinfo.param_names[pi]))
+        pi = pi + 1u64
+    }
+    ctx.emit_str(") {\n")
+    ctx.push_scope()
+    pi = 0u64
+    while pi < vinfo.param_names.len() {
+        ctx.bind_local(vinfo.param_names[pi], mangle_js_ident(vinfo.param_names[pi]), vinfo.param_types[pi], false)
+        pi = pi + 1u64
+    }
+    ctx.indent = 1u32
+    ctx.write_indent()
+    ctx.out.push_str("return ")
+    let saved_iv = ctx.in_view_emit
+    ctx.in_view_emit = true
+    emit_view_block_js(mut ctx, vd.body)
+    ctx.in_view_emit = saved_iv
+    ctx.out.push_str(";\n")
+    ctx.pop_scope()
+    ctx.indent = 0u32
+    ctx.emit_str("}\n\n")
+
+    if vinfo.is_pub {
+        pub_ctx.emit_str("export function ${pub_sym}(")
+        pi = 0u64
+        while pi < vinfo.param_names.len() {
+            if pi > 0u64 { pub_ctx.emit_str(", ") }
+            pub_ctx.emit_str(mangle_js_ident(vinfo.param_names[pi]))
+            pi = pi + 1u64
+        }
+        pub_ctx.emit_str(") { return ${raw_sym}(")
+        pi = 0u64
+        while pi < vinfo.param_names.len() {
+            if pi > 0u64 { pub_ctx.emit_str(", ") }
+            pub_ctx.emit_str(mangle_js_ident(vinfo.param_names[pi]))
+            pi = pi + 1u64
+        }
+        pub_ctx.emit_str("); }\n")
+        pub_exports.push(pub_sym)
+    }
+}
+
+fn is_fc_event_clause_name(ast: taut_syntax.Ast, clauses: taut_syntax.SliceRange, pname: view str) -> bool {
+    if pname.starts_with("on_") { return true }
+    let ci: u32 = 0u32
+    while ci < clauses.len {
+        let fc = ast.foreign_clauses[(clauses.start + ci).to_u64()]
+        if ast.idents[fc.name.to_u64()].name == "events" {
+            match ast.exprs[fc.value.to_u64()].kind {
+                taut_syntax.ExprKind.RecordLit { fields, .. } => {
+                    let fi: u32 = 0u32
+                    while fi < fields.len {
+                        let f = ast.field_inits[(fields.start + fi).to_u64()]
+                        if ast.idents[f.name.to_u64()].name == pname { return true }
+                        fi = fi + 1u32
+                    }
+                },
+                _ => {},
+            }
+        }
+        ci = ci + 1u32
+    }
+    false
+}
+
+pub fn emit_foreign_component_js(
+    mut ctx: JsEmitCtx,
+    ast: taut_syntax.Ast,
+    fci: taut_typecheck.ForeignCompInfo,
+    fcd: taut_syntax.ForeignComponentDecl,
+    mprefix: view str,
+    foreign_npm_bindings: std.Map<str, str>,
+    mut fc_imports_out: std.bytes.Bytes,
+    mut internal_exports: Vec<str>,
+    mut pub_exports: Vec<str>,
+    mut pub_ctx: JsEmitCtx,
+) {
+    ctx.uses_ui_runtime = true
+    let raw_sym: str = "_fc$$${mprefix}$$${fci.name}"
+    let pub_sym: str = mangle_js_ident(fci.name)
+    internal_exports.push(raw_sym.clone())
+
+    let comp_ref: str = "globalThis.__tautComponents?.[${json_quote_str(fci.name)}] ?? null"
+    let retains_val: bool = fci.retains == "true" || fci.retains == "callback" || fci.retains == "yes"
+    let memo_val: bool = fci.has_memo && fci.memo
+    let has_ssr_expr: bool = false
+    let ssr_expr_id: u32 = taut_syntax.NO_ID
+    let ci: u32 = 0u32
+    while ci < fcd.clauses.len {
+        let fc = ast.foreign_clauses[(fcd.clauses.start + ci).to_u64()]
+        let cname = ast.idents[fc.name.to_u64()].name
+        if cname == "from" {
+            match ast.exprs[fc.value.to_u64()].kind {
+                taut_syntax.ExprKind.StrLit { val } => {
+                    let imp_sym: str = "_fcImp$$${fci.name}"
+                    let hash_idx: Option<u64> = try { .Some(val.find("#")?) } catch { std.NotFound { .. } => .None }
+                    match hash_idx {
+                        .Some(hi) => {
+                            let pkg_part = rewrite_internal_import_path(val[0u64..hi])
+                            let exp_part = val[(hi + 1u64)..]
+                            fc_imports_out.push_str("import { ${exp_part} as ${imp_sym} } from ")
+                            push_ui_json_str(mut fc_imports_out, pkg_part)
+                            fc_imports_out.push_str(";\n")
+                        },
+                        .None => {
+                            let rew = rewrite_internal_import_path(val)
+                            fc_imports_out.push_str("import * as ${imp_sym} from ")
+                            push_ui_json_str(mut fc_imports_out, rew)
+                            fc_imports_out.push_str(";\n")
+                        },
+                    }
+                    comp_ref = "(${imp_sym}.default ?? ${imp_sym}.${fci.name} ?? ${imp_sym})"
+                },
+                taut_syntax.ExprKind.PathExpr { path } => {
+                    let (pre, last) = path_parts(ast, path)
+                    if foreign_npm_bindings.contains(pre) {
+                        comp_ref = "_ffi$$${pre}.${last}"
+                    }
+                },
+                taut_syntax.ExprKind.Field { target, field } => {
+                    match ast.exprs[target.to_u64()].kind {
+                        taut_syntax.ExprKind.PathExpr { path } => {
+                            let full_p = taut_syntax.Ast.path_str(ast, path)
+                            if foreign_npm_bindings.contains(full_p) {
+                                comp_ref = "_ffi$$${full_p}.${ast.idents[field.to_u64()].name}"
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                taut_syntax.ExprKind.Var { name } => {
+                    let nm = ast.idents[name.to_u64()].name
+                    if foreign_npm_bindings.contains(nm) {
+                        comp_ref = "(_ffi$$${nm}.default ?? _ffi$$${nm}.${fci.name} ?? _ffi$$${nm})"
+                    }
+                },
+                _ => {},
+            }
+        } else if cname == "retains" {
+            match ast.exprs[fc.value.to_u64()].kind {
+                taut_syntax.ExprKind.BoolLit { val } => { retains_val = val },
+                _ => {},
+            }
+        } else if cname == "memo" {
+            match ast.exprs[fc.value.to_u64()].kind {
+                taut_syntax.ExprKind.BoolLit { val } => { memo_val = val },
+                _ => {},
+            }
+        } else if cname == "ssr" {
+            match ast.exprs[fc.value.to_u64()].kind {
+                taut_syntax.ExprKind.BoolLit { .. } => {},
+                _ => {
+                    has_ssr_expr = true
+                    ssr_expr_id = fc.value
+                },
+            }
+        }
+        ci = ci + 1u32
+    }
+
+    ctx.emit_str("export function ${raw_sym}(")
+    let pi: u64 = 0u64
+    while pi < fci.param_names.len() {
+        if pi > 0u64 { ctx.emit_str(", ") }
+        ctx.emit_str(mangle_js_ident(fci.param_names[pi]))
+        pi = pi + 1u64
+    }
+    if fci.param_names.len() > 0u64 { ctx.emit_str(", ") }
+    ctx.emit_str("_fcChildren = []) {\n")
+    ctx.emit_str("  const _props = {")
+    let first_p: bool = true
+    pi = 0u64
+    while pi < fci.param_names.len() {
+        let pnm = fci.param_names[pi]
+        if !is_fc_event_clause_name(ast, fcd.clauses, pnm) {
+            if !first_p { ctx.emit_str(", ") }
+            push_ui_json_str(mut ctx.out, pnm)
+            ctx.emit_str(": ${mangle_js_ident(pnm)}")
+            first_p = false
+        }
+        pi = pi + 1u64
+    }
+    ctx.emit_str("};\n")
+    ctx.emit_str("  const _events = {")
+    let first_e: bool = true
+    pi = 0u64
+    while pi < fci.param_names.len() {
+        let pnm = fci.param_names[pi]
+        if is_fc_event_clause_name(ast, fcd.clauses, pnm) {
+            if !first_e { ctx.emit_str(", ") }
+            push_ui_json_str(mut ctx.out, pnm)
+            ctx.emit_str(": ${mangle_js_ident(pnm)}")
+            first_e = false
+        }
+        pi = pi + 1u64
+    }
+    ctx.emit_str("};\n")
+    let retains_s = if retains_val { "true" } else { "false" }
+    let memo_s = if memo_val { "true" } else { "false" }
+    ctx.emit_str("  return _ui_foreignEl(")
+    push_ui_json_str(mut ctx.out, fci.name)
+    ctx.emit_str(", ${comp_ref}, _props, _events, { retains: ${retains_s}, memo: ${memo_s}, ssr: ")
+    if has_ssr_expr {
+        let saved_iv = ctx.in_view_emit
+        ctx.in_view_emit = false
+        emit_expr_js(mut ctx, ssr_expr_id)
+        ctx.in_view_emit = saved_iv
+    } else {
+        ctx.emit_str("null")
+    }
+    ctx.emit_str(" }, _fcChildren);\n}\n\n")
+
+    if fci.is_pub {
+        pub_ctx.emit_str("export function ${pub_sym}(")
+        pi = 0u64
+        while pi < fci.param_names.len() {
+            if pi > 0u64 { pub_ctx.emit_str(", ") }
+            pub_ctx.emit_str(mangle_js_ident(fci.param_names[pi]))
+            pi = pi + 1u64
+        }
+        if fci.param_names.len() > 0u64 { pub_ctx.emit_str(", ") }
+        pub_ctx.emit_str("_fcChildren = []) { return ${raw_sym}(")
+        pi = 0u64
+        while pi < fci.param_names.len() {
+            if pi > 0u64 { pub_ctx.emit_str(", ") }
+            pub_ctx.emit_str(mangle_js_ident(fci.param_names[pi]))
+            pi = pi + 1u64
+        }
+        if fci.param_names.len() > 0u64 { pub_ctx.emit_str(", ") }
+        pub_ctx.emit_str("_fcChildren); }\n")
+        pub_exports.push(pub_sym)
+    }
+}
+
+fn rewrite_internal_import_path(spec: view str) -> str {
+    if spec.starts_with("./") {
+        return "../${spec[2u64..]}"
+    }
+    if spec.starts_with("../") {
+        return "../${spec}"
+    }
+    spec.to_owned()
+}
+
+fn json_quote_str(s: view str) -> str {
+    let b = std.bytes.Bytes.new()
+    push_ui_json_str(mut b, s)
+    try { std.bytes.Bytes.into_str(move b)? } catch { _ => "\"\"" }
+}

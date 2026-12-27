@@ -777,6 +777,12 @@ fn fg_emit_ingress_call(
             "${fn_nm}(${raw_js}, ${depth_js}, ${budget_js}, ${secret_js})"
         }
         taut_typecheck.TypeKind.Adt { def, .. } => {
+            if def.raw == env.button_kind_def.raw {
+                return "((${raw_js} === \"Button\" || ${raw_js} === \"Submit\" || ${raw_js} === \"Reset\") ? ${raw_js} : (${raw_js} && typeof ${raw_js} === \"object\" && (${raw_js}.tag === \"Button\" || ${raw_js}.tag === \"Submit\" || ${raw_js}.tag === \"Reset\")) ? ${raw_js}.tag : _bfType(\"ButtonKind\", ${secret_js}))"
+            }
+            if def.raw == env.img_alt_def.raw {
+                return "((${raw_js} === \"Decorative\" || (${raw_js} && typeof ${raw_js} === \"object\" && ${raw_js}.tag === \"Decorative\")) ? Object.freeze({ tag: \"Decorative\" }) : (${raw_js} && typeof ${raw_js} === \"object\" && ${raw_js}.tag === \"Description\" && typeof ${raw_js}.value === \"string\") ? Object.freeze({ tag: \"Description\", value: ${raw_js}.value }) : _bfType(\"ImgAlt\", ${secret_js}))"
+            }
             match fg_find_adt_idx(env, def) {
                 .Some(ai) => {
                     let a = env.adts[ai]
@@ -1352,6 +1358,12 @@ fn fg_emit_egress_call(
             "${fn_nm}(${val_js})"
         }
         taut_typecheck.TypeKind.Adt { def, .. } => {
+            if def.raw == env.button_kind_def.raw {
+                return "(typeof ${val_js} === \"string\" ? ${val_js} : (${val_js} && typeof ${val_js} === \"object\" && typeof ${val_js}.tag === \"string\") ? ${val_js}.tag : \"Button\")"
+            }
+            if def.raw == env.img_alt_def.raw {
+                return "((${val_js} === \"Decorative\" || (${val_js} && ${val_js}.tag === \"Decorative\")) ? Object.freeze({ tag: \"Decorative\" }) : Object.freeze({ tag: \"Description\", value: String(${val_js}?.value ?? \"\") }))"
+            }
             match fg_find_adt_idx(env, def) {
                 .Some(ai) => {
                     let a = env.adts[ai]
@@ -3167,4 +3179,297 @@ pub fn emit_pub_let_egress(
     out.push_str("const _pubLet$$${lsym} = ${eg_call};\n")
     out.push_str("export { _pubLet$$${lsym} as ${lsym} };\n")
     true
+}
+
+/// Reconstructs an internal Taut `_Fail(_EV$$... / new _E$$...)` from a wire error
+/// object returned by a `remote fn` server handler (`{ kind, message, details }`),
+/// or throws `_rpc_TautDefect("RemoteError", ...)` if it is not a declared domain error.
+fn emit_error_ingress_js(
+    mut fg: FacadeGen,
+    env: taut_typecheck.TypeEnv,
+    err_defs: [taut_typecheck.DefId],
+    err_var: view str,
+    budget_js: view str,
+) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("    if (${err_var} && typeof ${err_var} === \"object\" && typeof ${err_var}.kind === \"string\") {\n")
+    b.push_str("      const _ek = ${err_var}.kind;\n")
+    let di: u64 = 0u64
+    while di < err_defs.len() {
+        match fg_find_error_idx(env, err_defs[di]) {
+            .Some(ei) => {
+                let e = env.errors[ei]
+                let mn = mod_name_of_idx(env, e.mod_idx)
+                let mp = mangle_mod_prefix(mn)
+                let vi: u64 = 0u64
+                while vi < e.variants.len() {
+                    let v = e.variants[vi]
+                    let qkind = "${mn}.${e.name}.${v.name}"
+                    let skind = "${e.name}.${v.name}"
+                    let ecls = if e.mod_idx == fg.mod_idx { "_E$$${mp}$$${e.name}$$${v.name}" } else { "_M$$${mp}._E$$${mp}$$${e.name}$$${v.name}" }
+                    let esing = if e.mod_idx == fg.mod_idx { "_EV$$${mp}$$${e.name}$$${v.name}" } else { "_M$$${mp}._EV$$${mp}$$${e.name}$$${v.name}" }
+                    b.push_str("      if (_ek === ${fg_json_str(qkind)} || _ek === ${fg_json_str(skind)} || _ek === ${fg_json_str(v.name)}) {\n")
+                    if !v.is_tuple && !v.is_record {
+                        b.push_str("        return new _Fail(${esing});\n")
+                    } else if v.is_record {
+                        b.push_str("        const _ed = ${err_var}.details;\n")
+                        b.push_str("        if (!_ed || typeof _ed !== \"object\" || Array.isArray(_ed)) throw new _rpc_TautDefect(\"InvalidResponse\", _ek);\n")
+                        let fi: u64 = 0u64
+                        while fi < v.field_names.len() {
+                            let fk = fg_json_str(v.field_names[fi])
+                            let in_c = fg_emit_ingress_call(mut fg, env, v.field_types[fi], "_ed[${fk}]", "1", budget_js, "false")
+                            let gd = fg_ingress_fail_guard(env, fg.pool, v.field_types[fi], "_ef${fi}")
+                            b.push_str("        const _ef${fi} = ${in_c};\n")
+                            b.push_str("        if (${gd}) throw new _rpc_TautDefect(\"InvalidResponse\", _ek);\n")
+                            fi = fi + 1u64
+                        }
+                        b.push_str("        return new _Fail(new ${ecls}(")
+                        fi = 0u64
+                        while fi < v.field_names.len() {
+                            if fi > 0u64 { b.push_str(", ") }
+                            b.push_str("_ef${fi}")
+                            fi = fi + 1u64
+                        }
+                        b.push_str("));\n")
+                    } else {
+                        b.push_str("        const _ed = ${err_var}.details;\n")
+                        b.push_str("        if (!Array.isArray(_ed) || _ed.length !== ${v.tuple_types.len()}) throw new _rpc_TautDefect(\"InvalidResponse\", _ek);\n")
+                        let ti: u64 = 0u64
+                        while ti < v.tuple_types.len() {
+                            let in_c = fg_emit_ingress_call(mut fg, env, v.tuple_types[ti], "_ed[${ti}]", "1", budget_js, "false")
+                            let gd = fg_ingress_fail_guard(env, fg.pool, v.tuple_types[ti], "_et${ti}")
+                            b.push_str("        const _et${ti} = ${in_c};\n")
+                            b.push_str("        if (${gd}) throw new _rpc_TautDefect(\"InvalidResponse\", _ek);\n")
+                            ti = ti + 1u64
+                        }
+                        b.push_str("        return new _Fail(new ${ecls}(")
+                        ti = 0u64
+                        while ti < v.tuple_types.len() {
+                            if ti > 0u64 { b.push_str(", ") }
+                            b.push_str("_et${ti}")
+                            ti = ti + 1u64
+                        }
+                        b.push_str("));\n")
+                    }
+                    b.push_str("      }\n")
+                    vi = vi + 1u64
+                }
+            }
+            .None => {},
+        }
+        di = di + 1u64
+    }
+    b.push_str("    }\n")
+    try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" }
+}
+
+/// Emits a `remote fn` client stub in `_internal/<Mod>.mjs` (with full `FacadeGen`
+/// egress on outgoing args, ingress on return value, and typed `_Fail` / `TautDefect`
+/// error decoding) plus a direct wire-format client export in `<Mod>.mjs`.
+pub fn emit_remote_stub_facade(
+    mut ctx: JsEmitCtx,
+    env: taut_typecheck.TypeEnv,
+    finfo: view taut_typecheck.FnInfo,
+    mprefix: view str,
+    mname: view str,
+    mut internal_exports: Vec<str>,
+    mut pub_exports: Vec<str>,
+    mut pub_ctx: JsEmitCtx,
+) {
+    ctx.uses_rpc_runtime = true
+    pub_ctx.uses_rpc_runtime = true
+    let raw_sym: str = "_fn$$${mprefix}$$${finfo.name}$$raw"
+    let pub_sym: str = mangle_js_ident(finfo.name)
+    let ep: str = "/_taut/rpc/${mname}/${finfo.name}"
+    let qname: str = "${mname}.${finfo.name}"
+    let client_fn: str = remote_client_fn_name(finfo.name)
+    let hns: str = "${mprefix}$$rpcstub$$${finfo.name}"
+    let fg: FacadeGen = FacadeGen.new(env, ctx.mod_name, mprefix, hns, ctx.mod_idx, ctx.runtime_check_specs)
+    internal_exports.push(raw_sym.clone())
+
+    let needs_budget: bool = fg_needs_budget(env, finfo.ret_type, 0u32) || finfo.fails_defs.len() > 0u64
+    let budget_js: view str = if needs_budget { "_b" } else { "null" }
+
+    let sb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    sb.push_str("export const ${finfo.name}_endpoint = ${fg_json_str(ep)};\n")
+    sb.push_str("export function ${client_fn}(endpoint = ${finfo.name}_endpoint, opts = {}) { return _rpc_createRemoteClient(endpoint, opts); }\n")
+    sb.push_str("export async function ${raw_sym}(_ctx")
+    let pi: u64 = 0u64
+    while pi < finfo.param_names.len() {
+        sb.push_str(", ${mangle_js_ident(finfo.param_names[pi])}")
+        pi = pi + 1u64
+    }
+    sb.push_str(") {\n")
+    sb.push_str("  const _c = _rpc_createRemoteClient(${finfo.name}_endpoint, { transport: globalThis.__tautRemoteTransport });\n")
+    sb.push_str("  const _wargs = {")
+    pi = 0u64
+    while pi < finfo.param_names.len() {
+        if pi > 0u64 { sb.push_str(", ") }
+        let pnm = finfo.param_names[pi]
+        let pmang = mangle_js_ident(pnm)
+        let eg_arg = fg_emit_egress_call(mut fg, env, finfo.param_types[pi], pmang)
+        sb.push_str("${fg_json_str(pnm)}: ${eg_arg}")
+        pi = pi + 1u64
+    }
+    sb.push_str("};\n")
+    if needs_budget {
+        sb.push_str("  const _b = new _Budget();\n")
+    }
+    sb.push_str("  try {\n")
+    sb.push_str("    const _wire = await _c.call(${fg_json_str(qname)}, _wargs, { signal: _ctx?.signal });\n")
+    let in_ret = fg_emit_ingress_call(mut fg, env, finfo.ret_type, "_wire", "0", budget_js, "false")
+    let ret_gd = fg_ingress_fail_guard(env, fg.pool, finfo.ret_type, "_dr")
+    sb.push_str("    const _dr = ${in_ret};\n")
+    sb.push_str("    if (${ret_gd}) throw new _rpc_TautDefect(\"InvalidResponse\", ${fg_json_str(qname)});\n")
+    sb.push_str("    return _dr;\n")
+    sb.push_str("  } catch (_re) {\n")
+    sb.push_str("    if (_re && _re._tautFail) {\n")
+    if finfo.fails_defs.len() > 0u64 {
+        sb.push_str(emit_error_ingress_js(mut fg, env, finfo.fails_defs.view_of(), "_re.error", budget_js))
+    }
+    sb.push_str("      throw new _rpc_TautDefect(\"RemoteError\", String(_re.error?.message ?? _re.error ?? _re.message));\n")
+    sb.push_str("    }\n")
+    sb.push_str("    throw _re;\n")
+    sb.push_str("  }\n")
+    sb.push_str("}\n\n")
+
+    let ii: u64 = 0u64
+    while ii < fg.ingress_fns.len() {
+        ctx.emit_str(fg.ingress_fns[ii])
+        ii = ii + 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < fg.egress_fns.len() {
+        ctx.emit_str(fg.egress_fns[ei])
+        ei = ei + 1u64
+    }
+    ctx.out.push_bytes(sb.view_of())
+
+    if finfo.is_pub || finfo.is_export {
+        pub_ctx.emit_str("export const ${finfo.name}_endpoint = ${fg_json_str(ep)};\n")
+        pub_ctx.emit_str("export function ${client_fn}(endpoint = ${finfo.name}_endpoint, opts = {}) { return _rpc_createRemoteClient(endpoint, opts); }\n")
+        pub_ctx.emit_str("export async function ${pub_sym}(")
+        pi = 0u64
+        while pi < finfo.param_names.len() {
+            if pi > 0u64 { pub_ctx.emit_str(", ") }
+            pub_ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
+            pi = pi + 1u64
+        }
+        pub_ctx.emit_str(") {\n")
+        pub_ctx.emit_str("  const _c = _rpc_createRemoteClient(${finfo.name}_endpoint, { transport: globalThis.__tautRemoteTransport });\n")
+        pub_ctx.emit_str("  return await _c.call(${fg_json_str(qname)}, {")
+        pi = 0u64
+        while pi < finfo.param_names.len() {
+            if pi > 0u64 { pub_ctx.emit_str(", ") }
+            let pnm = finfo.param_names[pi]
+            pub_ctx.emit_str("${fg_json_str(pnm)}: ${mangle_js_ident(pnm)}")
+            pi = pi + 1u64
+        }
+        pub_ctx.emit_str("});\n}\n")
+        pub_exports.push("${finfo.name}_endpoint")
+        pub_exports.push(client_fn)
+        pub_exports.push(pub_sym)
+    }
+}
+
+/// Emits a `remote fn` server handler (`<name>_handler`) directly in `<Mod>.mjs`
+/// reusing `FacadeGen`'s exact hostile-JS ingress & egress validators so wire shapes,
+/// `Int` vs `BigInt`, `Decimal53`/`DecimalBig` scale + bounds, `Domain` ranges,
+/// nullary ADT tags, and tuple/record ADT `values` never drift from `pub export fn`.
+pub fn emit_remote_handler_facade(
+    mut ctx: JsEmitCtx,
+    env: taut_typecheck.TypeEnv,
+    finfo: view taut_typecheck.FnInfo,
+    mname: view str,
+    mprefix: view str,
+    raw_sym: view str,
+    is_async_fn: bool,
+    mut pub_exports: Vec<str>,
+    mut handler_entries: Vec<(str, str)>,
+) {
+    ctx.uses_rpc_runtime = true
+    let h_sym: str = "${finfo.name}_handler"
+    let qname: str = "${mname}.${finfo.name}"
+    let hns: str = "${mprefix}$$rpc$$${finfo.name}"
+    let fg: FacadeGen = FacadeGen.new(env, ctx.mod_name, mprefix, hns, ctx.mod_idx, ctx.runtime_check_specs)
+
+    let needs_budget: bool = false
+    let pi: u64 = 0u64
+    while pi < finfo.param_types.len() {
+        if fg_needs_budget(env, finfo.param_types[pi], 0u32) {
+            needs_budget = true
+            break
+        }
+        pi = pi + 1u64
+    }
+    let budget_js: view str = if needs_budget { "_b" } else { "null" }
+
+    let hb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    hb.push_str("export const ${h_sym} = _rpc_createRemoteHandler({\n")
+    hb.push_str("  name: ${fg_json_str(qname)},\n")
+    hb.push_str("  validateArgs(raw) {\n")
+    hb.push_str("    if (!raw || typeof raw !== \"object\" || Array.isArray(raw)) return { ok: false };\n")
+    hb.push_str("    try {\n")
+    if needs_budget {
+        hb.push_str("      const _b = new _Budget();\n")
+    }
+    hb.push_str("      const _out = {};\n")
+    pi = 0u64
+    while pi < finfo.param_names.len() {
+        let pnm = finfo.param_names[pi]
+        let pk = fg_json_str(pnm)
+        hb.push_str("      if (!Object.prototype.hasOwnProperty.call(raw, ${pk})) return { ok: false };\n")
+        let in_expr = fg_emit_ingress_call(mut fg, env, finfo.param_types[pi], "raw[${pk}]", "0", budget_js, "false")
+        let gd = fg_ingress_fail_guard(env, fg.pool, finfo.param_types[pi], "_d${pi}")
+        hb.push_str("      const _d${pi} = ${in_expr};\n")
+        hb.push_str("      if (${gd}) return { ok: false };\n")
+        hb.push_str("      _out[${pk}] = _d${pi};\n")
+        pi = pi + 1u64
+    }
+    hb.push_str("      return { ok: true, value: _out };\n")
+    hb.push_str("    } catch {\n")
+    hb.push_str("      return { ok: false };\n")
+    hb.push_str("    }\n")
+    hb.push_str("  },\n")
+    hb.push_str("  impl: async (args, _rcx) => {\n")
+    hb.push_str("    const _res = await ${raw_sym}(")
+    if is_async_fn {
+        hb.push_str("_rcx?.ctx ?? null")
+        if finfo.param_names.len() > 0u64 { hb.push_str(", ") }
+    }
+    pi = 0u64
+    while pi < finfo.param_names.len() {
+        if pi > 0u64 { hb.push_str(", ") }
+        let pnm = finfo.param_names[pi]
+        hb.push_str("args[${fg_json_str(pnm)}]")
+        pi = pi + 1u64
+    }
+    hb.push_str(");\n")
+    hb.push_str("    if (_res instanceof _Fail) {\n")
+    if finfo.fails_defs.len() > 0u64 {
+        let err_eg = emit_error_egress_js(mut fg, env, finfo.fails_defs.view_of(), "_res.error")
+        hb.push_str("      const _ew = (() => {\n${err_eg}      })();\n")
+        hb.push_str("      return { _tautFail: 1, error: _ew.error };\n")
+    } else {
+        hb.push_str("      return { _tautFail: 1, error: _res.error };\n")
+    }
+    hb.push_str("    }\n")
+    hb.push_str("    if (_res && _res._tautFail) return _res;\n")
+    let eg_call = fg_emit_egress_call(mut fg, env, finfo.ret_type, "_res")
+    hb.push_str("    return ${eg_call};\n")
+    hb.push_str("  },\n});\n\n")
+
+    let hi: u64 = 0u64
+    while hi < fg.ingress_fns.len() {
+        ctx.emit_str(fg.ingress_fns[hi])
+        hi = hi + 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < fg.egress_fns.len() {
+        ctx.emit_str(fg.egress_fns[ei])
+        ei = ei + 1u64
+    }
+    ctx.out.push_bytes(hb.view_of())
+    pub_exports.push(h_sym.clone())
+    handler_entries.push((qname, h_sym))
 }
