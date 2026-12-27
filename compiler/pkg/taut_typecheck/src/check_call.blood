@@ -142,6 +142,116 @@ fn expect_array_elem(
     }
 }
 
+fn expr_contains_await(ast: taut_syntax.Ast, eid: u32) -> bool {
+    if eid == taut_syntax.NO_ID || eid.to_u64() >= ast.exprs.len() { return false }
+    match ast.exprs[eid.to_u64()].kind {
+        taut_syntax.ExprKind.Await { .. } => true,
+        taut_syntax.ExprKind.Lambda { .. } => false,
+        taut_syntax.ExprKind.Paren { inner } => expr_contains_await(ast, inner),
+        taut_syntax.ExprKind.Unary { operand, .. } => expr_contains_await(ast, operand),
+        taut_syntax.ExprKind.Binary { left, right, .. } => expr_contains_await(ast, left) || expr_contains_await(ast, right),
+        taut_syntax.ExprKind.Pipe { left, right } => expr_contains_await(ast, left) || expr_contains_await(ast, right),
+        taut_syntax.ExprKind.Field { target, .. } => expr_contains_await(ast, target),
+        taut_syntax.ExprKind.TupleIndex { target, .. } => expr_contains_await(ast, target),
+        taut_syntax.ExprKind.Index { target, index } => expr_contains_await(ast, target) || expr_contains_await(ast, index),
+        taut_syntax.ExprKind.TryProp { target } => expr_contains_await(ast, target),
+        taut_syntax.ExprKind.Fail { error } => expr_contains_await(ast, error),
+        taut_syntax.ExprKind.Assume { body, .. } => expr_contains_await(ast, body),
+        taut_syntax.ExprKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if expr_contains_await(ast, ast.id_pool[(elems.start + i).to_u64()]) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_syntax.ExprKind.Array { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if expr_contains_await(ast, ast.id_pool[(elems.start + i).to_u64()]) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_syntax.ExprKind.RecordLit { spread, fields } => {
+            if expr_contains_await(ast, spread) { return true }
+            let i: u32 = 0u32
+            while i < fields.len {
+                let fi: view taut_syntax.FieldInit = ast.field_inits[(fields.start + i).to_u64()]
+                if expr_contains_await(ast, fi.value) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_syntax.ExprKind.StructLit { spread, fields, .. } => {
+            if expr_contains_await(ast, spread) { return true }
+            let i: u32 = 0u32
+            while i < fields.len {
+                let fi: view taut_syntax.FieldInit = ast.field_inits[(fields.start + i).to_u64()]
+                if expr_contains_await(ast, fi.value) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            if expr_contains_await(ast, callee) || expr_contains_await(ast, trailing_block) { return true }
+            let i: u32 = 0u32
+            while i < args.len {
+                let ca: view taut_syntax.CallArg = ast.call_args[(args.start + i).to_u64()]
+                if expr_contains_await(ast, ca.value) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let i: u32 = 0u32
+            while i < stmts.len {
+                match ast.stmts[(stmts.start + i).to_u64()].kind {
+                    taut_syntax.StmtKind.Let { value, .. } => {
+                        if expr_contains_await(ast, value) { return true }
+                    },
+                    taut_syntax.StmtKind.Expr { expr } => {
+                        if expr_contains_await(ast, expr) { return true }
+                    },
+                }
+                i = i + 1u32
+            }
+            expr_contains_await(ast, tail)
+        },
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            expr_contains_await(ast, cond) || expr_contains_await(ast, then_blk) || expr_contains_await(ast, else_expr)
+        },
+        taut_syntax.ExprKind.Match { scrutinee, arms } => {
+            if expr_contains_await(ast, scrutinee) { return true }
+            let i: u32 = 0u32
+            while i < arms.len {
+                let arm: view taut_syntax.MatchArm = ast.match_arms[(arms.start + i).to_u64()]
+                if expr_contains_await(ast, arm.body) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_syntax.ExprKind.For { iter, key, body, .. } => {
+            expr_contains_await(ast, iter) || expr_contains_await(ast, key) || expr_contains_await(ast, body)
+        },
+        taut_syntax.ExprKind.TryCatch { body, arms } => {
+            if expr_contains_await(ast, body) { return true }
+            let i: u32 = 0u32
+            while i < arms.len {
+                let arm: view taut_syntax.MatchArm = ast.match_arms[(arms.start + i).to_u64()]
+                if expr_contains_await(ast, arm.body) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+fn is_async_cb_reason(reason: view str) -> bool {
+    reason == "with_scope" || reason == "map_seq_async" || reason == "map_par_async"
+}
+
 fn check_callback_uses_and_fails(
     mut ctx: CheckCtx,
     fails: TyRange,
@@ -162,6 +272,9 @@ fn check_callback_uses_and_fails(
             let req_cap: view str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(uses, ui) })
             if req_cap == "NonIdempotent" {
                 ctx.retry_saw_non_idempotent = true
+            }
+            if req_cap == "Async" && !is_async_cb_reason(reason) {
+                ctx.diag("TypeMismatch", sp, "Synchronous '${reason}' callback cannot use 'Async' (use 'Array.map_seq_async' or 'Array.map_par_async')")
             }
             if !ctx.has_capability(req_cap) {
                 ctx.diag("MissingCapability", sp, "${reason} callback requires capability '${req_cap}' in 'uses'")
@@ -1177,6 +1290,9 @@ fn sink_regs_can_carry_region_payload(ctx: CheckCtx, sink_regs: RegionSetId) -> 
     let i: u64 = 0u64
     while i < src_v.len() {
         let b_reg: u32 = src_v[i]
+        if b_reg == 0u32 {
+            return true
+        }
         if b_reg > 0u32 {
             match ctx.builder_elem_tys.get_view(b_reg) {
                 Option.Some(raw_e) => {
@@ -1200,7 +1316,12 @@ fn check_callback_sink_arg(
     aty: TypeId,
     sp: taut_syntax.NodeSpan,
 ) {
-    let sink_regs: RegionSetId = collect_sink_regions(mut ctx.env.pool, cb_fty)
+    // Only check regions *captured* by the callback (not its own formal `IMPLICIT_PARAM_REGION` params
+    // like `fn body(s: Scope) -> Int` passed to `with_scope(body)`!).
+    let sink_regs: RegionSetId = match ctx.env.pool.kind(cb_fty) {
+        TypeKind.Fn { regions, .. } => regions,
+        _ => collect_sink_regions(mut ctx.env.pool, cb_fty),
+    }
     if sink_regs.raw == 0u32 { return }
     if !sink_regs_can_carry_region_payload(ctx, sink_regs) { return }
     let aregs: RegionSetId = collect_ty_regions(mut ctx.env.pool, aty)
@@ -1602,6 +1723,8 @@ fn check_builtin_call(
 
     // --- L1 Trust: Schedule.retry (rejects NonIdempotent callees! Supports 1-arg and 2-arg (policy, thunk) forms) ---
     if q == "Schedule" && fn_name == "retry" {
+        let da_rt: bool = ctx.in_await_target
+        ctx.in_await_target = false
         if args_sr.len != 1u32 && args_sr.len != 2u32 {
             ctx.diag("ArityMismatch", sp, "Schedule.retry expects 1 or 2 arguments (thunk, or policy + thunk), got ${args_sr.len}")
             return Option.Some(TY_NEVER)
@@ -1614,6 +1737,11 @@ fn check_builtin_call(
             0u32
         }
         let a0: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + thunk_idx).to_u64()]
+        let a0_unw: u32 = unwrap_paren_expr(ctx.ast, a0.value)
+        let (is_lam_rt, lam_has_await): (bool, bool) = match ctx.ast.exprs[a0_unw.to_u64()].kind {
+            taut_syntax.ExprKind.Lambda { body, .. } => (true, expr_contains_await(ctx.ast, body)),
+            _ => (false, false),
+        }
         let prev_ni: bool = ctx.retry_saw_non_idempotent
         ctx.retry_saw_non_idempotent = false
         let r_uses: Vec<u32> = Vec.with_capacity(ctx.current_uses.len())
@@ -1634,19 +1762,61 @@ fn check_builtin_call(
         let t0: TypeId = check_expr(mut ctx, a0.value, thunk_hint)
         let saw_ni: bool = ctx.retry_saw_non_idempotent
         ctx.retry_saw_non_idempotent = prev_ni || saw_ni
-        // Also inspect the thunk type's `uses` set (for fn refs passed directly).
         match ctx.env.pool.kind(t0) {
-            TypeKind.Fn { params: _, ret, fails: _, uses, regions: _ } => {
-                let ui: u32 = 0u32
-                while ui < uses.len {
-                    let sym_id: u32 = ctx.env.pool.u32_at(uses, ui)
-                    if ctx.env.interner.resolve(taut_base.Sym { raw: sym_id }) == "NonIdempotent" {
-                        saw_ni = true
+            TypeKind.Fn { params, ret, fails, uses, regions: _ } => {
+                if params.len != 0u32 {
+                    ctx.diag("ArityMismatch", a0.span, "Schedule.retry expects a zero-argument function, got ${params.len} parameter(s)")
+                }
+                let cb_is_async: bool = lam_has_await
+                if !is_lam_rt {
+                    let ui: u32 = 0u32
+                    while ui < uses.len {
+                        let req_cap: view str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(uses, ui) })
+                        if req_cap == "NonIdempotent" {
+                            saw_ni = true
+                        }
+                        if req_cap == "Async" {
+                            cb_is_async = true
+                        }
+                        if !ctx.in_contract && !ctx.has_capability(req_cap) {
+                            ctx.diag("MissingCapability", sp, "Schedule.retry callback requires capability '${req_cap}' in 'uses'")
+                        }
+                        ui = ui + 1u32
                     }
-                    ui = ui + 1u32
+                    if fails.len > 0u32 {
+                        if ctx.in_contract {
+                            ctx.diag("ImpureContractExpr", sp, "Cannot pass fallible callback to Schedule.retry inside a contract clause")
+                        } else if !ctx.in_try_catch {
+                            let fi_r: u32 = 0u32
+                            while fi_r < fails.len {
+                                match ctx.env.pool.kind(ctx.env.pool.id_at(fails, fi_r)) {
+                                    TypeKind.Error { def: edef } => {
+                                        if !ctx.is_error_def_in_current_fails(edef) {
+                                            let enm: view str = ctx.env.pool.def_name(edef)
+                                            ctx.diag("UnhandledFailure", sp, "Schedule.retry callback fails with undeclared error '${enm}'")
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                                fi_r = fi_r + 1u32
+                            }
+                        }
+                        ctx.last_expr_fallible = true
+                    }
                 }
                 if saw_ni {
                     ctx.diag("RetryNonIdempotent", sp, "Schedule.retry cannot retry a NonIdempotent operation (idempotent false)")
+                }
+                if cb_is_async {
+                    if !ctx.in_contract && !ctx.has_capability("Async") {
+                        ctx.diag("MissingCapability", sp, "Calling async 'Schedule.retry' requires capability 'Async' in 'uses'")
+                    }
+                    if !da_rt {
+                        ctx.diag("UnhandledAsync", sp, "Call to async 'Schedule.retry' must be awaited with '.await'")
+                    }
+                    ctx.last_expr_async = true
+                } else {
+                    ctx.last_expr_async = false
                 }
                 return Option.Some(ret)
             },
@@ -1654,7 +1824,9 @@ fn check_builtin_call(
                 if saw_ni {
                     ctx.diag("RetryNonIdempotent", sp, "Schedule.retry cannot retry a NonIdempotent operation (idempotent false)")
                 }
-                return Option.Some(t0)
+                let ts_r: str = format_type(ctx.env.pool, ctx.env.interner, t0)
+                ctx.diag("TypeMismatch", a0.span, "Schedule.retry expects a zero-argument function, got '${ts_r}'")
+                return Option.Some(TY_NEVER)
             },
         }
     }
@@ -2604,7 +2776,13 @@ fn check_array_fold(
                 if step_acc_ty.raw != acc_ty.raw {
                     acc_ty = step_acc_ty
                 }
-                let step_ty: TypeId = check_callback_2(mut ctx, a.value, acc_ty, elem_ty, acc_ty, sp, "fold_step")
+                let step_ty: TypeId = {
+                    let prev_sc_fs: bool = ctx.in_sync_cb
+                    ctx.in_sync_cb = true
+                    let st_r: TypeId = check_callback_2(mut ctx, a.value, acc_ty, elem_ty, acc_ty, sp, "fold_step")
+                    ctx.in_sync_cb = prev_sc_fs
+                    st_r
+                }
                 ctx.in_try_catch = prev_tc_f
                 ctx.current_fails = prev_fails_f
                 ctx.current_fails_defs = prev_fdefs_f
@@ -3058,10 +3236,13 @@ fn check_callback_1(
             let seen_op_cb1: std.Set<u32> = std.Set.new()
             let eff_ret_has_op: bool = eff_ret_hint.raw != NO_TYPE && ty_contains_opaque(ctx.env.pool, eff_ret_hint, mut seen_op_cb1)
             let prev_ho_cb: bool = ctx.hint_only
+            let prev_sc_cb: bool = ctx.in_sync_cb
             if has_ret_ann || eff_ret_has_op {
                 ctx.hint_only = false
             }
+            ctx.in_sync_cb = !is_async_cb_reason(reason)
             let bty: TypeId = check_expr(mut ctx, body, eff_ret_hint)
+            ctx.in_sync_cb = prev_sc_cb
             ctx.hint_only = prev_ho_cb
             let seen_op_bty1: std.Set<u32> = std.Set.new()
             let bty_has_op: bool = ty_contains_opaque(ctx.env.pool, bty, mut seen_op_bty1)
@@ -3131,6 +3312,9 @@ fn check_callback_1(
                                     if req_cap == "NonIdempotent" {
                                         ctx.retry_saw_non_idempotent = true
                                     }
+                                    if req_cap == "Async" && !is_async_cb_reason(reason) {
+                                        ctx.diag("TypeMismatch", sp, "Synchronous '${reason}' callback cannot use 'Async' (use 'Array.map_seq_async' or 'Array.map_par_async')")
+                                    }
                                     if !ctx.has_capability(req_cap) {
                                         ctx.diag("MissingCapability", sp, "${reason} callback '${finfo.name}' requires capability '${req_cap}' in 'uses'")
                                     }
@@ -3154,7 +3338,8 @@ fn check_callback_1(
                         check_callback_sink_arg(mut ctx, fty, fp0_c1, p0_ty, sp)
                     }
                     check_callback_uses_and_fails(mut ctx, fails, uses, false, sp, reason)
-                    ret
+                    let p0_arr: [TypeId; 1] = [p0_ty]
+                    propagate_implicit_builder_reg(mut ctx, ret, p0_arr)
                 },
                 _ => {
                     ctx.diag("NonCallableType", sp, "Expected callback function")
@@ -3489,7 +3674,10 @@ fn check_with_scope(
     let sty: TypeId = ctx.env.pool.mk_scope(reg)
     let ret_hint: TypeId = if expected.raw != NO_TYPE { expected } else { ctx.env.pool.mk_type_var("_scope_ret", true) }
     let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+    let prev_sc_reg: u32 = ctx.current_scope_reg
+    ctx.current_scope_reg = reg
     let cb_ret: TypeId = check_callback_1(mut ctx, a0.value, sty, ret_hint, sp, "with_scope")
+    ctx.current_scope_reg = prev_sc_reg
     let ret_regs: RegionSetId = collect_ty_regions(mut ctx.env.pool, cb_ret)
     let ret_nom: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, cb_ret)
     let all_ret_regs: RegionSetId = ctx.env.pool.union_regions(ret_regs, ret_nom)
@@ -3554,7 +3742,7 @@ fn check_scope_spawn(
             let scope_rs: RegionSetId = region_set_from_single(mut ctx.env.pool, s_reg)
             let ret_rs: RegionSetId = ctx.env.pool.union_regions(collect_ty_regions(mut ctx.env.pool, ret), collect_nominal_captured_regions(mut ctx.env.pool, ret))
             let all_rs: RegionSetId = ctx.env.pool.union_regions(regions, ret_rs)
-            if s_reg != IMPLICIT_PARAM_REGION && region_set_has_inner_than(ctx.env.pool, all_rs, scope_rs) {
+            if region_set_has_inner_than(ctx.env.pool, all_rs, scope_rs) {
                 ctx.diag("ScopeEscapeForbidden", sp, "Task or closure capturing an inner scope cannot be spawned into an outer scope")
             }
             ret
@@ -3580,11 +3768,12 @@ fn check_scope_on_abort(
     let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
     let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
     let sty: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
-    match ctx.env.pool.kind(sty) {
-        TypeKind.Scope { .. } => {},
+    let s_reg: u32 = match ctx.env.pool.kind(sty) {
+        TypeKind.Scope { reg } => reg,
         _ => {
             let s0: str = format_type(ctx.env.pool, ctx.env.interner, sty)
             ctx.diag("TypeMismatch", a0.span, "Scope.on_abort expects Scope, got '${s0}'")
+            IMPLICIT_PARAM_REGION
         },
     }
     let r_uses: Vec<u32> = Vec.with_capacity(ctx.current_uses.len())
@@ -3598,8 +3787,17 @@ fn check_scope_on_abort(
     let cb_hint: TypeId = ctx.env.pool.mk_fn(empty_p, TY_UNIT, empty_f, r_uses.view_of(), RegionSetId { raw: 0u32 })
     let cb_ty: TypeId = check_expr(mut ctx, a1.value, cb_hint)
     match ctx.env.pool.kind(cb_ty) {
-        TypeKind.Fn { .. } => {
+        TypeKind.Fn { params: _, ret: cb_ret, fails: _, uses: _, regions } => {
             let _ = ctx.check_assign(cb_hint, cb_ty, a1.span, "on_abort")
+            let scope_rs: RegionSetId = region_set_from_single(mut ctx.env.pool, s_reg)
+            let ret_rs: RegionSetId = ctx.env.pool.union_regions(
+                collect_ty_regions(mut ctx.env.pool, cb_ret),
+                collect_nominal_captured_regions(mut ctx.env.pool, cb_ret),
+            )
+            let all_rs: RegionSetId = ctx.env.pool.union_regions(regions, ret_rs)
+            if region_set_has_inner_than(ctx.env.pool, all_rs, scope_rs) {
+                ctx.diag("ScopeEscapeForbidden", sp, "Cleanup closure capturing an inner scope cannot be registered on an outer scope")
+            }
         },
         _ => {
             let cs: str = format_type(ctx.env.pool, ctx.env.interner, cb_ty)
@@ -3758,7 +3956,7 @@ fn check_task_join(
 
 fn check_ref_allowed(mut ctx: CheckCtx, fn_name: view str, sp: taut_syntax.NodeSpan) -> bool {
     let mlevel: taut_syntax.AssuranceLevel = ctx.env.modules[ctx.mod_idx.to_u64()].level
-    if mlevel == taut_syntax.AssuranceLevel.L3 && ctx.current_uses.len() == 0u64 {
+    if mlevel == taut_syntax.AssuranceLevel.L3 && ctx.fn_declared_uses.len() == 0u64 {
         if ctx.in_top_level_let || ctx.current_fn_name.len() > 0u64 {
             ctx.diag("MissingCapability", sp, "'Ref.${fn_name}' is forbidden in pure L3 functions (uses {})")
             return false
@@ -3799,7 +3997,10 @@ fn check_ref_new(
     } else {
         vty
     }
-    ctx.env.pool.mk_ref(res_elem)
+    let res_ref: TypeId = ctx.env.pool.mk_ref(res_elem)
+    let r_reg_rs: RegionSetId = region_set_from_single(mut ctx.env.pool, ctx.current_scope_reg)
+    ctx.env.pool.set_nominal_regions(res_ref, r_reg_rs)
+    res_ref
 }
 
 fn check_ref_get(
@@ -3853,15 +4054,13 @@ fn check_ref_set(
     }
     let vty: TypeId = check_expr(mut ctx, a1.value, elem)
     let _ = ctx.check_assign(elem, vty, a1.span, "Ref.set")
-    let r_rs: RegionSetId = ctx.env.pool.union_regions(
-        collect_ty_regions(mut ctx.env.pool, elem),
-        collect_nominal_captured_regions(mut ctx.env.pool, elem),
-    )
+    let r_nom: RegionSetId = ctx.env.pool.get_nominal_regions(rty)
+    let r_sink: RegionSetId = if r_nom.raw != 0u32 { r_nom } else { region_set_from_single(mut ctx.env.pool, IMPLICIT_PARAM_REGION) }
     let v_rs: RegionSetId = ctx.env.pool.union_regions(
         collect_ty_regions(mut ctx.env.pool, vty),
         collect_nominal_captured_regions(mut ctx.env.pool, vty),
     )
-    if v_rs.raw != 0u32 && (r_rs.raw == 0u32 || region_set_has_inner_than(ctx.env.pool, v_rs, r_rs)) {
+    if v_rs.raw != 0u32 && region_set_has_inner_than(ctx.env.pool, v_rs, r_sink) {
         ctx.diag("ScopeEscapeForbidden", sp, "Cannot store value capturing an inner scope region into an outer Ref")
     }
     TY_UNIT
@@ -3915,10 +4114,33 @@ fn check_with_layer(
         return TY_NEVER
     }
     let lidx: u64 = lk.idx.to_u64()
+    let l_mod_idx: u32 = ctx.env.layers[lidx].mod_idx
+    let l_mod_name: str = ctx.env.modules[l_mod_idx.to_u64()].name.clone()
+    let l_prefix: str = if lsegs.len() > 1u64 {
+        let lp_b = std.bytes.Bytes.new()
+        let lsi: u64 = 0u64
+        while lsi + 1u64 < lsegs.len() {
+            if lsi > 0u64 { lp_b.push_byte(46u8) }
+            lp_b.push_str(lsegs[lsi])
+            lsi = lsi + 1u64
+        }
+        try { lp_b.to_str()? } catch { std.Malformed { .. } => "" }
+    } else {
+        ""
+    }
     let provs: Vec<str> = Vec.with_capacity(ctx.env.layers[lidx].provides.len())
     let pi: u64 = 0u64
     while pi < ctx.env.layers[lidx].provides.len() {
-        provs.push(ctx.env.layers[lidx].provides[pi].clone())
+        let raw_p: view str = ctx.env.layers[lidx].provides[pi]
+        provs.push(raw_p.to_owned())
+        if !is_builtin_cap(raw_p) && !raw_p.contains(".") {
+            if l_prefix.len() > 0u64 {
+                provs.push("${l_prefix}.${raw_p}")
+            }
+            if l_mod_idx != ctx.mod_idx && l_mod_name.len() > 0u64 {
+                provs.push("${l_mod_name}.${raw_p}")
+            }
+        }
         pi = pi + 1u64
     }
     let reqs: Vec<str> = Vec.with_capacity(ctx.env.layers[lidx].uses_names.len())
@@ -4629,9 +4851,11 @@ fn check_call_expr_inner(
             _ => {},
         }
     }
-    // Capture `in_try_prop` before checking callable (so `f(1)?` applies to `f`!).
+    // Capture `in_try_prop` / `in_await_target` before checking callable (so `f(1)?` / `g().await` apply to `f`/`g`!).
     let direct_try_prop_fc: bool = ctx.in_try_prop
     ctx.in_try_prop = false
+    let direct_await_fc: bool = ctx.in_await_target
+    ctx.in_await_target = false
     // First-class callable expression.
     let fty: TypeId = check_expr(mut ctx, callee, TypeId { raw: NO_TYPE })
     match ctx.env.pool.kind(fty) {
@@ -4674,6 +4898,9 @@ fn check_call_expr_inner(
                     let req_cap: view str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(uses, ui) })
                     if req_cap == "Async" {
                         fc_is_async = true
+                        if !direct_await_fc {
+                            ctx.diag("UnhandledAsync", sp, "Call to async function value must be awaited with '.await'")
+                        }
                     }
                     if req_cap == "NonIdempotent" {
                         ctx.retry_saw_non_idempotent = true
@@ -6405,6 +6632,26 @@ fn collect_builder_regs_in_ty(pool: TypePool, ty: TypeId, mut out: Vec<u32>, mut
                 if !found { out.push(reg) }
             }
         },
+        TypeKind.Scope { reg } => {
+            if reg != IMPLICIT_PARAM_REGION {
+                let found: bool = false
+                let i: u64 = 0u64
+                while i < out.len() { if out[i] == reg { found = true; break }; i = i + 1u64 }
+                if !found { out.push(reg) }
+            }
+        },
+        TypeKind.Task { elem, reg } => {
+            if reg != IMPLICIT_PARAM_REGION {
+                let found: bool = false
+                let i: u64 = 0u64
+                while i < out.len() { if out[i] == reg { found = true; break }; i = i + 1u64 }
+                if !found { out.push(reg) }
+            }
+            collect_builder_regs_in_ty(pool, elem, mut out, mut seen)
+        },
+        TypeKind.Ref { elem } => {
+            collect_builder_regs_in_ty(pool, elem, mut out, mut seen)
+        },
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
             while i < elems.len { collect_builder_regs_in_ty(pool, pool.id_at(elems, i), mut out, mut seen); i = i + 1u32 }
@@ -7808,7 +8055,13 @@ pub fn check_pipe_call_rhs_ex(
                                             if step_acc_ty_p.raw != acc_ty.raw {
                                                 acc_ty = step_acc_ty_p
                                             }
-                                            let step_ty: TypeId = check_callback_2(mut ctx, a.value, acc_ty, elem_ty, acc_ty, sp, "fold_step")
+                                            let step_ty: TypeId = {
+                    let prev_sc_fs: bool = ctx.in_sync_cb
+                    ctx.in_sync_cb = true
+                    let st_r: TypeId = check_callback_2(mut ctx, a.value, acc_ty, elem_ty, acc_ty, sp, "fold_step")
+                    ctx.in_sync_cb = prev_sc_fs
+                    st_r
+                }
                                             ctx.in_unnarrowed_pipe_fold = prev_upf_pf
                                             ctx.in_try_catch = prev_tc_pf
                                             ctx.current_fails = prev_fails_pf

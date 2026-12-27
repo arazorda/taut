@@ -581,10 +581,42 @@ pub fn run_project_tests(
     }
 }
 
+fn trim_ascii_ws(s: view str) -> str {
+    let b: [u8] = s
+    let lo: u64 = 0u64
+    while lo < b.len() && (b[lo] == 32u8 || b[lo] == 9u8 || b[lo] == 10u8 || b[lo] == 13u8) {
+        lo = lo + 1u64
+    }
+    let hi: u64 = b.len()
+    while hi > lo && (b[hi - 1u64] == 32u8 || b[hi - 1u64] == 9u8 || b[hi - 1u64] == 10u8 || b[hi - 1u64] == 13u8) {
+        hi = hi - 1u64
+    }
+    s[lo..hi]
+}
+
+fn detect_runtime_version(rt_bin: view str) -> str needs { std.sys.Process } {
+    let bin_s: str = rt_bin.to_owned()
+    let cmd = std.sys.command(bin_s)
+    std.sys.arg(mut cmd, "--version")
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        let v: str = trim_ascii_ws(out.stdout)
+        if v.len() > 0u64 {
+            v
+        } else {
+            let ve: str = trim_ascii_ws(out.stderr)
+            if ve.len() > 0u64 { ve } else { "unknown" }
+        }
+    } catch {
+        _ => "unknown",
+    }
+}
+
 fn compute_sim_test_dag_key(
     qualified: view str,
     transitive_fp_ast: [u8; 32],
     opts: SimTestOptions,
+    rt_version: view str,
 ) -> str {
     let buf = std.bytes.Bytes.new()
     buf.push_str("tautc-sim-test-v1:")
@@ -605,6 +637,8 @@ fn compute_sim_test_dag_key(
     buf.push_str(if opts.inject_faults { "1" } else { "0" })
     buf.push_str("|r=")
     buf.push_str(opts.runtime)
+    buf.push_str("|rv=")
+    buf.push_str(rt_version)
     let digest: [u8; 32] = taut_base.blake3_bytes(buf.view_of())
     try { taut_base.hex32(digest)? } catch { std.Malformed { .. } => qualified.to_owned() }
 }
@@ -922,6 +956,12 @@ pub fn run_project_sim_tests(
     let cache_hits: u32 = 0u32
     let cache_misses: u32 = 0u32
 
+    let rt_bin: str = match std.sys.which(opts.runtime, std.sys.WhichMode.BinaryOnly) {
+        .Some(p) => p,
+        .None => opts.runtime.clone(),
+    }
+    let rt_version: str = detect_runtime_version(rt_bin)
+
     i = 0u64
     while i < n {
         let ast: view taut_syntax.Ast = asts[i]
@@ -944,7 +984,7 @@ pub fn run_project_sim_tests(
             match entry_opt {
                 .Some((tnm, tkind, is_cacheable)) => {
                     let qual: str = "${mname}.${tnm}"
-                    let key: str = compute_sim_test_dag_key(qual, trans_fp_ast, opts)
+                    let key: str = compute_sim_test_dag_key(qual, trans_fp_ast, opts, rt_version)
                     if is_cacheable && cache_enabled {
                         match cached_map.get_view(key.clone()) {
                             .Some(ce) => {
@@ -1112,12 +1152,17 @@ pub fn run_project_sim_tests(
     runner_b.push_str("  }\n")
     runner_b.push_str("  if (t.kind === 'simulate' || entry.isAsync) {\n")
     runner_b.push_str("    const r = await runSimulation(entry.fn, _opts);\n")
-    runner_b.push_str("    console.log('TAUT_SIM_JSON:' + JSON.stringify({ mod: t.mod, name: t.name, ok: !!r.ok, error: String(r.error ?? r.failure ?? ''), schedulesExplored: r.schedulesExplored ?? 0, originalSwitches: r.originalSwitches ?? 0, shrunkSwitches: r.shrunkSwitches ?? 0, trace: r.trace ?? [] }));\n")
+    runner_b.push_str("    const rv = r.value;\n")
+    runner_b.push_str("    const valFail = rv === false || !!(rv && rv._tautFail);\n")
+    runner_b.push_str("    const ok = !!r.ok && !valFail;\n")
+    runner_b.push_str("    const err = ok ? '' : String(r.error ?? r.failure ?? (rv === false ? 'simulation returned false' : (rv && rv._tautFail ? ('Fail: ' + String(rv.tag ?? rv.name ?? rv.message ?? 'error')) : 'simulation failed')));\n")
+    runner_b.push_str("    console.log('TAUT_SIM_JSON:' + JSON.stringify({ mod: t.mod, name: t.name, ok, error: err, schedulesExplored: r.schedulesExplored ?? 0, originalSwitches: r.originalSwitches ?? 0, shrunkSwitches: r.shrunkSwitches ?? 0, trace: r.trace ?? [] }));\n")
     runner_b.push_str("  } else {\n")
     runner_b.push_str("    try {\n")
     runner_b.push_str("      const v = entry.fn();\n")
-    runner_b.push_str("      const ok = v !== false && !(v && v.ok === false);\n")
-    runner_b.push_str("      console.log('TAUT_SIM_JSON:' + JSON.stringify({ mod: t.mod, name: t.name, ok, error: ok ? '' : String(v?.error ?? 'returned false'), schedulesExplored: 1, originalSwitches: 0, shrunkSwitches: 0, trace: [] }));\n")
+    runner_b.push_str("      const ok = v !== false && !(v && v._tautFail) && !(v && v.ok === false);\n")
+    runner_b.push_str("      const err = ok ? '' : String(v && v._tautFail ? ('Fail: ' + String(v.tag ?? v.name ?? v.message ?? 'error')) : (v?.error ?? 'returned false'));\n")
+    runner_b.push_str("      console.log('TAUT_SIM_JSON:' + JSON.stringify({ mod: t.mod, name: t.name, ok, error: err, schedulesExplored: 1, originalSwitches: 0, shrunkSwitches: 0, trace: [] }));\n")
     runner_b.push_str("    } catch (e) {\n")
     runner_b.push_str("      console.log('TAUT_SIM_JSON:' + JSON.stringify({ mod: t.mod, name: t.name, ok: false, error: String(e?.message ?? e), schedulesExplored: 1, originalSwitches: 0, shrunkSwitches: 0, trace: [] }));\n")
     runner_b.push_str("    }\n")
@@ -1128,10 +1173,6 @@ pub fn run_project_sim_tests(
     write_sim_bytes(runner_path, runner_b.view_of())?
     written_files.push(runner_path.clone())
 
-    let rt_bin: str = match std.sys.which(opts.runtime, std.sys.WhichMode.BinaryOnly) {
-        .Some(p) => p,
-        .None => opts.runtime.clone(),
-    }
     let cmd = std.sys.command(rt_bin)
     if opts.runtime == "bun" {
         std.sys.arg(mut cmd, "run")

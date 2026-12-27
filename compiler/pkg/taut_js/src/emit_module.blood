@@ -445,12 +445,15 @@ fn emit_foreign_fn_wrapper(
     let has_idem: bool = false
     let idem_val: bool = false
     let cancel_s: str = "AbortSignal"
+    let explicit_cancel_abort: bool = false
     let grace_ms: u64 = 5000u64
     let has_grace: bool = false
     let timeout_ms: u64 = 0u64
     let has_timeout: bool = false
     let encode_expr_id: u32 = taut_syntax.NO_ID
     let decode_expr_id: u32 = taut_syntax.NO_ID
+    let encode_schema: bool = false
+    let decode_schema: bool = false
 
     let ci: u32 = 0u32
     while ci < ff.clauses.len {
@@ -474,7 +477,9 @@ fn emit_foreign_fn_wrapper(
                 taut_syntax.ExprKind.Field { field, .. } => ast.idents[field.to_u64()].name == "schema",
                 _ => false,
             }
-            if !is_schema_prop {
+            if is_schema_prop {
+                encode_schema = true
+            } else {
                 encode_expr_id = fc.value
             }
         } else if cname == "decode" {
@@ -482,12 +487,25 @@ fn emit_foreign_fn_wrapper(
                 taut_syntax.ExprKind.Field { field, .. } => ast.idents[field.to_u64()].name == "schema",
                 _ => false,
             }
-            if !is_schema_prop {
+            if is_schema_prop {
+                decode_schema = true
+            } else {
                 decode_expr_id = fc.value
             }
         } else if cname == "cancel" {
             match val_node.kind {
-                taut_syntax.ExprKind.Var { name } => cancel_s = ast.idents[name.to_u64()].name.clone(),
+                taut_syntax.ExprKind.Var { name } => {
+                    cancel_s = ast.idents[name.to_u64()].name.clone()
+                    if cancel_s == "AbortSignal" {
+                        explicit_cancel_abort = true
+                    }
+                },
+                taut_syntax.ExprKind.PathExpr { path } => {
+                    cancel_s = taut_syntax.Ast.path_str(ast, path)
+                    if cancel_s == "AbortSignal" {
+                        explicit_cancel_abort = true
+                    }
+                },
                 taut_syntax.ExprKind.Call { callee, args, .. } => {
                     match ast.exprs[callee.to_u64()].kind {
                         taut_syntax.ExprKind.Var { name } => {
@@ -549,6 +567,42 @@ fn emit_foreign_fn_wrapper(
         }
     }
 
+    let ff_enc_sym: str = ""
+    let ff_dec_sym: str = ""
+    if (encode_schema && finfo.param_types.len() == 1u64) || (decode_schema && finfo.ret_type.raw != taut_typecheck.NO_TYPE) {
+        let ff_hns = "${mprefix}$$ff$$${sanitize_js_sym(finfo.name)}"
+        let ff_fg = FacadeGen.new(env, ctx.mod_name, mprefix, ff_hns, ctx.mod_idx, ctx.runtime_check_specs)
+        let enc_body: str = if encode_schema && finfo.param_types.len() == 1u64 {
+            fg_emit_egress_call(mut ff_fg, env, finfo.param_types[0], "_v")
+        } else { "" }
+        let dec_call: str = if decode_schema && finfo.ret_type.raw != taut_typecheck.NO_TYPE {
+            let need_b = fg_needs_budget(env, finfo.ret_type, 0u32)
+            let bjs: view str = if need_b { "_b" } else { "null" }
+            let cs = fg_emit_ingress_call(mut ff_fg, env, finfo.ret_type, "_v", "0", bjs, "false")
+            let gd = fg_ingress_fail_guard(env, ff_fg.pool, finfo.ret_type, "_d")
+            let bpfx: view str = if need_b { "const _b = new _Budget(); " } else { "" }
+            "${bpfx}const _d = ${cs}; if (${gd}) throw new _TautTrap(\"ForeignDecodeError\", _d.root(\"return\").message); return _d;"
+        } else { "" }
+        let fi_i: u64 = 0u64
+        while fi_i < ff_fg.ingress_fns.len() {
+            ctx.emit_str(ff_fg.ingress_fns[fi_i])
+            fi_i = fi_i + 1u64
+        }
+        let fe_i: u64 = 0u64
+        while fe_i < ff_fg.egress_fns.len() {
+            ctx.emit_str(ff_fg.egress_fns[fe_i])
+            fe_i = fe_i + 1u64
+        }
+        if enc_body.len() > 0u64 {
+            ff_enc_sym = "_ffEnc$$${ff_hns}"
+            ctx.emit_str("const ${ff_enc_sym} = (_v) => (${enc_body});\n")
+        }
+        if dec_call.len() > 0u64 {
+            ff_dec_sym = "_ffDec$$${ff_hns}"
+            ctx.emit_str("const ${ff_dec_sym} = (_v) => { ${dec_call} };\n")
+        }
+    }
+
     internal_exports.push(raw_sym.clone())
     if is_async_ff {
         ctx.uses_async_runtime = true
@@ -573,7 +627,7 @@ fn emit_foreign_fn_wrapper(
         ctx.emit_str(", idempotent: ${idem_js}, cancel: ")
         push_json_escaped(mut ctx.out, cancel_s)
         ctx.emit_str(", box: ${box_js}")
-        if cancel_s == "AbortSignal" {
+        if explicit_cancel_abort {
             ctx.emit_str(", passSignal: true")
         }
         if has_grace {
@@ -584,11 +638,15 @@ fn emit_foreign_fn_wrapper(
             ctx.emit_str(", timeout: ")
             ctx.out.push_u64(timeout_ms)
         }
-        if encode_expr_id != taut_syntax.NO_ID {
+        if ff_enc_sym.len() > 0u64 {
+            ctx.emit_str(", encode: ${ff_enc_sym}")
+        } else if encode_expr_id != taut_syntax.NO_ID {
             let enc_js: str = capture_expr_js(mut ctx, encode_expr_id)
             ctx.emit_str(", encode: ${enc_js}")
         }
-        if decode_expr_id != taut_syntax.NO_ID {
+        if ff_dec_sym.len() > 0u64 {
+            ctx.emit_str(", decode: ${ff_dec_sym}")
+        } else if decode_expr_id != taut_syntax.NO_ID {
             let dec_js: str = capture_expr_js(mut ctx, decode_expr_id)
             ctx.emit_str(", decode: ${dec_js}")
         }
@@ -601,14 +659,31 @@ fn emit_foreign_fn_wrapper(
         }
         ctx.emit_str(");\n}\n\n")
     } else {
-        ctx.emit_str("  return ${js_callee}(")
-        pi = 0u64
-        while pi < finfo.param_names.len() {
-            if pi > 0u64 { ctx.emit_str(", ") }
-            ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
-            pi = pi + 1u64
+        if ff_enc_sym.len() > 0u64 && finfo.param_names.len() == 1u64 {
+            let p0 = mangle_js_ident(finfo.param_names[0])
+            ctx.emit_str("  const _ffOut = ${js_callee}(${ff_enc_sym}(${p0}));\n")
+        } else if encode_expr_id != taut_syntax.NO_ID && finfo.param_names.len() == 1u64 {
+            let p0 = mangle_js_ident(finfo.param_names[0])
+            let enc_js: str = capture_expr_js(mut ctx, encode_expr_id)
+            ctx.emit_str("  const _ffOut = ${js_callee}((${enc_js})(${p0}));\n")
+        } else {
+            ctx.emit_str("  const _ffOut = ${js_callee}(")
+            pi = 0u64
+            while pi < finfo.param_names.len() {
+                if pi > 0u64 { ctx.emit_str(", ") }
+                ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
+                pi = pi + 1u64
+            }
+            ctx.emit_str(");\n")
         }
-        ctx.emit_str(");\n}\n\n")
+        if ff_dec_sym.len() > 0u64 {
+            ctx.emit_str("  return ${ff_dec_sym}(_ffOut);\n}\n\n")
+        } else if decode_expr_id != taut_syntax.NO_ID {
+            let dec_js: str = capture_expr_js(mut ctx, decode_expr_id)
+            ctx.emit_str("  return (${dec_js})(_ffOut);\n}\n\n")
+        } else {
+            ctx.emit_str("  return _ffOut;\n}\n\n")
+        }
     }
     if finfo.is_pub { exports.push(raw_sym) }
     is_async_ff
@@ -1182,10 +1257,12 @@ fn emit_module_js(
                         }
                         // Internal raw entry (target of direct intra-package & cross-module calls).
                         let is_async_fn: bool = fn_info_is_async(finfo)
-                        let ret_is_foreign_op: bool = is_foreign_opaque_ty(env, finfo.ret_type, 0u32)
+                        let ret_is_foreign_op: bool = ty_may_be_thenable(env, finfo.ret_type, 0u32)
                         let prev_in_async: bool = ctx.in_async_fn
+                        let prev_box_ret: bool = ctx.box_async_return
                         if is_async_fn {
                             ctx.in_async_fn = true
+                            ctx.box_async_return = ret_is_foreign_op
                             ctx.uses_async_runtime = true
                         }
                         internal_exports.push(raw_sym.clone())
@@ -1368,7 +1445,7 @@ fn emit_module_js(
                             // Under `--runtime-check-specs`, enforce callee `requires` and `ensures`
                             // even on direct internal `_fn$...$raw` calls (`Flow.tt:15,23`).
                             emit_require_checks(mut ctx, fd, finfo.name)
-                            if need_ret_wrap || (is_async_fn && ret_is_foreign_op) {
+                            if need_ret_wrap {
                                 ctx.emit_indent()
                                 if is_async_fn {
                                     ctx.emit_str("const _res = await (async () => {\n")
@@ -1382,26 +1459,45 @@ fn emit_module_js(
                                 ctx.indent = 1u32
                                 ctx.emit_indent()
                                 ctx.emit_str("})();\n")
-                                if ret_is_dom {
-                                    if ctx.cur_fn_has_fails {
-                                        ctx.emit_indent()
-                                        ctx.emit_str("if (!(_res instanceof _Fail)) {\n")
-                                        ctx.indent = 2u32
-                                        emit_domain_check_for_ty(mut ctx, env, "_res", finfo.ret_type)
-                                        ctx.indent = 1u32
-                                        ctx.emit_indent()
-                                        ctx.emit_str("}\n")
-                                    } else {
-                                        emit_domain_check_for_ty(mut ctx, env, "_res", finfo.ret_type)
-                                    }
-                                }
-                                if need_ens_wrap {
-                                    emit_ensure_checks(mut ctx, fd, finfo.name, "_res")
-                                }
-                                ctx.emit_indent()
                                 if is_async_fn && ret_is_foreign_op {
-                                    ctx.emit_str("return (_res instanceof _Fail) ? _res : _tautBox(_res);\n")
+                                    ctx.emit_indent()
+                                    ctx.emit_str("const _resU = (_res && _res._tautFail) ? _res : _tautUnbox(_res);\n")
+                                    if ret_is_dom {
+                                        if ctx.cur_fn_has_fails {
+                                            ctx.emit_indent()
+                                            ctx.emit_str("if (!(_resU instanceof _Fail)) {\n")
+                                            ctx.indent = 2u32
+                                            emit_domain_check_for_ty(mut ctx, env, "_resU", finfo.ret_type)
+                                            ctx.indent = 1u32
+                                            ctx.emit_indent()
+                                            ctx.emit_str("}\n")
+                                        } else {
+                                            emit_domain_check_for_ty(mut ctx, env, "_resU", finfo.ret_type)
+                                        }
+                                    }
+                                    if need_ens_wrap {
+                                        emit_ensure_checks(mut ctx, fd, finfo.name, "_resU")
+                                    }
+                                    ctx.emit_indent()
+                                    ctx.emit_str("return (_resU && _resU._tautFail) ? _resU : _tautBox(_resU);\n")
                                 } else {
+                                    if ret_is_dom {
+                                        if ctx.cur_fn_has_fails {
+                                            ctx.emit_indent()
+                                            ctx.emit_str("if (!(_res instanceof _Fail)) {\n")
+                                            ctx.indent = 2u32
+                                            emit_domain_check_for_ty(mut ctx, env, "_res", finfo.ret_type)
+                                            ctx.indent = 1u32
+                                            ctx.emit_indent()
+                                            ctx.emit_str("}\n")
+                                        } else {
+                                            emit_domain_check_for_ty(mut ctx, env, "_res", finfo.ret_type)
+                                        }
+                                    }
+                                    if need_ens_wrap {
+                                        emit_ensure_checks(mut ctx, fd, finfo.name, "_res")
+                                    }
+                                    ctx.emit_indent()
                                     ctx.emit_str("return _res;\n")
                                 }
                             } else {
@@ -1416,6 +1512,7 @@ fn emit_module_js(
                         ctx.indent = 0u32
                         ctx.emit_str("}\n")
                         ctx.in_async_fn = prev_in_async
+                        ctx.box_async_return = prev_box_ret
 
                         // Exported / module-level entry:
                         // - `pub export fn` -> full hostile-JS dual-entry public facade emitted into `<Mod>.mjs`!
@@ -1491,7 +1588,11 @@ fn emit_module_js(
                             }
                             emit_ensure_checks(mut ctx, fd, finfo.name, "_res")
                             ctx.emit_indent()
-                            ctx.emit_str("return _res;\n")
+                            if is_async_fn && ret_is_foreign_op {
+                                ctx.emit_str("return (_res && _res._tautFail) ? _res : _tautBox(_res);\n")
+                            } else {
+                                ctx.emit_str("return _res;\n")
+                            }
                             ctx.pop_scope()
                             ctx.indent = 0u32
                             ctx.emit_str("}\n\n")

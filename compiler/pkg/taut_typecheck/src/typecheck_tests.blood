@@ -1789,3 +1789,96 @@ test "phase 3A.4: Ref(T) cell, purity/escape/invariance checks, and Assert.that"
     let r_assert_bad = tc_check_one("module P3.AssertBad\nlevel L1\nrealm server\npub fn bad() -> () = {\n  Assert.that(1, \"msg\")\n  Assert.that(true, 42)\n}\n")
     assert r_assert_bad.env.diagnostics.len() >= 2u64
 }
+
+test "phase 3A C120: duration exprs, region escapes, retry, sync HOFs, layers" {
+    // 1. Duration literals rejected in ordinary expressions & patterns, still accepted in foreign clauses
+    let r_dur_expr = tc_check_one("module C120.DurExpr\nlevel L1\nrealm server\npub fn f() -> Int = 10_seconds\npub fn g() -> Int = 500_ms\n")
+    assert tc_has_diag(r_dur_expr, "InvalidNumberLiteral")
+    assert r_dur_expr.env.diagnostics.len() >= 2u64
+
+    let r_dur_pat = tc_check_one("module C120.DurPat\nlevel L1\nrealm server\npub fn f(x: Int) -> Int = match x {\n  10_seconds => 1,\n  _ => 0,\n}\n")
+    assert tc_has_diag(r_dur_pat, "InvalidNumberLiteral")
+
+    let r_dur_ffi = tc_check_one("module C120.DurFfi\nlevel L1\nrealm server\nforeign npm \"svc\" as Svc\nforeign fn Svc.go() -> Int uses { Async } idempotent true cancel none(grace: 5_ms) timeout 10_seconds\n")
+    assert r_dur_ffi.env.diagnostics.len() == 0u64
+
+    // 2. Scope.spawn / Scope.on_abort with param outer scope
+    let r_sp_param = tc_check_one("module C120.SpParam\nlevel L1\nrealm server\npub fn bad(outer: Scope) -> Int uses { Async } = {\n  with_scope(fn(inner) => {\n    let _ = Scope.spawn(outer, fn() => Scope.spawn(inner, fn() => 1))\n    1\n  }).await\n}\n")
+    assert tc_has_diag(r_sp_param, "ScopeEscapeForbidden")
+
+    let r_oa_param = tc_check_one("module C120.OaParam\nlevel L1\nrealm server\npub fn bad(outer: Scope) -> Int uses { Async } = {\n  with_scope(fn(inner) => {\n    Scope.on_abort(outer, fn() => {\n      let _ = Scope.spawn(inner, fn() => 1)\n      ()\n    })\n    1\n  }).await\n}\n")
+    assert tc_has_diag(r_oa_param, "ScopeEscapeForbidden")
+
+    let r_oa_nest = tc_check_one("module C120.OaNest\nlevel L1\nrealm server\npub fn bad() -> Int uses { Async } = {\n  with_scope(fn(a) => {\n    with_scope(fn(s) => {\n      Scope.on_abort(a, fn() => Scope.on_abort(s, fn() => ()))\n      1\n    }).await\n  }).await\n}\n")
+    assert tc_has_diag(r_oa_nest, "ScopeEscapeForbidden")
+
+    // 3. Ref helper & captured-Ref closure escapes + valid normal Ref usage
+    let r_stash = tc_check_one("module C120.RefStash\nlevel L1\nrealm server\npub fn stash(r: Ref(a), v: a) -> () = Ref.set(r, v)\npub fn bad() -> () uses { Async } = {\n  let cell: Ref(fn() -> ()) = Ref.new(fn() => ())\n  with_scope(fn(s) => {\n    stash(r: cell, v: fn() => Scope.on_abort(s, fn() => ()))\n  }).await\n}\n")
+    assert r_stash.env.diagnostics.len() >= 1u64
+
+    let r_put_fn = tc_check_one("module C120.RefPutFn\nlevel L1\nrealm server\npub fn put_fn(r: Ref(fn() -> ()), f: fn() -> ()) -> () = Ref.set(r, f)\npub fn bad() -> () uses { Async } = {\n  let cell: Ref(fn() -> ()) = Ref.new(fn() => ())\n  with_scope(fn(s) => {\n    put_fn(r: cell, f: fn() => Scope.on_abort(s, fn() => ()))\n  }).await\n}\n")
+    assert r_put_fn.env.diagnostics.len() >= 1u64
+
+    let r_cap_put = tc_check_one("module C120.RefCapPut\nlevel L1\nrealm server\npub fn bad() -> () uses { Async } = {\n  let cell: Ref(fn() -> ()) = Ref.new(fn() => ())\n  let put = fn(g: fn() -> ()) => Ref.set(cell, g)\n  with_scope(fn(s) => {\n    put(fn() => Scope.on_abort(s, fn() => ()))\n  }).await\n}\n")
+    assert r_cap_put.env.diagnostics.len() >= 1u64
+
+    let r_ref_ok = tc_check_one("module C120.RefNormOk\nlevel L1\nrealm server\npub fn ok() -> Int uses { Async } = {\n  let v = Ref.new(0)\n  with_scope(fn(s) => {\n    Scope.on_abort(s, fn() => Ref.set(v, 9))\n    Ref.set(v, 1)\n  }).await\n  Ref.get(v)\n}\n")
+    assert r_ref_ok.env.diagnostics.len() == 0u64
+
+    // 4. Scope/Task parameter ergonomics + escape still blocked
+    let r_sc_erg = tc_check_one("module C120.ScErg\nlevel L1\nrealm server\npub fn body(s: Scope) -> Int = 1\npub fn ok() -> Int uses { Async } = {\n  let a = with_scope(body).await\n  let b = with_scope(fn(s) => {\n    let t: Task(Int) = Scope.spawn(s, fn() => 2)\n    t.await\n  }).await\n  a + b\n}\n")
+    assert r_sc_erg.env.diagnostics.len() == 0u64
+
+    let r_sc_ret_bad = tc_check_one("module C120.ScRetBad\nlevel L1\nrealm server\npub fn bad(s: Scope) -> Scope = s\npub fn go() -> Scope uses { Async } = with_scope(bad).await\n")
+    assert tc_has_diag(r_sc_ret_bad, "ScopeEscapeForbidden")
+
+    // 5. Schedule.retry validation + sync vs async contract
+    let r_rt_nonfn = tc_check_one("module C120.RtNonFn\nlevel L1\nrealm server\npub fn bad() -> Int = Schedule.retry(3, 42)\n")
+    assert tc_has_diag(r_rt_nonfn, "TypeMismatch")
+
+    let r_rt_arity = tc_check_one("module C120.RtArity\nlevel L1\nrealm server\npub fn takes_int(x: Int) -> Int = x\npub fn bad() -> Int = Schedule.retry(3, takes_int)\n")
+    assert tc_has_diag(r_rt_arity, "ArityMismatch")
+
+    let r_rt_cap = tc_check_one("module C120.RtCap\nlevel L1\nrealm server\npub fn needs_db() -> Int uses { Db } = 1\npub fn bad() -> Int = Schedule.retry(3, needs_db)\n")
+    assert tc_has_diag(r_rt_cap, "MissingCapability")
+
+    let r_rt_fail = tc_check_one("module C120.RtFail\nlevel L1\nrealm server\npub error Boom = | X\npub fn fails_e() -> Int fails Boom = fail Boom.X\npub fn bad() -> Int = Schedule.retry(3, fails_e)\n")
+    assert tc_has_diag(r_rt_fail, "UnhandledFailure")
+
+    let r_rt_async_noaw = tc_check_one("module C120.RtAsyncNoAw\nlevel L1\nrealm server\npub fn slow() -> Int uses { Async } = 1\npub fn bad() -> Int uses { Async } = Schedule.retry(3, fn() => slow().await)\n")
+    assert tc_has_diag(r_rt_async_noaw, "UnhandledAsync")
+
+    let r_rt_async_ok = tc_check_one("module C120.RtAsyncOk\nlevel L1\nrealm server\npub fn slow() -> Int uses { Async } = 1\npub fn ok() -> Int uses { Async } = Schedule.retry(3, fn() => slow().await).await\npub fn ok_sync_in_async() -> Int uses { Async } = Schedule.retry(3, fn() => 7)\npub fn ok_sync_block(id: Int) -> Int uses { Async } = {\n  let r = Schedule.retry(3, fn() => {\n    let x = id + 1\n    let _ = x\n    id + 2\n  })\n  Scope.step_read(\"k\", fn() => r).await\n}\n")
+    assert r_rt_async_ok.env.diagnostics.len() == 0u64
+
+    // 6. Unawaited async fn value & sync Array HOF rejecting Async callbacks
+    let r_fnval_noaw = tc_check_one("module C120.FnValNoAw\nlevel L1\nrealm server\npub fn slow() -> Int uses { Async } = 1\npub fn bad() -> Int uses { Async } = {\n  let g = slow\n  g()\n}\n")
+    assert tc_has_diag(r_fnval_noaw, "UnhandledAsync")
+
+    let r_map_async_fn = tc_check_one("module C120.MapAsyncFn\nlevel L1\nrealm server\nimport Core.Array\npub fn slow(x: Int) -> Int uses { Async } = x\npub fn bad(xs: Array(Int)) -> Array(Int) uses { Async } = Array.map(xs, slow)\n")
+    assert tc_has_diag(r_map_async_fn, "TypeMismatch")
+
+    let r_map_async_lam = tc_check_one("module C120.MapAsyncLam\nlevel L1\nrealm server\nimport Core.Array\npub fn slow(x: Int) -> Int uses { Async } = x\npub fn bad(xs: Array(Int)) -> Array(Int) uses { Async } = Array.map(xs, fn(x) => slow(x).await)\n")
+    assert tc_has_diag(r_map_async_lam, "TypeMismatch")
+
+    let r_fold_async_lam = tc_check_one("module C120.FoldAsyncLam\nlevel L1\nrealm server\nimport Core.Array\npub fn slow(x: Int) -> Int uses { Async } = x\npub fn bad(xs: Array(Int)) -> Int uses { Async } = Array.fold(xs, init: 0, step: fn(acc, x) => acc + slow(x).await)\n")
+    assert tc_has_diag(r_fold_async_lam, "TypeMismatch")
+
+    // 7. Layer mandatory effect markers forbidden & pure-L3 Ref inside with_layer rejected
+    let r_lay_eff = tc_check_one("module C120.LayEff\nlevel L1\nrealm server\npub layer L1 provides { Async } = {}\npub layer L2 provides { Write } = {}\npub layer L3 provides { NonIdempotent } = {}\npub layer L4 provides { Div } = {}\n")
+    assert tc_has_diag(r_lay_eff, "InvalidLayerCapability")
+    assert r_lay_eff.env.diagnostics.len() >= 4u64
+
+    let r_l3_ref_lay = tc_check_one("module C120.L3RefLay\nlevel L3\nrealm server\npub cap MyCap\npub layer L provides { MyCap } = {\n  MyCap: 1,\n}\npub fn bad() -> Int = with_layer(L, fn() => {\n  let r = Ref.new(1)\n  Ref.set(r, 2)\n  Ref.get(r)\n})\n")
+    assert tc_has_diag(r_l3_ref_lay, "MissingCapability")
+
+    // 8. Cross-module with_layer
+    let p_cm: Vec<str> = Vec.new()
+    p_cm.push("src/Pkg/Leaf.tt")
+    p_cm.push("src/Pkg/App.tt")
+    let c_cm: Vec<str> = Vec.new()
+    c_cm.push("module Pkg.Leaf\nlevel L1\nrealm server\npub cap MyCap\npub layer MyLayer provides { MyCap } = {\n  MyCap: 1,\n}\n")
+    c_cm.push("module Pkg.App\nlevel L1\nrealm server\nimport Pkg.Leaf\npub fn use_c() -> Int uses { Leaf.MyCap } = 42\npub fn run() -> Int = with_layer(Leaf.MyLayer, fn() => use_c())\n")
+    let r_cm = check_files(p_cm, c_cm)
+    assert r_cm.env.diagnostics.len() == 0u64
+}

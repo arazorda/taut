@@ -450,7 +450,7 @@ pub export fn run_order(xs: Array(Int)) -> Array(Int) uses { Async } = {
       })
       let v = t.await
       let _ = Pg.query(sql: "SELECT 1").await
-      let _ = Schedule.retry(3, fn() => Scope.step_write("inv:1", fn() => v).await)
+      let _ = Schedule.retry(3, fn() => Scope.step_write("inv:1", fn() => v).await).await
       let _ = Array.map_seq_async(xs, fn(x) => Scope.timeout(100, fn() => x + 1).await).await
       Array.map_par_async(xs, 2, fn(x) => x + v).await
     }).await
@@ -504,8 +504,8 @@ simulate "race_check" uses { Async } = {
     assert pub_js.contains("export async function run_order(")
     assert pub_js.contains("await runAsync(")
     assert pub_js.contains("__taut_tests")
-    assert dts.contains("export interface Scope")
-    assert dts.contains("export interface Task<T>")
+    assert !dts.contains("export interface Scope")
+    assert !dts.contains("export interface Task<T>")
     assert dts.contains("): Promise<Outcome<readonly (number)[], BoundaryError>>;")
 
     let sim = build_js_files_sim(["src/AsyncSvc.tt"], [src], false)
@@ -581,4 +581,140 @@ pub fn retry_sync_1() -> Int = Schedule.retry(fn() => 7)
     assert !sr_int.contains("_ctx")
     assert !sr_int.contains("_taut_async")
     assert sr_int.contains("for (let _a = 1; ; _a++)")
+}
+
+test "js_commit120_hardening_ffi_schema_await_thenable_dts" {
+    let rt_b = emit_runtime_js(false)
+    let rt_s = bytes_to_str_lossy(rt_b)
+    assert rt_s.contains("_tautFail")
+    let async_rt = emit_async_runtime_js()
+    assert async_rt.contains("v instanceof _TautBox?v:new _TautBox(v)")
+    assert async_rt.contains("if(isFT(e))throw e")
+    assert async_rt.contains("if(to){rj(U());return}")
+
+    // 1. Sync foreign fn with encode/decode <Type>.schema stays 0 B async & emits copy/validate helpers.
+    let sffi_src = """
+module SyncSchemaFfi
+level L1
+realm server
+
+pub struct Req { id: Int }
+pub struct Res { ok: Bool }
+
+foreign npm "svc" as Svc
+
+foreign fn Svc.call(req: Req) -> Res
+  via Sync
+  idempotent true
+  encode Req.schema
+  decode Res.schema
+
+pub fn invoke(r: Req) -> Res = Svc.call(req: r)
+"""
+    let sff = build_js_files(["src/SyncSchemaFfi.tt"], [sffi_src], false)
+    assert sff.ok
+    assert !sff.needs_async_runtime
+    let sff_int = bytes_to_str_lossy(sff.files[0].internal_js)
+    assert sff_int.contains("_fn$$SyncSchemaFfi$$_F$$Svc_Dcall$$raw(r)")
+    assert sff_int.contains("_ffEnc$$")
+    assert sff_int.contains("_ffDec$$")
+    assert !sff_int.contains("_taut_async")
+
+    // 2. Async foreign fn default passSignal: false vs explicit cancel AbortSignal, generic thenable boxing,
+    //    value-position await in block/match/try, and async vs sync Schedule.retry.
+    let aff_src = """
+module AsyncHardening
+level L1
+realm server
+
+pub opaque foreign type Handle
+pub error E = | Bad
+
+foreign npm "mock" as Mock
+
+foreign fn Mock.get_no_sig(x: Int) -> Handle
+  via Promise
+  uses { Async }
+  idempotent true
+
+foreign fn Mock.get_with_sig(x: Int) -> Handle
+  via Promise
+  uses { Async }
+  idempotent true
+  cancel AbortSignal
+
+pub fn id_gen(x: a) -> a uses { Async } = x
+pub fn mid_gen(x: a) -> a uses { Async } = id_gen(x: x).await
+
+pub export fn run_all(flag: Bool) -> Handle uses { Async } fails E = {
+  let _ = Mock.get_no_sig(x: 1).await
+  let h = if flag {
+    let tmp = Mock.get_with_sig(x: 2).await
+    tmp
+  } else {
+    mid_gen(x: Mock.get_no_sig(x: 3).await).await
+  }
+  let _ = Schedule.retry(3, fn() => 42)
+  let _ = Schedule.retry(3, fn() => Scope.step_read("k", fn() => 1).await).await
+  h
+}
+"""
+    let aff = build_js_files(["src/AsyncHardening.tt"], [aff_src], false)
+    assert aff.ok
+    assert aff.needs_async_runtime
+    let aff_int = bytes_to_str_lossy(aff.files[0].internal_js)
+    let aff_pub = bytes_to_str_lossy(aff.files[0].js)
+    assert aff_int.contains("_fn$$AsyncHardening$$_F$$Mock_Dget_Uno_Usig$$raw(_ctx, 1)")
+    assert aff_int.contains("_fn$$AsyncHardening$$_F$$Mock_Dget_Uwith_Usig$$raw(_ctx, 2)")
+    assert !aff_int.contains("name: \"Mock.get_no_sig\", op: \"foreign\", access: \"read\", idempotent: true, cancel: \"AbortSignal\", box: true, passSignal: true")
+    assert aff_int.contains("name: \"Mock.get_with_sig\", op: \"foreign\", access: \"read\", idempotent: true, cancel: \"AbortSignal\", box: true, passSignal: true")
+    assert aff_int.contains("_tautBox(")
+    assert aff_int.contains("_tautUnbox(")
+    assert aff_int.contains("for (let _a = 1; ; _a++)")
+    assert aff_int.contains("_ctx.scheduleRetry(")
+    assert aff_pub.contains("_tautUnbox(_resRaw)")
+
+    // 3. .d.ts emits Scope & Task<T> even when no export declares `uses { Async }`.
+    let dts_ref_src = """
+module DtsScopeTask
+level L1
+realm server
+
+pub export fn inspect(s: Scope, t: Task(Int)) -> Int = 1
+"""
+    let dr = build_js_files(["src/DtsScopeTask.tt"], [dts_ref_src], false)
+    assert dr.ok
+    let dr_dts = bytes_to_str_lossy(dr.files[0].dts)
+    assert dr_dts.contains("export interface Scope")
+    assert dr_dts.contains("export interface Task<T>")
+    assert dr_dts.contains("inspect(s: Scope, t: Task<number>)")
+
+    // 4. Non-tail _Fail propagation for with_scope, map_par_async, and sync Schedule.retry.
+    let nt_src = """
+module NonTailFail
+level L1
+realm server
+import Core.Array
+
+pub error Boom = | Bad
+
+pub fn nt_scope() -> Int uses { Async } fails Boom = {
+  let _ = with_scope(fn(s) => fail Boom.Bad).await
+  99
+}
+
+pub fn nt_par() -> Int uses { Async } fails Boom = {
+  let _ = Array.map_par_async([1, 2], 2, fn(x) => fail Boom.Bad).await
+  99
+}
+
+pub fn nt_retry() -> Int fails Boom = {
+  let _ = Schedule.retry(2, fn() => fail Boom.Bad)
+  99
+}
+"""
+    let nt = build_js_files(["src/NonTailFail.tt"], [nt_src], false)
+    assert nt.ok
+    let nt_int = bytes_to_str_lossy(nt.files[0].internal_js)
+    assert nt_int.contains("._tautFail) return ")
 }

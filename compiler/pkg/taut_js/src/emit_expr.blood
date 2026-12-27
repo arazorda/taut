@@ -78,6 +78,7 @@ pub struct JsEmitCtx {
     pub in_stmt_pos: bool,
     pub cur_expected_ty: taut_typecheck.TypeId,
     pub in_async_fn: bool,
+    pub box_async_return: bool,
     pub uses_async_runtime: bool,
     pub sim_runtime_import: bool,
     pub scope_ctx_alias_map: std.Map<str, str>,
@@ -354,10 +355,224 @@ pub fn JsEmitCtx.new(
         in_stmt_pos: false,
         cur_expected_ty: js_no_type(),
         in_async_fn: false,
+        box_async_return: false,
         uses_async_runtime: false,
         sim_runtime_import: false,
         scope_ctx_alias_map: std.Map.new(),
     }
+}
+
+pub fn ty_may_be_thenable(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, depth: u32) -> bool {
+    if depth > 16u32 || ty.raw == taut_typecheck.NO_TYPE { return true }
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.TypeVar { .. } => true,
+        taut_typecheck.TypeKind.Opaque { def, .. } => match env.opaque_by_def.get_view(def.raw) {
+            .Some(oi) => {
+                let oi_u = oi.to_owned().to_u64()
+                if oi_u < env.opaques.len() {
+                    if env.opaques[oi_u].is_foreign { return true }
+                    return ty_may_be_thenable(env, env.opaques[oi_u].base_ty, depth + 1u32)
+                }
+                true
+            }
+            .None => true,
+        },
+        taut_typecheck.TypeKind.Domain { def, .. } => match env.domain_by_def.get_view(def.raw) {
+            .Some(di) => ty_may_be_thenable(env, env.domains[di.to_owned().to_u64()].base_ty, depth + 1u32),
+            .None => false,
+        },
+        taut_typecheck.TypeKind.Secret { inner } => ty_may_be_thenable(env, inner, depth + 1u32),
+        _ => false,
+    }
+}
+
+fn expr_contains_await(ast: taut_syntax.Ast, expr_id: u32) -> bool {
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() { return false }
+    match ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.Await { .. } => true,
+        taut_syntax.ExprKind.Lambda { .. } => false, // stop at nested lambda boundaries
+        taut_syntax.ExprKind.Paren { inner } => expr_contains_await(ast, inner),
+        taut_syntax.ExprKind.Assume { body, .. } => expr_contains_await(ast, body),
+        taut_syntax.ExprKind.TryProp { target } => expr_contains_await(ast, target),
+        taut_syntax.ExprKind.Fail { error } => expr_contains_await(ast, error),
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            if expr_contains_await(ast, callee) { return true }
+            if trailing_block != taut_syntax.NO_ID && expr_contains_await(ast, trailing_block) { return true }
+            let i: u32 = 0u32
+            while i < args.len {
+                if expr_contains_await(ast, ast.call_args[(args.start + i).to_u64()].value) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.Pipe { left, right } => expr_contains_await(ast, left) || expr_contains_await(ast, right),
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let i: u32 = 0u32
+            while i < stmts.len {
+                match ast.stmts[(stmts.start + i).to_u64()].kind {
+                    taut_syntax.StmtKind.Let { value, .. } => if expr_contains_await(ast, value) { return true },
+                    taut_syntax.StmtKind.Expr { expr } => if expr_contains_await(ast, expr) { return true },
+                }
+                i = i + 1u32
+            }
+            expr_contains_await(ast, tail)
+        }
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            expr_contains_await(ast, cond) || expr_contains_await(ast, then_blk) || expr_contains_await(ast, else_expr)
+        }
+        taut_syntax.ExprKind.Match { scrutinee, arms } => {
+            if expr_contains_await(ast, scrutinee) { return true }
+            let i: u32 = 0u32
+            while i < arms.len {
+                if expr_contains_await(ast, ast.match_arms[(arms.start + i).to_u64()].body) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.TryCatch { body, arms } => {
+            if expr_contains_await(ast, body) { return true }
+            let i: u32 = 0u32
+            while i < arms.len {
+                if expr_contains_await(ast, ast.match_arms[(arms.start + i).to_u64()].body) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.Binary { left, right, .. } => expr_contains_await(ast, left) || expr_contains_await(ast, right),
+        taut_syntax.ExprKind.Unary { operand, .. } => expr_contains_await(ast, operand),
+        taut_syntax.ExprKind.Tuple { elems } | taut_syntax.ExprKind.Array { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if expr_contains_await(ast, ast.id_pool[(elems.start + i).to_u64()]) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.RecordLit { spread, fields } => {
+            if expr_contains_await(ast, spread) { return true }
+            let i: u32 = 0u32
+            while i < fields.len {
+                if expr_contains_await(ast, ast.field_inits[(fields.start + i).to_u64()].value) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.StructLit { spread, fields, .. } => {
+            if expr_contains_await(ast, spread) { return true }
+            let i: u32 = 0u32
+            while i < fields.len {
+                if expr_contains_await(ast, ast.field_inits[(fields.start + i).to_u64()].value) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.Field { target, .. } | taut_syntax.ExprKind.TupleIndex { target, .. } => expr_contains_await(ast, target),
+        taut_syntax.ExprKind.Index { target, index } => expr_contains_await(ast, target) || expr_contains_await(ast, index),
+        taut_syntax.ExprKind.For { iter, body, .. } => expr_contains_await(ast, iter) || expr_contains_await(ast, body),
+        _ => false,
+    }
+}
+
+fn fn_ty_uses_async(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE { return false }
+    match env.pool.kind(unwrap_rep_ty(env, ty)) {
+        taut_typecheck.TypeKind.Fn { uses, .. } => {
+            let ui: u32 = 0u32
+            while ui < uses.len {
+                let sym = env.pool.u32_at(uses, ui)
+                if env.interner.resolve(taut_base.Sym { raw: sym }) == "Async" { return true }
+                ui = ui + 1u32
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn expr_cb_uses_async(ctx: JsEmitCtx, cb_id: u32) -> bool {
+    let ucb = unwrap_paren_expr(ctx.ast, cb_id)
+    match ctx.ast.exprs[ucb.to_u64()].kind {
+        taut_syntax.ExprKind.Lambda { body, .. } => expr_uses_async(ctx.ast, body),
+        _ => {
+            if fn_ty_uses_async(ctx.type_env, ctx.expr_ty(cb_id)) { return true }
+            match lookup_callee_fn_info(ctx, ucb) {
+                .Some(fi) => fn_info_is_async(ctx.type_env.fns[fi.to_u64()]),
+                .None => false,
+            }
+        },
+    }
+}
+
+fn emit_ret_val_js(mut ctx: JsEmitCtx, js: view str) {
+    if ctx.box_async_return {
+        let tr = ctx.fresh_tmp()
+        ctx.writeln("const ${tr} = ${js};")
+        ctx.writeln("return (${tr} && ${tr}._tautFail) ? ${tr} : _tautBox(${tr});")
+    } else {
+        ctx.writeln("return ${js};")
+    }
+}
+
+fn collect_ordered_arg_ids(
+    ast: taut_syntax.Ast,
+    args: taut_syntax.SliceRange,
+    pipe_left: u32,
+    param_names: [str],
+) -> Vec<u32> {
+    let has_named: bool = false
+    let i: u32 = 0u32
+    while i < args.len {
+        if ast.call_args[(args.start + i).to_u64()].kind == 1u8 {
+            has_named = true
+            break
+        }
+        i = i + 1u32
+    }
+    if !has_named || param_names.len() == 0u64 {
+        return collect_arg_expr_ids(ast, args, pipe_left)
+    }
+    let out: Vec<u32> = Vec.with_capacity(param_names.len())
+    let pi: u64 = 0u64
+    while pi < param_names.len() {
+        out.push(taut_syntax.NO_ID)
+        pi = pi + 1u64
+    }
+    let pos_idx: u64 = 0u64
+    if pipe_left != taut_syntax.NO_ID && pos_idx < out.len() {
+        out[pos_idx] = pipe_left
+        pos_idx = pos_idx + 1u64
+    }
+    i = 0u32
+    while i < args.len {
+        let ca = ast.call_args[(args.start + i).to_u64()]
+        if ca.kind == 1u8 {
+            let lnm = ast.idents[ca.label.to_u64()].name
+            let k: u64 = 0u64
+            while k < param_names.len() {
+                if param_names[k] == lnm {
+                    out[k] = ca.value
+                    break
+                }
+                k = k + 1u64
+            }
+        } else if ca.kind == 0u8 {
+            while pos_idx < out.len() && out[pos_idx] != taut_syntax.NO_ID {
+                pos_idx = pos_idx + 1u64
+            }
+            if pos_idx < out.len() {
+                out[pos_idx] = ca.value
+                pos_idx = pos_idx + 1u64
+            }
+        }
+        i = i + 1u32
+    }
+    let filtered: Vec<u32> = Vec.with_capacity(out.len())
+    pi = 0u64
+    while pi < out.len() {
+        if out[pi] != taut_syntax.NO_ID { filtered.push(out[pi]) }
+        pi = pi + 1u64
+    }
+    filtered
 }
 
 pub fn uses_has_async(uses: [str]) -> bool {
@@ -594,8 +809,10 @@ fn emit_phase3a_cb(
             let saved_p = clone_bytes(ctx.pending_stmts)
             ctx.pending_stmts = std.bytes.Bytes.new()
             let saved_async = ctx.in_async_fn
+            let saved_box = ctx.box_async_return
             let saved_loop = ctx.loop_active
             ctx.in_async_fn = true
+            ctx.box_async_return = true
             ctx.loop_active = false
             ctx.push_scope()
             let _ = force_async
@@ -634,6 +851,7 @@ fn emit_phase3a_cb(
             ctx.out.push_byte(125u8)
             ctx.pop_scope()
             ctx.in_async_fn = saved_async
+            ctx.box_async_return = saved_box
             ctx.loop_active = saved_loop
             ctx.pending_stmts = move saved_p
         }
@@ -1334,6 +1552,18 @@ fn lookup_domain_by_name(ctx: JsEmitCtx, name: view str) -> Option<u32> {
 }
 
 fn lookup_fn_info(ctx: JsEmitCtx, mod_hint: view str, name: view str) -> Option<u32> {
+    if !mod_hint.is_empty() && ctx.mod_idx.to_u64() < ctx.type_env.modules.len() {
+        let qname = "${mod_hint}.${name}"
+        let cm = ctx.type_env.modules[ctx.mod_idx.to_u64()]
+        let fi_c: u64 = 0u64
+        while fi_c < cm.fn_ids.len() {
+            let fi = cm.fn_ids[fi_c]
+            if fi.to_u64() < ctx.type_env.fns.len() && ctx.type_env.fns[fi.to_u64()].name == qname {
+                return .Some(fi)
+            }
+            fi_c = fi_c + 1u64
+        }
+    }
     if !mod_hint.is_empty() {
         match resolve_mod_idx_js(ctx.type_env, ctx.mod_idx, mod_hint) {
             .Some(mi) => {
@@ -3518,14 +3748,23 @@ pub fn emit_block_as_body(mut ctx: JsEmitCtx, expr_id: u32, ret_is_tail: bool) {
             let saved_loop = ctx.loop_active
             ctx.loop_active = false
             ctx.in_try_body = true
-            ctx.writeln("const ${tr_tmp} = (() => {")
+            let tc_has_await = expr_contains_await(ctx.ast, body)
+            let saved_tc_box = ctx.box_async_return
+            if tc_has_await {
+                ctx.uses_async_runtime = true
+                ctx.box_async_return = true
+                ctx.writeln("const ${tr_tmp} = _tautUnbox(await (async () => {")
+            } else {
+                ctx.writeln("const ${tr_tmp} = (() => {")
+            }
             ctx.indent = ctx.indent + 1u32
             ctx.cur_expected_ty = saved_exp_tc
             ctx.defer_compound_narrow = cur_defer_bb
             ctx.in_hint_only = cur_ho_bb
             emit_block_as_body(mut ctx, body, true)
+            ctx.box_async_return = saved_tc_box
             ctx.indent = ctx.indent - 1u32
-            ctx.writeln("})();")
+            ctx.writeln(if tc_has_await { "})());" } else { "})();" })
             ctx.in_try_body = saved_in_try
             ctx.loop_active = saved_loop
             ctx.writeln("if (${tr_tmp} && ${tr_tmp}._fail) {")
@@ -3622,7 +3861,7 @@ pub fn emit_block_as_body(mut ctx: JsEmitCtx, expr_id: u32, ret_is_tail: bool) {
             ctx.in_hint_only = false
             flush_pending_stmts(mut ctx)
             if ret_is_tail {
-                ctx.writeln("return ${js};")
+                emit_ret_val_js(mut ctx, js)
             } else {
                 ctx.writeln("${js};")
             }
@@ -3649,7 +3888,7 @@ pub fn emit_block_as_body(mut ctx: JsEmitCtx, expr_id: u32, ret_is_tail: bool) {
             ctx.cur_expected_ty = js_no_type()
             flush_pending_stmts(mut ctx)
             if ret_is_tail {
-                ctx.writeln("return ${js};")
+                emit_ret_val_js(mut ctx, js)
             } else {
                 ctx.writeln("${js};")
             }
@@ -3682,7 +3921,7 @@ pub fn emit_block_as_body(mut ctx: JsEmitCtx, expr_id: u32, ret_is_tail: bool) {
             ctx.in_hint_only = false
             flush_pending_stmts(mut ctx)
             if ret_is_tail {
-                ctx.writeln("return ${js};")
+                emit_ret_val_js(mut ctx, js)
             } else {
                 ctx.writeln("${js};")
             }
@@ -3710,7 +3949,7 @@ pub fn emit_block_as_body(mut ctx: JsEmitCtx, expr_id: u32, ret_is_tail: bool) {
             ctx.cur_expected_ty = js_no_type()
             flush_pending_stmts(mut ctx)
             if ret_is_tail {
-                ctx.writeln("return ${js};")
+                emit_ret_val_js(mut ctx, js)
             } else {
                 ctx.writeln("${js};")
             }
@@ -6814,22 +7053,22 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
             let is_task_val = is_task_ty(ctx.type_env, ctx.expr_ty(target))
             let aw_js: str = if already_sched {
                 let inner = capture_expr_js(mut ctx, target)
-                "(await ${inner})"
+                "_tautUnbox(await ${inner})"
             } else if is_task_val {
                 let inner = capture_expr_js(mut ctx, target)
-                "(await _ctx.step(() => (${inner}).join()))"
+                "_tautUnbox(await _ctx.step(() => (${inner}).join()))"
             } else {
                 let inner = capture_expr_js(mut ctx, target)
-                "(await _ctx.step(() => ${inner}))"
+                "_tautUnbox(await _ctx.step(() => ${inner}))"
             }
             ctx.suppress_implicit_try = saved_sit_a
-            let may_fail_a: bool = ctx.in_try_body && !cur_suppress_itry && match ctx.ast.exprs[unwrap_paren_expr(ctx.ast, target).to_u64()].kind {
+            let may_fail_a: bool = (ctx.in_try_body || ctx.cur_fn_has_fails) && !cur_suppress_itry && (already_sched || is_task_val || match ctx.ast.exprs[unwrap_paren_expr(ctx.ast, target).to_u64()].kind {
                 taut_syntax.ExprKind.Call { callee, .. } => is_callee_fallible_js(ctx, callee),
                 _ => false,
-            }
+            })
             if may_fail_a {
                 let tmp = ctx.fresh_tmp()
-                ctx.pending_stmts.push_str("const ${tmp} = ${aw_js};\nif (${tmp} instanceof _Fail) return ${tmp};\n")
+                ctx.pending_stmts.push_str("const ${tmp} = ${aw_js};\nif (${tmp} && ${tmp}._tautFail) return ${tmp};\n")
                 ctx.out.push_str(tmp)
             } else {
                 ctx.out.push_str(aw_js)
@@ -6870,21 +7109,30 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
             ctx.pending_stmts = std.bytes.Bytes.new()
             let saved_loop = ctx.loop_active
             ctx.loop_active = false
+            let blk_has_await = expr_contains_await(ctx.ast, expr_id)
             let iife_cp = ctx.smap_mark()
-            ctx.out.push_str("(() => {\n")
+            let saved_blk_box = ctx.box_async_return
+            if blk_has_await {
+                ctx.uses_async_runtime = true
+                ctx.box_async_return = true
+                ctx.out.push_str("_tautUnbox(await (async () => {\n")
+            } else {
+                ctx.out.push_str("(() => {\n")
+            }
             ctx.indent = ctx.indent + 1u32
             ctx.cur_expected_ty = exp_ty_in
             ctx.defer_compound_narrow = cur_defer_cn
             ctx.in_hint_only = cur_ho_expr
             ctx.cur_ctor_ty_hint = cur_ch_expr
             emit_block_as_body(mut ctx, expr_id, true)
+            ctx.box_async_return = saved_blk_box
             ctx.cur_ctor_ty_hint = js_no_type()
             ctx.defer_compound_narrow = false
             ctx.in_hint_only = false
             ctx.cur_expected_ty = js_no_type()
             ctx.indent = ctx.indent - 1u32
             ctx.write_indent()
-            ctx.out.push_str("})()")
+            ctx.out.push_str(if blk_has_await { "})())" } else { "})()" })
             ctx.loop_active = saved_loop
             let has_fail = ctx.in_try_body || ctx.cur_fn_has_fails || expr_has_fail_or_try(ctx.ast, expr_id)
             if has_fail {
@@ -6956,23 +7204,39 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
             if !t_has_p && !e_has_p {
                 ctx.out.push_str("(${cjs} ? ${tjs} : ${ejs})")
             } else {
+                let if_has_await = expr_contains_await(ctx.ast, then_blk) || expr_contains_await(ctx.ast, else_expr)
                 let iife_cp = ctx.smap_mark()
-                ctx.out.push_str("(() => {\n")
+                if if_has_await {
+                    ctx.uses_async_runtime = true
+                    ctx.out.push_str("_tautUnbox(await (async () => {\n")
+                } else {
+                    ctx.out.push_str("(() => {\n")
+                }
                 ctx.indent = ctx.indent + 1u32
                 ctx.writeln("if (${cjs}) {")
                 ctx.indent = ctx.indent + 1u32
                 if t_has_p { ctx.out.push_str(tp_s) }
-                ctx.writeln("return ${tjs};")
+                if if_has_await {
+                    let t_r = ctx.fresh_tmp()
+                    ctx.writeln("const ${t_r} = ${tjs}; return (${t_r} && ${t_r}._tautFail) ? ${t_r} : _tautBox(${t_r});")
+                } else {
+                    ctx.writeln("return ${tjs};")
+                }
                 ctx.indent = ctx.indent - 1u32
                 ctx.writeln("} else {")
                 ctx.indent = ctx.indent + 1u32
                 if e_has_p { ctx.out.push_str(ep_s) }
-                ctx.writeln("return ${ejs};")
+                if if_has_await {
+                    let e_r = ctx.fresh_tmp()
+                    ctx.writeln("const ${e_r} = ${ejs}; return (${e_r} && ${e_r}._tautFail) ? ${e_r} : _tautBox(${e_r});")
+                } else {
+                    ctx.writeln("return ${ejs};")
+                }
                 ctx.indent = ctx.indent - 1u32
                 ctx.writeln("}")
                 ctx.indent = ctx.indent - 1u32
                 ctx.write_indent()
-                ctx.out.push_str("})()")
+                ctx.out.push_str(if if_has_await { "})())" } else { "})()" })
                 if has_fail {
                     let tail_v: [u8] = ctx.out.view_of()[iife_cp.out_len..ctx.out.len()]
                     let ib = std.bytes.Bytes.with_capacity(tail_v.len())
@@ -6990,19 +7254,28 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
             ctx.pending_stmts = std.bytes.Bytes.new()
             let saved_loop = ctx.loop_active
             ctx.loop_active = false
+            let mt_has_await = expr_contains_await(ctx.ast, expr_id)
+            let saved_mt_box = ctx.box_async_return
             let iife_cp = ctx.smap_mark()
-            ctx.out.push_str("(() => {\n")
+            if mt_has_await {
+                ctx.uses_async_runtime = true
+                ctx.box_async_return = true
+                ctx.out.push_str("_tautUnbox(await (async () => {\n")
+            } else {
+                ctx.out.push_str("(() => {\n")
+            }
             ctx.indent = ctx.indent + 1u32
             ctx.cur_expected_ty = exp_ty_in
             ctx.defer_compound_narrow = cur_defer_cn
             ctx.in_hint_only = cur_ho_expr || exp_ty_in.raw == taut_typecheck.NO_TYPE
             emit_block_as_body(mut ctx, expr_id, true)
+            ctx.box_async_return = saved_mt_box
             ctx.defer_compound_narrow = false
             ctx.in_hint_only = false
             ctx.cur_expected_ty = js_no_type()
             ctx.indent = ctx.indent - 1u32
             ctx.write_indent()
-            ctx.out.push_str("})()")
+            ctx.out.push_str(if mt_has_await { "})())" } else { "})()" })
             ctx.loop_active = saved_loop
             let has_fail = ctx.in_try_body || ctx.cur_fn_has_fails || expr_has_fail_or_try(ctx.ast, expr_id)
             if has_fail {
@@ -7024,21 +7297,30 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
             ctx.pending_stmts = std.bytes.Bytes.new()
             let saved_loop = ctx.loop_active
             ctx.loop_active = false
+            let blk_has_await = expr_contains_await(ctx.ast, expr_id)
             let iife_cp = ctx.smap_mark()
-            ctx.out.push_str("(() => {\n")
+            let saved_blk_box = ctx.box_async_return
+            if blk_has_await {
+                ctx.uses_async_runtime = true
+                ctx.box_async_return = true
+                ctx.out.push_str("_tautUnbox(await (async () => {\n")
+            } else {
+                ctx.out.push_str("(() => {\n")
+            }
             ctx.indent = ctx.indent + 1u32
             ctx.cur_expected_ty = exp_ty_in
             ctx.defer_compound_narrow = cur_defer_cn
             ctx.in_hint_only = cur_ho_expr
             ctx.cur_ctor_ty_hint = cur_ch_expr
             emit_block_as_body(mut ctx, expr_id, true)
+            ctx.box_async_return = saved_blk_box
             ctx.cur_ctor_ty_hint = js_no_type()
             ctx.defer_compound_narrow = false
             ctx.in_hint_only = false
             ctx.cur_expected_ty = js_no_type()
             ctx.indent = ctx.indent - 1u32
             ctx.write_indent()
-            ctx.out.push_str("})()")
+            ctx.out.push_str(if blk_has_await { "})())" } else { "})()" })
             ctx.loop_active = saved_loop
             let has_fail = ctx.in_try_body || ctx.cur_fn_has_fails || expr_has_fail_or_try(ctx.ast, expr_id)
             if has_fail {
@@ -7060,21 +7342,30 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
             ctx.pending_stmts = std.bytes.Bytes.new()
             let saved_loop = ctx.loop_active
             ctx.loop_active = false
+            let blk_has_await = expr_contains_await(ctx.ast, expr_id)
             let iife_cp = ctx.smap_mark()
-            ctx.out.push_str("(() => {\n")
+            let saved_blk_box = ctx.box_async_return
+            if blk_has_await {
+                ctx.uses_async_runtime = true
+                ctx.box_async_return = true
+                ctx.out.push_str("_tautUnbox(await (async () => {\n")
+            } else {
+                ctx.out.push_str("(() => {\n")
+            }
             ctx.indent = ctx.indent + 1u32
             ctx.cur_expected_ty = exp_ty_in
             ctx.defer_compound_narrow = cur_defer_cn
             ctx.in_hint_only = cur_ho_expr
             ctx.cur_ctor_ty_hint = cur_ch_expr
             emit_block_as_body(mut ctx, expr_id, true)
+            ctx.box_async_return = saved_blk_box
             ctx.cur_ctor_ty_hint = js_no_type()
             ctx.defer_compound_narrow = false
             ctx.in_hint_only = false
             ctx.cur_expected_ty = js_no_type()
             ctx.indent = ctx.indent - 1u32
             ctx.write_indent()
-            ctx.out.push_str("})()")
+            ctx.out.push_str(if blk_has_await { "})())" } else { "})()" })
             ctx.loop_active = saved_loop
             let has_fail = ctx.in_try_body || ctx.cur_fn_has_fails || expr_has_fail_or_try(ctx.ast, expr_id)
             if has_fail {
@@ -7968,6 +8259,9 @@ fn is_callee_fallible_js(ctx: JsEmitCtx, callee_expr_id: u32) -> bool {
     match field_chain_parts(ctx.ast, eff) {
         .Some((pre, fn_name)) => {
             if fn_name == "try_map" && (pre == "Array" || pre == "Core.Array") {
+                return true
+            }
+            if fn_name == "retry" && (pre == "Schedule" || pre == "Core.Schedule") {
                 return true
             }
             let is_local = !(ctx.lookup_local_idx(pre) is .None)
@@ -10881,7 +11175,12 @@ fn emit_contains_op_arg_stmt_js(mut ctx: JsEmitCtx, elem_ty: taut_typecheck.Type
                 let body_s = bytes_to_str_lossy(ctx.pending_stmts)
                 ctx.pending_stmts = move saved_p_tb
                 ctx.in_try_body = saved_in_try
-                let try_fn_s = "(() => { ${body_s}return ${b_dest}; })()"
+                let try_fn_s = if expr_contains_await(ctx.ast, body) {
+                    ctx.uses_async_runtime = true
+                    "_tautUnbox(await (async () => { ${body_s}return (${b_dest} && ${b_dest}._tautFail) ? ${b_dest} : _tautBox(${b_dest}); })())"
+                } else {
+                    "(() => { ${body_s}return ${b_dest}; })()"
+                }
                 ctx.pending_stmts.push_str("const ${err_t} = ${try_fn_s};\nif (${err_t} && ${err_t}._fail) {\n")
                 let ai: u32 = 0u32
                 while ai < arms.len {
@@ -11200,7 +11499,13 @@ fn emit_contains_op_arg_js(mut ctx: JsEmitCtx, elem_ty: taut_typecheck.TypeId, e
                 let bjs = capture_contains_op_arg_js(mut ctx, elem_ty, body, depth + 1u32)
                 let bp = if ctx.pending_stmts.len() > 0u64 { bytes_to_str_lossy(ctx.pending_stmts) } else { "" }
                 ctx.pending_stmts = move saved_p
-                ctx.out.push_str("(() => { ${bp}const ${bt} = ${bjs}; if (${bt} && ${bt}._fail) { const _te = ${bt}.error; ")
+                let tc2_await = expr_contains_await(ctx.ast, eu)
+                if tc2_await {
+                    ctx.uses_async_runtime = true
+                    ctx.out.push_str("_tautUnbox(await (async () => { ${bp}const ${bt} = ${bjs}; if (${bt} && ${bt}._fail) { const _te = ${bt}.error; ")
+                } else {
+                    ctx.out.push_str("(() => { ${bp}const ${bt} = ${bjs}; if (${bt} && ${bt}._fail) { const _te = ${bt}.error; ")
+                }
                 let i: u32 = 0u32
                 while i < arms.len {
                     let arm = ctx.ast.match_arms[(arms.start + i).to_u64()]
@@ -11211,11 +11516,20 @@ fn emit_contains_op_arg_js(mut ctx: JsEmitCtx, elem_ty: taut_typecheck.TypeId, e
                     ctx.push_scope()
                     emit_pat_bindings(mut ctx, arm.pat, "_te", err_ty_c)
                     let ajs = capture_contains_op_arg_js(mut ctx, elem_ty, arm.body, depth + 1u32)
-                    ctx.out.push_str("return ${ajs}; ")
+                    if tc2_await {
+                        ctx.out.push_str("const _ta = ${ajs}; return (_ta && _ta._tautFail) ? _ta : _tautBox(_ta); ")
+                    } else {
+                        ctx.out.push_str("return ${ajs}; ")
+                    }
                     ctx.pop_scope()
                     i = i + 1u32
                 }
-                if arms.len > 0u32 { ctx.out.push_str("} return ${bt}; } return ${bt}; })()") } else { ctx.out.push_str("return ${bt}; } return ${bt}; })()") }
+                if tc2_await {
+                    let ret_bt = "return (${bt} && ${bt}._tautFail) ? ${bt} : _tautBox(${bt});"
+                    if arms.len > 0u32 { ctx.out.push_str("} ${ret_bt} } ${ret_bt} })())") } else { ctx.out.push_str("${ret_bt} })())") }
+                } else {
+                    if arms.len > 0u32 { ctx.out.push_str("} return ${bt}; } return ${bt}; })()") } else { ctx.out.push_str("return ${bt}; } return ${bt}; })()") }
+                }
                 return
             }
         }
@@ -11509,14 +11823,24 @@ fn emit_call_js(
                             if lpre.is_empty() {
                                 layer_fn_sym(ctx.mod_name, llast)
                             } else {
-                                "_M$$${mangle_mod_prefix(lpre)}.${layer_fn_sym(lpre, llast)}"
+                                match resolve_mod_idx_js(ctx.type_env, ctx.mod_idx, lpre) {
+                                    .Some(lmi) => {
+                                        let lmn = mod_name_of_idx(ctx.type_env, lmi)
+                                        if lmi == ctx.mod_idx {
+                                            layer_fn_sym(lmn, llast)
+                                        } else {
+                                            "_M$$${mangle_mod_prefix(lmn)}.${layer_fn_sym(lmn, llast)}"
+                                        }
+                                    }
+                                    .None => "_M$$${mangle_mod_prefix(lpre)}.${layer_fn_sym(lpre, llast)}",
+                                }
                             }
                         }
                         _ => "",
                     }
                     if ctx.in_async_fn {
                         ctx.uses_async_runtime = true
-                        ctx.out.push_str("(await (async () => { ")
+                        ctx.out.push_str("_tautUnbox(await (async () => { ")
                         if l_sym.len() > 0u64 {
                             ctx.out.push_str("await ${l_sym}(_ctx); ")
                         }
@@ -12098,14 +12422,19 @@ fn emit_call_js(
                             return
                         }
                         let fn_sym = qualify_mod_sym(ctx, f.mod_idx, fn_raw_sym(mn, f.name))
+                        let ordered_ids = if f.name.contains(".") {
+                            collect_ordered_arg_ids(ctx.ast, args, pipe_left, f.param_names.view_of())
+                        } else {
+                            arg_ids.clone()
+                        }
                         if fn_info_is_async(f) {
                             ctx.uses_async_runtime = true
-                            let apfx: str = if arg_ids.len() > 0u64 { "${fn_sym}(_ctx, " } else { "${fn_sym}(_ctx" }
-                            emit_call_cbv_inplace(mut ctx, apfx, arg_ids.view_of(), f_ptys.view_of(), ")")
+                            let apfx: str = if ordered_ids.len() > 0u64 { "${fn_sym}(_ctx, " } else { "${fn_sym}(_ctx" }
+                            emit_call_cbv_inplace(mut ctx, apfx, ordered_ids.view_of(), f_ptys.view_of(), ")")
                         } else if f_tps.len() > 0u64 {
-                            emit_generic_fn_call_cbv_eq(mut ctx, "${fn_sym}(", arg_ids.view_of(), f_ptys.view_of(), f_ptys_raw.view_of(), f_rty, pipe_left, ")")
+                            emit_generic_fn_call_cbv_eq(mut ctx, "${fn_sym}(", ordered_ids.view_of(), f_ptys.view_of(), f_ptys_raw.view_of(), f_rty, pipe_left, ")")
                         } else {
-                            emit_call_cbv_inplace(mut ctx, "${fn_sym}(", arg_ids.view_of(), f_ptys.view_of(), ")")
+                            emit_call_cbv_inplace(mut ctx, "${fn_sym}(", ordered_ids.view_of(), f_ptys.view_of(), ")")
                         }
                         return
                     }
@@ -12885,7 +13214,9 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
         return true
     }
     if mod_ns == "Schedule" && fn_name == "retry" && (arg_ids.len() == 1u64 || arg_ids.len() == 2u64) {
-        if ctx.in_async_fn {
+        let cb_arg_id = if arg_ids.len() == 2u64 { arg_ids[1] } else { arg_ids[0] }
+        let retry_async = ctx.in_async_fn && expr_cb_uses_async(ctx, cb_arg_id)
+        if retry_async {
             ctx.uses_async_runtime = true
             ctx.out.push_str("_ctx.scheduleRetry(")
             if arg_ids.len() == 2u64 {
@@ -12898,6 +13229,7 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
             }
             ctx.out.push_byte(41u8)
         } else {
+            let sync_r_cp = ctx.smap_mark()
             ctx.out.push_str("(() => { const _pol = ")
             if arg_ids.len() == 2u64 {
                 emit_expr_js(mut ctx, arg_ids[0])
@@ -12907,7 +13239,17 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
                 ctx.out.push_str("3; const _fn = ")
                 emit_expr_js(mut ctx, arg_ids[0])
             }
-            ctx.out.push_str("; const _max = typeof _pol === \"number\" ? _pol : (_pol?.maxAttempts ?? 3); for (let _a = 1; ; _a++) { try { const _r = _fn(); if (_r instanceof _Fail && _a < _max) continue; return _r; } catch (_e) { if (_e?._tautDefect || _e?._tautInterrupt || _a >= _max) throw _e; } } })()")
+            ctx.out.push_str("; const _max = typeof _pol === \"number\" ? _pol : (_pol?.maxAttempts ?? 3); for (let _a = 1; ; _a++) { try { const _r = _fn(); if (_r && _r._tautFail && _a < _max) continue; return _r; } catch (_e) { if (_e?._tautDefect || _e?._tautInterrupt || _a >= _max) throw _e; } } })()")
+            if ctx.cur_fn_has_fails && !ctx.in_try_body && !ctx.suppress_implicit_try {
+                let rv: [u8] = ctx.out.view_of()[sync_r_cp.out_len..ctx.out.len()]
+                let rb = std.bytes.Bytes.with_capacity(rv.len())
+                rb.push_bytes(rv)
+                ctx.restore_smap(sync_r_cp)
+                let rs = try { std.bytes.Bytes.into_str(move rb)? } catch { _ => "undefined" }
+                let tmp = ctx.fresh_tmp()
+                ctx.pending_stmts.push_str("const ${tmp} = ${rs};\nif (${tmp} && ${tmp}._tautFail) return ${tmp};\n")
+                ctx.out.push_str(tmp)
+            }
         }
         return true
     }

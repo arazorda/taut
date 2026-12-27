@@ -154,6 +154,9 @@ fn check_expr_inner(mut ctx: CheckCtx, expr_id: u32, expected: TypeId) -> TypeId
         taut_syntax.ExprKind.Await { target } => {
             let prev_aw: bool = ctx.in_await_target
             let prev_la: bool = ctx.last_expr_async
+            if ctx.in_sync_cb {
+                ctx.diag("TypeMismatch", sp, "Cannot use '.await' inside a synchronous callback (use 'Array.map_seq_async' or 'Array.map_par_async')")
+            }
             ctx.in_await_target = true
             ctx.last_expr_async = false
             let exp_t: TypeId = expected
@@ -315,6 +318,13 @@ fn unwrap_same_mod_opaque_lit_target(mut ctx: CheckCtx, expected: TypeId) -> Typ
     }
 }
 
+fn has_duration_suffix(raw: view str) -> bool {
+    let b: [u8] = raw
+    if b.len() < 2u64 { return false }
+    let last: u8 = b[b.len() - 1u64]
+    (last >= 97u8 && last <= 122u8) || (last >= 65u8 && last <= 90u8)
+}
+
 fn check_int_lit(
     mut ctx: CheckCtx,
     raw: view str,
@@ -322,6 +332,10 @@ fn check_int_lit(
     sp: taut_syntax.NodeSpan,
     expected: TypeId,
 ) -> TypeId {
+    if has_duration_suffix(raw) {
+        ctx.diag("InvalidNumberLiteral", sp, "Duration literal '${raw}' is only allowed in 'foreign fn' timeout/cancel clauses")
+        return TY_ERROR
+    }
     let expected: TypeId = unwrap_same_mod_opaque_lit_target(mut ctx, expected)
     let clean: str = strip_underscores(raw)
     let mag: taut_base.BigInt = parse_big_or_zero(clean)
@@ -4221,7 +4235,10 @@ fn bind_pattern_full(mut ctx: CheckCtx, pat_id: u32, ty: TypeId, is_let: bool, i
         taut_syntax.PatKind.BoolLit { val: _ } => {
             if is_let { ctx.diag("TypeMismatch", sp, "Literal pattern cannot be used in 'let'; use 'match' instead") }
         },
-        taut_syntax.PatKind.IntLit { raw: _, neg: _ } => {
+        taut_syntax.PatKind.IntLit { raw, neg: _ } => {
+            if has_duration_suffix(raw) {
+                ctx.diag("InvalidNumberLiteral", sp, "Duration literal '${raw}' is only allowed in 'foreign fn' timeout/cancel clauses")
+            }
             if is_let { ctx.diag("TypeMismatch", sp, "Literal pattern cannot be used in 'let'; use 'match' instead") }
         },
         taut_syntax.PatKind.DecLit { raw: _, neg: _ } => {
@@ -6070,6 +6087,11 @@ fn check_lambda_expr(
                             let rs_t: RegionSetId = region_set_from_single(mut ctx.env.pool, reg)
                             captured_regs = ctx.env.pool.union_regions(captured_regs, rs_t)
                         },
+                        TypeKind.Ref { .. } => {
+                            let nom_r: RegionSetId = ctx.env.pool.get_nominal_regions(lty)
+                            let rs_r: RegionSetId = if nom_r.raw != 0u32 { nom_r } else { region_set_from_single(mut ctx.env.pool, IMPLICIT_PARAM_REGION) }
+                            captured_regs = ctx.env.pool.union_regions(captured_regs, rs_r)
+                        },
                         _ => {},
                     }
                 },
@@ -6206,8 +6228,11 @@ fn check_lambda_expr(
         ctx.current_fails_defs = Vec.new()
     }
     let prev_hint_only_lam: bool = ctx.hint_only
+    let prev_sync_cb_lam: bool = ctx.in_sync_cb
     ctx.hint_only = false
+    ctx.in_sync_cb = false
     let bty: TypeId = check_expr(mut ctx, body, ret_hint)
+    ctx.in_sync_cb = prev_sync_cb_lam
     ctx.hint_only = prev_hint_only_lam
     ctx.current_uses = prev_uses_lam
     ctx.current_fails = prev_fails_lam
