@@ -1082,6 +1082,44 @@ fn prop_regions_env_rec(
             }
             if !changed { ty } else { pool.mk_record(out.view_of()) }
         }
+        TypeKind.ArrayBuilder { elem, reg } => {
+            let nr: u32 = if reg == IMPLICIT_PARAM_REGION && rs.raw != 0u32 && pool.region_sets[rs.raw.to_u64()].len() == 1u64 {
+                pool.region_sets[rs.raw.to_u64()][0]
+            } else {
+                reg
+            }
+            let old_r = pool.get_nominal_regions(ty)
+            let r_self = region_set_from_single(mut pool, nr)
+            let base = pool.union_regions(old_r, r_self)
+            let merged = pool.union_regions(base, rs)
+            let ne = prop_regions_env_rec(mut pool, payloads, elem, rs, mut memo)
+            if nr == reg && merged.raw == base.raw && ne.raw == elem.raw {
+                ty
+            } else {
+                let cloned = pool.mk_array_builder(ne, nr)
+                pool.set_nominal_regions(cloned, merged)
+                cloned
+            }
+        }
+        TypeKind.Task { elem, reg } => {
+            let nr: u32 = if reg == IMPLICIT_PARAM_REGION && rs.raw != 0u32 && pool.region_sets[rs.raw.to_u64()].len() == 1u64 {
+                pool.region_sets[rs.raw.to_u64()][0]
+            } else {
+                reg
+            }
+            let old_r = pool.get_nominal_regions(ty)
+            let r_self = region_set_from_single(mut pool, nr)
+            let base = pool.union_regions(old_r, r_self)
+            let merged = pool.union_regions(base, rs)
+            let ne = prop_regions_env_rec(mut pool, payloads, elem, rs, mut memo)
+            if nr == reg && merged.raw == base.raw && ne.raw == elem.raw {
+                ty
+            } else {
+                let cloned = pool.mk_task(ne, nr)
+                pool.set_nominal_regions(cloned, merged)
+                cloned
+            }
+        }
         TypeKind.Secret { inner } => {
             let ni = prop_regions_env_rec(mut pool, payloads, inner, rs, mut memo)
             if ni.raw == inner.raw { ty } else { pool.mk_secret(ni) }
@@ -1203,6 +1241,28 @@ fn stamp_outer_sinks_rec(
             let ne = stamp_outer_sinks_rec(mut pool, payloads, elem, mut memo)
             if ne.raw == elem.raw { ty } else { pool.mk_array(ne) }
         }
+        TypeKind.ArrayBuilder { elem, reg } => {
+            let ne = stamp_outer_sinks_rec(mut pool, payloads, elem, mut memo)
+            if ne.raw == elem.raw {
+                ty
+            } else {
+                let cloned = pool.mk_array_builder(ne, reg)
+                let nom = pool.get_nominal_regions(ty)
+                if nom.raw != 0u32 { pool.set_nominal_regions(cloned, nom) }
+                cloned
+            }
+        }
+        TypeKind.Task { elem, reg } => {
+            let ne = stamp_outer_sinks_rec(mut pool, payloads, elem, mut memo)
+            if ne.raw == elem.raw {
+                ty
+            } else {
+                let cloned = pool.mk_task(ne, reg)
+                let nom = pool.get_nominal_regions(ty)
+                if nom.raw != 0u32 { pool.set_nominal_regions(cloned, nom) }
+                cloned
+            }
+        }
         TypeKind.Tuple { elems } => {
             let (changed, out) = stamp_outer_sinks_range(mut pool, payloads, elems, mut memo)
             if !changed { ty } else { pool.mk_tuple(out.view_of()) }
@@ -1267,15 +1327,15 @@ fn stamp_outer_sinks_range(
 
 /// True if `ty` recursively contains a `Ref(elem)` whose `elem` can carry a region payload
 /// (never traverses `Fn.params`, substitutes generic nominal type arguments when inspecting
-/// template definitions, and terminates on cycles via `seen_tys` / `seen_defs`).
+/// template definitions, keys `seen_tys` on instantiated `TypeId`, and fails closed at depth > 16
+/// to prevent stack overflow on polymorphic recursion).
 pub fn nominal_has_carryable_ref(
     mut pool: TypePool,
     payloads: NominalPayloadTable,
     ty: TypeId,
 ) -> bool {
     let seen_tys: std.Set<u32> = std.Set.new()
-    let seen_defs: std.Set<u64> = std.Set.new()
-    nominal_has_ref_rec(mut pool, payloads, ty, mut seen_tys, mut seen_defs)
+    nominal_has_ref_rec(mut pool, payloads, ty, mut seen_tys, 0u32)
 }
 
 fn nominal_has_ref_rec(
@@ -1283,22 +1343,28 @@ fn nominal_has_ref_rec(
     payloads: NominalPayloadTable,
     ty: TypeId,
     mut seen_tys: std.Set<u32>,
-    mut seen_defs: std.Set<u64>,
+    depth: u32,
 ) -> bool {
     if ty.raw == NO_TYPE || seen_tys.contains(ty.raw) {
         return false
     }
+    if depth > 16u32 {
+        return true
+    }
     seen_tys.insert(ty.raw)
+    let nd: u32 = depth + 1u32
     match pool.kind(ty) {
         TypeKind.Ref { elem } => ty_can_carry_region_payload(pool, payloads, elem),
-        TypeKind.Fn { ret, .. } => nominal_has_ref_rec(mut pool, payloads, ret, mut seen_tys, mut seen_defs),
-        TypeKind.Array { elem } => nominal_has_ref_rec(mut pool, payloads, elem, mut seen_tys, mut seen_defs),
-        TypeKind.Secret { inner } => nominal_has_ref_rec(mut pool, payloads, inner, mut seen_tys, mut seen_defs),
-        TypeKind.Schema { inner, .. } => nominal_has_ref_rec(mut pool, payloads, inner, mut seen_tys, mut seen_defs),
+        TypeKind.Fn { ret, .. } => nominal_has_ref_rec(mut pool, payloads, ret, mut seen_tys, nd),
+        TypeKind.Array { elem } => nominal_has_ref_rec(mut pool, payloads, elem, mut seen_tys, nd),
+        TypeKind.ArrayBuilder { elem, .. } => nominal_has_ref_rec(mut pool, payloads, elem, mut seen_tys, nd),
+        TypeKind.Task { elem, .. } => nominal_has_ref_rec(mut pool, payloads, elem, mut seen_tys, nd),
+        TypeKind.Secret { inner } => nominal_has_ref_rec(mut pool, payloads, inner, mut seen_tys, nd),
+        TypeKind.Schema { inner, .. } => nominal_has_ref_rec(mut pool, payloads, inner, mut seen_tys, nd),
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
             while i < elems.len {
-                if nominal_has_ref_rec(mut pool, payloads, pool.id_at(elems, i), mut seen_tys, mut seen_defs) { return true }
+                if nominal_has_ref_rec(mut pool, payloads, pool.id_at(elems, i), mut seen_tys, nd) { return true }
                 i = i + 1u32
             }
             false
@@ -1306,7 +1372,7 @@ fn nominal_has_ref_rec(
         TypeKind.Record { fields } => {
             let i: u32 = 0u32
             while i < fields.len {
-                if nominal_has_ref_rec(mut pool, payloads, pool.field_at(fields, i).ty, mut seen_tys, mut seen_defs) { return true }
+                if nominal_has_ref_rec(mut pool, payloads, pool.field_at(fields, i).ty, mut seen_tys, nd) { return true }
                 i = i + 1u32
             }
             false
@@ -1314,12 +1380,9 @@ fn nominal_has_ref_rec(
         TypeKind.Struct { def, args } => {
             let i: u32 = 0u32
             while i < args.len {
-                if nominal_has_ref_rec(mut pool, payloads, pool.id_at(args, i), mut seen_tys, mut seen_defs) { return true }
+                if nominal_has_ref_rec(mut pool, payloads, pool.id_at(args, i), mut seen_tys, nd) { return true }
                 i = i + 1u32
             }
-            let dk: u64 = (1u64 << 32u64) | def.raw.to_u64()
-            if seen_defs.contains(dk) { return false }
-            seen_defs.insert(dk)
             let subst: SubstMap = SubstMap.new()
             let has_subst: bool = false
             if args.len > 0u32 {
@@ -1340,7 +1403,7 @@ fn nominal_has_ref_rec(
                     let j: u64 = 0u64
                     while j < fs.len() {
                         let ft = if has_subst { substitute_ty(mut pool, fs[j], subst) } else { fs[j] }
-                        if nominal_has_ref_rec(mut pool, payloads, ft, mut seen_tys, mut seen_defs) { return true }
+                        if nominal_has_ref_rec(mut pool, payloads, ft, mut seen_tys, nd) { return true }
                         j = j + 1u64
                     }
                 }
@@ -1351,12 +1414,9 @@ fn nominal_has_ref_rec(
         TypeKind.Adt { def, args, .. } => {
             let i: u32 = 0u32
             while i < args.len {
-                if nominal_has_ref_rec(mut pool, payloads, pool.id_at(args, i), mut seen_tys, mut seen_defs) { return true }
+                if nominal_has_ref_rec(mut pool, payloads, pool.id_at(args, i), mut seen_tys, nd) { return true }
                 i = i + 1u32
             }
-            let dk: u64 = (2u64 << 32u64) | def.raw.to_u64()
-            if seen_defs.contains(dk) { return false }
-            seen_defs.insert(dk)
             let subst: SubstMap = SubstMap.new()
             let has_subst: bool = false
             if args.len > 0u32 {
@@ -1377,7 +1437,7 @@ fn nominal_has_ref_rec(
                     let j: u64 = 0u64
                     while j < ps.len() {
                         let pt = if has_subst { substitute_ty(mut pool, ps[j], subst) } else { ps[j] }
-                        if nominal_has_ref_rec(mut pool, payloads, pt, mut seen_tys, mut seen_defs) { return true }
+                        if nominal_has_ref_rec(mut pool, payloads, pt, mut seen_tys, nd) { return true }
                         j = j + 1u64
                     }
                 }
@@ -1388,12 +1448,9 @@ fn nominal_has_ref_rec(
         TypeKind.Opaque { def, args } => {
             let i: u32 = 0u32
             while i < args.len {
-                if nominal_has_ref_rec(mut pool, payloads, pool.id_at(args, i), mut seen_tys, mut seen_defs) { return true }
+                if nominal_has_ref_rec(mut pool, payloads, pool.id_at(args, i), mut seen_tys, nd) { return true }
                 i = i + 1u32
             }
-            let dk: u64 = (4u64 << 32u64) | def.raw.to_u64()
-            if seen_defs.contains(dk) { return false }
-            seen_defs.insert(dk)
             let subst: SubstMap = SubstMap.new()
             let has_subst: bool = false
             if args.len > 0u32 {
@@ -1412,7 +1469,7 @@ fn nominal_has_ref_rec(
             match payloads.opaque_bases.get_view(def.raw) {
                 .Some(base) => {
                     let bt = if has_subst { substitute_ty(mut pool, base.to_owned(), subst) } else { base.to_owned() }
-                    nominal_has_ref_rec(mut pool, payloads, bt, mut seen_tys, mut seen_defs)
+                    nominal_has_ref_rec(mut pool, payloads, bt, mut seen_tys, nd)
                 }
                 .None => false,
             }
@@ -1490,7 +1547,14 @@ fn collect_sink_env_rec(
                 er
             }
         },
-        TypeKind.Fn { regions, .. } => regions,
+        TypeKind.Fn { regions, params, ret, .. } => {
+            // `stamp_implicit_outer_sinks` never stamps `Ref` inside `Fn.params`, so Astra #4
+            // (`f: fn(Ref(fn()->()))->()`) keeps `nom == 0` while `ArrayBuilder`/`Scope`/`Task`
+            // in `Fn.params` and outer `H`/`ArrayBuilder` in `Fn.ret` are all caught!
+            let pr = collect_sink_env_range(mut pool, payloads, params, mut seen_tys, mut seen_defs)
+            let rr = collect_sink_env_rec(mut pool, payloads, ret, mut seen_tys, mut seen_defs)
+            pool.union_regions(regions, pool.union_regions(pr, rr))
+        },
         TypeKind.Struct { args, .. } => {
             let nom = pool.get_nominal_regions(ty)
             let ar = collect_sink_env_range(mut pool, payloads, args, mut seen_tys, mut seen_defs)

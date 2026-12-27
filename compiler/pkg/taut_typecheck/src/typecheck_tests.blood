@@ -2149,3 +2149,77 @@ test "phase 3A C125: explicit IMPLICIT_PARAM_REGION provenance (8 pos + 12 neg)"
     let p_id_ref_int = tc_check_one("module C125.PosIdRefInt\nlevel L1\nrealm server\npub fn id_int(r: Ref(Int)) -> Ref(Int) = r\npub fn ok() -> Ref(Int) uses { Async } = {\n  with_scope(fn(s) => id_int(r: Ref.new(42))).await\n}\n")
     assert p_id_ref_int.env.diagnostics.len() == 0u64
 }
+
+test "phase 3A C126: instantiated nominal_has_ref, Fn sink params/ret, containers, Task/AB, map" {
+    // 1. Instantiated TypeId cycle guard + depth cap in nominal_has_ref_rec
+    let n_pair_ab = tc_check_one("module C126.PairAB\nlevel L1\nrealm server\npub struct Cell(a) {\n  v: Ref(a),\n}\npub struct P {\n  a: Cell(Int),\n  b: Cell(fn() -> ()),\n}\npub fn pair(p: P, s: Scope) -> Int = 1\npub fn bad(p: P) -> Int uses { Async } = {\n  with_scope(fn(s) => pair(p: if true { p } else { P { a: Cell { v: Ref.new(0) }, b: Cell { v: Ref.new(fn() => ()) } } }, s: s)).await\n}\n")
+    assert tc_has_diag(n_pair_ab, "TypeMismatch")
+
+    let n_pair_ba = tc_check_one("module C126.PairBA\nlevel L1\nrealm server\npub struct Cell(a) {\n  v: Ref(a),\n}\npub struct P {\n  b: Cell(fn() -> ()),\n  a: Cell(Int),\n}\npub fn pair(p: P, s: Scope) -> Int = 1\npub fn bad(p: P) -> Int uses { Async } = {\n  with_scope(fn(s) => pair(p: if true { p } else { P { b: Cell { v: Ref.new(fn() => ()) }, a: Cell { v: Ref.new(0) } } }, s: s)).await\n}\n")
+    assert tc_has_diag(n_pair_ba, "TypeMismatch")
+
+    let n_adt_ca = tc_check_one("module C126.AdtCA\nlevel L1\nrealm server\npub type CA(a) = | Mk(Ref(a))\npub struct P {\n  a: CA(Int),\n  b: CA(fn() -> ()),\n}\npub fn pair(p: P, s: Scope) -> Int = 1\npub fn bad(p: P) -> Int uses { Async } = {\n  with_scope(fn(s) => pair(p: if true { p } else { P { a: CA.Mk(Ref.new(0)), b: CA.Mk(Ref.new(fn() => ())) } }, s: s)).await\n}\n")
+    assert tc_has_diag(n_adt_ca, "TypeMismatch")
+
+    let n_nested_bx = tc_check_one("module C126.NestedBx\nlevel L1\nrealm server\npub struct Cell(a) {\n  v: Ref(a),\n}\npub struct Bx(a) {\n  x: a,\n}\npub struct PW {\n  a: Bx(Cell(Int)),\n  b: Bx(Cell(fn() -> ())),\n}\npub fn pair(p: PW, s: Scope) -> Int = 1\npub fn bad(p: PW) -> Int uses { Async } = {\n  with_scope(fn(s) => pair(p: if true { p } else { PW { a: Bx { x: Cell { v: Ref.new(0) } }, b: Bx { x: Cell { v: Ref.new(fn() => ()) } } } }, s: s)).await\n}\n")
+    assert tc_has_diag(n_nested_bx, "TypeMismatch")
+
+    let p_poly_rec = tc_check_one("module C126.PolyRec\nlevel L1\nrealm server\npub struct Bx(a) {\n  x: a,\n}\npub type Op(a) = | None | Some(a)\npub struct N(a) {\n  v: a,\n  n: Op(N(Bx(a))),\n}\npub fn ok(x: N(Int)) -> N(Int) = x\n")
+    assert p_poly_rec.env.diagnostics.len() == 0u64
+
+    // 2. Fn params + ret traversal in collect_sink_env_rec (Astra #4 STILL ACCEPTED!)
+    let p_astra4 = tc_check_one("module C126.Astra4Ok\nlevel L1\nrealm server\npub struct H {\n  f: fn(Ref(fn() -> ())) -> (),\n  c: Ref(fn() -> ()),\n}\npub fn put(h: H, g: fn() -> ()) -> Int = 1\npub fn ok() -> Int uses { Async } = {\n  with_scope(fn(s) => {\n    let g = fn() => Scope.on_abort(s, fn() => ())\n    let h = H { f: fn(r) => (), c: Ref.new(fn() => ()) }\n    put(h: h, g: g)\n  }).await\n}\n")
+    assert p_astra4.env.diagnostics.len() == 0u64
+
+    let n_neon_1a = tc_check_one("module C126.Neon1a\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn get_h() -> H = H { c: Ref.new(fn() => ()) }\npub fn stash_via(g: fn() -> H, s: Scope) -> Int = 1\npub fn bad() -> Int uses { Async } = {\n  with_scope(fn(s) => stash_via(g: get_h, s: s)).await\n}\n")
+    assert tc_has_diag(n_neon_1a, "TypeMismatch")
+
+    let n_neon_1b = tc_check_one("module C126.Neon1b\nlevel L1\nrealm server\nimport Core.Array\npub fn push_via(g: fn() -> ArrayBuilder(fn() -> ()), f: fn() -> ()) -> Int = 1\npub fn bad() -> Int uses { Async } = {\n  let _ = Array.build(fn(b) => {\n    let get_b = fn() => b\n    let _ = with_scope(fn(s) => {\n      let f = fn() => Scope.on_abort(s, fn() => ())\n      push_via(g: get_b, f: f)\n    })\n    ()\n  })\n  0\n}\n")
+    assert n_neon_1b.env.diagnostics.len() >= 1u64
+
+    let n_neon_2a = tc_check_one("module C126.Neon2a\nlevel L1\nrealm server\nimport Core.Array\npub fn run_ab(f: fn(ArrayBuilder(fn() -> ())) -> ()) -> () = ()\npub fn bad() -> () uses { Async } = {\n  let _ = Array.build(fn(outer) => {\n    let _ = with_scope(fn(s) => {\n      let inner = fn() => Scope.on_abort(s, fn() => ())\n      run_ab(f: fn(b) => ArrayBuilder.push(outer, inner))\n    })\n    ()\n  })\n  ()\n}\n")
+    assert n_neon_2a.env.diagnostics.len() >= 1u64
+
+    let n_neon_2b = tc_check_one("module C126.Neon2b\nlevel L1\nrealm server\npub fn run_ws(f: fn(Scope) -> (), s: Scope) -> () = ()\npub fn bad() -> () uses { Async } = {\n  let c: Ref(fn() -> ()) = Ref.new(fn() => ())\n  with_scope(fn(s) => run_ws(f: fn(sc) => Ref.set(c, fn() => Scope.on_abort(sc, fn() => ())), s: s)).await\n}\n")
+    assert tc_has_diag(n_neon_2b, "TypeMismatch")
+
+    let n_neon_2c = tc_check_one("module C126.Neon2c\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn stash(h: H, s: Scope) -> () = ()\npub fn run_ws(x: a, f: fn(a, Scope) -> (), s: Scope) -> () = ()\npub fn bad(outer: H) -> () uses { Async } = {\n  with_scope(fn(s) => run_ws(x: outer, f: stash, s: s)).await\n}\n")
+    assert tc_has_diag(n_neon_2c, "TypeMismatch")
+
+    // 3. Container inner/outer region checks at first-class & piped Fn call sites (Neon 2d)
+    let n_fc_tup = tc_check_one("module C126.FcTup\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn bad(outer: H) -> Int uses { Async } = {\n  let f = fn(p: (H, Scope)) => 1\n  with_scope(fn(s) => f((outer, s))).await\n}\n")
+    assert tc_has_diag(n_fc_tup, "TypeMismatch")
+
+    let n_pipe_tup = tc_check_one("module C126.PipeTup\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn bad(outer: H) -> Int uses { Async } = {\n  let f = fn(p: (H, Scope)) => 1\n  with_scope(fn(s) => (outer, s) |> f).await\n}\n")
+    assert tc_has_diag(n_pipe_tup, "TypeMismatch")
+
+    let n_pipe_tup_arg2 = tc_check_one("module C126.PipeTupArg2\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn bad(outer: H) -> Int uses { Async } = {\n  let f = fn(n: Int, p: (H, Scope)) => 1\n  with_scope(fn(s) => 0 |> f((outer, s))).await\n}\n")
+    assert tc_has_diag(n_pipe_tup_arg2, "TypeMismatch")
+
+    // 4. Task(H) / Job { t: Task(H) } / Task(Ref(...)) recursion (Neon 3)
+    let n_task_h = tc_check_one("module C126.TaskH\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn pair(h: H, s: Scope) -> Int = 1\npub fn bad(t: Task(H)) -> Int uses { Async } = {\n  with_scope(fn(s) => {\n    let h = t.await\n    pair(h: h, s: s)\n  }).await\n}\n")
+    assert tc_has_diag(n_task_h, "TypeMismatch")
+
+    let n_job_task_h = tc_check_one("module C126.JobTaskH\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub struct Job {\n  t: Task(H),\n}\npub fn pair(h: H, s: Scope) -> Int = 1\npub fn bad(j: Job) -> Int uses { Async } = {\n  with_scope(fn(s) => {\n    let h = j.t.await\n    pair(h: h, s: s)\n  }).await\n}\n")
+    assert tc_has_diag(n_job_task_h, "TypeMismatch")
+
+    // 5. Array.map([cell], id), where-bounded Array.map([1], mk_h), and (Array.push)([h], local)
+    let n_map_id_ref = tc_check_one("module C126.MapIdRef\nlevel L1\nrealm server\nimport Core.Array\npub fn id(r: Ref(fn() -> ())) -> Ref(fn() -> ()) = r\npub fn bad() -> Array(Ref(fn() -> ())) uses { Async } = {\n  with_scope(fn(s) => {\n    let cell = Ref.new(fn() => ())\n    Ref.set(cell, fn() => Scope.on_abort(s, fn() => ()))\n    Array.map([cell], id)\n  }).await\n}\n")
+    assert tc_has_diag(n_map_id_ref, "ScopeEscapeForbidden")
+
+    let n_map_mk_h = tc_check_one("module C126.MapMkH\nlevel L1\nrealm server\nimport Core.Array\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn mk_h(n: Int) -> H = H { c: Ref.new(fn() => ()) }\npub fn stash_all(xs: Array(H), s: Scope) -> Int = 1\npub fn bad() -> Int uses { Async } = {\n  with_scope(fn(s) => stash_all(xs: Array.map([1], mk_h), s: s)).await\n}\n")
+    assert tc_has_diag(n_map_mk_h, "TypeMismatch")
+
+    let n_paren_push = tc_check_one("module C126.ParenPush\nlevel L1\nrealm server\nimport Core.Array\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn stash_all(xs: Array(H), s: Scope) -> Int = 1\npub fn bad(h: H) -> Int uses { Async } = {\n  with_scope(fn(s) => {\n    let loc = H { c: Ref.new(fn() => ()) }\n    stash_all(xs: (Array.push)([h], loc), s: s)\n  }).await\n}\n")
+    assert tc_has_diag(n_paren_push, "TypeMismatch")
+
+    // Verbatim Neon 2a / 2b / 2c (with_scope / Array.build inside run_ws / run_ab ONLY!)
+    let v_neon_2a = tc_check_one("module C126.VNeon2a\nlevel L1\nrealm server\nimport Core.Array\nfn run_ab(f: fn(ArrayBuilder(Int)) -> ()) -> Array(Int) = Array.build(fn(b) => f(b))\n")
+    assert tc_has_diag(v_neon_2a, "TypeMismatch")
+
+    let v_neon_2b = tc_check_one("module C126.VNeon2b\nlevel L1\nrealm server\nfn run_ws(f: fn(Scope) -> ()) -> () uses { Async } = with_scope(fn(s) => f(s)).await\npub fn bad() -> () uses { Async } = {\n  let c = Ref.new(fn() => ())\n  run_ws(f: fn(s) => Ref.set(c, fn() => Scope.on_abort(s, fn() => ()))).await\n}\n")
+    assert tc_has_diag(v_neon_2b, "TypeMismatch")
+
+    let v_neon_2c = tc_check_one("module C126.VNeon2c\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\nfn stash(h: H, s: Scope) -> () = Ref.set(h.c, fn() => Scope.on_abort(s, fn() => ()))\nfn run_ws(x: a, f: fn(a, Scope) -> ()) -> () uses { Async } = with_scope(fn(s) => f(x, s)).await\npub fn bad(outer: H) -> () uses { Async } = run_ws(x: outer, f: stash).await\n")
+    assert tc_has_diag(v_neon_2c, "TypeMismatch")
+}
