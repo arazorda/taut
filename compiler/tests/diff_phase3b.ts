@@ -902,6 +902,74 @@ pub export fn catch_place(req: OrdersRpc.Req, n: Int) -> Int uses { Async, Write
         check(gr.ok === true && gr.value === 42, `concrete generic RPC round-trip failed: ${JSON.stringify(gr)}`);
       }
 
+      // Commit 137 — Recursive generic RPC types (no SIGSEGV!), server-only cap on remote fn, duplicate import Api
+      {
+        const r137 = mkTmp("taut_p3b_c137_rpc_");
+        // Regular recursive generic List(Int) (param, ret, fails, inside struct), struct Node(a), mutual A(a)/B(a)
+        const recOk = runBin(
+          bin,
+          ["__diff-typecheck", "--stdin"],
+          `module RecOk
+level L1
+realm shared
+pub type List(a) = | Nil | Cons(a, List(a))
+pub struct Wrap { items: List(Int) }
+pub error RecErr = | BadList(List(Int))
+pub struct Node(a) { val: a, next: Array(Node(a)) }
+pub type MutA(a) = | AEnd | AStep(a, MutB(a))
+pub type MutB(a) = | BEnd | BStep(MutA(a))
+pub remote fn f_list(x: List(Int), w: Wrap, n: Node(Int), ma: MutA(Int)) -> List(Int) fails RecErr uses { Async }
+`,
+        );
+        check(recOk.status === 0 && (JSON.parse(recOk.stdout) as { ok: boolean }).ok, `recursive generic RPC types should pass without SIGSEGV: ${recOk.stdout}\n${recOk.stderr}`);
+
+        // Non-regular growing generic Nest(Array(a)) -> clean WireIncompatible (rc != signal)
+        const nonReg = runBin(
+          bin,
+          ["__diff-typecheck", "--stdin"],
+          `module RecNonReg
+level L1
+realm shared
+pub type Nest(a) = | Done | More(Nest(Array(a)))
+pub remote fn f_nr(x: Nest(Int)) -> Int uses { Async }
+`,
+        );
+        const nrJ = JSON.parse(nonReg.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
+        check(nonReg.status !== null && !nrJ.ok && nrJ.diagnostics.some((d) => d.code.includes("WireIncompatible")), `non-regular Nest(Array(a)) must return WireIncompatible (not SIGSEGV): ${nonReg.stdout}\n${nonReg.stderr}`);
+
+        // List(Secret(Text)) -> SecretExposureForbidden
+        const recSec = runBin(
+          bin,
+          ["__diff-typecheck", "--stdin"],
+          `module RecSec
+level L1
+realm shared
+pub type List(a) = | Nil | Cons(a, List(a))
+pub remote fn f_sec(x: List(Secret(Text))) -> Int uses { Async }
+`,
+        );
+        const rsJ = JSON.parse(recSec.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
+        check(!rsJ.ok && rsJ.diagnostics.some((d) => d.code.includes("SecretExposureForbidden")), `List(Secret(Text)) must fail SecretExposureForbidden: ${recSec.stdout}`);
+
+        // Server-only capability (`pub cap Db in realm server`) allowed on server remote fn impl; extra NonIdempotent rejected
+        const capOkP = join(r137, "cap_ok");
+        const capOkOut = join(capOkP, "out");
+        writeProjFile(capOkP, "src/Api.tt", `module Api\nlevel L1\nrealm shared\npub remote fn save(n: Int) -> Int uses { Async, Write }\n`);
+        writeProjFile(capOkP, "src/Srv.tt", `module Srv\nlevel L1\nrealm server\nimport Api\nimport Api\npub cap Db in realm server\npub remote fn save(n: Int) -> Int uses { Async, Write, Db } = n + 1\n`);
+        const capBuild = runBin(bin, ["build", "--js", capOkP, "--out", capOkOut]);
+        check(capBuild.status === 0, `server-only cap + duplicate import Api build failed: ${capBuild.stdout}\n${capBuild.stderr}`);
+        const capMod = await import(pathToFileURL(join(capOkOut, "Srv.mjs")).href);
+        const capRes = await capMod.__tautRemoteHandlers["Api.save"]({ fn: "Api.save", args: { n: 41 } });
+        check(capRes.ok === true && capRes.value === 42, `server-only cap + duplicate import Api run failed: ${JSON.stringify(capRes)}`);
+
+        const capBadP = join(r137, "cap_bad");
+        writeProjFile(capBadP, "src/Api.tt", `module Api\nlevel L1\nrealm shared\npub remote fn save(n: Int) -> Int uses { Async, Write }\n`);
+        writeProjFile(capBadP, "src/Srv.tt", `module Srv\nlevel L1\nrealm server\nimport Api\npub remote fn save(n: Int) -> Int uses { Async, Write, NonIdempotent } = n\n`);
+        const capBadR = runBin(bin, ["__diff-typecheck", capBadP]);
+        const capBadJ = JSON.parse(capBadR.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
+        check(!capBadJ.ok && capBadJ.diagnostics.some((d) => d.code.includes("RemoteContractMismatch")), `extra NonIdempotent not on stub must fail RemoteContractMismatch: ${capBadR.stdout}`);
+      }
+
       // Hostile payloads MUST return 400 InvalidInput before reaching impl
       let deepObj: any = 1;
       for (let i = 0; i < 80; i++) deepObj = { next: deepObj };
@@ -991,12 +1059,13 @@ pub export fn catch_place(req: OrdersRpc.Req, n: Int) -> Int uses { Async, Write
       writeProjFile(
         syncProj,
         "src/Pure.tt",
-        `module Pure\nlevel L1\nrealm shared\npub export fn a() -> Text = "from './_taut_ui.mjs'"\npub export fn b() -> Text = "from './_taut_rpc.mjs'"\n`,
+        `module Pure\nlevel L1\nrealm shared\npub export fn a() -> Text = "from './_taut_ui.mjs'"\npub export fn b() -> Text = "from './_taut_rpc.mjs'"\npub export fn c() -> Text = "_ui_mapView(_ui_urlVal(_ui_classList("\n`,
       );
       check(runBin(bin, ["build", "--js", syncProj, "--out", syncOut]).status === 0, "sync cold build failed");
       for (const f of ["_taut_ui.mjs", "_taut_ui.d.ts", "_taut_ui.d.mts", "_taut_rpc.mjs", "_taut_rpc.d.ts", "_taut_rpc.d.mts", "_taut_async.mjs"]) {
         check(!existsSync(join(syncOut, f)), `sync cold build must NOT emit ${f}`);
       }
+      check(!readFileSync(join(syncOut, "Pure.mjs"), "utf8").includes('from "./_taut_ui.mjs"'), "Pure.mjs with _ui_mapView string literal must NOT import _taut_ui.mjs");
       check(runBin(bin, ["build", "--js", syncProj, "--out", syncOut]).status === 0, "sync warm build failed");
       for (const f of ["_taut_ui.mjs", "_taut_rpc.mjs", "_taut_async.mjs"]) {
         check(!existsSync(join(syncOut, f)), `sync warm build must NOT emit ${f}`);
@@ -1329,6 +1398,15 @@ pub remote fn charge(n: Int) -> Int uses { Async, Write } = n
       const eqR = runBin(bin, ["audit", "--diff", eqReqB, "--z3", "--json", eqReqC]);
       const eqJ = JSON.parse(eqR.stdout) as { verdict: string };
       check(eqR.status === 0 && eqJ.verdict === "AUTO-APPROVED", `Z3-proved Equivalent requires reorder + shrunk fails must AUTO-APPROVE: rc=${eqR.status} ${eqR.stdout}`);
+
+      // Commit 137 — L3 pub fn -> pub spec fn must return BLOCKED (rc=1) under audit --diff --z3
+      const spB = join(cliDir, "SpecModB.tt");
+      const spC = join(cliDir, "SpecModC.tt");
+      writeFileSync(spB, `module SpM\nlevel L3\nrealm server\npub fn calc(x: Int) -> Int\n  requires x >= 0\n  requires x <= 100\n  ensures match outcome { Ok(r) => r == x, Fail(_) => false }\n= x\n`);
+      writeFileSync(spC, `module SpM\nlevel L3\nrealm server\npub spec fn calc(x: Int) -> Int\n  requires x >= 0\n  requires x <= 100\n  ensures match outcome { Ok(r) => r == x, Fail(_) => false }\n= x\n`);
+      const spmR = runBin(bin, ["audit", "--diff", spB, "--z3", "--json", spC]);
+      const spmJ = JSON.parse(spmR.stdout) as { verdict: string };
+      check(spmR.status === 1 && spmJ.verdict === "BLOCKED", `pub fn -> pub spec fn must be BLOCKED: rc=${spmR.status} ${spmR.stdout}`);
       console.log(`  [§6] CLI tooling (import-jsx, query --lowered, audit --witnesses/--diff/--z3, lock --check): OK`);
     }
 

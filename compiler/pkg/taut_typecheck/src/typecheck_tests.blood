@@ -2776,3 +2776,52 @@ test "commit 136: unambiguous remote bindings, poly View mask, generic wire subs
     let n_ev_int = tc_check_one("module C136.EvInt\nlevel L1\nrealm shared\npub type Msg = | Go\npub view v() -> View(Msg) content { Flow, Phrasing, Interactive } = {\n  input(on_change: fn(x: Int) => Go)\n}\n")
     assert tc_has_diag(n_ev_int, "TypeMismatch")
 }
+
+test "commit 137: recursive generic wire check, server-only caps, duplicate imports" {
+    // 1. Regular recursive generic RPC types terminate cleanly and pass.
+    let p_rec_list = tc_check_one("module C137.RecList\nlevel L1\nrealm shared\npub type List(a) = | Nil | Cons(a, List(a))\npub struct Wrap { items: List(Int) }\npub error ListErr = | BadList(List(Int))\npub remote fn echo_list(xs: List(Int), w: Wrap) -> List(Int) fails ListErr\n")
+    assert p_rec_list.env.diagnostics.len() == 0u64
+
+    let p_rec_struct = tc_check_one("module C137.RecStruct\nlevel L1\nrealm shared\npub struct Node(a) { val: a, kids: Array(Node(a)) }\npub remote fn walk(n: Node(Int)) -> Node(Int)\n")
+    assert p_rec_struct.env.diagnostics.len() == 0u64
+
+    let p_rec_mutual = tc_check_one("module C137.RecMutual\nlevel L1\nrealm shared\npub type A(a) = | ANil | ACons(a, B(a))\npub type B(a) = | BNil | BCons(a, A(a))\npub remote fn ping(x: A(Int)) -> B(Int)\n")
+    assert p_rec_mutual.env.diagnostics.len() == 0u64
+
+    // Non-regular growing generic fails cleanly with WireIncompatible (zero SIGSEGV!).
+    let n_rec_nonreg = tc_check_one("module C137.RecNonReg\nlevel L1\nrealm shared\npub type Nest(a) = | Done | More(Nest(Array(a)))\npub remote fn bad(x: Nest(Int)) -> Int\n")
+    assert tc_has_diag(n_rec_nonreg, "WireIncompatible")
+
+    // Recursive generic carrying Secret is still rejected.
+    let n_rec_secret = tc_check_one("module C137.RecSecret\nlevel L1\nrealm shared\npub type List(a) = | Nil | Cons(a, List(a))\npub remote fn bad(xs: List(Secret(Text))) -> Int\n")
+    assert tc_has_diag(n_rec_secret, "SecretExposureForbidden")
+
+    // 2. Server-only capability (`in realm server`) allowed on server remote fn impl; extra wire-visible cap rejected.
+    let p_srv_cap: Vec<str> = Vec.new()
+    p_srv_cap.push("src/Sc/Api.tt")
+    p_srv_cap.push("src/Sc/Srv.tt")
+    let s_srv_cap: Vec<str> = Vec.new()
+    s_srv_cap.push("module Sc.Api\nlevel L1\nrealm shared\npub remote fn save(x: Int) -> Int uses { Async, Write }\n")
+    s_srv_cap.push("module Sc.Srv\nlevel L1\nrealm server\nimport Sc.Api\npub cap Db in realm server\npub remote fn save(x: Int) -> Int uses { Async, Write, Db } = x\n")
+    let r_srv_cap = tc_check_multi(p_srv_cap, s_srv_cap)
+    assert r_srv_cap.env.diagnostics.len() == 0u64
+
+    let p_srv_nonidem: Vec<str> = Vec.new()
+    p_srv_nonidem.push("src/Sn/Api.tt")
+    p_srv_nonidem.push("src/Sn/Srv.tt")
+    let s_srv_nonidem: Vec<str> = Vec.new()
+    s_srv_nonidem.push("module Sn.Api\nlevel L1\nrealm shared\npub remote fn save(x: Int) -> Int uses { Async, Write }\n")
+    s_srv_nonidem.push("module Sn.Srv\nlevel L1\nrealm server\nimport Sn.Api\npub remote fn save(x: Int) -> Int uses { Async, Write, NonIdempotent } = x\n")
+    let r_srv_nonidem = tc_check_multi(p_srv_nonidem, s_srv_nonidem)
+    assert tc_has_diag(r_srv_nonidem, "RemoteContractMismatch")
+
+    // 3. Duplicate `import Api` in server module never triggers false AmbiguousRemoteContract.
+    let p_dup_imp: Vec<str> = Vec.new()
+    p_dup_imp.push("src/Di/Api.tt")
+    p_dup_imp.push("src/Di/Srv.tt")
+    let s_dup_imp: Vec<str> = Vec.new()
+    s_dup_imp.push("module Di.Api\nlevel L1\nrealm shared\npub remote fn dbl(x: Int) -> Int\n")
+    s_dup_imp.push("module Di.Srv\nlevel L1\nrealm server\nimport Di.Api\nimport Di.Api\npub remote fn dbl(x: Int) -> Int = x + x\n")
+    let r_dup_imp = tc_check_multi(p_dup_imp, s_dup_imp)
+    assert r_dup_imp.env.diagnostics.len() == 0u64
+}

@@ -299,7 +299,10 @@ fn is_img_alt_ty(env: TypeEnv, ty: TypeId) -> bool {
 }
 
 /// Validates that `ty` is wire-serializable for `remote fn` parameters and return values.
-/// Rejects `Fn`, `View`, `Scope`, `Ref`, `Task`, `ArrayBuilder`, and `Secret` recursively.
+/// Rejects `Fn`, `View`, `Scope`, `Ref`, `Task`, `ArrayBuilder`, `Secret`, `Schema`, and `TypeVar`
+/// recursively. Uses structural canonical IDs (`canon_id`) for cycle termination on regular
+/// recursive generics (`List(Int)`, `struct Node(a)`, mutual `A(a)`/`B(a)`) and a depth bound (`64`)
+/// for non-regular growing generics (`Nest(Array(a))`).
 pub fn check_wire_serializable_ty(
     mut env: TypeEnv,
     ty: TypeId,
@@ -308,8 +311,10 @@ pub fn check_wire_serializable_ty(
     ctx_label: view str,
 ) -> bool {
     let seen_tys: std.Set<u32> = std.Set.new()
-    let seen_defs: std.Set<u64> = std.Set.new()
-    check_wire_ty_rec(mut env, ty, file, sp, ctx_label, mut seen_tys, mut seen_defs)
+    let seen_cids: std.Set<u32> = std.Set.new()
+    let cids: std.Map<u32, u32> = std.Map.new()
+    let cint: std.Map<str, u32> = std.Map.new()
+    check_wire_ty_rec(mut env, ty, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, 0u32)
 }
 
 fn check_wire_ty_rec(
@@ -319,9 +324,16 @@ fn check_wire_ty_rec(
     sp: taut_syntax.NodeSpan,
     ctx_label: view str,
     mut seen_tys: std.Set<u32>,
-    mut seen_defs: std.Set<u64>,
+    mut seen_cids: std.Set<u32>,
+    mut cids: std.Map<u32, u32>,
+    mut cint: std.Map<str, u32>,
+    depth: u32,
 ) -> bool {
     if ty.raw == NO_TYPE || seen_tys.contains(ty.raw) { return true }
+    if depth > 64u32 {
+        env.push_diag("WireIncompatible", file, sp.line, sp.col, "Recursive generic type exceeds wire serialization depth limit in ${ctx_label}")
+        return false
+    }
     seen_tys.insert(ty.raw)
     match env.pool.kind(ty) {
         TypeKind.Fn { .. } => {
@@ -360,12 +372,12 @@ fn check_wire_ty_rec(
             env.push_diag("WireIncompatible", file, sp.line, sp.col, "Generic type parameter is not wire-serializable in ${ctx_label}")
             false
         },
-        TypeKind.Array { elem } => check_wire_ty_rec(mut env, elem, file, sp, ctx_label, mut seen_tys, mut seen_defs),
+        TypeKind.Array { elem } => check_wire_ty_rec(mut env, elem, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, depth),
         TypeKind.Tuple { elems } => {
             let ok: bool = true
             let i: u32 = 0u32
             while i < elems.len {
-                if !check_wire_ty_rec(mut env, env.pool.id_at(elems, i), file, sp, ctx_label, mut seen_tys, mut seen_defs) { ok = false }
+                if !check_wire_ty_rec(mut env, env.pool.id_at(elems, i), file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, depth) { ok = false }
                 i = i + 1u32
             }
             ok
@@ -374,148 +386,171 @@ fn check_wire_ty_rec(
             let ok: bool = true
             let i: u32 = 0u32
             while i < fields.len {
-                if !check_wire_ty_rec(mut env, env.pool.field_at(fields, i).ty, file, sp, ctx_label, mut seen_tys, mut seen_defs) { ok = false }
+                if !check_wire_ty_rec(mut env, env.pool.field_at(fields, i).ty, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, depth) { ok = false }
                 i = i + 1u32
             }
             ok
         },
         TypeKind.Struct { def, args } => {
             let ok: bool = true
+            let cid: u32 = canon_id(env.pool, ty, mut cids, mut cint)
+            if seen_cids.contains(cid) { return true }
             let i: u32 = 0u32
             while i < args.len {
-                if !check_wire_ty_rec(mut env, env.pool.id_at(args, i), file, sp, ctx_label, mut seen_tys, mut seen_defs) { ok = false }
+                if !check_wire_ty_rec(mut env, env.pool.id_at(args, i), file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, depth) { ok = false }
                 i = i + 1u32
             }
-            let dk: u64 = (1u64 << 32u64) | def.raw.to_u64()
-            if args.len > 0u32 || !seen_defs.contains(dk) {
-                if args.len == 0u32 { seen_defs.insert(dk) }
-                let subst: SubstMap = SubstMap.new()
-                if args.len > 0u32 {
-                    match env.payloads.struct_param_ids.get_view(def.raw) {
-                        .Some(pids) => {
-                            if pids.len() == args.len.to_u64() {
-                                let pk: u64 = 0u64
-                                while pk < pids.len() {
-                                    subst.set(pids[pk], env.pool.id_at(args, pk.to_u32()))
-                                    pk = pk + 1u64
-                                }
+            seen_cids.insert(cid)
+            let subst: SubstMap = SubstMap.new()
+            if args.len > 0u32 {
+                match env.payloads.struct_param_ids.get_view(def.raw) {
+                    .Some(pids) => {
+                        if pids.len() == args.len.to_u64() {
+                            let pk: u64 = 0u64
+                            while pk < pids.len() {
+                                subst.set(pids[pk], env.pool.id_at(args, pk.to_u32()))
+                                pk = pk + 1u64
                             }
-                        },
-                        .None => {},
-                    }
-                }
-                let fs_c: Vec<TypeId> = Vec.new()
-                match env.payloads.struct_fields.get_view(def.raw) {
-                    .Some(fs) => {
-                        let k: u64 = 0u64
-                        while k < fs.len() { fs_c.push(fs[k]); k = k + 1u64 }
+                        }
                     },
                     .None => {},
                 }
-                let j: u64 = 0u64
-                while j < fs_c.len() {
-                    let fty: TypeId = if subst.map.len() > 0u64 {
-                        substitute_ty(mut env.pool, fs_c[j], subst)
-                    } else {
-                        fs_c[j]
-                    }
-                    if !check_wire_ty_rec(mut env, fty, file, sp, ctx_label, mut seen_tys, mut seen_defs) { ok = false }
-                    j = j + 1u64
+            }
+            let fs_c: Vec<TypeId> = Vec.new()
+            match env.payloads.struct_fields.get_view(def.raw) {
+                .Some(fs) => {
+                    let k: u64 = 0u64
+                    while k < fs.len() { fs_c.push(fs[k]); k = k + 1u64 }
+                },
+                .None => {},
+            }
+            let j: u64 = 0u64
+            while j < fs_c.len() {
+                let fty: TypeId = if subst.map.len() > 0u64 {
+                    substitute_ty(mut env.pool, fs_c[j], subst)
+                } else {
+                    fs_c[j]
                 }
+                if !check_wire_ty_rec(mut env, fty, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, depth + 1u32) { ok = false }
+                j = j + 1u64
             }
             ok
         },
         TypeKind.Adt { def, args, .. } => {
             let ok: bool = true
+            let cid: u32 = canon_id(env.pool, ty, mut cids, mut cint)
+            if seen_cids.contains(cid) { return true }
             let i: u32 = 0u32
             while i < args.len {
-                if !check_wire_ty_rec(mut env, env.pool.id_at(args, i), file, sp, ctx_label, mut seen_tys, mut seen_defs) { ok = false }
+                if !check_wire_ty_rec(mut env, env.pool.id_at(args, i), file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, depth) { ok = false }
                 i = i + 1u32
             }
-            let dk: u64 = (2u64 << 32u64) | def.raw.to_u64()
-            if args.len > 0u32 || !seen_defs.contains(dk) {
-                if args.len == 0u32 { seen_defs.insert(dk) }
-                let subst: SubstMap = SubstMap.new()
-                if args.len > 0u32 {
-                    match env.payloads.adt_param_ids.get_view(def.raw) {
-                        .Some(pids) => {
-                            if pids.len() == args.len.to_u64() {
-                                let pk: u64 = 0u64
-                                while pk < pids.len() {
-                                    subst.set(pids[pk], env.pool.id_at(args, pk.to_u32()))
-                                    pk = pk + 1u64
-                                }
+            seen_cids.insert(cid)
+            let subst: SubstMap = SubstMap.new()
+            if args.len > 0u32 {
+                match env.payloads.adt_param_ids.get_view(def.raw) {
+                    .Some(pids) => {
+                        if pids.len() == args.len.to_u64() {
+                            let pk: u64 = 0u64
+                            while pk < pids.len() {
+                                subst.set(pids[pk], env.pool.id_at(args, pk.to_u32()))
+                                pk = pk + 1u64
                             }
-                        },
-                        .None => {},
-                    }
-                }
-                let ps_c: Vec<TypeId> = Vec.new()
-                match env.payloads.adt_payloads.get_view(def.raw) {
-                    .Some(ps) => {
-                        let k: u64 = 0u64
-                        while k < ps.len() { ps_c.push(ps[k]); k = k + 1u64 }
+                        }
                     },
                     .None => {},
                 }
-                let j: u64 = 0u64
-                while j < ps_c.len() {
-                    let pty: TypeId = if subst.map.len() > 0u64 {
-                        substitute_ty(mut env.pool, ps_c[j], subst)
-                    } else {
-                        ps_c[j]
-                    }
-                    if !check_wire_ty_rec(mut env, pty, file, sp, ctx_label, mut seen_tys, mut seen_defs) { ok = false }
-                    j = j + 1u64
+            }
+            let ps_c: Vec<TypeId> = Vec.new()
+            match env.payloads.adt_payloads.get_view(def.raw) {
+                .Some(ps) => {
+                    let k: u64 = 0u64
+                    while k < ps.len() { ps_c.push(ps[k]); k = k + 1u64 }
+                },
+                .None => {},
+            }
+            let j: u64 = 0u64
+            while j < ps_c.len() {
+                let pty: TypeId = if subst.map.len() > 0u64 {
+                    substitute_ty(mut env.pool, ps_c[j], subst)
+                } else {
+                    ps_c[j]
                 }
+                if !check_wire_ty_rec(mut env, pty, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, depth + 1u32) { ok = false }
+                j = j + 1u64
             }
             ok
         },
         TypeKind.Opaque { def, args } => {
             let ok: bool = true
+            let cid: u32 = canon_id(env.pool, ty, mut cids, mut cint)
+            if seen_cids.contains(cid) { return true }
             let i: u32 = 0u32
             while i < args.len {
-                if !check_wire_ty_rec(mut env, env.pool.id_at(args, i), file, sp, ctx_label, mut seen_tys, mut seen_defs) { ok = false }
+                if !check_wire_ty_rec(mut env, env.pool.id_at(args, i), file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, depth) { ok = false }
                 i = i + 1u32
             }
-            let dk: u64 = (4u64 << 32u64) | def.raw.to_u64()
-            if args.len > 0u32 || !seen_defs.contains(dk) {
-                if args.len == 0u32 { seen_defs.insert(dk) }
-                let subst: SubstMap = SubstMap.new()
-                if args.len > 0u32 {
-                    match env.payloads.opaque_param_ids.get_view(def.raw) {
-                        .Some(pids) => {
-                            if pids.len() == args.len.to_u64() {
-                                let pk: u64 = 0u64
-                                while pk < pids.len() {
-                                    subst.set(pids[pk], env.pool.id_at(args, pk.to_u32()))
-                                    pk = pk + 1u64
-                                }
+            seen_cids.insert(cid)
+            let subst: SubstMap = SubstMap.new()
+            if args.len > 0u32 {
+                match env.payloads.opaque_param_ids.get_view(def.raw) {
+                    .Some(pids) => {
+                        if pids.len() == args.len.to_u64() {
+                            let pk: u64 = 0u64
+                            while pk < pids.len() {
+                                subst.set(pids[pk], env.pool.id_at(args, pk.to_u32()))
+                                pk = pk + 1u64
                             }
-                        },
-                        .None => {},
-                    }
-                }
-                let base_opt: Option<TypeId> = match env.payloads.opaque_bases.get_view(def.raw) {
-                    .Some(b) => Option.Some(b.to_owned()),
-                    .None => Option.None,
-                }
-                match base_opt {
-                    .Some(bt) => {
-                        let bty: TypeId = if subst.map.len() > 0u64 {
-                            substitute_ty(mut env.pool, bt, subst)
-                        } else {
-                            bt
                         }
-                        if !check_wire_ty_rec(mut env, bty, file, sp, ctx_label, mut seen_tys, mut seen_defs) { ok = false }
                     },
                     .None => {},
                 }
+            }
+            let base_opt: Option<TypeId> = match env.payloads.opaque_bases.get_view(def.raw) {
+                .Some(b) => Option.Some(b.to_owned()),
+                .None => Option.None,
+            }
+            match base_opt {
+                .Some(bt) => {
+                    let bty: TypeId = if subst.map.len() > 0u64 {
+                        substitute_ty(mut env.pool, bt, subst)
+                    } else {
+                        bt
+                    }
+                    if !check_wire_ty_rec(mut env, bty, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, depth + 1u32) { ok = false }
+                },
+                .None => {},
             }
             ok
         },
         _ => true,
     }
+}
+
+fn is_server_only_cap(env: TypeEnv, mod_idx: u32, cap_name: view str) -> bool {
+    if cap_name == "Async" || cap_name == "Write" || cap_name == "NonIdempotent" {
+        return false
+    }
+    let segs: Vec<str> = Vec.new()
+    let cur = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i <= cap_name.len() {
+        if i == cap_name.len() || cap_name.byte(i) == 46u8 {
+            if cur.len() > 0u64 {
+                segs.push(try { cur.to_str()? } catch { std.Malformed { .. } => "" })
+                cur = std.bytes.Bytes.new()
+            }
+        } else {
+            cur.push_byte(cap_name.byte(i))
+        }
+        i = i + 1u64
+    }
+    let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
+    if lk.found && lk.kind == DECL_KIND_CAP {
+        let cinfo: view CapInfo = env.caps[lk.idx.to_u64()]
+        return cinfo.has_realm && cinfo.realm == taut_syntax.Realm.Server
+    }
+    false
 }
 
 fn remote_fn_sig_mismatch(env: TypeEnv, stub_idx: u64, im_idx: u64) -> Option<str> {
@@ -555,13 +590,14 @@ fn remote_fn_sig_mismatch(env: TypeEnv, stub_idx: u64, im_idx: u64) -> Option<st
         }
         fk = fk + 1u64
     }
-    // Check `uses` capability parity (excluding implicit `"Async"` added on stubs).
-    let su_count: u64 = 0u64
+    // Check `uses` capability parity:
+    // - `stub_uses \ {"Async"}` must be a subset of `impl_uses`.
+    // - `impl_uses \ {"Async"}` may add strictly `in realm server` capabilities (e.g. `Db`),
+    //   but wire-visible effects (`Write`, `NonIdempotent`, shared/client caps) must be on the stub.
     let ui1: u64 = 0u64
     while ui1 < env.fns[stub_idx].uses_names.len() {
         let u: view str = env.fns[stub_idx].uses_names[ui1]
         if u != "Async" {
-            su_count = su_count + 1u64
             let found_u: bool = false
             let ui2: u64 = 0u64
             while ui2 < env.fns[im_idx].uses_names.len() {
@@ -574,14 +610,22 @@ fn remote_fn_sig_mismatch(env: TypeEnv, stub_idx: u64, im_idx: u64) -> Option<st
         }
         ui1 = ui1 + 1u64
     }
-    let iu_count: u64 = 0u64
+    let im_mod: u32 = env.fns[im_idx].mod_idx
     let ui3: u64 = 0u64
     while ui3 < env.fns[im_idx].uses_names.len() {
-        if env.fns[im_idx].uses_names[ui3] != "Async" { iu_count = iu_count + 1u64 }
+        let u: view str = env.fns[im_idx].uses_names[ui3]
+        if u != "Async" && !is_server_only_cap(env, im_mod, u) {
+            let found_s: bool = false
+            let ui4: u64 = 0u64
+            while ui4 < env.fns[stub_idx].uses_names.len() {
+                if env.fns[stub_idx].uses_names[ui4] == u { found_s = true; break }
+                ui4 = ui4 + 1u64
+            }
+            if !found_s {
+                return Option.Some("'uses' wire-visible capability '${u}' missing on shared stub")
+            }
+        }
         ui3 = ui3 + 1u64
-    }
-    if su_count != iu_count {
-        return Option.Some("'uses' capability set mismatch")
     }
     Option.None
 }
@@ -671,6 +715,7 @@ pub fn check_all_remote_contracts(mut env: TypeEnv) {
         let s_name: str = env.modules[smi].name.clone()
         let s_path: str = env.modules[smi].path.clone()
         let direct_shared: Vec<u64> = Vec.new()
+        let seen_shared: std.Set<u64> = std.Set.new()
         let imp_count: u64 = env.modules[smi].imports.len()
         let ii: u64 = 0u64
         while ii < imp_count {
@@ -678,7 +723,8 @@ pub fn check_all_remote_contracts(mut env: TypeEnv) {
             match env.mod_name_to_idx.get_view(imp_name.to_owned()) {
                 Option.Some(v) => {
                     let sh_mi: u64 = v.to_owned().to_u64()
-                    if env.modules[sh_mi].realm == taut_syntax.Realm.Shared {
+                    if env.modules[sh_mi].realm == taut_syntax.Realm.Shared && !seen_shared.contains(sh_mi) {
+                        let _ = seen_shared.insert(sh_mi)
                         direct_shared.push(sh_mi)
                         let _ = imported_shared_mods.insert(sh_mi)
                     }
