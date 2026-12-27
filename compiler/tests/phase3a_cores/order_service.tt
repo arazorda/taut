@@ -1,0 +1,108 @@
+module Order.Service
+level L3
+realm server
+import Core.Array
+import Core.Decimal
+
+-- Pure L3-verifiable domain core (bare `Proved` via `tautc verify --ci`).
+pub domain Units = Int in 0..=1_000_000
+pub domain Version = Int in 0..=1_000_000_000
+pub domain Price = Decimal53(2) in 0.00d..=100_000.00d
+
+pub struct InventoryRow {
+  stock: Units,
+  version: Version,
+}
+
+pub error OrderErr =
+  | OutOfStock
+  | StaleVersion
+
+pub cap OrderStore in realm server
+pub cap PricingFeed in realm server
+
+pub layer OrderLayer provides { OrderStore, PricingFeed } = {
+  OrderStore: 1,
+  PricingFeed: 1,
+}
+
+-- Pure L3 versioned compare-and-swap stock reservation.
+pub fn reserve_cas(row: InventoryRow, qty: Units, expected_version: Version) -> InventoryRow
+  fails OrderErr
+  requires qty > 0
+  requires row.version < Version.max
+  ensures match outcome {
+    Ok(next) => next.stock == row.stock - qty && next.version == row.version + 1,
+    Fail(OutOfStock) => row.stock < qty && row.version == expected_version,
+    Fail(StaleVersion) => row.version != expected_version,
+  }
+= {
+  if row.version != expected_version {
+    fail OrderErr.StaleVersion
+  }
+  if row.stock < qty {
+    fail OrderErr.OutOfStock
+  }
+  InventoryRow { stock: row.stock - qty, version: row.version + 1 }
+}
+
+-- Pure L3 bounded order line total.
+pub fn order_total(unit_price: Price, qty: Int) -> Decimal53(2)
+  requires unit_price >= 0.00d
+  requires unit_price <= 100.00d
+  requires qty >= 1
+  requires qty <= 1000
+  ensures match outcome {
+    Ok(total) => total >= 0.00d,
+    Fail(_) => false,
+  }
+= Decimal.mul_int(unit_price, qty)
+
+-- L1/L2 Async service layer: DI, structured concurrency, retry, and thenable safety.
+fn load_quote(unit_price: Price) -> Price uses { PricingFeed } = unit_price
+
+fn commit_marker() -> Int uses { OrderStore } = 1
+
+-- Thenable-safe record with a field literally named `then`.
+pub fn id_async_thenable(rec: { then: Int, id: Int, amount: Decimal53(2) }) -> { then: Int, id: Int, amount: Decimal53(2) }
+  uses { Async }
+= {
+  Scope.step_read("thenable:id", fn() => rec).await
+}
+
+pub fn fetch_item_with_retry(id: Int) -> Int uses { PricingFeed } = {
+  Schedule.retry(3, fn() => {
+    let q = load_quote(unit_price: 10.00d)
+    let _ = q
+    id + 1
+  })
+}
+
+pub fn process_orders(ids: Array(Int)) -> Int uses { Async, OrderStore, PricingFeed } = {
+  with_scope(fn(s) => {
+    Scope.on_abort(s, fn() => ())
+    Scope.sleep(10).await
+    let seq_res = Array.map_seq_async(ids, fn(id) => id * 2).await
+    let par_res = Array.map_par_async(seq_res, 2, fn(x) => fetch_item_with_retry(id: x)).await
+    let t1 = Scope.spawn(s, fn() => {
+      let _ = Scope.step_read("inv:sku1", fn() => 1).await
+      commit_marker()
+    })
+    let t2 = Scope.spawn(s, fn() => {
+      let _ = Scope.step_write("inv:sku1", fn() => 2).await
+      Array.len(par_res)
+    })
+    let base = Scope.timeout(500, fn() => t1.await + Task.join(t2).await).await
+    let safe_rec = id_async_thenable(rec: { then: 42, id: 1, amount: 12.50d }).await
+    base + safe_rec.then
+  }).await
+}
+
+pub fn run_order_service(ids: Array(Int)) -> Int uses { Async } = {
+  with_layer(OrderLayer, fn() => process_orders(ids: ids).await)
+}
+
+-- Negative test reference (rejected statically by `RetryNonIdempotent`):
+-- foreign npm "pay" as Pay
+-- foreign fn Pay.charge(amount: Int) -> Int idempotent false
+-- pub fn bad_retry() -> Int uses { NonIdempotent } = Schedule.retry(3, fn() => Pay.charge(10))

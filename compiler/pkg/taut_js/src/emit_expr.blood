@@ -77,6 +77,10 @@ pub struct JsEmitCtx {
     pub contract_helper_exports: Vec<str>,
     pub in_stmt_pos: bool,
     pub cur_expected_ty: taut_typecheck.TypeId,
+    pub in_async_fn: bool,
+    pub uses_async_runtime: bool,
+    pub sim_runtime_import: bool,
+    pub scope_ctx_alias_map: std.Map<str, str>,
 }
 
 // ============================================================================
@@ -209,8 +213,29 @@ pub fn mangle_js_field(name: view str) -> str {
     }
 }
 
+pub fn sanitize_js_sym(name: view str) -> str {
+    if !name.contains(".") {
+        return name.to_owned()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len() + 12u64)
+    out.push_str("_F$$")
+    let i: u64 = 0u64
+    while i < name.len() {
+        let b: u8 = name.byte(i)
+        if b == 95u8 { out.push_str("_U") }
+        else if b == 46u8 { out.push_str("_D") }
+        else { out.push_byte(b) }
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => name.to_owned() }
+}
+
 pub fn fn_raw_sym(mod_name: view str, fn_name: view str) -> str {
-    "_fn$$${mangle_mod_prefix(mod_name)}$$${fn_name}$$raw"
+    "_fn$$${mangle_mod_prefix(mod_name)}$$${sanitize_js_sym(fn_name)}$$raw"
+}
+
+pub fn layer_fn_sym(mod_name: view str, layer_name: view str) -> str {
+    "_layer$$${mangle_mod_prefix(mod_name)}$$${sanitize_js_sym(layer_name)}"
 }
 
 pub fn let_sym(mod_name: view str, let_name: view str) -> str {
@@ -328,6 +353,307 @@ pub fn JsEmitCtx.new(
         contract_helper_exports: Vec.new(),
         in_stmt_pos: false,
         cur_expected_ty: js_no_type(),
+        in_async_fn: false,
+        uses_async_runtime: false,
+        sim_runtime_import: false,
+        scope_ctx_alias_map: std.Map.new(),
+    }
+}
+
+pub fn uses_has_async(uses: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < uses.len() {
+        if uses[i] == "Async" { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn fn_info_is_async(f: view taut_typecheck.FnInfo) -> bool {
+    uses_has_async(f.uses_names.view_of())
+}
+
+pub fn is_task_ty(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE { return false }
+    let rep = unwrap_rep_ty(env, ty)
+    match env.pool.kind(rep) {
+        taut_typecheck.TypeKind.Task { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn is_foreign_opaque_ty(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, depth: u32) -> bool {
+    if depth > 16u32 || ty.raw == taut_typecheck.NO_TYPE { return false }
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Opaque { def, .. } => match env.opaque_by_def.get_view(def.raw) {
+            .Some(oi) => {
+                let oi_u = oi.to_owned().to_u64()
+                if oi_u < env.opaques.len() {
+                    if env.opaques[oi_u].is_foreign { return true }
+                    return is_foreign_opaque_ty(env, env.opaques[oi_u].base_ty, depth + 1u32)
+                }
+                false
+            }
+            .None => false,
+        },
+        taut_typecheck.TypeKind.Domain { def, .. } => match env.domain_by_def.get_view(def.raw) {
+            .Some(di) => is_foreign_opaque_ty(env, env.domains[di.to_owned().to_u64()].base_ty, depth + 1u32),
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+pub fn parse_duration_ms(s: view str) -> u64 {
+    let digits: std.bytes.Bytes = std.bytes.Bytes.new()
+    let unit: std.bytes.Bytes = std.bytes.Bytes.new()
+    let in_unit: bool = false
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch: u8 = s.byte(i)
+        if ch == 95u8 { // '_'
+            i = i + 1u64
+            continue
+        }
+        if !in_unit && ch >= 48u8 && ch <= 57u8 {
+            digits.push_byte(ch)
+        } else {
+            in_unit = true
+            unit.push_byte(ch)
+        }
+        i = i + 1u64
+    }
+    let val: u64 = 0u64
+    let db: [u8] = digits.view_of()
+    let di: u64 = 0u64
+    while di < db.len() {
+        val = val * 10u64 + (db[di] - 48u8).to_u64()
+        di = di + 1u64
+    }
+    let us: str = try { std.bytes.Bytes.into_str(move unit)? } catch { _ => "ms" }
+    match us {
+        "h" | "hour" | "hours" => val * 3600000u64,
+        "m" | "min" | "minute" | "minutes" => val * 60000u64,
+        "s" | "sec" | "second" | "seconds" => val * 1000u64,
+        _ => val,
+    }
+}
+
+fn foreign_fn_decl_is_async(ast: taut_syntax.Ast, ff: view taut_syntax.ForeignFnDecl) -> bool {
+    let ui: u32 = 0u32
+    while ui < ff.uses.len {
+        let up = ast.id_pool[(ff.uses.start + ui).to_u64()]
+        if taut_syntax.Ast.path_str(ast, up) == "Async" { return true }
+        ui = ui + 1u32
+    }
+    let ci: u32 = 0u32
+    while ci < ff.clauses.len {
+        let fc: view taut_syntax.ForeignClause = ast.foreign_clauses[(ff.clauses.start + ci).to_u64()]
+        if ast.idents[fc.name.to_u64()].name == "via" {
+            let vn = ast.exprs[fc.value.to_u64()]
+            match vn.kind {
+                taut_syntax.ExprKind.Var { name } => {
+                    if ast.idents[name.to_u64()].name == "Promise" { return true }
+                }
+                _ => {}
+            }
+        }
+        ci = ci + 1u32
+    }
+    false
+}
+
+fn expr_is_async_builtin_call(ast: taut_syntax.Ast, expr_id: u32) -> bool {
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() { return false }
+    let eid = unwrap_paren_expr(ast, expr_id)
+    match ast.exprs[eid.to_u64()].kind {
+        taut_syntax.ExprKind.Call { callee, .. } => {
+            let ec = unwrap_paren_expr(ast, callee)
+            match ast.exprs[ec.to_u64()].kind {
+                taut_syntax.ExprKind.Var { name } => {
+                    let nm = ast.idents[name.to_u64()].name
+                    nm == "with_scope"
+                }
+                _ => match field_chain_parts(ast, ec) {
+                    .Some((pre, fn_name)) => {
+                        let ns: view str = if pre.starts_with("Core.") { pre[5u64..] } else { pre }
+                        (ns == "Scope" && (fn_name == "sleep" || fn_name == "timeout" || fn_name == "step_read" || fn_name == "step_write"))
+                            || (ns == "Array" && (fn_name == "map_seq_async" || fn_name == "map_par_async"))
+                            || (ns == "Schedule" && fn_name == "retry")
+                    }
+                    .None => false,
+                },
+            }
+        }
+        _ => false,
+    }
+}
+
+pub fn expr_uses_async(ast: taut_syntax.Ast, expr_id: u32) -> bool {
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() { return false }
+    match ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.Await { .. } => true,
+        taut_syntax.ExprKind.Paren { inner } => expr_uses_async(ast, inner),
+        taut_syntax.ExprKind.Assume { body, .. } => expr_uses_async(ast, body),
+        taut_syntax.ExprKind.TryProp { target } => expr_uses_async(ast, target),
+        taut_syntax.ExprKind.Fail { error } => expr_uses_async(ast, error),
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            if expr_is_async_builtin_call(ast, expr_id) { return true }
+            if expr_uses_async(ast, callee) { return true }
+            if trailing_block != taut_syntax.NO_ID && expr_uses_async(ast, trailing_block) { return true }
+            let i: u32 = 0u32
+            while i < args.len {
+                if expr_uses_async(ast, ast.call_args[(args.start + i).to_u64()].value) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.Pipe { left, right } => expr_uses_async(ast, left) || expr_uses_async(ast, right),
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let i: u32 = 0u32
+            while i < stmts.len {
+                match ast.stmts[(stmts.start + i).to_u64()].kind {
+                    taut_syntax.StmtKind.Let { value, .. } => if expr_uses_async(ast, value) { return true },
+                    taut_syntax.StmtKind.Expr { expr } => if expr_uses_async(ast, expr) { return true },
+                }
+                i = i + 1u32
+            }
+            expr_uses_async(ast, tail)
+        }
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            expr_uses_async(ast, cond) || expr_uses_async(ast, then_blk) || expr_uses_async(ast, else_expr)
+        }
+        taut_syntax.ExprKind.Match { scrutinee, arms } => {
+            if expr_uses_async(ast, scrutinee) { return true }
+            let i: u32 = 0u32
+            while i < arms.len {
+                let arm = ast.match_arms[(arms.start + i).to_u64()]
+                if expr_uses_async(ast, arm.body) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.Lambda { body, .. } => expr_uses_async(ast, body),
+        taut_syntax.ExprKind.Binary { left, right, .. } => expr_uses_async(ast, left) || expr_uses_async(ast, right),
+        taut_syntax.ExprKind.Unary { operand, .. } => expr_uses_async(ast, operand),
+        taut_syntax.ExprKind.Tuple { elems } | taut_syntax.ExprKind.Array { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if expr_uses_async(ast, ast.id_pool[(elems.start + i).to_u64()]) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.RecordLit { spread, fields } => {
+            if expr_uses_async(ast, spread) { return true }
+            let i: u32 = 0u32
+            while i < fields.len {
+                if expr_uses_async(ast, ast.field_inits[(fields.start + i).to_u64()].value) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.StructLit { spread, fields, .. } => {
+            if expr_uses_async(ast, spread) { return true }
+            let i: u32 = 0u32
+            while i < fields.len {
+                if expr_uses_async(ast, ast.field_inits[(fields.start + i).to_u64()].value) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.Field { target, .. } | taut_syntax.ExprKind.TupleIndex { target, .. } => expr_uses_async(ast, target),
+        taut_syntax.ExprKind.Index { target, index } => expr_uses_async(ast, target) || expr_uses_async(ast, index),
+        taut_syntax.ExprKind.For { iter, body, .. } => expr_uses_async(ast, iter) || expr_uses_async(ast, body),
+        taut_syntax.ExprKind.TryCatch { body, arms } => {
+            if expr_uses_async(ast, body) { return true }
+            let i: u32 = 0u32
+            while i < arms.len {
+                let arm = ast.match_arms[(arms.start + i).to_u64()]
+                if expr_uses_async(ast, arm.body) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn emit_phase3a_cb(
+    mut ctx: JsEmitCtx,
+    cb_id: u32,
+    shadow_ctx_from_first: bool,
+    shadow_ctx_self: bool,
+    is_map_worker: bool,
+    force_async: bool,
+) {
+    ctx.uses_async_runtime = true
+    let ucb = unwrap_paren_expr(ctx.ast, cb_id)
+    match ctx.ast.exprs[ucb.to_u64()].kind {
+        taut_syntax.ExprKind.Lambda { params, body, .. } => {
+            let saved_p = clone_bytes(ctx.pending_stmts)
+            ctx.pending_stmts = std.bytes.Bytes.new()
+            let saved_async = ctx.in_async_fn
+            let saved_loop = ctx.loop_active
+            ctx.in_async_fn = true
+            ctx.loop_active = false
+            ctx.push_scope()
+            let _ = force_async
+            ctx.out.push_str("async (")
+            let first_js_nm: str = ""
+            let i: u32 = 0u32
+            while i < params.len {
+                if i > 0u32 { ctx.out.push_str(", ") }
+                let lp = ctx.ast.lambda_params[(params.start + i).to_u64()]
+                let nm = ctx.ast.idents[lp.name.to_u64()].name
+                let js_nm = if nm == "_" { ctx.fresh_unused() } else { mangle_js_ident(nm) }
+                if i == 0u32 { first_js_nm = js_nm.clone() }
+                ctx.out.push_str(js_nm)
+                ctx.bind_local(nm, js_nm, js_no_type(), false)
+                i = i + 1u32
+            }
+            if is_map_worker {
+                if params.len == 0u32 {
+                    ctx.out.push_str("_x, _i, _ctx")
+                } else if params.len == 1u32 {
+                    ctx.out.push_str(", _i, _ctx")
+                } else if params.len == 2u32 {
+                    ctx.out.push_str(", _ctx")
+                }
+            } else if shadow_ctx_self && params.len == 0u32 {
+                ctx.out.push_str("_ctx")
+            }
+            ctx.out.push_str(") => {\n")
+            ctx.indent = ctx.indent + 1u32
+            if shadow_ctx_from_first && first_js_nm.len() > 0u64 && first_js_nm != "_ctx" {
+                ctx.writeln("const _ctx = ${first_js_nm};")
+            }
+            emit_block_as_body(mut ctx, body, true)
+            ctx.indent = ctx.indent - 1u32
+            ctx.write_indent()
+            ctx.out.push_byte(125u8)
+            ctx.pop_scope()
+            ctx.in_async_fn = saved_async
+            ctx.loop_active = saved_loop
+            ctx.pending_stmts = move saved_p
+        }
+        _ => {
+            if is_map_worker {
+                ctx.out.push_str("async (_x, _i, _ctx) => await (")
+                emit_expr_js(mut ctx, cb_id)
+                ctx.out.push_str(")(_x)")
+            } else if shadow_ctx_from_first {
+                ctx.out.push_str("async (_ctx) => await (")
+                emit_expr_js(mut ctx, cb_id)
+                ctx.out.push_str(")(_ctx)")
+            } else if shadow_ctx_self {
+                ctx.out.push_str("async (_ctx) => await (")
+                emit_expr_js(mut ctx, cb_id)
+                ctx.out.push_str(")()")
+            } else {
+                emit_expr_js(mut ctx, cb_id)
+            }
+        }
     }
 }
 
@@ -4200,7 +4526,13 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
                             }
                             let f = ctx.type_env.fns[fi.to_u64()]
                             let mn: str = mod_name_of_idx(ctx.type_env, f.mod_idx).to_owned()
-                            ctx.out.push_str(qualify_mod_sym(ctx, f.mod_idx, fn_raw_sym(mn, f.name)))
+                            let fsym = qualify_mod_sym(ctx, f.mod_idx, fn_raw_sym(mn, f.name))
+                            if fn_info_is_async(f) {
+                                ctx.uses_async_runtime = true
+                                ctx.out.push_str("((..._aa) => ${fsym}(_ctx, ..._aa))")
+                            } else {
+                                ctx.out.push_str(fsym)
+                            }
                             return
                         }
                         .None => {}
@@ -4301,7 +4633,13 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
                     }
                     let f = ctx.type_env.fns[fi.to_u64()]
                     let mn: str = mod_name_of_idx(ctx.type_env, f.mod_idx).to_owned()
-                    ctx.out.push_str(qualify_mod_sym(ctx, f.mod_idx, fn_raw_sym(mn, f.name)))
+                    let fsym = qualify_mod_sym(ctx, f.mod_idx, fn_raw_sym(mn, f.name))
+                    if fn_info_is_async(f) {
+                        ctx.uses_async_runtime = true
+                        ctx.out.push_str("((..._aa) => ${fsym}(_ctx, ..._aa))")
+                    } else {
+                        ctx.out.push_str(fsym)
+                    }
                     return
                 }
                 .None => {}
@@ -6391,7 +6729,13 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
                                 }
                                 let f = ctx.type_env.fns[fi.to_u64()]
                                 let mn: str = mod_name_of_idx(ctx.type_env, f.mod_idx).to_owned()
-                                ctx.out.push_str(qualify_mod_sym(ctx, f.mod_idx, fn_raw_sym(mn, f.name)))
+                                let fsym = qualify_mod_sym(ctx, f.mod_idx, fn_raw_sym(mn, f.name))
+                                if fn_info_is_async(f) {
+                                    ctx.uses_async_runtime = true
+                                    ctx.out.push_str("((..._aa) => ${fsym}(_ctx, ..._aa))")
+                                } else {
+                                    ctx.out.push_str(fsym)
+                                }
                                 return
                             }
                             .None => {}
@@ -6463,9 +6807,33 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
             }
         }
         taut_syntax.ExprKind.Await { target } => {
-            ctx.out.push_str("(await ")
-            emit_expr_js(mut ctx, target)
-            ctx.out.push_byte(41u8)
+            ctx.uses_async_runtime = true
+            let saved_sit_a = ctx.suppress_implicit_try
+            ctx.suppress_implicit_try = true
+            let already_sched = expr_is_async_builtin_call(ctx.ast, target)
+            let is_task_val = is_task_ty(ctx.type_env, ctx.expr_ty(target))
+            let aw_js: str = if already_sched {
+                let inner = capture_expr_js(mut ctx, target)
+                "(await ${inner})"
+            } else if is_task_val {
+                let inner = capture_expr_js(mut ctx, target)
+                "(await _ctx.step(() => (${inner}).join()))"
+            } else {
+                let inner = capture_expr_js(mut ctx, target)
+                "(await _ctx.step(() => ${inner}))"
+            }
+            ctx.suppress_implicit_try = saved_sit_a
+            let may_fail_a: bool = ctx.in_try_body && !cur_suppress_itry && match ctx.ast.exprs[unwrap_paren_expr(ctx.ast, target).to_u64()].kind {
+                taut_syntax.ExprKind.Call { callee, .. } => is_callee_fallible_js(ctx, callee),
+                _ => false,
+            }
+            if may_fail_a {
+                let tmp = ctx.fresh_tmp()
+                ctx.pending_stmts.push_str("const ${tmp} = ${aw_js};\nif (${tmp} instanceof _Fail) return ${tmp};\n")
+                ctx.out.push_str(tmp)
+            } else {
+                ctx.out.push_str(aw_js)
+            }
         }
         taut_syntax.ExprKind.TryProp { target } => {
             let saved_sit = ctx.suppress_implicit_try
@@ -11117,8 +11485,53 @@ fn emit_call_js(
     if eff_callee != taut_syntax.NO_ID && eff_callee.to_u64() < ctx.ast.exprs.len() {
         match ctx.ast.exprs[eff_callee.to_u64()].kind {
             taut_syntax.ExprKind.Var { name } => {
-                if ctx.ast.idents[name.to_u64()].name == "use_lemma" {
+                let unm = ctx.ast.idents[name.to_u64()].name
+                if unm == "use_lemma" {
                     ctx.out.push_str("undefined")
+                    return
+                }
+                if unm == "with_scope" && args.len == 1u32 {
+                    ctx.uses_async_runtime = true
+                    let cb_arg = ctx.ast.call_args[args.start.to_u64()].value
+                    ctx.out.push_str("_ctx.withScope(")
+                    emit_phase3a_cb(mut ctx, cb_arg, true, false, false, true)
+                    ctx.out.push_byte(41u8)
+                    return
+                }
+                if unm == "with_layer" && args.len == 2u32 {
+                    let l_arg = ctx.ast.call_args[args.start.to_u64()].value
+                    let cb_arg = ctx.ast.call_args[(args.start + 1u32).to_u64()].value
+                    let l_expr = unwrap_paren_expr(ctx.ast, l_arg)
+                    let l_sym: str = match ctx.ast.exprs[l_expr.to_u64()].kind {
+                        taut_syntax.ExprKind.Var { name: ln } => layer_fn_sym(ctx.mod_name, ctx.ast.idents[ln.to_u64()].name),
+                        taut_syntax.ExprKind.PathExpr { path: lp } => {
+                            let (lpre, llast) = path_parts(ctx.ast, lp)
+                            if lpre.is_empty() {
+                                layer_fn_sym(ctx.mod_name, llast)
+                            } else {
+                                "_M$$${mangle_mod_prefix(lpre)}.${layer_fn_sym(lpre, llast)}"
+                            }
+                        }
+                        _ => "",
+                    }
+                    if ctx.in_async_fn {
+                        ctx.uses_async_runtime = true
+                        ctx.out.push_str("(await (async () => { ")
+                        if l_sym.len() > 0u64 {
+                            ctx.out.push_str("await ${l_sym}(_ctx); ")
+                        }
+                        ctx.out.push_str("return await (")
+                        emit_phase3a_cb(mut ctx, cb_arg, false, false, false, true)
+                        ctx.out.push_str(")(); })())")
+                    } else {
+                        ctx.out.push_str("(() => { ")
+                        if l_sym.len() > 0u64 {
+                            ctx.out.push_str("${l_sym}(null); ")
+                        }
+                        ctx.out.push_str("return (")
+                        emit_expr_js(mut ctx, cb_arg)
+                        ctx.out.push_str(")(); })()")
+                    }
                     return
                 }
             }
@@ -11685,7 +12098,11 @@ fn emit_call_js(
                             return
                         }
                         let fn_sym = qualify_mod_sym(ctx, f.mod_idx, fn_raw_sym(mn, f.name))
-                        if f_tps.len() > 0u64 {
+                        if fn_info_is_async(f) {
+                            ctx.uses_async_runtime = true
+                            let apfx: str = if arg_ids.len() > 0u64 { "${fn_sym}(_ctx, " } else { "${fn_sym}(_ctx" }
+                            emit_call_cbv_inplace(mut ctx, apfx, arg_ids.view_of(), f_ptys.view_of(), ")")
+                        } else if f_tps.len() > 0u64 {
                             emit_generic_fn_call_cbv_eq(mut ctx, "${fn_sym}(", arg_ids.view_of(), f_ptys.view_of(), f_ptys_raw.view_of(), f_rty, pipe_left, ")")
                         } else {
                             emit_call_cbv_inplace(mut ctx, "${fn_sym}(", arg_ids.view_of(), f_ptys.view_of(), ")")
@@ -11936,7 +12353,11 @@ fn emit_call_js(
                     return
                 }
                 let fn_sym = qualify_mod_sym(ctx, f.mod_idx, fn_raw_sym(mn, f.name))
-                if f_tps.len() > 0u64 {
+                if fn_info_is_async(f) {
+                    ctx.uses_async_runtime = true
+                    let apfx: str = if arg_ids.len() > 0u64 { "${fn_sym}(_ctx, " } else { "${fn_sym}(_ctx" }
+                    emit_call_cbv_inplace(mut ctx, apfx, arg_ids.view_of(), f_ptys.view_of(), ")")
+                } else if f_tps.len() > 0u64 {
                     emit_generic_fn_call_cbv_eq(mut ctx, "${fn_sym}(", arg_ids.view_of(), f_ptys.view_of(), f_ptys_raw.view_of(), f_rty, pipe_left, ")")
                 } else {
                     emit_call_cbv_inplace(mut ctx, "${fn_sym}(", arg_ids.view_of(), f_ptys.view_of(), ")")
@@ -12383,7 +12804,90 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
         emit_expr_js(mut ctx, arg_ids[0])
         return true
     }
+    // Phase 3A structured concurrency (`Scope.*`, `Task.join`, `Schedule.retry`).
+    if mod_ns == "Scope" {
+        ctx.uses_async_runtime = true
+        if fn_name == "spawn" && arg_ids.len() == 2u64 {
+            ctx.out.push_str("_ctx.spawn(")
+            emit_expr_js(mut ctx, arg_ids[0])
+            ctx.out.push_str(", ")
+            emit_phase3a_cb(mut ctx, arg_ids[1], false, true, false, true)
+            ctx.out.push_byte(41u8)
+            return true
+        }
+        if fn_name == "on_abort" && arg_ids.len() == 2u64 {
+            emit_expr_js(mut ctx, arg_ids[0])
+            ctx.out.push_str(".onAbort(")
+            emit_phase3a_cb(mut ctx, arg_ids[1], false, false, false, false)
+            ctx.out.push_byte(41u8)
+            return true
+        }
+        if fn_name == "sleep" && arg_ids.len() == 1u64 {
+            ctx.out.push_str("_ctx.sleep(")
+            emit_expr_js(mut ctx, arg_ids[0])
+            ctx.out.push_byte(41u8)
+            return true
+        }
+        if fn_name == "timeout" && arg_ids.len() == 2u64 {
+            ctx.out.push_str("_ctx.timeout(")
+            emit_expr_js(mut ctx, arg_ids[0])
+            ctx.out.push_str(", ")
+            emit_phase3a_cb(mut ctx, arg_ids[1], false, true, false, true)
+            ctx.out.push_byte(41u8)
+            return true
+        }
+        if (fn_name == "step_read" || fn_name == "step_write") && arg_ids.len() == 2u64 {
+            let kind_s: view str = if fn_name == "step_write" { "write" } else { "read" }
+            ctx.out.push_str("_ctx.step({ op: \"${kind_s}\", kind: \"${kind_s}\", key: ")
+            emit_expr_js(mut ctx, arg_ids[0])
+            ctx.out.push_str(" }, ")
+            emit_phase3a_cb(mut ctx, arg_ids[1], false, false, false, false)
+            ctx.out.push_byte(41u8)
+            return true
+        }
+    }
+    if mod_ns == "Task" && fn_name == "join" && arg_ids.len() == 1u64 {
+        ctx.uses_async_runtime = true
+        ctx.out.push_str("(")
+        emit_expr_js(mut ctx, arg_ids[0])
+        ctx.out.push_str(").join()")
+        return true
+    }
+    if mod_ns == "Schedule" && fn_name == "retry" && (arg_ids.len() == 1u64 || arg_ids.len() == 2u64) {
+        ctx.uses_async_runtime = true
+        ctx.out.push_str("_ctx.scheduleRetry(")
+        if arg_ids.len() == 2u64 {
+            emit_expr_js(mut ctx, arg_ids[0])
+            ctx.out.push_str(", ")
+            emit_phase3a_cb(mut ctx, arg_ids[1], false, false, false, true)
+        } else {
+            ctx.out.push_str("{}, ")
+            emit_phase3a_cb(mut ctx, arg_ids[0], false, false, false, true)
+        }
+        ctx.out.push_byte(41u8)
+        return true
+    }
     if mod_ns == "Array" {
+        if fn_name == "map_seq_async" && arg_ids.len() == 2u64 {
+            ctx.uses_async_runtime = true
+            ctx.out.push_str("_ctx.mapSeqAsync(")
+            emit_expr_js(mut ctx, arg_ids[0])
+            ctx.out.push_str(", ")
+            emit_phase3a_cb(mut ctx, arg_ids[1], false, false, true, true)
+            ctx.out.push_byte(41u8)
+            return true
+        }
+        if fn_name == "map_par_async" && arg_ids.len() == 3u64 {
+            ctx.uses_async_runtime = true
+            ctx.out.push_str("_ctx.mapParAsync(")
+            emit_expr_js(mut ctx, arg_ids[0])
+            ctx.out.push_str(", ")
+            emit_expr_js(mut ctx, arg_ids[1])
+            ctx.out.push_str(", ")
+            emit_phase3a_cb(mut ctx, arg_ids[2], false, false, true, true)
+            ctx.out.push_byte(41u8)
+            return true
+        }
         if fn_name == "len" && arg_ids.len() == 1u64 {
             ctx.out.push_str("_arrLen("); emit_expr_js(mut ctx, arg_ids[0]); ctx.out.push_byte(41u8); return true
         }

@@ -11,6 +11,28 @@ namespace taut_audit
 //   `fp_exports`, `fp_deps_exports`, `COMPILER_CACHE_VERSION`, `qualified_name`).
 //   Impure tests are NEVER cached and always re-execute!
 
+pub struct SimTestOptions {
+    pub enabled: bool,
+    pub dpor: bool,
+    pub shrink: bool,
+    pub seed: u64,
+    pub max_schedules: u64,
+    pub inject_faults: bool,
+    pub runtime: str,
+}
+
+pub fn SimTestOptions.default() -> SimTestOptions {
+    SimTestOptions {
+        enabled: false,
+        dpor: true,
+        shrink: true,
+        seed: 0u64,
+        max_schedules: 64u64,
+        inject_faults: false,
+        runtime: "bun",
+    }
+}
+
 pub struct TestCaseResult {
     pub module_name: str,
     pub fn_name: str,
@@ -20,6 +42,10 @@ pub struct TestCaseResult {
     pub ok: bool,
     pub status: str,
     pub message: str,
+    pub schedules_explored: u64,
+    pub original_switches: u64,
+    pub shrunk_switches: u64,
+    pub trace_json: str,
 }
 
 pub struct TestSuiteResult {
@@ -462,6 +488,10 @@ pub fn run_project_tests(
                                         ok: ok_b,
                                         status: st_s.clone(),
                                         message: msg_s.clone(),
+                                        schedules_explored: 0u64,
+                                        original_switches: 0u64,
+                                        shrunk_switches: 0u64,
+                                        trace_json: "",
                                     })
                                     di = di + 1u64
                                     continue
@@ -489,6 +519,10 @@ pub fn run_project_tests(
                                         ok: eff_ok,
                                         status: if eff_ok { st_s } else { "fail" },
                                         message: msg_s,
+                                        schedules_explored: 0u64,
+                                        original_switches: 0u64,
+                                        shrunk_switches: 0u64,
+                                        trace_json: "",
                                     })
                                     di = di + 1u64
                                     continue
@@ -517,6 +551,10 @@ pub fn run_project_tests(
                             ok: eff_ok,
                             status: if eff_ok { st_s } else { "fail" },
                             message: msg_s,
+                            schedules_explored: 0u64,
+                            original_switches: 0u64,
+                            shrunk_switches: 0u64,
+                            trace_json: "",
                         })
                     }
                 },
@@ -529,6 +567,658 @@ pub fn run_project_tests(
 
     if cache_enabled && cache_out.len() > 0u64 {
         save_test_cache(cache_dir, cache_path, cache_out)?
+    }
+
+    TestSuiteResult {
+        ok: failed == 0u32,
+        total: passed + failed,
+        passed,
+        failed,
+        cache_hits,
+        cache_misses,
+        results,
+        diagnostics: Vec.new(),
+    }
+}
+
+fn compute_sim_test_dag_key(
+    qualified: view str,
+    transitive_fp_ast: [u8; 32],
+    opts: SimTestOptions,
+) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("tautc-sim-test-v1:")
+    buf.push_str(taut_cache.COMPILER_CACHE_VERSION)
+    buf.push_byte(0u8)
+    buf.push_str(qualified)
+    buf.push_byte(0u8)
+    buf.push_bytes(transitive_fp_ast)
+    buf.push_str("|s=")
+    buf.push_u64(opts.seed)
+    buf.push_str("|m=")
+    buf.push_u64(opts.max_schedules)
+    buf.push_str("|d=")
+    buf.push_str(if opts.dpor { "1" } else { "0" })
+    buf.push_str("|k=")
+    buf.push_str(if opts.shrink { "1" } else { "0" })
+    buf.push_str("|f=")
+    buf.push_str(if opts.inject_faults { "1" } else { "0" })
+    buf.push_str("|r=")
+    buf.push_str(opts.runtime)
+    let digest: [u8; 32] = taut_base.blake3_bytes(buf.view_of())
+    try { taut_base.hex32(digest)? } catch { std.Malformed { .. } => qualified.to_owned() }
+}
+
+fn extract_json_u64_field(json: view str, key: view str) -> u64 {
+    let pat: str = "\"${key}\":"
+    let jb: [u8] = json
+    let pb: [u8] = pat
+    if pb.len() > jb.len() { return 0u64 }
+    let limit: u64 = jb.len() - pb.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let j: u64 = 0u64
+        let matched: bool = true
+        while j < pb.len() {
+            if jb[i + j] != pb[j] { matched = false; break }
+            j = j + 1u64
+        }
+        if matched {
+            let p: u64 = i + pb.len()
+            let acc: u64 = 0u64
+            while p < jb.len() && jb[p] >= 48u8 && jb[p] <= 57u8 {
+                acc = acc * 10u64 + (jb[p] - 48u8).to_u64()
+                p = p + 1u64
+            }
+            return acc
+        }
+        i = i + 1u64
+    }
+    0u64
+}
+
+fn extract_json_bool_field(json: view str, key: view str) -> bool {
+    str_contains(json, "\"${key}\":true")
+}
+
+fn extract_json_raw_field(json: view str, key: view str) -> str {
+    let pat: str = "\"${key}\":"
+    let jb: [u8] = json
+    let pb: [u8] = pat
+    if pb.len() > jb.len() { return "" }
+    let limit: u64 = jb.len() - pb.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let j: u64 = 0u64
+        let matched: bool = true
+        while j < pb.len() {
+            if jb[i + j] != pb[j] { matched = false; break }
+            j = j + 1u64
+        }
+        if matched {
+            let p: u64 = i + pb.len()
+            if p >= jb.len() { return "" }
+            if jb[p] == 91u8 {
+                let start: u64 = p
+                let depth: i64 = 0i64
+                let in_str: bool = false
+                let esc: bool = false
+                while p < jb.len() {
+                    let ch: u8 = jb[p]
+                    if in_str {
+                        if esc { esc = false }
+                        else if ch == 92u8 { esc = true }
+                        else if ch == 34u8 { in_str = false }
+                    } else {
+                        if ch == 34u8 { in_str = true }
+                        else if ch == 91u8 { depth = depth + 1i64 }
+                        else if ch == 93u8 {
+                            depth = depth - 1i64
+                            if depth == 0i64 {
+                                return json[start..(p + 1u64)]
+                            }
+                        }
+                    }
+                    p = p + 1u64
+                }
+            }
+            return ""
+        }
+        i = i + 1u64
+    }
+    ""
+}
+
+fn write_sim_bytes(path: view str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path.to_owned(), data)?
+}
+
+fn parse_u64_simple(s: view str) -> u64 {
+    let b: [u8] = s
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 {
+        acc = acc * 10u64 + (b[i] - 48u8).to_u64()
+        i = i + 1u64
+    }
+    acc
+}
+
+// Line format: `<key>\t<1|0>\t<status>\t<scheds>\t<orig_sw>\t<shrunk_sw>\t<message>\t<trace_json>`
+fn load_sim_test_cache(path: view str) -> std.Map<str, (bool, str, u64, u64, u64, str, str)> needs { std.sys.Fs } {
+    let map: std.Map<str, (bool, str, u64, u64, u64, str, str)> = std.Map.new()
+    let raw: str = try {
+        std.sys.Fs.read_text(path.to_owned())?
+    } catch {
+        std.sys.IoError { .. } => return map,
+        std.Malformed { .. } => return map,
+    }
+    let b: [u8] = raw
+    let line_s: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos <= b.len() {
+        if pos == b.len() || b[pos] == 10u8 {
+            if pos > line_s {
+                let line: view str = raw[line_s..pos]
+                let lb: [u8] = line
+                let ts: Vec<u64> = Vec.new()
+                let k: u64 = 0u64
+                while k < lb.len() && ts.len() < 7u64 {
+                    if lb[k] == 9u8 { ts.push(k) }
+                    k = k + 1u64
+                }
+                if ts.len() == 7u64 {
+                    let key_s: str = line[0u64..ts[0u64]].clone()
+                    let ok_b: bool = line[(ts[0u64] + 1u64)..ts[1u64]] == "1"
+                    let st_s: str = line[(ts[1u64] + 1u64)..ts[2u64]].clone()
+                    let scheds: u64 = parse_u64_simple(line[(ts[2u64] + 1u64)..ts[3u64]])
+                    let orig_sw: u64 = parse_u64_simple(line[(ts[3u64] + 1u64)..ts[4u64]])
+                    let shrunk_sw: u64 = parse_u64_simple(line[(ts[4u64] + 1u64)..ts[5u64]])
+                    let msg_s: str = line[(ts[5u64] + 1u64)..ts[6u64]].clone()
+                    let trace_s: str = line[(ts[6u64] + 1u64)..line.len()].clone()
+                    map.insert(key_s, (ok_b, st_s, scheds, orig_sw, shrunk_sw, msg_s, trace_s))
+                }
+            }
+            line_s = pos + 1u64
+        }
+        pos = pos + 1u64
+    }
+    map
+}
+
+fn save_sim_test_cache(
+    cache_dir: view str,
+    cache_path: view str,
+    entries: view Vec<(str, bool, str, u64, u64, u64, str, str)>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cache_dir.to_owned())?
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let (k, ok_b, st_s, scheds, orig_sw, shrunk_sw, msg_s, trace_s) = entries[i]
+        out.push_str(k)
+        out.push_byte(9u8)
+        out.push_str(if ok_b { "1" } else { "0" })
+        out.push_byte(9u8)
+        out.push_str(sanitize_tab_nl(st_s))
+        out.push_byte(9u8)
+        out.push_u64(scheds)
+        out.push_byte(9u8)
+        out.push_u64(orig_sw)
+        out.push_byte(9u8)
+        out.push_u64(shrunk_sw)
+        out.push_byte(9u8)
+        out.push_str(sanitize_tab_nl(msg_s))
+        out.push_byte(9u8)
+        out.push_str(sanitize_tab_nl(trace_s))
+        out.push_byte(10u8)
+        i = i + 1u64
+    }
+    std.sys.Fs.write_atomic(cache_path.to_owned(), out.view_of())?
+}
+
+fn cleanup_sim_temp_dir(tmp_dir: view str, written_files: view Vec<str>) needs { std.sys.Fs, std.sys.Process } {
+    let i: u64 = written_files.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let _ = try { std.sys.Fs.remove(written_files[i].clone())? } catch { std.sys.IoError { .. } => () }
+    }
+    if tmp_dir.starts_with("/tmp/taut_sim_s") {
+        let rm = std.sys.command("/bin/rm")
+        std.sys.arg(mut rm, "-rf")
+        std.sys.arg(mut rm, tmp_dir.to_owned())
+        let _ = try { std.sys.Process.run_status(rm)? } catch { std.sys.IoError { .. } => return }
+    }
+}
+
+pub fn run_project_sim_tests(
+    root: view str,
+    cache_dir: view str,
+    cache_enabled: bool,
+    opts: SimTestOptions,
+) -> TestSuiteResult needs { std.sys.Host } fails { std.sys.IoError } {
+    let (paths, contents, load_diags) = load_project_files(root)?
+    if load_diags.len() > 0u64 {
+        return TestSuiteResult {
+            ok: false,
+            total: 0u32,
+            passed: 0u32,
+            failed: 0u32,
+            cache_hits: 0u32,
+            cache_misses: 0u32,
+            results: Vec.new(),
+            diagnostics: load_diags,
+        }
+    }
+
+    let p_copy: Vec<str> = clone_str_vec(paths)
+    let c_copy: Vec<str> = clone_str_vec(contents)
+    let tc = taut_typecheck.check_files(p_copy, c_copy)
+    if tc.env.diagnostics.len() > 0u64 {
+        return TestSuiteResult {
+            ok: false,
+            total: 0u32,
+            passed: 0u32,
+            failed: 0u32,
+            cache_hits: 0u32,
+            cache_misses: 0u32,
+            results: Vec.new(),
+            diagnostics: tc.env.diagnostics,
+        }
+    }
+
+    let n: u64 = paths.len()
+    let mod_names: Vec<str> = Vec.with_capacity(n)
+    let asts: Vec<taut_syntax.Ast> = Vec.with_capacity(n)
+    let fp_ast: Vec<[u8; 32]> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let ast: taut_syntax.Ast = try {
+            taut_syntax.parse_module(contents[i], false)?
+        } catch {
+            taut_syntax.SyntaxDiag { code, message, line, col, .. } => {
+                let d: Vec<taut_typecheck.DeclDiag> = Vec.new()
+                d.push(taut_typecheck.DeclDiag.new(taut_syntax.SyntaxCode.as_str(code), paths[i], line, col, message))
+                return TestSuiteResult {
+                    ok: false,
+                    total: 0u32,
+                    passed: 0u32,
+                    failed: 0u32,
+                    cache_hits: 0u32,
+                    cache_misses: 0u32,
+                    results: Vec.new(),
+                    diagnostics: d,
+                }
+            }
+        }
+        mod_names.push(taut_syntax.Ast.path_str(ast, ast.header.name))
+        fp_ast.push(taut_cache.compute_fp_ast(ast))
+        asts.push(ast)
+        i = i + 1u64
+    }
+
+    let mod_idx_map: std.Map<str, u64> = std.Map.new()
+    i = 0u64
+    while i < n {
+        mod_idx_map.insert(mod_names[i].clone(), i)
+        i = i + 1u64
+    }
+    let deps: Vec<Vec<u32>> = Vec.with_capacity(n)
+    i = 0u64
+    while i < n {
+        let ds: Vec<u32> = Vec.new()
+        let ast: view taut_syntax.Ast = asts[i]
+        let ii: u64 = 0u64
+        while ii < ast.imports.len() {
+            let imp: str = taut_syntax.Ast.path_str(ast, ast.imports[ii].path)
+            match mod_idx_map.get_view(imp) {
+                .Some(dv) => {
+                    let di: u64 = dv.to_owned()
+                    if di != i { ds.push(di.to_u32()) }
+                },
+                .None => (),
+            }
+            ii = ii + 1u64
+        }
+        deps.push(ds)
+        i = i + 1u64
+    }
+    let mod_has_foreign: Vec<bool> = Vec.with_capacity(n)
+    i = 0u64
+    while i < n {
+        let ast: view taut_syntax.Ast = asts[i]
+        let found_f: bool = false
+        let di: u64 = 0u64
+        while di < ast.decls.len() {
+            match ast.decls[di] {
+                taut_syntax.TopDecl.ForeignFn(_) => { found_f = true },
+                _ => (),
+            }
+            di = di + 1u64
+        }
+        mod_has_foreign.push(found_f)
+        i = i + 1u64
+    }
+
+    // Collect `(mod_name, mod_file, test_name, kind, is_pure, cache_key)` across all `test` / `simulate` decls.
+    let targets_mod: Vec<str> = Vec.new()
+    let targets_name: Vec<str> = Vec.new()
+    let targets_kind: Vec<str> = Vec.new()
+    let targets_pure: Vec<bool> = Vec.new()
+    let targets_key: Vec<str> = Vec.new()
+    let targets_cacheable: Vec<bool> = Vec.new()
+
+    let cache_path: str = "${cache_dir}/sim_test_results.cache"
+    let cached_map: std.Map<str, (bool, str, u64, u64, u64, str, str)> = if cache_enabled {
+        load_sim_test_cache(cache_path)
+    } else {
+        std.Map.new()
+    }
+    let cache_out: Vec<(str, bool, str, u64, u64, u64, str, str)> = Vec.new()
+    let results: Vec<TestCaseResult> = Vec.new()
+    let need_run_quals: std.Set<str> = std.Set.new()
+    let passed: u32 = 0u32
+    let failed: u32 = 0u32
+    let cache_hits: u32 = 0u32
+    let cache_misses: u32 = 0u32
+
+    i = 0u64
+    while i < n {
+        let ast: view taut_syntax.Ast = asts[i]
+        let mname: view str = mod_names[i]
+        let (trans_fp_ast, trans_has_f) = compute_transitive_closure_ast_and_foreign(
+            i, deps, mod_names, fp_ast, mod_has_foreign,
+        )
+        let di: u64 = 0u64
+        while di < ast.decls.len() {
+            let entry_opt: Option<(str, str, bool)> = match ast.decls[di] {
+                taut_syntax.TopDecl.Simulate(sd) => {
+                    Option.Some((sd.name.clone(), "simulate", true))
+                },
+                taut_syntax.TopDecl.Test(td) => {
+                    let is_p: bool = td.uses_clause.len == 0u32 && !trans_has_f
+                    Option.Some((td.name.clone(), "test", is_p))
+                },
+                _ => Option.None,
+            }
+            match entry_opt {
+                .Some((tnm, tkind, is_cacheable)) => {
+                    let qual: str = "${mname}.${tnm}"
+                    let key: str = compute_sim_test_dag_key(qual, trans_fp_ast, opts)
+                    if is_cacheable && cache_enabled {
+                        match cached_map.get_view(key.clone()) {
+                            .Some(ce) => {
+                                let (ok_b, st_s, scheds_c, orig_c, shrunk_c, msg_s, trace_c) = (ce.0, ce.1.clone(), ce.2, ce.3, ce.4, ce.5.clone(), ce.6.clone())
+                                if ok_b { passed = passed + 1u32 } else { failed = failed + 1u32 }
+                                cache_hits = cache_hits + 1u32
+                                cache_out.push((key, ok_b, st_s.clone(), scheds_c, orig_c, shrunk_c, msg_s.clone(), trace_c.clone()))
+                                results.push(TestCaseResult {
+                                    module_name: mname.to_owned(),
+                                    fn_name: tnm,
+                                    qualified: qual,
+                                    pure: is_cacheable,
+                                    cached: true,
+                                    ok: ok_b,
+                                    status: st_s,
+                                    message: msg_s,
+                                    schedules_explored: scheds_c,
+                                    original_switches: orig_c,
+                                    shrunk_switches: shrunk_c,
+                                    trace_json: trace_c,
+                                })
+                                di = di + 1u64
+                                continue
+                            },
+                            .None => (),
+                        }
+                    }
+                    let _ = need_run_quals.insert(qual)
+                    targets_mod.push(mname.to_owned())
+                    targets_name.push(tnm)
+                    targets_kind.push(tkind)
+                    targets_pure.push(is_cacheable)
+                    targets_key.push(key)
+                    targets_cacheable.push(is_cacheable)
+                },
+                .None => (),
+            }
+            di = di + 1u64
+        }
+        i = i + 1u64
+    }
+
+    if targets_name.len() == 0u64 {
+        return TestSuiteResult {
+            ok: failed == 0u32,
+            total: passed + failed,
+            passed,
+            failed,
+            cache_hits,
+            cache_misses,
+            results,
+            diagnostics: Vec.new(),
+        }
+    }
+
+    // Emit JS modules with `sim_runtime_import = true` so modules import `./_taut_sim.mjs`.
+    let empty_only: std.Set<str> = std.Set.new()
+    let js_res: taut_js.JsBuildResult = taut_js.build_js_files_only_ex(
+        clone_str_vec(paths),
+        clone_str_vec(contents),
+        true,
+        empty_only,
+        false,
+        true,
+    )
+    if !js_res.ok {
+        return TestSuiteResult {
+            ok: false,
+            total: 0u32,
+            passed: 0u32,
+            failed: 0u32,
+            cache_hits: 0u32,
+            cache_misses: 0u32,
+            results: Vec.new(),
+            diagnostics: js_res.diagnostics,
+        }
+    }
+
+    let nonce_buf = std.bytes.Bytes.new()
+    nonce_buf.push_str(root)
+    nonce_buf.push_byte(0u8)
+    nonce_buf.push_u64(opts.seed)
+    nonce_buf.push_byte(0u8)
+    nonce_buf.push_u64(std.sys.Clock.now())
+    let nonce_hex: str = try { taut_base.hex32(taut_base.blake3_bytes(nonce_buf.view_of()))? } catch { std.Malformed { .. } => "0" }
+    let nonce_short: view str = if nonce_hex.len() >= 12u64 { nonce_hex[0u64..12u64] } else { nonce_hex }
+    let tmp_dir: str = "/tmp/taut_sim_s${opts.seed}_${nonce_short}"
+    std.sys.Fs.make_dir_all("${tmp_dir}/_internal")?
+    let written_files: Vec<str> = Vec.new()
+
+    let rt_path: str = "${tmp_dir}/_runtime.mjs"
+    write_sim_bytes(rt_path, js_res.runtime_js.view_of())?
+    written_files.push(rt_path)
+
+    let sim_path: str = "${tmp_dir}/_taut_sim.mjs"
+    let sim_js_str: str = taut_js.emit_sim_runtime_js()
+    let sim_js_bytes: [u8] = sim_js_str
+    write_sim_bytes(sim_path, sim_js_bytes)?
+    written_files.push(sim_path)
+
+    let mod_file_map: std.Map<str, str> = std.Map.new()
+    let fi: u64 = 0u64
+    while fi < js_res.files.len() {
+        let f: view taut_js.EmittedJsFile = js_res.files[fi]
+        let mp: str = "${tmp_dir}/${f.file_name}"
+        let ip: str = "${tmp_dir}/${f.internal_file_name}"
+        write_sim_bytes(mp, f.js.view_of())?
+        write_sim_bytes(ip, f.internal_js.view_of())?
+        mod_file_map.insert(f.module_name.clone(), f.file_name.clone())
+        written_files.push(mp)
+        written_files.push(ip)
+        fi = fi + 1u64
+    }
+
+    // Generate clean ESM runner invoking `runSimulation` on every requested target.
+    let runner_b = std.bytes.Bytes.new()
+    runner_b.push_str("import { runSimulation } from './_taut_sim.mjs';\n")
+    let seen_mods: std.Set<str> = std.Set.new()
+    let mod_var_map: std.Map<str, u64> = std.Map.new()
+    let ti: u64 = 0u64
+    let mcounter: u64 = 0u64
+    while ti < targets_mod.len() {
+        let mn: view str = targets_mod[ti]
+        if !seen_mods.contains(mn.to_owned()) {
+            let _ = seen_mods.insert(mn.to_owned())
+            mod_var_map.insert(mn.to_owned(), mcounter)
+            let actual_fn: str = match mod_file_map.get_view(mn.to_owned()) {
+                .Some(fn_v) => fn_v.to_owned(),
+                .None => "${mn}.mjs",
+            }
+            runner_b.push_str("import * as _m${mcounter} from './${actual_fn}';\n")
+            mcounter = mcounter + 1u64
+        }
+        ti = ti + 1u64
+    }
+    runner_b.push_str("const _opts = { seed: ${opts.seed}, maxSchedules: ${opts.max_schedules}, dpor: ")
+    runner_b.push_str(if opts.dpor { "true" } else { "false" })
+    runner_b.push_str(", shrink: ")
+    runner_b.push_str(if opts.shrink { "true" } else { "false" })
+    runner_b.push_str(", injectFaults: ")
+    runner_b.push_str(if opts.inject_faults { "true" } else { "false" })
+    runner_b.push_str(" };\n")
+    runner_b.push_str("const _targets = [\n")
+    ti = 0u64
+    while ti < targets_mod.len() {
+        let mid: u64 = match mod_var_map.get_view(targets_mod[ti]) {
+            .Some(v) => v.to_owned(),
+            .None => 0u64,
+        }
+        runner_b.push_str("  { mod: ")
+        push_json_s(mut runner_b, targets_mod[ti])
+        runner_b.push_str(", name: ")
+        push_json_s(mut runner_b, targets_name[ti])
+        runner_b.push_str(", kind: ")
+        push_json_s(mut runner_b, targets_kind[ti])
+        runner_b.push_str(", tests: _m${mid}.__taut_tests || [] },\n")
+        ti = ti + 1u64
+    }
+    runner_b.push_str("];\n")
+    runner_b.push_str("for (const t of _targets) {\n")
+    runner_b.push_str("  const entry = t.tests.find(x => x.name === t.name);\n")
+    runner_b.push_str("  if (!entry) {\n")
+    runner_b.push_str("    console.log('TAUT_SIM_JSON:' + JSON.stringify({ mod: t.mod, name: t.name, ok: false, error: 'Test target not emitted', schedulesExplored: 0, originalSwitches: 0, shrunkSwitches: 0, trace: [] }));\n")
+    runner_b.push_str("    continue;\n")
+    runner_b.push_str("  }\n")
+    runner_b.push_str("  if (t.kind === 'simulate' || entry.isAsync) {\n")
+    runner_b.push_str("    const r = await runSimulation(entry.fn, _opts);\n")
+    runner_b.push_str("    console.log('TAUT_SIM_JSON:' + JSON.stringify({ mod: t.mod, name: t.name, ok: !!r.ok, error: String(r.error ?? r.failure ?? ''), schedulesExplored: r.schedulesExplored ?? 0, originalSwitches: r.originalSwitches ?? 0, shrunkSwitches: r.shrunkSwitches ?? 0, trace: r.trace ?? [] }));\n")
+    runner_b.push_str("  } else {\n")
+    runner_b.push_str("    try {\n")
+    runner_b.push_str("      const v = entry.fn();\n")
+    runner_b.push_str("      const ok = v !== false && !(v && v.ok === false);\n")
+    runner_b.push_str("      console.log('TAUT_SIM_JSON:' + JSON.stringify({ mod: t.mod, name: t.name, ok, error: ok ? '' : String(v?.error ?? 'returned false'), schedulesExplored: 1, originalSwitches: 0, shrunkSwitches: 0, trace: [] }));\n")
+    runner_b.push_str("    } catch (e) {\n")
+    runner_b.push_str("      console.log('TAUT_SIM_JSON:' + JSON.stringify({ mod: t.mod, name: t.name, ok: false, error: String(e?.message ?? e), schedulesExplored: 1, originalSwitches: 0, shrunkSwitches: 0, trace: [] }));\n")
+    runner_b.push_str("    }\n")
+    runner_b.push_str("  }\n")
+    runner_b.push_str("}\n")
+
+    let runner_path: str = "${tmp_dir}/_taut_sim_runner.mjs"
+    write_sim_bytes(runner_path, runner_b.view_of())?
+    written_files.push(runner_path.clone())
+
+    let rt_bin: str = match std.sys.which(opts.runtime, std.sys.WhichMode.BinaryOnly) {
+        .Some(p) => p,
+        .None => opts.runtime.clone(),
+    }
+    let cmd = std.sys.command(rt_bin)
+    if opts.runtime == "bun" {
+        std.sys.arg(mut cmd, "run")
+    }
+    std.sys.arg(mut cmd, runner_path)
+    let (run_out, run_err, run_exit): (str, str, i32) = try {
+        let out = std.sys.Process.run_status(cmd)?
+        let ec: i32 = match out.status {
+            std.sys.Exit.Code(c) => c.to_i32(),
+            _ => -1i32,
+        }
+        (out.stdout, out.stderr, ec)
+    } catch {
+        std.sys.IoError { kind, path } => {
+            cleanup_sim_temp_dir(tmp_dir, written_files)
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    cleanup_sim_temp_dir(tmp_dir, written_files)
+
+    // Parse `TAUT_SIM_JSON:{...}` lines back into `TestCaseResult`s.
+    let parsed_by_qual: std.Map<str, (bool, str, u64, u64, u64, str)> = std.Map.new()
+    let rb: [u8] = run_out
+    let ls: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos <= rb.len() {
+        if pos == rb.len() || rb[pos] == 10u8 {
+            if pos > ls {
+                let line: view str = run_out[ls..pos]
+                if line.starts_with("TAUT_SIM_JSON:") {
+                    let j: view str = line[14u64..line.len()]
+                    let jm: str = extract_json_string_field(j, "mod")
+                    let jn: str = extract_json_string_field(j, "name")
+                    let jok: bool = extract_json_bool_field(j, "ok")
+                    let jerr: str = extract_json_string_field(j, "error")
+                    let js: u64 = extract_json_u64_field(j, "schedulesExplored")
+                    let jo: u64 = extract_json_u64_field(j, "originalSwitches")
+                    let jsh: u64 = extract_json_u64_field(j, "shrunkSwitches")
+                    let jtr: str = extract_json_raw_field(j, "trace")
+                    parsed_by_qual.insert("${jm}.${jn}", (jok, jerr, js, jo, jsh, jtr))
+                }
+            }
+            ls = pos + 1u64
+        }
+        pos = pos + 1u64
+    }
+
+    ti = 0u64
+    while ti < targets_name.len() {
+        let mname: view str = targets_mod[ti]
+        let tname: view str = targets_name[ti]
+        let qual: str = "${mname}.${tname}"
+        let (ok_r, err_r, scheds, orig_sw, shrunk_sw, trace_j) = match parsed_by_qual.get_view(qual.clone()) {
+            .Some(v) => (v.0, v.1.clone(), v.2, v.3, v.4, v.5.clone()),
+            .None => {
+                let fallback_msg: str = if run_exit != 0i32 || run_err.len() > 0u64 {
+                    "Runner exited with status ${run_exit}: ${sanitize_tab_nl(run_err)}"
+                } else {
+                    "Missing simulation output from runner"
+                }
+                (false, fallback_msg, 0u64, 0u64, 0u64, "[]")
+            },
+        }
+        if ok_r { passed = passed + 1u32 } else { failed = failed + 1u32 }
+        cache_misses = cache_misses + 1u32
+        if targets_cacheable[ti] && cache_enabled {
+            cache_out.push((targets_key[ti].clone(), ok_r, if ok_r { "ok" } else { "fail" }, scheds, orig_sw, shrunk_sw, err_r.clone(), trace_j.clone()))
+        }
+        results.push(TestCaseResult {
+            module_name: mname.to_owned(),
+            fn_name: tname.to_owned(),
+            qualified: qual,
+            pure: targets_pure[ti],
+            cached: false,
+            ok: ok_r,
+            status: if ok_r { "ok" } else { "fail" },
+            message: err_r,
+            schedules_explored: scheds,
+            original_switches: orig_sw,
+            shrunk_switches: shrunk_sw,
+            trace_json: trace_j,
+        })
+        ti = ti + 1u64
+    }
+
+    if cache_enabled && cache_out.len() > 0u64 {
+        save_sim_test_cache(cache_dir, cache_path, cache_out)?
     }
 
     TestSuiteResult {
@@ -578,6 +1268,18 @@ pub fn dump_test_suite_json(res: TestSuiteResult) -> str {
         push_json_s(mut out, r.status)
         out.push_str(",\"message\":")
         push_json_s(mut out, r.message)
+        if r.schedules_explored > 0u64 || r.trace_json.len() > 0u64 {
+            out.push_str(",\"schedulesExplored\":")
+            out.push_u64(r.schedules_explored)
+            out.push_str(",\"originalSwitches\":")
+            out.push_u64(r.original_switches)
+            out.push_str(",\"shrunkSwitches\":")
+            out.push_u64(r.shrunk_switches)
+            if r.trace_json.len() > 0u64 {
+                out.push_str(",\"trace\":")
+                out.push_str(r.trace_json)
+            }
+        }
         out.push_byte(125u8)
         i = i + 1u64
     }

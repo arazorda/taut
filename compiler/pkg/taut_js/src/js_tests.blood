@@ -388,3 +388,158 @@ pub fn add_ok(a: Int, b: Int) -> Int
     assert !pub_js.contains("use_lemma")
     assert !int_js.contains("use_lemma")
 }
+
+test "js_sync_module_zero_async_overhead" {
+    let src = """
+module PureSync
+level L2
+realm shared
+
+pub export fn add(a: Int, b: Int) -> Int = a + b
+"""
+    let built = build_js_files(["src/PureSync.tt"], [src], false)
+    assert built.ok
+    assert !built.needs_async_runtime
+    assert built.files.len() == 1u64
+    assert !built.files[0].needs_async_runtime
+    let pub_js = bytes_to_str_lossy(built.files[0].js)
+    let int_js = bytes_to_str_lossy(built.files[0].internal_js)
+    let dts = bytes_to_str_lossy(built.files[0].dts)
+    assert !pub_js.contains("_taut_async")
+    assert !pub_js.contains("_taut_sim")
+    assert !int_js.contains("_taut_async")
+    assert !int_js.contains("_taut_sim")
+    assert !dts.contains("Promise<")
+    assert !dts.contains("export interface Scope")
+}
+
+test "js_phase3a_async_scope_layer_ffi_sim_tests" {
+    let src = """
+module AsyncSvc
+level L1
+realm server
+import Core.Array
+
+pub cap Store in realm server
+
+foreign npm "pg" as Pg
+
+foreign fn Pg.query(sql: Text) -> Int
+  via Promise
+  uses { Async }
+  access read
+  idempotent true
+  cancel none(grace: 5_seconds)
+  timeout 10_seconds
+
+pub layer StoreLayer provides { Store } = {
+  Store: 1,
+}
+
+fn idempotent_read(k: Text) -> Int uses { Async } = {
+  Scope.step_read(k, fn() => 42).await
+}
+
+pub export fn run_order(xs: Array(Int)) -> Array(Int) uses { Async } = {
+  with_layer(StoreLayer, fn() => {
+    with_scope(fn(s) => {
+      Scope.on_abort(s, fn() => ())
+      let t = Scope.spawn(s, fn() => {
+        Scope.sleep(5).await
+        idempotent_read(k: "inv:1").await
+      })
+      let v = t.await
+      let _ = Pg.query(sql: "SELECT 1").await
+      let _ = Schedule.retry(3, fn() => Scope.step_write("inv:1", fn() => v).await)
+      let _ = Array.map_seq_async(xs, fn(x) => Scope.timeout(100, fn() => x + 1).await).await
+      Array.map_par_async(xs, 2, fn(x) => x + v).await
+    }).await
+  })
+}
+
+test "pure_ok" = {
+  let x = 1 + 1
+  x == 2
+}
+
+simulate "race_check" uses { Async } = {
+  with_scope(fn(s) => {
+    let a = Scope.spawn(s, fn() => Scope.step_read("k", fn() => 1).await)
+    let b = Scope.spawn(s, fn() => Scope.step_write("k", fn() => 2).await)
+    a.await + b.await == 3
+  }).await
+}
+"""
+    let built = build_js_files(["src/AsyncSvc.tt"], [src.clone()], false)
+    assert built.ok
+    assert built.needs_async_runtime
+    assert built.files.len() == 1u64
+    let f = built.files[0]
+    assert f.needs_async_runtime
+    let pub_js = bytes_to_str_lossy(f.js)
+    let int_js = bytes_to_str_lossy(f.internal_js)
+    let dts = bytes_to_str_lossy(f.dts)
+
+    assert int_js.contains("import { _tautBox, _tautUnbox } from \"../_taut_async.mjs\";")
+    assert int_js.contains("import * as _ffi$$Pg from \"pg\";")
+    assert int_js.contains("_ctx.callForeign(")
+    assert int_js.contains("grace: 5000")
+    assert int_js.contains("timeout: 10000")
+    assert int_js.contains("export function _layer$$AsyncSvc$$StoreLayer(_ctx)")
+    assert int_js.contains("export async function _fn$$AsyncSvc$$run_order$$raw(_ctx, xs)")
+    assert int_js.contains("_ctx.withScope(")
+    assert int_js.contains("_ctx.spawn(")
+    assert int_js.contains(".onAbort(")
+    assert int_js.contains("_ctx.sleep(")
+    assert int_js.contains("_ctx.timeout(")
+    assert int_js.contains("_ctx.step({ op: \"read\", kind: \"read\"")
+    assert int_js.contains("_ctx.step({ op: \"write\", kind: \"write\"")
+    assert int_js.contains("_ctx.scheduleRetry(")
+    assert int_js.contains("_ctx.mapSeqAsync(")
+    assert int_js.contains("_ctx.mapParAsync(")
+    assert int_js.contains("export const __taut_tests = [")
+    assert int_js.contains("\"pure_ok\"")
+    assert int_js.contains("\"race_check\"")
+    assert pub_js.contains("import { _tautBox, _tautUnbox, runAsync } from \"./_taut_async.mjs\";")
+    assert pub_js.contains("export async function run_order(")
+    assert pub_js.contains("await runAsync(")
+    assert pub_js.contains("__taut_tests")
+    assert dts.contains("export interface Scope")
+    assert dts.contains("export interface Task<T>")
+    assert dts.contains("): Promise<Outcome<readonly (number)[], BoundaryError>>;")
+
+    let sim = build_js_files_sim(["src/AsyncSvc.tt"], [src], false)
+    assert sim.ok
+    assert sim.needs_async_runtime
+    let sim_int = bytes_to_str_lossy(sim.files[0].internal_js)
+    let sim_pub = bytes_to_str_lossy(sim.files[0].js)
+    assert sim_int.contains("../_taut_sim.mjs")
+    assert sim_pub.contains("./_taut_sim.mjs")
+    assert sim_pub.contains("runSimulation")
+    assert sim_pub.contains("if (!_simR.ok) throw (_simR.error ?? new Error(_simR.failure ?? \"Simulation failed\"));")
+    assert emit_sim_runtime_js().contains("sp.box&&!(rt instanceof Promise)")
+    assert emit_sim_runtime_js().contains("op:\"spawn\",kind:\"spawn\",faultable:false")
+    assert sanitize_js_sym("Foo.Bar") != sanitize_js_sym("Foo_DBar")
+    assert sanitize_js_sym("Foo.Bar_Baz") != sanitize_js_sym("Foo_DBar.Baz")
+
+    let sync_ff = """
+module SyncFfiOnly
+level L1
+realm server
+
+pub opaque foreign type Handle
+
+foreign npm "h" as H
+
+foreign fn H.open() -> Handle
+  via Sync
+  idempotent true
+"""
+    let sff = build_js_files(["src/SyncFfiOnly.tt"], [sync_ff], false)
+    assert sff.ok
+    assert !sff.needs_async_runtime
+    assert !sff.files[0].needs_async_runtime
+    let sff_int = bytes_to_str_lossy(sff.files[0].internal_js)
+    assert !sff_int.contains("_tautBox")
+    assert !sff_int.contains("_taut_async")
+}

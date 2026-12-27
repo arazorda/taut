@@ -19,6 +19,7 @@ pub struct EmittedJsFile {
     pub internal_source_map: std.bytes.Bytes,
     pub exports: Vec<str>,
     pub hoisted_len_caps: Vec<HoistedLenCap>,
+    pub needs_async_runtime: bool,
 }
 
 pub struct JsBuildResult {
@@ -26,6 +27,7 @@ pub struct JsBuildResult {
     pub runtime_js: std.bytes.Bytes,
     pub files: Vec<EmittedJsFile>,
     pub diagnostics: Vec<taut_typecheck.DeclDiag>,
+    pub needs_async_runtime: bool,
 }
 
 fn push_json_escaped(mut out: std.bytes.Bytes, s: view str) {
@@ -424,6 +426,168 @@ fn collect_transitive_imports(env: taut_typecheck.TypeEnv, mod_idx: u64) -> Vec<
     out
 }
 
+fn emit_foreign_fn_wrapper(
+    mut ctx: JsEmitCtx,
+    env: taut_typecheck.TypeEnv,
+    ast: taut_syntax.Ast,
+    finfo: view taut_typecheck.FnInfo,
+    ff: view taut_syntax.ForeignFnDecl,
+    mprefix: view str,
+    foreign_npm_bindings: std.Map<str, str>,
+    mut internal_exports: Vec<str>,
+    mut exports: Vec<str>,
+) -> bool {
+    let raw_sym: str = "_fn$$${mprefix}$$${sanitize_js_sym(finfo.name)}$$raw"
+    let is_async_ff: bool = fn_info_is_async(finfo) || foreign_fn_decl_is_async(ast, ff)
+    let is_foreign_ret: bool = is_foreign_opaque_ty(env, finfo.ret_type, 0u32)
+
+    let access_s: str = "read"
+    let has_idem: bool = false
+    let idem_val: bool = false
+    let cancel_s: str = "AbortSignal"
+    let grace_ms: u64 = 5000u64
+    let has_grace: bool = false
+    let timeout_ms: u64 = 0u64
+    let has_timeout: bool = false
+
+    let ci: u32 = 0u32
+    while ci < ff.clauses.len {
+        let fc: view taut_syntax.ForeignClause = ast.foreign_clauses[(ff.clauses.start + ci).to_u64()]
+        let cname: view str = ast.idents[fc.name.to_u64()].name
+        let val_node = ast.exprs[fc.value.to_u64()]
+        if cname == "access" {
+            match val_node.kind {
+                taut_syntax.ExprKind.Var { name } => access_s = ast.idents[name.to_u64()].name.clone(),
+                taut_syntax.ExprKind.StrLit { val } => access_s = val.clone(),
+                _ => {},
+            }
+        } else if cname == "idempotent" {
+            has_idem = true
+            match val_node.kind {
+                taut_syntax.ExprKind.BoolLit { val } => idem_val = val,
+                _ => {},
+            }
+        } else if cname == "cancel" {
+            match val_node.kind {
+                taut_syntax.ExprKind.Var { name } => cancel_s = ast.idents[name.to_u64()].name.clone(),
+                taut_syntax.ExprKind.Call { callee, args, .. } => {
+                    match ast.exprs[callee.to_u64()].kind {
+                        taut_syntax.ExprKind.Var { name } => {
+                            let cn = ast.idents[name.to_u64()].name
+                            cancel_s = cn.clone()
+                            if cn == "none" && args.len >= 1u32 {
+                                let arg_v = ast.call_args[args.start.to_u64()].value
+                                match ast.exprs[arg_v.to_u64()].kind {
+                                    taut_syntax.ExprKind.Var { name: dn } => {
+                                        grace_ms = parse_duration_ms(ast.idents[dn.to_u64()].name)
+                                        has_grace = true
+                                    },
+                                    taut_syntax.ExprKind.IntLit { raw, .. } => {
+                                        grace_ms = parse_duration_ms(raw)
+                                        has_grace = true
+                                    },
+                                    _ => {},
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+        } else if cname == "timeout" {
+            match val_node.kind {
+                taut_syntax.ExprKind.Var { name: dn } => {
+                    timeout_ms = parse_duration_ms(ast.idents[dn.to_u64()].name)
+                    has_timeout = true
+                },
+                taut_syntax.ExprKind.IntLit { raw, .. } => {
+                    timeout_ms = parse_duration_ms(raw)
+                    has_timeout = true
+                },
+                _ => {},
+            }
+        }
+        ci = ci + 1u32
+    }
+
+    let js_callee: str = if finfo.name.contains(".") {
+        let dot: u64 = 0u64
+        let i: u64 = 0u64
+        while i < finfo.name.len() {
+            if finfo.name.byte(i) == 46u8 { dot = i; break }
+            i = i + 1u64
+        }
+        let pre: view str = finfo.name[0u64..dot]
+        let rest: view str = finfo.name[(dot + 1u64)..]
+        match foreign_npm_bindings.get_view(pre.to_owned()) {
+            .Some(_) => "_ffi$$${pre}.${rest}",
+            .None => finfo.name.clone(),
+        }
+    } else {
+        match foreign_npm_bindings.get_view(finfo.name) {
+            .Some(_) => "_ffi$$${finfo.name}",
+            .None => mangle_js_ident(finfo.name),
+        }
+    }
+
+    internal_exports.push(raw_sym.clone())
+    if is_async_ff {
+        ctx.uses_async_runtime = true
+        ctx.emit_str("export async function ${raw_sym}(_ctx")
+    } else {
+        ctx.emit_str("export function ${raw_sym}(")
+    }
+    let pi: u64 = 0u64
+    while pi < finfo.param_names.len() {
+        if is_async_ff || pi > 0u64 { ctx.emit_str(", ") }
+        ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
+        pi = pi + 1u64
+    }
+    ctx.emit_str(") {\n")
+    if is_async_ff {
+        let idem_js: view str = if has_idem && idem_val { "true" } else { "false" }
+        let box_js: view str = if is_foreign_ret { "true" } else { "false" }
+        ctx.emit_str("  return await _ctx.callForeign({ name: ")
+        push_json_escaped(mut ctx.out, finfo.name)
+        ctx.emit_str(", op: \"foreign\", access: ")
+        push_json_escaped(mut ctx.out, access_s)
+        ctx.emit_str(", idempotent: ${idem_js}, cancel: ")
+        push_json_escaped(mut ctx.out, cancel_s)
+        ctx.emit_str(", box: ${box_js}")
+        if cancel_s == "AbortSignal" {
+            ctx.emit_str(", passSignal: true")
+        }
+        if has_grace {
+            ctx.emit_str(", grace: ")
+            ctx.out.push_u64(grace_ms)
+        }
+        if has_timeout {
+            ctx.emit_str(", timeout: ")
+            ctx.out.push_u64(timeout_ms)
+        }
+        ctx.emit_str(" }, ${js_callee}")
+        pi = 0u64
+        while pi < finfo.param_names.len() {
+            ctx.emit_str(", ")
+            ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
+            pi = pi + 1u64
+        }
+        ctx.emit_str(");\n}\n\n")
+    } else {
+        ctx.emit_str("  return ${js_callee}(")
+        pi = 0u64
+        while pi < finfo.param_names.len() {
+            if pi > 0u64 { ctx.emit_str(", ") }
+            ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
+            pi = pi + 1u64
+        }
+        ctx.emit_str(");\n}\n\n")
+    }
+    if finfo.is_pub { exports.push(raw_sym) }
+    is_async_ff
+}
+
 fn emit_module_js(
     env: taut_typecheck.TypeEnv,
     mod_idx: u64,
@@ -435,6 +599,7 @@ fn emit_module_js(
     runtime_check_specs: bool,
     source_path: view str,
     source_content: view str,
+    sim_runtime_import: bool,
 ) -> EmittedJsFile {
     let m: view taut_typecheck.ModuleEnv = env.modules[mod_idx]
     let mname: str = m.name.clone()
@@ -455,6 +620,11 @@ fn emit_module_js(
     let op_decl_map: std.Map<str, u64> = std.Map.new()
     let st_decl_map: std.Map<str, u64> = std.Map.new()
     let fn_decl_map: std.Map<str, u64> = std.Map.new()
+    let foreign_fn_map: std.Map<str, u64> = std.Map.new()
+    let foreign_npm_bindings: std.Map<str, str> = std.Map.new()
+    let foreign_npm_list: Vec<(str, str)> = Vec.new()
+    let layer_decl_idxs: Vec<u64> = Vec.new()
+    let test_decl_idxs: Vec<(u64, bool)> = Vec.new()
     let let_decl_map: std.Map<str, u64> = std.Map.new()
     let td_i: u64 = 0u64
     while td_i < ast.decls.len() {
@@ -463,6 +633,15 @@ fn emit_module_js(
             taut_syntax.TopDecl.Opaque(o) => op_decl_map.insert(ast.idents[o.name.to_u64()].name.clone(), td_i),
             taut_syntax.TopDecl.Struct(s) => st_decl_map.insert(ast.idents[s.name.to_u64()].name.clone(), td_i),
             taut_syntax.TopDecl.Fn(f) => fn_decl_map.insert(ast.idents[f.name.to_u64()].name.clone(), td_i),
+            taut_syntax.TopDecl.ForeignFn(ff) => foreign_fn_map.insert(taut_syntax.Ast.path_str(ast, ff.target), td_i),
+            taut_syntax.TopDecl.ForeignNpm(fnm) => {
+                let bnm = ast.idents[fnm.binding.to_u64()].name.clone()
+                foreign_npm_bindings.insert(bnm.clone(), fnm.pkg_name.clone())
+                foreign_npm_list.push((bnm, fnm.pkg_name.clone()))
+            },
+            taut_syntax.TopDecl.Layer(_) => layer_decl_idxs.push(td_i),
+            taut_syntax.TopDecl.Test(_) => test_decl_idxs.push((td_i, false)),
+            taut_syntax.TopDecl.Simulate(_) => test_decl_idxs.push((td_i, true)),
             taut_syntax.TopDecl.Let(l) => let_decl_map.insert(ast.idents[l.name.to_u64()].name.clone(), td_i),
             _ => {},
         }
@@ -470,6 +649,7 @@ fn emit_module_js(
     }
 
     let ctx: JsEmitCtx = JsEmitCtx.new(mname, env, ast, mod_idx.to_u32(), runtime_check_specs)
+    ctx.sim_runtime_import = sim_runtime_import
     ctx.expr_types = mod_expr_types.clone()
     ctx.expr_hint_only = mod_expr_hint_only.clone()
     ctx.expr_expected_tys = mod_expr_expected_tys.clone()
@@ -499,6 +679,17 @@ fn emit_module_js(
         ii = ii + 1u64
     }
     if direct_set.len() > 0u64 {
+        ctx.emit_str("\n")
+    }
+    let fni: u64 = 0u64
+    while fni < foreign_npm_list.len() {
+        let (bnm, pkg_nm) = foreign_npm_list[fni]
+        ctx.emit_str("import * as _ffi$$${bnm} from ")
+        push_json_escaped(mut ctx.out, pkg_nm)
+        ctx.emit_str(";\n")
+        fni = fni + 1u64
+    }
+    if foreign_npm_list.len() > 0u64 {
         ctx.emit_str("\n")
     }
 
@@ -904,6 +1095,7 @@ fn emit_module_js(
     // 6. Functions — raw internal fast entry (`_fn$<Mod>$<Name>$raw`) in `_internal/<Mod>.mjs`,
     //    `spec fn`s emitted in contract mode, and public facades into `<Mod>.mjs`!
     let pub_ctx: JsEmitCtx = JsEmitCtx.new(mname, env, ast, mod_idx.to_u32(), runtime_check_specs)
+    pub_ctx.sim_runtime_import = sim_runtime_import
     let pub_fn_spans: Vec<(u32, u32, u32, str)> = Vec.new()
     pub_ctx.expr_types = mod_expr_types.clone()
     pub_ctx.expr_hint_only = mod_expr_hint_only.clone()
@@ -963,11 +1155,22 @@ fn emit_module_js(
                             ci = ci + 1u64
                         }
                         // Internal raw entry (target of direct intra-package & cross-module calls).
+                        let is_async_fn: bool = fn_info_is_async(finfo)
+                        let ret_is_foreign_op: bool = is_foreign_opaque_ty(env, finfo.ret_type, 0u32)
+                        let prev_in_async: bool = ctx.in_async_fn
+                        if is_async_fn {
+                            ctx.in_async_fn = true
+                            ctx.uses_async_runtime = true
+                        }
                         internal_exports.push(raw_sym.clone())
-                        ctx.emit_str("export function ")
+                        ctx.emit_str(if is_async_fn { "export async function " } else { "export function " })
                         ctx.emit_str(raw_sym)
                         ctx.emit_str("(")
                         let pi: u64 = 0u64
+                        if is_async_fn {
+                            ctx.emit_str("_ctx")
+                            if finfo.param_names.len() > 0u64 { ctx.emit_str(", ") }
+                        }
                         while pi < finfo.param_names.len() {
                             if pi > 0u64 { ctx.emit_str(", ") }
                             ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
@@ -977,7 +1180,7 @@ fn emit_module_js(
                         ctx.push_scope()
                         ctx.cur_fn_ret_ty = finfo.ret_type
                         ctx.cur_fn_has_fails = finfo.fails_defs.len() > 0u64
-                        let is_tail_rec: bool = expr_has_self_tail_call(ctx, fd.body, finfo.name)
+                        let is_tail_rec: bool = !is_async_fn && expr_has_self_tail_call(ctx, fd.body, finfo.name)
                         let captures_lam: bool = is_tail_rec && expr_contains_lambda(ctx, fd.body)
                         let prev_loop_active: bool = ctx.loop_active
                         let prev_loop_used: bool = ctx.loop_tail_used
@@ -1139,9 +1342,13 @@ fn emit_module_js(
                             // Under `--runtime-check-specs`, enforce callee `requires` and `ensures`
                             // even on direct internal `_fn$...$raw` calls (`Flow.tt:15,23`).
                             emit_require_checks(mut ctx, fd, finfo.name)
-                            if need_ret_wrap {
+                            if need_ret_wrap || (is_async_fn && ret_is_foreign_op) {
                                 ctx.emit_indent()
-                                ctx.emit_str("const _res = (() => {\n")
+                                if is_async_fn {
+                                    ctx.emit_str("const _res = await (async () => {\n")
+                                } else {
+                                    ctx.emit_str("const _res = (() => {\n")
+                                }
                                 ctx.indent = 2u32
                                 ctx.cur_expected_ty = finfo.ret_type
                                 emit_block_as_body(mut ctx, fd.body, true)
@@ -1166,7 +1373,11 @@ fn emit_module_js(
                                     emit_ensure_checks(mut ctx, fd, finfo.name, "_res")
                                 }
                                 ctx.emit_indent()
-                                ctx.emit_str("return _res;\n")
+                                if is_async_fn && ret_is_foreign_op {
+                                    ctx.emit_str("return (_res instanceof _Fail) ? _res : _tautBox(_res);\n")
+                                } else {
+                                    ctx.emit_str("return _res;\n")
+                                }
                             } else {
                                 ctx.cur_expected_ty = finfo.ret_type
                                 emit_block_as_body(mut ctx, fd.body, true)
@@ -1178,6 +1389,7 @@ fn emit_module_js(
                         ctx.pop_scope()
                         ctx.indent = 0u32
                         ctx.emit_str("}\n")
+                        ctx.in_async_fn = prev_in_async
 
                         // Exported / module-level entry:
                         // - `pub export fn` -> full hostile-JS dual-entry public facade emitted into `<Mod>.mjs`!
@@ -1190,13 +1402,17 @@ fn emit_module_js(
                             }
                         } else {
                             if finfo.is_pub {
-                                ctx.emit_str("export function ")
+                                ctx.emit_str(if is_async_fn { "export async function " } else { "export function " })
                                 internal_exports.push(pub_sym.clone())
                             } else {
-                                ctx.emit_str("function ")
+                                ctx.emit_str(if is_async_fn { "async function " } else { "function " })
                             }
                             ctx.emit_str(pub_sym)
                             ctx.emit_str("(")
+                            if is_async_fn {
+                                ctx.emit_str("_ctx")
+                                if finfo.param_names.len() > 0u64 { ctx.emit_str(", ") }
+                            }
                             pi = 0u64
                             while pi < finfo.param_names.len() {
                                 if pi > 0u64 { ctx.emit_str(", ") }
@@ -1222,9 +1438,13 @@ fn emit_module_js(
                             }
                             emit_require_checks(mut ctx, fd, finfo.name)
                             ctx.emit_indent()
-                            ctx.emit_str("const _res = ")
+                            ctx.emit_str(if is_async_fn { "const _res = await " } else { "const _res = " })
                             ctx.emit_str(raw_sym)
                             ctx.emit_str("(")
+                            if is_async_fn {
+                                ctx.emit_str("_ctx")
+                                if finfo.param_names.len() > 0u64 { ctx.emit_str(", ") }
+                            }
                             pi = 0u64
                             while pi < finfo.param_names.len() {
                                 if pi > 0u64 { ctx.emit_str(", ") }
@@ -1260,7 +1480,15 @@ fn emit_module_js(
                     _ => {},
                 }
             },
-            Option.None => {},
+            Option.None => match foreign_fn_map.get_view(finfo.name) {
+                Option.Some(ff_iv) => match ast.decls[ff_iv.to_owned()] {
+                    taut_syntax.TopDecl.ForeignFn(ff) => {
+                        let _ = emit_foreign_fn_wrapper(mut ctx, env, ast, finfo, ff, mprefix, foreign_npm_bindings, mut internal_exports, mut exports)
+                    },
+                    _ => {},
+                },
+                Option.None => {},
+            },
         }
         fi = fi + 1u64
     }
@@ -1352,6 +1580,126 @@ fn emit_module_js(
         li = li + 1u64
     }
 
+    // Emit static `layer` declarations as flat zero-reflection JS initializers.
+    let lay_i: u64 = 0u64
+    while lay_i < layer_decl_idxs.len() {
+        match ast.decls[layer_decl_idxs[lay_i]] {
+            taut_syntax.TopDecl.Layer(ld) => {
+                let lname: view str = ast.idents[ld.name.to_u64()].name
+                let lsym: str = layer_fn_sym(mname, lname)
+                let lay_async: bool = false
+                let lui: u32 = 0u32
+                while lui < ld.uses_clause.len {
+                    let up = ast.id_pool[(ld.uses_clause.start + lui).to_u64()]
+                    if taut_syntax.Ast.path_str(ast, up) == "Async" { lay_async = true }
+                    lui = lui + 1u32
+                }
+                if ld.has_body_expr && expr_uses_async(ast, ld.body_expr) {
+                    lay_async = true
+                }
+                let lbi: u32 = 0u32
+                while lbi < ld.bindings.len {
+                    let lb: view taut_syntax.LayerBinding = ast.layer_bindings[(ld.bindings.start + lbi).to_u64()]
+                    if expr_uses_async(ast, lb.value) { lay_async = true }
+                    lbi = lbi + 1u32
+                }
+                let prev_la: bool = ctx.in_async_fn
+                if lay_async {
+                    ctx.in_async_fn = true
+                    ctx.uses_async_runtime = true
+                }
+                internal_exports.push(lsym.clone())
+                ctx.emit_str(if lay_async { "export async function ${lsym}(_ctx) {\n" } else { "export function ${lsym}(_ctx) {\n" })
+                ctx.indent = 1u32
+                if ld.has_body_expr {
+                    let bjs: str = capture_expr_js(mut ctx, ld.body_expr)
+                    if ctx.pending_stmts.len() > 0u64 {
+                        ctx.out.push_bytes(ctx.pending_stmts.view_of())
+                        ctx.pending_stmts = std.bytes.Bytes.new()
+                    }
+                    ctx.emit_str("  return ${bjs};\n")
+                } else {
+                    ctx.emit_str("  return {\n")
+                    lbi = 0u32
+                    while lbi < ld.bindings.len {
+                        let lb: view taut_syntax.LayerBinding = ast.layer_bindings[(ld.bindings.start + lbi).to_u64()]
+                        let cap_nm: view str = ast.idents[lb.cap.to_u64()].name
+                        let vjs: str = capture_expr_js(mut ctx, lb.value)
+                        if ctx.pending_stmts.len() > 0u64 {
+                            ctx.out.push_bytes(ctx.pending_stmts.view_of())
+                            ctx.pending_stmts = std.bytes.Bytes.new()
+                        }
+                        ctx.emit_str("    ")
+                        ctx.emit_str(mangle_js_field(cap_nm))
+                        ctx.emit_str(": ${vjs},\n")
+                        lbi = lbi + 1u32
+                    }
+                    ctx.emit_str("  };\n")
+                }
+                ctx.indent = 0u32
+                ctx.emit_str("}\n\n")
+                ctx.in_async_fn = prev_la
+                if ld.is_pub { exports.push(lsym) }
+            },
+            _ => {},
+        }
+        lay_i = lay_i + 1u64
+    }
+
+    // Emit `test` and `simulate` blocks into `export const __taut_tests = [...]`.
+    if test_decl_idxs.len() > 0u64 {
+        internal_exports.push("__taut_tests")
+        pub_reexports.push("__taut_tests")
+        exports.push("__taut_tests")
+        ctx.emit_str("export const __taut_tests = [\n")
+        let ti_td: u64 = 0u64
+        while ti_td < test_decl_idxs.len() {
+            let (d_idx, is_sim) = test_decl_idxs[ti_td]
+            let (tname, tuses_sr, tfails_sr, tbody): (str, taut_syntax.SliceRange, taut_syntax.SliceRange, u32) = match ast.decls[d_idx] {
+                taut_syntax.TopDecl.Test(td) => (td.name.clone(), td.uses_clause, td.fails_clause, td.body),
+                taut_syntax.TopDecl.Simulate(sd) => (sd.name.clone(), sd.uses_clause, sd.fails_clause, sd.body),
+                _ => ("", taut_syntax.SliceRange { start: 0u32, len: 0u32 }, taut_syntax.SliceRange { start: 0u32, len: 0u32 }, taut_syntax.NO_ID),
+            }
+            let t_async: bool = is_sim || expr_uses_async(ast, tbody)
+            let ui_t: u32 = 0u32
+            while ui_t < tuses_sr.len {
+                let up = ast.id_pool[(tuses_sr.start + ui_t).to_u64()]
+                if taut_syntax.Ast.path_str(ast, up) == "Async" { t_async = true }
+                ui_t = ui_t + 1u32
+            }
+            let t_pure: bool = tuses_sr.len == 0u32 && !t_async
+            let kind_s: view str = if is_sim { "simulate" } else { "test" }
+            ctx.emit_str("  { name: ")
+            push_json_escaped(mut ctx.out, tname)
+            ctx.emit_str(", kind: \"${kind_s}\", isAsync: ")
+            ctx.emit_str(if t_async { "true" } else { "false" })
+            ctx.emit_str(", isPure: ")
+            ctx.emit_str(if t_pure { "true" } else { "false" })
+            ctx.emit_str(", fn: ")
+            ctx.emit_str(if t_async { "async (_ctx) => {\n" } else { "() => {\n" })
+            let prev_ta: bool = ctx.in_async_fn
+            let prev_tf: bool = ctx.cur_fn_has_fails
+            let prev_tl: bool = ctx.loop_active
+            if t_async {
+                ctx.in_async_fn = true
+                ctx.uses_async_runtime = true
+            }
+            ctx.cur_fn_has_fails = tfails_sr.len > 0u32
+            ctx.loop_active = false
+            ctx.push_scope()
+            ctx.indent = 2u32
+            emit_block_as_body(mut ctx, tbody, true)
+            ctx.pop_scope()
+            ctx.indent = 0u32
+            ctx.in_async_fn = prev_ta
+            ctx.cur_fn_has_fails = prev_tf
+            ctx.loop_active = prev_tl
+            ctx.emit_str("  } },\n")
+            ti_td = ti_td + 1u64
+        }
+        ctx.emit_str("];\n\n")
+    }
+
     // Emit `pub export machine` internal init/update wrappers and public store facades (SPEC §5.4).
     let mi_mach: u64 = 0u64
     while mi_mach < m.machine_ids.len() {
@@ -1393,6 +1741,11 @@ fn emit_module_js(
     raw_int_bytes.push_bytes(ctx.out.view_of())
     let int_body_s: str = try { std.bytes.Bytes.into_str(move raw_int_bytes)? } catch { _ => "" }
     let extra_int_imps: std.bytes.Bytes = std.bytes.Bytes.new()
+    let needs_async_rt: bool = ctx.uses_async_runtime || pub_ctx.uses_async_runtime
+    if ctx.uses_async_runtime {
+        let rt_file: view str = if sim_runtime_import { "../_taut_sim.mjs" } else { "../_taut_async.mjs" }
+        extra_int_imps.push_str("import { _tautBox, _tautUnbox } from \"${rt_file}\";\n")
+    }
     let ti_int: u64 = 0u64
     while ti_int < trans_imports.len() {
         let imp: view str = trans_imports[ti_int]
@@ -1437,6 +1790,13 @@ fn emit_module_js(
     fac_out.push_str(mname)
     fac_out.push_str("\n")
     emit_runtime_imports_from(mut fac_out, "./_runtime.mjs", true)
+    if pub_ctx.uses_async_runtime {
+        if sim_runtime_import {
+            fac_out.push_str("import { _tautBox, _tautUnbox, runSimulation } from \"./_taut_sim.mjs\";\n")
+        } else {
+            fac_out.push_str("import { _tautBox, _tautUnbox, runAsync } from \"./_taut_async.mjs\";\n")
+        }
+    }
     if internal_exports.len() > 0u64 {
         fac_out.push_str("import {\n")
         let ix: u64 = 0u64
@@ -1537,15 +1897,17 @@ fn emit_module_js(
         internal_source_map: internal_map_bytes,
         exports,
         hoisted_len_caps: hoisted_all,
+        needs_async_runtime: needs_async_rt,
     }
 }
 
-pub fn build_js_files_only(
+pub fn build_js_files_only_ex(
     rel_paths: Vec<str>,
     contents: Vec<str>,
     runtime_check_specs: bool,
     only_emit: std.Set<str>,
     filter_emit: bool,
+    sim_runtime_import: bool,
 ) -> JsBuildResult {
     // 1. Single-pass parse + decls + full typecheck reusing checked ASTs!
     let src_by_path: std.Map<str, str> = std.Map.new()
@@ -1561,6 +1923,7 @@ pub fn build_js_files_only(
             runtime_js: std.bytes.Bytes.new(),
             files: Vec.new(),
             diagnostics: tc_res.env.diagnostics,
+            needs_async_runtime: false,
         }
     }
     let env: taut_typecheck.TypeEnv = tc_res.env
@@ -1571,6 +1934,7 @@ pub fn build_js_files_only(
     }
     let runtime_js: std.bytes.Bytes = emit_runtime_js(runtime_check_specs)
     let files: Vec<EmittedJsFile> = Vec.with_capacity(if filter_emit { only_emit.len() } else { env.modules.len() })
+    let any_async: bool = false
     let mi: u64 = 0u64
     while mi < env.modules.len() {
         if filter_emit && !only_emit.contains(env.modules[mi].name) {
@@ -1617,7 +1981,8 @@ pub fn build_js_files_only(
             }
             rep_i = rep_i + 1u64
         }
-        let f: EmittedJsFile = emit_module_js(env, mi, parsed_asts[ast_idx], mod_etys, mod_eho, mod_eexp, mod_try_errs, runtime_check_specs, mpath, src_txt)
+        let f: EmittedJsFile = emit_module_js(env, mi, parsed_asts[ast_idx], mod_etys, mod_eho, mod_eexp, mod_try_errs, runtime_check_specs, mpath, src_txt, sim_runtime_import)
+        if f.needs_async_runtime { any_async = true }
         files.push(f)
         mi = mi + 1u64
     }
@@ -1626,7 +1991,26 @@ pub fn build_js_files_only(
         runtime_js,
         files,
         diagnostics: Vec.new(),
+        needs_async_runtime: any_async,
     }
+}
+
+pub fn build_js_files_only(
+    rel_paths: Vec<str>,
+    contents: Vec<str>,
+    runtime_check_specs: bool,
+    only_emit: std.Set<str>,
+    filter_emit: bool,
+) -> JsBuildResult {
+    build_js_files_only_ex(rel_paths, contents, runtime_check_specs, only_emit, filter_emit, false)
+}
+
+pub fn build_js_files_sim(
+    rel_paths: Vec<str>,
+    contents: Vec<str>,
+    runtime_check_specs: bool,
+) -> JsBuildResult {
+    build_js_files_only_ex(rel_paths, contents, runtime_check_specs, std.Set.new(), false, true)
 }
 
 pub fn build_js_files(
@@ -1659,6 +2043,7 @@ pub fn build_js_project(
                     runtime_js: std.bytes.Bytes.new(),
                     files: Vec.new(),
                     diagnostics: env.diagnostics,
+                    needs_async_runtime: false,
                 }
             },
             std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },

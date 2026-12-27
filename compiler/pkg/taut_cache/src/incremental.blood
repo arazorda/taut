@@ -402,6 +402,77 @@ fn join_sorted_mods(mod_names: view Vec<str>) -> str {
     try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
 }
 
+fn ensure_async_runtime_fresh(
+    out_dir: view str,
+    needed: bool,
+    mut out_stamp: std.Map<str, str>,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let art_path: str = "${out_dir}/_taut_async.mjs"
+    if !needed {
+        let had: bool = out_stamp.contains("@async_runtime")
+        if had {
+            let _ = out_stamp.remove("@async_runtime")
+        }
+        let exists_f: bool = try { std.sys.Fs.exists(art_path)? } catch { _ => false }
+        if exists_f {
+            let _ = try { std.sys.Fs.remove(art_path)? } catch { std.sys.IoError { .. } => () }
+            return true
+        }
+        return had
+    }
+    let ok: bool = false
+    match out_stamp.get_view("@async_runtime") {
+        .Some(exp_hex) => {
+            if file_hash_matches(art_path, exp_hex) {
+                ok = true
+            }
+        },
+        .None => {},
+    }
+    if !ok {
+        let art_str: str = taut_js.emit_async_runtime_js()
+        let art_bytes: [u8] = art_str
+        let art_hex: str = digest_hex(taut_base.blake3_bytes(art_bytes))
+        write_bytes_atomic(art_path, art_bytes)?
+        out_stamp.insert("@async_runtime", art_hex)
+        return true
+    }
+    false
+}
+
+fn bytes_contains_str(hay: view std.bytes.Bytes, needle: view str) -> bool {
+    let hb: [u8] = hay.view_of()
+    let nb: [u8] = needle
+    if nb.len() == 0u64 { return true }
+    if nb.len() > hb.len() { return false }
+    let lim: u64 = hb.len() - nb.len()
+    let i: u64 = 0u64
+    while i <= lim {
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < nb.len() {
+            if hb[i + j] != nb[j] { ok = false; break }
+            j = j + 1u64
+        }
+        if ok { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn entry_needs_async(out_dir: view str, e: view TmiEntry) -> bool needs { std.sys.Fs } {
+    if bytes_contains_str(e.js_bytes, "_taut_async.mjs") {
+        return true
+    }
+    let internal_p: str = "${out_dir}/_internal/${e.module_name}.mjs"
+    let raw: str = try {
+        std.sys.Fs.read_text(internal_p)?
+    } catch {
+        _ => return false,
+    }
+    raw.contains("_taut_async.mjs")
+}
+
 fn write_out_stamp(cache_dir: view str, out_dir: view str, mut stamp_map: std.Map<str, str>, mod_names: view Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
     stamp_map.insert("@mods", join_sorted_mods(mod_names))
     let out = std.bytes.Bytes.new()
@@ -410,6 +481,15 @@ fn write_out_stamp(cache_dir: view str, out_dir: view str, mut stamp_map: std.Ma
             out.push_str("@runtime")
             out.push_byte(9u8)
             out.push_str(rv)
+            out.push_byte(10u8)
+        },
+        .None => (),
+    }
+    match stamp_map.get_view("@async_runtime") {
+        .Some(av) => {
+            out.push_str("@async_runtime")
+            out.push_byte(9u8)
+            out.push_str(av)
             out.push_byte(10u8)
         },
         .None => (),
@@ -862,6 +942,17 @@ fn build_cold_uncached(
         std.sys.Fs.make_dir_all("${out_dir}/_internal")?
         let rt_path: str = "${out_dir}/_runtime.mjs"
         write_bytes_atomic(rt_path, res.runtime_js.view_of())?
+        let art_path: str = "${out_dir}/_taut_async.mjs"
+        if res.needs_async_runtime {
+            let art_str: str = taut_js.emit_async_runtime_js()
+            let art_bytes: [u8] = art_str
+            write_bytes_atomic(art_path, art_bytes)?
+        } else {
+            let exists_art: bool = try { std.sys.Fs.exists(art_path)? } catch { _ => false }
+            if exists_art {
+                let _ = try { std.sys.Fs.remove(art_path)? } catch { std.sys.IoError { .. } => () }
+            }
+        }
         let fi: u64 = 0u64
         while fi < res.files.len() {
             let f: view taut_js.EmittedJsFile = res.files[fi]
@@ -1025,7 +1116,23 @@ pub fn build_project_incremental(
     // Ultra-fast warm no-op path: 0 parses, 0 typechecks, 0 emits!
     if all_warm && n > 0u64 {
         std.sys.Fs.make_dir_all(out_dir.to_owned())?
-        if ensure_runtime_fresh(out_dir, runtime_check_specs, mut out_stamp)? {
+        let warm_need_async: bool = false
+        let wi_a: u64 = 0u64
+        while wi_a < n {
+            match cached_entries[wi_a] {
+                .Some(e) => {
+                    if entry_needs_async(out_dir, e) {
+                        warm_need_async = true
+                        break
+                    }
+                },
+                .None => (),
+            }
+            wi_a = wi_a + 1u64
+        }
+        let changed_rt: bool = ensure_runtime_fresh(out_dir, runtime_check_specs, mut out_stamp)?
+        let changed_art: bool = ensure_async_runtime_fresh(out_dir, warm_need_async, mut out_stamp)?
+        if changed_rt || changed_art {
             write_out_stamp(cache_dir, out_dir, mut out_stamp, mod_names)?
         }
         let unlink_diags: Vec<taut_typecheck.DeclDiag> = Vec.new()
@@ -1055,6 +1162,7 @@ pub fn build_project_incremental(
                         internal_source_map: std.bytes.Bytes.new(),
                         exports: clone_strs(e.exports),
                         hoisted_len_caps: clone_hoisted(e.hoisted_len_caps),
+                        needs_async_runtime: entry_needs_async(out_dir, e),
                     })
                 },
                 .None => (),
@@ -1291,7 +1399,23 @@ pub fn build_project_incremental(
     if !any_dirty && !any_need_build {
         std.sys.Fs.make_dir_all(cache_dir.to_owned())?
         std.sys.Fs.make_dir_all(out_dir.to_owned())?
-        if ensure_runtime_fresh(out_dir, runtime_check_specs, mut out_stamp)? {
+        let ws_need_async: bool = false
+        let wi_b: u64 = 0u64
+        while wi_b < n {
+            match cached_entries[wi_b] {
+                .Some(e) => {
+                    if entry_needs_async(out_dir, e) {
+                        ws_need_async = true
+                        break
+                    }
+                },
+                .None => (),
+            }
+            wi_b = wi_b + 1u64
+        }
+        let changed_rt2: bool = ensure_runtime_fresh(out_dir, runtime_check_specs, mut out_stamp)?
+        let changed_art2: bool = ensure_async_runtime_fresh(out_dir, ws_need_async, mut out_stamp)?
+        if changed_rt2 || changed_art2 {
             write_out_stamp(cache_dir, out_dir, mut out_stamp, mod_names)?
         }
         let unlink_diags: Vec<taut_typecheck.DeclDiag> = Vec.new()
@@ -1350,6 +1474,7 @@ pub fn build_project_incremental(
                         internal_source_map: std.bytes.Bytes.new(),
                         exports: clone_strs(e.exports),
                         hoisted_len_caps: clone_hoisted(e.hoisted_len_caps),
+                        needs_async_runtime: entry_needs_async(out_dir, e),
                     })
                 },
                 .None => (),
@@ -1436,6 +1561,22 @@ pub fn build_project_incremental(
         write_bytes_atomic(rt_path, res.runtime_js.view_of())?
         out_stamp.insert("@runtime", "${rt_flag_s}:${rt_hex_cur}")
     }
+    let inc_need_async: bool = res.needs_async_runtime
+    let ia_i: u64 = 0u64
+    while ia_i < n && !inc_need_async {
+        if !dirty[ia_i] {
+            match cached_entries[ia_i] {
+                .Some(e) => {
+                    if entry_needs_async(out_dir, e) {
+                        inc_need_async = true
+                    }
+                },
+                .None => (),
+            }
+        }
+        ia_i = ia_i + 1u64
+    }
+    let _ = ensure_async_runtime_fresh(out_dir, inc_need_async, mut out_stamp)?
 
     let recompiled: Vec<str> = Vec.new()
     let skipped: Vec<str> = Vec.new()
