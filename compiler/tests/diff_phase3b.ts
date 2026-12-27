@@ -1061,6 +1061,35 @@ pub remote fn f_sec(x: List(Secret(Text))) -> Int uses { Async }
           `module DeepPlain\nlevel L1\nrealm shared\n${deepDecls.join("\n")}\npub remote fn f_dp(x: S74) -> Int uses { Async }\n`,
         );
         check((JSON.parse(deepR.stdout) as { ok: boolean }).ok, `75-deep plain non-generic struct chain must pass: ${deepR.stdout}`);
+
+        // Commit 139 — 1,050-field Packet struct + 5-level acyclic generic expansion pass cleanly
+        const pktFields: string[] = [];
+        for (let i = 0; i < 1050; i++) pktFields.push(`f${i}: Array(Int)`);
+        const pktR = runBin(
+          bin,
+          ["__diff-typecheck", "--stdin"],
+          `module WidePacket\nlevel L1\nrealm shared\npub struct Packet { ${pktFields.join(", ")} }\npub remote fn send_pkt(p: Packet) -> Int uses { Async }\n`,
+        );
+        check((JSON.parse(pktR.stdout) as { ok: boolean }).ok, `1,050-field Packet struct must pass wire check: ${pktR.stdout}`);
+
+        const acycR = runBin(
+          bin,
+          ["__diff-typecheck", "--stdin"],
+          `module AcyclicGen
+level L1
+realm shared
+pub type Opt(a) = | None | Some(a)
+pub type Pair(a, b) = | Mk(a, b)
+pub type L5(a) = | V5(a)
+pub type L4(a) = | V4(Pair(L5(Array(a)), L5(Opt(a))))
+pub type L3(a) = | V3(Pair(L4(Array(a)), L4(Opt(a))))
+pub type L2(a) = | V2(Pair(L3(Array(a)), L3(Opt(a))))
+pub type L1(a) = | V1(Pair(L2(Array(a)), L2(Opt(a))))
+pub type L0(a) = | V0(Pair(L1(Array(a)), L1(Opt(a))))
+pub remote fn f_ac(x: L0(Int)) -> Int uses { Async }
+`,
+        );
+        check((JSON.parse(acycR.stdout) as { ok: boolean }).ok, `5-level acyclic generic expansion must pass wire check: ${acycR.stdout}`);
       }
 
       // Hostile payloads MUST return 400 InvalidInput before reaching impl
