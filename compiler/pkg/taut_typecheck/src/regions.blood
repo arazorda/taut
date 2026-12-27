@@ -109,6 +109,7 @@ fn collect_ty_regions_rec(
             let nom = pool.get_nominal_regions(ty)
             pool.union_regions(nom, er)
         },
+        TypeKind.View { msg, .. } => collect_ty_regions_rec(mut pool, msg, mut seen),
         TypeKind.Array { elem } => collect_ty_regions_rec(mut pool, elem, mut seen),
         TypeKind.Tuple { elems } => collect_ty_regions_range(mut pool, elems, mut seen),
         TypeKind.Record { fields } => {
@@ -207,6 +208,7 @@ fn collect_nom_rec(mut pool: TypePool, ty: TypeId, mut seen: std.Set<u32>) -> Re
             let nom = pool.get_nominal_regions(ty)
             pool.union_regions(nom, er)
         },
+        TypeKind.View { msg, .. } => collect_nom_rec(mut pool, msg, mut seen),
         TypeKind.Tuple { elems } => collect_nom_range(mut pool, elems, mut seen),
         TypeKind.Record { fields } => {
             let acc = RegionSetId { raw: 0u32 }
@@ -266,6 +268,7 @@ fn collect_sink_rec(mut pool: TypePool, ty: TypeId, mut seen: std.Set<u32>) -> R
             let er = collect_sink_rec(mut pool, elem, mut seen)
             pool.union_regions(acc, er)
         }
+        TypeKind.View { msg, .. } => collect_sink_rec(mut pool, msg, mut seen),
         TypeKind.Ref { elem } => {
             let er = collect_sink_rec(mut pool, elem, mut seen)
             let nom = pool.get_nominal_regions(ty)
@@ -514,6 +517,10 @@ fn prop_regions_rec(
             let ne = prop_regions_rec(mut pool, elem, rs, mut memo)
             if ne.raw == elem.raw { ty } else { pool.mk_array(ne) }
         }
+        TypeKind.View { msg, content_mask } => {
+            let nm = prop_regions_rec(mut pool, msg, rs, mut memo)
+            if nm.raw == msg.raw { ty } else { pool.mk_view(nm, content_mask) }
+        }
         TypeKind.Ref { elem } => {
             let ne = prop_regions_rec(mut pool, elem, rs, mut memo)
             if ne.raw == elem.raw {
@@ -755,6 +762,15 @@ fn merge_reg_rec(
                             res_tk
                         }
                     }
+                }
+                _ => propagate_regions_into_ty(mut pool, expected, act_all),
+            }
+        }
+        TypeKind.View { msg, content_mask } => {
+            match ka {
+                TypeKind.View { msg: act_msg, .. } => {
+                    let nm = merge_reg_rec(mut pool, msg, act_msg, mut memo)
+                    if nm.raw == msg.raw { expected } else { pool.mk_view(nm, content_mask) }
                 }
                 _ => propagate_regions_into_ty(mut pool, expected, act_all),
             }
@@ -1136,6 +1152,10 @@ fn prop_regions_env_rec(
             let ni = prop_regions_env_rec(mut pool, payloads, inner, rs, mut memo)
             if ni.raw == inner.raw { ty } else { pool.mk_secret(ni) }
         }
+        TypeKind.View { msg, content_mask } => {
+            let nm = prop_regions_env_rec(mut pool, payloads, msg, rs, mut memo)
+            if nm.raw == msg.raw { ty } else { pool.mk_view(nm, content_mask) }
+        }
         TypeKind.ErrorSet { errs } => {
             let changed: bool = false
             let out: Vec<TypeId> = Vec.with_capacity(errs.len.to_u64())
@@ -1275,6 +1295,10 @@ fn stamp_outer_sinks_rec(
                 cloned
             }
         }
+        TypeKind.View { msg, content_mask } => {
+            let nm = stamp_outer_sinks_rec(mut pool, payloads, msg, mut memo)
+            if nm.raw == msg.raw { ty } else { pool.mk_view(nm, content_mask) }
+        }
         TypeKind.Tuple { elems } => {
             let (changed, out) = stamp_outer_sinks_range(mut pool, payloads, elems, mut memo)
             if !changed { ty } else { pool.mk_tuple(out.view_of()) }
@@ -1390,6 +1414,12 @@ fn canon_id(
         TypeKind.Task { elem, .. } => {
             b.push_byte(107u8)
             b.push_u64(canon_id(pool, elem, mut cids, mut cint).to_u64())
+        },
+        TypeKind.View { msg, content_mask } => {
+            b.push_byte(86u8)
+            b.push_u64(canon_id(pool, msg, mut cids, mut cint).to_u64())
+            b.push_byte(58u8)
+            b.push_u64(content_mask.to_u64())
         },
         TypeKind.Secret { inner } => {
             b.push_byte(120u8)
@@ -1541,6 +1571,7 @@ fn nominal_has_ref_rec(
         TypeKind.Array { elem } => nominal_has_ref_rec(mut pool, payloads, elem, mut seen_cids, mut seen_defs, mut cids, mut cint, depth),
         TypeKind.ArrayBuilder { elem, .. } => nominal_has_ref_rec(mut pool, payloads, elem, mut seen_cids, mut seen_defs, mut cids, mut cint, depth),
         TypeKind.Task { elem, .. } => nominal_has_ref_rec(mut pool, payloads, elem, mut seen_cids, mut seen_defs, mut cids, mut cint, depth),
+        TypeKind.View { msg, .. } => nominal_has_ref_rec(mut pool, payloads, msg, mut seen_cids, mut seen_defs, mut cids, mut cint, depth),
         TypeKind.Secret { inner } => nominal_has_ref_rec(mut pool, payloads, inner, mut seen_cids, mut seen_defs, mut cids, mut cint, depth),
         TypeKind.Schema { inner, .. } => nominal_has_ref_rec(mut pool, payloads, inner, mut seen_cids, mut seen_defs, mut cids, mut cint, depth),
         TypeKind.Tuple { elems } => {
@@ -1744,6 +1775,7 @@ fn collect_sink_env_rec(
             let er = collect_sink_env_rec(mut pool, payloads, elem, mut seen_tys, mut seen_defs)
             pool.union_regions(acc, er)
         },
+        TypeKind.View { msg, .. } => collect_sink_env_rec(mut pool, payloads, msg, mut seen_tys, mut seen_defs),
         TypeKind.Ref { elem } => {
             let er = collect_sink_env_rec(mut pool, payloads, elem, mut seen_tys, mut seen_defs)
             if ty_can_carry_region_payload(pool, payloads, elem) {
@@ -1945,6 +1977,7 @@ fn ty_can_carry_rec(
         TypeKind.Task { .. } => true,
         TypeKind.TypeVar { .. } => true,
         TypeKind.Ref { elem } => ty_can_carry_rec(pool, payloads, elem, mut seen_defs, mut seen_tys),
+        TypeKind.View { msg, .. } => ty_can_carry_rec(pool, payloads, msg, mut seen_defs, mut seen_tys),
         TypeKind.Array { elem } => ty_can_carry_rec(pool, payloads, elem, mut seen_defs, mut seen_tys),
         TypeKind.Secret { inner } => ty_can_carry_rec(pool, payloads, inner, mut seen_defs, mut seen_tys),
         TypeKind.Schema { inner, .. } => ty_can_carry_rec(pool, payloads, inner, mut seen_defs, mut seen_tys),

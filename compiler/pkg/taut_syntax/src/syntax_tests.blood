@@ -292,3 +292,139 @@ test "phase 3A.3: duration literal lexing (valid suffixes & rejections)" {
     let bad_4: bool = try { let _ = parse_module("module B\nlevel L1\nrealm server\npub fn f() -> Int = 10d\n", false)?; false } catch { SyntaxDiag { .. } => true }
     assert(bad_1 && bad_2 && bad_3 && bad_4)
 }
+
+test "phase 3B.1: view blocks, foreign component clauses, remote fn, fmt idempotence, and view lowering" {
+    let src: str = """
+module Checkout.View
+level L1
+realm shared
+
+pub foreign component DatePicker(value: Text) -> View(UiMsg)
+  from "./DatePicker"
+  props { value: Text }
+  events { on_select: Date }
+  content { Flow, Phrasing }
+  retains true
+  memo true
+  ssr true
+  trusted false
+  owner "ui-platform"
+  reason "calendar widget"
+
+pub remote fn submit_order(id: Text) -> Int
+  fails { Timeout }
+  uses { Async }
+
+pub export remote fn handle_submit(id: Text) -> Int
+  fails { Timeout }
+  uses { Async }
+= 1
+
+pub view screen(state: State) -> View(UiMsg) content { Flow } = {
+  main(class: "mx-auto max-w-md") {
+    let badge = "Sale"
+    for line in state.items key line.id {
+      Cart.row(line: line, on_remove: RemoveLine { id: line.id })
+    }
+    for raw in state.items {
+      text(raw.name)
+    }
+    if state.show_banner {
+      p() {
+        "Pay "
+        text(badge)
+      }
+    }
+    match state.phase {
+      Ready => button(kind: Button, class: "btn", on_press: PayPressed) {
+        "Pay "
+        text(state.total)
+      },
+      Paying => Ui.busy(label: "Processing"),
+      Done => {
+        "Receipt ready"
+        ("Wrapped")
+        br()
+      },
+    }
+  }
+}
+"""
+    let ast1: Ast = try {
+        parse_module(src, false)?
+    } catch {
+        SyntaxDiag { .. } => {
+            assert(false)
+            return ()
+        },
+    }
+    let f1: str = format_module(ast1)
+    assert(f1.contains("content { Flow, Phrasing }"))
+    assert(f1.contains("memo true"))
+    assert(f1.contains("ssr true"))
+    assert(f1.contains("owner \"ui-platform\""))
+    assert(f1.contains("reason \"calendar widget\""))
+    assert(f1.contains("pub remote fn submit_order(\n  id: Text,\n) -> Int"))
+    assert(f1.contains("pub export remote fn handle_submit(\n  id: Text,\n) -> Int"))
+    assert(f1.contains("pub view screen(\n  state: State,\n) -> View(UiMsg) content { Flow } = {"))
+    assert(f1.contains("for line in state.items key line.id {"))
+    assert(f1.contains("for raw in state.items {"))
+    // Formatter idempotence
+    let ast2: Ast = try {
+        parse_module(f1, false)?
+    } catch {
+        SyntaxDiag { .. } => {
+            assert(false)
+            return ()
+        },
+    }
+    let f2: str = format_module(ast2)
+    assert(f1 == f2)
+    // Pure view elaboration (`taut query --lowered`)
+    let lowered: str = lower_all_views_source(ast1)
+    assert(lowered.contains("// content { Flow }"))
+    assert(lowered.contains("pub fn screen(\n  state: State,\n) -> View(UiMsg)"))
+    assert(lowered.contains("uses {}"))
+    assert(lowered.contains("fails {}"))
+    assert(lowered.contains("Html.el(\"main\", { class: \"mx-auto max-w-md\" },"))
+    assert(lowered.contains("Html.el(\"button\", { kind: Button, class: \"btn\", on_press: PayPressed }, View.fragment(["))
+    assert(lowered.contains("Html.el(\"br\", {}, View.empty)"))
+    assert(lowered.contains("text(\"Pay \")"))
+    assert(lowered.contains("text(\"Wrapped\")"))
+    assert(lowered.contains("Array.map_keyed(state.items, key: fn(line) => line.id, body: fn(line) =>"))
+    assert(lowered.contains("Array.map_keyed(state.items, key: /* missing key */ _, body: fn(raw) =>"))
+    assert(lowered.contains("} else { View.empty }"))
+    // Verify `for` without `key` parsed with `key == NO_ID`
+    let saw_unkeyed: bool = false
+    let ei: u64 = 0u64
+    while ei < ast1.exprs.len() {
+        match ast1.exprs[ei].kind {
+            ExprKind.For { key, .. } => {
+                if key == NO_ID { saw_unkeyed = true }
+            },
+            _ => {},
+        }
+        ei = ei + 1u64
+    }
+    assert(saw_unkeyed)
+    // Trailing-block calls MUST be rejected outside `view`, inside `view` call args, and inside `view` `let` RHS.
+    let tb_outside: bool = try {
+        let _ = parse_module("module Bad\nlevel L1\nrealm shared\npub fn f() -> Int = div() { 1 }\n", false)?
+        false
+    } catch {
+        SyntaxDiag { code, .. } => code == SyntaxCode.TrailingBlockOutsideView,
+    }
+    let tb_arg: bool = try {
+        let _ = parse_module("module Bad\nlevel L1\nrealm shared\npub view v() -> View(M) = { box(x: div() { \"a\" }) }\n", false)?
+        false
+    } catch {
+        SyntaxDiag { code, .. } => code == SyntaxCode.TrailingBlockOutsideView,
+    }
+    let tb_let: bool = try {
+        let _ = parse_module("module Bad\nlevel L1\nrealm shared\npub view v() -> View(M) = {\n  let x = div() { \"a\" }\n  x\n}\n", false)?
+        false
+    } catch {
+        SyntaxDiag { code, .. } => code == SyntaxCode.TrailingBlockOutsideView,
+    }
+    assert(tb_outside && tb_arg && tb_let)
+}

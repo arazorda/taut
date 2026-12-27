@@ -140,10 +140,15 @@ fn check_expr_inner(mut ctx: CheckCtx, expr_id: u32, expected: TypeId) -> TypeId
         taut_syntax.ExprKind.TupleIndex { target, index } => check_tuple_index(mut ctx, target, index, sp),
         taut_syntax.ExprKind.Index { target, index } => check_index_expr(mut ctx, target, index, sp),
         taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
-            if trailing_block != taut_syntax.NO_ID {
+            if trailing_block != taut_syntax.NO_ID && !ctx.in_view {
                 let _ = check_expr(mut ctx, trailing_block, TypeId { raw: NO_TYPE })
-                ctx.diag("ArityMismatch", sp, "Unexpected trailing block argument")
+                ctx.diag("TrailingBlockOutsideView", sp, "Unexpected trailing block argument outside a 'view'")
                 return TY_NEVER
+            }
+            if trailing_block != taut_syntax.NO_ID && ctx.in_view {
+                let vm: TypeId = if ctx.view_msg_ty.raw != NO_TYPE { ctx.view_msg_ty } else { ctx.env.pool.mk_type_var("_msg", true) }
+                let cm: u16 = check_view_child_expr(mut ctx, ctx.cur_expr_id, vm, VIEW_CONTENT_ALL, ctx.view_forbid_mask)
+                return ctx.env.pool.mk_view(vm, cm)
             }
             let prev_gs_c: bool = ctx.in_ghost_stmt
             ctx.in_ghost_stmt = cur_ghost_stmt
@@ -152,6 +157,9 @@ fn check_expr_inner(mut ctx: CheckCtx, expr_id: u32, expected: TypeId) -> TypeId
             r_c
         },
         taut_syntax.ExprKind.Await { target } => {
+            if ctx.in_view {
+                ctx.diag("ViewPurityViolation", sp, "'.await' is forbidden inside a pure 'view'")
+            }
             let prev_aw: bool = ctx.in_await_target
             let prev_la: bool = ctx.last_expr_async
             if ctx.in_sync_cb {
@@ -206,6 +214,9 @@ fn check_expr_inner(mut ctx: CheckCtx, expr_id: u32, expected: TypeId) -> TypeId
             res
         },
         taut_syntax.ExprKind.Fail { error } => {
+            if ctx.in_view {
+                ctx.diag("ViewPurityViolation", sp, "'fail' is forbidden inside a pure 'view'")
+            }
             if ctx.in_contract {
                 ctx.diag("ImpureContractExpr", sp, "`fail` is not allowed inside contracts (use `Fail(...)`)")
             }
@@ -265,7 +276,12 @@ fn check_expr_inner(mut ctx: CheckCtx, expr_id: u32, expected: TypeId) -> TypeId
             ctx.cur_fn_has_assume = true
             check_expr(mut ctx, body, expected)
         },
-        taut_syntax.ExprKind.Block { stmts, tail, is_view: _ } => {
+        taut_syntax.ExprKind.Block { stmts, tail, is_view } => {
+            if is_view {
+                let vm: TypeId = if ctx.view_msg_ty.raw != NO_TYPE { ctx.view_msg_ty } else { ctx.env.pool.mk_type_var("_msg", true) }
+                let cm: u16 = check_view_block(mut ctx, stmts, tail, vm, VIEW_CONTENT_ALL, ctx.view_forbid_mask)
+                return ctx.env.pool.mk_view(vm, cm)
+            }
             let prev_ho_b: bool = ctx.hint_only
             ctx.hint_only = cur_hint_only
             let r_bk: TypeId = check_block_expr(mut ctx, stmts, tail, sp, expected)
@@ -613,6 +629,27 @@ fn check_ident_expr(
     // 1b. If expected type is explicitly `RoundingMode`, prefer built-in rounding mode literals over shadowing user variants.
     if expected.raw == TY_ROUNDING_MODE.raw && (nm == "HalfEven" || nm == "Floor" || nm == "Ceil" || nm == "Trunc") {
         return TY_ROUNDING_MODE
+    }
+    // 1c. Built-in UI ADT constructors (`ButtonKind.{Button,Submit,Reset}`, `ImgAlt.Decorative`).
+    if nm == "Button" || nm == "Submit" || nm == "Reset" {
+        if expected.raw != NO_TYPE {
+            match ctx.env.pool.kind(expected) {
+                TypeKind.Adt { def, .. } => {
+                    if def.raw == ctx.env.button_kind_def.raw { return expected }
+                },
+                _ => {},
+            }
+        }
+    }
+    if nm == "Decorative" {
+        if expected.raw != NO_TYPE {
+            match ctx.env.pool.kind(expected) {
+                TypeKind.Adt { def, .. } => {
+                    if def.raw == ctx.env.img_alt_def.raw { return expected }
+                },
+                _ => {},
+            }
+        }
     }
     // 2. Top-level `let`, `fn`, or nullary ADT/Error constructor in current module (check BEFORE RoundingMode!)
     let segs: Vec<str> = Vec.new()
@@ -1925,6 +1962,12 @@ fn cmp_types_compat_rec(pool: TypePool, a: TypeId, b: TypeId, mut seen: std.Set<
                 _ => return false,
             }
         },
+        TypeKind.View { msg: ma, .. } => {
+            match kb {
+                TypeKind.View { msg: mb, .. } => return cmp_types_compat_rec(pool, ma, mb, mut seen),
+                _ => return false,
+            }
+        },
         _ => {},
     }
     match kb {
@@ -2104,7 +2147,7 @@ fn check_array_expr(
             elem_ty = t
         } else if ehint.raw != NO_TYPE && !ehint_is_unnarrowed && !arr_hint_only {
             let _ = ctx.check_assign(ehint, t, esp, "array_lit_elem")
-            elem_ty = join_branch_regions_env(mut ctx.env.pool, ctx.env.payloads, elem_ty, t)
+            elem_ty = join_branch_ty_env(mut ctx.env.pool, ctx.env.payloads, elem_ty, t)
         } else if !cmp_types_compatible(ctx.env.pool, elem_ty, t) {
             check_distinct_builder_regions(mut ctx, elem_ty, t, esp)
             let _ = ctx.check_assign(elem_ty, t, esp, "array_elem")
@@ -3561,6 +3604,23 @@ fn check_field_expr(
                 }
             }
             if q == "Int" && (fnm == "MIN" || fnm == "MAX") { return TY_INT }
+            if q == "ButtonKind" && (fnm == "Button" || fnm == "Submit" || fnm == "Reset") {
+                return ctx.env.pool.mk_adt(ctx.env.button_kind_def, [], false)
+            }
+            if q == "ImgAlt" && fnm == "Decorative" {
+                return ctx.env.pool.mk_adt(ctx.env.img_alt_def, [], false)
+            }
+            if q == "View" && fnm == "empty" {
+                let em: TypeId = if expected.raw != NO_TYPE {
+                    match ctx.env.pool.kind(expected) {
+                        TypeKind.View { msg, .. } => msg,
+                        _ => ctx.env.pool.mk_type_var("_msg", true),
+                    }
+                } else {
+                    ctx.env.pool.mk_type_var("_msg", true)
+                }
+                return ctx.env.pool.mk_view(em, VIEW_CONTENT_EMPTY)
+            }
             if q == "Core.Int" && (fnm == "MIN" || fnm == "MAX") && ctx.has_import("Core.Int") { return TY_INT }
             if q == "Int32" && (fnm == "MIN" || fnm == "MAX") { return TY_INT32 }
             if q == "Core.Int32" && (fnm == "MIN" || fnm == "MAX") && ctx.has_import("Core.Int32") { return TY_INT32 }
@@ -5319,6 +5379,16 @@ fn join_dom_unnarrowed(mut pool: TypePool, a: TypeId, b: TypeId, mut memo: std.M
                 TypeKind.Secret { inner: ib } => {
                     let ni: TypeId = join_dom_unnarrowed(mut pool, ia, ib, mut memo)
                     if ni.raw != ia.raw { pool.mk_secret(ni) } else { a }
+                },
+                _ => a,
+            }
+        },
+        TypeKind.View { msg: ma, content_mask: cma } => {
+            match kb {
+                TypeKind.View { msg: mb, content_mask: cmb } => {
+                    let nm: TypeId = join_dom_unnarrowed(mut pool, ma, mb, mut memo)
+                    let cm: u16 = cma | cmb
+                    if nm.raw != ma.raw || cm != cma { pool.mk_view(nm, cm) } else { a }
                 },
                 _ => a,
             }

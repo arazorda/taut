@@ -1640,6 +1640,8 @@ fn check_builtin_call(
     if is_typed_sink(full_sink) {
         if args_sr.len < 1u32 || (full_sink != "Sql.query" && args_sr.len != 1u32) || (full_sink == "Sql.query" && args_sr.len > 2u32) {
             ctx.diag("ArityMismatch", sp, "${full_sink} received invalid argument count ${args_sr.len}")
+            if full_sink == "Url.parse_literal" { return Option.Some(ctx.env.pool.mk_opaque(ctx.env.url_def, [])) }
+            if full_sink == "ClassList.of" { return Option.Some(ctx.env.pool.mk_opaque(ctx.env.class_list_def, [])) }
             return Option.Some(TY_STATIC_TEXT)
         }
         let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
@@ -1687,6 +1689,12 @@ fn check_builtin_call(
                     ctx.diag("TypeMismatch", a1.span, "Sql.query params expects Array(SqlParam), got '${s1}'")
                 },
             }
+        }
+        if full_sink == "Url.parse_literal" && expected.raw != TY_STATIC_TEXT.raw {
+            return Option.Some(ctx.env.pool.mk_opaque(ctx.env.url_def, []))
+        }
+        if full_sink == "ClassList.of" && expected.raw != TY_STATIC_TEXT.raw {
+            return Option.Some(ctx.env.pool.mk_opaque(ctx.env.class_list_def, []))
         }
         return Option.Some(TY_STATIC_TEXT)
     }
@@ -2235,6 +2243,9 @@ fn check_builtin_call(
 
     // --- Scope.* & Task.* (Phase 3A structured concurrency) ---
     if q == "Scope" {
+        if ctx.in_view {
+            ctx.diag("ViewPurityViolation", sp, "'Scope.${fn_name}' is forbidden inside a pure 'view'")
+        }
         if fn_name == "spawn" {
             return Option.Some(check_scope_spawn(mut ctx, args_sr, sp, expected))
         }
@@ -2281,6 +2292,9 @@ fn check_builtin_call(
 
     // --- Ref.* (Phase 3A mutable simulation cell) ---
     if q == "Ref" {
+        if ctx.in_view {
+            ctx.diag("ViewPurityViolation", sp, "'Ref.${fn_name}' is forbidden inside a pure 'view'")
+        }
         if fn_name == "new" {
             return Option.Some(check_ref_new(mut ctx, args_sr, sp, expected))
         }
@@ -2295,6 +2309,115 @@ fn check_builtin_call(
     // --- Assert.* (Phase 3A test/simulation assertions) ---
     if q == "Assert" && fn_name == "that" {
         return Option.Some(check_assert_that(mut ctx, args_sr, sp))
+    }
+
+    // --- Phase 3B UI Builtins: View.*, Url.*, ClassList.*, ImgAlt.Description ---
+    if q == "View" {
+        if fn_name == "fragment" {
+            if args_sr.len != 1u32 {
+                ctx.diag("ArityMismatch", sp, "View.fragment expects 1 argument (Array(View(m))), got ${args_sr.len}")
+                return Option.Some(TY_ERROR)
+            }
+            let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+            let t0: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+            match ctx.env.pool.kind(t0) {
+                TypeKind.Array { elem } => {
+                    match ctx.env.pool.kind(elem) {
+                        TypeKind.View { .. } => return Option.Some(elem),
+                        TypeKind.TypeVar { is_infer: true, .. } => {
+                            let m: TypeId = if expected.raw != NO_TYPE {
+                                match ctx.env.pool.kind(expected) {
+                                    TypeKind.View { msg, .. } => msg,
+                                    _ => ctx.env.pool.mk_type_var("_msg", true),
+                                }
+                            } else {
+                                ctx.env.pool.mk_type_var("_msg", true)
+                            }
+                            return Option.Some(ctx.env.pool.mk_view(m, VIEW_CONTENT_EMPTY))
+                        },
+                        _ => {
+                            let es: str = format_type(ctx.env.pool, ctx.env.interner, elem)
+                            ctx.diag("TypeMismatch", a0.span, "View.fragment expects Array(View(m)), got Array(${es})")
+                            return Option.Some(TY_ERROR)
+                        },
+                    }
+                },
+                _ => {
+                    let s0: str = format_type(ctx.env.pool, ctx.env.interner, t0)
+                    ctx.diag("TypeMismatch", a0.span, "View.fragment expects Array(View(m)), got '${s0}'")
+                    return Option.Some(TY_ERROR)
+                },
+            }
+        }
+        if fn_name == "map" {
+            if args_sr.len != 2u32 {
+                ctx.diag("ArityMismatch", sp, "View.map expects 2 arguments (v: View(a), f: fn(a) -> b), got ${args_sr.len}")
+                return Option.Some(TY_ERROR)
+            }
+            let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+            let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
+            let vty: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+            let (msg_a, mask_a): (TypeId, u16) = match ctx.env.pool.kind(vty) {
+                TypeKind.View { msg, content_mask } => (msg, content_mask),
+                _ => {
+                    let vs: str = format_type(ctx.env.pool, ctx.env.interner, vty)
+                    ctx.diag("TypeMismatch", a0.span, "View.map expects View(a) as first argument, got '${vs}'")
+                    return Option.Some(TY_ERROR)
+                },
+            }
+            let fty: TypeId = check_expr(mut ctx, a1.value, TypeId { raw: NO_TYPE })
+            match ctx.env.pool.kind(fty) {
+                TypeKind.Fn { params, ret, fails, uses, .. } => {
+                    if uses.len > 0u32 || fails.len > 0u32 {
+                        ctx.diag("ViewPurityViolation", a1.span, "View.map callback must be pure (uses {}, fails {})")
+                    }
+                    if params.len != 1u32 {
+                        ctx.diag("ArityMismatch", a1.span, "View.map callback expects 1 parameter, got ${params.len}")
+                    } else {
+                        let _ = ctx.check_assign(ctx.env.pool.id_at(params, 0u32), msg_a, a1.span, "View.map")
+                    }
+                    return Option.Some(ctx.env.pool.mk_view(ret, mask_a))
+                },
+                _ => {
+                    ctx.diag("TypeMismatch", a1.span, "View.map expects a pure function 'fn(a) -> b' as second argument")
+                    return Option.Some(TY_ERROR)
+                },
+            }
+        }
+    }
+    if q == "Url" {
+        // Note: `Url.parse_literal` is validated and returned as `Url` by the L1 typed-sink path above.
+        if fn_name == "parse" && args_sr.len == 1u32 {
+            let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+            let t0: TypeId = check_expr(mut ctx, a0.value, TY_TEXT)
+            let _ = ctx.check_assign(TY_TEXT, t0, a0.span, "Url.parse")
+            return Option.Some(ctx.env.pool.mk_opaque(ctx.env.url_def, []))
+        }
+    }
+    if q == "ClassList" {
+        // Note: `ClassList.of` is validated and returned as `ClassList` by the L1 typed-sink path above.
+        if fn_name == "from" && args_sr.len == 1u32 {
+            let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+            let t0: TypeId = check_expr(mut ctx, a0.value, ctx.env.pool.mk_array(TY_STATIC_TEXT))
+            let _ = ctx.check_assign(ctx.env.pool.mk_array(TY_STATIC_TEXT), t0, a0.span, "ClassList.from")
+            return Option.Some(ctx.env.pool.mk_opaque(ctx.env.class_list_def, []))
+        }
+        if fn_name == "join" && args_sr.len == 2u32 {
+            let cl_ty: TypeId = ctx.env.pool.mk_opaque(ctx.env.class_list_def, [])
+            let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+            let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
+            let t0: TypeId = check_expr(mut ctx, a0.value, cl_ty)
+            let t1: TypeId = check_expr(mut ctx, a1.value, cl_ty)
+            let _ = ctx.check_assign(cl_ty, t0, a0.span, "ClassList.join")
+            let _ = ctx.check_assign(cl_ty, t1, a1.span, "ClassList.join")
+            return Option.Some(cl_ty)
+        }
+    }
+    if q == "ImgAlt" && fn_name == "Description" && args_sr.len == 1u32 {
+        let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+        let t0: TypeId = check_expr(mut ctx, a0.value, TY_TEXT)
+        let _ = ctx.check_assign(TY_TEXT, t0, a0.span, "ImgAlt.Description")
+        return Option.Some(ctx.env.pool.mk_adt(ctx.env.img_alt_def, [], false))
     }
 
     // --- ArrayBuilder.* ---
@@ -4482,6 +4605,9 @@ fn check_call_expr_inner(
                         let finfo: FnInfo = ctx.env.fns[lk.idx.to_u64()]
                         return check_user_fn_call(mut ctx, finfo, args_sr, sp, expected)
                     }
+                    if lk.found && !lk.is_private && (lk.kind == DECL_KIND_VIEW || lk.kind == DECL_KIND_FOREIGN_COMP) {
+                        return check_view_or_fc_call(mut ctx, lk.kind == DECL_KIND_VIEW, lk.idx, args_sr, sp)
+                    }
                     // Check local/imported ADT tuple ctor `Opt.Some(1)` / `Sh.Ci(3)` / `One.N("x")`!
                     let q_lk: SymbolLookup = {
                         let qs: Vec<str> = Vec.new()
@@ -4565,6 +4691,23 @@ fn check_call_expr_inner(
             if lk.found && lk.kind == DECL_KIND_FN {
                 let finfo: FnInfo = ctx.env.fns[lk.idx.to_u64()]
                 return check_user_fn_call_pipe_ex(mut ctx, finfo, false, TypeId { raw: NO_TYPE }, args_sr, sp, false, expected)
+            }
+            if lk.found && !lk.is_private && (lk.kind == DECL_KIND_VIEW || lk.kind == DECL_KIND_FOREIGN_COMP) {
+                return check_view_or_fc_call(mut ctx, lk.kind == DECL_KIND_VIEW, lk.idx, args_sr, sp)
+            }
+            if nm == "text" && args_sr.len == 1u32 {
+                let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+                let t0: TypeId = check_expr(mut ctx, a0.value, TY_TEXT)
+                let _ = ctx.check_assign(TY_TEXT, t0, a0.span, "text")
+                let m_t: TypeId = if expected.raw != NO_TYPE {
+                    match ctx.env.pool.kind(expected) {
+                        TypeKind.View { msg, .. } => msg,
+                        _ => ctx.env.pool.mk_type_var("_msg", true),
+                    }
+                } else {
+                    ctx.env.pool.mk_type_var("_msg", true)
+                }
+                return ctx.env.pool.mk_view(m_t, VIEW_CONTENT_PHRASING)
             }
             // Phase 3A structured concurrency & static layer DI (`with_scope`, `with_layer`).
             if nm == "with_scope" {
@@ -4665,6 +4808,38 @@ fn check_call_expr_inner(
             if lk.found && !lk.is_private && lk.kind == DECL_KIND_FN {
                 let finfo: FnInfo = ctx.env.fns[lk.idx.to_u64()]
                 return check_user_fn_call(mut ctx, finfo, args_sr, sp, expected)
+            }
+            if lk.found && !lk.is_private && (lk.kind == DECL_KIND_VIEW || lk.kind == DECL_KIND_FOREIGN_COMP) {
+                return check_view_or_fc_call(mut ctx, lk.kind == DECL_KIND_VIEW, lk.idx, args_sr, sp)
+            }
+            if segs.len() == 1u64 && segs[0u64] == "text" && args_sr.len == 1u32 {
+                let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+                let t0: TypeId = check_expr(mut ctx, a0.value, TY_TEXT)
+                let _ = ctx.check_assign(TY_TEXT, t0, a0.span, "text")
+                let m_t: TypeId = if expected.raw != NO_TYPE {
+                    match ctx.env.pool.kind(expected) {
+                        TypeKind.View { msg, .. } => msg,
+                        _ => ctx.env.pool.mk_type_var("_msg", true),
+                    }
+                } else {
+                    ctx.env.pool.mk_type_var("_msg", true)
+                }
+                return ctx.env.pool.mk_view(m_t, VIEW_CONTENT_PHRASING)
+            }
+            if segs.len() == 1u64 && segs[0u64] == "Description" && args_sr.len == 1u32 {
+                if expected.raw != NO_TYPE {
+                    match ctx.env.pool.kind(expected) {
+                        TypeKind.Adt { def, .. } => {
+                            if def.raw == ctx.env.img_alt_def.raw {
+                                let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+                                let t0: TypeId = check_expr(mut ctx, a0.value, TY_TEXT)
+                                let _ = ctx.check_assign(TY_TEXT, t0, a0.span, "ImgAlt.Description")
+                                return expected
+                            }
+                        },
+                        _ => {},
+                    }
+                }
             }
             if segs.len() >= 1u64 {
                 let last_nm: str = segs[segs.len() - 1u64].clone()
@@ -4965,6 +5140,9 @@ fn check_call_expr_inner(
                         return TY_NEVER
                     }
                     return check_user_fn_call_pipe_ex(mut ctx, finfo, false, TypeId { raw: NO_TYPE }, args_sr, sp, true, expected)
+                }
+                if lk.found && !lk.is_private && (lk.kind == DECL_KIND_VIEW || lk.kind == DECL_KIND_FOREIGN_COMP) {
+                    return check_view_or_fc_call(mut ctx, lk.kind == DECL_KIND_VIEW, lk.idx, args_sr, sp)
                 }
             },
             taut_syntax.ExprKind.PathExpr { path } => {
@@ -6705,6 +6883,10 @@ fn check_user_fn_call_pipe_ex(
             ctx.diag("MisplacedFoldInvariant", aa.span, "'invariant' argument is only allowed inside 'Array.fold'")
         }
         iai = iai + 1u32
+    }
+    // Phase 3B: strict view purity — cannot invoke functions with `uses` or `fails`.
+    if ctx.in_view && (finfo.uses_names.len() > 0u64 || finfo.fails_names.len() > 0u64) {
+        ctx.diag("ViewPurityViolation", sp, "Cannot call impure/fallible function '${finfo.name}' inside a pure 'view'")
     }
     // Check `uses` capability subset — omitted `uses` means pure `uses {}`!
     let is_async: bool = false
