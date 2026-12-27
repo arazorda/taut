@@ -156,15 +156,30 @@ fn check_expr_inner(mut ctx: CheckCtx, expr_id: u32, expected: TypeId) -> TypeId
             let prev_la: bool = ctx.last_expr_async
             ctx.in_await_target = true
             ctx.last_expr_async = false
-            let rty: TypeId = check_expr(mut ctx, target, expected)
+            let exp_t: TypeId = expected
+            let rty: TypeId = check_expr(mut ctx, target, exp_t)
             let was_async: bool = ctx.last_expr_async
             ctx.in_await_target = prev_aw
             ctx.last_expr_async = prev_la
+            // Allow `.await` on `Task(reg, T)` values (unwrapping to `T` and requiring `Async`).
+            match ctx.env.pool.kind(rty) {
+                TypeKind.Task { elem, reg: _ } => {
+                    if !ctx.has_capability("Async") {
+                        if ctx.in_top_level_let {
+                            ctx.diag("MissingCapability", sp, "Top-level initializer cannot await Task (requires 'Async')")
+                        } else {
+                            ctx.diag("MissingCapability", sp, "Awaiting a Task requires capability 'Async' in 'uses'")
+                        }
+                    }
+                    return elem
+                },
+                _ => {},
+            }
             if !was_async && ctx.env.pool.kind(rty) != TypeKind.Never {
                 if ctx.in_top_level_let {
                     ctx.diag("MissingCapability", sp, "Top-level initializer cannot await async expression (requires 'Async')")
                 } else {
-                    ctx.diag("InvalidAwait", sp, "'.await' can only be applied to an Async call")
+                    ctx.diag("InvalidAwait", sp, "'.await' can only be applied to an Async call or Task")
                 }
             }
             rty
@@ -4860,6 +4875,32 @@ fn preserve_builder_reg(mut pool: TypePool, exp: TypeId, act: TypeId) -> TypeId 
             }
             exp
         },
+        TypeKind.Scope { reg: er } => {
+            if er == IMPLICIT_PARAM_REGION {
+                match pool.kind(act) {
+                    TypeKind.Scope { reg: ar } => {
+                        if ar != IMPLICIT_PARAM_REGION {
+                            return pool.mk_scope(ar)
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            exp
+        },
+        TypeKind.Task { elem: ee, reg: er } => {
+            if er == IMPLICIT_PARAM_REGION {
+                match pool.kind(act) {
+                    TypeKind.Task { elem: _, reg: ar } => {
+                        if ar != IMPLICIT_PARAM_REGION {
+                            return pool.mk_task(ee, ar)
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            exp
+        },
         _ => exp,
     }
 }
@@ -4880,6 +4921,26 @@ fn check_distinct_builder_regions_rec(mut ctx: CheckCtx, a: TypeId, b: TypeId, s
                 TypeKind.ArrayBuilder { elem: _, reg: rb } => {
                     if ra != IMPLICIT_PARAM_REGION && rb != IMPLICIT_PARAM_REGION && ra != rb {
                         ctx.diag("TypeMismatch", sp, "Cannot join ArrayBuilder values from distinct regions")
+                    }
+                },
+                _ => {},
+            }
+        },
+        TypeKind.Scope { reg: ra } => {
+            match ctx.env.pool.kind(b) {
+                TypeKind.Scope { reg: rb } => {
+                    if ra != IMPLICIT_PARAM_REGION && rb != IMPLICIT_PARAM_REGION && ra != rb {
+                        ctx.diag("TypeMismatch", sp, "Cannot join Scope values from distinct regions")
+                    }
+                },
+                _ => {},
+            }
+        },
+        TypeKind.Task { elem: _, reg: ra } => {
+            match ctx.env.pool.kind(b) {
+                TypeKind.Task { elem: _, reg: rb } => {
+                    if ra != IMPLICIT_PARAM_REGION && rb != IMPLICIT_PARAM_REGION && ra != rb {
+                        ctx.diag("TypeMismatch", sp, "Cannot join Task values from distinct regions")
                     }
                 },
                 _ => {},
@@ -5993,6 +6054,14 @@ fn check_lambda_expr(
                             let rs_b: RegionSetId = region_set_from_single(mut ctx.env.pool, reg)
                             captured_regs = ctx.env.pool.union_regions(captured_regs, rs_b)
                         },
+                        TypeKind.Scope { reg } => {
+                            let rs_s: RegionSetId = region_set_from_single(mut ctx.env.pool, reg)
+                            captured_regs = ctx.env.pool.union_regions(captured_regs, rs_s)
+                        },
+                        TypeKind.Task { elem: _, reg } => {
+                            let rs_t: RegionSetId = region_set_from_single(mut ctx.env.pool, reg)
+                            captured_regs = ctx.env.pool.union_regions(captured_regs, rs_t)
+                        },
                         _ => {},
                     }
                 },
@@ -6141,6 +6210,8 @@ fn check_lambda_expr(
     let final_ret: TypeId = if ret_hint.raw != NO_TYPE {
         let is_ab_bty: bool = match ctx.env.pool.kind(bty) {
             TypeKind.ArrayBuilder { elem: _, reg: r } => r != IMPLICIT_PARAM_REGION,
+            TypeKind.Scope { reg: r } => r != IMPLICIT_PARAM_REGION,
+            TypeKind.Task { elem: _, reg: r } => r != IMPLICIT_PARAM_REGION,
             _ => false,
         }
         if ctx.check_assign(ret_hint, bty, ctx.ast.exprs[body.to_u64()].span, "return") {

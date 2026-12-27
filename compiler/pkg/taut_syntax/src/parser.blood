@@ -1118,6 +1118,140 @@ fn parse_top_decl(mut p: Parser) -> TopDecl fails { SyntaxDiag } {
         return parse_fn_decl(mut p, attrs, is_pub, false, FnModifier.Fn, start_sp)?
     }
 
+    // Phase 3A contextual `layer Name [provides { Cap, ... }] [uses { ... }] = { Cap: expr, ... } | <expr>`
+    if p_is_ctx(p, "layer", 0i64) && p_check(p, TokenKind.UpperIdent, 1i64) {
+        let _ = p_advance(mut p)
+        let name: u32 = p_expect_upper(mut p, "layer name")?
+        let provides_ids: Vec<u32> = Vec.new()
+        let has_uses: bool = false
+        let uses_sr: SliceRange = SliceRange.empty()
+        if p_is_ctx(p, "provides", 0i64) {
+            let _ = p_advance(mut p)
+            let popen: Token = p_expect(mut p, TokenKind.LBrace, "'{'")?
+            let p_has_tc: bool = false
+            let p_first_sp: NodeSpan = NodeSpan.from_tok(popen)
+            let p_last_sp: NodeSpan = p_first_sp
+            while !p_check(p, TokenKind.RBrace, 0i64) && !p_is_end(p) {
+                p_has_tc = false
+                let pid: u32 = p_parse_upper_path(mut p)?
+                let psp: NodeSpan = p.ast.paths[pid.to_u64()].span
+                if provides_ids.len() == 0u64 { p_first_sp = psp }
+                p_last_sp = psp
+                provides_ids.push(pid)
+                if p_match(mut p, TokenKind.Comma) {
+                    p_has_tc = true
+                } else {
+                    break
+                }
+            }
+            let pclose: Token = p_expect(mut p, TokenKind.RBrace, "'}'")?
+            p_check_trailing_comma(mut p, "layer provides list", popen, pclose, provides_ids.len(), p_first_sp, p_last_sp, p_has_tc, false)?
+        }
+        if p_check(p, TokenKind.KwUses, 0i64) {
+            let (sr, _usp) = p_parse_uses_clause(mut p)?
+            has_uses = true
+            uses_sr = sr
+        }
+        let _ = p_expect(mut p, TokenKind.Eq, "'='")?
+        let b_start: u32 = p.ast.layer_bindings.len().to_u32()
+        let b_count: u64 = 0u64
+        let has_body_expr: bool = false
+        let body_expr: u32 = NO_ID
+        let end_sp: NodeSpan = start_sp
+        if p_check(p, TokenKind.LBrace, 0i64) {
+            let open: Token = p_advance(mut p)
+            let has_tc: bool = false
+            let first_sp: NodeSpan = NodeSpan.from_tok(open)
+            let last_sp: NodeSpan = first_sp
+            while !p_check(p, TokenKind.RBrace, 0i64) && !p_is_end(p) {
+                has_tc = false
+                let cap_id: u32 = p_expect_upper(mut p, "capability name")?
+                let csp: NodeSpan = p.ast.idents[cap_id.to_u64()].span
+                if b_count == 0u64 { first_sp = csp }
+                let _ = p_expect(mut p, TokenKind.Colon, "':'")?
+                let val_id: u32 = p_parse_expr(mut p)?
+                let vsp: NodeSpan = p.ast.exprs[val_id.to_u64()].span
+                last_sp = vsp
+                p.ast.layer_bindings.push(LayerBinding { cap: cap_id, value: val_id, span: NodeSpan.merge(csp, vsp) })
+                b_count = b_count + 1u64
+                if p_match(mut p, TokenKind.Comma) {
+                    has_tc = true
+                } else {
+                    break
+                }
+            }
+            let close: Token = p_expect(mut p, TokenKind.RBrace, "'}'")?
+            p_check_trailing_comma(mut p, "layer binding list", open, close, b_count, first_sp, last_sp, has_tc, false)?
+            end_sp = NodeSpan.from_tok(close)
+        } else {
+            has_body_expr = true
+            body_expr = p_parse_expr(mut p)?
+            end_sp = p.ast.exprs[body_expr.to_u64()].span
+        }
+        let b_sr = SliceRange { start: b_start, len: b_count.to_u32() }
+        return TopDecl.Layer(LayerDecl {
+            attrs, is_pub, name,
+            provides: p_push_id_slice(mut p, provides_ids),
+            has_uses, uses_clause: uses_sr,
+            bindings: b_sr,
+            has_body_expr, body_expr,
+            span: NodeSpan.merge(start_sp, end_sp),
+        })
+    }
+
+    // Phase 3A contextual `test "name" [uses { ... }] [fails ...] = <expr>`
+    // and `simulate "name" [uses { ... }] [fails ...] = <expr>`
+    if (p_is_ctx(p, "test", 0i64) || p_is_ctx(p, "simulate", 0i64)) && p_check(p, TokenKind.StringLit, 1i64) {
+        let kw_tok: Token = p_advance(mut p)
+        let is_sim: bool = p_text(p, kw_tok) == "simulate"
+        let nm_tok: Token = p_expect(mut p, TokenKind.StringLit, "test/simulate name string")?
+        let tname: str = p.ts.strings[nm_tok.aux.to_u64()].clone()
+        let has_uses: bool = false
+        let uses_sr: SliceRange = SliceRange.empty()
+        let has_fails: bool = false
+        let fails_set: bool = false
+        let fails_sr: SliceRange = SliceRange.empty()
+        loop {
+            if p_check(p, TokenKind.KwUses, 0i64) {
+                if has_uses {
+                    fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate `uses` clause in test/simulate declaration", p_peek(p, 0i64))
+                }
+                let (sr, _usp) = p_parse_uses_clause(mut p)?
+                has_uses = true
+                uses_sr = sr
+            } else if p_check(p, TokenKind.KwFails, 0i64) {
+                if has_fails {
+                    fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate `fails` clause in test/simulate declaration", p_peek(p, 0i64))
+                }
+                let (is_set, sr, _fsp) = p_parse_fails_clause(mut p)?
+                has_fails = true
+                fails_set = is_set
+                fails_sr = sr
+            } else {
+                break
+            }
+        }
+        let _ = p_expect(mut p, TokenKind.Eq, "'='")?
+        let body: u32 = p_parse_expr(mut p)?
+        let end_sp: NodeSpan = p.ast.exprs[body.to_u64()].span
+        if is_sim {
+            return TopDecl.Simulate(SimulateDecl {
+                attrs, name: tname,
+                has_uses, uses_clause: uses_sr,
+                has_fails, fails_set, fails_clause: fails_sr,
+                body,
+                span: NodeSpan.merge(start_sp, end_sp),
+            })
+        }
+        return TopDecl.Test(TestDecl {
+            attrs, name: tname,
+            has_uses, uses_clause: uses_sr,
+            has_fails, fails_set, fails_clause: fails_sr,
+            body,
+            span: NodeSpan.merge(start_sp, end_sp),
+        })
+    }
+
     // Phase 1 L1 contextual `cap Name [in realm server | client | shared]`
     if p_is_ctx(p, "cap", 0i64) && p_check(p, TokenKind.UpperIdent, 1i64) {
         let _ = p_advance(mut p)

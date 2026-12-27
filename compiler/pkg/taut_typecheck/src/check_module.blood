@@ -251,6 +251,7 @@ fn collect_rigid_var_ids_rec(pool: TypePool, ty: TypeId, mut out: std.Set<u32>, 
         },
         TypeKind.Array { elem } => collect_rigid_var_ids_rec(pool, elem, mut out, mut seen),
         TypeKind.ArrayBuilder { elem, .. } => collect_rigid_var_ids_rec(pool, elem, mut out, mut seen),
+        TypeKind.Task { elem, .. } => collect_rigid_var_ids_rec(pool, elem, mut out, mut seen),
         TypeKind.Secret { inner } => collect_rigid_var_ids_rec(pool, inner, mut out, mut seen),
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
@@ -348,6 +349,8 @@ fn ty_contains_array_builder_rec(pool: TypePool, t: TypeId, mut seen: std.Set<u3
     let _ = seen.insert(t.raw)
     match pool.kind(t) {
         TypeKind.ArrayBuilder { .. } => true,
+        TypeKind.Scope { .. } => true,
+        TypeKind.Task { .. } => true,
         TypeKind.Array { elem } => ty_contains_array_builder_rec(pool, elem, mut seen),
         TypeKind.Secret { inner } => ty_contains_array_builder_rec(pool, inner, mut seen),
         TypeKind.Tuple { elems } => {
@@ -414,6 +417,8 @@ fn ty_contains_raw_array_builder_rec(pool: TypePool, t: TypeId, mut seen: std.Se
     let _ = seen.insert(t.raw)
     match pool.kind(t) {
         TypeKind.ArrayBuilder { .. } => true,
+        TypeKind.Scope { .. } => true,
+        TypeKind.Task { .. } => true,
         TypeKind.Array { elem } => ty_contains_raw_array_builder_rec(pool, elem, mut seen),
         TypeKind.Secret { inner } => ty_contains_raw_array_builder_rec(pool, inner, mut seen),
         TypeKind.Tuple { elems } => {
@@ -542,6 +547,10 @@ fn CheckCtx.resolve_infer_deep_memo(mut ctx: CheckCtx, t: TypeId, depth: u32, mu
         TypeKind.ArrayBuilder { elem, reg } => {
             let e2: TypeId = ctx.resolve_infer_deep_memo(elem, depth + 1u32, mut memo)
             if e2.raw == elem.raw { t } else { ctx.env.pool.mk_array_builder(e2, reg) }
+        },
+        TypeKind.Task { elem, reg } => {
+            let e2: TypeId = ctx.resolve_infer_deep_memo(elem, depth + 1u32, mut memo)
+            if e2.raw == elem.raw { t } else { ctx.env.pool.mk_task(e2, reg) }
         },
         TypeKind.Secret { inner } => {
             let i2: TypeId = ctx.resolve_infer_deep_memo(inner, depth + 1u32, mut memo)
@@ -1953,10 +1962,255 @@ fn check_module_bodies(mut ctx: CheckCtx) {
             taut_syntax.TopDecl.Machine(mc) => {
                 check_machine_decl(mut ctx, mc)
             },
+            taut_syntax.TopDecl.Layer(ld) => {
+                check_layer_decl(mut ctx, ld)
+            },
+            taut_syntax.TopDecl.Test(td) => {
+                check_test_or_sim_decl(mut ctx, td.uses_clause, td.fails_clause, td.body, td.span)
+            },
+            taut_syntax.TopDecl.Simulate(sd) => {
+                check_test_or_sim_decl(mut ctx, sd.uses_clause, sd.fails_clause, sd.body, sd.span)
+            },
             _ => {},
         }
         di = di + 1u64
     }
+    if ctx.env.modules[ctx.mod_idx.to_u64()].layer_ids.len() > 0u64 {
+        check_layer_cycles(mut ctx)
+    }
+}
+
+fn check_layer_cycles(mut ctx: CheckCtx) {
+    let lids_len: u64 = ctx.env.modules[ctx.mod_idx.to_u64()].layer_ids.len()
+    let li_pos: u64 = 0u64
+    while li_pos < lids_len {
+        let start_idx: u32 = ctx.env.modules[ctx.mod_idx.to_u64()].layer_ids[li_pos]
+        let visiting: std.Set<u32> = std.Set.new()
+        let visited: std.Set<u32> = std.Set.new()
+        if layer_has_cycle_dfs(ctx, start_idx, mut visiting, mut visited) {
+            let lname: str = ctx.env.layers[start_idx.to_u64()].name.clone()
+            let lsp: taut_syntax.NodeSpan = ctx.env.layers[start_idx.to_u64()].span
+            ctx.diag("CyclicLayer", lsp, "Cyclic dependency involving layer '${lname}'")
+        }
+        li_pos = li_pos + 1u64
+    }
+}
+
+fn layer_has_cycle_dfs(
+    ctx: CheckCtx,
+    lidx: u32,
+    mut visiting: std.Set<u32>,
+    mut visited: std.Set<u32>,
+) -> bool {
+    if visiting.contains(lidx) { return true }
+    if visited.contains(lidx) { return false }
+    let _ = visiting.insert(lidx)
+    let refs: std.Set<str> = std.Set.new()
+    if ctx.env.layers[lidx.to_u64()].has_body_expr && ctx.env.layers[lidx.to_u64()].body_expr != taut_syntax.NO_ID {
+        collect_expr_refs(ctx.ast, ctx.env.layers[lidx.to_u64()].body_expr, mut refs)
+    }
+    let bi: u64 = 0u64
+    while bi < ctx.env.layers[lidx.to_u64()].binding_exprs.len() {
+        collect_expr_refs(ctx.ast, ctx.env.layers[lidx.to_u64()].binding_exprs[bi], mut refs)
+        bi = bi + 1u64
+    }
+    for rname in refs.items_view() {
+        let m_view: view ModuleEnv = ctx.env.modules[ctx.mod_idx.to_u64()]
+        match m_view.name_to_kind.get_view_str(rname) {
+            Option.Some(kv) => {
+                if kv.to_owned() == DECL_KIND_LAYER {
+                    match m_view.name_to_idx.get_view_str(rname) {
+                        Option.Some(iv) => {
+                            let target_idx: u32 = iv.to_owned()
+                            if layer_has_cycle_dfs(ctx, target_idx, mut visiting, mut visited) {
+                                return true
+                            }
+                        },
+                        Option.None => {},
+                    }
+                }
+            },
+            Option.None => {},
+        }
+    }
+    let _ = visiting.remove(lidx)
+    let _ = visited.insert(lidx)
+    false
+}
+
+fn check_layer_decl(mut ctx: CheckCtx, ld: taut_syntax.LayerDecl) {
+    let mod_realm: taut_syntax.Realm = ctx.env.modules[ctx.mod_idx.to_u64()].realm
+    let prov_set: std.Set<str> = std.Set.new()
+    let pi: u32 = 0u32
+    while pi < ld.provides.len {
+        let pp: u32 = ctx.ast.id_pool[(ld.provides.start + pi).to_u64()]
+        let pstr: str = taut_syntax.Ast.path_str(ctx.ast, pp)
+        let psp: taut_syntax.NodeSpan = ctx.ast.paths[pp.to_u64()].span
+        if prov_set.contains(pstr.clone()) {
+            ctx.diag("DuplicateCapability", psp, "Duplicate capability '${pstr}' in layer 'provides'")
+        } else {
+            let _ = prov_set.insert(pstr.clone())
+        }
+        let psegs: Vec<str> = path_to_segs(ctx.ast, pp)
+        if psegs.len() == 1u64 && is_builtin_cap(pstr) {
+            if !builtin_cap_allowed_in_realm(pstr, mod_realm) {
+                ctx.diag("CapabilityRealmViolation", psp, "Capability '${pstr}' cannot be provided in this module's realm")
+            }
+        } else {
+            let clk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, psegs)
+            if !clk.found || clk.is_private || clk.kind != DECL_KIND_CAP {
+                ctx.diag("UnknownCapability", psp, "Unknown capability '${pstr}' in layer 'provides'")
+            } else {
+                let cinfo: view CapInfo = ctx.env.caps[clk.idx.to_u64()]
+                if cinfo.has_realm && !cap_allowed_in_realm(cinfo.realm, mod_realm) {
+                    ctx.diag("CapabilityRealmViolation", psp, "Capability '${pstr}' cannot be provided in this module's realm")
+                }
+            }
+        }
+        pi = pi + 1u32
+    }
+
+    let layer_uses: Vec<str> = Vec.new()
+    let ui: u32 = 0u32
+    while ui < ld.uses_clause.len {
+        let up: u32 = ctx.ast.id_pool[(ld.uses_clause.start + ui).to_u64()]
+        let ustr: str = taut_syntax.Ast.path_str(ctx.ast, up)
+        let usp: taut_syntax.NodeSpan = ctx.ast.paths[up.to_u64()].span
+        let usegs: Vec<str> = path_to_segs(ctx.ast, up)
+        if usegs.len() == 1u64 && is_builtin_cap(ustr) {
+            if !builtin_cap_allowed_in_realm(ustr, mod_realm) {
+                ctx.diag("CapabilityRealmViolation", usp, "Capability '${ustr}' cannot be used in this module's realm")
+            }
+            layer_uses.push(ustr)
+        } else {
+            let clk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, usegs)
+            if !clk.found || clk.is_private || clk.kind != DECL_KIND_CAP {
+                ctx.diag("UnknownCapability", usp, "Unknown capability '${ustr}' in layer 'uses'")
+            } else {
+                let cinfo: view CapInfo = ctx.env.caps[clk.idx.to_u64()]
+                if cinfo.has_realm && !cap_allowed_in_realm(cinfo.realm, mod_realm) {
+                    ctx.diag("CapabilityRealmViolation", usp, "Capability '${ustr}' cannot be used in this module's realm")
+                }
+                layer_uses.push(ustr)
+            }
+        }
+        ui = ui + 1u32
+    }
+
+    let prev_uses: Vec<str> = Vec.with_capacity(ctx.current_uses.len())
+    let pui: u64 = 0u64
+    while pui < ctx.current_uses.len() { prev_uses.push(ctx.current_uses[pui].clone()); pui = pui + 1u64 }
+    let prev_fails: Vec<str> = Vec.with_capacity(ctx.current_fails.len())
+    let pfi: u64 = 0u64
+    while pfi < ctx.current_fails.len() { prev_fails.push(ctx.current_fails[pfi].clone()); pfi = pfi + 1u64 }
+    let prev_fdefs: Vec<DefId> = Vec.with_capacity(ctx.current_fails_defs.len())
+    let pfdi: u64 = 0u64
+    while pfdi < ctx.current_fails_defs.len() { prev_fdefs.push(ctx.current_fails_defs[pfdi]); pfdi = pfdi + 1u64 }
+    ctx.current_uses = layer_uses
+    ctx.current_fails = Vec.new()
+    ctx.current_fails_defs = Vec.new()
+
+    if ld.has_body_expr && ld.body_expr != taut_syntax.NO_ID {
+        let _ = check_expr(mut ctx, ld.body_expr, TypeId { raw: NO_TYPE })
+    } else {
+        let bound_set: std.Set<str> = std.Set.new()
+        let bi: u32 = 0u32
+        while bi < ld.bindings.len {
+            let lb: view taut_syntax.LayerBinding = ctx.ast.layer_bindings[(ld.bindings.start + bi).to_u64()]
+            let cname: str = ctx.ast.idents[lb.cap.to_u64()].name.clone()
+            if bound_set.contains(cname.clone()) {
+                ctx.diag("DuplicateCapability", lb.span, "Duplicate binding for capability '${cname}' in layer")
+            } else {
+                let _ = bound_set.insert(cname.clone())
+            }
+            if !prov_set.contains(cname.clone()) {
+                ctx.diag("InvalidLayerBinding", lb.span, "Layer binding '${cname}' is not listed in 'provides'")
+            }
+            let _ = check_expr(mut ctx, lb.value, TypeId { raw: NO_TYPE })
+            bi = bi + 1u32
+        }
+        for pn in prov_set.items_view() {
+            if !bound_set.contains(pn.clone()) {
+                ctx.diag("MissingLayerBinding", ld.span, "Layer missing binding for provided capability '${pn}'")
+            }
+        }
+    }
+
+    ctx.current_uses = prev_uses
+    ctx.current_fails = prev_fails
+    ctx.current_fails_defs = prev_fdefs
+}
+
+fn check_test_or_sim_decl(
+    mut ctx: CheckCtx,
+    uses_clause: taut_syntax.SliceRange,
+    fails_clause: taut_syntax.SliceRange,
+    body: u32,
+    sp: taut_syntax.NodeSpan,
+) {
+    let _ = sp
+    let mod_realm: taut_syntax.Realm = ctx.env.modules[ctx.mod_idx.to_u64()].realm
+    let t_uses: Vec<str> = Vec.new()
+    let ui: u32 = 0u32
+    while ui < uses_clause.len {
+        let up: u32 = ctx.ast.id_pool[(uses_clause.start + ui).to_u64()]
+        let ustr: str = taut_syntax.Ast.path_str(ctx.ast, up)
+        let usp: taut_syntax.NodeSpan = ctx.ast.paths[up.to_u64()].span
+        let usegs: Vec<str> = path_to_segs(ctx.ast, up)
+        if usegs.len() == 1u64 && is_builtin_cap(ustr) {
+            if !builtin_cap_allowed_in_realm(ustr, mod_realm) {
+                ctx.diag("CapabilityRealmViolation", usp, "Capability '${ustr}' cannot be used in this module's realm")
+            }
+            t_uses.push(ustr)
+        } else {
+            let clk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, usegs)
+            if !clk.found || clk.is_private || clk.kind != DECL_KIND_CAP {
+                ctx.diag("UnknownCapability", usp, "Unknown capability '${ustr}'")
+            } else {
+                let cinfo: view CapInfo = ctx.env.caps[clk.idx.to_u64()]
+                if cinfo.has_realm && !cap_allowed_in_realm(cinfo.realm, mod_realm) {
+                    ctx.diag("CapabilityRealmViolation", usp, "Capability '${ustr}' cannot be used in this module's realm")
+                }
+                t_uses.push(ustr)
+            }
+        }
+        ui = ui + 1u32
+    }
+    let t_fails: Vec<str> = Vec.new()
+    let t_fdefs: Vec<DefId> = Vec.new()
+    let fi: u32 = 0u32
+    while fi < fails_clause.len {
+        let ep: u32 = ctx.ast.id_pool[(fails_clause.start + fi).to_u64()]
+        let estr: str = taut_syntax.Ast.path_str(ctx.ast, ep)
+        let esp: taut_syntax.NodeSpan = ctx.ast.paths[ep.to_u64()].span
+        let esegs: Vec<str> = path_to_segs(ctx.ast, ep)
+        let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, esegs)
+        if !lk.found || lk.is_private || lk.kind != DECL_KIND_ERROR {
+            ctx.diag("UnknownType", esp, "Unknown nominal error type '${estr}' in 'fails' clause")
+        } else {
+            t_fails.push(estr)
+            t_fdefs.push(ctx.env.errors[lk.idx.to_u64()].def)
+        }
+        fi = fi + 1u32
+    }
+    let prev_uses: Vec<str> = Vec.with_capacity(ctx.current_uses.len())
+    let pui: u64 = 0u64
+    while pui < ctx.current_uses.len() { prev_uses.push(ctx.current_uses[pui].clone()); pui = pui + 1u64 }
+    let prev_fails: Vec<str> = Vec.with_capacity(ctx.current_fails.len())
+    let pfi: u64 = 0u64
+    while pfi < ctx.current_fails.len() { prev_fails.push(ctx.current_fails[pfi].clone()); pfi = pfi + 1u64 }
+    let prev_fdefs: Vec<DefId> = Vec.with_capacity(ctx.current_fails_defs.len())
+    let pfdi: u64 = 0u64
+    while pfdi < ctx.current_fails_defs.len() { prev_fdefs.push(ctx.current_fails_defs[pfdi]); pfdi = pfdi + 1u64 }
+    ctx.current_uses = t_uses
+    ctx.current_fails = t_fails
+    ctx.current_fails_defs = t_fdefs
+    if body != taut_syntax.NO_ID {
+        let _ = check_expr(mut ctx, body, TypeId { raw: NO_TYPE })
+    }
+    ctx.current_uses = prev_uses
+    ctx.current_fails = prev_fails
+    ctx.current_fails_defs = prev_fdefs
 }
 
 fn check_fn_decl(mut ctx: CheckCtx, f: taut_syntax.FnDecl) {
@@ -2191,6 +2445,21 @@ fn fn_slot_compatible_memo(
             match ka {
                 TypeKind.ArrayBuilder { elem: ae, reg: _ } => {
                     res = fn_slot_compatible_memo(env, pool, ee, ae, false, true, mut memo)
+                    decided = true
+                },
+                _ => { res = false; decided = true },
+            }
+        },
+        TypeKind.Scope { .. } => {
+            match ka {
+                TypeKind.Scope { .. } => { res = true; decided = true },
+                _ => { res = false; decided = true },
+            }
+        },
+        TypeKind.Task { elem: ee, reg: _ } => {
+            match ka {
+                TypeKind.Task { elem: ae, reg: _ } => {
+                    res = fn_slot_compatible_memo(env, pool, ee, ae, contra, invariant, mut memo)
                     decided = true
                 },
                 _ => { res = false; decided = true },
@@ -2484,6 +2753,7 @@ fn variance_discover_ty(
     match env.pool.kind(ty) {
         TypeKind.Array { elem } => variance_discover_ty(env, elem, mut entries, mut key_to_idx, mut seen_tys),
         TypeKind.ArrayBuilder { elem, reg: _ } => variance_discover_ty(env, elem, mut entries, mut key_to_idx, mut seen_tys),
+        TypeKind.Task { elem, reg: _ } => variance_discover_ty(env, elem, mut entries, mut key_to_idx, mut seen_tys),
         TypeKind.Secret { inner } => variance_discover_ty(env, inner, mut entries, mut key_to_idx, mut seen_tys),
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
@@ -2561,6 +2831,7 @@ fn variance_walk_fp(
         },
         TypeKind.Array { elem } => variance_walk_fp(env, elem, polarity, entry_idx, mut entries, key_to_idx, mut changed),
         TypeKind.ArrayBuilder { elem, reg: _ } => variance_walk_fp(env, elem, 3u8, entry_idx, mut entries, key_to_idx, mut changed),
+        TypeKind.Task { elem, reg: _ } => variance_walk_fp(env, elem, polarity, entry_idx, mut entries, key_to_idx, mut changed),
         TypeKind.Secret { inner } => variance_walk_fp(env, inner, polarity, entry_idx, mut entries, key_to_idx, mut changed),
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
@@ -2678,6 +2949,7 @@ fn ty_has_var_id(pool: TypePool, ty: TypeId, var_id: u32, mut seen: std.Set<u32>
         TypeKind.TypeVar { id, is_infer: _ } => id == var_id,
         TypeKind.Array { elem } => ty_has_var_id(pool, elem, var_id, mut seen),
         TypeKind.ArrayBuilder { elem, reg: _ } => ty_has_var_id(pool, elem, var_id, mut seen),
+        TypeKind.Task { elem, reg: _ } => ty_has_var_id(pool, elem, var_id, mut seen),
         TypeKind.Secret { inner } => ty_has_var_id(pool, inner, var_id, mut seen),
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
@@ -3043,6 +3315,7 @@ fn collect_fn_rigid_vars(
         },
         TypeKind.Array { elem } => collect_fn_rigid_vars(pool, elem, mut names, mut ids),
         TypeKind.ArrayBuilder { elem, reg: _ } => collect_fn_rigid_vars(pool, elem, mut names, mut ids),
+        TypeKind.Task { elem, reg: _ } => collect_fn_rigid_vars(pool, elem, mut names, mut ids),
         TypeKind.Secret { inner } => collect_fn_rigid_vars(pool, inner, mut names, mut ids),
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
@@ -3092,6 +3365,7 @@ fn bind_var_bounds_from_ty(
         },
         TypeKind.Array { elem } => bind_var_bounds_from_ty(pool, elem, want_name, bits, mut where_bounds),
         TypeKind.ArrayBuilder { elem, reg: _ } => bind_var_bounds_from_ty(pool, elem, want_name, bits, mut where_bounds),
+        TypeKind.Task { elem, reg: _ } => bind_var_bounds_from_ty(pool, elem, want_name, bits, mut where_bounds),
         TypeKind.Record { fields } => {
             let i: u32 = 0u32
             while i < fields.len {

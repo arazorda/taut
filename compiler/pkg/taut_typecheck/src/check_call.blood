@@ -1600,13 +1600,20 @@ fn check_builtin_call(
         }
     }
 
-    // --- L1 Trust: Schedule.retry (rejects NonIdempotent callees!) ---
+    // --- L1 Trust: Schedule.retry (rejects NonIdempotent callees! Supports 1-arg and 2-arg (policy, thunk) forms) ---
     if q == "Schedule" && fn_name == "retry" {
-        if args_sr.len != 1u32 {
-            ctx.diag("ArityMismatch", sp, "Schedule.retry expects 1 thunk argument, got ${args_sr.len}")
+        if args_sr.len != 1u32 && args_sr.len != 2u32 {
+            ctx.diag("ArityMismatch", sp, "Schedule.retry expects 1 or 2 arguments (thunk, or policy + thunk), got ${args_sr.len}")
             return Option.Some(TY_NEVER)
         }
-        let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+        let thunk_idx: u32 = if args_sr.len == 2u32 {
+            let p_arg: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+            let _ = check_expr(mut ctx, p_arg.value, TypeId { raw: NO_TYPE })
+            1u32
+        } else {
+            0u32
+        }
+        let a0: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + thunk_idx).to_u64()]
         let prev_ni: bool = ctx.retry_saw_non_idempotent
         ctx.retry_saw_non_idempotent = false
         let r_uses: Vec<u32> = Vec.with_capacity(ctx.current_uses.len())
@@ -1725,6 +1732,24 @@ fn check_builtin_call(
         }
         if fn_name == "map" || fn_name == "try_map" {
             return Option.Some(check_array_map(mut ctx, args_sr, sp, fn_name == "try_map", expected))
+        }
+        if fn_name == "map_seq_async" {
+            let da_ms: bool = ctx.in_await_target
+            ctx.in_await_target = false
+            let ms_res: TypeId = check_array_map_async(mut ctx, args_sr, sp, false, expected)
+            if !da_ms {
+                ctx.diag("UnhandledAsync", sp, "Call to 'Array.map_seq_async' must be awaited with '.await'")
+            }
+            return Option.Some(ms_res)
+        }
+        if fn_name == "map_par_async" {
+            let da_mp: bool = ctx.in_await_target
+            ctx.in_await_target = false
+            let mp_res: TypeId = check_array_map_async(mut ctx, args_sr, sp, true, expected)
+            if !da_mp {
+                ctx.diag("UnhandledAsync", sp, "Call to 'Array.map_par_async' must be awaited with '.await'")
+            }
+            return Option.Some(mp_res)
         }
         if fn_name == "build" {
             return Option.Some(check_array_build(mut ctx, args_sr, sp, expected))
@@ -2010,6 +2035,52 @@ fn check_builtin_call(
             let _ = ctx.check_assign(TY_BOOL, rty, sp, "Array.count_by")
             return Option.Some(TY_INT)
         }
+    }
+
+    // --- Scope.* & Task.* (Phase 3A structured concurrency) ---
+    if q == "Scope" {
+        if fn_name == "spawn" {
+            return Option.Some(check_scope_spawn(mut ctx, args_sr, sp, expected))
+        }
+        if fn_name == "on_abort" {
+            return Option.Some(check_scope_on_abort(mut ctx, args_sr, sp))
+        }
+        if fn_name == "sleep" {
+            let da_sl: bool = ctx.in_await_target
+            ctx.in_await_target = false
+            let sl_res: TypeId = check_scope_sleep(mut ctx, args_sr, sp)
+            if !da_sl {
+                ctx.diag("UnhandledAsync", sp, "Call to 'Scope.sleep' must be awaited with '.await'")
+            }
+            return Option.Some(sl_res)
+        }
+        if fn_name == "timeout" {
+            let da_to: bool = ctx.in_await_target
+            ctx.in_await_target = false
+            let to_res: TypeId = check_scope_timeout(mut ctx, args_sr, sp, expected)
+            if !da_to {
+                ctx.diag("UnhandledAsync", sp, "Call to 'Scope.timeout' must be awaited with '.await'")
+            }
+            return Option.Some(to_res)
+        }
+        if fn_name == "step_read" || fn_name == "step_write" {
+            let da_st: bool = ctx.in_await_target
+            ctx.in_await_target = false
+            let st_res: TypeId = check_scope_step(mut ctx, fn_name, args_sr, sp, expected)
+            if !da_st {
+                ctx.diag("UnhandledAsync", sp, "Call to 'Scope.${fn_name}' must be awaited with '.await'")
+            }
+            return Option.Some(st_res)
+        }
+    }
+    if q == "Task" && fn_name == "join" {
+        let da_tj: bool = ctx.in_await_target
+        ctx.in_await_target = false
+        let tj_res: TypeId = check_task_join(mut ctx, args_sr, sp, expected)
+        if !da_tj {
+            ctx.diag("UnhandledAsync", sp, "Call to 'Task.join' must be awaited with '.await'")
+        }
+        return Option.Some(tj_res)
     }
 
     // --- ArrayBuilder.* ---
@@ -2835,6 +2906,7 @@ fn ty_has_any_domain_rec(pool: TypePool, t: TypeId, mut seen: std.Set<u32>) -> b
         TypeKind.Domain { .. } => true,
         TypeKind.Array { elem } => ty_has_any_domain_rec(pool, elem, mut seen),
         TypeKind.ArrayBuilder { elem, .. } => ty_has_any_domain_rec(pool, elem, mut seen),
+        TypeKind.Task { elem, .. } => ty_has_any_domain_rec(pool, elem, mut seen),
         TypeKind.Secret { inner } => ty_has_any_domain_rec(pool, inner, mut seen),
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
@@ -2977,6 +3049,8 @@ fn check_callback_1(
             let final_ret: TypeId = if has_ret_ann {
                 let is_ab_bty: bool = match ctx.env.pool.kind(bty) {
                     TypeKind.ArrayBuilder { elem: _, reg: r } => r != IMPLICIT_PARAM_REGION,
+                    TypeKind.Scope { reg: r } => r != IMPLICIT_PARAM_REGION,
+                    TypeKind.Task { elem: _, reg: r } => r != IMPLICIT_PARAM_REGION,
                     _ => false,
                 }
                 if ctx.check_assign(r_ann, bty, sp, reason) {
@@ -3370,6 +3444,455 @@ fn check_array_build(
     ctx.env.pool.mk_array(final_elem_ty)
 }
 
+fn check_with_scope(
+    mut ctx: CheckCtx,
+    args_sr: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+    expected: TypeId,
+    direct_await: bool,
+) -> TypeId {
+    if !ctx.has_capability("Async") {
+        if ctx.in_top_level_let {
+            ctx.diag("MissingCapability", sp, "Top-level initializer cannot call 'with_scope' (requires 'Async')")
+        } else {
+            ctx.diag("MissingCapability", sp, "Calling 'with_scope' requires capability 'Async' in 'uses'")
+        }
+    }
+    if !direct_await {
+        ctx.diag("UnhandledAsync", sp, "Call to 'with_scope' must be awaited with '.await'")
+    }
+    if args_sr.len != 1u32 {
+        ctx.diag("ArityMismatch", sp, "with_scope expects 1 callback argument, got ${args_sr.len}")
+        ctx.last_expr_async = true
+        return TY_NEVER
+    }
+    let reg: u32 = ctx.alloc_region()
+    let sty: TypeId = ctx.env.pool.mk_scope(reg)
+    let ret_hint: TypeId = if expected.raw != NO_TYPE { expected } else { ctx.env.pool.mk_type_var("_scope_ret", true) }
+    let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+    let cb_ret: TypeId = check_callback_1(mut ctx, a0.value, sty, ret_hint, sp, "with_scope")
+    let ret_regs: RegionSetId = collect_ty_regions(mut ctx.env.pool, cb_ret)
+    let ret_nom: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, cb_ret)
+    let all_ret_regs: RegionSetId = ctx.env.pool.union_regions(ret_regs, ret_nom)
+    if region_set_has_gt(ctx.env.pool, all_ret_regs, reg - 1u32) {
+        ctx.diag("ScopeEscapeForbidden", sp, "Scope(r), Task(r, a), or closure capturing scope region cannot escape 'with_scope'")
+    }
+    ctx.last_expr_async = true
+    cb_ret
+}
+
+fn check_scope_spawn(
+    mut ctx: CheckCtx,
+    args_sr: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+    expected: TypeId,
+) -> TypeId {
+    if !ctx.has_capability("Async") {
+        ctx.diag("MissingCapability", sp, "Calling 'Scope.spawn' requires capability 'Async' in 'uses'")
+    }
+    if args_sr.len != 2u32 {
+        ctx.diag("ArityMismatch", sp, "Scope.spawn expects 2 arguments (scope, fn() => ...), got ${args_sr.len}")
+        return TY_NEVER
+    }
+    let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+    let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
+    let sty: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+    let s_reg: u32 = match ctx.env.pool.kind(sty) {
+        TypeKind.Scope { reg } => reg,
+        _ => {
+            let s0: str = format_type(ctx.env.pool, ctx.env.interner, sty)
+            ctx.diag("TypeMismatch", a0.span, "Scope.spawn expects Scope, got '${s0}'")
+            return TY_NEVER
+        },
+    }
+    let task_ret_hint: TypeId = if expected.raw != NO_TYPE {
+        match ctx.env.pool.kind(expected) {
+            TypeKind.Task { elem, .. } => elem,
+            _ => ctx.env.pool.mk_type_var("_task_elem", true),
+        }
+    } else {
+        ctx.env.pool.mk_type_var("_task_elem", true)
+    }
+    let r_uses: Vec<u32> = Vec.with_capacity(ctx.current_uses.len())
+    let ui: u64 = 0u64
+    while ui < ctx.current_uses.len() {
+        r_uses.push(ctx.env.interner.intern(ctx.current_uses[ui]).raw)
+        ui = ui + 1u64
+    }
+    let r_fails: Vec<TypeId> = Vec.with_capacity(ctx.current_fails_defs.len())
+    let fi: u64 = 0u64
+    while fi < ctx.current_fails_defs.len() {
+        r_fails.push(ctx.env.pool.mk_error(ctx.current_fails_defs[fi]))
+        fi = fi + 1u64
+    }
+    let empty_p: [TypeId; 0] = []
+    let cb_hint: TypeId = ctx.env.pool.mk_fn(empty_p, task_ret_hint, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
+    let cb_ty: TypeId = check_expr(mut ctx, a1.value, cb_hint)
+    let elem_ty: TypeId = match ctx.env.pool.kind(cb_ty) {
+        TypeKind.Fn { params: _, ret, fails: _, uses: _, regions } => {
+            let cb_chk: TypeId = ctx.env.pool.mk_fn(empty_p, ret, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
+            let _ = ctx.check_assign(cb_chk, cb_ty, a1.span, "spawn")
+            let scope_rs: RegionSetId = region_set_from_single(mut ctx.env.pool, s_reg)
+            let ret_rs: RegionSetId = ctx.env.pool.union_regions(collect_ty_regions(mut ctx.env.pool, ret), collect_nominal_captured_regions(mut ctx.env.pool, ret))
+            let all_rs: RegionSetId = ctx.env.pool.union_regions(regions, ret_rs)
+            if s_reg != IMPLICIT_PARAM_REGION && region_set_has_inner_than(ctx.env.pool, all_rs, scope_rs) {
+                ctx.diag("ScopeEscapeForbidden", sp, "Task or closure capturing an inner scope cannot be spawned into an outer scope")
+            }
+            ret
+        },
+        _ => {
+            let cs: str = format_type(ctx.env.pool, ctx.env.interner, cb_ty)
+            ctx.diag("TypeMismatch", a1.span, "Scope.spawn expects a zero-argument function, got '${cs}'")
+            TY_NEVER
+        },
+    }
+    ctx.env.pool.mk_task(elem_ty, s_reg)
+}
+
+fn check_scope_on_abort(
+    mut ctx: CheckCtx,
+    args_sr: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+) -> TypeId {
+    if args_sr.len != 2u32 {
+        ctx.diag("ArityMismatch", sp, "Scope.on_abort expects 2 arguments (scope, fn() => ()), got ${args_sr.len}")
+        return TY_UNIT
+    }
+    let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+    let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
+    let sty: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+    match ctx.env.pool.kind(sty) {
+        TypeKind.Scope { .. } => {},
+        _ => {
+            let s0: str = format_type(ctx.env.pool, ctx.env.interner, sty)
+            ctx.diag("TypeMismatch", a0.span, "Scope.on_abort expects Scope, got '${s0}'")
+        },
+    }
+    let r_uses: Vec<u32> = Vec.with_capacity(ctx.current_uses.len())
+    let ui: u64 = 0u64
+    while ui < ctx.current_uses.len() {
+        r_uses.push(ctx.env.interner.intern(ctx.current_uses[ui]).raw)
+        ui = ui + 1u64
+    }
+    let empty_p: [TypeId; 0] = []
+    let empty_f: [TypeId; 0] = []
+    let cb_hint: TypeId = ctx.env.pool.mk_fn(empty_p, TY_UNIT, empty_f, r_uses.view_of(), RegionSetId { raw: 0u32 })
+    let cb_ty: TypeId = check_expr(mut ctx, a1.value, cb_hint)
+    match ctx.env.pool.kind(cb_ty) {
+        TypeKind.Fn { .. } => {
+            let _ = ctx.check_assign(cb_hint, cb_ty, a1.span, "on_abort")
+        },
+        _ => {
+            let cs: str = format_type(ctx.env.pool, ctx.env.interner, cb_ty)
+            ctx.diag("TypeMismatch", a1.span, "Scope.on_abort expects a zero-argument cleanup function, got '${cs}'")
+        },
+    }
+    TY_UNIT
+}
+
+fn check_scope_sleep(
+    mut ctx: CheckCtx,
+    args_sr: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+) -> TypeId {
+    if !ctx.has_capability("Async") {
+        ctx.diag("MissingCapability", sp, "Calling 'Scope.sleep' requires capability 'Async' in 'uses'")
+    }
+    if args_sr.len != 1u32 {
+        ctx.diag("ArityMismatch", sp, "Scope.sleep expects 1 argument (ms: Int), got ${args_sr.len}")
+        ctx.last_expr_async = true
+        return TY_UNIT
+    }
+    let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+    let mty: TypeId = check_expr(mut ctx, a0.value, TY_INT)
+    let _ = ctx.check_assign(TY_INT, mty, a0.span, "sleep")
+    ctx.last_expr_async = true
+    TY_UNIT
+}
+
+fn check_scope_timeout(
+    mut ctx: CheckCtx,
+    args_sr: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+    expected: TypeId,
+) -> TypeId {
+    if !ctx.has_capability("Async") {
+        ctx.diag("MissingCapability", sp, "Calling 'Scope.timeout' requires capability 'Async' in 'uses'")
+    }
+    if args_sr.len != 2u32 {
+        ctx.diag("ArityMismatch", sp, "Scope.timeout expects 2 arguments (ms: Int, fn() => T), got ${args_sr.len}")
+        ctx.last_expr_async = true
+        return TY_NEVER
+    }
+    let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+    let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
+    let mty: TypeId = check_expr(mut ctx, a0.value, TY_INT)
+    let _ = ctx.check_assign(TY_INT, mty, a0.span, "timeout")
+    let r_uses: Vec<u32> = Vec.with_capacity(ctx.current_uses.len())
+    let ui: u64 = 0u64
+    while ui < ctx.current_uses.len() {
+        r_uses.push(ctx.env.interner.intern(ctx.current_uses[ui]).raw)
+        ui = ui + 1u64
+    }
+    let r_fails: Vec<TypeId> = Vec.with_capacity(ctx.current_fails_defs.len())
+    let fi: u64 = 0u64
+    while fi < ctx.current_fails_defs.len() {
+        r_fails.push(ctx.env.pool.mk_error(ctx.current_fails_defs[fi]))
+        fi = fi + 1u64
+    }
+    let empty_p: [TypeId; 0] = []
+    let ret_hint: TypeId = if expected.raw != NO_TYPE { expected } else { ctx.env.pool.mk_type_var("_timeout_ret", true) }
+    let cb_hint: TypeId = ctx.env.pool.mk_fn(empty_p, ret_hint, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
+    let cb_ty: TypeId = check_expr(mut ctx, a1.value, cb_hint)
+    ctx.last_expr_async = true
+    match ctx.env.pool.kind(cb_ty) {
+        TypeKind.Fn { params: _, ret, fails: _, uses: _, regions: _ } => {
+            let cb_chk: TypeId = ctx.env.pool.mk_fn(empty_p, ret, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
+            let _ = ctx.check_assign(cb_chk, cb_ty, a1.span, "timeout")
+            ret
+        },
+        _ => {
+            let cs: str = format_type(ctx.env.pool, ctx.env.interner, cb_ty)
+            ctx.diag("TypeMismatch", a1.span, "Scope.timeout expects a zero-argument callback, got '${cs}'")
+            TY_NEVER
+        },
+    }
+}
+
+fn check_scope_step(
+    mut ctx: CheckCtx,
+    fn_name: view str,
+    args_sr: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+    expected: TypeId,
+) -> TypeId {
+    if !ctx.has_capability("Async") {
+        ctx.diag("MissingCapability", sp, "Calling 'Scope.${fn_name}' requires capability 'Async' in 'uses'")
+    }
+    if args_sr.len != 2u32 {
+        ctx.diag("ArityMismatch", sp, "Scope.${fn_name} expects 2 arguments (key: Text, fn() => T), got ${args_sr.len}")
+        ctx.last_expr_async = true
+        return TY_NEVER
+    }
+    let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+    let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
+    let kty: TypeId = check_expr(mut ctx, a0.value, TY_TEXT)
+    let _ = ctx.check_assign(TY_TEXT, kty, a0.span, fn_name)
+    let r_uses: Vec<u32> = Vec.with_capacity(ctx.current_uses.len())
+    let ui: u64 = 0u64
+    while ui < ctx.current_uses.len() {
+        r_uses.push(ctx.env.interner.intern(ctx.current_uses[ui]).raw)
+        ui = ui + 1u64
+    }
+    let r_fails: Vec<TypeId> = Vec.with_capacity(ctx.current_fails_defs.len())
+    let fi: u64 = 0u64
+    while fi < ctx.current_fails_defs.len() {
+        r_fails.push(ctx.env.pool.mk_error(ctx.current_fails_defs[fi]))
+        fi = fi + 1u64
+    }
+    let empty_p: [TypeId; 0] = []
+    let ret_hint: TypeId = if expected.raw != NO_TYPE { expected } else { ctx.env.pool.mk_type_var("_step_ret", true) }
+    let cb_hint: TypeId = ctx.env.pool.mk_fn(empty_p, ret_hint, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
+    let cb_ty: TypeId = check_expr(mut ctx, a1.value, cb_hint)
+    ctx.last_expr_async = true
+    match ctx.env.pool.kind(cb_ty) {
+        TypeKind.Fn { params: _, ret, fails: _, uses: _, regions: _ } => {
+            let cb_chk: TypeId = ctx.env.pool.mk_fn(empty_p, ret, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
+            let _ = ctx.check_assign(cb_chk, cb_ty, a1.span, fn_name)
+            ret
+        },
+        _ => {
+            let cs: str = format_type(ctx.env.pool, ctx.env.interner, cb_ty)
+            ctx.diag("TypeMismatch", a1.span, "Scope.${fn_name} expects a zero-argument callback, got '${cs}'")
+            TY_NEVER
+        },
+    }
+}
+
+fn check_task_join(
+    mut ctx: CheckCtx,
+    args_sr: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+    expected: TypeId,
+) -> TypeId {
+    let _ = expected
+    if !ctx.has_capability("Async") {
+        ctx.diag("MissingCapability", sp, "Calling 'Task.join' requires capability 'Async' in 'uses'")
+    }
+    if args_sr.len != 1u32 {
+        ctx.diag("ArityMismatch", sp, "Task.join expects 1 Task argument, got ${args_sr.len}")
+        ctx.last_expr_async = true
+        return TY_NEVER
+    }
+    let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+    let tty: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+    ctx.last_expr_async = true
+    match ctx.env.pool.kind(tty) {
+        TypeKind.Task { elem, reg: _ } => elem,
+        _ => {
+            let ts: str = format_type(ctx.env.pool, ctx.env.interner, tty)
+            ctx.diag("TypeMismatch", a0.span, "Task.join expects Task(T), got '${ts}'")
+            TY_NEVER
+        },
+    }
+}
+
+fn check_with_layer(
+    mut ctx: CheckCtx,
+    args_sr: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+    expected: TypeId,
+) -> TypeId {
+    if args_sr.len != 2u32 {
+        ctx.diag("ArityMismatch", sp, "with_layer expects 2 arguments (Layer, fn() => ...), got ${args_sr.len}")
+        return TY_NEVER
+    }
+    let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+    let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
+    let lsegs: Vec<str> = match ctx.ast.exprs[unwrap_paren_expr(ctx.ast, a0.value).to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => {
+            let s: Vec<str> = Vec.new()
+            s.push(ctx.ast.idents[name.to_u64()].name.clone())
+            s
+        },
+        taut_syntax.ExprKind.PathExpr { path } => path_to_segs(ctx.ast, path),
+        _ => Vec.new(),
+    }
+    let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, lsegs)
+    if !lk.found || lk.is_private || lk.kind != DECL_KIND_LAYER {
+        ctx.diag("UnknownLayer", a0.span, "Expected a visible layer declaration in 'with_layer'")
+        return TY_NEVER
+    }
+    let lidx: u64 = lk.idx.to_u64()
+    let provs: Vec<str> = Vec.with_capacity(ctx.env.layers[lidx].provides.len())
+    let pi: u64 = 0u64
+    while pi < ctx.env.layers[lidx].provides.len() {
+        provs.push(ctx.env.layers[lidx].provides[pi].clone())
+        pi = pi + 1u64
+    }
+    let reqs: Vec<str> = Vec.with_capacity(ctx.env.layers[lidx].uses_names.len())
+    let ri: u64 = 0u64
+    while ri < ctx.env.layers[lidx].uses_names.len() {
+        reqs.push(ctx.env.layers[lidx].uses_names[ri].clone())
+        ri = ri + 1u64
+    }
+    let rqi: u64 = 0u64
+    while rqi < reqs.len() {
+        if !ctx.has_capability(reqs[rqi]) {
+            ctx.diag("MissingCapability", sp, "Layer requires capability '${reqs[rqi]}' in caller 'uses'")
+        }
+        rqi = rqi + 1u64
+    }
+    let prev_uses: Vec<str> = Vec.with_capacity(ctx.current_uses.len())
+    let pui: u64 = 0u64
+    while pui < ctx.current_uses.len() { prev_uses.push(ctx.current_uses[pui].clone()); pui = pui + 1u64 }
+    let pvi: u64 = 0u64
+    while pvi < provs.len() {
+        if !ctx.has_capability(provs[pvi]) {
+            ctx.current_uses.push(provs[pvi].clone())
+        }
+        pvi = pvi + 1u64
+    }
+    let r_uses: Vec<u32> = Vec.with_capacity(ctx.current_uses.len())
+    let cui: u64 = 0u64
+    while cui < ctx.current_uses.len() {
+        r_uses.push(ctx.env.interner.intern(ctx.current_uses[cui]).raw)
+        cui = cui + 1u64
+    }
+    let r_fails: Vec<TypeId> = Vec.with_capacity(ctx.current_fails_defs.len())
+    let fi: u64 = 0u64
+    while fi < ctx.current_fails_defs.len() {
+        r_fails.push(ctx.env.pool.mk_error(ctx.current_fails_defs[fi]))
+        fi = fi + 1u64
+    }
+    let empty_p: [TypeId; 0] = []
+    let ret_hint: TypeId = if expected.raw != NO_TYPE { expected } else { ctx.env.pool.mk_type_var("_layer_ret", true) }
+    let cb_hint: TypeId = ctx.env.pool.mk_fn(empty_p, ret_hint, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
+    let cb_ty: TypeId = check_expr(mut ctx, a1.value, cb_hint)
+    ctx.current_uses = prev_uses
+    match ctx.env.pool.kind(cb_ty) {
+        TypeKind.Fn { params: _, ret, fails: _, uses: _, regions: _ } => {
+            let cb_chk: TypeId = ctx.env.pool.mk_fn(empty_p, ret, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
+            let _ = ctx.check_assign(cb_chk, cb_ty, a1.span, "with_layer")
+            ret
+        },
+        _ => {
+            let cs: str = format_type(ctx.env.pool, ctx.env.interner, cb_ty)
+            ctx.diag("TypeMismatch", a1.span, "with_layer expects a zero-argument body function, got '${cs}'")
+            TY_NEVER
+        },
+    }
+}
+
+fn check_array_map_async(
+    mut ctx: CheckCtx,
+    args_sr: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+    is_par: bool,
+    expected: TypeId,
+) -> TypeId {
+    let label: view str = if is_par { "Array.map_par_async" } else { "Array.map_seq_async" }
+    if !ctx.has_capability("Async") {
+        ctx.diag("MissingCapability", sp, "Calling '${label}' requires capability 'Async' in 'uses'")
+    }
+    let want_args: u32 = if is_par { 3u32 } else { 2u32 }
+    if args_sr.len != want_args {
+        ctx.diag("ArityMismatch", sp, "${label} expects ${want_args} arguments, got ${args_sr.len}")
+        ctx.last_expr_async = true
+        return TY_NEVER
+    }
+    let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+    let xs_ty: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+    let elem_ty: TypeId = match expect_array_elem(mut ctx, xs_ty, a0.span, label) {
+        Option.Some(et) => et,
+        Option.None => TY_NEVER,
+    }
+    let cb_arg_idx: u32 = 1u32
+    if is_par {
+        let a_conc: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
+        let cty: TypeId = check_expr(mut ctx, a_conc.value, TY_INT)
+        let _ = ctx.check_assign(TY_INT, cty, a_conc.span, label)
+        cb_arg_idx = 2u32
+    }
+    let a_cb: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + cb_arg_idx).to_u64()]
+    let out_hint: TypeId = if expected.raw != NO_TYPE {
+        match ctx.env.pool.kind(expected) {
+            TypeKind.Array { elem } => elem,
+            _ => ctx.env.pool.mk_type_var("_map_async_out", true),
+        }
+    } else {
+        ctx.env.pool.mk_type_var("_map_async_out", true)
+    }
+    let r_uses: Vec<u32> = Vec.with_capacity(ctx.current_uses.len())
+    let ui: u64 = 0u64
+    while ui < ctx.current_uses.len() {
+        r_uses.push(ctx.env.interner.intern(ctx.current_uses[ui]).raw)
+        ui = ui + 1u64
+    }
+    let r_fails: Vec<TypeId> = Vec.with_capacity(ctx.current_fails_defs.len())
+    let fi: u64 = 0u64
+    while fi < ctx.current_fails_defs.len() {
+        r_fails.push(ctx.env.pool.mk_error(ctx.current_fails_defs[fi]))
+        fi = fi + 1u64
+    }
+    let ps: [TypeId; 1] = [elem_ty]
+    let cb_hint: TypeId = ctx.env.pool.mk_fn(ps, out_hint, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
+    let cb_ty: TypeId = check_expr(mut ctx, a_cb.value, cb_hint)
+    ctx.last_expr_async = true
+    match ctx.env.pool.kind(cb_ty) {
+        TypeKind.Fn { params: _, ret, fails: _, uses: _, regions: _ } => {
+            let cb_chk: TypeId = ctx.env.pool.mk_fn(ps, ret, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
+            let _ = ctx.check_assign(cb_chk, cb_ty, a_cb.span, label)
+            ctx.env.pool.mk_array(ret)
+        },
+        _ => {
+            let cs: str = format_type(ctx.env.pool, ctx.env.interner, cb_ty)
+            ctx.diag("TypeMismatch", a_cb.span, "${label} expects a callback function, got '${cs}'")
+            TY_NEVER
+        },
+    }
+}
+
 fn resolve_local_ty(mut ctx: CheckCtx, ty_id: u32) -> TypeId {
     let tps: Vec<str> = Vec.with_capacity(ctx.cur_var_names.len())
     let tvars: Vec<TypeId> = Vec.with_capacity(ctx.cur_var_ids.len())
@@ -3542,6 +4065,15 @@ fn check_call_expr_inner(
             if lk.found && lk.kind == DECL_KIND_FN {
                 let finfo: FnInfo = ctx.env.fns[lk.idx.to_u64()]
                 return check_user_fn_call_pipe_ex(mut ctx, finfo, false, TypeId { raw: NO_TYPE }, args_sr, sp, false, expected)
+            }
+            // Phase 3A structured concurrency & static layer DI (`with_scope`, `with_layer`).
+            if nm == "with_scope" {
+                let da_ws: bool = ctx.in_await_target
+                ctx.in_await_target = false
+                return check_with_scope(mut ctx, args_sr, sp, expected, da_ws)
+            }
+            if nm == "with_layer" {
+                return check_with_layer(mut ctx, args_sr, sp, expected)
             }
             // Check ADT / Error tuple constructor call `Some(1)`, `Ok(...)`, `Fail(...)`.
             if nm == "Ok" || nm == "Fail" {
@@ -4302,6 +4834,7 @@ fn ty_contains_any_var_id(pool: TypePool, ty: TypeId, ids: Vec<u32>) -> bool {
             },
             TypeKind.Array { elem } => stack.push(elem.raw),
             TypeKind.ArrayBuilder { elem, .. } => stack.push(elem.raw),
+            TypeKind.Task { elem, .. } => stack.push(elem.raw),
             TypeKind.Secret { inner } => stack.push(inner.raw),
             TypeKind.Tuple { elems } => {
                 let i: u32 = 0u32
@@ -4940,6 +5473,7 @@ fn ty_has_type_var_rec(pool: TypePool, ty: TypeId, mut seen: std.Set<u32>) -> bo
         TypeKind.TypeVar { id: _, is_infer: _ } => true,
         TypeKind.Array { elem } => ty_has_type_var_rec(pool, elem, mut seen),
         TypeKind.ArrayBuilder { elem, reg: _ } => ty_has_type_var_rec(pool, elem, mut seen),
+        TypeKind.Task { elem, reg: _ } => ty_has_type_var_rec(pool, elem, mut seen),
         TypeKind.Secret { inner } => ty_has_type_var_rec(pool, inner, mut seen),
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
@@ -5004,6 +5538,7 @@ fn collect_quant_var_ids(pool: TypePool, ty: TypeId, mut out: Vec<u32>) {
         },
         TypeKind.Array { elem } => collect_quant_var_ids(pool, elem, mut out),
         TypeKind.ArrayBuilder { elem, reg: _ } => collect_quant_var_ids(pool, elem, mut out),
+        TypeKind.Task { elem, reg: _ } => collect_quant_var_ids(pool, elem, mut out),
         TypeKind.Secret { inner } => collect_quant_var_ids(pool, inner, mut out),
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
@@ -5746,6 +6281,8 @@ fn ty_contains_builder_def(
 ) -> bool {
     match pool.kind(ty) {
         TypeKind.ArrayBuilder { .. } => true,
+        TypeKind.Scope { .. } => true,
+        TypeKind.Task { .. } => true,
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
             while i < elems.len {
@@ -5832,6 +6369,15 @@ fn replace_implicit_builder_reg_rec(mut ctx: CheckCtx, ty: TypeId, target_reg: u
             let ne: TypeId = replace_implicit_builder_reg_rec(mut ctx, elem, target_reg, mut memo)
             let nr: u32 = if reg == IMPLICIT_PARAM_REGION { target_reg } else { reg }
             if ne.raw == elem.raw && nr == reg { ty } else { ctx.env.pool.mk_array_builder(ne, nr) }
+        },
+        TypeKind.Scope { reg } => {
+            let nr: u32 = if reg == IMPLICIT_PARAM_REGION { target_reg } else { reg }
+            if nr == reg { ty } else { ctx.env.pool.mk_scope(nr) }
+        },
+        TypeKind.Task { elem, reg } => {
+            let ne: TypeId = replace_implicit_builder_reg_rec(mut ctx, elem, target_reg, mut memo)
+            let nr: u32 = if reg == IMPLICIT_PARAM_REGION { target_reg } else { reg }
+            if ne.raw == elem.raw && nr == reg { ty } else { ctx.env.pool.mk_task(ne, nr) }
         },
         TypeKind.Tuple { elems } => {
             let changed: bool = false
@@ -6746,6 +7292,7 @@ fn find_subst_for_var_name(
         },
         TypeKind.Secret { inner } => find_subst_for_var_name(pool, inner, want_name, subst),
         TypeKind.ArrayBuilder { elem, reg: _ } => find_subst_for_var_name(pool, elem, want_name, subst),
+        TypeKind.Task { elem, reg: _ } => find_subst_for_var_name(pool, elem, want_name, subst),
         TypeKind.Fn { params, ret, fails: _, uses: _, regions: _ } => {
             let i: u32 = 0u32
             while i < params.len {

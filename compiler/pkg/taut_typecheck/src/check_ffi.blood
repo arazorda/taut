@@ -132,6 +132,198 @@ fn is_valid_schema_clause_expr(
     }
 }
 
+fn is_valid_duration_literal(s: view str) -> bool {
+    if s.len() == 0u64 { return false }
+    let i: u64 = 0u64
+    let digits: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            digits = digits + 1u64
+            i = i + 1u64
+        } else if b == 95u8 && digits > 0u64 {
+            i = i + 1u64
+            break
+        } else {
+            break
+        }
+    }
+    if digits == 0u64 { return false }
+    // Accept plain non-negative integer milliseconds (e.g. `timeout 5000`, `none(grace: 5000)`).
+    if i == s.len() { return true }
+    let unit: view str = s[i..s.len()]
+    unit == "ms" || unit == "millisecond" || unit == "milliseconds"
+        || unit == "s" || unit == "sec" || unit == "second" || unit == "seconds"
+        || unit == "m" || unit == "min" || unit == "minute" || unit == "minutes"
+        || unit == "h" || unit == "hour" || unit == "hours"
+}
+
+fn resolve_schema_clause_inner_ty(
+    env: TypeEnv,
+    mod_idx: u32,
+    ast: taut_syntax.Ast,
+    expr_id: u32,
+) -> Option<TypeId> {
+    let en: view taut_syntax.ExprNode = ast.exprs[expr_id.to_u64()]
+    match en.kind {
+        taut_syntax.ExprKind.Field { target, field } => {
+            let mem: view str = ast.idents[field.to_u64()].name
+            if mem != "schema" { return Option.None }
+            let segs: Vec<str> = match ast.exprs[target.to_u64()].kind {
+                taut_syntax.ExprKind.Var { name } => {
+                    let s: Vec<str> = Vec.new()
+                    s.push(ast.idents[name.to_u64()].name.clone())
+                    s
+                },
+                taut_syntax.ExprKind.PathExpr { path } => path_to_segs(ast, path),
+                _ => return Option.None,
+            }
+            let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
+            if !lk.found { return Option.None }
+            if lk.kind == DECL_KIND_STRUCT {
+                let si: view StructInfo = env.structs[lk.idx.to_u64()]
+                if si.type_params.len() == 0u64 {
+                    let empty_a: [TypeId; 0] = []
+                    return Option.Some(TypeId { raw: NO_TYPE })
+                }
+            }
+            Option.None
+        },
+        taut_syntax.ExprKind.Var { name } => {
+            let segs: Vec<str> = Vec.new()
+            segs.push(ast.idents[name.to_u64()].name.clone())
+            let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
+            if lk.found && lk.kind == DECL_KIND_LET {
+                let li: view LetInfo = env.lets[lk.idx.to_u64()]
+                if li.has_ty {
+                    match env.pool.kind(li.ty) {
+                        TypeKind.Schema { inner, .. } => return Option.Some(inner),
+                        _ => {},
+                    }
+                }
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+/// Validates `encode`/`decode` schema inner types against `foreign fn` parameter & return types.
+pub fn check_foreign_fn_schema_types(
+    mut env: TypeEnv,
+    ast: taut_syntax.Ast,
+    mod_idx: u32,
+    file: view str,
+    ff: taut_syntax.ForeignFnDecl,
+    param_types: [TypeId],
+    ret_type: TypeId,
+) {
+    let ci: u32 = 0u32
+    while ci < ff.clauses.len {
+        let fc: view taut_syntax.ForeignClause = ast.foreign_clauses[(ff.clauses.start + ci).to_u64()]
+        let cname: view str = ast.idents[fc.name.to_u64()].name
+        if cname == "encode" || cname == "decode" {
+            let en: view taut_syntax.ExprNode = ast.exprs[fc.value.to_u64()]
+            match en.kind {
+                taut_syntax.ExprKind.Field { target, field } => {
+                    if ast.idents[field.to_u64()].name == "schema" {
+                        let segs: Vec<str> = match ast.exprs[target.to_u64()].kind {
+                            taut_syntax.ExprKind.Var { name } => {
+                                let s: Vec<str> = Vec.new()
+                                s.push(ast.idents[name.to_u64()].name.clone())
+                                s
+                            },
+                            taut_syntax.ExprKind.PathExpr { path } => path_to_segs(ast, path),
+                            _ => Vec.new(),
+                        }
+                        if segs.len() > 0u64 {
+                            let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
+                            if lk.found {
+                                let want_def: Option<DefId> = if lk.kind == DECL_KIND_STRUCT {
+                                    Option.Some(env.structs[lk.idx.to_u64()].def)
+                                } else if lk.kind == DECL_KIND_DOMAIN {
+                                    Option.Some(env.domains[lk.idx.to_u64()].def)
+                                } else if lk.kind == DECL_KIND_OPAQUE {
+                                    Option.Some(env.opaques[lk.idx.to_u64()].def)
+                                } else if lk.kind == DECL_KIND_ADT {
+                                    Option.Some(env.adts[lk.idx.to_u64()].def)
+                                } else {
+                                    Option.None
+                                }
+                                match want_def {
+                                    Option.Some(wd) => {
+                                        let target_ty: TypeId = if cname == "decode" {
+                                            ret_type
+                                        } else if param_types.len() == 1u64 {
+                                            param_types[0u64]
+                                        } else {
+                                            TypeId { raw: NO_TYPE }
+                                        }
+                                        if target_ty.raw != NO_TYPE {
+                                            let got_def: Option<DefId> = match env.pool.kind(target_ty) {
+                                                TypeKind.Struct { def, .. } => Option.Some(def),
+                                                TypeKind.Domain { def, .. } => Option.Some(def),
+                                                TypeKind.Opaque { def, .. } => Option.Some(def),
+                                                TypeKind.Adt { def, .. } => Option.Some(def),
+                                                _ => Option.None,
+                                            }
+                                            let ok_match: bool = match got_def {
+                                                Option.Some(gd) => gd.raw == wd.raw,
+                                                Option.None => false,
+                                            }
+                                            if !ok_match {
+                                                let ws: view str = env.pool.def_name(wd)
+                                                let ts: str = format_type(env.pool, env.interner, target_ty)
+                                                env.push_diag(
+                                                    "TypeMismatch",
+                                                    file,
+                                                    fc.span.line,
+                                                    fc.span.col,
+                                                    "Foreign '${cname}' schema '${ws}.schema' does not match type '${ts}'",
+                                                )
+                                            }
+                                        }
+                                    },
+                                    Option.None => {},
+                                }
+                            }
+                        }
+                    }
+                },
+                taut_syntax.ExprKind.Var { .. } => {
+                    match resolve_schema_clause_inner_ty(env, mod_idx, ast, fc.value) {
+                        Option.Some(inner) => {
+                            if inner.raw != NO_TYPE {
+                                let target_ty: TypeId = if cname == "decode" {
+                                    ret_type
+                                } else if param_types.len() == 1u64 {
+                                    param_types[0u64]
+                                } else {
+                                    TypeId { raw: NO_TYPE }
+                                }
+                                if target_ty.raw != NO_TYPE && !type_eq_strict(env.pool, inner, target_ty) {
+                                    let ws: str = format_type(env.pool, env.interner, inner)
+                                    let ts: str = format_type(env.pool, env.interner, target_ty)
+                                    env.push_diag(
+                                        "TypeMismatch",
+                                        file,
+                                        fc.span.line,
+                                        fc.span.col,
+                                        "Foreign '${cname}' schema inner type '${ws}' does not match '${ts}'",
+                                    )
+                                }
+                            }
+                        },
+                        Option.None => {},
+                    }
+                },
+                _ => {},
+            }
+        }
+        ci = ci + 1u32
+    }
+}
+
 /// Validates all clauses on a `foreign fn` declaration and applies independent RFC 9110
 /// `Write` (`access write`) and `NonIdempotent` (`idempotent false`) effects onto `uses`.
 pub fn check_foreign_fn_clauses(
@@ -194,9 +386,16 @@ pub fn check_foreign_fn_clauses(
                 env.push_diag("InvalidForeignClause", file, fc.span.line, fc.span.col, "Invalid 'idempotent' clause '${cval}' (expected 'true' or 'false')")
             }
         } else if cname == "cancel" {
-            let ok_cancel: bool = cval == "AbortSignal" || cval == "none" || cval.starts_with("none(") || cval.starts_with("scope(")
+            let ok_cancel: bool = if cval == "AbortSignal" || cval == "none" || cval.starts_with("scope(") {
+                true
+            } else if cval.starts_with("none(grace: ") && cval.ends_with(")") && cval.len() > 13u64 {
+                let dur: view str = cval[12u64..(cval.len() - 1u64)]
+                is_valid_duration_literal(dur)
+            } else {
+                false
+            }
             if !ok_cancel {
-                env.push_diag("InvalidForeignClause", file, fc.span.line, fc.span.col, "Invalid 'cancel' clause '${cval}' (expected AbortSignal, none, none(grace: ...), or scope(r))")
+                env.push_diag("InvalidForeignClause", file, fc.span.line, fc.span.col, "Invalid 'cancel' clause '${cval}' (expected AbortSignal, none, none(grace: <duration>), or scope(r))")
             }
             cancel_s = cval
         } else if cname == "retains" {
@@ -216,8 +415,8 @@ pub fn check_foreign_fn_clauses(
             }
             decode_s = cval
         } else if cname == "timeout" {
-            if cval.len() == 0u64 {
-                env.push_diag("InvalidForeignClause", file, fc.span.line, fc.span.col, "Invalid empty 'timeout' clause")
+            if cval.len() == 0u64 || !is_valid_duration_literal(cval) {
+                env.push_diag("InvalidForeignClause", file, fc.span.line, fc.span.col, "Invalid 'timeout' duration literal '${cval}' (expected e.g. 10_seconds or 500_ms)")
             }
             timeout_s = cval
         } else {

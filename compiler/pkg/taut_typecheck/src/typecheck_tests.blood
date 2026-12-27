@@ -1625,3 +1625,132 @@ test "commit 109 B14.1: imported recursive Tot fn inside escaping lambda forbidd
     let r_sh = check_files(p6, c6)
     assert r_sh.env.diagnostics.len() == 0u64
 }
+
+test "phase 3A.1: Scope/Task structured concurrency and region escape" {
+    // 1. Valid with_scope + on_abort + spawn + Task.await + Task.join
+    let r_ok = tc_check_one("module P3.ScopeOk\nlevel L1\nrealm server\npub fn run() -> Int uses { Async } = {\n  with_scope(fn(s) => {\n    Scope.on_abort(s, fn() => ())\n    let t1 = Scope.spawn(s, fn() => 20)\n    let t2 = Scope.spawn(s, fn() => 22)\n    t1.await + Task.join(t2).await\n  }).await\n}\n")
+    assert r_ok.env.diagnostics.len() == 0u64
+
+    // 2. Scope escaping with_scope rejected
+    let r_esc_s = tc_check_one("module P3.EscScope\nlevel L1\nrealm server\npub fn bad() -> Scope uses { Async } = {\n  with_scope(fn(s) => s).await\n}\n")
+    assert tc_has_diag(r_esc_s, "ScopeEscapeForbidden")
+
+    // 3. Task escaping with_scope rejected
+    let r_esc_t = tc_check_one("module P3.EscTask\nlevel L1\nrealm server\npub fn bad() -> Task(Int) uses { Async } = {\n  with_scope(fn(s) => Scope.spawn(s, fn() => 1)).await\n}\n")
+    assert tc_has_diag(r_esc_t, "ScopeEscapeForbidden")
+
+    // 4. Closure capturing Scope escaping with_scope rejected
+    let r_esc_cl = tc_check_one("module P3.EscClos\nlevel L1\nrealm server\npub fn bad() -> fn() -> () uses { Async } = {\n  with_scope(fn(s) => fn() => Scope.on_abort(s, fn() => ())).await\n}\n")
+    assert tc_has_diag(r_esc_cl, "ScopeEscapeForbidden")
+
+    // 5. Missing Async capability and missing .await rejected
+    let r_no_async = tc_check_one("module P3.NoAsync\nlevel L1\nrealm server\npub fn bad() -> Int = {\n  with_scope(fn(s) => 1).await\n}\n")
+    assert tc_has_diag(r_no_async, "MissingCapability")
+
+    let r_no_await = tc_check_one("module P3.NoAwait\nlevel L1\nrealm server\npub fn bad() -> Int uses { Async } = {\n  with_scope(fn(s) => 1)\n}\n")
+    assert tc_has_diag(r_no_await, "UnhandledAsync")
+}
+
+test "phase 3A.1: static layer DI, with_layer, test and simulate decls" {
+    // 1. Valid layer + with_layer discharging capability without leaking
+    let r_ok = tc_check_one("module P3.LayerOk\nlevel L1\nrealm server\npub cap Billing in realm server\npub fn charge() -> Int uses { Billing } = 42\npub layer LiveBilling provides { Billing } = {\n  Billing: 1,\n}\npub fn run() -> Int = {\n  with_layer(LiveBilling, fn() => charge())\n}\n")
+    assert r_ok.env.diagnostics.len() == 0u64
+
+    // 2. Capability does NOT leak outside with_layer
+    let r_leak = tc_check_one("module P3.LayerLeak\nlevel L1\nrealm server\npub cap Billing in realm server\npub fn charge() -> Int uses { Billing } = 42\npub layer LiveBilling provides { Billing } = {\n  Billing: 1,\n}\npub fn run() -> Int = {\n  let _ = with_layer(LiveBilling, fn() => charge())\n  charge()\n}\n")
+    assert tc_has_diag(r_leak, "MissingCapability")
+
+    // 3. Duplicate provides and missing binding in layer rejected
+    let r_dup = tc_check_one("module P3.LayerDup\nlevel L1\nrealm server\npub cap A\npub layer L provides { A, A } = {\n  A: 1,\n}\n")
+    assert tc_has_diag(r_dup, "DuplicateCapability")
+    let r_miss = tc_check_one("module P3.LayerMiss\nlevel L1\nrealm server\npub cap A\npub cap B\npub layer L provides { A, B } = {\n  A: 1,\n}\n")
+    assert tc_has_diag(r_miss, "MissingLayerBinding")
+    let r_extra = tc_check_one("module P3.LayerExtra\nlevel L1\nrealm server\npub cap A\npub layer L provides { A } = {\n  A: 1,\n  B: 2,\n}\n")
+    assert tc_has_diag(r_extra, "InvalidLayerBinding")
+
+    // 4. Caller must satisfy layer.uses
+    let r_luse = tc_check_one("module P3.LayerUse\nlevel L1\nrealm server\npub cap Billing in realm server\npub layer LiveBilling provides { Billing } uses { Async } = {\n  Billing: 1,\n}\npub fn run() -> Int = {\n  with_layer(LiveBilling, fn() => 1)\n}\n")
+    assert tc_has_diag(r_luse, "MissingCapability")
+
+    // 5. test and simulate decl body checking
+    let r_ts_ok = tc_check_one("module P3.TestSimOk\nlevel L1\nrealm server\npub fn add(a: Int, b: Int) -> Int = a + b\npub fn work() -> Int uses { Async } = {\n  with_scope(fn(s) => 1).await\n}\ntest \"pure\" = add(a: 1, b: 2)\nsimulate \"async\" uses { Async } = work().await\n")
+    assert r_ts_ok.env.diagnostics.len() == 0u64
+
+    let r_ts_bad = tc_check_one("module P3.TestSimBad\nlevel L1\nrealm server\npub fn work() -> Int uses { Async } = 1\nsimulate \"missing_cap\" = work().await\n")
+    assert tc_has_diag(r_ts_bad, "MissingCapability")
+}
+
+test "phase 3A.1: custom cap realms, foreign duration/schema checks, async array HOFs, Schedule.retry" {
+    // 1. Custom cap realm violation on regular fn & foreign fn
+    let p_cap: Vec<str> = Vec.new()
+    p_cap.push("src/P3/Caps.tt")
+    p_cap.push("src/P3/BadClient.tt")
+    let c_cap: Vec<str> = Vec.new()
+    c_cap.push("module P3.Caps\nlevel L1\nrealm server\npub cap SrvOnly in realm server\n")
+    c_cap.push("module P3.BadClient\nlevel L1\nrealm client\nimport P3.Caps\npub fn f() -> Int uses { Caps.SrvOnly } = 1\n")
+    // Note: `client -> server` import is already blocked by realm matrix; test `shared` module declaring `server` cap
+    let r_cap_fn = tc_check_one("module P3.CapFnBad\nlevel L1\nrealm shared\npub cap SrvOnly in realm server\npub fn f() -> Int uses { SrvOnly } = 1\n")
+    assert tc_has_diag(r_cap_fn, "CapabilityRealmViolation") || tc_has_diag(r_cap_fn, "RealmViolation")
+    let r_cap_ff = tc_check_one("module P3.CapFfBad\nlevel L1\nrealm shared\npub cap SrvOnly in realm server\nforeign npm \"pkg\" as Pkg\nforeign fn Pkg.go() -> Int uses { SrvOnly } idempotent true\n")
+    assert tc_has_diag(r_cap_ff, "CapabilityRealmViolation") || tc_has_diag(r_cap_ff, "RealmViolation")
+
+    // 2. Foreign fn duration syntax and encode/decode schema matching
+    let r_ff_ok = tc_check_one("module P3.FfiOk\nlevel L1\nrealm server\npub struct Req {\n  id: Int,\n}\npub struct Res {\n  ok: Bool,\n}\nforeign npm \"svc\" as Svc\nforeign fn Svc.call(req: Req) -> Res\n  via Promise\n  uses { Async }\n  access read\n  idempotent true\n  cancel none(grace: 5000)\n  encode Req.schema\n  decode Res.schema\n  timeout 10000\n")
+    assert r_ff_ok.env.diagnostics.len() == 0u64
+
+    let r_ff_bad = tc_check_one("module P3.FfiBad\nlevel L1\nrealm server\npub struct Req {\n  id: Int,\n}\npub struct Res {\n  ok: Bool,\n}\nforeign npm \"svc\" as Svc\nforeign fn Svc.call(req: Req) -> Res\n  idempotent true\n  cancel none(grace: bogus)\n  encode Res.schema\n  decode Req.schema\n  timeout soon\n")
+    assert tc_has_diag(r_ff_bad, "InvalidForeignClause")
+    assert tc_has_diag(r_ff_bad, "TypeMismatch")
+
+    // 3. Array.map_seq_async and Array.map_par_async
+    let r_hof_ok = tc_check_one("module P3.AsyncHofOk\nlevel L1\nrealm server\nimport Core.Array\npub fn seq(xs: Array(Int)) -> Array(Int) uses { Async } = {\n  Array.map_seq_async(xs, fn(x) => x + 1).await\n}\npub fn par(xs: Array(Int)) -> Array(Int) uses { Async } = {\n  Array.map_par_async(xs, 4, fn(x) => x + 1).await\n}\n")
+    assert r_hof_ok.env.diagnostics.len() == 0u64
+
+    let r_hof_no_async = tc_check_one("module P3.AsyncHofBad\nlevel L1\nrealm server\nimport Core.Array\npub fn seq(xs: Array(Int)) -> Array(Int) = {\n  Array.map_seq_async(xs, fn(x) => x + 1).await\n}\n")
+    assert tc_has_diag(r_hof_no_async, "MissingCapability")
+
+    // 4. Schedule.retry 1-arg and 2-arg rejecting NonIdempotent
+    let r_ret_ok = tc_check_one("module P3.RetryOk\nlevel L1\nrealm server\npub fn get_it() -> Int = 1\npub fn a() -> Int = Schedule.retry(fn() => get_it())\npub fn b() -> Int = Schedule.retry(3, fn() => get_it())\n")
+    assert r_ret_ok.env.diagnostics.len() == 0u64
+
+    let r_ret_bad = tc_check_one("module P3.RetryBad\nlevel L1\nrealm server\nforeign npm \"pay\" as Pay\nforeign fn Pay.charge() -> Int idempotent false\npub fn b() -> Int uses { NonIdempotent } = Schedule.retry(3, fn() => Pay.charge())\n")
+    assert tc_has_diag(r_ret_bad, "RetryNonIdempotent")
+
+    // 5. Scope.sleep, Scope.timeout, Scope.step_read, Scope.step_write
+    let r_sc_ok = tc_check_one("module P3.ScopeOpsOk\nlevel L1\nrealm server\npub fn work() -> Int uses { Async } = {\n  Scope.sleep(100).await\n  let a = Scope.step_read(\"inv:sku1\", fn() => 20).await\n  let b = Scope.step_write(\"inv:sku1\", fn() => 22).await\n  Scope.timeout(500, fn() => a + b).await\n}\n")
+    assert r_sc_ok.env.diagnostics.len() == 0u64
+
+    let r_sc_no_async = tc_check_one("module P3.ScopeOpsNoAsync\nlevel L1\nrealm server\npub fn work() -> () = Scope.sleep(10).await\n")
+    assert tc_has_diag(r_sc_no_async, "MissingCapability")
+
+    let r_sc_no_await = tc_check_one("module P3.ScopeOpsNoAwait\nlevel L1\nrealm server\npub fn work() -> Int uses { Async } = Scope.step_read(\"k\", fn() => 1)\n")
+    assert tc_has_diag(r_sc_no_await, "UnhandledAsync")
+
+    let r_sc_bad_key = tc_check_one("module P3.ScopeOpsBadKey\nlevel L1\nrealm server\npub fn work() -> Int uses { Async } = Scope.step_write(123, fn() => 1).await\n")
+    assert tc_has_diag(r_sc_bad_key, "TypeMismatch")
+
+    // 6. Cyclic layer declarations rejected
+    let r_cyc_self = tc_check_one("module P3.LayerSelfCyc\nlevel L1\nrealm server\npub cap A\npub layer L provides { A } = L\n")
+    assert tc_has_diag(r_cyc_self, "CyclicLayer")
+
+    let r_cyc_mut = tc_check_one("module P3.LayerMutCyc\nlevel L1\nrealm server\npub cap A\npub cap B\npub layer LA provides { A } = LB\npub layer LB provides { B } = LA\n")
+    assert tc_has_diag(r_cyc_mut, "CyclicLayer")
+
+    // 7. Pre-declared callback args cannot bypass params/uses/fails checks (Commit 117 review #1871)
+    let r_hof_pre_bad = tc_check_one("module P3.HofPreBad\nlevel L1\nrealm server\nimport Core.Array\npub error DbErr = | Down\npub fn bad_param(x: Text) -> Int = 1\npub fn bad_cap(x: Int) -> Int uses { Db, Write } = x\npub fn bad_fail(x: Int) -> Int fails DbErr = fail DbErr.Down\npub fn f1(xs: Array(Int)) -> Array(Int) uses { Async } = Array.map_par_async(xs, 2, bad_param).await\npub fn f2(xs: Array(Int)) -> Array(Int) uses { Async } = Array.map_seq_async(xs, bad_cap).await\npub fn f3(xs: Array(Int)) -> Array(Int) uses { Async } = Array.map_par_async(xs, 2, bad_fail).await\n")
+    assert r_hof_pre_bad.env.diagnostics.len() >= 3u64
+    assert tc_has_diag(r_hof_pre_bad, "TypeMismatch")
+
+    let r_sp1 = tc_check_one("module P3.SpPre1\nlevel L1\nrealm server\npub fn bad_cap() -> Int uses { Db } = 1\npub fn f1() -> Int uses { Async } = with_scope(fn(s) => Scope.spawn(s, bad_cap).await).await\n")
+    assert tc_has_diag(r_sp1, "TypeMismatch")
+    let r_sp2 = tc_check_one("module P3.SpPre2\nlevel L1\nrealm server\npub error Boom = | X\npub fn bad_fail() -> Int fails Boom = fail Boom.X\npub fn f2() -> Int uses { Async } = with_scope(fn(s) => Scope.spawn(s, bad_fail).await).await\n")
+    assert tc_has_diag(r_sp2, "TypeMismatch")
+    let r_sp3 = tc_check_one("module P3.SpPre3\nlevel L1\nrealm server\npub fn bad_clean() -> () uses { Db } = ()\npub fn f3() -> Int uses { Async } = with_scope(fn(s) => {\n  Scope.on_abort(s, bad_clean)\n  1\n}).await\n")
+    assert tc_has_diag(r_sp3, "TypeMismatch")
+    let r_sp4 = tc_check_one("module P3.SpPre4\nlevel L1\nrealm server\npub fn bad_cap() -> Int uses { Db } = 1\npub fn f4() -> Int uses { Async } = Scope.timeout(100, bad_cap).await\n")
+    assert tc_has_diag(r_sp4, "TypeMismatch")
+    let r_sp5 = tc_check_one("module P3.SpPre5\nlevel L1\nrealm server\npub error Boom = | X\npub fn bad_fail() -> Int fails Boom = fail Boom.X\npub fn f5() -> Int uses { Async } = Scope.step_read(\"k\", bad_fail).await\n")
+    assert tc_has_diag(r_sp5, "TypeMismatch")
+    let r_sp6 = tc_check_one("module P3.SpPre6\nlevel L1\nrealm server\npub error Boom = | X\npub fn bad_fail() -> Int fails Boom = fail Boom.X\npub layer L provides { Db } = {\n  Db: 1,\n}\npub fn f6() -> Int = with_layer(L, bad_fail)\n")
+    assert tc_has_diag(r_sp6, "TypeMismatch")
+}

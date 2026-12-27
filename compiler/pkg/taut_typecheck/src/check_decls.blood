@@ -453,6 +453,27 @@ fn resolve_type_node(
                     }
                     return env.pool.mk_array_builder(elem, IMPLICIT_PARAM_REGION)
                 }
+                if name == "Scope" {
+                    if args.len != 0u32 {
+                        env.push_diag("TypeArityMismatch", file, sp.line, sp.col, "'Scope' takes 0 type arguments")
+                        return TY_NEVER
+                    }
+                    return env.pool.mk_scope(IMPLICIT_PARAM_REGION)
+                }
+                if name == "Task" {
+                    if args.len != 1u32 {
+                        env.push_diag("TypeArityMismatch", file, sp.line, sp.col, "'Task' expects 1 type argument, got ${args.len}")
+                        return TY_NEVER
+                    }
+                    let a0: view taut_syntax.TypeArg = ast.type_args[args.start.to_u64()]
+                    let elem: TypeId = if a0.is_int {
+                        env.push_diag("TypeMismatch", file, a0.span.line, a0.span.col, "'Task' argument must be a type")
+                        TY_NEVER
+                    } else {
+                        resolve_type_node(mut env, ast, cur_mod_idx, file, a0.ty, mut type_params, mut param_var_ids, allow_implicit_vars)
+                    }
+                    return env.pool.mk_task(elem, IMPLICIT_PARAM_REGION)
+                }
                 if name == "Secret" {
                     if args.len != 1u32 {
                         env.push_diag("TypeArityMismatch", file, sp.line, sp.col, "'Secret' expects 1 type argument, got ${args.len}")
@@ -1520,6 +1541,52 @@ pub fn check_files_decls_reuse_asts(
                     env.modules[mod_idx.to_u64()].name_to_idx.insert(name.to_owned(), env.machines.len().to_u32())
                     env.modules[mod_idx.to_u64()].name_to_pub.insert(name.to_owned(), mc.is_pub)
                 },
+                taut_syntax.TopDecl.Layer(ld) => {
+                    let name: view str = ast.idents[ld.name.to_u64()].name
+                    let qname: str = "${rm.name}.${name}"
+                    let def: DefId = env.pool.register_def(qname)
+                    let idx: u32 = env.layers.len().to_u32()
+                    let provs: Vec<str> = Vec.with_capacity(ld.provides.len.to_u64())
+                    let pi: u32 = 0u32
+                    while pi < ld.provides.len {
+                        let pp: u32 = ast.id_pool[(ld.provides.start + pi).to_u64()]
+                        provs.push(taut_syntax.Ast.path_str(ast, pp))
+                        pi = pi + 1u32
+                    }
+                    let unames_l: Vec<str> = Vec.with_capacity(ld.uses_clause.len.to_u64())
+                    let ui: u32 = 0u32
+                    while ui < ld.uses_clause.len {
+                        let up: u32 = ast.id_pool[(ld.uses_clause.start + ui).to_u64()]
+                        unames_l.push(taut_syntax.Ast.path_str(ast, up))
+                        ui = ui + 1u32
+                    }
+                    let bcaps: Vec<str> = Vec.with_capacity(ld.bindings.len.to_u64())
+                    let bexprs: Vec<u32> = Vec.with_capacity(ld.bindings.len.to_u64())
+                    let bi: u32 = 0u32
+                    while bi < ld.bindings.len {
+                        let lb: view taut_syntax.LayerBinding = ast.layer_bindings[(ld.bindings.start + bi).to_u64()]
+                        bcaps.push(ast.idents[lb.cap.to_u64()].name.clone())
+                        bexprs.push(lb.value)
+                        bi = bi + 1u32
+                    }
+                    env.layers.push(LayerInfo {
+                        def,
+                        mod_idx,
+                        name: name.to_owned(),
+                        is_pub: ld.is_pub,
+                        provides: provs,
+                        uses_names: unames_l,
+                        binding_caps: bcaps,
+                        binding_exprs: bexprs,
+                        has_body_expr: ld.has_body_expr,
+                        body_expr: ld.body_expr,
+                        span: ld.span,
+                    })
+                    env.modules[mod_idx.to_u64()].layer_ids.push(idx)
+                    env.modules[mod_idx.to_u64()].name_to_kind.insert(name.to_owned(), DECL_KIND_LAYER)
+                    env.modules[mod_idx.to_u64()].name_to_idx.insert(name.to_owned(), idx)
+                    env.modules[mod_idx.to_u64()].name_to_pub.insert(name.to_owned(), ld.is_pub)
+                },
                 _ => {},
             }
             di = di + 1u64
@@ -1927,16 +1994,7 @@ pub fn check_files_decls_reuse_asts(
                         let upsp: taut_syntax.NodeSpan = ast.paths[up.to_u64()].span
                         if usegs.len() == 1u64 && is_builtin_cap(pstr) {
                             let mod_realm: taut_syntax.Realm = env.modules[mi].realm
-                            let allowed: bool = if pstr == "Db" || pstr == "Fs" || pstr == "Env" {
-                                mod_realm == taut_syntax.Realm.Server
-                            } else if pstr == "Dom" {
-                                mod_realm == taut_syntax.Realm.Client
-                            } else if pstr == "HostIntl" || pstr == "Http" || pstr == "Console" {
-                                mod_realm == taut_syntax.Realm.Server || mod_realm == taut_syntax.Realm.Client
-                            } else {
-                                true
-                            }
-                            if !allowed {
+                            if !builtin_cap_allowed_in_realm(pstr, mod_realm) {
                                 env.push_diag("CapabilityRealmViolation", mpath, upsp.line, upsp.col, "Capability '${pstr}' cannot be used in this module's realm")
                             }
                             unames.push(pstr)
@@ -1945,6 +2003,10 @@ pub fn check_files_decls_reuse_asts(
                             if !clk.found || clk.is_private || clk.kind != DECL_KIND_CAP {
                                 env.push_diag("UnknownCapability", mpath, upsp.line, upsp.col, "Unknown capability '${pstr}'")
                             } else {
+                                let cinfo: view CapInfo = env.caps[clk.idx.to_u64()]
+                                if cinfo.has_realm && !cap_allowed_in_realm(cinfo.realm, env.modules[mi].realm) {
+                                    env.push_diag("CapabilityRealmViolation", mpath, upsp.line, upsp.col, "Capability '${pstr}' cannot be used in this module's realm")
+                                }
                                 unames.push(pstr)
                             }
                         }
@@ -2016,18 +2078,26 @@ pub fn check_files_decls_reuse_asts(
                         let usegs: Vec<str> = path_to_segs(ast, up)
                         let pstr: str = taut_syntax.Ast.path_str(ast, up)
                         if usegs.len() == 1u64 && is_builtin_cap(pstr) {
+                            if !builtin_cap_allowed_in_realm(pstr, env.modules[mi].realm) {
+                                env.push_diag("CapabilityRealmViolation", mpath, ff.span.line, ff.span.col, "Capability '${pstr}' cannot be used in this module's realm")
+                            }
                             unames.push(pstr)
                         } else {
                             let clk: SymbolLookup = resolve_symbol_path(env, mod_idx, usegs)
                             if !clk.found || clk.is_private || clk.kind != DECL_KIND_CAP {
                                 env.push_diag("UnknownCapability", mpath, ff.span.line, ff.span.col, "Unknown capability '${pstr}'")
                             } else {
+                                let cinfo: view CapInfo = env.caps[clk.idx.to_u64()]
+                                if cinfo.has_realm && !cap_allowed_in_realm(cinfo.realm, env.modules[mi].realm) {
+                                    env.push_diag("CapabilityRealmViolation", mpath, ff.span.line, ff.span.col, "Capability '${pstr}' cannot be used in this module's realm")
+                                }
                                 unames.push(pstr)
                             }
                         }
                         ui = ui + 1u32
                     }
                     let ffi_info = check_foreign_fn_clauses(mut env, ast, mod_idx, mpath, full_nm, ff, mut unames)
+                    check_foreign_fn_schema_types(mut env, ast, mod_idx, mpath, ff, ptys.view_of(), rty)
                     env.ffi_bindings.push(ffi_info)
                     match env.modules[mi].name_to_idx.get_view(full_nm) {
                         Option.Some(fidx_v) => {

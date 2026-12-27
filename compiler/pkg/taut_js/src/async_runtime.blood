@@ -1,0 +1,358 @@
+namespace taut_js
+
+// Taut Phase 3A.2 — Production Async Runtime Emitter (`_taut_async.mjs`).
+// Standalone pay-as-you-go runtime emitted only when a module uses `Async`
+// (sync-only bundles never emit or import this file -> `0 B` overhead).
+// Implements the exact same `_ctx` interface as `_taut_sim.mjs` (`SimFiberContext`)
+// so `Prod == Sim`, with real `AbortController`/`AbortSignal`, structured
+// `withScope` cancellation, LIFO uninterruptible `onAbort` cleanup on
+// `Fail`/`Interrupt`/`Defect`, `cancel: "none"` `grace` detachment raising
+// `TautDefect("FinalizerTimeout")`, and non-thenable `_tautBox`/`_tautUnbox`
+// wrappers preventing foreign thenable assimilation across `async` returns.
+// Size target: `<= 3,584 bytes` gzipped (`gzip -9`).
+
+/// Emits the standalone production async runtime `_taut_async.mjs`.
+pub fn emit_async_runtime_js() -> str {
+    r#"const mkErr = (name, flag) => class extends Error {
+  constructor(a, b) {
+    super(b ?? a ?? name);
+    this.name = "Taut" + name;
+    this["_taut" + flag] = 1;
+    if (flag[0] === "D") this.tag = a;
+  }
+};
+export const TautDefect = mkErr("Defect", "Defect");
+export const TautTimeoutError = mkErr("TimeoutError", "Timeout");
+export const TautInterruptError = mkErr("InterruptError", "Interrupt");
+export const TautTransientFail = mkErr("TransientFail", "Fail");
+
+const NOOP = () => {};
+const mkInt = (r) => r instanceof Error ? r : new TautInterruptError(r);
+const mkTo = () => new TautTimeoutError();
+const mkDef = (tag, msg) => new TautDefect(tag, msg);
+const clr = (t) => { if (t != null) clearTimeout(t); };
+const noThen = (obj) => Object.defineProperty(obj, "then", {
+  value: undefined, enumerable: false, writable: false, configurable: false,
+});
+
+class _TautBox {
+  constructor(v) { this.v = v; }
+}
+noThen(_TautBox.prototype);
+export const _tautBox = (v) => new _TautBox(v);
+export const _tautUnbox = (b) => b instanceof _TautBox ? b.v : b;
+
+let _nextFiberId = 1;
+const mkScope = (parent) => {
+  const s = {
+    ac: new AbortController(),
+    ab: false,
+    r: undefined,
+    ch: [],
+    fn: [],
+    cb: [],
+    off: null,
+  };
+  s.on = (f) => { if (s.ab) f(s.r); else s.cb.push(f); };
+  s.abort = (r) => {
+    if (s.ab) return;
+    s.ab = true;
+    s.r = r ?? mkInt();
+    s.ac.abort(s.r);
+    const cbs = s.cb.splice(0);
+    for (let i = 0; i < cbs.length; i++) {
+      try { cbs[i](s.r); } catch {}
+    }
+    for (let i = 0; i < s.ch.length; i++) s.ch[i].abort(s.r);
+  };
+  if (parent) {
+    if (parent.ab) {
+      s.abort(parent.r);
+    } else {
+      const link = (r) => s.abort(r);
+      parent.cb.push(link);
+      s.off = () => {
+        const idx = parent.cb.indexOf(link);
+        if (idx >= 0) parent.cb.splice(idx, 1);
+      };
+    }
+  }
+  return s;
+};
+const runFinalizers = async (s) => {
+  if (s.off) { s.off(); s.off = null; }
+  while (s.fn.length > 0) {
+    try { await s.fn.pop()(); } catch {}
+  }
+};
+
+export class FiberContext {
+  constructor(scope) {
+    this.scope = scope ?? mkScope(null);
+  }
+  get now() { return Date.now(); }
+  get aborted() { return this.scope.ab; }
+  get signal() { return this.scope.ac.signal; }
+
+  async step(m, fn) {
+    const s = this.scope;
+    if (typeof m === "function") fn = m;
+    else if (m && typeof m.then === "function") fn = () => m;
+    else if (typeof fn !== "function") { const v = fn; fn = () => v; }
+    if (s.ab) throw s.r ?? mkInt();
+    const res = await fn();
+    if (s.ab) throw s.r ?? mkInt();
+    return res;
+  }
+
+  onAbort(fn) {
+    this.scope.fn.push(fn);
+  }
+
+  fork(fn) {
+    return this.spawn(this.scope, fn);
+  }
+
+  spawn(a, b) {
+    const parent = typeof a === "function" ? this.scope : (a?.scope ?? a ?? this.scope);
+    const fn = typeof a === "function" ? a : b;
+    const cs = mkScope(parent);
+    const id = _nextFiberId++;
+    let done = false;
+    let res, rej;
+    const p = new Promise((x, y) => { res = x; rej = y; });
+    p.catch(NOOP);
+    const fin = (ok, v) => {
+      if (done) return;
+      done = true;
+      if (ok) res(v);
+      else rej(v);
+    };
+    const ch = {
+      id,
+      done: () => done,
+      abort: (r) => { cs.abort(r); },
+      fin,
+      p,
+    };
+    parent.ch.push(ch);
+    (async () => {
+      let ok = false, val;
+      try {
+        val = await fn(new FiberContext(cs));
+        ok = true;
+      } catch (e) {
+        val = e;
+        cs.abort(e);
+      } finally {
+        for (let i = 0; i < cs.ch.length; i++) {
+          if (!cs.ch[i].done()) {
+            cs.ch[i].abort(cs.r ?? mkInt());
+            try { await cs.ch[i].p; } catch {}
+          }
+        }
+        await runFinalizers(cs);
+      }
+      fin(ok, val);
+    })();
+    const handle = {
+      id,
+      join: () => p,
+      cancel: (r) => {
+        const err = mkInt(r);
+        cs.abort(err);
+      },
+    };
+    noThen(handle);
+    return handle;
+  }
+
+  async withScope(body) {
+    const cs = mkScope(this.scope);
+    const childCtx = new FiberContext(cs);
+    let hasErr = false, err, val;
+    try {
+      val = await body(childCtx);
+    } catch (e) {
+      hasErr = true;
+      err = e;
+      cs.abort(e);
+    } finally {
+      if (hasErr) {
+        for (let i = 0; i < cs.ch.length; i++) {
+          if (!cs.ch[i].done()) cs.ch[i].abort(err);
+        }
+      }
+      for (let i = 0; i < cs.ch.length; i++) {
+        try { await cs.ch[i].p; } catch (e) { if (!hasErr) { hasErr = true; err = e; } }
+      }
+      await runFinalizers(cs);
+    }
+    if (hasErr) throw err;
+    return val;
+  }
+
+  sleep(ms) {
+    const s = this.scope;
+    if (s.ab) return Promise.reject(s.r ?? mkInt());
+    return new Promise((res, rej) => {
+      let done = false, timer = null;
+      const onAb = (r) => {
+        if (done) return;
+        done = true;
+        clr(timer);
+        rej(r ?? mkInt());
+      };
+      s.on(onAb);
+      timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        const idx = s.cb.indexOf(onAb);
+        if (idx >= 0) s.cb.splice(idx, 1);
+        if (s.ab) rej(s.r ?? mkInt());
+        else res();
+      }, ms > 0 ? ms : 0);
+    });
+  }
+
+  timeout(ms, body) {
+    return this.withScope(async (sc) => {
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        sc.scope.abort(mkTo());
+      }, ms > 0 ? ms : 0);
+      try {
+        return await body(sc);
+      } catch (e) {
+        throw timedOut ? mkTo() : e;
+      } finally {
+        clr(timer);
+      }
+    });
+  }
+
+  callForeign(spec, fn, ...args) {
+    const sp = spec ?? {};
+    const mode = sp.cancel ?? "AbortSignal";
+    const grace = sp.grace ?? 5000;
+    const s = this.scope;
+    if (s.ab) return Promise.reject(s.r ?? mkInt());
+    const encArgs = sp.encode ? args.map((a) => sp.encode(a)) : args;
+    return this.step({ op: sp.op ?? "foreign", key: sp.key, kind: "foreign" }, () => new Promise((res, rej) => {
+      const ac = mode === "AbortSignal" ? new AbortController() : null;
+      let done = false, tTo = null, tGr = null;
+      let onAb;
+      const end = (ok, v) => {
+        if (done) return;
+        done = true;
+        clr(tTo);
+        clr(tGr);
+        const idx = s.cb.indexOf(onAb);
+        if (idx >= 0) s.cb.splice(idx, 1);
+        if (ok) {
+          try {
+            const out = sp.decode ? sp.decode(v) : v;
+            res(sp.box ? _tautBox(out) : out);
+          } catch (de) {
+            rej(de);
+          }
+        } else {
+          rej(v);
+        }
+      };
+      onAb = (r) => {
+        if (ac) {
+          ac.abort(r);
+          end(false, r);
+        } else if (!tGr && !done) {
+          tGr = setTimeout(() => end(false, mkDef("FinalizerTimeout")), grace > 0 ? grace : 0);
+        }
+      };
+      s.on(onAb);
+      if (sp.timeout != null) {
+        tTo = setTimeout(() => onAb(mkTo()), sp.timeout > 0 ? sp.timeout : 0);
+      }
+      try {
+        const ret = ac && sp.passSignal ? fn(ac.signal, ...encArgs) : fn(...encArgs);
+        if (sp.box && !(ret instanceof Promise)) end(true, ret);
+        else Promise.resolve(ret).then((v) => end(true, v), (e) => end(false, e));
+      } catch (e) {
+        end(false, e);
+      }
+    }));
+  }
+
+  async mapSeqAsync(xs, fn) {
+    const out = [];
+    for (let i = 0; i < xs.length; i++) {
+      out.push(await fn(xs[i], i, this));
+    }
+    return out;
+  }
+
+  async mapParAsync(xs, concurrency, fn) {
+    const out = [];
+    let next = 0;
+    const workers = Math.min(Math.max(1, concurrency | 0), xs.length);
+    return this.withScope(async (sc) => {
+      let failed = false, firstErr;
+      const tasks = [];
+      for (let w = 0; w < workers; w++) {
+        tasks.push(sc.spawn(async (fc) => {
+          while (!failed && !fc.aborted && next < xs.length) {
+            const i = next++;
+            try {
+              out[i] = await fn(xs[i], i, fc);
+            } catch (e) {
+              if (!failed) {
+                failed = true;
+                firstErr = e;
+                sc.scope.abort(e);
+              }
+              throw e;
+            }
+          }
+        }));
+      }
+      for (let i = 0; i < tasks.length; i++) {
+        try { await tasks[i].join(); } catch (e) { if (!failed) { failed = true; firstErr = e; } }
+      }
+      if (failed) throw firstErr;
+      return out;
+    });
+  }
+
+  async scheduleRetry(opts, fn) {
+    const maxAttempts = opts?.maxAttempts ?? 3;
+    const factor = opts?.factor ?? 2;
+    const maxDelay = opts?.maxDelayMs ?? 1000;
+    let delay = opts?.delayMs ?? 10;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await fn(attempt, this);
+      } catch (e) {
+        if (e?._tautDefect || e?._tautInterrupt || attempt >= maxAttempts) throw e;
+        await this.sleep(delay);
+        delay = Math.min(delay * factor, maxDelay);
+      }
+    }
+  }
+}
+
+export async function runAsync(body, opts) {
+  const root = new FiberContext(mkScope(null));
+  const sig = opts?.signal;
+  const onExt = sig ? () => root.scope.abort(mkInt(sig.reason)) : null;
+  if (sig) {
+    if (sig.aborted) root.scope.abort(mkInt(sig.reason));
+    else sig.addEventListener("abort", onExt, { once: true });
+  }
+  try {
+    return await root.withScope(body);
+  } finally {
+    if (sig && onExt) sig.removeEventListener("abort", onExt);
+  }
+}
+"#
+}
