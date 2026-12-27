@@ -2825,3 +2825,53 @@ test "commit 137: recursive generic wire check, server-only caps, duplicate impo
     let r_dup_imp = tc_check_multi(p_dup_imp, s_dup_imp)
     assert r_dup_imp.env.diagnostics.len() == 0u64
 }
+
+test "commit 138: builtin server caps, cap shadow, branching non-regular generic, 75-deep struct chain" {
+    // 1. Built-in server caps (`Db`, `Fs`, `Env`) allowed without custom `pub cap`.
+    let p_bi: Vec<str> = Vec.new()
+    p_bi.push("src/Bi/Api.tt")
+    p_bi.push("src/Bi/Srv.tt")
+    let s_bi: Vec<str> = Vec.new()
+    s_bi.push("module Bi.Api\nlevel L1\nrealm shared\npub remote fn load_all(x: Int) -> Int uses { Async, Write }\n")
+    s_bi.push("module Bi.Srv\nlevel L1\nrealm server\nimport Bi.Api\npub remote fn load_all(x: Int) -> Int uses { Async, Write, Db, Fs, Env } = x\n")
+    let r_bi = tc_check_multi(p_bi, s_bi)
+    assert r_bi.env.diagnostics.len() == 0u64
+
+    // 2. Implicit-realm `pub cap MyDb` inside `realm server` treated as server-only.
+    let p_imp: Vec<str> = Vec.new()
+    p_imp.push("src/Im/Api.tt")
+    p_imp.push("src/Im/Srv.tt")
+    let s_imp: Vec<str> = Vec.new()
+    s_imp.push("module Im.Api\nlevel L1\nrealm shared\npub remote fn save(x: Int) -> Int uses { Async, Write }\n")
+    s_imp.push("module Im.Srv\nlevel L1\nrealm server\nimport Im.Api\npub cap MyDb\npub remote fn save(x: Int) -> Int uses { Async, Write, MyDb } = x\n")
+    let r_imp = tc_check_multi(p_imp, s_imp)
+    assert r_imp.env.diagnostics.len() == 0u64
+
+    // 3. Local `pub cap Clock in realm server` cannot shadow reserved built-in `Clock`.
+    let p_shd: Vec<str> = Vec.new()
+    p_shd.push("src/Sh/Api.tt")
+    p_shd.push("src/Sh/Srv.tt")
+    let s_shd: Vec<str> = Vec.new()
+    s_shd.push("module Sh.Api\nlevel L1\nrealm shared\npub remote fn now_ms(x: Int) -> Int uses { Async }\n")
+    s_shd.push("module Sh.Srv\nlevel L1\nrealm server\nimport Sh.Api\npub cap Clock in realm server\npub remote fn now_ms(x: Int) -> Int uses { Async, Clock } = x\n")
+    let r_shd = tc_check_multi(p_shd, s_shd)
+    assert tc_has_diag(r_shd, "RemoteContractMismatch")
+
+    // 4. Branching non-regular generic aborts immediately with single WireIncompatible (no hang!).
+    let n_br = tc_check_one("module C138.BrNonReg\nlevel L1\nrealm shared\npub type Opt(a) = | NoneV | SomeV(a)\npub type Nest(a) = | Done | More(Nest(Array(a)), Nest(Opt(a)))\npub remote fn bad(x: Nest(Int)) -> Int\n")
+    assert tc_has_diag(n_br, "WireIncompatible")
+
+    // 5. 75-deep chain of plain non-generic structs passes wire validation.
+    let src_b = std.bytes.Bytes.new()
+    src_b.push_str("module C138.Deep75\nlevel L1\nrealm shared\npub struct S0 { v: Int }\n")
+    let i: u32 = 1u32
+    while i < 75u32 {
+        let prev: u32 = i - 1u32
+        src_b.push_str("pub struct S${i} { p: S${prev} }\n")
+        i = i + 1u32
+    }
+    src_b.push_str("pub remote fn deep(x: S74) -> Int\n")
+    let deep_src: str = try { src_b.to_str()? } catch { std.Malformed { .. } => "" }
+    let p_deep = tc_check_one(deep_src)
+    assert p_deep.env.diagnostics.len() == 0u64
+}

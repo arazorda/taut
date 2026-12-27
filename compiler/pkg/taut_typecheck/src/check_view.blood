@@ -301,8 +301,9 @@ fn is_img_alt_ty(env: TypeEnv, ty: TypeId) -> bool {
 /// Validates that `ty` is wire-serializable for `remote fn` parameters and return values.
 /// Rejects `Fn`, `View`, `Scope`, `Ref`, `Task`, `ArrayBuilder`, `Secret`, `Schema`, and `TypeVar`
 /// recursively. Uses structural canonical IDs (`canon_id`) for cycle termination on regular
-/// recursive generics (`List(Int)`, `struct Node(a)`, mutual `A(a)`/`B(a)`) and a depth bound (`64`)
-/// for non-regular growing generics (`Nest(Array(a))`).
+/// recursive generics (`List(Int)`, `struct Node(a)`, mutual `A(a)`/`B(a)`), increments `depth`
+/// only for generic nominal expansion (`args.len > 0`), and aborts immediately on `depth > 64` or
+/// `visits > 1024` (preventing exponential hangs on branching non-regular generics).
 pub fn check_wire_serializable_ty(
     mut env: TypeEnv,
     ty: TypeId,
@@ -314,7 +315,9 @@ pub fn check_wire_serializable_ty(
     let seen_cids: std.Set<u32> = std.Set.new()
     let cids: std.Map<u32, u32> = std.Map.new()
     let cint: std.Map<str, u32> = std.Map.new()
-    check_wire_ty_rec(mut env, ty, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, 0u32)
+    let visits: u32 = 0u32
+    let aborted: bool = false
+    check_wire_ty_rec(mut env, ty, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, 0u32, mut visits, mut aborted)
 }
 
 fn check_wire_ty_rec(
@@ -328,9 +331,14 @@ fn check_wire_ty_rec(
     mut cids: std.Map<u32, u32>,
     mut cint: std.Map<str, u32>,
     depth: u32,
+    mut visits: u32,
+    mut aborted: bool,
 ) -> bool {
+    if aborted { return false }
     if ty.raw == NO_TYPE || seen_tys.contains(ty.raw) { return true }
-    if depth > 64u32 {
+    visits = visits + 1u32
+    if depth > 64u32 || visits > 1024u32 {
+        aborted = true
         env.push_diag("WireIncompatible", file, sp.line, sp.col, "Recursive generic type exceeds wire serialization depth limit in ${ctx_label}")
         return false
     }
@@ -372,34 +380,35 @@ fn check_wire_ty_rec(
             env.push_diag("WireIncompatible", file, sp.line, sp.col, "Generic type parameter is not wire-serializable in ${ctx_label}")
             false
         },
-        TypeKind.Array { elem } => check_wire_ty_rec(mut env, elem, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, depth),
+        TypeKind.Array { elem } => check_wire_ty_rec(mut env, elem, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, depth, mut visits, mut aborted),
         TypeKind.Tuple { elems } => {
             let ok: bool = true
             let i: u32 = 0u32
-            while i < elems.len {
-                if !check_wire_ty_rec(mut env, env.pool.id_at(elems, i), file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, depth) { ok = false }
+            while i < elems.len && !aborted {
+                if !check_wire_ty_rec(mut env, env.pool.id_at(elems, i), file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, depth, mut visits, mut aborted) { ok = false }
                 i = i + 1u32
             }
-            ok
+            if aborted { false } else { ok }
         },
         TypeKind.Record { fields } => {
             let ok: bool = true
             let i: u32 = 0u32
-            while i < fields.len {
-                if !check_wire_ty_rec(mut env, env.pool.field_at(fields, i).ty, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, depth) { ok = false }
+            while i < fields.len && !aborted {
+                if !check_wire_ty_rec(mut env, env.pool.field_at(fields, i).ty, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, depth, mut visits, mut aborted) { ok = false }
                 i = i + 1u32
             }
-            ok
+            if aborted { false } else { ok }
         },
         TypeKind.Struct { def, args } => {
             let ok: bool = true
             let cid: u32 = canon_id(env.pool, ty, mut cids, mut cint)
             if seen_cids.contains(cid) { return true }
             let i: u32 = 0u32
-            while i < args.len {
-                if !check_wire_ty_rec(mut env, env.pool.id_at(args, i), file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, depth) { ok = false }
+            while i < args.len && !aborted {
+                if !check_wire_ty_rec(mut env, env.pool.id_at(args, i), file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, depth, mut visits, mut aborted) { ok = false }
                 i = i + 1u32
             }
+            if aborted { return false }
             seen_cids.insert(cid)
             let subst: SubstMap = SubstMap.new()
             if args.len > 0u32 {
@@ -424,27 +433,29 @@ fn check_wire_ty_rec(
                 },
                 .None => {},
             }
+            let next_depth: u32 = if args.len > 0u32 { depth + 1u32 } else { depth }
             let j: u64 = 0u64
-            while j < fs_c.len() {
+            while j < fs_c.len() && !aborted {
                 let fty: TypeId = if subst.map.len() > 0u64 {
                     substitute_ty(mut env.pool, fs_c[j], subst)
                 } else {
                     fs_c[j]
                 }
-                if !check_wire_ty_rec(mut env, fty, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, depth + 1u32) { ok = false }
+                if !check_wire_ty_rec(mut env, fty, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, next_depth, mut visits, mut aborted) { ok = false }
                 j = j + 1u64
             }
-            ok
+            if aborted { false } else { ok }
         },
         TypeKind.Adt { def, args, .. } => {
             let ok: bool = true
             let cid: u32 = canon_id(env.pool, ty, mut cids, mut cint)
             if seen_cids.contains(cid) { return true }
             let i: u32 = 0u32
-            while i < args.len {
-                if !check_wire_ty_rec(mut env, env.pool.id_at(args, i), file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, depth) { ok = false }
+            while i < args.len && !aborted {
+                if !check_wire_ty_rec(mut env, env.pool.id_at(args, i), file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, depth, mut visits, mut aborted) { ok = false }
                 i = i + 1u32
             }
+            if aborted { return false }
             seen_cids.insert(cid)
             let subst: SubstMap = SubstMap.new()
             if args.len > 0u32 {
@@ -469,27 +480,29 @@ fn check_wire_ty_rec(
                 },
                 .None => {},
             }
+            let next_depth: u32 = if args.len > 0u32 { depth + 1u32 } else { depth }
             let j: u64 = 0u64
-            while j < ps_c.len() {
+            while j < ps_c.len() && !aborted {
                 let pty: TypeId = if subst.map.len() > 0u64 {
                     substitute_ty(mut env.pool, ps_c[j], subst)
                 } else {
                     ps_c[j]
                 }
-                if !check_wire_ty_rec(mut env, pty, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, depth + 1u32) { ok = false }
+                if !check_wire_ty_rec(mut env, pty, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, next_depth, mut visits, mut aborted) { ok = false }
                 j = j + 1u64
             }
-            ok
+            if aborted { false } else { ok }
         },
         TypeKind.Opaque { def, args } => {
             let ok: bool = true
             let cid: u32 = canon_id(env.pool, ty, mut cids, mut cint)
             if seen_cids.contains(cid) { return true }
             let i: u32 = 0u32
-            while i < args.len {
-                if !check_wire_ty_rec(mut env, env.pool.id_at(args, i), file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, depth) { ok = false }
+            while i < args.len && !aborted {
+                if !check_wire_ty_rec(mut env, env.pool.id_at(args, i), file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, depth, mut visits, mut aborted) { ok = false }
                 i = i + 1u32
             }
+            if aborted { return false }
             seen_cids.insert(cid)
             let subst: SubstMap = SubstMap.new()
             if args.len > 0u32 {
@@ -510,6 +523,7 @@ fn check_wire_ty_rec(
                 .Some(b) => Option.Some(b.to_owned()),
                 .None => Option.None,
             }
+            let next_depth: u32 = if args.len > 0u32 { depth + 1u32 } else { depth }
             match base_opt {
                 .Some(bt) => {
                     let bty: TypeId = if subst.map.len() > 0u64 {
@@ -517,19 +531,20 @@ fn check_wire_ty_rec(
                     } else {
                         bt
                     }
-                    if !check_wire_ty_rec(mut env, bty, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, depth + 1u32) { ok = false }
+                    if !check_wire_ty_rec(mut env, bty, file, sp, ctx_label, mut seen_tys, mut seen_cids, mut cids, mut cint, next_depth, mut visits, mut aborted) { ok = false }
                 },
                 .None => {},
             }
-            ok
+            if aborted { false } else { ok }
         },
         _ => true,
     }
 }
 
 fn is_server_only_cap(env: TypeEnv, mod_idx: u32, cap_name: view str) -> bool {
-    if cap_name == "Async" || cap_name == "Write" || cap_name == "NonIdempotent" {
-        return false
+    if is_builtin_cap(cap_name) {
+        return builtin_cap_allowed_in_realm(cap_name, taut_syntax.Realm.Server)
+            && !builtin_cap_allowed_in_realm(cap_name, taut_syntax.Realm.Shared)
     }
     let segs: Vec<str> = Vec.new()
     let cur = std.bytes.Bytes.new()
@@ -548,7 +563,7 @@ fn is_server_only_cap(env: TypeEnv, mod_idx: u32, cap_name: view str) -> bool {
     let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
     if lk.found && lk.kind == DECL_KIND_CAP {
         let cinfo: view CapInfo = env.caps[lk.idx.to_u64()]
-        return cinfo.has_realm && cinfo.realm == taut_syntax.Realm.Server
+        return cinfo.realm == taut_syntax.Realm.Server
     }
     false
 }

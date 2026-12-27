@@ -808,6 +808,62 @@ pub view raw_ta() -> View(Msg) content { Flow, Phrasing, Interactive } = {
         check(shAb === 1, "unmounting last shared mount must abort loads");
         shCtrl.destroy();
       }
+
+      // Commit 138 — standalone pub let (Url/ClassList, View) & pub export machine (Url/ClassList) propagate uses_ui_runtime
+      {
+        const plProj = mkTmp("taut_p3b_c138_pl_");
+        const plOut = join(plProj, "out");
+        writeProjFile(plProj, "src/PubLetUi.tt", `module PubLetUi\nlevel L1\nrealm shared\npub let home: Url = Url.parse_literal("https://example.com")\npub let k: ClassList = ClassList.from(["body"])\n`);
+        const bpl = runBin(bin, ["build", "--js", plProj, "--out", plOut]);
+        check(bpl.status === 0, `PubLetUi build failed: ${bpl.stdout}\n${bpl.stderr}`);
+        check(existsSync(join(plOut, "_taut_ui.mjs")), "standalone pub let Url/ClassList must emit _taut_ui.mjs");
+        const plMod = await import(pathToFileURL(join(plOut, "PubLetUi.mjs")).href);
+        check(plMod.home?.value === "https://example.com" && plMod.k?.value === "body", `PubLetUi values mismatch: home=${JSON.stringify(plMod.home)} k=${JSON.stringify(plMod.k)}`);
+
+        const pvProj = mkTmp("taut_p3b_c138_pv_");
+        const pvOut = join(pvProj, "out");
+        writeProjFile(pvProj, "src/PubLetV.tt", `module PubLetV\nlevel L1\nrealm shared\npub type Msg = | Go\npub let cached_v: View(Msg) = View.empty\n`);
+        const bpv = runBin(bin, ["build", "--js", pvProj, "--out", pvOut]);
+        check(bpv.status === 0, `PubLetV build failed: ${bpv.stdout}\n${bpv.stderr}`);
+        check(existsSync(join(pvOut, "_taut_ui.mjs")), "standalone pub let View(Msg) must emit _taut_ui.mjs");
+        const pvMod = await import(pathToFileURL(join(pvOut, "PubLetV.mjs")).href);
+        check(pvMod.cached_v?._k === "E", `PubLetV cached_v mismatch: ${JSON.stringify(pvMod.cached_v)}`);
+
+        const mProj = mkTmp("taut_p3b_c138_mach_");
+        const mOut = join(mProj, "out");
+        writeProjFile(
+          mProj,
+          "src/DemoMach.tt",
+          `module DemoMach
+level L1
+realm shared
+import Core.Array
+
+pub type St = | Idle { url: Url, cls: ClassList }
+pub type Ev = | Go(Url)
+pub type Cmd = | Nav(Url, ClassList)
+
+pub fn upd(s: St, m: Ev) -> (St, Array(Cmd)) = match m {
+  Go(u) => (Idle { url: u, cls: ClassList.of("active") }, [Nav(u, ClassList.of("active"))]),
+}
+
+pub export machine Demo {
+  state: St,
+  msg: Ev,
+  cmd: Cmd,
+  init: Idle { url: Url.parse_literal("https://example.com"), cls: ClassList.of("idle") },
+  update: upd,
+}
+`,
+        );
+        const bm = runBin(bin, ["build", "--js", mProj, "--out", mOut]);
+        check(bm.status === 0, `DemoMach build failed: ${bm.stdout}\n${bm.stderr}`);
+        check(existsSync(join(mOut, "_taut_ui.mjs")), "pub export machine with Url/ClassList must emit _taut_ui.mjs");
+        const mMod = await import(pathToFileURL(join(mOut, "DemoMach.mjs")).href);
+        const demo = mMod.Demo.create();
+        const dr = demo.dispatch({ tag: "Go", value: "https://example.com/next" });
+        check(dr.ok === true && dr.value.commands.length === 1 && dr.value.commands[0].tag === "Nav", `Demo.dispatch failed: ${JSON.stringify(dr)}`);
+      }
       console.log(`  [§2] UI SSR + ForeignComponent + React 19 controller + c135/c136 runtime (${runtimeFlag}): OK`);
     }
 
@@ -968,6 +1024,43 @@ pub remote fn f_sec(x: List(Secret(Text))) -> Int uses { Async }
         const capBadR = runBin(bin, ["__diff-typecheck", capBadP]);
         const capBadJ = JSON.parse(capBadR.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
         check(!capBadJ.ok && capBadJ.diagnostics.some((d) => d.code.includes("RemoteContractMismatch")), `extra NonIdempotent not on stub must fail RemoteContractMismatch: ${capBadR.stdout}`);
+
+        // Commit 138 — Built-in Db/Fs/Env on realm server remote fn (no custom pub cap),
+        // implicit-realm pub cap MyDb inside realm server, Clock shadow rejection,
+        // branching non-regular generic fast abort, and 75-deep plain struct chain
+        const biP = join(r137, "builtin_caps");
+        writeProjFile(biP, "src/Api.tt", `module Api\nlevel L1\nrealm shared\npub remote fn store(n: Int) -> Int uses { Async, Write }\n`);
+        writeProjFile(biP, "src/Srv.tt", `module Srv\nlevel L1\nrealm server\nimport Api\npub cap MyDb\npub remote fn store(n: Int) -> Int uses { Async, Write, Db, Fs, Env, MyDb } = n\n`);
+        const biR = runBin(bin, ["__diff-typecheck", biP]);
+        check((JSON.parse(biR.stdout) as { ok: boolean }).ok, `built-in Db/Fs/Env + implicit MyDb should pass: ${biR.stdout}`);
+
+        const clkP = join(r137, "clock_shadow");
+        writeProjFile(clkP, "src/Api.tt", `module Api\nlevel L1\nrealm shared\npub remote fn tick(n: Int) -> Int uses { Async }\n`);
+        writeProjFile(clkP, "src/Srv.tt", `module Srv\nlevel L1\nrealm server\nimport Api\npub cap Clock in realm server\npub remote fn tick(n: Int) -> Int uses { Async, Clock } = n\n`);
+        const clkR = runBin(bin, ["__diff-typecheck", clkP]);
+        const clkJ = JSON.parse(clkR.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
+        check(!clkJ.ok && clkJ.diagnostics.some((d) => d.code.includes("RemoteContractMismatch")), `local pub cap Clock shadow must fail RemoteContractMismatch: ${clkR.stdout}`);
+
+        const brT0 = Date.now();
+        const brR = runBin(
+          bin,
+          ["__diff-typecheck", "--stdin"],
+          `module BranchNR\nlevel L1\nrealm shared\npub type Opt(a) = | None | Some(a)\npub type Nest(a) = | Done | More(Nest(Array(a)), Nest(Opt(a)))\npub remote fn f_bnr(x: Nest(Int)) -> Int uses { Async }\n`,
+        );
+        const brMs = Date.now() - brT0;
+        const brJ = JSON.parse(brR.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
+        check(brMs < 5000 && !brJ.ok && brJ.diagnostics.some((d) => d.code.includes("WireIncompatible")), `branching non-regular generic must abort fast (${brMs}ms) with WireIncompatible: ${brR.stdout}`);
+
+        const deepDecls: string[] = [];
+        for (let i = 0; i < 75; i++) {
+          deepDecls.push(i === 0 ? `pub struct S0 { v: Int }` : `pub struct S${i} { next: S${i - 1} }`);
+        }
+        const deepR = runBin(
+          bin,
+          ["__diff-typecheck", "--stdin"],
+          `module DeepPlain\nlevel L1\nrealm shared\n${deepDecls.join("\n")}\npub remote fn f_dp(x: S74) -> Int uses { Async }\n`,
+        );
+        check((JSON.parse(deepR.stdout) as { ok: boolean }).ok, `75-deep plain non-generic struct chain must pass: ${deepR.stdout}`);
       }
 
       // Hostile payloads MUST return 400 InvalidInput before reaching impl
