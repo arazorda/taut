@@ -3315,9 +3315,11 @@ pub fn emit_remote_stub_facade(
     if needs_budget {
         sb.push_str("  const _b = new _Budget();\n")
     }
+    let raw_vn_fn: str = "_vNorm$$${hns}"
+    sb.push_str(fg_emit_vnorm_fn(raw_vn_fn))
     sb.push_str("  try {\n")
     sb.push_str("    const _wire = await _c.call(${fg_json_str(qname)}, _wargs, { signal: _ctx?.signal });\n")
-    let in_ret = fg_emit_ingress_call(mut fg, env, finfo.ret_type, "_wire", "0", budget_js, "false")
+    let in_ret = fg_emit_ingress_call(mut fg, env, finfo.ret_type, "${raw_vn_fn}(_wire)", "0", budget_js, "false")
     let ret_gd = fg_ingress_fail_guard(env, fg.pool, finfo.ret_type, "_dr")
     sb.push_str("    const _dr = ${in_ret};\n")
     sb.push_str("    if (${ret_gd}) throw new _rpc_TautDefect(\"InvalidResponse\", ${fg_json_str(qname)});\n")
@@ -3346,30 +3348,92 @@ pub fn emit_remote_stub_facade(
     ctx.out.push_bytes(sb.view_of())
 
     if finfo.is_pub || finfo.is_export {
-        pub_ctx.emit_str("export const ${finfo.name}_endpoint = ${fg_json_str(ep)};\n")
-        pub_ctx.emit_str("export function ${client_fn}(endpoint = ${finfo.name}_endpoint, opts = {}) { return _rpc_createRemoteClient(endpoint, opts); }\n")
-        pub_ctx.emit_str("export async function ${pub_sym}(")
+        let fg_pub: FacadeGen = FacadeGen.new(env, pub_ctx.mod_name, mprefix, "${mprefix}$$rpcstubpub$$${finfo.name}", pub_ctx.mod_idx, pub_ctx.runtime_check_specs)
+        let pb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+        pb.push_str("export const ${finfo.name}_endpoint = ${fg_json_str(ep)};\n")
+        pb.push_str("export function ${client_fn}(endpoint = ${finfo.name}_endpoint, opts = {}) { return _rpc_createRemoteClient(endpoint, opts); }\n")
+        pb.push_str("export async function ${pub_sym}(")
         pi = 0u64
         while pi < finfo.param_names.len() {
-            if pi > 0u64 { pub_ctx.emit_str(", ") }
-            pub_ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
+            if pi > 0u64 { pb.push_str(", ") }
+            pb.push_str(mangle_js_ident(finfo.param_names[pi]))
             pi = pi + 1u64
         }
-        pub_ctx.emit_str(") {\n")
-        pub_ctx.emit_str("  const _c = _rpc_createRemoteClient(${finfo.name}_endpoint, { transport: globalThis.__tautRemoteTransport });\n")
-        pub_ctx.emit_str("  return await _c.call(${fg_json_str(qname)}, {")
+        pb.push_str(") {\n")
+        pb.push_str("  const _c = _rpc_createRemoteClient(${finfo.name}_endpoint, { transport: globalThis.__tautRemoteTransport });\n")
+        pb.push_str("  const _wire = await _c.call(${fg_json_str(qname)}, {")
         pi = 0u64
         while pi < finfo.param_names.len() {
-            if pi > 0u64 { pub_ctx.emit_str(", ") }
+            if pi > 0u64 { pb.push_str(", ") }
             let pnm = finfo.param_names[pi]
-            pub_ctx.emit_str("${fg_json_str(pnm)}: ${mangle_js_ident(pnm)}")
+            pb.push_str("${fg_json_str(pnm)}: ${mangle_js_ident(pnm)}")
             pi = pi + 1u64
         }
-        pub_ctx.emit_str("});\n}\n")
+        pb.push_str("});\n")
+        let pub_needs_budget: bool = fg_needs_budget(env, finfo.ret_type, 0u32)
+        let pub_budget_js: view str = if pub_needs_budget { "_b" } else { "null" }
+        if pub_needs_budget {
+            pb.push_str("  const _b = new _Budget();\n")
+        }
+        let pub_vn_fn: str = "_vNorm$$${mprefix}$$rpcstubpub$$${finfo.name}"
+        pb.push_str(fg_emit_vnorm_fn(pub_vn_fn))
+        pb.push_str("  try {\n")
+        let pin_ret = fg_emit_ingress_call(mut fg_pub, env, finfo.ret_type, "${pub_vn_fn}(_wire)", "0", pub_budget_js, "false")
+        let pret_gd = fg_ingress_fail_guard(env, fg_pub.pool, finfo.ret_type, "_dr")
+        let peg_ret = fg_emit_egress_call(mut fg_pub, env, finfo.ret_type, "_dr")
+        pb.push_str("    const _dr = ${pin_ret};\n")
+        pb.push_str("    if (${pret_gd}) throw new _rpc_TautDefect(\"InvalidResponse\", ${fg_json_str(qname)});\n")
+        pb.push_str("    return ${peg_ret};\n")
+        pb.push_str("  } catch (_ve) {\n")
+        pb.push_str("    if (_ve && _ve._tautDefect) throw _ve;\n")
+        pb.push_str("    throw new _rpc_TautDefect(\"InvalidResponse\", ${fg_json_str(qname)});\n")
+        pb.push_str("  }\n}\n")
+        let pii: u64 = 0u64
+        while pii < fg_pub.ingress_fns.len() {
+            pub_ctx.emit_str(fg_pub.ingress_fns[pii])
+            pii = pii + 1u64
+        }
+        let pei: u64 = 0u64
+        while pei < fg_pub.egress_fns.len() {
+            pub_ctx.emit_str(fg_pub.egress_fns[pei])
+            pei = pei + 1u64
+        }
+        pub_ctx.out.push_bytes(pb.view_of())
         pub_exports.push("${finfo.name}_endpoint")
         pub_exports.push(client_fn)
         pub_exports.push(pub_sym)
     }
+}
+
+fn find_shared_remote_contract_qname(
+    env: taut_typecheck.TypeEnv,
+    mod_idx: u32,
+    fn_name: view str,
+) -> Option<str> {
+    if mod_idx.to_u64() >= env.modules.len() { return .None }
+    let m: view taut_typecheck.ModuleEnv = env.modules[mod_idx.to_u64()]
+    if !(m.realm is taut_syntax.Realm.Server) { return .None }
+    let ii: u64 = 0u64
+    while ii < m.imports.len() {
+        let imp_nm: view str = m.imports[ii]
+        let mi: u64 = 0u64
+        while mi < env.modules.len() {
+            let cand: view taut_typecheck.ModuleEnv = env.modules[mi]
+            if cand.name == imp_nm && (cand.realm is taut_syntax.Realm.Shared) {
+                let fi: u64 = 0u64
+                while fi < cand.fn_ids.len() {
+                    let f = env.fns[cand.fn_ids[fi].to_u64()]
+                    if f.is_remote && f.is_remote_stub && f.name == fn_name {
+                        return .Some("${cand.name}.${fn_name}")
+                    }
+                    fi = fi + 1u64
+                }
+            }
+            mi = mi + 1u64
+        }
+        ii = ii + 1u64
+    }
+    .None
 }
 
 /// Emits a `remote fn` server handler (`<name>_handler`) directly in `<Mod>.mjs`
@@ -3390,6 +3454,12 @@ pub fn emit_remote_handler_facade(
     ctx.uses_rpc_runtime = true
     let h_sym: str = "${finfo.name}_handler"
     let qname: str = "${mname}.${finfo.name}"
+    let contract_qname: Option<str> = find_shared_remote_contract_qname(env, ctx.mod_idx, finfo.name)
+    let primary_name: str = match contract_qname {
+        .Some(cn) => cn,
+        .None => qname.clone(),
+    }
+    let has_alias: bool = primary_name != qname
     let hns: str = "${mprefix}$$rpc$$${finfo.name}"
     let fg: FacadeGen = FacadeGen.new(env, ctx.mod_name, mprefix, hns, ctx.mod_idx, ctx.runtime_check_specs)
 
@@ -3406,7 +3476,10 @@ pub fn emit_remote_handler_facade(
 
     let hb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
     hb.push_str("export const ${h_sym} = _rpc_createRemoteHandler({\n")
-    hb.push_str("  name: ${fg_json_str(qname)},\n")
+    hb.push_str("  name: ${fg_json_str(primary_name)},\n")
+    if has_alias {
+        hb.push_str("  aliases: [${fg_json_str(qname)}],\n")
+    }
     hb.push_str("  validateArgs(raw) {\n")
     hb.push_str("    if (!raw || typeof raw !== \"object\" || Array.isArray(raw)) return { ok: false };\n")
     hb.push_str("    try {\n")
@@ -3471,5 +3544,167 @@ pub fn emit_remote_handler_facade(
     }
     ctx.out.push_bytes(hb.view_of())
     pub_exports.push(h_sym.clone())
-    handler_entries.push((qname, h_sym))
+    handler_entries.push((primary_name, h_sym))
+}
+
+fn fg_emit_vnorm_fn(fn_name: view str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("function ${fn_name}(x, d = 0) {\n")
+    b.push_str("  if (d > 32 || x === null || typeof x !== \"object\") return x;\n")
+    b.push_str("  if (Array.isArray(x)) return x.map((y) => ${fn_name}(y, d + 1));\n")
+    b.push_str("  const p = Object.getPrototypeOf(x);\n")
+    b.push_str("  if (p === Object.prototype || p === null) return x;\n")
+    b.push_str("  if (Object.isFrozen(x) && Object.isFrozen(p)) {\n")
+    b.push_str("    const cd = Object.getOwnPropertyDescriptor(p, \"constructor\");\n")
+    b.push_str("    if (cd && \"value\" in cd && cd.value === undefined) {\n")
+    b.push_str("      const o = Object.create(null);\n")
+    b.push_str("      for (const k of Object.keys(x)) {\n")
+    b.push_str("        if (k === \"__proto__\") continue;\n")
+    b.push_str("        const pd = Object.getOwnPropertyDescriptor(x, k);\n")
+    b.push_str("        if (pd && \"value\" in pd) o[k] = ${fn_name}(pd.value, d + 1);\n")
+    b.push_str("      }\n")
+    b.push_str("      return o;\n")
+    b.push_str("    }\n")
+    b.push_str("  }\n")
+    b.push_str("  return x;\n")
+    b.push_str("}\n")
+    try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" }
+}
+
+fn fg_view_passthrough_param(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE { return true }
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.View { .. } => true,
+        taut_typecheck.TypeKind.TypeVar { .. } => true,
+        taut_typecheck.TypeKind.Fn { .. } => true,
+        taut_typecheck.TypeKind.ErrorTy => true,
+        _ => false,
+    }
+}
+
+fn fg_view_map_msg_needed(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE { return false }
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.TypeVar { .. } => false,
+        taut_typecheck.TypeKind.Never => false,
+        taut_typecheck.TypeKind.ErrorTy => false,
+        taut_typecheck.TypeKind.Unit => false,
+        taut_typecheck.TypeKind.Int => false,
+        taut_typecheck.TypeKind.Int32 => false,
+        taut_typecheck.TypeKind.WrapInt32 => false,
+        taut_typecheck.TypeKind.Float64 => false,
+        taut_typecheck.TypeKind.FiniteFloat => false,
+        taut_typecheck.TypeKind.Bool => false,
+        taut_typecheck.TypeKind.Text => false,
+        taut_typecheck.TypeKind.StaticText => false,
+        _ => true,
+    }
+}
+
+/// Emits a public wire-boundary facade wrapper in `<Mod>.mjs` for a `pub view` so
+/// callers pass public JS/wire snapshots (e.g. `CheckoutFlow.create().getSnapshot()`)
+/// and receive `VNode`s whose dispatched messages are converted back to public JS/wire
+/// format accepted directly by `CheckoutFlow.dispatch(msg)`.
+pub fn emit_view_facade(
+    mut pub_ctx: JsEmitCtx,
+    env: taut_typecheck.TypeEnv,
+    vinfo: view taut_typecheck.ViewInfo,
+    mprefix: view str,
+    raw_sym: view str,
+    mut pub_exports: Vec<str>,
+) {
+    let pub_sym: str = mangle_js_ident(vinfo.name)
+    let hns: str = "${mprefix}$$view$$${vinfo.name}"
+    let fg: FacadeGen = FacadeGen.new(env, pub_ctx.mod_name, mprefix, hns, pub_ctx.mod_idx, pub_ctx.runtime_check_specs)
+
+    let needs_budget: bool = false
+    let pi: u64 = 0u64
+    while pi < vinfo.param_types.len() {
+        if !fg_view_passthrough_param(env, vinfo.param_types[pi]) && fg_needs_budget(env, vinfo.param_types[pi], 0u32) {
+            needs_budget = true
+            break
+        }
+        pi = pi + 1u64
+    }
+    let budget_js: view str = if needs_budget { "_b" } else { "null" }
+    let map_msg: bool = fg_view_map_msg_needed(env, vinfo.msg_ty)
+    if map_msg {
+        pub_ctx.uses_ui_runtime = true
+    }
+
+    let vb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    let vn_fn: str = "_vNorm$$${hns}"
+    let vp_fn: str = "_vPlain$$${hns}"
+    vb.push_str(fg_emit_vnorm_fn(vn_fn))
+    if map_msg {
+        vb.push_str("function ${vp_fn}(x) {\n")
+        vb.push_str("  if (x === null || typeof x !== \"object\") return x;\n")
+        vb.push_str("  if (Array.isArray(x)) return Object.freeze(x.map(${vp_fn}));\n")
+        vb.push_str("  const p = Object.getPrototypeOf(x);\n")
+        vb.push_str("  if (p === Object.prototype || p === null) return x;\n")
+        vb.push_str("  const o = {};\n")
+        vb.push_str("  for (const k of Object.keys(x)) {\n")
+        vb.push_str("    if (k === \"__proto__\") continue;\n")
+        vb.push_str("    o[k] = ${vp_fn}(x[k]);\n")
+        vb.push_str("  }\n")
+        vb.push_str("  return Object.freeze(o);\n")
+        vb.push_str("}\n")
+    }
+    vb.push_str("export function ${pub_sym}(")
+    pi = 0u64
+    while pi < vinfo.param_names.len() {
+        if pi > 0u64 { vb.push_str(", ") }
+        vb.push_str(mangle_js_ident(vinfo.param_names[pi]))
+        pi = pi + 1u64
+    }
+    vb.push_str(") {\n")
+    if needs_budget {
+        vb.push_str("  const _b = new _Budget();\n")
+    }
+    pi = 0u64
+    while pi < vinfo.param_names.len() {
+        let pmang = mangle_js_ident(vinfo.param_names[pi])
+        let pty = vinfo.param_types[pi]
+        if !fg_view_passthrough_param(env, pty) {
+            let norm_pmang = "${vn_fn}(${pmang})"
+            let in_expr = fg_emit_ingress_call(mut fg, env, pty, norm_pmang, "0", budget_js, "false")
+            let gd = fg_ingress_fail_guard(env, fg.pool, pty, "_vp${pi}")
+            vb.push_str("  const _vp${pi} = ${in_expr};\n")
+            vb.push_str("  if (${gd}) { const _be = _toBndErr(_vp${pi}).error; throw Object.assign(new TypeError(_be.message ?? \"Invalid view argument\"), { boundaryError: _be }); }\n")
+        }
+        pi = pi + 1u64
+    }
+    vb.push_str("  const _vn = ${raw_sym}(")
+    pi = 0u64
+    while pi < vinfo.param_names.len() {
+        if pi > 0u64 { vb.push_str(", ") }
+        let pmang = mangle_js_ident(vinfo.param_names[pi])
+        if fg_view_passthrough_param(env, vinfo.param_types[pi]) {
+            vb.push_str(pmang)
+        } else {
+            vb.push_str("_vp${pi}")
+        }
+        pi = pi + 1u64
+    }
+    vb.push_str(");\n")
+    if map_msg {
+        let eg_msg = fg_emit_egress_call(mut fg, env, vinfo.msg_ty, "_m")
+        vb.push_str("  return _ui_mapView(_vn, (_m) => ${vp_fn}(${eg_msg}));\n")
+    } else {
+        vb.push_str("  return _vn;\n")
+    }
+    vb.push_str("}\n")
+
+    let ii: u64 = 0u64
+    while ii < fg.ingress_fns.len() {
+        pub_ctx.emit_str(fg.ingress_fns[ii])
+        ii = ii + 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < fg.egress_fns.len() {
+        pub_ctx.emit_str(fg.egress_fns[ei])
+        ei = ei + 1u64
+    }
+    pub_ctx.out.push_bytes(vb.view_of())
+    pub_exports.push(pub_sym)
 }

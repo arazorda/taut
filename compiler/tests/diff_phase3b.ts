@@ -185,6 +185,36 @@ async function runSuite(): Promise<void> {
         ["load_nonidem_forbidden", `module Neg.LoadNonIdem\nlevel L1\nrealm client\npub fn load(k: Int) -> Int uses { Async, NonIdempotent } = k\n`, "LoadEffectForbidden"],
         ["load_fails_forbidden", `module Neg.LoadFails\nlevel L1\nrealm client\npub error E = | Bad\npub fn load(k: Int) -> Int fails E uses { Async } = fail E.Bad\n`, "LoadOutwardFailsForbidden"],
         ["perform_fails_forbidden", `module Neg.PerformFails\nlevel L1\nrealm client\npub error E = | Bad\npub fn perform(k: Int) -> Int fails E uses { Async, Write } = fail E.Bad\n`, "PerformOutwardFailsForbidden"],
+
+        // Commit 135 — Content-model subset smuggling
+        ["c135_p_helper_flow_phrasing", `module Neg.C135PFlow\nlevel L1\nrealm shared\npub type M = | Go\npub view h() -> View(M) content { Flow, Phrasing } = { div() { "x" } }\npub view v() -> View(M) content { Flow } = {\n  p() { h() }\n}\n`, "ViewContentModelViolation"],
+        ["c135_p_frag_div_text", `module Neg.C135PFragDiv\nlevel L1\nrealm shared\npub type M = | Go\npub view dv() -> View(M) content { Flow } = { div() { "x" } }\npub view v() -> View(M) content { Flow } = {\n  p() { View.fragment([dv(), text("x")]) }\n}\n`, "ViewContentModelViolation"],
+        ["c135_btn_card_btn", `module Neg.C135BtnCardBtn\nlevel L1\nrealm shared\npub type M = | Go\npub view card(children: View(M)) -> View(M) content { Flow, Phrasing, Interactive } = {\n  div() { children }\n}\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = {\n  button(kind: Button, on_click: Go) {\n    card() { button(kind: Button, on_click: Go) { "x" } }\n  }\n}\n`, "ViewContentModelViolation"],
+        ["c135_ul_helper_li_flow", `module Neg.C135UlHelper\nlevel L1\nrealm shared\npub type M = | Go\npub view h() -> View(M) content { Flow, ListItem } = { li() { "x" } }\npub view v() -> View(M) content { Flow } = {\n  ul() { h() }\n}\n`, "ViewContentModelViolation"],
+        ["c135_div_smuggle_li", `module Neg.C135DivSmuggleLi\nlevel L1\nrealm shared\npub type M = | Go\npub view smuggle() -> View(M) content { ListItem } = { li() { "x" } }\npub view v() -> View(M) content { Flow } = {\n  div() { smuggle() }\n}\n`, "ViewContentModelViolation"],
+        ["c135_tbody_tbody", `module Neg.C135TbodyTbody\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  table() { tbody() { tbody() { tr() { td() { "x" } } } } }\n}\n`, "ViewContentModelViolation"],
+        ["c135_unannotated_fc_in_p", `module Neg.C135FcInP\nlevel L1\nrealm shared\npub type M = | Go\npub foreign component Unann() -> View(M)\npub view v() -> View(M) content { Flow } = {\n  p() { Unann() }\n}\n`, "ViewContentModelViolation"],
+
+        // Commit 135 — Exhaustiveness, Secret, case-insensitive XSS, a11y, args, trailing block, ssr, realm
+        ["c135_non_exhaustive_match_view", `module Neg.C135NonExh\nlevel L1\nrealm shared\npub type M = | Go\npub view v(flag: Bool) -> View(M) content { Flow, Phrasing } = {\n  match flag {\n    true => text("yes"),\n  }\n}\n`, "NonExhaustiveMatch"],
+        ["c135_secret_html_attr", `module Neg.C135SecretAttr\nlevel L1\nrealm shared\npub type M = | Go\npub view v(tok: Secret(Text)) -> View(M) content { Flow } = {\n  div(id: tok) { "x" }\n}\n`, "SecretExposureForbidden"],
+        ["c135_case_formaction", `module Neg.C135FormAction\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = {\n  button(kind: Submit, formaction: "javascript:alert(1)") { "x" }\n}\n`, "ViewXssForbidden"],
+        ["c135_case_srcdoc", `module Neg.C135SrcDoc\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  div(srcdoc: "<b>x</b>") { "x" }\n}\n`, "ViewXssForbidden"],
+        ["c135_case_srcset", `module Neg.C135SrcSet\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Embedded } = {\n  img(alt: Decorative, srcSet: "a.png 1x")\n}\n`, "ViewXssForbidden"],
+        ["c135_case_href", `module Neg.C135HrefCase\nlevel L1\nrealm shared\npub type M = | Go\npub view v(u: Text) -> View(M) content { Flow, Phrasing, Interactive } = {\n  a(hREF: u) { "x" }\n}\n`, "ViewXssForbidden"],
+        ["c135_case_classname", `module Neg.C135ClassName\nlevel L1\nrealm shared\npub type M = | Go\npub view v(c: Text) -> View(M) content { Flow } = {\n  div(className: c) { "x" }\n}\n`, "TypeMismatch"],
+        ["c135_style_attr", `module Neg.C135Style\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  div(style: "color:red") { "x" }\n}\n`, "ViewXssForbidden"],
+        ["c135_empty_img_alt_desc", `module Neg.C135EmptyAlt\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Embedded } = {\n  img(alt: Description(""), src: Url.parse_literal("https://example.com/a.png"))\n}\n`, "EmptyImgAltDescription"],
+        ["c135_dup_named_arg", `module Neg.C135DupArg\nlevel L1\nrealm shared\npub type M = | Go\npub view h(a: Int) -> View(M) content { Flow, Phrasing } = { text("x") }\npub view v() -> View(M) content { Flow, Phrasing } = {\n  h(a: 1, a: 2)\n}\n`, "ArgumentOrderOrLabelMismatch"],
+        ["c135_dup_html_attr", `module Neg.C135DupHtml\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  div(id: "a", id: "b") { "x" }\n}\n`, "ArgumentOrderOrLabelMismatch"],
+        ["c135_dup_html_attr_case", `module Neg.C135DupHtmlCase\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  div(class: ClassList.of("a"), cLASS: ClassList.of("b")) { "x" }\n}\n`, "ArgumentOrderOrLabelMismatch"],
+        ["c135_trailing_block_user_view", `module Neg.C135TrailUser\nlevel L1\nrealm shared\npub type M = | Go\npub view leaf() -> View(M) content { Flow, Phrasing } = { text("ok") }\npub view v() -> View(M) content { Flow, Phrasing } = {\n  leaf() { text("nope") }\n}\n`, "TrailingBlockOutsideView"],
+        ["c135_onchange_wrong_type", `module Neg.C135OnChangeTy\nlevel L1\nrealm shared\npub type M = | Num(Int)\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = {\n  input(kind: "text", on_change: fn(n: Int) => M.Num(n))\n}\n`, "TypeMismatch"],
+
+        // Commit 135 — remote fn forward-declared error Secret, Schema, generic
+        ["c135_remote_fwd_err_secret", `module Neg.C135FwdErr\nlevel L1\nrealm shared\npub remote fn bad() -> Int fails Problem\npub error Problem = | Invalid(Secret(Text))\n`, "SecretExposureForbidden"],
+        ["c135_remote_schema", `module Neg.C135RemSchema\nlevel L1\nrealm shared\npub remote fn bad(s: Schema(Int, Int, Int)) -> Int\n`, "WireIncompatible"],
+        ["c135_remote_generic", `module Neg.C135RemGen\nlevel L1\nrealm shared\npub remote fn bad(x: a) -> a\n`, "WireIncompatible"],
       ];
 
       // Note: accept actual diagnostic code matching expectedSub (and guard against syntax errors!)
@@ -210,7 +240,52 @@ async function runSuite(): Promise<void> {
       );
       const tbJ = JSON.parse(tbRes.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
       check(!tbJ.ok && tbJ.diagnostics.some((d) => d.code.includes("TrailingBlockOutsideView")), `trailing block outside view failed: ${JSON.stringify(tbJ.diagnostics)}`);
-      console.log(`  [§1] static rejections (${negCases.length + 1}/${negCases.length + 1}): OK`);
+
+      // Multi-module Commit 135 checks: ssr false in server realm, cross-realm ServerMsg in shared view,
+      // RemoteContractMismatch, MissingRemoteImpl, polymorphic View(m) + 1-arg ctor ref on_change: Email
+      {
+        const mmBase = mkTmp("taut_p3b_c135_mm_");
+        // ssr false in realm server
+        const ssrProj = join(mmBase, "ssr");
+        writeProjFile(ssrProj, "src/Srv.tt", `module Srv\nlevel L1\nrealm server\npub type M = | Go\npub foreign component NoSsr() -> View(M) from "./x.mjs" content { Flow } ssr false\npub view v() -> View(M) content { Flow } = { NoSsr() }\n`);
+        const ssrR = runBin(bin, ["__diff-typecheck", ssrProj]);
+        const ssrJ = JSON.parse(ssrR.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
+        check(!ssrJ.ok && !ssrJ.diagnostics.some((d) => isSyntaxDiag(d.code)), `ssr false in realm server should be rejected: ${ssrR.stdout}`);
+
+        // cross-realm ServerMsg.Settled in shared view
+        const xrProj = join(mmBase, "xr");
+        writeProjFile(xrProj, "src/SrvOnly.tt", `module SrvOnly\nlevel L1\nrealm server\npub type ServerMsg = | Settled\n`);
+        writeProjFile(xrProj, "src/Sh.tt", `module Sh\nlevel L1\nrealm shared\nimport SrvOnly\npub view v() -> View(SrvOnly.ServerMsg) content { Flow, Phrasing, Interactive } = {\n  button(kind: Button, on_click: SrvOnly.ServerMsg.Settled) { "x" }\n}\n`);
+        const xrR = runBin(bin, ["__diff-typecheck", xrProj]);
+        const xrJ = JSON.parse(xrR.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
+        check(!xrJ.ok && xrJ.diagnostics.some((d) => d.code.includes("RealmViolation")), `cross-realm ServerMsg in shared view should fail RealmViolation/CrossRealmViolation: ${xrR.stdout}`);
+
+        // RemoteContractMismatch
+        const rcmProj = join(mmBase, "rcm");
+        writeProjFile(rcmProj, "src/Api.tt", `module Api\nlevel L1\nrealm shared\npub remote fn ping(x: Int) -> Int\n`);
+        writeProjFile(rcmProj, "src/Srv.tt", `module Srv\nlevel L1\nrealm server\nimport Api\npub remote fn ping(x: Text) -> Int = 1\n`);
+        const rcmR = runBin(bin, ["__diff-typecheck", rcmProj]);
+        const rcmJ = JSON.parse(rcmR.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
+        check(!rcmJ.ok && rcmJ.diagnostics.some((d) => d.code.includes("RemoteContractMismatch")), `expected RemoteContractMismatch: ${rcmR.stdout}`);
+
+        // MissingRemoteImpl
+        const mriProj = join(mmBase, "mri");
+        writeProjFile(mriProj, "src/Api.tt", `module Api\nlevel L1\nrealm shared\npub remote fn ping(x: Int) -> Int\n`);
+        writeProjFile(mriProj, "src/Srv.tt", `module Srv\nlevel L1\nrealm server\nimport Api\npub fn helper() -> Int = 1\n`);
+        const mriR = runBin(bin, ["__diff-typecheck", mriProj]);
+        const mriJ = JSON.parse(mriR.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
+        check(!mriJ.ok && mriJ.diagnostics.some((d) => d.code.includes("MissingRemoteImpl")), `expected MissingRemoteImpl: ${mriR.stdout}`);
+
+        // Positive: polymorphic View(m) leaf call + 1-arg ctor ref on_change: Email
+        const polyR = runBin(
+          bin,
+          ["__diff-typecheck", "--stdin"],
+          `module Pos.C135Poly\nlevel L1\nrealm shared\npub type Msg = | Email(Text) | Submit\npub view badge(lbl: Text) -> View(m) content { Flow, Phrasing } = { span() { text(lbl) } }\npub view form_v() -> View(Msg) content { Flow, Phrasing, Interactive } = {\n  div() {\n    badge(lbl: "new")\n    input(kind: "email", on_change: Email)\n  }\n}\n`,
+        );
+        const polyJ = JSON.parse(polyR.stdout) as { ok: boolean; diagnostics: Array<{ code: string; message: string }> };
+        check(polyJ.ok, `polymorphic View(m) + ctor ref on_change: Email should pass: ${polyR.stdout}`);
+      }
+      console.log(`  [§1] static rejections (${negCases.length + 5}/${negCases.length + 5}): OK`);
     }
 
     // =========================================================================
@@ -395,7 +470,138 @@ pub export fn pass_alt(a: ImgAlt) -> ImgAlt = a
       r2.props.onClick(3);
       check(JSON.stringify(seenDispatched) === "[1,3]", `expected [1,3], got ${JSON.stringify(seenDispatched)}`);
       ctrl.destroy();
-      console.log(`  [§2] UI SSR + ForeignComponent + React 19 controller (${runtimeFlag}): OK`);
+
+      // Commit 135 runtime regressions:
+      // (a) needs A -> [] -> A -> destroy() (ab() must NOT throw TypeError)
+      {
+        const cAb = uiRt.createTautController({
+          init: () => ({ mode: "A" }),
+          update: (_s: any, m: any) => ({ mode: m }),
+          needs: (s: any) => s.mode === "A" ? [{ key: "k", req: 1 }] : [],
+          load: async () => { await new Promise((r) => setTimeout(r, 5)); return undefined; },
+        });
+        await new Promise((r) => setTimeout(r, 10));
+        cAb.dispatch("empty");
+        await new Promise((r) => setTimeout(r, 10));
+        cAb.dispatch("A");
+        await new Promise((r) => setTimeout(r, 10));
+        cAb.destroy();
+        check(cAb.destroyed === true, "ab() A -> [] -> A -> destroy must not throw");
+      }
+
+      // (b) React 19 <!-- --> adjacent text hydration & foreignEl null fallback match
+      check(
+        uiRt.renderToHtmlString(uiRt.el("p", {}, [uiRt.text("a"), uiRt.text("b")])) === "<p>a<!-- -->b</p>",
+        "SSR must insert <!-- --> between adjacent text nodes",
+      );
+      check(
+        uiRt.renderToHtmlString(uiRt.el("p", {}, [uiRt.frag([uiRt.text("a"), uiRt.text("b")]), uiRt.empty(), uiRt.text("c")])) === "<p>a<!-- -->b<!-- -->c</p>",
+        "SSR must insert <!-- --> across fragments/empty",
+      );
+      check(
+        uiRt.renderToHtmlString(uiRt.foreignEl("Chart", null, {}, null, null, [uiRt.text("hi")])) === '<div data-taut-foreign="Chart">hi</div>',
+        "foreignEl SSR null fallback mismatch",
+      );
+      const rNullFc = uiRt.renderToReact(uiRt.foreignEl("Chart", null, {}, null, null, [uiRt.text("hi")]), () => {}, mockReact) as any;
+      check(rNullFc.type === "div" && rNullFc.props["data-taut-foreign"] === "Chart", "renderToReact null Component must match SSR div fallback");
+
+      // (c) createReactApp unmount aborts pending load (late resolve NEVER mutates state)
+      {
+        let loads = 0;
+        let aborted = 0;
+        const resolvers: Array<(v: any) => void> = [];
+        const cMount = uiRt.createTautController({
+          init: () => ({ val: 1 }),
+          update: (s: any, m: any) => m?.t === "loaded" ? { val: m.val } : s,
+          needs: (s: any) => s.val === 1 ? [{ key: "d", req: 1 }] : [],
+          load: (_req: any, sc: any) => new Promise((res) => {
+            loads++;
+            sc.signal.addEventListener("abort", () => aborted++, { once: true });
+            resolvers.push(res);
+          }),
+        });
+        await new Promise((r) => setTimeout(r, 10));
+        let effM: any = null;
+        const refM: { current: any } = { current: null };
+        const mr = {
+          Fragment: Symbol("F"),
+          createElement: (type: any, props: any, ...children: any[]) => ({ type, props, children }),
+          useSyncExternalStore: (_s: any, g: any) => g(),
+          useRef: () => refM,
+          useState: (i: any) => [i, () => {}],
+          useEffect: (fn: any) => { effM = fn; },
+        };
+        uiRt.createReactApp(cMount, (s: any) => uiRt.text(String(s.val)), mr)();
+        const cl1 = effM();
+        cl1();
+        check(aborted === 1, "unmount must abort pending load");
+        resolvers[0]({ t: "loaded", val: 11 });
+        await new Promise((r) => setTimeout(r, 10));
+        check(cMount.getSnapshot().state.val === 1, "late load resolve after unmount must NOT mutate state");
+        const cl2 = effM();
+        await new Promise((r) => setTimeout(r, 10));
+        check(loads === 2, "StrictMode remount must re-run needs");
+        cl2();
+        check(aborted === 2, "real unmount must abort load #2");
+        resolvers[1]({ t: "loaded", val: 99 });
+        await new Promise((r) => setTimeout(r, 10));
+        check(cMount.getSnapshot().state.val === 1, "late load #2 resolve must NOT mutate state");
+        cMount.destroy();
+      }
+
+      // (d) DOM event extraction: on_submit preventDefault, on_change string, foreignEl camelCase
+      {
+        const got: any[] = [];
+        let prevented = false;
+        const fm = uiRt.renderToReact(uiRt.el("form", { on_submit: () => "sub" }), (m: any) => got.push(m), mockReact) as any;
+        fm.props.onSubmit({ preventDefault: () => { prevented = true; } });
+        check(prevented && got[0] === "sub", "on_submit must call preventDefault()");
+        const inp = uiRt.renderToReact(uiRt.el("input", { on_change: (v: any) => v }), (m: any) => got.push(m), mockReact) as any;
+        inp.props.onChange({ target: { value: "abc" } });
+        check(got[1] === "abc", `on_change must extract string value, got ${JSON.stringify(got[1])}`);
+        const fx = uiRt.renderToReact(uiRt.foreignEl("Dlg", () => null, {}, { on_open_change: (o: any) => o }), (m: any) => got.push(m), mockReact) as any;
+        fx.props.onOpenChange(false);
+        check(got[2] === false, "foreignEl on_open_change must map to onOpenChange and forward raw arg");
+      }
+
+      // (e) keyedList distinct struct keys & -0 canonicalization
+      {
+        const kl = uiRt.keyedList([{ id: 1 }, { id: 2 }], (x: any) => x, (x: any) => uiRt.el("li", {}, [uiRt.text(x.id)]));
+        check(kl.children.length === 2 && kl.children[0]._key !== kl.children[1]._key, "keyedList must distinguish struct keys");
+        let negZeroDup = false;
+        try {
+          uiRt.keyedList([0, -0], (x: any) => x, (x: any) => uiRt.text(x));
+        } catch (e: any) {
+          negZeroDup = e instanceof uiRt.TautDefect && e.tag === "DuplicateKey";
+        }
+        check(negZeroDup, "keyedList must treat 0 and -0 as duplicate");
+      }
+
+      // (f) perform returned Msg + update trap recovery
+      {
+        const seen: number[] = [];
+        const defs: string[] = [];
+        const cTrap = uiRt.createTautController({
+          init: () => ({ n: 0 }),
+          update: (s: any, m: any) => {
+            if (m === "go") { cTrap.dispatch("s1"); cTrap.dispatch("boom"); return s; }
+            if (m === "s1") return { state: { n: 5 }, cmds: ["cmd1"] };
+            if (m === "boom") throw new Error("trap!");
+            if (m === "fromCmd") return { n: 12 };
+            if (m === "rec") return { n: 9 };
+            return s;
+          },
+          perform: async () => "fromCmd",
+          onDefect: (e: any) => { defs.push(e.message); return "rec"; },
+        });
+        cTrap.subscribe(() => seen.push(cTrap.getSnapshot().state.n));
+        cTrap.dispatch("go");
+        await new Promise((r) => setTimeout(r, 15));
+        check(defs.length === 1 && defs[0] === "trap!", "update trap must invoke onDefect");
+        check(seen.includes(5) && seen.includes(9) && seen.includes(12), `update trap must flush prior state + cmd return + recovery, got ${JSON.stringify(seen)}`);
+        cTrap.destroy();
+      }
+      console.log(`  [§2] UI SSR + ForeignComponent + React 19 controller + c135 runtime (${runtimeFlag}): OK`);
     }
 
     // =========================================================================
@@ -466,11 +672,18 @@ pub export fn catch_place(req: OrdersRpc.Req, n: Int) -> Int uses { Async, Write
       const rpcRt = await import(pathToFileURL(join(rpcOut, "_taut_rpc.mjs")).href);
 
       const goodReq = { qty: 5, color: "Blue", pair: { tag: "Mk", values: [5, "x"] }, price: "12.50" };
-      const srvFnName = Object.keys(srv.__tautRemoteHandlers)[0];
+      check(typeof srv.__tautRemoteHandlers["OrdersRpc.place_order"] === "function", `missing canonical handler key 'OrdersRpc.place_order', got ${Object.keys(srv.__tautRemoteHandlers)}`);
+      const srvFnName = "OrdersRpc.place_order";
       const directOk = await srv.place_order_handler({ fn: srvFnName, args: { req: goodReq, n: 10 } });
       check(directOk.ok === true && directOk.status === 200 && directOk.value === "12.50", `valid handler failed: ${JSON.stringify(directOk)}`);
 
+      // Server alias name also accepted
+      const aliasOk = await srv.place_order_handler({ fn: "OrdersServer.place_order", args: { req: goodReq, n: 10 } });
+      check(aliasOk.ok === true && aliasOk.status === 200 && aliasOk.value === "12.50", `alias handler failed: ${JSON.stringify(aliasOk)}`);
+
       // Hostile payloads MUST return 400 InvalidInput before reaching impl
+      let deepObj: any = 1;
+      for (let i = 0; i < 80; i++) deepObj = { next: deepObj };
       const hostile: Array<[string, any]> = [
         ["bigint for Int", { fn: srvFnName, args: { req: goodReq, n: 10n } }],
         ["bad decimal str", { fn: srvFnName, args: { req: { ...goodReq, price: "not-a-number" }, n: 1 } }],
@@ -481,16 +694,20 @@ pub export fn catch_place(req: OrdersRpc.Req, n: Int) -> Int uses { Async, Write
         ["bad pair shape", { fn: srvFnName, args: { req: { ...goodReq, pair: { tag: "Mk", _0: 999, _1: 123 } }, n: 1 } }],
         ["qty over max", { fn: srvFnName, args: { req: { ...goodReq, qty: 101 }, n: 1 } }],
         ["proto pollution", JSON.parse(`{"fn":"${srvFnName}","args":{"__proto__":{"polluted":true}}}`)],
+        ["throwing getter", { get fn() { throw new Error("evil"); } }],
+        ["depth-80 nested", { fn: srvFnName, args: deepObj }],
       ];
       for (const [label, payload] of hostile) {
         const hr = await srv.place_order_handler(payload);
         check(hr.ok === false && hr.status === 400 && hr.error === "InvalidInput", `hostile case '${label}' expected 400 InvalidInput, got ${JSON.stringify(hr)}`);
       }
 
-      // Wire transport through JSON stringify/parse
+      // Unmodified direct JSON transport dispatching by canonical payload.fn!
       (globalThis as any).__tautRemoteTransport = async (_ep: string, pl: any) => {
-        const wireReq = rpcRt.rpcJsonParse(rpcRt.rpcJsonStringify({ ...pl, fn: srvFnName }));
-        const res = await srv.place_order_handler(wireReq);
+        const wireReq = rpcRt.rpcJsonParse(rpcRt.rpcJsonStringify(pl));
+        const h = srv.__tautRemoteHandlers[wireReq.fn];
+        check(typeof h === "function", `transport missing canonical handler for ${wireReq.fn}`);
+        const res = await h(wireReq);
         return rpcRt.rpcJsonParse(rpcRt.rpcJsonStringify(res));
       };
       try {
@@ -505,6 +722,28 @@ pub export fn catch_place(req: OrdersRpc.Req, n: Int) -> Int uses { Async, Write
         const tcLim = await cli.catch_place(goodReq, 98);
         check(tcLim.ok === true && tcLim.value === 98, `try/catch OverLimit failed: ${JSON.stringify(tcLim)}`);
 
+        // Public stub returning wrong type must throw TautDefect("InvalidResponse")
+        (globalThis as any).__tautRemoteTransport = async () => ({ ok: true, status: 200, value: "wrong-type" });
+        let badRespCaught = false;
+        try {
+          await cli.call_place(goodReq, 10);
+        } catch (e: any) {
+          badRespCaught = !!e?._tautDefect && e.tag === "InvalidResponse";
+        }
+        check(badRespCaught, "public stub wrong-type return must throw TautDefect(InvalidResponse)");
+
+        // HTTP 422 TautFail round-trip through createRemoteClient fetch path
+        const rc422 = rpcRt.createRemoteClient("/rpc", {
+          fetchImpl: async () => new Response(JSON.stringify({ ok: false, status: 422, error: { tag: "Rejected" } }), { status: 422 }),
+        });
+        let fail422 = false;
+        try {
+          await rc422.call("OrdersRpc.place_order", {});
+        } catch (e: any) {
+          fail422 = !!e?._tautFail && e.error?.tag === "Rejected";
+        }
+        check(fail422, "createRemoteClient fetch path must throw TautFail on HTTP 422");
+
         // Unexpected 500 defect must throw TautDefect, never return ok:true
         (globalThis as any).__tautRemoteTransport = async () => ({ ok: false, status: 500, defect: "InternalError" });
         let defCaught = false;
@@ -518,7 +757,7 @@ pub export fn catch_place(req: OrdersRpc.Req, n: Int) -> Int uses { Async, Write
       } finally {
         delete (globalThis as any).__tautRemoteTransport;
       }
-      console.log(`  [§3] Remote RPC wire E2E + 9 hostile cases + defects (${runtimeFlag}): OK`);
+      console.log(`  [§3] Remote RPC canonical wire E2E + ${hostile.length} hostile cases + 422/InvalidResponse (${runtimeFlag}): OK`);
     }
 
     // =========================================================================
@@ -573,7 +812,50 @@ pub export fn catch_place(req: OrdersRpc.Req, n: Int) -> Int uses { Async, Write
       const rpcGz = gzipSync(readFileSync(join(uiRpcOut, "_taut_rpc.mjs")), { level: 9 }).byteLength;
       check(uiGz <= MAX_UI_GZ_BYTES, `_taut_ui.mjs gzip ${uiGz} B > ${MAX_UI_GZ_BYTES} B`);
       check(rpcGz <= MAX_RPC_GZ_BYTES, `_taut_rpc.mjs gzip ${rpcGz} B > ${MAX_RPC_GZ_BYTES} B`);
-      console.log(`  [§4] pay-as-you-go 0B sync/async + warm preserve + gzip (_ui=${uiGz}B, _rpc=${rpcGz}B): OK`);
+
+      // Commit 135 — Incremental pub view param reorder (warm == clean)
+      const reProj = mkTmp("taut_p3b_reorder_");
+      const reOut = join(reProj, "out");
+      const reCleanOut = join(reProj, "clean");
+      writeProjFile(reProj, "src/Pair.tt", `module Pair\nlevel L1\nrealm shared\npub type M = | Ok\npub view pair(a: Text, b: Text) -> View(M) content { Flow, Phrasing } = {\n  div() {\n    text(a)\n    text(b)\n  }\n}\n`);
+      writeProjFile(reProj, "src/Caller.tt", `module Caller\nlevel L1\nrealm shared\nimport Pair\npub view call_p() -> View(Pair.M) content { Flow, Phrasing } = {\n  Pair.pair(a: "A", b: "B")\n}\n`);
+      const reCold = runBin(bin, ["build", "--js", reProj, "--out", reOut]);
+      check(reCold.status === 0, `reorder cold build failed: ${reCold.stdout}\n${reCold.stderr}`);
+      writeProjFile(reProj, "src/Pair.tt", `module Pair\nlevel L1\nrealm shared\npub type M = | Ok\npub view pair(b: Text, a: Text) -> View(M) content { Flow, Phrasing } = {\n  div() {\n    text(a)\n    text(b)\n  }\n}\n`);
+      const reWarm = runBin(bin, ["build", "--js", reProj, "--out", reOut]);
+      check(reWarm.status === 0, `reorder warm build failed: ${reWarm.stdout}\n${reWarm.stderr}`);
+      const reClean = runBin(bin, ["build", "--js", "--no-cache", reProj, "--out", reCleanOut]);
+      check(reClean.status === 0, `reorder clean build failed: ${reClean.stdout}\n${reClean.stderr}`);
+      const reWarmMod = await import(pathToFileURL(join(reOut, "Caller.mjs")).href + "?v=w");
+      const reCleanMod = await import(pathToFileURL(join(reCleanOut, "Caller.mjs")).href + "?v=c");
+      const reUi = await import(pathToFileURL(join(reOut, "_taut_ui.mjs")).href);
+      const reWarmH = reUi.renderToHtmlString(reWarmMod.call_p()).replace(/<!-- -->/g, "");
+      const reCleanH = reUi.renderToHtmlString(reCleanMod.call_p()).replace(/<!-- -->/g, "");
+      check(reWarmH === "<div>AB</div>" && reWarmH === reCleanH, `reorder warm!=clean: warm=${reWarmH} clean=${reCleanH}`);
+
+      // Commit 135 — UI-type-only ButtonKind emits 0 B _taut_ui.mjs and passes tsc --strict
+      const bkProj = mkTmp("taut_p3b_bkonly_");
+      const bkOut = join(bkProj, "out");
+      writeProjFile(bkProj, "src/BkOnly.tt", `module BkOnly\nlevel L1\nrealm shared\npub export fn id_bk(k: ButtonKind) -> ButtonKind = k\n`);
+      check(runBin(bin, ["build", "--js", bkProj, "--out", bkOut]).status === 0, "BkOnly build failed");
+      check(!existsSync(join(bkOut, "_taut_ui.mjs")), "UI-type-only ButtonKind must emit 0 B _taut_ui.mjs");
+      check(existsSync(join(bkOut, "_taut_ui.d.ts")), "UI-type-only ButtonKind must emit _taut_ui.d.ts");
+      writeProjFile(bkOut, "bk_consumer.mts", `import { id_bk } from "./BkOnly.mjs";\nconst r = id_bk("Submit");\nvoid r;\n`);
+      const bkTc = runTscStrict(["bk_consumer.mts"], bkOut);
+      check(bkTc.status === 0, `BkOnly tsc --strict failed:\n${bkTc.stdout}\n${bkTc.stderr}`);
+
+      // Commit 135 — build --js --stdin emits required UI/RPC runtimes
+      const stOut = join(mkTmp("taut_p3b_stdin_"), "out");
+      const stRes = runBin(
+        bin,
+        ["build", "--js", "--stdin", "--out", stOut],
+        `module StdinBoth\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing } = { text("ok") }\npub remote fn ping(x: Int) -> Int\n`,
+      );
+      check(stRes.status === 0, `build --js --stdin failed: ${stRes.stdout}\n${stRes.stderr}`);
+      for (const f of ["_taut_ui.mjs", "_taut_ui.d.ts", "_taut_ui.d.mts", "_taut_rpc.mjs", "_taut_rpc.d.ts", "_taut_rpc.d.mts"]) {
+        check(existsSync(join(stOut, f)), `build --js --stdin missing ${f}`);
+      }
+      console.log(`  [§4] pay-as-you-go 0B sync/async + warm preserve + reorder + stdin + gzip (_ui=${uiGz}B, _rpc=${rpcGz}B): OK`);
     }
 
     // =========================================================================
@@ -730,7 +1012,58 @@ pub remote fn charge(n: Int) -> Int uses { Async, Write } = n
       // lock --check must catch mutation against base lockfile
       writeFileSync(join(curProj, "taut.contracts.lock"), readFileSync(join(baseProj, "taut.contracts.lock")));
       check(runBin(bin, ["lock", "--check", curProj]).status !== 0, "lock --check must fail on mutated remote fn/foreign component/view/realm");
-      console.log(`  [§6] CLI tooling (import-jsx, query --lowered, audit --witnesses/--diff, lock --check): OK`);
+
+      // Commit 135 — import-jsx spread_hole, HTML entity decode, stray/malformed closing tags
+      const spJsx = join(cliDir, "Spread.tsx");
+      writeFileSync(spJsx, `export function S(props: any) { return <div {...props}>Tom &amp; Jerry &lt;ok&gt;</div>; }\n`);
+      const spR = runBin(bin, ["import-jsx", "--json", spJsx]);
+      const spJ = JSON.parse(spR.stdout) as { ok: boolean; tautSource: string; holes: Array<{ kind: string }> };
+      check(spR.status === 0 && spJ.ok && spJ.holes.some((h) => h.kind === "spread_hole") && !spJ.tautSource.includes("props: true") && spJ.tautSource.includes("Tom & Jerry <ok>"), `import-jsx spread/entity failed: ${spR.stdout}`);
+      for (const [nm, badSrc] of [["stray", `export function B() { return <div/></div>; }\n`], ["malformed_close", `export function B() { return <div></div }; }\n`]]) {
+        const bp = join(cliDir, `${nm}.tsx`);
+        writeFileSync(bp, badSrc);
+        const br = runBin(bin, ["import-jsx", "--json", bp]);
+        check(br.status === 1 && !(JSON.parse(br.stdout) as { ok: boolean }).ok, `import-jsx ${nm} must exit 1 ok:false: ${br.stdout}`);
+      }
+
+      // Commit 135 — audit --diff --z3 & single-file .tt on L3 view mutation -> BLOCKED (rc=1) + lock --check catches view body & Html.trusted
+      const l3BaseFile = join(cliDir, "L3ViewBase.tt");
+      const l3BtnFile = join(cliDir, "L3ViewBtn.tt");
+      const l3TrustFile = join(cliDir, "L3ViewTrust.tt");
+      const l3BaseSrc = `module L3V\nlevel L3\nrealm client\npub type M = | Pay | Cancel\npub fn add(x: Int) -> Int\n  requires x >= 0\n  requires x < 100\n  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }\n= x + 1\npub view screen() -> View(M) content { Flow, Phrasing, Interactive } = {\n  button(kind: Button, on_click: Pay) { "Pay" }\n}\n`;
+      writeFileSync(l3BaseFile, l3BaseSrc);
+      writeFileSync(l3BtnFile, l3BaseSrc.replace("on_click: Pay", "on_click: Cancel").replace('"Pay"', '"Cancel"'));
+      writeFileSync(l3TrustFile, l3BaseSrc.replace('"Pay"', 'Html.trusted("<b>Pay</b>")'));
+      const l3d1 = runBin(bin, ["audit", "--diff", l3BaseFile, "--z3", "--json", l3BtnFile]);
+      const l3d1J = JSON.parse(l3d1.stdout) as { verdict: string; structural_diff?: Array<{ kind: string }> };
+      check(l3d1.status === 1 && l3d1J.verdict === "BLOCKED" && (l3d1J.structural_diff ?? []).some((f) => f.kind === "ViewBehaviorChanged"), `audit --diff --z3 L3 view btn mutation must be BLOCKED: ${l3d1.stdout}`);
+      const l3d2 = runBin(bin, ["audit", "--diff", l3BaseFile, "--json", l3TrustFile]);
+      const l3d2J = JSON.parse(l3d2.stdout) as { verdict: string; structural_diff?: Array<{ kind: string }> };
+      check(l3d2.status === 1 && l3d2J.verdict === "BLOCKED" && (l3d2J.structural_diff ?? []).some((f) => f.kind === "TrustIncreased"), `single-file audit --diff Html.trusted must be BLOCKED: ${l3d2.stdout}`);
+      const l3LockPath = join(cliDir, "l3v.lock");
+      check(runBin(bin, ["lock", "--out", l3LockPath, l3BaseFile]).status === 0, "l3v lock init failed");
+      check(runBin(bin, ["lock", "--check", "--out", l3LockPath, l3BtnFile]).status === 1, "lock --check must fail on L3 view button/label mutation");
+      check(runBin(bin, ["lock", "--check", "--out", l3LockPath, l3TrustFile]).status === 1, "lock --check must fail on L3 view Html.trusted injection");
+
+      // Commit 135 — ForeignComponent param change, added/removed pub view, helper arg / alt change, remote struct/error change, Ui.Primitives.Banner witness
+      const c135B = join(cliDir, "c135b");
+      const c135C = join(cliDir, "c135c");
+      const c135BaseSrc = `module Aud135\nlevel L1\nrealm shared\npub type M = | Go\npub struct RReq { id: Int }\npub error RErr = | Bad\npub foreign component W(a: Int) -> View(M) from "./w.mjs" content { Flow }\npub remote fn send(r: RReq) -> Int fails RErr uses { Async }\npub view helper(m: Int) -> View(M) content { Flow, Phrasing } = { text("h") }\npub view old_v() -> View(M) content { Flow } = { div() { "old" } }\npub view main_v() -> View(M) content { Flow, Phrasing, Embedded } = {\n  div() {\n    helper(m: 1)\n    img(alt: Description("logo"), src: Url.parse_literal("https://example.com/a.png"))\n    Ui.Primitives.Banner(title: "Hello")\n  }\n}\n`;
+      const c135CurSrc = `module Aud135\nlevel L1\nrealm shared\npub type M = | Go\npub struct RReq { id: Text }\npub error RErr = | Bad | Timeout\npub foreign component W(a: Int, b: Text) -> View(M) from "./w.mjs" content { Flow }\npub remote fn send(r: RReq) -> Int fails RErr uses { Async }\npub view helper(m: Int) -> View(M) content { Flow, Phrasing } = { text("h") }\npub view new_v() -> View(M) content { Flow } = { div() { "new" } }\npub view main_v() -> View(M) content { Flow, Phrasing, Embedded } = {\n  div() {\n    helper(m: 2)\n    img(alt: Decorative, src: Url.parse_literal("https://example.com/a.png"))\n    Ui.Primitives.Banner(title: "Hello")\n  }\n}\n`;
+      writeProjFile(c135B, "src/Aud135.tt", c135BaseSrc);
+      writeProjFile(c135C, "src/Aud135.tt", c135CurSrc);
+      const c135D = runBin(bin, ["audit", "--diff", c135B, "--json", c135C]);
+      const c135DJ = JSON.parse(c135D.stdout) as { diff: Array<{ kind: string; symbol: string; detail: string }> };
+      const c135Kinds = new Set(c135DJ.diff.map((f) => f.kind));
+      check(c135Kinds.has("TrustIncreased"), `expected TrustIncreased for FC param change: ${c135D.stdout}`);
+      check(c135Kinds.has("RemoteSurfaceChanged"), `expected RemoteSurfaceChanged for remote struct/error change: ${c135D.stdout}`);
+      check(c135DJ.diff.some((f) => f.kind === "ViewBehaviorChanged" && f.detail.includes("added pub view")), `expected added pub view: ${c135D.stdout}`);
+      check(c135DJ.diff.some((f) => f.kind === "ViewBehaviorChanged" && f.detail.includes("removed pub view")), `expected removed pub view: ${c135D.stdout}`);
+      check(c135DJ.diff.some((f) => f.kind === "ViewBehaviorChanged" && f.symbol === "main_v"), `expected main_v ViewBehaviorChanged: ${c135D.stdout}`);
+      const c135W = runBin(bin, ["audit", "--witnesses", "--json", c135B]);
+      const c135WJ = JSON.parse(c135W.stdout) as { views: Array<{ rows: Array<{ element: string }> }> };
+      check(c135WJ.views.some((v) => v.rows.some((r) => r.element === "foreign:Banner")), `expected foreign:Banner witness: ${c135W.stdout}`);
+      console.log(`  [§6] CLI tooling (import-jsx, query --lowered, audit --witnesses/--diff/--z3, lock --check): OK`);
     }
 
     // =========================================================================
@@ -757,21 +1090,59 @@ pub remote fn charge(n: Int) -> Int uses { Async, Write } = n
         check(tc.status === 0, `checkout_ui .d.mts tsc --strict failed:\n${tc.stdout}\n${tc.stderr}`);
       }
 
-      // Live SSR + RPC smoke on checkout_ui
+      // Live PUBLIC API round-trip: CheckoutFlow.create().getSnapshot() -> checkout_view(snap, items) -> PayPressed -> dispatch
       const coView = await import(pathToFileURL(join(coOut, "Checkout.View.mjs")).href);
-      const coMachInt = await import(pathToFileURL(join(coOut, "_internal/Checkout.Machine.mjs")).href);
+      const coMach = await import(pathToFileURL(join(coOut, "Checkout.Machine.mjs")).href);
       const coUiRt = await import(pathToFileURL(join(coOut, "_taut_ui.mjs")).href);
-      const readyState = new coMachInt._A$Checkout_DMachine$CheckoutState$Ready(101, 1999);
-      const coHtml = coUiRt.renderToHtmlString(coView.checkout_view(readyState, [{ id: 1, name: "Book", price: 1999 }]));
+      const flow = coMach.CheckoutFlow.create();
+      const cartItems = [{ id: 1, name: "Book", price: 1999 }];
+      const snap0 = flow.getSnapshot();
+      const vnode0 = coView.checkout_view(snap0, cartItems);
+      const coHtml = coUiRt.renderToHtmlString(vnode0);
       check(coHtml.includes("Pay Now"), `checkout_ui Ready SSR missing 'Pay Now': ${coHtml}`);
 
+      // Dispatch PayPressed directly from view's rendered button on_click!
+      let payMsg: any = null;
+      const grabReact = {
+        Fragment: Symbol("F"),
+        createElement: (type: any, props: any, ...children: any[]) => {
+          if (type === "button" && props?.onClick) payMsg = props;
+          return { type, props, children };
+        },
+      };
+      coUiRt.renderToReact(vnode0, (m: any) => flow.dispatch(m), grabReact);
+      check(payMsg !== null, "checkout_ui Ready view must render Pay button with onClick");
+      payMsg.onClick({});
+      const snap1 = flow.getSnapshot();
+      check(snap1.tag === "Submitting" && snap1.order_id === 1 && snap1.total === 1999, `expected Submitting(1,1999), got ${JSON.stringify(snap1)}`);
+
+      // Submitting -> SubmitFailed -> Ambiguous -> Reset -> Ready preserves order_id: 1, total: 1999
+      flow.dispatch({ tag: "SubmitFailed", value: "timeout" });
+      const snap2 = flow.getSnapshot();
+      check(snap2.tag === "Ambiguous" && snap2.order_id === 1 && snap2.total === 1999, `expected Ambiguous(1,1999), got ${JSON.stringify(snap2)}`);
+      flow.dispatch({ tag: "Reset" });
+      const snap3 = flow.getSnapshot();
+      check(snap3.tag === "Ready" && snap3.order_id === 1 && snap3.total === 1999, `expected Ready(1,1999) after Reset, got ${JSON.stringify(snap3)}`);
+
+      // Bad wire arg to public checkout_view must throw TypeError with boundaryError
+      let badViewErr: any = null;
+      try {
+        coView.checkout_view({ tag: "Bogus" }, cartItems);
+      } catch (e: any) {
+        badViewErr = e;
+      }
+      check(badViewErr instanceof TypeError && badViewErr.boundaryError?.kind === "Taut.Boundary.TypeMismatch", `bad wire arg to checkout_view should throw TypeError with Taut.Boundary.TypeMismatch, got ${String(badViewErr)}`);
+
+      // Unmodified direct JSON transport dispatching by canonical Checkout.Api.submit_payment
       const coSrv = await import(pathToFileURL(join(coOut, "Checkout.Server.mjs")).href);
       const coIo = await import(pathToFileURL(join(coOut, "Checkout.Io.mjs")).href);
       const coRpcRt = await import(pathToFileURL(join(coOut, "_taut_rpc.mjs")).href);
-      const coSrvFnName = Object.keys(coSrv.__tautRemoteHandlers)[0];
+      check(typeof coSrv.__tautRemoteHandlers["Checkout.Api.submit_payment"] === "function", `missing canonical handler 'Checkout.Api.submit_payment', got ${Object.keys(coSrv.__tautRemoteHandlers)}`);
       (globalThis as any).__tautRemoteTransport = async (_ep: string, pl: any) => {
-        const wr = coRpcRt.rpcJsonParse(coRpcRt.rpcJsonStringify({ ...pl, fn: coSrvFnName }));
-        const res = await coSrv.submit_payment_handler(wr);
+        const wr = coRpcRt.rpcJsonParse(coRpcRt.rpcJsonStringify(pl));
+        const h = coSrv.__tautRemoteHandlers[wr.fn];
+        check(typeof h === "function", `checkout_ui transport missing handler for ${wr.fn}`);
+        const res = await h(wr);
         return coRpcRt.rpcJsonParse(coRpcRt.rpcJsonStringify(res));
       };
       try {

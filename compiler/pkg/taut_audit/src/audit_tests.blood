@@ -555,3 +555,246 @@ pub view screen() -> View(Msg) content { Flow, Phrasing, Interactive } = {
     assert has_finding_kind(fs.view_of(), "TrustIncreased")
     assert has_finding_kind(fs.view_of(), "ViewBehaviorChanged")
 }
+
+test "commit 135: foreign component params/ret_type, view add/remove/body, remote types, qualified Banner witness" {
+    // 1. ForeignComponent params/ret_type tracked in TCB & JSON and triggers TrustIncreased
+    let fc_base = """
+module App.Fc
+level L1
+realm client
+
+pub type Msg = | Ok
+
+foreign component Modal(open: Bool) -> View(Msg)
+  from "./modal"
+  content { Flow }
+"""
+    let fc_cur = """
+module App.Fc
+level L1
+realm client
+
+pub type Msg = | Ok
+
+foreign component Modal(open: Bool, title: Text) -> View(Msg)
+  from "./modal"
+  content { Flow }
+"""
+    let fc_b = parse_ok(fc_base)
+    let fc_c = parse_ok(fc_cur)
+    let fc_tcb = collect_module_tcb(fc_c.clone(), "src/App/Fc.tt")
+    assert fc_tcb.foreign_components.len() == 1u64
+    assert fc_tcb.foreign_components[0].params.contains("title:Text")
+    assert fc_tcb.foreign_components[0].ret_type.contains("View(Msg)")
+    let fc_rep = collect_project_tcb([fc_c.clone()], ["src/App/Fc.tt"])
+    let fc_json_b = dump_tcb_json(fc_rep)
+    let fc_json = try { std.bytes.Bytes.into_str(move fc_json_b)? } catch { std.Malformed { .. } => "" }
+    assert fc_json.contains("\"params\":")
+    assert fc_json.contains("\"ret_type\":")
+    let fc_fs = diff_project_asts([fc_b], [fc_c], ["src/App/Fc.tt"])
+    assert has_finding_kind(fc_fs.view_of(), "TrustIncreased")
+
+    // 2. Added / removed pub view triggers ViewBehaviorChanged
+    let vw_base = """
+module App.Vw
+level L1
+realm client
+
+pub type Msg = | Go
+
+pub view old_screen() -> View(Msg) content { Flow } = {
+  div() { "old" }
+}
+"""
+    let vw_cur = """
+module App.Vw
+level L1
+realm client
+
+pub type Msg = | Go
+
+pub view new_screen() -> View(Msg) content { Flow } = {
+  div() { "new" }
+}
+"""
+    let vw_fs = diff_project_asts([parse_ok(vw_base)], [parse_ok(vw_cur)], ["src/App/Vw.tt"])
+    let saw_added = false
+    let saw_removed = false
+    let vfi: u64 = 0u64
+    while vfi < vw_fs.len() {
+        if vw_fs[vfi].kind == "ViewBehaviorChanged" {
+            if vw_fs[vfi].detail.contains("added pub view") { saw_added = true }
+            if vw_fs[vfi].detail.contains("removed pub view") { saw_removed = true }
+        }
+        vfi = vfi + 1u64
+    }
+    assert saw_added
+    assert saw_removed
+
+    // 3. View body helper arg / img alt / href changes trigger ViewBehaviorChanged
+    let vb_helper_b = parse_ok("""
+module App.Vb
+level L1
+realm client
+pub type Msg = | Go
+pub view screen() -> View(Msg) content { Flow } = {
+  child(m: 1)
+}
+""")
+    let vb_helper_c = parse_ok("""
+module App.Vb
+level L1
+realm client
+pub type Msg = | Go
+pub view screen() -> View(Msg) content { Flow } = {
+  child(m: 2)
+}
+""")
+    assert has_finding_kind(diff_project_asts([vb_helper_b], [vb_helper_c], ["src/App/Vb.tt"]).view_of(), "ViewBehaviorChanged")
+
+    let vb_alt_b = parse_ok("""
+module App.Alt
+level L1
+realm client
+pub type Msg = | Go
+pub view pic() -> View(Msg) content { Flow, Phrasing } = {
+  img(src: "a.png", alt: Description("logo"))
+}
+""")
+    let vb_alt_c = parse_ok("""
+module App.Alt
+level L1
+realm client
+pub type Msg = | Go
+pub view pic() -> View(Msg) content { Flow, Phrasing } = {
+  img(src: "a.png", alt: Decorative)
+}
+""")
+    assert has_finding_kind(diff_project_asts([vb_alt_b], [vb_alt_c], ["src/App/Alt.tt"]).view_of(), "ViewBehaviorChanged")
+
+    // 4. Remote-referenced struct / adt / domain / error changes trigger RemoteSurfaceChanged
+    let rm_base = """
+module App.Rm
+level L1
+realm server
+
+pub struct Inner { code: Int }
+pub struct Payload { inner: Inner }
+pub type Status = | Pending | Done
+pub domain PositiveInt = Int in 1..=1000
+pub error PayErr = | Declined
+
+pub remote fn charge(p: Payload, s: Status, n: PositiveInt) -> Int
+  fails { PayErr }
+  uses { Async }
+= {
+  n
+}
+"""
+    let rm_struct = parse_ok("""
+module App.Rm
+level L1
+realm server
+
+pub struct Inner { code: Text }
+pub struct Payload { inner: Inner }
+pub type Status = | Pending | Done
+pub domain PositiveInt = Int in 1..=1000
+pub error PayErr = | Declined
+
+pub remote fn charge(p: Payload, s: Status, n: PositiveInt) -> Int
+  fails { PayErr }
+  uses { Async }
+= {
+  n
+}
+""")
+    let rm_adt = parse_ok("""
+module App.Rm
+level L1
+realm server
+
+pub struct Inner { code: Int }
+pub struct Payload { inner: Inner }
+pub type Status = | Pending | Done | Failed
+pub domain PositiveInt = Int in 1..=1000
+pub error PayErr = | Declined
+
+pub remote fn charge(p: Payload, s: Status, n: PositiveInt) -> Int
+  fails { PayErr }
+  uses { Async }
+= {
+  n
+}
+""")
+    let rm_dom = parse_ok("""
+module App.Rm
+level L1
+realm server
+
+pub struct Inner { code: Int }
+pub struct Payload { inner: Inner }
+pub type Status = | Pending | Done
+pub domain PositiveInt = Int in 0..=1000
+pub error PayErr = | Declined
+
+pub remote fn charge(p: Payload, s: Status, n: PositiveInt) -> Int
+  fails { PayErr }
+  uses { Async }
+= {
+  n
+}
+""")
+    let rm_err = parse_ok("""
+module App.Rm
+level L1
+realm server
+
+pub struct Inner { code: Int }
+pub struct Payload { inner: Inner }
+pub type Status = | Pending | Done
+pub domain PositiveInt = Int in 1..=1000
+pub error PayErr = | Declined | Timeout
+
+pub remote fn charge(p: Payload, s: Status, n: PositiveInt) -> Int
+  fails { PayErr }
+  uses { Async }
+= {
+  n
+}
+""")
+    let rmb = parse_ok(rm_base)
+    assert has_finding_kind(diff_project_asts([rmb.clone()], [rm_struct], ["src/App/Rm.tt"]).view_of(), "RemoteSurfaceChanged")
+    assert has_finding_kind(diff_project_asts([rmb.clone()], [rm_adt], ["src/App/Rm.tt"]).view_of(), "RemoteSurfaceChanged")
+    assert has_finding_kind(diff_project_asts([rmb.clone()], [rm_dom], ["src/App/Rm.tt"]).view_of(), "RemoteSurfaceChanged")
+    assert has_finding_kind(diff_project_asts([rmb], [rm_err], ["src/App/Rm.tt"]).view_of(), "RemoteSurfaceChanged")
+
+    // 5. Cross-module qualified foreign component witness (`Ui.Primitives.Banner`)
+    let w_src = """
+module App.Banner
+level L1
+realm client
+
+pub type Msg = | Ok
+
+pub view page() -> View(Msg) content { Flow } = {
+  div() {
+    Ui.Primitives.Banner(title: "Hello")
+    Mod.Sub.Some(1)
+  }
+}
+"""
+    let wt = extract_view_witnesses("App.Banner", parse_ok(w_src))
+    assert wt.len() == 1u64
+    let saw_banner = false
+    let saw_some = false
+    let wi: u64 = 0u64
+    while wi < wt[0].rows.len() {
+        let el = wt[0].rows[wi].element
+        if el == "foreign:Banner" { saw_banner = true }
+        if el == "foreign:Some" { saw_some = true }
+        wi = wi + 1u64
+    }
+    assert saw_banner
+    assert !saw_some
+}

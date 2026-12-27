@@ -6,6 +6,220 @@ fn read_all_stdin() -> str needs { std.sys.Host } fails { std.sys.IoError, std.M
     b.to_str()?
 }
 
+fn is_review_requiring_finding(kind: view str) -> bool {
+    kind == "ViewBehaviorChanged"
+        || kind == "TrustIncreased"
+        || kind == "RemoteSurfaceChanged"
+        || kind == "RealmExposure"
+        || kind == "RealmWidened"
+        || kind == "LevelDowngraded"
+        || kind == "ExposureIncreased"
+        || kind == "ContractChanged"
+        || kind == "SignatureChanged"
+        || kind == "RestPatternAffected"
+}
+
+fn has_review_requiring_finding(fs: [taut_audit.AuditFinding]) -> bool {
+    let i: u64 = 0u64
+    while i < fs.len() {
+        if is_review_requiring_finding(fs[i].kind) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn bytes_has_bytes(hay: [u8], needle: view str) -> bool {
+    let nb: [u8] = needle
+    let nlen: u64 = nb.len()
+    let hlen: u64 = hay.len()
+    if nlen == 0u64 { return true }
+    if nlen > hlen { return false }
+    let i: u64 = 0u64
+    let limit: u64 = hlen - nlen
+    while i <= limit {
+        let j: u64 = 0u64
+        while j < nlen && hay[i + j] == nb[j] {
+            j = j + 1u64
+        }
+        if j == nlen { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn bytes_has_rt_specifier(src: [u8], rt_file: view str) -> bool {
+    let n: u64 = src.len()
+    let i: u64 = 0u64
+    let in_block: bool = false
+    let in_import: bool = false
+    let rel1: str = "./${rt_file}"
+    let rel2: str = "../${rt_file}"
+    while i < n {
+        let b: u8 = src[i]
+        if in_block {
+            if b == 42u8 && i + 1u64 < n && src[i + 1u64] == 47u8 {
+                in_block = false
+                i = i + 2u64
+            } else {
+                i = i + 1u64
+            }
+            continue
+        }
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            i = i + 1u64
+            continue
+        }
+        if b == 47u8 && i + 1u64 < n {
+            let nb: u8 = src[i + 1u64]
+            if nb == 47u8 {
+                while i < n && src[i] != 10u8 { i = i + 1u64 }
+                continue
+            }
+            if nb == 42u8 {
+                in_block = true
+                i = i + 2u64
+                continue
+            }
+        }
+        let line_start: u64 = i
+        while i < n && src[i] != 10u8 { i = i + 1u64 }
+        let line: [u8] = src[line_start..i]
+        if in_import {
+            if bytes_has_bytes(line, rel1) || bytes_has_bytes(line, rel2) {
+                return true
+            }
+            if bytes_has_bytes(line, ";") || bytes_has_bytes(line, "from \"") || bytes_has_bytes(line, "from '") {
+                in_import = false
+            }
+        } else if bytes_has_bytes(line, "import") || (bytes_has_bytes(line, "export ") && bytes_has_bytes(line, " from ")) {
+            if bytes_has_bytes(line, rel1) || bytes_has_bytes(line, rel2) {
+                return true
+            }
+            if !(bytes_has_bytes(line, ";") || bytes_has_bytes(line, "from \"") || bytes_has_bytes(line, "from '")) {
+                in_import = true
+            }
+        } else {
+            break
+        }
+    }
+    false
+}
+
+fn run_audit_diff_combined(
+    root_path: view str,
+    diff_base: view str,
+    seed: u64,
+    rlimit: u64,
+    emit_json: bool,
+) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let base_in = load_tt_inputs(diff_base)?
+    if !base_in.ok {
+        std.sys.Stdio.eprintln("tautc audit --diff: ${base_in.err_msg}")
+        return 1u8
+    }
+    let cur_in = load_tt_inputs(root_path)?
+    if !cur_in.ok {
+        std.sys.Stdio.eprintln("tautc audit --diff: ${cur_in.err_msg}")
+        return 1u8
+    }
+    let base_asts: Vec<taut_syntax.Ast> = Vec.with_capacity(base_in.contents.len())
+    let bi: u64 = 0u64
+    while bi < base_in.contents.len() {
+        let ast: taut_syntax.Ast = try {
+            taut_syntax.parse_module(base_in.contents[bi], false)?
+        } catch {
+            taut_syntax.SyntaxDiag { message, .. } => {
+                std.sys.Stdio.eprintln("tautc audit --diff: base parse error: ${message}")
+                return 1u8
+            }
+        }
+        base_asts.push(ast)
+        bi = bi + 1u64
+    }
+    let cur_asts: Vec<taut_syntax.Ast> = Vec.with_capacity(cur_in.contents.len())
+    let ci: u64 = 0u64
+    while ci < cur_in.contents.len() {
+        let ast: taut_syntax.Ast = try {
+            taut_syntax.parse_module(cur_in.contents[ci], false)?
+        } catch {
+            taut_syntax.SyntaxDiag { message, .. } => {
+                std.sys.Stdio.eprintln("tautc audit --diff: parse error: ${message}")
+                return 1u8
+            }
+        }
+        cur_asts.push(ast)
+        ci = ci + 1u64
+    }
+    let struct_findings = taut_audit.diff_project_asts(
+        base_asts.view_of(),
+        cur_asts.view_of(),
+        cur_in.rel_paths.view_of(),
+    )
+    let has_review: bool = has_review_requiring_finding(struct_findings.view_of())
+    let diff_json = taut_audit.dump_audit_diff_json(struct_findings.view_of())
+    let wire_issues = taut_audit.check_project_wire_compat(base_asts.view_of(), cur_asts.view_of())
+    let wire_json = taut_audit.dump_wire_compat_json(wire_issues.view_of())
+
+    let opts = taut_verify.VerifyOptions {
+        z3_only: true,
+        ci_mode: true,
+        random_seed: seed,
+        rlimit,
+        z3_path: "",
+        replay_counterexamples: true,
+    }
+    let base_vrep: taut_verify.ProjectVerifyReport = taut_verify.verify_project(base_in.rel_paths.clone(), base_in.contents.clone(), opts)?
+    let cur_vrep: taut_verify.ProjectVerifyReport = taut_verify.verify_project(cur_in.rel_paths.clone(), cur_in.contents.clone(), opts)?
+    let combined = taut_verify.diff_project_contracts(
+        base_in.rel_paths,
+        base_in.contents,
+        base_vrep,
+        cur_in.rel_paths,
+        cur_in.contents,
+        cur_vrep,
+        opts,
+    )?
+    let final_approved: bool = combined.approved && !has_review
+    if emit_json {
+        let j: str = taut_verify.dump_semantic_diff_json(combined)
+        let out = std.bytes.Bytes.new()
+        let auto_pfx: view str = "{\"verdict\":\"AUTO-APPROVED\""
+        let body: view str = if j.ends_with("}") { j[0u64..(j.len() - 1u64)] } else { j }
+        if !final_approved && body.starts_with(auto_pfx) {
+            out.push_str("{\"verdict\":\"BLOCKED\"")
+            out.push_str(body[auto_pfx.len()..body.len()])
+        } else {
+            out.push_str(body)
+        }
+        out.push_str(",\"structural_diff\":")
+        out.push_bytes(diff_json.view_of())
+        out.push_str(",\"wire_compat\":")
+        out.push_bytes(wire_json.view_of())
+        out.push_str("}\n")
+        let out_s: str = try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{\"verdict\":\"BLOCKED\"}\n" }
+        std.sys.Stdio.write_out(out_s)?
+    } else {
+        let verdict: view str = if final_approved { "AUTO-APPROVED" } else { "BLOCKED" }
+        std.sys.Stdio.write_out("${verdict} (${combined.functions.len()} functions, ${struct_findings.len()} structural findings, ${combined.total_duration_ms} ms)\n")?
+        let ri: u64 = 0u64
+        while ri < combined.functions.len() {
+            let f: view taut_verify.FunctionDiffReport = combined.functions[ri]
+            let fst: view str = if f.approved { "OK" } else { "BLOCKED" }
+            std.sys.Stdio.write_out("  ${fst} ${f.module_name}.${f.fn_name}: ${f.summary}\n")?
+            ri = ri + 1u64
+        }
+        let sfi: u64 = 0u64
+        while sfi < struct_findings.len() {
+            let sf: view taut_audit.AuditFinding = struct_findings[sfi]
+            std.sys.Stdio.write_out("  [${sf.kind}] ${sf.module}.${sf.symbol}: ${sf.detail}\n")?
+            sfi = sfi + 1u64
+        }
+    }
+    if final_approved { 0u8 } else { 1u8 }
+}
+
 pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
     if args.len() == 0u64 || args[0u64] == "--help" || args[0u64] == "-h" {
         std.sys.Stdio.write_out("tautc 0.1.0 — Taut native compiler (Phase 3B)\n\nUsage:\n  tautc --version\n  tautc --help\n  tautc spec --json\n  tautc fmt\n  tautc check [--fix] [--json] <project-root>\n  tautc verify [--ci] [--z3-only] [--seed <N>] [--rlimit <N>] [--cache-dir <dir> | --no-cache] [--json] <file-or-dir>\n  tautc lock [--check] [--out <path>] [--z3-only] [--seed <N>] [--rlimit <N>] [--json] <file-or-dir>\n  tautc mutate-spec [--max-mutants <N>] [--seed <N>] [--rlimit <N>] [--json] <file-or-dir>\n  tautc import-jsx [--json] [--module <Mod>] <file.jsx|.tsx>\n  tautc query [--lowered] <pattern> [--json] <project-root>\n  tautc run <project-root> --fn <Mod.fn> [--args <json> | --args-file <path>] [--no-contracts] [--json]\n  tautc test [--sim] [--dpor | --no-dpor] [--shrink | --no-shrink] [--seed <N>] [--max-schedules <N>] [--faults] [--runtime <bun|node>] [--cache-dir <dir> | --no-cache] [--json] <project-root>\n  tautc audit [--witnesses] [--diff <base-file-or-dir>] [--z3] [--seed <N>] [--rlimit <N>] [--json] <file-or-dir>\n  tautc build --js [--verified] [--ci] [--z3-only] [--seed <N>] [--rlimit <N>] [--runtime-check-specs] [--cache-dir <dir> | --no-cache] [--json] [--stdin | <project-root>] --out <dir>\n  tautc cache clean [<dir>] [--json]\n  tautc __diff-numerics\n  tautc __diff-parse [--collect-lints] [path]\n  tautc __diff-lex\n  tautc __diff-resolve <project-root>\n  tautc __diff-decls <project-root>\n  tautc __diff-typecheck [--stdin | <project-root>]\n")?
@@ -688,7 +902,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoEr
             return 2u8
         }
         if diff_base.len() > 0u64 && (use_z3 || root_path.ends_with(".tt") || diff_base.ends_with(".tt")) {
-            return run_audit_diff_cli(root_path, diff_base, use_z3, seed, rlimit, emit_json)?
+            return run_audit_diff_combined(root_path, diff_base, seed, rlimit, emit_json)?
         }
         let cur_files: Vec<str> = taut_core.collect_tt_files(root_path)?
         taut_core.sort_strs(mut cur_files)
@@ -987,9 +1201,24 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoEr
                 std.sys.Fs.make_dir_all("${out_dir}/_internal")?
                 let rt_path: str = "${out_dir}/_runtime.mjs"
                 std.sys.Fs.write_atomic(rt_path, res.runtime_js.view_of())?
+                let need_async: bool = false
+                let need_ui: bool = false
+                let need_rpc: bool = false
                 let fi: u64 = 0u64
                 while fi < res.files.len() {
                     let f: view taut_js.EmittedJsFile = res.files[fi]
+                    let js_b: [u8] = f.js.view_of()
+                    let ijs_b: [u8] = f.internal_js.view_of()
+                    let dts_b: [u8] = f.dts.view_of()
+                    if bytes_has_rt_specifier(js_b, "_taut_async.mjs") || bytes_has_rt_specifier(ijs_b, "_taut_async.mjs") {
+                        need_async = true
+                    }
+                    if bytes_has_rt_specifier(js_b, "_taut_ui.mjs") || bytes_has_rt_specifier(ijs_b, "_taut_ui.mjs") || bytes_has_rt_specifier(dts_b, "_taut_ui.mjs") || bytes_has_rt_specifier(dts_b, "_taut_ui.d.ts") || bytes_has_rt_specifier(dts_b, "_taut_ui.d.mts") {
+                        need_ui = true
+                    }
+                    if bytes_has_rt_specifier(js_b, "_taut_rpc.mjs") || bytes_has_rt_specifier(ijs_b, "_taut_rpc.mjs") || bytes_has_rt_specifier(dts_b, "_taut_rpc.mjs") || bytes_has_rt_specifier(dts_b, "_taut_rpc.d.ts") || bytes_has_rt_specifier(dts_b, "_taut_rpc.d.mts") {
+                        need_rpc = true
+                    }
                     std.sys.Fs.write_atomic("${out_dir}/${f.file_name}", f.js.view_of())?
                     std.sys.Fs.write_atomic("${out_dir}/${f.internal_file_name}", f.internal_js.view_of())?
                     std.sys.Fs.write_atomic("${out_dir}/${f.dts_file_name}", f.dts.view_of())?
@@ -997,6 +1226,23 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoEr
                     std.sys.Fs.write_atomic("${out_dir}/${f.map_file_name}", f.source_map.view_of())?
                     std.sys.Fs.write_atomic("${out_dir}/${f.internal_map_file_name}", f.internal_source_map.view_of())?
                     fi = fi + 1u64
+                }
+                if need_async {
+                    std.sys.Fs.write_atomic("${out_dir}/_taut_async.mjs", std.bytes.of_str(taut_js.emit_async_runtime_js()).view_of())?
+                }
+                if need_ui {
+                    let ui_js: str = taut_js.emit_ui_runtime_js()
+                    let ui_dts: str = taut_js.emit_ui_runtime_dts()
+                    std.sys.Fs.write_atomic("${out_dir}/_taut_ui.mjs", std.bytes.of_str(ui_js).view_of())?
+                    std.sys.Fs.write_atomic("${out_dir}/_taut_ui.d.ts", std.bytes.of_str(ui_dts).view_of())?
+                    std.sys.Fs.write_atomic("${out_dir}/_taut_ui.d.mts", std.bytes.of_str(ui_dts).view_of())?
+                }
+                if need_rpc {
+                    let rpc_js: str = taut_js.emit_rpc_runtime_js()
+                    let rpc_dts: str = taut_js.emit_rpc_runtime_dts()
+                    std.sys.Fs.write_atomic("${out_dir}/_taut_rpc.mjs", std.bytes.of_str(rpc_js).view_of())?
+                    std.sys.Fs.write_atomic("${out_dir}/_taut_rpc.d.ts", std.bytes.of_str(rpc_dts).view_of())?
+                    std.sys.Fs.write_atomic("${out_dir}/_taut_rpc.d.mts", std.bytes.of_str(rpc_dts).view_of())?
                 }
             }
             if emit_json {

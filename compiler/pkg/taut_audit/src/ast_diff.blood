@@ -626,6 +626,216 @@ fn invariants_str(ast: taut_syntax.Ast, invs: taut_syntax.SliceRange) -> str {
     try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
 }
 
+fn fields_compact_str(ast: taut_syntax.Ast, fields: taut_syntax.SliceRange) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u32 = 0u32
+    while i < fields.len {
+        if i > 0u32 { out.push_byte(44u8) }
+        let f = ast.field_decls[(fields.start + i).to_u64()]
+        out.push_str(ast.idents[f.name.to_u64()].name)
+        out.push_byte(58u8)
+        push_type_compact(mut out, ast, f.ty, 0u32)
+        i = i + 1u32
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+}
+
+fn variants_compact_str(ast: taut_syntax.Ast, vars: taut_syntax.SliceRange) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u32 = 0u32
+    while i < vars.len {
+        let v = ast.variants[(vars.start + i).to_u64()]
+        out.push_byte(124u8)
+        out.push_str(ast.idents[v.name.to_u64()].name)
+        if v.is_tuple {
+            out.push_byte(40u8)
+            let ti: u32 = 0u32
+            while ti < v.tuple_types.len {
+                if ti > 0u32 { out.push_byte(44u8) }
+                push_type_compact(mut out, ast, ast.id_pool[(v.tuple_types.start + ti).to_u64()], 0u32)
+                ti = ti + 1u32
+            }
+            out.push_byte(41u8)
+        } else if v.is_record {
+            out.push_byte(123u8)
+            out.push_str(fields_compact_str(ast, v.record_fields))
+            out.push_byte(125u8)
+        }
+        i = i + 1u32
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+}
+
+fn collect_type_refs_rec(ast: taut_syntax.Ast, ty_id: u32, depth: u32, mut out: Vec<str>) {
+    if ty_id == taut_syntax.NO_ID || ty_id.to_u64() >= ast.types.len() || depth > 48u32 {
+        return
+    }
+    match ast.types[ty_id.to_u64()].kind {
+        taut_syntax.TypeKind.Named { path, args } => {
+            let nm = last_path_seg(ast, path)
+            if nm.len() > 0u64 {
+                out.push(nm.to_owned())
+            }
+            let i: u32 = 0u32
+            while i < args.len {
+                let a = ast.type_args[(args.start + i).to_u64()]
+                if !a.is_int {
+                    collect_type_refs_rec(ast, a.ty, depth + 1u32, mut out)
+                }
+                i = i + 1u32
+            }
+        }
+        taut_syntax.TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                collect_type_refs_rec(ast, ast.id_pool[(elems.start + i).to_u64()], depth + 1u32, mut out)
+                i = i + 1u32
+            }
+        }
+        taut_syntax.TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                collect_type_refs_rec(ast, ast.field_decls[(fields.start + i).to_u64()].ty, depth + 1u32, mut out)
+                i = i + 1u32
+            }
+        }
+        taut_syntax.TypeKind.FnTy { params, ret, fails, .. } => {
+            let i: u32 = 0u32
+            while i < params.len {
+                collect_type_refs_rec(ast, ast.id_pool[(params.start + i).to_u64()], depth + 1u32, mut out)
+                i = i + 1u32
+            }
+            collect_type_refs_rec(ast, ret, depth + 1u32, mut out)
+            let fi: u32 = 0u32
+            while fi < fails.len {
+                let fnm = last_path_seg(ast, ast.id_pool[(fails.start + fi).to_u64()])
+                if fnm.len() > 0u64 { out.push(fnm.to_owned()) }
+                fi = fi + 1u32
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_remote_referenced_types(ast: taut_syntax.Ast) -> Vec<str> {
+    let work: Vec<str> = Vec.new()
+    let di: u64 = 0u64
+    while di < ast.decls.len() {
+        match ast.decls[di] {
+            taut_syntax.TopDecl.Fn(fd) => {
+                if fd.modifier is taut_syntax.FnModifier.Remote {
+                    let pi: u32 = 0u32
+                    while pi < fd.params.len {
+                        collect_type_refs_rec(ast, ast.fn_params[(fd.params.start + pi).to_u64()].ty, 0u32, mut work)
+                        pi = pi + 1u32
+                    }
+                    collect_type_refs_rec(ast, fd.ret_type, 0u32, mut work)
+                    if fd.fails_set {
+                        let fi: u32 = 0u32
+                        while fi < fd.fails.len {
+                            let fnm = last_path_seg(ast, ast.id_pool[(fd.fails.start + fi).to_u64()])
+                            if fnm.len() > 0u64 { work.push(fnm.to_owned()) }
+                            fi = fi + 1u32
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        di = di + 1u64
+    }
+    let seen: Vec<str> = Vec.new()
+    let wi: u64 = 0u64
+    while wi < work.len() {
+        let nm = work[wi].clone()
+        if str_vec_contains(seen.view_of(), nm) {
+            wi = wi + 1u64
+            continue
+        }
+        seen.push(nm.clone())
+        let dj: u64 = 0u64
+        while dj < ast.decls.len() {
+            match ast.decls[dj] {
+                taut_syntax.TopDecl.Struct(sd) => {
+                    if ast.idents[sd.name.to_u64()].name == nm {
+                        let fi: u32 = 0u32
+                        while fi < sd.fields.len {
+                            collect_type_refs_rec(ast, ast.field_decls[(sd.fields.start + fi).to_u64()].ty, 0u32, mut work)
+                            fi = fi + 1u32
+                        }
+                    }
+                }
+                taut_syntax.TopDecl.Domain(dd) => {
+                    if ast.idents[dd.name.to_u64()].name == nm {
+                        collect_type_refs_rec(ast, dd.base_type, 0u32, mut work)
+                    }
+                }
+                taut_syntax.TopDecl.Adt(ad) => {
+                    if ast.idents[ad.name.to_u64()].name == nm {
+                        let vi: u32 = 0u32
+                        while vi < ad.variants.len {
+                            let v = ast.variants[(ad.variants.start + vi).to_u64()]
+                            if v.is_tuple {
+                                let ti: u32 = 0u32
+                                while ti < v.tuple_types.len {
+                                    collect_type_refs_rec(ast, ast.id_pool[(v.tuple_types.start + ti).to_u64()], 0u32, mut work)
+                                    ti = ti + 1u32
+                                }
+                            } else if v.is_record {
+                                let fi: u32 = 0u32
+                                while fi < v.record_fields.len {
+                                    collect_type_refs_rec(ast, ast.field_decls[(v.record_fields.start + fi).to_u64()].ty, 0u32, mut work)
+                                    fi = fi + 1u32
+                                }
+                            }
+                            vi = vi + 1u32
+                        }
+                    }
+                }
+                taut_syntax.TopDecl.Error(ed) => {
+                    if ast.idents[ed.name.to_u64()].name == nm {
+                        let vi: u32 = 0u32
+                        while vi < ed.variants.len {
+                            let v = ast.variants[(ed.variants.start + vi).to_u64()]
+                            if v.is_tuple {
+                                let ti: u32 = 0u32
+                                while ti < v.tuple_types.len {
+                                    collect_type_refs_rec(ast, ast.id_pool[(v.tuple_types.start + ti).to_u64()], 0u32, mut work)
+                                    ti = ti + 1u32
+                                }
+                            } else if v.is_record {
+                                let fi: u32 = 0u32
+                                while fi < v.record_fields.len {
+                                    collect_type_refs_rec(ast, ast.field_decls[(v.record_fields.start + fi).to_u64()].ty, 0u32, mut work)
+                                    fi = fi + 1u32
+                                }
+                            }
+                            vi = vi + 1u32
+                        }
+                    }
+                }
+                _ => {}
+            }
+            dj = dj + 1u64
+        }
+        wi = wi + 1u64
+    }
+    seen
+}
+
+fn collect_both_remote_refs(base_ast: taut_syntax.Ast, cur_ast: taut_syntax.Ast) -> Vec<str> {
+    let out = collect_remote_referenced_types(base_ast)
+    let cur_refs = collect_remote_referenced_types(cur_ast)
+    let i: u64 = 0u64
+    while i < cur_refs.len() {
+        if !str_vec_contains(out.view_of(), cur_refs[i]) {
+            out.push(cur_refs[i].clone())
+        }
+        i = i + 1u64
+    }
+    out
+}
+
 pub fn diff_module_asts(
     base_ast: taut_syntax.Ast,
     cur_ast: taut_syntax.Ast,
@@ -644,6 +854,7 @@ pub fn diff_module_asts(
     }
 
     let findings: Vec<AuditFinding> = Vec.new()
+    let remote_refs = collect_both_remote_refs(base_ast, cur_ast)
 
     // 1. Module assurance level downgrade.
     if level_rank(cur_ast.header.level) < level_rank(base_ast.header.level) {
@@ -779,6 +990,12 @@ pub fn diff_module_asts(
                     .Some(bfc) => {
                         let be = extract_foreign_component_entry(base_ast, bfc)
                         let ce = extract_foreign_component_entry(cur_ast, cfc)
+                        if be.params != ce.params {
+                            findings.push(make_finding("TrustIncreased", mod_name, fcname, cur_file, cfc.span.line, "foreign component params changed"))
+                        }
+                        if be.ret_type != ce.ret_type {
+                            findings.push(make_finding("TrustIncreased", mod_name, fcname, cur_file, cfc.span.line, "foreign component ret_type changed"))
+                        }
                         if be.from != ce.from {
                             findings.push(make_finding("TrustIncreased", mod_name, fcname, cur_file, cfc.span.line, "foreign component from changed"))
                         }
@@ -811,6 +1028,9 @@ pub fn diff_module_asts(
                 let cur_trusted = scan_has_html_trusted(cur_ast, cvd.body, 0u32)
                 match find_view_decl(base_ast, vname) {
                     .None => {
+                        if cvd.is_pub {
+                            findings.push(make_finding("ViewBehaviorChanged", mod_name, vname, cur_file, cvd.span.line, "added pub view"))
+                        }
                         if cur_trusted {
                             findings.push(make_finding("TrustIncreased", mod_name, vname, cur_file, cvd.span.line, "added view using Html.trusted"))
                         }
@@ -865,7 +1085,11 @@ pub fn diff_module_asts(
                         if cvd.body != taut_syntax.NO_ID {
                             vw_walk_expr(cur_ast, cvd.body, "*", 0u32, mut crows)
                         }
-                        if content_changed || !witness_rows_equal(brows.view_of(), crows.view_of()) {
+                        let b_body_fp = if bvd.body != taut_syntax.NO_ID { expr_compact_str(base_ast, bvd.body) } else { "" }
+                        let c_body_fp = if cvd.body != taut_syntax.NO_ID { expr_compact_str(cur_ast, cvd.body) } else { "" }
+                        let witnesses_changed = !witness_rows_equal(brows.view_of(), crows.view_of())
+                        let body_changed = b_body_fp != c_body_fp
+                        if content_changed || witnesses_changed || body_changed {
                             let detail: str = if content_changed {
                                 let d = std.bytes.Bytes.new()
                                 d.push_str("view content labels changed: { ")
@@ -874,8 +1098,10 @@ pub fn diff_module_asts(
                                 d.push_str(ccs)
                                 d.push_str(" }")
                                 try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "view content labels changed" }
-                            } else {
+                            } else if witnesses_changed {
                                 "view interactive witnesses changed"
+                            } else {
+                                "view body behavior changed"
                             }
                             findings.push(make_finding("ViewBehaviorChanged", mod_name, vname, cur_file, cvd.span.line, detail))
                         }
@@ -997,6 +1223,9 @@ pub fn diff_module_asts(
                             let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
                             findings.push(make_finding("ContractChanged", mod_name, dname, cur_file, cd.span.line, detail))
                         }
+                        if (bty != cty || bc != cc) && str_vec_contains(remote_refs.view_of(), dname) {
+                            findings.push(make_finding("RemoteSurfaceChanged", mod_name, dname, cur_file, cd.span.line, "domain referenced by remote fn changed"))
+                        }
                     }
                     .None => {}
                 }
@@ -1025,6 +1254,11 @@ pub fn diff_module_asts(
                         let cinv = invariants_str(cur_ast, cs.invariants)
                         if binv != cinv {
                             findings.push(make_finding("ContractChanged", mod_name, sname, cur_file, cs.span.line, "struct invariant changed"))
+                        }
+                        let bfc = fields_compact_str(base_ast, bs.fields)
+                        let cfc = fields_compact_str(cur_ast, cs.fields)
+                        if (bfc != cfc || binv != cinv) && str_vec_contains(remote_refs.view_of(), sname) {
+                            findings.push(make_finding("RemoteSurfaceChanged", mod_name, sname, cur_file, cs.span.line, "struct referenced by remote fn changed"))
                         }
                     }
                     .None => {}
@@ -1076,6 +1310,13 @@ pub fn diff_module_asts(
                             }
                             vi = vi + 1u32
                         }
+                        if str_vec_contains(remote_refs.view_of(), aname) {
+                            let bvcs = variants_compact_str(base_ast, ba.variants)
+                            let cvcs = variants_compact_str(cur_ast, ca.variants)
+                            if bvcs != cvcs {
+                                findings.push(make_finding("RemoteSurfaceChanged", mod_name, aname, cur_file, ca.span.line, "adt referenced by remote fn changed"))
+                            }
+                        }
                     }
                     .None => {}
                 }
@@ -1126,6 +1367,13 @@ pub fn diff_module_asts(
                             }
                             vi = vi + 1u32
                         }
+                        if str_vec_contains(remote_refs.view_of(), ename) {
+                            let bvcs = variants_compact_str(base_ast, be.variants)
+                            let cvcs = variants_compact_str(cur_ast, ce.variants)
+                            if bvcs != cvcs {
+                                findings.push(make_finding("RemoteSurfaceChanged", mod_name, ename, cur_file, ce.span.line, "error referenced by remote fn changed"))
+                            }
+                        }
                     }
                     .None => {}
                 }
@@ -1135,7 +1383,7 @@ pub fn diff_module_asts(
         di = di + 1u64
     }
 
-    // 4. Removed `remote fn` check (also a RemoteSurfaceChanged).
+    // 4. Removed `remote fn` / removed `pub view` check.
     let bdi: u64 = 0u64
     while bdi < base_ast.decls.len() {
         match base_ast.decls[bdi] {
@@ -1144,6 +1392,14 @@ pub fn diff_module_asts(
                     let bname = base_ast.idents[bfd.name.to_u64()].name
                     if find_fn_decl(cur_ast, bname) is .None {
                         findings.push(make_finding("RemoteSurfaceChanged", mod_name, bname, cur_file, bfd.span.line, "removed remote fn"))
+                    }
+                }
+            }
+            taut_syntax.TopDecl.View(bvd) => {
+                if bvd.is_pub {
+                    let bvname = base_ast.idents[bvd.name.to_u64()].name
+                    if find_view_decl(cur_ast, bvname) is .None {
+                        findings.push(make_finding("ViewBehaviorChanged", mod_name, bvname, cur_file, bvd.span.line, "removed pub view"))
                     }
                 }
             }

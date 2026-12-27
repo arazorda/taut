@@ -103,6 +103,105 @@ priv fn dedup_sort_strs(raw: [str]) -> Vec<str> {
     out
 }
 
+priv fn lock_is_html_mod_expr(ast: taut_syntax.Ast, expr_id: u32) -> bool {
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name == "Html",
+        taut_syntax.ExprKind.PathExpr { path } => {
+            let p = ast.path_str(path)
+            p == "Html" || p.ends_with(".Html")
+        }
+        taut_syntax.ExprKind.Paren { inner } => lock_is_html_mod_expr(ast, inner),
+        _ => false,
+    }
+}
+
+priv fn lock_scan_has_html_trusted(ast: taut_syntax.Ast, expr_id: u32, depth: u32) -> bool {
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 96u32 {
+        return false
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.PathExpr { path } => {
+            let p = ast.path_str(path)
+            p == "Html.trusted" || p.ends_with(".Html.trusted")
+        }
+        taut_syntax.ExprKind.Field { target, field } => {
+            if ast.idents[field.to_u64()].name == "trusted" && lock_is_html_mod_expr(ast, target) {
+                return true
+            }
+            lock_scan_has_html_trusted(ast, target, depth + 1u32)
+        }
+        taut_syntax.ExprKind.Paren { inner } => lock_scan_has_html_trusted(ast, inner, depth + 1u32),
+        taut_syntax.ExprKind.Pipe { left, right } => {
+            lock_scan_has_html_trusted(ast, left, depth + 1u32)
+                || lock_scan_has_html_trusted(ast, right, depth + 1u32)
+        }
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            if lock_scan_has_html_trusted(ast, callee, depth + 1u32) { return true }
+            let i: u32 = 0u32
+            while i < args.len {
+                if lock_scan_has_html_trusted(ast, ast.call_args[(args.start + i).to_u64()].value, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            lock_scan_has_html_trusted(ast, trailing_block, depth + 1u32)
+        }
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let i: u32 = 0u32
+            while i < stmts.len {
+                match ast.stmts[(stmts.start + i).to_u64()].kind {
+                    taut_syntax.StmtKind.Let { value, .. } => {
+                        if lock_scan_has_html_trusted(ast, value, depth + 1u32) { return true }
+                    }
+                    taut_syntax.StmtKind.Expr { expr } => {
+                        if lock_scan_has_html_trusted(ast, expr, depth + 1u32) { return true }
+                    }
+                }
+                i = i + 1u32
+            }
+            lock_scan_has_html_trusted(ast, tail, depth + 1u32)
+        }
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            lock_scan_has_html_trusted(ast, cond, depth + 1u32)
+                || lock_scan_has_html_trusted(ast, then_blk, depth + 1u32)
+                || lock_scan_has_html_trusted(ast, else_expr, depth + 1u32)
+        }
+        taut_syntax.ExprKind.Match { scrutinee, arms } => {
+            if lock_scan_has_html_trusted(ast, scrutinee, depth + 1u32) { return true }
+            let i: u32 = 0u32
+            while i < arms.len {
+                if lock_scan_has_html_trusted(ast, ast.match_arms[(arms.start + i).to_u64()].body, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.TryCatch { body, arms } => {
+            if lock_scan_has_html_trusted(ast, body, depth + 1u32) { return true }
+            let i: u32 = 0u32
+            while i < arms.len {
+                if lock_scan_has_html_trusted(ast, ast.match_arms[(arms.start + i).to_u64()].body, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.Lambda { body, .. } => lock_scan_has_html_trusted(ast, body, depth + 1u32),
+        taut_syntax.ExprKind.For { iter, body, .. } => {
+            lock_scan_has_html_trusted(ast, iter, depth + 1u32)
+                || lock_scan_has_html_trusted(ast, body, depth + 1u32)
+        }
+        taut_syntax.ExprKind.Array { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if lock_scan_has_html_trusted(ast, ast.id_pool[(elems.start + i).to_u64()], depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 priv fn canon_lock_pat(ast: taut_syntax.Ast, pat_id: u32) -> str {
     if pat_id == taut_syntax.NO_ID { return "_" }
     let pat = ast.pats[pat_id.to_u64()]
@@ -648,7 +747,10 @@ priv fn compute_types_and_invariants_hash(tenv: taut_typecheck.TypeEnv, mod_idx:
                 while ck < clabels.len() { if ck > 0u64 { cb.push_byte(44u8) }; cb.push_str(clabels[ck]); ck = ck + 1u64 }
                 let vps_s = try { std.bytes.Bytes.into_str(move vps_b)? } catch { std.Malformed { .. } => "" }
                 let cl_s = try { std.bytes.Bytes.into_str(move cb)? } catch { std.Malformed { .. } => "" }
-                type_parts.push("view:${view_realm}:${if vd.is_pub { "1" } else { "0" }}:${vname}(${vps_s})->${vrt_s}|content={${cl_s}}")
+                let vbody_s = if vd.body != taut_syntax.NO_ID { canon_lock_expr(ast, vd.body) } else { "" }
+                let vbody_hash = sha256_hex_safe(vbody_s)
+                let vtrusted = if lock_scan_has_html_trusted(ast, vd.body, 0u32) { "1" } else { "0" }
+                type_parts.push("view:${view_realm}:${if vd.is_pub { "1" } else { "0" }}:${vname}(${vps_s})->${vrt_s}|content={${cl_s}}|trusted=${vtrusted}|body=${vbody_hash}")
             },
             taut_syntax.TopDecl.Struct(sd) => {
                 let sname = ast.idents[sd.name.to_u64()].name

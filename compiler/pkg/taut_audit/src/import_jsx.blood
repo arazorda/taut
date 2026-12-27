@@ -194,6 +194,27 @@ fn str_collapse_ws(s: view str) -> str {
     out[0u64..hi].clone()
 }
 
+fn decode_html_entities(s: view str) -> str {
+    if !s.contains("&") { return s.to_owned() }
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        let ch: u8 = s.byte(i)
+        if ch == 38u8 {
+            if s[i..].starts_with("&amp;") { b.push_byte(38u8); i = i + 5u64; continue }
+            if s[i..].starts_with("&lt;") { b.push_byte(60u8); i = i + 4u64; continue }
+            if s[i..].starts_with("&gt;") { b.push_byte(62u8); i = i + 4u64; continue }
+            if s[i..].starts_with("&quot;") { b.push_byte(34u8); i = i + 6u64; continue }
+            if s[i..].starts_with("&#39;") { b.push_byte(39u8); i = i + 5u64; continue }
+            if s[i..].starts_with("&apos;") { b.push_byte(39u8); i = i + 6u64; continue }
+        }
+        b.push_byte(ch)
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move b)? } catch { _ => s.to_owned() }
+}
+
 fn is_non_interactive_elem(tag: view str) -> bool {
     tag == "div" || tag == "span" || tag == "p" || tag == "section"
         || tag == "main" || tag == "li" || tag == "article" || tag == "header"
@@ -746,6 +767,12 @@ fn emit_jsx_branch_body(mut st: JsxState, s: view str, line: u32, col: u32) {
 
 fn format_jsx_attr(mut st: JsxState, tag: view str, attr: JsxAttr) -> str {
     let nm: view str = attr.name
+    if nm == "..." {
+        let tv: str = str_trim(attr.val)
+        jsx_add_warning(mut st, "JSX spread attribute '{${tv}}' on <${tag}> at ${attr.line}:${attr.col}; emitted ?spread_hole")
+        jsx_add_hole(mut st, "spread_hole", attr.line, attr.col, "Replace JSX spread '{${tv}}' on <${tag}> with explicit named attributes")
+        return "?spread_hole"
+    }
     if nm == "key" {
         return ""
     }
@@ -860,6 +887,18 @@ fn emit_jsx_node(mut st: JsxState) {
             let _ = jsx_bump(mut st)
             break
         }
+        if jsx_peek(st, 0u64) == 123u8 {
+            let (bv, bl, bc) = read_balanced_braces_raw(mut st)
+            let tv: str = str_trim(bv)
+            if tv.starts_with("...") {
+                attrs.push(JsxAttr { name: "...", is_str: false, is_bare_bool: false, val: tv, line: bl, col: bc })
+            } else {
+                jsx_add_warning(mut st, "Unsupported bare attribute expression '{${tv}}' on <${tag}> at ${bl}:${bc}; emitted ?expr_hole")
+                jsx_add_hole(mut st, "expr_hole", bl, bc, "Replace bare attribute expression '{${tv}}' on <${tag}> with an explicit named attribute")
+                attrs.push(JsxAttr { name: "_attr", is_str: false, is_bare_bool: false, val: tv, line: bl, col: bc })
+            }
+            continue
+        }
         let al: u32 = st.line
         let ac: u32 = st.col
         let anm: str = read_attr_name(mut st)
@@ -920,8 +959,22 @@ fn emit_jsx_node(mut st: JsxState) {
             // Consume optional closing tag for void elements.
             jsx_skip_ws(mut st)
             if jsx_starts_with(st, "</") {
-                while !jsx_eof(st) && jsx_peek(st, 0u64) != 62u8 { let _ = jsx_bump(mut st) }
-                if !jsx_eof(st) { let _ = jsx_bump(mut st) }
+                let cl: u32 = st.line
+                let cc: u32 = st.col
+                let _ = jsx_bump(mut st)
+                let _ = jsx_bump(mut st)
+                let ct: str = read_tag_name(mut st)
+                while !jsx_eof(st) && is_ws(jsx_peek(st, 0u64)) { let _ = jsx_bump(mut st) }
+                if jsx_eof(st) || jsx_peek(st, 0u64) != 62u8 {
+                    if st.error.is_empty() {
+                        st.error = "Malformed closing tag '</${ct}' at ${cl}:${cc} (expected '>')"
+                    }
+                    return ()
+                }
+                let _ = jsx_bump(mut st)
+                if ct != tag && st.error.is_empty() {
+                    st.error = "Mismatched closing tag '</${ct}>' for '<${tag}>' at ${cl}:${cc}"
+                }
             }
         }
         st.out.push_byte(10u8)
@@ -946,10 +999,16 @@ fn emit_jsx_children(mut st: JsxState, closing_tag: view str) {
             let _ = jsx_bump(mut st)
             let _ = jsx_bump(mut st)
             let ct: str = read_tag_name(mut st)
-            while !jsx_eof(st) && jsx_peek(st, 0u64) != 62u8 {
+            while !jsx_eof(st) && is_ws(jsx_peek(st, 0u64)) {
                 let _ = jsx_bump(mut st)
             }
-            if !jsx_eof(st) { let _ = jsx_bump(mut st) }
+            if jsx_eof(st) || jsx_peek(st, 0u64) != 62u8 {
+                if st.error.is_empty() {
+                    st.error = "Malformed closing tag '</${ct}' at ${cl}:${cc} (expected '>')"
+                }
+                return ()
+            }
+            let _ = jsx_bump(mut st)
             if closing_tag.is_empty() {
                 if !ct.is_empty() {
                     if st.error.is_empty() {
@@ -974,7 +1033,7 @@ fn emit_jsx_children(mut st: JsxState, closing_tag: view str) {
             while !jsx_eof(st) && jsx_peek(st, 0u64) != 60u8 && jsx_peek(st, 0u64) != 123u8 {
                 let _ = jsx_bump(mut st)
             }
-            let txt: str = str_collapse_ws(st.src[start..st.pos])
+            let txt: str = decode_html_entities(str_collapse_ws(st.src[start..st.pos]))
             if txt.len() > 0u64 {
                 jsx_push_indent(mut st)
                 jsx_push_json_str(mut st.out, txt)
@@ -1131,6 +1190,12 @@ pub fn import_jsx_source(src: str, mod_name: str) -> ImportJsxResult {
     emit_jsx_node(mut st)
     st.indent = 0u32
     st.out.push_str("}\n")
+    if st.error.is_empty() {
+        jsx_skip_ws(mut st)
+        if jsx_starts_with(st, "</") {
+            st.error = "Unexpected stray closing tag at ${st.line}:${st.col}"
+        }
+    }
     if !st.error.is_empty() {
         return ImportJsxResult {
             ok: false,
