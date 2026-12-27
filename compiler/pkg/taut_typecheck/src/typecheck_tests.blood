@@ -1965,3 +1965,50 @@ test "phase 3A C121: domain dur bounds, piped retry/HOF, Ref payload regions, mu
     let r_enc_bad = tc_check_one("module C121.EncBad\nlevel L1\nrealm server\npub struct Req {\n  id: Int,\n}\nforeign npm \"mock\" as Mock\nforeign fn Mock.two(a: Int, b: Int) -> Int idempotent true encode Req.schema\n")
     assert tc_has_diag(r_enc_bad, "TypeMismatch")
 }
+
+test "phase 3A C123: fold/pipe Ref escapes, same-scope nominal Ref, last_lam_saw_async" {
+    // 1. Array.fold (direct & piped) escape into outer Ref + piped fn-value g |> f(r)
+    let r_fold_esc = tc_check_one("module C123.FoldEsc\nlevel L1\nrealm server\nimport Core.Array\npub fn bad() -> () uses { Async } = {\n  let r: Ref(fn() -> ()) = Ref.new(fn() => ())\n  with_scope(fn(s) => {\n    let _ = Array.fold([1], init: fn() => Scope.on_abort(s, fn() => ()), step: fn(f, x) => {\n      Ref.set(r, f)\n      f\n    })\n    ()\n  }).await\n}\n")
+    assert r_fold_esc.env.diagnostics.len() >= 1u64
+
+    let r_p_fold_esc = tc_check_one("module C123.PFoldEsc\nlevel L1\nrealm server\nimport Core.Array\npub fn bad() -> () uses { Async } = {\n  let r: Ref(fn() -> ()) = Ref.new(fn() => ())\n  with_scope(fn(s) => {\n    let _ = [1] |> Array.fold(init: fn() => Scope.on_abort(s, fn() => ()), step: fn(f, x) => {\n      Ref.set(r, f)\n      f\n    })\n    ()\n  }).await\n}\n")
+    assert r_p_fold_esc.env.diagnostics.len() >= 1u64
+
+    let r_pipe_fnval_esc = tc_check_one("module C123.PipeFnValEsc\nlevel L1\nrealm server\npub fn stash2(v: fn() -> (), r: Ref(fn() -> ())) -> () = Ref.set(r, v)\npub fn bad() -> () uses { Async } = {\n  let r: Ref(fn() -> ()) = Ref.new(fn() => ())\n  let f = stash2\n  with_scope(fn(s) => {\n    let g = fn() => Scope.on_abort(s, fn() => ())\n    g |> f(r)\n  }).await\n}\n")
+    assert r_pipe_fnval_esc.env.diagnostics.len() >= 1u64
+
+    // 2. Same-scope nominal Struct/Adt/Opaque wrapping Ref(carryable) vs outer/param/factory
+    let r_same_st = tc_check_one("module C123.SameSt\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn pair(h: H, s: Scope) -> Int = 7\npub fn ok() -> Int uses { Async } = {\n  with_scope(fn(s) => pair(h: H { c: Ref.new(fn() => ()) }, s: s)).await\n}\n")
+    assert r_same_st.env.diagnostics.len() == 0u64
+
+    let r_same_adt = tc_check_one("module C123.SameAdt\nlevel L1\nrealm server\npub type H = | Wrap(Ref(fn() -> ()))\npub fn pair(h: H, s: Scope) -> Int = 7\npub fn ok() -> Int uses { Async } = {\n  with_scope(fn(s) => pair(h: H.Wrap(Ref.new(fn() => ())), s: s)).await\n}\n")
+    assert r_same_adt.env.diagnostics.len() == 0u64
+
+    let r_outer_ref_in_h = tc_check_one("module C123.OutRefInH\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn pair(h: H, s: Scope) -> Int = 7\npub fn bad() -> Int uses { Async } = {\n  let r: Ref(fn() -> ()) = Ref.new(fn() => ())\n  with_scope(fn(s) => pair(h: H { c: r }, s: s)).await\n}\n")
+    assert tc_has_diag(r_outer_ref_in_h, "TypeMismatch")
+
+    let r_outer_h_inner_s = tc_check_one("module C123.OutHInS\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn pair(h: H, s: Scope) -> Int = 7\npub fn bad() -> Int uses { Async } = {\n  with_scope(fn(o) => {\n    let h = H { c: Ref.new(fn() => ()) }\n    with_scope(fn(i) => pair(h: h, s: i)).await\n  }).await\n}\n")
+    assert tc_has_diag(r_outer_h_inner_s, "TypeMismatch")
+
+    let r_factory_h = tc_check_one("module C123.FactoryH\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn make_h() -> H = H { c: Ref.new(fn() => ()) }\npub fn stash(h: H, s: Scope) -> () = ()\npub fn bad() -> () uses { Async } = {\n  let box = make_h()\n  with_scope(fn(s) => stash(h: box, s: s)).await\n}\n")
+    assert tc_has_diag(r_factory_h, "TypeMismatch")
+
+    // 3. last_lam_saw_async propagation through nested with_layer & if
+    let r_rt_wl_noaw = tc_check_one("module C123.RtWlNoAw\nlevel L1\nrealm server\npub cap C\npub layer L provides { C } = {\n  C: 1,\n}\npub fn slow() -> Int uses { Async, C } = 5\npub fn bad() -> Int uses { Async } = Schedule.retry(2, fn() => with_layer(L, slow))\n")
+    assert tc_has_diag(r_rt_wl_noaw, "UnhandledAsync")
+
+    let r_rt_wl_ok = tc_check_one("module C123.RtWlOk\nlevel L1\nrealm server\npub cap C\npub layer L provides { C } = {\n  C: 1,\n}\npub fn slow() -> Int uses { Async, C } = 5\npub fn ok() -> Int uses { Async } = Schedule.retry(2, fn() => with_layer(L, slow)).await\n")
+    assert r_rt_wl_ok.env.diagnostics.len() == 0u64
+
+    let r_rt_if_wl_noaw = tc_check_one("module C123.RtIfWlNoAw\nlevel L1\nrealm server\npub cap C\npub layer L provides { C } = {\n  C: 1,\n}\npub fn slow() -> Int uses { Async, C } = 5\npub fn bad() -> Int uses { Async } = Schedule.retry(2, fn() => if true { with_layer(L, slow) } else { 0 })\n")
+    assert tc_has_diag(r_rt_if_wl_noaw, "UnhandledAsync")
+
+    let r_rt_if_wl_ok = tc_check_one("module C123.RtIfWlOk\nlevel L1\nrealm server\npub cap C\npub layer L provides { C } = {\n  C: 1,\n}\npub fn slow() -> Int uses { Async, C } = 5\npub fn ok() -> Int uses { Async } = Schedule.retry(2, fn() => if true { with_layer(L, slow) } else { 0 }).await\n")
+    assert r_rt_if_wl_ok.env.diagnostics.len() == 0u64
+
+    let r_map_nest_wl = tc_check_one("module C123.MapNestWl\nlevel L1\nrealm server\nimport Core.Array\npub cap C\npub layer L provides { C } = {\n  C: 1,\n}\npub fn slow() -> Int uses { Async, C } = 5\npub fn bad() -> Array(Int) uses { Async } = Array.map([1, 2], fn(x) => with_layer(L, fn() => with_layer(L, slow)))\n")
+    assert tc_has_diag(r_map_nest_wl, "TypeMismatch")
+
+    let r_fold_nest_wl = tc_check_one("module C123.FoldNestWl\nlevel L1\nrealm server\nimport Core.Array\npub cap C\npub layer L provides { C } = {\n  C: 1,\n}\npub fn slow() -> Int uses { Async, C } = 5\npub fn bad() -> Int uses { Async } = Array.fold([1], init: 0, step: fn(acc, x) => with_layer(L, fn() => with_layer(L, slow)))\n")
+    assert tc_has_diag(r_fold_nest_wl, "TypeMismatch")
+}

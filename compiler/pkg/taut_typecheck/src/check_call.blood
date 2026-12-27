@@ -1339,7 +1339,7 @@ fn check_callback_sink_arg(
     // like `fn body(s: Scope) -> Int` passed to `with_scope(body)`!).
     let sink_regs: RegionSetId = match ctx.env.pool.kind(cb_fty) {
         TypeKind.Fn { regions, .. } => regions,
-        _ => collect_sink_regions(mut ctx.env.pool, cb_fty),
+        _ => collect_sink_regions_env(mut ctx.env.pool, ctx.env.payloads, cb_fty),
     }
     if sink_regs.raw == 0u32 { return }
     if !sink_regs_can_carry_region_payload(ctx, sink_regs) { return }
@@ -1782,7 +1782,8 @@ fn check_builtin_call(
         let thunk_hint: TypeId = ctx.env.pool.mk_fn(empty_p, r_ret_hint, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
         let t0: TypeId = check_expr(mut ctx, a0.value, thunk_hint)
         let saw_ni: bool = ctx.retry_saw_non_idempotent
-        let saw_async_rt: bool = ctx.retry_saw_async
+        let saw_async_rt: bool = ctx.retry_saw_async || (is_lam_rt && ctx.last_lam_saw_async)
+        ctx.last_lam_saw_async = false
         ctx.retry_saw_non_idempotent = prev_ni || saw_ni
         ctx.retry_saw_async = prev_ra || saw_async_rt
         match ctx.env.pool.kind(t0) {
@@ -2329,7 +2330,7 @@ fn check_builtin_call(
             if !is_infer_elem_q {
                 let _ = ctx.check_assign(elem, tv, sp, "push")
             }
-            let sink_regs: RegionSetId = collect_sink_regions(mut ctx.env.pool, tb)
+            let sink_regs: RegionSetId = collect_sink_regions_env(mut ctx.env.pool, ctx.env.payloads, tb)
             let item_regs: RegionSetId = collect_ty_regions(mut ctx.env.pool, tv)
             let item_nom: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, tv)
             let all_item_regs: RegionSetId = ctx.env.pool.union_regions(item_regs, item_nom)
@@ -4209,7 +4210,14 @@ fn check_with_layer(
     let empty_p: [TypeId; 0] = []
     let ret_hint: TypeId = if expected.raw != NO_TYPE { expected } else { ctx.env.pool.mk_type_var("_layer_ret", true) }
     let cb_hint: TypeId = ctx.env.pool.mk_fn(empty_p, ret_hint, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
+    let prev_rsa_wl: bool = ctx.retry_saw_async
+    ctx.retry_saw_async = false
+    ctx.last_lam_saw_async = false
     let cb_ty: TypeId = check_expr(mut ctx, a1.value, cb_hint)
+    let cb_lam_aw_wl: bool = ctx.last_lam_saw_async
+    let cb_body_aw_wl: bool = ctx.retry_saw_async
+    ctx.last_lam_saw_async = false
+    ctx.retry_saw_async = prev_rsa_wl
     ctx.current_uses = prev_uses
     let a1_unw_wl: u32 = unwrap_paren_expr(ctx.ast, a1.value)
     let (is_lam_wl, lam_aw_wl): (bool, bool) = match ctx.ast.exprs[a1_unw_wl.to_u64()].kind {
@@ -4220,7 +4228,7 @@ fn check_with_layer(
         TypeKind.Fn { params: _, ret, fails: _, uses: cb_uses, regions: _ } => {
             let cb_chk: TypeId = ctx.env.pool.mk_fn(empty_p, ret, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
             let _ = ctx.check_assign(cb_chk, cb_ty, a1.span, "with_layer")
-            let wl_is_async: bool = lam_aw_wl
+            let wl_is_async: bool = lam_aw_wl || (is_lam_wl && cb_lam_aw_wl) || cb_body_aw_wl
             if !is_lam_wl {
                 let wui: u32 = 0u32
                 while wui < cb_uses.len {
@@ -4451,7 +4459,7 @@ fn check_call_expr_inner(
                         if !is_infer_elem_m {
                             let _ = ctx.check_assign(elem, item_ty, a0.span, "builder_push")
                         }
-                        let sink_regs: RegionSetId = collect_sink_regions(mut ctx.env.pool, lt)
+                        let sink_regs: RegionSetId = collect_sink_regions_env(mut ctx.env.pool, ctx.env.payloads, lt)
                         let item_regs: RegionSetId = collect_ty_regions(mut ctx.env.pool, item_ty)
                         let item_nom: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, item_ty)
                         let all_item_regs: RegionSetId = ctx.env.pool.union_regions(item_regs, item_nom)
@@ -4914,7 +4922,7 @@ fn check_call_expr_inner(
             if args_sr.len != params.len {
                 ctx.diag("ArityMismatch", sp, "Expected ${params.len} argument(s), got ${args_sr.len}")
             }
-            let sink_regs: RegionSetId = collect_sink_regions(mut ctx.env.pool, fty)
+            let sink_regs: RegionSetId = collect_sink_regions_env(mut ctx.env.pool, ctx.env.payloads, fty)
             let arg_tys: Vec<TypeId> = Vec.with_capacity(args_sr.len.to_u64())
             let i: u32 = 0u32
             while i < args_sr.len && i < params.len {
@@ -7633,7 +7641,7 @@ fn lambda_captured_regions(mut ctx: CheckCtx, expr_id: u32) -> RegionSetId {
                 if !pnames.contains(rn.clone()) {
                     match ctx.lookup_local(rn) {
                         Option.Some(lty) => {
-                            out = ctx.env.pool.union_regions(out, collect_sink_regions(mut ctx.env.pool, lty))
+                            out = ctx.env.pool.union_regions(out, collect_sink_regions_env(mut ctx.env.pool, ctx.env.payloads, lty))
                         },
                         Option.None => {},
                     }
@@ -7782,7 +7790,7 @@ fn check_pipe_fn_value_call(
             if params.len >= 1u32 {
                 let _ = ctx.check_assign(ctx.env.pool.id_at(params, 0u32), lty, sp, "pipe")
             }
-            let sink_regs_p: RegionSetId = collect_sink_regions(mut ctx.env.pool, fty)
+            let sink_regs_p: RegionSetId = collect_sink_regions_env(mut ctx.env.pool, ctx.env.payloads, fty)
             if sink_regs_p.raw != 0u32 && sink_regs_can_carry_region_payload(ctx, sink_regs_p) {
                 let lregs_p: RegionSetId = collect_ty_regions(mut ctx.env.pool, lty)
                 let lnom_p: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, lty)
@@ -7793,6 +7801,8 @@ fn check_pipe_fn_value_call(
                     propagate_sink_regions_to_builders(mut ctx, sink_regs_p, ctx.env.pool.id_at(params, 0u32), lty, all_lp, sp)
                 }
             }
+            let pipe_arg_tys: Vec<TypeId> = Vec.with_capacity(args.len.to_u64() + 1u64)
+            pipe_arg_tys.push(lty)
             let ai_l: u32 = 0u32
             while ai_l < args.len && (ai_l + 1u32) < params.len {
                 let a_l: view taut_syntax.CallArg = ctx.ast.call_args[(args.start + ai_l).to_u64()]
@@ -7802,7 +7812,12 @@ fn check_pipe_fn_value_call(
                 let p_l: TypeId = ctx.env.pool.id_at(params, ai_l + 1u32)
                 let at_l: TypeId = check_expr(mut ctx, a_l.value, p_l)
                 let _ = ctx.check_assign(p_l, at_l, a_l.span, "call")
+                pipe_arg_tys.push(at_l)
                 ai_l = ai_l + 1u32
+            }
+            match assert_no_inner_outer_region_args_env(mut ctx.env.pool, ctx.env.payloads, pipe_arg_tys.view_of()) {
+                Option.Some(msg_p) => ctx.diag("TypeMismatch", sp, msg_p),
+                Option.None => {},
             }
             if ctx.in_contract && (uses.len > 0u32 || fails.len > 0u32) {
                 ctx.diag("ImpureContractExpr", sp, "Contracts must be pure (uses {}) and infallible (fails {})")
@@ -8810,7 +8825,7 @@ pub fn check_pipe_call_rhs_ex(
                                 if !is_infer_elem_q {
                                     let _ = ctx.check_assign(elem, tv, sp, "push")
                                 }
-                                let sink_regs: RegionSetId = collect_sink_regions(mut ctx.env.pool, lty)
+                                let sink_regs: RegionSetId = collect_sink_regions_env(mut ctx.env.pool, ctx.env.payloads, lty)
                                 let item_regs: RegionSetId = collect_ty_regions(mut ctx.env.pool, tv)
                                 let item_nom: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, tv)
                                 let all_item_regs: RegionSetId = ctx.env.pool.union_regions(item_regs, item_nom)
@@ -8953,7 +8968,8 @@ pub fn check_pipe_call_rhs_ex(
                                             if params.len != 0u32 {
                                                 ctx.diag("ArityMismatch", sp, "Schedule.retry expects a zero-argument function, got ${params.len} parameter(s)")
                                             }
-                                            let cb_is_async_p: bool = lam_has_aw_pr
+                                            let cb_is_async_p: bool = lam_has_aw_pr || (is_lam_pr && ctx.last_lam_saw_async)
+                                            ctx.last_lam_saw_async = false
                                             if !is_lam_pr {
                                                 let ui: u32 = 0u32
                                                 while ui < uses.len {
@@ -9165,7 +9181,7 @@ pub fn check_pipe_call_rhs_ex(
                         ctx.diag("ArityMismatch", sp, "Pipe target expects ${params.len} argument(s), pipe supplies 1")
                     } else {
                         let _ = ctx.check_assign(ctx.env.pool.id_at(params, 0u32), lty, sp, "pipe")
-                        let sink_regs_p: RegionSetId = collect_sink_regions(mut ctx.env.pool, fty)
+                        let sink_regs_p: RegionSetId = collect_sink_regions_env(mut ctx.env.pool, ctx.env.payloads, fty)
                         if sink_regs_p.raw != 0u32 && sink_regs_can_carry_region_payload(ctx, sink_regs_p) {
                             let lregs_p: RegionSetId = collect_ty_regions(mut ctx.env.pool, lty)
                             let lnom_p: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, lty)

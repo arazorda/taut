@@ -417,6 +417,13 @@ export async function merge(r1, r2) { try { r1.id = 666; } catch {} try { r2.id 
       }));
       check(syncJoinProd === true, `runAsync immediately joined sync-throw _Fail must return true, got ${syncJoinProd}`);
 
+      // Commit 123: immediate-cancel spawn skips body (does not hang waiting for abort event)
+      const immCancelProd = await rt.runAsync((ctx: any) => ctx.withScope(async (s: any) => {
+        s.spawn((child: any) => new Promise((r) => child.signal.addEventListener("abort", r, { once: true }))).cancel();
+        return true;
+      }));
+      check(immCancelProd === true, `runAsync immediate-cancel spawn must resolve true, got ${immCancelProd}`);
+
       // Commit 122: cross-module qualified `encode Req.schema` must NOT encode `Other.Req`
       const qencProj = mkTmp("taut_p3a_qenc_");
       const qencOut = join(qencProj, "out");
@@ -525,6 +532,14 @@ export async function merge(r1, r2) { try { r1.id = 666; } catch {} try { r2.id 
         ["ref_adt_param_stash", `module Neg.RefAdtParam\nlevel L1\nrealm server\npub type Holder = | Wrap(Ref(fn() -> ()))\nfn stash(h: Holder, s: Scope) -> () = match h {\n  Wrap(r) => Ref.set(r, fn() => Scope.on_abort(s, fn() => ())),\n}\npub fn bad() -> () uses { Async } = {\n  let box = Wrap(Ref.new(fn() => ()))\n  with_scope(fn(s) => stash(h: box, s: s)).await\n}\n`, "TypeMismatch"],
         ["ref_opaque_param_stash", `module Neg.RefOpParam\nlevel L1\nrealm server\nopaque type Holder = Ref(fn() -> ())\nfn stash(h: Holder, s: Scope) -> () = Ref.set(h, fn() => Scope.on_abort(s, fn() => ()))\npub fn bad(box: Holder) -> () uses { Async } = {\n  with_scope(fn(s) => stash(h: box, s: s)).await\n}\n`, "TypeMismatch"],
         ["sync_map_with_layer_async", `module Neg.MapLayerAsync\nlevel L1\nrealm server\nimport Core.Array\npub cap C in realm server\npub layer L provides { C } = { C: 1, }\nfn an(x: Int) -> Int uses { C, Async } = Scope.step_read("k", fn() => x).await\npub fn bad() -> Array(Int) uses { Async } = Array.map([1, 2], fn(x) => with_layer(L, fn() => an(x: 5).await))\n`, ""],
+        ["fold_escape_direct", `module Neg.FoldEscD\nlevel L1\nrealm server\nimport Core.Array\npub fn bad() -> () uses { Async } = {\n  let r = Ref.new(fn() => ())\n  with_scope(fn(s) => {\n    let _ = Array.fold([1], init: fn() => Scope.on_abort(s, fn() => ()), step: fn(f, x) => { Ref.set(r, f); f })\n    ()\n  }).await\n}\n`, ""],
+        ["fold_escape_piped", `module Neg.FoldEscP\nlevel L1\nrealm server\nimport Core.Array\npub fn bad() -> () uses { Async } = {\n  let r = Ref.new(fn() => ())\n  with_scope(fn(s) => {\n    let _ = [1] |> Array.fold(init: fn() => Scope.on_abort(s, fn() => ()), step: fn(f, x) => { Ref.set(r, f); f })\n    ()\n  }).await\n}\n`, ""],
+        ["piped_fn_val_orphan_escape", `module Neg.PipeFnEsc\nlevel L1\nrealm server\nfn stash2(f: fn() -> (), r: Ref(fn() -> ())) -> () = Ref.set(r, f)\npub fn bad() -> () uses { Async } = {\n  let r = Ref.new(fn() => ())\n  let f = stash2\n  with_scope(fn(s) => {\n    let g = fn() => Scope.on_abort(s, fn() => ())\n    g |> f(r)\n  }).await\n}\n`, ""],
+        ["outer_ref_in_inner_holder", `module Neg.OutRefInH\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\nfn pair(h: H, s: Scope) -> Int = {\n  Ref.set(h.c, fn() => Scope.on_abort(s, fn() => ()))\n  7\n}\npub fn bad() -> Int uses { Async } = {\n  let r = Ref.new(fn() => ())\n  with_scope(fn(s) => pair(h: H { c: r }, s: s)).await\n}\n`, ""],
+        ["outer_holder_with_inner_scope", `module Neg.OutHInS\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\nfn pair(h: H, s: Scope) -> Int = {\n  Ref.set(h.c, fn() => Scope.on_abort(s, fn() => ()))\n  7\n}\npub fn bad() -> Int uses { Async } = with_scope(fn(o) => {\n  let h = H { c: Ref.new(fn() => ()) }\n  with_scope(fn(i) => pair(h: h, s: i)).await\n}).await\n`, ""],
+        ["retry_with_layer_no_await", `module Neg.RetryLayNoAw\nlevel L1\nrealm server\npub cap C in realm server\npub layer L provides { C } = { C: 1, }\nfn task() -> Int uses { C, Async } = Scope.step_read("k", fn() => 5).await\npub fn bad() -> Int uses { Async } = Schedule.retry(2, fn() => with_layer(L, task))\n`, "UnhandledAsync"],
+        ["sync_map_nested_with_layer_async", `module Neg.MapNestLay\nlevel L1\nrealm server\nimport Core.Array\npub cap C in realm server\npub layer L provides { C } = { C: 1, }\nfn slow() -> Int uses { C, Async } = Scope.step_read("k", fn() => 5).await\npub fn bad() -> Array(Int) uses { Async } = Array.map([1, 2], fn(x) => with_layer(L, fn() => with_layer(L, slow)))\n`, ""],
+        ["sync_fold_nested_with_layer_async", `module Neg.FoldNestLay\nlevel L1\nrealm server\nimport Core.Array\npub cap C in realm server\npub layer L provides { C } = { C: 1, }\nfn slow() -> Int uses { C, Async } = Scope.step_read("k", fn() => 5).await\npub fn bad() -> Int uses { Async } = Array.fold([1], init: 0, step: fn(acc, x) => acc + with_layer(L, fn() => with_layer(L, slow)))\n`, ""],
       ];
       for (const [name, src, expectedSub] of negCases) {
         const r = runBin(bin, ["__diff-typecheck", "--stdin"], src);
@@ -859,6 +874,16 @@ pub fn safe_nominal_ref_in_scope() -> Int uses { Async } = {
   let r = with_scope(fn(s) => Ref.new(Foo { n: 1 })).await
   Ref.get(r).n
 }
+pub struct C123H {
+  c: Ref(fn() -> ()),
+}
+fn c123_pair(h: C123H, s: Scope) -> Int = {
+  let _ = h
+  let _ = s
+  7
+}
+pub fn same_scope_holder_ok() -> Int uses { Async } = with_scope(fn(s) => c123_pair(h: C123H { c: Ref.new(fn() => ()) }, s: s)).await
+pub fn retry_with_layer_awaited() -> Int uses { Async } = Schedule.retry(2, fn() => with_layer(CLayer, read_lcap_async)).await
 `,
       );
       const be2e = runBin(bin, ["build", "--js", "--no-cache", e2eProj, "--out", e2eOut]);
@@ -953,6 +978,12 @@ pub fn safe_nominal_ref_in_scope() -> Int uses { Async } = {
       check(alpd === 7, `async_lambda_pos_domain expected 7, got ${alpd}`);
       const snr = await rt.runAsync((c: unknown) => em.safe_nominal_ref_in_scope(c));
       check(snr === 1, `safe_nominal_ref_in_scope expected 1, got ${snr}`);
+
+      // Commit 123 e2e checks
+      const ssh = await rt.runAsync((c: unknown) => em.same_scope_holder_ok(c));
+      check(ssh === 7, `same_scope_holder_ok expected 7, got ${ssh}`);
+      const rwl = await rt.runAsync((c: unknown) => em.retry_with_layer_awaited(c));
+      check(rwl === 5, `retry_with_layer_awaited expected 5 (not boxed), got ${JSON.stringify(rwl)}`);
       console.log("  [§5] e2e async control-flow, scoping, lambdas, layers, retries, _Fail, on_abort & nested thenables: OK");
     }
 
@@ -1113,6 +1144,13 @@ simulate "nested_spawn_race" uses { Async } = {
         return !s.aborted;
       }), { maxSchedules: 1 });
       check(syncJoinSim.ok === true, `runSimulation immediately joined sync-throw _Fail must pass, got ${JSON.stringify(syncJoinSim)}`);
+
+      // Commit 123: immediate-cancel spawn skips body in sim too (matching runAsync)
+      const immCancelSim = await sr.runSimulation(async (ctx: any) => ctx.withScope(async (s: any) => {
+        s.spawn((child: any) => new Promise((r) => child.signal.addEventListener("abort", r, { once: true }))).cancel();
+        return true;
+      }), { maxSchedules: 1 });
+      check(immCancelSim.ok === true, `runSimulation immediate-cancel spawn must pass, got ${JSON.stringify(immCancelSim)}`);
 
       // t.cancel() without t.join()
       const cwj = await sr.runSimulation(async (ctx: any) => ctx.withScope(async (s: any) => {
