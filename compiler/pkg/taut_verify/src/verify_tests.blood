@@ -2804,14 +2804,14 @@ pub export machine M {
 level L3
 realm shared
 pub domain Small = Int in 0..=10
-spec fn helper(x: Int) -> Bool = x > 0
+spec fn helper(x: Small) -> Bool = x > 0
 assume positive(x: Small) -> Bool = helper(x: x)
 "#
         let as_n = r#"module C112.AssumeSig
 level L3
 realm shared
 pub domain Small = Int in 0..=10
-spec fn helper(x: Int) -> Bool = x >= 0
+spec fn helper(x: Small) -> Bool = x >= 0
 assume positive(x: Small) -> Bool = helper(x: x)
 "#
         let rao = verify_source("src/C112/AssumeSig.tt", as_o, opts)?
@@ -2838,5 +2838,81 @@ pub fn bad_rec(x: Small) -> Array(Array(Small))
         let r_rn = verify_source("src/C112/RecNest.tt", rec_nest, opts)?
         assert !r_rn.all_proved
         assert !(test_fn_status(r_rn.functions.view_of(), "bad_rec") is EvidenceStatus.Proved)
+    }
+}
+
+test "verify_c113_record_cache_assume_dedup_mutate_and_ite_owner" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let opts = VerifyOptions.default()
+
+        // 1. Canonical `record_cache` + `same_canonical_ty` for `Record` (must-prove cases!)
+        let rec_ok = r#"module C113.RecOk
+level L3
+realm shared
+pub domain Small = Int in 0..=10
+pub struct RS { r: { a: Array(Small) } }
+pub fn pass_rec(r: { a: Array(Small) }) -> { a: Array(Small) } = r
+pub fn wrap_rec(xs: Array(Small)) -> { a: Array(Small) } = { a: xs }
+pub fn empty_rec() -> { a: Array(Small) } = { a: [] }
+pub fn lit_rec(x: Small) -> { a: Array(Small) } = { a: [x] }
+pub fn wrap_rec2(xs: Array(Array(Small))) -> { a: Array(Array(Small)) } = { a: xs }
+pub fn wrap_rs(xs: Array(Small)) -> RS = RS { r: { a: xs } }
+"#
+        let r_ro = verify_source("src/C113/RecOk.tt", rec_ok, opts)?
+        assert r_ro.functions.len() == 6u64
+        assert r_ro.all_proved
+
+        // 2. `TopDecl.Assume` `requires`/`ensures` helper dep edit caught!
+        let ar_o = r#"module C113.AssumeReq
+level L3
+realm shared
+pub domain Small = Int in 0..=10
+spec fn h(x: Small) -> Bool = x > 0
+assume pos(x: Small) -> Bool
+  requires h(x: x)
+= true
+"#
+        let ar_n = r#"module C113.AssumeReq
+level L3
+realm shared
+pub domain Small = Int in 0..=10
+spec fn h(x: Small) -> Bool = x >= 0
+assume pos(x: Small) -> Bool
+  requires h(x: x)
+= true
+"#
+        let rao = verify_source("src/C113/AssumeReq.tt", ar_o, opts)?
+        let ran = verify_source("src/C113/AssumeReq.tt", ar_n, opts)?
+        let d_ar = diff_source_contracts("src/C113/AssumeReq.tt", ar_o, rao, "src/C113/AssumeReq.tt", ar_n, ran, opts)?
+        assert !d_ar.approved
+
+        // 3. Exact inline vs declaration assumption dedup (`review` AND `review:one` both retained!)
+        let ad_src = r#"module C113.AsmDedup
+level L3
+realm shared
+assume review() -> Bool = true
+pub fn f(x: Int) -> Int = assume("review:one") x
+"#
+        let r_ad = verify_source("src/C113/AsmDedup.tt", ad_src, opts)?
+        let lf_ad = build_lockfile_from_source("src/C113/AsmDedup.tt", ad_src, r_ad)
+        assert lf_ad.modules[0u64].assumes.len() == 2u64
+
+        // 4. Multiline single-expression `fn` in `mutate.blood`!
+        let ml_src = "module C113.MultiFn\nlevel L3\nrealm shared\npub fn weak(x: Int)\n  -> Array(Int) = if x > 0 { [1] } else { [2] }\n"
+        let ml_muts = generate_source_mutants(ml_src, 20u64)
+        assert ml_muts.len() >= 1u64
+
+        // 5. `ite` in `is_known_exact_ty_owner`: `Row { items: (if b { r } else { q }).items }` MUST prove `Proved`!
+        let ite_src = r#"module C113.IteOwner
+level L3
+realm shared
+pub domain Small = Int in 0..=10
+pub struct Row { items: Array(Small) }
+pub fn pick(b: Bool, r: Row, q: Row) -> Row
+= Row { items: (if b { r } else { q }).items }
+"#
+        let r_io = verify_source("src/C113/IteOwner.tt", ite_src, opts)?
+        assert r_io.functions.len() == 1u64
+        assert r_io.all_proved
     }
 }

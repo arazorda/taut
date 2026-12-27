@@ -1276,7 +1276,7 @@ async function main(): Promise<void> {
 
       const mr = verifyOne(
         "c111_mach",
-        `module C111.MachNar\nlevel L3\nrealm shared\npub domain Small = Int in 0..=10\npub type Msg = | Go\npub export machine M {\n  state: Small,\n  msg: Msg,\n  cmd: Int,\n  init: (20, []),\n  update: fn(s: Small, m: Msg) => (s, []),\n}\n`,
+        `module C111.MachNar\nlevel L3\nrealm shared\npub domain Small = Int in 0..=10\npub type Msg = | Go\nfn empty() -> Array(Int) = []\npub export machine M {\n  state: Small,\n  msg: Msg,\n  cmd: Int,\n  init: (20, empty()),\n  update: fn(s: Small, m: Msg) => (s, empty()),\n}\n`,
         "C111/MachNar.tt",
       );
       assert(mr.status !== 0, `machine init out-of-range Small must fail: ${mr.stdout}`);
@@ -1367,6 +1367,44 @@ async function main(): Promise<void> {
     });
 
     sectionMs.commit112 = Math.round(performance.now() - s10);
+
+    // -----------------------------------------------------------------------
+    // 11. Commit 113 Final 5 Tiny Surgical Fixes
+    // -----------------------------------------------------------------------
+    const s11 = performance.now();
+
+    check("c113/record-cache-canonical-and-ite-owner-must-prove", () => {
+      const r = verifyOne(
+        "c113_rec_ite",
+        `module C113.RecIte\nlevel L3\nrealm shared\nimport Core.Array\npub domain Small = Int in 0..=10\npub struct RS { r: { a: Array(Small) } }\npub struct Row { items: Array(Small) }\npub fn pass_rec(r: { a: Array(Small) }) -> { a: Array(Small) } = r\npub fn wrap_rec(xs: Array(Small)) -> { a: Array(Small) } = { a: xs }\npub fn empty_rec() -> { a: Array(Small) } = { a: [] }\npub fn lit_rec(x: Small) -> { a: Array(Small) } = { a: [x] }\npub fn wrap_rec2(xs: Array(Array(Small))) -> { a: Array(Array(Small)) } = { a: xs }\npub fn wrap_rs(xs: Array(Small)) -> RS = RS { r: { a: xs } }\npub fn ite_row(b: Bool, r: Row, q: Row) -> Row = Row { items: (if b { r } else { q }).items }\npub fn bad_rec_nest(x: Small) -> { a: Array(Array(Small)) } = {\n  let r = { a: [[x + 1]] }\n  r\n}\n`,
+        "C113/RecIte.tt",
+      );
+      const j = parseJson<ProjectVerifyJson>(r, "c113/rec-ite");
+      assert(j.modules.length === 1, `c113/rec-ite load failed: ${r.stdout}`);
+      for (const fn of ["pass_rec", "wrap_rec", "empty_rec", "lit_rec", "wrap_rec2", "wrap_rs", "ite_row"]) {
+        assert(findFn(j, fn)?.status === "Proved", `${fn} must prove Proved: ${r.stdout}`);
+      }
+      assert(findFn(j, "bad_rec_nest")?.status !== "Proved", `bad_rec_nest must NOT prove: ${r.stdout}`);
+    });
+
+    check("c113/assume-req-ens-helper-deps-and-multiline-mutate", () => {
+      const asB = writeProj(join(work, "c113_as_b"), {
+        "src/A.tt": `module A\nlevel L3\nrealm shared\npub domain Small = Int in 0..=10\nspec fn helper(x: Small) -> Bool = x >= 0\npub assume pos(x: Small) -> Bool\n  requires helper(x: x)\n= x >= 0\n`,
+      });
+      const asH = writeProj(join(work, "c113_as_h"), {
+        "src/A.tt": `module A\nlevel L3\nrealm shared\npub domain Small = Int in 0..=10\nspec fn helper(x: Small) -> Bool = x > 5\npub assume pos(x: Small) -> Bool\n  requires helper(x: x)\n= x >= 0\n`,
+      });
+      assert(runBin(binPath, ["audit", "--diff", asB, "--z3", "--json", asH]).status === 1, "TopDecl.Assume requires helper edit must be BLOCKED");
+
+      const mProj = writeProj(join(work, "c113_mut_ml"), {
+        "src/MM.tt": `module MM\nlevel L3\nrealm shared\npub fn weak(x: Int)\n  -> Array(Int) = if x > 0 { [1] } else { [2] }\n`,
+      });
+      const mr = runBin(binPath, ["mutate-spec", "--json", mProj]);
+      const mj = parseJson<MutateJson>(mr, "c113/mut-ml");
+      assert(mr.status === 1 && mj.total >= 1 && mj.survived >= 1, `multiline single-expr weak fn must be mutated: ${mr.stdout}`);
+    });
+
+    sectionMs.commit113 = Math.round(performance.now() - s11);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
