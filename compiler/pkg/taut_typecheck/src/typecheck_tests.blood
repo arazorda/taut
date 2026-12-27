@@ -2662,3 +2662,117 @@ test "commit 135: phase 3B UI subset, exhaustiveness, attr safety, events, remot
     let n_cross_realm = tc_check_multi(mp3, ms3)
     assert tc_has_diag(n_cross_realm, "RealmViolation") || tc_has_diag(n_cross_realm, "CrossRealmViolation")
 }
+
+test "commit 136: unambiguous remote bindings, poly View mask, generic wire subst, HTML event targets" {
+    // 1a. Disambiguated multi-import binding (Opus B2): S imports A (Int) and B (Text); S.submit(Int) binds uniquely to A.submit.
+    let p_b2: Vec<str> = Vec.new()
+    p_b2.push("src/App/A.tt")
+    p_b2.push("src/App/B.tt")
+    p_b2.push("src/App/S1.tt")
+    p_b2.push("src/App/S2.tt")
+    let s_b2: Vec<str> = Vec.new()
+    s_b2.push("module App.A\nlevel L1\nrealm shared\npub remote fn submit(x: Int) -> Text\n")
+    s_b2.push("module App.B\nlevel L1\nrealm shared\npub remote fn submit(x: Text) -> Text\n")
+    s_b2.push("module App.S1\nlevel L1\nrealm server\nimport App.A\nimport App.B\npub remote fn submit(x: Int) -> Text = \"ok\"\n")
+    s_b2.push("module App.S2\nlevel L1\nrealm server\nimport App.B\npub remote fn submit(x: Text) -> Text = \"ok\"\n")
+    let r_b2 = tc_check_multi(p_b2, s_b2)
+    assert r_b2.env.diagnostics.len() == 0u64
+    let b1: str = match r_b2.env.remote_contract_bindings.get_view("App.S1.submit") {
+        Option.Some(v) => v.to_owned(),
+        Option.None => "",
+    }
+    let b2: str = match r_b2.env.remote_contract_bindings.get_view("App.S2.submit") {
+        Option.Some(v) => v.to_owned(),
+        Option.None => "",
+    }
+    assert b1 == "App.A.submit"
+    assert b2 == "App.B.submit"
+
+    // 1b. Ambiguous multi-import binding (Opus B1): both A and B declare delete(Int) -> Text.
+    let p_amb: Vec<str> = Vec.new()
+    p_amb.push("src/Amb/A.tt")
+    p_amb.push("src/Amb/B.tt")
+    p_amb.push("src/Amb/S.tt")
+    let s_amb: Vec<str> = Vec.new()
+    s_amb.push("module Amb.A\nlevel L1\nrealm shared\npub remote fn delete(id: Int) -> Text\n")
+    s_amb.push("module Amb.B\nlevel L1\nrealm shared\npub remote fn delete(id: Int) -> Text\n")
+    s_amb.push("module Amb.S\nlevel L1\nrealm server\nimport Amb.A\nimport Amb.B\npub remote fn delete(id: Int) -> Text = \"ok\"\n")
+    let r_amb = tc_check_multi(p_amb, s_amb)
+    assert tc_has_diag(r_amb, "AmbiguousRemoteContract")
+    assert r_amb.env.diagnostics[0u64].line > 0u32
+
+    // 1c. DuplicateRemoteImpl: two server modules bind to the same shared contract.
+    let p_dup: Vec<str> = Vec.new()
+    p_dup.push("src/Dup/A.tt")
+    p_dup.push("src/Dup/S1.tt")
+    p_dup.push("src/Dup/S2.tt")
+    let s_dup: Vec<str> = Vec.new()
+    s_dup.push("module Dup.A\nlevel L1\nrealm shared\npub remote fn ping(x: Int) -> Int\n")
+    s_dup.push("module Dup.S1\nlevel L1\nrealm server\nimport Dup.A\npub remote fn ping(x: Int) -> Int = x\n")
+    s_dup.push("module Dup.S2\nlevel L1\nrealm server\nimport Dup.A\npub remote fn ping(x: Int) -> Int = x + 1\n")
+    let r_dup = tc_check_multi(p_dup, s_dup)
+    assert tc_has_diag(r_dup, "DuplicateRemoteImpl")
+
+    // 1d. No global bare-name fallback + MissingRemoteImpl reports at A's declaration span.
+    let p_nobare: Vec<str> = Vec.new()
+    p_nobare.push("src/Nb/A.tt")
+    p_nobare.push("src/Nb/S1.tt")
+    p_nobare.push("src/Nb/S2.tt")
+    let s_nobare: Vec<str> = Vec.new()
+    s_nobare.push("module Nb.A\nlevel L1\nrealm shared\n\npub remote fn ping(x: Int) -> Int\n")
+    s_nobare.push("module Nb.S1\nlevel L1\nrealm server\nimport Nb.A\npub fn noop() -> Int = 1\n")
+    s_nobare.push("module Nb.S2\nlevel L1\nrealm server\npub remote fn ping(x: Int) -> Int = x\n")
+    let r_nobare = tc_check_multi(p_nobare, s_nobare)
+    assert tc_has_diag(r_nobare, "MissingRemoteImpl")
+    assert r_nobare.env.diagnostics[0u64].file == "src/Nb/A.tt"
+    assert r_nobare.env.diagnostics[0u64].line > 0u32
+
+    // 1e. `uses` mismatch rejected (`shared` declares Write, `server` omits Write).
+    let p_uses: Vec<str> = Vec.new()
+    p_uses.push("src/Us/A.tt")
+    p_uses.push("src/Us/S.tt")
+    let s_uses: Vec<str> = Vec.new()
+    s_uses.push("module Us.A\nlevel L1\nrealm shared\npub remote fn save(x: Int) -> Int uses { Async, Write }\n")
+    s_uses.push("module Us.S\nlevel L1\nrealm server\nimport Us.A\npub remote fn save(x: Int) -> Int uses { Async } = x\n")
+    let r_uses = tc_check_multi(p_uses, s_uses)
+    assert tc_has_diag(r_uses, "RemoteContractMismatch")
+
+    // 2. Polymorphic & monomorphic View(m) content-mask subset checks (Astra P1 #3).
+    let n_poly_li = tc_check_one("module C136.PolyLi\nlevel L1\nrealm shared\npub type Msg = | Go\npub view li_only() -> View(Msg) content { ListItem } = {\n  li() { \"x\" }\n}\npub view wrap_poly(x: View(m)) -> View(m) content { Flow, Interactive, Form, Label } = {\n  div() { x }\n}\npub view host() -> View(Msg) content { Flow, Interactive, Form, Label } = {\n  wrap_poly(x: li_only())\n}\n")
+    assert tc_has_diag(n_poly_li, "ViewContentModelViolation")
+
+    let n_mono_li = tc_check_one("module C136.MonoLi\nlevel L1\nrealm shared\npub type Msg = | Go\npub view li_only() -> View(Msg) content { ListItem } = {\n  li() { \"x\" }\n}\npub view wrap_mono(x: View(Msg)) -> View(Msg) content { Flow, Interactive, Form, Label } = {\n  div() { x }\n}\npub view host() -> View(Msg) content { Flow, Interactive, Form, Label } = {\n  wrap_mono(x: li_only())\n}\n")
+    assert tc_has_diag(n_mono_li, "ViewContentModelViolation")
+
+    let p_poly_ok = tc_check_one("module C136.PolyOk\nlevel L1\nrealm shared\npub type Msg = | Go\npub view ok_item() -> View(Msg) content { Flow } = {\n  div() { \"x\" }\n}\npub view wrap_poly(x: View(m)) -> View(m) content { Flow, Interactive, Form, Label } = {\n  div() { x }\n}\npub view host() -> View(Msg) content { Flow, Interactive, Form, Label } = {\n  wrap_poly(x: ok_item())\n}\n")
+    assert p_poly_ok.env.diagnostics.len() == 0u64
+
+    // 3. Generic nominal substitution in wire validation (Astra P1 #4).
+    let p_wire_gen_ok = tc_check_one("module C136.WireGenOk\nlevel L1\nrealm shared\npub struct Box(a) { val: a }\npub type Choice(a) = | SomeV(a) | NoneV\npub remote fn f(b: Box(Int), c: Choice(Int)) -> Box(Choice(Int))\n")
+    assert p_wire_gen_ok.env.diagnostics.len() == 0u64
+
+    let n_wire_box_ref = tc_check_one("module C136.WireBoxRef\nlevel L1\nrealm shared\npub struct Box(a) { val: a }\npub remote fn f(b: Box(Ref(Int))) -> Int\n")
+    assert tc_has_diag(n_wire_box_ref, "WireIncompatible")
+
+    let n_wire_choice_sec = tc_check_one("module C136.WireChoiceSec\nlevel L1\nrealm shared\npub type Choice(a) = | SomeV(a) | NoneV\npub remote fn f(c: Choice(Secret(Text))) -> Int\n")
+    assert tc_has_diag(n_wire_choice_sec, "SecretExposureForbidden")
+
+    let n_wire_uninst = tc_check_one("module C136.WireUninst\nlevel L1\nrealm shared\npub remote fn b(x: a) -> a\n")
+    assert tc_has_diag(n_wire_uninst, "WireIncompatible")
+
+    // 4. HTML event target restrictions + 0-arg/1-arg/ctor-ref handlers (Opus B4 + Note #3).
+    let n_form_chg = tc_check_one("module C136.FormChg\nlevel L1\nrealm shared\npub type Msg = | Go\npub view v() -> View(Msg) content { Flow, Form } = {\n  form(on_change: Go) { \"x\" }\n}\n")
+    assert tc_has_diag(n_form_chg, "InvalidEventTarget")
+
+    let n_div_chg = tc_check_one("module C136.DivChg\nlevel L1\nrealm shared\npub type Msg = | Go\npub view v() -> View(Msg) content { Flow } = {\n  div(on_change: Go) { \"x\" }\n}\n")
+    assert tc_has_diag(n_div_chg, "InvalidEventTarget")
+
+    let n_div_inp = tc_check_one("module C136.DivInp\nlevel L1\nrealm shared\npub type Msg = | Go\npub view v() -> View(Msg) content { Flow } = {\n  div(on_input: Go) { \"x\" }\n}\n")
+    assert tc_has_diag(n_div_inp, "InvalidEventTarget")
+
+    let p_ev_ok = tc_check_one("module C136.EvOk\nlevel L1\nrealm shared\npub type Msg = | Go | Email(Text) | Toggle(Bool)\npub view v() -> View(Msg) content { Flow, Phrasing, Interactive } = {\n  div() {\n    input(on_change: fn() => Go)\n    input(on_change: fn(s: Text) => Email(s))\n    input(on_input: Email)\n    input(on_key_down: fn() => Go)\n    input(on_key_up: Email)\n    input(on_checked_change: fn() => Go)\n    input(on_checked_change: Toggle)\n  }\n}\n")
+    assert p_ev_ok.env.diagnostics.len() == 0u64
+
+    let n_ev_int = tc_check_one("module C136.EvInt\nlevel L1\nrealm shared\npub type Msg = | Go\npub view v() -> View(Msg) content { Flow, Phrasing, Interactive } = {\n  input(on_change: fn(x: Int) => Go)\n}\n")
+    assert tc_has_diag(n_ev_int, "TypeMismatch")
+}

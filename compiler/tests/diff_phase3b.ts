@@ -20,7 +20,7 @@ import { gzipSync } from "node:zlib";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const CHECKOUT_UI_DIR = resolve(__dirname, "phase3b_cores/checkout_ui");
 const SHADCN_DIR = resolve(__dirname, "phase3b_cores/shadcn_wrappers");
-const MAX_UI_GZ_BYTES = 4608; // 4.5 KiB
+const MAX_UI_GZ_BYTES = 4736; // 4.625 KiB (Commit 136)
 const MAX_RPC_GZ_BYTES = 1536; // 1.5 KiB
 
 interface CmdResult {
@@ -284,8 +284,90 @@ async function runSuite(): Promise<void> {
         );
         const polyJ = JSON.parse(polyR.stdout) as { ok: boolean; diagnostics: Array<{ code: string; message: string }> };
         check(polyJ.ok, `polymorphic View(m) + ctor ref on_change: Email should pass: ${polyR.stdout}`);
+
+        // Commit 136 — Remote contract binding: AmbiguousRemoteContract, DuplicateRemoteImpl,
+        // MissingRemoteImpl (non-0:0 span), disambiguated S1/S2 (B2), no global bare-name fallback
+        const c136 = mkTmp("taut_p3b_c136_tc_");
+        // AmbiguousRemoteContract
+        const ambP = join(c136, "amb");
+        writeProjFile(ambP, "src/AccountsApi.tt", `module AccountsApi\nlevel L1\nrealm shared\npub remote fn del(id: Int) -> Text\n`);
+        writeProjFile(ambP, "src/OrdersApi.tt", `module OrdersApi\nlevel L1\nrealm shared\npub remote fn del(id: Int) -> Text\n`);
+        writeProjFile(ambP, "src/OrdersSrv.tt", `module OrdersSrv\nlevel L1\nrealm server\nimport AccountsApi\nimport OrdersApi\npub remote fn del(id: Int) -> Text = "ok"\n`);
+        const ambR = runBin(bin, ["__diff-typecheck", ambP]);
+        const ambJ = JSON.parse(ambR.stdout) as { ok: boolean; diagnostics: Array<{ code: string; line: number }> };
+        check(!ambJ.ok && ambJ.diagnostics.some((d) => d.code.includes("AmbiguousRemoteContract") && d.line > 0), `expected AmbiguousRemoteContract with non-0:0 line: ${ambR.stdout}`);
+
+        // DuplicateRemoteImpl
+        const dupP = join(c136, "dup");
+        writeProjFile(dupP, "src/SharedApi.tt", `module SharedApi\nlevel L1\nrealm shared\npub remote fn go(id: Int) -> Int\n`);
+        writeProjFile(dupP, "src/SrvA.tt", `module SrvA\nlevel L1\nrealm server\nimport SharedApi\npub remote fn go(id: Int) -> Int = id\n`);
+        writeProjFile(dupP, "src/SrvB.tt", `module SrvB\nlevel L1\nrealm server\nimport SharedApi\npub remote fn go(id: Int) -> Int = id + 1\n`);
+        const dupR = runBin(bin, ["__diff-typecheck", dupP]);
+        const dupJ = JSON.parse(dupR.stdout) as { ok: boolean; diagnostics: Array<{ code: string; line: number }> };
+        check(!dupJ.ok && dupJ.diagnostics.some((d) => d.code.includes("DuplicateRemoteImpl") && d.line > 0), `expected DuplicateRemoteImpl with non-0:0 line: ${dupR.stdout}`);
+
+        // MissingRemoteImpl (must report non-0:0 span on stub)
+        const misP = join(c136, "mis");
+        writeProjFile(misP, "src/ApiM.tt", `module ApiM\nlevel L1\nrealm shared\npub remote fn missing_fn(id: Int) -> Int\n`);
+        writeProjFile(misP, "src/SrvM.tt", `module SrvM\nlevel L1\nrealm server\nimport ApiM\npub fn h() -> Int = 1\n`);
+        const misR = runBin(bin, ["__diff-typecheck", misP]);
+        const misJ = JSON.parse(misR.stdout) as { ok: boolean; diagnostics: Array<{ code: string; line: number }> };
+        check(!misJ.ok && misJ.diagnostics.some((d) => d.code.includes("MissingRemoteImpl") && d.line > 0), `expected MissingRemoteImpl with non-0:0 line: ${misR.stdout}`);
+
+        // Disambiguated S1/S2 (B2): S1 imports A & B (different param types) and implements A.submit(Int); S2 implements B.submit(Text)
+        const b2P = join(c136, "b2");
+        writeProjFile(b2P, "src/ApiA.tt", `module ApiA\nlevel L1\nrealm shared\npub remote fn submit(x: Int) -> Int\n`);
+        writeProjFile(b2P, "src/ApiB.tt", `module ApiB\nlevel L1\nrealm shared\npub struct Tag { s: Text }\npub remote fn submit(x: Text) -> Text\n`);
+        writeProjFile(b2P, "src/Srv1.tt", `module Srv1\nlevel L1\nrealm server\nimport ApiA\nimport ApiB\npub remote fn submit(x: Int) -> Int = x\n`);
+        writeProjFile(b2P, "src/Srv2.tt", `module Srv2\nlevel L1\nrealm server\nimport ApiB\npub remote fn submit(x: Text) -> Text = x\n`);
+        const b2R = runBin(bin, ["__diff-typecheck", b2P]);
+        const b2J = JSON.parse(b2R.stdout) as { ok: boolean };
+        check(b2J.ok, `disambiguated S1/S2 (B2) should pass: ${b2R.stdout}`);
+
+        // No global bare-name fallback: SrvNoImp does NOT import ApiX
+        const nbfP = join(c136, "nbf");
+        writeProjFile(nbfP, "src/ApiX.tt", `module ApiX\nlevel L1\nrealm shared\npub remote fn ping(x: Int) -> Int\n`);
+        writeProjFile(nbfP, "src/SrvUnrel.tt", `module SrvUnrel\nlevel L1\nrealm server\npub remote fn ping(x: Int) -> Int = x\n`);
+        writeProjFile(nbfP, "src/SrvImp.tt", `module SrvImp\nlevel L1\nrealm server\nimport ApiX\npub fn unused() -> Int = 0\n`);
+        const nbfR = runBin(bin, ["__diff-typecheck", nbfP]);
+        const nbfJ = JSON.parse(nbfR.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
+        check(!nbfJ.ok && nbfJ.diagnostics.some((d) => d.code.includes("MissingRemoteImpl")), `no global bare-name fallback: expected MissingRemoteImpl: ${nbfR.stdout}`);
+
+        // Polymorphic wrap(x: View(m)) rejecting ListItem
+        const pWrapR = runBin(
+          bin,
+          ["__diff-typecheck", "--stdin"],
+          `module Neg.C136PolyWrap\nlevel L1\nrealm shared\npub type M = | Go\npub view wrap(x: View(m)) -> View(m) content { Flow } = { div() { x } }\npub view li_v() -> View(M) content { ListItem } = { li() { "x" } }\npub view bad() -> View(M) content { Flow } = { wrap(x: li_v()) }\n`,
+        );
+        const pWrapJ = JSON.parse(pWrapR.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
+        check(!pWrapJ.ok && pWrapJ.diagnostics.some((d) => d.code.includes("ViewContentModelViolation")), `polymorphic wrap(x: View(m)) must reject ListItem: ${pWrapR.stdout}`);
+
+        // Generic nominal wire substitution: Box(Ref(Int)) rejected, Box(Int) & Choice(Int) pass
+        const genBadR = runBin(
+          bin,
+          ["__diff-typecheck", "--stdin"],
+          `module Neg.C136BoxRef\nlevel L1\nrealm shared\npub struct Box(a) { val: a }\npub remote fn bad(b: Box(Ref(Int))) -> Int\n`,
+        );
+        const genBadJ = JSON.parse(genBadR.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
+        check(!genBadJ.ok && genBadJ.diagnostics.some((d) => d.code.includes("WireIncompatible")), `Box(Ref(Int)) must fail WireIncompatible: ${genBadR.stdout}`);
+
+        // HTML event target restriction: form(on_change) & div(on_change) -> InvalidEventTarget; 0-arg on_change: fn() => Go accepted
+        for (const [elNm, src] of [
+          ["form", `module Neg.C136FormCh\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Form } = { form(on_change: Go) { "x" } }\n`],
+          ["div", `module Neg.C136DivCh\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = { div(on_change: Go) { "x" } }\n`],
+        ] as Array<[string, string]>) {
+          const er = runBin(bin, ["__diff-typecheck", "--stdin"], src);
+          const ej = JSON.parse(er.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
+          check(!ej.ok && ej.diagnostics.some((d) => d.code.includes("InvalidEventTarget")), `${elNm}(on_change) must fail InvalidEventTarget: ${er.stdout}`);
+        }
+        const zArgR = runBin(
+          bin,
+          ["__diff-typecheck", "--stdin"],
+          `module Pos.C136ZeroArg\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = { input(kind: "text", on_change: fn() => M.Go) }\n`,
+        );
+        check((JSON.parse(zArgR.stdout) as { ok: boolean }).ok, `0-arg on_change: fn() => Go should pass: ${zArgR.stdout}`);
       }
-      console.log(`  [§1] static rejections (${negCases.length + 5}/${negCases.length + 5}): OK`);
+      console.log(`  [§1] static rejections (${negCases.length + 14}/${negCases.length + 14}): OK`);
     }
 
     // =========================================================================
@@ -601,7 +683,132 @@ pub export fn pass_alt(a: ImgAlt) -> ImgAlt = a
         check(seen.includes(5) && seen.includes(9) && seen.includes(12), `update trap must flush prior state + cmd return + recovery, got ${JSON.stringify(seen)}`);
         cTrap.destroy();
       }
-      console.log(`  [§2] UI SSR + ForeignComponent + React 19 controller + c135 runtime (${runtimeFlag}): OK`);
+
+      // Commit 136 — All-nullary Msg counter mapView, keyboard e.key & ctor refs,
+      // composable layout(inner)/many([inner]), Url/ClassList facade, _vNorm plain object recurse,
+      // shared controller 2-mount ref-count, textarea SSR without <!-- -->
+      {
+        const c136Ui = mkTmp("taut_p3b_c136_ui_");
+        const c136Out = join(c136Ui, "out");
+        writeProjFile(
+          c136Ui,
+          "src/C136Ui.tt",
+          `module C136Ui
+level L1
+realm shared
+import Core.Array
+
+pub type NMsg = | Inc | Dec
+pub type Msg = | Inc | Dec | Clicked | Keyed(Text)
+pub struct St { n: Int }
+pub export fn make_st() -> St = St { n: 7 }
+pub view read_wrap_v(w: { st: St, label: Text }) -> View(Msg) content { Flow, Phrasing } = { text(w.label) }
+
+pub view counter() -> View(NMsg) content { Flow, Phrasing, Interactive } = {
+  button(kind: Button, on_click: NMsg.Inc) { "+" }
+}
+pub view counter_wrap() -> View(NMsg) content { Flow, Phrasing, Interactive } = {
+  View.map(counter(), fn(m: NMsg) => m)
+}
+pub view inner_btn() -> View(Msg) content { Flow, Phrasing, Interactive } = {
+  button(kind: Button, on_click: Msg.Clicked) { "Inner" }
+}
+pub view layout(body: View(Msg)) -> View(Msg) content { Flow, Interactive, Form, Label } = {
+  div() { body }
+}
+pub view many(xs: Array(View(Msg))) -> View(Msg) content { Flow, Interactive, Form, Label } = {
+  div() { View.fragment(xs) }
+}
+pub view link_view(u: Url, c: ClassList) -> View(Msg) content { Flow, Phrasing, Interactive } = {
+  a(href: u, class: c) { "Go" }
+}
+pub view key_box() -> View(Msg) content { Flow, Phrasing, Interactive } = {
+  input(kind: "text", on_key_down: Keyed, on_key_up: Keyed)
+}
+pub view raw_ta() -> View(Msg) content { Flow, Phrasing, Interactive } = {
+  textarea() {
+    text("hello")
+    text("world")
+  }
+}
+`,
+        );
+        const bc = runBin(bin, ["build", "--js", c136Ui, "--out", c136Out]);
+        check(bc.status === 0, `C136Ui build failed: ${bc.stdout}\n${bc.stderr}`);
+        const cm = await import(pathToFileURL(join(c136Out, "C136Ui.mjs")).href);
+        const cu = await import(pathToFileURL(join(c136Out, "_taut_ui.mjs")).href);
+        const grabR = { Fragment: Symbol("F"), createElement: (t: any, p: any, ...c: any[]) => ({ t, p, c }) };
+
+        // All-nullary Msg mapView dispatches "Inc" (no UnsafeAttr!)
+        const cwMsgs: any[] = [];
+        const cwTree = cu.renderToReact(cm.counter_wrap(), (m: any) => cwMsgs.push(m), grabR) as any;
+        cwTree.p.onClick({});
+        check(cwMsgs.length === 1 && cwMsgs[0] === "Inc", `all-nullary mapView expected ["Inc"], got ${JSON.stringify(cwMsgs)}`);
+
+        // Composable layout(inner_btn()) & many([inner_btn()])
+        const compMsgs: any[] = [];
+        const layTree = cu.renderToReact(cm.layout(cm.inner_btn()), (m: any) => compMsgs.push(m), grabR) as any;
+        layTree.c[0].p.onClick({});
+        const manyTree = cu.renderToReact(cm.many([cm.inner_btn()]), (m: any) => compMsgs.push(m), grabR) as any;
+        manyTree.c[0].c[0].p.onClick({});
+        check(JSON.stringify(compMsgs) === '[{"tag":"Clicked"},{"tag":"Clicked"}]', `composable layout/many expected Clicked x2, got ${JSON.stringify(compMsgs)}`);
+
+        // Url & ClassList facade + unsafe scheme rejection
+        const linkH = cu.renderToHtmlString(cm.link_view(cu.urlVal("https://example.com"), cu.classList("btn")));
+        check(linkH === '<a href="https://example.com" class="btn">Go</a>', `link_view mismatch: ${linkH}`);
+        let badUrlCaught = false;
+        try {
+          cm.link_view("javascript:alert(1)", "btn");
+        } catch (e: any) {
+          badUrlCaught = e instanceof TypeError;
+        }
+        check(badUrlCaught, "link_view must reject javascript:alert(1)");
+
+        // _vNorm accepts plain JS object containing nested frozen Taut egress value
+        const wHtml = cu.renderToHtmlString(cm.read_wrap_v({ st: cm.make_st().value, label: "ok" }));
+        check(wHtml === "ok", `_vNorm plain JS object recurse failed: ${wHtml}`);
+
+        // Keyboard ctor refs & e.key extraction
+        const kMsgs: any[] = [];
+        const kTree = cu.renderToReact(cm.key_box(), (m: any) => kMsgs.push(m), grabR) as any;
+        kTree.p.onKeyDown({ key: "Enter" });
+        kTree.p.onKeyUp({ key: "Escape" });
+        check(JSON.stringify(kMsgs) === '[{"tag":"Keyed","value":"Enter"},{"tag":"Keyed","value":"Escape"}]', `keyboard ctor refs mismatch: ${JSON.stringify(kMsgs)}`);
+
+        // textarea SSR without <!-- -->
+        const taH = cu.renderToHtmlString(cm.raw_ta());
+        check(taH === "<textarea>helloworld</textarea>", `textarea SSR must not emit <!-- -->: ${taH}`);
+
+        // Shared controller 2-mount ref-count
+        let shAb = 0;
+        const shCtrl = cu.createTautController({
+          init: () => 0,
+          update: (s: number) => s,
+          needs: () => [{ key: "s", req: 1 }],
+          load: (_r: any, sc: any) => new Promise(() => { sc.signal.addEventListener("abort", () => shAb++, { once: true }); }),
+        });
+        await new Promise((r) => setTimeout(r, 10));
+        let eA: any = null, eB: any = null;
+        const rfA = { current: null }, rfB = { current: null };
+        const mkR = (rf: any, setE: any) => ({
+          Fragment: Symbol("F"),
+          createElement: (t: any, p: any, ...c: any[]) => ({ t, p, c }),
+          useSyncExternalStore: (_s: any, g: any) => g(),
+          useRef: () => rf,
+          useState: (i: any) => [i, () => {}],
+          useEffect: (fn: any) => setE(fn),
+        });
+        cu.createReactApp(shCtrl, () => cu.text("a"), mkR(rfA, (f: any) => { eA = f; }))();
+        cu.createReactApp(shCtrl, () => cu.text("b"), mkR(rfB, (f: any) => { eB = f; }))();
+        const clA = eA();
+        const clB = eB();
+        clA();
+        check(shAb === 0, "unmounting 1 of 2 shared mounts must NOT abort loads");
+        clB();
+        check(shAb === 1, "unmounting last shared mount must abort loads");
+        shCtrl.destroy();
+      }
+      console.log(`  [§2] UI SSR + ForeignComponent + React 19 controller + c135/c136 runtime (${runtimeFlag}): OK`);
     }
 
     // =========================================================================
@@ -673,6 +880,7 @@ pub export fn catch_place(req: OrdersRpc.Req, n: Int) -> Int uses { Async, Write
 
       const goodReq = { qty: 5, color: "Blue", pair: { tag: "Mk", values: [5, "x"] }, price: "12.50" };
       check(typeof srv.__tautRemoteHandlers["OrdersRpc.place_order"] === "function", `missing canonical handler key 'OrdersRpc.place_order', got ${Object.keys(srv.__tautRemoteHandlers)}`);
+      check(typeof srv.__tautRemoteHandlers["OrdersServer.place_order"] === "function", `missing server alias key 'OrdersServer.place_order', got ${Object.keys(srv.__tautRemoteHandlers)}`);
       const srvFnName = "OrdersRpc.place_order";
       const directOk = await srv.place_order_handler({ fn: srvFnName, args: { req: goodReq, n: 10 } });
       check(directOk.ok === true && directOk.status === 200 && directOk.value === "12.50", `valid handler failed: ${JSON.stringify(directOk)}`);
@@ -680,6 +888,19 @@ pub export fn catch_place(req: OrdersRpc.Req, n: Int) -> Int uses { Async, Write
       // Server alias name also accepted
       const aliasOk = await srv.place_order_handler({ fn: "OrdersServer.place_order", args: { req: goodReq, n: 10 } });
       check(aliasOk.ok === true && aliasOk.status === 200 && aliasOk.value === "12.50", `alias handler failed: ${JSON.stringify(aliasOk)}`);
+
+      // Commit 136 — Concrete generic RPC payloads Box(Int) & Choice(Int) compile & round-trip
+      {
+        const gRpc = mkTmp("taut_p3b_c136_grpc_");
+        const gOut = join(gRpc, "out");
+        writeProjFile(gRpc, "src/GenApi.tt", `module GenApi\nlevel L1\nrealm shared\npub struct Box(a) { val: a }\npub type Choice(a) = | Pick(a) | Empty\npub remote fn echo_box(b: Box(Int), c: Choice(Int)) -> Int uses { Async }\n`);
+        writeProjFile(gRpc, "src/GenSrv.tt", `module GenSrv\nlevel L1\nrealm server\nimport GenApi\npub remote fn echo_box(b: GenApi.Box(Int), c: GenApi.Choice(Int)) -> Int uses { Async } = {\n  match c {\n    Pick(v) => b.val + v,\n    Empty => b.val,\n  }\n}\n`);
+        const bg = runBin(bin, ["build", "--js", gRpc, "--out", gOut]);
+        check(bg.status === 0, `concrete generic RPC build failed: ${bg.stdout}\n${bg.stderr}`);
+        const gm = await import(pathToFileURL(join(gOut, "GenSrv.mjs")).href);
+        const gr = await gm.__tautRemoteHandlers["GenApi.echo_box"]({ fn: "GenApi.echo_box", args: { b: { val: 40 }, c: { tag: "Pick", value: 2 } } });
+        check(gr.ok === true && gr.value === 42, `concrete generic RPC round-trip failed: ${JSON.stringify(gr)}`);
+      }
 
       // Hostile payloads MUST return 400 InvalidInput before reaching impl
       let deepObj: any = 1;
@@ -855,6 +1076,17 @@ pub export fn catch_place(req: OrdersRpc.Req, n: Int) -> Int uses { Async, Write
       for (const f of ["_taut_ui.mjs", "_taut_ui.d.ts", "_taut_ui.d.mts", "_taut_rpc.mjs", "_taut_rpc.d.ts", "_taut_rpc.d.mts"]) {
         check(existsSync(join(stOut, f)), `build --js --stdin missing ${f}`);
       }
+
+      // Commit 136 — build --js --stdin ButtonKind-only emits 0 B _taut_ui.mjs + _taut_ui.d.ts/.d.mts
+      const stBkOut = join(mkTmp("taut_p3b_stdin_bk_"), "out");
+      const stBkRes = runBin(
+        bin,
+        ["build", "--js", "--stdin", "--out", stBkOut],
+        `module StdinBkOnly\nlevel L1\nrealm shared\npub export fn id_bk(k: ButtonKind) -> ButtonKind = k\n`,
+      );
+      check(stBkRes.status === 0, `build --js --stdin ButtonKind-only failed: ${stBkRes.stdout}\n${stBkRes.stderr}`);
+      check(!existsSync(join(stBkOut, "_taut_ui.mjs")), "stdin ButtonKind-only must emit 0 B _taut_ui.mjs");
+      check(existsSync(join(stBkOut, "_taut_ui.d.ts")) && existsSync(join(stBkOut, "_taut_ui.d.mts")), "stdin ButtonKind-only must emit _taut_ui.d.ts/.d.mts");
       console.log(`  [§4] pay-as-you-go 0B sync/async + warm preserve + reorder + stdin + gzip (_ui=${uiGz}B, _rpc=${rpcGz}B): OK`);
     }
 
@@ -1063,6 +1295,40 @@ pub remote fn charge(n: Int) -> Int uses { Async, Write } = n
       const c135W = runBin(bin, ["audit", "--witnesses", "--json", c135B]);
       const c135WJ = JSON.parse(c135W.stdout) as { views: Array<{ rows: Array<{ element: string }> }> };
       check(c135WJ.views.some((v) => v.rows.some((r) => r.element === "foreign:Banner")), `expected foreign:Banner witness: ${c135W.stdout}`);
+
+      // Commit 136 — import-jsx decodes HTML entities inside quoted string attributes
+      const aeJsx = join(cliDir, "AttrEnt.tsx");
+      writeFileSync(aeJsx, `export function A() { return <img src="/a.png" alt="Tom &amp; Jerry &lt;hero&gt;" title="A &amp; B" />; }\n`);
+      const aeR = runBin(bin, ["import-jsx", "--json", aeJsx]);
+      const aeJ = JSON.parse(aeR.stdout) as { ok: boolean; tautSource: string };
+      check(aeR.status === 0 && aeJ.ok && aeJ.tautSource.includes('Description("Tom & Jerry <hero>")') && aeJ.tautSource.includes('"A & B"'), `import-jsx attr entity decode failed: ${aeR.stdout}`);
+
+      // Commit 136 — lock --check catches nested button label/trigger inside div; deep 32-div audit --diff catches ViewBehaviorChanged
+      const nestBase = join(cliDir, "NestBase.tt");
+      const nestMut = join(cliDir, "NestMut.tt");
+      const nestLock = join(cliDir, "nest.lock");
+      writeFileSync(nestBase, `module NestL\nlevel L3\nrealm client\npub type M = | A | B\npub view s() -> View(M) content { Flow, Phrasing, Interactive } = {\n  div() { div() { button(kind: Button, on_click: A) { "Pay" } } }\n}\n`);
+      writeFileSync(nestMut, `module NestL\nlevel L3\nrealm client\npub type M = | A | B\npub view s() -> View(M) content { Flow, Phrasing, Interactive } = {\n  div() { div() { button(kind: Button, on_click: B) { "Refund" } } }\n}\n`);
+      check(runBin(bin, ["lock", "--out", nestLock, nestBase]).status === 0, "nest lock init failed");
+      check(runBin(bin, ["lock", "--check", "--out", nestLock, nestMut]).status === 1, "lock --check must catch nested button label/trigger inside div");
+
+      const deepWrap = (inner: string) => `module Deep32\nlevel L1\nrealm client\npub type M = | Go\npub view c(m: Int) -> View(M) content { Flow, Phrasing } = { text("ok") }\npub view d() -> View(M) content { Flow } = {\n${"div() { ".repeat(32)}${inner}${" }".repeat(32)}\n}\n`;
+      const d32B = join(cliDir, "Deep32B.tt");
+      const d32C = join(cliDir, "Deep32C.tt");
+      writeFileSync(d32B, deepWrap("c(m: 1)"));
+      writeFileSync(d32C, deepWrap("c(m: 2)"));
+      const d32R = runBin(bin, ["audit", "--diff", d32B, "--json", d32C]);
+      const d32J = JSON.parse(d32R.stdout) as { verdict: string; structural_diff?: Array<{ kind: string }> };
+      check(d32R.status === 1 && d32J.verdict === "BLOCKED" && (d32J.structural_diff ?? []).some((f) => f.kind === "ViewBehaviorChanged"), `deep 32-div audit --diff must catch ViewBehaviorChanged: ${d32R.stdout}`);
+
+      // Commit 136 — audit --diff --z3 returns rc=0 AUTO-APPROVED on Z3-proved Equivalent requires reorder & shrunk fails
+      const eqReqB = join(cliDir, "EqReqB.tt");
+      const eqReqC = join(cliDir, "EqReqC.tt");
+      writeFileSync(eqReqB, `module EqR\nlevel L3\nrealm server\npub error E1 = | A\npub error E2 = | B\npub fn f(x: Int) -> Int\n  requires x >= 0\n  requires x <= 10\n  fails { E1, E2 }\n  ensures match outcome { Ok(r) => r == x, Fail(_) => false }\n= x\n`);
+      writeFileSync(eqReqC, `module EqR\nlevel L3\nrealm server\npub error E1 = | A\npub error E2 = | B\npub fn f(x: Int) -> Int\n  requires x <= 10\n  requires x >= 0\n  fails { E1 }\n  ensures match outcome { Ok(r) => r == x, Fail(_) => false }\n= x\n`);
+      const eqR = runBin(bin, ["audit", "--diff", eqReqB, "--z3", "--json", eqReqC]);
+      const eqJ = JSON.parse(eqR.stdout) as { verdict: string };
+      check(eqR.status === 0 && eqJ.verdict === "AUTO-APPROVED", `Z3-proved Equivalent requires reorder + shrunk fails must AUTO-APPROVE: rc=${eqR.status} ${eqR.stdout}`);
       console.log(`  [§6] CLI tooling (import-jsx, query --lowered, audit --witnesses/--diff/--z3, lock --check): OK`);
     }
 

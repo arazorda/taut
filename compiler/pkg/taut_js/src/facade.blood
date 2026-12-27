@@ -607,6 +607,7 @@ fn fg_needs_budget(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, depth
             }
         }
         taut_typecheck.TypeKind.Opaque { def, args } => {
+            if def.raw == env.url_def.raw || def.raw == env.class_list_def.raw { return false }
             let i: u32 = 0u32
             while i < args.len {
                 if fg_needs_budget(env, env.pool.id_at(args, i), depth + 1u32) { return true }
@@ -617,6 +618,7 @@ fn fg_needs_budget(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, depth
                 .None => true,
             }
         }
+        taut_typecheck.TypeKind.View { msg, .. } => fg_needs_budget(env, msg, depth + 1u32),
         taut_typecheck.TypeKind.Secret { inner } => fg_needs_budget(env, inner, depth + 1u32),
         taut_typecheck.TypeKind.Adt { .. } => true,
         _ => false,
@@ -750,6 +752,12 @@ fn fg_emit_ingress_call(
             }
         }
         taut_typecheck.TypeKind.Opaque { def, .. } => {
+            if def.raw == env.url_def.raw {
+                return "((_u) => { const _s = (_u && typeof _u === \"object\" && _u._u === 1 && typeof _u.value === \"string\") ? _u.value : typeof _u === \"string\" ? _u : null; if (_s === null || /^(javascript|vbscript):|^data:(?!image\\/(png|jpe?g|gif|webp);base64,)/.test(_s.replace(/[\\0-\\x20\\x7f]+/g, \"\").toLowerCase())) return _bfType(\"Url\", ${secret_js}); return _ui_urlVal(_s); })(${raw_js})"
+            }
+            if def.raw == env.class_list_def.raw {
+                return "((_c) => { const _s = (_c && typeof _c === \"object\" && _c._c === 1 && typeof _c.value === \"string\") ? _c.value : typeof _c === \"string\" ? _c : null; if (_s === null) return _bfType(\"ClassList\", ${secret_js}); return _ui_classList(_s); })(${raw_js})"
+            }
             match env.opaque_by_def.get_view(def.raw) {
                 .Some(oi) => {
                     let op = env.opaques[oi.to_owned().to_u64()]
@@ -799,6 +807,16 @@ fn fg_emit_ingress_call(
         taut_typecheck.TypeKind.Array { elem } => {
             let fn_nm = ensure_array_ingress(mut fg, env, elem, ty)
             "${fn_nm}(${raw_js}, ${depth_js}, ${budget_js}, ${secret_js})"
+        }
+        taut_typecheck.TypeKind.View { msg, .. } => {
+            if fg_view_map_msg_needed(env, msg) {
+                let vn_fn = ensure_fg_vnorm_fn(mut fg)
+                let in_msg = fg_emit_ingress_call(mut fg, env, msg, "${vn_fn}(_wm)", "0", budget_js, "false")
+                let mgd = fg_ingress_fail_guard(env, fg.pool, msg, "_dm")
+                "((_vv) => { if (_vv === null || typeof _vv !== \"object\" || (_vv._k !== \"E\" && _vv._k !== \"T\" && _vv._k !== \"F\" && _vv._k !== \"H\" && _vv._k !== \"X\")) return _bfType(\"View\", ${secret_js}); return _ui_mapView(_vv, (_wm) => { const _dm = ${in_msg}; if (${mgd}) { const _be = _toBndErr(_dm).error; throw Object.assign(new TypeError(_be.message ?? \"Invalid view message\"), { boundaryError: _be }); } return _dm; }); })(${raw_js})"
+            } else {
+                "((_vv) => (_vv !== null && typeof _vv === \"object\" && (_vv._k === \"E\" || _vv._k === \"T\" || _vv._k === \"F\" || _vv._k === \"H\" || _vv._k === \"X\")) ? _vv : _bfType(\"View\", ${secret_js}))(${raw_js})"
+            }
         }
         _ => "_bfType(\"Unsupported\", ${secret_js})",
     }
@@ -1325,6 +1343,12 @@ fn fg_emit_egress_call(
             }
         }
         taut_typecheck.TypeKind.Opaque { def, .. } => {
+            if def.raw == env.url_def.raw {
+                return "((_u) => _u && typeof _u === \"object\" && _u._u === 1 ? _u : _ui_urlVal(String(_u ?? \"\")))(${val_js})"
+            }
+            if def.raw == env.class_list_def.raw {
+                return "((_c) => _c && typeof _c === \"object\" && _c._c === 1 ? _c : _ui_classList(String(_c ?? \"\")))(${val_js})"
+            }
             match env.opaque_by_def.get_view(def.raw) {
                 .Some(oi) => {
                     let op = env.opaques[oi.to_owned().to_u64()]
@@ -1380,6 +1404,15 @@ fn fg_emit_egress_call(
         taut_typecheck.TypeKind.Array { elem } => {
             let fn_nm = ensure_array_egress(mut fg, env, elem, ty)
             "${fn_nm}(${val_js})"
+        }
+        taut_typecheck.TypeKind.View { msg, .. } => {
+            if fg_view_map_msg_needed(env, msg) {
+                let vp_fn = ensure_fg_vplain_fn(mut fg)
+                let eg_msg = fg_emit_egress_call(mut fg, env, msg, "_m")
+                "_ui_mapView(${val_js}, (_m) => ${vp_fn}(${eg_msg}))"
+            } else {
+                val_js.to_owned()
+            }
         }
         _ => val_js.to_owned(),
     }
@@ -3413,27 +3446,11 @@ fn find_shared_remote_contract_qname(
     if mod_idx.to_u64() >= env.modules.len() { return .None }
     let m: view taut_typecheck.ModuleEnv = env.modules[mod_idx.to_u64()]
     if !(m.realm is taut_syntax.Realm.Server) { return .None }
-    let ii: u64 = 0u64
-    while ii < m.imports.len() {
-        let imp_nm: view str = m.imports[ii]
-        let mi: u64 = 0u64
-        while mi < env.modules.len() {
-            let cand: view taut_typecheck.ModuleEnv = env.modules[mi]
-            if cand.name == imp_nm && (cand.realm is taut_syntax.Realm.Shared) {
-                let fi: u64 = 0u64
-                while fi < cand.fn_ids.len() {
-                    let f = env.fns[cand.fn_ids[fi].to_u64()]
-                    if f.is_remote && f.is_remote_stub && f.name == fn_name {
-                        return .Some("${cand.name}.${fn_name}")
-                    }
-                    fi = fi + 1u64
-                }
-            }
-            mi = mi + 1u64
-        }
-        ii = ii + 1u64
+    let key: str = "${m.name}.${fn_name}"
+    match env.remote_contract_bindings.get_view(key) {
+        .Some(bound) => .Some(bound.to_owned()),
+        .None => .None,
     }
-    .None
 }
 
 /// Emits a `remote fn` server handler (`<name>_handler`) directly in `<Mod>.mjs`
@@ -3544,7 +3561,10 @@ pub fn emit_remote_handler_facade(
     }
     ctx.out.push_bytes(hb.view_of())
     pub_exports.push(h_sym.clone())
-    handler_entries.push((primary_name, h_sym))
+    handler_entries.push((primary_name, h_sym.clone()))
+    if has_alias {
+        handler_entries.push((qname, h_sym))
+    }
 }
 
 fn fg_emit_vnorm_fn(fn_name: view str) -> str {
@@ -3553,7 +3573,27 @@ fn fg_emit_vnorm_fn(fn_name: view str) -> str {
     b.push_str("  if (d > 32 || x === null || typeof x !== \"object\") return x;\n")
     b.push_str("  if (Array.isArray(x)) return x.map((y) => ${fn_name}(y, d + 1));\n")
     b.push_str("  const p = Object.getPrototypeOf(x);\n")
-    b.push_str("  if (p === Object.prototype || p === null) return x;\n")
+    b.push_str("  if (p === Object.prototype || p === null) {\n")
+    b.push_str("    if (Object.hasOwn(x, \"__proto__\")) return x;\n")
+    b.push_str("    const keys = Object.keys(x);\n")
+    b.push_str("    let changed = false;\n")
+    b.push_str("    for (let i = 0; i < keys.length; i++) {\n")
+    b.push_str("      const pd = Object.getOwnPropertyDescriptor(x, keys[i]);\n")
+    b.push_str("      if (pd && \"value\" in pd) {\n")
+    b.push_str("        const nv = ${fn_name}(pd.value, d + 1);\n")
+    b.push_str("        if (nv !== pd.value) { changed = true; break; }\n")
+    b.push_str("      }\n")
+    b.push_str("    }\n")
+    b.push_str("    if (!changed) return x;\n")
+    b.push_str("    const o = p === null ? Object.create(null) : {};\n")
+    b.push_str("    for (let i = 0; i < keys.length; i++) {\n")
+    b.push_str("      const k = keys[i];\n")
+    b.push_str("      const pd = Object.getOwnPropertyDescriptor(x, k);\n")
+    b.push_str("      if (pd && \"value\" in pd) o[k] = ${fn_name}(pd.value, d + 1);\n")
+    b.push_str("      else if (pd) Object.defineProperty(o, k, pd);\n")
+    b.push_str("    }\n")
+    b.push_str("    return o;\n")
+    b.push_str("  }\n")
     b.push_str("  if (Object.isFrozen(x) && Object.isFrozen(p)) {\n")
     b.push_str("    const cd = Object.getOwnPropertyDescriptor(p, \"constructor\");\n")
     b.push_str("    if (cd && \"value\" in cd && cd.value === undefined) {\n")
@@ -3571,10 +3611,44 @@ fn fg_emit_vnorm_fn(fn_name: view str) -> str {
     try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" }
 }
 
+fn fg_emit_vplain_fn(fn_name: view str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("function ${fn_name}(x) {\n")
+    b.push_str("  if (x === null || typeof x !== \"object\") return x;\n")
+    b.push_str("  if (Array.isArray(x)) return Object.freeze(x.map(${fn_name}));\n")
+    b.push_str("  const p = Object.getPrototypeOf(x);\n")
+    b.push_str("  if (p === Object.prototype || p === null) return x;\n")
+    b.push_str("  const o = {};\n")
+    b.push_str("  for (const k of Object.keys(x)) {\n")
+    b.push_str("    if (k === \"__proto__\") continue;\n")
+    b.push_str("    o[k] = ${fn_name}(x[k]);\n")
+    b.push_str("  }\n")
+    b.push_str("  return Object.freeze(o);\n")
+    b.push_str("}\n")
+    try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" }
+}
+
+fn ensure_fg_vnorm_fn(mut fg: FacadeGen) -> str {
+    let fn_nm: str = "_vNorm$$${fg.helper_ns}"
+    if !fg.generated_ingress.contains("__vnorm") {
+        fg.generated_ingress.insert("__vnorm")
+        fg.ingress_fns.push(fg_emit_vnorm_fn(fn_nm))
+    }
+    fn_nm
+}
+
+fn ensure_fg_vplain_fn(mut fg: FacadeGen) -> str {
+    let fn_nm: str = "_vPlain$$${fg.helper_ns}"
+    if !fg.generated_egress.contains("__vplain") {
+        fg.generated_egress.insert("__vplain")
+        fg.egress_fns.push(fg_emit_vplain_fn(fn_nm))
+    }
+    fn_nm
+}
+
 fn fg_view_passthrough_param(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool {
     if ty.raw == taut_typecheck.NO_TYPE { return true }
     match env.pool.kind(ty) {
-        taut_typecheck.TypeKind.View { .. } => true,
         taut_typecheck.TypeKind.TypeVar { .. } => true,
         taut_typecheck.TypeKind.Fn { .. } => true,
         taut_typecheck.TypeKind.ErrorTy => true,
@@ -3633,23 +3707,8 @@ pub fn emit_view_facade(
     }
 
     let vb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
-    let vn_fn: str = "_vNorm$$${hns}"
-    let vp_fn: str = "_vPlain$$${hns}"
-    vb.push_str(fg_emit_vnorm_fn(vn_fn))
-    if map_msg {
-        vb.push_str("function ${vp_fn}(x) {\n")
-        vb.push_str("  if (x === null || typeof x !== \"object\") return x;\n")
-        vb.push_str("  if (Array.isArray(x)) return Object.freeze(x.map(${vp_fn}));\n")
-        vb.push_str("  const p = Object.getPrototypeOf(x);\n")
-        vb.push_str("  if (p === Object.prototype || p === null) return x;\n")
-        vb.push_str("  const o = {};\n")
-        vb.push_str("  for (const k of Object.keys(x)) {\n")
-        vb.push_str("    if (k === \"__proto__\") continue;\n")
-        vb.push_str("    o[k] = ${vp_fn}(x[k]);\n")
-        vb.push_str("  }\n")
-        vb.push_str("  return Object.freeze(o);\n")
-        vb.push_str("}\n")
-    }
+    let vn_fn: str = ensure_fg_vnorm_fn(mut fg)
+    let vp_fn: str = if map_msg { ensure_fg_vplain_fn(mut fg) } else { "" }
     vb.push_str("export function ${pub_sym}(")
     pi = 0u64
     while pi < vinfo.param_names.len() {

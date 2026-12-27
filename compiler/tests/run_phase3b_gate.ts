@@ -47,7 +47,7 @@ const OUT_BIN = `/tmp/tautc_phase3b_gate_${process.pid}_${Date.now()}`;
 const MAX_BIN_BYTES = 8 * 1024 * 1024; // 8 MiB
 const MAX_ASYNC_GZ_BYTES = 3584; // 3.5 KiB
 const MAX_COMBINED_GZ_BYTES = 7168; // 7 KiB
-const MAX_UI_GZ_BYTES = 4608; // 4.5 KiB (headroom for Map/Set/srcset/StrictMode safety)
+const MAX_UI_GZ_BYTES = 4736; // 4.625 KiB (headroom for Map/Set/srcset/StrictMode/all-nullary thunk/mount ref-count safety)
 const MAX_RPC_GZ_BYTES = 1536; // 1.5 KiB
 const MAX_WRAPPER_LOC = 30;
 
