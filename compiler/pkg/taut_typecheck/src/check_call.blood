@@ -2933,6 +2933,9 @@ fn check_callback_2(
                         if req_cap == "NonIdempotent" {
                             ctx.retry_saw_non_idempotent = true
                         }
+                        if req_cap == "Async" && !is_async_cb_reason(reason) {
+                            ctx.diag("TypeMismatch", sp, "Synchronous '${reason}' callback cannot use 'Async' (use 'Array.map_seq_async' or 'Array.map_par_async')")
+                        }
                         if !ctx.in_contract && !ctx.has_capability(req_cap) {
                             ctx.diag("MissingCapability", sp, "Callback requires capability '${req_cap}'")
                         }
@@ -7830,8 +7833,10 @@ pub fn check_pipe_call(
     ctx.hint_only = false
     let prev_ni: bool = ctx.retry_saw_non_idempotent
     let prev_lf_outer: bool = ctx.last_expr_fallible
+    let direct_await_p: bool = ctx.in_await_target
     let prev_lam_lhs: bool = ctx.pipe_lhs_is_lambda
     let prev_lam_expr: u32 = ctx.pipe_lhs_expr
+    ctx.in_await_target = false
     ctx.retry_saw_non_idempotent = false
     // Forward `Domain.from_*` base type to ANY pipe LHS expression (blocks, `if`, `match`, parens;
     // matches Phase 0A `typecheck.ts:7587`, `Astra #7`).
@@ -7853,7 +7858,9 @@ pub fn check_pipe_call(
         _ => false,
     }
     ctx.hint_only = pipe_outer_ho
+    ctx.in_await_target = direct_await_p
     let out_p: TypeId = check_pipe_call_rhs_ex(mut ctx, lty, left_saw_ni, left_is_block, right, sp, expected)
+    ctx.in_await_target = false
     ctx.hint_only = false
     ctx.pipe_lhs_is_lambda = prev_lam_lhs
     ctx.pipe_lhs_expr = prev_lam_expr
@@ -7879,6 +7886,8 @@ pub fn check_pipe_call_rhs_ex(
     ctx.hint_only = false
     let direct_try_prop: bool = ctx.in_try_prop
     ctx.in_try_prop = false
+    let direct_await_rhs: bool = ctx.in_await_target
+    ctx.in_await_target = false
     let rkind: taut_syntax.ExprKind = ctx.ast.exprs[right.to_u64()].kind
     match rkind {
         taut_syntax.ExprKind.TryProp { target } => {
@@ -8353,6 +8362,9 @@ pub fn check_pipe_call_rhs_ex(
                                                     let req_cap: view str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(uses, ui) })
                                                     if req_cap == "NonIdempotent" {
                                                         ctx.retry_saw_non_idempotent = true
+                                                    }
+                                                    if req_cap == "Async" {
+                                                        ctx.diag("TypeMismatch", sp, "Synchronous 'Array.map' callback cannot use 'Async' (use 'Array.map_seq_async' or 'Array.map_par_async')")
                                                     }
                                                     if !ctx.in_contract && !ctx.has_capability(req_cap) {
                                                         ctx.diag("MissingCapability", sp, "Array.map callback requires capability '${req_cap}'")
@@ -8875,18 +8887,74 @@ pub fn check_pipe_call_rhs_ex(
                             Option.Some(rq) => {
                                 if rq == "Schedule" || rq == "Core.Schedule" {
                                     let saw_ni: bool = left_saw_ni
+                                    let lhs_unw: u32 = if ctx.pipe_lhs_expr != taut_syntax.NO_ID {
+                                        unwrap_paren_expr(ctx.ast, ctx.pipe_lhs_expr)
+                                    } else {
+                                        taut_syntax.NO_ID
+                                    }
+                                    let (is_lam_pr, lam_has_aw_pr): (bool, bool) = if lhs_unw != taut_syntax.NO_ID {
+                                        match ctx.ast.exprs[lhs_unw.to_u64()].kind {
+                                            taut_syntax.ExprKind.Lambda { body, .. } => (true, expr_contains_await(ctx.ast, body)),
+                                            _ => (false, false),
+                                        }
+                                    } else {
+                                        (false, false)
+                                    }
                                     match ctx.env.pool.kind(lty) {
-                                        TypeKind.Fn { params: _, ret, fails: _, uses, regions: _ } => {
-                                            let ui: u32 = 0u32
-                                            while ui < uses.len {
-                                                let sym_id: u32 = ctx.env.pool.u32_at(uses, ui)
-                                                if ctx.env.interner.resolve(taut_base.Sym { raw: sym_id }) == "NonIdempotent" {
-                                                    saw_ni = true
+                                        TypeKind.Fn { params, ret, fails, uses, regions: _ } => {
+                                            if params.len != 0u32 {
+                                                ctx.diag("ArityMismatch", sp, "Schedule.retry expects a zero-argument function, got ${params.len} parameter(s)")
+                                            }
+                                            let cb_is_async_p: bool = lam_has_aw_pr
+                                            if !is_lam_pr {
+                                                let ui: u32 = 0u32
+                                                while ui < uses.len {
+                                                    let req_cap: view str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(uses, ui) })
+                                                    if req_cap == "NonIdempotent" {
+                                                        saw_ni = true
+                                                    }
+                                                    if req_cap == "Async" {
+                                                        cb_is_async_p = true
+                                                    }
+                                                    if !ctx.in_contract && !ctx.has_capability(req_cap) {
+                                                        ctx.diag("MissingCapability", sp, "Schedule.retry callback requires capability '${req_cap}' in 'uses'")
+                                                    }
+                                                    ui = ui + 1u32
                                                 }
-                                                ui = ui + 1u32
+                                                if fails.len > 0u32 {
+                                                    if ctx.in_contract {
+                                                        ctx.diag("ImpureContractExpr", sp, "Cannot pass fallible callback to Schedule.retry inside a contract clause")
+                                                    } else if !ctx.in_try_catch {
+                                                        let fi_pr: u32 = 0u32
+                                                        while fi_pr < fails.len {
+                                                            match ctx.env.pool.kind(ctx.env.pool.id_at(fails, fi_pr)) {
+                                                                TypeKind.Error { def: edef } => {
+                                                                    if !ctx.is_error_def_in_current_fails(edef) {
+                                                                        let enm: view str = ctx.env.pool.def_name(edef)
+                                                                        ctx.diag("UnhandledFailure", sp, "Schedule.retry callback fails with undeclared error '${enm}'")
+                                                                    }
+                                                                },
+                                                                _ => {},
+                                                            }
+                                                            fi_pr = fi_pr + 1u32
+                                                        }
+                                                    }
+                                                    ctx.last_expr_fallible = true
+                                                }
                                             }
                                             if saw_ni {
                                                 ctx.diag("RetryNonIdempotent", sp, "Schedule.retry cannot retry a NonIdempotent operation (idempotent false)")
+                                            }
+                                            if cb_is_async_p {
+                                                if !ctx.in_contract && !ctx.has_capability("Async") {
+                                                    ctx.diag("MissingCapability", sp, "Calling async 'Schedule.retry' requires capability 'Async' in 'uses'")
+                                                }
+                                                if !direct_await_rhs {
+                                                    ctx.diag("UnhandledAsync", sp, "Call to async 'Schedule.retry' must be awaited with '.await'")
+                                                }
+                                                ctx.last_expr_async = true
+                                            } else {
+                                                ctx.last_expr_async = false
                                             }
                                             return ret
                                         },
@@ -8894,7 +8962,9 @@ pub fn check_pipe_call_rhs_ex(
                                             if saw_ni {
                                                 ctx.diag("RetryNonIdempotent", sp, "Schedule.retry cannot retry a NonIdempotent operation (idempotent false)")
                                             }
-                                            return lty
+                                            let ts_pr: str = format_type(ctx.env.pool, ctx.env.interner, lty)
+                                            ctx.diag("TypeMismatch", sp, "Schedule.retry expects a zero-argument function, got '${ts_pr}'")
+                                            return TY_NEVER
                                         },
                                     }
                                 }

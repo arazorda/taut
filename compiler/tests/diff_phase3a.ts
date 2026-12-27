@@ -147,7 +147,7 @@ async function runSuite(): Promise<void> {
       writeProjFile(
         syncProj,
         "src/Sync/Only.tt",
-        `module Sync.Only\nlevel L1\nrealm shared\npub export fn add(a: Int, b: Int) -> Int = a + b\npub export fn rt_name() -> Text = "_taut_async.mjs"\n`,
+        `module Sync.Only\nlevel L1\nrealm shared\npub export fn add(a: Int, b: Int) -> Int = a + b\npub export fn rt_name() -> Text = "_taut_async.mjs"\npub export fn rt_imp() -> Text = "from './_taut_async.mjs'"\n`,
       );
       const bs1 = runBin(bin, ["build", "--js", syncProj, "--out", syncOut]);
       check(bs1.status === 0, `sync cold build failed: ${bs1.stderr}`);
@@ -197,13 +197,13 @@ async function runSuite(): Promise<void> {
       );
       check(recRes.$then === 777, `id_async_thenable mangled $then expected 777, got ${JSON.stringify(recRes)}`);
 
-      // Strict TypeScript check on emitted .d.ts (including Scope / Task<T> export refs!)
+      // Strict TypeScript check on emitted .d.ts (including Scope / Task<T> in fn, pub error, pub opaque, struct!)
       const dtsProj = mkTmp("taut_p3a_dts_");
       const dtsOut = join(dtsProj, "out");
       writeProjFile(
         dtsProj,
         "src/Dts/Refs.tt",
-        `module Dts.Refs\nlevel L1\nrealm server\npub export fn touch(t: Task(Int), s: Scope) -> Int = 1\n`,
+        `module Dts.Refs\nlevel L1\nrealm server\npub error AsyncErr = | Held(Task(Int)) | InScope(Scope)\npub struct Holder { s: Scope, t: Task(Int), }\npub export fn touch(t: Task(Int), s: Scope) -> Int = 1\n`,
       );
       const bd = runBin(bin, ["build", "--js", "--no-cache", dtsProj, "--out", dtsOut]);
       check(bd.status === 0, `dts build failed: ${bd.stdout}\n${bd.stderr}`);
@@ -281,12 +281,35 @@ foreign fn Mock.evil_handle() -> DbHandle
   uses { Async }
   access read
   idempotent true
+foreign fn Mock.two(a: Int, r: Req) -> Int
+  via Promise
+  uses { Async }
+  access read
+  idempotent true
+  encode Req.schema
+foreign fn Mock.merge(r1: Req, r2: Req) -> Int
+  via Promise
+  uses { Async }
+  access read
+  idempotent true
+  encode Req.schema
 pub export fn call_get_user(id: Int) -> Int uses { Async } = Mock.get_user(id: id).await
 pub export fn call_basename(p: Text) -> Text = Mock.basename(p: p)
 pub export fn call_mutate_req(id: Int) -> Int uses { Async } = {
   let req = Req { id: id }
   let _ = Mock.mutate_req(req: req).await
   req.id
+}
+pub export fn call_two(id: Int) -> Int uses { Async } = {
+  let req = Req { id: id }
+  let _ = Mock.two(a: 1, r: req).await
+  req.id
+}
+pub export fn call_merge(a: Int, b: Int) -> Int uses { Async } = {
+  let r1 = Req { id: a }
+  let r2 = Req { id: b }
+  let _ = Mock.merge(r1: r1, r2: r2).await
+  r1.id + r2.id
 }
 pub export fn call_bad_decode() -> Req uses { Async } = Mock.bad_decode().await
 pub export fn call_evil() -> DbHandle uses { Async } = Mock.evil_handle().await
@@ -308,6 +331,8 @@ export async function mutate_req(req) { try { req.id = 888; } catch {} return { 
 export async function bad_decode() { return { id: "bogus" }; }
 export function basename(p) { return p.split("/").pop(); }
 export function evil_handle() { return evilObj; }
+export async function two(a, r) { try { r.id = 777; } catch {} return a + r.id; }
+export async function merge(r1, r2) { try { r1.id = 666; } catch {} try { r2.id = 777; } catch {} return r1.id + r2.id; }
 `;
       writeFileSync(join(ffiOut, "_internal/mock_ffi.mjs"), mockSrc, "utf8");
       const mockMod = await import(pathToFileURL(join(ffiOut, "_internal/mock_ffi.mjs")).href);
@@ -321,6 +346,12 @@ export function evil_handle() { return evilObj; }
 
       const mr = await ffiMod.call_mutate_req(42);
       check(mr.ok && mr.value === 42, `encode Req.schema must copy-on-egress (expected 42, got ${JSON.stringify(mr)})`);
+
+      const mr2 = await ffiMod.call_two(42);
+      check(mr2.ok && mr2.value === 42, `2-param encode Req.schema must copy-on-egress (expected 42, got ${JSON.stringify(mr2)})`);
+
+      const mr3 = await ffiMod.call_merge(11, 22);
+      check(mr3.ok && mr3.value === 33, `multi-param (r1: Req, r2: Req) encode Req.schema must copy BOTH params (expected 33, got ${JSON.stringify(mr3)})`);
 
       let badDecThrew = false;
       try {
@@ -336,6 +367,23 @@ export function evil_handle() { return evilObj; }
 
       // Runtime-level _taut_async.mjs checks (AbortSignal, timeout+grace, on_abort, _Fail)
       const rt = await import(pathToFileURL(join(ffiOut, "_taut_async.mjs")).href);
+
+      // Thrown _Fail in unjoined spawn aborts parent immediately and returns _Fail (not TautInterruptError)
+      let thrownFailOut: unknown;
+      let thrownFailThrew = false;
+      try {
+        thrownFailOut = await rt.runAsync((ctx: any) => ctx.withScope(async (s: any) => {
+          const f = { _tautFail: true, _fail: true, error: { _kind: "M.E.ThrownFail" } };
+          s.spawn(async (c: any) => { await c.sleep(5); throw f; });
+          await s.scheduleRetry(5, async () => { await s.sleep(50); return f; });
+          return "unreachable";
+        }));
+      } catch (e) {
+        thrownFailThrew = true;
+        thrownFailOut = e;
+      }
+      check(!thrownFailThrew && (thrownFailOut as any)?._tautFail === true && (thrownFailOut as any)?.error?._kind === "M.E.ThrownFail",
+        `thrown _Fail in unjoined spawn + scheduleRetry must return _Fail, got threw=${thrownFailThrew} val=${String(thrownFailOut)}`);
       let sawAbort = false;
       try {
         await rt.runAsync((ctx: { callForeign: (...a: unknown[]) => Promise<unknown> }) =>
@@ -417,6 +465,14 @@ export function evil_handle() { return evilObj; }
         ["predecl_bad_hof", `module Neg.PreHof\nlevel L1\nrealm server\nimport Core.Array\npub fn bad_cb(x: Text) -> Int = 1\npub fn f(xs: Array(Int)) -> Array(Int) uses { Async } = Array.map_par_async(xs, 2, bad_cb).await\n`, "TypeMismatch"],
         ["ref_in_pure_l3", `module Neg.RefL3\nlevel L3\nrealm shared\npub fn bad() -> Int = {\n  let r = Ref.new(1)\n  Ref.get(r)\n}\n`, "MissingCapability"],
         ["ref_in_pure_l3_with_layer", `module Neg.RefL3L\nlevel L3\nrealm server\npub cap Db in realm server\npub layer L provides { Db } = { Db: 1, }\npub fn bad() -> Int = {\n  let r = Ref.new(1)\n  with_layer(L, fn() => Ref.set(r, 2))\n}\n`, "MissingCapability"],
+        ["piped_retry_non_idempotent", `module Neg.PipeRetry\nlevel L1\nrealm server\nforeign npm "pay" as Pay\nforeign fn Pay.charge() -> Int idempotent false\npub fn bad() -> Int uses { NonIdempotent } = (fn() => Pay.charge()) |> Schedule.retry\n`, "RetryNonIdempotent"],
+        ["piped_sync_map_async_cb", `module Neg.PipeMap\nlevel L1\nrealm server\nimport Core.Array\nfn a(x: Int) -> Int uses { Async } = x\npub fn bad(xs: Array(Int)) -> Array(Int) uses { Async } = xs |> Array.map(a)\n`, "TypeMismatch"],
+        ["fold_async_step", `module Neg.FoldAsync\nlevel L1\nrealm server\nimport Core.Array\nfn async_step(acc: Int, x: Int) -> Int uses { Async } = acc + x\npub fn bad(xs: Array(Int)) -> Int uses { Async } = Array.fold(xs, init: 0, step: async_step)\n`, "TypeMismatch"],
+        ["domain_duration_bound", `module Neg.DomDur\nlevel L1\nrealm server\npub domain D = Int in 0..=10_seconds\n`, "InvalidNumberLiteral"],
+        ["ref_fn_return_escape", `module Neg.RefRetEsc\nlevel L1\nrealm server\npub fn bad() -> Ref(fn() -> ()) uses { Async } = with_scope(fn(s) => {\n  let cell = Ref.new(fn() => ())\n  Ref.set(cell, fn() => Scope.on_abort(s, fn() => ()))\n  cell\n}).await\n`, "ScopeEscapeForbidden"],
+        ["ref_record_put_escape", `module Neg.RefRecPut\nlevel L1\nrealm server\npub fn bad() -> () uses { Async } = {\n  let box = { c: Ref.new(fn() => ()) }\n  let put = fn(g: fn() -> ()) => Ref.set(box.c, g)\n  with_scope(fn(s) => {\n    put(fn() => Scope.on_abort(s, fn() => ()))\n  }).await\n}\n`, ""],
+        ["ref_struct_put_escape", `module Neg.RefStructPut\nlevel L1\nrealm server\npub struct Holder {\n  c: Ref(fn() -> ()),\n}\npub fn bad() -> () uses { Async } = {\n  let box = Holder { c: Ref.new(fn() => ()) }\n  let put = fn(g: fn() -> ()) => Ref.set(box.c, g)\n  with_scope(fn(s) => {\n    put(fn() => Scope.on_abort(s, fn() => ()))\n  }).await\n}\n`, ""],
+        ["ref_adt_put_escape", `module Neg.RefAdtPut\nlevel L1\nrealm server\npub type Holder = | Wrap(Ref(fn() -> ()))\npub fn bad() -> () uses { Async } = {\n  let box = Wrap(Ref.new(fn() => ()))\n  let put = fn(g: fn() -> ()) => match box {\n    Wrap(r) => Ref.set(r, g),\n  }\n  with_scope(fn(s) => {\n    put(fn() => Scope.on_abort(s, fn() => ()))\n  }).await\n}\n`, ""],
       ];
       for (const [name, src, expectedSub] of negCases) {
         const r = runBin(bin, ["__diff-typecheck", "--stdin"], src);
@@ -430,11 +486,11 @@ export function evil_handle() { return evilObj; }
           );
         }
       }
-      // Positive ergonomics: `fn body(s: Scope) -> Int = 1; with_scope(body).await` & `let t: Task(Int)`
+      // Positive ergonomics: `fn body(s: Scope) -> Int = 1; with_scope(body).await`, `let t: Task(Int)`, and `Ref(Int)` pair/return
       const posErg = runBin(
         bin,
         ["__diff-typecheck", "--stdin"],
-        `module Pos.Erg\nlevel L1\nrealm server\nfn body(s: Scope) -> Int = 1\npub fn ok1() -> Int uses { Async } = with_scope(body).await\npub fn ok2() -> Int uses { Async } = with_scope(fn(s) => {\n  let t: Task(Int) = Scope.spawn(s, fn() => 42)\n  t.await\n}).await\n`,
+        `module Pos.Erg\nlevel L1\nrealm server\nfn body(s: Scope) -> Int = 1\npub fn pair(s: Scope, r: Ref(Int)) -> Int = Ref.get(r)\npub fn ok1() -> Int uses { Async } = with_scope(body).await\npub fn ok2() -> Int uses { Async } = with_scope(fn(s) => {\n  let t: Task(Int) = Scope.spawn(s, fn() => 42)\n  t.await\n}).await\npub fn ok3() -> Int uses { Async } = {\n  let v = Ref.new(42)\n  with_scope(fn(s) => pair(s: s, r: v)).await\n}\npub fn ok4() -> Int uses { Async } = {\n  let r = with_scope(fn(s) => Ref.new(7)).await\n  Ref.get(r)\n}\n`,
       );
       const posJ = JSON.parse(posErg.stdout) as { ok: boolean; diagnostics: Array<{ code: string; message: string }> };
       check(posJ.ok, `positive Scope/Task ergonomics failed: ${JSON.stringify(posJ.diagnostics)}`);
@@ -588,6 +644,135 @@ pub fn non_tail_scope_fail() -> Int uses { Async } fails Boom = {
   }
   Ref.get(caught)
 }
+pub cap LCap in realm server
+pub layer CLayer provides { LCap } = { LCap: 1, }
+fn read_lcap() -> Int uses { LCap } = 5
+pub fn sync_inside_scope() -> Int uses { Async } = {
+  with_scope(fn(s) => {
+    let y = match 1 {
+      1 => 10,
+      _ => 20,
+    }
+    let b = { y + 1 }
+    let m = Array.map([1, 2], fn(x) => x + with_layer(CLayer, fn() => read_lcap()))
+    b + m[0] + m[1]
+  }).await
+}
+pub fn nested_await_call() -> Int uses { Async } = async_num(x: async_num(x: 12).await).await
+pub opaque foreign type OqH
+fn sync_id_h(x: OqH) -> OqH = x
+pub fn named_cb_thenable(x: OqH) -> Array(OqH) uses { Async } = Array.map_seq_async([x], sync_id_h).await
+pub fn nested_sync_retry() -> Int = Schedule.retry(2, fn() => Schedule.retry(2, fn() => 1)) + 2
+pub fn async_lambda_val() -> Int uses { Async } = {
+  let g: fn(Int) -> Int uses { Async } = fn(x) => async_num(x: x).await
+  g(41).await
+}
+pub fn task_join_non_tail_fail() -> Int uses { Async } fails Boom = {
+  let caught = Ref.new(0)
+  let _ = try {
+    with_scope(fn(s) => {
+      let t = Scope.spawn(s, fn() => fail_boom()?)
+      let _ = Task.join(t).await
+      99
+    }).await
+  } catch {
+    Boom.Bad => {
+      Ref.set(caught, 1)
+      0
+    },
+  }
+  Ref.get(caught)
+}
+pub fn layer_in_if_async(flag: Bool) -> Int uses { Async } = {
+  if flag {
+    with_layer(CLayer, fn() => async_num(x: read_lcap()).await)
+  } else {
+    0
+  }
+}
+pub fn nested_on_abort_in_timeout() -> Int uses { Async } = {
+  let cleaned = Ref.new(0)
+  let _ = try {
+    with_scope(fn(outer) => {
+      Scope.timeout(50, fn() => {
+        Scope.on_abort(outer, fn() => {
+          Scope.sleep(1).await
+          Ref.set(cleaned, 1)
+        })
+        0
+      }).await
+      fail Boom.Bad
+    }).await
+  } catch {
+    Boom.Bad => 0,
+  }
+  Ref.get(cleaned)
+}
+pub fn unjoined_fail_aborts_parent() -> Int uses { Async } fails Boom = {
+  let caught = Ref.new(0)
+  let _ = try {
+    with_scope(fn(s) => {
+      let _ = Scope.spawn(s, fn() => {
+        Scope.sleep(5).await
+        fail_boom()?
+      })
+      Scope.sleep(500).await
+      99
+    }).await
+  } catch {
+    Boom.Bad => {
+      Ref.set(caught, 1)
+      0
+    },
+  }
+  Ref.get(caught)
+}
+fn ap_async(g: fn() -> Int uses { Async }) -> Int uses { Async } = g().await
+fn slow4() -> Int uses { Async } = async_num(x: 4).await
+pub fn fn_val_4_forms() -> Int uses { Async } = {
+  let r1 = ap_async(g: fn() => async_num(x: 4).await).await
+  let r2 = ap_async(g: slow4).await
+  let g3: fn() -> Int uses { Async } = fn() => async_num(x: 4).await
+  let r3 = g3().await
+  let g4 = slow4
+  let r4 = g4().await
+  r1 + r2 + r3 + r4
+}
+pub fn non_tail_layer_fail_sync() -> Int fails Boom = {
+  let caught = Ref.new(0)
+  let _ = try {
+    let _ = with_layer(CLayer, fn() => fail_boom()?)
+    99
+  } catch {
+    Boom.Bad => {
+      Ref.set(caught, 1)
+      0
+    },
+  }
+  Ref.get(caught)
+}
+pub fn non_tail_layer_fail_async() -> Int uses { Async } fails Boom = {
+  let caught = Ref.new(0)
+  let _ = try {
+    let _ = with_layer(CLayer, fn() => {
+      let _ = async_num(x: 1).await
+      fail_boom()?
+    })
+    99
+  } catch {
+    Boom.Bad => {
+      Ref.set(caught, 1)
+      0
+    },
+  }
+  Ref.get(caught)
+}
+pub fn id_ens(x: a) -> a uses { Async } = Scope.step_read("ide", fn() => x).await
+pub fn a6_tail_try_thenable(x: a) -> a uses { Async } fails Boom = try {
+  inner_id(x: x).await
+} catch {
+  Boom.Bad => x,
+}
 `,
       );
       const be2e = runBin(bin, ["build", "--js", "--no-cache", e2eProj, "--out", e2eOut]);
@@ -623,7 +808,56 @@ pub fn non_tail_scope_fail() -> Int uses { Async } fails Boom = {
       check(ntp === 1, `non_tail_par_fail expected 1, got ${ntp}`);
       const nts = await rt.runAsync((c: unknown) => em.non_tail_scope_fail(c));
       check(nts === 1, `non_tail_scope_fail expected 1, got ${nts}`);
-      console.log("  [§5] e2e async control-flow, sync/async retry, _Fail (incl. non-tail), on_abort & nested thenables: OK");
+
+      // Commit 121 hardening checks
+      const sis = await rt.runAsync((c: unknown) => em.sync_inside_scope(c));
+      check(sis === 24, `sync_inside_scope expected 24, got ${sis}`);
+      const na = await rt.runAsync((c: unknown) => em.nested_await_call(c));
+      check(na === 12, `nested_await_call expected 12, got ${na}`);
+      let ntc = 0;
+      const evil2 = { then(r: (v: string) => void) { ntc++; r("HIJACKED"); } };
+      const ncb = await rt.runAsync((c: unknown) => em.named_cb_thenable(c, rt._tautBox(evil2)));
+      check(ntc === 0 && Array.isArray(ncb) && rt._tautUnbox(ncb[0]) === evil2, `named_cb_thenable invoked .then (${ntc}) or mangled`);
+      const nsr = em.nested_sync_retry();
+      check(nsr === 3, `nested_sync_retry expected 3, got ${nsr}`);
+      const alv = await rt.runAsync((c: unknown) => em.async_lambda_val(c));
+      check(alv === 41, `async_lambda_val expected 41, got ${alv}`);
+      const tjf = await rt.runAsync((c: unknown) => em.task_join_non_tail_fail(c));
+      check(tjf === 1, `task_join_non_tail_fail expected 1, got ${tjf}`);
+      const lif = await rt.runAsync((c: unknown) => em.layer_in_if_async(c, true));
+      check(lif === 5, `layer_in_if_async(true) expected 5, got ${lif}`);
+      const noa = await rt.runAsync((c: unknown) => em.nested_on_abort_in_timeout(c));
+      check(noa === 1, `nested_on_abort_in_timeout expected 1, got ${noa}`);
+      const ufp = await rt.runAsync((c: unknown) => em.unjoined_fail_aborts_parent(c));
+      check(ufp === 1, `unjoined_fail_aborts_parent expected 1, got ${ufp}`);
+
+      // Commit 121 #1948: all 4 async fn-value forms, non-tail with_layer _Fail (sync & async), tail try/catch thenable (a6)
+      const fv4 = await rt.runAsync((c: unknown) => em.fn_val_4_forms(c));
+      check(fv4 === 16, `fn_val_4_forms expected 16, got ${fv4}`);
+      const nls = em.non_tail_layer_fail_sync();
+      check(nls === 1, `non_tail_layer_fail_sync expected 1, got ${nls}`);
+      const nla = await rt.runAsync((c: unknown) => em.non_tail_layer_fail_async(c));
+      check(nla === 1, `non_tail_layer_fail_async expected 1, got ${nla}`);
+      let a6c = 0;
+      const evilA6 = { then(r: (v: string) => void) { a6c++; r("HIJACKED"); } };
+      const a6Out = await rt.runAsync((c: unknown) => em.a6_tail_try_thenable(c, rt._tautBox(evilA6)));
+      check(a6c === 0 && rt._tautUnbox(a6Out) === evilA6, `a6_tail_try_thenable invoked .then (${a6c}) or mangled`);
+
+      // `--runtime-check-specs` non-export pub fn wrapper `ensures` check w/ thenable (`id_ens`)
+      const rcsProj = mkTmp("taut_p3a_rcs_");
+      const rcsOut = join(rcsProj, "out");
+      writeProjFile(
+        rcsProj,
+        "src/Rcs/Ens.tt",
+        `module Rcs.Ens\nlevel L2\nrealm server\npub fn id_ens(x: Int) -> Int uses { Async }\n  ensures match outcome { Ok(r) => r == x, Fail(_) => false }\n= Scope.step_read("ie", fn() => x).await\n`,
+      );
+      const brcs = runBin(bin, ["build", "--js", "--runtime-check-specs", "--no-cache", rcsProj, "--out", rcsOut]);
+      check(brcs.status === 0, `rcs build failed: ${brcs.stdout}\n${brcs.stderr}`);
+      const rcsMod = await import(pathToFileURL(join(rcsOut, "_internal/Rcs.Ens.mjs")).href);
+      const rcsRt = await import(pathToFileURL(join(rcsOut, "_taut_async.mjs")).href);
+      const rcsVal = await rcsRt.runAsync((c: unknown) => rcsMod.id_ens(c, 55));
+      check(rcsRt._tautUnbox(rcsVal) === 55, `id_ens --runtime-check-specs expected 55, got ${rcsVal}`);
+      console.log("  [§5] e2e async control-flow, scoping, lambdas, layers, retries, _Fail, on_abort & nested thenables: OK");
     }
 
     // -------------------------------------------------------------------------
@@ -738,7 +972,107 @@ simulate "nested_spawn_race" uses { Async } = {
       const jf = JSON.parse(sf.stdout) as TestSuiteJson;
       const fBug = byFn(jf, "double_reservation_bug");
       check(fBug !== undefined && !fBug.ok && (fBug.shrunkSwitches ?? 99) <= (fBug.originalSwitches ?? 99), `fault shrink violated: ${JSON.stringify(fBug)}`);
-      console.log(`  [§6] sim (${runtimeFlag}): bug shrunk ${bug!.originalSwitches}->${bug!.shrunkSwitches}, leak=locked, fixed=ok, nest8=ok, nested_race(0,2)=caught, faults_shrink=${fBug!.originalSwitches}->${fBug!.shrunkSwitches}, warmHits=${j2.cache_hits}`);
+
+      // Commit 121 sim_runtime quiescence, Prod==Sim parity & shrinker signature tests
+      const simRtPath = join(simProj, "_taut_sim.mjs");
+      const simRtBlood2 = readFileSync(resolve(__dirname, "../pkg/taut_js/src/sim_runtime.blood"), "utf8");
+      const simMatch2 = simRtBlood2.match(/r#"([\s\S]*?)"#/);
+      check(simMatch2 !== null, "could not extract sim_runtime.blood JS payload");
+      writeFileSync(simRtPath, simMatch2![1], "utf8");
+      const sr = await import(pathToFileURL(simRtPath).href);
+      const mkFail = (kind: string) => ({ _tautFail: true, _fail: true, error: { _kind: kind } });
+
+      // 200-elem mapSeqAsync without false Deadlock
+      const q200 = await sr.runSimulation(async (ctx: any) => {
+        const xs = Array.from({ length: 200 }, (_, i) => i + 1);
+        const out = await ctx.mapSeqAsync(xs, async (x: number) => { await 0; await 0; return sr._tautBox(x * 2); });
+        return out.reduce((a: number, b: number) => a + b, 0) === 200 * 201;
+      }, { maxSchedules: 1 });
+      check(q200.ok, `sim 200-elem mapSeqAsync failed: ${JSON.stringify(q200)}`);
+
+      // depth-70 non-tail async recursion without false Deadlock
+      const go70 = async (ctx: any, n: number): Promise<number> => n <= 0 ? 0 : 1 + await go70(ctx, n - 1);
+      const q70 = await sr.runSimulation(async (ctx: any) => (await go70(ctx, 70)) === 70, { maxSchedules: 1 });
+      check(q70.ok, `sim depth-70 async recursion failed: ${JSON.stringify(q70)}`);
+
+      // t.join() waits for unfinished grandchildren
+      let gcDone = false;
+      const gj = await sr.runSimulation(async (ctx: any) => ctx.withScope(async (s: any) => {
+        const t = s.spawn(async (c: any) => {
+          c.spawn(async (g: any) => { await g.sleep(10); gcDone = true; });
+          await c.sleep(1);
+          return 7;
+        });
+        const v = await t.join();
+        return v === 7 && gcDone;
+      }), { maxSchedules: 1 });
+      check(gj.ok && gcDone, `sim t.join() did not wait for grandchildren: ${JSON.stringify(gj)}`);
+
+      // t.cancel() without t.join()
+      const cwj = await sr.runSimulation(async (ctx: any) => ctx.withScope(async (s: any) => {
+        const t = s.spawn(async (c: any) => { await c.sleep(50); });
+        await s.sleep(1);
+        t.cancel();
+        return true;
+      }), { maxSchedules: 1 });
+      check(cwj.ok, `sim t.cancel() without join failed: ${JSON.stringify(cwj)}`);
+
+      // timeout preserves FinalizerTimeout; grace late resolve rejects with TimeoutError
+      const tft = await sr.runSimulation(async (ctx: any) => {
+        await ctx.timeout(5, (s: any) => s.callForeign({ cancel: "none", grace: 10 }, () => new Promise(() => {})));
+        return true;
+      }, { maxSchedules: 1 });
+      check(!tft.ok && tft.error?.tag === "FinalizerTimeout", `sim FinalizerTimeout lost: ${JSON.stringify(tft)}`);
+
+      const glr = await sr.runSimulation(async (ctx: any) => ctx.withScope(async (s: any) => {
+        let rs: (v: string) => void = () => {};
+        const p = s.callForeign({ cancel: "none", timeout: 5, grace: 50 }, () => new Promise<string>((r) => { rs = r; }));
+        s.spawn(async (c: any) => { await c.sleep(10); rs("late"); });
+        await p;
+        return true;
+      }), { maxSchedules: 1 });
+      check(!glr.ok && glr.error instanceof sr.TautTimeoutError, `sim grace late resolve must be TimeoutError: ${JSON.stringify(glr)}`);
+
+      // numeric scheduleRetry uses 0ms delay & stops on abort
+      let rTries = 0, rNow = -1;
+      const nrOk = await sr.runSimulation(async (ctx: any) => {
+        const v = await ctx.scheduleRetry(3, async () => { rTries++; return rTries < 3 ? mkFail("T") : 9; });
+        rNow = ctx.now;
+        return v === 9;
+      }, { maxSchedules: 1 });
+      check(nrOk.ok && rTries === 3 && rNow === 0, `sim numeric retry mismatch: tries=${rTries} now=${rNow}`);
+
+      let abTries = 0;
+      const nrAb = await sr.runSimulation(async (ctx: any) => ctx.withScope(async (s: any) => {
+        await s.scheduleRetry(5, async () => { abTries++; s.scope.ab(new sr.TautInterruptError()); return mkFail("T"); });
+        return true;
+      }), { maxSchedules: 1 });
+      check(!nrAb.ok && abTries === 1, `sim aborted retry did not stop immediately: abTries=${abTries}`);
+
+      // Shrinker preserves E.Grouped vs E.Split signature via rt.v.error._kind
+      let sawG = false, sawS = false;
+      const sigProg = async (ctx: any) => ctx.withScope(async (s: any) => {
+        const log: string[] = [];
+        const a = s.spawn(async (c: any) => {
+          await c.step({ op: "a1", key: "k", kind: "write" }, () => { log.push("a1"); });
+          await c.step({ op: "a2", key: "k", kind: "write" }, () => { log.push("a2"); });
+        });
+        const b = s.spawn(async (c: any) => {
+          await c.step({ op: "b1", key: "k", kind: "write" }, () => { log.push("b1"); });
+          await c.step({ op: "b2", key: "k", kind: "write" }, () => { log.push("b2"); });
+        });
+        await a.join(); await b.join();
+        return mkFail(log.join(",") === "a1,a2,b1,b2" ? "M.E.Split" : "M.E.Grouped");
+      });
+      for (let sd = 0; sd < 16; sd++) {
+        const r0 = await sr.runSimulation(sigProg, { seed: sd, maxSchedules: 1, dpor: false, shrink: false });
+        const r1 = await sr.runSimulation(sigProg, { seed: sd, maxSchedules: 1, dpor: false, shrink: true });
+        check(r0.failure === r1.failure, `shrinker flipped E.Grouped/E.Split on seed=${sd}: ${r0.failure} -> ${r1.failure}`);
+        if (r1.failure === "Fail:M.E.Grouped") sawG = true;
+        if (r1.failure === "Fail:M.E.Split") sawS = true;
+      }
+      check(sawG && sawS, `expected both Grouped and Split observed: sawG=${sawG} sawS=${sawS}`);
+      console.log(`  [§6] sim (${runtimeFlag}): bug shrunk ${bug!.originalSwitches}->${bug!.shrunkSwitches}, leak=locked, fixed=ok, nest8=ok, nested_race(0,2)=caught, faults_shrink=${fBug!.originalSwitches}->${fBug!.shrunkSwitches}, q200+rec70+parity+sigShrink=OK, warmHits=${j2.cache_hits}`);
     }
 
     const z3Left = countZombieZ3();

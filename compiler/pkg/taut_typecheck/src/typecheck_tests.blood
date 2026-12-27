@@ -1882,3 +1882,60 @@ test "phase 3A C120: duration exprs, region escapes, retry, sync HOFs, layers" {
     let r_cm = check_files(p_cm, c_cm)
     assert r_cm.env.diagnostics.len() == 0u64
 }
+
+test "phase 3A C121: domain dur bounds, piped retry/HOF, Ref payload regions, multi-param encode" {
+    // 1. Duration literals rejected in domain range bounds
+    let r_dom_dur = tc_check_one("module C121.DomDur\nlevel L1\nrealm server\npub domain Time = Int in 0..=10_seconds\n")
+    assert tc_has_diag(r_dom_dur, "InvalidNumberLiteral")
+
+    // 2. Piped Schedule.retry & piped Array.map & Array.fold named Async callback
+    let r_p_retry_nonfn = tc_check_one("module C121.PRtNonFn\nlevel L1\nrealm server\npub fn bad() -> Int = 7 |> Schedule.retry\n")
+    assert tc_has_diag(r_p_retry_nonfn, "TypeMismatch")
+
+    let r_p_retry_cap = tc_check_one("module C121.PRtCap\nlevel L1\nrealm server\npub fn needs_db() -> Int uses { Db } = 1\npub fn bad() -> Int = needs_db |> Schedule.retry\n")
+    assert tc_has_diag(r_p_retry_cap, "MissingCapability")
+
+    let r_p_retry_async_noaw = tc_check_one("module C121.PRtAsyncNoAw\nlevel L1\nrealm server\npub fn slow() -> Int uses { Async } = 1\npub fn bad() -> Int uses { Async } = slow |> Schedule.retry\n")
+    assert tc_has_diag(r_p_retry_async_noaw, "UnhandledAsync")
+
+    let r_p_retry_async_ok = tc_check_one("module C121.PRtAsyncOk\nlevel L1\nrealm server\npub fn slow() -> Int uses { Async } = 1\npub fn ok() -> Int uses { Async } = (slow |> Schedule.retry).await\n")
+    assert r_p_retry_async_ok.env.diagnostics.len() == 0u64
+
+    let r_p_map_async = tc_check_one("module C121.PMapAsync\nlevel L1\nrealm server\nimport Core.Array\npub fn slow(x: Int) -> Int uses { Async } = x\npub fn bad(xs: Array(Int)) -> Array(Int) uses { Async } = xs |> Array.map(slow)\n")
+    assert tc_has_diag(r_p_map_async, "TypeMismatch")
+
+    let r_fold_async_fn = tc_check_one("module C121.FoldAsyncFn\nlevel L1\nrealm server\nimport Core.Array\npub fn async_step(acc: Int, x: Int) -> Int uses { Async } = acc + x\npub fn bad(xs: Array(Int)) -> Int uses { Async } = Array.fold(xs, init: 0, step: async_step)\n")
+    assert tc_has_diag(r_fold_async_fn, "TypeMismatch")
+
+    let r_p_fold_async_fn = tc_check_one("module C121.PFoldAsyncFn\nlevel L1\nrealm server\nimport Core.Array\npub fn async_step(acc: Int, x: Int) -> Int uses { Async } = acc + x\npub fn bad(xs: Array(Int)) -> Int uses { Async } = xs |> Array.fold(init: 0, step: async_step)\n")
+    assert tc_has_diag(r_p_fold_async_fn, "TypeMismatch")
+
+    // 3. Ref payload region escapes & Ref(Int) allowed
+    let r_ref_ret_esc = tc_check_one("module C121.RefRetEsc\nlevel L1\nrealm server\npub fn bad() -> Ref(fn() -> ()) uses { Async } = {\n  with_scope(fn(s) => {\n    let cell = Ref.new(fn() => ())\n    Ref.set(cell, fn() => Scope.on_abort(s, fn() => ()))\n    cell\n  }).await\n}\n")
+    assert tc_has_diag(r_ref_ret_esc, "ScopeEscapeForbidden")
+
+    let r_ref_rec_put = tc_check_one("module C121.RefRecPut\nlevel L1\nrealm server\npub fn bad() -> () uses { Async } = {\n  let box = { c: Ref.new(fn() => ()) }\n  let put = fn(g: fn() -> ()) => Ref.set(box.c, g)\n  with_scope(fn(s) => {\n    put(fn() => Scope.on_abort(s, fn() => ()))\n  }).await\n}\n")
+    assert r_ref_rec_put.env.diagnostics.len() >= 1u64
+
+    let r_ref_struct_put = tc_check_one("module C121.RefStructPut\nlevel L1\nrealm server\npub struct Holder {\n  c: Ref(fn() -> ()),\n}\npub fn bad() -> () uses { Async } = {\n  let box = Holder { c: Ref.new(fn() => ()) }\n  let put = fn(g: fn() -> ()) => Ref.set(box.c, g)\n  with_scope(fn(s) => {\n    put(fn() => Scope.on_abort(s, fn() => ()))\n  }).await\n}\n")
+    assert r_ref_struct_put.env.diagnostics.len() >= 1u64
+
+    let r_ref_adt_put = tc_check_one("module C121.RefAdtPut\nlevel L1\nrealm server\npub type Holder = | Wrap(Ref(fn() -> ()))\npub fn bad() -> () uses { Async } = {\n  let box = Holder.Wrap(Ref.new(fn() => ()))\n  let put = fn(g: fn() -> ()) => match box {\n    Holder.Wrap(r) => Ref.set(r, g),\n  }\n  with_scope(fn(s) => {\n    put(fn() => Scope.on_abort(s, fn() => ()))\n  }).await\n}\n")
+    assert r_ref_adt_put.env.diagnostics.len() >= 1u64
+
+    let r_ref_opaque_put = tc_check_one("module C121.RefOpaquePut\nlevel L1\nrealm server\nopaque Holder = Ref(fn() -> ())\npub fn bad() -> () uses { Async } = {\n  let box: Holder = Ref.new(fn() => ())\n  let put = fn(g: fn() -> ()) => Ref.set(box, g)\n  with_scope(fn(s) => {\n    put(fn() => Scope.on_abort(s, fn() => ()))\n  }).await\n}\n")
+    assert r_ref_opaque_put.env.diagnostics.len() >= 1u64
+
+    let r_ref_int_ok = tc_check_one("module C121.RefIntOk\nlevel L1\nrealm server\npub fn pair(s: Scope, r: Ref(Int)) -> Int = Ref.get(r)\npub fn ok() -> Int uses { Async } = {\n  let v = Ref.new(42)\n  with_scope(fn(s) => pair(s: s, r: v)).await\n}\n")
+    assert r_ref_int_ok.env.diagnostics.len() == 0u64
+
+    let r_ref_int_ret = tc_check_one("module C121.RefIntRet\nlevel L1\nrealm server\npub fn ok() -> Int uses { Async } = {\n  let r = with_scope(fn(s) => Ref.new(7)).await\n  Ref.get(r)\n}\n")
+    assert r_ref_int_ret.env.diagnostics.len() == 0u64
+
+    // 4. Multi-param foreign encode <Type>.schema
+    let r_enc_ok = tc_check_one("module C121.EncOk\nlevel L1\nrealm server\npub struct Req {\n  id: Int,\n}\nforeign npm \"mock\" as Mock\nforeign fn Mock.two(a: Int, r: Req) -> Int idempotent true encode Req.schema\n")
+    assert r_enc_ok.env.diagnostics.len() == 0u64
+
+    let r_enc_bad = tc_check_one("module C121.EncBad\nlevel L1\nrealm server\npub struct Req {\n  id: Int,\n}\nforeign npm \"mock\" as Mock\nforeign fn Mock.two(a: Int, b: Int) -> Int idempotent true encode Req.schema\n")
+    assert tc_has_diag(r_enc_bad, "TypeMismatch")
+}
