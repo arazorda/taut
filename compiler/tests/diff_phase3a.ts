@@ -577,6 +577,15 @@ export async function merge(r1, r2) { try { r1.id = 666; } catch {} try { r2.id 
         ["c127_pmap_paren_where", `module Neg.C127PMapParenWhere\nlevel L1\nrealm server\nimport Core.Array\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn mk_h(x: a) -> H where a: Eq = H { c: Ref.new(fn() => ()) }\npub fn pair(xs: Array(H), s: Scope) -> Int = 1\npub fn bad() -> Int uses { Async } = with_scope(fn(s) => pair(xs: [1] |> Array.map((mk_h)), s: s)).await\n`, "TypeMismatch"],
         ["c127_named_wrap_scope", `module Neg.C127NamedWrapScope\nlevel L1\nrealm server\npub struct WrapScope {\n  sc: Scope,\n}\nfn body(s: Scope) -> WrapScope = WrapScope { sc: s }\npub fn bad() -> WrapScope uses { Async } = with_scope(body).await\n`, "ScopeEscapeForbidden"],
         ["c127_named_h_escape", `module Neg.C127NamedH\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\nfn body(s: Scope) -> H = H { c: Ref.new(fn() => Scope.on_abort(s, fn() => ())) }\npub fn bad() -> H uses { Async } = with_scope(body).await\n`, "ScopeEscapeForbidden"],
+        ["c128_fo_ws", `module Neg.C128FoWs\nlevel L1\nrealm server\nopaque foreign type Handle\npub fn bad(f: fn(Scope) -> Handle) -> Handle uses { Async } = with_scope(f).await\n`, "ScopeEscapeForbidden"],
+        ["c128_fo_wrap_cb", `module Neg.C128FoWrapCb\nlevel L1\nrealm server\nopaque foreign type Handle\npub fn bad(wrap: fn(fn() -> ()) -> Handle) -> Handle uses { Async } = with_scope(fn(s) => wrap(fn() => Scope.on_abort(s, fn() => ()))).await\n`, "ScopeEscapeForbidden"],
+        ["c128_fo_ab", `module Neg.C128FoAb\nlevel L1\nrealm server\nimport Core.Array\nopaque foreign type Handle\npub fn bad(r: Ref(Handle), wrap: fn(ArrayBuilder(Int)) -> Handle) -> Array(Int) = Array.build(fn(b) => Ref.set(r, wrap(b)))\n`, "TypeMismatch"],
+        ["c128_fo_wraph", `module Neg.C128FoWrapH\nlevel L1\nrealm server\nopaque foreign type Handle\npub struct WrapH {\n  h: Handle,\n}\npub fn bad(f: fn(Scope) -> WrapH) -> WrapH uses { Async } = with_scope(f).await\n`, "ScopeEscapeForbidden"],
+        ["c128_fo_maybe", `module Neg.C128FoMaybe\nlevel L1\nrealm server\nopaque foreign type Handle\npub type MaybeHandle = | None | Some(Handle)\npub fn bad(f: fn(Scope) -> MaybeHandle) -> MaybeHandle uses { Async } = with_scope(f).await\n`, "ScopeEscapeForbidden"],
+        ["c128_pmap_unify", `module Neg.C128PMapUnify\nlevel L1\nrealm server\nimport Core.Array\npub fn only_pair(p: (a, a)) -> a where a: Eq = p.0\npub fn bad() -> Array(Int) = [(1, "x")] |> Array.map((only_pair))\n`, "TypeMismatch"],
+        ["c128_dmap_unify", `module Neg.C128DMapUnify\nlevel L1\nrealm server\nimport Core.Array\npub fn only_pair(p: (a, a)) -> a where a: Eq = p.0\npub fn bad() -> Array(Int) = Array.map([(1, "x")], (only_pair))\n`, "TypeMismatch"],
+        ["c128_pmap_async", `module Neg.C128PMapAsync\nlevel L1\nrealm server\nimport Core.Array\npub fn later(x: a) -> a where a: Eq uses { Async } = x\npub fn bad() -> Array(Int) uses { Async } = [1] |> Array.map((later))\n`, "TypeMismatch"],
+        ["c128_dmap_async", `module Neg.C128DMapAsync\nlevel L1\nrealm server\nimport Core.Array\npub fn later(x: a) -> a where a: Eq uses { Async } = x\npub fn bad() -> Array(Int) uses { Async } = Array.map([1], (later))\n`, "TypeMismatch"],
       ];
       for (const [name, src, expectedSub] of negCases) {
         check(expectedSub.length > 0, `neg case ${name} must specify non-empty expectedSub`);
@@ -597,6 +606,18 @@ export async function merge(r1, r2) { try { r1.id = 666; } catch {} try { r2.id 
       );
       const posJ = JSON.parse(posErg.stdout) as { ok: boolean; diagnostics: Array<{ code: string; message: string }> };
       check(posJ.ok, `positive Scope/Task ergonomics failed: ${JSON.stringify(posJ.diagnostics)}`);
+
+      // Commit 128: shared DAG a0..a17 must typecheck fast (< 1000 ms) and accept
+      const dagT0 = performance.now();
+      const dagRes = runBin(
+        bin,
+        ["__diff-typecheck", "--stdin"],
+        `module Pos.C128Dag17\nlevel L1\nrealm server\npub struct P(a) {\n  x: a,\n  y: a,\n}\npub fn ok() -> Int = {\n  let a0 = P { x: 1, y: 2 }\n  let a1 = P { x: a0, y: a0 }\n  let a2 = P { x: a1, y: a1 }\n  let a3 = P { x: a2, y: a2 }\n  let a4 = P { x: a3, y: a3 }\n  let a5 = P { x: a4, y: a4 }\n  let a6 = P { x: a5, y: a5 }\n  let a7 = P { x: a6, y: a6 }\n  let a8 = P { x: a7, y: a7 }\n  let a9 = P { x: a8, y: a8 }\n  let a10 = P { x: a9, y: a9 }\n  let a11 = P { x: a10, y: a10 }\n  let a12 = P { x: a11, y: a11 }\n  let a13 = P { x: a12, y: a12 }\n  let a14 = P { x: a13, y: a13 }\n  let a15 = P { x: a14, y: a14 }\n  let a16 = P { x: a15, y: a15 }\n  let _ = P { x: a16, y: a16 }\n  1\n}\n`,
+      );
+      const dagMs = performance.now() - dagT0;
+      const dagJ = JSON.parse(dagRes.stdout) as { ok: boolean; diagnostics: Array<{ code: string; message: string }> };
+      check(dagJ.ok, `c128_dag17 failed: ${JSON.stringify(dagJ.diagnostics)}`);
+      check(dagMs < 1000, `c128_dag17 too slow: ${dagMs.toFixed(1)} ms (expected < 1000 ms)`);
 
       // Cross-module `with_layer(Leaf.MyLayer, ...)`
       const xmProj = mkTmp("taut_p3a_xmlay_");
