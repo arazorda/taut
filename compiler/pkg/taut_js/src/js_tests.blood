@@ -212,6 +212,12 @@ pub export fn sum_cap(items: Array(Int)) -> Int
 = {
     Array.len(items)
 }
+
+pub export fn sum_cap_fallback(items: Array(Int)) -> Int
+  requires (10 / Array.len(items)) >= 0
+= {
+    Array.len(items)
+}
 "#
     let ast = try { taut_syntax.parse_module(src, false)? } catch { _ => { assert false; return } }
     let paths: Vec<str> = Vec.new()
@@ -247,7 +253,19 @@ pub export fn sum_cap(items: Array(Int)) -> Int
     assert fac.contains("Object.freeze(new _Ok(")
     assert !fac.contains("Object.create(null)")
     assert !fac.contains("new Array(")
-    assert fac.contains("catch (_e) { if (_e === _WD) _trapDivByZero(")
+    assert fac.contains("if (!(_p0.length <= 500)) return _toBndErr(_bfPre(\"sum_cap\", 0, false));")
+
+    let ctx2 = JsEmitCtx.new("Demo", tc.env, ast.clone(), 0u32, true)
+    let fi2 = ctx2.type_env.modules[0].fn_ids[1].to_u64()
+    let finfo2 = ctx2.type_env.fns[fi2]
+    let fd2 = match ctx2.ast.decls[3] {
+        taut_syntax.TopDecl.Fn(f) => f,
+        _ => { assert false; return }
+    }
+    let caps2 = extract_hoisted_len_caps(ctx2.ast, fd2, finfo2.param_names.view_of())
+    emit_public_facade(mut ctx2, finfo2, fd2, caps2.view_of(), "Demo")
+    let fac2 = try { std.bytes.Bytes.into_str(move ctx2.out)? } catch { _ => "" }
+    assert fac2.contains("catch (_e) { if (_e === _WD) _trapDivByZero(")
 }
 
 test "js_gate3_generic_dts_and_for_loop_and_tuple_try_order" {
@@ -1266,10 +1284,12 @@ pub export fn catch_rec(n: Int) -> Int fails { E } =
     assert v_pub.contains("_inInt(")
     assert v_pub.contains("0, 100")
 
-    // TCO lowers plain tail recursion and `?` tail recursion, skips lambda-capturing and try/catch recursion
+    // TCO lowers plain, `?`, and lambda-capturing tail recursion (with fresh per-iteration `const` param snapshots),
+    // and skips try/catch recursion.
     assert sum_tail_body.contains("while (true)")
     assert sum_try_body.contains("while (true)")
-    assert !lam_rec_body.contains("while (true)")
+    assert lam_rec_body.contains("while (true)")
+    assert lam_rec_body.contains("const n = _lp0;")
     assert !catch_rec_body.contains("while (true)")
 
     // Regression (#2245): bare-Proved flag must NOT leak out of `pub export fn` into subsequent view/machine.
@@ -1309,6 +1329,114 @@ pub view v(n: Int) -> View(LMsg) content { Phrasing } = {
     assert !l_int[b_pos..m_pos].contains("_i53Add(")
     assert l_int[m_pos..v_pos].contains("_i53Add(")
     assert l_int[v_pos..].contains("_i53Add(")
+}
+
+test "phase 4 c143: certified loop fusion, _d53MulHalfEven, direct new _S$, and inline Array HOF" {
+    let src = """
+module Opt143
+level L1
+realm shared
+import Core.Array
+import Core.Decimal
+
+pub domain Qty = Int in 0..=1000
+pub domain Big32 = Int32 in 0..=2000000000
+pub domain Small32 = Int32 in 0..=1000
+pub domain Money = Decimal53(2) in 0.00d..=1000000.00d
+pub domain Rate = Decimal53(4) in 0.0000d..=1.0000d
+
+pub struct Box143 {
+  v: Qty,
+}
+
+pub struct PosPair143 {
+  a: Int,
+  b: Int,
+} invariant self.a <= self.b
+
+pub export fn proved_box(q: Qty) -> Box143 = Box143 { v: q }
+pub export fn unproved_box(q: Qty) -> Box143 = Box143 { v: q }
+
+pub export fn fused_pure(xs: Array(Box143)) -> Array(Qty) =
+  xs |> Array.map(fn(b) => b.v) |> Array.map(fn(q) => q)
+
+pub export fn fused_trap(xs: Array(Int)) -> Int =
+  xs |> Array.map(fn(x) => 100 / x) |> Array.fold(init: 0, step: fn(acc, x) => acc + x)
+
+pub export fn fused_proved_math(xs: Array(Int)) -> Int =
+  xs |> Array.map(fn(x) => x * 2) |> Array.fold(init: 0, step: fn(acc, x) => acc + x)
+
+pub export fn inline_fold(xs: Array(Int)) -> Int =
+  Array.fold(xs, init: 0, step: fn(acc, x) => acc + x)
+
+pub export fn tax_calc(sub: Money, r: Rate) -> Money =
+  Money.from_decimal(Decimal.mul(sub, r, to: 2, round: HalfEven))
+
+pub export fn fused_inv_struct(xs: Array(Int)) -> Bool =
+  xs |> Array.map(fn(x) => PosPair143 { a: x, b: 0 }) |> Array.all(fn(_) => false)
+
+pub export fn fused_dom_struct(xs: Array(Qty)) -> Bool =
+  xs |> Array.map(fn(q) => Box143 { v: q }) |> Array.all(fn(_) => false)
+
+pub export fn fused_big32(xs: Array(Big32)) -> Bool =
+  xs |> Array.map(fn(x) => x + x) |> Array.all(fn(_) => false)
+
+pub export fn fused_small32(xs: Array(Small32)) -> Bool =
+  xs |> Array.map(fn(x) => x + x) |> Array.all(fn(_) => false)
+
+pub export fn fused_rec_spread(xs: Array(Int)) -> Bool =
+  xs |> Array.map(fn(x) => { ..{ a: 100 / x, b: 2 }, a: 1 }) |> Array.all(fn(_) => false)
+"""
+    let proved: std.Set<str> = std.Set.new()
+    proved.insert("Opt143.proved_box")
+    proved.insert("Opt143.fused_proved_math")
+    let opt = JsOptConfig { enable_opt: true, erase_proved_checks: true, proved_fns: proved }
+    let res = build_js_files_opt(["src/Opt143.tt"], [src], false, opt)
+    assert res.ok
+    let int_js = bytes_to_str_lossy(res.files[0].internal_js)
+
+    let pbox = try { int_js.find("function _fn$$Opt143$$proved_box$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    let ubox = try { int_js.find("function _fn$$Opt143$$unproved_box$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    let fpure = try { int_js.find("function _fn$$Opt143$$fused_pure$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    let ftrap = try { int_js.find("function _fn$$Opt143$$fused_trap$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    let fpm = try { int_js.find("function _fn$$Opt143$$fused_proved_math$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    let ifold = try { int_js.find("function _fn$$Opt143$$inline_fold$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    let tax = try { int_js.find("function _fn$$Opt143$$tax_calc$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    assert pbox > 0u64 && ubox > pbox && fpure > ubox && ftrap > fpure && fpm > ftrap && ifold > fpm && tax > ifold
+
+    // Direct struct construction in bare-Proved vs _mk$ in unproved
+    assert int_js[pbox..ubox].contains("new _S$$Opt143$$Box143(")
+    assert !int_js[pbox..ubox].contains("_mk$$Opt143$$Box143(")
+    assert int_js[ubox..fpure].contains("_mk$$Opt143$$Box143(")
+
+    // Certified fusion emits /* taut-fused */; trapping callback does NOT fuse
+    assert int_js[fpure..ftrap].contains("/* taut-fused */")
+    assert !int_js[ftrap..fpm].contains("/* taut-fused */")
+    assert int_js[fpm..ifold].contains("/* taut-fused */")
+
+    // Inline Array.fold loop (no _arrFold closure call)
+    assert int_js[ifold..tax].contains("for (let ")
+    assert !int_js[ifold..tax].contains("_arrFold(")
+
+    let finv = try { int_js.find("function _fn$$Opt143$$fused_inv_struct$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    let fdom = try { int_js.find("function _fn$$Opt143$$fused_dom_struct$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    let fbig32 = try { int_js.find("function _fn$$Opt143$$fused_big32$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    let fsmall32 = try { int_js.find("function _fn$$Opt143$$fused_small32$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    let fspread = try { int_js.find("function _fn$$Opt143$$fused_rec_spread$$raw")? } catch { std.NotFound { .. } => 0u64 }
+    assert finv > tax && fdom > finv && fbig32 > fdom && fsmall32 > fbig32 && fspread > fsmall32
+
+    // Constant-scale Decimal.mul HalfEven specialization
+    assert int_js[tax..finv].contains("_d53MulHalfEven(")
+    assert int_js[tax..finv].contains(", 10000, 10000n)")
+
+    // #2266 / #2273 regressions: invariant/domain StructLit, overflowing Int32, and trapping RecordLit spread MUST NOT fuse outside bare-Proved
+    assert !int_js[finv..fdom].contains("/* taut-fused */")
+    assert !int_js[fdom..fbig32].contains("/* taut-fused */")
+    assert !int_js[fbig32..fsmall32].contains("/* taut-fused */")
+    // Bounded safe Int32 DOES fuse
+    assert int_js[fsmall32..fspread].contains("/* taut-fused */")
+    // RecordLit spread with div trap MUST NOT fuse
+    assert !int_js[fspread..].contains("/* taut-fused */")
 }
 
 test "phase 3B.1: emit_ui_runtime_js and emit_rpc_runtime_js exports and size budgets" {

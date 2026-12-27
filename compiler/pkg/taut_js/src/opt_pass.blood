@@ -1,9 +1,8 @@
 namespace taut_js
 
-// Phase 4 (Commit 142 / Milestone 4.1) — Verified JS Optimization Config & Helpers.
-// Controls semantics-preserving optimizations (`enable_opt`) and bare-`Proved`
-// safety-check erasure (`erase_proved_checks`, gated strictly on `proved_fns`
-// certified by `taut_verify.extract_bare_proved_fns`).
+// Phase 4 (Commits 142–143 / Milestones 4.1–4.2) — Verified JS Optimization Config,
+// Bare-`Proved` Arithmetic Helpers, Composable-Effect-Certified Loop Fusion,
+// Inline `Array` Higher-Order Loops, and Constant-Scale `Decimal.mul` Specialization.
 // External JS boundary facades (`facade.blood`) NEVER erase checks.
 
 pub struct JsOptConfig {
@@ -71,7 +70,6 @@ pub fn format_erased_proved_header(opt: JsOptConfig, erased_fns: [str]) -> str {
     try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" }
 }
 
-/// Emits a JS binary arithmetic expression with safety checks erased (ONLY for bare-`Proved` fns!).
 pub fn opt_i53_bin_op(op: taut_syntax.BinOp) -> view str {
     match op {
         taut_syntax.BinOp.Add => " + ",
@@ -82,7 +80,6 @@ pub fn opt_i53_bin_op(op: taut_syntax.BinOp) -> view str {
     }
 }
 
-/// Emits a JS Int32 binary arithmetic expression with safety checks erased (ONLY for bare-`Proved` fns!).
 pub fn emit_erased_i53_bin(
     mut out: std.bytes.Bytes,
     op: taut_syntax.BinOp,
@@ -124,4 +121,816 @@ pub fn emit_erased_d53_bin(
         taut_syntax.BinOp.Sub => out.push_str("(${lhs} - ${rhs})"),
         _ => out.push_str("((${lhs} * ${rhs}) + 0)"),
     }
+}
+
+pub fn pow10_i64(shift: u32) -> i64 {
+    let acc: i64 = 1i64
+    let i: u32 = 0u32
+    while i < shift {
+        acc = acc * 10i64
+        i = i + 1u32
+    }
+    acc
+}
+
+pub fn is_half_even_expr(ctx: JsEmitCtx, expr_id: u32) -> bool {
+    if expr_id == taut_syntax.NO_ID { return true }
+    let e = unwrap_paren_expr(ctx.ast, expr_id)
+    match ctx.ast.exprs[e.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => ctx.ast.idents[name.to_u64()].name == "HalfEven",
+        taut_syntax.ExprKind.PathExpr { path } => {
+            let (_, last) = path_parts(ctx.ast, path)
+            last == "HalfEven"
+        }
+        taut_syntax.ExprKind.Field { field, .. } => ctx.ast.idents[field.to_u64()].name == "HalfEven",
+        _ => false,
+    }
+}
+
+pub fn is_half_even_arg(ctx: JsEmitCtx, arg_ids: [u32]) -> bool {
+    if arg_ids.len() == 2u64 { return true }
+    if arg_ids.len() < 3u64 { return false }
+    is_half_even_expr(ctx, arg_ids[2])
+}
+
+// ============================================================================
+// Composable-Effect-Certified Loop Fusion & Inline Array Higher-Order Loops
+// ============================================================================
+
+const STAGE_MAP: u8 = 1u8
+const STAGE_FILTER: u8 = 2u8
+const STAGE_FOLD: u8 = 3u8
+const STAGE_SUM_BY: u8 = 4u8
+const STAGE_COUNT_BY: u8 = 5u8
+const STAGE_ALL: u8 = 6u8
+const STAGE_ANY: u8 = 7u8
+
+@derive(Copy)
+struct ArrayStage {
+    kind: u8,
+    cb_id: u32,
+    init_id: u32,
+}
+
+fn match_array_hof_callee(ctx: JsEmitCtx, callee_id: u32) -> u8 {
+    let eff = unwrap_paren_expr(ctx.ast, callee_id)
+    match field_chain_parts(ctx.ast, eff) {
+        .Some((pre, fn_name)) => {
+            let mod_ns: view str = if pre.starts_with("Core.") { pre[5u64..] } else { pre }
+            if mod_ns != "Array" || is_user_mod_sym_js(ctx, pre, fn_name) {
+                return 0u8
+            }
+            if fn_name == "map" { return STAGE_MAP }
+            if fn_name == "filter" { return STAGE_FILTER }
+            if fn_name == "fold" { return STAGE_FOLD }
+            if fn_name == "sum_by" { return STAGE_SUM_BY }
+            if fn_name == "count_by" { return STAGE_COUNT_BY }
+            if fn_name == "all" { return STAGE_ALL }
+            if fn_name == "any" { return STAGE_ANY }
+            0u8
+        }
+        .None => 0u8,
+    }
+}
+
+fn collect_array_hof_args(
+    ctx: JsEmitCtx,
+    pipe_left: u32,
+    args: taut_syntax.SliceRange,
+    kind: u8,
+) -> Option<(u32, u32, u32)> {
+    // Reject invariant-annotated folds so runtime_check_specs invariants keep executing.
+    let arr_id: u32 = taut_syntax.NO_ID
+    let init_id: u32 = taut_syntax.NO_ID
+    let cb_id: u32 = taut_syntax.NO_ID
+    let pos_idx: u32 = 0u32
+    if pipe_left != taut_syntax.NO_ID {
+        arr_id = pipe_left
+        pos_idx = 1u32
+    }
+    let i: u32 = 0u32
+    while i < args.len {
+        let ca = ctx.ast.call_args[(args.start + i).to_u64()]
+        if ca.kind == 2u8 {
+            return .None
+        }
+        if kind == STAGE_FOLD {
+            if ca.kind == 1u8 && ca.label != taut_syntax.NO_ID {
+                let lbl = ctx.ast.idents[ca.label.to_u64()].name
+                if lbl == "arr" || lbl == "xs" || lbl == "array" { arr_id = ca.value }
+                else if lbl == "init" { init_id = ca.value }
+                else if lbl == "step" || lbl == "f" { cb_id = ca.value }
+                else { return .None }
+            } else {
+                if pos_idx == 0u32 { arr_id = ca.value }
+                else if pos_idx == 1u32 { init_id = ca.value }
+                else if pos_idx == 2u32 { cb_id = ca.value }
+                else { return .None }
+                pos_idx = pos_idx + 1u32
+            }
+        } else {
+            if ca.kind == 1u8 && ca.label != taut_syntax.NO_ID {
+                let lbl = ctx.ast.idents[ca.label.to_u64()].name
+                if lbl == "arr" || lbl == "xs" || lbl == "array" { arr_id = ca.value }
+                else if lbl == "f" || lbl == "pred" || lbl == "p" || lbl == "by" || lbl == "key" { cb_id = ca.value }
+                else { return .None }
+            } else {
+                if pos_idx == 0u32 { arr_id = ca.value }
+                else if pos_idx == 1u32 { cb_id = ca.value }
+                else { return .None }
+                pos_idx = pos_idx + 1u32
+            }
+        }
+        i = i + 1u32
+    }
+    if arr_id == taut_syntax.NO_ID || cb_id == taut_syntax.NO_ID { return .None }
+    if kind == STAGE_FOLD && init_id == taut_syntax.NO_ID { return .None }
+    .Some((arr_id, init_id, cb_id))
+}
+
+fn unwrap_array_hof_expr(ctx: JsEmitCtx, expr_id: u32) -> Option<(u32, ArrayStage)> {
+    let eff = unwrap_paren_expr(ctx.ast, expr_id)
+    match ctx.ast.exprs[eff.to_u64()].kind {
+        taut_syntax.ExprKind.Pipe { left, right } => {
+            let ru = unwrap_paren_expr(ctx.ast, right)
+            match ctx.ast.exprs[ru.to_u64()].kind {
+                taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+                    if trailing_block != taut_syntax.NO_ID { return .None }
+                    let kind = match_array_hof_callee(ctx, callee)
+                    if kind == 0u8 { return .None }
+                    match collect_array_hof_args(ctx, left, args, kind) {
+                        .Some((arr_id, init_id, cb_id)) => {
+                            .Some((arr_id, ArrayStage { kind, cb_id, init_id }))
+                        }
+                        .None => .None,
+                    }
+                }
+                _ => .None,
+            }
+        }
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            if trailing_block != taut_syntax.NO_ID { return .None }
+            let kind = match_array_hof_callee(ctx, callee)
+            if kind == 0u8 { return .None }
+            match collect_array_hof_args(ctx, taut_syntax.NO_ID, args, kind) {
+                .Some((arr_id, init_id, cb_id)) => {
+                    .Some((arr_id, ArrayStage { kind, cb_id, init_id }))
+                }
+                .None => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+fn ty_may_trap_construct(
+    env: taut_typecheck.TypeEnv,
+    ty: taut_typecheck.TypeId,
+    depth: u32,
+) -> bool {
+    if depth > 16u32 || ty.raw == taut_typecheck.NO_TYPE { return true }
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Int => false,
+        taut_typecheck.TypeKind.Int32 => false,
+        taut_typecheck.TypeKind.WrapInt32 => false,
+        taut_typecheck.TypeKind.BigInt => false,
+        taut_typecheck.TypeKind.Decimal53 { .. } => false,
+        taut_typecheck.TypeKind.DecimalBig { .. } => false,
+        taut_typecheck.TypeKind.Float64 => false,
+        taut_typecheck.TypeKind.FiniteFloat => false,
+        taut_typecheck.TypeKind.Bool => false,
+        taut_typecheck.TypeKind.Text => false,
+        taut_typecheck.TypeKind.StaticText => false,
+        taut_typecheck.TypeKind.Unit => false,
+        taut_typecheck.TypeKind.Never => false,
+        taut_typecheck.TypeKind.RoundingMode => false,
+        taut_typecheck.TypeKind.Domain { .. } => true,
+        taut_typecheck.TypeKind.Opaque { .. } => true,
+        taut_typecheck.TypeKind.Struct { def, args } => {
+            match env.struct_by_def.get_view(def.raw) {
+                .Some(si_idx) => {
+                    let si = env.structs[si_idx.to_u64()]
+                    if si.invariants_desc.len() > 0u64 { return true }
+                    let ai: u32 = 0u32
+                    while ai < args.len {
+                        if ty_may_trap_construct(env, env.pool.id_at(args, ai), depth + 1u32) {
+                            return true
+                        }
+                        ai = ai + 1u32
+                    }
+                    let fi: u64 = 0u64
+                    while fi < si.field_types.len() {
+                        if ty_may_trap_construct(env, si.field_types[fi], depth + 1u32) {
+                            return true
+                        }
+                        fi = fi + 1u64
+                    }
+                    false
+                }
+                .None => true,
+            }
+        }
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if ty_may_trap_construct(env, env.pool.id_at(elems, i), depth + 1u32) {
+                    return true
+                }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_typecheck.TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                if ty_may_trap_construct(env, env.pool.field_at(fields, i).ty, depth + 1u32) {
+                    return true
+                }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_typecheck.TypeKind.Array { elem } => ty_may_trap_construct(env, elem, depth + 1u32),
+        taut_typecheck.TypeKind.Secret { inner } => ty_may_trap_construct(env, inner, depth + 1u32),
+        _ => true,
+    }
+}
+
+fn is_plain_prim_ty_ast(ast: taut_syntax.Ast, ty_id: u32) -> bool {
+    if ty_id == taut_syntax.NO_ID || ty_id.to_u64() >= ast.types.len() {
+        return false
+    }
+    match ast.types[ty_id.to_u64()].kind {
+        taut_syntax.TypeKind.Named { path, args } => {
+            if args.len != 0u32 { return false }
+            let (pre, last) = path_parts(ast, path)
+            if !pre.is_empty() && pre != "Core" { return false }
+            last == "Int"
+                || last == "Int32"
+                || last == "WrapInt32"
+                || last == "BigInt"
+                || last == "Float64"
+                || last == "FiniteFloat"
+                || last == "Bool"
+                || last == "Text"
+                || last == "StaticText"
+                || last == "Unit"
+        }
+        _ => false,
+    }
+}
+
+fn is_safe_bounded_arith(ctx: JsEmitCtx, op: taut_syntax.BinOp, left: u32, right: u32) -> bool {
+    if ctx.erase_proved_active() { return true }
+    let lt = unwrap_rep_ty(ctx.type_env, ctx.expr_ty(left))
+    let rt = unwrap_rep_ty(ctx.type_env, ctx.expr_ty(right))
+    if lt.raw == taut_typecheck.NO_TYPE || rt.raw == taut_typecheck.NO_TYPE {
+        return false
+    }
+    let lk = ctx.type_env.pool.kind(lt)
+    let rk = ctx.type_env.pool.kind(rt)
+    if (lk is taut_typecheck.TypeKind.WrapInt32) && (rk is taut_typecheck.TypeKind.WrapInt32) {
+        return true
+    }
+    let is_i32 = (lk is taut_typecheck.TypeKind.Int32) && (rk is taut_typecheck.TypeKind.Int32)
+    let is_i53 = (lk is taut_typecheck.TypeKind.Int) && (rk is taut_typecheck.TypeKind.Int)
+    if !is_i32 && !is_i53 {
+        return false
+    }
+    let lim_lo: i64 = if is_i32 { -2147483648i64 } else { -9007199254740991i64 }
+    let lim_hi: i64 = if is_i32 { 2147483647i64 } else { 9007199254740991i64 }
+    match (expr_i64_bounds(ctx, left), expr_i64_bounds(ctx, right)) {
+        (.Some((alo, ahi)), .Some((blo, bhi))) => {
+            if alo < lim_lo || ahi > lim_hi || blo < lim_lo || bhi > lim_hi {
+                return false
+            }
+            match op {
+                taut_syntax.BinOp.Add => {
+                    (alo + blo) >= lim_lo && (ahi + bhi) <= lim_hi
+                }
+                taut_syntax.BinOp.Sub => {
+                    (alo - bhi) >= lim_lo && (ahi - blo) <= lim_hi
+                }
+                taut_syntax.BinOp.Mul => {
+                    alo >= 0i64 && blo >= 0i64 && (ahi == 0i64 || bhi <= lim_hi / ahi)
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn expr_has_control_effect(ctx: JsEmitCtx, expr_id: u32, depth: u32) -> bool {
+    if depth > 64u32 { return true }
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ctx.ast.exprs.len() {
+        return false
+    }
+    match ctx.ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.Await { .. } => true,
+        taut_syntax.ExprKind.TryProp { .. } => true,
+        taut_syntax.ExprKind.Fail { .. } => true,
+        taut_syntax.ExprKind.TryCatch { .. } => true,
+        taut_syntax.ExprKind.Paren { inner } => expr_has_control_effect(ctx, inner, depth + 1u32),
+        taut_syntax.ExprKind.Unary { operand, .. } => expr_has_control_effect(ctx, operand, depth + 1u32),
+        taut_syntax.ExprKind.Binary { left, right, .. } => {
+            expr_has_control_effect(ctx, left, depth + 1u32)
+                || expr_has_control_effect(ctx, right, depth + 1u32)
+        }
+        taut_syntax.ExprKind.Pipe { left, right } => {
+            expr_has_control_effect(ctx, left, depth + 1u32)
+                || expr_has_control_effect(ctx, right, depth + 1u32)
+        }
+        taut_syntax.ExprKind.Field { target, .. } => expr_has_control_effect(ctx, target, depth + 1u32),
+        taut_syntax.ExprKind.TupleIndex { target, .. } => expr_has_control_effect(ctx, target, depth + 1u32),
+        taut_syntax.ExprKind.Index { target, index } => {
+            expr_has_control_effect(ctx, target, depth + 1u32)
+                || expr_has_control_effect(ctx, index, depth + 1u32)
+        }
+        taut_syntax.ExprKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if expr_has_control_effect(ctx, ctx.ast.id_pool[(elems.start + i).to_u64()], depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.Array { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if expr_has_control_effect(ctx, ctx.ast.id_pool[(elems.start + i).to_u64()], depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.RecordLit { spread, fields } => {
+            if expr_has_control_effect(ctx, spread, depth + 1u32) { return true }
+            let i: u32 = 0u32
+            while i < fields.len {
+                if expr_has_control_effect(ctx, ctx.ast.field_inits[(fields.start + i).to_u64()].value, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.StructLit { spread, fields, .. } => {
+            if expr_has_control_effect(ctx, spread, depth + 1u32) { return true }
+            let i: u32 = 0u32
+            while i < fields.len {
+                if expr_has_control_effect(ctx, ctx.ast.field_inits[(fields.start + i).to_u64()].value, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            if expr_has_control_effect(ctx, callee, depth + 1u32) { return true }
+            if expr_has_control_effect(ctx, trailing_block, depth + 1u32) { return true }
+            let i: u32 = 0u32
+            while i < args.len {
+                if expr_has_control_effect(ctx, ctx.ast.call_args[(args.start + i).to_u64()].value, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.Assume { body, .. } => expr_has_control_effect(ctx, body, depth + 1u32),
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let i: u32 = 0u32
+            while i < stmts.len {
+                match ctx.ast.stmts[(stmts.start + i).to_u64()].kind {
+                    taut_syntax.StmtKind.Let { value, .. } => {
+                        if expr_has_control_effect(ctx, value, depth + 1u32) { return true }
+                    }
+                    taut_syntax.StmtKind.Expr { expr } => {
+                        if expr_has_control_effect(ctx, expr, depth + 1u32) { return true }
+                    }
+                }
+                i = i + 1u32
+            }
+            expr_has_control_effect(ctx, tail, depth + 1u32)
+        }
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            expr_has_control_effect(ctx, cond, depth + 1u32)
+                || expr_has_control_effect(ctx, then_blk, depth + 1u32)
+                || expr_has_control_effect(ctx, else_expr, depth + 1u32)
+        }
+        taut_syntax.ExprKind.Match { scrutinee, arms } => {
+            if expr_has_control_effect(ctx, scrutinee, depth + 1u32) { return true }
+            let i: u32 = 0u32
+            while i < arms.len {
+                if expr_has_control_effect(ctx, ctx.ast.match_arms[(arms.start + i).to_u64()].body, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.For { iter, key, body, .. } => {
+            expr_has_control_effect(ctx, iter, depth + 1u32)
+                || expr_has_control_effect(ctx, key, depth + 1u32)
+                || expr_has_control_effect(ctx, body, depth + 1u32)
+        }
+        taut_syntax.ExprKind.Lambda { body, .. } => expr_has_control_effect(ctx, body, depth + 1u32),
+        _ => false,
+    }
+}
+
+/// Fail-closed certification: returns `true` ONLY when `expr_id` is pure, synchronous,
+/// mutation-free, and trap-free (so fusing two stages cannot reorder traps or effects).
+fn is_fusion_certified_expr(ctx: JsEmitCtx, expr_id: u32, depth: u32) -> bool {
+    if depth > 64u32 || expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ctx.ast.exprs.len() {
+        return false
+    }
+    let e = ctx.ast.exprs[expr_id.to_u64()]
+    match e.kind {
+        taut_syntax.ExprKind.IntLit { .. } => true,
+        taut_syntax.ExprKind.FloatLit { .. } => true,
+        taut_syntax.ExprKind.DecLit { .. } => true,
+        taut_syntax.ExprKind.BoolLit { .. } => true,
+        taut_syntax.ExprKind.StrLit { .. } => true,
+        taut_syntax.ExprKind.MultilineStrLit { .. } => true,
+        taut_syntax.ExprKind.UnitLit => true,
+        taut_syntax.ExprKind.Var { .. } => true,
+        taut_syntax.ExprKind.PathExpr { .. } => true,
+        taut_syntax.ExprKind.Paren { inner } => is_fusion_certified_expr(ctx, inner, depth + 1u32),
+        taut_syntax.ExprKind.Field { target, .. } => is_fusion_certified_expr(ctx, target, depth + 1u32),
+        taut_syntax.ExprKind.TupleIndex { target, .. } => is_fusion_certified_expr(ctx, target, depth + 1u32),
+        taut_syntax.ExprKind.Unary { op, operand } => {
+            if op is taut_syntax.UnOp.Not {
+                is_fusion_certified_expr(ctx, operand, depth + 1u32)
+            } else if ctx.erase_proved_active() {
+                is_fusion_certified_expr(ctx, operand, depth + 1u32)
+            } else {
+                false
+            }
+        }
+        taut_syntax.ExprKind.Binary { op, left, right } => {
+            let ok_op: bool = match op {
+                taut_syntax.BinOp.Eq => true,
+                taut_syntax.BinOp.Neq => true,
+                taut_syntax.BinOp.Lt => true,
+                taut_syntax.BinOp.LtEq => true,
+                taut_syntax.BinOp.Gt => true,
+                taut_syntax.BinOp.GtEq => true,
+                taut_syntax.BinOp.And => true,
+                taut_syntax.BinOp.Or => true,
+                taut_syntax.BinOp.Add => is_safe_bounded_arith(ctx, op, left, right),
+                taut_syntax.BinOp.Sub => is_safe_bounded_arith(ctx, op, left, right),
+                taut_syntax.BinOp.Mul => is_safe_bounded_arith(ctx, op, left, right),
+                taut_syntax.BinOp.Div => ctx.erase_proved_active(),
+                taut_syntax.BinOp.Rem => ctx.erase_proved_active(),
+                _ => false,
+            }
+            ok_op
+                && is_fusion_certified_expr(ctx, left, depth + 1u32)
+                && is_fusion_certified_expr(ctx, right, depth + 1u32)
+        }
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            is_fusion_certified_expr(ctx, cond, depth + 1u32)
+                && is_fusion_certified_expr(ctx, then_blk, depth + 1u32)
+                && (else_expr == taut_syntax.NO_ID || is_fusion_certified_expr(ctx, else_expr, depth + 1u32))
+        }
+        taut_syntax.ExprKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if !is_fusion_certified_expr(ctx, ctx.ast.id_pool[(elems.start + i).to_u64()], depth + 1u32) {
+                    return false
+                }
+                i = i + 1u32
+            }
+            true
+        }
+        taut_syntax.ExprKind.RecordLit { spread, fields } => {
+            if spread != taut_syntax.NO_ID && !is_fusion_certified_expr(ctx, spread, depth + 1u32) {
+                return false
+            }
+            let i: u32 = 0u32
+            while i < fields.len {
+                if !is_fusion_certified_expr(ctx, ctx.ast.field_inits[(fields.start + i).to_u64()].value, depth + 1u32) {
+                    return false
+                }
+                i = i + 1u32
+            }
+            true
+        }
+        taut_syntax.ExprKind.StructLit { fields, spread, .. } => {
+            if !ctx.erase_proved_active() {
+                if spread != taut_syntax.NO_ID { return false }
+                let sty = ctx.expr_ty(expr_id)
+                if ty_may_trap_construct(ctx.type_env, sty, 0u32) {
+                    return false
+                }
+            }
+            if spread != taut_syntax.NO_ID && !is_fusion_certified_expr(ctx, spread, depth + 1u32) { return false }
+            let i: u32 = 0u32
+            while i < fields.len {
+                if !is_fusion_certified_expr(ctx, ctx.ast.field_inits[(fields.start + i).to_u64()].value, depth + 1u32) {
+                    return false
+                }
+                i = i + 1u32
+            }
+            true
+        }
+        taut_syntax.ExprKind.Block { stmts, tail, is_view } => {
+            if is_view { return false }
+            let i: u32 = 0u32
+            while i < stmts.len {
+                match ctx.ast.stmts[(stmts.start + i).to_u64()].kind {
+                    taut_syntax.StmtKind.Let { ty, value, .. } => {
+                        if !ctx.erase_proved_active() && ty != taut_syntax.NO_ID {
+                            if !is_plain_prim_ty_ast(ctx.ast, ty)
+                                || ty_may_trap_construct(ctx.type_env, ctx.expr_ty(value), 0u32)
+                            {
+                                return false
+                            }
+                        }
+                        if !is_fusion_certified_expr(ctx, value, depth + 1u32) { return false }
+                    }
+                    taut_syntax.StmtKind.Expr { .. } => return false,
+                }
+                i = i + 1u32
+            }
+            tail != taut_syntax.NO_ID && is_fusion_certified_expr(ctx, tail, depth + 1u32)
+        }
+        taut_syntax.ExprKind.Index { target, index } => {
+            ctx.erase_proved_active()
+                && is_fusion_certified_expr(ctx, target, depth + 1u32)
+                && is_fusion_certified_expr(ctx, index, depth + 1u32)
+        }
+        _ => false,
+    }
+}
+
+fn is_fusion_certified_lambda(ctx: JsEmitCtx, cb_id: u32, expected_arity: u32) -> bool {
+    let eff = unwrap_paren_expr(ctx.ast, cb_id)
+    match ctx.ast.exprs[eff.to_u64()].kind {
+        taut_syntax.ExprKind.Lambda { params, body, .. } => {
+            if params.len != expected_arity { return false }
+            is_fusion_certified_expr(ctx, body, 0u32)
+        }
+        _ => false,
+    }
+}
+
+fn emit_inline_cb_body(
+    mut ctx: JsEmitCtx,
+    cb_id: u32,
+    p0_js: view str,
+    p1_js: view str,
+) -> Option<str> {
+    let eff = unwrap_paren_expr(ctx.ast, cb_id)
+    match ctx.ast.exprs[eff.to_u64()].kind {
+        taut_syntax.ExprKind.Lambda { params, body, .. } => {
+            let saved_loop = ctx.loop_active
+            ctx.loop_active = false
+            ctx.push_scope()
+            if params.len >= 1u32 {
+                let nm0 = ctx.ast.idents[ctx.ast.lambda_params[params.start.to_u64()].name.to_u64()].name
+                if nm0 != "_" { ctx.bind_local(nm0, p0_js.to_owned(), js_no_type(), false) }
+            }
+            if params.len >= 2u32 {
+                let nm1 = ctx.ast.idents[ctx.ast.lambda_params[(params.start + 1u32).to_u64()].name.to_u64()].name
+                if nm1 != "_" { ctx.bind_local(nm1, p1_js.to_owned(), js_no_type(), false) }
+            }
+            let saved_p = clone_bytes(ctx.pending_stmts)
+            ctx.pending_stmts = std.bytes.Bytes.new()
+            let bjs = capture_expr_js(mut ctx, body)
+            let bp = if ctx.pending_stmts.len() > 0u64 { bytes_to_str_lossy(ctx.pending_stmts) } else { "" }
+            ctx.pending_stmts = move saved_p
+            ctx.pop_scope()
+            ctx.loop_active = saved_loop
+            if bp.is_empty() {
+                .Some(bjs)
+            } else {
+                .Some("(() => { ${bp}return ${bjs}; })()")
+            }
+        }
+        _ => .None,
+    }
+}
+
+fn lambda_body_ty_kind(ctx: JsEmitCtx, cb_id: u32) -> u8 {
+    // 0 = Int/default, 1 = Decimal53, 2 = BigInt/DecimalBig
+    let eff = unwrap_paren_expr(ctx.ast, cb_id)
+    match ctx.ast.exprs[eff.to_u64()].kind {
+        taut_syntax.ExprKind.Lambda { body, .. } => {
+            let bt = unwrap_rep_ty(ctx.type_env, ctx.expr_ty(body))
+            if bt.raw == taut_typecheck.NO_TYPE { return 0u8 }
+            match ctx.type_env.pool.kind(bt) {
+                taut_typecheck.TypeKind.Decimal53 { .. } => 1u8,
+                taut_typecheck.TypeKind.BigInt => 2u8,
+                taut_typecheck.TypeKind.DecimalBig { .. } => 2u8,
+                _ => 0u8,
+            }
+        }
+        _ => 0u8,
+    }
+}
+
+/// Detects and lowers certified pure `Array` pipelines (`>= 2` stages) into a single
+/// `/* taut-fused */` flat `for` loop with zero intermediate array allocations.
+pub fn try_emit_fused_array_pipeline(mut ctx: JsEmitCtx, root_expr_id: u32) -> bool {
+    if !ctx.opt.enable_opt || ctx.contract_mode || ctx.in_contract {
+        return false
+    }
+    let rev_stages: Vec<ArrayStage> = Vec.new()
+    let cur: u32 = root_expr_id
+    let first: bool = true
+    loop {
+        match unwrap_array_hof_expr(ctx, cur) {
+            .Some((src, st)) => {
+                // Only the outermost stage may be a terminal (`fold`/`sum_by`/`count_by`/`all`/`any`).
+                if !first && st.kind != STAGE_MAP && st.kind != STAGE_FILTER {
+                    break
+                }
+                let arity: u32 = if st.kind == STAGE_FOLD { 2u32 } else { 1u32 }
+                if !is_fusion_certified_lambda(ctx, st.cb_id, arity) {
+                    return false
+                }
+                rev_stages.push(st)
+                cur = src
+                first = false
+            }
+            .None => break,
+        }
+    }
+    if rev_stages.len() < 2u64 {
+        return false
+    }
+    let n_st: u64 = rev_stages.len()
+    let stages: Vec<ArrayStage> = Vec.with_capacity(n_st)
+    let ri: u64 = n_st
+    while ri > 0u64 {
+        ri = ri - 1u64
+        stages.push(rev_stages[ri])
+    }
+    let term_kind: u8 = stages[n_st - 1u64].kind
+    let term_cb: u32 = stages[n_st - 1u64].cb_id
+    let term_init: u32 = stages[n_st - 1u64].init_id
+    let src_js: str = capture_expr_js(mut ctx, cur)
+    let arr_t = ctx.fresh_tmp()
+    let idx_t = ctx.fresh_tmp()
+    let val_t = ctx.fresh_tmp()
+    let acc_t = ctx.fresh_tmp()
+    let sum_kind: u8 = if term_kind == STAGE_SUM_BY { lambda_body_ty_kind(ctx, term_cb) } else { 0u8 }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("(() => { /* taut-fused */ const ${arr_t} = ${src_js}; ")
+    if term_kind == STAGE_MAP || term_kind == STAGE_FILTER {
+        out.push_str("const ${acc_t} = []; ")
+    } else if term_kind == STAGE_FOLD {
+        let init_js = capture_expr_js(mut ctx, term_init)
+        out.push_str("let ${acc_t} = ${init_js}; ")
+    } else if term_kind == STAGE_SUM_BY {
+        out.push_str(if sum_kind == 2u8 { "let ${acc_t} = 0n; " } else { "let ${acc_t} = 0; " })
+    } else if term_kind == STAGE_COUNT_BY {
+        out.push_str("let ${acc_t} = 0; ")
+    } else if term_kind == STAGE_ALL {
+        out.push_str("let ${acc_t} = true; ")
+    } else if term_kind == STAGE_ANY {
+        out.push_str("let ${acc_t} = false; ")
+    }
+    out.push_str("for (let ${idx_t} = 0; ${idx_t} < ${arr_t}.length; ${idx_t}++) { let ${val_t} = ${arr_t}[${idx_t}]; ")
+    let si: u64 = 0u64
+    while si + 1u64 < n_st {
+        let st = stages[si]
+        match emit_inline_cb_body(mut ctx, st.cb_id, val_t, "") {
+            .Some(bjs) => {
+                if st.kind == STAGE_MAP {
+                    out.push_str("${val_t} = ${bjs}; ")
+                } else {
+                    out.push_str("if (!(${bjs})) continue; ")
+                }
+            }
+            .None => return false,
+        }
+        si = si + 1u64
+    }
+    if term_kind == STAGE_FOLD {
+        match emit_inline_cb_body(mut ctx, term_cb, acc_t, val_t) {
+            .Some(bjs) => out.push_str("${acc_t} = ${bjs}; "),
+            .None => return false,
+        }
+    } else {
+        match emit_inline_cb_body(mut ctx, term_cb, val_t, "") {
+            .Some(bjs) => {
+                if term_kind == STAGE_MAP {
+                    out.push_str("${acc_t}.push(${bjs}); ")
+                } else if term_kind == STAGE_FILTER {
+                    out.push_str("if (${bjs}) ${acc_t}.push(${val_t}); ")
+                } else if term_kind == STAGE_SUM_BY {
+                    if sum_kind == 2u8 {
+                        out.push_str("${acc_t} += ${bjs}; ")
+                    } else if sum_kind == 1u8 {
+                        if ctx.erase_proved_active() {
+                            out.push_str("${acc_t} = ${acc_t} + (${bjs}); ")
+                        } else {
+                            out.push_str("${acc_t} = _d53Add(${acc_t}, ${bjs}); ")
+                        }
+                    } else {
+                        if ctx.erase_proved_active() {
+                            out.push_str("${acc_t} = ${acc_t} + (${bjs}); ")
+                        } else {
+                            out.push_str("${acc_t} = _i53Add(${acc_t}, ${bjs}); ")
+                        }
+                    }
+                } else if term_kind == STAGE_COUNT_BY {
+                    out.push_str("if (${bjs}) ${acc_t}++; ")
+                } else if term_kind == STAGE_ALL {
+                    out.push_str("if (!(${bjs})) { ${acc_t} = false; break; } ")
+                } else if term_kind == STAGE_ANY {
+                    out.push_str("if (${bjs}) { ${acc_t} = true; break; } ")
+                }
+            }
+            .None => return false,
+        }
+    }
+    out.push_str("} return ${acc_t}; })()")
+    ctx.out.push_bytes(out.view_of())
+    true
+}
+
+/// Emits a flat `PACKED` `for` loop inlining a single `Array` higher-order callback
+/// (zero per-element closure call overhead) when `ctx.opt.enable_opt` is active.
+pub fn try_emit_inline_array_hof(
+    mut ctx: JsEmitCtx,
+    kind: u8,
+    arr_id: u32,
+    init_id: u32,
+    cb_id: u32,
+) -> bool {
+    if !ctx.opt.enable_opt || ctx.contract_mode || ctx.in_contract {
+        return false
+    }
+    let eff = unwrap_paren_expr(ctx.ast, cb_id)
+    let arity: u32 = if kind == STAGE_FOLD { 2u32 } else { 1u32 }
+    match ctx.ast.exprs[eff.to_u64()].kind {
+        taut_syntax.ExprKind.Lambda { params, body, .. } => {
+            if params.len != arity { return false }
+            if expr_has_control_effect(ctx, body, 0u32) { return false }
+        }
+        _ => return false,
+    }
+    let arr_js = capture_expr_js(mut ctx, arr_id)
+    let arr_t = ctx.fresh_tmp()
+    let idx_t = ctx.fresh_tmp()
+    let val_t = ctx.fresh_tmp()
+    let acc_t = ctx.fresh_tmp()
+    let sum_kind: u8 = if kind == STAGE_SUM_BY { lambda_body_ty_kind(ctx, cb_id) } else { 0u8 }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("(() => { const ${arr_t} = ${arr_js}; ")
+    if kind == STAGE_MAP || kind == STAGE_FILTER {
+        out.push_str("const ${acc_t} = []; ")
+    } else if kind == STAGE_FOLD {
+        let init_js = capture_expr_js(mut ctx, init_id)
+        out.push_str("let ${acc_t} = ${init_js}; ")
+    } else if kind == STAGE_SUM_BY {
+        out.push_str(if sum_kind == 2u8 { "let ${acc_t} = 0n; " } else { "let ${acc_t} = 0; " })
+    } else if kind == STAGE_COUNT_BY {
+        out.push_str("let ${acc_t} = 0; ")
+    } else if kind == STAGE_ALL {
+        out.push_str("let ${acc_t} = true; ")
+    } else if kind == STAGE_ANY {
+        out.push_str("let ${acc_t} = false; ")
+    }
+    out.push_str("for (let ${idx_t} = 0; ${idx_t} < ${arr_t}.length; ${idx_t}++) { const ${val_t} = ${arr_t}[${idx_t}]; ")
+    if kind == STAGE_FOLD {
+        match emit_inline_cb_body(mut ctx, cb_id, acc_t, val_t) {
+            .Some(bjs) => out.push_str("${acc_t} = ${bjs}; "),
+            .None => return false,
+        }
+    } else {
+        match emit_inline_cb_body(mut ctx, cb_id, val_t, "") {
+            .Some(bjs) => {
+                if kind == STAGE_MAP {
+                    out.push_str("${acc_t}.push(${bjs}); ")
+                } else if kind == STAGE_FILTER {
+                    out.push_str("if (${bjs}) ${acc_t}.push(${val_t}); ")
+                } else if kind == STAGE_SUM_BY {
+                    if sum_kind == 2u8 {
+                        out.push_str("${acc_t} += ${bjs}; ")
+                    } else if sum_kind == 1u8 {
+                        if ctx.erase_proved_active() {
+                            out.push_str("${acc_t} = ${acc_t} + (${bjs}); ")
+                        } else {
+                            out.push_str("${acc_t} = _d53Add(${acc_t}, ${bjs}); ")
+                        }
+                    } else {
+                        if ctx.erase_proved_active() {
+                            out.push_str("${acc_t} = ${acc_t} + (${bjs}); ")
+                        } else {
+                            out.push_str("${acc_t} = _i53Add(${acc_t}, ${bjs}); ")
+                        }
+                    }
+                } else if kind == STAGE_COUNT_BY {
+                    out.push_str("if (${bjs}) ${acc_t}++; ")
+                } else if kind == STAGE_ALL {
+                    out.push_str("if (!(${bjs})) { ${acc_t} = false; break; } ")
+                } else if kind == STAGE_ANY {
+                    out.push_str("if (${bjs}) { ${acc_t} = true; break; } ")
+                }
+            }
+            .None => return false,
+        }
+    }
+    out.push_str("} return ${acc_t}; })()")
+    ctx.out.push_bytes(out.view_of())
+    true
 }

@@ -4400,7 +4400,7 @@ fn emit_inline_opaque_check(
     op_info: view taut_typecheck.OpaqueInfo,
     val_js: view str,
 ) {
-    if op_info.invariants_desc.len() == 0u64 { return }
+    if ctx.erase_proved_active() || op_info.invariants_desc.len() == 0u64 { return }
     let mod_name: view str = ctx.type_env.modules[op_info.mod_idx.to_u64()].name
     let mprefix: str = mangle_mod_prefix(mod_name)
     ctx.write_indent()
@@ -5918,7 +5918,7 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
                     let mn: str = mod_name_of_idx(ctx.type_env, s.mod_idx).to_owned()
                     // Astra Contracts.tt:7: enforce struct invariants inside contracts too!
                     // R1: skip own invariant recursion when constructing `self`'s struct inside its own invariant!
-                    let mk = if ctx.in_contract && ctx.self_struct_def == s.def.raw {
+                    let mk = if ctx.erase_proved_active() || (ctx.in_contract && ctx.self_struct_def == s.def.raw) {
                         let cls = qualify_mod_sym(ctx, s.mod_idx, "_S$$${mangle_mod_prefix(mn)}$$${s.name}")
                         "new ${cls}"
                     } else {
@@ -6949,6 +6949,9 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
             emit_binary_js(mut ctx, op, left, right)
         }
         taut_syntax.ExprKind.Pipe { left, right } => {
+            if ctx.opt.enable_opt && !ctx.contract_mode && !ctx.in_contract && try_emit_fused_array_pipeline(mut ctx, expr_id) {
+                return
+            }
             let do_itry = ctx.in_try_body && !cur_suppress_itry && is_pipe_rhs_fallible_js(ctx, right)
             if do_itry {
                 let cp = ctx.smap_mark()
@@ -7277,6 +7280,9 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
             }
         }
         taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            if ctx.opt.enable_opt && !ctx.contract_mode && !ctx.in_contract && trailing_block == taut_syntax.NO_ID && try_emit_fused_array_pipeline(mut ctx, expr_id) {
+                return
+            }
             let do_itry = ctx.in_try_body && !cur_suppress_itry && is_callee_fallible_js(ctx, callee)
             if do_itry {
                 let cp = ctx.smap_mark()
@@ -13834,6 +13840,7 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
             emit_args_list(mut ctx, sl_ids.view_of()); ctx.out.push_byte(41u8); return true
         }
         if fn_name == "map" && arg_ids.len() == 2u64 {
+            if try_emit_inline_array_hof(mut ctx, 1u8, arg_ids[0], taut_syntax.NO_ID, arg_ids[1]) { return true }
             emit_hof_2arg_call(mut ctx, "_arrMap(", arg_ids[0], arg_ids[1], false); return true
         }
         if fn_name == "fold" && arg_ids.len() == 3u64 {
@@ -14022,21 +14029,26 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
                     return true
                 }
             }
+            if try_emit_inline_array_hof(mut ctx, 3u8, arr_id, init_id, step_id) { return true }
             emit_hof_3arg_call(mut ctx, "_arrFold(", arr_id, init_id, step_id, true); return true
         }
         if fn_name == "filter" && arg_ids.len() == 2u64 {
+            if try_emit_inline_array_hof(mut ctx, 2u8, arg_ids[0], taut_syntax.NO_ID, arg_ids[1]) { return true }
             ctx.out.push_str("_arrFilter("); emit_args_list(mut ctx, arg_ids); ctx.out.push_byte(41u8); return true
         }
         if fn_name == "try_map" && arg_ids.len() == 2u64 {
             emit_hof_2arg_call(mut ctx, "_arrTryMap(", arg_ids[0], arg_ids[1], true); return true
         }
         if fn_name == "count_by" && arg_ids.len() == 2u64 {
+            if try_emit_inline_array_hof(mut ctx, 5u8, arg_ids[0], taut_syntax.NO_ID, arg_ids[1]) { return true }
             ctx.out.push_str("_arrCountBy("); emit_args_list(mut ctx, arg_ids); ctx.out.push_byte(41u8); return true
         }
         if fn_name == "all" && arg_ids.len() == 2u64 {
+            if try_emit_inline_array_hof(mut ctx, 6u8, arg_ids[0], taut_syntax.NO_ID, arg_ids[1]) { return true }
             ctx.out.push_str("_arrAll("); emit_args_list(mut ctx, arg_ids); ctx.out.push_byte(41u8); return true
         }
         if fn_name == "any" && arg_ids.len() == 2u64 {
+            if try_emit_inline_array_hof(mut ctx, 7u8, arg_ids[0], taut_syntax.NO_ID, arg_ids[1]) { return true }
             ctx.out.push_str("_arrAny("); emit_args_list(mut ctx, arg_ids); ctx.out.push_byte(41u8); return true
         }
         if fn_name == "contains" && arg_ids.len() == 2u64 {
@@ -14252,6 +14264,7 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
             return true
         }
         if fn_name == "sum_by" && arg_ids.len() == 2u64 {
+            if try_emit_inline_array_hof(mut ctx, 4u8, arg_ids[0], taut_syntax.NO_ID, arg_ids[1]) { return true }
             let sym_sb: view str = if ctx.contract_mode { "_cSumBy(" } else { "_arrSumBy(" }
             emit_hof_2arg_call(mut ctx, sym_sb, arg_ids[0], arg_ids[1], false); return true
         }
@@ -14499,6 +14512,18 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
             let s_out = if ctx.cur_fn_ret_ty.raw != taut_typecheck.NO_TYPE {
                 match get_dec_scale(ctx.type_env, ctx.cur_fn_ret_ty) { .Some(s) => s, .None => s_a }
             } else { s_a }
+            if fn_name == "mul" && !ctx.contract_mode && !is_big {
+                let shift_i: i64 = (s_a + s_b).to_i64() - s_out.to_i64()
+                if shift_i >= 1i64 && shift_i <= 15i64 && is_half_even_arg(ctx, arg_ids) {
+                    let den: i64 = pow10_i64(shift_i.to_u32())
+                    ctx.out.push_str("_d53MulHalfEven(")
+                    emit_expr_js(mut ctx, arg_ids[0])
+                    ctx.out.push_str(", ")
+                    emit_expr_js(mut ctx, arg_ids[1])
+                    ctx.out.push_str(", ${den}, ${den}n)")
+                    return true
+                }
+            }
             let h = if ctx.contract_mode {
                 if fn_name == "mul" { "_cDecMul" } else { "_cDecDiv" }
             } else if is_big {
@@ -14712,6 +14737,18 @@ fn emit_decimal_op_js(
         }
     }
     let is_big = out_big || is_dec_big_ty(ctx.type_env, t0) || is_dec_big_ty(ctx.type_env, t1)
+    if fn_name == "mul" && !ctx.contract_mode && !is_big {
+        let shift_i: i64 = (s_a + s_b).to_i64() - s_out.to_i64()
+        if shift_i >= 1i64 && shift_i <= 15i64 && is_half_even_expr(ctx, round_expr) {
+            let den: i64 = pow10_i64(shift_i.to_u32())
+            ctx.out.push_str("_d53MulHalfEven(")
+            emit_expr_js(mut ctx, pos[0])
+            ctx.out.push_str(", ")
+            emit_expr_js(mut ctx, pos[1])
+            ctx.out.push_str(", ${den}, ${den}n)")
+            return true
+        }
+    }
     let h = if ctx.contract_mode {
         if fn_name == "mul" { "_cDecMul" } else { "_cDecDiv" }
     } else if is_big {

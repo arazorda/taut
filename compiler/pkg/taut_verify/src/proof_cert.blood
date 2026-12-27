@@ -91,12 +91,349 @@ pub fn extract_bare_proved_fns(rep: ProjectVerifyReport) -> ProvedErasureSet {
     }
 }
 
+fn is_high_assurance_ast(lvl: taut_syntax.AssuranceLevel) -> bool {
+    (lvl is taut_syntax.AssuranceLevel.L2) || (lvl is taut_syntax.AssuranceLevel.L3)
+}
+
+fn last_dotted_seg(s: view str) -> view str {
+    let i: u64 = s.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if s.byte(i) == 46u8 {
+            return s[(i + 1u64)..]
+        }
+    }
+    s
+}
+
+fn try_extract_dotted_path(ast: view taut_syntax.Ast, expr_id: u32) -> Option<str> {
+    if expr_id == taut_syntax.NO_ID { return Option.None }
+    match ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.Paren { inner } => try_extract_dotted_path(ast, inner),
+        taut_syntax.ExprKind.Var { name } => Option.Some(ast.idents[name.to_u64()].name.clone()),
+        taut_syntax.ExprKind.PathExpr { path } => Option.Some(taut_syntax.Ast.path_str(ast, path)),
+        taut_syntax.ExprKind.Field { target, field } => {
+            let prefix = try_extract_dotted_path(ast, target)?
+            let fnm: view str = ast.idents[field.to_u64()].name
+            Option.Some("${prefix}.${fnm}")
+        }
+        _ => Option.None,
+    }
+}
+
+fn resolve_callee_qns(
+    ast: view taut_syntax.Ast,
+    mname: view str,
+    mod_names: view std.Set<str>,
+    all_mod_fns: view std.Set<str>,
+    raw_path: view str,
+    is_call_pos: bool,
+    shadowed: view std.Set<str>,
+    mut out_callees: Vec<str>,
+) {
+    // Split on last '.'
+    let dot_idx: u64 = raw_path.len()
+    let found_dot: bool = false
+    let i: u64 = raw_path.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if raw_path.byte(i) == 46u8 {
+            dot_idx = i
+            found_dot = true
+            break
+        }
+    }
+    if !found_dot {
+        if shadowed.contains(raw_path.to_owned()) { return }
+        let qn: str = "${mname}.${raw_path}"
+        if all_mod_fns.contains(qn.clone()) {
+            out_callees.push(qn)
+        }
+        return
+    }
+    let mod_part: view str = raw_path[0u64..dot_idx]
+    let fn_part: view str = raw_path[(dot_idx + 1u64)..]
+    if mod_names.contains(mod_part.to_owned()) {
+        let qn: str = "${mod_part}.${fn_part}"
+        if is_call_pos || all_mod_fns.contains(qn.clone()) {
+            out_callees.push(qn)
+        }
+        return
+    }
+    if mod_part == last_dotted_seg(mname) {
+        let qn: str = "${mname}.${fn_part}"
+        if all_mod_fns.contains(qn.clone()) {
+            out_callees.push(qn)
+        }
+        return
+    }
+    let ii: u64 = 0u64
+    while ii < ast.imports.len() {
+        let imp_path: str = taut_syntax.Ast.path_str(ast, ast.imports[ii].path)
+        if last_dotted_seg(imp_path) == mod_part {
+            let qn: str = "${imp_path}.${fn_part}"
+            let is_builtin_core: bool = is_builtin_pure_core_mod(imp_path)
+                && !mod_names.contains(imp_path.clone())
+                && !all_mod_fns.contains(qn.clone())
+            if !is_builtin_core && (is_call_pos || all_mod_fns.contains(qn.clone())) {
+                out_callees.push(qn)
+            }
+        }
+        ii = ii + 1u64
+    }
+}
+
+fn is_builtin_pure_core_mod(p: view str) -> bool {
+    p == "Core.Array" || p == "Core.Decimal" || p == "Core.Text"
+    || p == "Core.Int" || p == "Core.Int32" || p == "Core.WrapInt32"
+    || p == "Core.BigInt" || p == "Core.Float64" || p == "Core.FiniteFloat"
+    || p == "Core.Math" || p == "Core.Bool" || p == "Core.Option"
+    || p == "Core.Result" || p == "Core.RoundingMode"
+}
+
+fn clone_str_set(s: view std.Set<str>) -> std.Set<str> {
+    let out: std.Set<str> = std.Set.new()
+    for k in s.items_view() {
+        let _ = out.insert(k.clone())
+    }
+    out
+}
+
+fn collect_pat_bindings(ast: view taut_syntax.Ast, pat_id: u32, mut out: std.Set<str>) {
+    if pat_id == taut_syntax.NO_ID { return }
+    match ast.pats[pat_id.to_u64()].kind {
+        taut_syntax.PatKind.Var { name } => {
+            let _ = out.insert(ast.idents[name.to_u64()].name.clone())
+        }
+        taut_syntax.PatKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                collect_pat_bindings(ast, ast.id_pool[(elems.start + i).to_u64()], mut out)
+                i = i + 1u32
+            }
+        }
+        taut_syntax.PatKind.Record { fields, .. } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                let fp = ast.field_pats[(fields.start + i).to_u64()]
+                if fp.shorthand {
+                    let _ = out.insert(ast.idents[fp.name.to_u64()].name.clone())
+                } else {
+                    collect_pat_bindings(ast, fp.pat, mut out)
+                }
+                i = i + 1u32
+            }
+        }
+        taut_syntax.PatKind.Ctor { is_tuple, is_record, args, fields, .. } => {
+            if is_tuple {
+                let i: u32 = 0u32
+                while i < args.len {
+                    collect_pat_bindings(ast, ast.id_pool[(args.start + i).to_u64()], mut out)
+                    i = i + 1u32
+                }
+            }
+            if is_record {
+                let i: u32 = 0u32
+                while i < fields.len {
+                    let fp = ast.field_pats[(fields.start + i).to_u64()]
+                    if fp.shorthand {
+                        let _ = out.insert(ast.idents[fp.name.to_u64()].name.clone())
+                    } else {
+                        collect_pat_bindings(ast, fp.pat, mut out)
+                    }
+                    i = i + 1u32
+                }
+            }
+        }
+        taut_syntax.PatKind.Or { alts } => {
+            let i: u32 = 0u32
+            while i < alts.len {
+                collect_pat_bindings(ast, ast.id_pool[(alts.start + i).to_u64()], mut out)
+                i = i + 1u32
+            }
+        }
+        _ => {},
+    }
+}
+
+fn pc_collect_expr_callees(
+    ast: view taut_syntax.Ast,
+    expr_id: u32,
+    mname: view str,
+    mod_names: view std.Set<str>,
+    all_mod_fns: view std.Set<str>,
+    shadowed: view std.Set<str>,
+    mut out_callees: Vec<str>,
+    mut has_assume: bool,
+) {
+    if expr_id == taut_syntax.NO_ID { return }
+    match ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => {
+            let nm: view str = ast.idents[name.to_u64()].name
+            resolve_callee_qns(ast, mname, mod_names, all_mod_fns, nm, false, shadowed, mut out_callees)
+        }
+        taut_syntax.ExprKind.PathExpr { path } => {
+            let ps: str = taut_syntax.Ast.path_str(ast, path)
+            resolve_callee_qns(ast, mname, mod_names, all_mod_fns, ps, false, shadowed, mut out_callees)
+        }
+        taut_syntax.ExprKind.Field { target, field: _ } => {
+            match try_extract_dotted_path(ast, expr_id) {
+                Option.Some(ps) => {
+                    resolve_callee_qns(ast, mname, mod_names, all_mod_fns, ps, false, shadowed, mut out_callees)
+                }
+                Option.None => {
+                    pc_collect_expr_callees(ast, target, mname, mod_names, all_mod_fns, shadowed, mut out_callees, mut has_assume)
+                }
+            }
+        }
+        taut_syntax.ExprKind.Paren { inner } => {
+            pc_collect_expr_callees(ast, inner, mname, mod_names, all_mod_fns, shadowed, mut out_callees, mut has_assume)
+        }
+        taut_syntax.ExprKind.Tuple { elems } | taut_syntax.ExprKind.Array { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                pc_collect_expr_callees(ast, ast.id_pool[(elems.start + i).to_u64()], mname, mod_names, all_mod_fns, shadowed, mut out_callees, mut has_assume)
+                i = i + 1u32
+            }
+        }
+        taut_syntax.ExprKind.RecordLit { spread, fields } | taut_syntax.ExprKind.StructLit { spread, fields, .. } => {
+            pc_collect_expr_callees(ast, spread, mname, mod_names, all_mod_fns, shadowed, mut out_callees, mut has_assume)
+            let i: u32 = 0u32
+            while i < fields.len {
+                let fi = ast.field_inits[(fields.start + i).to_u64()]
+                pc_collect_expr_callees(ast, fi.value, mname, mod_names, all_mod_fns, shadowed, mut out_callees, mut has_assume)
+                i = i + 1u32
+            }
+        }
+        taut_syntax.ExprKind.Unary { operand, .. } => {
+            pc_collect_expr_callees(ast, operand, mname, mod_names, all_mod_fns, shadowed, mut out_callees, mut has_assume)
+        }
+        taut_syntax.ExprKind.Binary { left, right, .. } => {
+            pc_collect_expr_callees(ast, left, mname, mod_names, all_mod_fns, shadowed, mut out_callees, mut has_assume)
+            pc_collect_expr_callees(ast, right, mname, mod_names, all_mod_fns, shadowed, mut out_callees, mut has_assume)
+        }
+        taut_syntax.ExprKind.Pipe { left, right } => {
+            pc_collect_expr_callees(ast, left, mname, mod_names, all_mod_fns, shadowed, mut out_callees, mut has_assume)
+            match try_extract_dotted_path(ast, right) {
+                Option.Some(ps) => {
+                    resolve_callee_qns(ast, mname, mod_names, all_mod_fns, ps, true, shadowed, mut out_callees)
+                }
+                Option.None => {
+                    pc_collect_expr_callees(ast, right, mname, mod_names, all_mod_fns, shadowed, mut out_callees, mut has_assume)
+                }
+            }
+        }
+        taut_syntax.ExprKind.TupleIndex { target, .. }
+        | taut_syntax.ExprKind.Await { target }
+        | taut_syntax.ExprKind.TryProp { target } => {
+            pc_collect_expr_callees(ast, target, mname, mod_names, all_mod_fns, shadowed, mut out_callees, mut has_assume)
+        }
+        taut_syntax.ExprKind.Index { target, index } => {
+            pc_collect_expr_callees(ast, target, mname, mod_names, all_mod_fns, shadowed, mut out_callees, mut has_assume)
+            pc_collect_expr_callees(ast, index, mname, mod_names, all_mod_fns, shadowed, mut out_callees, mut has_assume)
+        }
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            match try_extract_dotted_path(ast, callee) {
+                Option.Some(ps) => {
+                    resolve_callee_qns(ast, mname, mod_names, all_mod_fns, ps, true, shadowed, mut out_callees)
+                }
+                Option.None => {
+                    pc_collect_expr_callees(ast, callee, mname, mod_names, all_mod_fns, shadowed, mut out_callees, mut has_assume)
+                }
+            }
+            let i: u32 = 0u32
+            while i < args.len {
+                let a = ast.call_args[(args.start + i).to_u64()]
+                pc_collect_expr_callees(ast, a.value, mname, mod_names, all_mod_fns, shadowed, mut out_callees, mut has_assume)
+                i = i + 1u32
+            }
+            pc_collect_expr_callees(ast, trailing_block, mname, mod_names, all_mod_fns, shadowed, mut out_callees, mut has_assume)
+        }
+        taut_syntax.ExprKind.Fail { error } => {
+            pc_collect_expr_callees(ast, error, mname, mod_names, all_mod_fns, shadowed, mut out_callees, mut has_assume)
+        }
+        taut_syntax.ExprKind.Assume { body, .. } => {
+            has_assume = true
+            pc_collect_expr_callees(ast, body, mname, mod_names, all_mod_fns, shadowed, mut out_callees, mut has_assume)
+        }
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let local_shadow: std.Set<str> = clone_str_set(shadowed)
+            let i: u32 = 0u32
+            while i < stmts.len {
+                let st = ast.stmts[(stmts.start + i).to_u64()]
+                match st.kind {
+                    taut_syntax.StmtKind.Let { pat, value, .. } => {
+                        pc_collect_expr_callees(ast, value, mname, mod_names, all_mod_fns, local_shadow, mut out_callees, mut has_assume)
+                        collect_pat_bindings(ast, pat, mut local_shadow)
+                    }
+                    taut_syntax.StmtKind.Expr { expr } => {
+                        pc_collect_expr_callees(ast, expr, mname, mod_names, all_mod_fns, local_shadow, mut out_callees, mut has_assume)
+                    }
+                }
+                i = i + 1u32
+            }
+            pc_collect_expr_callees(ast, tail, mname, mod_names, all_mod_fns, local_shadow, mut out_callees, mut has_assume)
+        }
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            pc_collect_expr_callees(ast, cond, mname, mod_names, all_mod_fns, shadowed, mut out_callees, mut has_assume)
+            pc_collect_expr_callees(ast, then_blk, mname, mod_names, all_mod_fns, shadowed, mut out_callees, mut has_assume)
+            pc_collect_expr_callees(ast, else_expr, mname, mod_names, all_mod_fns, shadowed, mut out_callees, mut has_assume)
+        }
+        taut_syntax.ExprKind.Match { scrutinee, arms } => {
+            pc_collect_expr_callees(ast, scrutinee, mname, mod_names, all_mod_fns, shadowed, mut out_callees, mut has_assume)
+            let i: u32 = 0u32
+            while i < arms.len {
+                let arm = ast.match_arms[(arms.start + i).to_u64()]
+                let local_shadow: std.Set<str> = clone_str_set(shadowed)
+                collect_pat_bindings(ast, arm.pat, mut local_shadow)
+                pc_collect_expr_callees(ast, arm.body, mname, mod_names, all_mod_fns, local_shadow, mut out_callees, mut has_assume)
+                i = i + 1u32
+            }
+        }
+        taut_syntax.ExprKind.For { pat, iter, key, body } => {
+            pc_collect_expr_callees(ast, iter, mname, mod_names, all_mod_fns, shadowed, mut out_callees, mut has_assume)
+            let local_shadow: std.Set<str> = clone_str_set(shadowed)
+            collect_pat_bindings(ast, pat, mut local_shadow)
+            pc_collect_expr_callees(ast, key, mname, mod_names, all_mod_fns, local_shadow, mut out_callees, mut has_assume)
+            pc_collect_expr_callees(ast, body, mname, mod_names, all_mod_fns, local_shadow, mut out_callees, mut has_assume)
+        }
+        taut_syntax.ExprKind.TryCatch { body, arms } => {
+            pc_collect_expr_callees(ast, body, mname, mod_names, all_mod_fns, shadowed, mut out_callees, mut has_assume)
+            let i: u32 = 0u32
+            while i < arms.len {
+                let arm = ast.match_arms[(arms.start + i).to_u64()]
+                let local_shadow: std.Set<str> = clone_str_set(shadowed)
+                collect_pat_bindings(ast, arm.pat, mut local_shadow)
+                pc_collect_expr_callees(ast, arm.body, mname, mod_names, all_mod_fns, local_shadow, mut out_callees, mut has_assume)
+                i = i + 1u32
+            }
+        }
+        taut_syntax.ExprKind.Lambda { params, body, .. } => {
+            let local_shadow: std.Set<str> = clone_str_set(shadowed)
+            let i: u32 = 0u32
+            while i < params.len {
+                let lp = ast.lambda_params[(params.start + i).to_u64()]
+                let _ = local_shadow.insert(ast.idents[lp.name.to_u64()].name.clone())
+                i = i + 1u32
+            }
+            pc_collect_expr_callees(ast, body, mname, mod_names, all_mod_fns, local_shadow, mut out_callees, mut has_assume)
+        }
+        _ => {},
+    }
+}
+
 /// Filters a `ProvedErasureSet` against parsed source files, keeping only pure synchronous
-/// executable functions (`uses {}`, not `remote`, not `spec`/`proof`/`proof_law`).
+/// executable functions (`uses {}`, not `remote`, not `spec`/`proof`/`proof_law`) in `L2`/`L3`
+/// modules, AND enforcing downward-closure under internal/cross-module calls so any caller
+/// that transitively reaches an `L0`/`L1`/unproved/`ProvedModulo`/foreign function is excluded
+/// (SPEC §4.4).
 pub fn filter_erasure_set_pure_sync(
     es: ProvedErasureSet,
     contents: [str],
 ) -> ProvedErasureSet {
+    let asts: Vec<taut_syntax.Ast> = Vec.new()
+    let mod_names: std.Set<str> = std.Set.new()
+    let all_mod_fns: std.Set<str> = std.Set.new()
     let eligible: std.Set<str> = std.Set.new()
     let ci: u64 = 0u64
     while ci < contents.len() {
@@ -108,47 +445,143 @@ pub fn filter_erasure_set_pure_sync(
         match ast_opt {
             Option.Some(ast) => {
                 let mname: str = taut_syntax.Ast.path_str(ast, ast.header.name)
+                let _ = mod_names.insert(mname.clone())
+                let mod_hi: bool = is_high_assurance_ast(ast.header.level)
                 let di: u64 = 0u64
                 while di < ast.decls.len() {
                     match ast.decls[di] {
                         taut_syntax.TopDecl.Fn(f) => {
+                            let fname: view str = ast.idents[f.name.to_u64()].name
+                            let qn: str = "${mname}.${fname}"
+                            let _ = all_mod_fns.insert(qn.clone())
                             let is_plain: bool = f.modifier is taut_syntax.FnModifier.Fn
                             let is_pure: bool = f.uses.len == 0u32
                             let has_body: bool = f.body != taut_syntax.NO_ID
-                            if is_plain && is_pure && has_body {
-                                let fname: view str = ast.idents[f.name.to_u64()].name
-                                let _ = eligible.insert("${mname}.${fname}")
+                            if mod_hi && is_plain && is_pure && has_body {
+                                let _ = eligible.insert(qn)
                             }
+                        },
+                        taut_syntax.TopDecl.ForeignFn(ff) => {
+                            let fstr: str = taut_syntax.Ast.path_str(ast, ff.target)
+                            let fname: view str = last_dotted_seg(fstr)
+                            let _ = all_mod_fns.insert("${mname}.${fname}")
                         },
                         _ => {},
                     }
                     di = di + 1u64
                 }
+                asts.push(ast)
             },
             Option.None => {},
         }
         ci = ci + 1u64
     }
 
+    // Seed candidate set = `es.proved_fns` ∩ `eligible`.
     let out_set: std.Set<str> = std.Set.new()
-    let out_list: Vec<str> = Vec.new()
-    let extra_skipped: u64 = 0u64
+    let cand_list: Vec<str> = Vec.new()
+    let extra_unproved: u64 = 0u64
     let i: u64 = 0u64
     while i < es.proved_fn_list.len() {
         let qn: view str = es.proved_fn_list[i]
         if eligible.contains(qn.to_owned()) {
             let _ = out_set.insert(qn.to_owned())
-            out_list.push(qn.to_owned())
+            cand_list.push(qn.to_owned())
         } else {
-            extra_skipped = extra_skipped + 1u64
+            extra_unproved = extra_unproved + 1u64
         }
         i = i + 1u64
     }
+
+    // Collect call edges for every candidate function.
+    let callee_map: std.Map<str, Vec<str>> = std.Map.new()
+    let tainted_assume: std.Set<str> = std.Set.new()
+    let ai: u64 = 0u64
+    while ai < asts.len() {
+        let ast: view taut_syntax.Ast = asts[ai]
+        if is_high_assurance_ast(ast.header.level) {
+            let mname: str = taut_syntax.Ast.path_str(ast, ast.header.name)
+            let di: u64 = 0u64
+            while di < ast.decls.len() {
+                match ast.decls[di] {
+                    taut_syntax.TopDecl.Fn(f) => {
+                        let fname: view str = ast.idents[f.name.to_u64()].name
+                        let qn: str = "${mname}.${fname}"
+                        if out_set.contains(qn.clone()) {
+                            let shadowed: std.Set<str> = std.Set.new()
+                            let pi: u32 = 0u32
+                            while pi < f.params.len {
+                                let p = ast.fn_params[(f.params.start + pi).to_u64()]
+                                let _ = shadowed.insert(ast.idents[p.name.to_u64()].name.clone())
+                                pi = pi + 1u32
+                            }
+                            let callees: Vec<str> = Vec.new()
+                            let has_assume: bool = false
+                            pc_collect_expr_callees(ast, f.body, mname, mod_names, all_mod_fns, shadowed, mut callees, mut has_assume)
+                            if has_assume {
+                                let _ = tainted_assume.insert(qn.clone())
+                            }
+                            let _ = callee_map.insert(qn, callees)
+                        }
+                    },
+                    _ => {},
+                }
+                di = di + 1u64
+            }
+        }
+        ai = ai + 1u64
+    }
+
+    // Downward-closure fixpoint: exclude any caller reaching `assume` or any function not in `out_set`.
+    let extra_modulo: u64 = 0u64
+    let changed: bool = true
+    while changed {
+        changed = false
+        let ci2: u64 = 0u64
+        while ci2 < cand_list.len() {
+            let qn: view str = cand_list[ci2]
+            if out_set.contains(qn.to_owned()) {
+                let drop: bool = tainted_assume.contains(qn.to_owned())
+                if !drop {
+                    match callee_map.get_view(qn.to_owned()) {
+                        Option.Some(cs) => {
+                            let ei: u64 = 0u64
+                            while ei < cs.len() {
+                                if !out_set.contains(cs[ei].clone()) {
+                                    drop = true
+                                    break
+                                }
+                                ei = ei + 1u64
+                            }
+                        }
+                        Option.None => {},
+                    }
+                }
+                if drop {
+                    let _ = out_set.remove(qn.to_owned())
+                    extra_modulo = extra_modulo + 1u64
+                    changed = true
+                }
+            }
+            ci2 = ci2 + 1u64
+        }
+    }
+
+    let out_list: Vec<str> = Vec.new()
+    let oi: u64 = 0u64
+    while oi < cand_list.len() {
+        let qn: view str = cand_list[oi]
+        if out_set.contains(qn.to_owned()) {
+            out_list.push(qn.to_owned())
+        }
+        oi = oi + 1u64
+    }
+
     ProvedErasureSet {
         proved_fns: out_set,
         proved_fn_list: out_list,
-        skipped_modulo_count: es.skipped_modulo_count,
-        skipped_unproved_count: es.skipped_unproved_count + extra_skipped,
+        skipped_modulo_count: es.skipped_modulo_count + extra_modulo,
+        skipped_unproved_count: es.skipped_unproved_count + extra_unproved,
     }
 }
 

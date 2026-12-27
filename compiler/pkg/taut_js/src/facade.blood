@@ -561,6 +561,159 @@ fn fg_is_recursive_ty(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) ->
     fg_is_recursive_ty_rec(env, ty, mut visiting, 0u32)
 }
 
+fn fg_ty_statically_flat_rec(
+    env: taut_typecheck.TypeEnv,
+    ty: taut_typecheck.TypeId,
+    depth: u32,
+    mut visiting: Vec<u32>,
+    mut leaves: u32,
+    mut max_bytes: u64,
+) -> bool {
+    if depth > 12u32 || ty.raw == taut_typecheck.NO_TYPE || leaves >= 32u32 {
+        return false
+    }
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Int
+        | taut_typecheck.TypeKind.Int32
+        | taut_typecheck.TypeKind.WrapInt32
+        | taut_typecheck.TypeKind.Float64
+        | taut_typecheck.TypeKind.FiniteFloat
+        | taut_typecheck.TypeKind.Bool
+        | taut_typecheck.TypeKind.Unit
+        | taut_typecheck.TypeKind.RoundingMode => {
+            leaves = leaves + 1u32
+            leaves <= 32u32
+        }
+        taut_typecheck.TypeKind.Decimal53 { .. } => {
+            leaves = leaves + 1u32
+            max_bytes = max_bytes + 48u64
+            leaves <= 32u32 && max_bytes <= 33554432u64
+        }
+        taut_typecheck.TypeKind.BigInt => {
+            leaves = leaves + 1u32
+            max_bytes = max_bytes + 2048u64
+            leaves <= 32u32 && max_bytes <= 33554432u64
+        }
+        taut_typecheck.TypeKind.Text | taut_typecheck.TypeKind.StaticText => {
+            leaves = leaves + 1u32
+            max_bytes = max_bytes + 33554432u64
+            leaves <= 32u32 && max_bytes <= 33554432u64
+        }
+        taut_typecheck.TypeKind.Array { .. }
+        | taut_typecheck.TypeKind.View { .. }
+        | taut_typecheck.TypeKind.Fn { .. }
+        | taut_typecheck.TypeKind.Adt { .. }
+        | taut_typecheck.TypeKind.DecimalBig { .. } => false,
+        taut_typecheck.TypeKind.Secret { inner } => {
+            fg_ty_statically_flat_rec(env, inner, depth + 1u32, mut visiting, mut leaves, mut max_bytes)
+        }
+        taut_typecheck.TypeKind.Domain { def, .. } => {
+            match env.domain_by_def.get_view(def.raw) {
+                .Some(di) => {
+                    let d = env.domains[di.to_u64()]
+                    if d.base_str.starts_with("DecimalBig") {
+                        return false
+                    }
+                    fg_ty_statically_flat_rec(env, d.base_ty, depth + 1u32, mut visiting, mut leaves, mut max_bytes)
+                }
+                .None => false,
+            }
+        }
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            if elems.len == 0u32 {
+                leaves = leaves + 1u32
+                return leaves <= 32u32
+            }
+            let i: u32 = 0u32
+            while i < elems.len {
+                if !fg_ty_statically_flat_rec(env, env.pool.id_at(elems, i), depth + 1u32, mut visiting, mut leaves, mut max_bytes) {
+                    return false
+                }
+                i = i + 1u32
+            }
+            true
+        }
+        taut_typecheck.TypeKind.Record { fields } => {
+            if fields.len == 0u32 {
+                leaves = leaves + 1u32
+                return leaves <= 32u32
+            }
+            let i: u32 = 0u32
+            while i < fields.len {
+                if !fg_ty_statically_flat_rec(env, env.pool.field_at(fields, i).ty, depth + 1u32, mut visiting, mut leaves, mut max_bytes) {
+                    return false
+                }
+                i = i + 1u32
+            }
+            true
+        }
+        taut_typecheck.TypeKind.Struct { def, args } => {
+            if args.len > 0u32 { return false }
+            let vi: u64 = 0u64
+            while vi < visiting.len() {
+                if visiting[vi] == def.raw { return false }
+                vi = vi + 1u64
+            }
+            match env.struct_by_def.get_view(def.raw) {
+                .Some(si) => {
+                    let s = env.structs[si.to_u64()]
+                    visiting.push(def.raw)
+                    if s.field_types.len() == 0u64 {
+                        leaves = leaves + 1u32
+                        let _ = try { visiting.pop()? } catch { _ => 0u32 }
+                        return leaves <= 32u32
+                    }
+                    let i: u64 = 0u64
+                    while i < s.field_types.len() {
+                        if !fg_ty_statically_flat_rec(env, s.field_types[i], depth + 1u32, mut visiting, mut leaves, mut max_bytes) {
+                            let _ = try { visiting.pop()? } catch { _ => 0u32 }
+                            return false
+                        }
+                        i = i + 1u64
+                    }
+                    let _ = try { visiting.pop()? } catch { _ => 0u32 }
+                    true
+                }
+                .None => false,
+            }
+        }
+        taut_typecheck.TypeKind.Opaque { def, args } => {
+            if def.raw == env.url_def.raw || def.raw == env.class_list_def.raw {
+                leaves = leaves + 1u32
+                return leaves <= 32u32
+            }
+            if args.len > 0u32 { return false }
+            let vi: u64 = 0u64
+            while vi < visiting.len() {
+                if visiting[vi] == def.raw { return false }
+                vi = vi + 1u64
+            }
+            match env.opaque_by_def.get_view(def.raw) {
+                .Some(oi) => {
+                    let op = env.opaques[oi.to_u64()]
+                    if op.is_foreign { return false }
+                    visiting.push(def.raw)
+                    let ok = fg_ty_statically_flat_rec(env, op.base_ty, depth + 1u32, mut visiting, mut leaves, mut max_bytes)
+                    let _ = try { visiting.pop()? } catch { _ => 0u32 }
+                    ok
+                }
+                .None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn ty_is_statically_flat(
+    env: taut_typecheck.TypeEnv,
+    ty: taut_typecheck.TypeId,
+    mut leaves: u32,
+    mut max_bytes: u64,
+) -> bool {
+    let visiting: Vec<u32> = Vec.new()
+    fg_ty_statically_flat_rec(env, ty, 0u32, mut visiting, mut leaves, mut max_bytes)
+}
+
 fn fg_needs_budget(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, depth: u32) -> bool {
     if depth > 12u32 || ty.raw == taut_typecheck.NO_TYPE {
         return true
@@ -946,11 +1099,17 @@ fn ensure_struct_ingress(
     let arg_tys = fg_collect_args(fg.pool, ty)
     let mn = mod_name_of_idx(env, s.mod_idx)
     let mp = mangle_mod_prefix(mn)
-    let mk_sym = if s.mod_idx == fg.mod_idx {
-        "_mk$$${mp}$$${s.name}"
+    let ctor_sym = if s.mod_idx == fg.mod_idx {
+        "_S$$${mp}$$${s.name}"
     } else {
-        "_M$$${mp}._mk$$${mp}$$${s.name}"
+        "_M$$${mp}._S$$${mp}$$${s.name}"
     }
+    let chk_sym = if s.mod_idx == fg.mod_idx {
+        "_checkStruct$$${mp}$$${s.name}"
+    } else {
+        "_M$$${mp}._checkStruct$$${mp}$$${s.name}"
+    }
+    let has_inv = s.invariants_desc.len() > 0u64
     let b = std.bytes.Bytes.new()
     b.push_str("function ${fn_nm}(raw, d, b, secret) {\n")
     b.push_str("  if (d >= ${MAX_BOUNDARY_DEPTH}) return _bfCap(\"Taut.Boundary.DepthLimitExceeded\", \"Maximum nesting depth (32) exceeded\", ${fg_json_str(s.name)}, secret);\n")
@@ -980,15 +1139,29 @@ fn ensure_struct_ingress(
         b.push_str("  if (${guard}) return _f${fi}.field(${fg_json_str(fnm)});\n")
         fi = fi + 1u64
     }
-    // R1: Construct internal struct first, then run whole-`self` invariant inside `_mk$`!
-    b.push_str("  try { return ${mk_sym}(")
-    fi = 0u64
-    while fi < s.field_names.len() {
-        if fi > 0u64 { b.push_str(", ") }
-        b.push_str("_f${fi}")
-        fi = fi + 1u64
+    // Commit 143: All fields & domain bounds are already validated above; construct
+    // the internal struct directly and only invoke `_checkStruct$` when cross-field
+    // invariants exist (preserving exact `Taut.Boundary.InvariantViolation`).
+    if has_inv {
+        b.push_str("  const _st = new ${ctor_sym}(")
+        fi = 0u64
+        while fi < s.field_names.len() {
+            if fi > 0u64 { b.push_str(", ") }
+            b.push_str("_f${fi}")
+            fi = fi + 1u64
+        }
+        b.push_str(");\n")
+        b.push_str("  try { return ${chk_sym}(_st); } catch { return _bfInv(${fg_json_str(s.name)}, secret); }\n")
+    } else {
+        b.push_str("  return new ${ctor_sym}(")
+        fi = 0u64
+        while fi < s.field_names.len() {
+            if fi > 0u64 { b.push_str(", ") }
+            b.push_str("_f${fi}")
+            fi = fi + 1u64
+        }
+        b.push_str(");\n")
     }
-    b.push_str("); } catch { return _bfInv(${fg_json_str(s.name)}, secret); }\n")
     b.push_str("}\n")
     fg.ingress_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
     fn_nm
@@ -2971,6 +3144,293 @@ pub fn emit_facade_helpers_js() -> std.bytes.Bytes {
     b
 }
 
+struct FastReqOperand {
+    js: str,
+    kind: u32, // 1 = safe integer, 2 + scale = Decimal53(scale)
+    is_lit: bool,
+    lit_val: i64,
+}
+
+fn fg_safe_num_kind(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> u32 {
+    if ty.raw == taut_typecheck.NO_TYPE { return 0u32 }
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Int
+        | taut_typecheck.TypeKind.Int32
+        | taut_typecheck.TypeKind.WrapInt32 => 1u32,
+        taut_typecheck.TypeKind.Decimal53 { scale } => 2u32 + scale.to_u32(),
+        taut_typecheck.TypeKind.Domain { def, .. } => {
+            match env.domain_by_def.get_view(def.raw) {
+                .Some(di) => {
+                    let d = env.domains[di.to_u64()]
+                    if d.has_scale {
+                        if d.base_str.starts_with("Decimal53") && d.scale <= 1000u32 {
+                            2u32 + d.scale
+                        } else {
+                            0u32
+                        }
+                    } else if d.base_str == "Int" || d.base_str == "Int32" || d.base_str == "WrapInt32" {
+                        1u32
+                    } else {
+                        0u32
+                    }
+                }
+                .None => 0u32,
+            }
+        }
+        _ => 0u32,
+    }
+}
+
+fn fg_try_parse_safe_int_lit(raw: view str) -> Option<i64> {
+    if raw.is_empty() { return Option.None }
+    if raw.ends_with("n") || raw.ends_with("bi") || raw.ends_with("N") || raw.ends_with("BI") {
+        return Option.None
+    }
+    let neg: bool = false
+    let i: u64 = 0u64
+    if raw.byte(0u64) == 45u8 {
+        neg = true
+        i = 1u64
+    }
+    let end: u64 = raw.len()
+    if end >= 3u64 && raw[(end - 3u64)..] == "i32" {
+        end = end - 3u64
+    }
+    let acc: i64 = 0i64
+    let saw_digit: bool = false
+    while i < end {
+        let ch = raw.byte(i)
+        if ch == 95u8 {
+            i = i + 1u64
+            continue
+        }
+        if ch < 48u8 || ch > 57u8 { return Option.None }
+        let d: i64 = (ch - 48u8).to_i64()
+        if acc > 900719925474099i64 || (acc == 900719925474099i64 && d > 1i64) {
+            return Option.None
+        }
+        acc = acc * 10i64 + d
+        saw_digit = true
+        i = i + 1u64
+    }
+    if !saw_digit { return Option.None }
+    Option.Some(if neg && acc != 0i64 { 0i64 - acc } else { acc })
+}
+
+fn fg_try_parse_safe_dec_lit(raw: view str) -> Option<(i64, u32)> {
+    if raw.is_empty() { return Option.None }
+    if raw.ends_with("bd") || raw.ends_with("BD") || raw.ends_with("D") {
+        return Option.None
+    }
+    let end: u64 = raw.len()
+    if end >= 1u64 && raw.byte(end - 1u64) == 100u8 {
+        end = end - 1u64
+    }
+    let neg: bool = false
+    let i: u64 = 0u64
+    if i < end && raw.byte(0u64) == 45u8 {
+        neg = true
+        i = 1u64
+    }
+    let acc: i64 = 0i64
+    let scale: u32 = 0u32
+    let seen_dot: bool = false
+    let saw_digit: bool = false
+    while i < end {
+        let ch = raw.byte(i)
+        if ch == 95u8 {
+            i = i + 1u64
+            continue
+        }
+        if ch == 46u8 {
+            if seen_dot { return Option.None }
+            seen_dot = true
+            i = i + 1u64
+            continue
+        }
+        if ch < 48u8 || ch > 57u8 { return Option.None }
+        let d: i64 = (ch - 48u8).to_i64()
+        if acc > 900719925474099i64 || (acc == 900719925474099i64 && d > 1i64) {
+            return Option.None
+        }
+        acc = acc * 10i64 + d
+        if seen_dot {
+            scale = scale + 1u32
+            if scale > 1000u32 { return Option.None }
+        }
+        saw_digit = true
+        i = i + 1u64
+    }
+    if !saw_digit { return Option.None }
+    Option.Some((if neg && acc != 0i64 { 0i64 - acc } else { acc }, scale))
+}
+
+fn fg_find_param_idx(fn_info: view taut_typecheck.FnInfo, name: view str) -> Option<u64> {
+    let pi: u64 = 0u64
+    while pi < fn_info.param_names.len() {
+        if fn_info.param_names[pi] == name {
+            return Option.Some(pi)
+        }
+        pi = pi + 1u64
+    }
+    Option.None
+}
+
+fn fg_try_fast_req_operand(
+    ctx: view JsEmitCtx,
+    fn_info: view taut_typecheck.FnInfo,
+    expr_id: u32,
+) -> Option<FastReqOperand> {
+    match ctx.ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.Paren { inner } => fg_try_fast_req_operand(ctx, fn_info, inner),
+        taut_syntax.ExprKind.Unary { op, operand } => {
+            if !(op is taut_syntax.UnOp.Neg) { return Option.None }
+            match ctx.ast.exprs[operand.to_u64()].kind {
+                taut_syntax.ExprKind.IntLit { raw } => {
+                    let v: i64 = fg_try_parse_safe_int_lit(raw)?
+                    let nv: i64 = if v == 0i64 { 0i64 } else { 0i64 - v }
+                    Option.Some(FastReqOperand { js: "${nv}", kind: 1u32, is_lit: true, lit_val: nv })
+                }
+                taut_syntax.ExprKind.DecLit { raw } => {
+                    let (v, sc) = fg_try_parse_safe_dec_lit(raw)?
+                    let nv: i64 = if v == 0i64 { 0i64 } else { 0i64 - v }
+                    Option.Some(FastReqOperand { js: "${nv}", kind: 2u32 + sc, is_lit: true, lit_val: nv })
+                }
+                _ => Option.None,
+            }
+        }
+        taut_syntax.ExprKind.IntLit { raw } => {
+            let v: i64 = fg_try_parse_safe_int_lit(raw)?
+            Option.Some(FastReqOperand { js: "${v}", kind: 1u32, is_lit: true, lit_val: v })
+        }
+        taut_syntax.ExprKind.DecLit { raw } => {
+            let (v, sc) = fg_try_parse_safe_dec_lit(raw)?
+            Option.Some(FastReqOperand { js: "${v}", kind: 2u32 + sc, is_lit: true, lit_val: v })
+        }
+        taut_syntax.ExprKind.Var { name } => {
+            let nm: view str = ctx.ast.idents[name.to_u64()].name
+            let pi: u64 = fg_find_param_idx(fn_info, nm)?
+            let k: u32 = fg_safe_num_kind(ctx.type_env, fn_info.param_types[pi])
+            if k == 0u32 { return Option.None }
+            Option.Some(FastReqOperand { js: "_p${pi}", kind: k, is_lit: false, lit_val: 0i64 })
+        }
+        taut_syntax.ExprKind.Field { target, field } => {
+            let pnm: view str = match ctx.ast.exprs[target.to_u64()].kind {
+                taut_syntax.ExprKind.Var { name } => ctx.ast.idents[name.to_u64()].name,
+                _ => return Option.None,
+            }
+            let pi: u64 = fg_find_param_idx(fn_info, pnm)?
+            let pty = fn_info.param_types[pi]
+            match ctx.type_env.pool.kind(pty) {
+                taut_typecheck.TypeKind.Struct { def, args } => {
+                    if args.len > 0u32 { return Option.None }
+                    match ctx.type_env.struct_by_def.get_view(def.raw) {
+                        .Some(si) => {
+                            let s = ctx.type_env.structs[si.to_u64()]
+                            let fnm: view str = ctx.ast.idents[field.to_u64()].name
+                            let fi: u64 = 0u64
+                            while fi < s.field_names.len() {
+                                if s.field_names[fi] == fnm {
+                                    let k: u32 = fg_safe_num_kind(ctx.type_env, s.field_types[fi])
+                                    if k == 0u32 { return Option.None }
+                                    return Option.Some(FastReqOperand {
+                                        js: "_p${pi}.${mangle_js_field(fnm)}",
+                                        kind: k,
+                                        is_lit: false,
+                                        lit_val: 0i64,
+                                    })
+                                }
+                                fi = fi + 1u64
+                            }
+                            Option.None
+                        }
+                        .None => Option.None,
+                    }
+                }
+                _ => Option.None,
+            }
+        }
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            if trailing_block != taut_syntax.NO_ID || args.len != 1u32 { return Option.None }
+            let is_arr_len: bool = match ctx.ast.exprs[callee.to_u64()].kind {
+                taut_syntax.ExprKind.PathExpr { path } => {
+                    let ps: str = taut_syntax.Ast.path_str(ctx.ast, path)
+                    ps == "Array.len" || ps == "Core.Array.len"
+                }
+                taut_syntax.ExprKind.Field { target, field } => {
+                    let fnm: view str = ctx.ast.idents[field.to_u64()].name
+                    if fnm != "len" {
+                        false
+                    } else {
+                        match ctx.ast.exprs[target.to_u64()].kind {
+                            taut_syntax.ExprKind.Var { name } => ctx.ast.idents[name.to_u64()].name == "Array",
+                            taut_syntax.ExprKind.PathExpr { path } => {
+                                let ps: str = taut_syntax.Ast.path_str(ctx.ast, path)
+                                ps == "Array" || ps == "Core.Array"
+                            }
+                            _ => false,
+                        }
+                    }
+                }
+                _ => false,
+            }
+            if !is_arr_len { return Option.None }
+            let arg = ctx.ast.call_args[args.start.to_u64()]
+            if arg.kind != 0u8 || arg.label != taut_syntax.NO_ID { return Option.None }
+            let anm: view str = match ctx.ast.exprs[arg.value.to_u64()].kind {
+                taut_syntax.ExprKind.Var { name } => ctx.ast.idents[name.to_u64()].name,
+                _ => return Option.None,
+            }
+            let pi: u64 = fg_find_param_idx(fn_info, anm)?
+            if !(ctx.type_env.pool.kind(fn_info.param_types[pi]) is taut_typecheck.TypeKind.Array { .. }) {
+                return Option.None
+            }
+            Option.Some(FastReqOperand { js: "_p${pi}.length", kind: 1u32, is_lit: false, lit_val: 0i64 })
+        }
+        _ => Option.None,
+    }
+}
+
+fn try_emit_fast_facade_req_guard(
+    ctx: view JsEmitCtx,
+    fn_info: view taut_typecheck.FnInfo,
+    expr_id: u32,
+) -> Option<str> {
+    match ctx.ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.Paren { inner } => try_emit_fast_facade_req_guard(ctx, fn_info, inner),
+        taut_syntax.ExprKind.Binary { op, left, right } => {
+            if op is taut_syntax.BinOp.And {
+                let l = try_emit_fast_facade_req_guard(ctx, fn_info, left)?
+                let r = try_emit_fast_facade_req_guard(ctx, fn_info, right)?
+                return Option.Some("(${l} && ${r})")
+            }
+            if op is taut_syntax.BinOp.Or {
+                let l = try_emit_fast_facade_req_guard(ctx, fn_info, left)?
+                let r = try_emit_fast_facade_req_guard(ctx, fn_info, right)?
+                return Option.Some("(${l} || ${r})")
+            }
+            let op_js: view str = match op {
+                taut_syntax.BinOp.Lt => "<",
+                taut_syntax.BinOp.LtEq => "<=",
+                taut_syntax.BinOp.Gt => ">",
+                taut_syntax.BinOp.GtEq => ">=",
+                taut_syntax.BinOp.Eq => "===",
+                taut_syntax.BinOp.Neq => "!==",
+                _ => return Option.None,
+            }
+            let l = fg_try_fast_req_operand(ctx, fn_info, left)?
+            let r = fg_try_fast_req_operand(ctx, fn_info, right)?
+            let l_is_zero = l.is_lit && l.lit_val == 0i64
+            let r_is_zero = r.is_lit && r.lit_val == 0i64
+            if l.kind != r.kind && !l_is_zero && !r_is_zero {
+                return Option.None
+            }
+            Option.Some("(${l.js} ${op_js} ${r.js})")
+        }
+        _ => Option.None,
+    }
+}
+
 /// Emits the complete hostile-JS dual-entry public facade for one `pub export fn`
 /// (exact `#449` signature!). Prefixes generated per-facade helper classes with the
 /// function name so multiple `pub export fn`s in one module never collide.
@@ -2986,15 +3446,25 @@ pub fn emit_public_facade(
     let hns = "${mod_prefix}$$${fn_info.name}"
     let fg = FacadeGen.new(ctx.type_env, ctx.mod_name, mod_prefix, hns, ctx.mod_idx, ctx.runtime_check_specs)
 
-    let needs_budget: bool = false
+    let all_flat: bool = true
+    let flat_leaves: u32 = 0u32
+    let flat_bytes: u64 = 0u64
     let pi: u64 = 0u64
     while pi < fn_info.param_types.len() {
-        if fg_needs_budget(ctx.type_env, fn_info.param_types[pi], 0u32) {
-            needs_budget = true
+        if !ty_is_statically_flat(ctx.type_env, fn_info.param_types[pi], mut flat_leaves, mut flat_bytes) {
+            all_flat = false
             break
         }
         pi = pi + 1u64
     }
+    if all_flat {
+        let ret_leaves: u32 = 0u32
+        let ret_bytes: u64 = 0u64
+        if !ty_is_statically_flat(ctx.type_env, fn_info.ret_type, mut ret_leaves, mut ret_bytes) {
+            all_flat = false
+        }
+    }
+    let needs_budget: bool = !all_flat
 
     let is_async_fn: bool = fn_info_is_async(fn_info)
     if is_async_fn {
@@ -3074,13 +3544,20 @@ pub fn emit_public_facade(
         let ri: u32 = 0u32
         while ri < fn_decl.req_clauses.len {
             let rid = ctx.ast.id_pool[(fn_decl.req_clauses.start + ri).to_u64()]
-            let rjs = capture_expr_js(mut ctx, rid)
-            let rp_s = if ctx.pending_stmts.len() > 0u64 {
-                let s = bytes_to_str_lossy(ctx.pending_stmts)
-                ctx.pending_stmts = std.bytes.Bytes.new()
-                s
-            } else { "" }
-            facade_b.push_str("  try { ${rp_s}if (!(${rjs})) return _toBndErr(_bfPre(${fg_json_str(fn_info.name)}, ${ri}, false)); } catch (_e) { if (_e === _WD) _trapDivByZero(\"Division by zero\"); if (_e === _WD_OOB) _trapIndex(\"Array index out of bounds\"); throw _e; }\n")
+            match try_emit_fast_facade_req_guard(ctx, fn_info, rid) {
+                Option.Some(fast_r) => {
+                    facade_b.push_str("  if (!${fast_r}) return _toBndErr(_bfPre(${fg_json_str(fn_info.name)}, ${ri}, false));\n")
+                }
+                Option.None => {
+                    let rjs = capture_expr_js(mut ctx, rid)
+                    let rp_s = if ctx.pending_stmts.len() > 0u64 {
+                        let s = bytes_to_str_lossy(ctx.pending_stmts)
+                        ctx.pending_stmts = std.bytes.Bytes.new()
+                        s
+                    } else { "" }
+                    facade_b.push_str("  try { ${rp_s}if (!(${rjs})) return _toBndErr(_bfPre(${fg_json_str(fn_info.name)}, ${ri}, false)); } catch (_e) { if (_e === _WD) _trapDivByZero(\"Division by zero\"); if (_e === _WD_OOB) _trapIndex(\"Array index out of bounds\"); throw _e; }\n")
+                }
+            }
             ri = ri + 1u32
         }
         ctx.in_contract = prev_c
