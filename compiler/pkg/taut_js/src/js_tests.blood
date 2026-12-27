@@ -1565,6 +1565,71 @@ pub export fn fold_await_init(xs: Array(Pos), n: Int) -> Pos uses { Async } =
     assert f_start > 0u64 && f_body.contains("const _fi_") && aw_pos < iife_pos
 }
 
+test "phase 4 c145: fold await hoisting (all sites) and unannotated fused fold accumulator guards" {
+    let async_src = r#"module Async145
+level L1
+realm server
+import Core.Array
+
+fn load_xs(n: Int) -> Array(Int) uses { Async } = [n]
+fn load_init(n: Int) -> Int uses { Async } = n
+
+pub export fn pipe_init_await(xs: Array(Int), n: Int) -> Int uses { Async } =
+  xs |> Array.fold(init: load_init(n: n).await, step: fn(acc, x) => acc + x)
+
+pub export fn pipe_src_await(n: Int) -> Int uses { Async } =
+  load_xs(n: n).await |> Array.fold(init: 0, step: fn(acc, x) => acc + x)
+
+pub export fn expr_src_await(n: Int) -> Int uses { Async } =
+  1 + Array.fold(load_xs(n: n).await, init: 0, step: fn(acc, x) => acc + x)
+
+pub export fn nested_both_await(n: Int) -> Int uses { Async } =
+  load_xs(n: n).await |> Array.map(fn(x) => x + 1) |> Array.fold(init: load_init(n: n).await, step: fn(acc, x) => acc + x)
+
+pub export fn inv_init_await(xs: Array(Int), n: Int) -> Int uses { Async } =
+  1 + Array.fold(xs, init: load_init(n: n).await, invariant (i, a) => i >= 0, step: fn(acc, x) => acc + x)
+"#
+    let r_def = build_js_files_opt(["src/Async145.tt"], [async_src.clone()], true, JsOptConfig.none())
+    assert r_def.ok
+    let r_opt = build_js_files_opt(["src/Async145.tt"], [async_src], true, JsOptConfig.opt_only())
+    assert r_opt.ok
+    // Every sync `(() => {` inside Async145 MUST NOT contain `await `
+    let j_def = bytes_to_str_lossy(r_def.files[0].internal_js)
+    let j_opt = bytes_to_str_lossy(r_opt.files[0].internal_js)
+    assert !j_def.contains("(() => { const ") || !j_def.contains("(() => { const _t0 = await ")
+    assert !j_def.contains("let _t0 = _tautUnbox(await ")
+    assert !j_opt.contains("/* taut-fused */")
+
+    // Also verify unannotated fused `Array.fold` accumulators (Pos, NonEmpty, Tuple, Record) NEVER bypass checks
+    let fold_src = r#"module FoldAcc145
+level L1
+realm shared
+import Core.Array
+
+pub domain Pos = Int in 1..=100
+pub opaque type NonEmpty = Text invariant self != ""
+pub struct Box145 { v: Pos }
+
+pub export fn fold_pos(xs: Array(Box145), seed: Pos) -> Pos =
+  xs |> Array.map(fn(b) => b.v) |> Array.fold(init: seed - 1, step: fn(acc, y) => y)
+
+pub export fn fold_tup(xs: Array(Box145), seed: Pos) -> (Pos, Int) =
+  xs |> Array.map(fn(b) => b.v) |> Array.fold(init: (seed - 1, 0), step: fn(acc, y) => (y, 1))
+
+pub export fn fold_rec(xs: Array(Box145), seed: Pos) -> { v: Pos } =
+  xs |> Array.map(fn(b) => b.v) |> Array.fold(init: { v: seed - 1 }, step: fn(acc, y) => { v: y })
+
+pub export fn fold_opaque(xs: Array(NonEmpty), seed: NonEmpty) -> NonEmpty =
+  xs |> Array.map(fn(s) => s) |> Array.fold(init: seed, step: fn(acc, s) => s)
+"#
+    let rf = build_js_files_opt(["src/FoldAcc145.tt"], [fold_src], false, JsOptConfig.opt_only())
+    assert rf.ok
+    let jf = bytes_to_str_lossy(rf.files[0].internal_js)
+    assert !jf.contains("/* taut-fused */")
+    assert jf.contains("_trapDomInt(")
+    assert jf.contains("_trapInvariant(") || jf.contains("_checkOp$$") || jf.contains("NonEmpty")
+}
+
 test "phase 3B.1: emit_ui_runtime_js and emit_rpc_runtime_js exports and size budgets" {
     let ui_js = emit_ui_runtime_js()
     assert ui_js.len() > 2000u64

@@ -1741,7 +1741,184 @@ pub export fn add_ok(a: Int, b: Int) -> Int
       const bijs = readFileSync(join(oB, "_internal/Warm3.mjs"), "utf8");
       check(bijs.includes("mode=verified-opt erased-proved=[Warm3.add_ok]") && !bijs.includes("_i53Add("), `§7.7b first build after verify must emit erased JS`);
 
-      console.log(`  [§7] Commit 144 external-audit regressions (7/7 blockers): OK`);
+      // 7.8 Astra #1: TopDecl.Let function alias / chained alias / container ref called from `view`
+      const alProj = join(tmp, "fn_alias");
+      writeProjFile(
+        alProj,
+        "src/Alias145.tt",
+        `module Alias145
+level L3
+realm shared
+
+pub domain Pos = Int in 1..=100
+pub type Msg = | Ping
+
+pub export fn positive(n: Pos) -> Bool = n > 0
+pub export fn positive_chain(n: Pos) -> Bool = n > 0
+pub export fn positive_arr(n: Pos) -> Bool = n > 0
+pub export fn pure_ok(n: Int) -> Int
+  requires n >= 0 && n <= 10
+= n + 1
+
+let alias = positive
+let a1 = positive_chain
+let a2 = a1
+let fns = [positive_arr]
+
+pub view v() -> View(Msg) content { Flow } = {
+  let x: Pos = 1
+  let _k = alias(x - 1)
+  div() { "ok" }
+}
+
+pub view v_chain() -> View(Msg) content { Flow } = {
+  let x: Pos = 1
+  let _k = a2(x - 1)
+  div() { "ok" }
+}
+`,
+      );
+      const alDefOut = join(tmp, "al_def");
+      const alOptOut = join(tmp, "al_opt");
+      const alCache = join(tmp, "al_cache");
+      const alDefRes = runBin(bin, ["build", "--js", alProj, "--out", alDefOut]);
+      check(alDefRes.status === 0, `§7.8 alias default failed: ${alDefRes.stderr}\n${alDefRes.stdout}`);
+      for (const runIdx of [1, 2, 3]) {
+        const ar = runBin(bin, ["build", "--js", "--verified", "--opt", "--cache-dir", alCache, "--json", alProj, "--out", alOptOut]);
+        check(ar.status === 0, `§7.8 alias run ${runIdx} failed: ${ar.stderr}\n${ar.stdout}`);
+        const aj = JSON.parse(ar.stdout.trim()) as { erased_proved_fns: string[] };
+        check(aj.erased_proved_fns.includes("Alias145.pure_ok"), `§7.8 run ${runIdx} pure_ok should be erased: ${ar.stdout}`);
+        check(!aj.erased_proved_fns.includes("Alias145.positive"), `§7.8 run ${runIdx} positive (aliased into view) MUST NOT be erased: ${ar.stdout}`);
+        check(!aj.erased_proved_fns.includes("Alias145.positive_chain"), `§7.8 run ${runIdx} positive_chain (chained alias) MUST NOT be erased: ${ar.stdout}`);
+        check(!aj.erased_proved_fns.includes("Alias145.positive_arr"), `§7.8 run ${runIdx} positive_arr (array first-class ref) MUST NOT be erased: ${ar.stdout}`);
+      }
+      const alDefMod = await importFresh(join(alDefOut, "Alias145.mjs"));
+      const alOptMod = await importFresh(join(alOptOut, "Alias145.mjs"));
+      const vDef = callJsSafely(alDefMod.v, []);
+      const vOpt = callJsSafely(alOptMod.v, []);
+      check(!vDef.ok && !vOpt.ok, `§7.8 v() must trap on default & --verified --opt (got def=${JSON.stringify(vDef)} opt=${JSON.stringify(vOpt)})`);
+      assertJsEquiv(check, "§7.8 v() def==vopt", vDef, vOpt);
+      const vcDef = callJsSafely(alDefMod.v_chain, []);
+      const vcOpt = callJsSafely(alOptMod.v_chain, []);
+      check(!vcDef.ok && !vcOpt.ok, `§7.8 v_chain() must trap on default & --verified --opt`);
+      assertJsEquiv(check, "§7.8 v_chain() def==vopt", vcDef, vcOpt);
+
+      // 7.9 Opus #1 + Astra #2 + Neon #2: piped / nested / `invariant` `Array.fold` `.await`
+      const faProj = join(tmp, "fold_await");
+      writeProjFile(
+        faProj,
+        "src/FoldAwait145.tt",
+        `module FoldAwait145
+level L1
+realm shared
+
+import Core.Array
+
+pub fn src(n: Int) -> Array(Int) uses { Async } = [n, n + 1]
+pub fn load_init(n: Int) -> Int uses { Async } = n + 10
+
+pub export fn pipe_init_await(n: Int) -> Int uses { Async } =
+  [1, 2] |> Array.fold(init: load_init(n: n).await, step: fn(acc, x) => acc + x)
+
+pub export fn pipe_src_await(n: Int) -> Int uses { Async } =
+  src(n: n).await |> Array.fold(init: 0, step: fn(acc, x) => acc + x)
+
+pub export fn expr_src_await(n: Int) -> Int uses { Async } =
+  1 + Array.fold(src(n: n).await, init: 0, step: fn(acc, x) => acc + x)
+
+pub export fn pipe_map_fold_await(n: Int) -> Int uses { Async } =
+  src(n: n).await |> Array.map(fn(x) => x * 2) |> Array.fold(init: load_init(n: n).await, step: fn(acc, x) => acc + x)
+
+pub export fn inv_fold_await(n: Int) -> Int uses { Async } =
+  1 + Array.fold([1, 2, 3], init: load_init(n: n).await, invariant (i, a) => i >= 0, step: fn(acc, x) => acc + x)
+`,
+      );
+      const faDefOut = join(tmp, "fa_def");
+      const faOptOut = join(tmp, "fa_opt");
+      const faSpecOut = join(tmp, "fa_spec");
+      check(runBin(bin, ["build", "--js", faProj, "--out", faDefOut]).status === 0, `§7.9 default failed`);
+      check(runBin(bin, ["build", "--js", "--opt", faProj, "--out", faOptOut]).status === 0, `§7.9 --opt failed`);
+      check(runBin(bin, ["build", "--js", "--runtime-check-specs", faProj, "--out", faSpecOut]).status === 0, `§7.9 --runtime-check-specs failed`);
+      const faDef = await importFresh(join(faDefOut, "FoldAwait145.mjs"));
+      const faOpt = await importFresh(join(faOptOut, "FoldAwait145.mjs"));
+      const faSpec = await importFresh(join(faSpecOut, "FoldAwait145.mjs"));
+      for (const [fnName, expected] of [
+        ["pipe_init_await", 18],   // (5 + 10) + 1 + 2 = 18
+        ["pipe_src_await", 11],    // 5 + 6 = 11
+        ["expr_src_await", 12],    // 1 + 5 + 6 = 12
+        ["pipe_map_fold_await", 37], // (5 + 10) + 10 + 12 = 37
+        ["inv_fold_await", 22],    // 1 + (5 + 10) + 1 + 2 + 3 = 22
+      ] as const) {
+        const rd = await faDef[fnName]!(5);
+        const ro = await faOpt[fnName]!(5);
+        const rs = await faSpec[fnName]!(5);
+        check(rd.ok && rd.value === expected, `§7.9 ${fnName}(5) default mismatch: ${JSON.stringify(rd)}`);
+        check(ro.ok && ro.value === expected, `§7.9 ${fnName}(5) --opt mismatch: ${JSON.stringify(ro)}`);
+        check(rs.ok && rs.value === expected, `§7.9 ${fnName}(5) --runtime-check-specs mismatch: ${JSON.stringify(rs)}`);
+      }
+
+      // 7.10 Neon #1: unannotated fused `Array.fold` `Domain`/`Opaque`/`Tuple`/`Record` accumulators
+      const ffProj = join(tmp, "fold_unann");
+      writeProjFile(
+        ffProj,
+        "src/FoldUnann145.tt",
+        `module FoldUnann145
+level L1
+realm shared
+
+import Core.Array
+import Core.Text
+
+pub domain Pos = Int in 1..=100
+pub opaque type NonEmpty = Text
+  invariant !Text.is_empty(self)
+pub struct Box { v: Pos }
+pub struct StrBox { s: Text }
+
+pub export fn fused_fold_unann_bad_init(xs: Array(Box), seed: Pos) -> Pos =
+  xs |> Array.map(fn(b) => b.v) |> Array.fold(init: seed - 1, step: fn(acc, y) => y)
+
+pub export fn fused_fold_unann_mid_viol(xs: Array(Box), seed: Pos) -> Pos =
+  xs |> Array.map(fn(b) => b.v) |> Array.fold(init: seed, step: fn(acc, y) => acc - y)
+
+pub export fn fused_fold_opaque_bad_init(xs: Array(StrBox)) -> NonEmpty =
+  xs |> Array.map(fn(b) => b.s) |> Array.fold(init: "", step: fn(acc, y) => y)
+
+pub export fn fused_fold_opaque_mid_viol(xs: Array(StrBox)) -> NonEmpty =
+  xs |> Array.map(fn(b) => b.s) |> Array.fold(init: "ok", step: fn(acc, y) => y)
+
+pub export fn fused_fold_tup_bad_init(xs: Array(Box), seed: Pos) -> (Pos, Int) =
+  xs |> Array.map(fn(b) => b.v) |> Array.fold(init: (seed - 1, 0), step: fn(acc, y) => (y, 0))
+
+pub export fn fused_fold_rec_bad_init(xs: Array(Box), seed: Pos) -> { v: Pos } =
+  xs |> Array.map(fn(b) => b.v) |> Array.fold(init: { v: seed - 1 }, step: fn(acc, y) => { v: y })
+`,
+      );
+      const ffDefOut = join(tmp, "ff_def");
+      const ffOptOut = join(tmp, "ff_opt");
+      const ffDefRes = runBin(bin, ["build", "--js", ffProj, "--out", ffDefOut]);
+      const ffOptRes = runBin(bin, ["build", "--js", "--opt", ffProj, "--out", ffOptOut]);
+      check(ffDefRes.status === 0, `§7.10 default failed: ${ffDefRes.stderr}\n${ffDefRes.stdout}`);
+      check(ffOptRes.status === 0, `§7.10 --opt failed: ${ffOptRes.stderr}\n${ffOptRes.stdout}`);
+      const ffOptInt = readFileSync(join(ffOptOut, "_internal/FoldUnann145.mjs"), "utf8");
+      const ffDef = await importFresh(join(ffDefOut, "FoldUnann145.mjs"));
+      const ffOpt = await importFresh(join(ffOptOut, "FoldUnann145.mjs"));
+      for (const [fnName, args] of [
+        ["fused_fold_unann_bad_init", [[{ v: 5 }], 1]],
+        ["fused_fold_unann_mid_viol", [[{ v: 5 }], 5]],
+        ["fused_fold_opaque_bad_init", [[{ s: "hi" }]]],
+        ["fused_fold_opaque_mid_viol", [[{ s: "" }]]],
+        ["fused_fold_tup_bad_init", [[{ v: 5 }], 1]],
+        ["fused_fold_rec_bad_init", [[{ v: 5 }], 1]],
+      ] as const) {
+        check(!sliceFnBody(ffOptInt, `function _fn$FoldUnann145$${fnName}$raw`).includes("/* taut-fused */"), `§7.10 ${fnName} must NOT fuse`);
+        const rd = callJsSafely(ffDef[fnName]!, [...args]);
+        const ro = callJsSafely(ffOpt[fnName]!, [...args]);
+        check(!rd.ok && !ro.ok, `§7.10 ${fnName} must trap on def & --opt (got def=${JSON.stringify(rd)} opt=${JSON.stringify(ro)})`);
+        assertJsEquiv(check, `§7.10 ${fnName} def==opt`, rd, ro);
+      }
+
+      console.log(`  [§7] Commit 144/145 external-audit regressions (10/10 blockers): OK`);
     }
 
     const z3Left = countZombieZ3();
