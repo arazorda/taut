@@ -619,8 +619,37 @@ priv fn compute_types_and_invariants_hash(tenv: taut_typecheck.TypeEnv, mod_idx:
         mci = mci + 1u64
     }
     let ti: u64 = 0u64
+    let view_realm = taut_syntax.Realm.as_str(tenv.modules[mod_idx].realm)
     while ti < ast.decls.len() {
         match ast.decls[ti] {
+            taut_syntax.TopDecl.View(vd) => {
+                let vname = ast.idents[vd.name.to_u64()].name
+                let vps_b = std.bytes.Bytes.new()
+                let vp_i: u32 = 0u32
+                while vp_i < vd.params.len {
+                    if vp_i > 0u32 { vps_b.push_byte(44u8) }
+                    let fp = ast.fn_params[(vd.params.start + vp_i).to_u64()]
+                    if fp.positional { vps_b.push_str("pos:") }
+                    vps_b.push_str(ast.idents[fp.name.to_u64()].name)
+                    vps_b.push_byte(58u8)
+                    vps_b.push_str(canon_lock_type(ast, fp.ty))
+                    vp_i = vp_i + 1u32
+                }
+                let vrt_s = if vd.ret_type != taut_syntax.NO_ID { canon_lock_type(ast, vd.ret_type) } else { "" }
+                let clabels: Vec<str> = Vec.new()
+                let cl_i: u32 = 0u32
+                while cl_i < vd.content_labels.len {
+                    clabels.push(ast.idents[ast.id_pool[(vd.content_labels.start + cl_i).to_u64()].to_u64()].name.clone())
+                    cl_i = cl_i + 1u32
+                }
+                sort_str_vec(mut clabels)
+                let cb = std.bytes.Bytes.new()
+                let ck: u64 = 0u64
+                while ck < clabels.len() { if ck > 0u64 { cb.push_byte(44u8) }; cb.push_str(clabels[ck]); ck = ck + 1u64 }
+                let vps_s = try { std.bytes.Bytes.into_str(move vps_b)? } catch { std.Malformed { .. } => "" }
+                let cl_s = try { std.bytes.Bytes.into_str(move cb)? } catch { std.Malformed { .. } => "" }
+                type_parts.push("view:${view_realm}:${if vd.is_pub { "1" } else { "0" }}:${vname}(${vps_s})->${vrt_s}|content={${cl_s}}")
+            },
             taut_syntax.TopDecl.Struct(sd) => {
                 let sname = ast.idents[sd.name.to_u64()].name
                 let ii: u32 = 0u32
@@ -863,8 +892,8 @@ pub fn build_module_lock(
     while di < ast.decls.len() {
         match ast.decls[di] {
             taut_syntax.TopDecl.Fn(fd) => {
-                // Explicitly exclude private functions so private helper `uses` propagation never churns lockfile!
-                if !fd.is_pub && !fd.is_export {
+                // Explicitly exclude private non-remote functions so private helper `uses` propagation never churns lockfile!
+                if !fd.is_pub && !fd.is_export && !(fd.modifier is taut_syntax.FnModifier.Remote) {
                     di = di + 1u64
                     continue
                 }
@@ -948,8 +977,9 @@ pub fn build_module_lock(
                 let pm_sorted = dedup_sort_strs(pm_deps.view_of())
                 let is_complete = fn_has_attr(ast, fd, "complete")
                 let is_remote = fd.modifier is taut_syntax.FnModifier.Remote
+                let is_stub = is_remote && fd.body == taut_syntax.NO_ID
                 let unchecked_export = fn_has_attr(ast, fd, "unchecked_export")
-                let c_input = "${m_realm}|${m_level}|${if fd.is_pub { "1" } else { "0" }}|${if fd.is_export { "1" } else { "0" }}|${if is_remote { "1" } else { "0" }}|${if is_complete { "1" } else { "0" }}|${if unchecked_export { "1" } else { "0" }}|${sig_hash}|${req_hash}|${ens_hash}|${deps_hash}|${types_hash}|${invariants_hash}"
+                let c_input = "${m_realm}|${m_level}|${if fd.is_pub { "1" } else { "0" }}|${if fd.is_export { "1" } else { "0" }}|${if is_remote { "1" } else { "0" }}|${if is_stub { "1" } else { "0" }}|${if is_complete { "1" } else { "0" }}|${if unchecked_export { "1" } else { "0" }}|${sig_hash}|${req_hash}|${ens_hash}|${deps_hash}|${types_hash}|${invariants_hash}"
                 let contract_hash = sha256_hex_safe(c_input)
 
                 fn_locks.push(FunctionContractLock {
@@ -1093,9 +1123,76 @@ pub fn build_module_lock(
                 sort_str_vec(mut clauses)
                 ffi_approvals.push(FfiApprovalLock { name: target_name, access, idempotent, clauses })
             },
+            taut_syntax.TopDecl.ForeignComponent(fc) => {
+                let cname = ast.idents[fc.name.to_u64()].name.clone()
+                let clauses: Vec<str> = Vec.new()
+                let memo_flag = false
+                clauses.push("realm=${m_realm}")
+                clauses.push("pub=${if fc.is_pub { "1" } else { "0" }}")
+                let csig_b = std.bytes.Bytes.new()
+                csig_b.push_str("sig=(")
+                let cpi: u32 = 0u32
+                while cpi < fc.params.len {
+                    if cpi > 0u32 { csig_b.push_byte(44u8) }
+                    let fp = ast.fn_params[(fc.params.start + cpi).to_u64()]
+                    if fp.positional { csig_b.push_str("pos:") }
+                    csig_b.push_str(ast.idents[fp.name.to_u64()].name)
+                    csig_b.push_byte(58u8)
+                    csig_b.push_str(canon_lock_type(ast, fp.ty))
+                    cpi = cpi + 1u32
+                }
+                csig_b.push_str(")->")
+                csig_b.push_str(canon_lock_type(ast, fc.ret_type))
+                let csig_s = try { std.bytes.Bytes.into_str(move csig_b)? } catch { std.Malformed { .. } => "" }
+                clauses.push(csig_s)
+                let ai_c: u32 = 0u32
+                while ai_c < fc.attrs.len {
+                    let at = ast.attrs[(fc.attrs.start + ai_c).to_u64()]
+                    clauses.push("attr=${ast.idents[at.name.to_u64()].name}")
+                    ai_c = ai_c + 1u32
+                }
+                let ci_c: u32 = 0u32
+                while ci_c < fc.clauses.len {
+                    let fcl = ast.foreign_clauses[(fc.clauses.start + ci_c).to_u64()]
+                    let cnm = ast.idents[fcl.name.to_u64()].name
+                    let cval = canon_lock_expr(ast, fcl.value)
+                    if cnm == "memo" {
+                        memo_flag = cval.contains("true")
+                    }
+                    clauses.push("${cnm}=${cval}")
+                    ci_c = ci_c + 1u32
+                }
+                sort_str_vec(mut clauses)
+                ffi_approvals.push(FfiApprovalLock { name: "foreign_component:${cname}", access: "component", idempotent: memo_flag, clauses })
+            },
             _ => {},
         }
         fi_decl = fi_decl + 1u64
+    }
+    // Sort `ffi_approvals` deterministically by name.
+    let fn_len = ffi_approvals.len()
+    let fai1: u64 = 0u64
+    while fai1 < fn_len {
+        let fai2 = fai1 + 1u64
+        while fai2 < fn_len {
+            if ffi_approvals[fai2].name < ffi_approvals[fai1].name {
+                let tmp_f = FfiApprovalLock {
+                    name: ffi_approvals[fai1].name.clone(),
+                    access: ffi_approvals[fai1].access.clone(),
+                    idempotent: ffi_approvals[fai1].idempotent,
+                    clauses: clone_str_vec(ffi_approvals[fai1].clauses.view_of()),
+                }
+                ffi_approvals[fai1] = FfiApprovalLock {
+                    name: ffi_approvals[fai2].name.clone(),
+                    access: ffi_approvals[fai2].access.clone(),
+                    idempotent: ffi_approvals[fai2].idempotent,
+                    clauses: clone_str_vec(ffi_approvals[fai2].clauses.view_of()),
+                }
+                ffi_approvals[fai2] = tmp_f
+            }
+            fai2 = fai2 + 1u64
+        }
+        fai1 = fai1 + 1u64
     }
     sort_str_vec(mut assumes)
     sort_str_vec(mut machines)

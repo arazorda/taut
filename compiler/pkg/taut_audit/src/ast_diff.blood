@@ -441,6 +441,147 @@ fn find_foreign_fn_decl(ast: taut_syntax.Ast, target: view str) -> Option<taut_s
     Option.None
 }
 
+fn find_foreign_comp_decl(ast: taut_syntax.Ast, name: view str) -> Option<taut_syntax.ForeignComponentDecl> {
+    let i: u64 = 0u64
+    while i < ast.decls.len() {
+        match ast.decls[i] {
+            taut_syntax.TopDecl.ForeignComponent(fc) => {
+                if ast.idents[fc.name.to_u64()].name == name {
+                    return Option.Some(fc)
+                }
+            }
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+fn find_view_decl(ast: taut_syntax.Ast, name: view str) -> Option<taut_syntax.ViewDecl> {
+    let i: u64 = 0u64
+    while i < ast.decls.len() {
+        match ast.decls[i] {
+            taut_syntax.TopDecl.View(vd) => {
+                if ast.idents[vd.name.to_u64()].name == name {
+                    return Option.Some(vd)
+                }
+            }
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+fn is_html_mod_expr(ast: taut_syntax.Ast, expr_id: u32) -> bool {
+    let tid = unwrap_paren(ast, expr_id)
+    if tid == taut_syntax.NO_ID || tid.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    match ast.exprs[tid.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name == "Html",
+        taut_syntax.ExprKind.PathExpr { path } => last_path_seg(ast, path) == "Html",
+        _ => false,
+    }
+}
+
+fn scan_has_html_trusted(ast: taut_syntax.Ast, expr_id: u32, depth: u32) -> bool {
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 96u32 {
+        return false
+    }
+    let e = ast.exprs[expr_id.to_u64()]
+    match e.kind {
+        taut_syntax.ExprKind.PathExpr { path } => {
+            let p = ast.path_str(path)
+            p == "Html.trusted" || p.ends_with(".Html.trusted")
+        }
+        taut_syntax.ExprKind.Field { target, field } => {
+            if ast.idents[field.to_u64()].name == "trusted" && is_html_mod_expr(ast, target) {
+                return true
+            }
+            scan_has_html_trusted(ast, target, depth + 1u32)
+        }
+        taut_syntax.ExprKind.Paren { inner } => scan_has_html_trusted(ast, inner, depth + 1u32),
+        taut_syntax.ExprKind.Pipe { left, right } => {
+            scan_has_html_trusted(ast, left, depth + 1u32)
+                || scan_has_html_trusted(ast, right, depth + 1u32)
+        }
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            if scan_has_html_trusted(ast, callee, depth + 1u32) { return true }
+            let i: u32 = 0u32
+            while i < args.len {
+                if scan_has_html_trusted(ast, ast.call_args[(args.start + i).to_u64()].value, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            scan_has_html_trusted(ast, trailing_block, depth + 1u32)
+        }
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let i: u32 = 0u32
+            while i < stmts.len {
+                match ast.stmts[(stmts.start + i).to_u64()].kind {
+                    taut_syntax.StmtKind.Let { value, .. } => {
+                        if scan_has_html_trusted(ast, value, depth + 1u32) { return true }
+                    }
+                    taut_syntax.StmtKind.Expr { expr } => {
+                        if scan_has_html_trusted(ast, expr, depth + 1u32) { return true }
+                    }
+                }
+                i = i + 1u32
+            }
+            scan_has_html_trusted(ast, tail, depth + 1u32)
+        }
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            scan_has_html_trusted(ast, cond, depth + 1u32)
+                || scan_has_html_trusted(ast, then_blk, depth + 1u32)
+                || scan_has_html_trusted(ast, else_expr, depth + 1u32)
+        }
+        taut_syntax.ExprKind.Match { scrutinee, arms } => {
+            if scan_has_html_trusted(ast, scrutinee, depth + 1u32) { return true }
+            let i: u32 = 0u32
+            while i < arms.len {
+                if scan_has_html_trusted(ast, ast.match_arms[(arms.start + i).to_u64()].body, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.TryCatch { body, arms } => {
+            if scan_has_html_trusted(ast, body, depth + 1u32) { return true }
+            let i: u32 = 0u32
+            while i < arms.len {
+                if scan_has_html_trusted(ast, ast.match_arms[(arms.start + i).to_u64()].body, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.ExprKind.Lambda { body, .. } => scan_has_html_trusted(ast, body, depth + 1u32),
+        taut_syntax.ExprKind.For { iter, body, .. } => {
+            scan_has_html_trusted(ast, iter, depth + 1u32)
+                || scan_has_html_trusted(ast, body, depth + 1u32)
+        }
+        taut_syntax.ExprKind.Array { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if scan_has_html_trusted(ast, ast.id_pool[(elems.start + i).to_u64()], depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn view_labels_has(ast: taut_syntax.Ast, labels: taut_syntax.SliceRange, target: view str) -> bool {
+    let i: u32 = 0u32
+    while i < labels.len {
+        let iid = ast.id_pool[(labels.start + i).to_u64()]
+        if iid.to_u64() < ast.idents.len() && ast.idents[iid.to_u64()].name == target {
+            return true
+        }
+        i = i + 1u32
+    }
+    false
+}
+
 fn find_foreign_npm(ast: taut_syntax.Ast, pkg: view str, binding: view str) -> bool {
     let i: u64 = 0u64
     while i < ast.decls.len() {
@@ -514,16 +655,19 @@ pub fn diff_module_asts(
         findings.push(make_finding("LevelDowngraded", mod_name, mod_name, cur_file, cur_ast.header.span.line, detail))
     }
 
-    // 2. Module realm widening (e.g., omitted/server -> shared, client -> shared).
+    // 2. Module realm widening / exposure (e.g., server -> shared/client, client -> shared).
     let base_realm = taut_core.effective_realm_of(base_ast.header)
     let cur_realm = taut_core.effective_realm_of(cur_ast.header)
-    if realm_rank(cur_realm) > realm_rank(base_realm) {
+    if realm_rank(cur_realm) > realm_rank(base_realm) || cur_realm.as_str() != base_realm.as_str() {
         let d = std.bytes.Bytes.new()
         d.push_str(base_realm.as_str())
         d.push_str(" -> ")
         d.push_str(cur_realm.as_str())
         let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
-        findings.push(make_finding("RealmWidened", mod_name, mod_name, cur_file, cur_ast.header.span.line, detail))
+        if realm_rank(cur_realm) > realm_rank(base_realm) {
+            findings.push(make_finding("RealmWidened", mod_name, mod_name, cur_file, cur_ast.header.span.line, detail))
+        }
+        findings.push(make_finding("RealmExposure", mod_name, mod_name, cur_file, cur_ast.header.span.line, detail))
     }
 
     // 3. Scan declarations in cur_ast against base_ast.
@@ -626,11 +770,127 @@ pub fn diff_module_asts(
                     }
                 }
             }
+            taut_syntax.TopDecl.ForeignComponent(cfc) => {
+                let fcname = cur_ast.idents[cfc.name.to_u64()].name
+                match find_foreign_comp_decl(base_ast, fcname) {
+                    .None => {
+                        findings.push(make_finding("TrustIncreased", mod_name, fcname, cur_file, cfc.span.line, "added foreign component"))
+                    }
+                    .Some(bfc) => {
+                        let be = extract_foreign_component_entry(base_ast, bfc)
+                        let ce = extract_foreign_component_entry(cur_ast, cfc)
+                        if be.from != ce.from {
+                            findings.push(make_finding("TrustIncreased", mod_name, fcname, cur_file, cfc.span.line, "foreign component from changed"))
+                        }
+                        if be.props != ce.props {
+                            findings.push(make_finding("TrustIncreased", mod_name, fcname, cur_file, cfc.span.line, "foreign component props changed"))
+                        }
+                        if be.events != ce.events {
+                            findings.push(make_finding("TrustIncreased", mod_name, fcname, cur_file, cfc.span.line, "foreign component events changed"))
+                        }
+                        if be.content != ce.content {
+                            findings.push(make_finding("TrustIncreased", mod_name, fcname, cur_file, cfc.span.line, "foreign component content changed"))
+                        }
+                        if be.memo != ce.memo {
+                            findings.push(make_finding("TrustIncreased", mod_name, fcname, cur_file, cfc.span.line, "foreign component memo changed"))
+                        }
+                        if be.ssr != ce.ssr {
+                            findings.push(make_finding("TrustIncreased", mod_name, fcname, cur_file, cfc.span.line, "foreign component ssr changed"))
+                        }
+                        if be.trusted != ce.trusted {
+                            findings.push(make_finding("TrustIncreased", mod_name, fcname, cur_file, cfc.span.line, "foreign component trusted changed"))
+                        }
+                        if be.retains != ce.retains && ce.retains == "true" {
+                            findings.push(make_finding("TrustIncreased", mod_name, fcname, cur_file, cfc.span.line, "foreign component retains: false -> true"))
+                        }
+                    }
+                }
+            }
+            taut_syntax.TopDecl.View(cvd) => {
+                let vname = cur_ast.idents[cvd.name.to_u64()].name
+                let cur_trusted = scan_has_html_trusted(cur_ast, cvd.body, 0u32)
+                match find_view_decl(base_ast, vname) {
+                    .None => {
+                        if cur_trusted {
+                            findings.push(make_finding("TrustIncreased", mod_name, vname, cur_file, cvd.span.line, "added view using Html.trusted"))
+                        }
+                    }
+                    .Some(bvd) => {
+                        let base_trusted = scan_has_html_trusted(base_ast, bvd.body, 0u32)
+                        if !base_trusted && cur_trusted {
+                            findings.push(make_finding("TrustIncreased", mod_name, vname, cur_file, cvd.span.line, "added Html.trusted in view"))
+                        }
+                        let content_changed: bool = false
+                        let widened: bool = false
+                        let li: u32 = 0u32
+                        while li < cvd.content_labels.len {
+                            let iid = cur_ast.id_pool[(cvd.content_labels.start + li).to_u64()]
+                            if iid.to_u64() < cur_ast.idents.len() {
+                                let lname = cur_ast.idents[iid.to_u64()].name
+                                if !view_labels_has(base_ast, bvd.content_labels, lname) {
+                                    widened = true
+                                    content_changed = true
+                                }
+                            }
+                            li = li + 1u32
+                        }
+                        let bli: u32 = 0u32
+                        while bli < bvd.content_labels.len {
+                            let iid = base_ast.id_pool[(bvd.content_labels.start + bli).to_u64()]
+                            if iid.to_u64() < base_ast.idents.len() {
+                                let lname = base_ast.idents[iid.to_u64()].name
+                                if !view_labels_has(cur_ast, cvd.content_labels, lname) {
+                                    content_changed = true
+                                }
+                            }
+                            bli = bli + 1u32
+                        }
+                        let bcs = vw_content_labels_str(base_ast, bvd.content_labels)
+                        let ccs = vw_content_labels_str(cur_ast, cvd.content_labels)
+                        if widened {
+                            let d = std.bytes.Bytes.new()
+                            d.push_str("view content widened: { ")
+                            d.push_str(bcs)
+                            d.push_str(" } -> { ")
+                            d.push_str(ccs)
+                            d.push_str(" }")
+                            let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
+                            findings.push(make_finding("TrustIncreased", mod_name, vname, cur_file, cvd.span.line, detail))
+                        }
+                        let brows: Vec<ViewWitnessRow> = Vec.new()
+                        if bvd.body != taut_syntax.NO_ID {
+                            vw_walk_expr(base_ast, bvd.body, "*", 0u32, mut brows)
+                        }
+                        let crows: Vec<ViewWitnessRow> = Vec.new()
+                        if cvd.body != taut_syntax.NO_ID {
+                            vw_walk_expr(cur_ast, cvd.body, "*", 0u32, mut crows)
+                        }
+                        if content_changed || !witness_rows_equal(brows.view_of(), crows.view_of()) {
+                            let detail: str = if content_changed {
+                                let d = std.bytes.Bytes.new()
+                                d.push_str("view content labels changed: { ")
+                                d.push_str(bcs)
+                                d.push_str(" } -> { ")
+                                d.push_str(ccs)
+                                d.push_str(" }")
+                                try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "view content labels changed" }
+                            } else {
+                                "view interactive witnesses changed"
+                            }
+                            findings.push(make_finding("ViewBehaviorChanged", mod_name, vname, cur_file, cvd.span.line, detail))
+                        }
+                    }
+                }
+            }
             taut_syntax.TopDecl.Fn(cfd) => {
                 let fname = cur_ast.idents[cfd.name.to_u64()].name
                 let cur_unchecked = attr_is(cur_ast, cfd.attrs, "unchecked_export")
+                let cur_is_remote = cfd.modifier is taut_syntax.FnModifier.Remote
                 match find_fn_decl(base_ast, fname) {
                     .None => {
+                        if cur_is_remote {
+                            findings.push(make_finding("RemoteSurfaceChanged", mod_name, fname, cur_file, cfd.span.line, "added remote fn"))
+                        }
                         if cfd.is_export {
                             findings.push(make_finding("ExposureIncreased", mod_name, fname, cur_file, cfd.span.line, "added exported fn"))
                         }
@@ -639,15 +899,26 @@ pub fn diff_module_asts(
                         }
                     }
                     .Some(bfd) => {
+                        let base_is_remote = bfd.modifier is taut_syntax.FnModifier.Remote
                         let base_unchecked = attr_is(base_ast, bfd.attrs, "unchecked_export")
+                        let bsig = fn_sig_compact_str(base_ast, bfd)
+                        let csig = fn_sig_compact_str(cur_ast, cfd)
+                        if cur_is_remote || base_is_remote {
+                            if cur_is_remote != base_is_remote || bsig != csig {
+                                let d = std.bytes.Bytes.new()
+                                d.push_str(bsig)
+                                d.push_str(" -> ")
+                                d.push_str(csig)
+                                let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
+                                findings.push(make_finding("RemoteSurfaceChanged", mod_name, fname, cur_file, cfd.span.line, detail))
+                            }
+                        }
                         if !bfd.is_export && cfd.is_export {
                             findings.push(make_finding("ExposureIncreased", mod_name, fname, cur_file, cfd.span.line, "fn became export"))
                         }
                         if !base_unchecked && cur_unchecked {
                             findings.push(make_finding("ExposureIncreased", mod_name, fname, cur_file, cfd.span.line, "added @unchecked_export"))
                         }
-                        let bsig = fn_sig_compact_str(base_ast, bfd)
-                        let csig = fn_sig_compact_str(cur_ast, cfd)
                         if bsig != csig {
                             let d = std.bytes.Bytes.new()
                             d.push_str(bsig)
@@ -864,7 +1135,24 @@ pub fn diff_module_asts(
         di = di + 1u64
     }
 
-    // 4. Secret.expose exposure increase check (per-function counts catch `1 -> 1` moves!).
+    // 4. Removed `remote fn` check (also a RemoteSurfaceChanged).
+    let bdi: u64 = 0u64
+    while bdi < base_ast.decls.len() {
+        match base_ast.decls[bdi] {
+            taut_syntax.TopDecl.Fn(bfd) => {
+                if bfd.modifier is taut_syntax.FnModifier.Remote {
+                    let bname = base_ast.idents[bfd.name.to_u64()].name
+                    if find_fn_decl(cur_ast, bname) is .None {
+                        findings.push(make_finding("RemoteSurfaceChanged", mod_name, bname, cur_file, bfd.span.line, "removed remote fn"))
+                    }
+                }
+            }
+            _ => {}
+        }
+        bdi = bdi + 1u64
+    }
+
+    // 5. Secret.expose exposure increase check (per-function counts catch `1 -> 1` moves!).
     let btcb = collect_module_tcb(base_ast, "")
     let ctcb = collect_module_tcb(cur_ast, cur_file)
     let b_counts: std.Map<str, u32> = std.Map.new()
@@ -948,6 +1236,12 @@ pub fn diff_project_asts(
         }
         if !matched {
             let tcb = collect_module_tcb(cur, fpath)
+            if tcb.foreign_components.len() > 0u64 {
+                all.push(make_finding("TrustIncreased", mname, mname, fpath, cur.header.span.line, "added module with foreign component"))
+            }
+            if tcb.remote_fns.len() > 0u64 {
+                all.push(make_finding("RemoteSurfaceChanged", mname, mname, fpath, cur.header.span.line, "added module with remote fn"))
+            }
             if tcb.foreign_npm.len() > 0u64 || tcb.foreign_fns.len() > 0u64 || tcb.unchecked_exports.len() > 0u64 || tcb.secret_expose_sites.len() > 0u64 || tcb.exported_fns.len() > 0u64 {
                 all.push(make_finding("ExposureIncreased", mname, mname, fpath, cur.header.span.line, "added module with external/FFI/export/secret surface"))
             }

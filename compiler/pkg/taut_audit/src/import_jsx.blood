@@ -1,0 +1,1213 @@
+namespace taut_audit
+
+// Phase 3B.3 (Commit 133) — Standalone hole-emitting JSX/TSX importer (`tautc import-jsx`).
+// Translates React JSX/TSX components or snippets into Taut `view` blocks while NEVER
+// guessing safety/a11y/key invariants: missing `button` `type`, missing/dynamic `img` `alt`,
+// unkeyed `.map`, `dangerouslySetInnerHTML`, non-interactive `onClick`, dynamic `className`/
+// `href`/`src`, and ambiguous `&&` conditionals all emit explicit typed holes (`?*`) and
+// structured entries in `ImportJsxResult.holes` / `warnings`.
+
+pub struct ImportHole {
+    pub kind: str,
+    pub line: u32,
+    pub col: u32,
+    pub message: str,
+}
+
+pub struct ImportJsxResult {
+    pub ok: bool,
+    pub module_name: str,
+    pub taut_source: str,
+    pub holes: Vec<ImportHole>,
+    pub warnings: Vec<str>,
+    pub error: str,
+}
+
+struct JsxState {
+    src: str,
+    pos: u64,
+    line: u32,
+    col: u32,
+    holes: Vec<ImportHole>,
+    warnings: Vec<str>,
+    out: std.bytes.Bytes,
+    indent: u32,
+    error: str,
+}
+
+fn jsx_new(src: view str) -> JsxState {
+    JsxState {
+        src: src.to_owned(),
+        pos: 0u64,
+        line: 1u32,
+        col: 1u32,
+        holes: Vec.new(),
+        warnings: Vec.new(),
+        out: std.bytes.Bytes.new(),
+        indent: 0u32,
+        error: "",
+    }
+}
+
+fn jsx_len(st: JsxState) -> u64 {
+    st.src.len()
+}
+
+fn jsx_eof(st: JsxState) -> bool {
+    st.pos >= jsx_len(st)
+}
+
+fn jsx_peek(st: JsxState, off: u64) -> u8 {
+    let idx: u64 = st.pos + off
+    if idx >= st.src.len() { 0u8 } else { st.src.byte(idx) }
+}
+
+fn jsx_bump(mut st: JsxState) -> u8 {
+    if st.pos >= st.src.len() { return 0u8 }
+    let b: u8 = st.src.byte(st.pos)
+    st.pos = st.pos + 1u64
+    if b == 10u8 {
+        st.line = st.line + 1u32
+        st.col = 1u32
+    } else {
+        st.col = st.col + 1u32
+    }
+    b
+}
+
+fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn is_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 36u8
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == 45u8
+}
+
+fn is_taut_ident_cont(b: u8) -> bool {
+    is_alpha(b) || is_digit(b)
+}
+
+fn jsx_skip_ws(mut st: JsxState) {
+    while !jsx_eof(st) {
+        let b: u8 = jsx_peek(st, 0u64)
+        if is_ws(b) {
+            let _ = jsx_bump(mut st)
+        } else if b == 47u8 && jsx_peek(st, 1u64) == 47u8 {
+            while !jsx_eof(st) && jsx_peek(st, 0u64) != 10u8 {
+                let _ = jsx_bump(mut st)
+            }
+        } else if b == 47u8 && jsx_peek(st, 1u64) == 42u8 {
+            let _ = jsx_bump(mut st)
+            let _ = jsx_bump(mut st)
+            while !jsx_eof(st) && !(jsx_peek(st, 0u64) == 42u8 && jsx_peek(st, 1u64) == 47u8) {
+                let _ = jsx_bump(mut st)
+            }
+            if !jsx_eof(st) {
+                let _ = jsx_bump(mut st)
+                let _ = jsx_bump(mut st)
+            }
+        } else {
+            break
+        }
+    }
+}
+
+fn jsx_starts_with(st: JsxState, s: view str) -> bool {
+    let sl: u64 = s.len()
+    if st.pos + sl > st.src.len() { return false }
+    let i: u64 = 0u64
+    while i < sl {
+        if st.src.byte(st.pos + i) != s.byte(i) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn jsx_push_indent(mut st: JsxState) {
+    let i: u32 = 0u32
+    while i < st.indent {
+        st.out.push_str("  ")
+        i = i + 1u32
+    }
+}
+
+fn jsx_push_json_str(mut out: std.bytes.Bytes, s: view str) {
+    let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opts)
+}
+
+fn jsx_quote_str(s: view str) -> str {
+    let b = std.bytes.Bytes.new()
+    jsx_push_json_str(mut b, s)
+    try { std.bytes.Bytes.into_str(move b)? } catch { _ => "\"\"" }
+}
+
+fn jsx_add_hole(mut st: JsxState, kind: view str, line: u32, col: u32, msg: view str) {
+    st.holes.push(ImportHole {
+        kind: kind.to_owned(),
+        line,
+        col,
+        message: msg.to_owned(),
+    })
+}
+
+fn jsx_add_warning(mut st: JsxState, msg: view str) {
+    st.warnings.push(msg.to_owned())
+}
+
+fn str_trim(s: view str) -> str {
+    let lo: u64 = 0u64
+    let hi: u64 = s.len()
+    while lo < hi && is_ws(s.byte(lo)) { lo = lo + 1u64 }
+    while hi > lo && is_ws(s.byte(hi - 1u64)) { hi = hi - 1u64 }
+    s[lo..hi]
+}
+
+fn str_collapse_ws(s: view str) -> str {
+    let b = std.bytes.Bytes.new()
+    let prev_ws: bool = false
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch: u8 = s.byte(i)
+        if is_ws(ch) {
+            if !prev_ws && b.len() > 0u64 {
+                b.push_byte(32u8)
+            }
+            prev_ws = true
+        } else {
+            b.push_byte(ch)
+            prev_ws = false
+        }
+        i = i + 1u64
+    }
+    let out: str = try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" }
+    let hi: u64 = out.len()
+    while hi > 0u64 && out.byte(hi - 1u64) == 32u8 { hi = hi - 1u64 }
+    out[0u64..hi].clone()
+}
+
+fn is_non_interactive_elem(tag: view str) -> bool {
+    tag == "div" || tag == "span" || tag == "p" || tag == "section"
+        || tag == "main" || tag == "li" || tag == "article" || tag == "header"
+        || tag == "footer" || tag == "nav" || tag == "aside" || tag == "img"
+}
+
+fn is_simple_ident(s: view str) -> bool {
+    if s.len() == 0u64 || !is_alpha(s.byte(0u64)) { return false }
+    let i: u64 = 1u64
+    while i < s.len() {
+        if !is_taut_ident_cont(s.byte(i)) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn is_upper_ident(s: view str) -> bool {
+    if s.len() == 0u64 { return false }
+    let c0: u8 = s.byte(0u64)
+    if c0 < 65u8 || c0 > 90u8 { return false }
+    let i: u64 = 1u64
+    while i < s.len() {
+        if !is_taut_ident_cont(s.byte(i)) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn is_simple_member_chain(s: view str) -> bool {
+    let t: str = str_trim(s)
+    if t.len() == 0u64 || !is_alpha(t.byte(0u64)) { return false }
+    let prev_dot: bool = false
+    let i: u64 = 1u64
+    while i < t.len() {
+        let ch: u8 = t.byte(i)
+        if ch == 46u8 {
+            if prev_dot { return false }
+            prev_dot = true
+        } else if is_taut_ident_cont(ch) {
+            prev_dot = false
+        } else {
+            return false
+        }
+        i = i + 1u64
+    }
+    !prev_dot
+}
+
+fn is_obviously_bool_expr(s: view str) -> bool {
+    let t: str = str_trim(s)
+    if t == "true" || t == "false" { return true }
+    if t.starts_with("!") { return true }
+    if t.contains("==") || t.contains("!=") || t.contains("<=") || t.contains(">=")
+        || t.contains("<") || t.contains(">") || t.contains("&&") || t.contains("||")
+    {
+        return true
+    }
+    if t.starts_with("is_") || t.starts_with("has_") || t.starts_with("show_")
+        || t.starts_with("can_") || t.contains(".is_") || t.contains(".has_")
+        || t.contains(".show_") || t.contains(".loading") || t.contains(".disabled")
+        || t.contains(".open") || t.contains(".active")
+    {
+        return true
+    }
+    false
+}
+
+fn read_tag_name(mut st: JsxState) -> str {
+    let start: u64 = st.pos
+    while !jsx_eof(st) {
+        let b: u8 = jsx_peek(st, 0u64)
+        if is_ident_cont(b) || b == 46u8 {
+            let _ = jsx_bump(mut st)
+        } else {
+            break
+        }
+    }
+    st.src[start..st.pos].clone()
+}
+
+fn read_attr_name(mut st: JsxState) -> str {
+    let start: u64 = st.pos
+    while !jsx_eof(st) {
+        let b: u8 = jsx_peek(st, 0u64)
+        if is_ident_cont(b) || b == 58u8 {
+            let _ = jsx_bump(mut st)
+        } else {
+            break
+        }
+    }
+    st.src[start..st.pos].clone()
+}
+
+fn read_quoted_str(mut st: JsxState) -> str {
+    let quote: u8 = jsx_bump(mut st)
+    let b = std.bytes.Bytes.new()
+    while !jsx_eof(st) {
+        let ch: u8 = jsx_bump(mut st)
+        if ch == 92u8 && !jsx_eof(st) {
+            let esc: u8 = jsx_bump(mut st)
+            if esc == 110u8 { b.push_byte(10u8) }
+            else if esc == 114u8 { b.push_byte(13u8) }
+            else if esc == 116u8 { b.push_byte(9u8) }
+            else { b.push_byte(esc) }
+        } else if ch == quote {
+            break
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" }
+}
+
+fn read_balanced_braces_raw(mut st: JsxState) -> (str, u32, u32) {
+    let l0: u32 = st.line
+    let c0: u32 = st.col
+    let _ = jsx_bump(mut st) // '{'
+    let start: u64 = st.pos
+    let depth: u32 = 1u32
+    while !jsx_eof(st) && depth > 0u32 {
+        let b: u8 = jsx_peek(st, 0u64)
+        if b == 34u8 || b == 39u8 {
+            let q: u8 = jsx_bump(mut st)
+            while !jsx_eof(st) {
+                let c: u8 = jsx_bump(mut st)
+                if c == 92u8 && !jsx_eof(st) {
+                    let _ = jsx_bump(mut st)
+                } else if c == q {
+                    break
+                }
+            }
+        } else if b == 96u8 {
+            let _ = jsx_bump(mut st)
+            while !jsx_eof(st) {
+                let c: u8 = jsx_bump(mut st)
+                if c == 92u8 && !jsx_eof(st) {
+                    let _ = jsx_bump(mut st)
+                } else if c == 96u8 {
+                    break
+                }
+            }
+        } else if b == 47u8 && jsx_peek(st, 1u64) == 47u8 {
+            while !jsx_eof(st) && jsx_peek(st, 0u64) != 10u8 { let _ = jsx_bump(mut st) }
+        } else if b == 47u8 && jsx_peek(st, 1u64) == 42u8 {
+            let _ = jsx_bump(mut st)
+            let _ = jsx_bump(mut st)
+            while !jsx_eof(st) && !(jsx_peek(st, 0u64) == 42u8 && jsx_peek(st, 1u64) == 47u8) {
+                let _ = jsx_bump(mut st)
+            }
+            if !jsx_eof(st) {
+                let _ = jsx_bump(mut st)
+                let _ = jsx_bump(mut st)
+            }
+        } else if b == 123u8 {
+            depth = depth + 1u32
+            let _ = jsx_bump(mut st)
+        } else if b == 125u8 {
+            depth = depth - 1u32
+            if depth == 0u32 {
+                let raw: str = st.src[start..st.pos].clone()
+                let _ = jsx_bump(mut st)
+                return (raw, l0, c0)
+            }
+            let _ = jsx_bump(mut st)
+        } else {
+            let _ = jsx_bump(mut st)
+        }
+    }
+    (st.src[start..st.pos].clone(), l0, c0)
+}
+
+fn find_top_level_seq(s: view str, needle: view str) -> Option<u64> {
+    let sl: u64 = s.len()
+    let nl: u64 = needle.len()
+    if nl == 0u64 || nl > sl { return .None }
+    let i: u64 = 0u64
+    let pdepth: u32 = 0u32
+    let bdepth: u32 = 0u32
+    let kdepth: u32 = 0u32
+    let adepth: u32 = 0u32
+    while i + nl <= sl {
+        let ch: u8 = s.byte(i)
+        if ch == 34u8 || ch == 39u8 || ch == 96u8 {
+            let q: u8 = ch
+            i = i + 1u64
+            while i < sl {
+                let c: u8 = s.byte(i)
+                if c == 92u8 { i = i + 2u64; continue }
+                i = i + 1u64
+                if c == q { break }
+            }
+            continue
+        }
+        if pdepth == 0u32 && bdepth == 0u32 && kdepth == 0u32 && adepth == 0u32 {
+            let matched: bool = true
+            let j: u64 = 0u64
+            while j < nl {
+                if s.byte(i + j) != needle.byte(j) { matched = false; break }
+                j = j + 1u64
+            }
+            if matched { return .Some(i) }
+        }
+        if ch == 40u8 { pdepth = pdepth + 1u32 }
+        else if ch == 41u8 && pdepth > 0u32 { pdepth = pdepth - 1u32 }
+        else if ch == 123u8 { bdepth = bdepth + 1u32 }
+        else if ch == 125u8 && bdepth > 0u32 { bdepth = bdepth - 1u32 }
+        else if ch == 91u8 { kdepth = kdepth + 1u32 }
+        else if ch == 93u8 && kdepth > 0u32 { kdepth = kdepth - 1u32 }
+        else if ch == 60u8 && i + 1u64 < sl && (is_alpha(s.byte(i + 1u64)) || s.byte(i + 1u64) == 62u8) {
+            adepth = adepth + 1u32
+        } else if ch == 47u8 && i + 1u64 < sl && s.byte(i + 1u64) == 62u8 && adepth > 0u32 {
+            adepth = adepth - 1u32
+            i = i + 1u64
+        } else if ch == 60u8 && i + 1u64 < sl && s.byte(i + 1u64) == 47u8 && adepth > 0u32 {
+            adepth = adepth - 1u32
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn find_top_level_ternary(s: view str) -> Option<(u64, u64)> {
+    let sl: u64 = s.len()
+    let i: u64 = 0u64
+    let pdepth: u32 = 0u32
+    let bdepth: u32 = 0u32
+    let kdepth: u32 = 0u32
+    let q_pos: Option<u64> = .None
+    let tdepth: u32 = 0u32
+    while i < sl {
+        let ch: u8 = s.byte(i)
+        if ch == 34u8 || ch == 39u8 || ch == 96u8 {
+            let q: u8 = ch
+            i = i + 1u64
+            while i < sl {
+                let c: u8 = s.byte(i)
+                if c == 92u8 { i = i + 2u64; continue }
+                i = i + 1u64
+                if c == q { break }
+            }
+            continue
+        }
+        if ch == 40u8 { pdepth = pdepth + 1u32 }
+        else if ch == 41u8 && pdepth > 0u32 { pdepth = pdepth - 1u32 }
+        else if ch == 123u8 { bdepth = bdepth + 1u32 }
+        else if ch == 125u8 && bdepth > 0u32 { bdepth = bdepth - 1u32 }
+        else if ch == 91u8 { kdepth = kdepth + 1u32 }
+        else if ch == 93u8 && kdepth > 0u32 { kdepth = kdepth - 1u32 }
+        else if pdepth == 0u32 && bdepth == 0u32 && kdepth == 0u32 {
+            if ch == 63u8 && !(i + 1u64 < sl && s.byte(i + 1u64) == 63u8) && !(i + 1u64 < sl && s.byte(i + 1u64) == 46u8) {
+                match q_pos {
+                    .None => { q_pos = .Some(i) },
+                    .Some(_) => { tdepth = tdepth + 1u32 },
+                }
+            } else if ch == 58u8 {
+                match q_pos {
+                    .Some(qp) => {
+                        if tdepth == 0u32 { return .Some((qp, i)) }
+                        tdepth = tdepth - 1u32
+                    },
+                    .None => {},
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn strip_outer_parens(s: view str) -> str {
+    let cur: str = str_trim(s)
+    loop {
+        if cur.len() >= 2u64 && cur.byte(0u64) == 40u8 && cur.byte(cur.len() - 1u64) == 41u8 {
+            let depth: u32 = 0u32
+            let wraps_all: bool = true
+            let i: u64 = 0u64
+            while i < cur.len() {
+                let ch: u8 = cur.byte(i)
+                if ch == 40u8 { depth = depth + 1u32 }
+                else if ch == 41u8 {
+                    depth = depth - 1u32
+                    if depth == 0u32 && i + 1u64 < cur.len() {
+                        wraps_all = false
+                        break
+                    }
+                }
+                i = i + 1u64
+            }
+            if wraps_all {
+                cur = str_trim(cur[1u64..(cur.len() - 1u64)])
+                continue
+            }
+        }
+        break
+    }
+    cur
+}
+
+fn is_jsx_start(s: view str) -> bool {
+    let t: str = str_trim(s)
+    if t.len() >= 2u64 && t.byte(0u64) == 60u8 {
+        let c1: u8 = t.byte(1u64)
+        return is_alpha(c1) || c1 == 62u8
+    }
+    false
+}
+
+struct JsxAttr {
+    name: str,
+    is_str: bool,
+    is_bare_bool: bool,
+    val: str,
+    line: u32,
+    col: u32,
+}
+
+fn emit_sub_jsx(mut st: JsxState, snippet: view str, base_line: u32, base_col: u32) {
+    let sub: JsxState = JsxState {
+        src: snippet.to_owned(),
+        pos: 0u64,
+        line: base_line,
+        col: base_col,
+        holes: Vec.new(),
+        warnings: Vec.new(),
+        out: std.bytes.Bytes.new(),
+        indent: st.indent,
+        error: "",
+    }
+    emit_jsx_node(mut sub)
+    if st.error.is_empty() && !sub.error.is_empty() {
+        st.error = sub.error
+    }
+    for h in move sub.holes { st.holes.push(h) }
+    for w in move sub.warnings { st.warnings.push(w) }
+    let txt: str = try { std.bytes.Bytes.into_str(move sub.out)? } catch { _ => "" }
+    st.out.push_str(txt)
+}
+
+fn parse_map_call(expr: view str) -> Option<(str, str, str)> {
+    let t: str = str_trim(expr)
+    let map_pos: Option<u64> = find_top_level_seq(t, ".map(")
+    let mp: u64 = match map_pos {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let iter_s: str = str_trim(t[0u64..mp])
+    let after: view str = t[(mp + 5u64)..]
+    if after.len() == 0u64 || after.byte(after.len() - 1u64) != 41u8 {
+        return .None
+    }
+    let inner: str = str_trim(after[0u64..(after.len() - 1u64)])
+    let arrow_pos: Option<u64> = find_top_level_seq(inner, "=>")
+    let ap: u64 = match arrow_pos {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let param_raw: str = strip_outer_parens(inner[0u64..ap])
+    let param_s: str = match find_top_level_seq(param_raw, ",") {
+        .Some(cp) => str_trim(param_raw[0u64..cp]),
+        .None => param_raw,
+    }
+    // Strip optional TS type annotation `x: Item`
+    let param_clean: str = match find_top_level_seq(param_s, ":") {
+        .Some(cp) => str_trim(param_s[0u64..cp]),
+        .None => param_s,
+    }
+    if param_clean.is_empty() {
+        param_clean = "item"
+    }
+    let body_raw: str = str_trim(inner[(ap + 2u64)..])
+    if body_raw.len() >= 2u64 && body_raw.byte(0u64) == 123u8 && body_raw.byte(body_raw.len() - 1u64) == 125u8 {
+        let blk: str = str_trim(body_raw[1u64..(body_raw.len() - 1u64)])
+        match find_top_level_seq(blk, "return") {
+            .Some(rp) => {
+                let ret_s: str = str_trim(blk[(rp + 6u64)..])
+                if ret_s.len() > 0u64 && ret_s.byte(ret_s.len() - 1u64) == 59u8 {
+                    ret_s = str_trim(ret_s[0u64..(ret_s.len() - 1u64)])
+                }
+                body_raw = strip_outer_parens(ret_s)
+            },
+            .None => {},
+        }
+    } else {
+        body_raw = strip_outer_parens(body_raw)
+    }
+    .Some((iter_s, param_clean, body_raw))
+}
+
+fn extract_key_attr_from_jsx_open(snippet: view str) -> (Option<str>, str) {
+    let sub: JsxState = jsx_new(snippet)
+    jsx_skip_ws(mut sub)
+    if jsx_peek(sub, 0u64) != 60u8 { return (.None, snippet.to_owned()) }
+    let _ = jsx_bump(mut sub)
+    let _tag = read_tag_name(mut sub)
+    loop {
+        jsx_skip_ws(mut sub)
+        if jsx_eof(sub) || jsx_peek(sub, 0u64) == 62u8 || jsx_starts_with(sub, "/>") {
+            break
+        }
+        let a_start: u64 = sub.pos
+        let anm: str = read_attr_name(mut sub)
+        if anm.is_empty() { break }
+        jsx_skip_ws(mut sub)
+        let key_val: Option<str> = .None
+        if jsx_peek(sub, 0u64) == 61u8 {
+            let _ = jsx_bump(mut sub)
+            jsx_skip_ws(mut sub)
+            if jsx_peek(sub, 0u64) == 34u8 || jsx_peek(sub, 0u64) == 39u8 {
+                let qv = read_quoted_str(mut sub)
+                if anm == "key" { key_val = .Some(jsx_quote_str(qv)) }
+            } else if jsx_peek(sub, 0u64) == 123u8 {
+                let (bv, _, _) = read_balanced_braces_raw(mut sub)
+                if anm == "key" { key_val = .Some(str_trim(bv)) }
+            }
+        }
+        if anm == "key" {
+            let a_end: u64 = sub.pos
+            let b = std.bytes.Bytes.new()
+            b.push_str(snippet[0u64..a_start])
+            b.push_str(snippet[a_end..])
+            let stripped: str = try { std.bytes.Bytes.into_str(move b)? } catch { _ => snippet.to_owned() }
+            return (key_val, stripped)
+        }
+    }
+    (.None, snippet.to_owned())
+}
+
+fn emit_jsx_expr(mut st: JsxState, raw_expr: view str, line: u32, col: u32) {
+    let e: str = strip_outer_parens(raw_expr)
+    if e.is_empty() || e == "null" || e == "undefined" || e == "false" {
+        return ()
+    }
+    // 1. List `.map(...)` -> `for x in xs key ... { ... }`
+    match parse_map_call(e) {
+        .Some((iter_s, param_s, body_s)) => {
+            let (key_opt, body_no_key) = extract_key_attr_from_jsx_open(body_s)
+            jsx_push_indent(mut st)
+            match key_opt {
+                .Some(k) => st.out.push_str("for ${param_s} in ${iter_s} key ${k} {\n"),
+                .None => {
+                    jsx_add_hole(mut st, "key_hole", line, col, "Missing 'key' on .map() element; replace ?key_hole with a stable unique key")
+                    st.out.push_str("for ${param_s} in ${iter_s} key ?key_hole {\n")
+                },
+            }
+            st.indent = st.indent + 1u32
+            if is_jsx_start(body_no_key) {
+                emit_sub_jsx(mut st, body_no_key, line, col)
+            } else {
+                jsx_push_indent(mut st)
+                jsx_add_hole(mut st, "expr_hole", line, col, "Could not translate .map() body expression")
+                st.out.push_str("?expr_hole\n")
+            }
+            st.indent = st.indent - 1u32
+            jsx_push_indent(mut st)
+            st.out.push_str("}\n")
+            return ()
+        },
+        .None => {},
+    }
+    // 2. Conditional `{cond && <...>}`
+    match find_top_level_seq(e, "&&") {
+        .Some(ap) => {
+            let cond_s: str = str_trim(e[0u64..ap])
+            let rhs_s: str = strip_outer_parens(e[(ap + 2u64)..])
+            if is_jsx_start(rhs_s) {
+                jsx_push_indent(mut st)
+                if is_obviously_bool_expr(cond_s) {
+                    st.out.push_str("if ${cond_s} {\n")
+                } else {
+                    jsx_add_hole(mut st, "cond_hole", line, col, "JSX '&&' condition '${cond_s}' is not obviously Bool (e.g. count && <X />); replace ?cond_hole")
+                    jsx_add_warning(mut st, "Ambiguous JSX '&&' condition '${cond_s}' at ${line}:${col}; emitted ?cond_hole")
+                    st.out.push_str("if ?cond_hole {\n")
+                }
+                st.indent = st.indent + 1u32
+                emit_sub_jsx(mut st, rhs_s, line, col)
+                st.indent = st.indent - 1u32
+                jsx_push_indent(mut st)
+                st.out.push_str("}\n")
+                return ()
+            }
+        },
+        .None => {},
+    }
+    // 3. Ternary `{cond ? <a> : <b>}`
+    match find_top_level_ternary(e) {
+        .Some((qp, cp)) => {
+            let cond_s: str = str_trim(e[0u64..qp])
+            let then_s: str = strip_outer_parens(e[(qp + 1u64)..cp])
+            let else_s: str = strip_outer_parens(e[(cp + 1u64)..])
+            jsx_push_indent(mut st)
+            if is_obviously_bool_expr(cond_s) {
+                st.out.push_str("if ${cond_s} {\n")
+            } else {
+                jsx_add_hole(mut st, "cond_hole", line, col, "Ternary condition '${cond_s}' needs explicit Bool check; replace ?cond_hole")
+                st.out.push_str("if ?cond_hole {\n")
+            }
+            st.indent = st.indent + 1u32
+            emit_jsx_branch_body(mut st, then_s, line, col)
+            st.indent = st.indent - 1u32
+            jsx_push_indent(mut st)
+            if else_s == "null" || else_s == "undefined" || else_s == "false" || else_s.is_empty() {
+                st.out.push_str("}\n")
+            } else {
+                st.out.push_str("} else {\n")
+                st.indent = st.indent + 1u32
+                emit_jsx_branch_body(mut st, else_s, line, col)
+                st.indent = st.indent - 1u32
+                jsx_push_indent(mut st)
+                st.out.push_str("}\n")
+            }
+            return ()
+        },
+        .None => {},
+    }
+    // 4. Inline JSX node inside `{<...>}`
+    if is_jsx_start(e) {
+        emit_sub_jsx(mut st, e, line, col)
+        return ()
+    }
+    // 5. Simple string literal or identifier/member chain -> `text(...)`
+    if e.len() >= 2u64 && ((e.byte(0u64) == 34u8 && e.byte(e.len() - 1u64) == 34u8) || (e.byte(0u64) == 39u8 && e.byte(e.len() - 1u64) == 39u8)) {
+        jsx_push_indent(mut st)
+        st.out.push_str("text(")
+        jsx_push_json_str(mut st.out, e[1u64..(e.len() - 1u64)])
+        st.out.push_str(")\n")
+        return ()
+    }
+    if is_simple_member_chain(e) {
+        jsx_push_indent(mut st)
+        st.out.push_str("text(${e})\n")
+        return ()
+    }
+    // 6. Untranslatable dynamic expression -> explicit `?expr_hole`
+    jsx_push_indent(mut st)
+    jsx_add_hole(mut st, "expr_hole", line, col, "Complex JSX expression '${e}' requires manual translation")
+    st.out.push_str("?expr_hole\n")
+}
+
+fn emit_jsx_branch_body(mut st: JsxState, s: view str, line: u32, col: u32) {
+    let t: str = strip_outer_parens(s)
+    if t == "null" || t == "undefined" || t == "false" || t.is_empty() {
+        return ()
+    }
+    if is_jsx_start(t) {
+        emit_sub_jsx(mut st, t, line, col)
+        return ()
+    }
+    emit_jsx_expr(mut st, t, line, col)
+}
+
+fn format_jsx_attr(mut st: JsxState, tag: view str, attr: JsxAttr) -> str {
+    let nm: view str = attr.name
+    if nm == "key" {
+        return ""
+    }
+    if nm == "dangerouslySetInnerHTML" || nm == "dangerously_set_inner_html" || nm == "innerHTML" || nm == "outerHTML" {
+        jsx_add_warning(mut st, "Unsafe raw HTML attribute '${nm}' on <${tag}> at ${attr.line}:${attr.col}; emitted ?unsafe_html_hole")
+        jsx_add_hole(mut st, "unsafe_html_hole", attr.line, attr.col, "Remove raw HTML sink '${nm}' on <${tag}>")
+        return "unsafe_html: ?unsafe_html_hole"
+    }
+    if nm == "className" || nm == "class" {
+        if attr.is_str {
+            return "class: ClassList.of(${jsx_quote_str(attr.val)})"
+        }
+        jsx_add_hole(mut st, "class_hole", attr.line, attr.col, "Dynamic className on <${tag}> requires typed ClassList; replace ?class_hole")
+        return "class: ?class_hole"
+    }
+    if nm == "href" || nm == "src" {
+        if attr.is_str {
+            return "${nm}: Url.parse_literal(${jsx_quote_str(attr.val)})"
+        }
+        jsx_add_hole(mut st, "url_hole", attr.line, attr.col, "Dynamic '${nm}' on <${tag}> requires scheme-validated Url; replace ?url_hole")
+        return "${nm}: ?url_hole"
+    }
+    if tag == "button" && nm == "type" {
+        if attr.is_str {
+            if attr.val == "button" { return "kind: Button" }
+            if attr.val == "submit" { return "kind: Submit" }
+            if attr.val == "reset" { return "kind: Reset" }
+        }
+        jsx_add_hole(mut st, "button_kind_hole", attr.line, attr.col, "Non-literal/invalid button type on <button>; replace ?button_kind_hole with Button | Submit | Reset")
+        return "kind: ?button_kind_hole"
+    }
+    if tag == "img" && nm == "alt" {
+        if attr.is_str {
+            if attr.val.is_empty() { return "alt: Decorative" }
+            return "alt: Description(${jsx_quote_str(attr.val)})"
+        }
+        jsx_add_hole(mut st, "alt_hole", attr.line, attr.col, "Dynamic or non-literal 'alt' on <img>; replace ?alt_hole with Decorative | Description(...)")
+        return "alt: ?alt_hole"
+    }
+    if nm == "onClick" || nm == "on_click" || nm == "onPress" || nm == "on_press" {
+        if is_non_interactive_elem(tag) {
+            jsx_add_warning(mut st, "Non-interactive <${tag}> has '${nm}' handler at ${attr.line}:${attr.col}; emitted ?interactive_hole")
+            jsx_add_hole(mut st, "interactive_hole", attr.line, attr.col, "Move '${nm}' off non-interactive <${tag}> onto <button> or <a>")
+            return "on_click: ?interactive_hole"
+        }
+        let tv: str = str_trim(attr.val)
+        if !attr.is_str && is_upper_ident(tv) {
+            return "on_click: ${tv}"
+        }
+        jsx_add_hole(mut st, "msg_hole", attr.line, attr.col, "Translate '${nm}' handler '{${tv}}' to a typed Msg value")
+        return "on_click: ?msg_hole"
+    }
+    if nm == "onChange" || nm == "on_change" {
+        let tv: str = str_trim(attr.val)
+        if !attr.is_str && is_upper_ident(tv) {
+            return "on_change: ${tv}"
+        }
+        jsx_add_hole(mut st, "msg_hole", attr.line, attr.col, "Translate '${nm}' handler to a typed Msg constructor")
+        return "on_change: ?msg_hole"
+    }
+    if nm == "onSubmit" || nm == "on_submit" {
+        let tv: str = str_trim(attr.val)
+        if !attr.is_str && is_upper_ident(tv) {
+            return "on_submit: ${tv}"
+        }
+        jsx_add_hole(mut st, "msg_hole", attr.line, attr.col, "Translate '${nm}' handler to a typed Msg value")
+        return "on_submit: ?msg_hole"
+    }
+    if nm == "htmlFor" {
+        if attr.is_str { return "for_id: ${jsx_quote_str(attr.val)}" }
+        return "for_id: ${str_trim(attr.val)}"
+    }
+    if attr.is_bare_bool {
+        return "${nm}: true"
+    }
+    if attr.is_str {
+        return "${nm}: ${jsx_quote_str(attr.val)}"
+    }
+    let tv: str = str_trim(attr.val)
+    if is_simple_member_chain(tv) || tv == "true" || tv == "false" {
+        return "${nm}: ${tv}"
+    }
+    jsx_add_hole(mut st, "expr_hole", attr.line, attr.col, "Attribute '${nm}' expression '${tv}' requires manual translation")
+    "${nm}: ?expr_hole"
+}
+
+fn emit_jsx_node(mut st: JsxState) {
+    jsx_skip_ws(mut st)
+    if jsx_eof(st) || jsx_peek(st, 0u64) != 60u8 { return () }
+    let tag_line: u32 = st.line
+    let tag_col: u32 = st.col
+    let _ = jsx_bump(mut st) // '<'
+    // Fragment `<>...</>`
+    if jsx_peek(st, 0u64) == 62u8 {
+        let _ = jsx_bump(mut st) // '>'
+        emit_jsx_children(mut st, "")
+        return ()
+    }
+    let tag: str = read_tag_name(mut st)
+    let attrs: Vec<JsxAttr> = Vec.new()
+    let self_closing: bool = false
+    loop {
+        jsx_skip_ws(mut st)
+        if jsx_eof(st) { break }
+        if jsx_starts_with(st, "/>") {
+            let _ = jsx_bump(mut st)
+            let _ = jsx_bump(mut st)
+            self_closing = true
+            break
+        }
+        if jsx_peek(st, 0u64) == 62u8 {
+            let _ = jsx_bump(mut st)
+            break
+        }
+        let al: u32 = st.line
+        let ac: u32 = st.col
+        let anm: str = read_attr_name(mut st)
+        if anm.is_empty() {
+            let _ = jsx_bump(mut st)
+            continue
+        }
+        jsx_skip_ws(mut st)
+        if jsx_peek(st, 0u64) == 61u8 {
+            let _ = jsx_bump(mut st)
+            jsx_skip_ws(mut st)
+            if jsx_peek(st, 0u64) == 34u8 || jsx_peek(st, 0u64) == 39u8 {
+                let sv = read_quoted_str(mut st)
+                attrs.push(JsxAttr { name: anm, is_str: true, is_bare_bool: false, val: sv, line: al, col: ac })
+            } else if jsx_peek(st, 0u64) == 123u8 {
+                let (bv, bl, bc) = read_balanced_braces_raw(mut st)
+                attrs.push(JsxAttr { name: anm, is_str: false, is_bare_bool: false, val: bv, line: bl, col: bc })
+            } else {
+                let _ = jsx_bump(mut st)
+            }
+        } else {
+            attrs.push(JsxAttr { name: anm, is_str: false, is_bare_bool: true, val: "true", line: al, col: ac })
+        }
+    }
+
+    let formatted_args: Vec<str> = Vec.new()
+    let has_button_type: bool = false
+    let has_img_alt: bool = false
+    let ai: u64 = 0u64
+    while ai < attrs.len() {
+        let a = attrs[ai]
+        if tag == "button" && (a.name == "type" || a.name == "kind") { has_button_type = true }
+        if tag == "img" && a.name == "alt" { has_img_alt = true }
+        let fa: str = format_jsx_attr(mut st, tag, a)
+        if fa.len() > 0u64 { formatted_args.push(fa) }
+        ai = ai + 1u64
+    }
+    if tag == "button" && !has_button_type {
+        jsx_add_hole(mut st, "button_kind_hole", tag_line, tag_col, "Missing explicit 'type' on <button>; replace ?button_kind_hole with Button | Submit | Reset")
+        formatted_args.push("kind: ?button_kind_hole")
+    }
+    if tag == "img" && !has_img_alt {
+        jsx_add_hole(mut st, "alt_hole", tag_line, tag_col, "Missing explicit 'alt' on <img>; replace ?alt_hole with Decorative | Description(...)")
+        formatted_args.push("alt: ?alt_hole")
+    }
+
+    jsx_push_indent(mut st)
+    st.out.push_str("${tag}(")
+    let fi: u64 = 0u64
+    while fi < formatted_args.len() {
+        if fi > 0u64 { st.out.push_str(", ") }
+        st.out.push_str(formatted_args[fi])
+        fi = fi + 1u64
+    }
+    st.out.push_str(")")
+    if self_closing || tag == "img" || tag == "input" || tag == "br" || tag == "hr" {
+        if !self_closing {
+            // Consume optional closing tag for void elements.
+            jsx_skip_ws(mut st)
+            if jsx_starts_with(st, "</") {
+                while !jsx_eof(st) && jsx_peek(st, 0u64) != 62u8 { let _ = jsx_bump(mut st) }
+                if !jsx_eof(st) { let _ = jsx_bump(mut st) }
+            }
+        }
+        st.out.push_byte(10u8)
+        return ()
+    }
+    st.out.push_str(" {\n")
+    st.indent = st.indent + 1u32
+    emit_jsx_children(mut st, tag)
+    st.indent = st.indent - 1u32
+    jsx_push_indent(mut st)
+    st.out.push_str("}\n")
+}
+
+fn emit_jsx_children(mut st: JsxState, closing_tag: view str) {
+    while !jsx_eof(st) {
+        if !st.error.is_empty() {
+            return ()
+        }
+        if jsx_starts_with(st, "</") {
+            let cl: u32 = st.line
+            let cc: u32 = st.col
+            let _ = jsx_bump(mut st)
+            let _ = jsx_bump(mut st)
+            let ct: str = read_tag_name(mut st)
+            while !jsx_eof(st) && jsx_peek(st, 0u64) != 62u8 {
+                let _ = jsx_bump(mut st)
+            }
+            if !jsx_eof(st) { let _ = jsx_bump(mut st) }
+            if closing_tag.is_empty() {
+                if !ct.is_empty() {
+                    if st.error.is_empty() {
+                        st.error = "Unexpected closing tag '</${ct}>' inside JSX fragment at ${cl}:${cc}"
+                    }
+                }
+            } else if ct != closing_tag {
+                if st.error.is_empty() {
+                    st.error = "Mismatched closing tag '</${ct}>' for '<${closing_tag}>' at ${cl}:${cc}"
+                }
+            }
+            return ()
+        }
+        let b: u8 = jsx_peek(st, 0u64)
+        if b == 60u8 {
+            emit_jsx_node(mut st)
+        } else if b == 123u8 {
+            let (raw, bl, bc) = read_balanced_braces_raw(mut st)
+            emit_jsx_expr(mut st, raw, bl, bc)
+        } else {
+            let start: u64 = st.pos
+            while !jsx_eof(st) && jsx_peek(st, 0u64) != 60u8 && jsx_peek(st, 0u64) != 123u8 {
+                let _ = jsx_bump(mut st)
+            }
+            let txt: str = str_collapse_ws(st.src[start..st.pos])
+            if txt.len() > 0u64 {
+                jsx_push_indent(mut st)
+                jsx_push_json_str(mut st.out, txt)
+                st.out.push_byte(10u8)
+            }
+        }
+    }
+    if st.error.is_empty() {
+        if closing_tag.is_empty() {
+            st.error = "Unclosed JSX fragment '<>'"
+        } else {
+            st.error = "Unclosed JSX tag '<${closing_tag}>'"
+        }
+    }
+}
+
+fn to_snake_view_name(name: view str) -> str {
+    if name.is_empty() { return "imported_view" }
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < name.len() {
+        let ch: u8 = name.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            if i > 0u64 && b.len() > 0u64 && b.view_of()[b.len() - 1u64] != 95u8 {
+                b.push_byte(95u8)
+            }
+            b.push_byte(ch + 32u8)
+        } else if is_taut_ident_cont(ch) {
+            b.push_byte(ch)
+        }
+        i = i + 1u64
+    }
+    let s: str = try { std.bytes.Bytes.into_str(move b)? } catch { _ => "imported_view" }
+    if s.is_empty() { "imported_view" } else { s }
+}
+
+fn extract_component_header(src: view str) -> (str, str, u64) {
+    let view_name: str = "imported_view"
+    let params_out: str = "state: State"
+    // Look for `function Name(...)`
+    match find_top_level_seq(src, "function ") {
+        .Some(fp) => {
+            let i: u64 = fp + 9u64
+            while i < src.len() && is_ws(src.byte(i)) { i = i + 1u64 }
+            let n_start: u64 = i
+            while i < src.len() && is_taut_ident_cont(src.byte(i)) { i = i + 1u64 }
+            if i > n_start {
+                view_name = to_snake_view_name(src[n_start..i])
+            }
+            while i < src.len() && src.byte(i) != 40u8 { i = i + 1u64 }
+            if i < src.len() {
+                let ps: u64 = i + 1u64
+                let depth: u32 = 1u32
+                i = ps
+                while i < src.len() && depth > 0u32 {
+                    let ch: u8 = src.byte(i)
+                    if ch == 40u8 { depth = depth + 1u32 }
+                    else if ch == 41u8 { depth = depth - 1u32 }
+                    if depth > 0u32 { i = i + 1u64 }
+                }
+                let p_raw: str = str_trim(src[ps..i])
+                if p_raw.is_empty() {
+                    params_out = ""
+                } else if p_raw.byte(0u64) == 123u8 {
+                    params_out = "props: Props"
+                } else {
+                    params_out = p_raw
+                }
+            }
+            match find_top_level_seq(src[i..], "return") {
+                .Some(rp) => {
+                    let after_r: u64 = i + rp + 6u64
+                    while after_r < src.len() && (is_ws(src.byte(after_r)) || src.byte(after_r) == 40u8) {
+                        if src.byte(after_r) == 60u8 { break }
+                        after_r = after_r + 1u64
+                    }
+                    if after_r < src.len() && src.byte(after_r) == 60u8 {
+                        return (view_name, params_out, after_r)
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    // Look for `const Name = (...) =>`
+    match find_top_level_seq(src, "const ") {
+        .Some(cp) => {
+            let i: u64 = cp + 6u64
+            while i < src.len() && is_ws(src.byte(i)) { i = i + 1u64 }
+            let n_start: u64 = i
+            while i < src.len() && is_taut_ident_cont(src.byte(i)) { i = i + 1u64 }
+            if i > n_start {
+                let candidate: str = to_snake_view_name(src[n_start..i])
+                match find_top_level_seq(src[i..], "=>") {
+                    .Some(ap) => {
+                        view_name = candidate
+                        let j: u64 = i + ap + 2u64
+                        while j < src.len() && (is_ws(src.byte(j)) || src.byte(j) == 40u8 || src.byte(j) == 123u8) {
+                            j = j + 1u64
+                        }
+                        if src[j..].starts_with("return") {
+                            j = j + 6u64
+                            while j < src.len() && (is_ws(src.byte(j)) || src.byte(j) == 40u8) { j = j + 1u64 }
+                        }
+                        if j < src.len() && src.byte(j) == 60u8 {
+                            return (view_name, params_out, j)
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    // Bare JSX snippet fallback
+    let k: u64 = 0u64
+    while k < src.len() && src.byte(k) != 60u8 { k = k + 1u64 }
+    (view_name, params_out, k)
+}
+
+/// Imports a React JSX/TSX component or snippet into a Taut `view` module with explicit typed holes.
+pub fn import_jsx_source(src: str, mod_name: str) -> ImportJsxResult {
+    let eff_mod: str = if str_trim(mod_name).is_empty() { "ImportedView" } else { str_trim(mod_name) }
+    let trimmed: str = str_trim(src)
+    if trimmed.is_empty() {
+        return ImportJsxResult {
+            ok: false,
+            module_name: eff_mod,
+            taut_source: "",
+            holes: Vec.new(),
+            warnings: Vec.new(),
+            error: "Empty JSX/TSX input",
+        }
+    }
+    let (view_name, params_out, jsx_off) = extract_component_header(src)
+    if jsx_off >= src.len() || src.byte(jsx_off) != 60u8 {
+        return ImportJsxResult {
+            ok: false,
+            module_name: eff_mod,
+            taut_source: "",
+            holes: Vec.new(),
+            warnings: Vec.new(),
+            error: "No JSX root element ('<...>') found in input",
+        }
+    }
+    let st: JsxState = jsx_new(src)
+    // Advance accurately so line/col reflect the original TSX source!
+    while st.pos < jsx_off {
+        let _ = jsx_bump(mut st)
+    }
+    st.out.push_str("module ${eff_mod}\nlevel L1\nrealm shared\n\npub view ${view_name}(${params_out}) -> View(Msg) content { Flow } = {\n")
+    st.indent = 1u32
+    emit_jsx_node(mut st)
+    st.indent = 0u32
+    st.out.push_str("}\n")
+    if !st.error.is_empty() {
+        return ImportJsxResult {
+            ok: false,
+            module_name: eff_mod,
+            taut_source: "",
+            holes: st.holes,
+            warnings: st.warnings,
+            error: st.error,
+        }
+    }
+    let taut_source: str = try { std.bytes.Bytes.into_str(move st.out)? } catch { _ => "" }
+    ImportJsxResult {
+        ok: true,
+        module_name: eff_mod,
+        taut_source,
+        holes: st.holes,
+        warnings: st.warnings,
+        error: "",
+    }
+}
+
+pub fn format_import_jsx_human(res: ImportJsxResult) -> str {
+    let b = std.bytes.Bytes.new()
+    if !res.ok {
+        b.push_str("import-jsx error: ${res.error}\n")
+        return try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" }
+    }
+    b.push_str(res.taut_source)
+    if res.warnings.len() > 0u64 {
+        b.push_str("\n// Warnings (${res.warnings.len()}):\n")
+        let wi: u64 = 0u64
+        while wi < res.warnings.len() {
+            b.push_str("//   - ${res.warnings[wi]}\n")
+            wi = wi + 1u64
+        }
+    }
+    if res.holes.len() > 0u64 {
+        b.push_str("\n// Typed holes (${res.holes.len()}):\n")
+        let hi: u64 = 0u64
+        while hi < res.holes.len() {
+            let h = res.holes[hi]
+            b.push_str("//   [${h.kind}] ${h.line}:${h.col}: ${h.message}\n")
+            hi = hi + 1u64
+        }
+    }
+    try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" }
+}
+
+pub fn format_import_jsx_json(res: ImportJsxResult) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ok\":")
+    b.push_str(if res.ok { "true" } else { "false" })
+    b.push_str(",\"module\":")
+    jsx_push_json_str(mut b, res.module_name)
+    b.push_str(",\"tautSource\":")
+    jsx_push_json_str(mut b, res.taut_source)
+    b.push_str(",\"holes\":[")
+    let hi: u64 = 0u64
+    while hi < res.holes.len() {
+        if hi > 0u64 { b.push_byte(44u8) }
+        let h = res.holes[hi]
+        b.push_str("{\"kind\":")
+        jsx_push_json_str(mut b, h.kind)
+        b.push_str(",\"line\":${h.line},\"col\":${h.col},\"message\":")
+        jsx_push_json_str(mut b, h.message)
+        b.push_byte(125u8)
+        hi = hi + 1u64
+    }
+    b.push_str("],\"warnings\":[")
+    let wi: u64 = 0u64
+    while wi < res.warnings.len() {
+        if wi > 0u64 { b.push_byte(44u8) }
+        jsx_push_json_str(mut b, res.warnings[wi])
+        wi = wi + 1u64
+    }
+    b.push_str("],\"error\":")
+    jsx_push_json_str(mut b, res.error)
+    b.push_str("}\n")
+    try { std.bytes.Bytes.into_str(move b)? } catch { _ => "{}\n" }
+}

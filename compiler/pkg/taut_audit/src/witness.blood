@@ -1,0 +1,470 @@
+namespace taut_audit
+
+// Phase 3B.3 (Commit 133) — View Witness Tables (`tautc audit --witnesses`).
+// Walks every `TopDecl.View` body and extracts deterministic per-state-branch
+// interactive control witnesses (`button`, `a`, `input`/`textarea`/`select`/`form`,
+// any element carrying `on_*`, and `TopDecl.ForeignComponent` calls) for human review
+// and `tautc audit --diff` behavioral regression detection (`SPEC.md` §7.3–§7.4).
+
+pub struct ViewWitnessRow {
+    pub state_branch: str,
+    pub element: str,
+    pub kind_or_role: str,
+    pub label: str,
+    pub trigger: str,
+}
+
+pub struct ViewWitnessTable {
+    pub module_name: str,
+    pub view_name: str,
+    pub content_labels: str,
+    pub rows: Vec<ViewWitnessRow>,
+}
+
+fn vw_is_html_elem(name: view str) -> bool {
+    name == "div" || name == "span" || name == "p"
+        || name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "h5" || name == "h6"
+        || name == "section" || name == "article" || name == "header" || name == "footer"
+        || name == "nav" || name == "main" || name == "aside"
+        || name == "ul" || name == "ol" || name == "li"
+        || name == "a" || name == "button" || name == "form" || name == "label"
+        || name == "input" || name == "textarea" || name == "select" || name == "option"
+        || name == "img" || name == "table" || name == "thead" || name == "tbody"
+        || name == "tr" || name == "th" || name == "td"
+        || name == "strong" || name == "em" || name == "code" || name == "pre"
+        || name == "br" || name == "hr" || name == "small"
+        || name == "figure" || name == "figcaption"
+        || name == "dl" || name == "dt" || name == "dd" || name == "dialog"
+}
+
+fn vw_is_foreign_comp(ast: taut_syntax.Ast, name: view str) -> bool {
+    let i: u64 = 0u64
+    while i < ast.decls.len() {
+        match ast.decls[i] {
+            taut_syntax.TopDecl.ForeignComponent(fc) => {
+                if ast.idents[fc.name.to_u64()].name == name {
+                    return true
+                }
+            }
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn vw_join_branch(parent: view str, seg: view str) -> str {
+    if parent.len() == 0u64 || parent == "*" {
+        return seg.to_owned()
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(parent)
+    out.push_str(" / ")
+    out.push_str(seg)
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => seg.to_owned() }
+}
+
+fn vw_extract_pat_label(ast: taut_syntax.Ast, pat_id: u32) -> str {
+    if pat_id == taut_syntax.NO_ID || pat_id.to_u64() >= ast.pats.len() {
+        return "_"
+    }
+    let out = std.bytes.Bytes.new()
+    push_pat_compact(mut out, ast, pat_id, 0u32)
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "_" }
+}
+
+fn vw_extract_text_rec(ast: taut_syntax.Ast, expr_id: u32, depth: u32, mut out: std.bytes.Bytes) {
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 24u32 {
+        return
+    }
+    let e = ast.exprs[expr_id.to_u64()]
+    match e.kind {
+        taut_syntax.ExprKind.Paren { inner } => vw_extract_text_rec(ast, inner, depth + 1u32, mut out)
+        taut_syntax.ExprKind.StrLit { val } => {
+            if out.len() > 0u64 { out.push_byte(32u8) }
+            out.push_str(val)
+        }
+        taut_syntax.ExprKind.MultilineStrLit { val } => {
+            if out.len() > 0u64 { out.push_byte(32u8) }
+            out.push_str(val)
+        }
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            let cname = vw_callee_name(ast, callee)
+            if cname == "text" && args.len > 0u32 {
+                if out.len() > 0u64 { out.push_byte(32u8) }
+                let a0 = ast.call_args[args.start.to_u64()].value
+                let inner_s = expr_compact_str(ast, a0)
+                out.push_str("text(")
+                out.push_str(inner_s)
+                out.push_byte(41u8)
+            } else if trailing_block != taut_syntax.NO_ID {
+                vw_extract_text_rec(ast, trailing_block, depth + 1u32, mut out)
+            }
+        }
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let i: u32 = 0u32
+            while i < stmts.len {
+                match ast.stmts[(stmts.start + i).to_u64()].kind {
+                    taut_syntax.StmtKind.Expr { expr } => vw_extract_text_rec(ast, expr, depth + 1u32, mut out)
+                    _ => {}
+                }
+                i = i + 1u32
+            }
+            if tail != taut_syntax.NO_ID {
+                vw_extract_text_rec(ast, tail, depth + 1u32, mut out)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn vw_callee_name(ast: taut_syntax.Ast, callee_id: u32) -> str {
+    let cid = unwrap_paren(ast, callee_id)
+    if cid == taut_syntax.NO_ID || cid.to_u64() >= ast.exprs.len() {
+        return ""
+    }
+    match ast.exprs[cid.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name.clone(),
+        taut_syntax.ExprKind.PathExpr { path } => last_path_seg(ast, path).to_owned(),
+        _ => "",
+    }
+}
+
+fn vw_is_event_label(lbl: view str) -> bool {
+    lbl.starts_with("on_") || lbl.starts_with("on") && lbl.len() > 2u64
+}
+
+fn vw_walk_expr(
+    ast: taut_syntax.Ast,
+    expr_id: u32,
+    branch: view str,
+    depth: u32,
+    mut rows: Vec<ViewWitnessRow>,
+) {
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 96u32 {
+        return
+    }
+    let e = ast.exprs[expr_id.to_u64()]
+    match e.kind {
+        taut_syntax.ExprKind.Paren { inner } => {
+            vw_walk_expr(ast, inner, branch, depth + 1u32, mut rows)
+        }
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let i: u32 = 0u32
+            while i < stmts.len {
+                match ast.stmts[(stmts.start + i).to_u64()].kind {
+                    taut_syntax.StmtKind.Let { value, .. } => {
+                        vw_walk_expr(ast, value, branch, depth + 1u32, mut rows)
+                    }
+                    taut_syntax.StmtKind.Expr { expr } => {
+                        vw_walk_expr(ast, expr, branch, depth + 1u32, mut rows)
+                    }
+                }
+                i = i + 1u32
+            }
+            if tail != taut_syntax.NO_ID {
+                vw_walk_expr(ast, tail, branch, depth + 1u32, mut rows)
+            }
+        }
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            let cond_s = expr_compact_str(ast, cond)
+            let then_lbl = std.bytes.Bytes.new()
+            then_lbl.push_str("if ")
+            then_lbl.push_str(cond_s)
+            let then_seg = try { std.bytes.Bytes.into_str(move then_lbl)? } catch { std.Malformed { .. } => "if" }
+            let tb = vw_join_branch(branch, then_seg)
+            vw_walk_expr(ast, then_blk, tb, depth + 1u32, mut rows)
+            if else_expr != taut_syntax.NO_ID {
+                let eb = vw_join_branch(branch, "else")
+                vw_walk_expr(ast, else_expr, eb, depth + 1u32, mut rows)
+            }
+        }
+        taut_syntax.ExprKind.Match { arms, .. } => {
+            let i: u32 = 0u32
+            while i < arms.len {
+                let arm = ast.match_arms[(arms.start + i).to_u64()]
+                let p_lbl = vw_extract_pat_label(ast, arm.pat)
+                let ab = vw_join_branch(branch, p_lbl)
+                vw_walk_expr(ast, arm.body, ab, depth + 1u32, mut rows)
+                i = i + 1u32
+            }
+        }
+        taut_syntax.ExprKind.For { body, .. } => {
+            vw_walk_expr(ast, body, branch, depth + 1u32, mut rows)
+        }
+        taut_syntax.ExprKind.Array { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                vw_walk_expr(ast, ast.id_pool[(elems.start + i).to_u64()], branch, depth + 1u32, mut rows)
+                i = i + 1u32
+            }
+        }
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            let cname = vw_callee_name(ast, callee)
+            let is_fc = vw_is_foreign_comp(ast, cname)
+            let is_html = vw_is_html_elem(cname)
+            if is_fc {
+                let ev_buf = std.bytes.Bytes.new()
+                let i: u32 = 0u32
+                while i < args.len {
+                    let ca = ast.call_args[(args.start + i).to_u64()]
+                    if ca.kind == 1u8 {
+                        let lbl = ast.idents[ca.label.to_u64()].name
+                        if vw_is_event_label(lbl) {
+                            if ev_buf.len() > 0u64 { ev_buf.push_str(", ") }
+                            ev_buf.push_str(lbl)
+                            ev_buf.push_byte(61u8)
+                            ev_buf.push_str(expr_compact_str(ast, ca.value))
+                        }
+                    }
+                    i = i + 1u32
+                }
+                let el_buf = std.bytes.Bytes.new()
+                el_buf.push_str("foreign:")
+                el_buf.push_str(cname)
+                let el_name = try { std.bytes.Bytes.into_str(move el_buf)? } catch { std.Malformed { .. } => cname.clone() }
+                let trig = try { std.bytes.Bytes.into_str(move ev_buf)? } catch { std.Malformed { .. } => "" }
+                rows.push(ViewWitnessRow {
+                    state_branch: if branch.len() == 0u64 { "*" } else { branch.to_owned() },
+                    element: el_name,
+                    kind_or_role: "component",
+                    label: "",
+                    trigger: trig,
+                })
+            } else if is_html {
+                let kind_s: str = ""
+                let trig_buf = std.bytes.Bytes.new()
+                let href_s: str = ""
+                let disabled_s: str = ""
+                let has_event: bool = false
+                let i: u32 = 0u32
+                while i < args.len {
+                    let ca = ast.call_args[(args.start + i).to_u64()]
+                    if ca.kind == 1u8 {
+                        let lbl = ast.idents[ca.label.to_u64()].name
+                        let val_s = expr_compact_str(ast, ca.value)
+                        if lbl == "kind" {
+                            kind_s = val_s
+                        } else if lbl == "href" {
+                            href_s = val_s
+                        } else if lbl == "action" {
+                            if href_s.len() == 0u64 { href_s = val_s }
+                        } else if lbl == "disabled" {
+                            disabled_s = val_s
+                        } else if vw_is_event_label(lbl) {
+                            has_event = true
+                            if trig_buf.len() > 0u64 { trig_buf.push_str(", ") }
+                            if lbl != "on_click" && lbl != "on_press" {
+                                trig_buf.push_str(lbl)
+                                trig_buf.push_byte(58u8)
+                            }
+                            trig_buf.push_str(val_s)
+                        }
+                    }
+                    i = i + 1u32
+                }
+                let is_interactive = cname == "button"
+                    || cname == "a"
+                    || cname == "input"
+                    || cname == "textarea"
+                    || cname == "select"
+                    || cname == "form"
+                    || has_event
+                if is_interactive {
+                    let role: str = if cname == "button" {
+                        if kind_s.len() > 0u64 { kind_s } else { "button" }
+                    } else if cname == "a" {
+                        "link"
+                    } else {
+                        cname.clone()
+                    }
+                    if disabled_s.len() > 0u64 && disabled_s != "false" {
+                        let rb = std.bytes.Bytes.new()
+                        rb.push_str(role)
+                        rb.push_str(",disabled=")
+                        rb.push_str(disabled_s)
+                        role = try { std.bytes.Bytes.into_str(move rb)? } catch { std.Malformed { .. } => role }
+                    }
+                    let txt_buf = std.bytes.Bytes.new()
+                    if trailing_block != taut_syntax.NO_ID {
+                        vw_extract_text_rec(ast, trailing_block, 0u32, mut txt_buf)
+                    }
+                    let label = try { std.bytes.Bytes.into_str(move txt_buf)? } catch { std.Malformed { .. } => "" }
+                    let trig: str = if trig_buf.len() > 0u64 {
+                        try { std.bytes.Bytes.into_str(move trig_buf)? } catch { std.Malformed { .. } => "" }
+                    } else if href_s.len() > 0u64 {
+                        href_s
+                    } else {
+                        ""
+                    }
+                    rows.push(ViewWitnessRow {
+                        state_branch: if branch.len() == 0u64 { "*" } else { branch.to_owned() },
+                        element: cname,
+                        kind_or_role: role,
+                        label,
+                        trigger: trig,
+                    })
+                }
+            } else {
+                // Recurse into helper call arguments (e.g. View.map(child, ...), View.fragment([...]))
+                let i: u32 = 0u32
+                while i < args.len {
+                    vw_walk_expr(ast, ast.call_args[(args.start + i).to_u64()].value, branch, depth + 1u32, mut rows)
+                    i = i + 1u32
+                }
+            }
+            if trailing_block != taut_syntax.NO_ID {
+                vw_walk_expr(ast, trailing_block, branch, depth + 1u32, mut rows)
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn vw_content_labels_str(ast: taut_syntax.Ast, labels: taut_syntax.SliceRange) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u32 = 0u32
+    while i < labels.len {
+        if i > 0u32 { out.push_str(", ") }
+        let iid = ast.id_pool[(labels.start + i).to_u64()]
+        if iid.to_u64() < ast.idents.len() {
+            out.push_str(ast.idents[iid.to_u64()].name)
+        }
+        i = i + 1u32
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn extract_view_witnesses(mod_name: str, ast: taut_syntax.Ast) -> Vec<ViewWitnessTable> {
+    let tables: Vec<ViewWitnessTable> = Vec.new()
+    let di: u64 = 0u64
+    while di < ast.decls.len() {
+        match ast.decls[di] {
+            taut_syntax.TopDecl.View(vd) => {
+                let vname = ast.idents[vd.name.to_u64()].name.clone()
+                let clabels = vw_content_labels_str(ast, vd.content_labels)
+                let rows: Vec<ViewWitnessRow> = Vec.new()
+                if vd.body != taut_syntax.NO_ID {
+                    vw_walk_expr(ast, vd.body, "*", 0u32, mut rows)
+                }
+                tables.push(ViewWitnessTable {
+                    module_name: mod_name.clone(),
+                    view_name: vname,
+                    content_labels: clabels,
+                    rows,
+                })
+            }
+            _ => {}
+        }
+        di = di + 1u64
+    }
+    tables
+}
+
+pub fn witness_rows_equal(a: [ViewWitnessRow], b: [ViewWitnessRow]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        let ra = a[i]
+        let rb = b[i]
+        if ra.state_branch != rb.state_branch
+            || ra.element != rb.element
+            || ra.kind_or_role != rb.kind_or_role
+            || ra.label != rb.label
+            || ra.trigger != rb.trigger
+        {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn format_witnesses_human(tables: [ViewWitnessTable]) -> str {
+    let out = std.bytes.Bytes.new()
+    let ti: u64 = 0u64
+    while ti < tables.len() {
+        let t = tables[ti]
+        out.push_str("View Witness Table: ")
+        out.push_str(t.module_name)
+        out.push_byte(46u8)
+        out.push_str(t.view_name)
+        if t.content_labels.len() > 0u64 {
+            out.push_str(" content { ")
+            out.push_str(t.content_labels)
+            out.push_str(" }")
+        }
+        out.push_byte(10u8)
+        if t.rows.len() == 0u64 {
+            out.push_str("  (no interactive controls)\n")
+        } else {
+            out.push_str("  State | Element | Label | Trigger\n")
+            let ri: u64 = 0u64
+            while ri < t.rows.len() {
+                let r = t.rows[ri]
+                out.push_str("  ")
+                out.push_str(r.state_branch)
+                out.push_str(": ")
+                out.push_str(r.element)
+                if r.kind_or_role.len() > 0u64 {
+                    out.push_byte(40u8)
+                    out.push_str(r.kind_or_role)
+                    out.push_byte(41u8)
+                }
+                if r.label.len() > 0u64 {
+                    out.push_str(" \"")
+                    out.push_str(r.label)
+                    out.push_byte(34u8)
+                }
+                if r.trigger.len() > 0u64 {
+                    out.push_str(" -> ")
+                    out.push_str(r.trigger)
+                }
+                out.push_byte(10u8)
+                ri = ri + 1u64
+            }
+        }
+        ti = ti + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn format_witnesses_json(tables: [ViewWitnessTable]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"views\":[")
+    let ti: u64 = 0u64
+    while ti < tables.len() {
+        if ti > 0u64 { out.push_byte(44u8) }
+        let t = tables[ti]
+        out.push_str("{\"module\":")
+        push_json_str(mut out, t.module_name)
+        out.push_str(",\"view\":")
+        push_json_str(mut out, t.view_name)
+        out.push_str(",\"content\":")
+        push_json_str(mut out, t.content_labels)
+        out.push_str(",\"rows\":[")
+        let ri: u64 = 0u64
+        while ri < t.rows.len() {
+            if ri > 0u64 { out.push_byte(44u8) }
+            let r = t.rows[ri]
+            out.push_str("{\"state_branch\":")
+            push_json_str(mut out, r.state_branch)
+            out.push_str(",\"element\":")
+            push_json_str(mut out, r.element)
+            out.push_str(",\"kind_or_role\":")
+            push_json_str(mut out, r.kind_or_role)
+            out.push_str(",\"label\":")
+            push_json_str(mut out, r.label)
+            out.push_str(",\"trigger\":")
+            push_json_str(mut out, r.trigger)
+            out.push_byte(125u8)
+            ri = ri + 1u64
+        }
+        out.push_str("]}")
+        ti = ti + 1u64
+    }
+    out.push_str("]}")
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{\"views\":[]}" }
+}

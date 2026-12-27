@@ -362,3 +362,196 @@ pub export fn transfer(n: Int) -> Int
     }
     assert saw_move
 }
+
+test "phase 3B.3: import_jsx_source emits explicit typed holes and warnings" {
+    let jsx_src = """
+export function CheckoutView({ items, logo, isReady }) {
+  return (
+    <div className="p-4" onClick={handleDiv}>
+      <img src="/logo.png" />
+      <img src="/a.png" alt="" />
+      <img src="/b.png" alt="Logo" />
+      <button>Bad</button>
+      <button type="submit" onClick={pay}>Pay</button>
+      <ul>
+        {items.map((x) => <li>{x.name}</li>)}
+        {items.map((x) => <li key={x.id}>{x.name}</li>)}
+      </ul>
+      <div dangerouslySetInnerHTML={{ __html: raw }} />
+    </div>
+  );
+}
+"""
+    let res = import_jsx_source(jsx_src, "Checkout.View")
+    assert res.ok
+    assert res.taut_source.contains("module Checkout.View")
+    assert res.taut_source.contains("pub view ")
+    assert res.taut_source.contains("?alt_hole")
+    assert res.taut_source.contains("Decorative")
+    assert res.taut_source.contains("Description(\"Logo\")")
+    assert res.taut_source.contains("?button_kind_hole")
+    assert res.taut_source.contains("Submit")
+    assert res.taut_source.contains("?key_hole")
+    assert res.taut_source.contains("key x.id")
+    assert res.taut_source.contains("?unsafe_html_hole")
+    assert res.taut_source.contains("?interactive_hole")
+    assert res.warnings.len() >= 2u64
+    let saw_alt = false
+    let saw_btn = false
+    let saw_key = false
+    let hi: u64 = 0u64
+    while hi < res.holes.len() {
+        let hk: view str = res.holes[hi].kind
+        if hk == "alt_hole" { saw_alt = true }
+        if hk == "button_kind_hole" { saw_btn = true }
+        if hk == "key_hole" { saw_key = true }
+        hi = hi + 1u64
+    }
+    assert saw_alt
+    assert saw_btn
+    assert saw_key
+    let h_out = format_import_jsx_human(res)
+    let j_out = format_import_jsx_json(res)
+    assert h_out.contains("alt_hole")
+    assert j_out.contains("\"ok\":true")
+    assert j_out.contains("\"holes\":[")
+}
+
+test "phase 3B.3: run_query_lowered elaborates pub view to pure fn" {
+    provide { std.sys.Host } {
+        let td = try { std.r#test.TempDir.with_prefix("taut_qlow_")? } catch { _ => { assert false; return } }
+        let root: str = td.path().clone()
+        let src_dir: str = "${root}/src"
+        let _ = try { std.sys.Fs.make_dir_all(src_dir)? } catch { _ => { assert false; return } }
+        let view_tt: [u8] = "module Cart.View\nlevel L1\nrealm shared\npub type Msg = | Pay\npub view screen(label: Text) -> View(Msg) content { Flow, Phrasing, Interactive } = {\n  button(kind: Button, on_press: Pay) {\n    text(label)\n  }\n}\n"
+        let _ = try { std.sys.Fs.write_atomic("${src_dir}/Cart.tt", view_tt)? } catch { _ => { assert false; return } }
+        let (ok_h, out_h) = run_query_lowered(root, "screen", false)
+        assert ok_h
+        assert out_h.contains("pub fn screen")
+        assert out_h.contains("uses {}")
+        assert out_h.contains("fails {}")
+        let (ok_j, out_j) = run_query_lowered(root, "*", true)
+        assert ok_j
+        assert out_j.contains("\"ok\":true")
+        assert out_j.contains("\"views\":[")
+        assert out_j.contains("screen")
+        let _ = try { td.close()? } catch { _ => () }
+    }
+}
+
+test "phase 3B.3: extract_view_witnesses captures branches, buttons, links, and foreign components" {
+    let src = """
+module Checkout.View
+level L1
+realm client
+
+pub type State = | Ready | Submitting | Confirmed
+pub type Msg = | PayPressed
+
+foreign component DatePicker(value: Int) -> View(Msg)
+  from "./picker"
+  content { Flow }
+  retains true
+
+pub view screen(state: State) -> View(Msg) content { Flow, Phrasing, Interactive } = {
+  main() {
+    match state {
+      Ready => button(kind: Button, on_press: PayPressed) { "Pay" },
+      Submitting => button(kind: Button, disabled: true) { "Working" },
+      Confirmed => a(href: Url.parse_literal("https://example.com/receipt")) { "Receipt" },
+    }
+    DatePicker(value: 1)
+  }
+}
+"""
+    let ast = parse_ok(src)
+    let tables = extract_view_witnesses("Checkout.View", ast)
+    assert tables.len() == 1u64
+    assert tables[0].view_name == "screen"
+    let saw_ready_pay = false
+    let saw_sub_btn = false
+    let saw_conf_link = false
+    let saw_fc = false
+    let ri: u64 = 0u64
+    while ri < tables[0].rows.len() {
+        let r: view ViewWitnessRow = tables[0].rows[ri]
+        if r.state_branch.contains("Ready") && r.element == "button" && r.label.contains("Pay") && r.trigger.contains("PayPressed") {
+            saw_ready_pay = true
+        }
+        if r.state_branch.contains("Submitting") && r.element == "button" {
+            saw_sub_btn = true
+        }
+        if r.state_branch.contains("Confirmed") && r.element == "a" && r.label.contains("Receipt") {
+            saw_conf_link = true
+        }
+        if r.element == "foreign:DatePicker" {
+            saw_fc = true
+        }
+        ri = ri + 1u64
+    }
+    assert saw_ready_pay
+    assert saw_sub_btn
+    assert saw_conf_link
+    assert saw_fc
+    let h = format_witnesses_human(tables.view_of())
+    let j = format_witnesses_json(tables.view_of())
+    assert h.contains("PayPressed")
+    assert j.contains("foreign:DatePicker")
+}
+
+test "phase 3B.3: audit diff and TCB track RemoteSurfaceChanged, RealmExposure, TrustIncreased, ViewBehaviorChanged" {
+    let base_src = """
+module App.Ui
+level L1
+realm shared
+
+pub type Msg = | Pay | Cancel
+
+foreign component Picker(v: Int) -> View(Msg)
+  from "./picker-v1"
+  content { Flow }
+  retains false
+
+pub remote fn submit_order(id: Int) -> Int
+  uses { Async }
+
+pub view screen() -> View(Msg) content { Flow, Phrasing, Interactive } = {
+  button(kind: Button, on_press: Pay) { "Pay" }
+}
+"""
+    let cur_src = """
+module App.Ui
+level L1
+realm client
+
+pub type Msg = | Pay | Cancel
+
+foreign component Picker(v: Int) -> View(Msg)
+  from "./picker-v2"
+  content { Flow }
+  retains true
+
+foreign component NewWidget(x: Int) -> View(Msg)
+  from "./new-w"
+  content { Flow }
+
+pub remote fn submit_order(id: Text) -> Int
+  uses { Async }
+
+pub view screen() -> View(Msg) content { Flow, Phrasing, Interactive } = {
+  button(kind: Button, on_press: Cancel) { "Cancel" }
+}
+"""
+    let b_ast = parse_ok(base_src)
+    let c_ast = parse_ok(cur_src)
+    let tcb = collect_module_tcb(c_ast.clone(), "src/App/Ui.tt")
+    assert tcb.foreign_components.len() == 2u64
+    assert tcb.remote_fns.len() == 1u64
+    assert tcb.remote_fns[0].is_stub
+
+    let fs = diff_project_asts([b_ast], [c_ast], ["src/App/Ui.tt"])
+    assert has_finding_kind(fs.view_of(), "RemoteSurfaceChanged")
+    assert has_finding_kind(fs.view_of(), "RealmExposure")
+    assert has_finding_kind(fs.view_of(), "TrustIncreased")
+    assert has_finding_kind(fs.view_of(), "ViewBehaviorChanged")
+}
