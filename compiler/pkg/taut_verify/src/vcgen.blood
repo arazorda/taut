@@ -2560,6 +2560,32 @@ priv fn sym_exec_struct_lit(
     } else {
         Option.None
     }
+    // Extract generic type params/args for `Struct` so `emit_ty_check_vcs` checks substituted field types (not raw `TypeVar`!).
+    let st_tp: Vec<str> = Vec.new()
+    let st_args = taut_typecheck.TyRange.empty()
+    let st_ft: Vec<taut_typecheck.TypeId> = Vec.new()
+    match ctx.tenv.pool.kind(ty) {
+        taut_typecheck.TypeKind.Struct { def, args } => {
+            st_args = args
+            match ctx.tenv.struct_by_def.get_view(def.raw) {
+                Option.Some(si) => {
+                    let s_i = si.to_owned().to_u64()
+                    let tpi: u64 = 0u64
+                    while tpi < ctx.tenv.structs[s_i].type_params.len() {
+                        st_tp.push(ctx.tenv.structs[s_i].type_params[tpi].clone())
+                        tpi = tpi + 1u64
+                    }
+                    let fti: u64 = 0u64
+                    while fti < ctx.tenv.structs[s_i].field_types.len() {
+                        st_ft.push(ctx.tenv.structs[s_i].field_types[fti])
+                        fti = fti + 1u64
+                    }
+                },
+                Option.None => {},
+            }
+        },
+        _ => {},
+    }
     match ci_opt {
         Option.Some(ci) => {
             let c = info.ctors[ci]
@@ -2618,10 +2644,64 @@ priv fn sym_exec_struct_lit(
                         Option.None => {
                             let r = sym_exec_expr(mut ctx, found_val, suppress_vcs)
                             check_subexpr_fail(mut ctx, r)
+                            let eff_ef_ty = if fi < st_ft.len() && st_args.len > 0u32 {
+                                let (sub_t, cap) = subst_ty_params_pool(mut ctx.tenv.pool, st_ft[fi], st_tp.view_of(), st_args, 0u32)
+                                if cap { ctx.has_unknown = true }
+                                sub_t
+                            } else { ef.ty }
                             if !suppress_vcs {
-                                emit_ty_check_vcs(mut ctx, ef.ty, r.expr, span, "${tail}.${ef.name}")
+                                emit_ty_check_vcs(mut ctx, eff_ef_ty, r.expr, span, "${tail}.${ef.name}")
                             }
-                            r.expr
+                            // Coerce freshly constructed record literal (e.g., `{ x: x + 1 }` in `Box { r: { x: x + 1 } }`)
+                            // to `ef.sort`'s matching record constructor when field sorts match!
+                            let out_e = r.expr
+                            let r_info_opt: Option<u32> = match ctx.enc.ty_map.get_view(r.ty.raw) {
+                                Option.Some(v) => Option.Some(v.to_owned()),
+                                Option.None => Option.None,
+                            }
+                            let r_sort_differs = match r_info_opt {
+                                Option.Some(ri) => ctx.enc.infos[ri.to_u64()].is_record && ctx.enc.infos[ri.to_u64()].sort.raw != ef.sort.raw,
+                                Option.None => false,
+                            }
+                            if r_sort_differs {
+                                match r_info_opt {
+                                    Option.Some(ri) => {
+                                        let r_info = clone_encoded_type_info(ctx.enc.infos[ri.to_u64()])
+                                        let ef_ii: i64 = -1i64
+                                        let k: u64 = 0u64
+                                        while k < ctx.enc.infos.len() {
+                                            if ctx.enc.infos[k].is_record && ctx.enc.infos[k].sort.raw == ef.sort.raw {
+                                                ef_ii = k.to_i64()
+                                                break
+                                            }
+                                            k = k + 1u64
+                                        }
+                                        if ef_ii >= 0i64 && r_info.ctors.len() > 0u64 && ctx.enc.infos[ef_ii.to_u64()].ctors.len() > 0u64 {
+                                            let rc = r_info.ctors[0u64]
+                                            let ec = clone_encoded_type_info(ctx.enc.infos[ef_ii.to_u64()]).ctors[0u64]
+                                            let rargs: Vec<SmtExpr> = Vec.with_capacity(ec.fields.len())
+                                            let all_ok = true
+                                            let ei: u64 = 0u64
+                                            while ei < ec.fields.len() {
+                                                match find_encoded_field(rc, ec.fields[ei].name) {
+                                                    Option.Some(rfi) => {
+                                                        if rc.fields[rfi].sort.raw == ec.fields[ei].sort.raw {
+                                                            rargs.push(project_ctor_field(mut ctx, rc, rfi, r.expr))
+                                                        } else { all_ok = false; break }
+                                                    },
+                                                    Option.None => { all_ok = false; break },
+                                                }
+                                                ei = ei + 1u64
+                                            }
+                                            if all_ok {
+                                                out_e = smt_app(mut ctx.enc.pool, ec.smt_name, rargs.view_of())
+                                            }
+                                        }
+                                    },
+                                    Option.None => {},
+                                }
+                            }
+                            out_e
                         },
                     }
                 } else {

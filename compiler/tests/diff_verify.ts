@@ -1405,6 +1405,55 @@ async function main(): Promise<void> {
     });
 
     sectionMs.commit113 = Math.round(performance.now() - s11);
+
+    // -----------------------------------------------------------------------
+    // 12. Commit 114 Untruncated Record Keys, Generic Recs & Mutate Guards
+    // -----------------------------------------------------------------------
+    const s12 = performance.now();
+
+    check("c114/untruncated-140-field-record-and-generic-record-structs", () => {
+      const fieldsA: string[] = [];
+      const fieldsB: string[] = [];
+      for (let i = 0; i < 140; i++) {
+        fieldsA.push(`f_${String(i).padStart(3, "0")}: Int`);
+        fieldsB.push(`f_${String(i).padStart(3, "0")}: Int`);
+      }
+      fieldsA.push("z: Small");
+      fieldsB.push("z: Int");
+      const src = `module C114.Rec140\nlevel L3\nrealm shared\npub domain Small = Int in 0..=10\npub struct Box(a) { r: { x: a } }\npub struct PairBox(a) { r: { z: a, a: Int } }\npub fn bad_140(a: { ${fieldsA.join(", ")} }, b: { ${fieldsB.join(", ")} }) -> Bool\n  ensures match outcome { Ok(r) => r, Fail(_) => false }\n= b.z >= 0\npub fn wrap_param(x: Small) -> Box(Small) = Box { r: { x: x } }\npub fn wrap_pair(x: Small, n: Int) -> PairBox(Small) = PairBox { r: { z: x, a: n } }\npub fn bad_small(x: Small) -> Box(Small) = Box { r: { x: x + 1 } }\n`;
+      const r = verifyOne("c114_rec140", src, "C114/Rec140.tt");
+      const j = parseJson<ProjectVerifyJson>(r, "c114/rec140");
+      assert(j.modules.length === 1, `c114/rec140 load failed: ${r.stdout}`);
+      assert(findFn(j, "bad_140")?.status === "Refuted", `bad_140 must be Refuted (no 2048-byte truncation): ${r.stdout}`);
+      assert(findFn(j, "wrap_param")?.status === "Proved", `wrap_param must prove Proved: ${r.stdout}`);
+      assert(findFn(j, "wrap_pair")?.status === "Proved", `wrap_pair must prove Proved: ${r.stdout}`);
+      assert(findFn(j, "bad_small")?.status !== "Proved", `bad_small must NOT prove: ${r.stdout}`);
+    });
+
+    check("c114/mutate-comment-let-skip-and-multiline-fn-forms", () => {
+      const strongCmt = writeProj(join(work, "c114_mut_cmt"), {
+        "src/MC.tt": `module MC\nlevel L3\nrealm shared\n-- positive(x) = x > 0\npub fn inc(x: Int) -> Int\n  requires x >= 0\n  requires x < 10\n  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }\n= x + 1\n`,
+      });
+      const rCmt = runBin(binPath, ["mutate-spec", "--json", strongCmt]);
+      const jCmt = parseJson<MutateJson>(rCmt, "c114/mut-cmt");
+      assert(rCmt.status === 0 && jCmt.total >= 1 && jCmt.survived === 0, `comment before strong fn must not cause false survivor: ${rCmt.stdout}`);
+
+      const strongLet = writeProj(join(work, "c114_mut_let"), {
+        "src/ML.tt": `module ML\nlevel L3\nrealm shared\npub let c: Array(Int) = [1 + 2]\npub fn inc(x: Int) -> Int\n  requires x >= 0\n  requires x < 10\n  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }\n= x + 1\n`,
+      });
+      const rLet = runBin(binPath, ["mutate-spec", "--json", strongLet]);
+      const jLet = parseJson<MutateJson>(rLet, "c114/mut-let");
+      assert(rLet.status === 0 && jLet.total >= 1 && jLet.survived === 0, `top-level let before strong fn must not be mutated: ${rLet.stdout}`);
+
+      const weakMl = writeProj(join(work, "c114_mut_wml"), {
+        "src/MW.tt": `module MW\nlevel L3\nrealm shared\npub fn weak(\n  x: Int,\n  y: Int,\n) -> Int = if x > y { 1 } else { 2 }\n`,
+      });
+      const rWml = runBin(binPath, ["mutate-spec", "--json", weakMl]);
+      const jWml = parseJson<MutateJson>(rWml, "c114/mut-wml");
+      assert(rWml.status === 1 && jWml.total >= 1 && jWml.survived >= 1, `multiline params weak fn must be mutated: ${rWml.stdout}`);
+    });
+
+    sectionMs.commit114 = Math.round(performance.now() - s12);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

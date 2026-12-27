@@ -2916,3 +2916,80 @@ pub fn pick(b: Bool, r: Row, q: Row) -> Row
         assert r_io.all_proved
     }
 }
+
+test "verify_c114_untruncated_record_keys_generic_rec_and_mutate_comments" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let opts = VerifyOptions.default()
+
+        // 1a. 140-field record differing ONLY at trailing field `z: Small` vs `z: Int` (> 2,048 bytes!)
+        // MUST get distinct complete keys in `record_cache` -> `Refuted` (NEVER `Proved`)!
+        let fb = std.bytes.Bytes.new()
+        let fi: u32 = 0u32
+        while fi < 140u32 {
+            if fi > 0u32 { fb.push_str(", ") }
+            fb.push_str("field_number_${fi}: Int")
+            fi = fi + 1u32
+        }
+        let prefix = try { std.bytes.Bytes.into_str(move fb)? } catch { std.Malformed { .. } => "" }
+        let rec140 = "module C114.Rec140\nlevel L3\nrealm shared\npub domain Small = Int in 0..=10\npub fn bad_140(a: { ${prefix}, z: Small }, b: { ${prefix}, z: Int }) -> Int\n= {\n  let _ = a.z\n  100 / b.z\n}\n"
+        let r_140 = verify_source("src/C114/Rec140.tt", rec140, opts)?
+        assert !r_140.all_proved
+        assert test_fn_status(r_140.functions.view_of(), "bad_140") is EvidenceStatus.Refuted
+
+        // 1b. Generic structs with record fields (`Box(a) { r: { x: a } }`, `PairBox(a) { r: { z: a, a: Int } }`)!
+        let grec_src = r#"module C114.GenRec
+level L3
+realm shared
+pub domain Small = Int in 0..=10
+pub struct Box(a) { r: { x: a } }
+pub struct PairBox(a) { r: { z: a, a: Int } }
+pub fn wrap_param(r: { x: Small }) -> Box(Small) = Box { r: r }
+pub fn wrap_pair(r: { a: Int, z: Small }) -> PairBox(Small) = PairBox { r: r }
+pub fn bad_small(x: Small) -> Box(Small) = Box { r: { x: x + 1 } }
+"#
+        let r_gr = verify_source("src/C114/GenRec.tt", grec_src, opts)?
+        assert !r_gr.all_proved
+        assert test_fn_status(r_gr.functions.view_of(), "wrap_param") is EvidenceStatus.Proved
+        assert test_fn_status(r_gr.functions.view_of(), "wrap_pair") is EvidenceStatus.Proved
+        assert !(test_fn_status(r_gr.functions.view_of(), "bad_small") is EvidenceStatus.Proved)
+
+        // 2a. Comment `-- positive(x) = x > 0` before strong fn MUST NOT leak a false survivor!
+        let cmt_src = r#"module C114.MutCmt
+level L3
+realm shared
+-- positive(x) = x > 0
+pub fn strong(x: Int) -> Bool
+  ensures match outcome { Ok(r) => r == (x > 0), Fail(_) => false }
+= x > 0
+"#
+        let mr_c = mutate_spec_source("src/C114/MutCmt.tt", cmt_src, opts, 20u64)?
+        assert mr_c.total >= 1u64
+        assert mr_c.survived == 0u64
+
+        // 2b. Top-level `pub let c: Array(Int) = [1 + 2]` before strong fn MUST NOT leak a false survivor!
+        let let_src = r#"module C114.MutLet
+level L3
+realm shared
+pub let c: Array(Int) = [1 + 2]
+pub fn strong(x: Int) -> Bool
+  ensures match outcome { Ok(r) => r == (x > 0), Fail(_) => false }
+= x > 0
+"#
+        let mr_l = mutate_spec_source("src/C114/MutLet.tt", let_src, opts, 20u64)?
+        assert mr_l.total >= 1u64
+        assert mr_l.survived == 0u64
+
+        // 2c. Multiline single-expression `weak` functions MUST be mutated (`survived >= 1`)!
+        let ml1 = "module C114.Ml1\nlevel L3\nrealm shared\npub fn weak(x: Int)\n  -> Int = if x > 0 { 1 } else { 2 }\n"
+        let mr_1 = mutate_spec_source("src/C114/Ml1.tt", ml1, opts, 20u64)?
+        assert mr_1.survived >= 1u64
+
+        let ml2 = "module C114.Ml2\nlevel L3\nrealm shared\npub fn weak(\n  x: Int,\n  y: Int,\n) -> Int = if x > y { 1 } else { 2 }\n"
+        let mr_2 = mutate_spec_source("src/C114/Ml2.tt", ml2, opts, 20u64)?
+        assert mr_2.survived >= 1u64
+
+        let ml3 = "module C114.Ml3\nlevel L3\nrealm shared\npub fn weak(x: Int)\n  -> Array(Int) = if x > 0 { [1] } else { [2] }\n"
+        let mr_3 = mutate_spec_source("src/C114/Ml3.tt", ml3, opts, 20u64)?
+        assert mr_3.survived >= 1u64
+    }
+}
