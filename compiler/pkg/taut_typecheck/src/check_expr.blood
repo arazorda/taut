@@ -2132,7 +2132,7 @@ fn check_array_expr(
                             collect_nominal_captured_regions(mut ctx.env.pool, t),
                         ),
                     )
-                    let joined: TypeId = join_branch_ty(mut ctx.env.pool, elem_ty, t)
+                    let joined: TypeId = join_branch_ty_env(mut ctx.env.pool, ctx.env.payloads, elem_ty, t)
                     if r_u2.raw != 0u32 {
                         propagate_regions_into_ty(mut ctx.env.pool, joined, r_u2)
                     } else {
@@ -2374,8 +2374,10 @@ fn check_struct_lit(
             }
             let spr1: RegionSetId = collect_ty_regions(mut ctx.env.pool, sp_ty)
             let spr2: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, sp_ty)
+            let spr3: RegionSetId = collect_sink_regions_env(mut ctx.env.pool, ctx.env.payloads, sp_ty)
             captured_regs = ctx.env.pool.union_regions(captured_regs, spr1)
             captured_regs = ctx.env.pool.union_regions(captured_regs, spr2)
+            captured_regs = ctx.env.pool.union_regions(captured_regs, spr3)
         }
         let seen_fields: std.Set<str> = std.Set.new()
         let st_field_tys: Vec<TypeId> = Vec.with_capacity(fields.len.to_u64())
@@ -2455,8 +2457,10 @@ fn check_struct_lit(
             ctx.hint_only = false
             let fr1: RegionSetId = collect_ty_regions(mut ctx.env.pool, got)
             let fr2: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, got)
+            let fr3: RegionSetId = collect_sink_regions_env(mut ctx.env.pool, ctx.env.payloads, got)
             captured_regs = ctx.env.pool.union_regions(captured_regs, fr1)
             captured_regs = ctx.env.pool.union_regions(captured_regs, fr2)
+            captured_regs = ctx.env.pool.union_regions(captured_regs, fr3)
             st_field_tys.push(got)
             st_field_pats.push(fhint)
             st_field_spans.push(fi.span)
@@ -2824,6 +2828,7 @@ fn check_struct_lit(
                                             ctx.hint_only = prev_ho_rv
                                             captured_rv = ctx.env.pool.union_regions(captured_rv, collect_ty_regions(mut ctx.env.pool, got_rv))
                                             captured_rv = ctx.env.pool.union_regions(captured_rv, collect_nominal_captured_regions(mut ctx.env.pool, got_rv))
+                                            captured_rv = ctx.env.pool.union_regions(captured_rv, collect_sink_regions_env(mut ctx.env.pool, ctx.env.payloads, got_rv))
                                             let use_ctx_rv: bool = is_v_rv && f_exp_rv.raw != NO_TYPE && !f_ho_rv
                                             rv_field_tys.push(got_rv)
                                             rv_field_pats.push(fhint_rv)
@@ -3060,6 +3065,7 @@ fn check_struct_lit(
                     ctx.hint_only = false
                     captured_regs = ctx.env.pool.union_regions(captured_regs, collect_ty_regions(mut ctx.env.pool, got))
                     captured_regs = ctx.env.pool.union_regions(captured_regs, collect_nominal_captured_regions(mut ctx.env.pool, got))
+                    captured_regs = ctx.env.pool.union_regions(captured_regs, collect_sink_regions_env(mut ctx.env.pool, ctx.env.payloads, got))
                     ar_field_tys.push(got)
                     ar_field_pats.push(fhint)
                     ar_field_spans.push(fi.span)
@@ -3338,6 +3344,7 @@ fn check_struct_lit(
                         ctx.hint_only = prev_ho_xm
                         captured_regs_xm = ctx.env.pool.union_regions(captured_regs_xm, collect_ty_regions(mut ctx.env.pool, got_xm))
                         captured_regs_xm = ctx.env.pool.union_regions(captured_regs_xm, collect_nominal_captured_regions(mut ctx.env.pool, got_xm))
+                        captured_regs_xm = ctx.env.pool.union_regions(captured_regs_xm, collect_sink_regions_env(mut ctx.env.pool, ctx.env.payloads, got_xm))
                         let use_ctx_xm: bool = is_v_xm && f_exp_xm.raw != NO_TYPE && !f_ho_xm
                         xm_field_tys.push(got_xm)
                         xm_field_pats.push(fhint_xm)
@@ -5104,6 +5111,22 @@ pub fn join_branch_ty(mut pool: TypePool, a: TypeId, b: TypeId) -> TypeId {
     join_dom_unnarrowed(mut pool, reg_j, b, mut memo)
 }
 
+pub fn join_branch_ty_env(
+    mut pool: TypePool,
+    payloads: NominalPayloadTable,
+    a: TypeId,
+    b: TypeId,
+) -> TypeId {
+    if (pool.kind(a) == TypeKind.Text || pool.kind(a) == TypeKind.StaticText)
+        && (pool.kind(b) == TypeKind.Text || pool.kind(b) == TypeKind.StaticText)
+    {
+        return join_text_types(pool, a, b)
+    }
+    let reg_j: TypeId = join_branch_regions_env(mut pool, payloads, a, b)
+    let memo: std.Map<u64, u32> = std.Map.new()
+    join_dom_unnarrowed(mut pool, reg_j, b, mut memo)
+}
+
 fn join_dom_unnarrowed(mut pool: TypePool, a: TypeId, b: TypeId, mut memo: std.Map<u64, u32>) -> TypeId {
     if a.raw == b.raw { return a }
     let pk: u64 = (a.raw.to_u64() << 32u64) | b.raw.to_u64()
@@ -5339,26 +5362,28 @@ fn check_if_expr(
                 if expected.raw != NO_TYPE && !if_hint_only {
                     let _ = ctx.check_assign(expected, acc_ty, cur_sp, "branch")
                     let _ = ctx.check_assign(expected, tty, cur_sp, "branch")
-                    let m_if1: TypeId = merge_regions_into_expected(mut ctx.env.pool, expected, acc_ty)
-                    acc_ty = merge_regions_into_expected(mut ctx.env.pool, m_if1, tty)
+                    let m_if1: TypeId = join_branch_regions_env(mut ctx.env.pool, ctx.env.payloads, acc_ty, tty)
+                    acc_ty = merge_regions_into_expected(mut ctx.env.pool, expected, m_if1)
+                    acc_ty = join_branch_regions_env(mut ctx.env.pool, ctx.env.payloads, acc_ty, m_if1)
                 } else {
                     let _ = ctx.check_assign(acc_ty, tty, cur_sp, "unannotated_branch")
-                    acc_ty = join_branch_ty(mut ctx.env.pool, acc_ty, tty)
+                    acc_ty = join_branch_ty_env(mut ctx.env.pool, ctx.env.payloads, acc_ty, tty)
                 }
             } else if expected.raw != NO_TYPE && !if_hint_only {
                 match ctx.env.pool.kind(expected) {
                     TypeKind.Adt { .. } => {
                         let _ = ctx.check_assign(expected, acc_ty, cur_sp, "branch")
                         let _ = ctx.check_assign(expected, tty, cur_sp, "branch")
-                        let m_if2: TypeId = merge_regions_into_expected(mut ctx.env.pool, expected, acc_ty)
-                        acc_ty = merge_regions_into_expected(mut ctx.env.pool, m_if2, tty)
+                        let m_if2: TypeId = join_branch_regions_env(mut ctx.env.pool, ctx.env.payloads, acc_ty, tty)
+                        let r_if2: TypeId = merge_regions_into_expected(mut ctx.env.pool, expected, m_if2)
+                        acc_ty = join_branch_regions_env(mut ctx.env.pool, ctx.env.payloads, r_if2, m_if2)
                     },
                     _ => {
-                        acc_ty = join_branch_ty(mut ctx.env.pool, acc_ty, tty)
+                        acc_ty = join_branch_ty_env(mut ctx.env.pool, ctx.env.payloads, acc_ty, tty)
                     },
                 }
             } else {
-                acc_ty = join_branch_ty(mut ctx.env.pool, acc_ty, tty)
+                acc_ty = join_branch_ty_env(mut ctx.env.pool, ctx.env.payloads, acc_ty, tty)
             }
         }
         match ctx.ast.exprs[cur_else.to_u64()].kind {
@@ -5398,8 +5423,9 @@ fn check_if_expr(
         if expected.raw != NO_TYPE && !if_hint_only {
             let _ = ctx.check_assign(expected, acc_ty, sp, "branch")
             let _ = ctx.check_assign(expected, ety, sp, "branch")
-            let m_if3: TypeId = merge_regions_into_expected(mut ctx.env.pool, expected, acc_ty)
-            return merge_regions_into_expected(mut ctx.env.pool, m_if3, ety)
+            let m_if3: TypeId = join_branch_regions_env(mut ctx.env.pool, ctx.env.payloads, acc_ty, ety)
+            let r_if3: TypeId = merge_regions_into_expected(mut ctx.env.pool, expected, m_if3)
+            return join_branch_regions_env(mut ctx.env.pool, ctx.env.payloads, r_if3, m_if3)
         }
         let _ = ctx.check_assign(acc_ty, ety, sp, "unannotated_branch")
     } else if expected.raw != NO_TYPE && !if_hint_only {
@@ -5407,13 +5433,14 @@ fn check_if_expr(
             TypeKind.Adt { .. } => {
                 let _ = ctx.check_assign(expected, acc_ty, sp, "branch")
                 let _ = ctx.check_assign(expected, ety, sp, "branch")
-                let m_if4: TypeId = merge_regions_into_expected(mut ctx.env.pool, expected, acc_ty)
-                return merge_regions_into_expected(mut ctx.env.pool, m_if4, ety)
+                let m_if4: TypeId = join_branch_regions_env(mut ctx.env.pool, ctx.env.payloads, acc_ty, ety)
+                let r_if4: TypeId = merge_regions_into_expected(mut ctx.env.pool, expected, m_if4)
+                return join_branch_regions_env(mut ctx.env.pool, ctx.env.payloads, r_if4, m_if4)
             },
             _ => {},
         }
     }
-    join_branch_ty(mut ctx.env.pool, acc_ty, ety)
+    join_branch_ty_env(mut ctx.env.pool, ctx.env.payloads, acc_ty, ety)
 }
 
 fn check_match_expr(
@@ -5572,12 +5599,14 @@ fn check_match_expr(
         if is_exp_opaque {
             let _ = ctx.check_assign(expected, bty, sp, "branch")
             let base_m1: TypeId = if joined.raw == NO_TYPE { expected } else { joined }
-            joined = merge_regions_into_expected(mut ctx.env.pool, base_m1, bty)
+            let j_m1: TypeId = join_branch_regions_env(mut ctx.env.pool, ctx.env.payloads, base_m1, bty)
+            joined = join_branch_regions_env(mut ctx.env.pool, ctx.env.payloads, merge_regions_into_expected(mut ctx.env.pool, base_m1, bty), j_m1)
         } else if expected.raw != NO_TYPE && !m_hint_only && !cmp_types_compatible(ctx.env.pool, if joined.raw == NO_TYPE { expected } else { joined }, bty) {
             if joined.raw != NO_TYPE { check_distinct_builder_regions(mut ctx, joined, bty, sp) }
             let _ = ctx.check_assign(expected, bty, sp, "branch")
             let base_m2: TypeId = if joined.raw == NO_TYPE { expected } else { joined }
-            joined = merge_regions_into_expected(mut ctx.env.pool, base_m2, bty)
+            let j_m2: TypeId = join_branch_regions_env(mut ctx.env.pool, ctx.env.payloads, base_m2, bty)
+            joined = join_branch_regions_env(mut ctx.env.pool, ctx.env.payloads, merge_regions_into_expected(mut ctx.env.pool, base_m2, bty), j_m2)
         } else if joined.raw == NO_TYPE || ctx.env.pool.kind(joined) == TypeKind.Never {
             joined = bty
         } else if ctx.env.pool.kind(bty) != TypeKind.Never {
@@ -5588,7 +5617,7 @@ fn check_match_expr(
             {
                 let _ = ctx.check_assign(joined, bty, sp, "unannotated_branch")
             }
-            joined = join_branch_ty(mut ctx.env.pool, joined, bty)
+            joined = join_branch_ty_env(mut ctx.env.pool, ctx.env.payloads, joined, bty)
         }
         i = i + 1u32
     }
@@ -5877,7 +5906,8 @@ fn check_try_catch_expr(
             if ctx.env.pool.kind(aty) != TypeKind.Never {
                 let _ = ctx.check_assign(expected, aty, sp, "branch")
                 let base_tc: TypeId = if ctx.env.pool.kind(joined) == TypeKind.Never { expected } else { joined }
-                joined = merge_regions_into_expected(mut ctx.env.pool, base_tc, aty)
+                let j_tc: TypeId = join_branch_regions_env(mut ctx.env.pool, ctx.env.payloads, base_tc, aty)
+                joined = join_branch_regions_env(mut ctx.env.pool, ctx.env.payloads, merge_regions_into_expected(mut ctx.env.pool, base_tc, aty), j_tc)
             }
         } else if ctx.env.pool.kind(joined) == TypeKind.Never {
             joined = aty
@@ -5888,7 +5918,7 @@ fn check_try_catch_expr(
             {
                 let _ = ctx.check_assign(joined, aty, sp, "unannotated_branch")
             }
-            joined = join_branch_ty(mut ctx.env.pool, joined, aty)
+            joined = join_branch_ty_env(mut ctx.env.pool, ctx.env.payloads, joined, aty)
         }
         i = i + 1u32
     }
