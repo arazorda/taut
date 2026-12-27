@@ -2182,3 +2182,341 @@ pub fn make_weak(x: Int, y: Int) -> R
         assert wrep.kill_rate_pct < 100u64
     }
 }
+
+test "verify_c110_fail_closed_strlit_user_shadow_and_cross_mod_inv" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let opts = VerifyOptions.default()
+
+        // 1. Sub-expression `fail` (call arg, `!`, `&&`, `==`, array, tuple, nested-block `if/else`) must fail closed (NEVER `Proved`)!
+        let fail_sub_src = r#"module C110.FailSub
+level L3
+realm shared
+pub error E = | Boom
+pub fn id_int(x: Int) -> Int = x
+pub fn bad_arg() -> Int fails E
+  ensures match outcome { Ok(r) => r == 1, Fail(_) => false }
+= id_int(x: fail Boom)
+pub fn bad_not() -> Bool fails E
+  ensures match outcome { Ok(r) => r, Fail(_) => false }
+= !(fail Boom)
+pub fn bad_and(b: Bool) -> Bool fails E
+  ensures match outcome { Ok(r) => r, Fail(_) => false }
+= b && (fail Boom)
+pub fn bad_eq(x: Int) -> Bool fails E
+  ensures match outcome { Ok(r) => r, Fail(_) => false }
+= x == (fail Boom)
+pub fn bad_arr() -> Array(Int) fails E
+  ensures match outcome { Ok(_) => true, Fail(_) => false }
+= [fail Boom]
+pub fn bad_tup() -> (Int, Int) fails E
+  ensures match outcome { Ok(_) => true, Fail(_) => false }
+= (fail Boom, 1)
+pub fn bad_nested_if(a: Bool, b: Bool) -> Int fails E
+  ensures match outcome { Ok(r) => r == 1, Fail(_) => false }
+= {
+  let _ = {
+    if a {
+      if b { fail Boom } else { () }
+    } else { () }
+    1
+  }
+  1
+}
+"#
+        let r_fs = verify_source("src/C110/FailSub.tt", fail_sub_src, opts)?
+        assert !r_fs.all_proved
+        let fi: u64 = 0u64
+        while fi < r_fs.functions.len() {
+            if r_fs.functions[fi].fn_name != "id_int" {
+                assert !(r_fs.functions[fi].status is EvidenceStatus.Proved)
+            }
+            fi = fi + 1u64
+        }
+
+        // 2. `PatKind.StrLit` matching exact string values (valid `Proved`, wrong `Refuted`).
+        let str_src = r#"module C110.StrMatch
+level L3
+realm shared
+pub fn auth_ok(role: Text) -> Bool
+  ensures match outcome {
+    Ok(r) => (role == "admin" && r) || (role != "admin" && !r),
+    Fail(_) => false,
+  }
+= match role {
+  "admin" => true,
+  "guest" => false,
+  _ => false,
+}
+pub fn auth_bad(role: Text) -> Bool
+  ensures match outcome { Ok(r) => r, Fail(_) => false }
+= match role {
+  "admin" => true,
+  "guest" => false,
+  _ => false,
+}
+"#
+        let r_sm = verify_source("src/C110/StrMatch.tt", str_src, opts)?
+        assert test_fn_status(r_sm.functions.view_of(), "auth_ok") is EvidenceStatus.Proved
+        assert test_fn_status(r_sm.functions.view_of(), "auth_bad") is EvidenceStatus.Refuted
+
+        // 3. User module `Lib.Array.len` must NOT be hijacked as `Core.Array.len`!
+        let lib_arr = r#"module Lib.Array
+level L3
+realm shared
+pub fn len(x: Int) -> Int
+  requires x >= 0
+  requires x < 100
+  ensures match outcome { Ok(r) => r == x + 42, Fail(_) => false }
+= x + 42
+"#
+        let use_arr = r#"module App.UseLibArr
+level L3
+realm shared
+import Lib.Array
+pub fn call_len() -> Int
+  ensures match outcome { Ok(r) => r == 43, Fail(_) => false }
+= Array.len(x: 1)
+"#
+        let ps3: Vec<str> = Vec.new(); ps3.push("src/Lib/Array.tt"); ps3.push("src/App/UseLibArr.tt")
+        let cs3: Vec<str> = Vec.new(); cs3.push(lib_arr); cs3.push(use_arr)
+        let r_ua = verify_project(ps3, cs3, opts)?
+        assert r_ua.all_proved
+
+        // 4. Cross-module invariant `sym_exec_inv_expr` swaps `mod_idx` & `all_reports`!
+        let m_def = r#"module C110.Def
+level L3
+realm shared
+pub domain Limit = Int in 1..=100
+pub struct Cap { v: Limit }
+  invariant self.v <= Limit.max
+"#
+        let m_use = r#"module C110.Use
+level L3
+realm shared
+import C110.Def
+pub domain Limit = Int in 1..=5
+pub fn accept_cap(c: Def.Cap) -> Bool
+  ensures match outcome { Ok(r) => r, Fail(_) => false }
+= c.v <= 100
+pub fn reject_wrong_limit(c: Def.Cap) -> Bool
+  ensures match outcome { Ok(r) => r, Fail(_) => false }
+= c.v <= 5
+"#
+        let ps4: Vec<str> = Vec.new(); ps4.push("src/C110/Def.tt"); ps4.push("src/C110/Use.tt")
+        let cs4: Vec<str> = Vec.new(); cs4.push(m_def); cs4.push(m_use)
+        let r_xm = verify_project(ps4, cs4, opts)?
+        assert r_xm.modules.len() == 2u64
+        assert !r_xm.all_proved
+        assert test_fn_status(r_xm.modules[1u64].functions.view_of(), "accept_cap") is EvidenceStatus.Proved
+        assert test_fn_status(r_xm.modules[1u64].functions.view_of(), "reject_wrong_limit") is EvidenceStatus.Refuted
+
+        // 5. `Array`/`Tuple`/`Record`/generic `Adt` narrowing + `resolve_syntax_ty_opt`!
+        let nar2_src = r#"module C110.Narrow2
+level L3
+realm shared
+pub domain Small = Int in 0..=10
+pub type Opt(a) =
+  | Some { v: a }
+  | None
+pub fn ret_arr_bad(x: Small) -> Array(Small)
+= {
+  let o = [x + 1]
+  o
+}
+pub fn let_arr_bad(x: Small) -> Int
+= {
+  let _: Array(Small) = [x + 1]
+  0
+}
+pub fn let_tup_bad(x: Small) -> Int
+= {
+  let _: (Small, Int) = (x + 1, 0)
+  0
+}
+pub fn let_rec_bad(x: Small) -> Int
+= {
+  let _: { a: Small } = { a: x + 1 }
+  0
+}
+pub fn adt_bad(x: Small) -> Opt(Small)
+= Opt.Some { v: x + 1 }
+"#
+        let r_n2 = verify_source("src/C110/Narrow2.tt", nar2_src, opts)?
+        assert !r_n2.all_proved
+        assert r_n2.functions.len() == 5u64
+        assert !(test_fn_status(r_n2.functions.view_of(), "ret_arr_bad") is EvidenceStatus.Proved)
+        assert !(test_fn_status(r_n2.functions.view_of(), "let_arr_bad") is EvidenceStatus.Proved)
+        assert !(test_fn_status(r_n2.functions.view_of(), "let_tup_bad") is EvidenceStatus.Proved)
+        assert !(test_fn_status(r_n2.functions.view_of(), "let_rec_bad") is EvidenceStatus.Proved)
+        assert !(test_fn_status(r_n2.functions.view_of(), "adt_bad") is EvidenceStatus.Proved)
+    }
+}
+
+test "verify_c110_machine_let_domain_wd_and_sum_by_cb" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let opts = VerifyOptions.default()
+
+        // 6a. `TopDecl.Machine` lambda `update` with `1 / 0` fails verification!
+        let m_div = r#"module C110.MachDiv
+level L3
+realm shared
+pub type Msg = | Ping
+pub export machine M {
+  state: Int,
+  msg: Msg,
+  cmd: Msg,
+  init: 0,
+  update: fn(s: Int, m: Msg) => (1 / 0, []),
+}
+"#
+        let r_md = verify_source("src/C110/MachDiv.tt", m_div, opts)?
+        assert !r_md.all_proved
+
+        // 6b. `TopDecl.Machine` lambda `update` with `assume(...)` is NOT bare `Proved`!
+        let m_asm = r#"module C110.MachAsm
+level L3
+realm shared
+pub type Msg = | Ping
+pub export machine M {
+  state: Int,
+  msg: Msg,
+  cmd: Msg,
+  init: 0,
+  update: fn(s: Int, m: Msg) => (assume("tcb-m") s, []),
+}
+"#
+        let r_ma = verify_source("src/C110/MachAsm.tt", m_asm, opts)?
+        assert !r_ma.all_proved
+
+        // 6c. `TopDecl.Let` `pub let bad: Int = 1 / 0` fails module AND downgrades `fn_reports[0].status`!
+        let bad_let = r#"module C110.BadLet
+level L3
+realm shared
+pub let bad: Int = 1 / 0
+pub fn ok() -> Int = 1
+"#
+        let r_bl = verify_source("src/C110/BadLet.tt", bad_let, opts)?
+        assert !r_bl.all_proved
+        assert r_bl.functions.len() == 1u64
+        assert !(r_bl.functions[0u64].status is EvidenceStatus.Proved)
+
+        // 7a. Domain invariant `ContractWD` circularity: `1 / self == 1 && self != 0` MUST fail WD!
+        let dom_circ = r#"module C110.DomCirc
+level L3
+realm shared
+pub domain BadInv = Int in 0..=10 invariant 1 / self == 1 && self != 0
+pub fn ok() -> Int = 0
+"#
+        let r_dc = verify_source("src/C110/DomCirc.tt", dom_circ, opts)?
+        assert !r_dc.all_proved
+
+        // 7b. `Array.sum_by` named `spec fn` callback with failing `requires` MUST fail `ContractWD`!
+        let sum_cb = r#"module C110.SumCb
+level L3
+realm shared
+import Core.Array
+spec fn need_pos(x: Int) -> Int
+  requires x > 0
+= x
+pub fn bad_sum(xs: Array(Int)) -> Int
+= Array.sum_by(xs, f: need_pos)
+"#
+        let r_sc = verify_source("src/C110/SumCb.tt", sum_cb, opts)?
+        assert !r_sc.all_proved
+    }
+}
+
+test "verify_c110_lockfile_audit_diff_and_mutate" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let opts = VerifyOptions.default()
+
+        // 8a. Machine `(start)` and `fn(s, m) => priv_upd(...)` transitive helper hash
+        let mo = r#"module C110.MachLock
+level L3
+realm shared
+pub type Msg = | Ping
+fn start() -> Int = 0
+fn priv_upd(s: Int, m: Msg) -> (Int, Array(Msg)) = (s + 1, [])
+pub export machine M {
+  state: Int,
+  msg: Msg,
+  cmd: Msg,
+  init: (start),
+  update: fn(s: Int, m: Msg) => priv_upd(s: s, m: m),
+}
+"#
+        let mn = r#"module C110.MachLock
+level L3
+realm shared
+pub type Msg = | Ping
+fn start() -> Int = 0
+fn priv_upd(s: Int, m: Msg) -> (Int, Array(Msg)) = (s + 2, [])
+pub export machine M {
+  state: Int,
+  msg: Msg,
+  cmd: Msg,
+  init: (start),
+  update: fn(s: Int, m: Msg) => priv_upd(s: s, m: m),
+}
+"#
+        let rmo = verify_source("src/C110/MachLock.tt", mo, opts)?
+        let rmn = verify_source("src/C110/MachLock.tt", mn, opts)?
+        let d_m = diff_source_contracts("src/C110/MachLock.tt", mo, rmo, "src/C110/MachLock.tt", mn, rmn, opts)?
+        assert !d_m.approved
+
+        // 8b. `TopDecl.Let` initializer change blocks audit diff!
+        let lo = "module C110.LetLock\nlevel L3\nrealm shared\npub let c: Int = 1\n"
+        let ln = "module C110.LetLock\nlevel L3\nrealm shared\npub let c: Int = 2\n"
+        let rlo = verify_source("src/C110/LetLock.tt", lo, opts)?
+        let rln = verify_source("src/C110/LetLock.tt", ln, opts)?
+        let d_l = diff_source_contracts("src/C110/LetLock.tt", lo, rlo, "src/C110/LetLock.tt", ln, rln, opts)?
+        assert !d_l.approved
+
+        // 8c. `TopDecl.Assume` body change on 0-pub-fn module blocks audit diff!
+        let ao = "module C110.AsmLock\nlevel L3\nrealm shared\nassume tcb1: Bool = true\n"
+        let an = "module C110.AsmLock\nlevel L3\nrealm shared\nassume tcb1: Bool = false\n"
+        let rao = verify_source("src/C110/AsmLock.tt", ao, opts)?
+        let ran = verify_source("src/C110/AsmLock.tt", an, opts)?
+        let d_a = diff_source_contracts("src/C110/AsmLock.tt", ao, rao, "src/C110/AsmLock.tt", an, ran, opts)?
+        assert !d_a.approved
+
+        // 8d. Public function `L2 -> L3` level upgrade blocked!
+        let upo = "module C110.LvlUp\nlevel L2\nrealm shared\npub fn f(x: Int) -> Int = x\n"
+        let upn = "module C110.LvlUp\nlevel L3\nrealm shared\npub fn f(x: Int) -> Int = x\n"
+        let rupo = verify_source("src/C110/LvlUp.tt", upo, opts)?
+        let rupn = verify_source("src/C110/LvlUp.tt", upn, opts)?
+        let d_up = diff_source_contracts("src/C110/LvlUp.tt", upo, rupo, "src/C110/LvlUp.tt", upn, rupn, opts)?
+        assert !d_up.approved
+
+        // 9a. `mutate.blood`: unspaced `b:y`, `TypeRejected` excluded from `total`/`killed`/`kill_rate_pct`!
+        let mut_unsp = r#"module C110.MutUnsp
+level L3
+realm shared
+pub struct Mixed { a: Int, b: Text, c: Bool }
+pub fn make_mixed(x: Int, y: Text, z: Bool) -> Mixed
+  requires x >= 0
+  requires x <= 10
+  ensures match outcome { Ok(r) => r.a == x, Fail(_) => false }
+= Mixed { a:x, b:y, c:z }
+"#
+        let mr = mutate_spec_source("src/C110/MutUnsp.tt", mut_unsp, opts, 20u64)?
+        let saw_type_rej = false
+        let mri: u64 = 0u64
+        while mri < mr.results.len() {
+            if mr.results[mri].status == "TypeRejected" {
+                saw_type_rej = true
+                assert !mr.results[mri].killed
+            }
+            mri = mri + 1u64
+        }
+        assert saw_type_rej
+        assert mr.total >= 2u64
+        assert mr.survived >= 1u64
+        assert mr.kill_rate_pct < 100u64
+
+        // 9b. Single-line `pub fn weak(x: Int) -> Int = if x > 0 { 1 } else { 2 }` gets mutated!
+        let sl_src = "module C110.SingleLine\nlevel L3\nrealm shared\npub fn weak(x: Int) -> Int = if x > 0 { 1 } else { 2 }\n"
+        let sl_muts = generate_source_mutants(sl_src, 20u64)
+        assert sl_muts.len() >= 1u64
+    }
+}

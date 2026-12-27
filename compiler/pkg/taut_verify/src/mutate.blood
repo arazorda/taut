@@ -72,12 +72,52 @@ pub fn generate_source_mutants(src: view str, max_mutants: u64) -> Vec<SourceMut
 
     while mutants.len() < max_mutants && scan_from < src.len() {
         let p_blk = find_substr_after(src, "= {", scan_from)
-        let p_eq = find_substr_after(src, "\n= ", scan_from)
-        let body_start_opt: Option<u64> = match (p_blk, p_eq) {
-            (Option.Some(a), Option.Some(b)) => if a < b { Option.Some(a) } else { Option.Some(b + 1u64) },
-            (Option.Some(a), Option.None) => Option.Some(a),
-            (Option.None, Option.Some(b)) => Option.Some(b + 1u64),
-            (Option.None, Option.None) => Option.None,
+        let p_eq_nl = find_substr_after(src, "\n= ", scan_from)
+        let p_eq_sp = find_substr_after(src, ") = ", scan_from)
+        let p_eq_line: Option<u64> = match find_substr_after(src, " = ", scan_from) {
+            Option.Some(p) => {
+                // Only treat inline ` = ` as a function body if on a `fn ` header line (after `->`)!
+                let ls = p
+                while ls > 0u64 && src.byte(ls - 1u64) != 10u8 { ls = ls - 1u64 }
+                let hdr = src[ls..p]
+                if hdr.contains("fn ") && hdr.contains("->") { Option.Some(p) } else { Option.None }
+            },
+            Option.None => Option.None,
+        }
+        let body_start_opt: Option<u64> = Option.None
+        match p_blk {
+            Option.Some(a) => { body_start_opt = Option.Some(a) },
+            Option.None => {},
+        }
+        match p_eq_nl {
+            Option.Some(b) => {
+                let bp = b + 1u64
+                match body_start_opt {
+                    Option.Some(cur) => { if bp < cur { body_start_opt = Option.Some(bp) } },
+                    Option.None => { body_start_opt = Option.Some(bp) },
+                }
+            },
+            Option.None => {},
+        }
+        match p_eq_sp {
+            Option.Some(c) => {
+                let cp = c + 2u64
+                match body_start_opt {
+                    Option.Some(cur) => { if cp < cur { body_start_opt = Option.Some(cp) } },
+                    Option.None => { body_start_opt = Option.Some(cp) },
+                }
+            },
+            Option.None => {},
+        }
+        match p_eq_line {
+            Option.Some(d) => {
+                let dp = d + 1u64
+                match body_start_opt {
+                    Option.Some(cur) => { if dp < cur { body_start_opt = Option.Some(dp) } },
+                    Option.None => { body_start_opt = Option.Some(dp) },
+                }
+            },
+            Option.None => {},
         }
         let body_start = match body_start_opt {
             Option.Some(p) => p,
@@ -241,10 +281,10 @@ pub fn generate_source_mutants(src: view str, max_mutants: u64) -> Vec<SourceMut
             }
         }
 
-        // 5. Record/struct field initializer zeroing (`field: ident` -> `field: 0`, catching missing field specs like `R { a: x+1, b: y }`!)
+        // 5. Record/struct field initializer mutation (`field: ident` or `field:ident` -> `0`, `""`, `false`)
         let fpos = body_start
         while mutants.len() < max_mutants {
-            match find_substr_after(body_slice, ": ", fpos) {
+            match find_substr_after(body_slice, ":", fpos) {
                 Option.Some(cp) => {
                     // Check preceded by lowercase identifier char (and not `init:`, `step:`, `value:`, `to:`, `round:`)
                     let id_end = cp
@@ -260,7 +300,10 @@ pub fn generate_source_mutants(src: view str, max_mutants: u64) -> Vec<SourceMut
                     let fname = src[id_start..id_end]
                     let is_kw = fname == "init" || fname == "step" || fname == "value" || fname == "to"
                         || fname == "round" || fname == "divisor" || fname == "invariant" || fname == "f"
-                    let vstart = cp + 2u64
+                    let vstart = cp + 1u64
+                    while vstart < next_fn && (src.byte(vstart) == 32u8 || src.byte(vstart) == 9u8) {
+                        vstart = vstart + 1u64
+                    }
                     let vend = vstart
                     while vend < next_fn {
                         let vb = src.byte(vend)
@@ -274,19 +317,37 @@ pub fn generate_source_mutants(src: view str, max_mutants: u64) -> Vec<SourceMut
                         let vstr = src[vstart..vend]
                         let fb = vstr.byte(0u64)
                         let after_b = src.byte(vend)
-                        let is_var_end = after_b == 44u8 || after_b == 125u8 || after_b == 32u8
+                        let is_var_end = after_b == 44u8 || after_b == 125u8 || after_b == 32u8 || after_b == 10u8
                         let is_lower_id = fb >= 97u8 && fb <= 122u8 && vstr != "true" && vstr != "false" && vstr != "from" && vstr != "to"
                         if is_lower_id && is_var_end {
                             mutants.push(SourceMutant {
                                 id: "m_${idx}",
                                 kind: "RecordFieldZero",
-                                description: "replace '${fname}: ${vstr}' with '${fname}: 0'",
+                                description: "replace '${fname}:${vstr}' with '${fname}:0'",
                                 mutated_src: replace_first_at(src, vstart, vstr, "0"),
                             })
                             idx = idx + 1u64
+                            if mutants.len() < max_mutants {
+                                mutants.push(SourceMutant {
+                                    id: "m_${idx}",
+                                    kind: "RecordFieldZero",
+                                    description: "replace '${fname}:${vstr}' with '${fname}:\"\"'",
+                                    mutated_src: replace_first_at(src, vstart, vstr, "\"\""),
+                                })
+                                idx = idx + 1u64
+                            }
+                            if mutants.len() < max_mutants {
+                                mutants.push(SourceMutant {
+                                    id: "m_${idx}",
+                                    kind: "RecordFieldZero",
+                                    description: "replace '${fname}:${vstr}' with '${fname}:false'",
+                                    mutated_src: replace_first_at(src, vstart, vstr, "false"),
+                                })
+                                idx = idx + 1u64
+                            }
                         }
                     }
-                    fpos = cp + 2u64
+                    fpos = cp + 1u64
                 },
                 Option.None => break,
             }
@@ -435,22 +496,30 @@ pub fn mutate_spec_project(
                 ci = ci + 1u64
             }
             let rep = verify_project(mp, mc, mopts)?
-            let is_killed = !rep.all_proved
-            if is_killed { killed = killed + 1u64 } else { survived = survived + 1u64 }
-            let st_str = if is_killed {
-                if rep.modules.len() == 0u64 { "TypeRejected" } else { "Killed" }
+            // Do NOT count `TypeRejected` mutants as `killed` (exclude from `total`/`killed`/`kill_rate_pct`!).
+            let is_invalid = rep.modules.len() == 0u64
+            let is_killed = !is_invalid && !rep.all_proved
+            if is_invalid {
+                results.push(MutantResult {
+                    id: "f${fi}_${m.id}",
+                    kind: m.kind.clone(),
+                    description: m.description.clone(),
+                    killed: false,
+                    status: "TypeRejected",
+                    duration_ms: (std.sys.Clock.now() - mt0) / 1000000u64,
+                })
             } else {
-                "Survived"
+                if is_killed { killed = killed + 1u64 } else { survived = survived + 1u64 }
+                results.push(MutantResult {
+                    id: "f${fi}_${m.id}",
+                    kind: m.kind.clone(),
+                    description: m.description.clone(),
+                    killed: is_killed,
+                    status: if is_killed { "Killed" } else { "Survived" },
+                    duration_ms: (std.sys.Clock.now() - mt0) / 1000000u64,
+                })
+                total = total + 1u64
             }
-            results.push(MutantResult {
-                id: "f${fi}_${m.id}",
-                kind: m.kind.clone(),
-                description: m.description.clone(),
-                killed: is_killed,
-                status: st_str,
-                duration_ms: (std.sys.Clock.now() - mt0) / 1000000u64,
-            })
-            total = total + 1u64
             mi = mi + 1u64
         }
         fi = fi + 1u64

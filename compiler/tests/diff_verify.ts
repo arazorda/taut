@@ -1108,6 +1108,129 @@ async function main(): Promise<void> {
     });
 
     sectionMs.commit109 = Math.round(performance.now() - s7);
+
+    // -----------------------------------------------------------------------
+    // 8. Commit 110 Structural Fail-Closed Closure
+    // -----------------------------------------------------------------------
+    const s8 = performance.now();
+
+    check("c110/strlit-auth-and-audit-diff", () => {
+      const base = writeProj(join(work, "c110_str_b"), {
+        "src/Auth.tt": `module Auth\nlevel L3\nrealm shared\npub fn is_admin(role: Text) -> Bool\n  ensures match outcome { Ok(r) => r == (role == "admin"), Fail(_) => false }\n= match role {\n  "admin" => true,\n  _ => false,\n}\n`,
+      });
+      const head = writeProj(join(work, "c110_str_h"), {
+        "src/Auth.tt": `module Auth\nlevel L3\nrealm shared\npub fn is_admin(role: Text) -> Bool\n  ensures match outcome { Ok(r) => r == (role == "guest"), Fail(_) => false }\n= match role {\n  "guest" => true,\n  _ => false,\n}\n`,
+      });
+      const vb = parseJson<ProjectVerifyJson>(runBin(binPath, ["verify", "--no-cache", "--json", base]), "c110/str-b");
+      assert(vb.allProved && findFn(vb, "is_admin")?.status === "Proved", `StrLit auth base should prove: ${JSON.stringify(vb)}`);
+      const diff = runBin(binPath, ["audit", "--diff", base, "--z3", "--json", head]);
+      assert(diff.status === 1, "StrLit admin->guest audit diff must be BLOCKED");
+    });
+
+    check("c110/subexpr-fail-propagation-and-user-shadow", () => {
+      const r = verifyOne(
+        "c110_subfail",
+        `module C110.SubFail\nlevel L3\nrealm shared\npub error E = | Bad\npub fn fail_not(x: Int) -> Bool fails E\n  ensures match outcome { Ok(_) => true, Fail(_) => false }\n= !(if x > 0 { fail Bad } else { true })\npub fn fail_and(x: Int) -> Bool fails E\n  ensures match outcome { Ok(_) => true, Fail(_) => false }\n= true && (if x > 0 { fail Bad } else { true })\npub fn fail_eq(x: Int) -> Bool fails E\n  ensures match outcome { Ok(_) => true, Fail(_) => false }\n= (if x > 0 { fail Bad } else { true }) == true\n`,
+        "C110/SubFail.tt",
+      );
+      const j = parseJson<ProjectVerifyJson>(r, "c110/subfail");
+      assert(j.modules.length === 1 && !j.allProved, `subexpr fail must not prove: ${r.stdout}`);
+      for (const fn of ["fail_not", "fail_and", "fail_eq"]) {
+        assert(findFn(j, fn)?.status !== "Proved", `${fn} must not be Proved`);
+      }
+
+      // User module `Lib.Array.len` must NOT be hijacked as `Core.Array.len`
+      const shadowProj = writeProj(join(work, "c110_shadow"), {
+        "src/Lib/Array.tt": `module Lib.Array\nlevel L3\nrealm shared\npub fn len(x: Int) -> Int\n  requires x >= 0\n  requires x < 100\n  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }\n= x + 1\n`,
+        "src/Use.tt": `module Use\nlevel L3\nrealm shared\nimport Lib.Array\npub fn f(x: Int) -> Int\n  requires x >= 0\n  requires x < 100\n  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }\n= Array.len(x: x)\n`,
+      });
+      const sr = runBin(binPath, ["verify", "--no-cache", "--json", shadowProj]);
+      const sj = parseJson<ProjectVerifyJson>(sr, "c110/shadow");
+      assert(sj.allProved, `Lib.Array.len must resolve as user fn, not Core.Array.len: ${sr.stdout}`);
+    });
+
+    check("c110/machine-lambda-top-let-domain-wd-and-sum-by", () => {
+      const mRes = verifyOne(
+        "c110_mach_lam",
+        `module C110.MachLam\nlevel L3\nrealm shared\npub type Msg = | Go\npub export machine M {\n  state: Int,\n  msg: Msg,\n  cmd: Int,\n  init: (1 / 0, []),\n  update: fn(s: Int, m: Msg) => (s, []),\n}\n`,
+        "C110/MachLam.tt",
+      );
+      assert(mRes.status !== 0, `machine with lambda update & 1/0 init must fail: ${mRes.stdout}`);
+
+      const letRes = verifyOne(
+        "c110_toplet",
+        `module C110.TopLet\nlevel L3\nrealm shared\npub let bad: Int = 1 / 0\npub fn ok() -> Int = 1\n`,
+        "C110/TopLet.tt",
+      );
+      assert(letRes.status !== 0, `TopDecl.Let 1/0 must fail verify: ${letRes.stdout}`);
+
+      const domRes = verifyOne(
+        "c110_domwd",
+        `module C110.DomWd\nlevel L3\nrealm shared\npub domain Circ = Int in 0..=10 invariant 1 / self == 1 && self != 0\npub fn ok() -> Int = 1\n`,
+        "C110/DomWd.tt",
+      );
+      assert(domRes.status !== 0, `circular domain invariant 1/self==1 && self!=0 must fail WD: ${domRes.stdout}`);
+
+      const sbRes = verifyOne(
+        "c110_sb",
+        `module C110.SumBy\nlevel L3\nrealm shared\nimport Core.Array\npub spec fn bad_spec(x: Int) -> Int\n  requires x > 0\n= x\npub fn f(xs: Array(Int)) -> Int\n  ensures match outcome { Ok(_) => Array.sum_by(xs, bad_spec) >= 0, Fail(_) => false }\n= 0\n`,
+        "C110/SumBy.tt",
+      );
+      assert(sbRes.status !== 0, `Array.sum_by named spec fn requires violation must fail: ${sbRes.stdout}`);
+    });
+
+    check("c110/fp7-uninhabited-void-cache-poison-and-cross-mod-inv", () => {
+      const voidProj = writeProj(join(work, "c110_void"), {
+        "src/VoidMod.tt": `module VoidMod\nlevel L3\nrealm shared\npub struct Void { v: Int } invariant false\npub fn ok() -> Int = 1\n`,
+      });
+      const vCache = join(work, "c110_void_cache");
+      const vOut = join(work, "c110_void_out");
+      const vc = runBin(binPath, ["verify", "--cache-dir", vCache, "--json", voidProj]);
+      assert(vc.status !== 0, `uninhabited Void cold verify must fail: ${vc.stdout}`);
+      const vw = runBin(binPath, ["verify", "--cache-dir", vCache, "--json", voidProj]);
+      assert(vw.status !== 0, `uninhabited Void warm verify must NOT be cache-poisoned: ${vw.stdout}`);
+      const vb = runBin(binPath, ["build", "--js", "--verified", "--cache-dir", vCache, "--out", vOut, voidProj]);
+      assert(vb.status !== 0 && findMjsFiles(vOut).length === 0, "uninhabited Void build --verified must fail with 0 .mjs");
+
+      // Cross-module struct invariant referencing Limit.max (tests mod_idx + all_reports swap!)
+      const cmProj = writeProj(join(work, "c110_cminv"), {
+        "src/Def/Limit.tt": `module Def.Limit\nlevel L3\nrealm shared\npub domain Lim = Int in 0..=10\npub struct Bounded { v: Int } invariant self.v <= Lim.max\n`,
+        "src/Use/B.tt": `module Use.B\nlevel L3\nrealm shared\nimport Def.Limit\npub fn bad_b() -> Limit.Bounded = Limit.Bounded { v: 20 }\n`,
+      });
+      const cmr = runBin(binPath, ["verify", "--no-cache", "--json", cmProj]);
+      assert(cmr.status !== 0, `cross-mod Limit.Bounded { v: 20 } must fail: ${cmr.stdout}`);
+    });
+
+    check("c110/audit-diff-machine-assume-level-and-mutate-invalid", () => {
+      // 1. Public fn L2 -> L3 blocked
+      const lvB = writeProj(join(work, "c110_pub_l2"), { "src/P.tt": `module P\nlevel L2\nrealm shared\npub fn f(x: Int) -> Int = x\n` });
+      const lvH = writeProj(join(work, "c110_pub_l3"), { "src/P.tt": `module P\nlevel L3\nrealm shared\npub fn f(x: Int) -> Int = x\n` });
+      assert(runBin(binPath, ["audit", "--diff", lvB, "--z3", "--json", lvH]).status === 1, "public fn L2->L3 must be BLOCKED");
+
+      // 2. assume decl body change on 0-pub-fn module -> BLOCKED
+      const asB = writeProj(join(work, "c110_as_b"), { "src/A.tt": `module A\nlevel L3\nrealm shared\npub assume ax(x: Int) -> Bool = x >= 0\n` });
+      const asH = writeProj(join(work, "c110_as_h"), { "src/A.tt": `module A\nlevel L3\nrealm shared\npub assume ax(x: Int) -> Bool = x > 10\n` });
+      assert(runBin(binPath, ["audit", "--diff", asB, "--z3", "--json", asH]).status === 1, "assume decl body change must be BLOCKED");
+
+      // 3. Parenthesized machine init `(start)` edit -> BLOCKED
+      const mb = writeProj(join(work, "c110_mb"), {
+        "src/M.tt": `module M\nlevel L3\nrealm shared\npub type Msg = | Go\nfn start() -> (Int, Array(Int)) = (0, [])\nfn step(s: Int, m: Msg) -> (Int, Array(Int)) = (s, [])\npub export machine App { state: Int, msg: Msg, cmd: Int, init: (start), update: fn(s: Int, m: Msg) => step(s: s, m: m) }\n`,
+      });
+      const mh = writeProj(join(work, "c110_mh"), {
+        "src/M.tt": `module M\nlevel L3\nrealm shared\npub type Msg = | Go\nfn start() -> (Int, Array(Int)) = (99, [])\nfn step(s: Int, m: Msg) -> (Int, Array(Int)) = (s, [])\npub export machine App { state: Int, msg: Msg, cmd: Int, init: (start), update: fn(s: Int, m: Msg) => step(s: s, m: m) }\n`,
+      });
+      assert(runBin(binPath, ["audit", "--diff", mb, "--z3", "--json", mh]).status === 1, "parenthesized machine init edit must be BLOCKED");
+
+      // 4. mutate-spec: unspaced `b:y` with unconstrained field produces surviving mutant (not TypeRejected=killed!)
+      const mutProj = writeProj(join(work, "c110_mut"), {
+        "src/Mt.tt": `module Mt\nlevel L3\nrealm shared\npub struct R { a: Int, b: Text }\npub fn mk(x: Int, y: Text) -> R\n  requires x >= 0\n  requires x < 10\n  ensures match outcome { Ok(r) => r.a == x + 1, Fail(_) => false }\n= R { a: x + 1, b:y }\n`,
+      });
+      const mr = runBin(binPath, ["mutate-spec", "--json", mutProj]);
+      const mj = parseJson<MutateJson>(mr, "c110/mut-text");
+      assert(mr.status === 1 && mj.survived >= 1 && mj.killRatePct < 100, `unconstrained Text field must survive mutation (not inflate kill%): ${mr.stdout}`);
+    });
+
+    sectionMs.commit110 = Math.round(performance.now() - s8);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

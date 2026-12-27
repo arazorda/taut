@@ -417,6 +417,52 @@ pub export machine Wallet {
     const dstTsc = spawnSync(tscBin, ["--noEmit", "--strict", "--module", "nodenext", "--moduleResolution", "nodenext", "--target", "es2022", join(dstDir, "use_wallet.ts")], { encoding: "utf8" });
     assert(dstTsc.status === 0, `Decimal53 state tsc --strict failed:\n${dstTsc.stdout}\n${dstTsc.stderr}`);
 
+    // Commit 110 regression: Opaque primitive (Int & Decimal53(2)) machine state must NOT be wrapped in Readonly<...> (TS2322 fix)
+    const opqDir = join(dir, "opq_state_mach");
+    const opqOut = join(dir, "opq_state_out");
+    mkdirSync(join(opqDir, "src/Opq"), { recursive: true });
+    mkdirSync(opqOut, { recursive: true });
+    writeFileSync(
+      join(opqDir, "src/Opq/Ids.tt"),
+      `module Opq.Ids
+level L3
+realm shared
+pub opaque type Id = Int
+pub opaque type Amt = Decimal53(2)
+pub type Msg = | Bump
+fn id_init() -> (Id, Array(Int)) = (0, [])
+fn id_update(s: Id, m: Msg) -> (Id, Array(Int)) = (s, [])
+fn amt_init() -> (Amt, Array(Int)) = (0.00d, [])
+fn amt_update(s: Amt, m: Msg) -> (Amt, Array(Int)) = (s, [])
+pub export machine IdStore {
+  state: Id,
+  msg: Msg,
+  cmd: Int,
+  init: id_init,
+  update: id_update,
+}
+pub export machine AmtStore {
+  state: Amt,
+  msg: Msg,
+  cmd: Int,
+  init: amt_init,
+  update: amt_update,
+}
+`,
+    );
+    const opqBld = spawnSync(binPath, ["build", "--js", "--no-cache", "--out", opqOut, opqDir], { encoding: "utf8" });
+    assert(opqBld.status === 0, `Opaque primitive state machine build failed: ${opqBld.stderr || opqBld.stdout}`);
+    const opqDts = readFileSync(join(opqOut, "Opq.Ids.d.ts"), "utf8");
+    assert(!opqDts.includes("Readonly<Id>") && !opqDts.includes("Readonly<Amt>"), `Opaque primitive state must not be wrapped in Readonly<...>:\n${opqDts}`);
+    writeFileSync(join(opqOut, "package.json"), JSON.stringify({ type: "module" }));
+    writeFileSync(join(opqDir, "package.json"), JSON.stringify({ type: "module" }));
+    writeFileSync(
+      join(opqDir, "use_opq.ts"),
+      `import { createIdStore, createAmtStore, type Id, type Amt } from "./../opq_state_out/Opq.Ids.mjs";\nconst id: Id = createIdStore().getSnapshot();\nconst amt: Amt = createAmtStore().getSnapshot();\nconst srvId: Id = createIdStore().getServerSnapshot();\nconst r = createIdStore().dispatch("Bump");\nif (r.ok) { const nextId: Id = r.value.state; void nextId; }\nvoid id;\nvoid amt;\nvoid srvId;\n`,
+    );
+    const opqTsc = spawnSync(tscBin, ["--noEmit", "--strict", "--module", "nodenext", "--moduleResolution", "nodenext", "--target", "es2022", join(opqDir, "use_opq.ts")], { encoding: "utf8" });
+    assert(opqTsc.status === 0, `Opaque primitive state tsc --strict failed:\n${opqTsc.stdout}\n${opqTsc.stderr}`);
+
     // Commit 108 regression: imported state/msg/cmd `.d.ts` (Pass 2b scans m.machine_ids, no `unknown` erasure)
     const impDir = join(dir, "imp_mach");
     const impOut = join(dir, "imp_out");

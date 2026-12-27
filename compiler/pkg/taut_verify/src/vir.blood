@@ -542,7 +542,7 @@ pub fn SmtTypeEncoder.info_idx(mut enc: SmtTypeEncoder, tenv: taut_typecheck.Typ
             enc.array_cache.insert(arr_key, pidx)
             pidx
         },
-        taut_typecheck.TypeKind.Struct { def, .. } => {
+        taut_typecheck.TypeKind.Struct { def, args } => {
             let st_key = "${def.raw}:${taut_typecheck.format_type(tenv.pool, tenv.interner, ty)}"
             match enc.struct_cache.get_view_str(st_key) {
                 Option.Some(cached_v) => {
@@ -566,7 +566,7 @@ pub fn SmtTypeEncoder.info_idx(mut enc: SmtTypeEncoder, tenv: taut_typecheck.Typ
                     let fi: u64 = 0u64
                     while fi < st.field_names.len() {
                         let fname = st.field_names[fi]
-                        let fty = st.field_types[fi]
+                        let fty = subst_direct_ty_param(tenv, st.field_types[fi], st.type_params.view_of(), args)
                         let f_idx = enc.info_idx(tenv, fty)
                         let f_sort = enc.infos[f_idx.to_u64()].sort
                         let acc = "f_${safe_n}_${sid}_${smt_safe_id(fname)}"
@@ -644,7 +644,7 @@ pub fn SmtTypeEncoder.info_idx(mut enc: SmtTypeEncoder, tenv: taut_typecheck.Typ
                     },
                     Option.None => {},
                 }
-                let pidx = encode_adt_or_error_info(mut enc, tenv, ty.raw, def, false)
+                let pidx = encode_adt_or_error_info(mut enc, tenv, ty.raw, def, args, false)
                 enc.adt_cache.insert(adt_key, pidx)
                 pidx
             }
@@ -659,7 +659,7 @@ pub fn SmtTypeEncoder.info_idx(mut enc: SmtTypeEncoder, tenv: taut_typecheck.Typ
                 },
                 Option.None => {},
             }
-            let pidx = encode_adt_or_error_info(mut enc, tenv, ty.raw, def, true)
+            let pidx = encode_adt_or_error_info(mut enc, tenv, ty.raw, def, taut_typecheck.TyRange.empty(), true)
             enc.err_cache.insert(def.raw, pidx)
             pidx
         },
@@ -684,7 +684,7 @@ pub fn SmtTypeEncoder.info_idx(mut enc: SmtTypeEncoder, tenv: taut_typecheck.Typ
                             match tenv.error_by_def.get_view(def.raw) {
                                 Option.Some(err_idx) => {
                                     let einfo = tenv.errors[err_idx.to_owned().to_u64()]
-                                    append_variants_to_dt(mut enc, tenv, einfo.variants.view_of(), "ES_${sid}_${smt_safe_id(einfo.name)}", mut dt_ctors, mut enc_ctors)
+                                    append_variants_to_dt(mut enc, tenv, einfo.variants.view_of(), "ES_${sid}_${smt_safe_id(einfo.name)}", Vec.new<str>().view_of(), taut_typecheck.TyRange.empty(), mut dt_ctors, mut enc_ctors)
                                 },
                                 Option.None => {},
                             }
@@ -840,11 +840,38 @@ pub fn clone_encoded_type_info(info: EncodedTypeInfo) -> EncodedTypeInfo {
     }
 }
 
+priv fn subst_direct_ty_param(
+    tenv: taut_typecheck.TypeEnv,
+    fty: taut_typecheck.TypeId,
+    type_params: [str],
+    args: taut_typecheck.TyRange,
+) -> taut_typecheck.TypeId {
+    if args.len == 0u32 || type_params.len() == 0u64 {
+        return fty
+    }
+    match tenv.pool.kind(fty) {
+        taut_typecheck.TypeKind.TypeVar { id, .. } => {
+            let vn = tenv.pool.var_name(id)
+            let pi: u64 = 0u64
+            while pi < type_params.len() && pi.to_u32() < args.len {
+                if type_params[pi] == vn {
+                    return tenv.pool.id_at(args, pi.to_u32())
+                }
+                pi = pi + 1u64
+            }
+            fty
+        },
+        _ => fty,
+    }
+}
+
 priv fn append_variants_to_dt(
     mut enc: SmtTypeEncoder,
     tenv: taut_typecheck.TypeEnv,
     variants: [taut_typecheck.VariantInfo],
     prefix: view str,
+    type_params: [str],
+    args: taut_typecheck.TyRange,
     mut dt_ctors: Vec<SmtDatatypeCtor>,
     mut enc_ctors: Vec<EncodedCtor>,
 ) {
@@ -858,7 +885,7 @@ priv fn append_variants_to_dt(
             let fi: u64 = 0u64
             while fi < v.field_names.len() {
                 let fn_s = v.field_names[fi]
-                let fty = v.field_types[fi]
+                let fty = subst_direct_ty_param(tenv, v.field_types[fi], type_params, args)
                 let fs = enc.infos[enc.info_idx(tenv, fty).to_u64()].sort
                 let acc = "${vc_name}_f_${smt_safe_id(fn_s)}"
                 dt_fields.push(SmtDatatypeField { name: acc.clone(), sort: fs })
@@ -868,7 +895,7 @@ priv fn append_variants_to_dt(
         } else if v.is_tuple {
             let ti: u64 = 0u64
             while ti < v.tuple_types.len() {
-                let tty = v.tuple_types[ti]
+                let tty = subst_direct_ty_param(tenv, v.tuple_types[ti], type_params, args)
                 let ts = enc.infos[enc.info_idx(tenv, tty).to_u64()].sort
                 let acc = "${vc_name}_${ti}"
                 dt_fields.push(SmtDatatypeField { name: acc.clone(), sort: ts })
@@ -887,6 +914,7 @@ priv fn encode_adt_or_error_info(
     tenv: taut_typecheck.TypeEnv,
     ty_raw: u32,
     def: taut_typecheck.DefId,
+    args: taut_typecheck.TyRange,
     is_err: bool,
 ) -> u32 {
     let sid = enc.next_sort_id
@@ -899,7 +927,7 @@ priv fn encode_adt_or_error_info(
                 let einfo = tenv.errors[ei.to_owned().to_u64()]
                 let safe_n = smt_safe_id(einfo.name)
                 let sn = "E_${safe_n}_${sid}"
-                append_variants_to_dt(mut enc, tenv, einfo.variants.view_of(), sn, mut dt_ctors, mut enc_ctors)
+                append_variants_to_dt(mut enc, tenv, einfo.variants.view_of(), sn, Vec.new<str>().view_of(), taut_typecheck.TyRange.empty(), mut dt_ctors, mut enc_ctors)
                 sn
             },
             Option.None => "E_unk_${sid}",
@@ -910,7 +938,7 @@ priv fn encode_adt_or_error_info(
                 let ainfo = tenv.adts[ai.to_owned().to_u64()]
                 let safe_n = smt_safe_id(ainfo.name)
                 let sn = "A_${safe_n}_${sid}"
-                append_variants_to_dt(mut enc, tenv, ainfo.variants.view_of(), sn, mut dt_ctors, mut enc_ctors)
+                append_variants_to_dt(mut enc, tenv, ainfo.variants.view_of(), sn, ainfo.type_params.view_of(), args, mut dt_ctors, mut enc_ctors)
                 sn
             },
             Option.None => "A_unk_${sid}",

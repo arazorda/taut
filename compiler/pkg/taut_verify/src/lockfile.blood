@@ -479,24 +479,49 @@ priv fn canon_lock_type(ast: taut_syntax.Ast, ty_id: u32) -> str {
 priv fn machine_fn_target_hash(ast: taut_syntax.Ast, expr_id: u32) -> str {
     let base = canon_lock_expr(ast, expr_id)
     if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() { return base }
-    let target_name = match ast.exprs[expr_id.to_u64()].kind {
-        taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name.clone(),
-        _ => return base,
-    }
-    let di: u64 = 0u64
-    while di < ast.decls.len() {
-        match ast.decls[di] {
-            taut_syntax.TopDecl.Fn(fd) => {
-                if ast.idents[fd.name.to_u64()].name == target_name {
-                    let dh = compute_fn_deps_hash(taut_typecheck.TypeEnv.new(), ast, fd)
-                    return "${base}|fn:${target_name}|req:${fd.req_clauses.len}|ens:${fd.ens_clauses.len}|body:${canon_lock_expr(ast, fd.body)}|deps:${dh}"
-                }
-            },
-            _ => {},
+    // Run full transitive local helper closure over ALL functions referenced anywhere inside `expr_id`
+    // (covers `(start)`, `priv_init()`, `fn(s, m) => priv_upd(...)`, etc.!).
+    let visited: std.Set<str> = std.Set.new()
+    let work: Vec<str> = Vec.new()
+    work.push(base.clone())
+    let parts: Vec<str> = Vec.new()
+    while work.len() > 0u64 {
+        let cur_txt = try { work.pop()? } catch { std.NotFound { .. } => break }
+        let di: u64 = 0u64
+        while di < ast.decls.len() {
+            match ast.decls[di] {
+                taut_syntax.TopDecl.Fn(fd) => {
+                    let fname = ast.idents[fd.name.to_u64()].name.clone()
+                    if !visited.contains(fname) && cur_txt.contains("Var(${fname})") {
+                        visited.insert(fname.clone())
+                        let dh = compute_fn_deps_hash_mode(taut_typecheck.TypeEnv.new(), ast, fd, true)
+                        let fbody = canon_lock_expr(ast, fd.body)
+                        let f_b = std.bytes.Bytes.new()
+                        let r2: u32 = 0u32
+                        while r2 < fd.req_clauses.len { f_b.push_str(canon_lock_expr(ast, ast.id_pool[(fd.req_clauses.start + r2).to_u64()])); r2 = r2 + 1u32 }
+                        let e2: u32 = 0u32
+                        while e2 < fd.ens_clauses.len { f_b.push_str(canon_lock_expr(ast, ast.id_pool[(fd.ens_clauses.start + e2).to_u64()])); e2 = e2 + 1u32 }
+                        f_b.push_str(fbody)
+                        let ftxt = try { std.bytes.Bytes.into_str(move f_b)? } catch { std.Malformed { .. } => "" }
+                        parts.push("fn:${fname}|req:${fd.req_clauses.len}|ens:${fd.ens_clauses.len}|body:${ftxt}|deps:${dh}")
+                        work.push(ftxt)
+                    }
+                },
+                _ => {},
+            }
+            di = di + 1u64
         }
-        di = di + 1u64
     }
-    base
+    sort_str_vec(mut parts)
+    let out = std.bytes.Bytes.new()
+    out.push_str(base)
+    let i: u64 = 0u64
+    while i < parts.len() {
+        out.push_byte(124u8)
+        out.push_str(parts[i])
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => base }
 }
 
 priv fn compute_types_and_invariants_hash(tenv: taut_typecheck.TypeEnv, mod_idx: u64, ast: taut_syntax.Ast) -> (str, str) {
@@ -619,6 +644,25 @@ priv fn compute_types_and_invariants_hash(tenv: taut_typecheck.TypeEnv, mod_idx:
                     inv_parts.push("opaque:${oname}:${canon_lock_expr(ast, ast.id_pool[(od.invariants.start + ii).to_u64()])}")
                     ii = ii + 1u32
                 }
+            },
+            taut_syntax.TopDecl.Let(ld) => {
+                let lname = ast.idents[ld.name.to_u64()].name
+                let lty_s = if ld.ty != taut_syntax.NO_ID { canon_lock_type(ast, ld.ty) } else { "" }
+                let lval_s = machine_fn_target_hash(ast, ld.value)
+                type_parts.push("let:${lname}:${lty_s}=${lval_s}")
+            },
+            taut_syntax.TopDecl.Assume(ad) => {
+                let aname = ast.idents[ad.name.to_u64()].name
+                let abody = canon_lock_expr(ast, ad.body)
+                let reqs = std.bytes.Bytes.new()
+                let r_i: u32 = 0u32
+                while r_i < ad.req_clauses.len { reqs.push_str(canon_lock_expr(ast, ast.id_pool[(ad.req_clauses.start + r_i).to_u64()])); r_i = r_i + 1u32 }
+                let enss = std.bytes.Bytes.new()
+                let e_i: u32 = 0u32
+                while e_i < ad.ens_clauses.len { enss.push_str(canon_lock_expr(ast, ast.id_pool[(ad.ens_clauses.start + e_i).to_u64()])); e_i = e_i + 1u32 }
+                let rtxt = try { std.bytes.Bytes.into_str(move reqs)? } catch { std.Malformed { .. } => "" }
+                let etxt = try { std.bytes.Bytes.into_str(move enss)? } catch { std.Malformed { .. } => "" }
+                inv_parts.push("assume:${aname}|req:${rtxt}|ens:${etxt}|body:${abody}")
             },
             _ => {},
         }
@@ -762,12 +806,26 @@ pub fn build_module_lock(
     let (types_hash, invariants_hash) = compute_types_and_invariants_hash(tenv, mod_idx, ast)
 
     let assumes: Vec<str> = Vec.new()
-    let ai: u64 = 0u64
-    while ai < tenv.assumes.len() {
-        if tenv.assumes[ai].mod_idx.to_u64() == mod_idx {
-            assumes.push(tenv.assumes[ai].name.clone())
+    let ai_d: u64 = 0u64
+    while ai_d < ast.decls.len() {
+        match ast.decls[ai_d] {
+            taut_syntax.TopDecl.Assume(ad) => {
+                let aname = ast.idents[ad.name.to_u64()].name
+                let abody = sha256_hex_safe(canon_lock_expr(ast, ad.body))
+                assumes.push("${aname}:${abody}")
+            },
+            _ => {},
         }
-        ai = ai + 1u64
+        ai_d = ai_d + 1u64
+    }
+    if assumes.len() == 0u64 {
+        let ai: u64 = 0u64
+        while ai < tenv.assumes.len() {
+            if tenv.assumes[ai].mod_idx.to_u64() == mod_idx {
+                assumes.push(tenv.assumes[ai].name.clone())
+            }
+            ai = ai + 1u64
+        }
     }
     let machines: Vec<str> = Vec.new()
     let mi: u64 = 0u64
