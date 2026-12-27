@@ -2061,3 +2061,91 @@ test "phase 3A C124: nominal Ref-sink ctors/joins, paren fold lambda, piped 2nd 
     let r_pipe_arg2 = tc_check_one("module C124.PipeArg2\nlevel L1\nrealm server\npub fn bad() -> () uses { Async } = {\n  let c: Ref(fn() -> ()) = Ref.new(fn() => ())\n  let f = fn(n: Int, h: fn() -> ()) => Ref.set(c, h)\n  with_scope(fn(s) => {\n    let g = fn() => Scope.on_abort(s, fn() => ())\n    0 |> f(g)\n  }).await\n}\n")
     assert r_pipe_arg2.env.diagnostics.len() >= 1u64
 }
+
+test "phase 3A C125: explicit IMPLICIT_PARAM_REGION provenance (8 pos + 12 neg)" {
+    // === 8 POSITIVE CONTROLS (ALL ACCEPTED) ===
+    // 1. Struct spread overwriting the ONLY Ref field (retaining only Int)
+    let p_spread = tc_check_one("module C125.PosSpread\nlevel L1\nrealm server\npub struct H {\n  n: Int,\n  c: Ref(fn() -> ()),\n}\npub fn put(h: H, g: fn() -> ()) -> Int = 1\npub fn ok(outer: H) -> Int uses { Async } = {\n  with_scope(fn(s) => {\n    let g = fn() => Scope.on_abort(s, fn() => ())\n    let h = H { ..outer, c: Ref.new(fn() => ()) }\n    put(h: h, g: g)\n  }).await\n}\n")
+    assert p_spread.env.diagnostics.len() == 0u64
+
+    // 2. Annotated match arm 0 into opaque struct wrapper
+    let p_match_op = tc_check_one("module C125.PosMatchOp\nlevel L1\nrealm server\npub struct H {\n  n: Int,\n  c: Ref(fn() -> ()),\n}\nopaque type O = H\npub fn put(h: O, g: fn() -> ()) -> Int = 1\npub fn ok() -> Int uses { Async } = {\n  with_scope(fn(s) => {\n    let g = fn() => Scope.on_abort(s, fn() => ())\n    let h: O = match true {\n      _ => H { n: 1, c: Ref.new(fn() => ()) },\n    }\n    put(h: h, g: g)\n  }).await\n}\n")
+    assert p_match_op.env.diagnostics.len() == 0u64
+
+    // 3. Annotated match into opaque Ref wrapper (both arms same scope)
+    let p_match_oh = tc_check_one("module C125.PosMatchOh\nlevel L1\nrealm server\nopaque type OH = Ref(fn() -> ())\npub fn pair(x: OH, s: Scope) -> Int = 1\npub fn ok(flag: Bool) -> Int uses { Async } = {\n  with_scope(fn(s) => {\n    let x: OH = match flag {\n      true => Ref.new(fn() => ()),\n      false => Ref.new(fn() => ()),\n    }\n    pair(x: x, s: s)\n  }).await\n}\n")
+    assert p_match_oh.env.diagnostics.len() == 0u64
+
+    // 4. Annotated try/catch with Never try body
+    let p_try_never = tc_check_one("module C125.PosTryNever\nlevel L1\nrealm server\nerror E = | Bad\npub struct H {\n  n: Int,\n  c: Ref(fn() -> ()),\n}\npub fn put(h: H, g: fn() -> ()) -> Int = 1\npub fn ok() -> Int uses { Async } = {\n  with_scope(fn(s) => {\n    let g = fn() => Scope.on_abort(s, fn() => ())\n    let h: H = try {\n      fail E.Bad\n    } catch {\n      E.Bad => H { n: 1, c: Ref.new(fn() => ()) },\n    }\n    put(h: h, g: g)\n  }).await\n}\n")
+    assert p_try_never.env.diagnostics.len() == 0u64
+
+    // 5. Struct containing Fn whose parameter is Ref(fn() -> ()) (must NOT treat Fn.params as sink!)
+    let p_fn_param_ref = tc_check_one("module C125.PosFnParamRef\nlevel L1\nrealm server\npub struct H {\n  f: fn(Ref(fn() -> ())) -> (),\n  c: Ref(fn() -> ()),\n}\npub fn put(h: H, g: fn() -> ()) -> Int = 1\npub fn ok() -> Int uses { Async } = {\n  with_scope(fn(s) => {\n    let g = fn() => Scope.on_abort(s, fn() => ())\n    let h = H { f: fn(r) => (), c: Ref.new(fn() => ()) }\n    put(h: h, g: g)\n  }).await\n}\n")
+    assert p_fn_param_ref.env.diagnostics.len() == 0u64
+
+    // 6. if flag { Just(local_h) } else { Nothing } paired with s
+    let p_just_nothing = tc_check_one("module C125.PosJustNothing\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub type MaybeH = | Nothing | Just(H)\npub fn pair(m: MaybeH, s: Scope) -> Int = 1\npub fn ok(flag: Bool) -> Int uses { Async } = {\n  with_scope(fn(s) => {\n    let x = if flag { MaybeH.Just(H { c: Ref.new(fn() => ()) }) } else { MaybeH.Nothing }\n    pair(m: x, s: s)\n  }).await\n}\n")
+    assert p_just_nothing.env.diagnostics.len() == 0u64
+
+    // 7. Nullary ADT variant returnable from with_scope
+    let p_ret_nothing = tc_check_one("module C125.PosRetNothing\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub type MaybeH = | Nothing | Just(H)\npub fn ok() -> MaybeH uses { Async } = with_scope(fn(s) => MaybeH.Nothing).await\n")
+    assert p_ret_nothing.env.diagnostics.len() == 0u64
+
+    // 8. Same-scope struct/if + top-level mk(r) -> H = H { c: r }
+    let p_same_scope = tc_check_one("module C125.PosSameScope\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn mk(r: Ref(fn() -> ())) -> H = H { c: r }\npub fn pair(h: H, s: Scope) -> Int = 1\npub fn ok(flag: Bool) -> Int uses { Async } = {\n  let _ = mk(r: Ref.new(fn() => ()))\n  with_scope(fn(s) => {\n    let l1 = H { c: Ref.new(fn() => ()) }\n    let l2 = H { c: Ref.new(fn() => ()) }\n    pair(h: if flag { l1 } else { l2 }, s: s)\n  }).await\n}\n")
+    assert p_same_scope.env.diagnostics.len() == 0u64
+
+    // === 12+ NEGATIVE CONTROLS (ALL REJECTED) ===
+    // 1. Inline expected-type array literal [h, local]
+    let n_arr_inline = tc_check_one("module C125.NegArrInline\nlevel L1\nrealm server\nimport Core.Array\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn stash_all(xs: Array(H), s: Scope) -> Int = 7\npub fn bad(h: H) -> Int uses { Async } = {\n  with_scope(fn(s) => stash_all(xs: [h, H { c: Ref.new(fn() => ()) }], s: s)).await\n}\n")
+    assert tc_has_diag(n_arr_inline, "TypeMismatch")
+
+    // 2. Annotated let xs: Array(H) = [h, local]
+    let n_arr_let = tc_check_one("module C125.NegArrLet\nlevel L1\nrealm server\nimport Core.Array\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn stash_all(xs: Array(H), s: Scope) -> Int = 7\npub fn bad(h: H) -> Int uses { Async } = {\n  with_scope(fn(s) => {\n    let xs: Array(H) = [h, H { c: Ref.new(fn() => ()) }]\n    stash_all(xs: xs, s: s)\n  }).await\n}\n")
+    assert tc_has_diag(n_arr_let, "TypeMismatch")
+
+    // 3a-3f. Array.push / Array.concat / Array.set (direct & piped)
+    let n_push_d = tc_check_one("module C125.NegPushD\nlevel L1\nrealm server\nimport Core.Array\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn stash_all(xs: Array(H), s: Scope) -> Int = 7\npub fn bad(h: H) -> Int uses { Async } = {\n  with_scope(fn(s) => {\n    let loc = H { c: Ref.new(fn() => ()) }\n    stash_all(xs: Array.push([h], value: loc), s: s)\n  }).await\n}\n")
+    assert tc_has_diag(n_push_d, "TypeMismatch")
+
+    let n_push_p = tc_check_one("module C125.NegPushP\nlevel L1\nrealm server\nimport Core.Array\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn stash_all(xs: Array(H), s: Scope) -> Int = 7\npub fn bad(h: H) -> Int uses { Async } = {\n  with_scope(fn(s) => {\n    let loc = H { c: Ref.new(fn() => ()) }\n    stash_all(xs: [h] |> Array.push(value: loc), s: s)\n  }).await\n}\n")
+    assert tc_has_diag(n_push_p, "TypeMismatch")
+
+    let n_concat_d = tc_check_one("module C125.NegConcatD\nlevel L1\nrealm server\nimport Core.Array\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn stash_all(xs: Array(H), s: Scope) -> Int = 7\npub fn bad(h: H) -> Int uses { Async } = {\n  with_scope(fn(s) => {\n    let loc = H { c: Ref.new(fn() => ()) }\n    stash_all(xs: Array.concat([h], ys: [loc]), s: s)\n  }).await\n}\n")
+    assert tc_has_diag(n_concat_d, "TypeMismatch")
+
+    let n_concat_p = tc_check_one("module C125.NegConcatP\nlevel L1\nrealm server\nimport Core.Array\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn stash_all(xs: Array(H), s: Scope) -> Int = 7\npub fn bad(h: H) -> Int uses { Async } = {\n  with_scope(fn(s) => {\n    let loc = H { c: Ref.new(fn() => ()) }\n    stash_all(xs: [h] |> Array.concat(ys: [loc]), s: s)\n  }).await\n}\n")
+    assert tc_has_diag(n_concat_p, "TypeMismatch")
+
+    let n_set_d = tc_check_one("module C125.NegSetD\nlevel L1\nrealm server\nimport Core.Array\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn stash_all(xs: Array(H), s: Scope) -> Int = 7\npub fn bad(h: H) -> Int uses { Async } = {\n  with_scope(fn(s) => {\n    let loc = H { c: Ref.new(fn() => ()) }\n    stash_all(xs: Array.set([h, h], 1, value: loc), s: s)\n  }).await\n}\n")
+    assert tc_has_diag(n_set_d, "TypeMismatch")
+
+    let n_set_p = tc_check_one("module C125.NegSetP\nlevel L1\nrealm server\nimport Core.Array\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn stash_all(xs: Array(H), s: Scope) -> Int = 7\npub fn bad(h: H) -> Int uses { Async } = {\n  with_scope(fn(s) => {\n    let loc = H { c: Ref.new(fn() => ()) }\n    stash_all(xs: [h, h] |> Array.set(1, value: loc), s: s)\n  }).await\n}\n")
+    assert tc_has_diag(n_set_p, "TypeMismatch")
+
+    // 4. Fn return join: if flag { get_h } else { fn() => H { c: Ref.new(...) } }
+    let n_fn_join = tc_check_one("module C125.NegFnJoin\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn get_h() -> H = H { c: Ref.new(fn() => ()) }\npub fn stash(h: H, s: Scope) -> Int = 7\npub fn bad(flag: Bool) -> Int uses { Async } = {\n  with_scope(fn(s) => {\n    let g = if flag { get_h } else { fn() => H { c: Ref.new(fn() => ()) } }\n    stash(h: g(), s: s)\n  }).await\n}\n")
+    assert tc_has_diag(n_fn_join, "TypeMismatch")
+
+    // 5. Piped closure arg (g |> f(r)) & spread retaining outer Ref field
+    let n_pipe_g = tc_check_one("module C125.NegPipeG\nlevel L1\nrealm server\npub fn bad() -> () uses { Async } = {\n  let c: Ref(fn() -> ()) = Ref.new(fn() => ())\n  let f = fn(h: fn() -> (), r: Ref(fn() -> ())) => Ref.set(r, h)\n  with_scope(fn(s) => {\n    let g = fn() => Scope.on_abort(s, fn() => ())\n    g |> f(c)\n  }).await\n}\n")
+    assert n_pipe_g.env.diagnostics.len() >= 1u64
+
+    let n_spread_ret = tc_check_one("module C125.NegSpreadRet\nlevel L1\nrealm server\npub struct H2 {\n  outer: Ref(fn() -> ()),\n  local: Ref(fn() -> ()),\n}\npub fn pair(h: H2, s: Scope) -> Int = 7\npub fn bad(base: H2) -> Int uses { Async } = {\n  with_scope(fn(s) => pair(h: H2 { ..base, local: Ref.new(fn() => ()) }, s: s)).await\n}\n")
+    assert tc_has_diag(n_spread_ret, "TypeMismatch")
+
+    // 6. Reviewer blocking regression: `id(r: cell)`, `0 |> id_ref(cell)`, and `Array.fold` returning
+    // scoped `Ref(fn() -> ())` must NOT erase `reg_s` -> `0` via non-`_env` `propagate_regions_into_ty`!
+    let n_id_ref_esc = tc_check_one("module C125.NegIdRefEsc\nlevel L1\nrealm server\npub fn id(r: Ref(fn() -> ())) -> Ref(fn() -> ()) = r\npub fn bad() -> Ref(fn() -> ()) uses { Async } = {\n  with_scope(fn(s) => {\n    let cell = Ref.new(fn() => ())\n    Ref.set(cell, fn() => Scope.on_abort(s, fn() => ()))\n    id(r: cell)\n  }).await\n}\n")
+    assert tc_has_diag(n_id_ref_esc, "ScopeEscapeForbidden")
+
+    let n_pipe_id_ref_esc = tc_check_one("module C125.NegPipeIdRefEsc\nlevel L1\nrealm server\npub fn id_ref(n: Int, r: Ref(fn() -> ())) -> Ref(fn() -> ()) = r\npub fn bad() -> Ref(fn() -> ()) uses { Async } = {\n  let f = id_ref\n  with_scope(fn(s) => {\n    let cell = Ref.new(fn() => ())\n    Ref.set(cell, fn() => Scope.on_abort(s, fn() => ()))\n    0 |> f(cell)\n  }).await\n}\n")
+    assert tc_has_diag(n_pipe_id_ref_esc, "ScopeEscapeForbidden")
+
+    let n_fold_ref_esc = tc_check_one("module C125.NegFoldRefEsc\nlevel L1\nrealm server\nimport Core.Array\npub fn bad() -> Ref(fn() -> ()) uses { Async } = {\n  with_scope(fn(s) => {\n    let cell = Ref.new(fn() => ())\n    Ref.set(cell, fn() => Scope.on_abort(s, fn() => ()))\n    Array.fold([1], init: cell, step: fn(acc, x) => acc)\n  }).await\n}\n")
+    assert tc_has_diag(n_fold_ref_esc, "ScopeEscapeForbidden")
+
+    let p_id_ref_int = tc_check_one("module C125.PosIdRefInt\nlevel L1\nrealm server\npub fn id_int(r: Ref(Int)) -> Ref(Int) = r\npub fn ok() -> Ref(Int) uses { Async } = {\n  with_scope(fn(s) => id_int(r: Ref.new(42))).await\n}\n")
+    assert p_id_ref_int.env.diagnostics.len() == 0u64
+}

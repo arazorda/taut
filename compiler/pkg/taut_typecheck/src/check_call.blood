@@ -1410,7 +1410,7 @@ fn propagate_sink_regions_to_builders(
                     match ctx.builder_elem_tys.get_view(b_reg) {
                         Option.Some(raw_e2) => {
                             let be2: TypeId = TypeId { raw: raw_e2.to_owned() }
-                            let updated_be: TypeId = propagate_regions_into_ty(mut ctx.env.pool, be2, all_a)
+                            let updated_be: TypeId = propagate_regions_into_ty_env(mut ctx.env.pool, ctx.env.payloads, be2, all_a)
                             if updated_be.raw != be2.raw {
                                 ctx.builder_elem_tys.insert(b_reg, updated_be.raw)
                             }
@@ -2861,7 +2861,7 @@ fn check_array_fold(
     }
     let out_ty: TypeId = if acc_ty.raw == NO_TYPE { TY_UNIT } else { acc_ty }
     if fold_regs.raw != 0u32 {
-        propagate_regions_into_ty(mut ctx.env.pool, out_ty, fold_regs)
+        propagate_regions_into_ty_env(mut ctx.env.pool, ctx.env.payloads, out_ty, fold_regs)
     } else {
         out_ty
     }
@@ -4048,7 +4048,14 @@ fn check_ref_get(
     }
     let rty: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
     match ctx.env.pool.kind(rty) {
-        TypeKind.Ref { elem } => elem,
+        TypeKind.Ref { elem } => {
+            let r_nom_g: RegionSetId = ctx.env.pool.get_nominal_regions(rty)
+            if r_nom_g.raw != 0u32 {
+                propagate_regions_into_ty_env(mut ctx.env.pool, ctx.env.payloads, elem, r_nom_g)
+            } else {
+                elem
+            }
+        },
         _ => {
             let rs: str = format_type(ctx.env.pool, ctx.env.interner, rty)
             ctx.diag("TypeMismatch", a0.span, "Ref.get expects Ref(T), got '${rs}'")
@@ -5016,11 +5023,12 @@ fn check_call_expr_inner(
                 arg_reg_u = ctx.env.pool.union_regions(arg_reg_u, collect_nominal_captured_regions(mut ctx.env.pool, arg_tys[ari]))
                 ari = ari + 1u64
             }
-            if arg_reg_u.raw != 0u32 {
-                propagate_regions_into_ty(mut ctx.env.pool, ret, arg_reg_u)
+            let fc_ret: TypeId = if arg_reg_u.raw != 0u32 {
+                propagate_regions_into_ty_env(mut ctx.env.pool, ctx.env.payloads, ret, arg_reg_u)
             } else {
                 ret
             }
+            stamp_implicit_outer_sinks(mut ctx.env.pool, ctx.env.payloads, fc_ret)
         },
         TypeKind.Error { .. } => {
             ctx.diag("TypeMismatch", sp, "Nullary error variant does not take positional tuple arguments")
@@ -6673,11 +6681,12 @@ fn check_user_fn_call_pipe_ex(
         arg_reg_union = ctx.env.pool.union_regions(arg_reg_union, r2)
         rui = rui + 1u64
     }
-    if arg_reg_union.raw != 0u32 {
-        propagate_regions_into_ty(mut ctx.env.pool, ret_out, arg_reg_union)
+    let ufn_ret: TypeId = if arg_reg_union.raw != 0u32 {
+        propagate_regions_into_ty_env(mut ctx.env.pool, ctx.env.payloads, ret_out, arg_reg_union)
     } else {
         ret_out
     }
+    stamp_implicit_outer_sinks(mut ctx.env.pool, ctx.env.payloads, ufn_ret)
 }
 
 fn collect_builder_regs_in_ty(pool: TypePool, ty: TypeId, mut out: Vec<u32>, mut seen: std.Set<u32>) {
@@ -7878,9 +7887,15 @@ fn check_pipe_fn_value_call(
                 }
                 ctx.last_expr_fallible = true
             }
-            let all_rl: RegionSetId = ctx.env.pool.union_regions(regions, collect_ty_regions(mut ctx.env.pool, lty))
-            all_rl = ctx.env.pool.union_regions(all_rl, collect_nominal_captured_regions(mut ctx.env.pool, lty))
-            if all_rl.raw != 0u32 { propagate_regions_into_ty(mut ctx.env.pool, ret, all_rl) } else { ret }
+            let all_rl: RegionSetId = regions
+            let ari_p: u64 = 0u64
+            while ari_p < pipe_arg_tys.len() {
+                all_rl = ctx.env.pool.union_regions(all_rl, collect_ty_regions(mut ctx.env.pool, pipe_arg_tys[ari_p]))
+                all_rl = ctx.env.pool.union_regions(all_rl, collect_nominal_captured_regions(mut ctx.env.pool, pipe_arg_tys[ari_p]))
+                ari_p = ari_p + 1u64
+            }
+            let pr_ret: TypeId = if all_rl.raw != 0u32 { propagate_regions_into_ty_env(mut ctx.env.pool, ctx.env.payloads, ret, all_rl) } else { ret }
+            stamp_implicit_outer_sinks(mut ctx.env.pool, ctx.env.payloads, pr_ret)
         },
         TypeKind.Never => {
             ctx.diag("NonCallableType", sp, "Cannot call value of non-function type 'Never'")
@@ -8201,7 +8216,7 @@ pub fn check_pipe_call_rhs_ex(
                                 return if acc_ty.raw == NO_TYPE {
                                     TY_UNIT
                                 } else if fold_regs.raw != 0u32 {
-                                    propagate_regions_into_ty(mut ctx.env.pool, acc_ty, fold_regs)
+                                    propagate_regions_into_ty_env(mut ctx.env.pool, ctx.env.payloads, acc_ty, fold_regs)
                                 } else {
                                     acc_ty
                                 }
@@ -9257,11 +9272,12 @@ pub fn check_pipe_call_rhs_ex(
                     }
                     let all_r: RegionSetId = ctx.env.pool.union_regions(regions, collect_ty_regions(mut ctx.env.pool, lty))
                     all_r = ctx.env.pool.union_regions(all_r, collect_nominal_captured_regions(mut ctx.env.pool, lty))
-                    if all_r.raw != 0u32 {
-                        propagate_regions_into_ty(mut ctx.env.pool, ret, all_r)
+                    let pv_ret: TypeId = if all_r.raw != 0u32 {
+                        propagate_regions_into_ty_env(mut ctx.env.pool, ctx.env.payloads, ret, all_r)
                     } else {
                         ret
                     }
+                    stamp_implicit_outer_sinks(mut ctx.env.pool, ctx.env.payloads, pv_ret)
                 },
                 TypeKind.Never => {
             ctx.diag("NonCallableType", sp, "Cannot call value of non-function type 'Never'")
