@@ -2083,6 +2083,24 @@ fn check_builtin_call(
         return Option.Some(tj_res)
     }
 
+    // --- Ref.* (Phase 3A mutable simulation cell) ---
+    if q == "Ref" {
+        if fn_name == "new" {
+            return Option.Some(check_ref_new(mut ctx, args_sr, sp, expected))
+        }
+        if fn_name == "get" {
+            return Option.Some(check_ref_get(mut ctx, args_sr, sp))
+        }
+        if fn_name == "set" {
+            return Option.Some(check_ref_set(mut ctx, args_sr, sp))
+        }
+    }
+
+    // --- Assert.* (Phase 3A test/simulation assertions) ---
+    if q == "Assert" && fn_name == "that" {
+        return Option.Some(check_assert_that(mut ctx, args_sr, sp))
+    }
+
     // --- ArrayBuilder.* ---
     if q == "ArrayBuilder" {
         if fn_name == "push" {
@@ -2907,6 +2925,7 @@ fn ty_has_any_domain_rec(pool: TypePool, t: TypeId, mut seen: std.Set<u32>) -> b
         TypeKind.Array { elem } => ty_has_any_domain_rec(pool, elem, mut seen),
         TypeKind.ArrayBuilder { elem, .. } => ty_has_any_domain_rec(pool, elem, mut seen),
         TypeKind.Task { elem, .. } => ty_has_any_domain_rec(pool, elem, mut seen),
+        TypeKind.Ref { elem } => ty_has_any_domain_rec(pool, elem, mut seen),
         TypeKind.Secret { inner } => ty_has_any_domain_rec(pool, inner, mut seen),
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
@@ -3735,6 +3754,138 @@ fn check_task_join(
             TY_NEVER
         },
     }
+}
+
+fn check_ref_allowed(mut ctx: CheckCtx, fn_name: view str, sp: taut_syntax.NodeSpan) -> bool {
+    let mlevel: taut_syntax.AssuranceLevel = ctx.env.modules[ctx.mod_idx.to_u64()].level
+    if mlevel == taut_syntax.AssuranceLevel.L3 && ctx.current_uses.len() == 0u64 {
+        if ctx.in_top_level_let || ctx.current_fn_name.len() > 0u64 {
+            ctx.diag("MissingCapability", sp, "'Ref.${fn_name}' is forbidden in pure L3 functions (uses {})")
+            return false
+        }
+    }
+    true
+}
+
+fn check_ref_new(
+    mut ctx: CheckCtx,
+    args_sr: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+    expected: TypeId,
+) -> TypeId {
+    let _ = check_ref_allowed(mut ctx, "new", sp)
+    if args_sr.len != 1u32 {
+        ctx.diag("ArityMismatch", sp, "Ref.new expects 1 argument (initial value), got ${args_sr.len}")
+        return TY_NEVER
+    }
+    let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+    if a0.kind == 1u8 {
+        ctx.diag("ArityMismatch", a0.span, "Ref.new expects a positional argument")
+    }
+    let elem_hint: TypeId = if expected.raw != NO_TYPE {
+        match ctx.env.pool.kind(expected) {
+            TypeKind.Ref { elem } => elem,
+            _ => TypeId { raw: NO_TYPE },
+        }
+    } else {
+        TypeId { raw: NO_TYPE }
+    }
+    let vty: TypeId = check_expr(mut ctx, a0.value, elem_hint)
+    if elem_hint.raw != NO_TYPE {
+        let _ = ctx.check_assign(elem_hint, vty, a0.span, "Ref.new")
+    }
+    let res_elem: TypeId = if elem_hint.raw != NO_TYPE {
+        merge_regions_into_expected(mut ctx.env.pool, elem_hint, vty)
+    } else {
+        vty
+    }
+    ctx.env.pool.mk_ref(res_elem)
+}
+
+fn check_ref_get(
+    mut ctx: CheckCtx,
+    args_sr: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+) -> TypeId {
+    let _ = check_ref_allowed(mut ctx, "get", sp)
+    if args_sr.len != 1u32 {
+        ctx.diag("ArityMismatch", sp, "Ref.get expects 1 argument (r: Ref(T)), got ${args_sr.len}")
+        return TY_NEVER
+    }
+    let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+    if a0.kind == 1u8 {
+        ctx.diag("ArityMismatch", a0.span, "Ref.get expects a positional argument")
+    }
+    let rty: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+    match ctx.env.pool.kind(rty) {
+        TypeKind.Ref { elem } => elem,
+        _ => {
+            let rs: str = format_type(ctx.env.pool, ctx.env.interner, rty)
+            ctx.diag("TypeMismatch", a0.span, "Ref.get expects Ref(T), got '${rs}'")
+            TY_NEVER
+        },
+    }
+}
+
+fn check_ref_set(
+    mut ctx: CheckCtx,
+    args_sr: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+) -> TypeId {
+    let _ = check_ref_allowed(mut ctx, "set", sp)
+    if args_sr.len != 2u32 {
+        ctx.diag("ArityMismatch", sp, "Ref.set expects 2 arguments (r: Ref(T), val: T), got ${args_sr.len}")
+        return TY_UNIT
+    }
+    let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+    let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
+    if a0.kind == 1u8 || a1.kind == 1u8 {
+        ctx.diag("ArityMismatch", sp, "Ref.set expects 2 positional arguments")
+    }
+    let rty: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+    let elem: TypeId = match ctx.env.pool.kind(rty) {
+        TypeKind.Ref { elem } => elem,
+        _ => {
+            let rs: str = format_type(ctx.env.pool, ctx.env.interner, rty)
+            ctx.diag("TypeMismatch", a0.span, "Ref.set expects Ref(T), got '${rs}'")
+            return TY_UNIT
+        },
+    }
+    let vty: TypeId = check_expr(mut ctx, a1.value, elem)
+    let _ = ctx.check_assign(elem, vty, a1.span, "Ref.set")
+    let r_rs: RegionSetId = ctx.env.pool.union_regions(
+        collect_ty_regions(mut ctx.env.pool, elem),
+        collect_nominal_captured_regions(mut ctx.env.pool, elem),
+    )
+    let v_rs: RegionSetId = ctx.env.pool.union_regions(
+        collect_ty_regions(mut ctx.env.pool, vty),
+        collect_nominal_captured_regions(mut ctx.env.pool, vty),
+    )
+    if v_rs.raw != 0u32 && (r_rs.raw == 0u32 || region_set_has_inner_than(ctx.env.pool, v_rs, r_rs)) {
+        ctx.diag("ScopeEscapeForbidden", sp, "Cannot store value capturing an inner scope region into an outer Ref")
+    }
+    TY_UNIT
+}
+
+fn check_assert_that(
+    mut ctx: CheckCtx,
+    args_sr: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+) -> TypeId {
+    if args_sr.len != 2u32 {
+        ctx.diag("ArityMismatch", sp, "Assert.that expects 2 arguments (cond: Bool, msg: Text), got ${args_sr.len}")
+        return TY_UNIT
+    }
+    let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+    let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
+    if a0.kind == 1u8 || a1.kind == 1u8 {
+        ctx.diag("ArityMismatch", sp, "Assert.that expects 2 positional arguments")
+    }
+    let cty: TypeId = check_expr(mut ctx, a0.value, TY_BOOL)
+    let _ = ctx.check_assign(TY_BOOL, cty, a0.span, "Assert.that")
+    let mty: TypeId = check_expr(mut ctx, a1.value, TY_TEXT)
+    let _ = ctx.check_assign(TY_TEXT, mty, a1.span, "Assert.that")
+    TY_UNIT
 }
 
 fn check_with_layer(
@@ -4835,6 +4986,7 @@ fn ty_contains_any_var_id(pool: TypePool, ty: TypeId, ids: Vec<u32>) -> bool {
             TypeKind.Array { elem } => stack.push(elem.raw),
             TypeKind.ArrayBuilder { elem, .. } => stack.push(elem.raw),
             TypeKind.Task { elem, .. } => stack.push(elem.raw),
+            TypeKind.Ref { elem } => stack.push(elem.raw),
             TypeKind.Secret { inner } => stack.push(inner.raw),
             TypeKind.Tuple { elems } => {
                 let i: u32 = 0u32
@@ -5474,6 +5626,7 @@ fn ty_has_type_var_rec(pool: TypePool, ty: TypeId, mut seen: std.Set<u32>) -> bo
         TypeKind.Array { elem } => ty_has_type_var_rec(pool, elem, mut seen),
         TypeKind.ArrayBuilder { elem, reg: _ } => ty_has_type_var_rec(pool, elem, mut seen),
         TypeKind.Task { elem, reg: _ } => ty_has_type_var_rec(pool, elem, mut seen),
+        TypeKind.Ref { elem } => ty_has_type_var_rec(pool, elem, mut seen),
         TypeKind.Secret { inner } => ty_has_type_var_rec(pool, inner, mut seen),
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
@@ -5539,6 +5692,7 @@ fn collect_quant_var_ids(pool: TypePool, ty: TypeId, mut out: Vec<u32>) {
         TypeKind.Array { elem } => collect_quant_var_ids(pool, elem, mut out),
         TypeKind.ArrayBuilder { elem, reg: _ } => collect_quant_var_ids(pool, elem, mut out),
         TypeKind.Task { elem, reg: _ } => collect_quant_var_ids(pool, elem, mut out),
+        TypeKind.Ref { elem } => collect_quant_var_ids(pool, elem, mut out),
         TypeKind.Secret { inner } => collect_quant_var_ids(pool, inner, mut out),
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
@@ -6283,6 +6437,7 @@ fn ty_contains_builder_def(
         TypeKind.ArrayBuilder { .. } => true,
         TypeKind.Scope { .. } => true,
         TypeKind.Task { .. } => true,
+        TypeKind.Ref { elem } => ty_contains_builder_def(structs, adts, pool, elem, mut seen_defs),
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
             while i < elems.len {
@@ -6378,6 +6533,10 @@ fn replace_implicit_builder_reg_rec(mut ctx: CheckCtx, ty: TypeId, target_reg: u
             let ne: TypeId = replace_implicit_builder_reg_rec(mut ctx, elem, target_reg, mut memo)
             let nr: u32 = if reg == IMPLICIT_PARAM_REGION { target_reg } else { reg }
             if ne.raw == elem.raw && nr == reg { ty } else { ctx.env.pool.mk_task(ne, nr) }
+        },
+        TypeKind.Ref { elem } => {
+            let ne: TypeId = replace_implicit_builder_reg_rec(mut ctx, elem, target_reg, mut memo)
+            if ne.raw == elem.raw { ty } else { ctx.env.pool.mk_ref(ne) }
         },
         TypeKind.Tuple { elems } => {
             let changed: bool = false
@@ -7293,6 +7452,7 @@ fn find_subst_for_var_name(
         TypeKind.Secret { inner } => find_subst_for_var_name(pool, inner, want_name, subst),
         TypeKind.ArrayBuilder { elem, reg: _ } => find_subst_for_var_name(pool, elem, want_name, subst),
         TypeKind.Task { elem, reg: _ } => find_subst_for_var_name(pool, elem, want_name, subst),
+        TypeKind.Ref { elem } => find_subst_for_var_name(pool, elem, want_name, subst),
         TypeKind.Fn { params, ret, fails: _, uses: _, regions: _ } => {
             let i: u32 = 0u32
             while i < params.len {

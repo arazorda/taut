@@ -6,62 +6,97 @@ realm server
 -- Under `tautc test --sim --dpor --shrink`, DPOR interleaves `read` and `write`
 -- on `"inv:sku1"` across both fibers and shrinks the failing schedule.
 simulate "double_reservation_bug" uses { Async } = {
+  let stock = Ref.new(1)
+  let reserved = Ref.new(0)
   with_scope(fn(s) => {
     let f1 = Scope.spawn(s, fn() => {
-      let seen = Scope.step_read("inv:sku1", fn() => 1).await
-      Scope.step_write("inv:sku1", fn() => seen - 1).await
+      let seen = Scope.step_read("inv:sku1", fn() => Ref.get(stock)).await
+      if seen >= 1 {
+        Scope.step_write("inv:sku1", fn() => {
+          Ref.set(stock, seen - 1)
+          Ref.set(reserved, Ref.get(reserved) + 1)
+        }).await
+      }
     })
     let f2 = Scope.spawn(s, fn() => {
-      let seen = Scope.step_read("inv:sku1", fn() => 1).await
-      Scope.step_write("inv:sku1", fn() => seen - 1).await
+      let seen = Scope.step_read("inv:sku1", fn() => Ref.get(stock)).await
+      if seen >= 1 {
+        Scope.step_write("inv:sku1", fn() => {
+          Ref.set(stock, seen - 1)
+          Ref.set(reserved, Ref.get(reserved) + 1)
+        }).await
+      }
     })
-    let r1 = f1.await
-    let r2 = Task.join(f2).await
-    r1 + r2
+    f1.await
+    Task.join(f2).await
   }).await
+  Assert.that(Ref.get(reserved) <= 1, "double reservation detected")
 }
 
 -- Versioned CAS check fixes the double-reservation race across all DPOR schedules.
 simulate "double_reservation_cas_fixed" uses { Async } = {
+  let stock = Ref.new(1)
+  let ver = Ref.new(0)
+  let reserved = Ref.new(0)
   with_scope(fn(s) => {
     let f1 = Scope.spawn(s, fn() => {
-      let snap = Scope.step_read("inv:sku1", fn() => (1, 0)).await
-      Scope.step_write("inv:sku1", fn() => {
-        if snap.0 >= 1 && snap.1 == 0 { 1 } else { 0 }
-      }).await
+      let snap = Scope.step_read("inv:sku1", fn() => (Ref.get(stock), Ref.get(ver))).await
+      if snap.0 >= 1 {
+        Scope.step_write("inv:sku1", fn() => {
+          let cur_s = Ref.get(stock)
+          let cur_v = Ref.get(ver)
+          if cur_v == snap.1 && cur_s >= 1 {
+            Ref.set(stock, cur_s - 1)
+            Ref.set(ver, cur_v + 1)
+            Ref.set(reserved, Ref.get(reserved) + 1)
+          }
+        }).await
+      }
     })
     let f2 = Scope.spawn(s, fn() => {
-      let snap = Scope.step_read("inv:sku1", fn() => (1, 0)).await
-      Scope.step_write("inv:sku1", fn() => {
-        if snap.0 >= 1 && snap.1 == 0 { 1 } else { 0 }
-      }).await
+      let snap = Scope.step_read("inv:sku1", fn() => (Ref.get(stock), Ref.get(ver))).await
+      if snap.0 >= 1 {
+        Scope.step_write("inv:sku1", fn() => {
+          let cur_s = Ref.get(stock)
+          let cur_v = Ref.get(ver)
+          if cur_v == snap.1 && cur_s >= 1 {
+            Ref.set(stock, cur_s - 1)
+            Ref.set(ver, cur_v + 1)
+            Ref.set(reserved, Ref.get(reserved) + 1)
+          }
+        }).await
+      }
     })
-    let r1 = f1.await
-    let r2 = Task.join(f2).await
-    r1 + r2
+    f1.await
+    Task.join(f2).await
   }).await
+  Assert.that(Ref.get(reserved) == 1 && Ref.get(stock) == 0, "cas invariant violated")
 }
 
 -- Cleanup leak without `Scope.on_abort`: under `--faults`, a fault skips release.
 simulate "cleanup_leak_bug" uses { Async } = {
+  let active_locks = Ref.new(0)
   with_scope(fn(s) => {
-    let acquired = 1
-    let _ = Scope.step_write("lock:order1", fn() => acquired).await
-    acquired - 1
+    Ref.set(active_locks, 1)
+    let _ = Scope.step_write("io:pay", fn() => 1).await
+    Ref.set(active_locks, 0)
   }).await
+  Assert.that(Ref.get(active_locks) == 0, "lock leaked")
 }
 
 -- Structured cleanup with `Scope.on_abort` runs LIFO on Fail, Interrupt, and Defect.
 simulate "cleanup_on_abort_fixed" uses { Async } = {
+  let active_locks = Ref.new(0)
   with_scope(fn(s) => {
-    Scope.on_abort(s, fn() => ())
-    let acquired = 1
-    let _ = Scope.step_write("lock:order1", fn() => acquired).await
-    acquired - 1
+    Ref.set(active_locks, 1)
+    Scope.on_abort(s, fn() => Ref.set(active_locks, 0))
+    let _ = Scope.step_write("io:pay", fn() => 1).await
+    Ref.set(active_locks, 0)
   }).await
+  Assert.that(Ref.get(active_locks) == 0, "lock leaked")
 }
 
--- Virtual-clock `Scope.sleep(5000)` + `Scope.timeout(100, ...)` completes in < 5 ms wall time.
+-- Virtual-clock `Scope.sleep(5000)` + `Scope.timeout(100, ...)` completes in < 50 ms wall time.
 simulate "grace_timeout_virtual_clock" uses { Async } = {
   with_scope(fn(s) => {
     Scope.on_abort(s, fn() => ())

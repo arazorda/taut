@@ -252,6 +252,7 @@ fn collect_rigid_var_ids_rec(pool: TypePool, ty: TypeId, mut out: std.Set<u32>, 
         TypeKind.Array { elem } => collect_rigid_var_ids_rec(pool, elem, mut out, mut seen),
         TypeKind.ArrayBuilder { elem, .. } => collect_rigid_var_ids_rec(pool, elem, mut out, mut seen),
         TypeKind.Task { elem, .. } => collect_rigid_var_ids_rec(pool, elem, mut out, mut seen),
+        TypeKind.Ref { elem } => collect_rigid_var_ids_rec(pool, elem, mut out, mut seen),
         TypeKind.Secret { inner } => collect_rigid_var_ids_rec(pool, inner, mut out, mut seen),
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
@@ -351,6 +352,7 @@ fn ty_contains_array_builder_rec(pool: TypePool, t: TypeId, mut seen: std.Set<u3
         TypeKind.ArrayBuilder { .. } => true,
         TypeKind.Scope { .. } => true,
         TypeKind.Task { .. } => true,
+        TypeKind.Ref { elem } => ty_contains_array_builder_rec(pool, elem, mut seen),
         TypeKind.Array { elem } => ty_contains_array_builder_rec(pool, elem, mut seen),
         TypeKind.Secret { inner } => ty_contains_array_builder_rec(pool, inner, mut seen),
         TypeKind.Tuple { elems } => {
@@ -419,6 +421,7 @@ fn ty_contains_raw_array_builder_rec(pool: TypePool, t: TypeId, mut seen: std.Se
         TypeKind.ArrayBuilder { .. } => true,
         TypeKind.Scope { .. } => true,
         TypeKind.Task { .. } => true,
+        TypeKind.Ref { elem } => ty_contains_raw_array_builder_rec(pool, elem, mut seen),
         TypeKind.Array { elem } => ty_contains_raw_array_builder_rec(pool, elem, mut seen),
         TypeKind.Secret { inner } => ty_contains_raw_array_builder_rec(pool, inner, mut seen),
         TypeKind.Tuple { elems } => {
@@ -551,6 +554,10 @@ fn CheckCtx.resolve_infer_deep_memo(mut ctx: CheckCtx, t: TypeId, depth: u32, mu
         TypeKind.Task { elem, reg } => {
             let e2: TypeId = ctx.resolve_infer_deep_memo(elem, depth + 1u32, mut memo)
             if e2.raw == elem.raw { t } else { ctx.env.pool.mk_task(e2, reg) }
+        },
+        TypeKind.Ref { elem } => {
+            let e2: TypeId = ctx.resolve_infer_deep_memo(elem, depth + 1u32, mut memo)
+            if e2.raw == elem.raw { t } else { ctx.env.pool.mk_ref(e2) }
         },
         TypeKind.Secret { inner } => {
             let i2: TypeId = ctx.resolve_infer_deep_memo(inner, depth + 1u32, mut memo)
@@ -751,6 +758,12 @@ fn CheckCtx.sync_fn_infer_vars(
         TypeKind.Array { elem: ee } => {
             match ka {
                 TypeKind.Array { elem: ae } => return ctx.sync_fn_infer_vars(ee, ae, sp, reason, mut seen),
+                _ => return true,
+            }
+        },
+        TypeKind.Ref { elem: ee } => {
+            match ka {
+                TypeKind.Ref { elem: ae } => return ctx.sync_fn_infer_vars(ee, ae, sp, reason, mut seen),
                 _ => return true,
             }
         },
@@ -1235,6 +1248,25 @@ fn CheckCtx.check_assign_memo(
                     let ok: bool = ctx.check_assign_memo(eff_ee, eff_ae, sp, reason, mut seen)
                     let _ = merge_regions_into_expected(mut ctx.env.pool, expected, actual)
                     return ok
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    // Enforce `Ref(T)` strict invariance (`Ref(Usd~)` cannot be assigned to `Ref(Usd)`).
+    match ke {
+        TypeKind.Ref { elem: ee } => {
+            match ka {
+                TypeKind.Ref { elem: ae } => {
+                    if type_eq_strict(ctx.env.pool, ee, ae) {
+                        let _ = merge_regions_into_expected(mut ctx.env.pool, expected, actual)
+                        return true
+                    }
+                    let es: str = format_type(ctx.env.pool, ctx.env.interner, expected)
+                    let as_s: str = format_type(ctx.env.pool, ctx.env.interner, actual)
+                    ctx.diag("TypeMismatch", sp, "Ref type parameter is invariant: expected '${es}', got '${as_s}'")
+                    return false
                 },
                 _ => {},
             }
@@ -2465,6 +2497,15 @@ fn fn_slot_compatible_memo(
                 _ => { res = false; decided = true },
             }
         },
+        TypeKind.Ref { elem: ee } => {
+            match ka {
+                TypeKind.Ref { elem: ae } => {
+                    res = fn_slot_compatible_memo(env, pool, ee, ae, false, true, mut memo)
+                    decided = true
+                },
+                _ => { res = false; decided = true },
+            }
+        },
         TypeKind.Tuple { elems: ee } => {
             match ka {
                 TypeKind.Tuple { elems: ae } => {
@@ -2754,6 +2795,7 @@ fn variance_discover_ty(
         TypeKind.Array { elem } => variance_discover_ty(env, elem, mut entries, mut key_to_idx, mut seen_tys),
         TypeKind.ArrayBuilder { elem, reg: _ } => variance_discover_ty(env, elem, mut entries, mut key_to_idx, mut seen_tys),
         TypeKind.Task { elem, reg: _ } => variance_discover_ty(env, elem, mut entries, mut key_to_idx, mut seen_tys),
+        TypeKind.Ref { elem } => variance_discover_ty(env, elem, mut entries, mut key_to_idx, mut seen_tys),
         TypeKind.Secret { inner } => variance_discover_ty(env, inner, mut entries, mut key_to_idx, mut seen_tys),
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
@@ -2832,6 +2874,7 @@ fn variance_walk_fp(
         TypeKind.Array { elem } => variance_walk_fp(env, elem, polarity, entry_idx, mut entries, key_to_idx, mut changed),
         TypeKind.ArrayBuilder { elem, reg: _ } => variance_walk_fp(env, elem, 3u8, entry_idx, mut entries, key_to_idx, mut changed),
         TypeKind.Task { elem, reg: _ } => variance_walk_fp(env, elem, polarity, entry_idx, mut entries, key_to_idx, mut changed),
+        TypeKind.Ref { elem } => variance_walk_fp(env, elem, 3u8, entry_idx, mut entries, key_to_idx, mut changed),
         TypeKind.Secret { inner } => variance_walk_fp(env, inner, polarity, entry_idx, mut entries, key_to_idx, mut changed),
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
@@ -2950,6 +2993,7 @@ fn ty_has_var_id(pool: TypePool, ty: TypeId, var_id: u32, mut seen: std.Set<u32>
         TypeKind.Array { elem } => ty_has_var_id(pool, elem, var_id, mut seen),
         TypeKind.ArrayBuilder { elem, reg: _ } => ty_has_var_id(pool, elem, var_id, mut seen),
         TypeKind.Task { elem, reg: _ } => ty_has_var_id(pool, elem, var_id, mut seen),
+        TypeKind.Ref { elem } => ty_has_var_id(pool, elem, var_id, mut seen),
         TypeKind.Secret { inner } => ty_has_var_id(pool, inner, var_id, mut seen),
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
@@ -3016,6 +3060,7 @@ fn ty_contains_fn_var(
     match env.pool.kind(ty) {
         TypeKind.TypeVar { id, is_infer: _ } => in_fn && id == var_id,
         TypeKind.Array { elem } => ty_contains_fn_var(env, elem, var_id, in_fn, mut seen_defs),
+        TypeKind.Ref { elem } => ty_contains_fn_var(env, elem, var_id, in_fn, mut seen_defs),
         TypeKind.Secret { inner } => ty_contains_fn_var(env, inner, var_id, in_fn, mut seen_defs),
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
@@ -3316,6 +3361,7 @@ fn collect_fn_rigid_vars(
         TypeKind.Array { elem } => collect_fn_rigid_vars(pool, elem, mut names, mut ids),
         TypeKind.ArrayBuilder { elem, reg: _ } => collect_fn_rigid_vars(pool, elem, mut names, mut ids),
         TypeKind.Task { elem, reg: _ } => collect_fn_rigid_vars(pool, elem, mut names, mut ids),
+        TypeKind.Ref { elem } => collect_fn_rigid_vars(pool, elem, mut names, mut ids),
         TypeKind.Secret { inner } => collect_fn_rigid_vars(pool, inner, mut names, mut ids),
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
@@ -3366,6 +3412,7 @@ fn bind_var_bounds_from_ty(
         TypeKind.Array { elem } => bind_var_bounds_from_ty(pool, elem, want_name, bits, mut where_bounds),
         TypeKind.ArrayBuilder { elem, reg: _ } => bind_var_bounds_from_ty(pool, elem, want_name, bits, mut where_bounds),
         TypeKind.Task { elem, reg: _ } => bind_var_bounds_from_ty(pool, elem, want_name, bits, mut where_bounds),
+        TypeKind.Ref { elem } => bind_var_bounds_from_ty(pool, elem, want_name, bits, mut where_bounds),
         TypeKind.Record { fields } => {
             let i: u32 = 0u32
             while i < fields.len {
