@@ -143,7 +143,7 @@ struct ReachState {
     // Internal visited guards for non-DefId entities and TypeId DAGs
     visited_machines: std.Set<u32>,
     visited_assumes: std.Set<u32>,
-    visited_type_ids: std.Set<u32>,
+    visited_type_ids: std.Set<u64>,
 
     // Lexical local-variable stack for AST expression walking
     local_stack: Vec<str>,
@@ -968,11 +968,15 @@ fn resolve_and_visit_path(mut st: ReachState, env: view TypeEnv, mod_idx: u32, s
 // --- TypePool `TypeId` walking (memoized, cycle-safe) ---
 
 @inline(never)
-fn walk_type_id(mut st: ReachState, env: view TypeEnv, ty: TypeId) {
-    if ty.raw == NO_TYPE || st.visited_type_ids.contains(ty.raw) {
+fn walk_type_id(mut st: ReachState, env: view TypeEnv, mod_idx: u32, ty: TypeId) {
+    if ty.raw == NO_TYPE {
         return
     }
-    let _ = st.visited_type_ids.insert(ty.raw)
+    let visit_key: u64 = (mod_idx.to_u64() << 32u64) | ty.raw.to_u64()
+    if st.visited_type_ids.contains(visit_key) {
+        return
+    }
+    let _ = st.visited_type_ids.insert(visit_key)
     match env.pool.kind(ty) {
         TypeKind.Domain { def, .. } => {
             enqueue_domain_by_def(mut st, env, def)
@@ -981,7 +985,7 @@ fn walk_type_id(mut st: ReachState, env: view TypeEnv, ty: TypeId) {
             enqueue_opaque_by_def(mut st, env, def)
             let i: u32 = 0u32
             while i < args.len {
-                walk_type_id(mut st, env, env.pool.id_at(args, i))
+                walk_type_id(mut st, env, mod_idx, env.pool.id_at(args, i))
                 i = i + 1u32
             }
         },
@@ -989,7 +993,7 @@ fn walk_type_id(mut st: ReachState, env: view TypeEnv, ty: TypeId) {
             enqueue_struct_by_def(mut st, env, def)
             let i: u32 = 0u32
             while i < args.len {
-                walk_type_id(mut st, env, env.pool.id_at(args, i))
+                walk_type_id(mut st, env, mod_idx, env.pool.id_at(args, i))
                 i = i + 1u32
             }
         },
@@ -997,7 +1001,7 @@ fn walk_type_id(mut st: ReachState, env: view TypeEnv, ty: TypeId) {
             enqueue_adt_by_def(mut st, env, def)
             let i: u32 = 0u32
             while i < args.len {
-                walk_type_id(mut st, env, env.pool.id_at(args, i))
+                walk_type_id(mut st, env, mod_idx, env.pool.id_at(args, i))
                 i = i + 1u32
             }
         },
@@ -1007,7 +1011,7 @@ fn walk_type_id(mut st: ReachState, env: view TypeEnv, ty: TypeId) {
         TypeKind.ErrorSet { errs } => {
             let i: u32 = 0u32
             while i < errs.len {
-                walk_type_id(mut st, env, env.pool.id_at(errs, i))
+                walk_type_id(mut st, env, mod_idx, env.pool.id_at(errs, i))
                 i = i + 1u32
             }
         },
@@ -1015,55 +1019,52 @@ fn walk_type_id(mut st: ReachState, env: view TypeEnv, ty: TypeId) {
         | TypeKind.ArrayBuilder { elem, .. }
         | TypeKind.Task { elem, .. }
         | TypeKind.Ref { elem } => {
-            walk_type_id(mut st, env, elem)
+            walk_type_id(mut st, env, mod_idx, elem)
         },
         TypeKind.View { msg, .. } => {
-            walk_type_id(mut st, env, msg)
+            walk_type_id(mut st, env, mod_idx, msg)
         },
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
             while i < elems.len {
-                walk_type_id(mut st, env, env.pool.id_at(elems, i))
+                walk_type_id(mut st, env, mod_idx, env.pool.id_at(elems, i))
                 i = i + 1u32
             }
         },
         TypeKind.Record { fields } => {
             let i: u32 = 0u32
             while i < fields.len {
-                walk_type_id(mut st, env, env.pool.field_at(fields, i).ty)
+                walk_type_id(mut st, env, mod_idx, env.pool.field_at(fields, i).ty)
                 i = i + 1u32
             }
         },
         TypeKind.Fn { params, ret, fails, uses, .. } => {
             let pi: u32 = 0u32
             while pi < params.len {
-                walk_type_id(mut st, env, env.pool.id_at(params, pi))
+                walk_type_id(mut st, env, mod_idx, env.pool.id_at(params, pi))
                 pi = pi + 1u32
             }
-            walk_type_id(mut st, env, ret)
+            walk_type_id(mut st, env, mod_idx, ret)
             let fi: u32 = 0u32
             while fi < fails.len {
-                walk_type_id(mut st, env, env.pool.id_at(fails, fi))
+                walk_type_id(mut st, env, mod_idx, env.pool.id_at(fails, fi))
                 fi = fi + 1u32
             }
             let ui: u32 = 0u32
             while ui < uses.len {
                 let sym_raw: u32 = env.pool.u32_at(uses, ui)
                 let uname: view str = env.interner.resolve(taut_base.Sym { raw: sym_raw })
-                match st.cap_by_qname.get_view_str(uname) {
-                    Option.Some(cidx_v) => enqueue_cap(mut st, env, cidx_v.to_owned()),
-                    Option.None => {},
-                }
+                resolve_and_enqueue_cap(mut st, env, mod_idx, uname)
                 ui = ui + 1u32
             }
         },
         TypeKind.Secret { inner } => {
-            walk_type_id(mut st, env, inner)
+            walk_type_id(mut st, env, mod_idx, inner)
         },
         TypeKind.Schema { inner, rd, re } => {
-            walk_type_id(mut st, env, inner)
-            walk_type_id(mut st, env, rd)
-            walk_type_id(mut st, env, re)
+            walk_type_id(mut st, env, mod_idx, inner)
+            walk_type_id(mut st, env, mod_idx, rd)
+            walk_type_id(mut st, env, mod_idx, re)
         },
         _ => {},
     }
@@ -1528,10 +1529,10 @@ fn process_fn(mut st: ReachState, env: view TypeEnv, asts: [taut_syntax.Ast], fn
 
     let pi: u64 = 0u64
     while pi < f.param_types.len() {
-        walk_type_id(mut st, env, f.param_types[pi])
+        walk_type_id(mut st, env, mod_idx, f.param_types[pi])
         pi = pi + 1u64
     }
-    walk_type_id(mut st, env, f.ret_type)
+    walk_type_id(mut st, env, mod_idx, f.ret_type)
     let fi: u64 = 0u64
     while fi < f.fails_defs.len() {
         enqueue_error_by_def(mut st, env, f.fails_defs[fi])
@@ -1627,7 +1628,7 @@ fn process_let(mut st: ReachState, env: view TypeEnv, asts: [taut_syntax.Ast], l
     let l: view LetInfo = env.lets[let_idx.to_u64()]
     let mod_idx: u32 = l.mod_idx
     if l.has_ty {
-        walk_type_id(mut st, env, l.ty)
+        walk_type_id(mut st, env, mod_idx, l.ty)
     }
     let ast_i: u32 = st.mod_to_ast[mod_idx.to_u64()]
     if ast_i == REACH_NO_IDX || ast_i.to_u64() >= asts.len() { return }
@@ -1657,10 +1658,10 @@ fn process_view(mut st: ReachState, env: view TypeEnv, asts: [taut_syntax.Ast], 
     let mod_idx: u32 = v.mod_idx
     let pi: u64 = 0u64
     while pi < v.param_types.len() {
-        walk_type_id(mut st, env, v.param_types[pi])
+        walk_type_id(mut st, env, mod_idx, v.param_types[pi])
         pi = pi + 1u64
     }
-    walk_type_id(mut st, env, v.msg_ty)
+    walk_type_id(mut st, env, mod_idx, v.msg_ty)
     let ast_i: u32 = st.mod_to_ast[mod_idx.to_u64()]
     if ast_i == REACH_NO_IDX || ast_i.to_u64() >= asts.len() { return }
     let ast: view taut_syntax.Ast = asts[ast_i.to_u64()]
@@ -1699,10 +1700,10 @@ fn process_fcomp(mut st: ReachState, env: view TypeEnv, asts: [taut_syntax.Ast],
     let mod_idx: u32 = fc.mod_idx
     let pi: u64 = 0u64
     while pi < fc.param_types.len() {
-        walk_type_id(mut st, env, fc.param_types[pi])
+        walk_type_id(mut st, env, mod_idx, fc.param_types[pi])
         pi = pi + 1u64
     }
-    walk_type_id(mut st, env, fc.msg_ty)
+    walk_type_id(mut st, env, mod_idx, fc.msg_ty)
     let ast_i: u32 = st.mod_to_ast[mod_idx.to_u64()]
     if ast_i == REACH_NO_IDX || ast_i.to_u64() >= asts.len() { return }
     let ast: view taut_syntax.Ast = asts[ast_i.to_u64()]
@@ -1723,9 +1724,9 @@ fn process_fcomp(mut st: ReachState, env: view TypeEnv, asts: [taut_syntax.Ast],
 fn process_machine(mut st: ReachState, env: view TypeEnv, asts: [taut_syntax.Ast], mc_idx: u32) {
     let mc: view MachineInfo = env.machines[mc_idx.to_u64()]
     let mod_idx: u32 = mc.mod_idx
-    walk_type_id(mut st, env, mc.state_ty)
-    walk_type_id(mut st, env, mc.msg_ty)
-    walk_type_id(mut st, env, mc.cmd_ty)
+    walk_type_id(mut st, env, mod_idx, mc.state_ty)
+    walk_type_id(mut st, env, mod_idx, mc.msg_ty)
+    walk_type_id(mut st, env, mod_idx, mc.cmd_ty)
     let ast_i: u32 = st.mod_to_ast[mod_idx.to_u64()]
     if ast_i == REACH_NO_IDX || ast_i.to_u64() >= asts.len() { return }
     let ast: view taut_syntax.Ast = asts[ast_i.to_u64()]
@@ -1786,10 +1787,10 @@ fn process_cap(mut st: ReachState, env: view TypeEnv, cap_idx: u32) {
         let op: view CapOpInfo = c.ops[oi]
         let pi: u64 = 0u64
         while pi < op.param_types.len() {
-            walk_type_id(mut st, env, op.param_types[pi])
+            walk_type_id(mut st, env, mod_idx, op.param_types[pi])
             pi = pi + 1u64
         }
-        walk_type_id(mut st, env, op.ret_type)
+        walk_type_id(mut st, env, mod_idx, op.ret_type)
         let fi: u64 = 0u64
         while fi < op.fails_defs.len() {
             enqueue_error_by_def(mut st, env, op.fails_defs[fi])
@@ -1807,7 +1808,7 @@ fn process_cap(mut st: ReachState, env: view TypeEnv, cap_idx: u32) {
 fn process_domain(mut st: ReachState, env: view TypeEnv, asts: [taut_syntax.Ast], dom_idx: u32) {
     let d: view DomainInfo = env.domains[dom_idx.to_u64()]
     let mod_idx: u32 = d.mod_idx
-    walk_type_id(mut st, env, d.base_ty)
+    walk_type_id(mut st, env, mod_idx, d.base_ty)
     let ast_i: u32 = st.mod_to_ast[mod_idx.to_u64()]
     if ast_i == REACH_NO_IDX || ast_i.to_u64() >= asts.len() { return }
     let ast: view taut_syntax.Ast = asts[ast_i.to_u64()]
@@ -1834,7 +1835,7 @@ fn process_opaque(mut st: ReachState, env: view TypeEnv, asts: [taut_syntax.Ast]
     let o: view OpaqueInfo = env.opaques[op_idx.to_u64()]
     let mod_idx: u32 = o.mod_idx
     if !o.is_foreign {
-        walk_type_id(mut st, env, o.base_ty)
+        walk_type_id(mut st, env, mod_idx, o.base_ty)
     }
     let ast_i: u32 = st.mod_to_ast[mod_idx.to_u64()]
     if ast_i == REACH_NO_IDX || ast_i.to_u64() >= asts.len() { return }
@@ -1861,7 +1862,7 @@ fn process_struct(mut st: ReachState, env: view TypeEnv, asts: [taut_syntax.Ast]
     let mod_idx: u32 = s.mod_idx
     let fi: u64 = 0u64
     while fi < s.field_types.len() {
-        walk_type_id(mut st, env, s.field_types[fi])
+        walk_type_id(mut st, env, mod_idx, s.field_types[fi])
         fi = fi + 1u64
     }
     let ast_i: u32 = st.mod_to_ast[mod_idx.to_u64()]
@@ -1895,12 +1896,12 @@ fn process_adt(mut st: ReachState, env: view TypeEnv, asts: [taut_syntax.Ast], a
         let v: view VariantInfo = a.variants[vi]
         let ti: u64 = 0u64
         while ti < v.tuple_types.len() {
-            walk_type_id(mut st, env, v.tuple_types[ti])
+            walk_type_id(mut st, env, mod_idx, v.tuple_types[ti])
             ti = ti + 1u64
         }
         let fi: u64 = 0u64
         while fi < v.field_types.len() {
-            walk_type_id(mut st, env, v.field_types[fi])
+            walk_type_id(mut st, env, mod_idx, v.field_types[fi])
             fi = fi + 1u64
         }
         vi = vi + 1u64
@@ -1937,17 +1938,18 @@ fn process_adt(mut st: ReachState, env: view TypeEnv, asts: [taut_syntax.Ast], a
 
 fn process_error(mut st: ReachState, env: view TypeEnv, err_idx: u32) {
     let e: view ErrorInfo = env.errors[err_idx.to_u64()]
+    let mod_idx: u32 = e.mod_idx
     let vi: u64 = 0u64
     while vi < e.variants.len() {
         let v: view VariantInfo = e.variants[vi]
         let ti: u64 = 0u64
         while ti < v.tuple_types.len() {
-            walk_type_id(mut st, env, v.tuple_types[ti])
+            walk_type_id(mut st, env, mod_idx, v.tuple_types[ti])
             ti = ti + 1u64
         }
         let fi: u64 = 0u64
         while fi < v.field_types.len() {
-            walk_type_id(mut st, env, v.field_types[fi])
+            walk_type_id(mut st, env, mod_idx, v.field_types[fi])
             fi = fi + 1u64
         }
         vi = vi + 1u64
@@ -2189,7 +2191,10 @@ fn let_type_has_runtime_invariant(env: view TypeEnv, l: view LetInfo) -> bool {
     match env.pool.kind(l.ty) {
         TypeKind.Domain { def, .. } => {
             match env.domain_by_def.get_view(def.raw) {
-                Option.Some(di) => env.domains[di.to_u64()].invariants_desc.len() > 0u64,
+                Option.Some(di) => {
+                    let d: view DomainInfo = env.domains[di.to_u64()]
+                    d.invariants_desc.len() > 0u64 || d.min_str.len() > 0u64 || d.max_str.len() > 0u64
+                },
                 Option.None => false,
             }
         },
