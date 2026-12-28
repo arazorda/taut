@@ -197,6 +197,7 @@ pub fn get(_ m: Map(k, v), _ key: k) -> Opt.Option(v) = Opt.Option.None
 pub fn insert(_ m: Map(k, v), _ key: k, _ value: v) -> Map(k, v) = m
 pub fn remove(_ m: Map(k, v), _ key: k) -> Map(k, v) = m
 pub fn filter(_ m: Map(k, v), _ p: fn(k, v) -> Bool) -> Map(k, v) = m
+pub fn map_values(_ m: Map(k, v), _ f: fn(v) -> w) -> Map(k, w) = Empty
 `;
 
 const STD_SET = `module Std.Set
@@ -631,6 +632,24 @@ pub fn attack_map_size_false(m: Map.Map(Int, Int), k: Int, v: Int) -> Map.Map(In
 pub fn attack_map_filter_div0(m: Map.Map(Int, Int)) -> Map.Map(Int, Int)
 = Map.filter(m, fn(k, v) => 100 / v > 0)
 
+pub fn attack_map_values_domain(m: Map.Map(Int, Positive)) -> Map.Map(Int, Positive)
+= Map.map_values(m, fn(v) => v - 1000)
+
+pub fn attack_map_values_zero_exploit(m: Map.Map(Int, Positive), k: Int) -> Bool
+  requires Map.contains(m, k)
+  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
+= {
+  let m2: Map.Map(Int, Positive) = Map.map_values(m, fn(v) => v - v)
+  match Map.get(m2, k) {
+    Opt.Option.None => true,
+    Opt.Option.Some(v) => v > 0,
+  }
+}
+
+pub fn map_values_pos_ok(m: Map.Map(Int, Positive)) -> Map.Map(Int, Positive)
+  ensures match outcome { Ok(out) => Map.size(out) == Map.size(m), Fail(_) => false }
+= Map.map_values(m, fn(v) => if v < 1000 { v + 1 } else { v })
+
 -- Symmetric Core.Set(k)
 @complete
 pub fn set_order_det(k1: Int, k2: Int) -> Set.Set(Int)
@@ -661,7 +680,7 @@ pub fn attack_set_size_false(s: Set.Set(Int), k: Int) -> Set.Set(Int)
 `,
       );
       const j = verifyProject(bin, proj, ["--ci"]);
-      for (const mOk of ["map_insert_get_hit_miss", "map_insert_remove_size", "map_canonical_empty_order", "map_pos_guarded_inv_ok"]) {
+      for (const mOk of ["map_insert_get_hit_miss", "map_insert_remove_size", "map_canonical_empty_order", "map_pos_guarded_inv_ok", "map_values_pos_ok"]) {
         const f = findFn(j, "App.MapSet", mOk);
         check(
           f.status === "ProvedModulo" && f.assumedDeps.includes("tcb:map-ops"),
@@ -686,6 +705,8 @@ pub fn attack_set_size_false(s: Set.Set(Int), k: Int) -> Set.Set(Int)
         "attack_empty_pos_false",
         "attack_map_size_false",
         "attack_map_filter_div0",
+        "attack_map_values_domain",
+        "attack_map_values_zero_exploit",
         "attack_set_size_false",
       ]) {
         const f = findFn(j, "App.MapSet", refFn);
