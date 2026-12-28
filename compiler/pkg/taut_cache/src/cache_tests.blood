@@ -123,7 +123,7 @@ test "cache_seven_fingerprint_invariance_rules" {
 }
 
 test "cache_gate3_version_and_fails_uses_id_pool_exports" {
-    assert COMPILER_CACHE_VERSION == "tautc-phase4-c145"
+    assert COMPILER_CACHE_VERSION == "tautc-phase5a-c146"
     let s1 = "module M\nlevel L1\nrealm server\npub cap Db in realm server\npub cap Net in realm server\npub error E = | X\npub error F = | Y\npub export fn g(n: Int) -> Int fails E uses { Db } = { n }\n"
     let s2 = "module M\nlevel L1\nrealm server\npub cap Db in realm server\npub cap Net in realm server\npub error E = | X\npub error F = | Y\npub export fn g(n: Int) -> Int fails F uses { Db } = { n }\n"
     let s3 = "module M\nlevel L1\nrealm server\npub cap Db in realm server\npub cap Net in realm server\npub error E = | X\npub error F = | Y\npub export fn g(n: Int) -> Int fails E uses { Net } = { n }\n"
@@ -494,4 +494,61 @@ test "phase4: opt_mode and erasure_hash produce distinct codegen fingerprints" {
     assert !digest_eq(cg_none, cg_vopt_1)
     assert !digest_eq(cg_opt, cg_vopt_1)
     assert !digest_eq(cg_vopt_1, cg_vopt_2)
+}
+
+test "phase 5A.1: sourcemap toggle cache isolation, stale map pruning, and package.json exports" {
+    provide { std.sys.Host } {
+        let td = try { std.r#test.TempDir.with_prefix("taut_cache_5a1_")? } catch { _ => { assert false; return } }
+        let base: str = td.path().clone()
+        let src_dir: str = "${base}/app/src/App"
+        let out_dir: str = "${base}/app/dist"
+        let cache_dir: str = "${base}/app/.taut-cache"
+        let _ = try { std.sys.Fs.make_dir_all(src_dir)? } catch { _ => { assert false; return } }
+        let m_src: [u8] = "module App.Math\nlevel L1\nrealm shared\npub export fn dbl(x: Int) -> Int = x * 2\n"
+        let _ = try { std.sys.Fs.write_atomic("${src_dir}/Math.tt", m_src)? } catch { _ => { assert false; return } }
+
+        // 1. Build with emit_sourcemap=true + emit_pkg_json=true -> .mjs.map + package.json present
+        let r1 = try { build_project_incremental_ex("${base}/app", out_dir, cache_dir, true, false, taut_js.JsOptConfig.none(), "", true, true)? } catch { _ => { assert false; return } }
+        assert r1.ok
+        assert (try { std.sys.Fs.exists("${out_dir}/App.Math.mjs.map")? } catch { _ => false })
+        assert (try { std.sys.Fs.exists("${out_dir}/_internal/App.Math.mjs.map")? } catch { _ => false })
+        let js1: str = try { std.sys.Fs.read_text("${out_dir}/App.Math.mjs")? } catch { _ => "" }
+        assert js1.contains("//# sourceMappingURL=App.Math.mjs.map")
+        let pkg: str = try { std.sys.Fs.read_text("${out_dir}/package.json")? } catch { _ => "" }
+        assert pkg.contains("\"type\": \"module\"")
+        assert pkg.contains("\"sideEffects\": false")
+        assert pkg.contains("\"./App.Math\"")
+        assert pkg.contains("\"types\": \"./App.Math.d.mts\"")
+        assert pkg.contains("\"import\": \"./App.Math.mjs\"")
+        assert !pkg.contains("_internal")
+        assert !pkg.contains("_runtime")
+
+        // 2. Plant a handwritten .mjs.map alongside generated maps, toggle emit_sourcemap=false:
+        //    generated maps MUST be pruned, sourceMappingURL MUST disappear, handwritten map MUST stay!
+        let hw_map: [u8] = "{\"version\":3,\"sources\":[\"hand.ts\"],\"names\":[],\"mappings\":\"AAAA\"}\n"
+        let _ = try { std.sys.Fs.write_atomic("${out_dir}/Hand.mjs.map", hw_map)? } catch { _ => { assert false; return } }
+        let r2 = try { build_project_incremental_ex("${base}/app", out_dir, cache_dir, true, false, taut_js.JsOptConfig.none(), "", false, true)? } catch { _ => { assert false; return } }
+        assert r2.ok
+        assert r2.cache_misses == 1u32
+        assert !(try { std.sys.Fs.exists("${out_dir}/App.Math.mjs.map")? } catch { _ => true })
+        assert !(try { std.sys.Fs.exists("${out_dir}/_internal/App.Math.mjs.map")? } catch { _ => true })
+        assert (try { std.sys.Fs.exists("${out_dir}/Hand.mjs.map")? } catch { _ => false })
+        let js2: str = try { std.sys.Fs.read_text("${out_dir}/App.Math.mjs")? } catch { _ => "" }
+        assert !js2.contains("sourceMappingURL")
+
+        // 3. Warm rebuild with emit_sourcemap=false is a cache hit!
+        let r3 = try { build_project_incremental_ex("${base}/app", out_dir, cache_dir, true, false, taut_js.JsOptConfig.none(), "", false, true)? } catch { _ => { assert false; return } }
+        assert r3.ok
+        assert r3.cache_hits == 1u32
+        assert r3.cache_misses == 0u32
+
+        // 4. Toggle emit_sourcemap=true again -> maps & sourceMappingURL restored!
+        let r4 = try { build_project_incremental_ex("${base}/app", out_dir, cache_dir, true, false, taut_js.JsOptConfig.none(), "", true, true)? } catch { _ => { assert false; return } }
+        assert r4.ok
+        assert (try { std.sys.Fs.exists("${out_dir}/App.Math.mjs.map")? } catch { _ => false })
+        assert (try { std.sys.Fs.exists("${out_dir}/_internal/App.Math.mjs.map")? } catch { _ => false })
+        let js4: str = try { std.sys.Fs.read_text("${out_dir}/App.Math.mjs")? } catch { _ => "" }
+        assert js4.contains("//# sourceMappingURL=App.Math.mjs.map")
+        let _ = try { td.close()? } catch { _ => () }
+    }
 }

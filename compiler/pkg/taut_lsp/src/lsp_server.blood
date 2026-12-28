@@ -1,0 +1,1631 @@
+namespace taut_lsp
+
+// Phase 5A (Milestone 5A.2) — Native Language Server Protocol (LSP 3.17) engine for `tautc lsp`.
+//
+// Strictly non-blocking & read-only on `.taut-cache/*.tmi`: NEVER spawns Z3 during hover,
+// completion, definition, or codeLens. Exposes both:
+//   - `pub fn run_lsp_stdio() -> u8 needs { std.sys.Host } fails { std.sys.IoError }`
+//   - `pub fn handle_lsp_message(mut state: LspState, msg_json: view str) -> LspHandleResult`
+//     for direct in-process unit/ASan/UBSan testing without pipes.
+
+pub struct LspState {
+    pub root_path: str,
+    pub open_docs: std.Map<str, str>,
+    pub open_uris: Vec<str>,
+    pub shutdown_requested: bool,
+}
+
+pub fn LspState.new() -> LspState {
+    LspState {
+        root_path: "",
+        open_docs: std.Map.new(),
+        open_uris: Vec.new(),
+        shutdown_requested: false,
+    }
+}
+
+pub struct LspHandleResult {
+    pub messages: Vec<str>,
+    pub should_exit: bool,
+    pub exit_code: u8,
+}
+
+fn empty_result() -> LspHandleResult {
+    LspHandleResult { messages: Vec.new(), should_exit: false, exit_code: 0u8 }
+}
+
+// -----------------------------------------------------------------------------
+// URI <-> Filesystem path helpers (RFC 8089 `file://` + percent-encoding)
+// -----------------------------------------------------------------------------
+
+fn lsp_hex_val(ch: u8) -> Option<u8> {
+    if ch >= 48u8 && ch <= 57u8 { return .Some(ch - 48u8) }
+    if ch >= 65u8 && ch <= 70u8 { return .Some(ch - 55u8) }
+    if ch >= 97u8 && ch <= 102u8 { return .Some(ch - 87u8) }
+    .None
+}
+
+pub fn uri_to_path(uri: view str) -> str {
+    let raw: view str = if uri.starts_with("file://") {
+        let rest: view str = uri[7u64..]
+        // Strip optional `localhost` authority: `file://localhost/foo` -> `/foo`.
+        if rest.starts_with("localhost/") {
+            rest[9u64..]
+        } else {
+            rest
+        }
+    } else {
+        uri
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let b: [u8] = raw
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        if b[i] == 37u8 && i + 2u64 < n {
+            match lsp_hex_val(b[i + 1u64]) {
+                .Some(hi) => match lsp_hex_val(b[i + 2u64]) {
+                    .Some(lo) => {
+                        out.push_byte((hi << 4u8) | lo)
+                        i = i + 3u64
+                        continue
+                    }
+                    .None => {},
+                },
+                .None => {},
+            }
+        }
+        out.push_byte(b[i])
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => raw.to_owned() }
+}
+
+fn is_uri_unreserved(ch: u8) -> bool {
+    (ch >= 65u8 && ch <= 90u8)
+        || (ch >= 97u8 && ch <= 122u8)
+        || (ch >= 48u8 && ch <= 57u8)
+        || ch == 45u8 || ch == 95u8 || ch == 46u8 || ch == 126u8
+        || ch == 47u8 || ch == 58u8
+}
+
+pub fn path_to_uri(path: view str) -> str {
+    if path.starts_with("file://") { return path.to_owned() }
+    let hex: [u8] = "0123456789ABCDEF"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len() + 12u64)
+    out.push_str("file://")
+    if !path.starts_with("/") {
+        out.push_byte(47u8)
+    }
+    let b: [u8] = path
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch: u8 = b[i]
+        if is_uri_unreserved(ch) {
+            out.push_byte(ch)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex[((ch >> 4u8) & 0xfu8).to_u64()])
+            out.push_byte(hex[(ch & 0xfu8).to_u64()])
+        }
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "file://${path}" }
+}
+
+fn strip_trailing_slash(p: view str) -> str {
+    if p.len() > 1u64 && p.ends_with("/") {
+        p[0u64..(p.len() - 1u64)].clone()
+    } else {
+        p.to_owned()
+    }
+}
+
+fn make_rel_path(root: view str, full: view str) -> str {
+    if root.len() > 0u64 {
+        let r: str = strip_trailing_slash(root)
+        if full.starts_with("${r}/") {
+            return full[(r.len() + 1u64)..].clone()
+        }
+    }
+    // Single-file fallback (no `root_path`): normalize `.../src/Foo.tt` -> `src/Foo.tt`
+    // so `taut_typecheck` does not emit a spurious `ModulePathMismatch`.
+    let b: [u8] = full
+    let n: u64 = b.len()
+    let i: u64 = n
+    let last_src: Option<u64> = .None
+    while i >= 5u64 {
+        i = i - 1u64
+        if i + 5u64 <= n
+            && b[i] == 47u8 && b[i + 1u64] == 115u8 && b[i + 2u64] == 114u8
+            && b[i + 3u64] == 99u8 && b[i + 4u64] == 47u8
+        {
+            last_src = .Some(i + 1u64)
+            break
+        }
+    }
+    match last_src {
+        .Some(pos) => full[pos..].clone(),
+        .None => full.to_owned(),
+    }
+}
+
+fn join_root_path(root: view str, rel: view str) -> str {
+    if root.len() == 0u64 || rel.starts_with("/") {
+        rel.to_owned()
+    } else {
+        let r: str = strip_trailing_slash(root)
+        "${r}/${rel}"
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Document lines, cursor word extraction, and 0-indexed LSP ranges
+// -----------------------------------------------------------------------------
+
+fn clamp_u32_sub1(v: u32) -> u32 {
+    if v > 0u32 { v - 1u32 } else { 0u32 }
+}
+
+fn doc_end_pos(text: view str) -> (u32, u32) {
+    let b: [u8] = text
+    let line: u32 = 0u32
+    let col: u32 = 0u32
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 10u8 {
+            line = line + 1u32
+            col = 0u32
+        } else {
+            col = col + 1u32
+        }
+        i = i + 1u64
+    }
+    (line, col)
+}
+
+fn fmt_lsp_range(sl: u32, sc: u32, el: u32, ec: u32) -> str {
+    "{\"start\":{\"line\":${sl},\"character\":${sc}},\"end\":{\"line\":${el},\"character\":${ec}}}"
+}
+
+fn fmt_span_range(sp: view taut_syntax.NodeSpan) -> str {
+    let sl: u32 = clamp_u32_sub1(sp.line)
+    let sc: u32 = clamp_u32_sub1(sp.col)
+    let el: u32 = if sp.end_line > 0u32 { sp.end_line - 1u32 } else { sl }
+    let ec: u32 = if sp.end_col > 0u32 { sp.end_col - 1u32 } else { sc + 1u32 }
+    if el < sl || (el == sl && ec <= sc) {
+        fmt_lsp_range(sl, sc, sl, sc + 1u32)
+    } else {
+        fmt_lsp_range(sl, sc, el, ec)
+    }
+}
+
+fn line_slice_at(text: view str, target_line: u32) -> str {
+    let b: [u8] = text
+    let cur: u32 = 0u32
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i <= n {
+        if i == n || b[i] == 10u8 {
+            if cur == target_line {
+                let end: u64 = if i > start && b[i - 1u64] == 13u8 { i - 1u64 } else { i }
+                return try { std.text.from_utf8_slice(b[start..end])? } catch { std.Malformed { .. } => "" }
+            }
+            cur = cur + 1u32
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    ""
+}
+
+fn is_ident_byte(ch: u8) -> bool {
+    (ch >= 65u8 && ch <= 90u8)
+        || (ch >= 97u8 && ch <= 122u8)
+        || (ch >= 48u8 && ch <= 57u8)
+        || ch == 95u8
+}
+
+/// Extracts `(qualifier, sym)` around `(line, ch)` (0-indexed).
+/// For `Billing.Ledger.transfer` with cursor on `transfer`, returns `("Billing.Ledger", "transfer")`.
+/// For `transfer`, returns `("", "transfer")`.
+fn word_at_cursor(text: view str, line: u32, ch: u32) -> (str, str) {
+    let ln: str = line_slice_at(text, line)
+    let b: [u8] = ln
+    let n: u64 = b.len()
+    if n == 0u64 { return ("", "") }
+    let pos: u64 = ch.to_u64()
+    if pos > n { pos = n }
+    if pos == n && pos > 0u64 { pos = pos - 1u64 }
+    if !is_ident_byte(b[pos]) && pos > 0u64 && is_ident_byte(b[pos - 1u64]) {
+        pos = pos - 1u64
+    }
+    if !is_ident_byte(b[pos]) {
+        return ("", "")
+    }
+    let s: u64 = pos
+    while s > 0u64 && is_ident_byte(b[s - 1u64]) {
+        s = s - 1u64
+    }
+    let e: u64 = pos
+    while e < n && is_ident_byte(b[e]) {
+        e = e + 1u64
+    }
+    let sym: str = try { std.text.from_utf8_slice(b[s..e])? } catch { std.Malformed { .. } => "" }
+    // Collect optional dotted prefix immediately preceding `s`.
+    let q_start: u64 = s
+    if q_start > 0u64 && b[q_start - 1u64] == 46u8 {
+        let k: u64 = q_start - 1u64
+        while k > 0u64 && (is_ident_byte(b[k - 1u64]) || b[k - 1u64] == 46u8) {
+            k = k - 1u64
+        }
+        let q: str = try { std.text.from_utf8_slice(b[k..(q_start - 1u64)])? } catch { std.Malformed { .. } => "" }
+        return (q, sym)
+    }
+    ("", sym)
+}
+
+/// Extracts qualifier immediately before a trailing `.` for dot-trigger completion.
+/// e.g. `Array.` with cursor after `.` -> `Some("Array")`; `Billing.Ledger.` -> `Some("Billing.Ledger")`.
+fn dot_prefix_before_cursor(text: view str, line: u32, ch: u32) -> Option<str> {
+    let ln: str = line_slice_at(text, line)
+    let b: [u8] = ln
+    let pos: u64 = ch.to_u64()
+    if pos > b.len() { pos = b.len() }
+    // Allow cursor right after `.` or mid-identifier after `.`.
+    let k: u64 = pos
+    while k > 0u64 && is_ident_byte(b[k - 1u64]) {
+        k = k - 1u64
+    }
+    if k == 0u64 || b[k - 1u64] != 46u8 {
+        return .None
+    }
+    let end: u64 = k - 1u64
+    let start: u64 = end
+    while start > 0u64 && (is_ident_byte(b[start - 1u64]) || b[start - 1u64] == 46u8) {
+        start = start - 1u64
+    }
+    if start >= end { return .None }
+    let q: str = try { std.text.from_utf8_slice(b[start..end])? } catch { std.Malformed { .. } => return .None }
+    .Some(q)
+}
+
+// -----------------------------------------------------------------------------
+// Project snapshot merging open overlays + on-disk `.tt` files
+// -----------------------------------------------------------------------------
+
+struct LspSnapshot {
+    rel_paths: Vec<str>,
+    full_paths: Vec<str>,
+    uris: Vec<str>,
+    contents: Vec<str>,
+}
+
+fn build_workspace_snapshot(state: view LspState, focus_uri: view str) -> LspSnapshot needs { std.sys.Fs } {
+    let rel_paths: Vec<str> = Vec.new()
+    let full_paths: Vec<str> = Vec.new()
+    let uris: Vec<str> = Vec.new()
+    let contents: Vec<str> = Vec.new()
+    let seen_paths: std.Set<str> = std.Set.new()
+
+    // 1. Open in-memory overlays take precedence over disk.
+    let oi: u64 = 0u64
+    while oi < state.open_uris.len() {
+        let u: view str = state.open_uris[oi]
+        match state.open_docs.get_view(u.to_owned()) {
+            .Some(txt) => {
+                let fp: str = uri_to_path(u)
+                let rp: str = make_rel_path(state.root_path, fp)
+                let _ = seen_paths.insert(fp.clone())
+                rel_paths.push(rp)
+                full_paths.push(fp)
+                uris.push(u.to_owned())
+                contents.push(txt.to_owned())
+            }
+            .None => {},
+        }
+        oi = oi + 1u64
+    }
+
+    // 2. Load remaining on-disk `.tt` files under `root_path` (if set).
+    if state.root_path.len() > 0u64 {
+        let disk_files: Vec<str> = try {
+            taut_core.collect_tt_files(state.root_path)?
+        } catch {
+            std.sys.IoError { .. } => Vec.new(),
+        }
+        let di: u64 = 0u64
+        while di < disk_files.len() {
+            let rel: view str = disk_files[di]
+            let fp: str = join_root_path(state.root_path, rel)
+            if !seen_paths.contains(fp.clone()) {
+                let txt_opt: Option<str> = try {
+                    .Some(std.sys.Fs.read_text(fp.clone())?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                    std.Malformed { .. } => .None,
+                }
+                match txt_opt {
+                    .Some(txt) => {
+                        let _ = seen_paths.insert(fp.clone())
+                        rel_paths.push(rel.to_owned())
+                        full_paths.push(fp.clone())
+                        uris.push(path_to_uri(fp))
+                        contents.push(txt)
+                    }
+                    .None => {},
+                }
+            }
+            di = di + 1u64
+        }
+    }
+
+    // 3. Ensure `focus_uri` is present if opened/queried on disk.
+    if focus_uri.len() > 0u64 && !seen_paths.contains(uri_to_path(focus_uri)) {
+        let fp: str = uri_to_path(focus_uri)
+        let txt_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(fp.clone())?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        match txt_opt {
+            .Some(txt) => {
+                rel_paths.push(make_rel_path(state.root_path, fp))
+                full_paths.push(fp)
+                uris.push(focus_uri.to_owned())
+                contents.push(txt)
+            }
+            .None => {},
+        }
+    }
+
+    LspSnapshot { rel_paths, full_paths, uris, contents }
+}
+
+fn find_uri_idx(snap: view LspSnapshot, uri: view str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < snap.uris.len() {
+        if snap.uris[i] == uri { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn get_doc_text(state: view LspState, uri: view str) -> Option<str> needs { std.sys.Fs } {
+    match state.open_docs.get_view(uri.to_owned()) {
+        .Some(t) => return .Some(t.to_owned()),
+        .None => {},
+    }
+    let fp: str = uri_to_path(uri)
+    try {
+        .Some(std.sys.Fs.read_text(fp)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Read-only `.tmi` FP7 proof evidence badge lookup (NEVER spawns Z3!)
+// -----------------------------------------------------------------------------
+
+fn evidence_tag_label(tag: u8, bare_proved: bool) -> str {
+    if tag == taut_cache.EVIDENCE_PROVED {
+        if bare_proved { "Proved (bare)" } else { "Proved" }
+    } else if tag == taut_cache.EVIDENCE_PROVED_MODULO {
+        "ProvedModulo"
+    } else if tag == taut_cache.EVIDENCE_REFUTED {
+        "Refuted"
+    } else if tag == taut_cache.EVIDENCE_UNKNOWN {
+        "Unknown"
+    } else if tag == taut_cache.EVIDENCE_VACUOUS {
+        "Vacuous"
+    } else if tag == taut_cache.EVIDENCE_UNDERDETERMINED {
+        "Underdetermined"
+    } else if tag == taut_cache.EVIDENCE_RESOURCE_LIMIT {
+        "ResourceLimit"
+    } else {
+        "Unchecked"
+    }
+}
+
+fn try_read_module_tmi(root_path: view str, mod_name: view str) -> Option<taut_cache.TmiEntry> needs { std.sys.Fs } {
+    if root_path.len() == 0u64 || mod_name.len() == 0u64 { return .None }
+    let r: str = strip_trailing_slash(root_path)
+    let fname: str = taut_cache.cache_file_name(mod_name)
+    let path: str = "${r}/.taut-cache/${fname}"
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    taut_cache.decode_tmi(raw.view_of())
+}
+
+fn tmi_badge_for_fn(root_path: view str, mod_name: view str, fn_name: view str) -> str needs { std.sys.Fs } {
+    match try_read_module_tmi(root_path, mod_name) {
+        .Some(tmi) => {
+            let qn: str = "${mod_name}.${fn_name}"
+            let is_bare: bool = false
+            let i: u64 = 0u64
+            while i < tmi.bare_proved_fns.len() {
+                if tmi.bare_proved_fns[i] == qn || tmi.bare_proved_fns[i] == fn_name {
+                    is_bare = true
+                    break
+                }
+                i = i + 1u64
+            }
+            evidence_tag_label(tmi.evidence_tag, is_bare)
+        }
+        .None => "Unchecked",
+    }
+}
+
+fn tmi_badge_for_mod(root_path: view str, mod_name: view str) -> str needs { std.sys.Fs } {
+    match try_read_module_tmi(root_path, mod_name) {
+        .Some(tmi) => evidence_tag_label(tmi.evidence_tag, false),
+        .None => "Unchecked",
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Diagnostics publishing
+// -----------------------------------------------------------------------------
+
+fn fmt_diag_json(line1: u32, col1: u32, severity: u32, code: view str, msg: view str) -> str {
+    let sl: u32 = clamp_u32_sub1(line1)
+    let sc: u32 = clamp_u32_sub1(col1)
+    let range: str = fmt_lsp_range(sl, sc, sl, sc + 1u32)
+    let cj: str = json_str(code)
+    let mj: str = json_str(msg)
+    "{\"range\":${range},\"severity\":${severity},\"code\":${cj},\"source\":\"tautc\",\"message\":${mj}}"
+}
+
+fn publish_empty_diags(uri: view str) -> str {
+    let uj: str = json_str(uri)
+    make_jsonrpc_notification("textDocument/publishDiagnostics", "{\"uri\":${uj},\"diagnostics\":[]}")
+}
+
+fn collect_diagnostics_notifs(state: view LspState, focus_uri: view str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    let snap: LspSnapshot = build_workspace_snapshot(state, focus_uri)
+    if snap.rel_paths.len() == 0u64 {
+        if focus_uri.len() > 0u64 {
+            out.push(publish_empty_diags(focus_uri))
+        }
+        return out
+    }
+
+    // Per-URI diagnostic arrays.
+    let diag_lists: Vec<Vec<str>> = Vec.new()
+    let has_parse_err: Vec<bool> = Vec.new()
+    let i: u64 = 0u64
+    while i < snap.uris.len() {
+        diag_lists.push(Vec.new())
+        has_parse_err.push(false)
+        i = i + 1u64
+    }
+
+    // 1. Parse each file independently to collect syntax errors + lints accurately.
+    let i2: u64 = 0u64
+    while i2 < snap.contents.len() {
+        let parsed: Option<taut_syntax.Ast> = try {
+            .Some(taut_syntax.parse_module(snap.contents[i2], true)?)
+        } catch {
+            sd => {
+                has_parse_err[i2] = true
+                let code_s: str = taut_syntax.SyntaxCode.as_str(sd.code)
+                let msg_s: str = match sd.hint {
+                    .Some(h) => "${sd.message} (${h})",
+                    .None => sd.message.clone(),
+                }
+                diag_lists[i2].push(fmt_diag_json(sd.line, sd.col, 1u32, code_s, msg_s))
+                .None
+            }
+        }
+        match parsed {
+            .Some(ast) => {
+                let li: u64 = 0u64
+                while li < ast.lints.len() {
+                    let l: view taut_syntax.SyntaxDiag = ast.lints[li]
+                    let code_s: str = taut_syntax.SyntaxCode.as_str(l.code)
+                    diag_lists[i2].push(fmt_diag_json(l.line, l.col, 2u32, code_s, l.message))
+                    li = li + 1u64
+                }
+            }
+            .None => {},
+        }
+        i2 = i2 + 1u64
+    }
+
+    // 2. Run full multi-module typecheck across all syntactically valid files (even those with lint warnings).
+    let tc_rels: Vec<str> = Vec.new()
+    let tc_srcs: Vec<str> = Vec.new()
+    let tc_orig: Vec<u64> = Vec.new()
+    let i3: u64 = 0u64
+    while i3 < snap.contents.len() {
+        if !has_parse_err[i3] {
+            tc_rels.push(snap.rel_paths[i3].clone())
+            tc_srcs.push(snap.contents[i3].clone())
+            tc_orig.push(i3)
+        }
+        i3 = i3 + 1u64
+    }
+    if tc_rels.len() > 0u64 {
+        let tc_res: taut_typecheck.TypecheckResult = taut_typecheck.check_files(tc_rels.clone(), tc_srcs)
+        let di: u64 = 0u64
+        while di < tc_res.env.diagnostics.len() {
+            let d: view taut_typecheck.DeclDiag = tc_res.env.diagnostics[di]
+            let target_idx: u64 = if tc_orig.len() > 0u64 { tc_orig[0u64] } else { 0u64 }
+            let ti: u64 = 0u64
+            while ti < tc_rels.len() {
+                if tc_rels[ti] == d.file {
+                    target_idx = tc_orig[ti]
+                    break
+                }
+                ti = ti + 1u64
+            }
+            diag_lists[target_idx].push(fmt_diag_json(d.line, d.col, 1u32, d.code, d.message))
+            di = di + 1u64
+        }
+    }
+
+    // Emit `publishDiagnostics` for the focused URI (and all open URIs so cross-file fixes clear!).
+    let ui: u64 = 0u64
+    while ui < snap.uris.len() {
+        let u: view str = snap.uris[ui]
+        let is_focus: bool = u == focus_uri
+        let is_open: bool = state.open_docs.contains(u.to_owned())
+        if is_focus || is_open {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            b.push_str("{\"uri\":")
+            push_json_str(mut b, u)
+            b.push_str(",\"diagnostics\":[")
+            let k: u64 = 0u64
+            while k < diag_lists[ui].len() {
+                if k > 0u64 { b.push_byte(44u8) }
+                b.push_str(diag_lists[ui][k])
+                k = k + 1u64
+            }
+            b.push_str("]}")
+            let params_s: str = try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "{\"uri\":\"\",\"diagnostics\":[]}" }
+            out.push(make_jsonrpc_notification("textDocument/publishDiagnostics", params_s))
+        }
+        ui = ui + 1u64
+    }
+    out
+}
+
+// -----------------------------------------------------------------------------
+// AST signature formatting helpers (for Hover, DocumentSymbol, Completion)
+// -----------------------------------------------------------------------------
+
+fn last_seg_str(s: view str) -> view str {
+    let i: u64 = s.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if s.byte(i) == 46u8 {
+            return s[(i + 1u64)..]
+        }
+    }
+    s
+}
+
+fn fmt_fn_mod(m: taut_syntax.FnModifier) -> view str {
+    match m {
+        taut_syntax.FnModifier.Fn => "fn",
+        taut_syntax.FnModifier.Remote => "remote fn",
+        taut_syntax.FnModifier.Spec => "spec fn",
+        taut_syntax.FnModifier.Proof => "proof fn",
+        taut_syntax.FnModifier.ProofLaw => "proof law",
+    }
+}
+
+fn format_ast_ty_brief(ast: view taut_syntax.Ast, ty_id: u32) -> str {
+    if ty_id == taut_syntax.NO_ID { return "_" }
+    match ast.types[ty_id.to_u64()].kind {
+        taut_syntax.TypeKind.Named { path, args } => {
+            let nm: str = taut_syntax.Ast.path_str(ast, path)
+            if args.len == 0u32 { return nm }
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            b.push_str(nm)
+            b.push_byte(40u8)
+            let i: u32 = 0u32
+            while i < args.len {
+                if i > 0u32 { b.push_str(", ") }
+                let a = ast.type_args[(args.start + i).to_u64()]
+                if a.is_int {
+                    b.push_str(a.int_raw)
+                } else {
+                    b.push_str(format_ast_ty_brief(ast, a.ty))
+                }
+                i = i + 1u32
+            }
+            b.push_byte(41u8)
+            try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => nm }
+        }
+        taut_syntax.TypeKind.Tuple { elems } => {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            b.push_byte(40u8)
+            let i: u32 = 0u32
+            while i < elems.len {
+                if i > 0u32 { b.push_str(", ") }
+                b.push_str(format_ast_ty_brief(ast, ast.id_pool[(elems.start + i).to_u64()]))
+                i = i + 1u32
+            }
+            b.push_byte(41u8)
+            try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "(...)" }
+        }
+        taut_syntax.TypeKind.Record { fields } => {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            b.push_str("{ ")
+            let i: u32 = 0u32
+            while i < fields.len {
+                if i > 0u32 { b.push_str(", ") }
+                let f = ast.field_decls[(fields.start + i).to_u64()]
+                b.push_str(ast.idents[f.name.to_u64()].name)
+                b.push_str(": ")
+                b.push_str(format_ast_ty_brief(ast, f.ty))
+                i = i + 1u32
+            }
+            b.push_str(" }")
+            try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "{ ... }" }
+        }
+        taut_syntax.TypeKind.FnTy { params, ret, .. } => {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            b.push_str("fn(")
+            let i: u32 = 0u32
+            while i < params.len {
+                if i > 0u32 { b.push_str(", ") }
+                b.push_str(format_ast_ty_brief(ast, ast.id_pool[(params.start + i).to_u64()]))
+                i = i + 1u32
+            }
+            b.push_str(") -> ")
+            b.push_str(format_ast_ty_brief(ast, ret))
+            try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "fn(...) -> ..." }
+        }
+        taut_syntax.TypeKind.Var { name } => ast.idents[name.to_u64()].name.clone(),
+    }
+}
+
+fn format_fn_signature(ast: view taut_syntax.Ast, f: view taut_syntax.FnDecl) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    if f.is_pub { b.push_str("pub ") }
+    if f.is_export { b.push_str("export ") }
+    b.push_str(fmt_fn_mod(f.modifier))
+    b.push_byte(32u8)
+    b.push_str(ast.idents[f.name.to_u64()].name)
+    b.push_byte(40u8)
+    let i: u32 = 0u32
+    while i < f.params.len {
+        if i > 0u32 { b.push_str(", ") }
+        let p = ast.fn_params[(f.params.start + i).to_u64()]
+        if p.positional { b.push_str("_ ") }
+        b.push_str(ast.idents[p.name.to_u64()].name)
+        if p.ty != taut_syntax.NO_ID {
+            b.push_str(": ")
+            b.push_str(format_ast_ty_brief(ast, p.ty))
+        }
+        i = i + 1u32
+    }
+    b.push_byte(41u8)
+    if f.ret_type != taut_syntax.NO_ID {
+        b.push_str(" -> ")
+        b.push_str(format_ast_ty_brief(ast, f.ret_type))
+    }
+    if f.fails.len > 0u32 {
+        b.push_str(" fails ")
+        if f.fails_set { b.push_byte(123u8) }
+        let fi: u32 = 0u32
+        while fi < f.fails.len {
+            if fi > 0u32 { b.push_str(", ") }
+            b.push_str(taut_syntax.Ast.path_str(ast, ast.id_pool[(f.fails.start + fi).to_u64()]))
+            fi = fi + 1u32
+        }
+        if f.fails_set { b.push_byte(125u8) }
+    }
+    if f.has_uses {
+        b.push_str(" uses {")
+        let ui: u32 = 0u32
+        while ui < f.uses.len {
+            if ui > 0u32 { b.push_str(", ") }
+            b.push_str(taut_syntax.Ast.path_str(ast, ast.id_pool[(f.uses.start + ui).to_u64()]))
+            ui = ui + 1u32
+        }
+        b.push_byte(125u8)
+    }
+    try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "fn" }
+}
+
+fn decl_name_and_span(ast: view taut_syntax.Ast, d: view taut_syntax.TopDecl) -> (str, taut_syntax.NodeSpan, u32) {
+    // Returns (name, span, LSP SymbolKind)
+    // LSP SymbolKind: 5=Class(Struct), 6=Method(View), 10=Enum(Adt/Error), 12=Function, 13=Variable(Let), 14=Constant(Cap), 23=Struct, 26=TypeParameter(Domain/Opaque)
+    match d {
+        taut_syntax.TopDecl.Fn(f) => (ast.idents[f.name.to_u64()].name.clone(), f.span, 12u32),
+        taut_syntax.TopDecl.View(v) => (ast.idents[v.name.to_u64()].name.clone(), v.span, 6u32),
+        taut_syntax.TopDecl.Machine(m) => (ast.idents[m.name.to_u64()].name.clone(), m.span, 5u32),
+        taut_syntax.TopDecl.Struct(s) => (ast.idents[s.name.to_u64()].name.clone(), s.span, 23u32),
+        taut_syntax.TopDecl.Adt(a) => (ast.idents[a.name.to_u64()].name.clone(), a.span, 10u32),
+        taut_syntax.TopDecl.Error(e) => (ast.idents[e.name.to_u64()].name.clone(), e.span, 10u32),
+        taut_syntax.TopDecl.Domain(dm) => (ast.idents[dm.name.to_u64()].name.clone(), dm.span, 26u32),
+        taut_syntax.TopDecl.Opaque(op) => (ast.idents[op.name.to_u64()].name.clone(), op.span, 26u32),
+        taut_syntax.TopDecl.Let(l) => (ast.idents[l.name.to_u64()].name.clone(), l.span, 13u32),
+        taut_syntax.TopDecl.Cap(c) => (ast.idents[c.name.to_u64()].name.clone(), c.span, 14u32),
+        taut_syntax.TopDecl.Layer(ly) => (ast.idents[ly.name.to_u64()].name.clone(), ly.span, 5u32),
+        taut_syntax.TopDecl.Assume(a) => (ast.idents[a.name.to_u64()].name.clone(), a.span, 12u32),
+        taut_syntax.TopDecl.ForeignFn(ff) => {
+            let p: str = taut_syntax.Ast.path_str(ast, ff.target)
+            (last_seg_str(p).to_owned(), ff.span, 12u32)
+        }
+        taut_syntax.TopDecl.ForeignNpm(fnm) => (ast.idents[fnm.binding.to_u64()].name.clone(), fnm.span, 2u32),
+        taut_syntax.TopDecl.ForeignComponent(fc) => (ast.idents[fc.name.to_u64()].name.clone(), fc.span, 5u32),
+        taut_syntax.TopDecl.Test(t) => ("test \"${t.name}\"", t.span, 12u32),
+        taut_syntax.TopDecl.Simulate(s) => ("simulate \"${s.name}\"", s.span, 12u32),
+    }
+}
+
+fn decl_is_pub(d: view taut_syntax.TopDecl) -> bool {
+    match d {
+        taut_syntax.TopDecl.Fn(f) => f.is_pub,
+        taut_syntax.TopDecl.View(v) => v.is_pub,
+        taut_syntax.TopDecl.Machine(m) => m.is_pub,
+        taut_syntax.TopDecl.Struct(s) => s.is_pub,
+        taut_syntax.TopDecl.Adt(a) => a.is_pub,
+        taut_syntax.TopDecl.Error(e) => e.is_pub,
+        taut_syntax.TopDecl.Domain(dm) => dm.is_pub,
+        taut_syntax.TopDecl.Opaque(op) => op.is_pub,
+        taut_syntax.TopDecl.Let(l) => l.is_pub,
+        taut_syntax.TopDecl.Cap(c) => c.is_pub,
+        taut_syntax.TopDecl.Layer(ly) => ly.is_pub,
+        taut_syntax.TopDecl.Assume(a) => a.is_pub,
+        taut_syntax.TopDecl.ForeignFn(ff) => ff.is_pub,
+        taut_syntax.TopDecl.ForeignComponent(fc) => fc.is_pub,
+        _ => false,
+    }
+}
+
+fn format_decl_hover_md(
+    root_path: view str,
+    ast: view taut_syntax.Ast,
+    d: view taut_syntax.TopDecl,
+) -> str needs { std.sys.Fs } {
+    let mname: str = taut_syntax.Ast.path_str(ast, ast.header.name)
+    let lvl: str = taut_syntax.AssuranceLevel.as_str(ast.header.level)
+    let realm: str = if ast.header.has_realm { taut_syntax.Realm.as_str(ast.header.realm) } else { "shared" }
+    let (nm, _, _) = decl_name_and_span(ast, d)
+    let sig: str = match d {
+        taut_syntax.TopDecl.Fn(f) => format_fn_signature(ast, f),
+        taut_syntax.TopDecl.View(v) => {
+            let p_str: str = if v.is_pub { "pub " } else { "" }
+            "${p_str}view ${nm}(...) -> ${format_ast_ty_brief(ast, v.ret_type)}"
+        }
+        taut_syntax.TopDecl.Domain(dm) => {
+            let p_str: str = if dm.is_pub { "pub " } else { "" }
+            "${p_str}domain ${nm} = ${format_ast_ty_brief(ast, dm.base_type)}"
+        }
+        taut_syntax.TopDecl.Opaque(op) => {
+            let p_str: str = if op.is_pub { "pub " } else { "" }
+            if op.is_foreign {
+                "${p_str}opaque type ${nm} (foreign)"
+            } else {
+                "${p_str}opaque type ${nm} = ${format_ast_ty_brief(ast, op.base_type)}"
+            }
+        }
+        taut_syntax.TopDecl.Struct(s) => {
+            let p_str: str = if s.is_pub { "pub " } else { "" }
+            "${p_str}struct ${nm} (${s.fields.len} fields)"
+        }
+        taut_syntax.TopDecl.Adt(a) => {
+            let p_str: str = if a.is_pub { "pub " } else { "" }
+            "${p_str}type ${nm} (${a.variants.len} variants)"
+        }
+        taut_syntax.TopDecl.Error(e) => {
+            let p_str: str = if e.is_pub { "pub " } else { "" }
+            "${p_str}error ${nm} (${e.variants.len} variants)"
+        }
+        taut_syntax.TopDecl.Let(l) => {
+            let p_str: str = if l.is_pub { "pub " } else { "" }
+            if l.ty != taut_syntax.NO_ID {
+                "${p_str}let ${nm}: ${format_ast_ty_brief(ast, l.ty)}"
+            } else {
+                "${p_str}let ${nm}"
+            }
+        }
+        taut_syntax.TopDecl.Machine(m) => {
+            let p_str: str = if m.is_pub { "pub " } else { "" }
+            "${p_str}machine ${nm}"
+        }
+        taut_syntax.TopDecl.Cap(c) => {
+            let p_str: str = if c.is_pub { "pub " } else { "" }
+            "${p_str}cap ${nm}"
+        }
+        taut_syntax.TopDecl.Layer(ly) => {
+            let p_str: str = if ly.is_pub { "pub " } else { "" }
+            "${p_str}layer ${nm}"
+        }
+        taut_syntax.TopDecl.ForeignFn(ff) => {
+            let p_str: str = if ff.is_pub { "pub " } else { "" }
+            "${p_str}foreign fn ${taut_syntax.Ast.path_str(ast, ff.target)}"
+        }
+        _ => nm.clone(),
+    }
+    let badge: str = match d {
+        taut_syntax.TopDecl.Fn(f) => tmi_badge_for_fn(root_path, mname, ast.idents[f.name.to_u64()].name),
+        _ => tmi_badge_for_mod(root_path, mname),
+    }
+    let extra: str = match d {
+        taut_syntax.TopDecl.Fn(f) => {
+            let parts: Vec<str> = Vec.new()
+            if f.req_clauses.len > 0u32 { parts.push("requires: ${f.req_clauses.len}") }
+            if f.ens_clauses.len > 0u32 { parts.push("ensures: ${f.ens_clauses.len}") }
+            if parts.len() > 0u64 { "\n\nContracts: ${std.text.join(parts, ", ")}" } else { "" }
+        }
+        taut_syntax.TopDecl.Domain(dm) => {
+            if dm.invariants.len > 0u32 { "\n\nInvariants: ${dm.invariants.len}" } else { "" }
+        }
+        taut_syntax.TopDecl.Opaque(op) => {
+            if op.invariants.len > 0u32 { "\n\nInvariants: ${op.invariants.len}" } else { "" }
+        }
+        taut_syntax.TopDecl.Struct(s) => {
+            if s.invariants.len > 0u32 { "\n\nInvariants: ${s.invariants.len}" } else { "" }
+        }
+        _ => "",
+    }
+    "```taut\n${sig}\n```\n\nModule: `${mname}` · `${lvl}` · `realm ${realm}` · Evidence: **${badge}**${extra}"
+}
+
+// -----------------------------------------------------------------------------
+// Symbol resolution across snapshot (local + imported cross-module)
+// -----------------------------------------------------------------------------
+
+struct ResolvedDecl {
+    uri: str,
+    ast_idx: u64,
+    decl_idx: u64,
+}
+
+fn parse_snapshot_asts(snap: view LspSnapshot) -> Vec<Option<taut_syntax.Ast>> {
+    let out: Vec<Option<taut_syntax.Ast>> = Vec.new()
+    let i: u64 = 0u64
+    while i < snap.contents.len() {
+        let a: Option<taut_syntax.Ast> = try {
+            .Some(taut_syntax.parse_module(snap.contents[i], false)?)
+        } catch {
+            taut_syntax.SyntaxDiag { .. } => .None,
+        }
+        out.push(a)
+        i = i + 1u64
+    }
+    out
+}
+
+fn find_decl_in_ast(ast: view taut_syntax.Ast, sym: view str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < ast.decls.len() {
+        let (nm, _, _) = decl_name_and_span(ast, ast.decls[i])
+        if nm == sym { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn mod_matches_qualifier(cur_ast: view taut_syntax.Ast, target_mod: view str, qual: view str) -> bool {
+    if target_mod == qual { return true }
+    let i: u64 = 0u64
+    while i < cur_ast.imports.len() {
+        let imp: str = taut_syntax.Ast.path_str(cur_ast, cur_ast.imports[i].path)
+        if imp == target_mod && (imp == qual || last_seg_str(imp) == qual) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn resolve_symbol(
+    snap: view LspSnapshot,
+    asts: view Vec<Option<taut_syntax.Ast>>,
+    cur_idx: u64,
+    qual: view str,
+    sym: view str,
+) -> Option<ResolvedDecl> {
+    if sym.len() == 0u64 { return .None }
+    let cur_ast_opt: view Option<taut_syntax.Ast> = asts[cur_idx]
+    if qual.len() == 0u64 {
+        // 1. Check current document.
+        match cur_ast_opt {
+            .Some(cur_ast) => {
+                match find_decl_in_ast(cur_ast, sym) {
+                    .Some(di) => return .Some(ResolvedDecl { uri: snap.uris[cur_idx].clone(), ast_idx: cur_idx, decl_idx: di }),
+                    .None => {},
+                }
+                // 2. Check imported modules for bare symbol.
+                let ii: u64 = 0u64
+                while ii < cur_ast.imports.len() {
+                    let imp: str = taut_syntax.Ast.path_str(cur_ast, cur_ast.imports[ii].path)
+                    let ai: u64 = 0u64
+                    while ai < asts.len() {
+                        match asts[ai] {
+                            .Some(a) => {
+                                if taut_syntax.Ast.path_str(a, a.header.name) == imp {
+                                    match find_decl_in_ast(a, sym) {
+                                        .Some(di) => return .Some(ResolvedDecl { uri: snap.uris[ai].clone(), ast_idx: ai, decl_idx: di }),
+                                        .None => {},
+                                    }
+                                }
+                            }
+                            .None => {},
+                        }
+                        ai = ai + 1u64
+                    }
+                    ii = ii + 1u64
+                }
+            }
+            .None => {},
+        }
+        return .None
+    }
+    // Qualified `qual.sym`.
+    match cur_ast_opt {
+        .Some(cur_ast) => {
+            let cur_mod: str = taut_syntax.Ast.path_str(cur_ast, cur_ast.header.name)
+            if cur_mod == qual || last_seg_str(cur_mod) == qual {
+                match find_decl_in_ast(cur_ast, sym) {
+                    .Some(di) => return .Some(ResolvedDecl { uri: snap.uris[cur_idx].clone(), ast_idx: cur_idx, decl_idx: di }),
+                    .None => {},
+                }
+            }
+            let ai: u64 = 0u64
+            while ai < asts.len() {
+                match asts[ai] {
+                    .Some(a) => {
+                        let am: str = taut_syntax.Ast.path_str(a, a.header.name)
+                        if mod_matches_qualifier(cur_ast, am, qual) {
+                            match find_decl_in_ast(a, sym) {
+                                .Some(di) => return .Some(ResolvedDecl { uri: snap.uris[ai].clone(), ast_idx: ai, decl_idx: di }),
+                                .None => {},
+                            }
+                        }
+                    }
+                    .None => {},
+                }
+                ai = ai + 1u64
+            }
+        }
+        .None => {},
+    }
+    .None
+}
+
+// -----------------------------------------------------------------------------
+// Individual LSP Request Handlers
+// -----------------------------------------------------------------------------
+
+fn handle_initialize(mut state: LspState, doc: view JsonDoc, id_raw: view str) -> str {
+    match json_get(doc, doc.root, "params") {
+        .Some(params) => {
+            let root_set: bool = false
+            match json_get(doc, params, "rootUri") {
+                .Some(ru) => match json_as_str(doc, ru) {
+                    .Some(s) => {
+                        if s.len() > 0u64 {
+                            state.root_path = strip_trailing_slash(uri_to_path(s))
+                            root_set = true
+                        }
+                    }
+                    .None => {},
+                },
+                .None => {},
+            }
+            if !root_set {
+                match json_get(doc, params, "rootPath") {
+                    .Some(rp) => match json_as_str(doc, rp) {
+                        .Some(s) => {
+                            if s.len() > 0u64 {
+                                state.root_path = strip_trailing_slash(s)
+                            }
+                        }
+                        .None => {},
+                    },
+                    .None => {},
+                }
+            }
+        }
+        .None => {},
+    }
+    let result_json: str = "{\"capabilities\":{\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":{\"includeText\":true}},\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"documentFormattingProvider\":true,\"codeActionProvider\":true,\"codeLensProvider\":{\"resolveProvider\":false}},\"serverInfo\":{\"name\":\"tautc-lsp\",\"version\":\"1.0.0\"}}"
+    make_jsonrpc_response(id_raw, result_json)
+}
+
+fn handle_hover(state: view LspState, doc: view JsonDoc, id_raw: view str) -> str needs { std.sys.Fs } {
+    let params: u32 = json_get(doc, doc.root, "params") ?? return make_jsonrpc_response(id_raw, "null")
+    let td: u32 = json_get(doc, params, "textDocument") ?? return make_jsonrpc_response(id_raw, "null")
+    let uri: str = json_as_str(doc, json_get(doc, td, "uri") ?? return make_jsonrpc_response(id_raw, "null")) ?? return make_jsonrpc_response(id_raw, "null")
+    let pos: u32 = json_get(doc, params, "position") ?? return make_jsonrpc_response(id_raw, "null")
+    let line: u32 = json_as_u32(doc, json_get(doc, pos, "line") ?? return make_jsonrpc_response(id_raw, "null")) ?? return make_jsonrpc_response(id_raw, "null")
+    let ch: u32 = json_as_u32(doc, json_get(doc, pos, "character") ?? return make_jsonrpc_response(id_raw, "null")) ?? return make_jsonrpc_response(id_raw, "null")
+
+    let snap: LspSnapshot = build_workspace_snapshot(state, uri)
+    let cur_idx: u64 = find_uri_idx(snap, uri) ?? return make_jsonrpc_response(id_raw, "null")
+    let (qual, sym) = word_at_cursor(snap.contents[cur_idx], line, ch)
+    if sym.len() == 0u64 { return make_jsonrpc_response(id_raw, "null") }
+    let asts: Vec<Option<taut_syntax.Ast>> = parse_snapshot_asts(snap)
+    let res: ResolvedDecl = resolve_symbol(snap, asts, cur_idx, qual, sym) ?? return make_jsonrpc_response(id_raw, "null")
+    match asts[res.ast_idx] {
+        .Some(ast) => {
+            let md: str = format_decl_hover_md(state.root_path, ast, ast.decls[res.decl_idx])
+            let mj: str = json_str(md)
+            make_jsonrpc_response(id_raw, "{\"contents\":{\"kind\":\"markdown\",\"value\":${mj}}}")
+        }
+        .None => make_jsonrpc_response(id_raw, "null"),
+    }
+}
+
+fn handle_definition(state: view LspState, doc: view JsonDoc, id_raw: view str) -> str needs { std.sys.Fs } {
+    let params: u32 = json_get(doc, doc.root, "params") ?? return make_jsonrpc_response(id_raw, "null")
+    let td: u32 = json_get(doc, params, "textDocument") ?? return make_jsonrpc_response(id_raw, "null")
+    let uri: str = json_as_str(doc, json_get(doc, td, "uri") ?? return make_jsonrpc_response(id_raw, "null")) ?? return make_jsonrpc_response(id_raw, "null")
+    let pos: u32 = json_get(doc, params, "position") ?? return make_jsonrpc_response(id_raw, "null")
+    let line: u32 = json_as_u32(doc, json_get(doc, pos, "line") ?? return make_jsonrpc_response(id_raw, "null")) ?? return make_jsonrpc_response(id_raw, "null")
+    let ch: u32 = json_as_u32(doc, json_get(doc, pos, "character") ?? return make_jsonrpc_response(id_raw, "null")) ?? return make_jsonrpc_response(id_raw, "null")
+
+    let snap: LspSnapshot = build_workspace_snapshot(state, uri)
+    let cur_idx: u64 = find_uri_idx(snap, uri) ?? return make_jsonrpc_response(id_raw, "null")
+    let (qual, sym) = word_at_cursor(snap.contents[cur_idx], line, ch)
+    if sym.len() == 0u64 { return make_jsonrpc_response(id_raw, "null") }
+    let asts: Vec<Option<taut_syntax.Ast>> = parse_snapshot_asts(snap)
+    let res: ResolvedDecl = resolve_symbol(snap, asts, cur_idx, qual, sym) ?? return make_jsonrpc_response(id_raw, "null")
+    match asts[res.ast_idx] {
+        .Some(ast) => {
+            let (_, sp, _) = decl_name_and_span(ast, ast.decls[res.decl_idx])
+            let rng: str = fmt_span_range(sp)
+            let uj: str = json_str(res.uri)
+            make_jsonrpc_response(id_raw, "{\"uri\":${uj},\"range\":${rng}}")
+        }
+        .None => make_jsonrpc_response(id_raw, "null"),
+    }
+}
+
+fn handle_document_symbol(state: view LspState, doc: view JsonDoc, id_raw: view str) -> str needs { std.sys.Fs } {
+    let params: u32 = json_get(doc, doc.root, "params") ?? return make_jsonrpc_response(id_raw, "[]")
+    let td: u32 = json_get(doc, params, "textDocument") ?? return make_jsonrpc_response(id_raw, "[]")
+    let uri: str = json_as_str(doc, json_get(doc, td, "uri") ?? return make_jsonrpc_response(id_raw, "[]")) ?? return make_jsonrpc_response(id_raw, "[]")
+    let text: str = get_doc_text(state, uri) ?? return make_jsonrpc_response(id_raw, "[]")
+    let ast: taut_syntax.Ast = try {
+        taut_syntax.parse_module(text, false)?
+    } catch {
+        taut_syntax.SyntaxDiag { .. } => return make_jsonrpc_response(id_raw, "[]"),
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < ast.decls.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        let (nm, sp, kind) = decl_name_and_span(ast, ast.decls[i])
+        let rng: str = fmt_span_range(sp)
+        let sl: u32 = clamp_u32_sub1(sp.line)
+        let sc: u32 = clamp_u32_sub1(sp.col)
+        let sel_rng: str = fmt_lsp_range(sl, sc, sl, sc + 1u32)
+        b.push_str("{\"name\":")
+        push_json_str(mut b, nm)
+        b.push_str(",\"kind\":${kind},\"range\":${rng},\"selectionRange\":${sel_rng}}")
+        i = i + 1u64
+    }
+    b.push_byte(93u8)
+    let arr_s: str = try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "[]" }
+    make_jsonrpc_response(id_raw, arr_s)
+}
+
+fn push_comp_item(mut b: std.bytes.Bytes, mut count: u64, label: view str, kind: u32, detail: view str) {
+    if count > 0u64 { b.push_byte(44u8) }
+    b.push_str("{\"label\":")
+    push_json_str(mut b, label)
+    b.push_str(",\"kind\":${kind},\"detail\":")
+    push_json_str(mut b, detail)
+    b.push_byte(125u8)
+    count = count + 1u64
+}
+
+fn builtin_members_for(qual: view str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if qual == "Array" || qual == "Core.Array" {
+        out.push("len"); out.push("is_empty"); out.push("get"); out.push("set")
+        out.push("push"); out.push("concat"); out.push("slice"); out.push("map")
+        out.push("fold"); out.push("filter"); out.push("count_by"); out.push("all")
+        out.push("any"); out.push("contains"); out.push("build"); out.push("sum_by")
+        out.push("prefix_sum_by"); out.push("MAX_LEN")
+    } else if qual == "Decimal" || qual == "Core.Decimal" {
+        out.push("mul"); out.push("div"); out.push("mul_int"); out.push("rescale")
+        out.push("from_int"); out.push("abs"); out.push("neg")
+    } else if qual == "Text" || qual == "Core.Text" {
+        out.push("utf16_len"); out.push("utf8_byte_len"); out.push("scalar_count")
+        out.push("is_empty"); out.push("concat"); out.push("compare_scalar")
+    } else if qual == "Int" || qual == "Core.Int" {
+        out.push("MIN"); out.push("MAX"); out.push("abs"); out.push("min"); out.push("max")
+        out.push("div_euclid"); out.push("rem_euclid")
+    } else if qual == "Int32" || qual == "Core.Int32" {
+        out.push("MIN"); out.push("MAX"); out.push("from_int"); out.push("to_int")
+    } else if qual == "WrapInt32" || qual == "Core.WrapInt32" {
+        out.push("from_int"); out.push("to_int"); out.push("shl"); out.push("shr")
+        out.push("ushr"); out.push("band"); out.push("bor"); out.push("bxor"); out.push("bnot")
+    } else if qual == "Scope" || qual == "Core.Scope" {
+        out.push("run"); out.push("spawn"); out.push("await"); out.push("cancel")
+    } else if qual == "Ref" || qual == "Core.Ref" {
+        out.push("new"); out.push("get"); out.push("set"); out.push("update")
+    } else if qual == "View" || qual == "Core.View" {
+        out.push("text"); out.push("empty"); out.push("map")
+    } else if qual == "Url" || qual == "Core.Url" {
+        out.push("parse"); out.push("to_text")
+    } else if qual == "ClassList" || qual == "Core.ClassList" {
+        out.push("of"); out.push("empty"); out.push("to_text")
+    } else if qual == "Option" || qual == "Core.Option" {
+        out.push("Some"); out.push("None")
+    } else if qual == "Result" || qual == "Core.Result" {
+        out.push("Ok"); out.push("Err")
+    } else if qual == "Schedule" || qual == "Core.Schedule" {
+        out.push("once"); out.push("fixed"); out.push("exponential")
+    }
+    out
+}
+
+fn handle_completion(state: view LspState, doc: view JsonDoc, id_raw: view str) -> str needs { std.sys.Fs } {
+    let params: u32 = json_get(doc, doc.root, "params") ?? return make_jsonrpc_response(id_raw, "{\"isIncomplete\":false,\"items\":[]}")
+    let td: u32 = json_get(doc, params, "textDocument") ?? return make_jsonrpc_response(id_raw, "{\"isIncomplete\":false,\"items\":[]}")
+    let uri: str = json_as_str(doc, json_get(doc, td, "uri") ?? return make_jsonrpc_response(id_raw, "{\"isIncomplete\":false,\"items\":[]}")) ?? return make_jsonrpc_response(id_raw, "{\"isIncomplete\":false,\"items\":[]}")
+    let pos: u32 = json_get(doc, params, "position") ?? return make_jsonrpc_response(id_raw, "{\"isIncomplete\":false,\"items\":[]}")
+    let line: u32 = json_as_u32(doc, json_get(doc, pos, "line") ?? return make_jsonrpc_response(id_raw, "{\"isIncomplete\":false,\"items\":[]}")) ?? return make_jsonrpc_response(id_raw, "{\"isIncomplete\":false,\"items\":[]}")
+    let ch: u32 = json_as_u32(doc, json_get(doc, pos, "character") ?? return make_jsonrpc_response(id_raw, "{\"isIncomplete\":false,\"items\":[]}")) ?? return make_jsonrpc_response(id_raw, "{\"isIncomplete\":false,\"items\":[]}")
+
+    let snap: LspSnapshot = build_workspace_snapshot(state, uri)
+    let cur_idx: u64 = find_uri_idx(snap, uri) ?? return make_jsonrpc_response(id_raw, "{\"isIncomplete\":false,\"items\":[]}")
+    let text: view str = snap.contents[cur_idx]
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"isIncomplete\":false,\"items\":[")
+    let count: u64 = 0u64
+
+    match dot_prefix_before_cursor(text, line, ch) {
+        .Some(qual) => {
+            // 1. Builtin `Core.*` module members.
+            let builtins: Vec<str> = builtin_members_for(qual)
+            let bi: u64 = 0u64
+            while bi < builtins.len() {
+                push_comp_item(mut b, mut count, builtins[bi], 3u32, "${qual}.${builtins[bi]}")
+                bi = bi + 1u64
+            }
+            // 2. User / imported module members (works even when the current file has a
+            //    mid-edit syntax error like trailing `LspUtil.`).
+            let asts: Vec<Option<taut_syntax.Ast>> = parse_snapshot_asts(snap)
+            let ai: u64 = 0u64
+            while ai < asts.len() {
+                match asts[ai] {
+                    .Some(a) => {
+                        let am: str = taut_syntax.Ast.path_str(a, a.header.name)
+                        let matched: bool = false
+                        let is_cur: bool = false
+                        match asts[cur_idx] {
+                            .Some(cur_ast) => {
+                                is_cur = ai == cur_idx && (am == qual || last_seg_str(am) == qual)
+                                matched = is_cur || mod_matches_qualifier(cur_ast, am, qual)
+                            }
+                            .None => {
+                                if ai != cur_idx && (am == qual || last_seg_str(am) == qual) {
+                                    matched = true
+                                }
+                            }
+                        }
+                        if matched {
+                            let di: u64 = 0u64
+                            while di < a.decls.len() {
+                                let d: view taut_syntax.TopDecl = a.decls[di]
+                                if is_cur || decl_is_pub(d) {
+                                    let (nm, _, _) = decl_name_and_span(a, d)
+                                    push_comp_item(mut b, mut count, nm, 3u32, am)
+                                }
+                                di = di + 1u64
+                            }
+                        }
+                    }
+                    .None => {},
+                }
+                ai = ai + 1u64
+            }
+        }
+        .None => {
+            // Bare completion: top-level declarations, imported module short names, and Taut keywords.
+            let parsed_cur: Option<taut_syntax.Ast> = try {
+                Option.Some(taut_syntax.parse_module(text, false)?)
+            } catch {
+                taut_syntax.SyntaxDiag { .. } => Option.None,
+            }
+            match parsed_cur {
+                .Some(ast) => {
+                    let di: u64 = 0u64
+                    while di < ast.decls.len() {
+                        let (nm, _, _) = decl_name_and_span(ast, ast.decls[di])
+                        push_comp_item(mut b, mut count, nm, 6u32, "declaration")
+                        di = di + 1u64
+                    }
+                    let ii: u64 = 0u64
+                    while ii < ast.imports.len() {
+                        let imp: str = taut_syntax.Ast.path_str(ast, ast.imports[ii].path)
+                        push_comp_item(mut b, mut count, last_seg_str(imp), 9u32, imp)
+                        ii = ii + 1u64
+                    }
+                }
+                .None => {},
+            }
+            let kws: Vec<str> = [
+                "module", "level", "realm", "import", "pub", "export", "fn", "view",
+                "machine", "struct", "type", "domain", "opaque", "error", "cap", "layer",
+                "let", "if", "else", "match", "for", "return", "fail", "requires",
+                "ensures", "invariant", "uses", "fails", "content", "async", "await",
+                "remote", "foreign", "simulate", "test", "Array", "Decimal", "Text",
+                "Int", "Int32", "WrapInt32", "Scope", "Ref", "Option", "Result",
+            ]
+            let ki: u64 = 0u64
+            while ki < kws.len() {
+                push_comp_item(mut b, mut count, kws[ki], 14u32, "keyword")
+                ki = ki + 1u64
+            }
+        }
+    }
+
+    b.push_str("]}")
+    let res_s: str = try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "{\"isIncomplete\":false,\"items\":[]}" }
+    make_jsonrpc_response(id_raw, res_s)
+}
+
+fn handle_formatting(state: view LspState, doc: view JsonDoc, id_raw: view str) -> str needs { std.sys.Fs } {
+    let params: u32 = json_get(doc, doc.root, "params") ?? return make_jsonrpc_response(id_raw, "[]")
+    let td: u32 = json_get(doc, params, "textDocument") ?? return make_jsonrpc_response(id_raw, "[]")
+    let uri: str = json_as_str(doc, json_get(doc, td, "uri") ?? return make_jsonrpc_response(id_raw, "[]")) ?? return make_jsonrpc_response(id_raw, "[]")
+    let text: str = get_doc_text(state, uri) ?? return make_jsonrpc_response(id_raw, "[]")
+    let ast: taut_syntax.Ast = try {
+        taut_syntax.parse_module(text, false)?
+    } catch {
+        taut_syntax.SyntaxDiag { .. } => return make_jsonrpc_response(id_raw, "[]"),
+    }
+    let formatted: str = taut_syntax.format_module(ast)
+    if formatted == text {
+        return make_jsonrpc_response(id_raw, "[]")
+    }
+    let (el, ec) = doc_end_pos(text)
+    let rng: str = fmt_lsp_range(0u32, 0u32, el, ec)
+    let fj: str = json_str(formatted)
+    make_jsonrpc_response(id_raw, "[{\"range\":${rng},\"newText\":${fj}}]")
+}
+
+fn handle_code_action(state: view LspState, doc: view JsonDoc, id_raw: view str) -> str needs { std.sys.Fs } {
+    let params: u32 = json_get(doc, doc.root, "params") ?? return make_jsonrpc_response(id_raw, "[]")
+    let td: u32 = json_get(doc, params, "textDocument") ?? return make_jsonrpc_response(id_raw, "[]")
+    let uri: str = json_as_str(doc, json_get(doc, td, "uri") ?? return make_jsonrpc_response(id_raw, "[]")) ?? return make_jsonrpc_response(id_raw, "[]")
+    let text: str = get_doc_text(state, uri) ?? return make_jsonrpc_response(id_raw, "[]")
+    let ast: taut_syntax.Ast = try {
+        taut_syntax.parse_module(text, false)?
+    } catch {
+        taut_syntax.SyntaxDiag { .. } => return make_jsonrpc_response(id_raw, "[]"),
+    }
+    let formatted: str = taut_syntax.format_module(ast)
+    if formatted == text {
+        return make_jsonrpc_response(id_raw, "[]")
+    }
+    let (el, ec) = doc_end_pos(text)
+    let rng: str = fmt_lsp_range(0u32, 0u32, el, ec)
+    let uj: str = json_str(uri)
+    let fj: str = json_str(formatted)
+    make_jsonrpc_response(id_raw, "[{\"title\":\"Format Taut module (tautc fmt)\",\"kind\":\"quickfix\",\"edit\":{\"changes\":{${uj}:[{\"range\":${rng},\"newText\":${fj}}]}}}]")
+}
+
+fn handle_code_lens(state: view LspState, doc: view JsonDoc, id_raw: view str) -> str needs { std.sys.Fs } {
+    let params: u32 = json_get(doc, doc.root, "params") ?? return make_jsonrpc_response(id_raw, "[]")
+    let td: u32 = json_get(doc, params, "textDocument") ?? return make_jsonrpc_response(id_raw, "[]")
+    let uri: str = json_as_str(doc, json_get(doc, td, "uri") ?? return make_jsonrpc_response(id_raw, "[]")) ?? return make_jsonrpc_response(id_raw, "[]")
+    let text: str = get_doc_text(state, uri) ?? return make_jsonrpc_response(id_raw, "[]")
+    let ast: taut_syntax.Ast = try {
+        taut_syntax.parse_module(text, false)?
+    } catch {
+        taut_syntax.SyntaxDiag { .. } => return make_jsonrpc_response(id_raw, "[]"),
+    }
+    let mname: str = taut_syntax.Ast.path_str(ast, ast.header.name)
+    let lvl: str = taut_syntax.AssuranceLevel.as_str(ast.header.level)
+    let realm: str = if ast.header.has_realm { taut_syntax.Realm.as_str(ast.header.realm) } else { "shared" }
+    let mod_badge: str = if ast.header.level is taut_syntax.AssuranceLevel.L0 || ast.header.level is taut_syntax.AssuranceLevel.L1 {
+        "Runtime"
+    } else {
+        tmi_badge_for_mod(state.root_path, mname)
+    }
+
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(91u8)
+    let hdr_rng: str = fmt_span_range(ast.header.span)
+    let hdr_title: str = json_str("${lvl} · realm ${realm} · ${mod_badge}")
+    b.push_str("{\"range\":${hdr_rng},\"command\":{\"title\":${hdr_title},\"command\":\"\"}}")
+
+    let i: u64 = 0u64
+    while i < ast.decls.len() {
+        let d: view taut_syntax.TopDecl = ast.decls[i]
+        match d {
+            taut_syntax.TopDecl.Fn(f) => {
+                let fnm: view str = ast.idents[f.name.to_u64()].name
+                let f_badge: str = if ast.header.level is taut_syntax.AssuranceLevel.L0 || ast.header.level is taut_syntax.AssuranceLevel.L1 {
+                    "Runtime"
+                } else {
+                    tmi_badge_for_fn(state.root_path, mname, fnm)
+                }
+                let rng: str = fmt_span_range(f.span)
+                let title: str = json_str("${lvl} · realm ${realm} · ${f_badge}")
+                b.push_str(",{\"range\":${rng},\"command\":{\"title\":${title},\"command\":\"\"}}")
+            }
+            taut_syntax.TopDecl.View(v) => {
+                let rng: str = fmt_span_range(v.span)
+                let title: str = json_str("${lvl} · realm ${realm} · View")
+                b.push_str(",{\"range\":${rng},\"command\":{\"title\":${title},\"command\":\"\"}}")
+            }
+            taut_syntax.TopDecl.Machine(m) => {
+                let rng: str = fmt_span_range(m.span)
+                let title: str = json_str("${lvl} · realm ${realm} · ${mod_badge}")
+                b.push_str(",{\"range\":${rng},\"command\":{\"title\":${title},\"command\":\"\"}}")
+            }
+            _ => {},
+        }
+        i = i + 1u64
+    }
+    b.push_byte(93u8)
+    let arr_s: str = try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "[]" }
+    make_jsonrpc_response(id_raw, arr_s)
+}
+
+// -----------------------------------------------------------------------------
+// Main message dispatcher & stdio event loop
+// -----------------------------------------------------------------------------
+
+fn track_open_doc(mut state: LspState, uri: view str, text: view str) {
+    if !state.open_docs.contains(uri.to_owned()) {
+        state.open_uris.push(uri.to_owned())
+    }
+    let _ = state.open_docs.insert(uri.to_owned(), text.to_owned())
+}
+
+fn untrack_open_doc(mut state: LspState, uri: view str) {
+    let _ = state.open_docs.remove(uri.to_owned())
+    let kept: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < state.open_uris.len() {
+        if state.open_uris[i] != uri {
+            kept.push(state.open_uris[i].clone())
+        }
+        i = i + 1u64
+    }
+    state.open_uris = move kept
+}
+
+pub fn handle_lsp_message(mut state: LspState, msg_json: view str) -> LspHandleResult needs { std.sys.Fs } {
+    let res: LspHandleResult = empty_result()
+    let doc: JsonDoc = match parse_json(msg_json) {
+        .Some(d) => d,
+        .None => {
+            res.messages.push(make_jsonrpc_error("null", -32700i64, "Parse error"))
+            return res
+        }
+    }
+    let method: str = match json_get(doc, doc.root, "method") {
+        .Some(mi) => match json_as_str(doc, mi) {
+            .Some(s) => s,
+            .None => return res,
+        },
+        .None => return res,
+    }
+    let has_id: bool = false
+    let id_raw: str = "null"
+    match json_get(doc, doc.root, "id") {
+        .Some(id_idx) => {
+            has_id = true
+            id_raw = json_id_raw(doc, id_idx)
+        }
+        .None => {},
+    }
+
+    if method == "initialize" {
+        res.messages.push(handle_initialize(mut state, doc, id_raw))
+        return res
+    }
+    if method == "initialized" {
+        return res
+    }
+    if method == "shutdown" {
+        state.shutdown_requested = true
+        if has_id {
+            res.messages.push(make_jsonrpc_response(id_raw, "null"))
+        }
+        return res
+    }
+    if method == "exit" {
+        res.should_exit = true
+        res.exit_code = if state.shutdown_requested { 0u8 } else { 1u8 }
+        return res
+    }
+    if method == "textDocument/didOpen" {
+        match json_get(doc, doc.root, "params") {
+            .Some(params) => match json_get(doc, params, "textDocument") {
+                .Some(td) => {
+                    let uri_opt: Option<str> = match json_get(doc, td, "uri") {
+                        .Some(u) => json_as_str(doc, u),
+                        .None => .None,
+                    }
+                    let txt_opt: Option<str> = match json_get(doc, td, "text") {
+                        .Some(t) => json_as_str(doc, t),
+                        .None => .None,
+                    }
+                    match uri_opt {
+                        .Some(uri) => match txt_opt {
+                            .Some(text) => {
+                                track_open_doc(mut state, uri, text)
+                                let notifs: Vec<str> = collect_diagnostics_notifs(state, uri)
+                                let ni: u64 = 0u64
+                                while ni < notifs.len() {
+                                    res.messages.push(notifs[ni].clone())
+                                    ni = ni + 1u64
+                                }
+                            }
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                }
+                .None => {},
+            },
+            .None => {},
+        }
+        return res
+    }
+    if method == "textDocument/didChange" {
+        match json_get(doc, doc.root, "params") {
+            .Some(params) => match json_get(doc, params, "textDocument") {
+                .Some(td) => {
+                    let uri_opt: Option<str> = match json_get(doc, td, "uri") {
+                        .Some(u) => json_as_str(doc, u),
+                        .None => .None,
+                    }
+                    match uri_opt {
+                        .Some(uri) => match json_get(doc, params, "contentChanges") {
+                            .Some(changes) => {
+                                let clen: u32 = json_arr_len(doc, changes)
+                                if clen > 0u32 {
+                                    match json_arr_at(doc, changes, clen - 1u32) {
+                                        .Some(last_c) => match json_get(doc, last_c, "text") {
+                                            .Some(ti) => match json_as_str(doc, ti) {
+                                                .Some(text) => {
+                                                    track_open_doc(mut state, uri, text)
+                                                    let notifs: Vec<str> = collect_diagnostics_notifs(state, uri)
+                                                    let ni: u64 = 0u64
+                                                    while ni < notifs.len() {
+                                                        res.messages.push(notifs[ni].clone())
+                                                        ni = ni + 1u64
+                                                    }
+                                                }
+                                                .None => {},
+                                            },
+                                            .None => {},
+                                        },
+                                        .None => {},
+                                    }
+                                }
+                            }
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                }
+                .None => {},
+            },
+            .None => {},
+        }
+        return res
+    }
+    if method == "textDocument/didSave" {
+        match json_get(doc, doc.root, "params") {
+            .Some(params) => match json_get(doc, params, "textDocument") {
+                .Some(td) => match json_get(doc, td, "uri") {
+                    .Some(u) => match json_as_str(doc, u) {
+                        .Some(uri) => {
+                            match json_get(doc, params, "text") {
+                                .Some(ti) => match json_as_str(doc, ti) {
+                                    .Some(text) => track_open_doc(mut state, uri, text),
+                                    .None => {},
+                                },
+                                .None => {},
+                            }
+                            let notifs: Vec<str> = collect_diagnostics_notifs(state, uri)
+                            let ni: u64 = 0u64
+                            while ni < notifs.len() {
+                                res.messages.push(notifs[ni].clone())
+                                ni = ni + 1u64
+                            }
+                        }
+                        .None => {},
+                    },
+                    .None => {},
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+        return res
+    }
+    if method == "textDocument/didClose" {
+        match json_get(doc, doc.root, "params") {
+            .Some(params) => match json_get(doc, params, "textDocument") {
+                .Some(td) => match json_get(doc, td, "uri") {
+                    .Some(u) => match json_as_str(doc, u) {
+                        .Some(uri) => {
+                            untrack_open_doc(mut state, uri)
+                            res.messages.push(publish_empty_diags(uri))
+                        }
+                        .None => {},
+                    },
+                    .None => {},
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+        return res
+    }
+    if method == "textDocument/hover" {
+        res.messages.push(handle_hover(state, doc, id_raw))
+        return res
+    }
+    if method == "textDocument/definition" {
+        res.messages.push(handle_definition(state, doc, id_raw))
+        return res
+    }
+    if method == "textDocument/documentSymbol" {
+        res.messages.push(handle_document_symbol(state, doc, id_raw))
+        return res
+    }
+    if method == "textDocument/completion" {
+        res.messages.push(handle_completion(state, doc, id_raw))
+        return res
+    }
+    if method == "textDocument/formatting" {
+        res.messages.push(handle_formatting(state, doc, id_raw))
+        return res
+    }
+    if method == "textDocument/codeAction" {
+        res.messages.push(handle_code_action(state, doc, id_raw))
+        return res
+    }
+    if method == "textDocument/codeLens" {
+        res.messages.push(handle_code_lens(state, doc, id_raw))
+        return res
+    }
+
+    // Unknown request -> `-32601 Method not found`; unknown notifications ignored cleanly.
+    if has_id {
+        res.messages.push(make_jsonrpc_error(id_raw, -32601i64, "Method not found: ${method}"))
+    }
+    res
+}
+
+pub fn run_lsp_stdio() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let state: LspState = LspState.new()
+    let stream: LspStream = LspStream.new()
+    while true {
+        let msg: str = match read_lsp_message(mut stream)? {
+            .Some(m) => m,
+            .None => return if state.shutdown_requested { 0u8 } else { 1u8 },
+        }
+        let r: LspHandleResult = handle_lsp_message(mut state, msg)
+        let i: u64 = 0u64
+        while i < r.messages.len() {
+            write_lsp_message(r.messages[i])?
+            i = i + 1u64
+        }
+        if r.should_exit {
+            return r.exit_code
+        }
+    }
+    0u8
+}

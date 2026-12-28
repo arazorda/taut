@@ -1,0 +1,633 @@
+namespace taut_lsp
+
+// Phase 5A (Milestone 5A.2) — Minimal JSON-RPC 2.0 Framing & Arena JSON Parser for `tautc lsp`.
+//
+// Designed to stay compact, zero-dependency, allocation-light, and ASan/UBSan-clean:
+// - `JsonDoc` stores parsed values in a flat `Vec<JsonNode>` arena (no recursive boxes).
+// - `parse_lsp_frame` strictly parses `Content-Length: <N>\r\n...\r\n\r\n<N bytes>` frames
+//   with multi-header support (`Content-Type`, etc.), EOF detection, and malformed-header recovery.
+
+pub const JSON_NULL: u8 = 0u8
+pub const JSON_BOOL: u8 = 1u8
+pub const JSON_NUM: u8 = 2u8
+pub const JSON_STR: u8 = 3u8
+pub const JSON_ARR: u8 = 4u8
+pub const JSON_OBJ: u8 = 5u8
+
+pub struct JsonNode {
+    pub kind: u8,
+    pub bval: bool,
+    pub nval: i64,
+    pub sval: str,
+    pub start: u32,
+    pub len: u32,
+}
+
+pub struct JsonMember {
+    pub key: str,
+    pub val: u32,
+}
+
+pub struct JsonDoc {
+    pub nodes: Vec<JsonNode>,
+    pub elems: Vec<u32>,
+    pub members: Vec<JsonMember>,
+    pub root: u32,
+}
+
+pub fn JsonDoc.new() -> JsonDoc {
+    JsonDoc {
+        nodes: Vec.new(),
+        elems: Vec.new(),
+        members: Vec.new(),
+        root: 0u32,
+    }
+}
+
+fn push_node(mut doc: JsonDoc, move node: JsonNode) -> u32 {
+    let idx: u32 = doc.nodes.len().to_u32()
+    doc.nodes.push(move node)
+    idx
+}
+
+struct JsonParser {
+    src: [u8],
+    pos: u64,
+    doc: JsonDoc,
+}
+
+fn jp_skip_ws(mut p: JsonParser) {
+    let n: u64 = p.src.len()
+    while p.pos < n {
+        let ch: u8 = p.src[p.pos]
+        if ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 {
+            p.pos = p.pos + 1u64
+        } else {
+            return
+        }
+    }
+}
+
+fn hex_digit_val(ch: u8) -> Option<u32> {
+    if ch >= 48u8 && ch <= 57u8 { return .Some((ch - 48u8).to_u32()) }
+    if ch >= 65u8 && ch <= 70u8 { return .Some((ch - 55u8).to_u32()) }
+    if ch >= 97u8 && ch <= 102u8 { return .Some((ch - 87u8).to_u32()) }
+    .None
+}
+
+fn jp_read_hex4(mut p: JsonParser) -> Option<u32> {
+    if p.pos + 4u64 > p.src.len() { return .None }
+    let d0 = hex_digit_val(p.src[p.pos])?
+    let d1 = hex_digit_val(p.src[p.pos + 1u64])?
+    let d2 = hex_digit_val(p.src[p.pos + 2u64])?
+    let d3 = hex_digit_val(p.src[p.pos + 3u64])?
+    p.pos = p.pos + 4u64
+    .Some((d0 << 12u32) | (d1 << 8u32) | (d2 << 4u32) | d3)
+}
+
+fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7ffu32 {
+        out.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp <= 0xffffu32 {
+        out.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp <= 0x10ffffu32 {
+        out.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else {
+        out.push_str("\u{fffd}")
+    }
+}
+
+fn jp_parse_string(mut p: JsonParser) -> Option<str> {
+    if p.pos >= p.src.len() || p.src[p.pos] != 34u8 { return .None }
+    p.pos = p.pos + 1u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = p.src.len()
+    while p.pos < n {
+        let ch: u8 = p.src[p.pos]
+        p.pos = p.pos + 1u64
+        if ch == 34u8 {
+            return try { .Some(std.bytes.Bytes.into_str(move out)?) } catch { std.Malformed { .. } => .None }
+        }
+        if ch == 92u8 {
+            if p.pos >= n { return .None }
+            let esc: u8 = p.src[p.pos]
+            p.pos = p.pos + 1u64
+            if esc == 34u8 { out.push_byte(34u8) }
+            else if esc == 92u8 { out.push_byte(92u8) }
+            else if esc == 47u8 { out.push_byte(47u8) }
+            else if esc == 98u8 { out.push_byte(8u8) }
+            else if esc == 102u8 { out.push_byte(12u8) }
+            else if esc == 110u8 { out.push_byte(10u8) }
+            else if esc == 114u8 { out.push_byte(13u8) }
+            else if esc == 116u8 { out.push_byte(9u8) }
+            else if esc == 117u8 {
+                let u1: u32 = jp_read_hex4(mut p)?
+                if u1 >= 0xd800u32 && u1 <= 0xdbffu32 {
+                    if p.pos + 2u64 <= n && p.src[p.pos] == 92u8 && p.src[p.pos + 1u64] == 117u8 {
+                        p.pos = p.pos + 2u64
+                        let u2: u32 = jp_read_hex4(mut p)?
+                        if u2 >= 0xdc00u32 && u2 <= 0xdfffu32 {
+                            let cp: u32 = 0x10000u32 + (((u1 - 0xd800u32) << 10u32) | (u2 - 0xdc00u32))
+                            push_utf8_scalar(mut out, cp)
+                        } else {
+                            push_utf8_scalar(mut out, 0xfffdu32)
+                        }
+                    } else {
+                        push_utf8_scalar(mut out, 0xfffdu32)
+                    }
+                } else if u1 >= 0xdc00u32 && u1 <= 0xdfffu32 {
+                    push_utf8_scalar(mut out, 0xfffdu32)
+                } else {
+                    push_utf8_scalar(mut out, u1)
+                }
+            } else {
+                return .None
+            }
+        } else if ch < 0x20u8 {
+            return .None
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    .None
+}
+
+fn jp_match_lit(mut p: JsonParser, lit: [u8]) -> bool {
+    if p.pos + lit.len() > p.src.len() { return false }
+    let i: u64 = 0u64
+    while i < lit.len() {
+        if p.src[p.pos + i] != lit[i] { return false }
+        i = i + 1u64
+    }
+    p.pos = p.pos + lit.len()
+    true
+}
+
+fn jp_parse_num(mut p: JsonParser) -> Option<i64> {
+    let n: u64 = p.src.len()
+    let neg: bool = false
+    if p.pos < n && p.src[p.pos] == 45u8 {
+        neg = true
+        p.pos = p.pos + 1u64
+    }
+    if p.pos >= n { return .None }
+    let acc: i64 = 0i64
+    let digits: u64 = 0u64
+    let overflow: bool = false
+    if p.src[p.pos] == 48u8 {
+        p.pos = p.pos + 1u64
+        digits = 1u64
+    } else {
+        while p.pos < n {
+            let ch: u8 = p.src[p.pos]
+            if ch < 48u8 || ch > 57u8 { break }
+            let d: i64 = (ch - 48u8).to_i64()
+            if acc > 922337203685477580i64 || (acc == 922337203685477580i64 && d > 7i64) {
+                overflow = true
+            } else {
+                acc = acc * 10i64 + d
+            }
+            digits = digits + 1u64
+            p.pos = p.pos + 1u64
+        }
+    }
+    if digits == 0u64 { return .None }
+    // Skip optional fraction & exponent (keeps LSP JSON parser spec-complete).
+    if p.pos < n && p.src[p.pos] == 46u8 {
+        p.pos = p.pos + 1u64
+        let frac: u64 = 0u64
+        while p.pos < n && p.src[p.pos] >= 48u8 && p.src[p.pos] <= 57u8 {
+            p.pos = p.pos + 1u64
+            frac = frac + 1u64
+        }
+        if frac == 0u64 { return .None }
+    }
+    if p.pos < n && (p.src[p.pos] == 101u8 || p.src[p.pos] == 69u8) {
+        p.pos = p.pos + 1u64
+        if p.pos < n && (p.src[p.pos] == 43u8 || p.src[p.pos] == 45u8) {
+            p.pos = p.pos + 1u64
+        }
+        let exp: u64 = 0u64
+        while p.pos < n && p.src[p.pos] >= 48u8 && p.src[p.pos] <= 57u8 {
+            p.pos = p.pos + 1u64
+            exp = exp + 1u64
+        }
+        if exp == 0u64 { return .None }
+    }
+    if overflow { return .Some(0i64) }
+    .Some(if neg && acc != 0i64 { 0i64 - acc } else { acc })
+}
+
+fn jp_parse_val(mut p: JsonParser, depth: u32) -> Option<u32> {
+    if depth > 64u32 { return .None }
+    jp_skip_ws(mut p)
+    if p.pos >= p.src.len() { return .None }
+    let ch: u8 = p.src[p.pos]
+    if ch == 110u8 { // null
+        if !jp_match_lit(mut p, "null") { return .None }
+        return .Some(push_node(mut p.doc, JsonNode { kind: JSON_NULL, bval: false, nval: 0i64, sval: "", start: 0u32, len: 0u32 }))
+    }
+    if ch == 116u8 { // true
+        if !jp_match_lit(mut p, "true") { return .None }
+        return .Some(push_node(mut p.doc, JsonNode { kind: JSON_BOOL, bval: true, nval: 0i64, sval: "", start: 0u32, len: 0u32 }))
+    }
+    if ch == 102u8 { // false
+        if !jp_match_lit(mut p, "false") { return .None }
+        return .Some(push_node(mut p.doc, JsonNode { kind: JSON_BOOL, bval: false, nval: 0i64, sval: "", start: 0u32, len: 0u32 }))
+    }
+    if ch == 34u8 { // string
+        let s: str = jp_parse_string(mut p)?
+        return .Some(push_node(mut p.doc, JsonNode { kind: JSON_STR, bval: false, nval: 0i64, sval: s, start: 0u32, len: 0u32 }))
+    }
+    if ch == 45u8 || (ch >= 48u8 && ch <= 57u8) { // number
+        let v: i64 = jp_parse_num(mut p)?
+        return .Some(push_node(mut p.doc, JsonNode { kind: JSON_NUM, bval: false, nval: v, sval: "", start: 0u32, len: 0u32 }))
+    }
+    if ch == 91u8 { // array
+        p.pos = p.pos + 1u64
+        let tmp: Vec<u32> = Vec.new()
+        jp_skip_ws(mut p)
+        if p.pos < p.src.len() && p.src[p.pos] == 93u8 {
+            p.pos = p.pos + 1u64
+            return .Some(push_node(mut p.doc, JsonNode { kind: JSON_ARR, bval: false, nval: 0i64, sval: "", start: 0u32, len: 0u32 }))
+        }
+        while true {
+            let item: u32 = jp_parse_val(mut p, depth + 1u32)?
+            tmp.push(item)
+            jp_skip_ws(mut p)
+            if p.pos >= p.src.len() { return .None }
+            if p.src[p.pos] == 93u8 {
+                p.pos = p.pos + 1u64
+                break
+            }
+            if p.src[p.pos] != 44u8 { return .None }
+            p.pos = p.pos + 1u64
+        }
+        let st: u32 = p.doc.elems.len().to_u32()
+        let ln: u32 = tmp.len().to_u32()
+        let i: u64 = 0u64
+        while i < tmp.len() {
+            p.doc.elems.push(tmp[i])
+            i = i + 1u64
+        }
+        return .Some(push_node(mut p.doc, JsonNode { kind: JSON_ARR, bval: false, nval: 0i64, sval: "", start: st, len: ln }))
+    }
+    if ch == 123u8 { // object
+        p.pos = p.pos + 1u64
+        let keys: Vec<str> = Vec.new()
+        let vals: Vec<u32> = Vec.new()
+        jp_skip_ws(mut p)
+        if p.pos < p.src.len() && p.src[p.pos] == 125u8 {
+            p.pos = p.pos + 1u64
+            return .Some(push_node(mut p.doc, JsonNode { kind: JSON_OBJ, bval: false, nval: 0i64, sval: "", start: 0u32, len: 0u32 }))
+        }
+        while true {
+            jp_skip_ws(mut p)
+            let k: str = jp_parse_string(mut p)?
+            jp_skip_ws(mut p)
+            if p.pos >= p.src.len() || p.src[p.pos] != 58u8 { return .None }
+            p.pos = p.pos + 1u64
+            let v: u32 = jp_parse_val(mut p, depth + 1u32)?
+            keys.push(k)
+            vals.push(v)
+            jp_skip_ws(mut p)
+            if p.pos >= p.src.len() { return .None }
+            if p.src[p.pos] == 125u8 {
+                p.pos = p.pos + 1u64
+                break
+            }
+            if p.src[p.pos] != 44u8 { return .None }
+            p.pos = p.pos + 1u64
+        }
+        let st: u32 = p.doc.members.len().to_u32()
+        let ln: u32 = keys.len().to_u32()
+        let i: u64 = 0u64
+        while i < keys.len() {
+            p.doc.members.push(JsonMember { key: keys[i].clone(), val: vals[i] })
+            i = i + 1u64
+        }
+        return .Some(push_node(mut p.doc, JsonNode { kind: JSON_OBJ, bval: false, nval: 0i64, sval: "", start: st, len: ln }))
+    }
+    .None
+}
+
+pub fn parse_json(src: view str) -> Option<JsonDoc> {
+    let p: JsonParser = JsonParser { src, pos: 0u64, doc: JsonDoc.new() }
+    let root: u32 = jp_parse_val(mut p, 0u32)?
+    jp_skip_ws(mut p)
+    if p.pos != p.src.len() { return .None }
+    p.doc.root = root
+    .Some(p.doc)
+}
+
+pub fn json_get(doc: view JsonDoc, obj_idx: u32, key: view str) -> Option<u32> {
+    let n: view JsonNode = doc.nodes[obj_idx.to_u64()]
+    if n.kind != JSON_OBJ { return .None }
+    let i: u32 = 0u32
+    while i < n.len {
+        let m: view JsonMember = doc.members[(n.start + i).to_u64()]
+        if m.key == key {
+            return .Some(m.val)
+        }
+        i = i + 1u32
+    }
+    .None
+}
+
+pub fn json_as_str(doc: view JsonDoc, idx: u32) -> Option<str> {
+    let n: view JsonNode = doc.nodes[idx.to_u64()]
+    if n.kind != JSON_STR { return .None }
+    .Some(n.sval.clone())
+}
+
+pub fn json_as_i64(doc: view JsonDoc, idx: u32) -> Option<i64> {
+    let n: view JsonNode = doc.nodes[idx.to_u64()]
+    if n.kind != JSON_NUM { return .None }
+    .Some(n.nval)
+}
+
+pub fn json_as_u32(doc: view JsonDoc, idx: u32) -> Option<u32> {
+    let v: i64 = json_as_i64(doc, idx)?
+    if v < 0i64 || v > 4294967295i64 { return .None }
+    .Some(v.to_u32())
+}
+
+pub fn json_as_bool(doc: view JsonDoc, idx: u32) -> Option<bool> {
+    let n: view JsonNode = doc.nodes[idx.to_u64()]
+    if n.kind != JSON_BOOL { return .None }
+    .Some(n.bval)
+}
+
+pub fn json_arr_len(doc: view JsonDoc, idx: u32) -> u32 {
+    let n: view JsonNode = doc.nodes[idx.to_u64()]
+    if n.kind != JSON_ARR { return 0u32 }
+    n.len
+}
+
+pub fn json_arr_at(doc: view JsonDoc, idx: u32, i: u32) -> Option<u32> {
+    let n: view JsonNode = doc.nodes[idx.to_u64()]
+    if n.kind != JSON_ARR || i >= n.len { return .None }
+    .Some(doc.elems[(n.start + i).to_u64()])
+}
+
+pub fn json_escape_into(mut out: std.bytes.Bytes, s: view str) {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        let ch: u8 = b[i]
+        if ch == 34u8 { out.push_str("\\\"") }
+        else if ch == 92u8 { out.push_str("\\\\") }
+        else if ch == 10u8 { out.push_str("\\n") }
+        else if ch == 13u8 { out.push_str("\\r") }
+        else if ch == 9u8 { out.push_str("\\t") }
+        else if ch == 8u8 { out.push_str("\\b") }
+        else if ch == 12u8 { out.push_str("\\f") }
+        else if ch < 0x20u8 {
+            let hex: [u8] = "0123456789abcdef"
+            out.push_str("\\u00")
+            out.push_byte(hex[((ch >> 4u8) & 0xfu8).to_u64()])
+            out.push_byte(hex[(ch & 0xfu8).to_u64()])
+        } else {
+            out.push_byte(ch)
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn push_json_str(mut out: std.bytes.Bytes, s: view str) {
+    out.push_byte(34u8)
+    json_escape_into(mut out, s)
+    out.push_byte(34u8)
+}
+
+pub fn json_str(s: view str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    push_json_str(mut out, s)
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+/// Formats a JSON-RPC `id` field value verbatim (`1`, `"abc"`, or `null`).
+pub fn json_id_raw(doc: view JsonDoc, id_idx: u32) -> str {
+    let n: view JsonNode = doc.nodes[id_idx.to_u64()]
+    if n.kind == JSON_NUM {
+        return "${n.nval}"
+    }
+    if n.kind == JSON_STR {
+        return json_str(n.sval)
+    }
+    "null"
+}
+
+pub fn make_jsonrpc_response(id_raw: view str, result_json: view str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":${result_json}}"
+}
+
+pub fn make_jsonrpc_error(id_raw: view str, code: i64, message: view str) -> str {
+    let msg_j: str = json_str(message)
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":${code},\"message\":${msg_j}}}"
+}
+
+pub fn make_jsonrpc_notification(method: view str, params_json: view str) -> str {
+    let m_j: str = json_str(method)
+    "{\"jsonrpc\":\"2.0\",\"method\":${m_j},\"params\":${params_json}}"
+}
+
+// -----------------------------------------------------------------------------
+// Content-Length LSP framing
+// -----------------------------------------------------------------------------
+
+pub const FRAME_NEED_MORE: u8 = 0u8
+pub const FRAME_OK: u8 = 1u8
+pub const FRAME_BAD_HEADER: u8 = 2u8
+
+pub struct FrameParseResult {
+    pub status: u8,
+    pub body: str,
+    pub consumed: u64,
+}
+
+fn ascii_eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        let ca: u8 = if a[i] >= 65u8 && a[i] <= 90u8 { a[i] + 32u8 } else { a[i] }
+        let cb: u8 = if b[i] >= 65u8 && b[i] <= 90u8 { b[i] + 32u8 } else { b[i] }
+        if ca != cb { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn parse_content_length_headers(hdr: [u8]) -> Option<u64> {
+    let cl: Option<u64> = .None
+    let line_start: u64 = 0u64
+    let n: u64 = hdr.len()
+    let i: u64 = 0u64
+    while i <= n {
+        let at_eol: bool = i == n || hdr[i] == 10u8
+        if at_eol {
+            let line_end: u64 = i
+            if line_end > line_start && hdr[line_end - 1u64] == 13u8 {
+                line_end = line_end - 1u64
+            }
+            if line_end > line_start {
+                let colon: u64 = line_start
+                while colon < line_end && hdr[colon] != 58u8 {
+                    colon = colon + 1u64
+                }
+                if colon < line_end {
+                    let name: [u8] = hdr[line_start..colon]
+                    if ascii_eq_ci(name, "content-length") {
+                        let vs: u64 = colon + 1u64
+                        while vs < line_end && (hdr[vs] == 32u8 || hdr[vs] == 9u8) {
+                            vs = vs + 1u64
+                        }
+                        let ve: u64 = line_end
+                        while ve > vs && (hdr[ve - 1u64] == 32u8 || hdr[ve - 1u64] == 9u8) {
+                            ve = ve - 1u64
+                        }
+                        if vs >= ve { return .None }
+                        let acc: u64 = 0u64
+                        let k: u64 = vs
+                        while k < ve {
+                            let d: u8 = hdr[k]
+                            if d < 48u8 || d > 57u8 { return .None }
+                            if acc > 67108864u64 { return .None }
+                            acc = acc * 10u64 + (d - 48u8).to_u64()
+                            k = k + 1u64
+                        }
+                        cl = .Some(acc)
+                    }
+                }
+            }
+            line_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    cl
+}
+
+/// Parses one `Content-Length` framed JSON-RPC message starting at `buf[start..]`.
+/// Supports `\r\n\r\n` and `\n\n` header terminators, multiple headers, and recovery
+/// on malformed headers (`FRAME_BAD_HEADER` reports how many bytes to skip).
+pub fn parse_lsp_frame(buf: [u8], start: u64) -> FrameParseResult {
+    let n: u64 = buf.len()
+    if start >= n {
+        return FrameParseResult { status: FRAME_NEED_MORE, body: "", consumed: 0u64 }
+    }
+    // Search for `\r\n\r\n` (or `\n\n`).
+    let i: u64 = start
+    let hdr_end: u64 = 0u64
+    let body_start: u64 = 0u64
+    let found: bool = false
+    while i < n {
+        if i + 4u64 <= n
+            && buf[i] == 13u8 && buf[i + 1u64] == 10u8
+            && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8
+        {
+            hdr_end = i
+            body_start = i + 4u64
+            found = true
+            break
+        }
+        if i + 2u64 <= n && buf[i] == 10u8 && buf[i + 1u64] == 10u8 {
+            hdr_end = i
+            body_start = i + 2u64
+            found = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !found {
+        // Bound header wait against runaway junk (> 64 KiB without terminator).
+        if n - start > 65536u64 {
+            return FrameParseResult { status: FRAME_BAD_HEADER, body: "", consumed: n - start }
+        }
+        return FrameParseResult { status: FRAME_NEED_MORE, body: "", consumed: 0u64 }
+    }
+    let content_len: u64 = match parse_content_length_headers(buf[start..hdr_end]) {
+        .Some(v) => v,
+        .None => return FrameParseResult { status: FRAME_BAD_HEADER, body: "", consumed: body_start - start },
+    }
+    if content_len > 67108864u64 {
+        return FrameParseResult { status: FRAME_BAD_HEADER, body: "", consumed: body_start - start }
+    }
+    if n - body_start < content_len {
+        return FrameParseResult { status: FRAME_NEED_MORE, body: "", consumed: 0u64 }
+    }
+    let bslice: [u8] = buf[body_start..(body_start + content_len)]
+    let body_str: str = try {
+        std.text.from_utf8_slice(bslice)?
+    } catch {
+        std.Malformed { .. } => {
+            return FrameParseResult { status: FRAME_BAD_HEADER, body: "", consumed: (body_start + content_len) - start }
+        }
+    }
+    FrameParseResult { status: FRAME_OK, body: body_str, consumed: (body_start + content_len) - start }
+}
+
+pub struct LspStream {
+    pub buf: std.bytes.Bytes,
+    pub pos: u64,
+    pub eof: bool,
+}
+
+pub fn LspStream.new() -> LspStream {
+    LspStream { buf: std.bytes.Bytes.new(), pos: 0u64, eof: false }
+}
+
+fn compact_stream(mut s: LspStream) {
+    if s.pos == 0u64 { return }
+    let bv: [u8] = s.buf.view_of()
+    if s.pos >= bv.len() {
+        s.buf = std.bytes.Bytes.new()
+        s.pos = 0u64
+        return
+    }
+    if s.pos >= 4096u64 || s.pos * 2u64 >= bv.len() {
+        let nb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bv.len() - s.pos)
+        nb.push_bytes(bv[s.pos..bv.len()])
+        s.buf = move nb
+        s.pos = 0u64
+    }
+}
+
+pub fn read_lsp_message(mut s: LspStream) -> Option<str> needs { std.sys.Host } fails { std.sys.IoError } {
+    while true {
+        let fr: FrameParseResult = parse_lsp_frame(s.buf.view_of(), s.pos)
+        if fr.status == FRAME_OK {
+            s.pos = s.pos + fr.consumed
+            compact_stream(mut s)
+            return .Some(fr.body)
+        }
+        if fr.status == FRAME_BAD_HEADER {
+            s.pos = s.pos + fr.consumed
+            compact_stream(mut s)
+            continue
+        }
+        if s.eof {
+            return .None
+        }
+        let nread: u64 = std.sys.Stdio.read_in(mut s.buf)?
+        if nread == 0u64 {
+            s.eof = true
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn write_lsp_message(payload: view str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let hdr: str = "Content-Length: ${payload.len()}\r\n\r\n"
+    std.sys.Stdio.write_out(hdr)?
+    std.sys.Stdio.write_out(payload)?
+}

@@ -1,0 +1,444 @@
+namespace taut_driver
+
+// Phase 5A (Milestone 5A.3) — Zero-dependency `taut.toml` project manifest parser.
+// Supports [package], [build], [verify], and [test] sections with strict validation.
+
+pub struct ManifestError {
+    pub line: u32,
+    pub message: str,
+}
+
+pub struct TautManifest {
+    pub has_file: bool,
+    pub name: str,
+    pub version: str,
+    pub edition: str,
+    pub src_dir: str,
+    pub out_dir: str,
+    pub cache_dir: str,
+    pub sourcemap: bool,
+    pub emit_package_json: bool,
+    pub opt: bool,
+    pub verified: bool,
+    pub seed: u64,
+    pub rlimit: u64,
+    pub z3_only: bool,
+    pub runtime: str,
+}
+
+pub fn TautManifest.defaults() -> TautManifest {
+    TautManifest {
+        has_file: false,
+        name: "",
+        version: "0.1.0",
+        edition: "2026",
+        src_dir: "src",
+        out_dir: "dist",
+        cache_dir: ".taut-cache",
+        sourcemap: false,
+        emit_package_json: false,
+        opt: false,
+        verified: false,
+        seed: 0u64,
+        rlimit: 0u64,
+        z3_only: false,
+        runtime: "bun",
+    }
+}
+
+pub struct ManifestLoadResult {
+    pub ok: bool,
+    pub manifest: TautManifest,
+    pub error: ManifestError,
+}
+
+fn manifest_err(line: u32, msg: view str) -> ManifestLoadResult {
+    ManifestLoadResult {
+        ok: false,
+        manifest: TautManifest.defaults(),
+        error: ManifestError {
+            line,
+            message: msg.to_owned(),
+        },
+    }
+}
+
+fn trim_ws(s: view str) -> view str {
+    let start: u64 = 0u64
+    let end: u64 = s.len()
+    while start < end {
+        let b: u8 = s.byte(start)
+        if b == 32u8 || b == 9u8 || b == 13u8 {
+            start = start + 1u64
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b: u8 = s.byte(end - 1u64)
+        if b == 32u8 || b == 9u8 || b == 13u8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    s[start..end]
+}
+
+fn strip_toml_comment(line: view str) -> Option<view str> {
+    let in_str: bool = false
+    let esc: bool = false
+    let i: u64 = 0u64
+    let n: u64 = line.len()
+    while i < n {
+        let b: u8 = line.byte(i)
+        if in_str {
+            if esc {
+                esc = false
+            } else if b == 92u8 {
+                esc = true
+            } else if b == 34u8 {
+                in_str = false
+            }
+        } else {
+            if b == 34u8 {
+                in_str = true
+            } else if b == 35u8 {
+                return .Some(line[0u64..i])
+            }
+        }
+        i = i + 1u64
+    }
+    if in_str {
+        return .None
+    }
+    .Some(line)
+}
+
+fn parse_toml_string(val: view str) -> Option<str> {
+    if val.len() < 2u64 || val.byte(0u64) != 34u8 || val.byte(val.len() - 1u64) != 34u8 {
+        return .None
+    }
+    let inner: view str = val[1u64..(val.len() - 1u64)]
+    let out = std.bytes.Bytes.with_capacity(inner.len())
+    let i: u64 = 0u64
+    let n: u64 = inner.len()
+    while i < n {
+        let b: u8 = inner.byte(i)
+        if b == 92u8 {
+            if i + 1u64 >= n { return .None }
+            let nb: u8 = inner.byte(i + 1u64)
+            if nb == 34u8 { out.push_byte(34u8) }
+            else if nb == 92u8 { out.push_byte(92u8) }
+            else if nb == 110u8 { out.push_byte(10u8) }
+            else if nb == 114u8 { out.push_byte(13u8) }
+            else if nb == 116u8 { out.push_byte(9u8) }
+            else { return .None }
+            i = i + 2u64
+        } else if b == 34u8 {
+            return .None
+        } else {
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+    let s: str = try { std.bytes.Bytes.into_str(move out)? } catch { _ => return .None }
+    .Some(s)
+}
+
+fn parse_toml_bool(val: view str) -> Option<bool> {
+    if val == "true" { .Some(true) }
+    else if val == "false" { .Some(false) }
+    else { .None }
+}
+
+fn parse_toml_u64(val: view str) -> Option<u64> {
+    if val.len() == 0u64 { return .None }
+    let acc: u64 = 0u64
+    let digits: u64 = 0u64
+    let prev_us: bool = true
+    let i: u64 = 0u64
+    while i < val.len() {
+        let b: u8 = val.byte(i)
+        if b == 95u8 {
+            if prev_us || i + 1u64 >= val.len() { return .None }
+            prev_us = true
+            i = i + 1u64
+            continue
+        }
+        if b < 48u8 || b > 57u8 { return .None }
+        prev_us = false
+        let d: u64 = (b - 48u8).to_u64()
+        if acc > (18446744073709551615u64 - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+        digits = digits + 1u64
+        i = i + 1u64
+    }
+    if digits == 0u64 { return .None }
+    .Some(acc)
+}
+
+fn is_valid_toml_key(k: view str) -> bool {
+    if k.len() == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < k.len() {
+        let b: u8 = k.byte(i)
+        let ok: bool = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+        if !ok { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn parse_taut_manifest(src: view str) -> ManifestLoadResult {
+    let m: TautManifest = TautManifest.defaults()
+    m.has_file = true
+    let section: str = ""
+    let seen_pkg: bool = false
+    let seen_build: bool = false
+    let seen_verify: bool = false
+    let seen_test: bool = false
+
+    let line_num: u32 = 1u32
+    let pos: u64 = 0u64
+    let n: u64 = src.len()
+    while pos <= n {
+        let end: u64 = pos
+        while end < n && src.byte(end) != 10u8 {
+            end = end + 1u64
+        }
+        let raw_line: view str = src[pos..end]
+        let no_comment: view str = match strip_toml_comment(raw_line) {
+            .Some(v) => v,
+            .None => return manifest_err(line_num, "unterminated string literal"),
+        }
+        let line: view str = trim_ws(no_comment)
+        if line.len() > 0u64 {
+            if line.byte(0u64) == 91u8 {
+                if line.byte(line.len() - 1u64) != 93u8 {
+                    return manifest_err(line_num, "unterminated section header")
+                }
+                let sec: view str = trim_ws(line[1u64..(line.len() - 1u64)])
+                if sec == "package" || sec == "project" {
+                    if seen_pkg { return manifest_err(line_num, "duplicate section [${sec}]") }
+                    seen_pkg = true
+                    section = "package"
+                } else if sec == "build" {
+                    if seen_build { return manifest_err(line_num, "duplicate section [build]") }
+                    seen_build = true
+                    section = "build"
+                } else if sec == "verify" {
+                    if seen_verify { return manifest_err(line_num, "duplicate section [verify]") }
+                    seen_verify = true
+                    section = "verify"
+                } else if sec == "test" {
+                    if seen_test { return manifest_err(line_num, "duplicate section [test]") }
+                    seen_test = true
+                    section = "test"
+                } else {
+                    return manifest_err(line_num, "unknown section '[${sec}]'")
+                }
+            } else {
+                if section.len() == 0u64 {
+                    return manifest_err(line_num, "key-value pair must appear inside a [section]")
+                }
+                let eq_idx: i64 = -1i64
+                let ki: u64 = 0u64
+                while ki < line.len() {
+                    if line.byte(ki) == 61u8 {
+                        eq_idx = ki.to_i64()
+                        break
+                    }
+                    ki = ki + 1u64
+                }
+                if eq_idx < 0i64 {
+                    return manifest_err(line_num, "expected 'key = value'")
+                }
+                let eq_u: u64 = eq_idx.to_u64()
+                let key: view str = trim_ws(line[0u64..eq_u])
+                let val: view str = trim_ws(line[(eq_u + 1u64)..line.len()])
+                if !is_valid_toml_key(key) {
+                    return manifest_err(line_num, "invalid key '${key}'")
+                }
+                if section == "package" {
+                    if key == "name" {
+                        match parse_toml_string(val) {
+                            .Some(s) => m.name = s,
+                            .None => return manifest_err(line_num, "expected string for package.name"),
+                        }
+                    } else if key == "version" {
+                        match parse_toml_string(val) {
+                            .Some(s) => m.version = s,
+                            .None => return manifest_err(line_num, "expected string for package.version"),
+                        }
+                    } else if key == "edition" {
+                        match parse_toml_string(val) {
+                            .Some(s) => m.edition = s,
+                            .None => return manifest_err(line_num, "expected string for package.edition"),
+                        }
+                    } else {
+                        return manifest_err(line_num, "unknown key '${key}' in [package]")
+                    }
+                } else if section == "build" {
+                    if key == "src_dir" {
+                        match parse_toml_string(val) {
+                            .Some(s) => m.src_dir = s,
+                            .None => return manifest_err(line_num, "expected string for build.src_dir"),
+                        }
+                    } else if key == "out_dir" {
+                        match parse_toml_string(val) {
+                            .Some(s) => m.out_dir = s,
+                            .None => return manifest_err(line_num, "expected string for build.out_dir"),
+                        }
+                    } else if key == "cache_dir" {
+                        match parse_toml_string(val) {
+                            .Some(s) => m.cache_dir = s,
+                            .None => return manifest_err(line_num, "expected string for build.cache_dir"),
+                        }
+                    } else if key == "sourcemap" {
+                        match parse_toml_bool(val) {
+                            .Some(b) => m.sourcemap = b,
+                            .None => return manifest_err(line_num, "expected boolean for build.sourcemap"),
+                        }
+                    } else if key == "emit_package_json" {
+                        match parse_toml_bool(val) {
+                            .Some(b) => m.emit_package_json = b,
+                            .None => return manifest_err(line_num, "expected boolean for build.emit_package_json"),
+                        }
+                    } else if key == "opt" {
+                        match parse_toml_bool(val) {
+                            .Some(b) => m.opt = b,
+                            .None => return manifest_err(line_num, "expected boolean for build.opt"),
+                        }
+                    } else if key == "verified" {
+                        match parse_toml_bool(val) {
+                            .Some(b) => m.verified = b,
+                            .None => return manifest_err(line_num, "expected boolean for build.verified"),
+                        }
+                    } else {
+                        return manifest_err(line_num, "unknown key '${key}' in [build]")
+                    }
+                } else if section == "verify" {
+                    if key == "seed" {
+                        match parse_toml_u64(val) {
+                            .Some(v) => m.seed = v,
+                            .None => return manifest_err(line_num, "expected non-negative integer for verify.seed"),
+                        }
+                    } else if key == "rlimit" {
+                        match parse_toml_u64(val) {
+                            .Some(v) => m.rlimit = v,
+                            .None => return manifest_err(line_num, "expected non-negative integer for verify.rlimit"),
+                        }
+                    } else if key == "z3_only" {
+                        match parse_toml_bool(val) {
+                            .Some(b) => m.z3_only = b,
+                            .None => return manifest_err(line_num, "expected boolean for verify.z3_only"),
+                        }
+                    } else {
+                        return manifest_err(line_num, "unknown key '${key}' in [verify]")
+                    }
+                } else if section == "test" {
+                    if key == "runtime" {
+                        match parse_toml_string(val) {
+                            .Some(s) => {
+                                if s != "bun" && s != "node" {
+                                    return manifest_err(line_num, "test.runtime must be 'bun' or 'node', got '${s}'")
+                                }
+                                m.runtime = s
+                            },
+                            .None => return manifest_err(line_num, "expected string for test.runtime"),
+                        }
+                    } else {
+                        return manifest_err(line_num, "unknown key '${key}' in [test]")
+                    }
+                }
+            }
+        }
+        if end >= n { break }
+        pos = end + 1u64
+        line_num = line_num + 1u32
+    }
+    ManifestLoadResult {
+        ok: true,
+        manifest: m,
+        error: ManifestError { line: 0u32, message: "" },
+    }
+}
+
+pub fn load_manifest_if_present(root_dir: view str) -> ManifestLoadResult needs { std.sys.Host } fails { std.sys.IoError } {
+    let base: view str = if root_dir.len() > 0u64 { root_dir } else { "." }
+    let p: str = "${base}/taut.toml"
+    if !std.sys.Fs.exists(p)? {
+        return ManifestLoadResult {
+            ok: true,
+            manifest: TautManifest.defaults(),
+            error: ManifestError { line: 0u32, message: "" },
+        }
+    }
+    let text: str = try {
+        std.sys.Fs.read_text(p)?
+    } catch {
+        std.Malformed { .. } => return manifest_err(1u32, "taut.toml is not valid UTF-8"),
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+    }
+    parse_taut_manifest(text)
+}
+
+test "manifest defaults and full parse" {
+    let toml: str = r#"# Project manifest
+[package]
+name = "billing-core"
+version = "1.2.3" # inline comment
+edition = "2026"
+
+[build]
+src_dir = "src"
+out_dir = "build"
+cache_dir = ".cache/taut"
+sourcemap = true
+emit_package_json = true
+opt = true
+verified = true
+
+[verify]
+seed = 42
+rlimit = 2_000_000
+z3_only = true
+
+[test]
+runtime = "node"
+"#
+    let r = parse_taut_manifest(toml)
+    assert r.ok
+    assert r.manifest.has_file
+    assert r.manifest.name == "billing-core"
+    assert r.manifest.version == "1.2.3"
+    assert r.manifest.out_dir == "build"
+    assert r.manifest.cache_dir == ".cache/taut"
+    assert r.manifest.sourcemap
+    assert r.manifest.emit_package_json
+    assert r.manifest.opt
+    assert r.manifest.verified
+    assert r.manifest.seed == 42u64
+    assert r.manifest.rlimit == 2000000u64
+    assert r.manifest.z3_only
+    assert r.manifest.runtime == "node"
+}
+
+test "manifest rejects bad section, key, type, runtime, quote" {
+    assert !parse_taut_manifest("[unknown]\na = 1\n").ok
+    assert !parse_taut_manifest("[build]\nbogus = true\n").ok
+    assert !parse_taut_manifest("[build]\nopt = \"yes\"\n").ok
+    assert !parse_taut_manifest("[verify]\nseed = -1\n").ok
+    assert !parse_taut_manifest("[verify]\nseed = _1\n").ok
+    assert !parse_taut_manifest("[verify]\nseed = 1__0\n").ok
+    assert !parse_taut_manifest("[verify]\nseed = 1_\n").ok
+    assert !parse_taut_manifest("[test]\nruntime = \"deno\"\n").ok
+    assert !parse_taut_manifest("[package]\nname = \"unterminated\n").ok
+    assert !parse_taut_manifest("name = \"outside\"\n").ok
+    assert !parse_taut_manifest("[build]\nopt = true\n[build]\nopt = false\n").ok
+    let proj_alias = parse_taut_manifest("[project]\nname = \"legacy\"\n")
+    assert proj_alias.ok
+    assert proj_alias.manifest.name == "legacy"
+    assert !parse_taut_manifest("[package]\nname = \"a\"\n[project]\nname = \"b\"\n").ok
+}

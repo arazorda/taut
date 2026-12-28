@@ -1,0 +1,343 @@
+namespace taut_driver
+
+// Phase 5A (Milestone 5A.3) — `tautc init` project scaffolder with 3 verified-ready templates:
+//   - `core` (default): L3 verified ledger core with contracts & unit test
+//   - `async`:          L1 server service with Scope, Async, Ref, and `simulate` test
+//   - `ui`:             L3 verified counter machine & View(M) UI
+
+pub fn validate_package_name(name: view str) -> bool {
+    let n: u64 = name.len()
+    if n == 0u64 || n > 64u64 { return false }
+    let first: u8 = name.byte(0u64)
+    if first < 97u8 || first > 122u8 { return false }
+    let i: u64 = 1u64
+    while i < n {
+        let b: u8 = name.byte(i)
+        let ok: bool = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+        if !ok { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn pkg_name_to_mod_prefix(name: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    let cap_next: bool = true
+    let i: u64 = 0u64
+    while i < name.len() {
+        let b: u8 = name.byte(i)
+        if b == 45u8 || b == 95u8 {
+            cap_next = true
+        } else if cap_next && b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+            cap_next = false
+        } else {
+            out.push_byte(b)
+            cap_next = false
+        }
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "App" }
+}
+
+fn dir_basename(path: view str) -> view str {
+    let end: u64 = path.len()
+    while end > 1u64 && (path.byte(end - 1u64) == 47u8 || path.byte(end - 1u64) == 92u8) {
+        end = end - 1u64
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < end {
+        let b: u8 = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    path[start..end]
+}
+
+fn render_taut_toml(pkg_name: view str, tmpl: view str) -> str {
+    if tmpl == "core" {
+        "[package]\nname = \"${pkg_name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[build]\nsrc_dir = \"src\"\nout_dir = \"dist\"\ncache_dir = \".taut-cache\"\nsourcemap = true\nemit_package_json = true\nopt = true\nverified = true\n\n[verify]\nseed = 0\nrlimit = 1000000\nz3_only = false\n\n[test]\nruntime = \"bun\"\n"
+    } else if tmpl == "ui" {
+        "[package]\nname = \"${pkg_name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[build]\nsrc_dir = \"src\"\nout_dir = \"dist\"\ncache_dir = \".taut-cache\"\nsourcemap = true\nemit_package_json = true\nopt = true\nverified = true\n\n[verify]\nseed = 0\nrlimit = 1000000\nz3_only = false\n\n[test]\nruntime = \"bun\"\n"
+    } else {
+        "[package]\nname = \"${pkg_name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[build]\nsrc_dir = \"src\"\nout_dir = \"dist\"\ncache_dir = \".taut-cache\"\nsourcemap = true\nemit_package_json = true\nopt = true\nverified = false\n\n[test]\nruntime = \"bun\"\n"
+    }
+}
+
+fn template_core_tt() -> str {
+    r#"module App.Ledger
+level L3
+realm shared
+
+pub domain Amount = Int in 0..=1_000_000_000
+
+pub error TransferError =
+  | InsufficientFunds { available: Amount, requested: Amount }
+  | Overflow
+
+pub struct BalancePair {
+  from: Amount,
+  to: Amount,
+}
+
+pub export fn transfer(from: Amount, to: Amount, amount: Amount) -> BalancePair
+  fails TransferError
+  uses {}
+  requires amount > 0
+  ensures match outcome {
+    Ok(next) => next.from + next.to == from + to,
+    Fail(_) => true,
+  }
+= {
+  if from < amount {
+    fail InsufficientFunds { available: from, requested: amount }
+  }
+  if to > Amount.max - amount {
+    fail Overflow
+  }
+  BalancePair {
+    from: from - amount,
+    to: to + amount,
+  }
+}
+
+test "transfer conserves total" = {
+  try {
+    let p = transfer(from: 100, to: 25, amount: 40)?
+    p.from == 60 && p.to == 65
+  } catch {
+    InsufficientFunds { .. } => false,
+    Overflow => false,
+  }
+}
+"#
+}
+
+fn template_async_tt() -> str {
+    r#"module App.Service
+level L1
+realm server
+
+pub fn increment(counter: Ref(Int)) -> Int
+  uses { Async }
+= {
+  let cur = Scope.step_read("ctr", fn() => Ref.get(counter)).await
+  Scope.step_write("ctr", fn() => { Ref.set(counter, cur + 1) }).await
+  Ref.get(counter)
+}
+
+pub export fn run_once(initial: Int) -> Int
+  uses { Async }
+= {
+  let counter = Ref.new(initial)
+  increment(counter: counter).await
+}
+
+simulate "concurrent increments" uses { Async } = {
+  let counter = Ref.new(0)
+  with_scope(fn(s) => {
+    let f1 = Scope.spawn(s, fn() => increment(counter: counter).await)
+    let f2 = Scope.spawn(s, fn() => increment(counter: counter).await)
+    let _ = f1.await
+    let _ = f2.await
+    Ref.get(counter) >= 1
+  }).await
+}
+"#
+}
+
+fn template_ui_tt() -> str {
+    r#"module App.Counter
+level L3
+realm shared
+
+import Core.Array
+
+pub domain Count = Int in 0..=1_000_000
+
+pub type Msg =
+  | Inc
+  | Dec
+  | Reset
+
+pub type Cmd =
+  | NoCmd
+
+pub fn init() -> (Count, Array(Cmd)) = (0, [])
+
+pub fn update(state: Count, msg: Msg) -> (Count, Array(Cmd))
+  ensures match outcome {
+    Ok(pair) => Array.len(pair.1) == 0,
+    Fail(_) => false,
+  }
+= match msg {
+  Inc => (if state < Count.max { state + 1 } else { state }, []),
+  Dec => (if state > 0 { state - 1 } else { state }, []),
+  Reset => (0, []),
+}
+
+pub export machine CounterMachine {
+  state: Count,
+  msg: Msg,
+  cmd: Cmd,
+  init: init,
+  update: update,
+}
+
+pub view counter_view(count: Count) -> View(Msg) content { Flow, Interactive } = {
+  div() {
+    button(kind: Button, on_click: Dec) { "-" }
+    button(kind: Button, on_click: Inc) { "+" }
+    button(kind: Button, on_click: Reset) { "Reset" }
+  }
+}
+"#
+}
+
+fn init_json_escape(s: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b < 32u8 {
+            let hi: u8 = b / 16u8
+            let lo: u8 = b % 16u8
+            out.push_str("\\u00")
+            out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+            out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+pub fn run_init_cli(args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let target_dir: str = "."
+    let has_dir: bool = false
+    let pkg_name: str = ""
+    let tmpl: str = "core"
+    let force: bool = false
+    let emit_json: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: view str = args[i]
+        if a == "--force" {
+            force = true
+        } else if a == "--json" {
+            emit_json = true
+        } else if a == "--name" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("tautc init: '--name' requires a value")
+                return 2u8
+            }
+            pkg_name = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a == "--template" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("tautc init: '--template' requires a value")
+                return 2u8
+            }
+            tmpl = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a.len() > 0u64 && a.byte(0u64) == 45u8 {
+            std.sys.Stdio.eprintln("tautc init: unknown option '${a}'")
+            return 2u8
+        } else if !has_dir {
+            target_dir = a.to_owned()
+            has_dir = true
+        } else {
+            std.sys.Stdio.eprintln("tautc init: unexpected argument '${a}'")
+            return 2u8
+        }
+        i = i + 1u64
+    }
+    if tmpl != "core" && tmpl != "async" && tmpl != "ui" {
+        std.sys.Stdio.eprintln("tautc init: unknown template '${tmpl}' (expected 'core', 'async', or 'ui')")
+        return 2u8
+    }
+    if pkg_name.len() == 0u64 {
+        let base: view str = dir_basename(target_dir)
+        if validate_package_name(base) {
+            pkg_name = base.to_owned()
+        } else {
+            pkg_name = "my-taut-app"
+        }
+    }
+    if !validate_package_name(pkg_name) {
+        std.sys.Stdio.eprintln("tautc init: invalid package name '${pkg_name}' (must match [a-z][a-z0-9_-]*)")
+        return 2u8
+    }
+    let toml_path: str = "${target_dir}/taut.toml"
+    if std.sys.Fs.exists(toml_path)? && !force {
+        std.sys.Stdio.eprintln("tautc init: '${toml_path}' already exists (pass --force to overwrite)")
+        return 1u8
+    }
+    let src_dir: str = "${target_dir}/src/App"
+    std.sys.Fs.make_dir_all(src_dir)?
+    let toml_src: str = render_taut_toml(pkg_name, tmpl)
+    std.sys.Fs.write_atomic(toml_path, std.bytes.of_str(toml_src).view_of())?
+    let gitignore_src: str = ".taut-cache/\ndist/\nnode_modules/\n"
+    std.sys.Fs.write_atomic("${target_dir}/.gitignore", std.bytes.of_str(gitignore_src).view_of())?
+    let main_file: str = if tmpl == "core" {
+        "src/App/Ledger.tt"
+    } else if tmpl == "async" {
+        "src/App/Service.tt"
+    } else {
+        "src/App/Counter.tt"
+    }
+    let main_src: str = if tmpl == "core" {
+        template_core_tt()
+    } else if tmpl == "async" {
+        template_async_tt()
+    } else {
+        template_ui_tt()
+    }
+    std.sys.Fs.write_atomic("${target_dir}/${main_file}", std.bytes.of_str(main_src).view_of())?
+
+    if emit_json {
+        let e_dir: str = init_json_escape(target_dir)
+        let e_name: str = init_json_escape(pkg_name)
+        let e_tmpl: str = init_json_escape(tmpl)
+        let e_file: str = init_json_escape(main_file)
+        std.sys.Stdio.write_out("{\"ok\":true,\"dir\":\"${e_dir}\",\"name\":\"${e_name}\",\"template\":\"${e_tmpl}\",\"files\":[\"taut.toml\",\".gitignore\",\"${e_file}\"]}\n")?
+    } else {
+        std.sys.Stdio.write_out("Initialized Taut project '${pkg_name}' (${tmpl}) in ${target_dir}\n")?
+        std.sys.Stdio.write_out("  taut.toml\n  .gitignore\n  ${main_file}\n")?
+    }
+    0u8
+}
+
+test "init validates package names and parses all 3 templates" {
+    assert validate_package_name("my-app")
+    assert validate_package_name("ledger_core2")
+    assert !validate_package_name("")
+    assert !validate_package_name("MyApp")
+    assert !validate_package_name("1app")
+    assert !validate_package_name("bad/name")
+    assert pkg_name_to_mod_prefix("my-taut_app") == "MyTautApp"
+
+    let a1 = try { taut_syntax.parse_module(template_core_tt(), false)? } catch { _ => { assert false; return } }
+    let a2 = try { taut_syntax.parse_module(template_async_tt(), false)? } catch { _ => { assert false; return } }
+    let a3 = try { taut_syntax.parse_module(template_ui_tt(), false)? } catch { _ => { assert false; return } }
+    assert a1.decls.len() > 0u64
+    assert a2.decls.len() > 0u64
+    assert a3.decls.len() > 0u64
+
+    let m = parse_taut_manifest(render_taut_toml("demo", "core"))
+    assert m.ok
+    assert m.manifest.name == "demo"
+    assert m.manifest.verified
+    assert m.manifest.sourcemap
+    assert init_json_escape("a\"b\\c\nd") == "a\\\"b\\\\c\\nd"
+}

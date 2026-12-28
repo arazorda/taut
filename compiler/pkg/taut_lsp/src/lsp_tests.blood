@@ -1,0 +1,247 @@
+namespace taut_lsp
+
+// Phase 5A (Milestone 5A.2) — Unit & ASan/UBSan tests for `taut_lsp`.
+
+fn build_lsp_frame(body: view str) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("Content-Length: ${body.len()}\r\n\r\n")
+    b.push_str(body)
+    b
+}
+
+test "lsp_json_parser_and_escapes" {
+    let raw: str = "{\"id\":42,\"ok\":true,\"no\":false,\"nil\":null,\"msg\":\"a\\nb\\t\\\"c\\\"\\\\d\\u0041\\uD83D\\uDE00\",\"arr\":[1,-2,3.5]}"
+    let doc: JsonDoc = match parse_json(raw) {
+        .Some(d) => d,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert json_as_i64(doc, json_get(doc, doc.root, "id") ?? 0u32) == .Some(42i64)
+    assert json_as_bool(doc, json_get(doc, doc.root, "ok") ?? 0u32) == .Some(true)
+    assert json_as_bool(doc, json_get(doc, doc.root, "no") ?? 0u32) == .Some(false)
+    let msg: str = json_as_str(doc, json_get(doc, doc.root, "msg") ?? 0u32) ?? ""
+    assert msg.contains("a\nb\t\"c\"\\dA")
+    assert msg.len() > 12u64
+    let arr: u32 = json_get(doc, doc.root, "arr") ?? 0u32
+    assert json_arr_len(doc, arr) == 3u32
+    assert json_as_i64(doc, json_arr_at(doc, arr, 1u32) ?? 0u32) == .Some(-2i64)
+
+    // Malformed inputs rejected cleanly.
+    assert parse_json("{bad}").is_none()
+    assert parse_json("[1,2").is_none()
+    assert parse_json("123 trailing").is_none()
+    assert parse_json("\"unterminated").is_none()
+}
+
+test "lsp_content_length_framing" {
+    let m1: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"shutdown\"}"
+    let m2: str = "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"
+
+    // Multi-header + pipelined frames.
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n")
+    buf.push_str("Content-Length: ${m1.len()}\r\n\r\n")
+    buf.push_str(m1)
+    buf.push_str("Content-Length: ${m2.len()}\r\n\r\n")
+    buf.push_str(m2)
+
+    let r1: FrameParseResult = parse_lsp_frame(buf.view_of(), 0u64)
+    assert r1.status == FRAME_OK
+    assert r1.body == m1
+    let r2: FrameParseResult = parse_lsp_frame(buf.view_of(), r1.consumed)
+    assert r2.status == FRAME_OK
+    assert r2.body == m2
+
+    // Partial body -> NEED_MORE.
+    let part: std.bytes.Bytes = std.bytes.Bytes.new()
+    part.push_str("Content-Length: 50\r\n\r\n{\"a\":1}")
+    let rp: FrameParseResult = parse_lsp_frame(part.view_of(), 0u64)
+    assert rp.status == FRAME_NEED_MORE
+
+    // Malformed header followed by valid frame -> BAD_HEADER skips junk, then recovers!
+    let junk: std.bytes.Bytes = std.bytes.Bytes.new()
+    junk.push_str("Bad-Header: nope\r\n\r\n")
+    junk.push_str("Content-Length: ${m2.len()}\r\n\r\n")
+    junk.push_str(m2)
+    let rj1: FrameParseResult = parse_lsp_frame(junk.view_of(), 0u64)
+    assert rj1.status == FRAME_BAD_HEADER
+    let rj2: FrameParseResult = parse_lsp_frame(junk.view_of(), rj1.consumed)
+    assert rj2.status == FRAME_OK
+    assert rj2.body == m2
+}
+
+test "lsp_uri_percent_encoding" {
+    let p: str = "/Users/dev/my project/src/App.tt"
+    let u: str = path_to_uri(p)
+    assert u == "file:///Users/dev/my%20project/src/App.tt"
+    assert uri_to_path(u) == p
+    assert uri_to_path("file://localhost/tmp/a%20b.tt") == "/tmp/a b.tt"
+}
+
+test "lsp_lifecycle_and_unknown_method" {
+    provide { std.sys.SystemFs } {
+        let st: LspState = LspState.new()
+        // Exit before shutdown -> code 1.
+        let r_early: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+        assert r_early.should_exit
+        assert r_early.exit_code == 1u8
+
+        let st2: LspState = LspState.new()
+        let ri: LspHandleResult = handle_lsp_message(mut st2, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///tmp/my%20proj\"}}")
+        assert ri.messages.len() == 1u64
+        assert ri.messages[0u64].contains("\"tautc-lsp\"")
+        assert ri.messages[0u64].contains("\"hoverProvider\":true")
+        assert ri.messages[0u64].contains("\"codeLensProvider\"")
+        assert st2.root_path == "/tmp/my proj"
+
+        let rinit: LspHandleResult = handle_lsp_message(mut st2, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+        assert rinit.messages.len() == 0u64
+
+        let runk: LspHandleResult = handle_lsp_message(mut st2, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"taut/unknown\"}")
+        assert runk.messages.len() == 1u64
+        assert runk.messages[0u64].contains("-32601")
+
+        let runk_n: LspHandleResult = handle_lsp_message(mut st2, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\"}")
+        assert runk_n.messages.len() == 0u64
+
+        let rs: LspHandleResult = handle_lsp_message(mut st2, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}")
+        assert rs.messages.len() == 1u64
+        assert rs.messages[0u64].contains("\"result\":null")
+
+        let re: LspHandleResult = handle_lsp_message(mut st2, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+        assert re.should_exit
+        assert re.exit_code == 0u8
+    }
+}
+
+test "lsp_diagnostics_didopen_didchange_didclose" {
+    provide { std.sys.SystemFs } {
+        let st: LspState = LspState.new()
+        let uri: str = "file:///tmp/demo/src/Demo.tt"
+        let bad: str = "module Demo\nlevel L3\nrealm shared\npub fn add(x: Int) -> Int = \"oops\"\n"
+        let open_msg: str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":${json_str(uri)},\"languageId\":\"taut\",\"version\":1,\"text\":${json_str(bad)}}}}"
+        let ro: LspHandleResult = handle_lsp_message(mut st, open_msg)
+        assert ro.messages.len() == 1u64
+        assert ro.messages[0u64].contains("textDocument/publishDiagnostics")
+        assert ro.messages[0u64].contains("TypeMismatch")
+        assert ro.messages[0u64].contains("\"severity\":1")
+
+        let good: str = "module Demo\nlevel L3\nrealm shared\npub fn add(x: Int) -> Int = x + 1\n"
+        let chg_msg: str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":${json_str(uri)},\"version\":2},\"contentChanges\":[{\"text\":${json_str(good)}}]}}"
+        let rc: LspHandleResult = handle_lsp_message(mut st, chg_msg)
+        assert rc.messages.len() == 1u64
+        assert rc.messages[0u64].contains("\"diagnostics\":[]")
+
+        let cls_msg: str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":${json_str(uri)}}}}"
+        let rcl: LspHandleResult = handle_lsp_message(mut st, cls_msg)
+        assert rcl.messages.len() == 1u64
+        assert rcl.messages[0u64].contains("\"diagnostics\":[]")
+    }
+}
+
+test "lsp_hover_definition_symbols_completion_fmt_codeaction_codelens" {
+    provide { std.sys.SystemFs } {
+        let root: str = "/tmp/taut_lsp_test_proj"
+        let cache_dir: str = "${root}/.taut-cache"
+        std.sys.Fs.make_dir_all(cache_dir)?
+
+        // Write a real `.tmi` v3 cache entry proving `Billing.Fee.calc` is bare-Proved.
+        let z32: [u8; 32] = taut_cache.zero_digest()
+        let tmi_entry: taut_cache.TmiEntry = taut_cache.TmiEntry {
+            module_name: "Billing.Fee",
+            file_name: "Billing.Fee.mjs",
+            dts_file_name: "Billing.Fee.d.ts",
+            map_file_name: "Billing.Fee.mjs.map",
+            runtime_check_specs: false,
+            evidence_tag: taut_cache.EVIDENCE_PROVED,
+            proved_by_z3_only: true,
+            fps: taut_cache.ModuleFingerprints {
+                fp_source: z32,
+                fp_ast: z32,
+                fp_exports: z32,
+                fp_deps_exports: z32,
+                fp_contracts: z32,
+                fp_codegen: z32,
+                fp_proof_local: z32,
+                fp_proof_transitive: z32,
+            },
+            js_bytes: std.bytes.Bytes.new(),
+            dts_bytes: std.bytes.Bytes.new(),
+            map_bytes: std.bytes.Bytes.new(),
+            exports: Vec.new(),
+            hoisted_len_caps: Vec.new(),
+            bare_proved_fns: ["Billing.Fee.calc"],
+        }
+        let tmi_bytes: std.bytes.Bytes = taut_cache.encode_tmi(tmi_entry)
+        let tmi_path: str = "${cache_dir}/${taut_cache.cache_file_name("Billing.Fee")}"
+        std.sys.Fs.write_atomic(tmi_path, tmi_bytes.view_of())?
+
+        let st: LspState = LspState.new()
+        let init_msg: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":${json_str(path_to_uri(root))}}}"
+        let _ = handle_lsp_message(mut st, init_msg)
+
+        let fee_uri: str = path_to_uri("${root}/src/Billing/Fee.tt")
+        let fee_src: str = "module Billing.Fee\nlevel L3\nrealm shared\npub domain Pos = Int in 1..=100\npub fn calc(x: Pos) -> Int\n  requires x > 0\n  ensures outcome == Ok(x + 1)\n= x + 1\n"
+        let _ = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":${json_str(fee_uri)},\"languageId\":\"taut\",\"version\":1,\"text\":${json_str(fee_src)}}}}")
+
+        let app_uri: str = path_to_uri("${root}/src/App.tt")
+        let app_src: str = "module App\nlevel L3\nrealm shared\nimport Core.Array\nimport Billing.Fee\npub fn main_fn(xs: Array(Int)) -> Int = {\n  let _ = Array.\n  Fee.calc(x: 1)\n}\n"
+        let _ = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":${json_str(app_uri)},\"languageId\":\"taut\",\"version\":1,\"text\":${json_str(app_src)}}}}")
+
+        // 1. Cross-module hover on `Fee.calc` shows signature, contracts, and `.tmi` Proved (bare) badge!
+        let r_hov: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":${json_str(app_uri)}},\"position\":{\"line\":7,\"character\":8}}}")
+        assert r_hov.messages.len() == 1u64
+        assert r_hov.messages[0u64].contains("pub fn calc(x: Pos) -> Int")
+        assert r_hov.messages[0u64].contains("requires: 1")
+        assert r_hov.messages[0u64].contains("ensures: 1")
+        assert r_hov.messages[0u64].contains("Proved (bare)")
+
+        // 2. Cross-module definition on `Fee.calc` jumps to `Billing/Fee.tt` line 4!
+        let r_def: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":${json_str(app_uri)}},\"position\":{\"line\":7,\"character\":8}}}")
+        assert r_def.messages.len() == 1u64
+        assert r_def.messages[0u64].contains("Billing/Fee.tt")
+        assert r_def.messages[0u64].contains("\"line\":4")
+
+        // 3. Document symbols on `Billing/Fee.tt` lists `Pos` and `calc`.
+        let r_sym: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":${json_str(fee_uri)}}}}")
+        assert r_sym.messages.len() == 1u64
+        assert r_sym.messages[0u64].contains("\"name\":\"Pos\"")
+        assert r_sym.messages[0u64].contains("\"name\":\"calc\"")
+
+        // 4. Dot-trigger completion on `Array.` lists `map` and `fold`.
+        let r_cmp: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":${json_str(app_uri)}},\"position\":{\"line\":6,\"character\":16}}}")
+        assert r_cmp.messages.len() == 1u64
+        assert r_cmp.messages[0u64].contains("\"label\":\"map\"")
+        assert r_cmp.messages[0u64].contains("\"label\":\"fold\"")
+
+        // 4b. Dot-trigger completion on incomplete unparseable `Fee.` still lists `calc`!
+        let inc_uri: str = path_to_uri("${root}/src/Incomplete.tt")
+        let inc_src: str = "module Incomplete\nlevel L3\nrealm shared\nimport Billing.Fee\npub fn g() -> Int = Fee.\n"
+        let _ = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":${json_str(inc_uri)},\"languageId\":\"taut\",\"version\":1,\"text\":${json_str(inc_src)}}}}")
+        let r_cmp2: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":${json_str(inc_uri)}},\"position\":{\"line\":4,\"character\":24}}}")
+        assert r_cmp2.messages.len() == 1u64
+        assert r_cmp2.messages[0u64].contains("\"label\":\"calc\"")
+
+        // 5. Formatting & CodeAction on an unformatted module.
+        let fmt_uri: str = path_to_uri("${root}/src/Messy.tt")
+        let messy: str = "module Messy\nlevel L3\nrealm shared\npub fn f(x:Int)->Int=x+1\n"
+        let _ = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":${json_str(fmt_uri)},\"languageId\":\"taut\",\"version\":1,\"text\":${json_str(messy)}}}}")
+        let r_fmt: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":${json_str(fmt_uri)}},\"options\":{\"tabSize\":2,\"insertSpaces\":true}}}")
+        assert r_fmt.messages.len() == 1u64
+        assert r_fmt.messages[0u64].contains("pub fn f(\\n  x: Int,\\n) -> Int\\n= x + 1")
+
+        let r_ca: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/codeAction\",\"params\":{\"textDocument\":{\"uri\":${json_str(fmt_uri)}},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":3,\"character\":0}},\"context\":{\"diagnostics\":[]}}}")
+        assert r_ca.messages.len() == 1u64
+        assert r_ca.messages[0u64].contains("Format Taut module")
+
+        // 6. CodeLens on `Billing/Fee.tt` shows `L3 · realm shared · Proved (bare)`.
+        let r_cl: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"textDocument/codeLens\",\"params\":{\"textDocument\":{\"uri\":${json_str(fee_uri)}}}}")
+        assert r_cl.messages.len() == 1u64
+        assert r_cl.messages[0u64].contains("L3 · realm shared · Proved (bare)")
+
+        // Cleanup test dir.
+        let _ = try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => {} }
+    }
+}
