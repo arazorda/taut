@@ -589,8 +589,8 @@ realm shared
 
 import Core.Text
 
-pub opaque type NonEmpty = Text
-  invariant !Text.is_empty(self)
+pub opaque type PosInt = Int
+  invariant self >= 1
 
 pub fn bad_ne() -> NonEmpty = NonEmpty.make("")
 pub fn good_ne() -> NonEmpty = NonEmpty.make("hello")
@@ -3661,5 +3661,841 @@ pub view v() -> View(Int) content { Flow } = {
         assert !es_h.proved_fns.contains("P4.FcAlias.pos_rec")
         assert !es_h.proved_fns.contains("P4.FcAlias.pos_local")
         assert es_h.proved_fns.contains("P4.FcAlias.pure_untouched")
+    }
+}
+
+// ============================================================================
+// Phase 6B Track 3 — Array.get Invariants, P1 SMT Models, Core.Map / Core.Set
+// SMT Models & Anti-Gaming Soundness Tests
+// ============================================================================
+
+fn p6b_has_dep(deps: [str], needle: view str) -> bool {
+    let i: u64 = 0u64
+    while i < deps.len() {
+        if deps[i] == needle { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn p6b_find_fn_report(rep: ProjectVerifyReport, mod_name: view str, fn_name: view str) -> view FnVerifyReport from { rep } {
+    let mi: u64 = 0u64
+    while mi < rep.modules.len() {
+        if rep.modules[mi].module_name == mod_name {
+            let fi: u64 = 0u64
+            while fi < rep.modules[mi].functions.len() {
+                if rep.modules[mi].functions[fi].fn_name == fn_name {
+                    return rep.modules[mi].functions[fi]
+                }
+                fi = fi + 1u64
+            }
+        }
+        mi = mi + 1u64
+    }
+    let _ = rep.z3_version
+    assert rep.z3_version == "__force_print__"
+    rep.modules[0u64].functions[0u64]
+}
+
+test "phase6b_smt_const_array_and_text_utf16_len" {
+    let p = SmtPool.new()
+    let arr_ib = smt_array_sort(mut p, p.int_sort, p.bool_sort)
+    let c_false = smt_const_array(mut p, arr_ib, smt_bool(p, false))
+    assert serialize_expr(p, c_false) == "((as const (Array Int Bool)) false)"
+
+    let arr_ii = smt_array_sort(mut p, p.int_sort, p.int_sort)
+    let c_zero = smt_const_array(mut p, arr_ii, smt_int(mut p, 0i64))
+    assert serialize_expr(p, c_zero) == "((as const (Array Int Int)) 0)"
+
+    // UTF-16 code-unit length vs scalar count (ASCII, BMP, surrogate pair)
+    assert utf8_scalar_count("hello") == 5i64
+    assert utf16_code_unit_len("hello") == 5i64
+    assert utf8_scalar_count("😀") == 1i64
+    assert utf16_code_unit_len("😀") == 2i64
+    assert utf8_scalar_count("a😀b") == 3i64
+    assert utf16_code_unit_len("a😀b") == 4i64
+}
+
+test "phase6b_array_get_element_invariants_closure" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let src = r#"module P6B.ArrGetInv
+level L3
+realm shared
+
+import Core.Array
+import Core.Text
+
+pub domain Positive = Int in 1..=1000
+
+pub struct Range {
+  lo: Int,
+  hi: Int,
+}
+  invariant self.lo <= self.hi
+
+pub opaque type PosInt = Int
+  invariant self >= 1
+
+pub fn get_pos_div(xs: Array(Positive), i: Int) -> Bool
+  requires i >= 0
+  requires i < Array.len(xs)
+  ensures match outcome {
+    Ok(r) => r == true,
+    Fail(_) => false,
+  }
+= 100 / Array.get(xs, i) >= 0
+
+pub fn idx_pos_bounds(xs: Array(Positive), i: Int) -> Positive
+  requires i >= 0
+  requires i < Array.len(xs)
+  ensures match outcome {
+    Ok(r) => r >= 1 && r <= 1000,
+    Fail(_) => false,
+  }
+= xs[i]
+
+pub fn get_pos_false_claim(xs: Array(Positive), i: Int) -> Positive
+  requires i >= 0
+  requires i < Array.len(xs)
+  ensures match outcome {
+    Ok(r) => r >= 2,
+    Fail(_) => false,
+  }
+= Array.get(xs, i)
+
+pub fn get_pos_unguarded(xs: Array(Positive), i: Int) -> Positive
+= Array.get(xs, i)
+
+pub fn get_struct_inv(xs: Array(Range), i: Int) -> Bool
+  requires i >= 0
+  requires i < Array.len(xs)
+  ensures match outcome {
+    Ok(r) => r == true,
+    Fail(_) => false,
+  }
+= {
+  let r = Array.get(xs, i)
+  r.lo <= r.hi
+}
+
+pub fn get_struct_false(xs: Array(Range), i: Int) -> Bool
+  requires i >= 0
+  requires i < Array.len(xs)
+  ensures match outcome {
+    Ok(r) => r == true,
+    Fail(_) => false,
+  }
+= {
+  let r = Array.get(xs, i)
+  r.lo < r.hi
+}
+
+pub fn get_opaque_inv(xs: Array(PosInt), i: Int) -> Bool
+  requires i >= 0
+  requires i < Array.len(xs)
+  ensures match outcome {
+    Ok(r) => r == true,
+    Fail(_) => false,
+  }
+= {
+  let one: PosInt = 1
+  Array.get(xs, i) >= one
+}
+
+pub fn get_opaque_false(xs: Array(PosInt), i: Int) -> Bool
+  requires i >= 0
+  requires i < Array.len(xs)
+  ensures match outcome {
+    Ok(r) => r == true,
+    Fail(_) => false,
+  }
+= {
+  let two: PosInt = 2
+  Array.get(xs, i) >= two
+}
+
+pub fn get_empty_pos_non_vacuous(xs: Array(Positive)) -> Positive
+  requires Array.len(xs) == 0
+  ensures match outcome {
+    Ok(r) => r == 1,
+    Fail(_) => false,
+  }
+= if Array.len(xs) > 0 { Array.get(xs, 0) } else { 1 }
+"#
+        let mrep = verify_source("src/P6B/ArrGetInv.tt", src, VerifyOptions.default())?
+        assert mrep.functions.len() == 9u64
+        let i: u64 = 0u64
+        while i < mrep.functions.len() {
+            let f = mrep.functions[i]
+            if f.fn_name == "get_pos_div"
+                || f.fn_name == "idx_pos_bounds"
+                || f.fn_name == "get_struct_inv"
+                || f.fn_name == "get_opaque_inv"
+                || f.fn_name == "get_empty_pos_non_vacuous"
+            {
+                assert f.status is EvidenceStatus.Proved
+                assert f.assumed_deps.len() == 0u64
+            } else {
+                assert f.status is EvidenceStatus.Refuted
+            }
+            i = i + 1u64
+        }
+    }
+}
+
+test "phase6b_p1_qf_lia_and_collection_lemma_models" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        // 1. Direct built-in Core.* test (zero Std.* stubs: real Core.Int, Core.Text, Core.Array + `++`)
+        let core_src = r#"module P6B.P1Core
+level L3
+realm shared
+
+import Core.Int
+import Core.Text
+import Core.Array
+
+pub domain Positive = Int in 1..=1000
+
+pub fn core_div_euclid_bare(x: Int, d: Int) -> Int
+  requires d > 0
+= Int.div_euclid(lhs: x, rhs: d)
+
+pub fn core_concat_len_ok(a: Text, b: Text) -> Text
+  ensures match outcome {
+    Ok(out) => Text.utf16_len(out) == Text.utf16_len(a) + Text.utf16_len(b),
+    Fail(_) => false,
+  }
+= a ++ b
+
+pub fn core_concat_nonempty_ok(a: Text, b: Text) -> Bool
+  requires !Text.is_empty(a)
+  ensures match outcome { Ok(r) => r == false, Fail(_) => false }
+= Text.is_empty(a ++ b)
+
+pub fn core_concat_len_false(a: Text, b: Text) -> Text
+  ensures match outcome {
+    Ok(out) => Text.utf16_len(out) == Text.utf16_len(a),
+    Fail(_) => false,
+  }
+= a ++ b
+
+pub fn core_rem_euclid_ok(x: Int, d: Int) -> Int
+  requires d > 0
+  ensures match outcome { Ok(r) => r >= 0 && r < d, Fail(_) => false }
+= Int.rem_euclid(lhs: x, rhs: d)
+
+pub fn core_rem_euclid_false(x: Int, d: Int) -> Int
+  requires d != 0
+  ensures match outcome { Ok(r) => r < 0, Fail(_) => false }
+= Int.rem_euclid(lhs: x, rhs: d)
+
+pub fn core_all_unsafe_cb(xs: Array(Int)) -> Bool
+= Array.all(xs, fn(x) => 100 / x > 0)
+
+pub fn core_count_unsafe_cb(xs: Array(Int)) -> Int
+= Array.count_by(xs, fn(x) => 100 / x > 0)
+
+pub fn core_count_pos_ok(xs: Array(Positive)) -> Int
+  ensures match outcome { Ok(c) => c >= 0 && c <= Array.len(xs), Fail(_) => false }
+= Array.count_by(xs, fn(x) => 100 / x > 0)
+"#
+        let mcore = verify_source("src/P6B/P1Core.tt", core_src, VerifyOptions.default())?
+        assert mcore.functions.len() == 9u64
+        let ci: u64 = 0u64
+        while ci < mcore.functions.len() {
+            let f = mcore.functions[ci]
+            if f.fn_name == "core_div_euclid_bare" {
+                assert f.status is EvidenceStatus.Proved && f.assumed_deps.len() == 0u64
+            } else if f.fn_name == "core_concat_len_ok" || f.fn_name == "core_concat_nonempty_ok" {
+                assert f.status is EvidenceStatus.ProvedModulo && p6b_has_dep(f.assumed_deps.view_of(), "tcb:text-concat-len")
+            } else if f.fn_name == "core_rem_euclid_ok" {
+                assert f.status is EvidenceStatus.ProvedModulo && p6b_has_dep(f.assumed_deps.view_of(), "tcb:int-rem-euclid")
+            } else if f.fn_name == "core_count_pos_ok" {
+                assert f.status is EvidenceStatus.ProvedModulo && p6b_has_dep(f.assumed_deps.view_of(), "tcb:array-hof-cb")
+            } else {
+                assert f.status is EvidenceStatus.Refuted
+            }
+            ci = ci + 1u64
+        }
+
+        // 2. Full P1 stdlib models (`Std.*` namespace matching `Core.*` SMT dispatch)
+        let std_opt = r#"module Std.Opt
+level L3
+realm shared
+pub type Option(a) = | None | Some(a)
+"#
+        let std_int = r#"module Std.Int
+level L3
+realm shared
+pub fn abs(_ x: Int) -> Int = if x >= 0 { x } else { 0 - x }
+@commutative
+pub fn min(_ a: Int, _ b: Int) -> Int = if a <= b { a } else { b }
+@commutative
+pub fn max(_ a: Int, _ b: Int) -> Int = if a >= b { a } else { b }
+pub fn clamp(_ x: Int, lo: Int, hi: Int) -> Int = if x < lo { lo } else if x > hi { hi } else { x }
+pub fn rem_euclid(_ a: Int, b: Int) -> Int = 0
+"#
+        let std_text = r#"module Std.Text
+level L3
+realm shared
+import Std.Opt
+pub fn utf16_len(_ s: Text) -> Int = 0
+pub fn trim(_ s: Text) -> Text = s
+pub fn trim_start(_ s: Text) -> Text = s
+pub fn trim_end(_ s: Text) -> Text = s
+pub fn slice_utf16(_ s: Text, start_utf16: Int, end_utf16: Int) -> Opt.Option(Text) = Opt.Option.None
+pub fn split(_ s: Text, sep: Text) -> Array(Text) = [s]
+pub fn contains(_ s: Text, sub: Text) -> Bool = false
+pub fn replace_all(_ s: Text, from: Text, to: Text) -> Text = s
+pub fn to_lower_ascii(_ s: Text) -> Text = s
+"#
+        let std_arr = r#"module Std.Array
+level L3
+realm shared
+import Std.Opt
+pub fn len(_ xs: Array(a)) -> Int = 0
+pub fn get(_ xs: Array(a), _ index: Int) -> a = xs[index]
+pub fn all(_ xs: Array(a), _ p: fn(a) -> Bool) -> Bool = true
+pub fn count_by(_ xs: Array(a), _ p: fn(a) -> Bool) -> Int = 0
+pub fn sum_by(_ xs: Array(a), _ f: fn(a) -> Int) -> Int = 0
+pub fn first(_ xs: Array(a)) -> Opt.Option(a) = Opt.Option.None
+pub fn last(_ xs: Array(a)) -> Opt.Option(a) = Opt.Option.None
+pub fn take(_ xs: Array(a), _ n: Int) -> Array(a) = xs
+pub fn drop(_ xs: Array(a), _ n: Int) -> Array(a) = xs
+pub fn filter(_ xs: Array(a), _ p: fn(a) -> Bool) -> Array(a) = xs
+pub fn any(_ xs: Array(a), _ p: fn(a) -> Bool) -> Bool = false
+pub fn find(_ xs: Array(a), _ p: fn(a) -> Bool) -> Opt.Option(a) = Opt.Option.None
+pub fn reverse(_ xs: Array(a)) -> Array(a) = xs
+pub fn sort_by(_ xs: Array(a), _ f: fn(a) -> Int) -> Array(a) = xs
+"#
+        let app_src = r#"module P6B.P1Models
+level L3
+realm shared
+
+import Std.Opt
+import Std.Int
+import Std.Text
+import Std.Array
+
+pub domain Positive = Int in 1..=1000
+
+-- 1. Bare-Proved QF_LIA/QF_DT models (ZERO TCB)
+pub fn p1_int_abs_ok(x: Int) -> Int
+  ensures match outcome { Ok(r) => r >= 0 && (r == x || r == 0 - x), Fail(_) => false }
+= Int.abs(x)
+
+pub fn p1_int_abs_false(x: Int) -> Int
+  ensures match outcome { Ok(r) => r > 0, Fail(_) => false }
+= Int.abs(x)
+
+pub fn p1_int_min_max_ok(a: Int, b: Int) -> Bool
+  requires a >= -1000 && a <= 1000
+  requires b >= -1000 && b <= 1000
+  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
+= Int.min(a, b) + Int.max(a, b) == a + b
+
+pub fn p1_int_clamp_ok(x: Int, lo: Int, hi: Int) -> Int
+  requires lo <= hi
+  ensures match outcome { Ok(r) => r >= lo && r <= hi, Fail(_) => false }
+= Int.clamp(x, lo: lo, hi: hi)
+
+pub fn p1_arr_first_last_pos(xs: Array(Positive)) -> Bool
+  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
+= {
+  let ok1 = match Array.first(xs) {
+    Opt.Option.Some(v) => v >= 1,
+    Opt.Option.None => Array.len(xs) == 0,
+  }
+  let ok2 = match Array.last(xs) {
+    Opt.Option.Some(v) => v >= 1,
+    Opt.Option.None => Array.len(xs) == 0,
+  }
+  ok1 && ok2
+}
+
+pub fn p1_arr_take_drop_ok(xs: Array(Int), n: Int) -> Bool
+  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
+= Array.len(Array.take(xs, n)) + Array.len(Array.drop(xs, n)) == Array.len(xs)
+
+pub fn p1_arr_drop_idx_ok(xs: Array(Int)) -> Bool
+  requires Array.len(xs) >= 2
+  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
+= Array.get(Array.drop(xs, 1), 0) == Array.get(xs, 1)
+
+-- 2. CollectionLemma(tcb_id) -> ProvedModulo (NEVER bare Proved!)
+pub fn p1_concat_len_ok(a: Text, b: Text) -> Text
+  ensures match outcome {
+    Ok(out) => Text.utf16_len(out) == Text.utf16_len(a) + Text.utf16_len(b),
+    Fail(_) => false,
+  }
+= a ++ b
+
+pub fn p1_concat_len_false(a: Text, b: Text) -> Text
+  ensures match outcome {
+    Ok(out) => Text.utf16_len(out) == Text.utf16_len(a),
+    Fail(_) => false,
+  }
+= a ++ b
+
+pub fn p1_trim_len_ok(s: Text) -> Bool
+  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
+= Text.utf16_len(Text.trim(s)) <= Text.utf16_len(s)
+  && Text.utf16_len(Text.trim_start(s)) <= Text.utf16_len(s)
+  && Text.utf16_len(Text.trim_end(s)) <= Text.utf16_len(s)
+
+pub fn p1_slice_len_ok(s: Text, a: Int, b: Int) -> Bool
+  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
+= match Text.slice_utf16(s, start_utf16: a, end_utf16: b) {
+  Opt.Option.Some(sub) => Text.utf16_len(sub) <= Text.utf16_len(s),
+  Opt.Option.None => true,
+}
+
+pub fn p1_trim_len_false(s: Text) -> Bool
+  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
+= Text.utf16_len(Text.trim(s)) < Text.utf16_len(s)
+
+pub fn p1_rem_euclid_ok(x: Int, d: Int) -> Int
+  requires d != 0
+  ensures match outcome { Ok(r) => r >= 0 && r < Int.abs(d), Fail(_) => false }
+= Int.rem_euclid(x, b: d)
+
+pub fn p1_rem_euclid_false(x: Int, d: Int) -> Int
+  requires d != 0
+  ensures match outcome { Ok(r) => r < 0, Fail(_) => false }
+= Int.rem_euclid(x, b: d)
+
+pub fn p1_filter_ok(xs: Array(Int)) -> Array(Int)
+  ensures match outcome {
+    Ok(out) => Array.len(out) <= Array.len(xs) && Array.all(out, fn(x) => x > 0),
+    Fail(_) => false,
+  }
+= Array.filter(xs, fn(x) => x > 0)
+
+pub fn p1_filter_pos_cb_ok(xs: Array(Positive)) -> Array(Positive)
+  ensures match outcome {
+    Ok(out) => Array.len(out) <= Array.len(xs),
+    Fail(_) => false,
+  }
+= Array.filter(xs, fn(x) => 100 / x > 0)
+
+pub fn p1_filter_false_len(xs: Array(Int)) -> Array(Int)
+  ensures match outcome {
+    Ok(out) => Array.len(out) == Array.len(xs),
+    Fail(_) => false,
+  }
+= Array.filter(xs, fn(x) => x > 0)
+
+pub fn p1_filter_unsafe_cb(xs: Array(Int)) -> Array(Int)
+= Array.filter(xs, fn(x) => 100 / x > 0)
+
+pub fn p1_hof_unsafe_any(xs: Array(Int)) -> Bool
+= Array.any(xs, fn(x) => 100 / x > 0)
+
+pub fn p1_hof_unsafe_find(xs: Array(Int)) -> Opt.Option(Int)
+= Array.find(xs, fn(x) => 100 / x > 0)
+
+pub fn p1_hof_unsafe_all(xs: Array(Int)) -> Bool
+= Array.all(xs, fn(x) => 100 / x > 0)
+
+pub fn p1_hof_unsafe_count(xs: Array(Int)) -> Int
+= Array.count_by(xs, fn(x) => 100 / x > 0)
+
+pub fn p1_find_pred_ok(xs: Array(Int)) -> Bool
+  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
+= match Array.find(xs, fn(x) => x > 10) {
+  Opt.Option.Some(v) => v > 10,
+  Opt.Option.None => true,
+}
+
+pub fn p1_count_bounds_ok(xs: Array(Int)) -> Int
+  ensures match outcome { Ok(c) => c >= 0 && c <= Array.len(xs), Fail(_) => false }
+= Array.count_by(xs, fn(x) => x > 0)
+
+pub fn p1_reverse_perm_ok(xs: Array(Int)) -> Array(Int)
+  ensures match outcome {
+    Ok(out) => Array.len(out) == Array.len(xs)
+      && Array.sum_by(out, fn(x) => x) == Array.sum_by(xs, fn(x) => x),
+    Fail(_) => false,
+  }
+= Array.reverse(xs)
+
+pub fn p1_sort_by_perm_ok(xs: Array(Int)) -> Array(Int)
+  ensures match outcome {
+    Ok(out) => Array.len(out) == Array.len(xs)
+      && Array.sum_by(out, fn(x) => x) == Array.sum_by(xs, fn(x) => x),
+    Fail(_) => false,
+  }
+= Array.sort_by(xs, fn(x) => x)
+
+pub fn p1_sort_by_unsafe_cb(xs: Array(Int)) -> Array(Int)
+= Array.sort_by(xs, fn(x) => 100 / x)
+
+pub fn p1_reverse_false_eq(xs: Array(Int)) -> Bool
+  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
+= Array.reverse(xs) == xs
+
+-- 3. Uninterpreted Text content ops -> strictly Unknown
+pub fn p1_text_split_unk(s: Text) -> Array(Text) = Text.split(s, sep: ",")
+pub fn p1_text_contains_unk(s: Text) -> Bool = Text.contains(s, sub: "a")
+pub fn p1_text_replace_unk(s: Text) -> Text = Text.replace_all(s, from: "a", to: "b")
+pub fn p1_text_lower_unk(s: Text) -> Text = Text.to_lower_ascii(s)
+"#
+        let paths: Vec<str> = Vec.new()
+        paths.push("src/Std/Opt.tt")
+        paths.push("src/Std/Int.tt")
+        paths.push("src/Std/Text.tt")
+        paths.push("src/Std/Array.tt")
+        paths.push("src/P6B/P1Models.tt")
+        let srcs: Vec<str> = Vec.new()
+        srcs.push(std_opt)
+        srcs.push(std_int)
+        srcs.push(std_text)
+        srcs.push(std_arr)
+        srcs.push(app_src)
+        let target: std.Set<str> = std.Set.new()
+        target.insert("P6B.P1Models")
+        let rep = verify_project_selected(paths, srcs, VerifyOptions.default(), target, Vec.new())?
+        assert rep.modules.len() > 0u64
+        let f_abs = p6b_find_fn_report(rep, "P6B.P1Models", "p1_int_abs_ok")
+        assert f_abs.status is EvidenceStatus.Proved && f_abs.assumed_deps.len() == 0u64
+        let f_mm = p6b_find_fn_report(rep, "P6B.P1Models", "p1_int_min_max_ok")
+        assert f_mm.status is EvidenceStatus.Proved && f_mm.assumed_deps.len() == 0u64
+        let f_cl = p6b_find_fn_report(rep, "P6B.P1Models", "p1_int_clamp_ok")
+        assert f_cl.status is EvidenceStatus.Proved && f_cl.assumed_deps.len() == 0u64
+        let f_fl = p6b_find_fn_report(rep, "P6B.P1Models", "p1_arr_first_last_pos")
+        assert f_fl.status is EvidenceStatus.Proved && f_fl.assumed_deps.len() == 0u64
+        let f_td = p6b_find_fn_report(rep, "P6B.P1Models", "p1_arr_take_drop_ok")
+        assert f_td.status is EvidenceStatus.Proved && f_td.assumed_deps.len() == 0u64
+        let f_di = p6b_find_fn_report(rep, "P6B.P1Models", "p1_arr_drop_idx_ok")
+        assert f_di.status is EvidenceStatus.Proved && f_di.assumed_deps.len() == 0u64
+        assert p6b_find_fn_report(rep, "P6B.P1Models", "p1_int_abs_false").status is EvidenceStatus.Refuted
+
+        // CollectionLemma(tcb_id) -> ProvedModulo with exact tcb_id (NEVER bare Proved!)
+        let f_cc = p6b_find_fn_report(rep, "P6B.P1Models", "p1_concat_len_ok")
+        assert f_cc.status is EvidenceStatus.ProvedModulo && p6b_has_dep(f_cc.assumed_deps.view_of(), "tcb:text-concat-len")
+        assert p6b_find_fn_report(rep, "P6B.P1Models", "p1_concat_len_false").status is EvidenceStatus.Refuted
+
+        let f_tr = p6b_find_fn_report(rep, "P6B.P1Models", "p1_trim_len_ok")
+        assert f_tr.status is EvidenceStatus.ProvedModulo && p6b_has_dep(f_tr.assumed_deps.view_of(), "tcb:text-shrink-len")
+        let f_sl = p6b_find_fn_report(rep, "P6B.P1Models", "p1_slice_len_ok")
+        assert f_sl.status is EvidenceStatus.ProvedModulo && p6b_has_dep(f_sl.assumed_deps.view_of(), "tcb:text-shrink-len")
+        assert p6b_find_fn_report(rep, "P6B.P1Models", "p1_trim_len_false").status is EvidenceStatus.Refuted
+
+        let f_rem = p6b_find_fn_report(rep, "P6B.P1Models", "p1_rem_euclid_ok")
+        assert f_rem.status is EvidenceStatus.ProvedModulo && p6b_has_dep(f_rem.assumed_deps.view_of(), "tcb:int-rem-euclid")
+        assert p6b_find_fn_report(rep, "P6B.P1Models", "p1_rem_euclid_false").status is EvidenceStatus.Refuted
+
+        let f_flt = p6b_find_fn_report(rep, "P6B.P1Models", "p1_filter_ok")
+        assert f_flt.status is EvidenceStatus.ProvedModulo
+        assert p6b_has_dep(f_flt.assumed_deps.view_of(), "tcb:array-filter")
+        assert p6b_has_dep(f_flt.assumed_deps.view_of(), "tcb:array-hof-cb")
+        let f_fpos = p6b_find_fn_report(rep, "P6B.P1Models", "p1_filter_pos_cb_ok")
+        assert f_fpos.status is EvidenceStatus.ProvedModulo && p6b_has_dep(f_fpos.assumed_deps.view_of(), "tcb:array-filter")
+        assert p6b_find_fn_report(rep, "P6B.P1Models", "p1_filter_false_len").status is EvidenceStatus.Refuted
+        assert p6b_find_fn_report(rep, "P6B.P1Models", "p1_filter_unsafe_cb").status is EvidenceStatus.Refuted
+
+        assert p6b_find_fn_report(rep, "P6B.P1Models", "p1_hof_unsafe_any").status is EvidenceStatus.Refuted
+        assert p6b_find_fn_report(rep, "P6B.P1Models", "p1_hof_unsafe_find").status is EvidenceStatus.Refuted
+        assert p6b_find_fn_report(rep, "P6B.P1Models", "p1_hof_unsafe_all").status is EvidenceStatus.Refuted
+        assert p6b_find_fn_report(rep, "P6B.P1Models", "p1_hof_unsafe_count").status is EvidenceStatus.Refuted
+
+        let f_fnd = p6b_find_fn_report(rep, "P6B.P1Models", "p1_find_pred_ok")
+        assert f_fnd.status is EvidenceStatus.ProvedModulo && p6b_has_dep(f_fnd.assumed_deps.view_of(), "tcb:array-hof-cb")
+        let f_cnt = p6b_find_fn_report(rep, "P6B.P1Models", "p1_count_bounds_ok")
+        assert f_cnt.status is EvidenceStatus.ProvedModulo && p6b_has_dep(f_cnt.assumed_deps.view_of(), "tcb:array-hof-cb")
+
+        let f_rev = p6b_find_fn_report(rep, "P6B.P1Models", "p1_reverse_perm_ok")
+        assert f_rev.status is EvidenceStatus.ProvedModulo && p6b_has_dep(f_rev.assumed_deps.view_of(), "tcb:array-perm")
+        let f_srt = p6b_find_fn_report(rep, "P6B.P1Models", "p1_sort_by_perm_ok")
+        assert f_srt.status is EvidenceStatus.ProvedModulo && p6b_has_dep(f_srt.assumed_deps.view_of(), "tcb:array-perm")
+        assert p6b_find_fn_report(rep, "P6B.P1Models", "p1_sort_by_unsafe_cb").status is EvidenceStatus.Refuted
+        assert p6b_find_fn_report(rep, "P6B.P1Models", "p1_reverse_false_eq").status is EvidenceStatus.Refuted
+
+        // Uninterpreted Text content ops -> strictly Unknown
+        assert p6b_find_fn_report(rep, "P6B.P1Models", "p1_text_split_unk").status is EvidenceStatus.Unknown
+        assert p6b_find_fn_report(rep, "P6B.P1Models", "p1_text_contains_unk").status is EvidenceStatus.Unknown
+        assert p6b_find_fn_report(rep, "P6B.P1Models", "p1_text_replace_unk").status is EvidenceStatus.Unknown
+        assert p6b_find_fn_report(rep, "P6B.P1Models", "p1_text_lower_unk").status is EvidenceStatus.Unknown
+
+        // Check-erasure eligibility: ONLY bare Proved (never ProvedModulo!)
+        let es = extract_bare_proved_fns(rep)
+        assert es.proved_fns.contains("P6B.P1Models.p1_int_abs_ok")
+        assert es.proved_fns.contains("P6B.P1Models.p1_arr_take_drop_ok")
+        assert !es.proved_fns.contains("P6B.P1Models.p1_concat_len_ok")
+        assert !es.proved_fns.contains("P6B.P1Models.p1_trim_len_ok")
+        assert !es.proved_fns.contains("P6B.P1Models.p1_rem_euclid_ok")
+        assert !es.proved_fns.contains("P6B.P1Models.p1_filter_ok")
+        assert !es.proved_fns.contains("P6B.P1Models.p1_reverse_perm_ok")
+    }
+}
+
+test "phase6b_map_set_smt_models_and_anti_gaming" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let std_opt = r#"module Std.Opt
+level L3
+realm shared
+pub type Option(a) = | None | Some(a)
+"#
+        let std_map = r#"module Std.Map
+level L3
+realm shared
+import Std.Opt
+pub type Map(k, v) = | Empty | Entry(k, v)
+pub fn empty() -> Map(k, v) = Empty
+pub fn singleton(_ key: k, _ value: v) -> Map(k, v) = Entry(key, value)
+pub fn size(_ m: Map(k, v)) -> Int = 0
+pub fn is_empty(_ m: Map(k, v)) -> Bool = true
+pub fn contains(_ m: Map(k, v), _ key: k) -> Bool = false
+pub fn get(_ m: Map(k, v), _ key: k) -> Opt.Option(v) = Opt.Option.None
+pub fn insert(_ m: Map(k, v), _ key: k, _ value: v) -> Map(k, v) = m
+pub fn remove(_ m: Map(k, v), _ key: k) -> Map(k, v) = m
+pub fn filter(_ m: Map(k, v), _ p: fn(k, v) -> Bool) -> Map(k, v) = m
+"#
+        let std_set = r#"module Std.Set
+level L3
+realm shared
+pub type Set(k) = | SEmpty | SEntry(k)
+pub fn empty() -> Set(k) = SEmpty
+pub fn singleton(_ key: k) -> Set(k) = SEntry(key)
+pub fn size(_ s: Set(k)) -> Int = 0
+pub fn is_empty(_ s: Set(k)) -> Bool = true
+pub fn contains(_ s: Set(k), _ key: k) -> Bool = false
+pub fn insert(_ s: Set(k), _ key: k) -> Set(k) = s
+pub fn remove(_ s: Set(k), _ key: k) -> Set(k) = s
+@commutative
+pub fn union(_ a: Set(k), _ b: Set(k)) -> Set(k) = a
+@commutative
+pub fn intersection(_ a: Set(k), _ b: Set(k)) -> Set(k) = a
+pub fn difference(_ a: Set(k), b: Set(k)) -> Set(k) = a
+"#
+        let app_src = r#"module P6B.MapSetSmt
+level L3
+realm shared
+
+import Std.Opt
+import Std.Map
+import Std.Set
+
+pub domain Positive = Int in 1..=1000
+
+-- 1. Positive Map rules (ProvedModulo, tcb:map-ops)
+pub fn map_insert_get_ok(m: Map.Map(Int, Int), k1: Int, k2: Int, v: Int) -> Bool
+  requires k1 != k2
+  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
+= {
+  let m1 = Map.insert(m, k1, v)
+  let hit = match Map.get(m1, k1) {
+    Opt.Option.Some(x) => x == v,
+    Opt.Option.None => false,
+  }
+  let miss = Map.get(m1, k2) == Map.get(m, k2)
+  hit && miss
+}
+
+pub fn map_size_insert_remove_ok(m: Map.Map(Int, Int), k: Int, v: Int) -> Bool
+  requires !Map.contains(m, k)
+  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
+= {
+  let m1 = Map.insert(m, k, v)
+  let m2 = Map.remove(m1, k)
+  Map.size(m1) == Map.size(m) + 1
+    && Map.size(m2) == Map.size(m)
+    && !Map.contains(m2, k)
+}
+
+-- 2. Canonical empty + L3 @complete determinacy across insertion orders!
+@complete
+pub fn map_insert_order_det(k1: Int, k2: Int, v1: Int, v2: Int) -> Map.Map(Int, Int)
+  requires k1 != k2
+  ensures match outcome {
+    Ok(r) => r == Map.insert(Map.insert(Map.empty(), k2, v2), k1, v1),
+    Fail(_) => false,
+  }
+= {
+  let e: Map.Map(Int, Int) = Map.empty()
+  Map.insert(Map.insert(e, k1, v1), k2, v2)
+}
+
+pub fn map_insert_remove_empty_eq(k: Int, v: Int) -> Bool
+  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
+= {
+  let e: Map.Map(Int, Int) = Map.empty()
+  Map.remove(Map.insert(e, k, v), k) == e
+}
+
+-- 3. Guarded element invariants on Map(Int, Positive)
+pub fn map_pos_get_div_ok(m: Map.Map(Int, Positive), k: Int) -> Bool
+  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
+= match Map.get(m, k) {
+  Opt.Option.Some(v) => 100 / v >= 0,
+  Opt.Option.None => true,
+}
+
+-- 4. ANTI-GAMING #1: Map cardinality vacuity attack MUST NOT prove (must be Vacuous!)
+pub fn map_card_vacuity_attack(m: Map.Map(Int, Int)) -> Int
+  requires Map.size(m) == 1
+  requires Map.contains(m, 1)
+  requires Map.contains(m, 2)
+  ensures match outcome { Ok(_) => 1 == 2, Fail(_) => false }
+= {
+  let _ = Map.remove(m, 1)
+  0
+}
+
+pub fn map_card_vacuity_sym_keys(m: Map.Map(Int, Int), k1: Int, k2: Int) -> Int
+  requires k1 != k2
+  requires Map.size(m) == 1
+  requires Map.contains(m, k1)
+  requires Map.contains(m, k2)
+  ensures match outcome { Ok(_) => 1 == 2, Fail(_) => false }
+= 0
+
+pub fn map_card_valid_false_claim(m: Map.Map(Int, Int)) -> Int
+  requires Map.size(m) == 2
+  requires Map.contains(m, 1)
+  requires Map.contains(m, 2)
+  ensures match outcome { Ok(_) => 1 == 2, Fail(_) => false }
+= {
+  let _ = Map.remove(m, 1)
+  0
+}
+
+-- 5. ANTI-GAMING #2: Map(Int, Positive) empty map default_V = 0 MUST NEVER prove 0 > 0 or false!
+pub fn map_empty_pos_no_0_gt_0(k: Int) -> Bool
+  ensures match outcome { Ok(_) => 0 > 0, Fail(_) => false }
+= {
+  let m: Map.Map(Int, Positive) = Map.empty()
+  Map.contains(m, k)
+}
+
+pub fn map_empty_pos_get_no_false(k: Int) -> Bool
+  ensures match outcome { Ok(_) => false, Fail(_) => false }
+= {
+  let m: Map.Map(Int, Positive) = Map.empty()
+  match Map.get(m, k) {
+    Opt.Option.Some(_) => true,
+    Opt.Option.None => false,
+  }
+}
+
+pub fn map_removed_pos_no_0_gt_0(v: Positive) -> Bool
+  ensures match outcome { Ok(_) => 0 > 0, Fail(_) => false }
+= {
+  let m0: Map.Map(Int, Positive) = Map.empty()
+  let m1 = Map.insert(m0, 1, v)
+  let m2 = Map.remove(m1, 1)
+  Map.contains(m2, 1)
+}
+
+-- 6. ANTI-GAMING #3: False Map size / unsafe filter callback
+pub fn map_insert_size_false(m: Map.Map(Int, Int), k: Int, v: Int) -> Map.Map(Int, Int)
+  ensures match outcome { Ok(out) => Map.size(out) == Map.size(m) + 1, Fail(_) => false }
+= Map.insert(m, k, v)
+
+pub fn map_filter_unsafe_cb(m: Map.Map(Int, Int)) -> Map.Map(Int, Int)
+= Map.filter(m, fn(k, v) => 100 / v > 0)
+
+pub fn map_filter_pos_cb_ok(m: Map.Map(Int, Positive)) -> Map.Map(Int, Positive)
+  ensures match outcome { Ok(out) => Map.size(out) <= Map.size(m), Fail(_) => false }
+= Map.filter(m, fn(k, v) => 100 / v > 0)
+
+-- 7. Symmetric Core.Set(k) positive + anti-gaming tests
+@complete
+pub fn set_insert_order_det(k1: Int, k2: Int) -> Set.Set(Int)
+  ensures match outcome {
+    Ok(r) => r == Set.insert(Set.insert(Set.empty(), k2), k1),
+    Fail(_) => false,
+  }
+= {
+  let e: Set.Set(Int) = Set.empty()
+  Set.insert(Set.insert(e, k1), k2)
+}
+
+pub fn set_union_contains_ok(a: Set.Set(Int), b: Set.Set(Int), k: Int) -> Bool
+  requires Set.contains(a, k)
+  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
+= Set.contains(Set.union(a, b), k)
+
+pub fn set_card_vacuity_attack(s: Set.Set(Int)) -> Int
+  requires Set.size(s) == 1
+  requires Set.contains(s, 1)
+  requires Set.contains(s, 2)
+  ensures match outcome { Ok(_) => 1 == 2, Fail(_) => false }
+= 0
+
+pub fn set_insert_size_false(s: Set.Set(Int), k: Int) -> Set.Set(Int)
+  ensures match outcome { Ok(out) => Set.size(out) == Set.size(s) + 1, Fail(_) => false }
+= Set.insert(s, k)
+"#
+        let paths: Vec<str> = Vec.new()
+        paths.push("src/Std/Opt.tt")
+        paths.push("src/Std/Map.tt")
+        paths.push("src/Std/Set.tt")
+        paths.push("src/P6B/MapSetSmt.tt")
+        let srcs: Vec<str> = Vec.new()
+        srcs.push(std_opt)
+        srcs.push(std_map)
+        srcs.push(std_set)
+        srcs.push(app_src)
+        let target: std.Set<str> = std.Set.new()
+        target.insert("P6B.MapSetSmt")
+        let rep = verify_project_selected(paths, srcs, VerifyOptions.default(), target, Vec.new())?
+        assert rep.modules.len() > 0u64
+        let f_ig = p6b_find_fn_report(rep, "P6B.MapSetSmt", "map_insert_get_ok")
+        assert f_ig.status is EvidenceStatus.ProvedModulo && p6b_has_dep(f_ig.assumed_deps.view_of(), "tcb:map-ops")
+        let f_sz = p6b_find_fn_report(rep, "P6B.MapSetSmt", "map_size_insert_remove_ok")
+        assert f_sz.status is EvidenceStatus.ProvedModulo && p6b_has_dep(f_sz.assumed_deps.view_of(), "tcb:map-ops")
+        let f_det = p6b_find_fn_report(rep, "P6B.MapSetSmt", "map_insert_order_det")
+        assert f_det.status is EvidenceStatus.ProvedModulo
+        assert f_det.determinacy.status is DeterminacyStatus.Complete
+        assert p6b_has_dep(f_det.assumed_deps.view_of(), "tcb:map-ops")
+        let f_eq = p6b_find_fn_report(rep, "P6B.MapSetSmt", "map_insert_remove_empty_eq")
+        assert f_eq.status is EvidenceStatus.ProvedModulo && p6b_has_dep(f_eq.assumed_deps.view_of(), "tcb:map-ops")
+        let f_pos = p6b_find_fn_report(rep, "P6B.MapSetSmt", "map_pos_get_div_ok")
+        assert f_pos.status is EvidenceStatus.ProvedModulo && p6b_has_dep(f_pos.assumed_deps.view_of(), "tcb:map-ops")
+
+        // ANTI-GAMING #1: Cardinality vacuity attack -> Vacuous!
+        let f_vac1 = p6b_find_fn_report(rep, "P6B.MapSetSmt", "map_card_vacuity_attack")
+        assert !f_vac1.vacuity.passed
+        assert f_vac1.status is EvidenceStatus.Vacuous
+        let f_vac2 = p6b_find_fn_report(rep, "P6B.MapSetSmt", "map_card_vacuity_sym_keys")
+        assert !f_vac2.vacuity.passed
+        assert f_vac2.status is EvidenceStatus.Vacuous
+        let f_vfalse = p6b_find_fn_report(rep, "P6B.MapSetSmt", "map_card_valid_false_claim")
+        assert f_vfalse.vacuity.passed
+        assert f_vfalse.status is EvidenceStatus.Refuted
+
+        // ANTI-GAMING #2: Map(Int, Positive) empty/removed absent-key default_V = 0 -> SAT vacuity + Refuted!
+        let f_e1 = p6b_find_fn_report(rep, "P6B.MapSetSmt", "map_empty_pos_no_0_gt_0")
+        assert f_e1.vacuity.passed
+        assert f_e1.status is EvidenceStatus.Refuted
+        let f_e2 = p6b_find_fn_report(rep, "P6B.MapSetSmt", "map_empty_pos_get_no_false")
+        assert f_e2.vacuity.passed
+        assert f_e2.status is EvidenceStatus.Refuted
+        let f_e3 = p6b_find_fn_report(rep, "P6B.MapSetSmt", "map_removed_pos_no_0_gt_0")
+        assert f_e3.vacuity.passed
+        assert f_e3.status is EvidenceStatus.Refuted
+
+        // ANTI-GAMING #3: False Map size & unsafe filter callback
+        assert p6b_find_fn_report(rep, "P6B.MapSetSmt", "map_insert_size_false").status is EvidenceStatus.Refuted
+        assert p6b_find_fn_report(rep, "P6B.MapSetSmt", "map_filter_unsafe_cb").status is EvidenceStatus.Refuted
+        let f_mfok = p6b_find_fn_report(rep, "P6B.MapSetSmt", "map_filter_pos_cb_ok")
+        assert f_mfok.status is EvidenceStatus.ProvedModulo && p6b_has_dep(f_mfok.assumed_deps.view_of(), "tcb:map-ops")
+
+        // Symmetric Core.Set(k)
+        let f_sdet = p6b_find_fn_report(rep, "P6B.MapSetSmt", "set_insert_order_det")
+        assert f_sdet.status is EvidenceStatus.ProvedModulo
+        assert f_sdet.determinacy.status is DeterminacyStatus.Complete
+        assert p6b_has_dep(f_sdet.assumed_deps.view_of(), "tcb:set-ops")
+        let f_su = p6b_find_fn_report(rep, "P6B.MapSetSmt", "set_union_contains_ok")
+        assert f_su.status is EvidenceStatus.ProvedModulo && p6b_has_dep(f_su.assumed_deps.view_of(), "tcb:set-ops")
+        let f_svac = p6b_find_fn_report(rep, "P6B.MapSetSmt", "set_card_vacuity_attack")
+        assert !f_svac.vacuity.passed
+        assert f_svac.status is EvidenceStatus.Vacuous
+        assert p6b_find_fn_report(rep, "P6B.MapSetSmt", "set_insert_size_false").status is EvidenceStatus.Refuted
+
+        // Check-erasure exclusion: ZERO Map/Set functions in bare_proved_fns!
+        let es = extract_bare_proved_fns(rep)
+        assert es.proved_fns.len() == 0u64
     }
 }

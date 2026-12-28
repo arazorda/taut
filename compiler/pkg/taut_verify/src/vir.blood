@@ -239,6 +239,8 @@ pub struct EncodedCtor {
 pub struct EncodedTypeInfo {
     pub sort: SmtSortId,
     pub is_array: bool,
+    pub is_map: bool,
+    pub is_set: bool,
     pub is_struct: bool,
     pub is_adt: bool,
     pub is_outcome: bool,
@@ -251,6 +253,22 @@ pub struct EncodedTypeInfo {
     pub arr_data_acc: str,
     pub arr_elem_ty: taut_typecheck.TypeId,
     pub arr_elem_sort: SmtSortId,
+    pub map_ctor: str,
+    pub map_present_acc: str,
+    pub map_value_acc: str,
+    pub map_size_acc: str,
+    pub map_key_ty: taut_typecheck.TypeId,
+    pub map_val_ty: taut_typecheck.TypeId,
+    pub map_key_sort: SmtSortId,
+    pub map_val_sort: SmtSortId,
+    pub map_present_arr_sort: SmtSortId,
+    pub map_value_arr_sort: SmtSortId,
+    pub set_ctor: str,
+    pub set_present_acc: str,
+    pub set_size_acc: str,
+    pub set_key_ty: taut_typecheck.TypeId,
+    pub set_key_sort: SmtSortId,
+    pub set_present_arr_sort: SmtSortId,
     pub outcome_ok_ty: taut_typecheck.TypeId,
     pub outcome_err_ty: taut_typecheck.TypeId,
     pub ctors: Vec<EncodedCtor>,
@@ -260,6 +278,8 @@ pub fn EncodedTypeInfo.plain(sort: SmtSortId) -> EncodedTypeInfo {
     EncodedTypeInfo {
         sort,
         is_array: false,
+        is_map: false,
+        is_set: false,
         is_struct: false,
         is_adt: false,
         is_outcome: false,
@@ -272,6 +292,22 @@ pub fn EncodedTypeInfo.plain(sort: SmtSortId) -> EncodedTypeInfo {
         arr_data_acc: "",
         arr_elem_ty: taut_typecheck.TY_ERROR,
         arr_elem_sort: sort,
+        map_ctor: "",
+        map_present_acc: "",
+        map_value_acc: "",
+        map_size_acc: "",
+        map_key_ty: taut_typecheck.TY_ERROR,
+        map_val_ty: taut_typecheck.TY_ERROR,
+        map_key_sort: sort,
+        map_val_sort: sort,
+        map_present_arr_sort: sort,
+        map_value_arr_sort: sort,
+        set_ctor: "",
+        set_present_acc: "",
+        set_size_acc: "",
+        set_key_ty: taut_typecheck.TY_ERROR,
+        set_key_sort: sort,
+        set_present_arr_sort: sort,
         outcome_ok_ty: taut_typecheck.TY_ERROR,
         outcome_err_ty: taut_typecheck.TY_ERROR,
         ctors: Vec.new(),
@@ -287,6 +323,7 @@ pub struct SmtTypeEncoder {
     pub unit_sort_declared: bool,
     pub rm_sort_declared: bool,
     pub text_len_declared: bool,
+    pub text_utf16_len_declared: bool,
     pub str_lits: std.Map<str, str>,
     pub str_lit_order: Vec<str>,
     pub next_str_id: u32,
@@ -299,6 +336,9 @@ pub struct SmtTypeEncoder {
     pub tuple_cache: std.Map<str, u32>,
     pub record_cache: std.Map<str, u32>,
     pub array_cache: std.Map<str, u32>,
+    pub map_cache: std.Map<str, u32>,
+    pub set_cache: std.Map<str, u32>,
+    pub default_consts: std.Map<u32, str>,
 }
 
 pub fn SmtTypeEncoder.new() -> SmtTypeEncoder {
@@ -311,6 +351,7 @@ pub fn SmtTypeEncoder.new() -> SmtTypeEncoder {
         unit_sort_declared: false,
         rm_sort_declared: false,
         text_len_declared: false,
+        text_utf16_len_declared: false,
         str_lits: std.Map.new(),
         str_lit_order: Vec.new(),
         next_str_id: 0u32,
@@ -323,10 +364,13 @@ pub fn SmtTypeEncoder.new() -> SmtTypeEncoder {
         tuple_cache: std.Map.new(),
         record_cache: std.Map.new(),
         array_cache: std.Map.new(),
+        map_cache: std.Map.new(),
+        set_cache: std.Map.new(),
+        default_consts: std.Map.new(),
     }
 }
 
-priv fn ensure_text_sort(mut enc: SmtTypeEncoder) -> SmtSortId {
+pub fn ensure_text_sort(mut enc: SmtTypeEncoder) -> SmtSortId {
     if !enc.text_sort_declared {
         enc.text_sort_declared = true
         enc.decls.push(smt_declare_sort("Taut_Text", 0u32))
@@ -336,6 +380,12 @@ priv fn ensure_text_sort(mut enc: SmtTypeEncoder) -> SmtSortId {
         let ps: Vec<SmtSortId> = Vec.new()
         ps.push(enc.pool.text_sort)
         enc.decls.push(smt_declare_fun("taut_text_len", move ps, enc.pool.int_sort))
+    }
+    if !enc.text_utf16_len_declared {
+        enc.text_utf16_len_declared = true
+        let ps2: Vec<SmtSortId> = Vec.new()
+        ps2.push(enc.pool.text_sort)
+        enc.decls.push(smt_declare_fun("taut_text_utf16_len", move ps2, enc.pool.int_sort))
     }
     enc.pool.text_sort
 }
@@ -403,6 +453,80 @@ pub fn utf8_scalar_count(s: view str) -> i64 {
     cnt
 }
 
+/// Computes exact UTF-16 code-unit length for a UTF-8 string (4-byte UTF-8 sequences = 2 UTF-16 units).
+pub fn utf16_code_unit_len(s: view str) -> i64 {
+    let cnt: i64 = 0i64
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b < 128u8 {
+            cnt = cnt + 1i64
+            i = i + 1u64
+        } else if (b & 224u8) == 192u8 {
+            cnt = cnt + 1i64
+            i = i + 2u64
+        } else if (b & 240u8) == 224u8 {
+            cnt = cnt + 1i64
+            i = i + 3u64
+        } else if (b & 248u8) == 240u8 {
+            cnt = cnt + 2i64
+            i = i + 4u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    cnt
+}
+
+/// Canonical absent-slot default term `default_V` for a given SMT sort `V` (used by `Map.empty`
+/// and `Map.remove` so extensional map equality is deterministic with zero quantified axioms).
+pub fn SmtTypeEncoder.default_val_for_sort(mut enc: SmtTypeEncoder, sort: SmtSortId) -> SmtExpr {
+    match enc.pool.sorts[sort.raw.to_u64()] {
+        SmtSort.Int => smt_int(mut enc.pool, 0i64),
+        SmtSort.Bool => smt_bool(enc.pool, false),
+        SmtSort.BitVec { width } => {
+            if width == 32u32 {
+                smt_bv32(mut enc.pool, 0i64)
+            } else {
+                let sym = match enc.default_consts.get_view(sort.raw) {
+                    Option.Some(s) => s.to_owned(),
+                    Option.None => {
+                        let nm = "__taut_default_${sort.raw}"
+                        enc.default_consts.insert(sort.raw, nm.clone())
+                        enc.decls.push(smt_declare_const(nm.clone(), sort))
+                        nm
+                    },
+                }
+                smt_sym(mut enc.pool, sym)
+            }
+        },
+        SmtSort.Sort { name } => {
+            if name == "Taut_Unit" {
+                let _ = ensure_unit_sort(mut enc)
+                return smt_sym(mut enc.pool, "taut_unit")
+            }
+            if name == "Taut_Text" {
+                return enc.intern_str_lit("")
+            }
+            let sym = match enc.default_consts.get_view(sort.raw) {
+                Option.Some(s) => s.to_owned(),
+                Option.None => {
+                    let nm = "__taut_default_${sort.raw}"
+                    enc.default_consts.insert(sort.raw, nm.clone())
+                    enc.decls.push(smt_declare_const(nm.clone(), sort))
+                    nm
+                },
+            }
+            smt_sym(mut enc.pool, sym)
+        },
+        SmtSort.Array { index_sort: _, elem_sort } => {
+            let ev = enc.default_val_for_sort(SmtSortId { raw: elem_sort })
+            smt_const_array(mut enc.pool, sort, ev)
+        },
+    }
+}
+
 /// Emits ground axioms for all interned string literals (lengths & pairwise distinctness).
 pub fn SmtTypeEncoder.str_lit_axioms(mut enc: SmtTypeEncoder) -> Vec<SmtExpr> {
     let out: Vec<SmtExpr> = Vec.new()
@@ -420,12 +544,134 @@ pub fn SmtTypeEncoder.str_lit_axioms(mut enc: SmtTypeEncoder) -> Vec<SmtExpr> {
         let len_app = smt_app1(mut enc.pool, "taut_text_len", s_expr)
         let len_val = smt_int(mut enc.pool, utf8_scalar_count(val))
         out.push(smt_eq(mut enc.pool, len_app, len_val))
+        let u16_app = smt_app1(mut enc.pool, "taut_text_utf16_len", s_expr)
+        let u16_val = smt_int(mut enc.pool, utf16_code_unit_len(val))
+        out.push(smt_eq(mut enc.pool, u16_app, u16_val))
         i = i + 1u64
     }
     if syms.len() > 1u64 && syms.len() <= 32u64 {
         out.push(smt_distinct(mut enc.pool, syms.view_of()))
     }
     out
+}
+
+pub fn is_core_map_def(tenv: taut_typecheck.TypeEnv, def: taut_typecheck.DefId, args_len: u32) -> bool {
+    if args_len != 2u32 { return false }
+    let qn = tenv.pool.def_name(def)
+    qn == "Core.Map.Map" || qn == "Std.Map.Map"
+}
+
+pub fn is_core_set_def(tenv: taut_typecheck.TypeEnv, def: taut_typecheck.DefId, args_len: u32) -> bool {
+    if args_len != 1u32 { return false }
+    let qn = tenv.pool.def_name(def)
+    qn == "Core.Set.Set" || qn == "Std.Set.Set"
+}
+
+priv fn encode_map_info_s(
+    mut enc: SmtTypeEncoder,
+    tenv: taut_typecheck.TypeEnv,
+    ty_raw: u32,
+    key_raw_ty: taut_typecheck.TypeId,
+    val_raw_ty: taut_typecheck.TypeId,
+    subst: [(str, taut_typecheck.TypeId)],
+    cache_ty_map: bool,
+    depth: u32,
+) -> u32 {
+    let eff_k = resolve_direct_subst_ty(tenv, key_raw_ty, subst)
+    let eff_v = resolve_direct_subst_ty(tenv, val_raw_ty, subst)
+    let k_idx = enc.info_idx_s(tenv, key_raw_ty, subst, depth + 1u32)
+    let v_idx = enc.info_idx_s(tenv, val_raw_ty, subst, depth + 1u32)
+    let k_sort = enc.infos[k_idx.to_u64()].sort
+    let v_sort = enc.infos[v_idx.to_u64()].sort
+    let map_key = "${format_type_subst(tenv, key_raw_ty, subst, 0u32)}|${format_type_subst(tenv, val_raw_ty, subst, 0u32)}"
+    match enc.map_cache.get_view_str(map_key) {
+        Option.Some(cached_v) => {
+            let c_idx = cached_v.to_owned()
+            if cache_ty_map { enc.ty_map.insert(ty_raw, c_idx) }
+            return c_idx
+        },
+        Option.None => {},
+    }
+    let sid = enc.next_sort_id
+    enc.next_sort_id = sid + 1u32
+    let s_name = "Taut_Map_${sid}"
+    let ctor_name = "mk_map_${sid}"
+    let pres_acc = "map_present_${sid}"
+    let val_acc = "map_value_${sid}"
+    let sz_acc = "map_size_${sid}"
+    let pres_arr_sort = smt_array_sort(mut enc.pool, k_sort, enc.pool.bool_sort)
+    let val_arr_sort = smt_array_sort(mut enc.pool, k_sort, v_sort)
+    let fields: Vec<SmtDatatypeField> = Vec.new()
+    fields.push(SmtDatatypeField { name: pres_acc.clone(), sort: pres_arr_sort })
+    fields.push(SmtDatatypeField { name: val_acc.clone(), sort: val_arr_sort })
+    fields.push(SmtDatatypeField { name: sz_acc.clone(), sort: enc.pool.int_sort })
+    let ctors: Vec<SmtDatatypeCtor> = Vec.new()
+    ctors.push(SmtDatatypeCtor { name: ctor_name.clone(), fields })
+    enc.decls.push(smt_datatype(s_name, move ctors))
+    let sort = smt_sort(mut enc.pool, s_name)
+    let info = EncodedTypeInfo.plain(sort)
+    info.is_map = true
+    info.map_ctor = ctor_name
+    info.map_present_acc = pres_acc
+    info.map_value_acc = val_acc
+    info.map_size_acc = sz_acc
+    info.map_key_ty = eff_k
+    info.map_val_ty = eff_v
+    info.map_key_sort = k_sort
+    info.map_val_sort = v_sort
+    info.map_present_arr_sort = pres_arr_sort
+    info.map_value_arr_sort = val_arr_sort
+    let pidx = push_info_opt(mut enc, ty_raw, move info, cache_ty_map)
+    enc.map_cache.insert(map_key, pidx)
+    pidx
+}
+
+priv fn encode_set_info_s(
+    mut enc: SmtTypeEncoder,
+    tenv: taut_typecheck.TypeEnv,
+    ty_raw: u32,
+    key_raw_ty: taut_typecheck.TypeId,
+    subst: [(str, taut_typecheck.TypeId)],
+    cache_ty_map: bool,
+    depth: u32,
+) -> u32 {
+    let eff_k = resolve_direct_subst_ty(tenv, key_raw_ty, subst)
+    let k_idx = enc.info_idx_s(tenv, key_raw_ty, subst, depth + 1u32)
+    let k_sort = enc.infos[k_idx.to_u64()].sort
+    let set_key = format_type_subst(tenv, key_raw_ty, subst, 0u32)
+    match enc.set_cache.get_view_str(set_key) {
+        Option.Some(cached_v) => {
+            let c_idx = cached_v.to_owned()
+            if cache_ty_map { enc.ty_map.insert(ty_raw, c_idx) }
+            return c_idx
+        },
+        Option.None => {},
+    }
+    let sid = enc.next_sort_id
+    enc.next_sort_id = sid + 1u32
+    let s_name = "Taut_Set_${sid}"
+    let ctor_name = "mk_set_${sid}"
+    let pres_acc = "set_present_${sid}"
+    let sz_acc = "set_size_${sid}"
+    let pres_arr_sort = smt_array_sort(mut enc.pool, k_sort, enc.pool.bool_sort)
+    let fields: Vec<SmtDatatypeField> = Vec.new()
+    fields.push(SmtDatatypeField { name: pres_acc.clone(), sort: pres_arr_sort })
+    fields.push(SmtDatatypeField { name: sz_acc.clone(), sort: enc.pool.int_sort })
+    let ctors: Vec<SmtDatatypeCtor> = Vec.new()
+    ctors.push(SmtDatatypeCtor { name: ctor_name.clone(), fields })
+    enc.decls.push(smt_datatype(s_name, move ctors))
+    let sort = smt_sort(mut enc.pool, s_name)
+    let info = EncodedTypeInfo.plain(sort)
+    info.is_set = true
+    info.set_ctor = ctor_name
+    info.set_present_acc = pres_acc
+    info.set_size_acc = sz_acc
+    info.set_key_ty = eff_k
+    info.set_key_sort = k_sort
+    info.set_present_arr_sort = pres_arr_sort
+    let pidx = push_info_opt(mut enc, ty_raw, move info, cache_ty_map)
+    enc.set_cache.insert(set_key, pidx)
+    pidx
 }
 
 priv fn push_info(mut enc: SmtTypeEncoder, ty_raw: u32, move info: EncodedTypeInfo) -> u32 {
@@ -769,21 +1015,27 @@ priv fn SmtTypeEncoder.info_idx_s(
             }
         },
         taut_typecheck.TypeKind.Opaque { def, args } => {
-            match tenv.opaque_by_def.get_view(def.raw) {
-                Option.Some(oi) => {
-                    let op = tenv.opaques[oi.to_u64()]
-                    if op.is_foreign {
-                        let fs = smt_sort(mut enc.pool, "Taut_Foreign_${smt_safe_id(op.name)}")
-                        enc.decls.push(smt_declare_sort("Taut_Foreign_${smt_safe_id(op.name)}", 0u32))
-                        push_info(mut enc, ty.raw, EncodedTypeInfo.plain(fs))
-                    } else {
-                        let _ = args
-                        let base_idx = enc.info_idx(tenv, op.base_ty)
-                        let base_sort = enc.infos[base_idx.to_u64()].sort
-                        push_info(mut enc, ty.raw, EncodedTypeInfo.plain(base_sort))
-                    }
-                },
-                Option.None => push_info(mut enc, ty.raw, EncodedTypeInfo.plain(enc.pool.int_sort)),
+            if is_core_map_def(tenv, def, args.len) {
+                encode_map_info_s(mut enc, tenv, ty.raw, tenv.pool.id_at(args, 0u32), tenv.pool.id_at(args, 1u32), subst, cache_ty_map, depth)
+            } else if is_core_set_def(tenv, def, args.len) {
+                encode_set_info_s(mut enc, tenv, ty.raw, tenv.pool.id_at(args, 0u32), subst, cache_ty_map, depth)
+            } else {
+                match tenv.opaque_by_def.get_view(def.raw) {
+                    Option.Some(oi) => {
+                        let op = tenv.opaques[oi.to_u64()]
+                        if op.is_foreign {
+                            let fs = smt_sort(mut enc.pool, "Taut_Foreign_${smt_safe_id(op.name)}")
+                            enc.decls.push(smt_declare_sort("Taut_Foreign_${smt_safe_id(op.name)}", 0u32))
+                            push_info(mut enc, ty.raw, EncodedTypeInfo.plain(fs))
+                        } else {
+                            let _ = args
+                            let base_idx = enc.info_idx(tenv, op.base_ty)
+                            let cloned = clone_encoded_type_info(enc.infos[base_idx.to_u64()])
+                            push_info(mut enc, ty.raw, move cloned)
+                        }
+                    },
+                    Option.None => push_info(mut enc, ty.raw, EncodedTypeInfo.plain(enc.pool.int_sort)),
+                }
             }
         },
         taut_typecheck.TypeKind.Array { elem } => {
@@ -826,6 +1078,11 @@ priv fn SmtTypeEncoder.info_idx_s(
             pidx
         },
         taut_typecheck.TypeKind.Struct { def, args } => {
+            if is_core_map_def(tenv, def, args.len) {
+                encode_map_info_s(mut enc, tenv, ty.raw, tenv.pool.id_at(args, 0u32), tenv.pool.id_at(args, 1u32), subst, cache_ty_map, depth)
+            } else if is_core_set_def(tenv, def, args.len) {
+                encode_set_info_s(mut enc, tenv, ty.raw, tenv.pool.id_at(args, 0u32), subst, cache_ty_map, depth)
+            } else {
             let st_key = "${def.raw}:${format_type_subst(tenv, ty, subst, 0u32)}"
             match enc.struct_cache.get_view_str(st_key) {
                 Option.Some(cached_v) => {
@@ -878,9 +1135,14 @@ priv fn SmtTypeEncoder.info_idx_s(
                 },
                 Option.None => push_info_opt(mut enc, ty.raw, EncodedTypeInfo.plain(enc.pool.int_sort), cache_ty_map),
             }
+            }
         },
         taut_typecheck.TypeKind.Adt { def, args, .. } => {
-            if def.raw == tenv.outcome_def.raw && args.len >= 2u32 {
+            if is_core_map_def(tenv, def, args.len) {
+                encode_map_info_s(mut enc, tenv, ty.raw, tenv.pool.id_at(args, 0u32), tenv.pool.id_at(args, 1u32), subst, cache_ty_map, depth)
+            } else if is_core_set_def(tenv, def, args.len) {
+                encode_set_info_s(mut enc, tenv, ty.raw, tenv.pool.id_at(args, 0u32), subst, cache_ty_map, depth)
+            } else if def.raw == tenv.outcome_def.raw && args.len >= 2u32 {
                 let ok_ty = tenv.pool.id_at(args, 0u32)
                 let err_ty = tenv.pool.id_at(args, 1u32)
                 let ok_s = enc.infos[enc.info_idx(tenv, ok_ty).to_u64()].sort
@@ -1127,6 +1389,8 @@ pub fn clone_encoded_type_info(info: EncodedTypeInfo) -> EncodedTypeInfo {
     EncodedTypeInfo {
         sort: info.sort,
         is_array: info.is_array,
+        is_map: info.is_map,
+        is_set: info.is_set,
         is_struct: info.is_struct,
         is_adt: info.is_adt,
         is_outcome: info.is_outcome,
@@ -1139,6 +1403,22 @@ pub fn clone_encoded_type_info(info: EncodedTypeInfo) -> EncodedTypeInfo {
         arr_data_acc: info.arr_data_acc.clone(),
         arr_elem_ty: info.arr_elem_ty,
         arr_elem_sort: info.arr_elem_sort,
+        map_ctor: info.map_ctor.clone(),
+        map_present_acc: info.map_present_acc.clone(),
+        map_value_acc: info.map_value_acc.clone(),
+        map_size_acc: info.map_size_acc.clone(),
+        map_key_ty: info.map_key_ty,
+        map_val_ty: info.map_val_ty,
+        map_key_sort: info.map_key_sort,
+        map_val_sort: info.map_val_sort,
+        map_present_arr_sort: info.map_present_arr_sort,
+        map_value_arr_sort: info.map_value_arr_sort,
+        set_ctor: info.set_ctor.clone(),
+        set_present_acc: info.set_present_acc.clone(),
+        set_size_acc: info.set_size_acc.clone(),
+        set_key_ty: info.set_key_ty,
+        set_key_sort: info.set_key_sort,
+        set_present_arr_sort: info.set_present_arr_sort,
         outcome_ok_ty: info.outcome_ok_ty,
         outcome_err_ty: info.outcome_err_ty,
         ctors,
