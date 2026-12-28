@@ -401,6 +401,22 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       check(parPub.sources[0] === "../par_proj/src/SmDemo.tt" && existsSync(join(parSib, parPub.sources[0]!)), `§1 parent-rel public map expected '../par_proj/src/SmDemo.tt', got '${parPub.sources[0]}'`);
       check(parInt.sources[0] === "../../par_proj/src/SmDemo.tt" && existsSync(join(parSib, "_internal", parInt.sources[0]!)), `§1 parent-rel internal map expected '../../par_proj/src/SmDemo.tt', got '${parInt.sources[0]}'`);
 
+      // Commit 151: POSIX `a\b` sourcemap URL-encodes `\` as `%5C` so `node --enable-source-maps` resolves real `a\b/src/SmDemo.tt`!
+      const bsSmDir = join(tmp, "a\\b");
+      const bsSmOut = join(tmp, "bs_sm_out");
+      writeProjFile(bsSmDir, "src/SmDemo.tt", ttSrc);
+      check(runBin(bin, ["build", "--js", "--sourcemap", bsSmDir, "--out", bsSmOut]).status === 0, `§1 a\\b build failed`);
+      const bsPub = JSON.parse(readFileSync(join(bsSmOut, "SmDemo.mjs.map"), "utf8")) as { sources: string[] };
+      const bsInt = JSON.parse(readFileSync(join(bsSmOut, "_internal/SmDemo.mjs.map"), "utf8")) as { sources: string[] };
+      check(bsPub.sources[0]!.includes("a%5Cb"), `§1 a\\b public map must URL-encode '\\' as %5C: ${bsPub.sources[0]}`);
+      check(bsInt.sources[0]!.includes("a%5Cb"), `§1 a\\b internal map must URL-encode '\\' as %5C: ${bsInt.sources[0]}`);
+      if (runtimeFlag === "node") {
+        const bsDrv = join(tmp, "bs_sm_run.mjs");
+        writeFileSync(bsDrv, `import { pathToFileURL } from "node:url";\nconst m = await import(pathToFileURL(${JSON.stringify(join(bsSmOut, "_internal/SmDemo.mjs"))}).href);\ntry { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(e)); }\n`, "utf8");
+        const bsRun = spawnSync(process.execPath, ["--enable-source-maps", bsDrv], { encoding: "utf8" });
+        check(bsRun.status === 0 && (bsRun.stdout.includes("a\\b/src/SmDemo.tt") || bsRun.stdout.includes("a%5Cb/src/SmDemo.tt")), `§1 node --enable-source-maps a\\b trace mismatch:\n${bsRun.stdout}`);
+      }
+
       console.log(`  [§1] VLQ v3 sourcemaps, --no-sourcemap pruning, cache isolation & stack traces: OK`);
     }
 
@@ -745,6 +761,29 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         dLsp.kill();
       }
       console.log(`  [§3d] LSP src_dir='.' + cache_dir='proof ': OK`);
+
+      // Commit 151: LSP escaped TOML `cache_dir = "c\\d"` reports `Proved (bare)`
+      const escLspDir = join(tmp, "lsp_esc_cache");
+      writeProjFile(escLspDir, "taut.toml", `[package]\nname = "lsp-esc"\n[build]\ncache_dir = "c\\\\d"\n`);
+      const escSrc = `module Esc\nlevel L3\nrealm shared\npub fn one() -> Int\n  ensures match outcome { Ok(v) => v == 1, Fail(_) => false }\n= 1\n`;
+      writeProjFile(escLspDir, "src/Esc.tt", escSrc);
+      check(runBin(bin, ["verify", escLspDir]).status === 0 && existsSync(join(escLspDir, "c\\d")), `§3e verify w/ cache_dir='c\\\\d' failed`);
+      const eLsp = new LspClient(bin, ["--stdio"]);
+      try {
+        await eLsp.request("initialize", { processId: process.pid, rootUri: pathToFileURL(escLspDir).href, capabilities: {} });
+        eLsp.notify("initialized", {});
+        const eUri = pathToFileURL(join(escLspDir, "src/Esc.tt")).href;
+        eLsp.notify("textDocument/didOpen", { textDocument: { uri: eUri, languageId: "taut", version: 1, text: escSrc } });
+        await eLsp.waitForNotification("textDocument/publishDiagnostics");
+        const eHov = await eLsp.request("textDocument/hover", { textDocument: { uri: eUri }, position: { line: 3, character: 8 } });
+        check(String(eHov.result?.contents?.value ?? "").includes("Proved (bare)"), `§3e escaped cache_dir='c\\\\d' hover must report Proved (bare): ${JSON.stringify(eHov)}`);
+        await eLsp.request("shutdown", null);
+        eLsp.notify("exit", null);
+        await eLsp.waitForExit();
+      } finally {
+        eLsp.kill();
+      }
+      console.log(`  [§3e] LSP escaped TOML cache_dir='c\\\\d': OK`);
     }
 
     // =========================================================================
@@ -881,6 +920,10 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       check(runBin(bin, ["cache", "clean", "//tmp"], { cwd: spaceBase }).status === 1, `§4 cache clean //tmp must exit 1`);
       check(runBin(bin, ["cache", "clean", "/private/tmp"], { cwd: spaceBase }).status === 1, `§4 cache clean /private/tmp must exit 1`);
       check(runBin(bin, ["cache", "clean", "/private/etc"], { cwd: spaceBase }).status === 1, `§4 cache clean /private/etc must exit 1`);
+      check(runBin(bin, ["cache", "clean", "/TMP"], { cwd: spaceBase }).status === 1, `§4 cache clean /TMP must exit 1`);
+      check(runBin(bin, ["cache", "clean", "/ETC"], { cwd: spaceBase }).status === 1, `§4 cache clean /ETC must exit 1`);
+      check(runBin(bin, ["cache", "clean", "/users"], { cwd: spaceBase }).status === 1, `§4 cache clean /users must exit 1`);
+      check(runBin(bin, ["cache", "clean", "/PRIVATE/TMP"], { cwd: spaceBase }).status === 1, `§4 cache clean /PRIVATE/TMP must exit 1`);
       check(runBin(bin, ["cache", "clean", ".//tmp/nonexistent-victim"], { cwd: spaceBase }).status === 1, `§4 cache clean .//tmp/... must exit 1`);
       // Commit 150: POSIX backslash path identity (`cache_dir = "assets\\"` removes ONLY `assets\`, preserves `assets/keep.txt`!)
       const bsProj = join(tmp, "bs-clean");
@@ -990,6 +1033,21 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       const bf = runBin(bin, ["fmt"], { input: bigSrc });
       const fmtMs = performance.now() - t0;
       check(bf.status === 0 && fmtMs < 1000, `§4 fmt 640-stmt took ${fmtMs.toFixed(1)} ms (status=${bf.status})`);
+      // Commit 151: `uses {}` next to `uses { Db }`, `\\` ++ concat runtime check, `[\\A ++ "x", "y"]`, parameterized reordered machine
+      const cbPair = `module CbPair\nlevel L1\nrealm shared\npub fn run(\n  a: fn(Int) -> Int uses {}, -- callback must be pure\n  b: fn(Int) -> Int uses { Db }, -- hits db\n) -> Int = a(1)\n`;
+      const cbp = runBin(bin, ["fmt"], { input: cbPair });
+      check(cbp.status === 0 && cbp.stdout.indexOf("-- callback must be pure") < cbp.stdout.indexOf("b: fn(") && cbp.stdout.includes("-- hits db"), `§4 fmt dropped-uses sibling drifted:\n${cbp.stdout}`);
+      const mlConcat = `module MlConcat\nlevel L1\nrealm shared\npub export fn q() -> Text =\n  \\\\SELECT id FROM gift_cards\n  ++ " WHERE active"\npub fn arr() -> Array(Text) = [\n  \\\\A\n  ++ "x",\n  "y",\n]\n`;
+      const mlc = runBin(bin, ["fmt"], { input: mlConcat });
+      check(mlc.status === 0, `§4 fmt ml concat failed: ${mlc.stderr}`);
+      const mlcDir = join(tmp, "mlc_proj");
+      writeProjFile(mlcDir, "src/MlConcat.tt", mlc.stdout);
+      const mlcRun = runBin(bin, ["run", mlcDir, "--fn", "MlConcat.q"]);
+      check(mlcRun.status === 0 && mlcRun.stdout.includes("SELECT id FROM gift_cards WHERE active"), `§4 ml concat runtime value corrupted:\n${mlc.stdout}\n${mlcRun.stdout}`);
+      const pmSrc = `module PmMach\nlevel L3\nrealm shared\nimport Core.Array\npub fn init() -> (Array(Int), Array(Array(Int))) = ([], [])\npub fn update(s: Array(Int), m: Array(Int)) -> (Array(Int), Array(Array(Int))) = (s, [])\npub export machine M {\n  cmd: Array(Int), -- cmd field\n  msg: Array(Int), -- msg field\n  state: Array(Int), -- state field\n  init: init,\n  update: update,\n}\n`;
+      const pmf = runBin(bin, ["fmt"], { input: pmSrc });
+      const pmLines = pmf.stdout.split("\n");
+      check(pmf.status === 0 && pmLines.some((l) => l.includes("cmd:") && l.includes("-- cmd field")) && pmLines.some((l) => l.includes("msg:") && l.includes("-- msg field")) && pmLines.some((l) => l.includes("state:") && l.includes("-- state field")), `§4 fmt parameterized machine fields drifted:\n${pmf.stdout}`);
 
       console.log(`  [§4] tautc init (3 templates), taut.toml defaults/overrides, fmt & --version: OK`);
     }

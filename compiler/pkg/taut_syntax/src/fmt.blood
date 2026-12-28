@@ -539,7 +539,7 @@ fn fmt_expr(mut f: Fmt, ast: Ast, expr_id: u32) {
                 let has_ml: bool = false
                 let i: u32 = 0u32
                 while i < elems.len {
-                    if fmt_expr_has_ml_str(ast, ast.id_pool[(elems.start + i).to_u64()]) {
+                    if fmt_expr_ends_with_ml_str(ast, ast.id_pool[(elems.start + i).to_u64()]) {
                         has_ml = true
                     }
                     i = i + 1u32
@@ -570,7 +570,7 @@ fn fmt_expr(mut f: Fmt, ast: Ast, expr_id: u32) {
                         let eid: u32 = ast.id_pool[(elems.start + j).to_u64()]
                         fmt_nl_indent(mut f)
                         fmt_expr(mut f, ast, eid)
-                        if fmt_expr_has_ml_str(ast, eid) { fmt_nl_indent(mut f) }
+                        if fmt_expr_ends_with_ml_str(ast, eid) { fmt_nl_indent(mut f) }
                         f.out.push_byte(44u8)
                         j = j + 1u32
                     }
@@ -592,7 +592,7 @@ fn fmt_expr(mut f: Fmt, ast: Ast, expr_id: u32) {
                 let has_ml: bool = false
                 let i: u32 = 0u32
                 while i < elems.len {
-                    if fmt_expr_has_ml_str(ast, ast.id_pool[(elems.start + i).to_u64()]) {
+                    if fmt_expr_ends_with_ml_str(ast, ast.id_pool[(elems.start + i).to_u64()]) {
                         has_ml = true
                     }
                     i = i + 1u32
@@ -623,7 +623,7 @@ fn fmt_expr(mut f: Fmt, ast: Ast, expr_id: u32) {
                         let eid: u32 = ast.id_pool[(elems.start + j).to_u64()]
                         fmt_nl_indent(mut f)
                         fmt_expr(mut f, ast, eid)
-                        if fmt_expr_has_ml_str(ast, eid) { fmt_nl_indent(mut f) }
+                        if fmt_expr_ends_with_ml_str(ast, eid) { fmt_nl_indent(mut f) }
                         f.out.push_byte(44u8)
                         j = j + 1u32
                     }
@@ -659,14 +659,23 @@ fn fmt_expr(mut f: Fmt, ast: Ast, expr_id: u32) {
         },
         ExprKind.Binary { op, left, right } => {
             fmt_expr(mut f, ast, left)
-            f.out.push_byte(32u8)
+            if fmt_expr_ends_with_ml_str(ast, left) {
+                fmt_nl_indent(mut f)
+            } else {
+                f.out.push_byte(32u8)
+            }
             fmt_str(mut f, BinOp.as_str(op))
             f.out.push_byte(32u8)
             fmt_expr(mut f, ast, right)
         },
         ExprKind.Pipe { left, right } => {
             fmt_expr(mut f, ast, left)
-            fmt_str(mut f, " |> ")
+            if fmt_expr_ends_with_ml_str(ast, left) {
+                fmt_nl_indent(mut f)
+                fmt_str(mut f, "|> ")
+            } else {
+                fmt_str(mut f, " |> ")
+            }
             fmt_expr(mut f, ast, right)
         },
         ExprKind.Field { target, field } => {
@@ -692,7 +701,7 @@ fn fmt_expr(mut f: Fmt, ast: Ast, expr_id: u32) {
             let i: u32 = 0u32
             while i < args.len {
                 let ca: view CallArg = ast.call_args[(args.start + i).to_u64()]
-                if fmt_expr_has_ml_str(ast, ca.value) {
+                if fmt_expr_ends_with_ml_str(ast, ca.value) {
                     force_ml = true
                 }
                 i = i + 1u32
@@ -733,7 +742,7 @@ fn fmt_expr(mut f: Fmt, ast: Ast, expr_id: u32) {
                     } else {
                         fmt_expr(mut f, ast, ca.value)
                     }
-                    if fmt_expr_has_ml_str(ast, ca.value) { fmt_nl_indent(mut f) }
+                    if fmt_expr_ends_with_ml_str(ast, ca.value) { fmt_nl_indent(mut f) }
                     f.out.push_byte(44u8)
                     j = j + 1u32
                 }
@@ -1863,6 +1872,28 @@ fn build_fmt_buckets(
     FmtBuckets { ids, vecs }
 }
 
+fn build_line_heads(toks: Vec<Token>, lo: u64, hi: u64) -> Vec<u64> {
+    let len: u64 = hi - lo
+    let heads: Vec<u64> = Vec.with_capacity(len)
+    let cur_head: u64 = 0u64
+    let cur_line: u32 = 0u32
+    let i: u64 = 0u64
+    while i < len {
+        let ln: u32 = toks[lo + i].line
+        if i == 0u64 || ln != cur_line {
+            cur_head = i
+            cur_line = ln
+        }
+        heads.push(cur_head)
+        i = i + 1u64
+    }
+    heads
+}
+
+fn is_drop_prone_hdr_tok(k: TokenKind, sec: u8) -> bool {
+    sec == 0u8 && (k == TokenKind.RBrace || k == TokenKind.LBrace || k == TokenKind.KwUses || k == TokenKind.KwFails)
+}
+
 fn match_decl_tok_indexed(
     src_toks: Vec<Token>,
     fmt_toks: Vec<Token>,
@@ -1870,6 +1901,8 @@ fn match_decl_tok_indexed(
     f_tags: Vec<TokTag>,
     s_occs: Vec<u64>,
     f_occs: Vec<u64>,
+    s_line_heads: Vec<u64>,
+    f_line_heads: Vec<u64>,
     f_buckets: FmtBuckets,
     src: view str,
     fmt: view str,
@@ -1889,21 +1922,31 @@ fn match_decl_tok_indexed(
     if cands.len() == 0u64 {
         return .None
     }
-    // O(1) fast path for large buckets of identical tokens (e.g. 1,200 `let` statements).
+    // Bounded O(1) window [s_occ - 8 .. s_occ + 8] around s_occ for large buckets
+    // so repeated identical tokens still get scored by real neighbor/line context.
+    let cand_lo: u64 = 0u64
+    let cand_hi: u64 = cands.len()
     if cands.len() > 16u64 {
-        let pick: u64 = if s_occ < cands.len() { s_occ } else { cands.len() - 1u64 }
-        return .Some(cands[pick])
+        cand_lo = if s_occ > 8u64 { s_occ - 8u64 } else { 0u64 }
+        if cand_lo >= cands.len() { cand_lo = cands.len() - 1u64 }
+        cand_hi = if s_occ + 9u64 < cands.len() { s_occ + 9u64 } else { cands.len() }
+        if cand_hi <= cand_lo { cand_hi = cand_lo + 1u64 }
     }
 
+    let sh_si: u64 = s_lo + s_line_heads[s_rel]
     let best_fi: u64 = NO_SIG
     let best_score: i64 = -1i64
     let best_dist: u64 = NO_SIG
-    let ci: u64 = 0u64
-    while ci < cands.len() {
+    let ci: u64 = cand_lo
+    while ci < cand_hi {
         let fi: u64 = cands[ci]
         let f_rel: u64 = fi - f_lo
         let score: i64 = 1i64
         if is_inline {
+            let fh_fi: u64 = f_lo + f_line_heads[f_rel]
+            if sig_tok_eq(src_toks[sh_si], fmt_toks[fh_fi], src, fmt) {
+                score = score + 12i64
+            }
             if si > s_lo && fi > f_lo
                 && tag_eq(s_tags[s_rel - 1u64], f_tags[f_rel - 1u64])
                 && sig_tok_eq(src_toks[si - 1u64], fmt_toks[fi - 1u64], src, fmt) {
@@ -1947,7 +1990,15 @@ fn match_decl_tok_indexed(
         }
         ci = ci + 1u64
     }
-    if best_fi == NO_SIG { .None } else { .Some(best_fi) }
+    if best_fi == NO_SIG {
+        return .None
+    }
+    // Require real neighbor/line-head context for drop-prone header tokens (`uses {}`, `fails { E }`)
+    // so a dropped `uses {}` never falsely attaches to a sibling `uses { Db }` or `fails { E }`.
+    if is_drop_prone_hdr_tok(src_toks[si].kind, st.sec) && best_score < 4i64 {
+        return .None
+    }
+    .Some(best_fi)
 }
 
 fn find_decl_for_tok(ranges: Vec<(u64, u64)>, tok_idx: u64) -> Option<u64> {
@@ -1965,16 +2016,46 @@ fn find_decl_for_tok(ranges: Vec<(u64, u64)>, tok_idx: u64) -> Option<u64> {
     .None
 }
 
+fn sort_str_vec(mut v: Vec<str>) {
+    let n: u64 = v.len()
+    let gap: u64 = n / 2u64
+    while gap > 0u64 {
+        let i: u64 = gap
+        while i < n {
+            let tmp: str = v[i].clone()
+            let j: u64 = i
+            while j >= gap && v[j - gap] > tmp {
+                let prev: str = v[j - gap].clone()
+                v[j] = prev
+                j = j - gap
+            }
+            v[j] = tmp
+            i = i + 1u64
+        }
+        gap = gap / 2u64
+    }
+}
+
 fn strings_equal_vec(a: Vec<str>, b: Vec<str>) -> bool {
     if a.len() != b.len() {
         return false
     }
+    let sa: Vec<str> = Vec.with_capacity(a.len())
+    let sb: Vec<str> = Vec.with_capacity(b.len())
     let i: u64 = 0u64
     while i < a.len() {
-        if a[i] != b[i] {
+        sa.push(a[i].clone())
+        sb.push(b[i].clone())
+        i = i + 1u64
+    }
+    sort_str_vec(mut sa)
+    sort_str_vec(mut sb)
+    let j: u64 = 0u64
+    while j < sa.len() {
+        if sa[j] != sb[j] {
             return false
         }
-        i = i + 1u64
+        j = j + 1u64
     }
     true
 }
@@ -1983,11 +2064,17 @@ fn strings_equal_vec(a: Vec<str>, b: Vec<str>) -> bool {
 /// 1. Inter-token-gap extraction (never touches `--` inside `"..."` or `\\...` literals),
 /// 2. Per-declaration slicing + clause-bucketed O(N) `(sec, ord, kind, text)` alignment,
 /// 3. Never appending inline comments onto `\\` lines,
-/// 4. Post-format re-tokenize invariant guaranteeing zero string literal value change.
+/// 4. Post-format re-tokenize sorted multiset invariant against original `src` strings.
 pub fn format_source(src: view str) -> str fails { SyntaxDiag } {
     let ast: Ast = parse_module(src, false)?
     let formatted: str = format_module(ast)
     let src_ts: TokenStream = tokenize(src)?
+    let src_strings: Vec<str> = Vec.with_capacity(src_ts.strings.len())
+    let ss0: u64 = 0u64
+    while ss0 < src_ts.strings.len() {
+        src_strings.push(src_ts.strings[ss0].clone())
+        ss0 = ss0 + 1u64
+    }
     let (comments, src_toks) = extract_comments_from_gaps(src, src_ts)
     if comments.len() == 0u64 {
         return formatted
@@ -2008,30 +2095,22 @@ pub fn format_source(src: view str) -> str fails { SyntaxDiag } {
     let eof_cmts: Vec<str> = Vec.new()
 
     let fmt_ts_opt: Option<TokenStream> = try { Option.Some(tokenize(formatted)?) } catch { SyntaxDiag { .. } => Option.None }
-    let orig_strings: Vec<str> = Vec.new()
-    let have_orig_strings: bool = false
     match fmt_ts_opt {
         .Some(fmt_ts) => {
-            have_orig_strings = true
-            let si0: u64 = 0u64
-            while si0 < fmt_ts.strings.len() {
-                orig_strings.push(fmt_ts.strings[si0].clone())
-                si0 = si0 + 1u64
-            }
             let (_, fmt_toks) = extract_comments_from_gaps(formatted, fmt_ts)
             let src_decls: Vec<(u64, u64)> = split_decl_ranges(src_toks, src)
             let fmt_decls: Vec<(u64, u64)> = split_decl_ranges(fmt_toks, formatted)
             let same_decls: bool = src_decls.len() == fmt_decls.len() && src_decls.len() > 0u64
             let n_decls: u64 = if same_decls { src_decls.len() } else { 1u64 }
 
-            // Group comments by declaration so we only index decls that actually have comments
-            // AND align strictly O(N) per declaration.
+            // Group comments by declaration with a monotonic cursor (O(N) even on 20k decls).
             let cmts_by_decl: Vec<Vec<u64>> = Vec.with_capacity(n_decls)
             let d0: u64 = 0u64
             while d0 < n_decls {
                 cmts_by_decl.push(Vec.new())
                 d0 = d0 + 1u64
             }
+            let di_cur: u64 = 0u64
             let ci_g: u64 = 0u64
             while ci_g < comments.len() {
                 let rc_g: view RawComment = comments[ci_g]
@@ -2039,9 +2118,16 @@ pub fn format_source(src: view str) -> str fails { SyntaxDiag } {
                 if a_si == NO_SIG || a_si >= src_toks.len() {
                     eof_cmts.push(rc_g.text.clone())
                 } else if same_decls {
-                    match find_decl_for_tok(src_decls, a_si) {
-                        .Some(di) => cmts_by_decl[di].push(ci_g),
-                        .None => eof_cmts.push(rc_g.text.clone()),
+                    while di_cur < src_decls.len() && src_decls[di_cur].1 <= a_si {
+                        di_cur = di_cur + 1u64
+                    }
+                    if di_cur < src_decls.len() && a_si >= src_decls[di_cur].0 {
+                        cmts_by_decl[di_cur].push(ci_g)
+                    } else {
+                        match find_decl_for_tok(src_decls, a_si) {
+                            .Some(di) => cmts_by_decl[di].push(ci_g),
+                            .None => eof_cmts.push(rc_g.text.clone()),
+                        }
                     }
                 } else {
                     cmts_by_decl[0u64].push(ci_g)
@@ -2068,6 +2154,8 @@ pub fn format_source(src: view str) -> str fails { SyntaxDiag } {
                 let f_tags: Vec<TokTag> = if exact { Vec.new() } else { compute_decl_tags(fmt_toks, f_lo, f_hi) }
                 let s_occs: Vec<u64> = if exact { Vec.new() } else { build_decl_occs(src_toks, s_tags, src, s_lo, s_hi) }
                 let f_occs: Vec<u64> = if exact { Vec.new() } else { build_decl_occs(fmt_toks, f_tags, formatted, f_lo, f_hi) }
+                let s_line_heads: Vec<u64> = if exact { Vec.new() } else { build_line_heads(src_toks, s_lo, s_hi) }
+                let f_line_heads: Vec<u64> = if exact { Vec.new() } else { build_line_heads(fmt_toks, f_lo, f_hi) }
                 let f_buckets: FmtBuckets = if exact { FmtBuckets { ids: std.Map.new(), vecs: Vec.new() } } else { build_fmt_buckets(fmt_toks, f_tags, formatted, f_lo, f_hi) }
 
                 let k_ci: u64 = 0u64
@@ -2078,7 +2166,7 @@ pub fn format_source(src: view str) -> str fails { SyntaxDiag } {
                         .Some(f_lo + (anchor_si - s_lo))
                     } else {
                         let m0: Option<u64> = match_decl_tok_indexed(
-                            src_toks, fmt_toks, s_tags, f_tags, s_occs, f_occs, f_buckets,
+                            src_toks, fmt_toks, s_tags, f_tags, s_occs, f_occs, s_line_heads, f_line_heads, f_buckets,
                             src, formatted, s_lo, s_hi, f_lo, f_hi, anchor_si, rc.is_inline,
                         )
                         match m0 {
@@ -2091,6 +2179,14 @@ pub fn format_source(src: view str) -> str fails { SyntaxDiag } {
                                     let a_line: u32 = src_toks[anchor_si].end_line
                                     let found: Option<u64> = .None
                                     let back: u64 = anchor_si
+                                    // Skip an entire dropped `uses {}` clause directly so it never lands on a sibling `uses { Db }`.
+                                    if anchor_si >= s_lo + 3u64
+                                        && src_toks[anchor_si].kind == TokenKind.RBrace
+                                        && src_toks[anchor_si - 1u64].kind == TokenKind.LBrace
+                                        && src_toks[anchor_si - 2u64].kind == TokenKind.KwUses
+                                        && src_toks[anchor_si - 3u64].end_line == a_line {
+                                        back = anchor_si - 2u64
+                                    }
                                     while back > s_lo {
                                         back = back - 1u64
                                         let b_rel: u64 = back - s_lo
@@ -2098,7 +2194,7 @@ pub fn format_source(src: view str) -> str fails { SyntaxDiag } {
                                             break
                                         }
                                         let mb: Option<u64> = match_decl_tok_indexed(
-                                            src_toks, fmt_toks, s_tags, f_tags, s_occs, f_occs, f_buckets,
+                                            src_toks, fmt_toks, s_tags, f_tags, s_occs, f_occs, s_line_heads, f_line_heads, f_buckets,
                                             src, formatted, s_lo, s_hi, f_lo, f_hi, back, true,
                                         )
                                         if !(mb is .None) {
@@ -2216,16 +2312,14 @@ pub fn format_source(src: view str) -> str fails { SyntaxDiag } {
         ek = ek + 1u64
     }
     let result: str = try { out.to_str()? } catch { std.Malformed { .. } => return formatted }
-    if have_orig_strings {
-        let ok_strs: bool = try {
-            let res_ts: TokenStream = tokenize(result)?
-            strings_equal_vec(orig_strings, res_ts.strings)
-        } catch {
-            SyntaxDiag { .. } => false,
-        }
-        if !ok_strs {
-            return formatted
-        }
+    let ok_strs: bool = try {
+        let res_ts: TokenStream = tokenize(result)?
+        strings_equal_vec(src_strings, res_ts.strings)
+    } catch {
+        SyntaxDiag { .. } => false,
+    }
+    if !ok_strs {
+        return formatted
     }
     result
 }

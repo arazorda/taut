@@ -501,3 +501,78 @@ test "lsp_quoted_trailing_space_cache_dir_and_dot_src_dir" {
         let _ = try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => {} }
     }
 }
+
+test "lsp_escaped_toml_basic_string_cache_dir_and_src_dir" {
+    provide { std.sys.SystemFs } {
+        let root: str = "/tmp/taut_lsp_c151_proj"
+        let _ = try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => {} }
+        let src_real: str = "${root}/li\"b"
+        let cache_real: str = "${root}/c\\d"
+        std.sys.Fs.make_dir_all(src_real)?
+        std.sys.Fs.make_dir_all(cache_real)?
+        let toml_s: str = "[package]\nname = \"lsp151\"\n[build]\nsrc_dir = \"li\\\"b\"\ncache_dir = \"c\\\\d\"\n"
+        std.sys.Fs.write_atomic("${root}/taut.toml", std.bytes.of_str(toml_s).view_of())?
+
+        let dep_src: str = "module Dep\nlevel L3\nrealm shared\npub fn ten() -> Int = 10\n"
+        let demo_src: str = "module Demo\nlevel L3\nrealm shared\nimport Dep\npub fn main_val() -> Int = Dep.ten()\n"
+        std.sys.Fs.write_atomic("${src_real}/Dep.tt", std.bytes.of_str(dep_src).view_of())?
+        std.sys.Fs.write_atomic("${src_real}/Demo.tt", std.bytes.of_str(demo_src).view_of())?
+
+        let dep_ast: taut_syntax.Ast = try { taut_syntax.parse_module(dep_src, false)? } catch { _ => { assert false; return } }
+        let demo_ast: taut_syntax.Ast = try { taut_syntax.parse_module(demo_src, false)? } catch { _ => { assert false; return } }
+        let z32: [u8; 32] = taut_cache.zero_digest()
+        let dep_fp: [u8; 32] = taut_cache.compute_fp_ast(dep_ast)
+        let demo_fp: [u8; 32] = taut_cache.compute_fp_ast(demo_ast)
+        let empty_names: Vec<str> = Vec.new()
+        let empty_fps: Vec<[u8; 32]> = Vec.new()
+        let empty_tags: Vec<u8> = Vec.new()
+        let dep_tfp: [u8; 32] = taut_cache.compute_fp_assurance_transitive(z32, empty_names.view_of(), empty_fps.view_of(), empty_tags.view_of())
+        let demo_tfp: [u8; 32] = taut_cache.compute_fp_assurance_transitive(z32, ["Dep"], [dep_tfp], [taut_cache.EVIDENCE_PROVED])
+
+        std.sys.Fs.write_atomic("${cache_real}/${taut_cache.cache_file_name("Dep")}", taut_cache.encode_tmi(mk_test_tmi("Dep", dep_fp, dep_tfp, ["Dep.ten"])).view_of())?
+        std.sys.Fs.write_atomic("${cache_real}/${taut_cache.cache_file_name("Demo")}", taut_cache.encode_tmi(mk_test_tmi("Demo", demo_fp, demo_tfp, ["Demo.main_val"])).view_of())?
+
+        let st: LspState = LspState.new()
+        let _ = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":${json_str(path_to_uri(root))}}}")
+        let demo_uri: str = path_to_uri("${src_real}/Demo.tt")
+
+        // Escaped `src_dir = "li\"b"` resolves `Dep.tt` with zero diagnostics.
+        let ro: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":${json_str(demo_uri)},\"languageId\":\"taut\",\"version\":1,\"text\":${json_str(demo_src)}}}}")
+        assert ro.messages[0u64].contains("\"diagnostics\":[]")
+
+        // Escaped `cache_dir = "c\\d"` resolves `.tmi` -> `Proved (bare)` (not `Unchecked`).
+        let r_cl: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/codeLens\",\"params\":{\"textDocument\":{\"uri\":${json_str(demo_uri)}}}}")
+        assert r_cl.messages[0u64].contains("Proved (bare)")
+        assert !r_cl.messages[0u64].contains("Unchecked")
+        let r_hov: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":${json_str(demo_uri)}},\"position\":{\"line\":4,\"character\":33}}}")
+        assert r_hov.messages[0u64].contains("Proved (bare)")
+
+        // Direct unit assertions for escape decoding edge cases (`\"`, `\\`, `\n`, `\r`, `\t`, invalid escapes).
+        match parse_toml_basic_str("\"c\\\\d\"") {
+            .Some(v) => assert v == "c\\d",
+            .None => assert false,
+        }
+        match parse_toml_basic_str("\"assets\\\\\"") {
+            .Some(v) => assert v == "assets\\",
+            .None => assert false,
+        }
+        match parse_toml_basic_str("\"li\\\"b\"") {
+            .Some(v) => assert v == "li\"b",
+            .None => assert false,
+        }
+        match parse_toml_basic_str("\"a\\tb\\nc\\rd\"") {
+            .Some(v) => assert v == "a\tb\nc\rd",
+            .None => assert false,
+        }
+        match parse_toml_basic_str("\"bad\\q\"") {
+            .Some(_) => assert false,
+            .None => {},
+        }
+        match parse_toml_basic_str("\"un\"escaped\"") {
+            .Some(_) => assert false,
+            .None => {},
+        }
+
+        let _ = try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => {} }
+    }
+}
