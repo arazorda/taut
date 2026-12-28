@@ -1,0 +1,388 @@
+-- Taut Standard Library — Std.KeyedFeed (Phase 6D)
+-- Reference-counted keyed live feeds (`0 -> 1` single producer start,
+-- `1 -> 2` shared producer, `2 -> 1` stays alive, `1 -> 0` deterministic
+-- producer teardown with zero leaked tasks/listeners) plus
+-- `snapshot_then_changes` (subscribe-before-load) eliminating the classic
+-- subscribe/snapshot race window.
+module Std.KeyedFeed
+level L1
+realm server
+
+import Core.Option
+import Std.Channel
+import Std.Stream
+
+pub error KeyedFeedError =
+  | InvalidCapacity
+  | Closed
+
+-- Region-bound reference-counted keyed feed carrying `scope: Scope` so
+-- `tautc check` statically prevents escaping its enclosing `with_scope`.
+pub struct KeyedFeed(k, a) {
+  id: Int,
+  dpor_prefix: Text,
+  scope: Scope,
+}
+
+struct RawFeedCreate {
+  err_code: Int,
+  id: Int,
+  dpor_prefix: Text,
+}
+
+struct RawFeedSub {
+  err_code: Int,
+  stream_id: Int,
+  sub_id: Int,
+  started_producer: Bool,
+}
+
+foreign npm "../_taut_stream.mjs" as StreamRt
+
+foreign fn StreamRt.feed_create_raw(
+  scope: Scope,
+  capacity: Int,
+  policy: Int,
+  on_start: fn(k) -> Unit,
+  on_stop: fn(k) -> Unit,
+) -> RawFeedCreate
+  access read
+  idempotent true
+
+foreign fn StreamRt.feed_key_dpor_raw(
+  feed_id: Int,
+  key: k,
+) -> Text
+  access read
+  idempotent true
+
+foreign fn StreamRt.feed_subscribe_raw(
+  feed_id: Int,
+  sub_scope: Scope,
+  key: k,
+  capacity_override: Int,
+  policy_override: Int,
+) -> RawFeedSub
+  access read
+  idempotent true
+
+foreign fn StreamRt.feed_spawn_managed_producer_raw(
+  feed_id: Int,
+  key: k,
+  run_producer: fn(k) -> Unit uses { Async },
+) -> Unit
+  access read
+  idempotent true
+
+foreign fn StreamRt.feed_unsubscribe_raw(
+  feed_id: Int,
+  key: k,
+  sub_id: Int,
+) -> Bool
+  access read
+  idempotent true
+
+foreign fn StreamRt.feed_publish_raw(
+  feed_id: Int,
+  key: k,
+  item: a,
+) -> Int
+  uses { Async }
+  via Promise
+  cancel AbortSignal
+  access read
+  idempotent true
+
+foreign fn StreamRt.feed_end_raw(
+  feed_id: Int,
+  key: k,
+) -> Unit
+  access read
+  idempotent true
+
+foreign fn StreamRt.feed_subscriber_count_raw(
+  feed_id: Int,
+  key: k,
+) -> Int
+  access read
+  idempotent true
+
+foreign fn StreamRt.feed_active_key_count_raw(
+  feed_id: Int,
+) -> Int
+  access read
+  idempotent true
+
+foreign fn StreamRt.feed_producer_start_count_raw(
+  feed_id: Int,
+  key: k,
+) -> Int
+  access read
+  idempotent true
+
+foreign fn StreamRt.feed_producer_stop_count_raw(
+  feed_id: Int,
+  key: k,
+) -> Int
+  access read
+  idempotent true
+
+foreign fn StreamRt.feed_close_raw(
+  feed_id: Int,
+) -> Unit
+  access read
+  idempotent true
+
+-- Creates a bounded, reference-counted `KeyedFeed(k, a)` bound to `scope`.
+-- Invokes `on_start(key)` exactly once on each `0 -> 1` transition and
+-- `on_stop(key)` exactly once on each `1 -> 0` transition (or `end(key)` /
+-- scope exit). Fails with `KeyedFeedError.InvalidCapacity` when `capacity < 1`.
+pub fn create(
+  scope: Scope(r),
+  capacity: Int,
+  policy: Std.Channel.OverflowPolicy,
+  on_start: fn(k) -> Unit,
+  on_stop: fn(k) -> Unit,
+) -> KeyedFeed(k, a)
+  fails KeyedFeedError
+= if capacity < 1 {
+  fail KeyedFeedError.InvalidCapacity
+} else {
+  let pol_code = Std.Channel.policy_code(policy: policy)
+  let raw = StreamRt.feed_create_raw(scope: scope, capacity: capacity, policy: pol_code, on_start: on_start, on_stop: on_stop)
+  if raw.err_code != 0 {
+    fail KeyedFeedError.InvalidCapacity
+  } else {
+    let fid = raw.id
+    Scope.on_exit(scope, fn() => StreamRt.feed_close_raw(feed_id: fid))
+    KeyedFeed { id: fid, dpor_prefix: raw.dpor_prefix, scope: scope }
+  }
+}
+
+-- Subscribes to `key` under subscriber `scope` using the feed's default
+-- bounded capacity & overflow policy.
+-- Starts a single producer on `0 -> 1`, shares the active producer on `1 -> 2`,
+-- keeps it alive on `2 -> 1`, and tears it down deterministically on `1 -> 0`
+-- (including on subscriber scope exit, cancellation, or defect).
+pub fn subscribe(
+  feed: KeyedFeed(k, a),
+  scope: Scope(r),
+  key: k,
+) -> Std.Stream.Stream(a)
+  fails KeyedFeedError
+  uses { Async }
+= {
+  let dkey = StreamRt.feed_key_dpor_raw(feed_id: feed.id, key: key)
+  let raw = Scope.step_write(dkey, fn() => StreamRt.feed_subscribe_raw(feed_id: feed.id, sub_scope: scope, key: key, capacity_override: 0, policy_override: -1)).await
+  if raw.err_code == 1 {
+    fail KeyedFeedError.InvalidCapacity
+  } else if raw.err_code != 0 {
+    fail KeyedFeedError.Closed
+  } else {
+    let fid = feed.id
+    let sid = raw.sub_id
+    Scope.on_exit(
+      scope,
+      fn() => {
+        let _ = Scope.step_write(dkey, fn() => StreamRt.feed_unsubscribe_raw(feed_id: fid, key: key, sub_id: sid)).await
+        ()
+      },
+    )
+    Std.Stream.wrap_handle(scope: scope, id: raw.stream_id, dpor_key: dkey)
+  }
+}
+
+-- Subscribes to `key` with an explicit per-subscriber bounded capacity and
+-- overflow policy (`capacity >= 1`).
+pub fn subscribe_with_policy(
+  feed: KeyedFeed(k, a),
+  scope: Scope(r),
+  key: k,
+  capacity: Int,
+  policy: Std.Channel.OverflowPolicy,
+) -> Std.Stream.Stream(a)
+  fails KeyedFeedError
+  uses { Async }
+= if capacity < 1 {
+  fail KeyedFeedError.InvalidCapacity
+} else {
+  let pol_code = Std.Channel.policy_code(policy: policy)
+  let dkey = StreamRt.feed_key_dpor_raw(feed_id: feed.id, key: key)
+  let raw = Scope.step_write(dkey, fn() => StreamRt.feed_subscribe_raw(feed_id: feed.id, sub_scope: scope, key: key, capacity_override: capacity, policy_override: pol_code)).await
+  if raw.err_code == 1 {
+    fail KeyedFeedError.InvalidCapacity
+  } else if raw.err_code != 0 {
+    fail KeyedFeedError.Closed
+  } else {
+    let fid = feed.id
+    let sid = raw.sub_id
+    Scope.on_exit(
+      scope,
+      fn() => {
+        let _ = Scope.step_write(dkey, fn() => StreamRt.feed_unsubscribe_raw(feed_id: fid, key: key, sub_id: sid)).await
+        ()
+      },
+    )
+    Std.Stream.wrap_handle(scope: scope, id: raw.stream_id, dpor_key: dkey)
+  }
+}
+
+-- Subscribes to `key` and, if this call triggered the `0 -> 1` transition,
+-- spawns a single structured-concurrency async producer task on `feed.scope`
+-- that is automatically cancelled on the `1 -> 0` transition or `end(key)`.
+pub fn subscribe_managed(
+  feed: KeyedFeed(k, a),
+  scope: Scope(r),
+  key: k,
+  run_producer: fn(k) -> Unit uses { Async },
+) -> Std.Stream.Stream(a)
+  fails KeyedFeedError
+  uses { Async }
+= {
+  let dkey = StreamRt.feed_key_dpor_raw(feed_id: feed.id, key: key)
+  let raw = Scope.step_write(dkey, fn() => StreamRt.feed_subscribe_raw(feed_id: feed.id, sub_scope: scope, key: key, capacity_override: 0, policy_override: -1)).await
+  if raw.err_code == 1 {
+    fail KeyedFeedError.InvalidCapacity
+  } else if raw.err_code != 0 {
+    fail KeyedFeedError.Closed
+  } else {
+    let fid = feed.id
+    let sid = raw.sub_id
+    if raw.started_producer {
+      StreamRt.feed_spawn_managed_producer_raw(feed_id: fid, key: key, run_producer: run_producer)
+    } else {
+      ()
+    }
+    Scope.on_exit(
+      scope,
+      fn() => {
+        let _ = Scope.step_write(dkey, fn() => StreamRt.feed_unsubscribe_raw(feed_id: fid, key: key, sub_id: sid)).await
+        ()
+      },
+    )
+    Std.Stream.wrap_handle(scope: scope, id: raw.stream_id, dpor_key: dkey)
+  }
+}
+
+-- Publishes `item` to all active subscribers of `key` with DPOR conflict
+-- tracking. One subscriber's failure or backpressure cannot disrupt others.
+pub fn publish(
+  feed: KeyedFeed(k, a),
+  key: k,
+  item: a,
+) -> Int
+  uses { Async }
+= {
+  let dkey = StreamRt.feed_key_dpor_raw(feed_id: feed.id, key: key)
+  let _ = Scope.step_write(dkey, fn() => ()).await
+  StreamRt.feed_publish_raw(feed_id: feed.id, key: key, item: item).await
+}
+
+-- Cleanly terminates `key`: closes all active subscriber streams for `key`,
+-- tears down its producer (`on_stop` / task cancel), and frees key state.
+pub fn end(
+  feed: KeyedFeed(k, a),
+  key: k,
+) -> Unit
+  uses { Async }
+= {
+  let dkey = StreamRt.feed_key_dpor_raw(feed_id: feed.id, key: key)
+  Scope.step_write(dkey, fn() => StreamRt.feed_end_raw(feed_id: feed.id, key: key)).await
+}
+
+-- Reads the live subscriber count for `key` with DPOR read tracking.
+pub fn subscriber_count(
+  feed: KeyedFeed(k, a),
+  key: k,
+) -> Int
+  uses { Async }
+= {
+  let dkey = StreamRt.feed_key_dpor_raw(feed_id: feed.id, key: key)
+  Scope.step_read(dkey, fn() => StreamRt.feed_subscriber_count_raw(feed_id: feed.id, key: key)).await
+}
+
+-- Returns the number of keys currently active in `feed` (0 when all torn down).
+pub fn active_key_count(
+  feed: KeyedFeed(k, a),
+) -> Int
+= StreamRt.feed_active_key_count_raw(feed_id: feed.id)
+
+pub fn producer_start_count(
+  feed: KeyedFeed(k, a),
+  key: k,
+) -> Int
+= StreamRt.feed_producer_start_count_raw(feed_id: feed.id, key: key)
+
+pub fn producer_stop_count(
+  feed: KeyedFeed(k, a),
+  key: k,
+) -> Int
+= StreamRt.feed_producer_stop_count_raw(feed_id: feed.id, key: key)
+
+-- Subscribes to live changes BEFORE executing the initial snapshot load so
+-- concurrent updates cannot fall into the subscribe/read gap.
+-- Always yields `Std.Stream.FeedEvent.Snapshot(snap)` first, followed by
+-- `Std.Stream.FeedEvent.Change(c)` items buffered prior to `load()`.
+pub fn snapshot_then_changes(
+  scope: Scope(r),
+  open_sub: fn() -> Std.Stream.Stream(c) fails x uses e,
+  load: fn() -> s fails x uses e,
+) -> Std.Stream.Stream(Std.Stream.FeedEvent(s, c))
+  fails x
+  uses { Async, ..e }
+= {
+  let changes = open_sub()?
+  let snap = load()?
+  let mapped: Std.Stream.Stream(Std.Stream.FeedEvent(s, c)) = Std.Stream.map(stream: changes, f: fn(c) => Std.Stream.FeedEvent.Change(c))
+  Std.Stream.prepend_one(scope: scope, first: Std.Stream.FeedEvent.Snapshot(snap), rest: mapped)
+}
+
+-- Opens a dedicated inner subscriber `Scope(r)`, subscribes to `key`, runs
+-- `body(stream)`, and deterministically unsubscribes on exit (running `1 -> 0`
+-- producer teardown when the last subscriber exits). Supports nested calls!
+pub fn with_subscription(
+  feed: KeyedFeed(k, a),
+  key: k,
+  body: fn(Std.Stream.Stream(a)) -> b fails KeyedFeedError uses e,
+) -> b
+  fails KeyedFeedError
+  uses { Async, ..e }
+= with_scope(
+  fn(sub_sc) => {
+    let st = subscribe(feed: feed, scope: sub_sc, key: key).await?
+    body(st)?
+  },
+).await
+
+-- Fallible-body variant of `with_subscription` allowing `body` to fail with a
+-- disjoint user error row `x` while guaranteeing `1 -> 0` teardown on failure.
+pub fn with_subscription_try(
+  feed: KeyedFeed(k, a),
+  key: k,
+  body: fn(Std.Stream.Stream(a)) -> b fails x uses e,
+) -> b
+  fails { KeyedFeedError, ..x }
+  uses { Async, ..e }
+= with_scope(
+  fn(sub_sc) => {
+    let st = subscribe(feed: feed, scope: sub_sc, key: key).await?
+    body(st)?
+  },
+).await
+
+-- Opens a dedicated inner subscriber `Scope(r)` with a managed async producer
+-- spawned on `0 -> 1` and automatically cancelled on `1 -> 0`.
+pub fn with_managed_subscription(
+  feed: KeyedFeed(k, a),
+  key: k,
+  run_producer: fn(k) -> Unit uses { Async },
+  body: fn(Std.Stream.Stream(a)) -> b fails KeyedFeedError uses e,
+) -> b
+  fails KeyedFeedError
+  uses { Async, ..e }
+= with_scope(
+  fn(sub_sc) => {
+    let st = subscribe_managed(feed: feed, scope: sub_sc, key: key, run_producer: run_producer).await?
+    body(st)?
+  },
+).await

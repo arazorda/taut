@@ -1,0 +1,258 @@
+-- Taut Standard Library — Std.Channel (Phase 6D)
+-- Strictly bounded, structured-concurrency channels bound to `Scope(r)`.
+-- NO unbounded channel constructor exists; `capacity >= 1` is enforced at
+-- creation time and overflow behavior is always explicit (`OverflowPolicy`).
+-- Operations emit object-keyed DPOR `Scope.step_write` / `Scope.step_read`
+-- steps so races, cancellation, and deadlocks are deterministically
+-- discoverable and shrinkable under `--sim --dpor`.
+module Std.Channel
+level L1
+realm server
+
+import Core.Option
+
+pub type OverflowPolicy =
+  | Suspend
+  | DropOldest
+  | DropNewest
+  | Fail
+
+pub error ChannelError =
+  | InvalidCapacity
+  | Full
+  | Closed
+
+-- Region-bound channel handle carrying `scope: Scope` so `tautc check`
+-- statically prevents escaping its enclosing `with_scope` or storing into an
+-- outer `Ref` / `Scope.spawn`.
+pub struct Channel(a) {
+  id: Int,
+  dpor_key: Text,
+  policy: OverflowPolicy,
+  scope: Scope,
+}
+
+struct RawChanCreate {
+  err_code: Int,
+  id: Int,
+  dpor_key: Text,
+}
+
+struct RawTryRecv(a) {
+  ready: Bool,
+  has_value: Bool,
+  value: a,
+}
+
+struct RawRecv(a) {
+  has_value: Bool,
+  value: a,
+}
+
+foreign npm "../_taut_stream.mjs" as StreamRt
+
+foreign fn StreamRt.chan_bounded_raw(
+  scope: Scope,
+  capacity: Int,
+  policy: Int,
+) -> RawChanCreate
+  access read
+  idempotent true
+
+foreign fn StreamRt.chan_try_send_raw(
+  id: Int,
+  item: a,
+) -> Int
+  access read
+  idempotent true
+
+foreign fn StreamRt.chan_send_wait_raw(
+  id: Int,
+  item: a,
+) -> Int
+  uses { Async }
+  via Promise
+  cancel AbortSignal
+  access read
+  idempotent true
+
+foreign fn StreamRt.chan_try_recv_raw(
+  id: Int,
+) -> RawTryRecv(a)
+  access read
+  idempotent true
+
+foreign fn StreamRt.chan_recv_wait_raw(
+  id: Int,
+) -> RawRecv(a)
+  uses { Async }
+  via Promise
+  cancel AbortSignal
+  access read
+  idempotent true
+
+foreign fn StreamRt.chan_close_raw(
+  id: Int,
+) -> Unit
+  access read
+  idempotent true
+
+foreign fn StreamRt.chan_is_closed_raw(
+  id: Int,
+) -> Bool
+  access read
+  idempotent true
+
+foreign fn StreamRt.chan_len_raw(
+  id: Int,
+) -> Int
+  access read
+  idempotent true
+
+foreign fn StreamRt.chan_capacity_raw(
+  id: Int,
+) -> Int
+  access read
+  idempotent true
+
+pub fn policy_code(
+  policy: OverflowPolicy,
+) -> Int
+= match policy {
+  OverflowPolicy.Suspend => 0,
+  OverflowPolicy.DropOldest => 1,
+  OverflowPolicy.DropNewest => 2,
+  OverflowPolicy.Fail => 3,
+}
+
+-- Creates a bounded channel tied to `scope`.
+-- Fails with `ChannelError.InvalidCapacity` whenever `capacity < 1`.
+-- Closing or aborting `scope` automatically closes the channel and wakes all
+-- blocked senders (`ChannelError.Closed`) and receivers (`Option.None`).
+pub fn bounded(
+  scope: Scope(r),
+  capacity: Int,
+  policy: OverflowPolicy,
+) -> Channel(a)
+  fails ChannelError
+= if capacity < 1 {
+  fail ChannelError.InvalidCapacity
+} else {
+  let raw = StreamRt.chan_bounded_raw(scope: scope, capacity: capacity, policy: policy_code(policy: policy))
+  if raw.err_code != 0 {
+    fail ChannelError.InvalidCapacity
+  } else {
+    let ch_id = raw.id
+    Scope.on_exit(scope, fn() => StreamRt.chan_close_raw(id: ch_id))
+    Channel { id: ch_id, dpor_key: raw.dpor_key, policy: policy, scope: scope }
+  }
+}
+
+-- Non-blocking send attempt. Applies `DropOldest` / `DropNewest` immediately;
+-- returns `ChannelError.Full` when full under `Fail` or `Suspend`, and
+-- `ChannelError.Closed` when closed.
+pub fn try_send(
+  ch: Channel(a),
+  item: a,
+) -> Unit
+  fails ChannelError
+= {
+  let code = StreamRt.chan_try_send_raw(id: ch.id, item: item)
+  if code == 0 {
+    ()
+  } else if code == 2 {
+    fail ChannelError.Full
+  } else {
+    fail ChannelError.Closed
+  }
+}
+
+-- Sends `item` into the bounded channel with DPOR write conflict tracking.
+-- Under `OverflowPolicy.Suspend`, suspends cleanly with backpressure until
+-- buffer space frees, the channel closes (`ChannelError.Closed`), or the
+-- caller's scope cancels.
+pub fn send(
+  ch: Channel(a),
+  item: a,
+) -> Unit
+  fails ChannelError
+  uses { Async }
+= {
+  let code = Scope.step_write(ch.dpor_key, fn() => StreamRt.chan_try_send_raw(id: ch.id, item: item)).await
+  if code == 0 {
+    ()
+  } else if code == 2 {
+    match ch.policy {
+      OverflowPolicy.Suspend => {
+        let wcode = StreamRt.chan_send_wait_raw(id: ch.id, item: item).await
+        if wcode == 0 {
+          ()
+        } else if wcode == 2 {
+          fail ChannelError.Full
+        } else {
+          fail ChannelError.Closed
+        }
+      },
+      OverflowPolicy.DropOldest => fail ChannelError.Full,
+      OverflowPolicy.DropNewest => fail ChannelError.Full,
+      OverflowPolicy.Fail => fail ChannelError.Full,
+    }
+  } else {
+    fail ChannelError.Closed
+  }
+}
+
+-- Receives the next item in FIFO order with DPOR conflict tracking.
+-- Drains buffered items after close and returns `Option.None` on clean
+-- completion (or scope close).
+pub fn recv(
+  ch: Channel(a),
+) -> Core.Option.Option(a)
+  uses { Async }
+= {
+  let immediate = Scope.step_write(ch.dpor_key, fn() => StreamRt.chan_try_recv_raw(id: ch.id)).await
+  if immediate.ready {
+    if immediate.has_value {
+      Core.Option.Option.Some(immediate.value)
+    } else {
+      Core.Option.Option.None
+    }
+  } else {
+    let waited = StreamRt.chan_recv_wait_raw(id: ch.id).await
+    if waited.has_value {
+      Core.Option.Option.Some(waited.value)
+    } else {
+      Core.Option.Option.None
+    }
+  }
+}
+
+-- Closes the channel with DPOR write tracking, waking all blocked receivers
+-- with `Option.None` and all blocked senders with `ChannelError.Closed`.
+-- Idempotent.
+pub fn close(
+  ch: Channel(a),
+) -> Unit
+  uses { Async }
+= Scope.step_write(ch.dpor_key, fn() => StreamRt.chan_close_raw(id: ch.id)).await
+
+-- Synchronous close helper for non-async finalizers.
+pub fn close_now(
+  ch: Channel(a),
+) -> Unit
+= StreamRt.chan_close_raw(id: ch.id)
+
+pub fn is_closed(
+  ch: Channel(a),
+) -> Bool
+= StreamRt.chan_is_closed_raw(id: ch.id)
+
+pub fn len(
+  ch: Channel(a),
+) -> Int
+= StreamRt.chan_len_raw(id: ch.id)
+
+pub fn cap(
+  ch: Channel(a),
+) -> Int
+= StreamRt.chan_capacity_raw(id: ch.id)

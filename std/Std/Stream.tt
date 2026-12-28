@@ -1,0 +1,399 @@
+-- Taut Standard Library — Std.Stream (Phase 6D)
+-- Pull-based, scope-bound `Stream(a)` with structured-concurrency combinators
+-- (`next`, `from_channel`, `from_array`, `map`, `filter`, `take`, `take_until`,
+-- `merge`, `batch_window`, `each`, `collect`, `close`).
+-- Closing `Scope(r)` wakes blocked waiters, runs `Scope.on_exit` LIFO
+-- finalizers, cancels internal merge pumps/timers, and returns `Option.None`.
+module Std.Stream
+level L1
+realm server
+
+import Core.Option
+import Std.Channel
+
+pub error StreamError =
+  | InvalidArgument
+  | Closed
+
+-- Tagged event stream produced by `snapshot_then_changes`:
+-- always yields `Snapshot(s)` first, followed by subsequent `Change(c)` items
+-- captured from the subscription opened BEFORE the snapshot load executed.
+pub type FeedEvent(s, c) =
+  | Snapshot(s)
+  | Change(c)
+
+-- Region-bound pull stream carrying `scope: Scope` so `tautc check` statically
+-- forbids escaping its enclosing `with_scope`.
+pub struct Stream(a) {
+  id: Int,
+  dpor_key: Text,
+  scope: Scope,
+}
+
+struct RawStreamHandle {
+  id: Int,
+  dpor_key: Text,
+}
+
+struct RawBatchCreate {
+  err_code: Int,
+  id: Int,
+  dpor_key: Text,
+}
+
+struct RawPoll(a) {
+  has_value: Bool,
+  value: a,
+}
+
+foreign npm "../_taut_stream.mjs" as StreamRt
+
+foreign fn StreamRt.stream_from_channel_raw(
+  scope: Scope,
+  chan_id: Int,
+) -> RawStreamHandle
+  access read
+  idempotent true
+
+foreign fn StreamRt.stream_from_array_raw(
+  scope: Scope,
+  items: Array(a),
+) -> RawStreamHandle
+  access read
+  idempotent true
+
+foreign fn StreamRt.stream_empty_raw(
+  scope: Scope,
+) -> RawStreamHandle
+  access read
+  idempotent true
+
+foreign fn StreamRt.stream_map_raw(
+  scope: Scope,
+  upstream_id: Int,
+  f: fn(a) -> b,
+) -> RawStreamHandle
+  access read
+  idempotent true
+
+foreign fn StreamRt.stream_filter_raw(
+  scope: Scope,
+  upstream_id: Int,
+  pred: fn(a) -> Bool,
+) -> RawStreamHandle
+  access read
+  idempotent true
+
+foreign fn StreamRt.stream_take_raw(
+  scope: Scope,
+  upstream_id: Int,
+  n: Int,
+) -> RawStreamHandle
+  access read
+  idempotent true
+
+foreign fn StreamRt.stream_take_until_raw(
+  scope: Scope,
+  upstream_id: Int,
+  pred: fn(a) -> Bool,
+) -> RawStreamHandle
+  access read
+  idempotent true
+
+foreign fn StreamRt.stream_prepend_one_raw(
+  scope: Scope,
+  first_item: a,
+  rest_id: Int,
+) -> RawStreamHandle
+  access read
+  idempotent true
+
+foreign fn StreamRt.stream_merge_attach_raw(
+  scope: Scope,
+  out_chan_id: Int,
+  task_left: Task(Unit),
+  task_right: Task(Unit),
+) -> RawStreamHandle
+  access read
+  idempotent true
+
+foreign fn StreamRt.stream_batch_window_raw(
+  scope: Scope,
+  upstream_id: Int,
+  ms: Int,
+  max: Int,
+) -> RawBatchCreate
+  access read
+  idempotent true
+
+foreign fn StreamRt.stream_next_raw(
+  id: Int,
+) -> RawPoll(a)
+  uses { Async }
+  via Promise
+  cancel AbortSignal
+  access read
+  idempotent true
+
+foreign fn StreamRt.stream_collect_raw(
+  id: Int,
+) -> Array(a)
+  uses { Async }
+  via Promise
+  cancel AbortSignal
+  access read
+  idempotent true
+
+foreign fn StreamRt.stream_close_raw(
+  id: Int,
+) -> Unit
+  access read
+  idempotent true
+
+-- Internal constructor used by `Std.PubSub` and `Std.KeyedFeed` to wrap a
+-- runtime stream handle with its owning `Scope(r)`.
+pub fn wrap_handle(
+  scope: Scope(r),
+  id: Int,
+  dpor_key: Text,
+) -> Stream(a)
+= Stream { id: id, dpor_key: dpor_key, scope: scope }
+
+-- Wraps a bounded `Channel(a)` as a pull-based `Stream(a)` bound to `ch.scope`.
+pub fn from_channel(
+  ch: Std.Channel.Channel(a),
+) -> Stream(a)
+= {
+  let raw = StreamRt.stream_from_channel_raw(scope: ch.scope, chan_id: ch.id)
+  Stream { id: raw.id, dpor_key: raw.dpor_key, scope: ch.scope }
+}
+
+-- Creates a pull-based stream yielding the elements of `items` in order.
+pub fn from_array(
+  scope: Scope(r),
+  items: Array(a),
+) -> Stream(a)
+= {
+  let raw = StreamRt.stream_from_array_raw(scope: scope, items: items)
+  Stream { id: raw.id, dpor_key: raw.dpor_key, scope: scope }
+}
+
+-- Creates an already-completed empty stream bound to `scope`.
+pub fn empty(
+  scope: Scope(r),
+) -> Stream(a)
+= {
+  let raw = StreamRt.stream_empty_raw(scope: scope)
+  Stream { id: raw.id, dpor_key: raw.dpor_key, scope: scope }
+}
+
+-- Prepends a single item ahead of `rest` (used by `Feed.snapshot_then_changes`).
+pub fn prepend_one(
+  scope: Scope(r),
+  first: a,
+  rest: Stream(a),
+) -> Stream(a)
+= {
+  let raw = StreamRt.stream_prepend_one_raw(scope: scope, first_item: first, rest_id: rest.id)
+  Stream { id: raw.id, dpor_key: raw.dpor_key, scope: scope }
+}
+
+-- Pulls the next item from `stream`, returning `Option.None` on clean
+-- completion or scope close. Emits a DPOR conflict step on the stream's key.
+pub fn next(
+  stream: Stream(a),
+) -> Core.Option.Option(a)
+  uses { Async }
+= {
+  let _ = Scope.step_write(stream.dpor_key, fn() => ()).await
+  let res = StreamRt.stream_next_raw(id: stream.id).await
+  if res.has_value {
+    Core.Option.Option.Some(res.value)
+  } else {
+    Core.Option.Option.None
+  }
+}
+
+-- Lazily transforms each item yielded by `stream`.
+pub fn map(
+  stream: Stream(a),
+  f: fn(a) -> b,
+) -> Stream(b)
+= {
+  let raw = StreamRt.stream_map_raw(scope: stream.scope, upstream_id: stream.id, f: f)
+  Stream { id: raw.id, dpor_key: raw.dpor_key, scope: stream.scope }
+}
+
+-- Lazily retains only items satisfying `pred`.
+pub fn filter(
+  stream: Stream(a),
+  pred: fn(a) -> Bool,
+) -> Stream(a)
+= {
+  let raw = StreamRt.stream_filter_raw(scope: stream.scope, upstream_id: stream.id, pred: pred)
+  Stream { id: raw.id, dpor_key: raw.dpor_key, scope: stream.scope }
+}
+
+-- Yields at most `n` items (0 items when `n <= 0`), then completes cleanly.
+pub fn take(
+  stream: Stream(a),
+  n: Int,
+) -> Stream(a)
+= {
+  let raw = StreamRt.stream_take_raw(scope: stream.scope, upstream_id: stream.id, n: n)
+  Stream { id: raw.id, dpor_key: raw.dpor_key, scope: stream.scope }
+}
+
+-- Yields items until `pred(item)` returns `true` (excluding the triggering
+-- item), then completes cleanly with `Option.None`.
+pub fn take_until(
+  stream: Stream(a),
+  pred: fn(a) -> Bool,
+) -> Stream(a)
+= {
+  let raw = StreamRt.stream_take_until_raw(scope: stream.scope, upstream_id: stream.id, pred: pred)
+  Stream { id: raw.id, dpor_key: raw.dpor_key, scope: stream.scope }
+}
+
+fn merge_pump(
+  src: Stream(a),
+  out: Std.Channel.Channel(a),
+  remaining: Ref(Int),
+) -> Unit
+  uses { Async }
+= match next(stream: src).await {
+  Core.Option.Option.None => {
+    let left_n = Scope.step_write(
+      out.dpor_key,
+      fn() => {
+        let n = Ref.get(remaining) - 1
+        Ref.set(remaining, n)
+        n
+      },
+    ).await
+    if left_n <= 0 {
+      Std.Channel.close(ch: out).await
+    } else {
+      ()
+    }
+  },
+  Core.Option.Option.Some(item) => try {
+    Std.Channel.send(ch: out, item: item).await?
+    merge_pump(src: src, out: out, remaining: remaining).await
+  } catch {
+    Std.Channel.ChannelError.Closed => (),
+    Std.Channel.ChannelError.Full => (),
+    Std.Channel.ChannelError.InvalidCapacity => (),
+  },
+}
+
+-- Concurrently merges two streams into a bounded merged stream bound to `scope`.
+-- Uses a bounded internal channel (`capacity: 2`, `OverflowPolicy.Suspend`) and
+-- two structured-concurrency pump tasks; completes when both upstreams end or
+-- cancels both pumps immediately if downstream finishes early (`take`, `close`,
+-- or scope exit).
+pub fn merge(
+  scope: Scope(r),
+  left: Stream(a),
+  right: Stream(a),
+) -> Stream(a)
+  uses { Async }
+= try {
+  let out = Std.Channel.bounded(scope: scope, capacity: 2, policy: Std.Channel.OverflowPolicy.Suspend)?
+  let remaining = Ref.new(2)
+  let t_left = Scope.spawn(scope, fn() => merge_pump(src: left, out: out, remaining: remaining).await)
+  let t_right = Scope.spawn(scope, fn() => merge_pump(src: right, out: out, remaining: remaining).await)
+  let raw = StreamRt.stream_merge_attach_raw(scope: scope, out_chan_id: out.id, task_left: t_left, task_right: t_right)
+  Stream { id: raw.id, dpor_key: raw.dpor_key, scope: scope }
+} catch {
+  Std.Channel.ChannelError.InvalidCapacity => empty(scope: scope),
+  Std.Channel.ChannelError.Full => empty(scope: scope),
+  Std.Channel.ChannelError.Closed => empty(scope: scope),
+}
+
+-- Groups upstream items into non-empty batches, flushing on whichever fires
+-- first: `max` items collected, `ms` milliseconds elapsed since the batch's
+-- first item (virtual clock under `--sim`), or upstream end (final flush).
+-- Rejects `max < 1` or `ms < 0` with `StreamError.InvalidArgument`.
+pub fn batch_window(
+  scope: Scope(r),
+  stream: Stream(a),
+  ms: Int,
+  max: Int,
+) -> Stream(Array(a))
+  fails StreamError
+= if max < 1 || ms < 0 {
+  fail StreamError.InvalidArgument
+} else {
+  let raw = StreamRt.stream_batch_window_raw(scope: scope, upstream_id: stream.id, ms: ms, max: max)
+  if raw.err_code != 0 {
+    fail StreamError.InvalidArgument
+  } else {
+    Stream { id: raw.id, dpor_key: raw.dpor_key, scope: scope }
+  }
+}
+
+-- Consumes every item from `stream`, invoking `f` sequentially until completion.
+-- Supports pure, synchronous-capability, and fallible callbacks via rank-1 rows.
+pub fn each(
+  stream: Stream(a),
+  f: fn(a) -> Unit fails x uses sync e,
+) -> Unit
+  fails x
+  uses { Async, ..sync e }
+= match next(stream: stream).await {
+  Core.Option.Option.None => (),
+  Core.Option.Option.Some(item) => {
+    f(item)?
+    each(stream: stream, f: f).await?
+  },
+}
+
+-- Async-callback variant of `each` for callbacks that suspend (`uses { Async }`).
+pub fn each_async(
+  stream: Stream(a),
+  f: fn(a) -> Unit fails x uses { Async },
+) -> Unit
+  fails x
+  uses { Async }
+= match next(stream: stream).await {
+  Core.Option.Option.None => (),
+  Core.Option.Option.Some(item) => {
+    f(item).await?
+    each_async(stream: stream, f: f).await?
+  },
+}
+
+-- Drains `stream` into an `Array(a)` until `Option.None` in O(1) JS stack.
+pub fn collect(
+  stream: Stream(a),
+) -> Array(a)
+  uses { Async }
+= {
+  let _ = Scope.step_write(stream.dpor_key, fn() => ()).await
+  StreamRt.stream_collect_raw(id: stream.id).await
+}
+
+-- Closes `stream` early and triggers upstream pump/timer teardown.
+pub fn close(
+  stream: Stream(a),
+) -> Unit
+= StreamRt.stream_close_raw(id: stream.id)
+
+-- Subscribes to live changes BEFORE executing the initial snapshot load so
+-- concurrent updates cannot fall into the subscribe/read gap.
+-- Always yields `FeedEvent.Snapshot(snap)` first, followed by `FeedEvent.Change(c)`
+-- items buffered from the subscription opened prior to `load()`.
+pub fn snapshot_then_changes(
+  scope: Scope(r),
+  subscribe: fn() -> Stream(c) fails x uses e,
+  load: fn() -> s fails x uses e,
+) -> Stream(FeedEvent(s, c))
+  fails x
+  uses { Async, ..e }
+= {
+  let changes = subscribe()?
+  let snap = load()?
+  let mapped: Stream(FeedEvent(s, c)) = map(stream: changes, f: fn(c) => FeedEvent.Change(c))
+  prepend_one(scope: scope, first: FeedEvent.Snapshot(snap), rest: mapped)
+}

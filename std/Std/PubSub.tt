@@ -1,0 +1,186 @@
+-- Taut Standard Library — Std.PubSub (Phase 6D)
+-- Bounded per-subscriber fan-out hub bound to `Scope(r)`.
+-- Every subscriber receives its own bounded channel (`capacity >= 1`, explicit
+-- `OverflowPolicy`) tied to the subscriber's `Scope`: closing, cancelling, or
+-- failing one subscriber deterministically unsubscribes it without disrupting
+-- or leaking any other subscriber.
+module Std.PubSub
+level L1
+realm server
+
+import Core.Option
+import Std.Channel
+import Std.Stream
+
+pub error PubSubError =
+  | InvalidCapacity
+  | Closed
+
+-- Region-bound PubSub hub carrying `scope: Scope` so `tautc check`
+-- statically prevents escaping its enclosing `with_scope`.
+pub struct PubSub(a) {
+  id: Int,
+  dpor_key: Text,
+  scope: Scope,
+}
+
+struct RawPubSubCreate {
+  id: Int,
+  dpor_key: Text,
+}
+
+struct RawPubSubSub {
+  err_code: Int,
+  stream_id: Int,
+  sub_id: Int,
+}
+
+foreign npm "../_taut_stream.mjs" as StreamRt
+
+foreign fn StreamRt.pubsub_create_raw(
+  scope: Scope,
+) -> RawPubSubCreate
+  access read
+  idempotent true
+
+foreign fn StreamRt.pubsub_subscribe_raw(
+  pubsub_id: Int,
+  sub_scope: Scope,
+  capacity: Int,
+  policy: Int,
+) -> RawPubSubSub
+  access read
+  idempotent true
+
+foreign fn StreamRt.pubsub_unsubscribe_raw(
+  pubsub_id: Int,
+  sub_id: Int,
+) -> Unit
+  access read
+  idempotent true
+
+foreign fn StreamRt.pubsub_publish_raw(
+  pubsub_id: Int,
+  item: a,
+) -> Int
+  uses { Async }
+  via Promise
+  cancel AbortSignal
+  access read
+  idempotent true
+
+foreign fn StreamRt.pubsub_subscriber_count_raw(
+  pubsub_id: Int,
+) -> Int
+  access read
+  idempotent true
+
+foreign fn StreamRt.pubsub_close_raw(
+  pubsub_id: Int,
+) -> Unit
+  access read
+  idempotent true
+
+-- Creates a new bounded fan-out PubSub hub bound to `scope`.
+-- Closing `scope` automatically closes all active subscriber streams.
+pub fn create(
+  scope: Scope(r),
+) -> PubSub(a)
+= {
+  let raw = StreamRt.pubsub_create_raw(scope: scope)
+  let pid = raw.id
+  Scope.on_exit(scope, fn() => StreamRt.pubsub_close_raw(pubsub_id: pid))
+  PubSub { id: pid, dpor_key: raw.dpor_key, scope: scope }
+}
+
+-- Subscribes to `pubsub` with a bounded per-subscriber buffer (`capacity >= 1`,
+-- explicit `OverflowPolicy`) bound to the subscriber's `scope`.
+-- Exiting or aborting `scope` deterministically unsubscribes and closes this
+-- subscriber's stream with DPOR write conflict tracking.
+pub fn subscribe(
+  pubsub: PubSub(a),
+  scope: Scope(r),
+  capacity: Int,
+  policy: Std.Channel.OverflowPolicy,
+) -> Std.Stream.Stream(a)
+  fails PubSubError
+  uses { Async }
+= if capacity < 1 {
+  fail PubSubError.InvalidCapacity
+} else {
+  let pol_code = Std.Channel.policy_code(policy: policy)
+  let raw = Scope.step_write(pubsub.dpor_key, fn() => StreamRt.pubsub_subscribe_raw(pubsub_id: pubsub.id, sub_scope: scope, capacity: capacity, policy: pol_code)).await
+  if raw.err_code == 1 {
+    fail PubSubError.InvalidCapacity
+  } else if raw.err_code != 0 {
+    fail PubSubError.Closed
+  } else {
+    let pid = pubsub.id
+    let sid = raw.sub_id
+    let dkey = pubsub.dpor_key
+    Scope.on_exit(scope, fn() => Scope.step_write(dkey, fn() => StreamRt.pubsub_unsubscribe_raw(pubsub_id: pid, sub_id: sid)).await)
+    Std.Stream.wrap_handle(scope: scope, id: raw.stream_id, dpor_key: dkey)
+  }
+}
+
+-- Publishes `item` to all currently active subscribers with DPOR conflict
+-- tracking. Slow/failing subscribers are isolated per their `OverflowPolicy`
+-- and cannot disrupt or leak other subscribers. Returns delivered count.
+pub fn publish(
+  pubsub: PubSub(a),
+  item: a,
+) -> Int
+  uses { Async }
+= {
+  let _ = Scope.step_write(pubsub.dpor_key, fn() => ()).await
+  StreamRt.pubsub_publish_raw(pubsub_id: pubsub.id, item: item).await
+}
+
+-- Reads the current subscriber count with DPOR read conflict tracking.
+pub fn subscriber_count(
+  pubsub: PubSub(a),
+) -> Int
+  uses { Async }
+= Scope.step_read(pubsub.dpor_key, fn() => StreamRt.pubsub_subscriber_count_raw(pubsub_id: pubsub.id)).await
+
+-- Closes `pubsub` and all active subscriber streams cleanly.
+pub fn close(
+  pubsub: PubSub(a),
+) -> Unit
+  uses { Async }
+= Scope.step_write(pubsub.dpor_key, fn() => StreamRt.pubsub_close_raw(pubsub_id: pubsub.id)).await
+
+-- Opens a dedicated inner subscriber `Scope(r)`, subscribes to `pubsub`, runs
+-- `body(stream)`, and deterministically unsubscribes on exit (Ok/Fail/Interrupt/Defect).
+-- Statically prevents the subscriber `Stream(a)` from escaping `body`.
+pub fn with_subscription(
+  pubsub: PubSub(a),
+  capacity: Int,
+  policy: Std.Channel.OverflowPolicy,
+  body: fn(Std.Stream.Stream(a)) -> b fails PubSubError uses e,
+) -> b
+  fails PubSubError
+  uses { Async, ..e }
+= with_scope(
+  fn(sub_sc) => {
+    let st = subscribe(pubsub: pubsub, scope: sub_sc, capacity: capacity, policy: policy).await?
+    body(st)?
+  },
+).await
+
+-- Fallible-body variant of `with_subscription` allowing `body` to propagate an
+-- arbitrary disjoint error row `x` alongside `PubSubError`.
+pub fn with_subscription_try(
+  pubsub: PubSub(a),
+  capacity: Int,
+  policy: Std.Channel.OverflowPolicy,
+  body: fn(Std.Stream.Stream(a)) -> b fails x uses e,
+) -> b
+  fails { PubSubError, ..x }
+  uses { Async, ..e }
+= with_scope(
+  fn(sub_sc) => {
+    let st = subscribe(pubsub: pubsub, scope: sub_sc, capacity: capacity, policy: policy).await?
+    body(st)?
+  },
+).await
