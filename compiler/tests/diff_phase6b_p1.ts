@@ -275,8 +275,10 @@ pub export fn a_sort_by_key(xs: Array(Item)) -> Array(Item) = Array.sort_by(xs, 
 pub export fn a_sort_text_scalar(xs: Array(Text)) -> Array(Text) = Array.sort_by(xs, fn(s) => s)
 pub export fn a_zip(xs: Array(Int), ys: Array(Text)) -> Array((Int, Text)) = Array.zip(xs, ys)
 pub export fn a_dedupe_mod3(xs: Array(Int)) -> Array(Int) = Array.dedupe_by(xs, fn(x) => Int.rem_euclid(lhs: x, rhs: 3))
+pub export fn a_dedupe_pair(xs: Array(Int)) -> Array(Int) = Array.dedupe_by(xs, fn(x) => (Int.rem_euclid(lhs: x, rhs: 3), 1))
 pub export fn a_partition_even(xs: Array(Int)) -> (Array(Int), Array(Int)) = Array.partition(xs, fn(x) => Int.rem_euclid(lhs: x, rhs: 2) == 0)
 pub export fn a_group_mod3(xs: Array(Int)) -> Array((Int, Array(Int))) = Array.group_by(xs, fn(x) => Int.rem_euclid(lhs: x, rhs: 3))
+pub export fn a_group_pair(xs: Array(Int)) -> Array(((Int, Int), Array(Int))) = Array.group_by(xs, fn(x) => (Int.rem_euclid(lhs: x, rhs: 3), 1))
 pub export fn a_is_perm(xs: Array(Int), ys: Array(Int)) -> Bool = Array.is_permutation_of(xs, ys)
 pub export fn a_slice_concat(xs: Array(Int), k: Int) -> Array(Int) = Array.concat(Array.take(xs, k), ys: Array.drop(xs, k))
 
@@ -470,6 +472,13 @@ pub export fn run_filter_with_cap(xs: Array(Int)) -> Array(Int) =
 
 pub export fn run_attempt_with_cap(x: Int) -> Int =
   with_layer(FixedCounter, fn() => attempt_with_sync_cap(x: x))
+
+pub export fn attempt_obj_ok(x: Int) -> Array(Int) =
+  match Outcome.attempt(fn() => if x < 0 { fail Zero } else { [x, x + 1] }) {
+    Ok(xs) => xs,
+    Fail(Zero) => [],
+    Fail(Negative(_)) => [],
+  }
 `;
 
 // Pure module for 0 B overhead gate
@@ -764,6 +773,9 @@ async function main() {
   checkAllTrap("i_clamp", [5, 10, 2]);
   checkAllTrap("i_pow", [2, -1]);
   checkAllTrap("i_pow", [2, 53]);
+  // Regression (#136.3): Text.pad_start_scalars 64 MiB UTF-8 byte cap across all 4 backends + interp
+  checkAllTrap("t_pad_start", ["a", 70000000, "x"]);
+  checkAllTrap("t_pad_start", ["a", 20000000, "😀"]);
   console.log(`  [§2] Trap parity across all 4 backends (${totalChecks} checks): OK`);
 
   // =========================================================================
@@ -847,6 +859,16 @@ pub fn f(x: Int) -> Outcome(Int, E1) uses { Net, Async } =
 `);
     check(!badAsyncAttempt.ok, `Outcome.attempt with Async callback must fail typecheck`);
 
+    const effRawMod = await import(pathToFileURL(join(effJsOut, "_internal", "P1.Effects.mjs")).href);
+    // Regression (#136.2): Object.prototype._fail = true must NOT hijack Outcome.attempt returning objects/arrays
+    try {
+      (Object.prototype as any)._fail = true;
+      const ao = effRawMod._fn$P1_DEffects$attempt_obj_ok$raw(7);
+      check(Array.isArray(ao) && ao.length === 2 && ao[0] === 7 && ao[1] === 8, `Outcome.attempt polluted by Object.prototype._fail: ${JSON.stringify(ao)}`);
+    } finally {
+      delete (Object.prototype as any)._fail;
+    }
+
     console.log(`  [§3] Outcome.attempt, sync HOF effects/errors & explicit-unit rejections (${totalChecks} checks): OK`);
   }
 
@@ -925,7 +947,39 @@ pub fn f(x: Int) -> Outcome(Int, E1) uses { Net, Async } =
       Number.isSafeInteger = saved.numIsSafe;
       Math.floor = saved.mathFloor;
     }
-    console.log(`  [§4] Hostile-JS monkey-patch immunity (${totalChecks} checks): OK`);
+
+    // Regression (#136.1): post-load Object.freeze monkey-patch BEFORE first lazy _p1_none() call
+    {
+      const freshMod = await import(`${pathToFileURL(join(jsOut, "_internal", "P1.Suite.mjs")).href}?fresh_freeze=1`);
+      const origFreeze = Object.freeze;
+      try {
+        (Object as any).freeze = () => { throw new Error("FREEZE_POISONED"); };
+        const noneRes = freshMod._fn$P1_DSuite$i_parse$raw("not_an_int");
+        check(noneRes._tag === 0, `post-load Object.freeze poison broke _p1_none(): ${JSON.stringify(noneRes)}`);
+      } finally {
+        Object.freeze = origFreeze;
+      }
+    }
+
+    // Regression (#136.2): Object.prototype._fail = true must NOT hijack P1 Array HOFs returning objects/arrays/Options
+    {
+      try {
+        (Object.prototype as any)._fail = true;
+        const fm = rawMod._fn$P1_DSuite$a_filter_map_parse$raw(["1", "nope", "3"]);
+        check(Array.isArray(fm) && fm.length === 2 && fm[0] === 1 && fm[1] === 3, `filter_map polluted by _fail: ${JSON.stringify(fm)}`);
+        const flm = rawMod._fn$P1_DSuite$a_flat_map_dup$raw([1, 2]);
+        check(Array.isArray(flm) && flm.length === 4 && flm[0] === 1 && flm[3] === 20, `flat_map polluted by _fail: ${JSON.stringify(flm)}`);
+        const dd = rawMod._fn$P1_DSuite$a_dedupe_pair$raw([4, 1, 2]);
+        check(Array.isArray(dd) && dd.length === 2 && dd[0] === 4 && dd[1] === 2, `dedupe_by polluted by _fail: ${JSON.stringify(dd)}`);
+        const gb = rawMod._fn$P1_DSuite$a_group_pair$raw([4, 2, 7]);
+        check(Array.isArray(gb) && gb.length === 2 && gb[0][0][0] === 1 && gb[0][1].length === 2, `group_by polluted by _fail: ${JSON.stringify(gb)}`);
+        const sb = rawMod._fn$P1_DSuite$a_sort_text_scalar$raw(["😀", "\uE000", "a"]);
+        check(Array.isArray(sb) && sb[0] === "a" && sb[1] === "\uE000" && sb[2] === "😀", `sort_by polluted by _fail: ${JSON.stringify(sb)}`);
+      } finally {
+        delete (Object.prototype as any)._fail;
+      }
+    }
+    console.log(`  [§4] Hostile-JS monkey-patch & prototype-pollution immunity (${totalChecks} checks): OK`);
   }
 
   // =========================================================================
