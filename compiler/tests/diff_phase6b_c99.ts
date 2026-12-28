@@ -851,6 +851,101 @@ pub export fn sum_pos_list(xs: List(Pos)) -> Int = match xs {
     }
 
     // =========================================================================
+    // §7b. Deep Indirect/Mutual/Container-Mediated Recursive Drop Stress (ASan/UBSan)
+    //      1. Mutually recursive Even <-> Odd (>= 100,000 nodes)
+    //      2. Option-mediated recursive struct Node { v: Int, next: Opt(Node) } (>= 200,000 nodes)
+    //      3. Array-mediated recursive ADT T = | L(Int) | N(Array(T)) (>= 50,000 depth)
+    // =========================================================================
+    {
+      const dir = join(tmp, "deep_indirect_drop");
+      writeProjFile(
+        dir,
+        "src/DeepIndirect.tt",
+        `module DeepIndirect
+level L1
+realm shared
+
+pub type Opt(a) = | None | Some(a)
+pub type Even = | EZero | ESucc(Int, Odd)
+pub type Odd = | OSucc(Int, Even)
+pub struct OptNode { v: Int, next: Opt(OptNode) }
+pub type ArrTree = | L(Int) | N(Array(ArrTree))
+
+fn build_even_loop(pairs: Int, acc: Even) -> Even =
+  if pairs <= 0 { acc }
+  else {
+    let o = Odd.OSucc(pairs * 2 - 1, acc)
+    let e = Even.ESucc(pairs * 2, o)
+    build_even_loop(pairs: pairs - 1, acc: e)
+  }
+
+fn build_opt_node_loop(n: Int, acc: Opt(OptNode)) -> Opt(OptNode) =
+  if n <= 0 { acc }
+  else {
+    let nd = OptNode { v: n, next: acc }
+    build_opt_node_loop(n: n - 1, acc: Opt.Some(nd))
+  }
+
+fn build_arr_tree_loop(n: Int, acc: ArrTree) -> ArrTree =
+  if n <= 0 { acc }
+  else {
+    build_arr_tree_loop(n: n - 1, acc: ArrTree.N([acc]))
+  }
+
+pub export fn drop_mutual_even_odd(pairs: Int) -> Int = {
+  let e = build_even_loop(pairs: pairs, acc: Even.EZero)
+  match e {
+    EZero => 0,
+    ESucc(v, o) => {
+      let _ = o
+      v
+    },
+  }
+}
+
+pub export fn drop_opt_node(n: Int) -> Int = {
+  let o = build_opt_node_loop(n: n, acc: Opt.None)
+  match o {
+    None => 0,
+    Some(nd) => nd.v,
+  }
+}
+
+pub export fn drop_arr_tree(n: Int) -> Int = {
+  let t = build_arr_tree_loop(n: n, acc: ArrTree.L(7))
+  match t {
+    L(v) => v,
+    N(_) => n,
+  }
+}
+`,
+      );
+      const outC = join(tmp, "deep_indirect_c");
+      const bC = runBin(BIN, ["build", "--native", "--no-cache", dir, "--out", outC, "--json"]);
+      check(bC.status === 0, `§7b build --native failed:\n${bC.stdout}\n${bC.stderr}`);
+      const bins = compileSan(outC, "deep_indirect");
+
+      // 1. 60,000 Even/Odd pairs = 120,000 mutually recursive heap nodes under ASan/UBSan!
+      const rMut = runNativeJson(bins.san, "DeepIndirect.drop_mutual_even_odd", "[60000]");
+      check(rMut.exit === 0 && rMut.out?.value === 2, `§7b 120k mutual Even/Odd drop failed: exit=${rMut.exit} sig=${rMut.signal} out=${rMut.rawOut} err=${rMut.stderr}`);
+      assertNoLeak(rMut, "§7b 120k mutual Even/Odd");
+      check(rMut.rc!.allocs === 120000 && rMut.rc!.frees === 120000, `§7b expected 120k allocs/frees: ${JSON.stringify(rMut.rc)}`);
+
+      // 2. 250,000 Option-mediated recursive struct nodes under ASan/UBSan!
+      const rOpt = runNativeJson(bins.san, "DeepIndirect.drop_opt_node", "[250000]");
+      check(rOpt.exit === 0 && rOpt.out?.value === 1, `§7b 250k OptNode drop failed: exit=${rOpt.exit} sig=${rOpt.signal} out=${rOpt.rawOut} err=${rOpt.stderr}`);
+      assertNoLeak(rOpt, "§7b 250k OptNode");
+      check(rOpt.rc!.allocs === 250000 && rOpt.rc!.frees === 250000, `§7b expected 250k allocs/frees: ${JSON.stringify(rOpt.rc)}`);
+
+      // 3. 60,000-deep Array-mediated recursive ADT N([N([...])]) under ASan/UBSan!
+      const rArr = runNativeJson(bins.san, "DeepIndirect.drop_arr_tree", "[60000]");
+      check(rArr.exit === 0 && rArr.out?.value === 60000, `§7b 60k ArrTree drop failed: exit=${rArr.exit} sig=${rArr.signal} out=${rArr.rawOut} err=${rArr.stderr}`);
+      assertNoLeak(rArr, "§7b 60k ArrTree");
+
+      console.log(`  [§7b] Deep indirect/mutual/container-mediated drop (120k Even/Odd + 250k OptNode + 60k ArrTree, ASan/UBSan 0 stack overflow, 0 leaks, ${runtimeLabel}): OK`);
+    }
+
+    // =========================================================================
     // §8. Preserved `UnsupportedTargetFeature` Refusals
     // =========================================================================
     {

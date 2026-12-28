@@ -1116,13 +1116,6 @@ pub fn emit_struct_type(
 }
 
 @inline(never)
-fn emit_wl_push_child(mut buf: std.bytes.Bytes, cname: view str, child_expr: view str) {
-    w5(mut buf, "{", cname, " _c=", child_expr, ";if(_c&&_c->rc!=TAUT_RC_IMMORTAL&&--_c->rc==0u){if(!_next){_next=_c;}else{if(_wlen==_wcap){size_t _nc=_wcap*2u;if(_heap){_wl=(")
-    w5(mut buf, cname, "*)taut_wl_realloc(_wl,_nc*sizeof(", cname, "));}else{_wl=(", cname)
-    w5(mut buf, "*)taut_wl_alloc(_nc*sizeof(", cname, "));memcpy(_wl,_sbuf,_wlen*sizeof(", cname, "));_heap=true;}_wcap=_nc;}_wl[_wlen++]=_c;}}}")
-}
-
-@inline(never)
 fn emit_wl_push_eq_pair(mut buf: std.bytes.Bytes, cname: view str, ca: view str, cb: view str) {
     w5(mut buf, "{", cname, " _ca=", ca, ";")
     w4(mut buf, cname, " _cb=", cb, ";if(_ca!=_cb){if(!_na){_na=_ca;_nb=_cb;}else{if(_wlen==_wcap){size_t _nc=_wcap*2u;if(_heap){_wa=(")
@@ -1193,39 +1186,19 @@ fn emit_product_type(
         w5(mut ib, "static TAUT_UNUSED void taut_inc_", cname, "(", cname, " v){if(v&&v->rc!=TAUT_RC_IMMORTAL)v->rc++;}\n")
         reg.helpers_rc.push_str(sb_to_str(move ib))
 
-        // Dec: iterative tail-drop / worklist loop (zero C stack recursion!)
+        // Dec: universal deferred-drop trampoline (O(1) C stack across ALL direct, mutual, Opt-mediated & Array-mediated recursive shapes!)
         let db = std.bytes.Bytes.new()
-        w5(mut db, "static TAUT_UNUSED void taut_dec_", cname, "(", cname, " v){")
-        if self_cnt <= 1u64 {
-            db.push_str("while(v&&v->rc!=TAUT_RC_IMMORTAL&&--v->rc==0u){")
-            w2(mut db, cname, " _next=NULL;")
-            let p: u64 = 0u64
-            while p < ftys.len() {
-                if canon_ty_key(env, ftys[p], 0u32) == self_ckey {
-                    w3(mut db, "_next=v->", cfnames[p], ";")
-                } else {
-                    let s: str = emit_dec_stmt(mut env, mut reg, ftys[p], cat2("v->", cfnames[p]))
-                    if s.len() > 0u64 { db.push_str(s) }
-                }
-                p = p + 1u64
-            }
-            db.push_str("taut_box_free(v);v=_next;}}\n")
-        } else {
-            db.push_str("if(!v||v->rc==TAUT_RC_IMMORTAL||--v->rc!=0u)return;")
-            w5(mut db, cname, " _sbuf[64];", cname, "* _wl=_sbuf;size_t _wlen=0u,_wcap=64u;bool _heap=false;for(;;){", cname)
-            db.push_str(" _next=NULL;")
-            let p: u64 = 0u64
-            while p < ftys.len() {
-                if canon_ty_key(env, ftys[p], 0u32) == self_ckey {
-                    emit_wl_push_child(mut db, cname, cat2("v->", cfnames[p]))
-                } else {
-                    let s: str = emit_dec_stmt(mut env, mut reg, ftys[p], cat2("v->", cfnames[p]))
-                    if s.len() > 0u64 { db.push_str(s) }
-                }
-                p = p + 1u64
-            }
-            db.push_str("taut_box_free(v);if(_next){v=_next;}else if(_wlen>0u){v=_wl[--_wlen];}else break;}if(_heap)free(_wl);}\n")
+        w5(mut db, "static TAUT_UNUSED void taut_dropb_", cname, "(void* _vp){", cname, " v=(")
+        w2(mut db, cname, ")_vp;")
+        let p: u64 = 0u64
+        while p < ftys.len() {
+            let s: str = emit_dec_stmt(mut env, mut reg, ftys[p], cat2("v->", cfnames[p]))
+            if s.len() > 0u64 { db.push_str(s) }
+            p = p + 1u64
         }
+        db.push_str("taut_box_free(v);}\n")
+        w5(mut db, "static TAUT_UNUSED void taut_dec_", cname, "(", cname, " v){if(!v||v->rc==TAUT_RC_IMMORTAL||--v->rc!=0u)return;taut_drop_defer((void*)v,taut_dropb_")
+        w2(mut db, cname, ");}\n")
         reg.helpers_rc.push_str(sb_to_str(move db))
 
         // Eq: iterative structural equality
@@ -1424,59 +1397,29 @@ fn emit_tagged_union_type(
         w5(mut ib, "static TAUT_UNUSED void taut_inc_", cname, "(", cname, " x){if(x&&x->rc!=TAUT_RC_IMMORTAL)x->rc++;}\n")
         reg.helpers_rc.push_str(sb_to_str(move ib))
 
-        // Dec: iterative tail-drop (<=1 self-child/variant) OR hybrid tail-drop + worklist (>=2 self-children/variant)
+        // Dec: universal deferred-drop trampoline (O(1) C stack across ALL direct, mutual, Opt-mediated & Array-mediated recursive shapes!)
         let db = std.bytes.Bytes.new()
-        w5(mut db, "static TAUT_UNUSED void taut_dec_", cname, "(", cname, " x){")
-        if max_self <= 1u64 {
-            db.push_str("while(x&&x->rc!=TAUT_RC_IMMORTAL&&--x->rc==0u){")
-            w2(mut db, cname, " _next=NULL;switch(x->tag){")
-            let vk: u64 = 0u64
-            while vk < v_names.len() {
-                let pfx: str = cat3("x->v.v", u64_s(vk), ".")
-                w3(mut db, "case ", u64_s(vk), ":")
-                let t2: u64 = 0u64
-                while t2 < v_tt[vk].len() {
-                    let acc: str = cat3(pfx, "a", u64_s(t2))
-                    if canon_ty_key(env, v_tt[vk][t2], 0u32) == self_ckey { w3(mut db, "_next=", acc, ";") }
-                    else { db.push_str(emit_dec_stmt(mut env, mut reg, v_tt[vk][t2], acc)) }
-                    t2 = t2 + 1u64
-                }
-                let f2: u64 = 0u64
-                while f2 < v_rt[vk].len() {
-                    let acc: str = cat2(pfx, mangle_field_name(v_rn[vk][f2]))
-                    if canon_ty_key(env, v_rt[vk][f2], 0u32) == self_ckey { w3(mut db, "_next=", acc, ";") }
-                    else { db.push_str(emit_dec_stmt(mut env, mut reg, v_rt[vk][f2], acc)) }
-                    f2 = f2 + 1u64
-                }
-                db.push_str("break;"); vk = vk + 1u64
+        w5(mut db, "static TAUT_UNUSED void taut_dropb_", cname, "(void* _vp){", cname, " x=(")
+        w2(mut db, cname, ")_vp;switch(x->tag){")
+        let vk: u64 = 0u64
+        while vk < v_names.len() {
+            let pfx: str = cat3("x->v.v", u64_s(vk), ".")
+            w3(mut db, "case ", u64_s(vk), ":")
+            let t2: u64 = 0u64
+            while t2 < v_tt[vk].len() {
+                db.push_str(emit_dec_stmt(mut env, mut reg, v_tt[vk][t2], cat3(pfx, "a", u64_s(t2))))
+                t2 = t2 + 1u64
             }
-            db.push_str("default:break;}taut_box_free(x);x=_next;}}\n")
-        } else {
-            db.push_str("if(!x||x->rc==TAUT_RC_IMMORTAL||--x->rc!=0u)return;")
-            w5(mut db, cname, " _sbuf[64];", cname, "* _wl=_sbuf;size_t _wlen=0u,_wcap=64u;bool _heap=false;for(;;){", cname)
-            db.push_str(" _next=NULL;switch(x->tag){")
-            let vk: u64 = 0u64
-            while vk < v_names.len() {
-                let pfx: str = cat3("x->v.v", u64_s(vk), ".")
-                w3(mut db, "case ", u64_s(vk), ":")
-                let t2: u64 = 0u64
-                while t2 < v_tt[vk].len() {
-                    let acc: str = cat3(pfx, "a", u64_s(t2))
-                    if canon_ty_key(env, v_tt[vk][t2], 0u32) == self_ckey { emit_wl_push_child(mut db, cname, acc) }
-                    else { db.push_str(emit_dec_stmt(mut env, mut reg, v_tt[vk][t2], acc)) }
-                    t2 = t2 + 1u64
-                }
-                let f2: u64 = 0u64
-                while f2 < v_rt[vk].len() {
-                    let acc: str = cat2(pfx, mangle_field_name(v_rn[vk][f2]))
-                    if canon_ty_key(env, v_rt[vk][f2], 0u32) == self_ckey { emit_wl_push_child(mut db, cname, acc) }
-                    else { db.push_str(emit_dec_stmt(mut env, mut reg, v_rt[vk][f2], acc)) }
-                    f2 = f2 + 1u64
-                }
-                db.push_str("break;"); vk = vk + 1u64
+            let f2: u64 = 0u64
+            while f2 < v_rt[vk].len() {
+                db.push_str(emit_dec_stmt(mut env, mut reg, v_rt[vk][f2], cat2(pfx, mangle_field_name(v_rn[vk][f2]))))
+                f2 = f2 + 1u64
             }
-            db.push_str("default:break;}taut_box_free(x);if(_next){x=_next;}else if(_wlen>0u){x=_wl[--_wlen];}else break;}if(_heap)free(_wl);}\n")
+            db.push_str("break;"); vk = vk + 1u64
         }
+        db.push_str("default:break;}taut_box_free(x);}\n")
+        w5(mut db, "static TAUT_UNUSED void taut_dec_", cname, "(", cname, " x){if(!x||x->rc==TAUT_RC_IMMORTAL||--x->rc!=0u)return;taut_drop_defer((void*)x,taut_dropb_")
+        w2(mut db, cname, ");}\n")
         reg.helpers_rc.push_str(sb_to_str(move db))
 
         // Eq: iterative structural equality (tail-loop or pair-worklist)
