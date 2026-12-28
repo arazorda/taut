@@ -1041,6 +1041,24 @@ fn fmt_foreign_clauses(mut f: Fmt, ast: Ast, clauses: SliceRange) {
     }
 }
 
+fn is_fn_ty(ast: Ast, ty_id: u32) -> bool {
+    if ty_id == NO_ID { return false }
+    match ast.types[ty_id.to_u64()].kind {
+        TypeKind.FnTy { .. } => true,
+        _ => false,
+    }
+}
+
+fn fmt_ret_type(mut f: Fmt, ast: Ast, ret_ty: u32, wrap_fn_ty: bool) {
+    if wrap_fn_ty && is_fn_ty(ast, ret_ty) {
+        fmt_byte(mut f, 40u8)
+        fmt_type(mut f, ast, ret_ty)
+        fmt_byte(mut f, 41u8)
+    } else {
+        fmt_type(mut f, ast, ret_ty)
+    }
+}
+
 fn fmt_decl(mut f: Fmt, ast: Ast, d: TopDecl) {
     match d {
         TopDecl.Domain(x) => {
@@ -1227,8 +1245,9 @@ fn fmt_decl(mut f: Fmt, ast: Ast, d: TopDecl) {
             fmt_ident(mut f, ast, x.name)
             fmt_fn_params(mut f, ast, x.params)
             if x.ret_type != NO_ID {
+                let wrap_ret: bool = x.fails_set || x.fails.len > 0u32 || x.has_uses
                 fmt_str(mut f, " -> ")
-                fmt_type(mut f, ast, x.ret_type)
+                fmt_ret_type(mut f, ast, x.ret_type, wrap_ret)
             }
             f.indent = f.indent + 1u32
             if x.where_bounds.len > 0u32 {
@@ -1339,8 +1358,9 @@ fn fmt_decl(mut f: Fmt, ast: Ast, d: TopDecl) {
             fmt_path(mut f, ast, x.target)
             fmt_fn_params(mut f, ast, x.params)
             if x.ret_type != NO_ID {
+                let wrap_ret: bool = x.fails_set || x.fails.len > 0u32 || x.has_uses || x.clauses.len > 0u32
                 fmt_str(mut f, " -> ")
-                fmt_type(mut f, ast, x.ret_type)
+                fmt_ret_type(mut f, ast, x.ret_type, wrap_ret)
             }
             f.indent = f.indent + 1u32
             if x.fails_set || x.fails.len > 0u32 {
@@ -1908,6 +1928,17 @@ fn is_foreign_clause_kw(w: view str) -> bool {
         || w == "timeout" || w == "trusted"
 }
 
+fn is_foreign_arg_clause_kw(w: view str) -> bool {
+    w == "cancel" || w == "access" || w == "retains" || w == "via"
+        || w == "encode" || w == "decode" || w == "timeout"
+}
+
+fn is_prev_foreign_arg_clause(toks: Vec<Token>, src: view str, i: u64, body_lo: u64) -> bool {
+    i > body_lo
+        && toks[i - 1u64].kind == TokenKind.Ident
+        && is_foreign_arg_clause_kw(tok_text(toks[i - 1u64], src))
+}
+
 fn has_top_level_contract(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> bool {
     let body_lo: u64 = skip_leading_attrs(toks, lo, hi)
     let is_for: bool = is_foreign_decl(toks, lo, hi)
@@ -1927,8 +1958,11 @@ fn has_top_level_contract(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> 
                 in_fn_ty = true
             } else {
                 match tk.kind {
+                    TokenKind.KwWhere => {
+                        in_fn_ty = false
+                    },
                     TokenKind.KwUses | TokenKind.KwFails => {
-                        if !in_fn_ty || !is_empty_braced_clause(toks, i, hi) {
+                        if !in_fn_ty {
                             return true
                         }
                     },
@@ -1938,6 +1972,7 @@ fn has_top_level_contract(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> 
                         if is_for && seen_arrow && i > body_lo
                             && toks[i - 1u64].kind != TokenKind.Arrow
                             && toks[i - 1u64].kind != TokenKind.Dot
+                            && !is_prev_foreign_arg_clause(toks, src, i, body_lo)
                             && is_foreign_clause_kw(tok_text(tk, src)) {
                             return true
                         }
@@ -1992,6 +2027,9 @@ fn split_contract_blocks(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> V
                 in_fn_ty = true
             } else {
                 match tk.kind {
+                    TokenKind.KwWhere => {
+                        in_fn_ty = false
+                    },
                     TokenKind.KwRequires => {
                         in_fn_ty = false
                         new_key = "c:1:${c_req}"
@@ -2003,13 +2041,13 @@ fn split_contract_blocks(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> V
                         c_ens = c_ens + 1u32
                     },
                     TokenKind.KwUses => {
-                        if !in_fn_ty || !is_empty_braced_clause(toks, i, hi) {
+                        if !in_fn_ty {
                             new_key = "c:3:${c_use}"
                             c_use = c_use + 1u32
                         }
                     },
                     TokenKind.KwFails => {
-                        if !in_fn_ty || !is_empty_braced_clause(toks, i, hi) {
+                        if !in_fn_ty {
                             new_key = "c:4:${c_fai}"
                             c_fai = c_fai + 1u32
                         }
@@ -2027,7 +2065,8 @@ fn split_contract_blocks(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> V
                     TokenKind.Ident => {
                         if is_for && seen_arrow && i > body_lo
                             && toks[i - 1u64].kind != TokenKind.Arrow
-                            && toks[i - 1u64].kind != TokenKind.Dot {
+                            && toks[i - 1u64].kind != TokenKind.Dot
+                            && !is_prev_foreign_arg_clause(toks, src, i, body_lo) {
                             let w: view str = tok_text(tk, src)
                             if is_foreign_clause_kw(w) {
                                 new_key = "fc:${w}"
@@ -2400,6 +2439,7 @@ pub fn format_source(src: view str) -> str fails { SyntaxDiag } {
                         f_map.insert(f_blocks[fbi].key.clone(), fbi)
                         fbi = fbi + 1u64
                     }
+                    let last_matched_fi: u64 = if f_lo < f_hi { f_lo } else { NO_SIG }
                     let sbi: u64 = 0u64
                     while sbi < s_blocks.len() {
                         let sb: view TokBlock = s_blocks[sbi]
@@ -2408,8 +2448,18 @@ pub fn format_source(src: view str) -> str fails { SyntaxDiag } {
                             .Some(fb_idx) => {
                                 let fb: view TokBlock = f_blocks[fb_idx]
                                 align_block_two_pointer(src_toks, fmt_toks, src, formatted, sb.lo, sb.hi, fb.lo, fb.hi, mut src_to_fmt)
+                                if fb.hi > fb.lo {
+                                    last_matched_fi = fb.hi - 1u64
+                                }
                             },
-                            .None => {},
+                            .None => {
+                                // Defensive fallback: keep unmatched block tokens anchored inside this declaration.
+                                let u_i: u64 = sb.lo
+                                while u_i < sb.hi {
+                                    src_to_fmt[u_i] = last_matched_fi
+                                    u_i = u_i + 1u64
+                                }
+                            },
                         }
                         sbi = sbi + 1u64
                     }

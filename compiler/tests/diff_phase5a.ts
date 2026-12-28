@@ -1214,6 +1214,115 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         c154Lsp.kill();
       }
 
+      // Commit 155: `where` resets `in_fn_ty`, return `FnTy` parens with decl clauses, defensive unmatched-block fallback, `foreign fn` `cancel timeout` (CLI + LSP + `tautc check`)
+      const c155CheckSrc = [
+        `module C155Fmt`,
+        `level L1`,
+        `realm server`,
+        `pub error E = | Bad`,
+        `pub cap Db in realm server`,
+        `pub fn f(k: fn(a) -> a) -> (fn(a) -> a)`,
+        `  where a: Eq`,
+        `  uses {} -- no effects`,
+        `  requires true`,
+        `= k`,
+        `pub fn f2(k: fn(a) -> a) -> (fn(a) -> a)`,
+        `  where a: Eq`,
+        `  fails {} -- pure`,
+        `  requires true`,
+        `= k`,
+        `pub fn guard(x: a, n: Int) -> (fn(Int) -> Int)`,
+        `  where a: Eq`,
+        `  fails E -- guard fail`,
+        `  uses {} -- audited`,
+        `= fn(y) => y`,
+        `pub fn after() -> Int = 1`,
+        `pub export fn q(n: Int) -> fn(Int) -> Int`,
+        `  requires n > 0`,
+        `  fails E`,
+        `= fn(y) => y`,
+        `pub fn make(x: a, k: fn(Int) -> Int uses { Db } fails {}) -> (fn(Int) -> Int uses { Db } fails {}) -- ret eff`,
+        `  where a: Eq`,
+        `  uses {} -- decl pure`,
+        `= k`,
+        ``,
+      ].join("\n");
+      const c155ForeignSrc = [
+        `module C155Foreign`,
+        `level L1`,
+        `realm server`,
+        `pub foreign fn Ext.fetch(url: Text) -> Int`,
+        `  -- cancel mode`,
+        `  cancel timeout`,
+        `  -- deadline`,
+        `  timeout 5_s`,
+        `  -- retention`,
+        `  retains fn(x) => x`,
+        ``,
+      ].join("\n");
+      const c155f1 = runBin(bin, ["fmt"], { input: c155CheckSrc });
+      const c155f2 = runBin(bin, ["fmt"], { input: c155f1.stdout });
+      check(c155f1.status === 0 && c155f2.status === 0 && c155f1.stdout === c155f2.stdout, `§4 c155 fmt failed or not idempotent:\n${c155f1.stderr}\n${c155f1.stdout}`);
+      const c155Out = c155f1.stdout;
+      const c155Lines = c155Out.split("\n");
+      check(c155Lines.some((l) => l.includes("uses {}") && l.includes("-- no effects")), `§4 c155 astra uses {} comment drifted:\n${c155Out}`);
+      check(c155Lines.some((l) => l.includes("fails {}") && l.includes("-- pure")), `§4 c155 astra fails {} comment drifted:\n${c155Out}`);
+      check(c155Lines.some((l) => l.includes("fails E") && l.includes("-- guard fail")) && c155Lines.some((l) => l.includes("uses {}") && l.includes("-- audited")) && c155Out.indexOf("-- audited") < c155Out.indexOf("pub fn after()"), `§4 c155 opus guard comments drifted:\n${c155Out}`);
+      check(c155Out.includes("pub export fn q(") && c155Out.includes("-> (fn(Int) -> Int)\n  fails E"), `§4 c155 q() must parenthesize return FnTy:\n${c155Out}`);
+      check(c155Out.includes("-- ret eff") && c155Lines.some((l) => l.includes("uses {}") && l.includes("-- decl pure")), `§4 c155 combo FnTy + where + decl uses {} drifted:\n${c155Out}`);
+      check(!c154Out.includes("pub fn ret_empty() -> (fn(Int) -> Int)"), `§4 c155 ret_empty() must NOT be unnecessarily parenthesized`);
+
+      const c155Dir = join(tmp, "c155_proj");
+      writeProjFile(c155Dir, "src/C155Fmt.tt", c155CheckSrc);
+      const c155Pre = runBin(bin, ["check", c155Dir]);
+      check(c155Pre.status === 0, `§4 c155 pre-fmt tautc check failed:\n${c155Pre.stderr}\n${c155Pre.stdout}`);
+      const c155W = runBin(bin, ["fmt", "--write", join(c155Dir, "src/C155Fmt.tt")]);
+      check(c155W.status === 0, `§4 c155 fmt --write failed:\n${c155W.stderr}`);
+      const c155Post = runBin(bin, ["check", c155Dir]);
+      check(c155Post.status === 0, `§4 c155 post-fmt tautc check failed:\n${c155Post.stderr}\n${c155Post.stdout}`);
+      check(runBin(bin, ["fmt", "--check", join(c155Dir, "src/C155Fmt.tt")]).status === 0, `§4 c155 fmt --check after write must pass`);
+
+      const c155For1 = runBin(bin, ["fmt"], { input: c155ForeignSrc });
+      const c155For2 = runBin(bin, ["fmt"], { input: c155For1.stdout });
+      check(c155For1.status === 0 && c155For2.status === 0 && c155For1.stdout === c155For2.stdout, `§4 c155 foreign cancel fmt failed or not idempotent:\n${c155For1.stderr}\n${c155For1.stdout}`);
+      check(
+        c155For1.stdout.includes("-- cancel mode\n  cancel timeout") &&
+          c155For1.stdout.includes("-- deadline\n  timeout 5_s") &&
+          c155For1.stdout.includes("-- retention\n  retains fn(x) => x"),
+        `§4 c155 foreign cancel timeout comments drifted:\n${c155For1.stdout}`,
+      );
+
+      // Verify LSP formatting matches CLI fmt byte-for-byte on Commit 155 fixtures
+      const c155LspDir = join(tmp, "c155_lsp");
+      writeProjFile(c155LspDir, "src/C155Fmt.tt", c155CheckSrc);
+      writeProjFile(c155LspDir, "src/C155Foreign.tt", c155ForeignSrc);
+      const c155Lsp = new LspClient(bin, ["--stdio"]);
+      try {
+        await c155Lsp.request("initialize", { processId: process.pid, rootUri: pathToFileURL(c155LspDir).href, capabilities: {} });
+        c155Lsp.notify("initialized", {});
+        const c155Uri = pathToFileURL(join(c155LspDir, "src/C155Fmt.tt")).href;
+        c155Lsp.notify("textDocument/didOpen", { textDocument: { uri: c155Uri, languageId: "taut", version: 1, text: c155CheckSrc } });
+        await c155Lsp.waitForNotification("textDocument/publishDiagnostics");
+        const c155FmtResp = await c155Lsp.request("textDocument/formatting", {
+          textDocument: { uri: c155Uri },
+          options: { tabSize: 2, insertSpaces: true },
+        });
+        check(Array.isArray(c155FmtResp.result) && c155FmtResp.result[0]?.newText === c155Out, `§4 c155 LSP formatting diverged from CLI fmt on C155Fmt`);
+        const c155ForUri = pathToFileURL(join(c155LspDir, "src/C155Foreign.tt")).href;
+        c155Lsp.notify("textDocument/didOpen", { textDocument: { uri: c155ForUri, languageId: "taut", version: 1, text: c155ForeignSrc } });
+        await c155Lsp.waitForNotification("textDocument/publishDiagnostics");
+        const c155ForResp = await c155Lsp.request("textDocument/formatting", {
+          textDocument: { uri: c155ForUri },
+          options: { tabSize: 2, insertSpaces: true },
+        });
+        check(Array.isArray(c155ForResp.result) && c155ForResp.result[0]?.newText === c155For1.stdout, `§4 c155 LSP formatting diverged from CLI fmt on C155Foreign`);
+        await c155Lsp.request("shutdown", null);
+        c155Lsp.notify("exit", null);
+        await c155Lsp.waitForExit();
+      } finally {
+        c155Lsp.kill();
+      }
+
       console.log(`  [§4] tautc init (3 templates), taut.toml defaults/overrides, fmt & --version: OK`);
     }
 
