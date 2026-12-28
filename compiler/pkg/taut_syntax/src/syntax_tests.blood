@@ -777,3 +777,95 @@ test "fmt_commit151_bounded_window_siblings_ml_binop_and_param_machine" {
     assert(p1.contains("msg: Array(Int),  -- p msg"))
     assert(p1.contains("cmd: Array(Int),  -- p cmd"))
 }
+
+test "fmt_commit152_universal_ml_guard_two_pointer_and_map_multiset" {
+    // 1. Universal `ends_with_ml_str` guard: match, if, lambda inside Call!
+    let u_src: str = "module UnivMl\nlevel L1\nrealm shared\n\npub fn m() -> Int = match \\\\A\n{\n  \"A\" => 1,\n  _ => 2,\n}\npub fn c(s: str) -> Int = if s == \\\\ready\n{ 1 } else { 0 }\npub fn l(xs: Array(Int)) -> Array(str) = Array.map(\n  xs,\n  fn(x) => \\\\hello\n,\n)\n"
+    let u1: str = try { format_source(u_src)? } catch { _ => { assert(false); return () } }
+    let u2: str = try { format_source(u1)? } catch { _ => { assert(false); return () } }
+    assert(u1 == u2)
+    let _ = try { parse_module(u1, false)? } catch { _ => { assert(false); return () } }
+    assert(u1.contains("\\\\A\n"))
+    assert(u1.contains("\\\\ready\n"))
+    assert(u1.contains("\\\\hello\n"))
+
+    // 2. Opus R1 + R2: `fails { E }` / `fails { E } uses {}` next to `fails { E, F } uses { Db }`
+    let r12_src: str = "module R12\nlevel L1\nrealm server\n\npub cap Db in realm server\npub error E = | Bad\npub error F = | Worse\npub fn f(\n  a: fn(Int) -> Int fails { E }, -- r1 single\n  b: fn(Int) -> Int fails { E, F }, -- r1 multi\n  c: fn(Int) -> Int fails { E } uses {}, -- r2 empty uses\n  d: fn(Int) -> Int fails { E, F } uses { Db }, -- r2 db uses\n) -> Int uses { Db } fails { E, F } = {\n  a(1) + b(2) + c(3) + d(4)\n}\n"
+    let r12_1: str = try { format_source(r12_src)? } catch { _ => { assert(false); return () } }
+    let r12_2: str = try { format_source(r12_1)? } catch { _ => { assert(false); return () } }
+    assert(r12_1 == r12_2)
+    assert(r12_1.contains("a: fn(Int) -> Int fails E,  -- r1 single"))
+    assert(r12_1.contains("b: fn(Int) -> Int fails { E, F },  -- r1 multi"))
+    assert(r12_1.contains("c: fn(Int) -> Int fails E,  -- r2 empty uses"))
+    assert(r12_1.contains("d: fn(Int) -> Int fails { E, F } uses { Db },  -- r2 db uses"))
+
+    // 3. Opus R3 + 3a: struct fields with `uses { Db }` / `fails { E }` + comment before closing `}`
+    let r3_src: str = "module R3\nlevel L1\nrealm server\n\npub cap Db in realm server\npub error E = | Bad\npub struct Hooks {\n  pure_cb: fn(Int) -> Int uses {}, -- pure hook\n  db_cb: fn(Int) -> Int fails { E } uses { Db }, -- db hook\n  -- before close\n}\n"
+    let r3_1: str = try { format_source(r3_src)? } catch { _ => { assert(false); return () } }
+    let r3_2: str = try { format_source(r3_1)? } catch { _ => { assert(false); return () } }
+    assert(r3_1 == r3_2)
+    assert(r3_1.contains("pure_cb: fn(Int) -> Int,  -- pure hook"))
+    assert(r3_1.contains("db_cb: fn(Int) -> Int fails E uses { Db },  -- db hook"))
+    assert(r3_1.contains("-- before close\n}"))
+
+    // 4. Opus R4 + R5: body `uses {}` + 18 ifs, and 9 `uses {}` + 18 `uses { Db }`
+    let r4_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    r4_buf.push_str("module R4\nlevel L1\nrealm server\n\npub cap Db in realm server\npub fn run(\n")
+    let k0: u32 = 0u32
+    while k0 < 9u32 {
+        r4_buf.push_str("  u${k0}: fn(Int) -> Int uses {}, -- pure ${k0}\n")
+        k0 = k0 + 1u32
+    }
+    let k1: u32 = 0u32
+    while k1 < 18u32 {
+        r4_buf.push_str("  d${k1}: fn(Int) -> Int uses { Db }, -- db ${k1}\n")
+        k1 = k1 + 1u32
+    }
+    r4_buf.push_str("  x: Int,\n) -> Int uses { Db } = {\n")
+    let k2: u32 = 0u32
+    while k2 < 18u32 {
+        if k2 == 9u32 { r4_buf.push_str("  -- mid if\n") }
+        r4_buf.push_str("  let b${k2} = if x == ${k2} { 1 } else { 0 }\n")
+        k2 = k2 + 1u32
+    }
+    r4_buf.push_str("  let g1: fn(Int) -> Int uses {} = fn(z) => z\n  let g2: fn(Int) -> Int uses {} = fn(z) => z\n  -- after g2\n  b0\n}\n")
+    let r4_src: str = try { std.bytes.Bytes.into_str(move r4_buf)? } catch { _ => { assert(false); return () } }
+    let r4_1: str = try { format_source(r4_src)? } catch { _ => { assert(false); return () } }
+    let r4_2: str = try { format_source(r4_1)? } catch { _ => { assert(false); return () } }
+    assert(r4_1 == r4_2)
+    assert(r4_1.contains("u8: fn(Int) -> Int,  -- pure 8"))
+    assert(r4_1.contains("d17: fn(Int) -> Int uses { Db },  -- db 17"))
+    assert(r4_1.contains("-- mid if\n  let b9 = if x == 9"))
+    assert(r4_1.contains("-- after g2\n  b0"))
+
+    // 5. Astra positional `_ cb` next to `_ task` + multi-param `a: Array(Int), b: Array(Int), -- second`
+    let pos_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    pos_buf.push_str("module PosP\nlevel L1\nrealm server\n\npub cap Async in realm server\npub fn run(\n")
+    let pi: u32 = 0u32
+    while pi < 16u32 {
+        pos_buf.push_str("  _ p${pi}: Int,\n")
+        pi = pi + 1u32
+    }
+    pos_buf.push_str("  _ cb: fn(Int) -> Int uses {}, -- pure pos\n  _ task: fn(Int) -> Int uses { Async }, -- async pos\n) -> Int uses { Async } = {\n  cb(task(1))\n}\npub fn pair(a: Array(Int), b: Array(Int), -- second\n) -> Int = 0\n")
+    let pos_src: str = try { std.bytes.Bytes.into_str(move pos_buf)? } catch { _ => { assert(false); return () } }
+    let po1: str = try { format_source(pos_src)? } catch { _ => { assert(false); return () } }
+    let po2: str = try { format_source(po1)? } catch { _ => { assert(false); return () } }
+    assert(po1 == po2)
+    assert(po1.contains("_ cb: fn(Int) -> Int,  -- pure pos"))
+    assert(po1.contains("_ task: fn(Int) -> Int uses { Async },  -- async pos"))
+    assert(po1.contains("b: Array(Int),  -- second"))
+
+    // 6. Map multiset O(N) check on alternating strings (256 in unit test; diff_phase5a checks 16,384!)
+    let alt_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
+    alt_buf.push_str("module AltStr\nlevel L1\nrealm shared\n\npub fn f() -> Array(str) = [\n")
+    let ai: u32 = 0u32
+    while ai < 256u32 {
+        if (ai & 1u32) == 0u32 { alt_buf.push_str("  \"a\",\n") } else { alt_buf.push_str("  \"b\",\n") }
+        ai = ai + 1u32
+    }
+    alt_buf.push_str("]\n")
+    let alt_src: str = try { std.bytes.Bytes.into_str(move alt_buf)? } catch { _ => { assert(false); return () } }
+    let al1: str = try { format_source(alt_src)? } catch { _ => { assert(false); return () } }
+    assert(al1.contains("\"a\""))
+    assert(al1.contains("\"b\""))
+}

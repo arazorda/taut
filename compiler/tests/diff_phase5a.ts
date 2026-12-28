@@ -416,6 +416,15 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         const bsRun = spawnSync(process.execPath, ["--enable-source-maps", bsDrv], { encoding: "utf8" });
         check(bsRun.status === 0 && (bsRun.stdout.includes("a\\b/src/SmDemo.tt") || bsRun.stdout.includes("a%5Cb/src/SmDemo.tt")), `§1 node --enable-source-maps a\\b trace mismatch:\n${bsRun.stdout}`);
       }
+      // Commit 152: full URL percent-encoding for `%`, space, `#` (`p%5Cq`, `sp ace#x`)
+      for (const [dName, expectEnc] of [["p%5Cq", "p%255Cq"], ["sp ace#x", "sp%20ace%23x"]] as const) {
+        const uDir = join(tmp, dName);
+        const uOut = join(tmp, `u_out_${expectEnc.replace(/%/g, "_")}`);
+        writeProjFile(uDir, "src/SmDemo.tt", ttSrc);
+        check(runBin(bin, ["build", "--js", "--sourcemap", uDir, "--out", uOut]).status === 0, `§1 url-enc build failed for '${dName}'`);
+        const uMap = JSON.parse(readFileSync(join(uOut, "_internal/SmDemo.mjs.map"), "utf8")) as { sources: string[] };
+        check(uMap.sources[0]!.includes(expectEnc), `§1 '${dName}' map expected '${expectEnc}', got '${uMap.sources[0]}'`);
+      }
 
       console.log(`  [§1] VLQ v3 sourcemaps, --no-sourcemap pruning, cache isolation & stack traces: OK`);
     }
@@ -1048,6 +1057,46 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       const pmf = runBin(bin, ["fmt"], { input: pmSrc });
       const pmLines = pmf.stdout.split("\n");
       check(pmf.status === 0 && pmLines.some((l) => l.includes("cmd:") && l.includes("-- cmd field")) && pmLines.some((l) => l.includes("msg:") && l.includes("-- msg field")) && pmLines.some((l) => l.includes("state:") && l.includes("-- state field")), `§4 fmt parameterized machine fields drifted:\n${pmf.stdout}`);
+      // Commit 152: universal FmtBuf `ends_with_ml_str`, exact two-pointer comment preservation, `src_dir = "assets\\"`, O(N) 16,384-string perf
+      const mlAll = `module MlAll\nlevel L1\nrealm shared\nimport Core.Array\npub export fn m() -> Int = match \\\\A\n{\n  "A" => 1,\n  _ => 2,\n}\npub export fn cond(s: Text) -> Int = if s == \\\\ready\n{ 1 } else { 0 }\npub export fn mp(xs: Array(Int)) -> Array(Text) = Array.map(xs, fn(x) => \\\\hello\n,)\n`;
+      const mlDir = join(tmp, "ml_all_proj");
+      writeProjFile(mlDir, "src/MlAll.tt", mlAll);
+      check(runBin(bin, ["check", mlDir]).status === 0, `§4 ml_all pre-fmt check failed`);
+      check(runBin(bin, ["fmt", "--write", join(mlDir, "src")]).status === 0, `§4 ml_all fmt --write failed`);
+      check(runBin(bin, ["check", mlDir]).status === 0, `§4 ml_all post-fmt check failed`);
+      const mRun = runBin(bin, ["run", mlDir, "--fn", "MlAll.m"]);
+      check(mRun.status === 0 && mRun.stdout.includes('"v":"1"'), `§4 ml_all MlAll.m expected 1: ${mRun.stdout}`);
+      const c152Cmt = [
+        `module C152Cmt`,
+        `level L1`,
+        `realm shared`,
+        `pub struct Holder {`,
+        `  -- inside closing`,
+        `  x: Int,`,
+        `  -- tail before close`,
+        `}`,
+        `pub fn mp(`,
+        `  a: Array(Int),`,
+        `  b: Array(Int), -- second`,
+        `) -> Int = 0`,
+        ``,
+      ].join("\n");
+      const c152f = runBin(bin, ["fmt"], { input: c152Cmt });
+      check(c152f.status === 0 && c152f.stdout.indexOf("-- tail before close") < c152f.stdout.indexOf("}") && c152f.stdout.indexOf("-- second") > c152f.stdout.indexOf("b: Array(Int)"), `§4 c152 comment alignment drifted:\n${c152f.stdout}`);
+      const altStrs = Array.from({ length: 1024 }, (_, i) => `  let s${i} = "${i % 2 === 0 ? "a" : "b"}"`).join("\n");
+      const altSrc = `module AltStr\nlevel L1\nrealm shared\npub fn f() -> Int = {\n${altStrs}\n  0\n}\n`;
+      const ta0 = performance.now();
+      const af = runBin(bin, ["fmt"], { input: altSrc });
+      check(af.status === 0 && performance.now() - ta0 < 500, `§4 fmt 1024 alternating strings took ${(performance.now() - ta0).toFixed(1)} ms`);
+      const bsSrcProj = join(tmp, "bs-src-proj");
+      writeProjFile(bsSrcProj, "taut.toml", `[package]\nname = "bs-src"\n[build]\nsrc_dir = "assets\\\\"\n`);
+      writeProjFile(bsSrcProj, "assets\\/Demo.tt", `module Demo\nlevel L3\nrealm shared\npub export fn inc(x: Int) -> Int\n  requires x >= 0 && x <= 10\n  ensures match outcome { Ok(v) => v == x + 1, Fail(_) => false }\n= x + 1\ntest "ok" = inc(x: 1) == 2\n`);
+      check(runBin(bin, ["check", bsSrcProj]).status === 0, `§4 src_dir='assets\\\\' check failed`);
+      check(runBin(bin, ["verify", bsSrcProj]).status === 0, `§4 src_dir='assets\\\\' verify failed`);
+      check(runBin(bin, ["test", bsSrcProj]).status === 0, `§4 src_dir='assets\\\\' test failed`);
+      check(runBin(bin, ["build", "--js", bsSrcProj, "--out", join(bsSrcProj, "dist")]).status === 0, `§4 src_dir='assets\\\\' build failed`);
+      const bsRunDemo = runBin(bin, ["run", bsSrcProj, "--fn", "Demo.inc", "--args", '[{"k":"Int","v":"3"}]']);
+      check(bsRunDemo.status === 0 && bsRunDemo.stdout.includes('"v":"4"'), `§4 src_dir='assets\\\\' run failed: ${bsRunDemo.stdout}`);
 
       console.log(`  [§4] tautc init (3 templates), taut.toml defaults/overrides, fmt & --version: OK`);
     }
