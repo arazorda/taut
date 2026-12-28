@@ -39,6 +39,7 @@ pub struct FacadeGen {
     pub ingress_fns: Vec<str>,
     pub egress_fns: Vec<str>,
     pub uses_ui_runtime: bool,
+    pub uses_map_boundary: bool,
     pub json_mode: bool,
 }
 
@@ -65,7 +66,153 @@ pub fn FacadeGen.new(
         ingress_fns: Vec.new(),
         egress_fns: Vec.new(),
         uses_ui_runtime: false,
+        uses_map_boundary: false,
         json_mode: false,
+    }
+}
+
+/// Pool-aware `Map(k, v)` recognition matching `Core.Map.Map`, `Core.Map`, `Std.Core.Map.Map`, `Std.Core.Map`, `Map`.
+fn wire_is_map_ty(pool: taut_typecheck.TypePool, ty: taut_typecheck.TypeId) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE { return false }
+    match pool.kind(ty) {
+        taut_typecheck.TypeKind.Opaque { def, args }
+        | taut_typecheck.TypeKind.Adt { def, args, .. }
+        | taut_typecheck.TypeKind.Struct { def, args } => {
+            args.len == 2u32 && def.raw.to_u64() < pool.def_names.len() && taut_typecheck.is_map_def_name(pool.def_name(def))
+        },
+        _ => false,
+    }
+}
+
+/// Pool-aware `Set(k)` recognition matching `Core.Set.Set`, `Core.Set`, `Std.Core.Set.Set`, `Std.Core.Set`, `Set`.
+fn wire_is_set_ty(pool: taut_typecheck.TypePool, ty: taut_typecheck.TypeId) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE { return false }
+    match pool.kind(ty) {
+        taut_typecheck.TypeKind.Opaque { def, args }
+        | taut_typecheck.TypeKind.Adt { def, args, .. }
+        | taut_typecheck.TypeKind.Struct { def, args } => {
+            args.len == 1u32 && def.raw.to_u64() < pool.def_names.len() && taut_typecheck.is_set_def_name(pool.def_name(def))
+        },
+        _ => false,
+    }
+}
+
+fn wire_map_type_args(pool: taut_typecheck.TypePool, ty: taut_typecheck.TypeId) -> Option<(taut_typecheck.TypeId, taut_typecheck.TypeId)> {
+    if !wire_is_map_ty(pool, ty) { return Option.None }
+    match pool.kind(ty) {
+        taut_typecheck.TypeKind.Opaque { args, .. }
+        | taut_typecheck.TypeKind.Adt { args, .. }
+        | taut_typecheck.TypeKind.Struct { args, .. } => Option.Some((pool.id_at(args, 0u32), pool.id_at(args, 1u32))),
+        _ => Option.None,
+    }
+}
+
+fn wire_set_type_arg(pool: taut_typecheck.TypePool, ty: taut_typecheck.TypeId) -> Option<taut_typecheck.TypeId> {
+    if !wire_is_set_ty(pool, ty) { return Option.None }
+    match pool.kind(ty) {
+        taut_typecheck.TypeKind.Opaque { args, .. }
+        | taut_typecheck.TypeKind.Adt { args, .. }
+        | taut_typecheck.TypeKind.Struct { args, .. } => Option.Some(pool.id_at(args, 0u32)),
+        _ => Option.None,
+    }
+}
+
+/// Resolves exact runtime JS constructors `(mkEmpty, mkNode)` for a `Map(k, v)` type so
+/// constructed persistent BSTs share V8 hidden classes with `Core.Map.Tip` / `Core.Map.Bin`.
+fn wire_map_ctors(
+    env: taut_typecheck.TypeEnv,
+    pool: taut_typecheck.TypePool,
+    ty: taut_typecheck.TypeId,
+    cur_mod_idx: u32,
+    fallback_empty: view str,
+    fallback_node: view str,
+) -> (str, str) {
+    if cur_mod_idx == 4294967295u32 {
+        return (fallback_empty.to_owned(), fallback_node.to_owned())
+    }
+    match pool.kind(ty) {
+        taut_typecheck.TypeKind.Adt { def, .. } => match fg_find_adt_idx(env, def) {
+            Option.Some(ai) => {
+                let a = env.adts[ai]
+                if a.variants.len() == 2u64
+                    && a.variants[0].name == "Tip"
+                    && !a.variants[0].is_tuple
+                    && !a.variants[0].is_record
+                    && a.variants[1].name == "Bin"
+                    && a.variants[1].is_record
+                    && a.variants[1].field_names.len() == 5u64
+                {
+                    let mn = mod_name_of_idx(env, a.mod_idx)
+                    if !taut_core.is_core_module(mn) {
+                        let mp = mangle_mod_prefix(mn)
+                        if a.mod_idx == cur_mod_idx {
+                            return (
+                                "(() => _V$$${mp}$$${a.name}$$Tip)",
+                                "((_sz, _k, _v, _l, _r) => new _A$$${mp}$$${a.name}$$Bin(_sz, _k, _v, _l, _r))",
+                            )
+                        }
+                        return (
+                            "(() => _M$$${mp}._V$$${mp}$$${a.name}$$Tip)",
+                            "((_sz, _k, _v, _l, _r) => new _M$$${mp}._A$$${mp}$$${a.name}$$Bin(_sz, _k, _v, _l, _r))",
+                        )
+                    }
+                }
+                (fallback_empty.to_owned(), fallback_node.to_owned())
+            },
+            Option.None => (fallback_empty.to_owned(), fallback_node.to_owned()),
+        },
+        _ => (fallback_empty.to_owned(), fallback_node.to_owned()),
+    }
+}
+
+/// Resolves exact runtime JS representation `(is_struct_wrapper, mkEmpty, mkNode, wrapExpr)` for `Set(k)`.
+/// `std/Core/Set.tt` defines `pub struct Set(k) { inner: Map.Map(k, Bool) }`, so ingress builds a
+/// balanced `Map(k, Bool)` tree and wraps it in `new _S$$...$$Set(tree)`.
+fn wire_set_rep(
+    env: taut_typecheck.TypeEnv,
+    pool: taut_typecheck.TypePool,
+    ty: taut_typecheck.TypeId,
+    cur_mod_idx: u32,
+    fallback_set_empty: view str,
+    fallback_set_node: view str,
+    fallback_map_empty: view str,
+    fallback_map_node: view str,
+) -> (bool, str, str, str) {
+    match pool.kind(ty) {
+        taut_typecheck.TypeKind.Struct { def, .. } => match env.struct_by_def.get_view(def.raw) {
+            Option.Some(si) => {
+                let s = env.structs[si.to_u64()]
+                if s.field_names.len() == 1u64 && s.field_names[0] == "inner" {
+                    let (m_empty, m_node) = wire_map_ctors(
+                        env, env.pool, s.field_types[0], cur_mod_idx, fallback_map_empty, fallback_map_node,
+                    )
+                    let s_node = "((_sz, _k, _l, _r) => (${m_node})(_sz, _k, true, _l, _r))"
+                    let mn = mod_name_of_idx(env, s.mod_idx)
+                    let wrap_expr: str = if cur_mod_idx != 4294967295u32 && !taut_core.is_core_module(mn) {
+                        let mp = mangle_mod_prefix(mn)
+                        if s.mod_idx == cur_mod_idx {
+                            "((_tr) => new _S$$${mp}$$${s.name}(_tr))"
+                        } else {
+                            "((_tr) => new _M$$${mp}._S$$${mp}$$${s.name}(_tr))"
+                        }
+                    } else {
+                        "((_tr) => Object.freeze({ inner: _tr }))"
+                    }
+                    return (true, m_empty, s_node, wrap_expr)
+                }
+                (false, fallback_set_empty.to_owned(), fallback_set_node.to_owned(), "((_tr) => _tr)")
+            },
+            Option.None => (false, fallback_set_empty.to_owned(), fallback_set_node.to_owned(), "((_tr) => _tr)"),
+        },
+        _ => (false, fallback_set_empty.to_owned(), fallback_set_node.to_owned(), "((_tr) => _tr)"),
+    }
+}
+
+fn fg_emit_map_rt_once(mut ctx: JsEmitCtx, fg: view FacadeGen) {
+    if fg.uses_map_boundary && !ctx.narrow_helper_ids.contains("__taut_map_boundary_rt") {
+        ctx.narrow_helper_ids.insert("__taut_map_boundary_rt", 1u32)
+        ctx.emit_str(emit_map_boundary_runtime_js())
+        ctx.emit_str("\n")
     }
 }
 
@@ -427,6 +574,9 @@ fn fg_unwrap_rep_ty(env: taut_typecheck.TypeEnv, pool: taut_typecheck.TypePool, 
 
 fn fg_is_container_ty(env: taut_typecheck.TypeEnv, pool: taut_typecheck.TypePool, ty: taut_typecheck.TypeId) -> bool {
     let rep = fg_unwrap_rep_ty(env, pool, ty)
+    if wire_is_map_ty(pool, rep) || wire_is_set_ty(pool, rep) {
+        return true
+    }
     match pool.kind(rep) {
         taut_typecheck.TypeKind.Array { .. } => true,
         taut_typecheck.TypeKind.Tuple { .. } => true,
@@ -475,6 +625,19 @@ fn fg_is_recursive_ty_rec(
 ) -> bool {
     if depth > 24u32 || ty.raw == taut_typecheck.NO_TYPE {
         return false
+    }
+    match wire_map_type_args(env.pool, ty) {
+        Option.Some((k_ty, v_ty)) => {
+            return fg_is_recursive_ty_rec(env, k_ty, mut visiting, depth + 1u32)
+                || fg_is_recursive_ty_rec(env, v_ty, mut visiting, depth + 1u32)
+        },
+        Option.None => {},
+    }
+    match wire_set_type_arg(env.pool, ty) {
+        Option.Some(k_ty) => {
+            return fg_is_recursive_ty_rec(env, k_ty, mut visiting, depth + 1u32)
+        },
+        Option.None => {},
     }
     match env.pool.kind(ty) {
         taut_typecheck.TypeKind.Struct { def, .. } => {
@@ -574,6 +737,9 @@ fn fg_ty_statically_flat_rec(
     mut max_bytes: u64,
 ) -> bool {
     if depth > 12u32 || ty.raw == taut_typecheck.NO_TYPE || leaves >= 32u32 {
+        return false
+    }
+    if wire_is_map_ty(env.pool, ty) || wire_is_set_ty(env.pool, ty) {
         return false
     }
     match env.pool.kind(ty) {
@@ -722,6 +888,9 @@ fn fg_needs_budget(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, depth
     if depth > 12u32 || ty.raw == taut_typecheck.NO_TYPE {
         return true
     }
+    if wire_is_map_ty(env.pool, ty) || wire_is_set_ty(env.pool, ty) {
+        return true
+    }
     match env.pool.kind(ty) {
         taut_typecheck.TypeKind.Array { .. } => true,
         taut_typecheck.TypeKind.Text => true,
@@ -867,6 +1036,28 @@ fn fg_emit_ingress_call(
     if ty.raw == taut_typecheck.NO_TYPE {
         return raw_js.to_owned()
     }
+    match wire_map_type_args(fg.pool, ty) {
+        Option.Some((k_ty, v_ty)) => {
+            let fn_nm = if fg.json_mode {
+                ensure_map_json_ingress(mut fg, env, k_ty, v_ty, ty)
+            } else {
+                ensure_map_ingress(mut fg, env, k_ty, v_ty, ty)
+            }
+            return "${fn_nm}(${raw_js}, ${depth_js}, ${budget_js}, ${secret_js})"
+        },
+        Option.None => {},
+    }
+    match wire_set_type_arg(fg.pool, ty) {
+        Option.Some(k_ty) => {
+            let fn_nm = if fg.json_mode {
+                ensure_set_json_ingress(mut fg, env, k_ty, ty)
+            } else {
+                ensure_set_ingress(mut fg, env, k_ty, ty)
+            }
+            return "${fn_nm}(${raw_js}, ${depth_js}, ${budget_js}, ${secret_js})"
+        },
+        Option.None => {},
+    }
     match fg.pool.kind(ty) {
         taut_typecheck.TypeKind.Int => "_inInt(${raw_js}, -9007199254740991, 9007199254740991, \"Int\", ${secret_js})",
         taut_typecheck.TypeKind.Int32 => "_inInt32(${raw_js}, -2147483648, 2147483647, \"Int32\", ${secret_js})",
@@ -1004,6 +1195,8 @@ fn fg_emit_ingress_call(
 @inline(never)
 fn fg_schema_expected(env: taut_typecheck.TypeEnv, pool: taut_typecheck.TypePool, inner: taut_typecheck.TypeId) -> (str, str) {
     if inner.raw == taut_typecheck.NO_TYPE { return ("null", "null") }
+    if wire_is_map_ty(pool, inner) { return ("\"Map\"", "null") }
+    if wire_is_set_ty(pool, inner) { return ("\"Set\"", "null") }
     match pool.kind(inner) {
         taut_typecheck.TypeKind.Decimal53 { scale } => ("\"Decimal53\"", "${scale}"),
         taut_typecheck.TypeKind.DecimalBig { scale } => ("\"DecimalBig\"", "${scale}"),
@@ -1602,6 +1795,418 @@ fn ensure_tuple_ingress(
     fn_nm
 }
 
+fn fg_emit_ord_cmp_rec(
+    env: taut_typecheck.TypeEnv,
+    pool: taut_typecheck.TypePool,
+    ty: taut_typecheck.TypeId,
+    ord_fallback: view str,
+    text_cmp_fn: view str,
+    entries_fn: view str,
+    keys_fn: view str,
+    depth: u32,
+) -> str {
+    if depth > 16u32 || ty.raw == taut_typecheck.NO_TYPE {
+        return ord_fallback.to_owned()
+    }
+    match wire_map_type_args(pool, ty) {
+        Option.Some((k_ty, v_ty)) => {
+            let kc = fg_emit_ord_cmp_rec(env, pool, k_ty, ord_fallback, text_cmp_fn, entries_fn, keys_fn, depth + 1u32)
+            let vc = fg_emit_ord_cmp_rec(env, pool, v_ty, ord_fallback, text_cmp_fn, entries_fn, keys_fn, depth + 1u32)
+            return "((a, b) => { const _ea = ${entries_fn}(a), _eb = ${entries_fn}(b); const _n = _ea.length < _eb.length ? _ea.length : _eb.length; for (let _i = 0; _i < _n; _i++) { let _c = (${kc})(_ea[_i][0], _eb[_i][0]); if (_c !== 0) return _c; _c = (${vc})(_ea[_i][1], _eb[_i][1]); if (_c !== 0) return _c; } return _ea.length < _eb.length ? -1 : _ea.length > _eb.length ? 1 : 0; })"
+        },
+        Option.None => {},
+    }
+    match wire_set_type_arg(pool, ty) {
+        Option.Some(k_ty) => {
+            let kc = fg_emit_ord_cmp_rec(env, pool, k_ty, ord_fallback, text_cmp_fn, entries_fn, keys_fn, depth + 1u32)
+            return "((a, b) => { const _ra = (a !== null && typeof a === \"object\" && Object.hasOwn(a, \"inner\")) ? a.inner : a; const _rb = (b !== null && typeof b === \"object\" && Object.hasOwn(b, \"inner\")) ? b.inner : b; const _ka = ${keys_fn}(_ra), _kb = ${keys_fn}(_rb); const _n = _ka.length < _kb.length ? _ka.length : _kb.length; for (let _i = 0; _i < _n; _i++) { const _c = (${kc})(_ka[_i], _kb[_i]); if (_c !== 0) return _c; } return _ka.length < _kb.length ? -1 : _ka.length > _kb.length ? 1 : 0; })"
+        },
+        Option.None => {},
+    }
+    match pool.kind(ty) {
+        taut_typecheck.TypeKind.Int
+        | taut_typecheck.TypeKind.Int32
+        | taut_typecheck.TypeKind.WrapInt32
+        | taut_typecheck.TypeKind.BigInt
+        | taut_typecheck.TypeKind.Decimal53 { .. }
+        | taut_typecheck.TypeKind.DecimalBig { .. }
+        | taut_typecheck.TypeKind.FiniteFloat => "((a, b) => (a < b ? -1 : a > b ? 1 : 0))",
+        taut_typecheck.TypeKind.Bool => "((a, b) => (a === b ? 0 : a ? 1 : -1))",
+        taut_typecheck.TypeKind.Text | taut_typecheck.TypeKind.StaticText => text_cmp_fn.to_owned(),
+        taut_typecheck.TypeKind.Domain { def, .. } => match env.domain_by_def.get_view(def.raw) {
+            Option.Some(di) => fg_emit_ord_cmp_rec(env, pool, env.domains[di.to_u64()].base_ty, ord_fallback, text_cmp_fn, entries_fn, keys_fn, depth + 1u32),
+            Option.None => ord_fallback.to_owned(),
+        },
+        taut_typecheck.TypeKind.Opaque { def, args } => match env.opaque_by_def.get_view(def.raw) {
+            Option.Some(oi) => {
+                let op = env.opaques[oi.to_u64()]
+                if op.is_foreign || op.base_ty.raw == taut_typecheck.NO_TYPE || args.len > 0u32 {
+                    ord_fallback.to_owned()
+                } else {
+                    fg_emit_ord_cmp_rec(env, pool, op.base_ty, ord_fallback, text_cmp_fn, entries_fn, keys_fn, depth + 1u32)
+                }
+            },
+            Option.None => ord_fallback.to_owned(),
+        },
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            if elems.len == 0u32 { return "((_a, _b) => 0)" }
+            let b = std.bytes.Bytes.new()
+            b.push_str("((a, b) => { let _c = 0;")
+            let i: u32 = 0u32
+            while i < elems.len {
+                let ec = fg_emit_ord_cmp_rec(env, pool, pool.id_at(elems, i), ord_fallback, text_cmp_fn, entries_fn, keys_fn, depth + 1u32)
+                b.push_str(" _c = (${ec})(a[${i}], b[${i}]); if (_c !== 0) return _c;")
+                i = i + 1u32
+            }
+            b.push_str(" return 0; })")
+            try { std.bytes.Bytes.into_str(move b)? } catch { _ => ord_fallback.to_owned() }
+        },
+        taut_typecheck.TypeKind.Struct { def, args } => {
+            if args.len > 0u32 || fg_is_recursive_ty(env, ty) { return ord_fallback.to_owned() }
+            match env.struct_by_def.get_view(def.raw) {
+                Option.Some(si) => {
+                    let s = env.structs[si.to_u64()]
+                    if s.field_names.len() == 0u64 { return "((_a, _b) => 0)" }
+                    let b = std.bytes.Bytes.new()
+                    b.push_str("((a, b) => { let _c = 0;")
+                    let fi: u64 = 0u64
+                    while fi < s.field_names.len() {
+                        let mf = mangle_js_field(s.field_names[fi])
+                        let fc = fg_emit_ord_cmp_rec(env, pool, s.field_types[fi], ord_fallback, text_cmp_fn, entries_fn, keys_fn, depth + 1u32)
+                        let ap = fg_prop_access("a", mf)
+                        let bp = fg_prop_access("b", mf)
+                        b.push_str(" _c = (${fc})(${ap}, ${bp}); if (_c !== 0) return _c;")
+                        fi = fi + 1u64
+                    }
+                    b.push_str(" return 0; })")
+                    try { std.bytes.Bytes.into_str(move b)? } catch { _ => ord_fallback.to_owned() }
+                },
+                Option.None => ord_fallback.to_owned(),
+            }
+        },
+        _ => ord_fallback.to_owned(),
+    }
+}
+
+@inline(never)
+fn ensure_map_ingress(
+    mut fg: FacadeGen,
+    env: taut_typecheck.TypeEnv,
+    k_ty: taut_typecheck.TypeId,
+    v_ty: taut_typecheck.TypeId,
+    ty: taut_typecheck.TypeId,
+) -> str {
+    let key = "Map:${fg_ty_key(fg, env, ty)}"
+    let id = fg.ty_key_id(key)
+    let fn_nm = "_in$$${fg.helper_ns}$$Map$$${id}"
+    if fg.generated_ingress.contains(key) { return fn_nm }
+    fg.generated_ingress.insert(key)
+    fg.uses_map_boundary = true
+
+    let k_is_sec = fg.pool.kind(k_ty) is taut_typecheck.TypeKind.Secret { .. }
+    let v_is_sec = fg.pool.kind(v_ty) is taut_typecheck.TypeKind.Secret { .. }
+    let k_inner = match fg.pool.kind(k_ty) { taut_typecheck.TypeKind.Secret { inner } => inner, _ => k_ty }
+    let v_inner = match fg.pool.kind(v_ty) { taut_typecheck.TypeKind.Secret { inner } => inner, _ => v_ty }
+    let k_cont = fg_is_container_ty(env, fg.pool, k_inner)
+    let v_cont = fg_is_container_ty(env, fg.pool, v_inner)
+    let k_dec_call = fg_emit_ingress_call(mut fg, env, k_inner, "_kr", "_kd", "_kb", "_ks")
+    let v_dec_call = fg_emit_ingress_call(mut fg, env, v_inner, "_vr", "_vd", "_vb", "_vs")
+    let k_cmp = fg_emit_ord_cmp_rec(env, fg.pool, k_inner, "_mbOrdCmp", "_mbTextCompareScalar", "_mbMapEntries", "_mbSetKeys", 0u32)
+    let (mk_empty, mk_node) = wire_map_ctors(env, fg.pool, ty, fg.mod_idx, "_mbMkMapEmpty", "_mbMkMapNode")
+    let kc: view str = if k_cont { "true" } else { "false" }
+    let vc: view str = if v_cont { "true" } else { "false" }
+    let ks: view str = if k_is_sec { "true" } else { "false" }
+    let vs: view str = if v_is_sec { "true" } else { "false" }
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("function ${fn_nm}(raw, d, b, secret) {\n")
+    b.push_str("  return _mbIngressMap(raw, d, b, secret, (_kr, _kd, _kb, _ks) => ${k_dec_call}, (_vr, _vd, _vb, _vs) => ${v_dec_call}, ${k_cmp}, ${kc}, ${vc}, ${ks}, ${vs}, ${mk_empty}, ${mk_node});\n")
+    b.push_str("}\n")
+    fg.ingress_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+    fn_nm
+}
+
+@inline(never)
+fn ensure_set_ingress(
+    mut fg: FacadeGen,
+    env: taut_typecheck.TypeEnv,
+    k_ty: taut_typecheck.TypeId,
+    ty: taut_typecheck.TypeId,
+) -> str {
+    let key = "Set:${fg_ty_key(fg, env, ty)}"
+    let id = fg.ty_key_id(key)
+    let fn_nm = "_in$$${fg.helper_ns}$$Set$$${id}"
+    if fg.generated_ingress.contains(key) { return fn_nm }
+    fg.generated_ingress.insert(key)
+    fg.uses_map_boundary = true
+
+    let k_is_sec = fg.pool.kind(k_ty) is taut_typecheck.TypeKind.Secret { .. }
+    let k_inner = match fg.pool.kind(k_ty) { taut_typecheck.TypeKind.Secret { inner } => inner, _ => k_ty }
+    let k_cont = fg_is_container_ty(env, fg.pool, k_inner)
+    let k_dec_call = fg_emit_ingress_call(mut fg, env, k_inner, "_kr", "_kd", "_kb", "_ks")
+    let k_cmp = fg_emit_ord_cmp_rec(env, fg.pool, k_inner, "_mbOrdCmp", "_mbTextCompareScalar", "_mbMapEntries", "_mbSetKeys", 0u32)
+    let (is_wrap, mk_empty, mk_node, wrap_expr) = wire_set_rep(
+        env, fg.pool, ty, fg.mod_idx, "_mbMkSetEmpty", "_mbMkSetNode", "_mbMkMapEmpty", "_mbMkMapNode",
+    )
+    let kc: view str = if k_cont { "true" } else { "false" }
+    let ks: view str = if k_is_sec { "true" } else { "false" }
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("function ${fn_nm}(raw, d, b, secret) {\n")
+    if is_wrap {
+        b.push_str("  const _tr = _mbIngressSet(raw, d, b, secret, (_kr, _kd, _kb, _ks) => ${k_dec_call}, ${k_cmp}, ${kc}, ${ks}, ${mk_empty}, ${mk_node});\n")
+        b.push_str("  if (_mbIsBndFail(_tr)) return _tr;\n")
+        b.push_str("  return (${wrap_expr})(_tr);\n")
+    } else {
+        b.push_str("  return _mbIngressSet(raw, d, b, secret, (_kr, _kd, _kb, _ks) => ${k_dec_call}, ${k_cmp}, ${kc}, ${ks}, ${mk_empty}, ${mk_node});\n")
+    }
+    b.push_str("}\n")
+    fg.ingress_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+    fn_nm
+}
+
+fn fg_ensure_json_map_helpers(mut fg: FacadeGen) -> str {
+    let ns = fg.helper_ns.clone()
+    if fg.generated_ingress.contains("__jmb") { return ns }
+    fg.generated_ingress.insert("__jmb")
+    let b = std.bytes.Bytes.new()
+    b.push_str("function _jmbEntries$$${ns}(root) {\n")
+    b.push_str("  const out = [];\n")
+    b.push_str("  if (root === null || root === undefined || typeof root !== \"object\") return out;\n")
+    b.push_str("  const stk = []; let cur = root;\n")
+    b.push_str("  while ((cur !== null && cur !== undefined && typeof cur === \"object\" && Object.hasOwn(cur, \"_tag\") && cur._tag === 1) || stk.length > 0) {\n")
+    b.push_str("    while (cur !== null && cur !== undefined && typeof cur === \"object\" && Object.hasOwn(cur, \"_tag\") && cur._tag === 1) {\n")
+    b.push_str("      stk.push(cur); cur = Object.hasOwn(cur, \"left\") ? cur.left : cur._3;\n")
+    b.push_str("    }\n")
+    b.push_str("    const node = stk.pop();\n")
+    b.push_str("    out.push([Object.hasOwn(node, \"key\") ? node.key : node._1, Object.hasOwn(node, \"value\") ? node.value : node._2]);\n")
+    b.push_str("    cur = Object.hasOwn(node, \"right\") ? node.right : node._4;\n")
+    b.push_str("  }\n  return out;\n}\n")
+    b.push_str("function _jmbKeys$$${ns}(root) {\n")
+    b.push_str("  const out = [];\n")
+    b.push_str("  if (root === null || root === undefined || typeof root !== \"object\") return out;\n")
+    b.push_str("  const stk = []; let cur = root;\n")
+    b.push_str("  while ((cur !== null && cur !== undefined && typeof cur === \"object\" && Object.hasOwn(cur, \"_tag\") && cur._tag === 1) || stk.length > 0) {\n")
+    b.push_str("    while (cur !== null && cur !== undefined && typeof cur === \"object\" && Object.hasOwn(cur, \"_tag\") && cur._tag === 1) {\n")
+    b.push_str("      stk.push(cur); cur = Object.hasOwn(cur, \"left\") ? cur.left : (Object.hasOwn(cur, \"_4\") ? cur._3 : cur._2);\n")
+    b.push_str("    }\n")
+    b.push_str("    const node = stk.pop();\n")
+    b.push_str("    out.push(Object.hasOwn(node, \"key\") ? node.key : node._1);\n")
+    b.push_str("    cur = Object.hasOwn(node, \"right\") ? node.right : (Object.hasOwn(node, \"_4\") ? node._4 : node._3);\n")
+    b.push_str("  }\n  return out;\n}\n")
+    b.push_str("function _jmbOrd$$${ns}(a, b) {\n")
+    b.push_str("  const stk = [a, b];\n")
+    b.push_str("  while (stk.length > 0) {\n")
+    b.push_str("    const y = stk.pop(), x = stk.pop();\n")
+    b.push_str("    if (x === y) continue;\n")
+    b.push_str("    const rk = (v) => v === undefined ? 0 : v === null ? 1 : typeof v === \"boolean\" ? 2 : typeof v === \"number\" ? 3 : typeof v === \"bigint\" ? 4 : typeof v === \"string\" ? 5 : Array.isArray(v) ? 6 : 7;\n")
+    b.push_str("    const rx = rk(x), ry = rk(y);\n")
+    b.push_str("    if (rx !== ry) return rx < ry ? -1 : 1;\n")
+    b.push_str("    if (rx === 2) return x ? 1 : -1;\n")
+    b.push_str("    if (rx === 3 || rx === 4) return x < y ? -1 : x > y ? 1 : 0;\n")
+    b.push_str("    if (rx === 5) { const sc = _textCompareScalar(x, y); if (sc !== 0) return sc; continue; }\n")
+    b.push_str("    if (rx === 6) { const mn = x.length < y.length ? x.length : y.length; if (x.length !== y.length) stk.push(x.length, y.length); for (let i = mn - 1; i >= 0; i--) stk.push(x[i], y[i]); continue; }\n")
+    b.push_str("    if (Object.hasOwn(x, \"_tag\") && Object.hasOwn(y, \"_tag\") && typeof x._tag === \"number\" && typeof y._tag === \"number\" && x._tag !== y._tag) return x._tag < y._tag ? -1 : 1;\n")
+    b.push_str("    const kx = Object.keys(x).sort(_textCompareScalar), ky = Object.keys(y).sort(_textCompareScalar);\n")
+    b.push_str("    const mn = kx.length < ky.length ? kx.length : ky.length;\n")
+    b.push_str("    if (kx.length !== ky.length) stk.push(kx.length, ky.length);\n")
+    b.push_str("    for (let i = mn - 1; i >= 0; i--) { stk.push(x[kx[i]], y[ky[i]]); stk.push(kx[i], ky[i]); }\n")
+    b.push_str("  }\n  return 0;\n}\n")
+    b.push_str("const _JMB_EMPTY$$${ns} = Object.freeze({ _tag: 0, size: 0 });\n")
+    b.push_str("function _jmbMkEmpty$$${ns}() { return _JMB_EMPTY$$${ns}; }\n")
+    b.push_str("function _jmbMkNode$$${ns}(size, key, value, left, right) { return Object.freeze({ _tag: 1, size, key, value, left, right }); }\n")
+    b.push_str("function _jmbBuildMap$$${ns}(entries, lo, hi, mkE, mkN) {\n")
+    b.push_str("  if (lo >= hi) return mkE();\n")
+    b.push_str("  const mid = lo + ((hi - lo) >> 1);\n")
+    b.push_str("  const pair = entries[mid];\n")
+    b.push_str("  return mkN(hi - lo, pair[0], pair[1], _jmbBuildMap$$${ns}(entries, lo, mid, mkE, mkN), _jmbBuildMap$$${ns}(entries, mid + 1, hi, mkE, mkN));\n")
+    b.push_str("}\n")
+    b.push_str("function _jmbBuildSet$$${ns}(keys, lo, hi, mkE, mkN) {\n")
+    b.push_str("  if (lo >= hi) return mkE();\n")
+    b.push_str("  const mid = lo + ((hi - lo) >> 1);\n")
+    b.push_str("  return mkN(hi - lo, keys[mid], _jmbBuildSet$$${ns}(keys, lo, mid, mkE, mkN), _jmbBuildSet$$${ns}(keys, mid + 1, hi, mkE, mkN));\n")
+    b.push_str("}\n")
+    fg.ingress_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+    ns
+}
+
+@inline(never)
+fn ensure_map_json_ingress(
+    mut fg: FacadeGen,
+    env: taut_typecheck.TypeEnv,
+    k_ty: taut_typecheck.TypeId,
+    v_ty: taut_typecheck.TypeId,
+    ty: taut_typecheck.TypeId,
+) -> str {
+    let key = "JMap:${fg_ty_key(fg, env, ty)}"
+    let id = fg.ty_key_id(key)
+    let fn_nm = "_in$$${fg.helper_ns}$$JMap$$${id}"
+    if fg.generated_ingress.contains(key) { return fn_nm }
+    fg.generated_ingress.insert(key)
+    let ns = fg_ensure_json_map_helpers(mut fg)
+
+    let k_is_sec = fg.pool.kind(k_ty) is taut_typecheck.TypeKind.Secret { .. }
+    let v_is_sec = fg.pool.kind(v_ty) is taut_typecheck.TypeKind.Secret { .. }
+    let k_inner = match fg.pool.kind(k_ty) { taut_typecheck.TypeKind.Secret { inner } => inner, _ => k_ty }
+    let v_inner = match fg.pool.kind(v_ty) { taut_typecheck.TypeKind.Secret { inner } => inner, _ => v_ty }
+    let k_sub_sec: view str = if k_is_sec { "true" } else { "secret" }
+    let v_sub_sec: view str = if v_is_sec { "true" } else { "secret" }
+    let k_cont = fg_is_container_ty(env, fg.pool, k_inner)
+    let v_cont = fg_is_container_ty(env, fg.pool, v_inner)
+    let k_call = fg_emit_ingress_call(mut fg, env, k_inner, "_rk", "d + 1", "b", k_sub_sec)
+    let v_call = fg_emit_ingress_call(mut fg, env, v_inner, "_rv", "d + 1", "b", v_sub_sec)
+    let k_gd = fg_ingress_fail_guard(env, fg.pool, k_inner, "_dk")
+    let v_gd = fg_ingress_fail_guard(env, fg.pool, v_inner, "_dv")
+    let k_cmp = fg_emit_ord_cmp_rec(env, fg.pool, k_inner, "_jmbOrd$$${ns}", "_textCompareScalar", "_jmbEntries$$${ns}", "_jmbKeys$$${ns}", 0u32)
+    let (mk_empty, mk_node) = wire_map_ctors(env, fg.pool, ty, fg.mod_idx, "_jmbMkEmpty$$${ns}", "_jmbMkNode$$${ns}")
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("function ${fn_nm}(raw, d, b, secret) {\n")
+    b.push_str("  if (d >= ${MAX_BOUNDARY_DEPTH}) return _bfCap(\"Taut.Boundary.DepthLimitExceeded\", \"Maximum nesting depth (32) exceeded\", \"Map\", secret);\n")
+    b.push_str("  if (b !== null && ++b.nodes > ${MAX_BOUNDARY_NODES}) return _bfCap(\"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", \"Map\", secret);\n")
+    b.push_str("  if (!Array.isArray(raw)) return _bfType(\"Map\", secret);\n")
+    b.push_str("  const _len = raw.length;\n")
+    b.push_str("  if (typeof _len !== \"number\" || !Number.isSafeInteger(_len) || _len < 0 || _len > ${MAX_BOUNDARY_ARRAY_LEN}) return _bfCap(\"Taut.Boundary.ArrayLimitExceeded\", \"Map size exceeds 1000000 limit\", \"Map\", secret);\n")
+    b.push_str("  if (b !== null && b.nodes + _len * 2 > ${MAX_BOUNDARY_NODES}) return _bfCap(\"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", \"Map\", secret);\n")
+    b.push_str("  const _dec = [];\n")
+    b.push_str("  for (let _i = 0; _i < _len; _i++) {\n")
+    b.push_str("    if (!Object.hasOwn(raw, _i)) return _bfSparse(_i, \"Map\", secret);\n")
+    b.push_str("    const _entry = raw[_i];\n")
+    b.push_str("    if (!Array.isArray(_entry) || _entry.length !== 2) return _bfType(\"MapEntry\", secret).idx(_i);\n")
+    b.push_str("    if (!Object.hasOwn(_entry, 0)) return _bfSparse(0, \"MapEntry\", ${k_sub_sec}).idx(_i);\n")
+    b.push_str("    if (!Object.hasOwn(_entry, 1)) return _bfSparse(1, \"MapEntry\", ${v_sub_sec}).idx(_i);\n")
+    b.push_str("    const _rk = _entry[0];\n")
+    b.push_str("    const _rv = _entry[1];\n")
+    if !k_cont {
+        b.push_str("    if (b !== null && ++b.nodes > ${MAX_BOUNDARY_NODES}) return _bfCap(\"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", \"Map\", ${k_sub_sec}).idx(_i);\n")
+    }
+    b.push_str("    const _dk = ${k_call};\n")
+    b.push_str("    if (${k_gd}) return _dk.field(\"key\").idx(_i);\n")
+    if !v_cont {
+        b.push_str("    if (b !== null && ++b.nodes > ${MAX_BOUNDARY_NODES}) return _bfCap(\"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", \"Map\", ${v_sub_sec}).idx(_i);\n")
+    }
+    b.push_str("    const _dv = ${v_call};\n")
+    b.push_str("    if (${v_gd}) return _dv.field(\"value\").idx(_i);\n")
+    b.push_str("    _dec.push([_dk, _dv, _i]);\n")
+    b.push_str("  }\n")
+    b.push_str("  const _cmp = ${k_cmp};\n")
+    b.push_str("  _dec.sort((x, y) => { const _c = _cmp(x[0], y[0]); return _c !== 0 ? _c : (x[2] - y[2]); });\n")
+    b.push_str("  for (let _i = 1; _i < _dec.length; _i++) {\n")
+    b.push_str("    if (_cmp(_dec[_i - 1][0], _dec[_i][0]) === 0) return _bfCap(\"Taut.Boundary.DuplicateKey\", \"Structurally duplicate key in Map\", \"Map\", ${k_sub_sec}).idx(_dec[_i][2]);\n")
+    b.push_str("  }\n")
+    b.push_str("  return _jmbBuildMap$$${ns}(_dec, 0, _dec.length, ${mk_empty}, ${mk_node});\n")
+    b.push_str("}\n")
+    fg.ingress_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+    fn_nm
+}
+
+@inline(never)
+fn ensure_set_json_ingress(
+    mut fg: FacadeGen,
+    env: taut_typecheck.TypeEnv,
+    k_ty: taut_typecheck.TypeId,
+    ty: taut_typecheck.TypeId,
+) -> str {
+    let key = "JSet:${fg_ty_key(fg, env, ty)}"
+    let id = fg.ty_key_id(key)
+    let fn_nm = "_in$$${fg.helper_ns}$$JSet$$${id}"
+    if fg.generated_ingress.contains(key) { return fn_nm }
+    fg.generated_ingress.insert(key)
+    let ns = fg_ensure_json_map_helpers(mut fg)
+
+    let k_is_sec = fg.pool.kind(k_ty) is taut_typecheck.TypeKind.Secret { .. }
+    let k_inner = match fg.pool.kind(k_ty) { taut_typecheck.TypeKind.Secret { inner } => inner, _ => k_ty }
+    let k_sub_sec: view str = if k_is_sec { "true" } else { "secret" }
+    let k_cont = fg_is_container_ty(env, fg.pool, k_inner)
+    let k_call = fg_emit_ingress_call(mut fg, env, k_inner, "_rk", "d + 1", "b", k_sub_sec)
+    let k_gd = fg_ingress_fail_guard(env, fg.pool, k_inner, "_dk")
+    let k_cmp = fg_emit_ord_cmp_rec(env, fg.pool, k_inner, "_jmbOrd$$${ns}", "_textCompareScalar", "_jmbEntries$$${ns}", "_jmbKeys$$${ns}", 0u32)
+    let (is_wrap, mk_empty, mk_node, wrap_expr) = wire_set_rep(
+        env, fg.pool, ty, fg.mod_idx,
+        "_jmbMkEmpty$$${ns}", "((_sz, _k, _l, _r) => _jmbMkNode$$${ns}(_sz, _k, true, _l, _r))",
+        "_jmbMkEmpty$$${ns}", "_jmbMkNode$$${ns}",
+    )
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("function ${fn_nm}(raw, d, b, secret) {\n")
+    b.push_str("  if (d >= ${MAX_BOUNDARY_DEPTH}) return _bfCap(\"Taut.Boundary.DepthLimitExceeded\", \"Maximum nesting depth (32) exceeded\", \"Set\", secret);\n")
+    b.push_str("  if (b !== null && ++b.nodes > ${MAX_BOUNDARY_NODES}) return _bfCap(\"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", \"Set\", secret);\n")
+    b.push_str("  if (!Array.isArray(raw)) return _bfType(\"Set\", secret);\n")
+    b.push_str("  const _len = raw.length;\n")
+    b.push_str("  if (typeof _len !== \"number\" || !Number.isSafeInteger(_len) || _len < 0 || _len > ${MAX_BOUNDARY_ARRAY_LEN}) return _bfCap(\"Taut.Boundary.ArrayLimitExceeded\", \"Set size exceeds 1000000 limit\", \"Set\", secret);\n")
+    b.push_str("  if (b !== null && b.nodes + _len > ${MAX_BOUNDARY_NODES}) return _bfCap(\"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", \"Set\", secret);\n")
+    b.push_str("  const _dec = [];\n")
+    b.push_str("  for (let _i = 0; _i < _len; _i++) {\n")
+    b.push_str("    if (!Object.hasOwn(raw, _i)) return _bfSparse(_i, \"Set\", ${k_sub_sec});\n")
+    b.push_str("    const _rk = raw[_i];\n")
+    if !k_cont {
+        b.push_str("    if (b !== null && ++b.nodes > ${MAX_BOUNDARY_NODES}) return _bfCap(\"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", \"Set\", ${k_sub_sec}).idx(_i);\n")
+    }
+    b.push_str("    const _dk = ${k_call};\n")
+    b.push_str("    if (${k_gd}) return _dk.idx(_i);\n")
+    b.push_str("    _dec.push([_dk, _i]);\n")
+    b.push_str("  }\n")
+    b.push_str("  const _cmp = ${k_cmp};\n")
+    b.push_str("  _dec.sort((x, y) => { const _c = _cmp(x[0], y[0]); return _c !== 0 ? _c : (x[1] - y[1]); });\n")
+    b.push_str("  const _keys = [];\n")
+    b.push_str("  for (let _i = 0; _i < _dec.length; _i++) {\n")
+    b.push_str("    if (_i > 0 && _cmp(_dec[_i - 1][0], _dec[_i][0]) === 0) return _bfCap(\"Taut.Boundary.DuplicateKey\", \"Structurally duplicate key in Set\", \"Set\", ${k_sub_sec}).idx(_dec[_i][1]);\n")
+    b.push_str("    _keys.push(_dec[_i][0]);\n")
+    b.push_str("  }\n")
+    b.push_str("  const _tr = _jmbBuildSet$$${ns}(_keys, 0, _keys.length, ${mk_empty}, ${mk_node});\n")
+    if is_wrap {
+        b.push_str("  return (${wrap_expr})(_tr);\n")
+    } else {
+        b.push_str("  return _tr;\n")
+    }
+    b.push_str("}\n")
+    fg.ingress_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+    fn_nm
+}
+
+@inline(never)
+fn ensure_map_egress(
+    mut fg: FacadeGen,
+    env: taut_typecheck.TypeEnv,
+    k_ty: taut_typecheck.TypeId,
+    v_ty: taut_typecheck.TypeId,
+    ty: taut_typecheck.TypeId,
+) -> str {
+    let key = "Map:${fg_ty_key(fg, env, ty)}"
+    let id = fg.ty_key_id(key)
+    let fn_nm = "_out$$${fg.helper_ns}$$Map$$${id}"
+    if fg.generated_egress.contains(key) { return fn_nm }
+    fg.generated_egress.insert(key)
+    fg.uses_map_boundary = true
+    let k_eg = fg_emit_egress_call(mut fg, env, k_ty, "_ek")
+    let v_eg = fg_emit_egress_call(mut fg, env, v_ty, "_ev")
+    fg.egress_fns.push(emit_map_egress_js(fn_nm, "(_ek) => ${k_eg}", "(_ev) => ${v_eg}"))
+    fn_nm
+}
+
+@inline(never)
+fn ensure_set_egress(
+    mut fg: FacadeGen,
+    env: taut_typecheck.TypeEnv,
+    k_ty: taut_typecheck.TypeId,
+    ty: taut_typecheck.TypeId,
+) -> str {
+    let key = "Set:${fg_ty_key(fg, env, ty)}"
+    let id = fg.ty_key_id(key)
+    let fn_nm = "_out$$${fg.helper_ns}$$Set$$${id}"
+    if fg.generated_egress.contains(key) { return fn_nm }
+    fg.generated_egress.insert(key)
+    fg.uses_map_boundary = true
+    let k_eg = fg_emit_egress_call(mut fg, env, k_ty, "_ek")
+    let b = std.bytes.Bytes.new()
+    b.push_str("function ${fn_nm}(tree) {\n")
+    b.push_str("  const _inner = (tree !== null && tree !== undefined && typeof tree === \"object\" && _ObjectHasOwn(tree, \"inner\")) ? tree.inner : tree;\n")
+    b.push_str("  return _mbEgressSet(_inner, (_ek) => ${k_eg});\n")
+    b.push_str("}\n")
+    fg.egress_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+    fn_nm
+}
+
 // ============================================================================
 // Deep-Frozen Copy-on-Egress (incl. Iterative `_OutIter*` for Recursive Types)
 // ============================================================================
@@ -1615,6 +2220,20 @@ fn fg_emit_egress_call(
 ) -> str {
     if ty.raw == taut_typecheck.NO_TYPE {
         return val_js.to_owned()
+    }
+    match wire_map_type_args(fg.pool, ty) {
+        Option.Some((k_ty, v_ty)) => {
+            let fn_nm = ensure_map_egress(mut fg, env, k_ty, v_ty, ty)
+            return "${fn_nm}(${val_js})"
+        },
+        Option.None => {},
+    }
+    match wire_set_type_arg(fg.pool, ty) {
+        Option.Some(k_ty) => {
+            let fn_nm = ensure_set_egress(mut fg, env, k_ty, ty)
+            return "${fn_nm}(${val_js})"
+        },
+        Option.None => {},
     }
     match fg.pool.kind(ty) {
         taut_typecheck.TypeKind.Int => val_js.to_owned(),
@@ -2964,6 +3583,24 @@ fn emit_iter_case(
     visited.insert(tk)
     let local = std.bytes.Bytes.new()
     local.push_str("  if (_tid === ${tid}) {\n")
+    match wire_map_type_args(fg.pool, ty) {
+        Option.Some((k_ty, v_ty)) => {
+            let fn_nm = ensure_map_egress(mut fg, env, k_ty, v_ty, ty)
+            local.push_str("    _assign(_p, _k, ${fn_nm}(_v));\n    return;\n  }\n")
+            cases_out.push_bytes(local.view_of())
+            return tid
+        },
+        Option.None => {},
+    }
+    match wire_set_type_arg(fg.pool, ty) {
+        Option.Some(k_ty) => {
+            let fn_nm = ensure_set_egress(mut fg, env, k_ty, ty)
+            local.push_str("    _assign(_p, _k, ${fn_nm}(_v));\n    return;\n  }\n")
+            cases_out.push_bytes(local.view_of())
+            return tid
+        },
+        Option.None => {},
+    }
     match fg.pool.kind(ty) {
         taut_typecheck.TypeKind.Struct { def, .. } => {
             if fg_is_non_regular_struct(env, def) {
@@ -3815,6 +4452,7 @@ pub fn emit_public_facade(
 
     // Emit collected ingress & egress helpers cleanly BEFORE the facade function!
     if fg.uses_ui_runtime { ctx.uses_ui_runtime = true }
+    fg_emit_map_rt_once(mut ctx, fg)
     let ii: u64 = 0u64
     while ii < fg.ingress_fns.len() {
         ctx.emit_str(fg.ingress_fns[ii])
@@ -3860,6 +4498,7 @@ pub fn emit_pub_let_egress(
     let fg: FacadeGen = FacadeGen.new(env, mod_name, mod_prefix, "${mod_prefix}$$let$$${let_name}", mod_idx, runtime_check_specs)
     let eg_call = fg_emit_egress_call(mut fg, env, l_ty, lsym)
     if fg.uses_ui_runtime { pub_ctx.uses_ui_runtime = true }
+    fg_emit_map_rt_once(mut pub_ctx, fg)
     let ei: u64 = 0u64
     while ei < fg.egress_fns.len() {
         pub_ctx.out.push_str(fg.egress_fns[ei])
@@ -4025,6 +4664,7 @@ pub fn emit_remote_stub_facade(
     sb.push_str("}\n\n")
 
     if fg.uses_ui_runtime { ctx.uses_ui_runtime = true }
+    fg_emit_map_rt_once(mut ctx, fg)
     let ii: u64 = 0u64
     while ii < fg.ingress_fns.len() {
         ctx.emit_str(fg.ingress_fns[ii])
@@ -4079,6 +4719,7 @@ pub fn emit_remote_stub_facade(
         pb.push_str("    throw new _rpc_TautDefect(\"InvalidResponse\", ${fg_json_str(qname)});\n")
         pb.push_str("  }\n}\n")
         if fg_pub.uses_ui_runtime { pub_ctx.uses_ui_runtime = true }
+        fg_emit_map_rt_once(mut pub_ctx, fg_pub)
         let pii: u64 = 0u64
         while pii < fg_pub.ingress_fns.len() {
             pub_ctx.emit_str(fg_pub.ingress_fns[pii])
@@ -4208,6 +4849,7 @@ pub fn emit_remote_handler_facade(
     hb.push_str("  },\n});\n\n")
 
     if fg.uses_ui_runtime { ctx.uses_ui_runtime = true }
+    fg_emit_map_rt_once(mut ctx, fg)
     let hi: u64 = 0u64
     while hi < fg.ingress_fns.len() {
         ctx.emit_str(fg.ingress_fns[hi])
@@ -4414,6 +5056,7 @@ pub fn emit_view_facade(
     vb.push_str("}\n")
 
     if fg.uses_ui_runtime { pub_ctx.uses_ui_runtime = true }
+    fg_emit_map_rt_once(mut pub_ctx, fg)
     let ii: u64 = 0u64
     while ii < fg.ingress_fns.len() {
         pub_ctx.emit_str(fg.ingress_fns[ii])

@@ -49,6 +49,7 @@ pub struct SchemaCodecGen {
     pub needed_op_checks: Vec<u32>,
     pub needed_st_checks: Vec<u32>,
     pub seen_inv_checks: std.Set<str>,
+    pub emitted_map_helpers: bool,
 }
 
 pub fn SchemaCodecGen.new(
@@ -82,6 +83,7 @@ pub fn SchemaCodecGen.new(
         needed_op_checks: Vec.new(),
         needed_st_checks: Vec.new(),
         seen_inv_checks: std.Set.new(),
+        emitted_map_helpers: false,
     }
 }
 
@@ -452,6 +454,20 @@ fn sc_emit_decode_call(
 ) -> str {
     if ty.raw == taut_typecheck.NO_TYPE {
         return "undefined"
+    }
+    match wire_map_type_args(gen.pool, ty) {
+        Option.Some((k_ty, v_ty)) => {
+            let fn_nm = sc_ensure_map_dec(mut gen, env, k_ty, v_ty, ty)
+            return "${fn_nm}(${raw_js}, ${depth_js}, ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})"
+        },
+        Option.None => {},
+    }
+    match wire_set_type_arg(gen.pool, ty) {
+        Option.Some(k_ty) => {
+            let fn_nm = sc_ensure_set_dec(mut gen, env, k_ty, ty)
+            return "${fn_nm}(${raw_js}, ${depth_js}, ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})"
+        },
+        Option.None => {},
     }
     match gen.pool.kind(ty) {
         taut_typecheck.TypeKind.Int => "_scDecInt(${raw_js}, -9007199254740991, 9007199254740991, \"Int\", ${path_js}, ${redacted_js}, ${errs_js})",
@@ -1198,6 +1214,498 @@ fn sc_ensure_adt_dec(
 }
 
 // ============================================================================
+// Pay-As-You-Go `Map(k, v)` & `Set(k)` Wire Codecs (0 B when unused!)
+// ============================================================================
+
+fn sc_ensure_map_helpers(mut gen: SchemaCodecGen) -> str {
+    let sym = "_scMb$$${gen.helper_ns}"
+    if gen.emitted_map_helpers { return sym }
+    gen.emitted_map_helpers = true
+    let b = std.bytes.Bytes.new()
+    b.push_str("const ${sym} = (() => {\n")
+    b.push_str("  const _MapProto = Map.prototype;\n")
+    b.push_str("  const _SetProto = Set.prototype;\n")
+    b.push_str("  const _MapProtoSize = Object.getOwnPropertyDescriptor(Map.prototype, \"size\").get;\n")
+    b.push_str("  const _MapProtoEntries = Map.prototype.entries;\n")
+    b.push_str("  const _MapIterNext = Object.getPrototypeOf(new Map().entries()).next;\n")
+    b.push_str("  const _SetProtoSize = Object.getOwnPropertyDescriptor(Set.prototype, \"size\").get;\n")
+    b.push_str("  const _SetProtoValues = Set.prototype.values;\n")
+    b.push_str("  const _SetIterNext = Object.getPrototypeOf(new Set().values()).next;\n")
+    b.push_str("  const _getProto = Object.getPrototypeOf;\n")
+    b.push_str("  const _hasOwn = Object.hasOwn;\n")
+    b.push_str("  const _freeze = Object.freeze;\n")
+    b.push_str("  const _keys = Object.keys;\n")
+    b.push_str("  const _isArr = Array.isArray;\n")
+    b.push_str("  const _sort = Array.prototype.sort;\n")
+    b.push_str("  const _push = Array.prototype.push;\n")
+    b.push_str("  const _pop = Array.prototype.pop;\n")
+    b.push_str("  const _isSafeInt = Number.isSafeInteger;\n")
+    b.push_str("  const _charCodeAt = String.prototype.charCodeAt;\n")
+    b.push_str("  class _ScMapEmpty { constructor() { this._tag = 0; this.size = 0; } }\n")
+    b.push_str("  Object.defineProperty(_ScMapEmpty.prototype, \"then\", { value: undefined, enumerable: false, writable: false, configurable: false });\n")
+    b.push_str("  Object.defineProperty(_ScMapEmpty.prototype, \"constructor\", { value: undefined, enumerable: false, writable: false, configurable: false });\n")
+    b.push_str("  _freeze(_ScMapEmpty.prototype);\n")
+    b.push_str("  const _EMPTY = _freeze(new _ScMapEmpty());\n")
+    b.push_str("  class _ScMapNode { constructor(size, key, value, left, right) { this._tag = 1; this.size = size; this.key = key; this.value = value; this.left = left; this.right = right; } }\n")
+    b.push_str("  Object.defineProperty(_ScMapNode.prototype, \"then\", { value: undefined, enumerable: false, writable: false, configurable: false });\n")
+    b.push_str("  Object.defineProperty(_ScMapNode.prototype, \"constructor\", { value: undefined, enumerable: false, writable: false, configurable: false });\n")
+    b.push_str("  _freeze(_ScMapNode.prototype);\n")
+    b.push_str("  function textCmp(a, b) {\n")
+    b.push_str("    let i = 0, j = 0; const na = a.length, nb = b.length;\n")
+    b.push_str("    while (i < na && j < nb) {\n")
+    b.push_str("      let ca = _charCodeAt.call(a, i);\n")
+    b.push_str("      if (ca >= 0xD800 && ca <= 0xDBFF && i + 1 < na) { const lo = _charCodeAt.call(a, i + 1); if (lo >= 0xDC00 && lo <= 0xDFFF) { ca = ((ca - 0xD800) << 10) + (lo - 0xDC00) + 0x10000; i += 2; } else i += 1; } else i += 1;\n")
+    b.push_str("      let cb = _charCodeAt.call(b, j);\n")
+    b.push_str("      if (cb >= 0xD800 && cb <= 0xDBFF && j + 1 < nb) { const lo = _charCodeAt.call(b, j + 1); if (lo >= 0xDC00 && lo <= 0xDFFF) { cb = ((cb - 0xD800) << 10) + (lo - 0xDC00) + 0x10000; j += 2; } else j += 1; } else j += 1;\n")
+    b.push_str("      if (ca !== cb) return ca < cb ? -1 : 1;\n")
+    b.push_str("    }\n")
+    b.push_str("    return i < na ? 1 : j < nb ? -1 : 0;\n")
+    b.push_str("  }\n")
+    b.push_str("  function walkMap(root) {\n")
+    b.push_str("    const out = []; const stk = []; let cur = root;\n")
+    b.push_str("    while ((cur !== null && cur !== undefined && typeof cur === \"object\" && _hasOwn(cur, \"_tag\") && cur._tag === 1) || stk.length > 0) {\n")
+    b.push_str("      while (cur !== null && cur !== undefined && typeof cur === \"object\" && _hasOwn(cur, \"_tag\") && cur._tag === 1) {\n")
+    b.push_str("        _push.call(stk, cur); cur = _hasOwn(cur, \"left\") ? cur.left : cur._3;\n")
+    b.push_str("      }\n")
+    b.push_str("      const node = _pop.call(stk);\n")
+    b.push_str("      _push.call(out, [_hasOwn(node, \"key\") ? node.key : node._1, _hasOwn(node, \"value\") ? node.value : node._2]);\n")
+    b.push_str("      cur = _hasOwn(node, \"right\") ? node.right : node._4;\n")
+    b.push_str("    }\n")
+    b.push_str("    return out;\n")
+    b.push_str("  }\n")
+    b.push_str("  function walkSet(root) {\n")
+    b.push_str("    const out = []; const stk = []; let cur = root;\n")
+    b.push_str("    while ((cur !== null && cur !== undefined && typeof cur === \"object\" && _hasOwn(cur, \"_tag\") && cur._tag === 1) || stk.length > 0) {\n")
+    b.push_str("      while (cur !== null && cur !== undefined && typeof cur === \"object\" && _hasOwn(cur, \"_tag\") && cur._tag === 1) {\n")
+    b.push_str("        _push.call(stk, cur); cur = _hasOwn(cur, \"left\") ? cur.left : (_hasOwn(cur, \"_4\") ? cur._3 : cur._2);\n")
+    b.push_str("      }\n")
+    b.push_str("      const node = _pop.call(stk);\n")
+    b.push_str("      _push.call(out, _hasOwn(node, \"key\") ? node.key : node._1);\n")
+    b.push_str("      cur = _hasOwn(node, \"right\") ? node.right : (_hasOwn(node, \"_4\") ? node._4 : node._3);\n")
+    b.push_str("    }\n")
+    b.push_str("    return out;\n")
+    b.push_str("  }\n")
+    b.push_str("  function mapEntries(val) {\n")
+    b.push_str("    if (val === null || val === undefined || typeof val !== \"object\") return { ok: false };\n")
+    b.push_str("    if (_hasOwn(val, \"_tag\") && (val._tag === 0 || val._tag === 1)) return { ok: true, isNative: false, entries: walkMap(val) };\n")
+    b.push_str("    try {\n")
+    b.push_str("      if (_getProto(val) !== _MapProto) return { ok: false };\n")
+    b.push_str("      const sz = _MapProtoSize.call(val);\n")
+    b.push_str("      const it = _MapProtoEntries.call(val); const out = [];\n")
+    b.push_str("      while (true) { const st = _MapIterNext.call(it); if (st.done) break; _push.call(out, [st.value[0], st.value[1]]); if (out.length > sz) return { ok: false }; }\n")
+    b.push_str("      return out.length === sz ? { ok: true, isNative: true, entries: out } : { ok: false };\n")
+    b.push_str("    } catch { return { ok: false }; }\n")
+    b.push_str("  }\n")
+    b.push_str("  function setKeys(val) {\n")
+    b.push_str("    if (val === null || val === undefined || typeof val !== \"object\") return { ok: false };\n")
+    b.push_str("    if (_hasOwn(val, \"inner\") && val.inner !== null && typeof val.inner === \"object\" && _hasOwn(val.inner, \"_tag\") && (val.inner._tag === 0 || val.inner._tag === 1)) return { ok: true, isNative: false, keys: walkSet(val.inner) };\n")
+    b.push_str("    if (_hasOwn(val, \"_tag\") && (val._tag === 0 || val._tag === 1)) return { ok: true, isNative: false, keys: walkSet(val) };\n")
+    b.push_str("    try {\n")
+    b.push_str("      if (_getProto(val) !== _SetProto) return { ok: false };\n")
+    b.push_str("      const sz = _SetProtoSize.call(val);\n")
+    b.push_str("      const it = _SetProtoValues.call(val); const out = [];\n")
+    b.push_str("      while (true) { const st = _SetIterNext.call(it); if (st.done) break; _push.call(out, st.value); if (out.length > sz) return { ok: false }; }\n")
+    b.push_str("      return out.length === sz ? { ok: true, isNative: true, keys: out } : { ok: false };\n")
+    b.push_str("    } catch { return { ok: false }; }\n")
+    b.push_str("  }\n")
+    b.push_str("  function ordCmp(a, b) {\n")
+    b.push_str("    const stk = [a, b];\n")
+    b.push_str("    while (stk.length > 0) {\n")
+    b.push_str("      const y = _pop.call(stk), x = _pop.call(stk);\n")
+    b.push_str("      if (x === y) continue;\n")
+    b.push_str("      const rk = (v) => v === undefined ? 0 : v === null ? 1 : typeof v === \"boolean\" ? 2 : typeof v === \"number\" ? 3 : typeof v === \"bigint\" ? 4 : typeof v === \"string\" ? 5 : _isArr(v) ? 6 : 7;\n")
+    b.push_str("      const rx = rk(x), ry = rk(y);\n")
+    b.push_str("      if (rx !== ry) return rx < ry ? -1 : 1;\n")
+    b.push_str("      if (rx === 2) return x ? 1 : -1;\n")
+    b.push_str("      if (rx === 3 || rx === 4) return x < y ? -1 : x > y ? 1 : 0;\n")
+    b.push_str("      if (rx === 5) { const sc = textCmp(x, y); if (sc !== 0) return sc; continue; }\n")
+    b.push_str("      if (rx === 6) { const mn = x.length < y.length ? x.length : y.length; if (x.length !== y.length) _push.call(stk, x.length, y.length); for (let i = mn - 1; i >= 0; i--) _push.call(stk, x[i], y[i]); continue; }\n")
+    b.push_str("      if (_hasOwn(x, \"_tag\") && _hasOwn(y, \"_tag\") && typeof x._tag === \"number\" && typeof y._tag === \"number\" && x._tag !== y._tag) return x._tag < y._tag ? -1 : 1;\n")
+    b.push_str("      if (_hasOwn(x, \"tag\") && _hasOwn(y, \"tag\") && typeof x.tag === \"string\" && typeof y.tag === \"string\") { const tc = textCmp(x.tag, y.tag); if (tc !== 0) return tc; }\n")
+    b.push_str("      const kx = _keys(x), ky = _keys(y);\n")
+    b.push_str("      _sort.call(kx, textCmp); _sort.call(ky, textCmp);\n")
+    b.push_str("      const mn = kx.length < ky.length ? kx.length : ky.length;\n")
+    b.push_str("      if (kx.length !== ky.length) _push.call(stk, kx.length, ky.length);\n")
+    b.push_str("      for (let i = mn - 1; i >= 0; i--) { _push.call(stk, x[kx[i]], y[ky[i]]); _push.call(stk, kx[i], ky[i]); }\n")
+    b.push_str("    }\n")
+    b.push_str("    return 0;\n")
+    b.push_str("  }\n")
+    b.push_str("  function mkMapEmpty() { return _EMPTY; }\n")
+    b.push_str("  function mkMapNode(sz, k, v, l, r) { return _freeze(new _ScMapNode(sz, k, v, l, r)); }\n")
+    b.push_str("  function buildMap(entries, lo, hi, mkE, mkN) {\n")
+    b.push_str("    if (lo >= hi) return mkE();\n")
+    b.push_str("    const mid = lo + ((hi - lo) >> 1);\n")
+    b.push_str("    const pair = entries[mid];\n")
+    b.push_str("    return mkN(hi - lo, pair[0], pair[1], buildMap(entries, lo, mid, mkE, mkN), buildMap(entries, mid + 1, hi, mkE, mkN));\n")
+    b.push_str("  }\n")
+    b.push_str("  function buildSet(keys, lo, hi, mkE, mkN) {\n")
+    b.push_str("    if (lo >= hi) return mkE();\n")
+    b.push_str("    const mid = lo + ((hi - lo) >> 1);\n")
+    b.push_str("    return mkN(hi - lo, keys[mid], buildSet(keys, lo, mid, mkE, mkN), buildSet(keys, mid + 1, hi, mkE, mkN));\n")
+    b.push_str("  }\n")
+    b.push_str("  return _freeze({ isArr: _isArr, hasOwn: _hasOwn, freeze: _freeze, isSafeInt: _isSafeInt, sort: _sort, push: _push, textCmp, ordCmp, walkMap, walkSet, mapEntries, setKeys, mkMapEmpty, mkMapNode, buildMap, buildSet });\n")
+    b.push_str("})();\n")
+    gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+    sym
+}
+
+fn sc_emit_ord_cmp_rec(
+    env: taut_typecheck.TypeEnv,
+    pool: taut_typecheck.TypePool,
+    ty: taut_typecheck.TypeId,
+    mb_sym: view str,
+    depth: u32,
+) -> str {
+    if depth > 16u32 || ty.raw == taut_typecheck.NO_TYPE {
+        return "${mb_sym}.ordCmp"
+    }
+    match wire_map_type_args(pool, ty) {
+        Option.Some((k_ty, v_ty)) => {
+            let kc = sc_emit_ord_cmp_rec(env, pool, k_ty, mb_sym, depth + 1u32)
+            let vc = sc_emit_ord_cmp_rec(env, pool, v_ty, mb_sym, depth + 1u32)
+            return "((a, b) => { const _ea = ${mb_sym}.walkMap(a), _eb = ${mb_sym}.walkMap(b); const _n = _ea.length < _eb.length ? _ea.length : _eb.length; for (let _i = 0; _i < _n; _i++) { let _c = (${kc})(_ea[_i][0], _eb[_i][0]); if (_c !== 0) return _c; _c = (${vc})(_ea[_i][1], _eb[_i][1]); if (_c !== 0) return _c; } return _ea.length < _eb.length ? -1 : _ea.length > _eb.length ? 1 : 0; })"
+        },
+        Option.None => {},
+    }
+    match wire_set_type_arg(pool, ty) {
+        Option.Some(k_ty) => {
+            let kc = sc_emit_ord_cmp_rec(env, pool, k_ty, mb_sym, depth + 1u32)
+            return "((a, b) => { const _ra = (a !== null && typeof a === \"object\" && ${mb_sym}.hasOwn(a, \"inner\")) ? a.inner : a; const _rb = (b !== null && typeof b === \"object\" && ${mb_sym}.hasOwn(b, \"inner\")) ? b.inner : b; const _ka = ${mb_sym}.walkSet(_ra), _kb = ${mb_sym}.walkSet(_rb); const _n = _ka.length < _kb.length ? _ka.length : _kb.length; for (let _i = 0; _i < _n; _i++) { const _c = (${kc})(_ka[_i], _kb[_i]); if (_c !== 0) return _c; } return _ka.length < _kb.length ? -1 : _ka.length > _kb.length ? 1 : 0; })"
+        },
+        Option.None => {},
+    }
+    match pool.kind(ty) {
+        taut_typecheck.TypeKind.Int
+        | taut_typecheck.TypeKind.Int32
+        | taut_typecheck.TypeKind.WrapInt32
+        | taut_typecheck.TypeKind.BigInt
+        | taut_typecheck.TypeKind.Decimal53 { .. }
+        | taut_typecheck.TypeKind.DecimalBig { .. }
+        | taut_typecheck.TypeKind.FiniteFloat => "((a, b) => (a < b ? -1 : a > b ? 1 : 0))",
+        taut_typecheck.TypeKind.Bool => "((a, b) => (a === b ? 0 : a ? 1 : -1))",
+        taut_typecheck.TypeKind.Text | taut_typecheck.TypeKind.StaticText => "${mb_sym}.textCmp",
+        taut_typecheck.TypeKind.Domain { def, .. } => match env.domain_by_def.get_view(def.raw) {
+            Option.Some(di) => sc_emit_ord_cmp_rec(env, pool, env.domains[di.to_u64()].base_ty, mb_sym, depth + 1u32),
+            Option.None => "${mb_sym}.ordCmp",
+        },
+        taut_typecheck.TypeKind.Opaque { def, args } => match env.opaque_by_def.get_view(def.raw) {
+            Option.Some(oi) => {
+                let op = env.opaques[oi.to_u64()]
+                if op.is_foreign || op.base_ty.raw == taut_typecheck.NO_TYPE || args.len > 0u32 {
+                    "${mb_sym}.ordCmp"
+                } else {
+                    sc_emit_ord_cmp_rec(env, pool, op.base_ty, mb_sym, depth + 1u32)
+                }
+            },
+            Option.None => "${mb_sym}.ordCmp",
+        },
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            if elems.len == 0u32 { return "((_a, _b) => 0)" }
+            let b = std.bytes.Bytes.new()
+            b.push_str("((a, b) => { let _c = 0;")
+            let i: u32 = 0u32
+            while i < elems.len {
+                let ec = sc_emit_ord_cmp_rec(env, pool, pool.id_at(elems, i), mb_sym, depth + 1u32)
+                b.push_str(" _c = (${ec})(a[${i}], b[${i}]); if (_c !== 0) return _c;")
+                i = i + 1u32
+            }
+            b.push_str(" return 0; })")
+            try { std.bytes.Bytes.into_str(move b)? } catch { _ => "${mb_sym}.ordCmp" }
+        },
+        taut_typecheck.TypeKind.Struct { def, args } => {
+            if args.len > 0u32 || fg_is_recursive_ty(env, ty) { return "${mb_sym}.ordCmp" }
+            match env.struct_by_def.get_view(def.raw) {
+                Option.Some(si) => {
+                    let s = env.structs[si.to_u64()]
+                    if s.field_names.len() == 0u64 { return "((_a, _b) => 0)" }
+                    let b = std.bytes.Bytes.new()
+                    b.push_str("((a, b) => { let _c = 0;")
+                    let fi: u64 = 0u64
+                    while fi < s.field_names.len() {
+                        let fnm = s.field_names[fi]
+                        let fc = sc_emit_ord_cmp_rec(env, pool, s.field_types[fi], mb_sym, depth + 1u32)
+                        let ap = fg_prop_access("a", fnm)
+                        let bp = fg_prop_access("b", fnm)
+                        b.push_str(" _c = (${fc})(${ap}, ${bp}); if (_c !== 0) return _c;")
+                        fi = fi + 1u64
+                    }
+                    b.push_str(" return 0; })")
+                    try { std.bytes.Bytes.into_str(move b)? } catch { _ => "${mb_sym}.ordCmp" }
+                },
+                Option.None => "${mb_sym}.ordCmp",
+            }
+        },
+        _ => "${mb_sym}.ordCmp",
+    }
+}
+
+@inline(never)
+fn sc_ensure_map_dec(
+    mut gen: SchemaCodecGen,
+    env: taut_typecheck.TypeEnv,
+    k_ty: taut_typecheck.TypeId,
+    v_ty: taut_typecheck.TypeId,
+    ty: taut_typecheck.TypeId,
+) -> str {
+    let key = "Map:${sc_ty_key(gen, env, ty)}"
+    let id = sc_key_id(mut gen, key)
+    let fn_nm = "_scDec$$${gen.helper_ns}$$Map$$${id}"
+    if gen.emitted_dec.contains(key) { return fn_nm }
+    gen.emitted_dec.insert(key)
+    let mb = sc_ensure_map_helpers(mut gen)
+    let k_is_sec: bool = gen.pool.kind(k_ty) is taut_typecheck.TypeKind.Secret { .. }
+    let v_is_sec: bool = gen.pool.kind(v_ty) is taut_typecheck.TypeKind.Secret { .. }
+    let k_sub_red: view str = if k_is_sec { "true" } else { "redacted" }
+    let v_sub_red: view str = if v_is_sec { "true" } else { "redacted" }
+    let k_call = sc_emit_decode_call(mut gen, env, k_ty, "_rk", "depth + 1", "budget", "_ep.concat([\"0\"])", k_sub_red, "errs")
+    let v_call = sc_emit_decode_call(mut gen, env, v_ty, "_rv", "depth + 1", "budget", "_ep.concat([\"1\"])", v_sub_red, "errs")
+    let k_cmp = sc_emit_ord_cmp_rec(env, gen.pool, k_ty, mb, 0u32)
+    let (mk_empty, mk_node) = wire_map_ctors(env, gen.pool, ty, gen.mod_idx, "${mb}.mkMapEmpty", "${mb}.mkMapNode")
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("function ${fn_nm}(raw, depth, budget, path, redacted, errs) {\n")
+    b.push_str("  if (depth >= ${MAX_BOUNDARY_DEPTH}) {\n")
+    b.push_str("    _scPushErr(errs, \"Taut.Boundary.DepthLimitExceeded\", \"Maximum nesting depth (32) exceeded\", path, redacted);\n")
+    b.push_str("    return undefined;\n")
+    b.push_str("  }\n")
+    b.push_str("  if (++budget.nodes > ${MAX_BOUNDARY_NODES}) {\n")
+    b.push_str("    _scPushErr(errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", path, redacted);\n")
+    b.push_str("    return undefined;\n")
+    b.push_str("  }\n")
+    b.push_str("  if (!${mb}.isArr(raw)) {\n")
+    b.push_str("    _scPushErr(errs, \"Taut.Boundary.TypeMismatch\", \"Expected JSON array of [key, value] pairs for Map\", path, redacted);\n")
+    b.push_str("    return undefined;\n")
+    b.push_str("  }\n")
+    b.push_str("  const _len = raw.length;\n")
+    b.push_str("  if (typeof _len !== \"number\" || !${mb}.isSafeInt(_len) || _len < 0 || _len > ${MAX_BOUNDARY_ARRAY_LEN}) {\n")
+    b.push_str("    _scPushErr(errs, \"Taut.Boundary.ArrayLimitExceeded\", \"Map wire array length exceeds 1000000 limit\", path, redacted);\n")
+    b.push_str("    return undefined;\n")
+    b.push_str("  }\n")
+    b.push_str("  if (budget.nodes + _len * 2 > ${MAX_BOUNDARY_NODES}) {\n")
+    b.push_str("    _scPushErr(errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", path, redacted);\n")
+    b.push_str("    return undefined;\n")
+    b.push_str("  }\n")
+    b.push_str("  const _n0 = errs.length;\n")
+    b.push_str("  const _dec = [];\n")
+    b.push_str("  for (let _i = 0; _i < _len; _i++) {\n")
+    b.push_str("    const _ep = path.concat([String(_i)]);\n")
+    b.push_str("    if (!${mb}.hasOwn(raw, _i)) {\n")
+    b.push_str("      _scPushErr(errs, \"Taut.Boundary.SparseArray\", \"Sparse array hole at index \" + _i, _ep, redacted);\n")
+    b.push_str("      continue;\n")
+    b.push_str("    }\n")
+    b.push_str("    const _entry = raw[_i];\n")
+    b.push_str("    if (!${mb}.isArr(_entry) || _entry.length !== 2) {\n")
+    b.push_str("      _scPushErr(errs, \"Taut.Boundary.TypeMismatch\", \"Expected 2-element [key, value] tuple at index \" + _i, _ep, redacted);\n")
+    b.push_str("      continue;\n")
+    b.push_str("    }\n")
+    b.push_str("    if (!${mb}.hasOwn(_entry, 0)) {\n")
+    b.push_str("      _scPushErr(errs, \"Taut.Boundary.SparseArray\", \"Sparse array hole at key position of entry \" + _i, _ep, ${k_sub_red});\n")
+    b.push_str("      continue;\n")
+    b.push_str("    }\n")
+    b.push_str("    if (!${mb}.hasOwn(_entry, 1)) {\n")
+    b.push_str("      _scPushErr(errs, \"Taut.Boundary.SparseArray\", \"Sparse array hole at value position of entry \" + _i, _ep, ${v_sub_red});\n")
+    b.push_str("      continue;\n")
+    b.push_str("    }\n")
+    b.push_str("    const _rk = _entry[0];\n")
+    b.push_str("    const _rv = _entry[1];\n")
+    b.push_str("    const _ek0 = errs.length;\n")
+    b.push_str("    const _kPre = budget.nodes;\n")
+    b.push_str("    const _dk = ${k_call};\n")
+    b.push_str("    if (budget.nodes === _kPre && ++budget.nodes > ${MAX_BOUNDARY_NODES}) {\n")
+    b.push_str("      _scPushErr(errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", _ep, ${k_sub_red});\n")
+    b.push_str("      return undefined;\n")
+    b.push_str("    }\n")
+    b.push_str("    const _vPre = budget.nodes;\n")
+    b.push_str("    const _dv = ${v_call};\n")
+    b.push_str("    if (budget.nodes === _vPre && ++budget.nodes > ${MAX_BOUNDARY_NODES}) {\n")
+    b.push_str("      _scPushErr(errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", _ep, ${v_sub_red});\n")
+    b.push_str("      return undefined;\n")
+    b.push_str("    }\n")
+    b.push_str("    if (errs.length === _ek0) ${mb}.push.call(_dec, [_dk, _dv, _i]);\n")
+    b.push_str("  }\n")
+    b.push_str("  if (errs.length > _n0) return undefined;\n")
+    b.push_str("  const _cmp = ${k_cmp};\n")
+    b.push_str("  ${mb}.sort.call(_dec, (x, y) => { const _c = _cmp(x[0], y[0]); return _c !== 0 ? _c : (x[2] - y[2]); });\n")
+    b.push_str("  for (let _i = 1; _i < _dec.length; _i++) {\n")
+    b.push_str("    if (_cmp(_dec[_i - 1][0], _dec[_i][0]) === 0) {\n")
+    b.push_str("      _scPushErr(errs, \"Taut.Boundary.DuplicateKey\", \"Structurally duplicate key in Map wire payload\", path.concat([String(_dec[_i][2])]), ${k_sub_red});\n")
+    b.push_str("    }\n")
+    b.push_str("  }\n")
+    b.push_str("  if (errs.length > _n0) return undefined;\n")
+    b.push_str("  return ${mb}.buildMap(_dec, 0, _dec.length, ${mk_empty}, ${mk_node});\n")
+    b.push_str("}\n")
+    gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+    fn_nm
+}
+
+@inline(never)
+fn sc_ensure_set_dec(
+    mut gen: SchemaCodecGen,
+    env: taut_typecheck.TypeEnv,
+    k_ty: taut_typecheck.TypeId,
+    ty: taut_typecheck.TypeId,
+) -> str {
+    let key = "Set:${sc_ty_key(gen, env, ty)}"
+    let id = sc_key_id(mut gen, key)
+    let fn_nm = "_scDec$$${gen.helper_ns}$$Set$$${id}"
+    if gen.emitted_dec.contains(key) { return fn_nm }
+    gen.emitted_dec.insert(key)
+    let mb = sc_ensure_map_helpers(mut gen)
+    let k_is_sec: bool = gen.pool.kind(k_ty) is taut_typecheck.TypeKind.Secret { .. }
+    let k_sub_red: view str = if k_is_sec { "true" } else { "redacted" }
+    let k_call = sc_emit_decode_call(mut gen, env, k_ty, "_rk", "depth + 1", "budget", "_ep", k_sub_red, "errs")
+    let k_cmp = sc_emit_ord_cmp_rec(env, gen.pool, k_ty, mb, 0u32)
+    let (is_wrap, mk_empty, mk_node, wrap_expr) = wire_set_rep(
+        env, gen.pool, ty, gen.mod_idx,
+        "${mb}.mkMapEmpty", "((_sz, _k, _l, _r) => ${mb}.mkMapNode(_sz, _k, true, _l, _r))",
+        "${mb}.mkMapEmpty", "${mb}.mkMapNode",
+    )
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("function ${fn_nm}(raw, depth, budget, path, redacted, errs) {\n")
+    b.push_str("  if (depth >= ${MAX_BOUNDARY_DEPTH}) {\n")
+    b.push_str("    _scPushErr(errs, \"Taut.Boundary.DepthLimitExceeded\", \"Maximum nesting depth (32) exceeded\", path, redacted);\n")
+    b.push_str("    return undefined;\n")
+    b.push_str("  }\n")
+    b.push_str("  if (++budget.nodes > ${MAX_BOUNDARY_NODES}) {\n")
+    b.push_str("    _scPushErr(errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", path, redacted);\n")
+    b.push_str("    return undefined;\n")
+    b.push_str("  }\n")
+    b.push_str("  if (!${mb}.isArr(raw)) {\n")
+    b.push_str("    _scPushErr(errs, \"Taut.Boundary.TypeMismatch\", \"Expected JSON array for Set\", path, redacted);\n")
+    b.push_str("    return undefined;\n")
+    b.push_str("  }\n")
+    b.push_str("  const _len = raw.length;\n")
+    b.push_str("  if (typeof _len !== \"number\" || !${mb}.isSafeInt(_len) || _len < 0 || _len > ${MAX_BOUNDARY_ARRAY_LEN}) {\n")
+    b.push_str("    _scPushErr(errs, \"Taut.Boundary.ArrayLimitExceeded\", \"Set wire array length exceeds 1000000 limit\", path, redacted);\n")
+    b.push_str("    return undefined;\n")
+    b.push_str("  }\n")
+    b.push_str("  if (budget.nodes + _len > ${MAX_BOUNDARY_NODES}) {\n")
+    b.push_str("    _scPushErr(errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", path, redacted);\n")
+    b.push_str("    return undefined;\n")
+    b.push_str("  }\n")
+    b.push_str("  const _n0 = errs.length;\n")
+    b.push_str("  const _dec = [];\n")
+    b.push_str("  for (let _i = 0; _i < _len; _i++) {\n")
+    b.push_str("    const _ep = path.concat([String(_i)]);\n")
+    b.push_str("    if (!${mb}.hasOwn(raw, _i)) {\n")
+    b.push_str("      _scPushErr(errs, \"Taut.Boundary.SparseArray\", \"Sparse array hole at index \" + _i, _ep, ${k_sub_red});\n")
+    b.push_str("      continue;\n")
+    b.push_str("    }\n")
+    b.push_str("    const _rk = raw[_i];\n")
+    b.push_str("    const _ek0 = errs.length;\n")
+    b.push_str("    const _kPre = budget.nodes;\n")
+    b.push_str("    const _dk = ${k_call};\n")
+    b.push_str("    if (budget.nodes === _kPre && ++budget.nodes > ${MAX_BOUNDARY_NODES}) {\n")
+    b.push_str("      _scPushErr(errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", _ep, ${k_sub_red});\n")
+    b.push_str("      return undefined;\n")
+    b.push_str("    }\n")
+    b.push_str("    if (errs.length === _ek0) ${mb}.push.call(_dec, [_dk, _i]);\n")
+    b.push_str("  }\n")
+    b.push_str("  if (errs.length > _n0) return undefined;\n")
+    b.push_str("  const _cmp = ${k_cmp};\n")
+    b.push_str("  ${mb}.sort.call(_dec, (x, y) => { const _c = _cmp(x[0], y[0]); return _c !== 0 ? _c : (x[1] - y[1]); });\n")
+    b.push_str("  const _keys = [];\n")
+    b.push_str("  for (let _i = 0; _i < _dec.length; _i++) {\n")
+    b.push_str("    if (_i > 0 && _cmp(_dec[_i - 1][0], _dec[_i][0]) === 0) {\n")
+    b.push_str("      _scPushErr(errs, \"Taut.Boundary.DuplicateKey\", \"Structurally duplicate key in Set wire payload\", path.concat([String(_dec[_i][1])]), ${k_sub_red});\n")
+    b.push_str("      continue;\n")
+    b.push_str("    }\n")
+    b.push_str("    ${mb}.push.call(_keys, _dec[_i][0]);\n")
+    b.push_str("  }\n")
+    b.push_str("  if (errs.length > _n0) return undefined;\n")
+    b.push_str("  const _tr = ${mb}.buildSet(_keys, 0, _keys.length, ${mk_empty}, ${mk_node});\n")
+    if is_wrap {
+        b.push_str("  return (${wrap_expr})(_tr);\n")
+    } else {
+        b.push_str("  return _tr;\n")
+    }
+    b.push_str("}\n")
+    gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+    fn_nm
+}
+
+@inline(never)
+fn sc_ensure_map_enc(
+    mut gen: SchemaCodecGen,
+    env: taut_typecheck.TypeEnv,
+    k_ty: taut_typecheck.TypeId,
+    v_ty: taut_typecheck.TypeId,
+    ty: taut_typecheck.TypeId,
+) -> str {
+    let key = "Map:${sc_ty_key(gen, env, ty)}"
+    let id = sc_key_id(mut gen, key)
+    let fn_nm = "_scEnc$$${gen.helper_ns}$$Map$$${id}"
+    if gen.emitted_enc.contains(key) { return fn_nm }
+    gen.emitted_enc.insert(key)
+    let mb = sc_ensure_map_helpers(mut gen)
+    let k_enc = sc_emit_encode_call(mut gen, env, k_ty, "_pair[0]", "_ep.concat([\"0\"])")
+    let v_enc = sc_emit_encode_call(mut gen, env, v_ty, "_pair[1]", "_ep.concat([\"1\"])")
+    let k_cmp = sc_emit_ord_cmp_rec(env, gen.pool, k_ty, mb, 0u32)
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("function ${fn_nm}(val, path) {\n")
+    b.push_str("  const _mr = ${mb}.mapEntries(val);\n")
+    b.push_str("  if (!_mr.ok) throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Expected Map for wire encoding\", path);\n")
+    b.push_str("  const _entries = _mr.entries;\n")
+    b.push_str("  if (_mr.isNative) {\n")
+    b.push_str("    const _cmp = ${k_cmp};\n")
+    b.push_str("    ${mb}.sort.call(_entries, (x, y) => _cmp(x[0], y[0]));\n")
+    b.push_str("    for (let _i = 1; _i < _entries.length; _i++) {\n")
+    b.push_str("      if (_cmp(_entries[_i - 1][0], _entries[_i][0]) === 0) throw _scEncFail(\"Taut.Boundary.DuplicateKey\", \"Structurally duplicate key in Map encoding\", path.concat([String(_i)]));\n")
+    b.push_str("    }\n")
+    b.push_str("  }\n")
+    b.push_str("  const _out = [];\n")
+    b.push_str("  for (let _i = 0, _n = _entries.length; _i < _n; _i++) {\n")
+    b.push_str("    const _ep = path.concat([String(_i)]);\n")
+    b.push_str("    const _pair = _entries[_i];\n")
+    b.push_str("    ${mb}.push.call(_out, ${mb}.freeze([${k_enc}, ${v_enc}]));\n")
+    b.push_str("  }\n")
+    b.push_str("  return ${mb}.freeze(_out);\n")
+    b.push_str("}\n")
+    gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+    fn_nm
+}
+
+@inline(never)
+fn sc_ensure_set_enc(
+    mut gen: SchemaCodecGen,
+    env: taut_typecheck.TypeEnv,
+    k_ty: taut_typecheck.TypeId,
+    ty: taut_typecheck.TypeId,
+) -> str {
+    let key = "Set:${sc_ty_key(gen, env, ty)}"
+    let id = sc_key_id(mut gen, key)
+    let fn_nm = "_scEnc$$${gen.helper_ns}$$Set$$${id}"
+    if gen.emitted_enc.contains(key) { return fn_nm }
+    gen.emitted_enc.insert(key)
+    let mb = sc_ensure_map_helpers(mut gen)
+    let k_enc = sc_emit_encode_call(mut gen, env, k_ty, "_keys[_i]", "path.concat([String(_i)])")
+    let k_cmp = sc_emit_ord_cmp_rec(env, gen.pool, k_ty, mb, 0u32)
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("function ${fn_nm}(val, path) {\n")
+    b.push_str("  const _sr = ${mb}.setKeys(val);\n")
+    b.push_str("  if (!_sr.ok) throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Expected Set for wire encoding\", path);\n")
+    b.push_str("  const _keys = _sr.keys;\n")
+    b.push_str("  if (_sr.isNative) {\n")
+    b.push_str("    const _cmp = ${k_cmp};\n")
+    b.push_str("    ${mb}.sort.call(_keys, _cmp);\n")
+    b.push_str("    for (let _i = 1; _i < _keys.length; _i++) {\n")
+    b.push_str("      if (_cmp(_keys[_i - 1], _keys[_i]) === 0) throw _scEncFail(\"Taut.Boundary.DuplicateKey\", \"Structurally duplicate key in Set encoding\", path.concat([String(_i)]));\n")
+    b.push_str("    }\n")
+    b.push_str("  }\n")
+    b.push_str("  const _out = [];\n")
+    b.push_str("  for (let _i = 0, _n = _keys.length; _i < _n; _i++) {\n")
+    b.push_str("    ${mb}.push.call(_out, ${k_enc});\n")
+    b.push_str("  }\n")
+    b.push_str("  return ${mb}.freeze(_out);\n")
+    b.push_str("}\n")
+    gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+    fn_nm
+}
+
+// ============================================================================
 // Wire Encoder Emission (`StandardWire` only — `ConfigDecodeOnly` forbids encode!)
 // ============================================================================
 
@@ -1211,6 +1719,20 @@ fn sc_emit_encode_call(
 ) -> str {
     if ty.raw == taut_typecheck.NO_TYPE {
         return "null"
+    }
+    match wire_map_type_args(gen.pool, ty) {
+        Option.Some((k_ty, v_ty)) => {
+            let fn_nm = sc_ensure_map_enc(mut gen, env, k_ty, v_ty, ty)
+            return "${fn_nm}(${val_js}, ${path_js})"
+        },
+        Option.None => {},
+    }
+    match wire_set_type_arg(gen.pool, ty) {
+        Option.Some(k_ty) => {
+            let fn_nm = sc_ensure_set_enc(mut gen, env, k_ty, ty)
+            return "${fn_nm}(${val_js}, ${path_js})"
+        },
+        Option.None => {},
     }
     match gen.pool.kind(ty) {
         taut_typecheck.TypeKind.Int => "_scEncInt(${val_js}, ${path_js})",
@@ -2316,4 +2838,43 @@ test "schema_codec_h4_nominal_invariants_m2_opaque_and_lows" {
     assert em_big.eligible
     assert em_big.descriptor_expr_js.contains("_scDecBigInt(raw, null, null, \"UnboundedBig\"")
     assert !em_big.descriptor_expr_js.contains("9007199254740991n")
+}
+
+test "schema_codec_map_set_wire_and_zero_byte_overhead" {
+    let env = taut_typecheck.TypeEnv.new()
+    let map_def = env.pool.register_def("Core.Map.Map")
+    let set_def = env.pool.register_def("Core.Set.Set")
+    let map_ty = env.pool.mk_adt(map_def, [taut_typecheck.TY_TEXT, taut_typecheck.TY_INT], false)
+    let set_ty = env.pool.mk_struct(set_def, [taut_typecheck.TY_INT])
+
+    // 1. Eligible Map(Text, Int) & Set(Int) emit sorted wire codecs with zero Object.create(null) / new Array(
+    let em_map = emit_wire_schema_descriptor(env, map_ty, "mw1")
+    assert em_map.eligible
+    assert em_map.helpers_js.contains("_scMb$$mw1")
+    assert em_map.helpers_js.contains("_scDec$$mw1$$Map$$")
+    assert em_map.helpers_js.contains("_scEnc$$mw1$$Map$$")
+    assert em_map.helpers_js.contains("Taut.Boundary.DuplicateKey")
+    assert !em_map.full_module_js.contains("Object.create(null)")
+    assert !em_map.full_module_js.contains("new Array(")
+
+    let em_set = emit_wire_schema_descriptor(env, set_ty, "sw1")
+    assert em_set.eligible
+    assert em_set.helpers_js.contains("_scMb$$sw1")
+    assert em_set.helpers_js.contains("_scDec$$sw1$$Set$$")
+    assert em_set.helpers_js.contains("_scEnc$$sw1$$Set$$")
+    assert !em_set.full_module_js.contains("Object.create(null)")
+    assert !em_set.full_module_js.contains("new Array(")
+
+    // 2. Secret inside Map/Set is rejected in StandardWire
+    let sec_text = env.pool.mk_secret(taut_typecheck.TY_TEXT)
+    let map_sec = env.pool.mk_adt(map_def, [taut_typecheck.TY_TEXT, sec_text], false)
+    let em_sec = emit_wire_schema_descriptor(env, map_sec, "mw2")
+    assert !em_sec.eligible
+    assert em_sec.error_code == "SecretInSchema"
+
+    // 3. 0 B overhead: non-Map/Set schema emits ZERO _scMb helpers!
+    let em_int = emit_wire_schema_descriptor(env, taut_typecheck.TY_INT, "iw1")
+    assert em_int.eligible
+    assert !em_int.full_module_js.contains("_scMb")
+    assert !em_int.full_module_js.contains("_MapProto")
 }
