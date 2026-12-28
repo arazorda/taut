@@ -680,6 +680,163 @@ function main(): void {
       `7/corrupt expected clean recovery 11 hits / 1 miss, got ${jRec.cache_hits}/${jRec.cache_misses}`,
     );
 
+    // 8. Adversarial soundness regressions (warm verify MUST ALWAYS match cold --ci!):
+    //    8a. Cross-module contracted `pub fn` with weak `ensures r >= x`: caller claiming `r == x + 10`
+    //        MUST be Refuted on cold, warm, AND `--ci` (modular summary, NEVER peeking into body!).
+    //        Meanwhile a caller relying ONLY on `r >= x` stays Proved and warm-hits across body edit `x + 10 -> x + 5`!
+    {
+      const advA = writeProj(join(work, "adv_weak_contract"), {
+        "src/Adv/A.tt": `module Adv.A
+level L3
+realm shared
+pub fn f(x: Int) -> Int
+  requires x >= 0
+  requires x < 100
+  ensures match outcome { Ok(r) => r >= x, Fail(_) => false }
+= x + 10
+`,
+        "src/Adv/B.tt": `module Adv.B
+level L3
+realm shared
+import Adv.A
+pub fn g_strong_claim(x: Int) -> Int
+  requires x >= 0
+  requires x < 100
+  ensures match outcome { Ok(r) => r == x + 10, Fail(_) => false }
+= A.f(x: x)
+pub fn g_modular(x: Int) -> Int
+  requires x >= 0
+  requires x < 100
+  ensures match outcome { Ok(r) => r >= x, Fail(_) => false }
+= A.f(x: x)
+`,
+      });
+      const advCache = join(work, "adv_weak_cache");
+      const rColdW = runBin(binPath, ["verify", "--cache-dir", advCache, "--json", advA]);
+      const jColdW = parseJson<ProjectVerifyJson>(rColdW, "8a/cold");
+      check(rColdW.status !== 0 && !jColdW.allProved, "8a/cold weak callee cannot prove r == x + 10");
+      check(findFn(jColdW, "Adv.B", "g_strong_claim")?.status === "Refuted", "8a/cold g_strong_claim must be Refuted");
+      check(findFn(jColdW, "Adv.B", "g_modular")?.status === "Proved", "8a/cold g_modular must be Proved");
+
+      // Now test sound modular caller alone: cold -> edit body x+10 -> x+5 -> warm hits B (1 hit, 1 miss) and matches --ci!
+      const advMod = writeProj(join(work, "adv_mod_ok"), {
+        "src/Adv/A.tt": `module Adv.A
+level L3
+realm shared
+pub fn f(x: Int) -> Int
+  requires x >= 0
+  requires x < 100
+  ensures match outcome { Ok(r) => r >= x, Fail(_) => false }
+= x + 10
+`,
+        "src/Adv/B.tt": `module Adv.B
+level L3
+realm shared
+import Adv.A
+pub fn g_modular(x: Int) -> Int
+  requires x >= 0
+  requires x < 100
+  ensures match outcome { Ok(r) => r >= x, Fail(_) => false }
+= A.f(x: x)
+`,
+      });
+      const modCache = join(work, "adv_mod_cache");
+      const m1 = parseJson<ProjectVerifyJson>(runBin(binPath, ["verify", "--cache-dir", modCache, "--json", advMod]), "8a/mod-cold");
+      check(m1.allProved && m1.cache_hits === 0 && m1.cache_misses === 2, "8a/mod cold 0/2");
+      writeProj(advMod, {
+        "src/Adv/A.tt": `module Adv.A
+level L3
+realm shared
+pub fn f(x: Int) -> Int
+  requires x >= 0
+  requires x < 100
+  ensures match outcome { Ok(r) => r >= x, Fail(_) => false }
+= x + 5
+`,
+      });
+      const m2 = parseJson<ProjectVerifyJson>(runBin(binPath, ["verify", "--cache-dir", modCache, "--json", advMod]), "8a/mod-warm");
+      const mCi = parseJson<ProjectVerifyJson>(runBin(binPath, ["verify", "--ci", "--cache-dir", modCache, "--json", advMod]), "8a/mod-ci");
+      check(m2.allProved && m2.cache_hits === 1 && m2.cache_misses === 1, `8a/mod expected 1 hit / 1 miss, got ${m2.cache_hits}/${m2.cache_misses}`);
+      check(mCi.allProved === m2.allProved, "8a/mod warm must match --ci");
+    }
+
+    //    8b. Private helper transitively called by `pub spec fn` OR uncontracted `pub fn`:
+    //        editing private helper body MUST invalidate downstream caller so warm == --ci (`Refuted`)!
+    {
+      const advPriv = writeProj(join(work, "adv_priv_spec"), {
+        "src/Priv/A.tt": `module Priv.A
+level L3
+realm shared
+fn priv_inner(x: Int) -> Int
+  requires x >= 0
+  requires x < 1000
+= x + 2
+fn priv_bonus(x: Int) -> Int
+  requires x >= 0
+  requires x < 1000
+= priv_inner(x: x)
+pub spec fn bonus(x: Int) -> Int
+  requires x >= 0
+  requires x < 1000
+= priv_bonus(x: x)
+pub fn pub_step(x: Int) -> Int
+  requires x >= 0
+  requires x < 1000
+= priv_inner(x: x)
+`,
+        "src/Priv/B.tt": `module Priv.B
+level L3
+realm shared
+import Priv.A
+pub fn check_bonus(x: Int) -> Int
+  requires x >= 0
+  requires x < 100
+  ensures match outcome { Ok(r) => r == A.bonus(x: x), Fail(_) => false }
+= x + 2
+pub fn check_step(x: Int) -> Int
+  requires x >= 0
+  requires x < 100
+  ensures match outcome { Ok(r) => r == x + 2, Fail(_) => false }
+= A.pub_step(x: x)
+`,
+      });
+      const privCache = join(work, "adv_priv_cache");
+      const p1 = parseJson<ProjectVerifyJson>(runBin(binPath, ["verify", "--cache-dir", privCache, "--json", advPriv]), "8b/cold");
+      check(p1.allProved && p1.cache_hits === 0 && p1.cache_misses === 2, "8b/cold must prove 0/2");
+      // Edit `priv_inner` body `x + 2 -> x + 5` (2 hops behind `pub spec fn bonus` & 1 hop behind uncontracted `pub_step`)!
+      writeProj(advPriv, {
+        "src/Priv/A.tt": `module Priv.A
+level L3
+realm shared
+fn priv_inner(x: Int) -> Int
+  requires x >= 0
+  requires x < 1000
+= x + 5
+fn priv_bonus(x: Int) -> Int
+  requires x >= 0
+  requires x < 1000
+= priv_inner(x: x)
+pub spec fn bonus(x: Int) -> Int
+  requires x >= 0
+  requires x < 1000
+= priv_bonus(x: x)
+pub fn pub_step(x: Int) -> Int
+  requires x >= 0
+  requires x < 1000
+= priv_inner(x: x)
+`,
+      });
+      const rP2 = runBin(binPath, ["verify", "--cache-dir", privCache, "--json", advPriv]);
+      const jP2 = parseJson<ProjectVerifyJson>(rP2, "8b/warm-after-priv-edit");
+      const rPCi = runBin(binPath, ["verify", "--ci", "--cache-dir", privCache, "--json", advPriv]);
+      const jPCi = parseJson<ProjectVerifyJson>(rPCi, "8b/ci-after-priv-edit");
+      check(rP2.status !== 0 && !jP2.allProved, `8b/warm must NOT stale-hit after transitive private helper edit: ${rP2.stdout}`);
+      check(jP2.cache_hits === 0 && jP2.cache_misses === 2, `8b/warm expected 0 hits / 2 misses, got ${jP2.cache_hits}/${jP2.cache_misses}`);
+      check(findFn(jP2, "Priv.B", "check_bonus")?.status === "Refuted", "8b/warm check_bonus must be Refuted");
+      check(findFn(jP2, "Priv.B", "check_step")?.status === "Refuted", "8b/warm check_step must be Refuted");
+      check(rPCi.status !== 0 && !jPCi.allProved, "8b/ci must also be Refuted");
+    }
+
     const zombies = countZombieZ3();
     check(zombies === 0, `Detected ${zombies} lingering zombie z3 process(es)`);
 

@@ -993,19 +993,346 @@ fn ast_fn_has_attr(ast: taut_syntax.Ast, fd: taut_syntax.FnDecl, name: view str)
     false
 }
 
+fn ast_ty_has_var(ast: taut_syntax.Ast, ty_id: u32, depth: u32) -> bool {
+    if ty_id == taut_syntax.NO_ID || ty_id.to_u64() >= ast.types.len() || depth > 32u32 {
+        return false
+    }
+    match ast.types[ty_id.to_u64()].kind {
+        taut_syntax.TypeKind.Var { .. } => true,
+        taut_syntax.TypeKind.Named { args, .. } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                let ta = ast.type_args[(args.start + i).to_u64()]
+                if !ta.is_int && ast_ty_has_var(ast, ta.ty, depth + 1u32) {
+                    return true
+                }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if ast_ty_has_var(ast, ast.id_pool[(elems.start + i).to_u64()], depth + 1u32) {
+                    return true
+                }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                let f = ast.field_decls[(fields.start + i).to_u64()]
+                if ast_ty_has_var(ast, f.ty, depth + 1u32) {
+                    return true
+                }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_syntax.TypeKind.FnTy { params, ret, .. } => {
+            let i: u32 = 0u32
+            while i < params.len {
+                if ast_ty_has_var(ast, ast.id_pool[(params.start + i).to_u64()], depth + 1u32) {
+                    return true
+                }
+                i = i + 1u32
+            }
+            ast_ty_has_var(ast, ret, depth + 1u32)
+        }
+    }
+}
+
+fn ast_fn_is_generic(ast: taut_syntax.Ast, fd: taut_syntax.FnDecl) -> bool {
+    if fd.where_bounds.len > 0u32 {
+        return true
+    }
+    let pi: u32 = 0u32
+    while pi < fd.params.len {
+        let p = ast.fn_params[(fd.params.start + pi).to_u64()]
+        if ast_ty_has_var(ast, p.ty, 0u32) {
+            return true
+        }
+        pi = pi + 1u32
+    }
+    ast_ty_has_var(ast, fd.ret_type, 0u32)
+}
+
+fn collect_expr_local_refs(ast: taut_syntax.Ast, expr_id: u32, depth: u32, mut refs: std.Set<str>) {
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 64u32 {
+        return
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => {
+            let _ = refs.insert(ast.idents[name.to_u64()].name.clone())
+        }
+        taut_syntax.ExprKind.PathExpr { path } => {
+            let p = ast.paths[path.to_u64()]
+            if p.segs.len > 0u32 {
+                let first = ast.idents[p.segs.start.to_u64()].name
+                let _ = refs.insert(first.clone())
+                let last = ast.idents[(p.segs.start + p.segs.len - 1u32).to_u64()].name
+                let _ = refs.insert(last.clone())
+            }
+        }
+        taut_syntax.ExprKind.Paren { inner } => collect_expr_local_refs(ast, inner, depth + 1u32, mut refs),
+        taut_syntax.ExprKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                collect_expr_local_refs(ast, ast.id_pool[(elems.start + i).to_u64()], depth + 1u32, mut refs)
+                i = i + 1u32
+            }
+        }
+        taut_syntax.ExprKind.Array { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                collect_expr_local_refs(ast, ast.id_pool[(elems.start + i).to_u64()], depth + 1u32, mut refs)
+                i = i + 1u32
+            }
+        }
+        taut_syntax.ExprKind.RecordLit { spread, fields } => {
+            collect_expr_local_refs(ast, spread, depth + 1u32, mut refs)
+            let i: u32 = 0u32
+            while i < fields.len {
+                let fi = ast.field_inits[(fields.start + i).to_u64()]
+                collect_expr_local_refs(ast, fi.value, depth + 1u32, mut refs)
+                i = i + 1u32
+            }
+        }
+        taut_syntax.ExprKind.StructLit { spread, fields, .. } => {
+            collect_expr_local_refs(ast, spread, depth + 1u32, mut refs)
+            let i: u32 = 0u32
+            while i < fields.len {
+                let fi = ast.field_inits[(fields.start + i).to_u64()]
+                collect_expr_local_refs(ast, fi.value, depth + 1u32, mut refs)
+                i = i + 1u32
+            }
+        }
+        taut_syntax.ExprKind.Unary { operand, .. } => collect_expr_local_refs(ast, operand, depth + 1u32, mut refs),
+        taut_syntax.ExprKind.Binary { left, right, .. } => {
+            collect_expr_local_refs(ast, left, depth + 1u32, mut refs)
+            collect_expr_local_refs(ast, right, depth + 1u32, mut refs)
+        }
+        taut_syntax.ExprKind.Pipe { left, right } => {
+            collect_expr_local_refs(ast, left, depth + 1u32, mut refs)
+            collect_expr_local_refs(ast, right, depth + 1u32, mut refs)
+        }
+        taut_syntax.ExprKind.Field { target, field } => {
+            collect_expr_local_refs(ast, target, depth + 1u32, mut refs)
+            let _ = refs.insert(ast.idents[field.to_u64()].name.clone())
+        }
+        taut_syntax.ExprKind.TupleIndex { target, .. } => collect_expr_local_refs(ast, target, depth + 1u32, mut refs),
+        taut_syntax.ExprKind.Index { target, index } => {
+            collect_expr_local_refs(ast, target, depth + 1u32, mut refs)
+            collect_expr_local_refs(ast, index, depth + 1u32, mut refs)
+        }
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            collect_expr_local_refs(ast, callee, depth + 1u32, mut refs)
+            let i: u32 = 0u32
+            while i < args.len {
+                let a = ast.call_args[(args.start + i).to_u64()]
+                collect_expr_local_refs(ast, a.value, depth + 1u32, mut refs)
+                i = i + 1u32
+            }
+            collect_expr_local_refs(ast, trailing_block, depth + 1u32, mut refs)
+        }
+        taut_syntax.ExprKind.Await { target } => collect_expr_local_refs(ast, target, depth + 1u32, mut refs),
+        taut_syntax.ExprKind.TryProp { target } => collect_expr_local_refs(ast, target, depth + 1u32, mut refs),
+        taut_syntax.ExprKind.Fail { error } => collect_expr_local_refs(ast, error, depth + 1u32, mut refs),
+        taut_syntax.ExprKind.Assume { body, .. } => collect_expr_local_refs(ast, body, depth + 1u32, mut refs),
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let i: u32 = 0u32
+            while i < stmts.len {
+                match ast.stmts[(stmts.start + i).to_u64()].kind {
+                    taut_syntax.StmtKind.Let { value, .. } => collect_expr_local_refs(ast, value, depth + 1u32, mut refs),
+                    taut_syntax.StmtKind.Expr { expr } => collect_expr_local_refs(ast, expr, depth + 1u32, mut refs),
+                }
+                i = i + 1u32
+            }
+            collect_expr_local_refs(ast, tail, depth + 1u32, mut refs)
+        }
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            collect_expr_local_refs(ast, cond, depth + 1u32, mut refs)
+            collect_expr_local_refs(ast, then_blk, depth + 1u32, mut refs)
+            collect_expr_local_refs(ast, else_expr, depth + 1u32, mut refs)
+        }
+        taut_syntax.ExprKind.Match { scrutinee, arms } => {
+            collect_expr_local_refs(ast, scrutinee, depth + 1u32, mut refs)
+            let i: u32 = 0u32
+            while i < arms.len {
+                let arm = ast.match_arms[(arms.start + i).to_u64()]
+                collect_expr_local_refs(ast, arm.body, depth + 1u32, mut refs)
+                i = i + 1u32
+            }
+        }
+        taut_syntax.ExprKind.For { iter, key, body, .. } => {
+            collect_expr_local_refs(ast, iter, depth + 1u32, mut refs)
+            collect_expr_local_refs(ast, key, depth + 1u32, mut refs)
+            collect_expr_local_refs(ast, body, depth + 1u32, mut refs)
+        }
+        taut_syntax.ExprKind.TryCatch { body, arms } => {
+            collect_expr_local_refs(ast, body, depth + 1u32, mut refs)
+            let i: u32 = 0u32
+            while i < arms.len {
+                let arm = ast.match_arms[(arms.start + i).to_u64()]
+                collect_expr_local_refs(ast, arm.body, depth + 1u32, mut refs)
+                i = i + 1u32
+            }
+        }
+        taut_syntax.ExprKind.Lambda { body, .. } => collect_expr_local_refs(ast, body, depth + 1u32, mut refs),
+        _ => {}
+    }
+}
+
 /// Phase 6A FP#7: Canonical BLAKE3 hash of every declaration in `ast` whose body or
 /// invariant can affect downstream callers' VCs (`SPEC_V3_4_DRAFT.md` §E.1):
 ///   - `spec fn`, `proof fn`, `proof law` (full signature, contracts, `decreases`, and body)
 ///   - `domain`, `struct`, `opaque` declarations (types, ranges, and invariant bodies)
 ///   - `assume` declarations (signature, contracts, and body)
 ///   - `pub let` constant values
-///   - pure uncontracted `pub fn` bodies (`ens_clauses.len == 0`, since `vcgen` may inline them)
+///   - pure uncontracted or generic `pub fn` bodies (since `vcgen` may inline them cross-module)
+///   - ALL local `fn` and `let` declarations (including private helpers!) transitively referenced
+///     by any of the above OR by any `pub fn`'s `requires`/`ensures` clauses!
 ///
-/// Crucially EXCLUDES bodies of contracted regular `pub fn`s (`ens_clauses.len > 0`) and
-/// private non-spec helper functions so body-only refactors do NOT invalidate downstream modules!
+/// Crucially EXCLUDES bodies of contracted non-generic `pub fn`s (summarized modularly via `ensures`
+/// in `vcgen`) and private helpers called ONLY from those bodies, so body-only refactors do NOT
+/// invalidate downstream modules!
 pub fn compute_fp_spec_invariants(ast: taut_syntax.Ast) -> [u8; 32] {
+    // Pass 1: seed reachable local symbol names from all interface-inlinable roots and pub contracts.
+    let refs: std.Set<str> = std.Set.new()
+    let di0: u64 = 0u64
+    while di0 < ast.decls.len() {
+        match ast.decls[di0] {
+            taut_syntax.TopDecl.Domain(d) => {
+                if d.has_range {
+                    collect_expr_local_refs(ast, d.range_min, 0u32, mut refs)
+                    collect_expr_local_refs(ast, d.range_max, 0u32, mut refs)
+                }
+                let ii: u32 = 0u32
+                while ii < d.invariants.len {
+                    collect_expr_local_refs(ast, ast.id_pool[(d.invariants.start + ii).to_u64()], 0u32, mut refs)
+                    ii = ii + 1u32
+                }
+            }
+            taut_syntax.TopDecl.Opaque(op) => {
+                let ii: u32 = 0u32
+                while ii < op.invariants.len {
+                    collect_expr_local_refs(ast, ast.id_pool[(op.invariants.start + ii).to_u64()], 0u32, mut refs)
+                    ii = ii + 1u32
+                }
+            }
+            taut_syntax.TopDecl.Struct(s) => {
+                let ii: u32 = 0u32
+                while ii < s.invariants.len {
+                    collect_expr_local_refs(ast, ast.id_pool[(s.invariants.start + ii).to_u64()], 0u32, mut refs)
+                    ii = ii + 1u32
+                }
+            }
+            taut_syntax.TopDecl.Assume(a) => {
+                let ri: u32 = 0u32
+                while ri < a.req_clauses.len {
+                    collect_expr_local_refs(ast, ast.id_pool[(a.req_clauses.start + ri).to_u64()], 0u32, mut refs)
+                    ri = ri + 1u32
+                }
+                let ei: u32 = 0u32
+                while ei < a.ens_clauses.len {
+                    collect_expr_local_refs(ast, ast.id_pool[(a.ens_clauses.start + ei).to_u64()], 0u32, mut refs)
+                    ei = ei + 1u32
+                }
+                collect_expr_local_refs(ast, a.body, 0u32, mut refs)
+            }
+            taut_syntax.TopDecl.Let(ld) => {
+                if ld.is_pub {
+                    collect_expr_local_refs(ast, ld.value, 0u32, mut refs)
+                }
+            }
+            taut_syntax.TopDecl.Fn(fd) => {
+                let is_spec_or_proof: bool = match fd.modifier {
+                    taut_syntax.FnModifier.Spec
+                    | taut_syntax.FnModifier.Proof
+                    | taut_syntax.FnModifier.ProofLaw => true,
+                    _ => false,
+                }
+                let is_inlinable_pub: bool = (fd.is_pub || fd.is_export)
+                    && (fd.modifier is taut_syntax.FnModifier.Fn)
+                    && fd.uses.len == 0u32
+                    && fd.fails.len == 0u32
+                    && (fd.ens_clauses.len == 0u32 || ast_fn_is_generic(ast, fd) || ast_fn_has_attr(ast, fd, "transparent"))
+                if is_spec_or_proof || is_inlinable_pub || fd.is_pub || fd.is_export {
+                    let ri: u32 = 0u32
+                    while ri < fd.req_clauses.len {
+                        collect_expr_local_refs(ast, ast.id_pool[(fd.req_clauses.start + ri).to_u64()], 0u32, mut refs)
+                        ri = ri + 1u32
+                    }
+                    let ei: u32 = 0u32
+                    while ei < fd.ens_clauses.len {
+                        collect_expr_local_refs(ast, ast.id_pool[(fd.ens_clauses.start + ei).to_u64()], 0u32, mut refs)
+                        ei = ei + 1u32
+                    }
+                }
+                if is_spec_or_proof || is_inlinable_pub {
+                    collect_expr_local_refs(ast, fd.decreases, 0u32, mut refs)
+                    collect_expr_local_refs(ast, fd.body, 0u32, mut refs)
+                }
+            }
+            _ => {}
+        }
+        di0 = di0 + 1u64
+    }
+
+    // Pass 2: fixed-point transitive closure over local `fn` and `let` helpers reachable from `refs`.
+    let included_decl: Vec<bool> = Vec.with_capacity(ast.decls.len())
+    let id_init: u64 = 0u64
+    while id_init < ast.decls.len() {
+        included_decl.push(false)
+        id_init = id_init + 1u64
+    }
+    let changed: bool = true
+    let guard: u64 = 0u64
+    while changed && guard <= ast.decls.len() + 2u64 {
+        changed = false
+        guard = guard + 1u64
+        let di1: u64 = 0u64
+        while di1 < ast.decls.len() {
+            if !included_decl[di1] {
+                match ast.decls[di1] {
+                    taut_syntax.TopDecl.Fn(fd) => {
+                        let fname = ast.idents[fd.name.to_u64()].name
+                        if refs.contains(fname.clone()) {
+                            included_decl[di1] = true
+                            changed = true
+                            let ri: u32 = 0u32
+                            while ri < fd.req_clauses.len {
+                                collect_expr_local_refs(ast, ast.id_pool[(fd.req_clauses.start + ri).to_u64()], 0u32, mut refs)
+                                ri = ri + 1u32
+                            }
+                            let ei: u32 = 0u32
+                            while ei < fd.ens_clauses.len {
+                                collect_expr_local_refs(ast, ast.id_pool[(fd.ens_clauses.start + ei).to_u64()], 0u32, mut refs)
+                                ei = ei + 1u32
+                            }
+                            collect_expr_local_refs(ast, fd.decreases, 0u32, mut refs)
+                            collect_expr_local_refs(ast, fd.body, 0u32, mut refs)
+                        }
+                    }
+                    taut_syntax.TopDecl.Let(ld) => {
+                        let lname = ast.idents[ld.name.to_u64()].name
+                        if refs.contains(lname.clone()) {
+                            included_decl[di1] = true
+                            changed = true
+                            collect_expr_local_refs(ast, ld.value, 0u32, mut refs)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            di1 = di1 + 1u64
+        }
+    }
+
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
-    out.push_str("SI1:")
+    out.push_str("SI2:")
     push_lp_str(mut out, ast.path_str(ast.header.name))
     push_lp_str(mut out, ast.header.level.as_str())
     out.push_byte(if ast.header.has_realm { 1u8 } else { 0u8 })
@@ -1103,8 +1430,8 @@ pub fn compute_fp_spec_invariants(ast: taut_syntax.Ast) -> [u8; 32] {
                 push_canon_expr(mut out, ast, a.body, 0u32)
             }
             taut_syntax.TopDecl.Let(ld) => {
-                if ld.is_pub {
-                    out.push_str("PLET")
+                if ld.is_pub || included_decl[di] {
+                    out.push_str(if ld.is_pub { "PLET" } else { "RLET" })
                     push_lp_str(mut out, ast.idents[ld.name.to_u64()].name)
                     push_canon_ty(mut out, ast, ld.ty, 0u32)
                     push_canon_expr(mut out, ast, ld.value, 0u32)
@@ -1117,13 +1444,13 @@ pub fn compute_fp_spec_invariants(ast: taut_syntax.Ast) -> [u8; 32] {
                     | taut_syntax.FnModifier.ProofLaw => true,
                     _ => false,
                 }
-                let is_uncontracted_pure_pub: bool = (fd.is_pub || fd.is_export)
+                let is_inlinable_pub: bool = (fd.is_pub || fd.is_export)
                     && (fd.modifier is taut_syntax.FnModifier.Fn)
-                    && fd.ens_clauses.len == 0u32
                     && fd.uses.len == 0u32
                     && fd.fails.len == 0u32
-                if is_spec_or_proof || is_uncontracted_pure_pub {
-                    out.push_str(if is_spec_or_proof { "SFN" } else { "UPFN" })
+                    && (fd.ens_clauses.len == 0u32 || ast_fn_is_generic(ast, fd) || ast_fn_has_attr(ast, fd, "transparent"))
+                if is_spec_or_proof || is_inlinable_pub || included_decl[di] {
+                    out.push_str(if is_spec_or_proof { "SFN" } else if is_inlinable_pub { "UPFN" } else { "RFN" })
                     push_fn_sig_canon(mut out, ast, fd)
                     if fd.decreases != taut_syntax.NO_ID {
                         out.push_str("DEC")
