@@ -3037,6 +3037,21 @@ fn Interp.eval_ctor_for_ty(
             return .Some(rt.vp.mk_variant_tuple("Core.Outcome", 0u32, tag_name, arg_vals.view_of()))
         }
     }
+    let opt_leaf: view str = def_name_leaf(tag_name)
+    if (opt_leaf == "None" || opt_leaf == "Some") && !is_record {
+        let is_opt_eff: bool = eff_ty.raw != taut_typecheck.NO_TYPE && match rt.env.pool.kind(eff_ty) {
+            taut_typecheck.TypeKind.Adt { def, .. } => taut_typecheck.is_core_option_def(rt.env, def),
+            _ => false,
+        }
+        if is_opt_eff || (rt.lookup_ctor_owner_for_ty(mod_idx, tag_name, eff_ty) is .None) {
+            if opt_leaf == "None" && arg_vals.len() == 0u64 {
+                return .Some(mk_opt_none(mut rt.vp))
+            }
+            if opt_leaf == "Some" && arg_vals.len() == 1u64 {
+                return .Some(mk_opt_some(mut rt.vp, arg_vals[0u64]))
+            }
+        }
+    }
     let owner: str = match rt.lookup_ctor_owner_for_ty(mod_idx, tag_name, eff_ty) {
         .Some(o) => o,
         .None => return .None,
@@ -3092,6 +3107,27 @@ fn Interp.eval_hof(
     exp_ty: taut_typecheck.TypeId,
     cur_gh: bool,
 ) -> EvalSig fails { InterpTrap } {
+    if ns == "Outcome" && fn_name == "attempt" {
+        let thunk_expr: CoreId = if args_r.len >= 1u32 {
+            rt.modules[rt.cur_mod_idx.to_u64()].args[args_r.start.to_u64()].value
+        } else {
+            fail InterpTrap.new(TrapKind.TypeError, "Outcome.attempt expects 1 argument")
+        }
+        let fn_sig = rt.eval_expr(thunk_expr, env_id, false)?
+        if fn_sig.kind != 0u8 { return fn_sig }
+        let cl_idx: u32 = match rt.vp.vals[fn_sig.val.raw.to_u64()] {
+            Value.Closure { info_idx } => info_idx,
+            _ => fail InterpTrap.new(TrapKind.TypeError, "Outcome.attempt expects a function"),
+        }
+        let empty_args: Vec<ValId> = Vec.new()
+        let res_sig = rt.call_closure(cl_idx, empty_args)?
+        if res_sig.kind == 1u8 {
+            let one_e: [ValId; 1] = [res_sig.err]
+            return sig_ok(rt.vp.mk_variant_tuple("Core.Outcome", 0u32, "Fail", one_e))
+        }
+        let one_ok: [ValId; 1] = [res_sig.val]
+        return sig_ok(rt.vp.mk_variant_tuple("Core.Outcome", 0u32, "Ok", one_ok))
+    }
     if ns != "Array" {
         fail InterpTrap.new(TrapKind.Internal, "Unknown HOF '${ns}.${fn_name}'")
     }
@@ -3154,7 +3190,10 @@ fn Interp.eval_hof(
         return sig_ok(rt.vp.mk_array(elems_c.view_of()))
     }
 
-    if fn_name == "map" || fn_name == "try_map" || fn_name == "all" || fn_name == "count_by" || fn_name == "sum_by" || fn_name == "prefix_sum_by" {
+    if fn_name == "map" || fn_name == "try_map" || fn_name == "all" || fn_name == "count_by" || fn_name == "sum_by" || fn_name == "prefix_sum_by"
+        || fn_name == "filter" || fn_name == "filter_map" || fn_name == "flat_map" || fn_name == "find" || fn_name == "find_index" || fn_name == "any"
+        || fn_name == "sort_by" || fn_name == "dedupe_by" || fn_name == "partition" || fn_name == "group_by"
+    {
         let arr_val: ValId = if has_lhs {
             lhs_val
         } else if items_expr.raw != NO_CORE {
@@ -3238,6 +3277,242 @@ fn Interp.eval_hof(
                 i = i + 1u32
             }
             return sig_ok(V_TRUE)
+        }
+        if fn_name == "any" {
+            let i: u32 = 0u32
+            while i < arr_r.len {
+                let ca: Vec<ValId> = Vec.new()
+                ca.push(rt.vp.id_at(arr_r, i))
+                let rs = rt.call_closure(cl_idx, ca)?
+                if rs.kind != 0u8 { return rs }
+                let b: bool = match rt.vp.vals[rs.val.raw.to_u64()] { Value.Bool { val } => val, _ => false }
+                if b { return sig_ok(V_TRUE) }
+                i = i + 1u32
+            }
+            return sig_ok(V_FALSE)
+        }
+        if fn_name == "filter" {
+            let out: Vec<ValId> = Vec.new()
+            let i: u32 = 0u32
+            while i < arr_r.len {
+                let el: ValId = rt.vp.id_at(arr_r, i)
+                let ca: Vec<ValId> = Vec.new()
+                ca.push(el)
+                let rs = rt.call_closure(cl_idx, ca)?
+                if rs.kind != 0u8 { return rs }
+                let b: bool = match rt.vp.vals[rs.val.raw.to_u64()] { Value.Bool { val } => val, _ => false }
+                if b { out.push(el) }
+                i = i + 1u32
+            }
+            return sig_ok(rt.vp.mk_array(out.view_of()))
+        }
+        if fn_name == "filter_map" {
+            let out: Vec<ValId> = Vec.new()
+            let i: u32 = 0u32
+            while i < arr_r.len {
+                let ca: Vec<ValId> = Vec.new()
+                ca.push(rt.vp.id_at(arr_r, i))
+                let rs = rt.call_closure(cl_idx, ca)?
+                if rs.kind != 0u8 { return rs }
+                match rt.vp.vals[rs.val.raw.to_u64()] {
+                    Value.Variant { tag, payload, .. } => {
+                        if tag == "Some" {
+                            match payload {
+                                VariantPayload.Tuple { args: va } => {
+                                    if va.len >= 1u32 { out.push(rt.vp.id_at(va, 0u32)) }
+                                },
+                                _ => {},
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+                i = i + 1u32
+            }
+            return sig_ok(rt.vp.mk_array(out.view_of()))
+        }
+        if fn_name == "flat_map" {
+            let out: Vec<ValId> = Vec.new()
+            let i: u32 = 0u32
+            while i < arr_r.len {
+                let ca: Vec<ValId> = Vec.new()
+                ca.push(rt.vp.id_at(arr_r, i))
+                let rs = rt.call_closure(cl_idx, ca)?
+                if rs.kind != 0u8 { return rs }
+                let sub_r = match rt.vp.vals[rs.val.raw.to_u64()] {
+                    Value.Array { elems } => elems,
+                    _ => fail InterpTrap.new(TrapKind.TypeError, "Array.flat_map callback must return Array"),
+                }
+                let j: u32 = 0u32
+                while j < sub_r.len {
+                    out.push(rt.vp.id_at(sub_r, j))
+                    j = j + 1u32
+                }
+                i = i + 1u32
+            }
+            return sig_ok(rt.vp.mk_array(out.view_of()))
+        }
+        if fn_name == "find" {
+            let i: u32 = 0u32
+            while i < arr_r.len {
+                let el: ValId = rt.vp.id_at(arr_r, i)
+                let ca: Vec<ValId> = Vec.new()
+                ca.push(el)
+                let rs = rt.call_closure(cl_idx, ca)?
+                if rs.kind != 0u8 { return rs }
+                let b: bool = match rt.vp.vals[rs.val.raw.to_u64()] { Value.Bool { val } => val, _ => false }
+                if b { return sig_ok(mk_opt_some(mut rt.vp, el)) }
+                i = i + 1u32
+            }
+            return sig_ok(mk_opt_none(mut rt.vp))
+        }
+        if fn_name == "find_index" {
+            let i: u32 = 0u32
+            while i < arr_r.len {
+                let ca: Vec<ValId> = Vec.new()
+                ca.push(rt.vp.id_at(arr_r, i))
+                let rs = rt.call_closure(cl_idx, ca)?
+                if rs.kind != 0u8 { return rs }
+                let b: bool = match rt.vp.vals[rs.val.raw.to_u64()] { Value.Bool { val } => val, _ => false }
+                if b {
+                    let iv = rt.vp.mk_int(i.to_i64())
+                    return sig_ok(mk_opt_some(mut rt.vp, iv))
+                }
+                i = i + 1u32
+            }
+            return sig_ok(mk_opt_none(mut rt.vp))
+        }
+        if fn_name == "partition" {
+            let yes: Vec<ValId> = Vec.new()
+            let no: Vec<ValId> = Vec.new()
+            let i: u32 = 0u32
+            while i < arr_r.len {
+                let el: ValId = rt.vp.id_at(arr_r, i)
+                let ca: Vec<ValId> = Vec.new()
+                ca.push(el)
+                let rs = rt.call_closure(cl_idx, ca)?
+                if rs.kind != 0u8 { return rs }
+                let b: bool = match rt.vp.vals[rs.val.raw.to_u64()] { Value.Bool { val } => val, _ => false }
+                if b { yes.push(el) } else { no.push(el) }
+                i = i + 1u32
+            }
+            let a_yes = rt.vp.mk_array(yes.view_of())
+            let a_no = rt.vp.mk_array(no.view_of())
+            let tup: [ValId; 2] = [a_yes, a_no]
+            return sig_ok(rt.vp.mk_tuple(tup))
+        }
+        if fn_name == "dedupe_by" {
+            let out: Vec<ValId> = Vec.new()
+            let seen_keys: Vec<ValId> = Vec.new()
+            let i: u32 = 0u32
+            while i < arr_r.len {
+                let el: ValId = rt.vp.id_at(arr_r, i)
+                let ca: Vec<ValId> = Vec.new()
+                ca.push(el)
+                let rs = rt.call_closure(cl_idx, ca)?
+                if rs.kind != 0u8 { return rs }
+                let dup: bool = false
+                let k: u64 = 0u64
+                while k < seen_keys.len() {
+                    if val_eq_checked(rt.vp, seen_keys[k], rs.val, rt.in_contract)? { dup = true; break }
+                    k = k + 1u64
+                }
+                if !dup {
+                    seen_keys.push(rs.val)
+                    out.push(el)
+                }
+                i = i + 1u32
+            }
+            return sig_ok(rt.vp.mk_array(out.view_of()))
+        }
+        if fn_name == "group_by" {
+            let g_keys: Vec<ValId> = Vec.new()
+            let g_vals: Vec<Vec<ValId>> = Vec.new()
+            let i: u32 = 0u32
+            while i < arr_r.len {
+                let el: ValId = rt.vp.id_at(arr_r, i)
+                let ca: Vec<ValId> = Vec.new()
+                ca.push(el)
+                let rs = rt.call_closure(cl_idx, ca)?
+                if rs.kind != 0u8 { return rs }
+                let found_idx: u64 = g_keys.len()
+                let k: u64 = 0u64
+                while k < g_keys.len() {
+                    if val_eq_checked(rt.vp, g_keys[k], rs.val, rt.in_contract)? { found_idx = k; break }
+                    k = k + 1u64
+                }
+                if found_idx == g_keys.len() {
+                    g_keys.push(rs.val)
+                    let grp: Vec<ValId> = Vec.new()
+                    grp.push(el)
+                    g_vals.push(move grp)
+                } else {
+                    g_vals[found_idx].push(el)
+                }
+                i = i + 1u32
+            }
+            let out: Vec<ValId> = Vec.with_capacity(g_keys.len())
+            let gi: u64 = 0u64
+            while gi < g_keys.len() {
+                let arr_g = rt.vp.mk_array(g_vals[gi].view_of())
+                let pair: [ValId; 2] = [g_keys[gi], arr_g]
+                out.push(rt.vp.mk_tuple(pair))
+                gi = gi + 1u64
+            }
+            return sig_ok(rt.vp.mk_array(out.view_of()))
+        }
+        if fn_name == "sort_by" {
+            let n: u64 = arr_r.len.to_u64()
+            let elems_s: Vec<ValId> = Vec.with_capacity(n)
+            let keys_s: Vec<ValId> = Vec.with_capacity(n)
+            let idx_a: Vec<u64> = Vec.with_capacity(n)
+            let idx_b: Vec<u64> = Vec.with_capacity(n)
+            let i: u32 = 0u32
+            while i < arr_r.len {
+                let el: ValId = rt.vp.id_at(arr_r, i)
+                let ca: Vec<ValId> = Vec.new()
+                ca.push(el)
+                let rs = rt.call_closure(cl_idx, ca)?
+                if rs.kind != 0u8 { return rs }
+                elems_s.push(el)
+                keys_s.push(rs.val)
+                idx_a.push(i.to_u64())
+                idx_b.push(0u64)
+                i = i + 1u32
+            }
+            // Stable bottom-up merge sort on index array `idx_a` using `keys_s`
+            let width: u64 = 1u64
+            while width < n {
+                let lo: u64 = 0u64
+                while lo < n {
+                    let mid: u64 = if lo + width < n { lo + width } else { n }
+                    let hi: u64 = if lo + width * 2u64 < n { lo + width * 2u64 } else { n }
+                    let l: u64 = lo
+                    let r: u64 = mid
+                    let dst: u64 = lo
+                    while l < mid && r < hi {
+                        let cmp: i32 = val_cmp(rt.vp, keys_s[idx_a[l]], keys_s[idx_a[r]])?
+                        if cmp <= 0i32 {
+                            idx_b[dst] = idx_a[l]
+                            l = l + 1u64
+                        } else {
+                            idx_b[dst] = idx_a[r]
+                            r = r + 1u64
+                        }
+                        dst = dst + 1u64
+                    }
+                    while l < mid { idx_b[dst] = idx_a[l]; l = l + 1u64; dst = dst + 1u64 }
+                    while r < hi { idx_b[dst] = idx_a[r]; r = r + 1u64; dst = dst + 1u64 }
+                    lo = lo + width * 2u64
+                }
+                let cp_i: u64 = 0u64
+                while cp_i < n { idx_a[cp_i] = idx_b[cp_i]; cp_i = cp_i + 1u64 }
+                width = width * 2u64
+            }
+            let out: Vec<ValId> = Vec.with_capacity(n)
+            let oi: u64 = 0u64
+            while oi < n { out.push(elems_s[idx_a[oi]]); oi = oi + 1u64 }
+            return sig_ok(rt.vp.mk_array(out.view_of()))
         }
         if fn_name == "count_by" {
             let cnt: i64 = 0i64
@@ -7855,7 +8130,17 @@ fn Interp.eval_call_ns_field_arm(
                                 .None => {},
                             }
                         },
-                        .None => {},
+                        .None => {
+                            if (ns == "Option" || ns_raw == "Core.Option") && field == "Some" {
+                                let empty_n: Vec<str> = Vec.new()
+                                let empty_t: Vec<taut_typecheck.TypeId> = Vec.new()
+                                let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, empty_n, empty_t)?
+                                if aborted { return Option.Some(ab_sig) }
+                                if vals.len() == 1u64 {
+                                    return Option.Some(sig_ok(mk_opt_some(mut rt.vp, vals[0u64])))
+                                }
+                            }
+                        },
                     }
                 },
                 .None => {},
@@ -7968,7 +8253,21 @@ fn Interp.eval_call_path_arm(
                             .None => {},
                         }
                     },
-                    .None => {},
+                    .None => {
+                        let p_ns: view str = if mod_path.starts_with("Core.") { mod_path[5u64..mod_path.len()] } else { mod_path }
+                        if is_hof_builtin(p_ns, mem) {
+                            return Option.Some(rt.eval_hof(p_ns, mem, args_r, env_id, has_lhs, lhs_val, call_expr_id, exp_ty, false)?)
+                        }
+                        if p_ns == "Option" && mem == "Some" {
+                            let empty_n: Vec<str> = Vec.new()
+                            let empty_t: Vec<taut_typecheck.TypeId> = Vec.new()
+                            let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, empty_n, empty_t)?
+                            if aborted { return Option.Some(ab_sig) }
+                            if vals.len() == 1u64 {
+                                return Option.Some(sig_ok(mk_opt_some(mut rt.vp, vals[0u64])))
+                            }
+                        }
+                    },
                 }
             }
     Option.None

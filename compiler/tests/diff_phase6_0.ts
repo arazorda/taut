@@ -743,13 +743,13 @@ simulate "sim_with_layer_parity" uses { Async } = {
     {
       const diagCases: Array<[string, string, string, string]> = [
         ["Text.concat", `module T.M\nlevel L1\nimport Core.Text\npub fn f(a: Text, b: Text) -> Text = Text.concat(a, b)\n`, "Text.concat", "Core.Text"],
-        ["Array.filter", `module T.M\nlevel L1\nimport Core.Array\npub fn f(xs: Array(Int)) -> Array(Int) = Array.filter(xs, fn(x) => x > 0)\n`, "Array.filter", "Core.Array"],
-        ["Int.abs", `module T.M\nlevel L1\nimport Core.Int\npub fn f(x: Int) -> Int = Int.abs(x)\n`, "Int.abs", "Core.Int"],
+        ["Array.no_such_op", `module T.M\nlevel L1\nimport Core.Array\npub fn f(xs: Array(Int)) -> Array(Int) = Array.no_such_op(xs, fn(x) => x > 0)\n`, "Array.no_such_op", "Core.Array"],
+        ["Int.no_such_op", `module T.M\nlevel L1\nimport Core.Int\npub fn f(x: Int) -> Int = Int.no_such_op(x)\n`, "Int.no_such_op", "Core.Int"],
         ["Int32.missing", `module T.M\nlevel L1\nimport Core.Int32\npub fn f() -> Int = Int32.missing()\n`, "Int32.missing", "Core.Int32"],
         ["ArrayBuilder.missing", `module T.M\nlevel L1\nimport Core.ArrayBuilder\npub fn f() -> Int = ArrayBuilder.missing()\n`, "ArrayBuilder.missing", "Core.ArrayBuilder"],
-        ["Decimal.abs", `module T.M\nlevel L1\nimport Core.Decimal\npub fn f(x: Decimal53(2)) -> Decimal53(2) = Decimal.abs(x)\n`, "Decimal.abs", "Core.Decimal"],
+        ["Decimal.no_such_op", `module T.M\nlevel L1\nimport Core.Decimal\npub fn f(x: Decimal53(2)) -> Decimal53(2) = Decimal.no_such_op(x)\n`, "Decimal.no_such_op", "Core.Decimal"],
         ["Float64.abs", `module T.M\nlevel L1\nimport Core.Float64\npub fn f(x: Float64) -> Float64 = Float64.abs(x)\n`, "Float64.abs", "Core.Float64"],
-        ["pipe Array.filter", `module T.M\nlevel L1\nimport Core.Array\npub fn f(xs: Array(Int)) -> Array(Int) = xs |> Array.filter(fn(x) => x > 0)\n`, "Array.filter", "Core.Array"],
+        ["pipe Array.no_such_op", `module T.M\nlevel L1\nimport Core.Array\npub fn f(xs: Array(Int)) -> Array(Int) = xs |> Array.no_such_op(fn(x) => x > 0)\n`, "Array.no_such_op", "Core.Array"],
         ["first-class Text.concat", `module T.M\nlevel L1\nimport Core.Text\npub fn f() -> Int = { let _ = Text.concat\n 0 }\n`, "Text.concat", "Core.Text"],
       ];
       for (const [label, src, fnLabel, modLabel] of diagCases) {
@@ -933,6 +933,7 @@ import Core.Float64
 import Core.Decimal
 import Core.Array
 import Core.ArrayBuilder
+import Core.Outcome
 
 pub error E = | Boom
 pub type UiMsg = | Clicked
@@ -954,12 +955,45 @@ pub export fn exercise_all() -> Int fails E = {
   let _t3 = Text.scalar_count("hi")
   let _t4 = Text.compare_scalar(lhs: "a", rhs: "b")
   let _t5 = Text.compare_utf16(lhs: "a", rhs: "b")
+  let _t6 = Text.trim(" a ")
+  let _t7 = Text.trim_start(" a")
+  let _t8 = Text.trim_end("a ")
+  let _t9 = Text.split("a,b", ",")
+  let _t10 = Text.split_once("a:b", ":")
+  let _t11 = Text.lines("a\\nb")
+  let _t12 = Text.join(["a", "b"], ",")
+  let _t13 = Text.contains("abc", "b")
+  let _t14 = Text.starts_with("abc", "a")
+  let _t15 = Text.ends_with("abc", "c")
+  let _t16 = Text.replace_all("a+b", "+", "-")
+  let _t17 = Text.repeat("x", 2)
+  let _t18 = Text.has_whitespace("a b")
+  let _t19 = Text.to_lower_ascii("Ab")
+  let _t20 = Text.to_upper_ascii("Ab")
+  let _t21 = Text.scalars("hi")
+  let _t22 = Text.from_scalars(_t21)
+  let _t23 = Text.slice_utf16("hi", 0, 1)
+  let _t24 = Text.index_of_utf16("hi", "i")
+  let _t25 = Text.pad_start_scalars("a", 3, "0")
   let _i0 = Int.div_euclid(lhs: 7, rhs: 3)
   let _i1 = Int.rem_euclid(lhs: 7, rhs: 3)
+  let _i2 = Int.abs(-5)
+  let _i3 = Int.min(1, 2)
+  let _i4 = Int.max(1, 2)
+  let _i5 = Int.clamp(5, 0, 3)
+  let _i6 = Int.parse("42")
+  let _i7 = Int.to_text(42)
+  let _i8 = Int.pow(2, 3)
   let _f0 = Float64.total_cmp(lhs: 1.0, rhs: 2.0)
   let _d0 = Decimal.mul_int(1.25d, 4)
   let _d1 = Decimal.mul(1.50d, 2.00d, to: 2, round: HalfEven)
   let _d2 = Decimal.div(10.00d, divisor: 4.00d, to: 2, round: HalfEven)
+  let _d3 = Decimal.parse("1.25", 2)
+  let _d4 = Decimal.to_text(1.25d)
+  let _d5 = Decimal.abs(-1.25d)
+  let _d6 = Decimal.min(1.00d, 2.00d)
+  let _d7 = Decimal.max(1.00d, 2.00d)
+  let _d8 = Decimal.compare(1.00d, 2.00d)
   let _ds = Decimal.decimal_string_schema(2)
   let _jd = Json.decode_string(_ds, "\\"12.34\\"")
   let _q0 = Qty.from_int(5)
@@ -976,6 +1010,25 @@ pub export fn exercise_all() -> Int fails E = {
   let _a8 = Array.fold([1, 2, 3], init: 0, step: fn(acc, x) => acc + x)
   let _ab = Array.all([1, 2], fn(x) => x > 0)
   let _ac = Array.count_by([1, 2, 3], fn(x) => x > 1)
+  let _ap1 = Array.filter([1, 2], fn(x) => x > 1)
+  let _ap2 = Array.filter_map(["1", "x"], fn(s) => Int.parse(s))
+  let _ap3 = Array.flat_map([1], fn(x) => [x, x])
+  let _ap4 = Array.find([1, 2], fn(x) => x > 1)
+  let _ap5 = Array.find_index([1, 2], fn(x) => x > 1)
+  let _ap6 = Array.any([1, 2], fn(x) => x > 1)
+  let _ap7 = Array.index_of([1, 2], 2)
+  let _ap8 = Array.first([1, 2])
+  let _ap9 = Array.last([1, 2])
+  let _ap10 = Array.take([1, 2], 1)
+  let _ap11 = Array.drop([1, 2], 1)
+  let _ap12 = Array.reverse([1, 2])
+  let _ap13 = Array.sort_by([2, 1], fn(x) => x)
+  let _ap14 = Array.zip([1], ["a"])
+  let _ap15 = Array.dedupe_by([1, 1], fn(x) => x)
+  let _ap16 = Array.partition([1, 2], fn(x) => x > 1)
+  let _ap17 = Array.group_by([1, 2], fn(x) => x)
+  let _ap18 = Array.is_permutation_of([1, 2], [2, 1])
+  let _oa = Outcome.attempt(fn() => fallible_inc(x: 1))
   let _ad: Array(Int) = Array.build(fn(b: ArrayBuilder(Int)) => {
     ArrayBuilder.push(b, 10)
     let _bl = ArrayBuilder.len(b)
