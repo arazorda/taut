@@ -1196,7 +1196,159 @@ function runSuite(): void {
     check(runNativeJson(c168Bins.san, "C168.w2", "[1, 9]").out?.value === 9, "§7k tail wildcard w2");
     check(runNativeJson(c168Bins.san, "C168.w3", "[5]").out?.value === 5, "§7k tail wildcard TCO w3");
 
-    console.log(`  [§7] Commit 165–168 regressions (-Werror, ASan/UBSan, RC, fail-closed): OK`);
+    // §7l. Commit 169 regressions: bare-Proved callee reached from `requires` (direct, compound struct/tuple/array/ADT,
+    //      fn-ref Array.fold/map, lossless 2^53 identity, neg_fn at INT64_MIN/-2^62/+2^62, unused named binder -Werror)
+    const qOpusDir = join(tmp, "c169_opus");
+    writeProjFile(
+      qOpusDir,
+      "src/Q.tt",
+      [
+        `module Q`,
+        `level L3`,
+        `realm shared`,
+        `pub struct Box { x: Int }`,
+        `pub type Wrap = | W(Int)`,
+        `fn sq(n: Int) -> Int = {`,
+        `  let q = n / 134217728`,
+        `  q * q`,
+        `}`,
+        `fn sq_box(b: Box) -> Int = {`,
+        `  let q = b.x / 134217728`,
+        `  q * q`,
+        `}`,
+        `fn sq_pair(p: (Int, Int)) -> Int = {`,
+        `  let q = p.0 / 134217728`,
+        `  q * q`,
+        `}`,
+        `fn sq_adt(w: Wrap) -> Int = match w {`,
+        `  W(n) => {`,
+        `    let q = n / 134217728`,
+        `    q * q`,
+        `  },`,
+        `}`,
+        `pub export fn r(a: Int, b: Int) -> Int`,
+        `  requires match a * b { n => sq(n: n) <= 100 }`,
+        `= 1`,
+        `pub export fn r_eq0(a: Int, b: Int) -> Int`,
+        `  requires match a * b { n => sq(n: n) == 0 }`,
+        `= 1`,
+        `pub export fn r_box(a: Int, b: Int) -> Int`,
+        `  requires match a * b { n => sq_box(b: Box { x: n }) <= 100 }`,
+        `= 1`,
+        `pub export fn r_pair(a: Int, b: Int) -> Int`,
+        `  requires match a * b { n => sq_pair(p: (n, 0)) <= 100 }`,
+        `= 1`,
+        `pub export fn r_adt(a: Int, b: Int) -> Int`,
+        `  requires match a * b { n => sq_adt(w: Wrap.W(n)) <= 100 }`,
+        `= 1`,
+        ``,
+      ].join("\n"),
+    );
+    const qOpusOut = join(tmp, "c169_opus_out");
+    const qOpusB = runBin(BIN, ["build", "--native", "--verified", "--opt", "--ci", qOpusDir, "--out", qOpusOut, "--json"]);
+    check(qOpusB.status === 0, `§7l Q build --verified --opt --ci failed: ${qOpusB.stdout} ${qOpusB.stderr}`);
+    const qOpusBins = compileSan(qOpusOut, "c169_opus");
+    for (const fn of ["Q.r", "Q.r_eq0", "Q.r_box", "Q.r_pair", "Q.r_adt"]) {
+      const qr = runNativeJson(qOpusBins.san, fn, "[4294967296, 1073741824]");
+      check(qr.exit !== 0 && qr.stderr.includes("IntOverflow") && !qr.stderr.includes("runtime error"), `§7l ${fn}(2^32,2^30) must trap IntOverflow w/o UBSan: ${qr.rawOut} ${qr.stderr}`);
+    }
+    check(runNativeJson(qOpusBins.san, "Q.r", "[10, 10]").out?.value === 1, "§7l Q.r(10,10) ok");
+
+    const qSmugDir = join(tmp, "c169_smug");
+    writeProjFile(
+      qSmugDir,
+      "src/QHelpers.tt",
+      [
+        `module QHelpers`,
+        `level L3`,
+        `realm shared`,
+        `pub struct Box { x: Int }`,
+        `pub type Wrap = | W(Int)`,
+        `pub fn sq_box(b: Box) -> Int = {`,
+        `  let q = b.x / 134217728`,
+        `  q * q`,
+        `}`,
+        `pub fn sq_pair(p: (Int, Int)) -> Int = {`,
+        `  let q = p.0 / 134217728`,
+        `  q * q`,
+        `}`,
+        `pub fn sq_adt(w: Wrap) -> Int = match w {`,
+        `  W(n) => {`,
+        `    let q = n / 134217728`,
+        `    q * q`,
+        `  },`,
+        `}`,
+        `pub fn id_fn(n: Int) -> Int = n`,
+        `pub fn neg_fn(n: Int) -> Int = -n`,
+        `pub fn add_fn(acc: Int, x: Int) -> Int = acc + x`,
+        ``,
+      ].join("\n"),
+    );
+    writeProjFile(
+      qSmugDir,
+      "src/QSmug.tt",
+      [
+        `module QSmug`,
+        `level L1`,
+        `realm shared`,
+        `import Core.Array`,
+        `import QHelpers`,
+        `fn sq_arr(xs: Array(Int)) -> Int = {`,
+        `  let q = xs[0] / 134217728`,
+        `  q * q`,
+        `}`,
+        `pub export fn r_box(a: Int, b: Int) -> Int`,
+        `  requires QHelpers.sq_box(b: QHelpers.Box { x: a * b }) <= 100`,
+        `= 1`,
+        `pub export fn r_pair(a: Int, b: Int) -> Int`,
+        `  requires QHelpers.sq_pair(p: (a * b, 0)) <= 100`,
+        `= 1`,
+        `pub export fn r_arr(a: Int, b: Int) -> Int`,
+        `  requires sq_arr(xs: [a * b]) <= 100`,
+        `= 1`,
+        `pub export fn r_adt(a: Int, b: Int) -> Int`,
+        `  requires QHelpers.sq_adt(w: QHelpers.Wrap.W(a * b)) <= 100`,
+        `= 1`,
+        `pub export fn r_id(a: Int) -> Int`,
+        `  requires QHelpers.id_fn(n: a + 1) > a`,
+        `= 1`,
+        `pub export fn r_neg(a: Int, b: Int) -> Int`,
+        `  requires QHelpers.neg_fn(n: a * b) > 0`,
+        `= 1`,
+        `pub export fn r_fold_ref(xs: Array(Int), a: Int, b: Int) -> Int`,
+        `  requires Array.fold(xs, init: a * b, step: QHelpers.add_fn) <= 100`,
+        `= 1`,
+        `pub export fn r_map_ref(xs: Array(Int)) -> Int`,
+        `  requires Array.len(Array.map(xs, QHelpers.neg_fn)) >= 0`,
+        `= 1`,
+        `pub export fn unused_named_bind(a: Int) -> Int = match a { n => 1 }`,
+        ``,
+      ].join("\n"),
+    );
+    const qSmugOut = join(tmp, "c169_smug_out");
+    const qSmugB = runBin(BIN, ["build", "--native", "--no-verified", qSmugDir, "--out", qSmugOut, "--json"]);
+    check(qSmugB.status === 0, `§7l QSmug build failed: ${qSmugB.stdout} ${qSmugB.stderr}`);
+    const qSmugBins = compileSan(qSmugOut, "c169_smug");
+    for (const [fn, args] of [
+      ["QSmug.r_box", "[4294967296, 1073741824]"],
+      ["QSmug.r_pair", "[4294967296, 1073741824]"],
+      ["QSmug.r_arr", "[4294967296, 1073741824]"],
+      ["QSmug.r_adt", "[4294967296, 1073741824]"],
+      ["QSmug.r_neg", "[4294967296, 1073741824]"],
+      ["QSmug.r_neg", "[-4294967296, 1073741824]"],
+      ["QSmug.r_neg", "[-4294967296, 2147483648]"],
+      ["QSmug.r_fold_ref", "[[1], 4294967296, 1073741824]"],
+    ] as const) {
+      const rr = runNativeJson(qSmugBins.san, fn, args);
+      check(rr.exit !== 0 && rr.stderr.includes("IntOverflow") && !rr.stderr.includes("runtime error"), `§7l ${fn}(${args}) must trap IntOverflow w/o UBSan: ${rr.rawOut} ${rr.stderr}`);
+    }
+    check(runNativeJson(qSmugBins.san, "QSmug.r_id", "[9007199254740991]").out?.value === 1, "§7l r_id(INT53_MAX) lossless 2^53");
+    const rMapOk = runNativeJson(qSmugBins.san, "QSmug.r_map_ref", "[[1,2]]");
+    check(rMapOk.out?.value === 1, `§7l r_map_ref ok: ${rMapOk.rawOut}`);
+    assertNoLeak(rMapOk, "§7l r_map_ref");
+    check(runNativeJson(qSmugBins.san, "QSmug.unused_named_bind", "[7]").out?.value === 1, "§7l unused_named_bind -Werror");
+
+    console.log(`  [§7] Commit 165–169 regressions (-Werror, ASan/UBSan, RC, fail-closed): OK`);
 
     // -------------------------------------------------------------------------
     // §8. 50-program deterministic fuzz_codegen-style differential subset (--native vs taut_interp & --js)

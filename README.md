@@ -12,7 +12,7 @@ Authoritative specification: [SPEC.md](SPEC.md) (**v3.3**).
 - **Verified UI (`View(M)`) & Shared `remote fn`:** Finite HTML5 content-model bitset, compile-time XSS & a11y checks, zero-user-Hooks React 19 adapter (`_taut_ui.mjs` `4,666 B` gz), typed wire RPC (`_taut_rpc.mjs` `1,348 B` gz), View Witness Tables (`tautc audit --witnesses`), and hole-emitting JSX migration (`tautc import-jsx`).
 - **Proof-Guided JS Optimization (Phase 4):** Bare-`Proved` safety-check erasure inside pure sync `L2`/`L3` functions, downward-closed `L0`/`L1`/`view`/`Let`-alias taint tracking, certified pure `Array` loop fusion (`/* taut-fused */`), constant-scale `_d53MulHalfEven`, `while (true)` TCO with per-iteration closure snapshots, and zero-`BigInt` safe-number facade `requires` guards.
 - **v1.0 Developer Experience (Phase 5A):** `taut.toml` project manifest, `tautc init` (`core`/`async`/`ui` templates), file/directory `tautc fmt [--check|--write]`, VLQ v3 sourcemaps (`--sourcemap`), realm-partitioned `package.json` `"exports"` (`--emit-pkg-json`), and native Language Server Protocol (`tautc lsp`).
-- **Native C99 + Perceus RC Backend (Phase 5B):** `tautc build --c` (clean C99 ABI library) and `tautc build --native` (standalone libc-only binary via `cc -std=c99 -O2`), reusing the shared `CoreModule` IR and `ProvedErasureSet` bare-`Proved` check erasure with freestanding `taut_rt.h` (`24,070 B`, **`4.3–30x` faster** than JS facades on the 3 L3 cores).
+- **Native C99 + Perceus RC Backend (Phase 5B):** `tautc build --c` (clean C99 ABI library) and `tautc build --native` (standalone libc-only binary via `cc -std=c99 -O2`), reusing the shared `CoreModule` IR and `ProvedErasureSet` bare-`Proved` check erasure with freestanding `taut_rt.h` (`23,847 B`, **`3.4–43.7x` faster** than JS facades on the 3 L3 cores).
 
 ## Quickstart
 
@@ -39,7 +39,7 @@ tautc build --js --verified --opt --sourcemap --emit-pkg-json --out dist   # cor
 tautc lsp --stdio                      # stdio LSP 3.17 server for editors
 ```
 
-## Measured Performance & Binary Stats (Phase 5B — Commit 168)
+## Measured Performance & Binary Stats (Phase 5B — Commit 169)
 
 Measured on `darwin/arm64` · `blood 0.0.25 (store vintage #e480e909)` · `Z3 5.5.0` · `bun 1.4.5` (JSC) · `node v26.15.1` (V8 `14.6.202.34-node.59`):
 
@@ -50,9 +50,9 @@ Measured on `darwin/arm64` · `blood 0.0.25 (store vintage #e480e909)` · `Z3 5.
 | Sync-only UI/RPC/Async runtime overhead | **`0 B`** |
 | `_taut_async.mjs` / `_taut_sim.mjs` | `2,523 B` / `4,257 B` `gzip -9` |
 | `_taut_ui.mjs` / `_taut_rpc.mjs` | `4,666 B` / `1,348 B` `gzip -9` |
-| Freestanding C99 runtime (`taut_rt.h`) | **`24,070 B`** (`diff_phase5b.ts`: **`656/656`** Bun & Node) |
-| Phase 5A regression gate (`run_phase5a_gate.ts`) | **`71/71 PASS`** (`326.3 s`, P4 peak `Opt/Hand`: Bun **`1.31x`**, Node **`1.36x`**) |
-| Phase 5B exit gate (`bun run test:phase5b`) | **`5/5 PASS`** (`362.5 s`, `0` zombie `z3`) |
+| Freestanding C99 runtime (`taut_rt.h`) | **`23,847 B`** (`diff_phase5b.ts`: **`681/681`** Bun & Node) |
+| Phase 5A regression gate (`run_phase5a_gate.ts`) | **`71/71 PASS`** (`337.1 s`, P4 peak `Opt/Hand`: Bun **`1.32x`**, Node **`1.34x`**) |
+| Phase 5B exit gate (`bun run test:phase5b`) | **`5/5 PASS`** (`375.8 s`, `0` zombie `z3`) |
 
 ### `bench_phase4.ts` (`--verified --opt` vs. Hand-Written Exact-Math Validated JS)
 
@@ -88,7 +88,7 @@ Peak `Opt/Hand`: **Bun `1.381x`**, **Node `1.361x`** (both well under the `1.50x
 - [compiler/PHASE3B_REPORT.md](compiler/PHASE3B_REPORT.md) — Phase 3B: `Taut UI`, React 19 Adapter, Shared `remote fn` & `import-jsx` (`phase3b-freeze` `5441241`)
 - [compiler/PHASE4_REPORT.md](compiler/PHASE4_REPORT.md) — Phase 4: Proof-Guided Optimization, Certified Loop Fusion & Facade Fast Paths (`phase4-freeze` `7aabe66`)
 - [compiler/PHASE5A_REPORT.md](compiler/PHASE5A_REPORT.md) — Phase 5A: v1.0 DX, `taut_lsp`, VLQ v3 Sourcemaps & Packaging (`phase5a-freeze` `46dc63f`)
-- [compiler/PHASE5B_REPORT.md](compiler/PHASE5B_REPORT.md) — Phase 5B: Native C99 + Perceus RC Backend (`--c` / `--native`, Commit 168)
+- [compiler/PHASE5B_REPORT.md](compiler/PHASE5B_REPORT.md) — Phase 5B: Native C99 + Perceus RC Backend (`--c` / `--native`, Commit 169)
 
 ## Prerequisites
 
