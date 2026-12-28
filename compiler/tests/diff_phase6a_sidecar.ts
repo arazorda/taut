@@ -1,5 +1,6 @@
 /**
- * Taut Phase 6A Wave 1 — Intrinsic Registry, LSP Completion & Sidecar Integrity Suite
+ * Taut Phase 6A Wave 2A — Intrinsic Registry, Externalized Sidecar Runtime,
+ * CLI `--std-dir`/`--allow-unpinned-std`, FP#7 Partitioning & C99 Refusals Suite
  * (`diff_phase6a_sidecar.ts`)
  *
  * Runs cleanly under BOTH Bun (JSC) and Node (V8):
@@ -7,15 +8,23 @@
  *   node compiler/tests/diff_phase6a_sidecar.ts --bin <path-to-tautc>
  *
  * Covers:
- *   1. `tautc spec --json` single-registry output: verifies exact 59 callable builtins across 21
- *      namespaces, 4 special forms, `text_builtins`, `std_sha256` pin matching `std/manifest.json`,
- *      and `std/build_manifest.ts --check` consistency.
+ *   1. `tautc spec --json` single-registry output: verifies exact 60 callable builtins (including
+ *      `Scope.on_exit`) across 21 namespaces, 4 special forms, `text_builtins`, `std_sha256` pin
+ *      matching `std/manifest.json` (14 artifacts: 7 `Core/*.tt` + 7 `runtime/*`), and
+ *      `std/build_manifest.ts --check` consistency.
  *   2. LSP `textDocument/completion` wired to `taut_core.intrinsics`: verifies dot-completion on
- *      `Array.`, `Core.Array.`, `Text.`, `Int.`, `Scope.`, `Decimal.`, `Json.`, `Option.`, `Outcome.`
- *      matches the registry and never leaks unimplemented builtins (`Array.filter`, `Array.any`).
- *   3. Sidecar manifest integrity & `std/build_manifest.ts`: verifies canonical sorted paths,
- *      SHA-256 digest matching for every listed `.tt` file, and rejection of tampered files &
- *      symlinks by `std/build_manifest.ts`.
+ *      `Array.`, `Core.Array.`, `Text.`, `Int.`, `Scope.` (including `on_exit`), `Json.`, `Option.`.
+ *   3. Sidecar `std/build_manifest.ts` tamper (`.tt` & `.mjs`) & symlink rejection.
+ *   4. CLI `--std-dir` happy path (global & subcommand placement), externalized runtime byte-for-byte
+ *      fidelity (`_runtime.mjs`, `_taut_async.mjs`, `--runtime-check-specs`), zero writes to `std/`,
+ *      and `StdlibIntegrityError` on tampered `.tt`, tampered `.mjs`, unhashed file, or symlink escape.
+ *   5. `--allow-unpinned-std` accepted locally (proving custom sidecar runtime bytes flow from the
+ *      verified in-memory `StdSnapshot` into emitted JS) and HARD-REJECTED under `--ci` for
+ *      `verify --ci`, `build --verified --ci`, and `audit --ci`.
+ *   6. `std_sha256` & `unpinned-<sha256>` FP#7 cache partitioning in `tautc verify` driven directly
+ *      from `StdSnapshot`.
+ *   7. Registry-driven C99 named `UnsupportedTargetFeature` refusals from `intrinsics.blood` across
+ *      unsupported intrinsics (zero generic `"Unsupported or unresolved call target"` messages).
  */
 
 import { spawnSync } from "node:child_process";
@@ -25,9 +34,11 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -75,6 +86,12 @@ function runCmd(cmd: string, args: string[], input?: string, cwd?: string) {
   return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
 }
 
+function writeProjFile(root: string, rel: string, content: string): void {
+  const p = join(root, rel);
+  mkdirSync(dirname(p), { recursive: true });
+  writeFileSync(p, content, "utf8");
+}
+
 function lspFrame(obj: unknown): string {
   const body = JSON.stringify(obj);
   const len = Buffer.byteLength(body, "utf8");
@@ -120,7 +137,7 @@ function main(): void {
 
   try {
     // -------------------------------------------------------------------------
-    // §1. `tautc spec --json` single intrinsic registry + pinned `std_sha256`
+    // §1. `tautc spec --json` single intrinsic registry (incl. Scope.on_exit) & pinned `std_sha256`
     // -------------------------------------------------------------------------
     const specProc = runCmd(bin, ["spec", "--json"]);
     check(specProc.status === 0, `§1 spec --json failed: ${specProc.stderr}`);
@@ -146,6 +163,10 @@ function main(): void {
       JSON.stringify(spec.text_builtins) === JSON.stringify(spec.builtins.Text),
       `§1 text_builtins must match builtins.Text`,
     );
+    check(
+      Array.isArray(spec.builtins.Scope) && spec.builtins.Scope.includes("Scope.on_exit"),
+      `§1 Scope.on_exit missing from spec --json builtins.Scope: ${JSON.stringify(spec.builtins.Scope)}`,
+    );
 
     const allCallable: string[] = [];
     for (const [mod, fns] of Object.entries(spec.builtins)) {
@@ -154,8 +175,8 @@ function main(): void {
         allCallable.push(f);
       }
     }
-    check(allCallable.length === 59, `§1 expected exactly 59 callable builtins, got ${allCallable.length}`);
-    check(new Set(allCallable).size === 59, `§1 duplicate callable builtin detected`);
+    check(allCallable.length === 60, `§1 expected exactly 60 callable builtins, got ${allCallable.length}`);
+    check(new Set(allCallable).size === 60, `§1 duplicate callable builtin detected`);
     check(!spec.builtins.ImgAlt.includes("ImgAlt.Decorative"), `§1 ImgAlt.Decorative must not appear in callable builtins`);
 
     // Verify `spec.std_sha256` matches actual SHA-256 of `std/manifest.json`
@@ -172,14 +193,27 @@ function main(): void {
     const bmCheck = runCmd(process.execPath, [BUILD_MANIFEST_SCRIPT, "--check"]);
     check(bmCheck.status === 0, `§1 build_manifest.ts --check failed on ${engine}: ${bmCheck.stdout}\n${bmCheck.stderr}`);
 
-    // Verify every file in `std/manifest.json` has canonical sorted path, exact byte length, and valid SHA-256
+    // Verify every file in `std/manifest.json` (7 Core/*.tt + 7 runtime/* = 14 files)
     const manifest = JSON.parse(manifestBytes.toString("utf8")) as {
       format_version: number;
       taut_spec_version: string;
       files: Array<{ path: string; sha256: string; bytes: number }>;
     };
     check(manifest.format_version === 1, `§1 unexpected manifest format_version: ${manifest.format_version}`);
-    check(manifest.files.length >= 7, `§1 expected >=7 core files in manifest.json, got ${manifest.files.length}`);
+    check(manifest.files.length === 14, `§1 expected 14 files in manifest.json (7 Core + 7 runtime), got ${manifest.files.length}`);
+    const expectedRuntimePaths = [
+      "runtime/_taut_async.mjs",
+      "runtime/_taut_rpc.d.ts",
+      "runtime/_taut_rpc.mjs",
+      "runtime/_taut_runtime.mjs",
+      "runtime/_taut_sim.mjs",
+      "runtime/_taut_ui.d.ts",
+      "runtime/_taut_ui.mjs",
+    ];
+    const manifestPathSet = new Set(manifest.files.map((f) => f.path));
+    for (const rp of expectedRuntimePaths) {
+      check(manifestPathSet.has(rp), `§1 manifest.json missing externalized runtime '${rp}'`);
+    }
     let prevPath = "";
     for (const entry of manifest.files) {
       check(!entry.path.startsWith("/") && !entry.path.includes(".."), `§1 non-canonical path: ${entry.path}`);
@@ -191,7 +225,7 @@ function main(): void {
       check(fbytes.byteLength === entry.bytes, `§1 byte length mismatch for ${entry.path}`);
       check(sha256Hex(fbytes) === entry.sha256, `§1 sha256 mismatch for ${entry.path}`);
     }
-    console.log(`  [§1] spec --json registry (59 builtins + 4 special forms) & pinned std_sha256 (${engine}): OK`);
+    console.log(`  [§1] spec --json registry (60 builtins incl. Scope.on_exit) & 14-file pinned std_sha256 (${engine}): OK`);
 
     // -------------------------------------------------------------------------
     // §2. LSP dot-completion wired directly to `taut_core.intrinsics`
@@ -280,8 +314,11 @@ function main(): void {
 
       const scopeLabels = labelsFor(14);
       check(
-        scopeLabels.includes("spawn") && scopeLabels.includes("on_abort") && scopeLabels.includes("step_write"),
-        `§2 Scope. missing registry members: ${JSON.stringify(scopeLabels)}`,
+        scopeLabels.includes("spawn") &&
+          scopeLabels.includes("on_abort") &&
+          scopeLabels.includes("on_exit") &&
+          scopeLabels.includes("step_write"),
+        `§2 Scope. missing registry members (incl. on_exit): ${JSON.stringify(scopeLabels)}`,
       );
 
       const jsonLabels = labelsFor(15);
@@ -289,7 +326,7 @@ function main(): void {
 
       const optLabels = labelsFor(16);
       check(optLabels.includes("Some") && optLabels.includes("None"), `§2 Option. missing Some/None: ${JSON.stringify(optLabels)}`);
-      console.log(`  [§2] LSP completion wired to taut_core.intrinsics (${engine}): OK`);
+      console.log(`  [§2] LSP completion wired to taut_core.intrinsics incl. Scope.on_exit (${engine}): OK`);
     }
 
     // -------------------------------------------------------------------------
@@ -298,19 +335,283 @@ function main(): void {
     {
       const copyStd = mkTmp("taut_p6a_std_copy_");
       cpSync(STD_DIR, copyStd, { recursive: true });
-      // Tamper a `.tt` file -> `--check` MUST fail
       writeFileSync(join(copyStd, "Core/Text.tt"), "module Core.Text\nlevel L3\nrealm shared\n-- tampered\n", "utf8");
-      const tamperRes = runCmd(process.execPath, [BUILD_MANIFEST_SCRIPT, "--dir", copyStd, "--check"]);
-      check(tamperRes.status !== 0, `§3 build_manifest --check must reject tampered Core/Text.tt`);
+      const tamperTt = runCmd(process.execPath, [BUILD_MANIFEST_SCRIPT, "--dir", copyStd, "--check"]);
+      check(tamperTt.status !== 0, `§3 build_manifest --check must reject tampered Core/Text.tt`);
 
-      // Symlink inside sidecar -> `build_manifest.ts` MUST refuse
+      const copyStd2 = mkTmp("taut_p6a_std_copy2_");
+      cpSync(STD_DIR, copyStd2, { recursive: true });
+      writeFileSync(join(copyStd2, "runtime/_taut_async.mjs"), "// tampered\n", "utf8");
+      const tamperMjs = runCmd(process.execPath, [BUILD_MANIFEST_SCRIPT, "--dir", copyStd2, "--check"]);
+      check(tamperMjs.status !== 0, `§3 build_manifest --check must reject tampered runtime/_taut_async.mjs`);
+
       const symStd = mkTmp("taut_p6a_std_sym_");
       cpSync(STD_DIR, symStd, { recursive: true });
       writeFileSync(join(symStd, "escape.txt"), "evil", "utf8");
       symlinkSync(join(symStd, "escape.txt"), join(symStd, "Core/Escape.tt"));
       const symRes = runCmd(process.execPath, [BUILD_MANIFEST_SCRIPT, "--dir", symStd, "--check"]);
       check(symRes.status !== 0, `§3 build_manifest must reject symlink inside Core/`);
-      console.log(`  [§3] Sidecar manifest tamper & symlink rejection (${engine}): OK`);
+      console.log(`  [§3] Sidecar manifest tamper (.tt/.mjs) & symlink rejection (${engine}): OK`);
+    }
+
+    // -------------------------------------------------------------------------
+    // §4. CLI `--std-dir` happy path, externalized runtimes & tamper -> StdlibIntegrityError
+    // -------------------------------------------------------------------------
+    {
+      const stdCopy = mkTmp("taut_p6a_cli_std_");
+      cpSync(STD_DIR, stdCopy, { recursive: true });
+      const proj = mkTmp("taut_p6a_cli_proj_");
+      writeProjFile(
+        proj,
+        "src/App/Demo.tt",
+        `module App.Demo
+level L3
+realm shared
+
+pub export fn inc(x: Int) -> Int
+  requires x >= 0
+  requires x < 100
+  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
+= x + 1
+
+pub fn async_demo() -> Int uses { Async } = {
+  with_scope(fn(sc) => {
+    Scope.on_exit(sc, fn() => ())
+    let t = Scope.spawn(sc, fn() => Scope.step_read("k", fn() => 42).await)
+    t.await
+  }).await
+}
+`,
+      );
+
+      // 4a. Happy path with subcommand `--std-dir`
+      const out1 = join(proj, "out1");
+      const b1 = runCmd(bin, ["build", "--js", "--std-dir", stdCopy, proj, "--out", out1]);
+      check(b1.status === 0, `§4a build --js --std-dir failed: ${b1.stdout}\n${b1.stderr}`);
+      check(
+        readFileSync(join(out1, "_runtime.mjs")).equals(readFileSync(join(STD_DIR, "runtime/_taut_runtime.mjs"))),
+        `§4a emitted _runtime.mjs must match std/runtime/_taut_runtime.mjs byte-for-byte`,
+      );
+      check(
+        readFileSync(join(out1, "_taut_async.mjs")).equals(readFileSync(join(STD_DIR, "runtime/_taut_async.mjs"))),
+        `§4a emitted _taut_async.mjs must match std/runtime/_taut_async.mjs byte-for-byte`,
+      );
+
+      // 4b. Global flag placement + `--runtime-check-specs`
+      const out2 = join(proj, "out2");
+      const b2 = runCmd(bin, ["--std-dir", stdCopy, "build", "--js", "--no-cache", "--runtime-check-specs", proj, "--out", out2]);
+      check(b2.status === 0, `§4b global --std-dir build failed: ${b2.stdout}\n${b2.stderr}`);
+      const rtTrue = readFileSync(join(out2, "_runtime.mjs"), "utf8");
+      const rtFalse = readFileSync(join(STD_DIR, "runtime/_taut_runtime.mjs"), "utf8");
+      check(
+        rtTrue === rtFalse.replace("// mode: runtime-check-specs=false\n", "// mode: runtime-check-specs=true\n"),
+        `§4b --runtime-check-specs _runtime.mjs must differ ONLY in mode header line`,
+      );
+
+      // Verify zero writes into `stdCopy`
+      const bmAfter = runCmd(process.execPath, [BUILD_MANIFEST_SCRIPT, "--dir", stdCopy, "--check"]);
+      check(bmAfter.status === 0, `§4b tautc must never write into std sidecar dir`);
+
+      // 4c. Tampered `.tt` -> StdlibIntegrityError on build, check, verify, audit
+      const origTextTt = readFileSync(join(stdCopy, "Core/Text.tt"), "utf8");
+      writeFileSync(join(stdCopy, "Core/Text.tt"), `${origTextTt}-- tampered\n`, "utf8");
+      for (const [label, cmdArgs] of [
+        ["build", ["build", "--js", "--std-dir", stdCopy, proj, "--out", join(proj, "out_bad_tt")]],
+        ["check", ["check", "--std-dir", stdCopy, proj]],
+        ["verify", ["verify", "--std-dir", stdCopy, proj]],
+        ["audit", ["audit", "--std-dir", stdCopy, proj]],
+      ] as Array<[string, string[]]>) {
+        const r = runCmd(bin, cmdArgs);
+        const all = `${r.stdout}\n${r.stderr}`;
+        check(
+          r.status !== 0 && all.includes("StdlibIntegrityError") && all.includes("Core/Text.tt"),
+          `§4c ${label} must fail with StdlibIntegrityError on tampered Core/Text.tt, got rc=${r.status}:\n${all}`,
+        );
+      }
+      writeFileSync(join(stdCopy, "Core/Text.tt"), origTextTt, "utf8");
+
+      // 4d. Tampered `.mjs` -> StdlibIntegrityError
+      const origAsyncMjs = readFileSync(join(stdCopy, "runtime/_taut_async.mjs"), "utf8");
+      writeFileSync(join(stdCopy, "runtime/_taut_async.mjs"), `${origAsyncMjs}// tampered\n`, "utf8");
+      const rBadMjs = runCmd(bin, ["build", "--js", "--std-dir", stdCopy, proj, "--out", join(proj, "out_bad_mjs")]);
+      const allBadMjs = `${rBadMjs.stdout}\n${rBadMjs.stderr}`;
+      check(
+        rBadMjs.status !== 0 && allBadMjs.includes("StdlibIntegrityError") && allBadMjs.includes("runtime/_taut_async.mjs"),
+        `§4d build must fail with StdlibIntegrityError on tampered _taut_async.mjs, got rc=${rBadMjs.status}:\n${allBadMjs}`,
+      );
+      writeFileSync(join(stdCopy, "runtime/_taut_async.mjs"), origAsyncMjs, "utf8");
+
+      // 4e. Symlink escape in sidecar -> StdlibIntegrityError
+      const outsideFile = join(proj, "outside.tt");
+      writeFileSync(outsideFile, origTextTt, "utf8");
+      unlinkSync(join(stdCopy, "Core/Text.tt"));
+      symlinkSync(outsideFile, join(stdCopy, "Core/Text.tt"));
+      const rSym = runCmd(bin, ["build", "--js", "--std-dir", stdCopy, proj, "--out", join(proj, "out_bad_sym")]);
+      check(
+        rSym.status !== 0 && `${rSym.stdout}\n${rSym.stderr}`.includes("StdlibIntegrityError"),
+        `§4e symlink inside std sidecar must fail with StdlibIntegrityError:\n${rSym.stdout}\n${rSym.stderr}`,
+      );
+      unlinkSync(join(stdCopy, "Core/Text.tt"));
+      writeFileSync(join(stdCopy, "Core/Text.tt"), origTextTt, "utf8");
+
+      // 4f. Unhashed `.tt` dropped in sidecar -> StdlibIntegrityError
+      writeFileSync(join(stdCopy, "Core/Evil.tt"), "module Core.Evil\nlevel L3\nrealm shared\n", "utf8");
+      const rUnhashed = runCmd(bin, ["check", "--std-dir", stdCopy, proj]);
+      check(
+        rUnhashed.status !== 0 && `${rUnhashed.stdout}\n${rUnhashed.stderr}`.includes("StdlibIntegrityError"),
+        `§4f unhashed Core/Evil.tt must fail with StdlibIntegrityError:\n${rUnhashed.stdout}\n${rUnhashed.stderr}`,
+      );
+      unlinkSync(join(stdCopy, "Core/Evil.tt"));
+      console.log(`  [§4] CLI --std-dir happy path, runtime fidelity & StdlibIntegrityError checks (${engine}): OK`);
+    }
+
+    // -------------------------------------------------------------------------
+    // §5 & §6. `--allow-unpinned-std` (local OK, `--ci` hard-reject) & FP#7 std_sha256 partitioning
+    // -------------------------------------------------------------------------
+    {
+      const pinnedStd = mkTmp("taut_p6a_pinned_std_");
+      cpSync(STD_DIR, pinnedStd, { recursive: true });
+
+      const unpinnedStd = mkTmp("taut_p6a_unpinned_std_");
+      cpSync(STD_DIR, unpinnedStd, { recursive: true });
+      const marker = "// custom-unpinned-sidecar-runtime-marker\n";
+      const origRt = readFileSync(join(unpinnedStd, "runtime/_taut_runtime.mjs"), "utf8");
+      writeFileSync(join(unpinnedStd, "runtime/_taut_runtime.mjs"), `${origRt}${marker}`, "utf8");
+      // Regenerate manifest.json for unpinnedStd (valid internal hashes, different root SHA-256!)
+      const regen = runCmd(process.execPath, [BUILD_MANIFEST_SCRIPT, "--dir", unpinnedStd]);
+      check(regen.status === 0, `§5 failed to regenerate unpinned manifest: ${regen.stderr}`);
+      const unpinnedManifestSha = sha256Hex(readFileSync(join(unpinnedStd, "manifest.json")));
+      check(unpinnedManifestSha !== actualManifestSha, `§5 unpinned manifest sha must differ from pinned sha`);
+
+      const proj = mkTmp("taut_p6a_verify_proj_");
+      writeProjFile(
+        proj,
+        "src/App/Math.tt",
+        `module App.Math
+level L3
+realm shared
+
+pub export fn add1(x: Int) -> Int
+  requires x >= 0
+  requires x < 100
+  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
+= x + 1
+`,
+      );
+
+      // 5a. Mismatched root hash rejected WITHOUT `--allow-unpinned-std`
+      const rNoFlag = runCmd(bin, ["build", "--js", "--std-dir", unpinnedStd, proj, "--out", join(proj, "out_noflag")]);
+      check(
+        rNoFlag.status !== 0 && `${rNoFlag.stdout}\n${rNoFlag.stderr}`.includes("StdlibIntegrityError"),
+        `§5a mismatched root hash must fail without --allow-unpinned-std:\n${rNoFlag.stdout}\n${rNoFlag.stderr}`,
+      );
+
+      // 5b. Accepted locally WITH `--allow-unpinned-std`, and emitted `_runtime.mjs` comes from `StdSnapshot`!
+      const outUnpinned = join(proj, "out_unpinned");
+      const rLocal = runCmd(bin, ["build", "--js", "--std-dir", unpinnedStd, "--allow-unpinned-std", proj, "--out", outUnpinned]);
+      check(rLocal.status === 0, `§5b local --allow-unpinned-std build failed:\n${rLocal.stdout}\n${rLocal.stderr}`);
+      const emittedRt = readFileSync(join(outUnpinned, "_runtime.mjs"), "utf8");
+      check(
+        emittedRt.includes(marker),
+        `§5b emitted _runtime.mjs must come from verified in-memory StdSnapshot (missing marker)`,
+      );
+
+      // 5c. `--allow-unpinned-std` HARD-REJECTED under `--ci` across verify, build --verified, and audit!
+      const ciCases: Array<[string, string[]]> = [
+        ["verify --ci (with --std-dir)", ["verify", "--ci", "--std-dir", unpinnedStd, "--allow-unpinned-std", proj]],
+        ["verify --ci (no --std-dir)", ["verify", "--ci", "--allow-unpinned-std", proj]],
+        ["build --verified --ci (with --std-dir)", ["build", "--js", "--verified", "--ci", "--std-dir", unpinnedStd, "--allow-unpinned-std", proj, "--out", join(proj, "out_ci1")]],
+        ["build --verified --ci (no --std-dir)", ["build", "--js", "--verified", "--ci", "--allow-unpinned-std", proj, "--out", join(proj, "out_ci2")]],
+        ["audit --ci (with --std-dir)", ["audit", "--ci", "--std-dir", unpinnedStd, "--allow-unpinned-std", proj]],
+        ["audit --ci (no --std-dir)", ["audit", "--ci", "--allow-unpinned-std", proj]],
+      ];
+      for (const [label, cArgs] of ciCases) {
+        const r = runCmd(bin, cArgs);
+        const all = `${r.stdout}\n${r.stderr}`;
+        check(
+          r.status !== 0 && all.includes("StdlibIntegrityError") && all.includes("--ci"),
+          `§5c ${label} must hard-reject --allow-unpinned-std with StdlibIntegrityError, got rc=${r.status}:\n${all}`,
+        );
+      }
+
+      // 6. `std_sha256` & `unpinned-<sha256>` FP#7 cache partitioning in `tautc verify`
+      const cacheDir = join(proj, "fp7-cache");
+      const vPinCold = runCmd(bin, ["verify", "--cache-dir", cacheDir, "--std-dir", pinnedStd, "--json", proj]);
+      check(vPinCold.status === 0, `§6 pinned cold verify failed: ${vPinCold.stdout}\n${vPinCold.stderr}`);
+      const jPinCold = JSON.parse(vPinCold.stdout.trim()) as { allProved: boolean; cache_hits: number; cache_misses: number };
+      check(jPinCold.allProved && jPinCold.cache_hits === 0 && jPinCold.cache_misses === 1, `§6 pinned cold expected 0/1: ${vPinCold.stdout}`);
+      check(existsSync(join(cacheDir, "fp7", actualManifestSha)), `§6 pinned partition dir fp7/${actualManifestSha} must exist`);
+
+      const vPinWarm = runCmd(bin, ["verify", "--cache-dir", cacheDir, "--std-dir", pinnedStd, "--json", proj]);
+      check(vPinWarm.status === 0, `§6 pinned warm verify failed: ${vPinWarm.stdout}\n${vPinWarm.stderr}`);
+      const jPinWarm = JSON.parse(vPinWarm.stdout.trim()) as { allProved: boolean; cache_hits: number; cache_misses: number };
+      check(jPinWarm.allProved && jPinWarm.cache_hits === 1 && jPinWarm.cache_misses === 0, `§6 pinned warm expected 1/0: ${vPinWarm.stdout}`);
+
+      // Switching to unpinned sidecar on the SAME cacheDir MUST isolate into `unpinned-<sha256>` namespace!
+      const vUnpinCold = runCmd(bin, ["verify", "--cache-dir", cacheDir, "--std-dir", unpinnedStd, "--allow-unpinned-std", "--json", proj]);
+      check(vUnpinCold.status === 0, `§6 unpinned cold verify failed: ${vUnpinCold.stdout}\n${vUnpinCold.stderr}`);
+      const jUnpinCold = JSON.parse(vUnpinCold.stdout.trim()) as { allProved: boolean; cache_hits: number; cache_misses: number };
+      check(jUnpinCold.allProved && jUnpinCold.cache_hits === 0 && jUnpinCold.cache_misses === 1, `§6 unpinned cold expected 0/1: ${vUnpinCold.stdout}`);
+
+      const fp7Partitions = readdirSync(join(cacheDir, "fp7")).sort();
+      check(fp7Partitions.length === 2, `§6 expected 2 isolated fp7 partitions (pinned vs unpinned), got: ${JSON.stringify(fp7Partitions)}`);
+
+      // Second unpinned run hits cache
+      const vUnpinWarm = runCmd(bin, ["verify", "--cache-dir", cacheDir, "--std-dir", unpinnedStd, "--allow-unpinned-std", "--json", proj]);
+      const jUnpinWarm = JSON.parse(vUnpinWarm.stdout.trim()) as { allProved: boolean; cache_hits: number; cache_misses: number };
+      check(jUnpinWarm.allProved && jUnpinWarm.cache_hits === 1 && jUnpinWarm.cache_misses === 0, `§6 unpinned warm expected 1/0: ${vUnpinWarm.stdout}`);
+
+      // Switching back to pinned sidecar STILL hits pinned cache (zero cross-poisoning)
+      const vPinStillWarm = runCmd(bin, ["verify", "--cache-dir", cacheDir, "--std-dir", pinnedStd, "--json", proj]);
+      const jPinStillWarm = JSON.parse(vPinStillWarm.stdout.trim()) as { allProved: boolean; cache_hits: number; cache_misses: number };
+      check(jPinStillWarm.allProved && jPinStillWarm.cache_hits === 1 && jPinStillWarm.cache_misses === 0, `§6 pinned still warm expected 1/0: ${vPinStillWarm.stdout}`);
+      console.log(`  [§5-§6] --allow-unpinned-std (local OK / --ci rejected) & FP#7 std_sha256 partitioning (${engine}): OK`);
+    }
+
+    // -------------------------------------------------------------------------
+    // §7. Registry-driven C99 named UnsupportedTargetFeature refusals
+    // -------------------------------------------------------------------------
+    {
+      const c99Cases: Array<[string, string, string]> = [
+        ["Text.utf16_len", `module T.C\nlevel L1\nimport Core.Text\npub fn f(s: Text) -> Int = Text.utf16_len(s)\n`, "Text.utf16_len"],
+        ["Text.compare_scalar", `module T.C\nlevel L1\nimport Core.Text\npub fn f(a: Text, b: Text) -> Int = Text.compare_scalar(lhs: a, rhs: b)\n`, "Text.compare_scalar"],
+        ["Int.div_euclid", `module T.C\nlevel L1\nimport Core.Int\npub fn f(a: Int, b: Int) -> Int = Int.div_euclid(lhs: a, rhs: b)\n`, "Int.div_euclid"],
+        ["Int.rem_euclid", `module T.C\nlevel L1\nimport Core.Int\npub fn f(a: Int, b: Int) -> Int = Int.rem_euclid(lhs: a, rhs: b)\n`, "Int.rem_euclid"],
+        ["Float64.total_cmp", `module T.C\nlevel L1\nimport Core.Float64\npub fn f(a: Float64, b: Float64) -> Int = Float64.total_cmp(lhs: a, rhs: b)\n`, "Float64.total_cmp"],
+        ["Array.get", `module T.C\nlevel L1\nimport Core.Array\npub fn f(xs: Array(Int)) -> Int = Array.get(xs, 0)\n`, "Array.get"],
+        ["Array.set", `module T.C\nlevel L1\nimport Core.Array\npub fn f(xs: Array(Int)) -> Array(Int) = Array.set(xs, 0, value: 1)\n`, "Array.set"],
+        ["Array.concat", `module T.C\nlevel L1\nimport Core.Array\npub fn f(a: Array(Int), b: Array(Int)) -> Array(Int) = Array.concat(a, ys: b)\n`, "Array.concat"],
+        ["Array.slice", `module T.C\nlevel L1\nimport Core.Array\npub fn f(xs: Array(Int)) -> Array(Int) = Array.slice(xs, start: 0, end: 1)\n`, "Array.slice"],
+        ["Array.contains", `module T.C\nlevel L1\nimport Core.Array\npub fn f(xs: Array(Int)) -> Bool = Array.contains(xs, 1)\n`, "Array.contains"],
+        ["Array.build", `module T.C\nlevel L1\nimport Core.Array\nimport Core.ArrayBuilder\npub fn f() -> Array(Int) = Array.build(fn(b: ArrayBuilder(Int)) => b.push(1))\n`, "Array.build"],
+        ["Assert.that", `module T.C\nlevel L1\npub fn f(x: Int) -> Unit = Assert.that(x > 0, "pos")\n`, "Assert.that"],
+        ["Schedule.retry", `module T.C\nlevel L1\npub fn f() -> Int = Schedule.retry(2, fn() => 1)\n`, "Schedule.retry"],
+        ["Url.parse_literal", `module T.C\nlevel L1\npub fn f() -> Int = { let _ = Url.parse_literal("https://example.com")\n 1 }\n`, "Url.parse_literal"],
+        ["ClassList.of", `module T.C\nlevel L1\npub fn f() -> Int = { let _ = ClassList.of("btn")\n 1 }\n`, "ClassList.of"],
+        ["Debug.show", `module T.C\nlevel L1\npub fn f() -> Text = Debug.show(1)\n`, "Debug.show"],
+        ["Sql.query", `module T.C\nlevel L1\npub fn f() -> StaticText = Sql.query("SELECT 1")\n`, "Sql.query"],
+        ["Html.trusted", `module T.C\nlevel L1\npub fn f() -> StaticText = Html.trusted("<p>ok</p>")\n`, "Html.trusted"],
+        ["Shell.arg", `module T.C\nlevel L1\npub fn f() -> StaticText = Shell.arg("--ok")\n`, "Shell.arg"],
+        ["Json.decode_string", `module T.C\nlevel L1\npub fn f(s: Schema(Int, Text, Text), r: Text) -> Int = Json.decode_string(s, r)\n`, "Json.decode_string"],
+        ["Decimal.decimal_string_schema", `module T.C\nlevel L1\npub fn f() -> Schema(Decimal53(2), Text, Text) = Decimal.decimal_string_schema(2)\n`, "Decimal.decimal_string_schema"],
+        ["with_layer", `module T.C\nlevel L1\npub cap C\npub layer L provides { C } = { C: 1, }\npub fn f() -> Int = with_layer(L, fn() => 1)\n`, "with_layer"],
+      ];
+
+      for (const [label, src, wantName] of c99Cases) {
+        const cp = mkTmp("taut_p6a_c99_");
+        const co = join(cp, "out");
+        writeProjFile(cp, "src/T/C.tt", src);
+        const cr = runCmd(bin, ["build", "--c", "--no-cache", cp, "--out", co]);
+        const outAll = `${cr.stdout}\n${cr.stderr}`;
+        check(
+          cr.status !== 0 &&
+            outAll.includes("UnsupportedTargetFeature") &&
+            outAll.includes(wantName) &&
+            !outAll.includes("Unsupported or unresolved call target"),
+          `§7 C99 refusal for ${label} must report named UnsupportedTargetFeature('${wantName}') without generic fallback, got rc=${cr.status}:\n${outAll}`,
+        );
+      }
+      console.log(`  [§7] Registry-driven C99 named UnsupportedTargetFeature refusals (${c99Cases.length} intrinsics, ${engine}): OK`);
     }
 
     console.log(`\nPASS: diff_phase6a_sidecar (${engine}, ${checks} checks)`);

@@ -1,0 +1,245 @@
+namespace taut_driver
+
+// Phase 6A Wave 2A — CLI `--std-dir` / `--allow-unpinned-std` handling,
+// sidecar auto-discovery, `--ci` enforcement, and `StdlibIntegrityError` reporting.
+
+pub struct StdCliArgs {
+    pub std_dir: str,
+    pub has_std_dir: bool,
+    pub allow_unpinned: bool,
+}
+
+pub fn StdCliArgs.default() -> StdCliArgs {
+    StdCliArgs {
+        std_dir: "",
+        has_std_dir: false,
+        allow_unpinned: false,
+    }
+}
+
+pub struct ExtractedStdArgs {
+    pub ok: bool,
+    pub err_msg: str,
+    pub std_args: StdCliArgs,
+    pub rest: Vec<str>,
+}
+
+fn takes_flag_value(a: view str) -> bool {
+    a == "--args"
+        || a == "--args-file"
+        || a == "--fn"
+        || a == "--out"
+        || a == "--cache-dir"
+        || a == "--diff"
+        || a == "--seed"
+        || a == "--rlimit"
+        || a == "--std-sha256"
+        || a == "--name"
+        || a == "--template"
+        || a == "--module"
+        || a == "--max-mutants"
+        || a == "--max-schedules"
+        || a == "--runtime"
+}
+
+/// Extracts `--std-dir <path>` (or `--std-dir=<path>`) and `--allow-unpinned-std`
+/// from anywhere in the CLI argument list (global or subcommand position),
+/// preserving all other flags and value arguments verbatim.
+pub fn extract_std_cli_args(raw: Vec<str>) -> ExtractedStdArgs {
+    let std_dir: str = ""
+    let has_std_dir: bool = false
+    let allow_unpinned: bool = false
+    let rest: Vec<str> = Vec.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let a: view str = raw[i]
+        if a == "--allow-unpinned-std" {
+            allow_unpinned = true
+            i = i + 1u64
+            continue
+        }
+        if a == "--std-dir" {
+            if i + 1u64 >= raw.len() {
+                return ExtractedStdArgs {
+                    ok: false,
+                    err_msg: "--std-dir requires a <path> argument",
+                    std_args: StdCliArgs.default(),
+                    rest: Vec.new(),
+                }
+            }
+            std_dir = raw[i + 1u64].clone()
+            has_std_dir = true
+            i = i + 2u64
+            continue
+        }
+        if a.starts_with("--std-dir=") {
+            let val: view str = a[10u64..a.len()]
+            if val.len() == 0u64 {
+                return ExtractedStdArgs {
+                    ok: false,
+                    err_msg: "--std-dir requires a non-empty <path> argument",
+                    std_args: StdCliArgs.default(),
+                    rest: Vec.new(),
+                }
+            }
+            std_dir = val.to_owned()
+            has_std_dir = true
+            i = i + 1u64
+            continue
+        }
+        rest.push(a.to_owned())
+        if takes_flag_value(a) && i + 1u64 < raw.len() {
+            rest.push(raw[i + 1u64].clone())
+            i = i + 2u64
+            continue
+        }
+        i = i + 1u64
+    }
+    ExtractedStdArgs {
+        ok: true,
+        err_msg: "",
+        std_args: StdCliArgs {
+            std_dir,
+            has_std_dir,
+            allow_unpinned,
+        },
+        rest,
+    }
+}
+
+fn is_std_sidecar_candidate(dir: view str) -> bool needs { std.sys.Fs } {
+    let m1: str = "${dir}/manifest.json"
+    if (try { std.sys.Fs.exists(m1)? } catch { std.sys.IoError { .. } => false }) {
+        return true
+    }
+    let m2: str = "${dir}/${taut_core.PINNED_STD_SHA256}/manifest.json"
+    if (try { std.sys.Fs.exists(m2)? } catch { std.sys.IoError { .. } => false }) {
+        return true
+    }
+    let m3: str = "${dir}/std/${taut_core.PINNED_STD_SHA256}/manifest.json"
+    try { std.sys.Fs.exists(m3)? } catch { std.sys.IoError { .. } => false }
+}
+
+fn exe_dir_from_arg0() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let raw_opt: Option<std.bytes.Bytes> = std.sys.Env.arg0_bytes()
+    let arg0: str = match raw_opt {
+        Option.Some(b) => try { b.to_str()? } catch { std.Malformed { .. } => return Option.None },
+        Option.None => return Option.None,
+    }
+    if arg0.len() == 0u64 {
+        return Option.None
+    }
+    let full_exe: str = if arg0.contains("/") {
+        arg0
+    } else {
+        match std.sys.which(arg0, std.sys.WhichMode.BinaryOnly) {
+            Option.Some(p) => p,
+            Option.None => return Option.None,
+        }
+    }
+    Option.Some(parent_dir_of(full_exe))
+}
+
+/// Auto-discovers the `std/` sidecar directory from `<exe_dir>` or the repository/CWD layout.
+pub fn discover_std_dir() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    match exe_dir_from_arg0() {
+        Option.Some(ed) => {
+            let c1: str = "${ed}/std"
+            if is_std_sidecar_candidate(c1) { return Option.Some(c1) }
+            let c2: str = "${ed}/../std"
+            if is_std_sidecar_candidate(c2) { return Option.Some(c2) }
+            let c3: str = "${ed}/../../std"
+            if is_std_sidecar_candidate(c3) { return Option.Some(c3) }
+            let c4: str = "${ed}/../../../std"
+            if is_std_sidecar_candidate(c4) { return Option.Some(c4) }
+        },
+        Option.None => {},
+    }
+    if is_std_sidecar_candidate("std") {
+        return Option.Some("std")
+    }
+    if is_std_sidecar_candidate("../std") {
+        return Option.Some("../std")
+    }
+    Option.None
+}
+
+pub enum StdResolveResult {
+    Ok(Option<taut_core.StdSnapshot>),
+    Err(taut_core.StdlibIntegrityError),
+}
+
+/// Resolves and hash-verifies the active `StdSnapshot` in memory.
+/// - Always hard-rejects `--allow-unpinned-std` under `--ci` with `StdlibIntegrityError`.
+/// - When `--std-dir` is explicit, verifies it strictly (never falls back).
+/// - When omitted, auto-discovers `<exe_dir>/std` or repo `std/` and verifies it strictly.
+/// - Only returns `Ok(None)` when `--std-dir` is omitted and no sidecar exists on disk.
+pub fn resolve_active_std(
+    std_args: view StdCliArgs,
+    ci_mode: bool,
+) -> StdResolveResult needs { std.sys.Fs, std.sys.Env } {
+    if ci_mode && std_args.allow_unpinned {
+        return StdResolveResult.Err(taut_core.StdlibIntegrityError.new(
+            if std_args.has_std_dir { std_args.std_dir } else { "std" },
+            "`--allow-unpinned-std` is forbidden under `--ci`",
+        ))
+    }
+    let dir_opt: Option<str> = if std_args.has_std_dir {
+        Option.Some(std_args.std_dir.clone())
+    } else {
+        discover_std_dir()
+    }
+    match dir_opt {
+        Option.None => StdResolveResult.Ok(Option.None),
+        Option.Some(dir) => {
+            let opts = taut_core.StdLoadOptions {
+                std_dir: dir,
+                allow_unpinned: std_args.allow_unpinned,
+                ci_mode,
+                expected_sha256: "",
+            }
+            match taut_core.load_std_sidecar(opts) {
+                taut_core.StdLoadResult.Ok(snap) => StdResolveResult.Ok(Option.Some(snap)),
+                taut_core.StdLoadResult.Err(err) => StdResolveResult.Err(err),
+            }
+        },
+    }
+}
+
+/// Emits a clear `StdlibIntegrityError` diagnostic to stderr (and JSON to stdout when `--json`).
+pub fn report_std_integrity_error(
+    err: view taut_core.StdlibIntegrityError,
+    emit_json: bool,
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.eprintln("[${err.code}] ${err.path}: ${err.message}")
+    if emit_json {
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("{\"ok\":false,\"error\":")
+        taut_audit.push_json_str(mut buf, err.code)
+        buf.push_str(",\"diagnostics\":[{\"code\":")
+        taut_audit.push_json_str(mut buf, err.code)
+        buf.push_str(",\"file\":")
+        taut_audit.push_json_str(mut buf, err.path)
+        buf.push_str(",\"line\":0,\"col\":0,\"message\":")
+        taut_audit.push_json_str(mut buf, err.message)
+        buf.push_str("}]}\n")
+        let s: str = try { std.bytes.Bytes.into_str(move buf)? } catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"StdlibIntegrityError\"}\n" }
+        std.sys.Stdio.write_out(s)?
+    }
+}
+
+/// Computes the active `std_sha256` cache partition key for FP#7 verification caching.
+/// An explicit `--std-sha256` CLI override takes precedence; otherwise uses the loaded
+/// `StdSnapshot.cache_partition_key` (`<manifest_sha256>` or `unpinned-<manifest_sha256>`).
+pub fn active_std_cache_key(
+    snap_opt: view Option<taut_core.StdSnapshot>,
+    explicit_sha: view str,
+) -> str {
+    if explicit_sha.len() > 0u64 {
+        return explicit_sha.to_owned()
+    }
+    match snap_opt {
+        Option.Some(snap) => taut_core.StdSnapshot.cache_partition_key(snap),
+        Option.None => taut_core.PINNED_STD_SHA256.clone(),
+    }
+}

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Regenerates canonical `std/manifest.json` with deterministic UTF-8 sorted relative paths
- * and SHA-256 digests over every `.tt`, `.mjs`, and `.tmi` artifact under `std/`.
+ * and SHA-256 digests over every `.tt`, `.mjs`, `.d.ts`, and `.tmi` artifact under `std/`.
  *
  * Works under both Bun and Node:
  *   bun run std/build_manifest.ts [--pin] [--check] [--dir <path>]
@@ -22,7 +22,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "..");
 const SIDECAR_BLOOD = resolve(REPO_ROOT, "compiler/pkg/taut_core/src/std_sidecar.blood");
 const ALLOWED_ROOTS = ["Core", "Std", "runtime", "tmi"] as const;
-const ALLOWED_EXTS = [".tt", ".mjs", ".tmi"] as const;
+const ALLOWED_EXTS = [".tt", ".mjs", ".d.ts", ".tmi"] as const;
 
 interface ManifestFileEntry {
   path: string;

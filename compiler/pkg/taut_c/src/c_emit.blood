@@ -572,6 +572,23 @@ fn emit_core_expr_owned(cm: taut_interp.CoreModule, env: taut_typecheck.TypeEnv,
                     .Some(ei) => { let vi: u64 = 0u64; while vi < env.errors[ei.to_u64()].variants.len() { if env.errors[ei.to_u64()].variants[vi].name == vn { return emit_variant_ctor_lit(env, mut reg, mut fc, true, ei, vi, empty_s.view_of(), empty_s.view_of(), false) }; vi = vi + 1u64 } }, .None => {} }
                 match find_decl_in_mod(env, tm, on, taut_typecheck.DECL_KIND_ADT) {
                     .Some(ai) => { let vi: u64 = 0u64; while vi < env.adts[ai.to_u64()].variants.len() { if env.adts[ai.to_u64()].variants[vi].name == vn { let _ = ensure_c_type(env, mut reg, ty); return emit_variant_ctor_lit(env, mut reg, mut fc, false, ai, vi, empty_s.view_of(), empty_s.view_of(), false) }; vi = vi + 1u64 } }, .None => {} }
+                let mod_for_int: view str = if segs.len() == 3u64 && segs[0u64] == "Core" { segs[1u64] } else if segs.len() == 2u64 { segs[0u64] } else { "" }
+                if mod_for_int.len() > 0u64 {
+                    match taut_core.lookup_intrinsic(mod_for_int, vn) {
+                        .Some(iid) => {
+                            let ie: taut_core.IntrinsicEntry = taut_core.intrinsic_entry(iid)
+                            if !ie.c99_supported {
+                                let msg: str = if ie.c99_refusal_reason.len() > 0u64 {
+                                    ie.c99_refusal_reason.clone()
+                                } else {
+                                    cat3("C99 backend does not support '", cat3(mod_for_int, ".", vn), "'")
+                                }
+                                fc.err(msg); return "0"
+                            }
+                        }
+                        .None => {}
+                    }
+                }
             }
             fc.err("Unsupported path expression in C99 backend"); "0"
         }
@@ -661,6 +678,23 @@ fn emit_core_expr_owned(cm: taut_interp.CoreModule, env: taut_typecheck.TypeEnv,
             if flatten_callee_segs(cm, target, mut pfx) && pfx.len() > 0u64 {
                 if fc.lookup(pfx[0u64]) is .None {
                     match const_prop_val_segs(env, fc.mod_idx, pfx.view_of(), field) { .Some(v) => return v, .None => {} }
+                    let mod_for_int: view str = if pfx.len() == 2u64 && pfx[0u64] == "Core" { pfx[1u64] } else if pfx.len() == 1u64 { pfx[0u64] } else { "" }
+                    if mod_for_int.len() > 0u64 {
+                        match taut_core.lookup_intrinsic(mod_for_int, field) {
+                            .Some(iid) => {
+                                let ie: taut_core.IntrinsicEntry = taut_core.intrinsic_entry(iid)
+                                if !ie.c99_supported {
+                                    let msg: str = if ie.c99_refusal_reason.len() > 0u64 {
+                                        ie.c99_refusal_reason.clone()
+                                    } else {
+                                        cat3("C99 backend does not support '", cat3(mod_for_int, ".", field), "'")
+                                    }
+                                    fc.err(msg); return "0"
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
                 }
             }
             emit_proj_owned(cm, env, mut reg, mut fc, target, mangle_field_name(field), ty)
@@ -1186,18 +1220,23 @@ fn infer_call_res_c(cm: taut_interp.CoreModule, env: taut_typecheck.TypeEnv, mut
 
 @inline(never)
 fn extract_ns_fn(cm: taut_interp.CoreModule, callee: taut_interp.CoreId) -> Option<(str, str)> {
-    match cm.exprs[callee.raw.to_u64()] {
-        taut_interp.CoreExpr.Path { segs } => {
-            if segs.len() == 2u64 { .Some((segs[0u64].clone(), segs[1u64].clone())) }
-            else if segs.len() == 3u64 && segs[0u64] == "Core" { .Some((segs[1u64].clone(), segs[2u64].clone())) } else { .None }
-        }
-        taut_interp.CoreExpr.Field { target, field } => match cm.exprs[target.raw.to_u64()] {
-            taut_interp.CoreExpr.Var { name } => .Some((name.clone(), field.clone())),
-            taut_interp.CoreExpr.Path { segs } => if segs.len() >= 1u64 { .Some((segs[segs.len() - 1u64].clone(), field.clone())) } else { .None },
-            _ => .None,
-        },
-        _ => .None,
+    let segs: Vec<str> = Vec.new()
+    if !flatten_callee_segs(cm, callee, mut segs) {
+        return .None
     }
+    if segs.len() == 2u64 {
+        return .Some((segs[0u64].clone(), segs[1u64].clone()))
+    }
+    if segs.len() == 3u64 && segs[0u64] == "Core" {
+        return .Some((segs[1u64].clone(), segs[2u64].clone()))
+    }
+    if segs.len() >= 2u64 {
+        let last: view str = segs[segs.len() - 1u64]
+        if last == "from_decimal" || last == "from_int" || last == "from_text" {
+            return .Some((segs[segs.len() - 2u64].clone(), last.to_owned()))
+        }
+    }
+    .None
 }
 
 @inline(never)
@@ -1418,24 +1457,43 @@ fn emit_call_expr(cm: taut_interp.CoreModule, env: taut_typecheck.TypeEnv, mut r
                 return if fnm == "min" { cat3("taut_i53_min(", cat3(a, ",", b), ")") } else { cat3("taut_i53_max(", cat3(a, ",", b), ")") }
             }
             if ns == "Int" && fnm == "abs" && aids.len() == 1u64 { return cat3("taut_i53_abs(", eval_i64(cm, env, mut reg, mut fc, aids[0u64], resolve_expr_ty(cm, aids[0u64])), ")") }
-            if (ns == "Json" && fnm == "decode_string")
-                || (ns == "Sql" && fnm == "query")
-                || (ns == "Html" && fnm == "trusted")
-                || (ns == "Shell" && fnm == "arg")
-                || (ns == "Debug" && fnm == "show")
-                || (ns == "Decimal" && fnm == "decimal_string_schema")
-            {
-                fc.err(cat3("C99 backend does not support '", cat3(ns, ".", fnm), "'"))
-                return "0"
+            if find_fn_for_callee(cm, env, fc.mod_idx, callee) is .None {
+                match taut_core.lookup_intrinsic(ns, fnm) {
+                    .Some(iid) => {
+                        let ie: taut_core.IntrinsicEntry = taut_core.intrinsic_entry(iid)
+                        let msg: str = if ie.c99_refusal_reason.len() > 0u64 {
+                            ie.c99_refusal_reason.clone()
+                        } else {
+                            cat3("C99 backend does not support '", cat3(ns, ".", fnm), "'")
+                        }
+                        fc.err(msg)
+                        return "0"
+                    }
+                    .None => {}
+                }
             }
         }
         .None => {}
     }
     match cm.exprs[callee.raw.to_u64()] {
         taut_interp.CoreExpr.Var { name: cn_c } => {
-            if cn_c == "with_layer" {
-                fc.err("C99 backend does not support 'with_layer'")
-                return "0"
+            if fc.lookup(cn_c) is .None && find_fn_for_callee(cm, env, fc.mod_idx, callee) is .None {
+                match taut_core.lookup_intrinsic("", cn_c) {
+                    .Some(iid) => {
+                        if iid == taut_core.IntrinsicId.SpecialUseLemma {
+                            return "0u"
+                        }
+                        let ie: taut_core.IntrinsicEntry = taut_core.intrinsic_entry(iid)
+                        let msg: str = if ie.c99_refusal_reason.len() > 0u64 {
+                            ie.c99_refusal_reason.clone()
+                        } else {
+                            cat3("C99 backend does not support '", cn_c, "'")
+                        }
+                        fc.err(msg)
+                        return "0"
+                    }
+                    .None => {}
+                }
             }
         }
         _ => {}

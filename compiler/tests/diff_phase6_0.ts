@@ -1009,6 +1009,7 @@ pub fn exercise_async() -> Int uses { Async, Write } = {
   let s2 = Array.map_par_async([3, 4], 2, fn(x) => Scope.step_write("p", fn() => x + 1).await).await
   let tval = with_scope(fn(sc) => {
     Scope.on_abort(sc, fn() => ())
+    Scope.on_exit(sc, fn() => ())
     let _ = Scope.sleep(1).await
     let _ = Scope.timeout(100, fn() => Scope.step_read("tm", fn() => 1).await).await
     let t = Scope.spawn(sc, fn() => Scope.step_read("k", fn() => 5).await)
