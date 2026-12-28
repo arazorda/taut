@@ -1,0 +1,1687 @@
+namespace taut_js
+
+// Phase 6B Track 4: Hostile-JS `Map(k, v)` & `Set(k)` Boundary Facade,
+// JSON Wire Codecs & `.d.ts` Projection Helpers (`map_boundary.blood`).
+//
+// Security & V8/JSC Design Invariants:
+// - Pay-as-you-go: `0 B` emitted for modules that do not use `Map` or `Set`.
+// - Captured native intrinsics at module load (`_MapProtoEntries`, `_MapProtoSize`,
+//   `_MapProtoSet`, `_MapIterNext`, `_SetProtoValues`, `_SetProtoSize`, `_SetProtoAdd`,
+//   `_SetIterNext`, `_ArrayProtoSort`, `_ObjectGetPrototypeOf`, `_ObjectHasOwn`, etc.) —
+//   immune to `Map.prototype`/`Set.prototype`/iterator/`Array.prototype`/`String.prototype`
+//   monkey-patching, `Proxy`, and subclass overrides (`class EvilMap extends Map`).
+// - Validates genuine native `Map`/`Set` internal slot via `_MapProtoSize.call(raw)` /
+//   `_SetProtoSize.call(raw)` inside `try/catch` (NEVER inspects attacker-thrown errors!)
+//   AND strict prototype check (`_ObjectGetPrototypeOf(raw) === _MapProto` / `_SetProto`).
+// - Snapshots all raw entries via captured iterator `.next()` BEFORE running any inner
+//   key/value codec, defeating live-mutation attacks during iteration.
+// - Enforces `SPEC.md` §5.3 caps (`MAX_BOUNDARY_DEPTH = 32`, `MAX_BOUNDARY_NODES = 250_000`,
+//   `MAX_BOUNDARY_BYTES = 33_554_432`, `MAX_BOUNDARY_ARRAY_LEN = 1_000_000`).
+// - Rejects structurally duplicate keys under Taut canonical `Ord`/`Eq` with
+//   `Taut.Boundary.DuplicateKey` (e.g. `new Map([[{a: 1}, 10], [{a: 1}, 20]])`), and builds
+//   a canonical sorted weight-balanced persistent binary tree matching `Core.Map` / `Core.Set`.
+// - Egress walks canonical sorted entries iteratively (zero stack overflow) and allocates
+//   a fresh native `Map` / `Set` (cloned egress — mutating the returned JS `Map`/`Set`
+//   cannot corrupt Taut internal state).
+// - JSON Wire Codecs encode `Map(k, v)` as a canonical sorted JSON array of `[key, value]`
+//   pairs (zero `__proto__` / prototype-pollution hazard!) and `Set(k)` as a sorted JSON
+//   array `[k1, k2, ...]`; decode enforces single-read TOCTOU, sparse-array rejection,
+//   depth/node/byte/array caps, and structural duplicate-key rejection.
+// - `.d.ts` projection: `Map(k, v)` -> `ReadonlyMap<K, V>`, `Set(k)` -> `ReadonlySet<K>`.
+// - Strict V8/JSC hygiene: NEVER emits `Object.create(null)` or `new Array(`.
+
+pub const MAP_BOUNDARY_MAX_DEPTH: u32 = 32u32
+pub const MAP_BOUNDARY_MAX_NODES: u32 = 250000u32
+pub const MAP_BOUNDARY_MAX_BYTES: u32 = 33554432u32
+pub const MAP_BOUNDARY_MAX_LEN: u32 = 1000000u32
+
+// ============================================================================
+// 1. Type Recognition & Pay-As-You-Go Detection
+// ============================================================================
+
+fn mb_is_map_def_name(nm: view str) -> bool {
+    nm == "Core.Map.Map" || nm == "Core.Map" || nm == "Map"
+}
+
+fn mb_is_set_def_name(nm: view str) -> bool {
+    nm == "Core.Set.Set" || nm == "Core.Set" || nm == "Set"
+}
+
+/// Returns true iff `ty` is `Core.Map(k, v)` (2 type arguments).
+pub fn is_core_map_ty(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE {
+        return false
+    }
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Opaque { def, args } => args.len == 2u32 && mb_is_map_def_name(env.pool.def_name(def)),
+        taut_typecheck.TypeKind.Adt { def, args, .. } => args.len == 2u32 && mb_is_map_def_name(env.pool.def_name(def)),
+        taut_typecheck.TypeKind.Struct { def, args } => args.len == 2u32 && mb_is_map_def_name(env.pool.def_name(def)),
+        _ => false,
+    }
+}
+
+/// Returns true iff `ty` is `Core.Set(k)` (1 type argument).
+pub fn is_core_set_ty(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE {
+        return false
+    }
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Opaque { def, args } => args.len == 1u32 && mb_is_set_def_name(env.pool.def_name(def)),
+        taut_typecheck.TypeKind.Adt { def, args, .. } => args.len == 1u32 && mb_is_set_def_name(env.pool.def_name(def)),
+        taut_typecheck.TypeKind.Struct { def, args } => args.len == 1u32 && mb_is_set_def_name(env.pool.def_name(def)),
+        _ => false,
+    }
+}
+
+/// Extracts `(key_ty, val_ty)` from a `Map(k, v)` type, or `None`.
+pub fn map_type_args(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> Option<(taut_typecheck.TypeId, taut_typecheck.TypeId)> {
+    if !is_core_map_ty(env, ty) {
+        return Option.None
+    }
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Opaque { args, .. } => Option.Some((env.pool.id_at(args, 0u32), env.pool.id_at(args, 1u32))),
+        taut_typecheck.TypeKind.Adt { args, .. } => Option.Some((env.pool.id_at(args, 0u32), env.pool.id_at(args, 1u32))),
+        taut_typecheck.TypeKind.Struct { args, .. } => Option.Some((env.pool.id_at(args, 0u32), env.pool.id_at(args, 1u32))),
+        _ => Option.None,
+    }
+}
+
+/// Extracts `key_ty` from a `Set(k)` type, or `None`.
+pub fn set_type_arg(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> Option<taut_typecheck.TypeId> {
+    if !is_core_set_ty(env, ty) {
+        return Option.None
+    }
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Opaque { args, .. } => Option.Some(env.pool.id_at(args, 0u32)),
+        taut_typecheck.TypeKind.Adt { args, .. } => Option.Some(env.pool.id_at(args, 0u32)),
+        taut_typecheck.TypeKind.Struct { args, .. } => Option.Some(env.pool.id_at(args, 0u32)),
+        _ => Option.None,
+    }
+}
+
+fn mb_ty_uses_rec(
+    env: taut_typecheck.TypeEnv,
+    ty: taut_typecheck.TypeId,
+    mut seen_tys: std.Set<u32>,
+    mut seen_defs: std.Set<u32>,
+    depth: u32,
+) -> bool {
+    if depth > 48u32 || ty.raw == taut_typecheck.NO_TYPE {
+        return false
+    }
+    if is_core_map_ty(env, ty) || is_core_set_ty(env, ty) {
+        return true
+    }
+    if seen_tys.contains(ty.raw) {
+        return false
+    }
+    seen_tys.insert(ty.raw)
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Array { elem }
+        | taut_typecheck.TypeKind.Secret { inner: elem }
+        | taut_typecheck.TypeKind.Task { elem, .. }
+        | taut_typecheck.TypeKind.Ref { elem } => {
+            mb_ty_uses_rec(env, elem, mut seen_tys, mut seen_defs, depth + 1u32)
+        },
+        taut_typecheck.TypeKind.Schema { inner, .. } => {
+            mb_ty_uses_rec(env, inner, mut seen_tys, mut seen_defs, depth + 1u32)
+        },
+        taut_typecheck.TypeKind.View { msg, .. } => {
+            mb_ty_uses_rec(env, msg, mut seen_tys, mut seen_defs, depth + 1u32)
+        },
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if mb_ty_uses_rec(env, env.pool.id_at(elems, i), mut seen_tys, mut seen_defs, depth + 1u32) {
+                    return true
+                }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_typecheck.TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                if mb_ty_uses_rec(env, env.pool.field_at(fields, i).ty, mut seen_tys, mut seen_defs, depth + 1u32) {
+                    return true
+                }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_typecheck.TypeKind.Fn { params, ret, .. } => {
+            let i: u32 = 0u32
+            while i < params.len {
+                if mb_ty_uses_rec(env, env.pool.id_at(params, i), mut seen_tys, mut seen_defs, depth + 1u32) {
+                    return true
+                }
+                i = i + 1u32
+            }
+            mb_ty_uses_rec(env, ret, mut seen_tys, mut seen_defs, depth + 1u32)
+        },
+        taut_typecheck.TypeKind.Struct { def, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if mb_ty_uses_rec(env, env.pool.id_at(args, i), mut seen_tys, mut seen_defs, depth + 1u32) {
+                    return true
+                }
+                i = i + 1u32
+            }
+            if !seen_defs.contains(def.raw) {
+                seen_defs.insert(def.raw)
+                match env.struct_by_def.get_view(def.raw) {
+                    Option.Some(si) => {
+                        let s = env.structs[si.to_u64()]
+                        let fi: u64 = 0u64
+                        while fi < s.field_types.len() {
+                            if mb_ty_uses_rec(env, s.field_types[fi], mut seen_tys, mut seen_defs, depth + 1u32) {
+                                return true
+                            }
+                            fi = fi + 1u64
+                        }
+                    },
+                    Option.None => {},
+                }
+            }
+            false
+        },
+        taut_typecheck.TypeKind.Adt { def, args, .. } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if mb_ty_uses_rec(env, env.pool.id_at(args, i), mut seen_tys, mut seen_defs, depth + 1u32) {
+                    return true
+                }
+                i = i + 1u32
+            }
+            if !seen_defs.contains(def.raw) {
+                seen_defs.insert(def.raw)
+                match fg_find_adt_idx(env, def) {
+                    Option.Some(ai) => {
+                        let a = env.adts[ai]
+                        let vi: u64 = 0u64
+                        while vi < a.variants.len() {
+                            let v = a.variants[vi]
+                            let ti: u64 = 0u64
+                            while ti < v.tuple_types.len() {
+                                if mb_ty_uses_rec(env, v.tuple_types[ti], mut seen_tys, mut seen_defs, depth + 1u32) {
+                                    return true
+                                }
+                                ti = ti + 1u64
+                            }
+                            let fi: u64 = 0u64
+                            while fi < v.field_types.len() {
+                                if mb_ty_uses_rec(env, v.field_types[fi], mut seen_tys, mut seen_defs, depth + 1u32) {
+                                    return true
+                                }
+                                fi = fi + 1u64
+                            }
+                            vi = vi + 1u64
+                        }
+                    },
+                    Option.None => {},
+                }
+            }
+            false
+        },
+        taut_typecheck.TypeKind.Opaque { def, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if mb_ty_uses_rec(env, env.pool.id_at(args, i), mut seen_tys, mut seen_defs, depth + 1u32) {
+                    return true
+                }
+                i = i + 1u32
+            }
+            if !seen_defs.contains(def.raw) {
+                seen_defs.insert(def.raw)
+                match env.opaque_by_def.get_view(def.raw) {
+                    Option.Some(oi) => {
+                        let op = env.opaques[oi.to_u64()]
+                        if !op.is_foreign && op.base_ty.raw != taut_typecheck.NO_TYPE {
+                            if mb_ty_uses_rec(env, op.base_ty, mut seen_tys, mut seen_defs, depth + 1u32) {
+                                return true
+                            }
+                        }
+                    },
+                    Option.None => {},
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Returns true iff `ty` (or any transitively referenced field/variant/arg) uses `Map` or `Set`.
+pub fn ty_uses_map_or_set(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool {
+    let seen_tys: std.Set<u32> = std.Set.new()
+    let seen_defs: std.Set<u32> = std.Set.new()
+    mb_ty_uses_rec(env, ty, mut seen_tys, mut seen_defs, 0u32)
+}
+
+/// Pay-as-you-go check: returns true iff module `mod_idx` references `Map` or `Set` in any
+/// function signature, struct, ADT, opaque, or top-level binding.
+pub fn module_uses_map_or_set(env: taut_typecheck.TypeEnv, mod_idx: u64) -> bool {
+    if mod_idx >= env.modules.len() {
+        return false
+    }
+    let m = env.modules[mod_idx]
+    let seen_tys: std.Set<u32> = std.Set.new()
+    let seen_defs: std.Set<u32> = std.Set.new()
+    let fi: u64 = 0u64
+    while fi < m.fn_ids.len() {
+        let f = env.fns[m.fn_ids[fi].to_u64()]
+        let pi: u64 = 0u64
+        while pi < f.param_types.len() {
+            if mb_ty_uses_rec(env, f.param_types[pi], mut seen_tys, mut seen_defs, 0u32) {
+                return true
+            }
+            pi = pi + 1u64
+        }
+        if mb_ty_uses_rec(env, f.ret_type, mut seen_tys, mut seen_defs, 0u32) {
+            return true
+        }
+        fi = fi + 1u64
+    }
+    let si: u64 = 0u64
+    while si < m.struct_ids.len() {
+        let s = env.structs[m.struct_ids[si].to_u64()]
+        let sfi: u64 = 0u64
+        while sfi < s.field_types.len() {
+            if mb_ty_uses_rec(env, s.field_types[sfi], mut seen_tys, mut seen_defs, 0u32) {
+                return true
+            }
+            sfi = sfi + 1u64
+        }
+        si = si + 1u64
+    }
+    let ai: u64 = 0u64
+    while ai < m.adt_ids.len() {
+        let a = env.adts[m.adt_ids[ai].to_u64()]
+        let vi: u64 = 0u64
+        while vi < a.variants.len() {
+            let v = a.variants[vi]
+            let ti: u64 = 0u64
+            while ti < v.tuple_types.len() {
+                if mb_ty_uses_rec(env, v.tuple_types[ti], mut seen_tys, mut seen_defs, 0u32) {
+                    return true
+                }
+                ti = ti + 1u64
+            }
+            let vfi: u64 = 0u64
+            while vfi < v.field_types.len() {
+                if mb_ty_uses_rec(env, v.field_types[vfi], mut seen_tys, mut seen_defs, 0u32) {
+                    return true
+                }
+                vfi = vfi + 1u64
+            }
+            vi = vi + 1u64
+        }
+        ai = ai + 1u64
+    }
+    let oi: u64 = 0u64
+    while oi < m.opaque_ids.len() {
+        let op = env.opaques[m.opaque_ids[oi].to_u64()]
+        if !op.is_foreign && op.base_ty.raw != taut_typecheck.NO_TYPE {
+            if mb_ty_uses_rec(env, op.base_ty, mut seen_tys, mut seen_defs, 0u32) {
+                return true
+            }
+        }
+        oi = oi + 1u64
+    }
+    let li: u64 = 0u64
+    while li < m.let_ids.len() {
+        let lt = env.lets[m.let_ids[li].to_u64()]
+        if mb_ty_uses_rec(env, lt.ty, mut seen_tys, mut seen_defs, 0u32) {
+            return true
+        }
+        li = li + 1u64
+    }
+    false
+}
+
+/// Pay-as-you-go emitter: returns `0 B` (`""`) when `uses_map_or_set == false`.
+pub fn emit_map_boundary_runtime_if_used(uses_map_or_set: bool) -> str {
+    if !uses_map_or_set {
+        return ""
+    }
+    emit_map_boundary_runtime_js()
+}
+
+// ============================================================================
+// 2. Hostile-JS `Map`/`Set` Boundary Runtime Prelude (Captured Intrinsics)
+// ============================================================================
+
+/// Emits the pay-as-you-go JS runtime for `Map`/`Set` boundary ingress, egress,
+/// canonical persistent balanced tree construction/traversal, iterative structural
+/// `Ord` comparison, and JSON wire codecs.
+///
+/// Strict V8/JSC invariants:
+/// - Zero `Object.create(null)` and zero `new Array(`.
+/// - All native prototypes/getters/iterators captured at module load.
+/// - All emitted runtime classes have frozen prototypes with `then: undefined`
+///   and `constructor: undefined`.
+pub fn emit_map_boundary_runtime_js() -> str {
+    r#"// Taut Phase 6B — Hostile-JS Map/Set Boundary Runtime (pay-as-you-go).
+const _NativeMap = Map;
+const _NativeSet = Set;
+const _MapProto = Map.prototype;
+const _SetProto = Set.prototype;
+const _MapProtoEntries = Map.prototype.entries;
+const _MapProtoSize = Object.getOwnPropertyDescriptor(Map.prototype, "size").get;
+const _MapProtoSet = Map.prototype.set;
+const _MapIterNext = Object.getPrototypeOf(new Map().entries()).next;
+const _SetProtoValues = Set.prototype.values;
+const _SetProtoSize = Object.getOwnPropertyDescriptor(Set.prototype, "size").get;
+const _SetProtoAdd = Set.prototype.add;
+const _SetIterNext = Object.getPrototypeOf(new Set().values()).next;
+const _ObjectGetPrototypeOf = Object.getPrototypeOf;
+const _ObjectHasOwn = Object.hasOwn;
+const _ObjectFreeze = Object.freeze;
+const _ObjectKeys = Object.keys;
+const _ArrayIsArray = Array.isArray;
+const _ArrayProtoSort = Array.prototype.sort;
+const _ArrayProtoPush = Array.prototype.push;
+const _ArrayProtoPop = Array.prototype.pop;
+const _ArrayProtoConcat = Array.prototype.concat;
+const _NumberIsSafeInteger = Number.isSafeInteger;
+const _StrCharCodeAt = String.prototype.charCodeAt;
+
+// Canonical persistent weight-balanced binary tree representation matching `Core.Map` / `Core.Set`.
+// Frozen-shape ES classes (V8 Fast Properties, never dictionary-mode null-proto objects).
+class _MapEmpty {
+  constructor() {
+    this._tag = 0;
+    this.size = 0;
+  }
+}
+Object.defineProperty(_MapEmpty.prototype, "then", { value: undefined, enumerable: false, writable: false, configurable: false });
+Object.defineProperty(_MapEmpty.prototype, "constructor", { value: undefined, enumerable: false, writable: false, configurable: false });
+_ObjectFreeze(_MapEmpty.prototype);
+const _MAP_EMPTY = _ObjectFreeze(new _MapEmpty());
+
+class _MapNode {
+  constructor(size, key, value, left, right) {
+    this._tag = 1;
+    this.size = size;
+    this.key = key;
+    this.value = value;
+    this.left = left;
+    this.right = right;
+  }
+}
+Object.defineProperty(_MapNode.prototype, "then", { value: undefined, enumerable: false, writable: false, configurable: false });
+Object.defineProperty(_MapNode.prototype, "constructor", { value: undefined, enumerable: false, writable: false, configurable: false });
+_ObjectFreeze(_MapNode.prototype);
+
+class _SetEmpty {
+  constructor() {
+    this._tag = 0;
+    this.size = 0;
+  }
+}
+Object.defineProperty(_SetEmpty.prototype, "then", { value: undefined, enumerable: false, writable: false, configurable: false });
+Object.defineProperty(_SetEmpty.prototype, "constructor", { value: undefined, enumerable: false, writable: false, configurable: false });
+_ObjectFreeze(_SetEmpty.prototype);
+const _SET_EMPTY = _ObjectFreeze(new _SetEmpty());
+
+class _SetNode {
+  constructor(size, key, left, right) {
+    this._tag = 1;
+    this.size = size;
+    this.key = key;
+    this.left = left;
+    this.right = right;
+  }
+}
+Object.defineProperty(_SetNode.prototype, "then", { value: undefined, enumerable: false, writable: false, configurable: false });
+Object.defineProperty(_SetNode.prototype, "constructor", { value: undefined, enumerable: false, writable: false, configurable: false });
+_ObjectFreeze(_SetNode.prototype);
+
+function _mbMkMapEmpty() { return _MAP_EMPTY; }
+function _mbMkMapNode(sz, k, v, l, r) { return _ObjectFreeze(new _MapNode(sz, k, v, l, r)); }
+function _mbMkSetEmpty() { return _SET_EMPTY; }
+function _mbMkSetNode(sz, k, l, r) { return _ObjectFreeze(new _SetNode(sz, k, l, r)); }
+
+// Perfectly balanced O(n) BST builder from sorted unique entries (max recursion depth <= 20 for <= 250k nodes).
+function _mbBuildMapBalanced(entries, lo, hi, mkEmpty, mkNode) {
+  if (lo >= hi) return mkEmpty();
+  const mid = lo + ((hi - lo) >> 1);
+  const left = _mbBuildMapBalanced(entries, lo, mid, mkEmpty, mkNode);
+  const right = _mbBuildMapBalanced(entries, mid + 1, hi, mkEmpty, mkNode);
+  const pair = entries[mid];
+  return mkNode(hi - lo, pair[0], pair[1], left, right);
+}
+
+function _mbBuildSetBalanced(keys, lo, hi, mkEmpty, mkNode) {
+  if (lo >= hi) return mkEmpty();
+  const mid = lo + ((hi - lo) >> 1);
+  const left = _mbBuildSetBalanced(keys, lo, mid, mkEmpty, mkNode);
+  const right = _mbBuildSetBalanced(keys, mid + 1, hi, mkEmpty, mkNode);
+  return mkNode(hi - lo, keys[mid], left, right);
+}
+
+// Iterative in-order tree walkers (supports both `_MapNode`/`_SetNode` named fields AND
+// Taut tuple-ADT layout `{ _tag: 1, _0: size, _1: key, _2: val/left, _3: left/right, _4: right }`).
+function _mbMapEntries(root) {
+  const out = [];
+  if (root === null || root === undefined || typeof root !== "object") return out;
+  const stk = [];
+  let cur = root;
+  while ((cur !== null && cur !== undefined && cur._tag === 1) || stk.length > 0) {
+    while (cur !== null && cur !== undefined && cur._tag === 1) {
+      _ArrayProtoPush.call(stk, cur);
+      cur = _ObjectHasOwn(cur, "left") ? cur.left : cur._3;
+    }
+    const node = _ArrayProtoPop.call(stk);
+    const k = _ObjectHasOwn(node, "key") ? node.key : node._1;
+    const v = _ObjectHasOwn(node, "value") ? node.value : node._2;
+    _ArrayProtoPush.call(out, [k, v]);
+    cur = _ObjectHasOwn(node, "right") ? node.right : node._4;
+  }
+  return out;
+}
+
+function _mbSetKeys(root) {
+  const out = [];
+  if (root === null || root === undefined || typeof root !== "object") return out;
+  const stk = [];
+  let cur = root;
+  while ((cur !== null && cur !== undefined && cur._tag === 1) || stk.length > 0) {
+    while (cur !== null && cur !== undefined && cur._tag === 1) {
+      _ArrayProtoPush.call(stk, cur);
+      cur = _ObjectHasOwn(cur, "left") ? cur.left : (_ObjectHasOwn(cur, "_4") ? cur._3 : cur._2);
+    }
+    const node = _ArrayProtoPop.call(stk);
+    const k = _ObjectHasOwn(node, "key") ? node.key : node._1;
+    _ArrayProtoPush.call(out, k);
+    cur = _ObjectHasOwn(node, "right") ? node.right : (_ObjectHasOwn(node, "_4") ? cur._4 : node._3);
+  }
+  return out;
+}
+
+// Canonical Unicode scalar string comparator (SPEC §3.3 `Text.compare_scalar`),
+// immune to `String.prototype.codePointAt` / `charCodeAt` monkey-patching.
+function _mbTextCompareScalar(a, b) {
+  let i = 0, j = 0;
+  const na = a.length, nb = b.length;
+  while (i < na && j < nb) {
+    let ca = _StrCharCodeAt.call(a, i);
+    if (ca >= 0xD800 && ca <= 0xDBFF && i + 1 < na) {
+      const lo = _StrCharCodeAt.call(a, i + 1);
+      if (lo >= 0xDC00 && lo <= 0xDFFF) {
+        ca = ((ca - 0xD800) << 10) + (lo - 0xDC00) + 0x10000;
+        i += 2;
+      } else {
+        i += 1;
+      }
+    } else {
+      i += 1;
+    }
+    let cb = _StrCharCodeAt.call(b, j);
+    if (cb >= 0xD800 && cb <= 0xDBFF && j + 1 < nb) {
+      const lo = _StrCharCodeAt.call(b, j + 1);
+      if (lo >= 0xDC00 && lo <= 0xDFFF) {
+        cb = ((cb - 0xD800) << 10) + (lo - 0xDC00) + 0x10000;
+        j += 2;
+      } else {
+        j += 1;
+      }
+    } else {
+      j += 1;
+    }
+    if (ca !== cb) return ca < cb ? -1 : 1;
+  }
+  return i < na ? 1 : j < nb ? -1 : 0;
+}
+
+function _mbValRank(v) {
+  if (v === undefined) return 0;
+  if (v === null) return 1;
+  const t = typeof v;
+  if (t === "boolean") return 2;
+  if (t === "number") return 3;
+  if (t === "bigint") return 4;
+  if (t === "string") return 5;
+  if (_ArrayIsArray(v)) return 6;
+  if (v instanceof _MapEmpty || v instanceof _MapNode) return 7;
+  if (v instanceof _SetEmpty || v instanceof _SetNode) return 8;
+  return 9;
+}
+
+// Iterative structural canonical `Ord` comparator (zero recursion / stack-overflow safe).
+function _mbOrdCmp(a, b) {
+  const stk = [a, b];
+  while (stk.length > 0) {
+    const y = _ArrayProtoPop.call(stk);
+    const x = _ArrayProtoPop.call(stk);
+    if (x === y) continue;
+    const rx = _mbValRank(x);
+    const ry = _mbValRank(y);
+    if (rx !== ry) return rx < ry ? -1 : 1;
+    if (rx === 2) return x ? 1 : -1;
+    if (rx === 3 || rx === 4) return x < y ? -1 : x > y ? 1 : 0;
+    if (rx === 5) {
+      const sc = _mbTextCompareScalar(x, y);
+      if (sc !== 0) return sc;
+      continue;
+    }
+    if (rx === 6) {
+      const nx = x.length, ny = y.length;
+      const mn = nx < ny ? nx : ny;
+      if (nx !== ny) _ArrayProtoPush.call(stk, nx, ny);
+      for (let i = mn - 1; i >= 0; i--) _ArrayProtoPush.call(stk, x[i], y[i]);
+      continue;
+    }
+    if (rx === 7) {
+      const ex = _mbMapEntries(x);
+      const ey = _mbMapEntries(y);
+      const nx = ex.length, ny = ey.length;
+      const mn = nx < ny ? nx : ny;
+      if (nx !== ny) _ArrayProtoPush.call(stk, nx, ny);
+      for (let i = mn - 1; i >= 0; i--) {
+        _ArrayProtoPush.call(stk, ex[i][1], ey[i][1]);
+        _ArrayProtoPush.call(stk, ex[i][0], ey[i][0]);
+      }
+      continue;
+    }
+    if (rx === 8) {
+      const kx = _mbSetKeys(x);
+      const ky = _mbSetKeys(y);
+      const nx = kx.length, ny = ky.length;
+      const mn = nx < ny ? nx : ny;
+      if (nx !== ny) _ArrayProtoPush.call(stk, nx, ny);
+      for (let i = mn - 1; i >= 0; i--) _ArrayProtoPush.call(stk, kx[i], ky[i]);
+      continue;
+    }
+    if (_ObjectHasOwn(x, "_tag") && _ObjectHasOwn(y, "_tag") && typeof x._tag === "number" && typeof y._tag === "number") {
+      if (x._tag !== y._tag) return x._tag < y._tag ? -1 : 1;
+    } else if (_ObjectHasOwn(x, "tag") && _ObjectHasOwn(y, "tag") && typeof x.tag === "string" && typeof y.tag === "string") {
+      const tc = _mbTextCompareScalar(x.tag, y.tag);
+      if (tc !== 0) return tc;
+    }
+    const kx = _ObjectKeys(x);
+    const ky = _ObjectKeys(y);
+    _ArrayProtoSort.call(kx, _mbTextCompareScalar);
+    _ArrayProtoSort.call(ky, _mbTextCompareScalar);
+    const nx = kx.length, ny = ky.length;
+    const mn = nx < ny ? nx : ny;
+    if (nx !== ny) _ArrayProtoPush.call(stk, nx, ny);
+    for (let i = mn - 1; i >= 0; i--) {
+      _ArrayProtoPush.call(stk, x[kx[i]], y[ky[i]]);
+      _ArrayProtoPush.call(stk, kx[i], ky[i]);
+    }
+  }
+  return 0;
+}
+
+function _mbIsBndFail(v) {
+  return v !== null && v !== undefined && typeof v === "object" && v._bf === true;
+}
+
+function _mbBfDupKey(label, secret) {
+  return _bfCap("Taut.Boundary.DuplicateKey", secret ? "Duplicate secret key (redacted)" : "Structurally duplicate key in " + label, label, secret);
+}
+
+// Hostile-JS Map ingress: validates genuine native `Map` internal slot + strict prototype,
+// snapshots entries before decoding, enforces §5.3 caps, rejects structurally duplicate keys,
+// and constructs a canonical sorted weight-balanced persistent tree.
+function _mbIngressMap(raw, d, b, secret, decK, decV, cmpK, kCont, vCont, kSec, vSec, mkEmpty, mkNode) {
+  if (d >= 32) return _bfCap("Taut.Boundary.DepthLimitExceeded", "Maximum nesting depth (32) exceeded", "Map", secret);
+  if (b !== null && ++b.nodes > 250000) return _bfCap("Taut.Boundary.NodeLimitExceeded", "Maximum node count (250000) exceeded", "Map", secret);
+  if (raw === null || typeof raw !== "object") return _bfType("Map", secret);
+  let _sz;
+  try {
+    _sz = _MapProtoSize.call(raw);
+  } catch {
+    return _bfType("Map", secret);
+  }
+  let _pr;
+  try {
+    _pr = _ObjectGetPrototypeOf(raw);
+  } catch {
+    return _bfType("Map", secret);
+  }
+  if (_pr !== _MapProto) return _bfType("Map", secret);
+  if (typeof _sz !== "number" || !_NumberIsSafeInteger(_sz) || _sz < 0 || _sz > 1000000) {
+    return _bfCap("Taut.Boundary.ArrayLimitExceeded", "Map size exceeds 1000000 limit", "Map", secret);
+  }
+  if (b !== null && b.nodes + _sz * 2 > 250000) {
+    return _bfCap("Taut.Boundary.NodeLimitExceeded", "Maximum node count (250000) exceeded", "Map", secret);
+  }
+  // Snapshot raw entries via captured intrinsics BEFORE invoking any inner decoder (immune to live mutation!).
+  const _snap = [];
+  try {
+    const _it = _MapProtoEntries.call(raw);
+    while (true) {
+      const _st = _MapIterNext.call(_it);
+      if (_st.done) break;
+      const _pair = _st.value;
+      _ArrayProtoPush.call(_snap, [_pair[0], _pair[1]]);
+      if (_snap.length > _sz) return _bfType("Map", secret);
+    }
+  } catch {
+    return _bfType("Map", secret);
+  }
+  if (_snap.length !== _sz) return _bfType("Map", secret);
+  const _subKSec = kSec ? true : secret;
+  const _subVSec = vSec ? true : secret;
+  const _dec = [];
+  for (let _i = 0; _i < _sz; _i++) {
+    const _entry = _snap[_i];
+    if (!kCont && b !== null && ++b.nodes > 250000) {
+      return _bfCap("Taut.Boundary.NodeLimitExceeded", "Maximum node count (250000) exceeded", "Map", _subKSec).idx(_i);
+    }
+    let _dk;
+    try {
+      _dk = decK(_entry[0], d + 1, b, _subKSec);
+    } catch {
+      return _bfType("MapKey", _subKSec).field("key").idx(_i);
+    }
+    if (_mbIsBndFail(_dk)) return _dk.field("key").idx(_i);
+    if (!vCont && b !== null && ++b.nodes > 250000) {
+      return _bfCap("Taut.Boundary.NodeLimitExceeded", "Maximum node count (250000) exceeded", "Map", _subVSec).idx(_i);
+    }
+    let _dv;
+    try {
+      _dv = decV(_entry[1], d + 1, b, _subVSec);
+    } catch {
+      return _bfType("MapValue", _subVSec).field("value").idx(_i);
+    }
+    if (_mbIsBndFail(_dv)) return _dv.field("value").idx(_i);
+    _ArrayProtoPush.call(_dec, [_dk, _dv, _i]);
+  }
+  const _cmp = cmpK !== null && cmpK !== undefined ? cmpK : _mbOrdCmp;
+  _ArrayProtoSort.call(_dec, (x, y) => {
+    const _c = _cmp(x[0], y[0]);
+    return _c !== 0 ? _c : (x[2] - y[2]);
+  });
+  for (let _i = 1; _i < _dec.length; _i++) {
+    if (_cmp(_dec[_i - 1][0], _dec[_i][0]) === 0) {
+      return _mbBfDupKey("Map", _subKSec).idx(_dec[_i][2]);
+    }
+  }
+  return _mbBuildMapBalanced(_dec, 0, _dec.length, mkEmpty || _mbMkMapEmpty, mkNode || _mbMkMapNode);
+}
+
+// Hostile-JS Set ingress: validates genuine native `Set` internal slot + strict prototype,
+// snapshots values before decoding, enforces §5.3 caps, rejects structurally duplicate keys,
+// and constructs a canonical sorted weight-balanced persistent tree.
+function _mbIngressSet(raw, d, b, secret, decK, cmpK, kCont, kSec, mkEmpty, mkNode) {
+  if (d >= 32) return _bfCap("Taut.Boundary.DepthLimitExceeded", "Maximum nesting depth (32) exceeded", "Set", secret);
+  if (b !== null && ++b.nodes > 250000) return _bfCap("Taut.Boundary.NodeLimitExceeded", "Maximum node count (250000) exceeded", "Set", secret);
+  if (raw === null || typeof raw !== "object") return _bfType("Set", secret);
+  let _sz;
+  try {
+    _sz = _SetProtoSize.call(raw);
+  } catch {
+    return _bfType("Set", secret);
+  }
+  let _pr;
+  try {
+    _pr = _ObjectGetPrototypeOf(raw);
+  } catch {
+    return _bfType("Set", secret);
+  }
+  if (_pr !== _SetProto) return _bfType("Set", secret);
+  if (typeof _sz !== "number" || !_NumberIsSafeInteger(_sz) || _sz < 0 || _sz > 1000000) {
+    return _bfCap("Taut.Boundary.ArrayLimitExceeded", "Set size exceeds 1000000 limit", "Set", secret);
+  }
+  if (b !== null && b.nodes + _sz > 250000) {
+    return _bfCap("Taut.Boundary.NodeLimitExceeded", "Maximum node count (250000) exceeded", "Set", secret);
+  }
+  const _snap = [];
+  try {
+    const _it = _SetProtoValues.call(raw);
+    while (true) {
+      const _st = _SetIterNext.call(_it);
+      if (_st.done) break;
+      _ArrayProtoPush.call(_snap, _st.value);
+      if (_snap.length > _sz) return _bfType("Set", secret);
+    }
+  } catch {
+    return _bfType("Set", secret);
+  }
+  if (_snap.length !== _sz) return _bfType("Set", secret);
+  const _subKSec = kSec ? true : secret;
+  const _dec = [];
+  for (let _i = 0; _i < _sz; _i++) {
+    if (!kCont && b !== null && ++b.nodes > 250000) {
+      return _bfCap("Taut.Boundary.NodeLimitExceeded", "Maximum node count (250000) exceeded", "Set", _subKSec).idx(_i);
+    }
+    let _dk;
+    try {
+      _dk = decK(_snap[_i], d + 1, b, _subKSec);
+    } catch {
+      return _bfType("SetElement", _subKSec).idx(_i);
+    }
+    if (_mbIsBndFail(_dk)) return _dk.idx(_i);
+    _ArrayProtoPush.call(_dec, [_dk, _i]);
+  }
+  const _cmp = cmpK !== null && cmpK !== undefined ? cmpK : _mbOrdCmp;
+  _ArrayProtoSort.call(_dec, (x, y) => {
+    const _c = _cmp(x[0], y[0]);
+    return _c !== 0 ? _c : (x[1] - y[1]);
+  });
+  const _keys = [];
+  for (let _i = 0; _i < _dec.length; _i++) {
+    if (_i > 0 && _cmp(_dec[_i - 1][0], _dec[_i][0]) === 0) {
+      return _mbBfDupKey("Set", _subKSec).idx(_dec[_i][1]);
+    }
+    _ArrayProtoPush.call(_keys, _dec[_i][0]);
+  }
+  return _mbBuildSetBalanced(_keys, 0, _keys.length, mkEmpty || _mbMkSetEmpty, mkNode || _mbMkSetNode);
+}
+
+// Cloned Egress: walks canonical sorted entries and returns a fresh native `Map` / `Set`.
+// Mutating the returned JS `Map` or `Set` cannot corrupt Taut internal persistent trees.
+function _mbEgressMap(tree, outK, outV) {
+  const _entries = _mbMapEntries(tree);
+  const _out = new _NativeMap();
+  for (let _i = 0, _n = _entries.length; _i < _n; _i++) {
+    const _pair = _entries[_i];
+    _MapProtoSet.call(_out, outK(_pair[0]), outV(_pair[1]));
+  }
+  return _out;
+}
+
+function _mbEgressSet(tree, outK) {
+  const _keys = _mbSetKeys(tree);
+  const _out = new _NativeSet();
+  for (let _i = 0, _n = _keys.length; _i < _n; _i++) {
+    _SetProtoAdd.call(_out, outK(_keys[_i]));
+  }
+  return _out;
+}
+
+// JSON Wire Codec for `Map(k, v)`:
+// - Encodes as canonical sorted JSON array of `[key, value]` pairs (zero `__proto__` hazard!).
+// - Decodes JSON array of 2-element `[key, value]` pairs with single-read TOCTOU,
+//   sparse-array rejection, depth/node/byte/array caps, and structural duplicate-key rejection.
+function _mbWireMapSchema(keySchema, valSchema, cmpK, mkEmpty, mkNode) {
+  const _cmp = cmpK !== null && cmpK !== undefined ? cmpK : _mbOrdCmp;
+  return _ObjectFreeze({
+    _tautSchema: "Map(" + keySchema._tautSchema + ", " + valSchema._tautSchema + ")",
+    _mode: "wire",
+    _decode(raw, budget, path) {
+      const _b = _scMkBudget(budget);
+      const _p = _scMkPath(path);
+      const _errs = [];
+      try {
+        if (_p.length >= 32) {
+          _scPushErr(_errs, "Taut.Boundary.DepthLimitExceeded", "Maximum nesting depth (32) exceeded", _p, false);
+          return _scFail(_errs);
+        }
+        if (++_b.nodes > 250000) {
+          _scPushErr(_errs, "Taut.Boundary.NodeLimitExceeded", "Maximum node count (250000) exceeded", _p, false);
+          return _scFail(_errs);
+        }
+        if (!_ArrayIsArray(raw)) {
+          _scPushErr(_errs, "Taut.Boundary.TypeMismatch", "Expected JSON array of [key, value] pairs for Map", _p, false);
+          return _scFail(_errs);
+        }
+        const _len = raw.length;
+        if (typeof _len !== "number" || !_NumberIsSafeInteger(_len) || _len < 0 || _len > 1000000) {
+          _scPushErr(_errs, "Taut.Boundary.ArrayLimitExceeded", "Map wire array length exceeds 1000000 limit", _p, false);
+          return _scFail(_errs);
+        }
+        if (_b.nodes + _len * 2 > 250000) {
+          _scPushErr(_errs, "Taut.Boundary.NodeLimitExceeded", "Maximum node count (250000) exceeded", _p, false);
+          return _scFail(_errs);
+        }
+        const _dec = [];
+        for (let _i = 0; _i < _len; _i++) {
+          const _ep = _ArrayProtoConcat.call(_p, [String(_i)]);
+          if (!_ObjectHasOwn(raw, _i)) {
+            _scPushErr(_errs, "Taut.Boundary.SparseArray", "Sparse array hole at index " + _i, _ep, false);
+            continue;
+          }
+          const _entry = raw[_i];
+          if (!_ArrayIsArray(_entry)) {
+            _scPushErr(_errs, "Taut.Boundary.TypeMismatch", "Expected 2-element [key, value] tuple at index " + _i, _ep, false);
+            continue;
+          }
+          const _elen = _entry.length;
+          if (_elen !== 2) {
+            _scPushErr(_errs, "Taut.Boundary.TypeMismatch", "Expected 2-element [key, value] tuple at index " + _i, _ep, false);
+            continue;
+          }
+          if (!_ObjectHasOwn(_entry, 0)) {
+            _scPushErr(_errs, "Taut.Boundary.SparseArray", "Sparse array hole at key position of entry " + _i, _ep, false);
+            continue;
+          }
+          if (!_ObjectHasOwn(_entry, 1)) {
+            _scPushErr(_errs, "Taut.Boundary.SparseArray", "Sparse array hole at value position of entry " + _i, _ep, false);
+            continue;
+          }
+          const _rk = _entry[0];
+          const _rv = _entry[1];
+          const _kPreNodes = _b.nodes;
+          const _kr = keySchema._decode(_rk, _b, _ep);
+          if (_b.nodes === _kPreNodes && ++_b.nodes > 250000) {
+            _scPushErr(_errs, "Taut.Boundary.NodeLimitExceeded", "Maximum node count (250000) exceeded", _ep, false);
+            return _scFail(_errs);
+          }
+          if (!_kr.ok) {
+            for (let _j = 0; _j < _kr.errors.length; _j++) _ArrayProtoPush.call(_errs, _kr.errors[_j]);
+            if (_b.nodes > 250000 || _b.bytes > 33554432) return _scFail(_errs);
+          }
+          const _vPreNodes = _b.nodes;
+          const _vr = valSchema._decode(_rv, _b, _ep);
+          if (_b.nodes === _vPreNodes && ++_b.nodes > 250000) {
+            _scPushErr(_errs, "Taut.Boundary.NodeLimitExceeded", "Maximum node count (250000) exceeded", _ep, false);
+            return _scFail(_errs);
+          }
+          if (!_vr.ok) {
+            for (let _j = 0; _j < _vr.errors.length; _j++) _ArrayProtoPush.call(_errs, _vr.errors[_j]);
+            if (_b.nodes > 250000 || _b.bytes > 33554432) return _scFail(_errs);
+          }
+          if (_kr.ok && _vr.ok) {
+            _ArrayProtoPush.call(_dec, [_kr.value, _vr.value, _i]);
+          }
+        }
+        if (_errs.length > 0) return _scFail(_errs);
+        _ArrayProtoSort.call(_dec, (x, y) => {
+          const _c = _cmp(x[0], y[0]);
+          return _c !== 0 ? _c : (x[2] - y[2]);
+        });
+        for (let _i = 1; _i < _dec.length; _i++) {
+          if (_cmp(_dec[_i - 1][0], _dec[_i][0]) === 0) {
+            _scPushErr(_errs, "Taut.Boundary.DuplicateKey", "Structurally duplicate key in Map wire payload", _ArrayProtoConcat.call(_p, [String(_dec[_i][2])]), false);
+          }
+        }
+        if (_errs.length > 0) return _scFail(_errs);
+        return _scOk(_mbBuildMapBalanced(_dec, 0, _dec.length, mkEmpty || _mbMkMapEmpty, mkNode || _mbMkMapNode));
+      } catch {
+        _scPushErr(_errs, "Taut.Boundary.TypeMismatch", "Hostile or unreadable Map wire payload", _p, false);
+        return _scFail(_errs);
+      }
+    },
+    _encode(val, path) {
+      const _p = _scMkPath(path);
+      if (val === null || val === undefined || typeof val !== "object" || (val._tag !== 0 && val._tag !== 1)) {
+        throw _scEncFail("Taut.Boundary.TypeMismatch", "Expected canonical Map tree for wire encoding", _p);
+      }
+      const _entries = _mbMapEntries(val);
+      const _out = [];
+      for (let _i = 0, _n = _entries.length; _i < _n; _i++) {
+        const _ep = _ArrayProtoConcat.call(_p, [String(_i)]);
+        const _pair = _entries[_i];
+        _ArrayProtoPush.call(_out, _ObjectFreeze([keySchema._encode(_pair[0], _ep), valSchema._encode(_pair[1], _ep)]));
+      }
+      return _ObjectFreeze(_out);
+    },
+  });
+}
+
+// JSON Wire Codec for `Set(k)`:
+// - Encodes as canonical sorted JSON array `[k1, k2, ...]`.
+// - Decodes JSON array with single-read TOCTOU, sparse-array rejection,
+//   depth/node/byte/array caps, and structural duplicate-key rejection.
+function _mbWireSetSchema(keySchema, cmpK, mkEmpty, mkNode) {
+  const _cmp = cmpK !== null && cmpK !== undefined ? cmpK : _mbOrdCmp;
+  return _ObjectFreeze({
+    _tautSchema: "Set(" + keySchema._tautSchema + ")",
+    _mode: "wire",
+    _decode(raw, budget, path) {
+      const _b = _scMkBudget(budget);
+      const _p = _scMkPath(path);
+      const _errs = [];
+      try {
+        if (_p.length >= 32) {
+          _scPushErr(_errs, "Taut.Boundary.DepthLimitExceeded", "Maximum nesting depth (32) exceeded", _p, false);
+          return _scFail(_errs);
+        }
+        if (++_b.nodes > 250000) {
+          _scPushErr(_errs, "Taut.Boundary.NodeLimitExceeded", "Maximum node count (250000) exceeded", _p, false);
+          return _scFail(_errs);
+        }
+        if (!_ArrayIsArray(raw)) {
+          _scPushErr(_errs, "Taut.Boundary.TypeMismatch", "Expected JSON array for Set", _p, false);
+          return _scFail(_errs);
+        }
+        const _len = raw.length;
+        if (typeof _len !== "number" || !_NumberIsSafeInteger(_len) || _len < 0 || _len > 1000000) {
+          _scPushErr(_errs, "Taut.Boundary.ArrayLimitExceeded", "Set wire array length exceeds 1000000 limit", _p, false);
+          return _scFail(_errs);
+        }
+        if (_b.nodes + _len > 250000) {
+          _scPushErr(_errs, "Taut.Boundary.NodeLimitExceeded", "Maximum node count (250000) exceeded", _p, false);
+          return _scFail(_errs);
+        }
+        const _dec = [];
+        for (let _i = 0; _i < _len; _i++) {
+          const _ep = _ArrayProtoConcat.call(_p, [String(_i)]);
+          if (!_ObjectHasOwn(raw, _i)) {
+            _scPushErr(_errs, "Taut.Boundary.SparseArray", "Sparse array hole at index " + _i, _ep, false);
+            continue;
+          }
+          const _rk = raw[_i];
+          const _kPreNodes = _b.nodes;
+          const _kr = keySchema._decode(_rk, _b, _ep);
+          if (_b.nodes === _kPreNodes && ++_b.nodes > 250000) {
+            _scPushErr(_errs, "Taut.Boundary.NodeLimitExceeded", "Maximum node count (250000) exceeded", _ep, false);
+            return _scFail(_errs);
+          }
+          if (!_kr.ok) {
+            for (let _j = 0; _j < _kr.errors.length; _j++) _ArrayProtoPush.call(_errs, _kr.errors[_j]);
+            if (_b.nodes > 250000 || _b.bytes > 33554432) return _scFail(_errs);
+          } else {
+            _ArrayProtoPush.call(_dec, [_kr.value, _i]);
+          }
+        }
+        if (_errs.length > 0) return _scFail(_errs);
+        _ArrayProtoSort.call(_dec, (x, y) => {
+          const _c = _cmp(x[0], y[0]);
+          return _c !== 0 ? _c : (x[1] - y[1]);
+        });
+        const _keys = [];
+        for (let _i = 0; _i < _dec.length; _i++) {
+          if (_i > 0 && _cmp(_dec[_i - 1][0], _dec[_i][0]) === 0) {
+            _scPushErr(_errs, "Taut.Boundary.DuplicateKey", "Structurally duplicate key in Set wire payload", _ArrayProtoConcat.call(_p, [String(_dec[_i][1])]), false);
+            continue;
+          }
+          _ArrayProtoPush.call(_keys, _dec[_i][0]);
+        }
+        if (_errs.length > 0) return _scFail(_errs);
+        return _scOk(_mbBuildSetBalanced(_keys, 0, _keys.length, mkEmpty || _mbMkSetEmpty, mkNode || _mbMkSetNode));
+      } catch {
+        _scPushErr(_errs, "Taut.Boundary.TypeMismatch", "Hostile or unreadable Set wire payload", _p, false);
+        return _scFail(_errs);
+      }
+    },
+    _encode(val, path) {
+      const _p = _scMkPath(path);
+      if (val === null || val === undefined || typeof val !== "object" || (val._tag !== 0 && val._tag !== 1)) {
+        throw _scEncFail("Taut.Boundary.TypeMismatch", "Expected canonical Set tree for wire encoding", _p);
+      }
+      const _keys = _mbSetKeys(val);
+      const _out = [];
+      for (let _i = 0, _n = _keys.length; _i < _n; _i++) {
+        _ArrayProtoPush.call(_out, keySchema._encode(_keys[_i], _ArrayProtoConcat.call(_p, [String(_i)])));
+      }
+      return _ObjectFreeze(_out);
+    },
+  });
+}
+"#
+}
+
+// ============================================================================
+// 3. Type-Specialized `Ord` Comparator Emitter
+// ============================================================================
+
+fn mb_emit_ord_cmp_rec(
+    env: taut_typecheck.TypeEnv,
+    pool: taut_typecheck.TypePool,
+    ty: taut_typecheck.TypeId,
+    depth: u32,
+) -> str {
+    if depth > 16u32 || ty.raw == taut_typecheck.NO_TYPE {
+        return "_mbOrdCmp"
+    }
+    match pool.kind(ty) {
+        taut_typecheck.TypeKind.Int
+        | taut_typecheck.TypeKind.Int32
+        | taut_typecheck.TypeKind.WrapInt32
+        | taut_typecheck.TypeKind.BigInt
+        | taut_typecheck.TypeKind.Decimal53 { .. }
+        | taut_typecheck.TypeKind.DecimalBig { .. }
+        | taut_typecheck.TypeKind.FiniteFloat => "((a, b) => (a < b ? -1 : a > b ? 1 : 0))",
+        taut_typecheck.TypeKind.Bool => "((a, b) => (a === b ? 0 : a ? 1 : -1))",
+        taut_typecheck.TypeKind.Text | taut_typecheck.TypeKind.StaticText => "_mbTextCompareScalar",
+        taut_typecheck.TypeKind.Domain { def, .. } => {
+            match env.domain_by_def.get_view(def.raw) {
+                Option.Some(di) => mb_emit_ord_cmp_rec(env, pool, env.domains[di.to_u64()].base_ty, depth + 1u32),
+                Option.None => "_mbOrdCmp",
+            }
+        },
+        taut_typecheck.TypeKind.Opaque { def, args } => {
+            if args.len == 2u32 && mb_is_map_def_name(pool.def_name(def)) {
+                return "_mbOrdCmp"
+            }
+            if args.len == 1u32 && mb_is_set_def_name(pool.def_name(def)) {
+                return "_mbOrdCmp"
+            }
+            match env.opaque_by_def.get_view(def.raw) {
+                Option.Some(oi) => {
+                    let op = env.opaques[oi.to_u64()]
+                    if op.is_foreign || op.base_ty.raw == taut_typecheck.NO_TYPE {
+                        return "_mbOrdCmp"
+                    }
+                    if args.len == 0u32 {
+                        return mb_emit_ord_cmp_rec(env, pool, op.base_ty, depth + 1u32)
+                    }
+                    "_mbOrdCmp"
+                },
+                Option.None => "_mbOrdCmp",
+            }
+        },
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            if elems.len == 0u32 {
+                return "((_a, _b) => 0)"
+            }
+            let b = std.bytes.Bytes.new()
+            b.push_str("((a, b) => { let _c = 0;")
+            let i: u32 = 0u32
+            while i < elems.len {
+                let ec = mb_emit_ord_cmp_rec(env, pool, pool.id_at(elems, i), depth + 1u32)
+                b.push_str(" _c = (${ec})(a[${i}], b[${i}]); if (_c !== 0) return _c;")
+                i = i + 1u32
+            }
+            b.push_str(" return 0; })")
+            try { std.bytes.Bytes.into_str(move b)? } catch { _ => "_mbOrdCmp" }
+        },
+        taut_typecheck.TypeKind.Struct { def, args } => {
+            if args.len > 0u32 || fg_is_recursive_ty(env, ty) {
+                return "_mbOrdCmp"
+            }
+            match env.struct_by_def.get_view(def.raw) {
+                Option.Some(si) => {
+                    let s = env.structs[si.to_u64()]
+                    if s.field_names.len() == 0u64 {
+                        return "((_a, _b) => 0)"
+                    }
+                    let b = std.bytes.Bytes.new()
+                    b.push_str("((a, b) => { let _c = 0;")
+                    let fi: u64 = 0u64
+                    while fi < s.field_names.len() {
+                        let mf = mangle_js_field(s.field_names[fi])
+                        let fc = mb_emit_ord_cmp_rec(env, pool, s.field_types[fi], depth + 1u32)
+                        let ap = fg_prop_access("a", mf)
+                        let bp = fg_prop_access("b", mf)
+                        b.push_str(" _c = (${fc})(${ap}, ${bp}); if (_c !== 0) return _c;")
+                        fi = fi + 1u64
+                    }
+                    b.push_str(" return 0; })")
+                    try { std.bytes.Bytes.into_str(move b)? } catch { _ => "_mbOrdCmp" }
+                },
+                Option.None => "_mbOrdCmp",
+            }
+        },
+        _ => "_mbOrdCmp",
+    }
+}
+
+/// Emits a JS comparator expression `(a, b) => -1 | 0 | 1` matching Taut canonical `Ord` for `ty`.
+pub fn emit_ord_comparator_js(
+    env: taut_typecheck.TypeEnv,
+    pool: taut_typecheck.TypePool,
+    ty: taut_typecheck.TypeId,
+) -> str {
+    mb_emit_ord_cmp_rec(env, pool, ty, 0u32)
+}
+
+// ============================================================================
+// 4. Facade Ingress & Egress Emitters (`emit_map_*_js`, `emit_set_*_js`)
+// ============================================================================
+
+/// Emits a hostile-JS `Map(k, v)` facade ingress function `function <fn_name>(raw, d, b, secret)`.
+/// - `key_decode_expr`: JS callable `(raw, d, b, secret) => decodedOrBndFail`
+/// - `val_decode_expr`: JS callable `(raw, d, b, secret) => decodedOrBndFail`
+/// - `key_cmp_expr`: JS comparator `(a, b) => -1 | 0 | 1` (or `"_mbOrdCmp"`)
+pub fn emit_map_ingress_js(
+    fn_name: view str,
+    key_decode_expr: view str,
+    val_decode_expr: view str,
+    key_cmp_expr: view str,
+    key_is_container: bool,
+    val_is_container: bool,
+    key_is_secret: bool,
+    val_is_secret: bool,
+) -> str {
+    let kc: view str = if key_is_container { "true" } else { "false" }
+    let vc: view str = if val_is_container { "true" } else { "false" }
+    let ks: view str = if key_is_secret { "true" } else { "false" }
+    let vs: view str = if val_is_secret { "true" } else { "false" }
+    let cmp: view str = if key_cmp_expr.is_empty() { "_mbOrdCmp" } else { key_cmp_expr }
+    let b = std.bytes.Bytes.new()
+    b.push_str("function ${fn_name}(raw, d, b, secret) {\n")
+    b.push_str("  return _mbIngressMap(raw, d, b, secret, ${key_decode_expr}, ${val_decode_expr}, ${cmp}, ${kc}, ${vc}, ${ks}, ${vs}, _mbMkMapEmpty, _mbMkMapNode);\n")
+    b.push_str("}\n")
+    try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" }
+}
+
+/// Emits a hostile-JS `Set(k)` facade ingress function `function <fn_name>(raw, d, b, secret)`.
+pub fn emit_set_ingress_js(
+    fn_name: view str,
+    key_decode_expr: view str,
+    key_cmp_expr: view str,
+    key_is_container: bool,
+    key_is_secret: bool,
+) -> str {
+    let kc: view str = if key_is_container { "true" } else { "false" }
+    let ks: view str = if key_is_secret { "true" } else { "false" }
+    let cmp: view str = if key_cmp_expr.is_empty() { "_mbOrdCmp" } else { key_cmp_expr }
+    let b = std.bytes.Bytes.new()
+    b.push_str("function ${fn_name}(raw, d, b, secret) {\n")
+    b.push_str("  return _mbIngressSet(raw, d, b, secret, ${key_decode_expr}, ${cmp}, ${kc}, ${ks}, _mbMkSetEmpty, _mbMkSetNode);\n")
+    b.push_str("}\n")
+    try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" }
+}
+
+/// Emits a cloned-egress `Map(k, v)` facade function `function <fn_name>(tree)` returning a fresh native `Map`.
+pub fn emit_map_egress_js(
+    fn_name: view str,
+    key_egress_expr: view str,
+    val_egress_expr: view str,
+) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("function ${fn_name}(tree) {\n")
+    b.push_str("  return _mbEgressMap(tree, ${key_egress_expr}, ${val_egress_expr});\n")
+    b.push_str("}\n")
+    try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" }
+}
+
+/// Emits a cloned-egress `Set(k)` facade function `function <fn_name>(tree)` returning a fresh native `Set`.
+pub fn emit_set_egress_js(
+    fn_name: view str,
+    key_egress_expr: view str,
+) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("function ${fn_name}(tree) {\n")
+    b.push_str("  return _mbEgressSet(tree, ${key_egress_expr});\n")
+    b.push_str("}\n")
+    try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" }
+}
+
+// ============================================================================
+// 5. JSON Wire Codec Emitters (`emit_map_wire_codec_js`, `emit_set_wire_codec_js`)
+// ============================================================================
+
+/// Emits a composable frozen JSON wire `Schema` descriptor expression for `Map(k, v)`:
+/// - Encodes as canonical sorted JSON array of `[key, value]` pairs (zero `__proto__` hazard).
+/// - Decodes JSON array of 2-element `[key, value]` pairs with single-read TOCTOU,
+///   sparse-array rejection, depth/node/byte/array caps, and structural duplicate-key rejection.
+pub fn emit_map_wire_codec_js(
+    key_schema_expr: view str,
+    val_schema_expr: view str,
+    key_cmp_expr: view str,
+) -> str {
+    let cmp: view str = if key_cmp_expr.is_empty() { "_mbOrdCmp" } else { key_cmp_expr }
+    "_mbWireMapSchema(${key_schema_expr}, ${val_schema_expr}, ${cmp}, _mbMkMapEmpty, _mbMkMapNode)"
+}
+
+/// Emits a composable frozen JSON wire `Schema` descriptor expression for `Set(k)`:
+/// - Encodes as canonical sorted JSON array `[k1, k2, ...]`.
+/// - Decodes JSON array with single-read TOCTOU, sparse-array rejection,
+///   depth/node/byte/array caps, and structural duplicate-key rejection.
+pub fn emit_set_wire_codec_js(
+    key_schema_expr: view str,
+    key_cmp_expr: view str,
+) -> str {
+    let cmp: view str = if key_cmp_expr.is_empty() { "_mbOrdCmp" } else { key_cmp_expr }
+    "_mbWireSetSchema(${key_schema_expr}, ${cmp}, _mbMkSetEmpty, _mbMkSetNode)"
+}
+
+// ============================================================================
+// 6. `.d.ts` Projection Helpers (`format_map_dts`, `format_set_dts`)
+// ============================================================================
+
+/// Projects `Map(k, v)` in TypeScript `.d.ts` as `ReadonlyMap<K, V>`.
+pub fn format_map_dts(key_dts: view str, val_dts: view str) -> str {
+    "ReadonlyMap<${key_dts}, ${val_dts}>"
+}
+
+/// Projects `Set(k)` in TypeScript `.d.ts` as `ReadonlySet<K>`.
+pub fn format_set_dts(key_dts: view str) -> str {
+    "ReadonlySet<${key_dts}>"
+}
+
+/// Projects `Map(key_ty, val_ty)` from `TypeEnv` into strict `.d.ts` (`ReadonlyMap<K, V>`, zero `any`).
+pub fn format_map_dts_for_ty(
+    env: taut_typecheck.TypeEnv,
+    key_ty: taut_typecheck.TypeId,
+    val_ty: taut_typecheck.TypeId,
+    is_input: bool,
+    out_names: std.Map<u32, str>,
+    in_names: std.Map<u32, str>,
+) -> str {
+    let k_s = format_dts_ty(env, key_ty, is_input, false, out_names, in_names, 0u32)
+    let v_s = format_dts_ty(env, val_ty, is_input, false, out_names, in_names, 0u32)
+    format_map_dts(k_s, v_s)
+}
+
+/// Projects `Set(key_ty)` from `TypeEnv` into strict `.d.ts` (`ReadonlySet<K>`, zero `any`).
+pub fn format_set_dts_for_ty(
+    env: taut_typecheck.TypeEnv,
+    key_ty: taut_typecheck.TypeId,
+    is_input: bool,
+    out_names: std.Map<u32, str>,
+    in_names: std.Map<u32, str>,
+) -> str {
+    let k_s = format_dts_ty(env, key_ty, is_input, false, out_names, in_names, 0u32)
+    format_set_dts(k_s)
+}
+
+// ============================================================================
+// 7. Standalone Executable JS Bundle Emitter (for Differential Runtime Tests)
+// ============================================================================
+
+/// Emits a complete, standalone ES module containing the Taut runtime boundary
+/// primitives, `schema_codec` prelude, `map_boundary` runtime (captured intrinsics),
+/// concrete facade ingress/egress codecs, JSON wire codecs, and `.d.ts` projections
+/// for direct execution on BOTH Bun (JSC) and Node (V8).
+pub fn emit_map_boundary_test_bundle_js() -> str {
+    let out = std.bytes.Bytes.new()
+
+    // 1. Include Taut runtime helpers (from `runtime.blood`, keeping exports intact).
+    let rt_bytes = emit_runtime_js(false)
+    let rt_str = bytes_to_str_lossy(rt_bytes)
+    out.push_str(rt_str)
+    out.push_str("\n")
+
+    // 2. Include `schema_codec.blood` prelude.
+    out.push_str(emit_schema_codec_prelude_js())
+    out.push_str("\n")
+
+    // 3. Include pay-as-you-go `map_boundary` runtime (captured native intrinsics at module load!).
+    out.push_str(emit_map_boundary_runtime_if_used(true))
+    out.push_str("\n")
+
+    // 4. Construct a `TypeEnv` with a real struct key `Point { a: Int, b: Int }` and
+    //    `IdKey { id: Int }` to exercise typed struct ingress/egress + wire codecs + `.d.ts`.
+    let env = taut_typecheck.TypeEnv.new()
+    let pt_def = env.pool.register_def("App.Point")
+    let pt_fnames: Vec<str> = Vec.new()
+    pt_fnames.push("a")
+    pt_fnames.push("b")
+    let pt_ftypes: Vec<taut_typecheck.TypeId> = Vec.new()
+    pt_ftypes.push(taut_typecheck.TY_INT)
+    pt_ftypes.push(taut_typecheck.TY_INT)
+    env.structs.push(taut_typecheck.StructInfo {
+        def: pt_def,
+        mod_idx: 0u32,
+        name: "Point",
+        is_pub: true,
+        type_params: Vec.new(),
+        field_names: pt_fnames,
+        field_types: pt_ftypes,
+        invariants_desc: Vec.new(),
+    })
+    env.struct_by_def.insert(pt_def.raw, 0u32)
+    let pt_ty = env.pool.mk_struct(pt_def, [])
+
+    let id_def = env.pool.register_def("App.IdKey")
+    let id_fnames: Vec<str> = Vec.new()
+    id_fnames.push("id")
+    let id_ftypes: Vec<taut_typecheck.TypeId> = Vec.new()
+    id_ftypes.push(taut_typecheck.TY_INT)
+    env.structs.push(taut_typecheck.StructInfo {
+        def: id_def,
+        mod_idx: 0u32,
+        name: "IdKey",
+        is_pub: true,
+        type_params: Vec.new(),
+        field_names: id_fnames,
+        field_types: id_ftypes,
+        invariants_desc: Vec.new(),
+    })
+    env.struct_by_def.insert(id_def.raw, 1u32)
+    let id_ty = env.pool.mk_struct(id_def, [])
+
+    // Emit frozen-shape struct classes + struct ingress/egress helpers.
+    out.push_str(r#"class _S$$App$$Point {
+  constructor(a, b) { this.a = a; this.b = b; }
+}
+Object.defineProperty(_S$$App$$Point.prototype, "then", { value: undefined, enumerable: false, writable: false, configurable: false });
+Object.defineProperty(_S$$App$$Point.prototype, "constructor", { value: undefined, enumerable: false, writable: false, configurable: false });
+Object.freeze(_S$$App$$Point.prototype);
+
+class _S$$App$$IdKey {
+  constructor(id) { this.id = id; }
+}
+Object.defineProperty(_S$$App$$IdKey.prototype, "then", { value: undefined, enumerable: false, writable: false, configurable: false });
+Object.defineProperty(_S$$App$$IdKey.prototype, "constructor", { value: undefined, enumerable: false, writable: false, configurable: false });
+Object.freeze(_S$$App$$IdKey.prototype);
+
+function _inPoint(raw, d, b, secret) {
+  if (d >= 32) return _bfCap("Taut.Boundary.DepthLimitExceeded", "Maximum nesting depth (32) exceeded", "Point", secret);
+  if (b !== null && ++b.nodes > 250000) return _bfCap("Taut.Boundary.NodeLimitExceeded", "Maximum node count (250000) exceeded", "Point", secret);
+  if (raw === null || typeof raw !== "object") return _bfType("Point", secret);
+  const _pr = _ObjectGetPrototypeOf(raw);
+  if (_pr !== Object.prototype && _pr !== null) return _bfType("Point", secret);
+  if (_ObjectHasOwn(raw, "__proto__")) return _bfProto("Point", secret);
+  if (!_ObjectHasOwn(raw, "a")) return _bfMiss("a", "Point", secret);
+  if (b !== null && ++b.nodes > 250000) return _bfCap("Taut.Boundary.NodeLimitExceeded", "Maximum node count (250000) exceeded", "a", secret);
+  const _ra = raw.a;
+  const _fa = _inInt(_ra, -9007199254740991, 9007199254740991, "Int", secret);
+  if (typeof _fa === "object") return _fa.field("a");
+  if (!_ObjectHasOwn(raw, "b")) return _bfMiss("b", "Point", secret);
+  if (b !== null && ++b.nodes > 250000) return _bfCap("Taut.Boundary.NodeLimitExceeded", "Maximum node count (250000) exceeded", "b", secret);
+  const _rb = raw.b;
+  const _fb = _inInt(_rb, -9007199254740991, 9007199254740991, "Int", secret);
+  if (typeof _fb === "object") return _fb.field("b");
+  return new _S$$App$$Point(_fa, _fb);
+}
+function _outPoint(p) {
+  return _ObjectFreeze(new _S$$App$$Point(p.a, p.b));
+}
+
+function _inIdKey(raw, d, b, secret) {
+  if (d >= 32) return _bfCap("Taut.Boundary.DepthLimitExceeded", "Maximum nesting depth (32) exceeded", "IdKey", secret);
+  if (b !== null && ++b.nodes > 250000) return _bfCap("Taut.Boundary.NodeLimitExceeded", "Maximum node count (250000) exceeded", "IdKey", secret);
+  if (raw === null || typeof raw !== "object") return _bfType("IdKey", secret);
+  const _pr = _ObjectGetPrototypeOf(raw);
+  if (_pr !== Object.prototype && _pr !== null) return _bfType("IdKey", secret);
+  if (_ObjectHasOwn(raw, "__proto__")) return _bfProto("IdKey", secret);
+  if (!_ObjectHasOwn(raw, "id")) return _bfMiss("id", "IdKey", secret);
+  if (b !== null && ++b.nodes > 250000) return _bfCap("Taut.Boundary.NodeLimitExceeded", "Maximum node count (250000) exceeded", "id", secret);
+  const _rid = raw.id;
+  const _fid = _inInt(_rid, -9007199254740991, 9007199254740991, "Int", secret);
+  if (typeof _fid === "object") return _fid.field("id");
+  return new _S$$App$$IdKey(_fid);
+}
+function _outIdKey(k) {
+  return _ObjectFreeze(new _S$$App$$IdKey(k.id));
+}
+
+const _inIntFn = (raw, _d, _b, secret) => _inInt(raw, -9007199254740991, 9007199254740991, "Int", secret);
+const _inTextFn = (raw, _d, b, secret) => _inText(raw, b, secret);
+const _idFn = (v) => v;
+"#)
+
+    let cmp_int = emit_ord_comparator_js(env, env.pool, taut_typecheck.TY_INT)
+    let cmp_text = emit_ord_comparator_js(env, env.pool, taut_typecheck.TY_TEXT)
+    let cmp_pt = emit_ord_comparator_js(env, env.pool, pt_ty)
+    let cmp_id = emit_ord_comparator_js(env, env.pool, id_ty)
+
+    // 5. Emit facade ingress & egress functions using our public emitters!
+    out.push_str(emit_map_ingress_js("_inMapIntText", "_inIntFn", "_inTextFn", cmp_int, false, false, false, false))
+    out.push_str(emit_map_egress_js("_outMapIntText", "_idFn", "_idFn"))
+
+    out.push_str(emit_map_ingress_js("_inMapTextInt", "_inTextFn", "_inIntFn", cmp_text, false, false, false, false))
+    out.push_str(emit_map_egress_js("_outMapTextInt", "_idFn", "_idFn"))
+
+    out.push_str(emit_map_ingress_js("_inMapPointInt", "_inPoint", "_inIntFn", cmp_pt, true, false, false, false))
+    out.push_str(emit_map_egress_js("_outMapPointInt", "_outPoint", "_idFn"))
+
+    out.push_str(emit_map_ingress_js("_inMapIdInt", "_inIdKey", "_inIntFn", cmp_id, true, false, false, false))
+    out.push_str(emit_map_egress_js("_outMapIdInt", "_outIdKey", "_idFn"))
+
+    out.push_str(emit_set_ingress_js("_inSetInt", "_inIntFn", cmp_int, false, false))
+    out.push_str(emit_set_egress_js("_outSetInt", "_idFn"))
+
+    out.push_str(emit_set_ingress_js("_inSetText", "_inTextFn", cmp_text, false, false))
+    out.push_str(emit_set_egress_js("_outSetText", "_idFn"))
+
+    out.push_str(emit_set_ingress_js("_inSetPoint", "_inPoint", cmp_pt, true, false))
+    out.push_str(emit_set_egress_js("_outSetPoint", "_outPoint"))
+
+    out.push_str(emit_map_ingress_js("_inMapTextSetInt", "_inTextFn", "_inSetInt", cmp_text, false, true, false, false))
+    out.push_str(emit_map_egress_js("_outMapTextSetInt", "_idFn", "_outSetInt"))
+
+    out.push_str(emit_map_ingress_js("_inMapTextSecretInt", "_inTextFn", "_inIntFn", cmp_text, false, false, false, true))
+    out.push_str(emit_map_egress_js("_outMapTextSecretInt", "_idFn", "() => \"[REDACTED]\""))
+
+    // Recursive nested map ingress for depth > 32 & DAG > 250k node tests.
+    out.push_str("function _inDeepMap(raw, d, b, secret) {\n")
+    out.push_str("  if (typeof raw === \"number\") return _inIntFn(raw, d, b, secret);\n")
+    out.push_str("  return _mbIngressMap(raw, d, b, secret, _inIntFn, _inDeepMap, ${cmp_int}, false, true, false, false, _mbMkMapEmpty, _mbMkMapNode);\n")
+    out.push_str("}\n")
+
+    // 6. Emit wire codecs via `emit_map_wire_codec_js` & `emit_set_wire_codec_js`!
+    let int_sc = match emit_primitive_schema_js("Int") { Option.Some(s) => s, Option.None => "" }
+    let text_sc = match emit_primitive_schema_js("Text") { Option.Some(s) => s, Option.None => "" }
+    let (pt_helpers, pt_desc) = emit_schema_descriptor_inline_helpers(env, "", pt_ty, taut_typecheck.SchemaMode.StandardWire, "mbpt")
+    let (id_helpers, id_desc) = emit_schema_descriptor_inline_helpers(env, "", id_ty, taut_typecheck.SchemaMode.StandardWire, "mbid")
+    out.push_str(pt_helpers)
+    out.push_str(id_helpers)
+
+    out.push_str("export const intSchema = ${int_sc};\n")
+    out.push_str("export const textSchema = ${text_sc};\n")
+    out.push_str("export const pointSchema = ${pt_desc};\n")
+    out.push_str("export const idKeySchema = ${id_desc};\n")
+
+    let map_int_text_wire = emit_map_wire_codec_js("intSchema", "textSchema", cmp_int)
+    let map_text_int_wire = emit_map_wire_codec_js("textSchema", "intSchema", cmp_text)
+    let map_pt_int_wire = emit_map_wire_codec_js("pointSchema", "intSchema", "_mbOrdCmp")
+    let map_id_int_wire = emit_map_wire_codec_js("idKeySchema", "intSchema", "_mbOrdCmp")
+    let set_int_wire = emit_set_wire_codec_js("intSchema", cmp_int)
+    let set_text_wire = emit_set_wire_codec_js("textSchema", cmp_text)
+    let set_pt_wire = emit_set_wire_codec_js("pointSchema", "_mbOrdCmp")
+    let map_text_set_int_wire = emit_map_wire_codec_js("textSchema", "wireSetInt", cmp_text)
+
+    out.push_str("export const wireMapIntText = ${map_int_text_wire};\n")
+    out.push_str("export const wireMapTextInt = ${map_text_int_wire};\n")
+    out.push_str("export const wireMapPointInt = ${map_pt_int_wire};\n")
+    out.push_str("export const wireMapIdInt = ${map_id_int_wire};\n")
+    out.push_str("export const wireSetInt = ${set_int_wire};\n")
+    out.push_str("export const wireSetText = ${set_text_wire};\n")
+    out.push_str("export const wireSetPoint = ${set_pt_wire};\n")
+    out.push_str("export const wireMapTextSetInt = ${map_text_set_int_wire};\n")
+
+    // Recursive wire Map schema for depth > 32 testing!
+    out.push_str(r#"export const wireDeepMap = _ObjectFreeze({
+  _tautSchema: "DeepMap",
+  _mode: "wire",
+  _decode(raw, budget, path) {
+    if (typeof raw === "number") return intSchema._decode(raw, budget, path);
+    return _mbWireMapSchema(intSchema, wireDeepMap, (a, b) => (a < b ? -1 : a > b ? 1 : 0), _mbMkMapEmpty, _mbMkMapNode)._decode(raw, budget, path);
+  },
+  _encode(val, path) {
+    if (typeof val === "number") return intSchema._encode(val, path);
+    return _mbWireMapSchema(intSchema, wireDeepMap, (a, b) => (a < b ? -1 : a > b ? 1 : 0), _mbMkMapEmpty, _mbMkMapNode)._encode(val, path);
+  },
+});
+
+function _wrapFacade(inFn, outFn, raw) {
+  const _b = new _Budget();
+  let _dec;
+  try {
+    _dec = inFn(raw, 0, _b, false);
+  } catch {
+    return _toBndErr(_bfType("Boundary", false));
+  }
+  if (_mbIsBndFail(_dec)) return _toBndErr(_dec.root("arg0"));
+  return _ObjectFreeze(new _Ok(outFn(_dec)));
+}
+
+export function facadeMapIntText(raw) { return _wrapFacade(_inMapIntText, _outMapIntText, raw); }
+export function facadeMapTextInt(raw) { return _wrapFacade(_inMapTextInt, _outMapTextInt, raw); }
+export function facadeMapPointInt(raw) { return _wrapFacade(_inMapPointInt, _outMapPointInt, raw); }
+export function facadeMapIdInt(raw) { return _wrapFacade(_inMapIdInt, _outMapIdInt, raw); }
+export function facadeSetInt(raw) { return _wrapFacade(_inSetInt, _outSetInt, raw); }
+export function facadeSetText(raw) { return _wrapFacade(_inSetText, _outSetText, raw); }
+export function facadeSetPoint(raw) { return _wrapFacade(_inSetPoint, _outSetPoint, raw); }
+export function facadeMapTextSetInt(raw) { return _wrapFacade(_inMapTextSetInt, _outMapTextSetInt, raw); }
+export function facadeMapTextSecretInt(raw) { return _wrapFacade(_inMapTextSecretInt, _outMapTextSecretInt, raw); }
+export function facadeDeepMap(raw) { return _wrapFacade(_inDeepMap, (v) => v, raw); }
+
+// Exposed raw internal tree ingress + egress for egress mutation-isolation tests!
+export function internalIngressMapTextSetInt(raw) {
+  const _b = new _Budget();
+  const _dec = _inMapTextSetInt(raw, 0, _b, false);
+  if (_mbIsBndFail(_dec)) return _toBndErr(_dec.root("arg0"));
+  return _ObjectFreeze(new _Ok(_dec));
+}
+export function egressMapTextSetInt(tree) { return _outMapTextSetInt(tree); }
+export function egressMapIntText(tree) { return _outMapIntText(tree); }
+export function egressSetInt(tree) { return _outSetInt(tree); }
+export function mapTreeEntries(tree) { return _mbMapEntries(tree); }
+export function setTreeKeys(tree) { return _mbSetKeys(tree); }
+"#)
+
+    // 7. Export `.d.ts` projection strings and pay-as-you-go metrics.
+    let out_names: std.Map<u32, str> = std.Map.new()
+    let in_names: std.Map<u32, str> = std.Map.new()
+    out_names.insert(pt_def.raw, "Point")
+    in_names.insert(pt_def.raw, "PointInput")
+    let dts_map_it = format_map_dts_for_ty(env, taut_typecheck.TY_INT, taut_typecheck.TY_TEXT, false, out_names, in_names)
+    let dts_map_pt_in = format_map_dts_for_ty(env, pt_ty, taut_typecheck.TY_INT, true, out_names, in_names)
+    let dts_map_pt_out = format_map_dts_for_ty(env, pt_ty, taut_typecheck.TY_INT, false, out_names, in_names)
+    let dts_set_int = format_set_dts_for_ty(env, taut_typecheck.TY_INT, false, out_names, in_names)
+    let dts_nested = format_map_dts("string", format_set_dts("number"))
+    let unused_rt_len = emit_map_boundary_runtime_if_used(false).len()
+
+    out.push_str("export const dtsProjections = _ObjectFreeze({\n")
+    out.push_str("  mapIntText: ${fg_json_str(dts_map_it)},\n")
+    out.push_str("  mapPointIntIn: ${fg_json_str(dts_map_pt_in)},\n")
+    out.push_str("  mapPointIntOut: ${fg_json_str(dts_map_pt_out)},\n")
+    out.push_str("  setInt: ${fg_json_str(dts_set_int)},\n")
+    out.push_str("  mapTextSetInt: ${fg_json_str(dts_nested)},\n")
+    out.push_str("  unusedRuntimeBytes: ${unused_rt_len},\n")
+    out.push_str("});\n")
+
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+/// Helper invoked by `test "map_boundary_dump_bundle"` when `TAUT_MAP_BOUNDARY_OUT` is set.
+fn mb_maybe_write_bundle(js: view str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("TAUT_MAP_BOUNDARY_OUT") {
+        Option.Some(out_path) => {
+            if out_path.len() == 0u64 {
+                return true
+            }
+            try {
+                std.sys.Fs.write_atomic(out_path, std.bytes.of_str(js).view_of())?
+                true
+            } catch {
+                _ => false
+            }
+        },
+        Option.None => true,
+    }
+}
+
+test "map_boundary_dump_bundle" {
+    let js = emit_map_boundary_test_bundle_js()
+    assert js.len() > 2000u64
+    provide { std.sys.Host } {
+        assert mb_maybe_write_bundle(js)
+    }
+}
+
+// ============================================================================
+// 8. Blood Unit Tests (`taut_js`)
+// ============================================================================
+
+test "map_boundary_captured_intrinsics_and_v8_hygiene" {
+    let rt = emit_map_boundary_runtime_js()
+    assert rt.len() > 0u64
+
+    // Captured native intrinsics at module load.
+    assert rt.contains("const _MapProtoEntries = Map.prototype.entries;")
+    assert rt.contains("const _MapProtoSize = Object.getOwnPropertyDescriptor(Map.prototype, \"size\").get;")
+    assert rt.contains("const _SetProtoValues = Set.prototype.values;")
+    assert rt.contains("const _SetProtoSize = Object.getOwnPropertyDescriptor(Set.prototype, \"size\").get;")
+    assert rt.contains("const _MapProtoSet = Map.prototype.set;")
+    assert rt.contains("const _SetProtoAdd = Set.prototype.add;")
+    assert rt.contains("const _MapIterNext = Object.getPrototypeOf(new Map().entries()).next;")
+    assert rt.contains("const _SetIterNext = Object.getPrototypeOf(new Set().values()).next;")
+
+    // Strict V8/JSC hygiene: NEVER `Object.create(null)` or `new Array(`.
+    assert !rt.contains("Object.create(null)")
+    assert !rt.contains("new Array(")
+
+    // SPEC §5.3 caps & structural duplicate key error.
+    assert rt.contains("Taut.Boundary.DuplicateKey")
+    assert rt.contains("Taut.Boundary.DepthLimitExceeded")
+    assert rt.contains("Taut.Boundary.NodeLimitExceeded")
+    assert rt.contains("Taut.Boundary.ArrayLimitExceeded")
+    assert rt.contains("Taut.Boundary.SparseArray")
+    assert rt.contains("250000")
+    assert rt.contains("1000000")
+    assert rt.contains("d >= 32")
+
+    // Prototypes frozen with `then: undefined` and `constructor: undefined`.
+    assert rt.contains("Object.defineProperty(_MapNode.prototype, \"then\"")
+    assert rt.contains("Object.defineProperty(_SetNode.prototype, \"then\"")
+}
+
+test "map_boundary_pay_as_you_go_zero_bytes" {
+    // Unused module emits strictly 0 bytes.
+    let unused = emit_map_boundary_runtime_if_used(false)
+    assert unused.len() == 0u64
+
+    // Used module emits full runtime.
+    let used = emit_map_boundary_runtime_if_used(true)
+    assert used.len() > 1000u64
+
+    // Check `module_uses_map_or_set` on a plain module without Map/Set vs with Map/Set.
+    let src_plain = "module PlainMod\nlevel L1\nrealm shared\npub export fn add(a: Int, b: Int) -> Int = a + b\n"
+    let tc_plain = taut_typecheck.check_files(["src/PlainMod.tt"], [src_plain])
+    assert tc_plain.env.modules.len() == 1u64
+    assert !module_uses_map_or_set(tc_plain.env, 0u64)
+
+    // Synthetic TypeEnv with Core.Map(Text, Int) and Core.Set(Int).
+    let env = taut_typecheck.TypeEnv.new()
+    let map_def = env.pool.register_def("Core.Map.Map")
+    let set_def = env.pool.register_def("Core.Set.Set")
+    let map_ty = env.pool.mk_opaque(map_def, [taut_typecheck.TY_TEXT, taut_typecheck.TY_INT])
+    let set_ty = env.pool.mk_opaque(set_def, [taut_typecheck.TY_INT])
+    let nested_ty = env.pool.mk_opaque(map_def, [taut_typecheck.TY_TEXT, set_ty])
+
+    assert is_core_map_ty(env, map_ty)
+    assert !is_core_set_ty(env, map_ty)
+    assert is_core_set_ty(env, set_ty)
+    assert !is_core_map_ty(env, set_ty)
+    assert ty_uses_map_or_set(env, map_ty)
+    assert ty_uses_map_or_set(env, set_ty)
+    assert ty_uses_map_or_set(env, nested_ty)
+    assert !ty_uses_map_or_set(env, taut_typecheck.TY_INT)
+    assert !ty_uses_map_or_set(env, env.pool.mk_array(taut_typecheck.TY_TEXT))
+    assert ty_uses_map_or_set(env, env.pool.mk_array(set_ty))
+
+    match map_type_args(env, nested_ty) {
+        Option.Some((kt, vt)) => {
+            assert kt.raw == taut_typecheck.TY_TEXT.raw
+            assert is_core_set_ty(env, vt)
+        },
+        Option.None => assert false,
+    }
+    match set_type_arg(env, set_ty) {
+        Option.Some(kt) => assert kt.raw == taut_typecheck.TY_INT.raw,
+        Option.None => assert false,
+    }
+}
+
+test "map_boundary_emitters_and_dts_projections" {
+    // `.d.ts` projection helpers.
+    assert format_map_dts("string", "number") == "ReadonlyMap<string, number>"
+    assert format_set_dts("number") == "ReadonlySet<number>"
+    assert format_map_dts("string", format_set_dts("number")) == "ReadonlyMap<string, ReadonlySet<number>>"
+
+    let env = taut_typecheck.TypeEnv.new()
+    let pt_def = env.pool.register_def("App.Point")
+    let pt_ty = env.pool.mk_struct(pt_def, [])
+    let out_names: std.Map<u32, str> = std.Map.new()
+    let in_names: std.Map<u32, str> = std.Map.new()
+    out_names.insert(pt_def.raw, "Point")
+    in_names.insert(pt_def.raw, "PointInput")
+    assert format_map_dts_for_ty(env, pt_ty, taut_typecheck.TY_INT, false, out_names, in_names) == "ReadonlyMap<Point, number>"
+    assert format_map_dts_for_ty(env, pt_ty, taut_typecheck.TY_INT, true, out_names, in_names) == "ReadonlyMap<PointInput, number>"
+    assert format_set_dts_for_ty(env, pt_ty, false, out_names, in_names) == "ReadonlySet<Point>"
+    assert format_set_dts_for_ty(env, pt_ty, true, out_names, in_names) == "ReadonlySet<PointInput>"
+
+    // Ingress, egress, and wire codec emitters.
+    let in_m = emit_map_ingress_js("_inM", "_inK", "_inV", "_mbTextCompareScalar", false, false, false, false)
+    assert in_m.contains("function _inM(raw, d, b, secret)")
+    assert in_m.contains("_mbIngressMap(raw, d, b, secret, _inK, _inV, _mbTextCompareScalar, false, false, false, false, _mbMkMapEmpty, _mbMkMapNode)")
+
+    let out_m = emit_map_egress_js("_outM", "_outK", "_outV")
+    assert out_m.contains("function _outM(tree)")
+    assert out_m.contains("_mbEgressMap(tree, _outK, _outV)")
+
+    let in_s = emit_set_ingress_js("_inS", "_inK", "_mbOrdCmp", true, false)
+    assert in_s.contains("function _inS(raw, d, b, secret)")
+    assert in_s.contains("_mbIngressSet(raw, d, b, secret, _inK, _mbOrdCmp, true, false, _mbMkSetEmpty, _mbMkSetNode)")
+
+    let out_s = emit_set_egress_js("_outS", "_outK")
+    assert out_s.contains("function _outS(tree)")
+    assert out_s.contains("_mbEgressSet(tree, _outK)")
+
+    let wire_m = emit_map_wire_codec_js("kSc", "vSc", "_mbTextCompareScalar")
+    assert wire_m.contains("_mbWireMapSchema(kSc, vSc, _mbTextCompareScalar, _mbMkMapEmpty, _mbMkMapNode)")
+
+    let wire_s = emit_set_wire_codec_js("kSc", "_mbOrdCmp")
+    assert wire_s.contains("_mbWireSetSchema(kSc, _mbOrdCmp, _mbMkSetEmpty, _mbMkSetNode)")
+
+    // Full standalone JS bundle emits cleanly without V8/JSC anti-patterns.
+    let bundle = emit_map_boundary_test_bundle_js()
+    assert bundle.contains("export function facadeMapIntText")
+    assert bundle.contains("export function facadeMapTextSetInt")
+    assert bundle.contains("export const wireMapTextInt")
+    assert bundle.contains("export const wireSetPoint")
+    assert !bundle.contains("Object.create(null)")
+    assert !bundle.contains("new Array(")
+}
