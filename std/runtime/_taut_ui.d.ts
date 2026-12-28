@@ -48,15 +48,36 @@ export interface UiScope {
 }
 
 export interface NeedEntry<R = unknown> {
-  readonly key: string | number | bigint;
+  readonly key: string | number | bigint | object;
   readonly req: R;
 }
 
-export interface LoadScope {
+export interface LoadScope<SM = unknown> {
   readonly signal: AbortSignal;
-  readonly key: string | number | bigint;
+  readonly key: string | number | bigint | object;
   readonly generation: number;
+  readonly epoch: number;
   isCancelled(): boolean;
+  dispatch?(msg: SM): void;
+}
+
+export interface SubscriptionScope {
+  readonly signal: AbortSignal;
+  readonly key: string | number | bigint | object;
+  readonly sourceId: string;
+  readonly generation: number;
+  readonly epoch: number;
+  isCancelled(): boolean;
+}
+
+export interface SubscriptionEntry<SM = unknown> {
+  readonly key: string | number | bigint | object;
+  readonly sourceId?: unknown;
+  readonly source_id?: unknown;
+  readonly source?: unknown;
+  readonly req?: unknown;
+  start?(dispatch: (msg: SM) => void, scope: SubscriptionScope): (() => void) | void;
+  subscribe?(dispatch: (msg: SM) => void, scope: SubscriptionScope): (() => void) | void;
 }
 
 export interface PerformScope {
@@ -68,23 +89,30 @@ export type UpdateResult<S, C = unknown> =
   | S
   | { readonly state: S; readonly cmds?: readonly C[] | C; readonly cmd?: C };
 
-export interface TautControllerBaseSpec<S, M, C = unknown, R = unknown> {
+export interface TautControllerBaseSpec<S, UM, C = unknown, R = unknown, SM = UM> {
   init(): UpdateResult<S, C>;
-  update(state: S, msg: M): UpdateResult<S, C>;
+  update?(state: S, msg: UM | SM): UpdateResult<S, C>;
+  on_ui?(state: S, msg: UM): UpdateResult<S, C>;
+  onUi?(state: S, msg: UM): UpdateResult<S, C>;
+  on_server?(state: S, msg: SM): UpdateResult<S, C>;
+  onServer?(state: S, msg: SM): UpdateResult<S, C>;
   needs?(state: S): readonly NeedEntry<R>[];
-  load?(req: R, scope: LoadScope): Promise<M | undefined> | M | undefined;
+  load?(req: R, scope: LoadScope<SM>, dispatch?: (msg: SM) => void): Promise<SM | undefined> | SM | undefined;
+  subscriptions?(state: S): readonly SubscriptionEntry<SM>[];
   signal?: AbortSignal;
   autoStart?: boolean | number;
 }
 
-export type TautControllerSpec<S, M, C = unknown, R = unknown> =
-  | (TautControllerBaseSpec<S, M, C, R> & {
-      perform: (cmd: C, dispatch: (msg: M) => void, scope: PerformScope) => Promise<M | void> | M | void;
-      onDefect: (error: unknown) => M | undefined;
+export type TautControllerSpec<S, UM, C = unknown, R = unknown, SM = UM> =
+  | (TautControllerBaseSpec<S, UM, C, R, SM> & {
+      perform: (cmd: C, dispatch: (msg: SM) => void, scope: PerformScope) => Promise<SM | void> | SM | void;
+      onDefect?: (error: unknown) => SM | undefined;
+      on_defect?: (error: unknown) => SM | undefined;
     })
-  | (TautControllerBaseSpec<S, M, C, R> & {
+  | (TautControllerBaseSpec<S, UM, C, R, SM> & {
       perform?: undefined;
-      onDefect?: (error: unknown) => M | undefined;
+      onDefect?: (error: unknown) => SM | undefined;
+      on_defect?: (error: unknown) => SM | undefined;
     });
 
 export interface TautSnapshot<S> {
@@ -92,8 +120,10 @@ export interface TautSnapshot<S> {
   readonly revision: number;
 }
 
-export interface TautController<S, M, C = unknown> {
-  dispatch(msg: M): void;
+export interface TautController<S, UM, C = unknown, SM = UM> {
+  dispatch(msg: UM): void;
+  dispatchServer(msg: SM): void;
+  settle(msg: SM): void;
   subscribe(listener: () => void): () => void;
   getSnapshot(): TautSnapshot<S>;
   getServerSnapshot(): TautSnapshot<S>;
@@ -105,6 +135,7 @@ export interface TautController<S, M, C = unknown> {
   destroy(): void;
   createScope(): UiScope;
   revokeAll(): void;
+  readonly started: boolean;
   readonly destroyed: boolean;
   readonly lastDefect: unknown;
   readonly _cmdBrand?: C;
@@ -126,6 +157,7 @@ export interface ReactLike {
 
 export declare function htmlEscape(s: unknown): string;
 export declare function attrEscape(s: unknown): string;
+export declare function canonicalKey(value: unknown): string;
 export declare function classList(value: string | readonly (string | false | null | undefined)[]): ClassList;
 export declare function urlVal(value: string): Url;
 export declare function empty<M = never>(): VNode<M>;
@@ -139,7 +171,7 @@ export declare function el<M = unknown>(
 export declare function mapView<A, B>(vnode: VNode<A>, fn: (msg: A) => B): VNode<B>;
 export declare function keyedList<T, M = unknown>(
   items: readonly T[],
-  keyFn: (item: T, index: number) => string | number | bigint | object,
+  keyFn: (item: T, index: number) => string | number | bigint | boolean | object,
   renderFn: (item: T, index: number) => VNode<M>,
 ): VNode<M>;
 export declare function foreignEl<M = unknown>(
@@ -159,11 +191,11 @@ export declare function renderToReact<M = unknown>(
   React: Pick<ReactLike, "Fragment" | "createElement" | "memo">,
   scope?: UiScope | null,
 ): unknown;
-export declare function createTautController<S, M, C = unknown, R = unknown>(
-  spec: TautControllerSpec<S, M, C, R>,
-): TautController<S, M, C>;
-export declare function createReactApp<S, M, C = unknown>(
-  controller: TautController<S, M, C>,
-  viewFn: (state: S) => VNode<M>,
+export declare function createTautController<S, UM, C = unknown, R = unknown, SM = UM>(
+  spec: TautControllerSpec<S, UM, C, R, SM>,
+): TautController<S, UM, C, SM>;
+export declare function createReactApp<S, UM, C = unknown, SM = UM>(
+  controller: TautController<S, UM, C, SM>,
+  viewFn: (state: S) => VNode<UM>,
   React: ReactLike,
 ): () => unknown;

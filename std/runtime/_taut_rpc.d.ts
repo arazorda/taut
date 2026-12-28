@@ -12,6 +12,23 @@ export declare class TautFail<E = unknown> extends Error {
   constructor(error: E, message?: string);
 }
 
+export declare class WireNumber {
+  readonly kind: "int" | "decimal";
+  readonly lexeme: string;
+  readonly bigint?: bigint;
+  constructor(kind: "int" | "decimal", lexeme: string, bigintValue?: bigint);
+  toString(): string;
+  valueOf(): bigint | number;
+}
+
+export interface BoundedJsonOpts {
+  readonly maxDepth?: number;
+  readonly maxNodes?: number;
+  readonly maxBytes?: number;
+  readonly numberMode?: "wire" | "lexeme" | "bigint";
+  readonly preserveLexemes?: boolean;
+}
+
 export interface RemoteRequest {
   readonly fn: string;
   readonly args: unknown;
@@ -74,8 +91,14 @@ export type RemoteHandler<Ctx = Record<string, unknown>> = (
   ctx?: Ctx,
 ) => Promise<RemoteResponse<unknown, unknown>>;
 
-export declare function rpcJsonStringify(value: unknown): string;
-export declare function rpcJsonParse(text: string): unknown;
+export declare function parseBoundedJson(input: string | Uint8Array, opts?: BoundedJsonOpts): unknown;
+export declare function decodeWireJson(input: string | Uint8Array, opts?: BoundedJsonOpts): unknown;
+export declare function parseWireInt(value: unknown): bigint;
+export declare function parseWireDecimal(value: unknown, scale?: number): string;
+export declare function rpcJsonStringify(value: unknown): string | undefined;
+export declare function rpcJsonParse(text: string | Uint8Array, opts?: BoundedJsonOpts): unknown;
+export declare function escapeScriptText(text: unknown): string;
+export declare function escapeScriptJson(value: unknown): string;
 export declare function createRemoteClient(endpoint: string, opts?: RemoteClientOpts): RemoteClient;
 export declare function createRemoteHandler<A = unknown, R = unknown, Ctx = Record<string, unknown>>(
   spec: RemoteHandlerSpec<A, R, Ctx>,
