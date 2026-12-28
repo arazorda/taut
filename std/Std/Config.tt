@@ -1,0 +1,96 @@
+-- Taut Standard Library — Std.Config (Phase 6C)
+-- Decode-only typed configuration loading accepting `ConfigSchema(a)`.
+-- Supports `Secret(Text)` fields, accumulates ALL missing/invalid field errors,
+-- and redacts secret values to `Secret(<redacted>)` in every `ConfigError`.
+module Std.Config
+level L1
+realm server
+
+pub struct ConfigFieldError {
+  path: Text,
+  kind: Text,
+  message: Text,
+}
+
+pub error ConfigError =
+  | ValidationFailed(Array(ConfigFieldError))
+  | InvalidSchema
+  | InvalidSource
+
+struct RawConfigValidation {
+  err_code: Int,
+  errors: Array(ConfigFieldError),
+}
+
+foreign npm "../_taut_services.mjs" as Services
+
+foreign fn Services.live_config_snapshot() -> Text
+  uses { Host }
+  access read
+  idempotent true
+
+foreign fn Services.sim_config_snapshot() -> Text
+  access read
+  idempotent true
+
+foreign fn Services.config_validate_raw(
+  schema: ConfigSchema(a),
+  raw_json: Text,
+) -> RawConfigValidation
+  access read
+  idempotent true
+
+foreign fn Services.config_extract_ok(
+  schema: ConfigSchema(a),
+  raw_json: Text,
+) -> a
+  access read
+  idempotent true
+
+pub cap Config in realm server {
+  pub fn snapshot_json() -> Text
+}
+
+-- Production configuration source (process.env / Cloudflare Workers env bindings).
+pub layer LiveConfig provides { Config } uses { Host } = provide { Config: { snapshot_json: fn() => Services.live_config_snapshot() } }
+
+-- Deterministic simulation configuration source (in-memory literal test record).
+pub layer SimConfig provides { Config } = provide { Config: { snapshot_json: fn() => Services.sim_config_snapshot() } }
+
+-- Pure decode helper against an explicit JSON snapshot string.
+pub fn decode_json(
+  schema: ConfigSchema(a),
+  raw_json: Text,
+) -> Outcome(a, ConfigError)
+= {
+  let check = Services.config_validate_raw(schema: schema, raw_json: raw_json)
+  if check.err_code == 0 {
+    Ok(Services.config_extract_ok(schema: schema, raw_json: raw_json))
+  } else if check.err_code == 1 {
+    Fail(ConfigError.ValidationFailed(check.errors))
+  } else if check.err_code == 2 {
+    Fail(ConfigError.InvalidSchema)
+  } else {
+    Fail(ConfigError.InvalidSource)
+  }
+}
+
+-- Loads and validates configuration using a decode-only `ConfigSchema(a)`.
+-- Accumulates all missing/invalid field errors and redacts all `Secret(...)`
+-- values to `Secret(<redacted>)`.
+pub fn load(
+  schema: ConfigSchema(a),
+) -> Outcome(a, ConfigError)
+  uses { Config }
+= decode_json(schema: schema, raw_json: Config.snapshot_json())
+
+-- Fallible `?`-friendly variant of `load`.
+pub fn load_or_fail(
+  schema: ConfigSchema(a),
+) -> a
+  fails ConfigError
+  uses { Config }
+= match load(schema: schema) {
+  Ok(v) => v,
+  Fail(e) => fail e,
+}

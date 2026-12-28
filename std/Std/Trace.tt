@@ -1,0 +1,178 @@
+-- Taut Standard Library — Std.Trace (Phase 6C)
+-- Monomorphic `Trace` capability ops + polymorphic `with_span` helper that
+-- propagates immutable active trace context on `_ctx.caps` across `Scope.spawn`
+-- and guarantees span completion via `Scope.on_exit`.
+-- `TraceAttr` intentionally has ZERO constructors accepting `Secret(a)`.
+module Std.Trace
+level L1
+realm server
+
+import Core.Text
+
+pub struct SpanHandle {
+  tracer_id: Int,
+  trace_id: Text,
+  span_id: Text,
+}
+
+pub type SpanStatus =
+  | Ok
+  | Error(Text)
+
+-- Structured trace span attributes. Intentionally has ZERO constructors
+-- accepting `Secret(a)` so secret tracing is rejected at compile time.
+pub type TraceAttr =
+  | Str(Text, Text)
+  | Int(Text, Int)
+  | Float(Text, Float64)
+  | Bool(Text, Bool)
+
+pub type Traceparent =
+  | NoTraceparent
+  | Traceparent(Text)
+
+foreign npm "../_taut_services.mjs" as Services
+
+foreign fn Services.trace_create_live_tracer() -> Int
+  uses { Host }
+  access read
+  idempotent true
+
+foreign fn Services.trace_create_sim_tracer() -> Int
+  access read
+  idempotent true
+
+foreign fn Services.trace_start_root(
+  tracer_id: Int,
+  name: StaticText,
+  attrs: Array(TraceAttr),
+) -> SpanHandle
+  access read
+  idempotent true
+
+foreign fn Services.trace_start_child(
+  tracer_id: Int,
+  parent_trace_id: Text,
+  parent_span_id: Text,
+  name: StaticText,
+  attrs: Array(TraceAttr),
+) -> SpanHandle
+  access read
+  idempotent true
+
+foreign fn Services.trace_take_pending_handle() -> SpanHandle
+  access read
+  idempotent true
+
+foreign fn Services.trace_end_span_raw(
+  handle: SpanHandle,
+  is_ok: Bool,
+  err_msg: Text,
+) -> Unit
+  access read
+  idempotent true
+
+foreign fn Services.trace_end_span_if_open(
+  handle: SpanHandle,
+) -> Unit
+  access read
+  idempotent true
+
+foreign fn Services.trace_record_event(
+  handle: SpanHandle,
+  name: StaticText,
+  attrs: Array(TraceAttr),
+) -> Unit
+  access read
+  idempotent true
+
+foreign fn Services.trace_format_traceparent_str(
+  trace_id: Text,
+  span_id: Text,
+) -> Text
+  access read
+  idempotent true
+
+fn end_span_helper(
+  handle: SpanHandle,
+  status: SpanStatus,
+) -> Unit
+= match status {
+  SpanStatus.Ok => Services.trace_end_span_raw(handle: handle, is_ok: true, err_msg: ""),
+  SpanStatus.Error(msg) => Services.trace_end_span_raw(handle: handle, is_ok: false, err_msg: msg),
+}
+
+fn make_traceparent(
+  trace_id: Text,
+  span_id: Text,
+) -> Traceparent
+= {
+  let tp = Services.trace_format_traceparent_str(trace_id: trace_id, span_id: span_id)
+  if Text.is_empty(tp) {
+    Traceparent.NoTraceparent
+  } else {
+    Traceparent.Traceparent(tp)
+  }
+}
+
+pub cap Trace in realm server {
+  pub fn start_span(
+    name: StaticText,
+    attrs: Array(TraceAttr),
+  ) -> SpanHandle
+  pub fn end_span(
+    handle: SpanHandle,
+    status: SpanStatus,
+  ) -> Unit
+  pub fn record_event(
+    handle: SpanHandle,
+    name: StaticText,
+    attrs: Array(TraceAttr),
+  ) -> Unit
+  pub fn current_traceparent() -> Traceparent
+}
+
+-- Production OTLP/HTTP JSON tracer (`uses { Host }`).
+-- Exporter failures or full queues drop spans and increment a drop counter;
+-- they never fail business requests.
+pub layer LiveTrace provides { Trace } uses { Host } = {
+  let tid = Services.trace_create_live_tracer()
+  provide { Trace: { start_span: fn(name: StaticText, attrs: Array(TraceAttr)) => Services.trace_start_root(tracer_id: tid, name: name, attrs: attrs), end_span: fn(handle: SpanHandle, status: SpanStatus) => end_span_helper(handle: handle, status: status), record_event: fn(handle: SpanHandle, name: StaticText, attrs: Array(TraceAttr)) => Services.trace_record_event(handle: handle, name: name, attrs: attrs), current_traceparent: fn() => Traceparent.NoTraceparent } }
+}
+
+-- Deterministic simulation tracer generating reproducible trace/span IDs from
+-- the seeded `xoshiro128**` PRNG and virtual clock.
+pub layer SimTrace provides { Trace } = {
+  let tid = Services.trace_create_sim_tracer()
+  provide { Trace: { start_span: fn(name: StaticText, attrs: Array(TraceAttr)) => Services.trace_start_root(tracer_id: tid, name: name, attrs: attrs), end_span: fn(handle: SpanHandle, status: SpanStatus) => end_span_helper(handle: handle, status: status), record_event: fn(handle: SpanHandle, name: StaticText, attrs: Array(TraceAttr)) => Services.trace_record_event(handle: handle, name: name, attrs: attrs), current_traceparent: fn() => Traceparent.NoTraceparent } }
+}
+
+-- Internal scoped layer binding the active span handle onto immutable `_ctx.caps`
+-- so child fibers spawned via `Scope.spawn` automatically inherit the span's
+-- trace context, and `Scope.on_exit` guarantees span closure on Fail/Interrupt/Defect.
+layer ActiveSpanTrace(scope: Scope(r)) provides { Trace } uses { Trace } = {
+  let h = Services.trace_take_pending_handle()
+  Scope.on_exit(scope, fn() => Services.trace_end_span_if_open(handle: h))
+  provide { Trace: { start_span: fn(name: StaticText, attrs: Array(TraceAttr)) => Services.trace_start_child(tracer_id: h.tracer_id, parent_trace_id: h.trace_id, parent_span_id: h.span_id, name: name, attrs: attrs), end_span: fn(handle: SpanHandle, status: SpanStatus) => end_span_helper(handle: handle, status: status), record_event: fn(handle: SpanHandle, name: StaticText, attrs: Array(TraceAttr)) => Services.trace_record_event(handle: handle, name: name, attrs: attrs), current_traceparent: fn() => make_traceparent(trace_id: h.trace_id, span_id: h.span_id) } }
+}
+
+-- Polymorphic span helper supporting sync, async, and fallible bodies.
+-- Automatically propagates active trace context on `_ctx` across `Scope.spawn`.
+pub fn with_span(
+  name: StaticText,
+  attrs: Array(TraceAttr),
+  body: fn() -> a fails x uses e,
+) -> a
+  fails x
+  uses { Trace, ..e }
+= {
+  let handle = Trace.start_span(name: name, attrs: attrs)
+  with_scoped_layer(
+    ActiveSpanTrace,
+    fn() => {
+      let out = body()?
+      let _ = Trace.end_span(handle: handle, status: SpanStatus.Ok)
+      out
+    },
+  )
+}
