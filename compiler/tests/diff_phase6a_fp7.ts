@@ -1,5 +1,5 @@
 /**
- * Taut Phase 6A Wave 1 — Per-Module FP#7 Proof Cache (`TMI_VERSION = 5`) Suite (`diff_phase6a_fp7.ts`)
+ * Taut Phase 6A Wave 1 — Per-Module FP#7 Proof Cache (`TMI_VERSION = 6`) Suite (`diff_phase6a_fp7.ts`)
  *
  * Cross-runtime safe on BOTH Bun (JSC) and Node (V8).
  *
@@ -835,6 +835,224 @@ pub fn pub_step(x: Int) -> Int
       check(findFn(jP2, "Priv.B", "check_bonus")?.status === "Refuted", "8b/warm check_bonus must be Refuted");
       check(findFn(jP2, "Priv.B", "check_step")?.status === "Refuted", "8b/warm check_step must be Refuted");
       check(rPCi.status !== 0 && !jPCi.allProved, "8b/ci must also be Refuted");
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. C1 regression: 80-term deep contract/body edit (`K=1 -> K=2`) MUST NOT
+    //    produce a stale `Proved` cache hit (no depth-64 hash truncation!).
+    // -------------------------------------------------------------------------
+    {
+      const deepZeros = " + 0".repeat(78);
+      const makeDeepD = (k: number): string => `module Deep.D
+level L3
+realm shared
+pub fn d(x: Int) -> Int
+  requires x >= 0
+  requires x < 100
+  ensures match outcome { Ok(r) => r == x + ${k}${deepZeros}, Fail(_) => false }
+= x + ${k}${deepZeros}
+`;
+      const deepE = `module Deep.E
+level L3
+realm shared
+import Deep.D
+pub fn e(x: Int) -> Int
+  requires x >= 0
+  requires x < 100
+  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
+= D.d(x: x)
+`;
+      const deepProj = writeProj(join(work, "c1_deep80"), {
+        "src/Deep/D.tt": makeDeepD(1),
+        "src/Deep/E.tt": deepE,
+      });
+      const deepCache = join(work, "c1_deep80_cache");
+
+      const rD1 = runBin(binPath, ["verify", "--cache-dir", deepCache, "--json", deepProj]);
+      check(rD1.status === 0, `9/c1 cold K=1 must succeed: ${rD1.stdout}\n${rD1.stderr}`);
+      const jD1 = parseJson<ProjectVerifyJson>(rD1, "9/c1-cold");
+      check(jD1.allProved && jD1.cache_hits === 0 && jD1.cache_misses === 2, `9/c1 cold expected 0/2`);
+      check(findFn(jD1, "Deep.D", "d")?.status === "Proved", "9/c1 cold D.d Proved");
+      check(findFn(jD1, "Deep.E", "e")?.status === "Proved", "9/c1 cold E.e Proved");
+
+      // Edit K=1 -> K=2 in BOTH D.d's contract and body (E untouched!)
+      writeProj(deepProj, { "src/Deep/D.tt": makeDeepD(2) });
+      const rD2 = runBin(binPath, ["verify", "--cache-dir", deepCache, "--json", deepProj]);
+      check(rD2.status === 1, `9/c1 warm K=2 MUST exit 1 (Refuted), got ${rD2.status}: ${rD2.stdout}`);
+      const jD2 = parseJson<ProjectVerifyJson>(rD2, "9/c1-warm-k2");
+      check(!jD2.allProved, "9/c1 warm K=2 allProved must be false");
+      check(jD2.cache_hits === 0 && jD2.cache_misses === 2, `9/c1 warm K=2 expected 0/2, got ${jD2.cache_hits}/${jD2.cache_misses}`);
+      check(findFn(jD2, "Deep.D", "d")?.status === "Proved", "9/c1 warm K=2 D.d Proved");
+      check(findFn(jD2, "Deep.E", "e")?.status === "Refuted", `9/c1 warm K=2 E.e MUST be Refuted (not stale Proved!), got ${findFn(jD2, "Deep.E", "e")?.status}`);
+
+      const rDCi = runBin(binPath, ["verify", "--ci", "--cache-dir", deepCache, "--json", deepProj]);
+      const jDCi = parseJson<ProjectVerifyJson>(rDCi, "9/c1-ci-k2");
+      check(rDCi.status === 1 && findFn(jDCi, "Deep.E", "e")?.status === "Refuted", "9/c1 --ci E.e Refuted");
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. H1 regression: `Z <- A (assume "tcb-x") <- B (new)` warm verify MUST
+    //     report `B.g` as `ProvedModulo` with `tcb-x` on the VERY FIRST warm run!
+    // -------------------------------------------------------------------------
+    {
+      const makeZ = (body: string): string => `module H1.Z
+level L3
+realm shared
+pub fn z(x: Int) -> Int
+  requires x >= 0
+  requires x < 100
+  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
+= ${body}
+`;
+      const modA = `module H1.A
+level L3
+realm shared
+import H1.Z
+pub fn f(x: Int) -> Int
+  requires x >= 0
+  requires x < 100
+  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
+= {
+  let _ = assume("tcb-x") true
+  Z.z(x: x)
+}
+`;
+      const modB = `module H1.B
+level L3
+realm shared
+import H1.A
+pub fn g(x: Int) -> Int
+  requires x >= 0
+  requires x < 100
+  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
+= A.f(x: x)
+`;
+      const h1Proj = writeProj(join(work, "h1_launder"), {
+        "src/H1/Z.tt": makeZ("x + 1"),
+        "src/H1/A.tt": modA,
+      });
+      const h1Cache = join(work, "h1_launder_cache");
+
+      // Cold run: caches Z (Proved) and A (ProvedModulo, assumedDeps=["tcb-x"])
+      const rH1Cold = runBin(binPath, ["verify", "--cache-dir", h1Cache, "--json", h1Proj]);
+      check(rH1Cold.status !== 0, "10/h1 cold Z+A must exit non-zero due to A's assume");
+      const jH1Cold = parseJson<ProjectVerifyJson>(rH1Cold, "10/h1-cold");
+      check(findFn(jH1Cold, "H1.A", "f")?.status === "ProvedModulo", "10/h1 cold A.f ProvedModulo");
+      check(findFn(jH1Cold, "H1.A", "f")?.assumedDeps.includes("tcb-x"), "10/h1 cold A.f has tcb-x");
+
+      // Warm edit: edit ONLY Z's body + add NEW uncached module B importing A!
+      writeProj(h1Proj, {
+        "src/H1/Z.tt": makeZ("(x + 1) + 0"),
+        "src/H1/B.tt": modB,
+      });
+      const rH1Warm1 = runBin(binPath, ["verify", "--cache-dir", h1Cache, "--json", h1Proj]);
+      check(rH1Warm1.status !== 0, "10/h1 warm1 must exit non-zero");
+      const jH1Warm1 = parseJson<ProjectVerifyJson>(rH1Warm1, "10/h1-warm1");
+      const bg1 = findFn(jH1Warm1, "H1.B", "g");
+      check(!jH1Warm1.allProved, "10/h1 warm1 allProved must be false");
+      check(
+        bg1?.status === "ProvedModulo",
+        `10/h1 warm1 B.g MUST be ProvedModulo on VERY FIRST warm run (not laundered Proved!), got ${JSON.stringify(bg1)}`,
+      );
+      check(
+        bg1?.assumedDeps.includes("tcb-x"),
+        `10/h1 warm1 B.g MUST carry tcb-x in assumedDeps, got ${JSON.stringify(bg1?.assumedDeps)}`,
+      );
+      check(
+        jH1Warm1.cache_hits === 1 && jH1Warm1.cache_misses === 2,
+        `10/h1 warm1 expected 1 hit (A) / 2 misses (Z, B), got ${jH1Warm1.cache_hits}/${jH1Warm1.cache_misses}`,
+      );
+
+      // Second warm run hits all 3 and stays bit-identical!
+      const rH1Warm2 = runBin(binPath, ["verify", "--cache-dir", h1Cache, "--json", h1Proj]);
+      const jH1Warm2 = parseJson<ProjectVerifyJson>(rH1Warm2, "10/h1-warm2");
+      check(rH1Warm2.status !== 0 && jH1Warm2.cache_hits === 3 && jH1Warm2.cache_misses === 0, "10/h1 warm2 3/0");
+      assertReportBitIdentical(jH1Warm2, jH1Warm1, "10/h1 warm2 vs warm1");
+
+      const rH1Ci = runBin(binPath, ["verify", "--ci", "--cache-dir", h1Cache, "--json", h1Proj]);
+      const jH1Ci = parseJson<ProjectVerifyJson>(rH1Ci, "10/h1-ci");
+      check(findFn(jH1Ci, "H1.B", "g")?.status === "ProvedModulo" && findFn(jH1Ci, "H1.B", "g")?.assumedDeps.includes("tcb-x"), "10/h1 --ci parity");
+    }
+
+    // -------------------------------------------------------------------------
+    // 11. H2 regression: warm incremental JS build invalidates downstream when
+    //     a `pub cap` op's `uses` changes OR a `pub layer` becomes scoped!
+    // -------------------------------------------------------------------------
+    {
+      const makeCapMod = (opUses: string, layerHdr: string): string => `module H2.CapMod
+level L1
+realm server
+
+pub cap T in realm server
+
+pub cap C in realm server {
+  pub fn d() -> Int${opUses}
+}
+
+${layerHdr} provides { C } = provide {
+  C: {
+    d: fn() => 42,
+  },
+}
+`;
+      const useMod = `module H2.UseMod
+level L1
+realm server
+import H2.CapMod
+
+pub fn call_d() -> Int uses { CapMod.C } = CapMod.C.d()
+
+pub export fn run_it() -> Int = with_layer(CapMod.L, fn() => call_d())
+`;
+      const h2Proj = writeProj(join(work, "h2_cap_layer"), {
+        "src/H2/CapMod.tt": makeCapMod("", "pub layer L"),
+        "src/H2/UseMod.tt": useMod,
+      });
+      const h2Out = join(work, "h2_out");
+      const h2Cache = join(work, "h2_cache");
+
+      const bCold = runBin(binPath, ["build", "--js", "--cache-dir", h2Cache, "--out", h2Out, h2Proj]);
+      check(bCold.status === 0, `11/h2 cold build failed: ${bCold.stdout}\n${bCold.stderr}`);
+
+      // Edit 1: add `uses { T }` to `C.d` without editing UseMod -> warm build MUST fail (re-check UseMod)!
+      writeProj(h2Proj, {
+        "src/H2/CapMod.tt": makeCapMod(" uses { T }", "pub layer L"),
+      });
+      const bCapEdit = runBin(binPath, ["build", "--js", "--cache-dir", h2Cache, "--out", h2Out, h2Proj]);
+      check(
+        bCapEdit.status !== 0,
+        `11/h2 warm build after Cap op uses edit MUST invalidate UseMod and fail, got rc=0: ${bCapEdit.stdout}`,
+      );
+
+      // Restore valid baseline and warm cache
+      writeProj(h2Proj, {
+        "src/H2/CapMod.tt": makeCapMod("", "pub layer L"),
+      });
+      const bRestore = runBin(binPath, ["build", "--js", "--cache-dir", h2Cache, "--out", h2Out, h2Proj]);
+      check(bRestore.status === 0, `11/h2 restore build failed: ${bRestore.stdout}\n${bRestore.stderr}`);
+
+      // Edit 2: make `pub layer L` scoped `(scope: Scope(r))` without editing UseMod -> warm build MUST fail!
+      writeProj(h2Proj, {
+        "src/H2/CapMod.tt": makeCapMod("", "pub layer L(scope: Scope(r))"),
+      });
+      const bLayerEdit = runBin(binPath, ["build", "--js", "--cache-dir", h2Cache, "--out", h2Out, h2Proj]);
+      check(
+        bLayerEdit.status !== 0,
+        `11/h2 warm build after Layer scoped-ness edit MUST invalidate UseMod and fail, got rc=0: ${bLayerEdit.stdout}`,
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // 12. M1 regression: `tautc lock --allow-unpinned-std` MUST be rejected
+    //     with `StdlibIntegrityError` (exit 1), matching `tautc audit` and `--ci`!
+    // -------------------------------------------------------------------------
+    {
+      const rLock = runBin(binPath, ["lock", "--allow-unpinned-std", "--json", proj]);
+      const lockAll = `${rLock.stdout}\n${rLock.stderr}`;
+      check(
+        rLock.status === 1 && lockAll.includes("StdlibIntegrityError"),
+        `12/m1 tautc lock --allow-unpinned-std must fail with StdlibIntegrityError (rc=1), got rc=${rLock.status}: ${lockAll}`,
+      );
     }
 
     const zombies = countZombieZ3();

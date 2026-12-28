@@ -125,8 +125,8 @@ test "cache_seven_fingerprint_invariance_rules" {
 }
 
 test "cache_gate3_version_and_fails_uses_id_pool_exports" {
-    assert COMPILER_CACHE_VERSION == "tautc-phase6a-c171"
-    assert TMI_VERSION == 5u32
+    assert COMPILER_CACHE_VERSION == "tautc-phase6a-c172"
+    assert TMI_VERSION == 6u32
     let s1 = "module M\nlevel L1\nrealm server\npub cap Db in realm server\npub cap Net in realm server\npub error E = | X\npub error F = | Y\npub export fn g(n: Int) -> Int fails E uses { Db } = { n }\n"
     let s2 = "module M\nlevel L1\nrealm server\npub cap Db in realm server\npub cap Net in realm server\npub error E = | X\npub error F = | Y\npub export fn g(n: Int) -> Int fails F uses { Db } = { n }\n"
     let s3 = "module M\nlevel L1\nrealm server\npub cap Db in realm server\npub cap Net in realm server\npub error E = | X\npub error F = | Y\npub export fn g(n: Int) -> Int fails E uses { Net } = { n }\n"
@@ -248,7 +248,7 @@ test "cache_fp7_proof_local_transitive_ci_and_z3_only" {
     assert dec_oct.bare_proved_fns[0] == "add_ok"
     assert dec_oct.bare_proved_fns[1] == "sub_ok"
 
-    // 4. Reject old TMI v1/v2/v3/v4 headers and corrupt evidence_tag (> 8).
+    // 4. Reject old TMI v1/v2/v3/v4/v5 headers and corrupt evidence_tag (> 8).
     let bad_ver: Vec<u8> = raw_oct.view_of().to_vec()
     bad_ver[4] = 1u8
     assert decode_tmi(bad_ver.view_of()) is .None
@@ -257,6 +257,8 @@ test "cache_fp7_proof_local_transitive_ci_and_z3_only" {
     bad_ver[4] = 3u8
     assert decode_tmi(bad_ver.view_of()) is .None
     bad_ver[4] = 4u8
+    assert decode_tmi(bad_ver.view_of()) is .None
+    bad_ver[4] = 5u8
     assert decode_tmi(bad_ver.view_of()) is .None
 
     let bad_tag_entry = TmiEntry {
@@ -688,9 +690,9 @@ test "phase 5A.1: sourcemap toggle cache isolation, stale map pruning, and packa
     }
 }
 
-test "phase 6A: TMI_VERSION=5 full FnVerifyReport roundtrip, corruption rejection & FP7 key invalidation" {
-    assert TMI_VERSION == 5u32
-    assert COMPILER_CACHE_VERSION == "tautc-phase6a-c171"
+test "phase 6A: TMI_VERSION=6 full FnVerifyReport roundtrip, corruption rejection & FP7 key invalidation" {
+    assert TMI_VERSION == 6u32
+    assert COMPILER_CACHE_VERSION == "tautc-phase6a-c172"
 
     // 1. Round-trip full CachedModuleProof with Proved, ProvedModulo + assumed_deps,
     //    underdetermined fields, and multiple VC summaries.
@@ -1010,4 +1012,57 @@ test "phase 6A: TMI_VERSION=5 full FnVerifyReport roundtrip, corruption rejectio
     let aps_be = try { taut_syntax.parse_module(ps_body_edit, false)? } catch { _ => { assert false; return } }
     assert !digest_eq(compute_fp_spec_invariants(aps1.clone()), compute_fp_spec_invariants(aps_se))
     assert digest_eq(compute_fp_spec_invariants(aps1), compute_fp_spec_invariants(aps_be))
+}
+
+test "phase 6A C1/H2: unbounded deep AST hashing (80+ terms) & Cap op / Layer fp_exports sensitivity" {
+    // 1. C1: 80-term left-nested binary expression (`x + 1 + 0 + ...` vs `x + 2 + 0 + ...`)
+    //    MUST produce distinct `fp_exports`, `fp_contracts`, and `fp_spec_invariants` (ZERO depth-64 truncation!).
+    let tail_b = std.bytes.Bytes.new()
+    let zi: u32 = 0u32
+    while zi < 80u32 {
+        tail_b.push_str(" + 0")
+        zi = zi + 1u32
+    }
+    let zeros: str = try { std.bytes.Bytes.into_str(move tail_b)? } catch { _ => "" }
+
+    let deep_k1: str = "module Deep.D\nlevel L3\nrealm shared\npub fn d(x: Int) -> Int\n  requires x >= 0\n  requires x < 100\n  ensures match outcome { Ok(r) => r == x + 1${zeros}, Fail(_) => false }\n= x + 1${zeros}\n"
+    let deep_k2: str = "module Deep.D\nlevel L3\nrealm shared\npub fn d(x: Int) -> Int\n  requires x >= 0\n  requires x < 100\n  ensures match outcome { Ok(r) => r == x + 2${zeros}, Fail(_) => false }\n= x + 2${zeros}\n"
+    let ad1 = try { taut_syntax.parse_module(deep_k1, false)? } catch { _ => { assert false; return } }
+    let ad2 = try { taut_syntax.parse_module(deep_k2, false)? } catch { _ => { assert false; return } }
+    assert !digest_eq(compute_fp_exports(ad1.clone()), compute_fp_exports(ad2.clone()))
+    assert !digest_eq(compute_fp_contracts(ad1), compute_fp_contracts(ad2))
+
+    // Deep >64 local helper reference inside `spec fn` MUST be captured by `collect_expr_local_refs`!
+    let deep_ref1: str = "module Deep.R\nlevel L3\nrealm shared\nfn priv_h(x: Int) -> Int = x + 1\npub spec fn sp(x: Int) -> Int = priv_h(x: x)${zeros}\n"
+    let deep_ref2: str = "module Deep.R\nlevel L3\nrealm shared\nfn priv_h(x: Int) -> Int = x + 2\npub spec fn sp(x: Int) -> Int = priv_h(x: x)${zeros}\n"
+    let ar1 = try { taut_syntax.parse_module(deep_ref1, false)? } catch { _ => { assert false; return } }
+    let ar2 = try { taut_syntax.parse_module(deep_ref2, false)? } catch { _ => { assert false; return } }
+    assert !digest_eq(compute_fp_spec_invariants(ar1), compute_fp_spec_invariants(ar2))
+
+    // 2. H2: `Cap` operations (`uses`, `fails`, param/ret types) and `Layer` declarations
+    //    (scoped-ness, scope param, `provides`, `uses`, `fails`) MUST change `fp_exports`,
+    //    while editing ONLY a `pub layer`'s internal body keeps `fp_exports` identical!
+    let cap_base = "module Cap.M\nlevel L1\nrealm server\npub cap T in realm server\npub error E = | Boom\npub cap C in realm server {\n  pub fn d(x: Int) -> Int\n}\npub layer L provides { C } = provide {\n  C: {\n    d: fn(x: Int) => x + 1,\n  },\n}\n"
+    let cap_uses = "module Cap.M\nlevel L1\nrealm server\npub cap T in realm server\npub error E = | Boom\npub cap C in realm server {\n  pub fn d(x: Int) -> Int uses { T }\n}\npub layer L provides { C } = provide {\n  C: {\n    d: fn(x: Int) => x + 1,\n  },\n}\n"
+    let cap_fails = "module Cap.M\nlevel L1\nrealm server\npub cap T in realm server\npub error E = | Boom\npub cap C in realm server {\n  pub fn d(x: Int) -> Int fails E\n}\npub layer L provides { C } = provide {\n  C: {\n    d: fn(x: Int) => x + 1,\n  },\n}\n"
+    let cap_sig = "module Cap.M\nlevel L1\nrealm server\npub cap T in realm server\npub error E = | Boom\npub cap C in realm server {\n  pub fn d(x: Text) -> Int\n}\npub layer L provides { C } = provide {\n  C: {\n    d: fn(x: Text) => 1,\n  },\n}\n"
+    let layer_scoped = "module Cap.M\nlevel L1\nrealm server\npub cap T in realm server\npub error E = | Boom\npub cap C in realm server {\n  pub fn d(x: Int) -> Int\n}\npub layer L(scope: Scope(r)) provides { C } = provide {\n  C: {\n    d: fn(x: Int) => x + 1,\n  },\n}\n"
+    let layer_uses = "module Cap.M\nlevel L1\nrealm server\npub cap T in realm server\npub error E = | Boom\npub cap C in realm server {\n  pub fn d(x: Int) -> Int\n}\npub layer L provides { C } uses { T } = provide {\n  C: {\n    d: fn(x: Int) => x + 1,\n  },\n}\n"
+    let layer_body_only = "module Cap.M\nlevel L1\nrealm server\npub cap T in realm server\npub error E = | Boom\npub cap C in realm server {\n  pub fn d(x: Int) -> Int\n}\npub layer L provides { C } = provide {\n  C: {\n    d: fn(x: Int) => x + 2,\n  },\n}\n"
+
+    let ac0 = try { taut_syntax.parse_module(cap_base, false)? } catch { _ => { assert false; return } }
+    let ac1 = try { taut_syntax.parse_module(cap_uses, false)? } catch { _ => { assert false; return } }
+    let ac2 = try { taut_syntax.parse_module(cap_fails, false)? } catch { _ => { assert false; return } }
+    let ac3 = try { taut_syntax.parse_module(cap_sig, false)? } catch { _ => { assert false; return } }
+    let al1 = try { taut_syntax.parse_module(layer_scoped, false)? } catch { _ => { assert false; return } }
+    let al2 = try { taut_syntax.parse_module(layer_uses, false)? } catch { _ => { assert false; return } }
+    let al3 = try { taut_syntax.parse_module(layer_body_only, false)? } catch { _ => { assert false; return } }
+
+    let fp0 = compute_fp_exports(ac0)
+    assert !digest_eq(fp0, compute_fp_exports(ac1))
+    assert !digest_eq(fp0, compute_fp_exports(ac2))
+    assert !digest_eq(fp0, compute_fp_exports(ac3))
+    assert !digest_eq(fp0, compute_fp_exports(al1))
+    assert !digest_eq(fp0, compute_fp_exports(al2))
+    assert digest_eq(fp0, compute_fp_exports(al3))
 }

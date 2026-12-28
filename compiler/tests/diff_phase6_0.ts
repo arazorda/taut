@@ -823,7 +823,7 @@ simulate "sim_with_layer_parity" uses { Async } = {
           if (f.endsWith(".tmi")) {
             const p = join(cacheDir, f);
             const buf = readFileSync(p);
-            const curVer = "tautc-phase6a-c171";
+            const curVer = "tautc-phase6a-c172";
             const oldIdx = buf.indexOf(Buffer.from(curVer));
             if (oldIdx >= 0) {
               const patched = Buffer.concat([
@@ -837,7 +837,7 @@ simulate "sim_with_layer_parity" uses { Async } = {
           }
         }
       }
-      check(tamperedTmi > 0, `§5 expected at least 1 .tmi file with tautc-phase6a-c171 in ${cacheDir}`);
+      check(tamperedTmi > 0, `§5 expected at least 1 .tmi file with tautc-phase6a-c172 in ${cacheDir}`);
       writeFileSync(join(cOut, "_internal/App.CacheTest.mjs"), "// STALE_PHASE5B_HOLLOW\n", "utf8");
       const b2 = runBin(bin, ["build", "--js", cProj, "--out", cOut]);
       check(b2.status === 0, `§5 warm cache rebuild failed: ${b2.stderr}`);
