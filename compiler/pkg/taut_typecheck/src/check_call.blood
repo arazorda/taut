@@ -4148,6 +4148,7 @@ fn check_scope_sleep(
     args_sr: taut_syntax.SliceRange,
     sp: taut_syntax.NodeSpan,
 ) -> TypeId {
+    ctx.record_inferred_cap("Async", ctx.mod_idx)
     if !ctx.has_capability("Async") {
         ctx.diag("MissingCapability", sp, "Calling 'Scope.sleep' requires capability 'Async' in 'uses'")
     }
@@ -4169,6 +4170,7 @@ fn check_scope_timeout(
     sp: taut_syntax.NodeSpan,
     expected: TypeId,
 ) -> TypeId {
+    ctx.record_inferred_cap("Async", ctx.mod_idx)
     if !ctx.has_capability("Async") {
         ctx.diag("MissingCapability", sp, "Calling 'Scope.timeout' requires capability 'Async' in 'uses'")
     }
@@ -4219,6 +4221,7 @@ fn check_scope_step(
     sp: taut_syntax.NodeSpan,
     expected: TypeId,
 ) -> TypeId {
+    ctx.record_inferred_cap("Async", ctx.mod_idx)
     if !ctx.has_capability("Async") {
         ctx.diag("MissingCapability", sp, "Calling 'Scope.${fn_name}' requires capability 'Async' in 'uses'")
     }
@@ -4269,6 +4272,7 @@ fn check_task_join(
     expected: TypeId,
 ) -> TypeId {
     let _ = expected
+    ctx.record_inferred_cap("Async", ctx.mod_idx)
     if !ctx.has_capability("Async") {
         ctx.diag("MissingCapability", sp, "Calling 'Task.join' requires capability 'Async' in 'uses'")
     }
@@ -4752,6 +4756,13 @@ fn check_with_layer_impl(
     // Check fallibility of the layer initializer (`fails E_layer` -> requires `?` or `try ... catch`).
     let layer_is_fallible: bool = lmeta.fails_defs.len() > 0u64
     if layer_is_fallible {
+        if !ctx.in_contract {
+            let fi_inf_l: u64 = 0u64
+            while fi_inf_l < lmeta.fails_defs.len() {
+                ctx.record_inferred_fail(lmeta.fails_defs[fi_inf_l])
+                fi_inf_l = fi_inf_l + 1u64
+            }
+        }
         if ctx.in_contract {
             ctx.diag("ImpureContractExpr", sp, "Cannot invoke fallible layer inside a contract clause")
         } else if !direct_try_prop_wl && !ctx.in_try_catch {
@@ -4759,7 +4770,7 @@ fn check_with_layer_impl(
         } else if direct_try_prop_wl && !ctx.in_try_catch {
             let fi_l: u64 = 0u64
             while fi_l < lmeta.fails_defs.len() {
-                if !ctx.is_error_def_in_current_fails(lmeta.fails_defs[fi_l]) {
+                if !ctx.is_error_def_in_current_fails(lmeta.fails_defs[fi_l]) && !(ctx.infer_lam_fails_row && ctx.lam_caller_in_try_catch) {
                     let enm: view str = ctx.env.pool.def_name(lmeta.fails_defs[fi_l])
                     ctx.diag("UnhandledFailure", sp, "Layer error '${enm}' is not declared in enclosing 'fails' clause")
                 }
@@ -5136,12 +5147,17 @@ fn check_cap_op_call(
     // Check `fails` propagation
     let is_fallible: bool = op.fails_defs.len() > 0u64
     if is_fallible && !ctx.in_contract {
+        let fi_inf_o: u64 = 0u64
+        while fi_inf_o < op.fails_defs.len() {
+            ctx.record_inferred_fail(op.fails_defs[fi_inf_o])
+            fi_inf_o = fi_inf_o + 1u64
+        }
         if !direct_try_prop && !ctx.in_try_catch {
             ctx.diag("UnhandledFailure", sp, "Call to fallible capability operation '${cap_name}.${op_name}' must be handled with '?' or 'try ... catch'")
         } else if direct_try_prop && !ctx.in_try_catch {
             let fi: u64 = 0u64
             while fi < op.fails_defs.len() {
-                if !ctx.is_error_def_in_current_fails(op.fails_defs[fi]) {
+                if !ctx.is_error_def_in_current_fails(op.fails_defs[fi]) && !(ctx.infer_lam_fails_row && ctx.lam_caller_in_try_catch) {
                     let enm: view str = ctx.env.pool.def_name(op.fails_defs[fi])
                     if ctx.in_cap_op_impl {
                         ctx.diag("CapOpEffectMismatch", sp, "Operation implementation '${ctx.cur_cap_op_name}' introduces undeclared failure '${enm}'")
@@ -5973,7 +5989,7 @@ fn check_call_expr_inner(
                 arg_tys.push(aty)
                 i = i + 1u32
             }
-            // Enforce `uses` capabilities on first-class `Fn` calls!
+            // Enforce `uses` capabilities (and rank-1 effect rows) on first-class `Fn` calls!
             let fc_is_async: bool = false
             if ctx.in_contract && uses.len > 0u32 {
                 ctx.diag("ImpureContractExpr", sp, "Cannot call impure function value inside a contract clause")
@@ -5981,47 +5997,90 @@ fn check_call_expr_inner(
                 let ui: u32 = 0u32
                 while ui < uses.len {
                     let req_cap: view str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(uses, ui) })
-                    if req_cap == "Async" {
-                        fc_is_async = true
-                        if !direct_await_fc {
-                            ctx.diag("UnhandledAsync", sp, "Call to async function value must be awaited with '.await'")
+                    let (is_row_u, is_sync_u, row_nm_u) = parse_uses_row_sym_str(req_cap)
+                    if is_row_u {
+                        if ctx.current_uses_row != row_nm_u || (!is_sync_u && ctx.current_uses_row_sync) {
+                            ctx.diag("MissingCapability", sp, "Calling row-polymorphic callback requires effect row '${row_nm_u}' in enclosing 'uses'")
                         }
-                    }
-                    if req_cap == "NonIdempotent" {
-                        ctx.retry_saw_non_idempotent = true
-                    }
-                    if !ctx.has_capability_from(req_cap, ctx.mod_idx) {
-                        if ctx.in_cap_op_impl {
-                            ctx.diag("CapOpEffectMismatch", sp, "Operation implementation '${ctx.cur_cap_op_name}' uses undeclared effect '${req_cap}'")
-                        } else {
-                            ctx.diag("MissingCapability", sp, "Calling function value requires capability '${req_cap}' in 'uses'")
+                        if ctx.infer_lam_uses_row {
+                            ctx.lam_inferred_fwd_uses_row = true
                         }
+                    } else {
+                        if req_cap == "Async" {
+                            fc_is_async = true
+                            if !direct_await_fc {
+                                ctx.diag("UnhandledAsync", sp, "Call to async function value must be awaited with '.await'")
+                            }
+                        }
+                        if req_cap == "NonIdempotent" {
+                            ctx.retry_saw_non_idempotent = true
+                        }
+                        if !ctx.has_capability_from(req_cap, ctx.mod_idx) {
+                            if ctx.in_cap_op_impl {
+                                ctx.diag("CapOpEffectMismatch", sp, "Operation implementation '${ctx.cur_cap_op_name}' uses undeclared effect '${req_cap}'")
+                            } else {
+                                ctx.diag("MissingCapability", sp, "Calling function value requires capability '${req_cap}' in 'uses'")
+                            }
+                        }
+                        ctx.record_cap_region_use(req_cap, ctx.mod_idx)
                     }
-                    ctx.record_cap_region_use(req_cap, ctx.mod_idx)
                     ui = ui + 1u32
                 }
             }
             ctx.last_expr_async = fc_is_async
-            // Enforce `fails` errors on first-class `Fn` calls!
+            // Enforce `fails` errors (and rank-1 failure rows) on first-class `Fn` calls!
             if fails.len > 0u32 {
+                let fc_has_frow: bool = false
+                let fc_frow_nm: str = ""
+                let fci_r: u32 = 0u32
+                while fci_r < fails.len {
+                    let (is_fr, fnm_r) = is_fails_row_ty(ctx.env.pool, ctx.env.pool.id_at(fails, fci_r))
+                    if is_fr { fc_has_frow = true; fc_frow_nm = fnm_r.to_owned(); break }
+                    fci_r = fci_r + 1u32
+                }
                 if ctx.in_contract {
                     ctx.diag("ImpureContractExpr", sp, "Cannot call fallible function value inside a contract clause")
-                } else if !direct_try_prop_fc && !ctx.in_try_catch {
-                    ctx.diag("UnhandledFailure", sp, "Call to fallible function value must be handled with '?' or 'try ... catch'")
-                } else if direct_try_prop_fc && !ctx.in_try_catch {
-                    let fi: u32 = 0u32
-                    while fi < fails.len {
-                        let fty_e: TypeId = ctx.env.pool.id_at(fails, fi)
-                        match ctx.env.pool.kind(fty_e) {
-                            TypeKind.Error { def: edef } => {
-                                if !ctx.is_error_def_in_current_fails(edef) {
-                                    let enm: view str = ctx.env.pool.def_name(edef)
-                                    ctx.diag("UnhandledFailure", sp, "Propagated error '${enm}' is not declared in '${ctx.current_fn_name}' fails clause")
-                                }
-                            },
-                            _ => {},
+                } else {
+                    let fi_inf: u32 = 0u32
+                    while fi_inf < fails.len {
+                        let fty_e: TypeId = ctx.env.pool.id_at(fails, fi_inf)
+                        let (is_fr, _) = is_fails_row_ty(ctx.env.pool, fty_e)
+                        if is_fr {
+                            if ctx.infer_lam_fails_row && !ctx.in_try_catch {
+                                ctx.lam_inferred_fwd_fails_row = true
+                            }
+                        } else {
+                            match ctx.env.pool.kind(fty_e) {
+                                TypeKind.Error { def: edef } => ctx.record_inferred_fail(edef),
+                                _ => {},
+                            }
                         }
-                        fi = fi + 1u32
+                        fi_inf = fi_inf + 1u32
+                    }
+                    if fc_has_frow {
+                        if !direct_try_prop_fc {
+                            ctx.diag("UnhandledFailure", sp, "Call to row-fallible callback must propagate failure row '${fc_frow_nm}' with '?'")
+                        } else if ctx.current_fails_row != fc_frow_nm {
+                            ctx.diag("UnhandledFailure", sp, "Propagated failure row '${fc_frow_nm}' is not declared in '${ctx.current_fn_name}' fails clause")
+                        }
+                    } else if !direct_try_prop_fc && !ctx.in_try_catch {
+                        ctx.diag("UnhandledFailure", sp, "Call to fallible function value must be handled with '?' or 'try ... catch'")
+                    }
+                    if direct_try_prop_fc && !ctx.in_try_catch {
+                        let fi: u32 = 0u32
+                        while fi < fails.len {
+                            let fty_e: TypeId = ctx.env.pool.id_at(fails, fi)
+                            match ctx.env.pool.kind(fty_e) {
+                                TypeKind.Error { def: edef } => {
+                                    if !ctx.is_error_def_in_current_fails(edef) && !(ctx.infer_lam_fails_row && ctx.lam_caller_in_try_catch) {
+                                        let enm: view str = ctx.env.pool.def_name(edef)
+                                        ctx.diag("UnhandledFailure", sp, "Propagated error '${enm}' is not declared in '${ctx.current_fn_name}' fails clause")
+                                    }
+                                },
+                                _ => {},
+                            }
+                            fi = fi + 1u32
+                        }
                     }
                 }
                 if ctx.collect_try_errors {
@@ -7623,36 +7682,237 @@ fn check_user_fn_call_pipe_ex(
     if (finfo.is_spec || finfo.is_proof || finfo.is_proof_law) && !ctx.in_contract {
         ctx.diag("ContractOnlyBuiltin", sp, "Specification/proof function '${finfo.name}' can only be called inside contracts or proof bodies")
     }
+    // SPEC v3.4 §B.2: Rank-1 effect-row & failure-row multi-callback union solving,
+    // `sync` row kinding, error-row disjointness, and 3-bit row specialization recording!
+    let callee_is_row_poly: bool = finfo.uses_row_var.len() > 0u64 || finfo.fails_row_var.len() > 0u64
+    let solved_e: Vec<str> = Vec.new()
+    let solved_e_fwd: bool = false
+    let solved_x: Vec<DefId> = Vec.new()
+    let solved_x_fwd: bool = false
+    if callee_is_row_poly {
+        let rpi: u64 = 0u64
+        while rpi < arg_tys.len() && rpi < finfo.param_types.len() {
+            let p_has_e: bool = rpi < finfo.cb_param_has_uses_row.len() && finfo.cb_param_has_uses_row[rpi]
+            let p_has_x: bool = rpi < finfo.cb_param_has_fails_row.len() && finfo.cb_param_has_fails_row[rpi]
+            if p_has_e || p_has_x {
+                match ctx.env.pool.kind(arg_tys[rpi]) {
+                    TypeKind.Fn { uses: au_r, fails: af_r, .. } => {
+                        if p_has_e {
+                            let c_i: Vec<str> = Vec.new()
+                            match ctx.env.pool.kind(finfo.param_types[rpi]) {
+                                TypeKind.Fn { uses: pu_r, .. } => {
+                                    let pui: u32 = 0u32
+                                    while pui < pu_r.len {
+                                        let ps: str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(pu_r, pui) }).to_owned()
+                                        let (is_pr, _, _) = parse_uses_row_sym_str(ps)
+                                        if !is_pr { c_i.push(ps) }
+                                        pui = pui + 1u32
+                                    }
+                                },
+                                _ => {},
+                            }
+                            let aui: u32 = 0u32
+                            while aui < au_r.len {
+                                let au_s: str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(au_r, aui) }).to_owned()
+                                let (is_ar, is_as, _) = parse_uses_row_sym_str(au_s)
+                                if is_ar {
+                                    solved_e_fwd = true
+                                    if finfo.uses_row_is_sync && !is_as {
+                                        ctx.diag("AsyncCallbackForbiddenInSyncRow", arg_spans[rpi], "Cannot pass unrestricted effect-row callback to 'uses sync ${finfo.uses_row_var}' parameter of '${finfo.name}'")
+                                    }
+                                } else {
+                                    let au_q: str = ctx.resolve_cap_qname(au_s, ctx.mod_idx)
+                                    let in_ci: bool = false
+                                    let ci_k: u64 = 0u64
+                                    while ci_k < c_i.len() {
+                                        if c_i[ci_k] == au_s || ctx.resolve_cap_qname(c_i[ci_k], finfo.mod_idx) == au_q {
+                                            in_ci = true
+                                            break
+                                        }
+                                        ci_k = ci_k + 1u64
+                                    }
+                                    if !in_ci {
+                                        let dup_e: bool = false
+                                        let ek: u64 = 0u64
+                                        while ek < solved_e.len() {
+                                            if solved_e[ek] == au_s || ctx.resolve_cap_qname(solved_e[ek], ctx.mod_idx) == au_q {
+                                                dup_e = true
+                                                break
+                                            }
+                                            ek = ek + 1u64
+                                        }
+                                        if !dup_e { solved_e.push(au_s) }
+                                    }
+                                }
+                                aui = aui + 1u32
+                            }
+                        }
+                        if p_has_x {
+                            let e_i: Vec<DefId> = Vec.new()
+                            match ctx.env.pool.kind(finfo.param_types[rpi]) {
+                                TypeKind.Fn { fails: pf_r, .. } => {
+                                    let pfi: u32 = 0u32
+                                    while pfi < pf_r.len {
+                                        match ctx.env.pool.kind(ctx.env.pool.id_at(pf_r, pfi)) {
+                                            TypeKind.Error { def: pd } => e_i.push(pd),
+                                            _ => {},
+                                        }
+                                        pfi = pfi + 1u32
+                                    }
+                                },
+                                _ => {},
+                            }
+                            let afi: u32 = 0u32
+                            while afi < af_r.len {
+                                let aft: TypeId = ctx.env.pool.id_at(af_r, afi)
+                                let (is_fr, _) = is_fails_row_ty(ctx.env.pool, aft)
+                                if is_fr {
+                                    solved_x_fwd = true
+                                } else {
+                                    match ctx.env.pool.kind(aft) {
+                                        TypeKind.Error { def: adef } => {
+                                            let hfi: u64 = 0u64
+                                            while hfi < finfo.fails_defs.len() {
+                                                if finfo.fails_defs[hfi].raw == adef.raw {
+                                                    let enm_ov: view str = ctx.env.pool.def_name(adef)
+                                                    ctx.diag("OverlappingErrorRow", arg_spans[rpi], "Callback error '${enm_ov}' overlaps fixed failure in '${finfo.name}' fails clause (handle or wrap it before returning)")
+                                                    break
+                                                }
+                                                hfi = hfi + 1u64
+                                            }
+                                            let in_ei: bool = false
+                                            let ei_k: u64 = 0u64
+                                            while ei_k < e_i.len() {
+                                                if e_i[ei_k].raw == adef.raw { in_ei = true; break }
+                                                ei_k = ei_k + 1u64
+                                            }
+                                            if !in_ei {
+                                                let dup_x: bool = false
+                                                let xk: u64 = 0u64
+                                                while xk < solved_x.len() {
+                                                    if solved_x[xk].raw == adef.raw { dup_x = true; break }
+                                                    xk = xk + 1u64
+                                                }
+                                                if !dup_x { solved_x.push(adef) }
+                                            }
+                                        },
+                                        _ => {},
+                                    }
+                                }
+                                afi = afi + 1u32
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            rpi = rpi + 1u64
+        }
+        if finfo.uses_row_is_sync {
+            let sei: u64 = 0u64
+            while sei < solved_e.len() {
+                if solved_e[sei] == "Async" {
+                    ctx.diag("AsyncCallbackForbiddenInSyncRow", sp, "Async callback is forbidden in synchronous effect row 'uses sync ${finfo.uses_row_var}' of '${finfo.name}'")
+                    break
+                }
+                sei = sei + 1u64
+            }
+        }
+        let r_async: bool = false
+        let r_has_caps: bool = false
+        let rbi: u64 = 0u64
+        while rbi < solved_e.len() {
+            if solved_e[rbi] == "Async" { r_async = true }
+            if !is_erased_marker_cap(solved_e[rbi]) { r_has_caps = true }
+            rbi = rbi + 1u64
+        }
+        if r_async { r_has_caps = true }
+        let r_fallible: bool = solved_x.len() > 0u64
+        let row_bits: u8 = (if r_async { ROW_BIT_ASYNC } else { 0u8 })
+            | (if r_has_caps { ROW_BIT_HAS_CAPS } else { 0u8 })
+            | (if r_fallible { ROW_BIT_FALLIBLE } else { 0u8 })
+        match ctx.env.modules[finfo.mod_idx.to_u64()].name_to_idx.get_view_str(finfo.name) {
+            Option.Some(cfidx_v) => {
+                let cfidx: u32 = cfidx_v.to_owned()
+                ctx.env.record_call_row_spec(ctx.mod_idx, ctx.cur_expr_id, cfidx, row_bits, solved_e_fwd, solved_x_fwd)
+                if !solved_e_fwd && !solved_x_fwd {
+                    ctx.env.record_reached_row_spec(cfidx, row_bits)
+                } else {
+                    ctx.env.row_spec_edges.push(RowSpecEdge {
+                        caller_fn_idx: ctx.cur_fn_idx,
+                        callee_fn_idx: cfidx,
+                        fixed_row_bits: row_bits,
+                        forwards_e: solved_e_fwd,
+                        forwards_x: solved_x_fwd,
+                    })
+                }
+            },
+            Option.None => {},
+        }
+    }
+    let eff_uses: Vec<str> = Vec.with_capacity(finfo.uses_names.len() + solved_e.len())
+    let eff_uses_mod: Vec<u32> = Vec.with_capacity(finfo.uses_names.len() + solved_e.len())
+    let eui0: u64 = 0u64
+    while eui0 < finfo.uses_names.len() {
+        eff_uses.push(finfo.uses_names[eui0].clone())
+        eff_uses_mod.push(finfo.mod_idx)
+        eui0 = eui0 + 1u64
+    }
+    let eui1: u64 = 0u64
+    while eui1 < solved_e.len() {
+        eff_uses.push(solved_e[eui1].clone())
+        eff_uses_mod.push(ctx.mod_idx)
+        eui1 = eui1 + 1u64
+    }
+    let eff_fails_defs: Vec<DefId> = Vec.with_capacity(finfo.fails_defs.len() + solved_x.len())
+    let efi0: u64 = 0u64
+    while efi0 < finfo.fails_defs.len() { eff_fails_defs.push(finfo.fails_defs[efi0]); efi0 = efi0 + 1u64 }
+    let efi1: u64 = 0u64
+    while efi1 < solved_x.len() { eff_fails_defs.push(solved_x[efi1]); efi1 = efi1 + 1u64 }
+
     // Contracts must be pure (zero capabilities, zero failures).
-    if ctx.in_contract && (finfo.uses_names.len() > 0u64 || finfo.fails_names.len() > 0u64) {
+    if ctx.in_contract && (eff_uses.len() > 0u64 || eff_fails_defs.len() > 0u64 || solved_e_fwd || solved_x_fwd) {
         ctx.diag("ImpureContractExpr", sp, "Cannot call impure/fallible function '${finfo.name}' inside a contract clause")
     }
     // Check `fails` propagation (`?` or `try/catch` required outside contracts, and error must be in caller's `fails`).
-    let is_fallible: bool = finfo.fails_names.len() > 0u64
+    let is_fallible: bool = eff_fails_defs.len() > 0u64 || solved_x_fwd
     if !is_fallible && direct_try_prop && !ctx.in_contract {
         ctx.diag("TypeMismatch", sp, "Postfix '?' applied to an infallible pipe target '${finfo.name}'")
     }
-    if is_fallible && ctx.collect_try_errors {
+    if eff_fails_defs.len() > 0u64 && ctx.collect_try_errors {
         let tei: u64 = 0u64
-        while tei < finfo.fails_defs.len() {
-            ctx.try_body_errors.push(finfo.fails_defs[tei])
+        while tei < eff_fails_defs.len() {
+            ctx.try_body_errors.push(eff_fails_defs[tei])
             tei = tei + 1u64
         }
     }
     if !ctx.in_contract && is_fallible {
+        let fei_inf: u64 = 0u64
+        while fei_inf < eff_fails_defs.len() {
+            ctx.record_inferred_fail(eff_fails_defs[fei_inf])
+            fei_inf = fei_inf + 1u64
+        }
+        if solved_x_fwd && ctx.infer_lam_fails_row && !ctx.in_try_catch {
+            ctx.lam_inferred_fwd_fails_row = true
+        }
         if ctx.in_top_level_let {
             ctx.diag("UnhandledFailure", sp, "Top-level initializer cannot call fallible function '${finfo.name}'")
+        } else if solved_x_fwd && !direct_try_prop {
+            ctx.diag("UnhandledFailure", sp, "Call to row-fallible function '${finfo.name}' must propagate failure row with '?'")
         } else if !direct_try_prop && !ctx.in_try_catch {
             ctx.diag("UnhandledFailure", sp, "Call to '${finfo.name}' can fail; handle with '?' or 'try ... catch'")
         } else if direct_try_prop && !ctx.in_try_catch {
             let fei: u64 = 0u64
-            while fei < finfo.fails_defs.len() {
-                let err_def: DefId = finfo.fails_defs[fei]
-                if !ctx.is_error_def_in_current_fails(err_def) {
+            while fei < eff_fails_defs.len() {
+                let err_def: DefId = eff_fails_defs[fei]
+                if !ctx.is_error_def_in_current_fails(err_def) && !(ctx.infer_lam_fails_row && ctx.lam_caller_in_try_catch) {
                     let err_nm: view str = ctx.env.pool.def_name(err_def)
                     ctx.diag("UnhandledFailure", sp, "Propagated error '${err_nm}' is not declared in '${ctx.current_fn_name}' fails clause")
                 }
                 fei = fei + 1u64
+            }
+            if solved_x_fwd && ctx.current_fails_row.len() == 0u64 {
+                ctx.diag("UnhandledFailure", sp, "Propagated failure row from '${finfo.name}' is not declared in '${ctx.current_fn_name}' fails clause")
             }
         }
     }
@@ -7666,15 +7926,24 @@ fn check_user_fn_call_pipe_ex(
         iai = iai + 1u32
     }
     // Phase 3B: strict view purity — cannot invoke functions with `uses` or `fails`.
-    if ctx.in_view && (finfo.uses_names.len() > 0u64 || finfo.fails_names.len() > 0u64) {
+    if ctx.in_view && (eff_uses.len() > 0u64 || eff_fails_defs.len() > 0u64 || solved_e_fwd || solved_x_fwd) {
         ctx.diag("ViewPurityViolation", sp, "Cannot call impure/fallible function '${finfo.name}' inside a pure 'view'")
     }
     // Check `uses` capability subset — omitted `uses` means pure `uses {}`!
     let is_async: bool = false
     if !ctx.in_contract {
+        if solved_e_fwd {
+            if ctx.current_uses_row.len() == 0u64 {
+                ctx.diag("MissingCapability", sp, "Calling '${finfo.name}' forwards an effect row not declared in '${ctx.current_fn_name}' uses clause")
+            }
+            if ctx.infer_lam_uses_row {
+                ctx.lam_inferred_fwd_uses_row = true
+            }
+        }
         let ui: u64 = 0u64
-        while ui < finfo.uses_names.len() {
-            let req_cap: view str = finfo.uses_names[ui]
+        while ui < eff_uses.len() {
+            let req_cap: view str = eff_uses[ui]
+            let cap_from_mod: u32 = eff_uses_mod[ui]
             if req_cap == "NonIdempotent" {
                 ctx.retry_saw_non_idempotent = true
             }
@@ -7684,7 +7953,7 @@ fn check_user_fn_call_pipe_ex(
                     ctx.diag("UnhandledAsync", sp, "Call to async function '${finfo.name}' must be awaited with '.await'")
                 }
             }
-            if !ctx.has_capability_from(req_cap, finfo.mod_idx) {
+            if !ctx.has_capability_from(req_cap, cap_from_mod) {
                 if ctx.in_cap_op_impl {
                     ctx.diag("CapOpEffectMismatch", sp, "Operation implementation '${ctx.cur_cap_op_name}' calls '${finfo.name}' requiring undeclared effect '${req_cap}'")
                 } else if ctx.in_top_level_let {
@@ -7693,7 +7962,7 @@ fn check_user_fn_call_pipe_ex(
                     ctx.diag("MissingCapability", sp, "Calling '${finfo.name}' requires capability '${req_cap}' in 'uses'")
                 }
             }
-            ctx.record_cap_region_use(req_cap, finfo.mod_idx)
+            ctx.record_cap_region_use(req_cap, cap_from_mod)
             ui = ui + 1u64
         }
     }

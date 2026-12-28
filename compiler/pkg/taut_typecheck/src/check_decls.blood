@@ -292,7 +292,6 @@ fn eval_domain_bound(
     Option.Some(v)
 }
 
-/// Resolves a syntactic `TypeNode` to a `TypeId` in `env.pool`.
 fn resolve_type_node(
     mut env: TypeEnv,
     ast: taut_syntax.Ast,
@@ -302,6 +301,132 @@ fn resolve_type_node(
     mut type_params: Vec<str>,
     mut param_var_ids: Vec<TypeId>,
     allow_implicit_vars: bool,
+) -> TypeId {
+    resolve_type_node_ex(mut env, ast, cur_mod_idx, file, ty_id, mut type_params, mut param_var_ids, allow_implicit_vars, false)
+}
+
+@inline(never)
+fn expr_has_loop_or_assume(ast: taut_syntax.Ast, eid: u32) -> bool {
+    if eid == taut_syntax.NO_ID || eid.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    match ast.exprs[eid.to_u64()].kind {
+        taut_syntax.ExprKind.For { .. } => true,
+        taut_syntax.ExprKind.Assume { .. } => true,
+        taut_syntax.ExprKind.Paren { inner } => expr_has_loop_or_assume(ast, inner),
+        taut_syntax.ExprKind.Unary { operand, .. } => expr_has_loop_or_assume(ast, operand),
+        taut_syntax.ExprKind.Binary { left, right, .. } => {
+            expr_has_loop_or_assume(ast, left) || expr_has_loop_or_assume(ast, right)
+        },
+        taut_syntax.ExprKind.Pipe { left, right } => {
+            expr_has_loop_or_assume(ast, left) || expr_has_loop_or_assume(ast, right)
+        },
+        taut_syntax.ExprKind.Field { target, .. } => expr_has_loop_or_assume(ast, target),
+        taut_syntax.ExprKind.TupleIndex { target, .. } => expr_has_loop_or_assume(ast, target),
+        taut_syntax.ExprKind.Index { target, index } => {
+            expr_has_loop_or_assume(ast, target) || expr_has_loop_or_assume(ast, index)
+        },
+        taut_syntax.ExprKind.Await { target } => expr_has_loop_or_assume(ast, target),
+        taut_syntax.ExprKind.TryProp { target } => expr_has_loop_or_assume(ast, target),
+        taut_syntax.ExprKind.Fail { error } => expr_has_loop_or_assume(ast, error),
+        taut_syntax.ExprKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if expr_has_loop_or_assume(ast, ast.id_pool[(elems.start + i).to_u64()]) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_syntax.ExprKind.Array { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if expr_has_loop_or_assume(ast, ast.id_pool[(elems.start + i).to_u64()]) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_syntax.ExprKind.RecordLit { spread, fields } => {
+            if expr_has_loop_or_assume(ast, spread) { return true }
+            let i: u32 = 0u32
+            while i < fields.len {
+                if expr_has_loop_or_assume(ast, ast.field_inits[(fields.start + i).to_u64()].value) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_syntax.ExprKind.StructLit { spread, fields, .. } => {
+            if expr_has_loop_or_assume(ast, spread) { return true }
+            let i: u32 = 0u32
+            while i < fields.len {
+                if expr_has_loop_or_assume(ast, ast.field_inits[(fields.start + i).to_u64()].value) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            if expr_has_loop_or_assume(ast, callee) || expr_has_loop_or_assume(ast, trailing_block) { return true }
+            let i: u32 = 0u32
+            while i < args.len {
+                if expr_has_loop_or_assume(ast, ast.call_args[(args.start + i).to_u64()].value) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let i: u32 = 0u32
+            while i < stmts.len {
+                match ast.stmts[(stmts.start + i).to_u64()].kind {
+                    taut_syntax.StmtKind.Let { value, .. } => {
+                        if expr_has_loop_or_assume(ast, value) { return true }
+                    },
+                    taut_syntax.StmtKind.Expr { expr } => {
+                        if expr_has_loop_or_assume(ast, expr) { return true }
+                    },
+                }
+                i = i + 1u32
+            }
+            expr_has_loop_or_assume(ast, tail)
+        },
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            expr_has_loop_or_assume(ast, cond)
+                || expr_has_loop_or_assume(ast, then_blk)
+                || expr_has_loop_or_assume(ast, else_expr)
+        },
+        taut_syntax.ExprKind.Match { scrutinee, arms } => {
+            if expr_has_loop_or_assume(ast, scrutinee) { return true }
+            let i: u32 = 0u32
+            while i < arms.len {
+                if expr_has_loop_or_assume(ast, ast.match_arms[(arms.start + i).to_u64()].body) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_syntax.ExprKind.TryCatch { body, arms } => {
+            if expr_has_loop_or_assume(ast, body) { return true }
+            let i: u32 = 0u32
+            while i < arms.len {
+                if expr_has_loop_or_assume(ast, ast.match_arms[(arms.start + i).to_u64()].body) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_syntax.ExprKind.Lambda { body, .. } => expr_has_loop_or_assume(ast, body),
+        _ => false,
+    }
+}
+
+/// Resolves a syntactic `TypeNode` to a `TypeId` in `env.pool`.
+/// `allow_top_row_vars` is `true` ONLY for top-level `FnDecl` parameter types (rank-1 effect rows).
+fn resolve_type_node_ex(
+    mut env: TypeEnv,
+    ast: taut_syntax.Ast,
+    cur_mod_idx: u32,
+    file: view str,
+    ty_id: u32,
+    mut type_params: Vec<str>,
+    mut param_var_ids: Vec<TypeId>,
+    allow_implicit_vars: bool,
+    allow_top_row_vars: bool,
 ) -> TypeId {
     if ty_id == taut_syntax.NO_ID {
         return TY_UNIT
@@ -373,41 +498,60 @@ fn resolve_type_node(
             let fi: u32 = 0u32
             while fi < fails.len {
                 let fp: u32 = ast.id_pool[(fails.start + fi).to_u64()]
-                let segs: Vec<str> = path_to_segs(ast, fp)
-                let pstr: str = taut_syntax.Ast.path_str(ast, fp)
-                let lk: SymbolLookup = resolve_symbol_path(env, cur_mod_idx, segs)
-                if lk.found && !lk.is_private && lk.kind == DECL_KIND_ERROR {
-                    ftys.push(env.pool.mk_error(env.errors[lk.idx.to_u64()].def))
+                let (rinfo_f, rnm_f) = taut_syntax.Ast.path_row_info(ast, fp)
+                if rinfo_f.is_row {
+                    if !allow_top_row_vars {
+                        env.push_diag("InvalidRowVarPosition", file, sp.line, sp.col, "Failure row variable '${rnm_f}' is only allowed on top-level callback parameters and function headers")
+                    } else {
+                        ftys.push(env.pool.mk_fails_row_var(rnm_f))
+                    }
                 } else {
-                    env.push_diag("UnknownType", file, sp.line, sp.col, "Unknown error type '${pstr}' in 'fails' clause")
+                    let segs: Vec<str> = path_to_segs(ast, fp)
+                    let pstr: str = taut_syntax.Ast.path_str(ast, fp)
+                    let lk: SymbolLookup = resolve_symbol_path(env, cur_mod_idx, segs)
+                    if lk.found && !lk.is_private && lk.kind == DECL_KIND_ERROR {
+                        ftys.push(env.pool.mk_error(env.errors[lk.idx.to_u64()].def))
+                    } else {
+                        env.push_diag("UnknownType", file, sp.line, sp.col, "Unknown error type '${pstr}' in 'fails' clause")
+                    }
                 }
                 fi = fi + 1u32
             }
-            let empty_uses: Vec<u32> = Vec.new()
             let uses_v: Vec<u32> = Vec.new()
             let ui: u32 = 0u32
             while ui < uses.len {
                 let up: u32 = ast.id_pool[(uses.start + ui).to_u64()]
-                let usegs: Vec<str> = path_to_segs(ast, up)
-                let ustr: str = taut_syntax.Ast.path_str(ast, up)
-                if usegs.len() == 1u64 && is_mandatory_effect_marker(ustr) {
-                    let sym: taut_base.Sym = env.interner.intern(ustr)
-                    uses_v.push(sym.raw)
-                } else {
-                    let clk: SymbolLookup = resolve_symbol_path(env, cur_mod_idx, usegs)
-                    if clk.found && !clk.is_private && clk.kind == DECL_KIND_CAP {
-                        let sym: taut_base.Sym = env.interner.intern(ustr)
+                let (rinfo_u, rnm_u) = taut_syntax.Ast.path_row_info(ast, up)
+                if rinfo_u.is_row {
+                    if !allow_top_row_vars {
+                        env.push_diag("InvalidRowVarPosition", file, sp.line, sp.col, "Effect row variable '${rnm_u}' is only allowed on top-level callback parameters and function headers")
+                    } else {
+                        let enc_u: str = encode_uses_row_sym_str(rnm_u, rinfo_u.is_sync)
+                        let sym: taut_base.Sym = env.interner.intern(enc_u)
+                        env.pool.register_row_uses_sym(sym.raw)
                         uses_v.push(sym.raw)
-                    } else if usegs.len() == 1u64 && is_builtin_cap(ustr) {
+                    }
+                } else {
+                    let usegs: Vec<str> = path_to_segs(ast, up)
+                    let ustr: str = taut_syntax.Ast.path_str(ast, up)
+                    if usegs.len() == 1u64 && is_mandatory_effect_marker(ustr) {
                         let sym: taut_base.Sym = env.interner.intern(ustr)
                         uses_v.push(sym.raw)
                     } else {
-                        env.push_diag("UnknownCapability", file, sp.line, sp.col, "Unknown capability '${ustr}' in function type")
+                        let clk: SymbolLookup = resolve_symbol_path(env, cur_mod_idx, usegs)
+                        if clk.found && !clk.is_private && clk.kind == DECL_KIND_CAP {
+                            let sym: taut_base.Sym = env.interner.intern(ustr)
+                            uses_v.push(sym.raw)
+                        } else if usegs.len() == 1u64 && is_builtin_cap(ustr) {
+                            let sym: taut_base.Sym = env.interner.intern(ustr)
+                            uses_v.push(sym.raw)
+                        } else {
+                            env.push_diag("UnknownCapability", file, sp.line, sp.col, "Unknown capability '${ustr}' in function type")
+                        }
                     }
                 }
                 ui = ui + 1u32
             }
-            let _ = empty_uses
             env.pool.mk_fn(ptys.view_of(), rty, ftys.view_of(), uses_v.view_of(), RegionSetId { raw: 0u32 })
         },
         taut_syntax.TypeKind.Named { path, args } => {
@@ -1365,8 +1509,8 @@ pub fn check_files_decls_reuse_asts(
             ri = ri + 1u64
         }
         let rm: view taut_core.ResolvedModule = graph.modules[rmod_idx]
-        // N10: User modules cannot declare `module Core` or `module Core.*`.
-        if rm.name == "Core" || rm.name.starts_with("Core.") {
+        // N10: User modules cannot declare `module Core` or `module Core.*` (allowed only for verified std root).
+        if !rm.is_std && (rm.name == "Core" || rm.name.starts_with("Core.")) {
             env.push_diag("DuplicateDecl", rm.path, 1u32, 1u32, "Module '${rm.name}' cannot use the reserved 'Core.*' standard library namespace")
             return (env, asts, path_to_ast)
         }
@@ -1395,7 +1539,9 @@ pub fn check_files_decls_reuse_asts(
         }
         let mod_idx: u32 = env.modules.len().to_u32()
         env.mod_name_to_idx.insert(rm.name.clone(), mod_idx)
-        env.modules.push(ModuleEnv.new(rm.name, rm.path, rm.level, rm.explicit_realm, rm.effective_realm, move imps))
+        let mod_env = ModuleEnv.new(rm.name, rm.path, rm.level, rm.explicit_realm, rm.effective_realm, move imps)
+        mod_env.is_std = rm.is_std || rm.name.starts_with("Std.")
+        env.modules.push(move mod_env)
 
         let ast: view taut_syntax.Ast = asts[ast_idx]
         let di: u64 = 0u64
@@ -1603,6 +1749,13 @@ pub fn check_files_decls_reuse_asts(
                         is_remote_stub: f.modifier == taut_syntax.FnModifier.Remote && f.body == taut_syntax.NO_ID,
                         body_expr: f.body,
                         span: f.span,
+                        uses_row_var: "",
+                        uses_row_is_sync: false,
+                        fails_row_var: "",
+                        is_transparent: has_attr(ast, f.attrs, "transparent"),
+                        cb_param_has_uses_row: Vec.new(),
+                        cb_param_uses_row_sync: Vec.new(),
+                        cb_param_has_fails_row: Vec.new(),
                     })
                     env.modules[mod_idx.to_u64()].fn_ids.push(idx)
                     env.modules[mod_idx.to_u64()].name_to_kind.insert(name.to_owned(), DECL_KIND_FN)
@@ -1643,6 +1796,13 @@ pub fn check_files_decls_reuse_asts(
                         is_remote_stub: false,
                         body_expr: taut_syntax.NO_ID,
                         span: ff.span,
+                        uses_row_var: "",
+                        uses_row_is_sync: false,
+                        fails_row_var: "",
+                        is_transparent: false,
+                        cb_param_has_uses_row: Vec.new(),
+                        cb_param_uses_row_sync: Vec.new(),
+                        cb_param_has_fails_row: Vec.new(),
                     })
                     env.modules[mod_idx.to_u64()].fn_ids.push(idx)
                     env.modules[mod_idx.to_u64()].name_to_kind.insert(full_nm.clone(), DECL_KIND_FN)
@@ -2152,7 +2312,7 @@ pub fn check_files_decls_reuse_asts(
                         let pty: TypeId = if fp.ty == taut_syntax.NO_ID {
                             TY_UNIT
                         } else {
-                            resolve_type_node(mut env, ast, mod_idx, mpath, fp.ty, mut tps, mut tvars, true)
+                            resolve_type_node_ex(mut env, ast, mod_idx, mpath, fp.ty, mut tps, mut tvars, true, true)
                         }
                         pnames.push(pnm.to_owned())
                         ppos.push(fp.positional)
@@ -2182,53 +2342,153 @@ pub fn check_files_decls_reuse_asts(
                     }
                     let fnames_err: Vec<str> = Vec.new()
                     let fdefs_err: Vec<DefId> = Vec.new()
+                    let hdr_fails_row: str = ""
                     let fei: u32 = 0u32
                     while fei < f.fails.len {
                         let ep: u32 = ast.id_pool[(f.fails.start + fei).to_u64()]
-                        let segs: Vec<str> = path_to_segs(ast, ep)
-                        let pstr: str = taut_syntax.Ast.path_str(ast, ep)
+                        let (rinfo_hf, rnm_hf) = taut_syntax.Ast.path_row_info(ast, ep)
                         let epsp: taut_syntax.NodeSpan = ast.paths[ep.to_u64()].span
-                        let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
-                        if !lk.found || lk.is_private || lk.kind != DECL_KIND_ERROR {
-                            env.push_diag("UnknownType", mpath, epsp.line, epsp.col, "Unknown nominal error type '${pstr}' in 'fails' clause")
+                        if rinfo_hf.is_row {
+                            if hdr_fails_row.len() > 0u64 && hdr_fails_row != rnm_hf {
+                                env.push_diag("InvalidRowVarPosition", mpath, epsp.line, epsp.col, "At most one failure row variable is allowed per function")
+                            } else {
+                                hdr_fails_row = rnm_hf
+                            }
                         } else {
-                            fnames_err.push(pstr)
-                            fdefs_err.push(env.errors[lk.idx.to_u64()].def)
+                            let segs: Vec<str> = path_to_segs(ast, ep)
+                            let pstr: str = taut_syntax.Ast.path_str(ast, ep)
+                            let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
+                            if !lk.found || lk.is_private || lk.kind != DECL_KIND_ERROR {
+                                env.push_diag("UnknownType", mpath, epsp.line, epsp.col, "Unknown nominal error type '${pstr}' in 'fails' clause")
+                            } else {
+                                fnames_err.push(pstr)
+                                fdefs_err.push(env.errors[lk.idx.to_u64()].def)
+                            }
                         }
                         fei = fei + 1u32
                     }
                     let unames: Vec<str> = Vec.new()
+                    let hdr_uses_row: str = ""
+                    let hdr_uses_sync: bool = false
                     let ui: u32 = 0u32
                     while ui < f.uses.len {
                         let up: u32 = ast.id_pool[(f.uses.start + ui).to_u64()]
-                        let usegs: Vec<str> = path_to_segs(ast, up)
-                        let pstr: str = taut_syntax.Ast.path_str(ast, up)
+                        let (rinfo_hu, rnm_hu) = taut_syntax.Ast.path_row_info(ast, up)
                         let upsp: taut_syntax.NodeSpan = ast.paths[up.to_u64()].span
-                        if usegs.len() == 1u64 && is_mandatory_effect_marker(pstr) {
-                            let mod_realm: taut_syntax.Realm = env.modules[mi].realm
-                            if !builtin_cap_allowed_in_realm(pstr, mod_realm) {
-                                env.push_diag("CapabilityRealmViolation", mpath, upsp.line, upsp.col, "Capability '${pstr}' cannot be used in this module's realm")
+                        if rinfo_hu.is_row {
+                            if hdr_uses_row.len() > 0u64 && hdr_uses_row != rnm_hu {
+                                env.push_diag("InvalidRowVarPosition", mpath, upsp.line, upsp.col, "At most one effect row variable is allowed per function")
+                            } else {
+                                hdr_uses_row = rnm_hu
+                                hdr_uses_sync = rinfo_hu.is_sync
                             }
-                            unames.push(pstr)
                         } else {
-                            let clk: SymbolLookup = resolve_symbol_path(env, mod_idx, usegs)
-                            if clk.found && !clk.is_private && clk.kind == DECL_KIND_CAP {
-                                let cinfo: view CapInfo = env.caps[clk.idx.to_u64()]
-                                if cinfo.has_realm && !cap_mask_allowed_in_realm(cinfo.realm_mask, env.modules[mi].realm) {
-                                    env.push_diag("CapabilityRealmViolation", mpath, upsp.line, upsp.col, "Capability '${pstr}' cannot be used in this module's realm")
-                                }
-                                unames.push(pstr)
-                            } else if usegs.len() == 1u64 && is_builtin_cap(pstr) {
+                            let usegs: Vec<str> = path_to_segs(ast, up)
+                            let pstr: str = taut_syntax.Ast.path_str(ast, up)
+                            if usegs.len() == 1u64 && is_mandatory_effect_marker(pstr) {
                                 let mod_realm: taut_syntax.Realm = env.modules[mi].realm
                                 if !builtin_cap_allowed_in_realm(pstr, mod_realm) {
                                     env.push_diag("CapabilityRealmViolation", mpath, upsp.line, upsp.col, "Capability '${pstr}' cannot be used in this module's realm")
                                 }
                                 unames.push(pstr)
                             } else {
-                                env.push_diag("UnknownCapability", mpath, upsp.line, upsp.col, "Unknown capability '${pstr}'")
+                                let clk: SymbolLookup = resolve_symbol_path(env, mod_idx, usegs)
+                                if clk.found && !clk.is_private && clk.kind == DECL_KIND_CAP {
+                                    let cinfo: view CapInfo = env.caps[clk.idx.to_u64()]
+                                    if cinfo.has_realm && !cap_mask_allowed_in_realm(cinfo.realm_mask, env.modules[mi].realm) {
+                                        env.push_diag("CapabilityRealmViolation", mpath, upsp.line, upsp.col, "Capability '${pstr}' cannot be used in this module's realm")
+                                    }
+                                    unames.push(pstr)
+                                } else if usegs.len() == 1u64 && is_builtin_cap(pstr) {
+                                    let mod_realm: taut_syntax.Realm = env.modules[mi].realm
+                                    if !builtin_cap_allowed_in_realm(pstr, mod_realm) {
+                                        env.push_diag("CapabilityRealmViolation", mpath, upsp.line, upsp.col, "Capability '${pstr}' cannot be used in this module's realm")
+                                    }
+                                    unames.push(pstr)
+                                } else {
+                                    env.push_diag("UnknownCapability", mpath, upsp.line, upsp.col, "Unknown capability '${pstr}'")
+                                }
                             }
                         }
                         ui = ui + 1u32
+                    }
+                    // SPEC v3.4 §B.2: Rank-1 row-variable arity, kind consistency, and bidirectional non-dropped row rules!
+                    let cb_has_u: Vec<bool> = Vec.with_capacity(ptys.len())
+                    let cb_u_sync: Vec<bool> = Vec.with_capacity(ptys.len())
+                    let cb_has_f: Vec<bool> = Vec.with_capacity(ptys.len())
+                    let seen_cb_u_row: str = ""
+                    let seen_cb_u_sync: bool = false
+                    let seen_cb_f_row: str = ""
+                    let cpi_r: u64 = 0u64
+                    while cpi_r < ptys.len() {
+                        let p_has_u: bool = false
+                        let p_u_s: bool = false
+                        let p_has_f: bool = false
+                        match env.pool.kind(ptys[cpi_r]) {
+                            TypeKind.Fn { uses: p_uses, fails: p_fails, .. } => {
+                                let (hu_p, is_s_p, unm_p) = fn_uses_row_info(env.pool, env.interner, p_uses)
+                                if hu_p {
+                                    p_has_u = true
+                                    p_u_s = is_s_p
+                                    if seen_cb_u_row.len() == 0u64 {
+                                        seen_cb_u_row = unm_p.clone()
+                                        seen_cb_u_sync = is_s_p
+                                    } else if seen_cb_u_row != unm_p {
+                                        env.push_diag("InvalidRowVarPosition", mpath, f.span.line, f.span.col, "Function '${fname}' cannot declare more than one effect row variable ('${seen_cb_u_row}' vs '${unm_p}')")
+                                    } else if seen_cb_u_sync != is_s_p {
+                                        env.push_diag("InvalidRowVarPosition", mpath, f.span.line, f.span.col, "Effect row variable '${unm_p}' in '${fname}' must use consistent 'sync' kinding across all parameters")
+                                    }
+                                    if hdr_uses_row.len() == 0u64 {
+                                        env.push_diag("DroppedEffectRow", mpath, f.span.line, f.span.col, "Callback effect row variable '${unm_p}' in '${fname}' must appear in the enclosing function's 'uses' clause")
+                                    } else if hdr_uses_row != unm_p {
+                                        env.push_diag("InvalidRowVarPosition", mpath, f.span.line, f.span.col, "Callback effect row variable '${unm_p}' does not match function header row variable '${hdr_uses_row}'")
+                                    } else if hdr_uses_sync != is_s_p {
+                                        env.push_diag("InvalidRowVarPosition", mpath, f.span.line, f.span.col, "Effect row variable '${unm_p}' in '${fname}' has mismatched 'sync' kind between callback parameter and function header")
+                                    }
+                                }
+                                let (hf_p, fnm_p) = fn_fails_row_info(env.pool, p_fails)
+                                if hf_p {
+                                    p_has_f = true
+                                    if seen_cb_f_row.len() == 0u64 {
+                                        seen_cb_f_row = fnm_p.clone()
+                                    } else if seen_cb_f_row != fnm_p {
+                                        env.push_diag("InvalidRowVarPosition", mpath, f.span.line, f.span.col, "Function '${fname}' cannot declare more than one failure row variable ('${seen_cb_f_row}' vs '${fnm_p}')")
+                                    }
+                                    if hdr_fails_row.len() == 0u64 {
+                                        env.push_diag("DroppedEffectRow", mpath, f.span.line, f.span.col, "Callback failure row variable '${fnm_p}' in '${fname}' must appear in the enclosing function's 'fails' clause")
+                                    } else if hdr_fails_row != fnm_p {
+                                        env.push_diag("InvalidRowVarPosition", mpath, f.span.line, f.span.col, "Callback failure row variable '${fnm_p}' does not match function header row variable '${hdr_fails_row}'")
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                        cb_has_u.push(p_has_u)
+                        cb_u_sync.push(p_u_s)
+                        cb_has_f.push(p_has_f)
+                        cpi_r = cpi_r + 1u64
+                    }
+                    if hdr_uses_row.len() > 0u64 && seen_cb_u_row.len() == 0u64 {
+                        env.push_diag("DroppedEffectRow", mpath, f.span.line, f.span.col, "Function header effect row variable '${hdr_uses_row}' in '${fname}' must appear in at least one callback parameter")
+                    }
+                    if hdr_fails_row.len() > 0u64 && seen_cb_f_row.len() == 0u64 {
+                        env.push_diag("DroppedEffectRow", mpath, f.span.line, f.span.col, "Function header failure row variable '${hdr_fails_row}' in '${fname}' must appear in at least one callback parameter")
+                    }
+                    // SPEC v3.4 §B.5: `@transparent` validation (std-root only, pure fixed `uses`, loop-free, zero `assume`).
+                    let is_tr: bool = has_attr(ast, f.attrs, "transparent")
+                    if is_tr {
+                        if !env.modules[mi].is_std {
+                            env.push_diag("TransparentForbiddenOutsideStd", mpath, f.span.line, f.span.col, "`@transparent` is only allowed in std modules (forbidden in '${env.modules[mi].name}')")
+                        }
+                        if f.modifier != taut_syntax.FnModifier.Fn {
+                            env.push_diag("TransparentMustBeLoopFree", mpath, f.span.line, f.span.col, "`@transparent` is only valid on ordinary `fn` declarations")
+                        }
+                        if unames.len() > 0u64 {
+                            env.push_diag("TransparentMustBeLoopFree", mpath, f.span.line, f.span.col, "`@transparent` function '${fname}' must be pure (zero fixed capabilities in `uses`)")
+                        }
+                        if expr_has_loop_or_assume(ast, f.body) {
+                            env.push_diag("TransparentMustBeLoopFree", mpath, f.span.line, f.span.col, "`@transparent` function '${fname}' must be loop-free and contain no `assume`")
+                        }
                     }
                     if f.modifier == taut_syntax.FnModifier.Remote {
                         let rm_mod: taut_syntax.Realm = env.modules[mi].realm
@@ -2259,6 +2519,12 @@ pub fn check_files_decls_reuse_asts(
                             env.fns[fidx].uses_names = unames
                             env.fns[fidx].where_var_names = wnames
                             env.fns[fidx].where_bits = wbits
+                            env.fns[fidx].uses_row_var = hdr_uses_row
+                            env.fns[fidx].uses_row_is_sync = hdr_uses_sync
+                            env.fns[fidx].fails_row_var = hdr_fails_row
+                            env.fns[fidx].cb_param_has_uses_row = cb_has_u
+                            env.fns[fidx].cb_param_uses_row_sync = cb_u_sync
+                            env.fns[fidx].cb_param_has_fails_row = cb_has_f
                         },
                         Option.None => {},
                     }
@@ -2498,6 +2764,12 @@ pub fn check_files_decls_reuse_asts(
                     let fei: u32 = 0u32
                     while fei < ff.fails.len {
                         let ep: u32 = ast.id_pool[(ff.fails.start + fei).to_u64()]
+                        let (ri_ff, rn_ff) = taut_syntax.Ast.path_row_info(ast, ep)
+                        if ri_ff.is_row {
+                            env.push_diag("InvalidRowVarPosition", mpath, ff.span.line, ff.span.col, "Failure row variable '${rn_ff}' is forbidden in 'foreign fn'")
+                            fei = fei + 1u32
+                            continue
+                        }
                         let segs: Vec<str> = path_to_segs(ast, ep)
                         let pstr: str = taut_syntax.Ast.path_str(ast, ep)
                         let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
@@ -2513,6 +2785,12 @@ pub fn check_files_decls_reuse_asts(
                     let ui: u32 = 0u32
                     while ui < ff.uses.len {
                         let up: u32 = ast.id_pool[(ff.uses.start + ui).to_u64()]
+                        let (ri_fu, rn_fu) = taut_syntax.Ast.path_row_info(ast, up)
+                        if ri_fu.is_row {
+                            env.push_diag("InvalidRowVarPosition", mpath, ff.span.line, ff.span.col, "Effect row variable '${rn_fu}' is forbidden in 'foreign fn'")
+                            ui = ui + 1u32
+                            continue
+                        }
                         let usegs: Vec<str> = path_to_segs(ast, up)
                         let pstr: str = taut_syntax.Ast.path_str(ast, up)
                         if usegs.len() == 1u64 && is_mandatory_effect_marker(pstr) {
@@ -2602,6 +2880,12 @@ pub fn check_files_decls_reuse_asts(
                                 let fi_o: u32 = 0u32
                                 while fi_o < opd.fails.len {
                                     let ep: u32 = ast.id_pool[(opd.fails.start + fi_o).to_u64()]
+                                    let (ri_of, rn_of) = taut_syntax.Ast.path_row_info(ast, ep)
+                                    if ri_of.is_row {
+                                        env.push_diag("InvalidRowVarPosition", mpath, opd.span.line, opd.span.col, "Failure row variable '${rn_of}' is forbidden in capability operation '${cname}.${oname}'")
+                                        fi_o = fi_o + 1u32
+                                        continue
+                                    }
                                     let pstr: str = taut_syntax.Ast.path_str(ast, ep)
                                     let esegs: Vec<str> = path_to_segs(ast, ep)
                                     let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, esegs)
@@ -2617,6 +2901,12 @@ pub fn check_files_decls_reuse_asts(
                                 let ui_o: u32 = 0u32
                                 while ui_o < opd.uses.len {
                                     let up: u32 = ast.id_pool[(opd.uses.start + ui_o).to_u64()]
+                                    let (ri_ou, rn_ou) = taut_syntax.Ast.path_row_info(ast, up)
+                                    if ri_ou.is_row {
+                                        env.push_diag("InvalidRowVarPosition", mpath, opd.span.line, opd.span.col, "Effect row variable '${rn_ou}' is forbidden in capability operation '${cname}.${oname}'")
+                                        ui_o = ui_o + 1u32
+                                        continue
+                                    }
                                     let pstr: str = taut_syntax.Ast.path_str(ast, up)
                                     let usegs: Vec<str> = path_to_segs(ast, up)
                                     if usegs.len() == 1u64 && is_mandatory_effect_marker(pstr) {

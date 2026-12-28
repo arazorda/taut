@@ -146,6 +146,7 @@ pub struct TypePool {
     pub outcome_def: DefId,
     pub dec53_intern: std.Map<u8, u32>,
     pub domain_intern: std.Map<u64, u32>,
+    pub row_uses_syms: std.Set<u32>,
 }
 
 pub fn TypePool.new() -> TypePool {
@@ -178,7 +179,35 @@ pub fn TypePool.new() -> TypePool {
         outcome_def: DefId { raw: NO_DEF },
         dec53_intern: std.Map.new(),
         domain_intern: std.Map.new(),
+        row_uses_syms: std.Set.new(),
     }
+}
+
+pub fn TypePool.register_row_uses_sym(mut pool: TypePool, sym_raw: u32) {
+    let _ = pool.row_uses_syms.insert(sym_raw)
+}
+
+pub fn TypePool.has_uses_row(pool: TypePool, uses: TyRange) -> bool {
+    let i: u32 = 0u32
+    while i < uses.len {
+        if pool.row_uses_syms.contains(pool.u32_at(uses, i)) {
+            return true
+        }
+        i = i + 1u32
+    }
+    false
+}
+
+pub fn TypePool.has_fails_row(pool: TypePool, fails: TyRange) -> bool {
+    let i: u32 = 0u32
+    while i < fails.len {
+        let (is_r, _) = is_fails_row_ty(pool, pool.id_at(fails, i))
+        if is_r {
+            return true
+        }
+        i = i + 1u32
+    }
+    false
 }
 
 /// Returns the cached `Core.Outcome` `DefId`, registering it once on first call.
@@ -520,6 +549,106 @@ pub fn TypePool.mk_type_var(mut pool: TypePool, name: view str, is_infer: bool) 
 @inline
 pub fn TypePool.var_name(pool: TypePool, id: u32) -> view str {
     pool.var_names[id.to_u64()]
+}
+
+/// Decodes an interned `TypeKind.Fn.uses` symbol string into `(is_row, is_sync, name)`.
+pub fn parse_uses_row_sym_str(s: view str) -> (bool, bool, view str) {
+    if s.starts_with("$$sync_row:") {
+        return (true, true, s[10u64..])
+    }
+    if s.starts_with("$$row:") {
+        return (true, false, s[5u64..])
+    }
+    (false, false, s)
+}
+
+/// Encodes a `uses` row variable into the canonical interned symbol string stored in `TypeKind.Fn.uses`.
+pub fn encode_uses_row_sym_str(name: view str, is_sync: bool) -> str {
+    if is_sync { "$$sync_row:${name}" } else { "$$row:${name}" }
+}
+
+/// Creates a `TypeId` representing a `fails` row variable stored inside `TypeKind.Fn.fails`.
+pub fn TypePool.mk_fails_row_var(mut pool: TypePool, name: view str) -> TypeId {
+    pool.mk_type_var("$$frow:${name}", false)
+}
+
+/// Checks if a `TypeId` in `TypeKind.Fn.fails` is a failure row variable, returning `(is_row, var_name)`.
+pub fn is_fails_row_ty(pool: TypePool, ty: TypeId) -> (bool, view str) {
+    match pool.kind(ty) {
+        TypeKind.TypeVar { id, is_infer: false } => {
+            let nm: view str = pool.var_name(id)
+            if nm.starts_with("$$frow:") {
+                return (true, nm[6u64..])
+            }
+            (false, "")
+        },
+        _ => (false, ""),
+    }
+}
+
+/// Extracts `(has_uses_row, is_sync, row_name)` from a `TypeKind.Fn`'s `uses` range.
+pub fn fn_uses_row_info(pool: TypePool, it: taut_base.Interner, uses: TyRange) -> (bool, bool, str) {
+    let i: u32 = 0u32
+    while i < uses.len {
+        let s: view str = it.resolve(taut_base.Sym { raw: pool.u32_at(uses, i) })
+        let (is_r, is_s, nm) = parse_uses_row_sym_str(s)
+        if is_r {
+            return (true, is_s, nm.to_owned())
+        }
+        i = i + 1u32
+    }
+    (false, false, "")
+}
+
+/// Extracts `(has_fails_row, row_name)` from a `TypeKind.Fn`'s `fails` range.
+pub fn fn_fails_row_info(pool: TypePool, fails: TyRange) -> (bool, str) {
+    let i: u32 = 0u32
+    while i < fails.len {
+        let (is_r, nm) = is_fails_row_ty(pool, pool.id_at(fails, i))
+        if is_r {
+            return (true, nm.to_owned())
+        }
+        i = i + 1u32
+    }
+    (false, "")
+}
+
+/// True iff concrete capabilities in `TypeKind.Fn.uses` include any non-erased runtime capability
+/// (excluding row variables and `ERASED_MARKERS = { Write, NonIdempotent, Div, Host }`).
+pub fn fn_ty_concrete_has_caps(pool: TypePool, it: taut_base.Interner, ty: TypeId) -> bool {
+    match pool.kind(ty) {
+        TypeKind.Fn { uses, .. } => {
+            let i: u32 = 0u32
+            while i < uses.len {
+                let s: view str = it.resolve(taut_base.Sym { raw: pool.u32_at(uses, i) })
+                let (is_r, _, _) = parse_uses_row_sym_str(s)
+                if !is_r && !is_erased_marker_cap(s) {
+                    return true
+                }
+                i = i + 1u32
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// True iff concrete capabilities in `TypeKind.Fn.uses` include `"Async"`.
+pub fn fn_ty_concrete_is_async(pool: TypePool, it: taut_base.Interner, ty: TypeId) -> bool {
+    match pool.kind(ty) {
+        TypeKind.Fn { uses, .. } => {
+            let i: u32 = 0u32
+            while i < uses.len {
+                let s: view str = it.resolve(taut_base.Sym { raw: pool.u32_at(uses, i) })
+                if s == "Async" {
+                    return true
+                }
+                i = i + 1u32
+            }
+            false
+        },
+        _ => false,
+    }
 }
 
 @inline(never)

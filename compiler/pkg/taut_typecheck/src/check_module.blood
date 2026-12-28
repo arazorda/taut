@@ -122,6 +122,17 @@ pub struct CheckCtx {
     pub cur_layer_uses: Vec<str>,
     pub in_cap_op_impl: bool,
     pub cur_cap_op_name: str,
+    pub current_uses_row: str,
+    pub current_uses_row_sync: bool,
+    pub current_fails_row: str,
+    pub infer_lam_uses_row: bool,
+    pub infer_lam_uses_sync: bool,
+    pub infer_lam_fails_row: bool,
+    pub lam_inferred_uses: Vec<str>,
+    pub lam_inferred_fails: Vec<DefId>,
+    pub lam_inferred_fwd_uses_row: bool,
+    pub lam_inferred_fwd_fails_row: bool,
+    pub lam_caller_in_try_catch: bool,
 }
 
 pub struct TypecheckResult {
@@ -299,7 +310,36 @@ pub fn CheckCtx.has_capability_from(ctx: CheckCtx, cap_name: view str, from_mod_
     false
 }
 
+pub fn CheckCtx.record_inferred_cap(mut ctx: CheckCtx, cap_name: view str, _from_mod_idx: u32) {
+    if !ctx.infer_lam_uses_row {
+        return
+    }
+    let i: u64 = 0u64
+    while i < ctx.lam_inferred_uses.len() {
+        if ctx.lam_inferred_uses[i] == cap_name {
+            return
+        }
+        i = i + 1u64
+    }
+    ctx.lam_inferred_uses.push(cap_name.to_owned())
+}
+
+pub fn CheckCtx.record_inferred_fail(mut ctx: CheckCtx, err_def: DefId) {
+    if !ctx.infer_lam_fails_row || ctx.in_try_catch {
+        return
+    }
+    let i: u64 = 0u64
+    while i < ctx.lam_inferred_fails.len() {
+        if ctx.lam_inferred_fails[i].raw == err_def.raw {
+            return
+        }
+        i = i + 1u64
+    }
+    ctx.lam_inferred_fails.push(err_def)
+}
+
 pub fn CheckCtx.record_cap_region_use(mut ctx: CheckCtx, cap_name: view str, from_mod_idx: u32) {
+    ctx.record_inferred_cap(cap_name, from_mod_idx)
     if ctx.cap_region_map.len() == 0u64 {
         return
     }
@@ -1587,45 +1627,59 @@ fn CheckCtx.check_assign_memo(
                         return false
                     }
                     let _ = ok
-                    // Every `uses` capability in `actual` must be allowed by `expected`.
-                    let ui: u32 = 0u32
-                    while ui < au.len {
-                        let au_sym: u32 = ctx.env.pool.u32_at(au, ui)
-                        let found_u: bool = false
-                        let ej: u32 = 0u32
-                        while ej < eu.len {
-                            if ctx.env.pool.u32_at(eu, ej) == au_sym {
-                                found_u = true
-                                break
+                    // Every `uses` capability in `actual` must be allowed by `expected` (unless `expected` has a uses row var).
+                    let (exp_has_u_row, _, _) = fn_uses_row_info(ctx.env.pool, ctx.env.interner, eu)
+                    if !exp_has_u_row {
+                        let ui: u32 = 0u32
+                        while ui < au.len {
+                            let au_sym: u32 = ctx.env.pool.u32_at(au, ui)
+                            let au_str: str = ctx.env.interner.resolve(taut_base.Sym { raw: au_sym }).to_owned()
+                            let au_q: str = ctx.resolve_cap_qname(au_str, ctx.mod_idx)
+                            let found_u: bool = false
+                            let ej: u32 = 0u32
+                            while ej < eu.len {
+                                let eu_sym: u32 = ctx.env.pool.u32_at(eu, ej)
+                                if eu_sym == au_sym {
+                                    found_u = true
+                                    break
+                                }
+                                let eu_str: view str = ctx.env.interner.resolve(taut_base.Sym { raw: eu_sym })
+                                if ctx.resolve_cap_qname(eu_str, ctx.mod_idx) == au_q {
+                                    found_u = true
+                                    break
+                                }
+                                ej = ej + 1u32
                             }
-                            ej = ej + 1u32
+                            if !found_u {
+                                let es: str = format_type(ctx.env.pool, ctx.env.interner, expected)
+                                ctx.diag("TypeMismatch", sp, "Function uses capability not permitted by expected function type '${es}'")
+                                return false
+                            }
+                            ui = ui + 1u32
                         }
-                        if !found_u {
-                            let es: str = format_type(ctx.env.pool, ctx.env.interner, expected)
-                            ctx.diag("TypeMismatch", sp, "Function uses capability not permitted by expected function type '${es}'")
-                            return false
-                        }
-                        ui = ui + 1u32
                     }
-                    // Every `fails` error in `actual` must be allowed by `expected`.
-                    let fi: u32 = 0u32
-                    while fi < af.len {
-                        let af_ty: TypeId = ctx.env.pool.id_at(af, fi)
-                        let found_f: bool = false
-                        let ej: u32 = 0u32
-                        while ej < ef.len {
-                            if type_eq_strict(ctx.env.pool, ctx.env.pool.id_at(ef, ej), af_ty) {
-                                found_f = true
-                                break
+                    // Every `fails` error in `actual` must be allowed by `expected` (unless `expected` has a fails row var).
+                    let (exp_has_f_row, _) = fn_fails_row_info(ctx.env.pool, ef)
+                    if !exp_has_f_row {
+                        let fi: u32 = 0u32
+                        while fi < af.len {
+                            let af_ty: TypeId = ctx.env.pool.id_at(af, fi)
+                            let found_f: bool = false
+                            let ej: u32 = 0u32
+                            while ej < ef.len {
+                                if type_eq_strict(ctx.env.pool, ctx.env.pool.id_at(ef, ej), af_ty) {
+                                    found_f = true
+                                    break
+                                }
+                                ej = ej + 1u32
                             }
-                            ej = ej + 1u32
+                            if !found_f {
+                                let es: str = format_type(ctx.env.pool, ctx.env.interner, expected)
+                                ctx.diag("TypeMismatch", sp, "Function fails with error not permitted by expected function type '${es}'")
+                                return false
+                            }
+                            fi = fi + 1u32
                         }
-                        if !found_f {
-                            let es: str = format_type(ctx.env.pool, ctx.env.interner, expected)
-                            ctx.diag("TypeMismatch", sp, "Function fails with error not permitted by expected function type '${es}'")
-                            return false
-                        }
-                        fi = fi + 1u32
                     }
                     let _ = merge_regions_into_expected(mut ctx.env.pool, expected, actual)
                     return true
@@ -2020,51 +2074,32 @@ pub fn check_files_reuse_asts(
             cur_layer_uses: Vec.new(),
             in_cap_op_impl: false,
             cur_cap_op_name: "",
+            current_uses_row: "",
+            current_uses_row_sync: false,
+            current_fails_row: "",
+            infer_lam_uses_row: false,
+            infer_lam_uses_sync: false,
+            infer_lam_fails_row: false,
+            lam_inferred_uses: Vec.new(),
+            lam_inferred_fails: Vec.new(),
+            lam_inferred_fwd_uses_row: false,
+            lam_inferred_fwd_fails_row: false,
+            lam_caller_in_try_catch: false,
         }
         // Check all decl invariants, top-level `let`s, and `fn` bodies in this module.
         check_module_bodies(mut ctx)
         // Emit `MissingDecreases` after body checking so body errors (e.g. `TypeMismatch`) are never preempted.
         report_missing_decreases(mut ctx.env, ctx.mod_idx, ctx.ast)
-        // Resolve any inference TypeVars recorded in `expr_types`.
+        // Resolve any inference TypeVars (including nested in ADTs/Structs/Fns) recorded in `expr_types`.
         let r_i: u64 = 0u64
         while r_i < ctx.expr_types.len() {
             let cur_t: TypeId = ctx.expr_types[r_i]
             if cur_t.raw != NO_TYPE {
-                let hops: u32 = 0u32
-                while hops < 16u32 {
-                    match ctx.env.pool.kind(cur_t) {
-                        TypeKind.TypeVar { id: vid, is_infer } => {
-                            if is_infer {
-                                match ctx.infer_binds.get_view(vid) {
-                                    Option.Some(bv) => { cur_t = TypeId { raw: bv.to_owned() } },
-                                    Option.None => break,
-                                }
-                            } else { break }
-                        },
-                        _ => break,
-                    }
-                    hops = hops + 1u32
-                }
-                ctx.expr_types[r_i] = cur_t
+                ctx.expr_types[r_i] = ctx.resolve_infer_deep(cur_t, 0u32)
             }
             let exp_t: TypeId = ctx.expr_expected_tys[r_i]
             if exp_t.raw != NO_TYPE {
-                let hops_e: u32 = 0u32
-                while hops_e < 16u32 {
-                    match ctx.env.pool.kind(exp_t) {
-                        TypeKind.TypeVar { id: vid, is_infer } => {
-                            if is_infer {
-                                match ctx.infer_binds.get_view(vid) {
-                                    Option.Some(bv) => { exp_t = TypeId { raw: bv.to_owned() } },
-                                    Option.None => break,
-                                }
-                            } else { break }
-                        },
-                        _ => break,
-                    }
-                    hops_e = hops_e + 1u32
-                }
-                ctx.expr_expected_tys[r_i] = exp_t
+                ctx.expr_expected_tys[r_i] = ctx.resolve_infer_deep(exp_t, 0u32)
             }
             r_i = r_i + 1u64
         }
@@ -2113,6 +2148,7 @@ pub fn check_files_reuse_asts(
         closed_tbl = ctx.closed_tbl
         mi = mi + 1u64
     }
+    env.propagate_row_spec_reachability()
     (TypecheckResult { env, reports }, parsed_asts, path_to_ast)
 }
 
@@ -2737,6 +2773,9 @@ fn check_fn_decl(mut ctx: CheckCtx, f: taut_syntax.FnDecl) {
     ctx.current_uses = cu_names
     ctx.fn_declared_uses = fdu
     ctx.has_uses_clause = f.has_uses
+    ctx.current_uses_row = finfo.uses_row_var.clone()
+    ctx.current_uses_row_sync = finfo.uses_row_is_sync
+    ctx.current_fails_row = finfo.fails_row_var.clone()
     ctx.expected_ret = finfo.ret_type
     ctx.has_ret_ty = f.ret_type != taut_syntax.NO_ID
     ctx.where_bounds = std.Map.new()

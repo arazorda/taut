@@ -175,6 +175,7 @@ fn check_expr_inner(mut ctx: CheckCtx, expr_id: u32, expected: TypeId) -> TypeId
             // Allow `.await` on `Task(reg, T)` values (unwrapping to `T` and requiring `Async`).
             match ctx.env.pool.kind(rty) {
                 TypeKind.Task { elem, reg: _ } => {
+                    ctx.record_inferred_cap("Async", ctx.mod_idx)
                     if !ctx.has_capability("Async") {
                         if ctx.in_top_level_let {
                             ctx.diag("MissingCapability", sp, "Top-level initializer cannot await Task (requires 'Async')")
@@ -185,6 +186,9 @@ fn check_expr_inner(mut ctx: CheckCtx, expr_id: u32, expected: TypeId) -> TypeId
                     return elem
                 },
                 _ => {},
+            }
+            if was_async {
+                ctx.record_inferred_cap("Async", ctx.mod_idx)
             }
             if !was_async && ctx.env.pool.kind(rty) != TypeKind.Never {
                 if ctx.in_top_level_let {
@@ -239,11 +243,12 @@ fn check_expr_inner(mut ctx: CheckCtx, expr_id: u32, expected: TypeId) -> TypeId
                     if ctx.collect_try_errors {
                         ctx.try_body_errors.push(def)
                     }
+                    ctx.record_inferred_fail(def)
                     if error_can_carry_region_payload(ctx.env.pool, ctx.env.payloads, def) {
                         ctx.diag("TypeMismatch", sp, "Error payload cannot carry an ArrayBuilder region closure")
                     }
                     if !ctx.in_contract && !ctx.in_try_catch {
-                        if !ctx.is_error_def_in_current_fails(def) {
+                        if !ctx.is_error_def_in_current_fails(def) && !(ctx.infer_lam_fails_row && ctx.lam_caller_in_try_catch) {
                             let dname: view str = ctx.env.pool.def_name(def)
                             if ctx.in_cap_op_impl {
                                 ctx.diag("CapOpEffectMismatch", sp, "Operation implementation '${ctx.cur_cap_op_name}' introduces undeclared failure '${dname}'")
@@ -551,6 +556,10 @@ fn check_fn_as_value(
     let mlevel: taut_syntax.AssuranceLevel = ctx.env.modules[ctx.mod_idx.to_u64()].level
     if finfo.in_recursive_scc && (mlevel == taut_syntax.AssuranceLevel.L2 || mlevel == taut_syntax.AssuranceLevel.L3) {
         ctx.diag("RecursiveFnAsValueForbidden", sp, "Recursive function '${finfo.name}' cannot escape as a first-class value in L2/L3 modules")
+        return TY_NEVER
+    }
+    if finfo.uses_row_var.len() > 0u64 || finfo.fails_row_var.len() > 0u64 {
+        ctx.diag("InvalidRowVarPosition", sp, "Row-polymorphic function '${finfo.name}' cannot escape as an uninstantiated first-class value")
         return TY_NEVER
     }
     if finfo.where_var_names.len() == 0u64 {
@@ -6354,32 +6363,98 @@ fn check_lambda_expr(
     let prev_fdefs_lam: Vec<DefId> = Vec.with_capacity(ctx.current_fails_defs.len())
     let pfdi: u64 = 0u64
     while pfdi < ctx.current_fails_defs.len() { prev_fdefs_lam.push(ctx.current_fails_defs[pfdi]); pfdi = pfdi + 1u64 }
+    let prev_uses_row_lam: str = ctx.current_uses_row.clone()
+    let prev_uses_row_sync_lam: bool = ctx.current_uses_row_sync
+    let prev_fails_row_lam: str = ctx.current_fails_row.clone()
+    let prev_inf_u: bool = ctx.infer_lam_uses_row
+    let prev_inf_us: bool = ctx.infer_lam_uses_sync
+    let prev_inf_f: bool = ctx.infer_lam_fails_row
+    let prev_inf_u_vec: Vec<str> = std.mem.replace(mut ctx.lam_inferred_uses, Vec.new())
+    let prev_inf_f_vec: Vec<DefId> = std.mem.replace(mut ctx.lam_inferred_fails, Vec.new())
+    let prev_inf_fwd_u: bool = ctx.lam_inferred_fwd_uses_row
+    let prev_inf_fwd_f: bool = ctx.lam_inferred_fwd_fails_row
+    let prev_lam_caller_tc: bool = ctx.lam_caller_in_try_catch
+    ctx.lam_inferred_fwd_uses_row = false
+    ctx.lam_inferred_fwd_fails_row = false
     ctx.in_try_catch = false
     ctx.in_try_prop = false
     ctx.in_top_level_let = false
     let lam_ef: Vec<TypeId> = Vec.new()
     let lam_eu: Vec<u32> = Vec.new()
+    let exp_has_u_row: bool = false
+    let exp_u_row_sync: bool = false
+    let exp_has_f_row: bool = false
     if has_exp_fn {
         match ctx.env.pool.kind(expected) {
             TypeKind.Fn { params: _, ret: _, fails: ef_ids, uses: eu_ids, regions: _ } => {
+                let (hu_e, sync_e, _) = fn_uses_row_info(ctx.env.pool, ctx.env.interner, eu_ids)
+                let (hf_e, _) = fn_fails_row_info(ctx.env.pool, ef_ids)
+                exp_has_u_row = hu_e
+                exp_u_row_sync = sync_e
+                exp_has_f_row = hf_e
                 let nu: Vec<str> = Vec.new()
                 let eui: u32 = 0u32
                 while eui < eu_ids.len {
                     let u_sym: u32 = ctx.env.pool.u32_at(eu_ids, eui)
-                    lam_eu.push(u_sym)
-                    nu.push(ctx.env.interner.resolve(taut_base.Sym { raw: u_sym }).to_owned())
+                    let u_str: str = ctx.env.interner.resolve(taut_base.Sym { raw: u_sym }).to_owned()
+                    let (is_r_u, _, _) = parse_uses_row_sym_str(u_str)
+                    if !is_r_u {
+                        if !exp_has_u_row { lam_eu.push(u_sym) }
+                        nu.push(u_str)
+                    }
                     eui = eui + 1u32
+                }
+                if exp_has_u_row {
+                    let pui2: u64 = 0u64
+                    while pui2 < prev_uses_lam.len() {
+                        let pu: view str = prev_uses_lam[pui2]
+                        let dup: bool = false
+                        let k: u64 = 0u64
+                        while k < nu.len() { if nu[k] == pu { dup = true; break }; k = k + 1u64 }
+                        if !dup { nu.push(pu.to_owned()) }
+                        pui2 = pui2 + 1u64
+                    }
+                    ctx.infer_lam_uses_row = true
+                    ctx.infer_lam_uses_sync = exp_u_row_sync
+                    ctx.current_uses_row = prev_uses_row_lam.clone()
+                    ctx.current_uses_row_sync = prev_uses_row_sync_lam
+                } else {
+                    ctx.infer_lam_uses_row = false
+                    ctx.infer_lam_uses_sync = false
+                    ctx.current_uses_row = ""
+                    ctx.current_uses_row_sync = false
                 }
                 let nf_d: Vec<DefId> = Vec.new()
                 let efi: u32 = 0u32
                 while efi < ef_ids.len {
                     let ef_ty: TypeId = ctx.env.pool.id_at(ef_ids, efi)
-                    lam_ef.push(ef_ty)
-                    match ctx.env.pool.kind(ef_ty) {
-                        TypeKind.Error { def: ed } => nf_d.push(ed),
-                        _ => {},
+                    let (is_r_f, _) = is_fails_row_ty(ctx.env.pool, ef_ty)
+                    if !is_r_f {
+                        if !exp_has_f_row { lam_ef.push(ef_ty) }
+                        match ctx.env.pool.kind(ef_ty) {
+                            TypeKind.Error { def: ed } => nf_d.push(ed),
+                            _ => {},
+                        }
                     }
                     efi = efi + 1u32
+                }
+                if exp_has_f_row {
+                    let pfi2: u64 = 0u64
+                    while pfi2 < prev_fdefs_lam.len() {
+                        let pf: DefId = prev_fdefs_lam[pfi2]
+                        let dup: bool = false
+                        let k: u64 = 0u64
+                        while k < nf_d.len() { if nf_d[k].raw == pf.raw { dup = true; break }; k = k + 1u64 }
+                        if !dup { nf_d.push(pf) }
+                        pfi2 = pfi2 + 1u64
+                    }
+                    ctx.infer_lam_fails_row = true
+                    ctx.lam_caller_in_try_catch = prev_try_catch
+                    ctx.current_fails_row = prev_fails_row_lam.clone()
+                } else {
+                    ctx.infer_lam_fails_row = false
+                    ctx.lam_caller_in_try_catch = false
+                    ctx.current_fails_row = ""
                 }
                 ctx.current_uses = nu
                 ctx.current_fails = Vec.new()
@@ -6388,6 +6463,13 @@ fn check_lambda_expr(
             _ => {},
         }
     } else {
+        ctx.infer_lam_uses_row = false
+        ctx.infer_lam_uses_sync = false
+        ctx.infer_lam_fails_row = false
+        ctx.lam_caller_in_try_catch = false
+        ctx.current_uses_row = ""
+        ctx.current_uses_row_sync = false
+        ctx.current_fails_row = ""
         ctx.current_uses = Vec.new()
         ctx.current_fails = Vec.new()
         ctx.current_fails_defs = Vec.new()
@@ -6401,6 +6483,26 @@ fn check_lambda_expr(
     ctx.retry_saw_async = false
     ctx.active_lam_cap_regions = RegionSetId { raw: 0u32 }
     let bty: TypeId = check_expr(mut ctx, body, ret_hint)
+    if exp_has_u_row {
+        let iu: u64 = 0u64
+        while iu < ctx.lam_inferred_uses.len() {
+            lam_eu.push(ctx.env.interner.intern(ctx.lam_inferred_uses[iu]).raw)
+            iu = iu + 1u64
+        }
+        if ctx.lam_inferred_fwd_uses_row && prev_uses_row_lam.len() > 0u64 {
+            lam_eu.push(ctx.env.interner.intern(encode_uses_row_sym_str(prev_uses_row_lam, prev_uses_row_sync_lam)).raw)
+        }
+    }
+    if exp_has_f_row {
+        let ifi: u64 = 0u64
+        while ifi < ctx.lam_inferred_fails.len() {
+            lam_ef.push(ctx.env.pool.mk_error(ctx.lam_inferred_fails[ifi]))
+            ifi = ifi + 1u64
+        }
+        if ctx.lam_inferred_fwd_fails_row && prev_fails_row_lam.len() > 0u64 {
+            lam_ef.push(ctx.env.pool.mk_fails_row_var(prev_fails_row_lam))
+        }
+    }
     let body_cap_regs: RegionSetId = ctx.active_lam_cap_regions
     captured_regs = ctx.env.pool.union_regions(captured_regs, body_cap_regs)
     ctx.active_lam_cap_regions = ctx.env.pool.union_regions(prev_lam_cap_regs, body_cap_regs)
@@ -6411,6 +6513,17 @@ fn check_lambda_expr(
     ctx.current_uses = prev_uses_lam
     ctx.current_fails = prev_fails_lam
     ctx.current_fails_defs = prev_fdefs_lam
+    ctx.current_uses_row = prev_uses_row_lam
+    ctx.current_uses_row_sync = prev_uses_row_sync_lam
+    ctx.current_fails_row = prev_fails_row_lam
+    ctx.infer_lam_uses_row = prev_inf_u
+    ctx.infer_lam_uses_sync = prev_inf_us
+    ctx.infer_lam_fails_row = prev_inf_f
+    ctx.lam_inferred_uses = prev_inf_u_vec
+    ctx.lam_inferred_fails = prev_inf_f_vec
+    ctx.lam_inferred_fwd_uses_row = prev_inf_fwd_u
+    ctx.lam_inferred_fwd_fails_row = prev_inf_fwd_f
+    ctx.lam_caller_in_try_catch = prev_lam_caller_tc
     ctx.in_try_prop = prev_try_prop
     ctx.in_try_catch = prev_try_catch
     ctx.in_top_level_let = prev_tll_lam

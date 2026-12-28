@@ -42,6 +42,19 @@ priv struct VcLocal {
     ty: taut_typecheck.TypeId,
 }
 
+priv struct InlineCbBind {
+    param_name: str,
+    is_lambda: bool,
+    caller_mod_idx: u32,
+    caller_ast: taut_syntax.Ast,
+    caller_report: taut_typecheck.ModuleCheckReport,
+    lam_params: Vec<str>,
+    lam_body: u32,
+    captured_locals: Vec<VcLocal>,
+    captured_ty_subst: taut_typecheck.SubstMap,
+    fn_name: str,
+}
+
 priv struct VcCtx {
     enc: SmtTypeEncoder,
     tenv: taut_typecheck.TypeEnv,
@@ -95,6 +108,8 @@ priv struct VcCtx {
     oct_vars: std.Map<str, u32>,
     oct_next_var: u32,
     oct_max_vars: u32,
+    inline_cbs: Vec<InlineCbBind>,
+    inline_ty_subst: taut_typecheck.SubstMap,
 }
 
 priv struct SymResult {
@@ -153,6 +168,50 @@ priv fn expr_ty(ctx: VcCtx, expr_id: u32) -> taut_typecheck.TypeId {
         return ctx.report.expr_types[idx]
     }
     taut_typecheck.TY_ERROR
+}
+
+priv fn subst_inline_ty(mut ctx: VcCtx, ty: taut_typecheck.TypeId) -> taut_typecheck.TypeId {
+    if ctx.inline_ty_subst.map.len() == 0u64 || ty.raw == taut_typecheck.NO_TYPE || ty.raw == taut_typecheck.TY_ERROR.raw {
+        return ty
+    }
+    taut_typecheck.substitute_ty(mut ctx.tenv.pool, ty, ctx.inline_ty_subst)
+}
+
+priv fn expr_ty_subst(mut ctx: VcCtx, expr_id: u32) -> taut_typecheck.TypeId {
+    let raw_t = expr_ty(ctx, expr_id)
+    subst_inline_ty(mut ctx, raw_t)
+}
+
+priv fn clone_vc_locals(ls: [VcLocal]) -> Vec<VcLocal> {
+    let out: Vec<VcLocal> = Vec.with_capacity(ls.len())
+    let i: u64 = 0u64
+    while i < ls.len() {
+        out.push(VcLocal { name: ls[i].name.clone(), expr: ls[i].expr, ty: ls[i].ty })
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn clone_subst_map(s: taut_typecheck.SubstMap) -> taut_typecheck.SubstMap {
+    let out = taut_typecheck.SubstMap.new()
+    for kv in s.map.keys_view() {
+        match s.get(kv) {
+            Option.Some(vt) => out.set(kv, vt),
+            Option.None => {},
+        }
+    }
+    out
+}
+
+priv fn lookup_inline_cb_idx(ctx: VcCtx, name: view str) -> Option<u64> {
+    let i = ctx.inline_cbs.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if ctx.inline_cbs[i].param_name == name {
+            return Option.Some(i)
+        }
+    }
+    Option.None
 }
 
 priv fn expr_expected_ty_opt(ctx: VcCtx, expr_id: u32) -> Option<taut_typecheck.TypeId> {
@@ -2774,20 +2833,40 @@ priv fn sym_exec_ctor_call(
         Option.Some(ci) => {
             let c = info.ctors[ci]
             let cargs: Vec<SmtExpr> = Vec.with_capacity(args.len.to_u64())
+            let any_may_fail = false
+            let fail_outcome_e = smt_bool(ctx.enc.pool, false)
+            let pmark_ct = ctx.path_conds.len()
             let i: u32 = 0u32
             while i < args.len {
                 let r = sym_exec_expr(mut ctx, ctx.ast.call_args[(args.start + i).to_u64()].value, suppress_vcs)
-                check_subexpr_fail(mut ctx, r)
-                if !suppress_vcs && i.to_u64() < c.fields.len() {
-                    emit_ty_check_vcs(mut ctx, c.fields[i.to_u64()].ty, r.expr, ctx.ast.exprs[ctx.ast.call_args[(args.start + i).to_u64()].value.to_u64()].span, "${ctor_name}.${i}")
+                if r.is_fail && r.terminated {
+                    restore_paths(mut ctx, pmark_ct)
+                    return Option.Some(sym_term(r.expr, ctx.outcome_ty, true))
                 }
-                cargs.push(r.expr)
+                let val_e = if r.may_fail {
+                    any_may_fail = true
+                    fail_outcome_e = r.expr
+                    ctx.path_conds.push(emit_outcome_is_ok(mut ctx, r.expr))
+                    emit_outcome_ok_val(mut ctx, r.expr)
+                } else {
+                    r.expr
+                }
+                if !suppress_vcs && i.to_u64() < c.fields.len() {
+                    emit_ty_check_vcs(mut ctx, c.fields[i.to_u64()].ty, val_e, ctx.ast.exprs[ctx.ast.call_args[(args.start + i).to_u64()].value.to_u64()].span, "${ctor_name}.${i}")
+                }
+                cargs.push(val_e)
                 i = i + 1u32
             }
+            restore_paths(mut ctx, pmark_ct)
             let e = if cargs.len() == 0u64 {
                 smt_sym(mut ctx.enc.pool, c.smt_name)
             } else {
                 smt_app(mut ctx.enc.pool, c.smt_name, cargs.view_of())
+            }
+            if any_may_fail {
+                let ok_c = make_outcome_ok(mut ctx, e)
+                let is_ok_f = emit_outcome_is_ok(mut ctx, fail_outcome_e)
+                return Option.Some(sym_partial_fail(smt_ite(mut ctx.enc.pool, is_ok_f, ok_c, fail_outcome_e), ctx.outcome_ty))
             }
             Option.Some(sym_ok(e, ty))
         },
@@ -3865,6 +3944,357 @@ priv fn sym_exec_foreign_fn_call(
     Option.Some(sym_ok(fe, res_ty))
 }
 
+priv fn clone_inline_cb(cb: view InlineCbBind) -> InlineCbBind {
+    let lps: Vec<str> = Vec.with_capacity(cb.lam_params.len())
+    let i: u64 = 0u64
+    while i < cb.lam_params.len() { lps.push(cb.lam_params[i].clone()); i = i + 1u64 }
+    InlineCbBind {
+        param_name: cb.param_name.clone(),
+        is_lambda: cb.is_lambda,
+        caller_mod_idx: cb.caller_mod_idx,
+        caller_ast: cb.caller_ast.clone(),
+        caller_report: cb.caller_report.clone(),
+        lam_params: lps,
+        lam_body: cb.lam_body,
+        captured_locals: clone_vc_locals(cb.captured_locals.view_of()),
+        captured_ty_subst: clone_subst_map(cb.captured_ty_subst),
+        fn_name: cb.fn_name.clone(),
+    }
+}
+
+/// Executes an inlined `@transparent` callback call `f(args...)` in the caller's lexical scope.
+priv fn sym_exec_inline_cb_call(
+    mut ctx: VcCtx,
+    cb_idx: u64,
+    args: taut_syntax.SliceRange,
+    span: taut_syntax.NodeSpan,
+    suppress_vcs: bool,
+) -> SymResult {
+    let cb = clone_inline_cb(ctx.inline_cbs[cb_idx])
+    let cb_arg_exprs: Vec<SmtExpr> = Vec.with_capacity(args.len.to_u64())
+    let cb_arg_tys: Vec<taut_typecheck.TypeId> = Vec.with_capacity(args.len.to_u64())
+    let ai: u32 = 0u32
+    while ai < args.len {
+        let aid = ctx.ast.call_args[(args.start + ai).to_u64()].value
+        let ar = sym_exec_expr(mut ctx, aid, suppress_vcs)
+        if ar.is_fail && ar.terminated {
+            return sym_term(ar.expr, ctx.outcome_ty, true)
+        }
+        check_subexpr_fail(mut ctx, ar)
+        cb_arg_exprs.push(ar.expr)
+        cb_arg_tys.push(ar.ty)
+        ai = ai + 1u32
+    }
+    let saved_midx = ctx.mod_idx
+    let saved_ast = std.mem.replace(mut ctx.ast, cb.caller_ast)
+    let saved_rep = std.mem.replace(mut ctx.report, cb.caller_report)
+    let saved_locals = std.mem.replace(mut ctx.locals, cb.captured_locals)
+    let saved_subst = std.mem.replace(mut ctx.inline_ty_subst, cb.captured_ty_subst)
+    let saved_cbs = std.mem.replace(mut ctx.inline_cbs, Vec.new())
+    ctx.mod_idx = cb.caller_mod_idx
+
+    let res: SymResult = if cb.is_lambda {
+        let pi: u64 = 0u64
+        while pi < cb.lam_params.len() && pi < cb_arg_exprs.len() {
+            push_local(mut ctx, cb.lam_params[pi], cb_arg_exprs[pi], cb_arg_tys[pi])
+            pi = pi + 1u64
+        }
+        sym_exec_expr(mut ctx, cb.lam_body, suppress_vcs)
+    } else {
+        // Named function callback: inline pure non-recursive target body directly with evaluated args.
+        match resolve_callee_fn(ctx, cb.fn_name) {
+            Option.Some((tmidx, tfidx, tname)) => {
+                let tf_pnames: Vec<str> = Vec.with_capacity(ctx.tenv.fns[tfidx.to_u64()].param_names.len())
+                let tf_ptys: Vec<taut_typecheck.TypeId> = Vec.with_capacity(ctx.tenv.fns[tfidx.to_u64()].param_types.len())
+                let tpi: u64 = 0u64
+                while tpi < ctx.tenv.fns[tfidx.to_u64()].param_names.len() {
+                    tf_pnames.push(ctx.tenv.fns[tfidx.to_u64()].param_names[tpi].clone())
+                    tf_ptys.push(ctx.tenv.fns[tfidx.to_u64()].param_types[tpi])
+                    tpi = tpi + 1u64
+                }
+                let tf_rty = ctx.tenv.fns[tfidx.to_u64()].ret_type
+                let tf_in_rec = ctx.tenv.fns[tfidx.to_u64()].in_recursive_scc
+                let c_ast_opt: Option<taut_syntax.Ast> = if tmidx == ctx.mod_idx {
+                    Option.Some(ctx.ast.clone())
+                } else {
+                    let tp = ctx.tenv.modules[tmidx.to_u64()].path.clone()
+                    match ctx.path_to_ast.get_view_str(tp) {
+                        Option.Some(av) => if av.to_owned() < ctx.all_asts.len() { Option.Some(ctx.all_asts[av.to_owned()].clone()) } else { Option.None },
+                        Option.None => Option.None,
+                    }
+                }
+                let out_r: SymResult = match c_ast_opt {
+                    Option.Some(c_ast) => {
+                        match find_fn_decl_by_name(c_ast, tname) {
+                            Option.Some(fd_cb) => {
+                                if !tf_in_rec && fd_cb.body != taut_syntax.NO_ID && ctx.inline_depth < 8u32 {
+                                    let sm2 = ctx.mod_idx
+                                    let sa2 = std.mem.replace(mut ctx.ast, c_ast)
+                                    let sr2 = if tmidx != sm2 && tmidx.to_u64() < ctx.all_reports.len() {
+                                        std.mem.replace(mut ctx.report, ctx.all_reports[tmidx.to_u64()].clone())
+                                    } else {
+                                        ctx.report.clone()
+                                    }
+                                    let sl2 = std.mem.replace(mut ctx.locals, Vec.new())
+                                    ctx.mod_idx = tmidx
+                                    ctx.inline_depth = ctx.inline_depth + 1u32
+                                    let k2: u64 = 0u64
+                                    while k2 < tf_pnames.len() && k2 < cb_arg_exprs.len() {
+                                        push_local(mut ctx, tf_pnames[k2], cb_arg_exprs[k2], cb_arg_tys[k2])
+                                        k2 = k2 + 1u64
+                                    }
+                                    let r2 = sym_exec_expr(mut ctx, fd_cb.body, suppress_vcs)
+                                    ctx.inline_depth = ctx.inline_depth - 1u32
+                                    ctx.mod_idx = sm2
+                                    ctx.ast = sa2
+                                    if tmidx != sm2 { ctx.report = sr2 }
+                                    ctx.locals = sl2
+                                    r2
+                                } else {
+                                    sym_unknown(mut ctx, tf_rty, "cb_${cb.fn_name}")
+                                }
+                            },
+                            Option.None => sym_unknown(mut ctx, tf_rty, "cb_${cb.fn_name}"),
+                        }
+                    },
+                    Option.None => sym_unknown(mut ctx, tf_rty, "cb_${cb.fn_name}"),
+                }
+                out_r
+            },
+            Option.None => sym_unknown(mut ctx, taut_typecheck.TY_ERROR, "cb_${cb.fn_name}"),
+        }
+    }
+
+    let _ = span
+    ctx.mod_idx = saved_midx
+    ctx.ast = saved_ast
+    ctx.report = saved_rep
+    ctx.locals = saved_locals
+    ctx.inline_ty_subst = saved_subst
+    ctx.inline_cbs = saved_cbs
+    res
+}
+
+/// SPEC v3.4 §B.5: Strict left-to-right ANF beta-inlining of `@transparent` std HOF calls.
+/// Evaluates EVERY argument expression strictly once left-to-right BEFORE entering the HOF body
+/// (so unused arguments still emit their full safety VCs, e.g. `ignore(1 / n, ...)` at `n == 0` -> `Refuted`).
+priv fn sym_exec_transparent_anf_call(
+    mut ctx: VcCtx,
+    expr_id: u32,
+    target_midx: u32,
+    fn_idx: u32,
+    tail_name: view str,
+    args: taut_syntax.SliceRange,
+    has_lhs: bool,
+    lhs_id: u32,
+    span: taut_syntax.NodeSpan,
+    suppress_vcs: bool,
+) -> Option<SymResult> {
+    let is_cross_mod = target_midx != ctx.mod_idx
+    let callee_ast: taut_syntax.Ast = if is_cross_mod {
+        let t_path = ctx.tenv.modules[target_midx.to_u64()].path.clone()
+        match ctx.path_to_ast.get_view_str(t_path) {
+            Option.Some(aidx_v) => {
+                let aidx = aidx_v.to_owned()
+                if aidx < ctx.all_asts.len() && target_midx.to_u64() < ctx.all_reports.len() {
+                    ctx.all_asts[aidx].clone()
+                } else { return Option.None }
+            },
+            Option.None => return Option.None,
+        }
+    } else {
+        ctx.ast.clone()
+    }
+    let callee_rep: taut_typecheck.ModuleCheckReport = if is_cross_mod {
+        ctx.all_reports[target_midx.to_u64()].clone()
+    } else {
+        ctx.report.clone()
+    }
+    let fd: taut_syntax.FnDecl = match find_fn_decl_by_name(callee_ast, tail_name) {
+        Option.Some(d) => d,
+        Option.None => return Option.None,
+    }
+    if fd.body == taut_syntax.NO_ID { return Option.None }
+
+    let n_params = ctx.tenv.fns[fn_idx.to_u64()].param_names.len()
+    let fi_pnames: Vec<str> = Vec.with_capacity(n_params)
+    let fi_ptys: Vec<taut_typecheck.TypeId> = Vec.with_capacity(n_params)
+    let fpi: u64 = 0u64
+    while fpi < n_params {
+        fi_pnames.push(ctx.tenv.fns[fn_idx.to_u64()].param_names[fpi].clone())
+        fi_ptys.push(ctx.tenv.fns[fn_idx.to_u64()].param_types[fpi])
+        fpi = fpi + 1u64
+    }
+    let fi_rty = ctx.tenv.fns[fn_idx.to_u64()].ret_type
+
+    // Map call-site arguments in STRICT LEFT-TO-RIGHT source order to parameter slots!
+    let eval_slots: Vec<u64> = Vec.with_capacity(n_params)
+    let eval_aids: Vec<u32> = Vec.with_capacity(n_params)
+    let slot_used: Vec<bool> = Vec.with_capacity(n_params)
+    let su: u64 = 0u64
+    while su < n_params { slot_used.push(false); su = su + 1u64 }
+    if has_lhs && n_params > 0u64 {
+        slot_used[0u64] = true
+        eval_slots.push(0u64)
+        eval_aids.push(lhs_id)
+    }
+    let ai: u32 = 0u32
+    while ai < args.len {
+        let ca = ctx.ast.call_args[(args.start + ai).to_u64()]
+        if ca.kind == 2u8 { ai = ai + 1u32; continue }
+        let slot: u64 = n_params
+        if ca.kind == 1u8 && ca.label != taut_syntax.NO_ID {
+            let lbl = ctx.ast.idents[ca.label.to_u64()].name
+            let pi: u64 = 0u64
+            while pi < n_params {
+                if fi_pnames[pi] == lbl { slot = pi; break }
+                pi = pi + 1u64
+            }
+        } else {
+            let pi: u64 = 0u64
+            while pi < n_params {
+                if !slot_used[pi] { slot = pi; break }
+                pi = pi + 1u64
+            }
+        }
+        if slot < n_params {
+            slot_used[slot] = true
+            eval_slots.push(slot)
+            eval_aids.push(ca.value)
+        }
+        ai = ai + 1u32
+    }
+
+    // ANF Phase 1: Evaluate EVERY argument strictly left-to-right ONCE before entering HOF body!
+    let callee_ty_subst = taut_typecheck.SubstMap.new()
+    let call_ret_ty = expr_ty_subst(mut ctx, expr_id)
+    if call_ret_ty.raw != taut_typecheck.TY_ERROR.raw {
+        let _ = taut_typecheck.unify_generic(mut ctx.tenv.pool, fi_rty, call_ret_ty, mut callee_ty_subst, false)
+    }
+    let anf_has_val: Vec<bool> = Vec.with_capacity(n_params)
+    let anf_exprs: Vec<SmtExpr> = Vec.with_capacity(n_params)
+    let anf_tys: Vec<taut_typecheck.TypeId> = Vec.with_capacity(n_params)
+    let av0: u64 = 0u64
+    while av0 < n_params {
+        anf_has_val.push(false)
+        anf_exprs.push(smt_int(mut ctx.enc.pool, 0i64))
+        anf_tys.push(taut_typecheck.TY_ERROR)
+        av0 = av0 + 1u64
+    }
+    let new_cbs: Vec<InlineCbBind> = Vec.new()
+
+    let ei: u64 = 0u64
+    while ei < eval_slots.len() {
+        let slot = eval_slots[ei]
+        let aid = eval_aids[ei]
+        let is_cb_param: bool = ctx.tenv.pool.kind(fi_ptys[slot]) is taut_typecheck.TypeKind.Fn { .. }
+        if is_cb_param {
+            let arg_fn_ty = expr_ty_subst(mut ctx, aid)
+            if arg_fn_ty.raw != taut_typecheck.TY_ERROR.raw {
+                let _ = taut_typecheck.unify_generic(mut ctx.tenv.pool, fi_ptys[slot], arg_fn_ty, mut callee_ty_subst, false)
+            }
+            let uaid = unwrap_paren_blk(ctx.ast, aid)
+            match ctx.ast.exprs[uaid.to_u64()].kind {
+                taut_syntax.ExprKind.Lambda { params: lps, body: lbody, .. } => {
+                    let lnames: Vec<str> = Vec.with_capacity(lps.len.to_u64())
+                    let li: u32 = 0u32
+                    while li < lps.len {
+                        let lp = ctx.ast.lambda_params[(lps.start + li).to_u64()]
+                        lnames.push(ctx.ast.idents[lp.name.to_u64()].name.clone())
+                        li = li + 1u32
+                    }
+                    new_cbs.push(InlineCbBind {
+                        param_name: fi_pnames[slot].clone(),
+                        is_lambda: true,
+                        caller_mod_idx: ctx.mod_idx,
+                        caller_ast: ctx.ast.clone(),
+                        caller_report: ctx.report.clone(),
+                        lam_params: lnames,
+                        lam_body: lbody,
+                        captured_locals: clone_vc_locals(ctx.locals.view_of()),
+                        captured_ty_subst: clone_subst_map(ctx.inline_ty_subst),
+                        fn_name: "",
+                    })
+                },
+                _ => {
+                    let cnm = callee_name_str(ctx.ast, uaid)
+                    if cnm.len() == 0u64 { return Option.None }
+                    new_cbs.push(InlineCbBind {
+                        param_name: fi_pnames[slot].clone(),
+                        is_lambda: false,
+                        caller_mod_idx: ctx.mod_idx,
+                        caller_ast: ctx.ast.clone(),
+                        caller_report: ctx.report.clone(),
+                        lam_params: Vec.new(),
+                        lam_body: taut_syntax.NO_ID,
+                        captured_locals: clone_vc_locals(ctx.locals.view_of()),
+                        captured_ty_subst: clone_subst_map(ctx.inline_ty_subst),
+                        fn_name: cnm,
+                    })
+                },
+            }
+        } else {
+            let ar = sym_exec_expr(mut ctx, aid, suppress_vcs)
+            if ar.is_fail && ar.terminated {
+                return Option.Some(sym_term(ar.expr, ctx.outcome_ty, true))
+            }
+            check_subexpr_fail(mut ctx, ar)
+            if ar.ty.raw != taut_typecheck.TY_ERROR.raw {
+                let _ = taut_typecheck.unify_generic(mut ctx.tenv.pool, fi_ptys[slot], ar.ty, mut callee_ty_subst, false)
+            }
+            let inst_pty = taut_typecheck.substitute_ty(mut ctx.tenv.pool, fi_ptys[slot], callee_ty_subst)
+            if !suppress_vcs && inst_pty.raw != taut_typecheck.TY_ERROR.raw && !ty_contains_tyvar(ctx.tenv, inst_pty, 0u32) {
+                emit_ty_check_vcs(mut ctx, inst_pty, ar.expr, ctx.ast.exprs[aid.to_u64()].span, "${tail_name}(${fi_pnames[slot]})")
+            }
+            anf_has_val[slot] = true
+            anf_exprs[slot] = ar.expr
+            anf_tys[slot] = if inst_pty.raw != taut_typecheck.TY_ERROR.raw && !ty_contains_tyvar(ctx.tenv, inst_pty, 0u32) { inst_pty } else { ar.ty }
+        }
+        ei = ei + 1u64
+    }
+
+    // ANF Phase 2: Enter callee body with fresh alpha-isolated locals & callback bindings!
+    let saved_midx = ctx.mod_idx
+    let saved_ast = std.mem.replace(mut ctx.ast, callee_ast)
+    let saved_rep = std.mem.replace(mut ctx.report, callee_rep)
+    let saved_locals = std.mem.replace(mut ctx.locals, Vec.new())
+    let saved_cbs = std.mem.replace(mut ctx.inline_cbs, new_cbs)
+    let saved_subst = std.mem.replace(mut ctx.inline_ty_subst, callee_ty_subst)
+    ctx.mod_idx = target_midx
+    ctx.inline_depth = ctx.inline_depth + 1u32
+
+    let pi_b: u64 = 0u64
+    while pi_b < n_params {
+        if anf_has_val[pi_b] {
+            push_local(mut ctx, fi_pnames[pi_b], anf_exprs[pi_b], anf_tys[pi_b])
+        }
+        pi_b = pi_b + 1u64
+    }
+    if !suppress_vcs && fd.req_clauses.len > 0u32 {
+        let saved_c = ctx.in_contract
+        ctx.in_contract = true
+        let ri: u32 = 0u32
+        while ri < fd.req_clauses.len {
+            let req_id = ctx.ast.id_pool[(fd.req_clauses.start + ri).to_u64()]
+            let rr = sym_exec_expr(mut ctx, req_id, true)
+            emit_vc(mut ctx, VcKind.CalleePrecondition, "precondition of ${tail_name}", span, rr.expr, true, false)
+            ri = ri + 1u32
+        }
+        ctx.in_contract = saved_c
+    }
+
+    let body_res = sym_exec_expr(mut ctx, fd.body, suppress_vcs)
+
+    ctx.inline_depth = ctx.inline_depth - 1u32
+    ctx.mod_idx = saved_midx
+    ctx.ast = saved_ast
+    ctx.report = saved_rep
+    ctx.locals = saved_locals
+    ctx.inline_cbs = saved_cbs
+    ctx.inline_ty_subst = saved_subst
+    Option.Some(body_res)
+}
+
 priv fn sym_exec_user_fn_call(
     mut ctx: VcCtx,
     expr_id: u32,
@@ -3878,6 +4308,20 @@ priv fn sym_exec_user_fn_call(
     let (target_midx, fn_idx, tail_name) = match resolve_callee_fn(ctx, fn_name) {
         Option.Some(t) => t,
         Option.None => return Option.None,
+    }
+    // SPEC v3.4 §B.5: Strict ANF beta-inlining for pure, non-recursive, loop-free `@transparent` std HOFs.
+    let fi_is_transparent = ctx.tenv.fns[fn_idx.to_u64()].is_transparent
+    if fi_is_transparent && ctx.inline_depth < 8u32 {
+        let call_row_pure: bool = match ctx.tenv.lookup_call_row_spec(ctx.mod_idx, expr_id) {
+            Option.Some((_, rbits, _, _)) => (rbits & (taut_typecheck.ROW_BIT_ASYNC | taut_typecheck.ROW_BIT_HAS_CAPS)) == 0u8,
+            Option.None => ctx.tenv.fns[fn_idx.to_u64()].uses_names.len() == 0u64,
+        }
+        if call_row_pure {
+            match sym_exec_transparent_anf_call(mut ctx, expr_id, target_midx, fn_idx, tail_name, args, has_lhs, lhs_id, span, suppress_vcs) {
+                Option.Some(res_tr) => return Option.Some(res_tr),
+                Option.None => {},
+            }
+        }
     }
     let is_cross_mod = target_midx != ctx.mod_idx
     let fi_param_names: Vec<str> = Vec.with_capacity(ctx.tenv.fns[fn_idx.to_u64()].param_names.len())
@@ -4714,7 +5158,7 @@ priv fn sym_exec_expr(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymRe
     }
     let node = ctx.ast.exprs[expr_id.to_u64()]
     let span = node.span
-    let ty = expr_ty(ctx, expr_id)
+    let ty = expr_ty_subst(mut ctx, expr_id)
     match node.kind {
         taut_syntax.ExprKind.BoolLit { val } => sym_ok(smt_bool(ctx.enc.pool, val), taut_typecheck.TY_BOOL),
         taut_syntax.ExprKind.UnitLit => {
@@ -5122,6 +5566,9 @@ priv fn sym_exec_expr(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymRe
             }
             sym_ok(br.expr, ty)
         },
+        taut_syntax.ExprKind.TryProp { target } => {
+            sym_exec_expr(mut ctx, target, suppress_vcs)
+        },
         taut_syntax.ExprKind.Fail { error } => {
             let er = sym_exec_expr(mut ctx, error, suppress_vcs)
             sym_term(make_outcome_fail(mut ctx, er.expr), ctx.outcome_ty, true)
@@ -5314,6 +5761,15 @@ priv fn sym_exec_expr(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymRe
         taut_syntax.ExprKind.Call { callee, args, .. } => {
             let cid = unwrap_paren_blk(ctx.ast, callee)
             let cname = callee_name_str(ctx.ast, cid)
+            // First check inlined `@transparent` callback bindings (ANF beta-reduction).
+            if ctx.inline_cbs.len() > 0u64 {
+                match lookup_inline_cb_idx(ctx, cname) {
+                    Option.Some(cb_idx) => {
+                        return sym_exec_inline_cb_call(mut ctx, cb_idx, args, span, suppress_vcs)
+                    },
+                    Option.None => {},
+                }
+            }
             // Foreign calls are effectful/nondeterministic -> fresh symbol + ProvedModulo.
             match sym_exec_foreign_fn_call(mut ctx, expr_id, cname, args, false, taut_syntax.NO_ID, suppress_vcs) {
                 Option.Some(r) => return r,
@@ -5460,7 +5916,7 @@ priv fn verify_single_fn(
         fi_unspec.push(tenv.fns[fn_idx.to_u64()].unspecified_fields[ui].clone())
         ui = ui + 1u64
     }
-    let mirrors = check_spec_mirrors_body(ast, fn_decl)
+    let mirrors = check_spec_mirrors_body_with_transparent(ast, fn_decl, tenv, mod_idx, all_asts.view_of(), path_to_ast)
     let outcome_ty = make_outcome_ty(mut tenv, fi_ret_type, err_ty)
     let is_complete_attr = fn_has_attr(ast, fn_decl, "complete")
     let is_commutative = fi_is_comm || fn_has_attr(ast, fn_decl, "commutative")
@@ -5532,6 +5988,8 @@ priv fn verify_single_fn(
         oct_vars: std.Map.new(),
         oct_next_var: 0u32,
         oct_max_vars: 24u32,
+        inline_cbs: Vec.new(),
+        inline_ty_subst: taut_typecheck.SubstMap.new(),
     }
 
     // Declare symbolic parameters and their type invariants
@@ -6417,6 +6875,8 @@ priv fn check_module_type_invariants(
                         oct_vars: std.Map.new(),
                         oct_next_var: 0u32,
                         oct_max_vars: 1u32,
+                        inline_cbs: Vec.new(),
+                        inline_ty_subst: taut_typecheck.SubstMap.new(),
                     }
                     let ssort = ctx.enc.sort_of(ctx.tenv, self_ty_for_local)
                     ctx.base_decls.push(smt_declare_const("self_inv", ssort))
@@ -6585,6 +7045,8 @@ priv fn check_module_type_invariants(
                 oct_vars: std.Map.new(),
                 oct_next_var: 0u32,
                 oct_max_vars: 1u32,
+                inline_cbs: Vec.new(),
+                inline_ty_subst: taut_typecheck.SubstMap.new(),
             }
             if m_init != taut_syntax.NO_ID {
                 let mi_id = unwrap_paren_blk(mctx.ast, m_init)
@@ -6843,6 +7305,8 @@ priv fn check_module_type_invariants(
                 oct_vars: std.Map.new(),
                 oct_next_var: 0u32,
                 oct_max_vars: 1u32,
+                inline_cbs: Vec.new(),
+                inline_ty_subst: taut_typecheck.SubstMap.new(),
             }
             let lr = sym_exec_expr(mut lctx, lval_id, false)
             check_subexpr_fail(mut lctx, lr)

@@ -45,6 +45,9 @@ pub struct FunctionContractLock {
     pub body_hash: str,
     pub contract_hash: str,
     pub contract_deps_hash: str,
+    pub row_graph: str,
+    pub is_transparent: bool,
+    pub transparent_body_hash: str,
 }
 
 pub struct CapOpLock {
@@ -898,6 +901,103 @@ priv fn find_fn_report(rep: ModuleVerifyReport, fn_name: view str) -> Option<u64
     Option.None
 }
 
+/// Builds the canonical deterministic row-occurrence graph string per `SPEC_V3_4_DRAFT.md` §B.6.
+/// Returns `""` for functions with zero row variables (preserving Phase 1-5B lockfiles byte-for-byte).
+priv fn build_fn_row_graph(tenv: taut_typecheck.TypeEnv, fi: taut_typecheck.FnInfo) -> str {
+    let has_any: bool = fi.uses_row_var.len() > 0u64 || fi.fails_row_var.len() > 0u64
+    let pi0: u64 = 0u64
+    while !has_any && pi0 < fi.param_types.len() {
+        match tenv.pool.kind(fi.param_types[pi0]) {
+            taut_typecheck.TypeKind.Fn { uses, fails, .. } => {
+                if tenv.pool.has_uses_row(uses) || tenv.pool.has_fails_row(fails) { has_any = true }
+            },
+            _ => {},
+        }
+        pi0 = pi0 + 1u64
+    }
+    if !has_any { return "" }
+    let out = std.bytes.Bytes.new()
+    let hdr_u = dedup_sort_strs(fi.uses_names.view_of())
+    let hdr_f_raw: Vec<str> = Vec.new()
+    let hfi: u64 = 0u64
+    while hfi < fi.fails_defs.len() {
+        hdr_f_raw.push(tenv.pool.def_name(fi.fails_defs[hfi]).to_owned())
+        hfi = hfi + 1u64
+    }
+    let hdr_f = dedup_sort_strs(hdr_f_raw.view_of())
+    out.push_str("hdr:u=[")
+    let i: u64 = 0u64
+    while i < hdr_u.len() { if i > 0u64 { out.push_byte(44u8) }; out.push_str(hdr_u[i]); i = i + 1u64 }
+    out.push_str("],ur=")
+    if fi.uses_row_var.len() > 0u64 {
+        out.push_str(if fi.uses_row_is_sync { "sync:" } else { "open:" })
+        out.push_str(fi.uses_row_var)
+    } else {
+        out.push_byte(45u8)
+    }
+    out.push_str(",f=[")
+    i = 0u64
+    while i < hdr_f.len() { if i > 0u64 { out.push_byte(44u8) }; out.push_str(hdr_f[i]); i = i + 1u64 }
+    out.push_str("],fr=")
+    if fi.fails_row_var.len() > 0u64 { out.push_str(fi.fails_row_var) } else { out.push_byte(45u8) }
+
+    let pi: u64 = 0u64
+    while pi < fi.param_types.len() {
+        match tenv.pool.kind(fi.param_types[pi]) {
+            taut_typecheck.TypeKind.Fn { uses: pu, fails: pf, .. } => {
+                out.push_str(";p")
+                out.push_u64(pi)
+                out.push_str(":u=[")
+                let pu_fixed: Vec<str> = Vec.new()
+                let pu_row: str = ""
+                let pu_sync: bool = false
+                let ui: u32 = 0u32
+                while ui < pu.len {
+                    let s = tenv.interner.resolve(taut_base.Sym { raw: tenv.pool.u32_at(pu, ui) })
+                    let (ir, is_s, rnm) = taut_typecheck.parse_uses_row_sym_str(s)
+                    if ir { pu_row = rnm.to_owned(); pu_sync = is_s }
+                    else { pu_fixed.push(s.to_owned()) }
+                    ui = ui + 1u32
+                }
+                let pu_sorted = dedup_sort_strs(pu_fixed.view_of())
+                let j: u64 = 0u64
+                while j < pu_sorted.len() { if j > 0u64 { out.push_byte(44u8) }; out.push_str(pu_sorted[j]); j = j + 1u64 }
+                out.push_str("],ur=")
+                if pu_row.len() > 0u64 {
+                    out.push_str(if pu_sync { "sync:" } else { "open:" })
+                    out.push_str(pu_row)
+                } else {
+                    out.push_byte(45u8)
+                }
+                out.push_str(",f=[")
+                let pf_fixed: Vec<str> = Vec.new()
+                let pf_row: str = ""
+                let fi_p: u32 = 0u32
+                while fi_p < pf.len {
+                    let ft = tenv.pool.id_at(pf, fi_p)
+                    let (irf, rnmf) = taut_typecheck.is_fails_row_ty(tenv.pool, ft)
+                    if irf { pf_row = rnmf.to_owned() }
+                    else {
+                        match tenv.pool.kind(ft) {
+                            taut_typecheck.TypeKind.Error { def: ed } => pf_fixed.push(tenv.pool.def_name(ed).to_owned()),
+                            _ => {},
+                        }
+                    }
+                    fi_p = fi_p + 1u32
+                }
+                let pf_sorted = dedup_sort_strs(pf_fixed.view_of())
+                j = 0u64
+                while j < pf_sorted.len() { if j > 0u64 { out.push_byte(44u8) }; out.push_str(pf_sorted[j]); j = j + 1u64 }
+                out.push_str("],fr=")
+                if pf_row.len() > 0u64 { out.push_str(pf_row) } else { out.push_byte(45u8) }
+            },
+            _ => {},
+        }
+        pi = pi + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+}
+
 priv fn compute_fn_deps_hash_mode(tenv: taut_typecheck.TypeEnv, ast: taut_syntax.Ast, fd: taut_syntax.FnDecl, include_body: bool) -> str {
     // Full transitive fixed-point closure over ALL reachable local helper functions.
     // `include_body == false`: contract deps (`req`/`ens` only) -> never churns `contract_hash` on private body `uses`!
@@ -1185,6 +1285,21 @@ pub fn build_module_lock(
                 let ret_str = format_type_lock(tenv, fi.ret_type)
                 sig_b.push_str(")->")
                 sig_b.push_str(ret_str)
+                let row_graph = build_fn_row_graph(tenv, fi)
+                if row_graph.len() > 0u64 {
+                    sig_b.push_str("|row:")
+                    sig_b.push_str(row_graph)
+                }
+                let is_transparent = fi.is_transparent
+                let transparent_body_hash = if is_transparent {
+                    sha256_hex_safe(canon_lock_expr(ast, fd.body))
+                } else {
+                    ""
+                }
+                if is_transparent {
+                    sig_b.push_str("|transparent:")
+                    sig_b.push_str(transparent_body_hash)
+                }
                 let fails_raw: Vec<str> = Vec.new()
                 let fai: u64 = 0u64
                 while fai < fi.fails_defs.len() {
@@ -1267,6 +1382,9 @@ pub fn build_module_lock(
                     body_hash,
                     contract_hash,
                     contract_deps_hash: deps_hash,
+                    row_graph,
+                    is_transparent,
+                    transparent_body_hash,
                 })
             },
             _ => {},
@@ -1648,6 +1766,9 @@ pub fn clone_fn_lock(fl: FunctionContractLock) -> FunctionContractLock {
         body_hash: fl.body_hash.clone(),
         contract_hash: fl.contract_hash.clone(),
         contract_deps_hash: fl.contract_deps_hash.clone(),
+        row_graph: fl.row_graph.clone(),
+        is_transparent: fl.is_transparent,
+        transparent_body_hash: fl.transparent_body_hash.clone(),
     }
 }
 
@@ -1889,6 +2010,14 @@ pub fn serialize_lockfile(lf: ContractLockfile) -> str {
             push_ljson_str(mut out, f.contract_hash)
             out.push_str(",\"contractDepsHash\":")
             push_ljson_str(mut out, f.contract_deps_hash)
+            if f.row_graph.len() > 0u64 {
+                out.push_str(",\"rowGraph\":")
+                push_ljson_str(mut out, f.row_graph)
+            }
+            if f.is_transparent {
+                out.push_str(",\"isTransparent\":true,\"transparentBodyHash\":")
+                push_ljson_str(mut out, f.transparent_body_hash)
+            }
             out.push_byte(125u8)
             fi = fi + 1u64
         }
@@ -2035,6 +2164,7 @@ priv fn parse_fn_lock_obj(mut p: LJson) -> FunctionContractLock {
         params: Vec.new(), return_type: "", fails: Vec.new(), uses: Vec.new(),
         requires_hash: "", ensures_hash: "", signature_hash: "", body_hash: "",
         contract_hash: "", contract_deps_hash: "",
+        row_graph: "", is_transparent: false, transparent_body_hash: "",
     }
     if !p.expect(123u8) { return fl }
     p.skip_ws()
@@ -2063,6 +2193,9 @@ priv fn parse_fn_lock_obj(mut p: LJson) -> FunctionContractLock {
         else if key == "bodyHash" { fl.body_hash = p.read_str() ?? "" }
         else if key == "contractHash" { fl.contract_hash = p.read_str() ?? "" }
         else if key == "contractDepsHash" { fl.contract_deps_hash = p.read_str() ?? "" }
+        else if key == "rowGraph" { fl.row_graph = p.read_str() ?? "" }
+        else if key == "isTransparent" { fl.is_transparent = p.read_bool() }
+        else if key == "transparentBodyHash" { fl.transparent_body_hash = p.read_str() ?? "" }
         else { p.skip_any() }
         p.skip_ws()
         if p.pos < p.s.len() && p.s.byte(p.pos) == 44u8 { p.pos = p.pos + 1u64 } else { break }

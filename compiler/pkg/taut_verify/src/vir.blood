@@ -1792,6 +1792,178 @@ priv fn norm_spec_outcome_rhs_key(ast: taut_syntax.Ast, rhs_id: u32, mut out: st
     }
 }
 
+priv fn norm_expr_key_tr_subst(
+    ast: taut_syntax.Ast,
+    tenv: taut_typecheck.TypeEnv,
+    mod_idx: u32,
+    all_asts: [taut_syntax.Ast],
+    path_to_ast: std.Map<str, u64>,
+    expr_id: u32,
+    val_subst: std.Map<str, str>,
+    mut out: std.bytes.Bytes,
+    depth: u32,
+) {
+    let eid = unwrap_norm_expr(ast, expr_id)
+    if eid == taut_syntax.NO_ID || depth > 12u32 {
+        norm_expr_key(ast, expr_id, mut out)
+        return
+    }
+    match ast.exprs[eid.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => {
+            let nm = ast.idents[name.to_u64()].name
+            match val_subst.get_view_str(nm) {
+                Option.Some(s) => out.push_str(s),
+                Option.None => norm_expr_key(ast, eid, mut out),
+            }
+        },
+        taut_syntax.ExprKind.TryProp { target } => {
+            norm_expr_key_tr_subst(ast, tenv, mod_idx, all_asts, path_to_ast, target, val_subst, mut out, depth + 1u32)
+        },
+        taut_syntax.ExprKind.Binary { op, left, right } => {
+            out.push_str("BIN(")
+            out.push_str(taut_syntax.BinOp.as_str(op))
+            out.push_byte(44u8)
+            norm_expr_key_tr_subst(ast, tenv, mod_idx, all_asts, path_to_ast, left, val_subst, mut out, depth + 1u32)
+            out.push_byte(44u8)
+            norm_expr_key_tr_subst(ast, tenv, mod_idx, all_asts, path_to_ast, right, val_subst, mut out, depth + 1u32)
+            out.push_byte(41u8)
+        },
+        taut_syntax.ExprKind.Call { callee, args, .. } => {
+            let cid = unwrap_norm_expr(ast, callee)
+            let cname: str = match ast.exprs[cid.to_u64()].kind {
+                taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name.clone(),
+                taut_syntax.ExprKind.PathExpr { path } => ast.path_str(path),
+                taut_syntax.ExprKind.Field { target, field } => {
+                    let tb = match ast.exprs[unwrap_norm_expr(ast, target).to_u64()].kind {
+                        taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name.clone(),
+                        taut_syntax.ExprKind.PathExpr { path } => ast.path_str(path),
+                        _ => "",
+                    }
+                    let fnm = ast.idents[field.to_u64()].name
+                    if tb.len() > 0u64 { "${tb}.${fnm}" } else { fnm.clone() }
+                },
+                _ => "",
+            }
+            // Try resolving `@transparent` target for post-expansion `SpecMirrorsBody` check (§B.5.2).
+            let segs: Vec<str> = taut_typecheck.split_dot_path(cname)
+            let lk = taut_typecheck.resolve_symbol_path(tenv, mod_idx, segs)
+            if lk.found && !lk.is_private && lk.kind == taut_typecheck.DECL_KIND_FN && lk.idx.to_u64() < tenv.fns.len() {
+                let fi: view taut_typecheck.FnInfo = tenv.fns[lk.idx.to_u64()]
+                if fi.is_transparent && depth < 6u32 {
+                    let c_ast_opt: Option<taut_syntax.Ast> = if fi.mod_idx == mod_idx {
+                        Option.Some(ast.clone())
+                    } else {
+                        let tp = tenv.modules[fi.mod_idx.to_u64()].path.clone()
+                        match path_to_ast.get_view_str(tp) {
+                            Option.Some(av) => if av.to_owned() < all_asts.len() { Option.Some(all_asts[av.to_owned()].clone()) } else { Option.None },
+                            Option.None => Option.None,
+                        }
+                    }
+                    match c_ast_opt {
+                        Option.Some(c_ast) => {
+                            let di: u64 = 0u64
+                            while di < c_ast.decls.len() {
+                                match c_ast.decls[di] {
+                                    taut_syntax.TopDecl.Fn(cfd) => {
+                                        if c_ast.idents[cfd.name.to_u64()].name == fi.name && cfd.body != taut_syntax.NO_ID {
+                                            let sub2: std.Map<str, str> = std.Map.new()
+                                            let ai: u32 = 0u32
+                                            while ai < args.len && ai.to_u64() < fi.param_names.len() {
+                                                let ca = ast.call_args[(args.start + ai).to_u64()]
+                                                let slot: u64 = if ca.kind == 1u8 && ca.label != taut_syntax.NO_ID {
+                                                    let lbl = ast.idents[ca.label.to_u64()].name
+                                                    let s_i: u64 = ai.to_u64()
+                                                    let pj: u64 = 0u64
+                                                    while pj < fi.param_names.len() { if fi.param_names[pj] == lbl { s_i = pj; break }; pj = pj + 1u64 }
+                                                    s_i
+                                                } else { ai.to_u64() }
+                                                let ab = std.bytes.Bytes.new()
+                                                norm_expr_key_tr_subst(ast, tenv, mod_idx, all_asts, path_to_ast, ca.value, val_subst, mut ab, depth + 1u32)
+                                                let as_s = try { std.bytes.Bytes.into_str(move ab)? } catch { _ => "" }
+                                                if slot < fi.param_names.len() {
+                                                    sub2.insert(fi.param_names[slot].clone(), as_s)
+                                                }
+                                                ai = ai + 1u32
+                                            }
+                                            norm_expr_key_tr_subst(c_ast, tenv, fi.mod_idx, all_asts, path_to_ast, cfd.body, sub2, mut out, depth + 1u32)
+                                            return
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                                di = di + 1u64
+                            }
+                        },
+                        Option.None => {},
+                    }
+                }
+            }
+            norm_expr_key(ast, eid, mut out)
+        },
+        _ => norm_expr_key(ast, eid, mut out),
+    }
+}
+
+/// Runs `SpecMirrorsBody` against BOTH pre-expansion and post-expansion normalized ASTs (§B.5.2).
+pub fn check_spec_mirrors_body_with_transparent(
+    ast: taut_syntax.Ast,
+    fn_decl: taut_syntax.FnDecl,
+    tenv: taut_typecheck.TypeEnv,
+    mod_idx: u32,
+    all_asts: [taut_syntax.Ast],
+    path_to_ast: std.Map<str, u64>,
+) -> SpecMirrorsBodyReport {
+    let pre = check_spec_mirrors_body(ast, fn_decl)
+    if pre.mirrors_body || fn_decl.body == taut_syntax.NO_ID || fn_decl.ens_clauses.len == 0u32 {
+        return pre
+    }
+    let exp_b = std.bytes.Bytes.new()
+    exp_b.push_str("OK(")
+    norm_expr_key_tr_subst(ast, tenv, mod_idx, all_asts, path_to_ast, fn_decl.body, std.Map.new(), mut exp_b, 0u32)
+    exp_b.push_byte(41u8)
+    let exp_key = try { std.bytes.Bytes.into_str(move exp_b)? } catch { std.Malformed { .. } => "" }
+    if exp_key.len() == 0u64 || exp_key == "OK(SEQ)" {
+        return pre
+    }
+    let matching: Vec<u32> = Vec.new()
+    let has_indep = false
+    let ei: u32 = 0u32
+    while ei < fn_decl.ens_clauses.len {
+        let e_id = unwrap_norm_expr(ast, ast.id_pool[(fn_decl.ens_clauses.start + ei).to_u64()])
+        let is_match = false
+        match ast.exprs[e_id.to_u64()].kind {
+            taut_syntax.ExprKind.Binary { op, left, right } => {
+                if op is taut_syntax.BinOp.Eq {
+                    let lid = unwrap_norm_expr(ast, left)
+                    let is_outcome_lhs = match ast.exprs[lid.to_u64()].kind {
+                        taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name == "outcome",
+                        _ => false,
+                    }
+                    if is_outcome_lhs {
+                        let rb = std.bytes.Bytes.new()
+                        norm_spec_outcome_rhs_key(ast, right, mut rb)
+                        let rhs_key = try { std.bytes.Bytes.into_str(move rb)? } catch { std.Malformed { .. } => "" }
+                        if rhs_key == exp_key {
+                            is_match = true
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+        if is_match { matching.push(ei) } else { has_indep = true }
+        ei = ei + 1u32
+    }
+    if matching.len() > 0u64 {
+        return SpecMirrorsBodyReport {
+            mirrors_body: true,
+            matching_ensures_indices: matching,
+            has_independent_ensures: has_indep,
+        }
+    }
+    pre
+}
+
 pub fn check_spec_mirrors_body(ast: taut_syntax.Ast, fn_decl: taut_syntax.FnDecl) -> SpecMirrorsBodyReport {
     let body_b = std.bytes.Bytes.new()
     norm_outcome_body_key(ast, fn_decl.body, mut body_b)
