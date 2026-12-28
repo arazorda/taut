@@ -114,3 +114,360 @@ test "neon B9: private_foreign_fn, overlapping_prefix, and multi-realm cap" {
     let g4: ModuleGraph = resolve_files(f4)
     assert(has_diag(g4, "RealmViolation"))
 }
+
+// =============================================================================
+// Phase 6A — Intrinsic Registry, TOCTOU-Free Sidecar, & Multi-Root Resolver
+// =============================================================================
+
+test "phase6a intrinsic registry completeness, uniqueness, and round-trip lookup" {
+    let entries: Vec<IntrinsicEntry> = all_intrinsics()
+    assert(entries.len() == INTRINSIC_COUNT)
+
+    let seen_keys: Set<str> = Set.new()
+    let callable_namespaced: u64 = 0u64
+    let special_forms: u64 = 0u64
+    let const_count: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e: view IntrinsicEntry = entries[i]
+        assert(IntrinsicId.index(e.id) == i)
+        assert(IntrinsicId.from_index(i) == Option.Some(e.id))
+        assert(e.doc.len() > 0u64)
+        if !e.c99_supported {
+            assert(e.c99_refusal_reason.len() > 0u64)
+        }
+
+        // Round-trip lookup via canonical (module, name) and uniqueness check
+        let lk: Option<IntrinsicId> = lookup_intrinsic(e.module, e.name)
+        assert(lk == Option.Some(e.id))
+        let key: str = "${e.module}::${e.name}"
+        assert(!seen_keys.contains(key.clone()))
+        let _ = seen_keys.insert(key)
+
+        // Core.* prefix lookup parity for namespaced entries
+        if e.module.len() > 0u64 {
+            assert(lookup_intrinsic("Core.${e.module}", e.name) == Option.Some(e.id))
+        }
+
+        if e.module.len() == 0u64 {
+            special_forms = special_forms + 1u64
+        } else if e.kind == IntrinsicKind.Const {
+            const_count = const_count + 1u64
+        } else {
+            callable_namespaced = callable_namespaced + 1u64
+        }
+        i = i + 1u64
+    }
+
+    assert(callable_namespaced == 59u64)
+    assert(special_forms == 4u64)
+    assert(const_count == 6u64)
+    assert(lookup_intrinsic("Array", "does_not_exist") == Option.None)
+    assert(lookup_intrinsic("NoSuchMod", "foo") == Option.None)
+
+    // module_intrinsic_members parity between bare and Core.* qualifiers
+    let arr_bare: Vec<str> = module_intrinsic_members("Array")
+    let arr_core: Vec<str> = module_intrinsic_members("Core.Array")
+    assert(arr_bare.len() == arr_core.len())
+    assert(arr_bare.len() == 18u64) // 17 callable + MAX_LEN
+    assert(arr_bare.contains("map"))
+    assert(arr_bare.contains("fold"))
+    assert(arr_bare.contains("MAX_LEN"))
+    assert(!arr_bare.contains("filter"))
+    assert(!arr_bare.contains("any"))
+    assert(!arr_bare.contains("is_empty"))
+}
+
+test "phase6a separated intrinsic trust tiers preserve KernelAxiom for Phase 1-5B" {
+    // Frozen Phase 0-5B SMT kernel builtins MUST remain KernelAxiom (bare-Proved)
+    let kernel_ids: [IntrinsicId; 19] = [
+        IntrinsicId.TextIsEmpty,
+        IntrinsicId.TextUtf16Len,
+        IntrinsicId.IntDivEuclid,
+        IntrinsicId.DecimalMulInt,
+        IntrinsicId.DecimalMul,
+        IntrinsicId.DecimalDiv,
+        IntrinsicId.ArrayLen,
+        IntrinsicId.ArrayGet,
+        IntrinsicId.ArraySet,
+        IntrinsicId.ArrayPush,
+        IntrinsicId.ArrayConcat,
+        IntrinsicId.ArrayFold,
+        IntrinsicId.ArraySumBy,
+        IntrinsicId.ArrayPrefixSumBy,
+        IntrinsicId.IntMin,
+        IntrinsicId.IntMax,
+        IntrinsicId.Int32Min,
+        IntrinsicId.Int32Max,
+        IntrinsicId.ArrayMaxLen,
+    ]
+    let i: u64 = 0u64
+    while i < 19u64 {
+        let e: IntrinsicEntry = intrinsic_entry(kernel_ids[i])
+        assert(TrustTier.is_kernel_axiom(e.trust_tier))
+        assert(e.model == TrustModel.DirectSmt)
+        assert(e.refinement == RefinementKind.Tested)
+        i = i + 1u64
+    }
+
+    // Unmodelled intrinsics stay Uninterpreted
+    let js_dec: IntrinsicEntry = intrinsic_entry(IntrinsicId.JsonDecodeString)
+    assert(!TrustTier.is_kernel_axiom(js_dec.trust_tier))
+    assert(js_dec.trust_tier == TrustTier.Uninterpreted)
+    assert(!js_dec.c99_supported)
+    assert(js_dec.c99_refusal_reason.contains("Json.decode_string"))
+
+    // CollectionLemma carries an explicit TCB id and is distinct from KernelAxiom
+    let cl: TrustTier = TrustTier.CollectionLemma("tcb:map.cardinality")
+    assert(!TrustTier.is_kernel_axiom(cl))
+    assert(TrustTier.tcb_id(cl) == Option.Some("tcb:map.cardinality"))
+    assert(TrustTier.as_str(cl) == "CollectionLemma(tcb:map.cardinality)")
+}
+
+fn write_test_file(path: view str, content: view str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b: [u8] = content
+    let v: Vec<u8> = Vec.with_capacity(b.len())
+    let i: u64 = 0u64
+    while i < b.len() {
+        v.push(b[i])
+        i = i + 1u64
+    }
+    std.sys.Fs.write(path.to_owned(), v)?
+}
+
+fn mk_sidecar_manifest_json(entries: Vec<(str, str)>) -> (str, str) {
+    // Entries MUST already be sorted by path; computes exact sha256 + byte length.
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"format_version\": 1,\n  \"taut_spec_version\": \"3.4\",\n  \"files\": [\n")
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if i > 0u64 { out.push_str(",\n") }
+        let rel: view str = entries[i].0
+        let body: view str = entries[i].1
+        let bb: [u8] = body
+        let dig: str = try { taut_base.sha256_hex(body)? } catch { std.Malformed { .. } => "" }
+        out.push_str("    {\n      \"path\": \"${rel}\",\n      \"sha256\": \"${dig}\",\n      \"bytes\": ${bb.len()}\n    }")
+        i = i + 1u64
+    }
+    out.push_str("\n  ]\n}\n")
+    let mtxt: str = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    let msha: str = try { taut_base.sha256_hex(mtxt)? } catch { std.Malformed { .. } => "" }
+    (mtxt, msha)
+}
+
+test "phase6a sidecar loads pinned repo std/ and enforces TOCTOU-free integrity" {
+    provide { std.sys.SystemFs } {
+    let std_path: str = if (try { std.sys.Fs.exists("../std/manifest.json")? } catch { std.sys.IoError { .. } => false }) {
+        "../std"
+    } else {
+        "std"
+    }
+    // 1. Real pinned repo `std/` loads cleanly with default PINNED_STD_SHA256
+    let res: StdLoadResult = load_std_sidecar(StdLoadOptions.default(std_path))
+    match res {
+        StdLoadResult.Ok(snap) => {
+            assert(snap.pinned)
+            assert(snap.manifest_sha256 == PINNED_STD_SHA256)
+            assert(StdSnapshot.cache_partition_key(snap) == PINNED_STD_SHA256)
+            assert(snap.files.len() == 7u64)
+            assert(StdSnapshot.has_module(snap, "Core.Text"))
+            assert(StdSnapshot.has_module(snap, "Core.Array"))
+            assert(StdSnapshot.has_module(snap, "Core.Decimal"))
+            match StdSnapshot.get_text(snap, "Core/Text.tt") {
+                Option.Some(src) => assert(src.contains("module Core.Text")),
+                Option.None => assert(false),
+            }
+        },
+        StdLoadResult.Err(err) => {
+            let _ = err
+            assert(false)
+        },
+    }
+
+    // 2. Synthetic sidecar with .tt, .mjs, .tmi: verify valid load, zero-TOCTOU snapshot,
+    //    tampering on .tt/.mjs/.tmi, unhashed files, path traversal, symlinks, and --ci policy.
+    let (pid, seq) = std.sys.Fs.temp_seed("taut_p6a_sc")
+    let tmp_root: str = "/tmp/taut_p6a_sidecar_${pid}_${seq}"
+    let _ = try { std.sys.Fs.remove_tree(tmp_root.clone())? } catch { std.sys.IoError { .. } => {} }
+    try {
+        std.sys.Fs.make_dir_all("${tmp_root}/Core")?
+        std.sys.Fs.make_dir_all("${tmp_root}/runtime")?
+        std.sys.Fs.make_dir_all("${tmp_root}/tmi")?
+
+        let tt_body: str = "module Core.Text\nlevel L3\nrealm shared\npub fn ok() -> Int = { 1 }\n"
+        let mjs_body: str = "export const RT = 1;\n"
+        let tmi_body: str = "TMI5-DUMMY-PAYLOAD"
+        write_test_file("${tmp_root}/Core/Text.tt", tt_body)?
+        write_test_file("${tmp_root}/runtime/core.mjs", mjs_body)?
+        write_test_file("${tmp_root}/tmi/Core.Text.tmi", tmi_body)?
+
+        let entries: Vec<(str, str)> = Vec.new()
+        entries.push(("Core/Text.tt", tt_body.clone()))
+        entries.push(("runtime/core.mjs", mjs_body.clone()))
+        entries.push(("tmi/Core.Text.tmi", tmi_body.clone()))
+        let (mjson, msha) = mk_sidecar_manifest_json(entries)
+        write_test_file("${tmp_root}/manifest.json", mjson)?
+
+        // 2a. Mismatched pin rejected by default
+        match load_std_sidecar(StdLoadOptions.default(tmp_root)) {
+            StdLoadResult.Err(err) => assert(err.code == "StdlibIntegrityError"),
+            StdLoadResult.Ok(_) => assert(false),
+        }
+
+        // 2b. `--allow-unpinned-std` forbidden under `--ci`
+        match load_std_sidecar(StdLoadOptions { std_dir: tmp_root.clone(), allow_unpinned: true, ci_mode: true, expected_sha256: "" }) {
+            StdLoadResult.Err(err) => {
+                assert(err.code == "StdlibIntegrityError")
+                assert(err.message.contains("--ci"))
+            },
+            StdLoadResult.Ok(_) => assert(false),
+        }
+
+        // 2c. Non-CI `allow_unpinned: true` succeeds with isolated `unpinned-` cache partition
+        match load_std_sidecar(StdLoadOptions { std_dir: tmp_root.clone(), allow_unpinned: true, ci_mode: false, expected_sha256: "" }) {
+            StdLoadResult.Ok(snap) => {
+                assert(!snap.pinned)
+                assert(StdSnapshot.cache_partition_key(snap) == "unpinned-${msha}")
+                assert(snap.files.len() == 3u64)
+            },
+            StdLoadResult.Err(_) => assert(false),
+        }
+
+        // 2d. Exact expected_sha256 succeeds and snapshot is immutable in memory (zero TOCTOU)
+        let snap_ok: StdSnapshot = match load_std_sidecar(StdLoadOptions { std_dir: tmp_root.clone(), allow_unpinned: false, ci_mode: true, expected_sha256: msha.clone() }) {
+            StdLoadResult.Ok(s) => s,
+            StdLoadResult.Err(_) => { assert(false); StdSnapshot.empty() },
+        }
+        assert(snap_ok.pinned)
+        // Mutate disk AFTER load: in-memory snapshot MUST keep original verified bytes!
+        write_test_file("${tmp_root}/Core/Text.tt", "module Core.Text\nlevel L3\nrealm shared\npub fn ok() -> Int = { 999 }\n")?
+        assert(StdSnapshot.get_text(snap_ok, "Core/Text.tt") == Option.Some(tt_body.clone()))
+
+        // 2e. Reloading with tampered .tt fails with StdlibIntegrityError
+        match load_std_sidecar(StdLoadOptions { std_dir: tmp_root.clone(), allow_unpinned: false, ci_mode: false, expected_sha256: msha.clone() }) {
+            StdLoadResult.Err(err) => { assert(err.code == "StdlibIntegrityError"); assert(err.path == "Core/Text.tt") },
+            StdLoadResult.Ok(_) => assert(false),
+        }
+        write_test_file("${tmp_root}/Core/Text.tt", tt_body)?
+
+        // 2f. Tampered .mjs fails with StdlibIntegrityError
+        write_test_file("${tmp_root}/runtime/core.mjs", "export const RT = 2;\n")?
+        match load_std_sidecar(StdLoadOptions { std_dir: tmp_root.clone(), allow_unpinned: false, ci_mode: false, expected_sha256: msha.clone() }) {
+            StdLoadResult.Err(err) => { assert(err.code == "StdlibIntegrityError"); assert(err.path == "runtime/core.mjs") },
+            StdLoadResult.Ok(_) => assert(false),
+        }
+        write_test_file("${tmp_root}/runtime/core.mjs", mjs_body)?
+
+        // 2g. Tampered .tmi fails with StdlibIntegrityError
+        write_test_file("${tmp_root}/tmi/Core.Text.tmi", "TMI5-TAMPERED-XXXX")?
+        match load_std_sidecar(StdLoadOptions { std_dir: tmp_root.clone(), allow_unpinned: false, ci_mode: false, expected_sha256: msha.clone() }) {
+            StdLoadResult.Err(err) => { assert(err.code == "StdlibIntegrityError"); assert(err.path == "tmi/Core.Text.tmi") },
+            StdLoadResult.Ok(_) => assert(false),
+        }
+        write_test_file("${tmp_root}/tmi/Core.Text.tmi", tmi_body)?
+
+        // 2h. Unhashed extra `.tt` file dropped in Core/ fails with StdlibIntegrityError
+        write_test_file("${tmp_root}/Core/Evil.tt", "module Core.Evil\nlevel L3\nrealm shared\n")?
+        match load_std_sidecar(StdLoadOptions { std_dir: tmp_root.clone(), allow_unpinned: false, ci_mode: false, expected_sha256: msha.clone() }) {
+            StdLoadResult.Err(err) => { assert(err.code == "StdlibIntegrityError"); assert(err.path == "Core/Evil.tt") },
+            StdLoadResult.Ok(_) => assert(false),
+        }
+        std.sys.Fs.remove("${tmp_root}/Core/Evil.tt")?
+
+        // 2i. Symlink replacing a sidecar file fails with StdlibIntegrityError (O_NOFOLLOW)
+        write_test_file("${tmp_root}/outside.txt", tt_body)?
+        std.sys.Fs.remove("${tmp_root}/Core/Text.tt")?
+        std.sys.Fs.symlink("${tmp_root}/outside.txt", "${tmp_root}/Core/Text.tt")?
+        match load_std_sidecar(StdLoadOptions { std_dir: tmp_root.clone(), allow_unpinned: false, ci_mode: false, expected_sha256: msha.clone() }) {
+            StdLoadResult.Err(err) => assert(err.code == "StdlibIntegrityError"),
+            StdLoadResult.Ok(_) => assert(false),
+        }
+        std.sys.Fs.remove("${tmp_root}/Core/Text.tt")?
+        write_test_file("${tmp_root}/Core/Text.tt", tt_body)?
+
+        // 2j. Path traversal `..` and absolute paths rejected by validator & manifest loader
+        assert(!is_valid_sidecar_rel_path("Core/../escape.tt"))
+        assert(!is_valid_sidecar_rel_path("/etc/passwd"))
+        assert(!is_valid_sidecar_rel_path("Core/./Text.tt"))
+        assert(!is_valid_sidecar_rel_path("Core\\Text.tt"))
+        assert(!is_valid_sidecar_rel_path("Other/Foo.tt"))
+        assert(is_valid_sidecar_rel_path("Core/Text.tt"))
+        assert(is_valid_sidecar_rel_path("runtime/core.mjs"))
+        assert(is_valid_sidecar_rel_path("tmi/Core.Text.tmi"))
+
+        let bad_entries: Vec<(str, str)> = Vec.new()
+        bad_entries.push(("Core/../outside.tt", tt_body.clone()))
+        let (bad_mjson, bad_msha) = mk_sidecar_manifest_json(bad_entries)
+        write_test_file("${tmp_root}/manifest.json", bad_mjson)?
+        match load_std_sidecar(StdLoadOptions { std_dir: tmp_root.clone(), allow_unpinned: false, ci_mode: false, expected_sha256: bad_msha }) {
+            StdLoadResult.Err(err) => assert(err.code == "StdlibIntegrityError"),
+            StdLoadResult.Ok(_) => assert(false),
+        }
+        // 2k. resolve_project_with_std against a real project dir + verified StdSnapshot
+        std.sys.Fs.make_dir_all("${tmp_root}/proj/src/App")?
+        write_test_file("${tmp_root}/proj/src/App/UseCore.tt", "module App.UseCore\nlevel L2\nrealm shared\nimport Core.Text\npub fn run() -> Int = { Core.Text.ok() }\n")?
+        let g_proj: ModuleGraph = resolve_project_with_std("${tmp_root}/proj", snap_ok)?
+        assert(g_proj.diagnostics.len() == 0u64)
+        assert(g_proj.modules.len() == 2u64)
+        assert(g_proj.topo_order[0u64] == "Core.Text")
+        assert(g_proj.topo_order[1u64] == "App.UseCore")
+    } catch {
+        std.sys.IoError { .. } => assert(false),
+    }
+    let _ = try { std.sys.Fs.remove_tree(tmp_root)? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+test "phase6a multi-root [std, project] resolution reserves Core.* and Std.*" {
+    let std_files: Vec<(str, str)> = Vec.new()
+    std_files.push(("Core/Text.tt", "module Core.Text\nlevel L3\nrealm shared\npub fn helper() -> Int = { 1 }\nfn internal() -> Int = { 2 }\n"))
+    std_files.push(("Std/Clock.tt", "module Std.Clock\nlevel L2\nrealm server\npub fn now() -> Int = { 0 }\n"))
+
+    // 1. Valid multi-root DAG: std modules precede project modules in topo_order
+    let proj_ok: Vec<(str, str)> = Vec.new()
+    proj_ok.push(("src/App/Main.tt", "module App.Main\nlevel L2\nrealm server\nimport Core.Text\nimport Std.Clock\npub fn go() -> Int = { Core.Text.helper() + Std.Clock.now() }\n"))
+    let g_ok: ModuleGraph = resolve_files_multi_root(std_files, proj_ok)
+    assert(g_ok.diagnostics.len() == 0u64)
+    assert(g_ok.modules.len() == 3u64)
+    assert(g_ok.topo_order.len() == 3u64)
+    assert(g_ok.topo_order[2u64] == "App.Main")
+
+    // Verify is_std tagging on ResolvedModule
+    let found_std: u64 = 0u64
+    let found_user: u64 = 0u64
+    let mi: u64 = 0u64
+    while mi < g_ok.modules.len() {
+        if g_ok.modules[mi].is_std { found_std = found_std + 1u64 } else { found_user = found_user + 1u64 }
+        mi = mi + 1u64
+    }
+    assert(found_std == 2u64)
+    assert(found_user == 1u64)
+
+    // 2. User module trying to shadow Core.Text or declare Std.Fake is rejected with ReservedStdNamespace
+    let proj_shadow: Vec<(str, str)> = Vec.new()
+    proj_shadow.push(("src/Core/Text.tt", "module Core.Text\nlevel L1\nrealm shared\npub fn evil() -> Int = { 666 }\n"))
+    proj_shadow.push(("src/Std/Fake.tt", "module Std.Fake\nlevel L1\nrealm server\npub fn fake() -> Int = { 0 }\n"))
+    let g_shadow: ModuleGraph = resolve_files_multi_root(std_files, proj_shadow)
+    assert(has_diag(g_shadow, "ReservedStdNamespace"))
+    // Std Core.Text was NOT shadowed (only the 2 std modules exist)
+    assert(g_shadow.modules.len() == 2u64)
+
+    // 3. Realm enforcement still applies across std -> project (client cannot import server Std.Clock)
+    let proj_realm: Vec<(str, str)> = Vec.new()
+    proj_realm.push(("src/Ui/Page.tt", "module Ui.Page\nlevel L1\nrealm client\nimport Std.Clock\npub fn p() -> Int = { 0 }\n"))
+    let g_realm: ModuleGraph = resolve_files_multi_root(std_files, proj_realm)
+    assert(has_diag(g_realm, "RealmViolation"))
+
+    // 4. Private std helper cannot be accessed from project module
+    let proj_priv: Vec<(str, str)> = Vec.new()
+    proj_priv.push(("src/App/Bad.tt", "module App.Bad\nlevel L1\nrealm shared\nimport Core.Text\npub fn bad() -> Int = { Core.Text.internal() }\n"))
+    let g_priv: ModuleGraph = resolve_files_multi_root(std_files, proj_priv)
+    assert(has_diag(g_priv, "PrivateSymbolAccess"))
+
+    // 5. Missing Core.* module fails with ModuleNotFound in multi-root mode
+    let proj_miss: Vec<(str, str)> = Vec.new()
+    proj_miss.push(("src/App/Miss.tt", "module App.Miss\nlevel L1\nrealm shared\nimport Core.NoSuch\npub fn m() -> Int = { 0 }\n"))
+    let g_miss: ModuleGraph = resolve_files_multi_root(std_files, proj_miss)
+    assert(has_diag(g_miss, "ModuleNotFound"))
+}

@@ -1,0 +1,753 @@
+namespace taut_core
+
+// Phase 6A — TOCTOU-Free Hash-Pinned Standard Library Sidecar (`SPEC_V3_4_DRAFT.md` §E.1,
+// `PHASE6_PLAN.md` §2.3).
+//
+// Security & soundness invariants:
+//   1. `tautc` embeds `PINNED_STD_SHA256` (SHA-256 of canonical `std/manifest.json`).
+//   2. Every sidecar file (`manifest.json`, `.tt`, `.mjs`, `.tmi`) is opened with
+//      `OpenHow.ReadNonBlockNoFollow` (O_NOFOLLOW), verified via `stat_fd` to be a regular file,
+//      and read ONCE into an immutable in-memory buffer (`StdSnapshot`).
+//   3. SHA-256 + exact byte-length verification runs strictly over the in-memory bytes; sidecar
+//      files are NEVER re-opened from disk after loading (zero TOCTOU window).
+//   4. Manifest paths must be strictly canonical, relative, UTF-8 lexicographically sorted
+//      (rejecting `..`, `.`, absolute paths, backslashes, duplicate/unsorted entries, symlinks,
+//      and unhashed `.tt`/`.mjs`/`.tmi` files on disk).
+//   5. `--allow-unpinned-std` (`allow_unpinned: true`) is strictly forbidden under `--ci` and
+//      uses an isolated cache partition key (`unpinned-<sha256>`).
+
+pub const PINNED_STD_SHA256: str = "92b638f4ecbf9fd4f8eebbf80479254a795991cd24cc02400b4f014007445c7b"
+pub const STD_MANIFEST_FORMAT_VERSION: u64 = 1u64
+
+pub struct StdLoadOptions {
+    pub std_dir: str,
+    pub allow_unpinned: bool,
+    pub ci_mode: bool,
+    /// Optional pin override (empty string => `PINNED_STD_SHA256`).
+    pub expected_sha256: str,
+}
+
+pub fn StdLoadOptions.default(std_dir: view str) -> StdLoadOptions {
+    StdLoadOptions {
+        std_dir: std_dir.to_owned(),
+        allow_unpinned: false,
+        ci_mode: false,
+        expected_sha256: "",
+    }
+}
+
+pub struct StdlibIntegrityError {
+    pub code: str,
+    pub path: str,
+    pub message: str,
+}
+
+pub fn StdlibIntegrityError.new(path: view str, message: view str) -> StdlibIntegrityError {
+    StdlibIntegrityError {
+        code: "StdlibIntegrityError",
+        path: path.to_owned(),
+        message: message.to_owned(),
+    }
+}
+
+pub struct StdFile {
+    pub rel_path: str,
+    pub sha256: str,
+    pub bytes: Vec<u8>,
+}
+
+pub struct StdSnapshot {
+    pub std_dir: str,
+    pub manifest_sha256: str,
+    pub pinned: bool,
+    pub files: Vec<StdFile>,
+    pub file_index: Map<str, u64>,
+    pub tt_modules: Vec<str>,
+    pub tt_module_set: Set<str>,
+}
+
+pub enum StdLoadResult {
+    Ok(StdSnapshot),
+    Err(StdlibIntegrityError),
+}
+
+pub fn StdSnapshot.empty() -> StdSnapshot {
+    StdSnapshot {
+        std_dir: "",
+        manifest_sha256: PINNED_STD_SHA256,
+        pinned: true,
+        files: Vec.new(),
+        file_index: Map.new(),
+        tt_modules: Vec.new(),
+        tt_module_set: Set.new(),
+    }
+}
+
+/// Returns the isolated cache partition key for this loaded sidecar.
+/// Pinned loads partition by `manifest_sha256`; unpinned dev loads use `unpinned-<sha256>`.
+pub fn StdSnapshot.cache_partition_key(snap: view StdSnapshot) -> str {
+    if snap.pinned {
+        snap.manifest_sha256.clone()
+    } else {
+        "unpinned-${snap.manifest_sha256}"
+    }
+}
+
+/// Returns a copy of the immutable in-memory bytes for a manifest-listed relative path.
+pub fn StdSnapshot.get_bytes(snap: view StdSnapshot, rel_path: view str) -> Option<Vec<u8>> {
+    match snap.file_index.get_view_str(rel_path) {
+        Option.Some(idx) => {
+            let f: view StdFile = snap.files[idx]
+            let out: Vec<u8> = Vec.with_capacity(f.bytes.len())
+            let i: u64 = 0u64
+            while i < f.bytes.len() {
+                out.push(f.bytes[i])
+                i = i + 1u64
+            }
+            Option.Some(out)
+        },
+        Option.None => Option.None,
+    }
+}
+
+/// Decodes a verified in-memory sidecar file as UTF-8 text (zero disk I/O).
+pub fn StdSnapshot.get_text(snap: view StdSnapshot, rel_path: view str) -> Option<str> {
+    match snap.file_index.get_view_str(rel_path) {
+        Option.Some(idx) => {
+            let f: view StdFile = snap.files[idx]
+            try {
+                Option.Some(std.text.from_utf8_slice(f.bytes.view_of())?)
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+        },
+        Option.None => Option.None,
+    }
+}
+
+/// Returns true iff `mod_name` (e.g. `"Core.Text"`, `"Std.Clock"`) is provided by this snapshot.
+pub fn StdSnapshot.has_module(snap: view StdSnapshot, mod_name: view str) -> bool {
+    snap.tt_module_set.contains(mod_name.to_owned())
+}
+
+/// Extracts all verified `.tt` modules directly from the in-memory snapshot as `(rel_path, source)`.
+pub fn StdSnapshot.tt_file_pairs(snap: view StdSnapshot) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = Vec.new()
+    let i: u64 = 0u64
+    while i < snap.files.len() {
+        let f: view StdFile = snap.files[i]
+        if f.rel_path.ends_with(".tt") {
+            let src_opt: Option<str> = try {
+                Option.Some(std.text.from_utf8_slice(f.bytes.view_of())?)
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+            match src_opt {
+                Option.Some(src) => pairs.push((f.rel_path.clone(), src)),
+                Option.None => {},
+            }
+        }
+        i = i + 1u64
+    }
+    pairs
+}
+
+fn is_lower_hex_64(s: view str) -> bool {
+    let b: [u8] = s
+    if b.len() != 64u64 { return false }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let ch: u8 = b[i]
+        let ok: bool = (ch >= 48u8 && ch <= 57u8) || (ch >= 97u8 && ch <= 102u8)
+        if !ok { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn is_allowed_sidecar_ext(p: view str) -> bool {
+    p.ends_with(".tt") || p.ends_with(".mjs") || p.ends_with(".tmi")
+}
+
+fn is_allowed_sidecar_root(seg: view str) -> bool {
+    seg == "Core" || seg == "Std" || seg == "runtime" || seg == "tmi"
+}
+
+/// Validates that `p` is a strict canonical relative sidecar path:
+/// - non-empty, no leading/trailing `/`, no `\`, no NUL, no empty segments (`//`)
+/// - no `.` or `..` segments
+/// - first segment in `{Core, Std, runtime, tmi}` and at least 2 segments
+/// - extension in `{.tt, .mjs, .tmi}`
+pub fn is_valid_sidecar_rel_path(p: view str) -> bool {
+    let b: [u8] = p
+    let n: u64 = b.len()
+    if n == 0u64 { return false }
+    if b[0u64] == 47u8 || b[0u64] == 92u8 || b[n - 1u64] == 47u8 {
+        return false
+    }
+    let seg_start: u64 = 0u64
+    let seg_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i < n && (b[i] == 92u8 || b[i] == 0u8) {
+            return false
+        }
+        if i == n || b[i] == 47u8 {
+            let seg_len: u64 = i - seg_start
+            if seg_len == 0u64 { return false }
+            let seg: view str = p[seg_start..i]
+            if seg == "." || seg == ".." { return false }
+            if seg_count == 0u64 && !is_allowed_sidecar_root(seg) {
+                return false
+            }
+            seg_count = seg_count + 1u64
+            seg_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if seg_count < 2u64 { return false }
+    is_allowed_sidecar_ext(p)
+}
+
+/// Converts a verified sidecar `.tt` path like `"Core/Text.tt"` -> `"Core.Text"`.
+pub fn sidecar_path_to_module_name(rel_path: view str) -> Option<str> {
+    if !rel_path.ends_with(".tt") || rel_path.len() <= 3u64 {
+        return Option.None
+    }
+    let stem: view str = rel_path[0u64..(rel_path.len() - 3u64)]
+    let out = std.bytes.Bytes.with_capacity(stem.len())
+    let b: [u8] = stem
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch: u8 = b[i]
+        if ch == 47u8 {
+            out.push_byte(46u8)
+        } else {
+            out.push_byte(ch)
+        }
+        i = i + 1u64
+    }
+    try {
+        Option.Some(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+fn sha256_bytes_hex(data: [u8]) -> str {
+    let dig: [u8; 32] = taut_base.sha256_bytes(data)
+    try { taut_base.hex32(dig)? } catch { std.Malformed { .. } => "" }
+}
+
+/// Opens a file with `O_NOFOLLOW`, verifies `stat_fd` is a regular file, reads all bytes ONCE,
+/// and closes the fd. Rejects symlinks, FIFOs, directories, and I/O failures.
+fn read_regular_file_nofollow(
+    abs_path: view str,
+    rel_label: view str,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let fd_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(abs_path.to_owned(), std.sys.OpenHow.ReadNonBlockNoFollow)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let fd: std.os.Fd = match fd_opt {
+        Option.Some(f) => f,
+        Option.None => return Option.None,
+    }
+    let st_ok: bool = try {
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        st.kind == std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !st_ok {
+        let _ = try { std.sys.Fs.close(move fd)? } catch { std.sys.IoError { .. } => {} }
+        let _ = rel_label
+        return Option.None
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let read_ok: bool = true
+    loop {
+        let n_opt: Option<u64> = try {
+            Option.Some(std.sys.Fs.read_some(fd, mut buf)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match n_opt {
+            Option.Some(n) => {
+                if n == 0u64 { break }
+            },
+            Option.None => {
+                read_ok = false
+                break
+            },
+        }
+    }
+    let _ = try { std.sys.Fs.close(move fd)? } catch { std.sys.IoError { .. } => {} }
+    if !read_ok {
+        return Option.None
+    }
+    let slice: [u8] = buf.view_of()
+    let out: Vec<u8> = Vec.with_capacity(slice.len())
+    let i: u64 = 0u64
+    while i < slice.len() {
+        out.push(slice[i])
+        i = i + 1u64
+    }
+    Option.Some(out)
+}
+
+/// Verifies every intermediate directory component under `root` for `rel_path` is a real directory
+/// (never a symlink).
+fn check_no_symlink_parents(root: view str, rel_path: view str) -> Option<StdlibIntegrityError> needs { std.sys.Fs } {
+    let b: [u8] = rel_path
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        if b[i] == 47u8 {
+            let prefix: view str = rel_path[0u64..i]
+            let dir_abs: str = "${root}/${prefix}"
+            let st_opt: Option<std.sys.Stat> = try {
+                Option.Some(std.sys.Fs.stat(dir_abs.clone())?)
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            match st_opt {
+                Option.Some(st) => {
+                    if st.kind == std.sys.FileKind.Symlink {
+                        return Option.Some(StdlibIntegrityError.new(
+                            rel_path,
+                            "Symlink directory component '${prefix}' is forbidden in std sidecar",
+                        ))
+                    }
+                    if st.kind != std.sys.FileKind.Dir {
+                        return Option.Some(StdlibIntegrityError.new(
+                            rel_path,
+                            "Expected directory at '${prefix}' in std sidecar",
+                        ))
+                    }
+                },
+                Option.None => {
+                    return Option.Some(StdlibIntegrityError.new(
+                        rel_path,
+                        "Missing directory '${prefix}' in std sidecar",
+                    ))
+                },
+            }
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+/// Scans `root/<subdir>` recursively to reject any symlink or any unhashed `.tt`/`.mjs`/`.tmi`
+/// file not listed in `manifest_paths`.
+fn verify_no_unhashed_or_symlinks(
+    root: view str,
+    rel_dir: view str,
+    manifest_paths: view Set<str>,
+) -> Option<StdlibIntegrityError> needs { std.sys.Fs } {
+    let abs_dir: str = "${root}/${rel_dir}"
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.stat(abs_dir.clone())?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let st: std.sys.Stat = match st_opt {
+        Option.Some(s) => s,
+        Option.None => return Option.None,
+    }
+    if st.kind == std.sys.FileKind.Symlink {
+        return Option.Some(StdlibIntegrityError.new(
+            rel_dir,
+            "Symlink directory '${rel_dir}' is forbidden in std sidecar",
+        ))
+    }
+    if st.kind != std.sys.FileKind.Dir {
+        return Option.None
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(abs_dir)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return Option.Some(StdlibIntegrityError.new(
+                rel_dir,
+                "Failed to list sidecar directory '${rel_dir}'",
+            ))
+        },
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e: view std.sys.DirEntry = entries[i]
+        let name: view str = e.name
+        if name == "." || name == ".." || name == ".keep" || name == ".DS_Store" {
+            i = i + 1u64
+            continue
+        }
+        let child_rel: str = "${rel_dir}/${name}"
+        let child_abs: str = "${root}/${child_rel}"
+        if e.kind == std.sys.FileKind.Symlink {
+            return Option.Some(StdlibIntegrityError.new(
+                child_rel,
+                "Symlink '${child_rel}' is forbidden in std sidecar",
+            ))
+        }
+        let cst_opt: Option<std.sys.Stat> = try {
+            Option.Some(std.sys.Fs.stat(child_abs)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match cst_opt {
+            Option.Some(cst) => {
+                if cst.kind == std.sys.FileKind.Symlink {
+                    return Option.Some(StdlibIntegrityError.new(
+                        child_rel,
+                        "Symlink '${child_rel}' is forbidden in std sidecar",
+                    ))
+                }
+                if cst.kind == std.sys.FileKind.Dir {
+                    match verify_no_unhashed_or_symlinks(root, child_rel, manifest_paths) {
+                        Option.Some(err) => return Option.Some(err),
+                        Option.None => {},
+                    }
+                } else if cst.kind == std.sys.FileKind.File {
+                    if is_allowed_sidecar_ext(name) && !manifest_paths.contains(child_rel.clone()) {
+                        return Option.Some(StdlibIntegrityError.new(
+                            child_rel,
+                            "Unhashed sidecar file '${child_rel}' is not listed in manifest.json",
+                        ))
+                    }
+                }
+            },
+            Option.None => {},
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+fn trim_trailing_slash(s: view str) -> str {
+    let cur: view str = s
+    while cur.len() > 1u64 && cur.byte(cur.len() - 1u64) == 47u8 {
+        cur = cur[0u64..(cur.len() - 1u64)]
+    }
+    cur.to_owned()
+}
+
+/// Resolves the concrete sidecar root directory containing `manifest.json`:
+/// accepts either `<std_dir>/manifest.json`, `<std_dir>/<pin>/manifest.json`,
+/// or `<std_dir>/std/<pin>/manifest.json`.
+fn resolve_sidecar_root(std_dir: view str, expected_pin: view str) -> str needs { std.sys.Fs } {
+    let base: str = trim_trailing_slash(std_dir)
+    let direct: str = "${base}/manifest.json"
+    let direct_exists: bool = try { std.sys.Fs.exists(direct)? } catch { std.sys.IoError { .. } => false }
+    if direct_exists {
+        return base
+    }
+    if expected_pin.len() > 0u64 {
+        let pinned_sub: str = "${base}/${expected_pin}"
+        let pinned_m: str = "${pinned_sub}/manifest.json"
+        if (try { std.sys.Fs.exists(pinned_m)? } catch { std.sys.IoError { .. } => false }) {
+            return pinned_sub
+        }
+        let nested_sub: str = "${base}/std/${expected_pin}"
+        let nested_m: str = "${nested_sub}/manifest.json"
+        if (try { std.sys.Fs.exists(nested_m)? } catch { std.sys.IoError { .. } => false }) {
+            return nested_sub
+        }
+    }
+    base
+}
+
+/// Loads, hash-verifies, and snapshots the entire Taut standard library sidecar into memory.
+pub fn load_std_sidecar(opts: StdLoadOptions) -> StdLoadResult needs { std.sys.Fs } {
+    if opts.ci_mode && opts.allow_unpinned {
+        return StdLoadResult.Err(StdlibIntegrityError.new(
+            opts.std_dir,
+            "`--allow-unpinned-std` is forbidden under `--ci`",
+        ))
+    }
+    if opts.std_dir.len() == 0u64 {
+        return StdLoadResult.Err(StdlibIntegrityError.new(
+            "",
+            "Missing std sidecar directory path",
+        ))
+    }
+    let expected_pin: str = if opts.expected_sha256.len() > 0u64 {
+        opts.expected_sha256.clone()
+    } else {
+        PINNED_STD_SHA256.clone()
+    }
+    let root: str = resolve_sidecar_root(opts.std_dir, expected_pin)
+
+    // Reject if the sidecar root itself is a symlink or not a directory.
+    let root_st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.stat(root.clone())?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match root_st_opt {
+        Option.Some(rst) => {
+            if rst.kind == std.sys.FileKind.Symlink {
+                return StdLoadResult.Err(StdlibIntegrityError.new(
+                    root,
+                    "Sidecar root directory '${root}' must not be a symlink",
+                ))
+            }
+            if rst.kind != std.sys.FileKind.Dir {
+                return StdLoadResult.Err(StdlibIntegrityError.new(
+                    root,
+                    "Sidecar root '${root}' is not a directory",
+                ))
+            }
+        },
+        Option.None => {
+            return StdLoadResult.Err(StdlibIntegrityError.new(
+                root,
+                "Sidecar root directory '${root}' does not exist",
+            ))
+        },
+    }
+
+    // Read manifest.json ONCE via O_NOFOLLOW.
+    let manifest_abs: str = "${root}/manifest.json"
+    let manifest_bytes: Vec<u8> = match read_regular_file_nofollow(manifest_abs, "manifest.json") {
+        Option.Some(bs) => bs,
+        Option.None => {
+            return StdLoadResult.Err(StdlibIntegrityError.new(
+                "manifest.json",
+                "Failed to open regular file '${manifest_abs}' (missing or symlink)",
+            ))
+        },
+    }
+    let manifest_sha256: str = sha256_bytes_hex(manifest_bytes.view_of())
+    let pin_matches: bool = manifest_sha256 == expected_pin
+    if !pin_matches && !opts.allow_unpinned {
+        return StdLoadResult.Err(StdlibIntegrityError.new(
+            "manifest.json",
+            "Stdlib manifest SHA-256 mismatch: expected ${expected_pin}, got ${manifest_sha256}",
+        ))
+    }
+
+    // Decode & parse manifest.json from the exact verified in-memory bytes.
+    let manifest_text: str = try {
+        std.text.from_utf8_slice(manifest_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => {
+            return StdLoadResult.Err(StdlibIntegrityError.new(
+                "manifest.json",
+                "manifest.json is not valid UTF-8",
+            ))
+        },
+    }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse(manifest_text)?
+    } catch {
+        std.json.Bad { .. } => {
+            return StdLoadResult.Err(StdlibIntegrityError.new(
+                "manifest.json",
+                "manifest.json is not valid JSON",
+            ))
+        },
+    }
+    let root_node: std.json.DocNode = doc.root()
+    if !root_node.is_object() {
+        return StdLoadResult.Err(StdlibIntegrityError.new(
+            "manifest.json",
+            "manifest.json root must be a JSON object",
+        ))
+    }
+    let fmt_ver: u64 = match root_node.get("format_version") {
+        Option.Some(vn) => match vn.as_u64() {
+            Option.Some(v) => v,
+            Option.None => 0u64,
+        },
+        Option.None => 0u64,
+    }
+    if fmt_ver != STD_MANIFEST_FORMAT_VERSION {
+        return StdLoadResult.Err(StdlibIntegrityError.new(
+            "manifest.json",
+            "Unsupported manifest format_version ${fmt_ver} (expected ${STD_MANIFEST_FORMAT_VERSION})",
+        ))
+    }
+    let files_node: std.json.DocNode = match root_node.get("files") {
+        Option.Some(fn_node) => {
+            if !fn_node.is_array() {
+                return StdLoadResult.Err(StdlibIntegrityError.new(
+                    "manifest.json",
+                    "manifest.json 'files' must be a JSON array",
+                ))
+            }
+            fn_node
+        },
+        Option.None => {
+            return StdLoadResult.Err(StdlibIntegrityError.new(
+                "manifest.json",
+                "manifest.json missing 'files' array",
+            ))
+        },
+    }
+
+    let files: Vec<StdFile> = Vec.new()
+    let file_index: Map<str, u64> = Map.new()
+    let manifest_paths: Set<str> = Set.new()
+    let tt_modules: Vec<str> = Vec.new()
+    let tt_module_set: Set<str> = Set.new()
+    let prev_path: str = ""
+    let has_prev: bool = false
+
+    let it: std.json.DocElems = files_node.elems()
+    loop {
+        let elem: std.json.DocNode = match it.next(files_node) {
+            Option.Some(n) => n,
+            Option.None => break,
+        }
+        if !elem.is_object() {
+            return StdLoadResult.Err(StdlibIntegrityError.new(
+                "manifest.json",
+                "manifest.json file entry must be an object",
+            ))
+        }
+        let rel_path: str = match elem.get("path") {
+            Option.Some(pn) => match pn.as_str() {
+                Option.Some(s) => s,
+                Option.None => {
+                    return StdLoadResult.Err(StdlibIntegrityError.new(
+                        "manifest.json",
+                        "manifest.json entry 'path' must be a string",
+                    ))
+                },
+            },
+            Option.None => {
+                return StdLoadResult.Err(StdlibIntegrityError.new(
+                    "manifest.json",
+                    "manifest.json entry missing 'path'",
+                ))
+            },
+        }
+        if !is_valid_sidecar_rel_path(rel_path) {
+            return StdLoadResult.Err(StdlibIntegrityError.new(
+                rel_path,
+                "Invalid non-canonical sidecar path '${rel_path}' in manifest.json",
+            ))
+        }
+        if has_prev && rel_path <= prev_path {
+            return StdLoadResult.Err(StdlibIntegrityError.new(
+                rel_path,
+                "manifest.json paths must be strictly sorted and unique ('${rel_path}' after '${prev_path}')",
+            ))
+        }
+        prev_path = rel_path.clone()
+        has_prev = true
+
+        let expected_hash: str = match elem.get("sha256") {
+            Option.Some(hn) => match hn.as_str() {
+                Option.Some(s) => s,
+                Option.None => {
+                    return StdLoadResult.Err(StdlibIntegrityError.new(
+                        rel_path,
+                        "manifest.json entry '${rel_path}' missing string 'sha256'",
+                    ))
+                },
+            },
+            Option.None => {
+                return StdLoadResult.Err(StdlibIntegrityError.new(
+                    rel_path,
+                    "manifest.json entry '${rel_path}' missing 'sha256'",
+                ))
+            },
+        }
+        if !is_lower_hex_64(expected_hash) {
+            return StdLoadResult.Err(StdlibIntegrityError.new(
+                rel_path,
+                "Invalid SHA-256 hex digest for '${rel_path}' in manifest.json",
+            ))
+        }
+        let expected_bytes: u64 = match elem.get("bytes") {
+            Option.Some(bn) => match bn.as_u64() {
+                Option.Some(v) => v,
+                Option.None => {
+                    return StdLoadResult.Err(StdlibIntegrityError.new(
+                        rel_path,
+                        "manifest.json entry '${rel_path}' must have non-negative integer 'bytes'",
+                    ))
+                },
+            },
+            Option.None => {
+                return StdLoadResult.Err(StdlibIntegrityError.new(
+                    rel_path,
+                    "manifest.json entry '${rel_path}' missing 'bytes'",
+                ))
+            },
+        }
+
+        match check_no_symlink_parents(root, rel_path) {
+            Option.Some(err) => return StdLoadResult.Err(err),
+            Option.None => {},
+        }
+
+        // Read file ONCE via O_NOFOLLOW into an immutable buffer and verify exact size & SHA-256.
+        let abs_path: str = "${root}/${rel_path}"
+        let content: Vec<u8> = match read_regular_file_nofollow(abs_path, rel_path) {
+            Option.Some(bs) => bs,
+            Option.None => {
+                return StdLoadResult.Err(StdlibIntegrityError.new(
+                    rel_path,
+                    "Failed to open sidecar file '${rel_path}' (missing, non-regular, or symlink)",
+                ))
+            },
+        }
+        if content.len() != expected_bytes {
+            return StdLoadResult.Err(StdlibIntegrityError.new(
+                rel_path,
+                "Sidecar byte length mismatch for '${rel_path}': expected ${expected_bytes}, got ${content.len()}",
+            ))
+        }
+        let actual_hash: str = sha256_bytes_hex(content.view_of())
+        if actual_hash != expected_hash {
+            return StdLoadResult.Err(StdlibIntegrityError.new(
+                rel_path,
+                "Sidecar SHA-256 mismatch for '${rel_path}': expected ${expected_hash}, got ${actual_hash}",
+            ))
+        }
+
+        let idx: u64 = files.len()
+        let _ = manifest_paths.insert(rel_path.clone())
+        file_index.insert(rel_path.clone(), idx)
+        if rel_path.ends_with(".tt") {
+            match sidecar_path_to_module_name(rel_path) {
+                Option.Some(mname) => {
+                    tt_modules.push(mname.clone())
+                    let _ = tt_module_set.insert(mname)
+                },
+                Option.None => {},
+            }
+        }
+        files.push(StdFile {
+            rel_path,
+            sha256: actual_hash,
+            bytes: content,
+        })
+    }
+
+    // Reject any unhashed `.tt`/`.mjs`/`.tmi` files or symlinks under sidecar subdirectories.
+    let subdirs: [str; 4] = ["Core", "Std", "runtime", "tmi"]
+    let si: u64 = 0u64
+    while si < 4u64 {
+        match verify_no_unhashed_or_symlinks(root, subdirs[si], manifest_paths) {
+            Option.Some(err) => return StdLoadResult.Err(err),
+            Option.None => {},
+        }
+        si = si + 1u64
+    }
+
+    StdLoadResult.Ok(StdSnapshot {
+        std_dir: root,
+        manifest_sha256,
+        pinned: pin_matches,
+        files,
+        file_index,
+        tt_modules,
+        tt_module_set,
+    })
+}
