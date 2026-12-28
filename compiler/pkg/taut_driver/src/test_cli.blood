@@ -1,0 +1,465 @@
+namespace taut_driver
+
+// Multi-root stdlib JS emission helper and std-aware `tautc test` runner.
+
+fn write_optional_sidecar_rt(
+    out_dir: view str,
+    rt_file: view str,
+    snap_opt: view Option<taut_core.StdSnapshot>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match snap_opt {
+        Option.Some(snap) => {
+            match taut_core.StdSnapshot.get_text(snap, "runtime/${rt_file}") {
+                Option.Some(txt) => {
+                    std.sys.Fs.write_atomic("${out_dir}/${rt_file}", std.bytes.of_str(txt).view_of())?
+                },
+                Option.None => {},
+            }
+        },
+        Option.None => {},
+    }
+}
+
+/// Writes all emitted JS/DTS/sourcemap files and ONLY the referenced runtime support files
+/// (including `_taut_services.mjs`, `_taut_stream.mjs`, `_taut_sql.mjs` from `std_snap_opt`
+/// strictly when imported by an emitted module — 0 B overhead when unused).
+pub fn write_emitted_js_bundle(
+    res: view taut_js.JsBuildResult,
+    out_dir: view str,
+    runtime_check_specs: bool,
+    emit_sourcemap: bool,
+    emit_pkg_json: bool,
+    manifest_pkg_name: view str,
+    std_snap_opt: view Option<taut_core.StdSnapshot>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${out_dir}/_internal")?
+    let rt_path: str = "${out_dir}/_runtime.mjs"
+    let rt_bytes_in: std.bytes.Bytes = taut_cache.resolve_runtime_js_bytes(std_snap_opt, runtime_check_specs)
+    std.sys.Fs.write_atomic(rt_path, rt_bytes_in.view_of())?
+    let need_async: bool = false
+    let need_ui_js: bool = false
+    let need_ui_dts: bool = false
+    let need_rpc_js: bool = false
+    let need_rpc_dts: bool = false
+    let need_services: bool = false
+    let need_stream: bool = false
+    let need_sql: bool = false
+    let fi: u64 = 0u64
+    while fi < res.files.len() {
+        let f: view taut_js.EmittedJsFile = res.files[fi]
+        let js_b: [u8] = f.js.view_of()
+        let ijs_b: [u8] = f.internal_js.view_of()
+        let dts_b: [u8] = f.dts.view_of()
+        if bytes_has_rt_specifier(js_b, "_taut_async.mjs") || bytes_has_rt_specifier(ijs_b, "_taut_async.mjs") {
+            need_async = true
+        }
+        if bytes_has_rt_specifier(js_b, "_taut_ui.mjs") || bytes_has_rt_specifier(ijs_b, "_taut_ui.mjs") {
+            need_ui_js = true
+            need_ui_dts = true
+        } else if bytes_has_rt_specifier(dts_b, "_taut_ui.mjs") || bytes_has_rt_specifier(dts_b, "_taut_ui.d.ts") || bytes_has_rt_specifier(dts_b, "_taut_ui.d.mts") {
+            need_ui_dts = true
+        }
+        if bytes_has_rt_specifier(js_b, "_taut_rpc.mjs") || bytes_has_rt_specifier(ijs_b, "_taut_rpc.mjs") {
+            need_rpc_js = true
+            need_rpc_dts = true
+        } else if bytes_has_rt_specifier(dts_b, "_taut_rpc.mjs") || bytes_has_rt_specifier(dts_b, "_taut_rpc.d.ts") || bytes_has_rt_specifier(dts_b, "_taut_rpc.d.mts") {
+            need_rpc_dts = true
+        }
+        if bytes_has_rt_specifier(js_b, "_taut_services.mjs") || bytes_has_rt_specifier(ijs_b, "_taut_services.mjs") {
+            need_services = true
+        }
+        if bytes_has_rt_specifier(js_b, "_taut_stream.mjs") || bytes_has_rt_specifier(ijs_b, "_taut_stream.mjs") {
+            need_stream = true
+        }
+        if bytes_has_rt_specifier(js_b, "_taut_sql.mjs") || bytes_has_rt_specifier(ijs_b, "_taut_sql.mjs") {
+            need_sql = true
+        }
+        std.sys.Fs.write_atomic("${out_dir}/${f.file_name}", f.js.view_of())?
+        std.sys.Fs.write_atomic("${out_dir}/${f.internal_file_name}", f.internal_js.view_of())?
+        std.sys.Fs.write_atomic("${out_dir}/${f.dts_file_name}", f.dts.view_of())?
+        std.sys.Fs.write_atomic("${out_dir}/${f.dmts_file_name}", f.dts.view_of())?
+        if emit_sourcemap {
+            std.sys.Fs.write_atomic("${out_dir}/${f.map_file_name}", f.source_map.view_of())?
+            std.sys.Fs.write_atomic("${out_dir}/${f.internal_map_file_name}", f.internal_source_map.view_of())?
+        }
+        fi = fi + 1u64
+    }
+    if need_async {
+        std.sys.Fs.write_atomic("${out_dir}/_taut_async.mjs", std.bytes.of_str(taut_cache.resolve_async_runtime_js(std_snap_opt)).view_of())?
+    }
+    if need_ui_js {
+        let ui_js: str = taut_cache.resolve_ui_runtime_js(std_snap_opt)
+        std.sys.Fs.write_atomic("${out_dir}/_taut_ui.mjs", std.bytes.of_str(ui_js).view_of())?
+    }
+    if need_ui_dts {
+        let ui_dts: str = taut_cache.resolve_ui_runtime_dts(std_snap_opt)
+        std.sys.Fs.write_atomic("${out_dir}/_taut_ui.d.ts", std.bytes.of_str(ui_dts).view_of())?
+        std.sys.Fs.write_atomic("${out_dir}/_taut_ui.d.mts", std.bytes.of_str(ui_dts).view_of())?
+    }
+    if need_rpc_js {
+        let rpc_js: str = taut_cache.resolve_rpc_runtime_js(std_snap_opt)
+        std.sys.Fs.write_atomic("${out_dir}/_taut_rpc.mjs", std.bytes.of_str(rpc_js).view_of())?
+    }
+    if need_rpc_dts {
+        let rpc_dts: str = taut_cache.resolve_rpc_runtime_dts(std_snap_opt)
+        std.sys.Fs.write_atomic("${out_dir}/_taut_rpc.d.ts", std.bytes.of_str(rpc_dts).view_of())?
+        std.sys.Fs.write_atomic("${out_dir}/_taut_rpc.d.mts", std.bytes.of_str(rpc_dts).view_of())?
+    }
+    if need_services {
+        write_optional_sidecar_rt(out_dir, "_taut_services.mjs", std_snap_opt)?
+    }
+    if need_stream {
+        write_optional_sidecar_rt(out_dir, "_taut_stream.mjs", std_snap_opt)?
+    }
+    if need_sql {
+        write_optional_sidecar_rt(out_dir, "_taut_sql.mjs", std_snap_opt)?
+    }
+    if !emit_sourcemap {
+        taut_cache.prune_stale_tautc_sourcemaps(out_dir)
+    }
+    if emit_pkg_json {
+        let sm_names: Vec<str> = Vec.with_capacity(res.files.len())
+        let smi: u64 = 0u64
+        while smi < res.files.len() {
+            sm_names.push(res.files[smi].module_name.clone())
+            smi = smi + 1u64
+        }
+        let pj_name: view str = if manifest_pkg_name.len() > 0u64 { manifest_pkg_name } else { "taut-app" }
+        let pj_bytes: std.bytes.Bytes = taut_cache.emit_package_json_bytes_ex(pj_name, sm_names, need_ui_js)
+        std.sys.Fs.write_atomic("${out_dir}/package.json", pj_bytes.view_of())?
+    }
+}
+
+fn test_extract_json_str(json: view str, key: view str) -> str {
+    let needle: str = "\"${key}\":\""
+    let pos_opt: Option<u64> = try { Option.Some(json.find(needle)?) } catch { std.NotFound { .. } => Option.None }
+    match pos_opt {
+        Option.Some(pos) => {
+            let start: u64 = pos + needle.len()
+            let b: [u8] = json
+            let i: u64 = start
+            let out = std.bytes.Bytes.new()
+            while i < b.len() {
+                let c: u8 = b[i]
+                if c == 92u8 && i + 1u64 < b.len() {
+                    let nx: u8 = b[i + 1u64]
+                    if nx == 110u8 { out.push_byte(10u8) }
+                    else if nx == 114u8 { out.push_byte(13u8) }
+                    else if nx == 116u8 { out.push_byte(9u8) }
+                    else { out.push_byte(nx) }
+                    i = i + 2u64
+                    continue
+                }
+                if c == 34u8 { break }
+                out.push_byte(c)
+                i = i + 1u64
+            }
+            try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+        },
+        Option.None => "",
+    }
+}
+
+fn test_outcome_ok(ok_run: bool, st_s: view str, json_out: view str) -> bool {
+    if !ok_run || st_s != "ok" {
+        return false
+    }
+    if json_out.contains("\"value\":{\"k\":\"Bool\",\"v\":false}") {
+        return false
+    }
+    true
+}
+
+/// Runs `test_*` functions and `test` / `simulate` declarations for a user project that imports
+/// verified stdlib `.tt` modules from `std_snap_opt`.
+pub fn run_project_tests_with_std(
+    root: view str,
+    user_paths: Vec<str>,
+    user_srcs: Vec<str>,
+    all_paths: Vec<str>,
+    all_srcs: Vec<str>,
+    sim_opts: view taut_audit.SimTestOptions,
+    std_snap_opt: view Option<taut_core.StdSnapshot>,
+) -> taut_audit.TestSuiteResult needs { std.sys.Host } fails { std.sys.IoError } {
+    let (tc, asts, path_to_ast) = taut_typecheck.check_files_reuse_asts(all_paths.clone(), all_srcs.clone())
+    if tc.env.diagnostics.len() > 0u64 {
+        return taut_audit.TestSuiteResult {
+            ok: false,
+            total: 0u32,
+            passed: 0u32,
+            failed: 0u32,
+            cache_hits: 0u32,
+            cache_misses: 0u32,
+            results: Vec.new(),
+            diagnostics: tc.env.diagnostics,
+        }
+    }
+
+    let results: Vec<taut_audit.TestCaseResult> = Vec.new()
+    let passed: u32 = 0u32
+    let failed: u32 = 0u32
+    let cache_misses: u32 = 0u32
+
+    let targets_mod: Vec<str> = Vec.new()
+    let targets_name: Vec<str> = Vec.new()
+    let targets_kind: Vec<str> = Vec.new()
+
+    // Inspect ONLY user modules (never run tests inside stdlib modules).
+    let ui: u64 = 0u64
+    while ui < user_paths.len() {
+        let norm_p: str = taut_core.normalize_rel_path(user_paths[ui])
+        let aidx_opt: Option<u64> = match path_to_ast.get_view(norm_p) {
+            Option.Some(v) => Option.Some(v.to_owned()),
+            Option.None => Option.None,
+        }
+        match aidx_opt {
+            Option.Some(aidx) => {
+                let ast: view taut_syntax.Ast = asts[aidx]
+                let mname: str = taut_syntax.Ast.path_str(ast, ast.header.name)
+                let di: u64 = 0u64
+                while di < ast.decls.len() {
+                    match ast.decls[di] {
+                        taut_syntax.TopDecl.Fn(fd) => {
+                            if !sim_opts.enabled {
+                                let fnm: view str = ast.idents[fd.name.to_u64()].name
+                                if fnm.starts_with("test_") && fd.params.len == 0u32 && fd.modifier == taut_syntax.FnModifier.Fn {
+                                    let qual: str = "${mname}.${fnm}"
+                                    let (ok_run, json_out) = taut_interp.eval_files_json(
+                                        all_paths.clone(),
+                                        all_srcs.clone(),
+                                        qual,
+                                        "[]",
+                                        true,
+                                    )
+                                    let st_s: str = test_extract_json_str(json_out, "status")
+                                    let msg_s: str = test_extract_json_str(json_out, "message")
+                                    let eff_ok: bool = test_outcome_ok(ok_run, st_s, json_out)
+                                    if eff_ok { passed = passed + 1u32 } else { failed = failed + 1u32 }
+                                    cache_misses = cache_misses + 1u32
+                                    results.push(taut_audit.TestCaseResult {
+                                        module_name: mname.clone(),
+                                        fn_name: fnm.to_owned(),
+                                        qualified: qual,
+                                        pure: fd.uses.len == 0u32,
+                                        cached: false,
+                                        ok: eff_ok,
+                                        status: if eff_ok { st_s } else { "fail" },
+                                        message: msg_s,
+                                        schedules_explored: 0u64,
+                                        original_switches: 0u64,
+                                        shrunk_switches: 0u64,
+                                        trace_json: "",
+                                    })
+                                }
+                            }
+                        },
+                        taut_syntax.TopDecl.Test(td) => {
+                            targets_mod.push(mname.clone())
+                            targets_name.push(td.name.clone())
+                            targets_kind.push("test")
+                        },
+                        taut_syntax.TopDecl.Simulate(sd) => {
+                            if sim_opts.enabled {
+                                targets_mod.push(mname.clone())
+                                targets_name.push(sd.name.clone())
+                                targets_kind.push("simulate")
+                            }
+                        },
+                        _ => {},
+                    }
+                    di = di + 1u64
+                }
+            },
+            Option.None => {},
+        }
+        ui = ui + 1u64
+    }
+
+    if targets_name.len() > 0u64 {
+        let rt_name: str = if sim_opts.runtime.len() > 0u64 { sim_opts.runtime.clone() } else { "bun" }
+        let rt_bin: str = match std.sys.which(rt_name, std.sys.WhichMode.BinaryOnly) {
+            Option.Some(p) => p,
+            Option.None => {
+                let d: Vec<taut_typecheck.DeclDiag> = Vec.new()
+                d.push(taut_typecheck.DeclDiag.new("RuntimeNotFound", root, 1u32, 1u32, "JS runtime '${rt_name}' not found in PATH"))
+                return taut_audit.TestSuiteResult {
+                    ok: false,
+                    total: passed + failed,
+                    passed,
+                    failed,
+                    cache_hits: 0u32,
+                    cache_misses,
+                    results,
+                    diagnostics: d,
+                }
+            },
+        }
+        let empty_only: std.Set<str> = std.Set.new()
+        let js_res: taut_js.JsBuildResult = taut_js.build_js_files_only_ex(
+            all_paths,
+            all_srcs,
+            true,
+            empty_only,
+            false,
+            true,
+        )
+        if !js_res.ok {
+            return taut_audit.TestSuiteResult {
+                ok: false,
+                total: passed + failed,
+                passed,
+                failed,
+                cache_hits: 0u32,
+                cache_misses,
+                results,
+                diagnostics: js_res.diagnostics,
+            }
+        }
+        let nonce_buf = std.bytes.Bytes.new()
+        nonce_buf.push_str(root)
+        nonce_buf.push_byte(0u8)
+        nonce_buf.push_u64(sim_opts.seed)
+        nonce_buf.push_byte(0u8)
+        nonce_buf.push_u64(std.sys.Clock.now())
+        let nonce_hex: str = try { taut_base.hex32(taut_base.blake3_bytes(nonce_buf.view_of()))? } catch { std.Malformed { .. } => "0" }
+        let nonce_short: view str = if nonce_hex.len() >= 12u64 { nonce_hex[0u64..12u64] } else { nonce_hex }
+        let tmp_dir: str = "/tmp/taut_stdtest_${nonce_short}"
+        write_emitted_js_bundle(js_res, tmp_dir, true, false, false, "", std_snap_opt)?
+        let sim_js_str: str = match std_snap_opt {
+            Option.Some(snap) => match taut_core.StdSnapshot.get_text(snap, "runtime/_taut_sim.mjs") {
+                Option.Some(s) => s,
+                Option.None => taut_js.emit_sim_runtime_js(),
+            },
+            Option.None => taut_js.emit_sim_runtime_js(),
+        }
+        std.sys.Fs.write_atomic("${tmp_dir}/_taut_sim.mjs", std.bytes.of_str(sim_js_str).view_of())?
+
+        let runner_b = std.bytes.Bytes.new()
+        runner_b.push_str("import { runSimulation } from './_taut_sim.mjs';\n")
+        let seen_mods: std.Set<str> = std.Set.new()
+        let mod_var_map: std.Map<str, u64> = std.Map.new()
+        let ti: u64 = 0u64
+        let mcounter: u64 = 0u64
+        while ti < targets_mod.len() {
+            let mn: view str = targets_mod[ti]
+            if !seen_mods.contains(mn.to_owned()) {
+                let _ = seen_mods.insert(mn.to_owned())
+                mod_var_map.insert(mn.to_owned(), mcounter)
+                runner_b.push_str("import * as _m${mcounter} from './${mn}.mjs';\n")
+                mcounter = mcounter + 1u64
+            }
+            ti = ti + 1u64
+        }
+        let eff_max_sched: u64 = if sim_opts.enabled { sim_opts.max_schedules } else { 1u64 }
+        runner_b.push_str("const _opts = { seed: ${sim_opts.seed}, maxSchedules: ${eff_max_sched}, dpor: ")
+        runner_b.push_str(if sim_opts.dpor { "true" } else { "false" })
+        runner_b.push_str(", shrink: ")
+        runner_b.push_str(if sim_opts.shrink { "true" } else { "false" })
+        runner_b.push_str(", injectFaults: ")
+        runner_b.push_str(if sim_opts.inject_faults { "true" } else { "false" })
+        runner_b.push_str(" };\nconst _targets = [\n")
+        ti = 0u64
+        while ti < targets_mod.len() {
+            let mid: u64 = match mod_var_map.get_view(targets_mod[ti]) {
+                Option.Some(v) => v.to_owned(),
+                Option.None => 0u64,
+            }
+            runner_b.push_str("  { mod: ")
+            taut_audit.push_json_str(mut runner_b, targets_mod[ti])
+            runner_b.push_str(", name: ")
+            taut_audit.push_json_str(mut runner_b, targets_name[ti])
+            runner_b.push_str(", kind: ")
+            taut_audit.push_json_str(mut runner_b, targets_kind[ti])
+            runner_b.push_str(", tests: _m${mid}.__taut_tests || [] },\n")
+            ti = ti + 1u64
+        }
+        runner_b.push_str("];\n")
+        runner_b.push_str("const _fmtErr = e => String(e?._kind ?? e?.tag ?? (typeof e === 'object' && e ? JSON.stringify(e, (_, v) => typeof v === 'bigint' ? v.toString() : v) : e));\n")
+        runner_b.push_str("for (const t of _targets) {\n")
+        runner_b.push_str("  const entry = t.tests.find(x => x.name === t.name);\n")
+        runner_b.push_str("  if (!entry) { console.log('TAUT_SIM_JSON:' + JSON.stringify({ mod: t.mod, name: t.name, ok: false, error: 'Test target not emitted' })); continue; }\n")
+        runner_b.push_str("  try {\n")
+        runner_b.push_str("    if (t.kind === 'simulate') {\n")
+        runner_b.push_str("      const r = await runSimulation(entry.fn, _opts);\n")
+        runner_b.push_str("      console.log('TAUT_SIM_JSON:' + JSON.stringify({ mod: t.mod, name: t.name, ok: !!r.ok, error: r.ok ? '' : _fmtErr(r.error), schedulesExplored: r.schedulesExplored || 1 }));\n")
+        runner_b.push_str("    } else {\n")
+        runner_b.push_str("      const out = await entry.fn();\n")
+        runner_b.push_str("      const ok = out !== false && !(out && typeof out === 'object' && out.ok === false);\n")
+        runner_b.push_str("      console.log('TAUT_SIM_JSON:' + JSON.stringify({ mod: t.mod, name: t.name, ok, error: ok ? '' : _fmtErr(out?.error ?? out), schedulesExplored: 0 }));\n")
+        runner_b.push_str("    }\n")
+        runner_b.push_str("  } catch (e) {\n")
+        runner_b.push_str("    console.log('TAUT_SIM_JSON:' + JSON.stringify({ mod: t.mod, name: t.name, ok: false, error: _fmtErr(e), schedulesExplored: 0 }));\n")
+        runner_b.push_str("  }\n")
+        runner_b.push_str("}\n")
+        let runner_path: str = "${tmp_dir}/_runner.mjs"
+        std.sys.Fs.write_atomic(runner_path, runner_b.view_of())?
+
+        let cmd = std.sys.command(rt_bin)
+        std.sys.arg(mut cmd, runner_path)
+        let proc_out = std.sys.Process.run_status(cmd)?
+        let _ = try { std.sys.Fs.remove_tree(tmp_dir)? } catch { std.sys.IoError { .. } => {} }
+
+        // Parse `TAUT_SIM_JSON:` lines from stdout
+        let stdout_s: view str = proc_out.stdout
+        let sb: [u8] = stdout_s
+        let pos: u64 = 0u64
+        let parsed_count: u64 = 0u64
+        while pos < sb.len() {
+            let nl: u64 = pos
+            while nl < sb.len() && sb[nl] != 10u8 { nl = nl + 1u64 }
+            let line: view str = stdout_s[pos..nl]
+            if line.starts_with("TAUT_SIM_JSON:") {
+                let js_line: view str = line[14u64..line.len()]
+                let rm: str = test_extract_json_str(js_line, "mod")
+                let rn: str = test_extract_json_str(js_line, "name")
+                let rerr: str = test_extract_json_str(js_line, "error")
+                let rok: bool = js_line.contains("\"ok\":true")
+                if rok { passed = passed + 1u32 } else { failed = failed + 1u32 }
+                cache_misses = cache_misses + 1u32
+                parsed_count = parsed_count + 1u64
+                results.push(taut_audit.TestCaseResult {
+                    module_name: rm.clone(),
+                    fn_name: rn.clone(),
+                    qualified: "${rm}.${rn}",
+                    pure: false,
+                    cached: false,
+                    ok: rok,
+                    status: if rok { "ok" } else { "fail" },
+                    message: rerr,
+                    schedules_explored: 0u64,
+                    original_switches: 0u64,
+                    shrunk_switches: 0u64,
+                    trace_json: "",
+                })
+            }
+            pos = if nl < sb.len() { nl + 1u64 } else { sb.len() }
+        }
+        if parsed_count < targets_name.len() {
+            let err_d: str = if proc_out.stderr.len() > 0u64 { proc_out.stderr.clone() } else { "JS test runner exited without reporting all targets" }
+            let d: Vec<taut_typecheck.DeclDiag> = Vec.new()
+            d.push(taut_typecheck.DeclDiag.new("TestRunnerError", root, 1u32, 1u32, err_d))
+            return taut_audit.TestSuiteResult {
+                ok: false,
+                total: passed + failed,
+                passed,
+                failed,
+                cache_hits: 0u32,
+                cache_misses,
+                results,
+                diagnostics: d,
+            }
+        }
+    }
+
+    let _ = user_srcs
+    taut_audit.TestSuiteResult {
+        ok: failed == 0u32,
+        total: passed + failed,
+        passed,
+        failed,
+        cache_hits: 0u32,
+        cache_misses,
+        results,
+        diagnostics: Vec.new(),
+    }
+}

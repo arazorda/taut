@@ -757,6 +757,95 @@ pub fn verify_with_fp7_cache(
     )?
 }
 
+pub fn augment_with_reachable_std(
+    rel_paths: view Vec<str>,
+    contents: view Vec<str>,
+    std_snap_opt: view Option<taut_core.StdSnapshot>,
+) -> (Vec<str>, Vec<str>, Vec<(str, str)>) {
+    let std_pairs: Vec<(str, str)> = match std_snap_opt {
+        Option.Some(snap) => taut_typecheck.filter_reachable_std_pairs(contents, snap),
+        Option.None => Vec.new(),
+    }
+    let all_paths: Vec<str> = Vec.with_capacity(rel_paths.len() + std_pairs.len())
+    let all_srcs: Vec<str> = Vec.with_capacity(contents.len() + std_pairs.len())
+    let i: u64 = 0u64
+    while i < rel_paths.len() && i < contents.len() {
+        all_paths.push(rel_paths[i].clone())
+        all_srcs.push(contents[i].clone())
+        i = i + 1u64
+    }
+    let si: u64 = 0u64
+    while si < std_pairs.len() {
+        all_paths.push(std_pairs[si].0.clone())
+        all_srcs.push(std_pairs[si].1.clone())
+        si = si + 1u64
+    }
+    (all_paths, all_srcs, std_pairs)
+}
+
+pub fn filter_report_user_modules(
+    rep: taut_verify.ProjectVerifyReport,
+    user_mods: view std.Set<str>,
+) -> taut_verify.ProjectVerifyReport {
+    let kept: Vec<taut_verify.ModuleVerifyReport> = Vec.new()
+    let all_ok: bool = true
+    let i: u64 = 0u64
+    while i < rep.modules.len() {
+        if user_mods.contains(rep.modules[i].module_name.clone()) {
+            let m: taut_verify.ModuleVerifyReport = clone_module_vrep_cli(rep.modules[i])
+            if !m.all_proved {
+                all_ok = false
+            }
+            kept.push(move m)
+        }
+        i = i + 1u64
+    }
+    if kept.len() == 0u64 {
+        all_ok = rep.all_proved
+    }
+    taut_verify.ProjectVerifyReport {
+        all_proved: all_ok,
+        z3_version: rep.z3_version.clone(),
+        modules: kept,
+        total_duration_ms: rep.total_duration_ms,
+    }
+}
+
+pub fn verify_project_with_std_snap(
+    rel_paths: Vec<str>,
+    contents: Vec<str>,
+    opts: taut_verify.VerifyOptions,
+    std_snap_opt: view Option<taut_core.StdSnapshot>,
+) -> taut_verify.ProjectVerifyReport needs { std.sys.Host } fails { std.sys.IoError } {
+    let (all_paths, all_srcs, std_pairs) = augment_with_reachable_std(rel_paths, contents, std_snap_opt)
+    if std_pairs.len() == 0u64 {
+        return taut_verify.verify_project(rel_paths, contents, opts)?
+    }
+    let user_pairs: Vec<(str, str)> = Vec.with_capacity(rel_paths.len())
+    let ui: u64 = 0u64
+    while ui < rel_paths.len() && ui < contents.len() {
+        user_pairs.push((rel_paths[ui].clone(), contents[ui].clone()))
+        ui = ui + 1u64
+    }
+    let graph: taut_core.ModuleGraph = taut_core.resolve_files_multi_root(std_pairs, user_pairs)
+    if graph.diagnostics.len() > 0u64 {
+        return taut_verify.verify_project(all_paths, all_srcs, opts)?
+    }
+    let user_mods: std.Set<str> = std.Set.new()
+    let gi: u64 = 0u64
+    while gi < graph.modules.len() {
+        if !graph.modules[gi].is_std {
+            let _ = user_mods.insert(graph.modules[gi].name.clone())
+        }
+        gi = gi + 1u64
+    }
+    if user_mods.len() == 0u64 {
+        return taut_verify.verify_project(all_paths, all_srcs, opts)?
+    }
+    let rep: taut_verify.ProjectVerifyReport = taut_verify.verify_project_selected(all_paths, all_srcs, opts, user_mods.clone(), Vec.new())?
+    filter_report_user_modules(rep, user_mods)
+}
+
 pub fn verify_with_fp7_cache_std(
     rel_paths: Vec<str>,
     contents: Vec<str>,
@@ -765,6 +854,29 @@ pub fn verify_with_fp7_cache_std(
     opts: taut_verify.VerifyOptions,
     std_sha256: view str,
     transparent_std_hash: [u8; 32],
+) -> CachedVerifyResult needs { std.sys.Host } fails { std.sys.IoError } {
+    let no_snap: Option<taut_core.StdSnapshot> = Option.None
+    verify_with_fp7_cache_std_snap(
+        rel_paths,
+        contents,
+        cache_dir,
+        cache_enabled,
+        opts,
+        std_sha256,
+        transparent_std_hash,
+        no_snap,
+    )?
+}
+
+pub fn verify_with_fp7_cache_std_snap(
+    rel_paths: Vec<str>,
+    contents: Vec<str>,
+    cache_dir: view str,
+    cache_enabled: bool,
+    opts: taut_verify.VerifyOptions,
+    std_sha256: view str,
+    transparent_std_hash: [u8; 32],
+    std_snap_opt: view Option<taut_core.StdSnapshot>,
 ) -> CachedVerifyResult needs { std.sys.Host } fails { std.sys.IoError } {
     let eff_opts = taut_verify.VerifyOptions {
         z3_only: opts.z3_only || opts.ci_mode,
@@ -775,10 +887,11 @@ pub fn verify_with_fp7_cache_std(
         replay_counterexamples: opts.replay_counterexamples,
     }
     let z3_ver: str = taut_verify.get_z3_version(eff_opts.z3_path)?
+    let (all_paths, all_srcs, std_pairs) = augment_with_reachable_std(rel_paths, contents, std_snap_opt)
 
     // `--ci` or `--no-cache` ALWAYS bypasses local FP#7 cache and proves cleanly from scratch!
     if !cache_enabled || eff_opts.ci_mode {
-        let rep: taut_verify.ProjectVerifyReport = taut_verify.verify_project(rel_paths, contents, eff_opts)?
+        let rep: taut_verify.ProjectVerifyReport = verify_project_with_std_snap(rel_paths, contents, eff_opts, std_snap_opt)?
         let n_mods: u64 = rep.modules.len()
         return CachedVerifyResult {
             report: rep,
@@ -796,9 +909,13 @@ pub fn verify_with_fp7_cache_std(
         file_pairs.push((rel_paths[fi_p].clone(), contents[fi_p].clone()))
         fi_p = fi_p + 1u64
     }
-    let graph: taut_core.ModuleGraph = taut_core.resolve_files(file_pairs)
+    let graph: taut_core.ModuleGraph = if std_pairs.len() > 0u64 {
+        taut_core.resolve_files_multi_root(std_pairs, file_pairs)
+    } else {
+        taut_core.resolve_files(file_pairs)
+    }
     if graph.diagnostics.len() > 0u64 || graph.topo_order.len() == 0u64 {
-        let rep: taut_verify.ProjectVerifyReport = taut_verify.verify_project(rel_paths, contents, eff_opts)?
+        let rep: taut_verify.ProjectVerifyReport = verify_project_with_std_snap(rel_paths, contents, eff_opts, std_snap_opt)?
         let n_mods: u64 = rep.modules.len()
         return CachedVerifyResult {
             report: rep,
@@ -824,21 +941,26 @@ pub fn verify_with_fp7_cache_std(
         gi = gi + 1u64
     }
 
-    let n: u64 = graph.topo_order.len()
+    let topo_len: u64 = graph.topo_order.len()
     let fp7_dir: str = fp7_partition_dir(cache_dir, std_sha256)
-    let infos: Vec<ModFp7Info> = Vec.with_capacity(n)
+    let infos: Vec<ModFp7Info> = Vec.with_capacity(topo_len)
     let name_to_topo: std.Map<str, u64> = std.Map.new()
-    let cached_proofs: Vec<Option<taut_cache.CachedModuleProof>> = Vec.with_capacity(n)
+    let cached_proofs: Vec<Option<taut_cache.CachedModuleProof>> = Vec.with_capacity(topo_len)
     let ti: u64 = 0u64
-    while ti < n {
+    while ti < topo_len {
         let mname: view str = graph.topo_order[ti]
         let gidx: u64 = match gname_to_idx.get_view(mname.to_owned()) {
             .Some(v) => v.to_owned(),
             .None => {
-                let rep: taut_verify.ProjectVerifyReport = taut_verify.verify_project(rel_paths, contents, eff_opts)?
+                let rep: taut_verify.ProjectVerifyReport = verify_project_with_std_snap(rel_paths, contents, eff_opts, std_snap_opt)?
                 let nm: u64 = rep.modules.len()
                 return CachedVerifyResult { report: rep, cache_hits: 0u64, cache_misses: nm, from_cache: false, fp7_infos: .None }
             },
+        }
+        // Only cache & verify user project modules (stdlib sidecar modules are pre-verified & pinned by `std_sha256`).
+        if graph.modules[gidx].is_std {
+            ti = ti + 1u64
+            continue
         }
         let ast: view taut_syntax.Ast = graph.parsed_asts[gidx]
         let lvl: str = taut_syntax.AssuranceLevel.as_str(ast.header.level)
@@ -864,13 +986,14 @@ pub fn verify_with_fp7_cache_std(
         let ji: u64 = 0u64
         while ji < ast.imports.len() {
             let imp_name: str = taut_syntax.Ast.path_str(ast, ast.imports[ji].path)
-            if imp_name != mname && gname_to_idx.contains(imp_name.clone()) {
+            if imp_name != mname && name_to_topo.contains(imp_name.clone()) {
                 imps.push(imp_name)
             }
             ji = ji + 1u64
         }
         let pr_opt: Option<taut_cache.CachedModuleProof> = read_fp7_proof_if_exists(fp7_dir, mname)?
-        name_to_topo.insert(mname.to_owned(), ti)
+        let user_topo_idx: u64 = infos.len()
+        name_to_topo.insert(mname.to_owned(), user_topo_idx)
         cached_proofs.push(move pr_opt)
         infos.push(ModFp7Info {
             mod_name: mname.to_owned(),
@@ -890,6 +1013,7 @@ pub fn verify_with_fp7_cache_std(
         })
         ti = ti + 1u64
     }
+    let n: u64 = infos.len()
 
     // Precompute whether each module's static verification interface DEFINITELY changed
     // relative to its cached proof (true only when a module with a cached proof changed its own
@@ -1107,8 +1231,8 @@ pub fn verify_with_fp7_cache_std(
         }
 
         let vrep: taut_verify.ProjectVerifyReport = taut_verify.verify_project_selected(
-            rel_paths.clone(),
-            contents.clone(),
+            all_paths.clone(),
+            all_srcs.clone(),
             eff_opts,
             wave_dirty_set,
             preseeded,
@@ -1442,7 +1566,7 @@ pub fn run_verify_cli_with_std(args: Vec<str>, std_args: view StdCliArgs) -> u8 
         z3_path: "",
         replay_counterexamples: true,
     }
-    let res = verify_with_fp7_cache_std(
+    let res = verify_with_fp7_cache_std_snap(
         loaded.rel_paths,
         loaded.contents,
         eff_cache_dir,
@@ -1450,6 +1574,7 @@ pub fn run_verify_cli_with_std(args: Vec<str>, std_args: view StdCliArgs) -> u8 
         opts,
         std_sha256,
         taut_cache.zero_digest(),
+        std_snap_opt,
     )?
     if emit_json {
         let j: str = taut_verify.dump_project_verify_json(res.report)
@@ -1612,6 +1737,10 @@ fn build_project_lockfile_with_std(
     let mi: u64 = 0u64
     while mi < tc_res.env.modules.len() {
         let m: view taut_typecheck.ModuleEnv = tc_res.env.modules[mi]
+        if m.is_std && !taut_core.normalize_rel_path(m.path).starts_with("src/") {
+            mi = mi + 1u64
+            continue
+        }
         let ast_idx: u64 = match path_to_ast.get_view(m.path) {
             .Some(idx_v) => idx_v.to_owned(),
             .None => if mi < asts.len() { mi } else { 0u64 },
@@ -1735,9 +1864,10 @@ pub fn run_lock_cli_with_std(args: Vec<str>, std_args: view StdCliArgs) -> u8 ne
         return 1u8
     }
     let lock_path: str = if out_path.len() > 0u64 { out_path } else { "${loaded.default_dir}/taut.contracts.lock" }
+    let (lock_all_paths, lock_all_srcs, _lock_std_pairs) = augment_with_reachable_std(loaded.rel_paths, loaded.contents, std_snap_opt)
     // Parse & typecheck first — refuse to write an empty lockfile on parse/typecheck errors!
-    let pre_p: Vec<str> = loaded.rel_paths.clone()
-    let pre_s: Vec<str> = loaded.contents.clone()
+    let pre_p: Vec<str> = lock_all_paths.clone()
+    let pre_s: Vec<str> = lock_all_srcs.clone()
     let (pre_tc, _pre_asts, _pre_map) = taut_typecheck.check_files_reuse_asts(pre_p, pre_s)
     if pre_tc.env.diagnostics.len() > 0u64 || pre_tc.env.modules.len() == 0u64 {
         let emsg: str = if pre_tc.env.diagnostics.len() > 0u64 {
@@ -1763,7 +1893,7 @@ pub fn run_lock_cli_with_std(args: Vec<str>, std_args: view StdCliArgs) -> u8 ne
     }
     let vp_paths: Vec<str> = loaded.rel_paths.clone()
     let vp_srcs: Vec<str> = loaded.contents.clone()
-    let vrep: taut_verify.ProjectVerifyReport = taut_verify.verify_project(vp_paths, vp_srcs, opts)?
+    let vrep: taut_verify.ProjectVerifyReport = verify_project_with_std_snap(vp_paths, vp_srcs, opts, std_snap_opt)?
     if vrep.modules.len() == 0u64 {
         if emit_json {
             let escaped: str = lock_json_escape(vrep.z3_version)
@@ -1773,7 +1903,7 @@ pub fn run_lock_cli_with_std(args: Vec<str>, std_args: view StdCliArgs) -> u8 ne
         }
         return 1u8
     }
-    let lf: taut_verify.ContractLockfile = build_project_lockfile_with_std(loaded.rel_paths, loaded.contents, vrep, active_std_sha)
+    let lf: taut_verify.ContractLockfile = build_project_lockfile_with_std(lock_all_paths, lock_all_srcs, vrep, active_std_sha)
     let serialized: str = taut_verify.serialize_lockfile(lf)
     let lhash: str = taut_verify.hash_lockfile(lf)
 
@@ -1943,8 +2073,8 @@ pub fn run_mutate_spec_cli_with_std(args: Vec<str>, std_args: view StdCliArgs) -
         }
         i = i + 1u64
     }
-    match resolve_active_std(std_args, false) {
-        StdResolveResult.Ok(_) => {},
+    let mut_std_snap_opt: Option<taut_core.StdSnapshot> = match resolve_active_std(std_args, false) {
+        StdResolveResult.Ok(s) => s,
         StdResolveResult.Err(err) => {
             report_std_integrity_error(err, emit_json)?
             return 1u8
@@ -1959,6 +2089,7 @@ pub fn run_mutate_spec_cli_with_std(args: Vec<str>, std_args: view StdCliArgs) -
         std.sys.Stdio.eprintln("tautc mutate-spec: ${loaded.err_msg}")
         return 1u8
     }
+    let (mut_paths, mut_srcs, _mut_std) = augment_with_reachable_std(loaded.rel_paths, loaded.contents, mut_std_snap_opt)
     let opts = taut_verify.VerifyOptions {
         z3_only: false,
         ci_mode: false,
@@ -1967,7 +2098,7 @@ pub fn run_mutate_spec_cli_with_std(args: Vec<str>, std_args: view StdCliArgs) -
         z3_path: "",
         replay_counterexamples: false,
     }
-    let rep = taut_verify.mutate_spec_project(loaded.rel_paths, loaded.contents, opts, max_mutants)?
+    let rep = taut_verify.mutate_spec_project(mut_paths, mut_srcs, opts, max_mutants)?
     if emit_json {
         let j: str = taut_verify.dump_mutate_report_json(rep)
         std.sys.Stdio.write_out("${j}\n")?

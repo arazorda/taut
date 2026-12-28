@@ -1593,27 +1593,436 @@ pub fn check_project_decls(root: view str) -> TypeEnv needs { std.sys.Fs } fails
     check_files_decls(rel_paths, file_contents)
 }
 
+fn is_std_sidecar_rel_path(rel: view str) -> bool {
+    let norm: str = taut_core.normalize_rel_path(rel)
+    (norm.starts_with("Core/") || norm.starts_with("Std/")) && norm.ends_with(".tt")
+}
+
+fn std_hdr_is_ws(ch: u8) -> bool {
+    ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8
+}
+
+fn std_hdr_is_ident_start(ch: u8) -> bool {
+    (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8) || ch == 95u8
+}
+
+fn std_hdr_is_ident_cont(ch: u8) -> bool {
+    std_hdr_is_ident_start(ch) || (ch >= 48u8 && ch <= 57u8)
+}
+
+fn std_hdr_skip_ws(b: [u8], start_pos: u64) -> u64 {
+    let pos: u64 = start_pos
+    let n: u64 = b.len()
+    while pos < n {
+        let ch: u8 = b[pos]
+        if std_hdr_is_ws(ch) {
+            pos = pos + 1u64
+        } else if ch == 45u8 && pos + 1u64 < n && b[pos + 1u64] == 45u8 {
+            pos = pos + 2u64
+            while pos < n && b[pos] != 10u8 {
+                pos = pos + 1u64
+            }
+        } else if ch == 47u8 && pos + 1u64 < n && b[pos + 1u64] == 47u8 {
+            pos = pos + 2u64
+            while pos < n && b[pos] != 10u8 {
+                pos = pos + 1u64
+            }
+        } else if ch == 47u8 && pos + 1u64 < n && b[pos + 1u64] == 42u8 {
+            pos = pos + 2u64
+            let depth: u32 = 1u32
+            while pos < n && depth > 0u32 {
+                if b[pos] == 47u8 && pos + 1u64 < n && b[pos + 1u64] == 42u8 {
+                    depth = depth + 1u32
+                    pos = pos + 2u64
+                } else if b[pos] == 42u8 && pos + 1u64 < n && b[pos + 1u64] == 47u8 {
+                    depth = depth - 1u32
+                    pos = pos + 2u64
+                } else {
+                    pos = pos + 1u64
+                }
+            }
+        } else {
+            break
+        }
+    }
+    pos
+}
+
+fn std_hdr_read_ident(b: [u8], mut pos: u64) -> Option<str> {
+    let n: u64 = b.len()
+    if pos >= n || !std_hdr_is_ident_start(b[pos]) {
+        return Option.None
+    }
+    let start: u64 = pos
+    pos = pos + 1u64
+    while pos < n && std_hdr_is_ident_cont(b[pos]) {
+        pos = pos + 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(pos - start)
+    out.push_bytes(b[start..pos])
+    try { Option.Some(std.bytes.Bytes.into_str(move out)?) } catch { std.Malformed { .. } => Option.None }
+}
+
+fn std_hdr_read_dotted(b: [u8], mut pos: u64) -> Option<str> {
+    let first: str = match std_hdr_read_ident(b, mut pos) {
+        Option.Some(s) => s,
+        Option.None => return Option.None,
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(first)
+    while pos < b.len() && b[pos] == 46u8 {
+        let save: u64 = pos
+        pos = pos + 1u64
+        match std_hdr_read_ident(b, mut pos) {
+            Option.Some(seg) => {
+                out.push_byte(46u8)
+                out.push_str(seg)
+            },
+            Option.None => {
+                pos = save
+                break
+            },
+        }
+    }
+    try { Option.Some(std.bytes.Bytes.into_str(move out)?) } catch { std.Malformed { .. } => Option.None }
+}
+
+/// Fast header scanner returning `(mod_name, imports, has_decls)` without invoking the full parser.
+fn scan_module_header_fast(src: view str) -> (str, Vec<str>, bool) {
+    let b: [u8] = src
+    let pos: u64 = std_hdr_skip_ws(b, 0u64)
+    let kw: str = match std_hdr_read_ident(b, mut pos) {
+        Option.Some(s) => s,
+        Option.None => return ("", Vec.new(), true),
+    }
+    if kw != "module" {
+        return ("", Vec.new(), true)
+    }
+    pos = std_hdr_skip_ws(b, pos)
+    let mod_name: str = match std_hdr_read_dotted(b, mut pos) {
+        Option.Some(s) => s,
+        Option.None => return ("", Vec.new(), true),
+    }
+    let imports: Vec<str> = Vec.new()
+    while pos < b.len() {
+        pos = std_hdr_skip_ws(b, pos)
+        if pos >= b.len() {
+            break
+        }
+        let save: u64 = pos
+        let tok: str = match std_hdr_read_ident(b, mut pos) {
+            Option.Some(s) => s,
+            Option.None => break,
+        }
+        if tok == "level" || tok == "realm" {
+            pos = std_hdr_skip_ws(b, pos)
+            let _ = std_hdr_read_ident(b, mut pos)
+        } else if tok == "import" {
+            pos = std_hdr_skip_ws(b, pos)
+            match std_hdr_read_dotted(b, mut pos) {
+                Option.Some(imp) => {
+                    imports.push(imp)
+                    pos = std_hdr_skip_ws(b, pos)
+                    if pos < b.len() && b[pos] == 40u8 {
+                        let depth: u32 = 1u32
+                        pos = pos + 1u64
+                        while pos < b.len() && depth > 0u32 {
+                            if b[pos] == 40u8 { depth = depth + 1u32 }
+                            else if b[pos] == 41u8 { depth = depth - 1u32 }
+                            pos = pos + 1u64
+                        }
+                    } else {
+                        let save_as: u64 = pos
+                        match std_hdr_read_ident(b, mut pos) {
+                            Option.Some(as_kw) => {
+                                if as_kw == "as" {
+                                    pos = std_hdr_skip_ws(b, pos)
+                                    let _ = std_hdr_read_ident(b, mut pos)
+                                } else {
+                                    pos = save_as
+                                }
+                            },
+                            Option.None => { pos = save_as },
+                        }
+                    }
+                },
+                Option.None => break,
+            }
+        } else {
+            pos = save
+            break
+        }
+    }
+    pos = std_hdr_skip_ws(b, pos)
+    let has_decls: bool = pos < b.len()
+    (mod_name, imports, has_decls)
+}
+
+/// Computes the minimal, deterministic, transitively imported subset of verified `.tt`
+/// `(rel_path, source)` pairs from `std_snap` required by `user_srcs`.
+///
+/// Purity & 0 B overhead guarantee:
+/// - If `user_srcs` imports NO std `.tt` modules with declarations (e.g. pure user code or
+///   imports of built-in intrinsic-only skeletons like `Core.Text` / `Core.Int` / `Core.Array`)
+///   and does not collide with any module in `std_snap`, returns an empty `Vec` so single-root
+///   resolution runs with zero extra JS bytes, zero extra VCs, and zero overhead.
+/// - When at least one real std `.tt` module (e.g. `Core.Option`, `Core.Outcome`, `Core.Map`,
+///   `Core.Set`, `Core.Time`, `Core.Bytes`, `Std.Clock`, `Std.Stream`, `Std.Sql`) is transitively
+///   imported — or a user module collides with a module name in `std_snap` — returns the full
+///   transitive closure of std `.tt` pairs (including any imported skeleton `Core.*` modules
+///   required by multi-root `taut_core.resolve_files_multi_root`).
+pub fn filter_reachable_std_pairs(
+    user_srcs: view Vec<str>,
+    std_snap: view taut_core.StdSnapshot,
+) -> Vec<(str, str)> {
+    let seed_mods: Vec<str> = Vec.new()
+    let has_collision: bool = false
+    let ui: u64 = 0u64
+    while ui < user_srcs.len() {
+        let (umod, uimps, _uhd) = scan_module_header_fast(user_srcs[ui])
+        if umod.len() > 0u64 && taut_core.StdSnapshot.has_module(std_snap, umod) {
+            has_collision = true
+            seed_mods.push(umod)
+        }
+        let ii: u64 = 0u64
+        while ii < uimps.len() {
+            let imp: view str = uimps[ii]
+            if taut_core.is_std_namespace(imp) && taut_core.StdSnapshot.has_module(std_snap, imp) {
+                seed_mods.push(imp.to_owned())
+            }
+            ii = ii + 1u64
+        }
+        ui = ui + 1u64
+    }
+    if seed_mods.len() == 0u64 {
+        return Vec.new()
+    }
+
+    // Extract in-memory `.tt` pairs from the already-verified snapshot (zero disk I/O).
+    let all_std: Vec<(str, str)> = taut_core.StdSnapshot.tt_file_pairs(std_snap)
+    let mod_to_idx: std.Map<str, u64> = std.Map.new()
+    let si: u64 = 0u64
+    while si < all_std.len() {
+        match taut_core.sidecar_path_to_module_name(all_std[si].0) {
+            Option.Some(mn) => mod_to_idx.insert(mn, si),
+            Option.None => {},
+        }
+        si = si + 1u64
+    }
+
+    let visited: std.Set<str> = std.Set.new()
+    let queue: Vec<str> = Vec.new()
+    let qi0: u64 = 0u64
+    while qi0 < seed_mods.len() {
+        let sm: str = seed_mods[qi0].clone()
+        if !visited.contains(sm.clone()) {
+            let _ = visited.insert(sm.clone())
+            queue.push(sm)
+        }
+        qi0 = qi0 + 1u64
+    }
+
+    let any_non_skeleton: bool = has_collision
+    let qpos: u64 = 0u64
+    while qpos < queue.len() {
+        let cur: str = queue[qpos].clone()
+        qpos = qpos + 1u64
+        match mod_to_idx.get_view(cur) {
+            Option.Some(idx_v) => {
+                let idx: u64 = idx_v.to_owned()
+                let (_smn, simps, has_decls) = scan_module_header_fast(all_std[idx].1)
+                if has_decls {
+                    any_non_skeleton = true
+                }
+                let ji: u64 = 0u64
+                while ji < simps.len() {
+                    let dep: view str = simps[ji]
+                    if taut_core.is_std_namespace(dep) && mod_to_idx.contains(dep.to_owned()) {
+                        if !visited.contains(dep.to_owned()) {
+                            let _ = visited.insert(dep.to_owned())
+                            queue.push(dep.to_owned())
+                        }
+                    }
+                    ji = ji + 1u64
+                }
+            },
+            Option.None => {},
+        }
+    }
+
+    if !any_non_skeleton {
+        return Vec.new()
+    }
+
+    // Preserve deterministic canonical order from `all_std` (manifest-sorted).
+    let out: Vec<(str, str)> = Vec.new()
+    let oi: u64 = 0u64
+    while oi < all_std.len() {
+        match taut_core.sidecar_path_to_module_name(all_std[oi].0) {
+            Option.Some(mn) => {
+                if visited.contains(mn) {
+                    out.push((all_std[oi].0.clone(), all_std[oi].1.clone()))
+                }
+            },
+            Option.None => {},
+        }
+        oi = oi + 1u64
+    }
+    out
+}
+
 /// Checks all declarations from in-memory `(rel_path, source)` pairs (pure; used by unit tests).
 pub fn check_files_decls(rel_paths: Vec<str>, contents: Vec<str>) -> TypeEnv {
     let (env, _asts, _map) = check_files_decls_reuse_asts(rel_paths, contents)
     env
 }
 
+/// Multi-root `[std, project]` declaration check consuming an immutable verified `StdSnapshot`.
+pub fn check_files_decls_with_std(
+    std_snap: view taut_core.StdSnapshot,
+    rel_paths: Vec<str>,
+    contents: Vec<str>,
+) -> TypeEnv {
+    let (env, _asts, _map) = check_files_decls_reuse_asts_with_std(std_snap, rel_paths, contents)
+    env
+}
+
+/// Multi-root `[std, project]` declaration check returning already-parsed `Ast`s from
+/// `taut_core.resolve_files_multi_root` (filtering `std_snap` to transitively imported std `.tt` modules).
+pub fn check_files_decls_reuse_asts_with_std(
+    std_snap: view taut_core.StdSnapshot,
+    rel_paths: Vec<str>,
+    contents: Vec<str>,
+) -> (TypeEnv, Vec<taut_syntax.Ast>, std.Map<str, u64>) {
+    let std_pairs: Vec<(str, str)> = filter_reachable_std_pairs(contents, std_snap)
+    if std_pairs.len() == 0u64 {
+        // Still enforce reserved-namespace safety if a user file declares `Core.*`/`Std.*`
+        // when multi-root std resolution is explicitly requested.
+        let any_reserved_decl: bool = false
+        let ui: u64 = 0u64
+        while ui < contents.len() {
+            let (umod, _uimps, _uhd) = scan_module_header_fast(contents[ui])
+            if umod.len() > 0u64 && taut_core.is_std_namespace(umod) {
+                any_reserved_decl = true
+                break
+            }
+            ui = ui + 1u64
+        }
+        if any_reserved_decl {
+            let user_pairs: Vec<(str, str)> = Vec.with_capacity(rel_paths.len())
+            let ri0: u64 = 0u64
+            while ri0 < rel_paths.len() && ri0 < contents.len() {
+                user_pairs.push((rel_paths[ri0].clone(), contents[ri0].clone()))
+                ri0 = ri0 + 1u64
+            }
+            let graph: taut_core.ModuleGraph = taut_core.resolve_files_multi_root(Vec.new(), user_pairs)
+            return check_files_decls_from_graph(move graph, rel_paths, contents)
+        }
+        return check_files_decls_reuse_asts(rel_paths, contents)
+    }
+    let all_paths: Vec<str> = Vec.with_capacity(rel_paths.len() + std_pairs.len())
+    let all_srcs: Vec<str> = Vec.with_capacity(contents.len() + std_pairs.len())
+    let i: u64 = 0u64
+    while i < rel_paths.len() && i < contents.len() {
+        all_paths.push(rel_paths[i].clone())
+        all_srcs.push(contents[i].clone())
+        i = i + 1u64
+    }
+    let si: u64 = 0u64
+    while si < std_pairs.len() {
+        all_paths.push(std_pairs[si].0.clone())
+        all_srcs.push(std_pairs[si].1.clone())
+        si = si + 1u64
+    }
+    check_files_decls_reuse_asts(all_paths, all_srcs)
+}
+
+/// Multi-root `[std, project]` full typecheck reusing already-parsed `Ast`s.
+pub fn check_files_reuse_asts_with_std(
+    std_snap: view taut_core.StdSnapshot,
+    rel_paths: Vec<str>,
+    contents: Vec<str>,
+) -> (TypecheckResult, Vec<taut_syntax.Ast>, std.Map<str, u64>) {
+    let std_pairs: Vec<(str, str)> = filter_reachable_std_pairs(contents, std_snap)
+    if std_pairs.len() == 0u64 {
+        let any_reserved_decl: bool = false
+        let ui: u64 = 0u64
+        while ui < contents.len() {
+            let (umod, _uimps, _uhd) = scan_module_header_fast(contents[ui])
+            if umod.len() > 0u64 && taut_core.is_std_namespace(umod) {
+                any_reserved_decl = true
+                break
+            }
+            ui = ui + 1u64
+        }
+        if any_reserved_decl {
+            let (env, asts, map) = check_files_decls_reuse_asts_with_std(std_snap, rel_paths, contents)
+            return (TypecheckResult { env, reports: Vec.new() }, asts, map)
+        }
+        return check_files_reuse_asts(rel_paths, contents)
+    }
+    let all_paths: Vec<str> = Vec.with_capacity(rel_paths.len() + std_pairs.len())
+    let all_srcs: Vec<str> = Vec.with_capacity(contents.len() + std_pairs.len())
+    let i: u64 = 0u64
+    while i < rel_paths.len() && i < contents.len() {
+        all_paths.push(rel_paths[i].clone())
+        all_srcs.push(contents[i].clone())
+        i = i + 1u64
+    }
+    let si: u64 = 0u64
+    while si < std_pairs.len() {
+        all_paths.push(std_pairs[si].0.clone())
+        all_srcs.push(std_pairs[si].1.clone())
+        si = si + 1u64
+    }
+    check_files_reuse_asts(all_paths, all_srcs)
+}
+
+/// Multi-root `[std, project]` full typecheck consuming an immutable verified `StdSnapshot`.
+pub fn check_files_with_std(
+    std_snap: view taut_core.StdSnapshot,
+    rel_paths: Vec<str>,
+    contents: Vec<str>,
+) -> TypecheckResult {
+    let (res, _asts, _map) = check_files_reuse_asts_with_std(std_snap, rel_paths, contents)
+    res
+}
+
 /// Checks declarations while returning the already-parsed `Ast`s from `taut_core.resolve_files`
 /// (eliminates redundant re-parsing across `taut_core` -> `check_decls` -> `check_module`).
+/// When sidecar std paths (`Core/*.tt` or `Std/*.tt`) are present alongside project files,
+/// partitions them cleanly into ordered multi-root `[std, project]` resolution via
+/// `taut_core.resolve_files_multi_root` so user modules can never shadow stdlib namespaces.
 pub fn check_files_decls_reuse_asts(
     rel_paths: Vec<str>,
     contents: Vec<str>,
 ) -> (TypeEnv, Vec<taut_syntax.Ast>, std.Map<str, u64>) {
-    let env = TypeEnv.new()
     // 1. Run Commit 43 resolver first for module path, cycle, realm, and duplicate-decl checks.
-    let pairs: Vec<(str, str)> = Vec.with_capacity(rel_paths.len())
+    let std_pairs: Vec<(str, str)> = Vec.new()
+    let user_pairs: Vec<(str, str)> = Vec.with_capacity(rel_paths.len())
     let ri0: u64 = 0u64
-    while ri0 < rel_paths.len() {
-        pairs.push((rel_paths[ri0].clone(), contents[ri0].clone()))
+    while ri0 < rel_paths.len() && ri0 < contents.len() {
+        if is_std_sidecar_rel_path(rel_paths[ri0]) {
+            std_pairs.push((rel_paths[ri0].clone(), contents[ri0].clone()))
+        } else {
+            user_pairs.push((rel_paths[ri0].clone(), contents[ri0].clone()))
+        }
         ri0 = ri0 + 1u64
     }
-    let graph: taut_core.ModuleGraph = taut_core.resolve_files(pairs)
+    let graph: taut_core.ModuleGraph = if std_pairs.len() > 0u64 {
+        taut_core.resolve_files_multi_root(std_pairs, user_pairs)
+    } else {
+        taut_core.resolve_files(user_pairs)
+    }
+    check_files_decls_from_graph(move graph, rel_paths, contents)
+}
+
+fn check_files_decls_from_graph(
+    move graph: taut_core.ModuleGraph,
+    rel_paths: Vec<str>,
+    contents: Vec<str>,
+) -> (TypeEnv, Vec<taut_syntax.Ast>, std.Map<str, u64>) {
+    let env = TypeEnv.new()
     if graph.diagnostics.len() > 0u64 {
         let di: u64 = 0u64
         while di < graph.diagnostics.len() {
@@ -1627,9 +2036,11 @@ pub fn check_files_decls_reuse_asts(
     // 2. Reuse `graph.parsed_asts` (aligned 1-to-1 with `graph.modules`) — zero re-parsing!
     let asts: Vec<taut_syntax.Ast> = graph.parsed_asts
     let path_to_ast: std.Map<str, u64> = std.Map.new()
+    let graph_mod_names: std.Set<str> = std.Set.new()
     let pi: u64 = 0u64
     while pi < graph.modules.len() && pi < asts.len() {
         path_to_ast.insert(graph.modules[pi].path.clone(), pi)
+        let _ = graph_mod_names.insert(graph.modules[pi].name.clone())
         pi = pi + 1u64
     }
     if pi < rel_paths.len() {
@@ -1678,6 +2089,15 @@ pub fn check_files_decls_reuse_asts(
             Option.Some(idx) => idx.to_owned(),
             Option.None => 0u64,
         }
+        // Built-in intrinsic-only `Core.*` skeleton files (e.g. `std/Core/{Array,Int,Text}.tt`
+        // with zero AST declarations) are resolved by `taut_core.resolve_files_multi_root` for
+        // import & realm validation, but MUST NOT be registered as empty `ModuleEnv` entries in
+        // `env.modules` — otherwise empty modules would shadow built-in `Core.*` intrinsics in
+        // `check_call.blood` and emit empty `.mjs` stubs.
+        if rm.is_std && asts[ast_idx].decls.len() == 0u64 && taut_core.is_core_module(rm.name) {
+            ti = ti + 1u64
+            continue
+        }
         let imps: Vec<str> = Vec.new()
         let ii: u64 = 0u64
         while ii < rm.imports.len() {
@@ -1694,6 +2114,9 @@ pub fn check_files_decls_reuse_asts(
                     || imp_nm == "Core.Outcome"
                     || imp_nm == "Core.Map"
                     || imp_nm == "Core.Set"
+                    || imp_nm == "Core.Time"
+                    || imp_nm == "Core.Bytes"
+                    || graph_mod_names.contains(imp_nm.to_owned())
                 if !valid_core {
                     env.push_diag("UnknownModule", rm.path, 1u32, 1u32, "Unknown imported module '${imp_nm}'")
                 }

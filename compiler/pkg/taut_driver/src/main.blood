@@ -112,6 +112,7 @@ fn run_audit_diff_combined(
     rlimit: u64,
     emit_json: bool,
     active_std_sha: view str,
+    std_snap_opt: view Option<taut_core.StdSnapshot>,
 ) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
     let base_in = load_tt_inputs_auto_src(diff_base)?
     if !base_in.ok {
@@ -169,16 +170,18 @@ fn run_audit_diff_combined(
         z3_path: "",
         replay_counterexamples: true,
     }
-    let base_vrep: taut_verify.ProjectVerifyReport = taut_verify.verify_project(base_in.rel_paths.clone(), base_in.contents.clone(), opts)?
-    let cur_vrep: taut_verify.ProjectVerifyReport = taut_verify.verify_project(cur_in.rel_paths.clone(), cur_in.contents.clone(), opts)?
+    let (base_all_p, base_all_s, _base_std) = augment_with_reachable_std(base_in.rel_paths, base_in.contents, std_snap_opt)
+    let (cur_all_p, cur_all_s, _cur_std) = augment_with_reachable_std(cur_in.rel_paths, cur_in.contents, std_snap_opt)
+    let base_vrep: taut_verify.ProjectVerifyReport = verify_project_with_std_snap(base_in.rel_paths.clone(), base_in.contents.clone(), opts, std_snap_opt)?
+    let cur_vrep: taut_verify.ProjectVerifyReport = verify_project_with_std_snap(cur_in.rel_paths.clone(), cur_in.contents.clone(), opts, std_snap_opt)?
     let old_std_sha: str = read_lockfile_std_sha_or_default(diff_base, active_std_sha)
     let new_std_sha: str = read_lockfile_std_sha_or_default(root_path, active_std_sha)
     let combined = taut_verify.diff_project_contracts_with_std(
-        base_in.rel_paths,
-        base_in.contents,
+        base_all_p,
+        base_all_s,
         base_vrep,
-        cur_in.rel_paths,
-        cur_in.contents,
+        cur_all_p,
+        cur_all_s,
         cur_vrep,
         opts,
         old_std_sha,
@@ -648,8 +651,8 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
                 return 2u8
             }
         }
-        match resolve_active_std(std_args, false) {
-            StdResolveResult.Ok(_) => {},
+        let check_std_snap: Option<taut_core.StdSnapshot> = match resolve_active_std(std_args, false) {
+            StdResolveResult.Ok(s) => s,
             StdResolveResult.Err(err) => {
                 report_std_integrity_error(err, emit_json)?
                 return 1u8
@@ -661,7 +664,44 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
             return 1u8
         }
         let check_src_dir: str = if mres.manifest.has_file && mres.manifest.src_dir.len() > 0u64 { mres.manifest.src_dir.clone() } else { "src" }
-        let res: taut_audit.CheckFixResult = taut_audit.check_project_with_fix_in_src(root_path, check_src_dir, do_fix)?
+        let check_loaded = load_tt_inputs_with_src_dir(root_path, check_src_dir)?
+        let check_has_std: bool = if check_loaded.ok {
+            let (_cp, _cs, cstd) = augment_with_reachable_std(check_loaded.rel_paths, check_loaded.contents, check_std_snap)
+            cstd.len() > 0u64
+        } else {
+            false
+        }
+        let res: taut_audit.CheckFixResult = if !check_has_std {
+            taut_audit.check_project_with_fix_in_src(root_path, check_src_dir, do_fix)?
+        } else if !do_fix {
+            let (all_p, all_s, _cstd2) = augment_with_reachable_std(check_loaded.rel_paths, check_loaded.contents, check_std_snap)
+            let tc = taut_typecheck.check_files(all_p, all_s)
+            taut_audit.CheckFixResult {
+                ok: tc.env.diagnostics.len() == 0u64,
+                fix: false,
+                fixed_files: Vec.new(),
+                propagated_uses: Vec.new(),
+                skipped_public: Vec.new(),
+                diagnostics: tc.env.diagnostics,
+            }
+        } else {
+            let fix_res = taut_audit.check_project_with_fix_in_src(root_path, check_src_dir, true)?
+            let post_loaded = load_tt_inputs_with_src_dir(root_path, check_src_dir)?
+            if post_loaded.ok {
+                let (all_p, all_s, _cstd3) = augment_with_reachable_std(post_loaded.rel_paths, post_loaded.contents, check_std_snap)
+                let tc = taut_typecheck.check_files(all_p, all_s)
+                taut_audit.CheckFixResult {
+                    ok: tc.env.diagnostics.len() == 0u64,
+                    fix: true,
+                    fixed_files: fix_res.fixed_files,
+                    propagated_uses: fix_res.propagated_uses,
+                    skipped_public: fix_res.skipped_public,
+                    diagnostics: tc.env.diagnostics,
+                }
+            } else {
+                fix_res
+            }
+        }
         if emit_json {
             let json: str = taut_audit.dump_check_fix_json(res)
             std.sys.Stdio.write_out(json)?
@@ -863,8 +903,8 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
             std.sys.Stdio.eprintln("tautc run: usage 'tautc run <project-root> --fn <Mod.fn> [--args <json> | --args-file <path>] [--no-contracts] [--json]'")
             return 2u8
         }
-        match resolve_active_std(std_args, false) {
-            StdResolveResult.Ok(_) => {},
+        let run_std_snap: Option<taut_core.StdSnapshot> = match resolve_active_std(std_args, false) {
+            StdResolveResult.Ok(s) => s,
             StdResolveResult.Err(err) => {
                 report_std_integrity_error(err, emit_json)?
                 return 1u8
@@ -887,7 +927,17 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
             return 1u8
         }
         let run_src_dir: str = if mres_r.manifest.has_file && mres_r.manifest.src_dir.len() > 0u64 { mres_r.manifest.src_dir.clone() } else { "src" }
-        let (ok, json) = taut_audit.run_project_fn_in_src(root_path, run_src_dir, fn_path, args_json, check_contracts)?
+        let run_loaded = load_tt_inputs_with_src_dir(root_path, run_src_dir)?
+        let (ok, json) = if run_loaded.ok {
+            let (all_p, all_s, rstd) = augment_with_reachable_std(run_loaded.rel_paths, run_loaded.contents, run_std_snap)
+            if rstd.len() > 0u64 {
+                taut_interp.eval_files_json(all_p, all_s, fn_path, args_json, check_contracts)
+            } else {
+                taut_audit.run_project_fn_in_src(root_path, run_src_dir, fn_path, args_json, check_contracts)?
+            }
+        } else {
+            taut_audit.run_project_fn_in_src(root_path, run_src_dir, fn_path, args_json, check_contracts)?
+        }
         if emit_json {
             std.sys.Stdio.write_out(json)?
             std.sys.Stdio.write_out("\n")?
@@ -970,8 +1020,8 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
                 return 2u8
             }
         }
-        match resolve_active_std(std_args, false) {
-            StdResolveResult.Ok(_) => {},
+        let test_std_snap: Option<taut_core.StdSnapshot> = match resolve_active_std(std_args, false) {
+            StdResolveResult.Ok(s) => s,
             StdResolveResult.Err(err) => {
                 report_std_integrity_error(err, emit_json)?
                 return 1u8
@@ -997,7 +1047,23 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
             "${root_path}/.taut-cache"
         }
         let test_src_dir: str = if mres.manifest.has_file && mres.manifest.src_dir.len() > 0u64 { mres.manifest.src_dir.clone() } else { "src" }
-        let res: taut_audit.TestSuiteResult = if sim_opts.enabled {
+        let test_loaded = load_tt_inputs_with_src_dir(root_path, test_src_dir)?
+        let (test_all_p, test_all_s, test_std): (Vec<str>, Vec<str>, Vec<(str, str)>) = if test_loaded.ok {
+            augment_with_reachable_std(test_loaded.rel_paths, test_loaded.contents, test_std_snap)
+        } else {
+            (Vec.new(), Vec.new(), Vec.new())
+        }
+        let res: taut_audit.TestSuiteResult = if test_std.len() > 0u64 {
+            run_project_tests_with_std(
+                root_path,
+                test_loaded.rel_paths,
+                test_loaded.contents,
+                test_all_p,
+                test_all_s,
+                sim_opts,
+                test_std_snap,
+            )?
+        } else if sim_opts.enabled {
             taut_audit.run_project_sim_tests_in_src(root_path, test_src_dir, eff_cache_dir, eff_cache_enabled, sim_opts)?
         } else {
             taut_audit.run_project_tests_in_src(root_path, test_src_dir, eff_cache_dir, eff_cache_enabled, sim_opts.runtime)?
@@ -1122,7 +1188,7 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
             return 1u8
         }
         if diff_base.len() > 0u64 && (use_z3 || root_path.ends_with(".tt") || diff_base.ends_with(".tt")) {
-            return run_audit_diff_combined(root_path, diff_base, seed, rlimit, emit_json, audit_std_sha)?
+            return run_audit_diff_combined(root_path, diff_base, seed, rlimit, emit_json, audit_std_sha, audit_std_snap)?
         }
         let audit_src_dir: str = if mres_a.manifest.has_file && mres_a.manifest.src_dir.len() > 0u64 { mres_a.manifest.src_dir.clone() } else { "src" }
         let cur_files: Vec<str> = taut_core.collect_tt_files_in_src(root_path, audit_src_dir)?
@@ -1550,6 +1616,7 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
                     "",
                     false,
                     active_std_sha,
+                    std_snap_opt,
                     emit_json,
                 )?
             }
@@ -1577,6 +1644,7 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
                 eff_cache_dir_c,
                 eff_cache_enabled_c,
                 active_std_sha,
+                std_snap_opt,
                 emit_json,
             )?
         }
@@ -1614,7 +1682,7 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
                     z3_path: "",
                     replay_counterexamples: true,
                 }
-                let vres = taut_verify.verify_project(paths.clone(), srcs.clone(), vopts)?
+                let vres = verify_project_with_std_snap(paths.clone(), srcs.clone(), vopts, std_snap_opt)?
                 if !vres.all_proved {
                     if emit_json {
                         std.sys.Stdio.write_out("${taut_verify.dump_project_verify_json(vres)}\n")?
@@ -1632,10 +1700,11 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
                     }
                 }
             }
+            let (stdin_all_p, stdin_all_s, _stdin_std) = augment_with_reachable_std(paths, srcs, std_snap_opt)
             let empty_only: std.Set<str> = std.Set.new()
             let res: taut_js.JsBuildResult = taut_js.build_js_files_only_ex_opt_sm(
-                paths,
-                srcs,
+                stdin_all_p,
+                stdin_all_s,
                 runtime_check_specs,
                 empty_only,
                 false,
@@ -1644,81 +1713,15 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
                 emit_sourcemap,
             )
             if res.ok {
-                std.sys.Fs.make_dir_all("${out_dir}/_internal")?
-                let rt_path: str = "${out_dir}/_runtime.mjs"
-                let rt_bytes_in: std.bytes.Bytes = taut_cache.resolve_runtime_js_bytes(std_snap_opt, runtime_check_specs)
-                std.sys.Fs.write_atomic(rt_path, rt_bytes_in.view_of())?
-                let need_async: bool = false
-                let need_ui_js: bool = false
-                let need_ui_dts: bool = false
-                let need_rpc_js: bool = false
-                let need_rpc_dts: bool = false
-                let fi: u64 = 0u64
-                while fi < res.files.len() {
-                    let f: view taut_js.EmittedJsFile = res.files[fi]
-                    let js_b: [u8] = f.js.view_of()
-                    let ijs_b: [u8] = f.internal_js.view_of()
-                    let dts_b: [u8] = f.dts.view_of()
-                    if bytes_has_rt_specifier(js_b, "_taut_async.mjs") || bytes_has_rt_specifier(ijs_b, "_taut_async.mjs") {
-                        need_async = true
-                    }
-                    if bytes_has_rt_specifier(js_b, "_taut_ui.mjs") || bytes_has_rt_specifier(ijs_b, "_taut_ui.mjs") {
-                        need_ui_js = true
-                        need_ui_dts = true
-                    } else if bytes_has_rt_specifier(dts_b, "_taut_ui.mjs") || bytes_has_rt_specifier(dts_b, "_taut_ui.d.ts") || bytes_has_rt_specifier(dts_b, "_taut_ui.d.mts") {
-                        need_ui_dts = true
-                    }
-                    if bytes_has_rt_specifier(js_b, "_taut_rpc.mjs") || bytes_has_rt_specifier(ijs_b, "_taut_rpc.mjs") {
-                        need_rpc_js = true
-                        need_rpc_dts = true
-                    } else if bytes_has_rt_specifier(dts_b, "_taut_rpc.mjs") || bytes_has_rt_specifier(dts_b, "_taut_rpc.d.ts") || bytes_has_rt_specifier(dts_b, "_taut_rpc.d.mts") {
-                        need_rpc_dts = true
-                    }
-                    std.sys.Fs.write_atomic("${out_dir}/${f.file_name}", f.js.view_of())?
-                    std.sys.Fs.write_atomic("${out_dir}/${f.internal_file_name}", f.internal_js.view_of())?
-                    std.sys.Fs.write_atomic("${out_dir}/${f.dts_file_name}", f.dts.view_of())?
-                    std.sys.Fs.write_atomic("${out_dir}/${f.dmts_file_name}", f.dts.view_of())?
-                    if emit_sourcemap {
-                        std.sys.Fs.write_atomic("${out_dir}/${f.map_file_name}", f.source_map.view_of())?
-                        std.sys.Fs.write_atomic("${out_dir}/${f.internal_map_file_name}", f.internal_source_map.view_of())?
-                    }
-                    fi = fi + 1u64
-                }
-                if need_async {
-                    std.sys.Fs.write_atomic("${out_dir}/_taut_async.mjs", std.bytes.of_str(taut_cache.resolve_async_runtime_js(std_snap_opt)).view_of())?
-                }
-                if need_ui_js {
-                    let ui_js: str = taut_cache.resolve_ui_runtime_js(std_snap_opt)
-                    std.sys.Fs.write_atomic("${out_dir}/_taut_ui.mjs", std.bytes.of_str(ui_js).view_of())?
-                }
-                if need_ui_dts {
-                    let ui_dts: str = taut_cache.resolve_ui_runtime_dts(std_snap_opt)
-                    std.sys.Fs.write_atomic("${out_dir}/_taut_ui.d.ts", std.bytes.of_str(ui_dts).view_of())?
-                    std.sys.Fs.write_atomic("${out_dir}/_taut_ui.d.mts", std.bytes.of_str(ui_dts).view_of())?
-                }
-                if need_rpc_js {
-                    let rpc_js: str = taut_cache.resolve_rpc_runtime_js(std_snap_opt)
-                    std.sys.Fs.write_atomic("${out_dir}/_taut_rpc.mjs", std.bytes.of_str(rpc_js).view_of())?
-                }
-                if need_rpc_dts {
-                    let rpc_dts: str = taut_cache.resolve_rpc_runtime_dts(std_snap_opt)
-                    std.sys.Fs.write_atomic("${out_dir}/_taut_rpc.d.ts", std.bytes.of_str(rpc_dts).view_of())?
-                    std.sys.Fs.write_atomic("${out_dir}/_taut_rpc.d.mts", std.bytes.of_str(rpc_dts).view_of())?
-                }
-                if !emit_sourcemap {
-                    taut_cache.prune_stale_tautc_sourcemaps(out_dir)
-                }
-                if emit_pkg_json {
-                    let sm_names: Vec<str> = Vec.with_capacity(res.files.len())
-                    let smi: u64 = 0u64
-                    while smi < res.files.len() {
-                        sm_names.push(res.files[smi].module_name.clone())
-                        smi = smi + 1u64
-                    }
-                    let pj_name: view str = if manifest_pkg_name.len() > 0u64 { manifest_pkg_name } else { "taut-app" }
-                    let pj_bytes: std.bytes.Bytes = taut_cache.emit_package_json_bytes_ex(pj_name, sm_names, need_ui_js)
-                    std.sys.Fs.write_atomic("${out_dir}/package.json", pj_bytes.view_of())?
-                }
+                write_emitted_js_bundle(
+                    res,
+                    out_dir,
+                    runtime_check_specs,
+                    emit_sourcemap,
+                    emit_pkg_json,
+                    manifest_pkg_name,
+                    std_snap_opt,
+                )?
             }
             if emit_json {
                 let json: str = taut_js.dump_js_build_json(res, out_dir, runtime_check_specs)
@@ -1750,12 +1753,13 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
         let opt_mode_label: str = if opt_flag && !verified { "opt" } else { "none" }
         let erased_fns_json: str = "[]"
         let skipped_modulo_count: u64 = 0u64
+        let loaded_proj = load_tt_inputs_with_src_dir(root_path, manifest_src_dir)?
+        if !loaded_proj.ok {
+            std.sys.Stdio.eprintln("tautc build: ${loaded_proj.err_msg}")
+            return 1u8
+        }
+        let (proj_all_p, proj_all_s, proj_std_pairs) = augment_with_reachable_std(loaded_proj.rel_paths, loaded_proj.contents, std_snap_opt)
         if verified {
-            let loaded = load_tt_inputs_with_src_dir(root_path, manifest_src_dir)?
-            if !loaded.ok {
-                std.sys.Stdio.eprintln("tautc build --verified: ${loaded.err_msg}")
-                return 1u8
-            }
             let vopts = taut_verify.VerifyOptions {
                 z3_only: z3_only || ci_mode,
                 ci_mode,
@@ -1764,14 +1768,15 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
                 z3_path: "",
                 replay_counterexamples: true,
             }
-            let vres = verify_with_fp7_cache_std(
-                loaded.rel_paths,
-                loaded.contents.clone(),
+            let vres = verify_with_fp7_cache_std_snap(
+                loaded_proj.rel_paths.clone(),
+                loaded_proj.contents.clone(),
                 eff_cache_dir,
                 eff_cache_enabled && !ci_mode,
                 vopts,
                 active_std_sha,
                 taut_cache.zero_digest(),
+                std_snap_opt,
             )?
             if !vres.report.all_proved {
                 if emit_json {
@@ -1782,7 +1787,7 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
                 return 1u8
             }
             if opt_flag {
-                let es = taut_verify.filter_erasure_set_pure_sync(taut_verify.extract_bare_proved_fns(vres.report), loaded.contents.view_of())
+                let es = taut_verify.filter_erasure_set_pure_sync(taut_verify.extract_bare_proved_fns(vres.report), loaded_proj.contents.view_of())
                 es_hash = taut_verify.format_erasure_set_hash(es)
                 erased_fns_json = taut_verify.format_erasure_set_json_array(es)
                 skipped_modulo_count = es.skipped_modulo_count
@@ -1795,20 +1800,67 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
             }
             saved_verify = .Some(vres)
         }
-        let inc_res: taut_cache.IncrementalBuildResult = taut_cache.build_project_incremental_with_std(
-            root_path,
-            out_dir,
-            eff_cache_dir,
-            eff_cache_enabled && !ci_mode,
-            runtime_check_specs,
-            proj_opt,
-            es_hash,
-            emit_sourcemap,
-            emit_pkg_json,
-            manifest_pkg_name,
-            manifest_src_dir,
-            std_snap_opt,
-        )?
+        let inc_res: taut_cache.IncrementalBuildResult = if proj_std_pairs.len() == 0u64 {
+            taut_cache.build_project_incremental_with_std(
+                root_path,
+                out_dir,
+                eff_cache_dir,
+                eff_cache_enabled && !ci_mode,
+                runtime_check_specs,
+                proj_opt,
+                es_hash,
+                emit_sourcemap,
+                emit_pkg_json,
+                manifest_pkg_name,
+                manifest_src_dir,
+                std_snap_opt,
+            )?
+        } else {
+            let t_std = std.time.Timer.start()
+            let empty_only_std: std.Set<str> = std.Set.new()
+            let js_res: taut_js.JsBuildResult = taut_js.build_js_files_only_ex_opt_sm(
+                proj_all_p,
+                proj_all_s,
+                runtime_check_specs,
+                empty_only_std,
+                false,
+                false,
+                proj_opt,
+                emit_sourcemap,
+            )
+            let recomp: Vec<str> = Vec.new()
+            if js_res.ok {
+                write_emitted_js_bundle(
+                    js_res,
+                    out_dir,
+                    runtime_check_specs,
+                    emit_sourcemap,
+                    emit_pkg_json,
+                    manifest_pkg_name,
+                    std_snap_opt,
+                )?
+                let rfi: u64 = 0u64
+                while rfi < js_res.files.len() {
+                    recomp.push(js_res.files[rfi].module_name.clone())
+                    rfi = rfi + 1u64
+                }
+                taut_core.sort_strs(mut recomp)
+            }
+            let n_recomp: u32 = recomp.len().to_u32()
+            taut_cache.IncrementalBuildResult {
+                ok: js_res.ok,
+                runtime_js: std.bytes.Bytes.new(),
+                files: js_res.files,
+                diagnostics: js_res.diagnostics,
+                cache_enabled: false,
+                cache_dir: "",
+                cache_hits: 0u32,
+                cache_misses: n_recomp,
+                recompiled_modules: recomp,
+                skipped_modules: Vec.new(),
+                elapsed_ms: t_std.elapsed_ms(),
+            }
+        }
         if inc_res.ok && eff_cache_enabled && !ci_mode {
             match saved_verify {
                 .Some(vres) => {
