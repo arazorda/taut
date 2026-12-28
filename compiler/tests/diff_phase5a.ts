@@ -1873,6 +1873,120 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         c160Lsp.kill();
       }
 
+      // Commit 161: `has_cmt_on_fmt_tok[fi + 1]` guard in `only_added_rparen` preserving comment order & preventing merge (CLI + LSP + `tautc check`)
+      const c161Src = [
+        `module C161Fmt`,
+        `level L1`,
+        `realm server`,
+        `pub error E = | Bad`,
+        `pub opaque type MCtrl = fn(Int) -> Array(`,
+        `  Int, -- el_ctrl`,
+        `)`,
+        `pub opaque type MOrd = fn(Int) -> Array(`,
+        `  Int, -- el_ord`,
+        `  -- note_ord`,
+        `)`,
+        `pub opaque type MMrg = fn(Int) -> Array(`,
+        `  Int, -- el_mrg`,
+        `) -- mapper`,
+        `pub fn f_ord() -> Array(`,
+        `  Int, -- f_el_ord`,
+        `  -- f_note_ord`,
+        `) = []`,
+        `pub fn f_mrg() -> Array(`,
+        `  Int, -- f_el_mrg`,
+        `) -- f_mapper`,
+        `= []`,
+        `pub fn g(k: fn(a) -> a) -> fn(a) -> a -- identity`,
+        `  requires true`,
+        `  fails E`,
+        `= k`,
+        `pub fn f_tri(`,
+        `  x: Int,`,
+        `) -> Array(`,
+        `  Int, -- el`,
+        `  -- note`,
+        `) -- whole`,
+        `= []`,
+        `pub fn f_no_note(`,
+        `  x: Int,`,
+        `) -> Array(`,
+        `  Int, -- el2`,
+        `) -- whole2`,
+        `= []`,
+        `pub fn f_no_whole(`,
+        `  x: Int,`,
+        `) -> Array(`,
+        `  Int, -- el3`,
+        `  -- note3`,
+        `) = []`,
+        `pub fn f_nest(`,
+        `  x: Int,`,
+        `) -> Array(Array(`,
+        `  Int, -- el4`,
+        `)) -- whole4`,
+        `= []`,
+        `pub fn f_id(`,
+        `  x: Int,`,
+        `) -> -- f_identity`,
+        `  Int`,
+        `= x`,
+        ``,
+      ].join("\n");
+      const c161f1 = runBin(bin, ["fmt"], { input: c161Src });
+      const c161f2 = runBin(bin, ["fmt"], { input: c161f1.stdout });
+      check(c161f1.status === 0 && c161f2.status === 0 && c161f1.stdout === c161f2.stdout, `§4 c161 fmt failed or not idempotent:\n${c161f1.stderr}\n${c161f1.stdout}`);
+      const c161Out = c161f1.stdout;
+      check(c161Out.includes("pub opaque type MCtrl = fn(Int) -> Array(Int)  -- el_ctrl\n"), `§4 c161 single-comment control drifted:\n${c161Out}`);
+      check(c161Out.includes("-- el_ord\n-- note_ord\npub opaque type MOrd = fn(Int) -> Array(Int)\n"), `§4 c161 opaque type comment order reversed:\n${c161Out}`);
+      check(c161Out.includes("-- el_mrg\npub opaque type MMrg = fn(Int) -> Array(Int)  -- mapper\n") && !c161Out.includes("-- el_mrg  -- mapper"), `§4 c161 opaque type closing comment merged:\n${c161Out}`);
+      check(c161Out.includes("-- f_el_ord\n-- f_note_ord\npub fn f_ord() -> Array(Int)\n= []\n"), `§4 c161 fn comment order reversed:\n${c161Out}`);
+      check(c161Out.includes("-- f_el_mrg\npub fn f_mrg() -> Array(Int)  -- f_mapper\n= []\n") && !c161Out.includes("-- f_el_mrg  -- f_mapper"), `§4 c161 fn closing comment merged:\n${c161Out}`);
+      check(c161Out.includes("-> (fn(a) -> a)  -- identity\n"), `§4 c161 FnTy return-type identity comment drifted:\n${c161Out}`);
+      check(
+        c161Out.includes("  x: Int,\n-- el\n-- note\n) -> Array(Int)  -- whole\n") &&
+          !c161Out.includes("-- el  -- note") &&
+          !c161Out.includes("-- note  -- whole") &&
+          c161Out.includes("  x: Int,\n-- el2\n) -> Array(Int)  -- whole2\n") &&
+          !c161Out.includes("-- el2  -- whole2") &&
+          c161Out.includes("  x: Int,\n-- el3\n-- note3\n) -> Array(Int)\n") &&
+          !c161Out.includes("-- el3  -- note3") &&
+          c161Out.includes("  x: Int,\n-- el4\n) -> Array(Array(Int))  -- whole4\n") &&
+          !c161Out.includes("-- el4  -- whole4") &&
+          c161Out.includes(") -> Int  -- f_identity\n"),
+        `§4 c161 multi-param ') -> Array(...)' comments merged or reversed:\n${c161Out}`,
+      );
+
+      const c161Dir = join(tmp, "c161_proj");
+      writeProjFile(c161Dir, "src/C161Fmt.tt", c161Src);
+      const c161Pre = runBin(bin, ["check", c161Dir]);
+      check(c161Pre.status === 0, `§4 c161 pre-fmt tautc check failed:\n${c161Pre.stderr}\n${c161Pre.stdout}`);
+      check(runBin(bin, ["fmt", "--write", join(c161Dir, "src/C161Fmt.tt")]).status === 0, `§4 c161 fmt --write failed`);
+      const c161Post = runBin(bin, ["check", c161Dir]);
+      check(c161Post.status === 0, `§4 c161 post-fmt tautc check failed:\n${c161Post.stderr}\n${c161Post.stdout}`);
+      check(runBin(bin, ["fmt", "--check", join(c161Dir, "src/C161Fmt.tt")]).status === 0, `§4 c161 fmt --check after write must pass`);
+
+      const c161LspDir = join(tmp, "c161_lsp");
+      writeProjFile(c161LspDir, "src/C161Fmt.tt", c161Src);
+      const c161Lsp = new LspClient(bin, ["--stdio"]);
+      try {
+        await c161Lsp.request("initialize", { processId: process.pid, rootUri: pathToFileURL(c161LspDir).href, capabilities: {} });
+        c161Lsp.notify("initialized", {});
+        const c161Uri = pathToFileURL(join(c161LspDir, "src/C161Fmt.tt")).href;
+        c161Lsp.notify("textDocument/didOpen", { textDocument: { uri: c161Uri, languageId: "taut", version: 1, text: c161Src } });
+        await c161Lsp.waitForNotification("textDocument/publishDiagnostics");
+        const c161FmtResp = await c161Lsp.request("textDocument/formatting", {
+          textDocument: { uri: c161Uri },
+          options: { tabSize: 2, insertSpaces: true },
+        });
+        check(Array.isArray(c161FmtResp.result) && c161FmtResp.result[0]?.newText === c161Out, `§4 c161 LSP formatting diverged from CLI fmt`);
+        await c161Lsp.request("shutdown", null);
+        c161Lsp.notify("exit", null);
+        await c161Lsp.waitForExit();
+      } finally {
+        c161Lsp.kill();
+      }
+
       console.log(`  [§4] tautc init (3 templates), taut.toml defaults/overrides, fmt & --version: OK`);
     }
 
