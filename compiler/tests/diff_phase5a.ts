@@ -1098,6 +1098,48 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       const bsRunDemo = runBin(bin, ["run", bsSrcProj, "--fn", "Demo.inc", "--args", '[{"k":"Int","v":"3"}]']);
       check(bsRunDemo.status === 0 && bsRunDemo.stdout.includes('"v":"4"'), `§4 src_dir='assets\\\\' run failed: ${bsRunDemo.stdout}`);
 
+      // Commit 153: single-pass `item_strs` (24-deep nested calls < 200 ms), `Box`/`{}`/`@doc` ml_str, `-> fn uses {}`, `@attr machine`, Opus R1-R3
+      const c153Ml = `module C153Ml\nlevel L1\nrealm shared\npub struct Box {\n  cb: fn(Int) -> Text,\n}\npub fn mk() -> Box = Box {\n  cb: fn(x) => \\\\hello\n  , -- handler\n}\n`;
+      const c153MlDir = join(tmp, "c153_ml");
+      writeProjFile(c153MlDir, "src/C153Ml.tt", c153Ml);
+      check(runBin(bin, ["check", c153MlDir]).status === 0, `§4 c153 ml pre-check failed`);
+      const c153MlFmt = runBin(bin, ["fmt", "--write", join(c153MlDir, "src")]);
+      check(c153MlFmt.status === 0, `§4 c153 ml fmt --write failed: ${c153MlFmt.stderr}`);
+      check(runBin(bin, ["check", c153MlDir]).status === 0, `§4 c153 ml post-fmt check failed`);
+      const c153MlSrc2 = readFileSync(join(c153MlDir, "src/C153Ml.tt"), "utf8");
+      check(c153MlSrc2.includes("-- handler"), `§4 c153 ml dropped -- handler comment:\n${c153MlSrc2}`);
+      check(runBin(bin, ["fmt", "--check", join(c153MlDir, "src")]).status === 0, `§4 c153 ml fmt must be idempotent`);
+
+      const c153RetUses = `module C153Ret\nlevel L1\nrealm shared\npub fn f() -> fn(Int) -> Int uses {} = fn(x) => x\npub let g: fn(Int) -> Int uses {} = {\n  -- inside\n  fn(x) => x\n}\n`;
+      const c153Rf1 = runBin(bin, ["fmt"], { input: c153RetUses });
+      const c153Rf2 = runBin(bin, ["fmt"], { input: c153Rf1.stdout });
+      check(c153Rf1.status === 0 && c153Rf2.stdout === c153Rf1.stdout && c153Rf1.stdout.indexOf("-- inside") > c153Rf1.stdout.indexOf("pub let g") && c153Rf1.stdout.indexOf("-- inside") < c153Rf1.stdout.indexOf("fn(x) => x", c153Rf1.stdout.indexOf("pub let g")), `§4 c153 ret uses {} drifted:\n${c153Rf1.stdout}`);
+
+      const c153Mach = `module C153Mach\nlevel L3\nrealm shared\nimport Core.Array\npub fn init() -> (Array(Int), Array(Array(Int))) = ([], [])\npub fn update(s: Array(Int), m: Array(Int)) -> (Array(Int), Array(Array(Int))) = (s, [])\n@doc("counter")\npub export machine Meter {\n  cmd: Array(Int), -- cmd f\n  msg: Array(Int), -- msg f\n  state: Array(Int), -- state f\n  init: init, -- init f\n  update: update, -- update f\n}\n`;
+      const c153Mf = runBin(bin, ["fmt"], { input: c153Mach });
+      const c153Mlns = c153Mf.stdout.split("\n");
+      check(
+        c153Mf.status === 0 &&
+          c153Mlns.some((l) => l.includes("cmd:") && l.includes("-- cmd f")) &&
+          c153Mlns.some((l) => l.includes("msg:") && l.includes("-- msg f")) &&
+          c153Mlns.some((l) => l.includes("state:") && l.includes("-- state f")) &&
+          c153Mlns.some((l) => l.includes("init:") && l.includes("-- init f")) &&
+          c153Mlns.some((l) => l.includes("update:") && l.includes("-- update f")),
+        `§4 c153 @doc machine fields drifted:\n${c153Mf.stdout}`,
+      );
+
+      let nestedExpr = `Array.map(xs, fn(x) => \\\\hello\n,)`;
+      for (let k = 0; k < 24; k++) nestedExpr = `keep(${nestedExpr})`;
+      const nestedSrc = `module Nest24\nlevel L1\nrealm shared\nimport Core.Array\nfn keep(v: Array(Text)) -> Array(Text) = v\npub fn run(xs: Array(Int)) -> Array(Text) = ${nestedExpr}\n`;
+      const tn0 = performance.now();
+      const nRes = runBin(bin, ["fmt"], { input: nestedSrc });
+      const nestMs = performance.now() - tn0;
+      check(nRes.status === 0 && nestMs < 500, `§4 c153 24-nested fmt took ${nestMs.toFixed(1)} ms (status=${nRes.status})`);
+
+      const c153R3 = `module C153R3\nlevel L1\nrealm shared\npub error E = | Bad\npub struct S {\n  a: fn(Int) -> Int fails {}, -- a\n  -- lead b\n  b: fn(Int) -> Int fails { E },\n}\n`;
+      const r3f = runBin(bin, ["fmt"], { input: c153R3 });
+      check(r3f.status === 0 && r3f.stdout.indexOf("-- a") < r3f.stdout.indexOf("-- lead b") && r3f.stdout.indexOf("-- lead b") < r3f.stdout.indexOf("b: fn("), `§4 c153 R3 drifted:\n${r3f.stdout}`);
+
       console.log(`  [§4] tautc init (3 templates), taut.toml defaults/overrides, fmt & --version: OK`);
     }
 

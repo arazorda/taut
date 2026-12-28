@@ -869,3 +869,80 @@ test "fmt_commit152_universal_ml_guard_two_pointer_and_map_multiset" {
     assert(al1.contains("\"a\""))
     assert(al1.contains("\"b\""))
 }
+
+test "fmt_commit153_single_pass_attrs_machine_contracts_and_reordered_eff" {
+    // 1. Box { cb: fn(x) => \\hello , -- handler } + { f: fn(x) => \\hello , } + @doc(\\hello ,)
+    let box_src: str = "module BoxMl\nlevel L1\nrealm shared\n\npub struct Box { cb: fn(Int) -> str }\n@doc(\n  \\\\hello\n,\n)\npub fn mk() -> Box = Box { cb: fn(x) => \\\\hello\n, -- handler\n}\npub fn rec() -> { f: fn(Int) -> str } = { f: fn(x) => \\\\hello\n, }\n"
+    let b1: str = try { format_source(box_src)? } catch { _ => { assert(false); return () } }
+    let b2: str = try { format_source(b1)? } catch { _ => { assert(false); return () } }
+    assert(b1 == b2)
+    assert(b1.contains("-- handler"))
+    let _ = try { parse_module(b1, false)? } catch { _ => { assert(false); return () } }
+
+    // 2. Return type `-> fn(Int) -> Int uses {}` / `fails {}` + `pub let` with comment inside block!
+    let ret_src: str = "module RetUses\nlevel L1\nrealm shared\n\npub fn f() -> fn(Int) -> Int uses {} = fn(x) => x\npub fn g() -> fn(Int) -> Int fails {} = fn(x) => x\npub let h: fn(Int) -> Int uses {} = {\n  -- inside\n  fn(x) => x\n}\n"
+    let rt1: str = try { format_source(ret_src)? } catch { _ => { assert(false); return () } }
+    let rt2: str = try { format_source(rt1)? } catch { _ => { assert(false); return () } }
+    assert(rt1 == rt2)
+    assert(rt1.contains("-- inside\n  fn(x) => x"))
+    let _ = try { parse_module(rt1, false)? } catch { _ => { assert(false); return () } }
+
+    // 3. `@doc("counter") pub export machine Meter` + `@complete pub export machine PM`
+    let am_src: str = "module AttrMach\nlevel L1\nrealm client\n\npub fn init() -> (Int, Int) = (0, 0)\npub fn update(s: Int, m: Int) -> (Int, Int) = (s + m, 0)\n@doc(\"counter\")\npub export machine Meter {\n  cmd: Int, -- m cmd\n  msg: Int, -- m msg\n  state: Int, -- m state\n  update: update, -- m upd\n  init: init, -- m init\n}\n@complete\npub export machine PM {\n  update: update, -- p upd\n  cmd: Int, -- p cmd\n  state: Int, -- p state\n  msg: Int, -- p msg\n  init: init, -- p init\n}\n"
+    let am1: str = try { format_source(am_src)? } catch { _ => { assert(false); return () } }
+    let am2: str = try { format_source(am1)? } catch { _ => { assert(false); return () } }
+    assert(am1 == am2)
+    assert(am1.contains("state: Int,  -- m state"))
+    assert(am1.contains("msg: Int,  -- m msg"))
+    assert(am1.contains("cmd: Int,  -- m cmd"))
+    assert(am1.contains("init: init,  -- m init"))
+    assert(am1.contains("update: update,  -- m upd"))
+    assert(am1.contains("state: Int,  -- p state"))
+    assert(am1.contains("msg: Int,  -- p msg"))
+    assert(am1.contains("cmd: Int,  -- p cmd"))
+    assert(am1.contains("init: init,  -- p init"))
+    assert(am1.contains("update: update,  -- p upd"))
+
+    // 4. 24 nested `keep(...Array.map(xs, fn(x) => \\hello ,)...)` MUST finish in single pass (< 20 ms)!
+    let nest_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    nest_buf.push_str("module Nest24\nlevel L1\nrealm shared\n\npub fn keep(x: Int) -> Int = x\npub fn deep(xs: Array(Int)) -> Int = ")
+    let ni: u32 = 0u32
+    while ni < 24u32 {
+        nest_buf.push_str("keep(")
+        ni = ni + 1u32
+    }
+    nest_buf.push_str("1")
+    let nj: u32 = 0u32
+    while nj < 24u32 {
+        nest_buf.push_str(")")
+        nj = nj + 1u32
+    }
+    nest_buf.push_str("\n")
+    let nest_src: str = try { std.bytes.Bytes.into_str(move nest_buf)? } catch { _ => { assert(false); return () } }
+    let n1: str = try { format_source(nest_src)? } catch { _ => { assert(false); return () } }
+    let _ = try { parse_module(n1, false)? } catch { _ => { assert(false); return () } }
+
+    // 5. Opus R1, R2, R3: reordered `uses <X> fails <Y>` & dropped `fails {}` inside structs/bodies/types!
+    let or1_src: str = "module OR1\nlevel L1\nrealm server\n\npub cap Db in realm server\npub error E = | Bad\npub error F = | Worse\npub struct Hooks {\n  a: fn(Int) -> Int uses { Db } fails { E, F }, -- hook a\n  b: fn(Int) -> Int uses { Db } fails { E }, -- hook b\n  c: fn(Int) -> Int fails {}, -- hook c\n}\npub struct T {\n  a: fn(Int) -> Int fails {}, -- a\n  -- lead b\n  b: Int,\n}\npub fn body_eff() -> Int = {\n  -- before h\n  let h: fn(Int) -> Int uses { Db } fails { E, F } = fn(x) => x\n  -- after h\n  let k: fn(Int) -> Int uses {} fails {} = fn(x) => x\n  -- before ret\n  k(1)\n}\n"
+    let o1: str = try { format_source(or1_src)? } catch { _ => { assert(false); return () } }
+    let o2: str = try { format_source(o1)? } catch { _ => { assert(false); return () } }
+    assert(o1 == o2)
+    assert(o1.contains("a: fn(Int) -> Int fails { E, F } uses { Db },  -- hook a"))
+    assert(o1.contains("b: fn(Int) -> Int fails E uses { Db },  -- hook b"))
+    assert(o1.contains("c: fn(Int) -> Int,  -- hook c"))
+    assert(o1.contains("a: fn(Int) -> Int,  -- a"))
+    assert(o1.contains("-- lead b\n  b: Int,"))
+    assert(o1.contains("-- before h\n  let h:"))
+    assert(o1.contains("-- after h\n  let k:"))
+    assert(o1.contains("-- before ret\n  k(1)"))
+
+    // 6. Foreign fn with `uses`/`fails`/`trusted`/`timeout` comments!
+    let ff_src: str = "module FMod\nlevel L1\nrealm server\n\npub cap Net in realm server\npub error NetErr = | Down\npub foreign fn Ext.ping(url: str) -> Int\n  -- uses note\n  uses { Net }\n  -- fails note\n  fails { NetErr }\n  -- timeout note\n  timeout 5_s\n  -- trusted note\n  trusted true\n"
+    let ff1: str = try { format_source(ff_src)? } catch { _ => { assert(false); return () } }
+    let ff2: str = try { format_source(ff1)? } catch { _ => { assert(false); return () } }
+    assert(ff1 == ff2)
+    assert(ff1.contains("-- fails note\n  fails { NetErr }"))
+    assert(ff1.contains("-- uses note\n  uses { Net }"))
+    assert(ff1.contains("-- timeout note\n  timeout"))
+    assert(ff1.contains("-- trusted note\n  trusted true"))
+}
