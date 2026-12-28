@@ -38,34 +38,34 @@ tautc build --js --verified --opt --sourcemap --emit-pkg-json --out dist   # cor
 tautc lsp --stdio                      # stdio LSP 3.17 server for editors
 ```
 
-## Measured Performance & Binary Stats (Phase 5A / v1.0.0 — Commit 158)
+## Measured Performance & Binary Stats (Phase 5A / v1.0.0 — Commit 159)
 
 Measured on `darwin/arm64` · `blood 0.0.25 (store vintage #e480e909)` · `Z3 5.5.0` · `bun 1.4.5` (JSC) · `node v26.15.1` (V8 `14.6.202.34-node.59`):
 
 | Metric | Measured Result |
 |---|---|
-| Release binary (`--opt 3 --lto thin`) | **`7.68 MiB`** (`8,054,163 B`), libc-only (`/usr/lib/libSystem.B.dylib`) |
-| Compiler test suite (`normal` / `--asan` / `--ubsan`) | **`180/180 PASS`** (0 leaks, 0 ASan/UBSan issues) |
+| Release binary (`--opt 3 --lto thin`) | **`7.68 MiB`** (`8,054,179 B`), libc-only (`/usr/lib/libSystem.B.dylib`) |
+| Compiler test suite (`normal` / `--asan` / `--ubsan`) | **`181/181 PASS`** (0 leaks, 0 ASan/UBSan issues) |
 | Sync-only UI/RPC/Async runtime overhead | **`0 B`** |
 | `_taut_async.mjs` / `_taut_sim.mjs` | `2,523 B` / `4,257 B` `gzip -9` |
 | `_taut_ui.mjs` / `_taut_rpc.mjs` | `4,666 B` / `1,348 B` `gzip -9` |
 | V8 `--trace-deopt` steady-state audit | **`0` deopts** in emitted core functions |
-| Phase 5A exit gate (`bun run test:phase5a`) | **`71/71 PASS`** (`319.3 s`, `0` zombie `z3`) |
+| Phase 5A exit gate (`bun run test:phase5a`) | **`71/71 PASS`** (`322.2 s`, `0` zombie `z3`) |
 
 ### `bench_phase4.ts` (`--verified --opt` vs. Hand-Written Exact-Math Validated JS)
 
 | Workload | Bun (JSC) Def → Opt | Bun `Opt/Hand` | Node (V8) Def → Opt | Node `Opt/Hand` |
 |---|---:|---:|---:|---:|
-| `ledger.transfer (facade)` | `310.6 → 297.4 ns` | **`1.119x`** | `269.2 → 246.5 ns` | **`1.162x`** |
-| `inventory.reserve (facade)` | `32.4 → 33.1 ns` | **`1.332x`** | `76.4 → 74.8 ns` | **`1.379x`** |
-| `invoice.50 items (facade)` | `1,776.4 → 1,758.5 ns` | **`1.148x`** | `3,023.7 → 2,976.8 ns` | **`1.256x`** |
-| `ledger (internal fast path)` | `12.5 → 6.5 ns` (`1.94x`) | **`0.997x`** | `12.3 → 2.8 ns` (`4.45x`) | **`0.306x`** |
-| `inventory (internal fast path)` | `3.6 → 3.1 ns` (`1.17x`) | **`0.989x`** | `4.3 → 2.8 ns` (`1.53x`) | **`0.941x`** |
-| `invoice.50 (internal fast path)` | `55.7 → 45.6 ns` (`1.22x`) | **`0.871x`** | `56.6 → 30.6 ns` (`1.85x`) | **`0.676x`** |
-| `map \|> count_by (1k, fused)` | `19,484.2 → 771.8 ns` (`25.2x`) | **`1.021x`** | `3,745.0 → 544.2 ns` (`6.9x`) | **`1.067x`** |
-| `map \|> all (1k, fused)` | `14,737.4 → 636.0 ns` (`23.2x`) | **`0.941x`** | `3,580.7 → 512.5 ns` (`7.0x`) | **`0.996x`** |
+| `ledger.transfer (facade)` | `310.9 → 296.6 ns` | **`1.111x`** | `272.0 → 245.7 ns` | **`1.160x`** |
+| `inventory.reserve (facade)` | `32.7 → 33.2 ns` | **`1.321x`** | `77.3 → 75.3 ns` | **`1.352x`** |
+| `invoice.50 items (facade)` | `1,769.0 → 1,757.2 ns` | **`1.158x`** | `3,017.4 → 2,989.9 ns` | **`1.274x`** |
+| `ledger (internal fast path)` | `12.5 → 6.4 ns` (`1.95x`) | **`0.990x`** | `12.3 → 2.8 ns` (`4.47x`) | **`0.307x`** |
+| `inventory (internal fast path)` | `3.5 → 3.0 ns` (`1.16x`) | **`0.977x`** | `4.3 → 2.8 ns` (`1.54x`) | **`0.914x`** |
+| `invoice.50 (internal fast path)` | `54.0 → 46.9 ns` (`1.15x`) | **`0.899x`** | `57.1 → 30.5 ns` (`1.87x`) | **`0.675x`** |
+| `map \|> count_by (1k, fused)` | `19,376.1 → 787.2 ns` (`24.6x`) | **`1.072x`** | `3,761.7 → 550.4 ns` (`6.8x`) | **`1.056x`** |
+| `map \|> all (1k, fused)` | `14,782.4 → 718.0 ns` (`20.6x`) | **`1.055x`** | `3,548.5 → 484.3 ns` (`7.3x`) | **`1.024x`** |
 
-Peak `Opt/Hand`: **Bun `1.332x`**, **Node `1.379x`** (both well under the `1.50x` stretch target and `2.00x` hard gate).
+Peak `Opt/Hand`: **Bun `1.321x`**, **Node `1.352x`** (both well under the `1.50x` stretch target and `2.00x` hard gate).
 
 ## Guarantees vs. Non-Guarantees
 
@@ -85,7 +85,7 @@ Peak `Opt/Hand`: **Bun `1.332x`**, **Node `1.379x`** (both well under the `1.50x
 - [compiler/PHASE3A_REPORT.md](compiler/PHASE3A_REPORT.md) — Phase 3A: Structured Async, Static DI, FFI & DPOR Simulation (`phase3a-freeze` `e2c06ac`)
 - [compiler/PHASE3B_REPORT.md](compiler/PHASE3B_REPORT.md) — Phase 3B: `Taut UI`, React 19 Adapter, Shared `remote fn` & `import-jsx` (`phase3b-freeze` `5441241`)
 - [compiler/PHASE4_REPORT.md](compiler/PHASE4_REPORT.md) — Phase 4: Proof-Guided Optimization, Certified Loop Fusion & Facade Fast Paths (`phase4-freeze` `7aabe66`)
-- [compiler/PHASE5A_REPORT.md](compiler/PHASE5A_REPORT.md) — Phase 5A: v1.0 DX, `taut_lsp`, VLQ v3 Sourcemaps & Packaging (Commit 158)
+- [compiler/PHASE5A_REPORT.md](compiler/PHASE5A_REPORT.md) — Phase 5A: v1.0 DX, `taut_lsp`, VLQ v3 Sourcemaps & Packaging (Commit 159)
 
 ## Prerequisites
 

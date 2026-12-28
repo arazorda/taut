@@ -1553,19 +1553,29 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         `  unspecified extra -- unspec3`,
         `  ensures true -- post3`,
         `= Out { ok: unspecified, extra: 3 }`,
-        `pub struct B { a: { x: Int }, b: Int }`,
-        `pub fn arr(x: Int) -> Array(Array({ x: Int })) = [`,
-        `  [{ x: x }], -- first`,
-        `  [{ x: x }], -- second`,
+        `pub struct B { a: Int, b: Int }`,
+        `pub fn arr(x: Int) -> Array(Array(Int)) = [`,
+        `  [{`,
+        `    x`,
+        `  },], -- first`,
+        `  [{`,
+        `    x`,
+        `  },], -- second`,
         `]`,
-        `pub fn pair(r: B, t: ({ x: Int }, Int)) -> Int = 0`,
+        `pub fn pair(r: B, t: (Int, Int)) -> Int = 0`,
         `pub fn call_it(x: Int) -> Int = pair(`,
-        `  r: B { a: { x: x }, b: x }, -- first struct`,
-        `  t: ({ x: x }, x), -- first tuple`,
+        `  r: B { a: {`,
+        `    x`,
+        `  }, b: x, }, -- first struct`,
+        `  t: ({`,
+        `    x`,
+        `  }, x,), -- first tuple`,
         `)`,
-        `pub fn mt(x: Int) -> ({ x: Int }, Int) = match x {`,
-        `  0 => ({ x: x }, x), -- zero arm`,
-        `  _ => ({ x: x }, x),`,
+        `pub fn mt(x: Int) -> (Int, Int) = match x {`,
+        `  0 => ({`,
+        `    x`,
+        `  }, x,), -- zero arm`,
+        `  _ => (x, x),`,
         `}`,
         `pub fn dp(`,
         `  a: Int,`,
@@ -1594,11 +1604,11 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         `§4 c158 mixed unspecified comments drifted:\n${c158Out}`,
       );
       check(
-        c158Out.includes("-- first\n") &&
-          c158Out.includes("-- second\n") &&
-          c158Out.includes("-- first struct\n") &&
-          c158Out.includes("-- first tuple\n") &&
-          c158Out.includes("-- zero arm\n") &&
+        c158Out.includes("],  -- first\n") &&
+          c158Out.includes("],  -- second\n") &&
+          c158Out.includes("},  -- first struct\n") &&
+          c158Out.includes("),  -- first tuple\n") &&
+          c158Out.includes("),  -- zero arm\n") &&
           c158Out.includes("b: fn(Int) -> fn(Int) -> Int,  -- about b"),
         `§4 c158 nested comma / double-paren comments drifted:\n${c158Out}`,
       );
@@ -1635,6 +1645,138 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         await c158Lsp.waitForExit();
       } finally {
         c158Lsp.kill();
+      }
+
+      // Commit 159: exact `paren_stripped` stack, token-stream `is_tok_in_sig_ret_type`, `KwUnreachable`/`Question` + `skip_unspec_name` (CLI + LSP + `tautc check`)
+      const c159Src = [
+        `module C159Fmt`,
+        `level L1`,
+        `realm server`,
+        `pub struct UOut { unspecified: Bool, extra: Int }`,
+        `pub fn u1(x: Bool) -> UOut`,
+        `  requires x || unreachable -- pre`,
+        `  unspecified extra -- free`,
+        `  ensures true`,
+        `= UOut { unspecified: x, extra: 1 }`,
+        `pub fn u2(x: Bool) -> UOut`,
+        `  ensures unreachable -- unreach`,
+        `  unspecified extra -- unspec2`,
+        `  ensures true -- ens2`,
+        `= UOut { unspecified: x, extra: 2 }`,
+        `pub fn u3(x: Bool) -> UOut`,
+        `  unspecified unspecified -- u1`,
+        `  requires true`,
+        `  unspecified extra -- u2`,
+        `= UOut { unspecified: x, extra: 3 }`,
+        `pub fn id(x: Int) -> Int = x`,
+        `pub fn inner(a: Int, b: Int) -> Int = a + b`,
+        `pub fn outer(v: Int) -> Int = v`,
+        `pub fn pair(p: Int, q: Int) -> Int = p + q`,
+        `pub fn pair_t(p: (Int, (Int, Int)), q: Int) -> Int = q`,
+        `pub fn arr(x: Int) -> Array(Int) = [`,
+        `  id(x: id(x: id(x: {`,
+        `    x`,
+        `  },),),),`,
+        `  x, -- second`,
+        `]`,
+        `pub fn call_o(x: Int) -> Int = pair(`,
+        `  p: outer(v: inner(a: if x > 0 { 1 } else { 0 }, b: x)), -- about outer`,
+        `  q: x, -- about q`,
+        `)`,
+        `pub fn call_t(x: Int) -> Int = pair_t(`,
+        `  p: (x, ({`,
+        `    x`,
+        `  }, x,),), -- about outer tuple`,
+        `  q: x, -- about qt`,
+        `)`,
+        `pub fn mt_t(x: Int) -> (Int, (Int, Int)) = match x {`,
+        `  0 => (x, ({`,
+        `    x`,
+        `  }, x,),), -- zero arm`,
+        `  _ => (x, (x, x)),`,
+        `}`,
+        `pub fn inc(x: Int) -> Int = x + 1`,
+        `pub fn pick(f: fn(Int) -> Int) -> fn(Int) -> Int = f`,
+        `pub fn select(a: Text, b: Int) -> Int = b`,
+        `pub fn run(x: Int) -> Int = {`,
+        `  let g: fn(Int) -> Int = pick(`,
+        `    f: inc, -- argA`,
+        `  ) -- wholeA`,
+        `  let h = fn(z: Int) -> Int => id(`,
+        `    x: z, -- argument`,
+        `  ) -- entire call`,
+        `  let s = select(`,
+        `    a: "go -> next",`,
+        `    b: x, -- argS`,
+        `  ) -- wholeS`,
+        `  g(h(s))`,
+        `}`,
+        ``,
+      ].join("\n");
+      const c159f1 = runBin(bin, ["fmt"], { input: c159Src });
+      const c159f2 = runBin(bin, ["fmt"], { input: c159f1.stdout });
+      check(c159f1.status === 0 && c159f2.status === 0 && c159f1.stdout === c159f2.stdout, `§4 c159 fmt failed or not idempotent:\n${c159f1.stderr}\n${c159f1.stdout}`);
+      const c159Out = c159f1.stdout;
+      check(
+        c159Out.includes("requires x || unreachable  -- pre") &&
+          c159Out.includes("unspecified extra  -- free") &&
+          c159Out.includes("ensures unreachable  -- unreach") &&
+          c159Out.includes("unspecified extra  -- unspec2") &&
+          c159Out.includes("ensures true  -- ens2") &&
+          c159Out.includes("unspecified unspecified  -- u1") &&
+          c159Out.includes("unspecified extra  -- u2"),
+        `§4 c159 unreachable / unspecified unspecified comments drifted:\n${c159Out}`,
+      );
+      check(
+        c159Out.includes("x,  -- second\n") &&
+          c159Out.includes("),  -- about outer\n") &&
+          c159Out.includes("q: x,  -- about q\n") &&
+          c159Out.includes("),  -- about outer tuple\n") &&
+          c159Out.includes("q: x,  -- about qt\n") &&
+          c159Out.includes("),  -- zero arm\n"),
+        `§4 c159 deep paren_stripped comments drifted:\n${c159Out}`,
+      );
+      check(
+        !c159Out.includes("-- argA  -- wholeA") &&
+          !c159Out.includes("-- argument  -- entire call") &&
+          !c159Out.includes("-- argS  -- wholeS") &&
+          c159Out.includes("-- argA") &&
+          c159Out.includes("-- wholeA") &&
+          c159Out.includes("-- argument") &&
+          c159Out.includes("-- entire call") &&
+          c159Out.includes("-- argS") &&
+          c159Out.includes("-- wholeS"),
+        `§4 c159 sig_ret_type token-stream guard merged call comments:\n${c159Out}`,
+      );
+
+      const c159Dir = join(tmp, "c159_proj");
+      writeProjFile(c159Dir, "src/C159Fmt.tt", c159Src);
+      const c159Pre = runBin(bin, ["check", c159Dir]);
+      check(c159Pre.status === 0, `§4 c159 pre-fmt tautc check failed:\n${c159Pre.stderr}\n${c159Pre.stdout}`);
+      check(runBin(bin, ["fmt", "--write", join(c159Dir, "src/C159Fmt.tt")]).status === 0, `§4 c159 fmt --write failed`);
+      const c159Post = runBin(bin, ["check", c159Dir]);
+      check(c159Post.status === 0, `§4 c159 post-fmt tautc check failed:\n${c159Post.stderr}\n${c159Post.stdout}`);
+      check(runBin(bin, ["fmt", "--check", join(c159Dir, "src/C159Fmt.tt")]).status === 0, `§4 c159 fmt --check after write must pass`);
+
+      const c159LspDir = join(tmp, "c159_lsp");
+      writeProjFile(c159LspDir, "src/C159Fmt.tt", c159Src);
+      const c159Lsp = new LspClient(bin, ["--stdio"]);
+      try {
+        await c159Lsp.request("initialize", { processId: process.pid, rootUri: pathToFileURL(c159LspDir).href, capabilities: {} });
+        c159Lsp.notify("initialized", {});
+        const c159Uri = pathToFileURL(join(c159LspDir, "src/C159Fmt.tt")).href;
+        c159Lsp.notify("textDocument/didOpen", { textDocument: { uri: c159Uri, languageId: "taut", version: 1, text: c159Src } });
+        await c159Lsp.waitForNotification("textDocument/publishDiagnostics");
+        const c159FmtResp = await c159Lsp.request("textDocument/formatting", {
+          textDocument: { uri: c159Uri },
+          options: { tabSize: 2, insertSpaces: true },
+        });
+        check(Array.isArray(c159FmtResp.result) && c159FmtResp.result[0]?.newText === c159Out, `§4 c159 LSP formatting diverged from CLI fmt`);
+        await c159Lsp.request("shutdown", null);
+        c159Lsp.notify("exit", null);
+        await c159Lsp.waitForExit();
+      } finally {
+        c159Lsp.kill();
       }
 
       console.log(`  [§4] tautc init (3 templates), taut.toml defaults/overrides, fmt & --version: OK`);
