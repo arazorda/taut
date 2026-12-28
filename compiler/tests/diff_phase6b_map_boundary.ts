@@ -1140,6 +1140,138 @@ async function main(): Promise<void> {
       check(threwOnMut && firstKey.a === 1, "§8 egressed struct key must reject mutation");
     }
 
+    // -------------------------------------------------------------------------
+    // §9. Verifier Adversarial Regressions (Tuple-ADT Set, String/Concat, Object.prototype._bf/_tag)
+    // -------------------------------------------------------------------------
+    {
+      // 9a. 5-field tuple-ADT Map-backed Set node AND 4-field tuple-ADT Set node traversal
+      const emptyTupleNode = { _tag: 0 };
+      const mapBackedSetTree = {
+        _tag: 1,
+        _0: 3,
+        _1: 20,
+        _2: undefined,
+        _3: { _tag: 1, _0: 1, _1: 10, _2: undefined, _3: emptyTupleNode, _4: emptyTupleNode },
+        _4: { _tag: 1, _0: 1, _1: 30, _2: undefined, _3: emptyTupleNode, _4: emptyTupleNode },
+      };
+      const keys5 = mod.setTreeKeys(mapBackedSetTree);
+      check(
+        JSON.stringify(keys5) === JSON.stringify([10, 20, 30]),
+        `§9a 5-field tuple-ADT Set keys mismatch: ${JSON.stringify(keys5)}`,
+      );
+      const eg5 = mod.egressSetInt(mapBackedSetTree);
+      check(
+        JSON.stringify(Array.from(eg5)) === JSON.stringify([10, 20, 30]),
+        `§9a 5-field tuple-ADT Set egress mismatch`,
+      );
+      const enc5 = mod.wireSetInt._encode(mapBackedSetTree);
+      check(
+        JSON.stringify(enc5) === JSON.stringify([10, 20, 30]),
+        `§9a 5-field tuple-ADT Set wire encode mismatch`,
+      );
+
+      const tuple4SetTree = {
+        _tag: 1,
+        _0: 3,
+        _1: 20,
+        _2: { _tag: 1, _0: 1, _1: 10, _2: emptyTupleNode, _3: emptyTupleNode },
+        _3: { _tag: 1, _0: 1, _1: 30, _2: emptyTupleNode, _3: emptyTupleNode },
+      };
+      const keys4 = mod.setTreeKeys(tuple4SetTree);
+      check(
+        JSON.stringify(keys4) === JSON.stringify([10, 20, 30]),
+        `§9a 4-field tuple-ADT Set keys mismatch: ${JSON.stringify(keys4)}`,
+      );
+
+      // 9b. Monkey-patched `globalThis.String` & `Array.prototype[Symbol.isConcatSpreadable]`
+      const origString = globalThis.String;
+      const origSpreadableDesc = Object.getOwnPropertyDescriptor(Array.prototype, Symbol.isConcatSpreadable);
+      let strCalls = 0;
+      let spreadCalls = 0;
+      try {
+        (globalThis as Record<string, unknown>).String = function PoisonString() {
+          strCalls++;
+          throw new Error("POISON_STRING_CALLED");
+        };
+        Object.defineProperty(Array.prototype, Symbol.isConcatSpreadable, {
+          get() {
+            spreadCalls++;
+            throw new Error("POISON_CONCAT_SPREADABLE");
+          },
+          configurable: true,
+        });
+
+        const wM = mod.wireMapTextInt._decode([
+          ["b", 2],
+          ["a", 1],
+        ]);
+        check(wM.ok, `§9b wireMapTextInt._decode survived String/isConcatSpreadable poison: ${JSON.stringify(wM)}`);
+        const wMEnc = mod.wireMapTextInt._encode(wM.value);
+        check(
+          JSON.stringify(wMEnc) ===
+            JSON.stringify([
+              ["a", 1],
+              ["b", 2],
+            ]),
+          `§9b wireMapTextInt._encode survived poison`,
+        );
+
+        const wS = mod.wireSetInt._decode([3, 1, 2]);
+        check(wS.ok, `§9b wireSetInt._decode survived String/isConcatSpreadable poison`);
+        const wSEnc = mod.wireSetInt._encode(wS.value);
+        check(JSON.stringify(wSEnc) === JSON.stringify([1, 2, 3]), `§9b wireSetInt._encode survived poison`);
+
+        check(strCalls === 0 && spreadCalls === 0, `§9b poison hooks invoked: str=${strCalls}, spread=${spreadCalls}`);
+      } finally {
+        globalThis.String = origString;
+        if (origSpreadableDesc) {
+          Object.defineProperty(Array.prototype, Symbol.isConcatSpreadable, origSpreadableDesc);
+        } else {
+          delete (Array.prototype as unknown as Record<symbol, unknown>)[Symbol.isConcatSpreadable];
+        }
+      }
+
+      // 9c. `Object.prototype._bf = true` and `Object.prototype._tag = 1` pollution immunity
+      try {
+        (Object.prototype as Record<string, unknown>)._bf = true;
+        (Object.prototype as Record<string, unknown>)._tag = 1;
+
+        const rPtPolluted = mod.facadeMapPointInt(
+          new Map([
+            [{ a: 2, b: 3 }, 20],
+            [{ a: 1, b: 2 }, 10],
+          ]),
+        );
+        check(
+          rPtPolluted.ok && rPtPolluted.value instanceof Map && rPtPolluted.value.size === 2,
+          `§9c facadeMapPointInt immune to Object.prototype._bf/_tag: ${JSON.stringify(rPtPolluted)}`,
+        );
+
+        const rSetPtPolluted = mod.facadeSetPoint(
+          new Set([
+            { a: 1, b: 2 },
+            { a: 3, b: 4 },
+          ]),
+        );
+        check(
+          rSetPtPolluted.ok && rSetPtPolluted.value instanceof Set && rSetPtPolluted.value.size === 2,
+          `§9c facadeSetPoint immune to Object.prototype._bf/_tag: ${JSON.stringify(rSetPtPolluted)}`,
+        );
+
+        // Plain object `{}` must NOT be mistaken for a valid Map/Set tree on wire encode!
+        let encThrew = false;
+        try {
+          mod.wireMapTextInt._encode({});
+        } catch {
+          encThrew = true;
+        }
+        check(encThrew, "§9c wireMapTextInt._encode({}) must still fail when Object.prototype._tag = 1");
+      } finally {
+        delete (Object.prototype as Record<string, unknown>)._bf;
+        delete (Object.prototype as Record<string, unknown>)._tag;
+      }
+    }
+
     console.log(`PASS [${engine}] diff_phase6b_map_boundary: ${checks} checks passed`);
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
