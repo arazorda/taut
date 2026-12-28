@@ -1,0 +1,2480 @@
+namespace taut_typecheck
+
+// Phase 6A — Shared `TypeEnv` `DefId` Call & Type-Dependency Reachability Engine
+// (`PHASE6_PLAN.md` §2.4, `SPEC_V3_4_DRAFT.md` §E.1–E.2).
+//
+// Runs directly over the resolved `TypeEnv` (`DefId`s + `TypePool`) and parsed `Ast`s
+// so `taut_js`, `taut_c`, and `taut_cache` consume one identical reachability closure.
+
+@derive(Copy, Eq, Show)
+pub struct ReachabilityOptions {
+    pub include_tests: bool,
+    pub include_runtime_specs: bool,
+    pub keep_library_pubs: bool,
+}
+
+pub fn ReachabilityOptions.default() -> ReachabilityOptions {
+    ReachabilityOptions {
+        include_tests: false,
+        include_runtime_specs: false,
+        keep_library_pubs: true,
+    }
+}
+
+pub fn ReachabilityOptions.release() -> ReachabilityOptions {
+    ReachabilityOptions {
+        include_tests: false,
+        include_runtime_specs: false,
+        keep_library_pubs: false,
+    }
+}
+
+pub fn ReachabilityOptions.for_tests() -> ReachabilityOptions {
+    ReachabilityOptions {
+        include_tests: true,
+        include_runtime_specs: true,
+        keep_library_pubs: true,
+    }
+}
+
+pub struct ReachabilityResult {
+    pub reachable_fns: std.Set<u64>,
+    pub reachable_lets: std.Set<u64>,
+    pub reachable_types: std.Set<u64>,
+    pub reachable_caps: std.Set<u64>,
+    pub reachable_layers: std.Set<u64>,
+    pub reachable_intrinsics: std.Set<str>,
+    pub reachable_mods: std.Set<u32>,
+    pub unreached_std_let_traps: Vec<str>,
+}
+
+pub fn is_fn_reachable(r: view ReachabilityResult, def: DefId) -> bool {
+    r.reachable_fns.contains(def.raw.to_u64())
+}
+
+pub fn is_let_reachable(r: view ReachabilityResult, def: DefId) -> bool {
+    r.reachable_lets.contains(def.raw.to_u64())
+}
+
+pub fn is_type_reachable(r: view ReachabilityResult, def: DefId) -> bool {
+    r.reachable_types.contains(def.raw.to_u64())
+}
+
+pub fn is_cap_reachable(r: view ReachabilityResult, def: DefId) -> bool {
+    r.reachable_caps.contains(def.raw.to_u64())
+}
+
+pub fn is_layer_reachable(r: view ReachabilityResult, def: DefId) -> bool {
+    r.reachable_layers.contains(def.raw.to_u64())
+}
+
+pub fn is_intrinsic_reachable(r: view ReachabilityResult, name: view str) -> bool {
+    r.reachable_intrinsics.contains(name.to_owned())
+}
+
+pub fn is_mod_reachable(r: view ReachabilityResult, mod_idx: u32) -> bool {
+    r.reachable_mods.contains(mod_idx)
+}
+
+const REACH_NO_IDX: u32 = 4294967295u32
+const REACH_MAX_DEPTH: u32 = 256u32
+
+struct ReachState {
+    opts: ReachabilityOptions,
+    // Output sets
+    reachable_fns: std.Set<u64>,
+    reachable_lets: std.Set<u64>,
+    reachable_types: std.Set<u64>,
+    reachable_caps: std.Set<u64>,
+    reachable_layers: std.Set<u64>,
+    reachable_intrinsics: std.Set<str>,
+    reachable_mods: std.Set<u32>,
+
+    // Module -> Ast index mapping (REACH_NO_IDX if absent)
+    mod_to_ast: Vec<u32>,
+
+    // Fast DefId -> table index maps for entities not already indexed on TypeEnv
+    cap_by_def: std.Map<u32, u32>,
+    cap_by_qname: std.Map<str, u32>,
+    fn_by_qname: std.Map<str, u32>,
+
+    // Parallel AST decl_idx tables (index inside that module's `ast.decls`, or REACH_NO_IDX)
+    fn_decl_idx: Vec<u32>,
+    let_decl_idx: Vec<u32>,
+    view_decl_idx: Vec<u32>,
+    fcomp_decl_idx: Vec<u32>,
+    domain_decl_idx: Vec<u32>,
+    opaque_decl_idx: Vec<u32>,
+    struct_decl_idx: Vec<u32>,
+    adt_decl_idx: Vec<u32>,
+    error_decl_idx: Vec<u32>,
+    layer_decl_idx: Vec<u32>,
+    machine_decl_idx: Vec<u32>,
+    assume_decl_idx: Vec<u32>,
+
+    // Iterative worklist queues + heads (strict O(V+E), cycle-safe)
+    fn_q: Vec<u32>,
+    fn_head: u64,
+    let_q: Vec<u32>,
+    let_head: u64,
+    view_q: Vec<u32>,
+    view_head: u64,
+    fcomp_q: Vec<u32>,
+    fcomp_head: u64,
+    machine_q: Vec<u32>,
+    machine_head: u64,
+    layer_q: Vec<u32>,
+    layer_head: u64,
+    cap_q: Vec<u32>,
+    cap_head: u64,
+    domain_q: Vec<u32>,
+    domain_head: u64,
+    opaque_q: Vec<u32>,
+    opaque_head: u64,
+    struct_q: Vec<u32>,
+    struct_head: u64,
+    adt_q: Vec<u32>,
+    adt_head: u64,
+    error_q: Vec<u32>,
+    error_head: u64,
+    assume_q: Vec<u32>,
+    assume_head: u64,
+
+    // Internal visited guards for non-DefId entities and TypeId DAGs
+    visited_machines: std.Set<u32>,
+    visited_assumes: std.Set<u32>,
+    visited_type_ids: std.Set<u32>,
+
+    // Lexical local-variable stack for AST expression walking
+    local_stack: Vec<str>,
+}
+
+fn fill_no_idx(n: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(REACH_NO_IDX)
+        i = i + 1u64
+    }
+    out
+}
+
+fn reach_state_new(env: view TypeEnv, asts: [taut_syntax.Ast], opts: ReachabilityOptions) -> ReachState {
+    let n_mods: u64 = env.modules.len()
+    let mod_to_ast: Vec<u32> = fill_no_idx(n_mods)
+
+    // Map each Ast to its `mod_idx` in `env` by canonical module header name.
+    let ai: u64 = 0u64
+    while ai < asts.len() {
+        let mname: str = taut_syntax.Ast.path_str(asts[ai], asts[ai].header.name)
+        match env.mod_name_to_idx.get_view(mname) {
+            Option.Some(mi_v) => {
+                let mi: u64 = mi_v.to_u64()
+                if mi < n_mods {
+                    mod_to_ast[mi] = ai.to_u32()
+                }
+            },
+            Option.None => {},
+        }
+        ai = ai + 1u64
+    }
+    // Positional fallback if caller passed aligned ASTs without matching header name.
+    if asts.len() == n_mods {
+        let mi_fb: u64 = 0u64
+        while mi_fb < n_mods {
+            if mod_to_ast[mi_fb] == REACH_NO_IDX {
+                mod_to_ast[mi_fb] = mi_fb.to_u32()
+            }
+            mi_fb = mi_fb + 1u64
+        }
+    }
+
+    let cap_by_def: std.Map<u32, u32> = std.Map.new()
+    let cap_by_qname: std.Map<str, u32> = std.Map.new()
+    let ci: u64 = 0u64
+    while ci < env.caps.len() {
+        let c: view CapInfo = env.caps[ci]
+        cap_by_def.insert(c.def.raw, ci.to_u32())
+        let qn: str = "${env.modules[c.mod_idx.to_u64()].name}.${c.name}"
+        cap_by_qname.insert(qn, ci.to_u32())
+        ci = ci + 1u64
+    }
+
+    let fn_by_qname: std.Map<str, u32> = std.Map.new()
+    let fi: u64 = 0u64
+    while fi < env.fns.len() {
+        let f: view FnInfo = env.fns[fi]
+        let qn: str = "${env.modules[f.mod_idx.to_u64()].name}.${f.name}"
+        fn_by_qname.insert(qn, fi.to_u32())
+        fi = fi + 1u64
+    }
+
+    let fn_decl_idx: Vec<u32> = fill_no_idx(env.fns.len())
+    let let_decl_idx: Vec<u32> = fill_no_idx(env.lets.len())
+    let view_decl_idx: Vec<u32> = fill_no_idx(env.views.len())
+    let fcomp_decl_idx: Vec<u32> = fill_no_idx(env.foreign_comps.len())
+    let domain_decl_idx: Vec<u32> = fill_no_idx(env.domains.len())
+    let opaque_decl_idx: Vec<u32> = fill_no_idx(env.opaques.len())
+    let struct_decl_idx: Vec<u32> = fill_no_idx(env.structs.len())
+    let adt_decl_idx: Vec<u32> = fill_no_idx(env.adts.len())
+    let error_decl_idx: Vec<u32> = fill_no_idx(env.errors.len())
+    let layer_decl_idx: Vec<u32> = fill_no_idx(env.layers.len())
+    let machine_decl_idx: Vec<u32> = fill_no_idx(env.machines.len())
+    let assume_decl_idx: Vec<u32> = fill_no_idx(env.assumes.len())
+
+    // Index AST decl positions for every module in O(total decls).
+    let mi: u64 = 0u64
+    while mi < n_mods {
+        let ast_i: u32 = mod_to_ast[mi]
+        if ast_i == REACH_NO_IDX || ast_i.to_u64() >= asts.len() {
+            mi = mi + 1u64
+            continue
+        }
+        let ast: view taut_syntax.Ast = asts[ast_i.to_u64()]
+        let m: view ModuleEnv = env.modules[mi]
+        let di: u64 = 0u64
+        while di < ast.decls.len() {
+            match ast.decls[di] {
+                taut_syntax.TopDecl.Fn(fd) => {
+                    let nm: view str = ast.idents[fd.name.to_u64()].name
+                    match m.name_to_idx.get_view(nm) {
+                        Option.Some(idx_v) => {
+                            let idx: u64 = idx_v.to_u64()
+                            if idx < fn_decl_idx.len() { fn_decl_idx[idx] = di.to_u32() }
+                        },
+                        Option.None => {},
+                    }
+                },
+                taut_syntax.TopDecl.ForeignFn(ff) => {
+                    let nm: str = taut_syntax.Ast.path_str(ast, ff.target)
+                    match m.name_to_idx.get_view(nm) {
+                        Option.Some(idx_v) => {
+                            let idx: u64 = idx_v.to_u64()
+                            if idx < fn_decl_idx.len() { fn_decl_idx[idx] = di.to_u32() }
+                        },
+                        Option.None => {},
+                    }
+                },
+                taut_syntax.TopDecl.Let(ld) => {
+                    let nm: view str = ast.idents[ld.name.to_u64()].name
+                    match m.name_to_idx.get_view(nm) {
+                        Option.Some(idx_v) => {
+                            let idx: u64 = idx_v.to_u64()
+                            if idx < let_decl_idx.len() { let_decl_idx[idx] = di.to_u32() }
+                        },
+                        Option.None => {},
+                    }
+                },
+                taut_syntax.TopDecl.View(vd) => {
+                    let nm: view str = ast.idents[vd.name.to_u64()].name
+                    match m.name_to_idx.get_view(nm) {
+                        Option.Some(idx_v) => {
+                            let idx: u64 = idx_v.to_u64()
+                            if idx < view_decl_idx.len() { view_decl_idx[idx] = di.to_u32() }
+                        },
+                        Option.None => {},
+                    }
+                },
+                taut_syntax.TopDecl.ForeignComponent(fc) => {
+                    let nm: view str = ast.idents[fc.name.to_u64()].name
+                    match m.name_to_idx.get_view(nm) {
+                        Option.Some(idx_v) => {
+                            let idx: u64 = idx_v.to_u64()
+                            if idx < fcomp_decl_idx.len() { fcomp_decl_idx[idx] = di.to_u32() }
+                        },
+                        Option.None => {},
+                    }
+                },
+                taut_syntax.TopDecl.Domain(dd) => {
+                    let nm: view str = ast.idents[dd.name.to_u64()].name
+                    match m.name_to_idx.get_view(nm) {
+                        Option.Some(idx_v) => {
+                            let idx: u64 = idx_v.to_u64()
+                            if idx < domain_decl_idx.len() { domain_decl_idx[idx] = di.to_u32() }
+                        },
+                        Option.None => {},
+                    }
+                },
+                taut_syntax.TopDecl.Opaque(od) => {
+                    let nm: view str = ast.idents[od.name.to_u64()].name
+                    match m.name_to_idx.get_view(nm) {
+                        Option.Some(idx_v) => {
+                            let idx: u64 = idx_v.to_u64()
+                            if idx < opaque_decl_idx.len() { opaque_decl_idx[idx] = di.to_u32() }
+                        },
+                        Option.None => {},
+                    }
+                },
+                taut_syntax.TopDecl.Struct(sd) => {
+                    let nm: view str = ast.idents[sd.name.to_u64()].name
+                    match m.name_to_idx.get_view(nm) {
+                        Option.Some(idx_v) => {
+                            let idx: u64 = idx_v.to_u64()
+                            if idx < struct_decl_idx.len() { struct_decl_idx[idx] = di.to_u32() }
+                        },
+                        Option.None => {},
+                    }
+                },
+                taut_syntax.TopDecl.Adt(ad) => {
+                    let nm: view str = ast.idents[ad.name.to_u64()].name
+                    match m.name_to_idx.get_view(nm) {
+                        Option.Some(idx_v) => {
+                            let idx: u64 = idx_v.to_u64()
+                            if idx < adt_decl_idx.len() { adt_decl_idx[idx] = di.to_u32() }
+                        },
+                        Option.None => {},
+                    }
+                },
+                taut_syntax.TopDecl.Error(ed) => {
+                    let nm: view str = ast.idents[ed.name.to_u64()].name
+                    match m.name_to_idx.get_view(nm) {
+                        Option.Some(idx_v) => {
+                            let idx: u64 = idx_v.to_u64()
+                            if idx < error_decl_idx.len() { error_decl_idx[idx] = di.to_u32() }
+                        },
+                        Option.None => {},
+                    }
+                },
+                taut_syntax.TopDecl.Layer(ld) => {
+                    let nm: view str = ast.idents[ld.name.to_u64()].name
+                    match m.name_to_idx.get_view(nm) {
+                        Option.Some(idx_v) => {
+                            let idx: u64 = idx_v.to_u64()
+                            if idx < layer_decl_idx.len() { layer_decl_idx[idx] = di.to_u32() }
+                        },
+                        Option.None => {},
+                    }
+                },
+                taut_syntax.TopDecl.Machine(mc) => {
+                    let nm: view str = ast.idents[mc.name.to_u64()].name
+                    let k: u64 = 0u64
+                    while k < m.machine_ids.len() {
+                        let midx: u32 = m.machine_ids[k]
+                        if midx.to_u64() < env.machines.len() && env.machines[midx.to_u64()].name == nm {
+                            machine_decl_idx[midx.to_u64()] = di.to_u32()
+                            break
+                        }
+                        k = k + 1u64
+                    }
+                },
+                taut_syntax.TopDecl.Assume(ad) => {
+                    let nm: view str = ast.idents[ad.name.to_u64()].name
+                    let k: u64 = 0u64
+                    while k < m.assume_ids.len() {
+                        let aidx: u32 = m.assume_ids[k]
+                        if aidx.to_u64() < env.assumes.len() && env.assumes[aidx.to_u64()].name == nm {
+                            assume_decl_idx[aidx.to_u64()] = di.to_u32()
+                            break
+                        }
+                        k = k + 1u64
+                    }
+                },
+                _ => {},
+            }
+            di = di + 1u64
+        }
+        mi = mi + 1u64
+    }
+
+    ReachState {
+        opts,
+        reachable_fns: std.Set.new(),
+        reachable_lets: std.Set.new(),
+        reachable_types: std.Set.new(),
+        reachable_caps: std.Set.new(),
+        reachable_layers: std.Set.new(),
+        reachable_intrinsics: std.Set.new(),
+        reachable_mods: std.Set.new(),
+        mod_to_ast,
+        cap_by_def,
+        cap_by_qname,
+        fn_by_qname,
+        fn_decl_idx,
+        let_decl_idx,
+        view_decl_idx,
+        fcomp_decl_idx,
+        domain_decl_idx,
+        opaque_decl_idx,
+        struct_decl_idx,
+        adt_decl_idx,
+        error_decl_idx,
+        layer_decl_idx,
+        machine_decl_idx,
+        assume_decl_idx,
+        fn_q: Vec.new(),
+        fn_head: 0u64,
+        let_q: Vec.new(),
+        let_head: 0u64,
+        view_q: Vec.new(),
+        view_head: 0u64,
+        fcomp_q: Vec.new(),
+        fcomp_head: 0u64,
+        machine_q: Vec.new(),
+        machine_head: 0u64,
+        layer_q: Vec.new(),
+        layer_head: 0u64,
+        cap_q: Vec.new(),
+        cap_head: 0u64,
+        domain_q: Vec.new(),
+        domain_head: 0u64,
+        opaque_q: Vec.new(),
+        opaque_head: 0u64,
+        struct_q: Vec.new(),
+        struct_head: 0u64,
+        adt_q: Vec.new(),
+        adt_head: 0u64,
+        error_q: Vec.new(),
+        error_head: 0u64,
+        assume_q: Vec.new(),
+        assume_head: 0u64,
+        visited_machines: std.Set.new(),
+        visited_assumes: std.Set.new(),
+        visited_type_ids: std.Set.new(),
+        local_stack: Vec.new(),
+    }
+}
+
+// --- Enqueue helpers (each entity enqueued at most once) ---
+
+fn enqueue_fn(mut st: ReachState, env: view TypeEnv, fn_idx: u32) {
+    if fn_idx.to_u64() >= env.fns.len() { return }
+    let f: view FnInfo = env.fns[fn_idx.to_u64()]
+    let key: u64 = f.def.raw.to_u64()
+    if st.reachable_fns.contains(key) { return }
+    let _ = st.reachable_fns.insert(key)
+    let _ = st.reachable_mods.insert(f.mod_idx)
+    st.fn_q.push(fn_idx)
+}
+
+fn enqueue_let(mut st: ReachState, env: view TypeEnv, let_idx: u32) {
+    if let_idx.to_u64() >= env.lets.len() { return }
+    let l: view LetInfo = env.lets[let_idx.to_u64()]
+    let key: u64 = l.def.raw.to_u64()
+    if st.reachable_lets.contains(key) { return }
+    let _ = st.reachable_lets.insert(key)
+    let _ = st.reachable_mods.insert(l.mod_idx)
+    st.let_q.push(let_idx)
+}
+
+fn enqueue_view(mut st: ReachState, env: view TypeEnv, view_idx: u32) {
+    if view_idx.to_u64() >= env.views.len() { return }
+    let v: view ViewInfo = env.views[view_idx.to_u64()]
+    let key: u64 = v.def.raw.to_u64()
+    if st.reachable_fns.contains(key) { return }
+    let _ = st.reachable_fns.insert(key)
+    let _ = st.reachable_mods.insert(v.mod_idx)
+    st.view_q.push(view_idx)
+}
+
+fn enqueue_fcomp(mut st: ReachState, env: view TypeEnv, fc_idx: u32) {
+    if fc_idx.to_u64() >= env.foreign_comps.len() { return }
+    let fc: view ForeignCompInfo = env.foreign_comps[fc_idx.to_u64()]
+    let key: u64 = fc.def.raw.to_u64()
+    if st.reachable_fns.contains(key) { return }
+    let _ = st.reachable_fns.insert(key)
+    let _ = st.reachable_mods.insert(fc.mod_idx)
+    st.fcomp_q.push(fc_idx)
+}
+
+fn enqueue_machine(mut st: ReachState, env: view TypeEnv, mc_idx: u32) {
+    if mc_idx.to_u64() >= env.machines.len() { return }
+    if st.visited_machines.contains(mc_idx) { return }
+    let _ = st.visited_machines.insert(mc_idx)
+    let _ = st.reachable_mods.insert(env.machines[mc_idx.to_u64()].mod_idx)
+    st.machine_q.push(mc_idx)
+}
+
+fn enqueue_layer(mut st: ReachState, env: view TypeEnv, layer_idx: u32) {
+    if layer_idx.to_u64() >= env.layers.len() { return }
+    let ld: view LayerInfo = env.layers[layer_idx.to_u64()]
+    let key: u64 = ld.def.raw.to_u64()
+    if st.reachable_layers.contains(key) { return }
+    let _ = st.reachable_layers.insert(key)
+    let _ = st.reachable_mods.insert(ld.mod_idx)
+    st.layer_q.push(layer_idx)
+}
+
+fn enqueue_cap(mut st: ReachState, env: view TypeEnv, cap_idx: u32) {
+    if cap_idx.to_u64() >= env.caps.len() { return }
+    let c: view CapInfo = env.caps[cap_idx.to_u64()]
+    let key: u64 = c.def.raw.to_u64()
+    if st.reachable_caps.contains(key) { return }
+    let _ = st.reachable_caps.insert(key)
+    let _ = st.reachable_mods.insert(c.mod_idx)
+    st.cap_q.push(cap_idx)
+}
+
+fn enqueue_cap_by_def(mut st: ReachState, env: view TypeEnv, def: DefId) {
+    if def.raw == NO_DEF { return }
+    match st.cap_by_def.get_view(def.raw) {
+        Option.Some(idx_v) => enqueue_cap(mut st, env, idx_v.to_owned()),
+        Option.None => {
+            let _ = st.reachable_caps.insert(def.raw.to_u64())
+        },
+    }
+}
+
+fn enqueue_domain(mut st: ReachState, env: view TypeEnv, dom_idx: u32) {
+    if dom_idx.to_u64() >= env.domains.len() { return }
+    let d: view DomainInfo = env.domains[dom_idx.to_u64()]
+    let key: u64 = d.def.raw.to_u64()
+    if st.reachable_types.contains(key) { return }
+    let _ = st.reachable_types.insert(key)
+    let _ = st.reachable_mods.insert(d.mod_idx)
+    st.domain_q.push(dom_idx)
+}
+
+fn enqueue_domain_by_def(mut st: ReachState, env: view TypeEnv, def: DefId) {
+    if def.raw == NO_DEF { return }
+    match env.domain_by_def.get_view(def.raw) {
+        Option.Some(idx_v) => enqueue_domain(mut st, env, idx_v.to_owned()),
+        Option.None => {
+            let _ = st.reachable_types.insert(def.raw.to_u64())
+        },
+    }
+}
+
+fn enqueue_opaque(mut st: ReachState, env: view TypeEnv, op_idx: u32) {
+    if op_idx.to_u64() >= env.opaques.len() { return }
+    let o: view OpaqueInfo = env.opaques[op_idx.to_u64()]
+    let key: u64 = o.def.raw.to_u64()
+    if st.reachable_types.contains(key) { return }
+    let _ = st.reachable_types.insert(key)
+    let _ = st.reachable_mods.insert(o.mod_idx)
+    st.opaque_q.push(op_idx)
+}
+
+fn enqueue_opaque_by_def(mut st: ReachState, env: view TypeEnv, def: DefId) {
+    if def.raw == NO_DEF { return }
+    match env.opaque_by_def.get_view(def.raw) {
+        Option.Some(idx_v) => enqueue_opaque(mut st, env, idx_v.to_owned()),
+        Option.None => {
+            let _ = st.reachable_types.insert(def.raw.to_u64())
+        },
+    }
+}
+
+fn enqueue_struct(mut st: ReachState, env: view TypeEnv, st_idx: u32) {
+    if st_idx.to_u64() >= env.structs.len() { return }
+    let s: view StructInfo = env.structs[st_idx.to_u64()]
+    let key: u64 = s.def.raw.to_u64()
+    if st.reachable_types.contains(key) { return }
+    let _ = st.reachable_types.insert(key)
+    let _ = st.reachable_mods.insert(s.mod_idx)
+    st.struct_q.push(st_idx)
+}
+
+fn enqueue_struct_by_def(mut st: ReachState, env: view TypeEnv, def: DefId) {
+    if def.raw == NO_DEF { return }
+    match env.struct_by_def.get_view(def.raw) {
+        Option.Some(idx_v) => enqueue_struct(mut st, env, idx_v.to_owned()),
+        Option.None => {
+            let _ = st.reachable_types.insert(def.raw.to_u64())
+        },
+    }
+}
+
+fn enqueue_adt(mut st: ReachState, env: view TypeEnv, adt_idx: u32) {
+    if adt_idx.to_u64() >= env.adts.len() { return }
+    let a: view AdtInfo = env.adts[adt_idx.to_u64()]
+    let key: u64 = a.def.raw.to_u64()
+    if st.reachable_types.contains(key) { return }
+    let _ = st.reachable_types.insert(key)
+    let _ = st.reachable_mods.insert(a.mod_idx)
+    st.adt_q.push(adt_idx)
+}
+
+fn enqueue_adt_by_def(mut st: ReachState, env: view TypeEnv, def: DefId) {
+    if def.raw == NO_DEF { return }
+    match env.adt_by_def.get_view(def.raw) {
+        Option.Some(idx_v) => enqueue_adt(mut st, env, idx_v.to_owned()),
+        Option.None => {
+            let _ = st.reachable_types.insert(def.raw.to_u64())
+        },
+    }
+}
+
+fn enqueue_error(mut st: ReachState, env: view TypeEnv, err_idx: u32) {
+    if err_idx.to_u64() >= env.errors.len() { return }
+    let e: view ErrorInfo = env.errors[err_idx.to_u64()]
+    let key: u64 = e.def.raw.to_u64()
+    if st.reachable_types.contains(key) { return }
+    let _ = st.reachable_types.insert(key)
+    let _ = st.reachable_mods.insert(e.mod_idx)
+    st.error_q.push(err_idx)
+}
+
+fn enqueue_error_by_def(mut st: ReachState, env: view TypeEnv, def: DefId) {
+    if def.raw == NO_DEF { return }
+    match env.error_by_def.get_view(def.raw) {
+        Option.Some(idx_v) => enqueue_error(mut st, env, idx_v.to_owned()),
+        Option.None => {
+            let _ = st.reachable_types.insert(def.raw.to_u64())
+        },
+    }
+}
+
+fn enqueue_assume(mut st: ReachState, env: view TypeEnv, a_idx: u32) {
+    if a_idx.to_u64() >= env.assumes.len() { return }
+    if st.visited_assumes.contains(a_idx) { return }
+    let _ = st.visited_assumes.insert(a_idx)
+    let _ = st.reachable_mods.insert(env.assumes[a_idx.to_u64()].mod_idx)
+    st.assume_q.push(a_idx)
+}
+
+fn enqueue_machine_by_name(mut st: ReachState, env: view TypeEnv, mod_idx: u32, name: view str) {
+    if mod_idx.to_u64() >= env.modules.len() { return }
+    let mids: view Vec<u32> = env.modules[mod_idx.to_u64()].machine_ids
+    let i: u64 = 0u64
+    while i < mids.len() {
+        let midx: u32 = mids[i]
+        if midx.to_u64() < env.machines.len() && env.machines[midx.to_u64()].name == name {
+            enqueue_machine(mut st, env, midx)
+            return
+        }
+        i = i + 1u64
+    }
+}
+
+fn enqueue_assume_by_name(mut st: ReachState, env: view TypeEnv, mod_idx: u32, name: view str) {
+    if mod_idx.to_u64() >= env.modules.len() { return }
+    let aids: view Vec<u32> = env.modules[mod_idx.to_u64()].assume_ids
+    let i: u64 = 0u64
+    while i < aids.len() {
+        let aidx: u32 = aids[i]
+        if aidx.to_u64() < env.assumes.len() && env.assumes[aidx.to_u64()].name == name {
+            enqueue_assume(mut st, env, aidx)
+            return
+        }
+        i = i + 1u64
+    }
+}
+
+fn enqueue_symbol_lookup(mut st: ReachState, env: view TypeEnv, lk: SymbolLookup, sym_name: view str) {
+    if !lk.found || lk.is_private { return }
+    if lk.kind == DECL_KIND_FN || lk.kind == DECL_KIND_FOREIGN_FN {
+        enqueue_fn(mut st, env, lk.idx)
+    } else if lk.kind == DECL_KIND_LET {
+        enqueue_let(mut st, env, lk.idx)
+    } else if lk.kind == DECL_KIND_DOMAIN {
+        enqueue_domain(mut st, env, lk.idx)
+    } else if lk.kind == DECL_KIND_OPAQUE {
+        enqueue_opaque(mut st, env, lk.idx)
+    } else if lk.kind == DECL_KIND_STRUCT {
+        enqueue_struct(mut st, env, lk.idx)
+    } else if lk.kind == DECL_KIND_ADT {
+        enqueue_adt(mut st, env, lk.idx)
+    } else if lk.kind == DECL_KIND_ERROR {
+        enqueue_error(mut st, env, lk.idx)
+    } else if lk.kind == DECL_KIND_CAP {
+        enqueue_cap(mut st, env, lk.idx)
+    } else if lk.kind == DECL_KIND_LAYER {
+        enqueue_layer(mut st, env, lk.idx)
+    } else if lk.kind == DECL_KIND_VIEW {
+        enqueue_view(mut st, env, lk.idx)
+    } else if lk.kind == DECL_KIND_FOREIGN_COMP {
+        enqueue_fcomp(mut st, env, lk.idx)
+    } else if lk.kind == DECL_KIND_MACHINE {
+        enqueue_machine_by_name(mut st, env, lk.mod_idx, sym_name)
+    } else if lk.kind == DECL_KIND_ASSUME {
+        enqueue_assume_by_name(mut st, env, lk.mod_idx, sym_name)
+    }
+}
+
+fn resolve_and_enqueue_cap(mut st: ReachState, env: view TypeEnv, cur_mod_idx: u32, cap_path: view str) {
+    if cap_path.len() == 0u64 { return }
+    let segs: Vec<str> = split_dot_path(cap_path)
+    if segs.len() > 0u64 {
+        let lk: SymbolLookup = resolve_symbol_path(env, cur_mod_idx, segs)
+        if lk.found && !lk.is_private && lk.kind == DECL_KIND_CAP {
+            enqueue_cap(mut st, env, lk.idx)
+            return
+        }
+    }
+    match st.cap_by_qname.get_view_str(cap_path) {
+        Option.Some(cidx_v) => enqueue_cap(mut st, env, cidx_v.to_owned()),
+        Option.None => {},
+    }
+}
+
+// --- Builtin / Intrinsic name recognition ---
+
+fn record_builtin_intrinsic(mut st: ReachState, mod_part: view str, fn_part: view str) -> bool {
+    match taut_core.lookup_intrinsic(mod_part, fn_part) {
+        Option.Some(id) => {
+            let qn: str = taut_core.intrinsic_qualified_name(id)
+            let _ = st.reachable_intrinsics.insert(qn)
+            return true
+        },
+        Option.None => {},
+    }
+    // Wave 1 v3.4 builtins not yet mirrored in `intrinsics.blood`
+    if mod_part.len() == 0u64 {
+        if fn_part == "with_scoped_layer" {
+            let _ = st.reachable_intrinsics.insert("with_scoped_layer")
+            return true
+        }
+        return false
+    }
+    if (mod_part == "Scope" || mod_part == "Core.Scope") && fn_part == "on_exit" {
+        let _ = st.reachable_intrinsics.insert("Scope.on_exit")
+        return true
+    }
+    if (mod_part == "Layer" || mod_part == "Core.Layer") && (fn_part == "merge" || fn_part == "compose") {
+        let _ = st.reachable_intrinsics.insert("Layer.${fn_part}")
+        return true
+    }
+    false
+}
+
+fn record_builtin_type_path(mut st: ReachState, env: view TypeEnv, mod_part: view str) {
+    if mod_part == "Outcome" || mod_part == "Core.Outcome" {
+        let _ = st.reachable_types.insert(env.outcome_def.raw.to_u64())
+    } else if mod_part == "ImgAlt" || mod_part == "Core.Ui.ImgAlt" {
+        let _ = st.reachable_types.insert(env.img_alt_def.raw.to_u64())
+    } else if mod_part == "ButtonKind" || mod_part == "Core.Ui.ButtonKind" {
+        let _ = st.reachable_types.insert(env.button_kind_def.raw.to_u64())
+    } else if mod_part == "Url" || mod_part == "Core.Url" {
+        let _ = st.reachable_types.insert(env.url_def.raw.to_u64())
+    } else if mod_part == "ClassList" || mod_part == "Core.ClassList" {
+        let _ = st.reachable_types.insert(env.class_list_def.raw.to_u64())
+    }
+}
+
+// --- Variant lookup helper (bare or module-qualified ADT/Error constructors) ---
+
+fn enqueue_variant_in_module(
+    mut st: ReachState,
+    env: view TypeEnv,
+    mod_idx: u32,
+    variant_name: view str,
+    require_pub: bool,
+) -> bool {
+    if mod_idx.to_u64() >= env.modules.len() { return false }
+    let m: view ModuleEnv = env.modules[mod_idx.to_u64()]
+    let found_any: bool = false
+    let ai: u64 = 0u64
+    while ai < m.adt_ids.len() {
+        let aidx: u32 = m.adt_ids[ai]
+        let ad: view AdtInfo = env.adts[aidx.to_u64()]
+        if !require_pub || ad.is_pub {
+            let vi: u64 = 0u64
+            while vi < ad.variants.len() {
+                if ad.variants[vi].name == variant_name {
+                    enqueue_adt(mut st, env, aidx)
+                    found_any = true
+                    break
+                }
+                vi = vi + 1u64
+            }
+        }
+        ai = ai + 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < m.error_ids.len() {
+        let eidx: u32 = m.error_ids[ei]
+        let er: view ErrorInfo = env.errors[eidx.to_u64()]
+        if !require_pub || er.is_pub {
+            let vi: u64 = 0u64
+            while vi < er.variants.len() {
+                if er.variants[vi].name == variant_name {
+                    enqueue_error(mut st, env, eidx)
+                    found_any = true
+                    break
+                }
+                vi = vi + 1u64
+            }
+        }
+        ei = ei + 1u64
+    }
+    found_any
+}
+
+fn join_segs_range(segs: [str], start: u64, end_excl: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = start
+    while i < end_excl && i < segs.len() {
+        if i > start { out.push_byte(46u8) }
+        out.push_bytes(segs[i])
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+fn resolve_imported_mod_idx(env: view TypeEnv, cur_mod_idx: u32, mod_ref: view str) -> Option<u32> {
+    if cur_mod_idx.to_u64() >= env.modules.len() { return Option.None }
+    let cur: view ModuleEnv = env.modules[cur_mod_idx.to_u64()]
+    if cur.imports.contains(mod_ref.to_owned()) {
+        match env.mod_name_to_idx.get_view_str(mod_ref) {
+            Option.Some(v) => return Option.Some(v.to_owned()),
+            Option.None => {},
+        }
+    }
+    let matched: u32 = REACH_NO_IDX
+    let count: u32 = 0u32
+    let ii: u64 = 0u64
+    while ii < cur.imports.len() {
+        let imp: view str = cur.imports[ii]
+        if taut_core.module_leaf_name(imp) == mod_ref {
+            match env.mod_name_to_idx.get_view(imp.clone()) {
+                Option.Some(v) => {
+                    matched = v.to_owned()
+                    count = count + 1u32
+                },
+                Option.None => {},
+            }
+        }
+        ii = ii + 1u64
+    }
+    if count == 1u32 && matched != REACH_NO_IDX {
+        Option.Some(matched)
+    } else {
+        Option.None
+    }
+}
+
+fn is_local_bound(st: view ReachState, name: view str) -> bool {
+    let i: u64 = st.local_stack.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if st.local_stack[i] == name {
+            return true
+        }
+    }
+    false
+}
+
+fn resolve_single_name(mut st: ReachState, env: view TypeEnv, mod_idx: u32, name: view str) {
+    if name.len() == 0u64 || is_local_bound(st, name) { return }
+    let segs: Vec<str> = Vec.with_capacity(1u64)
+    segs.push(name.to_owned())
+    let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
+    if lk.found && !lk.is_private {
+        enqueue_symbol_lookup(mut st, env, lk, name)
+        return
+    }
+    // Check bare ADT/Error variant constructor in current module.
+    if enqueue_variant_in_module(mut st, env, mod_idx, name, false) {
+        return
+    }
+    // Builtin outcome / UI constructors.
+    if name == "Ok" || name == "Err" {
+        let _ = st.reachable_types.insert(env.outcome_def.raw.to_u64())
+        return
+    }
+    if name == "Description" || name == "Decorative" {
+        let _ = st.reachable_types.insert(env.img_alt_def.raw.to_u64())
+        return
+    }
+    // Global special forms (`with_scope`, `with_layer`, `with_scoped_layer`, `text`, `use_lemma`).
+    let _ = record_builtin_intrinsic(mut st, "", name)
+}
+
+@inline(never)
+fn resolve_and_visit_path(mut st: ReachState, env: view TypeEnv, mod_idx: u32, segs: [str]) {
+    let n: u64 = segs.len()
+    if n == 0u64 { return }
+    if n == 1u64 {
+        resolve_single_name(mut st, env, mod_idx, segs[0u64])
+        return
+    }
+    // If the root identifier is a local variable, `x.field` is field projection, not a module/decl path.
+    if is_local_bound(st, segs[0u64]) { return }
+
+    // 1. Direct symbol path (`Mod.sym`, `A.B.sym`).
+    let segs_vec: Vec<str> = Vec.with_capacity(n)
+    let si: u64 = 0u64
+    while si < n { segs_vec.push(segs[si].clone()); si = si + 1u64 }
+    let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs_vec)
+    if lk.found && !lk.is_private {
+        enqueue_symbol_lookup(mut st, env, lk, segs[n - 1u64])
+        return
+    }
+
+    // 2. ForeignFn registered under dotted target name (`pkg.fn` locally or `Mod.pkg.fn` cross-module).
+    let full_joined: str = join_segs_range(segs, 0u64, n)
+    let local_ff_segs: Vec<str> = Vec.with_capacity(1u64)
+    local_ff_segs.push(full_joined.clone())
+    let lk_ff: SymbolLookup = resolve_symbol_path(env, mod_idx, local_ff_segs)
+    if lk_ff.found && !lk_ff.is_private {
+        enqueue_symbol_lookup(mut st, env, lk_ff, full_joined)
+        return
+    }
+    let split_k: u64 = 1u64
+    while split_k < n {
+        let mod_prefix: str = join_segs_range(segs, 0u64, split_k)
+        match resolve_imported_mod_idx(env, mod_idx, mod_prefix) {
+            Option.Some(tmod) => {
+                let tail_name: str = join_segs_range(segs, split_k, n)
+                let m: view ModuleEnv = env.modules[tmod.to_u64()]
+                match m.name_to_kind.get_view(tail_name.clone()) {
+                    Option.Some(kv) => {
+                        let is_p: bool = match m.name_to_pub.get_view(tail_name.clone()) {
+                            Option.Some(pv) => pv.to_owned(),
+                            Option.None => false,
+                        }
+                        if is_p {
+                            match m.name_to_idx.get_view(tail_name.clone()) {
+                                Option.Some(iv) => {
+                                    let sl = SymbolLookup {
+                                        found: true,
+                                        is_private: false,
+                                        ambiguous: false,
+                                        kind: kv.to_owned(),
+                                        idx: iv.to_owned(),
+                                        mod_idx: tmod,
+                                    }
+                                    enqueue_symbol_lookup(mut st, env, sl, tail_name)
+                                    return
+                                },
+                                Option.None => {},
+                            }
+                        }
+                    },
+                    Option.None => {},
+                }
+            },
+            Option.None => {},
+        }
+        split_k = split_k + 1u64
+    }
+
+    // 3. Prefix resolves to a nominal type / cap (`Type.Variant`, `Type.schema`, `Cap.op`, `Mod.Type.Variant`, `Mod.Cap.op`).
+    let pref_vec: Vec<str> = Vec.with_capacity(n - 1u64)
+    let pi: u64 = 0u64
+    while pi < n - 1u64 { pref_vec.push(segs[pi].clone()); pi = pi + 1u64 }
+    let lk_pref: SymbolLookup = resolve_symbol_path(env, mod_idx, pref_vec)
+    if lk_pref.found && !lk_pref.is_private {
+        enqueue_symbol_lookup(mut st, env, lk_pref, segs[n - 2u64])
+        return
+    }
+
+    // 4. Imported module + public ADT/Error variant (`Mod.Variant`).
+    let pref_str: str = join_segs_range(segs, 0u64, n - 1u64)
+    match resolve_imported_mod_idx(env, mod_idx, pref_str) {
+        Option.Some(tmod) => {
+            if enqueue_variant_in_module(mut st, env, tmod, segs[n - 1u64], true) {
+                return
+            }
+        },
+        Option.None => {},
+    }
+
+    // 5. Builtin intrinsic or builtin type (`Array.map`, `Core.Array.map`, `Scope.on_exit`, `Url.parse`, etc.).
+    record_builtin_type_path(mut st, env, pref_str)
+    let _ = record_builtin_intrinsic(mut st, pref_str, segs[n - 1u64])
+}
+
+// --- TypePool `TypeId` walking (memoized, cycle-safe) ---
+
+@inline(never)
+fn walk_type_id(mut st: ReachState, env: view TypeEnv, ty: TypeId) {
+    if ty.raw == NO_TYPE || st.visited_type_ids.contains(ty.raw) {
+        return
+    }
+    let _ = st.visited_type_ids.insert(ty.raw)
+    match env.pool.kind(ty) {
+        TypeKind.Domain { def, .. } => {
+            enqueue_domain_by_def(mut st, env, def)
+        },
+        TypeKind.Opaque { def, args } => {
+            enqueue_opaque_by_def(mut st, env, def)
+            let i: u32 = 0u32
+            while i < args.len {
+                walk_type_id(mut st, env, env.pool.id_at(args, i))
+                i = i + 1u32
+            }
+        },
+        TypeKind.Struct { def, args } => {
+            enqueue_struct_by_def(mut st, env, def)
+            let i: u32 = 0u32
+            while i < args.len {
+                walk_type_id(mut st, env, env.pool.id_at(args, i))
+                i = i + 1u32
+            }
+        },
+        TypeKind.Adt { def, args, .. } => {
+            enqueue_adt_by_def(mut st, env, def)
+            let i: u32 = 0u32
+            while i < args.len {
+                walk_type_id(mut st, env, env.pool.id_at(args, i))
+                i = i + 1u32
+            }
+        },
+        TypeKind.Error { def } => {
+            enqueue_error_by_def(mut st, env, def)
+        },
+        TypeKind.ErrorSet { errs } => {
+            let i: u32 = 0u32
+            while i < errs.len {
+                walk_type_id(mut st, env, env.pool.id_at(errs, i))
+                i = i + 1u32
+            }
+        },
+        TypeKind.Array { elem }
+        | TypeKind.ArrayBuilder { elem, .. }
+        | TypeKind.Task { elem, .. }
+        | TypeKind.Ref { elem } => {
+            walk_type_id(mut st, env, elem)
+        },
+        TypeKind.View { msg, .. } => {
+            walk_type_id(mut st, env, msg)
+        },
+        TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                walk_type_id(mut st, env, env.pool.id_at(elems, i))
+                i = i + 1u32
+            }
+        },
+        TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                walk_type_id(mut st, env, env.pool.field_at(fields, i).ty)
+                i = i + 1u32
+            }
+        },
+        TypeKind.Fn { params, ret, fails, uses, .. } => {
+            let pi: u32 = 0u32
+            while pi < params.len {
+                walk_type_id(mut st, env, env.pool.id_at(params, pi))
+                pi = pi + 1u32
+            }
+            walk_type_id(mut st, env, ret)
+            let fi: u32 = 0u32
+            while fi < fails.len {
+                walk_type_id(mut st, env, env.pool.id_at(fails, fi))
+                fi = fi + 1u32
+            }
+            let ui: u32 = 0u32
+            while ui < uses.len {
+                let sym_raw: u32 = env.pool.u32_at(uses, ui)
+                let uname: view str = env.interner.resolve(taut_base.Sym { raw: sym_raw })
+                match st.cap_by_qname.get_view_str(uname) {
+                    Option.Some(cidx_v) => enqueue_cap(mut st, env, cidx_v.to_owned()),
+                    Option.None => {},
+                }
+                ui = ui + 1u32
+            }
+        },
+        TypeKind.Secret { inner } => {
+            walk_type_id(mut st, env, inner)
+        },
+        TypeKind.Schema { inner, rd, re } => {
+            walk_type_id(mut st, env, inner)
+            walk_type_id(mut st, env, rd)
+            walk_type_id(mut st, env, re)
+        },
+        _ => {},
+    }
+}
+
+// --- AST Type, Pattern, Statement, and Expression walking ---
+
+fn extract_field_chain(ast: view taut_syntax.Ast, expr_id: u32, mut segs: Vec<str>, depth: u32) -> bool {
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 32u32 {
+        return false
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => {
+            segs.push(ast.idents[name.to_u64()].name.clone())
+            true
+        },
+        taut_syntax.ExprKind.PathExpr { path } => {
+            let p: view taut_syntax.Path = ast.paths[path.to_u64()]
+            let i: u32 = 0u32
+            while i < p.segs.len {
+                segs.push(ast.idents[(p.segs.start + i).to_u64()].name.clone())
+                i = i + 1u32
+            }
+            p.segs.len > 0u32
+        },
+        taut_syntax.ExprKind.Field { target, field } => {
+            if extract_field_chain(ast, target, mut segs, depth + 1u32) {
+                segs.push(ast.idents[field.to_u64()].name.clone())
+                true
+            } else {
+                false
+            }
+        },
+        _ => false,
+    }
+}
+
+fn ast_path_segs(ast: view taut_syntax.Ast, path_id: u32) -> Vec<str> {
+    if path_id == taut_syntax.NO_ID || path_id.to_u64() >= ast.paths.len() {
+        return Vec.new()
+    }
+    let p: view taut_syntax.Path = ast.paths[path_id.to_u64()]
+    let out: Vec<str> = Vec.with_capacity(p.segs.len.to_u64())
+    let i: u32 = 0u32
+    while i < p.segs.len {
+        out.push(ast.idents[(p.segs.start + i).to_u64()].name.clone())
+        i = i + 1u32
+    }
+    out
+}
+
+@inline(never)
+fn walk_ast_type(
+    mut st: ReachState,
+    env: view TypeEnv,
+    mod_idx: u32,
+    ast: view taut_syntax.Ast,
+    ty_id: u32,
+    depth: u32,
+) {
+    if ty_id == taut_syntax.NO_ID || ty_id.to_u64() >= ast.types.len() || depth > REACH_MAX_DEPTH {
+        return
+    }
+    match ast.types[ty_id.to_u64()].kind {
+        taut_syntax.TypeKind.Named { path, args } => {
+            let segs: Vec<str> = ast_path_segs(ast, path)
+            resolve_and_visit_path(mut st, env, mod_idx, segs.view_of())
+            let i: u32 = 0u32
+            while i < args.len {
+                let ta: view taut_syntax.TypeArg = ast.type_args[(args.start + i).to_u64()]
+                if !ta.is_int && ta.ty != taut_syntax.NO_ID {
+                    walk_ast_type(mut st, env, mod_idx, ast, ta.ty, depth + 1u32)
+                }
+                i = i + 1u32
+            }
+        },
+        taut_syntax.TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                let eid: u32 = ast.id_pool[(elems.start + i).to_u64()]
+                walk_ast_type(mut st, env, mod_idx, ast, eid, depth + 1u32)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                let fd: view taut_syntax.FieldDecl = ast.field_decls[(fields.start + i).to_u64()]
+                walk_ast_type(mut st, env, mod_idx, ast, fd.ty, depth + 1u32)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.TypeKind.FnTy { params, ret, fails, uses } => {
+            let pi: u32 = 0u32
+            while pi < params.len {
+                let pid: u32 = ast.id_pool[(params.start + pi).to_u64()]
+                walk_ast_type(mut st, env, mod_idx, ast, pid, depth + 1u32)
+                pi = pi + 1u32
+            }
+            walk_ast_type(mut st, env, mod_idx, ast, ret, depth + 1u32)
+            let fi: u32 = 0u32
+            while fi < fails.len {
+                let fp: u32 = ast.id_pool[(fails.start + fi).to_u64()]
+                let segs: Vec<str> = ast_path_segs(ast, fp)
+                resolve_and_visit_path(mut st, env, mod_idx, segs.view_of())
+                fi = fi + 1u32
+            }
+            let ui: u32 = 0u32
+            while ui < uses.len {
+                let up: u32 = ast.id_pool[(uses.start + ui).to_u64()]
+                let cap_s: str = taut_syntax.Ast.path_str(ast, up)
+                resolve_and_enqueue_cap(mut st, env, mod_idx, cap_s)
+                ui = ui + 1u32
+            }
+        },
+        taut_syntax.TypeKind.Var { .. } => {},
+    }
+}
+
+fn is_upper_ident(s: view str) -> bool {
+    if s.len() == 0u64 { return false }
+    let b: u8 = s.byte(0u64)
+    b >= 65u8 && b <= 90u8
+}
+
+@inline(never)
+fn walk_pat(
+    mut st: ReachState,
+    env: view TypeEnv,
+    mod_idx: u32,
+    ast: view taut_syntax.Ast,
+    pat_id: u32,
+    depth: u32,
+) {
+    if pat_id == taut_syntax.NO_ID || pat_id.to_u64() >= ast.pats.len() || depth > REACH_MAX_DEPTH {
+        return
+    }
+    match ast.pats[pat_id.to_u64()].kind {
+        taut_syntax.PatKind.Var { name } => {
+            let nm: view str = ast.idents[name.to_u64()].name
+            if is_upper_ident(nm) {
+                resolve_single_name(mut st, env, mod_idx, nm)
+            } else if nm != "_" {
+                st.local_stack.push(nm.to_owned())
+            }
+        },
+        taut_syntax.PatKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                let sub: u32 = ast.id_pool[(elems.start + i).to_u64()]
+                walk_pat(mut st, env, mod_idx, ast, sub, depth + 1u32)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.PatKind.Record { fields, .. } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                let fp: view taut_syntax.FieldPat = ast.field_pats[(fields.start + i).to_u64()]
+                walk_pat(mut st, env, mod_idx, ast, fp.pat, depth + 1u32)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.PatKind.Ctor { path, args, fields, .. } => {
+            let segs: Vec<str> = ast_path_segs(ast, path)
+            resolve_and_visit_path(mut st, env, mod_idx, segs.view_of())
+            let ai: u32 = 0u32
+            while ai < args.len {
+                let sub: u32 = ast.id_pool[(args.start + ai).to_u64()]
+                walk_pat(mut st, env, mod_idx, ast, sub, depth + 1u32)
+                ai = ai + 1u32
+            }
+            let fi: u32 = 0u32
+            while fi < fields.len {
+                let fp: view taut_syntax.FieldPat = ast.field_pats[(fields.start + fi).to_u64()]
+                walk_pat(mut st, env, mod_idx, ast, fp.pat, depth + 1u32)
+                fi = fi + 1u32
+            }
+        },
+        taut_syntax.PatKind.Or { alts } => {
+            let i: u32 = 0u32
+            while i < alts.len {
+                let sub: u32 = ast.id_pool[(alts.start + i).to_u64()]
+                walk_pat(mut st, env, mod_idx, ast, sub, depth + 1u32)
+                i = i + 1u32
+            }
+        },
+        _ => {},
+    }
+}
+
+@inline(never)
+fn walk_expr_compound(
+    mut st: ReachState,
+    env: view TypeEnv,
+    mod_idx: u32,
+    ast: view taut_syntax.Ast,
+    expr_id: u32,
+    depth: u32,
+) {
+    let next_d: u32 = depth + 1u32
+    match ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.StructLit { path, spread, fields } => {
+            let is_prov: bool = taut_syntax.Ast.is_provide_path(ast, path)
+            if !is_prov {
+                let segs: Vec<str> = ast_path_segs(ast, path)
+                resolve_and_visit_path(mut st, env, mod_idx, segs.view_of())
+            }
+            if spread != taut_syntax.NO_ID {
+                walk_expr(mut st, env, mod_idx, ast, spread, next_d)
+            }
+            let i: u32 = 0u32
+            while i < fields.len {
+                let fi: view taut_syntax.FieldInit = ast.field_inits[(fields.start + i).to_u64()]
+                if is_prov {
+                    let cname: view str = ast.idents[fi.name.to_u64()].name
+                    resolve_and_enqueue_cap(mut st, env, mod_idx, cname)
+                }
+                walk_expr(mut st, env, mod_idx, ast, fi.value, next_d)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.ExprKind.RecordLit { spread, fields } => {
+            if spread != taut_syntax.NO_ID {
+                walk_expr(mut st, env, mod_idx, ast, spread, next_d)
+            }
+            let i: u32 = 0u32
+            while i < fields.len {
+                let fi: view taut_syntax.FieldInit = ast.field_inits[(fields.start + i).to_u64()]
+                walk_expr(mut st, env, mod_idx, ast, fi.value, next_d)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            walk_expr(mut st, env, mod_idx, ast, callee, next_d)
+            let i: u32 = 0u32
+            while i < args.len {
+                let ca: view taut_syntax.CallArg = ast.call_args[(args.start + i).to_u64()]
+                if ca.kind == 2u8 {
+                    if st.opts.include_runtime_specs {
+                        let mark: u64 = st.local_stack.len()
+                        let ipi: u32 = 0u32
+                        while ipi < ca.inv_params.len {
+                            let id_idx: u32 = ast.id_pool[(ca.inv_params.start + ipi).to_u64()]
+                            st.local_stack.push(ast.idents[id_idx.to_u64()].name.clone())
+                            ipi = ipi + 1u32
+                        }
+                        walk_expr(mut st, env, mod_idx, ast, ca.value, next_d)
+                        st.local_stack.truncate(mark)
+                    }
+                } else {
+                    walk_expr(mut st, env, mod_idx, ast, ca.value, next_d)
+                }
+                i = i + 1u32
+            }
+            if trailing_block != taut_syntax.NO_ID {
+                walk_expr(mut st, env, mod_idx, ast, trailing_block, next_d)
+            }
+        },
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let mark: u64 = st.local_stack.len()
+            let si: u32 = 0u32
+            while si < stmts.len {
+                let sn: view taut_syntax.StmtNode = ast.stmts[(stmts.start + si).to_u64()]
+                match sn.kind {
+                    taut_syntax.StmtKind.Let { pat, ty, value } => {
+                        walk_expr(mut st, env, mod_idx, ast, value, next_d)
+                        if ty != taut_syntax.NO_ID {
+                            walk_ast_type(mut st, env, mod_idx, ast, ty, next_d)
+                        }
+                        walk_pat(mut st, env, mod_idx, ast, pat, next_d)
+                    },
+                    taut_syntax.StmtKind.Expr { expr } => {
+                        walk_expr(mut st, env, mod_idx, ast, expr, next_d)
+                    },
+                }
+                si = si + 1u32
+            }
+            if tail != taut_syntax.NO_ID {
+                walk_expr(mut st, env, mod_idx, ast, tail, next_d)
+            }
+            st.local_stack.truncate(mark)
+        },
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            walk_expr(mut st, env, mod_idx, ast, cond, next_d)
+            walk_expr(mut st, env, mod_idx, ast, then_blk, next_d)
+            if else_expr != taut_syntax.NO_ID {
+                walk_expr(mut st, env, mod_idx, ast, else_expr, next_d)
+            }
+        },
+        taut_syntax.ExprKind.Match { scrutinee, arms } => {
+            walk_expr(mut st, env, mod_idx, ast, scrutinee, next_d)
+            let i: u32 = 0u32
+            while i < arms.len {
+                let arm: view taut_syntax.MatchArm = ast.match_arms[(arms.start + i).to_u64()]
+                let mark: u64 = st.local_stack.len()
+                walk_pat(mut st, env, mod_idx, ast, arm.pat, next_d)
+                walk_expr(mut st, env, mod_idx, ast, arm.body, next_d)
+                st.local_stack.truncate(mark)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.ExprKind.For { pat, iter, key, body } => {
+            walk_expr(mut st, env, mod_idx, ast, iter, next_d)
+            let mark: u64 = st.local_stack.len()
+            walk_pat(mut st, env, mod_idx, ast, pat, next_d)
+            if key != taut_syntax.NO_ID {
+                walk_expr(mut st, env, mod_idx, ast, key, next_d)
+            }
+            walk_expr(mut st, env, mod_idx, ast, body, next_d)
+            st.local_stack.truncate(mark)
+        },
+        taut_syntax.ExprKind.TryCatch { body, arms } => {
+            walk_expr(mut st, env, mod_idx, ast, body, next_d)
+            let i: u32 = 0u32
+            while i < arms.len {
+                let arm: view taut_syntax.MatchArm = ast.match_arms[(arms.start + i).to_u64()]
+                let mark: u64 = st.local_stack.len()
+                walk_pat(mut st, env, mod_idx, ast, arm.pat, next_d)
+                walk_expr(mut st, env, mod_idx, ast, arm.body, next_d)
+                st.local_stack.truncate(mark)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.ExprKind.Lambda { params, ret, body } => {
+            let pi: u32 = 0u32
+            while pi < params.len {
+                let lp: view taut_syntax.LambdaParam = ast.lambda_params[(params.start + pi).to_u64()]
+                if lp.ty != taut_syntax.NO_ID {
+                    walk_ast_type(mut st, env, mod_idx, ast, lp.ty, next_d)
+                }
+                pi = pi + 1u32
+            }
+            if ret != taut_syntax.NO_ID {
+                walk_ast_type(mut st, env, mod_idx, ast, ret, next_d)
+            }
+            let mark: u64 = st.local_stack.len()
+            let pi2: u32 = 0u32
+            while pi2 < params.len {
+                let lp: view taut_syntax.LambdaParam = ast.lambda_params[(params.start + pi2).to_u64()]
+                let pnm: view str = ast.idents[lp.name.to_u64()].name
+                if pnm != "_" { st.local_stack.push(pnm.to_owned()) }
+                pi2 = pi2 + 1u32
+            }
+            walk_expr(mut st, env, mod_idx, ast, body, next_d)
+            st.local_stack.truncate(mark)
+        },
+        _ => {},
+    }
+}
+
+fn walk_expr(
+    mut st: ReachState,
+    env: view TypeEnv,
+    mod_idx: u32,
+    ast: view taut_syntax.Ast,
+    expr_id: u32,
+    depth: u32,
+) {
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > REACH_MAX_DEPTH {
+        return
+    }
+    let next_d: u32 = depth + 1u32
+    match ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.IntLit { .. }
+        | taut_syntax.ExprKind.DecLit { .. }
+        | taut_syntax.ExprKind.FloatLit { .. }
+        | taut_syntax.ExprKind.StrLit { .. }
+        | taut_syntax.ExprKind.MultilineStrLit { .. }
+        | taut_syntax.ExprKind.BoolLit { .. }
+        | taut_syntax.ExprKind.UnitLit
+        | taut_syntax.ExprKind.Unreachable => {},
+        taut_syntax.ExprKind.Var { name } => {
+            let nm: view str = ast.idents[name.to_u64()].name
+            resolve_single_name(mut st, env, mod_idx, nm)
+        },
+        taut_syntax.ExprKind.PathExpr { path } => {
+            let segs: Vec<str> = ast_path_segs(ast, path)
+            resolve_and_visit_path(mut st, env, mod_idx, segs.view_of())
+        },
+        taut_syntax.ExprKind.Field { target, field: _ } => {
+            let segs: Vec<str> = Vec.new()
+            if extract_field_chain(ast, expr_id, mut segs, 0u32) {
+                resolve_and_visit_path(mut st, env, mod_idx, segs.view_of())
+            }
+            walk_expr(mut st, env, mod_idx, ast, target, next_d)
+        },
+        taut_syntax.ExprKind.Paren { inner } => {
+            walk_expr(mut st, env, mod_idx, ast, inner, next_d)
+        },
+        taut_syntax.ExprKind.Tuple { elems } | taut_syntax.ExprKind.Array { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                let eid: u32 = ast.id_pool[(elems.start + i).to_u64()]
+                walk_expr(mut st, env, mod_idx, ast, eid, next_d)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.ExprKind.Unary { operand, .. } => {
+            walk_expr(mut st, env, mod_idx, ast, operand, next_d)
+        },
+        taut_syntax.ExprKind.Binary { left, right, .. }
+        | taut_syntax.ExprKind.Pipe { left, right } => {
+            walk_expr(mut st, env, mod_idx, ast, left, next_d)
+            walk_expr(mut st, env, mod_idx, ast, right, next_d)
+        },
+        taut_syntax.ExprKind.TupleIndex { target, .. }
+        | taut_syntax.ExprKind.Await { target }
+        | taut_syntax.ExprKind.TryProp { target } => {
+            walk_expr(mut st, env, mod_idx, ast, target, next_d)
+        },
+        taut_syntax.ExprKind.Index { target, index } => {
+            walk_expr(mut st, env, mod_idx, ast, target, next_d)
+            walk_expr(mut st, env, mod_idx, ast, index, next_d)
+        },
+        taut_syntax.ExprKind.Fail { error } => {
+            walk_expr(mut st, env, mod_idx, ast, error, next_d)
+        },
+        taut_syntax.ExprKind.Assume { body, .. } => {
+            walk_expr(mut st, env, mod_idx, ast, body, next_d)
+        },
+        _ => walk_expr_compound(mut st, env, mod_idx, ast, expr_id, depth),
+    }
+}
+
+fn walk_expr_range(
+    mut st: ReachState,
+    env: view TypeEnv,
+    mod_idx: u32,
+    ast: view taut_syntax.Ast,
+    range: taut_syntax.SliceRange,
+) {
+    let i: u32 = 0u32
+    while i < range.len {
+        let eid: u32 = ast.id_pool[(range.start + i).to_u64()]
+        walk_expr(mut st, env, mod_idx, ast, eid, 0u32)
+        i = i + 1u32
+    }
+}
+
+fn walk_fn_params_ast(
+    mut st: ReachState,
+    env: view TypeEnv,
+    mod_idx: u32,
+    ast: view taut_syntax.Ast,
+    params: taut_syntax.SliceRange,
+) {
+    let i: u32 = 0u32
+    while i < params.len {
+        let fp: view taut_syntax.FnParam = ast.fn_params[(params.start + i).to_u64()]
+        if fp.ty != taut_syntax.NO_ID {
+            walk_ast_type(mut st, env, mod_idx, ast, fp.ty, 0u32)
+        }
+        i = i + 1u32
+    }
+}
+
+// --- Per-entity worklist processors ---
+
+fn process_fn(mut st: ReachState, env: view TypeEnv, asts: [taut_syntax.Ast], fn_idx: u32) {
+    let f: view FnInfo = env.fns[fn_idx.to_u64()]
+    let mod_idx: u32 = f.mod_idx
+
+    let pi: u64 = 0u64
+    while pi < f.param_types.len() {
+        walk_type_id(mut st, env, f.param_types[pi])
+        pi = pi + 1u64
+    }
+    walk_type_id(mut st, env, f.ret_type)
+    let fi: u64 = 0u64
+    while fi < f.fails_defs.len() {
+        enqueue_error_by_def(mut st, env, f.fails_defs[fi])
+        fi = fi + 1u64
+    }
+    let ui: u64 = 0u64
+    while ui < f.uses_names.len() {
+        resolve_and_enqueue_cap(mut st, env, mod_idx, f.uses_names[ui])
+        ui = ui + 1u64
+    }
+
+    // Link shared `remote fn` stubs <-> server `remote fn` implementations.
+    if f.is_remote {
+        let qn: str = "${env.modules[mod_idx.to_u64()].name}.${f.name}"
+        match env.remote_contract_bindings.get_view(qn.clone()) {
+            Option.Some(contract_qn) => {
+                match st.fn_by_qname.get_view(contract_qn.to_owned()) {
+                    Option.Some(cidx) => enqueue_fn(mut st, env, cidx.to_owned()),
+                    Option.None => {},
+                }
+            },
+            Option.None => {},
+        }
+    }
+
+    let ast_i: u32 = st.mod_to_ast[mod_idx.to_u64()]
+    if ast_i == REACH_NO_IDX || ast_i.to_u64() >= asts.len() { return }
+    let ast: view taut_syntax.Ast = asts[ast_i.to_u64()]
+    let didx: u32 = st.fn_decl_idx[fn_idx.to_u64()]
+    if didx == REACH_NO_IDX || didx.to_u64() >= ast.decls.len() {
+        if f.body_expr != taut_syntax.NO_ID {
+            let mark: u64 = st.local_stack.len()
+            let pni: u64 = 0u64
+            while pni < f.param_names.len() {
+                st.local_stack.push(f.param_names[pni].clone())
+                pni = pni + 1u64
+            }
+            walk_expr(mut st, env, mod_idx, ast, f.body_expr, 0u32)
+            st.local_stack.truncate(mark)
+        }
+        return
+    }
+    match ast.decls[didx.to_u64()] {
+        taut_syntax.TopDecl.Fn(fd) => {
+            walk_fn_params_ast(mut st, env, mod_idx, ast, fd.params)
+            if fd.ret_type != taut_syntax.NO_ID {
+                walk_ast_type(mut st, env, mod_idx, ast, fd.ret_type, 0u32)
+            }
+            let mark: u64 = st.local_stack.len()
+            let p_i: u32 = 0u32
+            while p_i < fd.params.len {
+                let fp: view taut_syntax.FnParam = ast.fn_params[(fd.params.start + p_i).to_u64()]
+                let pnm: view str = ast.idents[fp.name.to_u64()].name
+                if pnm != "_" { st.local_stack.push(pnm.to_owned()) }
+                p_i = p_i + 1u32
+            }
+            if fd.body != taut_syntax.NO_ID {
+                walk_expr(mut st, env, mod_idx, ast, fd.body, 0u32)
+            }
+            if st.opts.include_runtime_specs {
+                walk_expr_range(mut st, env, mod_idx, ast, fd.req_clauses)
+                let ens_mark: u64 = st.local_stack.len()
+                st.local_stack.push("outcome")
+                walk_expr_range(mut st, env, mod_idx, ast, fd.ens_clauses)
+                st.local_stack.truncate(ens_mark)
+                if fd.decreases != taut_syntax.NO_ID {
+                    walk_expr(mut st, env, mod_idx, ast, fd.decreases, 0u32)
+                }
+            }
+            st.local_stack.truncate(mark)
+        },
+        taut_syntax.TopDecl.ForeignFn(ff) => {
+            walk_fn_params_ast(mut st, env, mod_idx, ast, ff.params)
+            if ff.ret_type != taut_syntax.NO_ID {
+                walk_ast_type(mut st, env, mod_idx, ast, ff.ret_type, 0u32)
+            }
+            // Walk `encode`/`decode` schema/codec clauses on reached `foreign fn`s.
+            let ci: u32 = 0u32
+            while ci < ff.clauses.len {
+                let fc: view taut_syntax.ForeignClause = ast.foreign_clauses[(ff.clauses.start + ci).to_u64()]
+                let cname: view str = ast.idents[fc.name.to_u64()].name
+                if cname == "encode" || cname == "decode" {
+                    walk_expr(mut st, env, mod_idx, ast, fc.value, 0u32)
+                }
+                ci = ci + 1u32
+            }
+        },
+        _ => {},
+    }
+}
+
+fn process_let(mut st: ReachState, env: view TypeEnv, asts: [taut_syntax.Ast], let_idx: u32) {
+    let l: view LetInfo = env.lets[let_idx.to_u64()]
+    let mod_idx: u32 = l.mod_idx
+    if l.has_ty {
+        walk_type_id(mut st, env, l.ty)
+    }
+    let ast_i: u32 = st.mod_to_ast[mod_idx.to_u64()]
+    if ast_i == REACH_NO_IDX || ast_i.to_u64() >= asts.len() { return }
+    let ast: view taut_syntax.Ast = asts[ast_i.to_u64()]
+    let didx: u32 = st.let_decl_idx[let_idx.to_u64()]
+    if didx != REACH_NO_IDX && didx.to_u64() < ast.decls.len() {
+        match ast.decls[didx.to_u64()] {
+            taut_syntax.TopDecl.Let(ld) => {
+                if ld.ty != taut_syntax.NO_ID {
+                    walk_ast_type(mut st, env, mod_idx, ast, ld.ty, 0u32)
+                }
+                if ld.value != taut_syntax.NO_ID {
+                    walk_expr(mut st, env, mod_idx, ast, ld.value, 0u32)
+                }
+                return
+            },
+            _ => {},
+        }
+    }
+    if l.value_expr != taut_syntax.NO_ID {
+        walk_expr(mut st, env, mod_idx, ast, l.value_expr, 0u32)
+    }
+}
+
+fn process_view(mut st: ReachState, env: view TypeEnv, asts: [taut_syntax.Ast], view_idx: u32) {
+    let v: view ViewInfo = env.views[view_idx.to_u64()]
+    let mod_idx: u32 = v.mod_idx
+    let pi: u64 = 0u64
+    while pi < v.param_types.len() {
+        walk_type_id(mut st, env, v.param_types[pi])
+        pi = pi + 1u64
+    }
+    walk_type_id(mut st, env, v.msg_ty)
+    let ast_i: u32 = st.mod_to_ast[mod_idx.to_u64()]
+    if ast_i == REACH_NO_IDX || ast_i.to_u64() >= asts.len() { return }
+    let ast: view taut_syntax.Ast = asts[ast_i.to_u64()]
+    let didx: u32 = st.view_decl_idx[view_idx.to_u64()]
+    if didx != REACH_NO_IDX && didx.to_u64() < ast.decls.len() {
+        match ast.decls[didx.to_u64()] {
+            taut_syntax.TopDecl.View(vd) => {
+                walk_fn_params_ast(mut st, env, mod_idx, ast, vd.params)
+                if vd.ret_type != taut_syntax.NO_ID {
+                    walk_ast_type(mut st, env, mod_idx, ast, vd.ret_type, 0u32)
+                }
+                let mark: u64 = st.local_stack.len()
+                let p_i: u32 = 0u32
+                while p_i < vd.params.len {
+                    let fp: view taut_syntax.FnParam = ast.fn_params[(vd.params.start + p_i).to_u64()]
+                    let pnm: view str = ast.idents[fp.name.to_u64()].name
+                    if pnm != "_" { st.local_stack.push(pnm.to_owned()) }
+                    p_i = p_i + 1u32
+                }
+                if vd.body != taut_syntax.NO_ID {
+                    walk_expr(mut st, env, mod_idx, ast, vd.body, 0u32)
+                }
+                st.local_stack.truncate(mark)
+                return
+            },
+            _ => {},
+        }
+    }
+    if v.body_expr != taut_syntax.NO_ID {
+        walk_expr(mut st, env, mod_idx, ast, v.body_expr, 0u32)
+    }
+}
+
+fn process_fcomp(mut st: ReachState, env: view TypeEnv, asts: [taut_syntax.Ast], fc_idx: u32) {
+    let fc: view ForeignCompInfo = env.foreign_comps[fc_idx.to_u64()]
+    let mod_idx: u32 = fc.mod_idx
+    let pi: u64 = 0u64
+    while pi < fc.param_types.len() {
+        walk_type_id(mut st, env, fc.param_types[pi])
+        pi = pi + 1u64
+    }
+    walk_type_id(mut st, env, fc.msg_ty)
+    let ast_i: u32 = st.mod_to_ast[mod_idx.to_u64()]
+    if ast_i == REACH_NO_IDX || ast_i.to_u64() >= asts.len() { return }
+    let ast: view taut_syntax.Ast = asts[ast_i.to_u64()]
+    let didx: u32 = st.fcomp_decl_idx[fc_idx.to_u64()]
+    if didx != REACH_NO_IDX && didx.to_u64() < ast.decls.len() {
+        match ast.decls[didx.to_u64()] {
+            taut_syntax.TopDecl.ForeignComponent(fcd) => {
+                walk_fn_params_ast(mut st, env, mod_idx, ast, fcd.params)
+                if fcd.ret_type != taut_syntax.NO_ID {
+                    walk_ast_type(mut st, env, mod_idx, ast, fcd.ret_type, 0u32)
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn process_machine(mut st: ReachState, env: view TypeEnv, asts: [taut_syntax.Ast], mc_idx: u32) {
+    let mc: view MachineInfo = env.machines[mc_idx.to_u64()]
+    let mod_idx: u32 = mc.mod_idx
+    walk_type_id(mut st, env, mc.state_ty)
+    walk_type_id(mut st, env, mc.msg_ty)
+    walk_type_id(mut st, env, mc.cmd_ty)
+    let ast_i: u32 = st.mod_to_ast[mod_idx.to_u64()]
+    if ast_i == REACH_NO_IDX || ast_i.to_u64() >= asts.len() { return }
+    let ast: view taut_syntax.Ast = asts[ast_i.to_u64()]
+    if mc.init_expr != taut_syntax.NO_ID {
+        walk_expr(mut st, env, mod_idx, ast, mc.init_expr, 0u32)
+    }
+    if mc.update_expr != taut_syntax.NO_ID {
+        walk_expr(mut st, env, mod_idx, ast, mc.update_expr, 0u32)
+    }
+}
+
+fn process_layer(mut st: ReachState, env: view TypeEnv, asts: [taut_syntax.Ast], layer_idx: u32) {
+    let ld: view LayerInfo = env.layers[layer_idx.to_u64()]
+    let mod_idx: u32 = ld.mod_idx
+    let pi: u64 = 0u64
+    while pi < ld.provides_defs.len() {
+        enqueue_cap_by_def(mut st, env, ld.provides_defs[pi])
+        pi = pi + 1u64
+    }
+    let pn: u64 = 0u64
+    while pn < ld.provides.len() {
+        resolve_and_enqueue_cap(mut st, env, mod_idx, ld.provides[pn])
+        pn = pn + 1u64
+    }
+    let ui: u64 = 0u64
+    while ui < ld.uses_names.len() {
+        resolve_and_enqueue_cap(mut st, env, mod_idx, ld.uses_names[ui])
+        ui = ui + 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < ld.fails_defs.len() {
+        enqueue_error_by_def(mut st, env, ld.fails_defs[fi])
+        fi = fi + 1u64
+    }
+    let ast_i: u32 = st.mod_to_ast[mod_idx.to_u64()]
+    if ast_i == REACH_NO_IDX || ast_i.to_u64() >= asts.len() { return }
+    let ast: view taut_syntax.Ast = asts[ast_i.to_u64()]
+    let mark: u64 = st.local_stack.len()
+    if ld.is_scoped && ld.scope_param_name.len() > 0u64 {
+        st.local_stack.push(ld.scope_param_name.clone())
+    }
+    let bi: u64 = 0u64
+    while bi < ld.binding_exprs.len() {
+        walk_expr(mut st, env, mod_idx, ast, ld.binding_exprs[bi], 0u32)
+        bi = bi + 1u64
+    }
+    if ld.has_body_expr && ld.body_expr != taut_syntax.NO_ID {
+        walk_expr(mut st, env, mod_idx, ast, ld.body_expr, 0u32)
+    }
+    st.local_stack.truncate(mark)
+}
+
+fn process_cap(mut st: ReachState, env: view TypeEnv, cap_idx: u32) {
+    let c: view CapInfo = env.caps[cap_idx.to_u64()]
+    let mod_idx: u32 = c.mod_idx
+    let oi: u64 = 0u64
+    while oi < c.ops.len() {
+        let op: view CapOpInfo = c.ops[oi]
+        let pi: u64 = 0u64
+        while pi < op.param_types.len() {
+            walk_type_id(mut st, env, op.param_types[pi])
+            pi = pi + 1u64
+        }
+        walk_type_id(mut st, env, op.ret_type)
+        let fi: u64 = 0u64
+        while fi < op.fails_defs.len() {
+            enqueue_error_by_def(mut st, env, op.fails_defs[fi])
+            fi = fi + 1u64
+        }
+        let ui: u64 = 0u64
+        while ui < op.uses_names.len() {
+            resolve_and_enqueue_cap(mut st, env, mod_idx, op.uses_names[ui])
+            ui = ui + 1u64
+        }
+        oi = oi + 1u64
+    }
+}
+
+fn process_domain(mut st: ReachState, env: view TypeEnv, asts: [taut_syntax.Ast], dom_idx: u32) {
+    let d: view DomainInfo = env.domains[dom_idx.to_u64()]
+    let mod_idx: u32 = d.mod_idx
+    walk_type_id(mut st, env, d.base_ty)
+    let ast_i: u32 = st.mod_to_ast[mod_idx.to_u64()]
+    if ast_i == REACH_NO_IDX || ast_i.to_u64() >= asts.len() { return }
+    let ast: view taut_syntax.Ast = asts[ast_i.to_u64()]
+    let didx: u32 = st.domain_decl_idx[dom_idx.to_u64()]
+    if didx != REACH_NO_IDX && didx.to_u64() < ast.decls.len() {
+        match ast.decls[didx.to_u64()] {
+            taut_syntax.TopDecl.Domain(dd) => {
+                walk_ast_type(mut st, env, mod_idx, ast, dd.base_type, 0u32)
+                if dd.has_range {
+                    walk_expr(mut st, env, mod_idx, ast, dd.range_min, 0u32)
+                    walk_expr(mut st, env, mod_idx, ast, dd.range_max, 0u32)
+                }
+                let mark: u64 = st.local_stack.len()
+                st.local_stack.push("self")
+                walk_expr_range(mut st, env, mod_idx, ast, dd.invariants)
+                st.local_stack.truncate(mark)
+            },
+            _ => {},
+        }
+    }
+}
+
+fn process_opaque(mut st: ReachState, env: view TypeEnv, asts: [taut_syntax.Ast], op_idx: u32) {
+    let o: view OpaqueInfo = env.opaques[op_idx.to_u64()]
+    let mod_idx: u32 = o.mod_idx
+    if !o.is_foreign {
+        walk_type_id(mut st, env, o.base_ty)
+    }
+    let ast_i: u32 = st.mod_to_ast[mod_idx.to_u64()]
+    if ast_i == REACH_NO_IDX || ast_i.to_u64() >= asts.len() { return }
+    let ast: view taut_syntax.Ast = asts[ast_i.to_u64()]
+    let didx: u32 = st.opaque_decl_idx[op_idx.to_u64()]
+    if didx != REACH_NO_IDX && didx.to_u64() < ast.decls.len() {
+        match ast.decls[didx.to_u64()] {
+            taut_syntax.TopDecl.Opaque(od) => {
+                if od.base_type != taut_syntax.NO_ID {
+                    walk_ast_type(mut st, env, mod_idx, ast, od.base_type, 0u32)
+                }
+                let mark: u64 = st.local_stack.len()
+                st.local_stack.push("self")
+                walk_expr_range(mut st, env, mod_idx, ast, od.invariants)
+                st.local_stack.truncate(mark)
+            },
+            _ => {},
+        }
+    }
+}
+
+fn process_struct(mut st: ReachState, env: view TypeEnv, asts: [taut_syntax.Ast], st_idx: u32) {
+    let s: view StructInfo = env.structs[st_idx.to_u64()]
+    let mod_idx: u32 = s.mod_idx
+    let fi: u64 = 0u64
+    while fi < s.field_types.len() {
+        walk_type_id(mut st, env, s.field_types[fi])
+        fi = fi + 1u64
+    }
+    let ast_i: u32 = st.mod_to_ast[mod_idx.to_u64()]
+    if ast_i == REACH_NO_IDX || ast_i.to_u64() >= asts.len() { return }
+    let ast: view taut_syntax.Ast = asts[ast_i.to_u64()]
+    let didx: u32 = st.struct_decl_idx[st_idx.to_u64()]
+    if didx != REACH_NO_IDX && didx.to_u64() < ast.decls.len() {
+        match ast.decls[didx.to_u64()] {
+            taut_syntax.TopDecl.Struct(sd) => {
+                let i: u32 = 0u32
+                while i < sd.fields.len {
+                    let f: view taut_syntax.FieldDecl = ast.field_decls[(sd.fields.start + i).to_u64()]
+                    walk_ast_type(mut st, env, mod_idx, ast, f.ty, 0u32)
+                    i = i + 1u32
+                }
+                let mark: u64 = st.local_stack.len()
+                st.local_stack.push("self")
+                walk_expr_range(mut st, env, mod_idx, ast, sd.invariants)
+                st.local_stack.truncate(mark)
+            },
+            _ => {},
+        }
+    }
+}
+
+fn process_adt(mut st: ReachState, env: view TypeEnv, asts: [taut_syntax.Ast], adt_idx: u32) {
+    let a: view AdtInfo = env.adts[adt_idx.to_u64()]
+    let mod_idx: u32 = a.mod_idx
+    let vi: u64 = 0u64
+    while vi < a.variants.len() {
+        let v: view VariantInfo = a.variants[vi]
+        let ti: u64 = 0u64
+        while ti < v.tuple_types.len() {
+            walk_type_id(mut st, env, v.tuple_types[ti])
+            ti = ti + 1u64
+        }
+        let fi: u64 = 0u64
+        while fi < v.field_types.len() {
+            walk_type_id(mut st, env, v.field_types[fi])
+            fi = fi + 1u64
+        }
+        vi = vi + 1u64
+    }
+    let ast_i: u32 = st.mod_to_ast[mod_idx.to_u64()]
+    if ast_i == REACH_NO_IDX || ast_i.to_u64() >= asts.len() { return }
+    let ast: view taut_syntax.Ast = asts[ast_i.to_u64()]
+    let didx: u32 = st.adt_decl_idx[adt_idx.to_u64()]
+    if didx != REACH_NO_IDX && didx.to_u64() < ast.decls.len() {
+        match ast.decls[didx.to_u64()] {
+            taut_syntax.TopDecl.Adt(ad) => {
+                let i: u32 = 0u32
+                while i < ad.variants.len {
+                    let vd: view taut_syntax.VariantDecl = ast.variants[(ad.variants.start + i).to_u64()]
+                    let ti: u32 = 0u32
+                    while ti < vd.tuple_types.len {
+                        let tid: u32 = ast.id_pool[(vd.tuple_types.start + ti).to_u64()]
+                        walk_ast_type(mut st, env, mod_idx, ast, tid, 0u32)
+                        ti = ti + 1u32
+                    }
+                    let fi: u32 = 0u32
+                    while fi < vd.record_fields.len {
+                        let fd: view taut_syntax.FieldDecl = ast.field_decls[(vd.record_fields.start + fi).to_u64()]
+                        walk_ast_type(mut st, env, mod_idx, ast, fd.ty, 0u32)
+                        fi = fi + 1u32
+                    }
+                    i = i + 1u32
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn process_error(mut st: ReachState, env: view TypeEnv, err_idx: u32) {
+    let e: view ErrorInfo = env.errors[err_idx.to_u64()]
+    let vi: u64 = 0u64
+    while vi < e.variants.len() {
+        let v: view VariantInfo = e.variants[vi]
+        let ti: u64 = 0u64
+        while ti < v.tuple_types.len() {
+            walk_type_id(mut st, env, v.tuple_types[ti])
+            ti = ti + 1u64
+        }
+        let fi: u64 = 0u64
+        while fi < v.field_types.len() {
+            walk_type_id(mut st, env, v.field_types[fi])
+            fi = fi + 1u64
+        }
+        vi = vi + 1u64
+    }
+}
+
+fn process_assume(mut st: ReachState, env: view TypeEnv, asts: [taut_syntax.Ast], a_idx: u32) {
+    let a: view AssumeInfo = env.assumes[a_idx.to_u64()]
+    let mod_idx: u32 = a.mod_idx
+    let ast_i: u32 = st.mod_to_ast[mod_idx.to_u64()]
+    if ast_i == REACH_NO_IDX || ast_i.to_u64() >= asts.len() { return }
+    let ast: view taut_syntax.Ast = asts[ast_i.to_u64()]
+    let didx: u32 = st.assume_decl_idx[a_idx.to_u64()]
+    if didx != REACH_NO_IDX && didx.to_u64() < ast.decls.len() {
+        match ast.decls[didx.to_u64()] {
+            taut_syntax.TopDecl.Assume(ad) => {
+                walk_fn_params_ast(mut st, env, mod_idx, ast, ad.params)
+                if ad.ret_type != taut_syntax.NO_ID {
+                    walk_ast_type(mut st, env, mod_idx, ast, ad.ret_type, 0u32)
+                }
+                let mark: u64 = st.local_stack.len()
+                let pi: u32 = 0u32
+                while pi < ad.params.len {
+                    let fp: view taut_syntax.FnParam = ast.fn_params[(ad.params.start + pi).to_u64()]
+                    let pnm: view str = ast.idents[fp.name.to_u64()].name
+                    if pnm != "_" { st.local_stack.push(pnm.to_owned()) }
+                    pi = pi + 1u32
+                }
+                if ad.body != taut_syntax.NO_ID {
+                    walk_expr(mut st, env, mod_idx, ast, ad.body, 0u32)
+                }
+                if st.opts.include_runtime_specs {
+                    walk_expr_range(mut st, env, mod_idx, ast, ad.req_clauses)
+                    walk_expr_range(mut st, env, mod_idx, ast, ad.ens_clauses)
+                }
+                st.local_stack.truncate(mark)
+                return
+            },
+            _ => {},
+        }
+    }
+    if a.body_expr != taut_syntax.NO_ID {
+        walk_expr(mut st, env, mod_idx, ast, a.body_expr, 0u32)
+    }
+}
+
+// --- L2 Trap-Free Std `let` Guard (`SPEC_V3_4_DRAFT.md` §E.1) ---
+
+fn is_pure_adt_ctor_callee(env: view TypeEnv, mod_idx: u32, ast: view taut_syntax.Ast, callee: u32) -> bool {
+    if callee == taut_syntax.NO_ID || callee.to_u64() >= ast.exprs.len() { return false }
+    let segs: Vec<str> = Vec.new()
+    if !extract_field_chain(ast, callee, mut segs, 0u32) {
+        return false
+    }
+    let n: u64 = segs.len()
+    if n == 1u64 {
+        let nm: view str = segs[0u64]
+        if nm == "Ok" || nm == "Err" || nm == "Some" || nm == "None" {
+            return true
+        }
+        let m: view ModuleEnv = env.modules[mod_idx.to_u64()]
+        let ai: u64 = 0u64
+        while ai < m.adt_ids.len() {
+            let ad: view AdtInfo = env.adts[m.adt_ids[ai].to_u64()]
+            let vi: u64 = 0u64
+            while vi < ad.variants.len() {
+                if ad.variants[vi].name == nm { return true }
+                vi = vi + 1u64
+            }
+            ai = ai + 1u64
+        }
+        return false
+    }
+    let pref: Vec<str> = Vec.with_capacity(n - 1u64)
+    let i: u64 = 0u64
+    while i < n - 1u64 { pref.push(segs[i].clone()); i = i + 1u64 }
+    let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, pref)
+    if lk.found && !lk.is_private && lk.kind == DECL_KIND_ADT {
+        return true
+    }
+    false
+}
+
+fn struct_lit_has_no_invariant(env: view TypeEnv, mod_idx: u32, ast: view taut_syntax.Ast, path_id: u32) -> bool {
+    let segs: Vec<str> = ast_path_segs(ast, path_id)
+    if segs.len() == 0u64 { return false }
+    let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
+    if lk.found && !lk.is_private && lk.kind == DECL_KIND_STRUCT {
+        let s: view StructInfo = env.structs[lk.idx.to_u64()]
+        return s.invariants_desc.len() == 0u64
+    }
+    false
+}
+
+fn is_expr_provably_trap_free(
+    env: view TypeEnv,
+    mod_idx: u32,
+    ast: view taut_syntax.Ast,
+    expr_id: u32,
+    depth: u32,
+) -> bool {
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 64u32 {
+        return false
+    }
+    let next_d: u32 = depth + 1u32
+    match ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.IntLit { .. }
+        | taut_syntax.ExprKind.DecLit { .. }
+        | taut_syntax.ExprKind.FloatLit { .. }
+        | taut_syntax.ExprKind.StrLit { .. }
+        | taut_syntax.ExprKind.MultilineStrLit { .. }
+        | taut_syntax.ExprKind.BoolLit { .. }
+        | taut_syntax.ExprKind.UnitLit
+        | taut_syntax.ExprKind.Var { .. }
+        | taut_syntax.ExprKind.PathExpr { .. }
+        | taut_syntax.ExprKind.Lambda { .. } => true,
+        taut_syntax.ExprKind.Paren { inner } => {
+            is_expr_provably_trap_free(env, mod_idx, ast, inner, next_d)
+        },
+        taut_syntax.ExprKind.Unary { op, operand } => {
+            if op == taut_syntax.UnOp.Not {
+                is_expr_provably_trap_free(env, mod_idx, ast, operand, next_d)
+            } else {
+                // Only direct numeric literal negation (`-42`, `-1.5`) is statically range-checked;
+                // negating an arbitrary expression may overflow `Int32.MIN`/`Int.MIN`.
+                if operand == taut_syntax.NO_ID || operand.to_u64() >= ast.exprs.len() {
+                    false
+                } else {
+                    match ast.exprs[operand.to_u64()].kind {
+                        taut_syntax.ExprKind.IntLit { .. }
+                        | taut_syntax.ExprKind.DecLit { .. }
+                        | taut_syntax.ExprKind.FloatLit { .. } => true,
+                        _ => false,
+                    }
+                }
+            }
+        },
+        taut_syntax.ExprKind.Binary { op, left, right } => {
+            match op {
+                taut_syntax.BinOp.And
+                | taut_syntax.BinOp.Or
+                | taut_syntax.BinOp.Eq
+                | taut_syntax.BinOp.Neq
+                | taut_syntax.BinOp.Lt
+                | taut_syntax.BinOp.LtEq
+                | taut_syntax.BinOp.Gt
+                | taut_syntax.BinOp.GtEq => {
+                    is_expr_provably_trap_free(env, mod_idx, ast, left, next_d)
+                        && is_expr_provably_trap_free(env, mod_idx, ast, right, next_d)
+                },
+                // Arithmetic (+, -, *, /, %) and Concat (++) can overflow, divide by zero, or hit length caps.
+                _ => false,
+            }
+        },
+        taut_syntax.ExprKind.Tuple { elems } | taut_syntax.ExprKind.Array { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                let eid: u32 = ast.id_pool[(elems.start + i).to_u64()]
+                if !is_expr_provably_trap_free(env, mod_idx, ast, eid, next_d) { return false }
+                i = i + 1u32
+            }
+            true
+        },
+        taut_syntax.ExprKind.RecordLit { spread, fields } => {
+            if spread != taut_syntax.NO_ID && !is_expr_provably_trap_free(env, mod_idx, ast, spread, next_d) {
+                return false
+            }
+            let i: u32 = 0u32
+            while i < fields.len {
+                let fi: view taut_syntax.FieldInit = ast.field_inits[(fields.start + i).to_u64()]
+                if !is_expr_provably_trap_free(env, mod_idx, ast, fi.value, next_d) { return false }
+                i = i + 1u32
+            }
+            true
+        },
+        taut_syntax.ExprKind.StructLit { path, spread, fields } => {
+            if !struct_lit_has_no_invariant(env, mod_idx, ast, path) {
+                return false
+            }
+            if spread != taut_syntax.NO_ID && !is_expr_provably_trap_free(env, mod_idx, ast, spread, next_d) {
+                return false
+            }
+            let i: u32 = 0u32
+            while i < fields.len {
+                let fi: view taut_syntax.FieldInit = ast.field_inits[(fields.start + i).to_u64()]
+                if !is_expr_provably_trap_free(env, mod_idx, ast, fi.value, next_d) { return false }
+                i = i + 1u32
+            }
+            true
+        },
+        taut_syntax.ExprKind.Field { target, .. }
+        | taut_syntax.ExprKind.TupleIndex { target, .. } => {
+            is_expr_provably_trap_free(env, mod_idx, ast, target, next_d)
+        },
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            if trailing_block != taut_syntax.NO_ID { return false }
+            if !is_pure_adt_ctor_callee(env, mod_idx, ast, callee) { return false }
+            let i: u32 = 0u32
+            while i < args.len {
+                let ca: view taut_syntax.CallArg = ast.call_args[(args.start + i).to_u64()]
+                if !is_expr_provably_trap_free(env, mod_idx, ast, ca.value, next_d) { return false }
+                i = i + 1u32
+            }
+            true
+        },
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            else_expr != taut_syntax.NO_ID
+                && is_expr_provably_trap_free(env, mod_idx, ast, cond, next_d)
+                && is_expr_provably_trap_free(env, mod_idx, ast, then_blk, next_d)
+                && is_expr_provably_trap_free(env, mod_idx, ast, else_expr, next_d)
+        },
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let si: u32 = 0u32
+            while si < stmts.len {
+                let sn: view taut_syntax.StmtNode = ast.stmts[(stmts.start + si).to_u64()]
+                match sn.kind {
+                    taut_syntax.StmtKind.Let { value, .. } => {
+                        if !is_expr_provably_trap_free(env, mod_idx, ast, value, next_d) { return false }
+                    },
+                    taut_syntax.StmtKind.Expr { expr } => {
+                        if !is_expr_provably_trap_free(env, mod_idx, ast, expr, next_d) { return false }
+                    },
+                }
+                si = si + 1u32
+            }
+            if tail != taut_syntax.NO_ID {
+                is_expr_provably_trap_free(env, mod_idx, ast, tail, next_d)
+            } else {
+                true
+            }
+        },
+        // Index, Pipe, Fail, TryProp, Await, Unreachable, Assume, For, Match, TryCatch => potentially trapping.
+        _ => false,
+    }
+}
+
+fn let_type_has_runtime_invariant(env: view TypeEnv, l: view LetInfo) -> bool {
+    if !l.has_ty || l.ty.raw == NO_TYPE { return false }
+    match env.pool.kind(l.ty) {
+        TypeKind.Domain { def, .. } => {
+            match env.domain_by_def.get_view(def.raw) {
+                Option.Some(di) => env.domains[di.to_u64()].invariants_desc.len() > 0u64,
+                Option.None => false,
+            }
+        },
+        TypeKind.Opaque { def, .. } => {
+            match env.opaque_by_def.get_view(def.raw) {
+                Option.Some(oi) => env.opaques[oi.to_u64()].invariants_desc.len() > 0u64,
+                Option.None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+fn check_unreached_std_let_traps(
+    st: view ReachState,
+    env: view TypeEnv,
+    asts: [taut_syntax.Ast],
+) -> Vec<str> {
+    let traps: Vec<str> = Vec.new()
+    let mi: u64 = 0u64
+    while mi < env.modules.len() {
+        let m: view ModuleEnv = env.modules[mi]
+        if !taut_core.is_std_namespace(m.name) {
+            mi = mi + 1u64
+            continue
+        }
+        let ast_i: u32 = st.mod_to_ast[mi]
+        let li: u64 = 0u64
+        while li < m.let_ids.len() {
+            let let_idx: u32 = m.let_ids[li]
+            let l: view LetInfo = env.lets[let_idx.to_u64()]
+            if !st.reachable_lets.contains(l.def.raw.to_u64()) {
+                let safe: bool = if let_type_has_runtime_invariant(env, l) {
+                    false
+                } else if ast_i != REACH_NO_IDX && ast_i.to_u64() < asts.len() {
+                    is_expr_provably_trap_free(env, mi.to_u32(), asts[ast_i.to_u64()], l.value_expr, 0u32)
+                } else {
+                    false
+                }
+                if !safe {
+                    traps.push("${m.name}.${l.name}")
+                }
+            }
+            li = li + 1u64
+        }
+        mi = mi + 1u64
+    }
+    traps
+}
+
+// --- Root seeding & worklist fixpoint ---
+
+fn seed_roots(mut st: ReachState, env: view TypeEnv, asts: [taut_syntax.Ast]) {
+    let n_mods: u64 = env.modules.len()
+    let mi: u64 = 0u64
+    while mi < n_mods {
+        let m: view ModuleEnv = env.modules[mi]
+        if taut_core.is_std_namespace(m.name) {
+            mi = mi + 1u64
+            continue
+        }
+        // 1. Project functions: `export fn`, `remote fn` (impl & stub), `main`, and library `pub fn`.
+        let fi: u64 = 0u64
+        while fi < m.fn_ids.len() {
+            let fidx: u32 = m.fn_ids[fi]
+            let f: view FnInfo = env.fns[fidx.to_u64()]
+            let is_root_fn: bool = f.is_export
+                || f.is_remote
+                || f.name == "main"
+                || (st.opts.keep_library_pubs && f.is_pub && !f.is_spec)
+            if is_root_fn {
+                enqueue_fn(mut st, env, fidx)
+            }
+            fi = fi + 1u64
+        }
+
+        // 2. Project `export machine` (and `pub machine` when `keep_library_pubs`).
+        let mci: u64 = 0u64
+        while mci < m.machine_ids.len() {
+            let midx: u32 = m.machine_ids[mci]
+            let mc: view MachineInfo = env.machines[midx.to_u64()]
+            if mc.is_export || (st.opts.keep_library_pubs && mc.is_pub) {
+                enqueue_machine(mut st, env, midx)
+            }
+            mci = mci + 1u64
+        }
+
+        // 3. Project `layer` entrypoints (`pub layer`).
+        let lay_i: u64 = 0u64
+        while lay_i < m.layer_ids.len() {
+            let lidx: u32 = m.layer_ids[lay_i]
+            if env.layers[lidx.to_u64()].is_pub {
+                enqueue_layer(mut st, env, lidx)
+            }
+            lay_i = lay_i + 1u64
+        }
+
+        // 4. All top-level `let` initializers in non-std project modules (also covers library `pub let`).
+        let li: u64 = 0u64
+        while li < m.let_ids.len() {
+            enqueue_let(mut st, env, m.let_ids[li])
+            li = li + 1u64
+        }
+
+        // 5. `test` and `simulate` declarations when `opts.include_tests` is true.
+        if st.opts.include_tests {
+            let ast_i: u32 = st.mod_to_ast[mi]
+            if ast_i != REACH_NO_IDX && ast_i.to_u64() < asts.len() {
+                let ast: view taut_syntax.Ast = asts[ast_i.to_u64()]
+                let di: u64 = 0u64
+                while di < ast.decls.len() {
+                    match ast.decls[di] {
+                        taut_syntax.TopDecl.Test(td) => {
+                            let _ = st.reachable_mods.insert(mi.to_u32())
+                            let ui: u32 = 0u32
+                            while ui < td.uses_clause.len {
+                                let up: u32 = ast.id_pool[(td.uses_clause.start + ui).to_u64()]
+                                resolve_and_enqueue_cap(mut st, env, mi.to_u32(), taut_syntax.Ast.path_str(ast, up))
+                                ui = ui + 1u32
+                            }
+                            let ei: u32 = 0u32
+                            while ei < td.fails_clause.len {
+                                let ep: u32 = ast.id_pool[(td.fails_clause.start + ei).to_u64()]
+                                let segs: Vec<str> = ast_path_segs(ast, ep)
+                                resolve_and_visit_path(mut st, env, mi.to_u32(), segs.view_of())
+                                ei = ei + 1u32
+                            }
+                            if td.body != taut_syntax.NO_ID {
+                                walk_expr(mut st, env, mi.to_u32(), ast, td.body, 0u32)
+                            }
+                        },
+                        taut_syntax.TopDecl.Simulate(sd) => {
+                            let _ = st.reachable_mods.insert(mi.to_u32())
+                            let ui: u32 = 0u32
+                            while ui < sd.uses_clause.len {
+                                let up: u32 = ast.id_pool[(sd.uses_clause.start + ui).to_u64()]
+                                resolve_and_enqueue_cap(mut st, env, mi.to_u32(), taut_syntax.Ast.path_str(ast, up))
+                                ui = ui + 1u32
+                            }
+                            let ei: u32 = 0u32
+                            while ei < sd.fails_clause.len {
+                                let ep: u32 = ast.id_pool[(sd.fails_clause.start + ei).to_u64()]
+                                let segs: Vec<str> = ast_path_segs(ast, ep)
+                                resolve_and_visit_path(mut st, env, mi.to_u32(), segs.view_of())
+                                ei = ei + 1u32
+                            }
+                            if sd.body != taut_syntax.NO_ID {
+                                walk_expr(mut st, env, mi.to_u32(), ast, sd.body, 0u32)
+                            }
+                        },
+                        _ => {},
+                    }
+                    di = di + 1u64
+                }
+            }
+        }
+
+        mi = mi + 1u64
+    }
+
+    // 6. Project `pub view` roots (and `pub foreign component` when `keep_library_pubs`).
+    let vi: u64 = 0u64
+    while vi < env.views.len() {
+        let v: view ViewInfo = env.views[vi]
+        if v.is_pub && !taut_core.is_std_namespace(env.modules[v.mod_idx.to_u64()].name) {
+            enqueue_view(mut st, env, vi.to_u32())
+        }
+        vi = vi + 1u64
+    }
+    if st.opts.keep_library_pubs {
+        let fci: u64 = 0u64
+        while fci < env.foreign_comps.len() {
+            let fc: view ForeignCompInfo = env.foreign_comps[fci]
+            if fc.is_pub && !taut_core.is_std_namespace(env.modules[fc.mod_idx.to_u64()].name) {
+                enqueue_fcomp(mut st, env, fci.to_u32())
+            }
+            fci = fci + 1u64
+        }
+    }
+}
+
+fn drain_worklists(mut st: ReachState, env: view TypeEnv, asts: [taut_syntax.Ast]) {
+    let progress: bool = true
+    while progress {
+        progress = false
+        while st.fn_head < st.fn_q.len() {
+            let idx: u32 = st.fn_q[st.fn_head]
+            st.fn_head = st.fn_head + 1u64
+            process_fn(mut st, env, asts, idx)
+            progress = true
+        }
+        while st.let_head < st.let_q.len() {
+            let idx: u32 = st.let_q[st.let_head]
+            st.let_head = st.let_head + 1u64
+            process_let(mut st, env, asts, idx)
+            progress = true
+        }
+        while st.view_head < st.view_q.len() {
+            let idx: u32 = st.view_q[st.view_head]
+            st.view_head = st.view_head + 1u64
+            process_view(mut st, env, asts, idx)
+            progress = true
+        }
+        while st.fcomp_head < st.fcomp_q.len() {
+            let idx: u32 = st.fcomp_q[st.fcomp_head]
+            st.fcomp_head = st.fcomp_head + 1u64
+            process_fcomp(mut st, env, asts, idx)
+            progress = true
+        }
+        while st.machine_head < st.machine_q.len() {
+            let idx: u32 = st.machine_q[st.machine_head]
+            st.machine_head = st.machine_head + 1u64
+            process_machine(mut st, env, asts, idx)
+            progress = true
+        }
+        while st.layer_head < st.layer_q.len() {
+            let idx: u32 = st.layer_q[st.layer_head]
+            st.layer_head = st.layer_head + 1u64
+            process_layer(mut st, env, asts, idx)
+            progress = true
+        }
+        while st.cap_head < st.cap_q.len() {
+            let idx: u32 = st.cap_q[st.cap_head]
+            st.cap_head = st.cap_head + 1u64
+            process_cap(mut st, env, idx)
+            progress = true
+        }
+        while st.domain_head < st.domain_q.len() {
+            let idx: u32 = st.domain_q[st.domain_head]
+            st.domain_head = st.domain_head + 1u64
+            process_domain(mut st, env, asts, idx)
+            progress = true
+        }
+        while st.opaque_head < st.opaque_q.len() {
+            let idx: u32 = st.opaque_q[st.opaque_head]
+            st.opaque_head = st.opaque_head + 1u64
+            process_opaque(mut st, env, asts, idx)
+            progress = true
+        }
+        while st.struct_head < st.struct_q.len() {
+            let idx: u32 = st.struct_q[st.struct_head]
+            st.struct_head = st.struct_head + 1u64
+            process_struct(mut st, env, asts, idx)
+            progress = true
+        }
+        while st.adt_head < st.adt_q.len() {
+            let idx: u32 = st.adt_q[st.adt_head]
+            st.adt_head = st.adt_head + 1u64
+            process_adt(mut st, env, asts, idx)
+            progress = true
+        }
+        while st.error_head < st.error_q.len() {
+            let idx: u32 = st.error_q[st.error_head]
+            st.error_head = st.error_head + 1u64
+            process_error(mut st, env, idx)
+            progress = true
+        }
+        while st.assume_head < st.assume_q.len() {
+            let idx: u32 = st.assume_q[st.assume_head]
+            st.assume_head = st.assume_head + 1u64
+            process_assume(mut st, env, asts, idx)
+            progress = true
+        }
+    }
+}
+
+/// Computes the complete transitive call & type-dependency reachability closure over
+/// `TypeEnv` `DefId`s and `Ast`s, plus the L2 trap-free guard for unreached `Core.*`/`Std.*` `let`s.
+pub fn compute_reachability(
+    env: view TypeEnv,
+    asts: [taut_syntax.Ast],
+    opts: ReachabilityOptions,
+) -> ReachabilityResult {
+    let st: ReachState = reach_state_new(env, asts, opts)
+    seed_roots(mut st, env, asts)
+    drain_worklists(mut st, env, asts)
+    let traps: Vec<str> = check_unreached_std_let_traps(st, env, asts)
+    ReachabilityResult {
+        reachable_fns: move st.reachable_fns,
+        reachable_lets: move st.reachable_lets,
+        reachable_types: move st.reachable_types,
+        reachable_caps: move st.reachable_caps,
+        reachable_layers: move st.reachable_layers,
+        reachable_intrinsics: move st.reachable_intrinsics,
+        reachable_mods: move st.reachable_mods,
+        unreached_std_let_traps: move traps,
+    }
+}
