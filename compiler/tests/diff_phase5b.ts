@@ -467,9 +467,9 @@ function runSuite(): void {
     console.log(`  [§6] Security/soundness/RC regressions (#2575 #1-#10): OK`);
 
     // -------------------------------------------------------------------------
-    // §7. Commit 165 Round-1 regressions (#2588: Astra #1, Opus #1-#13 + fail-closed, Neon B1-B10 + Unit)
+    // §7. Commit 165 & 166 regressions (storage, escaping, narrowing, ADTs, RC, fail-closed)
     // -------------------------------------------------------------------------
-    // §7a. Static-storage string literals + trigraph/octal escaping (Astra #1, Opus #1, #9)
+    // §7a. Static-storage string literals + trigraph/octal escaping
     const strDir = join(tmp, "c165_str");
     writeProjFile(
       strDir,
@@ -505,7 +505,7 @@ function runSuite(): void {
     check(sr4.exit === 0 && sr4.out?.value === "z??(ok??)", `§7a lit_concat failed: ${sr4.rawOut}`);
     assertNoLeak(sr4, "§7a lit_concat");
 
-    // §7b. Float64 hardening, taut_jp_f64 RFC-8259, taut_f64_rem, taut_arr_eq (#2588 @frontend #2, Neon B3/B4)
+    // §7b. Float64 hardening, taut_jp_f64 RFC-8259, taut_f64_rem, taut_arr_eq
     const fltDir = join(tmp, "c165_flt");
     writeProjFile(
       fltDir,
@@ -556,7 +556,7 @@ function runSuite(): void {
     check(pid.exit === 0 && pid.rawOut.includes("12.34") && pid.out?.value?.[0] === 7, `§7b pair_int_dec: ${pid.rawOut}`);
     assertNoLeak(pid, "§7b pair_int_dec");
 
-    // §7c. Opaque-wrapping-Domain/Tuple/Struct, narrowing, from_int, __int128 specs, LHS-before-RHS (Opus #2, #6, #13, Neon B1, B2)
+    // §7c. Opaque-wrapping-Domain/Tuple/Struct, narrowing, from_int, __int128 specs, LHS-before-RHS
     const bndDir = join(tmp, "c165_bnd");
     writeProjFile(
       bndDir,
@@ -613,7 +613,6 @@ function runSuite(): void {
     check(runNativeJson(bndBins.san, "Bnd165.nested_arr_dom", "[[[10, 20], [30]]]").out?.value === 1, "§7c nested Array(Array(Pct)) ok");
 
     // §7d. ADTs (2 ADTs same variant names, Decimal53(4) pattern, or-pattern, CorePat.Var, 1M self-TCO in match, fused fn-ref)
-    //      (Opus #3, #4, #5, #8, #11, Neon B8)
     const adtDir = join(tmp, "c165_adt");
     writeProjFile(
       adtDir,
@@ -674,7 +673,7 @@ function runSuite(): void {
     check(runNativeJson(adtBins.san, "Adt165.fused_count_ref", "[[1,5,6]]").out?.value === 2, "§7d fused_count_ref == 2");
 
     // §7e. Empty struct, 65-field struct, Unit export -Werror, multi-error fails { E1, E2 },
-    //      multi-module internal pub fn taking ADT + Units.max/min, Perceus RC cleanup on early ?/fail (Opus #10, #12, Neon B7, B9, B10)
+    //      multi-module internal pub fn taking ADT + Units.max, Perceus RC cleanup on early ?/fail
     const miscDir = join(tmp, "c165_misc");
     const flds = Array.from({ length: 65 }, (_, i) => `f${i}: Int`).join(", ");
     const fldArgs = Array.from({ length: 65 }, (_, i) => `"f${i}":${i}`).join(",");
@@ -749,7 +748,7 @@ function runSuite(): void {
     check(rcFail.out?.ok === false && rcFail.out.error?.kind === "Lib.Main.E1.E1", `§7e rc_cleanup fail: ${rcFail.rawOut}`);
     assertNoLeak(rcFail, "§7e rc_cleanup fail");
 
-    // §7f. Fail-closed UnsupportedTargetFeature (no SIGSEGV, no invalid C) (Opus fail-closed + Neon B5)
+    // §7f. Fail-closed UnsupportedTargetFeature (no SIGSEGV, no invalid C)
     const fcCases = [
       { name: "rec_adt", src: `module FcRec\nlevel L1\nrealm shared\npub type T = | Leaf(Int) | Node(Array(T))\npub export fn f(t: T) -> Int = 0\n` },
       { name: "bigint", src: `module FcBig\nlevel L1\nrealm shared\npub export fn f(x: BigInt) -> BigInt = x\n` },
@@ -834,7 +833,193 @@ function runSuite(): void {
     check(rf2.out?.ok === false && rf2.out.error?.kind === "Reent165.Bad.FailGrid", `§7g fail_grid: ${rf2.rawOut}`);
     assertNoLeak(rf2, "§7g fail_grid");
 
-    console.log(`  [§7] Commit 165 Round-1 regressions (Astra/Opus/Neon #2588, -Werror, ASan/UBSan, RC): OK`);
+    // §7h. Commit 166 regressions: self-TCO RC UAF, exact taut_i128 specs & invariants, struct & tuple-or patterns,
+    //      narrowing on TCO/ADT/Array.push, order-independent recursive ADT, nested tuple key arity,
+    //      fused map|>all RC leak, error-set widening, Decimal.mul_int eval order, unambiguous mangling, let _ -Werror
+    const c166Dir = join(tmp, "c166_all");
+    writeProjFile(
+      c166Dir,
+      "src/A/B_C.tt",
+      [`module A.B_C`, `level L1`, `realm shared`, `pub struct Tag { v: Int }`, `pub fn make_v(n: Int) -> Tag = Tag { v: n + 1 }`, ``].join("\n"),
+    );
+    writeProjFile(
+      c166Dir,
+      "src/A_B/C.tt",
+      [`module A_B.C`, `level L1`, `realm shared`, `pub struct Tag { v: Int }`, `pub fn make_v(n: Int) -> Tag = Tag { v: n + 100 }`, ``].join("\n"),
+    );
+    writeProjFile(
+      c166Dir,
+      "src/C166.tt",
+      [
+        `module C166`,
+        `level L1`,
+        `realm shared`,
+        `import A.B_C`,
+        `import A_B.C`,
+        `import Core.Array`,
+        `import Core.Decimal`,
+        `import Core.Text`,
+        `pub domain Tiny = Int in 0..=100`,
+        `pub struct Holder { s: Text, n: Int }`,
+        `pub struct Auth { admin: Bool, level: Int }`,
+        `pub struct ArrInv { a: Array(Int), b: Array(Int) }`,
+        `  invariant self.a == self.b`,
+        `pub struct WideInv { a: Int, b: Int }`,
+        `  invariant self.a + self.b > 0`,
+        `pub struct HoldInv { a: Holder, b: Holder }`,
+        `  invariant self.a == self.b`,
+        `pub type ValBox = | W(Tiny) | R { u: Tiny }`,
+        `pub error E1 = | E1`,
+        `pub error E2 = | E2`,
+        `pub error E3 = | E3`,
+        `fn tco_rc(n: Int, s: Text, xs: Array(Int), h: Holder) -> Text = {`,
+        `  if n <= 0 { s ++ h.s } else { tco_rc(n: n - 1, s: s ++ ".", xs: Array.push(xs, value: n), h: Holder { ..h, n: h.n + 1 }) }`,
+        `}`,
+        `pub export fn run_tco_rc(n: Int, s: Text) -> Text = tco_rc(n: n, s: s, xs: [1], h: Holder { s: "ok", n: 0 })`,
+        `fn tco_dom(u: Tiny, n: Int) -> Tiny = if n <= 0 { u } else { tco_dom(u: u + u, n: n - 1) }`,
+        `pub export fn run_tco_dom(u: Tiny, n: Int) -> Tiny = tco_dom(u: u, n: n)`,
+        `pub export fn narrow_adt_w(a: Tiny) -> Int = {\n  let _ = ValBox.W(a + a)\n  1\n}`,
+        `pub export fn narrow_adt_r(a: Tiny) -> Int = {\n  let _ = ValBox.R { u: a + a }\n  1\n}`,
+        `pub export fn narrow_push(a: Tiny) -> Int = {`,
+        `  let base: Array(Tiny) = []`,
+        `  let _ = Array.push(base, value: a + a)`,
+        `  1`,
+        `}`,
+        `pub export fn spec_div(a: Int, b: Int) -> Int`,
+        `  requires a / b >= 0`,
+        `= a`,
+        `pub export fn spec_mul_eq(a: Int, b: Int) -> Int`,
+        `  requires a * b == 0`,
+        `= a`,
+        `pub export fn spec_mul3(a: Int, b: Int, c: Int) -> Int`,
+        `  requires a * b * c > 0`,
+        `= a`,
+        `pub export fn pat_struct(admin: Bool, lvl: Int) -> Int = {`,
+        `  let au = Auth { admin: admin, level: lvl }`,
+        `  match au { Auth { admin: true, .. } => lvl + 100, Auth { admin: false, level: k } => k }`,
+        `}`,
+        `pub export fn pat_tup_or(x: Int, y: Int) -> Int = {`,
+        `  let p = (x, y)`,
+        `  match p { (1, v) | (2, v) => v, _ => 0 }`,
+        `}`,
+        `pub export fn check_arr_inv(x: ArrInv) -> Int = Array.len(x.a)`,
+        `pub export fn check_wide_inv(x: WideInv) -> Int = x.a`,
+        `pub export fn check_hold_inv(x: HoldInv) -> Int = x.a.n`,
+        `pub export fn nested_tup_arity(a: ((Int, Int), Int, Int), b: ((Int, Int, Int), Int)) -> Int = a.1 + b.1`,
+        `pub export fn fused_text_rc(xs: Array(Text)) -> Bool = Array.all(Array.map(xs, fn(s) => s ++ "!"), fn(t) => Text.scalar_count(t) < 4)`,
+        `fn may12(k: Int) -> Int fails { E1, E2 } = if k == 1 { fail E1 } else if k == 2 { fail E2 } else { k }`,
+        `fn may3(k: Int) -> Int fails E3 = if k == 3 { fail E3 } else { 0 }`,
+        `pub export fn err_widen(k: Int) -> Int fails { E1, E2, E3 } = may12(k: k)? + may3(k: k)?`,
+        `fn may_e1(flg: Bool) -> Int fails E1 = if flg { fail E1 } else { 2 }`,
+        `pub export fn dec_order(a: Decimal53(2), flg: Bool) -> Decimal53(2) fails E1 = Decimal.mul_int(a + a, may_e1(flg: flg)?)`,
+        `pub export fn mangle_uniq(n: Int) -> Int = A.B_C.make_v(n: n).v + A_B.C.make_v(n: n).v`,
+        ``,
+      ].join("\n"),
+    );
+    const c166Out = join(tmp, "c166_out");
+    const c166Build = runBin(BIN, ["build", "--native", c166Dir, "--out", c166Out, "--json"]);
+    check(c166Build.status === 0, `§7h C166 build failed: ${c166Build.stdout} ${c166Build.stderr}`);
+    const c166Bins = compileSan(c166Out, "c166");
+    const rTcoRc = runNativeJson(c166Bins.san, "C166.run_tco_rc", '[25, "a"]');
+    check(rTcoRc.exit === 0 && rTcoRc.out?.value === "a.........................ok", `§7h run_tco_rc: ${rTcoRc.rawOut}`);
+    assertNoLeak(rTcoRc, "§7h run_tco_rc");
+    check(runNativeJson(c166Bins.w2, "C166.run_tco_dom", "[60, 1]").stderr.includes("DomainBound"), "§7h TCO domain narrowing");
+    check(runNativeJson(c166Bins.w2, "C166.narrow_adt_w", "[60]").stderr.includes("DomainBound"), "§7h ADT tuple narrowing");
+    check(runNativeJson(c166Bins.w2, "C166.narrow_adt_r", "[60]").stderr.includes("DomainBound"), "§7h ADT record narrowing");
+    check(runNativeJson(c166Bins.w2, "C166.narrow_push", "[60]").stderr.includes("DomainBound"), "§7h Array.push narrowing");
+    check(runNativeJson(c166Bins.w2, "C166.spec_div", "[10, 0]").stderr.includes("DivByZero"), "§7h requires div0");
+    check(runNativeJson(c166Bins.san, "C166.spec_mul_eq", "[0, 1000000000000]").out?.value === 0, "§7h requires mul eq 0");
+    check(runNativeJson(c166Bins.w2, "C166.spec_mul_eq", "[1000000000000, 1000000000000]").stderr.includes("Precondition"), "§7h requires mul no i64 trunc");
+    check(runNativeJson(c166Bins.w2, "C166.spec_mul3", "[9000000000000000, 9000000000000000, 9000000000000000]").stderr.includes("IntOverflow"), "§7h requires mul3 i128 overflow");
+    check(runNativeJson(c166Bins.san, "C166.pat_struct", "[true, 7]").out?.value === 107, "§7h pat_struct admin true");
+    check(runNativeJson(c166Bins.san, "C166.pat_struct", "[false, 7]").out?.value === 7, "§7h pat_struct admin false");
+    check(runNativeJson(c166Bins.san, "C166.pat_tup_or", "[1, 42]").out?.value === 42, "§7h pat_tup_or 1");
+    check(runNativeJson(c166Bins.san, "C166.pat_tup_or", "[2, 99]").out?.value === 99, "§7h pat_tup_or 2");
+    check(runNativeJson(c166Bins.san, "C166.pat_tup_or", "[3, 99]").out?.value === 0, "§7h pat_tup_or miss");
+    const aiOk = runNativeJson(c166Bins.san, "C166.check_arr_inv", '[{"a":[1,2],"b":[1,2]}]');
+    check(aiOk.out?.value === 2, `§7h arr_inv ok: ${aiOk.rawOut}`);
+    assertNoLeak(aiOk, "§7h arr_inv ok");
+    check(runNativeJson(c166Bins.w2, "C166.check_arr_inv", '[{"a":[1,2],"b":[1,3]}]').stderr.includes("StructInvariant"), "§7h arr_inv trap");
+    check(runNativeJson(c166Bins.san, "C166.check_wide_inv", '[{"a":5000000000000000,"b":5000000000000000}]').out?.value === 5000000000000000, "§7h wide_inv i128 ok");
+    check(runNativeJson(c166Bins.san, "C166.check_hold_inv", '[{"a":{"s":"x","n":1},"b":{"s":"x","n":1}}]').out?.value === 1, "§7h hold_inv ok");
+    check(runNativeJson(c166Bins.w2, "C166.check_hold_inv", '[{"a":{"s":"x","n":1},"b":{"s":"y","n":1}}]').stderr.includes("StructInvariant"), "§7h hold_inv trap");
+    check(runNativeJson(c166Bins.san, "C166.nested_tup_arity", "[[[1,2],3,4],[[5,6,7],8]]").out?.value === 11, "§7h nested_tup_arity");
+    const fRc1 = runNativeJson(c166Bins.san, "C166.fused_text_rc", '[["a","bcdef","g"]]');
+    check(fRc1.out?.value === false, `§7h fused_text_rc early break: ${fRc1.rawOut}`);
+    assertNoLeak(fRc1, "§7h fused_text_rc early break");
+    const fRc2 = runNativeJson(c166Bins.san, "C166.fused_text_rc", '[["a","b"]]');
+    check(fRc2.out?.value === true, `§7h fused_text_rc true: ${fRc2.rawOut}`);
+    assertNoLeak(fRc2, "§7h fused_text_rc true");
+    check(runNativeJson(c166Bins.san, "C166.err_widen", "[1]").out?.error?.kind === "C166.E1.E1", "§7h err_widen E1");
+    check(runNativeJson(c166Bins.san, "C166.err_widen", "[2]").out?.error?.kind === "C166.E2.E2", "§7h err_widen E2");
+    check(runNativeJson(c166Bins.san, "C166.err_widen", "[3]").out?.error?.kind === "C166.E3.E3", "§7h err_widen E3");
+    check(runNativeJson(c166Bins.san, "C166.err_widen", "[9]").out?.value === 9, "§7h err_widen ok");
+    check(runNativeJson(c166Bins.w2, "C166.dec_order", '["60000000000000.00", true]').stderr.includes("DecimalOverflow"), "§7h dec_order overflow before ?");
+    check(runNativeJson(c166Bins.san, "C166.dec_order", '["10.00", true]').out?.error?.kind === "C166.E1.E1", "§7h dec_order fail when no overflow");
+    check(runNativeJson(c166Bins.san, "C166.mangle_uniq", "[5]").out?.value === 111, "§7h mangle_uniq A.B_C vs A_B.C");
+
+    // Order-independent recursive ADT fail-closed check (constructor evaluated before Array(T))
+    const recOrdDir = join(tmp, "fc_rec_ord");
+    writeProjFile(recOrdDir, "src/FcRecOrd.tt", `module FcRecOrd\nlevel L1\nrealm shared\npub type T = | L(Int) | N(Array(T))\npub export fn f(a: Int) -> Int = {\n  let _ = T.N([T.L(a), T.L(2)])\n  0\n}\n`);
+    const rRecOrd = runBin(BIN, ["build", "--c", recOrdDir, "--out", join(tmp, "fc_rec_ord_out"), "--json"]);
+    check(rRecOrd.status !== 0 && rRecOrd.signal === null && rRecOrd.stdout.includes("UnsupportedTargetFeature"), `§7h rec_ord must fail-closed: ${rRecOrd.stdout}`);
+
+    // §7i. Non-RC struct/tuple equality in `requires` + injective module/symbol mangling
+    const specEqDir = join(tmp, "c166_speceq");
+    writeProjFile(
+      specEqDir,
+      "src/A/B__C.tt",
+      [`module A.B__C`, `level L1`, `realm shared`, `pub struct Y { v: Int }`, `  invariant self.v > 0`, `pub fn go(y: Y) -> Int = y.v + 1`, ``].join("\n"),
+    );
+    writeProjFile(
+      specEqDir,
+      "src/A__B/C.tt",
+      [`module A__B.C`, `level L1`, `realm shared`, `pub struct Y { v: Int }`, `  invariant self.v > 1`, `pub fn go(y: Y) -> Int = y.v + 10`, ``].join("\n"),
+    );
+    writeProjFile(
+      specEqDir,
+      "src/P/Q__R.tt",
+      [`module P.Q__R`, `level L1`, `realm shared`, `pub fn f() -> Int = 3`, ``].join("\n"),
+    );
+    writeProjFile(
+      specEqDir,
+      "src/P__Q/R.tt",
+      [`module P__Q.R`, `level L1`, `realm shared`, `pub fn f() -> Int = 7`, ``].join("\n"),
+    );
+    writeProjFile(
+      specEqDir,
+      "src/SpecEq.tt",
+      [
+        `module SpecEq`,
+        `level L1`,
+        `realm shared`,
+        `import A.B__C`,
+        `import A__B.C`,
+        `import P.Q__R`,
+        `import P__Q.R`,
+        `pub struct Pt { x: Int, y: Int }`,
+        `pub export fn eq_pt(a: Pt, b: Pt) -> Int`,
+        `  requires a == b`,
+        `= a.x`,
+        `pub export fn eq_tup(a: (Int, Int), b: (Int, Int)) -> Int`,
+        `  requires a == b`,
+        `= a.0`,
+        `pub export fn call_inj(n: Int) -> Int = A.B__C.go(y: A.B__C.Y { v: n }) + A__B.C.go(y: A__B.C.Y { v: n + 1 }) + P.Q__R.f() + P__Q.R.f()`,
+        ``,
+      ].join("\n"),
+    );
+    const specEqOut = join(tmp, "c166_speceq_out");
+    const specEqBuild = runBin(BIN, ["build", "--native", specEqDir, "--out", specEqOut, "--json"]);
+    check(specEqBuild.status === 0, `§7i SpecEq build failed: ${specEqBuild.stdout} ${specEqBuild.stderr}`);
+    const specEqBins = compileSan(specEqOut, "c166_speceq");
+    check(runNativeJson(specEqBins.san, "SpecEq.eq_pt", '[{"x":3,"y":4},{"x":3,"y":4}]').out?.value === 3, "§7i eq_pt ok");
+    check(runNativeJson(specEqBins.w2, "SpecEq.eq_pt", '[{"x":3,"y":4},{"x":3,"y":5}]').stderr.includes("Precondition"), "§7i eq_pt trap");
+    check(runNativeJson(specEqBins.san, "SpecEq.eq_tup", "[[5,6],[5,6]]").out?.value === 5, "§7i eq_tup ok");
+    check(runNativeJson(specEqBins.w2, "SpecEq.eq_tup", "[[5,6],[5,7]]").stderr.includes("Precondition"), "§7i eq_tup trap");
+    check(runNativeJson(specEqBins.san, "SpecEq.call_inj", "[1]").out?.value === 24, "§7i injective A.B__C vs A__B.C & P.Q__R vs P__Q.R");
+    check(runNativeJson(specEqBins.w2, "SpecEq.call_inj", "[0]").stderr.includes("StructInvariant"), "§7i A.B__C.Y invariant trap");
+
+    console.log(`  [§7] Commit 165 & 166 regressions (-Werror, ASan/UBSan, RC, fail-closed): OK`);
 
     // -------------------------------------------------------------------------
     // §8. 50-program deterministic fuzz_codegen-style differential subset (--native vs taut_interp & --js)

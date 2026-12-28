@@ -70,14 +70,14 @@ try {
 int main(void) {
   TautStr* sa = taut_str_new("acc-a");
   TautStr* sb = taut_str_new("acc-b");
-  TautT_Billing__Ledger_Account a = { sa, 100000000LL, false };
-  TautT_Billing__Ledger_Account b = { sb, 100000000LL, false };
+  TautT_15_Billing_dLedger_Account a = { sa, 100000000LL, false };
+  TautT_15_Billing_dLedger_Account b = { sb, 100000000LL, false };
   const int64_t N = 2000000;
   volatile int64_t sink = 0;
   struct timespec t0, t1;
   clock_gettime(CLOCK_MONOTONIC, &t0);
   for (int64_t i = 0; i < N; i++) {
-    TautRes_0 r = taut_m_Billing__Ledger_transfer(a, b, 100LL);
+    TautRes_0 r = taut_m_15_Billing_dLedger_transfer(a, b, 100LL);
     if (r.is_fail) return 1;
     a = r.v.ok.e1; b = r.v.ok.e0;
     sink = a.f_balance;
@@ -139,13 +139,13 @@ int main(void) {
 #include <time.h>
 #include "taut_module.h"
 int main(void) {
-  TautT_Inventory__Reserve_StockRow row = { 5000000LL, 0LL, 0LL };
+  TautT_18_Inventory_dReserve_StockRow row = { 5000000LL, 0LL, 0LL };
   const int64_t N = 2000000;
   volatile int64_t sink = 0;
   struct timespec t0, t1;
   clock_gettime(CLOCK_MONOTONIC, &t0);
   for (int64_t i = 0; i < N; i++) {
-    TautRes_0 r = taut_m_Inventory__Reserve_reserve(row, row.f_version, 1LL);
+    TautRes_0 r = taut_m_18_Inventory_dReserve_reserve(row, row.f_version, 1LL);
     if (r.is_fail) return 1;
     row = r.v.ok;
     sink = row.f_version;
@@ -192,10 +192,10 @@ int main(void) {
 #include <time.h>
 #include "taut_module.h"
 int main(void) {
-  TautArr* items = taut_arr_new(50, sizeof(TautT_Billing__Invoice_LineItem), NULL, NULL);
+  TautArr* items = taut_arr_new(50, sizeof(TautT_16_Billing_dInvoice_LineItem), NULL, NULL);
   TautStr* sku = taut_str_new("SKU-1");
   for (int64_t k = 0; k < 50; k++) {
-    TautT_Billing__Invoice_LineItem it = { sku, 1000LL + k, 1LL + (k % 5) };
+    TautT_16_Billing_dInvoice_LineItem it = { sku, 1000LL + k, 1LL + (k % 5) };
     items = taut_arr_push_owned(items, &it);
   }
   const int64_t N = 500000;
@@ -203,8 +203,8 @@ int main(void) {
   struct timespec t0, t1;
   clock_gettime(CLOCK_MONOTONIC, &t0);
   for (int64_t i = 0; i < N; i++) {
-    TautT_Billing__Invoice_InvoiceTotals tot = taut_m_Billing__Invoice_compute_totals(items, 875LL);
-    sink = tot.f_grand_total;
+    TautT_16_Billing_dInvoice_InvoiceTotals tot = taut_m_16_Billing_dInvoice_compute__totals(items, 875LL);
+    sink = tot.f_grand__total;
   }
   clock_gettime(CLOCK_MONOTONIC, &t1);
   double ns = ((t1.tv_sec - t0.tv_sec) * 1e9 + (t1.tv_nsec - t0.tv_nsec)) / (double)N;

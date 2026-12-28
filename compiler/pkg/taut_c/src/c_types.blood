@@ -63,7 +63,8 @@ pub fn mangle_ident(s: view str) -> str {
     let b: [u8] = s; let hex: [u8] = "0123456789abcdef"; let i: u64 = 0u64
     while i < b.len() {
         let ch: u8 = b[i]
-        if ch == 46u8 { out.push_str("__") }
+        if ch == 46u8 { out.push_str("_d") }
+        else if ch == 95u8 { out.push_str("__") }
         else if is_c_ident_char(ch) { out.push_byte(ch) }
         else { out.push_str("_x"); out.push_byte(hex[((ch >> 4u8) & 15u8).to_u64()]); out.push_byte(hex[(ch & 15u8).to_u64()]) }
         i = i + 1u64
@@ -72,15 +73,20 @@ pub fn mangle_ident(s: view str) -> str {
 }
 
 @inline(never)
+pub fn mangle_mod_sym(pfx: view str, mod_name: view str, sym: view str) -> str {
+    let mm: str = mangle_ident(mod_name)
+    cat5(pfx, u64_s(mm.len()), "_", mm, cat2("_", mangle_ident(sym)))
+}
+@inline(never)
 pub fn mangle_field_name(s: view str) -> str { cat2("f_", mangle_ident(s)) }
 @inline(never)
 pub fn mangle_local_name(s: view str) -> str { cat2("v_", mangle_ident(s)) }
 @inline(never)
-pub fn mangle_fn_name(mod_name: view str, fn_name: view str) -> str { cat4("taut_m_", mangle_ident(mod_name), "_", mangle_ident(fn_name)) }
+pub fn mangle_fn_name(mod_name: view str, fn_name: view str) -> str { mangle_mod_sym("taut_m_", mod_name, fn_name) }
 @inline(never)
-pub fn mangle_raw_fn_name(mod_name: view str, fn_name: view str) -> str { cat4("taut_raw_", mangle_ident(mod_name), "_", mangle_ident(fn_name)) }
+pub fn mangle_raw_fn_name(mod_name: view str, fn_name: view str) -> str { mangle_mod_sym("taut_raw_", mod_name, fn_name) }
 @inline(never)
-pub fn mangle_mod_type(mod_name: view str, type_name: view str) -> str { cat4("TautT_", mangle_ident(mod_name), "_", mangle_ident(type_name)) }
+pub fn mangle_mod_type(mod_name: view str, type_name: view str) -> str { mangle_mod_sym("TautT_", mod_name, type_name) }
 
 /// Safe C99 string literal escaping: breaks trigraphs (`??` -> `?\?`) and uses
 /// fixed 3-digit octal (`\NNN`) so `\0007` never merges with following digits.
@@ -216,17 +222,18 @@ pub fn canon_ty_key(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, dept
         taut_typecheck.TypeKind.Adt { def, .. } => cat2("ad", u64_s(def.raw.to_u64())),
         taut_typecheck.TypeKind.Error { def } => cat2("er", u64_s(def.raw.to_u64())),
         taut_typecheck.TypeKind.Tuple { elems } => {
-            let o = std.bytes.Bytes.new(); o.push_str("tp"); let i: u32 = 0u32
-            while i < elems.len { w2(mut o, "_", canon_ty_key(env, env.pool.id_at(elems, i), depth + 1u32)); i = i + 1u32 }
-            sb_to_str(move o)
+            let o = std.bytes.Bytes.new(); w3(mut o, "tp", u64_s(elems.len.to_u64()), "_"); let i: u32 = 0u32
+            while i < elems.len { w2(mut o, canon_ty_key(env, env.pool.id_at(elems, i), depth + 1u32), "_"); i = i + 1u32 }
+            o.push_str("etp"); sb_to_str(move o)
         }
         taut_typecheck.TypeKind.Record { fields } => {
-            let o = std.bytes.Bytes.new(); o.push_str("rc"); let i: u32 = 0u32
+            let o = std.bytes.Bytes.new(); w3(mut o, "rc", u64_s(fields.len.to_u64()), "_"); let i: u32 = 0u32
             while i < fields.len {
                 let fe: taut_typecheck.FieldEntry = env.pool.fields[(fields.start + i).to_u64()]
-                w4(mut o, "_", mangle_ident(env.interner.resolve(fe.name)), "_", canon_ty_key(env, fe.ty, depth + 1u32)); i = i + 1u32
+                let mn: str = mangle_ident(env.interner.resolve(fe.name))
+                w4(mut o, u64_s(mn.len()), "_", mn, "_"); w2(mut o, canon_ty_key(env, fe.ty, depth + 1u32), "_"); i = i + 1u32
             }
-            sb_to_str(move o)
+            o.push_str("erc"); sb_to_str(move o)
         }
         _ => cat2("ty", u64_s(ty.raw.to_u64())),
     }
@@ -433,6 +440,12 @@ pub fn emit_json_print_stmt(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry,
 
 @inline(never)
 pub fn ensure_c_type(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, ty: taut_typecheck.TypeId) -> str {
+    // Check recursive struct/ADT cycles BEFORE returning from the type-name cache!
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Struct { def, .. } => if reg.visiting_defs.contains(def.raw) { reg.fail("taut_c", "Unsupported recursive struct in C99 backend"); return "int64_t" },
+        taut_typecheck.TypeKind.Adt { def, .. } => if reg.visiting_defs.contains(def.raw) { reg.fail("taut_c", "Unsupported recursive ADT in C99 backend"); return "int32_t" },
+        _ => {},
+    }
     match reg.type_names.get_view(ty.raw) { .Some(v) => return v.to_owned(), .None => {} }
     let name: str = match env.pool.kind(ty) {
         taut_typecheck.TypeKind.Int => "int64_t",
