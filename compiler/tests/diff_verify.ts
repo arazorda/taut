@@ -536,7 +536,12 @@ async function main(): Promise<void> {
       const vWarm = runBin(binPath, ["verify", "--cache-dir", cacheDir, "--json", dir]);
       assert(vWarm.status !== 0, "ProvedModulo warm verify must exit non-zero");
       const jWarm = parseJson<ProjectVerifyJson>(vWarm, "pm/warm");
-      assert(!jWarm.allProved && (jWarm.cache_hits ?? 0) === 0, "ProvedModulo must not warm-hit as Proved");
+      const fAWarm = findFn(jWarm, "inc")!;
+      const fBWarm = findFn(jWarm, "use_inc")!;
+      assert(
+        !jWarm.allProved && fAWarm.status === "ProvedModulo" && fBWarm.status === "ProvedModulo" && (jWarm.cache_hits ?? 0) === 2,
+        `ProvedModulo warm hit must preserve ProvedModulo with cache_hits=2: ${vWarm.stdout}`,
+      );
 
       // build --js --verified must refuse on BOTH cold and warm
       for (const phase of ["cold", "warm"]) {

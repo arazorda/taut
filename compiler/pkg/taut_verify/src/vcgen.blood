@@ -7231,16 +7231,41 @@ priv fn replay_refuted_vcs_project(
     }
 }
 
+/// Pre-seeded verification summary for a cached module function passed to `verify_project_selected`
+/// so cross-module `use_lemma` checks and transitive `ProvedModulo` tainting match cold verification
+/// without running Z3 on cached modules.
+pub struct PreseededFnInfo {
+    pub mod_name: str,
+    pub fn_name: str,
+    pub status: EvidenceStatus,
+    pub assumed_deps: Vec<str>,
+    pub unverified_deps: Vec<str>,
+}
+
 /// Verifies all modules in a multi-file project inside a single persistent Z3Session.
 pub fn verify_project(
     rel_paths: Vec<str>,
     contents: Vec<str>,
     opts: VerifyOptions,
 ) -> ProjectVerifyReport needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    verify_project_selected(rel_paths, contents, opts, std.Set.new(), Vec.new())?
+}
+
+/// Verifies either all modules (when `target_mods` is empty) or strictly the selected subset
+/// `target_mods` inside a single persistent `Z3Session`, while typechecking the full project
+/// and honoring `preseeded` evidence/TCB summaries for skipped (cached) modules.
+pub fn verify_project_selected(
+    rel_paths: Vec<str>,
+    contents: Vec<str>,
+    opts: VerifyOptions,
+    target_mods: std.Set<str>,
+    preseeded: Vec<PreseededFnInfo>,
+) -> ProjectVerifyReport needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let t0 = std.sys.Clock.now()
     let z3_ver = get_z3_version(opts.z3_path)?
     let mod_reports: Vec<ModuleVerifyReport> = Vec.new()
     let all_proved = true
+    let filter_active = target_mods.len() > 0u64
     let saved_paths: Vec<str> = Vec.with_capacity(rel_paths.len())
     let saved_contents: Vec<str> = Vec.with_capacity(contents.len())
     let si: u64 = 0u64
@@ -7296,10 +7321,72 @@ pub fn verify_project(
         all_fn_edges.push(Vec.new())
         mp_init = mp_init + 1u64
     }
+    // Pre-seed cached (non-target) modules' function statuses and TCB deps so target modules
+    // observe exact lemma statuses and transitive `ProvedModulo` taint without running Z3 on them.
+    if filter_active {
+        let psi: u64 = 0u64
+        while psi < preseeded.len() {
+            let p: view PreseededFnInfo = preseeded[psi]
+            if !target_mods.contains(p.mod_name.clone()) {
+                let pmi: u64 = 0u64
+                while pmi < num_mods {
+                    if cur_env.modules[pmi].name == p.mod_name {
+                        match cur_env.modules[pmi].name_to_idx.get_view_str(p.fn_name) {
+                            Option.Some(idx_v) => {
+                                let fidx = idx_v.to_owned()
+                                fn_statuses.insert(fidx, status_to_code(p.status))
+                                if !(p.status is EvidenceStatus.Proved) {
+                                    mod_reports[pmi].all_proved = false
+                                    all_proved = false
+                                }
+                                let ad_copy: Vec<str> = Vec.with_capacity(p.assumed_deps.len())
+                                let ai: u64 = 0u64
+                                while ai < p.assumed_deps.len() { ad_copy.push(p.assumed_deps[ai].clone()); ai = ai + 1u64 }
+                                let ud_copy: Vec<str> = Vec.with_capacity(p.unverified_deps.len())
+                                let ui: u64 = 0u64
+                                while ui < p.unverified_deps.len() { ud_copy.push(p.unverified_deps[ui].clone()); ui = ui + 1u64 }
+                                all_fn_pnames[pmi].push(Vec.new())
+                                all_fn_idxs[pmi].push(fidx)
+                                all_fn_edges[pmi].push(Vec.new())
+                                mod_reports[pmi].functions.push(FnVerifyReport {
+                                    module_name: p.mod_name.clone(),
+                                    fn_name: p.fn_name.clone(),
+                                    level: mod_reports[pmi].level.clone(),
+                                    status: p.status,
+                                    vcs: Vec.new(),
+                                    vacuity: CheckReport.ok("preseeded"),
+                                    ok_reachable: CheckReport.ok("preseeded"),
+                                    inhabitation: CheckReport.ok("preseeded"),
+                                    determinacy: DeterminacyReport.unchecked(),
+                                    spec_mirrors_body: SpecMirrorsBodyReport {
+                                        mirrors_body: false,
+                                        matching_ensures_indices: Vec.new(),
+                                        has_independent_ensures: false,
+                                    },
+                                    unverified_deps: ud_copy,
+                                    assumed_deps: ad_copy,
+                                    modular_spec_gaps: Vec.new(),
+                                    total_duration_ms: 0u64,
+                                })
+                            },
+                            Option.None => {},
+                        }
+                        break
+                    }
+                    pmi = pmi + 1u64
+                }
+            }
+            psi = psi + 1u64
+        }
+    }
     let pass: u32 = 0u32
     while pass < 2u32 {
         let mi: u64 = 0u64
         while mi < num_mods {
+            if filter_active && !target_mods.contains(cur_env.modules[mi].name.clone()) {
+                mi = mi + 1u64
+                continue
+            }
             let m_path = cur_env.modules[mi].path.clone()
             let ast_idx_opt = cur_p2a.get_view_str(m_path)
             match ast_idx_opt {
@@ -7365,9 +7452,13 @@ pub fn verify_project(
         }
         pass = pass + 1u32
     }
-    // Check struct/opaque invariant WD + real Z3 inhabitation per module
+    // Check struct/opaque invariant WD + real Z3 inhabitation per target module
     let mic: u64 = 0u64
     while mic < num_mods {
+        if filter_active && !target_mods.contains(cur_env.modules[mic].name.clone()) {
+            mic = mic + 1u64
+            continue
+        }
         let m_path = cur_env.modules[mic].path.clone()
         match cur_p2a.get_view_str(m_path) {
             Option.Some(aidx_v) => {
@@ -7434,7 +7525,9 @@ pub fn verify_project(
         let rm: u64 = 0u64
         while rm < mod_reports.len() {
             let mname = mod_reports[rm].module_name.clone()
-            replay_refuted_vcs_project(saved_paths.view_of(), saved_contents.view_of(), mname, mut mod_reports[rm].functions, all_fn_pnames[rm].view_of())
+            if !filter_active || target_mods.contains(mname.clone()) {
+                replay_refuted_vcs_project(saved_paths.view_of(), saved_contents.view_of(), mname, mut mod_reports[rm].functions, all_fn_pnames[rm].view_of())
+            }
             rm = rm + 1u64
         }
     }
