@@ -664,7 +664,7 @@ export function sim_log_emit(level, message, fields) {
 let _nextTracerId = 1;
 const _tracers = new Map();
 const _activeSpans = new Map();
-const _pendingHandles = [];
+let _pendingHandle = null;
 const _simSpans = [];
 let _simTraceRng = createXoshiro128StarStar(0);
 let _traceDroppedCount = 0;
@@ -687,7 +687,7 @@ export function getTraceDropCount() {
 export function resetSimTraces(seed = 0) {
   _simSpans.length = 0;
   _activeSpans.clear();
-  _pendingHandles.length = 0;
+  _pendingHandle = null;
   _traceDroppedCount = 0;
   _simTraceRng = createXoshiro128StarStar(seed >>> 0);
 }
@@ -745,7 +745,7 @@ function startSpanInternal(tracerId, parentTraceId, parentSpanId, name, attrs) {
     closed: false,
   };
   _activeSpans.set(key, span);
-  _pendingHandles.push(handle);
+  _pendingHandle = handle;
   return handle;
 }
 
@@ -758,10 +758,12 @@ export function trace_start_child(tracer_id, parent_trace_id, parent_span_id, na
 }
 
 export function trace_take_pending_handle() {
-  if (_pendingHandles.length === 0) {
+  if (_pendingHandle === null) {
     return { tracer_id: 0, trace_id: "", span_id: "" };
   }
-  return _pendingHandles.pop();
+  const h = _pendingHandle;
+  _pendingHandle = null;
+  return h;
 }
 
 function finishSpan(handle, statusText) {

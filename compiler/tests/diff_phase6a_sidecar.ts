@@ -175,8 +175,8 @@ function main(): void {
         allCallable.push(f);
       }
     }
-    check(allCallable.length === 60, `§1 expected exactly 60 callable builtins, got ${allCallable.length}`);
-    check(new Set(allCallable).size === 60, `§1 duplicate callable builtin detected`);
+    check(allCallable.length === 112, `§1 expected exactly 112 callable builtins, got ${allCallable.length}`);
+    check(new Set(allCallable).size === 112, `§1 duplicate callable builtin detected`);
     check(!spec.builtins.ImgAlt.includes("ImgAlt.Decorative"), `§1 ImgAlt.Decorative must not appear in callable builtins`);
 
     // Verify `spec.std_sha256` matches actual SHA-256 of `std/manifest.json`
@@ -193,26 +193,32 @@ function main(): void {
     const bmCheck = runCmd(process.execPath, [BUILD_MANIFEST_SCRIPT, "--check"]);
     check(bmCheck.status === 0, `§1 build_manifest.ts --check failed on ${engine}: ${bmCheck.stdout}\n${bmCheck.stderr}`);
 
-    // Verify every file in `std/manifest.json` (7 Core/*.tt + 7 runtime/* = 14 files)
+    // Verify every file in `std/manifest.json` (13 Core/*.tt + 12 Std/*.tt + 10 runtime/* = 35 files)
     const manifest = JSON.parse(manifestBytes.toString("utf8")) as {
       format_version: number;
       taut_spec_version: string;
       files: Array<{ path: string; sha256: string; bytes: number }>;
     };
     check(manifest.format_version === 1, `§1 unexpected manifest format_version: ${manifest.format_version}`);
-    check(manifest.files.length === 14, `§1 expected 14 files in manifest.json (7 Core + 7 runtime), got ${manifest.files.length}`);
+    check(manifest.files.length === 35, `§1 expected 35 files in manifest.json (13 Core + 12 Std + 10 runtime), got ${manifest.files.length}`);
     const expectedRuntimePaths = [
       "runtime/_taut_async.mjs",
       "runtime/_taut_rpc.d.ts",
       "runtime/_taut_rpc.mjs",
       "runtime/_taut_runtime.mjs",
+      "runtime/_taut_services.mjs",
       "runtime/_taut_sim.mjs",
+      "runtime/_taut_sql.mjs",
+      "runtime/_taut_stream.mjs",
       "runtime/_taut_ui.d.ts",
       "runtime/_taut_ui.mjs",
     ];
     const manifestPathSet = new Set(manifest.files.map((f) => f.path));
     for (const rp of expectedRuntimePaths) {
       check(manifestPathSet.has(rp), `§1 manifest.json missing externalized runtime '${rp}'`);
+    }
+    for (const sp of ["Core/Map.tt", "Core/Set.tt", "Core/Time.tt", "Core/Bytes.tt", "Std/Sql.tt", "Std/Stream.tt", "Std/Clock.tt", "Std/Trace.tt"]) {
+      check(manifestPathSet.has(sp), `§1 manifest.json missing std module '${sp}'`);
     }
     let prevPath = "";
     for (const entry of manifest.files) {
@@ -225,7 +231,7 @@ function main(): void {
       check(fbytes.byteLength === entry.bytes, `§1 byte length mismatch for ${entry.path}`);
       check(sha256Hex(fbytes) === entry.sha256, `§1 sha256 mismatch for ${entry.path}`);
     }
-    console.log(`  [§1] spec --json registry (60 builtins incl. Scope.on_exit) & 14-file pinned std_sha256 (${engine}): OK`);
+    console.log(`  [§1] spec --json registry (112 builtins incl. Scope.on_exit) & 35-file pinned std_sha256 (${engine}): OK`);
 
     // -------------------------------------------------------------------------
     // §2. LSP dot-completion wired directly to `taut_core.intrinsics`
@@ -295,8 +301,8 @@ function main(): void {
         `§2 Array. missing expected registry members: ${JSON.stringify(arrLabels)}`,
       );
       check(
-        !arrLabels.includes("filter") && !arrLabels.includes("any") && !arrLabels.includes("is_empty"),
-        `§2 Array. leaked unimplemented builtins: ${JSON.stringify(arrLabels)}`,
+        arrLabels.includes("filter") && arrLabels.includes("any") && !arrLabels.includes("is_empty"),
+        `§2 Array. P1 registry members mismatch: ${JSON.stringify(arrLabels)}`,
       );
 
       const textLabels = labelsFor(12);
@@ -577,15 +583,7 @@ pub export fn add1(x: Int) -> Int
     // -------------------------------------------------------------------------
     {
       const c99Cases: Array<[string, string, string]> = [
-        ["Text.utf16_len", `module T.C\nlevel L1\nimport Core.Text\npub fn f(s: Text) -> Int = Text.utf16_len(s)\n`, "Text.utf16_len"],
-        ["Text.compare_scalar", `module T.C\nlevel L1\nimport Core.Text\npub fn f(a: Text, b: Text) -> Int = Text.compare_scalar(lhs: a, rhs: b)\n`, "Text.compare_scalar"],
-        ["Int.div_euclid", `module T.C\nlevel L1\nimport Core.Int\npub fn f(a: Int, b: Int) -> Int = Int.div_euclid(lhs: a, rhs: b)\n`, "Int.div_euclid"],
-        ["Int.rem_euclid", `module T.C\nlevel L1\nimport Core.Int\npub fn f(a: Int, b: Int) -> Int = Int.rem_euclid(lhs: a, rhs: b)\n`, "Int.rem_euclid"],
         ["Float64.total_cmp", `module T.C\nlevel L1\nimport Core.Float64\npub fn f(a: Float64, b: Float64) -> Int = Float64.total_cmp(lhs: a, rhs: b)\n`, "Float64.total_cmp"],
-        ["Array.get", `module T.C\nlevel L1\nimport Core.Array\npub fn f(xs: Array(Int)) -> Int = Array.get(xs, 0)\n`, "Array.get"],
-        ["Array.concat", `module T.C\nlevel L1\nimport Core.Array\npub fn f(a: Array(Int), b: Array(Int)) -> Array(Int) = Array.concat(a, ys: b)\n`, "Array.concat"],
-        ["Array.slice", `module T.C\nlevel L1\nimport Core.Array\npub fn f(xs: Array(Int)) -> Array(Int) = Array.slice(xs, start: 0, end: 1)\n`, "Array.slice"],
-        ["Array.contains", `module T.C\nlevel L1\nimport Core.Array\npub fn f(xs: Array(Int)) -> Bool = Array.contains(xs, 1)\n`, "Array.contains"],
         ["Array.build", `module T.C\nlevel L1\nimport Core.Array\nimport Core.ArrayBuilder\npub fn f() -> Array(Int) = Array.build(fn(b: ArrayBuilder(Int)) => b.push(1))\n`, "Array.build"],
         ["Assert.that", `module T.C\nlevel L1\npub fn f(x: Int) -> Unit = Assert.that(x > 0, "pos")\n`, "Assert.that"],
         ["Schedule.retry", `module T.C\nlevel L1\npub fn f() -> Int = Schedule.retry(2, fn() => 1)\n`, "Schedule.retry"],
@@ -615,6 +613,51 @@ pub export fn add1(x: Int) -> Int
         );
       }
       console.log(`  [§7] Registry-driven C99 named UnsupportedTargetFeature refusals (${c99Cases.length} intrinsics, ${engine}): OK`);
+    }
+
+    // -------------------------------------------------------------------------
+    // §8. Pay-as-you-go sidecar runtimes (`_taut_services.mjs`, `_taut_stream.mjs`, `_taut_sql.mjs`)
+    // -------------------------------------------------------------------------
+    {
+      // Pure project: 0 B of _taut_services.mjs, _taut_stream.mjs, _taut_sql.mjs emitted
+      const pureProj = mkTmp("taut_p6a_paygo_pure_");
+      const pureOut = join(pureProj, "out");
+      writeProjFile(pureProj, "src/App/Pure.tt", "module App.Pure\nlevel L3\nrealm shared\npub export fn inc(x: Int) -> Int = x + 1\n");
+      const bp = runCmd(bin, ["--std-dir", STD_DIR, "build", "--js", "--no-cache", pureProj, "--out", pureOut]);
+      check(bp.status === 0, `§8 pure build failed: ${bp.stderr}`);
+      check(!existsSync(join(pureOut, "_taut_services.mjs")), "§8 pure build must NOT copy _taut_services.mjs");
+      check(!existsSync(join(pureOut, "_taut_stream.mjs")), "§8 pure build must NOT copy _taut_stream.mjs");
+      check(!existsSync(join(pureOut, "_taut_sql.mjs")), "§8 pure build must NOT copy _taut_sql.mjs");
+
+      // Project importing _taut_sql.mjs ONLY copies _taut_sql.mjs (not services/stream)
+      const sqlProj = mkTmp("taut_p6a_paygo_sql_");
+      const sqlOut = join(sqlProj, "out");
+      writeProjFile(
+        sqlProj,
+        "src/App/SqlUse.tt",
+        `module App.SqlUse
+level L1
+realm server
+foreign npm "../_taut_sql.mjs" as SqlRt
+foreign fn SqlRt.sha256Hex(s: Text) -> Text
+  access read
+  idempotent true
+pub export fn digest(s: Text) -> Text = SqlRt.sha256Hex(s: s)
+`,
+      );
+      const bs = runCmd(bin, ["--std-dir", STD_DIR, "build", "--js", sqlProj, "--out", sqlOut]);
+      check(bs.status === 0, `§8 sql build failed: ${bs.stderr}`);
+      check(existsSync(join(sqlOut, "_taut_sql.mjs")), "§8 sql build must copy _taut_sql.mjs from verified sidecar");
+      check(!existsSync(join(sqlOut, "_taut_services.mjs")), "§8 sql build must NOT copy unused _taut_services.mjs");
+      check(!existsSync(join(sqlOut, "_taut_stream.mjs")), "§8 sql build must NOT copy unused _taut_stream.mjs");
+      check(
+        readFileSync(join(sqlOut, "_taut_sql.mjs"), "utf8") === readFileSync(join(STD_DIR, "runtime/_taut_sql.mjs"), "utf8"),
+        "§8 copied _taut_sql.mjs must match verified sidecar byte-for-byte",
+      );
+      // Warm incremental rebuild retains _taut_sql.mjs
+      const bsWarm = runCmd(bin, ["--std-dir", STD_DIR, "build", "--js", sqlProj, "--out", sqlOut]);
+      check(bsWarm.status === 0 && existsSync(join(sqlOut, "_taut_sql.mjs")), "§8 warm incremental build keeps _taut_sql.mjs");
+      console.log(`  [§8] Pay-as-you-go sidecar runtimes (0 B pure, exact copy when imported, ${engine}): OK`);
     }
 
     console.log(`\nPASS: diff_phase6a_sidecar (${engine}, ${checks} checks)`);

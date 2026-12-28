@@ -5774,7 +5774,8 @@ fn check_cap_op_call(
             return TY_ERROR
         },
     }
-    if !op.is_pub && cap_mod_idx != ctx.mod_idx {
+    let cap_is_std_mod: bool = ctx.env.modules[cap_mod_idx.to_u64()].is_std
+    if (!op.is_pub || (cap_is_std_mod && !op.explicit_pub)) && cap_mod_idx != ctx.mod_idx {
         ctx.diag("PrivateSymbol", sp, "Capability operation '${cap_name}.${op_name}' is private to its declaring module")
     }
     if ctx.in_contract {
@@ -7287,6 +7288,11 @@ fn ty_contains_any_var_id(pool: TypePool, ty: TypeId, ids: Vec<u32>) -> bool {
             TypeKind.Task { elem, .. } => stack.push(elem.raw),
             TypeKind.Ref { elem } => stack.push(elem.raw),
             TypeKind.Secret { inner } => stack.push(inner.raw),
+            TypeKind.Schema { inner, rd, re } => {
+                stack.push(inner.raw)
+                stack.push(rd.raw)
+                stack.push(re.raw)
+            },
             TypeKind.Tuple { elems } => {
                 let i: u32 = 0u32
                 while i < elems.len { stack.push(pool.id_at(elems, i).raw); i = i + 1u32 }
@@ -7959,6 +7965,11 @@ fn ty_has_type_var_rec(pool: TypePool, ty: TypeId, mut seen: std.Set<u32>) -> bo
         TypeKind.Task { elem, reg: _ } => ty_has_type_var_rec(pool, elem, mut seen),
         TypeKind.Ref { elem } => ty_has_type_var_rec(pool, elem, mut seen),
         TypeKind.Secret { inner } => ty_has_type_var_rec(pool, inner, mut seen),
+        TypeKind.Schema { inner, rd, re } => {
+            ty_has_type_var_rec(pool, inner, mut seen)
+                || ty_has_type_var_rec(pool, rd, mut seen)
+                || ty_has_type_var_rec(pool, re, mut seen)
+        },
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
             while i < elems.len {
@@ -8025,6 +8036,11 @@ fn collect_quant_var_ids(pool: TypePool, ty: TypeId, mut out: Vec<u32>) {
         TypeKind.Task { elem, reg: _ } => collect_quant_var_ids(pool, elem, mut out),
         TypeKind.Ref { elem } => collect_quant_var_ids(pool, elem, mut out),
         TypeKind.Secret { inner } => collect_quant_var_ids(pool, inner, mut out),
+        TypeKind.Schema { inner, rd, re } => {
+            collect_quant_var_ids(pool, inner, mut out)
+            collect_quant_var_ids(pool, rd, mut out)
+            collect_quant_var_ids(pool, re, mut out)
+        },
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
             while i < elems.len { collect_quant_var_ids(pool, pool.id_at(elems, i), mut out); i = i + 1u32 }
@@ -8185,6 +8201,335 @@ fn check_partial_ret_subst_assign(
     }
 }
 
+@inline(never)
+fn lookup_sql_tx_def(env: TypeEnv, sql_mod_idx: u32) -> Option<DefId> {
+    if sql_mod_idx.to_u64() >= env.modules.len() {
+        return Option.None
+    }
+    let m: view ModuleEnv = env.modules[sql_mod_idx.to_u64()]
+    match m.name_to_kind.get_view_str("Tx") {
+        Option.Some(kv) => {
+            if kv.to_owned() == DECL_KIND_OPAQUE {
+                match m.name_to_idx.get_view_str("Tx") {
+                    Option.Some(iv) => {
+                        let oidx: u64 = iv.to_u64()
+                        if oidx < env.opaques.len() {
+                            return Option.Some(env.opaques[oidx].def)
+                        }
+                    },
+                    Option.None => {},
+                }
+            }
+        },
+        Option.None => {},
+    }
+    Option.None
+}
+
+@inline(never)
+fn ty_contains_opaque_def(
+    pool: TypePool,
+    payloads: NominalPayloadTable,
+    ty: TypeId,
+    target_def: DefId,
+    only_unregioned: bool,
+) -> bool {
+    if ty.raw == NO_TYPE { return false }
+    let seen_tys: std.Set<u32> = std.Set.new()
+    let seen_defs: std.Set<u64> = std.Set.new()
+    let stack: Vec<u32> = Vec.new()
+    stack.push(ty.raw)
+    while stack.len() > 0u64 {
+        let cur_raw: u32 = try { stack.pop()? } catch { _ => break }
+        if cur_raw == NO_TYPE || seen_tys.contains(cur_raw) { continue }
+        let _ = seen_tys.insert(cur_raw)
+        let cur_ty: TypeId = TypeId { raw: cur_raw }
+        match pool.kind(cur_ty) {
+            TypeKind.Opaque { def, args } => {
+                if def.raw == target_def.raw && (!only_unregioned || pool.get_nominal_regions(cur_ty).raw == 0u32) {
+                    return true
+                }
+                let i: u32 = 0u32
+                while i < args.len { stack.push(pool.id_at(args, i).raw); i = i + 1u32 }
+            },
+            TypeKind.Array { elem } => stack.push(elem.raw),
+            TypeKind.ArrayBuilder { elem, .. } => stack.push(elem.raw),
+            TypeKind.Task { elem, .. } => stack.push(elem.raw),
+            TypeKind.Ref { elem } => stack.push(elem.raw),
+            TypeKind.Secret { inner } => stack.push(inner.raw),
+            TypeKind.Schema { inner, .. } => stack.push(inner.raw),
+            TypeKind.View { msg, .. } => stack.push(msg.raw),
+            TypeKind.Tuple { elems } => {
+                let i: u32 = 0u32
+                while i < elems.len { stack.push(pool.id_at(elems, i).raw); i = i + 1u32 }
+            },
+            TypeKind.Record { fields } => {
+                let i: u32 = 0u32
+                while i < fields.len { stack.push(pool.field_at(fields, i).ty.raw); i = i + 1u32 }
+            },
+            TypeKind.Fn { params, ret, fails, .. } => {
+                stack.push(ret.raw)
+                let i: u32 = 0u32
+                while i < params.len { stack.push(pool.id_at(params, i).raw); i = i + 1u32 }
+                let j: u32 = 0u32
+                while j < fails.len { stack.push(pool.id_at(fails, j).raw); j = j + 1u32 }
+            },
+            TypeKind.Struct { def, args } => {
+                let i: u32 = 0u32
+                while i < args.len { stack.push(pool.id_at(args, i).raw); i = i + 1u32 }
+                let dk: u64 = (1u64 << 32u64) | def.raw.to_u64()
+                if !seen_defs.contains(dk) {
+                    let _ = seen_defs.insert(dk)
+                    match payloads.struct_fields.get_view(def.raw) {
+                        .Some(fs) => {
+                            let j: u64 = 0u64
+                            while j < fs.len() { stack.push(fs[j].raw); j = j + 1u64 }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            TypeKind.Adt { def, args, .. } => {
+                let i: u32 = 0u32
+                while i < args.len { stack.push(pool.id_at(args, i).raw); i = i + 1u32 }
+                let dk: u64 = (2u64 << 32u64) | def.raw.to_u64()
+                if !seen_defs.contains(dk) {
+                    let _ = seen_defs.insert(dk)
+                    match payloads.adt_payloads.get_view(def.raw) {
+                        .Some(ps) => {
+                            let j: u64 = 0u64
+                            while j < ps.len() { stack.push(ps[j].raw); j = j + 1u64 }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+@inline(never)
+fn filter_region_set_lt(mut pool: TypePool, rs: RegionSetId, max_excl: u32) -> RegionSetId {
+    if rs.raw == 0u32 { return RegionSetId { raw: 0u32 } }
+    let sl: [u32] = pool.region_sets[rs.raw.to_u64()].view_of()
+    let kept: Vec<u32> = Vec.new()
+    let i: u64 = 0u64
+    while i < sl.len() {
+        if sl[i] < max_excl { kept.push(sl[i]) }
+        i = i + 1u64
+    }
+    if kept.len() == 0u64 { RegionSetId { raw: 0u32 } } else { pool.intern_region_set(kept.view_of()) }
+}
+
+@inline(never)
+fn extract_direct_sql_read_sql_arg(ctx: CheckCtx, expr_id: u32) -> Option<(u32, taut_syntax.NodeSpan)> {
+    let inner_id: u32 = unwrap_paren_expr(ctx.ast, expr_id)
+    match ctx.ast.exprs[inner_id.to_u64()].kind {
+        taut_syntax.ExprKind.Call { callee, args } => {
+            if args.len < 1u32 { return Option.None }
+            let cur: u32 = unwrap_paren_expr(ctx.ast, callee)
+            let rev: Vec<str> = Vec.new()
+            let chain_ok: bool = true
+            while true {
+                match ctx.ast.exprs[cur.to_u64()].kind {
+                    taut_syntax.ExprKind.Var { name } => { rev.push(ctx.ast.idents[name.to_u64()].name.clone()); break },
+                    taut_syntax.ExprKind.PathExpr { path } => {
+                        let psegs: Vec<str> = path_to_segs(ctx.ast, path)
+                        let psi: u64 = psegs.len()
+                        while psi > 0u64 { psi = psi - 1u64; rev.push(psegs[psi].clone()) }
+                        break
+                    },
+                    taut_syntax.ExprKind.Field { target, field } => {
+                        rev.push(ctx.ast.idents[field.to_u64()].name.clone())
+                        cur = unwrap_paren_expr(ctx.ast, target)
+                    },
+                    _ => { chain_ok = false; break },
+                }
+            }
+            if !chain_ok || rev.len() == 0u64 { return Option.None }
+            let segs: Vec<str> = Vec.new()
+            let ri: u64 = rev.len()
+            while ri > 0u64 { ri = ri - 1u64; segs.push(rev[ri].clone()) }
+            let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, segs)
+            if lk.found && !lk.is_private && lk.kind == DECL_KIND_FN && lk.idx.to_u64() < ctx.env.fns.len() {
+                let fi: view FnInfo = ctx.env.fns[lk.idx.to_u64()]
+                if fi.name == "read" && fi.mod_idx.to_u64() < ctx.env.modules.len() && ctx.env.modules[fi.mod_idx.to_u64()].name == "Std.Sql" {
+                    let a0: view taut_syntax.CallArg = ctx.ast.call_args[args.start.to_u64()]
+                    return Option.Some((a0.value, a0.span))
+                }
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+@inline(never)
+fn check_std_sql_call_hooks(
+    mut ctx: CheckCtx,
+    finfo: FnInfo,
+    args_sr: taut_syntax.SliceRange,
+    arg_tys: [TypeId],
+    arg_spans: [taut_syntax.NodeSpan],
+) {
+    if args_sr.len < 1u32 { return }
+    if finfo.name == "read" && arg_tys.len() >= 1u64 && is_static_text(ctx.env.pool, arg_tys[0u64]) {
+        let a0_sql: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+        match collect_static_str_values(ctx, a0_sql.value) {
+            Option.Some(lits) => {
+                let li: u64 = 0u64
+                while li < lits.len() {
+                    match validate_sql_read_fragment(lits[li]) {
+                        Option.Some(msg) => { ctx.diag("DynamicSinkText", a0_sql.span, msg); break },
+                        Option.None => {},
+                    }
+                    li = li + 1u64
+                }
+            },
+            Option.None => ctx.diag("DynamicSinkText", a0_sql.span, "Sql.read requires statically verifiable StaticText literal(s)"),
+        }
+    } else if finfo.name == "write" && arg_tys.len() >= 1u64 && is_static_text(ctx.env.pool, arg_tys[0u64]) {
+        let a0_sql: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+        match collect_static_str_values(ctx, a0_sql.value) {
+            Option.Some(lits) => {
+                let li: u64 = 0u64
+                while li < lits.len() {
+                    match validate_sql_write_literal(lits[li]) {
+                        Option.Some(msg) => { ctx.diag("DynamicSinkText", a0_sql.span, msg); break },
+                        Option.None => {},
+                    }
+                    li = li + 1u64
+                }
+            },
+            Option.None => ctx.diag("DynamicSinkText", a0_sql.span, "Sql.write requires statically verifiable StaticText literal(s)"),
+        }
+    } else if finfo.name == "all" || finfo.name == "one" || finfo.name == "maybe_one" {
+        let a0_q: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+        match extract_direct_sql_read_sql_arg(ctx, a0_q.value) {
+            Option.Some((sql_expr_id, sql_sp)) => {
+                match collect_static_str_values(ctx, sql_expr_id) {
+                    Option.Some(lits) => {
+                        let li: u64 = 0u64
+                        while li < lits.len() {
+                            if validate_sql_read_fragment(lits[li]).is_none() {
+                                match validate_sql_read_query(lits[li]) {
+                                    Option.Some(msg) => { ctx.diag("DynamicSinkText", sql_sp, msg); break },
+                                    Option.None => {},
+                                }
+                            }
+                            li = li + 1u64
+                        }
+                    },
+                    Option.None => {},
+                }
+            },
+            Option.None => {},
+        }
+    } else if finfo.name == "after_commit" && args_sr.len >= 2u32 && arg_tys.len() >= 2u64 {
+        let tx_arg_rs: RegionSetId = ctx.env.pool.union_regions(
+            collect_ty_regions(mut ctx.env.pool, arg_tys[0u64]),
+            collect_nominal_captured_regions(mut ctx.env.pool, arg_tys[0u64]),
+        )
+        let cb_arg_rs: RegionSetId = ctx.env.pool.union_regions(
+            ctx.env.pool.union_regions(
+                collect_ty_regions(mut ctx.env.pool, arg_tys[1u64]),
+                collect_nominal_captured_regions(mut ctx.env.pool, arg_tys[1u64]),
+            ),
+            ctx.collect_fn_uses_cap_regions(arg_tys[1u64]),
+        )
+        let tx_captured: bool = false
+        if tx_arg_rs.raw != 0u32 && cb_arg_rs.raw != 0u32 {
+            let tx_sl: [u32] = ctx.env.pool.region_sets[tx_arg_rs.raw.to_u64()].view_of()
+            let ti_c: u64 = 0u64
+            while ti_c < tx_sl.len() {
+                if tx_sl[ti_c] > 0u32 && region_set_has_gt(ctx.env.pool, cb_arg_rs, tx_sl[ti_c] - 1u32) {
+                    tx_captured = true
+                    break
+                }
+                ti_c = ti_c + 1u64
+            }
+        }
+        if !tx_captured && cb_arg_rs.raw != 0u32 && ctx.active_tx_regions.len() > 0u64 {
+            let ati: u64 = 0u64
+            while ati < ctx.active_tx_regions.len() {
+                let ar: u32 = ctx.active_tx_regions[ati]
+                if ar > 0u32 && region_set_has_gt(ctx.env.pool, cb_arg_rs, ar - 1u32) {
+                    tx_captured = true
+                    break
+                }
+                ati = ati + 1u64
+            }
+        }
+        if !tx_captured {
+            match lookup_sql_tx_def(ctx.env, finfo.mod_idx) {
+                Option.Some(tx_def) => {
+                    let a1_cb: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
+                    let cb_refs: std.Set<str> = std.Set.new()
+                    collect_expr_refs(ctx.ast, a1_cb.value, mut cb_refs)
+                    for rname in cb_refs.items_view() {
+                        match ctx.lookup_local(rname) {
+                            Option.Some(lty) => {
+                                if ty_contains_opaque_def(ctx.env.pool, ctx.env.payloads, lty, tx_def, false) {
+                                    tx_captured = true
+                                    break
+                                }
+                            },
+                            Option.None => {},
+                        }
+                    }
+                },
+                Option.None => {},
+            }
+        }
+        if tx_captured {
+            ctx.diag("RegionEscape", arg_spans[1u64], "Callback passed to 'Sql.after_commit' cannot capture transaction handle 'Tx(r)'")
+        }
+    }
+}
+
+@inline(never)
+fn check_std_sql_tx_escape(
+    mut ctx: CheckCtx,
+    finfo: FnInfo,
+    tx_fresh_reg: u32,
+    ret_out: TypeId,
+    arg_tys: [TypeId],
+    sp: taut_syntax.NodeSpan,
+) {
+    let ret_tx_regs: RegionSetId = ctx.env.pool.union_regions(
+        collect_ty_regions(mut ctx.env.pool, ret_out),
+        collect_nominal_captured_regions(mut ctx.env.pool, ret_out),
+    )
+    let cb_ret_tx_regs: RegionSetId = if arg_tys.len() >= 1u64 {
+        match ctx.env.pool.kind(arg_tys[0u64]) {
+            TypeKind.Fn { ret: cb_r, .. } => ctx.env.pool.union_regions(
+                collect_ty_regions(mut ctx.env.pool, cb_r),
+                collect_nominal_captured_regions(mut ctx.env.pool, cb_r),
+            ),
+            _ => RegionSetId { raw: 0u32 },
+        }
+    } else {
+        RegionSetId { raw: 0u32 }
+    }
+    let all_ret_tx_regs: RegionSetId = ctx.env.pool.union_regions(ret_tx_regs, cb_ret_tx_regs)
+    let tx_escaped: bool = region_set_has_gt(ctx.env.pool, all_ret_tx_regs, tx_fresh_reg - 1u32)
+    if !tx_escaped {
+        match lookup_sql_tx_def(ctx.env, finfo.mod_idx) {
+            Option.Some(tx_def) => {
+                if ty_contains_opaque_def(ctx.env.pool, ctx.env.payloads, ret_out, tx_def, true) {
+                    tx_escaped = true
+                }
+            },
+            Option.None => {},
+        }
+    }
+    if tx_escaped {
+        ctx.diag("RegionEscape", sp, "Transaction handle 'Tx(r)' or closure capturing it cannot escape 'Sql.transaction'")
+    }
+}
+
 fn check_user_fn_call_pipe_ex(
     mut ctx: CheckCtx,
     finfo: FnInfo,
@@ -8202,6 +8547,14 @@ fn check_user_fn_call_pipe_ex(
     ctx.in_await_target = false
     let direct_pipe_lam: bool = ctx.pipe_lhs_is_lambda
     ctx.pipe_lhs_is_lambda = false
+    let finfo_mod_name: str = if finfo.mod_idx.to_u64() < ctx.env.modules.len() {
+        ctx.env.modules[finfo.mod_idx.to_u64()].name.clone()
+    } else {
+        ""
+    }
+    let is_std_sql: bool = finfo_mod_name == "Std.Sql"
+    let is_sql_transaction: bool = is_std_sql && finfo.name == "transaction" && !has_pipe_lhs && finfo.param_types.len() == 1u64
+    let tx_fresh_reg: u32 = 0u32
     let total_args: u64 = args_sr.len.to_u64() + (if has_pipe_lhs { 1u64 } else { 0u64 })
     if total_args != finfo.param_names.len() {
         ctx.diag("ArityMismatch", sp, "Function '${finfo.name}' expects ${finfo.param_names.len()} argument(s), got ${total_args}")
@@ -8224,6 +8577,30 @@ fn check_user_fn_call_pipe_ex(
             inst_params.push(finfo.param_types[ipi])
         }
         ipi = ipi + 1u64
+    }
+    // Phase 6F: Allocate a fresh existential region `r` for `Tx(r)` in `Std.Sql.transaction`
+    // so `tx` cannot escape via return, outer `Ref`, outer `Scope.spawn`, or `Sql.after_commit`.
+    if is_sql_transaction && inst_params.len() == 1u64 {
+        tx_fresh_reg = ctx.alloc_region()
+        let _ = ctx.scoped_cap_regions.insert(tx_fresh_reg)
+        ctx.active_tx_regions.push(tx_fresh_reg)
+        let tx_rs: RegionSetId = region_set_from_single(mut ctx.env.pool, tx_fresh_reg)
+        match ctx.env.pool.kind(inst_params[0u64]) {
+            TypeKind.Fn { params: fp_tx, ret: fr_tx, fails: ff_tx, uses: fu_tx, regions: frg_tx } => {
+                if fp_tx.len == 1u32 {
+                    let tx_p0: TypeId = propagate_regions_into_ty(mut ctx.env.pool, ctx.env.pool.id_at(fp_tx, 0u32), tx_rs)
+                    let ps_tx: [TypeId; 1] = [tx_p0]
+                    let fs_tx: Vec<TypeId> = Vec.with_capacity(ff_tx.len.to_u64())
+                    let fi_tx: u32 = 0u32
+                    while fi_tx < ff_tx.len { fs_tx.push(ctx.env.pool.id_at(ff_tx, fi_tx)); fi_tx = fi_tx + 1u32 }
+                    let us_tx: Vec<u32> = Vec.with_capacity(fu_tx.len.to_u64())
+                    let ui_tx: u32 = 0u32
+                    while ui_tx < fu_tx.len { us_tx.push(ctx.env.pool.u32_at(fu_tx, ui_tx)); ui_tx = ui_tx + 1u32 }
+                    inst_params[0u64] = ctx.env.pool.mk_fn(ps_tx, fr_tx, fs_tx.view_of(), us_tx.view_of(), frg_tx)
+                }
+            },
+            _ => {},
+        }
     }
     let call_hint_only: bool = ctx.hint_only
     let eff_ret_exp: TypeId = if call_hint_only && ret_expected.raw != NO_TYPE {
@@ -8533,6 +8910,12 @@ fn check_user_fn_call_pipe_ex(
             }
         }
         i = i + 1u32
+    }
+    if is_sql_transaction && tx_fresh_reg != 0u32 && ctx.active_tx_regions.len() > 0u64 {
+        let _ = try { ctx.active_tx_regions.pop()? } catch { _ => 0u32 }
+    }
+    if is_std_sql && !has_pipe_lhs {
+        check_std_sql_call_hooks(mut ctx, finfo, args_sr, arg_tys.view_of(), arg_spans.view_of())
     }
     // Post-unification validation: enforce nominal invariance on Opaque/Fn arguments,
     // contravariant/covariant assignability, and deferred defining-module opaque wraps
@@ -8925,13 +9308,21 @@ fn check_user_fn_call_pipe_ex(
     // (`fn ret(b: ArrayBuilder(a)) -> ArrayBuilder(a) = b`, `U1`!) plus any captured `Fn` regions.
     let ret_out: TypeId = substitute_ty(mut ctx.env.pool, inst_ret, subst)
     let ret_out: TypeId = propagate_implicit_builder_reg(mut ctx, ret_out, arg_tys.view_of())
+    if is_sql_transaction && tx_fresh_reg != 0u32 {
+        check_std_sql_tx_escape(mut ctx, finfo, tx_fresh_reg, ret_out, arg_tys.view_of(), sp)
+    }
     let arg_reg_union: RegionSetId = RegionSetId { raw: 0u32 }
     let rui: u64 = 0u64
     while rui < arg_tys.len() {
         let r1: RegionSetId = collect_ty_regions(mut ctx.env.pool, arg_tys[rui])
         let r2: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, arg_tys[rui])
-        arg_reg_union = ctx.env.pool.union_regions(arg_reg_union, r1)
-        arg_reg_union = ctx.env.pool.union_regions(arg_reg_union, r2)
+        let r_comb: RegionSetId = ctx.env.pool.union_regions(r1, r2)
+        let r_eff: RegionSetId = if is_sql_transaction && tx_fresh_reg != 0u32 {
+            filter_region_set_lt(mut ctx.env.pool, r_comb, tx_fresh_reg)
+        } else {
+            r_comb
+        }
+        arg_reg_union = ctx.env.pool.union_regions(arg_reg_union, r_eff)
         rui = rui + 1u64
     }
     let ufn_ret: TypeId = if arg_reg_union.raw != 0u32 {

@@ -115,8 +115,7 @@ function createPinnedBaselineStd(baseTmp: string): string {
 function rewriteForSingleRoot(src: string): string {
   return src
     .replace(/@transparent\n/g, "")
-    .replace(/\bCore\.(Bytes|Option|Time)\b/g, "P6fCore.$1")
-    .replace(/\bStd\.(Sql|Log|Clock|Trace)\b/g, "P6fStd.$1");
+    .replace(/\bCore\.(Bytes|Option|Time)\b/g, "P6fCore.$1");
 }
 
 function stageSqlStdlibInProject(projRoot: string): void {
@@ -126,7 +125,7 @@ function stageSqlStdlibInProject(projRoot: string): void {
   }
   for (const f of ["Sql", "Log", "Clock", "Trace"]) {
     const raw = readFileSync(join(STD_DIR, `Std/${f}.tt`), "utf8");
-    writeProjFile(projRoot, `src/P6fStd/${f}.tt`, rewriteForSingleRoot(raw));
+    writeProjFile(projRoot, `src/Std/${f}.tt`, rewriteForSingleRoot(raw));
   }
 }
 
@@ -207,10 +206,10 @@ pub export fn sq(n: Int) -> Int
         `module App.Neg
 level L1
 realm server
-import P6fStd.Sql
+import Std.Sql
 pub struct Row { id: Int, }
-pub fn bad() -> Array(Row) uses { P6fStd.Sql.Db } fails P6fStd.Sql.SqlError =
-  P6fStd.Sql.all(q: P6fStd.Sql.write(sql: "DELETE FROM t", params: []), row: Row.schema)?
+pub fn bad() -> Array(Row) uses { Std.Sql.Db } fails Std.Sql.SqlError =
+  Std.Sql.all(q: Std.Sql.write(sql: "DELETE FROM t", params: []), row: Row.schema)?
 `,
         ["TypeMismatch", "SqlWrite"],
       );
@@ -221,9 +220,9 @@ pub fn bad() -> Array(Row) uses { P6fStd.Sql.Db } fails P6fStd.Sql.SqlError =
         `module App.Neg
 level L1
 realm server
-import P6fStd.Sql
-pub fn bad() -> Int uses { P6fStd.Sql.Db, Write } fails P6fStd.Sql.SqlError =
-  P6fStd.Sql.execute(q: P6fStd.Sql.read(sql: "SELECT 1", params: []))?
+import Std.Sql
+pub fn bad() -> Int uses { Std.Sql.Db, Write } fails Std.Sql.SqlError =
+  Std.Sql.execute(q: Std.Sql.read(sql: "SELECT 1", params: []))?
 `,
         ["TypeMismatch", "SqlRead"],
       );
@@ -234,9 +233,9 @@ pub fn bad() -> Int uses { P6fStd.Sql.Db, Write } fails P6fStd.Sql.SqlError =
         `module App.Neg
 level L1
 realm server
-import P6fStd.Sql
-pub fn bad(user_sql: Text) -> P6fStd.Sql.Sql(P6fStd.Sql.SqlRead) =
-  P6fStd.Sql.read(sql: user_sql, params: [])
+import Std.Sql
+pub fn bad(user_sql: Text) -> Std.Sql.Sql(Std.Sql.SqlRead) =
+  Std.Sql.read(sql: user_sql, params: [])
 `,
         ["TypeMismatch", "StaticText"],
       );
@@ -247,9 +246,9 @@ pub fn bad(user_sql: Text) -> P6fStd.Sql.Sql(P6fStd.Sql.SqlRead) =
         `module App.Neg
 level L1
 realm server
-import P6fStd.Sql
-pub fn bad(user_sql: Text) -> P6fStd.Sql.Sql(P6fStd.Sql.SqlWrite) =
-  P6fStd.Sql.write(sql: user_sql, params: [])
+import Std.Sql
+pub fn bad(user_sql: Text) -> Std.Sql.Sql(Std.Sql.SqlWrite) =
+  Std.Sql.write(sql: user_sql, params: [])
 `,
         ["TypeMismatch", "StaticText"],
       );
@@ -260,9 +259,9 @@ pub fn bad(user_sql: Text) -> P6fStd.Sql.Sql(P6fStd.Sql.SqlWrite) =
         `module App.Neg
 level L1
 realm server
-import P6fStd.Sql
-pub fn bad() -> Int uses { P6fStd.Sql.Db } fails P6fStd.Sql.SqlError =
-  P6fStd.Sql.execute(q: P6fStd.Sql.write(sql: "DELETE FROM t", params: []))?
+import Std.Sql
+pub fn bad() -> Int uses { Std.Sql.Db } fails Std.Sql.SqlError =
+  Std.Sql.execute(q: Std.Sql.write(sql: "DELETE FROM t", params: []))?
 `,
         ["MissingCapability", "Write"],
       );
@@ -273,37 +272,37 @@ pub fn bad() -> Int uses { P6fStd.Sql.Db } fails P6fStd.Sql.SqlError =
         `module App.Neg
 level L1
 realm server
-import P6fStd.Sql
-pub fn bad() -> Unit uses { P6fStd.Sql.Db } fails P6fStd.Sql.SqlError =
-  P6fStd.Sql.migrate(migrations: [])?
+import Std.Sql
+pub fn bad() -> Unit uses { Std.Sql.Db } fails Std.Sql.SqlError =
+  Std.Sql.migrate(migrations: [])?
 `,
         ["MissingCapability", "Write"],
       );
 
-      // 1g. Std-private raw cap Db ops inaccessible from user code!
+      // 1g. Std-private raw cap Db ops inaccessible from user code (`PrivateSymbol` via !op.explicit_pub)!
       expectCheckFail(
         "std-private-db-raw-execute",
         `module App.Neg
 level L1
 realm server
-import P6fStd.Sql
-pub fn bad() -> Unit uses { P6fStd.Sql.Db, Write } = {
-  let _ = P6fStd.Sql.Db.raw_execute(sql: "DROP TABLE users", params: [])
+import Std.Sql
+pub fn bad() -> Unit uses { Std.Sql.Db, Write } = {
+  let _ = Std.Sql.Db.raw_execute(sql: "DROP TABLE users", params: [])
   ()
 }
 `,
-        ["PrivateSymbol", "ArityMismatch"],
+        ["PrivateSymbol"],
       );
       expectCheckFail(
         "std-private-db-internal-token-sealed",
         `module App.Neg
 level L1
 realm server
-import P6fStd.Sql
-pub fn bad() -> Int uses { P6fStd.Sql.Db } =
-  P6fStd.Sql.Db.raw_conn_id(tok: P6fStd.Sql.DbInternalToken { seal: 1 })
+import Std.Sql
+pub fn bad() -> Int uses { Std.Sql.Db } =
+  Std.Sql.Db.raw_conn_id(tok: Std.Sql.DbInternalToken { seal: 1 })
 `,
-        ["PrivateSymbol", "UnknownStruct", "UnknownType", "UnknownConstructor"],
+        ["PrivateSymbol"],
       );
 
       // 1h. Async callback rejected inside synchronous Sql.transaction (`uses sync e`)!
@@ -312,9 +311,9 @@ pub fn bad() -> Int uses { P6fStd.Sql.Db } =
         `module App.Neg
 level L1
 realm server
-import P6fStd.Sql
-pub fn bad() -> Int uses { P6fStd.Sql.Db, Write, Async } fails P6fStd.Sql.SqlError =
-  P6fStd.Sql.transaction(body: fn(_tx) => {
+import Std.Sql
+pub fn bad() -> Int uses { Std.Sql.Db, Write, Async } fails Std.Sql.SqlError =
+  Std.Sql.transaction(body: fn(_tx) => {
     Scope.sleep(1).await
     42
   })?
@@ -328,10 +327,10 @@ pub fn bad() -> Int uses { P6fStd.Sql.Db, Write, Async } fails P6fStd.Sql.SqlErr
         `module App.Neg
 level L1
 realm server
-import P6fStd.Sql
-pub fn bad() -> Int uses { P6fStd.Sql.Db, Write, Async } fails P6fStd.Sql.SqlError =
-  P6fStd.Sql.transaction(body: fn(tx) => {
-    P6fStd.Sql.after_commit(tx: tx, f: fn() => Scope.sleep(1).await)
+import Std.Sql
+pub fn bad() -> Int uses { Std.Sql.Db, Write, Async } fails Std.Sql.SqlError =
+  Std.Sql.transaction(body: fn(tx) => {
+    Std.Sql.after_commit(tx: tx, f: fn() => Scope.sleep(1).await)
     1
   })?
 `,
@@ -344,10 +343,10 @@ pub fn bad() -> Int uses { P6fStd.Sql.Db, Write, Async } fails P6fStd.Sql.SqlErr
         `module App.Neg
 level L1
 realm server
-import P6fStd.Sql
-pub fn bad() -> Int uses { P6fStd.Sql.Db, Write } fails P6fStd.Sql.SqlError =
-  P6fStd.Sql.transaction(body: fn(_tx) => {
-    P6fStd.Sql.execute(q: P6fStd.Sql.write(sql: "DELETE FROM t", params: []))?
+import Std.Sql
+pub fn bad() -> Int uses { Std.Sql.Db, Write } fails Std.Sql.SqlError =
+  Std.Sql.transaction(body: fn(_tx) => {
+    Std.Sql.execute(q: Std.Sql.write(sql: "DELETE FROM t", params: []))?
   })?
 `,
         ["OverlappingErrorRow"],
@@ -359,9 +358,9 @@ pub fn bad() -> Int uses { P6fStd.Sql.Db, Write } fails P6fStd.Sql.SqlError =
         `module App.Neg
 level L1
 realm server
-import P6fStd.Sql
-pub fn bad() -> Int fails P6fStd.Sql.SqlError =
-  with_scoped_layer(P6fStd.Sql.FileDb, fn() => 1)?
+import Std.Sql
+pub fn bad() -> Int fails Std.Sql.SqlError =
+  with_scoped_layer(Std.Sql.FileDb, fn() => 1)?
 `,
         ["UnhandledEffect", "Host"],
       );
@@ -370,9 +369,9 @@ pub fn bad() -> Int fails P6fStd.Sql.SqlError =
         `module App.Neg
 level L1
 realm server
-import P6fStd.Sql
-pub fn bad() -> Int fails P6fStd.Sql.SqlError =
-  with_scoped_layer(P6fStd.Sql.DurableObjectDb, fn() => 1)?
+import Std.Sql
+pub fn bad() -> Int fails Std.Sql.SqlError =
+  with_scoped_layer(Std.Sql.DurableObjectDb, fn() => 1)?
 `,
         ["UnhandledEffect", "Host"],
       );
@@ -383,14 +382,187 @@ pub fn bad() -> Int fails P6fStd.Sql.SqlError =
         `module App.Neg
 level L1
 realm server
-import P6fStd.Sql
-pub struct BadWire { q: P6fStd.Sql.Sql(P6fStd.Sql.SqlRead), }
+import Std.Sql
+pub struct BadWire { q: Std.Sql.Sql(Std.Sql.SqlRead), }
 pub fn bad() -> Schema(BadWire, Schema.DecodeError, Schema.EncodeError) = BadWire.schema
 `,
         ["OpaqueMissingDeriveSchema", "SchemaForbiddenType"],
       );
 
-      console.log(`  [§1] Std.Sql parse/fmt/check/0B-pure + 14 static mode/effect/privacy negatives (${engine}): OK`);
+      // 1m. Wave 2 Compile-Time `Sql.read` Smuggling Rejections (`tautc check` fails with DynamicSinkText!)
+      expectCheckFail(
+        "compile-time-sql-read-unclosed-quote",
+        `module App.Neg
+level L1
+realm server
+import Std.Sql
+pub fn bad() -> Std.Sql.Sql(Std.Sql.SqlRead) =
+  Std.Sql.read(sql: "SELECT '", params: [])
+`,
+        ["DynamicSinkText"],
+      );
+      expectCheckFail(
+        "compile-time-sql-read-line-comment",
+        `module App.Neg
+level L1
+realm server
+import Std.Sql
+pub fn bad() -> Std.Sql.Sql(Std.Sql.SqlRead) =
+  Std.Sql.read(sql: "SELECT 1 -- evil", params: [])
+`,
+        ["DynamicSinkText"],
+      );
+      expectCheckFail(
+        "compile-time-sql-read-semicolon",
+        `module App.Neg
+level L1
+realm server
+import Std.Sql
+pub fn bad() -> Std.Sql.Sql(Std.Sql.SqlRead) =
+  Std.Sql.read(sql: "SELECT 1; SELECT 2", params: [])
+`,
+        ["DynamicSinkText"],
+      );
+      expectCheckFail(
+        "compile-time-sql-read-dml-keyword",
+        `module App.Neg
+level L1
+realm server
+import Std.Sql
+pub fn bad() -> Std.Sql.Sql(Std.Sql.SqlRead) =
+  Std.Sql.read(sql: "DELETE FROM users", params: [])
+`,
+        ["DynamicSinkText"],
+      );
+      expectCheckFail(
+        "compile-time-sql-read-pragma",
+        `module App.Neg
+level L1
+realm server
+import Std.Sql
+pub fn bad() -> Std.Sql.Sql(Std.Sql.SqlRead) =
+  Std.Sql.read(sql: "PRAGMA query_only = OFF", params: [])
+`,
+        ["DynamicSinkText"],
+      );
+      expectCheckFail(
+        "compile-time-sql-read-side-effect-fn",
+        `module App.Neg
+level L1
+realm server
+import Std.Sql
+pub fn bad() -> Std.Sql.Sql(Std.Sql.SqlRead) =
+  Std.Sql.read(sql: "SELECT load_extension('evil.so')", params: [])
+`,
+        ["DynamicSinkText"],
+      );
+      expectCheckFail(
+        "compile-time-sql-all-non-select-standalone",
+        `module App.Neg
+level L1
+realm server
+import Std.Sql
+pub struct Row { id: Int, }
+pub fn bad() -> Array(Row) uses { Std.Sql.Db } fails Std.Sql.SqlError =
+  Std.Sql.all(q: Std.Sql.read(sql: "AND active = 1", params: []), row: Row.schema)?
+`,
+        ["DynamicSinkText"],
+      );
+
+      // 1n. Wave 2 `Tx(r)` Region Escape & `after_commit` Capture Rejections (`RegionEscape`!)
+      expectCheckFail(
+        "tx-escape-via-return",
+        `module App.Neg
+level L1
+realm server
+import Std.Sql
+pub fn bad() -> Std.Sql.Tx(Std.Sql.TxScope) uses { Std.Sql.Db, Write } fails Std.Sql.SqlError =
+  Std.Sql.transaction(body: fn(tx) => tx)?
+`,
+        ["RegionEscape"],
+      );
+      expectCheckFail(
+        "tx-escape-via-returned-closure",
+        `module App.Neg
+level L1
+realm server
+import Std.Sql
+pub fn bad() -> (fn() -> Unit uses { Std.Sql.Db }) uses { Std.Sql.Db, Write } fails Std.Sql.SqlError =
+  Std.Sql.transaction(body: fn(tx) => fn() => Std.Sql.after_commit(tx: tx, f: fn() => ()))?
+`,
+        ["RegionEscape"],
+      );
+      expectCheckFail(
+        "tx-escape-via-outer-ref",
+        `module App.Neg
+level L1
+realm server
+import Std.Sql
+import P6fCore.Option
+pub fn bad() -> Unit uses { Std.Sql.Db, Write } fails Std.Sql.SqlError = {
+  let slot: Ref(P6fCore.Option.Option(Std.Sql.Tx(Std.Sql.TxScope))) = Ref.new(P6fCore.Option.Option.None)
+  let _ = Std.Sql.transaction(body: fn(tx) => {
+    Ref.set(slot, P6fCore.Option.Option.Some(tx))
+    1
+  })?
+  ()
+}
+`,
+        ["RegionEscape"],
+      );
+      expectCheckFail(
+        "tx-captured-in-after-commit",
+        `module App.Neg
+level L1
+realm server
+import Std.Sql
+pub fn bad() -> Int uses { Std.Sql.Db, Write } fails Std.Sql.SqlError =
+  Std.Sql.transaction(body: fn(tx) => {
+    Std.Sql.after_commit(tx: tx, f: fn() => {
+      let _ = tx
+      ()
+    })
+    1
+  })?
+`,
+        ["RegionEscape"],
+      );
+      expectCheckFail(
+        "outer-tx-captured-in-nested-after-commit",
+        `module App.Neg
+level L1
+realm server
+import Std.Sql
+pub fn bad() -> Int uses { Std.Sql.Db, Write } fails Std.Sql.SqlError =
+  Std.Sql.transaction(body: fn(outer_tx) => {
+    let inner_ok = try {
+      Std.Sql.transaction(body: fn(inner_tx) => {
+        Std.Sql.after_commit(tx: inner_tx, f: fn() => {
+          let _ = outer_tx
+          ()
+        })
+        1
+      })?
+    } catch {
+      Std.Sql.SqlError.ReadOnlyViolation(_) => 0,
+      Std.Sql.SqlError.SyntaxError(_) => 0,
+      Std.Sql.SqlError.ConstraintViolation(_) => 0,
+      Std.Sql.SqlError.Decode(_) => 0,
+      Std.Sql.SqlError.NotFound => 0,
+      Std.Sql.SqlError.MultipleRows(_) => 0,
+      Std.Sql.SqlError.TransactionError(_) => 0,
+      Std.Sql.SqlError.MigrationTampered(_, _) => 0,
+      Std.Sql.SqlError.MigrationMissing(_, _) => 0,
+      Std.Sql.SqlError.MigrationError(_) => 0,
+      Std.Sql.SqlError.DriverError(_) => 0,
+    }
+    inner_ok
+  })?
+`,
+        ["RegionEscape"],
+      );
+
+      console.log(`  [§1] Std.Sql parse/fmt/check/0B-pure + 26 static mode/effect/privacy/smuggling/region negatives (${engine}): OK`);
     }
 
     // -------------------------------------------------------------------------
@@ -528,7 +700,8 @@ realm server
 import Core.Array
 import P6fCore.Bytes
 import P6fCore.Option
-import P6fStd.Sql
+import Std.Log
+import Std.Sql
 
 pub domain PositiveScore = Int in 1..=10000
 
@@ -565,6 +738,9 @@ pub struct ItemRow {
   label: Text,
 }
 
+pub error TxAbort =
+  | RollbackNow
+
 -- Expose real Taut-compiled <Type>.schema descriptors for §4 multi-driver lossless decoding!
 pub fn user_schema() -> Schema(UserRow, Schema.DecodeError, Schema.EncodeError) = UserRow.schema
 pub fn id_name_schema() -> Schema(IdNameRow, Schema.DecodeError, Schema.EncodeError) = IdNameRow.schema
@@ -575,54 +751,54 @@ pub fn item_schema() -> Schema(ItemRow, Schema.DecodeError, Schema.EncodeError) 
 pub fn int_schema() -> Schema(Int, Schema.DecodeError, Schema.EncodeError) = Int.schema
 pub fn bool_schema() -> Schema(Bool, Schema.DecodeError, Schema.EncodeError) = Bool.schema
 
-fn base_migrations() -> Array(P6fStd.Sql.Migration) = [
-  P6fStd.Sql.Migration {
+fn base_migrations() -> Array(Std.Sql.Migration) = [
+  Std.Sql.Migration {
     version: 1,
     name: "create_users",
     sql: "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, active INTEGER NOT NULL, score REAL NOT NULL, bio TEXT, avatar BLOB NOT NULL); CREATE INDEX idx_users_active ON users(active);",
   },
-  P6fStd.Sql.Migration {
+  Std.Sql.Migration {
     version: 2,
     name: "create_items",
     sql: "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);",
   },
 ]
 
-fn scenario_write_and_migrate_impl() -> (Int, Text, Text, Text) uses { P6fStd.Sql.Db, Write } fails P6fStd.Sql.SqlError = {
-  P6fStd.Sql.migrate(migrations: base_migrations())?
+fn scenario_write_and_migrate_impl() -> (Int, Text, Text, Text) uses { Std.Sql.Db, Write } fails Std.Sql.SqlError = {
+  Std.Sql.migrate(migrations: base_migrations())?
   -- Idempotent second migrate call
-  P6fStd.Sql.migrate(migrations: base_migrations())?
+  Std.Sql.migrate(migrations: base_migrations())?
 
   let b1 = P6fCore.Bytes.from_array(data: [10, 20, 30, 255])
-  let c1 = P6fStd.Sql.execute(
-    q: P6fStd.Sql.write(
+  let c1 = Std.Sql.execute(
+    q: Std.Sql.write(
       sql: "INSERT INTO users (id, name, active, score, bio, avatar) VALUES (?, ?, ?, ?, ?, ?)",
       params: [
-        P6fStd.Sql.SqlParam.Int(1),
-        P6fStd.Sql.SqlParam.Text("Alice"),
-        P6fStd.Sql.SqlParam.Bool(true),
-        P6fStd.Sql.SqlParam.Float(98.5),
-        P6fStd.Sql.SqlParam.Text("Facilitator"),
-        P6fStd.Sql.SqlParam.Bytes(b1),
+        Std.Sql.SqlParam.Int(1),
+        Std.Sql.SqlParam.Text("Alice"),
+        Std.Sql.SqlParam.Bool(true),
+        Std.Sql.SqlParam.Float(98.5),
+        Std.Sql.SqlParam.Text("Facilitator"),
+        Std.Sql.SqlParam.Bytes(b1),
       ],
     ),
   )?
-  let q_upd = P6fStd.Sql.concat(parts: [
-    P6fStd.Sql.write(sql: "UPDATE users SET score = ?", params: [P6fStd.Sql.SqlParam.Float(99.5)]),
-    P6fStd.Sql.when(cond: true, piece: P6fStd.Sql.write(sql: "WHERE id IN (SELECT value FROM json_each(?))", params: [P6fStd.Sql.SqlParam.JsonArray([P6fStd.Sql.SqlParam.Int(1)])])),
-    P6fStd.Sql.when(cond: false, piece: P6fStd.Sql.write(sql: "AND id = 999", params: [])),
+  let q_upd = Std.Sql.concat(parts: [
+    Std.Sql.write(sql: "UPDATE users SET score = ?", params: [Std.Sql.SqlParam.Float(99.5)]),
+    Std.Sql.when(cond: true, piece: Std.Sql.write(sql: "WHERE id IN (SELECT value FROM json_each(?))", params: [Std.Sql.SqlParam.JsonArray([Std.Sql.SqlParam.Int(1)])])),
+    Std.Sql.when(cond: false, piece: Std.Sql.write(sql: "AND id = 999", params: [])),
   ])
-  let c2 = P6fStd.Sql.execute(q: q_upd)?
+  let c2 = Std.Sql.execute(q: q_upd)?
 
   -- Tampered SQL in v1 -> MigrationTampered(1)
   let tampered_sql = try {
-    P6fStd.Sql.migrate(migrations: [
-      P6fStd.Sql.Migration {
+    Std.Sql.migrate(migrations: [
+      Std.Sql.Migration {
         version: 1,
         name: "create_users",
         sql: "CREATE TABLE users (id INTEGER PRIMARY KEY, hacked TEXT);",
       },
-      P6fStd.Sql.Migration {
+      Std.Sql.Migration {
         version: 2,
         name: "create_items",
         sql: "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);",
@@ -630,28 +806,28 @@ fn scenario_write_and_migrate_impl() -> (Int, Text, Text, Text) uses { P6fStd.Sq
     ])?
     "unexpected_ok"
   } catch {
-    P6fStd.Sql.SqlError.MigrationTampered(v, _) => if v == 1 { "MigrationTampered(1)" } else { "MigrationTampered(other)" },
-    P6fStd.Sql.SqlError.ReadOnlyViolation(_) => "other",
-    P6fStd.Sql.SqlError.SyntaxError(_) => "other",
-    P6fStd.Sql.SqlError.ConstraintViolation(_) => "other",
-    P6fStd.Sql.SqlError.Decode(_) => "other",
-    P6fStd.Sql.SqlError.NotFound => "other",
-    P6fStd.Sql.SqlError.MultipleRows(_) => "other",
-    P6fStd.Sql.SqlError.TransactionError(_) => "other",
-    P6fStd.Sql.SqlError.MigrationMissing(_, _) => "other",
-    P6fStd.Sql.SqlError.MigrationError(_) => "other",
-    P6fStd.Sql.SqlError.DriverError(_) => "other",
+    Std.Sql.SqlError.MigrationTampered(v, _) => if v == 1 { "MigrationTampered(1)" } else { "MigrationTampered(other)" },
+    Std.Sql.SqlError.ReadOnlyViolation(_) => "other",
+    Std.Sql.SqlError.SyntaxError(_) => "other",
+    Std.Sql.SqlError.ConstraintViolation(_) => "other",
+    Std.Sql.SqlError.Decode(_) => "other",
+    Std.Sql.SqlError.NotFound => "other",
+    Std.Sql.SqlError.MultipleRows(_) => "other",
+    Std.Sql.SqlError.TransactionError(_) => "other",
+    Std.Sql.SqlError.MigrationMissing(_, _) => "other",
+    Std.Sql.SqlError.MigrationError(_) => "other",
+    Std.Sql.SqlError.DriverError(_) => "other",
   }
 
   -- Tampered name in v2 -> MigrationTampered(2)
   let tampered_name = try {
-    P6fStd.Sql.migrate(migrations: [
-      P6fStd.Sql.Migration {
+    Std.Sql.migrate(migrations: [
+      Std.Sql.Migration {
         version: 1,
         name: "create_users",
         sql: "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, active INTEGER NOT NULL, score REAL NOT NULL, bio TEXT, avatar BLOB NOT NULL); CREATE INDEX idx_users_active ON users(active);",
       },
-      P6fStd.Sql.Migration {
+      Std.Sql.Migration {
         version: 2,
         name: "renamed_items",
         sql: "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);",
@@ -659,23 +835,23 @@ fn scenario_write_and_migrate_impl() -> (Int, Text, Text, Text) uses { P6fStd.Sq
     ])?
     "unexpected_ok"
   } catch {
-    P6fStd.Sql.SqlError.MigrationTampered(v, _) => if v == 2 { "MigrationTampered(2)" } else { "MigrationTampered(other)" },
-    P6fStd.Sql.SqlError.ReadOnlyViolation(_) => "other",
-    P6fStd.Sql.SqlError.SyntaxError(_) => "other",
-    P6fStd.Sql.SqlError.ConstraintViolation(_) => "other",
-    P6fStd.Sql.SqlError.Decode(_) => "other",
-    P6fStd.Sql.SqlError.NotFound => "other",
-    P6fStd.Sql.SqlError.MultipleRows(_) => "other",
-    P6fStd.Sql.SqlError.TransactionError(_) => "other",
-    P6fStd.Sql.SqlError.MigrationMissing(_, _) => "other",
-    P6fStd.Sql.SqlError.MigrationError(_) => "other",
-    P6fStd.Sql.SqlError.DriverError(_) => "other",
+    Std.Sql.SqlError.MigrationTampered(v, _) => if v == 2 { "MigrationTampered(2)" } else { "MigrationTampered(other)" },
+    Std.Sql.SqlError.ReadOnlyViolation(_) => "other",
+    Std.Sql.SqlError.SyntaxError(_) => "other",
+    Std.Sql.SqlError.ConstraintViolation(_) => "other",
+    Std.Sql.SqlError.Decode(_) => "other",
+    Std.Sql.SqlError.NotFound => "other",
+    Std.Sql.SqlError.MultipleRows(_) => "other",
+    Std.Sql.SqlError.TransactionError(_) => "other",
+    Std.Sql.SqlError.MigrationMissing(_, _) => "other",
+    Std.Sql.SqlError.MigrationError(_) => "other",
+    Std.Sql.SqlError.DriverError(_) => "other",
   }
 
   -- Missing applied v2 -> MigrationMissing(2)
   let missing_v2 = try {
-    P6fStd.Sql.migrate(migrations: [
-      P6fStd.Sql.Migration {
+    Std.Sql.migrate(migrations: [
+      Std.Sql.Migration {
         version: 1,
         name: "create_users",
         sql: "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, active INTEGER NOT NULL, score REAL NOT NULL, bio TEXT, avatar BLOB NOT NULL); CREATE INDEX idx_users_active ON users(active);",
@@ -683,82 +859,231 @@ fn scenario_write_and_migrate_impl() -> (Int, Text, Text, Text) uses { P6fStd.Sq
     ])?
     "unexpected_ok"
   } catch {
-    P6fStd.Sql.SqlError.MigrationMissing(v, _) => if v == 2 { "MigrationMissing(2)" } else { "MigrationMissing(other)" },
-    P6fStd.Sql.SqlError.ReadOnlyViolation(_) => "other",
-    P6fStd.Sql.SqlError.SyntaxError(_) => "other",
-    P6fStd.Sql.SqlError.ConstraintViolation(_) => "other",
-    P6fStd.Sql.SqlError.Decode(_) => "other",
-    P6fStd.Sql.SqlError.NotFound => "other",
-    P6fStd.Sql.SqlError.MultipleRows(_) => "other",
-    P6fStd.Sql.SqlError.TransactionError(_) => "other",
-    P6fStd.Sql.SqlError.MigrationTampered(_, _) => "other",
-    P6fStd.Sql.SqlError.MigrationError(_) => "other",
-    P6fStd.Sql.SqlError.DriverError(_) => "other",
+    Std.Sql.SqlError.MigrationMissing(v, _) => if v == 2 { "MigrationMissing(2)" } else { "MigrationMissing(other)" },
+    Std.Sql.SqlError.ReadOnlyViolation(_) => "other",
+    Std.Sql.SqlError.SyntaxError(_) => "other",
+    Std.Sql.SqlError.ConstraintViolation(_) => "other",
+    Std.Sql.SqlError.Decode(_) => "other",
+    Std.Sql.SqlError.NotFound => "other",
+    Std.Sql.SqlError.MultipleRows(_) => "other",
+    Std.Sql.SqlError.TransactionError(_) => "other",
+    Std.Sql.SqlError.MigrationTampered(_, _) => "other",
+    Std.Sql.SqlError.MigrationError(_) => "other",
+    Std.Sql.SqlError.DriverError(_) => "other",
   }
 
   -- Appending v3 succeeds
-  P6fStd.Sql.migrate(migrations: [
-    P6fStd.Sql.Migration {
+  Std.Sql.migrate(migrations: [
+    Std.Sql.Migration {
       version: 1,
       name: "create_users",
       sql: "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, active INTEGER NOT NULL, score REAL NOT NULL, bio TEXT, avatar BLOB NOT NULL); CREATE INDEX idx_users_active ON users(active);",
     },
-    P6fStd.Sql.Migration {
+    Std.Sql.Migration {
       version: 2,
       name: "create_items",
       sql: "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);",
     },
-    P6fStd.Sql.Migration {
+    Std.Sql.Migration {
       version: 3,
       name: "create_tags",
       sql: "CREATE TABLE tags (id INTEGER PRIMARY KEY, tag TEXT NOT NULL);",
     },
   ])?
-  let c3 = P6fStd.Sql.execute(q: P6fStd.Sql.write(sql: "INSERT INTO tags (id, tag) VALUES (1, 'ok')", params: []))?
+  let c3 = Std.Sql.execute(q: Std.Sql.write(sql: "INSERT INTO tags (id, tag) VALUES (1, 'ok')", params: []))?
   (c1 + c2 + c3, tampered_sql, tampered_name, missing_v2)
 }
 
-pub export fn run_compiled_memory() -> (Int, Text, Text, Text) uses { Write } fails P6fStd.Sql.SqlError =
-  with_scoped_layer(P6fStd.Sql.MemoryDb, fn() => scenario_write_and_migrate_impl()?)?
-
-pub export fn run_compiled_file(path: Text) -> (Int, Text, Text, Text) uses { Host, Write } fails P6fStd.Sql.SqlError = {
-  P6fStd.Sql.configure_file_path(path: path)
-  with_scoped_layer(P6fStd.Sql.FileDb, fn() => scenario_write_and_migrate_impl()?)?
+fn exec_in_tx(q: Std.Sql.Sql(Std.Sql.SqlWrite)) -> Int uses { Std.Sql.Db, Write } = try {
+  Std.Sql.execute(q: q)?
+} catch {
+  Std.Sql.SqlError.ReadOnlyViolation(_) => 0,
+  Std.Sql.SqlError.SyntaxError(_) => 0,
+  Std.Sql.SqlError.ConstraintViolation(_) => 0,
+  Std.Sql.SqlError.Decode(_) => 0,
+  Std.Sql.SqlError.NotFound => 0,
+  Std.Sql.SqlError.MultipleRows(_) => 0,
+  Std.Sql.SqlError.TransactionError(_) => 0,
+  Std.Sql.SqlError.MigrationTampered(_, _) => 0,
+  Std.Sql.SqlError.MigrationMissing(_, _) => 0,
+  Std.Sql.SqlError.MigrationError(_) => 0,
+  Std.Sql.SqlError.DriverError(_) => 0,
 }
 
-pub export fn run_compiled_file_reopen_update(path: Text) -> Int uses { Host, Write } fails P6fStd.Sql.SqlError = {
-  P6fStd.Sql.configure_file_path(path: path)
-  with_scoped_layer(P6fStd.Sql.FileDb, fn() => {
+-- Full Wave 2 compiled end-to-end scenario exercising generic Sql.all, Sql.one,
+-- Sql.maybe_one, Sql.all_writing, nested Sql.transaction + Sql.after_commit
+-- (with cross-module Std.Log.Log capability inside after_commit!).
+fn scenario_full_e2e_impl() -> (Int, Text, Text, Int, Int, Int) uses { Std.Sql.Db, Write, Std.Log.Log } fails Std.Sql.SqlError = {
+  Std.Sql.migrate(migrations: base_migrations())?
+
+  -- Generic Sql.all_writing with INSERT ... RETURNING
+  let inserted = Std.Sql.all_writing(
+    q: Std.Sql.write(
+      sql: "INSERT INTO users (id, name, active, score, bio, avatar) VALUES (?, ?, ?, ?, ?, ?) RETURNING id, name",
+      params: [
+        Std.Sql.SqlParam.Int(1),
+        Std.Sql.SqlParam.Text("Alice"),
+        Std.Sql.SqlParam.Bool(true),
+        Std.Sql.SqlParam.Float(98.5),
+        Std.Sql.SqlParam.Text("Facilitator"),
+        Std.Sql.SqlParam.Bytes(P6fCore.Bytes.from_array(data: [10, 20, 30, 255])),
+      ],
+    ),
+    row: IdNameRow.schema,
+  )?
+  let _ = Std.Sql.execute(
+    q: Std.Sql.write(
+      sql: "INSERT INTO users (id, name, active, score, bio, avatar) VALUES (?, ?, ?, ?, ?, ?)",
+      params: [
+        Std.Sql.SqlParam.Int(2),
+        Std.Sql.SqlParam.Text("Bob"),
+        Std.Sql.SqlParam.Bool(false),
+        Std.Sql.SqlParam.Float(42.0),
+        Std.Sql.SqlParam.Null,
+        Std.Sql.SqlParam.Bytes(P6fCore.Bytes.from_array(data: [1, 2])),
+      ],
+    ),
+  )?
+
+  -- Generic Sql.all with composed Sql.concat + Sql.when + JsonArray
+  let q_all = Std.Sql.concat(parts: [
+    Std.Sql.read(sql: "SELECT id, name, active, score, bio, avatar FROM users WHERE 1 = 1", params: []),
+    Std.Sql.when(cond: true, piece: Std.Sql.read(sql: "AND active = ?", params: [Std.Sql.SqlParam.Bool(true)])),
+    Std.Sql.read(sql: "AND id IN (SELECT value FROM json_each(?)) ORDER BY id ASC", params: [Std.Sql.SqlParam.JsonArray([Std.Sql.SqlParam.Int(1), Std.Sql.SqlParam.Int(2)])]),
+  ])
+  let active_rows = Std.Sql.all(q: q_all, row: UserRow.schema)?
+
+  -- Generic Sql.one
+  let bob = Std.Sql.one(
+    q: Std.Sql.read(sql: "SELECT id, name, active, score, bio, avatar FROM users WHERE id = ?", params: [Std.Sql.SqlParam.Int(2)]),
+    row: UserRow.schema,
+  )?
+  let bob_summary = if bob.name == "Bob" && !bob.active && P6fCore.Bytes.len(b: bob.avatar) == 2 {
+    "Bob:ok"
+  } else {
+    "Bob:bad"
+  }
+
+  -- Generic Sql.maybe_one (0 rows -> None, 1 row -> Some)
+  let missing_opt = Std.Sql.maybe_one(
+    q: Std.Sql.read(sql: "SELECT id, name FROM users WHERE id = ?", params: [Std.Sql.SqlParam.Int(999)]),
+    row: IdNameRow.schema,
+  )?
+  let found_opt = Std.Sql.maybe_one(
+    q: Std.Sql.read(sql: "SELECT id, name FROM users WHERE id = ?", params: [Std.Sql.SqlParam.Int(1)]),
+    row: IdNameRow.schema,
+  )?
+  let maybe_score = (match missing_opt { P6fCore.Option.Option.None => 10, P6fCore.Option.Option.Some(_) => 0 })
+    + (match found_opt { P6fCore.Option.Option.Some(r) => r.id, P6fCore.Option.Option.None => 0 })
+
+  -- Compiled Sql.transaction + nested SAVEPOINT rollback/promote + Sql.after_commit with cross-module Std.Log.Log!
+  let hook_count: Ref(Int) = Ref.new(0)
+  let tx_val = Std.Sql.transaction(body: fn(tx) => {
+    let _ = exec_in_tx(q: Std.Sql.write(sql: "INSERT INTO items (id, label) VALUES (1, 'outer')", params: []))
+    Std.Sql.after_commit(tx: tx, f: fn() => {
+      Std.Log.Log.info(message: "tx_outer_committed", fields: [])
+      Ref.set(hook_count, Ref.get(hook_count) + 1)
+    })
+    -- Nested tx #1 fails -> rolls back SAVEPOINT and drops its after_commit callback!
+    let _ = try {
+      Std.Sql.transaction(body: fn(inner_tx) => {
+        let _ = exec_in_tx(q: Std.Sql.write(sql: "INSERT INTO items (id, label) VALUES (2, 'rolled_back')", params: []))
+        Std.Sql.after_commit(tx: inner_tx, f: fn() => Ref.set(hook_count, Ref.get(hook_count) + 100))
+        fail TxAbort.RollbackNow
+      })?
+    } catch {
+      TxAbort.RollbackNow => 0,
+      Std.Sql.SqlError.ReadOnlyViolation(_) => 0,
+      Std.Sql.SqlError.SyntaxError(_) => 0,
+      Std.Sql.SqlError.ConstraintViolation(_) => 0,
+      Std.Sql.SqlError.Decode(_) => 0,
+      Std.Sql.SqlError.NotFound => 0,
+      Std.Sql.SqlError.MultipleRows(_) => 0,
+      Std.Sql.SqlError.TransactionError(_) => 0,
+      Std.Sql.SqlError.MigrationTampered(_, _) => 0,
+      Std.Sql.SqlError.MigrationMissing(_, _) => 0,
+      Std.Sql.SqlError.MigrationError(_) => 0,
+      Std.Sql.SqlError.DriverError(_) => 0,
+    }
+    -- Nested tx #2 succeeds -> releases SAVEPOINT and promotes callback to outer!
+    let _ = try {
+      Std.Sql.transaction(body: fn(inner_tx2) => {
+        let _ = exec_in_tx(q: Std.Sql.write(sql: "INSERT INTO items (id, label) VALUES (3, 'inner_ok')", params: []))
+        Std.Sql.after_commit(tx: inner_tx2, f: fn() => Ref.set(hook_count, Ref.get(hook_count) + 10))
+        1
+      })?
+    } catch {
+      Std.Sql.SqlError.ReadOnlyViolation(_) => 0,
+      Std.Sql.SqlError.SyntaxError(_) => 0,
+      Std.Sql.SqlError.ConstraintViolation(_) => 0,
+      Std.Sql.SqlError.Decode(_) => 0,
+      Std.Sql.SqlError.NotFound => 0,
+      Std.Sql.SqlError.MultipleRows(_) => 0,
+      Std.Sql.SqlError.TransactionError(_) => 0,
+      Std.Sql.SqlError.MigrationTampered(_, _) => 0,
+      Std.Sql.SqlError.MigrationMissing(_, _) => 0,
+      Std.Sql.SqlError.MigrationError(_) => 0,
+      Std.Sql.SqlError.DriverError(_) => 0,
+    }
+    77
+  })?
+
+  let committed_items = Std.Sql.all(
+    q: Std.Sql.read(sql: "SELECT id, label FROM items ORDER BY id ASC", params: []),
+    row: ItemRow.schema,
+  )?
+  (Array.len(inserted) + Array.len(active_rows), inserted[0].name, bob_summary, maybe_score, tx_val + Ref.get(hook_count), Array.len(committed_items))
+}
+
+pub export fn run_compiled_memory() -> (Int, Text, Text, Text) uses { Write } fails Std.Sql.SqlError =
+  with_scoped_layer(Std.Sql.MemoryDb, fn() => scenario_write_and_migrate_impl()?)?
+
+pub export fn run_compiled_e2e_memory() -> (Int, Text, Text, Int, Int, Int) uses { Write } fails Std.Sql.SqlError =
+  with_layer(Std.Log.SimLog, fn() => with_scoped_layer(Std.Sql.MemoryDb, fn() => scenario_full_e2e_impl()?)?)
+
+pub export fn run_compiled_e2e_do(binding: Text) -> (Int, Text, Text, Int, Int, Int) uses { Host, Write } fails Std.Sql.SqlError = {
+  Std.Sql.configure_durable_object(binding_name: binding)
+  with_layer(Std.Log.SimLog, fn() => with_scoped_layer(Std.Sql.DurableObjectDb, fn() => scenario_full_e2e_impl()?)?)
+}
+
+pub export fn run_compiled_file(path: Text) -> (Int, Text, Text, Text) uses { Host, Write } fails Std.Sql.SqlError = {
+  Std.Sql.configure_file_path(path: path)
+  with_scoped_layer(Std.Sql.FileDb, fn() => scenario_write_and_migrate_impl()?)?
+}
+
+pub export fn run_compiled_file_reopen_update(path: Text) -> Int uses { Host, Write } fails Std.Sql.SqlError = {
+  Std.Sql.configure_file_path(path: path)
+  with_scoped_layer(Std.Sql.FileDb, fn() => {
     -- Verify persisted v1..v3 migrations pass idempotency on reopened file & user row exists!
-    P6fStd.Sql.migrate(migrations: [
-      P6fStd.Sql.Migration {
+    Std.Sql.migrate(migrations: [
+      Std.Sql.Migration {
         version: 1,
         name: "create_users",
         sql: "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, active INTEGER NOT NULL, score REAL NOT NULL, bio TEXT, avatar BLOB NOT NULL); CREATE INDEX idx_users_active ON users(active);",
       },
-      P6fStd.Sql.Migration {
+      Std.Sql.Migration {
         version: 2,
         name: "create_items",
         sql: "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);",
       },
-      P6fStd.Sql.Migration {
+      Std.Sql.Migration {
         version: 3,
         name: "create_tags",
         sql: "CREATE TABLE tags (id INTEGER PRIMARY KEY, tag TEXT NOT NULL);",
       },
     ])?
-    P6fStd.Sql.execute(q: P6fStd.Sql.write(sql: "UPDATE users SET name = 'Alice Persisted' WHERE id = 1", params: []))?
+    Std.Sql.execute(q: Std.Sql.write(sql: "UPDATE users SET name = 'Alice Persisted' WHERE id = 1", params: []))?
   })?
 }
 
-pub export fn run_compiled_do(binding: Text) -> (Int, Text, Text, Text) uses { Host, Write } fails P6fStd.Sql.SqlError = {
-  P6fStd.Sql.configure_durable_object(binding_name: binding)
-  with_scoped_layer(P6fStd.Sql.DurableObjectDb, fn() => scenario_write_and_migrate_impl()?)?
+pub export fn run_compiled_do(binding: Text) -> (Int, Text, Text, Text) uses { Host, Write } fails Std.Sql.SqlError = {
+  Std.Sql.configure_durable_object(binding_name: binding)
+  with_scoped_layer(Std.Sql.DurableObjectDb, fn() => scenario_write_and_migrate_impl()?)?
 }
 
-pub export fn run_compiled_sim(db_key: Text) -> (Int, Text, Text, Text) uses { Write } fails P6fStd.Sql.SqlError = {
-  P6fStd.Sql.configure_sim_key(db_key: db_key)
-  with_scoped_layer(P6fStd.Sql.SimSql, fn() => scenario_write_and_migrate_impl()?)?
+pub export fn run_compiled_sim(db_key: Text) -> (Int, Text, Text, Text) uses { Write } fails Std.Sql.SqlError = {
+  Std.Sql.configure_sim_key(db_key: db_key)
+  with_scoped_layer(Std.Sql.SimSql, fn() => scenario_write_and_migrate_impl()?)?
 }
 `,
     );
@@ -766,8 +1091,10 @@ pub export fn run_compiled_sim(db_key: Text) -> (Int, Text, Text, Text) uses { W
     const buildApp = runBin(bin, ["--std-dir", pinStd, "build", "--js", "--no-cache", appProj, "--out", appOut]);
     assert(buildApp.status === 0, `§3 app build failed:\n${buildApp.stdout}\n${buildApp.stderr}`);
 
-    cpSync(join(STD_DIR, "runtime/_taut_sql.mjs"), join(appOut, "_taut_sql.mjs"));
-    cpSync(join(STD_DIR, "runtime/_taut_services.mjs"), join(appOut, "_taut_services.mjs"));
+    // Pay-as-you-go sidecar runtime copy: `_taut_sql.mjs` & `_taut_services.mjs` MUST be auto-copied by `tautc build`!
+    check(existsSync(join(appOut, "_taut_sql.mjs")), "§3 tautc build must auto-copy _taut_sql.mjs from pinned sidecar");
+    check(existsSync(join(appOut, "_taut_services.mjs")), "§3 tautc build must auto-copy _taut_services.mjs from pinned sidecar");
+    check(!existsSync(join(appOut, "_taut_stream.mjs")), "§3 SQL app must NOT copy unused _taut_stream.mjs");
 
     const appMod = await import(pathToFileURL(join(appOut, "App.SqlApp.mjs")).href);
     const appInternal = await import(pathToFileURL(join(appOut, "_internal/App.SqlApp.mjs")).href);
@@ -782,9 +1109,13 @@ pub export fn run_compiled_sim(db_key: Text) -> (Int, Text, Text, Text) uses { W
     };
 
     const expectedCompiled = [3, "MigrationTampered(1)", "MigrationTampered(2)", "MigrationMissing(2)"];
+    const expectedFullE2e = [2, "Alice", "Bob:ok", 11, 88, 2];
     {
       const rMem = expectOk<unknown[]>(appMod.run_compiled_memory(), "§3 compiled MemoryDb");
       check(JSON.stringify(rMem) === JSON.stringify(expectedCompiled), `§3 MemoryDb mismatch: ${JSON.stringify(rMem)}`);
+
+      const rE2eMem = expectOk<unknown[]>(appMod.run_compiled_e2e_memory(), "§3 compiled full E2E (all/one/maybe_one/all_writing/tx+after_commit) MemoryDb");
+      check(JSON.stringify(rE2eMem) === JSON.stringify(expectedFullE2e), `§3 E2E MemoryDb mismatch: ${JSON.stringify(rE2eMem)}`);
 
       const dbPath = join(mkTmp("taut_p6f_filedb_"), "app.sqlite");
       const rFile = expectOk<unknown[]>(appMod.run_compiled_file(dbPath), "§3 compiled FileDb");
@@ -799,6 +1130,15 @@ pub export fn run_compiled_sim(db_key: Text) -> (Int, Text, Text, Text) uses { W
         check(JSON.stringify(rDo) === JSON.stringify(expectedCompiled), `§3 DO mismatch: ${JSON.stringify(rDo)}`);
       } finally {
         outSqlRt.unregisterDurableObjectBinding("compiled_do");
+      }
+
+      const doStorage2 = outSqlRt.createDurableObjectSqlStorage(":memory:");
+      outSqlRt.registerDurableObjectBinding("compiled_e2e_do", doStorage2);
+      try {
+        const rE2eDo = expectOk<unknown[]>(appMod.run_compiled_e2e_do("compiled_e2e_do"), "§3 compiled full E2E DurableObjectDb");
+        check(JSON.stringify(rE2eDo) === JSON.stringify(expectedFullE2e), `§3 E2E DO mismatch: ${JSON.stringify(rE2eDo)}`);
+      } finally {
+        outSqlRt.unregisterDurableObjectBinding("compiled_e2e_do");
       }
 
       outSqlRt.resetSimSqlSteps();

@@ -364,6 +364,12 @@ pub fn int_clamp_law(x: Int, lo: Int, hi: Int) -> Int
   ensures match outcome { Ok(r) => r >= lo && r <= hi, Fail(_) => false }
 = Int.clamp(x, lo: lo, hi: hi)
 
+pub fn int_clamp_unguarded(x: Int, lo: Int, hi: Int) -> Int
+= Int.clamp(x, lo: lo, hi: hi)
+
+pub fn int_clamp_inverted(x: Int) -> Int
+= Int.clamp(x, lo: 10, hi: 5)
+
 pub fn arr_first_last(xs: Array(Positive)) -> Bool
   ensures match outcome { Ok(r) => r == true, Fail(_) => false }
 = {
@@ -490,6 +496,8 @@ pub fn text_uninterp_parse(s: Text) -> Opt.Option(Int) = Text.parse(s)
         );
       }
       for (const badFn of [
+        "int_clamp_unguarded",
+        "int_clamp_inverted",
         "text_concat_false",
         "text_trim_false",
         "rem_euclid_false_neg",
