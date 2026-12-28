@@ -32,7 +32,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, "../..");
@@ -465,6 +465,502 @@ function runSuite(): void {
     check(rCap.status !== 0 && rCap.stdout.includes("UnsupportedTargetFeature"), `§6 #6 uses { AuditLog } must fail-closed with UnsupportedTargetFeature: status=${rCap.status} out=${rCap.stdout}`);
 
     console.log(`  [§6] Security/soundness/RC regressions (#2575 #1-#10): OK`);
+
+    // -------------------------------------------------------------------------
+    // §7. Commit 165 Round-1 regressions (#2588: Astra #1, Opus #1-#13 + fail-closed, Neon B1-B10 + Unit)
+    // -------------------------------------------------------------------------
+    // §7a. Static-storage string literals + trigraph/octal escaping (Astra #1, Opus #1, #9)
+    const strDir = join(tmp, "c165_str");
+    writeProjFile(
+      strDir,
+      "src/Str165.tt",
+      [
+        `module Str165`,
+        `level L1`,
+        `realm shared`,
+        `pub export fn lit_ret() -> Text = "hello static"`,
+        `pub export fn lit_tri() -> Text = "a??/b"`,
+        `pub export fn lit_nul7() -> Text = "x\\u{0}7y"`,
+        `pub export fn lit_concat(s: Text) -> Text = s ++ "??(ok??)"`,
+        ``,
+      ].join("\n"),
+    );
+    const strOut = join(tmp, "c165_str_out");
+    check(runBin(BIN, ["build", "--native", strDir, "--out", strOut, "--json"]).status === 0, "§7a Str165 build failed");
+    const strC = readFileSync(join(strOut, "taut_module.c"), "utf8");
+    check(strC.includes("TAUT_STR_DEF(") && !strC.includes("TAUT_STR_LIT("), "§7a expected TAUT_STR_DEF and no TAUT_STR_LIT");
+    check(strC.includes("?\\?/"), "§7a expected escaped trigraph ?\\?/");
+    check(strC.includes("\\0007"), "§7a expected 3-digit octal \\0007");
+    const strBins = compileSan(strOut, "str165");
+    const sr1 = runNativeJson(strBins.san, "Str165.lit_ret", "[]");
+    check(sr1.exit === 0 && sr1.out?.value === "hello static", `§7a lit_ret failed: ${sr1.rawOut} ${sr1.stderr}`);
+    assertNoLeak(sr1, "§7a lit_ret");
+    const sr2 = runNativeJson(strBins.san, "Str165.lit_tri", "[]");
+    check(sr2.exit === 0 && sr2.out?.value === "a??/b", `§7a lit_tri failed: ${sr2.rawOut} ${sr2.stderr}`);
+    assertNoLeak(sr2, "§7a lit_tri");
+    const sr3 = runNativeJson(strBins.san, "Str165.lit_nul7", "[]");
+    check(sr3.exit === 0 && sr3.out?.value === "x\u00007y", `§7a lit_nul7 failed: ${JSON.stringify(sr3.rawOut)} ${sr3.stderr}`);
+    assertNoLeak(sr3, "§7a lit_nul7");
+    const sr4 = runNativeJson(strBins.san, "Str165.lit_concat", '["z"]');
+    check(sr4.exit === 0 && sr4.out?.value === "z??(ok??)", `§7a lit_concat failed: ${sr4.rawOut}`);
+    assertNoLeak(sr4, "§7a lit_concat");
+
+    // §7b. Float64 hardening, taut_jp_f64 RFC-8259, taut_f64_rem, taut_arr_eq (#2588 @frontend #2, Neon B3/B4)
+    const fltDir = join(tmp, "c165_flt");
+    writeProjFile(
+      fltDir,
+      "src/Flt165.tt",
+      [
+        `module Flt165`,
+        `level L1`,
+        `realm shared`,
+        `pub export fn f_add(a: Float64, b: Float64) -> Float64 = a + b`,
+        `pub export fn f_sub(a: Float64, b: Float64) -> Float64 = a - b`,
+        `pub export fn f_mul(a: Float64, b: Float64) -> Float64 = a * b`,
+        `pub export fn f_div(a: Float64, b: Float64) -> Float64 = a / b`,
+        `pub export fn f_rem(a: Float64, b: Float64) -> Float64 = a % b`,
+        `pub export fn f_id(a: Float64) -> Float64 = a`,
+        `pub export fn arr_dec_eq(a: Array(Decimal53(2)), b: Array(Decimal53(2))) -> Bool = a == b`,
+        `pub export fn arr_str_eq(a: Array(Text), b: Array(Text)) -> Bool = a == b`,
+        `pub export fn pair_int_dec(x: Int, d: Decimal53(2)) -> (Int, Decimal53(2)) = (x, d)`,
+        ``,
+      ].join("\n"),
+    );
+    const fltOut = join(tmp, "c165_flt_out");
+    check(runBin(BIN, ["build", "--native", fltDir, "--out", fltOut, "--json"]).status === 0, "§7b Flt165 build failed");
+    const fltC = readFileSync(join(fltOut, "taut_module.c"), "utf8");
+    check(fltC.includes("taut_arr_eq("), "§7b expected taut_arr_eq in generated C");
+    check(!fltC.includes("taut_eq_TautArr*"), "§7b must not emit invalid identifier taut_eq_TautArr*");
+    const fltBins = compileSan(fltOut, "flt165");
+    check(runNativeJson(fltBins.san, "Flt165.f_add", "[1.5, 2.25]").out?.value === 3.75, "§7b f_add");
+    check(runNativeJson(fltBins.san, "Flt165.f_sub", "[5.5, 2.25]").out?.value === 3.25, "§7b f_sub");
+    check(runNativeJson(fltBins.san, "Flt165.f_mul", "[3.0, 2.5]").out?.value === 7.5, "§7b f_mul");
+    check(runNativeJson(fltBins.san, "Flt165.f_div", "[7.5, 2.5]").out?.value === 3.0, "§7b f_div");
+    check(runNativeJson(fltBins.san, "Flt165.f_rem", "[7.5, 2.0]").out?.value === 1.5, "§7b f_rem");
+    check(runNativeJson(fltBins.w2, "Flt165.f_rem", "[7.5, 0.0]").stderr.includes("DivByZero"), "§7b f_rem 0 must trap DivByZero");
+    check(runNativeJson(fltBins.w2, "Flt165.f_mul", "[1e308, 10.0]").stderr.includes("NonFiniteFloat"), "§7b non-finite trap");
+    for (const badJson of ["[1.]", "[1.e2]", "[01]", "[+1]", "[1e]", "[1e+]", "[0x1p2]"]) {
+      const r = runNativeJson(fltBins.san, "Flt165.f_id", badJson);
+      check(r.exit !== 0 && r.stderr.includes("DecodeError"), `§7b taut_jp_f64 must reject ${badJson}: err=${r.stderr}`);
+    }
+    const ae1 = runNativeJson(fltBins.san, "Flt165.arr_dec_eq", '[["1.20","2.30"],["1.20","2.30"]]');
+    check(ae1.out?.value === true, `§7b arr_dec_eq true: ${ae1.rawOut}`);
+    assertNoLeak(ae1, "§7b arr_dec_eq true");
+    const ae2 = runNativeJson(fltBins.san, "Flt165.arr_dec_eq", '[["1.20","2.30"],["1.20","2.31"]]');
+    check(ae2.out?.value === false, `§7b arr_dec_eq false: ${ae2.rawOut}`);
+    assertNoLeak(ae2, "§7b arr_dec_eq false");
+    const ase = runNativeJson(fltBins.san, "Flt165.arr_str_eq", '[["a","b"],["a","b"]]');
+    check(ase.out?.value === true, `§7b arr_str_eq true: ${ase.rawOut}`);
+    assertNoLeak(ase, "§7b arr_str_eq");
+    const pid = runNativeJson(fltBins.san, "Flt165.pair_int_dec", '[7, "12.34"]');
+    check(pid.exit === 0 && pid.rawOut.includes("12.34") && pid.out?.value?.[0] === 7, `§7b pair_int_dec: ${pid.rawOut}`);
+    assertNoLeak(pid, "§7b pair_int_dec");
+
+    // §7c. Opaque-wrapping-Domain/Tuple/Struct, narrowing, from_int, __int128 specs, LHS-before-RHS (Opus #2, #6, #13, Neon B1, B2)
+    const bndDir = join(tmp, "c165_bnd");
+    writeProjFile(
+      bndDir,
+      "src/HelperA.tt",
+      [`module HelperA`, `level L1`, `realm shared`, `pub fn from_int(x: Int) -> Int = x + 7`, ``].join("\n"),
+    );
+    writeProjFile(
+      bndDir,
+      "src/Bnd165.tt",
+      [
+        `module Bnd165`,
+        `level L1`,
+        `realm shared`,
+        `import HelperA`,
+        `pub domain Pct = Int in 0..=100`,
+        `pub opaque type WrapPct = Pct`,
+        `  invariant self >= 10`,
+        `pub opaque type WrapPair = (Pct, Pct)`,
+        `  invariant true`,
+        `pub struct BoxPct { x: Pct }`,
+        `pub error Boom = | Boom`,
+        `fn fail_if(b: Bool) -> Int fails Boom = if b { fail Boom } else { 1 }`,
+        `pub export fn use_wrap_pct(w: WrapPct) -> WrapPct = w`,
+        `pub export fn use_wrap_pair(w: WrapPair) -> WrapPair = w`,
+        `pub export fn ret_pct(a: Pct, b: Pct) -> Pct = a + b`,
+        `pub export fn box_pct(a: Pct, b: Pct) -> BoxPct = BoxPct { x: a + b }`,
+        `pub export fn call_from_int(x: Int) -> Int = HelperA.from_int(x: x)`,
+        `pub export fn dom_from_int(x: Int) -> Pct = Pct.from_int(x)`,
+        `pub export fn wide_req(a: Int, b: Int) -> Int`,
+        `  requires a + b > 0`,
+        `= a`,
+        `pub export fn binop_order(a: Int, b: Int, flg: Bool) -> Int fails Boom = (a / b) + fail_if(b: flg)?`,
+        `pub export fn nested_arr_dom(xs: Array(Array(Pct))) -> Int = 1`,
+        ``,
+      ].join("\n"),
+    );
+    const bndOut = join(tmp, "c165_bnd_out");
+    const bndBuild = runBin(BIN, ["build", "--native", bndDir, "--out", bndOut, "--json"]);
+    check(bndBuild.status === 0, `§7c Bnd165 build failed: ${bndBuild.stdout} ${bndBuild.stderr}`);
+    const bndBins = compileSan(bndOut, "bnd165");
+    check(runNativeJson(bndBins.w2, "Bnd165.use_wrap_pct", "[150]").stderr.includes("DomainBound"), "§7c WrapPct(150) must trap DomainBound");
+    check(runNativeJson(bndBins.w2, "Bnd165.use_wrap_pct", "[5]").stderr.includes("OpaqueInvariant"), "§7c WrapPct(5) must trap OpaqueInvariant");
+    check(runNativeJson(bndBins.san, "Bnd165.use_wrap_pct", "[50]").out?.value === 50, "§7c WrapPct(50) ok");
+    check(runNativeJson(bndBins.w2, "Bnd165.use_wrap_pair", "[[50, 120]]").stderr.includes("DomainBound"), "§7c WrapPair([50,120]) must trap DomainBound");
+    check(runNativeJson(bndBins.w2, "Bnd165.ret_pct", "[80, 80]").stderr.includes("DomainBound"), "§7c ret_pct(80,80) narrowing trap");
+    check(runNativeJson(bndBins.san, "Bnd165.ret_pct", "[30, 40]").out?.value === 70, "§7c ret_pct(30,40) ok");
+    check(runNativeJson(bndBins.w2, "Bnd165.box_pct", "[80, 80]").stderr.includes("DomainBound"), "§7c box_pct(80,80) narrowing trap");
+    check(runNativeJson(bndBins.san, "Bnd165.call_from_int", "[10]").out?.value === 17, "§7c user from_int not hijacked");
+    check(runNativeJson(bndBins.w2, "Bnd165.dom_from_int", "[150]").stderr.includes("DomainBound"), "§7c Pct.from_int(150) must trap");
+    check(runNativeJson(bndBins.san, "Bnd165.wide_req", "[5000000000000000, 5000000000000000]").out?.value === 5000000000000000, "§7c wide_req taut_i128 ok");
+    check(runNativeJson(bndBins.w2, "Bnd165.binop_order", "[10, 0, true]").stderr.includes("DivByZero"), "§7c binop_order LHS div0 before RHS ?");
+    check(runNativeJson(bndBins.san, "Bnd165.binop_order", "[10, 2, true]").out?.error?.kind === "Bnd165.Boom.Boom", "§7c binop_order RHS fail when b!=0");
+    check(runNativeJson(bndBins.w2, "Bnd165.nested_arr_dom", "[[[10, 20], [150]]]").stderr.includes("DomainBound"), "§7c nested Array(Array(Pct)) trap");
+    check(runNativeJson(bndBins.san, "Bnd165.nested_arr_dom", "[[[10, 20], [30]]]").out?.value === 1, "§7c nested Array(Array(Pct)) ok");
+
+    // §7d. ADTs (2 ADTs same variant names, Decimal53(4) pattern, or-pattern, CorePat.Var, 1M self-TCO in match, fused fn-ref)
+    //      (Opus #3, #4, #5, #8, #11, Neon B8)
+    const adtDir = join(tmp, "c165_adt");
+    writeProjFile(
+      adtDir,
+      "src/Adt165.tt",
+      [
+        `module Adt165`,
+        `level L1`,
+        `realm shared`,
+        `import Core.Array`,
+        `pub type A1 = | X(Int) | Y(Int)`,
+        `pub type A2 = | X(Int) | Y(Int)`,
+        `pub type RateBox = | Rate(Decimal53(4)) | Other`,
+        `pub type Msg = | P { n: Int, tag: Text } | Q { n: Int }`,
+        `fn dbl(x: Int) -> Int = x * 2`,
+        `fn big(x: Int) -> Bool = x > 6`,
+        `pub export fn tag_check(pick_a: Bool, pick_b: Bool) -> Int = {`,
+        `  let a: A1 = if pick_a { A1.X(5) } else { A1.Y(5) }`,
+        `  let b: A2 = if pick_b { A2.X(1) } else { A2.Y(1) }`,
+        `  let v1 = match a { X(n) => n + 1, Y(n) => n + 2 }`,
+        `  let v2 = match b { X(n) => n + 10, Y(n) => n + 20 }`,
+        `  v1 + v2`,
+        `}`,
+        `pub export fn match_dec4(hit: Int) -> Int = {`,
+        `  let r: RateBox = if hit == 1 { RateBox.Rate(0.1234d) } else if hit == 2 { RateBox.Rate(0.5678d) } else { RateBox.Other }`,
+        `  match r { Rate(0.1234d) => 1, Rate(_) => 2, Other => 3 }`,
+        `}`,
+        `pub export fn match_or(is_p: Bool, val: Int, t: Text) -> Int = {`,
+        `  let m: Msg = if is_p { Msg.P { n: val, tag: t } } else { Msg.Q { n: val } }`,
+        `  match m { P { n, .. } | Q { n } => n }`,
+        `}`,
+        `pub export fn match_var(x: Int) -> Int = match x { v => v + 1 }`,
+        `fn tco_match(n: Int, acc: Int) -> Int = match n { 0 => acc, k => tco_match(n: k - 1, acc: acc + 1) }`,
+        `pub export fn run_tco_match(n: Int) -> Int = tco_match(n: n, acc: 0)`,
+        `pub export fn fused_all_ref(xs: Array(Int)) -> Bool = Array.all(Array.map(xs, dbl), big)`,
+        `pub export fn fused_count_ref(xs: Array(Int)) -> Int = Array.count_by(Array.map(xs, dbl), big)`,
+        ``,
+      ].join("\n"),
+    );
+    const adtOut = join(tmp, "c165_adt_out");
+    const adtBuild = runBin(BIN, ["build", "--native", adtDir, "--out", adtOut, "--json"]);
+    check(adtBuild.status === 0, `§7d Adt165 build failed: ${adtBuild.stdout} ${adtBuild.stderr}`);
+    const adtBins = compileSan(adtOut, "adt165");
+    const rTag = runNativeJson(adtBins.san, "Adt165.tag_check", "[false, true]");
+    check(rTag.out?.value === 18, `§7d tag_check expected 18: ${rTag.rawOut}`);
+    check(runNativeJson(adtBins.san, "Adt165.match_dec4", "[1]").out?.value === 1, "§7d match_dec4 hit");
+    check(runNativeJson(adtBins.san, "Adt165.match_dec4", "[2]").out?.value === 2, "§7d match_dec4 miss");
+    check(runNativeJson(adtBins.san, "Adt165.match_dec4", "[3]").out?.value === 3, "§7d match_dec4 other");
+    const rOr1 = runNativeJson(adtBins.san, "Adt165.match_or", '[true, 42, "hi"]');
+    check(rOr1.out?.value === 42, `§7d match_or P: ${rOr1.rawOut}`);
+    assertNoLeak(rOr1, "§7d match_or P");
+    const rOr2 = runNativeJson(adtBins.san, "Adt165.match_or", '[false, 99, "ignored"]');
+    check(rOr2.out?.value === 99, `§7d match_or Q: ${rOr2.rawOut}`);
+    assertNoLeak(rOr2, "§7d match_or Q");
+    check(runNativeJson(adtBins.san, "Adt165.match_var", "[41]").out?.value === 42, "§7d match_var");
+    check(runNativeJson(adtBins.w2, "Adt165.run_tco_match", "[1000000]").out?.value === 1000000, "§7d 1M match-arm TCO");
+    check(runNativeJson(adtBins.san, "Adt165.fused_all_ref", "[[4,5,6]]").out?.value === true, "§7d fused_all_ref true");
+    check(runNativeJson(adtBins.san, "Adt165.fused_all_ref", "[[1,5,6]]").out?.value === false, "§7d fused_all_ref false");
+    check(runNativeJson(adtBins.san, "Adt165.fused_count_ref", "[[1,5,6]]").out?.value === 2, "§7d fused_count_ref == 2");
+
+    // §7e. Empty struct, 65-field struct, Unit export -Werror, multi-error fails { E1, E2 },
+    //      multi-module internal pub fn taking ADT + Units.max/min, Perceus RC cleanup on early ?/fail (Opus #10, #12, Neon B7, B9, B10)
+    const miscDir = join(tmp, "c165_misc");
+    const flds = Array.from({ length: 65 }, (_, i) => `f${i}: Int`).join(", ");
+    const fldArgs = Array.from({ length: 65 }, (_, i) => `"f${i}":${i}`).join(",");
+    writeProjFile(
+      miscDir,
+      "src/Lib/Types.tt",
+      [
+        `module Lib.Types`,
+        `level L1`,
+        `realm shared`,
+        `pub domain Units = Int in 0..=500`,
+        `pub let base_step: Int = 3`,
+        `pub type Mode = | Fast | Slow`,
+        `pub fn helper(m: Mode) -> Int = match m { Fast => 10, Slow => 1 }`,
+        ``,
+      ].join("\n"),
+    );
+    writeProjFile(
+      miscDir,
+      "src/Lib/Main.tt",
+      [
+        `module Lib.Main`,
+        `level L1`,
+        `realm shared`,
+        `import Lib.Types`,
+        `import Core.Array`,
+        `pub struct Empty {}`,
+        `pub struct Big65 { ${flds} }`,
+        `pub struct PairS { a: Text, b: Text }`,
+        `pub error E1 = | E1`,
+        `pub error E2 = | E2`,
+        `fn may_e1(flg: Bool) -> Int fails E1 = if flg { fail E1 } else { 1 }`,
+        `fn may_e2(flg: Bool) -> Int fails E2 = if flg { fail E2 } else { 2 }`,
+        `pub export fn empty_id(e: Empty) -> Empty = e`,
+        `pub export fn big65_sum(s: Big65) -> Int = s.f0 + s.f64`,
+        `pub export fn unit_noop() -> Unit = ()`,
+        `pub export fn mm_use(fast: Bool) -> Int = {`,
+        `  let u: Lib.Types.Units = Lib.Types.Units.max`,
+        `  let base = Lib.Types.helper(m: if fast { Lib.Types.Mode.Fast } else { Lib.Types.Mode.Slow }) + 3`,
+        `  if u == Lib.Types.Units.max { base + 500 } else { base }`,
+        `}`,
+        `pub export fn multi_err(a: Bool, b: Bool) -> Int fails { E1, E2 } = may_e1(flg: a)? + may_e2(flg: b)?`,
+        `pub export fn rc_cleanup(s: Text, flg: Bool) -> Int fails E1 = {`,
+        `  let t1 = s ++ "-one"`,
+        `  let t2 = (t1, s ++ "-two")`,
+        `  let eq = (t1 ++ "x") == (s ++ "y")`,
+        `  let p1 = PairS { a: t1, b: s ++ "-p" }`,
+        `  let p2 = PairS { ..p1, b: s ++ "-q" }`,
+        `  let arr0: Array(Text) = []`,
+        `  let arr = Array.push(arr0, value: t1)`,
+        `  let m = match (s ++ "-m") { _ => may_e1(flg: flg)? }`,
+        `  if eq && Array.len(arr) == 1 && p2.a == t2.0 { m } else { m }`,
+        `}`,
+        ``,
+      ].join("\n"),
+    );
+    const miscOut = join(tmp, "c165_misc_out");
+    const miscBuild = runBin(BIN, ["build", "--native", miscDir, "--out", miscOut, "--json"]);
+    check(miscBuild.status === 0, `§7e misc build --native failed: ${miscBuild.stdout} ${miscBuild.stderr}`);
+    const miscBins = compileSan(miscOut, "misc165");
+    check(runNativeJson(miscBins.san, "Lib.Main.empty_id", "[{}]").exit === 0, "§7e empty_id");
+    check(runNativeJson(miscBins.san, "Lib.Main.big65_sum", `[{${fldArgs}}]`).out?.value === 64, "§7e big65_sum == 64");
+    check(runNativeJson(miscBins.san, "Lib.Main.unit_noop", "[]").exit === 0, "§7e unit_noop -Werror");
+    check(runNativeJson(miscBins.san, "Lib.Main.mm_use", "[true]").out?.value === 513, "§7e multi-module helper + Units.max + let");
+    check(runNativeJson(miscBins.san, "Lib.Main.multi_err", "[false, false]").out?.value === 3, "§7e multi_err ok");
+    check(runNativeJson(miscBins.san, "Lib.Main.multi_err", "[true, false]").out?.error?.kind === "Lib.Main.E1.E1", "§7e multi_err E1");
+    check(runNativeJson(miscBins.san, "Lib.Main.multi_err", "[false, true]").out?.error?.kind === "Lib.Main.E2.E2", "§7e multi_err E2");
+    const rcOk = runNativeJson(miscBins.san, "Lib.Main.rc_cleanup", '["hi", false]');
+    check(rcOk.out?.value === 1, `§7e rc_cleanup ok: ${rcOk.rawOut}`);
+    assertNoLeak(rcOk, "§7e rc_cleanup ok");
+    const rcFail = runNativeJson(miscBins.san, "Lib.Main.rc_cleanup", '["hi", true]');
+    check(rcFail.out?.ok === false && rcFail.out.error?.kind === "Lib.Main.E1.E1", `§7e rc_cleanup fail: ${rcFail.rawOut}`);
+    assertNoLeak(rcFail, "§7e rc_cleanup fail");
+
+    // §7f. Fail-closed UnsupportedTargetFeature (no SIGSEGV, no invalid C) (Opus fail-closed + Neon B5)
+    const fcCases = [
+      { name: "rec_adt", src: `module FcRec\nlevel L1\nrealm shared\npub type T = | Leaf(Int) | Node(Array(T))\npub export fn f(t: T) -> Int = 0\n` },
+      { name: "bigint", src: `module FcBig\nlevel L1\nrealm shared\npub export fn f(x: BigInt) -> BigInt = x\n` },
+      { name: "decbig", src: `module FcDecB\nlevel L1\nrealm shared\npub export fn f(x: DecimalBig(2)) -> DecimalBig(2) = x\n` },
+      { name: "secret", src: `module FcSec\nlevel L1\nrealm shared\npub export fn f(x: Secret(Text)) -> Int = 0\n` },
+      { name: "gen_adt", src: `module FcGen\nlevel L1\nrealm shared\npub type Wrap(a) = | W(a)\npub export fn f(x: Wrap(Int)) -> Int = 0\n` },
+    ];
+    for (const fc of fcCases) {
+      const fd = join(tmp, `fc_${fc.name}`);
+      const modName = /^module\s+(\S+)/m.exec(fc.src)![1]!;
+      writeProjFile(fd, `src/${modName}.tt`, fc.src);
+      const r = runBin(BIN, ["build", "--c", fd, "--out", join(tmp, `fc_${fc.name}_out`), "--json"]);
+      check(r.status !== 0 && r.signal === null && r.stdout.includes("UnsupportedTargetFeature"), `§7f ${fc.name} must fail-closed (no signal): status=${r.status} sig=${r.signal} out=${r.stdout}`);
+    }
+    const mmLetDir = join(tmp, "fc_mm_let");
+    writeProjFile(mmLetDir, "src/L/A.tt", `module L.A\nlevel L1\nrealm shared\npub let base_step: Int = 3\n`);
+    writeProjFile(mmLetDir, "src/L/B.tt", `module L.B\nlevel L1\nrealm shared\nimport L.A\npub export fn f() -> Int = L.A.base_step\n`);
+    const rMmLet = runBin(BIN, ["build", "--c", mmLetDir, "--out", join(tmp, "fc_mm_let_out"), "--json"]);
+    check(rMmLet.status !== 0 && rMmLet.signal === null && rMmLet.stdout.includes("UnsupportedTargetFeature"), `§7f mm_let must fail-closed: ${rMmLet.stdout}`);
+    const tupInvDir = join(tmp, "fc_tup_inv");
+    writeProjFile(tupInvDir, "src/FcTupInv.tt", `module FcTupInv\nlevel L1\nrealm shared\npub domain P = Int in 0..=10\npub opaque type W = (P, P)\n  invariant self.0 >= 0\npub export fn f(w: W) -> W = w\n`);
+    const rTupInv = runBin(BIN, ["build", "--c", tupInvDir, "--out", join(tmp, "fc_tup_inv_out"), "--json"]);
+    check(rTupInv.status !== 0 && rTupInv.signal === null && rTupInv.stdout.includes("UnsupportedTargetFeature"), `§7f tup_inv must fail-closed: ${rTupInv.stdout}`);
+
+    // §7g. Re-entrant helper emission: struct + ADT + error holding Array(Int) & Array(Array(Decimal53(2))) (#2594)
+    const reentDir = join(tmp, "c165_reent");
+    writeProjFile(
+      reentDir,
+      "src/Reent165.tt",
+      [
+        `module Reent165`,
+        `level L1`,
+        `realm shared`,
+        `pub struct BoxS { name: Text, xs: Array(Int), grid: Array(Array(Decimal53(2))) }`,
+        `pub type Wrap = | Items(Array(Int)) | Grid(Array(Array(Decimal53(2))))`,
+        `pub error Bad = | FailList(Array(Int)) | FailGrid(Array(Array(Decimal53(2))))`,
+        `pub export fn box_eq(a: BoxS, b: BoxS) -> Bool = a == b`,
+        `pub export fn box_id(a: BoxS) -> BoxS = a`,
+        `pub export fn wrap_items(xs: Array(Int)) -> Wrap = Wrap.Items(xs)`,
+        `pub export fn wrap_grid(g: Array(Array(Decimal53(2)))) -> Wrap = Wrap.Grid(g)`,
+        `pub export fn wrap_eq(xs: Array(Int), g: Array(Array(Decimal53(2))), same: Bool) -> Bool = {`,
+        `  let w1 = Wrap.Grid(g)`,
+        `  let w2 = if same { Wrap.Grid(g) } else { Wrap.Items(xs) }`,
+        `  w1 == w2`,
+        `}`,
+        `pub export fn fail_list(xs: Array(Int)) -> Int fails Bad = fail Bad.FailList(xs)`,
+        `pub export fn fail_grid(g: Array(Array(Decimal53(2)))) -> Int fails Bad = fail Bad.FailGrid(g)`,
+        ``,
+      ].join("\n"),
+    );
+    const reentOut = join(tmp, "c165_reent_out");
+    const reentBuild = runBin(BIN, ["build", "--native", reentDir, "--out", reentOut, "--json"]);
+    check(reentBuild.status === 0, `§7g Reent165 build failed: ${reentBuild.stdout} ${reentBuild.stderr}`);
+    const reentBins = compileSan(reentOut, "reent165");
+    const b1 = `{"name":"g","xs":[1,2,3],"grid":[["1.20","2.30"],["3.40"]]}`;
+    const b2 = `{"name":"g","xs":[1,2,3],"grid":[["1.20","2.35"],["3.40"]]}`;
+    const re1 = runNativeJson(reentBins.san, "Reent165.box_eq", `[${b1},${b1}]`);
+    check(re1.exit === 0 && re1.out?.value === true, `§7g box_eq true: ${re1.rawOut} ${re1.stderr}`);
+    assertNoLeak(re1, "§7g box_eq true");
+    const re2 = runNativeJson(reentBins.san, "Reent165.box_eq", `[${b1},${b2}]`);
+    check(re2.exit === 0 && re2.out?.value === false, `§7g box_eq false: ${re2.rawOut}`);
+    assertNoLeak(re2, "§7g box_eq false");
+    const reId = runNativeJson(reentBins.san, "Reent165.box_id", `[${b1}]`);
+    check(reId.exit === 0 && reId.rawOut.includes("1.20") && reId.rawOut.includes("3.40"), `§7g box_id print: ${reId.rawOut}`);
+    assertNoLeak(reId, "§7g box_id");
+    const rw1 = runNativeJson(reentBins.san, "Reent165.wrap_items", `[[10,20]]`);
+    check(rw1.exit === 0 && rw1.rawOut.includes("Items") && rw1.rawOut.includes("20"), `§7g wrap_items: ${rw1.rawOut}`);
+    assertNoLeak(rw1, "§7g wrap_items");
+    const rw2 = runNativeJson(reentBins.san, "Reent165.wrap_grid", `[[["1.25","2.50"]]]`);
+    check(rw2.exit === 0 && rw2.rawOut.includes("Grid") && rw2.rawOut.includes("2.50"), `§7g wrap_grid: ${rw2.rawOut}`);
+    assertNoLeak(rw2, "§7g wrap_grid");
+    const rwe1 = runNativeJson(reentBins.san, "Reent165.wrap_eq", `[[1],[["1.25"]],true]`);
+    check(rwe1.exit === 0 && rwe1.out?.value === true, `§7g wrap_eq true: ${rwe1.rawOut}`);
+    assertNoLeak(rwe1, "§7g wrap_eq true");
+    const rwe2 = runNativeJson(reentBins.san, "Reent165.wrap_eq", `[[1],[["1.25"]],false]`);
+    check(rwe2.exit === 0 && rwe2.out?.value === false, `§7g wrap_eq false: ${rwe2.rawOut}`);
+    assertNoLeak(rwe2, "§7g wrap_eq false");
+    const rf1 = runNativeJson(reentBins.san, "Reent165.fail_list", `[[4,5]]`);
+    check(rf1.out?.ok === false && rf1.out.error?.kind === "Reent165.Bad.FailList", `§7g fail_list: ${rf1.rawOut}`);
+    assertNoLeak(rf1, "§7g fail_list");
+    const rf2 = runNativeJson(reentBins.san, "Reent165.fail_grid", `[[["9.99"]]]`);
+    check(rf2.out?.ok === false && rf2.out.error?.kind === "Reent165.Bad.FailGrid", `§7g fail_grid: ${rf2.rawOut}`);
+    assertNoLeak(rf2, "§7g fail_grid");
+
+    console.log(`  [§7] Commit 165 Round-1 regressions (Astra/Opus/Neon #2588, -Werror, ASan/UBSan, RC): OK`);
+
+    // -------------------------------------------------------------------------
+    // §8. 50-program deterministic fuzz_codegen-style differential subset (--native vs taut_interp & --js)
+    // -------------------------------------------------------------------------
+    let seed = 0x5b165c0de >>> 0;
+    const rng = () => {
+      seed ^= seed << 13;
+      seed >>>= 0;
+      seed ^= seed >>> 17;
+      seed >>>= 0;
+      seed ^= seed << 5;
+      seed >>>= 0;
+      return seed / 4294967296;
+    };
+    const rInt = (lo: number, hi: number) => lo + Math.floor(rng() * (hi - lo + 1));
+
+    const fuzzRoot = join(tmp, "fuzz50");
+    const fuzzLines: string[] = [
+      `module Fuzz50`,
+      `level L1`,
+      `realm shared`,
+      `import Core.Array`,
+      `import Core.Text`,
+      `import Core.Decimal`,
+      `pub domain Small = Int in -1000..=1000`,
+      `pub struct Rec { a: Int, b: Int, tag: Text }`,
+      `pub type Tok = | Num(Int) | Pair(Int, Int) | None`,
+      `pub error Ferr = | Bad(Int)`,
+      `fn helper_mul(x: Int, k: Int) -> Int = x * k`,
+      `fn helper_sum(xs: Array(Int)) -> Int = Array.fold(xs, init: 0, step: fn(acc, y) => acc + y)`,
+      `fn helper_tco(n: Int, acc: Int) -> Int = if n <= 0 { acc } else { helper_tco(n: n - 1, acc: acc + n) }`,
+      `fn helper_fail(x: Int) -> Int fails Ferr = if x < 0 { fail Bad(x) } else { x + 1 }`,
+    ];
+    const toTagged = (v: unknown): any => {
+      if (typeof v === "number") return { k: "Int", v: String(v) };
+      if (typeof v === "boolean") return { k: "Bool", v };
+      if (typeof v === "string") return { k: "Text", v };
+      if (Array.isArray(v)) return { k: "Array", v: v.map(toTagged) };
+      throw new Error(`unexpected fuzz arg: ${String(v)}`);
+    };
+    const fromTagged = (t: any): any => {
+      if (!t || typeof t !== "object") return t;
+      if (t.k === "Int") return Number(t.v);
+      if (t.k === "Bool" || t.k === "Text") return t.v;
+      if (t.k === "Array") return t.v.map(fromTagged);
+      return t;
+    };
+    const fuzzCases: { fn: string; args: string; taggedArgs: string }[] = [];
+    for (let i = 0; i < 50; i++) {
+      const k = i % 10;
+      const a = rInt(-20, 40);
+      const b = rInt(1, 15);
+      const c = rInt(-10, 10);
+      const fnName = `p${i}`;
+      let rawArgs: unknown[] = [];
+      if (k === 0) {
+        rawArgs = [rInt(-100, 100), rInt(-100, 100)];
+        fuzzLines.push(`pub export fn ${fnName}(x: Int, y: Int) -> Int = (x + ${a}) * ${b} - (y - ${c})`);
+      } else if (k === 1) {
+        const d = rInt(2, 9);
+        rawArgs = [rInt(-50, 50)];
+        fuzzLines.push(`pub export fn ${fnName}(x: Int) -> Int = (x + ${a}) / ${d} + (x % ${d})`);
+      } else if (k === 2) {
+        rawArgs = [rInt(-30, 30)];
+        fuzzLines.push(`pub export fn ${fnName}(x: Int) -> Int = {\n  let r = Rec { a: x + ${a}, b: ${b}, tag: "t${i}" }\n  let r2 = Rec { ..r, a: r.a * 2 }\n  r2.a + r2.b\n}`);
+      } else if (k === 3) {
+        rawArgs = [rInt(-20, 20)];
+        fuzzLines.push(`pub export fn ${fnName}(x: Int) -> Int = {\n  let t = (x + ${a}, x - ${c})\n  t.0 * ${b} + t.1\n}`);
+      } else if (k === 4) {
+        rawArgs = [rInt(-30, 30)];
+        fuzzLines.push(`pub export fn ${fnName}(x: Int) -> Int = {\n  let v = if x > ${c} { Tok.Pair(x, ${b}) } else { Tok.Num(x + ${a}) }\n  match v { Num(n) => n, Pair(p, q) => p + q, None => 0 }\n}`);
+      } else if (k === 5) {
+        rawArgs = [[rInt(-15, 20), rInt(-15, 20), rInt(-15, 20), rInt(-15, 20)]];
+        fuzzLines.push(`pub export fn ${fnName}(xs: Array(Int)) -> Int = helper_sum(xs: Array.map(xs, fn(v) => v * ${b} + ${c}))`);
+      } else if (k === 6) {
+        const n = rInt(5, 40);
+        rawArgs = [rInt(-10, 10)];
+        fuzzLines.push(`pub export fn ${fnName}(x: Int) -> Int = helper_tco(n: ${n}, acc: x + ${a})`);
+      } else if (k === 7) {
+        rawArgs = [rInt(-15, 25)];
+        fuzzLines.push(`pub export fn ${fnName}(x: Int) -> Int fails Ferr = helper_fail(x: x + ${c})? + helper_mul(x: ${b}, k: 2)`);
+      } else if (k === 8) {
+        rawArgs = [i % 2 === 0 ? "ok" : ""];
+        fuzzLines.push(`pub export fn ${fnName}(s: Text) -> Bool = Text.is_empty(s) || (s ++ "-${i}") == "ok-${i}"`);
+      } else {
+        rawArgs = [rInt(-15, 15)];
+        fuzzLines.push(`pub export fn ${fnName}(x: Int) -> Int = {\n  let d = Array.count_by([x, x + 1, x + 2, ${a}], fn(v) => v >= ${c})\n  d * ${b}\n}`);
+      }
+      fuzzCases.push({ fn: `Fuzz50.${fnName}`, args: JSON.stringify(rawArgs), taggedArgs: JSON.stringify(rawArgs.map(toTagged)) });
+    }
+    writeProjFile(fuzzRoot, "src/Fuzz50.tt", fuzzLines.join("\n") + "\n");
+    const fuzzNativeOut = join(tmp, "fuzz50_native");
+    const fuzzJsOut = join(tmp, "fuzz50_js");
+    const fuzzBuildN = runBin(BIN, ["build", "--native", fuzzRoot, "--out", fuzzNativeOut, "--json"]);
+    check(fuzzBuildN.status === 0, `§8 fuzz50 build --native failed: ${fuzzBuildN.stdout} ${fuzzBuildN.stderr}`);
+    const fuzzBuildJ = runBin(BIN, ["build", "--js", fuzzRoot, "--out", fuzzJsOut, "--json"]);
+    check(fuzzBuildJ.status === 0, `§8 fuzz50 build --js failed: ${fuzzBuildJ.stdout} ${fuzzBuildJ.stderr}`);
+    const fuzzBins = compileSan(fuzzNativeOut, "fuzz50");
+    // Batch-evaluate all 50 JS calls in a single subprocess for speed on both Bun & Node
+    const jsEntry = pathToFileURL(join(fuzzJsOut, "Fuzz50.mjs")).href;
+    const jsRunner = join(tmp, "fuzz50_js_run.mjs");
+    writeFileSync(
+      jsRunner,
+      `import * as M from ${JSON.stringify(jsEntry)};\nconst cases = ${JSON.stringify(fuzzCases)};\nconst out = cases.map((c) => { const n = c.fn.split(".").pop(); const r = M[n](...JSON.parse(c.args)); return (r && typeof r === "object" && "ok" in r) ? r : { ok: true, value: r }; });\nconsole.log(JSON.stringify(out));\n`,
+      "utf8",
+    );
+    const jsRun = spawnSync(process.execPath, [jsRunner], { encoding: "utf8" });
+    check(jsRun.status === 0, `§8 fuzz50 JS runner failed: ${jsRun.stderr}`);
+    const jsResults = JSON.parse(jsRun.stdout.trim()) as Array<{ ok: boolean; value?: any; error?: { kind: string } }>;
+    for (let i = 0; i < fuzzCases.length; i++) {
+      const fc = fuzzCases[i]!;
+      const nat = runNativeJson(fuzzBins.san, fc.fn, fc.args);
+      assertNoLeak(nat, `§8 ${fc.fn}`);
+      const interpRaw = runBin(BIN, ["run", fuzzRoot, "--fn", fc.fn, "--args", fc.taggedArgs, "--json"]);
+      check(interpRaw.stdout.includes("{"), `§8 interp ${fc.fn} failed: ${interpRaw.stderr}`);
+      const interp = JSON.parse(interpRaw.stdout.trim());
+      const interpOk = interp.status === "ok";
+      const interpVal = interpOk ? fromTagged(interp.value) : undefined;
+      const js = jsResults[i]!;
+      check(nat.out?.ok === interpOk && nat.out?.ok === js.ok, `§8 ${fc.fn} ok-flag mismatch: nat=${JSON.stringify(nat.out)} interp=${JSON.stringify(interp)} js=${JSON.stringify(js)}`);
+      if (nat.out?.ok) {
+        check(JSON.stringify(nat.out.value) === JSON.stringify(interpVal), `§8 ${fc.fn} nat vs interp mismatch: nat=${JSON.stringify(nat.out.value)} interp=${JSON.stringify(interpVal)}`);
+        check(JSON.stringify(nat.out.value) === JSON.stringify(js.value), `§8 ${fc.fn} nat vs js mismatch: nat=${JSON.stringify(nat.out.value)} js=${JSON.stringify(js.value)}`);
+      }
+    }
+    console.log(`  [§8] 50-program deterministic fuzz differential (--native vs taut_interp & --js, ASan/UBSan, 0 RC leaks): OK`);
 
     console.log(`PASS diff_phase5b (${runtimeLabel}): ${checks}/${checks} checks`);
   } finally {

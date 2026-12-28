@@ -192,7 +192,7 @@ int main(void) {
 #include <time.h>
 #include "taut_module.h"
 int main(void) {
-  TautArr* items = taut_arr_new(sizeof(TautT_Billing__Invoice_LineItem), 50, NULL, NULL);
+  TautArr* items = taut_arr_new(50, sizeof(TautT_Billing__Invoice_LineItem), NULL, NULL);
   TautStr* sku = taut_str_new("SKU-1");
   for (int64_t k = 0; k < 50; k++) {
     TautT_Billing__Invoice_LineItem it = { sku, 1000LL + k, 1LL + (k % 5) };
