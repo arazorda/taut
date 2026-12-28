@@ -1,0 +1,258 @@
+-- Taut Standard Library — Std.Ui.Resource (Gate 0, RFC-0001 §5.1)
+-- Pure L3, realm shared hold-by-default async resource state ADT with
+-- mandatory security flush on principal/tenant change and explicit staleness tags.
+module Std.Ui.Resource
+level L3
+realm shared
+
+pub type Refresh(e) =
+  | Idle
+  | Refreshing
+  | RefreshFailed(e)
+
+pub type Resource(a, e) =
+  | Loading
+  | Available { value: a, refresh: Refresh(e) }
+  | Unavailable(e)
+
+-- Explicit provenance/staleness tag distinguishing fresh data, stale cache
+-- seeds, and presentation-only placeholders (RFC-0001 §5.1).
+pub type StaleTag =
+  | Fresh
+  | Stale
+  | Placeholder
+
+@complete
+pub fn is_idle_refresh(
+  _ rf: Refresh(e),
+) -> Bool
+  ensures match outcome {
+    Ok(b) => match rf {
+      Refresh.Idle => b == true,
+      Refresh.Refreshing | Refresh.RefreshFailed(_) => b == false,
+    },
+    Fail(_) => false,
+  }
+= match rf {
+  Refresh.Idle => true,
+  Refresh.Refreshing | Refresh.RefreshFailed(_) => false,
+}
+
+@complete
+pub fn is_refreshing_state(
+  _ rf: Refresh(e),
+) -> Bool
+  ensures match outcome {
+    Ok(b) => match rf {
+      Refresh.Refreshing => b == true,
+      Refresh.Idle | Refresh.RefreshFailed(_) => b == false,
+    },
+    Fail(_) => false,
+  }
+= match rf {
+  Refresh.Refreshing => true,
+  Refresh.Idle | Refresh.RefreshFailed(_) => false,
+}
+
+@complete
+pub fn is_failed_refresh(
+  _ rf: Refresh(e),
+) -> Bool
+  ensures match outcome {
+    Ok(b) => match rf {
+      Refresh.RefreshFailed(_) => b == true,
+      Refresh.Idle | Refresh.Refreshing => b == false,
+    },
+    Fail(_) => false,
+  }
+= match rf {
+  Refresh.RefreshFailed(_) => true,
+  Refresh.Idle | Refresh.Refreshing => false,
+}
+
+@complete
+pub fn loading() -> Resource(a, e)
+  ensures match outcome {
+    Ok(r) => match r {
+      Resource.Loading => true,
+      Resource.Available { .. } | Resource.Unavailable(_) => false,
+    },
+    Fail(_) => false,
+  }
+= Resource.Loading
+
+pub fn available(
+  _ value: a,
+) -> Resource(a, e)
+  ensures match outcome {
+    Ok(r) => match r {
+      Resource.Available { .. } => true,
+      Resource.Loading | Resource.Unavailable(_) => false,
+    },
+    Fail(_) => false,
+  }
+= Resource.Available { value: value, refresh: Refresh.Idle }
+
+pub fn unavailable(
+  _ err: e,
+) -> Resource(a, e)
+  ensures match outcome {
+    Ok(r) => match r {
+      Resource.Unavailable(_) => true,
+      Resource.Loading | Resource.Available { .. } => false,
+    },
+    Fail(_) => false,
+  }
+= Resource.Unavailable(err)
+
+-- Hold-by-default refresh: keeps committed `Available` data visible while
+-- flipping `refresh` to `Refreshing`; `Loading` and `Unavailable` enter `Loading`.
+pub fn start_refresh(
+  _ r: Resource(a, e),
+) -> Resource(a, e)
+  ensures match outcome {
+    Ok(next) => match r {
+      Resource.Available { .. } => match next {
+        Resource.Available { .. } => true,
+        Resource.Loading | Resource.Unavailable(_) => false,
+      },
+      Resource.Loading | Resource.Unavailable(_) => match next {
+        Resource.Loading => true,
+        Resource.Available { .. } | Resource.Unavailable(_) => false,
+      },
+    },
+    Fail(_) => false,
+  }
+= match r {
+  Resource.Available { value, .. } => Resource.Available { value: value, refresh: Refresh.Refreshing },
+  Resource.Loading | Resource.Unavailable(_) => Resource.Loading,
+}
+
+-- Completes a load or refresh with newly committed authoritative `value`.
+pub fn finish_refresh(
+  _ r: Resource(a, e),
+  _ value: a,
+) -> Resource(a, e)
+  ensures match outcome {
+    Ok(next) => match next {
+      Resource.Available { .. } => true,
+      Resource.Loading | Resource.Unavailable(_) => false,
+    },
+    Fail(_) => false,
+  }
+= {
+  let _ = r
+  Resource.Available { value: value, refresh: Refresh.Idle }
+}
+
+-- Hold-by-default refresh failure: preserves committed `Available` data and
+-- records `RefreshFailed(err)`; transitions `Loading`/`Unavailable` to `Unavailable(err)`.
+pub fn fail_refresh(
+  _ r: Resource(a, e),
+  _ err: e,
+) -> Resource(a, e)
+  ensures match outcome {
+    Ok(next) => match r {
+      Resource.Available { .. } => match next {
+        Resource.Available { .. } => true,
+        Resource.Loading | Resource.Unavailable(_) => false,
+      },
+      Resource.Loading | Resource.Unavailable(_) => match next {
+        Resource.Unavailable(_) => true,
+        Resource.Loading | Resource.Available { .. } => false,
+      },
+    },
+    Fail(_) => false,
+  }
+= match r {
+  Resource.Available { value, .. } => Resource.Available { value: value, refresh: Refresh.RefreshFailed(err) },
+  Resource.Loading | Resource.Unavailable(_) => Resource.Unavailable(err),
+}
+
+-- Transforms the committed value inside `Available` while preserving `refresh`
+-- state, `Loading`, and `Unavailable`.
+@transparent
+pub fn map(
+  _ r: Resource(a, e),
+  _ f: fn(a) -> b fails x uses sync e_row,
+) -> Resource(b, e)
+  fails x
+  uses sync e_row
+= match r {
+  Resource.Loading => Resource.Loading,
+  Resource.Available { value, refresh } => Resource.Available { value: f(value)?, refresh: refresh },
+  Resource.Unavailable(err) => Resource.Unavailable(err),
+}
+
+-- Extracts committed value when `Available`, or `fallback` when `Loading`/`Unavailable`.
+@transparent
+pub fn value_or(
+  _ r: Resource(a, e),
+  _ fallback: a,
+) -> a
+= match r {
+  Resource.Available { value, .. } => value,
+  Resource.Loading | Resource.Unavailable(_) => fallback,
+}
+
+-- True strictly when `Available` has an in-flight background refresh.
+pub fn is_refreshing(
+  _ r: Resource(a, e),
+) -> Bool
+= match r {
+  Resource.Available { refresh, .. } => match refresh {
+    Refresh.Refreshing => true,
+    Refresh.Idle | Refresh.RefreshFailed(_) => false,
+  },
+  Resource.Loading | Resource.Unavailable(_) => false,
+}
+
+-- Mandatory security flush on principal, tenant, or authorization scope change
+-- (RFC-0001 §5.1): NEVER holds previous principal's `Available` data on screen.
+@complete
+pub fn flush_on_principal_change(
+  _ r: Resource(a, e),
+) -> Resource(a, e)
+  ensures match outcome {
+    Ok(next) => match next {
+      Resource.Loading => true,
+      Resource.Available { .. } | Resource.Unavailable(_) => false,
+    },
+    Fail(_) => false,
+  }
+= {
+  let _ = r
+  Resource.Loading
+}
+
+@complete
+pub fn is_fresh(
+  _ tag: StaleTag,
+) -> Bool
+  ensures match outcome {
+    Ok(b) => match tag {
+      StaleTag.Fresh => b == true,
+      StaleTag.Stale | StaleTag.Placeholder => b == false,
+    },
+    Fail(_) => false,
+  }
+= match tag {
+  StaleTag.Fresh => true,
+  StaleTag.Stale | StaleTag.Placeholder => false,
+}
+
+@complete
+pub fn is_placeholder(
+  _ tag: StaleTag,
+) -> Bool
+  ensures match outcome {
+    Ok(b) => match tag {
+      StaleTag.Placeholder => b == true,
+      StaleTag.Fresh | StaleTag.Stale => b == false,
+    },
+    Fail(_) => false,
+  }
+= match tag {
+  StaleTag.Placeholder => true,
+  StaleTag.Fresh | StaleTag.Stale => false,
+}

@@ -1,0 +1,165 @@
+-- Taut Standard Library — Std.Ui.Pending (Gate 0, RFC-0001 §5.2)
+-- Pure L3, realm shared layered optimistic rebase stack keyed by `Std.Ui.OpKey`.
+-- Supports deterministic ordered replay (`over`), server acknowledgement
+-- watermarks (`ack_through`) preventing double-application, exact settlement/drop,
+-- and uncertain-outcome preservation (`mark_uncertain`).
+module Std.Ui.Pending
+level L3
+realm shared
+
+import Core.Array
+import Core.Text
+import Std.Ui.OpKey
+
+pub type OpStatus =
+  | InFlight
+  | Uncertain
+
+pub type ReplayResult(a) =
+  | Applied(a)
+  | Superseded(a)
+  | Conflict(a)
+  | Invalidated(a)
+
+pub struct Entry(op) {
+  key: Std.Ui.OpKey.OpKey,
+  op: op,
+  status: OpStatus,
+}
+
+pub struct Stack(op) {
+  next_key: Std.Ui.OpKey.OpKey,
+  entries: Array(Entry(op)),
+}
+
+-- Creates an empty pending stack initialized with `OpKey.initial(install_id)`.
+pub fn empty(
+  _ install_id: Text,
+) -> Stack(op)
+  requires !Text.is_empty(install_id)
+  ensures match outcome {
+    Ok(s) => s.next_key.install_id == install_id && s.next_key.seq == 0 && Array.len(s.entries) == 0,
+    Fail(_) => false,
+  }
+= Stack { next_key: Std.Ui.OpKey.initial(install_id), entries: [] }
+
+-- Appends a new `InFlight` optimistic operation, allocating the next monotonic
+-- `OpKey` and advancing `stack.next_key`.
+pub fn add(
+  _ stack: Stack(op),
+  _ op: op,
+) -> (Stack(op), Std.Ui.OpKey.OpKey)
+  requires stack.next_key.seq < 9_007_199_254_740_991
+  requires Array.len(stack.entries) < 1_000_000
+  ensures match outcome {
+    Ok((next_stack, assigned)) => assigned.install_id == stack.next_key.install_id && assigned.seq == stack.next_key.seq && next_stack.next_key.install_id == stack.next_key.install_id && next_stack.next_key.seq == stack.next_key.seq + 1 && Array.len(next_stack.entries) == Array.len(stack.entries) + 1,
+    Fail(_) => false,
+  }
+= {
+  let key = stack.next_key
+  let entry = Entry { key: key, op: op, status: OpStatus.InFlight }
+  let next_entries = Array.push(stack.entries, value: entry)
+  (Stack { next_key: Std.Ui.OpKey.next(key), entries: next_entries }, key)
+}
+
+-- Drops all entries with `entry.key.seq <= seq` (already reflected in the
+-- authoritative server snapshot at watermark `seq`) so acknowledged operations
+-- are NEVER double-applied on rebase.
+pub fn ack_through(
+  _ stack: Stack(op),
+  seq: Int,
+) -> Stack(op)
+  ensures match outcome {
+    Ok(next) => next.next_key.install_id == stack.next_key.install_id && next.next_key.seq == stack.next_key.seq && Array.len(next.entries) <= Array.len(stack.entries),
+    Fail(_) => false,
+  }
+= Stack { next_key: stack.next_key, entries: Array.filter(stack.entries, fn(entry) => entry.key.seq > seq) }
+
+-- Removes the entry matching `key` after definite server acceptance.
+pub fn settle(
+  _ stack: Stack(op),
+  key: Std.Ui.OpKey.OpKey,
+) -> Stack(op)
+  ensures match outcome {
+    Ok(next) => next.next_key.install_id == stack.next_key.install_id && next.next_key.seq == stack.next_key.seq && Array.len(next.entries) <= Array.len(stack.entries),
+    Fail(_) => false,
+  }
+= Stack { next_key: stack.next_key, entries: Array.filter(stack.entries, fn(entry) => !Std.Ui.OpKey.same_attempt(entry.key, key)) }
+
+-- Drops the entry matching `key` after definite domain refusal (`next_key`
+-- remains strictly monotonic so refused operation keys are never reused).
+pub fn drop(
+  _ stack: Stack(op),
+  key: Std.Ui.OpKey.OpKey,
+) -> Stack(op)
+  ensures match outcome {
+    Ok(next) => next.next_key.install_id == stack.next_key.install_id && next.next_key.seq == stack.next_key.seq && Array.len(next.entries) <= Array.len(stack.entries),
+    Fail(_) => false,
+  }
+= settle(stack, key: key)
+
+-- Marks the entry matching `key` as `Uncertain` (e.g. timeout / 504 / dropped
+-- connection), preserving its exact `key`, `op`, and position in the stack.
+pub fn mark_uncertain(
+  _ stack: Stack(op),
+  key: Std.Ui.OpKey.OpKey,
+) -> Stack(op)
+  ensures match outcome {
+    Ok(next) => next.next_key.install_id == stack.next_key.install_id && next.next_key.seq == stack.next_key.seq && Array.len(next.entries) == Array.len(stack.entries),
+    Fail(_) => false,
+  }
+= Stack {
+  next_key: stack.next_key,
+  entries: Array.map(
+    stack.entries,
+    fn(entry) => if Std.Ui.OpKey.same_attempt(entry.key, key) {
+      Entry { key: entry.key, op: entry.op, status: OpStatus.Uncertain }
+    } else {
+      entry
+    },
+  ),
+}
+
+-- True iff at least one pending entry has `OpStatus.Uncertain`.
+pub fn has_uncertain(
+  _ stack: Stack(op),
+) -> Bool
+= Array.any(
+  stack.entries,
+  fn(entry) => match entry.status {
+    OpStatus.Uncertain => true,
+    OpStatus.InFlight => false,
+  },
+)
+
+-- Returns the number of unacknowledged pending entries in `stack`.
+@complete
+pub fn pending_count(
+  _ stack: Stack(op),
+) -> Int
+  ensures match outcome {
+    Ok(n) => n == Array.len(stack.entries) && n >= 0,
+    Fail(_) => false,
+  }
+= Array.len(stack.entries)
+
+-- Extracts the resulting state from any `ReplayResult(a)` variant.
+@transparent
+pub fn replay_value(
+  _ res: ReplayResult(a),
+) -> a
+= match res {
+  ReplayResult.Applied(v) => v,
+  ReplayResult.Superseded(v) => v,
+  ReplayResult.Conflict(v) => v,
+  ReplayResult.Invalidated(v) => v,
+}
+
+-- Deterministic ordered replay of all unacknowledged pending entries over an
+-- authoritative `base` state.
+pub fn over(
+  _ stack: Stack(op),
+  base: a,
+  apply: fn(a, op) -> ReplayResult(a),
+) -> a
+= Array.fold(stack.entries, init: base, invariant (i, _acc) => i >= 0, step: fn(acc, entry) => replay_value(apply(acc, entry.op)))

@@ -9,6 +9,7 @@
  */
 
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   cpSync,
   existsSync,
@@ -87,13 +88,42 @@ function createPinnedBaselineStd(baseTmp: string): string {
   mkdirSync(join(pinStd, "Core"), { recursive: true });
   mkdirSync(join(pinStd, "runtime"), { recursive: true });
   const manifest = JSON.parse(readFileSync(join(STD_DIR, "manifest.json"), "utf8")) as {
-    files: Array<{ path: string }>;
+    files: Array<{ path: string; sha256: string }>;
   };
   cpSync(join(STD_DIR, "manifest.json"), join(pinStd, "manifest.json"));
   for (const entry of manifest.files) {
     const dst = join(pinStd, entry.path);
     mkdirSync(dirname(dst), { recursive: true });
-    cpSync(join(STD_DIR, entry.path), dst);
+    const livePath = join(STD_DIR, entry.path);
+    const liveBuf = existsSync(livePath) ? readFileSync(livePath) : null;
+    const liveHash = liveBuf ? createHash("sha256").update(liveBuf).digest("hex") : "";
+    if (liveBuf && liveHash === entry.sha256) {
+      writeFileSync(dst, liveBuf);
+      continue;
+    }
+    const revList = spawnSync("git", ["rev-list", "-n", "20", "HEAD", "--", `std/${entry.path}`], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+    });
+    const commits = revList.status === 0 ? revList.stdout.trim().split(/\s+/).filter(Boolean) : [];
+    let matchedBuf: Buffer | null = null;
+    for (const sha of commits) {
+      const blob = spawnSync("git", ["show", `${sha}:std/${entry.path}`], {
+        cwd: REPO_ROOT,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      if (blob.status === 0 && blob.stdout) {
+        const h = createHash("sha256").update(blob.stdout).digest("hex");
+        if (h === entry.sha256) {
+          matchedBuf = blob.stdout;
+          break;
+        }
+      }
+    }
+    if (!matchedBuf) {
+      throw new Error(`Unable to locate pinned baseline blob for std/${entry.path} (sha256=${entry.sha256})`);
+    }
+    writeFileSync(dst, matchedBuf);
   }
   return pinStd;
 }
@@ -101,6 +131,7 @@ function createPinnedBaselineStd(baseTmp: string): string {
 function rewriteForSingleRoot(src: string): string {
   return src
     .replace(/\bCore\.(Time|Bytes)\b/g, "P6cCore.$1")
+    .replace(/\bStd\.Host\.(Client|Server)\b/g, "P6cStd.Host.$1")
     .replace(/\bStd\.(Clock|Random|Config|Log|Trace|Metrics|Crypto)\b/g, "P6cStd.$1");
 }
 
@@ -113,6 +144,8 @@ function stageServiceStdlibInProject(projRoot: string): void {
     const raw = readFileSync(join(STD_DIR, `Std/${f}.tt`), "utf8");
     writeProjFile(projRoot, `src/P6cStd/${f}.tt`, rewriteForSingleRoot(raw));
   }
+  const hostServerRaw = readFileSync(join(STD_DIR, "Std/Host/Server.tt"), "utf8");
+  writeProjFile(projRoot, "src/P6cStd/Host/Server.tt", rewriteForSingleRoot(hostServerRaw));
 }
 
 function toHex(bytesObj: { data: number[] } | Uint8Array): string {
@@ -164,6 +197,8 @@ async function main(): Promise<void> {
         ["Std/Trace.tt", "Std.Trace"],
         ["Std/Metrics.tt", "Std.Metrics"],
         ["Std/Crypto.tt", "Std.Crypto"],
+        ["Std/Host/Client.tt", "Std.Host.Client"],
+        ["Std/Host/Server.tt", "Std.Host.Server"],
       ];
       for (const [rel, expectedMod] of stdModules) {
         const abs = join(STD_DIR, rel);
@@ -208,8 +243,9 @@ level L1
 realm server
 import P6cCore.Time
 import P6cStd.Clock
+import P6cStd.Host.Server
 pub fn illegal_pure_live_clock() -> P6cCore.Time.Instant =
-  with_layer(P6cStd.Clock.LiveClock, fn() => P6cStd.Clock.Clock.now())
+  with_layer(P6cStd.Host.Server.LiveClock, fn() => P6cStd.Clock.Clock.now())
 `,
       );
       const hostNeg = runBin(bin, ["--std-dir", pinStd, "check", "--json", hostNegProj]);
@@ -323,6 +359,7 @@ import P6cStd.Log
 import P6cStd.Trace
 import P6cStd.Metrics
 import P6cStd.Crypto
+import P6cStd.Host.Server
 
 pub struct AppConfig {
   host: Text,
@@ -404,7 +441,7 @@ pub export fn sim_clock_with_sleep() -> Array(Int) uses { Async } =
   })
 
 pub export fn live_clock_read() -> (Int, Int) uses { Host } =
-  with_layer(P6cStd.Clock.LiveClock, fn() => (
+  with_layer(P6cStd.Host.Server.LiveClock, fn() => (
     P6cCore.Time.instant_to_ms(t: P6cStd.Clock.Clock.now()),
     P6cCore.Time.mono_to_ms(m: P6cStd.Clock.Clock.monotonic()),
   ))
@@ -427,7 +464,7 @@ pub export fn sim_random_bad_range() -> Int fails P6cStd.Random.RandomError =
   with_layer(P6cStd.Random.SimRandom, fn() => P6cStd.Random.Random.int_range(lo: 10, hi: 5)?)
 
 pub export fn live_random_sample() -> (Text, Text, Int) uses { Host } fails P6cStd.Random.RandomError =
-  with_layer(P6cStd.Random.LiveRandom, fn() => {
+  with_layer(P6cStd.Host.Server.LiveRandom, fn() => {
     let h = P6cCore.Bytes.to_hex(b: P6cStd.Random.Random.bytes(n: 32)?)
     let u4 = P6cStd.Random.uuid_v4()?
     let n = P6cStd.Random.Random.int_range(lo: 10, hi: 20)?
