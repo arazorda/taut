@@ -1019,7 +1019,7 @@ function runSuite(): void {
     check(runNativeJson(specEqBins.san, "SpecEq.call_inj", "[1]").out?.value === 24, "§7i injective A.B__C vs A__B.C & P.Q__R vs P__Q.R");
     check(runNativeJson(specEqBins.w2, "SpecEq.call_inj", "[0]").stderr.includes("StructInvariant"), "§7i A.B__C.Y invariant trap");
 
-    // §7j. Commit 167 regressions: exact in_spec taut_i128 (add/sub/neg/to_i53/If/Match),
+    // §7j. Commit 167 & 168 regressions: exact in_spec taut_i128 (add/sub/neg/to_i64/If/Match),
     //      struct pattern shadowing ADT variant name, recursive struct w/ invariant,
     //      Decimal53 unary neg in invariant, nested tuple & match wildcard -Werror
     const c167Dir = join(tmp, "c167_all");
@@ -1116,7 +1116,87 @@ function runSuite(): void {
     const rRecStInv = runBin(BIN, ["build", "--c", recStructInvDir, "--out", join(tmp, "fc_rec_struct_inv_out"), "--json"]);
     check(rRecStInv.status !== 0 && rRecStInv.signal === null && rRecStInv.stdout.includes("UnsupportedTargetFeature"), `§7j rec_struct_inv must fail-closed: ${rRecStInv.stdout}`);
 
-    console.log(`  [§7] Commit 165–167 regressions (-Werror, ASan/UBSan, RC, fail-closed): OK`);
+    // §7k. Commit 168 regressions: taut_i128_to_i64 lossless 2^53 + all in_spec i64 boundary guards
+    //      (let domain/opaque, Domain.from_int, index, Array.push/map/fold, fused map|>all),
+    //      and tail-position wildcard match -Werror clean
+    const c168Dir = join(tmp, "c168_all");
+    writeProjFile(
+      c168Dir,
+      "src/C168.tt",
+      [
+        `module C168`,
+        `level L1`,
+        `realm shared`,
+        `import Core.Array`,
+        `pub domain Cap = Int in 0..=100`,
+        `pub opaque type SmallOp = Int`,
+        `  invariant self >= 0 && self <= 100`,
+        `pub export fn match_2p53(a: Int) -> Int`,
+        `  requires match (a + 1, 0) { (n, _) => n > a }`,
+        `= 1`,
+        `pub export fn let_cap_req(a: Int) -> Int`,
+        `  requires {`,
+        `    let x: Cap = Cap.from_int(a * 4096)`,
+        `    x == x`,
+        `  }`,
+        `= a`,
+        `pub export fn let_op_req(a: Int, b: Int) -> Int`,
+        `  requires {`,
+        `    let o: SmallOp = a * b`,
+        `    o == o`,
+        `  }`,
+        `= a`,
+        `pub export fn from_int_req(a: Int, b: Int) -> Int`,
+        `  requires Cap.from_int(a * b) <= 100`,
+        `= a`,
+        `pub export fn arr_idx_req(xs: Array(Int), a: Int, b: Int) -> Int`,
+        `  requires xs[a * b] == 7`,
+        `= a`,
+        `pub export fn arr_push_req(a: Int, b: Int) -> Int`,
+        `  requires Array.push([1], value: a * b) == [1, 0]`,
+        `= a`,
+        `pub export fn arr_fold_step_req(xs: Array(Int), a: Int) -> Int`,
+        `  requires Array.fold(xs, init: 0, step: fn(acc, x) => acc + x * a) <= 100`,
+        `= a`,
+        `pub export fn arr_fold_init_req(xs: Array(Int), a: Int, b: Int) -> Int`,
+        `  requires Array.fold(xs, init: a * b, step: fn(acc, x) => acc + x) <= 100`,
+        `= a`,
+        `pub export fn arr_map_req(xs: Array(Int), a: Int) -> Int`,
+        `  requires Array.map(xs, fn(x) => x * a) == [0]`,
+        `= a`,
+        `pub export fn fused_map_all_req(xs: Array(Int), a: Int) -> Int`,
+        `  requires xs |> Array.map(fn(x) => x * a) |> Array.all(fn(y) => y <= 100)`,
+        `= a`,
+        `pub export fn arr_map_all_req(xs: Array(Int), a: Int) -> Int`,
+        `  requires Array.all(Array.map(xs, fn(x) => x * a), fn(y) => y <= 100)`,
+        `= a`,
+        `pub export fn w1(a: Int) -> Int = match a { _ => 1 }`,
+        `pub export fn w2(a: Int, x: Int) -> Int = match (a, x) { (_, _) => x }`,
+        `fn w3_loop(n: Int, acc: Int) -> Int = match n { 0 => acc, _ => w3_loop(n: n - 1, acc: acc + 1) }`,
+        `pub export fn w3(n: Int) -> Int = w3_loop(n: n, acc: 0)`,
+        ``,
+      ].join("\n"),
+    );
+    const c168Out = join(tmp, "c168_out");
+    const c168Build = runBin(BIN, ["build", "--native", c168Dir, "--out", c168Out, "--json"]);
+    check(c168Build.status === 0, `§7k C168 build failed: ${c168Build.stdout} ${c168Build.stderr}`);
+    const c168Bins = compileSan(c168Out, "c168");
+    check(runNativeJson(c168Bins.san, "C168.match_2p53", "[9007199254740991]").out?.value === 1, "§7k match_2p53 lossless 2^53");
+    check(runNativeJson(c168Bins.w2, "C168.let_cap_req", "[4503599627370496]").stderr.includes("IntOverflow"), "§7k let_cap_req 2^64 trap");
+    check(runNativeJson(c168Bins.w2, "C168.let_op_req", "[4294967296, 4294967296]").stderr.includes("IntOverflow"), "§7k let_op_req 2^64 trap");
+    check(runNativeJson(c168Bins.w2, "C168.from_int_req", "[4294967296, 4294967296]").stderr.includes("IntOverflow"), "§7k from_int_req 2^64 trap");
+    check(runNativeJson(c168Bins.w2, "C168.arr_idx_req", "[[7], 4294967296, 4294967296]").stderr.includes("IntOverflow"), "§7k arr_idx_req 2^64 trap");
+    check(runNativeJson(c168Bins.w2, "C168.arr_push_req", "[4294967296, 4294967296]").stderr.includes("IntOverflow"), "§7k arr_push_req 2^64 trap");
+    check(runNativeJson(c168Bins.w2, "C168.arr_fold_step_req", "[[4294967296], 4294967296]").stderr.includes("Precondition"), "§7k arr_fold_step_req exact i128");
+    check(runNativeJson(c168Bins.w2, "C168.arr_fold_init_req", "[[0], 4294967296, 4294967296]").stderr.includes("Precondition"), "§7k arr_fold_init_req exact i128");
+    check(runNativeJson(c168Bins.w2, "C168.arr_map_req", "[[4294967296], 4294967296]").stderr.includes("IntOverflow"), "§7k arr_map_req 2^64 trap");
+    check(runNativeJson(c168Bins.w2, "C168.fused_map_all_req", "[[4294967296], 4294967296]").stderr.includes("Precondition"), "§7k fused_map_all_req exact i128");
+    check(runNativeJson(c168Bins.w2, "C168.arr_map_all_req", "[[4294967296], 4294967296]").stderr.includes("IntOverflow"), "§7k arr_map_all_req 2^64 trap");
+    check(runNativeJson(c168Bins.san, "C168.w1", "[42]").out?.value === 1, "§7k tail wildcard w1");
+    check(runNativeJson(c168Bins.san, "C168.w2", "[1, 9]").out?.value === 9, "§7k tail wildcard w2");
+    check(runNativeJson(c168Bins.san, "C168.w3", "[5]").out?.value === 5, "§7k tail wildcard TCO w3");
+
+    console.log(`  [§7] Commit 165–168 regressions (-Werror, ASan/UBSan, RC, fail-closed): OK`);
 
     // -------------------------------------------------------------------------
     // §8. 50-program deterministic fuzz_codegen-style differential subset (--native vs taut_interp & --js)
