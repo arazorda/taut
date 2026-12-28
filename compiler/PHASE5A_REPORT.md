@@ -1,6 +1,6 @@
 # Taut Phase 5A Exit-Gate Report (v1.0 DX, LSP, VLQ v3 Sourcemaps & Packaging)
 
-> **Status:** **PASS — 71/71 exit-gate steps green (`45/45` Phase 1 + `8/8` Phase 2 + `6/6` Phase 3A + `5/5` Phase 3B + `4/4` Phase 4 + `3/3` Phase 5A, `322.8 s` total) — v1.0 Release Candidate (Commit 162)**
+> **Status:** **PASS — 71/71 exit-gate steps green (`45/45` Phase 1 + `8/8` Phase 2 + `6/6` Phase 3A + `5/5` Phase 3B + `4/4` Phase 4 + `3/3` Phase 5A, `381.8 s` total) — v1.0 Release Candidate (Commit 163)**
 > **Commit Series:**
 > - **Commit 146 (`7a36147`):** Initial Phase 5A / v1.0.0 — native `taut_lsp`, VLQ v3 sourcemaps, `--emit-pkg-json` realm-partitioned `"exports"`, `taut.toml` manifest w/ legacy `[project]` alias, `tautc init` (`core`/`async`/`ui`), file/dir `tautc fmt`, `diff_phase5a.ts`, `run_phase5a_gate.ts`, `tautc-phase5a-c146` (`71/71 PASS`, `7,954,963 B` / `7.59 MiB` libc-only).
 > - **Commit 147 (`5ba3502`):** First 3-model external audit remediation — multiline `Tuple`/`Array` trailing commas + comment-preserving `format_source`; custom `src_dir` & direct dir file discovery; `build_project_incremental_v2` preserving unchanged modules & custom package name in `package.json` + `./_taut_ui` export; sibling/nested `src_dir` sourcemap source-path rewriting (`"sourceRoot":""` preserved); `taut_lsp` FP7 freshness, custom `cache_dir`, UTF-16 `position.character`, `Content-Length: abc` resync, `workspaceFolders[0].uri`, cleaned `Core.*` completions; `tautc test` executing `TopDecl.Test`; `init` full preflight & `fmt --check`-clean templates; `manifest` `sourcemap = true` default, duplicate-key & leading-zero rejection; `tautc-phase5a-c147` (`71/71 PASS`, `8,004,547 B` / `7.63 MiB` libc-only).
@@ -18,7 +18,8 @@
 > - **Commit 159 (`9eca824`):** Zero-heuristic `paren_stripped` stack & token-stream `is_tok_in_sig_ret_type` — replaced `rparen_run_before_comma` with exact `paren_stripped: Vec<bool>` stack in `align_block_two_pointer` (plus `count_lparen_run` Bug A fix before `fi + 1`, `is_redundant_outer_lparen` Bug B fix before `sig_tok_eq`, and `expect_fails_rbrace`/`paren_stripped` priority above `sig_tok_eq`; verified `17/17` incl. 20-deep nested parens); replaced `"-> "` substring check with token-stream `is_tok_in_sig_ret_type` (immune to `"go -> next"`, `let g: fn(...) -> ... = pick(...)`, `fn(...) -> ... => id(...)`); added `KwUnreachable`/`Question` to `can_end_prev_clause` and stateful `skip_unspec_name` (`unspecified unspecified`); upgraded `fmt_commit158` & `C158Fmt.tt` to real multiline `{ x }` blocks; `tautc-phase5a-c159` (`71/71 PASS`, `8,054,179 B`, `+16 B` vs c158; `600/600` stress test: `totalFails=0`, `60/60` LSP parity).
 > - **Commit 160 (`e12fe33`):** Unanimous 3/3 convergence fix — added `is_lparen_delim_head` (`UpperIdent | Ident | KwFn | KwInvariant | RParen | RBracket`) guard in `is_redundant_outer_lparen` (fixes `Array(((Int), ...))`, `Box(((Bool), ...))`, `fn((((Int), (Int)), ...))`); changed `Eq`/`FatArrow` in `is_tok_in_sig_ret_type` from `return false` to `saw_arrow = false` (fixes `pub opaque type Mapper = fn(Int) -> Array(\n  Int, -- elements\n)` with zero regression on `let`/lambda/`"go -> next"`); removed unused `skip_unspec_name` in `has_top_level_contract`; `tautc-phase5a-c160` (`71/71 PASS`, `8,054,179 B`, `+0 B` vs c159; `600/600` stress test: `totalFails=0` across all 13 invariants, `60/60` LSP parity).
 > - **Commit 161 (`87ce92b`):** `has_cmt_on_fmt_tok` guard preventing comment reversal & merging on return-type closing `)` — precomputed `has_cmt_on_fmt_tok: Vec<bool>` and added `!has_cmt_on_fmt_tok[fi + 1u64]` to `only_added_rparen` (fixes `opaque type` & 0-param `fn` `Array(\n  Int, -- el\n  -- note\n)` order and `) -- mapper` no-merge); added `tok.kind != TokenKind.RParen` in `!rc.is_inline` and `!next_same_line_has_rparen_cmt` in `is_ret_arrow_line` (fixes multi-param `) -> Array(...)` triple/2-comment/nested-`Array` merging while preserving `idx: 182` and `) -> -- identity\n  Int`); removed unused `skip_foreign_arg` local in `has_top_level_contract`; `tautc-phase5a-c161` (`71/71 PASS`, `8,054,179 B`, `+0 B` vs c160; `18/18` targeted probes, `600/600` stress test: `totalFails=0` across all 15 invariants, `60/60` LSP parity).
-> - **Commit 162 (this commit):** Strict O(N) `ret_cmt_count` unification (`-15` net lines in `fmt.blood`, `-16 B` binary) — replaced `is_tok_in_sig_ret_type` and `tok_is_after_substr_on_line` with a single O(N) forward pass computing `in_sig_ret_tok: Vec<bool>` and `after_rparen_on_arrow_line: Vec<bool>`; replaced `has_cmt_on_fmt_tok` + O(N²) `next_same_line_has_rparen_cmt` with a single O(N) `ret_cmt_count: Vec<u32>` pass (`ret_cmt_count[line] == 1u32` required on `!rc.is_inline` `) ->`, `is_ret_arrow_line`, and `only_added_rparen`; dropped `tok.kind != RParen` restriction so lone own-line `-- elements` before `)` stays inline); updated `idx: 182` to assert non-merged monotonic order (`-- retid\n-- lc\n) -> fn(Int) -> Int fails E  -- ic\n`); `tautc-phase5a-c162` (`8,054,163 B`, `-16 B` vs c161; 16,384-elem commented tuple **`7.08 ms`** / median `9.66 ms` vs `105.75 ms` in c161; `1,000/1,000` stress test: `orderReversed=0`, `commentMerged=0`, `loneDrifted=0`, `60/60` LSP parity).
+> - **Commit 162 (`4aa84fc`):** Strict O(N) `ret_cmt_count` unification (`-15` net lines in `fmt.blood`, `-16 B` binary) — replaced `is_tok_in_sig_ret_type` and `tok_is_after_substr_on_line` with a single O(N) forward pass computing `in_sig_ret_tok: Vec<bool>` and `after_rparen_on_arrow_line: Vec<bool>`; replaced `has_cmt_on_fmt_tok` + O(N²) `next_same_line_has_rparen_cmt` with a single O(N) `ret_cmt_count: Vec<u32>` pass (`ret_cmt_count[line] == 1u32` required on `!rc.is_inline` `) ->`, `is_ret_arrow_line`, and `only_added_rparen`; dropped `tok.kind != RParen` restriction so lone own-line `-- elements` before `)` stays inline); updated `idx: 182` to assert non-merged monotonic order (`-- retid\n-- lc\n) -> fn(Int) -> Int fails E  -- ic\n`); `tautc-phase5a-c162` (`71/71 PASS`, `8,054,163 B`, `-16 B` vs c161; 16,384-elem commented tuple `7.08 ms` / median `9.66 ms` vs `105.75 ms` in c161; `1,000/1,000` stress test: `orderReversed=0`, `commentMerged=0`, `loneDrifted=0`, `60/60` LSP parity).
+> - **Commit 163 (this commit):** Universal O(N) `last_cmt_on_line` monotonicity & no-merge guard (`+0 B` binary) — populated `last_cmt_on_line: Vec<u64>` in the existing O(N) `comments` pre-pass and guarded inline placement with `|| last_cmt_on_line[al] != ci`, guaranteeing across EVERY formatted line (stripped parens, folded `uses {}`, `opaque type`, return types, body lines) that earlier comments lift cleanly in strict ascending source order and only the final comment on a line can sit inline; zero existing tests expected merged inline comments; `tautc-phase5a-c163` (`8,054,163 B`, `+0 B` vs c162; `384/384` exhaustive comment-slot matrices: `256/256` Opus folded `uses {}` + `64/64` Astra `fn` + `64/64` Astra `opaque type`; 16,384-elem tuple median `7.22 ms`; `1,000/1,000` stress test: `totalFails=0` across all 11 invariants, `60/60` LSP parity).
 > **Baseline:** `phase4-freeze` (`7aabe66`, Commit 145, unanimous 3/3 external APPROVE)
 > **Toolchain:** `blood 0.0.25 (store vintage #e480e909)` · `Z3 version 5.5.0 - 64 bit` · `darwin/arm64` · `bun 1.4.5` (JSC) · `node v26.15.1` (V8 `14.6.202.34-node.59`)
 > **Runner:** `bun run test:phase5a` (`package.json` → `compiler/tests/run_phase5a_gate.ts`, automatic temp binary & scratch cleanup)
@@ -32,15 +33,15 @@ Phase 5A completes Taut's v1.0 developer experience without altering runtime sem
 
 | Package / File | Lines | Responsibility |
 |---|---:|---|
-| `compiler/pkg/taut_syntax/src/fmt.blood` | 2,811 | Single-pass `item_buf` formatting (`fmt_attrs`, `fmt_field_inits`, `Tuple`, `Array`, `Call`; c152 single-line width preserved), universal `Fmt.ends_with_ml_str` guard (`fmt_flush_ml_guard`, incl. `Lambda`), O(N) `Map<str, i64>` multiset string + `parse_module` invariant (fallback to `src.to_owned()`), shared `skip_leading_attrs` helper, `in_fn_ty`-aware (`KwWhere`/foreign/`is_unspecified_clause` w/ `can_end_prev_clause` incl. `KwUnreachable`/`Question` & `skip_unspec_name`), nested `fmt_ret_type` parens inside `fmt_type` & `fmt_decl` (skipping `wrap_ret` when `where_bounds.len > 0`), `seen_arrow` + stateful `skip_foreign_arg` guarded `fc:<kw>` foreign clause keys, single-pass O(N) `in_sig_ret_tok` / `after_rparen_on_arrow_line` / `ret_cmt_count: Vec<u32>` return-type comment placement (zero merges/reversals, lone own-line `-- elements` inline, 16,384-elem tuple `7.08 ms`), defensive `last_matched_fi` fallback, clause/field-paired two-pointer comment alignment (`split_decl_blocks` + `align_block_two_pointer` with exact `paren_stripped: Vec<bool>` stack, `count_lparen_run`, `is_lparen_delim_head`-guarded `is_redundant_outer_lparen`, bidirectional reordered `uses`/`fails`, dropped `FnTy` `uses {}`/`fails {}`, `fmt` `,`-skip, and 1–2 token resync) |
-| `compiler/pkg/taut_syntax/src/syntax_tests.blood` | 1,410 | Single-pass 24-nested calls, `Box`/`{ f }`/`@doc` `\\\\` literals, decl-level `uses {} fails {}` & `test "empty eff" fails {} uses {}`, `foreign fn Ext.timeout`, `@doc({ label })` machine, `-> fn uses {}`, `>80`-char single-line width, Commits 155–162 (real multiline `{ x }` outer-comma fixtures, `unreachable` + `unspecified` / `unspecified unspecified`, 2-/3-deep `paren_stripped` & Bug A/B probes, `let`/`lambda`/`"go -> next"`, `opaque type Mapper` & `fn` & multi-param `) -> Array(...)` order/no-merge/nested/lone-`rparen`/`arrow_doc`/`idx: 182` monotonic order, `Array(((Int), ...))`, `Box(((Bool), ...))`, `fn((((Int), (Int)), ...))`), Opus R1–R3, alternating strings O(N), re-parse & 3x idempotency tests |
+| `compiler/pkg/taut_syntax/src/fmt.blood` | 2,816 | Single-pass `item_buf` formatting (`fmt_attrs`, `fmt_field_inits`, `Tuple`, `Array`, `Call`; c152 single-line width preserved), universal `Fmt.ends_with_ml_str` guard (`fmt_flush_ml_guard`, incl. `Lambda`), O(N) `Map<str, i64>` multiset string + `parse_module` invariant (fallback to `src.to_owned()`), shared `skip_leading_attrs` helper, `in_fn_ty`-aware (`KwWhere`/foreign/`is_unspecified_clause` w/ `can_end_prev_clause` incl. `KwUnreachable`/`Question` & `skip_unspec_name`), nested `fmt_ret_type` parens inside `fmt_type` & `fmt_decl` (skipping `wrap_ret` when `where_bounds.len > 0`), `seen_arrow` + stateful `skip_foreign_arg` guarded `fc:<kw>` foreign clause keys, single-pass O(N) `in_sig_ret_tok` / `after_rparen_on_arrow_line` / `ret_cmt_count: Vec<u32>` + universal `last_cmt_on_line: Vec<u64>` comment placement (mathematically zero same-line merges/reversals across the language, lone own-line `-- elements` inline, 16,384-elem tuple median `7.22 ms`), defensive `last_matched_fi` fallback, clause/field-paired two-pointer comment alignment (`split_decl_blocks` + `align_block_two_pointer` with exact `paren_stripped: Vec<bool>` stack, `count_lparen_run`, `is_lparen_delim_head`-guarded `is_redundant_outer_lparen`, bidirectional reordered `uses`/`fails`, dropped `FnTy` `uses {}`/`fails {}`, `fmt` `,`-skip, and 1–2 token resync) |
+| `compiler/pkg/taut_syntax/src/syntax_tests.blood` | 1,444 | Single-pass 24-nested calls, `Box`/`{ f }`/`@doc` `\\\\` literals, decl-level `uses {} fails {}` & `test "empty eff" fails {} uses {}`, `foreign fn Ext.timeout`, `@doc({ label })` machine, `-> fn uses {}`, `>80`-char single-line width, Commits 155–163 (real multiline `{ x }` outer-comma fixtures, `unreachable` + `unspecified` / `unspecified unspecified`, 2-/3-deep `paren_stripped` & Bug A/B probes, `let`/`lambda`/`"go -> next"`, `opaque type Mapper` & `fn` & multi-param `) -> Array(...)` order/no-merge/nested/lone-`rparen`/`arrow_doc`/`idx: 182` monotonic order, stripped-paren `-> (Int ...)` & folded `uses {}` across multi-param/0-param/`opaque type`, `Array(((Int), ...))`, `Box(((Bool), ...))`, `fn((((Int), (Int)), ...))`), Opus R1–R3, alternating strings O(N), re-parse & 3x idempotency tests |
 | `compiler/pkg/taut_core/src/module_graph.blood` | 268 | `collect_tt_files_in_src(root, src_dir)`, `collect_tt_files_direct(dir)`, and `normalize_rel_path` (POSIX `\` preserved) |
 | `compiler/pkg/taut_js/src/sourcemap.blood` | 352 | VLQ v3 sourcemap generator: `"sourceRoot":""`, `_internal` map `"file":"<Mod>.mjs"`, decl spans (`domain`/`opaque`/`fn`/`view`) |
 | `compiler/pkg/taut_js/src/emit_module.blood` | 2,487 | Threads `emit_sourcemap` through `build_js_files_only_ex_opt_sm(..., emit_sourcemap)` and prepends `../` on relative `_internal` source paths |
 | `compiler/pkg/taut_js/src/js_tests.blood` | 1,726 | Unit tests for sourcemap fields, decl spans, `_internal` paths, and `--no-sourcemap` omission |
 | `compiler/pkg/taut_cache/src/tmi.blood` | 322 | `TMI_VERSION = 4u32` binary format adding CRC32C-checked `compiler_version: str` (rejects v1/v2/v3 headers cleanly) |
 | `compiler/pkg/taut_cache/src/incremental.blood` | 2,707 | `build_project_incremental_v2(..., pkg_name, src_dir)`, stale `compiler_version` proof non-promotion guard, `'/'`-only POSIX path splitting, full URL percent-encoding (`%`, `\`, `#`, `?`, space) in Source Map v3 `sources`, `/bin/pwd -P` + `strip_macos_private`, JSON-escaped `pfx`/`eff_src`, `eff_src`+`rel_pfx` cache keying, `emit_package_json_bytes_ex(..., include_ui_runtime)` exporting `./_taut_ui`, `:sm=0` cache key isolation, `prune_stale_tautc_sourcemaps` |
-| `compiler/pkg/taut_cache/src/fingerprints.blood` | 950 | `COMPILER_CACHE_VERSION = "tautc-phase5a-c162"` |
+| `compiler/pkg/taut_cache/src/fingerprints.blood` | 950 | `COMPILER_CACHE_VERSION = "tautc-phase5a-c163"` |
 | `compiler/pkg/taut_cache/src/cache_tests.blood` | 686 | Cache version, `TMI_VERSION = 4` round-trip & v3 rejection, stale `compiler_version` non-promotion, `p%255Cq/sp%20ace%23x%3Fv` URL encoding, `:sm=0` isolation, `package.json` `"exports"`, handwritten map preservation, parent-relative `../sib` tests |
 | `compiler/pkg/taut_lsp/package.blood` | 12 | New workspace member package `taut_lsp` (matched by `workspace.blood` `members: ["pkg/*"]`) |
 | `compiler/pkg/taut_lsp/src/jsonrpc.blood` | 688 | Zero-dependency JSON-RPC 2.0 `Content-Length` stdio framing with resync recovery on malformed `Content-Length` headers |
@@ -54,7 +55,7 @@ Phase 5A completes Taut's v1.0 developer experience without altering runtime sem
 | `compiler/pkg/taut_driver/src/init_cli.blood` | 393 | `tautc init [<dir>] [--name <pkg>] [--template <core\|async\|ui>] [--force] [--json]`, full destination preflight, strict exit `2` on missing values / unknown `-*` flags, `init_json_escape`, 3 `fmt --check`-clean templates (`core` L3 ledger+`test`, `async` L1 server+`Scope`/`Ref`/`simulate`, `ui` L3 counter `machine`+`view`) |
 | `compiler/pkg/taut_driver/src/main.blood` | 1,704 | Wires `tautc lsp [--stdio]`, `tautc init`, file/dir `tautc fmt [--check\|--write]`, `taut.toml` defaults + `--no-*` overrides, post-manifest `--erase-proved-checks`, `src_dir` wiring across `check`/`test`/`run`/`query`/`audit`/`build`, exact raw-path `cache clean` (JSON-escaped output), `build_project_incremental_v2`, `--stdin --no-sourcemap` pruning & `--stdin --emit-pkg-json`, `tautc 1.0.0` |
 | `compiler/pkg/taut_driver/src/verify_cli.blood` | 1,254 | `load_tt_inputs_auto_src` (POSIX `\` preserved) loading each target's own `taut.toml` `src_dir` and `[verify]` defaults across `verify`, `lock`, `mutate-spec`, and `audit --diff --z3`; populates `TmiEntry.compiler_version` |
-| `compiler/tests/diff_phase5a.ts` | 2,151 | Dual-runtime Phase 5A suite §1–§4 (`341/341` Bun, `343/343` Node): VLQ v3 sourcemaps, partial incremental `package.json` + `./_taut_ui`, live `tautc lsp --stdio` + 3b–3e, all 3 `init` templates `fmt --check`-clean, UI `tautc test`, broken `core` `tautc test`, `cache clean` raw path identity + case-insensitive `.git`/system roots, `fmt` single-pass 24-nested + Commits 154–162 (`idx: 182` monotonic order, Astra/Opus/Neon `ret_cmt_count` cases, lone own-line `-- elements`, 16,384-elem commented tuple `< 30 ms`) + pre/post `tautc check` (CLI + LSP identical), `src_dir="assets\\"` end-to-end |
+| `compiler/tests/diff_phase5a.ts` | 2,252 | Dual-runtime Phase 5A suite §1–§4 (`348/348` Bun, `350/350` Node): VLQ v3 sourcemaps, partial incremental `package.json` + `./_taut_ui`, live `tautc lsp --stdio` + 3b–3e, all 3 `init` templates `fmt --check`-clean, UI `tautc test`, broken `core` `tautc test`, `cache clean` raw path identity + case-insensitive `.git`/system roots, `fmt` single-pass 24-nested + Commits 154–163 (incl. `last_cmt_on_line` stripped-paren `-> (Int ...)` & folded `uses {}` across multi-param/0-param/`opaque type`, 16,384-elem commented tuple `< 30 ms`) + pre/post `tautc check` (CLI + LSP identical), `src_dir="assets\\"` end-to-end |
 | `compiler/tests/run_phase5a_gate.ts` | 899 | Master 71-step Phase 5A exit-gate runner (`bun run test:phase5a`) |
 | `README.md` | 94 | Updated v1.0 quickstart (L3 `--verified --opt` vs L1 `--opt`, all 3 templates verified exit `0`) and measured metrics |
 
@@ -65,76 +66,76 @@ Phase 5A completes Taut's v1.0 developer experience without altering runtime sem
 | Gate | Command / Metric | Measured Result | Target | Status |
 |---|---|---|---|---|
 | Static check | `blood check --all-errors` | `ok: check` (`6 ms`) | 0 errors | PASS |
-| Unit tests | `blood test` | **`184/184 passed`** (`executed=45, cached=139, 0 fail/skip/refused`) | 100% pass | PASS |
-| ASan | `blood test --asan` | **`184/184 passed`** (`executed=184, 0 leaks/ASan issues`) | 0 ASan issues | PASS |
-| UBSan | `blood test --ubsan` | **`184/184 passed`** (`executed=184, 0 UB`) | 0 UB | PASS |
-| Release binary size | `blood build --release --opt 3 --lto thin taut_driver.main` | **`7.68 MiB`** (`8,054,163 B`, **`334,445 B` headroom**, `-16 B` vs c161) | `<= 8 MiB` (`8,388,608 B`) | PASS |
+| Unit tests | `blood test` | **`185/185 passed`** (`executed=45, cached=140, 0 fail/skip/refused`) | 100% pass | PASS |
+| ASan | `blood test --asan` | **`185/185 passed`** (`executed=185, 0 leaks/ASan issues`) | 0 ASan issues | PASS |
+| UBSan | `blood test --ubsan` | **`185/185 passed`** (`executed=185, 0 UB`) | 0 UB | PASS |
+| Release binary size | `blood build --release --opt 3 --lto thin taut_driver.main` | **`7.68 MiB`** (`8,054,163 B`, **`334,445 B` headroom**, `+0 B` vs c162) | `<= 8 MiB` (`8,388,608 B`) | PASS |
 | Dynamic linkage | `otool -L` | `/usr/lib/libSystem.B.dylib` (libc-only=`true`) | libc-only | PASS |
-| Build time / RSS (cached incremental Blood build) | `run_phase5a_gate.ts` release build | **`585 ms`** (`584.7 ms`), **`peakRSS = 354.6 MiB`** (`371,818,496 B`) | measured | PASS |
+| Build time / RSS (cached incremental Blood build) | `run_phase5a_gate.ts` release build | **`893 ms`** (`893.1 ms`), **`peakRSS = 356.1 MiB`** (`373,374,976 B`) | measured | PASS |
 | Non-UI sync UI/RPC cost | `SyncOnly` | **`0 B`** (`syncLeak = false`) | `0 B` | PASS |
 | Async-only UI/RPC cost | `AsyncOnly` (`uses { Async }`, no UI/RPC) | **`0 B`** (`asyncHasAsync = true`, `asyncLeakUiRpc = false`) | `0 B` | PASS |
 | `_taut_ui.mjs` size | `gzip -9` | **`9,251 B` raw / `4,666 B` gz** | `<= 4,736 B` gz | PASS |
 | `_taut_rpc.mjs` size | `gzip -9` | **`2,689 B` raw / `1,348 B` gz** | `<= 1,536 B` gz | PASS |
 | `_taut_async.mjs` / `_taut_sim.mjs` | `gzip -9` | **`2,523 B` / `4,257 B` gz** (`6,780 B` combined) | `<= 7,168 B` gz | PASS |
 | Zombie Z3 check | PID-scoped descendant check (`ps -eo pid,ppid,comm`) | **`0` zombie processes** | `0` | PASS |
-| Bun baseline bench (`JSC`) | `bench_js_v1.ts` (6/6, default mode) | **`peak = 1.88x`** (`ledger(f):1.16x inventory(f):1.32x invoice(f):1.16x ledger(i):1.88x inventory(i):1.18x invoice(i):1.09x`) | `<= 2.00x` | PASS |
-| Node baseline bench (`V8`) | `bench_js_v1.ts` (6/6, default mode) | **`peak = 1.81x`** (`ledger(f):1.28x inventory(f):1.40x invoice(f):1.26x ledger(i):1.44x inventory(i):1.81x invoice(i):1.35x`) | `<= 2.00x` | PASS |
+| Bun baseline bench (`JSC`) | `bench_js_v1.ts` (6/6, default mode) | **`peak = 1.82x`** (`ledger(f):1.16x inventory(f):1.31x invoice(f):1.17x ledger(i):1.82x inventory(i):1.20x invoice(i):1.00x`) | `<= 2.00x` | PASS |
+| Node baseline bench (`V8`) | `bench_js_v1.ts` (6/6, default mode) | **`peak = 1.83x`** (`ledger(f):1.27x inventory(f):1.38x invoice(f):1.25x ledger(i):1.44x inventory(i):1.83x invoice(i):1.36x`) | `<= 2.00x` | PASS |
 
 ---
 
 ## 3. Phase 4 Optimization Benchmarks (Re-Verified in Gate `71/71`)
 
-### 3.1 Bun `1.4.5` (JSC) — Peak `Opt/Hand = 1.328x`, `markers = 2` (stretch `<= 1.50x`: YES)
+### 3.1 Bun `1.4.5` (JSC) — Peak `Opt/Hand = 1.381x`, `markers = 2` (stretch `<= 1.50x`: YES)
 
 | Workload | Default | `--verified --opt` | Hand JS | Speedup (`Def/Opt`) | `Opt/Hand` | Status |
 |---|---:|---:|---:|---:|---:|---|
-| `ledger.transfer (facade)` | `312.5 ns` | `299.9 ns` | `268.1 ns` | `1.042x` | **`1.119x`** | PASS |
-| `inventory.reserve (facade)` | `33.0 ns` | `33.2 ns` | `25.0 ns` | `0.993x` | **`1.328x`** | PASS |
-| `invoice.50 items (facade)` | `1,774.3 ns` | `1,762.0 ns` | `1,534.7 ns` | `1.007x` | **`1.148x`** | PASS |
-| `ledger (internal fast path)` | `12.5 ns` | `6.5 ns` | `6.5 ns` | **`1.935x`** | **`0.996x`** | PASS |
-| `inventory (internal fast path)` | `3.5 ns` | `3.0 ns` | `3.1 ns` | **`1.165x`** | **`0.974x`** | PASS |
-| `invoice.50 (internal fast path)` | `52.3 ns` | `41.2 ns` | `52.3 ns` | **`1.269x`** | **`0.789x`** | PASS |
+| `ledger.transfer (facade)` | `327.9 ns` | `313.5 ns` | `280.1 ns` | `1.046x` | **`1.119x`** | PASS |
+| `inventory.reserve (facade)` | `34.3 ns` | `35.5 ns` | `25.7 ns` | `0.967x` | **`1.381x`** | PASS |
+| `invoice.50 items (facade)` | `1,869.5 ns` | `1,839.6 ns` | `1,614.0 ns` | `1.016x` | **`1.140x`** | PASS |
+| `ledger (internal fast path)` | `13.5 ns` | `7.1 ns` | `7.1 ns` | **`1.897x`** | **`1.001x`** | PASS |
+| `inventory (internal fast path)` | `3.9 ns` | `3.3 ns` | `3.3 ns` | **`1.170x`** | **`0.988x`** | PASS |
+| `invoice.50 (internal fast path)` | `54.4 ns` | `38.1 ns` | `47.9 ns` | **`1.428x`** | **`0.796x`** | PASS |
 
 | Fusion Workload | Unfused | Fused (`--opt`) | Hand JS | `Opt/Def` Ratio | Speedup (`Def/Opt`) | `Opt/Hand` | Status |
 |---|---:|---:|---:|---:|---:|---:|---|
-| `map \|> count_by (1k internal, fused)` | `19,318.4 ns` | `763.3 ns` | `817.6 ns` | `0.040x` | **`25.3x` faster** | **`0.934x`** | PASS |
-| `map \|> all (1k internal, fused)` | `14,951.5 ns` | `719.8 ns` | `567.4 ns` | `0.048x` | **`20.8x` faster** | **`1.269x`** | PASS |
+| `map \|> count_by (1k internal, fused)` | `21,075.8 ns` | `732.7 ns` | `665.6 ns` | `0.035x` | **`28.8x` faster** | **`1.101x`** | PASS |
+| `map \|> all (1k internal, fused)` | `16,016.5 ns` | `643.4 ns` | `622.6 ns` | `0.040x` | **`24.9x` faster** | **`1.033x`** | PASS |
 
-### 3.2 Node `v26.15.1` (V8 `14.6.202.34-node.59`) — Peak `Opt/Hand = 1.379x`, `markers = 2` (stretch `<= 1.50x`: YES)
+### 3.2 Node `v26.15.1` (V8 `14.6.202.34-node.59`) — Peak `Opt/Hand = 1.361x`, `markers = 2` (stretch `<= 1.50x`: YES)
 
 | Workload | Default | `--verified --opt` | Hand JS | Speedup (`Def/Opt`) | `Opt/Hand` | Status |
 |---|---:|---:|---:|---:|---:|---|
-| `ledger.transfer (facade)` | `269.5 ns` | `246.0 ns` | `213.0 ns` | `1.096x` | **`1.155x`** | PASS |
-| `inventory.reserve (facade)` | `77.9 ns` | `74.5 ns` | `54.0 ns` | `1.046x` | **`1.379x`** | PASS |
-| `invoice.50 items (facade)` | `3,000.3 ns` | `2,980.6 ns` | `2,383.1 ns` | `1.007x` | **`1.251x`** | PASS |
-| `ledger (internal fast path)` | `12.3 ns` | `2.8 ns` | `9.0 ns` | **`4.436x`** | **`0.307x`** | PASS |
-| `inventory (internal fast path)` | `4.3 ns` | `2.8 ns` | `2.9 ns` | **`1.530x`** | **`0.951x`** | PASS |
-| `invoice.50 (internal fast path)` | `57.8 ns` | `31.5 ns` | `45.5 ns` | **`1.835x`** | **`0.692x`** | PASS |
+| `ledger.transfer (facade)` | `277.6 ns` | `251.5 ns` | `218.2 ns` | `1.104x` | **`1.152x`** | PASS |
+| `inventory.reserve (facade)` | `79.0 ns` | `77.0 ns` | `56.6 ns` | `1.025x` | **`1.361x`** | PASS |
+| `invoice.50 items (facade)` | `3,101.5 ns` | `3,034.3 ns` | `2,458.5 ns` | `1.022x` | **`1.234x`** | PASS |
+| `ledger (internal fast path)` | `12.6 ns` | `2.8 ns` | `9.2 ns` | **`4.489x`** | **`0.305x`** | PASS |
+| `inventory (internal fast path)` | `4.4 ns` | `2.9 ns` | `3.0 ns` | **`1.534x`** | **`0.941x`** | PASS |
+| `invoice.50 (internal fast path)` | `58.7 ns` | `31.5 ns` | `46.8 ns` | **`1.863x`** | **`0.673x`** | PASS |
 
 | Fusion Workload | Unfused | Fused (`--opt`) | Hand JS | `Opt/Def` Ratio | Speedup (`Def/Opt`) | `Opt/Hand` | Status |
 |---|---:|---:|---:|---:|---:|---:|---|
-| `map \|> count_by (1k internal, fused)` | `3,822.5 ns` | `554.4 ns` | `547.1 ns` | `0.145x` | **`6.9x` faster** | **`1.013x`** | PASS |
-| `map \|> all (1k internal, fused)` | `3,532.7 ns` | `509.7 ns` | `491.6 ns` | `0.144x` | **`6.9x` faster** | **`1.037x`** | PASS |
+| `map \|> count_by (1k internal, fused)` | `3,862.0 ns` | `563.0 ns` | `568.8 ns` | `0.146x` | **`6.9x` faster** | **`0.990x`** | PASS |
+| `map \|> all (1k internal, fused)` | `3,693.5 ns` | `526.2 ns` | `520.4 ns` | `0.142x` | **`7.0x` faster** | **`1.011x`** | PASS |
 
 ---
 
-## 4. Master Phase 5A Exit Gate (`bun run test:phase5a` — `71/71` Steps, `322.8 s`)
+## 4. Master Phase 5A Exit Gate (`bun run test:phase5a` — `71/71` Steps, `381.8 s`)
 
 ### 4.1 Phase 5A Steps (`3/3` PASS)
 
 | Step | Runtime / Check | Measured Result | Elapsed | Status |
 |---|---|---|---:|---|
-| `bun: diff_phase5a.ts` | Bun `1.4.5` (JSC) | `PASS diff_phase5a (bun): 341/341 checks, zombieZ3=0` | `973 ms` | PASS |
-| `node: diff_phase5a.ts` | Node `v26.15.1` (V8) | `PASS diff_phase5a (node): 343/343 checks, zombieZ3=0` | `1,127 ms` | PASS |
-| `zero zombie z3 processes` | PID-scoped runner tree | `0 zombie z3 processes (runner PID tree)` | `20 ms` | PASS |
+| `bun: diff_phase5a.ts` | Bun `1.4.5` (JSC) | `PASS diff_phase5a (bun): 348/348 checks, zombieZ3=0` | `1,051 ms` | PASS |
+| `node: diff_phase5a.ts` | Node `v26.15.1` (V8) | `PASS diff_phase5a (node): 350/350 checks, zombieZ3=0` | `1,176 ms` | PASS |
+| `zero zombie z3 processes` | PID-scoped runner tree | `0 zombie z3 processes (runner PID tree)` | `19 ms` | PASS |
 
 ### 4.2 Regression Steps (`68/68` PASS)
 
-- **Phase 4 (`4/4` PASS):** `diff_phase4.ts` (`574/574` Bun `1,010 ms`, `580/580` Node `1,407 ms`, `0` V8 deopts, `zombieZ3=0`), `bench_phase4.ts` (`peak Opt/Hand`: Bun `1.328x` `61,152 ms`, Node `1.379x` `36,641 ms`, `markers = 2`).
-- **Phase 3B (`5/5` PASS):** `diff_phase3b.ts` **`558/558`** (Bun `1,519 ms` & Node `1,602 ms`, `zombieZ3=0`), `checkout_ui` (`L3 = 3/3 Proved`, `witnesses = 4`, `lowered = 1`, `57 ms`), `shadcn_wrappers` (`10` wrappers, max `18 LOC`, `build = true`, `tsc = OK`, `13 .d.mts`, `338 ms`), `ui/rpc` runtime sizes (`sync = 0 B`, `asyncOnly = 0 B`, `ui = 4,666 B gz`, `rpc = 1,348 B gz`, `9 ms`).
-- **Phase 3A (`6/6` PASS):** `diff_phase3a.ts` **`417/417`** (Bun `1,029 ms` & Node `1,218 ms`, `zombieZ3=0`), async/sim runtime sizes (`syncAsync = 0 B`, `async = 2,523 B gz`, `sim = 4,257 B gz`, `total = 6,780 B / 7,168 B gz`, `5 ms`), `order_service.tt` L3 `verify --ci` (`reserve_cas = Proved`, `order_total = Proved`, `41 ms`), `sim_races.tt` `--sim --dpor --shrink` (Bun `54 ms` & Node `80 ms`, `bug=false(sw=3), cas_fixed=true`).
-- **Phase 2 (`8/8` PASS):** `diff_verify.ts` PASS (Bun `6,757 ms` & Node `6,911 ms`), `diff_machine.ts` PASS (`tscStrict = OK`, Bun `1,682 ms` & Node `1,752 ms`), all 4 L3 cores `build --js --verified --ci` PASS (`ledger` `70 ms`, `inventory` `60 ms`, `invoice` `152 ms`, `checkout_machine` `106 ms`).
-- **Phase 1 (`45/45` PASS, dual-runtime Bun & Node):** `blood check --all-errors` (`6 ms`), `blood test` (`184/184`, `10,504 ms`), `blood test --asan` (`184/184`, `11,550 ms`), `blood test --ubsan` (`184/184`, `6,564 ms`), release build (`7.68 MiB` libc-only, `585 ms`, `peakRSS = 354.6 MiB` cached incremental), `diff_numerics` (`5,245`), `diff_syntax`, `diff_resolve` (`26`), `diff_typecheck_decls` (`42`), `diff_typecheck` (`918`), `diff_corpus` (`multimod 52`, `0` mismatches), `diff_opus_probes` (`555/565`, `10` allow), `diff_l1_trust` (`59`), `diff_eval` (`818`), `diff_js_core` (`52`), `diff_js_boundary` (`20`), `diff_gate2_probes` (`1,328`), `diff_matrix` (`2,506`), `fuzz_typecheck` (`--seed 4174196` `12,000` mut -> `24,500` ×2 + seeds `860001` `24,092` & `5550123` `24,374`, `0` uns/`0` fr/`0` cr), `fuzz_codegen` (`--seed 42 --programs 500`: `500` tested, `0` disc; `--no-specs --seed 42 --programs 500`: `447` tested, `0` disc), `diff_cache` (`26` tests, warm `2 ms`, body `3 ms`), `diff_audit_cli` (`15`), and `bench_js_v1.ts` (`12/12 <= 2.00x`, Bun `1.88x` / Node `1.81x`).
+- **Phase 4 (`4/4` PASS):** `diff_phase4.ts` (`574/574` Bun `1,118 ms`, `580/580` Node `1,567 ms`, `0` V8 deopts, `zombieZ3=0`), `bench_phase4.ts` (`peak Opt/Hand`: Bun `1.381x` `64,973 ms`, Node `1.361x` `37,505 ms`, `markers = 2`).
+- **Phase 3B (`5/5` PASS):** `diff_phase3b.ts` **`558/558`** (Bun `1,659 ms` & Node `1,723 ms`, `zombieZ3=0`), `checkout_ui` (`L3 = 3/3 Proved`, `witnesses = 4`, `lowered = 1`, `62 ms`), `shadcn_wrappers` (`10` wrappers, max `18 LOC`, `build = true`, `tsc = OK`, `13 .d.mts`, `374 ms`), `ui/rpc` runtime sizes (`sync = 0 B`, `asyncOnly = 0 B`, `ui = 4,666 B gz`, `rpc = 1,348 B gz`, `10 ms`).
+- **Phase 3A (`6/6` PASS):** `diff_phase3a.ts` **`417/417`** (Bun `1,082 ms` & Node `1,241 ms`, `zombieZ3=0`), async/sim runtime sizes (`syncAsync = 0 B`, `async = 2,523 B gz`, `sim = 4,257 B gz`, `total = 6,780 B / 7,168 B gz`, `6 ms`), `order_service.tt` L3 `verify --ci` (`reserve_cas = Proved`, `order_total = Proved`, `48 ms`), `sim_races.tt` `--sim --dpor --shrink` (Bun `53 ms` & Node `81 ms`, `bug=false(sw=3), cas_fixed=true`).
+- **Phase 2 (`8/8` PASS):** `diff_verify.ts` PASS (Bun `7,848 ms` & Node `7,848 ms`), `diff_machine.ts` PASS (`tscStrict = OK`, Bun `1,804 ms` & Node `1,871 ms`), all 4 L3 cores `build --js --verified --ci` PASS (`ledger` `69 ms`, `inventory` `65 ms`, `invoice` `168 ms`, `checkout_machine` `111 ms`).
+- **Phase 1 (`45/45` PASS, dual-runtime Bun & Node):** `blood check --all-errors` (`13 ms`), `blood test` (`185/185`, `11,355 ms`), `blood test --asan` (`185/185`, `12,689 ms`), `blood test --ubsan` (`185/185`, `7,368 ms`), release build (`7.68 MiB` libc-only, `893 ms`, `peakRSS = 356.1 MiB` cached incremental), `diff_numerics` (`5,245`), `diff_syntax`, `diff_resolve` (`26`), `diff_typecheck_decls` (`42`), `diff_typecheck` (`918`), `diff_corpus` (`multimod 52`, `0` mismatches), `diff_opus_probes` (`555/565`, `10` allow), `diff_l1_trust` (`59`), `diff_eval` (`818`), `diff_js_core` (`52`), `diff_js_boundary` (`20`), `diff_gate2_probes` (`1,328`), `diff_matrix` (`2,506`), `fuzz_typecheck` (`--seed 4174196` `12,000` mut -> `24,500` ×2 + seeds `860001` `24,092` & `5550123` `24,374`, `0` uns/`0` fr/`0` cr), `fuzz_codegen` (`--seed 42 --programs 500`: `500` tested, `0` disc; `--no-specs --seed 42 --programs 500`: `447` tested, `0` disc), `diff_cache` (`26` tests, warm `3 ms`, body `5 ms`), `diff_audit_cli` (`15`), and `bench_js_v1.ts` (`12/12 <= 2.00x`, Bun `1.82x` / Node `1.83x`).
 
 ---
 

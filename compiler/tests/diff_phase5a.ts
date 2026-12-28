@@ -2132,6 +2132,107 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       const bigTupMs = performance.now() - tb0;
       check(bigTupRes.status === 0 && bigTupMs < 30, `§4 c162 16,384-elem commented tuple took ${bigTupMs.toFixed(1)} ms (status=${bigTupRes.status})`);
 
+      // Commit 163: universal O(N) `last_cmt_on_line` monotonicity & no-merge guard (Astra stripped-paren + Opus folded `uses {}` on multi-param/0-param `fn` & `opaque type`)
+      const c163Src = [
+        `module C163Fmt`,
+        `level L1`,
+        `realm server`,
+        `pub error E = | Bad`,
+        `pub fn af(x: Int) -> (Int -- first`,
+        `  -- second`,
+        `) = x`,
+        `pub opaque type O = fn(Int) -> (Int -- ofirst`,
+        `  -- osecond`,
+        `)`,
+        `pub opaque type O2 = fn(Int) -> (Int -- o2first`,
+        `) -- o2second`,
+        `pub fn f(`,
+        `  x: Int,`,
+        `) -> fn(Int) -> Int`,
+        `  fails E -- may fail`,
+        `  -- pure otherwise`,
+        `  uses {}`,
+        `= fn(y) => y`,
+        `pub fn g_fold(`,
+        `  x: Int,`,
+        `) -> fn(Int) -> Int`,
+        `  fails E -- c0`,
+        `  uses {} -- c1`,
+        `= fn(y) => y`,
+        `pub fn g0() -> fn(Int) -> Int`,
+        `  fails E -- z0`,
+        `  -- z1`,
+        `  uses {}`,
+        `= fn(y) => y`,
+        `pub fn g0e() -> fn(Int) -> Int`,
+        `  fails E -- ze0`,
+        `  uses {} -- ze1`,
+        `= fn(y) => y`,
+        `pub opaque type OFn = fn(Int) -> Int`,
+        `  fails E -- op0`,
+        `  -- op1`,
+        `  uses {}`,
+        `pub opaque type OFnE = fn(Int) -> Int`,
+        `  fails E -- ope0`,
+        `  uses {} -- ope1`,
+        ``,
+      ].join("\n");
+      const c163f1 = runBin(bin, ["fmt"], { input: c163Src });
+      const c163f2 = runBin(bin, ["fmt"], { input: c163f1.stdout });
+      check(c163f1.status === 0 && c163f2.status === 0 && c163f1.stdout === c163f2.stdout, `§4 c163 fmt failed or not idempotent:\n${c163f1.stderr}\n${c163f1.stdout}`);
+      const c163Out = c163f1.stdout;
+      check(
+        c163Out.includes("  x: Int,\n-- first\n-- second\n) -> Int\n") &&
+          !c163Out.includes("-- first  -- second") &&
+          c163Out.includes("-- ofirst\n-- osecond\npub opaque type O = fn(Int) -> Int\n") &&
+          !c163Out.includes("-- ofirst  -- osecond") &&
+          c163Out.includes("-- o2first\npub opaque type O2 = fn(Int) -> Int  -- o2second\n") &&
+          !c163Out.includes("-- o2first  -- o2second") &&
+          c163Out.includes("-- may fail\n-- pure otherwise\n) -> fn(Int) -> Int fails E\n") &&
+          !c163Out.includes("-- may fail  -- pure otherwise") &&
+          c163Out.includes("-- c0\n) -> fn(Int) -> Int fails E  -- c1\n") &&
+          !c163Out.includes("-- c0  -- c1") &&
+          c163Out.includes("-- z0\n-- z1\npub fn g0() -> fn(Int) -> Int fails E\n") &&
+          !c163Out.includes("-- z0  -- z1") &&
+          c163Out.includes("-- ze0\npub fn g0e() -> fn(Int) -> Int fails E  -- ze1\n") &&
+          !c163Out.includes("-- ze0  -- ze1") &&
+          c163Out.includes("-- op0\n-- op1\npub opaque type OFn = fn(Int) -> Int fails E\n") &&
+          !c163Out.includes("-- op0  -- op1") &&
+          c163Out.includes("-- ope0\npub opaque type OFnE = fn(Int) -> Int fails E  -- ope1\n") &&
+          !c163Out.includes("-- ope0  -- ope1"),
+        `§4 c163 last_cmt_on_line ordering/no-merge drifted:\n${c163Out}`,
+      );
+
+      const c163Dir = join(tmp, "c163_proj");
+      writeProjFile(c163Dir, "src/C163Fmt.tt", c163Src);
+      const c163Pre = runBin(bin, ["check", c163Dir]);
+      check(c163Pre.status === 0, `§4 c163 pre-fmt tautc check failed:\n${c163Pre.stderr}\n${c163Pre.stdout}`);
+      check(runBin(bin, ["fmt", "--write", join(c163Dir, "src/C163Fmt.tt")]).status === 0, `§4 c163 fmt --write failed`);
+      const c163Post = runBin(bin, ["check", c163Dir]);
+      check(c163Post.status === 0, `§4 c163 post-fmt tautc check failed:\n${c163Post.stderr}\n${c163Post.stdout}`);
+      check(runBin(bin, ["fmt", "--check", join(c163Dir, "src/C163Fmt.tt")]).status === 0, `§4 c163 fmt --check after write must pass`);
+
+      const c163LspDir = join(tmp, "c163_lsp");
+      writeProjFile(c163LspDir, "src/C163Fmt.tt", c163Src);
+      const c163Lsp = new LspClient(bin, ["--stdio"]);
+      try {
+        await c163Lsp.request("initialize", { processId: process.pid, rootUri: pathToFileURL(c163LspDir).href, capabilities: {} });
+        c163Lsp.notify("initialized", {});
+        const c163Uri = pathToFileURL(join(c163LspDir, "src/C163Fmt.tt")).href;
+        c163Lsp.notify("textDocument/didOpen", { textDocument: { uri: c163Uri, languageId: "taut", version: 1, text: c163Src } });
+        await c163Lsp.waitForNotification("textDocument/publishDiagnostics");
+        const c163FmtResp = await c163Lsp.request("textDocument/formatting", {
+          textDocument: { uri: c163Uri },
+          options: { tabSize: 2, insertSpaces: true },
+        });
+        check(Array.isArray(c163FmtResp.result) && c163FmtResp.result[0]?.newText === c163Out, `§4 c163 LSP formatting diverged from CLI fmt`);
+        await c163Lsp.request("shutdown", null);
+        c163Lsp.notify("exit", null);
+        await c163Lsp.waitForExit();
+      } finally {
+        c163Lsp.kill();
+      }
+
       console.log(`  [§4] tautc init (3 templates), taut.toml defaults/overrides, fmt & --version: OK`);
     }
 
