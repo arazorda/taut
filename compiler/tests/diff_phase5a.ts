@@ -1532,6 +1532,111 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         c157Lsp.kill();
       }
 
+      // Commit 158: `can_end_prev_clause` in `is_unspecified_clause`, `rparen_run_before_comma`, `"-> "`-scoped `only_added_rparen`, arrow-adjacent `) ->` guard (CLI + LSP + `tautc check`)
+      const c158Src = [
+        `module C158Fmt`,
+        `level L1`,
+        `realm server`,
+        `pub struct Out { ok: Bool, extra: Int }`,
+        `pub fn u1(unspecified: Bool) -> Out`,
+        `  ensures unspecified -- post1`,
+        `  requires true -- pre1`,
+        `  unspecified extra -- sep_c`,
+        `= Out { ok: unspecified, extra: 1 }`,
+        `pub fn u2(n: Int, unspecified: Bool) -> Out`,
+        `  requires n > 0 || unspecified`,
+        `  uses {}`,
+        `  unspecified extra -- extra is free`,
+        `= Out { ok: unspecified, extra: 2 }`,
+        `pub fn u3(unspecified: Bool) -> Out`,
+        `  requires unspecified -- pre3`,
+        `  unspecified extra -- unspec3`,
+        `  ensures true -- post3`,
+        `= Out { ok: unspecified, extra: 3 }`,
+        `pub struct B { a: { x: Int }, b: Int }`,
+        `pub fn arr(x: Int) -> Array(Array({ x: Int })) = [`,
+        `  [{ x: x }], -- first`,
+        `  [{ x: x }], -- second`,
+        `]`,
+        `pub fn pair(r: B, t: ({ x: Int }, Int)) -> Int = 0`,
+        `pub fn call_it(x: Int) -> Int = pair(`,
+        `  r: B { a: { x: x }, b: x }, -- first struct`,
+        `  t: ({ x: x }, x), -- first tuple`,
+        `)`,
+        `pub fn mt(x: Int) -> ({ x: Int }, Int) = match x {`,
+        `  0 => ({ x: x }, x), -- zero arm`,
+        `  _ => ({ x: x }, x),`,
+        `}`,
+        `pub fn dp(`,
+        `  a: Int,`,
+        `  b: (fn(Int) -> (fn(Int) -> Int)), -- about b`,
+        `) -> Int = a`,
+        `pub fn ra() -> Array(`,
+        `  Int, -- elements`,
+        `) = []`,
+        `pub fn aa(x: Int, y: Int) -> -- identity`,
+        `  Int`,
+        `= x`,
+        ``,
+      ].join("\n");
+      const c158f1 = runBin(bin, ["fmt"], { input: c158Src });
+      const c158f2 = runBin(bin, ["fmt"], { input: c158f1.stdout });
+      check(c158f1.status === 0 && c158f2.status === 0 && c158f1.stdout === c158f2.stdout, `§4 c158 fmt failed or not idempotent:\n${c158f1.stderr}\n${c158f1.stdout}`);
+      const c158Out = c158f1.stdout;
+      check(
+        c158Out.includes("requires true  -- pre1") &&
+          c158Out.includes("ensures unspecified  -- post1") &&
+          c158Out.includes("unspecified extra  -- sep_c") &&
+          c158Out.includes("unspecified extra  -- extra is free") &&
+          c158Out.includes("requires unspecified  -- pre3") &&
+          c158Out.includes("unspecified extra  -- unspec3") &&
+          c158Out.includes("ensures true  -- post3"),
+        `§4 c158 mixed unspecified comments drifted:\n${c158Out}`,
+      );
+      check(
+        c158Out.includes("-- first\n") &&
+          c158Out.includes("-- second\n") &&
+          c158Out.includes("-- first struct\n") &&
+          c158Out.includes("-- first tuple\n") &&
+          c158Out.includes("-- zero arm\n") &&
+          c158Out.includes("b: fn(Int) -> fn(Int) -> Int,  -- about b"),
+        `§4 c158 nested comma / double-paren comments drifted:\n${c158Out}`,
+      );
+      check(c158Out.includes("-> Array(Int)  -- elements"), `§4 c158 return-type Array elements comment drifted:\n${c158Out}`);
+      const c158AaPos = c158Out.indexOf("pub fn aa(");
+      check(c158Out.indexOf("-- identity") > c158Out.indexOf(") ->", c158AaPos), `§4 c158 arrow-adjacent comment lifted into params:\n${c158Out}`);
+
+      // Verify `tautc check` passes before and after fmt on the entire C158Fmt module
+      const c158Dir = join(tmp, "c158_proj");
+      writeProjFile(c158Dir, "src/C158Fmt.tt", c158Src);
+      const c158Pre = runBin(bin, ["check", c158Dir]);
+      check(c158Pre.status === 0, `§4 c158 pre-fmt tautc check failed:\n${c158Pre.stderr}\n${c158Pre.stdout}`);
+      check(runBin(bin, ["fmt", "--write", join(c158Dir, "src/C158Fmt.tt")]).status === 0, `§4 c158 fmt --write failed`);
+      const c158Post = runBin(bin, ["check", c158Dir]);
+      check(c158Post.status === 0, `§4 c158 post-fmt tautc check failed:\n${c158Post.stderr}\n${c158Post.stdout}`);
+      check(runBin(bin, ["fmt", "--check", join(c158Dir, "src/C158Fmt.tt")]).status === 0, `§4 c158 fmt --check after write must pass`);
+
+      const c158LspDir = join(tmp, "c158_lsp");
+      writeProjFile(c158LspDir, "src/C158Fmt.tt", c158Src);
+      const c158Lsp = new LspClient(bin, ["--stdio"]);
+      try {
+        await c158Lsp.request("initialize", { processId: process.pid, rootUri: pathToFileURL(c158LspDir).href, capabilities: {} });
+        c158Lsp.notify("initialized", {});
+        const c158Uri = pathToFileURL(join(c158LspDir, "src/C158Fmt.tt")).href;
+        c158Lsp.notify("textDocument/didOpen", { textDocument: { uri: c158Uri, languageId: "taut", version: 1, text: c158Src } });
+        await c158Lsp.waitForNotification("textDocument/publishDiagnostics");
+        const c158FmtResp = await c158Lsp.request("textDocument/formatting", {
+          textDocument: { uri: c158Uri },
+          options: { tabSize: 2, insertSpaces: true },
+        });
+        check(Array.isArray(c158FmtResp.result) && c158FmtResp.result[0]?.newText === c158Out, `§4 c158 LSP formatting diverged from CLI fmt`);
+        await c158Lsp.request("shutdown", null);
+        c158Lsp.notify("exit", null);
+        await c158Lsp.waitForExit();
+      } finally {
+        c158Lsp.kill();
+      }
+
       console.log(`  [§4] tautc init (3 templates), taut.toml defaults/overrides, fmt & --version: OK`);
     }
 
