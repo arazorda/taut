@@ -334,6 +334,36 @@ simulate "sim_on_exit_ok_and_fail_parity" uses { Async } = {
       }, { seed: 1, maxSchedules: 4 });
       check(!simFinDef.ok, `Sim finalizer defect on Ok must escalate to failure: ${JSON.stringify(simFinDef)}`);
 
+      // Prod == Sim parity: spawned child throws unhandled Defect AND Scope.on_exit also throws ->
+      // primary child Defect is preserved with `on_exit_boom` attached in `.suppressed`!
+      const childAndOnExitScenario = async (ctx: any) => {
+        return await ctx.withScope(async (sc: any) => {
+          sc.onExit(() => { throw new Error("on_exit_boom"); });
+          sc.spawn(async (cc: any) => {
+            await cc.sleep(5);
+            throw new Error("child_boom");
+          });
+          return 42;
+        });
+      };
+      let prodChildErr: any = null;
+      try {
+        await rtAsync.runAsync(childAndOnExitScenario);
+      } catch (e) {
+        prodChildErr = e;
+      }
+      const simChildRes = await rtSim.runSimulation(childAndOnExitScenario, { seed: 1, maxSchedules: 4 });
+      const prodSup = prodChildErr?.suppressed?.map((e: any) => e?.message);
+      const simSup = simChildRes?.error?.suppressed?.map((e: any) => e?.message);
+      check(
+        prodChildErr?.message === "child_boom" && JSON.stringify(prodSup) === JSON.stringify(["on_exit_boom"]),
+        `Prod child+onExit defect mismatch: msg=${prodChildErr?.message} suppressed=${JSON.stringify(prodSup)}`,
+      );
+      check(
+        !simChildRes.ok && simChildRes.error?.message === "child_boom" && JSON.stringify(simSup) === JSON.stringify(["on_exit_boom"]),
+        `Sim child+onExit defect must match Prod (.suppressed=['on_exit_boom']): msg=${simChildRes.error?.message} suppressed=${JSON.stringify(simSup)}`,
+      );
+
       console.log(`  [§1] Scope.on_exit vs Scope.on_abort Prod==Sim (async=${asyncGz}B + sim=${simGz}B = ${asyncGz + simGz}B gz <= 7168B, ${engine}): OK`);
     }
 
@@ -794,6 +824,85 @@ simulate "sim_scoped_and_fallible_layer_parity" uses { Async, Write, Host } = {
       check(ir5.status === 0 && JSON.parse(ir5.stdout.trim()).value?.v === "15", `interp sync_with_scoped_layer_ok failed: ${ir5.stdout}`);
       const ir6 = runBin(bin, ["run", proj, "--fn", "App.Scoped.sync_with_scoped_layer_fail", "--args", "[]", "--json"]);
       check(ir6.status === 0 && JSON.parse(ir6.stdout.trim()).value?.v === "77", `interp sync_with_scoped_layer_fail failed: ${ir6.stdout}`);
+
+      // Pure sync `with_scoped_layer` + `Scope.on_exit` Defect escalation, `.suppressed`, and 0 B async runtime!
+      const syncDefProj = mkTmp("taut_p6a_sync_on_exit_");
+      const syncDefOut = join(syncDefProj, "out");
+      writeProjFile(
+        syncDefProj,
+        "src/App/SyncOnExit.tt",
+        `module App.SyncOnExit
+level L1
+realm server
+
+pub cap Res in realm server {
+  pub fn get() -> Int
+}
+
+pub layer BadClose(scope: Scope(r))
+  provides { Res }
+  uses {}
+= {
+  Scope.on_exit(scope, fn() => {
+    Assert.that(false, "sync_on_exit_second")
+    ()
+  })
+  Scope.on_exit(scope, fn() => {
+    Assert.that(false, "sync_on_exit_first")
+    ()
+  })
+  provide {
+    Res: {
+      get: fn() => 42,
+    },
+  }
+}
+
+pub export fn escalate_on_ok() -> Int uses {} = {
+  with_scoped_layer(BadClose, fn() => Res.get())
+}
+
+pub export fn preserve_primary_defect() -> Int uses {} = {
+  with_scoped_layer(BadClose, fn() => {
+    Assert.that(false, "primary_body_defect")
+    Res.get()
+  })
+}
+`,
+      );
+      const bSyncDef = runBin(bin, ["build", "--js", "--no-cache", syncDefProj, "--out", syncDefOut]);
+      check(bSyncDef.status === 0, `§4 sync on_exit build failed: ${bSyncDef.stdout}\n${bSyncDef.stderr}`);
+      check(!existsSync(join(syncDefOut, "_taut_async.mjs")), "§4 pure sync scoped layer must NOT emit _taut_async.mjs (0 B async runtime)");
+      const syncMod = await import(pathToFileURL(join(syncDefOut, "App.SyncOnExit.mjs")).href);
+      let okEscErr: any = null;
+      try {
+        syncMod.escalate_on_ok();
+      } catch (e) {
+        okEscErr = e;
+      }
+      check(
+        okEscErr instanceof Error &&
+          okEscErr.message.includes("sync_on_exit_first") &&
+          Array.isArray(okEscErr.suppressed) &&
+          okEscErr.suppressed.length === 1 &&
+          String(okEscErr.suppressed[0]?.message).includes("sync_on_exit_second"),
+        `§4 sync on_exit defect on Ok must escalate synchronously with .suppressed: err=${okEscErr?.message} sup=${JSON.stringify(okEscErr?.suppressed?.map((x: any) => x?.message))}`,
+      );
+      let primDefErr: any = null;
+      try {
+        syncMod.preserve_primary_defect();
+      } catch (e) {
+        primDefErr = e;
+      }
+      check(
+        primDefErr instanceof Error &&
+          primDefErr.message.includes("primary_body_defect") &&
+          Array.isArray(primDefErr.suppressed) &&
+          primDefErr.suppressed.length === 2 &&
+          String(primDefErr.suppressed[0]?.message).includes("sync_on_exit_first") &&
+          String(primDefErr.suppressed[1]?.message).includes("sync_on_exit_second"),
+        `§4 sync on_exit defect on primary Defect must preserve primary with .suppressed: err=${primDefErr?.message} sup=${JSON.stringify(primDefErr?.suppressed?.map((x: any) => x?.message))}`,
+      );
 
       console.log(`  [§4] Scoped layers, Scope.on_exit cleanup, fallible with_layer Prod==Sim & interp (${engine}): OK`);
     }
