@@ -112,23 +112,6 @@ function createPinnedBaselineStd(baseTmp: string): string {
   return pinStd;
 }
 
-function rewriteForSingleRoot(src: string): string {
-  return src
-    .replace(/@transparent\n/g, "")
-    .replace(/\bCore\.(Bytes|Option|Time)\b/g, "P6fCore.$1");
-}
-
-function stageSqlStdlibInProject(projRoot: string): void {
-  for (const f of ["Bytes", "Option", "Time"]) {
-    const raw = readFileSync(join(STD_DIR, `Core/${f}.tt`), "utf8");
-    writeProjFile(projRoot, `src/P6fCore/${f}.tt`, rewriteForSingleRoot(raw));
-  }
-  for (const f of ["Sql", "Log", "Clock", "Trace"]) {
-    const raw = readFileSync(join(STD_DIR, `Std/${f}.tt`), "utf8");
-    writeProjFile(projRoot, `src/Std/${f}.tt`, rewriteForSingleRoot(raw));
-  }
-}
-
 async function main(): Promise<void> {
   const bin = parseBin();
   const engine = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined" ? "Bun" : "Node";
@@ -160,9 +143,18 @@ async function main(): Promise<void> {
       const fmtRes = runBin(bin, ["fmt", "--check", sqlTt]);
       check(fmtRes.status === 0, `§1 fmt --check failed for Std/Sql.tt: ${fmtRes.stdout}${fmtRes.stderr}`);
 
-      // Std/Sql.tt itself typechecks cleanly
+      // Std/Sql.tt itself typechecks cleanly via multi-root sidecar resolution
       const chkProj = mkTmp("taut_p6f_chk_");
-      stageSqlStdlibInProject(chkProj);
+      writeProjFile(
+        chkProj,
+        "src/App/UseSql.tt",
+        `module App.UseSql
+level L1
+realm server
+import Std.Sql
+pub fn ping() -> Std.Sql.Sql(Std.Sql.SqlRead) = Std.Sql.read(sql: "SELECT 1", params: [])
+`,
+      );
       const chkRes = runBin(bin, ["--std-dir", pinStd, "check", chkProj]);
       check(chkRes.status === 0, `§1 Std/Sql.tt typecheck failed: ${chkRes.stderr}`);
 
@@ -189,7 +181,6 @@ pub export fn sq(n: Int) -> Int
 
       const expectCheckFail = (label: string, codeSnippet: string, expectSubstrs: string[]) => {
         const negProj = mkTmp("taut_p6f_neg_");
-        stageSqlStdlibInProject(negProj);
         writeProjFile(negProj, "src/App/Neg.tt", codeSnippet);
         const r = runBin(bin, ["--std-dir", pinStd, "check", "--json", negProj]);
         const combined = `${r.stdout}\n${r.stderr}`;
@@ -498,11 +489,11 @@ pub fn bad() -> (fn() -> Unit uses { Std.Sql.Db }) uses { Std.Sql.Db, Write } fa
 level L1
 realm server
 import Std.Sql
-import P6fCore.Option
+import Core.Option
 pub fn bad() -> Unit uses { Std.Sql.Db, Write } fails Std.Sql.SqlError = {
-  let slot: Ref(P6fCore.Option.Option(Std.Sql.Tx(Std.Sql.TxScope))) = Ref.new(P6fCore.Option.Option.None)
+  let slot: Ref(Core.Option.Option(Std.Sql.Tx(Std.Sql.TxScope))) = Ref.new(Core.Option.Option.None)
   let _ = Std.Sql.transaction(body: fn(tx) => {
-    Ref.set(slot, P6fCore.Option.Option.Some(tx))
+    Ref.set(slot, Core.Option.Option.Some(tx))
     1
   })?
   ()
@@ -793,7 +784,6 @@ pub fn bad() -> (fn() -> Unit) uses { Std.Sql.Db, Write } fails Std.Sql.SqlError
     // -------------------------------------------------------------------------
     const appProj = mkTmp("taut_p6f_app_");
     const appOut = join(appProj, "out");
-    stageSqlStdlibInProject(appProj);
 
     writeProjFile(
       appProj,
@@ -803,8 +793,8 @@ level L1
 realm server
 
 import Core.Array
-import P6fCore.Bytes
-import P6fCore.Option
+import Core.Bytes
+import Core.Option
 import Std.Log
 import Std.Sql
 
@@ -815,8 +805,8 @@ pub struct UserRow {
   name: Text,
   active: Bool,
   score: Float64,
-  bio: P6fCore.Option.Option(Text),
-  avatar: P6fCore.Bytes.Bytes,
+  bio: Core.Option.Option(Text),
+  avatar: Core.Bytes.Bytes,
 }
 
 pub struct IdNameRow {
@@ -874,7 +864,7 @@ fn scenario_write_and_migrate_impl() -> (Int, Text, Text, Text) uses { Std.Sql.D
   -- Idempotent second migrate call
   Std.Sql.migrate(migrations: base_migrations())?
 
-  let b1 = P6fCore.Bytes.from_array(data: [10, 20, 30, 255])
+  let b1 = Core.Bytes.from_array(data: [10, 20, 30, 255])
   let c1 = Std.Sql.execute(
     q: Std.Sql.write(
       sql: "INSERT INTO users (id, name, active, score, bio, avatar) VALUES (?, ?, ?, ?, ?, ?)",
@@ -1031,7 +1021,7 @@ fn scenario_full_e2e_impl() -> (Int, Text, Text, Int, Int, Int) uses { Std.Sql.D
         Std.Sql.SqlParam.Bool(true),
         Std.Sql.SqlParam.Float(98.5),
         Std.Sql.SqlParam.Text("Facilitator"),
-        Std.Sql.SqlParam.Bytes(P6fCore.Bytes.from_array(data: [10, 20, 30, 255])),
+        Std.Sql.SqlParam.Bytes(Core.Bytes.from_array(data: [10, 20, 30, 255])),
       ],
     ),
     row: IdNameRow.schema,
@@ -1045,7 +1035,7 @@ fn scenario_full_e2e_impl() -> (Int, Text, Text, Int, Int, Int) uses { Std.Sql.D
         Std.Sql.SqlParam.Bool(false),
         Std.Sql.SqlParam.Float(42.0),
         Std.Sql.SqlParam.Null,
-        Std.Sql.SqlParam.Bytes(P6fCore.Bytes.from_array(data: [1, 2])),
+        Std.Sql.SqlParam.Bytes(Core.Bytes.from_array(data: [1, 2])),
       ],
     ),
   )?
@@ -1063,7 +1053,7 @@ fn scenario_full_e2e_impl() -> (Int, Text, Text, Int, Int, Int) uses { Std.Sql.D
     q: Std.Sql.read(sql: "SELECT id, name, active, score, bio, avatar FROM users WHERE id = ?", params: [Std.Sql.SqlParam.Int(2)]),
     row: UserRow.schema,
   )?
-  let bob_summary = if bob.name == "Bob" && !bob.active && P6fCore.Bytes.len(b: bob.avatar) == 2 {
+  let bob_summary = if bob.name == "Bob" && !bob.active && Core.Bytes.len(b: bob.avatar) == 2 {
     "Bob:ok"
   } else {
     "Bob:bad"
@@ -1078,8 +1068,8 @@ fn scenario_full_e2e_impl() -> (Int, Text, Text, Int, Int, Int) uses { Std.Sql.D
     q: Std.Sql.read(sql: "SELECT id, name FROM users WHERE id = ?", params: [Std.Sql.SqlParam.Int(1)]),
     row: IdNameRow.schema,
   )?
-  let maybe_score = (match missing_opt { P6fCore.Option.Option.None => 10, P6fCore.Option.Option.Some(_) => 0 })
-    + (match found_opt { P6fCore.Option.Option.Some(r) => r.id, P6fCore.Option.Option.None => 0 })
+  let maybe_score = (match missing_opt { Core.Option.Option.None => 10, Core.Option.Option.Some(_) => 0 })
+    + (match found_opt { Core.Option.Option.Some(r) => r.id, Core.Option.Option.None => 0 })
 
   -- Compiled Sql.transaction + nested SAVEPOINT rollback/promote + Sql.after_commit with cross-module Std.Log.Log!
   let hook_count: Ref(Int) = Ref.new(0)

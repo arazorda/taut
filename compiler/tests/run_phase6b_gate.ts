@@ -1,0 +1,452 @@
+/**
+ * Taut Phase 6B (+ 6B-c99 / 6C / 6D / 6F Core / 6E-syntax) — Unified Exit-Gate Runner (`run_phase6b_gate.ts`)
+ *
+ * Runs:
+ *   1. Blood workspace checks & sanitizers (preferring `~/.blood/toolchains/v0.0.25/blood` if present):
+ *        - `blood check --all-errors`, `blood test`, `blood test --asan`, `blood test --ubsan`
+ *   2. Sidecar manifest integrity on BOTH Bun & Node:
+ *        - `std/build_manifest.ts --check`
+ *   3. Strictly libc-only release builds (`otool -L` / `ldd`):
+ *        - `--release --opt 3 --lto thin` (`<= 12.00 MiB` Phase 6 cap)
+ *        - `--release --opt z --lto thin` (`<= 8.00 MiB` compact cap)
+ *        - `--release --opt s --lto thin` (measured & recorded honestly; libc-only, `<= 12.00 MiB`)
+ *   4. `tautc fmt --check` on ALL `std/Core/*.tt` and `std/Std/*.tt` files
+ *   5. ALL Phase 6B / 6B-c99 / 6C / 6D / 6F / 6E-syntax differential suites on BOTH Bun & Node:
+ *        - `diff_phase6b_p1.ts`, `diff_phase6b_collections.ts`, `diff_phase6b_smt.ts`,
+ *          `diff_phase6b_map_boundary.ts`, `diff_phase6b_map_wire.ts`, `diff_phase6b_c99.ts`,
+ *          `diff_phase6b_std_resolve.ts`, `diff_phase6c_services.ts`, `diff_phase6d_stream.ts`,
+ *          `diff_phase6f_sql.ts`, `diff_phase6e_syntax.ts`
+ *   6. FULL Phase 6A / 6.0 / 5B / 4 / 3B / 3A / 2 / 1 regression suites on BOTH Bun & Node:
+ *        - `diff_phase6a.ts`, `diff_phase6a_sidecar.ts`, `diff_phase6a_caps.ts`,
+ *          `diff_phase6a_rows.ts`, `diff_phase6a_fp7.ts`, `diff_phase6_0.ts`,
+ *          `diff_phase5b.ts`, `diff_phase4.ts`, `diff_phase3b.ts`, `diff_phase3a.ts`,
+ *          `diff_verify.ts`, `diff_typecheck.ts`, `diff_l1_trust.ts`,
+ *          `diff_cache.ts`, `diff_audit_cli.ts`, `diff_js_boundary.ts`, `diff_syntax.ts`
+ *   7. Final `zombieZ3 = 0` hygiene check
+ *
+ * Usage:
+ *   bun run test:phase6b [--json-out <path>]
+ */
+
+import { spawnSync } from "node:child_process";
+import { existsSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { delimiter, dirname, join, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
+import { fileURLToPath } from "node:url";
+
+const THIS_DIR = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(THIS_DIR, "../..");
+const COMPILER_DIR = resolve(REPO_ROOT, "compiler");
+const STD_DIR = resolve(REPO_ROOT, "std");
+
+const MAX_OPT3_BYTES = 12 * 1024 * 1024; // 12.00 MiB Phase 6 libc-only cap at --opt 3
+const MAX_OPTZ_BYTES = 8 * 1024 * 1024;  // 8.00 MiB compact libc-only cap at --opt z
+
+const BLOOD_V025 = resolve(homedir(), ".blood/toolchains/v0.0.25/blood");
+const BLOOD_DEFAULT = resolve(homedir(), ".blood/bin/blood");
+const BLOOD_BIN = existsSync(BLOOD_V025)
+  ? BLOOD_V025
+  : existsSync(BLOOD_DEFAULT)
+    ? BLOOD_DEFAULT
+    : "blood";
+
+// Prepend BLOOD_BIN's directory to PATH so child test scripts invoking `blood`
+// directly (e.g. `diff_phase6b_map_boundary.ts`) use the exact same toolchain.
+const CHILD_ENV: NodeJS.ProcessEnv =
+  BLOOD_BIN !== "blood"
+    ? {
+        ...process.env,
+        PATH: `${dirname(BLOOD_BIN)}${delimiter}${process.env.PATH ?? ""}`,
+      }
+    : { ...process.env };
+
+function parseJsonOut(): string | null {
+  const i = process.argv.indexOf("--json-out");
+  return i >= 0 && i + 1 < process.argv.length ? process.argv[i + 1] : null;
+}
+
+interface StepResult {
+  phase: string;
+  name: string;
+  ok: boolean;
+  elapsedMs: number;
+  detail: string;
+}
+
+interface ReleaseMeasurement {
+  opt: string;
+  bytes: number;
+  mib: string;
+  capBytes: number | null;
+  libcOnly: boolean;
+  libs: string[];
+  elapsedMs: number;
+}
+
+function captureVersion(cmd: string, args: string[]): string {
+  const r = spawnSync(cmd, args, { encoding: "utf8", env: CHILD_ENV });
+  return (r.stdout || r.stderr || "").trim().split("\n")[0] ?? "unknown";
+}
+
+function extractPassDetail(stdout: string): string {
+  const trimmed = stdout.trim();
+  if (!trimmed) return "PASS";
+  const lines = trimmed.split("\n");
+  const last = lines[lines.length - 1] ?? "";
+  if (last.trim() === "}") {
+    const startIdx = trimmed.lastIndexOf("\n{");
+    const jsonSlice = startIdx >= 0 ? trimmed.slice(startIdx + 1) : trimmed;
+    try {
+      const obj = JSON.parse(jsonSlice) as Record<string, unknown>;
+      const parts: string[] = [];
+      if (typeof obj.status === "string") parts.push(obj.status);
+      for (const k of [
+        "checks",
+        "totalCases",
+        "totalTests",
+        "tests",
+        "parseCases",
+        "lexChecked",
+        "fmtChecked",
+        "zombieZ3",
+      ]) {
+        if (typeof obj[k] === "number") parts.push(`${k}=${obj[k]}`);
+      }
+      if (parts.length > 0) return parts.join(" ");
+    } catch {
+      // fall through to raw last line
+    }
+  }
+  return last;
+}
+
+function runStep(
+  phase: string,
+  name: string,
+  cmd: string,
+  args: string[],
+  cwd: string,
+  timeoutMs = 600_000,
+): { res: StepResult; stdout: string; stderr: string } {
+  const t0 = performance.now();
+  const r = spawnSync(cmd, args, {
+    cwd,
+    env: CHILD_ENV,
+    encoding: "utf8",
+    timeout: timeoutMs,
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  const elapsedMs = performance.now() - t0;
+  const ok = r.status === 0 && r.signal === null;
+  const detail = ok
+    ? extractPassDetail(r.stdout ?? "")
+    : `exit=${r.status}${r.signal ? ` sig=${r.signal}` : ""}: ${(r.stderr || r.stdout).trim().split("\n").slice(-2).join(" | ").slice(0, 220)}`;
+  const res: StepResult = { phase, name, ok, elapsedMs, detail };
+  console.log(
+    `${ok ? "PASS" : "FAIL"}  [${phase.padEnd(7)}] ${name.padEnd(44)} ${Math.round(elapsedMs).toString().padStart(6)} ms  ${detail}`,
+  );
+  return { res, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+}
+
+function checkLibcOnly(binPath: string): { libcOnly: boolean; libs: string[] } {
+  if (!existsSync(binPath)) return { libcOnly: false, libs: [] };
+  if (process.platform === "darwin") {
+    const ot = spawnSync("otool", ["-L", binPath], { encoding: "utf8" });
+    const libs = ot.stdout
+      .split("\n")
+      .slice(1)
+      .map((l) => l.trim().split(" ")[0])
+      .filter(Boolean);
+    const libcOnly = libs.length === 1 && libs[0].includes("libSystem.B.dylib");
+    return { libcOnly, libs };
+  }
+  if (process.platform === "linux") {
+    const ld = spawnSync("ldd", [binPath], { encoding: "utf8" });
+    const libs = ld.stdout.split("\n").map((l) => l.trim()).filter(Boolean);
+    const libcOnly = libs.every((l) =>
+      /libc\.so|libm\.so|libdl\.so|libpthread\.so|ld-linux|linux-vdso/.test(l),
+    );
+    return { libcOnly, libs };
+  }
+  return { libcOnly: true, libs: [] };
+}
+
+function collectStdTtFiles(): string[] {
+  const out: string[] = [];
+  for (const sub of ["Core", "Std"]) {
+    const dir = join(STD_DIR, sub);
+    if (!existsSync(dir)) continue;
+    const entries = readdirSync(dir)
+      .filter((f) => f.endsWith(".tt"))
+      .sort();
+    for (const f of entries) {
+      out.push(join(sub, f));
+    }
+  }
+  return out;
+}
+
+function countZombieZ3(): number {
+  const ps = spawnSync("pgrep", ["-x", "z3"], { encoding: "utf8" });
+  if (ps.status !== 0) return 0;
+  return ps.stdout.trim().split("\n").filter(Boolean).length;
+}
+
+function main(): void {
+  const jsonOut = parseJsonOut();
+  const tAll = performance.now();
+  const steps: StepResult[] = [];
+  const releases: Record<string, ReleaseMeasurement> = {};
+
+  const gitSha = captureVersion("git", ["rev-parse", "HEAD"]);
+  const bloodVersion = captureVersion(BLOOD_BIN, ["--version"]);
+  const bunVersion = captureVersion("bun", ["--version"]);
+  const nodeVersion = captureVersion("node", ["--version"]);
+
+  console.log(
+    `=== Taut Phase 6B (+ 6C/6D/6F Core / 6E-syntax) Unified Exit Gate ===\n` +
+      `Commit: ${gitSha}\n` +
+      `Blood : ${bloodVersion} (${BLOOD_BIN})\n` +
+      `Bun   : ${bunVersion} | Node: ${nodeVersion}\n`,
+  );
+
+  const stamp = `${process.pid}_${Date.now()}`;
+  const outBinOpt3 = `/tmp/tautc_phase6b_opt3_${stamp}`;
+  const outBinOptZ = `/tmp/tautc_phase6b_optz_${stamp}`;
+  const outBinOptS = `/tmp/tautc_phase6b_opts_${stamp}`;
+
+  let stdFmtFilesChecked = 0;
+
+  try {
+    // 1. Blood compiler checks & sanitizers
+    steps.push(runStep("BLOOD", "blood check --all-errors", BLOOD_BIN, ["check", "--all-errors"], COMPILER_DIR).res);
+    steps.push(runStep("BLOOD", "blood test", BLOOD_BIN, ["test"], COMPILER_DIR).res);
+    steps.push(runStep("BLOOD", "blood test --asan", BLOOD_BIN, ["test", "--asan"], COMPILER_DIR).res);
+    steps.push(runStep("BLOOD", "blood test --ubsan", BLOOD_BIN, ["test", "--ubsan"], COMPILER_DIR).res);
+
+    // 2. Sidecar manifest check (Bun & Node)
+    const manifestScript = resolve(STD_DIR, "build_manifest.ts");
+    steps.push(runStep("SIDECAR", "bun: std/build_manifest.ts --check", "bun", ["run", manifestScript, "--check"], REPO_ROOT, 120_000).res);
+    steps.push(runStep("SIDECAR", "node: std/build_manifest.ts --check", "node", [manifestScript, "--check"], REPO_ROOT, 120_000).res);
+
+    // 3. Libc-only release builds: --opt 3 (<= 12 MiB), --opt z (<= 8 MiB), --opt s (measured & libc-only)
+    const releaseSpecs: Array<[string, string, string, number | null]> = [
+      ["release --opt 3 (<= 12 MiB libc-only)", "3", outBinOpt3, MAX_OPT3_BYTES],
+      ["release --opt z (<= 8 MiB libc-only)", "z", outBinOptZ, MAX_OPTZ_BYTES],
+      ["release --opt s (measured, libc-only)", "s", outBinOptS, MAX_OPT3_BYTES],
+    ];
+    for (const [label, optArg, outPath, maxBytes] of releaseSpecs) {
+      const tb = performance.now();
+      const b = spawnSync(
+        BLOOD_BIN,
+        ["build", "--release", "--opt", optArg, "--lto", "thin", "-o", outPath, "taut_driver.main"],
+        { cwd: COMPILER_DIR, env: CHILD_ENV, encoding: "utf8", timeout: 300_000 },
+      );
+      const bMs = performance.now() - tb;
+      const bytes = b.status === 0 && existsSync(outPath) ? statSync(outPath).size : 0;
+      const { libcOnly, libs } = b.status === 0 ? checkLibcOnly(outPath) : { libcOnly: false, libs: [] };
+      const capOk = maxBytes === null ? true : bytes <= maxBytes;
+      const ok = b.status === 0 && bytes > 0 && capOk && libcOnly;
+      const mib = (bytes / 1048576).toFixed(2);
+      releases[`opt_${optArg}`] = {
+        opt: optArg,
+        bytes,
+        mib,
+        capBytes: maxBytes,
+        libcOnly,
+        libs,
+        elapsedMs: Number(bMs.toFixed(1)),
+      };
+      const headroom = maxBytes !== null ? `, headroom=${maxBytes - bytes} B` : "";
+      const step: StepResult = {
+        phase: "RELEASE",
+        name: label,
+        ok,
+        elapsedMs: bMs,
+        detail: `${bytes} B (${mib} MiB)${headroom}, libcOnly=${libcOnly} [${libs.join(", ")}]`,
+      };
+      console.log(
+        `${ok ? "PASS" : "FAIL"}  [${step.phase.padEnd(7)}] ${step.name.padEnd(44)} ${Math.round(bMs).toString().padStart(6)} ms  ${step.detail}`,
+      );
+      steps.push(step);
+    }
+
+    // 4. `tautc fmt --check` on ALL `std/Core/*.tt` and `std/Std/*.tt` files
+    {
+      const tFmt = performance.now();
+      const stdFiles = collectStdTtFiles();
+      stdFmtFilesChecked = stdFiles.length;
+      const failedFiles: string[] = [];
+      for (const rel of stdFiles) {
+        const abs = join(STD_DIR, rel);
+        const r = spawnSync(outBinOpt3, ["fmt", "--check", abs], {
+          cwd: REPO_ROOT,
+          env: CHILD_ENV,
+          encoding: "utf8",
+          timeout: 60_000,
+        });
+        if (r.status !== 0 || r.signal !== null) {
+          failedFiles.push(`${rel} (exit=${r.status})`);
+        }
+      }
+      const fmtMs = performance.now() - tFmt;
+      const ok = stdFiles.length > 0 && failedFiles.length === 0;
+      const fmtStep: StepResult = {
+        phase: "STD-FMT",
+        name: "tautc fmt --check std/{Core,Std}/*.tt",
+        ok,
+        elapsedMs: fmtMs,
+        detail: ok
+          ? `${stdFiles.length}/${stdFiles.length} std .tt files formatted cleanly`
+          : `failed (${failedFiles.length}/${stdFiles.length}): ${failedFiles.join(", ")}`,
+      };
+      console.log(
+        `${fmtStep.ok ? "PASS" : "FAIL"}  [${fmtStep.phase.padEnd(7)}] ${fmtStep.name.padEnd(44)} ${Math.round(fmtMs).toString().padStart(6)} ms  ${fmtStep.detail}`,
+      );
+      steps.push(fmtStep);
+    }
+
+    // 5. Phase 6B / 6B-c99 / 6C / 6D / 6F / 6E-syntax dual-runtime differential suites (BOTH Bun & Node)
+    const phase6bFlagSuites: Array<[string, string, boolean]> = [
+      ["P6B", "diff_phase6b_p1.ts", true],
+      ["P6B", "diff_phase6b_collections.ts", true],
+      ["P6B", "diff_phase6b_smt.ts", true],
+      ["P6B", "diff_phase6b_map_boundary.ts", false],
+      ["P6B", "diff_phase6b_map_wire.ts", true],
+      ["P6B-C99", "diff_phase6b_c99.ts", true],
+      ["P6B", "diff_phase6b_std_resolve.ts", true],
+      ["P6C", "diff_phase6c_services.ts", true],
+      ["P6D", "diff_phase6d_stream.ts", true],
+      ["P6F", "diff_phase6f_sql.ts", true],
+      ["P6E-SYN", "diff_phase6e_syntax.ts", true],
+    ];
+    for (const [phase, file, passBin] of phase6bFlagSuites) {
+      const extra = passBin ? ["--bin", outBinOpt3] : [];
+      steps.push(
+        runStep(phase, `bun: ${file}`, "bun", ["run", resolve(THIS_DIR, file), ...extra], REPO_ROOT, 600_000).res,
+      );
+      steps.push(
+        runStep(phase, `node: ${file}`, "node", [resolve(THIS_DIR, file), ...extra], REPO_ROOT, 600_000).res,
+      );
+    }
+
+    // 6. Full Phase 6A & 6.0 regression suites (BOTH Bun & Node)
+    const phase6aSuites: Array<[string, string]> = [
+      ["P6A", "diff_phase6a.ts"],
+      ["P6A", "diff_phase6a_sidecar.ts"],
+      ["P6A", "diff_phase6a_caps.ts"],
+      ["P6A", "diff_phase6a_rows.ts"],
+      ["P6A", "diff_phase6a_fp7.ts"],
+      ["P6.0", "diff_phase6_0.ts"],
+    ];
+    for (const [phase, file] of phase6aSuites) {
+      steps.push(
+        runStep(phase, `bun: ${file}`, "bun", ["run", resolve(THIS_DIR, file), "--bin", outBinOpt3], REPO_ROOT, 300_000).res,
+      );
+      steps.push(
+        runStep(phase, `node: ${file}`, "node", [resolve(THIS_DIR, file), "--bin", outBinOpt3], REPO_ROOT, 300_000).res,
+      );
+    }
+
+    // 7. Full Phase 5B / 4 / 3B / 3A / 2 / 1 regression suites (BOTH Bun & Node)
+    const priorFlagBin: Array<[string, string]> = [
+      ["REG", "diff_phase5b.ts"],
+      ["REG", "diff_phase3b.ts"],
+      ["REG", "diff_phase3a.ts"],
+      ["REG", "diff_verify.ts"],
+    ];
+    for (const [phase, file] of priorFlagBin) {
+      steps.push(
+        runStep(phase, `bun: ${file}`, "bun", ["run", resolve(THIS_DIR, file), "--bin", outBinOpt3], REPO_ROOT, 300_000).res,
+      );
+      steps.push(
+        runStep(phase, `node: ${file}`, "node", [resolve(THIS_DIR, file), "--bin", outBinOpt3], REPO_ROOT, 300_000).res,
+      );
+    }
+
+    if (existsSync(resolve(THIS_DIR, "diff_phase4.ts"))) {
+      steps.push(
+        runStep(
+          "REG",
+          "bun: diff_phase4.ts",
+          "bun",
+          ["run", resolve(THIS_DIR, "diff_phase4.ts"), "--bin", outBinOpt3, "--runtime", "bun"],
+          REPO_ROOT,
+          300_000,
+        ).res,
+      );
+      steps.push(
+        runStep(
+          "REG",
+          "node: diff_phase4.ts",
+          "node",
+          [resolve(THIS_DIR, "diff_phase4.ts"), "--bin", outBinOpt3, "--runtime", "node"],
+          REPO_ROOT,
+          300_000,
+        ).res,
+      );
+    }
+
+    const priorPositionalBin: Array<[string, string]> = [
+      ["REG", "diff_typecheck.ts"],
+      ["REG", "diff_l1_trust.ts"],
+      ["REG", "diff_cache.ts"],
+      ["REG", "diff_audit_cli.ts"],
+      ["REG", "diff_js_boundary.ts"],
+      ["REG", "diff_syntax.ts"],
+    ];
+    for (const [phase, file] of priorPositionalBin) {
+      steps.push(
+        runStep(phase, `bun: ${file}`, "bun", ["run", resolve(THIS_DIR, file), outBinOpt3], REPO_ROOT, 300_000).res,
+      );
+      steps.push(
+        runStep(phase, `node: ${file}`, "node", [resolve(THIS_DIR, file), outBinOpt3], REPO_ROOT, 300_000).res,
+      );
+    }
+
+    // 8. Final zero zombie Z3 check
+    const zombies = countZombieZ3();
+    const zStep: StepResult = {
+      phase: "HYGIENE",
+      name: "zombieZ3 == 0",
+      ok: zombies === 0,
+      elapsedMs: 0,
+      detail: `zombieZ3=${zombies}`,
+    };
+    console.log(
+      `${zStep.ok ? "PASS" : "FAIL"}  [${zStep.phase.padEnd(7)}] ${zStep.name.padEnd(44)}      0 ms  ${zStep.detail}`,
+    );
+    steps.push(zStep);
+  } finally {
+    rmSync(outBinOpt3, { force: true });
+    rmSync(outBinOptZ, { force: true });
+    rmSync(outBinOptS, { force: true });
+  }
+
+  const totalElapsedMs = performance.now() - tAll;
+  const passed = steps.filter((s) => s.ok).length;
+  const failed = steps.length - passed;
+  const report = {
+    status: failed === 0 ? "PASS" : "FAIL",
+    gitSha,
+    bloodVersion,
+    bloodBin: BLOOD_BIN,
+    bunVersion,
+    nodeVersion,
+    totalSteps: steps.length,
+    passed,
+    failed,
+    stdFmtFilesChecked,
+    releases,
+    totalElapsedMs: Number(totalElapsedMs.toFixed(1)),
+    steps,
+  };
+  if (jsonOut) writeFileSync(jsonOut, JSON.stringify(report, null, 2), "utf8");
+  console.log(
+    `\n=== Phase 6B (+ 6C/6D/6F Core / 6E-syntax) Exit Gate Summary: ${report.status} (${passed}/${steps.length} steps | ${(totalElapsedMs / 1000).toFixed(1)} s) ===`,
+  );
+  if (failed > 0) process.exit(1);
+}
+
+main();
