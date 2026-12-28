@@ -245,7 +245,11 @@ fn check_expr_inner(mut ctx: CheckCtx, expr_id: u32, expected: TypeId) -> TypeId
                     if !ctx.in_contract && !ctx.in_try_catch {
                         if !ctx.is_error_def_in_current_fails(def) {
                             let dname: view str = ctx.env.pool.def_name(def)
-                            ctx.diag("InvalidFailError", sp, "Error '${dname}' is not declared in '${ctx.current_fn_name}' fails clause")
+                            if ctx.in_cap_op_impl {
+                                ctx.diag("CapOpEffectMismatch", sp, "Operation implementation '${ctx.cur_cap_op_name}' introduces undeclared failure '${dname}'")
+                            } else {
+                                ctx.diag("InvalidFailError", sp, "Error '${dname}' is not declared in '${ctx.current_fn_name}' fails clause")
+                            }
                         }
                     }
                 },
@@ -551,7 +555,14 @@ fn check_fn_as_value(
     }
     if finfo.where_var_names.len() == 0u64 {
         let base_fv: TypeId = make_fn_type_from_info(mut ctx.env, finfo)
-        return stamp_implicit_outer_sinks(mut ctx.env.pool, ctx.env.payloads, base_fv)
+        let cap_rs: RegionSetId = ctx.cap_regions_for_uses(finfo.uses_names.view_of(), finfo.mod_idx)
+        let fv_tainted: TypeId = if cap_rs.raw != 0u32 {
+            ctx.active_lam_cap_regions = ctx.env.pool.union_regions(ctx.active_lam_cap_regions, cap_rs)
+            propagate_regions_into_ty(mut ctx.env.pool, base_fv, cap_rs)
+        } else {
+            base_fv
+        }
+        return stamp_implicit_outer_sinks(mut ctx.env.pool, ctx.env.payloads, fv_tainted)
     }
     if expected.raw != NO_TYPE {
         match ctx.env.pool.kind(expected) {
@@ -2331,6 +2342,9 @@ fn check_struct_lit(
     sp: taut_syntax.NodeSpan,
     _expected: TypeId,
 ) -> TypeId {
+    if taut_syntax.Ast.is_provide_path(ctx.ast, path) {
+        return check_provide_expr(mut ctx, fields, sp)
+    }
     let st_hint_only: bool = ctx.hint_only
     ctx.hint_only = false
     let segs: Vec<str> = path_to_segs(ctx.ast, path)
@@ -6381,10 +6395,15 @@ fn check_lambda_expr(
     let prev_hint_only_lam: bool = ctx.hint_only
     let prev_sync_cb_lam: bool = ctx.in_sync_cb
     let prev_retry_async_lam: bool = ctx.retry_saw_async
+    let prev_lam_cap_regs: RegionSetId = ctx.active_lam_cap_regions
     ctx.hint_only = false
     ctx.in_sync_cb = false
     ctx.retry_saw_async = false
+    ctx.active_lam_cap_regions = RegionSetId { raw: 0u32 }
     let bty: TypeId = check_expr(mut ctx, body, ret_hint)
+    let body_cap_regs: RegionSetId = ctx.active_lam_cap_regions
+    captured_regs = ctx.env.pool.union_regions(captured_regs, body_cap_regs)
+    ctx.active_lam_cap_regions = ctx.env.pool.union_regions(prev_lam_cap_regs, body_cap_regs)
     ctx.last_lam_saw_async = ctx.retry_saw_async
     ctx.retry_saw_async = prev_retry_async_lam
     ctx.in_sync_cb = prev_sync_cb_lam
@@ -6443,4 +6462,263 @@ fn is_known_core_member(mod_ns: view str, fnm: view str) -> bool {
         return fnm == "push" || fnm == "len"
     }
     false
+}
+
+fn build_cap_op_allowed_uses(ctx: CheckCtx, op: view CapOpInfo) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let oi: u64 = 0u64
+    while oi < op.uses_names.len() {
+        out.push(op.uses_names[oi].clone())
+        oi = oi + 1u64
+    }
+    // Ambient non-mutation layer dependencies (e.g., `Host`, `Trace`) propagate from `U_layer`,
+    // whereas `Write`, `NonIdempotent`, and `Async` may NEVER be hidden from `CapOpDecl` (§A.3.3).
+    let li: u64 = 0u64
+    while li < ctx.cur_layer_uses.len() {
+        let lu: view str = ctx.cur_layer_uses[li]
+        if lu != "Write" && lu != "NonIdempotent" && lu != "Async" {
+            let dup: bool = false
+            let k: u64 = 0u64
+            while k < out.len() {
+                if out[k] == lu { dup = true; break }
+                k = k + 1u64
+            }
+            if !dup { out.push(lu.to_owned()) }
+        }
+        li = li + 1u64
+    }
+    out
+}
+
+fn cap_op_expected_fn_ty(mut ctx: CheckCtx, op: view CapOpInfo, allowed_uses: [str]) -> TypeId {
+    let f_tys: Vec<TypeId> = Vec.with_capacity(op.fails_defs.len())
+    let fi: u64 = 0u64
+    while fi < op.fails_defs.len() {
+        f_tys.push(ctx.env.pool.mk_error(op.fails_defs[fi]))
+        fi = fi + 1u64
+    }
+    let u_syms: Vec<u32> = Vec.with_capacity(allowed_uses.len())
+    let ui: u64 = 0u64
+    while ui < allowed_uses.len() {
+        u_syms.push(ctx.env.interner.intern(allowed_uses[ui]).raw)
+        ui = ui + 1u64
+    }
+    ctx.env.pool.mk_fn(op.param_types.view_of(), op.ret_type, f_tys.view_of(), u_syms.view_of(), RegionSetId { raw: 0u32 })
+}
+
+fn verify_cap_op_impl_effects(
+    mut ctx: CheckCtx,
+    cap_name: view str,
+    op: view CapOpInfo,
+    allowed_uses: [str],
+    got_ty: TypeId,
+    sp: taut_syntax.NodeSpan,
+) {
+    match ctx.env.pool.kind(got_ty) {
+        TypeKind.Fn { params: _, ret: _, fails: got_fails, uses: got_uses, regions: _ } => {
+            let ui: u32 = 0u32
+            while ui < got_uses.len {
+                let gu: str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(got_uses, ui) }).to_owned()
+                let gu_q: str = ctx.resolve_cap_qname(gu, ctx.mod_idx)
+                let ok_u: bool = false
+                let ai: u64 = 0u64
+                while ai < allowed_uses.len() {
+                    if allowed_uses[ai] == gu || ctx.resolve_cap_qname(allowed_uses[ai], ctx.mod_idx) == gu_q {
+                        ok_u = true
+                        break
+                    }
+                    ai = ai + 1u64
+                }
+                if !ok_u {
+                    ctx.diag(
+                        "CapOpEffectMismatch",
+                        sp,
+                        "Implementation of '${cap_name}.${op.name}' uses undeclared effect '${gu}' (cannot hide Write/NonIdempotent/Async or undeclared capabilities from CapOpDecl)",
+                    )
+                }
+                ui = ui + 1u32
+            }
+            let fi: u32 = 0u32
+            while fi < got_fails.len {
+                let gf: TypeId = ctx.env.pool.id_at(got_fails, fi)
+                match ctx.env.pool.kind(gf) {
+                    TypeKind.Error { def: gdef } => {
+                        let ok_f: bool = false
+                        let di: u64 = 0u64
+                        while di < op.fails_defs.len() {
+                            if op.fails_defs[di].raw == gdef.raw { ok_f = true; break }
+                            di = di + 1u64
+                        }
+                        if !ok_f {
+                            let enm: view str = ctx.env.pool.def_name(gdef)
+                            ctx.diag(
+                                "CapOpEffectMismatch",
+                                sp,
+                                "Implementation of '${cap_name}.${op.name}' introduces undeclared failure '${enm}'",
+                            )
+                        }
+                    },
+                    _ => {},
+                }
+                fi = fi + 1u32
+            }
+        },
+        _ => {},
+    }
+}
+
+pub fn check_cap_impl_expr(
+    mut ctx: CheckCtx,
+    cap_idx: u32,
+    val_expr: u32,
+    sp: taut_syntax.NodeSpan,
+) -> TypeId {
+    let cap_name: str = ctx.env.caps[cap_idx.to_u64()].name.clone()
+    let op_count: u64 = ctx.env.caps[cap_idx.to_u64()].ops.len()
+    let unw: u32 = unwrap_paren_expr(ctx.ast, val_expr)
+    match ctx.ast.exprs[unw.to_u64()].kind {
+        taut_syntax.ExprKind.RecordLit { spread, fields } => {
+            if spread == taut_syntax.NO_ID {
+                let seen_ops: std.Set<str> = std.Set.new()
+                let rec_entries: Vec<FieldEntry> = Vec.new()
+                let fi: u32 = 0u32
+                while fi < fields.len {
+                    let f_init: view taut_syntax.FieldInit = ctx.ast.field_inits[(fields.start + fi).to_u64()]
+                    let fnm: str = ctx.ast.idents[f_init.name.to_u64()].name.clone()
+                    if seen_ops.contains(fnm.clone()) {
+                        ctx.diag("DuplicateField", f_init.span, "Duplicate operation '${fnm}' in implementation of capability '${cap_name}'")
+                    } else {
+                        let _ = seen_ops.insert(fnm.clone())
+                    }
+                    let op_pos_opt: Option<u64> = Option.None
+                    let oi: u64 = 0u64
+                    while oi < op_count {
+                        if ctx.env.caps[cap_idx.to_u64()].ops[oi].name == fnm {
+                            op_pos_opt = Option.Some(oi)
+                            break
+                        }
+                        oi = oi + 1u64
+                    }
+                    match op_pos_opt {
+                        Option.Some(opi) => {
+                            let op_copy: CapOpInfo = ctx.env.caps[cap_idx.to_u64()].ops[opi].clone()
+                            let allowed_uses: Vec<str> = build_cap_op_allowed_uses(ctx, op_copy)
+                            let exp_fn: TypeId = cap_op_expected_fn_ty(mut ctx, op_copy, allowed_uses.view_of())
+                            let prev_in_op: bool = ctx.in_cap_op_impl
+                            let prev_op_nm: str = ctx.cur_cap_op_name.clone()
+                            ctx.in_cap_op_impl = true
+                            ctx.cur_cap_op_name = "${cap_name}.${op_copy.name}"
+                            let got_ty: TypeId = check_expr(mut ctx, f_init.value, exp_fn)
+                            ctx.in_cap_op_impl = prev_in_op
+                            ctx.cur_cap_op_name = prev_op_nm
+                            verify_cap_op_impl_effects(mut ctx, cap_name, op_copy, allowed_uses.view_of(), got_ty, f_init.span)
+                            let _ = ctx.check_assign(exp_fn, got_ty, f_init.span, "cap_op_impl")
+                            let sym: taut_base.Sym = ctx.env.interner.intern(fnm)
+                            rec_entries.push(FieldEntry { name: sym, ty: exp_fn })
+                        },
+                        Option.None => {
+                            ctx.diag("UnknownCapOp", f_init.span, "Capability '${cap_name}' has no operation '${fnm}'")
+                            let _ = check_expr(mut ctx, f_init.value, TypeId { raw: NO_TYPE })
+                        },
+                    }
+                    fi = fi + 1u32
+                }
+                let oi2: u64 = 0u64
+                while oi2 < op_count {
+                    let req_op: str = ctx.env.caps[cap_idx.to_u64()].ops[oi2].name.clone()
+                    if !seen_ops.contains(req_op.clone()) {
+                        ctx.diag("MissingCapOp", sp, "Implementation of capability '${cap_name}' is missing required operation '${req_op}'")
+                    }
+                    oi2 = oi2 + 1u64
+                }
+                let out_ty: TypeId = ctx.env.pool.mk_record(rec_entries.view_of())
+                if unw.to_u64() < ctx.expr_types.len() {
+                    ctx.expr_types[unw.to_u64()] = out_ty
+                }
+                return out_ty
+            }
+        },
+        _ => {},
+    }
+    // General expression returning a capability record (e.g. `Sqlite.as_db_cap(conn)`):
+    let exp_fields: Vec<FieldEntry> = Vec.with_capacity(op_count)
+    let allowed_list: Vec<Vec<str>> = Vec.with_capacity(op_count)
+    let oi: u64 = 0u64
+    while oi < op_count {
+        let op_copy: CapOpInfo = ctx.env.caps[cap_idx.to_u64()].ops[oi].clone()
+        let au: Vec<str> = build_cap_op_allowed_uses(ctx, op_copy)
+        let exp_fn: TypeId = cap_op_expected_fn_ty(mut ctx, op_copy, au.view_of())
+        let sym: taut_base.Sym = ctx.env.interner.intern(op_copy.name)
+        exp_fields.push(FieldEntry { name: sym, ty: exp_fn })
+        allowed_list.push(au)
+        oi = oi + 1u64
+    }
+    let exp_rec: TypeId = ctx.env.pool.mk_record(exp_fields.view_of())
+    let got_rec: TypeId = check_expr(mut ctx, val_expr, exp_rec)
+    match ctx.env.pool.kind(got_rec) {
+        TypeKind.Record { fields: gfields } => {
+            let oi3: u64 = 0u64
+            while oi3 < op_count {
+                let op_copy: CapOpInfo = ctx.env.caps[cap_idx.to_u64()].ops[oi3].clone()
+                let found_op: bool = false
+                let gfi: u32 = 0u32
+                while gfi < gfields.len {
+                    let fe: FieldEntry = ctx.env.pool.field_at(gfields, gfi)
+                    if ctx.env.interner.resolve(fe.name) == op_copy.name {
+                        found_op = true
+                        verify_cap_op_impl_effects(mut ctx, cap_name, op_copy, allowed_list[oi3].view_of(), fe.ty, sp)
+                        break
+                    }
+                    gfi = gfi + 1u32
+                }
+                if !found_op {
+                    ctx.diag("MissingCapOp", sp, "Implementation of capability '${cap_name}' is missing required operation '${op_copy.name}'")
+                }
+                oi3 = oi3 + 1u64
+            }
+            let _ = ctx.check_assign(exp_rec, got_rec, sp, "cap_impl")
+            got_rec
+        },
+        TypeKind.ErrorTy | TypeKind.Never => got_rec,
+        _ => {
+            let gs: str = format_type(ctx.env.pool, ctx.env.interner, got_rec)
+            ctx.diag("TypeMismatch", sp, "Implementation of capability '${cap_name}' must be a record of operations, got '${gs}'")
+            TY_ERROR
+        },
+    }
+}
+
+fn check_provide_expr(
+    mut ctx: CheckCtx,
+    fields: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+) -> TypeId {
+    if !ctx.in_layer_body {
+        ctx.diag("ProvideOutsideLayer", sp, "`provide { ... }` is only allowed inside a `layer` declaration")
+    }
+    let seen_caps: std.Set<str> = std.Set.new()
+    let entries: Vec<FieldEntry> = Vec.with_capacity(fields.len.to_u64())
+    let i: u32 = 0u32
+    while i < fields.len {
+        let fi: view taut_syntax.FieldInit = ctx.ast.field_inits[(fields.start + i).to_u64()]
+        let cname: str = ctx.ast.idents[fi.name.to_u64()].name.clone()
+        let cqname: str = ctx.resolve_cap_qname(cname, ctx.mod_idx)
+        if seen_caps.contains(cqname.clone()) || seen_caps.contains(cname.clone()) {
+            ctx.diag("DuplicateLayerProvider", fi.span, "Duplicate capability provider '${cname}' in `provide` block")
+        } else {
+            let _ = seen_caps.insert(cqname.clone())
+            let _ = seen_caps.insert(cname.clone())
+        }
+        let csegs: Vec<str> = split_dot_path(cname)
+        let clk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, csegs)
+        let fty: TypeId = if clk.found && !clk.is_private && clk.kind == DECL_KIND_CAP && ctx.env.caps[clk.idx.to_u64()].ops.len() > 0u64 {
+            check_cap_impl_expr(mut ctx, clk.idx, fi.value, fi.span)
+        } else {
+            check_expr(mut ctx, fi.value, TypeId { raw: NO_TYPE })
+        }
+        let sym: taut_base.Sym = ctx.env.interner.intern(cname)
+        entries.push(FieldEntry { name: sym, ty: fty })
+        i = i + 1u32
+    }
+    ctx.env.pool.mk_record(entries.view_of())
 }

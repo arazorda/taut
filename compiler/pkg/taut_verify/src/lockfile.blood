@@ -47,6 +47,30 @@ pub struct FunctionContractLock {
     pub contract_deps_hash: str,
 }
 
+pub struct CapOpLock {
+    pub name: str,
+    pub is_pub: bool,
+    pub signature_hash: str,
+    pub uses: Vec<str>,
+    pub fails: Vec<str>,
+}
+
+pub struct CapContractLock {
+    pub name: str,
+    pub realm_mask: u8,
+    pub realm_str: str,
+    pub ops: Vec<CapOpLock>,
+}
+
+pub struct LayerContractLock {
+    pub name: str,
+    pub is_scoped: bool,
+    pub provides: Vec<str>,
+    pub uses: Vec<str>,
+    pub fails: Vec<str>,
+    pub body_hash: str,
+}
+
 pub struct ModuleContractLock {
     pub module_name: str,
     pub realm: str,
@@ -56,6 +80,8 @@ pub struct ModuleContractLock {
     pub assumes: Vec<str>,
     pub machines: Vec<str>,
     pub ffi_approvals: Vec<FfiApprovalLock>,
+    pub caps: Vec<CapContractLock>,
+    pub layers: Vec<LayerContractLock>,
     pub functions: Vec<FunctionContractLock>,
 }
 
@@ -947,6 +973,116 @@ priv fn compute_fn_deps_hash(tenv: taut_typecheck.TypeEnv, ast: taut_syntax.Ast,
     compute_fn_deps_hash_mode(tenv, ast, fd, true)
 }
 
+priv fn compute_layer_body_hash(ast: taut_syntax.Ast, ld: taut_syntax.LayerDecl) -> str {
+    let seed_b = std.bytes.Bytes.new()
+    seed_b.push_str(if ld.has_scope_param { "scoped:1|" } else { "scoped:0|" })
+    if ld.has_body_expr && ld.body_expr != taut_syntax.NO_ID {
+        seed_b.push_str("body:")
+        seed_b.push_str(canon_lock_expr(ast, ld.body_expr))
+    } else {
+        seed_b.push_str("bindings:{")
+        let bi: u32 = 0u32
+        while bi < ld.bindings.len {
+            if bi > 0u32 { seed_b.push_byte(44u8) }
+            let lb = ast.layer_bindings[(ld.bindings.start + bi).to_u64()]
+            seed_b.push_str(ast.idents[lb.cap.to_u64()].name)
+            seed_b.push_byte(58u8)
+            seed_b.push_str(canon_lock_expr(ast, lb.value))
+            bi = bi + 1u32
+        }
+        seed_b.push_byte(125u8)
+    }
+    let seed_txt = try { std.bytes.Bytes.into_str(move seed_b)? } catch { std.Malformed { .. } => "" }
+
+    // Transitive fixed-point closure over local helper `fn` and `layer` declarations referenced in body.
+    let visited: std.Set<str> = std.Set.new()
+    let lname = ast.idents[ld.name.to_u64()].name.clone()
+    visited.insert(lname)
+    let work: Vec<str> = Vec.new()
+    work.push(seed_txt.clone())
+    let parts: Vec<str> = Vec.new()
+    while work.len() > 0u64 {
+        let cur_txt = try { work.pop()? } catch { std.NotFound { .. } => break }
+        let di: u64 = 0u64
+        while di < ast.decls.len() {
+            match ast.decls[di] {
+                taut_syntax.TopDecl.Fn(other) => {
+                    let oname = ast.idents[other.name.to_u64()].name.clone()
+                    if !visited.contains(oname) && cur_txt.contains("Var(${oname})") {
+                        visited.insert(oname.clone())
+                        let obody = canon_lock_expr(ast, other.body)
+                        parts.push("fn:${oname}|body:${obody}")
+                        work.push(obody)
+                    }
+                },
+                taut_syntax.TopDecl.Layer(other_l) => {
+                    let olname = ast.idents[other_l.name.to_u64()].name.clone()
+                    if !visited.contains(olname) && (cur_txt.contains("Var(${olname})") || cur_txt.contains("Path(${olname})")) {
+                        visited.insert(olname.clone())
+                        let ob_l = std.bytes.Bytes.new()
+                        if other_l.has_body_expr && other_l.body_expr != taut_syntax.NO_ID {
+                            ob_l.push_str(canon_lock_expr(ast, other_l.body_expr))
+                        } else {
+                            let lbi: u32 = 0u32
+                            while lbi < other_l.bindings.len {
+                                let lb2 = ast.layer_bindings[(other_l.bindings.start + lbi).to_u64()]
+                                ob_l.push_str(ast.idents[lb2.cap.to_u64()].name)
+                                ob_l.push_byte(58u8)
+                                ob_l.push_str(canon_lock_expr(ast, lb2.value))
+                                lbi = lbi + 1u32
+                            }
+                        }
+                        let oltxt = try { std.bytes.Bytes.into_str(move ob_l)? } catch { std.Malformed { .. } => "" }
+                        parts.push("layer:${olname}|body:${oltxt}")
+                        work.push(oltxt)
+                    }
+                },
+                _ => {},
+            }
+            di = di + 1u64
+        }
+    }
+    sort_str_vec(mut parts)
+    let out_b = std.bytes.Bytes.new()
+    out_b.push_str(seed_txt)
+    let pi: u64 = 0u64
+    while pi < parts.len() {
+        out_b.push_byte(10u8)
+        out_b.push_str(parts[pi])
+        pi = pi + 1u64
+    }
+    let final_txt = try { std.bytes.Bytes.into_str(move out_b)? } catch { std.Malformed { .. } => "" }
+    sha256_hex_safe(final_txt)
+}
+
+priv fn clone_cap_op_lock(op: CapOpLock) -> CapOpLock {
+    CapOpLock {
+        name: op.name.clone(),
+        is_pub: op.is_pub,
+        signature_hash: op.signature_hash.clone(),
+        uses: clone_str_vec(op.uses.view_of()),
+        fails: clone_str_vec(op.fails.view_of()),
+    }
+}
+
+priv fn clone_cap_lock(c: CapContractLock) -> CapContractLock {
+    let ops: Vec<CapOpLock> = Vec.with_capacity(c.ops.len())
+    let i: u64 = 0u64
+    while i < c.ops.len() { ops.push(clone_cap_op_lock(c.ops[i])); i = i + 1u64 }
+    CapContractLock { name: c.name.clone(), realm_mask: c.realm_mask, realm_str: c.realm_str.clone(), ops }
+}
+
+priv fn clone_layer_lock(l: LayerContractLock) -> LayerContractLock {
+    LayerContractLock {
+        name: l.name.clone(),
+        is_scoped: l.is_scoped,
+        provides: clone_str_vec(l.provides.view_of()),
+        uses: clone_str_vec(l.uses.view_of()),
+        fails: clone_str_vec(l.fails.view_of()),
+        body_hash: l.body_hash.clone(),
+    }
+}
+
 /// Builds a deterministic `ModuleContractLock` for a single module (`pub`/`export`/`remote` functions ONLY).
 pub fn build_module_lock(
     tenv: taut_typecheck.TypeEnv,
@@ -1320,6 +1456,151 @@ pub fn build_module_lock(
         }
         fai1 = fai1 + 1u64
     }
+    // Phase 6A v3.4 §A.6: record `pub cap` and `pub layer` declarations in `ModuleContractLock`.
+    let cap_locks: Vec<CapContractLock> = Vec.new()
+    let layer_locks: Vec<LayerContractLock> = Vec.new()
+    let cl_di: u64 = 0u64
+    while cl_di < ast.decls.len() {
+        match ast.decls[cl_di] {
+            taut_syntax.TopDecl.Cap(cd) => {
+                if cd.is_pub {
+                    let cname = ast.idents[cd.name.to_u64()].name.clone()
+                    let c_rmask: u8 = if cd.has_realm && cd.realm_mask != 0u8 {
+                        cd.realm_mask
+                    } else {
+                        taut_syntax.Realm.bit(menv.realm)
+                    }
+                    let c_rstr: str = taut_syntax.Realm.mask_str(c_rmask)
+                    let op_locks: Vec<CapOpLock> = Vec.new()
+                    let oi: u32 = 0u32
+                    while oi < cd.ops.len {
+                        let opd = ast.cap_ops[(cd.ops.start + oi).to_u64()]
+                        let oname = ast.idents[opd.name.to_u64()].name.clone()
+                        let osig_b = std.bytes.Bytes.new()
+                        osig_b.push_str(if opd.is_pub { "pub:" } else { "priv:" })
+                        osig_b.push_str(oname)
+                        osig_b.push_byte(40u8)
+                        let opi: u32 = 0u32
+                        while opi < opd.params.len {
+                            if opi > 0u32 { osig_b.push_byte(44u8) }
+                            let fp = ast.fn_params[(opd.params.start + opi).to_u64()]
+                            if fp.positional { osig_b.push_str("pos:") }
+                            osig_b.push_str(ast.idents[fp.name.to_u64()].name)
+                            osig_b.push_byte(58u8)
+                            osig_b.push_str(canon_lock_type(ast, fp.ty))
+                            opi = opi + 1u32
+                        }
+                        osig_b.push_str(")->")
+                        osig_b.push_str(canon_lock_type(ast, opd.ret_type))
+                        let osig_txt = try { std.bytes.Bytes.into_str(move osig_b)? } catch { std.Malformed { .. } => "" }
+                        let ou_raw: Vec<str> = Vec.new()
+                        let oui: u32 = 0u32
+                        while oui < opd.uses.len {
+                            ou_raw.push(ast.path_str(ast.id_pool[(opd.uses.start + oui).to_u64()]))
+                            oui = oui + 1u32
+                        }
+                        let of_raw: Vec<str> = Vec.new()
+                        let ofi: u32 = 0u32
+                        while ofi < opd.fails.len {
+                            of_raw.push(ast.path_str(ast.id_pool[(opd.fails.start + ofi).to_u64()]))
+                            ofi = ofi + 1u32
+                        }
+                        op_locks.push(CapOpLock {
+                            name: oname,
+                            is_pub: opd.is_pub,
+                            signature_hash: sha256_hex_safe(osig_txt),
+                            uses: dedup_sort_strs(ou_raw.view_of()),
+                            fails: dedup_sort_strs(of_raw.view_of()),
+                        })
+                        oi = oi + 1u32
+                    }
+                    // Sort cap ops deterministically by name
+                    let on = op_locks.len()
+                    let oi1: u64 = 0u64
+                    while oi1 < on {
+                        let oi2 = oi1 + 1u64
+                        while oi2 < on {
+                            if op_locks[oi2].name < op_locks[oi1].name {
+                                let tmp_op = clone_cap_op_lock(op_locks[oi1])
+                                op_locks[oi1] = clone_cap_op_lock(op_locks[oi2])
+                                op_locks[oi2] = tmp_op
+                            }
+                            oi2 = oi2 + 1u64
+                        }
+                        oi1 = oi1 + 1u64
+                    }
+                    cap_locks.push(CapContractLock {
+                        name: cname,
+                        realm_mask: c_rmask,
+                        realm_str: c_rstr,
+                        ops: op_locks,
+                    })
+                }
+            },
+            taut_syntax.TopDecl.Layer(ld) => {
+                if ld.is_pub {
+                    let lname = ast.idents[ld.name.to_u64()].name.clone()
+                    let p_raw: Vec<str> = Vec.new()
+                    let pi_l: u32 = 0u32
+                    while pi_l < ld.provides.len {
+                        p_raw.push(ast.path_str(ast.id_pool[(ld.provides.start + pi_l).to_u64()]))
+                        pi_l = pi_l + 1u32
+                    }
+                    let u_raw: Vec<str> = Vec.new()
+                    let ui_l: u32 = 0u32
+                    while ui_l < ld.uses_clause.len {
+                        u_raw.push(ast.path_str(ast.id_pool[(ld.uses_clause.start + ui_l).to_u64()]))
+                        ui_l = ui_l + 1u32
+                    }
+                    let f_raw: Vec<str> = Vec.new()
+                    let fi_l: u32 = 0u32
+                    while fi_l < ld.fails_clause.len {
+                        f_raw.push(ast.path_str(ast.id_pool[(ld.fails_clause.start + fi_l).to_u64()]))
+                        fi_l = fi_l + 1u32
+                    }
+                    layer_locks.push(LayerContractLock {
+                        name: lname,
+                        is_scoped: ld.has_scope_param,
+                        provides: dedup_sort_strs(p_raw.view_of()),
+                        uses: dedup_sort_strs(u_raw.view_of()),
+                        fails: dedup_sort_strs(f_raw.view_of()),
+                        body_hash: compute_layer_body_hash(ast, ld),
+                    })
+                }
+            },
+            _ => {},
+        }
+        cl_di = cl_di + 1u64
+    }
+    let cn = cap_locks.len()
+    let ci1: u64 = 0u64
+    while ci1 < cn {
+        let ci2 = ci1 + 1u64
+        while ci2 < cn {
+            if cap_locks[ci2].name < cap_locks[ci1].name {
+                let tmp_c = clone_cap_lock(cap_locks[ci1])
+                cap_locks[ci1] = clone_cap_lock(cap_locks[ci2])
+                cap_locks[ci2] = tmp_c
+            }
+            ci2 = ci2 + 1u64
+        }
+        ci1 = ci1 + 1u64
+    }
+    let ln = layer_locks.len()
+    let li1: u64 = 0u64
+    while li1 < ln {
+        let li2 = li1 + 1u64
+        while li2 < ln {
+            if layer_locks[li2].name < layer_locks[li1].name {
+                let tmp_l = clone_layer_lock(layer_locks[li1])
+                layer_locks[li1] = clone_layer_lock(layer_locks[li2])
+                layer_locks[li2] = tmp_l
+            }
+            li2 = li2 + 1u64
+        }
+        li1 = li1 + 1u64
+    }
+
     sort_str_vec(mut assumes)
     sort_str_vec(mut machines)
     ModuleContractLock {
@@ -1331,6 +1612,8 @@ pub fn build_module_lock(
         assumes,
         machines,
         ffi_approvals,
+        caps: cap_locks,
+        layers: layer_locks,
         functions: fn_locks,
     }
 }
@@ -1417,6 +1700,12 @@ pub fn clone_mod_lock(ml: ModuleContractLock) -> ModuleContractLock {
         ffis.push(FfiApprovalLock { name: f.name.clone(), access: f.access.clone(), idempotent: f.idempotent, clauses: clone_str_vec(f.clauses.view_of()) })
         fi = fi + 1u64
     }
+    let caps_c: Vec<CapContractLock> = Vec.with_capacity(ml.caps.len())
+    let ci_c: u64 = 0u64
+    while ci_c < ml.caps.len() { caps_c.push(clone_cap_lock(ml.caps[ci_c])); ci_c = ci_c + 1u64 }
+    let layers_c: Vec<LayerContractLock> = Vec.with_capacity(ml.layers.len())
+    let li_c: u64 = 0u64
+    while li_c < ml.layers.len() { layers_c.push(clone_layer_lock(ml.layers[li_c])); li_c = li_c + 1u64 }
     ModuleContractLock {
         module_name: ml.module_name.clone(),
         realm: ml.realm.clone(),
@@ -1426,6 +1715,8 @@ pub fn clone_mod_lock(ml: ModuleContractLock) -> ModuleContractLock {
         assumes: clone_str_vec(ml.assumes.view_of()),
         machines: clone_str_vec(ml.machines.view_of()),
         ffi_approvals: ffis,
+        caps: caps_c,
+        layers: layers_c,
         functions: fns,
     }
 }
@@ -1497,6 +1788,58 @@ pub fn serialize_lockfile(lf: ContractLockfile) -> str {
             push_ljson_strs(mut out, ff.clauses.view_of())
             out.push_byte(125u8)
             ffi_i = ffi_i + 1u64
+        }
+        out.push_str("],\"caps\":[")
+        let cap_i: u64 = 0u64
+        while cap_i < m.caps.len() {
+            if cap_i > 0u64 { out.push_byte(44u8) }
+            let cp = m.caps[cap_i]
+            out.push_str("{\"name\":")
+            push_ljson_str(mut out, cp.name)
+            out.push_str(",\"realmMask\":")
+            out.push_str("${cp.realm_mask}")
+            out.push_str(",\"realm\":")
+            push_ljson_str(mut out, cp.realm_str)
+            out.push_str(",\"ops\":[")
+            let oi: u64 = 0u64
+            while oi < cp.ops.len() {
+                if oi > 0u64 { out.push_byte(44u8) }
+                let op = cp.ops[oi]
+                out.push_str("{\"name\":")
+                push_ljson_str(mut out, op.name)
+                out.push_str(",\"isPub\":")
+                out.push_str(if op.is_pub { "true" } else { "false" })
+                out.push_str(",\"signatureHash\":")
+                push_ljson_str(mut out, op.signature_hash)
+                out.push_str(",\"uses\":")
+                push_ljson_strs(mut out, op.uses.view_of())
+                out.push_str(",\"fails\":")
+                push_ljson_strs(mut out, op.fails.view_of())
+                out.push_byte(125u8)
+                oi = oi + 1u64
+            }
+            out.push_str("]}")
+            cap_i = cap_i + 1u64
+        }
+        out.push_str("],\"layers\":[")
+        let lay_i: u64 = 0u64
+        while lay_i < m.layers.len() {
+            if lay_i > 0u64 { out.push_byte(44u8) }
+            let ly = m.layers[lay_i]
+            out.push_str("{\"name\":")
+            push_ljson_str(mut out, ly.name)
+            out.push_str(",\"isScoped\":")
+            out.push_str(if ly.is_scoped { "true" } else { "false" })
+            out.push_str(",\"provides\":")
+            push_ljson_strs(mut out, ly.provides.view_of())
+            out.push_str(",\"uses\":")
+            push_ljson_strs(mut out, ly.uses.view_of())
+            out.push_str(",\"fails\":")
+            push_ljson_strs(mut out, ly.fails.view_of())
+            out.push_str(",\"bodyHash\":")
+            push_ljson_str(mut out, ly.body_hash)
+            out.push_byte(125u8)
+            lay_i = lay_i + 1u64
         }
         out.push_str("],\"functions\":{")
         let fi: u64 = 0u64
@@ -1748,10 +2091,86 @@ priv fn parse_ffi_approval_obj(mut p: LJson) -> FfiApprovalLock {
     ff
 }
 
+priv fn parse_cap_op_lock_obj(mut p: LJson) -> CapOpLock {
+    let op = CapOpLock { name: "", is_pub: true, signature_hash: "", uses: Vec.new(), fails: Vec.new() }
+    if !p.expect(123u8) { return op }
+    p.skip_ws()
+    if p.pos < p.s.len() && p.s.byte(p.pos) == 125u8 { p.pos = p.pos + 1u64; return op }
+    while p.pos < p.s.len() {
+        let key = match p.read_str() { Option.Some(k) => k, Option.None => break }
+        let _ = p.expect(58u8)
+        if key == "name" { op.name = p.read_str() ?? "" }
+        else if key == "isPub" { op.is_pub = p.read_bool() }
+        else if key == "signatureHash" { op.signature_hash = p.read_str() ?? "" }
+        else if key == "uses" { op.uses = p.read_str_vec() }
+        else if key == "fails" { op.fails = p.read_str_vec() }
+        else { p.skip_any() }
+        p.skip_ws()
+        if p.pos < p.s.len() && p.s.byte(p.pos) == 44u8 { p.pos = p.pos + 1u64 } else { break }
+    }
+    let _ = p.expect(125u8)
+    op
+}
+
+priv fn parse_cap_lock_obj(mut p: LJson) -> CapContractLock {
+    let cp = CapContractLock { name: "", realm_mask: 0u8, realm_str: "", ops: Vec.new() }
+    if !p.expect(123u8) { return cp }
+    p.skip_ws()
+    if p.pos < p.s.len() && p.s.byte(p.pos) == 125u8 { p.pos = p.pos + 1u64; return cp }
+    while p.pos < p.s.len() {
+        let key = match p.read_str() { Option.Some(k) => k, Option.None => break }
+        let _ = p.expect(58u8)
+        if key == "name" { cp.name = p.read_str() ?? "" }
+        else if key == "realmMask" { cp.realm_mask = p.read_u32().to_u8() }
+        else if key == "realm" { cp.realm_str = p.read_str() ?? "" }
+        else if key == "ops" {
+            if p.expect(91u8) {
+                p.skip_ws()
+                if !(p.pos < p.s.len() && p.s.byte(p.pos) == 93u8) {
+                    while p.pos < p.s.len() {
+                        cp.ops.push(parse_cap_op_lock_obj(mut p))
+                        p.skip_ws()
+                        if p.pos < p.s.len() && p.s.byte(p.pos) == 44u8 { p.pos = p.pos + 1u64 } else { break }
+                    }
+                }
+                let _ = p.expect(93u8)
+            }
+        }
+        else { p.skip_any() }
+        p.skip_ws()
+        if p.pos < p.s.len() && p.s.byte(p.pos) == 44u8 { p.pos = p.pos + 1u64 } else { break }
+    }
+    let _ = p.expect(125u8)
+    cp
+}
+
+priv fn parse_layer_lock_obj(mut p: LJson) -> LayerContractLock {
+    let ly = LayerContractLock { name: "", is_scoped: false, provides: Vec.new(), uses: Vec.new(), fails: Vec.new(), body_hash: "" }
+    if !p.expect(123u8) { return ly }
+    p.skip_ws()
+    if p.pos < p.s.len() && p.s.byte(p.pos) == 125u8 { p.pos = p.pos + 1u64; return ly }
+    while p.pos < p.s.len() {
+        let key = match p.read_str() { Option.Some(k) => k, Option.None => break }
+        let _ = p.expect(58u8)
+        if key == "name" { ly.name = p.read_str() ?? "" }
+        else if key == "isScoped" { ly.is_scoped = p.read_bool() }
+        else if key == "provides" { ly.provides = p.read_str_vec() }
+        else if key == "uses" { ly.uses = p.read_str_vec() }
+        else if key == "fails" { ly.fails = p.read_str_vec() }
+        else if key == "bodyHash" { ly.body_hash = p.read_str() ?? "" }
+        else { p.skip_any() }
+        p.skip_ws()
+        if p.pos < p.s.len() && p.s.byte(p.pos) == 44u8 { p.pos = p.pos + 1u64 } else { break }
+    }
+    let _ = p.expect(125u8)
+    ly
+}
+
 priv fn parse_mod_lock_obj(mut p: LJson) -> ModuleContractLock {
     let ml = ModuleContractLock {
         module_name: "", realm: "", level: "L0", types_hash: "", invariants_hash: "",
-        assumes: Vec.new(), machines: Vec.new(), ffi_approvals: Vec.new(), functions: Vec.new(),
+        assumes: Vec.new(), machines: Vec.new(), ffi_approvals: Vec.new(),
+        caps: Vec.new(), layers: Vec.new(), functions: Vec.new(),
     }
     if !p.expect(123u8) { return ml }
     p.skip_ws()
@@ -1772,6 +2191,32 @@ priv fn parse_mod_lock_obj(mut p: LJson) -> ModuleContractLock {
                 if !(p.pos < p.s.len() && p.s.byte(p.pos) == 93u8) {
                     while p.pos < p.s.len() {
                         ml.ffi_approvals.push(parse_ffi_approval_obj(mut p))
+                        p.skip_ws()
+                        if p.pos < p.s.len() && p.s.byte(p.pos) == 44u8 { p.pos = p.pos + 1u64 } else { break }
+                    }
+                }
+                let _ = p.expect(93u8)
+            }
+        }
+        else if key == "caps" {
+            if p.expect(91u8) {
+                p.skip_ws()
+                if !(p.pos < p.s.len() && p.s.byte(p.pos) == 93u8) {
+                    while p.pos < p.s.len() {
+                        ml.caps.push(parse_cap_lock_obj(mut p))
+                        p.skip_ws()
+                        if p.pos < p.s.len() && p.s.byte(p.pos) == 44u8 { p.pos = p.pos + 1u64 } else { break }
+                    }
+                }
+                let _ = p.expect(93u8)
+            }
+        }
+        else if key == "layers" {
+            if p.expect(91u8) {
+                p.skip_ws()
+                if !(p.pos < p.s.len() && p.s.byte(p.pos) == 93u8) {
+                    while p.pos < p.s.len() {
+                        ml.layers.push(parse_layer_lock_obj(mut p))
                         p.skip_ws()
                         if p.pos < p.s.len() && p.s.byte(p.pos) == 44u8 { p.pos = p.pos + 1u64 } else { break }
                     }

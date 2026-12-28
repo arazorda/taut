@@ -1171,13 +1171,33 @@ fn parse_top_decl(mut p: Parser) -> TopDecl fails { SyntaxDiag } {
         return parse_fn_decl(mut p, attrs, is_pub, false, FnModifier.Fn, start_sp)?
     }
 
-    // Phase 3A contextual `layer Name [provides { Cap, ... }] [uses { ... }] = { Cap: expr, ... } | <expr>`
+    // Phase 3A/6A contextual `layer Name [(scope: Scope(r))] [provides { Cap, ... }] [uses { ... }] [fails ...] = ...`
     if p_is_ctx(p, "layer", 0i64) && p_check(p, TokenKind.UpperIdent, 1i64) {
         let _ = p_advance(mut p)
         let name: u32 = p_expect_upper(mut p, "layer name")?
+        let has_scope_param: bool = false
+        let scope_param_name: u32 = NO_ID
+        let scope_region_name: u32 = NO_ID
+        if p_match(mut p, TokenKind.LParen) {
+            scope_param_name = p_expect_ident(mut p, "scope parameter name")?
+            let _ = p_expect(mut p, TokenKind.Colon, "':'")?
+            let sc_tok: Token = p_expect(mut p, TokenKind.UpperIdent, "'Scope'")?
+            if p_text(p, sc_tok) != "Scope" {
+                fail p_err_at(SyntaxCode.UnexpectedToken, "Scoped layer parameter must have type `Scope(r)`", sc_tok)
+            }
+            if p_match(mut p, TokenKind.LParen) {
+                scope_region_name = p_expect_ident(mut p, "scope region variable")?
+                let _ = p_expect(mut p, TokenKind.RParen, "')'")?
+            }
+            let _ = p_expect(mut p, TokenKind.RParen, "')'")?
+            has_scope_param = true
+        }
         let provides_ids: Vec<u32> = Vec.new()
         let has_uses: bool = false
         let uses_sr: SliceRange = SliceRange.empty()
+        let has_fails: bool = false
+        let fails_set: bool = false
+        let fails_sr: SliceRange = SliceRange.empty()
         if p_is_ctx(p, "provides", 0i64) {
             let _ = p_advance(mut p)
             let popen: Token = p_expect(mut p, TokenKind.LBrace, "'{'")?
@@ -1200,10 +1220,25 @@ fn parse_top_decl(mut p: Parser) -> TopDecl fails { SyntaxDiag } {
             let pclose: Token = p_expect(mut p, TokenKind.RBrace, "'}'")?
             p_check_trailing_comma(mut p, "layer provides list", popen, pclose, provides_ids.len(), p_first_sp, p_last_sp, p_has_tc, false)?
         }
-        if p_check(p, TokenKind.KwUses, 0i64) {
-            let (sr, _usp) = p_parse_uses_clause(mut p)?
-            has_uses = true
-            uses_sr = sr
+        loop {
+            if p_check(p, TokenKind.KwUses, 0i64) {
+                if has_uses {
+                    fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate `uses` clause in layer declaration", p_peek(p, 0i64))
+                }
+                let (sr, _usp) = p_parse_uses_clause(mut p)?
+                has_uses = true
+                uses_sr = sr
+            } else if p_check(p, TokenKind.KwFails, 0i64) {
+                if has_fails {
+                    fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate `fails` clause in layer declaration", p_peek(p, 0i64))
+                }
+                let (is_set, sr, _fsp) = p_parse_fails_clause(mut p)?
+                has_fails = true
+                fails_set = is_set
+                fails_sr = sr
+            } else {
+                break
+            }
         }
         let _ = p_expect(mut p, TokenKind.Eq, "'='")?
         let b_start: u32 = p.ast.layer_bindings.len().to_u32()
@@ -1211,7 +1246,10 @@ fn parse_top_decl(mut p: Parser) -> TopDecl fails { SyntaxDiag } {
         let has_body_expr: bool = false
         let body_expr: u32 = NO_ID
         let end_sp: NodeSpan = start_sp
-        if p_check(p, TokenKind.LBrace, 0i64) {
+        let is_legacy_binding_brace: bool = p_check(p, TokenKind.LBrace, 0i64)
+            && (p_check(p, TokenKind.RBrace, 1i64)
+                || (p_check(p, TokenKind.UpperIdent, 1i64) && p_check(p, TokenKind.Colon, 2i64)))
+        if is_legacy_binding_brace {
             let open: Token = p_advance(mut p)
             let has_tc: bool = false
             let first_sp: NodeSpan = NodeSpan.from_tok(open)
@@ -1244,8 +1282,10 @@ fn parse_top_decl(mut p: Parser) -> TopDecl fails { SyntaxDiag } {
         let b_sr = SliceRange { start: b_start, len: b_count.to_u32() }
         return TopDecl.Layer(LayerDecl {
             attrs, is_pub, name,
+            has_scope_param, scope_param_name, scope_region_name,
             provides: p_push_id_slice(mut p, provides_ids),
             has_uses, uses_clause: uses_sr,
+            has_fails, fails_set, fails_clause: fails_sr,
             bindings: b_sr,
             has_body_expr, body_expr,
             span: NodeSpan.merge(start_sp, end_sp),
@@ -1305,7 +1345,7 @@ fn parse_top_decl(mut p: Parser) -> TopDecl fails { SyntaxDiag } {
         })
     }
 
-    // Phase 1 L1 contextual `cap Name [in realm server | client | shared]`
+    // Phase 1 L1 / Phase 6A v3.4 contextual `cap Name [in realm server | client | shared] [{ CapOpDecl* }]`
     if p_is_ctx(p, "cap", 0i64) && p_check(p, TokenKind.UpperIdent, 1i64) {
         let _ = p_advance(mut p)
         let name: u32 = p_expect_upper(mut p, "capability name")?
@@ -1340,7 +1380,70 @@ fn parse_top_decl(mut p: Parser) -> TopDecl fails { SyntaxDiag } {
                 }
             }
         }
-        return TopDecl.Cap(CapDecl { attrs, is_pub, name, has_realm, realm, realm_mask, span: NodeSpan.merge(start_sp, end_sp) })
+        let ops_start: u32 = p.ast.cap_ops.len().to_u32()
+        let ops_items: Vec<CapOpDecl> = Vec.new()
+        if p_match(mut p, TokenKind.LBrace) {
+            while !p_check(p, TokenKind.RBrace, 0i64) && !p_is_end(p) {
+                let op_start_sp: NodeSpan = NodeSpan.from_tok(p_peek(p, 0i64))
+                let explicit_pub: bool = p_match(mut p, TokenKind.KwPub)
+                let op_is_pub: bool = if explicit_pub { true } else { is_pub }
+                let _ = p_expect(mut p, TokenKind.KwFn, "'fn' in capability body")?
+                let op_name: u32 = p_expect_ident(mut p, "capability operation name")?
+                let op_params: SliceRange = parse_fn_params(mut p, true)?
+                let _ = p_expect(mut p, TokenKind.Arrow, "'->'")?
+                let op_ret: u32 = p_parse_type(mut p)?
+                let op_end_sp: NodeSpan = p.ast.types[op_ret.to_u64()].span
+                let op_fails_set: bool = false
+                let op_fails: SliceRange = SliceRange.empty()
+                let op_has_fails: bool = false
+                let op_has_uses: bool = false
+                let op_uses: SliceRange = SliceRange.empty()
+                loop {
+                    if p_check(p, TokenKind.KwWhere, 0i64) {
+                        fail p_err_at(SyntaxCode.UnexpectedToken, "Capability operations must be monomorphic (`where` bounds are forbidden)", p_peek(p, 0i64))
+                    } else if p_check(p, TokenKind.KwFails, 0i64) {
+                        if op_has_fails {
+                            fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate `fails` clause on capability operation", p_peek(p, 0i64))
+                        }
+                        let (is_set, sr, fsp) = p_parse_fails_clause(mut p)?
+                        op_has_fails = true
+                        op_fails_set = is_set
+                        op_fails = sr
+                        op_end_sp = fsp
+                    } else if p_check(p, TokenKind.KwUses, 0i64) {
+                        if op_has_uses {
+                            fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate `uses` clause on capability operation", p_peek(p, 0i64))
+                        }
+                        let (sr, usp) = p_parse_uses_clause(mut p)?
+                        op_has_uses = true
+                        op_uses = sr
+                        op_end_sp = usp
+                    } else {
+                        break
+                    }
+                }
+                ops_items.push(CapOpDecl {
+                    is_pub: op_is_pub,
+                    explicit_pub,
+                    name: op_name,
+                    params: op_params,
+                    ret_type: op_ret,
+                    fails_set: op_fails_set,
+                    fails: op_fails,
+                    has_uses: op_has_uses,
+                    uses: op_uses,
+                    span: NodeSpan.merge(op_start_sp, op_end_sp),
+                })
+            }
+            let close_tok: Token = p_expect(mut p, TokenKind.RBrace, "'}'")?
+            end_sp = NodeSpan.from_tok(close_tok)
+        }
+        let ops_len: u32 = ops_items.len().to_u32()
+        for op_d in move ops_items {
+            p.ast.cap_ops.push(op_d)
+        }
+        let ops_sr = SliceRange { start: ops_start, len: ops_len }
+        return TopDecl.Cap(CapDecl { attrs, is_pub, name, has_realm, realm, realm_mask, ops: ops_sr, span: NodeSpan.merge(start_sp, end_sp) })
     }
 
     if p_is_ctx(p, "view", 0i64) {

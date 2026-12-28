@@ -419,8 +419,7 @@ pub fn ty_may_be_thenable(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId
 
 @inline(never)
 pub fn resolve_layer_cap_key(env: taut_typecheck.TypeEnv, mod_idx: u32, cap_nm: view str) -> str {
-    let segs: Vec<str> = Vec.new()
-    segs.push(cap_nm.to_owned())
+    let segs: Vec<str> = taut_typecheck.split_dot_path(cap_nm)
     let lk = taut_typecheck.resolve_symbol_path(env, mod_idx, segs)
     if lk.found && lk.kind == taut_typecheck.DECL_KIND_CAP {
         let c: view taut_typecheck.CapInfo = env.caps[lk.idx.to_u64()]
@@ -430,9 +429,38 @@ pub fn resolve_layer_cap_key(env: taut_typecheck.TypeEnv, mod_idx: u32, cap_nm: 
 }
 
 @inline(never)
+fn lookup_cap_for_js(env: taut_typecheck.TypeEnv, mod_idx: u32, cap_nm: view str) -> Option<u32> {
+    let segs: Vec<str> = taut_typecheck.split_dot_path(cap_nm)
+    if segs.len() == 0u64 { return .None }
+    let lk = taut_typecheck.resolve_symbol_path(env, mod_idx, segs)
+    if lk.found && !lk.is_private && lk.kind == taut_typecheck.DECL_KIND_CAP {
+        .Some(lk.idx)
+    } else {
+        .None
+    }
+}
+
+@inline(never)
 fn layer_arg_uses_async_env(env: taut_typecheck.TypeEnv, mod_idx: u32, ast: taut_syntax.Ast, layer_expr: u32) -> bool {
     let le = unwrap_paren_expr(ast, layer_expr)
     if le == taut_syntax.NO_ID || le.to_u64() >= ast.exprs.len() { return false }
+    match ast.exprs[le.to_u64()].kind {
+        taut_syntax.ExprKind.Call { callee, args, .. } => {
+            match field_chain_parts(ast, unwrap_paren_expr(ast, callee)) {
+                .Some((pre, fnm)) => {
+                    if pre == "Layer" && (fnm == "merge" || fnm == "compose") && args.len == 2u32 {
+                        let a0 = ast.call_args[args.start.to_u64()].value
+                        let a1 = ast.call_args[(args.start + 1u32).to_u64()].value
+                        return layer_arg_uses_async_env(env, mod_idx, ast, a0)
+                            || layer_arg_uses_async_env(env, mod_idx, ast, a1)
+                    }
+                }
+                .None => {}
+            }
+            return false
+        }
+        _ => {}
+    }
     let segs: Vec<str> = match ast.exprs[le.to_u64()].kind {
         taut_syntax.ExprKind.Var { name } => {
             let v: Vec<str> = Vec.new()
@@ -463,6 +491,245 @@ fn layer_arg_uses_async_env(env: taut_typecheck.TypeEnv, mod_idx: u32, ast: taut
 }
 
 @inline(never)
+pub fn is_layer_combinator_or_ref_js(env: taut_typecheck.TypeEnv, mod_idx: u32, ast: taut_syntax.Ast, expr_id: u32) -> bool {
+    let le = unwrap_paren_expr(ast, expr_id)
+    if le == taut_syntax.NO_ID || le.to_u64() >= ast.exprs.len() { return false }
+    match ast.exprs[le.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => {
+            let segs: Vec<str> = Vec.new()
+            segs.push(ast.idents[name.to_u64()].name.clone())
+            let lk = taut_typecheck.resolve_symbol_path(env, mod_idx, segs)
+            lk.found && !lk.is_private && lk.kind == taut_typecheck.DECL_KIND_LAYER
+        }
+        taut_syntax.ExprKind.PathExpr { path } => {
+            let p = ast.paths[path.to_u64()]
+            let segs: Vec<str> = Vec.with_capacity(p.segs.len.to_u64())
+            let i: u32 = 0u32
+            while i < p.segs.len { segs.push(ast.idents[(p.segs.start + i).to_u64()].name.clone()); i = i + 1u32 }
+            let lk = taut_typecheck.resolve_symbol_path(env, mod_idx, segs)
+            lk.found && !lk.is_private && lk.kind == taut_typecheck.DECL_KIND_LAYER
+        }
+        taut_syntax.ExprKind.Call { callee, args, .. } => {
+            match field_chain_parts(ast, unwrap_paren_expr(ast, callee)) {
+                .Some((pre, fnm)) => pre == "Layer" && (fnm == "merge" || fnm == "compose") && args.len == 2u32,
+                .None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+@inline(never)
+fn resolve_layer_sym_and_scoped(ctx: JsEmitCtx, layer_expr: u32) -> (str, bool, bool) {
+    let le = unwrap_paren_expr(ctx.ast, layer_expr)
+    match ctx.ast.exprs[le.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name: ln } => {
+            let lnm = ctx.ast.idents[ln.to_u64()].name
+            let segs: Vec<str> = Vec.new()
+            segs.push(lnm.clone())
+            let lk = taut_typecheck.resolve_symbol_path(ctx.type_env, ctx.mod_idx, segs)
+            let is_sc = lk.found && lk.kind == taut_typecheck.DECL_KIND_LAYER && ctx.type_env.layers[lk.idx.to_u64()].is_scoped
+            let is_as = lk.found && lk.kind == taut_typecheck.DECL_KIND_LAYER && uses_has_async(ctx.type_env.layers[lk.idx.to_u64()].uses_names.view_of())
+            (layer_fn_sym(ctx.mod_name, lnm), is_sc, is_as)
+        }
+        taut_syntax.ExprKind.PathExpr { path: lp } => {
+            let (lpre, llast) = path_parts(ctx.ast, lp)
+            let p = ctx.ast.paths[lp.to_u64()]
+            let segs: Vec<str> = Vec.with_capacity(p.segs.len.to_u64())
+            let i: u32 = 0u32
+            while i < p.segs.len { segs.push(ctx.ast.idents[(p.segs.start + i).to_u64()].name.clone()); i = i + 1u32 }
+            let lk = taut_typecheck.resolve_symbol_path(ctx.type_env, ctx.mod_idx, segs)
+            let is_sc = lk.found && lk.kind == taut_typecheck.DECL_KIND_LAYER && ctx.type_env.layers[lk.idx.to_u64()].is_scoped
+            let is_as = lk.found && lk.kind == taut_typecheck.DECL_KIND_LAYER && uses_has_async(ctx.type_env.layers[lk.idx.to_u64()].uses_names.view_of())
+            let sym = if lpre.is_empty() {
+                layer_fn_sym(ctx.mod_name, llast)
+            } else {
+                match resolve_mod_idx_js(ctx.type_env, ctx.mod_idx, lpre) {
+                    .Some(lmi) => {
+                        let lmn = mod_name_of_idx(ctx.type_env, lmi)
+                        if lmi == ctx.mod_idx {
+                            layer_fn_sym(lmn, llast)
+                        } else {
+                            "_M$$${mangle_mod_prefix(lmn)}.${layer_fn_sym(lmn, llast)}"
+                        }
+                    }
+                    .None => "_M$$${mangle_mod_prefix(lpre)}.${layer_fn_sym(lpre, llast)}",
+                }
+            }
+            (sym, is_sc, is_as)
+        }
+        _ => ("", false, false),
+    }
+}
+
+@inline(never)
+pub fn emit_layer_expr_js_str(
+    mut ctx: JsEmitCtx,
+    layer_expr: u32,
+    ctx_var: view str,
+    scope_var: view str,
+    allow_await: bool,
+) -> str {
+    let le = unwrap_paren_expr(ctx.ast, layer_expr)
+    match ctx.ast.exprs[le.to_u64()].kind {
+        taut_syntax.ExprKind.Call { callee, args, .. } => {
+            match field_chain_parts(ctx.ast, unwrap_paren_expr(ctx.ast, callee)) {
+                .Some((pre, fnm)) => {
+                    if pre == "Layer" && (fnm == "merge" || fnm == "compose") && args.len == 2u32 {
+                        let a0 = ctx.ast.call_args[args.start.to_u64()]
+                        let a1 = ctx.ast.call_args[(args.start + 1u32).to_u64()]
+                        let (e0, e1): (u32, u32) = if fnm == "compose" && a0.kind == 1u8 && a1.kind == 1u8 {
+                            let l0: view str = ctx.ast.idents[a0.label.to_u64()].name
+                            let l1: view str = ctx.ast.idents[a1.label.to_u64()].name
+                            if l0 == "over" && l1 == "base" { (a1.value, a0.value) } else { (a0.value, a1.value) }
+                        } else {
+                            (a0.value, a1.value)
+                        }
+                        let t1 = ctx.fresh_tmp()
+                        let t2 = ctx.fresh_tmp()
+                        let v1 = emit_layer_expr_js_str(mut ctx, e0, ctx_var, scope_var, allow_await)
+                        if fnm == "compose" {
+                            let c1 = ctx.fresh_tmp()
+                            let v2 = emit_layer_expr_js_str(mut ctx, e1, c1, scope_var, allow_await)
+                            let aw_pre = if allow_await { "await (async () => {" } else { "(() => {" }
+                            let aw_suf = if allow_await { "})()" } else { "})()" }
+                            return "${aw_pre} const ${t1} = ${v1}; if (${t1} && ${t1}._tautFail) return ${t1}; const ${c1} = (${ctx_var} && typeof ${ctx_var}.withCaps === \"function\") ? ${ctx_var}.withCaps(${t1}) : Object.freeze({ caps: Object.freeze({ ...(${ctx_var} ? ${ctx_var}.caps : undefined), ...${t1} }) }); const ${t2} = ${v2}; if (${t2} && ${t2}._tautFail) return ${t2}; return Object.freeze({ ...${t1}, ...${t2} }); ${aw_suf}"
+                        } else {
+                            let v2 = emit_layer_expr_js_str(mut ctx, e1, ctx_var, scope_var, allow_await)
+                            let aw_pre = if allow_await { "await (async () => {" } else { "(() => {" }
+                            let aw_suf = if allow_await { "})()" } else { "})()" }
+                            return "${aw_pre} const ${t1} = ${v1}; if (${t1} && ${t1}._tautFail) return ${t1}; const ${t2} = ${v2}; if (${t2} && ${t2}._tautFail) return ${t2}; return Object.freeze({ ...${t1}, ...${t2} }); ${aw_suf}"
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        _ => {}
+    }
+    let (lsym, is_sc, is_as) = resolve_layer_sym_and_scoped(ctx, le)
+    if lsym.len() == 0u64 {
+        return "{}"
+    }
+    let aw: view str = if allow_await && is_as { "await " } else { "" }
+    if is_sc && scope_var.len() > 0u64 {
+        "${aw}${lsym}(${ctx_var}, ${scope_var})"
+    } else {
+        "${aw}${lsym}(${ctx_var})"
+    }
+}
+
+@inline(never)
+pub fn cap_op_is_async(op: view taut_typecheck.CapOpInfo) -> bool {
+    uses_has_async(op.uses_names.view_of())
+}
+
+@inline(never)
+pub fn cap_op_has_caps(op: view taut_typecheck.CapOpInfo) -> bool {
+    let i: u64 = 0u64
+    while i < op.uses_names.len() {
+        if !taut_typecheck.is_erased_marker_cap(op.uses_names[i]) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+@inline(never)
+pub fn emit_cap_binding_val_js(mut ctx: JsEmitCtx, cap_nm: view str, val_expr: u32) -> str {
+    match lookup_cap_for_js(ctx.type_env, ctx.mod_idx, cap_nm) {
+        .Some(cidx) => {
+            if ctx.type_env.caps[cidx.to_u64()].ops.len() > 0u64 {
+                let unw = unwrap_paren_expr(ctx.ast, val_expr)
+                match ctx.ast.exprs[unw.to_u64()].kind {
+                    taut_syntax.ExprKind.RecordLit { spread, fields } => {
+                        if spread == taut_syntax.NO_ID {
+                            let saved_out = std.bytes.Bytes.new()
+                            let orig_out = std.mem.replace(mut ctx.out, saved_out)
+                            ctx.out.push_str("Object.freeze({ ")
+                            let fi: u32 = 0u32
+                            while fi < fields.len {
+                                if fi > 0u32 { ctx.out.push_str(", ") }
+                                let f_init = ctx.ast.field_inits[(fields.start + fi).to_u64()]
+                                let op_nm = ctx.ast.idents[f_init.name.to_u64()].name
+                                ctx.out.push_str(mangle_js_field(op_nm))
+                                ctx.out.push_str(": ")
+                                let op_has_c: bool = false
+                                let op_is_a: bool = false
+                                let op_has_f: bool = false
+                                let oi: u64 = 0u64
+                                while oi < ctx.type_env.caps[cidx.to_u64()].ops.len() {
+                                    if ctx.type_env.caps[cidx.to_u64()].ops[oi].name == op_nm {
+                                        op_has_c = cap_op_has_caps(ctx.type_env.caps[cidx.to_u64()].ops[oi])
+                                        op_is_a = cap_op_is_async(ctx.type_env.caps[cidx.to_u64()].ops[oi])
+                                        op_has_f = ctx.type_env.caps[cidx.to_u64()].ops[oi].fails_defs.len() > 0u64
+                                        break
+                                    }
+                                    oi = oi + 1u64
+                                }
+                                let val_u = unwrap_paren_expr(ctx.ast, f_init.value)
+                                if op_has_c {
+                                    match ctx.ast.exprs[val_u.to_u64()].kind {
+                                        taut_syntax.ExprKind.Lambda { params, body, .. } => {
+                                            if op_is_a { ctx.uses_async_runtime = true }
+                                            ctx.out.push_str(if op_is_a { "(async (_ctx" } else { "((_ctx" })
+                                            ctx.push_scope()
+                                            let pi: u32 = 0u32
+                                            while pi < params.len {
+                                                let lp = ctx.ast.lambda_params[(params.start + pi).to_u64()]
+                                                let pnm = ctx.ast.idents[lp.name.to_u64()].name
+                                                let pmang = mangle_js_ident(pnm)
+                                                ctx.out.push_str(", ")
+                                                ctx.out.push_str(pmang)
+                                                ctx.bind_local(pnm, pmang, js_no_type(), false)
+                                                pi = pi + 1u32
+                                            }
+                                            ctx.out.push_str(") => {\n")
+                                            let prev_a = ctx.in_async_fn
+                                            let prev_b = ctx.box_async_return
+                                            let prev_f = ctx.cur_fn_has_fails
+                                            let prev_ind = ctx.indent
+                                            ctx.in_async_fn = op_is_a
+                                            ctx.box_async_return = false
+                                            ctx.cur_fn_has_fails = op_has_f
+                                            ctx.indent = ctx.indent + 1u32
+                                            emit_block_as_body(mut ctx, body, true)
+                                            ctx.indent = prev_ind
+                                            ctx.in_async_fn = prev_a
+                                            ctx.box_async_return = prev_b
+                                            ctx.cur_fn_has_fails = prev_f
+                                            ctx.pop_scope()
+                                            ctx.out.push_str("})")
+                                        }
+                                        _ => {
+                                            let fjs = capture_expr_js(mut ctx, f_init.value)
+                                            ctx.out.push_str("((_ctx, ..._oa) => (${fjs})(..._oa))")
+                                        }
+                                    }
+                                } else {
+                                    let prev_f = ctx.cur_fn_has_fails
+                                    ctx.cur_fn_has_fails = op_has_f
+                                    emit_expr_js(mut ctx, f_init.value)
+                                    ctx.cur_fn_has_fails = prev_f
+                                }
+                                fi = fi + 1u32
+                            }
+                            ctx.out.push_str(" })")
+                            let cap_b = std.mem.replace(mut ctx.out, orig_out)
+                            return try { std.bytes.Bytes.into_str(move cap_b)? } catch { _ => "{}" }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    capture_expr_js(mut ctx, val_expr)
+}
+
+@inline(never)
 pub fn expr_uses_async_env(env: taut_typecheck.TypeEnv, mod_idx: u32, ast: taut_syntax.Ast, expr_id: u32) -> bool {
     if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() { return false }
     match ast.exprs[expr_id.to_u64()].kind {
@@ -475,13 +742,23 @@ pub fn expr_uses_async_env(env: taut_typecheck.TypeEnv, mod_idx: u32, ast: taut_
             if expr_is_async_builtin_call(ast, expr_id) { return true }
             match ast.exprs[unwrap_paren_expr(ast, callee).to_u64()].kind {
                 taut_syntax.ExprKind.Var { name } => {
-                    if ast.idents[name.to_u64()].name == "with_layer" && args.len == 2u32 {
-                        if layer_arg_uses_async_env(env, mod_idx, ast, ast.call_args[args.start.to_u64()].value) {
+                    let cnm = ast.idents[name.to_u64()].name
+                    if (cnm == "with_layer" || cnm == "with_scoped_layer") && (args.len == 2u32 || args.len == 3u32) {
+                        let l_idx_a: u32 = if cnm == "with_layer" && args.len == 3u32 { 1u32 } else { 0u32 }
+                        if layer_arg_uses_async_env(env, mod_idx, ast, ast.call_args[(args.start + l_idx_a).to_u64()].value) {
                             return true
                         }
                     }
                 },
                 _ => {},
+            }
+            match field_chain_parts(ast, unwrap_paren_expr(ast, callee)) {
+                .Some((pre, fnm)) => {
+                    if pre == "Layer" && (fnm == "merge" || fnm == "compose") && args.len == 2u32 {
+                        if layer_arg_uses_async_env(env, mod_idx, ast, expr_id) { return true }
+                    }
+                }
+                .None => {}
             }
             if expr_uses_async_env(env, mod_idx, ast, callee) { return true }
             if trailing_block != taut_syntax.NO_ID && expr_uses_async_env(env, mod_idx, ast, trailing_block) { return true }
@@ -567,11 +844,14 @@ fn expr_contains_await_ctx(ctx: JsEmitCtx, expr_id: u32) -> bool {
         taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
             match ast.exprs[unwrap_paren_expr(ast, callee).to_u64()].kind {
                 taut_syntax.ExprKind.Var { name } => {
-                    if ast.idents[name.to_u64()].name == "with_layer" && args.len == 2u32 {
-                        if layer_arg_uses_async_env(ctx.type_env, ctx.mod_idx, ast, ast.call_args[args.start.to_u64()].value) {
+                    let cnm = ast.idents[name.to_u64()].name
+                    if (cnm == "with_layer" || cnm == "with_scoped_layer") && (args.len == 2u32 || args.len == 3u32) {
+                        let l_idx_a: u32 = if cnm == "with_layer" && args.len == 3u32 { 1u32 } else { 0u32 }
+                        let cb_idx_a: u32 = if cnm == "with_layer" && args.len == 3u32 { 2u32 } else { 1u32 }
+                        if layer_arg_uses_async_env(ctx.type_env, ctx.mod_idx, ast, ast.call_args[(args.start + l_idx_a).to_u64()].value) {
                             return true
                         }
-                        let cb_wl = ast.call_args[(args.start + 1u32).to_u64()].value
+                        let cb_wl = ast.call_args[(args.start + cb_idx_a).to_u64()].value
                         if expr_cb_uses_async(ctx, cb_wl) { return true }
                     }
                 },
@@ -767,6 +1047,17 @@ pub fn uses_has_async(uses: [str]) -> bool {
 
 pub fn fn_info_is_async(f: view taut_typecheck.FnInfo) -> bool {
     uses_has_async(f.uses_names.view_of())
+}
+
+pub fn fn_info_has_caps(f: view taut_typecheck.FnInfo) -> bool {
+    let i: u64 = 0u64
+    while i < f.uses_names.len() {
+        if !taut_typecheck.is_erased_marker_cap(f.uses_names[i]) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
 }
 
 pub fn is_task_ty(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool {
@@ -4910,6 +5201,8 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
                             if fn_info_is_async(f) {
                                 ctx.uses_async_runtime = true
                                 ctx.out.push_str("((..._aa) => ${fsym}(_ctx, ..._aa))")
+                            } else if fn_info_has_caps(f) {
+                                ctx.out.push_str("((..._aa) => ${fsym}(_ctx, ..._aa))")
                             } else {
                                 ctx.out.push_str(fsym)
                             }
@@ -5033,6 +5326,8 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
                     let fsym = qualify_mod_sym(ctx, f.mod_idx, fn_raw_sym(mn, f.name))
                     if fn_info_is_async(f) {
                         ctx.uses_async_runtime = true
+                        ctx.out.push_str("((..._aa) => ${fsym}(_ctx, ..._aa))")
+                    } else if fn_info_has_caps(f) {
                         ctx.out.push_str("((..._aa) => ${fsym}(_ctx, ..._aa))")
                     } else {
                         ctx.out.push_str(fsym)
@@ -5555,6 +5850,31 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
             }
         }
         taut_syntax.ExprKind.StructLit { path, spread, fields } => {
+            if taut_syntax.Ast.is_provide_path(ctx.ast, path) {
+                let p_keys: Vec<str> = Vec.with_capacity(fields.len.to_u64())
+                let p_vals: Vec<str> = Vec.with_capacity(fields.len.to_u64())
+                let pfi: u32 = 0u32
+                while pfi < fields.len {
+                    let f_init = ctx.ast.field_inits[(fields.start + pfi).to_u64()]
+                    let cap_nm = ctx.ast.idents[f_init.name.to_u64()].name
+                    let cap_key = resolve_layer_cap_key(ctx.type_env, ctx.mod_idx, cap_nm)
+                    let vjs = emit_cap_binding_val_js(mut ctx, cap_nm, f_init.value)
+                    p_keys.push(cap_key)
+                    p_vals.push(vjs)
+                    pfi = pfi + 1u32
+                }
+                ctx.out.push_str("Object.freeze({ ")
+                let ki_p: u64 = 0u64
+                while ki_p < p_keys.len() {
+                    if ki_p > 0u64 { ctx.out.push_str(", ") }
+                    ctx.out.push_str(fg_json_str(p_keys[ki_p]))
+                    ctx.out.push_str(": ")
+                    ctx.out.push_str(p_vals[ki_p])
+                    ki_p = ki_p + 1u64
+                }
+                ctx.out.push_str(" })")
+                return
+            }
             let (pre, name) = path_parts(ctx.ast, path)
             // Record-shaped ADT or Error variant literal (canonical declared field order!).
             let sv_et = ctx.expr_ty(expr_id)
@@ -8570,6 +8890,18 @@ fn is_callee_fallible_js(ctx: JsEmitCtx, callee_expr_id: u32) -> bool {
             }
             let is_local = !(ctx.lookup_local_idx(pre) is .None)
             if !is_local {
+                match lookup_cap_for_js(ctx.type_env, ctx.mod_idx, pre) {
+                    .Some(cidx) => {
+                        let oi: u64 = 0u64
+                        while oi < ctx.type_env.caps[cidx.to_u64()].ops.len() {
+                            if ctx.type_env.caps[cidx.to_u64()].ops[oi].name == fn_name {
+                                return ctx.type_env.caps[cidx.to_u64()].ops[oi].fails_defs.len() > 0u64
+                            }
+                            oi = oi + 1u64
+                        }
+                    }
+                    .None => {}
+                }
                 match lookup_fn_info(ctx, pre, fn_name) {
                     .Some(fi) => return ctx.type_env.fns[fi.to_u64()].fails_defs.len() > 0u64,
                     .None => {}
@@ -12123,45 +12455,48 @@ fn emit_call_js(
                     ctx.out.push_byte(41u8)
                     return
                 }
-                if unm == "with_layer" && args.len == 2u32 {
-                    let l_arg = ctx.ast.call_args[args.start.to_u64()].value
-                    let cb_arg = ctx.ast.call_args[(args.start + 1u32).to_u64()].value
-                    let l_expr = unwrap_paren_expr(ctx.ast, l_arg)
-                    let l_sym: str = match ctx.ast.exprs[l_expr.to_u64()].kind {
-                        taut_syntax.ExprKind.Var { name: ln } => layer_fn_sym(ctx.mod_name, ctx.ast.idents[ln.to_u64()].name),
-                        taut_syntax.ExprKind.PathExpr { path: lp } => {
-                            let (lpre, llast) = path_parts(ctx.ast, lp)
-                            if lpre.is_empty() {
-                                layer_fn_sym(ctx.mod_name, llast)
-                            } else {
-                                match resolve_mod_idx_js(ctx.type_env, ctx.mod_idx, lpre) {
-                                    .Some(lmi) => {
-                                        let lmn = mod_name_of_idx(ctx.type_env, lmi)
-                                        if lmi == ctx.mod_idx {
-                                            layer_fn_sym(lmn, llast)
-                                        } else {
-                                            "_M$$${mangle_mod_prefix(lmn)}.${layer_fn_sym(lmn, llast)}"
-                                        }
-                                    }
-                                    .None => "_M$$${mangle_mod_prefix(lpre)}.${layer_fn_sym(lpre, llast)}",
-                                }
-                            }
-                        }
-                        _ => "",
-                    }
-                    let wl_async = ctx.in_async_fn
-                    let wl_cp = ctx.smap_mark()
-                    if wl_async {
-                        ctx.uses_async_runtime = true
-                        ctx.out.push_str("_tautUnbox(await (async () => { const _lv = ")
-                        if l_sym.len() > 0u64 { ctx.out.push_str("await ${l_sym}(_ctx)") } else { ctx.out.push_str("{}") }
-                        ctx.out.push_str("; return await (async (_ctx) => await (")
-                        emit_phase3a_cb(mut ctx, cb_arg, false, false, false, true)
-                        ctx.out.push_str(")())(_ctx ? Object.assign(Object.create(Object.getPrototypeOf(_ctx)), _ctx, { caps: Object.freeze({ ...(_ctx.caps), ..._lv }) }) : Object.freeze({ caps: Object.freeze({ ..._lv }) })); })())")
+                if (unm == "with_layer" && (args.len == 2u32 || args.len == 3u32)) || (unm == "with_scoped_layer" && args.len == 2u32) {
+                    let is_auto_sc: bool = unm == "with_scoped_layer"
+                    let has_sc_arg: bool = unm == "with_layer" && args.len == 3u32
+                    let sc_arg_js: str = if has_sc_arg {
+                        capture_expr_js(mut ctx, ctx.ast.call_args[args.start.to_u64()].value)
                     } else {
-                        ctx.out.push_str("((_p) => { const _lv = ")
-                        if l_sym.len() > 0u64 { ctx.out.push_str("${l_sym}(_p)") } else { ctx.out.push_str("{}") }
-                        ctx.out.push_str("; const _ctx = _p ? Object.assign(Object.create(Object.getPrototypeOf(_p)), _p, { caps: Object.freeze({ ...(_p.caps), ..._lv }) }) : Object.freeze({ caps: Object.freeze({ ..._lv }) }); return (")
+                        ""
+                    }
+                    let l_arg = ctx.ast.call_args[(args.start + if has_sc_arg { 1u32 } else { 0u32 }).to_u64()].value
+                    let cb_arg = ctx.ast.call_args[(args.start + if has_sc_arg { 2u32 } else { 1u32 }).to_u64()].value
+                    let wl_async: bool = ctx.in_async_fn
+                    let wl_cp = ctx.smap_mark()
+                    if is_auto_sc {
+                        if wl_async {
+                            ctx.uses_async_runtime = true
+                            let lv_eval: str = emit_layer_expr_js_str(mut ctx, l_arg, "_sc", "_sc", true)
+                            ctx.out.push_str("_tautUnbox(await _ctx.withScope(async (_sc) => { const _lv = ${lv_eval}; if (_lv && _lv._tautFail) return _lv; return await (async (_ctx) => await (")
+                            emit_phase3a_cb(mut ctx, cb_arg, false, false, false, true)
+                            ctx.out.push_str(")())(_sc.withCaps(_lv)); }))")
+                        } else {
+                            let lv_eval: str = emit_layer_expr_js_str(mut ctx, l_arg, "_sc", "_sc", false)
+                            ctx.out.push_str("((_p) => { const _fn = []; const _sc = { onExit(f) { _fn.push([f, 1]); }, onAbort(f) { _fn.push([f, 0]); }, caps: _p ? _p.caps : undefined, withCaps(lv) { return Object.freeze({ onExit: this.onExit, onAbort: this.onAbort, caps: Object.freeze({ ...this.caps, ...lv }), withCaps: this.withCaps }); } }; let _ab = 0, _r; try { const _lv = ${lv_eval}; if (_lv && _lv._tautFail) { _ab = 1; return _lv; } const _ctx = _sc.withCaps(_lv); _r = (")
+                            let saved_wl_a = ctx.in_async_fn
+                            let saved_wl_b = ctx.box_async_return
+                            ctx.in_async_fn = false
+                            ctx.box_async_return = false
+                            emit_expr_js(mut ctx, cb_arg)
+                            ctx.out.push_str(")(); if (_r && _r._tautFail) _ab = 1; return _r; } catch (_e) { _ab = 1; throw _e; } finally { let _fe; while (_fn.length) { const [f, ex] = _fn.pop(); if (_ab || ex) { try { f(); } catch (e) { if (!_fe) _fe = e; } } } if (!_ab && _fe) throw _fe; } })(typeof _ctx !== \"undefined\" ? _ctx : null)")
+                            ctx.in_async_fn = saved_wl_a
+                            ctx.box_async_return = saved_wl_b
+                        }
+                    } else if wl_async {
+                        ctx.uses_async_runtime = true
+                        let sc_var_w: str = if has_sc_arg { sc_arg_js.clone() } else { "" }
+                        let lv_eval: str = emit_layer_expr_js_str(mut ctx, l_arg, "_ctx", sc_var_w, true)
+                        ctx.out.push_str("_tautUnbox(await (async () => { const _lv = ${lv_eval}; if (_lv && _lv._tautFail) return _lv; return await (async (_ctx) => await (")
+                        emit_phase3a_cb(mut ctx, cb_arg, false, false, false, true)
+                        ctx.out.push_str(")())((_ctx && typeof _ctx.withCaps === \"function\") ? _ctx.withCaps(_lv) : Object.freeze({ caps: Object.freeze({ ...(_ctx ? _ctx.caps : undefined), ..._lv }) })); })())")
+                    } else {
+                        let sc_var_w: str = if has_sc_arg { sc_arg_js.clone() } else { "" }
+                        let lv_eval: str = emit_layer_expr_js_str(mut ctx, l_arg, "_p", sc_var_w, false)
+                        ctx.out.push_str("((_p) => { const _lv = ${lv_eval}; if (_lv && _lv._tautFail) return _lv; const _ctx = (_p && typeof _p.withCaps === \"function\") ? _p.withCaps(_lv) : Object.freeze({ caps: Object.freeze({ ...(_p ? _p.caps : undefined), ..._lv }) }); return (")
                         let saved_wl_a = ctx.in_async_fn
                         let saved_wl_b = ctx.box_async_return
                         ctx.in_async_fn = false
@@ -12739,6 +13074,54 @@ fn emit_call_js(
                     }
                     .None => {}
                 }
+                // Capability operation call `Cap.op(...)` / `Mod.Cap.op(...)` (Phase 6A v3.4 §A.5).
+                match lookup_cap_for_js(ctx.type_env, ctx.mod_idx, pre) {
+                    .Some(cidx) => {
+                        let cinfo = ctx.type_env.caps[cidx.to_u64()]
+                        let qkey = "${mod_name_of_idx(ctx.type_env, cinfo.mod_idx)}.${cinfo.name}"
+                        let op_opt: Option<taut_typecheck.CapOpInfo> = .None
+                        let oi: u64 = 0u64
+                        while oi < cinfo.ops.len() {
+                            if cinfo.ops[oi].name == fn_name {
+                                op_opt = .Some(cinfo.ops[oi].clone())
+                                break
+                            }
+                            oi = oi + 1u64
+                        }
+                        match op_opt {
+                            .Some(op) => {
+                                let ordered_ids = collect_ordered_arg_ids(ctx.ast, args, pipe_left, op.param_names.view_of())
+                                let op_has_c = cap_op_has_caps(op)
+                                let op_is_a = cap_op_is_async(op)
+                                if op_is_a { ctx.uses_async_runtime = true }
+                                let pfx: str = if op_has_c {
+                                    if ordered_ids.len() > 0u64 {
+                                        "_ctx.caps[${fg_json_str(qkey)}].${mangle_js_field(op.name)}(_ctx, "
+                                    } else {
+                                        "_ctx.caps[${fg_json_str(qkey)}].${mangle_js_field(op.name)}(_ctx"
+                                    }
+                                } else {
+                                    "_ctx.caps[${fg_json_str(qkey)}].${mangle_js_field(op.name)}("
+                                }
+                                let cap_cp = ctx.smap_mark()
+                                emit_call_cbv_inplace(mut ctx, pfx, ordered_ids.view_of(), op.param_types.view_of(), ")")
+                                if op.fails_defs.len() > 0u64 && !op_is_a && (ctx.cur_fn_has_fails || ctx.in_try_body) && !ctx.suppress_implicit_try {
+                                    let cv: [u8] = ctx.out.view_of()[cap_cp.out_len..ctx.out.len()]
+                                    let cb = std.bytes.Bytes.with_capacity(cv.len())
+                                    cb.push_bytes(cv)
+                                    ctx.restore_smap(cap_cp)
+                                    let cs = try { std.bytes.Bytes.into_str(move cb)? } catch { _ => "undefined" }
+                                    let ct = ctx.fresh_tmp()
+                                    ctx.pending_stmts.push_str("const ${ct} = ${cs};\nif (${ct} && ${ct}._tautFail) return ${ct};\n")
+                                    ctx.out.push_str(ct)
+                                }
+                                return
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
                 // Qualified module function call (`Billing.Ledger.transfer(...)`).
                 match lookup_fn_info(ctx, pre, fn_name) {
                     .Some(fi) => {
@@ -12793,6 +13176,9 @@ fn emit_call_js(
                         }
                         if fn_info_is_async(f) {
                             ctx.uses_async_runtime = true
+                            let apfx: str = if ordered_ids.len() > 0u64 { "${fn_sym}(_ctx, " } else { "${fn_sym}(_ctx" }
+                            emit_call_cbv_inplace(mut ctx, apfx, ordered_ids.view_of(), f_ptys.view_of(), ")")
+                        } else if fn_info_has_caps(f) {
                             let apfx: str = if ordered_ids.len() > 0u64 { "${fn_sym}(_ctx, " } else { "${fn_sym}(_ctx" }
                             emit_call_cbv_inplace(mut ctx, apfx, ordered_ids.view_of(), f_ptys.view_of(), ")")
                         } else if f_tps.len() > 0u64 {
@@ -13048,6 +13434,9 @@ fn emit_call_js(
                 let fn_sym = qualify_mod_sym(ctx, f.mod_idx, fn_raw_sym(mn, f.name))
                 if fn_info_is_async(f) {
                     ctx.uses_async_runtime = true
+                    let apfx: str = if arg_ids.len() > 0u64 { "${fn_sym}(_ctx, " } else { "${fn_sym}(_ctx" }
+                    emit_call_cbv_inplace(mut ctx, apfx, arg_ids.view_of(), f_ptys.view_of(), ")")
+                } else if fn_info_has_caps(f) {
                     let apfx: str = if arg_ids.len() > 0u64 { "${fn_sym}(_ctx, " } else { "${fn_sym}(_ctx" }
                     emit_call_cbv_inplace(mut ctx, apfx, arg_ids.view_of(), f_ptys.view_of(), ")")
                 } else if f_tps.len() > 0u64 {
@@ -13856,8 +14245,24 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
         ctx.out.push_str(")); })())")
         return true
     }
-    // Phase 3A structured concurrency (`Scope.*`, `Task.join`, `Schedule.retry`).
+    // Phase 3A/6A structured concurrency (`Scope.*`, `Task.join`, `Schedule.retry`).
     if mod_ns == "Scope" {
+        if fn_name == "on_abort" && arg_ids.len() == 2u64 {
+            if ctx.in_async_fn { ctx.uses_async_runtime = true }
+            emit_expr_js(mut ctx, arg_ids[0])
+            ctx.out.push_str(".onAbort(")
+            emit_phase3a_cb(mut ctx, arg_ids[1], false, false, false, false)
+            if ctx.in_async_fn { ctx.out.push_str(", _ctx)") } else { ctx.out.push_byte(41u8) }
+            return true
+        }
+        if fn_name == "on_exit" && arg_ids.len() == 2u64 {
+            if ctx.in_async_fn { ctx.uses_async_runtime = true }
+            emit_expr_js(mut ctx, arg_ids[0])
+            ctx.out.push_str(".onExit(")
+            emit_phase3a_cb(mut ctx, arg_ids[1], false, false, false, false)
+            if ctx.in_async_fn { ctx.out.push_str(", _ctx)") } else { ctx.out.push_byte(41u8) }
+            return true
+        }
         ctx.uses_async_runtime = true
         if fn_name == "spawn" && arg_ids.len() == 2u64 {
             ctx.out.push_str("_ctx.spawn(")
@@ -13865,13 +14270,6 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
             ctx.out.push_str(", ")
             emit_phase3a_cb(mut ctx, arg_ids[1], false, true, false, true)
             ctx.out.push_byte(41u8)
-            return true
-        }
-        if fn_name == "on_abort" && arg_ids.len() == 2u64 {
-            emit_expr_js(mut ctx, arg_ids[0])
-            ctx.out.push_str(".onAbort(")
-            emit_phase3a_cb(mut ctx, arg_ids[1], false, false, false, false)
-            ctx.out.push_str(", _ctx)")
             return true
         }
         if fn_name == "sleep" && arg_ids.len() == 1u64 {

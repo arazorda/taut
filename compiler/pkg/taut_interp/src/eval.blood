@@ -68,6 +68,9 @@ pub struct Interp {
     pub in_contains_arg: bool,
     pub in_eq_rhs: bool,
     pub in_eq_lhs: bool,
+    pub cap_env: Vec<std.Map<str, ValId>>,
+    pub scope_finalizers: Vec<Vec<(u32, bool)>>,
+    pub refs: Vec<ValId>,
 }
 
 fn Interp.push_env(mut rt: Interp, parent: u32) -> u32 {
@@ -489,6 +492,9 @@ pub fn Interp.new_with_reports(
         in_contains_arg: false,
         in_eq_rhs: false,
         in_eq_lhs: false,
+        cap_env: Vec.new(),
+        scope_finalizers: Vec.new(),
+        refs: Vec.new(),
     }
 }
 
@@ -3627,7 +3633,224 @@ fn Interp.eval_record_arm(mut rt: Interp, expr_id: CoreId, exp_ty: taut_typechec
 }
 
 @inline(never)
+fn Interp.resolve_cap_qname_interp(rt: Interp, cap_nm: view str) -> str {
+    let segs: Vec<str> = taut_typecheck.split_dot_path(cap_nm)
+    let emi: u32 = rt.modules[rt.cur_mod_idx.to_u64()].cur_env_mod_idx
+    if segs.len() > 0u64 {
+        let lk = taut_typecheck.resolve_symbol_path(rt.env, emi, segs)
+        if lk.found && !lk.is_private && lk.kind == taut_typecheck.DECL_KIND_CAP {
+            return rt.env.cap_qname(lk.idx)
+        }
+    }
+    cap_nm.to_owned()
+}
+
+fn Interp.push_merged_caps(mut rt: Interp, rec_val: ValId) {
+    let next_m: std.Map<str, ValId> = if rt.cap_env.len() > 0u64 {
+        rt.cap_env[rt.cap_env.len() - 1u64].clone()
+    } else {
+        std.Map.new()
+    }
+    match rt.vp.vals[rec_val.raw.to_u64()] {
+        Value.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                let vf: view ValField = rt.vp.fields[(fields.start + i).to_u64()]
+                next_m.insert(vf.name.clone(), vf.val)
+                i = i + 1u32
+            }
+        },
+        _ => {},
+    }
+    rt.cap_env.push(next_m)
+}
+
+fn Interp.merge_cap_records(mut rt: Interp, r1: ValId, r2: ValId) -> ValId {
+    let names: Vec<str> = Vec.new()
+    let vals: Vec<ValId> = Vec.new()
+    match rt.vp.vals[r1.raw.to_u64()] {
+        Value.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                let vf: view ValField = rt.vp.fields[(fields.start + i).to_u64()]
+                names.push(vf.name.clone())
+                vals.push(vf.val)
+                i = i + 1u32
+            }
+        },
+        _ => {},
+    }
+    match rt.vp.vals[r2.raw.to_u64()] {
+        Value.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                let vf: view ValField = rt.vp.fields[(fields.start + i).to_u64()]
+                let replaced: bool = false
+                let k: u64 = 0u64
+                while k < names.len() {
+                    if names[k] == vf.name { vals[k] = vf.val; replaced = true; break }
+                    k = k + 1u64
+                }
+                if !replaced {
+                    names.push(vf.name.clone())
+                    vals.push(vf.val)
+                }
+                i = i + 1u32
+            }
+        },
+        _ => {},
+    }
+    rt.vp.mk_record(names.view_of(), vals.view_of())
+}
+
+fn Interp.eval_layer_core_expr(mut rt: Interp, expr_id: CoreId, env_id: u32, scope_val: ValId) -> EvalSig fails { InterpTrap } {
+    let ce: CoreExpr = rt.modules[rt.cur_mod_idx.to_u64()].exprs[expr_id.raw.to_u64()].clone()
+    match ce {
+        CoreExpr.Call { callee, args, .. } => {
+            let cal_ce: CoreExpr = rt.modules[rt.cur_mod_idx.to_u64()].exprs[callee.raw.to_u64()].clone()
+            match cal_ce {
+                CoreExpr.Field { target, field } => {
+                    let is_layer_ns: bool = match rt.field_chain_ns(target, env_id, false) {
+                        .Some(ns) => ns == "Layer",
+                        .None => false,
+                    }
+                    if is_layer_ns && (field == "merge" || field == "compose") && args.len == 2u32 {
+                        let a0: CoreCallArg = rt.modules[rt.cur_mod_idx.to_u64()].args[args.start.to_u64()].clone()
+                        let a1: CoreCallArg = rt.modules[rt.cur_mod_idx.to_u64()].args[(args.start + 1u32).to_u64()].clone()
+                        let (e0, e1): (CoreId, CoreId) = if field == "compose" && a0.kind == 1u8 && a1.kind == 1u8 && a0.label == "over" && a1.label == "base" {
+                            (a1.value, a0.value)
+                        } else {
+                            (a0.value, a1.value)
+                        }
+                        let s1 = rt.eval_layer_core_expr(e0, env_id, scope_val)?
+                        if s1.kind != 0u8 { return s1 }
+                        if field == "compose" {
+                            rt.push_merged_caps(s1.val)
+                            let s2 = rt.eval_layer_core_expr(e1, env_id, scope_val)?
+                            try { let _ = rt.cap_env.pop()? } catch { _ => {} }
+                            if s2.kind != 0u8 { return s2 }
+                            return sig_ok(rt.merge_cap_records(s1.val, s2.val))
+                        } else {
+                            let s2 = rt.eval_layer_core_expr(e1, env_id, scope_val)?
+                            if s2.kind != 0u8 { return s2 }
+                            return sig_ok(rt.merge_cap_records(s1.val, s2.val))
+                        }
+                    }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    let (lmod_idx, lidx_opt): (u32, Option<u32>) = match ce {
+        CoreExpr.Var { name: lnm } => (rt.cur_mod_idx, rt.modules[rt.cur_mod_idx.to_u64()].find_layer(lnm)),
+        CoreExpr.Path { segs } => {
+            if segs.len() >= 2u64 {
+                let mb = std.bytes.Bytes.new()
+                let si: u64 = 0u64
+                while si + 1u64 < segs.len() {
+                    if si > 0u64 { mb.push_byte(46u8) }
+                    mb.push_str(segs[si])
+                    si = si + 1u64
+                }
+                let mp = try { std.bytes.Bytes.into_str(move mb)? } catch { _ => "" }
+                let lm = segs[segs.len() - 1u64]
+                match rt.resolve_mod_idx(mp) {
+                    .Some(tmi) => (tmi, rt.modules[tmi.to_u64()].find_layer(lm)),
+                    .None => (rt.cur_mod_idx, .None),
+                }
+            } else if segs.len() == 1u64 {
+                (rt.cur_mod_idx, rt.modules[rt.cur_mod_idx.to_u64()].find_layer(segs[0u64]))
+            } else {
+                (rt.cur_mod_idx, .None)
+            }
+        },
+        _ => (rt.cur_mod_idx, .None),
+    }
+    match lidx_opt {
+        .Some(lidx) => {
+            let saved_mod = rt.cur_mod_idx
+            rt.cur_mod_idx = lmod_idx
+            let is_sc = rt.modules[lmod_idx.to_u64()].layers[lidx.to_u64()].is_scoped
+            let sc_pnm = rt.modules[lmod_idx.to_u64()].layers[lidx.to_u64()].scope_param_name.clone()
+            let has_be = rt.modules[lmod_idx.to_u64()].layers[lidx.to_u64()].has_body_expr
+            let be_id = rt.modules[lmod_idx.to_u64()].layers[lidx.to_u64()].body_expr
+            let blen = rt.modules[lmod_idx.to_u64()].layers[lidx.to_u64()].binding_exprs.len()
+            let l_env: u32 = rt.push_env(NO_VAL)
+            if is_sc && sc_pnm.len() > 0u64 {
+                rt.bind(l_env, sc_pnm, scope_val)
+            }
+            if has_be && be_id.raw != NO_CORE {
+                let be_ce: CoreExpr = rt.modules[lmod_idx.to_u64()].exprs[be_id.raw.to_u64()].clone()
+                let is_sub_layer: bool = match be_ce {
+                    CoreExpr.Var { name: bn } => !(rt.modules[lmod_idx.to_u64()].find_layer(bn) is .None),
+                    CoreExpr.Call { callee: bc, .. } => match rt.modules[lmod_idx.to_u64()].exprs[bc.raw.to_u64()] {
+                        CoreExpr.Field { target: bt, field: bf } => match rt.field_chain_ns(bt, l_env, false) {
+                            .Some(ns) => ns == "Layer" && (bf == "merge" || bf == "compose"),
+                            .None => false,
+                        },
+                        _ => false,
+                    },
+                    _ => false,
+                }
+                let bs = if is_sub_layer {
+                    rt.eval_layer_core_expr(be_id, l_env, scope_val)?
+                } else {
+                    rt.eval_expr(be_id, l_env, false)?
+                }
+                rt.cur_mod_idx = saved_mod
+                return bs
+            }
+            let rnames: Vec<str> = Vec.with_capacity(blen)
+            let rvals: Vec<ValId> = Vec.with_capacity(blen)
+            let bi: u64 = 0u64
+            while bi < blen {
+                let cap_nm = rt.modules[lmod_idx.to_u64()].layers[lidx.to_u64()].binding_caps[bi].clone()
+                let eid_b = rt.modules[lmod_idx.to_u64()].layers[lidx.to_u64()].binding_exprs[bi]
+                let bs = rt.eval_expr(eid_b, l_env, false)?
+                if bs.kind != 0u8 { rt.cur_mod_idx = saved_mod; return bs }
+                let qn = rt.resolve_cap_qname_interp(cap_nm)
+                rnames.push(qn)
+                rvals.push(bs.val)
+                bi = bi + 1u64
+            }
+            rt.cur_mod_idx = saved_mod
+            sig_ok(rt.vp.mk_record(rnames.view_of(), rvals.view_of()))
+        },
+        .None => rt.eval_expr(expr_id, env_id, false)?,
+    }
+}
+
+fn Interp.run_scope_finalizers(mut rt: Interp, aborted: bool) fails { InterpTrap } {
+    if rt.scope_finalizers.len() == 0u64 { return }
+    let frame: Vec<(u32, bool)> = try { rt.scope_finalizers.pop()? } catch { _ => return }
+    let i: u64 = frame.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let (cl_idx, is_exit) = frame[i]
+        if aborted || is_exit {
+            let empty_vs: Vec<ValId> = Vec.new()
+            let _ = rt.call_closure(cl_idx, empty_vs)?
+        }
+    }
+}
+
 fn Interp.eval_struct_lit_arm(mut rt: Interp, expr_id: CoreId, exp_ty: taut_typecheck.TypeId, segs: Vec<str>, spread: CoreId, fields: CoreRange, env_id: u32, cur_gh: bool) -> EvalSig fails { InterpTrap } {
+    if segs.len() == 1u64 && segs[0u64] == "$$provide" {
+        let pnames: Vec<str> = Vec.with_capacity(fields.len.to_u64())
+        let pvals: Vec<ValId> = Vec.with_capacity(fields.len.to_u64())
+        let fi: u32 = 0u32
+        while fi < fields.len {
+            let cf: CoreField = rt.modules[rt.cur_mod_idx.to_u64()].fields[(fields.start + fi).to_u64()].clone()
+            let s = rt.eval_expr(cf.value, env_id, false)?
+            if s.kind != 0u8 { return s }
+            let qn = rt.resolve_cap_qname_interp(cf.name)
+            pnames.push(qn)
+            pvals.push(s.val)
+            fi = fi + 1u32
+        }
+        return sig_ok(rt.vp.mk_record(pnames.view_of(), pvals.view_of()))
+    }
     let eff_ty: taut_typecheck.TypeId = if exp_ty.raw != taut_typecheck.NO_TYPE {
         exp_ty
     } else if expr_id.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
@@ -7129,6 +7352,113 @@ fn Interp.eval_call_ns_field_arm(
             match ns_opt {
                 .Some(ns_raw) => {
                     let ns: view str = if ns_raw.starts_with("Core.") { ns_raw[5u64..ns_raw.len()] } else { ns_raw }
+                    // Phase 6A v3.4: Ref.new / Ref.get / Ref.set in sync scoped layers
+                    if ns == "Ref" && (field == "new" || field == "get" || field == "set") && !has_lhs {
+                        let empty_n_r: Vec<str> = Vec.new()
+                        let empty_t_r: Vec<taut_typecheck.TypeId> = Vec.new()
+                        let (aborted_r, ab_sig_r, vals_r) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, empty_n_r, empty_t_r)?
+                        if aborted_r { return Option.Some(ab_sig_r) }
+                        if field == "new" && vals_r.len() == 1u64 {
+                            let ridx: i64 = rt.refs.len().to_i64()
+                            rt.refs.push(vals_r[0u64])
+                            let idv = rt.vp.mk_int(ridx)
+                            return Option.Some(sig_ok(rt.vp.push(Value.Opaque { def_name: "$$Ref", def_id: 4294967294u32, inner: idv })))
+                        }
+                        if field == "get" && vals_r.len() == 1u64 {
+                            let ridx_g: u64 = match rt.vp.vals[vals_r[0u64].raw.to_u64()] {
+                                Value.Opaque { def_id, inner, .. } => if def_id == 4294967294u32 {
+                                    match rt.vp.vals[inner.raw.to_u64()] { Value.Int53 { val } => val.to_u64(), _ => 0u64 }
+                                } else {
+                                    fail InterpTrap.new(TrapKind.TypeError, "Ref.get expects a Ref")
+                                },
+                                _ => fail InterpTrap.new(TrapKind.TypeError, "Ref.get expects a Ref"),
+                            }
+                            if ridx_g < rt.refs.len() {
+                                return Option.Some(sig_ok(rt.refs[ridx_g]))
+                            }
+                            fail InterpTrap.new(TrapKind.TypeError, "Ref.get invalid ref index")
+                        }
+                        if field == "set" && vals_r.len() == 2u64 {
+                            let ridx_s: u64 = match rt.vp.vals[vals_r[0u64].raw.to_u64()] {
+                                Value.Opaque { def_id, inner, .. } => if def_id == 4294967294u32 {
+                                    match rt.vp.vals[inner.raw.to_u64()] { Value.Int53 { val } => val.to_u64(), _ => 0u64 }
+                                } else {
+                                    fail InterpTrap.new(TrapKind.TypeError, "Ref.set expects a Ref")
+                                },
+                                _ => fail InterpTrap.new(TrapKind.TypeError, "Ref.set expects a Ref"),
+                            }
+                            if ridx_s < rt.refs.len() {
+                                rt.refs[ridx_s] = vals_r[1u64]
+                                return Option.Some(sig_ok(V_UNIT))
+                            }
+                            fail InterpTrap.new(TrapKind.TypeError, "Ref.set invalid ref index")
+                        }
+                    }
+                    // Phase 6A v3.4: Scope.on_exit / Scope.on_abort in sync scoped layers
+                    if ns == "Scope" && (field == "on_exit" || field == "on_abort") && args_r.len == 2u32 && !has_lhs {
+                        let empty_n: Vec<str> = Vec.new()
+                        let empty_t: Vec<taut_typecheck.TypeId> = Vec.new()
+                        let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, empty_n, empty_t)?
+                        if aborted { return Option.Some(ab_sig) }
+                        let cl_idx: u32 = match rt.vp.vals[vals[1u64].raw.to_u64()] {
+                            Value.Closure { info_idx } => info_idx,
+                            _ => fail InterpTrap.new(TrapKind.TypeError, "Scope.${field} expects a cleanup closure"),
+                        }
+                        let sc_idx: u64 = match rt.vp.vals[vals[0u64].raw.to_u64()] {
+                            Value.Int53 { val } => if val >= 0i64 { val.to_u64() } else { 0u64 },
+                            _ => if rt.scope_finalizers.len() > 0u64 { rt.scope_finalizers.len() - 1u64 } else { 0u64 },
+                        }
+                        if sc_idx < rt.scope_finalizers.len() {
+                            rt.scope_finalizers[sc_idx].push((cl_idx, field == "on_exit"))
+                        }
+                        return Option.Some(sig_ok(V_UNIT))
+                    }
+                    // Phase 6A v3.4: Capability operation call `Cap.op(...)` / `Mod.Cap.op(...)`
+                    {
+                        let cap_segs: Vec<str> = taut_typecheck.split_dot_path(ns_raw)
+                        let emi: u32 = rt.modules[rt.cur_mod_idx.to_u64()].cur_env_mod_idx
+                        if cap_segs.len() > 0u64 {
+                            let clk = taut_typecheck.resolve_symbol_path(rt.env, emi, cap_segs)
+                            if clk.found && !clk.is_private && clk.kind == taut_typecheck.DECL_KIND_CAP {
+                                let qkey: str = rt.env.cap_qname(clk.idx)
+                                let op_pns: Vec<str> = Vec.new()
+                                let op_pts: Vec<taut_typecheck.TypeId> = Vec.new()
+                                let oi_c: u64 = 0u64
+                                while oi_c < rt.env.caps[clk.idx.to_u64()].ops.len() {
+                                    if rt.env.caps[clk.idx.to_u64()].ops[oi_c].name == field {
+                                        let pi_c: u64 = 0u64
+                                        while pi_c < rt.env.caps[clk.idx.to_u64()].ops[oi_c].param_names.len() {
+                                            op_pns.push(rt.env.caps[clk.idx.to_u64()].ops[oi_c].param_names[pi_c].clone())
+                                            op_pts.push(rt.env.caps[clk.idx.to_u64()].ops[oi_c].param_types[pi_c])
+                                            pi_c = pi_c + 1u64
+                                        }
+                                        break
+                                    }
+                                    oi_c = oi_c + 1u64
+                                }
+                                let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, op_pns, op_pts)?
+                                if aborted { return Option.Some(ab_sig) }
+                                if rt.cap_env.len() == 0u64 {
+                                    fail InterpTrap.new(TrapKind.TypeError, "Missing capability '${qkey}' in active layer context")
+                                }
+                                let cap_val_opt: Option<ValId> = match rt.cap_env[rt.cap_env.len() - 1u64].get_view_str(qkey) {
+                                    .Some(vv) => .Some(vv.to_owned()),
+                                    .None => .None,
+                                }
+                                let cap_val: ValId = match cap_val_opt {
+                                    .Some(v) => v,
+                                    .None => fail InterpTrap.new(TrapKind.TypeError, "Capability '${qkey}' is not provided by any active layer"),
+                                }
+                                let op_fn_val: ValId = rt.eval_field_on(cap_val, field)?
+                                let cl_idx: u32 = match rt.vp.vals[unwrap_opaque_val(rt.vp, op_fn_val).raw.to_u64()] {
+                                    Value.Closure { info_idx } => info_idx,
+                                    _ => fail InterpTrap.new(TrapKind.TypeError, "Capability operation '${qkey}.${field}' is not a function"),
+                                }
+                                let cs_cap = rt.call_closure(cl_idx, vals)?
+                                return Option.Some(rt.unwrap_call_ret_if_concrete(cs_cap, call_eff_ty)?)
+                            }
+                        }
+                    }
                     // Domain.from_int / from_decimal / ...
                     if field == "from_int" || field == "from_decimal" || field == "from_bigint" || field == "from_int32" || field == "from_text" || field == "from_float64" {
                         match rt.find_domain_idx(rt.cur_mod_idx, ns) {
@@ -7684,66 +8014,49 @@ fn Interp.eval_call_var_arm(
                     if name == "use_lemma" {
                         return Option.Some(sig_ok(V_UNIT))
                     }
-                    if name == "with_layer" && args_r.len == 2u32 && !has_lhs {
-                        let lay_arg = rt.modules[rt.cur_mod_idx.to_u64()].args[args_r.start.to_u64()].value
-                        let cb_arg = rt.modules[rt.cur_mod_idx.to_u64()].args[(args_r.start + 1u32).to_u64()].value
-                        let (lmod_idx, lidx_opt): (u32, Option<u32>) = match rt.modules[rt.cur_mod_idx.to_u64()].exprs[lay_arg.raw.to_u64()] {
-                            CoreExpr.Var { name: lnm } => (rt.cur_mod_idx, rt.modules[rt.cur_mod_idx.to_u64()].find_layer(lnm)),
-                            CoreExpr.Path { segs } => {
-                                if segs.len() >= 2u64 {
-                                    let mb = std.bytes.Bytes.new()
-                                    let si: u64 = 0u64
-                                    while si + 1u64 < segs.len() {
-                                        if si > 0u64 { mb.push_byte(46u8) }
-                                        mb.push_str(segs[si])
-                                        si = si + 1u64
-                                    }
-                                    let mp = try { std.bytes.Bytes.into_str(move mb)? } catch { _ => "" }
-                                    let lm = segs[segs.len() - 1u64]
-                                    match rt.resolve_mod_idx(mp) {
-                                        .Some(tmi) => (tmi, rt.modules[tmi.to_u64()].find_layer(lm)),
-                                        .None => (rt.cur_mod_idx, .None),
-                                    }
-                                } else if segs.len() == 1u64 {
-                                    (rt.cur_mod_idx, rt.modules[rt.cur_mod_idx.to_u64()].find_layer(segs[0u64]))
-                                } else {
-                                    (rt.cur_mod_idx, .None)
-                                }
-                            }
-                            _ => (rt.cur_mod_idx, .None),
+                    if ((name == "with_layer" && (args_r.len == 2u32 || args_r.len == 3u32)) || (name == "with_scoped_layer" && args_r.len == 2u32)) && !has_lhs {
+                        let is_auto_sc: bool = name == "with_scoped_layer"
+                        let has_sc_arg: bool = name == "with_layer" && args_r.len == 3u32
+                        let scope_val: ValId = if is_auto_sc {
+                            let sidx = rt.scope_finalizers.len().to_i64()
+                            rt.scope_finalizers.push(Vec.new())
+                            rt.vp.mk_int(sidx)
+                        } else if has_sc_arg {
+                            let sc_arg = rt.modules[rt.cur_mod_idx.to_u64()].args[args_r.start.to_u64()].value
+                            let sc_sig = rt.eval_expr(sc_arg, env_id, false)?
+                            if sc_sig.kind != 0u8 { return Option.Some(sc_sig) }
+                            sc_sig.val
+                        } else {
+                            V_UNIT
                         }
-                        match lidx_opt {
-                            .Some(lidx) => {
-                                let saved_mod = rt.cur_mod_idx
-                                rt.cur_mod_idx = lmod_idx
-                                let has_be = rt.modules[lmod_idx.to_u64()].layers[lidx.to_u64()].has_body_expr
-                                let be_id = rt.modules[lmod_idx.to_u64()].layers[lidx.to_u64()].body_expr
-                                let blen = rt.modules[lmod_idx.to_u64()].layers[lidx.to_u64()].binding_exprs.len()
-                                if has_be && be_id.raw != NO_CORE {
-                                    let bs = rt.eval_expr(be_id, 0u32, false)?
-                                    rt.cur_mod_idx = saved_mod
-                                    if bs.kind != 0u8 { return Option.Some(bs) }
-                                } else {
-                                    let bi: u64 = 0u64
-                                    while bi < blen {
-                                        let eid_b = rt.modules[lmod_idx.to_u64()].layers[lidx.to_u64()].binding_exprs[bi]
-                                        let bs = rt.eval_expr(eid_b, 0u32, false)?
-                                        if bs.kind != 0u8 { rt.cur_mod_idx = saved_mod; return Option.Some(bs) }
-                                        bi = bi + 1u64
-                                    }
-                                    rt.cur_mod_idx = saved_mod
-                                }
-                            }
-                            .None => {}
+                        let lay_arg = rt.modules[rt.cur_mod_idx.to_u64()].args[(args_r.start + if has_sc_arg { 1u32 } else { 0u32 }).to_u64()].value
+                        let cb_arg = rt.modules[rt.cur_mod_idx.to_u64()].args[(args_r.start + if has_sc_arg { 2u32 } else { 1u32 }).to_u64()].value
+                        let lv_sig = rt.eval_layer_core_expr(lay_arg, env_id, scope_val)?
+                        if lv_sig.kind != 0u8 {
+                            if is_auto_sc { rt.run_scope_finalizers(true)? }
+                            return Option.Some(lv_sig)
                         }
+                        rt.push_merged_caps(lv_sig.val)
                         let cb_sig = rt.eval_expr(cb_arg, env_id, false)?
-                        if cb_sig.kind != 0u8 { return Option.Some(cb_sig) }
+                        if cb_sig.kind != 0u8 {
+                            try { let _ = rt.cap_env.pop()? } catch { _ => {} }
+                            if is_auto_sc { rt.run_scope_finalizers(true)? }
+                            return Option.Some(cb_sig)
+                        }
                         let cl_idx: u32 = match rt.vp.vals[cb_sig.val.raw.to_u64()] {
                             Value.Closure { info_idx } => info_idx,
-                            _ => fail InterpTrap.new(TrapKind.TypeError, "with_layer expects a zero-argument body function"),
+                            _ => {
+                                try { let _ = rt.cap_env.pop()? } catch { _ => {} }
+                                if is_auto_sc { rt.run_scope_finalizers(true)? }
+                                fail InterpTrap.new(TrapKind.TypeError, "with_layer expects a zero-argument body function")
+                            },
                         }
                         let empty_vs: Vec<ValId> = Vec.new()
                         let cs_w = rt.call_closure(cl_idx, empty_vs)?
+                        try { let _ = rt.cap_env.pop()? } catch { _ => {} }
+                        if is_auto_sc {
+                            rt.run_scope_finalizers(cs_w.kind != 0u8)?
+                        }
                         return Option.Some(rt.narrow_closure_call_ret(cs_w, cb_arg, call_eff_ty)?)
                     }
                 },

@@ -36,6 +36,7 @@ pub enum BlockReason {
     FunctionRemoved,
     LevelNotL3,
     EvidenceNotProved,
+    LayerChanged,
 }
 
 pub fn BlockReason.as_str(r: BlockReason) -> str {
@@ -64,6 +65,7 @@ pub fn BlockReason.as_str(r: BlockReason) -> str {
         BlockReason.FunctionRemoved => "FunctionRemoved",
         BlockReason.LevelNotL3 => "LevelNotL3",
         BlockReason.EvidenceNotProved => "EvidenceNotProved",
+        BlockReason.LayerChanged => "LayerChanged",
     }
 }
 
@@ -163,7 +165,200 @@ priv fn find_fn_in_mod_lock(ml: ModuleContractLock, name: view str) -> Option<u6
     Option.None
 }
 
-/// Fast metadata-only lockfile diff (realm, exposure, level, evidence, waivers, FFI, assumes, removed/added).
+priv fn is_cap_mask_widened(old_m: u8, new_m: u8) -> bool {
+    let eff_old: u8 = if (old_m & taut_syntax.REALM_BIT_SHARED) != 0u8 { 7u8 } else { old_m }
+    let eff_new: u8 = if (new_m & taut_syntax.REALM_BIT_SHARED) != 0u8 { 7u8 } else { new_m }
+    (eff_new & (eff_old ^ 7u8)) != 0u8
+}
+
+priv fn find_cap_in_mod_lock(ml: ModuleContractLock, name: view str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < ml.caps.len() {
+        if ml.caps[i].name == name { return Option.Some(i) }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+priv fn find_cap_op_in_lock(cp: CapContractLock, name: view str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < cp.ops.len() {
+        if cp.ops[i].name == name { return Option.Some(i) }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+priv fn find_layer_in_mod_lock(ml: ModuleContractLock, name: view str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < ml.layers.len() {
+        if ml.layers[i].name == name { return Option.Some(i) }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+priv fn check_caps_and_layers_diff(
+    om: ModuleContractLock,
+    nm: ModuleContractLock,
+    mut findings: Vec<FunctionDiffReport>,
+) -> bool {
+    let any_blocked: bool = false
+    // 1. Check `pub cap` declarations (realm_mask, op signatures, op uses/fails)
+    let nci: u64 = 0u64
+    while nci < nm.caps.len() {
+        let nc = nm.caps[nci]
+        match find_cap_in_mod_lock(om, nc.name) {
+            Option.None => {
+                any_blocked = true
+                let rs: Vec<BlockReason> = Vec.new()
+                push_reason(mut rs, BlockReason.ExposureIncreased)
+                findings.push(FunctionDiffReport {
+                    module_name: nm.module_name.clone(), fn_name: "cap:${nc.name}", approved: false,
+                    block_reasons: rs, pre_relation: EntailRelation.Unknown, post_relation: EntailRelation.Unknown,
+                    summary: "[BLOCKED] pub cap '${nc.name}' added", total_duration_ms: 0u64,
+                })
+            },
+            Option.Some(oci) => {
+                let oc = om.caps[oci]
+                let rs: Vec<BlockReason> = Vec.new()
+                if is_cap_mask_widened(oc.realm_mask, nc.realm_mask) {
+                    push_reason(mut rs, BlockReason.RealmWidened)
+                    push_reason(mut rs, BlockReason.RealmExposure)
+                } else if oc.realm_mask != nc.realm_mask {
+                    push_reason(mut rs, BlockReason.RealmExposure)
+                }
+                let noi: u64 = 0u64
+                while noi < nc.ops.len() {
+                    let nop = nc.ops[noi]
+                    match find_cap_op_in_lock(oc, nop.name) {
+                        Option.None => push_reason(mut rs, BlockReason.SignatureChanged),
+                        Option.Some(ooi) => {
+                            let oop = oc.ops[ooi]
+                            if oop.is_pub != nop.is_pub || oop.signature_hash != nop.signature_hash {
+                                push_reason(mut rs, BlockReason.SignatureChanged)
+                            }
+                            if !str_is_subset(nop.uses.view_of(), oop.uses.view_of()) {
+                                push_reason(mut rs, BlockReason.UsesWidened)
+                            } else if nop.uses.len() != oop.uses.len() {
+                                push_reason(mut rs, BlockReason.SignatureChanged)
+                            }
+                            if !str_is_subset(nop.fails.view_of(), oop.fails.view_of()) {
+                                push_reason(mut rs, BlockReason.FailsWidened)
+                            } else if nop.fails.len() != oop.fails.len() {
+                                push_reason(mut rs, BlockReason.SignatureChanged)
+                            }
+                        },
+                    }
+                    noi = noi + 1u64
+                }
+                let ooi2: u64 = 0u64
+                while ooi2 < oc.ops.len() {
+                    if find_cap_op_in_lock(nc, oc.ops[ooi2].name) is Option.None {
+                        push_reason(mut rs, BlockReason.SignatureChanged)
+                    }
+                    ooi2 = ooi2 + 1u64
+                }
+                if rs.len() > 0u64 {
+                    any_blocked = true
+                    findings.push(FunctionDiffReport {
+                        module_name: nm.module_name.clone(), fn_name: "cap:${nc.name}", approved: false,
+                        block_reasons: rs, pre_relation: EntailRelation.Unknown, post_relation: EntailRelation.Unknown,
+                        summary: "[BLOCKED] pub cap '${nc.name}' contract changed", total_duration_ms: 0u64,
+                    })
+                }
+            },
+        }
+        nci = nci + 1u64
+    }
+    let oci2: u64 = 0u64
+    while oci2 < om.caps.len() {
+        let oc2 = om.caps[oci2]
+        if find_cap_in_mod_lock(nm, oc2.name) is Option.None {
+            any_blocked = true
+            let rs: Vec<BlockReason> = Vec.new()
+            push_reason(mut rs, BlockReason.SignatureChanged)
+            findings.push(FunctionDiffReport {
+                module_name: om.module_name.clone(), fn_name: "cap:${oc2.name}", approved: false,
+                block_reasons: rs, pre_relation: EntailRelation.Unknown, post_relation: EntailRelation.Unknown,
+                summary: "[BLOCKED] pub cap '${oc2.name}' removed", total_duration_ms: 0u64,
+            })
+        }
+        oci2 = oci2 + 1u64
+    }
+
+    // 2. Check `pub layer` declarations (provides, uses, fails, is_scoped, transitive body_hash)
+    let nli: u64 = 0u64
+    while nli < nm.layers.len() {
+        let nl = nm.layers[nli]
+        match find_layer_in_mod_lock(om, nl.name) {
+            Option.None => {
+                any_blocked = true
+                let rs: Vec<BlockReason> = Vec.new()
+                push_reason(mut rs, BlockReason.LayerChanged)
+                push_reason(mut rs, BlockReason.ExposureIncreased)
+                findings.push(FunctionDiffReport {
+                    module_name: nm.module_name.clone(), fn_name: "layer:${nl.name}", approved: false,
+                    block_reasons: rs, pre_relation: EntailRelation.Unknown, post_relation: EntailRelation.Unknown,
+                    summary: "[BLOCKED] pub layer '${nl.name}' added", total_duration_ms: 0u64,
+                })
+            },
+            Option.Some(oli) => {
+                let ol = om.layers[oli]
+                let rs: Vec<BlockReason> = Vec.new()
+                if ol.is_scoped != nl.is_scoped {
+                    push_reason(mut rs, BlockReason.LayerChanged)
+                }
+                if !str_is_subset(nl.provides.view_of(), ol.provides.view_of()) || !str_is_subset(ol.provides.view_of(), nl.provides.view_of()) {
+                    push_reason(mut rs, BlockReason.LayerChanged)
+                }
+                if !str_is_subset(nl.uses.view_of(), ol.uses.view_of()) {
+                    push_reason(mut rs, BlockReason.UsesWidened)
+                    push_reason(mut rs, BlockReason.LayerChanged)
+                } else if !str_is_subset(ol.uses.view_of(), nl.uses.view_of()) {
+                    push_reason(mut rs, BlockReason.LayerChanged)
+                }
+                if !str_is_subset(nl.fails.view_of(), ol.fails.view_of()) {
+                    push_reason(mut rs, BlockReason.FailsWidened)
+                    push_reason(mut rs, BlockReason.LayerChanged)
+                } else if !str_is_subset(ol.fails.view_of(), nl.fails.view_of()) {
+                    push_reason(mut rs, BlockReason.LayerChanged)
+                }
+                if ol.body_hash != nl.body_hash {
+                    push_reason(mut rs, BlockReason.LayerChanged)
+                    push_reason(mut rs, BlockReason.TrustIncreased)
+                }
+                if rs.len() > 0u64 {
+                    any_blocked = true
+                    findings.push(FunctionDiffReport {
+                        module_name: nm.module_name.clone(), fn_name: "layer:${nl.name}", approved: false,
+                        block_reasons: rs, pre_relation: EntailRelation.Unknown, post_relation: EntailRelation.Unknown,
+                        summary: "[BLOCKED] pub layer '${nl.name}' changed", total_duration_ms: 0u64,
+                    })
+                }
+            },
+        }
+        nli = nli + 1u64
+    }
+    let oli2: u64 = 0u64
+    while oli2 < om.layers.len() {
+        let ol2 = om.layers[oli2]
+        if find_layer_in_mod_lock(nm, ol2.name) is Option.None {
+            any_blocked = true
+            let rs: Vec<BlockReason> = Vec.new()
+            push_reason(mut rs, BlockReason.LayerChanged)
+            findings.push(FunctionDiffReport {
+                module_name: om.module_name.clone(), fn_name: "layer:${ol2.name}", approved: false,
+                block_reasons: rs, pre_relation: EntailRelation.Unknown, post_relation: EntailRelation.Unknown,
+                summary: "[BLOCKED] pub layer '${ol2.name}' removed", total_duration_ms: 0u64,
+            })
+        }
+        oli2 = oli2 + 1u64
+    }
+    any_blocked
+}
+
+/// Fast metadata-only lockfile diff (realm, exposure, level, evidence, waivers, FFI, assumes, caps, layers, removed/added).
 pub fn diff_lockfiles_metadata(old_lf: ContractLockfile, new_lf: ContractLockfile) -> Vec<FunctionDiffReport> {
     let findings: Vec<FunctionDiffReport> = Vec.new()
     // Check modules/functions in new_lf against old_lf
@@ -249,6 +444,7 @@ pub fn diff_lockfiles_metadata(old_lf: ContractLockfile, new_lf: ContractLockfil
                     }
                     ofi2 = ofi2 + 1u64
                 }
+                let _ = check_caps_and_layers_diff(om, nm, mut findings)
             },
         }
         nmi = nmi + 1u64
@@ -906,6 +1102,9 @@ pub fn diff_project_contracts(
                         })
                     }
                     ofi2 = ofi2 + 1u64
+                }
+                if check_caps_and_layers_diff(om, nm, mut reports) {
+                    all_ok = false
                 }
             },
         }

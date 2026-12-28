@@ -1403,6 +1403,7 @@ fn emit_module_js_opt_sm(
                         }
                         // Internal raw entry (target of direct intra-package & cross-module calls).
                         let is_async_fn: bool = fn_info_is_async(finfo)
+                        let fn_takes_ctx: bool = is_async_fn || fn_info_has_caps(finfo)
                         let ret_is_foreign_op: bool = ty_may_be_thenable(env, finfo.ret_type, 0u32)
                         let prev_in_async: bool = ctx.in_async_fn
                         let prev_box_ret: bool = ctx.box_async_return
@@ -1417,7 +1418,7 @@ fn emit_module_js_opt_sm(
                         ctx.emit_str(raw_sym)
                         ctx.emit_str("(")
                         let pi: u64 = 0u64
-                        if is_async_fn {
+                        if fn_takes_ctx {
                             ctx.emit_str("_ctx")
                             if finfo.param_names.len() > 0u64 { ctx.emit_str(", ") }
                         }
@@ -1687,7 +1688,7 @@ fn emit_module_js_opt_sm(
                             }
                             ctx.emit_str(pub_sym)
                             ctx.emit_str("(")
-                            if is_async_fn {
+                            if fn_takes_ctx {
                                 ctx.emit_str("_ctx")
                                 if finfo.param_names.len() > 0u64 { ctx.emit_str(", ") }
                             }
@@ -1719,7 +1720,7 @@ fn emit_module_js_opt_sm(
                             ctx.emit_str(if is_async_fn { "const _res = await " } else { "const _res = " })
                             ctx.emit_str(raw_sym)
                             ctx.emit_str("(")
-                            if is_async_fn {
+                            if fn_takes_ctx {
                                 ctx.emit_str("_ctx")
                                 if finfo.param_names.len() > 0u64 { ctx.emit_str(", ") }
                             }
@@ -1905,20 +1906,40 @@ fn emit_module_js_opt_sm(
                     lbi = lbi + 1u32
                 }
                 let prev_la: bool = ctx.in_async_fn
+                let prev_lf: bool = ctx.cur_fn_has_fails
                 if lay_async {
                     ctx.in_async_fn = true
                     ctx.uses_async_runtime = true
                 }
+                ctx.cur_fn_has_fails = ld.fails_clause.len > 0u32
                 internal_exports.push(lsym.clone())
-                ctx.emit_str(if lay_async { "export async function ${lsym}(_ctx) {\n" } else { "export function ${lsym}(_ctx) {\n" })
+                let sc_param_js: str = if ld.has_scope_param && ld.scope_param_name != taut_syntax.NO_ID {
+                    mangle_js_ident(ast.idents[ld.scope_param_name.to_u64()].name)
+                } else {
+                    ""
+                }
+                if ld.has_scope_param && sc_param_js.len() > 0u64 {
+                    ctx.emit_str(if lay_async { "export async function ${lsym}(_ctx, ${sc_param_js}) {\n" } else { "export function ${lsym}(_ctx, ${sc_param_js}) {\n" })
+                } else {
+                    ctx.emit_str(if lay_async { "export async function ${lsym}(_ctx) {\n" } else { "export function ${lsym}(_ctx) {\n" })
+                }
+                ctx.push_scope()
+                if ld.has_scope_param && ld.scope_param_name != taut_syntax.NO_ID {
+                    ctx.bind_local(ast.idents[ld.scope_param_name.to_u64()].name, sc_param_js.clone(), js_no_type(), false)
+                }
                 ctx.indent = 1u32
                 if ld.has_body_expr {
-                    let bjs: str = capture_expr_js(mut ctx, ld.body_expr)
-                    if ctx.pending_stmts.len() > 0u64 {
-                        ctx.out.push_bytes(ctx.pending_stmts.view_of())
-                        ctx.pending_stmts = std.bytes.Bytes.new()
+                    let b_unw = unwrap_paren_expr(ast, ld.body_expr)
+                    if is_layer_combinator_or_ref_js(env, mod_idx.to_u32(), ast, b_unw) {
+                        let lv_js: str = emit_layer_expr_js_str(mut ctx, b_unw, "_ctx", sc_param_js, lay_async)
+                        if ctx.pending_stmts.len() > 0u64 {
+                            ctx.out.push_bytes(ctx.pending_stmts.view_of())
+                            ctx.pending_stmts = std.bytes.Bytes.new()
+                        }
+                        ctx.emit_str("  return ${lv_js};\n")
+                    } else {
+                        emit_block_as_body(mut ctx, ld.body_expr, true)
                     }
-                    ctx.emit_str("  return ${bjs};\n")
                 } else {
                     let b_keys: Vec<str> = Vec.with_capacity(ld.bindings.len.to_u64())
                     let b_vals: Vec<str> = Vec.with_capacity(ld.bindings.len.to_u64())
@@ -1927,7 +1948,7 @@ fn emit_module_js_opt_sm(
                         let lb: view taut_syntax.LayerBinding = ast.layer_bindings[(ld.bindings.start + lbi).to_u64()]
                         let cap_nm: view str = ast.idents[lb.cap.to_u64()].name
                         let cap_key: str = resolve_layer_cap_key(env, mod_idx.to_u32(), cap_nm)
-                        let vjs: str = capture_expr_js(mut ctx, lb.value)
+                        let vjs: str = emit_cap_binding_val_js(mut ctx, cap_nm, lb.value)
                         if ctx.pending_stmts.len() > 0u64 {
                             ctx.out.push_bytes(ctx.pending_stmts.view_of())
                             ctx.pending_stmts = std.bytes.Bytes.new()
@@ -1936,7 +1957,7 @@ fn emit_module_js_opt_sm(
                         b_vals.push(vjs)
                         lbi = lbi + 1u32
                     }
-                    ctx.emit_str("  return {\n")
+                    ctx.emit_str("  return Object.freeze({\n")
                     let ki_l: u64 = 0u64
                     while ki_l < b_keys.len() {
                         ctx.emit_str("    ")
@@ -1944,11 +1965,13 @@ fn emit_module_js_opt_sm(
                         ctx.emit_str(": ${b_vals[ki_l]},\n")
                         ki_l = ki_l + 1u64
                     }
-                    ctx.emit_str("  };\n")
+                    ctx.emit_str("  });\n")
                 }
+                ctx.pop_scope()
                 ctx.indent = 0u32
                 ctx.emit_str("}\n\n")
                 ctx.in_async_fn = prev_la
+                ctx.cur_fn_has_fails = prev_lf
                 if ld.is_pub { exports.push(lsym) }
             },
             _ => {},

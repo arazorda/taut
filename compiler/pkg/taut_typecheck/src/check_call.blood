@@ -2294,8 +2294,8 @@ fn check_builtin_call(
         if fn_name == "spawn" {
             return Option.Some(check_scope_spawn(mut ctx, args_sr, sp, expected))
         }
-        if fn_name == "on_abort" {
-            return Option.Some(check_scope_on_abort(mut ctx, args_sr, sp))
+        if fn_name == "on_abort" || fn_name == "on_exit" {
+            return Option.Some(check_scope_finalizer(mut ctx, fn_name, args_sr, sp))
         }
         if fn_name == "sleep" {
             let da_sl: bool = ctx.in_await_target
@@ -2333,6 +2333,29 @@ fn check_builtin_call(
             ctx.diag("UnhandledAsync", sp, "Call to 'Task.join' must be awaited with '.await'")
         }
         return Option.Some(tj_res)
+    }
+
+    // --- Layer.merge / Layer.compose (Phase 6A v3.4 §A.1) ---
+    if q == "Layer" && (fn_name == "merge" || fn_name == "compose") {
+        if !ctx.in_layer_body {
+            // Standalone `Layer.merge`/`Layer.compose` is also valid inside `with_layer(...)` (handled via resolve_layer_expr_meta).
+            match resolve_layer_expr_meta(mut ctx, ctx.cur_expr_id, sp) {
+                Option.Some(_) => return Option.Some(TY_UNIT),
+                Option.None => return Option.Some(TY_ERROR),
+            }
+        }
+        match resolve_layer_expr_meta(mut ctx, ctx.cur_expr_id, sp) {
+            Option.Some(lm) => {
+                let entries: Vec<FieldEntry> = Vec.with_capacity(lm.provides_raw.len())
+                let pi: u64 = 0u64
+                while pi < lm.provides_raw.len() {
+                    entries.push(FieldEntry { name: ctx.env.interner.intern(lm.provides_raw[pi]), ty: TY_UNIT })
+                    pi = pi + 1u64
+                }
+                return Option.Some(ctx.env.pool.mk_record(entries.view_of()))
+            },
+            Option.None => return Option.Some(TY_ERROR),
+        }
     }
 
     // --- Ref.* (Phase 3A mutable simulation cell) ---
@@ -3980,7 +4003,11 @@ fn check_with_scope(
     let ret_nom: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, cb_ret)
     let all_ret_regs: RegionSetId = ctx.env.pool.union_regions(ret_regs, ret_nom)
     if region_set_has_gt(ctx.env.pool, all_ret_regs, reg - 1u32) {
-        ctx.diag("ScopeEscapeForbidden", sp, "Scope(r), Task(r, a), or closure capturing scope region cannot escape 'with_scope'")
+        if ctx.region_set_has_scoped_cap_gt(all_ret_regs, reg - 1u32) {
+            ctx.diag("RegionEscape", sp, "Closure or value capturing a scoped capability cannot escape its enclosing scope")
+        } else {
+            ctx.diag("ScopeEscapeForbidden", sp, "Scope(r), Task(r, a), or closure capturing scope region cannot escape 'with_scope'")
+        }
     }
     ctx.last_expr_async = true
     cb_ret
@@ -4039,9 +4066,14 @@ fn check_scope_spawn(
             let _ = ctx.check_assign(cb_chk, cb_ty, a1.span, "spawn")
             let scope_rs: RegionSetId = region_set_from_single(mut ctx.env.pool, s_reg)
             let ret_rs: RegionSetId = ctx.env.pool.union_regions(collect_ty_regions(mut ctx.env.pool, ret), collect_nominal_captured_regions(mut ctx.env.pool, ret))
-            let all_rs: RegionSetId = ctx.env.pool.union_regions(regions, ret_rs)
+            let fn_cap_rs: RegionSetId = ctx.collect_fn_uses_cap_regions(cb_ty)
+            let all_rs: RegionSetId = ctx.env.pool.union_regions(ctx.env.pool.union_regions(regions, ret_rs), fn_cap_rs)
             if region_set_has_inner_than(ctx.env.pool, all_rs, scope_rs) {
-                ctx.diag("ScopeEscapeForbidden", sp, "Task or closure capturing an inner scope cannot be spawned into an outer scope")
+                if ctx.region_set_has_scoped_cap_inner(all_rs, scope_rs) {
+                    ctx.diag("RegionEscape", sp, "Task or closure capturing a scoped capability cannot be spawned into an outer scope")
+                } else {
+                    ctx.diag("ScopeEscapeForbidden", sp, "Task or closure capturing an inner scope cannot be spawned into an outer scope")
+                }
             }
             ret
         },
@@ -4054,13 +4086,14 @@ fn check_scope_spawn(
     ctx.env.pool.mk_task(elem_ty, s_reg)
 }
 
-fn check_scope_on_abort(
+fn check_scope_finalizer(
     mut ctx: CheckCtx,
+    fn_name: view str,
     args_sr: taut_syntax.SliceRange,
     sp: taut_syntax.NodeSpan,
 ) -> TypeId {
     if args_sr.len != 2u32 {
-        ctx.diag("ArityMismatch", sp, "Scope.on_abort expects 2 arguments (scope, fn() => ()), got ${args_sr.len}")
+        ctx.diag("ArityMismatch", sp, "Scope.${fn_name} expects 2 arguments (scope, fn() => ()), got ${args_sr.len}")
         return TY_UNIT
     }
     let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
@@ -4070,7 +4103,7 @@ fn check_scope_on_abort(
         TypeKind.Scope { reg } => reg,
         _ => {
             let s0: str = format_type(ctx.env.pool, ctx.env.interner, sty)
-            ctx.diag("TypeMismatch", a0.span, "Scope.on_abort expects Scope, got '${s0}'")
+            ctx.diag("TypeMismatch", a0.span, "Scope.${fn_name} expects Scope, got '${s0}'")
             IMPLICIT_PARAM_REGION
         },
     }
@@ -4086,20 +4119,25 @@ fn check_scope_on_abort(
     let cb_ty: TypeId = check_expr(mut ctx, a1.value, cb_hint)
     match ctx.env.pool.kind(cb_ty) {
         TypeKind.Fn { params: _, ret: cb_ret, fails: _, uses: _, regions } => {
-            let _ = ctx.check_assign(cb_hint, cb_ty, a1.span, "on_abort")
+            let _ = ctx.check_assign(cb_hint, cb_ty, a1.span, fn_name)
             let scope_rs: RegionSetId = region_set_from_single(mut ctx.env.pool, s_reg)
             let ret_rs: RegionSetId = ctx.env.pool.union_regions(
                 collect_ty_regions(mut ctx.env.pool, cb_ret),
                 collect_nominal_captured_regions(mut ctx.env.pool, cb_ret),
             )
-            let all_rs: RegionSetId = ctx.env.pool.union_regions(regions, ret_rs)
+            let fn_cap_rs: RegionSetId = ctx.collect_fn_uses_cap_regions(cb_ty)
+            let all_rs: RegionSetId = ctx.env.pool.union_regions(ctx.env.pool.union_regions(regions, ret_rs), fn_cap_rs)
             if region_set_has_inner_than(ctx.env.pool, all_rs, scope_rs) {
-                ctx.diag("ScopeEscapeForbidden", sp, "Cleanup closure capturing an inner scope cannot be registered on an outer scope")
+                if ctx.region_set_has_scoped_cap_inner(all_rs, scope_rs) {
+                    ctx.diag("RegionEscape", sp, "Cleanup closure capturing a scoped capability cannot be registered on an outer scope")
+                } else {
+                    ctx.diag("ScopeEscapeForbidden", sp, "Cleanup closure capturing an inner scope cannot be registered on an outer scope")
+                }
             }
         },
         _ => {
             let cs: str = format_type(ctx.env.pool, ctx.env.interner, cb_ty)
-            ctx.diag("TypeMismatch", a1.span, "Scope.on_abort expects a zero-argument cleanup function, got '${cs}'")
+            ctx.diag("TypeMismatch", a1.span, "Scope.${fn_name} expects a zero-argument cleanup function, got '${cs}'")
         },
     }
     TY_UNIT
@@ -4364,11 +4402,18 @@ fn check_ref_set(
     let r_nom: RegionSetId = ctx.env.pool.get_nominal_regions(rty)
     let r_sink: RegionSetId = if r_nom.raw != 0u32 { r_nom } else { region_set_from_single(mut ctx.env.pool, IMPLICIT_PARAM_REGION) }
     let v_rs: RegionSetId = ctx.env.pool.union_regions(
-        collect_ty_regions(mut ctx.env.pool, vty),
-        collect_nominal_captured_regions(mut ctx.env.pool, vty),
+        ctx.env.pool.union_regions(
+            collect_ty_regions(mut ctx.env.pool, vty),
+            collect_nominal_captured_regions(mut ctx.env.pool, vty),
+        ),
+        ctx.collect_fn_uses_cap_regions(vty),
     )
     if v_rs.raw != 0u32 && region_set_has_inner_than(ctx.env.pool, v_rs, r_sink) {
-        ctx.diag("ScopeEscapeForbidden", sp, "Cannot store value capturing an inner scope region into an outer Ref")
+        if ctx.region_set_has_scoped_cap_inner(v_rs, r_sink) {
+            ctx.diag("RegionEscape", sp, "Cannot store value capturing a scoped capability into an outer Ref")
+        } else {
+            ctx.diag("ScopeEscapeForbidden", sp, "Cannot store value capturing an inner scope region into an outer Ref")
+        }
     }
     TY_UNIT
 }
@@ -4394,58 +4439,223 @@ fn check_assert_that(
     TY_UNIT
 }
 
-fn check_with_layer(
+pub struct ResolvedLayerMeta {
+    pub is_scoped: bool,
+    pub provides_raw: Vec<str>,
+    pub provides_qnames: Vec<str>,
+    pub provides_defs: Vec<DefId>,
+    pub uses_names: Vec<str>,
+    pub fails_defs: Vec<DefId>,
+}
+
+fn push_unique_str(mut xs: Vec<str>, s: view str) {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == s { return }
+        i = i + 1u64
+    }
+    xs.push(s.to_owned())
+}
+
+fn push_unique_def(mut xs: Vec<DefId>, d: DefId) {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i].raw == d.raw { return }
+        i = i + 1u64
+    }
+    xs.push(d)
+}
+
+pub fn resolve_layer_expr_meta(
     mut ctx: CheckCtx,
-    args_sr: taut_syntax.SliceRange,
+    expr_id: u32,
     sp: taut_syntax.NodeSpan,
-    expected: TypeId,
-) -> TypeId {
-    if args_sr.len != 2u32 {
-        ctx.diag("ArityMismatch", sp, "with_layer expects 2 arguments (Layer, fn() => ...), got ${args_sr.len}")
-        return TY_NEVER
+) -> Option<ResolvedLayerMeta> {
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ctx.ast.exprs.len() {
+        return Option.None
     }
-    let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
-    let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
-    let lsegs: Vec<str> = match ctx.ast.exprs[unwrap_paren_expr(ctx.ast, a0.value).to_u64()].kind {
+    let unw: u32 = unwrap_paren_expr(ctx.ast, expr_id)
+    match ctx.ast.exprs[unw.to_u64()].kind {
         taut_syntax.ExprKind.Var { name } => {
-            let s: Vec<str> = Vec.new()
-            s.push(ctx.ast.idents[name.to_u64()].name.clone())
-            s
+            let lsegs: Vec<str> = Vec.new()
+            lsegs.push(ctx.ast.idents[name.to_u64()].name.clone())
+            let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, lsegs)
+            if lk.found && !lk.is_private && lk.kind == DECL_KIND_LAYER {
+                return Option.Some(layer_meta_from_info(ctx, lk.idx, ""))
+            }
+            Option.None
         },
-        taut_syntax.ExprKind.PathExpr { path } => path_to_segs(ctx.ast, path),
-        _ => Vec.new(),
+        taut_syntax.ExprKind.PathExpr { path } => {
+            let lsegs: Vec<str> = path_to_segs(ctx.ast, path)
+            let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, lsegs)
+            if lk.found && !lk.is_private && lk.kind == DECL_KIND_LAYER {
+                let l_prefix: str = if lsegs.len() > 1u64 {
+                    let lp_b = std.bytes.Bytes.new()
+                    let lsi: u64 = 0u64
+                    while lsi + 1u64 < lsegs.len() {
+                        if lsi > 0u64 { lp_b.push_byte(46u8) }
+                        lp_b.push_str(lsegs[lsi])
+                        lsi = lsi + 1u64
+                    }
+                    try { lp_b.to_str()? } catch { std.Malformed { .. } => "" }
+                } else {
+                    ""
+                }
+                return Option.Some(layer_meta_from_info(ctx, lk.idx, l_prefix))
+            }
+            Option.None
+        },
+        taut_syntax.ExprKind.Call { callee, args, .. } => {
+            match ctx.ast.exprs[unwrap_paren_expr(ctx.ast, callee).to_u64()].kind {
+                taut_syntax.ExprKind.Field { target, field } => {
+                    let fnm: view str = ctx.ast.idents[field.to_u64()].name
+                    let is_layer_ns: bool = match ctx.ast.exprs[unwrap_paren_expr(ctx.ast, target).to_u64()].kind {
+                        taut_syntax.ExprKind.Var { name: vn } => ctx.ast.idents[vn.to_u64()].name == "Layer",
+                        taut_syntax.ExprKind.PathExpr { path: vp } => taut_syntax.Ast.path_str(ctx.ast, vp) == "Layer",
+                        _ => false,
+                    }
+                    if is_layer_ns && (fnm == "merge" || fnm == "compose") {
+                        if args.len != 2u32 {
+                            ctx.diag("ArityMismatch", sp, "Layer.${fnm} expects 2 layer arguments, got ${args.len}")
+                            return Option.None
+                        }
+                        let a0: view taut_syntax.CallArg = ctx.ast.call_args[args.start.to_u64()]
+                        let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args.start + 1u32).to_u64()]
+                        let (e0, e1): (u32, u32) = if fnm == "compose" && a0.kind == 1u8 && a1.kind == 1u8 {
+                            let l0: view str = ctx.ast.idents[a0.label.to_u64()].name
+                            let l1: view str = ctx.ast.idents[a1.label.to_u64()].name
+                            if l0 == "over" && l1 == "base" { (a1.value, a0.value) } else { (a0.value, a1.value) }
+                        } else {
+                            (a0.value, a1.value)
+                        }
+                        let m1_opt: Option<ResolvedLayerMeta> = resolve_layer_expr_meta(mut ctx, e0, a0.span)
+                        let m2_opt: Option<ResolvedLayerMeta> = resolve_layer_expr_meta(mut ctx, e1, a1.span)
+                        let m1: ResolvedLayerMeta = match m1_opt {
+                            Option.Some(m) => m,
+                            Option.None => {
+                                ctx.diag("UnknownLayer", a0.span, "Layer.${fnm} expects a layer as first argument")
+                                return Option.None
+                            },
+                        }
+                        let m2: ResolvedLayerMeta = match m2_opt {
+                            Option.Some(m) => m,
+                            Option.None => {
+                                ctx.diag("UnknownLayer", a1.span, "Layer.${fnm} expects a layer as second argument")
+                                return Option.None
+                            },
+                        }
+                        // Check for overlapping providers -> `DuplicateLayerProvider`!
+                        let i1: u64 = 0u64
+                        while i1 < m1.provides_qnames.len() {
+                            let q1: view str = m1.provides_qnames[i1]
+                            let i2: u64 = 0u64
+                            while i2 < m2.provides_qnames.len() {
+                                if m2.provides_qnames[i2] == q1 {
+                                    ctx.diag("DuplicateLayerProvider", sp, "Duplicate capability provider '${q1}' in Layer.${fnm}")
+                                }
+                                i2 = i2 + 1u64
+                            }
+                            i1 = i1 + 1u64
+                        }
+                        let prov_raw: Vec<str> = Vec.new()
+                        let prov_q: Vec<str> = Vec.new()
+                        let prov_d: Vec<DefId> = Vec.new()
+                        let k: u64 = 0u64
+                        while k < m1.provides_qnames.len() {
+                            prov_raw.push(m1.provides_raw[k].clone())
+                            prov_q.push(m1.provides_qnames[k].clone())
+                            prov_d.push(m1.provides_defs[k])
+                            k = k + 1u64
+                        }
+                        k = 0u64
+                        while k < m2.provides_qnames.len() {
+                            prov_raw.push(m2.provides_raw[k].clone())
+                            prov_q.push(m2.provides_qnames[k].clone())
+                            prov_d.push(m2.provides_defs[k])
+                            k = k + 1u64
+                        }
+                        let uses_out: Vec<str> = Vec.new()
+                        k = 0u64
+                        while k < m1.uses_names.len() {
+                            push_unique_str(mut uses_out, m1.uses_names[k])
+                            k = k + 1u64
+                        }
+                        k = 0u64
+                        while k < m2.uses_names.len() {
+                            let u2: view str = m2.uses_names[k]
+                            let discharged: bool = false
+                            if fnm == "compose" {
+                                let u2_q: str = ctx.resolve_cap_qname(u2, ctx.mod_idx)
+                                let p1i: u64 = 0u64
+                                while p1i < m1.provides_qnames.len() {
+                                    if m1.provides_qnames[p1i] == u2_q || m1.provides_raw[p1i] == u2 {
+                                        discharged = true
+                                        break
+                                    }
+                                    p1i = p1i + 1u64
+                                }
+                            }
+                            if !discharged {
+                                push_unique_str(mut uses_out, u2)
+                            }
+                            k = k + 1u64
+                        }
+                        let fails_out: Vec<DefId> = Vec.new()
+                        k = 0u64
+                        while k < m1.fails_defs.len() { push_unique_def(mut fails_out, m1.fails_defs[k]); k = k + 1u64 }
+                        k = 0u64
+                        while k < m2.fails_defs.len() { push_unique_def(mut fails_out, m2.fails_defs[k]); k = k + 1u64 }
+                        return Option.Some(ResolvedLayerMeta {
+                            is_scoped: m1.is_scoped || m2.is_scoped,
+                            provides_raw: prov_raw,
+                            provides_qnames: prov_q,
+                            provides_defs: prov_d,
+                            uses_names: uses_out,
+                            fails_defs: fails_out,
+                        })
+                    }
+                },
+                _ => {},
+            }
+            Option.None
+        },
+        _ => Option.None,
     }
-    let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, lsegs)
-    if !lk.found || lk.is_private || lk.kind != DECL_KIND_LAYER {
-        ctx.diag("UnknownLayer", a0.span, "Expected a visible layer declaration in 'with_layer'")
-        return TY_NEVER
-    }
-    let lidx: u64 = lk.idx.to_u64()
+}
+
+fn layer_meta_from_info(ctx: CheckCtx, lidx_u32: u32, l_prefix: view str) -> ResolvedLayerMeta {
+    let lidx: u64 = lidx_u32.to_u64()
     let l_mod_idx: u32 = ctx.env.layers[lidx].mod_idx
     let l_mod_name: str = ctx.env.modules[l_mod_idx.to_u64()].name.clone()
-    let l_prefix: str = if lsegs.len() > 1u64 {
-        let lp_b = std.bytes.Bytes.new()
-        let lsi: u64 = 0u64
-        while lsi + 1u64 < lsegs.len() {
-            if lsi > 0u64 { lp_b.push_byte(46u8) }
-            lp_b.push_str(lsegs[lsi])
-            lsi = lsi + 1u64
-        }
-        try { lp_b.to_str()? } catch { std.Malformed { .. } => "" }
-    } else {
-        ""
-    }
-    let provs: Vec<str> = Vec.with_capacity(ctx.env.layers[lidx].provides.len())
+    let prov_raw: Vec<str> = Vec.new()
+    let prov_q: Vec<str> = Vec.new()
+    let prov_d: Vec<DefId> = Vec.new()
     let pi: u64 = 0u64
     while pi < ctx.env.layers[lidx].provides.len() {
-        let raw_p: view str = ctx.env.layers[lidx].provides[pi]
-        provs.push(raw_p.to_owned())
+        let raw_p: str = ctx.env.layers[lidx].provides[pi].clone()
+        let qn: str = if pi < ctx.env.layers[lidx].provides_qnames.len() {
+            ctx.env.layers[lidx].provides_qnames[pi].clone()
+        } else {
+            ctx.resolve_cap_qname(raw_p, l_mod_idx)
+        }
+        let pd: DefId = if pi < ctx.env.layers[lidx].provides_defs.len() {
+            ctx.env.layers[lidx].provides_defs[pi]
+        } else {
+            DefId { raw: NO_DEF }
+        }
+        prov_raw.push(raw_p.clone())
+        prov_q.push(qn.clone())
+        prov_d.push(pd)
         if !is_builtin_cap(raw_p) && !raw_p.contains(".") {
             if l_prefix.len() > 0u64 {
-                provs.push("${l_prefix}.${raw_p}")
+                prov_raw.push("${l_prefix}.${raw_p}")
+                prov_q.push(qn.clone())
+                prov_d.push(pd)
             }
             if l_mod_idx != ctx.mod_idx && l_mod_name.len() > 0u64 {
-                provs.push("${l_mod_name}.${raw_p}")
+                prov_raw.push("${l_mod_name}.${raw_p}")
+                prov_q.push(qn)
+                prov_d.push(pd)
             }
         }
         pi = pi + 1u64
@@ -4456,23 +4666,157 @@ fn check_with_layer(
         reqs.push(ctx.env.layers[lidx].uses_names[ri].clone())
         ri = ri + 1u64
     }
+    let fdefs: Vec<DefId> = Vec.with_capacity(ctx.env.layers[lidx].fails_defs.len())
+    let fi: u64 = 0u64
+    while fi < ctx.env.layers[lidx].fails_defs.len() {
+        fdefs.push(ctx.env.layers[lidx].fails_defs[fi])
+        fi = fi + 1u64
+    }
+    ResolvedLayerMeta {
+        is_scoped: ctx.env.layers[lidx].is_scoped,
+        provides_raw: prov_raw,
+        provides_qnames: prov_q,
+        provides_defs: prov_d,
+        uses_names: reqs,
+        fails_defs: fdefs,
+    }
+}
+
+fn check_with_layer_impl(
+    mut ctx: CheckCtx,
+    has_explicit_scope: bool,
+    scope_expr: u32,
+    scope_sp: taut_syntax.NodeSpan,
+    auto_scope: bool,
+    layer_expr: u32,
+    layer_sp: taut_syntax.NodeSpan,
+    cb_expr: u32,
+    cb_sp: taut_syntax.NodeSpan,
+    sp: taut_syntax.NodeSpan,
+    expected: TypeId,
+) -> TypeId {
+    let direct_try_prop_wl: bool = ctx.in_try_prop
+    ctx.in_try_prop = false
+    let lmeta: ResolvedLayerMeta = match resolve_layer_expr_meta(mut ctx, layer_expr, layer_sp) {
+        Option.Some(m) => m,
+        Option.None => {
+            ctx.diag("UnknownLayer", layer_sp, "Expected a visible layer declaration in 'with_layer'")
+            return TY_NEVER
+        },
+    }
+    let bound_reg_opt: Option<u32> = if auto_scope {
+        let fresh_r: u32 = ctx.alloc_region()
+        let _ = ctx.scoped_cap_regions.insert(fresh_r)
+        Option.Some(fresh_r)
+    } else if has_explicit_scope {
+        let sty: TypeId = check_expr(mut ctx, scope_expr, TypeId { raw: NO_TYPE })
+        match ctx.env.pool.kind(sty) {
+            TypeKind.Scope { reg } => {
+                let _ = ctx.scoped_cap_regions.insert(reg)
+                Option.Some(reg)
+            },
+            _ => {
+                let s0: str = format_type(ctx.env.pool, ctx.env.interner, sty)
+                ctx.diag("TypeMismatch", scope_sp, "with_layer first argument must be Scope(r), got '${s0}'")
+                Option.None
+            },
+        }
+    } else {
+        if lmeta.is_scoped {
+            ctx.diag("MissingScopeForLayer", sp, "Scoped layer requires a `Scope(r)` argument: use `with_layer(scope, Layer, ...)` or `with_scoped_layer(Layer, ...)`")
+        }
+        Option.None
+    }
+
+    // Check required capabilities of the layer (propagating non-dischargeable `Host`!).
     let rqi: u64 = 0u64
-    while rqi < reqs.len() {
-        if !ctx.has_capability(reqs[rqi]) {
-            ctx.diag("MissingCapability", sp, "Layer requires capability '${reqs[rqi]}' in caller 'uses'")
+    while rqi < lmeta.uses_names.len() {
+        let req_u: view str = lmeta.uses_names[rqi]
+        if req_u == "NonIdempotent" {
+            ctx.retry_saw_non_idempotent = true
+        }
+        if !ctx.has_capability_from(req_u, ctx.mod_idx) {
+            if ctx.in_cap_op_impl {
+                ctx.diag("CapOpEffectMismatch", sp, "Operation implementation '${ctx.cur_cap_op_name}' uses layer requiring undeclared effect '${req_u}'")
+            } else if req_u == "Host" {
+                ctx.diag("UnhandledEffect", sp, "Layer requires non-dischargeable effect 'Host' in caller 'uses'")
+            } else {
+                ctx.diag("MissingCapability", sp, "Layer requires capability '${req_u}' in caller 'uses'")
+            }
+        } else {
+            ctx.record_cap_region_use(req_u, ctx.mod_idx)
         }
         rqi = rqi + 1u64
     }
+
+    // Check fallibility of the layer initializer (`fails E_layer` -> requires `?` or `try ... catch`).
+    let layer_is_fallible: bool = lmeta.fails_defs.len() > 0u64
+    if layer_is_fallible {
+        if ctx.in_contract {
+            ctx.diag("ImpureContractExpr", sp, "Cannot invoke fallible layer inside a contract clause")
+        } else if !direct_try_prop_wl && !ctx.in_try_catch {
+            ctx.diag("UnhandledFailure", sp, "Fallible layer in 'with_layer' must be handled with '?' or 'try ... catch'")
+        } else if direct_try_prop_wl && !ctx.in_try_catch {
+            let fi_l: u64 = 0u64
+            while fi_l < lmeta.fails_defs.len() {
+                if !ctx.is_error_def_in_current_fails(lmeta.fails_defs[fi_l]) {
+                    let enm: view str = ctx.env.pool.def_name(lmeta.fails_defs[fi_l])
+                    ctx.diag("UnhandledFailure", sp, "Layer error '${enm}' is not declared in enclosing 'fails' clause")
+                }
+                fi_l = fi_l + 1u64
+            }
+        }
+        if ctx.collect_try_errors {
+            let fi_t: u64 = 0u64
+            while fi_t < lmeta.fails_defs.len() {
+                ctx.try_body_errors.push(lmeta.fails_defs[fi_t])
+                fi_t = fi_t + 1u64
+            }
+        }
+    }
+
+    // Save & extend `current_uses` AND `cap_region_map` for the body callback!
     let prev_uses: Vec<str> = Vec.with_capacity(ctx.current_uses.len())
     let pui: u64 = 0u64
     while pui < ctx.current_uses.len() { prev_uses.push(ctx.current_uses[pui].clone()); pui = pui + 1u64 }
+    let prev_cap_reg_map: std.Map<str, u32> = ctx.cap_region_map.clone()
+    let prev_lam_cap_regs_wl: RegionSetId = ctx.active_lam_cap_regions
+    let prev_sc_reg_wl: u32 = ctx.current_scope_reg
+
     let pvi: u64 = 0u64
-    while pvi < provs.len() {
-        if !ctx.has_capability(provs[pvi]) {
-            ctx.current_uses.push(provs[pvi].clone())
+    while pvi < lmeta.provides_qnames.len() {
+        let p_raw: view str = lmeta.provides_raw[pvi]
+        let p_q: view str = lmeta.provides_qnames[pvi]
+        if !ctx.has_capability(p_raw) {
+            ctx.current_uses.push(p_raw.to_owned())
+        }
+        if !ctx.has_capability(p_q) {
+            ctx.current_uses.push(p_q.to_owned())
+        }
+        match bound_reg_opt {
+            Option.Some(reg_id) => {
+                ctx.cap_region_map.insert(p_q.to_owned(), reg_id)
+                ctx.cap_region_map.insert(p_raw.to_owned(), reg_id)
+            },
+            Option.None => {
+                // Inner unscoped layer shadowing clears any outer scoped region binding (§A.3.5).
+                let _ = ctx.cap_region_map.remove(p_q)
+                let _ = ctx.cap_region_map.remove(p_raw)
+            },
         }
         pvi = pvi + 1u64
     }
+
+    match bound_reg_opt {
+        Option.Some(reg_id) => {
+            if auto_scope {
+                ctx.current_scope_reg = reg_id
+                ctx.active_lam_cap_regions = RegionSetId { raw: 0u32 }
+            }
+        },
+        Option.None => {},
+    }
+
     let r_uses: Vec<u32> = Vec.with_capacity(ctx.current_uses.len())
     let cui: u64 = 0u64
     while cui < ctx.current_uses.len() {
@@ -4487,40 +4831,165 @@ fn check_with_layer(
     }
     let empty_p: [TypeId; 0] = []
     let ret_hint: TypeId = if expected.raw != NO_TYPE { expected } else { ctx.env.pool.mk_type_var("_layer_ret", true) }
-    let cb_hint: TypeId = ctx.env.pool.mk_fn(empty_p, ret_hint, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
+    let a1_unw_wl: u32 = unwrap_paren_expr(ctx.ast, cb_expr)
+    let (is_inline_lam_wl, inline_lam_ret_id, inline_lam_body_id, lam_aw_wl): (bool, u32, u32, bool) = match ctx.ast.exprs[a1_unw_wl.to_u64()].kind {
+        taut_syntax.ExprKind.Lambda { params, ret, body } => {
+            if params.len == 0u32 {
+                (true, ret, body, expr_contains_await(ctx.ast, body))
+            } else {
+                (false, taut_syntax.NO_ID, taut_syntax.NO_ID, expr_contains_await(ctx.ast, body))
+            }
+        },
+        _ => (false, taut_syntax.NO_ID, taut_syntax.NO_ID, false),
+    }
     let prev_rsa_wl: bool = ctx.retry_saw_async
     ctx.retry_saw_async = false
     ctx.last_lam_saw_async = false
-    let cb_ty: TypeId = check_expr(mut ctx, a1.value, cb_hint)
+    let cb_ty: TypeId = TY_ERROR
+    let inline_ret_ty: TypeId = TY_ERROR
+    let cb_ret_fn_cap_rs: RegionSetId = RegionSetId { raw: 0u32 }
+    if is_inline_lam_wl {
+        // Inline zero-arg lambda body executes directly in the caller's dynamic scope
+        // (matching `with_scope` via `check_callback_1`), preserving `in_try_catch`,
+        // `collect_try_errors`, and `current_fails_defs` while scoping `in_try_prop`.
+        let prev_tp_wl: bool = ctx.in_try_prop
+        let prev_tll_wl: bool = ctx.in_top_level_let
+        ctx.in_try_prop = false
+        ctx.in_top_level_let = false
+        let eff_ret_hint_wl: TypeId = if inline_lam_ret_id != taut_syntax.NO_ID {
+            resolve_local_ty(mut ctx, inline_lam_ret_id)
+        } else if expected.raw != NO_TYPE {
+            expected
+        } else {
+            TypeId { raw: NO_TYPE }
+        }
+        let bty_wl: TypeId = check_expr(mut ctx, inline_lam_body_id, eff_ret_hint_wl)
+        ctx.in_try_prop = prev_tp_wl
+        ctx.in_top_level_let = prev_tll_wl
+        inline_ret_ty = if inline_lam_ret_id != taut_syntax.NO_ID {
+            if ctx.check_assign(eff_ret_hint_wl, bty_wl, ctx.ast.exprs[inline_lam_body_id.to_u64()].span, "return") {
+                merge_regions_into_expected(mut ctx.env.pool, eff_ret_hint_wl, bty_wl)
+            } else {
+                bty_wl
+            }
+        } else {
+            bty_wl
+        }
+        cb_ret_fn_cap_rs = ctx.collect_fn_uses_cap_regions(inline_ret_ty)
+    } else {
+        let cb_hint: TypeId = ctx.env.pool.mk_fn(empty_p, ret_hint, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
+        cb_ty = check_expr(mut ctx, cb_expr, cb_hint)
+        cb_ret_fn_cap_rs = match ctx.env.pool.kind(cb_ty) {
+            TypeKind.Fn { ret: r_tmp, .. } => ctx.collect_fn_uses_cap_regions(r_tmp),
+            _ => RegionSetId { raw: 0u32 },
+        }
+    }
     let cb_lam_aw_wl: bool = ctx.last_lam_saw_async
     let cb_body_aw_wl: bool = ctx.retry_saw_async
     ctx.last_lam_saw_async = false
     ctx.retry_saw_async = prev_rsa_wl
     ctx.current_uses = prev_uses
-    let a1_unw_wl: u32 = unwrap_paren_expr(ctx.ast, a1.value)
-    let (is_lam_wl, lam_aw_wl): (bool, bool) = match ctx.ast.exprs[a1_unw_wl.to_u64()].kind {
-        taut_syntax.ExprKind.Lambda { body, .. } => (true, expr_contains_await(ctx.ast, body)),
-        _ => (false, false),
+    ctx.cap_region_map = prev_cap_reg_map
+    ctx.current_scope_reg = prev_sc_reg_wl
+    if auto_scope {
+        // Propagate only outer-scoped cap regions (strictly `< fresh_r`) back to enclosing lambda.
+        match bound_reg_opt {
+            Option.Some(fresh_r) => {
+                if ctx.active_lam_cap_regions.raw != 0u32 {
+                    let sl: [u32] = ctx.env.pool.region_sets[ctx.active_lam_cap_regions.raw.to_u64()].view_of()
+                    let outer_only: Vec<u32> = Vec.new()
+                    let oi: u64 = 0u64
+                    while oi < sl.len() {
+                        if sl[oi] < fresh_r { outer_only.push(sl[oi]) }
+                        oi = oi + 1u64
+                    }
+                    let outer_rs: RegionSetId = if outer_only.len() > 0u64 {
+                        ctx.env.pool.intern_region_set(outer_only.view_of())
+                    } else {
+                        RegionSetId { raw: 0u32 }
+                    }
+                    ctx.active_lam_cap_regions = ctx.env.pool.union_regions(prev_lam_cap_regs_wl, outer_rs)
+                } else {
+                    ctx.active_lam_cap_regions = prev_lam_cap_regs_wl
+                }
+            },
+            Option.None => { ctx.active_lam_cap_regions = prev_lam_cap_regs_wl },
+        }
     }
+
+    if is_inline_lam_wl {
+        let ret_tainted: TypeId = if cb_ret_fn_cap_rs.raw != 0u32 {
+            propagate_regions_into_ty(mut ctx.env.pool, inline_ret_ty, cb_ret_fn_cap_rs)
+        } else {
+            inline_ret_ty
+        }
+        if auto_scope {
+            match bound_reg_opt {
+                Option.Some(fresh_r) => {
+                    let ret_regs: RegionSetId = collect_ty_regions(mut ctx.env.pool, ret_tainted)
+                    let ret_nom: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, ret_tainted)
+                    let all_ret_regs: RegionSetId = ctx.env.pool.union_regions(ret_regs, ret_nom)
+                    if region_set_has_gt(ctx.env.pool, all_ret_regs, fresh_r - 1u32) {
+                        ctx.diag("RegionEscape", sp, "Closure or value capturing a scoped capability cannot escape 'with_scoped_layer'")
+                    }
+                },
+                Option.None => {},
+            }
+        }
+        let wl_is_async: bool = lam_aw_wl || cb_lam_aw_wl || cb_body_aw_wl
+        let lri: u64 = 0u64
+        while lri < lmeta.uses_names.len() {
+            if lmeta.uses_names[lri] == "Async" { wl_is_async = true; break }
+            lri = lri + 1u64
+        }
+        if wl_is_async {
+            if ctx.in_sync_cb {
+                ctx.diag("TypeMismatch", sp, "Cannot call async 'with_layer' inside a synchronous callback (use 'Array.map_seq_async' or 'Array.map_par_async')")
+            }
+            ctx.last_expr_async = true
+            ctx.retry_saw_async = true
+        }
+        if layer_is_fallible {
+            ctx.last_expr_fallible = true
+        }
+        return ret_tainted
+    }
+
     match ctx.env.pool.kind(cb_ty) {
-        TypeKind.Fn { params: _, ret, fails: _, uses: cb_uses, regions: _ } => {
+        TypeKind.Fn { params: _, ret, fails: cb_fails, uses: cb_uses, regions: _ } => {
             let cb_chk: TypeId = ctx.env.pool.mk_fn(empty_p, ret, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
-            let _ = ctx.check_assign(cb_chk, cb_ty, a1.span, "with_layer")
-            let wl_is_async: bool = lam_aw_wl || (is_lam_wl && cb_lam_aw_wl) || cb_body_aw_wl
+            let _ = ctx.check_assign(cb_chk, cb_ty, cb_sp, "with_layer")
+            let ret_tainted: TypeId = if cb_ret_fn_cap_rs.raw != 0u32 {
+                propagate_regions_into_ty(mut ctx.env.pool, ret, cb_ret_fn_cap_rs)
+            } else {
+                ret
+            }
+            if auto_scope {
+                match bound_reg_opt {
+                    Option.Some(fresh_r) => {
+                        let ret_regs: RegionSetId = collect_ty_regions(mut ctx.env.pool, ret_tainted)
+                        let ret_nom: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, ret_tainted)
+                        let all_ret_regs: RegionSetId = ctx.env.pool.union_regions(ret_regs, ret_nom)
+                        if region_set_has_gt(ctx.env.pool, all_ret_regs, fresh_r - 1u32) {
+                            ctx.diag("RegionEscape", sp, "Closure or value capturing a scoped capability cannot escape 'with_scoped_layer'")
+                        }
+                    },
+                    Option.None => {},
+                }
+            }
+            let wl_is_async: bool = lam_aw_wl || cb_body_aw_wl
             let lri: u64 = 0u64
-            while lri < reqs.len() {
-                if reqs[lri] == "Async" { wl_is_async = true; break }
+            while lri < lmeta.uses_names.len() {
+                if lmeta.uses_names[lri] == "Async" { wl_is_async = true; break }
                 lri = lri + 1u64
             }
-            if !is_lam_wl {
-                let wui: u32 = 0u32
-                while wui < cb_uses.len {
-                    if ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(cb_uses, wui) }) == "Async" {
-                        wl_is_async = true
-                        break
-                    }
-                    wui = wui + 1u32
+            let wui: u32 = 0u32
+            while wui < cb_uses.len {
+                if ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(cb_uses, wui) }) == "Async" {
+                    wl_is_async = true
+                    break
                 }
+                wui = wui + 1u32
             }
             if wl_is_async {
                 if ctx.in_sync_cb {
@@ -4529,14 +4998,202 @@ fn check_with_layer(
                 ctx.last_expr_async = true
                 ctx.retry_saw_async = true
             }
-            ret
+            if layer_is_fallible || cb_fails.len > 0u32 {
+                ctx.last_expr_fallible = true
+            }
+            ret_tainted
         },
         _ => {
             let cs: str = format_type(ctx.env.pool, ctx.env.interner, cb_ty)
-            ctx.diag("TypeMismatch", a1.span, "with_layer expects a zero-argument body function, got '${cs}'")
+            ctx.diag("TypeMismatch", cb_sp, "with_layer expects a zero-argument body function, got '${cs}'")
             TY_NEVER
         },
     }
+}
+
+fn check_with_layer(
+    mut ctx: CheckCtx,
+    args_sr: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+    expected: TypeId,
+) -> TypeId {
+    if args_sr.len == 2u32 {
+        let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+        let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
+        return check_with_layer_impl(mut ctx, false, taut_syntax.NO_ID, sp, false, a0.value, a0.span, a1.value, a1.span, sp, expected)
+    }
+    if args_sr.len == 3u32 {
+        let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+        let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
+        let a2: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 2u32).to_u64()]
+        return check_with_layer_impl(mut ctx, true, a0.value, a0.span, false, a1.value, a1.span, a2.value, a2.span, sp, expected)
+    }
+    ctx.diag("ArityMismatch", sp, "with_layer expects 2 arguments (Layer, fn() => ...) or 3 arguments (scope, Layer, fn() => ...), got ${args_sr.len}")
+    TY_NEVER
+}
+
+fn check_with_scoped_layer(
+    mut ctx: CheckCtx,
+    args_sr: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+    expected: TypeId,
+) -> TypeId {
+    if args_sr.len != 2u32 {
+        ctx.diag("ArityMismatch", sp, "with_scoped_layer expects 2 arguments (Layer, fn() => ...), got ${args_sr.len}")
+        return TY_NEVER
+    }
+    let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+    let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
+    check_with_layer_impl(mut ctx, false, taut_syntax.NO_ID, sp, true, a0.value, a0.span, a1.value, a1.span, sp, expected)
+}
+
+fn check_cap_op_call(
+    mut ctx: CheckCtx,
+    cap_idx: u32,
+    op_name: view str,
+    args_sr: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+    _expected: TypeId,
+) -> TypeId {
+    let direct_try_prop: bool = ctx.in_try_prop
+    ctx.in_try_prop = false
+    let direct_await: bool = ctx.in_await_target
+    ctx.in_await_target = false
+
+    let cap_name: str = ctx.env.caps[cap_idx.to_u64()].name.clone()
+    let cap_mod_idx: u32 = ctx.env.caps[cap_idx.to_u64()].mod_idx
+    let cap_qname: str = ctx.env.cap_qname(cap_idx)
+    let cap_has_realm: bool = ctx.env.caps[cap_idx.to_u64()].has_realm
+    let cap_rmask: u8 = ctx.env.caps[cap_idx.to_u64()].realm_mask
+
+    let op_opt: Option<CapOpInfo> = Option.None
+    let oi: u64 = 0u64
+    while oi < ctx.env.caps[cap_idx.to_u64()].ops.len() {
+        if ctx.env.caps[cap_idx.to_u64()].ops[oi].name == op_name {
+            op_opt = Option.Some(ctx.env.caps[cap_idx.to_u64()].ops[oi].clone())
+            break
+        }
+        oi = oi + 1u64
+    }
+    let op: CapOpInfo = match op_opt {
+        Option.Some(o) => o,
+        Option.None => {
+            ctx.diag("UnknownCapOp", sp, "Capability '${cap_name}' has no operation '${op_name}'")
+            return TY_ERROR
+        },
+    }
+    if !op.is_pub && cap_mod_idx != ctx.mod_idx {
+        ctx.diag("PrivateSymbol", sp, "Capability operation '${cap_name}.${op_name}' is private to its declaring module")
+    }
+    if ctx.in_contract {
+        ctx.diag("ImpureContractExpr", sp, "Cannot call capability operation '${cap_name}.${op_name}' inside a contract clause")
+    }
+    if ctx.in_view {
+        ctx.diag("ViewPurityViolation", sp, "Cannot call capability operation '${cap_name}.${op_name}' inside a pure 'view'")
+    }
+    if cap_has_realm && !cap_mask_allowed_in_realm(cap_rmask, ctx.mod_realm) {
+        ctx.diag("CapabilityRealmViolation", sp, "Capability '${cap_name}' cannot be used in this module's realm")
+    }
+    if !ctx.in_contract {
+        if !ctx.has_capability_from(cap_qname, cap_mod_idx) {
+            if ctx.in_cap_op_impl {
+                ctx.diag("CapOpEffectMismatch", sp, "Operation implementation '${ctx.cur_cap_op_name}' calls '${cap_name}.${op_name}' requiring undeclared capability '${cap_name}'")
+            } else if ctx.in_top_level_let {
+                ctx.diag("MissingCapability", sp, "Top-level initializer cannot invoke capability operation '${cap_name}.${op_name}' (requires '${cap_name}')")
+            } else {
+                ctx.diag("MissingCapability", sp, "Calling '${cap_name}.${op_name}' requires capability '${cap_name}' in 'uses'")
+            }
+        }
+        ctx.record_cap_region_use(cap_qname, cap_mod_idx)
+        let is_async_op: bool = false
+        let ui: u64 = 0u64
+        while ui < op.uses_names.len() {
+            let req_u: view str = op.uses_names[ui]
+            if req_u == "NonIdempotent" { ctx.retry_saw_non_idempotent = true }
+            if req_u == "Async" {
+                is_async_op = true
+                if !direct_await {
+                    ctx.diag("UnhandledAsync", sp, "Call to async capability operation '${cap_name}.${op_name}' must be awaited with '.await'")
+                }
+                if ctx.in_sync_cb {
+                    ctx.diag("TypeMismatch", sp, "Cannot call async capability operation '${cap_name}.${op_name}' inside a synchronous callback")
+                }
+                ctx.retry_saw_async = true
+            }
+            if !ctx.has_capability_from(req_u, cap_mod_idx) {
+                if ctx.in_cap_op_impl {
+                    ctx.diag("CapOpEffectMismatch", sp, "Operation implementation '${ctx.cur_cap_op_name}' uses undeclared effect '${req_u}' via '${cap_name}.${op_name}'")
+                } else {
+                    ctx.diag("MissingCapability", sp, "Calling '${cap_name}.${op_name}' requires capability '${req_u}' in 'uses'")
+                }
+            }
+            ctx.record_cap_region_use(req_u, cap_mod_idx)
+            ui = ui + 1u64
+        }
+        ctx.last_expr_async = is_async_op
+    }
+
+    // Check `fails` propagation
+    let is_fallible: bool = op.fails_defs.len() > 0u64
+    if is_fallible && !ctx.in_contract {
+        if !direct_try_prop && !ctx.in_try_catch {
+            ctx.diag("UnhandledFailure", sp, "Call to fallible capability operation '${cap_name}.${op_name}' must be handled with '?' or 'try ... catch'")
+        } else if direct_try_prop && !ctx.in_try_catch {
+            let fi: u64 = 0u64
+            while fi < op.fails_defs.len() {
+                if !ctx.is_error_def_in_current_fails(op.fails_defs[fi]) {
+                    let enm: view str = ctx.env.pool.def_name(op.fails_defs[fi])
+                    if ctx.in_cap_op_impl {
+                        ctx.diag("CapOpEffectMismatch", sp, "Operation implementation '${ctx.cur_cap_op_name}' introduces undeclared failure '${enm}'")
+                    } else {
+                        ctx.diag("UnhandledFailure", sp, "Error '${enm}' from '${cap_name}.${op_name}' is not declared in enclosing 'fails' clause")
+                    }
+                }
+                fi = fi + 1u64
+            }
+        }
+        if ctx.collect_try_errors {
+            let fi_t: u64 = 0u64
+            while fi_t < op.fails_defs.len() {
+                ctx.try_body_errors.push(op.fails_defs[fi_t])
+                fi_t = fi_t + 1u64
+            }
+        }
+    }
+    ctx.last_expr_fallible = is_fallible
+
+    // Check arguments (positional or named matching `op.param_names` / `op.param_types`)
+    if args_sr.len != op.param_types.len().to_u32() {
+        ctx.diag("ArityMismatch", sp, "Capability operation '${cap_name}.${op_name}' expects ${op.param_types.len()} argument(s), got ${args_sr.len}")
+    }
+    let ai: u32 = 0u32
+    while ai < args_sr.len {
+        let a: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + ai).to_u64()]
+        let target_idx: u64 = ai.to_u64()
+        if a.kind == 1u8 && a.label != taut_syntax.NO_ID {
+            let lnm: view str = ctx.ast.idents[a.label.to_u64()].name
+            let found_l: bool = false
+            let pi: u64 = 0u64
+            while pi < op.param_names.len() {
+                if op.param_names[pi] == lnm {
+                    target_idx = pi
+                    found_l = true
+                    break
+                }
+                pi = pi + 1u64
+            }
+            if !found_l {
+                ctx.diag("UnexpectedArgLabel", a.span, "Unknown parameter label '${lnm}' for '${cap_name}.${op_name}'")
+            }
+        }
+        let pty: TypeId = if target_idx < op.param_types.len() { op.param_types[target_idx] } else { TypeId { raw: NO_TYPE } }
+        let aty: TypeId = check_expr(mut ctx, a.value, pty)
+        if pty.raw != NO_TYPE {
+            let _ = ctx.check_assign(pty, aty, a.span, op_name)
+        }
+        ai = ai + 1u32
+    }
+    op.ret_type
 }
 
 fn check_array_map_async(
@@ -4690,6 +5347,12 @@ fn check_call_expr_inner(
             }
             match qual_opt {
                 Option.Some(qual) => {
+                    // Check capability operation calls `Cap.op(...)` / `Mod.Cap.op(...)` FIRST (Phase 6A v3.4 §A.3)!
+                    let cap_segs_c: Vec<str> = split_dot_path(qual)
+                    let cap_lk_c: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, cap_segs_c)
+                    if cap_lk_c.found && !cap_lk_c.is_private && cap_lk_c.kind == DECL_KIND_CAP {
+                        return check_cap_op_call(mut ctx, cap_lk_c.idx, fn_nm, args_sr, sp, expected)
+                    }
                     match check_builtin_call(mut ctx, qual, fn_nm, args_sr, sp, expected) {
                         Option.Some(res) => return res,
                         Option.None => {},
@@ -4824,6 +5487,9 @@ fn check_call_expr_inner(
             }
             if nm == "with_layer" {
                 return check_with_layer(mut ctx, args_sr, sp, expected)
+            }
+            if nm == "with_scoped_layer" {
+                return check_with_scoped_layer(mut ctx, args_sr, sp, expected)
             }
             // Check ADT / Error tuple constructor call `Some(1)`, `Ok(...)`, `Fail(...)`.
             if nm == "Ok" || nm == "Fail" {
@@ -5324,9 +5990,14 @@ fn check_call_expr_inner(
                     if req_cap == "NonIdempotent" {
                         ctx.retry_saw_non_idempotent = true
                     }
-                    if !ctx.has_capability(req_cap) {
-                        ctx.diag("MissingCapability", sp, "Calling function value requires capability '${req_cap}' in 'uses'")
+                    if !ctx.has_capability_from(req_cap, ctx.mod_idx) {
+                        if ctx.in_cap_op_impl {
+                            ctx.diag("CapOpEffectMismatch", sp, "Operation implementation '${ctx.cur_cap_op_name}' uses undeclared effect '${req_cap}'")
+                        } else {
+                            ctx.diag("MissingCapability", sp, "Calling function value requires capability '${req_cap}' in 'uses'")
+                        }
                     }
+                    ctx.record_cap_region_use(req_cap, ctx.mod_idx)
                     ui = ui + 1u32
                 }
             }
@@ -7013,13 +7684,16 @@ fn check_user_fn_call_pipe_ex(
                     ctx.diag("UnhandledAsync", sp, "Call to async function '${finfo.name}' must be awaited with '.await'")
                 }
             }
-            if !ctx.has_capability(req_cap) {
-                if ctx.in_top_level_let {
+            if !ctx.has_capability_from(req_cap, finfo.mod_idx) {
+                if ctx.in_cap_op_impl {
+                    ctx.diag("CapOpEffectMismatch", sp, "Operation implementation '${ctx.cur_cap_op_name}' calls '${finfo.name}' requiring undeclared effect '${req_cap}'")
+                } else if ctx.in_top_level_let {
                     ctx.diag("MissingCapability", sp, "Top-level initializer cannot invoke capability-requiring function '${finfo.name}' (requires '${req_cap}')")
                 } else {
                     ctx.diag("MissingCapability", sp, "Calling '${finfo.name}' requires capability '${req_cap}' in 'uses'")
                 }
             }
+            ctx.record_cap_region_use(req_cap, finfo.mod_idx)
             ui = ui + 1u64
         }
     }
