@@ -385,6 +385,22 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       check(absPub.sources[0] === "../lib/SmDemo.tt" && existsSync(join(absOut, absPub.sources[0]!)), `§1 abs public map expected '../lib/SmDemo.tt', got '${absPub.sources[0]}'`);
       check(absInt.sources[0] === "../../lib/SmDemo.tt" && existsSync(join(absOut, "_internal", absInt.sources[0]!)), `§1 abs internal map expected '../../lib/SmDemo.tt', got '${absInt.sources[0]}'`);
 
+      // Commit 149: Quoted dir `'a"b'` emits valid JSON `.mjs.map`, and `cd proj && --out ../sib .` resolves cleanly!
+      const qSmDir = join(tmp, 'a"b');
+      check(runBin(bin, ["init", qSmDir, "--name", "quoted-sm"]).status === 0, `§1 init quoted-sm failed`);
+      check(runBin(bin, ["build", "--js", "--sourcemap", qSmDir, "--out", join(tmp, "q_out")]).status === 0, `§1 build quoted-sm failed`);
+      const qMap = JSON.parse(readFileSync(join(tmp, "q_out/App.Ledger.mjs.map"), "utf8")) as { sources: string[] };
+      check(qMap.sources.length >= 1 && qMap.sources[0]!.includes("Ledger.tt"), `§1 quoted-sm map sources invalid: ${JSON.stringify(qMap)}`);
+      const parProj = join(tmp, "par_proj");
+      const parSib = join(tmp, "par_sib");
+      writeProjFile(parProj, "src/SmDemo.tt", ttSrc);
+      const bPar = runBin(bin, ["build", "--js", "--sourcemap", "--out", "../par_sib", "."], { cwd: parProj });
+      check(bPar.status === 0, `§1 cd proj && --out ../par_sib . failed: ${bPar.stderr}\n${bPar.stdout}`);
+      const parPub = JSON.parse(readFileSync(join(parSib, "SmDemo.mjs.map"), "utf8")) as { sources: string[] };
+      const parInt = JSON.parse(readFileSync(join(parSib, "_internal/SmDemo.mjs.map"), "utf8")) as { sources: string[] };
+      check(parPub.sources[0] === "../par_proj/src/SmDemo.tt" && existsSync(join(parSib, parPub.sources[0]!)), `§1 parent-rel public map expected '../par_proj/src/SmDemo.tt', got '${parPub.sources[0]}'`);
+      check(parInt.sources[0] === "../../par_proj/src/SmDemo.tt" && existsSync(join(parSib, "_internal", parInt.sources[0]!)), `§1 parent-rel internal map expected '../../par_proj/src/SmDemo.tt', got '${parInt.sources[0]}'`);
+
       console.log(`  [§1] VLQ v3 sourcemaps, --no-sourcemap pruning, cache isolation & stack traces: OK`);
     }
 
@@ -680,6 +696,29 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         tLsp.kill();
       }
       console.log(`  [§3b] LSP transitive FP7 staleness + src_dir='lib' + inline '#' cache_dir comment: OK`);
+
+      // Commit 149: LSP `--no-verified` -> `"Unchecked"` (not `"Stale"`), stale `compiler_version` -> `"Stale (re-verify)"`
+      const uProj = join(tmp, "lsp_uncheck");
+      const uSrc = `module U\nlevel L3\nrealm shared\npub fn f(x: Int) -> Int\n  requires x >= 0\n= x + 1\n`;
+      writeProjFile(uProj, "src/U.tt", uSrc);
+      check(runBin(bin, ["build", "--js", "--no-verified", uProj, "--out", join(uProj, "dist")]).status === 0, `§3c build --no-verified failed`);
+      const uLsp = new LspClient(bin, ["--stdio"]);
+      try {
+        await uLsp.request("initialize", { processId: process.pid, rootUri: pathToFileURL(uProj).href, capabilities: {} });
+        uLsp.notify("initialized", {});
+        const uUri = pathToFileURL(join(uProj, "src/U.tt")).href;
+        uLsp.notify("textDocument/didOpen", { textDocument: { uri: uUri, languageId: "taut", version: 1, text: uSrc } });
+        await uLsp.waitForNotification("textDocument/publishDiagnostics");
+        const uHov = await uLsp.request("textDocument/hover", { textDocument: { uri: uUri }, position: { line: 3, character: 8 } });
+        const uTxt = String(uHov.result?.contents?.value ?? "");
+        check(uTxt.includes("Unchecked") && !uTxt.includes("Stale"), `§3c unverified .tmi must show Unchecked (not Stale), got: ${JSON.stringify(uHov)}`);
+        await uLsp.request("shutdown", null);
+        uLsp.notify("exit", null);
+        await uLsp.waitForExit();
+      } finally {
+        uLsp.kill();
+      }
+      console.log(`  [§3c] LSP EVIDENCE_UNCHECKED -> Unchecked: OK`);
     }
 
     // =========================================================================
@@ -782,7 +821,8 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       check(runBin(bin, ["test", libDir]).status === 0, `§4 src_dir=lib test failed`);
       check(runBin(bin, ["build", "--js", libDir, "--out", join(libDir, "out")]).status === 0, `§4 src_dir=lib build failed`);
       check(existsSync(join(libDir, "out/Demo.mjs.map")), `§4 minimal taut.toml must keep sourcemaps ON by default`);
-      check(runBin(bin, ["run", libDir, "--fn", "Demo.inc", "--args", '[{"t":"Int","v":3}]']).status === 0, `§4 src_dir=lib run failed`);
+      const runLib = runBin(bin, ["run", libDir, "--fn", "Demo.inc", "--args", '[{"k":"Int","v":"3"}]']);
+      check(runLib.status === 0 && runLib.stdout.includes('"v":"4"'), `§4 src_dir=lib run expected v=4: ${runLib.stdout}\n${runLib.stderr}`);
       const qLib = runBin(bin, ["query", "inc", "--json", libDir]);
       check(qLib.status === 0 && qLib.stdout.includes("Demo.inc"), `§4 src_dir=lib query failed: ${qLib.stdout}\n${qLib.stderr}`);
       const audPlain = runBin(bin, ["audit", "--diff", libDir, "--json", libDir]);
@@ -798,6 +838,23 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       check(runBin(bin, ["cache", "clean", "."], { cwd: unsafeDir }).status === 1 && existsSync(join(unsafeDir, "src/Keep.tt")), `§4 cache clean '.' must exit 1 and preserve files`);
       check(runBin(bin, ["cache", "clean", "src"], { cwd: unsafeDir }).status === 1 && existsSync(join(unsafeDir, "src/Keep.tt")), `§4 cache clean 'src' must exit 1 and preserve files`);
       check(runBin(bin, ["cache", "clean", unsafeDir], { cwd: tmp }).status === 1 && existsSync(join(unsafeDir, "src/Keep.tt")), `§4 cache clean <proj-root> must exit 1 and preserve project`);
+      // Commit 149: exact path identity (`'assets '` never trimmed to `'assets'`), `.//tmp/...` & `.git` refused, `src_dir = "."` works!
+      const spaceBase = join(tmp, "space-clean");
+      writeProjFile(spaceBase, "assets/keep.txt", "safe");
+      mkdirSync(join(spaceBase, "assets "), { recursive: true });
+      check(runBin(bin, ["cache", "clean", "assets "], { cwd: spaceBase }).status === 0, `§4 cache clean 'assets ' failed`);
+      check(existsSync(join(spaceBase, "assets/keep.txt")), `§4 cache clean 'assets ' MUST preserve 'assets/keep.txt'!`);
+      check(!existsSync(join(spaceBase, "assets ")), `§4 cache clean 'assets ' should remove 'assets '`);
+      mkdirSync(join(spaceBase, ".git"), { recursive: true });
+      check(runBin(bin, ["cache", "clean", ".git"], { cwd: spaceBase }).status === 1 && existsSync(join(spaceBase, ".git")), `§4 cache clean .git must exit 1`);
+      check(runBin(bin, ["cache", "clean", ".//tmp/nonexistent-victim"], { cwd: spaceBase }).status === 1, `§4 cache clean .//tmp/... must exit 1`);
+      const dotSrcDir = join(tmp, "dot-src");
+      writeProjFile(dotSrcDir, "taut.toml", `[package]\nname = "dot-src"\n[build]\nsrc_dir = "."\n`);
+      writeProjFile(dotSrcDir, "A.tt", `module A\nlevel L1\nrealm shared\npub export fn one() -> Int = 1\n`);
+      check(runBin(bin, ["check", dotSrcDir]).status === 0, `§4 src_dir='.' check failed`);
+      check(runBin(bin, ["build", "--js", dotSrcDir, "--out", join(dotSrcDir, "dist")]).status === 0, `§4 src_dir='.' build failed`);
+      check(runBin(bin, ["cache", "clean"], { cwd: dotSrcDir }).status === 0, `§4 src_dir='.' cache clean .taut-cache failed`);
+      check(runBin(bin, ["cache", "clean", "."], { cwd: dotSrcDir }).status === 1 && existsSync(join(dotSrcDir, "A.tt")), `§4 src_dir='.' cache clean '.' must exit 1`);
       // P147-D: running from `.` with `src_dir = "lib"` and nested `out_dir = "out/dist"` resolves sourcemaps to real `lib/Demo.tt`!
       const libNestDir = join(tmp, "custom-src-nested");
       writeProjFile(libNestDir, "taut.toml", `[package]\nname = "lib-nest"\n[build]\nsrc_dir = "lib"\nout_dir = "out/dist"\ncache_dir = ".custom-cache"\n`);
@@ -866,6 +923,14 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       check(outC.includes("-- SAFETY: keep me") && outC.includes("-- keep me"), `§4 inline comments dropped:\n${outC}`);
       const cf2 = runBin(bin, ["fmt"], { input: outC });
       check(cf2.status === 0 && cf2.stdout === outC, `§4 fmt with comments must be strictly idempotent`);
+      // Commit 149: `\\` SQL strings with `--` preserved verbatim + `pub type Color` + reordered `machine` fields
+      const sqlSrc = `module SqlFmt\nlevel L1\nrealm shared\npub fn q() -> Text =\n  \\\\SELECT id -- primary key\n  \\\\FROM gift_cards\n`;
+      const sf1 = runBin(bin, ["fmt"], { input: sqlSrc });
+      const sf2 = runBin(bin, ["fmt"], { input: sf1.stdout });
+      check(sf1.status === 0 && sf2.status === 0 && sf1.stdout === sf2.stdout && sf1.stdout.includes("SELECT id -- primary key"), `§4 fmt corrupted '\\\\' SQL string:\n${sf1.stdout}`);
+      const c149Adv = `module AdvFmt\nlevel L3\nrealm shared\n-- doc for Color\npub type Color = Red | Green | Blue\n-- doc for f\npub fn f(x: Int) -> Int = {\n  -- body comment\n  let y = x + 1 -- inline y\n  y\n}\n`;
+      const af1 = runBin(bin, ["fmt"], { input: c149Adv });
+      check(af1.status === 0 && af1.stdout.indexOf("-- doc for Color") < af1.stdout.indexOf("pub type Color") && af1.stdout.indexOf("-- doc for f") < af1.stdout.indexOf("pub fn f(") && af1.stdout.indexOf("-- body comment") > af1.stdout.indexOf("pub fn f(") && af1.stdout.includes("-- inline y"), `§4 fmt pipe-inserted type dropped/misplaced comments:\n${af1.stdout}`);
 
       console.log(`  [§4] tautc init (3 templates), taut.toml defaults/overrides, fmt & --version: OK`);
     }
