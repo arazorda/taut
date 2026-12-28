@@ -2,6 +2,9 @@ module Workshop.Room
 level L3
 realm shared
 
+import Core.Map
+import Core.Option
+import Core.Set
 import Core.Text
 import Workshop.Polling
 
@@ -34,6 +37,15 @@ pub struct RoomState {
     NoActivePoll => true,
     ActivePoll(p) => p.status == Active && self.poll_count >= 1,
   }
+
+-- Full room aggregate combining room state, unique participant set,
+-- per-option vote tallies, and word-cloud frequencies.
+pub struct RoomRoster {
+  room: RoomState,
+  participants: Core.Set.Set(Polling.ParticipantId),
+  option_tallies: Core.Map.Map(Polling.PollOptionId, Int),
+  word_frequencies: Core.Map.Map(Text, Int),
+}
 
 pub struct RoomActivation {
   room: RoomState,
@@ -117,6 +129,70 @@ pub export fn rotate_join_code(
   }
   JoinCodeRotation { join_code: new_code, join_code_version: current_version + 1, revision: revision + 1 }
 }
+
+@complete
+pub export fn rotate_join_code_trimmed(
+  raw_code: Text,
+  current_version: JoinCodeVersion,
+  revision: Polling.Revision,
+) -> JoinCodeRotation
+  fails RoomError
+  uses {}
+  ensures outcome == {
+    let trimmed = Text.trim(raw_code)
+    if Text.is_empty(trimmed) || Text.utf16_len(trimmed) > 64 {
+      Fail(InvalidJoinCode)
+    } else if current_version == JoinCodeVersion.max {
+      Fail(JoinCodeVersionLimitExceeded)
+    } else if revision == Polling.Revision.max {
+      Fail(RevisionLimitExceeded)
+    } else {
+      Ok(JoinCodeRotation { join_code: trimmed, join_code_version: current_version + 1, revision: revision + 1 })
+    }
+  }
+  ensures match outcome {
+    Ok(rot) => !Text.is_empty(rot.join_code) && Text.utf16_len(rot.join_code) <= 64 && Text.utf16_len(rot.join_code) <= Text.utf16_len(raw_code) && rot.join_code_version == current_version + 1 && rot.revision == revision + 1,
+    Fail(_) => Text.is_empty(Text.trim(raw_code)) || Text.utf16_len(Text.trim(raw_code)) > 64 || current_version == JoinCodeVersion.max || revision == Polling.Revision.max,
+  }
+= {
+  let trimmed = Text.trim(raw_code)
+  if Text.is_empty(trimmed) || Text.utf16_len(trimmed) > 64 {
+    fail InvalidJoinCode
+  }
+  if current_version == JoinCodeVersion.max {
+    fail JoinCodeVersionLimitExceeded
+  }
+  if revision == Polling.Revision.max {
+    fail RevisionLimitExceeded
+  }
+  JoinCodeRotation { join_code: trimmed, join_code_version: current_version + 1, revision: revision + 1 }
+}
+
+@complete
+pub export fn room_active_poll_opt(
+  room: RoomState,
+) -> Core.Option.Option(Polling.Poll)
+  uses {}
+  ensures outcome == match room.active_poll {
+    NoActivePoll => Ok(Core.Option.Option.None),
+    ActivePoll(p) => Ok(Core.Option.Option.Some(p)),
+  }
+= match room.active_poll {
+  NoActivePoll => Core.Option.Option.None,
+  ActivePoll(p) => Core.Option.Option.Some(p),
+}
+
+@complete
+pub export fn room_participant_count(
+  roster: RoomRoster,
+) -> Int
+  uses {}
+  ensures outcome == Ok(Core.Set.size(roster.participants))
+  ensures match outcome {
+    Ok(n) => n >= 0,
+    Fail(_) => false,
+  }
+= Core.Set.size(roster.participants)
 
 @complete
 pub export fn room_activate_poll(
@@ -292,4 +368,81 @@ pub export fn room_accept_response(
     NoActivePoll => room,
     ActivePoll(active) => RoomState { ..room, active_poll: ActivePoll(Polling.Poll { ..active, response_count: active.response_count + 1 }), revision: room.revision + 1 },
   }
+}
+
+@complete
+pub export fn room_record_vote(
+  roster: RoomRoster,
+  session: ParticipantSession,
+  poll_id: Polling.PollId,
+  option_id: Polling.PollOptionId,
+) -> RoomRoster
+  fails RoomError
+  uses {}
+  requires Core.Option.with_default(Core.Map.get(roster.option_tallies, key: option_id), default: 0) >= 0
+  requires Core.Option.with_default(Core.Map.get(roster.option_tallies, key: option_id), default: 0) < 1_000_000
+  ensures outcome == if session.join_code_version != roster.room.join_code_version {
+    Fail(JoinCodeChanged { expected: roster.room.join_code_version, actual: session.join_code_version })
+  } else if session.removed {
+    Fail(ParticipantRemoved { participant_id: session.id })
+  } else {
+    match roster.room.active_poll {
+      NoActivePoll => Fail(NoActivePollToRespond),
+      ActivePoll(active) => if active.id != poll_id {
+        Fail(WrongPollNotActive { poll_id: poll_id })
+      } else if active.response_count == Polling.ResponseCount.max {
+        Fail(PollResponseLimitExceeded { poll_id: active.id })
+      } else if roster.room.revision == Polling.Revision.max {
+        Fail(RevisionLimitExceeded)
+      } else {
+        Ok(RoomRoster { room: RoomState { ..roster.room, active_poll: ActivePoll(Polling.Poll { ..active, response_count: active.response_count + 1 }), revision: roster.room.revision + 1 }, participants: Core.Set.insert(roster.participants, value: session.id), option_tallies: Core.Map.insert(roster.option_tallies, key: option_id, value: Core.Option.with_default(Core.Map.get(roster.option_tallies, key: option_id), default: 0) + 1), word_frequencies: roster.word_frequencies })
+      },
+    }
+  }
+  ensures match outcome {
+    Ok(next) => Core.Set.contains(next.participants, value: session.id) && Core.Map.contains(next.option_tallies, key: option_id) && Core.Option.with_default(Core.Map.get(next.option_tallies, key: option_id), default: 0) == Core.Option.with_default(Core.Map.get(roster.option_tallies, key: option_id), default: 0) + 1 && next.room.revision == roster.room.revision + 1,
+    Fail(_) => session.join_code_version != roster.room.join_code_version || session.removed || match roster.room.active_poll {
+      NoActivePoll => true,
+      ActivePoll(active) => active.id != poll_id || active.response_count == Polling.ResponseCount.max || roster.room.revision == Polling.Revision.max,
+    },
+  }
+= {
+  if session.join_code_version != roster.room.join_code_version {
+    fail JoinCodeChanged { expected: roster.room.join_code_version, actual: session.join_code_version }
+  }
+  if session.removed {
+    fail ParticipantRemoved { participant_id: session.id }
+  }
+  let no_active: Bool = match roster.room.active_poll {
+    NoActivePoll => true,
+    ActivePoll(_a) => false,
+  }
+  if no_active {
+    fail NoActivePollToRespond
+  }
+  let wrong_poll: Bool = match roster.room.active_poll {
+    NoActivePoll => false,
+    ActivePoll(a) => a.id != poll_id,
+  }
+  if wrong_poll {
+    fail WrongPollNotActive { poll_id: poll_id }
+  }
+  let at_response_limit: Bool = match roster.room.active_poll {
+    NoActivePoll => false,
+    ActivePoll(a) => a.response_count == Polling.ResponseCount.max,
+  }
+  if at_response_limit {
+    fail PollResponseLimitExceeded { poll_id: poll_id }
+  }
+  if roster.room.revision == Polling.Revision.max {
+    fail RevisionLimitExceeded
+  }
+  let next_room: RoomState = match roster.room.active_poll {
+    NoActivePoll => roster.room,
+    ActivePoll(active) => RoomState { ..roster.room, active_poll: ActivePoll(Polling.Poll { ..active, response_count: active.response_count + 1 }), revision: roster.room.revision + 1 },
+  }
+  let next_participants = Core.Set.insert(roster.participants, value: session.id)
+  let prev_votes = Core.Option.with_default(Core.Map.get(roster.option_tallies, key: option_id), default: 0)
+  let next_tallies = Core.Map.insert(roster.option_tallies, key: option_id, value: prev_votes + 1)
+  RoomRoster { room: next_room, participants: next_participants, option_tallies: next_tallies, word_frequencies: roster.word_frequencies }
 }

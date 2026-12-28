@@ -1,0 +1,1333 @@
+module Workshop.RoomStore
+level L1
+realm server
+
+import Core.Array
+import Core.Bytes
+import Core.Option
+import Core.Text
+import Core.Time
+import Std.Channel
+import Std.Clock
+import Std.Crypto
+import Std.KeyedFeed
+import Std.Random
+import Std.Sql
+import Std.Stream
+import Workshop.Auth
+
+pub error StoreError =
+  | InvalidTitle
+  | InvalidQuestion
+  | InvalidOptionCount
+  | InvalidJoinCode
+  | PresentationNotFound
+  | PollNotFound
+  | PollHasResponses
+  | PollNotActive
+  | JoinCodeChanged
+  | ParticipantRemoved
+  | PresenterTokenNotFound
+  | PresenterTokenInvalid
+  | PresenterTokenRevoked
+  | PresenterTokenExpired
+  | SimulatedTxAbort
+  | FeedFailure
+  | AuthFailure
+  | SqlFailure(Text)
+
+pub struct RoomMetaRow {
+  id: Int,
+  join_code: Text,
+  join_code_version: Int,
+  revision: Int,
+}
+
+pub struct PresentationRow {
+  id: Int,
+  title: Text,
+}
+
+pub struct PollRow {
+  id: Int,
+  presentation_id: Int,
+  kind: Text,
+  question: Text,
+  status: Text,
+  results_visibility: Text,
+  response_count: Int,
+  revision: Int,
+}
+
+pub struct PollOptionRow {
+  id: Int,
+  poll_id: Int,
+  position: Int,
+  label: Text,
+}
+
+pub struct OptionCountRow {
+  option_id: Int,
+  votes: Int,
+}
+
+pub struct CountRow {
+  cnt: Int,
+}
+
+pub struct PresenterTokenRow {
+  id: Int,
+  secret_hash: Text,
+  created_at: Int,
+  expires_at: Int,
+  revoked_at: Int,
+}
+
+pub struct PresenterTokenPublic {
+  id: Int,
+  created_at: Int,
+  expires_at: Int,
+  revoked_at: Int,
+}
+
+pub struct CreatedPresenterToken {
+  id: Int,
+  secret: Text,
+  created_at: Int,
+  expires_at: Int,
+}
+
+pub struct StoredPollResults {
+  poll_id: Int,
+  status: Text,
+  hidden: Bool,
+  total_responses: Int,
+  visible_counts: Array(OptionCountRow),
+  revision: Int,
+}
+
+pub struct RoomFeedEvent {
+  kind: Text,
+  poll_id: Int,
+  revision: Int,
+}
+
+pub struct RoomFeedSnapshot {
+  join_code: Text,
+  join_code_version: Int,
+  active_poll_id: Int,
+  revision: Int,
+}
+
+pub struct CrudScenarioSummary {
+  presentation_count: Int,
+  renamed_title: Text,
+  poll_count: Int,
+  edit_before_ok: Bool,
+  edit_after_blocked: Bool,
+  hidden_leaked_count: Int,
+  revealed_count_rows: Int,
+  stale_join_blocked: Bool,
+  removed_participant_blocked: Bool,
+  tamper_detected: Bool,
+}
+
+pub struct RollbackScenarioSummary {
+  poll1_status_after_switch: Text,
+  poll2_status_after_switch: Text,
+  revision_after_switch: Int,
+  revision_after_rollback: Int,
+  rolled_back_poll_exists: Bool,
+  committed_events_count: Int,
+  rolled_back_events_count: Int,
+}
+
+pub struct LiveFeedScenarioSummary {
+  snapshot_feed_events: Array(Text),
+  sub1_events: Array(Text),
+  sub2_events: Array(Text),
+  starts_while_shared: Int,
+  stops_while_shared: Int,
+  stops_after_scope_exit: Int,
+  active_keys_after_exit: Int,
+  outbox_after_rollback: Int,
+}
+
+pub struct TokenAuthScenarioSummary {
+  created_token_id: Int,
+  token_list_count: Int,
+  verified_valid_id: Int,
+  wrong_secret_rejected: Bool,
+  revoked_rejected: Bool,
+  expired_rejected: Bool,
+  jwt_valid_sub: Text,
+  jwt_expired_rejected: Bool,
+  jwt_alg_none_rejected: Bool,
+  jwt_bad_aud_rejected: Bool,
+}
+
+-- SHA-256 tamper-checked Workshop SQLite migrations.
+pub fn workshop_migrations() -> Array(Std.Sql.Migration)
+= [Std.Sql.Migration { version: 1, name: "workshop_core_schema", sql: "CREATE TABLE room_meta (id INTEGER PRIMARY KEY CHECK (id = 1), join_code TEXT NOT NULL, join_code_version INTEGER NOT NULL, revision INTEGER NOT NULL); INSERT INTO room_meta (id, join_code, join_code_version, revision) VALUES (1, 'WORKSHOP', 1, 0); CREATE TABLE presentations (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL); CREATE TABLE polls (id INTEGER PRIMARY KEY AUTOINCREMENT, presentation_id INTEGER NOT NULL REFERENCES presentations(id) ON DELETE CASCADE, kind TEXT NOT NULL, question TEXT NOT NULL, status TEXT NOT NULL, results_visibility TEXT NOT NULL, response_count INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0); CREATE UNIQUE INDEX idx_polls_one_active ON polls(status) WHERE status = 'Active'; CREATE TABLE poll_options (id INTEGER PRIMARY KEY AUTOINCREMENT, poll_id INTEGER NOT NULL REFERENCES polls(id) ON DELETE CASCADE, position INTEGER NOT NULL, label TEXT NOT NULL); CREATE TABLE responses (poll_id INTEGER NOT NULL REFERENCES polls(id) ON DELETE CASCADE, participant_id TEXT NOT NULL, option_id INTEGER NOT NULL, entry_text TEXT NOT NULL, PRIMARY KEY (poll_id, participant_id)); CREATE TABLE removed_participants (participant_id TEXT PRIMARY KEY, removed_at INTEGER NOT NULL); CREATE TABLE presenter_tokens (id INTEGER PRIMARY KEY AUTOINCREMENT, secret_hash TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER);" }, Std.Sql.Migration { version: 2, name: "workshop_hidden_entries", sql: "CREATE TABLE hidden_entries (poll_id INTEGER NOT NULL REFERENCES polls(id) ON DELETE CASCADE, entry_text TEXT NOT NULL, PRIMARY KEY (poll_id, entry_text));" }]
+
+-- Thin SqlError -> StoreError adapters so `Sql.transaction` callbacks have a
+-- disjoint `StoreError` row (`fails { SqlError, StoreError }`) without overlap.
+fn sql_migrate(
+  migrations: Array(Std.Sql.Migration),
+) -> Unit
+  fails StoreError
+  uses { Std.Sql.Db, Write }
+= try {
+  Std.Sql.migrate(migrations: migrations)?
+} catch {
+  Std.Sql.SqlError.ReadOnlyViolation(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.SyntaxError(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.ConstraintViolation(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.Decode(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.NotFound => fail StoreError.SqlFailure("NotFound"),
+  Std.Sql.SqlError.MultipleRows(_) => fail StoreError.SqlFailure("MultipleRows"),
+  Std.Sql.SqlError.TransactionError(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationTampered(_, m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationMissing(_, m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationError(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.DriverError(m) => fail StoreError.SqlFailure(m),
+}
+
+fn sql_exec(
+  q: Std.Sql.Sql(Std.Sql.SqlWrite),
+) -> Int
+  fails StoreError
+  uses { Std.Sql.Db, Write }
+= try {
+  Std.Sql.execute(q: q)?
+} catch {
+  Std.Sql.SqlError.ReadOnlyViolation(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.SyntaxError(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.ConstraintViolation(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.Decode(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.NotFound => fail StoreError.SqlFailure("NotFound"),
+  Std.Sql.SqlError.MultipleRows(_) => fail StoreError.SqlFailure("MultipleRows"),
+  Std.Sql.SqlError.TransactionError(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationTampered(_, m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationMissing(_, m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationError(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.DriverError(m) => fail StoreError.SqlFailure(m),
+}
+
+fn sql_one(
+  q: Std.Sql.Sql(Std.Sql.SqlRead),
+  row: Schema(a, rd, re),
+) -> a
+  fails StoreError
+  uses { Std.Sql.Db }
+= try {
+  Std.Sql.one(q: q, row: row)?
+} catch {
+  Std.Sql.SqlError.ReadOnlyViolation(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.SyntaxError(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.ConstraintViolation(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.Decode(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.NotFound => fail StoreError.SqlFailure("NotFound"),
+  Std.Sql.SqlError.MultipleRows(_) => fail StoreError.SqlFailure("MultipleRows"),
+  Std.Sql.SqlError.TransactionError(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationTampered(_, m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationMissing(_, m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationError(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.DriverError(m) => fail StoreError.SqlFailure(m),
+}
+
+fn sql_maybe_one(
+  q: Std.Sql.Sql(Std.Sql.SqlRead),
+  row: Schema(a, rd, re),
+) -> Core.Option.Option(a)
+  fails StoreError
+  uses { Std.Sql.Db }
+= try {
+  Std.Sql.maybe_one(q: q, row: row)?
+} catch {
+  Std.Sql.SqlError.ReadOnlyViolation(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.SyntaxError(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.ConstraintViolation(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.Decode(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.NotFound => fail StoreError.SqlFailure("NotFound"),
+  Std.Sql.SqlError.MultipleRows(_) => fail StoreError.SqlFailure("MultipleRows"),
+  Std.Sql.SqlError.TransactionError(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationTampered(_, m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationMissing(_, m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationError(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.DriverError(m) => fail StoreError.SqlFailure(m),
+}
+
+fn sql_all(
+  q: Std.Sql.Sql(Std.Sql.SqlRead),
+  row: Schema(a, rd, re),
+) -> Array(a)
+  fails StoreError
+  uses { Std.Sql.Db }
+= try {
+  Std.Sql.all(q: q, row: row)?
+} catch {
+  Std.Sql.SqlError.ReadOnlyViolation(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.SyntaxError(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.ConstraintViolation(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.Decode(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.NotFound => fail StoreError.SqlFailure("NotFound"),
+  Std.Sql.SqlError.MultipleRows(_) => fail StoreError.SqlFailure("MultipleRows"),
+  Std.Sql.SqlError.TransactionError(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationTampered(_, m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationMissing(_, m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationError(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.DriverError(m) => fail StoreError.SqlFailure(m),
+}
+
+fn sql_all_writing(
+  q: Std.Sql.Sql(Std.Sql.SqlWrite),
+  row: Schema(a, rd, re),
+) -> Array(a)
+  fails StoreError
+  uses { Std.Sql.Db, Write }
+= try {
+  Std.Sql.all_writing(q: q, row: row)?
+} catch {
+  Std.Sql.SqlError.ReadOnlyViolation(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.SyntaxError(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.ConstraintViolation(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.Decode(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.NotFound => fail StoreError.SqlFailure("NotFound"),
+  Std.Sql.SqlError.MultipleRows(_) => fail StoreError.SqlFailure("MultipleRows"),
+  Std.Sql.SqlError.TransactionError(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationTampered(_, m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationMissing(_, m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationError(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.DriverError(m) => fail StoreError.SqlFailure(m),
+}
+
+fn run_tx(
+  body: fn(Std.Sql.Tx(Std.Sql.TxScope)) -> a fails StoreError uses { Std.Sql.Db, Write },
+) -> a
+  fails StoreError
+  uses { Std.Sql.Db, Write }
+= try {
+  Std.Sql.transaction(body: body)?
+} catch {
+  Std.Sql.SqlError.ReadOnlyViolation(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.SyntaxError(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.ConstraintViolation(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.Decode(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.NotFound => fail StoreError.SqlFailure("NotFound"),
+  Std.Sql.SqlError.MultipleRows(_) => fail StoreError.SqlFailure("MultipleRows"),
+  Std.Sql.SqlError.TransactionError(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationTampered(_, m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationMissing(_, m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationError(m) => fail StoreError.SqlFailure(m),
+  Std.Sql.SqlError.DriverError(m) => fail StoreError.SqlFailure(m),
+  StoreError.InvalidTitle => fail StoreError.InvalidTitle,
+  StoreError.InvalidQuestion => fail StoreError.InvalidQuestion,
+  StoreError.InvalidOptionCount => fail StoreError.InvalidOptionCount,
+  StoreError.InvalidJoinCode => fail StoreError.InvalidJoinCode,
+  StoreError.PresentationNotFound => fail StoreError.PresentationNotFound,
+  StoreError.PollNotFound => fail StoreError.PollNotFound,
+  StoreError.PollHasResponses => fail StoreError.PollHasResponses,
+  StoreError.PollNotActive => fail StoreError.PollNotActive,
+  StoreError.JoinCodeChanged => fail StoreError.JoinCodeChanged,
+  StoreError.ParticipantRemoved => fail StoreError.ParticipantRemoved,
+  StoreError.PresenterTokenNotFound => fail StoreError.PresenterTokenNotFound,
+  StoreError.PresenterTokenInvalid => fail StoreError.PresenterTokenInvalid,
+  StoreError.PresenterTokenRevoked => fail StoreError.PresenterTokenRevoked,
+  StoreError.PresenterTokenExpired => fail StoreError.PresenterTokenExpired,
+  StoreError.SimulatedTxAbort => fail StoreError.SimulatedTxAbort,
+  StoreError.FeedFailure => fail StoreError.FeedFailure,
+  StoreError.AuthFailure => fail StoreError.AuthFailure,
+  StoreError.SqlFailure(m) => fail StoreError.SqlFailure(m),
+}
+
+fn read_room_meta() -> RoomMetaRow
+  fails StoreError
+  uses { Std.Sql.Db }
+= sql_one(q: Std.Sql.read(sql: "SELECT id, join_code, join_code_version, revision FROM room_meta WHERE id = 1", params: []), row: RoomMetaRow.schema)?
+
+fn bump_room_revision() -> Int
+  fails StoreError
+  uses { Std.Sql.Db, Write }
+= {
+  let rows = sql_all_writing(q: Std.Sql.write(sql: "UPDATE room_meta SET revision = revision + 1 WHERE id = 1 RETURNING id, join_code, join_code_version, revision", params: []), row: RoomMetaRow.schema)?
+  rows[0].revision
+}
+
+fn create_presentation(
+  title: Text,
+) -> PresentationRow
+  fails StoreError
+  uses { Std.Sql.Db, Write }
+= {
+  let trimmed = Text.trim(title)
+  if Text.is_empty(trimmed) || Text.utf16_len(trimmed) > 100 {
+    fail StoreError.InvalidTitle
+  }
+  let rows = sql_all_writing(q: Std.Sql.write(sql: "INSERT INTO presentations (title) VALUES (?) RETURNING id, title", params: [Std.Sql.SqlParam.Text(trimmed)]), row: PresentationRow.schema)?
+  rows[0]
+}
+
+fn rename_presentation(
+  id: Int,
+  title: Text,
+) -> PresentationRow
+  fails StoreError
+  uses { Std.Sql.Db, Write }
+= {
+  let trimmed = Text.trim(title)
+  if Text.is_empty(trimmed) || Text.utf16_len(trimmed) > 100 {
+    fail StoreError.InvalidTitle
+  }
+  let rows = sql_all_writing(q: Std.Sql.write(sql: "UPDATE presentations SET title = ? WHERE id = ? RETURNING id, title", params: [Std.Sql.SqlParam.Text(trimmed), Std.Sql.SqlParam.Int(id)]), row: PresentationRow.schema)?
+  if Array.len(rows) == 0 {
+    fail StoreError.PresentationNotFound
+  }
+  rows[0]
+}
+
+fn list_presentations() -> Array(PresentationRow)
+  fails StoreError
+  uses { Std.Sql.Db }
+= sql_all(q: Std.Sql.read(sql: "SELECT id, title FROM presentations ORDER BY id ASC", params: []), row: PresentationRow.schema)?
+
+fn insert_options_loop(
+  poll_id: Int,
+  options: Array(Text),
+  idx: Int,
+) -> Unit
+  fails StoreError
+  uses { Std.Sql.Db, Write }
+= if idx >= Array.len(options) {
+  ()
+} else {
+  let _ = sql_exec(q: Std.Sql.write(sql: "INSERT INTO poll_options (poll_id, position, label) VALUES (?, ?, ?)", params: [Std.Sql.SqlParam.Int(poll_id), Std.Sql.SqlParam.Int(idx), Std.Sql.SqlParam.Text(Text.trim(options[idx]))]))?
+  insert_options_loop(poll_id: poll_id, options: options, idx: idx + 1)?
+}
+
+fn create_mc_poll(
+  presentation_id: Int,
+  question: Text,
+  options: Array(Text),
+) -> PollRow
+  fails StoreError
+  uses { Std.Sql.Db, Write }
+= {
+  let q = Text.trim(question)
+  if Text.is_empty(q) || Text.utf16_len(q) > 200 {
+    fail StoreError.InvalidQuestion
+  }
+  if Array.len(options) < 2 || Array.len(options) > 10 {
+    fail StoreError.InvalidOptionCount
+  }
+  run_tx(
+    body: fn(_tx) => {
+      let pres = sql_maybe_one(q: Std.Sql.read(sql: "SELECT id, title FROM presentations WHERE id = ?", params: [Std.Sql.SqlParam.Int(presentation_id)]), row: PresentationRow.schema)?
+      match pres {
+        Core.Option.Option.None => fail StoreError.PresentationNotFound,
+        Core.Option.Option.Some(_) => (),
+      }
+      let rev = bump_room_revision()?
+      let rows = sql_all_writing(q: Std.Sql.write(sql: "INSERT INTO polls (presentation_id, kind, question, status, results_visibility, response_count, revision) VALUES (?, 'MultipleChoice', ?, 'Draft', 'Shown', 0, ?) RETURNING id, presentation_id, kind, question, status, results_visibility, response_count, revision", params: [Std.Sql.SqlParam.Int(presentation_id), Std.Sql.SqlParam.Text(q), Std.Sql.SqlParam.Int(rev)]), row: PollRow.schema)?
+      let poll = rows[0]
+      insert_options_loop(poll_id: poll.id, options: options, idx: 0)?
+      poll
+    },
+  )?
+}
+
+fn list_poll_options(
+  poll_id: Int,
+) -> Array(PollOptionRow)
+  fails StoreError
+  uses { Std.Sql.Db }
+= sql_all(q: Std.Sql.read(sql: "SELECT id, poll_id, position, label FROM poll_options WHERE poll_id = ? ORDER BY position ASC", params: [Std.Sql.SqlParam.Int(poll_id)]), row: PollOptionRow.schema)?
+
+fn get_poll(
+  poll_id: Int,
+) -> PollRow
+  fails StoreError
+  uses { Std.Sql.Db }
+= match sql_maybe_one(q: Std.Sql.read(sql: "SELECT id, presentation_id, kind, question, status, results_visibility, response_count, revision FROM polls WHERE id = ?", params: [Std.Sql.SqlParam.Int(poll_id)]), row: PollRow.schema)? {
+  Core.Option.Option.None => fail StoreError.PollNotFound,
+  Core.Option.Option.Some(p) => p,
+}
+
+fn activate_poll_tx(
+  poll_id: Int,
+  outbox: Ref(Array(RoomFeedEvent)),
+) -> PollRow
+  fails StoreError
+  uses { Std.Sql.Db, Write }
+= run_tx(
+  body: fn(tx) => {
+    let target = get_poll(poll_id: poll_id)?
+    if target.status == "Active" {
+      target
+    } else {
+      let rev = bump_room_revision()?
+      let _ = sql_exec(q: Std.Sql.write(sql: "UPDATE polls SET status = 'Closed', revision = ? WHERE status = 'Active'", params: [Std.Sql.SqlParam.Int(rev)]))?
+      let rows = sql_all_writing(q: Std.Sql.write(sql: "UPDATE polls SET status = 'Active', revision = ? WHERE id = ? RETURNING id, presentation_id, kind, question, status, results_visibility, response_count, revision", params: [Std.Sql.SqlParam.Int(rev), Std.Sql.SqlParam.Int(poll_id)]), row: PollRow.schema)?
+      Std.Sql.after_commit(tx: tx, f: fn() => Ref.set(outbox, Array.push(Ref.get(outbox), value: RoomFeedEvent { kind: "ActivePollChanged", poll_id: poll_id, revision: rev })))
+      rows[0]
+    }
+  },
+)?
+
+fn edit_poll_tx(
+  poll_id: Int,
+  question: Text,
+  outbox: Ref(Array(RoomFeedEvent)),
+) -> PollRow
+  fails StoreError
+  uses { Std.Sql.Db, Write }
+= {
+  let q = Text.trim(question)
+  if Text.is_empty(q) || Text.utf16_len(q) > 200 {
+    fail StoreError.InvalidQuestion
+  }
+  run_tx(
+    body: fn(tx) => {
+      let target = get_poll(poll_id: poll_id)?
+      if target.response_count > 0 {
+        fail StoreError.PollHasResponses
+      }
+      let rev = bump_room_revision()?
+      let rows = sql_all_writing(q: Std.Sql.write(sql: "UPDATE polls SET question = ?, revision = ? WHERE id = ? RETURNING id, presentation_id, kind, question, status, results_visibility, response_count, revision", params: [Std.Sql.SqlParam.Text(q), Std.Sql.SqlParam.Int(rev), Std.Sql.SqlParam.Int(poll_id)]), row: PollRow.schema)?
+      Std.Sql.after_commit(tx: tx, f: fn() => Ref.set(outbox, Array.push(Ref.get(outbox), value: RoomFeedEvent { kind: "PollEdited", poll_id: poll_id, revision: rev })))
+      rows[0]
+    },
+  )?
+}
+
+fn set_hidden_results_tx(
+  poll_id: Int,
+  hidden: Bool,
+  outbox: Ref(Array(RoomFeedEvent)),
+) -> PollRow
+  fails StoreError
+  uses { Std.Sql.Db, Write }
+= run_tx(
+  body: fn(tx) => {
+    let _target = get_poll(poll_id: poll_id)?
+    let rev = bump_room_revision()?
+    let vis = if hidden {
+      "Hidden"
+    } else {
+      "Shown"
+    }
+    let rows = sql_all_writing(q: Std.Sql.write(sql: "UPDATE polls SET results_visibility = ?, revision = ? WHERE id = ? RETURNING id, presentation_id, kind, question, status, results_visibility, response_count, revision", params: [Std.Sql.SqlParam.Text(vis), Std.Sql.SqlParam.Int(rev), Std.Sql.SqlParam.Int(poll_id)]), row: PollRow.schema)?
+    Std.Sql.after_commit(tx: tx, f: fn() => Ref.set(outbox, Array.push(Ref.get(outbox), value: RoomFeedEvent { kind: "VisibilityChanged", poll_id: poll_id, revision: rev })))
+    rows[0]
+  },
+)?
+
+fn reveal_results_tx(
+  poll_id: Int,
+  outbox: Ref(Array(RoomFeedEvent)),
+) -> PollRow
+  fails StoreError
+  uses { Std.Sql.Db, Write }
+= run_tx(
+  body: fn(tx) => {
+    let target = get_poll(poll_id: poll_id)?
+    if target.results_visibility != "Hidden" {
+      target
+    } else {
+      let rev = bump_room_revision()?
+      let rows = sql_all_writing(q: Std.Sql.write(sql: "UPDATE polls SET results_visibility = 'Revealed', revision = ? WHERE id = ? RETURNING id, presentation_id, kind, question, status, results_visibility, response_count, revision", params: [Std.Sql.SqlParam.Int(rev), Std.Sql.SqlParam.Int(poll_id)]), row: PollRow.schema)?
+      Std.Sql.after_commit(tx: tx, f: fn() => Ref.set(outbox, Array.push(Ref.get(outbox), value: RoomFeedEvent { kind: "ResultsRevealed", poll_id: poll_id, revision: rev })))
+      rows[0]
+    }
+  },
+)?
+
+fn submit_response_tx(
+  poll_id: Int,
+  participant_id: Text,
+  join_code_version: Int,
+  option_id: Int,
+  entry_text: Text,
+  outbox: Ref(Array(RoomFeedEvent)),
+) -> PollRow
+  fails StoreError
+  uses { Std.Sql.Db, Write }
+= run_tx(
+  body: fn(tx) => {
+    let meta = read_room_meta()?
+    if join_code_version != meta.join_code_version {
+      fail StoreError.JoinCodeChanged
+    }
+    let rem = sql_one(q: Std.Sql.read(sql: "SELECT COUNT(*) AS cnt FROM removed_participants WHERE participant_id = ?", params: [Std.Sql.SqlParam.Text(participant_id)]), row: CountRow.schema)?
+    if rem.cnt > 0 {
+      fail StoreError.ParticipantRemoved
+    }
+    let target = get_poll(poll_id: poll_id)?
+    if target.status != "Active" {
+      fail StoreError.PollNotActive
+    }
+    let _ = sql_exec(q: Std.Sql.write(sql: "INSERT INTO responses (poll_id, participant_id, option_id, entry_text) VALUES (?, ?, ?, ?) ON CONFLICT(poll_id, participant_id) DO UPDATE SET option_id = excluded.option_id, entry_text = excluded.entry_text", params: [Std.Sql.SqlParam.Int(poll_id), Std.Sql.SqlParam.Text(participant_id), Std.Sql.SqlParam.Int(option_id), Std.Sql.SqlParam.Text(entry_text)]))?
+    let cnt_row = sql_one(q: Std.Sql.read(sql: "SELECT COUNT(*) AS cnt FROM responses WHERE poll_id = ?", params: [Std.Sql.SqlParam.Int(poll_id)]), row: CountRow.schema)?
+    let rev = bump_room_revision()?
+    let rows = sql_all_writing(q: Std.Sql.write(sql: "UPDATE polls SET response_count = ?, revision = ? WHERE id = ? RETURNING id, presentation_id, kind, question, status, results_visibility, response_count, revision", params: [Std.Sql.SqlParam.Int(cnt_row.cnt), Std.Sql.SqlParam.Int(rev), Std.Sql.SqlParam.Int(poll_id)]), row: PollRow.schema)?
+    Std.Sql.after_commit(tx: tx, f: fn() => Ref.set(outbox, Array.push(Ref.get(outbox), value: RoomFeedEvent { kind: "ResponseChanged", poll_id: poll_id, revision: rev })))
+    rows[0]
+  },
+)?
+
+fn get_poll_results(
+  poll_id: Int,
+) -> StoredPollResults
+  fails StoreError
+  uses { Std.Sql.Db }
+= {
+  let poll = get_poll(poll_id: poll_id)?
+  if poll.results_visibility == "Hidden" {
+    StoredPollResults { poll_id: poll.id, status: poll.status, hidden: true, total_responses: poll.response_count, visible_counts: [], revision: poll.revision }
+  } else {
+    let counts = sql_all(q: Std.Sql.read(sql: "SELECT option_id, COUNT(*) AS votes FROM responses WHERE poll_id = ? GROUP BY option_id ORDER BY option_id ASC", params: [Std.Sql.SqlParam.Int(poll_id)]), row: OptionCountRow.schema)?
+    StoredPollResults { poll_id: poll.id, status: poll.status, hidden: false, total_responses: poll.response_count, visible_counts: counts, revision: poll.revision }
+  }
+}
+
+fn rotate_join_code_tx(
+  new_code: Text,
+  outbox: Ref(Array(RoomFeedEvent)),
+) -> RoomMetaRow
+  fails StoreError
+  uses { Std.Sql.Db, Write }
+= {
+  let trimmed = Text.trim(new_code)
+  if Text.is_empty(trimmed) || Text.has_whitespace(trimmed) || Text.utf16_len(trimmed) > 64 {
+    fail StoreError.InvalidJoinCode
+  }
+  run_tx(
+    body: fn(tx) => {
+      let rows = sql_all_writing(q: Std.Sql.write(sql: "UPDATE room_meta SET join_code = ?, join_code_version = join_code_version + 1, revision = revision + 1 WHERE id = 1 RETURNING id, join_code, join_code_version, revision", params: [Std.Sql.SqlParam.Text(trimmed)]), row: RoomMetaRow.schema)?
+      let meta = rows[0]
+      Std.Sql.after_commit(tx: tx, f: fn() => Ref.set(outbox, Array.push(Ref.get(outbox), value: RoomFeedEvent { kind: "JoinCodeChanged", poll_id: 0, revision: meta.revision })))
+      meta
+    },
+  )?
+}
+
+fn remove_participant_tx(
+  participant_id: Text,
+  now_ms: Int,
+) -> Int
+  fails StoreError
+  uses { Std.Sql.Db, Write }
+= run_tx(
+  body: fn(_tx) => {
+    let _ = sql_exec(q: Std.Sql.write(sql: "INSERT OR IGNORE INTO removed_participants (participant_id, removed_at) VALUES (?, ?)", params: [Std.Sql.SqlParam.Text(participant_id), Std.Sql.SqlParam.Int(now_ms)]))?
+    let deleted = sql_exec(q: Std.Sql.write(sql: "DELETE FROM responses WHERE participant_id = ?", params: [Std.Sql.SqlParam.Text(participant_id)]))?
+    let _ = bump_room_revision()?
+    deleted
+  },
+)?
+
+fn load_room_feed_snapshot() -> RoomFeedSnapshot
+  fails StoreError
+  uses { Std.Sql.Db }
+= {
+  let meta = read_room_meta()?
+  let active = sql_maybe_one(q: Std.Sql.read(sql: "SELECT id, presentation_id, kind, question, status, results_visibility, response_count, revision FROM polls WHERE status = 'Active'", params: []), row: PollRow.schema)?
+  let active_id = match active {
+    Core.Option.Option.None => 0,
+    Core.Option.Option.Some(p) => p.id,
+  }
+  RoomFeedSnapshot { join_code: meta.join_code, join_code_version: meta.join_code_version, active_poll_id: active_id, revision: meta.revision }
+}
+
+fn create_presenter_token_db() -> CreatedPresenterToken
+  fails StoreError
+  uses { Std.Sql.Db, Write, Std.Random.Random, Std.Clock.Clock, Std.Crypto.Crypto, Async }
+= {
+  let gen = try {
+    Workshop.Auth.issue_presenter_token().await?
+  } catch {
+    Workshop.Auth.AuthError.MalformedPresenterToken => fail StoreError.AuthFailure,
+    Workshop.Auth.AuthError.InvalidStoredHash => fail StoreError.AuthFailure,
+    Workshop.Auth.AuthError.TokenExpired => fail StoreError.AuthFailure,
+    Workshop.Auth.AuthError.TokenRevoked => fail StoreError.AuthFailure,
+    Workshop.Auth.AuthError.TokenMismatch => fail StoreError.AuthFailure,
+    Workshop.Auth.AuthError.RandomFailure => fail StoreError.AuthFailure,
+    Workshop.Auth.AuthError.CryptoFailure => fail StoreError.AuthFailure,
+  }
+  let rows = sql_all_writing(q: Std.Sql.write(sql: "INSERT INTO presenter_tokens (secret_hash, created_at, expires_at, revoked_at) VALUES (?, ?, ?, NULL) RETURNING id, secret_hash, created_at, expires_at, COALESCE(revoked_at, 0) AS revoked_at", params: [Std.Sql.SqlParam.Text(gen.secret_hash), Std.Sql.SqlParam.Int(gen.created_at), Std.Sql.SqlParam.Int(gen.expires_at)]), row: PresenterTokenRow.schema)?
+  let r = rows[0]
+  CreatedPresenterToken { id: r.id, secret: gen.secret, created_at: r.created_at, expires_at: r.expires_at }
+}
+
+fn list_presenter_tokens_db() -> Array(PresenterTokenPublic)
+  fails StoreError
+  uses { Std.Sql.Db }
+= sql_all(q: Std.Sql.read(sql: "SELECT id, created_at, expires_at, COALESCE(revoked_at, 0) AS revoked_at FROM presenter_tokens ORDER BY id DESC", params: []), row: PresenterTokenPublic.schema)?
+
+fn revoke_presenter_token_db(
+  token_id: Int,
+) -> PresenterTokenPublic
+  fails StoreError
+  uses { Std.Sql.Db, Write, Std.Clock.Clock }
+= {
+  let now_ms = Core.Time.instant_to_ms(t: Std.Clock.Clock.now())
+  let rows = sql_all_writing(q: Std.Sql.write(sql: "UPDATE presenter_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ? RETURNING id, created_at, expires_at, COALESCE(revoked_at, 0) AS revoked_at", params: [Std.Sql.SqlParam.Int(now_ms), Std.Sql.SqlParam.Int(token_id)]), row: PresenterTokenPublic.schema)?
+  if Array.len(rows) == 0 {
+    fail StoreError.PresenterTokenNotFound
+  }
+  rows[0]
+}
+
+fn verify_presenter_token_db(
+  bearer_secret: Text,
+) -> Int
+  fails StoreError
+  uses { Std.Sql.Db, Std.Clock.Clock, Std.Crypto.Crypto, Async }
+= {
+  let digest_hex = try {
+    Workshop.Auth.hash_presenter_token(token: bearer_secret).await?
+  } catch {
+    Workshop.Auth.AuthError.MalformedPresenterToken => fail StoreError.PresenterTokenInvalid,
+    Workshop.Auth.AuthError.InvalidStoredHash => fail StoreError.PresenterTokenInvalid,
+    Workshop.Auth.AuthError.TokenExpired => fail StoreError.PresenterTokenExpired,
+    Workshop.Auth.AuthError.TokenRevoked => fail StoreError.PresenterTokenRevoked,
+    Workshop.Auth.AuthError.TokenMismatch => fail StoreError.PresenterTokenInvalid,
+    Workshop.Auth.AuthError.RandomFailure => fail StoreError.AuthFailure,
+    Workshop.Auth.AuthError.CryptoFailure => fail StoreError.AuthFailure,
+  }
+  let row_opt = sql_maybe_one(q: Std.Sql.read(sql: "SELECT id, secret_hash, created_at, expires_at, COALESCE(revoked_at, 0) AS revoked_at FROM presenter_tokens WHERE secret_hash = ?", params: [Std.Sql.SqlParam.Text(digest_hex)]), row: PresenterTokenRow.schema)?
+  match row_opt {
+    Core.Option.Option.None => fail StoreError.PresenterTokenInvalid,
+    Core.Option.Option.Some(tok) => {
+      let ct_ok = try {
+        Workshop.Auth.verify_presenter_token_hash(candidate: bearer_secret, expected_hash_hex: tok.secret_hash).await?
+      } catch {
+        Workshop.Auth.AuthError.MalformedPresenterToken => false,
+        Workshop.Auth.AuthError.InvalidStoredHash => false,
+        Workshop.Auth.AuthError.TokenExpired => false,
+        Workshop.Auth.AuthError.TokenRevoked => false,
+        Workshop.Auth.AuthError.TokenMismatch => false,
+        Workshop.Auth.AuthError.RandomFailure => false,
+        Workshop.Auth.AuthError.CryptoFailure => false,
+      }
+      if !ct_ok {
+        fail StoreError.PresenterTokenInvalid
+      }
+      if tok.revoked_at > 0 {
+        fail StoreError.PresenterTokenRevoked
+      }
+      let now_ms = Core.Time.instant_to_ms(t: Std.Clock.Clock.now())
+      if now_ms >= tok.expires_at {
+        fail StoreError.PresenterTokenExpired
+      }
+      tok.id
+    },
+  }
+}
+
+fn flush_events_loop(
+  feed: Std.KeyedFeed.KeyedFeed(StaticText, RoomFeedEvent),
+  room_key: StaticText,
+  events: Array(RoomFeedEvent),
+  idx: Int,
+) -> Int
+  uses { Async }
+= if idx >= Array.len(events) {
+  idx
+} else {
+  let _ = Std.KeyedFeed.publish(feed: feed, key: room_key, item: events[idx]).await
+  flush_events_loop(feed: feed, room_key: room_key, events: events, idx: idx + 1).await
+}
+
+fn flush_outbox_to_feed(
+  feed: Std.KeyedFeed.KeyedFeed(StaticText, RoomFeedEvent),
+  room_key: StaticText,
+  outbox: Ref(Array(RoomFeedEvent)),
+) -> Int
+  uses { Async }
+= {
+  let events = Ref.get(outbox)
+  Ref.set(outbox, [])
+  flush_events_loop(feed: feed, room_key: room_key, events: events, idx: 0).await
+}
+
+fn format_feed_event(
+  ev: Std.Stream.FeedEvent(RoomFeedSnapshot, RoomFeedEvent),
+) -> Text
+= match ev {
+  Std.Stream.FeedEvent.Snapshot(s) => "Snapshot:" ++ s.join_code,
+  Std.Stream.FeedEvent.Change(c) => "Change:" ++ c.kind,
+}
+
+fn format_change_event(
+  c: RoomFeedEvent,
+) -> Text
+= "Change:" ++ c.kind
+
+-- =============================================================================
+-- Scenario Implementations (Using `Std.Sql.Db` Provided by `Std.Sql.MemoryDb`)
+-- =============================================================================
+fn scenario_crud_impl() -> CrudScenarioSummary
+  fails StoreError
+  uses { Std.Sql.Db, Write }
+= {
+  sql_migrate(migrations: workshop_migrations())?
+  sql_migrate(migrations: workshop_migrations())?
+  -- Verify SHA-256 tamper refusal
+  let tamper_detected = try {
+    Std.Sql.migrate(migrations: [Std.Sql.Migration { version: 1, name: "workshop_core_schema", sql: "CREATE TABLE tampered (id INTEGER);" }, Std.Sql.Migration { version: 2, name: "workshop_hidden_entries", sql: "CREATE TABLE hidden_entries (poll_id INTEGER NOT NULL, entry_text TEXT NOT NULL, PRIMARY KEY (poll_id, entry_text));" }])?
+    false
+  } catch {
+    Std.Sql.SqlError.MigrationTampered(v, _) => v == 1,
+    Std.Sql.SqlError.ReadOnlyViolation(_) => false,
+    Std.Sql.SqlError.SyntaxError(_) => false,
+    Std.Sql.SqlError.ConstraintViolation(_) => false,
+    Std.Sql.SqlError.Decode(_) => false,
+    Std.Sql.SqlError.NotFound => false,
+    Std.Sql.SqlError.MultipleRows(_) => false,
+    Std.Sql.SqlError.TransactionError(_) => false,
+    Std.Sql.SqlError.MigrationMissing(_, _) => false,
+    Std.Sql.SqlError.MigrationError(_) => false,
+    Std.Sql.SqlError.DriverError(_) => false,
+  }
+  let outbox: Ref(Array(RoomFeedEvent)) = Ref.new([])
+  let p1 = create_presentation(title: "  Intro to Taut  ")?
+  let p1_renamed = rename_presentation(id: p1.id, title: "Verified Taut Workshop")?
+  let _p2 = create_presentation(title: "Deep Dive")?
+  let all_pres = list_presentations()?
+  let poll = create_mc_poll(presentation_id: p1.id, question: "Favorite backend?", options: ["Bun", "Node", "C99"])?
+  let opts = list_poll_options(poll_id: poll.id)?
+  let edited_before = edit_poll_tx(poll_id: poll.id, question: "Preferred runtime?", outbox: outbox)?
+  let edit_before_ok = edited_before.question == "Preferred runtime?"
+  let _active = activate_poll_tx(poll_id: poll.id, outbox: outbox)?
+  let _ = submit_response_tx(poll_id: poll.id, participant_id: "alice", join_code_version: 1, option_id: opts[0].id, entry_text: "", outbox: outbox)?
+  let _ = submit_response_tx(poll_id: poll.id, participant_id: "bob", join_code_version: 1, option_id: opts[1].id, entry_text: "", outbox: outbox)?
+  let edit_after_blocked = try {
+    let _ = edit_poll_tx(poll_id: poll.id, question: "Should fail", outbox: outbox)?
+    false
+  } catch {
+    StoreError.PollHasResponses => true,
+    StoreError.InvalidTitle => false,
+    StoreError.InvalidQuestion => false,
+    StoreError.InvalidOptionCount => false,
+    StoreError.InvalidJoinCode => false,
+    StoreError.PresentationNotFound => false,
+    StoreError.PollNotFound => false,
+    StoreError.PollNotActive => false,
+    StoreError.JoinCodeChanged => false,
+    StoreError.ParticipantRemoved => false,
+    StoreError.PresenterTokenNotFound => false,
+    StoreError.PresenterTokenInvalid => false,
+    StoreError.PresenterTokenRevoked => false,
+    StoreError.PresenterTokenExpired => false,
+    StoreError.SimulatedTxAbort => false,
+    StoreError.FeedFailure => false,
+    StoreError.AuthFailure => false,
+    StoreError.SqlFailure(_) => false,
+  }
+  let _ = set_hidden_results_tx(poll_id: poll.id, hidden: true, outbox: outbox)?
+  let hidden_res = get_poll_results(poll_id: poll.id)?
+  let _ = reveal_results_tx(poll_id: poll.id, outbox: outbox)?
+  let revealed_res = get_poll_results(poll_id: poll.id)?
+  let rot = rotate_join_code_tx(new_code: "TAUT2026", outbox: outbox)?
+  let stale_join_blocked = try {
+    let _ = submit_response_tx(poll_id: poll.id, participant_id: "carol", join_code_version: 1, option_id: opts[0].id, entry_text: "", outbox: outbox)?
+    false
+  } catch {
+    StoreError.JoinCodeChanged => true,
+    StoreError.InvalidTitle => false,
+    StoreError.InvalidQuestion => false,
+    StoreError.InvalidOptionCount => false,
+    StoreError.InvalidJoinCode => false,
+    StoreError.PresentationNotFound => false,
+    StoreError.PollNotFound => false,
+    StoreError.PollHasResponses => false,
+    StoreError.PollNotActive => false,
+    StoreError.ParticipantRemoved => false,
+    StoreError.PresenterTokenNotFound => false,
+    StoreError.PresenterTokenInvalid => false,
+    StoreError.PresenterTokenRevoked => false,
+    StoreError.PresenterTokenExpired => false,
+    StoreError.SimulatedTxAbort => false,
+    StoreError.FeedFailure => false,
+    StoreError.AuthFailure => false,
+    StoreError.SqlFailure(_) => false,
+  }
+  let _ = remove_participant_tx(participant_id: "alice", now_ms: 1700000000000)?
+  let removed_participant_blocked = try {
+    let _ = submit_response_tx(poll_id: poll.id, participant_id: "alice", join_code_version: rot.join_code_version, option_id: opts[0].id, entry_text: "", outbox: outbox)?
+    false
+  } catch {
+    StoreError.ParticipantRemoved => true,
+    StoreError.InvalidTitle => false,
+    StoreError.InvalidQuestion => false,
+    StoreError.InvalidOptionCount => false,
+    StoreError.InvalidJoinCode => false,
+    StoreError.PresentationNotFound => false,
+    StoreError.PollNotFound => false,
+    StoreError.PollHasResponses => false,
+    StoreError.PollNotActive => false,
+    StoreError.JoinCodeChanged => false,
+    StoreError.PresenterTokenNotFound => false,
+    StoreError.PresenterTokenInvalid => false,
+    StoreError.PresenterTokenRevoked => false,
+    StoreError.PresenterTokenExpired => false,
+    StoreError.SimulatedTxAbort => false,
+    StoreError.FeedFailure => false,
+    StoreError.AuthFailure => false,
+    StoreError.SqlFailure(_) => false,
+  }
+  let poll_cnt = sql_one(q: Std.Sql.read(sql: "SELECT COUNT(*) AS cnt FROM polls", params: []), row: CountRow.schema)?
+  CrudScenarioSummary { presentation_count: Array.len(all_pres), renamed_title: p1_renamed.title, poll_count: poll_cnt.cnt, edit_before_ok: edit_before_ok, edit_after_blocked: edit_after_blocked, hidden_leaked_count: Array.len(hidden_res.visible_counts), revealed_count_rows: Array.len(revealed_res.visible_counts), stale_join_blocked: stale_join_blocked, removed_participant_blocked: removed_participant_blocked, tamper_detected: tamper_detected }
+}
+
+fn scenario_rollback_impl() -> RollbackScenarioSummary
+  fails StoreError
+  uses { Std.Sql.Db, Write }
+= {
+  sql_migrate(migrations: workshop_migrations())?
+  let outbox: Ref(Array(RoomFeedEvent)) = Ref.new([])
+  let pres = create_presentation(title: "Atomicity")?
+  let poll1 = create_mc_poll(presentation_id: pres.id, question: "First poll?", options: ["A", "B"])?
+  let poll2 = create_mc_poll(presentation_id: pres.id, question: "Second poll?", options: ["X", "Y"])?
+  let _ = activate_poll_tx(poll_id: poll1.id, outbox: outbox)?
+  let _ = activate_poll_tx(poll_id: poll2.id, outbox: outbox)?
+  let p1_after = get_poll(poll_id: poll1.id)?
+  let p2_after = get_poll(poll_id: poll2.id)?
+  let meta_before_rb = read_room_meta()?
+  let committed_cnt = Array.len(Ref.get(outbox))
+  Ref.set(outbox, [])
+  let _ = try {
+    run_tx(
+      body: fn(tx) => {
+        let rev = bump_room_revision()?
+        let _ = sql_exec(q: Std.Sql.write(sql: "INSERT INTO polls (presentation_id, kind, question, status, results_visibility, response_count, revision) VALUES (?, 'WordCloud', 'GHOST_POLL', 'Draft', 'Shown', 0, ?)", params: [Std.Sql.SqlParam.Int(pres.id), Std.Sql.SqlParam.Int(rev)]))?
+        Std.Sql.after_commit(tx: tx, f: fn() => Ref.set(outbox, Array.push(Ref.get(outbox), value: RoomFeedEvent { kind: "GHOST_EVENT", poll_id: 999, revision: rev })))
+        fail StoreError.SimulatedTxAbort
+      },
+    )?
+    0
+  } catch {
+    StoreError.SimulatedTxAbort => 1,
+    StoreError.InvalidTitle => 0,
+    StoreError.InvalidQuestion => 0,
+    StoreError.InvalidOptionCount => 0,
+    StoreError.InvalidJoinCode => 0,
+    StoreError.PresentationNotFound => 0,
+    StoreError.PollNotFound => 0,
+    StoreError.PollHasResponses => 0,
+    StoreError.PollNotActive => 0,
+    StoreError.JoinCodeChanged => 0,
+    StoreError.ParticipantRemoved => 0,
+    StoreError.PresenterTokenNotFound => 0,
+    StoreError.PresenterTokenInvalid => 0,
+    StoreError.PresenterTokenRevoked => 0,
+    StoreError.PresenterTokenExpired => 0,
+    StoreError.FeedFailure => 0,
+    StoreError.AuthFailure => 0,
+    StoreError.SqlFailure(_) => 0,
+  }
+  let meta_after_rb = read_room_meta()?
+  let ghost = sql_maybe_one(q: Std.Sql.read(sql: "SELECT id, presentation_id, kind, question, status, results_visibility, response_count, revision FROM polls WHERE question = 'GHOST_POLL'", params: []), row: PollRow.schema)?
+  let ghost_exists = match ghost {
+    Core.Option.Option.None => false,
+    Core.Option.Option.Some(_) => true,
+  }
+  RollbackScenarioSummary { poll1_status_after_switch: p1_after.status, poll2_status_after_switch: p2_after.status, revision_after_switch: meta_before_rb.revision, revision_after_rollback: meta_after_rb.revision, rolled_back_poll_exists: ghost_exists, committed_events_count: committed_cnt, rolled_back_events_count: Array.len(Ref.get(outbox)) }
+}
+
+fn scenario_live_feed_impl() -> LiveFeedScenarioSummary
+  fails StoreError
+  uses { Std.Sql.Db, Write, Async }
+= {
+  sql_migrate(migrations: workshop_migrations())?
+  let outbox: Ref(Array(RoomFeedEvent)) = Ref.new([])
+  let pres = create_presentation(title: "Live Room")?
+  let poll = create_mc_poll(presentation_id: pres.id, question: "Live poll?", options: ["Yes", "No"])?
+  let opts = list_poll_options(poll_id: poll.id)?
+  -- Part A: `KeyedFeed.snapshot_then_changes` subscribe-before-snapshot + `after_commit` fan-out!
+  let snap_events: Array(Text) = with_scope(
+    fn(snap_scope) => {
+      let snap_feed: Std.KeyedFeed.KeyedFeed(StaticText, RoomFeedEvent) = try {
+        Std.KeyedFeed.create(scope: snap_scope, capacity: 16, policy: Std.Channel.OverflowPolicy.Suspend, on_start: fn(_k) => (), on_stop: fn(_k) => ())?
+      } catch {
+        Std.KeyedFeed.KeyedFeedError.InvalidCapacity => fail StoreError.FeedFailure,
+        Std.KeyedFeed.KeyedFeedError.Closed => fail StoreError.FeedFailure,
+      }
+      let st = try {
+        Std.KeyedFeed.snapshot_then_changes(
+          scope: snap_scope,
+          open_sub: fn() => Std.KeyedFeed.subscribe(feed: snap_feed, scope: snap_scope, key: "room:snap").await?,
+          load: fn() => {
+            -- Even a committed mutation occurring right during the snapshot load window
+            -- is captured because subscribe ran BEFORE load!
+            let _ = activate_poll_tx(poll_id: poll.id, outbox: outbox)?
+            let _ = flush_outbox_to_feed(feed: snap_feed, room_key: "room:snap", outbox: outbox).await
+            load_room_feed_snapshot()?
+          },
+        ).await?
+      } catch {
+        Std.KeyedFeed.KeyedFeedError.InvalidCapacity => fail StoreError.FeedFailure,
+        Std.KeyedFeed.KeyedFeedError.Closed => fail StoreError.FeedFailure,
+        StoreError.InvalidTitle => fail StoreError.InvalidTitle,
+        StoreError.InvalidQuestion => fail StoreError.InvalidQuestion,
+        StoreError.InvalidOptionCount => fail StoreError.InvalidOptionCount,
+        StoreError.InvalidJoinCode => fail StoreError.InvalidJoinCode,
+        StoreError.PresentationNotFound => fail StoreError.PresentationNotFound,
+        StoreError.PollNotFound => fail StoreError.PollNotFound,
+        StoreError.PollHasResponses => fail StoreError.PollHasResponses,
+        StoreError.PollNotActive => fail StoreError.PollNotActive,
+        StoreError.JoinCodeChanged => fail StoreError.JoinCodeChanged,
+        StoreError.ParticipantRemoved => fail StoreError.ParticipantRemoved,
+        StoreError.PresenterTokenNotFound => fail StoreError.PresenterTokenNotFound,
+        StoreError.PresenterTokenInvalid => fail StoreError.PresenterTokenInvalid,
+        StoreError.PresenterTokenRevoked => fail StoreError.PresenterTokenRevoked,
+        StoreError.PresenterTokenExpired => fail StoreError.PresenterTokenExpired,
+        StoreError.SimulatedTxAbort => fail StoreError.SimulatedTxAbort,
+        StoreError.FeedFailure => fail StoreError.FeedFailure,
+        StoreError.AuthFailure => fail StoreError.AuthFailure,
+        StoreError.SqlFailure(m) => fail StoreError.SqlFailure(m),
+      }
+      let _ = submit_response_tx(poll_id: poll.id, participant_id: "alice", join_code_version: 1, option_id: opts[0].id, entry_text: "", outbox: outbox)?
+      let _ = flush_outbox_to_feed(feed: snap_feed, room_key: "room:snap", outbox: outbox).await
+      Std.KeyedFeed.end(feed: snap_feed, key: "room:snap").await
+      let collected = Std.Stream.collect(stream: st).await
+      Array.map(collected, fn(ev) => format_feed_event(ev: ev))
+    },
+  ).await
+  -- Part B: Shared multi-subscriber KeyedFeed (0 -> 1 -> 2 -> 1 -> 0) + rollback suppression + Scope exit zero-leak teardown!
+  with_scope(
+    fn(root_scope) => {
+      let feed: Std.KeyedFeed.KeyedFeed(StaticText, RoomFeedEvent) = try {
+        Std.KeyedFeed.create(scope: root_scope, capacity: 16, policy: Std.Channel.OverflowPolicy.Suspend, on_start: fn(_k) => (), on_stop: fn(_k) => ())?
+      } catch {
+        Std.KeyedFeed.KeyedFeedError.InvalidCapacity => fail StoreError.FeedFailure,
+        Std.KeyedFeed.KeyedFeedError.Closed => fail StoreError.FeedFailure,
+      }
+      let sub1_out: Ref(Array(Text)) = Ref.new([])
+      let sub2_out: Ref(Array(Text)) = Ref.new([])
+      let starts_shared: Ref(Int) = Ref.new(0)
+      let stops_shared: Ref(Int) = Ref.new(0)
+      let rb_outbox_len: Ref(Int) = Ref.new(0)
+      let _ = try {
+        Std.KeyedFeed.with_subscription_try(
+          feed: feed,
+          key: "room:main",
+          body: fn(st1) => {
+            let _ = try {
+              Std.KeyedFeed.with_subscription_try(
+                feed: feed,
+                key: "room:main",
+                body: fn(st2) => {
+                  Ref.set(starts_shared, Std.KeyedFeed.producer_start_count(feed: feed, key: "room:main"))
+                  Ref.set(stops_shared, Std.KeyedFeed.producer_stop_count(feed: feed, key: "room:main"))
+                  -- Committed response -> after_commit -> fan out to BOTH subscribers
+                  let _ = submit_response_tx(poll_id: poll.id, participant_id: "bob", join_code_version: 1, option_id: opts[1].id, entry_text: "", outbox: outbox)?
+                  let _ = flush_outbox_to_feed(feed: feed, room_key: "room:main", outbox: outbox).await
+                  -- Rolled-back tx MUST NOT enqueue or fan out any event!
+                  let _ = try {
+                    run_tx(
+                      body: fn(tx) => {
+                        let rev = bump_room_revision()?
+                        Std.Sql.after_commit(tx: tx, f: fn() => Ref.set(outbox, Array.push(Ref.get(outbox), value: RoomFeedEvent { kind: "NEVER_EMITTED", poll_id: 0, revision: rev })))
+                        fail StoreError.SimulatedTxAbort
+                      },
+                    )?
+                    0
+                  } catch {
+                    StoreError.SimulatedTxAbort => 1,
+                    StoreError.InvalidTitle => 0,
+                    StoreError.InvalidQuestion => 0,
+                    StoreError.InvalidOptionCount => 0,
+                    StoreError.InvalidJoinCode => 0,
+                    StoreError.PresentationNotFound => 0,
+                    StoreError.PollNotFound => 0,
+                    StoreError.PollHasResponses => 0,
+                    StoreError.PollNotActive => 0,
+                    StoreError.JoinCodeChanged => 0,
+                    StoreError.ParticipantRemoved => 0,
+                    StoreError.PresenterTokenNotFound => 0,
+                    StoreError.PresenterTokenInvalid => 0,
+                    StoreError.PresenterTokenRevoked => 0,
+                    StoreError.PresenterTokenExpired => 0,
+                    StoreError.FeedFailure => 0,
+                    StoreError.AuthFailure => 0,
+                    StoreError.SqlFailure(_) => 0,
+                  }
+                  Ref.set(rb_outbox_len, Array.len(Ref.get(outbox)))
+                  -- Committed join-code rotation -> after_commit -> fan out to BOTH subscribers
+                  let _ = rotate_join_code_tx(new_code: "NEXT2026", outbox: outbox)?
+                  let _ = flush_outbox_to_feed(feed: feed, room_key: "room:main", outbox: outbox).await
+                  let s2_ev = Std.Stream.collect(stream: Std.Stream.take(stream: st2, n: 2)).await
+                  Ref.set(sub2_out, Array.map(s2_ev, fn(ev) => format_change_event(c: ev)))
+                },
+              ).await?
+            } catch {
+              Std.KeyedFeed.KeyedFeedError.InvalidCapacity => fail StoreError.FeedFailure,
+              Std.KeyedFeed.KeyedFeedError.Closed => fail StoreError.FeedFailure,
+              StoreError.InvalidTitle => fail StoreError.InvalidTitle,
+              StoreError.InvalidQuestion => fail StoreError.InvalidQuestion,
+              StoreError.InvalidOptionCount => fail StoreError.InvalidOptionCount,
+              StoreError.InvalidJoinCode => fail StoreError.InvalidJoinCode,
+              StoreError.PresentationNotFound => fail StoreError.PresentationNotFound,
+              StoreError.PollNotFound => fail StoreError.PollNotFound,
+              StoreError.PollHasResponses => fail StoreError.PollHasResponses,
+              StoreError.PollNotActive => fail StoreError.PollNotActive,
+              StoreError.JoinCodeChanged => fail StoreError.JoinCodeChanged,
+              StoreError.ParticipantRemoved => fail StoreError.ParticipantRemoved,
+              StoreError.PresenterTokenNotFound => fail StoreError.PresenterTokenNotFound,
+              StoreError.PresenterTokenInvalid => fail StoreError.PresenterTokenInvalid,
+              StoreError.PresenterTokenRevoked => fail StoreError.PresenterTokenRevoked,
+              StoreError.PresenterTokenExpired => fail StoreError.PresenterTokenExpired,
+              StoreError.SimulatedTxAbort => fail StoreError.SimulatedTxAbort,
+              StoreError.FeedFailure => fail StoreError.FeedFailure,
+              StoreError.AuthFailure => fail StoreError.AuthFailure,
+              StoreError.SqlFailure(m) => fail StoreError.SqlFailure(m),
+            }
+            let s1_ev = Std.Stream.collect(stream: Std.Stream.take(stream: st1, n: 2)).await
+            Ref.set(sub1_out, Array.map(s1_ev, fn(ev) => format_change_event(c: ev)))
+          },
+        ).await?
+      } catch {
+        Std.KeyedFeed.KeyedFeedError.InvalidCapacity => fail StoreError.FeedFailure,
+        Std.KeyedFeed.KeyedFeedError.Closed => fail StoreError.FeedFailure,
+        StoreError.InvalidTitle => fail StoreError.InvalidTitle,
+        StoreError.InvalidQuestion => fail StoreError.InvalidQuestion,
+        StoreError.InvalidOptionCount => fail StoreError.InvalidOptionCount,
+        StoreError.InvalidJoinCode => fail StoreError.InvalidJoinCode,
+        StoreError.PresentationNotFound => fail StoreError.PresentationNotFound,
+        StoreError.PollNotFound => fail StoreError.PollNotFound,
+        StoreError.PollHasResponses => fail StoreError.PollHasResponses,
+        StoreError.PollNotActive => fail StoreError.PollNotActive,
+        StoreError.JoinCodeChanged => fail StoreError.JoinCodeChanged,
+        StoreError.ParticipantRemoved => fail StoreError.ParticipantRemoved,
+        StoreError.PresenterTokenNotFound => fail StoreError.PresenterTokenNotFound,
+        StoreError.PresenterTokenInvalid => fail StoreError.PresenterTokenInvalid,
+        StoreError.PresenterTokenRevoked => fail StoreError.PresenterTokenRevoked,
+        StoreError.PresenterTokenExpired => fail StoreError.PresenterTokenExpired,
+        StoreError.SimulatedTxAbort => fail StoreError.SimulatedTxAbort,
+        StoreError.FeedFailure => fail StoreError.FeedFailure,
+        StoreError.AuthFailure => fail StoreError.AuthFailure,
+        StoreError.SqlFailure(m) => fail StoreError.SqlFailure(m),
+      }
+      let stops_exit = Std.KeyedFeed.producer_stop_count(feed: feed, key: "room:main")
+      let active_keys = Std.KeyedFeed.active_key_count(feed: feed)
+      LiveFeedScenarioSummary { snapshot_feed_events: snap_events, sub1_events: Ref.get(sub1_out), sub2_events: Ref.get(sub2_out), starts_while_shared: Ref.get(starts_shared), stops_while_shared: Ref.get(stops_shared), stops_after_scope_exit: stops_exit, active_keys_after_exit: active_keys, outbox_after_rollback: Ref.get(rb_outbox_len) }
+    },
+  ).await
+}
+
+fn scenario_tokens_impl(
+  jwt_secret: Secret(Core.Bytes.Bytes),
+  valid_payload_json: Text,
+  expired_payload_json: Text,
+  alg_none_token: Text,
+) -> TokenAuthScenarioSummary
+  fails StoreError
+  uses { Std.Sql.Db, Write, Std.Clock.Clock, Std.Random.Random, Std.Crypto.Crypto, Async }
+= {
+  sql_migrate(migrations: workshop_migrations())?
+  let created = create_presenter_token_db().await?
+  let other = create_presenter_token_db().await?
+  let all_tokens = list_presenter_tokens_db()?
+  let verified_id = verify_presenter_token_db(bearer_secret: created.secret).await?
+  let wrong_rejected = try {
+    let _ = verify_presenter_token_db(bearer_secret: "pt_not_a_real_token_aaaaaaaaaaaaaaaaaaaaaa").await?
+    false
+  } catch {
+    StoreError.PresenterTokenInvalid => true,
+    StoreError.InvalidTitle => false,
+    StoreError.InvalidQuestion => false,
+    StoreError.InvalidOptionCount => false,
+    StoreError.InvalidJoinCode => false,
+    StoreError.PresentationNotFound => false,
+    StoreError.PollNotFound => false,
+    StoreError.PollHasResponses => false,
+    StoreError.PollNotActive => false,
+    StoreError.JoinCodeChanged => false,
+    StoreError.ParticipantRemoved => false,
+    StoreError.PresenterTokenNotFound => false,
+    StoreError.PresenterTokenRevoked => false,
+    StoreError.PresenterTokenExpired => false,
+    StoreError.SimulatedTxAbort => false,
+    StoreError.FeedFailure => false,
+    StoreError.AuthFailure => false,
+    StoreError.SqlFailure(_) => false,
+  }
+  let _ = revoke_presenter_token_db(token_id: created.id)?
+  let revoked_rejected = try {
+    let _ = verify_presenter_token_db(bearer_secret: created.secret).await?
+    false
+  } catch {
+    StoreError.PresenterTokenRevoked => true,
+    StoreError.InvalidTitle => false,
+    StoreError.InvalidQuestion => false,
+    StoreError.InvalidOptionCount => false,
+    StoreError.InvalidJoinCode => false,
+    StoreError.PresentationNotFound => false,
+    StoreError.PollNotFound => false,
+    StoreError.PollHasResponses => false,
+    StoreError.PollNotActive => false,
+    StoreError.JoinCodeChanged => false,
+    StoreError.ParticipantRemoved => false,
+    StoreError.PresenterTokenNotFound => false,
+    StoreError.PresenterTokenInvalid => false,
+    StoreError.PresenterTokenExpired => false,
+    StoreError.SimulatedTxAbort => false,
+    StoreError.FeedFailure => false,
+    StoreError.AuthFailure => false,
+    StoreError.SqlFailure(_) => false,
+  }
+  let _ = sql_exec(q: Std.Sql.write(sql: "UPDATE presenter_tokens SET expires_at = 1 WHERE id = ?", params: [Std.Sql.SqlParam.Int(other.id)]))?
+  let expired_rejected = try {
+    let _ = verify_presenter_token_db(bearer_secret: other.secret).await?
+    false
+  } catch {
+    StoreError.PresenterTokenExpired => true,
+    StoreError.InvalidTitle => false,
+    StoreError.InvalidQuestion => false,
+    StoreError.InvalidOptionCount => false,
+    StoreError.InvalidJoinCode => false,
+    StoreError.PresentationNotFound => false,
+    StoreError.PollNotFound => false,
+    StoreError.PollHasResponses => false,
+    StoreError.PollNotActive => false,
+    StoreError.JoinCodeChanged => false,
+    StoreError.ParticipantRemoved => false,
+    StoreError.PresenterTokenNotFound => false,
+    StoreError.PresenterTokenInvalid => false,
+    StoreError.PresenterTokenRevoked => false,
+    StoreError.SimulatedTxAbort => false,
+    StoreError.FeedFailure => false,
+    StoreError.AuthFailure => false,
+    StoreError.SqlFailure(_) => false,
+  }
+  let valid_jwt = try {
+    Workshop.Auth.sign_facilitator_jwt(secret: jwt_secret, payload_json: valid_payload_json).await?
+  } catch {
+    Std.Crypto.CryptoError.InvalidInput => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.InvalidKey => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.InvalidBase64Url => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.InvalidToken => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.AlgorithmNotAllowed => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.InvalidSignature => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.TokenExpired => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.TokenNotYetValid => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.InvalidAudience => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.InvalidIssuer => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.JwksFetchFailed => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.KeyNotFound => fail StoreError.AuthFailure,
+  }
+  let valid_claims = try {
+    Workshop.Auth.verify_facilitator_jwt(token: valid_jwt, secret: jwt_secret, expected_iss: "https://workshop.taut.dev", expected_aud: "workshop-facilitator").await?
+  } catch {
+    Std.Crypto.CryptoError.InvalidInput => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.InvalidKey => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.InvalidBase64Url => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.InvalidToken => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.AlgorithmNotAllowed => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.InvalidSignature => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.TokenExpired => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.TokenNotYetValid => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.InvalidAudience => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.InvalidIssuer => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.JwksFetchFailed => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.KeyNotFound => fail StoreError.AuthFailure,
+  }
+  let expired_jwt = try {
+    Workshop.Auth.sign_facilitator_jwt(secret: jwt_secret, payload_json: expired_payload_json).await?
+  } catch {
+    Std.Crypto.CryptoError.InvalidInput => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.InvalidKey => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.InvalidBase64Url => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.InvalidToken => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.AlgorithmNotAllowed => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.InvalidSignature => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.TokenExpired => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.TokenNotYetValid => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.InvalidAudience => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.InvalidIssuer => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.JwksFetchFailed => fail StoreError.AuthFailure,
+    Std.Crypto.CryptoError.KeyNotFound => fail StoreError.AuthFailure,
+  }
+  let jwt_expired_rejected = try {
+    let _ = Workshop.Auth.verify_facilitator_jwt(token: expired_jwt, secret: jwt_secret, expected_iss: "https://workshop.taut.dev", expected_aud: "workshop-facilitator").await?
+    false
+  } catch {
+    Std.Crypto.CryptoError.TokenExpired => true,
+    Std.Crypto.CryptoError.InvalidInput => false,
+    Std.Crypto.CryptoError.InvalidKey => false,
+    Std.Crypto.CryptoError.InvalidBase64Url => false,
+    Std.Crypto.CryptoError.InvalidToken => false,
+    Std.Crypto.CryptoError.AlgorithmNotAllowed => false,
+    Std.Crypto.CryptoError.InvalidSignature => false,
+    Std.Crypto.CryptoError.TokenNotYetValid => false,
+    Std.Crypto.CryptoError.InvalidAudience => false,
+    Std.Crypto.CryptoError.InvalidIssuer => false,
+    Std.Crypto.CryptoError.JwksFetchFailed => false,
+    Std.Crypto.CryptoError.KeyNotFound => false,
+  }
+  let jwt_alg_none_rejected = try {
+    let _ = Workshop.Auth.verify_facilitator_jwt(token: alg_none_token, secret: jwt_secret, expected_iss: "https://workshop.taut.dev", expected_aud: "workshop-facilitator").await?
+    false
+  } catch {
+    Std.Crypto.CryptoError.AlgorithmNotAllowed => true,
+    Std.Crypto.CryptoError.InvalidToken => true,
+    Std.Crypto.CryptoError.InvalidInput => false,
+    Std.Crypto.CryptoError.InvalidKey => false,
+    Std.Crypto.CryptoError.InvalidBase64Url => false,
+    Std.Crypto.CryptoError.InvalidSignature => false,
+    Std.Crypto.CryptoError.TokenExpired => false,
+    Std.Crypto.CryptoError.TokenNotYetValid => false,
+    Std.Crypto.CryptoError.InvalidAudience => false,
+    Std.Crypto.CryptoError.InvalidIssuer => false,
+    Std.Crypto.CryptoError.JwksFetchFailed => false,
+    Std.Crypto.CryptoError.KeyNotFound => false,
+  }
+  let jwt_bad_aud_rejected = try {
+    let _ = Workshop.Auth.verify_facilitator_jwt(token: valid_jwt, secret: jwt_secret, expected_iss: "https://workshop.taut.dev", expected_aud: "wrong-audience").await?
+    false
+  } catch {
+    Std.Crypto.CryptoError.InvalidAudience => true,
+    Std.Crypto.CryptoError.InvalidInput => false,
+    Std.Crypto.CryptoError.InvalidKey => false,
+    Std.Crypto.CryptoError.InvalidBase64Url => false,
+    Std.Crypto.CryptoError.InvalidToken => false,
+    Std.Crypto.CryptoError.AlgorithmNotAllowed => false,
+    Std.Crypto.CryptoError.InvalidSignature => false,
+    Std.Crypto.CryptoError.TokenExpired => false,
+    Std.Crypto.CryptoError.TokenNotYetValid => false,
+    Std.Crypto.CryptoError.InvalidIssuer => false,
+    Std.Crypto.CryptoError.JwksFetchFailed => false,
+    Std.Crypto.CryptoError.KeyNotFound => false,
+  }
+  TokenAuthScenarioSummary { created_token_id: created.id, token_list_count: Array.len(all_tokens), verified_valid_id: verified_id, wrong_secret_rejected: wrong_rejected, revoked_rejected: revoked_rejected, expired_rejected: expired_rejected, jwt_valid_sub: valid_claims.sub, jwt_expired_rejected: jwt_expired_rejected, jwt_alg_none_rejected: jwt_alg_none_rejected, jwt_bad_aud_rejected: jwt_bad_aud_rejected }
+}
+
+-- =============================================================================
+-- Exported Entrypoints Using `Std.Sql.MemoryDb` / `Std.Sql.memory`
+-- =============================================================================
+pub export fn scenario_migrations_and_crud() -> CrudScenarioSummary
+  fails { Std.Sql.SqlError, StoreError }
+  uses { Write }
+= with_scoped_layer(Std.Sql.MemoryDb, fn() => scenario_crud_impl()?)?
+
+pub export fn scenario_active_poll_and_rollback() -> RollbackScenarioSummary
+  fails { Std.Sql.SqlError, StoreError }
+  uses { Write }
+= with_scoped_layer(Std.Sql.MemoryDb, fn() => scenario_rollback_impl()?)?
+
+pub export fn scenario_live_feed_after_commit() -> LiveFeedScenarioSummary
+  fails { Std.Sql.SqlError, StoreError }
+  uses { Write, Async }
+= with_scoped_layer(Std.Sql.MemoryDb, fn() => scenario_live_feed_impl().await?)?
+
+pub export fn scenario_presenter_tokens_and_jwt(
+  jwt_secret: Secret(Core.Bytes.Bytes),
+  valid_payload_json: Text,
+  expired_payload_json: Text,
+  alg_none_token: Text,
+) -> TokenAuthScenarioSummary
+  fails { Std.Sql.SqlError, StoreError }
+  uses { Write, Async }
+= with_layer(Std.Clock.SimClock, fn() => with_layer(Std.Random.SimRandom, fn() => with_layer(Std.Crypto.SimCrypto, fn() => with_scoped_layer(Std.Sql.MemoryDb, fn() => scenario_tokens_impl(jwt_secret: jwt_secret, valid_payload_json: valid_payload_json, expired_payload_json: expired_payload_json, alg_none_token: alg_none_token).await?)?)))

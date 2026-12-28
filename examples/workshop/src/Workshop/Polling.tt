@@ -3,18 +3,26 @@ level L3
 realm shared
 
 import Core.Array
+import Core.Map
+import Core.Option
+import Core.Set
 import Core.Text
 
--- Nominal opaque identifiers matching the Workshop domain model.
+-- Nominal opaque identifiers matching the Workshop domain model,
+-- all `@derive(Schema)`-eligible for JSON wire codecs.
+@derive(Schema)
 pub opaque type PresentationId = Int
   invariant self >= 1
 
+@derive(Schema)
 pub opaque type PollId = Int
   invariant self >= 1
 
+@derive(Schema)
 pub opaque type PollOptionId = Int
   invariant self >= 1
 
+@derive(Schema)
 pub opaque type ParticipantId = Text
   invariant !Text.is_empty(self)
 
@@ -75,9 +83,15 @@ pub struct OptionCountEntry {
   votes: ResponseCount,
 }
 
+-- Option vote tallies keyed by nominal PollOptionId (concealed when hidden).
 pub type VoteCounts =
   | Concealed
-  | Visible(Array(OptionCountEntry))
+  | Visible(Core.Map.Map(PollOptionId, Int))
+
+-- Word-cloud term frequencies keyed by normalized Text (concealed when hidden).
+pub type WordCloudCounts =
+  | CloudConcealed
+  | CloudVisible(Core.Map.Map(Text, Int))
 
 pub struct PollUpdate {
   poll: Poll,
@@ -101,18 +115,26 @@ pub struct ResultsProjection {
   kind: PollKind,
   hidden: Bool,
   vote_counts: VoteCounts,
+  word_cloud: WordCloudCounts,
+  participants: Core.Set.Set(ParticipantId),
   total_responses: ResponseCount,
   revision: Revision,
 }
   invariant if self.hidden {
     match self.vote_counts {
-      Concealed => true,
-      Visible(_) => false,
+      Concealed => match self.word_cloud {
+        CloudConcealed => true,
+        CloudVisible(_cloud) => false,
+      },
+      Visible(_counts) => false,
     }
   } else {
     match self.vote_counts {
       Concealed => false,
-      Visible(_) => true,
+      Visible(_counts) => match self.word_cloud {
+        CloudConcealed => false,
+        CloudVisible(_cloud) => true,
+      },
     }
   }
 
@@ -125,6 +147,7 @@ pub error PollError =
   | PollNotActive { poll_id: PollId }
   | ResponseLimitExceeded { poll_id: PollId }
   | RevisionLimitExceeded
+  | InvalidTerm
 
 pub spec fn presentation_id_raw(
   id: PresentationId,
@@ -235,6 +258,27 @@ pub export fn make_participant_id(
 }
 
 @complete
+pub export fn active_poll_id(
+  slot: ActivePollSlot,
+) -> Core.Option.Option(PollId)
+  uses {}
+  ensures outcome == match slot {
+    NoActivePoll => Ok(Core.Option.Option.None),
+    ActivePoll(p) => Ok(Core.Option.Option.Some(p.id)),
+  }
+  ensures match outcome {
+    Ok(opt) => match slot {
+      NoActivePoll => Core.Option.is_none(opt),
+      ActivePoll(p) => opt == Core.Option.Option.Some(p.id),
+    },
+    Fail(_) => false,
+  }
+= match slot {
+  NoActivePoll => Core.Option.Option.None,
+  ActivePoll(p) => Core.Option.Option.Some(p.id),
+}
+
+@complete
 pub export fn create_poll(
   id: PollId,
   presentation_id: PresentationId,
@@ -268,6 +312,46 @@ pub export fn create_poll(
     fail InvalidOptionCount { min: 2, max: 10 }
   }
   Poll { id: id, presentation_id: presentation_id, kind: kind, question: question, option_count: option_count, status: Draft, response_count: 0, results_visibility: Shown }
+}
+
+@complete
+pub export fn create_poll_trimmed(
+  id: PollId,
+  presentation_id: PresentationId,
+  kind: PollKind,
+  raw_question: Text,
+  option_count: OptionCount,
+) -> Poll
+  fails PollError
+  uses {}
+  ensures outcome == {
+    let q = Text.trim(raw_question)
+    if Text.is_empty(q) {
+      Fail(InvalidQuestion)
+    } else if kind == WordCloud && option_count != 0 {
+      Fail(WordCloudHasOptions)
+    } else if kind == MultipleChoice && option_count < 2 {
+      Fail(InvalidOptionCount { min: 2, max: 10 })
+    } else {
+      Ok(Poll { id: id, presentation_id: presentation_id, kind: kind, question: q, option_count: option_count, status: Draft, response_count: 0, results_visibility: Shown })
+    }
+  }
+  ensures match outcome {
+    Ok(p) => !Text.is_empty(p.question) && Text.utf16_len(p.question) <= Text.utf16_len(raw_question) && p.status == Draft && p.response_count == 0,
+    Fail(_) => Text.is_empty(Text.trim(raw_question)) || (kind == WordCloud && option_count != 0) || (kind == MultipleChoice && option_count < 2),
+  }
+= {
+  let q = Text.trim(raw_question)
+  if Text.is_empty(q) {
+    fail InvalidQuestion
+  }
+  if kind == WordCloud && option_count != 0 {
+    fail WordCloudHasOptions
+  }
+  if kind == MultipleChoice && option_count < 2 {
+    fail InvalidOptionCount { min: 2, max: 10 }
+  }
+  Poll { id: id, presentation_id: presentation_id, kind: kind, question: q, option_count: option_count, status: Draft, response_count: 0, results_visibility: Shown }
 }
 
 @complete
@@ -490,36 +574,126 @@ pub export fn reveal_results(
 @complete
 pub export fn project_results(
   poll: Poll,
-  raw_counts: Array(OptionCountEntry),
+  raw_counts: Core.Map.Map(PollOptionId, Int),
+  raw_cloud: Core.Map.Map(Text, Int),
+  participants: Core.Set.Set(ParticipantId),
   revision: Revision,
 ) -> ResultsProjection
   uses {}
   ensures outcome == match poll.results_visibility {
-    Hidden => Ok(ResultsProjection { poll_id: poll.id, status: poll.status, kind: poll.kind, hidden: true, vote_counts: Concealed, total_responses: poll.response_count, revision: revision }),
-    Shown => Ok(ResultsProjection { poll_id: poll.id, status: poll.status, kind: poll.kind, hidden: false, vote_counts: Visible(raw_counts), total_responses: poll.response_count, revision: revision }),
-    Revealed => Ok(ResultsProjection { poll_id: poll.id, status: poll.status, kind: poll.kind, hidden: false, vote_counts: Visible(raw_counts), total_responses: poll.response_count, revision: revision }),
+    Hidden => Ok(ResultsProjection { poll_id: poll.id, status: poll.status, kind: poll.kind, hidden: true, vote_counts: Concealed, word_cloud: CloudConcealed, participants: participants, total_responses: poll.response_count, revision: revision }),
+    Shown => Ok(ResultsProjection { poll_id: poll.id, status: poll.status, kind: poll.kind, hidden: false, vote_counts: Visible(raw_counts), word_cloud: CloudVisible(raw_cloud), participants: participants, total_responses: poll.response_count, revision: revision }),
+    Revealed => Ok(ResultsProjection { poll_id: poll.id, status: poll.status, kind: poll.kind, hidden: false, vote_counts: Visible(raw_counts), word_cloud: CloudVisible(raw_cloud), participants: participants, total_responses: poll.response_count, revision: revision }),
   }
   ensures match outcome {
     Ok(view) => if poll.results_visibility == Hidden {
       view.hidden && match view.vote_counts {
-        Concealed => true,
-        Visible(_) => false,
+        Concealed => match view.word_cloud {
+          CloudConcealed => true,
+          CloudVisible(_cloud) => false,
+        },
+        Visible(_counts) => false,
       }
     } else {
       !view.hidden && match view.vote_counts {
         Concealed => false,
-        Visible(counts) => Array.len(counts) == Array.len(raw_counts),
+        Visible(counts) => Core.Map.size(counts) == Core.Map.size(raw_counts) && match view.word_cloud {
+          CloudConcealed => false,
+          CloudVisible(cloud) => Core.Map.size(cloud) == Core.Map.size(raw_cloud),
+        },
       }
     },
     Fail(_) => false,
   }
 = {
   match poll.results_visibility {
-    Hidden => ResultsProjection { poll_id: poll.id, status: poll.status, kind: poll.kind, hidden: true, vote_counts: Concealed, total_responses: poll.response_count, revision: revision },
-    Shown => ResultsProjection { poll_id: poll.id, status: poll.status, kind: poll.kind, hidden: false, vote_counts: Visible(raw_counts), total_responses: poll.response_count, revision: revision },
-    Revealed => ResultsProjection { poll_id: poll.id, status: poll.status, kind: poll.kind, hidden: false, vote_counts: Visible(raw_counts), total_responses: poll.response_count, revision: revision },
+    Hidden => ResultsProjection { poll_id: poll.id, status: poll.status, kind: poll.kind, hidden: true, vote_counts: Concealed, word_cloud: CloudConcealed, participants: participants, total_responses: poll.response_count, revision: revision },
+    Shown => ResultsProjection { poll_id: poll.id, status: poll.status, kind: poll.kind, hidden: false, vote_counts: Visible(raw_counts), word_cloud: CloudVisible(raw_cloud), participants: participants, total_responses: poll.response_count, revision: revision },
+    Revealed => ResultsProjection { poll_id: poll.id, status: poll.status, kind: poll.kind, hidden: false, vote_counts: Visible(raw_counts), word_cloud: CloudVisible(raw_cloud), participants: participants, total_responses: poll.response_count, revision: revision },
   }
 }
+
+@complete
+pub export fn lookup_option_votes(
+  tallies: Core.Map.Map(PollOptionId, Int),
+  option_id: PollOptionId,
+) -> Int
+  uses {}
+  ensures outcome == Ok(Core.Option.with_default(Core.Map.get(tallies, key: option_id), default: 0))
+= Core.Option.with_default(Core.Map.get(tallies, key: option_id), default: 0)
+
+@complete
+pub export fn tally_vote(
+  tallies: Core.Map.Map(PollOptionId, Int),
+  option_id: PollOptionId,
+) -> Core.Map.Map(PollOptionId, Int)
+  uses {}
+  requires Core.Option.with_default(Core.Map.get(tallies, key: option_id), default: 0) >= 0
+  requires Core.Option.with_default(Core.Map.get(tallies, key: option_id), default: 0) < 1_000_000
+  ensures outcome == Ok(Core.Map.insert(tallies, key: option_id, value: Core.Option.with_default(Core.Map.get(tallies, key: option_id), default: 0) + 1))
+  ensures match outcome {
+    Ok(next) => Core.Map.contains(next, key: option_id) && Core.Option.with_default(Core.Map.get(next, key: option_id), default: 0) == Core.Option.with_default(Core.Map.get(tallies, key: option_id), default: 0) + 1 && Core.Map.size(next) >= Core.Map.size(tallies),
+    Fail(_) => false,
+  }
+= {
+  let prev = Core.Option.with_default(Core.Map.get(tallies, key: option_id), default: 0)
+  Core.Map.insert(tallies, key: option_id, value: prev + 1)
+}
+
+@complete
+pub export fn tally_word(
+  freqs: Core.Map.Map(Text, Int),
+  raw_term: Text,
+) -> Core.Map.Map(Text, Int)
+  fails PollError
+  uses {}
+  requires Core.Option.with_default(Core.Map.get(freqs, key: Text.trim(raw_term)), default: 0) >= 0
+  requires Core.Option.with_default(Core.Map.get(freqs, key: Text.trim(raw_term)), default: 0) < 1_000_000
+  ensures outcome == {
+    let term = Text.trim(raw_term)
+    if Text.is_empty(term) {
+      Fail(InvalidTerm)
+    } else {
+      Ok(Core.Map.insert(freqs, key: term, value: Core.Option.with_default(Core.Map.get(freqs, key: term), default: 0) + 1))
+    }
+  }
+  ensures match outcome {
+    Ok(next) => {
+      let term = Text.trim(raw_term)
+      !Text.is_empty(term) && Core.Map.contains(next, key: term) && Core.Option.with_default(Core.Map.get(next, key: term), default: 0) == Core.Option.with_default(Core.Map.get(freqs, key: term), default: 0) + 1
+    },
+    Fail(err) => Text.is_empty(Text.trim(raw_term)) && err == InvalidTerm,
+  }
+= {
+  let term = Text.trim(raw_term)
+  if Text.is_empty(term) {
+    fail InvalidTerm
+  }
+  let prev = Core.Option.with_default(Core.Map.get(freqs, key: term), default: 0)
+  Core.Map.insert(freqs, key: term, value: prev + 1)
+}
+
+@complete
+pub export fn record_participant(
+  seen: Core.Set.Set(ParticipantId),
+  participant: ParticipantId,
+) -> Core.Set.Set(ParticipantId)
+  uses {}
+  ensures outcome == Ok(Core.Set.insert(seen, value: participant))
+  ensures match outcome {
+    Ok(next) => Core.Set.contains(next, value: participant) && Core.Set.size(next) >= Core.Set.size(seen),
+    Fail(_) => false,
+  }
+= Core.Set.insert(seen, value: participant)
+
+@complete
+pub export fn has_participated(
+  seen: Core.Set.Set(ParticipantId),
+  participant: ParticipantId,
+) -> Bool
+  uses {}
+  ensures outcome == Ok(Core.Set.contains(seen, value: participant))
+= Core.Set.contains(seen, value: participant)
 
 @complete
 pub export fn accept_response(

@@ -1,0 +1,210 @@
+module Workshop.Wire
+level L1
+realm shared
+
+import Core.Array
+import Core.Map
+import Core.Option
+import Core.Set
+import Core.Text
+import Workshop.Polling
+import Workshop.Room
+
+pub error WireValidationError =
+  | InvalidJoinCode
+  | InvalidWordCloudEntry
+
+-- Wire DTOs carrying `@derive(Schema)` opaques, closed ADTs, bounded domains,
+-- `Core.Map` and `Core.Set` fields for `<Type>.schema` JSON codecs.
+-- Note: `Poll` / `ResultsProjection` carry `match`-invariants on ADT fields whose
+-- internal enum/ADT checks currently expect internal tags rather than wire tags;
+-- `PollWireDto` / `ResultsWireDto` decode cleanly via `<Type>.schema` and bridge
+-- into L3-verified `Workshop.Polling` domain types via `decode_and_validate_poll`.
+pub struct PollWireDto {
+  id: Polling.PollId,
+  presentation_id: Polling.PresentationId,
+  kind: Polling.PollKind,
+  question: Text,
+  option_count: Polling.OptionCount,
+  status: Polling.PollStatus,
+  response_count: Polling.ResponseCount,
+  results_visibility: Polling.ResultsVisibility,
+}
+  invariant !Text.is_empty(self.question)
+  invariant self.response_count >= 0
+
+pub struct ResultsWireDto {
+  poll_id: Polling.PollId,
+  status: Polling.PollStatus,
+  kind: Polling.PollKind,
+  hidden: Bool,
+  vote_counts: Polling.VoteCounts,
+  word_cloud: Polling.WordCloudCounts,
+  participants: Core.Set.Set(Polling.ParticipantId),
+  total_responses: Polling.ResponseCount,
+  revision: Polling.Revision,
+}
+
+pub struct RoomRosterWireDto {
+  join_code_version: Room.JoinCodeVersion,
+  poll_count: Room.PollCount,
+  revision: Polling.Revision,
+  participants: Core.Set.Set(Polling.ParticipantId),
+  option_tallies: Core.Map.Map(Polling.PollOptionId, Int),
+  word_frequencies: Core.Map.Map(Text, Int),
+}
+
+-- Join-code validation using Core.Text (`trim`, `is_empty`, `has_whitespace`, `utf16_len`).
+pub export fn validate_join_code(
+  raw: Text,
+) -> Text
+  fails WireValidationError
+= {
+  let trimmed = Text.trim(raw)
+  if Text.is_empty(trimmed) || Text.has_whitespace(trimmed) || Text.utf16_len(trimmed) > 64 {
+    fail InvalidJoinCode
+  }
+  trimmed
+}
+
+-- Collapses internal spaces after splitting, lowercases ASCII, and enforces 1..=40 chars.
+pub export fn normalize_word_cloud_entry(
+  raw: Text,
+) -> Text
+  fails WireValidationError
+= {
+  let trimmed = Text.trim(raw)
+  let parts = Text.split(trimmed, " ")
+  let empty_text: Text = ""
+  let collapsed = Array.fold(
+    parts,
+    init: empty_text,
+    step: fn(acc, tok) => {
+      let piece = Text.trim(tok)
+      if Text.is_empty(piece) {
+        acc
+      } else if Text.is_empty(acc) {
+        piece
+      } else {
+        acc ++ " " ++ piece
+      }
+    },
+  )
+  let lowered = Text.to_lower_ascii(collapsed)
+  if Text.is_empty(lowered) || Text.utf16_len(lowered) > 40 {
+    fail InvalidWordCloudEntry
+  }
+  lowered
+}
+
+-- Aggregates raw word-cloud submissions into a canonical Map(Text, Int),
+-- skipping invalid/empty entries and any term in `hidden`.
+pub export fn aggregate_word_cloud(
+  raw_entries: Array(Text),
+  hidden: Core.Set.Set(Text),
+) -> Core.Map.Map(Text, Int)
+= Array.fold(
+  raw_entries,
+  init: Core.Map.empty(),
+  step: fn(acc, raw) => {
+    let trimmed = Text.trim(raw)
+    let parts = Text.split(trimmed, " ")
+    let empty_text: Text = ""
+    let collapsed = Array.fold(
+      parts,
+      init: empty_text,
+      step: fn(c, tok) => {
+        let piece = Text.trim(tok)
+        if Text.is_empty(piece) {
+          c
+        } else if Text.is_empty(c) {
+          piece
+        } else {
+          c ++ " " ++ piece
+        }
+      },
+    )
+    let term = Text.to_lower_ascii(collapsed)
+    if Text.is_empty(term) || Text.utf16_len(term) > 40 || Core.Set.contains(hidden, value: term) {
+      acc
+    } else {
+      let prev = Core.Option.with_default(Core.Map.get(acc, key: term), default: 0)
+      let next_val = if prev >= 0 && prev < 1_000_000 {
+        prev + 1
+      } else {
+        1
+      }
+      Core.Map.insert(acc, key: term, value: next_val)
+    }
+  },
+)
+
+-- Deduplicates votes by ParticipantId (`Core.Set`) and tallies option counts (`Core.Map`).
+pub export fn tally_unique_votes(
+  votes: Array((Polling.PollOptionId, Polling.ParticipantId)),
+) -> (Core.Map.Map(Polling.PollOptionId, Int), Core.Set.Set(Polling.ParticipantId))
+= Array.fold(
+  votes,
+  init: (Core.Map.empty(), Core.Set.empty()),
+  step: fn(acc, item) => {
+    let tallies = acc.0
+    let seen = acc.1
+    let opt_id = item.0
+    let pid = item.1
+    if Core.Set.contains(seen, value: pid) {
+      (tallies, seen)
+    } else {
+      let prev = Core.Option.with_default(Core.Map.get(tallies, key: opt_id), default: 0)
+      let next_val = if prev >= 0 && prev < 1_000_000 {
+        prev + 1
+      } else {
+        1
+      }
+      (Core.Map.insert(tallies, key: opt_id, value: next_val), Core.Set.insert(seen, value: pid))
+    }
+  },
+)
+
+-- `<Type>.schema` wire codec descriptors for Workshop DTOs, ADTs,
+-- `@derive(Schema)` opaques, and `Core.Map` / `Core.Set` collections.
+pub export fn get_poll_option_schema() -> Schema(Polling.PollOption)
+= Polling.PollOption.schema
+
+pub export fn get_participant_session_schema() -> Schema(Room.ParticipantSession)
+= Room.ParticipantSession.schema
+
+pub export fn get_join_code_rotation_schema() -> Schema(Room.JoinCodeRotation)
+= Room.JoinCodeRotation.schema
+
+pub export fn get_poll_wire_schema() -> Schema(PollWireDto)
+= PollWireDto.schema
+
+pub export fn get_results_wire_schema() -> Schema(ResultsWireDto)
+= ResultsWireDto.schema
+
+pub export fn get_room_roster_wire_schema() -> Schema(RoomRosterWireDto)
+= RoomRosterWireDto.schema
+
+pub export fn get_option_tally_schema() -> Schema(Core.Map.Map(Polling.PollOptionId, Int))
+= Core.Map.Map.schema(Polling.PollOptionId.schema, Int.schema)
+
+pub export fn get_word_cloud_schema() -> Schema(Core.Map.Map(Text, Int))
+= Core.Map.Map.schema(Text.schema, Int.schema)
+
+pub export fn get_participant_set_schema() -> Schema(Core.Set.Set(Polling.ParticipantId))
+= Core.Set.Set.schema(Polling.ParticipantId.schema)
+
+pub export fn decode_poll_wire_json(
+  raw: Text,
+) -> PollWireDto
+= Json.decode_string(PollWireDto.schema, raw)
+
+pub export fn decode_results_wire_json(
+  raw: Text,
+) -> ResultsWireDto
+= Json.decode_string(ResultsWireDto.schema, raw)
+
+pub export fn decode_room_roster_wire_json(
+  raw: Text,
+) -> RoomRosterWireDto
+= Json.decode_string(RoomRosterWireDto.schema, raw)

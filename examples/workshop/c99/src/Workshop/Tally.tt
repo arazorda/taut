@@ -1,0 +1,189 @@
+-- C99-clean pure Workshop tally, text-normalization, and participant-dedup module.
+-- Uses Core.Text (`trim`, `has_whitespace`, `to_lower_ascii`, `is_empty`, `split`),
+-- Core.Int, Core.Option, Core.Map, and Core.Set with zero `match`-invariants and
+-- zero `Schema` dependencies so it compiles cleanly via `tautc build --c` / `--native`
+-- under `cc -std=c99 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined`.
+module Workshop.Tally
+level L1
+realm shared
+
+import Core.Array
+import Core.Int
+import Core.Map
+import Core.Option
+import Core.Set
+import Core.Text
+
+pub struct TallySummary {
+  unique_participants: Int,
+  distinct_options: Int,
+  accepted_votes: Int,
+  max_option_votes: Int,
+}
+
+pub struct WordCloudSummary {
+  distinct_terms: Int,
+  total_accepted: Int,
+  max_frequency: Int,
+}
+
+fn collapse_spaces(
+  parts: Array(Text),
+  idx: Int,
+  acc: Text,
+) -> Text
+  decreases Array.len(parts) - idx
+= if idx >= Array.len(parts) {
+  acc
+} else {
+  let piece = Text.trim(Array.get(parts, idx))
+  let next_acc = if Text.is_empty(piece) {
+    acc
+  } else if Text.is_empty(acc) {
+    piece
+  } else {
+    acc ++ " " ++ piece
+  }
+  collapse_spaces(parts: parts, idx: idx + 1, acc: next_acc)
+}
+
+pub export fn normalize_word(
+  raw: Text,
+) -> Core.Option.Option(Text)
+= {
+  let trimmed = Text.trim(raw)
+  let parts = Text.split(trimmed, " ")
+  let collapsed = collapse_spaces(parts: parts, idx: 0, acc: "")
+  let lowered = Text.to_lower_ascii(collapsed)
+  if Text.is_empty(lowered) || Text.utf16_len(lowered) > 40 {
+    Core.Option.Option.None
+  } else {
+    Core.Option.Option.Some(lowered)
+  }
+}
+
+pub export fn validate_join_code(
+  raw: Text,
+) -> Core.Option.Option(Text)
+= {
+  let trimmed = Text.trim(raw)
+  if Text.is_empty(trimmed) || Text.has_whitespace(trimmed) || Text.utf16_len(trimmed) > 64 {
+    Core.Option.Option.None
+  } else {
+    Core.Option.Option.Some(trimmed)
+  }
+}
+
+fn tally_loop(
+  option_ids: Array(Int),
+  participant_ids: Array(Text),
+  idx: Int,
+  limit: Int,
+  tallies: Core.Map.Map(Int, Int),
+  seen: Core.Set.Set(Text),
+  accepted: Int,
+  max_votes: Int,
+) -> (Core.Map.Map(Int, Int), Core.Set.Set(Text), Int, Int)
+  decreases limit - idx
+= if idx >= limit {
+  (tallies, seen, accepted, max_votes)
+} else {
+  let opt_id = Array.get(option_ids, idx)
+  let pid = Text.trim(Array.get(participant_ids, idx))
+  if opt_id < 1 || Text.is_empty(pid) || Core.Set.contains(seen, value: pid) {
+    tally_loop(option_ids: option_ids, participant_ids: participant_ids, idx: idx + 1, limit: limit, tallies: tallies, seen: seen, accepted: accepted, max_votes: max_votes)
+  } else {
+    let prev = Core.Option.with_default(Core.Map.get(tallies, key: opt_id), default: 0)
+    let next_votes = prev + 1
+    let next_tallies = Core.Map.insert(tallies, key: opt_id, value: next_votes)
+    let next_seen = Core.Set.insert(seen, value: pid)
+    let next_max = Int.max(max_votes, next_votes)
+    tally_loop(option_ids: option_ids, participant_ids: participant_ids, idx: idx + 1, limit: limit, tallies: next_tallies, seen: next_seen, accepted: accepted + 1, max_votes: next_max)
+  }
+}
+
+pub export fn summarize_votes(
+  option_ids: Array(Int),
+  participant_ids: Array(Text),
+) -> TallySummary
+= {
+  let limit = Int.min(Array.len(option_ids), Array.len(participant_ids))
+  let res = tally_loop(option_ids: option_ids, participant_ids: participant_ids, idx: 0, limit: limit, tallies: Core.Map.empty(), seen: Core.Set.empty(), accepted: 0, max_votes: 0)
+  TallySummary { unique_participants: Core.Set.size(res.1), distinct_options: Core.Map.size(res.0), accepted_votes: res.2, max_option_votes: res.3 }
+}
+
+pub export fn lookup_option_count(
+  option_ids: Array(Int),
+  participant_ids: Array(Text),
+  query_option: Int,
+) -> Int
+= {
+  let limit = Int.min(Array.len(option_ids), Array.len(participant_ids))
+  let res = tally_loop(option_ids: option_ids, participant_ids: participant_ids, idx: 0, limit: limit, tallies: Core.Map.empty(), seen: Core.Set.empty(), accepted: 0, max_votes: 0)
+  Core.Option.with_default(Core.Map.get(res.0, key: query_option), default: 0)
+}
+
+fn build_hidden_set(
+  hidden_terms: Array(Text),
+  idx: Int,
+  acc: Core.Set.Set(Text),
+) -> Core.Set.Set(Text)
+  decreases Array.len(hidden_terms) - idx
+= if idx >= Array.len(hidden_terms) {
+  acc
+} else {
+  let next_acc = match normalize_word(raw: Array.get(hidden_terms, idx)) {
+    Core.Option.Option.None => acc,
+    Core.Option.Option.Some(term) => Core.Set.insert(acc, value: term),
+  }
+  build_hidden_set(hidden_terms: hidden_terms, idx: idx + 1, acc: next_acc)
+}
+
+fn cloud_loop(
+  raw_entries: Array(Text),
+  hidden: Core.Set.Set(Text),
+  idx: Int,
+  freqs: Core.Map.Map(Text, Int),
+  total: Int,
+  max_freq: Int,
+) -> (Core.Map.Map(Text, Int), Int, Int)
+  decreases Array.len(raw_entries) - idx
+= if idx >= Array.len(raw_entries) {
+  (freqs, total, max_freq)
+} else {
+  match normalize_word(raw: Array.get(raw_entries, idx)) {
+    Core.Option.Option.None => cloud_loop(raw_entries: raw_entries, hidden: hidden, idx: idx + 1, freqs: freqs, total: total, max_freq: max_freq),
+    Core.Option.Option.Some(term) => if Core.Set.contains(hidden, value: term) {
+      cloud_loop(raw_entries: raw_entries, hidden: hidden, idx: idx + 1, freqs: freqs, total: total, max_freq: max_freq)
+    } else {
+      let next_count = Core.Option.with_default(Core.Map.get(freqs, key: term), default: 0) + 1
+      let next_freqs = Core.Map.insert(freqs, key: term, value: next_count)
+      let next_max = Int.max(max_freq, next_count)
+      cloud_loop(raw_entries: raw_entries, hidden: hidden, idx: idx + 1, freqs: next_freqs, total: total + 1, max_freq: next_max)
+    },
+  }
+}
+
+pub export fn summarize_word_cloud(
+  raw_entries: Array(Text),
+  hidden_terms: Array(Text),
+) -> WordCloudSummary
+= {
+  let hidden = build_hidden_set(hidden_terms: hidden_terms, idx: 0, acc: Core.Set.empty())
+  let res = cloud_loop(raw_entries: raw_entries, hidden: hidden, idx: 0, freqs: Core.Map.empty(), total: 0, max_freq: 0)
+  WordCloudSummary { distinct_terms: Core.Map.size(res.0), total_accepted: res.1, max_frequency: res.2 }
+}
+
+pub export fn lookup_word_frequency(
+  raw_entries: Array(Text),
+  hidden_terms: Array(Text),
+  query_term: Text,
+) -> Int
+= {
+  let hidden = build_hidden_set(hidden_terms: hidden_terms, idx: 0, acc: Core.Set.empty())
+  let res = cloud_loop(raw_entries: raw_entries, hidden: hidden, idx: 0, freqs: Core.Map.empty(), total: 0, max_freq: 0)
+  match normalize_word(raw: query_term) {
+    Core.Option.Option.None => 0,
+    Core.Option.Option.Some(term) => Core.Option.with_default(Core.Map.get(res.0, key: term), default: 0),
+  }
+}

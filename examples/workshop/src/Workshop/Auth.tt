@@ -1,0 +1,203 @@
+module Workshop.Auth
+level L1
+realm server
+
+import Core.Bytes
+import Core.Option
+import Core.Text
+import Core.Time
+import Std.Clock
+import Std.Crypto
+import Std.Random
+
+pub error AuthError =
+  | MalformedPresenterToken
+  | InvalidStoredHash
+  | TokenExpired
+  | TokenRevoked
+  | TokenMismatch
+  | RandomFailure
+  | CryptoFailure
+
+pub struct GeneratedPresenterToken {
+  secret: Text,
+  secret_hash: Text,
+  created_at: Int,
+  expires_at: Int,
+}
+
+-- 24 hours in milliseconds (matches Workshop inventory PRESENTER_TOKEN_LIFETIME).
+pub let presenter_token_ttl_ms: Int = 86_400_000
+
+fn decode_presenter_token_bytes(
+  token: Text,
+) -> Core.Bytes.Bytes
+  fails AuthError
+= match Text.split_once(token, "_") {
+  Core.Option.Option.None => fail AuthError.MalformedPresenterToken,
+  Core.Option.Option.Some(parts) => if parts.0 != "pt" || Text.is_empty(parts.1) {
+    fail AuthError.MalformedPresenterToken
+  } else {
+    let raw = try {
+      Std.Crypto.base64url_decode(raw: parts.1)?
+    } catch {
+      Std.Crypto.CryptoError.InvalidInput => fail AuthError.MalformedPresenterToken,
+      Std.Crypto.CryptoError.InvalidKey => fail AuthError.MalformedPresenterToken,
+      Std.Crypto.CryptoError.InvalidBase64Url => fail AuthError.MalformedPresenterToken,
+      Std.Crypto.CryptoError.InvalidToken => fail AuthError.MalformedPresenterToken,
+      Std.Crypto.CryptoError.AlgorithmNotAllowed => fail AuthError.MalformedPresenterToken,
+      Std.Crypto.CryptoError.InvalidSignature => fail AuthError.MalformedPresenterToken,
+      Std.Crypto.CryptoError.TokenExpired => fail AuthError.MalformedPresenterToken,
+      Std.Crypto.CryptoError.TokenNotYetValid => fail AuthError.MalformedPresenterToken,
+      Std.Crypto.CryptoError.InvalidAudience => fail AuthError.MalformedPresenterToken,
+      Std.Crypto.CryptoError.InvalidIssuer => fail AuthError.MalformedPresenterToken,
+      Std.Crypto.CryptoError.JwksFetchFailed => fail AuthError.MalformedPresenterToken,
+      Std.Crypto.CryptoError.KeyNotFound => fail AuthError.MalformedPresenterToken,
+    }
+    if Core.Bytes.len(b: raw) != 32 {
+      fail AuthError.MalformedPresenterToken
+    }
+    raw
+  },
+}
+
+-- Generates a new `pt_<base64url(32 random bytes)>` presenter token,
+-- computes its SHA-256 hex digest, and stamps creation/expiry from `Std.Clock`.
+pub fn issue_presenter_token() -> GeneratedPresenterToken
+  fails AuthError
+  uses { Std.Random.Random, Std.Clock.Clock, Std.Crypto.Crypto, Async }
+= {
+  let raw = try {
+    Std.Random.Random.bytes(n: 32)?
+  } catch {
+    Std.Random.RandomError.InvalidLength => fail AuthError.RandomFailure,
+    Std.Random.RandomError.InvalidRange => fail AuthError.RandomFailure,
+  }
+  let secret = "pt_" ++ Std.Crypto.base64url_encode(data: raw)
+  let digest = Std.Crypto.sha256(data: raw).await
+  let secret_hash = Core.Bytes.to_hex(b: digest)
+  let created_at = Core.Time.instant_to_ms(t: Std.Clock.Clock.now())
+  GeneratedPresenterToken { secret: secret, secret_hash: secret_hash, created_at: created_at, expires_at: created_at + presenter_token_ttl_ms }
+}
+
+-- Generates a time-ordered RFC 9562 UUID v7 participant/session identifier.
+pub fn generate_participant_id() -> Text
+  fails AuthError
+  uses { Std.Random.Random, Std.Clock.Clock }
+= try {
+  Std.Random.uuid_v7_now()?
+} catch {
+  Std.Random.RandomError.InvalidLength => fail AuthError.RandomFailure,
+  Std.Random.RandomError.InvalidRange => fail AuthError.RandomFailure,
+}
+
+-- Computes the canonical lowercase hex SHA-256 digest of a presenter bearer secret.
+pub fn hash_presenter_token(
+  token: Text,
+) -> Text
+  fails AuthError
+  uses { Std.Crypto.Crypto, Async }
+= {
+  let raw = decode_presenter_token_bytes(token: token)?
+  let digest = Std.Crypto.sha256(data: raw).await
+  Core.Bytes.to_hex(b: digest)
+}
+
+-- Constant-time verification of a candidate bearer token against a stored SHA-256 hex digest.
+pub fn verify_presenter_token_hash(
+  candidate: Text,
+  expected_hash_hex: Text,
+) -> Bool
+  fails AuthError
+  uses { Std.Crypto.Crypto, Async }
+= {
+  let raw = decode_presenter_token_bytes(token: candidate)?
+  let cand_digest = Std.Crypto.sha256(data: raw).await
+  let expected_digest = try {
+    Core.Bytes.from_hex(raw: expected_hash_hex)?
+  } catch {
+    Core.Bytes.BytesError.InvalidHex => fail AuthError.InvalidStoredHash,
+    Core.Bytes.BytesError.InvalidBase64Url => fail AuthError.InvalidStoredHash,
+    Core.Bytes.BytesError.InvalidLength => fail AuthError.InvalidStoredHash,
+  }
+  Std.Crypto.equal_constant_time(a: cand_digest, b: expected_digest)
+}
+
+-- Signs a facilitator HS256 JWT using `Std.Crypto`.
+pub fn sign_facilitator_jwt(
+  secret: Secret(Core.Bytes.Bytes),
+  payload_json: Text,
+) -> Text
+  fails Std.Crypto.CryptoError
+  uses { Std.Crypto.Crypto, Async }
+= Std.Crypto.sign_jwt_hs256(secret: secret, payload_json: payload_json).await?
+
+-- Verifies a facilitator JWT against an explicit `[HS256]` allow-list and active `Std.Clock`.
+-- Statically and dynamically rejects `alg: none`, RS256/HS256 confusion, expired tokens,
+-- wrong issuer, and wrong audience.
+pub fn verify_facilitator_jwt(
+  token: Text,
+  secret: Secret(Core.Bytes.Bytes),
+  expected_iss: Text,
+  expected_aud: Text,
+) -> Std.Crypto.JwtClaims
+  fails Std.Crypto.CryptoError
+  uses { Std.Crypto.Crypto, Std.Clock.Clock, Async }
+= Std.Crypto.verify_jwt_hs256(token: token, secret: secret, opts: Std.Crypto.JwtVerifyOptions { allowed_algs: [Std.Crypto.JwtAlg.HS256], expected_iss: expected_iss, expected_aud: expected_aud, clock_skew_seconds: 0 }).await?
+
+-- Exported simulation wrappers for deterministic dual-runtime testing.
+pub export fn sim_issue_presenter_token() -> GeneratedPresenterToken
+  fails AuthError
+  uses { Async }
+= with_layer(Std.Clock.SimClock, fn() => with_layer(Std.Random.SimRandom, fn() => with_layer(Std.Crypto.SimCrypto, fn() => issue_presenter_token().await?)))
+
+pub export fn sim_generate_participant_id() -> Text
+  fails AuthError
+= with_layer(Std.Clock.SimClock, fn() => with_layer(Std.Random.SimRandom, fn() => generate_participant_id()?))
+
+pub export fn sim_verify_presenter_token_hash(
+  candidate: Text,
+  expected_hash_hex: Text,
+) -> Bool
+  fails AuthError
+  uses { Async }
+= with_layer(Std.Crypto.SimCrypto, fn() => verify_presenter_token_hash(candidate: candidate, expected_hash_hex: expected_hash_hex).await?)
+
+pub export fn sim_sign_facilitator_jwt(
+  secret: Secret(Core.Bytes.Bytes),
+  payload_json: Text,
+) -> Text
+  fails Std.Crypto.CryptoError
+  uses { Async }
+= with_layer(Std.Crypto.SimCrypto, fn() => sign_facilitator_jwt(secret: secret, payload_json: payload_json).await?)
+
+pub export fn sim_verify_facilitator_jwt(
+  token: Text,
+  secret: Secret(Core.Bytes.Bytes),
+  expected_iss: Text,
+  expected_aud: Text,
+) -> Std.Crypto.JwtClaims
+  fails Std.Crypto.CryptoError
+  uses { Async }
+= with_layer(Std.Clock.SimClock, fn() => with_layer(Std.Crypto.SimCrypto, fn() => verify_facilitator_jwt(token: token, secret: secret, expected_iss: expected_iss, expected_aud: expected_aud).await?))
+
+-- Exported live WebCrypto wrapper (`uses { Host, Async }`) for production parity testing.
+pub export fn live_issue_and_verify_presenter_token() -> (Text, Bool, Bool)
+  fails AuthError
+  uses { Host, Async }
+= with_layer(
+  Std.Clock.LiveClock,
+  fn() => with_layer(
+    Std.Random.LiveRandom,
+    fn() => with_layer(
+      Std.Crypto.LiveCrypto,
+      fn() => {
+        let tok = issue_presenter_token().await?
+        let good = verify_presenter_token_hash(candidate: tok.secret, expected_hash_hex: tok.secret_hash).await?
+        let other = issue_presenter_token().await?
+        let bad = verify_presenter_token_hash(candidate: other.secret, expected_hash_hex: tok.secret_hash).await?
+        (tok.secret, good, bad)
+      },
+    ),
+  ),
+)
