@@ -1439,6 +1439,99 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         c156Lsp.kill();
       }
 
+      // Commit 157: restricted contextual `unspecified <ident>`, scoped `only_added_rparen`, `) ->` guard for last-param own-line/inline comments, `idx: 182` (CLI + LSP + `tautc check`)
+      const c157Src = [
+        `module C157Fmt`,
+        `level L1`,
+        `realm server`,
+        `pub error E = | Bad`,
+        `pub struct R { unspecified: Bool }`,
+        `pub fn u1(unspecified: Bool) -> Bool`,
+        `  ensures unspecified -- post`,
+        `  requires unspecified -- pre`,
+        `= unspecified`,
+        `pub fn u2(r: R) -> Bool`,
+        `  requires r.unspecified -- field pre`,
+        `= r.unspecified`,
+        `pub fn id(x: Int) -> Int = x`,
+        `pub fn run(x: Int) -> Int = id(`,
+        `  x: x, -- argument`,
+        `) -- entire call`,
+        `pub fn lp(`,
+        `  a: Int,`,
+        `  -- b: Int, (disabled)`,
+        `  -- c: Int, (disabled)`,
+        `) -> Int = a`,
+        `pub fn cb(`,
+        `  a: Int,`,
+        `  k: (fn(Int) -> Int), -- callback`,
+        `) -> Int = k(a)`,
+        `pub fn r182(x: Int, n: Int) -> fn(Int) -> Int -- retid`,
+        `  -- lc`,
+        `  fails E -- ic`,
+        `  uses {}`,
+        `= {`,
+        `  fn(y) => y`,
+        `}`,
+        ``,
+      ].join("\n");
+      const c157f1 = runBin(bin, ["fmt"], { input: c157Src });
+      const c157f2 = runBin(bin, ["fmt"], { input: c157f1.stdout });
+      check(c157f1.status === 0 && c157f2.status === 0 && c157f1.stdout === c157f2.stdout, `§4 c157 fmt failed or not idempotent:\n${c157f1.stderr}\n${c157f1.stdout}`);
+      const c157Out = c157f1.stdout;
+      check(
+        c157Out.includes("requires unspecified  -- pre") &&
+          c157Out.includes("ensures unspecified  -- post") &&
+          c157Out.includes("requires r.unspecified  -- field pre"),
+        `§4 c157 unspecified param/field comments drifted:\n${c157Out}`,
+      );
+      check(!c157Out.includes("-- argument  -- entire call") && c157Out.includes("-- argument") && c157Out.includes("-- entire call"), `§4 c157 ordinary call arg/call comments merged:\n${c157Out}`);
+      const c157LpPos = c157Out.indexOf("pub fn lp(");
+      const c157LpClose = c157Out.indexOf(") -> Int", c157LpPos);
+      check(
+        c157Out.indexOf("-- b: Int, (disabled)") > c157LpPos &&
+          c157Out.indexOf("-- b: Int, (disabled)") < c157LpClose &&
+          c157Out.indexOf("-- c: Int, (disabled)") < c157LpClose,
+        `§4 c157 last-param own-line comments escaped past ') ->':\n${c157Out}`,
+      );
+      check(c157Out.includes("k: fn(Int) -> Int,  -- callback"), `§4 c157 callback inline comment drifted:\n${c157Out}`);
+      const c157RPos = c157Out.indexOf("pub fn r182(");
+      const c157RClose = c157Out.indexOf(") ->", c157RPos);
+      check(
+        c157Out.indexOf("-- retid") > c157RClose && c157Out.indexOf("-- lc") > c157RClose && c157Out.indexOf("-- ic") > c157RClose,
+        `§4 c157 idx:182 return-type comments lifted into params:\n${c157Out}`,
+      );
+
+      const c157Dir = join(tmp, "c157_proj");
+      writeProjFile(c157Dir, "src/C157Fmt.tt", c157Src);
+      const c157Pre = runBin(bin, ["check", c157Dir]);
+      check(c157Pre.status === 0, `§4 c157 pre-fmt tautc check failed:\n${c157Pre.stderr}\n${c157Pre.stdout}`);
+      check(runBin(bin, ["fmt", "--write", join(c157Dir, "src/C157Fmt.tt")]).status === 0, `§4 c157 fmt --write failed`);
+      const c157Post = runBin(bin, ["check", c157Dir]);
+      check(c157Post.status === 0, `§4 c157 post-fmt tautc check failed:\n${c157Post.stderr}\n${c157Post.stdout}`);
+      check(runBin(bin, ["fmt", "--check", join(c157Dir, "src/C157Fmt.tt")]).status === 0, `§4 c157 fmt --check after write must pass`);
+
+      const c157LspDir = join(tmp, "c157_lsp");
+      writeProjFile(c157LspDir, "src/C157Fmt.tt", c157Src);
+      const c157Lsp = new LspClient(bin, ["--stdio"]);
+      try {
+        await c157Lsp.request("initialize", { processId: process.pid, rootUri: pathToFileURL(c157LspDir).href, capabilities: {} });
+        c157Lsp.notify("initialized", {});
+        const c157Uri = pathToFileURL(join(c157LspDir, "src/C157Fmt.tt")).href;
+        c157Lsp.notify("textDocument/didOpen", { textDocument: { uri: c157Uri, languageId: "taut", version: 1, text: c157Src } });
+        await c157Lsp.waitForNotification("textDocument/publishDiagnostics");
+        const c157FmtResp = await c157Lsp.request("textDocument/formatting", {
+          textDocument: { uri: c157Uri },
+          options: { tabSize: 2, insertSpaces: true },
+        });
+        check(Array.isArray(c157FmtResp.result) && c157FmtResp.result[0]?.newText === c157Out, `§4 c157 LSP formatting diverged from CLI fmt`);
+        await c157Lsp.request("shutdown", null);
+        c157Lsp.notify("exit", null);
+        await c157Lsp.waitForExit();
+      } finally {
+        c157Lsp.kill();
+      }
+
       console.log(`  [§4] tautc init (3 templates), taut.toml defaults/overrides, fmt & --version: OK`);
     }
 
