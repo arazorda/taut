@@ -1,0 +1,292 @@
+module Workshop.Room
+level L3
+realm shared
+
+import Core.Text
+import Workshop.Polling
+
+-- Monotonic join-code version; bumping it signs out every existing participant.
+pub domain JoinCodeVersion = Int in 1..=1_000_000
+
+pub domain PollCount = Int in 0..=1_000
+
+pub struct ParticipantSession {
+  id: Polling.ParticipantId,
+  join_code_version: JoinCodeVersion,
+  removed: Bool,
+}
+
+pub struct JoinCodeRotation {
+  join_code: Text,
+  join_code_version: JoinCodeVersion,
+  revision: Polling.Revision,
+}
+  invariant !Text.is_empty(self.join_code)
+
+-- Single-active-poll room state: at most one poll is active at any instant.
+pub struct RoomState {
+  active_poll: Polling.ActivePollSlot,
+  join_code_version: JoinCodeVersion,
+  poll_count: PollCount,
+  revision: Polling.Revision,
+}
+  invariant match self.active_poll {
+    NoActivePoll => true,
+    ActivePoll(p) => p.status == Active && self.poll_count >= 1,
+  }
+
+pub struct RoomActivation {
+  room: RoomState,
+  activated: Polling.Poll,
+  closed_previous: Polling.ClosedPrevious,
+}
+  invariant self.activated.status == Active
+  invariant match self.closed_previous {
+    NoPreviousPoll => true,
+    ClosedPoll(prev) => prev.status == Closed && prev.id != self.activated.id,
+  }
+
+pub error RoomError =
+  | InvalidJoinCode
+  | JoinCodeChanged { expected: JoinCodeVersion, actual: JoinCodeVersion }
+  | ParticipantRemoved { participant_id: Polling.ParticipantId }
+  | NoActivePollToRespond
+  | WrongPollNotActive { poll_id: Polling.PollId }
+  | PollResponseLimitExceeded { poll_id: Polling.PollId }
+  | JoinCodeVersionLimitExceeded
+  | RevisionLimitExceeded
+
+@complete
+pub export fn authorize_participant(
+  session: ParticipantSession,
+  current_version: JoinCodeVersion,
+) -> Bool
+  fails RoomError
+  uses {}
+  ensures outcome == if session.join_code_version != current_version {
+    Fail(JoinCodeChanged { expected: current_version, actual: session.join_code_version })
+  } else if session.removed {
+    Fail(ParticipantRemoved { participant_id: session.id })
+  } else {
+    Ok(true)
+  }
+  ensures match outcome {
+    Ok(allowed) => allowed && session.join_code_version == current_version && !session.removed,
+    Fail(_) => session.join_code_version != current_version || session.removed,
+  }
+= {
+  if session.join_code_version != current_version {
+    fail JoinCodeChanged { expected: current_version, actual: session.join_code_version }
+  }
+  if session.removed {
+    fail ParticipantRemoved { participant_id: session.id }
+  }
+  true
+}
+
+@complete
+pub export fn rotate_join_code(
+  new_code: Text,
+  current_version: JoinCodeVersion,
+  revision: Polling.Revision,
+) -> JoinCodeRotation
+  fails RoomError
+  uses {}
+  ensures outcome == if Text.is_empty(new_code) {
+    Fail(InvalidJoinCode)
+  } else if current_version == JoinCodeVersion.max {
+    Fail(JoinCodeVersionLimitExceeded)
+  } else if revision == Polling.Revision.max {
+    Fail(RevisionLimitExceeded)
+  } else {
+    Ok(JoinCodeRotation { join_code: new_code, join_code_version: current_version + 1, revision: revision + 1 })
+  }
+  ensures match outcome {
+    Ok(rot) => rot.join_code == new_code && rot.join_code_version == current_version + 1 && rot.join_code_version > current_version && rot.revision == revision + 1 && rot.revision > revision,
+    Fail(_) => Text.is_empty(new_code) || current_version == JoinCodeVersion.max || revision == Polling.Revision.max,
+  }
+= {
+  if Text.is_empty(new_code) {
+    fail InvalidJoinCode
+  }
+  if current_version == JoinCodeVersion.max {
+    fail JoinCodeVersionLimitExceeded
+  }
+  if revision == Polling.Revision.max {
+    fail RevisionLimitExceeded
+  }
+  JoinCodeRotation { join_code: new_code, join_code_version: current_version + 1, revision: revision + 1 }
+}
+
+@complete
+pub export fn room_activate_poll(
+  room: RoomState,
+  target: Polling.Poll,
+) -> RoomActivation
+  fails RoomError
+  uses {}
+  requires room.poll_count >= 1
+  requires match room.active_poll {
+    NoActivePoll => target.status != Active,
+    ActivePoll(prev) => if prev.id == target.id {
+      target.status == Active
+    } else {
+      target.status != Active
+    },
+  }
+  ensures outcome == match room.active_poll {
+    NoActivePoll => if room.revision == Polling.Revision.max {
+      Fail(RevisionLimitExceeded)
+    } else {
+      Ok(RoomActivation { room: RoomState { ..room, active_poll: ActivePoll(Polling.Poll { ..target, status: Active }), revision: room.revision + 1 }, activated: Polling.Poll { ..target, status: Active }, closed_previous: NoPreviousPoll })
+    },
+    ActivePoll(prev) => if prev.id == target.id {
+      Ok(RoomActivation { room: room, activated: prev, closed_previous: NoPreviousPoll })
+    } else if room.revision == Polling.Revision.max {
+      Fail(RevisionLimitExceeded)
+    } else {
+      Ok(RoomActivation { room: RoomState { ..room, active_poll: ActivePoll(Polling.Poll { ..target, status: Active }), revision: room.revision + 1 }, activated: Polling.Poll { ..target, status: Active }, closed_previous: ClosedPoll(Polling.Poll { ..prev, status: Closed }) })
+    },
+  }
+  ensures match outcome {
+    Ok(res) => res.activated.status == Active && res.activated.id == target.id && res.room.active_poll == ActivePoll(res.activated) && res.room.join_code_version == room.join_code_version && res.room.poll_count == room.poll_count && match res.closed_previous {
+      NoPreviousPoll => true,
+      ClosedPoll(closed) => closed.status == Closed && closed.id != res.activated.id,
+    } && (if target.status == Active {
+      res.room.revision == room.revision
+    } else {
+      res.room.revision == room.revision + 1 && res.room.revision > room.revision
+    }),
+    Fail(_) => target.status != Active && room.revision == Polling.Revision.max,
+  }
+= {
+  if target.status != Active && room.revision == Polling.Revision.max {
+    fail RevisionLimitExceeded
+  }
+  match room.active_poll {
+    NoActivePoll => {
+      let next_poll: Polling.Poll = Polling.Poll { ..target, status: Active }
+      let next_room: RoomState = RoomState { ..room, active_poll: ActivePoll(next_poll), revision: room.revision + 1 }
+      RoomActivation { room: next_room, activated: next_poll, closed_previous: NoPreviousPoll }
+    },
+    ActivePoll(prev) => if prev.id == target.id {
+      RoomActivation { room: room, activated: prev, closed_previous: NoPreviousPoll }
+    } else {
+      let next_poll: Polling.Poll = Polling.Poll { ..target, status: Active }
+      let closed_prev: Polling.Poll = Polling.Poll { ..prev, status: Closed }
+      let next_room: RoomState = RoomState { ..room, active_poll: ActivePoll(next_poll), revision: room.revision + 1 }
+      RoomActivation { room: next_room, activated: next_poll, closed_previous: ClosedPoll(closed_prev) }
+    },
+  }
+}
+
+@complete
+pub export fn room_close_active_poll(
+  room: RoomState,
+) -> RoomState
+  fails RoomError
+  uses {}
+  ensures outcome == match room.active_poll {
+    NoActivePoll => Ok(room),
+    ActivePoll(_active) => if room.revision == Polling.Revision.max {
+      Fail(RevisionLimitExceeded)
+    } else {
+      Ok(RoomState { ..room, active_poll: NoActivePoll, revision: room.revision + 1 })
+    },
+  }
+  ensures match outcome {
+    Ok(next) => next.active_poll == NoActivePoll && next.join_code_version == room.join_code_version && next.poll_count == room.poll_count && match room.active_poll {
+      NoActivePoll => next.revision == room.revision,
+      ActivePoll(_active) => next.revision == room.revision + 1 && next.revision > room.revision,
+    },
+    Fail(_) => match room.active_poll {
+      NoActivePoll => false,
+      ActivePoll(_active) => room.revision == Polling.Revision.max,
+    },
+  }
+= {
+  let has_active: Bool = match room.active_poll {
+    NoActivePoll => false,
+    ActivePoll(_active) => true,
+  }
+  if has_active && room.revision == Polling.Revision.max {
+    fail RevisionLimitExceeded
+  }
+  match room.active_poll {
+    NoActivePoll => room,
+    ActivePoll(_active) => RoomState { ..room, active_poll: NoActivePoll, revision: room.revision + 1 },
+  }
+}
+
+@complete
+pub export fn room_accept_response(
+  room: RoomState,
+  session: ParticipantSession,
+  poll_id: Polling.PollId,
+) -> RoomState
+  fails RoomError
+  uses {}
+  ensures outcome == if session.join_code_version != room.join_code_version {
+    Fail(JoinCodeChanged { expected: room.join_code_version, actual: session.join_code_version })
+  } else if session.removed {
+    Fail(ParticipantRemoved { participant_id: session.id })
+  } else {
+    match room.active_poll {
+      NoActivePoll => Fail(NoActivePollToRespond),
+      ActivePoll(active) => if active.id != poll_id {
+        Fail(WrongPollNotActive { poll_id: poll_id })
+      } else if active.response_count == Polling.ResponseCount.max {
+        Fail(PollResponseLimitExceeded { poll_id: active.id })
+      } else if room.revision == Polling.Revision.max {
+        Fail(RevisionLimitExceeded)
+      } else {
+        Ok(RoomState { ..room, active_poll: ActivePoll(Polling.Poll { ..active, response_count: active.response_count + 1 }), revision: room.revision + 1 })
+      },
+    }
+  }
+  ensures match outcome {
+    Ok(next) => session.join_code_version == room.join_code_version && !session.removed && next.revision == room.revision + 1 && next.revision > room.revision && match room.active_poll {
+      NoActivePoll => false,
+      ActivePoll(prev) => prev.id == poll_id && match next.active_poll {
+        NoActivePoll => false,
+        ActivePoll(curr) => curr.id == prev.id && curr.status == Active && curr.response_count == prev.response_count + 1,
+      },
+    },
+    Fail(_) => true,
+  }
+= {
+  if session.join_code_version != room.join_code_version {
+    fail JoinCodeChanged { expected: room.join_code_version, actual: session.join_code_version }
+  }
+  if session.removed {
+    fail ParticipantRemoved { participant_id: session.id }
+  }
+  let no_active: Bool = match room.active_poll {
+    NoActivePoll => true,
+    ActivePoll(_a) => false,
+  }
+  if no_active {
+    fail NoActivePollToRespond
+  }
+  let wrong_poll: Bool = match room.active_poll {
+    NoActivePoll => false,
+    ActivePoll(a) => a.id != poll_id,
+  }
+  if wrong_poll {
+    fail WrongPollNotActive { poll_id: poll_id }
+  }
+  let at_response_limit: Bool = match room.active_poll {
+    NoActivePoll => false,
+    ActivePoll(a) => a.response_count == Polling.ResponseCount.max,
+  }
+  if at_response_limit {
+    fail PollResponseLimitExceeded { poll_id: poll_id }
+  }
+  if room.revision == Polling.Revision.max {
+    fail RevisionLimitExceeded
+  }
+  match room.active_poll {
+    NoActivePoll => room,
+    ActivePoll(active) => RoomState { ..room, active_poll: ActivePoll(Polling.Poll { ..active, response_count: active.response_count + 1 }), revision: room.revision + 1 },
+  }
+}

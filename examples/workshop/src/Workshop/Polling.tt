@@ -1,0 +1,536 @@
+module Workshop.Polling
+level L3
+realm shared
+
+import Core.Array
+import Core.Text
+
+-- Nominal opaque identifiers matching the Workshop domain model.
+pub opaque type PresentationId = Int
+  invariant self >= 1
+
+pub opaque type PollId = Int
+  invariant self >= 1
+
+pub opaque type PollOptionId = Int
+  invariant self >= 1
+
+pub opaque type ParticipantId = Text
+  invariant !Text.is_empty(self)
+
+-- Bounded arithmetic domains ensuring overflow-free counters and revisions.
+pub domain ResponseCount = Int in 0..=1_000_000
+
+pub domain Revision = Int in 0..=1_000_000_000
+
+pub domain OptionCount = Int in 0..=10
+
+pub type PollStatus =
+  | Draft
+  | Active
+  | Closed
+
+pub type PollKind =
+  | MultipleChoice
+  | WordCloud
+
+pub type ResultsVisibility =
+  | Shown
+  | Hidden
+  | Revealed
+
+pub type ActivePollSlot =
+  | NoActivePoll
+  | ActivePoll(Poll)
+
+pub type ClosedPrevious =
+  | NoPreviousPoll
+  | ClosedPoll(Poll)
+
+pub struct PollOption {
+  id: PollOptionId,
+  label: Text,
+}
+  invariant !Text.is_empty(self.label)
+
+pub struct Poll {
+  id: PollId,
+  presentation_id: PresentationId,
+  kind: PollKind,
+  question: Text,
+  option_count: OptionCount,
+  status: PollStatus,
+  response_count: ResponseCount,
+  results_visibility: ResultsVisibility,
+}
+  invariant !Text.is_empty(self.question)
+  invariant self.response_count >= 0
+  invariant match self.kind {
+    WordCloud => self.option_count == 0,
+    MultipleChoice => self.option_count >= 2 && self.option_count <= 10,
+  }
+
+pub struct OptionCountEntry {
+  option_id: PollOptionId,
+  votes: ResponseCount,
+}
+
+pub type VoteCounts =
+  | Concealed
+  | Visible(Array(OptionCountEntry))
+
+pub struct PollUpdate {
+  poll: Poll,
+  revision: Revision,
+}
+
+pub struct ActivateResult {
+  activated: Poll,
+  closed_previous: ClosedPrevious,
+  revision: Revision,
+}
+  invariant self.activated.status == Active
+  invariant match self.closed_previous {
+    NoPreviousPoll => true,
+    ClosedPoll(prev) => prev.status == Closed && prev.id != self.activated.id,
+  }
+
+pub struct ResultsProjection {
+  poll_id: PollId,
+  status: PollStatus,
+  kind: PollKind,
+  hidden: Bool,
+  vote_counts: VoteCounts,
+  total_responses: ResponseCount,
+  revision: Revision,
+}
+  invariant if self.hidden {
+    match self.vote_counts {
+      Concealed => true,
+      Visible(_) => false,
+    }
+  } else {
+    match self.vote_counts {
+      Concealed => false,
+      Visible(_) => true,
+    }
+  }
+
+pub error PollError =
+  | InvalidId
+  | InvalidQuestion
+  | InvalidOptionCount { min: Int, max: Int }
+  | WordCloudHasOptions
+  | PollHasResponses { poll_id: PollId, response_count: ResponseCount }
+  | PollNotActive { poll_id: PollId }
+  | ResponseLimitExceeded { poll_id: PollId }
+  | RevisionLimitExceeded
+
+pub export fn make_presentation_id(
+  raw: Int,
+) -> PresentationId
+  fails PollError
+  uses {}
+  ensures match outcome {
+    Ok(_) => raw >= 1,
+    Fail(err) => raw < 1 && err == InvalidId,
+  }
+= {
+  if raw < 1 {
+    fail InvalidId
+  }
+  raw
+}
+
+pub export fn make_poll_id(
+  raw: Int,
+) -> PollId
+  fails PollError
+  uses {}
+  ensures match outcome {
+    Ok(_) => raw >= 1,
+    Fail(err) => raw < 1 && err == InvalidId,
+  }
+= {
+  if raw < 1 {
+    fail InvalidId
+  }
+  raw
+}
+
+pub export fn make_poll_option_id(
+  raw: Int,
+) -> PollOptionId
+  fails PollError
+  uses {}
+  ensures match outcome {
+    Ok(_) => raw >= 1,
+    Fail(err) => raw < 1 && err == InvalidId,
+  }
+= {
+  if raw < 1 {
+    fail InvalidId
+  }
+  raw
+}
+
+pub export fn make_participant_id(
+  raw: Text,
+) -> ParticipantId
+  fails PollError
+  uses {}
+  ensures match outcome {
+    Ok(_) => !Text.is_empty(raw),
+    Fail(err) => Text.is_empty(raw) && err == InvalidId,
+  }
+= {
+  if Text.is_empty(raw) {
+    fail InvalidId
+  }
+  raw
+}
+
+@complete
+pub export fn create_poll(
+  id: PollId,
+  presentation_id: PresentationId,
+  kind: PollKind,
+  question: Text,
+  option_count: OptionCount,
+) -> Poll
+  fails PollError
+  uses {}
+  ensures outcome == if Text.is_empty(question) {
+    Fail(InvalidQuestion)
+  } else if kind == WordCloud && option_count != 0 {
+    Fail(WordCloudHasOptions)
+  } else if kind == MultipleChoice && option_count < 2 {
+    Fail(InvalidOptionCount { min: 2, max: 10 })
+  } else {
+    Ok(Poll { id: id, presentation_id: presentation_id, kind: kind, question: question, option_count: option_count, status: Draft, response_count: 0, results_visibility: Shown })
+  }
+  ensures match outcome {
+    Ok(p) => p.id == id && p.presentation_id == presentation_id && p.status == Draft && p.response_count == 0 && p.results_visibility == Shown,
+    Fail(_) => Text.is_empty(question) || (kind == WordCloud && option_count != 0) || (kind == MultipleChoice && option_count < 2),
+  }
+= {
+  if Text.is_empty(question) {
+    fail InvalidQuestion
+  }
+  if kind == WordCloud && option_count != 0 {
+    fail WordCloudHasOptions
+  }
+  if kind == MultipleChoice && option_count < 2 {
+    fail InvalidOptionCount { min: 2, max: 10 }
+  }
+  Poll { id: id, presentation_id: presentation_id, kind: kind, question: question, option_count: option_count, status: Draft, response_count: 0, results_visibility: Shown }
+}
+
+@complete
+pub export fn activate_poll(
+  target: Poll,
+  current_active: ActivePollSlot,
+  revision: Revision,
+) -> ActivateResult
+  fails PollError
+  uses {}
+  requires match current_active {
+    NoActivePoll => target.status != Active,
+    ActivePoll(prev) => prev.status == Active && (if prev.id == target.id {
+      target.status == Active
+    } else {
+      target.status != Active
+    }),
+  }
+  ensures outcome == match current_active {
+    NoActivePoll => if revision == Revision.max {
+      Fail(RevisionLimitExceeded)
+    } else {
+      Ok(ActivateResult { activated: Poll { ..target, status: Active }, closed_previous: NoPreviousPoll, revision: revision + 1 })
+    },
+    ActivePoll(prev) => if prev.id == target.id {
+      Ok(ActivateResult { activated: target, closed_previous: NoPreviousPoll, revision: revision })
+    } else if revision == Revision.max {
+      Fail(RevisionLimitExceeded)
+    } else {
+      Ok(ActivateResult { activated: Poll { ..target, status: Active }, closed_previous: ClosedPoll(Poll { ..prev, status: Closed }), revision: revision + 1 })
+    },
+  }
+  ensures match outcome {
+    Ok(res) => res.activated.status == Active && res.activated.id == target.id && match res.closed_previous {
+      NoPreviousPoll => true,
+      ClosedPoll(closed) => closed.status == Closed && closed.id != res.activated.id,
+    } && (if target.status == Active {
+      res.revision == revision
+    } else {
+      res.revision == revision + 1 && res.revision > revision
+    }),
+    Fail(_) => target.status != Active && revision == Revision.max,
+  }
+= {
+  if target.status != Active && revision == Revision.max {
+    fail RevisionLimitExceeded
+  }
+  match current_active {
+    NoActivePoll => ActivateResult { activated: Poll { ..target, status: Active }, closed_previous: NoPreviousPoll, revision: revision + 1 },
+    ActivePoll(prev) => if prev.id == target.id {
+      ActivateResult { activated: target, closed_previous: NoPreviousPoll, revision: revision }
+    } else {
+      ActivateResult { activated: Poll { ..target, status: Active }, closed_previous: ClosedPoll(Poll { ..prev, status: Closed }), revision: revision + 1 }
+    },
+  }
+}
+
+@complete
+pub export fn close_poll(
+  poll: Poll,
+  revision: Revision,
+) -> PollUpdate
+  fails PollError
+  uses {}
+  ensures outcome == if poll.status != Active {
+    Ok(PollUpdate { poll: poll, revision: revision })
+  } else if revision == Revision.max {
+    Fail(RevisionLimitExceeded)
+  } else {
+    Ok(PollUpdate { poll: Poll { ..poll, status: Closed }, revision: revision + 1 })
+  }
+  ensures match outcome {
+    Ok(u) => u.poll.status != Active && u.poll.id == poll.id && (if poll.status == Active {
+      u.poll.status == Closed && u.revision == revision + 1 && u.revision > revision
+    } else {
+      u.poll.status == poll.status && u.revision == revision
+    }),
+    Fail(_) => poll.status == Active && revision == Revision.max,
+  }
+= {
+  if poll.status == Active && revision == Revision.max {
+    fail RevisionLimitExceeded
+  }
+  if poll.status != Active {
+    PollUpdate { poll: poll, revision: revision }
+  } else {
+    PollUpdate { poll: Poll { ..poll, status: Closed }, revision: revision + 1 }
+  }
+}
+
+@complete
+pub export fn edit_poll(
+  poll: Poll,
+  question: Text,
+  option_count: OptionCount,
+  revision: Revision,
+) -> PollUpdate
+  fails PollError
+  uses {}
+  ensures outcome == if poll.response_count > 0 {
+    Fail(PollHasResponses { poll_id: poll.id, response_count: poll.response_count })
+  } else if Text.is_empty(question) {
+    Fail(InvalidQuestion)
+  } else if poll.kind == WordCloud && option_count != 0 {
+    Fail(WordCloudHasOptions)
+  } else if poll.kind == MultipleChoice && option_count < 2 {
+    Fail(InvalidOptionCount { min: 2, max: 10 })
+  } else if revision == Revision.max {
+    Fail(RevisionLimitExceeded)
+  } else {
+    Ok(PollUpdate { poll: Poll { ..poll, question: question, option_count: option_count }, revision: revision + 1 })
+  }
+  ensures match outcome {
+    Ok(u) => poll.response_count == 0 && u.poll.id == poll.id && u.poll.presentation_id == poll.presentation_id && u.poll.kind == poll.kind && u.poll.status == poll.status && u.poll.response_count == 0 && u.poll.results_visibility == poll.results_visibility && u.revision == revision + 1 && u.revision > revision,
+    Fail(err) => if poll.response_count > 0 {
+      err == PollHasResponses { poll_id: poll.id, response_count: poll.response_count }
+    } else {
+      true
+    },
+  }
+= {
+  if poll.response_count > 0 {
+    fail PollHasResponses { poll_id: poll.id, response_count: poll.response_count }
+  }
+  if Text.is_empty(question) {
+    fail InvalidQuestion
+  }
+  if poll.kind == WordCloud && option_count != 0 {
+    fail WordCloudHasOptions
+  }
+  if poll.kind == MultipleChoice && option_count < 2 {
+    fail InvalidOptionCount { min: 2, max: 10 }
+  }
+  if revision == Revision.max {
+    fail RevisionLimitExceeded
+  }
+  PollUpdate { poll: Poll { ..poll, question: question, option_count: option_count }, revision: revision + 1 }
+}
+
+@complete
+pub export fn set_hidden_results(
+  poll: Poll,
+  hidden: Bool,
+  revision: Revision,
+) -> PollUpdate
+  fails PollError
+  uses {}
+  ensures outcome == if revision == Revision.max {
+    Fail(RevisionLimitExceeded)
+  } else {
+    Ok(
+      PollUpdate {
+        poll: Poll {
+          ..poll,
+          results_visibility: if hidden {
+            Hidden
+          } else {
+            Shown
+          },
+        },
+        revision: revision + 1,
+      },
+    )
+  }
+  ensures match outcome {
+    Ok(u) => u.poll.id == poll.id && u.revision == revision + 1 && u.revision > revision && (if hidden {
+      u.poll.results_visibility == Hidden
+    } else {
+      u.poll.results_visibility == Shown
+    }),
+    Fail(_) => revision == Revision.max,
+  }
+= {
+  if revision == Revision.max {
+    fail RevisionLimitExceeded
+  }
+  let next_vis: ResultsVisibility = if hidden {
+    Hidden
+  } else {
+    Shown
+  }
+  PollUpdate { poll: Poll { ..poll, results_visibility: next_vis }, revision: revision + 1 }
+}
+
+@complete
+pub export fn reveal_results(
+  poll: Poll,
+  revision: Revision,
+) -> PollUpdate
+  fails PollError
+  uses {}
+  ensures outcome == match poll.results_visibility {
+    Hidden => if revision == Revision.max {
+      Fail(RevisionLimitExceeded)
+    } else {
+      Ok(PollUpdate { poll: Poll { ..poll, results_visibility: Revealed }, revision: revision + 1 })
+    },
+    Shown => Ok(PollUpdate { poll: poll, revision: revision }),
+    Revealed => Ok(PollUpdate { poll: poll, revision: revision }),
+  }
+  ensures match outcome {
+    Ok(u) => u.poll.id == poll.id && u.poll.results_visibility != Hidden && match poll.results_visibility {
+      Hidden => u.poll.results_visibility == Revealed && u.revision == revision + 1 && u.revision > revision,
+      Shown => u.poll.results_visibility == Shown && u.revision == revision,
+      Revealed => u.poll.results_visibility == Revealed && u.revision == revision,
+    },
+    Fail(_) => poll.results_visibility == Hidden && revision == Revision.max,
+  }
+= {
+  if poll.results_visibility == Hidden && revision == Revision.max {
+    fail RevisionLimitExceeded
+  }
+  match poll.results_visibility {
+    Hidden => PollUpdate { poll: Poll { ..poll, results_visibility: Revealed }, revision: revision + 1 },
+    Shown => PollUpdate { poll: poll, revision: revision },
+    Revealed => PollUpdate { poll: poll, revision: revision },
+  }
+}
+
+@complete
+pub export fn project_results(
+  poll: Poll,
+  raw_counts: Array(OptionCountEntry),
+  revision: Revision,
+) -> ResultsProjection
+  uses {}
+  ensures outcome == match poll.results_visibility {
+    Hidden => Ok(ResultsProjection { poll_id: poll.id, status: poll.status, kind: poll.kind, hidden: true, vote_counts: Concealed, total_responses: poll.response_count, revision: revision }),
+    Shown => Ok(ResultsProjection { poll_id: poll.id, status: poll.status, kind: poll.kind, hidden: false, vote_counts: Visible(raw_counts), total_responses: poll.response_count, revision: revision }),
+    Revealed => Ok(ResultsProjection { poll_id: poll.id, status: poll.status, kind: poll.kind, hidden: false, vote_counts: Visible(raw_counts), total_responses: poll.response_count, revision: revision }),
+  }
+  ensures match outcome {
+    Ok(view) => if poll.results_visibility == Hidden {
+      view.hidden && match view.vote_counts {
+        Concealed => true,
+        Visible(_) => false,
+      }
+    } else {
+      !view.hidden && match view.vote_counts {
+        Concealed => false,
+        Visible(counts) => Array.len(counts) == Array.len(raw_counts),
+      }
+    },
+    Fail(_) => false,
+  }
+= {
+  match poll.results_visibility {
+    Hidden => ResultsProjection { poll_id: poll.id, status: poll.status, kind: poll.kind, hidden: true, vote_counts: Concealed, total_responses: poll.response_count, revision: revision },
+    Shown => ResultsProjection { poll_id: poll.id, status: poll.status, kind: poll.kind, hidden: false, vote_counts: Visible(raw_counts), total_responses: poll.response_count, revision: revision },
+    Revealed => ResultsProjection { poll_id: poll.id, status: poll.status, kind: poll.kind, hidden: false, vote_counts: Visible(raw_counts), total_responses: poll.response_count, revision: revision },
+  }
+}
+
+@complete
+pub export fn accept_response(
+  poll: Poll,
+  participant: ParticipantId,
+  revision: Revision,
+) -> PollUpdate
+  fails PollError
+  uses {}
+  ensures outcome == if poll.status != Active {
+    Fail(PollNotActive { poll_id: poll.id })
+  } else if poll.response_count == ResponseCount.max {
+    Fail(ResponseLimitExceeded { poll_id: poll.id })
+  } else if revision == Revision.max {
+    Fail(RevisionLimitExceeded)
+  } else {
+    Ok(PollUpdate { poll: Poll { ..poll, response_count: poll.response_count + 1 }, revision: revision + 1 })
+  }
+  ensures match outcome {
+    Ok(u) => poll.status == Active && u.poll.status == Active && u.poll.id == poll.id && u.poll.response_count == poll.response_count + 1 && u.revision == revision + 1 && u.revision > revision,
+    Fail(_) => poll.status != Active || poll.response_count == ResponseCount.max || revision == Revision.max,
+  }
+= {
+  let _who: ParticipantId = participant
+  if poll.status != Active {
+    fail PollNotActive { poll_id: poll.id }
+  }
+  if poll.response_count == ResponseCount.max {
+    fail ResponseLimitExceeded { poll_id: poll.id }
+  }
+  if revision == Revision.max {
+    fail RevisionLimitExceeded
+  }
+  PollUpdate { poll: Poll { ..poll, response_count: poll.response_count + 1 }, revision: revision + 1 }
+}
+
+@complete
+pub export fn clear_responses(
+  poll: Poll,
+  revision: Revision,
+) -> PollUpdate
+  fails PollError
+  uses {}
+  ensures outcome == if revision == Revision.max {
+    Fail(RevisionLimitExceeded)
+  } else {
+    Ok(PollUpdate { poll: Poll { ..poll, response_count: 0 }, revision: revision + 1 })
+  }
+  ensures match outcome {
+    Ok(u) => u.poll.id == poll.id && u.poll.response_count == 0 && u.poll.status == poll.status && u.poll.results_visibility == poll.results_visibility && u.revision == revision + 1 && u.revision > revision,
+    Fail(_) => revision == Revision.max,
+  }
+= {
+  if revision == Revision.max {
+    fail RevisionLimitExceeded
+  }
+  PollUpdate { poll: Poll { ..poll, response_count: 0 }, revision: revision + 1 }
+}
