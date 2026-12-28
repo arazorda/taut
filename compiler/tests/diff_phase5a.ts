@@ -1495,11 +1495,9 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         `§4 c157 last-param own-line comments escaped past ') ->':\n${c157Out}`,
       );
       check(c157Out.includes("k: fn(Int) -> Int,  -- callback"), `§4 c157 callback inline comment drifted:\n${c157Out}`);
-      const c157RPos = c157Out.indexOf("pub fn r182(");
-      const c157RClose = c157Out.indexOf(") ->", c157RPos);
       check(
-        c157Out.indexOf("-- retid") > c157RClose && c157Out.indexOf("-- lc") > c157RClose && c157Out.indexOf("-- ic") > c157RClose,
-        `§4 c157 idx:182 return-type comments lifted into params:\n${c157Out}`,
+        c157Out.includes("-- retid\n-- lc\n) -> fn(Int) -> Int fails E  -- ic\n"),
+        `§4 c157 idx:182 expected non-merged monotonic order:\n${c157Out}`,
       );
 
       const c157Dir = join(tmp, "c157_proj");
@@ -1986,6 +1984,153 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       } finally {
         c161Lsp.kill();
       }
+
+      // Commit 162: strict O(N) `ret_cmt_count` (no merge, no reversal, lone own-line `-- elements` inline, 16,384-element tuple < 30 ms)
+      const c162Src = [
+        `module C162Fmt`,
+        `level L1`,
+        `realm server`,
+        `pub error E = | Bad`,
+        `pub fn f_ord(`,
+        `  x: Int,`,
+        `) -> Array(`,
+        `  -- first`,
+        `  Int,`,
+        `  -- second`,
+        `) = []`,
+        `pub fn f_lone(`,
+        `  x: Int,`,
+        `) -> Array(`,
+        `  Int,`,
+        `  -- elements`,
+        `) = []`,
+        `pub fn f_lw(`,
+        `  x: Int,`,
+        `) -> Array(`,
+        `  -- el`,
+        `  Int,`,
+        `) -- whole`,
+        `= []`,
+        `pub fn f_tup(`,
+        `  x: Int,`,
+        `) -> (`,
+        `  Int, -- first_t`,
+        `  Int, -- second_t`,
+        `) = (x, x)`,
+        `pub fn f_dbl(`,
+        `  x: Int,`,
+        `) -> Array(`,
+        `  -- a`,
+        `  -- b`,
+        `  Int,`,
+        `) = []`,
+        `pub fn f_rd(`,
+        `  x: Int,`,
+        `) ->`,
+        `  -- ret_doc`,
+        `  Array(`,
+        `    Int, -- el_rd`,
+        `    -- note_rd`,
+        `  ) -- whole_rd`,
+        `= []`,
+        `pub fn f_nn(`,
+        `  x: Int,`,
+        `) -> Array(Array(`,
+        `  -- before_nn`,
+        `  Int,`,
+        `  -- note_nn`,
+        `)) -- whole_nn`,
+        `= []`,
+        `pub fn f_fn(`,
+        `  x: Int,`,
+        `) -> fn(`,
+        `  -- arg_doc`,
+        `  Int,`,
+        `  -- arg_end`,
+        `) -> Int = fn(y) => y`,
+        `pub fn f_ar(`,
+        `  x: Int,`,
+        `)`,
+        `  -- arrow_doc`,
+        `  -> Array(`,
+        `    Int, -- el_ar`,
+        `    -- end_doc`,
+        `  ) -- whole_ar`,
+        `= []`,
+        `pub opaque type MSingle = fn(Int) -> Array(`,
+        `  Int, -- elements_m`,
+        `)`,
+        `pub opaque type MOrd = fn(Int) -> Array(`,
+        `  Int, -- el_o`,
+        `  -- second note`,
+        `)`,
+        `pub opaque type MMrg = fn(Int) -> Array(`,
+        `  Int, -- el_m`,
+        `) -- mapper`,
+        `pub fn g(k: fn(a) -> a) -> fn(a) -> a -- identity`,
+        `  requires true`,
+        `  fails E`,
+        `= k`,
+        ``,
+      ].join("\n");
+      const c162f1 = runBin(bin, ["fmt"], { input: c162Src });
+      const c162f2 = runBin(bin, ["fmt"], { input: c162f1.stdout });
+      check(c162f1.status === 0 && c162f2.status === 0 && c162f1.stdout === c162f2.stdout, `§4 c162 fmt failed or not idempotent:\n${c162f1.stderr}\n${c162f1.stdout}`);
+      const c162Out = c162f1.stdout;
+      check(
+        c162Out.includes("  x: Int,\n-- first\n-- second\n) -> Array(Int)\n") &&
+          c162Out.includes("  x: Int,\n) -> Array(Int)  -- elements\n") &&
+          c162Out.includes("  x: Int,\n-- el\n) -> Array(Int)  -- whole\n") &&
+          c162Out.includes("  x: Int,\n-- first_t\n-- second_t\n) -> (Int, Int)\n") &&
+          c162Out.includes("  x: Int,\n-- a\n-- b\n) -> Array(Int)\n") &&
+          c162Out.includes("  x: Int,\n-- ret_doc\n-- el_rd\n-- note_rd\n) -> Array(Int)  -- whole_rd\n") &&
+          c162Out.includes("  x: Int,\n-- before_nn\n-- note_nn\n) -> Array(Array(Int))  -- whole_nn\n") &&
+          c162Out.includes("  x: Int,\n-- arg_doc\n-- arg_end\n) -> fn(Int) -> Int\n") &&
+          c162Out.includes("  x: Int,\n-- arrow_doc\n-- el_ar\n-- end_doc\n) -> Array(Int)  -- whole_ar\n") &&
+          c162Out.includes("pub opaque type MSingle = fn(Int) -> Array(Int)  -- elements_m\n") &&
+          c162Out.includes("-- el_o\n-- second note\npub opaque type MOrd = fn(Int) -> Array(Int)\n") &&
+          c162Out.includes("-- el_m\npub opaque type MMrg = fn(Int) -> Array(Int)  -- mapper\n") &&
+          c162Out.includes("-> (fn(a) -> a)  -- identity\n"),
+        `§4 c162 ret_cmt_count formatting drifted:\n${c162Out}`,
+      );
+
+      const c162Dir = join(tmp, "c162_proj");
+      writeProjFile(c162Dir, "src/C162Fmt.tt", c162Src);
+      const c162Pre = runBin(bin, ["check", c162Dir]);
+      check(c162Pre.status === 0, `§4 c162 pre-fmt tautc check failed:\n${c162Pre.stderr}\n${c162Pre.stdout}`);
+      check(runBin(bin, ["fmt", "--write", join(c162Dir, "src/C162Fmt.tt")]).status === 0, `§4 c162 fmt --write failed`);
+      const c162Post = runBin(bin, ["check", c162Dir]);
+      check(c162Post.status === 0, `§4 c162 post-fmt tautc check failed:\n${c162Post.stderr}\n${c162Post.stdout}`);
+      check(runBin(bin, ["fmt", "--check", join(c162Dir, "src/C162Fmt.tt")]).status === 0, `§4 c162 fmt --check after write must pass`);
+
+      const c162LspDir = join(tmp, "c162_lsp");
+      writeProjFile(c162LspDir, "src/C162Fmt.tt", c162Src);
+      const c162Lsp = new LspClient(bin, ["--stdio"]);
+      try {
+        await c162Lsp.request("initialize", { processId: process.pid, rootUri: pathToFileURL(c162LspDir).href, capabilities: {} });
+        c162Lsp.notify("initialized", {});
+        const c162Uri = pathToFileURL(join(c162LspDir, "src/C162Fmt.tt")).href;
+        c162Lsp.notify("textDocument/didOpen", { textDocument: { uri: c162Uri, languageId: "taut", version: 1, text: c162Src } });
+        await c162Lsp.waitForNotification("textDocument/publishDiagnostics");
+        const c162FmtResp = await c162Lsp.request("textDocument/formatting", {
+          textDocument: { uri: c162Uri },
+          options: { tabSize: 2, insertSpaces: true },
+        });
+        check(Array.isArray(c162FmtResp.result) && c162FmtResp.result[0]?.newText === c162Out, `§4 c162 LSP formatting diverged from CLI fmt`);
+        await c162Lsp.request("shutdown", null);
+        c162Lsp.notify("exit", null);
+        await c162Lsp.waitForExit();
+      } finally {
+        c162Lsp.kill();
+      }
+
+      // O(N) perf check: 16,384-element commented tuple must format in < 30 ms! (use single-line? multiline 16384 items)
+      const tupItems = Array.from({ length: 16384 }, (_, i) => `  ${i}, -- c${i}`).join("\n");
+      const bigTupSrc = `module BigTup\nlevel L1\nrealm shared\npub fn t() -> Int = {\n  let x = (\n${tupItems}\n  )\n  0\n}\n`;
+      const tb0 = performance.now();
+      const bigTupRes = runBin(bin, ["fmt"], { input: bigTupSrc });
+      const bigTupMs = performance.now() - tb0;
+      check(bigTupRes.status === 0 && bigTupMs < 30, `§4 c162 16,384-elem commented tuple took ${bigTupMs.toFixed(1)} ms (status=${bigTupRes.status})`);
 
       console.log(`  [§4] tautc init (3 templates), taut.toml defaults/overrides, fmt & --version: OK`);
     }

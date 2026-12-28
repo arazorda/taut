@@ -1948,52 +1948,6 @@ fn is_unspecified_clause(toks: Vec<Token>, src: view str, i: u64, lo: u64, hi: u
         && toks[i + 1u64].kind == TokenKind.Ident
 }
 
-fn is_tok_in_sig_ret_type(fmt_toks: Vec<Token>, t_idx: u64) -> bool {
-    if t_idx >= fmt_toks.len() {
-        return false
-    }
-    let ln: u32 = fmt_toks[t_idx].line
-    let ls: u64 = t_idx
-    while ls > 0u64 && fmt_toks[ls - 1u64].line == ln {
-        ls = ls - 1u64
-    }
-    if fmt_toks[ls].kind == TokenKind.KwLet
-        || (fmt_toks[ls].kind == TokenKind.KwPub && ls + 1u64 < fmt_toks.len() && fmt_toks[ls + 1u64].kind == TokenKind.KwLet) {
-        return false
-    }
-    let d: i32 = 0i32
-    let saw_arrow: bool = false
-    let k: u64 = ls
-    while k < t_idx {
-        let kk: TokenKind = fmt_toks[k].kind
-        if kk == TokenKind.Eq || kk == TokenKind.FatArrow {
-            saw_arrow = false
-        } else if kk == TokenKind.LParen {
-            d = d + 1i32
-        } else if kk == TokenKind.RParen {
-            if d > 0i32 { d = d - 1i32 }
-        } else if kk == TokenKind.Arrow && d == 0i32 {
-            saw_arrow = true
-        }
-        k = k + 1u64
-    }
-    saw_arrow
-}
-
-fn tok_is_after_substr_on_line(formatted: view str, tok_start: u64, needle: view str) -> bool {
-    let b: [u8] = formatted
-    let ls: u64 = tok_start
-    while ls > 0u64 && b[ls - 1u64] != 10u8 {
-        ls = ls - 1u64
-    }
-    if tok_start <= ls {
-        return false
-    }
-    let seg: view str = formatted[ls..tok_start]
-    let pos_opt: Option<u64> = try { Option.Some(seg.find(needle)?) } catch { std.NotFound { .. } => Option.None }
-    !(pos_opt is .None)
-}
-
 fn has_top_level_contract(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> bool {
     let body_lo: u64 = skip_leading_attrs(toks, lo, hi)
     let is_for: bool = is_foreign_decl(toks, lo, hi)
@@ -2666,11 +2620,50 @@ pub fn format_source(src: view str) -> str fails { SyntaxDiag } {
                 di = di + 1u64
             }
 
-            let has_cmt_on_fmt_tok: Vec<bool> = Vec.with_capacity(fmt_toks.len())
-            let hct0: u64 = 0u64
-            while hct0 < fmt_toks.len() {
-                has_cmt_on_fmt_tok.push(false)
-                hct0 = hct0 + 1u64
+            // Single O(N) forward pass over `fmt_toks` for signature return-type & `) ->` positions.
+            let in_sig_ret_tok: Vec<bool> = Vec.with_capacity(fmt_toks.len())
+            let after_rparen_on_arrow_line: Vec<bool> = Vec.with_capacity(fmt_toks.len())
+            let ln_cur: u32 = 0u32
+            let ln_is_let: bool = false
+            let ln_is_rparen_arrow: bool = false
+            let ln_seen_rparen: bool = false
+            let ln_p_depth: i32 = 0i32
+            let ln_saw_arrow: bool = false
+            let ft_i: u64 = 0u64
+            while ft_i < fmt_toks.len() {
+                let tk: Token = fmt_toks[ft_i]
+                if tk.line != ln_cur {
+                    ln_cur = tk.line
+                    let t_line: u64 = if tk.line > 0u32 { (tk.line - 1u32).to_u64() } else { 0u64 }
+                    ln_is_let = tk.kind == TokenKind.KwLet
+                        || (tk.kind == TokenKind.KwPub && ft_i + 1u64 < fmt_toks.len() && fmt_toks[ft_i + 1u64].kind == TokenKind.KwLet)
+                    ln_is_rparen_arrow = t_line < n_lines && trim_ws_slice(fmt_lines[t_line]).starts_with(") ->")
+                    ln_seen_rparen = false
+                    ln_p_depth = 0i32
+                    ln_saw_arrow = false
+                }
+                in_sig_ret_tok.push(!ln_is_let && ln_saw_arrow)
+                after_rparen_on_arrow_line.push(ln_is_rparen_arrow && ln_seen_rparen)
+                let kk: TokenKind = tk.kind
+                if kk == TokenKind.Eq || kk == TokenKind.FatArrow {
+                    ln_saw_arrow = false
+                } else if kk == TokenKind.LParen {
+                    ln_p_depth = ln_p_depth + 1i32
+                } else if kk == TokenKind.RParen {
+                    ln_seen_rparen = true
+                    if ln_p_depth > 0i32 { ln_p_depth = ln_p_depth - 1i32 }
+                } else if kk == TokenKind.Arrow && ln_p_depth == 0i32 {
+                    ln_saw_arrow = true
+                }
+                ft_i = ft_i + 1u64
+            }
+
+            // Single O(N) pass counting comments targeting return-type / `) ->` positions per formatted line.
+            let ret_cmt_count: Vec<u32> = Vec.with_capacity(n_lines)
+            let rc0: u64 = 0u64
+            while rc0 < n_lines {
+                ret_cmt_count.push(0u32)
+                rc0 = rc0 + 1u64
             }
             let ci_m: u64 = 0u64
             while ci_m < comments.len() {
@@ -2678,7 +2671,15 @@ pub fn format_source(src: view str) -> str fails { SyntaxDiag } {
                 let a_si_m: u64 = if rc_m.is_inline { rc_m.prev_sig } else { rc_m.next_sig }
                 let fi_m: u64 = if a_si_m != NO_SIG && a_si_m < src_toks.len() { src_to_fmt[a_si_m] } else { NO_SIG }
                 if fi_m != NO_SIG && fi_m < fmt_toks.len() {
-                    has_cmt_on_fmt_tok[fi_m] = true
+                    let tok_m: Token = fmt_toks[fi_m]
+                    let al_m: u64 = if !rc_m.is_inline {
+                        if tok_m.line > 0u32 { (tok_m.line - 1u32).to_u64() } else { 0u64 }
+                    } else {
+                        if tok_m.end_line > 0u32 { (tok_m.end_line - 1u32).to_u64() } else { 0u64 }
+                    }
+                    if al_m < n_lines && (after_rparen_on_arrow_line[fi_m] || in_sig_ret_tok[fi_m]) {
+                        ret_cmt_count[al_m] = ret_cmt_count[al_m] + 1u32
+                    }
                 }
                 ci_m = ci_m + 1u64
             }
@@ -2695,9 +2696,7 @@ pub fn format_source(src: view str) -> str fails { SyntaxDiag } {
                     if !rc.is_inline {
                         let tl: u64 = if tok.line > 0u32 { (tok.line - 1u32).to_u64() } else { 0u64 }
                         if tl < n_lines {
-                            if trim_ws_slice(fmt_lines[tl]).starts_with(") ->")
-                                && tok_is_after_substr_on_line(formatted, tok.start.to_u64(), ")")
-                                && tok.kind != TokenKind.RParen {
+                            if after_rparen_on_arrow_line[fi] && ret_cmt_count[tl] == 1u32 {
                                 inline_by_line[tl].push(rc.text.clone())
                             } else {
                                 lead_by_line[tl].push(rc.text.clone())
@@ -2711,29 +2710,15 @@ pub fn format_source(src: view str) -> str fails { SyntaxDiag } {
                             && fmt_toks[fi + 1u64].line > 0u32
                             && (fmt_toks[fi + 1u64].line - 1u32).to_u64() == al
                         let only_added_rparen: bool = next_same_line
+                            && al < n_lines
+                            && ret_cmt_count[al] == 1u32
                             && fmt_toks[fi + 1u64].kind == TokenKind.RParen
-                            && !has_cmt_on_fmt_tok[fi + 1u64]
                             && ((fi + 2u64) >= fmt_toks.len()
                                 || fmt_toks[fi + 2u64].line == 0u32
                                 || (fmt_toks[fi + 2u64].line - 1u32).to_u64() != al)
-                            && is_tok_in_sig_ret_type(fmt_toks, fi)
+                            && in_sig_ret_tok[fi]
                         if al < n_lines {
-                            let next_same_line_has_rparen_cmt: bool = false
-                            if next_same_line {
-                                let nf: u64 = fi + 1u64
-                                while nf < fmt_toks.len()
-                                    && fmt_toks[nf].line > 0u32
-                                    && (fmt_toks[nf].line - 1u32).to_u64() == al {
-                                    if fmt_toks[nf].kind == TokenKind.RParen && has_cmt_on_fmt_tok[nf] {
-                                        next_same_line_has_rparen_cmt = true
-                                        break
-                                    }
-                                    nf = nf + 1u64
-                                }
-                            }
-                            let is_ret_arrow_line: bool = !next_same_line_has_rparen_cmt
-                                && trim_ws_slice(fmt_lines[al]).starts_with(") ->")
-                                && tok_is_after_substr_on_line(formatted, tok.start.to_u64(), ")")
+                            let is_ret_arrow_line: bool = after_rparen_on_arrow_line[fi] && ret_cmt_count[al] == 1u32
                             if line_is_ml_str(fmt_lines[al]) || tok.kind == TokenKind.MultilineStringLit {
                                 if (al + 1u64) < n_lines && trim_ws_slice(fmt_lines[al + 1u64]) == "," {
                                     inline_by_line[al + 1u64].push(rc.text.clone())
