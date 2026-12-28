@@ -278,7 +278,7 @@ fn fmt_type(mut f: Fmt, ast: Ast, ty_id: u32) {
                 i = i + 1u32
             }
             fmt_str(mut f, ") -> ")
-            fmt_type(mut f, ast, ret)
+            fmt_ret_type(mut f, ast, ret, fails.len > 0u32 || uses.len > 0u32)
             if fails.len > 0u32 {
                 fmt_str(mut f, " fails ")
                 if fails.len == 1u32 {
@@ -1245,7 +1245,7 @@ fn fmt_decl(mut f: Fmt, ast: Ast, d: TopDecl) {
             fmt_ident(mut f, ast, x.name)
             fmt_fn_params(mut f, ast, x.params)
             if x.ret_type != NO_ID {
-                let wrap_ret: bool = x.fails_set || x.fails.len > 0u32 || x.has_uses
+                let wrap_ret: bool = x.where_bounds.len == 0u32 && (x.fails_set || x.fails.len > 0u32 || x.has_uses)
                 fmt_str(mut f, " -> ")
                 fmt_ret_type(mut f, ast, x.ret_type, wrap_ret)
             }
@@ -1912,10 +1912,6 @@ fn split_machine_blocks(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> Ve
     out
 }
 
-fn is_empty_braced_clause(toks: Vec<Token>, i: u64, hi: u64) -> bool {
-    i + 2u64 < hi && toks[i + 1u64].kind == TokenKind.LBrace && toks[i + 2u64].kind == TokenKind.RBrace
-}
-
 fn is_foreign_decl(toks: Vec<Token>, lo: u64, hi: u64) -> bool {
     let i: u64 = skip_leading_attrs(toks, lo, hi)
     while i < hi && toks[i].kind == TokenKind.KwPub { i = i + 1u64 }
@@ -1933,12 +1929,6 @@ fn is_foreign_arg_clause_kw(w: view str) -> bool {
         || w == "encode" || w == "decode" || w == "timeout"
 }
 
-fn is_prev_foreign_arg_clause(toks: Vec<Token>, src: view str, i: u64, body_lo: u64) -> bool {
-    i > body_lo
-        && toks[i - 1u64].kind == TokenKind.Ident
-        && is_foreign_arg_clause_kw(tok_text(toks[i - 1u64], src))
-}
-
 fn has_top_level_contract(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> bool {
     let body_lo: u64 = skip_leading_attrs(toks, lo, hi)
     let is_for: bool = is_foreign_decl(toks, lo, hi)
@@ -1947,21 +1937,26 @@ fn has_top_level_contract(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> 
     let k_depth: i32 = 0i32
     let seen_arrow: bool = false
     let in_fn_ty: bool = false
+    let skip_foreign_arg: bool = false
     let i: u64 = body_lo
     while i < hi {
         let tk: Token = toks[i]
         if p_depth == 0i32 && b_depth == 0i32 && k_depth == 0i32 {
             if tk.kind == TokenKind.Arrow {
                 seen_arrow = true
+                skip_foreign_arg = false
             } else if tk.kind == TokenKind.KwFn && i > body_lo
                 && (toks[i - 1u64].kind == TokenKind.Arrow || toks[i - 1u64].kind == TokenKind.Colon) {
                 in_fn_ty = true
+                skip_foreign_arg = false
             } else {
                 match tk.kind {
                     TokenKind.KwWhere => {
                         in_fn_ty = false
+                        skip_foreign_arg = false
                     },
                     TokenKind.KwUses | TokenKind.KwFails => {
+                        skip_foreign_arg = false
                         if !in_fn_ty {
                             return true
                         }
@@ -1969,18 +1964,26 @@ fn has_top_level_contract(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> 
                     TokenKind.KwRequires | TokenKind.KwEnsures
                     | TokenKind.KwDecreases | TokenKind.KwInvariant => return true,
                     TokenKind.Ident => {
-                        if is_for && seen_arrow && i > body_lo
+                        let w: view str = tok_text(tk, src)
+                        if skip_foreign_arg {
+                            skip_foreign_arg = false
+                        } else if !is_for && seen_arrow && w == "unspecified" {
+                            return true
+                        } else if is_for && seen_arrow && i > body_lo
                             && toks[i - 1u64].kind != TokenKind.Arrow
                             && toks[i - 1u64].kind != TokenKind.Dot
-                            && !is_prev_foreign_arg_clause(toks, src, i, body_lo)
-                            && is_foreign_clause_kw(tok_text(tk, src)) {
+                            && is_foreign_clause_kw(w) {
                             return true
                         }
                     },
                     TokenKind.Eq => return false,
-                    _ => {},
+                    _ => {
+                        skip_foreign_arg = false
+                    },
                 }
             }
+        } else {
+            skip_foreign_arg = false
         }
         match tk.kind {
             TokenKind.LParen => { p_depth = p_depth + 1i32 },
@@ -2005,6 +2008,7 @@ fn split_contract_blocks(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> V
     let k_depth: i32 = 0i32
     let seen_arrow: bool = false
     let in_fn_ty: bool = false
+    let skip_foreign_arg: bool = false
     let cur_lo: u64 = lo
     let cur_key: str = "c:0:0"
     let c_req: u32 = 0u32
@@ -2013,6 +2017,7 @@ fn split_contract_blocks(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> V
     let c_fai: u32 = 0u32
     let c_dec: u32 = 0u32
     let c_inv: u32 = 0u32
+    let c_uns: u32 = 0u32
 
     let i: u64 = body_lo
     while i < hi {
@@ -2022,31 +2027,38 @@ fn split_contract_blocks(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> V
             let is_body_eq: bool = false
             if tk.kind == TokenKind.Arrow {
                 seen_arrow = true
+                skip_foreign_arg = false
             } else if tk.kind == TokenKind.KwFn && i > body_lo
                 && (toks[i - 1u64].kind == TokenKind.Arrow || toks[i - 1u64].kind == TokenKind.Colon) {
                 in_fn_ty = true
+                skip_foreign_arg = false
             } else {
                 match tk.kind {
                     TokenKind.KwWhere => {
                         in_fn_ty = false
+                        skip_foreign_arg = false
                     },
                     TokenKind.KwRequires => {
                         in_fn_ty = false
+                        skip_foreign_arg = false
                         new_key = "c:1:${c_req}"
                         c_req = c_req + 1u32
                     },
                     TokenKind.KwEnsures => {
                         in_fn_ty = false
+                        skip_foreign_arg = false
                         new_key = "c:2:${c_ens}"
                         c_ens = c_ens + 1u32
                     },
                     TokenKind.KwUses => {
+                        skip_foreign_arg = false
                         if !in_fn_ty {
                             new_key = "c:3:${c_use}"
                             c_use = c_use + 1u32
                         }
                     },
                     TokenKind.KwFails => {
+                        skip_foreign_arg = false
                         if !in_fn_ty {
                             new_key = "c:4:${c_fai}"
                             c_fai = c_fai + 1u32
@@ -2054,31 +2066,42 @@ fn split_contract_blocks(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> V
                     },
                     TokenKind.KwDecreases => {
                         in_fn_ty = false
+                        skip_foreign_arg = false
                         new_key = "c:5:${c_dec}"
                         c_dec = c_dec + 1u32
                     },
                     TokenKind.KwInvariant => {
                         in_fn_ty = false
+                        skip_foreign_arg = false
                         new_key = "c:6:${c_inv}"
                         c_inv = c_inv + 1u32
                     },
                     TokenKind.Ident => {
-                        if is_for && seen_arrow && i > body_lo
+                        let w: view str = tok_text(tk, src)
+                        if skip_foreign_arg {
+                            skip_foreign_arg = false
+                        } else if !is_for && seen_arrow && w == "unspecified" {
+                            in_fn_ty = false
+                            new_key = "c:8:${c_uns}"
+                            c_uns = c_uns + 1u32
+                        } else if is_for && seen_arrow && i > body_lo
                             && toks[i - 1u64].kind != TokenKind.Arrow
                             && toks[i - 1u64].kind != TokenKind.Dot
-                            && !is_prev_foreign_arg_clause(toks, src, i, body_lo) {
-                            let w: view str = tok_text(tk, src)
-                            if is_foreign_clause_kw(w) {
-                                new_key = "fc:${w}"
-                            }
+                            && is_foreign_clause_kw(w) {
+                            in_fn_ty = false
+                            new_key = "fc:${w}"
+                            skip_foreign_arg = is_foreign_arg_clause_kw(w)
                         }
                     },
                     TokenKind.Eq => {
                         in_fn_ty = false
+                        skip_foreign_arg = false
                         new_key = "c:7:0"
                         is_body_eq = true
                     },
-                    _ => {},
+                    _ => {
+                        skip_foreign_arg = false
+                    },
                 }
             }
             if !new_key.is_empty() {
@@ -2092,6 +2115,8 @@ fn split_contract_blocks(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> V
                     return out
                 }
             }
+        } else {
+            skip_foreign_arg = false
         }
         match tk.kind {
             TokenKind.LParen => { p_depth = p_depth + 1i32 },
@@ -2479,7 +2504,11 @@ pub fn format_source(src: view str) -> str fails { SyntaxDiag } {
                     if !rc.is_inline {
                         let tl: u64 = if tok.line > 0u32 { (tok.line - 1u32).to_u64() } else { 0u64 }
                         if tl < n_lines {
-                            lead_by_line[tl].push(rc.text.clone())
+                            if trim_ws_slice(fmt_lines[tl]).starts_with(") ->") {
+                                inline_by_line[tl].push(rc.text.clone())
+                            } else {
+                                lead_by_line[tl].push(rc.text.clone())
+                            }
                             placed = true
                         }
                     } else {
@@ -2488,14 +2517,20 @@ pub fn format_source(src: view str) -> str fails { SyntaxDiag } {
                         let next_same_line: bool = (fi + 1u64) < fmt_toks.len()
                             && fmt_toks[fi + 1u64].line > 0u32
                             && (fmt_toks[fi + 1u64].line - 1u32).to_u64() == al
+                        let only_added_rparen: bool = next_same_line
+                            && fmt_toks[fi + 1u64].kind == TokenKind.RParen
+                            && ((fi + 2u64) >= fmt_toks.len()
+                                || fmt_toks[fi + 2u64].line == 0u32
+                                || (fmt_toks[fi + 2u64].line - 1u32).to_u64() != al)
                         if al < n_lines {
+                            let is_ret_arrow_line: bool = trim_ws_slice(fmt_lines[al]).starts_with(") ->")
                             if line_is_ml_str(fmt_lines[al]) || tok.kind == TokenKind.MultilineStringLit {
                                 if (al + 1u64) < n_lines && trim_ws_slice(fmt_lines[al + 1u64]) == "," {
                                     inline_by_line[al + 1u64].push(rc.text.clone())
                                 } else {
                                     lead_by_line[start_l].push(rc.text.clone())
                                 }
-                            } else if next_same_line {
+                            } else if next_same_line && !only_added_rparen && !is_ret_arrow_line {
                                 lead_by_line[al].push(rc.text.clone())
                             } else {
                                 inline_by_line[al].push(rc.text.clone())

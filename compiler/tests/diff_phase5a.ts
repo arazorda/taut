@@ -1323,6 +1323,122 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         c155Lsp.kill();
       }
 
+      // Commit 156: nested `FnTy` parens, foreign-clause & contextual `unspecified` `in_fn_ty` reset, stateful `skip_foreign_arg`, return-type inline comments (CLI + LSP + `tautc check`)
+      const c156Src = [
+        `module C156Fmt`,
+        `level L1`,
+        `realm server`,
+        `pub cap Async in realm server`,
+        `pub cap Db in realm server`,
+        `pub error E = | Bad`,
+        `pub fn nf() -> (fn(Int) -> (fn(Int) -> Int uses { Async }) fails E) uses {} = fn(x) => fn(y) => y`,
+        `pub fn mk(k: fn(Int) -> (fn(Int) -> Int) uses { Db }) -> (fn(Int) -> Int) uses { Db } = k(1)`,
+        `pub fn rfw(k: fn(a) -> a) -> fn(a) -> a -- identity_w`,
+        `  where a: Eq`,
+        `  uses {}`,
+        `= k`,
+        `pub fn rfp(k: fn(a) -> a) -> fn(a) -> a -- identity_p`,
+        `  requires true`,
+        `  fails E`,
+        `= k`,
+        ``,
+      ].join("\n");
+      const c156EdgeSrc = [
+        `module C156Edge`,
+        `level L1`,
+        `realm server`,
+        `pub cap Db in realm server`,
+        `pub error E = | Bad`,
+        `pub foreign fn Ext.mk(n: Int) -> fn(Int) -> Int`,
+        `  via "mk" -- via cmt`,
+        `  fails E -- fail cmt`,
+        `  uses { Db } -- uses cmt`,
+        `pub foreign fn Ext.f() -> fn(Int) -> Int`,
+        `  timeout 5_s -- timeout`,
+        `  fails E -- failure`,
+        `pub foreign fn Ext.fetch(url: Text) -> Int`,
+        `  -- cancel mode`,
+        `  cancel timeout`,
+        `  -- fail mode`,
+        `  fails E`,
+        `  -- deadline`,
+        `  timeout 5_s`,
+        `  -- via mode`,
+        `  via "fetch"`,
+        `  -- trust mode`,
+        `  trusted true`,
+        `pub fn unspec(x: a, n: Int) -> fn(Int) -> Int uses { Db }`,
+        `  unspecified extra -- sep_c`,
+        `  uses {} -- decl_u`,
+        `= fn(y) => y`,
+        ``,
+      ].join("\n");
+      const c156f1 = runBin(bin, ["fmt"], { input: c156Src });
+      const c156f2 = runBin(bin, ["fmt"], { input: c156f1.stdout });
+      check(c156f1.status === 0 && c156f2.status === 0 && c156f1.stdout === c156f2.stdout, `§4 c156 fmt failed or not idempotent:\n${c156f1.stderr}\n${c156f1.stdout}`);
+      const c156Out = c156f1.stdout;
+      check(c156Out.includes("-> (fn(Int) -> (fn(Int) -> Int uses { Async }) fails E)"), `§4 c156 nested FnTy parens dropped:\n${c156Out}`);
+      check(c156Out.includes("k: fn(Int) -> (fn(Int) -> Int) uses { Db }"), `§4 c156 param nested FnTy parens dropped:\n${c156Out}`);
+      check(c156Out.includes("-> fn(a) -> a  -- identity_w"), `§4 c156 return-type comment w/ where drifted:\n${c156Out}`);
+      check(c156Out.includes("-> (fn(a) -> a)  -- identity_p"), `§4 c156 return-type comment w/o where drifted:\n${c156Out}`);
+
+      const c156Dir = join(tmp, "c156_proj");
+      writeProjFile(c156Dir, "src/C156Fmt.tt", c156Src);
+      const c156Pre = runBin(bin, ["check", c156Dir]);
+      check(c156Pre.status === 0, `§4 c156 pre-fmt tautc check failed:\n${c156Pre.stderr}\n${c156Pre.stdout}`);
+      const c156W = runBin(bin, ["fmt", "--write", join(c156Dir, "src/C156Fmt.tt")]);
+      check(c156W.status === 0, `§4 c156 fmt --write failed:\n${c156W.stderr}`);
+      const c156Post = runBin(bin, ["check", c156Dir]);
+      check(c156Post.status === 0, `§4 c156 post-fmt tautc check failed:\n${c156Post.stderr}\n${c156Post.stdout}`);
+      check(runBin(bin, ["fmt", "--check", join(c156Dir, "src/C156Fmt.tt")]).status === 0, `§4 c156 fmt --check after write must pass`);
+
+      const c156e1 = runBin(bin, ["fmt"], { input: c156EdgeSrc });
+      const c156e2 = runBin(bin, ["fmt"], { input: c156e1.stdout });
+      check(c156e1.status === 0 && c156e2.status === 0 && c156e1.stdout === c156e2.stdout, `§4 c156 edge fmt failed or not idempotent:\n${c156e1.stderr}\n${c156e1.stdout}`);
+      const c156EOut = c156e1.stdout;
+      check(c156EOut.includes('via "mk"  -- via cmt') && c156EOut.includes("fails E  -- fail cmt") && c156EOut.includes("uses { Db }  -- uses cmt"), `§4 c156 Ext.mk comments drifted:\n${c156EOut}`);
+      check(c156EOut.includes("timeout 5_s  -- timeout") && c156EOut.includes("fails E  -- failure"), `§4 c156 Ext.f comments drifted:\n${c156EOut}`);
+      check(
+        c156EOut.includes("-- cancel mode\n  cancel timeout") &&
+          c156EOut.includes("-- fail mode\n  fails E") &&
+          c156EOut.includes("-- deadline\n  timeout 5_s") &&
+          c156EOut.includes('-- via mode\n  via "fetch"') &&
+          c156EOut.includes("-- trust mode\n  trusted true"),
+        `§4 c156 cancel timeout stateful skip comments drifted:\n${c156EOut}`,
+      );
+      check(c156EOut.includes("unspecified extra  -- sep_c") && c156EOut.includes("uses {}  -- decl_u"), `§4 c156 contextual unspecified comments drifted:\n${c156EOut}`);
+
+      // Verify LSP formatting matches CLI fmt byte-for-byte on both Commit 156 fixtures
+      const c156LspDir = join(tmp, "c156_lsp");
+      writeProjFile(c156LspDir, "src/C156Fmt.tt", c156Src);
+      writeProjFile(c156LspDir, "src/C156Edge.tt", c156EdgeSrc);
+      const c156Lsp = new LspClient(bin, ["--stdio"]);
+      try {
+        await c156Lsp.request("initialize", { processId: process.pid, rootUri: pathToFileURL(c156LspDir).href, capabilities: {} });
+        c156Lsp.notify("initialized", {});
+        const c156Uri = pathToFileURL(join(c156LspDir, "src/C156Fmt.tt")).href;
+        c156Lsp.notify("textDocument/didOpen", { textDocument: { uri: c156Uri, languageId: "taut", version: 1, text: c156Src } });
+        await c156Lsp.waitForNotification("textDocument/publishDiagnostics");
+        const c156FmtResp = await c156Lsp.request("textDocument/formatting", {
+          textDocument: { uri: c156Uri },
+          options: { tabSize: 2, insertSpaces: true },
+        });
+        check(Array.isArray(c156FmtResp.result) && c156FmtResp.result[0]?.newText === c156Out, `§4 c156 LSP formatting diverged from CLI fmt on C156Fmt`);
+        const c156EUi = pathToFileURL(join(c156LspDir, "src/C156Edge.tt")).href;
+        c156Lsp.notify("textDocument/didOpen", { textDocument: { uri: c156EUi, languageId: "taut", version: 1, text: c156EdgeSrc } });
+        await c156Lsp.waitForNotification("textDocument/publishDiagnostics");
+        const c156EResp = await c156Lsp.request("textDocument/formatting", {
+          textDocument: { uri: c156EUi },
+          options: { tabSize: 2, insertSpaces: true },
+        });
+        check(Array.isArray(c156EResp.result) && c156EResp.result[0]?.newText === c156EOut, `§4 c156 LSP formatting diverged from CLI fmt on C156Edge`);
+        await c156Lsp.request("shutdown", null);
+        c156Lsp.notify("exit", null);
+        await c156Lsp.waitForExit();
+      } finally {
+        c156Lsp.kill();
+      }
+
       console.log(`  [§4] tautc init (3 templates), taut.toml defaults/overrides, fmt & --version: OK`);
     }
 
