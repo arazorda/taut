@@ -453,9 +453,18 @@ fn has_inline_event_handler(lower: view str) -> bool {
     false
 }
 
-/// Closed compiler validator for string literals passed to the 5 typed sinks.
+/// Closed compiler validator for string literals passed to typed sinks.
 /// Returns `Some(error_message)` on rejection, `.None` when valid.
 pub fn validate_sink_literal(sink_name: view str, lit: view str) -> Option<str> {
+    if sink_name == "Sql.read" {
+        return validate_sql_read_fragment(lit)
+    }
+    if sink_name == "Sql.read_query" {
+        return validate_sql_read_query(lit)
+    }
+    if sink_name == "Sql.write" {
+        return validate_sql_write_literal(lit)
+    }
     if sink_name == "Sql.query" {
         if lit.trim().is_empty() {
             return .Some("Sql.query requires a non-empty SQL literal")
@@ -576,4 +585,599 @@ pub fn validate_sink_literal(sink_name: view str, lit: view str) -> Option<str> 
         return .None
     }
     .None
+}
+
+// ============================================================================
+// Phase 6F (§P5): Strict Lexically Balanced `Sql.read` / `Sql.write` Validator
+// ============================================================================
+
+fn is_sql_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 || b == 11u8
+}
+
+fn is_sql_ident_start(b: u8) -> bool {
+    is_ascii_alpha(b) || b == 95u8 || b >= 128u8
+}
+
+fn is_sql_ident_cont(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b >= 128u8
+}
+
+fn is_banned_sql_read_keyword(lower: view str) -> bool {
+    lower == "insert"
+        || lower == "update"
+        || lower == "delete"
+        || lower == "replace"
+        || lower == "create"
+        || lower == "drop"
+        || lower == "alter"
+        || lower == "pragma"
+        || lower == "attach"
+        || lower == "detach"
+        || lower == "vacuum"
+        || lower == "reindex"
+        || lower == "begin"
+        || lower == "commit"
+        || lower == "rollback"
+        || lower == "savepoint"
+        || lower == "analyze"
+        || lower == "trigger"
+        || lower == "view"
+}
+
+fn is_always_banned_sql_fn(lower: view str) -> bool {
+    lower == "load_extension"
+        || lower == "fts3_tokenizer"
+        || lower == "sqlite_offset"
+        || lower == "writefile"
+}
+
+/// Skips ASCII whitespace and balanced `/* ... */` block comments starting at `pos`.
+/// Returns `Some(next_pos)` or `.None` if an unclosed `/*` block comment is encountered.
+fn sql_skip_ws_and_block_comments(lit: view str, start: u64) -> Option<u64> {
+    let n: u64 = lit.len()
+    let j: u64 = start
+    while j < n {
+        let b: u8 = lit.byte(j)
+        if is_sql_ws(b) {
+            j = j + 1u64
+            continue
+        }
+        if b == 47u8 && j + 1u64 < n && lit.byte(j + 1u64) == 42u8 {
+            j = j + 2u64
+            let closed: bool = false
+            while j + 1u64 < n {
+                if lit.byte(j) == 42u8 && lit.byte(j + 1u64) == 47u8 {
+                    j = j + 2u64
+                    closed = true
+                    break
+                }
+                j = j + 1u64
+            }
+            if !closed {
+                return .None
+            }
+            continue
+        }
+        break
+    }
+    .Some(j)
+}
+
+/// Checks if a token ending at `after_pos` is followed (after optional whitespace / block comments)
+/// by `(` (call syntax) or end-of-fragment (which could concatenate with `(...)` across `Sql.concat`).
+fn sql_followed_by_lparen_or_eof(lit: view str, after_pos: u64) -> bool {
+    match sql_skip_ws_and_block_comments(lit, after_pos) {
+        .None => true,
+        .Some(next_pos) => next_pos >= lit.len() || lit.byte(next_pos) == 40u8,
+    }
+}
+
+fn sql_check_banned_ident_fn(lower: view str, lit: view str, after_pos: u64) -> Option<str> {
+    if is_always_banned_sql_fn(lower) {
+        return .Some("Sql.read forbids side-effecting SQLite function '${lower}'")
+    }
+    if lower == "edit" && sql_followed_by_lparen_or_eof(lit, after_pos) {
+        return .Some("Sql.read forbids side-effecting SQLite function 'edit'")
+    }
+    .None
+}
+
+/// Strict lexically balanced SQL validator for `Sql.read` literals (`PHASE6_PLAN.md` §P5).
+/// When `require_leading_read_kw` is `true`, validates a standalone/assembled query and requires
+/// the leading statement keyword to be `SELECT`, `VALUES`, `EXPLAIN` (targeting `SELECT`/`VALUES`/`WITH`),
+/// or read-only `WITH ... SELECT`/`VALUES`.
+/// When `require_leading_read_kw` is `false`, validates a composable `Sql.read` fragment.
+pub fn validate_sql_read_literal(lit: view str, require_leading_read_kw: bool) -> Option<str> {
+    if lit.trim().is_empty() {
+        return .Some("Sql.read requires a non-empty SQL literal")
+    }
+    if lit.contains(r#"${"#) {
+        return .Some(r#"Sql.read forbids raw interpolation placeholders '${...}'; use bound parameters"#)
+    }
+    let n: u64 = lit.len()
+    let k: u64 = 0u64
+    while k < n {
+        if lit.byte(k) == 0u8 {
+            return .Some("Sql.read forbids NUL bytes in SQL literal")
+        }
+        k = k + 1u64
+    }
+
+    let tok_count: u64 = 0u64
+    let kw0: str = ""
+    let kw1: str = ""
+    let kw2: str = ""
+    let kw3: str = ""
+    let saw_select_or_values: bool = false
+
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = lit.byte(i)
+        if is_sql_ws(b) {
+            i = i + 1u64
+            continue
+        }
+        // Line comments `--` are strictly forbidden inside `Sql.read` fragments (comment-out smuggling).
+        if b == 45u8 && i + 1u64 < n && lit.byte(i + 1u64) == 45u8 {
+            return .Some("Sql.read forbids '--' line comments")
+        }
+        // Balanced block comments `/* ... */`
+        if b == 47u8 && i + 1u64 < n && lit.byte(i + 1u64) == 42u8 {
+            i = i + 2u64
+            let closed_bc: bool = false
+            while i + 1u64 < n {
+                if lit.byte(i) == 42u8 && lit.byte(i + 1u64) == 47u8 {
+                    i = i + 2u64
+                    closed_bc = true
+                    break
+                }
+                i = i + 1u64
+            }
+            if !closed_bc {
+                return .Some("Sql.read forbids unclosed '/* ... */' block comment")
+            }
+            continue
+        }
+        // Stray unmatched `*/` block comment closer
+        if b == 42u8 && i + 1u64 < n && lit.byte(i + 1u64) == 47u8 {
+            return .Some("Sql.read forbids unmatched '*/' block comment terminator")
+        }
+        // Single-quoted string literal `'...'` (with SQL `''` escape)
+        if b == 39u8 {
+            i = i + 1u64
+            let closed_sq: bool = false
+            while i < n {
+                if lit.byte(i) == 39u8 {
+                    if i + 1u64 < n && lit.byte(i + 1u64) == 39u8 {
+                        i = i + 2u64
+                        continue
+                    }
+                    i = i + 1u64
+                    closed_sq = true
+                    break
+                }
+                i = i + 1u64
+            }
+            if !closed_sq {
+                return .Some("Sql.read forbids unclosed single-quoted string literal")
+            }
+            if tok_count == 0u64 { kw0 = "<lit>" }
+            tok_count = tok_count + 1u64
+            continue
+        }
+        // Double-quoted identifier `"..."` (with SQL `""` escape)
+        if b == 34u8 {
+            i = i + 1u64
+            let id_buf = std.bytes.Bytes.new()
+            let closed_dq: bool = false
+            while i < n {
+                let cb: u8 = lit.byte(i)
+                if cb == 34u8 {
+                    if i + 1u64 < n && lit.byte(i + 1u64) == 34u8 {
+                        id_buf.push_byte(34u8)
+                        i = i + 2u64
+                        continue
+                    }
+                    i = i + 1u64
+                    closed_dq = true
+                    break
+                }
+                id_buf.push_byte(ascii_lower_byte(cb))
+                i = i + 1u64
+            }
+            if !closed_dq {
+                return .Some("Sql.read forbids unclosed double-quoted identifier")
+            }
+            let id_s: str = try { id_buf.to_str()? } catch { std.Malformed { .. } => "" }
+            match sql_check_banned_ident_fn(id_s, lit, i) {
+                .Some(msg) => return .Some(msg),
+                .None => {},
+            }
+            if tok_count == 0u64 { kw0 = "<ident>" }
+            tok_count = tok_count + 1u64
+            continue
+        }
+        // Backtick-quoted identifier `` `...` `` (with SQLite `` `` `` escape)
+        if b == 96u8 {
+            i = i + 1u64
+            let id_buf = std.bytes.Bytes.new()
+            let closed_bt: bool = false
+            while i < n {
+                let cb: u8 = lit.byte(i)
+                if cb == 96u8 {
+                    if i + 1u64 < n && lit.byte(i + 1u64) == 96u8 {
+                        id_buf.push_byte(96u8)
+                        i = i + 2u64
+                        continue
+                    }
+                    i = i + 1u64
+                    closed_bt = true
+                    break
+                }
+                id_buf.push_byte(ascii_lower_byte(cb))
+                i = i + 1u64
+            }
+            if !closed_bt {
+                return .Some("Sql.read forbids unclosed backtick-quoted identifier")
+            }
+            let id_s: str = try { id_buf.to_str()? } catch { std.Malformed { .. } => "" }
+            match sql_check_banned_ident_fn(id_s, lit, i) {
+                .Some(msg) => return .Some(msg),
+                .None => {},
+            }
+            if tok_count == 0u64 { kw0 = "<ident>" }
+            tok_count = tok_count + 1u64
+            continue
+        }
+        // Bracket-quoted identifier `[...]`
+        if b == 91u8 {
+            i = i + 1u64
+            let id_buf = std.bytes.Bytes.new()
+            let closed_br: bool = false
+            while i < n {
+                let cb: u8 = lit.byte(i)
+                if cb == 93u8 {
+                    i = i + 1u64
+                    closed_br = true
+                    break
+                }
+                id_buf.push_byte(ascii_lower_byte(cb))
+                i = i + 1u64
+            }
+            if !closed_br {
+                return .Some("Sql.read forbids unclosed '[...]' bracket-quoted identifier")
+            }
+            let id_s: str = try { id_buf.to_str()? } catch { std.Malformed { .. } => "" }
+            match sql_check_banned_ident_fn(id_s, lit, i) {
+                .Some(msg) => return .Some(msg),
+                .None => {},
+            }
+            if tok_count == 0u64 { kw0 = "<ident>" }
+            tok_count = tok_count + 1u64
+            continue
+        }
+        // Unmatched closing bracket `]` outside quotes
+        if b == 93u8 {
+            return .Some("Sql.read forbids unmatched ']' bracket delimiter")
+        }
+        // Unquoted semicolon `;` is strictly forbidden (multi-statement smuggling)
+        if b == 59u8 {
+            return .Some("Sql.read forbids unquoted semicolon ';'")
+        }
+        // Named/numbered SQLite bind parameters (`:name`, `@name`, `$name`, `?1`)
+        if b == 58u8 || b == 64u8 || b == 36u8 {
+            i = i + 1u64
+            while i < n && is_sql_ident_cont(lit.byte(i)) {
+                i = i + 1u64
+            }
+            if tok_count == 0u64 { kw0 = "<param>" }
+            tok_count = tok_count + 1u64
+            continue
+        }
+        // Unquoted identifier or SQL keyword
+        if is_sql_ident_start(b) {
+            let tok_buf = std.bytes.Bytes.new()
+            while i < n && is_sql_ident_cont(lit.byte(i)) {
+                tok_buf.push_byte(ascii_lower_byte(lit.byte(i)))
+                i = i + 1u64
+            }
+            let tok: str = try { tok_buf.to_str()? } catch { std.Malformed { .. } => "" }
+            if is_banned_sql_read_keyword(tok) {
+                return .Some("Sql.read forbids write/DDL/admin SQL keyword '${tok}'")
+            }
+            match sql_check_banned_ident_fn(tok, lit, i) {
+                .Some(msg) => return .Some(msg),
+                .None => {},
+            }
+            if tok == "select" || tok == "values" {
+                saw_select_or_values = true
+            }
+            if tok_count == 0u64 {
+                kw0 = tok
+            } else if tok_count == 1u64 {
+                kw1 = tok
+            } else if tok_count == 2u64 {
+                kw2 = tok
+            } else if tok_count == 3u64 {
+                kw3 = tok
+            }
+            tok_count = tok_count + 1u64
+            continue
+        }
+        // Other punctuation or numeric literal
+        if tok_count == 0u64 { kw0 = "<other>" }
+        tok_count = tok_count + 1u64
+        i = i + 1u64
+    }
+
+    if tok_count == 0u64 {
+        return .Some("Sql.read requires at least one SQL token")
+    }
+
+    if require_leading_read_kw {
+        if kw0 == "select" || kw0 == "values" {
+            return .None
+        }
+        if kw0 == "with" {
+            if !saw_select_or_values {
+                return .Some("Sql.read WITH query must be a read-only WITH ... SELECT/VALUES statement")
+            }
+            return .None
+        }
+        if kw0 == "explain" {
+            let target_ok: bool = if kw1 == "select" || kw1 == "values" {
+                true
+            } else if kw1 == "with" {
+                saw_select_or_values
+            } else if kw1 == "query" && kw2 == "plan" {
+                if kw3 == "select" || kw3 == "values" {
+                    true
+                } else if kw3 == "with" {
+                    saw_select_or_values
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            if !target_ok {
+                return .Some("Sql.read EXPLAIN query must target SELECT, VALUES, or read-only WITH ... SELECT")
+            }
+            return .None
+        }
+        return .Some("Sql.read query must start with SELECT, VALUES, EXPLAIN, or read-only WITH ... SELECT")
+    }
+    .None
+}
+
+/// Validates a composable `Sql.read` fragment literal (balanced delimiters, no `--`, no `;`,
+/// no DML/DDL/admin keywords, no side-effecting SQLite functions).
+pub fn validate_sql_read_fragment(lit: view str) -> Option<str> {
+    validate_sql_read_literal(lit, false)
+}
+
+/// Validates a standalone or fully assembled `Sql.read` query (all fragment checks plus
+/// mandatory leading `SELECT` / `VALUES` / `EXPLAIN` / read-only `WITH ... SELECT`).
+pub fn validate_sql_read_query(lit: view str) -> Option<str> {
+    validate_sql_read_literal(lit, true)
+}
+
+/// Validates a `Sql.write` literal (non-empty, no NUL bytes, no raw `${...}` interpolation,
+/// balanced quote/comment delimiters).
+pub fn validate_sql_write_literal(lit: view str) -> Option<str> {
+    if lit.trim().is_empty() {
+        return .Some("Sql.write requires a non-empty SQL literal")
+    }
+    if lit.contains(r#"${"#) {
+        return .Some(r#"Sql.write forbids raw interpolation placeholders '${...}'; use bound parameters"#)
+    }
+    let n: u64 = lit.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = lit.byte(i)
+        if b == 0u8 {
+            return .Some("Sql.write forbids NUL bytes in SQL literal")
+        }
+        if b == 45u8 && i + 1u64 < n && lit.byte(i + 1u64) == 45u8 {
+            // Skip line comment to newline inside write queries
+            while i < n && lit.byte(i) != 10u8 {
+                i = i + 1u64
+            }
+            continue
+        }
+        if b == 47u8 && i + 1u64 < n && lit.byte(i + 1u64) == 42u8 {
+            i = i + 2u64
+            let closed_bc: bool = false
+            while i + 1u64 < n {
+                if lit.byte(i) == 42u8 && lit.byte(i + 1u64) == 47u8 {
+                    i = i + 2u64
+                    closed_bc = true
+                    break
+                }
+                i = i + 1u64
+            }
+            if !closed_bc {
+                return .Some("Sql.write forbids unclosed '/* ... */' block comment")
+            }
+            continue
+        }
+        if b == 39u8 {
+            i = i + 1u64
+            let closed_sq: bool = false
+            while i < n {
+                if lit.byte(i) == 39u8 {
+                    if i + 1u64 < n && lit.byte(i + 1u64) == 39u8 {
+                        i = i + 2u64
+                        continue
+                    }
+                    i = i + 1u64
+                    closed_sq = true
+                    break
+                }
+                i = i + 1u64
+            }
+            if !closed_sq {
+                return .Some("Sql.write forbids unclosed single-quoted string literal")
+            }
+            continue
+        }
+        if b == 34u8 {
+            i = i + 1u64
+            let closed_dq: bool = false
+            while i < n {
+                if lit.byte(i) == 34u8 {
+                    if i + 1u64 < n && lit.byte(i + 1u64) == 34u8 {
+                        i = i + 2u64
+                        continue
+                    }
+                    i = i + 1u64
+                    closed_dq = true
+                    break
+                }
+                i = i + 1u64
+            }
+            if !closed_dq {
+                return .Some("Sql.write forbids unclosed double-quoted identifier")
+            }
+            continue
+        }
+        if b == 96u8 {
+            i = i + 1u64
+            let closed_bt: bool = false
+            while i < n {
+                if lit.byte(i) == 96u8 {
+                    if i + 1u64 < n && lit.byte(i + 1u64) == 96u8 {
+                        i = i + 2u64
+                        continue
+                    }
+                    i = i + 1u64
+                    closed_bt = true
+                    break
+                }
+                i = i + 1u64
+            }
+            if !closed_bt {
+                return .Some("Sql.write forbids unclosed backtick-quoted identifier")
+            }
+            continue
+        }
+        if b == 91u8 {
+            i = i + 1u64
+            let closed_br: bool = false
+            while i < n {
+                if lit.byte(i) == 93u8 {
+                    i = i + 1u64
+                    closed_br = true
+                    break
+                }
+                i = i + 1u64
+            }
+            if !closed_br {
+                return .Some("Sql.write forbids unclosed '[...]' bracket-quoted identifier")
+            }
+            continue
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+test "Phase 6F Sql.read strict lexically balanced validator: valid queries & fragments" {
+    // Standalone read queries
+    assert validate_sql_read_query("SELECT id, name FROM users WHERE id = ?") is .None
+    assert validate_sql_read_query("  /* header */ SELECT 'DELETE; -- ok' AS label, 'It''s fine' AS msg FROM users") is .None
+    assert validate_sql_read_query("VALUES (1, 'a'), (2, 'b')") is .None
+    assert validate_sql_read_query("EXPLAIN SELECT * FROM users") is .None
+    assert validate_sql_read_query("EXPLAIN QUERY PLAN SELECT id FROM users WHERE active = 1") is .None
+    assert validate_sql_read_query("WITH cte AS (SELECT id FROM users WHERE active = 1) SELECT id FROM cte") is .None
+    assert validate_sql_read_query("EXPLAIN QUERY PLAN WITH cte AS (SELECT 1 AS x) SELECT x FROM cte") is .None
+    assert validate_sql_read_query("SELECT id FROM users WHERE id IN (SELECT value FROM json_each(?))") is .None
+    assert validate_sql_read_query("SELECT \"col\"\"name\", `bt_col`, [br col] FROM users WHERE x = :delete") is .None
+    assert validate_sql_read_query("SELECT edit FROM docs WHERE id = ?") is .None
+
+    // Composable fragments
+    assert validate_sql_read_fragment("AND active = 1") is .None
+    assert validate_sql_read_fragment("ORDER BY created_at DESC LIMIT ?") is .None
+    assert validate_sql_read_fragment("WHERE name = 'DROP TABLE users'") is .None
+    assert validate_sink_literal("Sql.read", "AND status = ?") is .None
+    assert validate_sink_literal("Sql.read_query", "SELECT 1") is .None
+    assert validate_sink_literal("Sql.write", "INSERT INTO users (name) VALUES (?) RETURNING id") is .None
+}
+
+test "Phase 6F Sql.read strict validator: rejects all delimiter, comment, semicolon, keyword & function smuggling" {
+    // Empty, comment-only, interpolation
+    assert validate_sql_read_fragment("") is .Some(_)
+    assert validate_sql_read_fragment("   \t\n  ") is .Some(_)
+    assert validate_sql_read_fragment("/* comment only */") is .Some(_)
+    assert validate_sql_read_fragment(r#"SELECT * FROM users WHERE id = ${id}"#) is .Some(_)
+
+    // Unbalanced delimiters (defeats quote-flip / comment-flip smuggling across Sql.concat)
+    assert validate_sql_read_fragment("SELECT '") is .Some(_)
+    assert validate_sql_read_fragment("'; DELETE FROM users; --") is .Some(_)
+    assert validate_sql_read_fragment("SELECT 'escaped '' still open") is .Some(_)
+    assert validate_sql_read_fragment("SELECT \"unclosed") is .Some(_)
+    assert validate_sql_read_fragment("SELECT `unclosed") is .Some(_)
+    assert validate_sql_read_fragment("SELECT [unclosed") is .Some(_)
+    assert validate_sql_read_fragment("SELECT stray]") is .Some(_)
+    assert validate_sql_read_fragment("SELECT 1 /* unclosed") is .Some(_)
+    assert validate_sql_read_fragment("SELECT 1 */") is .Some(_)
+
+    // Line comments forbidden
+    assert validate_sql_read_fragment("SELECT 1 -- comment") is .Some(_)
+    assert validate_sql_read_fragment("-- leading comment\nSELECT 1") is .Some(_)
+
+    // Unquoted semicolon forbidden
+    assert validate_sql_read_fragment("SELECT 1; SELECT 2") is .Some(_)
+    assert validate_sql_read_fragment("SELECT 1;") is .Some(_)
+
+    // All DML/DDL/admin keywords rejected case-insensitively
+    assert validate_sql_read_fragment("INSERT INTO t VALUES (1)") is .Some(_)
+    assert validate_sql_read_fragment("uPdAtE t SET a = 1") is .Some(_)
+    assert validate_sql_read_fragment("DELETE FROM t") is .Some(_)
+    assert validate_sql_read_fragment("REPLACE INTO t VALUES (1)") is .Some(_)
+    assert validate_sql_read_fragment("CREATE TABLE t (x INT)") is .Some(_)
+    assert validate_sql_read_fragment("DROP TABLE t") is .Some(_)
+    assert validate_sql_read_fragment("ALTER TABLE t ADD COLUMN y INT") is .Some(_)
+    assert validate_sql_read_fragment("PRAGMA query_only = OFF") is .Some(_)
+    assert validate_sql_read_fragment("ATTACH DATABASE '/tmp/pwn.db' AS pwn") is .Some(_)
+    assert validate_sql_read_fragment("DETACH DATABASE pwn") is .Some(_)
+    assert validate_sql_read_fragment("VACUUM") is .Some(_)
+    assert validate_sql_read_fragment("REINDEX") is .Some(_)
+    assert validate_sql_read_fragment("BEGIN IMMEDIATE") is .Some(_)
+    assert validate_sql_read_fragment("COMMIT") is .Some(_)
+    assert validate_sql_read_fragment("ROLLBACK") is .Some(_)
+    assert validate_sql_read_fragment("SAVEPOINT sp1") is .Some(_)
+    assert validate_sql_read_fragment("ANALYZE") is .Some(_)
+    assert validate_sql_read_fragment("SELECT 1 FROM trigger") is .Some(_)
+    assert validate_sql_read_fragment("SELECT 1 FROM view") is .Some(_)
+
+    // WITH ... DML rejected
+    assert validate_sql_read_query("WITH c AS (SELECT 1) DELETE FROM t") is .Some(_)
+    assert validate_sql_read_query("WITH c AS (SELECT 1) UPDATE t SET x = 1") is .Some(_)
+    assert validate_sql_read_query("WITH c AS (SELECT 1) INSERT INTO t VALUES (1)") is .Some(_)
+
+    // Side-effecting SQLite functions rejected (unquoted, case-insensitive, quoted-identifier, comment-split)
+    assert validate_sql_read_fragment("SELECT load_extension('evil.so')") is .Some(_)
+    assert validate_sql_read_fragment("SELECT LoAd_ExTeNsIoN('evil.so')") is .Some(_)
+    assert validate_sql_read_fragment("SELECT \"load_extension\"('evil.so')") is .Some(_)
+    assert validate_sql_read_fragment("SELECT `load_extension`('evil.so')") is .Some(_)
+    assert validate_sql_read_fragment("SELECT [load_extension]('evil.so')") is .Some(_)
+    assert validate_sql_read_fragment("SELECT fts3_tokenizer('simple')") is .Some(_)
+    assert validate_sql_read_fragment("SELECT sqlite_offset(x) FROM t") is .Some(_)
+    assert validate_sql_read_fragment("SELECT writefile('/tmp/x', 'y')") is .Some(_)
+    assert validate_sql_read_fragment("SELECT edit(body, 'vi') FROM notes") is .Some(_)
+    assert validate_sql_read_fragment("SELECT EDIT/*c*/(body, 'vi') FROM notes") is .Some(_)
+    assert validate_sql_read_fragment("SELECT edit") is .Some(_)
+
+    // Standalone leading keyword enforcement
+    assert validate_sql_read_query("AND active = 1") is .Some(_)
+    assert validate_sql_read_query("DEL ETE FROM users") is .Some(_)
+    assert validate_sql_read_query("(SELECT 1)") is .Some(_)
+    assert validate_sql_read_query("EXPLAIN QUERY PLAN") is .Some(_)
+    assert validate_sql_read_query("WITH c AS (1)") is .Some(_)
+
+    // Sql.write unbalanced delimiter rejection
+    assert validate_sql_write_literal("INSERT INTO t VALUES ('unclosed") is .Some(_)
+    assert validate_sql_write_literal("INSERT INTO t VALUES (1) /* unclosed") is .Some(_)
 }
