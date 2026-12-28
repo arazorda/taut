@@ -1140,6 +1140,80 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       const r3f = runBin(bin, ["fmt"], { input: c153R3 });
       check(r3f.status === 0 && r3f.stdout.indexOf("-- a") < r3f.stdout.indexOf("-- lead b") && r3f.stdout.indexOf("-- lead b") < r3f.stdout.indexOf("b: fn("), `§4 c153 R3 drifted:\n${r3f.stdout}`);
 
+      // Commit 154: decl-level empty uses/fails, foreign fn named timeout, @doc({ label }) machine, FnTy empty uses, >80-char single-line width (CLI + LSP)
+      const c154Src = [
+        `module C154Fmt`,
+        `level L1`,
+        `realm server`,
+        `import Core.Array`,
+        `pub export fn price(n: Int) -> Int uses {} fails {} = {`,
+        `  -- compute base`,
+        `  let base = n * 2 -- double`,
+        `  -- return final`,
+        `  base + 1`,
+        `}`,
+        `test "empty eff" fails {} uses {} = {`,
+        `  -- body ok`,
+        `  price(n: 3) == 7 -- equals 7`,
+        `}`,
+        `pub foreign fn Ext.timeout(`,
+        `  url: Text, -- target url`,
+        `) -> Int`,
+        `  timeout 5_s -- max wait`,
+        `pub fn init() -> (Array(Int), Array(Array(Int))) = ([], [])`,
+        `pub fn update(s: Array(Int), m: Array(Int)) -> (Array(Int), Array(Array(Int))) = (s, [])`,
+        `@doc({ label: "counter" })`,
+        `pub export machine Meter {`,
+        `  cmd: Array(Int), -- mcmd`,
+        `  msg: Array(Int), -- mmsg`,
+        `  state: Array(Int), -- mstate`,
+        `  init: init, -- minit`,
+        `  update: update, -- mupdate`,
+        `}`,
+        `pub fn ret_empty() -> fn(Int) -> Int uses {} = fn(x) => x`,
+        `pub fn wide_arr() -> Array(Int) = [100000, 200000, 300000, 400000, 500000, 600000, 700000, 800000, 900000, 1000000]`,
+        ``,
+      ].join("\n");
+      const c154f1 = runBin(bin, ["fmt"], { input: c154Src });
+      const c154f2 = runBin(bin, ["fmt"], { input: c154f1.stdout });
+      check(c154f1.status === 0 && c154f2.status === 0 && c154f1.stdout === c154f2.stdout, `§4 c154 fmt failed or not idempotent:\n${c154f1.stderr}\n${c154f1.stdout}`);
+      const c154Out = c154f1.stdout;
+      const c154Lines = c154Out.split("\n");
+      check(c154Out.indexOf("-- compute base") < c154Out.indexOf("let base = n * 2") && c154Lines.some((l) => l.includes("let base = n * 2") && l.includes("-- double")), `§4 c154 price() body comments drifted:\n${c154Out}`);
+      check(c154Out.indexOf("-- return final") > c154Out.indexOf("let base = n * 2") && c154Out.indexOf("-- return final") < c154Out.indexOf("base + 1"), `§4 c154 price() return comment drifted:\n${c154Out}`);
+      check(c154Out.indexOf("-- body ok") > c154Out.indexOf('test "empty eff"') && c154Lines.some((l) => l.includes("price(n: 3) == 7") && l.includes("-- equals 7")), `§4 c154 test empty eff comments drifted:\n${c154Out}`);
+      check(c154Lines.some((l) => l.includes("url: Text") && l.includes("-- target url")) && c154Lines.some((l) => l.includes("timeout 5_s") && l.includes("-- max wait")), `§4 c154 foreign fn Ext.timeout comments drifted:\n${c154Out}`);
+      check(
+        c154Lines.some((l) => l.includes("cmd:") && l.includes("-- mcmd")) &&
+          c154Lines.some((l) => l.includes("msg:") && l.includes("-- mmsg")) &&
+          c154Lines.some((l) => l.includes("state:") && l.includes("-- mstate")) &&
+          c154Lines.some((l) => l.includes("init:") && l.includes("-- minit")) &&
+          c154Lines.some((l) => l.includes("update:") && l.includes("-- mupdate")),
+        `§4 c154 @doc({ label }) machine fields drifted:\n${c154Out}`,
+      );
+      check(c154Lines.some((l) => l.includes("= [100000,") && l.includes("1000000]")), `§4 c154 >80-char array must remain single-line:\n${c154Out}`);
+      // Verify LSP formatting produces identical output on C154Fmt!
+      const c154Dir = join(tmp, "c154_lsp");
+      writeProjFile(c154Dir, "src/C154Fmt.tt", c154Src);
+      const c154Lsp = new LspClient(bin, ["--stdio"]);
+      try {
+        await c154Lsp.request("initialize", { processId: process.pid, rootUri: pathToFileURL(c154Dir).href, capabilities: {} });
+        c154Lsp.notify("initialized", {});
+        const c154Uri = pathToFileURL(join(c154Dir, "src/C154Fmt.tt")).href;
+        c154Lsp.notify("textDocument/didOpen", { textDocument: { uri: c154Uri, languageId: "taut", version: 1, text: c154Src } });
+        await c154Lsp.waitForNotification("textDocument/publishDiagnostics");
+        const c154FmtResp = await c154Lsp.request("textDocument/formatting", {
+          textDocument: { uri: c154Uri },
+          options: { tabSize: 2, insertSpaces: true },
+        });
+        check(Array.isArray(c154FmtResp.result) && c154FmtResp.result[0]?.newText === c154Out, `§4 c154 LSP formatting diverged from CLI fmt`);
+        await c154Lsp.request("shutdown", null);
+        c154Lsp.notify("exit", null);
+        await c154Lsp.waitForExit();
+      } finally {
+        c154Lsp.kill();
+      }
+
       console.log(`  [§4] tautc init (3 templates), taut.toml defaults/overrides, fmt & --version: OK`);
     }
 
