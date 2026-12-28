@@ -196,7 +196,7 @@ fn normalize_manifest_rel_dir(p: view str) -> str {
     while s.len() >= 3u64 && s.starts_with("./") && s.byte(2u64) != 47u8 {
         s = s[2u64..s.len()]
     }
-    while s.len() > 1u64 && (s.byte(s.len() - 1u64) == 47u8 || s.byte(s.len() - 1u64) == 92u8) {
+    while s.len() > 1u64 && s.byte(s.len() - 1u64) == 47u8 {
         s = s[0u64..(s.len() - 1u64)]
     }
     s.to_owned()
@@ -207,7 +207,7 @@ fn manifest_has_dotdot(p: view str) -> bool {
     let n: u64 = p.len()
     while i < n {
         let end: u64 = i
-        while end < n && p.byte(end) != 47u8 && p.byte(end) != 92u8 {
+        while end < n && p.byte(end) != 47u8 {
             end = end + 1u64
         }
         if p[i..end] == ".." {
@@ -218,17 +218,77 @@ fn manifest_has_dotdot(p: view str) -> bool {
     false
 }
 
+fn seg_eq_git_ci(seg: view str) -> bool {
+    if seg.len() != 4u64 { return false }
+    if seg.byte(0u64) != 46u8 { return false }
+    let b1: u8 = seg.byte(1u64)
+    let b2: u8 = seg.byte(2u64)
+    let b3: u8 = seg.byte(3u64)
+    (b1 == 103u8 || b1 == 71u8) && (b2 == 105u8 || b2 == 73u8) && (b3 == 116u8 || b3 == 84u8)
+}
+
+fn canonicalize_posix_for_check(p: view str) -> str {
+    let is_abs: bool = p.len() > 0u64 && p.byte(0u64) == 47u8
+    let out = std.bytes.Bytes.with_capacity(p.len() + 2u64)
+    if is_abs { out.push_byte(47u8) }
+    let wrote_any: bool = false
+    let i: u64 = 0u64
+    let n: u64 = p.len()
+    while i < n {
+        while i < n && p.byte(i) == 47u8 {
+            i = i + 1u64
+        }
+        let end: u64 = i
+        while end < n && p.byte(end) != 47u8 {
+            end = end + 1u64
+        }
+        if end > i {
+            let seg: view str = p[i..end]
+            if seg != "." {
+                if wrote_any { out.push_byte(47u8) }
+                out.push_str(seg)
+                wrote_any = true
+            }
+        }
+        i = end
+    }
+    if !is_abs && !wrote_any {
+        return "."
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "." }
+}
+
+fn manifest_has_git_segment(p: view str) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = p.len()
+    while i < n {
+        let end: u64 = i
+        while end < n && p.byte(end) != 47u8 {
+            end = end + 1u64
+        }
+        if seg_eq_git_ci(p[i..end]) {
+            return true
+        }
+        i = end + 1u64
+    }
+    false
+}
+
 fn manifest_is_unsafe_cache_target(p: view str) -> bool {
-    if p.len() == 0u64 || p == "." || p == "/" || p == ".git" {
+    if p.len() == 0u64 || p == "." || p == "/" {
         return true
     }
-    if p.contains(".//") || p.contains("./\\") || manifest_has_dotdot(p) {
+    if p.contains(".//") || manifest_has_dotdot(p) {
         return true
     }
-    if p.ends_with("/.git") || p.contains("/.git/") || p.ends_with("\\.git") {
+    let canon: str = canonicalize_posix_for_check(p)
+    if canon.len() == 0u64 || canon == "." || canon == "/" {
         return true
     }
-    if p == "/etc" || p == "/usr" || p == "/bin" || p == "/sbin" || p == "/System" || p == "/var" || p == "/tmp" {
+    if manifest_has_git_segment(canon) {
+        return true
+    }
+    if canon == "/etc" || canon == "/usr" || canon == "/bin" || canon == "/sbin" || canon == "/System" || canon == "/var" || canon == "/tmp" || canon == "/private" || canon == "/private/tmp" || canon == "/private/etc" || canon == "/private/var" || canon == "/dev" || canon == "/proc" || canon == "/Library" || canon == "/Applications" || canon == "/Users" || canon == "/home" {
         return true
     }
     false
@@ -521,8 +581,16 @@ test "manifest rejects bad section, key, type, runtime, quote" {
     assert !parse_taut_manifest("[build]\ncache_dir = \"../bad\"\n").ok
     assert !parse_taut_manifest("[build]\nsrc_dir = \"lib/\"\ncache_dir = \"lib/cache\"\n").ok
     assert !parse_taut_manifest("[build]\ncache_dir = \".git\"\n").ok
+    assert !parse_taut_manifest("[build]\ncache_dir = \".git/objects\"\n").ok
+    assert !parse_taut_manifest("[build]\ncache_dir = \"foo/.Git/bar\"\n").ok
     assert !parse_taut_manifest("[build]\ncache_dir = \".//tmp/victim\"\n").ok
     assert !parse_taut_manifest("[build]\ncache_dir = \"/tmp\"\n").ok
+    assert !parse_taut_manifest("[build]\ncache_dir = \"/tmp/.\"\n").ok
+    assert !parse_taut_manifest("[build]\ncache_dir = \"//tmp\"\n").ok
+    assert !parse_taut_manifest("[build]\ncache_dir = \"/private/tmp\"\n").ok
+    assert !parse_taut_manifest("[build]\ncache_dir = \"/private/etc\"\n").ok
+    let bs_m = parse_taut_manifest("[build]\ncache_dir = \"assets\\\\\"\n")
+    assert bs_m.ok && bs_m.manifest.cache_dir == "assets\\"
     let dot_src = parse_taut_manifest("[build]\nsrc_dir = \".\"\n")
     assert dot_src.ok && dot_src.manifest.src_dir == "." && dot_src.manifest.cache_dir == ".taut-cache"
     let dot_ext = parse_taut_manifest("[build]\nsrc_dir = \".\"\ncache_dir = \"/tmp/separate-taut-cache\"\n")

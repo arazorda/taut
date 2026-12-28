@@ -719,6 +719,32 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         uLsp.kill();
       }
       console.log(`  [§3c] LSP EVIDENCE_UNCHECKED -> Unchecked: OK`);
+
+      // Commit 150: LSP `src_dir = "."` root-level `Demo.tt` importing `Dep.tt` + quoted `cache_dir = "proof "` preserved!
+      const dotLspDir = join(tmp, "lsp_dot_src");
+      writeProjFile(dotLspDir, "taut.toml", `[package]\nname = "lsp-dot"\n[build]\nsrc_dir = "."\ncache_dir = "proof "\n`);
+      const depSrc = `module Dep\nlevel L3\nrealm shared\npub fn helper() -> Int\n  ensures match outcome { Ok(v) => v == 7, Fail(_) => false }\n= 7\n`;
+      const demoSrc = `module Demo\nlevel L3\nrealm shared\nimport Dep\npub fn run() -> Int\n  ensures match outcome { Ok(v) => v == 7, Fail(_) => false }\n= Dep.helper()\n`;
+      writeProjFile(dotLspDir, "Dep.tt", depSrc);
+      writeProjFile(dotLspDir, "Demo.tt", demoSrc);
+      check(runBin(bin, ["verify", dotLspDir]).status === 0 && existsSync(join(dotLspDir, "proof ")), `§3d verify w/ src_dir='.' & cache_dir='proof ' failed`);
+      const dLsp = new LspClient(bin, ["--stdio"]);
+      try {
+        await dLsp.request("initialize", { processId: process.pid, rootUri: pathToFileURL(dotLspDir).href, capabilities: {} });
+        dLsp.notify("initialized", {});
+        const demoUri = pathToFileURL(join(dotLspDir, "Demo.tt")).href;
+        dLsp.notify("textDocument/didOpen", { textDocument: { uri: demoUri, languageId: "taut", version: 1, text: demoSrc } });
+        const dDiag = await dLsp.waitForNotification("textDocument/publishDiagnostics");
+        check(dDiag.params?.diagnostics?.length === 0, `§3d src_dir='.' Demo.tt expected 0 diagnostics: ${JSON.stringify(dDiag)}`);
+        const dHov = await dLsp.request("textDocument/hover", { textDocument: { uri: demoUri }, position: { line: 4, character: 9 } });
+        check(String(dHov.result?.contents?.value ?? "").includes("Proved"), `§3d src_dir='.' + cache_dir='proof ' hover must report Proved: ${JSON.stringify(dHov)}`);
+        await dLsp.request("shutdown", null);
+        dLsp.notify("exit", null);
+        await dLsp.waitForExit();
+      } finally {
+        dLsp.kill();
+      }
+      console.log(`  [§3d] LSP src_dir='.' + cache_dir='proof ': OK`);
     }
 
     // =========================================================================
@@ -847,7 +873,27 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       check(!existsSync(join(spaceBase, "assets ")), `§4 cache clean 'assets ' should remove 'assets '`);
       mkdirSync(join(spaceBase, ".git"), { recursive: true });
       check(runBin(bin, ["cache", "clean", ".git"], { cwd: spaceBase }).status === 1 && existsSync(join(spaceBase, ".git")), `§4 cache clean .git must exit 1`);
+      check(runBin(bin, ["cache", "clean", ".GIT"], { cwd: spaceBase }).status === 1, `§4 cache clean .GIT must exit 1`);
+      check(runBin(bin, ["cache", "clean", ".git/objects"], { cwd: spaceBase }).status === 1, `§4 cache clean .git/objects must exit 1`);
+      check(runBin(bin, ["cache", "clean", ".git/refs/heads"], { cwd: spaceBase }).status === 1, `§4 cache clean .git/refs/heads must exit 1`);
+      check(runBin(bin, ["cache", "clean", "/."], { cwd: spaceBase }).status === 1, `§4 cache clean /. must exit 1`);
+      check(runBin(bin, ["cache", "clean", "/tmp/."], { cwd: spaceBase }).status === 1, `§4 cache clean /tmp/. must exit 1`);
+      check(runBin(bin, ["cache", "clean", "//tmp"], { cwd: spaceBase }).status === 1, `§4 cache clean //tmp must exit 1`);
+      check(runBin(bin, ["cache", "clean", "/private/tmp"], { cwd: spaceBase }).status === 1, `§4 cache clean /private/tmp must exit 1`);
+      check(runBin(bin, ["cache", "clean", "/private/etc"], { cwd: spaceBase }).status === 1, `§4 cache clean /private/etc must exit 1`);
       check(runBin(bin, ["cache", "clean", ".//tmp/nonexistent-victim"], { cwd: spaceBase }).status === 1, `§4 cache clean .//tmp/... must exit 1`);
+      // Commit 150: POSIX backslash path identity (`cache_dir = "assets\\"` removes ONLY `assets\`, preserves `assets/keep.txt`!)
+      const bsProj = join(tmp, "bs-clean");
+      writeProjFile(bsProj, "taut.toml", `[package]\nname = "bs-clean"\n[build]\ncache_dir = "assets\\\\"\n`);
+      writeProjFile(bsProj, "assets/keep.txt", "safe");
+      mkdirSync(join(bsProj, "assets\\"), { recursive: true });
+      check(runBin(bin, ["cache", "clean"], { cwd: bsProj }).status === 0, `§4 cache clean 'assets\\\\' failed`);
+      check(existsSync(join(bsProj, "assets/keep.txt")), `§4 cache clean 'assets\\\\' MUST preserve 'assets/keep.txt'!`);
+      check(!existsSync(join(bsProj, "assets\\")), `§4 cache clean 'assets\\\\' should remove 'assets\\'`);
+      // Manifest rejecting `.git/objects`
+      const gitManDir = join(tmp, "git-man");
+      writeProjFile(gitManDir, "taut.toml", `[package]\nname = "gm"\n[build]\ncache_dir = ".git/objects"\n`);
+      check(runBin(bin, ["check", gitManDir]).status === 1, `§4 manifest cache_dir='.git/objects' must exit 1`);
       const dotSrcDir = join(tmp, "dot-src");
       writeProjFile(dotSrcDir, "taut.toml", `[package]\nname = "dot-src"\n[build]\nsrc_dir = "."\n`);
       writeProjFile(dotSrcDir, "A.tt", `module A\nlevel L1\nrealm shared\npub export fn one() -> Int = 1\n`);
@@ -931,6 +977,19 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       const c149Adv = `module AdvFmt\nlevel L3\nrealm shared\n-- doc for Color\npub type Color = Red | Green | Blue\n-- doc for f\npub fn f(x: Int) -> Int = {\n  -- body comment\n  let y = x + 1 -- inline y\n  y\n}\n`;
       const af1 = runBin(bin, ["fmt"], { input: c149Adv });
       check(af1.status === 0 && af1.stdout.indexOf("-- doc for Color") < af1.stdout.indexOf("pub type Color") && af1.stdout.indexOf("-- doc for f") < af1.stdout.indexOf("pub fn f(") && af1.stdout.indexOf("-- body comment") > af1.stdout.indexOf("pub fn f(") && af1.stdout.includes("-- inline y"), `§4 fmt pipe-inserted type dropped/misplaced comments:\n${af1.stdout}`);
+      // Commit 150: `\\` comma-comment safety, clause-bucketed `ensures`/`requires`, `uses {}` callback comment, 640-stmt perf
+      const recSql = `module RecSql\nlevel L1\nrealm shared\npub struct Q { sql: Text, n: Int }\npub fn mk() -> Q = Q {\n  sql: \\\\SELECT id\n  \\\\FROM gift_cards\n  , -- note\n  n: 1,\n}\n`;
+      const rs1 = runBin(bin, ["fmt"], { input: recSql });
+      check(rs1.status === 0 && !rs1.stdout.includes("FROM gift_cards  -- note") && !rs1.stdout.includes("FROM gift_cards -- note") && rs1.stdout.includes("-- note"), `§4 fmt appended comment onto '\\\\' line:\n${rs1.stdout}`);
+      const clSrc = `module ClFmt\nlevel L3\nrealm shared\npub fn g(b: Int) -> Int\n  -- POST\n  ensures match outcome { Ok(v) => v >= 0, Fail(_) => false }\n  -- PRE\n  requires b >= 0\n= b\npub fn h(f: fn(Int) -> Int uses {}) -> Int = f(1) -- callback\n`;
+      const cl1 = runBin(bin, ["fmt"], { input: clSrc });
+      check(cl1.status === 0 && cl1.stdout.indexOf("-- PRE") < cl1.stdout.indexOf("requires b >= 0") && cl1.stdout.indexOf("-- POST") > cl1.stdout.indexOf("requires b >= 0") && cl1.stdout.indexOf("-- POST") < cl1.stdout.indexOf("ensures match"), `§4 fmt swapped/merged clause comments:\n${cl1.stdout}`);
+      const bigBody = Array.from({ length: 640 }, (_, i) => `  let v${i} = ${i}`).join("\n");
+      const bigSrc = `module BigFmt\nlevel L1\nrealm shared\npub fn big() -> Int = {\n${bigBody}\n  0\n}\n`;
+      const t0 = performance.now();
+      const bf = runBin(bin, ["fmt"], { input: bigSrc });
+      const fmtMs = performance.now() - t0;
+      check(bf.status === 0 && fmtMs < 1000, `§4 fmt 640-stmt took ${fmtMs.toFixed(1)} ms (status=${bf.status})`);
 
       console.log(`  [§4] tautc init (3 templates), taut.toml defaults/overrides, fmt & --version: OK`);
     }

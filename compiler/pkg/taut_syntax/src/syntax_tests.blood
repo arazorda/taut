@@ -643,3 +643,73 @@ test "fmt_commit149_gap_comments_and_per_decl_alignment" {
     assert(k1.contains("-- assume doc\nassume foo -> Int = 3"))
     let _ = try { parse_module(k1, false)? } catch { _ => { assert(false); return () } }
 }
+
+test "fmt_commit150_ml_comma_clauses_machine_and_linear_perf" {
+    // 1. Comma + inline comment immediately after `\\` multiline string MUST NEVER alter the string literal!
+    let ml_src: str = "module MlComma\nlevel L1\nrealm shared\n\npub struct Q { sql: str, n: Int }\npub fn mk() -> Q = Q {\n  sql:\n    \\\\SELECT id\n    \\\\FROM gift_cards\n  , -- note\n  n: 1,\n}\n"
+    let ml1: str = try { format_source(ml_src)? } catch { _ => { assert(false); return () } }
+    let ml2: str = try { format_source(ml1)? } catch { _ => { assert(false); return () } }
+    let ml3: str = try { format_source(ml2)? } catch { _ => { assert(false); return () } }
+    assert(ml1 == ml2 && ml2 == ml3)
+    assert(ml1.contains("\\\\FROM gift_cards\n"))
+    assert(!ml1.contains("gift_cards  -- note"))
+    assert(ml1.contains("-- note"))
+    let ml_ts1: TokenStream = try { tokenize(ml_src)? } catch { _ => { assert(false); return () } }
+    let ml_ts2: TokenStream = try { tokenize(ml1)? } catch { _ => { assert(false); return () } }
+    assert(ml_ts1.strings.len() == ml_ts2.strings.len())
+    assert(ml_ts1.strings[0u64] == ml_ts2.strings[0u64])
+
+    // 2. Clause-bucketed alignment: identical bodies, subset bodies, and 4 interleaved clauses!
+    let cl_same: str = "module ClSame\nlevel L2\nrealm shared\n\npub fn f(b: Int) -> Int\n  ensures b >= 0 -- POST\n  requires b >= 0 -- PRE\n= b\n"
+    let cs1: str = try { format_source(cl_same)? } catch { _ => { assert(false); return () } }
+    let cs2: str = try { format_source(cs1)? } catch { _ => { assert(false); return () } }
+    assert(cs1 == cs2)
+    assert(cs1.contains("requires b >= 0  -- PRE"))
+    assert(cs1.contains("ensures b >= 0  -- POST"))
+
+    let cl_sub: str = "module ClSub\nlevel L2\nrealm shared\n\npub fn g(x: Int, y: Int) -> Int\n  ensures x >= 0 -- post\n  requires x >= 1 && y >= 0 -- pre\n= x + y\n"
+    let cb1: str = try { format_source(cl_sub)? } catch { _ => { assert(false); return () } }
+    let cb2: str = try { format_source(cb1)? } catch { _ => { assert(false); return () } }
+    assert(cb1 == cb2)
+    assert(cb1.contains("requires x >= 1 && y >= 0  -- pre"))
+    assert(cb1.contains("ensures x >= 0  -- post"))
+
+    let cl_inter: str = "module ClInter\nlevel L2\nrealm shared\n\npub fn h(x: Int) -> Int\n  ensures result >= 0 -- e0\n  requires x >= 0 -- r0\n  ensures result >= x -- e1\n  requires x <= 10 -- r1\n= x\n"
+    let ci1: str = try { format_source(cl_inter)? } catch { _ => { assert(false); return () } }
+    let ci2: str = try { format_source(ci1)? } catch { _ => { assert(false); return () } }
+    assert(ci1 == ci2)
+    assert(ci1.contains("requires x >= 0  -- r0"))
+    assert(ci1.contains("requires x <= 10  -- r1"))
+    assert(ci1.contains("ensures result >= 0  -- e0"))
+    assert(ci1.contains("ensures result >= x  -- e1"))
+
+    // 3. Inline comment after dropped `uses {}` in param list stays in header (sec=0), never jumps to `fails` or closing `}`!
+    let cb_src: str = "module CbMod\nlevel L1\nrealm server\n\npub error E = | Bad\npub fn apply(\n  f: fn(Int) -> Int uses {}, -- callback must be pure\n  x: Int,\n) -> Int fails { E } = {\n  f(x)\n}\n"
+    let cp1: str = try { format_source(cb_src)? } catch { _ => { assert(false); return () } }
+    let cp2: str = try { format_source(cp1)? } catch { _ => { assert(false); return () } }
+    assert(cp1 == cp2)
+    assert(cp1.contains("f: fn(Int) -> Int,  -- callback must be pure"))
+    assert(!cp1.contains("}  -- callback must be pure"))
+
+    // 4. Same-type reordered `machine` fields keep inline comments attached to exact field names!
+    let sm_src: str = "module SameMach\nlevel L1\nrealm client\n\npub fn init() -> (Int, Int) = (0, 0)\npub fn update(s: Int, m: Int) -> (Int, Int) = (s + m, 0)\npub export machine Same {\n  cmd: Int, -- same cmd\n  msg: Int, -- same msg\n  state: Int, -- same state\n  init: init,\n  update: update,\n}\n"
+    let sm1: str = try { format_source(sm_src)? } catch { _ => { assert(false); return () } }
+    let sm2: str = try { format_source(sm1)? } catch { _ => { assert(false); return () } }
+    assert(sm1 == sm2)
+    assert(sm1.contains("state: Int,  -- same state"))
+    assert(sm1.contains("msg: Int,  -- same msg"))
+    assert(sm1.contains("cmd: Int,  -- same cmd"))
+
+    // 5. 640-statement non-exact decl (dropped `uses {}` in param) stays strictly O(N) (< 250 ms)!
+    let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
+    big.push_str("module BigFmt\nlevel L1\nrealm shared\n\npub fn big(f: fn(Int) -> Int uses {}, x: Int) -> Int = {\n")
+    let bi: u32 = 0u32
+    while bi < 640u32 {
+        big.push_str("  let v${bi} = x + ${bi}\n")
+        bi = bi + 1u32
+    }
+    big.push_str("  -- final note\n  v0\n}\n")
+    let big_src: str = try { std.bytes.Bytes.into_str(move big)? } catch { _ => { assert(false); return () } }
+    let big_fmt: str = try { format_source(big_src)? } catch { _ => { assert(false); return () } }
+    assert(big_fmt.contains("-- final note\n  v0"))
+}

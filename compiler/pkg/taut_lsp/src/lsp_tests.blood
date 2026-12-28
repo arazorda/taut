@@ -446,3 +446,58 @@ test "lsp_transitive_tmi_staleness_and_custom_src_dir_and_inline_toml_comment" {
         let _ = try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => {} }
     }
 }
+
+test "lsp_quoted_trailing_space_cache_dir_and_dot_src_dir" {
+    provide { std.sys.SystemFs } {
+        let root: str = "/tmp/taut_lsp_c150_proj"
+        let _ = try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => {} }
+        std.sys.Fs.make_dir_all("${root}/proof ")?
+        std.sys.Fs.make_dir_all("${root}/proof")?
+        let toml_s: str = "[package]\nname = \"lsp150\"\n[build]\nsrc_dir = \".\"\ncache_dir = \"proof \"\n"
+        std.sys.Fs.write_atomic("${root}/taut.toml", std.bytes.of_str(toml_s).view_of())?
+
+        let dep_src: str = "module Dep\nlevel L3\nrealm shared\npub fn ten() -> Int = 10\n"
+        let demo_src: str = "module Demo\nlevel L3\nrealm shared\nimport Dep\npub fn main_val() -> Int = Dep.ten()\n"
+        std.sys.Fs.write_atomic("${root}/Dep.tt", std.bytes.of_str(dep_src).view_of())?
+        std.sys.Fs.write_atomic("${root}/Demo.tt", std.bytes.of_str(demo_src).view_of())?
+
+        let dep_ast: taut_syntax.Ast = try { taut_syntax.parse_module(dep_src, false)? } catch { _ => { assert false; return } }
+        let demo_ast: taut_syntax.Ast = try { taut_syntax.parse_module(demo_src, false)? } catch { _ => { assert false; return } }
+        let z32: [u8; 32] = taut_cache.zero_digest()
+        let dep_fp: [u8; 32] = taut_cache.compute_fp_ast(dep_ast)
+        let demo_fp: [u8; 32] = taut_cache.compute_fp_ast(demo_ast)
+        let empty_names: Vec<str> = Vec.new()
+        let empty_fps: Vec<[u8; 32]> = Vec.new()
+        let empty_tags: Vec<u8> = Vec.new()
+        let dep_tfp: [u8; 32] = taut_cache.compute_fp_assurance_transitive(z32, empty_names.view_of(), empty_fps.view_of(), empty_tags.view_of())
+        let demo_tfp: [u8; 32] = taut_cache.compute_fp_assurance_transitive(z32, ["Dep"], [dep_tfp], [taut_cache.EVIDENCE_PROVED])
+
+        // Write valid `.tmi` ONLY into `"proof "` (trailing space preserved!), NOT `"proof"`.
+        std.sys.Fs.write_atomic("${root}/proof /${taut_cache.cache_file_name("Dep")}", taut_cache.encode_tmi(mk_test_tmi("Dep", dep_fp, dep_tfp, ["Dep.ten"])).view_of())?
+        std.sys.Fs.write_atomic("${root}/proof /${taut_cache.cache_file_name("Demo")}", taut_cache.encode_tmi(mk_test_tmi("Demo", demo_fp, demo_tfp, ["Demo.main_val"])).view_of())?
+
+        let st: LspState = LspState.new()
+        let _ = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":${json_str(path_to_uri(root))}}}")
+        let demo_uri: str = path_to_uri("${root}/Demo.tt")
+
+        // 1. Root-level `Demo.tt` importing `Dep.tt` with `src_dir = "."` has ZERO diagnostics!
+        let ro: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":${json_str(demo_uri)},\"languageId\":\"taut\",\"version\":1,\"text\":${json_str(demo_src)}}}}")
+        assert ro.messages[0u64].contains("\"diagnostics\":[]")
+
+        // 2. Trailing-space `cache_dir = "proof "` resolves exact `.tmi` -> `Proved (bare)`!
+        let r_hov: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":${json_str(demo_uri)}},\"position\":{\"line\":4,\"character\":33}}}")
+        assert r_hov.messages[0u64].contains("pub fn ten() -> Int")
+        assert r_hov.messages[0u64].contains("Proved (bare)")
+        let r_def: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":${json_str(demo_uri)}},\"position\":{\"line\":4,\"character\":33}}}")
+        assert r_def.messages[0u64].contains("/Dep.tt")
+        let r_cl: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/codeLens\",\"params\":{\"textDocument\":{\"uri\":${json_str(demo_uri)}}}}")
+        assert r_cl.messages[0u64].contains("Proved (bare)")
+
+        // 3. Removing `"proof "` leaves `"proof"` empty -> badge drops to `Unchecked` (never trims!).
+        let _ = try { std.sys.Fs.remove_tree("${root}/proof ")? } catch { std.sys.IoError { .. } => {} }
+        let r_cl2: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/codeLens\",\"params\":{\"textDocument\":{\"uri\":${json_str(demo_uri)}}}}")
+        assert r_cl2.messages[0u64].contains("Unchecked")
+
+        let _ = try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => {} }
+    }
+}

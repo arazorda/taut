@@ -1727,9 +1727,150 @@ fn range_is_exact(
     true
 }
 
-fn match_decl_tok(
+struct TokTag {
+    sec: u8,
+    ord: u32,
+}
+
+fn line_is_ml_str(line: view str) -> bool {
+    let t: view str = trim_ws_slice(line)
+    t.len() >= 2u64 && t.byte(0u64) == 92u8 && t.byte(1u64) == 92u8
+}
+
+fn tok_bucket_key(tk: Token, src: view str, sec: u8, ord: u32) -> str {
+    let ks: str = TokenKind.as_str(tk.kind)
+    match tk.kind {
+        TokenKind.Ident | TokenKind.UpperIdent | TokenKind.IntLit
+        | TokenKind.DecimalLit | TokenKind.FloatLit => {
+            let txt: view str = src[tk.start.to_u64()..tk.end.to_u64()]
+            "${sec}:${ord}:${ks}:${txt}"
+        },
+        _ => "${sec}:${ord}:${ks}",
+    }
+}
+
+/// Computes clause/section tags for tokens in `[lo..hi)`:
+/// `sec`: `0=header/params/machine`, `1=requires`, `2=ensures`, `3=uses`, `4=fails`,
+/// `5=decreases`, `6=invariant`, `7=body`.
+/// Only switches sections at top-level of the decl (`depth == 0`, `!in_body`) so
+/// `fn(...) uses {}` / `fails { E }` inside parameters stay in `sec=0`.
+fn compute_decl_tags(toks: Vec<Token>, lo: u64, hi: u64) -> Vec<TokTag> {
+    let len: u64 = hi - lo
+    let tags: Vec<TokTag> = Vec.with_capacity(len)
+    let p_depth: i32 = 0i32
+    let b_depth: i32 = 0i32
+    let k_depth: i32 = 0i32
+    let sec: u8 = 0u8
+    let cur_ord: u32 = 0u32
+    let in_body: bool = false
+    let c_req: u32 = 0u32
+    let c_ens: u32 = 0u32
+    let c_use: u32 = 0u32
+    let c_fai: u32 = 0u32
+    let c_dec: u32 = 0u32
+    let c_inv: u32 = 0u32
+
+    let i: u64 = lo
+    while i < hi {
+        let tk: Token = toks[i]
+        if !in_body && p_depth == 0i32 && b_depth == 0i32 && k_depth == 0i32 {
+            match tk.kind {
+                TokenKind.KwRequires => { sec = 1u8; cur_ord = c_req; c_req = c_req + 1u32 },
+                TokenKind.KwEnsures => { sec = 2u8; cur_ord = c_ens; c_ens = c_ens + 1u32 },
+                TokenKind.KwUses => { sec = 3u8; cur_ord = c_use; c_use = c_use + 1u32 },
+                TokenKind.KwFails => { sec = 4u8; cur_ord = c_fai; c_fai = c_fai + 1u32 },
+                TokenKind.KwDecreases => { sec = 5u8; cur_ord = c_dec; c_dec = c_dec + 1u32 },
+                TokenKind.KwInvariant => { sec = 6u8; cur_ord = c_inv; c_inv = c_inv + 1u32 },
+                TokenKind.Eq => { sec = 7u8; cur_ord = 0u32; in_body = true },
+                _ => {},
+            }
+        }
+        tags.push(TokTag { sec, ord: cur_ord })
+        match tk.kind {
+            TokenKind.LParen => { p_depth = p_depth + 1i32 },
+            TokenKind.RParen => { if p_depth > 0i32 { p_depth = p_depth - 1i32 } },
+            TokenKind.LBrace => { b_depth = b_depth + 1i32 },
+            TokenKind.RBrace => { if b_depth > 0i32 { b_depth = b_depth - 1i32 } },
+            TokenKind.LBracket => { k_depth = k_depth + 1i32 },
+            TokenKind.RBracket => { if k_depth > 0i32 { k_depth = k_depth - 1i32 } },
+            _ => {},
+        }
+        i = i + 1u64
+    }
+    tags
+}
+
+fn tag_eq(a: TokTag, b: TokTag) -> bool {
+    a.sec == b.sec && a.ord == b.ord
+}
+
+fn build_decl_occs(
+    toks: Vec<Token>,
+    tags: Vec<TokTag>,
+    src: view str,
+    lo: u64,
+    hi: u64,
+) -> Vec<u64> {
+    let len: u64 = hi - lo
+    let occs: Vec<u64> = Vec.with_capacity(len)
+    let counts: std.Map<str, u64> = std.Map.new()
+    let i: u64 = 0u64
+    while i < len {
+        let tg: TokTag = tags[i]
+        let key: str = tok_bucket_key(toks[lo + i], src, tg.sec, tg.ord)
+        let cur: u64 = try { counts.get(key)? } catch { std.NotFound { .. } => 0u64 }
+        occs.push(cur)
+        counts.insert(key, cur + 1u64)
+        i = i + 1u64
+    }
+    occs
+}
+
+struct FmtBuckets {
+    ids: std.Map<str, u64>,
+    vecs: Vec<Vec<u64>>,
+}
+
+fn build_fmt_buckets(
+    toks: Vec<Token>,
+    tags: Vec<TokTag>,
+    src: view str,
+    lo: u64,
+    hi: u64,
+) -> FmtBuckets {
+    let ids: std.Map<str, u64> = std.Map.new()
+    let vecs: Vec<Vec<u64>> = Vec.new()
+    let len: u64 = hi - lo
+    let i: u64 = 0u64
+    while i < len {
+        let tg: TokTag = tags[i]
+        let key: str = tok_bucket_key(toks[lo + i], src, tg.sec, tg.ord)
+        let bid_opt: Option<u64> = try { Option.Some(ids.get(key)?) } catch { std.NotFound { .. } => Option.None }
+        match bid_opt {
+            .Some(bid) => {
+                vecs[bid].push(lo + i)
+            },
+            .None => {
+                let bid: u64 = vecs.len()
+                let nv: Vec<u64> = Vec.new()
+                nv.push(lo + i)
+                vecs.push(nv)
+                ids.insert(key, bid)
+            },
+        }
+        i = i + 1u64
+    }
+    FmtBuckets { ids, vecs }
+}
+
+fn match_decl_tok_indexed(
     src_toks: Vec<Token>,
     fmt_toks: Vec<Token>,
+    s_tags: Vec<TokTag>,
+    f_tags: Vec<TokTag>,
+    s_occs: Vec<u64>,
+    f_occs: Vec<u64>,
+    f_buckets: FmtBuckets,
     src: view str,
     fmt: view str,
     s_lo: u64,
@@ -1738,54 +1879,73 @@ fn match_decl_tok(
     f_hi: u64,
     si: u64,
     is_inline: bool,
-    exact: bool,
 ) -> Option<u64> {
-    if exact {
-        return .Some(f_lo + (si - s_lo))
-    }
-    let s_occ: u64 = tok_occ_in_range(src_toks, src, s_lo, si)
     let s_rel: u64 = si - s_lo
+    let st: TokTag = s_tags[s_rel]
+    let s_occ: u64 = s_occs[s_rel]
+    let key: str = tok_bucket_key(src_toks[si], src, st.sec, st.ord)
+    let bid: u64 = try { f_buckets.ids.get(key)? } catch { std.NotFound { .. } => return .None }
+    let cands: view Vec<u64> = f_buckets.vecs[bid]
+    if cands.len() == 0u64 {
+        return .None
+    }
+    // O(1) fast path for large buckets of identical tokens (e.g. 1,200 `let` statements).
+    if cands.len() > 16u64 {
+        let pick: u64 = if s_occ < cands.len() { s_occ } else { cands.len() - 1u64 }
+        return .Some(cands[pick])
+    }
+
     let best_fi: u64 = NO_SIG
     let best_score: i64 = -1i64
     let best_dist: u64 = NO_SIG
-
-    let fi: u64 = f_lo
-    while fi < f_hi {
-        if sig_tok_eq(src_toks[si], fmt_toks[fi], src, fmt) {
-            let score: i64 = 1i64
-            if is_inline {
-                if si > s_lo && fi > f_lo && sig_tok_eq(src_toks[si - 1u64], fmt_toks[fi - 1u64], src, fmt) {
-                    score = score + 8i64
-                }
-                if si >= s_lo + 2u64 && fi >= f_lo + 2u64 && sig_tok_eq(src_toks[si - 2u64], fmt_toks[fi - 2u64], src, fmt) {
-                    score = score + 4i64
-                }
-                if si + 1u64 < s_hi && fi + 1u64 < f_hi && sig_tok_eq(src_toks[si + 1u64], fmt_toks[fi + 1u64], src, fmt) {
-                    score = score + 2i64
-                }
-            } else {
-                if si + 1u64 < s_hi && fi + 1u64 < f_hi && sig_tok_eq(src_toks[si + 1u64], fmt_toks[fi + 1u64], src, fmt) {
-                    score = score + 8i64
-                }
-                if si + 2u64 < s_hi && fi + 2u64 < f_hi && sig_tok_eq(src_toks[si + 2u64], fmt_toks[fi + 2u64], src, fmt) {
-                    score = score + 4i64
-                }
-                if si > s_lo && fi > f_lo && sig_tok_eq(src_toks[si - 1u64], fmt_toks[fi - 1u64], src, fmt) {
-                    score = score + 2i64
-                }
+    let ci: u64 = 0u64
+    while ci < cands.len() {
+        let fi: u64 = cands[ci]
+        let f_rel: u64 = fi - f_lo
+        let score: i64 = 1i64
+        if is_inline {
+            if si > s_lo && fi > f_lo
+                && tag_eq(s_tags[s_rel - 1u64], f_tags[f_rel - 1u64])
+                && sig_tok_eq(src_toks[si - 1u64], fmt_toks[fi - 1u64], src, fmt) {
+                score = score + 8i64
             }
-            if tok_occ_in_range(fmt_toks, fmt, f_lo, fi) == s_occ {
+            if si >= s_lo + 2u64 && fi >= f_lo + 2u64
+                && tag_eq(s_tags[s_rel - 2u64], f_tags[f_rel - 2u64])
+                && sig_tok_eq(src_toks[si - 2u64], fmt_toks[fi - 2u64], src, fmt) {
+                score = score + 8i64
+            }
+            if si + 1u64 < s_hi && fi + 1u64 < f_hi
+                && tag_eq(s_tags[s_rel + 1u64], f_tags[f_rel + 1u64])
+                && sig_tok_eq(src_toks[si + 1u64], fmt_toks[fi + 1u64], src, fmt) {
                 score = score + 2i64
             }
-            let f_rel: u64 = fi - f_lo
-            let dist: u64 = if f_rel >= s_rel { f_rel - s_rel } else { s_rel - f_rel }
-            if score > best_score || (score == best_score && dist < best_dist) {
-                best_score = score
-                best_dist = dist
-                best_fi = fi
+        } else {
+            if si + 1u64 < s_hi && fi + 1u64 < f_hi
+                && tag_eq(s_tags[s_rel + 1u64], f_tags[f_rel + 1u64])
+                && sig_tok_eq(src_toks[si + 1u64], fmt_toks[fi + 1u64], src, fmt) {
+                score = score + 8i64
+            }
+            if si + 2u64 < s_hi && fi + 2u64 < f_hi
+                && tag_eq(s_tags[s_rel + 2u64], f_tags[f_rel + 2u64])
+                && sig_tok_eq(src_toks[si + 2u64], fmt_toks[fi + 2u64], src, fmt) {
+                score = score + 4i64
+            }
+            if si > s_lo && fi > f_lo
+                && tag_eq(s_tags[s_rel - 1u64], f_tags[f_rel - 1u64])
+                && sig_tok_eq(src_toks[si - 1u64], fmt_toks[fi - 1u64], src, fmt) {
+                score = score + 2i64
             }
         }
-        fi = fi + 1u64
+        if f_occs[f_rel] == s_occ {
+            score = score + 2i64
+        }
+        let dist: u64 = if f_rel >= s_rel { f_rel - s_rel } else { s_rel - f_rel }
+        if score > best_score || (score == best_score && dist < best_dist) {
+            best_score = score
+            best_dist = dist
+            best_fi = fi
+        }
+        ci = ci + 1u64
     }
     if best_fi == NO_SIG { .None } else { .Some(best_fi) }
 }
@@ -1805,10 +1965,25 @@ fn find_decl_for_tok(ranges: Vec<(u64, u64)>, tok_idx: u64) -> Option<u64> {
     .None
 }
 
+fn strings_equal_vec(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
 /// Parses, canonically formats, and preserves `--` line and trailing comments using:
 /// 1. Inter-token-gap extraction (never touches `--` inside `"..."` or `\\...` literals),
-/// 2. Per-declaration slicing + `(kind, text)` context alignment (handles inserted `|`,
-///    dropped `uses {}`/`{ E }`, reordered `machine` fields, and reordered contract clauses).
+/// 2. Per-declaration slicing + clause-bucketed O(N) `(sec, ord, kind, text)` alignment,
+/// 3. Never appending inline comments onto `\\` lines,
+/// 4. Post-format re-tokenize invariant guaranteeing zero string literal value change.
 pub fn format_source(src: view str) -> str fails { SyntaxDiag } {
     let ast: Ast = parse_module(src, false)?
     let formatted: str = format_module(ast)
@@ -1833,41 +2008,114 @@ pub fn format_source(src: view str) -> str fails { SyntaxDiag } {
     let eof_cmts: Vec<str> = Vec.new()
 
     let fmt_ts_opt: Option<TokenStream> = try { Option.Some(tokenize(formatted)?) } catch { SyntaxDiag { .. } => Option.None }
+    let orig_strings: Vec<str> = Vec.new()
+    let have_orig_strings: bool = false
     match fmt_ts_opt {
         .Some(fmt_ts) => {
+            have_orig_strings = true
+            let si0: u64 = 0u64
+            while si0 < fmt_ts.strings.len() {
+                orig_strings.push(fmt_ts.strings[si0].clone())
+                si0 = si0 + 1u64
+            }
             let (_, fmt_toks) = extract_comments_from_gaps(formatted, fmt_ts)
             let src_decls: Vec<(u64, u64)> = split_decl_ranges(src_toks, src)
             let fmt_decls: Vec<(u64, u64)> = split_decl_ranges(fmt_toks, formatted)
             let same_decls: bool = src_decls.len() == fmt_decls.len() && src_decls.len() > 0u64
-            let decl_exact: Vec<bool> = Vec.with_capacity(src_decls.len())
-            if same_decls {
-                let di: u64 = 0u64
-                while di < src_decls.len() {
-                    let (s_lo, s_hi) = src_decls[di]
-                    let (f_lo, f_hi) = fmt_decls[di]
-                    decl_exact.push(range_is_exact(src_toks, fmt_toks, src, formatted, s_lo, s_hi, f_lo, f_hi))
-                    di = di + 1u64
-                }
-            }
-            let whole_exact: bool = !same_decls
-                && range_is_exact(src_toks, fmt_toks, src, formatted, 0u64, src_toks.len(), 0u64, fmt_toks.len())
+            let n_decls: u64 = if same_decls { src_decls.len() } else { 1u64 }
 
-            let ci: u64 = 0u64
-            while ci < comments.len() {
-                let rc: view RawComment = comments[ci]
-                let anchor_si: u64 = if rc.is_inline { rc.prev_sig } else { rc.next_sig }
-                let placed: bool = false
-                if anchor_si != NO_SIG && anchor_si < src_toks.len() {
-                    let d_opt: Option<u64> = if same_decls { find_decl_for_tok(src_decls, anchor_si) } else { Option.None }
-                    let (s_lo, s_hi, f_lo, f_hi, is_ex): (u64, u64, u64, u64, bool) = match d_opt {
-                        .Some(di2) => {
-                            let (sl, sh) = src_decls[di2]
-                            let (fl, fh) = fmt_decls[di2]
-                            (sl, sh, fl, fh, decl_exact[di2])
-                        },
-                        .None => (0u64, src_toks.len(), 0u64, fmt_toks.len(), whole_exact),
+            // Group comments by declaration so we only index decls that actually have comments
+            // AND align strictly O(N) per declaration.
+            let cmts_by_decl: Vec<Vec<u64>> = Vec.with_capacity(n_decls)
+            let d0: u64 = 0u64
+            while d0 < n_decls {
+                cmts_by_decl.push(Vec.new())
+                d0 = d0 + 1u64
+            }
+            let ci_g: u64 = 0u64
+            while ci_g < comments.len() {
+                let rc_g: view RawComment = comments[ci_g]
+                let a_si: u64 = if rc_g.is_inline { rc_g.prev_sig } else { rc_g.next_sig }
+                if a_si == NO_SIG || a_si >= src_toks.len() {
+                    eof_cmts.push(rc_g.text.clone())
+                } else if same_decls {
+                    match find_decl_for_tok(src_decls, a_si) {
+                        .Some(di) => cmts_by_decl[di].push(ci_g),
+                        .None => eof_cmts.push(rc_g.text.clone()),
                     }
-                    match match_decl_tok(src_toks, fmt_toks, src, formatted, s_lo, s_hi, f_lo, f_hi, anchor_si, rc.is_inline, is_ex) {
+                } else {
+                    cmts_by_decl[0u64].push(ci_g)
+                }
+                ci_g = ci_g + 1u64
+            }
+
+            let di: u64 = 0u64
+            while di < n_decls {
+                let d_cmts: view Vec<u64> = cmts_by_decl[di]
+                if d_cmts.len() == 0u64 {
+                    di = di + 1u64
+                    continue
+                }
+                let (s_lo, s_hi, f_lo, f_hi): (u64, u64, u64, u64) = if same_decls {
+                    let (sl, sh) = src_decls[di]
+                    let (fl, fh) = fmt_decls[di]
+                    (sl, sh, fl, fh)
+                } else {
+                    (0u64, src_toks.len(), 0u64, fmt_toks.len())
+                }
+                let exact: bool = range_is_exact(src_toks, fmt_toks, src, formatted, s_lo, s_hi, f_lo, f_hi)
+                let s_tags: Vec<TokTag> = if exact { Vec.new() } else { compute_decl_tags(src_toks, s_lo, s_hi) }
+                let f_tags: Vec<TokTag> = if exact { Vec.new() } else { compute_decl_tags(fmt_toks, f_lo, f_hi) }
+                let s_occs: Vec<u64> = if exact { Vec.new() } else { build_decl_occs(src_toks, s_tags, src, s_lo, s_hi) }
+                let f_occs: Vec<u64> = if exact { Vec.new() } else { build_decl_occs(fmt_toks, f_tags, formatted, f_lo, f_hi) }
+                let f_buckets: FmtBuckets = if exact { FmtBuckets { ids: std.Map.new(), vecs: Vec.new() } } else { build_fmt_buckets(fmt_toks, f_tags, formatted, f_lo, f_hi) }
+
+                let k_ci: u64 = 0u64
+                while k_ci < d_cmts.len() {
+                    let rc: view RawComment = comments[d_cmts[k_ci]]
+                    let anchor_si: u64 = if rc.is_inline { rc.prev_sig } else { rc.next_sig }
+                    let matched_fi: Option<u64> = if exact {
+                        .Some(f_lo + (anchor_si - s_lo))
+                    } else {
+                        let m0: Option<u64> = match_decl_tok_indexed(
+                            src_toks, fmt_toks, s_tags, f_tags, s_occs, f_occs, f_buckets,
+                            src, formatted, s_lo, s_hi, f_lo, f_hi, anchor_si, rc.is_inline,
+                        )
+                        match m0 {
+                            .Some(v) => .Some(v),
+                            .None => {
+                                // Surviving same-line fallback within the same section (e.g. dropped `uses {}` / `fails { E }`).
+                                if rc.is_inline {
+                                    let a_rel: u64 = anchor_si - s_lo
+                                    let a_sec: u8 = s_tags[a_rel].sec
+                                    let a_line: u32 = src_toks[anchor_si].end_line
+                                    let found: Option<u64> = .None
+                                    let back: u64 = anchor_si
+                                    while back > s_lo {
+                                        back = back - 1u64
+                                        let b_rel: u64 = back - s_lo
+                                        if s_tags[b_rel].sec != a_sec || src_toks[back].end_line != a_line {
+                                            break
+                                        }
+                                        let mb: Option<u64> = match_decl_tok_indexed(
+                                            src_toks, fmt_toks, s_tags, f_tags, s_occs, f_occs, f_buckets,
+                                            src, formatted, s_lo, s_hi, f_lo, f_hi, back, true,
+                                        )
+                                        if !(mb is .None) {
+                                            found = mb
+                                            break
+                                        }
+                                    }
+                                    found
+                                } else {
+                                    .None
+                                }
+                            },
+                        }
+                    }
+
+                    let placed: bool = false
+                    match matched_fi {
                         .Some(fi) => {
                             let tok: Token = fmt_toks[fi]
                             if !rc.is_inline {
@@ -1877,12 +2125,20 @@ pub fn format_source(src: view str) -> str fails { SyntaxDiag } {
                                     placed = true
                                 }
                             } else {
+                                let start_l: u64 = if tok.line > 0u32 { (tok.line - 1u32).to_u64() } else { 0u64 }
                                 let al: u64 = if tok.end_line > 0u32 { (tok.end_line - 1u32).to_u64() } else { 0u64 }
                                 let next_same_line: bool = (fi + 1u64) < fmt_toks.len()
                                     && fmt_toks[fi + 1u64].line > 0u32
                                     && (fmt_toks[fi + 1u64].line - 1u32).to_u64() == al
                                 if al < n_lines {
-                                    if next_same_line {
+                                    if line_is_ml_str(fmt_lines[al]) || tok.kind == TokenKind.MultilineStringLit {
+                                        // NEVER append an inline comment onto a `\\` multiline string line!
+                                        if (al + 1u64) < n_lines && trim_ws_slice(fmt_lines[al + 1u64]) == "," {
+                                            inline_by_line[al + 1u64].push(rc.text.clone())
+                                        } else {
+                                            lead_by_line[start_l].push(rc.text.clone())
+                                        }
+                                    } else if next_same_line {
                                         lead_by_line[al].push(rc.text.clone())
                                     } else {
                                         inline_by_line[al].push(rc.text.clone())
@@ -1894,26 +2150,21 @@ pub fn format_source(src: view str) -> str fails { SyntaxDiag } {
                         .None => {},
                     }
                     if !placed {
-                        match d_opt {
-                            .Some(di3) => {
-                                let (_, fh3) = fmt_decls[di3]
-                                if fh3 > 0u64 {
-                                    let end_tok: Token = fmt_toks[fh3 - 1u64]
-                                    let el: u64 = if end_tok.end_line > 0u32 { (end_tok.end_line - 1u32).to_u64() } else { 0u64 }
-                                    if el < n_lines {
-                                        trail_by_line[el].push(rc.text.clone())
-                                        placed = true
-                                    }
-                                }
-                            },
-                            .None => {},
+                        if same_decls && f_hi > 0u64 {
+                            let end_tok: Token = fmt_toks[f_hi - 1u64]
+                            let el: u64 = if end_tok.end_line > 0u32 { (end_tok.end_line - 1u32).to_u64() } else { 0u64 }
+                            if el < n_lines {
+                                trail_by_line[el].push(rc.text.clone())
+                            } else {
+                                eof_cmts.push(rc.text.clone())
+                            }
+                        } else {
+                            eof_cmts.push(rc.text.clone())
                         }
                     }
+                    k_ci = k_ci + 1u64
                 }
-                if !placed {
-                    eof_cmts.push(rc.text.clone())
-                }
-                ci = ci + 1u64
+                di = di + 1u64
             }
         },
         .None => {
@@ -1940,11 +2191,13 @@ pub fn format_source(src: view str) -> str fails { SyntaxDiag } {
         }
         out.push_str(fl)
         let ics: view Vec<str> = inline_by_line[fi]
-        let m: u64 = 0u64
-        while m < ics.len() {
-            out.push_str("  ")
-            out.push_str(ics[m])
-            m = m + 1u64
+        if ics.len() > 0u64 && !line_is_ml_str(fl) {
+            let m: u64 = 0u64
+            while m < ics.len() {
+                out.push_str("  ")
+                out.push_str(ics[m])
+                m = m + 1u64
+            }
         }
         out.push_byte(10u8)
         let tcs: view Vec<str> = trail_by_line[fi]
@@ -1962,5 +2215,17 @@ pub fn format_source(src: view str) -> str fails { SyntaxDiag } {
         out.push_byte(10u8)
         ek = ek + 1u64
     }
-    try { out.to_str()? } catch { std.Malformed { .. } => formatted }
+    let result: str = try { out.to_str()? } catch { std.Malformed { .. } => return formatted }
+    if have_orig_strings {
+        let ok_strs: bool = try {
+            let res_ts: TokenStream = tokenize(result)?
+            strings_equal_vec(orig_strings, res_ts.strings)
+        } catch {
+            SyntaxDiag { .. } => false,
+        }
+        if !ok_strs {
+            return formatted
+        }
+    }
+    result
 }
