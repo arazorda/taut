@@ -516,7 +516,9 @@ pub export fn add1(x: Int) -> Int
         `§5b emitted _runtime.mjs must come from verified in-memory StdSnapshot (missing marker)`,
       );
 
-      // 5c. `--allow-unpinned-std` HARD-REJECTED under `--ci` across verify, build --verified, and audit!
+      // 5c. `--allow-unpinned-std` HARD-REJECTED under `--ci` AND unconditionally under `tautc audit`!
+      const auditPinnedOk = runCmd(bin, ["audit", "--std-dir", pinnedStd, proj]);
+      check(auditPinnedOk.status === 0, `§5c audit with pinned --std-dir must succeed:\n${auditPinnedOk.stdout}\n${auditPinnedOk.stderr}`);
       const ciCases: Array<[string, string[]]> = [
         ["verify --ci (with --std-dir)", ["verify", "--ci", "--std-dir", unpinnedStd, "--allow-unpinned-std", proj]],
         ["verify --ci (no --std-dir)", ["verify", "--ci", "--allow-unpinned-std", proj]],
@@ -524,6 +526,8 @@ pub export fn add1(x: Int) -> Int
         ["build --verified --ci (no --std-dir)", ["build", "--js", "--verified", "--ci", "--allow-unpinned-std", proj, "--out", join(proj, "out_ci2")]],
         ["audit --ci (with --std-dir)", ["audit", "--ci", "--std-dir", unpinnedStd, "--allow-unpinned-std", proj]],
         ["audit --ci (no --std-dir)", ["audit", "--ci", "--allow-unpinned-std", proj]],
+        ["audit (with --std-dir, no --ci)", ["audit", "--std-dir", unpinnedStd, "--allow-unpinned-std", proj]],
+        ["audit (no --std-dir, no --ci)", ["audit", "--allow-unpinned-std", proj]],
       ];
       for (const [label, cArgs] of ciCases) {
         const r = runCmd(bin, cArgs);
