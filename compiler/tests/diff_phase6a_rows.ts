@@ -424,6 +424,62 @@ pub layer InnerClock provides { Clock } = provide {
 
 pub fn read_clock() -> Int uses { Clock } = Clock.now()
 
+pub fn mk_clock_reader() -> fn() -> Int uses { Clock } = fn() => Clock.now()
+
+pub fn test_mk_closure_from_pure() -> Int = {
+  let reader = mk_clock_reader()
+  let a = with_layer(OuterClock, reader)
+  let b = with_layer(InnerClock, reader)
+  a * 1000 + b
+}
+
+pub fn dbl(x: Int) -> Int = x * 2
+
+pub fn pick_cb(flag: Bool) -> fn(Int) -> Int uses { Clock } =
+  if flag { dbl } else { fn(x) => Clock.now() + x }
+
+pub fn test_let_annot_widen() -> Int =
+  with_layer(OuterClock, fn() => {
+    let f: fn(Int) -> Int uses { Clock } = dbl
+    f(7)
+  })
+
+pub fn test_if_branch_widen_true() -> Int =
+  with_layer(OuterClock, fn() => {
+    let f: fn(Int) -> Int uses { Clock } = if true { dbl } else { fn(x) => Clock.now() + x }
+    f(7)
+  })
+
+pub fn test_if_branch_widen_false() -> Int =
+  with_layer(OuterClock, fn() => {
+    let f: fn(Int) -> Int uses { Clock } = if false { dbl } else { fn(x) => Clock.now() + x }
+    f(7)
+  })
+
+pub fn read_clock_add(x: Int) -> Int uses { Clock } = Clock.now() + x
+
+pub fn test_if_unannot_widen() -> Int =
+  with_layer(OuterClock, fn() => {
+    let f = if false { read_clock_add } else { dbl }
+    f(7)
+  })
+
+pub fn test_match_widen() -> Int =
+  with_layer(OuterClock, fn() => {
+    let f: fn(Int) -> Int uses { Clock } = match true {
+      true => dbl,
+      false => fn(x) => Clock.now() + x,
+    }
+    f(7)
+  })
+
+pub fn test_ret_widen() -> Int =
+  with_layer(OuterClock, fn() => {
+    let f = pick_cb(flag: true)
+    let g = pick_cb(flag: false)
+    f(7) + g(7)
+  })
+
 pub fn test_prebuilt_lambda() -> Int =
   with_layer(OuterClock, fn() => {
     let f: fn() -> Int uses { Clock } = fn() => Clock.now()
@@ -451,11 +507,45 @@ pub fn test_top_fn_ref() -> Int =
         // Expected: 100 * 10000 + 999 * 10 + 1 = 1009991
         check(mod.test_prebuilt_lambda() === 1009991, `§4 JS prebuilt lambda observes InnerClock (got ${mod.test_prebuilt_lambda()})`);
         check(mod.test_top_fn_ref() === 1009991, `§4 JS top-level fn ref observes InnerClock (got ${mod.test_top_fn_ref()})`);
+        check(mod.test_mk_closure_from_pure() === 100999, `§4 JS pure fn returning cap closure observes dynamic _ctx (H3) == 100999 (got ${mod.test_mk_closure_from_pure()})`);
+        check(mod.test_let_annot_widen() === 14, `§4 JS let-annot pure->caps widen == 14 (got ${mod.test_let_annot_widen()})`);
+        check(mod.test_if_branch_widen_true() === 14, `§4 JS if-branch widen(true) == 14 (got ${mod.test_if_branch_widen_true()})`);
+        check(mod.test_if_branch_widen_false() === 107, `§4 JS if-branch widen(false) == 107 (got ${mod.test_if_branch_widen_false()})`);
+        check(mod.test_if_unannot_widen() === 14, `§4 JS unannotated if-branch widen == 14 (got ${mod.test_if_unannot_widen()})`);
+        check(mod.test_match_widen() === 14, `§4 JS match-branch widen == 14 (got ${mod.test_match_widen()})`);
+        check(mod.test_ret_widen() === 121, `§4 JS return-position widen == 121 (got ${mod.test_ret_widen()})`);
 
         const i1 = interpEvalFn(bin, proj, "App.DynCtx", "test_prebuilt_lambda");
         const i2 = interpEvalFn(bin, proj, "App.DynCtx", "test_top_fn_ref");
+        const iMk = interpEvalFn(bin, proj, "App.DynCtx", "test_mk_closure_from_pure");
+        const i3 = interpEvalFn(bin, proj, "App.DynCtx", "test_let_annot_widen");
+        const i4 = interpEvalFn(bin, proj, "App.DynCtx", "test_if_branch_widen_true");
+        const i5 = interpEvalFn(bin, proj, "App.DynCtx", "test_if_branch_widen_false");
+        const i6 = interpEvalFn(bin, proj, "App.DynCtx", "test_match_widen");
+        const i7 = interpEvalFn(bin, proj, "App.DynCtx", "test_ret_widen");
         check(i1.ok && i1.value === 1009991, `§4 interp prebuilt lambda == 1009991 (got ${i1.raw})`);
         check(i2.ok && i2.value === 1009991, `§4 interp top fn ref == 1009991 (got ${i2.raw})`);
+        check(iMk.ok && iMk.value === 100999, `§4 interp pure fn returning cap closure (H3) == 100999 (got ${iMk.raw})`);
+        check(i3.ok && i3.value === 14, `§4 interp let-annot widen == 14 (got ${i3.raw})`);
+        check(i4.ok && i4.value === 14, `§4 interp if-branch widen(true) == 14 (got ${i4.raw})`);
+        check(i5.ok && i5.value === 107, `§4 interp if-branch widen(false) == 107 (got ${i5.raw})`);
+        check(i6.ok && i6.value === 14, `§4 interp match widen == 14 (got ${i6.raw})`);
+        check(i7.ok && i7.value === 121, `§4 interp ret widen == 121 (got ${i7.raw})`);
+      }
+
+      // Also verify --runtime-check-specs (_cFn$ contract mode) preserves exact _ctx eta-adaptation!
+      const outDirSpecs = join(proj, "out_specs");
+      const bs = runBin(bin, ["build", "--js", "--runtime-check-specs", "--no-cache", proj, "--out", outDirSpecs]);
+      check(bs.status === 0, `§4 build --js --runtime-check-specs failed: ${bs.stderr} ${bs.stdout}`);
+      if (bs.status === 0) {
+        const modPathS = join(outDirSpecs, "_internal/App.DynCtx.mjs");
+        const modS = await import(pathToFileURL(modPathS).href);
+        check(modS.test_mk_closure_from_pure() === 100999, `§4 --runtime-check-specs pure fn returning cap closure (H3) == 100999 (got ${modS.test_mk_closure_from_pure()})`);
+        check(modS.test_let_annot_widen() === 14, `§4 --runtime-check-specs let-annot widen == 14 (got ${modS.test_let_annot_widen()})`);
+        check(modS.test_if_branch_widen_true() === 14, `§4 --runtime-check-specs if-branch widen(true) == 14 (got ${modS.test_if_branch_widen_true()})`);
+        check(modS.test_if_branch_widen_false() === 107, `§4 --runtime-check-specs if-branch widen(false) == 107 (got ${modS.test_if_branch_widen_false()})`);
+        check(modS.test_match_widen() === 14, `§4 --runtime-check-specs match widen == 14 (got ${modS.test_match_widen()})`);
+        check(modS.test_ret_widen() === 121, `§4 --runtime-check-specs ret widen == 121 (got ${modS.test_ret_widen()})`);
       }
     }
 
@@ -719,6 +809,10 @@ pub fn ignore_first(unused: Int, f: fn(Int) -> Int uses sync e fails x) -> Int u
   f(1)?
 
 @transparent
+pub fn apply_plus1(x: Int, f: fn(Int) -> Int uses sync e fails x) -> Int uses sync e fails x =
+  f(x)? + 1
+
+@transparent
 pub fn id_tr(x: Int) -> Int = x
 `,
       );
@@ -730,6 +824,8 @@ level L3
 realm shared
 import Std.Opt
 
+pub error E = | Zero
+
 pub fn inc_opt(o: Opt.Opt(Int)) -> Opt.Opt(Int)
   requires match o {
     Opt.Opt.None => true,
@@ -740,6 +836,39 @@ pub fn inc_opt(o: Opt.Opt(Int)) -> Opt.Opt(Int)
     Opt.Opt.Some(x) => match outcome { Ok(Opt.Opt.Some(y)) => y == x + 1, _ => false },
   }
 = Opt.opt_map(o: o, f: fn(x) => x + 1)
+
+pub fn fallible_opt(o: Opt.Opt(Int)) -> Opt.Opt(Int) fails E
+  requires match o {
+    Opt.Opt.None => true,
+    Opt.Opt.Some(x) => x >= 0 && x < 100,
+  }
+  ensures match o {
+    Opt.Opt.None => match outcome { Ok(Opt.Opt.None) => true, _ => false },
+    Opt.Opt.Some(x) => if x == 0 {
+      match outcome { Fail(Zero) => true, _ => false }
+    } else {
+      match outcome { Ok(Opt.Opt.Some(y)) => y == x + 1, _ => false }
+    },
+  }
+= Opt.opt_map(o: o, f: fn(x) => if x == 0 { fail Zero } else { x + 1 })?
+
+pub fn fallible_plus1(x: Int) -> Int fails E
+  requires x >= 0 && x < 100
+  ensures if x == 0 {
+    outcome == Fail(Zero)
+  } else {
+    outcome == Ok(x + 2)
+  }
+= Opt.apply_plus1(x: x, f: fn(v) => if v == 0 { fail Zero } else { v + 1 })?
+
+pub fn bad_fallible_plus1(x: Int) -> Int fails E
+  requires x >= 0 && x < 100
+  ensures if x == 0 {
+    outcome == Fail(Zero)
+  } else {
+    outcome == Ok(x + 3)
+  }
+= Opt.apply_plus1(x: x, f: fn(v) => if v == 0 { fail Zero } else { v + 1 })?
 
 pub fn safe_ignore(n: Int) -> Int
   requires n != 0
@@ -774,6 +903,9 @@ pub fn disguised_clone(x: Int) -> Int
       assert(modRep !== undefined, `§7 missing App.UseOpt report: ${raw}`);
       const statusOf = (name: string): string => modRep.functions.find((f) => f.fnName === name)?.status ?? "<missing>";
       check(statusOf("inc_opt") === "Proved", `§7 inc_opt via @transparent opt_map must be bare Proved (got ${statusOf("inc_opt")})`);
+      check(statusOf("fallible_opt") === "Proved", `§7 fallible_opt via @transparent opt_map (fails x) must be bare Proved (got ${statusOf("fallible_opt")})`);
+      check(statusOf("fallible_plus1") === "Proved", `§7 fallible_plus1 via @transparent apply_plus1 (f(x)? + 1) must be bare Proved (got ${statusOf("fallible_plus1")})`);
+      check(statusOf("bad_fallible_plus1") === "Refuted", `§7 bad_fallible_plus1 wrong postcondition must be Refuted (got ${statusOf("bad_fallible_plus1")})`);
       check(statusOf("safe_ignore") === "Proved", `§7 safe_ignore (requires n != 0) must be Proved (got ${statusOf("safe_ignore")})`);
       check(statusOf("bad_ignore") === "Refuted", `§7 bad_ignore (ANF unused 1/n at n==0) must be Refuted (got ${statusOf("bad_ignore")})`);
       check(statusOf("bad_cb_div") === "Refuted", `§7 bad_cb_div (100/x inside @transparent cb) must be Refuted (got ${statusOf("bad_cb_div")})`);

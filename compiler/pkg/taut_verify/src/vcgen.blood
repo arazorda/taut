@@ -757,8 +757,8 @@ priv fn fn_has_attr(ast: taut_syntax.Ast, fd: taut_syntax.FnDecl, attr_name: vie
     false
 }
 
-priv fn make_outcome_ok(mut ctx: VcCtx, ok_val: SmtExpr) -> SmtExpr {
-    let info_idx = ctx.enc.info_idx(ctx.tenv, ctx.outcome_ty)
+priv fn make_outcome_ok_ty(mut ctx: VcCtx, out_ty: taut_typecheck.TypeId, ok_val: SmtExpr) -> SmtExpr {
+    let info_idx = ctx.enc.info_idx(ctx.tenv, out_ty)
     let info = ctx.enc.infos[info_idx.to_u64()]
     if !info.is_outcome { return ok_val }
     match find_encoded_ctor(info, "Ok") {
@@ -767,8 +767,8 @@ priv fn make_outcome_ok(mut ctx: VcCtx, ok_val: SmtExpr) -> SmtExpr {
     }
 }
 
-priv fn make_outcome_fail(mut ctx: VcCtx, err_val: SmtExpr) -> SmtExpr {
-    let info_idx = ctx.enc.info_idx(ctx.tenv, ctx.outcome_ty)
+priv fn make_outcome_fail_ty(mut ctx: VcCtx, out_ty: taut_typecheck.TypeId, err_val: SmtExpr) -> SmtExpr {
+    let info_idx = ctx.enc.info_idx(ctx.tenv, out_ty)
     let info = ctx.enc.infos[info_idx.to_u64()]
     if !info.is_outcome { return err_val }
     match find_encoded_ctor(info, "Fail") {
@@ -777,8 +777,8 @@ priv fn make_outcome_fail(mut ctx: VcCtx, err_val: SmtExpr) -> SmtExpr {
     }
 }
 
-priv fn emit_outcome_is_ok(mut ctx: VcCtx, out_expr: SmtExpr) -> SmtExpr {
-    let info_idx = ctx.enc.info_idx(ctx.tenv, ctx.outcome_ty)
+priv fn emit_outcome_is_ok_ty(mut ctx: VcCtx, out_ty: taut_typecheck.TypeId, out_expr: SmtExpr) -> SmtExpr {
+    let info_idx = ctx.enc.info_idx(ctx.tenv, out_ty)
     let info = ctx.enc.infos[info_idx.to_u64()]
     if !info.is_outcome { return smt_bool(ctx.enc.pool, true) }
     match find_encoded_ctor(info, "Ok") {
@@ -787,8 +787,8 @@ priv fn emit_outcome_is_ok(mut ctx: VcCtx, out_expr: SmtExpr) -> SmtExpr {
     }
 }
 
-priv fn emit_outcome_ok_val(mut ctx: VcCtx, out_expr: SmtExpr) -> SmtExpr {
-    let info_idx = ctx.enc.info_idx(ctx.tenv, ctx.outcome_ty)
+priv fn emit_outcome_ok_val_ty(mut ctx: VcCtx, out_ty: taut_typecheck.TypeId, out_expr: SmtExpr) -> SmtExpr {
+    let info_idx = ctx.enc.info_idx(ctx.tenv, out_ty)
     let info = ctx.enc.infos[info_idx.to_u64()]
     if !info.is_outcome { return out_expr }
     match find_encoded_ctor(info, "Ok") {
@@ -801,6 +801,96 @@ priv fn emit_outcome_ok_val(mut ctx: VcCtx, out_expr: SmtExpr) -> SmtExpr {
         },
         Option.None => out_expr,
     }
+}
+
+priv fn emit_outcome_fail_val_ty(mut ctx: VcCtx, out_ty: taut_typecheck.TypeId, out_expr: SmtExpr) -> SmtExpr {
+    let info_idx = ctx.enc.info_idx(ctx.tenv, out_ty)
+    let info = ctx.enc.infos[info_idx.to_u64()]
+    if !info.is_outcome { return out_expr }
+    match find_encoded_ctor(info, "Fail") {
+        Option.Some(ci) => {
+            if info.ctors[ci].fields.len() > 0u64 {
+                smt_app1(mut ctx.enc.pool, info.ctors[ci].fields[0u64].accessor, out_expr)
+            } else {
+                out_expr
+            }
+        },
+        Option.None => out_expr,
+    }
+}
+
+priv fn outcome_ok_ty(tenv: taut_typecheck.TypeEnv, out_ty: taut_typecheck.TypeId) -> taut_typecheck.TypeId {
+    match tenv.pool.kind(out_ty) {
+        taut_typecheck.TypeKind.Adt { def, args, .. } => {
+            if def.raw == tenv.outcome_def.raw && args.len >= 1u32 {
+                return tenv.pool.id_at(args, 0u32)
+            }
+        },
+        _ => {},
+    }
+    out_ty
+}
+
+priv fn retarget_fail_outcome_ty(mut ctx: VcCtx, target_out_ty: taut_typecheck.TypeId, r: SymResult) -> SmtExpr {
+    if r.ty.raw == target_out_ty.raw {
+        return r.expr
+    }
+    let err_v = emit_outcome_fail_val_ty(mut ctx, r.ty, r.expr)
+    make_outcome_fail_ty(mut ctx, target_out_ty, err_v)
+}
+
+priv fn retarget_fail_outcome(mut ctx: VcCtx, r: SymResult) -> SmtExpr {
+    retarget_fail_outcome_ty(mut ctx, ctx.outcome_ty, r)
+}
+
+priv fn retarget_outcome_to_ty(mut ctx: VcCtx, target_out_ty: taut_typecheck.TypeId, r: SymResult) -> SmtExpr {
+    if !r.is_fail && !r.may_fail {
+        return make_outcome_ok_ty(mut ctx, target_out_ty, r.expr)
+    }
+    if r.ty.raw == target_out_ty.raw {
+        return r.expr
+    }
+    if r.is_fail && r.terminated {
+        return retarget_fail_outcome_ty(mut ctx, target_out_ty, r)
+    }
+    let is_ok = emit_outcome_is_ok_ty(mut ctx, r.ty, r.expr)
+    let src_ok_ty = outcome_ok_ty(ctx.tenv, r.ty)
+    let dst_ok_ty = outcome_ok_ty(ctx.tenv, target_out_ty)
+    let src_sort = ctx.enc.sort_of(ctx.tenv, src_ok_ty)
+    let dst_sort = ctx.enc.sort_of(ctx.tenv, dst_ok_ty)
+    let ok_v = if src_sort.raw == dst_sort.raw {
+        emit_outcome_ok_val_ty(mut ctx, r.ty, r.expr)
+    } else {
+        let dsym = fresh_sym(mut ctx, "__rt_ok")
+        ctx.base_decls.push(smt_declare_const(dsym, dst_sort))
+        smt_sym(mut ctx.enc.pool, dsym)
+    }
+    let ok_e = make_outcome_ok_ty(mut ctx, target_out_ty, ok_v)
+    let fail_e = retarget_fail_outcome_ty(mut ctx, target_out_ty, r)
+    smt_ite(mut ctx.enc.pool, is_ok, ok_e, fail_e)
+}
+
+priv fn outcome_ty_for_ok(mut ctx: VcCtx, ok_t: taut_typecheck.TypeId) -> taut_typecheck.TypeId {
+    if ok_t.raw == ctx.ok_ty.raw || ok_t.raw == taut_typecheck.TY_ERROR.raw || ok_t.raw == taut_typecheck.NO_TYPE {
+        return ctx.outcome_ty
+    }
+    make_outcome_ty(mut ctx.tenv, ok_t, ctx.err_ty)
+}
+
+priv fn make_outcome_ok(mut ctx: VcCtx, ok_val: SmtExpr) -> SmtExpr {
+    make_outcome_ok_ty(mut ctx, ctx.outcome_ty, ok_val)
+}
+
+priv fn make_outcome_fail(mut ctx: VcCtx, err_val: SmtExpr) -> SmtExpr {
+    make_outcome_fail_ty(mut ctx, ctx.outcome_ty, err_val)
+}
+
+priv fn emit_outcome_is_ok(mut ctx: VcCtx, out_expr: SmtExpr) -> SmtExpr {
+    emit_outcome_is_ok_ty(mut ctx, ctx.outcome_ty, out_expr)
+}
+
+priv fn emit_outcome_ok_val(mut ctx: VcCtx, out_expr: SmtExpr) -> SmtExpr {
+    emit_outcome_ok_val_ty(mut ctx, ctx.outcome_ty, out_expr)
 }
 
 priv fn emit_type_invariants(
@@ -2833,21 +2923,34 @@ priv fn sym_exec_ctor_call(
         Option.Some(ci) => {
             let c = info.ctors[ci]
             let cargs: Vec<SmtExpr> = Vec.with_capacity(args.len.to_u64())
-            let any_may_fail = false
-            let fail_outcome_e = smt_bool(ctx.enc.pool, false)
+            let fail_guards: Vec<(SmtExpr, SmtExpr)> = Vec.new()
+            let out_ty = outcome_ty_for_ok(mut ctx, ty)
             let pmark_ct = ctx.path_conds.len()
             let i: u32 = 0u32
             while i < args.len {
                 let r = sym_exec_expr(mut ctx, ctx.ast.call_args[(args.start + i).to_u64()].value, suppress_vcs)
                 if r.is_fail && r.terminated {
                     restore_paths(mut ctx, pmark_ct)
-                    return Option.Some(sym_term(r.expr, ctx.outcome_ty, true))
+                    let acc_f = retarget_fail_outcome(mut ctx, r)
+                    let fi = fail_guards.len()
+                    while fi > 0u64 {
+                        fi = fi - 1u64
+                        let fg_ok = fail_guards[fi].0
+                        let fg_fail = if out_ty.raw == ctx.outcome_ty.raw {
+                            fail_guards[fi].1
+                        } else {
+                            make_outcome_fail(mut ctx, emit_outcome_fail_val_ty(mut ctx, out_ty, fail_guards[fi].1))
+                        }
+                        acc_f = smt_ite(mut ctx.enc.pool, fg_ok, acc_f, fg_fail)
+                    }
+                    return Option.Some(sym_term(acc_f, ctx.outcome_ty, true))
                 }
                 let val_e = if r.may_fail {
-                    any_may_fail = true
-                    fail_outcome_e = r.expr
-                    ctx.path_conds.push(emit_outcome_is_ok(mut ctx, r.expr))
-                    emit_outcome_ok_val(mut ctx, r.expr)
+                    let is_ok_i = emit_outcome_is_ok_ty(mut ctx, r.ty, r.expr)
+                    let fail_i = retarget_fail_outcome_ty(mut ctx, out_ty, r)
+                    fail_guards.push((is_ok_i, fail_i))
+                    ctx.path_conds.push(is_ok_i)
+                    emit_outcome_ok_val_ty(mut ctx, r.ty, r.expr)
                 } else {
                     r.expr
                 }
@@ -2863,10 +2966,14 @@ priv fn sym_exec_ctor_call(
             } else {
                 smt_app(mut ctx.enc.pool, c.smt_name, cargs.view_of())
             }
-            if any_may_fail {
-                let ok_c = make_outcome_ok(mut ctx, e)
-                let is_ok_f = emit_outcome_is_ok(mut ctx, fail_outcome_e)
-                return Option.Some(sym_partial_fail(smt_ite(mut ctx.enc.pool, is_ok_f, ok_c, fail_outcome_e), ctx.outcome_ty))
+            if fail_guards.len() > 0u64 {
+                let acc = make_outcome_ok_ty(mut ctx, out_ty, e)
+                let fi = fail_guards.len()
+                while fi > 0u64 {
+                    fi = fi - 1u64
+                    acc = smt_ite(mut ctx.enc.pool, fail_guards[fi].0, acc, fail_guards[fi].1)
+                }
+                return Option.Some(sym_partial_fail(acc, out_ty))
             }
             Option.Some(sym_ok(e, ty))
         },
@@ -3967,22 +4074,35 @@ priv fn sym_exec_inline_cb_call(
     mut ctx: VcCtx,
     cb_idx: u64,
     args: taut_syntax.SliceRange,
+    cb_ret_ty: taut_typecheck.TypeId,
     span: taut_syntax.NodeSpan,
     suppress_vcs: bool,
 ) -> SymResult {
     let cb = clone_inline_cb(ctx.inline_cbs[cb_idx])
     let cb_arg_exprs: Vec<SmtExpr> = Vec.with_capacity(args.len.to_u64())
     let cb_arg_tys: Vec<taut_typecheck.TypeId> = Vec.with_capacity(args.len.to_u64())
+    let arg_fail_guards: Vec<(SmtExpr, SmtExpr)> = Vec.new()
+    let cb_out_ty_outer = outcome_ty_for_ok(mut ctx, cb_ret_ty)
+    let pmark_cba = ctx.path_conds.len()
     let ai: u32 = 0u32
     while ai < args.len {
         let aid = ctx.ast.call_args[(args.start + ai).to_u64()].value
         let ar = sym_exec_expr(mut ctx, aid, suppress_vcs)
         if ar.is_fail && ar.terminated {
-            return sym_term(ar.expr, ctx.outcome_ty, true)
+            restore_paths(mut ctx, pmark_cba)
+            return sym_term(retarget_fail_outcome(mut ctx, ar), ctx.outcome_ty, true)
         }
-        check_subexpr_fail(mut ctx, ar)
-        cb_arg_exprs.push(ar.expr)
-        cb_arg_tys.push(ar.ty)
+        if ar.may_fail {
+            let is_ok_a = emit_outcome_is_ok_ty(mut ctx, ar.ty, ar.expr)
+            let fail_a = retarget_fail_outcome_ty(mut ctx, cb_out_ty_outer, ar)
+            arg_fail_guards.push((is_ok_a, fail_a))
+            ctx.path_conds.push(is_ok_a)
+            cb_arg_exprs.push(emit_outcome_ok_val_ty(mut ctx, ar.ty, ar.expr))
+            cb_arg_tys.push(outcome_ok_ty(ctx.tenv, ar.ty))
+        } else {
+            cb_arg_exprs.push(ar.expr)
+            cb_arg_tys.push(ar.ty)
+        }
         ai = ai + 1u32
     }
     let saved_midx = ctx.mod_idx
@@ -3991,7 +4111,13 @@ priv fn sym_exec_inline_cb_call(
     let saved_locals = std.mem.replace(mut ctx.locals, cb.captured_locals)
     let saved_subst = std.mem.replace(mut ctx.inline_ty_subst, cb.captured_ty_subst)
     let saved_cbs = std.mem.replace(mut ctx.inline_cbs, Vec.new())
+    let saved_ok_ty = ctx.ok_ty
+    let saved_outcome_ty = ctx.outcome_ty
     ctx.mod_idx = cb.caller_mod_idx
+    if cb_ret_ty.raw != taut_typecheck.TY_ERROR.raw && cb_ret_ty.raw != taut_typecheck.NO_TYPE && cb_ret_ty.raw != ctx.ok_ty.raw {
+        ctx.ok_ty = cb_ret_ty
+        ctx.outcome_ty = cb_out_ty_outer
+    }
 
     let res: SymResult = if cb.is_lambda {
         let pi: u64 = 0u64
@@ -4072,6 +4198,21 @@ priv fn sym_exec_inline_cb_call(
     ctx.locals = saved_locals
     ctx.inline_ty_subst = saved_subst
     ctx.inline_cbs = saved_cbs
+    ctx.ok_ty = saved_ok_ty
+    ctx.outcome_ty = saved_outcome_ty
+    restore_paths(mut ctx, pmark_cba)
+    if arg_fail_guards.len() > 0u64 {
+        let acc_cb = retarget_outcome_to_ty(mut ctx, cb_out_ty_outer, res)
+        let gi = arg_fail_guards.len()
+        while gi > 0u64 {
+            gi = gi - 1u64
+            acc_cb = smt_ite(mut ctx.enc.pool, arg_fail_guards[gi].0, acc_cb, arg_fail_guards[gi].1)
+        }
+        return sym_partial_fail(acc_cb, cb_out_ty_outer)
+    }
+    if res.is_fail && res.terminated {
+        return sym_term(retarget_fail_outcome(mut ctx, res), ctx.outcome_ty, true)
+    }
     res
 }
 
@@ -4741,23 +4882,24 @@ priv fn sym_exec_block_outcome(
         taut_syntax.StmtKind.Let { pat, ty, value } => {
             let vr = sym_exec_expr(mut ctx, value, suppress_vcs)
             if vr.is_fail && vr.terminated {
-                return sym_term(vr.expr, ctx.outcome_ty, true)
+                return sym_term(retarget_fail_outcome(mut ctx, vr), ctx.outcome_ty, true)
             }
+            let vr_val_ty = if vr.may_fail { outcome_ok_ty(ctx.tenv, vr.ty) } else { vr.ty }
             let bind_ty = if ty != taut_syntax.NO_ID {
                 match resolve_syntax_ty_opt(mut ctx, ty) {
                     Option.Some(rt) => rt,
                     Option.None => {
                         ctx.has_unknown = true
-                        expr_ty(ctx, value)
+                        expr_ty_subst(mut ctx, value)
                     },
                 }
-            } else { vr.ty }
-            let val_e = if vr.may_fail { emit_outcome_ok_val(mut ctx, vr.expr) } else { vr.expr }
+            } else { vr_val_ty }
+            let val_e = if vr.may_fail { emit_outcome_ok_val_ty(mut ctx, vr.ty, vr.expr) } else { vr.expr }
             let pn = ctx.ast.pats[pat.to_u64()]
             let pmark_let = ctx.path_conds.len()
             let lmark_let = ctx.locals.len()
             if vr.may_fail {
-                ctx.path_conds.push(emit_outcome_is_ok(mut ctx, vr.expr))
+                ctx.path_conds.push(emit_outcome_is_ok_ty(mut ctx, vr.ty, vr.expr))
             }
             match pn.kind {
                 taut_syntax.PatKind.Var { name } => {
@@ -4778,7 +4920,7 @@ priv fn sym_exec_block_outcome(
                     if !suppress_vcs && !ctx.in_contract && ty != taut_syntax.NO_ID {
                         emit_ty_check_vcs(mut ctx, bind_ty, val_e, st.span, "let")
                     }
-                    let matches = sym_exec_pat_match(mut ctx, pat, val_e, vr.ty)
+                    let matches = sym_exec_pat_match(mut ctx, pat, val_e, vr_val_ty)
                     if matches.len() > 0u64 {
                         let bi: u64 = 0u64
                         while bi < matches[0u64].1.len() {
@@ -4792,16 +4934,21 @@ priv fn sym_exec_block_outcome(
             restore_locals(mut ctx, lmark_let)
             restore_paths(mut ctx, pmark_let)
             if vr.may_fail {
-                let ok_c = emit_outcome_is_ok(mut ctx, vr.expr)
-                let ok_alt = if wrap_outcome || cont.is_fail || cont.may_fail {
+                let ok_c = emit_outcome_is_ok_ty(mut ctx, vr.ty, vr.expr)
+                let target_out_ty = if wrap_outcome {
+                    ctx.outcome_ty
+                } else if cont.is_fail || cont.may_fail {
+                    cont.ty
+                } else {
+                    outcome_ty_for_ok(mut ctx, cont.ty)
+                }
+                let ok_alt = if wrap_outcome {
                     cont.expr
                 } else {
-                    let dsym = fresh_sym(mut ctx, "__pf_ok")
-                    let dsort = ctx.enc.sort_of(ctx.tenv, ctx.ok_ty)
-                    ctx.base_decls.push(smt_declare_const(dsym, dsort))
-                    make_outcome_ok(mut ctx, smt_sym(mut ctx.enc.pool, dsym))
+                    retarget_outcome_to_ty(mut ctx, target_out_ty, cont)
                 }
-                return sym_partial_fail(smt_ite(mut ctx.enc.pool, ok_c, ok_alt, vr.expr), ctx.outcome_ty)
+                let fail_alt = retarget_fail_outcome_ty(mut ctx, target_out_ty, vr)
+                return sym_partial_fail(smt_ite(mut ctx.enc.pool, ok_c, ok_alt, fail_alt), target_out_ty)
             }
             cont
         },
@@ -5238,12 +5385,23 @@ priv fn sym_exec_expr(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymRe
             sym_ok(smt_sym(mut ctx.enc.pool, smt_safe_id(ps)), ty)
         },
         taut_syntax.ExprKind.Unary { op, operand } => {
-            let eff_ty = expr_ty(ctx, expr_id)
+            let eff_ty = expr_ty_subst(mut ctx, expr_id)
             match op {
                 taut_syntax.UnOp.Not => {
                     let r = sym_exec_expr(mut ctx, operand, suppress_vcs)
-                    check_subexpr_fail(mut ctx, r)
-                    sym_ok(smt_not(mut ctx.enc.pool, r.expr), taut_typecheck.TY_BOOL)
+                    if r.is_fail && r.terminated {
+                        return sym_term(retarget_fail_outcome(mut ctx, r), ctx.outcome_ty, true)
+                    }
+                    let rv = if r.may_fail { emit_outcome_ok_val_ty(mut ctx, r.ty, r.expr) } else { r.expr }
+                    let res_n = smt_not(mut ctx.enc.pool, rv)
+                    if r.may_fail {
+                        let out_t = outcome_ty_for_ok(mut ctx, taut_typecheck.TY_BOOL)
+                        let is_ok_n = emit_outcome_is_ok_ty(mut ctx, r.ty, r.expr)
+                        let ok_n = make_outcome_ok_ty(mut ctx, out_t, res_n)
+                        let fail_n = retarget_fail_outcome_ty(mut ctx, out_t, r)
+                        return sym_partial_fail(smt_ite(mut ctx.enc.pool, is_ok_n, ok_n, fail_n), out_t)
+                    }
+                    sym_ok(res_n, taut_typecheck.TY_BOOL)
                 },
                 taut_syntax.UnOp.Neg => {
                     let oid = unwrap_paren_blk(ctx.ast, operand)
@@ -5251,12 +5409,12 @@ priv fn sym_exec_expr(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymRe
                         taut_syntax.ExprKind.DecLit { raw } => {
                             let (bv, ls) = parse_dec_lit_big(raw)
                             let ts = match ty_decimal_scale(ctx.tenv, eff_ty) { Option.Some(s) => s, Option.None => ls }
-                            let res_ty = if eff_ty.raw != taut_typecheck.TY_ERROR.raw { eff_ty } else { expr_ty(ctx, oid) }
+                            let res_ty = if eff_ty.raw != taut_typecheck.TY_ERROR.raw { eff_ty } else { expr_ty_subst(mut ctx, oid) }
                             return sym_ok(smt_int_big(mut ctx.enc.pool, taut_base.BigInt.neg(rescale_big(bv, ls, ts))), res_ty)
                         },
                         taut_syntax.ExprKind.IntLit { raw } => {
                             let bv = taut_base.BigInt.neg(parse_int_lit_big(raw))
-                            let res_ty = if eff_ty.raw != taut_typecheck.TY_ERROR.raw { eff_ty } else { expr_ty(ctx, oid) }
+                            let res_ty = if eff_ty.raw != taut_typecheck.TY_ERROR.raw { eff_ty } else { expr_ty_subst(mut ctx, oid) }
                             if ty_is_wrap32(ctx.tenv, res_ty) {
                                 let s = try { taut_base.BigInt.to_str(bv)? } catch { _ => "0" }
                                 let iv = match parse_smt_i64(s) { Option.Some(v) => v, Option.None => 0i64 }
@@ -5267,15 +5425,33 @@ priv fn sym_exec_expr(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymRe
                         _ => {},
                     }
                     let r = sym_exec_expr(mut ctx, operand, suppress_vcs)
-                    check_subexpr_fail(mut ctx, r)
-                    let res_ty = if eff_ty.raw != taut_typecheck.TY_ERROR.raw { eff_ty } else { r.ty }
-                    if ty_is_wrap32(ctx.tenv, res_ty) {
-                        return sym_ok(smt_bv_neg(mut ctx.enc.pool, r.expr), res_ty)
+                    if r.is_fail && r.terminated {
+                        return sym_term(retarget_fail_outcome(mut ctx, r), ctx.outcome_ty, true)
                     }
-                    let res = smt_neg(mut ctx.enc.pool, r.expr)
-                    if !suppress_vcs && !ctx.in_contract && ty_is_int32(ctx.tenv, res_ty) {
-                        let claim = smt_in_range(mut ctx.enc.pool, res, INT32_MIN, INT32_MAX)
-                        emit_vc(mut ctx, VcKind.IntOverflow, "unary negation Int32 overflow", span, claim, true, false)
+                    let pmark_u = ctx.path_conds.len()
+                    let rv = if r.may_fail {
+                        ctx.path_conds.push(emit_outcome_is_ok_ty(mut ctx, r.ty, r.expr))
+                        emit_outcome_ok_val_ty(mut ctx, r.ty, r.expr)
+                    } else { r.expr }
+                    let r_val_ty = if r.may_fail { outcome_ok_ty(ctx.tenv, r.ty) } else { r.ty }
+                    let res_ty = if eff_ty.raw != taut_typecheck.TY_ERROR.raw { eff_ty } else { r_val_ty }
+                    let res = if ty_is_wrap32(ctx.tenv, res_ty) {
+                        smt_bv_neg(mut ctx.enc.pool, rv)
+                    } else {
+                        let neg_e = smt_neg(mut ctx.enc.pool, rv)
+                        if !suppress_vcs && !ctx.in_contract && ty_is_int32(ctx.tenv, res_ty) {
+                            let claim = smt_in_range(mut ctx.enc.pool, neg_e, INT32_MIN, INT32_MAX)
+                            emit_vc(mut ctx, VcKind.IntOverflow, "unary negation Int32 overflow", span, claim, true, false)
+                        }
+                        neg_e
+                    }
+                    restore_paths(mut ctx, pmark_u)
+                    if r.may_fail {
+                        let out_t = outcome_ty_for_ok(mut ctx, res_ty)
+                        let is_ok_u = emit_outcome_is_ok_ty(mut ctx, r.ty, r.expr)
+                        let ok_u = make_outcome_ok_ty(mut ctx, out_t, res)
+                        let fail_u = retarget_fail_outcome_ty(mut ctx, out_t, r)
+                        return sym_partial_fail(smt_ite(mut ctx.enc.pool, is_ok_u, ok_u, fail_u), out_t)
                     }
                     sym_ok(res, res_ty)
                 },
@@ -5285,121 +5461,194 @@ priv fn sym_exec_expr(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymRe
             match op {
                 taut_syntax.BinOp.And => {
                     let lr = sym_exec_expr(mut ctx, left, suppress_vcs)
-                    check_subexpr_fail(mut ctx, lr)
+                    if lr.is_fail && lr.terminated {
+                        return sym_term(retarget_fail_outcome(mut ctx, lr), ctx.outcome_ty, true)
+                    }
                     let pmark = ctx.path_conds.len()
-                    ctx.path_conds.push(lr.expr)
+                    let lv = if lr.may_fail {
+                        ctx.path_conds.push(emit_outcome_is_ok_ty(mut ctx, lr.ty, lr.expr))
+                        emit_outcome_ok_val_ty(mut ctx, lr.ty, lr.expr)
+                    } else { lr.expr }
+                    ctx.path_conds.push(lv)
                     let rr = sym_exec_expr(mut ctx, right, suppress_vcs)
-                    check_subexpr_fail(mut ctx, rr)
                     restore_paths(mut ctx, pmark)
-                    return sym_ok(smt_and2(mut ctx.enc.pool, lr.expr, rr.expr), taut_typecheck.TY_BOOL)
+                    if lr.may_fail || rr.is_fail || rr.may_fail {
+                        let out_b = outcome_ty_for_ok(mut ctx, taut_typecheck.TY_BOOL)
+                        let r_out = retarget_outcome_to_ty(mut ctx, out_b, rr)
+                        let false_ok = make_outcome_ok_ty(mut ctx, out_b, smt_bool(ctx.enc.pool, false))
+                        let and_e = smt_ite(mut ctx.enc.pool, lv, r_out, false_ok)
+                        if lr.may_fail {
+                            let l_ok = emit_outcome_is_ok_ty(mut ctx, lr.ty, lr.expr)
+                            let l_fail = retarget_fail_outcome_ty(mut ctx, out_b, lr)
+                            return sym_partial_fail(smt_ite(mut ctx.enc.pool, l_ok, and_e, l_fail), out_b)
+                        }
+                        return sym_partial_fail(and_e, out_b)
+                    }
+                    return sym_ok(smt_and2(mut ctx.enc.pool, lv, rr.expr), taut_typecheck.TY_BOOL)
                 },
                 taut_syntax.BinOp.Or => {
                     let lr = sym_exec_expr(mut ctx, left, suppress_vcs)
-                    check_subexpr_fail(mut ctx, lr)
+                    if lr.is_fail && lr.terminated {
+                        return sym_term(retarget_fail_outcome(mut ctx, lr), ctx.outcome_ty, true)
+                    }
                     let pmark = ctx.path_conds.len()
-                    ctx.path_conds.push(smt_not(mut ctx.enc.pool, lr.expr))
+                    let lv = if lr.may_fail {
+                        ctx.path_conds.push(emit_outcome_is_ok_ty(mut ctx, lr.ty, lr.expr))
+                        emit_outcome_ok_val_ty(mut ctx, lr.ty, lr.expr)
+                    } else { lr.expr }
+                    ctx.path_conds.push(smt_not(mut ctx.enc.pool, lv))
                     let rr = sym_exec_expr(mut ctx, right, suppress_vcs)
-                    check_subexpr_fail(mut ctx, rr)
                     restore_paths(mut ctx, pmark)
-                    return sym_ok(smt_or2(mut ctx.enc.pool, lr.expr, rr.expr), taut_typecheck.TY_BOOL)
+                    if lr.may_fail || rr.is_fail || rr.may_fail {
+                        let out_b = outcome_ty_for_ok(mut ctx, taut_typecheck.TY_BOOL)
+                        let r_out = retarget_outcome_to_ty(mut ctx, out_b, rr)
+                        let true_ok = make_outcome_ok_ty(mut ctx, out_b, smt_bool(ctx.enc.pool, true))
+                        let or_e = smt_ite(mut ctx.enc.pool, lv, true_ok, r_out)
+                        if lr.may_fail {
+                            let l_ok = emit_outcome_is_ok_ty(mut ctx, lr.ty, lr.expr)
+                            let l_fail = retarget_fail_outcome_ty(mut ctx, out_b, lr)
+                            return sym_partial_fail(smt_ite(mut ctx.enc.pool, l_ok, or_e, l_fail), out_b)
+                        }
+                        return sym_partial_fail(or_e, out_b)
+                    }
+                    return sym_ok(smt_or2(mut ctx.enc.pool, lv, rr.expr), taut_typecheck.TY_BOOL)
                 },
                 _ => {},
             }
             let lr = sym_exec_expr(mut ctx, left, suppress_vcs)
+            if lr.is_fail && lr.terminated {
+                return sym_term(retarget_fail_outcome(mut ctx, lr), ctx.outcome_ty, true)
+            }
+            let pmark_b = ctx.path_conds.len()
+            let l_val = if lr.may_fail {
+                ctx.path_conds.push(emit_outcome_is_ok_ty(mut ctx, lr.ty, lr.expr))
+                emit_outcome_ok_val_ty(mut ctx, lr.ty, lr.expr)
+            } else { lr.expr }
+            let l_ty = if lr.may_fail { outcome_ok_ty(ctx.tenv, lr.ty) } else { lr.ty }
             let rr = sym_exec_expr(mut ctx, right, suppress_vcs)
-            check_subexpr_fail(mut ctx, lr)
-            check_subexpr_fail(mut ctx, rr)
-            if ty_is_wrap32(ctx.tenv, lr.ty) && ty_is_wrap32(ctx.tenv, rr.ty) {
-                let bve = match op {
-                    taut_syntax.BinOp.Add => smt_bv_add(mut ctx.enc.pool, lr.expr, rr.expr),
-                    taut_syntax.BinOp.Sub => smt_bv_sub(mut ctx.enc.pool, lr.expr, rr.expr),
-                    taut_syntax.BinOp.Mul => smt_bv_mul(mut ctx.enc.pool, lr.expr, rr.expr),
+            if rr.is_fail && rr.terminated {
+                restore_paths(mut ctx, pmark_b)
+                if lr.may_fail {
+                    let l_ok = emit_outcome_is_ok_ty(mut ctx, lr.ty, lr.expr)
+                    let l_fail = retarget_fail_outcome(mut ctx, lr)
+                    let r_fail = retarget_fail_outcome(mut ctx, rr)
+                    return sym_term(smt_ite(mut ctx.enc.pool, l_ok, r_fail, l_fail), ctx.outcome_ty, true)
+                }
+                return sym_term(retarget_fail_outcome(mut ctx, rr), ctx.outcome_ty, true)
+            }
+            let r_val = if rr.may_fail {
+                ctx.path_conds.push(emit_outcome_is_ok_ty(mut ctx, rr.ty, rr.expr))
+                emit_outcome_ok_val_ty(mut ctx, rr.ty, rr.expr)
+            } else { rr.expr }
+            let r_ty = if rr.may_fail { outcome_ok_ty(ctx.tenv, rr.ty) } else { rr.ty }
+            let bin_res: SymResult = if ty_is_wrap32(ctx.tenv, l_ty) && ty_is_wrap32(ctx.tenv, r_ty) {
+                match op {
+                    taut_syntax.BinOp.Add => sym_ok(smt_bv_add(mut ctx.enc.pool, l_val, r_val), l_ty),
+                    taut_syntax.BinOp.Sub => sym_ok(smt_bv_sub(mut ctx.enc.pool, l_val, r_val), l_ty),
+                    taut_syntax.BinOp.Mul => sym_ok(smt_bv_mul(mut ctx.enc.pool, l_val, r_val), l_ty),
                     taut_syntax.BinOp.Div => {
                         if !suppress_vcs {
-                            let nz = smt_not(mut ctx.enc.pool, smt_eq(mut ctx.enc.pool, rr.expr, smt_bv32(mut ctx.enc.pool, 0i64)))
+                            let nz = smt_not(mut ctx.enc.pool, smt_eq(mut ctx.enc.pool, r_val, smt_bv32(mut ctx.enc.pool, 0i64)))
                             emit_vc(mut ctx, if ctx.in_contract { VcKind.ContractWD } else { VcKind.DivByZero }, "WrapInt32 division by non-zero", span, nz, true, false)
                         }
-                        smt_bv_sdiv(mut ctx.enc.pool, lr.expr, rr.expr)
+                        sym_ok(smt_bv_sdiv(mut ctx.enc.pool, l_val, r_val), l_ty)
                     },
                     taut_syntax.BinOp.Rem => {
                         if !suppress_vcs {
-                            let nz = smt_not(mut ctx.enc.pool, smt_eq(mut ctx.enc.pool, rr.expr, smt_bv32(mut ctx.enc.pool, 0i64)))
+                            let nz = smt_not(mut ctx.enc.pool, smt_eq(mut ctx.enc.pool, r_val, smt_bv32(mut ctx.enc.pool, 0i64)))
                             emit_vc(mut ctx, if ctx.in_contract { VcKind.ContractWD } else { VcKind.DivByZero }, "WrapInt32 remainder by non-zero", span, nz, true, false)
                         }
-                        smt_bv_srem(mut ctx.enc.pool, lr.expr, rr.expr)
+                        sym_ok(smt_bv_srem(mut ctx.enc.pool, l_val, r_val), l_ty)
                     },
-                    taut_syntax.BinOp.Eq => return sym_ok(smt_eq(mut ctx.enc.pool, lr.expr, rr.expr), taut_typecheck.TY_BOOL),
-                    taut_syntax.BinOp.Neq => return sym_ok(smt_not(mut ctx.enc.pool, smt_eq(mut ctx.enc.pool, lr.expr, rr.expr)), taut_typecheck.TY_BOOL),
-                    taut_syntax.BinOp.Lt => return sym_ok(smt_bv_slt(mut ctx.enc.pool, lr.expr, rr.expr), taut_typecheck.TY_BOOL),
-                    taut_syntax.BinOp.LtEq => return sym_ok(smt_bv_sle(mut ctx.enc.pool, lr.expr, rr.expr), taut_typecheck.TY_BOOL),
-                    taut_syntax.BinOp.Gt => return sym_ok(smt_bv_sgt(mut ctx.enc.pool, lr.expr, rr.expr), taut_typecheck.TY_BOOL),
-                    taut_syntax.BinOp.GtEq => return sym_ok(smt_bv_sge(mut ctx.enc.pool, lr.expr, rr.expr), taut_typecheck.TY_BOOL),
-                    _ => return sym_unknown(mut ctx, lr.ty, "wrap32_op"),
+                    taut_syntax.BinOp.Eq => sym_ok(smt_eq(mut ctx.enc.pool, l_val, r_val), taut_typecheck.TY_BOOL),
+                    taut_syntax.BinOp.Neq => sym_ok(smt_not(mut ctx.enc.pool, smt_eq(mut ctx.enc.pool, l_val, r_val)), taut_typecheck.TY_BOOL),
+                    taut_syntax.BinOp.Lt => sym_ok(smt_bv_slt(mut ctx.enc.pool, l_val, r_val), taut_typecheck.TY_BOOL),
+                    taut_syntax.BinOp.LtEq => sym_ok(smt_bv_sle(mut ctx.enc.pool, l_val, r_val), taut_typecheck.TY_BOOL),
+                    taut_syntax.BinOp.Gt => sym_ok(smt_bv_sgt(mut ctx.enc.pool, l_val, r_val), taut_typecheck.TY_BOOL),
+                    taut_syntax.BinOp.GtEq => sym_ok(smt_bv_sge(mut ctx.enc.pool, l_val, r_val), taut_typecheck.TY_BOOL),
+                    _ => sym_unknown(mut ctx, l_ty, "wrap32_op"),
                 }
-                return sym_ok(bve, lr.ty)
+            } else {
+                match op {
+                    taut_syntax.BinOp.Add => {
+                        let res = smt_add(mut ctx.enc.pool, l_val, r_val)
+                        if !suppress_vcs && !ctx.in_contract {
+                            if ty_is_int32(ctx.tenv, ty) {
+                                emit_vc(mut ctx, VcKind.IntOverflow, "Int32 add overflow", span, smt_in_range(mut ctx.enc.pool, res, INT32_MIN, INT32_MAX), true, false)
+                            } else if ty_is_int53(ctx.tenv, ty) || ty_is_dec53(ctx.tenv, ty) {
+                                emit_vc(mut ctx, VcKind.IntOverflow, "53-bit add overflow", span, smt_in_range(mut ctx.enc.pool, res, INT53_MIN, INT53_MAX), true, false)
+                            }
+                        }
+                        sym_ok(res, ty)
+                    },
+                    taut_syntax.BinOp.Sub => {
+                        let res = smt_sub(mut ctx.enc.pool, l_val, r_val)
+                        if !suppress_vcs && !ctx.in_contract {
+                            if ty_is_int32(ctx.tenv, ty) {
+                                emit_vc(mut ctx, VcKind.IntOverflow, "Int32 sub overflow", span, smt_in_range(mut ctx.enc.pool, res, INT32_MIN, INT32_MAX), true, false)
+                            } else if ty_is_int53(ctx.tenv, ty) || ty_is_dec53(ctx.tenv, ty) {
+                                emit_vc(mut ctx, VcKind.IntOverflow, "53-bit sub overflow", span, smt_in_range(mut ctx.enc.pool, res, INT53_MIN, INT53_MAX), true, false)
+                            }
+                        }
+                        sym_ok(res, ty)
+                    },
+                    taut_syntax.BinOp.Mul => {
+                        let res = smt_mul(mut ctx.enc.pool, l_val, r_val)
+                        if !suppress_vcs && !ctx.in_contract {
+                            if ty_is_int32(ctx.tenv, ty) {
+                                emit_vc(mut ctx, VcKind.IntOverflow, "Int32 mul overflow", span, smt_in_range(mut ctx.enc.pool, res, INT32_MIN, INT32_MAX), true, false)
+                            } else if ty_is_int53(ctx.tenv, ty) {
+                                emit_vc(mut ctx, VcKind.IntOverflow, "53-bit mul overflow", span, smt_in_range(mut ctx.enc.pool, res, INT53_MIN, INT53_MAX), true, false)
+                            }
+                        }
+                        sym_ok(res, ty)
+                    },
+                    taut_syntax.BinOp.Div => {
+                        if !suppress_vcs {
+                            let nz = smt_not(mut ctx.enc.pool, smt_eq(mut ctx.enc.pool, r_val, smt_int(mut ctx.enc.pool, 0i64)))
+                            emit_vc(mut ctx, if ctx.in_contract { VcKind.ContractWD } else { VcKind.DivByZero }, "division by non-zero", span, nz, true, false)
+                            if ty_is_int32(ctx.tenv, ty) {
+                                let is_min_neg1 = smt_and2(mut ctx.enc.pool, smt_eq(mut ctx.enc.pool, l_val, smt_int(mut ctx.enc.pool, INT32_MIN)), smt_eq(mut ctx.enc.pool, r_val, smt_int(mut ctx.enc.pool, -1i64)))
+                                emit_vc(mut ctx, VcKind.IntOverflow, "Int32.MIN / -1 overflow", span, smt_not(mut ctx.enc.pool, is_min_neg1), true, false)
+                            }
+                        }
+                        let res = smt_trunc_div(mut ctx.enc.pool, l_val, r_val, fresh_sym(mut ctx, "__td"))
+                        sym_ok(res, ty)
+                    },
+                    taut_syntax.BinOp.Rem => {
+                        if !suppress_vcs {
+                            let nz = smt_not(mut ctx.enc.pool, smt_eq(mut ctx.enc.pool, r_val, smt_int(mut ctx.enc.pool, 0i64)))
+                            emit_vc(mut ctx, if ctx.in_contract { VcKind.ContractWD } else { VcKind.DivByZero }, "remainder by non-zero", span, nz, true, false)
+                        }
+                        let res = smt_trunc_rem(mut ctx.enc.pool, l_val, r_val, fresh_sym(mut ctx, "__tr"))
+                        sym_ok(res, ty)
+                    },
+                    taut_syntax.BinOp.Eq => sym_ok(smt_eq(mut ctx.enc.pool, l_val, r_val), taut_typecheck.TY_BOOL),
+                    taut_syntax.BinOp.Neq => sym_ok(smt_not(mut ctx.enc.pool, smt_eq(mut ctx.enc.pool, l_val, r_val)), taut_typecheck.TY_BOOL),
+                    taut_syntax.BinOp.Lt => sym_ok(smt_lt(mut ctx.enc.pool, l_val, r_val), taut_typecheck.TY_BOOL),
+                    taut_syntax.BinOp.LtEq => sym_ok(smt_le(mut ctx.enc.pool, l_val, r_val), taut_typecheck.TY_BOOL),
+                    taut_syntax.BinOp.Gt => sym_ok(smt_gt(mut ctx.enc.pool, l_val, r_val), taut_typecheck.TY_BOOL),
+                    taut_syntax.BinOp.GtEq => sym_ok(smt_ge(mut ctx.enc.pool, l_val, r_val), taut_typecheck.TY_BOOL),
+                    _ => sym_unknown(mut ctx, ty, "unmodelled_binop"),
+                }
             }
-            match op {
-                taut_syntax.BinOp.Add => {
-                    let res = smt_add(mut ctx.enc.pool, lr.expr, rr.expr)
-                    if !suppress_vcs && !ctx.in_contract {
-                        if ty_is_int32(ctx.tenv, ty) {
-                            emit_vc(mut ctx, VcKind.IntOverflow, "Int32 add overflow", span, smt_in_range(mut ctx.enc.pool, res, INT32_MIN, INT32_MAX), true, false)
-                        } else if ty_is_int53(ctx.tenv, ty) || ty_is_dec53(ctx.tenv, ty) {
-                            emit_vc(mut ctx, VcKind.IntOverflow, "53-bit add overflow", span, smt_in_range(mut ctx.enc.pool, res, INT53_MIN, INT53_MAX), true, false)
-                        }
-                    }
-                    sym_ok(res, ty)
-                },
-                taut_syntax.BinOp.Sub => {
-                    let res = smt_sub(mut ctx.enc.pool, lr.expr, rr.expr)
-                    if !suppress_vcs && !ctx.in_contract {
-                        if ty_is_int32(ctx.tenv, ty) {
-                            emit_vc(mut ctx, VcKind.IntOverflow, "Int32 sub overflow", span, smt_in_range(mut ctx.enc.pool, res, INT32_MIN, INT32_MAX), true, false)
-                        } else if ty_is_int53(ctx.tenv, ty) || ty_is_dec53(ctx.tenv, ty) {
-                            emit_vc(mut ctx, VcKind.IntOverflow, "53-bit sub overflow", span, smt_in_range(mut ctx.enc.pool, res, INT53_MIN, INT53_MAX), true, false)
-                        }
-                    }
-                    sym_ok(res, ty)
-                },
-                taut_syntax.BinOp.Mul => {
-                    let res = smt_mul(mut ctx.enc.pool, lr.expr, rr.expr)
-                    if !suppress_vcs && !ctx.in_contract {
-                        if ty_is_int32(ctx.tenv, ty) {
-                            emit_vc(mut ctx, VcKind.IntOverflow, "Int32 mul overflow", span, smt_in_range(mut ctx.enc.pool, res, INT32_MIN, INT32_MAX), true, false)
-                        } else if ty_is_int53(ctx.tenv, ty) {
-                            emit_vc(mut ctx, VcKind.IntOverflow, "53-bit mul overflow", span, smt_in_range(mut ctx.enc.pool, res, INT53_MIN, INT53_MAX), true, false)
-                        }
-                    }
-                    sym_ok(res, ty)
-                },
-                taut_syntax.BinOp.Div => {
-                    if !suppress_vcs {
-                        let nz = smt_not(mut ctx.enc.pool, smt_eq(mut ctx.enc.pool, rr.expr, smt_int(mut ctx.enc.pool, 0i64)))
-                        emit_vc(mut ctx, if ctx.in_contract { VcKind.ContractWD } else { VcKind.DivByZero }, "division by non-zero", span, nz, true, false)
-                        if ty_is_int32(ctx.tenv, ty) {
-                            let is_min_neg1 = smt_and2(mut ctx.enc.pool, smt_eq(mut ctx.enc.pool, lr.expr, smt_int(mut ctx.enc.pool, INT32_MIN)), smt_eq(mut ctx.enc.pool, rr.expr, smt_int(mut ctx.enc.pool, -1i64)))
-                            emit_vc(mut ctx, VcKind.IntOverflow, "Int32.MIN / -1 overflow", span, smt_not(mut ctx.enc.pool, is_min_neg1), true, false)
-                        }
-                    }
-                    let res = smt_trunc_div(mut ctx.enc.pool, lr.expr, rr.expr, fresh_sym(mut ctx, "__td"))
-                    sym_ok(res, ty)
-                },
-                taut_syntax.BinOp.Rem => {
-                    if !suppress_vcs {
-                        let nz = smt_not(mut ctx.enc.pool, smt_eq(mut ctx.enc.pool, rr.expr, smt_int(mut ctx.enc.pool, 0i64)))
-                        emit_vc(mut ctx, if ctx.in_contract { VcKind.ContractWD } else { VcKind.DivByZero }, "remainder by non-zero", span, nz, true, false)
-                    }
-                    let res = smt_trunc_rem(mut ctx.enc.pool, lr.expr, rr.expr, fresh_sym(mut ctx, "__tr"))
-                    sym_ok(res, ty)
-                },
-                taut_syntax.BinOp.Eq => sym_ok(smt_eq(mut ctx.enc.pool, lr.expr, rr.expr), taut_typecheck.TY_BOOL),
-                taut_syntax.BinOp.Neq => sym_ok(smt_not(mut ctx.enc.pool, smt_eq(mut ctx.enc.pool, lr.expr, rr.expr)), taut_typecheck.TY_BOOL),
-                taut_syntax.BinOp.Lt => sym_ok(smt_lt(mut ctx.enc.pool, lr.expr, rr.expr), taut_typecheck.TY_BOOL),
-                taut_syntax.BinOp.LtEq => sym_ok(smt_le(mut ctx.enc.pool, lr.expr, rr.expr), taut_typecheck.TY_BOOL),
-                taut_syntax.BinOp.Gt => sym_ok(smt_gt(mut ctx.enc.pool, lr.expr, rr.expr), taut_typecheck.TY_BOOL),
-                taut_syntax.BinOp.GtEq => sym_ok(smt_ge(mut ctx.enc.pool, lr.expr, rr.expr), taut_typecheck.TY_BOOL),
-                _ => sym_unknown(mut ctx, ty, "unmodelled_binop"),
+            restore_paths(mut ctx, pmark_b)
+            if lr.may_fail || rr.may_fail {
+                let out_b = outcome_ty_for_ok(mut ctx, bin_res.ty)
+                let acc_b = make_outcome_ok_ty(mut ctx, out_b, bin_res.expr)
+                if rr.may_fail {
+                    let r_ok = emit_outcome_is_ok_ty(mut ctx, rr.ty, rr.expr)
+                    let r_fail = retarget_fail_outcome_ty(mut ctx, out_b, rr)
+                    acc_b = smt_ite(mut ctx.enc.pool, r_ok, acc_b, r_fail)
+                }
+                if lr.may_fail {
+                    let l_ok = emit_outcome_is_ok_ty(mut ctx, lr.ty, lr.expr)
+                    let l_fail = retarget_fail_outcome_ty(mut ctx, out_b, lr)
+                    acc_b = smt_ite(mut ctx.enc.pool, l_ok, acc_b, l_fail)
+                }
+                return sym_partial_fail(acc_b, out_b)
             }
+            bin_res
         },
         taut_syntax.ExprKind.Index { target, index } => {
             let arr_r = sym_exec_expr(mut ctx, target, suppress_vcs)
@@ -5582,11 +5831,11 @@ priv fn sym_exec_expr(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymRe
         taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
             let cr = sym_exec_expr(mut ctx, cond, suppress_vcs)
             if cr.is_fail && cr.terminated {
-                return sym_term(cr.expr, ctx.outcome_ty, true)
+                return sym_term(retarget_fail_outcome(mut ctx, cr), ctx.outcome_ty, true)
             }
-            let c_val = if cr.may_fail { emit_outcome_ok_val(mut ctx, cr.expr) } else { cr.expr }
+            let c_val = if cr.may_fail { emit_outcome_ok_val_ty(mut ctx, cr.ty, cr.expr) } else { cr.expr }
             let pmark_c_ok = ctx.path_conds.len()
-            if cr.may_fail { ctx.path_conds.push(emit_outcome_is_ok(mut ctx, cr.expr)) }
+            if cr.may_fail { ctx.path_conds.push(emit_outcome_is_ok_ty(mut ctx, cr.ty, cr.expr)) }
             let pmark_t = ctx.path_conds.len()
             let lmark_t = ctx.locals.len()
             ctx.path_conds.push(c_val)
@@ -5594,13 +5843,15 @@ priv fn sym_exec_expr(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymRe
             restore_locals(mut ctx, lmark_t)
             restore_paths(mut ctx, pmark_t)
 
+            let if_out_ty = outcome_ty_for_ok(mut ctx, ty)
             let if_res = if else_expr == taut_syntax.NO_ID {
                 if tr.is_fail || tr.may_fail {
                     let dsym = fresh_sym(mut ctx, "__pf_ok")
                     let dsort = ctx.enc.sort_of(ctx.tenv, ctx.ok_ty)
                     ctx.base_decls.push(smt_declare_const(dsym, dsort))
                     let ok_alt = make_outcome_ok(mut ctx, smt_sym(mut ctx.enc.pool, dsym))
-                    sym_partial_fail(smt_ite(mut ctx.enc.pool, c_val, tr.expr, ok_alt), ctx.outcome_ty)
+                    let t_e = retarget_outcome_to_ty(mut ctx, ctx.outcome_ty, tr)
+                    sym_partial_fail(smt_ite(mut ctx.enc.pool, c_val, t_e, ok_alt), ctx.outcome_ty)
                 } else {
                     tr
                 }
@@ -5612,47 +5863,49 @@ priv fn sym_exec_expr(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymRe
                 restore_locals(mut ctx, lmark_e)
                 restore_paths(mut ctx, pmark_e)
                 if tr.is_fail && tr.terminated && er.is_fail && er.terminated {
-                    sym_term(smt_ite(mut ctx.enc.pool, c_val, tr.expr, er.expr), ctx.outcome_ty, true)
+                    let tf_e = retarget_fail_outcome(mut ctx, tr)
+                    let ef_e = retarget_fail_outcome(mut ctx, er)
+                    sym_term(smt_ite(mut ctx.enc.pool, c_val, tf_e, ef_e), ctx.outcome_ty, true)
                 } else if tr.is_fail || tr.may_fail || er.is_fail || er.may_fail {
-                    let t_e = if tr.is_fail || tr.may_fail { tr.expr } else { make_outcome_ok(mut ctx, tr.expr) }
-                    let e_e = if er.is_fail || er.may_fail { er.expr } else { make_outcome_ok(mut ctx, er.expr) }
-                    sym_partial_fail(smt_ite(mut ctx.enc.pool, c_val, t_e, e_e), ctx.outcome_ty)
+                    let t_e = retarget_outcome_to_ty(mut ctx, if_out_ty, tr)
+                    let e_e = retarget_outcome_to_ty(mut ctx, if_out_ty, er)
+                    sym_partial_fail(smt_ite(mut ctx.enc.pool, c_val, t_e, e_e), if_out_ty)
                 } else {
                     sym_ok(smt_ite(mut ctx.enc.pool, c_val, tr.expr, er.expr), ty)
                 }
             }
             restore_paths(mut ctx, pmark_c_ok)
             if cr.may_fail {
-                let c_ok = emit_outcome_is_ok(mut ctx, cr.expr)
-                let ok_alt = if if_res.is_fail || if_res.may_fail { if_res.expr } else { make_outcome_ok(mut ctx, if_res.expr) }
-                return sym_partial_fail(smt_ite(mut ctx.enc.pool, c_ok, ok_alt, cr.expr), ctx.outcome_ty)
+                let c_ok = emit_outcome_is_ok_ty(mut ctx, cr.ty, cr.expr)
+                let ok_alt = retarget_outcome_to_ty(mut ctx, if_out_ty, if_res)
+                let c_fail = retarget_fail_outcome_ty(mut ctx, if_out_ty, cr)
+                return sym_partial_fail(smt_ite(mut ctx.enc.pool, c_ok, ok_alt, c_fail), if_out_ty)
             }
             if_res
         },
         taut_syntax.ExprKind.Match { scrutinee, arms } => {
             let sr = sym_exec_expr(mut ctx, scrutinee, suppress_vcs)
             if sr.is_fail && sr.terminated {
-                return sym_term(sr.expr, ctx.outcome_ty, true)
+                return sym_term(retarget_fail_outcome(mut ctx, sr), ctx.outcome_ty, true)
             }
-            let s_val = if sr.may_fail { emit_outcome_ok_val(mut ctx, sr.expr) } else { sr.expr }
+            let s_val = if sr.may_fail { emit_outcome_ok_val_ty(mut ctx, sr.ty, sr.expr) } else { sr.expr }
+            let s_ty = if sr.may_fail { outcome_ok_ty(ctx.tenv, sr.ty) } else { sr.ty }
             let pmark_s_ok = ctx.path_conds.len()
-            if sr.may_fail { ctx.path_conds.push(emit_outcome_is_ok(mut ctx, sr.expr)) }
+            if sr.may_fail { ctx.path_conds.push(emit_outcome_is_ok_ty(mut ctx, sr.ty, sr.expr)) }
             let n = arms.len
             if n == 0u32 {
                 restore_paths(mut ctx, pmark_s_ok)
                 return sym_unknown(mut ctx, ty, "empty_match")
             }
             let flat_conds: Vec<SmtExpr> = Vec.new()
-            let flat_bodies: Vec<SmtExpr> = Vec.new()
-            let flat_is_fail: Vec<bool> = Vec.new()
-            let flat_may_fail: Vec<bool> = Vec.new()
+            let flat_bodies: Vec<SymResult> = Vec.new()
             let any_fail = false
             let all_term_fail = true
             let prior_neg = smt_bool(ctx.enc.pool, true)
             let ai: u32 = 0u32
             while ai < n {
                 let arm = ctx.ast.match_arms[(arms.start + ai).to_u64()]
-                let alts = sym_exec_pat_match(mut ctx, arm.pat, s_val, sr.ty)
+                let alts = sym_exec_pat_match(mut ctx, arm.pat, s_val, s_ty)
                 let ji: u64 = 0u64
                 while ji < alts.len() {
                     let alt_cond = alts[ji].0
@@ -5681,9 +5934,7 @@ priv fn sym_exec_expr(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymRe
                     if br.is_fail || br.may_fail { any_fail = true }
                     if !(br.is_fail && br.terminated) { all_term_fail = false }
                     flat_conds.push(alt_cond)
-                    flat_bodies.push(br.expr)
-                    flat_is_fail.push(br.is_fail)
-                    flat_may_fail.push(br.may_fail)
+                    flat_bodies.push(br)
                     prior_neg = smt_and2(mut ctx.enc.pool, prior_neg, smt_not(mut ctx.enc.pool, alt_cond))
                     ji = ji + 1u64
                 }
@@ -5693,38 +5944,41 @@ priv fn sym_exec_expr(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymRe
                 restore_paths(mut ctx, pmark_s_ok)
                 return sym_unknown(mut ctx, ty, "match_no_alts")
             }
+            let m_out_ty = outcome_ty_for_ok(mut ctx, ty)
             let m_res = if all_term_fail {
-                let acc = flat_bodies[flat_bodies.len() - 1u64]
+                let acc = retarget_fail_outcome(mut ctx, flat_bodies[flat_bodies.len() - 1u64])
                 let ri = flat_bodies.len() - 1u64
                 while ri > 0u64 {
                     ri = ri - 1u64
-                    acc = smt_ite(mut ctx.enc.pool, flat_conds[ri], flat_bodies[ri], acc)
+                    let bf = retarget_fail_outcome(mut ctx, flat_bodies[ri])
+                    acc = smt_ite(mut ctx.enc.pool, flat_conds[ri], bf, acc)
                 }
                 sym_term(acc, ctx.outcome_ty, true)
             } else if any_fail {
                 let last_i = flat_bodies.len() - 1u64
-                let acc = if flat_is_fail[last_i] || flat_may_fail[last_i] { flat_bodies[last_i] } else { make_outcome_ok(mut ctx, flat_bodies[last_i]) }
+                let acc = retarget_outcome_to_ty(mut ctx, m_out_ty, flat_bodies[last_i])
                 let ri = last_i
                 while ri > 0u64 {
                     ri = ri - 1u64
-                    let b_e = if flat_is_fail[ri] || flat_may_fail[ri] { flat_bodies[ri] } else { make_outcome_ok(mut ctx, flat_bodies[ri]) }
+                    let b_e = retarget_outcome_to_ty(mut ctx, m_out_ty, flat_bodies[ri])
                     acc = smt_ite(mut ctx.enc.pool, flat_conds[ri], b_e, acc)
                 }
-                sym_partial_fail(acc, ctx.outcome_ty)
+                sym_partial_fail(acc, m_out_ty)
             } else {
-                let acc = flat_bodies[flat_bodies.len() - 1u64]
+                let acc = flat_bodies[flat_bodies.len() - 1u64].expr
                 let ri = flat_bodies.len() - 1u64
                 while ri > 0u64 {
                     ri = ri - 1u64
-                    acc = smt_ite(mut ctx.enc.pool, flat_conds[ri], flat_bodies[ri], acc)
+                    acc = smt_ite(mut ctx.enc.pool, flat_conds[ri], flat_bodies[ri].expr, acc)
                 }
                 sym_ok(acc, ty)
             }
             restore_paths(mut ctx, pmark_s_ok)
             if sr.may_fail {
-                let s_ok = emit_outcome_is_ok(mut ctx, sr.expr)
-                let ok_alt = if m_res.is_fail || m_res.may_fail { m_res.expr } else { make_outcome_ok(mut ctx, m_res.expr) }
-                return sym_partial_fail(smt_ite(mut ctx.enc.pool, s_ok, ok_alt, sr.expr), ctx.outcome_ty)
+                let s_ok = emit_outcome_is_ok_ty(mut ctx, sr.ty, sr.expr)
+                let ok_alt = retarget_outcome_to_ty(mut ctx, m_out_ty, m_res)
+                let s_fail = retarget_fail_outcome_ty(mut ctx, m_out_ty, sr)
+                return sym_partial_fail(smt_ite(mut ctx.enc.pool, s_ok, ok_alt, s_fail), m_out_ty)
             }
             m_res
         },
@@ -5765,7 +6019,7 @@ priv fn sym_exec_expr(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymRe
             if ctx.inline_cbs.len() > 0u64 {
                 match lookup_inline_cb_idx(ctx, cname) {
                     Option.Some(cb_idx) => {
-                        return sym_exec_inline_cb_call(mut ctx, cb_idx, args, span, suppress_vcs)
+                        return sym_exec_inline_cb_call(mut ctx, cb_idx, args, ty, span, suppress_vcs)
                     },
                     Option.None => {},
                 }
@@ -6249,10 +6503,11 @@ priv fn verify_single_fn(
         ctx.base_decls.push(smt_declare_const(det_b_name, os))
         let det_a = smt_sym(mut ctx.enc.pool, det_a_name)
         let det_b = smt_sym(mut ctx.enc.pool, det_b_name)
+        let det_out_ty = ctx.outcome_ty
         let inv_a: Vec<SmtExpr> = Vec.new()
-        emit_type_invariants(mut ctx, ctx.outcome_ty, det_a, 0u32, mut inv_a)
+        emit_type_invariants(mut ctx, det_out_ty, det_a, 0u32, mut inv_a)
         let inv_b: Vec<SmtExpr> = Vec.new()
-        emit_type_invariants(mut ctx, ctx.outcome_ty, det_b, 0u32, mut inv_b)
+        emit_type_invariants(mut ctx, det_out_ty, det_b, 0u32, mut inv_b)
         let ia: u64 = 0u64
         while ia < inv_a.len() { ctx.extra_axioms.push(inv_a[ia]); ia = ia + 1u64 }
         let ib: u64 = 0u64
@@ -6261,7 +6516,7 @@ priv fn verify_single_fn(
         ctx.in_contract = true
         ctx.in_ensures = true
         let lma = ctx.locals.len()
-        push_local(mut ctx, "outcome", det_a, ctx.outcome_ty)
+        push_local(mut ctx, "outcome", det_a, det_out_ty)
         let eia: u32 = 0u32
         while eia < fn_decl.ens_clauses.len {
             let er = sym_exec_expr(mut ctx, ctx.ast.id_pool[(fn_decl.ens_clauses.start + eia).to_u64()], true)
