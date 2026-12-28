@@ -15,6 +15,7 @@ pub enum SchemaEligibility {
     ForbiddenTrustedType(str),
     ForbiddenSecret(str),
     ForbiddenNonWire(str),
+    OpaqueMissingDeriveSchema(str),
     MissingGenericArg(str),
 }
 
@@ -36,6 +37,7 @@ pub enum WireFormatKind {
     JsonDec53Str(u8),
     JsonDecBigStr(u8),
     JsonArray,
+    JsonOptionNullable,
     JsonOptionTagged,
     JsonStructObj,
     JsonAdtTagged,
@@ -52,6 +54,7 @@ pub fn schema_eligibility_diag_code(elig: view SchemaEligibility) -> Option<str>
         SchemaEligibility.ForbiddenSecret(_) => Option.Some("SecretInSchema"),
         SchemaEligibility.ForbiddenTrustedType(_) => Option.Some("SchemaForbiddenType"),
         SchemaEligibility.ForbiddenNonWire(_) => Option.Some("SchemaForbiddenType"),
+        SchemaEligibility.OpaqueMissingDeriveSchema(_) => Option.Some("SchemaForbiddenType"),
         SchemaEligibility.MissingGenericArg(_) => Option.Some("InvalidSchema"),
     }
 }
@@ -188,6 +191,9 @@ pub fn option_inner_can_be_null(env: view TypeEnv, inner_ty: TypeId) -> bool {
                     },
                 }
             },
+            TypeKind.Secret { inner } => {
+                cur = inner
+            },
             _ => return false,
         }
         guard = guard + 1u32
@@ -290,15 +296,115 @@ fn is_eligible(e: view SchemaEligibility) -> bool {
     e is SchemaEligibility.Eligible
 }
 
+fn attrs_has_derive_schema(ast: view taut_syntax.Ast, attrs: taut_syntax.SliceRange) -> bool {
+    let i: u32 = 0u32
+    while i < attrs.len {
+        let a: view taut_syntax.Attr = ast.attrs[(attrs.start + i).to_u64()]
+        if ast.idents[a.name.to_u64()].name == "derive" {
+            let j: u32 = 0u32
+            while j < a.args.len {
+                let arg_eid: u32 = ast.id_pool[(a.args.start + j).to_u64()]
+                if arg_eid != taut_syntax.NO_ID && arg_eid.to_u64() < ast.exprs.len() {
+                    match ast.exprs[arg_eid.to_u64()].kind {
+                        taut_syntax.ExprKind.Var { name } => {
+                            if ast.idents[name.to_u64()].name == "Schema" {
+                                return true
+                            }
+                        },
+                        taut_syntax.ExprKind.PathExpr { path } => {
+                            let p: view taut_syntax.Path = ast.paths[path.to_u64()]
+                            if p.segs.len > 0u32 {
+                                let last_nm: view str = ast.idents[(p.segs.start + p.segs.len - 1u32).to_u64()].name
+                                if last_nm == "Schema" {
+                                    return true
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                j = j + 1u32
+            }
+        }
+        i = i + 1u32
+    }
+    false
+}
+
+/// Collects `DefId.raw` values of all non-foreign `opaque type` declarations carrying `@derive(Schema)`
+/// (`SPEC_V3_4_DRAFT.md` §E.3: `opaque type` exposes `<Type>.schema` ONLY when explicitly opted in).
+pub fn collect_derived_schema_opaques(
+    env: view TypeEnv,
+    asts: [taut_syntax.Ast],
+) -> std.Set<u32> {
+    let out: std.Set<u32> = std.Set.new()
+    let n_mods: u64 = env.modules.len()
+    let ai: u64 = 0u64
+    while ai < asts.len() {
+        let ast: view taut_syntax.Ast = asts[ai]
+        let mname: str = taut_syntax.Ast.path_str(ast, ast.header.name)
+        let mi_opt: Option<u64> = match env.mod_name_to_idx.get_view(mname) {
+            Option.Some(v) => Option.Some(v.to_u64()),
+            Option.None => if asts.len() == n_mods { Option.Some(ai) } else { Option.None },
+        }
+        match mi_opt {
+            Option.Some(mi) => {
+                if mi < n_mods {
+                    let m: view ModuleEnv = env.modules[mi]
+                    let di: u64 = 0u64
+                    while di < ast.decls.len() {
+                        match ast.decls[di] {
+                            taut_syntax.TopDecl.Opaque(od) => {
+                                if !od.is_foreign && attrs_has_derive_schema(ast, od.attrs) {
+                                    let onm: view str = ast.idents[od.name.to_u64()].name
+                                    match m.name_to_idx.get_view(onm) {
+                                        Option.Some(oidx_v) => {
+                                            let oidx: u64 = oidx_v.to_u64()
+                                            if oidx < env.opaques.len() {
+                                                let _ = out.insert(env.opaques[oidx].def.raw)
+                                            }
+                                        },
+                                        Option.None => {},
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                        di = di + 1u64
+                    }
+                }
+            },
+            Option.None => {},
+        }
+        ai = ai + 1u64
+    }
+    out
+}
+
 /// Checks whether `ty` is eligible for `<Type>.schema` (`SchemaMode.StandardWire`)
 /// or `ConfigSchema(T)` (`SchemaMode.ConfigDecodeOnly`).
+/// Fails closed on `opaque type` in `StandardWire` unless `@derive(Schema)` is supplied via
+/// `check_schema_eligibility_with_asts` or `check_schema_eligibility_full`.
 pub fn check_schema_eligibility(
     env: view TypeEnv,
     ty: TypeId,
     mode: SchemaMode,
 ) -> SchemaEligibility {
     let empty_principals: std.Set<u32> = std.Set.new()
-    check_schema_eligibility_with_principals(env, ty, mode, empty_principals)
+    let empty_derived: std.Set<u32> = std.Set.new()
+    check_schema_eligibility_full(env, ty, mode, empty_principals, empty_derived)
+}
+
+/// Checks schema eligibility inspecting parsed `Ast` attributes for `@derive(Schema)` on `opaque type`.
+pub fn check_schema_eligibility_with_asts(
+    env: view TypeEnv,
+    asts: [taut_syntax.Ast],
+    ty: TypeId,
+    mode: SchemaMode,
+) -> SchemaEligibility {
+    let empty_principals: std.Set<u32> = std.Set.new()
+    let derived: std.Set<u32> = collect_derived_schema_opaques(env, asts)
+    check_schema_eligibility_full(env, ty, mode, empty_principals, derived)
 }
 
 /// Checks schema eligibility with an optional explicit set of `auth Policy` principal `DefId`s
@@ -309,10 +415,25 @@ pub fn check_schema_eligibility_with_principals(
     mode: SchemaMode,
     auth_principal_defs: view std.Set<u32>,
 ) -> SchemaEligibility {
+    let empty_derived: std.Set<u32> = std.Set.new()
+    check_schema_eligibility_full(env, ty, mode, auth_principal_defs, empty_derived)
+}
+
+/// Full schema eligibility check with explicit `auth` principal `DefId`s and `@derive(Schema)` opaque `DefId`s.
+pub fn check_schema_eligibility_full(
+    env: view TypeEnv,
+    ty: TypeId,
+    mode: SchemaMode,
+    auth_principal_defs: view std.Set<u32>,
+    derived_schema_opaques: view std.Set<u32>,
+) -> SchemaEligibility {
     let seen_tys: std.Set<u64> = std.Set.new()
     let seen_defs: std.Set<u64> = std.Set.new()
     let senv: SynthSubstEnv = SynthSubstEnv.new()
-    check_elig_rec(env, ty, mode, auth_principal_defs, mut senv, 0u32, mut seen_tys, mut seen_defs, 0u32)
+    check_elig_rec(
+        env, ty, mode, auth_principal_defs, derived_schema_opaques,
+        mut senv, 0u32, mut seen_tys, mut seen_defs, 0u32,
+    )
 }
 
 @inline(never)
@@ -321,6 +442,7 @@ fn check_elig_range(
     r: TyRange,
     mode: SchemaMode,
     auth_principal_defs: view std.Set<u32>,
+    derived_schema_opaques: view std.Set<u32>,
     mut senv: SynthSubstEnv,
     frame_id: u32,
     mut seen_tys: std.Set<u64>,
@@ -334,6 +456,7 @@ fn check_elig_range(
             env.pool.id_at(r, i),
             mode,
             auth_principal_defs,
+            derived_schema_opaques,
             mut senv,
             frame_id,
             mut seen_tys,
@@ -355,6 +478,7 @@ fn check_elig_struct(
     args: TyRange,
     mode: SchemaMode,
     auth_principal_defs: view std.Set<u32>,
+    derived_schema_opaques: view std.Set<u32>,
     mut senv: SynthSubstEnv,
     frame_id: u32,
     mut seen_tys: std.Set<u64>,
@@ -381,7 +505,7 @@ fn check_elig_struct(
         }
     }
     let arg_res: SchemaEligibility = check_elig_range(
-        env, args, mode, auth_principal_defs, mut senv, frame_id, mut seen_tys, mut seen_defs, depth,
+        env, args, mode, auth_principal_defs, derived_schema_opaques, mut senv, frame_id, mut seen_tys, mut seen_defs, depth,
     )
     if !is_eligible(arg_res) {
         return arg_res
@@ -405,6 +529,7 @@ fn check_elig_struct(
                     s.field_types[fi],
                     mode,
                     auth_principal_defs,
+                    derived_schema_opaques,
                     mut senv,
                     child_frame,
                     mut seen_tys,
@@ -453,6 +578,7 @@ fn check_elig_struct(
                     fs[i],
                     mode,
                     auth_principal_defs,
+                    derived_schema_opaques,
                     mut senv,
                     child_frame2,
                     mut seen_tys,
@@ -479,6 +605,7 @@ fn check_elig_adt(
     args: TyRange,
     mode: SchemaMode,
     auth_principal_defs: view std.Set<u32>,
+    derived_schema_opaques: view std.Set<u32>,
     mut senv: SynthSubstEnv,
     frame_id: u32,
     mut seen_tys: std.Set<u64>,
@@ -505,7 +632,7 @@ fn check_elig_adt(
         }
     }
     let arg_res: SchemaEligibility = check_elig_range(
-        env, args, mode, auth_principal_defs, mut senv, frame_id, mut seen_tys, mut seen_defs, depth,
+        env, args, mode, auth_principal_defs, derived_schema_opaques, mut senv, frame_id, mut seen_tys, mut seen_defs, depth,
     )
     if !is_eligible(arg_res) {
         return arg_res
@@ -532,6 +659,7 @@ fn check_elig_adt(
                         v.tuple_types[ti],
                         mode,
                         auth_principal_defs,
+                        derived_schema_opaques,
                         mut senv,
                         child_frame,
                         mut seen_tys,
@@ -551,6 +679,7 @@ fn check_elig_adt(
                         v.field_types[fi],
                         mode,
                         auth_principal_defs,
+                        derived_schema_opaques,
                         mut senv,
                         child_frame,
                         mut seen_tys,
@@ -601,6 +730,7 @@ fn check_elig_adt(
                     ps[i],
                     mode,
                     auth_principal_defs,
+                    derived_schema_opaques,
                     mut senv,
                     child_frame2,
                     mut seen_tys,
@@ -627,6 +757,7 @@ fn check_elig_opaque(
     args: TyRange,
     mode: SchemaMode,
     auth_principal_defs: view std.Set<u32>,
+    derived_schema_opaques: view std.Set<u32>,
     mut senv: SynthSubstEnv,
     frame_id: u32,
     mut seen_tys: std.Set<u64>,
@@ -655,7 +786,7 @@ fn check_elig_opaque(
         }
     }
     let arg_res: SchemaEligibility = check_elig_range(
-        env, args, mode, auth_principal_defs, mut senv, frame_id, mut seen_tys, mut seen_defs, depth,
+        env, args, mode, auth_principal_defs, derived_schema_opaques, mut senv, frame_id, mut seen_tys, mut seen_defs, depth,
     )
     if !is_eligible(arg_res) {
         return arg_res
@@ -672,6 +803,12 @@ fn check_elig_opaque(
                 let _ = seen_defs.remove(dk)
                 return SchemaEligibility.ForbiddenNonWire(op.name.clone())
             }
+            // M2 (`SPEC_V3_4_DRAFT.md` §E.3): `opaque type` exposes `<Type>.schema` ONLY when
+            // explicitly opted in via `@derive(Schema)`, preserving encapsulation.
+            if mode == SchemaMode.StandardWire && !derived_schema_opaques.contains(def.raw) {
+                let _ = seen_defs.remove(dk)
+                return SchemaEligibility.OpaqueMissingDeriveSchema(op.name.clone())
+            }
             if args.len.to_u64() < op.type_params.len() {
                 let _ = seen_defs.remove(dk)
                 return SchemaEligibility.MissingGenericArg(op.type_params[args.len.to_u64()].clone())
@@ -682,6 +819,7 @@ fn check_elig_opaque(
                 op.base_ty,
                 mode,
                 auth_principal_defs,
+                derived_schema_opaques,
                 mut senv,
                 child_frame,
                 mut seen_tys,
@@ -692,6 +830,15 @@ fn check_elig_opaque(
             return res
         },
         Option.None => {},
+    }
+    if mode == SchemaMode.StandardWire && !derived_schema_opaques.contains(def.raw) {
+        let _ = seen_defs.remove(dk)
+        let onm: str = if def.raw.to_u64() < env.pool.def_names.len() {
+            env.pool.def_name(def).to_owned()
+        } else {
+            "Opaque"
+        }
+        return SchemaEligibility.OpaqueMissingDeriveSchema(onm)
     }
     let child_frame2: u32 = match env.payloads.opaque_param_ids.get_view(def.raw) {
         Option.Some(pids) => {
@@ -715,6 +862,7 @@ fn check_elig_opaque(
             base.to_owned(),
             mode,
             auth_principal_defs,
+            derived_schema_opaques,
             mut senv,
             child_frame2,
             mut seen_tys,
@@ -733,6 +881,7 @@ fn check_elig_domain(
     def: DefId,
     mode: SchemaMode,
     auth_principal_defs: view std.Set<u32>,
+    derived_schema_opaques: view std.Set<u32>,
     mut senv: SynthSubstEnv,
     mut seen_tys: std.Set<u64>,
     mut seen_defs: std.Set<u64>,
@@ -768,6 +917,7 @@ fn check_elig_domain(
             env.domains[di_v.to_u64()].base_ty,
             mode,
             auth_principal_defs,
+            derived_schema_opaques,
             mut senv,
             0u32,
             mut seen_tys,
@@ -780,6 +930,7 @@ fn check_elig_domain(
                 dm.base_ty,
                 mode,
                 auth_principal_defs,
+                derived_schema_opaques,
                 mut senv,
                 0u32,
                 mut seen_tys,
@@ -799,6 +950,7 @@ fn check_elig_compound(
     ty: TypeId,
     mode: SchemaMode,
     auth_principal_defs: view std.Set<u32>,
+    derived_schema_opaques: view std.Set<u32>,
     mut senv: SynthSubstEnv,
     frame_id: u32,
     mut seen_tys: std.Set<u64>,
@@ -807,10 +959,10 @@ fn check_elig_compound(
 ) -> SchemaEligibility {
     match env.pool.kind(ty) {
         TypeKind.Array { elem } => check_elig_rec(
-            env, elem, mode, auth_principal_defs, mut senv, frame_id, mut seen_tys, mut seen_defs, depth + 1u32,
+            env, elem, mode, auth_principal_defs, derived_schema_opaques, mut senv, frame_id, mut seen_tys, mut seen_defs, depth + 1u32,
         ),
         TypeKind.Tuple { elems } => check_elig_range(
-            env, elems, mode, auth_principal_defs, mut senv, frame_id, mut seen_tys, mut seen_defs, depth,
+            env, elems, mode, auth_principal_defs, derived_schema_opaques, mut senv, frame_id, mut seen_tys, mut seen_defs, depth,
         ),
         TypeKind.Record { fields } => {
             let i: u32 = 0u32
@@ -820,6 +972,7 @@ fn check_elig_compound(
                     env.pool.field_at(fields, i).ty,
                     mode,
                     auth_principal_defs,
+                    derived_schema_opaques,
                     mut senv,
                     frame_id,
                     mut seen_tys,
@@ -834,16 +987,16 @@ fn check_elig_compound(
             SchemaEligibility.Eligible
         },
         TypeKind.Domain { def, .. } => check_elig_domain(
-            env, def, mode, auth_principal_defs, mut senv, mut seen_tys, mut seen_defs, depth,
+            env, def, mode, auth_principal_defs, derived_schema_opaques, mut senv, mut seen_tys, mut seen_defs, depth,
         ),
         TypeKind.Struct { def, args } => check_elig_struct(
-            env, def, args, mode, auth_principal_defs, mut senv, frame_id, mut seen_tys, mut seen_defs, depth,
+            env, def, args, mode, auth_principal_defs, derived_schema_opaques, mut senv, frame_id, mut seen_tys, mut seen_defs, depth,
         ),
         TypeKind.Adt { def, args, .. } => check_elig_adt(
-            env, def, args, mode, auth_principal_defs, mut senv, frame_id, mut seen_tys, mut seen_defs, depth,
+            env, def, args, mode, auth_principal_defs, derived_schema_opaques, mut senv, frame_id, mut seen_tys, mut seen_defs, depth,
         ),
         TypeKind.Opaque { def, args } => check_elig_opaque(
-            env, def, args, mode, auth_principal_defs, mut senv, frame_id, mut seen_tys, mut seen_defs, depth,
+            env, def, args, mode, auth_principal_defs, derived_schema_opaques, mut senv, frame_id, mut seen_tys, mut seen_defs, depth,
         ),
         TypeKind.Error { def } => {
             let dk: u64 = (mode_bit(mode) << 40u64) | (3u64 << 32u64) | def.raw.to_u64()
@@ -859,7 +1012,7 @@ fn check_elig_compound(
                         let ti: u64 = 0u64
                         while ti < v.tuple_types.len() {
                             let r = check_elig_rec(
-                                env, v.tuple_types[ti], mode, auth_principal_defs, mut senv, 0u32, mut seen_tys, mut seen_defs, depth + 1u32,
+                                env, v.tuple_types[ti], mode, auth_principal_defs, derived_schema_opaques, mut senv, 0u32, mut seen_tys, mut seen_defs, depth + 1u32,
                             )
                             if !is_eligible(r) { out = r; break }
                             ti = ti + 1u64
@@ -868,7 +1021,7 @@ fn check_elig_compound(
                         let fi: u64 = 0u64
                         while fi < v.field_types.len() {
                             let r = check_elig_rec(
-                                env, v.field_types[fi], mode, auth_principal_defs, mut senv, 0u32, mut seen_tys, mut seen_defs, depth + 1u32,
+                                env, v.field_types[fi], mode, auth_principal_defs, derived_schema_opaques, mut senv, 0u32, mut seen_tys, mut seen_defs, depth + 1u32,
                             )
                             if !is_eligible(r) { out = r; break }
                             fi = fi + 1u64
@@ -884,7 +1037,7 @@ fn check_elig_compound(
                         let out: SchemaEligibility = SchemaEligibility.Eligible
                         while i < ps.len() {
                             let r = check_elig_rec(
-                                env, ps[i], mode, auth_principal_defs, mut senv, 0u32, mut seen_tys, mut seen_defs, depth + 1u32,
+                                env, ps[i], mode, auth_principal_defs, derived_schema_opaques, mut senv, 0u32, mut seen_tys, mut seen_defs, depth + 1u32,
                             )
                             if !is_eligible(r) { out = r; break }
                             i = i + 1u64
@@ -909,6 +1062,7 @@ fn check_elig_compound(
                     inner,
                     SchemaMode.StandardWire,
                     auth_principal_defs,
+                    derived_schema_opaques,
                     mut senv,
                     frame_id,
                     mut seen_tys,
@@ -929,6 +1083,7 @@ fn check_elig_compound(
                     entry.ty,
                     mode,
                     auth_principal_defs,
+                    derived_schema_opaques,
                     mut senv,
                     entry.eval_frame,
                     mut seen_tys,
@@ -947,6 +1102,7 @@ fn check_elig_rec(
     ty: TypeId,
     mode: SchemaMode,
     auth_principal_defs: view std.Set<u32>,
+    derived_schema_opaques: view std.Set<u32>,
     mut senv: SynthSubstEnv,
     frame_id: u32,
     mut seen_tys: std.Set<u64>,
@@ -989,7 +1145,7 @@ fn check_elig_rec(
         TypeKind.ErrorSet { .. } => SchemaEligibility.ForbiddenNonWire("ErrorSet"),
         TypeKind.ErrorTy => SchemaEligibility.ForbiddenNonWire("<error>"),
         _ => check_elig_compound(
-            env, ty, mode, auth_principal_defs, mut senv, frame_id, mut seen_tys, mut seen_defs, depth,
+            env, ty, mode, auth_principal_defs, derived_schema_opaques, mut senv, frame_id, mut seen_tys, mut seen_defs, depth,
         ),
     }
 }
@@ -1260,6 +1416,20 @@ pub fn classify_wire_format(
     classify_wire_format_unwrap(env, ty, mode, 0u32)
 }
 
+/// Classifies the canonical JSON wire format for `ty` in `mode`, inspecting `asts` for `@derive(Schema)` opaques.
+pub fn classify_wire_format_with_asts(
+    env: view TypeEnv,
+    asts: [taut_syntax.Ast],
+    ty: TypeId,
+    mode: SchemaMode,
+) -> Option<WireFormatKind> {
+    let elig: SchemaEligibility = check_schema_eligibility_with_asts(env, asts, ty, mode)
+    if !is_eligible(elig) {
+        return Option.None
+    }
+    classify_wire_format_unwrap(env, ty, mode, 0u32)
+}
+
 fn classify_wire_format_unwrap(
     env: view TypeEnv,
     ty: TypeId,
@@ -1288,7 +1458,12 @@ fn classify_wire_format_unwrap(
         TypeKind.Struct { .. } => Option.Some(WireFormatKind.JsonStructObj),
         TypeKind.Adt { def, args, .. } => {
             if is_option_adt(env, def, args) {
-                Option.Some(WireFormatKind.JsonOptionTagged)
+                let inner_ty: TypeId = env.pool.id_at(args, 0u32)
+                if option_inner_can_be_null(env, inner_ty) {
+                    Option.Some(WireFormatKind.JsonOptionTagged)
+                } else {
+                    Option.Some(WireFormatKind.JsonOptionNullable)
+                }
             } else {
                 Option.Some(WireFormatKind.JsonAdtTagged)
             }

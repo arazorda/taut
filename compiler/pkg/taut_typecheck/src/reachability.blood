@@ -77,7 +77,15 @@ pub fn is_mod_reachable(r: view ReachabilityResult, mod_idx: u32) -> bool {
 }
 
 const REACH_NO_IDX: u32 = 4294967295u32
-const REACH_MAX_DEPTH: u32 = 256u32
+
+enum WalkTask {
+    Expr(u32),
+    Pat(u32),
+    AstType(u32),
+    PushLocal(str),
+    PushScopeMark,
+    PopScopeMark,
+}
 
 struct ReachState {
     opts: ReachabilityOptions,
@@ -1070,36 +1078,47 @@ fn walk_type_id(mut st: ReachState, env: view TypeEnv, mod_idx: u32, ty: TypeId)
     }
 }
 
-// --- AST Type, Pattern, Statement, and Expression walking ---
+// --- AST Type, Pattern, Statement, and Expression walking (explicit iterative worklist; zero depth cutoff) ---
 
-fn extract_field_chain(ast: view taut_syntax.Ast, expr_id: u32, mut segs: Vec<str>, depth: u32) -> bool {
-    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 32u32 {
-        return false
+fn extract_field_chain(ast: view taut_syntax.Ast, expr_id: u32, mut segs: Vec<str>) -> bool {
+    let rev_fields: Vec<str> = Vec.new()
+    let cur: u32 = expr_id
+    while cur != taut_syntax.NO_ID && cur.to_u64() < ast.exprs.len() {
+        match ast.exprs[cur.to_u64()].kind {
+            taut_syntax.ExprKind.Var { name } => {
+                segs.push(ast.idents[name.to_u64()].name.clone())
+                let i: u64 = rev_fields.len()
+                while i > 0u64 {
+                    i = i - 1u64
+                    segs.push(rev_fields[i].clone())
+                }
+                return true
+            },
+            taut_syntax.ExprKind.PathExpr { path } => {
+                let p: view taut_syntax.Path = ast.paths[path.to_u64()]
+                if p.segs.len == 0u32 {
+                    return false
+                }
+                let pi: u32 = 0u32
+                while pi < p.segs.len {
+                    segs.push(ast.idents[(p.segs.start + pi).to_u64()].name.clone())
+                    pi = pi + 1u32
+                }
+                let i: u64 = rev_fields.len()
+                while i > 0u64 {
+                    i = i - 1u64
+                    segs.push(rev_fields[i].clone())
+                }
+                return true
+            },
+            taut_syntax.ExprKind.Field { target, field } => {
+                rev_fields.push(ast.idents[field.to_u64()].name.clone())
+                cur = target
+            },
+            _ => return false,
+        }
     }
-    match ast.exprs[expr_id.to_u64()].kind {
-        taut_syntax.ExprKind.Var { name } => {
-            segs.push(ast.idents[name.to_u64()].name.clone())
-            true
-        },
-        taut_syntax.ExprKind.PathExpr { path } => {
-            let p: view taut_syntax.Path = ast.paths[path.to_u64()]
-            let i: u32 = 0u32
-            while i < p.segs.len {
-                segs.push(ast.idents[(p.segs.start + i).to_u64()].name.clone())
-                i = i + 1u32
-            }
-            p.segs.len > 0u32
-        },
-        taut_syntax.ExprKind.Field { target, field } => {
-            if extract_field_chain(ast, target, mut segs, depth + 1u32) {
-                segs.push(ast.idents[field.to_u64()].name.clone())
-                true
-            } else {
-                false
-            }
-        },
-        _ => false,
-    }
+    false
 }
 
 fn ast_path_segs(ast: view taut_syntax.Ast, path_id: u32) -> Vec<str> {
@@ -1116,74 +1135,6 @@ fn ast_path_segs(ast: view taut_syntax.Ast, path_id: u32) -> Vec<str> {
     out
 }
 
-@inline(never)
-fn walk_ast_type(
-    mut st: ReachState,
-    env: view TypeEnv,
-    mod_idx: u32,
-    ast: view taut_syntax.Ast,
-    ty_id: u32,
-    depth: u32,
-) {
-    if ty_id == taut_syntax.NO_ID || ty_id.to_u64() >= ast.types.len() || depth > REACH_MAX_DEPTH {
-        return
-    }
-    match ast.types[ty_id.to_u64()].kind {
-        taut_syntax.TypeKind.Named { path, args } => {
-            let segs: Vec<str> = ast_path_segs(ast, path)
-            resolve_and_visit_path(mut st, env, mod_idx, segs.view_of())
-            let i: u32 = 0u32
-            while i < args.len {
-                let ta: view taut_syntax.TypeArg = ast.type_args[(args.start + i).to_u64()]
-                if !ta.is_int && ta.ty != taut_syntax.NO_ID {
-                    walk_ast_type(mut st, env, mod_idx, ast, ta.ty, depth + 1u32)
-                }
-                i = i + 1u32
-            }
-        },
-        taut_syntax.TypeKind.Tuple { elems } => {
-            let i: u32 = 0u32
-            while i < elems.len {
-                let eid: u32 = ast.id_pool[(elems.start + i).to_u64()]
-                walk_ast_type(mut st, env, mod_idx, ast, eid, depth + 1u32)
-                i = i + 1u32
-            }
-        },
-        taut_syntax.TypeKind.Record { fields } => {
-            let i: u32 = 0u32
-            while i < fields.len {
-                let fd: view taut_syntax.FieldDecl = ast.field_decls[(fields.start + i).to_u64()]
-                walk_ast_type(mut st, env, mod_idx, ast, fd.ty, depth + 1u32)
-                i = i + 1u32
-            }
-        },
-        taut_syntax.TypeKind.FnTy { params, ret, fails, uses } => {
-            let pi: u32 = 0u32
-            while pi < params.len {
-                let pid: u32 = ast.id_pool[(params.start + pi).to_u64()]
-                walk_ast_type(mut st, env, mod_idx, ast, pid, depth + 1u32)
-                pi = pi + 1u32
-            }
-            walk_ast_type(mut st, env, mod_idx, ast, ret, depth + 1u32)
-            let fi: u32 = 0u32
-            while fi < fails.len {
-                let fp: u32 = ast.id_pool[(fails.start + fi).to_u64()]
-                let segs: Vec<str> = ast_path_segs(ast, fp)
-                resolve_and_visit_path(mut st, env, mod_idx, segs.view_of())
-                fi = fi + 1u32
-            }
-            let ui: u32 = 0u32
-            while ui < uses.len {
-                let up: u32 = ast.id_pool[(uses.start + ui).to_u64()]
-                let cap_s: str = taut_syntax.Ast.path_str(ast, up)
-                resolve_and_enqueue_cap(mut st, env, mod_idx, cap_s)
-                ui = ui + 1u32
-            }
-        },
-        taut_syntax.TypeKind.Var { .. } => {},
-    }
-}
-
 fn is_upper_ident(s: view str) -> bool {
     if s.len() == 0u64 { return false }
     let b: u8 = s.byte(0u64)
@@ -1191,15 +1142,85 @@ fn is_upper_ident(s: view str) -> bool {
 }
 
 @inline(never)
-fn walk_pat(
+fn walk_step_ast_type(
+    mut st: ReachState,
+    env: view TypeEnv,
+    mod_idx: u32,
+    ast: view taut_syntax.Ast,
+    ty_id: u32,
+    mut stack: Vec<WalkTask>,
+) {
+    if ty_id == taut_syntax.NO_ID || ty_id.to_u64() >= ast.types.len() {
+        return
+    }
+    match ast.types[ty_id.to_u64()].kind {
+        taut_syntax.TypeKind.Named { path, args } => {
+            let segs: Vec<str> = ast_path_segs(ast, path)
+            resolve_and_visit_path(mut st, env, mod_idx, segs.view_of())
+            let i: u32 = args.len
+            while i > 0u32 {
+                i = i - 1u32
+                let ta: view taut_syntax.TypeArg = ast.type_args[(args.start + i).to_u64()]
+                if !ta.is_int && ta.ty != taut_syntax.NO_ID {
+                    stack.push(WalkTask.AstType(ta.ty))
+                }
+            }
+        },
+        taut_syntax.TypeKind.Tuple { elems } => {
+            let i: u32 = elems.len
+            while i > 0u32 {
+                i = i - 1u32
+                let eid: u32 = ast.id_pool[(elems.start + i).to_u64()]
+                stack.push(WalkTask.AstType(eid))
+            }
+        },
+        taut_syntax.TypeKind.Record { fields } => {
+            let i: u32 = fields.len
+            while i > 0u32 {
+                i = i - 1u32
+                let fd: view taut_syntax.FieldDecl = ast.field_decls[(fields.start + i).to_u64()]
+                stack.push(WalkTask.AstType(fd.ty))
+            }
+        },
+        taut_syntax.TypeKind.FnTy { params, ret, fails, uses } => {
+            let ui: u32 = 0u32
+            while ui < uses.len {
+                let up: u32 = ast.id_pool[(uses.start + ui).to_u64()]
+                let cap_s: str = taut_syntax.Ast.path_str(ast, up)
+                resolve_and_enqueue_cap(mut st, env, mod_idx, cap_s)
+                ui = ui + 1u32
+            }
+            let fi: u32 = 0u32
+            while fi < fails.len {
+                let fp: u32 = ast.id_pool[(fails.start + fi).to_u64()]
+                let segs: Vec<str> = ast_path_segs(ast, fp)
+                resolve_and_visit_path(mut st, env, mod_idx, segs.view_of())
+                fi = fi + 1u32
+            }
+            if ret != taut_syntax.NO_ID {
+                stack.push(WalkTask.AstType(ret))
+            }
+            let pi: u32 = params.len
+            while pi > 0u32 {
+                pi = pi - 1u32
+                let pid: u32 = ast.id_pool[(params.start + pi).to_u64()]
+                stack.push(WalkTask.AstType(pid))
+            }
+        },
+        taut_syntax.TypeKind.Var { .. } => {},
+    }
+}
+
+@inline(never)
+fn walk_step_pat(
     mut st: ReachState,
     env: view TypeEnv,
     mod_idx: u32,
     ast: view taut_syntax.Ast,
     pat_id: u32,
-    depth: u32,
+    mut stack: Vec<WalkTask>,
 ) {
-    if pat_id == taut_syntax.NO_ID || pat_id.to_u64() >= ast.pats.len() || depth > REACH_MAX_DEPTH {
+    if pat_id == taut_syntax.NO_ID || pat_id.to_u64() >= ast.pats.len() {
         return
     }
     match ast.pats[pat_id.to_u64()].kind {
@@ -1212,43 +1233,43 @@ fn walk_pat(
             }
         },
         taut_syntax.PatKind.Tuple { elems } => {
-            let i: u32 = 0u32
-            while i < elems.len {
+            let i: u32 = elems.len
+            while i > 0u32 {
+                i = i - 1u32
                 let sub: u32 = ast.id_pool[(elems.start + i).to_u64()]
-                walk_pat(mut st, env, mod_idx, ast, sub, depth + 1u32)
-                i = i + 1u32
+                stack.push(WalkTask.Pat(sub))
             }
         },
         taut_syntax.PatKind.Record { fields, .. } => {
-            let i: u32 = 0u32
-            while i < fields.len {
+            let i: u32 = fields.len
+            while i > 0u32 {
+                i = i - 1u32
                 let fp: view taut_syntax.FieldPat = ast.field_pats[(fields.start + i).to_u64()]
-                walk_pat(mut st, env, mod_idx, ast, fp.pat, depth + 1u32)
-                i = i + 1u32
+                stack.push(WalkTask.Pat(fp.pat))
             }
         },
         taut_syntax.PatKind.Ctor { path, args, fields, .. } => {
             let segs: Vec<str> = ast_path_segs(ast, path)
             resolve_and_visit_path(mut st, env, mod_idx, segs.view_of())
-            let ai: u32 = 0u32
-            while ai < args.len {
-                let sub: u32 = ast.id_pool[(args.start + ai).to_u64()]
-                walk_pat(mut st, env, mod_idx, ast, sub, depth + 1u32)
-                ai = ai + 1u32
-            }
-            let fi: u32 = 0u32
-            while fi < fields.len {
+            let fi: u32 = fields.len
+            while fi > 0u32 {
+                fi = fi - 1u32
                 let fp: view taut_syntax.FieldPat = ast.field_pats[(fields.start + fi).to_u64()]
-                walk_pat(mut st, env, mod_idx, ast, fp.pat, depth + 1u32)
-                fi = fi + 1u32
+                stack.push(WalkTask.Pat(fp.pat))
+            }
+            let ai: u32 = args.len
+            while ai > 0u32 {
+                ai = ai - 1u32
+                let sub: u32 = ast.id_pool[(args.start + ai).to_u64()]
+                stack.push(WalkTask.Pat(sub))
             }
         },
         taut_syntax.PatKind.Or { alts } => {
-            let i: u32 = 0u32
-            while i < alts.len {
+            let i: u32 = alts.len
+            while i > 0u32 {
+                i = i - 1u32
                 let sub: u32 = ast.id_pool[(alts.start + i).to_u64()]
-                walk_pat(mut st, env, mod_idx, ast, sub, depth + 1u32)
-                i = i + 1u32
+                stack.push(WalkTask.Pat(sub))
             }
         },
         _ => {},
@@ -1256,15 +1277,14 @@ fn walk_pat(
 }
 
 @inline(never)
-fn walk_expr_compound(
+fn walk_step_expr_compound(
     mut st: ReachState,
     env: view TypeEnv,
     mod_idx: u32,
     ast: view taut_syntax.Ast,
     expr_id: u32,
-    depth: u32,
+    mut stack: Vec<WalkTask>,
 ) {
-    let next_d: u32 = depth + 1u32
     match ast.exprs[expr_id.to_u64()].kind {
         taut_syntax.ExprKind.StructLit { path, spread, fields } => {
             let is_prov: bool = taut_syntax.Ast.is_provide_path(ast, path)
@@ -1272,161 +1292,162 @@ fn walk_expr_compound(
                 let segs: Vec<str> = ast_path_segs(ast, path)
                 resolve_and_visit_path(mut st, env, mod_idx, segs.view_of())
             }
-            if spread != taut_syntax.NO_ID {
-                walk_expr(mut st, env, mod_idx, ast, spread, next_d)
-            }
-            let i: u32 = 0u32
-            while i < fields.len {
+            let i: u32 = fields.len
+            while i > 0u32 {
+                i = i - 1u32
                 let fi: view taut_syntax.FieldInit = ast.field_inits[(fields.start + i).to_u64()]
                 if is_prov {
                     let cname: view str = ast.idents[fi.name.to_u64()].name
                     resolve_and_enqueue_cap(mut st, env, mod_idx, cname)
                 }
-                walk_expr(mut st, env, mod_idx, ast, fi.value, next_d)
-                i = i + 1u32
+                stack.push(WalkTask.Expr(fi.value))
+            }
+            if spread != taut_syntax.NO_ID {
+                stack.push(WalkTask.Expr(spread))
             }
         },
         taut_syntax.ExprKind.RecordLit { spread, fields } => {
-            if spread != taut_syntax.NO_ID {
-                walk_expr(mut st, env, mod_idx, ast, spread, next_d)
-            }
-            let i: u32 = 0u32
-            while i < fields.len {
+            let i: u32 = fields.len
+            while i > 0u32 {
+                i = i - 1u32
                 let fi: view taut_syntax.FieldInit = ast.field_inits[(fields.start + i).to_u64()]
-                walk_expr(mut st, env, mod_idx, ast, fi.value, next_d)
-                i = i + 1u32
+                stack.push(WalkTask.Expr(fi.value))
+            }
+            if spread != taut_syntax.NO_ID {
+                stack.push(WalkTask.Expr(spread))
             }
         },
         taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
-            walk_expr(mut st, env, mod_idx, ast, callee, next_d)
-            let i: u32 = 0u32
-            while i < args.len {
+            if trailing_block != taut_syntax.NO_ID {
+                stack.push(WalkTask.Expr(trailing_block))
+            }
+            let i: u32 = args.len
+            while i > 0u32 {
+                i = i - 1u32
                 let ca: view taut_syntax.CallArg = ast.call_args[(args.start + i).to_u64()]
                 if ca.kind == 2u8 {
                     if st.opts.include_runtime_specs {
-                        let mark: u64 = st.local_stack.len()
-                        let ipi: u32 = 0u32
-                        while ipi < ca.inv_params.len {
+                        stack.push(WalkTask.PopScopeMark)
+                        stack.push(WalkTask.Expr(ca.value))
+                        let ipi: u32 = ca.inv_params.len
+                        while ipi > 0u32 {
+                            ipi = ipi - 1u32
                             let id_idx: u32 = ast.id_pool[(ca.inv_params.start + ipi).to_u64()]
-                            st.local_stack.push(ast.idents[id_idx.to_u64()].name.clone())
-                            ipi = ipi + 1u32
+                            stack.push(WalkTask.PushLocal(ast.idents[id_idx.to_u64()].name.clone()))
                         }
-                        walk_expr(mut st, env, mod_idx, ast, ca.value, next_d)
-                        st.local_stack.truncate(mark)
+                        stack.push(WalkTask.PushScopeMark)
                     }
                 } else {
-                    walk_expr(mut st, env, mod_idx, ast, ca.value, next_d)
+                    stack.push(WalkTask.Expr(ca.value))
                 }
-                i = i + 1u32
             }
-            if trailing_block != taut_syntax.NO_ID {
-                walk_expr(mut st, env, mod_idx, ast, trailing_block, next_d)
-            }
+            stack.push(WalkTask.Expr(callee))
         },
         taut_syntax.ExprKind.Block { stmts, tail, .. } => {
-            let mark: u64 = st.local_stack.len()
-            let si: u32 = 0u32
-            while si < stmts.len {
+            stack.push(WalkTask.PopScopeMark)
+            if tail != taut_syntax.NO_ID {
+                stack.push(WalkTask.Expr(tail))
+            }
+            let si: u32 = stmts.len
+            while si > 0u32 {
+                si = si - 1u32
                 let sn: view taut_syntax.StmtNode = ast.stmts[(stmts.start + si).to_u64()]
                 match sn.kind {
                     taut_syntax.StmtKind.Let { pat, ty, value } => {
-                        walk_expr(mut st, env, mod_idx, ast, value, next_d)
+                        stack.push(WalkTask.Pat(pat))
                         if ty != taut_syntax.NO_ID {
-                            walk_ast_type(mut st, env, mod_idx, ast, ty, next_d)
+                            stack.push(WalkTask.AstType(ty))
                         }
-                        walk_pat(mut st, env, mod_idx, ast, pat, next_d)
+                        stack.push(WalkTask.Expr(value))
                     },
                     taut_syntax.StmtKind.Expr { expr } => {
-                        walk_expr(mut st, env, mod_idx, ast, expr, next_d)
+                        stack.push(WalkTask.Expr(expr))
                     },
                 }
-                si = si + 1u32
             }
-            if tail != taut_syntax.NO_ID {
-                walk_expr(mut st, env, mod_idx, ast, tail, next_d)
-            }
-            st.local_stack.truncate(mark)
+            stack.push(WalkTask.PushScopeMark)
         },
         taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
-            walk_expr(mut st, env, mod_idx, ast, cond, next_d)
-            walk_expr(mut st, env, mod_idx, ast, then_blk, next_d)
             if else_expr != taut_syntax.NO_ID {
-                walk_expr(mut st, env, mod_idx, ast, else_expr, next_d)
+                stack.push(WalkTask.Expr(else_expr))
             }
+            stack.push(WalkTask.Expr(then_blk))
+            stack.push(WalkTask.Expr(cond))
         },
         taut_syntax.ExprKind.Match { scrutinee, arms } => {
-            walk_expr(mut st, env, mod_idx, ast, scrutinee, next_d)
-            let i: u32 = 0u32
-            while i < arms.len {
+            let i: u32 = arms.len
+            while i > 0u32 {
+                i = i - 1u32
                 let arm: view taut_syntax.MatchArm = ast.match_arms[(arms.start + i).to_u64()]
-                let mark: u64 = st.local_stack.len()
-                walk_pat(mut st, env, mod_idx, ast, arm.pat, next_d)
-                walk_expr(mut st, env, mod_idx, ast, arm.body, next_d)
-                st.local_stack.truncate(mark)
-                i = i + 1u32
+                stack.push(WalkTask.PopScopeMark)
+                stack.push(WalkTask.Expr(arm.body))
+                stack.push(WalkTask.Pat(arm.pat))
+                stack.push(WalkTask.PushScopeMark)
             }
+            stack.push(WalkTask.Expr(scrutinee))
         },
         taut_syntax.ExprKind.For { pat, iter, key, body } => {
-            walk_expr(mut st, env, mod_idx, ast, iter, next_d)
-            let mark: u64 = st.local_stack.len()
-            walk_pat(mut st, env, mod_idx, ast, pat, next_d)
+            stack.push(WalkTask.PopScopeMark)
+            stack.push(WalkTask.Expr(body))
             if key != taut_syntax.NO_ID {
-                walk_expr(mut st, env, mod_idx, ast, key, next_d)
+                stack.push(WalkTask.Expr(key))
             }
-            walk_expr(mut st, env, mod_idx, ast, body, next_d)
-            st.local_stack.truncate(mark)
+            stack.push(WalkTask.Pat(pat))
+            stack.push(WalkTask.PushScopeMark)
+            stack.push(WalkTask.Expr(iter))
         },
         taut_syntax.ExprKind.TryCatch { body, arms } => {
-            walk_expr(mut st, env, mod_idx, ast, body, next_d)
-            let i: u32 = 0u32
-            while i < arms.len {
+            let i: u32 = arms.len
+            while i > 0u32 {
+                i = i - 1u32
                 let arm: view taut_syntax.MatchArm = ast.match_arms[(arms.start + i).to_u64()]
-                let mark: u64 = st.local_stack.len()
-                walk_pat(mut st, env, mod_idx, ast, arm.pat, next_d)
-                walk_expr(mut st, env, mod_idx, ast, arm.body, next_d)
-                st.local_stack.truncate(mark)
-                i = i + 1u32
+                stack.push(WalkTask.PopScopeMark)
+                stack.push(WalkTask.Expr(arm.body))
+                stack.push(WalkTask.Pat(arm.pat))
+                stack.push(WalkTask.PushScopeMark)
             }
+            stack.push(WalkTask.Expr(body))
         },
         taut_syntax.ExprKind.Lambda { params, ret, body } => {
-            let pi: u32 = 0u32
-            while pi < params.len {
-                let lp: view taut_syntax.LambdaParam = ast.lambda_params[(params.start + pi).to_u64()]
-                if lp.ty != taut_syntax.NO_ID {
-                    walk_ast_type(mut st, env, mod_idx, ast, lp.ty, next_d)
-                }
-                pi = pi + 1u32
-            }
-            if ret != taut_syntax.NO_ID {
-                walk_ast_type(mut st, env, mod_idx, ast, ret, next_d)
-            }
-            let mark: u64 = st.local_stack.len()
-            let pi2: u32 = 0u32
-            while pi2 < params.len {
+            stack.push(WalkTask.PopScopeMark)
+            stack.push(WalkTask.Expr(body))
+            let pi2: u32 = params.len
+            while pi2 > 0u32 {
+                pi2 = pi2 - 1u32
                 let lp: view taut_syntax.LambdaParam = ast.lambda_params[(params.start + pi2).to_u64()]
                 let pnm: view str = ast.idents[lp.name.to_u64()].name
-                if pnm != "_" { st.local_stack.push(pnm.to_owned()) }
-                pi2 = pi2 + 1u32
+                if pnm != "_" {
+                    stack.push(WalkTask.PushLocal(pnm.to_owned()))
+                }
             }
-            walk_expr(mut st, env, mod_idx, ast, body, next_d)
-            st.local_stack.truncate(mark)
+            stack.push(WalkTask.PushScopeMark)
+            if ret != taut_syntax.NO_ID {
+                stack.push(WalkTask.AstType(ret))
+            }
+            let pi: u32 = params.len
+            while pi > 0u32 {
+                pi = pi - 1u32
+                let lp: view taut_syntax.LambdaParam = ast.lambda_params[(params.start + pi).to_u64()]
+                if lp.ty != taut_syntax.NO_ID {
+                    stack.push(WalkTask.AstType(lp.ty))
+                }
+            }
         },
         _ => {},
     }
 }
 
-fn walk_expr(
+fn walk_step_expr(
     mut st: ReachState,
     env: view TypeEnv,
     mod_idx: u32,
     ast: view taut_syntax.Ast,
     expr_id: u32,
-    depth: u32,
+    mut stack: Vec<WalkTask>,
 ) {
-    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > REACH_MAX_DEPTH {
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() {
         return
     }
-    let next_d: u32 = depth + 1u32
     match ast.exprs[expr_id.to_u64()].kind {
         taut_syntax.ExprKind.IntLit { .. }
         | taut_syntax.ExprKind.DecLit { .. }
@@ -1446,47 +1467,99 @@ fn walk_expr(
         },
         taut_syntax.ExprKind.Field { target, field: _ } => {
             let segs: Vec<str> = Vec.new()
-            if extract_field_chain(ast, expr_id, mut segs, 0u32) {
+            if extract_field_chain(ast, expr_id, mut segs) {
                 resolve_and_visit_path(mut st, env, mod_idx, segs.view_of())
             }
-            walk_expr(mut st, env, mod_idx, ast, target, next_d)
+            stack.push(WalkTask.Expr(target))
         },
         taut_syntax.ExprKind.Paren { inner } => {
-            walk_expr(mut st, env, mod_idx, ast, inner, next_d)
+            stack.push(WalkTask.Expr(inner))
         },
         taut_syntax.ExprKind.Tuple { elems } | taut_syntax.ExprKind.Array { elems } => {
-            let i: u32 = 0u32
-            while i < elems.len {
+            let i: u32 = elems.len
+            while i > 0u32 {
+                i = i - 1u32
                 let eid: u32 = ast.id_pool[(elems.start + i).to_u64()]
-                walk_expr(mut st, env, mod_idx, ast, eid, next_d)
-                i = i + 1u32
+                stack.push(WalkTask.Expr(eid))
             }
         },
         taut_syntax.ExprKind.Unary { operand, .. } => {
-            walk_expr(mut st, env, mod_idx, ast, operand, next_d)
+            stack.push(WalkTask.Expr(operand))
         },
         taut_syntax.ExprKind.Binary { left, right, .. }
         | taut_syntax.ExprKind.Pipe { left, right } => {
-            walk_expr(mut st, env, mod_idx, ast, left, next_d)
-            walk_expr(mut st, env, mod_idx, ast, right, next_d)
+            stack.push(WalkTask.Expr(right))
+            stack.push(WalkTask.Expr(left))
         },
         taut_syntax.ExprKind.TupleIndex { target, .. }
         | taut_syntax.ExprKind.Await { target }
         | taut_syntax.ExprKind.TryProp { target } => {
-            walk_expr(mut st, env, mod_idx, ast, target, next_d)
+            stack.push(WalkTask.Expr(target))
         },
         taut_syntax.ExprKind.Index { target, index } => {
-            walk_expr(mut st, env, mod_idx, ast, target, next_d)
-            walk_expr(mut st, env, mod_idx, ast, index, next_d)
+            stack.push(WalkTask.Expr(index))
+            stack.push(WalkTask.Expr(target))
         },
         taut_syntax.ExprKind.Fail { error } => {
-            walk_expr(mut st, env, mod_idx, ast, error, next_d)
+            stack.push(WalkTask.Expr(error))
         },
         taut_syntax.ExprKind.Assume { body, .. } => {
-            walk_expr(mut st, env, mod_idx, ast, body, next_d)
+            stack.push(WalkTask.Expr(body))
         },
-        _ => walk_expr_compound(mut st, env, mod_idx, ast, expr_id, depth),
+        _ => walk_step_expr_compound(mut st, env, mod_idx, ast, expr_id, mut stack),
     }
+}
+
+fn walk_worklist(
+    mut st: ReachState,
+    env: view TypeEnv,
+    mod_idx: u32,
+    ast: view taut_syntax.Ast,
+    mut stack: Vec<WalkTask>,
+) {
+    let mark_stack: Vec<u64> = Vec.new()
+    while stack.len() > 0u64 {
+        let task: WalkTask = try { stack.pop()? } catch { std.NotFound { .. } => break }
+        match task {
+            WalkTask.Expr(eid) => walk_step_expr(mut st, env, mod_idx, ast, eid, mut stack),
+            WalkTask.Pat(pid) => walk_step_pat(mut st, env, mod_idx, ast, pid, mut stack),
+            WalkTask.AstType(tid) => walk_step_ast_type(mut st, env, mod_idx, ast, tid, mut stack),
+            WalkTask.PushLocal(nm) => st.local_stack.push(nm),
+            WalkTask.PushScopeMark => mark_stack.push(st.local_stack.len()),
+            WalkTask.PopScopeMark => {
+                let mark: u64 = try { mark_stack.pop()? } catch { std.NotFound { .. } => st.local_stack.len() }
+                st.local_stack.truncate(mark)
+            },
+        }
+    }
+}
+
+fn walk_ast_type(
+    mut st: ReachState,
+    env: view TypeEnv,
+    mod_idx: u32,
+    ast: view taut_syntax.Ast,
+    ty_id: u32,
+    _depth: u32,
+) {
+    if ty_id == taut_syntax.NO_ID { return }
+    let stack: Vec<WalkTask> = Vec.with_capacity(16u64)
+    stack.push(WalkTask.AstType(ty_id))
+    walk_worklist(mut st, env, mod_idx, ast, mut stack)
+}
+
+fn walk_expr(
+    mut st: ReachState,
+    env: view TypeEnv,
+    mod_idx: u32,
+    ast: view taut_syntax.Ast,
+    expr_id: u32,
+    _depth: u32,
+) {
+    if expr_id == taut_syntax.NO_ID { return }
+    let stack: Vec<WalkTask> = Vec.with_capacity(32u64)
+    stack.push(WalkTask.Expr(expr_id))
+    walk_worklist(mut st, env, mod_idx, ast, mut stack)
 }
 
 fn walk_expr_range(
@@ -1496,12 +1569,17 @@ fn walk_expr_range(
     ast: view taut_syntax.Ast,
     range: taut_syntax.SliceRange,
 ) {
-    let i: u32 = 0u32
-    while i < range.len {
+    if range.len == 0u32 { return }
+    let stack: Vec<WalkTask> = Vec.with_capacity(range.len.to_u64() + 16u64)
+    let i: u32 = range.len
+    while i > 0u32 {
+        i = i - 1u32
         let eid: u32 = ast.id_pool[(range.start + i).to_u64()]
-        walk_expr(mut st, env, mod_idx, ast, eid, 0u32)
-        i = i + 1u32
+        if eid != taut_syntax.NO_ID {
+            stack.push(WalkTask.Expr(eid))
+        }
     }
+    walk_worklist(mut st, env, mod_idx, ast, mut stack)
 }
 
 fn walk_fn_params_ast(
@@ -1592,8 +1670,12 @@ fn process_fn(mut st: ReachState, env: view TypeEnv, asts: [taut_syntax.Ast], fn
             if fd.body != taut_syntax.NO_ID {
                 walk_expr(mut st, env, mod_idx, ast, fd.body, 0u32)
             }
-            if st.opts.include_runtime_specs {
+            // H5: `export fn` facades ALWAYS enforce `requires` preconditions at runtime
+            // (`facade.blood:3672`), even in release mode when `include_runtime_specs == false`.
+            if f.is_export || st.opts.include_runtime_specs {
                 walk_expr_range(mut st, env, mod_idx, ast, fd.req_clauses)
+            }
+            if st.opts.include_runtime_specs {
                 let ens_mark: u64 = st.local_stack.len()
                 st.local_stack.push("outcome")
                 walk_expr_range(mut st, env, mod_idx, ast, fd.ens_clauses)
@@ -1998,10 +2080,230 @@ fn process_assume(mut st: ReachState, env: view TypeEnv, asts: [taut_syntax.Ast]
 
 // --- L2 Trap-Free Std `let` Guard (`SPEC_V3_4_DRAFT.md` §E.1) ---
 
+/// Returns `true` iff `ty` (or any transitively nested field/element/variant/type-arg inside it)
+/// requires a runtime domain bound, domain invariant, opaque invariant, or struct invariant check.
+fn type_has_runtime_check_rec(env: view TypeEnv, ty: TypeId, mut seen: std.Set<u32>) -> bool {
+    if ty.raw == NO_TYPE { return false }
+    if seen.contains(ty.raw) { return false }
+    let _ = seen.insert(ty.raw)
+    match env.pool.kind(ty) {
+        TypeKind.Domain { def, .. } => {
+            match env.domain_by_def.get_view(def.raw) {
+                Option.Some(di) => {
+                    let d: view DomainInfo = env.domains[di.to_u64()]
+                    d.invariants_desc.len() > 0u64
+                        || d.min_str.len() > 0u64
+                        || d.max_str.len() > 0u64
+                        || type_has_runtime_check_rec(env, d.base_ty, mut seen)
+                },
+                Option.None => match env.pool.get_domain_meta(def) {
+                    Option.Some(_) => true,
+                    Option.None => false,
+                },
+            }
+        },
+        TypeKind.Opaque { def, args } => {
+            match env.opaque_by_def.get_view(def.raw) {
+                Option.Some(oi) => {
+                    let op: view OpaqueInfo = env.opaques[oi.to_u64()]
+                    if op.invariants_desc.len() > 0u64 { return true }
+                    if !op.is_foreign && type_has_runtime_check_rec(env, op.base_ty, mut seen) {
+                        return true
+                    }
+                },
+                Option.None => {},
+            }
+            let i: u32 = 0u32
+            while i < args.len {
+                if type_has_runtime_check_rec(env, env.pool.id_at(args, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Struct { def, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if type_has_runtime_check_rec(env, env.pool.id_at(args, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            match env.struct_by_def.get_view(def.raw) {
+                Option.Some(si) => {
+                    let s: view StructInfo = env.structs[si.to_u64()]
+                    if s.invariants_desc.len() > 0u64 { return true }
+                    let fi: u64 = 0u64
+                    while fi < s.field_types.len() {
+                        if type_has_runtime_check_rec(env, s.field_types[fi], mut seen) { return true }
+                        fi = fi + 1u64
+                    }
+                    false
+                },
+                Option.None => false,
+            }
+        },
+        TypeKind.Adt { def, args, .. } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if type_has_runtime_check_rec(env, env.pool.id_at(args, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            match env.adt_by_def.get_view(def.raw) {
+                Option.Some(ai) => {
+                    let a: view AdtInfo = env.adts[ai.to_u64()]
+                    let vi: u64 = 0u64
+                    while vi < a.variants.len() {
+                        let v: view VariantInfo = a.variants[vi]
+                        let ti: u64 = 0u64
+                        while ti < v.tuple_types.len() {
+                            if type_has_runtime_check_rec(env, v.tuple_types[ti], mut seen) { return true }
+                            ti = ti + 1u64
+                        }
+                        let fi: u64 = 0u64
+                        while fi < v.field_types.len() {
+                            if type_has_runtime_check_rec(env, v.field_types[fi], mut seen) { return true }
+                            fi = fi + 1u64
+                        }
+                        vi = vi + 1u64
+                    }
+                    false
+                },
+                Option.None => false,
+            }
+        },
+        TypeKind.Array { elem } => type_has_runtime_check_rec(env, elem, mut seen),
+        TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if type_has_runtime_check_rec(env, env.pool.id_at(elems, i), mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                if type_has_runtime_check_rec(env, env.pool.field_at(fields, i).ty, mut seen) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Secret { inner } => type_has_runtime_check_rec(env, inner, mut seen),
+        _ => false,
+    }
+}
+
+fn type_has_runtime_check(env: view TypeEnv, ty: TypeId) -> bool {
+    let seen: std.Set<u32> = std.Set.new()
+    type_has_runtime_check_rec(env, ty, mut seen)
+}
+
+/// Checks whether an AST type annotation (e.g. on an inner `let x: T = ...` or top-level `let`)
+/// references any domain/opaque/struct with runtime bounds or invariants (recursively).
+fn ast_type_has_runtime_check(
+    env: view TypeEnv,
+    mod_idx: u32,
+    ast: view taut_syntax.Ast,
+    root_ty_id: u32,
+) -> bool {
+    if root_ty_id == taut_syntax.NO_ID { return false }
+    let work: Vec<u32> = Vec.with_capacity(8u64)
+    work.push(root_ty_id)
+    while work.len() > 0u64 {
+        let ty_id: u32 = try { work.pop()? } catch { std.NotFound { .. } => break }
+        if ty_id == taut_syntax.NO_ID || ty_id.to_u64() >= ast.types.len() { continue }
+        match ast.types[ty_id.to_u64()].kind {
+            taut_syntax.TypeKind.Named { path, args } => {
+                let segs: Vec<str> = ast_path_segs(ast, path)
+                let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
+                if lk.found && !lk.is_private {
+                    if lk.kind == DECL_KIND_DOMAIN {
+                        let d: view DomainInfo = env.domains[lk.idx.to_u64()]
+                        if d.invariants_desc.len() > 0u64 || d.min_str.len() > 0u64 || d.max_str.len() > 0u64
+                            || type_has_runtime_check(env, d.base_ty)
+                        {
+                            return true
+                        }
+                    } else if lk.kind == DECL_KIND_OPAQUE {
+                        let op: view OpaqueInfo = env.opaques[lk.idx.to_u64()]
+                        if op.invariants_desc.len() > 0u64
+                            || (!op.is_foreign && type_has_runtime_check(env, op.base_ty))
+                        {
+                            return true
+                        }
+                    } else if lk.kind == DECL_KIND_STRUCT {
+                        let s: view StructInfo = env.structs[lk.idx.to_u64()]
+                        if s.invariants_desc.len() > 0u64 { return true }
+                        let fi: u64 = 0u64
+                        while fi < s.field_types.len() {
+                            if type_has_runtime_check(env, s.field_types[fi]) { return true }
+                            fi = fi + 1u64
+                        }
+                    } else if lk.kind == DECL_KIND_ADT {
+                        let a: view AdtInfo = env.adts[lk.idx.to_u64()]
+                        let vi: u64 = 0u64
+                        while vi < a.variants.len() {
+                            let v: view VariantInfo = a.variants[vi]
+                            let ti: u64 = 0u64
+                            while ti < v.tuple_types.len() {
+                                if type_has_runtime_check(env, v.tuple_types[ti]) { return true }
+                                ti = ti + 1u64
+                            }
+                            let fi: u64 = 0u64
+                            while fi < v.field_types.len() {
+                                if type_has_runtime_check(env, v.field_types[fi]) { return true }
+                                fi = fi + 1u64
+                            }
+                            vi = vi + 1u64
+                        }
+                    }
+                }
+                let ai: u32 = 0u32
+                while ai < args.len {
+                    let ta: view taut_syntax.TypeArg = ast.type_args[(args.start + ai).to_u64()]
+                    if !ta.is_int && ta.ty != taut_syntax.NO_ID {
+                        work.push(ta.ty)
+                    }
+                    ai = ai + 1u32
+                }
+            },
+            taut_syntax.TypeKind.Tuple { elems } => {
+                let i: u32 = 0u32
+                while i < elems.len {
+                    work.push(ast.id_pool[(elems.start + i).to_u64()])
+                    i = i + 1u32
+                }
+            },
+            taut_syntax.TypeKind.Record { fields } => {
+                let i: u32 = 0u32
+                while i < fields.len {
+                    let fd: view taut_syntax.FieldDecl = ast.field_decls[(fields.start + i).to_u64()]
+                    work.push(fd.ty)
+                    i = i + 1u32
+                }
+            },
+            taut_syntax.TypeKind.FnTy { .. } | taut_syntax.TypeKind.Var { .. } => {},
+        }
+    }
+    false
+}
+
+fn adt_variant_has_runtime_check(env: view TypeEnv, v: view VariantInfo) -> bool {
+    let ti: u64 = 0u64
+    while ti < v.tuple_types.len() {
+        if type_has_runtime_check(env, v.tuple_types[ti]) { return true }
+        ti = ti + 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < v.field_types.len() {
+        if type_has_runtime_check(env, v.field_types[fi]) { return true }
+        fi = fi + 1u64
+    }
+    false
+}
+
 fn is_pure_adt_ctor_callee(env: view TypeEnv, mod_idx: u32, ast: view taut_syntax.Ast, callee: u32) -> bool {
     if callee == taut_syntax.NO_ID || callee.to_u64() >= ast.exprs.len() { return false }
     let segs: Vec<str> = Vec.new()
-    if !extract_field_chain(ast, callee, mut segs, 0u32) {
+    if !extract_field_chain(ast, callee, mut segs) {
         return false
     }
     let n: u64 = segs.len()
@@ -2016,7 +2318,9 @@ fn is_pure_adt_ctor_callee(env: view TypeEnv, mod_idx: u32, ast: view taut_synta
             let ad: view AdtInfo = env.adts[m.adt_ids[ai].to_u64()]
             let vi: u64 = 0u64
             while vi < ad.variants.len() {
-                if ad.variants[vi].name == nm { return true }
+                if ad.variants[vi].name == nm {
+                    return !adt_variant_has_runtime_check(env, ad.variants[vi])
+                }
                 vi = vi + 1u64
             }
             ai = ai + 1u64
@@ -2028,18 +2332,34 @@ fn is_pure_adt_ctor_callee(env: view TypeEnv, mod_idx: u32, ast: view taut_synta
     while i < n - 1u64 { pref.push(segs[i].clone()); i = i + 1u64 }
     let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, pref)
     if lk.found && !lk.is_private && lk.kind == DECL_KIND_ADT {
-        return true
+        let ad: view AdtInfo = env.adts[lk.idx.to_u64()]
+        let vnm: view str = segs[n - 1u64]
+        let vi: u64 = 0u64
+        while vi < ad.variants.len() {
+            if ad.variants[vi].name == vnm {
+                return !adt_variant_has_runtime_check(env, ad.variants[vi])
+            }
+            vi = vi + 1u64
+        }
+        return false
     }
     false
 }
 
-fn struct_lit_has_no_invariant(env: view TypeEnv, mod_idx: u32, ast: view taut_syntax.Ast, path_id: u32) -> bool {
+fn struct_lit_is_trap_free(env: view TypeEnv, mod_idx: u32, ast: view taut_syntax.Ast, path_id: u32) -> bool {
     let segs: Vec<str> = ast_path_segs(ast, path_id)
     if segs.len() == 0u64 { return false }
     let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
     if lk.found && !lk.is_private && lk.kind == DECL_KIND_STRUCT {
         let s: view StructInfo = env.structs[lk.idx.to_u64()]
-        return s.invariants_desc.len() == 0u64
+        if s.invariants_desc.len() > 0u64 { return false }
+        // M5: Every struct field type must also be free of domain/opaque runtime coercions!
+        let fi: u64 = 0u64
+        while fi < s.field_types.len() {
+            if type_has_runtime_check(env, s.field_types[fi]) { return false }
+            fi = fi + 1u64
+        }
+        return true
     }
     false
 }
@@ -2048,164 +2368,140 @@ fn is_expr_provably_trap_free(
     env: view TypeEnv,
     mod_idx: u32,
     ast: view taut_syntax.Ast,
-    expr_id: u32,
-    depth: u32,
+    root_expr_id: u32,
 ) -> bool {
-    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 64u32 {
+    if root_expr_id == taut_syntax.NO_ID || root_expr_id.to_u64() >= ast.exprs.len() {
         return false
     }
-    let next_d: u32 = depth + 1u32
-    match ast.exprs[expr_id.to_u64()].kind {
-        taut_syntax.ExprKind.IntLit { .. }
-        | taut_syntax.ExprKind.DecLit { .. }
-        | taut_syntax.ExprKind.FloatLit { .. }
-        | taut_syntax.ExprKind.StrLit { .. }
-        | taut_syntax.ExprKind.MultilineStrLit { .. }
-        | taut_syntax.ExprKind.BoolLit { .. }
-        | taut_syntax.ExprKind.UnitLit
-        | taut_syntax.ExprKind.Var { .. }
-        | taut_syntax.ExprKind.PathExpr { .. }
-        | taut_syntax.ExprKind.Lambda { .. } => true,
-        taut_syntax.ExprKind.Paren { inner } => {
-            is_expr_provably_trap_free(env, mod_idx, ast, inner, next_d)
-        },
-        taut_syntax.ExprKind.Unary { op, operand } => {
-            if op == taut_syntax.UnOp.Not {
-                is_expr_provably_trap_free(env, mod_idx, ast, operand, next_d)
-            } else {
-                // Only direct numeric literal negation (`-42`, `-1.5`) is statically range-checked;
-                // negating an arbitrary expression may overflow `Int32.MIN`/`Int.MIN`.
-                if operand == taut_syntax.NO_ID || operand.to_u64() >= ast.exprs.len() {
-                    false
+    let work: Vec<u32> = Vec.with_capacity(16u64)
+    work.push(root_expr_id)
+    while work.len() > 0u64 {
+        let expr_id: u32 = try { work.pop()? } catch { std.NotFound { .. } => break }
+        if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() {
+            return false
+        }
+        match ast.exprs[expr_id.to_u64()].kind {
+            taut_syntax.ExprKind.IntLit { .. }
+            | taut_syntax.ExprKind.DecLit { .. }
+            | taut_syntax.ExprKind.FloatLit { .. }
+            | taut_syntax.ExprKind.StrLit { .. }
+            | taut_syntax.ExprKind.MultilineStrLit { .. }
+            | taut_syntax.ExprKind.BoolLit { .. }
+            | taut_syntax.ExprKind.UnitLit
+            | taut_syntax.ExprKind.Var { .. }
+            | taut_syntax.ExprKind.PathExpr { .. }
+            | taut_syntax.ExprKind.Lambda { .. } => {},
+            taut_syntax.ExprKind.Paren { inner } => {
+                work.push(inner)
+            },
+            taut_syntax.ExprKind.Unary { op, operand } => {
+                if op == taut_syntax.UnOp.Not {
+                    work.push(operand)
                 } else {
+                    if operand == taut_syntax.NO_ID || operand.to_u64() >= ast.exprs.len() {
+                        return false
+                    }
                     match ast.exprs[operand.to_u64()].kind {
                         taut_syntax.ExprKind.IntLit { .. }
                         | taut_syntax.ExprKind.DecLit { .. }
-                        | taut_syntax.ExprKind.FloatLit { .. } => true,
-                        _ => false,
+                        | taut_syntax.ExprKind.FloatLit { .. } => {},
+                        _ => return false,
                     }
                 }
-            }
-        },
-        taut_syntax.ExprKind.Binary { op, left, right } => {
-            match op {
-                taut_syntax.BinOp.And
-                | taut_syntax.BinOp.Or
-                | taut_syntax.BinOp.Eq
-                | taut_syntax.BinOp.Neq
-                | taut_syntax.BinOp.Lt
-                | taut_syntax.BinOp.LtEq
-                | taut_syntax.BinOp.Gt
-                | taut_syntax.BinOp.GtEq => {
-                    is_expr_provably_trap_free(env, mod_idx, ast, left, next_d)
-                        && is_expr_provably_trap_free(env, mod_idx, ast, right, next_d)
-                },
-                // Arithmetic (+, -, *, /, %) and Concat (++) can overflow, divide by zero, or hit length caps.
-                _ => false,
-            }
-        },
-        taut_syntax.ExprKind.Tuple { elems } | taut_syntax.ExprKind.Array { elems } => {
-            let i: u32 = 0u32
-            while i < elems.len {
-                let eid: u32 = ast.id_pool[(elems.start + i).to_u64()]
-                if !is_expr_provably_trap_free(env, mod_idx, ast, eid, next_d) { return false }
-                i = i + 1u32
-            }
-            true
-        },
-        taut_syntax.ExprKind.RecordLit { spread, fields } => {
-            if spread != taut_syntax.NO_ID && !is_expr_provably_trap_free(env, mod_idx, ast, spread, next_d) {
-                return false
-            }
-            let i: u32 = 0u32
-            while i < fields.len {
-                let fi: view taut_syntax.FieldInit = ast.field_inits[(fields.start + i).to_u64()]
-                if !is_expr_provably_trap_free(env, mod_idx, ast, fi.value, next_d) { return false }
-                i = i + 1u32
-            }
-            true
-        },
-        taut_syntax.ExprKind.StructLit { path, spread, fields } => {
-            if !struct_lit_has_no_invariant(env, mod_idx, ast, path) {
-                return false
-            }
-            if spread != taut_syntax.NO_ID && !is_expr_provably_trap_free(env, mod_idx, ast, spread, next_d) {
-                return false
-            }
-            let i: u32 = 0u32
-            while i < fields.len {
-                let fi: view taut_syntax.FieldInit = ast.field_inits[(fields.start + i).to_u64()]
-                if !is_expr_provably_trap_free(env, mod_idx, ast, fi.value, next_d) { return false }
-                i = i + 1u32
-            }
-            true
-        },
-        taut_syntax.ExprKind.Field { target, .. }
-        | taut_syntax.ExprKind.TupleIndex { target, .. } => {
-            is_expr_provably_trap_free(env, mod_idx, ast, target, next_d)
-        },
-        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
-            if trailing_block != taut_syntax.NO_ID { return false }
-            if !is_pure_adt_ctor_callee(env, mod_idx, ast, callee) { return false }
-            let i: u32 = 0u32
-            while i < args.len {
-                let ca: view taut_syntax.CallArg = ast.call_args[(args.start + i).to_u64()]
-                if !is_expr_provably_trap_free(env, mod_idx, ast, ca.value, next_d) { return false }
-                i = i + 1u32
-            }
-            true
-        },
-        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
-            else_expr != taut_syntax.NO_ID
-                && is_expr_provably_trap_free(env, mod_idx, ast, cond, next_d)
-                && is_expr_provably_trap_free(env, mod_idx, ast, then_blk, next_d)
-                && is_expr_provably_trap_free(env, mod_idx, ast, else_expr, next_d)
-        },
-        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
-            let si: u32 = 0u32
-            while si < stmts.len {
-                let sn: view taut_syntax.StmtNode = ast.stmts[(stmts.start + si).to_u64()]
-                match sn.kind {
-                    taut_syntax.StmtKind.Let { value, .. } => {
-                        if !is_expr_provably_trap_free(env, mod_idx, ast, value, next_d) { return false }
+            },
+            taut_syntax.ExprKind.Binary { op, left, right } => {
+                match op {
+                    taut_syntax.BinOp.And
+                    | taut_syntax.BinOp.Or
+                    | taut_syntax.BinOp.Eq
+                    | taut_syntax.BinOp.Neq
+                    | taut_syntax.BinOp.Lt
+                    | taut_syntax.BinOp.LtEq
+                    | taut_syntax.BinOp.Gt
+                    | taut_syntax.BinOp.GtEq => {
+                        work.push(right)
+                        work.push(left)
                     },
-                    taut_syntax.StmtKind.Expr { expr } => {
-                        if !is_expr_provably_trap_free(env, mod_idx, ast, expr, next_d) { return false }
-                    },
+                    _ => return false,
                 }
-                si = si + 1u32
-            }
-            if tail != taut_syntax.NO_ID {
-                is_expr_provably_trap_free(env, mod_idx, ast, tail, next_d)
-            } else {
-                true
-            }
-        },
-        // Index, Pipe, Fail, TryProp, Await, Unreachable, Assume, For, Match, TryCatch => potentially trapping.
-        _ => false,
+            },
+            taut_syntax.ExprKind.Tuple { elems } | taut_syntax.ExprKind.Array { elems } => {
+                let i: u32 = 0u32
+                while i < elems.len {
+                    work.push(ast.id_pool[(elems.start + i).to_u64()])
+                    i = i + 1u32
+                }
+            },
+            taut_syntax.ExprKind.RecordLit { spread, fields } => {
+                if spread != taut_syntax.NO_ID { work.push(spread) }
+                let i: u32 = 0u32
+                while i < fields.len {
+                    let fi: view taut_syntax.FieldInit = ast.field_inits[(fields.start + i).to_u64()]
+                    work.push(fi.value)
+                    i = i + 1u32
+                }
+            },
+            taut_syntax.ExprKind.StructLit { path, spread, fields } => {
+                if !struct_lit_is_trap_free(env, mod_idx, ast, path) {
+                    return false
+                }
+                if spread != taut_syntax.NO_ID { work.push(spread) }
+                let i: u32 = 0u32
+                while i < fields.len {
+                    let fi: view taut_syntax.FieldInit = ast.field_inits[(fields.start + i).to_u64()]
+                    work.push(fi.value)
+                    i = i + 1u32
+                }
+            },
+            taut_syntax.ExprKind.Field { target, .. }
+            | taut_syntax.ExprKind.TupleIndex { target, .. } => {
+                work.push(target)
+            },
+            taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+                if trailing_block != taut_syntax.NO_ID { return false }
+                if !is_pure_adt_ctor_callee(env, mod_idx, ast, callee) { return false }
+                let i: u32 = 0u32
+                while i < args.len {
+                    let ca: view taut_syntax.CallArg = ast.call_args[(args.start + i).to_u64()]
+                    work.push(ca.value)
+                    i = i + 1u32
+                }
+            },
+            taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+                if else_expr == taut_syntax.NO_ID { return false }
+                work.push(else_expr)
+                work.push(then_blk)
+                work.push(cond)
+            },
+            taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+                if tail != taut_syntax.NO_ID { work.push(tail) }
+                let si: u32 = 0u32
+                while si < stmts.len {
+                    let sn: view taut_syntax.StmtNode = ast.stmts[(stmts.start + si).to_u64()]
+                    match sn.kind {
+                        taut_syntax.StmtKind.Let { ty, value, .. } => {
+                            // M5: Inspect inner `let` type annotations for domain/opaque/struct coercions!
+                            if ty != taut_syntax.NO_ID && ast_type_has_runtime_check(env, mod_idx, ast, ty) {
+                                return false
+                            }
+                            work.push(value)
+                        },
+                        taut_syntax.StmtKind.Expr { expr } => {
+                            work.push(expr)
+                        },
+                    }
+                    si = si + 1u32
+                }
+            },
+            _ => return false,
+        }
     }
+    true
 }
 
 fn let_type_has_runtime_invariant(env: view TypeEnv, l: view LetInfo) -> bool {
     if !l.has_ty || l.ty.raw == NO_TYPE { return false }
-    match env.pool.kind(l.ty) {
-        TypeKind.Domain { def, .. } => {
-            match env.domain_by_def.get_view(def.raw) {
-                Option.Some(di) => {
-                    let d: view DomainInfo = env.domains[di.to_u64()]
-                    d.invariants_desc.len() > 0u64 || d.min_str.len() > 0u64 || d.max_str.len() > 0u64
-                },
-                Option.None => false,
-            }
-        },
-        TypeKind.Opaque { def, .. } => {
-            match env.opaque_by_def.get_view(def.raw) {
-                Option.Some(oi) => env.opaques[oi.to_u64()].invariants_desc.len() > 0u64,
-                Option.None => false,
-            }
-        },
-        _ => false,
-    }
+    type_has_runtime_check(env, l.ty)
 }
 
 fn check_unreached_std_let_traps(
@@ -2227,14 +2523,30 @@ fn check_unreached_std_let_traps(
             let let_idx: u32 = m.let_ids[li]
             let l: view LetInfo = env.lets[let_idx.to_u64()]
             if !st.reachable_lets.contains(l.def.raw.to_u64()) {
-                let safe: bool = if let_type_has_runtime_invariant(env, l) {
+                let mut_safe: bool = if let_type_has_runtime_invariant(env, l) {
                     false
                 } else if ast_i != REACH_NO_IDX && ast_i.to_u64() < asts.len() {
-                    is_expr_provably_trap_free(env, mi.to_u32(), asts[ast_i.to_u64()], l.value_expr, 0u32)
+                    let ast: view taut_syntax.Ast = asts[ast_i.to_u64()]
+                    let didx: u32 = st.let_decl_idx[let_idx.to_u64()]
+                    let decl_ty_traps: bool = if didx != REACH_NO_IDX && didx.to_u64() < ast.decls.len() {
+                        match ast.decls[didx.to_u64()] {
+                            taut_syntax.TopDecl.Let(ld) => {
+                                ld.ty != taut_syntax.NO_ID && ast_type_has_runtime_check(env, mi.to_u32(), ast, ld.ty)
+                            },
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    }
+                    if decl_ty_traps {
+                        false
+                    } else {
+                        is_expr_provably_trap_free(env, mi.to_u32(), ast, l.value_expr)
+                    }
                 } else {
                     false
                 }
-                if !safe {
+                if !mut_safe {
                     traps.push("${m.name}.${l.name}")
                 }
             }

@@ -107,16 +107,22 @@ test "schema_eligibility_primitives_domains_opaques_structs_adts" {
     let usd_ty: TypeId = env.pool.mk_domain(usd_def, false)
     assert check_schema_eligibility(env, usd_ty, SchemaMode.StandardWire) == SchemaEligibility.Eligible
 
-    // Non-foreign opaque wrapping Text -> Eligible; foreign opaque -> ForbiddenNonWire
+    // Non-foreign opaque WITHOUT @derive(Schema) -> OpaqueMissingDeriveSchema in StandardWire (M2)!
+    // With @derive(Schema) -> Eligible; foreign opaque -> ForbiddenNonWire.
     let email_def = make_test_opaque(mut env, "Users.Email", "Email", false, [], TY_TEXT)
     let email_ty = env.pool.mk_opaque(email_def, [])
-    assert check_schema_eligibility(env, email_ty, SchemaMode.StandardWire) == SchemaEligibility.Eligible
+    assert check_schema_eligibility(env, email_ty, SchemaMode.StandardWire) == SchemaEligibility.OpaqueMissingDeriveSchema("Email")
+    assert schema_eligibility_diag_code(SchemaEligibility.OpaqueMissingDeriveSchema("Email")) == Option.Some("SchemaForbiddenType")
+    let empty_principals: std.Set<u32> = std.Set.new()
+    let derived_set: std.Set<u32> = std.Set.new()
+    let _ = derived_set.insert(email_def.raw)
+    assert check_schema_eligibility_full(env, email_ty, SchemaMode.StandardWire, empty_principals, derived_set) == SchemaEligibility.Eligible
 
     let handle_def = make_test_opaque(mut env, "Host.DbConn", "DbConn", true, [], TY_UNIT)
     let handle_ty = env.pool.mk_opaque(handle_def, [])
     assert check_schema_eligibility(env, handle_ty, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenNonWire("DbConn")
 
-    // Struct with nested Array, Tuple, Record, Domain, Opaque
+    // Struct with nested Array, Tuple, Record, Domain, Opaque (only eligible when Email carries @derive(Schema))
     let name_sym = env.interner.intern("label")
     let rec_ty = env.pool.mk_record([FieldEntry { name: name_sym, ty: TY_TEXT }])
     let tup_ty = env.pool.mk_tuple([TY_INT, TY_BOOL])
@@ -130,7 +136,8 @@ test "schema_eligibility_primitives_domains_opaques_structs_adts" {
         [email_ty, arr_ty, rec_ty, tup_ty],
     )
     let order_ty = env.pool.mk_struct(order_def, [])
-    assert check_schema_eligibility(env, order_ty, SchemaMode.StandardWire) == SchemaEligibility.Eligible
+    assert check_schema_eligibility(env, order_ty, SchemaMode.StandardWire) == SchemaEligibility.OpaqueMissingDeriveSchema("Email")
+    assert check_schema_eligibility_full(env, order_ty, SchemaMode.StandardWire, empty_principals, derived_set) == SchemaEligibility.Eligible
 
     // ADT with nullary, tuple, and record variants
     let status_def = env.pool.register_def("Billing.Status")
@@ -423,7 +430,7 @@ test "schema_type_synthesis_and_wire_format_classification" {
     let opt_int = env.pool.mk_adt(opt_def, [TY_INT], false)
     let opt_opt_int = env.pool.mk_adt(opt_def, [opt_int], false)
     let opt_unit = env.pool.mk_adt(opt_def, [TY_UNIT], false)
-    assert classify_wire_format(env, opt_int, SchemaMode.StandardWire) == Option.Some(WireFormatKind.JsonOptionTagged)
+    assert classify_wire_format(env, opt_int, SchemaMode.StandardWire) == Option.Some(WireFormatKind.JsonOptionNullable)
     assert classify_wire_format(env, opt_opt_int, SchemaMode.StandardWire) == Option.Some(WireFormatKind.JsonOptionTagged)
     assert classify_wire_format(env, opt_unit, SchemaMode.StandardWire) == Option.Some(WireFormatKind.JsonOptionTagged)
     assert !option_inner_can_be_null(env, TY_INT)
@@ -435,4 +442,46 @@ test "schema_type_synthesis_and_wire_format_classification" {
     assert classify_wire_format(env, sec_text, SchemaMode.StandardWire) is Option.None
     assert classify_wire_format(env, sec_text, SchemaMode.ConfigDecodeOnly) == Option.Some(WireFormatKind.JsonConfigSecret)
     assert classify_wire_format(env, TY_STATIC_TEXT, SchemaMode.StandardWire) is Option.None
+}
+
+test "schema_eligibility_m2_opaque_requires_derive_schema_from_ast" {
+    let paths: Vec<str> = Vec.new()
+    let srcs: Vec<str> = Vec.new()
+    paths.push("src/App/Opaques.tt")
+    srcs.push("module App.Opaques\nlevel L1\nrealm shared\n\npub opaque type PrivateToken = Text\n@derive(Schema)\npub opaque type PublicId = Int invariant self >= 1\n@derive(Schema)\npub opaque type BadDerived = StaticText\npub struct UsesPrivate { tok: PrivateToken }\npub struct UsesPublic { id: PublicId }\n")
+
+    let (res, asts, _map) = check_files_reuse_asts(paths, srcs)
+    assert res.env.diagnostics.len() == 0u64
+    let env: TypeEnv = res.env
+
+    let priv_def = find_type_def(env, "App.Opaques", "PrivateToken")
+    let pub_def = find_type_def(env, "App.Opaques", "PublicId")
+    let bad_def = find_type_def(env, "App.Opaques", "BadDerived")
+    let uses_priv_def = find_type_def(env, "App.Opaques", "UsesPrivate")
+    let uses_pub_def = find_type_def(env, "App.Opaques", "UsesPublic")
+
+    let priv_ty = env.pool.mk_opaque(priv_def, [])
+    let pub_ty = env.pool.mk_opaque(pub_def, [])
+    let bad_ty = env.pool.mk_opaque(bad_def, [])
+    let uses_priv_ty = env.pool.mk_struct(uses_priv_def, [])
+    let uses_pub_ty = env.pool.mk_struct(uses_pub_def, [])
+
+    // Un-derived opaque type is REJECTED in StandardWire (both standalone and nested inside a struct).
+    assert check_schema_eligibility_with_asts(env, asts.view_of(), priv_ty, SchemaMode.StandardWire)
+        == SchemaEligibility.OpaqueMissingDeriveSchema("PrivateToken")
+    assert check_schema_eligibility_with_asts(env, asts.view_of(), uses_priv_ty, SchemaMode.StandardWire)
+        == SchemaEligibility.OpaqueMissingDeriveSchema("PrivateToken")
+    assert classify_wire_format_with_asts(env, asts.view_of(), priv_ty, SchemaMode.StandardWire) is Option.None
+
+    // @derive(Schema) opaque wrapping an eligible base type IS accepted!
+    assert check_schema_eligibility_with_asts(env, asts.view_of(), pub_ty, SchemaMode.StandardWire)
+        == SchemaEligibility.Eligible
+    assert check_schema_eligibility_with_asts(env, asts.view_of(), uses_pub_ty, SchemaMode.StandardWire)
+        == SchemaEligibility.Eligible
+    assert classify_wire_format_with_asts(env, asts.view_of(), pub_ty, SchemaMode.StandardWire)
+        == Option.Some(WireFormatKind.JsonInt53)
+
+    // Even with @derive(Schema), wrapping a forbidden trusted type (StaticText) is STILL rejected!
+    assert check_schema_eligibility_with_asts(env, asts.view_of(), bad_ty, SchemaMode.StandardWire)
+        == SchemaEligibility.ForbiddenTrustedType("StaticText")
 }

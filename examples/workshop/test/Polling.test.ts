@@ -128,6 +128,7 @@ test("emitted artifacts include .mjs, .d.ts, .d.mts, and VLQ .mjs.map", () => {
 
 test("opaque ID constructors accept valid IDs and reject invalid inputs", () => {
   assertEq(expectOk(Polling.make_presentation_id(1), "pres id 1"), 1, "pres 1");
+  assertEq(expectOk(Polling.make_presentation_id(99), "pres id 99"), 99, "pres 99");
   assertEq(expectOk(Polling.make_poll_id(42), "poll id 42"), 42, "poll 42");
   assertEq(expectOk(Polling.make_poll_option_id(7), "opt id 7"), 7, "opt 7");
   assertEq(

@@ -16,17 +16,25 @@ namespace taut_js
 // - `Float64` rejects `NaN` and `±Infinity` on both decode and encode (finite JSON numbers only!).
 // - `Unit` decodes strictly JSON `null` and encodes `null`.
 // - `BigInt` decodes/encodes canonical base-10 decimal string `/^-?(0|[1-9][0-9]*)$/` without precision loss.
-// - `Option(T)` (including nested `Option(Option(T))` and `Option(Unit)`) uses canonical tagged form
-//   `{ tag: "None" } | { tag: "Some", value: ... }`, preventing `Some(None)` / `None` collapse!
+// - `Option(T)` uses JSON `null` / bare `T` when `!option_inner_can_be_null(T)`, and canonical
+//   tagged `{ tag: "None" } | { tag: "Some", value: ... }` when `option_inner_can_be_null(T)`
+//   (`Unit`, nested `Option(...)`, or wrappers around them), preventing `Some(None)` / `None` collapse!
+// - Nominal `Domain`, `Opaque`, and `Struct` invariants are enforced at decode time (matching
+//   `FacadeGen` `_checkDom$` / `_checkOpaque$` / `_checkStruct$` conventions) and reported as
+//   structured `Taut.Boundary.InvariantViolation` `DecodeError` items.
+// - Top-level `_decode` traps hostile throwing/revoked `Proxy` errors and returns a structured
+//   `DecodeError` without inspecting the thrown value.
 // - `ConfigSchema(T)` (`_mode: "config_decode"`) exposes decode-only semantics (`_encode` throws
 //   `ConfigSchemaEncodeForbidden`) and redacts `Secret` fields in decode error paths and messages.
 // - Accumulates structured `Schema.DecodeError` items `{ kind, message, path }` without leaking `Secret` values.
 // - Strict V8/JSC hygiene: NEVER emits `Object.create(null)` or `new Array(`.
 
 pub const SCHEMA_CODEC_MAX_STR_UTF16: u32 = 16777216u32
+const SC_NO_MOD_IDX: u32 = 4294967295u32
 
 pub struct SchemaCodecGen {
     pub mod_name: str,
+    pub mod_idx: u32,
     pub helper_ns: str,
     pub mode: taut_typecheck.SchemaMode,
     pub pool: taut_typecheck.TypePool,
@@ -36,6 +44,11 @@ pub struct SchemaCodecGen {
     pub emitted_enc: std.Set<str>,
     pub helper_fns: Vec<str>,
     pub needs_runtime_prelude: bool,
+    pub emit_inline_checks: bool,
+    pub needed_dom_checks: Vec<u32>,
+    pub needed_op_checks: Vec<u32>,
+    pub needed_st_checks: Vec<u32>,
+    pub seen_inv_checks: std.Set<str>,
 }
 
 pub fn SchemaCodecGen.new(
@@ -44,8 +57,17 @@ pub fn SchemaCodecGen.new(
     helper_ns: view str,
     mode: taut_typecheck.SchemaMode,
 ) -> SchemaCodecGen {
+    let midx: u32 = if mod_name.is_empty() {
+        SC_NO_MOD_IDX
+    } else {
+        match env.mod_name_to_idx.get_view_str(mod_name) {
+            Option.Some(v) => v.to_owned(),
+            Option.None => SC_NO_MOD_IDX,
+        }
+    }
     SchemaCodecGen {
         mod_name: mod_name.to_owned(),
+        mod_idx: midx,
         helper_ns: helper_ns.to_owned(),
         mode,
         pool: env.pool.clone(),
@@ -55,6 +77,51 @@ pub fn SchemaCodecGen.new(
         emitted_enc: std.Set.new(),
         helper_fns: Vec.new(),
         needs_runtime_prelude: true,
+        emit_inline_checks: false,
+        needed_dom_checks: Vec.new(),
+        needed_op_checks: Vec.new(),
+        needed_st_checks: Vec.new(),
+        seen_inv_checks: std.Set.new(),
+    }
+}
+
+fn sc_inv_chk_sym(
+    gen: view SchemaCodecGen,
+    env: taut_typecheck.TypeEnv,
+    prefix: view str,
+    target_mod_idx: u32,
+    name: view str,
+) -> str {
+    let mn = mod_name_of_idx(env, target_mod_idx)
+    let mp = mangle_mod_prefix(mn)
+    if gen.emit_inline_checks || gen.mod_idx == SC_NO_MOD_IDX || target_mod_idx == gen.mod_idx {
+        "${prefix}$$${mp}$$${name}"
+    } else {
+        "_M$$${mp}.${prefix}$$${mp}$$${name}"
+    }
+}
+
+fn sc_record_dom_check(mut gen: SchemaCodecGen, di: u32) {
+    let k = "D:${di}"
+    if !gen.seen_inv_checks.contains(k) {
+        let _ = gen.seen_inv_checks.insert(k)
+        gen.needed_dom_checks.push(di)
+    }
+}
+
+fn sc_record_op_check(mut gen: SchemaCodecGen, oi: u32) {
+    let k = "O:${oi}"
+    if !gen.seen_inv_checks.contains(k) {
+        let _ = gen.seen_inv_checks.insert(k)
+        gen.needed_op_checks.push(oi)
+    }
+}
+
+fn sc_record_st_check(mut gen: SchemaCodecGen, si: u32) {
+    let k = "S:${si}"
+    if !gen.seen_inv_checks.contains(k) {
+        let _ = gen.seen_inv_checks.insert(k)
+        gen.needed_st_checks.push(si)
     }
 }
 
@@ -183,7 +250,7 @@ function _scDecBigInt(raw, min, max, label, budget, path, redacted, errs) {
   return v;
 }
 function _scDecFloat64(raw, path, redacted, errs) {
-  const num = (raw !== null && typeof raw === "object" && typeof raw.v === "number" && typeof raw.raw === "string") ? raw.v : raw;
+  const num = (typeof _JNum === "function" && raw instanceof _JNum) ? raw.v : raw;
   if (typeof num !== "number") {
     _scPushErr(errs, "Taut.Boundary.TypeMismatch", "Expected Float64", path, redacted);
     return undefined;
@@ -409,22 +476,11 @@ fn sc_emit_decode_call(
             match env.domain_by_def.get_view(def.raw) {
                 Option.Some(di) => {
                     let d = env.domains[di.to_u64()]
-                    let lbl = fg_json_str(d.name)
-                    let min_s = if d.min_str.is_empty() { "-9007199254740991" } else { d.min_str }
-                    let max_s = if d.max_str.is_empty() { "9007199254740991" } else { d.max_str }
-                    if d.has_scale {
-                        if d.base_str.starts_with("DecimalBig") {
-                            "_scDecDecBig(${raw_js}, ${d.scale}, ${min_s}n, ${max_s}n, ${lbl}, ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})"
-                        } else {
-                            "_scDecDec53(${raw_js}, ${d.scale}, ${min_s}, ${max_s}, ${lbl}, ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})"
-                        }
-                    } else if d.base_str == "Int32" {
-                        "_scDecInt32(${raw_js}, ${min_s}, ${max_s}, ${lbl}, ${path_js}, ${redacted_js}, ${errs_js})"
-                    } else if d.base_str == "BigInt" {
-                        "_scDecBigInt(${raw_js}, ${min_s}n, ${max_s}n, ${lbl}, ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})"
-                    } else {
-                        "_scDecInt(${raw_js}, ${min_s}, ${max_s}, ${lbl}, ${path_js}, ${redacted_js}, ${errs_js})"
+                    if d.invariants_desc.len() > 0u64 {
+                        let fn_nm = sc_ensure_domain_dec(mut gen, env, di.to_owned(), d, ty)
+                        return "${fn_nm}(${raw_js}, ${depth_js}, ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})"
                     }
+                    sc_emit_domain_base_decode(d, raw_js, budget_js, path_js, redacted_js, errs_js)
                 },
                 Option.None => match env.pool.get_domain_meta(def) {
                     Option.Some(dm) => sc_emit_decode_call(mut gen, env, dm.base_ty, raw_js, depth_js, budget_js, path_js, redacted_js, errs_js),
@@ -436,6 +492,10 @@ fn sc_emit_decode_call(
             match env.opaque_by_def.get_view(def.raw) {
                 Option.Some(oi) => {
                     let op = env.opaques[oi.to_u64()]
+                    if op.invariants_desc.len() > 0u64 {
+                        let fn_nm = sc_ensure_opaque_dec(mut gen, env, oi.to_owned(), op, ty)
+                        return "${fn_nm}(${raw_js}, ${depth_js}, ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})"
+                    }
                     let arg_tys = fg_collect_args(gen.pool, ty)
                     let inner_ty = if arg_tys.len() > 0u64 && op.type_params.len() > 0u64 {
                         fg_subst_ty_rec(mut gen.pool, op.base_ty, op.type_params.view_of(), arg_tys.view_of(), 0u32)
@@ -466,7 +526,7 @@ fn sc_emit_decode_call(
             match env.struct_by_def.get_view(def.raw) {
                 Option.Some(si) => {
                     let s = env.structs[si.to_u64()]
-                    let fn_nm = sc_ensure_struct_dec(mut gen, env, s, ty)
+                    let fn_nm = sc_ensure_struct_dec(mut gen, env, si.to_owned(), s, ty)
                     "${fn_nm}(${raw_js}, ${depth_js}, ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})"
                 },
                 Option.None => "undefined",
@@ -491,6 +551,114 @@ fn sc_emit_decode_call(
     }
 }
 
+fn sc_emit_domain_base_decode(
+    d: view taut_typecheck.DomainInfo,
+    raw_js: view str,
+    budget_js: view str,
+    path_js: view str,
+    redacted_js: view str,
+    errs_js: view str,
+) -> str {
+    let lbl = fg_json_str(d.name)
+    if d.has_scale {
+        if d.base_str.starts_with("DecimalBig") {
+            let min_b = if d.min_str.is_empty() { "null" } else { "${d.min_str}n" }
+            let max_b = if d.max_str.is_empty() { "null" } else { "${d.max_str}n" }
+            "_scDecDecBig(${raw_js}, ${d.scale}, ${min_b}, ${max_b}, ${lbl}, ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})"
+        } else {
+            let min_s = if d.min_str.is_empty() { "-9007199254740991" } else { d.min_str }
+            let max_s = if d.max_str.is_empty() { "9007199254740991" } else { d.max_str }
+            "_scDecDec53(${raw_js}, ${d.scale}, ${min_s}, ${max_s}, ${lbl}, ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})"
+        }
+    } else if d.base_str == "Int32" {
+        let min_s = if d.min_str.is_empty() { "-2147483648" } else { d.min_str }
+        let max_s = if d.max_str.is_empty() { "2147483647" } else { d.max_str }
+        "_scDecInt32(${raw_js}, ${min_s}, ${max_s}, ${lbl}, ${path_js}, ${redacted_js}, ${errs_js})"
+    } else if d.base_str == "BigInt" {
+        let min_b = if d.min_str.is_empty() { "null" } else { "${d.min_str}n" }
+        let max_b = if d.max_str.is_empty() { "null" } else { "${d.max_str}n" }
+        "_scDecBigInt(${raw_js}, ${min_b}, ${max_b}, ${lbl}, ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})"
+    } else {
+        let min_s = if d.min_str.is_empty() { "-9007199254740991" } else { d.min_str }
+        let max_s = if d.max_str.is_empty() { "9007199254740991" } else { d.max_str }
+        "_scDecInt(${raw_js}, ${min_s}, ${max_s}, ${lbl}, ${path_js}, ${redacted_js}, ${errs_js})"
+    }
+}
+
+@inline(never)
+fn sc_ensure_domain_dec(
+    mut gen: SchemaCodecGen,
+    env: taut_typecheck.TypeEnv,
+    di: u32,
+    d: taut_typecheck.DomainInfo,
+    ty: taut_typecheck.TypeId,
+) -> str {
+    let key = "Dom:${sc_ty_key(gen, env, ty)}"
+    let id = sc_key_id(mut gen, key)
+    let fn_nm = "_scDec$$${gen.helper_ns}$$Dom$$${id}"
+    if gen.emitted_dec.contains(key) { return fn_nm }
+    gen.emitted_dec.insert(key)
+    sc_record_dom_check(mut gen, di)
+    let base_call = sc_emit_domain_base_decode(d, "raw", "budget", "path", "redacted", "errs")
+    let chk_sym = sc_inv_chk_sym(gen, env, "_checkDom", d.mod_idx, d.name)
+    let lbl = fg_json_str(d.name)
+    let b = std.bytes.Bytes.new()
+    b.push_str("function ${fn_nm}(raw, depth, budget, path, redacted, errs) {\n")
+    b.push_str("  const _n0 = errs.length;\n")
+    b.push_str("  const _v = ${base_call};\n")
+    b.push_str("  if (errs.length > _n0) return undefined;\n")
+    b.push_str("  try {\n")
+    b.push_str("    ${chk_sym}(_v);\n")
+    b.push_str("  } catch {\n")
+    b.push_str("    _scPushErr(errs, \"Taut.Boundary.InvariantViolation\", \"Domain invariant violated: \" + ${lbl}, path, redacted);\n")
+    b.push_str("    return undefined;\n")
+    b.push_str("  }\n")
+    b.push_str("  return _v;\n")
+    b.push_str("}\n")
+    gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+    fn_nm
+}
+
+@inline(never)
+fn sc_ensure_opaque_dec(
+    mut gen: SchemaCodecGen,
+    env: taut_typecheck.TypeEnv,
+    oi: u32,
+    op: taut_typecheck.OpaqueInfo,
+    ty: taut_typecheck.TypeId,
+) -> str {
+    let key = "Op:${sc_ty_key(gen, env, ty)}"
+    let id = sc_key_id(mut gen, key)
+    let fn_nm = "_scDec$$${gen.helper_ns}$$Op$$${id}"
+    if gen.emitted_dec.contains(key) { return fn_nm }
+    gen.emitted_dec.insert(key)
+    sc_record_op_check(mut gen, oi)
+    let arg_tys = fg_collect_args(gen.pool, ty)
+    let inner_ty = if arg_tys.len() > 0u64 && op.type_params.len() > 0u64 {
+        fg_subst_ty_rec(mut gen.pool, op.base_ty, op.type_params.view_of(), arg_tys.view_of(), 0u32)
+    } else {
+        op.base_ty
+    }
+    let inner_call = sc_emit_decode_call(mut gen, env, inner_ty, "raw", "depth", "budget", "path", "redacted", "errs")
+    let chk_sym = sc_inv_chk_sym(gen, env, "_checkOpaque", op.mod_idx, op.name)
+    let lbl = fg_json_str(op.name)
+    let b = std.bytes.Bytes.new()
+    b.push_str("function ${fn_nm}(raw, depth, budget, path, redacted, errs) {\n")
+    b.push_str("  const _n0 = errs.length;\n")
+    b.push_str("  const _v = ${inner_call};\n")
+    b.push_str("  if (errs.length > _n0) return undefined;\n")
+    b.push_str("  try {\n")
+    b.push_str("    ${chk_sym}(_v);\n")
+    b.push_str("  } catch {\n")
+    b.push_str("    _scPushErr(errs, \"Taut.Boundary.InvariantViolation\", \"Opaque invariant violated: \" + ${lbl}, path, redacted);\n")
+    b.push_str("    return undefined;\n")
+    b.push_str("  }\n")
+    b.push_str("  return _v;\n")
+    b.push_str("}\n")
+    gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+    fn_nm
+}
+
 @inline(never)
 fn sc_ensure_option_dec(
     mut gen: SchemaCodecGen,
@@ -505,8 +673,32 @@ fn sc_ensure_option_dec(
     gen.emitted_dec.insert(key)
     let is_sec: bool = gen.pool.kind(inner_ty) is taut_typecheck.TypeKind.Secret { .. }
     let sub_red: view str = if is_sec { "true" } else { "redacted" }
-    let dec_inner = sc_emit_decode_call(mut gen, env, inner_ty, "_rv", "depth + 1", "budget", "path.concat([\"value\"])", sub_red, "errs")
+    let can_null: bool = taut_typecheck.option_inner_can_be_null(env, inner_ty)
     let b = std.bytes.Bytes.new()
+    if !can_null {
+        // SPEC_V3_4_DRAFT.md §E.3: Non-nullable inner uses JSON `null` for `None` and bare `T` for `Some(v)`.
+        let dec_inner = sc_emit_decode_call(mut gen, env, inner_ty, "raw", "depth + 1", "budget", "path", sub_red, "errs")
+        b.push_str("function ${fn_nm}(raw, depth, budget, path, redacted, errs) {\n")
+        b.push_str("  if (depth >= ${MAX_BOUNDARY_DEPTH}) {\n")
+        b.push_str("    _scPushErr(errs, \"Taut.Boundary.DepthLimitExceeded\", \"Maximum nesting depth (32) exceeded\", path, redacted);\n")
+        b.push_str("    return undefined;\n")
+        b.push_str("  }\n")
+        b.push_str("  if (++budget.nodes > ${MAX_BOUNDARY_NODES}) {\n")
+        b.push_str("    _scPushErr(errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", path, redacted);\n")
+        b.push_str("    return undefined;\n")
+        b.push_str("  }\n")
+        b.push_str("  if (raw === null) {\n")
+        b.push_str("    return Object.freeze({ tag: \"None\" });\n")
+        b.push_str("  }\n")
+        b.push_str("  const _n0 = errs.length;\n")
+        b.push_str("  const _dv = ${dec_inner};\n")
+        b.push_str("  if (errs.length > _n0) return undefined;\n")
+        b.push_str("  return Object.freeze({ tag: \"Some\", value: _dv });\n")
+        b.push_str("}\n")
+        gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+        return fn_nm
+    }
+    let dec_inner = sc_emit_decode_call(mut gen, env, inner_ty, "_rv", "depth + 1", "budget", "path.concat([\"value\"])", sub_red, "errs")
     b.push_str("function ${fn_nm}(raw, depth, budget, path, redacted, errs) {\n")
     b.push_str("  if (!_scCheckPlainObj(raw, \"Option\", depth, budget, path, redacted, errs)) return undefined;\n")
     b.push_str("  if (!Object.hasOwn(raw, \"tag\")) {\n")
@@ -657,6 +849,7 @@ fn sc_ensure_tuple_dec(
 fn sc_ensure_struct_dec(
     mut gen: SchemaCodecGen,
     env: taut_typecheck.TypeEnv,
+    si: u32,
     s: taut_typecheck.StructInfo,
     ty: taut_typecheck.TypeId,
 ) -> str {
@@ -666,13 +859,19 @@ fn sc_ensure_struct_dec(
     if gen.emitted_dec.contains(key) { return fn_nm }
     gen.emitted_dec.insert(key)
     let arg_tys = fg_collect_args(gen.pool, ty)
+    let has_inv: bool = s.invariants_desc.len() > 0u64
+    if has_inv {
+        sc_record_st_check(mut gen, si)
+    }
     let b = std.bytes.Bytes.new()
     b.push_str("function ${fn_nm}(raw, depth, budget, path, redacted, errs) {\n")
     b.push_str("  if (!_scCheckPlainObj(raw, ${fg_json_str(s.name)}, depth, budget, path, redacted, errs)) return undefined;\n")
     b.push_str("  const _n0 = errs.length;\n")
     let fi: u64 = 0u64
+    let any_mangled: bool = false
     while fi < s.field_names.len() {
         let fnm = s.field_names[fi]
+        if mangle_js_field(fnm) != fnm { any_mangled = true }
         let fty = fg_subst_ty_rec(mut gen.pool, s.field_types[fi], s.type_params.view_of(), arg_tys.view_of(), 0u32)
         let is_sec: bool = gen.pool.kind(fty) is taut_typecheck.TypeKind.Secret { .. }
         let sub_red: view str = if is_sec { "true" } else { "redacted" }
@@ -710,7 +909,7 @@ fn sc_ensure_struct_dec(
     b.push_str("    }\n")
     b.push_str("  }\n")
     b.push_str("  if (errs.length > _n0) return undefined;\n")
-    b.push_str("  return Object.freeze({ ")
+    b.push_str("  const _st = Object.freeze({ ")
     fi = 0u64
     while fi < s.field_names.len() {
         if fi > 0u64 { b.push_str(", ") }
@@ -722,7 +921,33 @@ fn sc_ensure_struct_dec(
         }
         fi = fi + 1u64
     }
-    b.push_str(" });\n}\n")
+    b.push_str(" });\n")
+    if has_inv {
+        let chk_sym = sc_inv_chk_sym(gen, env, "_checkStruct", s.mod_idx, s.name)
+        let lbl = fg_json_str(s.name)
+        if any_mangled {
+            b.push_str("  const _chkSt = { ")
+            fi = 0u64
+            while fi < s.field_names.len() {
+                if fi > 0u64 { b.push_str(", ") }
+                let mf = mangle_js_field(s.field_names[fi])
+                if is_simple_js_prop(mf) {
+                    b.push_str("${mf}: _f${fi}")
+                } else {
+                    b.push_str("${fg_json_str(mf)}: _f${fi}")
+                }
+                fi = fi + 1u64
+            }
+            b.push_str(" };\n")
+            b.push_str("  try { ${chk_sym}(_chkSt); } catch {\n")
+        } else {
+            b.push_str("  try { ${chk_sym}(_st); } catch {\n")
+        }
+        b.push_str("    _scPushErr(errs, \"Taut.Boundary.InvariantViolation\", \"Struct invariant violated: \" + ${lbl}, path, redacted);\n")
+        b.push_str("    return undefined;\n")
+        b.push_str("  }\n")
+    }
+    b.push_str("  return _st;\n}\n")
     gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
     fn_nm
 }
@@ -1095,8 +1320,24 @@ fn sc_ensure_option_enc(
     let fn_nm = "_scEnc$$${gen.helper_ns}$$Opt$$${id}"
     if gen.emitted_enc.contains(key) { return fn_nm }
     gen.emitted_enc.insert(key)
-    let enc_inner = sc_emit_encode_call(mut gen, env, inner_ty, "_iv", "path.concat([\"value\"])")
+    let can_null: bool = taut_typecheck.option_inner_can_be_null(env, inner_ty)
     let b = std.bytes.Bytes.new()
+    if !can_null {
+        let enc_inner = sc_emit_encode_call(mut gen, env, inner_ty, "_iv", "path")
+        b.push_str("function ${fn_nm}(val, path) {\n")
+        b.push_str("  if (val !== null && typeof val === \"object\" && val.tag === \"None\") {\n")
+        b.push_str("    return null;\n")
+        b.push_str("  }\n")
+        b.push_str("  if (val !== null && typeof val === \"object\" && val.tag === \"Some\") {\n")
+        b.push_str("    const _iv = Object.hasOwn(val, \"_0\") ? val._0 : val.value;\n")
+        b.push_str("    return ${enc_inner};\n")
+        b.push_str("  }\n")
+        b.push_str("  throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Expected Option value\", path);\n")
+        b.push_str("}\n")
+        gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+        return fn_nm
+    }
+    let enc_inner = sc_emit_encode_call(mut gen, env, inner_ty, "_iv", "path.concat([\"value\"])")
     b.push_str("function ${fn_nm}(val, path) {\n")
     b.push_str("  if (val !== null && typeof val === \"object\" && val.tag === \"None\") {\n")
     b.push_str("    return Object.freeze({ tag: \"None\" });\n")
@@ -1314,18 +1555,171 @@ fn sc_ensure_adt_enc(
 }
 
 // ============================================================================
+// Standalone Invariant Checker Emission (reusing `emit_contracts.blood`)
+// ============================================================================
+
+fn sc_strip_export_lines(src: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let n: u64 = src.len()
+    let i: u64 = 0u64
+    let at_line_start: bool = true
+    while i < n {
+        if at_line_start
+            && i + 7u64 <= n
+            && src.byte(i) == 101u8 // 'e'
+            && src.byte(i + 1u64) == 120u8 // 'x'
+            && src.byte(i + 2u64) == 112u8 // 'p'
+            && src.byte(i + 3u64) == 111u8 // 'o'
+            && src.byte(i + 4u64) == 114u8 // 'r'
+            && src.byte(i + 5u64) == 116u8 // 't'
+            && src.byte(i + 6u64) == 32u8 // ' '
+        {
+            i = i + 7u64
+            at_line_start = false
+            continue
+        }
+        let ch: u8 = src.byte(i)
+        out.push_byte(ch)
+        at_line_start = (ch == 10u8)
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+fn sc_find_ast_for_mod(env: taut_typecheck.TypeEnv, asts: [taut_syntax.Ast], mod_idx: u32) -> Option<u64> {
+    if mod_idx.to_u64() >= env.modules.len() { return Option.None }
+    let want: view str = env.modules[mod_idx.to_u64()].name
+    let ai: u64 = 0u64
+    while ai < asts.len() {
+        if taut_syntax.Ast.path_str(asts[ai], asts[ai].header.name) == want {
+            return Option.Some(ai)
+        }
+        ai = ai + 1u64
+    }
+    if asts.len() == env.modules.len() {
+        return Option.Some(mod_idx.to_u64())
+    }
+    Option.None
+}
+
+fn sc_emit_inline_domain_check(
+    env: taut_typecheck.TypeEnv,
+    ast: taut_syntax.Ast,
+    d: view taut_typecheck.DomainInfo,
+) -> str {
+    let mn = mod_name_of_idx(env, d.mod_idx)
+    let mp = mangle_mod_prefix(mn)
+    let di: u64 = 0u64
+    while di < ast.decls.len() {
+        match ast.decls[di] {
+            taut_syntax.TopDecl.Domain(dd) => {
+                if ast.idents[dd.name.to_u64()].name == d.name {
+                    let ctx = JsEmitCtx.new(mn, env, ast, d.mod_idx, false)
+                    let fn_sym: str = "_checkDom$$${mp}$$${d.name}"
+                    ctx.emit_str("function ${fn_sym}(v) {\n")
+                    ctx.indent = ctx.indent + 1u32
+                    let is_big: bool = d.base_str == "BigInt" || d.base_str.starts_with("DecimalBig")
+                    if !d.min_str.is_empty() && !d.max_str.is_empty() {
+                        let min_lit: str = if is_big { "${d.min_str}n" } else { d.min_str.clone() }
+                        let max_lit: str = if is_big { "${d.max_str}n" } else { d.max_str.clone() }
+                        ctx.emit_indent()
+                        ctx.emit_str("if (v < ${min_lit} || v > ${max_lit}) _trapBound(\"Domain ${d.name} bound violated\");\n")
+                    }
+                    if dd.invariants.len > 0u32 {
+                        ctx.in_contract = true
+                        ctx.contract_mode = true
+                        ctx.self_param_name = "_v$$self"
+                        ctx.self_ty = d.base_ty
+                        ctx.emit_indent()
+                        if is_big {
+                            ctx.emit_str("const _v$$self = v;\n")
+                        } else {
+                            ctx.emit_str("const _v$$self = BigInt(v);\n")
+                        }
+                        let ii: u32 = 0u32
+                        while ii < dd.invariants.len {
+                            let inv_id: u32 = ctx.ast.id_pool[(dd.invariants.start + ii).to_u64()]
+                            emit_contract_guard_line(mut ctx, inv_id, "_trapInvariant", "Domain invariant violated: ${d.name}")
+                            ii = ii + 1u32
+                        }
+                    }
+                    ctx.emit_indent()
+                    ctx.emit_str("return v;\n}\n")
+                    return bytes_to_str_lossy(ctx.out)
+                }
+            },
+            _ => {},
+        }
+        di = di + 1u64
+    }
+    ""
+}
+
+fn sc_emit_inline_opaque_check(
+    env: taut_typecheck.TypeEnv,
+    ast: taut_syntax.Ast,
+    op: view taut_typecheck.OpaqueInfo,
+) -> str {
+    let mn = mod_name_of_idx(env, op.mod_idx)
+    let mp = mangle_mod_prefix(mn)
+    let di: u64 = 0u64
+    while di < ast.decls.len() {
+        match ast.decls[di] {
+            taut_syntax.TopDecl.Opaque(od) => {
+                if ast.idents[od.name.to_u64()].name == op.name {
+                    let ctx = JsEmitCtx.new(mn, env, ast, op.mod_idx, false)
+                    emit_opaque_check_fn(mut ctx, op, od, mp)
+                    return sc_strip_export_lines(bytes_to_str_lossy(ctx.out))
+                }
+            },
+            _ => {},
+        }
+        di = di + 1u64
+    }
+    ""
+}
+
+fn sc_emit_inline_struct_check(
+    env: taut_typecheck.TypeEnv,
+    ast: taut_syntax.Ast,
+    s: view taut_typecheck.StructInfo,
+) -> str {
+    let mn = mod_name_of_idx(env, s.mod_idx)
+    let mp = mangle_mod_prefix(mn)
+    let di: u64 = 0u64
+    while di < ast.decls.len() {
+        match ast.decls[di] {
+            taut_syntax.TopDecl.Struct(sd) => {
+                if ast.idents[sd.name.to_u64()].name == s.name {
+                    let ctx = JsEmitCtx.new(mn, env, ast, s.mod_idx, false)
+                    emit_struct_check_fn(mut ctx, s, sd, mp)
+                    return sc_strip_export_lines(bytes_to_str_lossy(ctx.out))
+                }
+            },
+            _ => {},
+        }
+        di = di + 1u64
+    }
+    ""
+}
+
+// ============================================================================
 // Public Descriptor Emitters
 // ============================================================================
 
-/// Emits a self-contained frozen JS schema descriptor for `ty` in `mode` (`StandardWire` or `ConfigDecodeOnly`).
-/// Fails closed if `taut_typecheck.check_schema_eligibility(env, ty, mode)` rejects `ty`.
-pub fn emit_schema_descriptor(
+fn emit_schema_descriptor_impl(
     env: taut_typecheck.TypeEnv,
+    asts: [taut_syntax.Ast],
+    has_asts: bool,
     ty: taut_typecheck.TypeId,
     mode: taut_typecheck.SchemaMode,
     helper_ns: view str,
 ) -> EmittedSchemaCodec {
-    let elig = taut_typecheck.check_schema_eligibility(env, ty, mode)
+    let elig = if has_asts {
+        taut_typecheck.check_schema_eligibility_with_asts(env, asts, ty, mode)
+    } else {
+        taut_typecheck.check_schema_eligibility(env, ty, mode)
+    }
     match elig {
         taut_typecheck.SchemaEligibility.Eligible => {},
         taut_typecheck.SchemaEligibility.ForbiddenTrustedType(nm) => {
@@ -1364,6 +1758,18 @@ pub fn emit_schema_descriptor(
                 full_module_js: "",
             }
         },
+        taut_typecheck.SchemaEligibility.OpaqueMissingDeriveSchema(nm) => {
+            return EmittedSchemaCodec {
+                eligible: false,
+                error_code: "SchemaForbiddenType",
+                error_message: "Opaque type '${nm}' requires @derive(Schema) to expose .schema",
+                schema_tag: "",
+                mode_str: "",
+                helpers_js: "",
+                descriptor_expr_js: "",
+                full_module_js: "",
+            }
+        },
         taut_typecheck.SchemaEligibility.MissingGenericArg(nm) => {
             return EmittedSchemaCodec {
                 eligible: false,
@@ -1381,20 +1787,31 @@ pub fn emit_schema_descriptor(
     let mode_s: str = if mode == taut_typecheck.SchemaMode.ConfigDecodeOnly { "config_decode" } else { "wire" }
     let tag: str = sc_schema_tag(env, env.pool, ty)
     let gen: SchemaCodecGen = SchemaCodecGen.new(env, "", helper_ns, mode)
+    gen.emit_inline_checks = has_asts
 
     let root_is_sec: bool = gen.pool.kind(ty) is taut_typecheck.TypeKind.Secret { .. }
     let root_red: view str = if root_is_sec { "true" } else { "false" }
+    let root_nullable: bool = taut_typecheck.option_inner_can_be_null(env, ty)
     let dec_call = sc_emit_decode_call(mut gen, env, ty, "raw", "0", "_b", "_p", root_red, "_errs")
 
     let desc = std.bytes.Bytes.new()
     desc.push_str("Object.freeze({\n")
     desc.push_str("  _tautSchema: ${fg_json_str(tag)},\n")
     desc.push_str("  _mode: ${fg_json_str(mode_s)},\n")
+    if root_nullable {
+        desc.push_str("  _nullable: true,\n")
+    }
     desc.push_str("  _decode(raw, budget, path) {\n")
     desc.push_str("    const _b = _scMkBudget(budget);\n")
     desc.push_str("    const _p = _scMkPath(path);\n")
     desc.push_str("    const _errs = [];\n")
-    desc.push_str("    const _v = ${dec_call};\n")
+    desc.push_str("    let _v = undefined;\n")
+    desc.push_str("    try {\n")
+    desc.push_str("      _v = ${dec_call};\n")
+    desc.push_str("    } catch {\n")
+    desc.push_str("      _scPushErr(_errs, \"Taut.Boundary.TypeMismatch\", \"Hostile or unreadable input value\", _p, ${root_red});\n")
+    desc.push_str("      return _scFail(_errs);\n")
+    desc.push_str("    }\n")
     desc.push_str("    return _errs.length > 0 ? _scFail(_errs) : _scOk(_v);\n")
     desc.push_str("  },\n")
     if mode == taut_typecheck.SchemaMode.StandardWire {
@@ -1412,6 +1829,42 @@ pub fn emit_schema_descriptor(
     let desc_js = try { std.bytes.Bytes.into_str(move desc)? } catch { _ => "" }
 
     let hb = std.bytes.Bytes.new()
+    let has_any_inv_checks: bool = gen.needed_dom_checks.len() > 0u64
+        || gen.needed_op_checks.len() > 0u64
+        || gen.needed_st_checks.len() > 0u64
+    if has_asts && has_any_inv_checks {
+        let rt_bytes = emit_runtime_js(false)
+        let rt_str = bytes_to_str_lossy(rt_bytes)
+        hb.push_str(sc_strip_export_lines(rt_str))
+        hb.push_str("\n")
+        let di: u64 = 0u64
+        while di < gen.needed_dom_checks.len() {
+            let d = env.domains[gen.needed_dom_checks[di].to_u64()]
+            match sc_find_ast_for_mod(env, asts, d.mod_idx) {
+                Option.Some(ai) => hb.push_str(sc_emit_inline_domain_check(env, asts[ai], d)),
+                Option.None => {},
+            }
+            di = di + 1u64
+        }
+        let oi: u64 = 0u64
+        while oi < gen.needed_op_checks.len() {
+            let op = env.opaques[gen.needed_op_checks[oi].to_u64()]
+            match sc_find_ast_for_mod(env, asts, op.mod_idx) {
+                Option.Some(ai) => hb.push_str(sc_emit_inline_opaque_check(env, asts[ai], op)),
+                Option.None => {},
+            }
+            oi = oi + 1u64
+        }
+        let si: u64 = 0u64
+        while si < gen.needed_st_checks.len() {
+            let s = env.structs[gen.needed_st_checks[si].to_u64()]
+            match sc_find_ast_for_mod(env, asts, s.mod_idx) {
+                Option.Some(ai) => hb.push_str(sc_emit_inline_struct_check(env, asts[ai], s)),
+                Option.None => {},
+            }
+            si = si + 1u64
+        }
+    }
     hb.push_str(emit_schema_codec_prelude_js())
     let hi: u64 = 0u64
     while hi < gen.helper_fns.len() {
@@ -1437,6 +1890,31 @@ pub fn emit_schema_descriptor(
     }
 }
 
+/// Emits a self-contained frozen JS schema descriptor for `ty` in `mode` (`StandardWire` or `ConfigDecodeOnly`).
+/// Fails closed if `taut_typecheck.check_schema_eligibility(env, ty, mode)` rejects `ty`.
+pub fn emit_schema_descriptor(
+    env: taut_typecheck.TypeEnv,
+    ty: taut_typecheck.TypeId,
+    mode: taut_typecheck.SchemaMode,
+    helper_ns: view str,
+) -> EmittedSchemaCodec {
+    let empty_asts: Vec<taut_syntax.Ast> = Vec.new()
+    emit_schema_descriptor_impl(env, empty_asts.view_of(), false, ty, mode, helper_ns)
+}
+
+/// Emits a self-contained frozen JS schema descriptor with parsed `asts`, enforcing `@derive(Schema)`
+/// on `opaque type` and emitting concrete inline `_checkDom$` / `_checkOpaque$` / `_checkStruct$`
+/// invariant validators so `full_module_js` executes standalone on V8 & JSC.
+pub fn emit_schema_descriptor_with_asts(
+    env: taut_typecheck.TypeEnv,
+    asts: [taut_syntax.Ast],
+    ty: taut_typecheck.TypeId,
+    mode: taut_typecheck.SchemaMode,
+    helper_ns: view str,
+) -> EmittedSchemaCodec {
+    emit_schema_descriptor_impl(env, asts, true, ty, mode, helper_ns)
+}
+
 /// Shorthand for `emit_schema_descriptor(..., StandardWire, ...)`.
 pub fn emit_wire_schema_descriptor(
     env: taut_typecheck.TypeEnv,
@@ -1446,6 +1924,16 @@ pub fn emit_wire_schema_descriptor(
     emit_schema_descriptor(env, ty, taut_typecheck.SchemaMode.StandardWire, helper_ns)
 }
 
+/// Shorthand for `emit_schema_descriptor_with_asts(..., StandardWire, ...)`.
+pub fn emit_wire_schema_descriptor_with_asts(
+    env: taut_typecheck.TypeEnv,
+    asts: [taut_syntax.Ast],
+    ty: taut_typecheck.TypeId,
+    helper_ns: view str,
+) -> EmittedSchemaCodec {
+    emit_schema_descriptor_with_asts(env, asts, ty, taut_typecheck.SchemaMode.StandardWire, helper_ns)
+}
+
 /// Shorthand for `emit_schema_descriptor(..., ConfigDecodeOnly, ...)`.
 pub fn emit_config_schema_descriptor(
     env: taut_typecheck.TypeEnv,
@@ -1453,6 +1941,16 @@ pub fn emit_config_schema_descriptor(
     helper_ns: view str,
 ) -> EmittedSchemaCodec {
     emit_schema_descriptor(env, ty, taut_typecheck.SchemaMode.ConfigDecodeOnly, helper_ns)
+}
+
+/// Shorthand for `emit_schema_descriptor_with_asts(..., ConfigDecodeOnly, ...)`.
+pub fn emit_config_schema_descriptor_with_asts(
+    env: taut_typecheck.TypeEnv,
+    asts: [taut_syntax.Ast],
+    ty: taut_typecheck.TypeId,
+    helper_ns: view str,
+) -> EmittedSchemaCodec {
+    emit_schema_descriptor_with_asts(env, asts, ty, taut_typecheck.SchemaMode.ConfigDecodeOnly, helper_ns)
 }
 
 /// Emits a frozen JS descriptor expression for primitive schemas (`Int.schema`, `Int32.schema`,
@@ -1493,14 +1991,14 @@ pub fn emit_decimal_schema_js(scale: u8) -> Option<str> {
 
 /// Emits a composable JS descriptor expression for `Array.schema(elem_schema_expr)`.
 pub fn emit_array_schema_combinator_js(elem_schema_expr: view str) -> str {
-    "((_es) => Object.freeze({\n  _tautSchema: \"Array(\" + _es._tautSchema + \")\",\n  _mode: \"wire\",\n  _decode(raw, budget, path) {\n    const _b = _scMkBudget(budget);\n    const _p = _scMkPath(path);\n    const _errs = [];\n    if (_p.length >= 32) { _scPushErr(_errs, \"Taut.Boundary.DepthLimitExceeded\", \"Maximum nesting depth (32) exceeded\", _p, false); return _scFail(_errs); }\n    if (++_b.nodes > 250000) { _scPushErr(_errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", _p, false); return _scFail(_errs); }\n    if (!Array.isArray(raw)) { _scPushErr(_errs, \"Taut.Boundary.TypeMismatch\", \"Expected Array\", _p, false); return _scFail(_errs); }\n    const _len = raw.length;\n    if (typeof _len !== \"number\" || !Number.isSafeInteger(_len) || _len < 0 || _len > 1000000) { _scPushErr(_errs, \"Taut.Boundary.ArrayLimitExceeded\", \"Array length exceeds 1000000 limit\", _p, false); return _scFail(_errs); }\n    const _out = [];\n    for (let _i = 0; _i < _len; _i++) {\n      if (++_b.nodes > 250000) { _scPushErr(_errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", _p.concat([String(_i)]), false); return _scFail(_errs); }\n      if (!Object.hasOwn(raw, _i)) { _scPushErr(_errs, \"Taut.Boundary.SparseArray\", \"Sparse array hole at index \" + _i, _p.concat([String(_i)]), false); continue; }\n      const _el = raw[_i];\n      const _r = _es._decode(_el, _b, _p.concat([String(_i)]));\n      if (_r.ok) _out.push(_r.value); else for (let _j = 0; _j < _r.errors.length; _j++) _errs.push(_r.errors[_j]);\n    }\n    return _errs.length > 0 ? _scFail(_errs) : _scOk(Object.freeze(_out));\n  },\n  _encode(val, path) {\n    const _p = _scMkPath(path);\n    if (!Array.isArray(val)) throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Expected Array\", _p);\n    const _out = [];\n    for (let _i = 0; _i < val.length; _i++) _out.push(_es._encode(val[_i], _p.concat([String(_i)])));\n    return Object.freeze(_out);\n  },\n}))(${elem_schema_expr})"
+    "((_es) => Object.freeze({\n  _tautSchema: \"Array(\" + _es._tautSchema + \")\",\n  _mode: \"wire\",\n  _decode(raw, budget, path) {\n    const _b = _scMkBudget(budget);\n    const _p = _scMkPath(path);\n    const _errs = [];\n    try {\n      if (_p.length >= 32) { _scPushErr(_errs, \"Taut.Boundary.DepthLimitExceeded\", \"Maximum nesting depth (32) exceeded\", _p, false); return _scFail(_errs); }\n      if (++_b.nodes > 250000) { _scPushErr(_errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", _p, false); return _scFail(_errs); }\n      if (!Array.isArray(raw)) { _scPushErr(_errs, \"Taut.Boundary.TypeMismatch\", \"Expected Array\", _p, false); return _scFail(_errs); }\n      const _len = raw.length;\n      if (typeof _len !== \"number\" || !Number.isSafeInteger(_len) || _len < 0 || _len > 1000000) { _scPushErr(_errs, \"Taut.Boundary.ArrayLimitExceeded\", \"Array length exceeds 1000000 limit\", _p, false); return _scFail(_errs); }\n      const _out = [];\n      for (let _i = 0; _i < _len; _i++) {\n        if (++_b.nodes > 250000) { _scPushErr(_errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", _p.concat([String(_i)]), false); return _scFail(_errs); }\n        if (!Object.hasOwn(raw, _i)) { _scPushErr(_errs, \"Taut.Boundary.SparseArray\", \"Sparse array hole at index \" + _i, _p.concat([String(_i)]), false); continue; }\n        const _el = raw[_i];\n        const _r = _es._decode(_el, _b, _p.concat([String(_i)]));\n        if (_r.ok) _out.push(_r.value); else for (let _j = 0; _j < _r.errors.length; _j++) _errs.push(_r.errors[_j]);\n      }\n      return _errs.length > 0 ? _scFail(_errs) : _scOk(Object.freeze(_out));\n    } catch {\n      _scPushErr(_errs, \"Taut.Boundary.TypeMismatch\", \"Hostile or unreadable input value\", _p, false);\n      return _scFail(_errs);\n    }\n  },\n  _encode(val, path) {\n    const _p = _scMkPath(path);\n    if (!Array.isArray(val)) throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Expected Array\", _p);\n    const _out = [];\n    for (let _i = 0; _i < val.length; _i++) _out.push(_es._encode(val[_i], _p.concat([String(_i)])));\n    return Object.freeze(_out);\n  },\n}))(${elem_schema_expr})"
 }
 
-/// Emits a composable JS descriptor expression for `Option.schema(elem_schema_expr)`
-/// using canonical tagged `{ tag: "None" } | { tag: "Some", value: ... }` so nested
-/// `Option.schema(Option.schema(Int.schema))` preserves `Some(None)` vs `None` unambiguously.
+/// Emits a composable JS descriptor expression for `Option.schema(elem_schema_expr)`:
+/// uses JSON `null` / bare `T` when inner cannot serialize to `null`, and canonical tagged
+/// `{ tag: "None" } | { tag: "Some", value: ... }` when inner can be `null` (`Unit`, nested `Option`).
 pub fn emit_option_schema_combinator_js(elem_schema_expr: view str) -> str {
-    "((_es) => Object.freeze({\n  _tautSchema: \"Option(\" + _es._tautSchema + \")\",\n  _mode: \"wire\",\n  _decode(raw, budget, path) {\n    const _b = _scMkBudget(budget);\n    const _p = _scMkPath(path);\n    const _errs = [];\n    if (!_scCheckPlainObj(raw, \"Option\", _p.length, _b, _p, false, _errs)) return _scFail(_errs);\n    if (!Object.hasOwn(raw, \"tag\")) { _scPushErr(_errs, \"Taut.Boundary.MissingField\", \"Missing required field 'tag'\", _p.concat([\"tag\"]), false); return _scFail(_errs); }\n    const _tag = raw.tag;\n    const _ks = Object.keys(raw);\n    if (_tag === \"None\") {\n      if (_ks.length !== 1) { _scPushErr(_errs, \"Taut.Boundary.UnknownField\", \"Unexpected fields on Option.None\", _p, false); return _scFail(_errs); }\n      return _scOk(Object.freeze({ tag: \"None\" }));\n    }\n    if (_tag === \"Some\") {\n      if (!Object.hasOwn(raw, \"value\")) { _scPushErr(_errs, \"Taut.Boundary.MissingField\", \"Missing required field 'value'\", _p.concat([\"value\"]), false); return _scFail(_errs); }\n      if (_ks.length !== 2) { _scPushErr(_errs, \"Taut.Boundary.UnknownField\", \"Unexpected fields on Option.Some\", _p, false); return _scFail(_errs); }\n      const _rv = raw.value;\n      const _r = _es._decode(_rv, _b, _p.concat([\"value\"]));\n      return _r.ok ? _scOk(Object.freeze({ tag: \"Some\", value: _r.value })) : _r;\n    }\n    _scPushErr(_errs, \"Taut.Boundary.TypeMismatch\", \"Expected Option tag 'None' or 'Some'\", _p.concat([\"tag\"]), false);\n    return _scFail(_errs);\n  },\n  _encode(val, path) {\n    const _p = _scMkPath(path);\n    if (val !== null && typeof val === \"object\" && val.tag === \"None\") return Object.freeze({ tag: \"None\" });\n    if (val !== null && typeof val === \"object\" && val.tag === \"Some\") {\n      const _iv = Object.hasOwn(val, \"_0\") ? val._0 : val.value;\n      return Object.freeze({ tag: \"Some\", value: _es._encode(_iv, _p.concat([\"value\"])) });\n    }\n    throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Expected Option value\", _p);\n  },\n}))(${elem_schema_expr})"
+    "((_es) => { const _tagged = _es._nullable === true || _es._tautSchema === \"Unit\" || _es._tautSchema.startsWith(\"Option(\"); return Object.freeze({\n  _tautSchema: \"Option(\" + _es._tautSchema + \")\",\n  _mode: \"wire\",\n  _nullable: true,\n  _decode(raw, budget, path) {\n    const _b = _scMkBudget(budget);\n    const _p = _scMkPath(path);\n    const _errs = [];\n    try {\n      if (!_tagged) {\n        if (_p.length >= 32) { _scPushErr(_errs, \"Taut.Boundary.DepthLimitExceeded\", \"Maximum nesting depth (32) exceeded\", _p, false); return _scFail(_errs); }\n        if (++_b.nodes > 250000) { _scPushErr(_errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", _p, false); return _scFail(_errs); }\n        if (raw === null) return _scOk(Object.freeze({ tag: \"None\" }));\n        const _r = _es._decode(raw, _b, _p);\n        return _r.ok ? _scOk(Object.freeze({ tag: \"Some\", value: _r.value })) : _r;\n      }\n      if (!_scCheckPlainObj(raw, \"Option\", _p.length, _b, _p, false, _errs)) return _scFail(_errs);\n      if (!Object.hasOwn(raw, \"tag\")) { _scPushErr(_errs, \"Taut.Boundary.MissingField\", \"Missing required field 'tag'\", _p.concat([\"tag\"]), false); return _scFail(_errs); }\n      const _tag = raw.tag;\n      const _ks = Object.keys(raw);\n      if (_tag === \"None\") {\n        if (_ks.length !== 1) { _scPushErr(_errs, \"Taut.Boundary.UnknownField\", \"Unexpected fields on Option.None\", _p, false); return _scFail(_errs); }\n        return _scOk(Object.freeze({ tag: \"None\" }));\n      }\n      if (_tag === \"Some\") {\n        if (!Object.hasOwn(raw, \"value\")) { _scPushErr(_errs, \"Taut.Boundary.MissingField\", \"Missing required field 'value'\", _p.concat([\"value\"]), false); return _scFail(_errs); }\n        if (_ks.length !== 2) { _scPushErr(_errs, \"Taut.Boundary.UnknownField\", \"Unexpected fields on Option.Some\", _p, false); return _scFail(_errs); }\n        const _rv = raw.value;\n        const _r = _es._decode(_rv, _b, _p.concat([\"value\"]));\n        return _r.ok ? _scOk(Object.freeze({ tag: \"Some\", value: _r.value })) : _r;\n      }\n      _scPushErr(_errs, \"Taut.Boundary.TypeMismatch\", \"Expected Option tag 'None' or 'Some'\", _p.concat([\"tag\"]), false);\n      return _scFail(_errs);\n    } catch {\n      _scPushErr(_errs, \"Taut.Boundary.TypeMismatch\", \"Hostile or unreadable input value\", _p, false);\n      return _scFail(_errs);\n    }\n  },\n  _encode(val, path) {\n    const _p = _scMkPath(path);\n    if (val !== null && typeof val === \"object\" && val.tag === \"None\") return _tagged ? Object.freeze({ tag: \"None\" }) : null;\n    if (val !== null && typeof val === \"object\" && val.tag === \"Some\") {\n      const _iv = Object.hasOwn(val, \"_0\") ? val._0 : val.value;\n      return _tagged ? Object.freeze({ tag: \"Some\", value: _es._encode(_iv, _p.concat([\"value\"])) }) : _es._encode(_iv, _p);\n    }\n    throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Expected Option value\", _p);\n  },\n}); })(${elem_schema_expr})"
 }
 
 // ============================================================================
@@ -1653,4 +2151,105 @@ test "schema_codec_nested_option_and_config_decode_only_redaction" {
     assert em_tree.helpers_js.contains("if (!Object.hasOwn(_rvs, 0))")
     assert em_tree.helpers_js.contains("if (!Object.hasOwn(_rvs, 1))")
     assert em_tree.helpers_js.contains("Taut.Boundary.SparseArray")
+}
+
+test "schema_codec_h4_nominal_invariants_m2_opaque_and_lows" {
+    // 1. Low #1: _scDecFloat64 rejects plain `{ v: 7, raw: "zzz" }` (uses `instanceof _JNum`, never duck-typed `.v`/`.raw`)
+    let prelude = emit_schema_codec_prelude_js()
+    assert prelude.contains("raw instanceof _JNum")
+    assert !prelude.contains("typeof raw.v === \"number\"")
+
+    // 2. H4 + M2: Real parsed & typechecked Taut module with Struct, Opaque (@derive(Schema)),
+    //    un-derived Opaque, and Domain invariants!
+    let paths: Vec<str> = Vec.new()
+    let srcs: Vec<str> = Vec.new()
+    paths.push("src/App/InvMod.tt")
+    srcs.push("module App.InvMod\nlevel L1\nrealm shared\nimport Core.Text\n\npub domain Even = Int in 0..=100\n  invariant self % 2 == 0\n@derive(Schema)\npub opaque type Pos = Int\n  invariant self >= 1\npub opaque type SecretTok = Text\n  invariant !Text.is_empty(self)\npub struct Range { lo: Int, hi: Int }\n  invariant self.lo <= self.hi\n")
+
+    let (res, asts, _map) = taut_typecheck.check_files_reuse_asts(paths, srcs)
+    assert res.env.diagnostics.len() == 0u64
+    let env = res.env
+
+    // Find defs
+    let mi = match env.mod_name_to_idx.get_view_str("App.InvMod") { Option.Some(v) => v.to_owned(), Option.None => 0u32 }
+    let m = env.modules[mi.to_u64()]
+    let even_idx = match m.name_to_idx.get_view_str("Even") { Option.Some(v) => v.to_owned(), Option.None => 0u32 }
+    let pos_idx = match m.name_to_idx.get_view_str("Pos") { Option.Some(v) => v.to_owned(), Option.None => 0u32 }
+    let tok_idx = match m.name_to_idx.get_view_str("SecretTok") { Option.Some(v) => v.to_owned(), Option.None => 0u32 }
+    let rng_idx = match m.name_to_idx.get_view_str("Range") { Option.Some(v) => v.to_owned(), Option.None => 0u32 }
+
+    let even_ty = env.pool.mk_domain(env.domains[even_idx.to_u64()].def, false)
+    let pos_ty = env.pool.mk_opaque(env.opaques[pos_idx.to_u64()].def, [])
+    let tok_ty = env.pool.mk_opaque(env.opaques[tok_idx.to_u64()].def, [])
+    let rng_ty = env.pool.mk_struct(env.structs[rng_idx.to_u64()].def, [])
+
+    // M2: Un-derived opaque `SecretTok` is rejected!
+    let em_tok = emit_wire_schema_descriptor_with_asts(env, asts.view_of(), tok_ty, "inv")
+    assert !em_tok.eligible
+    assert em_tok.error_code == "SchemaForbiddenType"
+
+    // H4: Domain `Even`, `@derive(Schema)` Opaque `Pos`, and Struct `Range` all emit concrete
+    // inline invariant checks and `Taut.Boundary.InvariantViolation`!
+    let em_even = emit_wire_schema_descriptor_with_asts(env, asts.view_of(), even_ty, "inv")
+    assert em_even.eligible
+    assert em_even.full_module_js.contains("_checkDom$$App_DInvMod$$Even(")
+    assert em_even.full_module_js.contains("function _checkDom$$App_DInvMod$$Even(")
+    assert em_even.full_module_js.contains("Taut.Boundary.InvariantViolation")
+
+    let em_pos = emit_wire_schema_descriptor_with_asts(env, asts.view_of(), pos_ty, "inv")
+    assert em_pos.eligible
+    assert em_pos.full_module_js.contains("_checkOpaque$$App_DInvMod$$Pos(")
+    assert em_pos.full_module_js.contains("function _checkOpaque$$App_DInvMod$$Pos(")
+    assert em_pos.full_module_js.contains("Taut.Boundary.InvariantViolation")
+
+    let em_rng = emit_wire_schema_descriptor_with_asts(env, asts.view_of(), rng_ty, "inv")
+    assert em_rng.eligible
+    assert em_rng.full_module_js.contains("_checkStruct$$App_DInvMod$$Range(")
+    assert em_rng.full_module_js.contains("function _checkStruct$$App_DInvMod$$Range(")
+    assert em_rng.full_module_js.contains("Taut.Boundary.InvariantViolation")
+
+    // Low #2: Top-level `_decode` wraps decode in `try { ... } catch` for throwing Proxy safety.
+    assert em_rng.descriptor_expr_js.contains("try {")
+    assert em_rng.descriptor_expr_js.contains("} catch {")
+
+    // Low #3: `Option(Int)` uses JSON `null` / bare `Int`; `Option(Option(Int))` uses tagged!
+    let opt_env = taut_typecheck.TypeEnv.new()
+    let opt_def = opt_env.pool.register_def("Core.Option")
+    let opt_int = opt_env.pool.mk_adt(opt_def, [taut_typecheck.TY_INT], false)
+    let opt_opt_int = opt_env.pool.mk_adt(opt_def, [opt_int], false)
+    let em_opt_int = emit_wire_schema_descriptor(opt_env, opt_int, "opt1")
+    assert em_opt_int.eligible
+    assert em_opt_int.helpers_js.contains("if (raw === null)")
+    assert em_opt_int.helpers_js.contains("return null;")
+    assert !em_opt_int.helpers_js.contains("Missing required field 'tag'")
+
+    let em_opt_opt = emit_wire_schema_descriptor(opt_env, opt_opt_int, "opt2")
+    assert em_opt_opt.eligible
+    assert em_opt_opt.helpers_js.contains("Missing required field 'tag'")
+    assert em_opt_opt.helpers_js.contains("if (raw === null)")
+
+    // Low #4: Unbounded `BigInt` domain passes `null, null` (NOT `±(2^53 - 1)`!).
+    let big_dom_def = opt_env.pool.register_def("App.UnboundedBig")
+    opt_env.domains.push(taut_typecheck.DomainInfo {
+        def: big_dom_def,
+        mod_idx: 0u32,
+        name: "UnboundedBig",
+        is_pub: true,
+        base_ty: taut_typecheck.TY_BIGINT,
+        base_str: "BigInt",
+        has_scale: false,
+        scale: 0u32,
+        min_str: "",
+        max_str: "",
+        has_zero: true,
+        min_big: taut_base.BigInt.zero(),
+        max_big: taut_base.BigInt.zero(),
+        invariants_desc: Vec.new(),
+    })
+    opt_env.domain_by_def.insert(big_dom_def.raw, 0u32)
+    let big_dom_ty = opt_env.pool.mk_domain(big_dom_def, false)
+    let em_big = emit_wire_schema_descriptor(opt_env, big_dom_ty, "big1")
+    assert em_big.eligible
+    assert em_big.descriptor_expr_js.contains("_scDecBigInt(raw, null, null, \"UnboundedBig\"")
+    assert !em_big.descriptor_expr_js.contains("9007199254740991n")
 }

@@ -296,20 +296,26 @@ test "reachability: library pub fn/pub let preservation vs release pruning" {
     assert is_let_reachable(rel_r, find_let_def(env, "App.Lib", "priv_const"))
 }
 
-test "reachability: --runtime-check-specs retains spec fn & contract expressions on reached fns" {
-    let src: str = "module App.SpecsMod\nlevel L2\nrealm shared\n\nspec fn pre_helper(x: Int) -> Bool = x >= 0\nspec fn pre_check(x: Int) -> Bool = pre_helper(x: x)\nspec fn post_check(n: Int) -> Bool = n >= 0\nspec fn unreached_spec(x: Int) -> Bool = x == 0\n\npub export fn id_pos(x: Int) -> Int\n  requires pre_check(x: x)\n  ensures match outcome { Ok(r) => post_check(n: r), Fail(_) => false }\n= x\n"
+test "reachability: export fn requires ALWAYS retained in release mode; --runtime-check-specs retains internal & ensures specs" {
+    let src: str = "module App.SpecsMod\nlevel L2\nrealm shared\n\nspec fn okv(x: Int) -> Bool = x >= 0\nspec fn pre_helper(x: Int) -> Bool = x >= 0\nspec fn pre_check(x: Int) -> Bool = pre_helper(x: x)\nspec fn internal_pre(x: Int) -> Bool = x >= 0\nspec fn post_check(n: Int) -> Bool = n >= 0\nspec fn unreached_spec(x: Int) -> Bool = x == 0\n\nfn internal_id(x: Int) -> Int\n  requires internal_pre(x: x)\n  ensures match outcome { Ok(r) => post_check(n: r), Fail(_) => false }\n= x\n\npub export fn f(x: Int) -> Int\n  requires okv(x: x)\n= x\n\npub export fn id_pos(x: Int) -> Int\n  requires pre_check(x: x)\n  ensures match outcome { Ok(r) => post_check(n: r), Fail(_) => false }\n= internal_id(x: x)\n"
 
     let (env, asts) = reach_check_one("src/App/SpecsMod.tt", src)
 
-    // Without `--runtime-check-specs`: spec fns referenced only in requires/ensures are pruned.
+    // H5: Even in release mode (`include_runtime_specs == false`), `export fn` facades ALWAYS
+    // enforce `requires` at runtime, so `okv`, `pre_check`, and `pre_helper` MUST be retained!
+    // Meanwhile, non-export internal `requires` (`internal_pre`) and `ensures`-only helpers (`post_check`)
+    // stay pruned when `!include_runtime_specs`.
     let no_specs: ReachabilityResult = compute_reachability(env, asts.view_of(), ReachabilityOptions.release())
+    assert is_fn_reachable(no_specs, find_fn_def(env, "App.SpecsMod", "f"))
+    assert is_fn_reachable(no_specs, find_fn_def(env, "App.SpecsMod", "okv"))
     assert is_fn_reachable(no_specs, find_fn_def(env, "App.SpecsMod", "id_pos"))
-    assert !is_fn_reachable(no_specs, find_fn_def(env, "App.SpecsMod", "pre_check"))
-    assert !is_fn_reachable(no_specs, find_fn_def(env, "App.SpecsMod", "pre_helper"))
+    assert is_fn_reachable(no_specs, find_fn_def(env, "App.SpecsMod", "pre_check"))
+    assert is_fn_reachable(no_specs, find_fn_def(env, "App.SpecsMod", "pre_helper"))
+    assert !is_fn_reachable(no_specs, find_fn_def(env, "App.SpecsMod", "internal_pre"))
     assert !is_fn_reachable(no_specs, find_fn_def(env, "App.SpecsMod", "post_check"))
     assert !is_fn_reachable(no_specs, find_fn_def(env, "App.SpecsMod", "unreached_spec"))
 
-    // With `--runtime-check-specs`: requires/ensures transitively retain `pre_check`, `pre_helper`, `post_check`.
+    // With `--runtime-check-specs`: all requires/ensures on reached fns are retained.
     let with_specs: ReachabilityResult = compute_reachability(
         env,
         asts.view_of(),
@@ -319,9 +325,11 @@ test "reachability: --runtime-check-specs retains spec fn & contract expressions
             keep_library_pubs: false,
         },
     )
+    assert is_fn_reachable(with_specs, find_fn_def(env, "App.SpecsMod", "okv"))
     assert is_fn_reachable(with_specs, find_fn_def(env, "App.SpecsMod", "id_pos"))
     assert is_fn_reachable(with_specs, find_fn_def(env, "App.SpecsMod", "pre_check"))
     assert is_fn_reachable(with_specs, find_fn_def(env, "App.SpecsMod", "pre_helper"))
+    assert is_fn_reachable(with_specs, find_fn_def(env, "App.SpecsMod", "internal_pre"))
     assert is_fn_reachable(with_specs, find_fn_def(env, "App.SpecsMod", "post_check"))
     assert !is_fn_reachable(with_specs, find_fn_def(env, "App.SpecsMod", "unreached_spec"))
 }
@@ -537,4 +545,55 @@ test "reachability: TypeId Fn.uses resolves bare & leaf-qualified caps in cap op
 
     assert !is_cap_reachable(r, find_cap_def(env, "App.CbCaps", "UnusedLocalCap"))
     assert !is_cap_reachable(r, find_cap_def(env, "App.HelperCaps", "UnusedLeafCap"))
+}
+
+test "reachability: H6 deep 300-term expression never truncates or prunes deeply nested callee" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("module App.DeepExpr\nlevel L1\nrealm shared\n\nfn h(x: Text) -> Text = x\nfn dead_deep(x: Text) -> Text = x\n\npub export fn long_concat(x: Text) -> Text = h(x: x)")
+    let i: u32 = 0u32
+    while i < 300u32 {
+        b.push_str(" ++ x")
+        i = i + 1u32
+    }
+    b.push_str("\n")
+    let src: str = try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "" }
+
+    let (env, asts) = reach_check_one("src/App/DeepExpr.tt", src)
+    let r: ReachabilityResult = compute_reachability(env, asts.view_of(), ReachabilityOptions.release())
+
+    // `h(x: x)` sits at binary-tree depth 300 (> old 256 cap) and MUST still be retained!
+    assert is_fn_reachable(r, find_fn_def(env, "App.DeepExpr", "long_concat"))
+    assert is_fn_reachable(r, find_fn_def(env, "App.DeepExpr", "h"))
+    assert !is_fn_reachable(r, find_fn_def(env, "App.DeepExpr", "dead_deep"))
+}
+
+test "reachability: M5 L2 trap-free std let guard catches nested domain/opaque coercions" {
+    let paths: Vec<str> = Vec.new()
+    let srcs: Vec<str> = Vec.new()
+    paths.push("src/Std/NestedCoerce.tt")
+    srcs.push("module Std.NestedCoerce\nlevel L1\nrealm shared\n\npub domain Pos = Int in 1..=100\npub opaque type PosOp = Int invariant self >= 1\npub struct WrapPos { p: Pos }\npub struct WrapOp { o: PosOp }\npub struct PlainBox { n: Int }\npub type BoxedPos = | WrapP(Pos)\n\npub let safe_plain: PlainBox = PlainBox { n: 42 }\npub let safe_arr_int: Array(Int) = [1, 2]\npub let safe_tup_int: (Int, Bool) = (1, true)\npub let safe_rec_int: { a: Int } = { a: 7 }\npub let safe_block_plain: Int = {\n  let x: Int = 5\n  x\n}\n\npub let bad_struct_field: WrapPos = WrapPos { p: 5 }\npub let bad_struct_opaque: WrapOp = WrapOp { o: 5 }\npub let bad_arr_dom: Array(Pos) = [5]\npub let bad_tup_dom: (Int, Pos) = (1, 5)\npub let bad_rec_dom: { p: Pos } = { p: 5 }\npub let bad_inner_let_dom: Int = {\n  let p: Pos = 5\n  1\n}\npub let bad_inner_let_op: Int = {\n  let o: PosOp = 5\n  1\n}\npub let bad_inner_struct_lit: Int = {\n  let _ = WrapPos { p: 5 }\n  1\n}\npub let bad_adt_dom: BoxedPos = BoxedPos.WrapP(5)\n")
+    paths.push("src/App/MainNested.tt")
+    srcs.push("module App.MainNested\nlevel L1\nrealm shared\nimport Std.NestedCoerce\n\npub export fn entry() -> Int = 0\n")
+
+    let (env, asts) = reach_check_multi(paths, srcs)
+    let r: ReachabilityResult = compute_reachability(env, asts.view_of(), ReachabilityOptions.release())
+
+    // Plain literals/containers remain trap-free.
+    assert !vec_contains_str(r.unreached_std_let_traps, "Std.NestedCoerce.safe_plain")
+    assert !vec_contains_str(r.unreached_std_let_traps, "Std.NestedCoerce.safe_arr_int")
+    assert !vec_contains_str(r.unreached_std_let_traps, "Std.NestedCoerce.safe_tup_int")
+    assert !vec_contains_str(r.unreached_std_let_traps, "Std.NestedCoerce.safe_rec_int")
+    assert !vec_contains_str(r.unreached_std_let_traps, "Std.NestedCoerce.safe_block_plain")
+
+    // ALL nested domain/opaque coercions (StructLit, ArrayLit, TupleLit, RecordLit, inner let, ADT ctor) MUST be flagged!
+    assert vec_contains_str(r.unreached_std_let_traps, "Std.NestedCoerce.bad_struct_field")
+    assert vec_contains_str(r.unreached_std_let_traps, "Std.NestedCoerce.bad_struct_opaque")
+    assert vec_contains_str(r.unreached_std_let_traps, "Std.NestedCoerce.bad_arr_dom")
+    assert vec_contains_str(r.unreached_std_let_traps, "Std.NestedCoerce.bad_tup_dom")
+    assert vec_contains_str(r.unreached_std_let_traps, "Std.NestedCoerce.bad_rec_dom")
+    assert vec_contains_str(r.unreached_std_let_traps, "Std.NestedCoerce.bad_inner_let_dom")
+    assert vec_contains_str(r.unreached_std_let_traps, "Std.NestedCoerce.bad_inner_let_op")
+    assert vec_contains_str(r.unreached_std_let_traps, "Std.NestedCoerce.bad_inner_struct_lit")
+    assert vec_contains_str(r.unreached_std_let_traps, "Std.NestedCoerce.bad_adt_dom")
+    assert r.unreached_std_let_traps.len() == 9u64
 }
