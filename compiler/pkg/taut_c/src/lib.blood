@@ -1,0 +1,256 @@
+namespace taut_c
+
+// Phase 5B — Native C99 + Perceus RC Backend (`--c` / `--native`).
+//
+// Reuses:
+//   - `taut_interp.CoreModule` (flat-arena target-neutral Core IR)
+//   - `taut_typecheck.TypeEnv` + `DecisionTreePool` (single-source pattern trees)
+//   - `taut_verify.ProvedErasureSet` (target-neutral bare-`Proved` check erasure)
+//   - `taut_c.emit_taut_rt_h()` (freestanding C99 Perceus RC + checked-numeric runtime)
+
+pub struct CDiag {
+    pub code: str,
+    pub module_name: str,
+    pub line: u32,
+    pub col: u32,
+    pub message: str,
+}
+
+pub fn CDiag.new(
+    code: view str,
+    module_name: view str,
+    line: u32,
+    col: u32,
+    message: view str,
+) -> CDiag {
+    CDiag {
+        code: code.to_owned(),
+        module_name: module_name.to_owned(),
+        line,
+        col,
+        message: message.to_owned(),
+    }
+}
+
+pub struct CEmitResult {
+    pub ok: bool,
+    pub rt_h: str,
+    pub out_h: str,
+    pub out_c: str,
+    pub diagnostics: Vec<CDiag>,
+    pub erased_fns: Vec<str>,
+}
+
+pub fn CEmitResult.err(move diags: Vec<CDiag>) -> CEmitResult {
+    CEmitResult {
+        ok: false,
+        rt_h: "",
+        out_h: "",
+        out_c: "",
+        diagnostics: diags,
+        erased_fns: Vec.new(),
+    }
+}
+
+pub struct COptConfig {
+    pub enable_opt: bool,
+    pub erase_proved_checks: bool,
+    pub proved_fns: std.Set<str>,
+}
+
+pub fn COptConfig.none() -> COptConfig {
+    COptConfig {
+        enable_opt: false,
+        erase_proved_checks: false,
+        proved_fns: std.Set.new(),
+    }
+}
+
+pub fn COptConfig.from_erasure_set(
+    es: taut_verify.ProvedErasureSet,
+    enable_opt: bool,
+    erase_proved_checks: bool,
+) -> COptConfig {
+    let copied: std.Set<str> = std.Set.new()
+    for nm in es.proved_fns.items_view() {
+        copied.insert(nm.clone())
+    }
+    COptConfig {
+        enable_opt,
+        erase_proved_checks,
+        proved_fns: copied,
+    }
+}
+
+pub fn COptConfig.is_fn_bare_proved(opt: COptConfig, mod_name: view str, fn_name: view str) -> bool {
+    if !opt.erase_proved_checks { return false }
+    let key: str = "${mod_name}.${fn_name}"
+    opt.proved_fns.contains(key)
+}
+
+/// Fail-closed check rejecting JS-only features (`View`, `Async`/`Scope`/`Task`,
+/// `remote fn`, `foreign fn`, `foreign component`, `Machine`, `Layer` async).
+pub fn check_target_supported(
+    env: taut_typecheck.TypeEnv,
+    mod_indices: [u32],
+    mut diags: Vec<CDiag>,
+) -> bool {
+    let ok: bool = true
+    let mi_pos: u64 = 0u64
+    while mi_pos < mod_indices.len() {
+        let mi: u32 = mod_indices[mi_pos]
+        let m: view taut_typecheck.ModuleEnv = env.modules[mi.to_u64()]
+        let mname: view str = m.name
+
+        // Reject `view` declarations.
+        let vi: u64 = 0u64
+        while vi < env.views.len() {
+            if env.views[vi].mod_idx == mi {
+                diags.push(CDiag.new(
+                    "UnsupportedTargetFeature",
+                    mname,
+                    env.views[vi].span.line,
+                    env.views[vi].span.col,
+                    "C99 backend does not support UI 'view' declaration '${env.views[vi].name}'",
+                ))
+                ok = false
+            }
+            vi = vi + 1u64
+        }
+
+        // Reject `foreign component`.
+        let fci: u64 = 0u64
+        while fci < env.foreign_comps.len() {
+            if env.foreign_comps[fci].mod_idx == mi {
+                diags.push(CDiag.new(
+                    "UnsupportedTargetFeature",
+                    mname,
+                    env.foreign_comps[fci].span.line,
+                    env.foreign_comps[fci].span.col,
+                    "C99 backend does not support 'foreign component' '${env.foreign_comps[fci].name}'",
+                ))
+                ok = false
+            }
+            fci = fci + 1u64
+        }
+
+        // Reject `foreign fn` bindings.
+        let ffi: u64 = 0u64
+        while ffi < env.ffi_bindings.len() {
+            if env.ffi_bindings[ffi].mod_idx == mi {
+                diags.push(CDiag.new(
+                    "UnsupportedTargetFeature",
+                    mname,
+                    1u32,
+                    1u32,
+                    "C99 backend does not support JS 'foreign fn' binding '${env.ffi_bindings[ffi].name}'",
+                ))
+                ok = false
+            }
+            ffi = ffi + 1u64
+        }
+
+        // Reject `machine` declarations.
+        let mai: u64 = 0u64
+        while mai < m.machine_ids.len() {
+            let mid: u32 = m.machine_ids[mai]
+            let mach: view taut_typecheck.MachineInfo = env.machines[mid.to_u64()]
+            diags.push(CDiag.new(
+                "UnsupportedTargetFeature",
+                mname,
+                1u32,
+                1u32,
+                "C99 backend does not support 'machine' declaration '${mach.name}'",
+            ))
+            ok = false
+            mai = mai + 1u64
+        }
+
+        // Reject `remote fn` and `Async`/`Scope`/`Task` effectful functions.
+        let fi: u64 = 0u64
+        while fi < m.fn_ids.len() {
+            let fid: u32 = m.fn_ids[fi]
+            let f: view taut_typecheck.FnInfo = env.fns[fid.to_u64()]
+            if f.is_remote || f.is_remote_stub {
+                diags.push(CDiag.new(
+                    "UnsupportedTargetFeature",
+                    mname,
+                    f.span.line,
+                    f.span.col,
+                    "C99 backend does not support 'remote fn' '${f.name}'",
+                ))
+                ok = false
+            }
+            if f.uses_names.len() > 0u64 {
+                diags.push(CDiag.new(
+                    "UnsupportedTargetFeature",
+                    mname,
+                    f.span.line,
+                    f.span.col,
+                    "C99 backend only supports pure functions (uses {}) — found effect '${f.uses_names[0u64]}' on '${f.name}'",
+                ))
+                ok = false
+            }
+            fi = fi + 1u64
+        }
+
+        mi_pos = mi_pos + 1u64
+    }
+    ok
+}
+
+/// Main Phase 5B entry point: lowers checked `CoreModule`s + `TypeEnv` + `ProvedErasureSet`
+/// into freestanding C99 (`taut_rt.h`, `<header>.h`, `<impl>.c`).
+pub fn emit_project_c(
+    asts: [taut_syntax.Ast],
+    mut env: taut_typecheck.TypeEnv,
+    erasure: taut_verify.ProvedErasureSet,
+    emit_cli_main: bool,
+    opt: bool,
+    erase_proved: bool,
+) -> CEmitResult {
+    let empty_types: Vec<Vec<taut_typecheck.TypeId>> = Vec.new()
+    emit_project_c_with_types(asts, mut env, empty_types.view_of(), erasure, emit_cli_main, opt, erase_proved)
+}
+
+pub fn emit_project_c_with_types(
+    asts: [taut_syntax.Ast],
+    mut env: taut_typecheck.TypeEnv,
+    expr_types: [Vec<taut_typecheck.TypeId>],
+    erasure: taut_verify.ProvedErasureSet,
+    emit_cli_main: bool,
+    opt: bool,
+    erase_proved: bool,
+) -> CEmitResult {
+    let diags: Vec<CDiag> = Vec.new()
+    let mod_indices: Vec<u32> = Vec.with_capacity(env.modules.len())
+    let mi: u32 = 0u32
+    while mi.to_u64() < env.modules.len() {
+        mod_indices.push(mi)
+        mi = mi + 1u32
+    }
+    if !check_target_supported(env, mod_indices.view_of(), mut diags) {
+        return CEmitResult.err(move diags)
+    }
+
+    // Lower every module via the shared target-neutral `taut_interp.lower_module_with_types`.
+    let core_mods: Vec<taut_interp.CoreModule> = Vec.with_capacity(asts.len())
+    let ai: u64 = 0u64
+    while ai < asts.len() {
+        let mname: str = taut_syntax.Ast.path_str(asts[ai], asts[ai].header.name)
+        let mod_idx: u32 = match env.mod_name_to_idx.get_view_str(mname) {
+            .Some(v) => v.to_owned(),
+            .None => ai.to_u32(),
+        }
+        let cm: taut_interp.CoreModule = if ai < expr_types.len() {
+            taut_interp.lower_module_with_types(asts[ai], mname, mod_idx, mut env, expr_types[ai].clone())
+        } else {
+            taut_interp.lower_module(asts[ai], mname, mod_idx, mut env)
+        }
+        core_mods.push(move cm)
+        ai = ai + 1u64
+    }
+
+    let opt_cfg: COptConfig = COptConfig.from_erasure_set(erasure, opt, erase_proved)
+    emit_core_modules_c(asts, core_mods.view_of(), env, opt_cfg, emit_cli_main)
+}

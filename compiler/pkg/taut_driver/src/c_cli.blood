@@ -1,0 +1,253 @@
+namespace taut_driver
+
+// Phase 5B CLI driver for `tautc build --c` and `tautc build --native`.
+
+fn find_cc_binary() -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    match std.sys.Env.var("CC") {
+        Option.Some(v) => {
+            if v.len() > 0u64 { return v }
+        },
+        Option.None => {},
+    }
+    match std.sys.which("cc", std.sys.WhichMode.BinaryOnly) {
+        Option.Some(p) => p,
+        Option.None => "cc",
+    }
+}
+
+fn run_c_build(
+    paths: Vec<str>,
+    srcs: Vec<str>,
+    out_dir: view str,
+    emit_native: bool,
+    verified: bool,
+    opt_flag: bool,
+    ci_mode: bool,
+    z3_only: bool,
+    seed: u64,
+    rlimit: u64,
+    cache_dir: view str,
+    cache_enabled: bool,
+    emit_json: bool,
+) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let erasure: taut_verify.ProvedErasureSet = taut_verify.ProvedErasureSet.empty()
+    let saved_verify: Option<CachedVerifyResult> = .None
+    if verified {
+        let vopts = taut_verify.VerifyOptions {
+            z3_only: z3_only || ci_mode,
+            ci_mode,
+            random_seed: seed,
+            rlimit,
+            z3_path: "",
+            replay_counterexamples: true,
+        }
+        let vres = verify_with_fp7_cache(
+            paths.clone(),
+            srcs.clone(),
+            cache_dir,
+            cache_enabled && !ci_mode,
+            vopts,
+        )?
+        if !vres.report.all_proved {
+            if emit_json {
+                std.sys.Stdio.write_out("${taut_verify.dump_project_verify_json(vres.report)}\n")?
+            } else {
+                print_verify_human(vres.report, vres.cache_hits)?
+            }
+            return 1u8
+        }
+        if opt_flag {
+            erasure = taut_verify.filter_erasure_set_pure_sync(
+                taut_verify.extract_bare_proved_fns(vres.report),
+                srcs.view_of(),
+            )
+        }
+        saved_verify = .Some(vres)
+    }
+
+    let (tc_res, asts, _path_to_ast) = taut_typecheck.check_files_reuse_asts(paths, srcs)
+    if tc_res.env.diagnostics.len() > 0u64 {
+        if emit_json {
+            let buf = std.bytes.Bytes.new()
+            buf.push_str("{\"ok\":false,\"backend\":\"")
+            buf.push_str(if emit_native { "native" } else { "c" })
+            buf.push_str("\",\"diagnostics\":[")
+            let di: u64 = 0u64
+            while di < tc_res.env.diagnostics.len() {
+                let d: view taut_typecheck.DeclDiag = tc_res.env.diagnostics[di]
+                if di > 0u64 { buf.push_byte(44u8) }
+                buf.push_str("{\"code\":")
+                taut_audit.push_json_str(mut buf, d.code)
+                buf.push_str(",\"file\":")
+                taut_audit.push_json_str(mut buf, d.file)
+                buf.push_str(",\"line\":")
+                buf.push_u64(d.line.to_u64())
+                buf.push_str(",\"col\":")
+                buf.push_u64(d.col.to_u64())
+                buf.push_str(",\"message\":")
+                taut_audit.push_json_str(mut buf, d.message)
+                buf.push_byte(125u8)
+                di = di + 1u64
+            }
+            buf.push_str("]}\n")
+            let s: str = try { std.bytes.Bytes.into_str(move buf)? } catch { _ => "{\"ok\":false,\"diagnostics\":[]}\n" }
+            std.sys.Stdio.write_out(s)?
+        } else {
+            let di: u64 = 0u64
+            while di < tc_res.env.diagnostics.len() {
+                let d: view taut_typecheck.DeclDiag = tc_res.env.diagnostics[di]
+                std.sys.Stdio.eprintln("[${d.code}] ${d.file}:${d.line}:${d.col}: ${d.message}")
+                di = di + 1u64
+            }
+        }
+        return 1u8
+    }
+
+    // Align `expr_types` to `asts` by module name.
+    let expr_types: Vec<Vec<taut_typecheck.TypeId>> = Vec.with_capacity(asts.len())
+    let ai: u64 = 0u64
+    while ai < asts.len() {
+        let mname: str = taut_syntax.Ast.path_str(asts[ai], asts[ai].header.name)
+        let mod_etys: Vec<taut_typecheck.TypeId> = Vec.new()
+        let ri: u64 = 0u64
+        while ri < tc_res.reports.len() {
+            if tc_res.reports[ri].name == mname {
+                let ei: u64 = 0u64
+                while ei < tc_res.reports[ri].expr_types.len() {
+                    mod_etys.push(tc_res.reports[ri].expr_types[ei])
+                    ei = ei + 1u64
+                }
+                break
+            }
+            ri = ri + 1u64
+        }
+        expr_types.push(move mod_etys)
+        ai = ai + 1u64
+    }
+
+    let c_res: taut_c.CEmitResult = taut_c.emit_project_c_with_types(
+        asts.view_of(),
+        mut tc_res.env,
+        expr_types.view_of(),
+        erasure,
+        emit_native,
+        opt_flag,
+        verified && opt_flag,
+    )
+    if !c_res.ok {
+        if emit_json {
+            let buf = std.bytes.Bytes.new()
+            buf.push_str("{\"ok\":false,\"backend\":\"")
+            buf.push_str(if emit_native { "native" } else { "c" })
+            buf.push_str("\",\"diagnostics\":[")
+            let di: u64 = 0u64
+            while di < c_res.diagnostics.len() {
+                let d: view taut_c.CDiag = c_res.diagnostics[di]
+                if di > 0u64 { buf.push_byte(44u8) }
+                buf.push_str("{\"code\":")
+                taut_audit.push_json_str(mut buf, d.code)
+                buf.push_str(",\"file\":")
+                taut_audit.push_json_str(mut buf, d.module_name)
+                buf.push_str(",\"line\":")
+                buf.push_u64(d.line.to_u64())
+                buf.push_str(",\"col\":")
+                buf.push_u64(d.col.to_u64())
+                buf.push_str(",\"message\":")
+                taut_audit.push_json_str(mut buf, d.message)
+                buf.push_byte(125u8)
+                di = di + 1u64
+            }
+            buf.push_str("]}\n")
+            let s: str = try { std.bytes.Bytes.into_str(move buf)? } catch { _ => "{\"ok\":false,\"diagnostics\":[]}\n" }
+            std.sys.Stdio.write_out(s)?
+        } else {
+            let di: u64 = 0u64
+            while di < c_res.diagnostics.len() {
+                let d: view taut_c.CDiag = c_res.diagnostics[di]
+                std.sys.Stdio.eprintln("[${d.code}] ${d.module_name}:${d.line}:${d.col}: ${d.message}")
+                di = di + 1u64
+            }
+        }
+        return 1u8
+    }
+
+    std.sys.Fs.make_dir_all(out_dir)?
+    let rt_path: str = "${out_dir}/taut_rt.h"
+    let h_path: str = "${out_dir}/taut_module.h"
+    let c_path: str = "${out_dir}/taut_module.c"
+    std.sys.Fs.write_atomic(rt_path, std.bytes.of_str(c_res.rt_h).view_of())?
+    std.sys.Fs.write_atomic(h_path, std.bytes.of_str(c_res.out_h).view_of())?
+    std.sys.Fs.write_atomic(c_path, std.bytes.of_str(c_res.out_c).view_of())?
+
+    let bin_path: str = "${out_dir}/taut_app"
+    if emit_native {
+        let cc: str = find_cc_binary()
+        let cmd = std.sys.command(cc)
+        std.sys.arg(mut cmd, "-std=c99")
+        std.sys.arg(mut cmd, if opt_flag { "-O2" } else { "-O1" })
+        std.sys.arg(mut cmd, "-o")
+        std.sys.arg(mut cmd, bin_path)
+        std.sys.arg(mut cmd, c_path)
+        let cc_out = std.sys.Process.run_status(cmd)?
+        let cc_ec: i32 = match cc_out.status {
+            std.sys.Exit.Code(c) => c.to_i32(),
+            _ => -1i32,
+        }
+        if cc_ec != 0i32 {
+            let err_msg: view str = if cc_out.stderr.len() > 0u64 { cc_out.stderr } else { cc_out.stdout }
+            if emit_json {
+                let buf = std.bytes.Bytes.new()
+                buf.push_str("{\"ok\":false,\"backend\":\"native\",\"diagnostics\":[{\"code\":\"NativeCompileError\",\"file\":")
+                taut_audit.push_json_str(mut buf, c_path)
+                buf.push_str(",\"line\":0,\"col\":0,\"message\":")
+                taut_audit.push_json_str(mut buf, err_msg)
+                buf.push_str("}]}\n")
+                let s: str = try { std.bytes.Bytes.into_str(move buf)? } catch { _ => "{\"ok\":false}\n" }
+                std.sys.Stdio.write_out(s)?
+            } else {
+                std.sys.Stdio.eprintln("tautc build --native: C compiler '${cc}' failed (status ${cc_ec}):\n${err_msg}")
+            }
+            return 1u8
+        }
+    }
+
+    if verified && cache_enabled && !ci_mode {
+        match saved_verify {
+            .Some(vres) => {
+                if !vres.from_cache {
+                    persist_fp7_proof_entries(cache_dir, vres.fp7_infos, vres.report, z3_only || ci_mode)?
+                }
+            },
+            .None => {},
+        }
+    }
+
+    if emit_json {
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("{\"ok\":true,\"backend\":\"")
+        buf.push_str(if emit_native { "native" } else { "c" })
+        buf.push_str("\",\"out_dir\":")
+        taut_audit.push_json_str(mut buf, out_dir)
+        if emit_native {
+            buf.push_str(",\"binary\":")
+            taut_audit.push_json_str(mut buf, bin_path)
+        }
+        buf.push_str(",\"files\":[")
+        taut_audit.push_json_str(mut buf, "taut_rt.h")
+        buf.push_byte(44u8)
+        taut_audit.push_json_str(mut buf, "taut_module.h")
+        buf.push_byte(44u8)
+        taut_audit.push_json_str(mut buf, "taut_module.c")
+        buf.push_str("],\"erased_fns\":[")
+        let ei: u64 = 0u64
+        while ei < c_res.erased_fns.len() {
+            if ei > 0u64 { buf.push_byte(44u8) }
+            taut_audit.push_json_str(mut buf, c_res.erased_fns[ei])
+            ei = ei + 1u64
+        }
+        buf.push_str("]}\n")
+        let s: str = try { std.bytes.Bytes.into_str(move buf)? } catch { _ => "{\"ok\":true}\n" }
+        std.sys.Stdio.write_out(s)?
+    }
+    0u8
+}
