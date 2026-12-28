@@ -212,6 +212,8 @@ pub export fn dbg_text(s: Text) -> Text = Debug.show(s)
 pub export fn dbg_arr(xs: Array(Int)) -> Text = Debug.show(xs)
 
 pub export fn dbg_unit() -> Text = Debug.show(())
+
+pub export fn dbg_dec() -> Text = Debug.show(1.25d)
 `,
       );
       const b = runBin(bin, ["build", "--js", "--no-cache", proj, "--out", out]);
@@ -255,6 +257,7 @@ pub export fn dbg_unit() -> Text = Debug.show(())
       check(mod.dbg_text("hi").value === '"hi"', `dbg_text("hi") failed`);
       check(mod.dbg_arr([1, 2]).value === "[1,2]", `dbg_arr([1,2]) failed`);
       check(mod.dbg_unit().value === "()", `dbg_unit() failed`);
+      check(mod.dbg_dec().value === "1.25", `dbg_dec() expected "1.25", got ${JSON.stringify(mod.dbg_dec())}`);
 
       // taut_interp (`tautc run`) parity for Sql.query, Html.trusted, Shell.arg, Debug.show
       const runInterp = (fnName: string, args: unknown[]) => {
@@ -277,6 +280,19 @@ pub export fn dbg_unit() -> Text = Debug.show(())
       check(idbg.status === "ok" && (idbg.value as { v?: string })?.v === "42", `interp dbg_int mismatch: ${JSON.stringify(idbg)}`);
       const idbga = runInterp("dbg_arr", [{ k: "Array", v: [{ k: "Int", v: "1" }, { k: "Int", v: "2" }] }]);
       check(idbga.status === "ok" && (idbga.value as { v?: string })?.v === "[1,2]", `interp dbg_arr mismatch: ${JSON.stringify(idbga)}`);
+      const idbgd = runInterp("dbg_dec", []);
+      check(idbgd.status === "ok" && (idbgd.value as { v?: string })?.v === "1.25", `interp dbg_dec mismatch: ${JSON.stringify(idbgd)}`);
+
+      // Negative soundness check: 1-arg Sql.query must NOT adopt non-Array expected `params` field!
+      const badSql = runBin(
+        bin,
+        ["__diff-typecheck", "--stdin"],
+        `module T.BadSql\nlevel L1\nrealm server\npub fn bad() -> { sql: StaticText, params: Int } = Sql.query("SELECT 1")\n`,
+      );
+      check(badSql.status === 0, `badSql typecheck crashed: ${badSql.stderr}`);
+      const badSqlJ = JSON.parse(badSql.stdout.trim()) as { ok: boolean; diagnostics: Array<{ code: string }> };
+      check(!badSqlJ.ok && badSqlJ.diagnostics.some((d) => d.code === "TypeMismatch"),
+        `1-arg Sql.query with non-Array params must fail with TypeMismatch: ${JSON.stringify(badSqlJ)}`);
       console.log(`  [§2] Sql.query, Html.trusted, Shell.arg, Debug.show (JS + interp parity, ${engine}): OK`);
     }
 
@@ -305,11 +321,19 @@ pub layer InnerLayer provides { DbCap, CacheCap } = {
   CacheCap: 7,
 }
 
+pub layer AsyncLayer provides { DbCap } uses { Async } = {
+  DbCap: Scope.step_read("async_layer_init", fn() => 777).await,
+}
+
 pub fn read_in_scope() -> Int uses { Async, DbCap } = {
   with_scope(fn(s) => {
     let t = Scope.spawn(s, fn() => Scope.step_read("k", fn() => 1).await)
     t.await
   }).await
+}
+
+pub fn run_async_layer_sync_body() -> Int uses { Async } = {
+  with_layer(AsyncLayer, fn() => 99)
 }
 
 pub fn run_nested_async() -> Int uses { Async } = {
@@ -336,6 +360,8 @@ pub export fn run_sync_layer() -> Int = {
         `async with_layer must merge _lv onto frozen _ctx.caps:\n${internalJs}`);
       check(internalJs.includes("const _lv = _layer$App_DLayers$OuterLayer(_p)"),
         `sync with_layer must bind _lv from OuterLayer:\n${internalJs}`);
+      check(internalJs.includes("const _lv = await _layer$App_DLayers$AsyncLayer(_ctx)"),
+        `async layer with sync body must await AsyncLayer:\n${internalJs}`);
 
       // Run nested async + sync layers and verify _ctx.caps propagation through FiberContext.withScope/spawn
       const rt = await import(pathToFileURL(join(out, "_taut_async.mjs")).href);
@@ -344,6 +370,8 @@ pub export fn run_sync_layer() -> Int = {
 
       const asyncRes = await rt.runAsync((ctx: unknown) => imod.run_nested_async(ctx));
       check(asyncRes === 2, `run_nested_async expected 2, got ${String(asyncRes)}`);
+      const asyncLaySyncRes = await rt.runAsync((ctx: unknown) => imod.run_async_layer_sync_body(ctx));
+      check(asyncLaySyncRes === 99, `run_async_layer_sync_body expected 99, got ${String(asyncLaySyncRes)}`);
       check(pmod.run_sync_layer().value === 42, `run_sync_layer expected 42`);
 
       // Directly verify FiberContext preserves caps across withScope + spawn and child with_layer restores parent
