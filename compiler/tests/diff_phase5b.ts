@@ -1019,7 +1019,104 @@ function runSuite(): void {
     check(runNativeJson(specEqBins.san, "SpecEq.call_inj", "[1]").out?.value === 24, "§7i injective A.B__C vs A__B.C & P.Q__R vs P__Q.R");
     check(runNativeJson(specEqBins.w2, "SpecEq.call_inj", "[0]").stderr.includes("StructInvariant"), "§7i A.B__C.Y invariant trap");
 
-    console.log(`  [§7] Commit 165 & 166 regressions (-Werror, ASan/UBSan, RC, fail-closed): OK`);
+    // §7j. Commit 167 regressions: exact in_spec taut_i128 (add/sub/neg/to_i53/If/Match),
+    //      struct pattern shadowing ADT variant name, recursive struct w/ invariant,
+    //      Decimal53 unary neg in invariant, nested tuple & match wildcard -Werror
+    const c167Dir = join(tmp, "c167_all");
+    writeProjFile(
+      c167Dir,
+      "src/C167.tt",
+      [
+        `module C167`,
+        `level L1`,
+        `realm shared`,
+        `import Core.Decimal`,
+        `pub struct Pt { x: Int, y: Int }`,
+        `pub type Role = | Auth(Int) | Guest`,
+        `pub struct Auth { admin: Bool, level: Int }`,
+        `pub struct PairDec { a: Decimal53(2), b: Decimal53(2) }`,
+        `  invariant -(self.a + self.b) < 0.00d`,
+        `fn small(n: Int) -> Bool = n < 100`,
+        `pub export fn if_req(a: Int) -> Int`,
+        `  requires (if a >= 0 { a * 4096 } else { 1000000 }) <= 409600`,
+        `= a`,
+        `pub export fn call_req(a: Int, b: Int) -> Int`,
+        `  requires small(n: a * b)`,
+        `= a`,
+        `pub export fn tup_req(a: Int, b: Int) -> Int`,
+        `  requires (a * b, 1).0 == 0`,
+        `= a`,
+        `pub export fn st_req(a: Int, b: Int) -> Int`,
+        `  requires Pt { x: a * b, y: 1 }.x == 0`,
+        `= a`,
+        `pub export fn match_req(a: Int, b: Int) -> Int`,
+        `  requires match a * b { 0 => true, _ => false }`,
+        `= a`,
+        `pub export fn match_bind_var_req(a: Int, b: Int) -> Int`,
+        `  requires match a * b { n => n == 0 }`,
+        `= a`,
+        `pub export fn match_bind_or_req(a: Int, b: Int) -> Int`,
+        `  requires match (a * b, 1) { (n, 1) | (n, 2) => n == 0, _ => false }`,
+        `= a`,
+        `pub export fn match_bind_call_req(a: Int, b: Int) -> Int`,
+        `  requires match a * b { n => small(n: n) }`,
+        `= a`,
+        `pub export fn arr_req(a: Int, b: Int) -> Int`,
+        `  requires [a * b] == [0]`,
+        `= a`,
+        `pub export fn dec_mul_req(p: Decimal53(2), n: Int, m: Int) -> Int`,
+        `  requires Decimal.mul_int(p, n * m) >= 0.00d`,
+        `= n`,
+        `pub export fn mul3_add_req(a: Int, b: Int, c: Int) -> Int`,
+        `  requires (a * b * c) + (a * b * c) > 0`,
+        `= a`,
+        `pub export fn struct_vs_adt_pat(admin: Bool, lvl: Int) -> Int = {`,
+        `  let au = Auth { admin: admin, level: lvl }`,
+        `  match au { Auth { admin: true, .. } => lvl + 100, Auth { admin: false, level: k } => k }`,
+        `}`,
+        `pub export fn dec_neg_inv(p: PairDec) -> Decimal53(2) = p.a`,
+        `pub export fn wildcard_werror(a: Int) -> Int = {`,
+        `  let (_, y) = (a + 1, a + 2)`,
+        `  let z = match a { _ => 1 }`,
+        `  y + z`,
+        `}`,
+        ``,
+      ].join("\n"),
+    );
+    const c167Out = join(tmp, "c167_out");
+    const c167Build = runBin(BIN, ["build", "--native", c167Dir, "--out", c167Out, "--json"]);
+    check(c167Build.status === 0, `§7j C167 build failed: ${c167Build.stdout} ${c167Build.stderr}`);
+    const c167Bins = compileSan(c167Out, "c167");
+    check(runNativeJson(c167Bins.san, "C167.if_req", "[100]").out?.value === 100, "§7j if_req(100) ok");
+    check(runNativeJson(c167Bins.w2, "C167.if_req", "[4503599627370496]").stderr.includes("Precondition"), "§7j if_req(2^52) traps Precondition (no i64 trunc)");
+    check(runNativeJson(c167Bins.w2, "C167.if_req", "[-1]").stderr.includes("Precondition"), "§7j if_req(-1) traps Precondition");
+    check(runNativeJson(c167Bins.w2, "C167.call_req", "[4294967296, 4294967296]").stderr.includes("IntOverflow"), "§7j call_req to_i53 trap");
+    check(runNativeJson(c167Bins.w2, "C167.tup_req", "[4294967296, 4294967296]").stderr.includes("IntOverflow"), "§7j tup_req to_i53 trap");
+    check(runNativeJson(c167Bins.w2, "C167.st_req", "[4294967296, 4294967296]").stderr.includes("IntOverflow"), "§7j st_req to_i53 trap");
+    check(runNativeJson(c167Bins.w2, "C167.match_req", "[4294967296, 4294967296]").stderr.includes("Precondition"), "§7j match_req exact i128 (no 2^64->0)");
+    check(runNativeJson(c167Bins.san, "C167.match_bind_var_req", "[0, 99]").out?.value === 0, "§7j match_bind_var_req 0 ok");
+    check(runNativeJson(c167Bins.w2, "C167.match_bind_var_req", "[4294967296, 4294967296]").stderr.includes("Precondition"), "§7j match_bind_var_req 2^64 trap");
+    check(runNativeJson(c167Bins.san, "C167.match_bind_or_req", "[0, 5]").out?.value === 0, "§7j match_bind_or_req 0 ok");
+    check(runNativeJson(c167Bins.w2, "C167.match_bind_or_req", "[4294967296, 4294967296]").stderr.includes("IntOverflow"), "§7j match_bind_or_req 2^64 to_i53 trap");
+    check(runNativeJson(c167Bins.san, "C167.match_bind_call_req", "[2, 3]").out?.value === 2, "§7j match_bind_call_req ok");
+    check(runNativeJson(c167Bins.w2, "C167.match_bind_call_req", "[4294967296, 4294967296]").stderr.includes("IntOverflow"), "§7j match_bind_call_req 2^64 to_i53 trap");
+    check(runNativeJson(c167Bins.w2, "C167.arr_req", "[4294967296, 4294967296]").stderr.includes("IntOverflow"), "§7j arr_req to_i53 trap");
+    check(runNativeJson(c167Bins.w2, "C167.dec_mul_req", '["1.00", 4294967296, 4294967296]').stderr.includes("IntOverflow"), "§7j dec_mul_req to_i53 trap");
+    check(runNativeJson(c167Bins.w2, "C167.mul3_add_req", "[9000000000000000, 9000000000000000, 9000000000000000]").stderr.includes("IntOverflow"), "§7j mul3_add_req i128 overflow trap");
+    check(runNativeJson(c167Bins.san, "C167.struct_vs_adt_pat", "[true, 5]").out?.value === 105, "§7j struct_vs_adt_pat true");
+    check(runNativeJson(c167Bins.san, "C167.struct_vs_adt_pat", "[false, 5]").out?.value === 5, "§7j struct_vs_adt_pat false");
+    const dnOk = runNativeJson(c167Bins.san, "C167.dec_neg_inv", '[{"a":"60000000000000.00","b":"60000000000000.00"}]');
+    check(dnOk.exit === 0 && dnOk.rawOut.includes("60000000000000.00"), `§7j dec_neg_inv wide ok: ${dnOk.rawOut}`);
+    check(runNativeJson(c167Bins.w2, "C167.dec_neg_inv", '[{"a":"0.00","b":"0.00"}]').stderr.includes("StructInvariant"), "§7j dec_neg_inv 0 trap");
+    check(runNativeJson(c167Bins.san, "C167.wildcard_werror", "[10]").out?.value === 13, "§7j wildcard_werror");
+
+    // Recursive struct with invariant must fail closed
+    const recStructInvDir = join(tmp, "fc_rec_struct_inv");
+    writeProjFile(recStructInvDir, "src/RecStructInv.tt", `module RecStructInv\nlevel L1\nrealm shared\nimport Core.Array\npub struct Node { kids: Array(Node) }\n  invariant Array.len(self.kids) >= 0\npub export fn f(n: Node) -> Int = 0\n`);
+    const rRecStInv = runBin(BIN, ["build", "--c", recStructInvDir, "--out", join(tmp, "fc_rec_struct_inv_out"), "--json"]);
+    check(rRecStInv.status !== 0 && rRecStInv.signal === null && rRecStInv.stdout.includes("UnsupportedTargetFeature"), `§7j rec_struct_inv must fail-closed: ${rRecStInv.stdout}`);
+
+    console.log(`  [§7] Commit 165–167 regressions (-Werror, ASan/UBSan, RC, fail-closed): OK`);
 
     // -------------------------------------------------------------------------
     // §8. 50-program deterministic fuzz_codegen-style differential subset (--native vs taut_interp & --js)

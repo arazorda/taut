@@ -433,16 +433,39 @@ fn FnCtx.bc(mut fc: FnCtx, env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, 
 }
 
 @inline(never)
+fn is_spec_int_ty(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool {
+    match env.pool.kind(unwrap_scalar_ty(env, ty)) {
+        taut_typecheck.TypeKind.Int => true,
+        taut_typecheck.TypeKind.Decimal53 { .. } => true,
+        _ => false,
+    }
+}
+@inline(never)
+fn spec_c_ty(fc: FnCtx, env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, ty: taut_typecheck.TypeId) -> str {
+    if fc.in_spec && is_spec_int_ty(env, ty) { "taut_i128" } else { ensure_c_type(env, mut reg, ty) }
+}
+@inline(never)
+fn spec_to_i53(fc: FnCtx, env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, val: view str) -> str {
+    if fc.in_spec && is_spec_int_ty(env, ty) { cat3("taut_i128_to_i53(", val, ")") } else { val.to_owned() }
+}
+
+@inline(never)
+fn eval_i53(cm: taut_interp.CoreModule, env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, mut fc: FnCtx, id: taut_interp.CoreId, ty: taut_typecheck.TypeId) -> str {
+    let v: str = emit_core_expr_owned(cm, env, mut reg, mut fc, id)
+    spec_to_i53(fc, env, ty, v)
+}
+@inline(never)
 fn emit_bin_op(op: taut_syntax.BinOp, lv: view str, rv: view str, ds: u32, is_i32: bool, is_w32: bool, is_f64: bool, is_ff: bool, bare: bool, in_spec: bool) -> str {
     if in_spec && !is_f64 && !is_w32 && !is_i32 {
         match op {
+            taut_syntax.BinOp.Add => return cat5("taut_i128_add(", lv, ",", rv, ")"),
+            taut_syntax.BinOp.Sub => return cat5("taut_i128_sub(", lv, ",", rv, ")"),
             taut_syntax.BinOp.Div => return cat5("taut_i128_div(", lv, ",", rv, ")"),
             taut_syntax.BinOp.Rem => return cat5("taut_i128_rem(", lv, ",", rv, ")"),
             taut_syntax.BinOp.Mul => return cat5("taut_i128_mul(", lv, ",", rv, ")"),
             _ => {},
         }
         let sym: view str = match op {
-            taut_syntax.BinOp.Add => "+", taut_syntax.BinOp.Sub => "-",
             taut_syntax.BinOp.Eq => "==", taut_syntax.BinOp.Neq => "!=",
             taut_syntax.BinOp.Lt => "<", taut_syntax.BinOp.LtEq => "<=", taut_syntax.BinOp.Gt => ">", taut_syntax.BinOp.GtEq => ">=",
             _ => "+",
@@ -564,7 +587,7 @@ fn emit_core_expr_owned(cm: taut_interp.CoreModule, env: taut_typecheck.TypeEnv,
             while i < elems.len {
                 let sid: taut_interp.CoreId = taut_interp.CoreModule.id_at(cm, elems, i)
                 let sty: taut_typecheck.TypeId = resolve_expr_ty(cm, sid)
-                let sv: str = emit_core_expr_owned(cm, env, mut reg, mut fc, sid)
+                let sv: str = eval_i53(cm, env, mut reg, mut fc, sid, sty)
                 let stmp: str = fc.dt(ensure_c_type(env, mut reg, sty), "te", sv)
                 fc.track_rc(env, mut reg, stmp, sty); rcs.push(stmp.clone()); vs.push(stmp); i = i + 1u32
             }
@@ -580,9 +603,8 @@ fn emit_core_expr_owned(cm: taut_interp.CoreModule, env: taut_typecheck.TypeEnv,
             fc.track_rc(env, mut reg, t, ty)
             let i: u32 = 0u32
             while i < elems.len {
-                let ev: str = emit_core_expr_owned(cm, env, mut reg, mut fc, taut_interp.CoreModule.id_at(cm, elems, i))
-                let et: str = fc.tmp("ae")
-                w5(mut fc.body, ec, " ", et, "=", ev); fc.ln(";")
+                let ev: str = eval_i53(cm, env, mut reg, mut fc, taut_interp.CoreModule.id_at(cm, elems, i), ety)
+                let et: str = fc.dt(ec, "ae", ev)
                 w5(mut fc.body, t, "=taut_arr_push_owned(", t, ",&", et); fc.ln(");"); i = i + 1u32
             }
             fc.untrack_rc(t); t
@@ -598,7 +620,7 @@ fn emit_core_expr_owned(cm: taut_interp.CoreModule, env: taut_typecheck.TypeEnv,
                         while i < fields.len {
                             let f: view taut_interp.CoreField = cm.fields[(fields.start + i).to_u64()]
                             let fty: taut_typecheck.TypeId = variant_field_ty(env, is_e, idx, vi, false, 0u64, f.name)
-                            let fv: str = emit_core_expr_owned(cm, env, mut reg, mut fc, f.value)
+                            let fv: str = eval_i53(cm, env, mut reg, mut fc, f.value, fty)
                             let ft: str = fc.dt(ensure_c_type(env, mut reg, fty), "vf", fv)
                             fc.bc(env, mut reg, fty, ft)
                             fc.track_rc(env, mut reg, ft, fty); trk.push(ft.clone())
@@ -619,8 +641,8 @@ fn emit_core_expr_owned(cm: taut_interp.CoreModule, env: taut_typecheck.TypeEnv,
             while i < fields.len {
                 let f: view taut_interp.CoreField = cm.fields[(fields.start + i).to_u64()]
                 let mf: str = mangle_field_name(f.name)
-                let fv: str = emit_core_expr_owned(cm, env, mut reg, mut fc, f.value)
                 let fty: taut_typecheck.TypeId = resolve_expr_ty(cm, f.value)
+                let fv: str = eval_i53(cm, env, mut reg, mut fc, f.value, fty)
                 if spread.raw != taut_interp.NO_CORE { fc.dec(env, mut reg, fty, cat3(t, ".", mf)) }
                 w5(mut fc.body, t, ".", mf, "=", fv); fc.ln(";")
                 i = i + 1u32
@@ -654,7 +676,7 @@ fn emit_core_expr_owned(cm: taut_interp.CoreModule, env: taut_typecheck.TypeEnv,
                 taut_syntax.UnOp.Not => cat3("(!(", ov, "))"),
                 taut_syntax.UnOp.Neg => {
                     let ds: u32 = decimal53_scale_of(env, ot)
-                    if fc.in_spec && !is_float_ty(env, ot) && !is_wrap32_ty(env, ot) && !is_int32_ty(env, ot) { cat3("(-((taut_i128)(", ov, ")))") }
+                    if fc.in_spec && !is_float_ty(env, ot) && !is_wrap32_ty(env, ot) && !is_int32_ty(env, ot) { cat3("taut_i128_neg(", ov, ")") }
                     else if ds > 0u32 { if fc.is_bare_proved { cat3("(-(", ov, "))") } else { cat5("taut_dec_neg(", ov, ",", u64_s(ds.to_u64()), "u)") } }
                     else if is_int32_ty(env, ot) { if fc.is_bare_proved { cat3("(-(", ov, "))") } else { cat3("taut_i32_neg(", ov, ")") } }
                     else if is_wrap32_ty(env, ot) { cat3("((int32_t)(0u-(uint32_t)(", ov, ")))") }
@@ -740,7 +762,7 @@ fn emit_core_expr_owned(cm: taut_interp.CoreModule, env: taut_typecheck.TypeEnv,
         taut_interp.CoreExpr.Block { stmts, tail } => emit_block_expr(cm, env, mut reg, mut fc, stmts, tail, ty),
         taut_interp.CoreExpr.If { cond, then_e, else_e } => {
             let cv: str = emit_core_expr_owned(cm, env, mut reg, mut fc, cond)
-            let tc: str = ensure_c_type(env, mut reg, ty); let r: str = fc.tmp("if")
+            let tc: str = spec_c_ty(fc, env, mut reg, ty); let r: str = fc.tmp("if")
             fc.zvar(tc, r)
             w3(mut fc.body, "if(", cv, "){\n")
             let sd1: u32 = fc.scope_depth; let sv1: u64 = fc.scope_vars.len(); let sl1: u64 = fc.locals.len(); fc.scope_depth = fc.scope_depth + 1u32
@@ -775,13 +797,7 @@ fn emit_proj_owned(cm: taut_interp.CoreModule, env: taut_typecheck.TypeEnv, mut 
 
 @inline(never)
 fn emit_eq_bin(cm: taut_interp.CoreModule, env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, mut fc: FnCtx, left: taut_interp.CoreId, right: taut_interp.CoreId, lt: taut_typecheck.TypeId, neg: bool) -> str {
-    let spec_int: bool = if !fc.in_spec { false } else {
-        match env.pool.kind(unwrap_scalar_ty(env, lt)) {
-            taut_typecheck.TypeKind.Int => true,
-            taut_typecheck.TypeKind.Decimal53 { .. } => true,
-            _ => false,
-        }
-    }
+    let spec_int: bool = fc.in_spec && is_spec_int_ty(env, lt)
     let lc: str = if spec_int { "taut_i128" } else { ensure_c_type(env, mut reg, lt) }
     let a: str = eval_to(cm, env, mut reg, mut fc, left, lc, "el")
     fc.track_rc(env, mut reg, a, lt)
@@ -800,10 +816,9 @@ fn emit_block_stmts(cm: taut_interp.CoreModule, env: taut_typecheck.TypeEnv, mut
     while si < stmts.len {
         match cm.stmts[(stmts.start + si).to_u64()] {
             taut_interp.CoreStmt.Let { pat_id, ty: lty, value } => {
-                let ev: str = emit_core_expr_owned(cm, env, mut reg, mut fc, value)
                 let eff: taut_typecheck.TypeId = if lty.raw != taut_typecheck.NO_TYPE && lty.raw != taut_typecheck.TY_ERROR.raw { lty } else { resolve_expr_ty(cm, value) }
-                let lc: str = ensure_c_type(env, mut reg, eff); let lt: str = fc.tmp("l")
-                w6(mut fc.body, lc, " ", lt, "=", ev, ";\n")
+                let lc: str = spec_c_ty(fc, env, mut reg, eff)
+                let lt: str = eval_to(cm, env, mut reg, mut fc, value, lc, "l")
                 if check_dom { fc.bc(env, mut reg, eff, lt) }
                 if pat_id != taut_interp.NO_CORE && cm.pats[pat_id.to_u64()] is taut_interp.CorePat.Wildcard { w3(mut fc.body, "(void)", lt, ";\n") }
                 emit_let_pat_bind(cm, env, mut reg, mut fc, pat_id, lt, eff)
@@ -826,7 +841,7 @@ fn emit_block_expr(cm: taut_interp.CoreModule, env: taut_typecheck.TypeEnv, mut 
     emit_block_stmts(cm, env, mut reg, mut fc, stmts, !fc.is_bare_proved)
     let rv: str = if tail.raw != taut_interp.NO_CORE { emit_core_expr_owned(cm, env, mut reg, mut fc, tail) } else { "0u" }
     let rt: str = fc.tmp("bk")
-    w5(mut fc.body, ensure_c_type(env, mut reg, ty), " ", rt, "=", rv); fc.ln(";")
+    w5(mut fc.body, spec_c_ty(fc, env, mut reg, ty), " ", rt, "=", rv); fc.ln(";")
     fc.pop_scope(env, mut reg, sd, sv, sl); rt
 }
 
@@ -842,6 +857,7 @@ fn emit_let_pat_bind(cm: taut_interp.CoreModule, env: taut_typecheck.TypeEnv, mu
                 let ety: taut_typecheck.TypeId = tup_elem_ty(env, vty, i)
                 let sv: str = fc.tmp("te")
                 w5(mut fc.body, ensure_c_type(env, mut reg, ety), " ", sv, "=", vvar); w3(mut fc.body, ".e", u64_s(i), ";\n")
+                if elems[i] != taut_interp.NO_CORE && cm.pats[elems[i].to_u64()] is taut_interp.CorePat.Wildcard { w3(mut fc.body, "(void)", sv, ";\n") }
                 let inc: str = emit_inc_stmt(env, mut reg, ety, sv); if inc.len() > 0u64 { fc.ln(inc) }
                 emit_let_pat_bind(cm, env, mut reg, mut fc, elems[i], sv, ety); i = i + 1u64
             }
@@ -958,6 +974,8 @@ fn emit_pat_cond(cm: taut_interp.CoreModule, env: taut_typecheck.TypeEnv, mut re
         taut_interp.CorePat.Ctor { segs, args, fields, .. } => {
             if segs.len() == 0u64 { fc.err("Empty ctor pat"); return "false" }
             let vn: view str = segs[segs.len() - 1u64]
+            let is_st: bool = match env.pool.kind(unwrap_scalar_ty(env, vt)) { taut_typecheck.TypeKind.Struct { .. } => true, taut_typecheck.TypeKind.Record { .. } => true, _ => false }
+            if is_st && args.len() == 0u64 { return emit_struct_pat_cond(cm, env, mut reg, mut fc, fields.view_of(), ve, vt) }
             match find_variant_any(env, mi, vt, vn) {
                 .Some((is_e, idx, vi)) => {
                     let c: str = cat3(ve, ".tag==", u64_s(vi))
@@ -979,11 +997,7 @@ fn emit_pat_cond(cm: taut_interp.CoreModule, env: taut_typecheck.TypeEnv, mut re
                     }
                     c
                 }
-                .None => {
-                    let is_st: bool = match env.pool.kind(unwrap_scalar_ty(env, vt)) { taut_typecheck.TypeKind.Struct { .. } => true, taut_typecheck.TypeKind.Record { .. } => true, _ => false }
-                    if !is_st || args.len() > 0u64 { fc.err(cat2("Unsupported ctor pat: ", vn)); return "false" }
-                    emit_struct_pat_cond(cm, env, mut reg, mut fc, fields.view_of(), ve, vt)
-                }
+                .None => { fc.err(cat2("Unsupported ctor pat: ", vn)); "false" },
             }
         }
         taut_interp.CorePat.Or { alts } => {
@@ -1044,8 +1058,8 @@ fn emit_pat_binds(cm: taut_interp.CoreModule, env: taut_typecheck.TypeEnv, mut r
     match cm.pats[pat_id.to_u64()] {
         taut_interp.CorePat.Var { name } => {
             if find_variant_any(env, fc.mod_idx, vt, name) is .Some(_) { return }
-            let bv: str = fc.tmp("pb")
-            w5(mut fc.body, ensure_c_type(env, mut reg, vt), " ", bv, "=", ve); fc.ln(";")
+            let pc: str = spec_c_ty(fc, env, mut reg, vt)
+            let bv: str = fc.dt(pc, "pb", ve)
             let inc: str = emit_inc_stmt(env, mut reg, vt, bv); if inc.len() > 0u64 { fc.ln(inc) }
             fc.bind(name, bv, vt); fc.track_rc(env, mut reg, bv, vt)
         }
@@ -1057,7 +1071,7 @@ fn emit_pat_binds(cm: taut_interp.CoreModule, env: taut_typecheck.TypeEnv, mut r
             // Declare one slot per bound name, then dispatch each alt to read its own union member!
             let slots: Vec<str> = Vec.new(); let ni: u64 = 0u64
             while ni < names.len() {
-                let (nm, nty) = names[ni]; let sl: str = fc.tmp("opb"); let nc: str = ensure_c_type(env, mut reg, nty)
+                let (nm, nty) = names[ni]; let sl: str = fc.tmp("opb"); let nc: str = spec_c_ty(fc, env, mut reg, nty)
                 fc.zvar(nc, sl)
                 fc.bind(nm, sl, nty); fc.track_rc(env, mut reg, sl, nty); slots.push(sl); ni = ni + 1u64
             }
@@ -1093,6 +1107,8 @@ fn emit_pat_binds(cm: taut_interp.CoreModule, env: taut_typecheck.TypeEnv, mut r
         taut_interp.CorePat.Record { fields, .. } => emit_struct_pat_binds(cm, env, mut reg, mut fc, fields.view_of(), ve, vt),
         taut_interp.CorePat.Ctor { segs, args, fields, .. } => {
             if segs.len() == 0u64 { return }
+            let is_st: bool = match env.pool.kind(unwrap_scalar_ty(env, vt)) { taut_typecheck.TypeKind.Struct { .. } => true, taut_typecheck.TypeKind.Record { .. } => true, _ => false }
+            if is_st && args.len() == 0u64 { emit_struct_pat_binds(cm, env, mut reg, mut fc, fields.view_of(), ve, vt); return }
             match find_variant_any(env, fc.mod_idx, vt, segs[segs.len() - 1u64]) {
                 .Some((is_e, idx, vi)) => {
                     let i: u64 = 0u64; while i < args.len() { emit_pat_binds(cm, env, mut reg, mut fc, args[i], cat5(ve, ".v.v", u64_s(vi), ".a", u64_s(i)), variant_field_ty(env, is_e, idx, vi, true, i, "")); i = i + 1u64 }
@@ -1109,7 +1125,7 @@ fn emit_pat_binds(cm: taut_interp.CoreModule, env: taut_typecheck.TypeEnv, mut r
                         j = j + 1u64
                     }
                 }
-                .None => emit_struct_pat_binds(cm, env, mut reg, mut fc, fields.view_of(), ve, vt),
+                .None => {},
             }
         }
         _ => {},
@@ -1119,11 +1135,12 @@ fn emit_pat_binds(cm: taut_interp.CoreModule, env: taut_typecheck.TypeEnv, mut r
 @inline(never)
 fn emit_match_expr(cm: taut_interp.CoreModule, env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, mut fc: FnCtx, scrut: taut_interp.CoreId, arms: taut_interp.CoreRange, res_ty: taut_typecheck.TypeId) -> str {
     let st: taut_typecheck.TypeId = resolve_expr_ty(cm, scrut)
-    let sc_c: str = ensure_c_type(env, mut reg, st)
+    let sc_c: str = spec_c_ty(fc, env, mut reg, st)
     let sv: str = eval_to(cm, env, mut reg, mut fc, scrut, sc_c, "sc")
+    w3(mut fc.body, "(void)", sv, ";\n")
     let rv: str = fc.tmp("mr")
     fc.track_rc(env, mut reg, sv, st)
-    fc.zvar(ensure_c_type(env, mut reg, res_ty), rv)
+    fc.zvar(spec_c_ty(fc, env, mut reg, res_ty), rv)
     let ai: u32 = 0u32
     while ai < arms.len {
         let arm: view taut_interp.CoreMatchArm = cm.arms[(arms.start + ai).to_u64()]
@@ -1306,13 +1323,17 @@ fn emit_call_expr(cm: taut_interp.CoreModule, env: taut_typecheck.TypeEnv, mut r
             }
             if ns == "Decimal" {
                 if fnm == "mul_int" && aids.len() == 2u64 {
-                    let at: str = eval_to(cm, env, mut reg, mut fc, aids[0u64], "int64_t", "dm")
-                    let bt: str = eval_to(cm, env, mut reg, mut fc, aids[1u64], "int64_t", "di")
+                    let v0: str = eval_i53(cm, env, mut reg, mut fc, aids[0u64], resolve_expr_ty(cm, aids[0u64]))
+                    let at: str = fc.dt("int64_t", "dm", v0)
+                    let v1: str = eval_i53(cm, env, mut reg, mut fc, aids[1u64], resolve_expr_ty(cm, aids[1u64]))
+                    let bt: str = fc.dt("int64_t", "di", v1)
                     return if fc.is_bare_proved { cat5("((", at, ")*(", bt, "))") } else { cat5("taut_dec_mul_int(", at, ",", bt, ")") }
                 }
                 if (fnm == "mul" || fnm == "div") && aids.len() >= 4u64 {
-                    let at: str = eval_to(cm, env, mut reg, mut fc, aids[0u64], "int64_t", "da")
-                    let bt: str = eval_to(cm, env, mut reg, mut fc, aids[1u64], "int64_t", "db")
+                    let v0: str = eval_i53(cm, env, mut reg, mut fc, aids[0u64], resolve_expr_ty(cm, aids[0u64]))
+                    let at: str = fc.dt("int64_t", "da", v0)
+                    let v1: str = eval_i53(cm, env, mut reg, mut fc, aids[1u64], resolve_expr_ty(cm, aids[1u64]))
+                    let bt: str = fc.dt("int64_t", "db", v1)
                     let s1: u32 = decimal53_scale_of(env, resolve_expr_ty(cm, aids[0u64]))
                     let s2: u32 = decimal53_scale_of(env, resolve_expr_ty(cm, aids[1u64]))
                     let to_s: u32 = match cm.exprs[aids[2u64].raw.to_u64()] { taut_interp.CoreExpr.LitInt { raw } => parse_int_i64(raw).to_u32(), _ => decimal53_scale_of(env, res_ty) }
@@ -1411,7 +1432,7 @@ fn emit_call_expr(cm: taut_interp.CoreModule, env: taut_typecheck.TypeEnv, mut r
                     let vals: Vec<str> = Vec.new(); let trk: Vec<str> = Vec.new(); let i: u64 = 0u64
                     while i < aids.len() {
                         let ft: taut_typecheck.TypeId = variant_field_ty(env, is_e, idx, vi, !is_rec, i, albls[i])
-                        let av: str = emit_core_expr_owned(cm, env, mut reg, mut fc, aids[i])
+                        let av: str = eval_i53(cm, env, mut reg, mut fc, aids[i], ft)
                         let at: str = fc.dt(ensure_c_type(env, mut reg, ft), "ca", av)
                         fc.bc(env, mut reg, ft, at)
                         fc.track_rc(env, mut reg, at, ft); trk.push(at.clone()); vals.push(at); i = i + 1u64
@@ -1441,7 +1462,8 @@ fn emit_call_expr(cm: taut_interp.CoreModule, env: taut_typecheck.TypeEnv, mut r
     while i < aids.len() {
         let pty: taut_typecheck.TypeId = if i < ptys.len() { ptys[i] } else { resolve_expr_ty(cm, aids[i]) }
         let pc: str = ensure_c_type(env, mut reg, pty)
-        let at: str = eval_to(cm, env, mut reg, mut fc, aids[i], pc, "ag")
+        let av: str = eval_i53(cm, env, mut reg, mut fc, aids[i], pty)
+        let at: str = fc.dt(pc, "ag", av)
         fc.bc(env, mut reg, pty, at)
         atms.push(at.clone()); if is_rc_type(env, mut reg, pty) { fc.track_rc(env, mut reg, at, pty); dnames.push(at); dtys.push(pty) }; i = i + 1u64
     }
@@ -1575,8 +1597,7 @@ fn emit_ast_inv_expr(ast: taut_syntax.Ast, env: taut_typecheck.TypeEnv, mut reg:
             match op {
                 taut_syntax.UnOp.Not => .Some((cat3("(!(", s, "))"), taut_typecheck.TY_BOOL)),
                 taut_syntax.UnOp.Neg => {
-                    let ds: u32 = decimal53_scale_of(env, ty)
-                    let ns: str = if ds > 0u32 { cat5("taut_dec_neg(", s, ",", u64_s(ds.to_u64()), "u)") } else if is_int32_ty(env, ty) { cat3("taut_i32_neg(", s, ")") } else if is_float_ty(env, ty) { cat3("taut_f64_neg(", s, ")") } else { cat3("(-((taut_i128)(", s, ")))") }
+                    let ns: str = if is_int32_ty(env, ty) { cat3("taut_i32_neg(", s, ")") } else if is_float_ty(env, ty) { cat3("taut_f64_neg(", s, ")") } else { cat3("taut_i128_neg(", s, ")") }
                     .Some((ns, ty))
                 }
             }
@@ -1673,7 +1694,7 @@ pub fn emit_core_modules_c(asts: [taut_syntax.Ast], core_mods: [taut_interp.Core
                         .Some(si) => {
                             let st_def: taut_typecheck.DefId = env.structs[si.to_u64()].def; let st_ty: taut_typecheck.TypeId = taut_typecheck.TY_INT
                             let ki: u64 = 0u64; while ki < env.pool.kinds.len() { match env.pool.kinds[ki] { taut_typecheck.TypeKind.Struct { def: d, .. } => if d.raw == st_def.raw { st_ty = taut_typecheck.TypeId { raw: ki.to_u32() }; break }, _ => {} }; ki = ki + 1u64 }
-                            let scn: str = mangle_mod_type(mn, sn); if reg_once(mut reg, scn.clone()) { emit_struct_type(env, mut reg, scn, si.to_u64()) }
+                            let scn: str = ensure_c_type(env, mut reg, st_ty)
                             emit_inv_helper(a, env, mut reg, mn, emi, sn, sd.invariants.start, sd.invariants.len, st_ty, scn, "StructInvariant", sd.span.line, sd.span.col, mut all_diags)
                         }
                         .None => {},
