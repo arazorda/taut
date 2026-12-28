@@ -1579,10 +1579,33 @@ fn empty_mod_vrep(mod_name: view str, level: view str, z3_ver: view str) -> taut
     }
 }
 
-fn build_project_lockfile(
+fn read_lockfile_std_sha_or_default(target_path: view str, fallback_sha: view str) -> str needs { std.sys.Fs } {
+    let lock_p: str = if target_path.ends_with(".tt") {
+        "${parent_dir_of(target_path)}/taut.contracts.lock"
+    } else {
+        "${target_path}/taut.contracts.lock"
+    }
+    let exists_lock: bool = try { std.sys.Fs.exists(lock_p)? } catch { std.sys.IoError { .. } => false }
+    if !exists_lock {
+        return fallback_sha.to_owned()
+    }
+    let txt: str = try {
+        std.sys.Fs.read_text(lock_p)?
+    } catch {
+        std.Malformed { .. } => return fallback_sha.to_owned(),
+        std.sys.IoError { .. } => return fallback_sha.to_owned(),
+    }
+    match taut_verify.parse_lockfile_checked(txt) {
+        Option.Some(lf) => if lf.std_sha256.len() > 0u64 { lf.std_sha256 } else { fallback_sha.to_owned() },
+        Option.None => fallback_sha.to_owned(),
+    }
+}
+
+fn build_project_lockfile_with_std(
     rel_paths: Vec<str>,
     contents: Vec<str>,
     vrep: view taut_verify.ProjectVerifyReport,
+    std_sha256: view str,
 ) -> taut_verify.ContractLockfile {
     let (tc_res, asts, path_to_ast) = taut_typecheck.check_files_reuse_asts(rel_paths, contents)
     let mods: Vec<taut_verify.ModuleContractLock> = Vec.with_capacity(tc_res.env.modules.len())
@@ -1600,7 +1623,7 @@ fn build_project_lockfile(
         mods.push(taut_verify.build_module_lock(tc_res.env, mi, asts[ast_idx], mr))
         mi = mi + 1u64
     }
-    taut_verify.build_lockfile(move mods)
+    taut_verify.build_lockfile_with_std(move mods, std_sha256)
 }
 
 fn lock_json_escape(s: view str) -> str {
@@ -1676,12 +1699,16 @@ pub fn run_lock_cli_with_std(args: Vec<str>, std_args: view StdCliArgs) -> u8 ne
         }
         i = i + 1u64
     }
-    match resolve_active_std(std_args, true) {
-        StdResolveResult.Ok(_) => {},
+    let std_snap_opt: Option<taut_core.StdSnapshot> = match resolve_active_std(std_args, true) {
+        StdResolveResult.Ok(s) => s,
         StdResolveResult.Err(err) => {
             report_std_integrity_error(err, emit_json)?
             return 1u8
         },
+    }
+    let active_std_sha: str = match std_snap_opt {
+        Option.Some(snap) => snap.manifest_sha256.clone(),
+        Option.None => taut_core.PINNED_STD_SHA256.clone(),
     }
     if target_path.len() == 0u64 {
         if std.sys.Fs.exists("taut.toml")? {
@@ -1746,7 +1773,7 @@ pub fn run_lock_cli_with_std(args: Vec<str>, std_args: view StdCliArgs) -> u8 ne
         }
         return 1u8
     }
-    let lf: taut_verify.ContractLockfile = build_project_lockfile(loaded.rel_paths, loaded.contents, vrep)
+    let lf: taut_verify.ContractLockfile = build_project_lockfile_with_std(loaded.rel_paths, loaded.contents, vrep, active_std_sha)
     let serialized: str = taut_verify.serialize_lockfile(lf)
     let lhash: str = taut_verify.hash_lockfile(lf)
 
@@ -1836,7 +1863,9 @@ pub fn run_audit_diff_cli(
     let cur_vp_s: Vec<str> = cur_in.contents.clone()
     let cur_vrep: taut_verify.ProjectVerifyReport = taut_verify.verify_project(cur_vp_p, cur_vp_s, opts)?
 
-    let combined = taut_verify.diff_project_contracts(
+    let old_std_sha: str = read_lockfile_std_sha_or_default(diff_base, taut_core.PINNED_STD_SHA256)
+    let new_std_sha: str = read_lockfile_std_sha_or_default(root_path, taut_core.PINNED_STD_SHA256)
+    let combined = taut_verify.diff_project_contracts_with_std(
         base_in.rel_paths,
         base_in.contents,
         base_vrep,
@@ -1844,6 +1873,8 @@ pub fn run_audit_diff_cli(
         cur_in.contents,
         cur_vrep,
         opts,
+        old_std_sha,
+        new_std_sha,
     )?
     if emit_json {
         let j: str = taut_verify.dump_semantic_diff_json(combined)

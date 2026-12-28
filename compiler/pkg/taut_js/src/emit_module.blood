@@ -834,8 +834,45 @@ fn emit_module_js_opt_sm(
     opt: JsOptConfig,
     emit_sourcemap: bool,
 ) -> EmittedJsFile {
+    let empty_reach = taut_typecheck.ReachabilityResult {
+        reachable_fns: std.Set.new(),
+        reachable_lets: std.Set.new(),
+        reachable_types: std.Set.new(),
+        reachable_caps: std.Set.new(),
+        reachable_layers: std.Set.new(),
+        reachable_intrinsics: std.Set.new(),
+        reachable_mods: std.Set.new(),
+        unreached_std_let_traps: Vec.new(),
+    }
+    let empty_traps: std.Set<str> = std.Set.new()
+    emit_module_js_opt_sm_reach(
+        env, mod_idx, ast, mod_expr_types, mod_expr_hint_only, mod_expr_expected_tys,
+        mod_try_err_tys, runtime_check_specs, source_path, source_content, sim_runtime_import,
+        opt, emit_sourcemap, false, empty_reach, empty_traps,
+    )
+}
+
+fn emit_module_js_opt_sm_reach(
+    env: taut_typecheck.TypeEnv,
+    mod_idx: u64,
+    ast: taut_syntax.Ast,
+    mod_expr_types: Vec<taut_typecheck.TypeId>,
+    mod_expr_hint_only: Vec<bool>,
+    mod_expr_expected_tys: Vec<taut_typecheck.TypeId>,
+    mod_try_err_tys: Vec<taut_typecheck.TypeId>,
+    runtime_check_specs: bool,
+    source_path: view str,
+    source_content: view str,
+    sim_runtime_import: bool,
+    opt: JsOptConfig,
+    emit_sourcemap: bool,
+    prune_std: bool,
+    reach: view taut_typecheck.ReachabilityResult,
+    std_let_traps: view std.Set<str>,
+) -> EmittedJsFile {
     let m: view taut_typecheck.ModuleEnv = env.modules[mod_idx]
     let mname: str = m.name.clone()
+    let is_pruned_std_mod: bool = prune_std && taut_core.is_std_namespace(mname)
     let mprefix: str = mangle_mod_prefix(mname)
     let file_name: str = "${mname}.mjs"
     let internal_file_name: str = "_internal/${mname}.mjs"
@@ -1346,6 +1383,10 @@ fn emit_module_js_opt_sm(
     let fi: u64 = 0u64
     while fi < m.fn_ids.len() {
         let finfo: view taut_typecheck.FnInfo = env.fns[m.fn_ids[fi].to_u64()]
+        if is_pruned_std_mod && !taut_typecheck.is_fn_reachable(reach, finfo.def) {
+            fi = fi + 1u64
+            continue
+        }
         let raw_sym: str = "_fn$$${mprefix}$$${finfo.name}$$raw"
         let pub_sym: str = mangle_js_ident(finfo.name)
         match fn_decl_map.get_view(finfo.name) {
@@ -1902,6 +1943,23 @@ fn emit_module_js_opt_sm(
                             }
                             rt
                         }
+                        if is_pruned_std_mod {
+                            let l_reached: bool = false
+                            let lii_r: u64 = 0u64
+                            while lii_r < m.let_ids.len() {
+                                let linfo_r = env.lets[m.let_ids[lii_r].to_u64()]
+                                if linfo_r.name == lnm {
+                                    l_reached = taut_typecheck.is_let_reachable(reach, linfo_r.def)
+                                    break
+                                }
+                                lii_r = lii_r + 1u64
+                            }
+                            let q_let: str = "${mname}.${lnm}"
+                            if !l_reached && !std_let_traps.contains(q_let) {
+                                li = li + 1u64
+                                continue
+                            }
+                        }
                         let has_fn: bool = ty_contains_fn(env, l_info_ty)
                         if ld.is_pub {
                             internal_exports.push(lsym.clone())
@@ -1973,6 +2031,22 @@ fn emit_module_js_opt_sm(
         match ast.decls[layer_decl_idxs[lay_i]] {
             taut_syntax.TopDecl.Layer(ld) => {
                 let lname: view str = ast.idents[ld.name.to_u64()].name
+                if is_pruned_std_mod {
+                    let lay_reached: bool = false
+                    let lri: u64 = 0u64
+                    while lri < m.layer_ids.len() {
+                        let li_info = env.layers[m.layer_ids[lri].to_u64()]
+                        if li_info.name == lname {
+                            lay_reached = taut_typecheck.is_layer_reachable(reach, li_info.def)
+                            break
+                        }
+                        lri = lri + 1u64
+                    }
+                    if !lay_reached {
+                        lay_i = lay_i + 1u64
+                        continue
+                    }
+                }
                 let lsym: str = layer_fn_sym(mname, lname)
                 let lay_async: bool = false
                 let lui: u32 = 0u32
@@ -2182,6 +2256,10 @@ fn emit_module_js_opt_sm(
 
     // Assemble `_internal/<Mod>.mjs` bytes and finalize real AST-span VLQ sourcemap.
     ctx.sync_smap()
+    if ctx.uses_schema_prelude {
+        ctx.emit_str("\n")
+        ctx.emit_str(emit_schema_codec_prelude_js())
+    }
     if ctx.narrow_helpers_out.len() > 0u64 {
         ctx.emit_str("\n")
         ctx.out.push_bytes(ctx.narrow_helpers_out.view_of())
@@ -2450,6 +2528,36 @@ pub fn build_js_files_only_ex_opt_sm(
         di_idx = di_idx + 1u64
     }
     let runtime_js: std.bytes.Bytes = emit_runtime_js(runtime_check_specs)
+    // Phase 6A §2.4: Shared `TypeEnv` `DefId` reachability closure for stdlib pruning
+    // (`keep_library_pubs: true`, `include_tests` when any test/simulate exists, `include_runtime_specs`).
+    let has_any_tests: bool = false
+    let tai: u64 = 0u64
+    while tai < parsed_asts.len() && !has_any_tests {
+        let tdi: u64 = 0u64
+        while tdi < parsed_asts[tai].decls.len() {
+            match parsed_asts[tai].decls[tdi] {
+                taut_syntax.TopDecl.Test(_) | taut_syntax.TopDecl.Simulate(_) => {
+                    has_any_tests = true
+                    break
+                },
+                _ => {},
+            }
+            tdi = tdi + 1u64
+        }
+        tai = tai + 1u64
+    }
+    let reach_opts = taut_typecheck.ReachabilityOptions {
+        include_tests: has_any_tests,
+        include_runtime_specs: runtime_check_specs,
+        keep_library_pubs: true,
+    }
+    let reach: taut_typecheck.ReachabilityResult = taut_typecheck.compute_reachability(env, parsed_asts.view_of(), reach_opts)
+    let std_let_traps: std.Set<str> = std.Set.new()
+    let tr_i: u64 = 0u64
+    while tr_i < reach.unreached_std_let_traps.len() {
+        let _ = std_let_traps.insert(reach.unreached_std_let_traps[tr_i].clone())
+        tr_i = tr_i + 1u64
+    }
     let files: Vec<EmittedJsFile> = Vec.with_capacity(if filter_emit { only_emit.len() } else { env.modules.len() })
     let any_async: bool = false
     let mi: u64 = 0u64
@@ -2498,7 +2606,11 @@ pub fn build_js_files_only_ex_opt_sm(
             }
             rep_i = rep_i + 1u64
         }
-        let f: EmittedJsFile = emit_module_js_opt_sm(env, mi, parsed_asts[ast_idx], mod_etys, mod_eho, mod_eexp, mod_try_errs, runtime_check_specs, mpath, src_txt, sim_runtime_import, opt.duplicate(), emit_sourcemap)
+        let f: EmittedJsFile = emit_module_js_opt_sm_reach(
+            env, mi, parsed_asts[ast_idx], mod_etys, mod_eho, mod_eexp, mod_try_errs,
+            runtime_check_specs, mpath, src_txt, sim_runtime_import, opt.duplicate(),
+            emit_sourcemap, true, reach, std_let_traps,
+        )
         if f.needs_async_runtime { any_async = true }
         files.push(f)
         mi = mi + 1u64

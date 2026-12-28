@@ -978,6 +978,235 @@ fn check_ident_expr(
     TY_NEVER
 }
 
+fn emit_schema_eligibility_diag(
+    mut ctx: CheckCtx,
+    elig: SchemaEligibility,
+    sp: taut_syntax.NodeSpan,
+    type_label: view str,
+) -> bool {
+    match elig {
+        SchemaEligibility.Eligible => true,
+        SchemaEligibility.ForbiddenSecret(nm) => {
+            ctx.diag("SecretInSchema", sp, "Type '${type_label}' contains forbidden Secret type '${nm}' in wire schema")
+            false
+        },
+        SchemaEligibility.ForbiddenTrustedType(nm) => {
+            ctx.diag("SchemaForbiddenType", sp, "Type '${type_label}' contains forbidden trusted sink or principal type '${nm}'")
+            false
+        },
+        SchemaEligibility.ForbiddenNonWire(nm) => {
+            ctx.diag("SchemaForbiddenType", sp, "Type '${type_label}' contains forbidden non-wire type '${nm}'")
+            false
+        },
+        SchemaEligibility.OpaqueMissingDeriveSchema(nm) => {
+            ctx.diag("SchemaForbiddenType", sp, "Opaque type '${nm}' requires @derive(Schema) to expose '.schema'")
+            false
+        },
+        SchemaEligibility.MissingGenericArg(nm) => {
+            ctx.diag("InvalidSchema", sp, "Generic type '${type_label}' requires explicit schema argument for '${nm}' (use '${type_label}.schema(...)')")
+            false
+        },
+    }
+}
+
+fn resolve_schema_target_by_path(
+    mut ctx: CheckCtx,
+    q: view str,
+) -> Option<TypeId> {
+    // Never hijack a local variable field access like `order.schema`
+    if !(ctx.lookup_local(q) is Option.None) {
+        return Option.None
+    }
+    let bare: view str = if q.starts_with("Core.") { q[5u64..] } else { q }
+    if bare == "Int" { return Option.Some(TY_INT) }
+    if bare == "Int32" { return Option.Some(TY_INT32) }
+    if bare == "WrapInt32" { return Option.Some(TY_WRAP_INT32) }
+    if bare == "BigInt" { return Option.Some(TY_BIGINT) }
+    if bare == "Float64" { return Option.Some(TY_FLOAT64) }
+    if bare == "FiniteFloat" { return Option.Some(TY_FINITE_FLOAT) }
+    if bare == "Bool" { return Option.Some(TY_BOOL) }
+    if bare == "Text" { return Option.Some(TY_TEXT) }
+    if bare == "Unit" { return Option.Some(TY_UNIT) }
+    if bare == "StaticText" { return Option.Some(TY_STATIC_TEXT) }
+    if bare == "Url" { return Option.Some(ctx.env.pool.mk_opaque(ctx.env.url_def, [])) }
+    if bare == "ClassList" { return Option.Some(ctx.env.pool.mk_opaque(ctx.env.class_list_def, [])) }
+    if bare == "Secret" { return Option.Some(ctx.env.pool.mk_secret(TY_TEXT)) }
+    if bare == "Html" || bare == "ShellArg" || bare == "Sql" || bare == "AuthPrincipal" || bare == "Principal" {
+        let fdef: DefId = get_or_register_def_by_name(mut ctx.env.pool, bare)
+        return Option.Some(ctx.env.pool.mk_opaque(fdef, []))
+    }
+    let qs: Vec<str> = split_dot_segs(q)
+    let qlk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, qs)
+    if !qlk.found || qlk.is_private {
+        return Option.None
+    }
+    if qlk.kind == DECL_KIND_DOMAIN {
+        return Option.Some(ctx.env.pool.mk_domain(ctx.env.domains[qlk.idx.to_u64()].def, false))
+    }
+    if qlk.kind == DECL_KIND_STRUCT {
+        return Option.Some(ctx.env.pool.mk_struct(ctx.env.structs[qlk.idx.to_u64()].def, []))
+    }
+    if qlk.kind == DECL_KIND_ADT {
+        let a: view AdtInfo = ctx.env.adts[qlk.idx.to_u64()]
+        return Option.Some(ctx.env.pool.mk_adt(a.def, [], a.is_open))
+    }
+    if qlk.kind == DECL_KIND_OPAQUE {
+        return Option.Some(ctx.env.pool.mk_opaque(ctx.env.opaques[qlk.idx.to_u64()].def, []))
+    }
+    Option.None
+}
+
+fn check_type_schema_member(
+    mut ctx: CheckCtx,
+    q: view str,
+    mem: view str,
+    sp: taut_syntax.NodeSpan,
+) -> Option<TypeId> {
+    if mem != "schema" && mem != "config_schema" {
+        return Option.None
+    }
+    match resolve_schema_target_by_path(mut ctx, q) {
+        Option.Some(target_ty) => {
+            let mode: SchemaMode = if mem == "config_schema" {
+                SchemaMode.ConfigDecodeOnly
+            } else {
+                SchemaMode.StandardWire
+            }
+            let elig: SchemaEligibility = check_schema_eligibility_full(
+                ctx.env,
+                target_ty,
+                mode,
+                ctx.env.auth_principal_defs,
+                ctx.env.derived_schema_opaques,
+            )
+            if !emit_schema_eligibility_diag(mut ctx, elig, sp, q) {
+                return Option.Some(TY_ERROR)
+            }
+            if mode == SchemaMode.ConfigDecodeOnly {
+                Option.Some(synth_config_schema_type(mut ctx.env, target_ty))
+            } else {
+                Option.Some(synth_schema_type(mut ctx.env, target_ty))
+            }
+        },
+        Option.None => Option.None,
+    }
+}
+
+fn resolve_type_from_expr(mut ctx: CheckCtx, eid: u32) -> Option<TypeId> {
+    if eid == taut_syntax.NO_ID || eid.to_u64() >= ctx.ast.exprs.len() {
+        return Option.None
+    }
+    match ctx.ast.exprs[eid.to_u64()].kind {
+        taut_syntax.ExprKind.Paren { inner } => resolve_type_from_expr(mut ctx, inner),
+        taut_syntax.ExprKind.Var { name } => {
+            let nm: view str = ctx.ast.idents[name.to_u64()].name
+            resolve_schema_target_by_path(mut ctx, nm)
+        },
+        taut_syntax.ExprKind.PathExpr { path } => {
+            let pstr: str = taut_syntax.Ast.path_str(ctx.ast, path)
+            resolve_schema_target_by_path(mut ctx, pstr)
+        },
+        taut_syntax.ExprKind.Field { .. } => {
+            match collect_field_chain_segs(ctx.ast, eid) {
+                Option.Some(segs) => {
+                    let qb = std.bytes.Bytes.new()
+                    let qi: u64 = 0u64
+                    while qi < segs.len() {
+                        if qi > 0u64 { qb.push_byte(46u8) }
+                        qb.push_bytes(segs[qi])
+                        qi = qi + 1u64
+                    }
+                    let qstr: str = try { qb.to_str()? } catch { std.Malformed { .. } => "" }
+                    resolve_schema_target_by_path(mut ctx, qstr)
+                },
+                Option.None => Option.None,
+            }
+        },
+        taut_syntax.ExprKind.Call { callee, args, .. } => {
+            let cname: str = match ctx.ast.exprs[callee.to_u64()].kind {
+                taut_syntax.ExprKind.Var { name } => ctx.ast.idents[name.to_u64()].name.clone(),
+                taut_syntax.ExprKind.PathExpr { path } => taut_syntax.Ast.path_str(ctx.ast, path),
+                taut_syntax.ExprKind.Field { .. } => match collect_field_chain_segs(ctx.ast, callee) {
+                    Option.Some(segs) => {
+                        let qb = std.bytes.Bytes.new()
+                        let qi: u64 = 0u64
+                        while qi < segs.len() {
+                            if qi > 0u64 { qb.push_byte(46u8) }
+                            qb.push_bytes(segs[qi])
+                            qi = qi + 1u64
+                        }
+                        try { qb.to_str()? } catch { std.Malformed { .. } => "" }
+                    },
+                    Option.None => "",
+                },
+                _ => "",
+            }
+            let bare: view str = if cname.starts_with("Core.") { cname[5u64..] } else { cname }
+            if bare == "Secret" && args.len == 1u32 {
+                let a0: view taut_syntax.CallArg = ctx.ast.call_args[args.start.to_u64()]
+                return match resolve_type_from_expr(mut ctx, a0.value) {
+                    Option.Some(inner) => Option.Some(ctx.env.pool.mk_secret(inner)),
+                    Option.None => Option.None,
+                }
+            }
+            if bare == "Array" && args.len == 1u32 {
+                let a0: view taut_syntax.CallArg = ctx.ast.call_args[args.start.to_u64()]
+                return match resolve_type_from_expr(mut ctx, a0.value) {
+                    Option.Some(elem) => Option.Some(ctx.env.pool.mk_array(elem)),
+                    Option.None => Option.None,
+                }
+            }
+            if bare == "Decimal53" && args.len == 1u32 {
+                let a0: view taut_syntax.CallArg = ctx.ast.call_args[args.start.to_u64()]
+                match ctx.ast.exprs[a0.value.to_u64()].kind {
+                    taut_syntax.ExprKind.IntLit { raw } => {
+                        let big: taut_base.BigInt = parse_big_or_zero(strip_underscores(raw))
+                        let sc: i64 = try { big.to_i64_checked()? } catch { std.Overflow { .. } => -1i64 }
+                        if sc >= 1i64 && sc <= 6i64 {
+                            return Option.Some(ctx.env.pool.mk_decimal53(sc.to_u8()))
+                        }
+                    },
+                    _ => {},
+                }
+                return Option.None
+            }
+            let rargs: Vec<TypeId> = Vec.with_capacity(args.len.to_u64())
+            let ai: u32 = 0u32
+            while ai < args.len {
+                let ca: view taut_syntax.CallArg = ctx.ast.call_args[(args.start + ai).to_u64()]
+                match resolve_type_from_expr(mut ctx, ca.value) {
+                    Option.Some(t) => rargs.push(t),
+                    Option.None => return Option.None,
+                }
+                ai = ai + 1u32
+            }
+            let qs: Vec<str> = split_dot_segs(cname)
+            let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, qs)
+            if lk.found && !lk.is_private {
+                if lk.kind == DECL_KIND_STRUCT {
+                    return Option.Some(ctx.env.pool.mk_struct(ctx.env.structs[lk.idx.to_u64()].def, rargs.view_of()))
+                }
+                if lk.kind == DECL_KIND_ADT {
+                    let a: view AdtInfo = ctx.env.adts[lk.idx.to_u64()]
+                    return Option.Some(ctx.env.pool.mk_adt(a.def, rargs.view_of(), a.is_open))
+                }
+                if lk.kind == DECL_KIND_OPAQUE {
+                    return Option.Some(ctx.env.pool.mk_opaque(ctx.env.opaques[lk.idx.to_u64()].def, rargs.view_of()))
+                }
+            }
+            if bare == "Option" && rargs.len() == 1u64 {
+                let opt_def: DefId = get_or_register_def_by_name(mut ctx.env.pool, "Core.Option")
+                return Option.Some(ctx.env.pool.mk_adt(opt_def, rargs.view_of(), false))
+            }
+            if bare == "Outcome" && rargs.len() == 2u64 {
+                return Option.Some(ctx.env.pool.mk_adt(ctx.env.outcome_def, rargs.view_of(), false))
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
 fn check_path_expr(
     mut ctx: CheckCtx,
     segs: Vec<str>,
@@ -986,6 +1215,22 @@ fn check_path_expr(
 ) -> TypeId {
     if segs.len() == 1u64 {
         return check_ident_expr(mut ctx, segs[0u64], sp, expected)
+    }
+    // Phase 6A §E.3: `<Type>.schema` and `<Type>.config_schema`
+    let last_seg: view str = segs[segs.len() - 1u64]
+    if last_seg == "schema" || last_seg == "config_schema" {
+        let pb = std.bytes.Bytes.new()
+        let pi_s: u64 = 0u64
+        while pi_s + 1u64 < segs.len() {
+            if pi_s > 0u64 { pb.push_byte(46u8) }
+            pb.push_bytes(segs[pi_s])
+            pi_s = pi_s + 1u64
+        }
+        let q_sc: str = try { pb.to_str()? } catch { std.Malformed { .. } => "" }
+        match check_type_schema_member(mut ctx, q_sc, last_seg, sp) {
+            Option.Some(st) => return st,
+            Option.None => {},
+        }
     }
     // Check `Domain.min` / `Domain.max` / `Domain.zero` / `Domain.from_int` / `Domain.from_decimal`
     if segs.len() == 2u64 {
@@ -3575,6 +3820,13 @@ fn check_field_expr(
     }
     match qual_opt {
         Option.Some(q) => {
+            // Phase 6A §E.3: `<Type>.schema` and `<Type>.config_schema`
+            if fnm == "schema" || fnm == "config_schema" {
+                match check_type_schema_member(mut ctx, q, fnm, sp) {
+                    Option.Some(st) => return st,
+                    Option.None => {},
+                }
+            }
             let qs: Vec<str> = split_dot_segs(q)
             let qlk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, qs)
             if qlk.found && qlk.kind == DECL_KIND_DOMAIN {

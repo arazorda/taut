@@ -544,7 +544,8 @@ fn call_array_builtin(mut vp: ValPool, fn_name: view str, args: [ValId], in_cont
 }
 
 /// Dispatches any non-HOF built-in call (`Int`, `Int32`, `WrapInt32`, `Decimal`, `Float64`,
-/// `FiniteFloat`, `Text`, `Array`, `ArrayBuilder`, `Secret`).
+/// `FiniteFloat`, `Text`, `Array`, `ArrayBuilder`, `Secret`), routing registered intrinsics
+/// canonically through `taut_core.lookup_intrinsic`.
 pub fn call_builtin(
     mut vp: ValPool,
     ns: view str,
@@ -552,6 +553,100 @@ pub fn call_builtin(
     args: [ValId],
     in_contract: bool,
 ) -> ValId fails { InterpTrap } {
+    match taut_core.lookup_intrinsic(ns, fn_name) {
+        Option.Some(intr_id) => {
+            if intr_id == taut_core.IntrinsicId.IntDivEuclid || intr_id == taut_core.IntrinsicId.IntRemEuclid {
+                return call_int_builtin(mut vp, fn_name, args, in_contract)?
+            }
+            if intr_id == taut_core.IntrinsicId.DecimalMulInt
+                || intr_id == taut_core.IntrinsicId.DecimalMul
+                || intr_id == taut_core.IntrinsicId.DecimalDiv
+                || intr_id == taut_core.IntrinsicId.DecimalDecimalStringSchema
+            {
+                return call_decimal_builtin(mut vp, fn_name, args, in_contract)?
+            }
+            if intr_id == taut_core.IntrinsicId.TextIsEmpty
+                || intr_id == taut_core.IntrinsicId.TextUtf16Len
+                || intr_id == taut_core.IntrinsicId.TextUtf8ByteLen
+                || intr_id == taut_core.IntrinsicId.TextScalarCount
+                || intr_id == taut_core.IntrinsicId.TextCompareScalar
+                || intr_id == taut_core.IntrinsicId.TextCompareUtf16
+            {
+                return call_text_builtin(mut vp, fn_name, args)?
+            }
+            if intr_id == taut_core.IntrinsicId.ArrayLen
+                || intr_id == taut_core.IntrinsicId.ArrayGet
+                || intr_id == taut_core.IntrinsicId.ArraySet
+                || intr_id == taut_core.IntrinsicId.ArrayPush
+                || intr_id == taut_core.IntrinsicId.ArrayConcat
+                || intr_id == taut_core.IntrinsicId.ArraySlice
+                || intr_id == taut_core.IntrinsicId.ArrayContains
+            {
+                return call_array_builtin(mut vp, fn_name, args, in_contract)?
+            }
+            if intr_id == taut_core.IntrinsicId.ArrayBuilderPush {
+                expect_arity(args, 2u64, "ArrayBuilder.push")?
+                let bidx: u32 = match vp.vals[args[0].raw.to_u64()] {
+                    Value.ArrayBuilder { builder_idx } => builder_idx,
+                    _ => fail InterpTrap.new(TrapKind.TypeError, "Expected ArrayBuilder"),
+                }
+                if vp.builders[bidx.to_u64()].closed {
+                    fail InterpTrap.new(TrapKind.BuilderClosed, "Cannot push to closed ArrayBuilder")
+                }
+                if vp.builders[bidx.to_u64()].elems.len() >= taut_base.ARRAY_MAX_LEN {
+                    fail InterpTrap.new(TrapKind.ArrayLengthOverflow, "ArrayBuilder exceeds ARRAY_MAX_LEN")
+                }
+                vp.builders[bidx.to_u64()].elems.push(args[1])
+                return V_UNIT
+            }
+            if intr_id == taut_core.IntrinsicId.ArrayBuilderLen {
+                expect_arity(args, 1u64, "ArrayBuilder.len")?
+                let bidx: u32 = match vp.vals[args[0].raw.to_u64()] {
+                    Value.ArrayBuilder { builder_idx } => builder_idx,
+                    _ => fail InterpTrap.new(TrapKind.TypeError, "Expected ArrayBuilder"),
+                }
+                if vp.builders[bidx.to_u64()].closed {
+                    fail InterpTrap.new(TrapKind.BuilderClosed, "Cannot read length of closed ArrayBuilder")
+                }
+                let n: i64 = vp.builders[bidx.to_u64()].elems.len().to_i64()
+                return if in_contract { vp.mk_math_int(taut_base.BigInt.from_i64(n)) } else { vp.mk_int(n) }
+            }
+            if intr_id == taut_core.IntrinsicId.Float64TotalCmp {
+                expect_arity(args, 2u64, "Float64.total_cmp")?
+                let a = expect_f64(vp, args[0])?
+                let b = expect_f64(vp, args[1])?
+                return vp.mk_int(float64_total_cmp(a, b).to_i64())
+            }
+            if intr_id == taut_core.IntrinsicId.SecretWrap {
+                expect_arity(args, 1u64, "Secret.wrap")?
+                return vp.mk_secret(args[0])
+            }
+            if intr_id == taut_core.IntrinsicId.SecretExpose {
+                expect_arity(args, 1u64, "Secret.expose")?
+                match vp.vals[args[0].raw.to_u64()] {
+                    Value.Secret { inner } => return inner,
+                    _ => fail InterpTrap.new(TrapKind.TypeError, "Secret.expose expects Secret"),
+                }
+            }
+            if intr_id == taut_core.IntrinsicId.HtmlTrusted
+                || intr_id == taut_core.IntrinsicId.ShellArg
+                || intr_id == taut_core.IntrinsicId.UrlParseLiteral
+                || intr_id == taut_core.IntrinsicId.ClassListOf
+            {
+                expect_arity(args, 1u64, "${ns}.${fn_name}")?
+                return args[0]
+            }
+            if intr_id == taut_core.IntrinsicId.DebugShow {
+                expect_arity(args, 1u64, "Debug.show")?
+                return vp.mk_text(format_debug_val(vp, args[0]))
+            }
+            if intr_id == taut_core.IntrinsicId.JsonDecodeString {
+                expect_arity(args, 2u64, "Json.decode_string")?
+                fail InterpTrap.new(TrapKind.TypeError, "Json.decode_string requires JS schema runtime")
+            }
+        },
+        Option.None => {},
+    }
     if ns == "Int" { return call_int_builtin(mut vp, fn_name, args, in_contract)? }
     if ns == "WrapInt32" { return call_wrap32_builtin(mut vp, fn_name, args)? }
     if ns == "Decimal" || ns == "Decimal53" || ns == "DecimalBig" {
@@ -559,45 +654,10 @@ pub fn call_builtin(
     }
     if ns == "Text" { return call_text_builtin(mut vp, fn_name, args)? }
     if ns == "Array" { return call_array_builtin(mut vp, fn_name, args, in_contract)? }
-    if ns == "ArrayBuilder" && fn_name == "push" {
-        expect_arity(args, 2u64, "ArrayBuilder.push")?
-        let bidx: u32 = match vp.vals[args[0].raw.to_u64()] {
-            Value.ArrayBuilder { builder_idx } => builder_idx,
-            _ => fail InterpTrap.new(TrapKind.TypeError, "Expected ArrayBuilder"),
-        }
-        if vp.builders[bidx.to_u64()].closed {
-            fail InterpTrap.new(TrapKind.BuilderClosed, "Cannot push to closed ArrayBuilder")
-        }
-        if vp.builders[bidx.to_u64()].elems.len() >= taut_base.ARRAY_MAX_LEN {
-            fail InterpTrap.new(TrapKind.ArrayLengthOverflow, "ArrayBuilder exceeds ARRAY_MAX_LEN")
-        }
-        vp.builders[bidx.to_u64()].elems.push(args[1])
-        return V_UNIT
-    }
-    if ns == "ArrayBuilder" && fn_name == "len" {
-        expect_arity(args, 1u64, "ArrayBuilder.len")?
-        let bidx: u32 = match vp.vals[args[0].raw.to_u64()] {
-            Value.ArrayBuilder { builder_idx } => builder_idx,
-            _ => fail InterpTrap.new(TrapKind.TypeError, "Expected ArrayBuilder"),
-        }
-        if vp.builders[bidx.to_u64()].closed {
-            fail InterpTrap.new(TrapKind.BuilderClosed, "Cannot read length of closed ArrayBuilder")
-        }
-        let n: i64 = vp.builders[bidx.to_u64()].elems.len().to_i64()
-        return if in_contract { vp.mk_math_int(taut_base.BigInt.from_i64(n)) } else { vp.mk_int(n) }
-    }
-    if ns == "Float64" {
-        if fn_name == "total_cmp" {
-            expect_arity(args, 2u64, "Float64.total_cmp")?
-            let a = expect_f64(vp, args[0])?
-            let b = expect_f64(vp, args[1])?
-            return vp.mk_int(float64_total_cmp(a, b).to_i64())
-        }
-        if fn_name == "is_nan" {
-            expect_arity(args, 1u64, "Float64.is_nan")?
-            let a = expect_f64(vp, args[0])?
-            return vp.mk_bool(a != a)
-        }
+    if ns == "Float64" && fn_name == "is_nan" {
+        expect_arity(args, 1u64, "Float64.is_nan")?
+        let a = expect_f64(vp, args[0])?
+        return vp.mk_bool(a != a)
     }
     if ns == "FiniteFloat" {
         if fn_name == "from_float64" {
@@ -608,35 +668,6 @@ pub fn call_builtin(
             }
             return vp.mk_finite_f64(a)
         }
-    }
-    if ns == "Secret" {
-        if fn_name == "wrap" {
-            expect_arity(args, 1u64, "Secret.wrap")?
-            return vp.mk_secret(args[0])
-        }
-        if fn_name == "expose" {
-            expect_arity(args, 1u64, "Secret.expose")?
-            match vp.vals[args[0].raw.to_u64()] {
-                Value.Secret { inner } => return inner,
-                _ => fail InterpTrap.new(TrapKind.TypeError, "Secret.expose expects Secret"),
-            }
-        }
-    }
-    if (ns == "Html" && fn_name == "trusted")
-        || (ns == "Shell" && fn_name == "arg")
-        || (ns == "Url" && fn_name == "parse_literal")
-        || (ns == "ClassList" && fn_name == "of")
-    {
-        expect_arity(args, 1u64, "${ns}.${fn_name}")?
-        return args[0]
-    }
-    if ns == "Debug" && fn_name == "show" {
-        expect_arity(args, 1u64, "Debug.show")?
-        return vp.mk_text(format_debug_val(vp, args[0]))
-    }
-    if ns == "Json" && fn_name == "decode_string" {
-        expect_arity(args, 2u64, "Json.decode_string")?
-        fail InterpTrap.new(TrapKind.TypeError, "Json.decode_string requires JS schema runtime")
     }
     if ns == "Int32" {
         if fn_name == "from_int" {

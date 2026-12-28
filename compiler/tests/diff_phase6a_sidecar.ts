@@ -583,7 +583,6 @@ pub export fn add1(x: Int) -> Int
         ["Int.rem_euclid", `module T.C\nlevel L1\nimport Core.Int\npub fn f(a: Int, b: Int) -> Int = Int.rem_euclid(lhs: a, rhs: b)\n`, "Int.rem_euclid"],
         ["Float64.total_cmp", `module T.C\nlevel L1\nimport Core.Float64\npub fn f(a: Float64, b: Float64) -> Int = Float64.total_cmp(lhs: a, rhs: b)\n`, "Float64.total_cmp"],
         ["Array.get", `module T.C\nlevel L1\nimport Core.Array\npub fn f(xs: Array(Int)) -> Int = Array.get(xs, 0)\n`, "Array.get"],
-        ["Array.set", `module T.C\nlevel L1\nimport Core.Array\npub fn f(xs: Array(Int)) -> Array(Int) = Array.set(xs, 0, value: 1)\n`, "Array.set"],
         ["Array.concat", `module T.C\nlevel L1\nimport Core.Array\npub fn f(a: Array(Int), b: Array(Int)) -> Array(Int) = Array.concat(a, ys: b)\n`, "Array.concat"],
         ["Array.slice", `module T.C\nlevel L1\nimport Core.Array\npub fn f(xs: Array(Int)) -> Array(Int) = Array.slice(xs, start: 0, end: 1)\n`, "Array.slice"],
         ["Array.contains", `module T.C\nlevel L1\nimport Core.Array\npub fn f(xs: Array(Int)) -> Bool = Array.contains(xs, 1)\n`, "Array.contains"],

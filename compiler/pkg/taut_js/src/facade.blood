@@ -872,7 +872,7 @@ fn fg_emit_ingress_call(
         taut_typecheck.TypeKind.Int32 => "_inInt32(${raw_js}, -2147483648, 2147483647, \"Int32\", ${secret_js})",
         taut_typecheck.TypeKind.WrapInt32 => "_inInt32(${raw_js}, -2147483648, 2147483647, \"WrapInt32\", ${secret_js})",
         taut_typecheck.TypeKind.BigInt => "_inBigInt(${raw_js}, null, null, \"BigInt\", ${budget_js}, ${secret_js})",
-        taut_typecheck.TypeKind.Float64 => "_inFloat(${raw_js}, false, ${secret_js})",
+        taut_typecheck.TypeKind.Float64 => if fg.json_mode { "_inFloat(${raw_js}, true, ${secret_js})" } else { "_inFloat(${raw_js}, false, ${secret_js})" },
         taut_typecheck.TypeKind.FiniteFloat => "_inFloat(${raw_js}, true, ${secret_js})",
         taut_typecheck.TypeKind.Bool => "_inBool(${raw_js}, ${secret_js})",
         taut_typecheck.TypeKind.Text => "_inText(${raw_js}, ${budget_js}, ${secret_js})",
@@ -921,6 +921,9 @@ fn fg_emit_ingress_call(
             }
         }
         taut_typecheck.TypeKind.Opaque { def, .. } => {
+            if taut_typecheck.is_config_schema_ty(env, ty) {
+                return "((_cs) => (_cs !== null && typeof _cs === \"object\" && Object.isFrozen(_cs) && Object.hasOwn(_cs, \"_mode\") && _cs._mode === \"config_decode\" && typeof _cs._decode === \"function\" && typeof _cs._tautSchema === \"string\") ? _cs : _bfType(\"ConfigSchema\", ${secret_js}))(${raw_js})"
+            }
             if def.raw == env.url_def.raw {
                 fg.uses_ui_runtime = true
                 return "((_u) => { const _s = (_u && typeof _u === \"object\" && _u._u === 1 && typeof _u.value === \"string\") ? _u.value : typeof _u === \"string\" ? _u : null; if (_s === null || /^(javascript|vbscript):|^data:(?!image\\/(png|jpe?g|gif|webp);base64,)/.test(_s.replace(/[\\0-\\x20\\x7f]+/g, \"\").toLowerCase())) return _bfType(\"Url\", ${secret_js}); return _ui_urlVal(_s); })(${raw_js})"
@@ -992,7 +995,7 @@ fn fg_emit_ingress_call(
         }
         taut_typecheck.TypeKind.Schema { inner, .. } => {
             let (exp_tag, exp_scale) = fg_schema_expected(env, fg.pool, inner)
-            "_inSchema(${raw_js}, ${exp_tag}, ${exp_scale}, ${secret_js})"
+            "((_rs) => { if (_rs !== null && typeof _rs === \"object\" && Object.isFrozen(_rs) && Object.hasOwn(_rs, \"_mode\") && _rs._mode === \"wire\" && typeof _rs._decode === \"function\" && typeof _rs._tautSchema === \"string\") { const _et = ${exp_tag}; if (_et === null || _rs._tautSchema === _et || _rs._tautSchema.endsWith(\".\" + _et) || _rs._tautSchema.startsWith(_et + \"(\") || _rs._tautSchema.includes(\".\" + _et + \"(\") || (_et === \"Tuple\" && _rs._tautSchema.startsWith(\"(\")) || (_et === \"Record\" && _rs._tautSchema.startsWith(\"{\"))) return _rs; return _bfType(\"Schema(\" + _et + \")\", ${secret_js}); } return _inSchema(_rs, ${exp_tag}, ${exp_scale}, ${secret_js}); })(${raw_js})"
         }
         _ => "_bfType(\"Unsupported\", ${secret_js})",
     }
@@ -1382,6 +1385,26 @@ fn ensure_adt_ingress(
         fg.ingress_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
         return fn_nm
     }
+    // Phase 6A §E.3: In JSON mode, `Option(T)` uses JSON `null` / bare `T` when `!option_inner_can_be_null(T)`.
+    if fg.json_mode && arg_tys.len() == 1u64 {
+        let is_opt_adt: bool = match fg.pool.kind(ty) {
+            taut_typecheck.TypeKind.Adt { def: od, args: oa, .. } => taut_typecheck.is_option_adt(env, od, oa),
+            _ => false,
+        }
+        if is_opt_adt && !taut_typecheck.option_inner_can_be_null(env, arg_tys[0]) {
+            let none_sym: str = if a.mod_idx == fg.mod_idx { "_V$$${mp}$$${a.name}$$None" } else { "_M$$${mp}._V$$${mp}$$${a.name}$$None" }
+            let some_cls: str = if a.mod_idx == fg.mod_idx { "_A$$${mp}$$${a.name}$$Some" } else { "_M$$${mp}._A$$${mp}$$${a.name}$$Some" }
+            let inner_vt: taut_typecheck.TypeId = arg_tys[0]
+            let cs = fg_emit_ingress_call(mut fg, env, inner_vt, "raw", "d + 1", "b", "secret")
+            let gd = fg_ingress_fail_guard(env, fg.pool, inner_vt, "_dv")
+            b.push_str("  if (raw === null) return ${none_sym};\n")
+            b.push_str("  const _dv = ${cs};\n")
+            b.push_str("  if (${gd}) return _dv;\n")
+            b.push_str("  return new ${some_cls}(_dv);\n}\n")
+            fg.ingress_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+            return fn_nm
+        }
+    }
     b.push_str("  if (raw === null || typeof raw !== \"object\") return _bfType(${fg_json_str(a.name)}, secret);\n")
     b.push_str("  const _pr = Object.getPrototypeOf(raw);\n")
     b.push_str("  if (_pr !== Object.prototype && _pr !== null) return _bfType(${fg_json_str(a.name)}, secret);\n")
@@ -1626,6 +1649,9 @@ fn fg_emit_egress_call(
             }
         }
         taut_typecheck.TypeKind.Opaque { def, .. } => {
+            if taut_typecheck.is_config_schema_ty(env, ty) {
+                return val_js.to_owned()
+            }
             if def.raw == env.url_def.raw {
                 fg.uses_ui_runtime = true
                 return "((_u) => _u && typeof _u === \"object\" && _u._u === 1 ? _u : _ui_urlVal(String(_u ?? \"\")))(${val_js})"
@@ -1700,7 +1726,7 @@ fn fg_emit_egress_call(
                 val_js.to_owned()
             }
         }
-        taut_typecheck.TypeKind.Schema { .. } => "_outSchema(${val_js})",
+        taut_typecheck.TypeKind.Schema { .. } => "((_sv) => (_sv !== null && typeof _sv === \"object\" && Object.isFrozen(_sv) && _sv._mode === \"wire\" && typeof _sv._decode === \"function\") ? _sv : _outSchema(_sv))(${val_js})",
         _ => val_js.to_owned(),
     }
 }

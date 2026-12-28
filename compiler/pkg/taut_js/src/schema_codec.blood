@@ -1890,6 +1890,70 @@ fn emit_schema_descriptor_impl(
     }
 }
 
+/// Emits module-embedded helper functions (without repeating the shared schema prelude)
+/// and the frozen descriptor expression for `ty` in `mode`, referencing module-scoped
+/// `_checkDom$$...` / `_checkOpaque$$...` / `_checkStruct$$...` validators directly.
+pub fn emit_schema_descriptor_inline_helpers(
+    env: taut_typecheck.TypeEnv,
+    mod_name: view str,
+    ty: taut_typecheck.TypeId,
+    mode: taut_typecheck.SchemaMode,
+    helper_ns: view str,
+) -> (str, str) {
+    let mode_s: str = if mode == taut_typecheck.SchemaMode.ConfigDecodeOnly { "config_decode" } else { "wire" }
+    let tag: str = sc_schema_tag(env, env.pool, ty)
+    let gen: SchemaCodecGen = SchemaCodecGen.new(env, mod_name, helper_ns, mode)
+    gen.emit_inline_checks = false
+
+    let root_is_sec: bool = gen.pool.kind(ty) is taut_typecheck.TypeKind.Secret { .. }
+    let root_red: view str = if root_is_sec { "true" } else { "false" }
+    let root_nullable: bool = taut_typecheck.option_inner_can_be_null(env, ty)
+    let dec_call = sc_emit_decode_call(mut gen, env, ty, "raw", "0", "_b", "_p", root_red, "_errs")
+
+    let desc = std.bytes.Bytes.new()
+    desc.push_str("Object.freeze({\n")
+    desc.push_str("  _tautSchema: ${fg_json_str(tag)},\n")
+    desc.push_str("  _mode: ${fg_json_str(mode_s)},\n")
+    if root_nullable {
+        desc.push_str("  _nullable: true,\n")
+    }
+    desc.push_str("  _decode(raw, budget, path) {\n")
+    desc.push_str("    const _b = _scMkBudget(budget);\n")
+    desc.push_str("    const _p = _scMkPath(path);\n")
+    desc.push_str("    const _errs = [];\n")
+    desc.push_str("    let _v = undefined;\n")
+    desc.push_str("    try {\n")
+    desc.push_str("      _v = ${dec_call};\n")
+    desc.push_str("    } catch {\n")
+    desc.push_str("      _scPushErr(_errs, \"Taut.Boundary.TypeMismatch\", \"Hostile or unreadable input value\", _p, ${root_red});\n")
+    desc.push_str("      return _scFail(_errs);\n")
+    desc.push_str("    }\n")
+    desc.push_str("    return _errs.length > 0 ? _scFail(_errs) : _scOk(_v);\n")
+    desc.push_str("  },\n")
+    if mode == taut_typecheck.SchemaMode.StandardWire {
+        let enc_call = sc_emit_encode_call(mut gen, env, ty, "val", "_p")
+        desc.push_str("  _encode(val, path) {\n")
+        desc.push_str("    const _p = _scMkPath(path);\n")
+        desc.push_str("    return ${enc_call};\n")
+        desc.push_str("  },\n")
+    } else {
+        desc.push_str("  _encode(_val, path) {\n")
+        desc.push_str("    throw _scEncFail(\"ConfigSchemaEncodeForbidden\", \"ConfigSchema is decode-only; encoding is forbidden\", path);\n")
+        desc.push_str("  },\n")
+    }
+    desc.push_str("})")
+    let desc_js = try { std.bytes.Bytes.into_str(move desc)? } catch { _ => "" }
+
+    let hb = std.bytes.Bytes.new()
+    let hi: u64 = 0u64
+    while hi < gen.helper_fns.len() {
+        hb.push_str(gen.helper_fns[hi])
+        hi = hi + 1u64
+    }
+    let helpers_js = try { std.bytes.Bytes.into_str(move hb)? } catch { _ => "" }
+    (helpers_js, desc_js)
+}
+
 /// Emits a self-contained frozen JS schema descriptor for `ty` in `mode` (`StandardWire` or `ConfigDecodeOnly`).
 /// Fails closed if `taut_typecheck.check_schema_eligibility(env, ty, mode)` rejects `ty`.
 pub fn emit_schema_descriptor(
