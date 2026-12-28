@@ -301,8 +301,16 @@ pub export fn decode_box(s: Schema(Box(Array(Int)), Text, Text), raw: Text) -> B
           `module T.C1\nlevel L1\nrealm server\npub fn pretty(x: a) -> Text where a: Debug = Debug.show(x)\npub fn token() -> Secret(Text) = Secret.wrap("canary")\npub export fn f() -> Text = pretty(x: { toJSON: token })\n`,
         ],
         [
+          "where a: Debug rejects toJSON fn even without Debug.show",
+          `module T.C1a\nlevel L1\nrealm server\npub fn id_dbg(x: a) -> a where a: Debug = x\npub fn token() -> Secret(Text) = Secret.wrap("canary")\npub fn f() -> Int = { let _ = id_dbg(x: { toJSON: token })\n 0 }\n`,
+        ],
+        [
           "Secret via generic where a: Debug",
-          `module T.C1b\nlevel L1\nrealm server\npub fn pretty(x: a) -> Text where a: Debug = Debug.show(x)\npub export fn f() -> Text = pretty(x: Secret.wrap("canary"))\n`,
+          `module T.C1b\nlevel L1\nrealm server\npub fn id_dbg(x: a) -> a where a: Debug = x\npub fn f() -> Int = { let _ = id_dbg(x: Secret.wrap("canary"))\n 0 }\n`,
+        ],
+        [
+          "generic Debug.show(x: a) where a: Debug rejected cleanly (no raw JS encoding leak)",
+          `module T.GenDbg\nlevel L1\nrealm server\npub fn show_any(x: a) -> Text where a: Debug = Debug.show(x)\n`,
         ],
         [
           "Debug.show on Fn",
@@ -354,6 +362,14 @@ pub struct PairThen {
   a: Decimal53(2),
   then: Int,
 }
+
+pub struct NonAlpha {
+  z: Int,
+  a: Text,
+}
+
+pub type Ev =
+  | Made { z: Int, a: Text }
 
 pub error E =
   | Boom
@@ -415,9 +431,8 @@ pub export fn dbg_rec() -> Text = Debug.show({ b: 2, then: 1 })
 pub export fn dbg_tuple() -> Text = Debug.show((1, 1.25d))
 pub export fn dbg_enum() -> Text = Debug.show(Color.Red)
 pub export fn dbg_adt() -> Text = Debug.show(Maybe.Some(1.25d))
-
-pub fn show_generic(x: a) -> Text where a: Debug = Debug.show(x)
-pub export fn dbg_gen_rec() -> Text = show_generic(x: { a: 1, then: 2 })
+pub export fn dbg_nonalpha_struct() -> Text = Debug.show(NonAlpha { z: 1, a: "hi" })
+pub export fn dbg_nonalpha_adt_rec() -> Text = Debug.show(Ev.Made { z: 1, a: "hi" })
 `,
       );
       const b = runBin(bin, ["build", "--js", "--no-cache", proj, "--out", out]);
@@ -463,7 +478,8 @@ pub export fn dbg_gen_rec() -> Text = show_generic(x: { a: 1, then: 2 })
         ["dbg_tuple", [], [], "(1,1.25)"],
         ["dbg_enum", [], [], "Red"],
         ["dbg_adt", [], [], "Some(1.25)"],
-        ["dbg_gen_rec", [], [], "{a:1,then:2}"],
+        ["dbg_nonalpha_struct", [], [], 'NonAlpha{a:"hi",z:1}'],
+        ["dbg_nonalpha_adt_rec", [], [], 'Made{a:"hi",z:1}'],
       ];
       for (const [fnName, jsArgs, interpArgs, expected] of dbgCases) {
         const jsRes = (mod[fnName] as (...a: unknown[]) => { ok: boolean; value: string })(...jsArgs);
