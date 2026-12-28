@@ -1202,6 +1202,177 @@ pub fn bad() -> Int = {
 `,
           "ProvideOutsideLayer",
         ],
+        [
+          "C2: RegionEscape via nominal struct Box { f: fn() -> Text uses { Db } } returned from with_scoped_layer",
+          `module Neg.C2BoxRet
+level L1
+realm server
+pub cap Db in realm server {
+  pub fn query() -> Text
+}
+pub layer LiveDb(scope: Scope(r)) provides { Db } = provide {
+  Db: {
+    query: fn() => "ok",
+  },
+}
+pub struct Box {
+  f: fn() -> Text uses { Db },
+}
+fn mk() -> Box uses { Db } = Box { f: fn() => Db.query() }
+pub fn bad() -> Box = {
+  with_scoped_layer(LiveDb, fn() => mk())
+}
+`,
+          "RegionEscape",
+        ],
+        [
+          "C2: RegionEscape via ADT payload Hold { f: fn() -> Text uses { Db } } returned from with_scoped_layer",
+          `module Neg.C2AdtRet
+level L1
+realm server
+pub cap Db in realm server {
+  pub fn query() -> Text
+}
+pub layer LiveDb(scope: Scope(r)) provides { Db } = provide {
+  Db: {
+    query: fn() => "ok",
+  },
+}
+pub type Holder =
+  | Hold { f: fn() -> Text uses { Db } }
+  | Empty
+fn mk() -> Holder uses { Db } = Holder.Hold { f: fn() => Db.query() }
+pub fn bad() -> Holder = {
+  with_scoped_layer(LiveDb, fn() => mk())
+}
+`,
+          "RegionEscape",
+        ],
+        [
+          "C2: RegionEscape via opaque wrapping Box returned from with_scoped_layer",
+          `module Neg.C2OpaqueRet
+level L1
+realm server
+pub cap Db in realm server {
+  pub fn query() -> Text
+}
+pub layer LiveDb(scope: Scope(r)) provides { Db } = provide {
+  Db: {
+    query: fn() => "ok",
+  },
+}
+pub struct Box {
+  f: fn() -> Text uses { Db },
+}
+opaque type OBox = Box
+fn mk() -> OBox uses { Db } = OBox(Box { f: fn() => Db.query() })
+pub fn bad() -> OBox = {
+  with_scoped_layer(LiveDb, fn() => mk())
+}
+`,
+          "RegionEscape",
+        ],
+        [
+          "C2: RegionEscape via Ref.set(outer, mk()) with nominal Box",
+          `module Neg.C2RefSet
+level L1
+realm server
+pub cap Db in realm server {
+  pub fn query() -> Text
+}
+pub layer LiveDb(scope: Scope(r)) provides { Db } = provide {
+  Db: {
+    query: fn() => "ok",
+  },
+}
+pub struct Box {
+  f: fn() -> Text uses { Db },
+}
+fn mk() -> Box uses { Db } = Box { f: fn() => Db.query() }
+pub fn bad() -> Int = {
+  let outer: Ref(Box) = Ref.new(Box { f: fn() => "init" })
+  let _ = with_scoped_layer(LiveDb, fn() => {
+    Ref.set(outer, mk())
+    1
+  })
+  0
+}
+`,
+          "RegionEscape",
+        ],
+        [
+          "C2: RegionEscape via Scope.spawn capturing local Box = mk()",
+          `module Neg.C2SpawnBox
+level L1
+realm server
+pub cap Db in realm server {
+  pub fn query() -> Text
+}
+pub layer LiveDb(scope: Scope(r)) provides { Db } = provide {
+  Db: {
+    query: fn() => "ok",
+  },
+}
+pub struct Box {
+  f: fn() -> Text uses { Db },
+}
+fn mk() -> Box uses { Db } = Box { f: fn() => Db.query() }
+pub fn bad() -> Int uses { Async } = {
+  with_scope(fn(outer_s) => {
+    with_scoped_layer(LiveDb, fn() => {
+      let b = mk()
+      let t = Scope.spawn(outer_s, fn() => {
+        let _ = b
+        1
+      })
+      t.await
+    })
+  }).await
+}
+`,
+          "RegionEscape",
+        ],
+        [
+          "C3: RegionEscape when cap op returns scope from scoped layer (Mk.sc() -> Scope)",
+          `module Neg.C3CapOpScope
+level L1
+realm server
+pub cap Mk in realm server {
+  pub fn sc() -> Scope
+}
+pub layer LiveMk(scope: Scope(r)) provides { Mk } = provide {
+  Mk: {
+    sc: fn() => scope,
+  },
+}
+pub fn bad() -> Scope = {
+  with_scoped_layer(LiveMk, fn() => Mk.sc())
+}
+`,
+          "RegionEscape",
+        ],
+        [
+          "C3: RegionEscape when cap op returns closure capturing scope from scoped layer",
+          `module Neg.C3CapOpClosure
+level L1
+realm server
+pub cap Mk in realm server {
+  pub fn mk_cb() -> fn() -> Int
+}
+pub layer LiveMk(scope: Scope(r)) provides { Mk } = provide {
+  Mk: {
+    mk_cb: fn() => fn() => {
+      Scope.on_exit(scope, fn() => ())
+      1
+    },
+  },
+}
+pub fn bad() -> fn() -> Int = {
+  with_scoped_layer(LiveMk, fn() => Mk.mk_cb())
+}
+`,
+          "RegionEscape",
+        ],
       ];
 
       for (const [label, src, wantCode] of negatives) {
@@ -1211,7 +1382,291 @@ pub fn bad() -> Int = {
           `§5 negative '${label}' expected ${wantCode}, got ${JSON.stringify(res)}`,
         );
       }
-      console.log(`  [§5] ${negatives.length} compile-time negative soundness tests (${engine}): OK`);
+
+      // C3 positive control: scoped layer op using `scope` internally and returning plain `Int` MUST PASS!
+      const c3Pos = typecheckStdin(
+        bin,
+        `module Pos.C3ScopedInternal
+level L1
+realm server
+pub cap Worker in realm server {
+  pub fn run() -> Int uses { Async }
+}
+pub layer LiveWorker(scope: Scope(r)) provides { Worker } uses { Async } = provide {
+  Worker: {
+    run: fn() => {
+      let t = Scope.spawn(scope, fn() => 42)
+      t.await
+    },
+  },
+}
+pub fn ok() -> Int uses { Async } = with_scoped_layer(LiveWorker, fn() => Worker.run().await)
+`,
+      );
+      check(c3Pos.ok, `§5 C3 positive control must pass: ${JSON.stringify(c3Pos)}`);
+
+      // C4: Capability forgery by bare-name matching MUST be rejected in with_layer, Layer.compose, and nested with_layer!
+      const c4BaseFiles = (projDir: string): void => {
+        writeProjFile(
+          projDir,
+          "src/M/A.tt",
+          `module M.A
+level L1
+realm server
+pub cap Store in realm server {
+  pub fn get() -> Int
+}
+pub layer LA provides { Store } = provide {
+  Store: {
+    get: fn() => 1,
+  },
+}
+`,
+        );
+        writeProjFile(
+          projDir,
+          "src/M/B.tt",
+          `module M.B
+level L1
+realm server
+pub cap Store in realm server {
+  pub fn get() -> Int
+}
+pub layer LB provides { Store } = provide {
+  Store: {
+    get: fn() => 2,
+  },
+}
+`,
+        );
+        writeProjFile(
+          projDir,
+          "src/M/C.tt",
+          `module M.C
+level L1
+realm server
+pub cap Store in realm server {
+  pub fn get() -> Int
+}
+pub cap Other in realm server {
+  pub fn val() -> Int
+}
+pub fn need() -> Int uses { Store } = Store.get()
+pub layer LStoreC provides { Store } = provide {
+  Store: {
+    get: fn() => 3,
+  },
+}
+pub layer LC provides { Other } uses { Store } = {
+  let x = Store.get()
+  provide {
+    Other: {
+      val: fn() => x,
+    },
+  }
+}
+`,
+        );
+      };
+
+      // C4.1: Direct with_layer(M.A.LA, fn() => M.C.need()) MUST fail with MissingCapability
+      {
+        const p = mkTmp("taut_p6a_c4_wl_");
+        c4BaseFiles(p);
+        writeProjFile(
+          p,
+          "src/M/Main.tt",
+          `module M.Main
+level L1
+realm server
+import M.A
+import M.C
+pub fn bad() -> Int uses {} = with_layer(M.A.LA, fn() => M.C.need())
+`,
+        );
+        const r = typecheckProj(bin, p);
+        check(
+          !r.ok && r.diagnostics.some((d) => d.code === "MissingCapability"),
+          `§5 C4.1 M.A.LA MUST NOT discharge M.C.Store in with_layer: ${JSON.stringify(r)}`,
+        );
+      }
+
+      // C4.2: Layer.compose(base: M.A.LA, over: M.C.LC) MUST NOT discharge M.C.Store
+      {
+        const p = mkTmp("taut_p6a_c4_compose_");
+        c4BaseFiles(p);
+        writeProjFile(
+          p,
+          "src/M/Main.tt",
+          `module M.Main
+level L1
+realm server
+import M.A
+import M.C
+pub layer BadComposed provides { M.A.Store, M.C.Other } = Layer.compose(base: M.A.LA, over: M.C.LC)
+`,
+        );
+        const r = typecheckProj(bin, p);
+        check(
+          !r.ok && r.diagnostics.some((d) => d.code === "MissingCapability"),
+          `§5 C4.2 Layer.compose(M.A.LA, M.C.LC) MUST NOT discharge M.C.Store: ${JSON.stringify(r)}`,
+        );
+      }
+
+      // C4.3: Nested with_layer(M.A.LA, fn() => with_layer(M.B.LB, fn() => M.C.need())) MUST fail with MissingCapability
+      {
+        const p = mkTmp("taut_p6a_c4_nested_");
+        c4BaseFiles(p);
+        writeProjFile(
+          p,
+          "src/M/Main.tt",
+          `module M.Main
+level L1
+realm server
+import M.A
+import M.B
+import M.C
+pub fn bad() -> Int uses {} = {
+  with_layer(M.A.LA, fn() => {
+    with_layer(M.B.LB, fn() => M.C.need())
+  })
+}
+`,
+        );
+        const r = typecheckProj(bin, p);
+        check(
+          !r.ok && r.diagnostics.some((d) => d.code === "MissingCapability"),
+          `§5 C4.3 nested with_layer(M.A.LA, M.B.LB) MUST NOT discharge M.C.Store: ${JSON.stringify(r)}`,
+        );
+      }
+
+      // C4.4: First-class function value pass with_layer(M.A.LA, M.C.need) MUST fail
+      {
+        const p = mkTmp("taut_p6a_c4_fnval_");
+        c4BaseFiles(p);
+        writeProjFile(
+          p,
+          "src/M/Main.tt",
+          `module M.Main
+level L1
+realm server
+import M.A
+import M.C
+pub fn bad() -> Int uses {} = with_layer(M.A.LA, M.C.need)
+`,
+        );
+        const r = typecheckProj(bin, p);
+        check(!r.ok, `§5 C4.4 with_layer(M.A.LA, M.C.need) MUST fail: ${JSON.stringify(r)}`);
+      }
+
+      // C4.5: Layer alias forgery (`pub layer FakeC provides { Store } = M.A.LA` inside M.C) MUST fail
+      {
+        const p = mkTmp("taut_p6a_c4_alias_");
+        c4BaseFiles(p);
+        writeProjFile(
+          p,
+          "src/M/Forge.tt",
+          `module M.Forge
+level L1
+realm server
+import M.A
+pub cap Store in realm server {
+  pub fn get() -> Int
+}
+pub layer FakeStore provides { Store } = M.A.LA
+`,
+        );
+        const r = typecheckProj(bin, p);
+        check(
+          !r.ok && r.diagnostics.some((d) => d.code === "MissingLayerBinding"),
+          `§5 C4.5 layer alias M.A.LA MUST NOT satisfy local Store: ${JSON.stringify(r)}`,
+        );
+      }
+
+      // C4.6: Cross-module C2 Box + Fn escape from with_scoped_layer MUST fail with RegionEscape
+      {
+        const p = mkTmp("taut_p6a_c2_xmod_");
+        writeProjFile(
+          p,
+          "src/M/DbMod.tt",
+          `module M.DbMod
+level L1
+realm server
+pub cap Db in realm server {
+  pub fn query() -> Text
+}
+pub layer LiveDb(scope: Scope(r)) provides { Db } = provide {
+  Db: {
+    query: fn() => "ok",
+  },
+}
+pub struct Box {
+  f: fn() -> Text uses { Db },
+}
+pub fn mk_box() -> Box uses { Db } = Box { f: fn() => Db.query() }
+pub fn mk_fn() -> fn() -> Text uses { Db } = fn() => Db.query()
+`,
+        );
+        writeProjFile(
+          p,
+          "src/M/UseBox.tt",
+          `module M.UseBox
+level L1
+realm server
+import M.DbMod
+pub fn bad_box() -> M.DbMod.Box = with_scoped_layer(M.DbMod.LiveDb, fn() => M.DbMod.mk_box())
+`,
+        );
+        const r1 = typecheckProj(bin, p);
+        check(
+          !r1.ok && r1.diagnostics.some((d) => d.code === "RegionEscape"),
+          `§5 C2 cross-mod Box escape MUST fail with RegionEscape: ${JSON.stringify(r1)}`,
+        );
+
+        const p2 = mkTmp("taut_p6a_c2_xmod_fn_");
+        writeProjFile(
+          p2,
+          "src/M/DbMod.tt",
+          readFileSync(join(p, "src/M/DbMod.tt"), "utf8"),
+        );
+        writeProjFile(
+          p2,
+          "src/M/UseFn.tt",
+          `module M.UseFn
+level L1
+realm server
+import M.DbMod
+pub fn bad_fn() -> fn() -> Text uses { M.DbMod.Db } = with_scoped_layer(M.DbMod.LiveDb, fn() => M.DbMod.mk_fn())
+`,
+        );
+        const r2 = typecheckProj(bin, p2);
+        check(
+          !r2.ok && r2.diagnostics.some((d) => d.code === "RegionEscape"),
+          `§5 C2 cross-mod Fn escape MUST fail with RegionEscape: ${JSON.stringify(r2)}`,
+        );
+      }
+
+      // C4.7: Positive control: matching canonical M.C.LStoreC discharges M.C.Store in with_layer & Layer.compose
+      {
+        const p = mkTmp("taut_p6a_c4_ok_");
+        c4BaseFiles(p);
+        writeProjFile(
+          p,
+          "src/M/Main.tt",
+          `module M.Main
+level L1
+realm server
+import M.A
+import M.C
+pub layer GoodComposed provides { M.C.Store, M.C.Other } = Layer.compose(base: M.C.LStoreC, over: M.C.LC)
+pub fn ok() -> Int uses {} = with_layer(GoodComposed, fn() => M.C.need() + M.C.Other.val())
+`,
+        );
+        const r = typecheckProj(bin, p);
+        check(r.ok, `§5 C4.7 matching canonical layer must pass: ${JSON.stringify(r)}`);
+      }
+
+      console.log(`  [§5] ${negatives.length} compile-time negative soundness tests + C3/C4 matrix (${engine}): OK`);
     }
 
     // -------------------------------------------------------------------------
@@ -1249,8 +1704,15 @@ pub fn pure_add(x: Int) -> Int
       const lkGen = runBin(bin, ["lock", baseProj, "--out", lockPath]);
       check(lkGen.status === 0, `§6 tautc lock failed: ${lkGen.stdout}\n${lkGen.stderr}`);
       const lkJson = JSON.parse(readFileSync(lockPath, "utf8")) as {
+        std_sha256?: string;
         modules: Record<string, { caps?: Array<{ name: string; realmMask: number; ops: unknown[] }>; layers?: Array<{ name: string; bodyHash: string; uses: string[] }> }>;
       };
+      const specRes = runBin(bin, ["spec", "--json"]);
+      const specSha = (JSON.parse(specRes.stdout.trim()) as { std_sha256: string }).std_sha256;
+      check(
+        typeof lkJson.std_sha256 === "string" && lkJson.std_sha256.length === 64 && lkJson.std_sha256 === specSha,
+        `§6 M1 lockfile must pin std_sha256 (${specSha}), got ${JSON.stringify(lkJson.std_sha256)}`,
+      );
       const mLock = lkJson.modules["App.Svc"];
       check(mLock?.caps?.length === 1 && mLock.caps[0].name === "Clock" && mLock.caps[0].realmMask === 4 && mLock.caps[0].ops.length === 1,
         `§6 lockfile missing cap metadata: ${JSON.stringify(mLock)}`);
@@ -1260,6 +1722,16 @@ pub fn pure_add(x: Int) -> Int
       // `tautc lock --check` round-trip succeeds!
       const lkChk = runBin(bin, ["lock", "--check", baseProj, "--out", lockPath]);
       check(lkChk.status === 0, `§6 tautc lock --check failed: ${lkChk.stdout}\n${lkChk.stderr}`);
+
+      // M1: Tampering `std_sha256` in `taut.contracts.lock` MUST fail `tautc lock --check`!
+      const tamperedLockPath = join(baseProj, "taut.contracts.tampered.lock");
+      writeFileSync(
+        tamperedLockPath,
+        readFileSync(lockPath, "utf8").replace(specSha, "0".repeat(64)),
+        "utf8",
+      );
+      const lkTamper = runBin(bin, ["lock", "--check", baseProj, "--out", tamperedLockPath]);
+      check(lkTamper.status !== 0, `§6 M1 tampered std_sha256 lockfile MUST fail lock --check: ${lkTamper.stdout}`);
 
       // Diff 1: Identical project -> AUTO-APPROVED
       const sameProj = mkTmp("taut_p6a_lock_same_");

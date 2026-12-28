@@ -120,6 +120,7 @@ pub struct CheckCtx {
     pub active_lam_cap_regions: RegionSetId,
     pub in_layer_body: bool,
     pub cur_layer_uses: Vec<str>,
+    pub cur_layer_scope_reg: u32,
     pub in_cap_op_impl: bool,
     pub cur_cap_op_name: str,
     pub current_uses_row: str,
@@ -277,24 +278,54 @@ pub fn split_dot_path(s: view str) -> Vec<str> {
     segs
 }
 
-pub fn CheckCtx.resolve_cap_qname(ctx: CheckCtx, cap_name: view str, from_mod_idx: u32) -> str {
+pub fn resolve_cap_qname_env(env: TypeEnv, cap_name: view str, from_mod_idx: u32) -> str {
     let segs: Vec<str> = split_dot_path(cap_name)
     if segs.len() == 1u64 && is_mandatory_effect_marker(cap_name) {
         return cap_name.to_owned()
     }
     if segs.len() > 0u64 {
-        let lk: SymbolLookup = resolve_symbol_path(ctx.env, from_mod_idx, segs)
+        let lk: SymbolLookup = resolve_symbol_path(env, from_mod_idx, segs)
         if lk.found && !lk.is_private && lk.kind == DECL_KIND_CAP {
-            return ctx.env.cap_qname(lk.idx)
+            return env.cap_qname(lk.idx)
+        }
+        // Handle already-canonical `"Full.Mod.Path.Cap"` even when `from_mod_idx` does not directly import `Full.Mod.Path`.
+        if segs.len() >= 2u64 {
+            let prefix_len: u64 = segs.len() - 1u64
+            let pb = std.bytes.Bytes.new()
+            let i: u64 = 0u64
+            while i < prefix_len {
+                if i > 0u64 { pb.push_byte(46u8) }
+                pb.push_bytes(segs[i])
+                i = i + 1u64
+            }
+            let pref: str = try { pb.to_str()? } catch { std.Malformed { .. } => "" }
+            match env.mod_name_to_idx.get_view(pref) {
+                Option.Some(tidx) => {
+                    let m: view ModuleEnv = env.modules[tidx.to_u64()]
+                    match m.name_to_kind.get_view(segs[prefix_len]) {
+                        Option.Some(k) => {
+                            if k.to_owned() == DECL_KIND_CAP {
+                                match m.name_to_idx.get_view(segs[prefix_len]) {
+                                    Option.Some(cidx) => return env.cap_qname(cidx.to_owned()),
+                                    Option.None => {},
+                                }
+                            }
+                        },
+                        Option.None => {},
+                    }
+                },
+                Option.None => {},
+            }
         }
     }
     cap_name.to_owned()
 }
 
+pub fn CheckCtx.resolve_cap_qname(ctx: CheckCtx, cap_name: view str, from_mod_idx: u32) -> str {
+    resolve_cap_qname_env(ctx.env, cap_name, from_mod_idx)
+}
+
 pub fn CheckCtx.has_capability_from(ctx: CheckCtx, cap_name: view str, from_mod_idx: u32) -> bool {
-    if ctx.has_capability(cap_name) {
-        return true
-    }
     let want_q: str = ctx.resolve_cap_qname(cap_name, from_mod_idx)
     let i: u64 = 0u64
     while i < ctx.current_uses.len() {
@@ -348,14 +379,6 @@ pub fn CheckCtx.record_cap_region_use(mut ctx: CheckCtx, cap_name: view str, fro
         Option.Some(rv) => {
             let rs: RegionSetId = region_set_from_single(mut ctx.env.pool, rv.to_owned())
             ctx.active_lam_cap_regions = ctx.env.pool.union_regions(ctx.active_lam_cap_regions, rs)
-            return
-        },
-        Option.None => {},
-    }
-    match ctx.cap_region_map.get_view_str(cap_name) {
-        Option.Some(rv) => {
-            let rs: RegionSetId = region_set_from_single(mut ctx.env.pool, rv.to_owned())
-            ctx.active_lam_cap_regions = ctx.env.pool.union_regions(ctx.active_lam_cap_regions, rs)
         },
         Option.None => {},
     }
@@ -375,15 +398,7 @@ pub fn CheckCtx.cap_regions_for_uses(mut ctx: CheckCtx, uses_names: [str], from_
                 let rs: RegionSetId = region_set_from_single(mut ctx.env.pool, rv.to_owned())
                 acc = ctx.env.pool.union_regions(acc, rs)
             },
-            Option.None => {
-                match ctx.cap_region_map.get_view_str(u) {
-                    Option.Some(rv2) => {
-                        let rs2: RegionSetId = region_set_from_single(mut ctx.env.pool, rv2.to_owned())
-                        acc = ctx.env.pool.union_regions(acc, rs2)
-                    },
-                    Option.None => {},
-                }
-            },
+            Option.None => {},
         }
         i = i + 1u64
     }
@@ -416,85 +431,304 @@ pub fn CheckCtx.region_set_has_scoped_cap_inner(ctx: CheckCtx, inner: RegionSetI
     ctx.region_set_has_scoped_cap_gt(inner, outer_slice[0u64])
 }
 
-/// Collects any scoped capability regions referenced by `Fn.uses` anywhere inside `ty`
-/// (ensures first-class `fn() -> T uses { Db }` values returned from helpers like `make_reader()`
-/// are also statically tainted with `Db`'s bound region per `SPEC_V3_4_DRAFT.md` §A.3.5).
+/// Collects any scoped capability regions referenced by `Fn.uses` anywhere inside `ty`,
+/// recursively walking nominal `Struct`/`Adt`/`Opaque`/`Error` fields and variant payloads
+/// (cycle-safe with `seen_defs` + canonical hash-consing + generic substitution) so first-class
+/// closures wrapped in nominal types (`struct Box { f: fn() -> Text uses { Db } }`, ADTs, opaques)
+/// are statically tainted with `Db`'s bound region per `SPEC_V3_4_DRAFT.md` §A.3.5.
 pub fn CheckCtx.collect_fn_uses_cap_regions(mut ctx: CheckCtx, ty: TypeId) -> RegionSetId {
+    ctx.collect_fn_uses_cap_regions_from(ty, ctx.mod_idx)
+}
+
+pub fn CheckCtx.collect_fn_uses_cap_regions_from(mut ctx: CheckCtx, ty: TypeId, from_mod_idx: u32) -> RegionSetId {
     if ctx.cap_region_map.len() == 0u64 || ty.raw == NO_TYPE {
         return RegionSetId { raw: 0u32 }
     }
-    let seen: std.Set<u32> = std.Set.new()
-    collect_fn_uses_cap_regions_rec(mut ctx, ty, mut seen)
+    let seen_cids: std.Set<u32> = std.Set.new()
+    let seen_defs: std.Set<u64> = std.Set.new()
+    let cids: std.Map<u32, u32> = std.Map.new()
+    let cint: std.Map<str, u32> = std.Map.new()
+    collect_fn_uses_cap_regions_rec(mut ctx, ty, from_mod_idx, mut seen_cids, mut seen_defs, mut cids, mut cint, 0u32)
 }
 
-fn collect_fn_uses_cap_regions_rec(mut ctx: CheckCtx, ty: TypeId, mut seen: std.Set<u32>) -> RegionSetId {
-    if ty.raw == NO_TYPE || seen.contains(ty.raw) {
+fn collect_fn_uses_cap_regions_rec(
+    mut ctx: CheckCtx,
+    ty: TypeId,
+    resolve_mod_idx: u32,
+    mut seen_cids: std.Set<u32>,
+    mut seen_defs: std.Set<u64>,
+    mut cids: std.Map<u32, u32>,
+    mut cint: std.Map<str, u32>,
+    depth: u32,
+) -> RegionSetId {
+    if ty.raw == NO_TYPE {
         return RegionSetId { raw: 0u32 }
     }
-    let _ = seen.insert(ty.raw)
+    let cid: u32 = canon_id_with_uses(ctx.env.pool, ty, mut cids, mut cint)
+    if seen_cids.contains(cid) {
+        return RegionSetId { raw: 0u32 }
+    }
+    let _ = seen_cids.insert(cid)
     match ctx.env.pool.kind(ty) {
         TypeKind.Fn { params, ret, uses, .. } => {
             let acc: RegionSetId = RegionSetId { raw: 0u32 }
             let ui: u32 = 0u32
             while ui < uses.len {
                 let u: str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(uses, ui) }).to_owned()
-                let q: str = ctx.resolve_cap_qname(u, ctx.mod_idx)
+                let q: str = ctx.resolve_cap_qname(u, resolve_mod_idx)
                 match ctx.cap_region_map.get_view_str(q) {
                     Option.Some(rv) => {
                         let rs = region_set_from_single(mut ctx.env.pool, rv.to_owned())
                         acc = ctx.env.pool.union_regions(acc, rs)
                     },
-                    Option.None => {
-                        match ctx.cap_region_map.get_view_str(u) {
-                            Option.Some(rv2) => {
-                                let rs2 = region_set_from_single(mut ctx.env.pool, rv2.to_owned())
-                                acc = ctx.env.pool.union_regions(acc, rs2)
-                            },
-                            Option.None => {},
-                        }
-                    },
+                    Option.None => {},
                 }
                 ui = ui + 1u32
             }
             let pi: u32 = 0u32
             while pi < params.len {
-                let sub = collect_fn_uses_cap_regions_rec(mut ctx, ctx.env.pool.id_at(params, pi), mut seen)
+                let pty = ctx.env.pool.id_at(params, pi)
+                let sub = collect_fn_uses_cap_regions_rec(mut ctx, pty, resolve_mod_idx, mut seen_cids, mut seen_defs, mut cids, mut cint, depth)
                 acc = ctx.env.pool.union_regions(acc, sub)
                 pi = pi + 1u32
             }
-            let rsub = collect_fn_uses_cap_regions_rec(mut ctx, ret, mut seen)
+            let rsub = collect_fn_uses_cap_regions_rec(mut ctx, ret, resolve_mod_idx, mut seen_cids, mut seen_defs, mut cids, mut cint, depth)
             ctx.env.pool.union_regions(acc, rsub)
         },
         TypeKind.Tuple { elems } => {
             let acc: RegionSetId = RegionSetId { raw: 0u32 }
             let i: u32 = 0u32
             while i < elems.len {
-                let sub = collect_fn_uses_cap_regions_rec(mut ctx, ctx.env.pool.id_at(elems, i), mut seen)
+                let ety = ctx.env.pool.id_at(elems, i)
+                let sub = collect_fn_uses_cap_regions_rec(mut ctx, ety, resolve_mod_idx, mut seen_cids, mut seen_defs, mut cids, mut cint, depth)
                 acc = ctx.env.pool.union_regions(acc, sub)
                 i = i + 1u32
             }
             acc
         },
         TypeKind.Array { elem } | TypeKind.Ref { elem } | TypeKind.Task { elem, .. } | TypeKind.ArrayBuilder { elem, .. } => {
-            collect_fn_uses_cap_regions_rec(mut ctx, elem, mut seen)
+            collect_fn_uses_cap_regions_rec(mut ctx, elem, resolve_mod_idx, mut seen_cids, mut seen_defs, mut cids, mut cint, depth)
+        },
+        TypeKind.Secret { inner } | TypeKind.Schema { inner, .. } => {
+            collect_fn_uses_cap_regions_rec(mut ctx, inner, resolve_mod_idx, mut seen_cids, mut seen_defs, mut cids, mut cint, depth)
+        },
+        TypeKind.View { msg, .. } => {
+            collect_fn_uses_cap_regions_rec(mut ctx, msg, resolve_mod_idx, mut seen_cids, mut seen_defs, mut cids, mut cint, depth)
         },
         TypeKind.Record { fields } => {
             let acc: RegionSetId = RegionSetId { raw: 0u32 }
             let i: u32 = 0u32
             while i < fields.len {
-                let sub = collect_fn_uses_cap_regions_rec(mut ctx, ctx.env.pool.field_at(fields, i).ty, mut seen)
+                let fty = ctx.env.pool.field_at(fields, i).ty
+                let sub = collect_fn_uses_cap_regions_rec(mut ctx, fty, resolve_mod_idx, mut seen_cids, mut seen_defs, mut cids, mut cint, depth)
                 acc = ctx.env.pool.union_regions(acc, sub)
                 i = i + 1u32
             }
             acc
         },
-        TypeKind.Struct { args, .. } | TypeKind.Adt { args, .. } | TypeKind.Opaque { args, .. } => {
+        TypeKind.ErrorSet { errs } => {
+            let acc: RegionSetId = RegionSetId { raw: 0u32 }
+            let i: u32 = 0u32
+            while i < errs.len {
+                let ety = ctx.env.pool.id_at(errs, i)
+                let sub = collect_fn_uses_cap_regions_rec(mut ctx, ety, resolve_mod_idx, mut seen_cids, mut seen_defs, mut cids, mut cint, depth)
+                acc = ctx.env.pool.union_regions(acc, sub)
+                i = i + 1u32
+            }
+            acc
+        },
+        TypeKind.Error { def } => {
+            let dk: u64 = (3u64 << 32u64) | def.raw.to_u64()
+            if seen_defs.contains(dk) {
+                return RegionSetId { raw: 0u32 }
+            }
+            let _ = seen_defs.insert(dk)
+            let decl_mod: u32 = match ctx.env.error_by_def.get_view(def.raw) {
+                Option.Some(eidx) => ctx.env.errors[eidx.to_u64()].mod_idx,
+                Option.None => resolve_mod_idx,
+            }
+            let payload_tys: Vec<TypeId> = Vec.new()
+            match ctx.env.payloads.error_payloads.get_view(def.raw) {
+                Option.Some(ps) => {
+                    let j: u64 = 0u64
+                    while j < ps.len() { payload_tys.push(ps[j]); j = j + 1u64 }
+                },
+                Option.None => {},
+            }
+            let acc: RegionSetId = RegionSetId { raw: 0u32 }
+            let k: u64 = 0u64
+            while k < payload_tys.len() {
+                let sub = collect_fn_uses_cap_regions_rec(mut ctx, payload_tys[k], decl_mod, mut seen_cids, mut seen_defs, mut cids, mut cint, depth)
+                acc = ctx.env.pool.union_regions(acc, sub)
+                k = k + 1u64
+            }
+            acc
+        },
+        TypeKind.Struct { def, args } => {
             let acc: RegionSetId = RegionSetId { raw: 0u32 }
             let i: u32 = 0u32
             while i < args.len {
-                let sub = collect_fn_uses_cap_regions_rec(mut ctx, ctx.env.pool.id_at(args, i), mut seen)
+                let aty = ctx.env.pool.id_at(args, i)
+                let sub = collect_fn_uses_cap_regions_rec(mut ctx, aty, resolve_mod_idx, mut seen_cids, mut seen_defs, mut cids, mut cint, depth)
                 acc = ctx.env.pool.union_regions(acc, sub)
                 i = i + 1u32
+            }
+            if args.len > 0u32 {
+                if depth > 16u32 { return acc }
+            } else {
+                let dk: u64 = (1u64 << 32u64) | def.raw.to_u64()
+                if seen_defs.contains(dk) { return acc }
+                let _ = seen_defs.insert(dk)
+            }
+            let nd: u32 = if args.len > 0u32 { depth + 1u32 } else { depth }
+            let decl_mod: u32 = match ctx.env.struct_by_def.get_view(def.raw) {
+                Option.Some(sidx) => ctx.env.structs[sidx.to_u64()].mod_idx,
+                Option.None => resolve_mod_idx,
+            }
+            let subst: SubstMap = SubstMap.new()
+            let has_subst: bool = false
+            if args.len > 0u32 {
+                match ctx.env.payloads.struct_param_ids.get_view(def.raw) {
+                    Option.Some(pids) => {
+                        let pi: u32 = 0u32
+                        while pi < args.len && pi.to_u64() < pids.len() {
+                            subst.set(pids[pi.to_u64()], ctx.env.pool.id_at(args, pi))
+                            has_subst = true
+                            pi = pi + 1u32
+                        }
+                    },
+                    Option.None => {},
+                }
+            }
+            let field_tys: Vec<TypeId> = Vec.new()
+            match ctx.env.payloads.struct_fields.get_view(def.raw) {
+                Option.Some(fs) => {
+                    let j: u64 = 0u64
+                    while j < fs.len() { field_tys.push(fs[j]); j = j + 1u64 }
+                },
+                Option.None => {},
+            }
+            let fi: u64 = 0u64
+            while fi < field_tys.len() {
+                let ft: TypeId = if has_subst {
+                    substitute_ty(mut ctx.env.pool, field_tys[fi], subst)
+                } else {
+                    field_tys[fi]
+                }
+                let sub = collect_fn_uses_cap_regions_rec(mut ctx, ft, decl_mod, mut seen_cids, mut seen_defs, mut cids, mut cint, nd)
+                acc = ctx.env.pool.union_regions(acc, sub)
+                fi = fi + 1u64
+            }
+            acc
+        },
+        TypeKind.Adt { def, args, .. } => {
+            let acc: RegionSetId = RegionSetId { raw: 0u32 }
+            let i: u32 = 0u32
+            while i < args.len {
+                let aty = ctx.env.pool.id_at(args, i)
+                let sub = collect_fn_uses_cap_regions_rec(mut ctx, aty, resolve_mod_idx, mut seen_cids, mut seen_defs, mut cids, mut cint, depth)
+                acc = ctx.env.pool.union_regions(acc, sub)
+                i = i + 1u32
+            }
+            if args.len > 0u32 {
+                if depth > 16u32 { return acc }
+            } else {
+                let dk: u64 = (2u64 << 32u64) | def.raw.to_u64()
+                if seen_defs.contains(dk) { return acc }
+                let _ = seen_defs.insert(dk)
+            }
+            let nd: u32 = if args.len > 0u32 { depth + 1u32 } else { depth }
+            let decl_mod: u32 = match ctx.env.adt_by_def.get_view(def.raw) {
+                Option.Some(aidx) => ctx.env.adts[aidx.to_u64()].mod_idx,
+                Option.None => resolve_mod_idx,
+            }
+            let subst: SubstMap = SubstMap.new()
+            let has_subst: bool = false
+            if args.len > 0u32 {
+                match ctx.env.payloads.adt_param_ids.get_view(def.raw) {
+                    Option.Some(pids) => {
+                        let pi: u32 = 0u32
+                        while pi < args.len && pi.to_u64() < pids.len() {
+                            subst.set(pids[pi.to_u64()], ctx.env.pool.id_at(args, pi))
+                            has_subst = true
+                            pi = pi + 1u32
+                        }
+                    },
+                    Option.None => {},
+                }
+            }
+            let payload_tys: Vec<TypeId> = Vec.new()
+            match ctx.env.payloads.adt_payloads.get_view(def.raw) {
+                Option.Some(ps) => {
+                    let j: u64 = 0u64
+                    while j < ps.len() { payload_tys.push(ps[j]); j = j + 1u64 }
+                },
+                Option.None => {},
+            }
+            let pi2: u64 = 0u64
+            while pi2 < payload_tys.len() {
+                let pt: TypeId = if has_subst {
+                    substitute_ty(mut ctx.env.pool, payload_tys[pi2], subst)
+                } else {
+                    payload_tys[pi2]
+                }
+                let sub = collect_fn_uses_cap_regions_rec(mut ctx, pt, decl_mod, mut seen_cids, mut seen_defs, mut cids, mut cint, nd)
+                acc = ctx.env.pool.union_regions(acc, sub)
+                pi2 = pi2 + 1u64
+            }
+            acc
+        },
+        TypeKind.Opaque { def, args } => {
+            let acc: RegionSetId = RegionSetId { raw: 0u32 }
+            let i: u32 = 0u32
+            while i < args.len {
+                let aty = ctx.env.pool.id_at(args, i)
+                let sub = collect_fn_uses_cap_regions_rec(mut ctx, aty, resolve_mod_idx, mut seen_cids, mut seen_defs, mut cids, mut cint, depth)
+                acc = ctx.env.pool.union_regions(acc, sub)
+                i = i + 1u32
+            }
+            if args.len > 0u32 {
+                if depth > 16u32 { return acc }
+            } else {
+                let dk: u64 = (4u64 << 32u64) | def.raw.to_u64()
+                if seen_defs.contains(dk) { return acc }
+                let _ = seen_defs.insert(dk)
+            }
+            let nd: u32 = if args.len > 0u32 { depth + 1u32 } else { depth }
+            let decl_mod: u32 = match ctx.env.opaque_by_def.get_view(def.raw) {
+                Option.Some(oidx) => ctx.env.opaques[oidx.to_u64()].mod_idx,
+                Option.None => resolve_mod_idx,
+            }
+            let subst: SubstMap = SubstMap.new()
+            let has_subst: bool = false
+            if args.len > 0u32 {
+                match ctx.env.payloads.opaque_param_ids.get_view(def.raw) {
+                    Option.Some(pids) => {
+                        let pi: u32 = 0u32
+                        while pi < args.len && pi.to_u64() < pids.len() {
+                            subst.set(pids[pi.to_u64()], ctx.env.pool.id_at(args, pi))
+                            has_subst = true
+                            pi = pi + 1u32
+                        }
+                    },
+                    Option.None => {},
+                }
+            }
+            let base_opt: Option<TypeId> = match ctx.env.payloads.opaque_bases.get_view(def.raw) {
+                Option.Some(b) => Option.Some(b.to_owned()),
+                Option.None => Option.None,
+            }
+            match base_opt {
+                Option.Some(base_ty) => {
+                    let bt: TypeId = if has_subst {
+                        substitute_ty(mut ctx.env.pool, base_ty, subst)
+                    } else {
+                        base_ty
+                    }
+                    let sub = collect_fn_uses_cap_regions_rec(mut ctx, bt, decl_mod, mut seen_cids, mut seen_defs, mut cids, mut cint, nd)
+                    acc = ctx.env.pool.union_regions(acc, sub)
+                },
+                Option.None => {},
             }
             acc
         },
@@ -574,6 +808,10 @@ fn collect_rigid_var_ids_rec(pool: TypePool, ty: TypeId, mut out: std.Set<u32>, 
 /// Checks whether a syntactic `TypeNode` maps to a nominal `Outcome` or `ArrayBuilder` helper
 /// for building `fn` types in `check_call` / `check_expr`.
 pub fn make_fn_type_from_info(mut env: TypeEnv, info: FnInfo) -> TypeId {
+    make_fn_type_from_info_in(mut env, info, info.mod_idx)
+}
+
+pub fn make_fn_type_from_info_in(mut env: TypeEnv, info: FnInfo, cur_mod_idx: u32) -> TypeId {
     let fails_ids: Vec<TypeId> = Vec.new()
     let uses_ids: Vec<u32> = Vec.new()
     let fi: u64 = 0u64
@@ -583,7 +821,12 @@ pub fn make_fn_type_from_info(mut env: TypeEnv, info: FnInfo) -> TypeId {
     }
     let ui: u64 = 0u64
     while ui < info.uses_names.len() {
-        let sym: taut_base.Sym = env.interner.intern(info.uses_names[ui])
+        let u_eff: str = if info.mod_idx != cur_mod_idx {
+            resolve_cap_qname_env(env, info.uses_names[ui], info.mod_idx)
+        } else {
+            info.uses_names[ui].clone()
+        }
+        let sym: taut_base.Sym = env.interner.intern(u_eff)
         uses_ids.push(sym.raw)
         ui = ui + 1u64
     }
@@ -2072,6 +2315,7 @@ pub fn check_files_reuse_asts(
             active_lam_cap_regions: RegionSetId { raw: 0u32 },
             in_layer_body: false,
             cur_layer_uses: Vec.new(),
+            cur_layer_scope_reg: 0u32,
             in_cap_op_impl: false,
             cur_cap_op_name: "",
             current_uses_row: "",
@@ -2500,6 +2744,7 @@ fn check_layer_decl(mut ctx: CheckCtx, ld: taut_syntax.LayerDecl) {
     let plui: u64 = 0u64
     while plui < ctx.cur_layer_uses.len() { prev_luses.push(ctx.cur_layer_uses[plui].clone()); plui = plui + 1u64 }
     let prev_sc_reg: u32 = ctx.current_scope_reg
+    let prev_layer_sc_reg: u32 = ctx.cur_layer_scope_reg
 
     let luses_copy: Vec<str> = Vec.with_capacity(layer_uses.len())
     let lci: u64 = 0u64
@@ -2510,11 +2755,13 @@ fn check_layer_decl(mut ctx: CheckCtx, ld: taut_syntax.LayerDecl) {
     ctx.current_fails_defs = layer_fdefs
     ctx.in_layer_body = true
     ctx.cur_layer_uses = luses_copy
+    ctx.cur_layer_scope_reg = 0u32
 
     if ld.has_scope_param && ld.scope_param_name != taut_syntax.NO_ID {
         ctx.push_scope()
         let sc_reg: u32 = ctx.alloc_region()
         ctx.current_scope_reg = sc_reg
+        ctx.cur_layer_scope_reg = sc_reg
         let sc_ty: TypeId = ctx.env.pool.mk_scope(sc_reg)
         let sc_nm: view str = ctx.ast.idents[ld.scope_param_name.to_u64()].name
         ctx.bind_local(sc_nm, sc_ty, ctx.ast.idents[ld.scope_param_name.to_u64()].span)
@@ -2555,7 +2802,7 @@ fn check_layer_decl(mut ctx: CheckCtx, ld: taut_syntax.LayerDecl) {
                     let has_p: bool = false
                     let j: u64 = 0u64
                     while j < lmeta.provides_qnames.len() {
-                        if lmeta.provides_qnames[j] == pq || lmeta.provides_raw[j] == pn { has_p = true; break }
+                        if lmeta.provides_qnames[j] == pq { has_p = true; break }
                         j = j + 1u64
                     }
                     if !has_p {
@@ -2568,15 +2815,13 @@ fn check_layer_decl(mut ctx: CheckCtx, ld: taut_syntax.LayerDecl) {
                 match ctx.env.pool.kind(bty) {
                     TypeKind.Record { fields } => {
                         let bound_rec_q: std.Set<str> = std.Set.new()
-                        let bound_rec_raw: std.Set<str> = std.Set.new()
                         let fi_r: u32 = 0u32
                         while fi_r < fields.len {
                             let fnm_r: str = ctx.env.interner.resolve(ctx.env.pool.field_at(fields, fi_r).name).to_owned()
                             let fnm_q: str = ctx.resolve_cap_qname(fnm_r, ctx.mod_idx)
-                            if !prov_set.contains(fnm_r.clone()) && !prov_qset.contains(fnm_q.clone()) {
+                            if !prov_qset.contains(fnm_q.clone()) {
                                 ctx.diag("InvalidLayerBinding", ld.span, "Layer binding '${fnm_r}' is not listed in 'provides'")
                             }
-                            let _ = bound_rec_raw.insert(fnm_r)
                             let _ = bound_rec_q.insert(fnm_q)
                             fi_r = fi_r + 1u32
                         }
@@ -2585,7 +2830,7 @@ fn check_layer_decl(mut ctx: CheckCtx, ld: taut_syntax.LayerDecl) {
                                 Option.Some(qv) => qv.to_owned(),
                                 Option.None => pn.clone(),
                             }
-                            if !bound_rec_raw.contains(pn.clone()) && !bound_rec_q.contains(pq) {
+                            if !bound_rec_q.contains(pq) {
                                 ctx.diag("MissingLayerBinding", ld.span, "Layer missing binding for provided capability '${pn}'")
                             }
                         }
@@ -2605,13 +2850,12 @@ fn check_layer_decl(mut ctx: CheckCtx, ld: taut_syntax.LayerDecl) {
             let lb: view taut_syntax.LayerBinding = ctx.ast.layer_bindings[(ld.bindings.start + bi).to_u64()]
             let cname: str = ctx.ast.idents[lb.cap.to_u64()].name.clone()
             let cqname: str = ctx.resolve_cap_qname(cname, ctx.mod_idx)
-            if bound_set.contains(cname.clone()) || bound_set.contains(cqname.clone()) {
+            if bound_set.contains(cqname.clone()) {
                 ctx.diag("DuplicateCapability", lb.span, "Duplicate binding for capability '${cname}' in layer")
             } else {
-                let _ = bound_set.insert(cname.clone())
                 let _ = bound_set.insert(cqname.clone())
             }
-            if !prov_set.contains(cname.clone()) && !prov_qset.contains(cqname.clone()) {
+            if !prov_qset.contains(cqname.clone()) {
                 ctx.diag("InvalidLayerBinding", lb.span, "Layer binding '${cname}' is not listed in 'provides'")
             }
             let csegs: Vec<str> = split_dot_path(cname)
@@ -2628,7 +2872,7 @@ fn check_layer_decl(mut ctx: CheckCtx, ld: taut_syntax.LayerDecl) {
                 Option.Some(qv) => qv.to_owned(),
                 Option.None => pn.clone(),
             }
-            if !bound_set.contains(pn.clone()) && !bound_set.contains(pq) {
+            if !bound_set.contains(pq) {
                 ctx.diag("MissingLayerBinding", ld.span, "Layer missing binding for provided capability '${pn}'")
             }
         }
@@ -2638,6 +2882,7 @@ fn check_layer_decl(mut ctx: CheckCtx, ld: taut_syntax.LayerDecl) {
         ctx.pop_scope()
     }
     ctx.current_scope_reg = prev_sc_reg
+    ctx.cur_layer_scope_reg = prev_layer_sc_reg
     ctx.in_layer_body = prev_in_lb
     ctx.cur_layer_uses = prev_luses
     ctx.current_uses = prev_uses

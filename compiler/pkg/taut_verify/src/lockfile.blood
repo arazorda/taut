@@ -90,6 +90,7 @@ pub struct ModuleContractLock {
 
 pub struct ContractLockfile {
     pub schema_version: u32,
+    pub std_sha256: str,
     pub modules: Vec<ModuleContractLock>,
 }
 
@@ -133,102 +134,133 @@ priv fn dedup_sort_strs(raw: [str]) -> Vec<str> {
 }
 
 priv fn lock_is_html_mod_expr(ast: taut_syntax.Ast, expr_id: u32) -> bool {
+    let cur: u32 = expr_id
+    let seen: std.Set<u32> = std.Set.new()
+    while cur != taut_syntax.NO_ID && cur.to_u64() < ast.exprs.len() {
+        if seen.contains(cur) { return false }
+        let _ = seen.insert(cur)
+        match ast.exprs[cur.to_u64()].kind {
+            taut_syntax.ExprKind.Var { name } => return ast.idents[name.to_u64()].name == "Html",
+            taut_syntax.ExprKind.PathExpr { path } => {
+                let p = ast.path_str(path)
+                return p == "Html" || p.ends_with(".Html")
+            }
+            taut_syntax.ExprKind.Paren { inner } => { cur = inner }
+            _ => return false,
+        }
+    }
+    false
+}
+
+priv fn lock_scan_has_html_trusted(ast: taut_syntax.Ast, expr_id: u32, _depth: u32) -> bool {
     if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() {
         return false
     }
-    match ast.exprs[expr_id.to_u64()].kind {
-        taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name == "Html",
-        taut_syntax.ExprKind.PathExpr { path } => {
-            let p = ast.path_str(path)
-            p == "Html" || p.ends_with(".Html")
+    let stack: Vec<u32> = Vec.new()
+    let visited: std.Set<u32> = std.Set.new()
+    stack.push(expr_id)
+    while stack.len() > 0u64 {
+        let cur: u32 = try { stack.pop()? } catch { std.NotFound { .. } => break }
+        if cur == taut_syntax.NO_ID || cur.to_u64() >= ast.exprs.len() || visited.contains(cur) {
+            continue
         }
-        taut_syntax.ExprKind.Paren { inner } => lock_is_html_mod_expr(ast, inner),
-        _ => false,
-    }
-}
-
-priv fn lock_scan_has_html_trusted(ast: taut_syntax.Ast, expr_id: u32, depth: u32) -> bool {
-    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 96u32 {
-        return false
-    }
-    match ast.exprs[expr_id.to_u64()].kind {
-        taut_syntax.ExprKind.PathExpr { path } => {
-            let p = ast.path_str(path)
-            p == "Html.trusted" || p.ends_with(".Html.trusted")
-        }
-        taut_syntax.ExprKind.Field { target, field } => {
-            if ast.idents[field.to_u64()].name == "trusted" && lock_is_html_mod_expr(ast, target) {
-                return true
+        let _ = visited.insert(cur)
+        match ast.exprs[cur.to_u64()].kind {
+            taut_syntax.ExprKind.PathExpr { path } => {
+                let p = ast.path_str(path)
+                if p == "Html.trusted" || p.ends_with(".Html.trusted") { return true }
             }
-            lock_scan_has_html_trusted(ast, target, depth + 1u32)
-        }
-        taut_syntax.ExprKind.Paren { inner } => lock_scan_has_html_trusted(ast, inner, depth + 1u32),
-        taut_syntax.ExprKind.Pipe { left, right } => {
-            lock_scan_has_html_trusted(ast, left, depth + 1u32)
-                || lock_scan_has_html_trusted(ast, right, depth + 1u32)
-        }
-        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
-            if lock_scan_has_html_trusted(ast, callee, depth + 1u32) { return true }
-            let i: u32 = 0u32
-            while i < args.len {
-                if lock_scan_has_html_trusted(ast, ast.call_args[(args.start + i).to_u64()].value, depth + 1u32) { return true }
-                i = i + 1u32
-            }
-            lock_scan_has_html_trusted(ast, trailing_block, depth + 1u32)
-        }
-        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
-            let i: u32 = 0u32
-            while i < stmts.len {
-                match ast.stmts[(stmts.start + i).to_u64()].kind {
-                    taut_syntax.StmtKind.Let { value, .. } => {
-                        if lock_scan_has_html_trusted(ast, value, depth + 1u32) { return true }
-                    }
-                    taut_syntax.StmtKind.Expr { expr } => {
-                        if lock_scan_has_html_trusted(ast, expr, depth + 1u32) { return true }
-                    }
+            taut_syntax.ExprKind.Field { target, field } => {
+                if ast.idents[field.to_u64()].name == "trusted" && lock_is_html_mod_expr(ast, target) {
+                    return true
                 }
-                i = i + 1u32
+                stack.push(target)
             }
-            lock_scan_has_html_trusted(ast, tail, depth + 1u32)
-        }
-        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
-            lock_scan_has_html_trusted(ast, cond, depth + 1u32)
-                || lock_scan_has_html_trusted(ast, then_blk, depth + 1u32)
-                || lock_scan_has_html_trusted(ast, else_expr, depth + 1u32)
-        }
-        taut_syntax.ExprKind.Match { scrutinee, arms } => {
-            if lock_scan_has_html_trusted(ast, scrutinee, depth + 1u32) { return true }
-            let i: u32 = 0u32
-            while i < arms.len {
-                if lock_scan_has_html_trusted(ast, ast.match_arms[(arms.start + i).to_u64()].body, depth + 1u32) { return true }
-                i = i + 1u32
+            taut_syntax.ExprKind.Paren { inner } => stack.push(inner),
+            taut_syntax.ExprKind.Unary { operand, .. } => stack.push(operand),
+            taut_syntax.ExprKind.Binary { left, right, .. } => {
+                stack.push(right)
+                stack.push(left)
             }
-            false
-        }
-        taut_syntax.ExprKind.TryCatch { body, arms } => {
-            if lock_scan_has_html_trusted(ast, body, depth + 1u32) { return true }
-            let i: u32 = 0u32
-            while i < arms.len {
-                if lock_scan_has_html_trusted(ast, ast.match_arms[(arms.start + i).to_u64()].body, depth + 1u32) { return true }
-                i = i + 1u32
+            taut_syntax.ExprKind.Pipe { left, right } => {
+                stack.push(right)
+                stack.push(left)
             }
-            false
-        }
-        taut_syntax.ExprKind.Lambda { body, .. } => lock_scan_has_html_trusted(ast, body, depth + 1u32),
-        taut_syntax.ExprKind.For { iter, body, .. } => {
-            lock_scan_has_html_trusted(ast, iter, depth + 1u32)
-                || lock_scan_has_html_trusted(ast, body, depth + 1u32)
-        }
-        taut_syntax.ExprKind.Array { elems } => {
-            let i: u32 = 0u32
-            while i < elems.len {
-                if lock_scan_has_html_trusted(ast, ast.id_pool[(elems.start + i).to_u64()], depth + 1u32) { return true }
-                i = i + 1u32
+            taut_syntax.ExprKind.TupleIndex { target, .. } => stack.push(target),
+            taut_syntax.ExprKind.Index { target, index } => {
+                stack.push(index)
+                stack.push(target)
             }
-            false
+            taut_syntax.ExprKind.Await { target } => stack.push(target),
+            taut_syntax.ExprKind.TryProp { target } => stack.push(target),
+            taut_syntax.ExprKind.Fail { error } => stack.push(error),
+            taut_syntax.ExprKind.Assume { body, .. } => stack.push(body),
+            taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+                stack.push(trailing_block)
+                let i: u32 = 0u32
+                while i < args.len {
+                    stack.push(ast.call_args[(args.start + i).to_u64()].value)
+                    i = i + 1u32
+                }
+                stack.push(callee)
+            }
+            taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+                stack.push(tail)
+                let i: u32 = 0u32
+                while i < stmts.len {
+                    match ast.stmts[(stmts.start + i).to_u64()].kind {
+                        taut_syntax.StmtKind.Let { value, .. } => stack.push(value),
+                        taut_syntax.StmtKind.Expr { expr } => stack.push(expr),
+                    }
+                    i = i + 1u32
+                }
+            }
+            taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+                stack.push(else_expr)
+                stack.push(then_blk)
+                stack.push(cond)
+            }
+            taut_syntax.ExprKind.Match { scrutinee, arms } => {
+                let i: u32 = 0u32
+                while i < arms.len {
+                    stack.push(ast.match_arms[(arms.start + i).to_u64()].body)
+                    i = i + 1u32
+                }
+                stack.push(scrutinee)
+            }
+            taut_syntax.ExprKind.TryCatch { body, arms } => {
+                let i: u32 = 0u32
+                while i < arms.len {
+                    stack.push(ast.match_arms[(arms.start + i).to_u64()].body)
+                    i = i + 1u32
+                }
+                stack.push(body)
+            }
+            taut_syntax.ExprKind.Lambda { body, .. } => stack.push(body),
+            taut_syntax.ExprKind.For { iter, key, body, .. } => {
+                stack.push(body)
+                stack.push(key)
+                stack.push(iter)
+            }
+            taut_syntax.ExprKind.Tuple { elems } | taut_syntax.ExprKind.Array { elems } => {
+                let i: u32 = 0u32
+                while i < elems.len {
+                    stack.push(ast.id_pool[(elems.start + i).to_u64()])
+                    i = i + 1u32
+                }
+            }
+            taut_syntax.ExprKind.StructLit { spread, fields, .. } | taut_syntax.ExprKind.RecordLit { spread, fields } => {
+                stack.push(spread)
+                let i: u32 = 0u32
+                while i < fields.len {
+                    stack.push(ast.field_inits[(fields.start + i).to_u64()].value)
+                    i = i + 1u32
+                }
+            }
+            _ => {}
         }
-        _ => false,
     }
+    false
 }
 
 priv fn canon_lock_pat(ast: taut_syntax.Ast, pat_id: u32) -> str {
@@ -323,233 +355,297 @@ priv fn canon_lock_pat(ast: taut_syntax.Ast, pat_id: u32) -> str {
     }
 }
 
-/// Produces a deterministic, span-free canonical representation of an AST expression.
-pub fn canon_lock_expr(ast: taut_syntax.Ast, expr_id: u32) -> str {
-    canon_lock_expr_d(ast, expr_id, 0u32)
+priv enum CanonExprTask {
+    Emit(str),
+    Visit(u32),
+    Exit(u32),
 }
 
-priv fn canon_lock_expr_d(ast: taut_syntax.Ast, expr_id: u32, depth: u32) -> str {
-    if expr_id == taut_syntax.NO_ID || depth > 512u32 { return "" }
-    let id = unwrap_paren_blk(ast, expr_id)
-    if id == taut_syntax.NO_ID { return "" }
-    let nd: u32 = depth + 1u32
-    match ast.exprs[id.to_u64()].kind {
-        taut_syntax.ExprKind.IntLit { raw } => "Int(${raw})",
-        taut_syntax.ExprKind.DecLit { raw } => "Dec(${raw})",
-        taut_syntax.ExprKind.FloatLit { raw } => "F64(${raw})",
-        taut_syntax.ExprKind.BoolLit { val } => if val { "Bool(true)" } else { "Bool(false)" },
-        taut_syntax.ExprKind.StrLit { val } => "Str(${val})",
-        taut_syntax.ExprKind.MultilineStrLit { val, .. } => "Str(${val})",
-        taut_syntax.ExprKind.UnitLit => "Unit",
-        taut_syntax.ExprKind.Unreachable => "Unreachable",
-        taut_syntax.ExprKind.Var { name } => "Var(${ast.idents[name.to_u64()].name})",
-        taut_syntax.ExprKind.PathExpr { path } => "Path(${ast.path_str(path)})",
-        taut_syntax.ExprKind.Unary { op, operand } => {
-            let os = match op { taut_syntax.UnOp.Neg => "-", taut_syntax.UnOp.Not => "!" }
-            "Un(${os},${canon_lock_expr_d(ast, operand, nd)})"
-        },
-        taut_syntax.ExprKind.Binary { op, left, right } => {
-            "Bin(${taut_syntax.BinOp.as_str(op)},${canon_lock_expr_d(ast, left, nd)},${canon_lock_expr_d(ast, right, nd)})"
-        },
-        taut_syntax.ExprKind.Pipe { left, right } => {
-            "Pipe(${canon_lock_expr_d(ast, left, nd)},${canon_lock_expr_d(ast, right, nd)})"
-        },
-        taut_syntax.ExprKind.Field { target, field } => {
-            "Field(${canon_lock_expr_d(ast, target, nd)}.${ast.idents[field.to_u64()].name})"
-        },
-        taut_syntax.ExprKind.TupleIndex { target, index } => {
-            "TupIdx(${canon_lock_expr_d(ast, target, nd)}.${index})"
-        },
-        taut_syntax.ExprKind.Index { target, index } => {
-            "Idx(${canon_lock_expr_d(ast, target, nd)},${canon_lock_expr_d(ast, index, nd)})"
-        },
-        taut_syntax.ExprKind.Tuple { elems } => {
-            let b = std.bytes.Bytes.new()
-            b.push_str("Tup(")
-            let i: u32 = 0u32
-            while i < elems.len {
-                if i > 0u32 { b.push_byte(44u8) }
-                b.push_str(canon_lock_expr_d(ast, ast.id_pool[(elems.start + i).to_u64()], nd))
-                i = i + 1u32
-            }
-            b.push_byte(41u8)
-            try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "Tup()" }
-        },
-        taut_syntax.ExprKind.Array { elems } => {
-            let b = std.bytes.Bytes.new()
-            b.push_str("Arr(")
-            let i: u32 = 0u32
-            while i < elems.len {
-                if i > 0u32 { b.push_byte(44u8) }
-                b.push_str(canon_lock_expr_d(ast, ast.id_pool[(elems.start + i).to_u64()], nd))
-                i = i + 1u32
-            }
-            b.push_byte(41u8)
-            try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "Arr()" }
-        },
-        taut_syntax.ExprKind.StructLit { path, spread, fields } => {
-            let items: Vec<str> = Vec.new()
-            let i: u32 = 0u32
-            while i < fields.len {
-                let f = ast.field_inits[(fields.start + i).to_u64()]
-                items.push("${ast.idents[f.name.to_u64()].name}:${canon_lock_expr_d(ast, f.value, nd)}")
-                i = i + 1u32
-            }
-            sort_str_vec(mut items)
-            let b = std.bytes.Bytes.new()
-            b.push_str("Struct(")
-            b.push_str(ast.path_str(path))
-            b.push_str("){")
-            if spread != taut_syntax.NO_ID {
-                b.push_str("..")
-                b.push_str(canon_lock_expr_d(ast, spread, nd))
-                b.push_byte(44u8)
-            }
-            let j: u64 = 0u64
-            while j < items.len() {
-                if j > 0u64 { b.push_byte(44u8) }
-                b.push_str(items[j])
-                j = j + 1u64
-            }
-            b.push_byte(125u8)
-            try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "Struct{}" }
-        },
-        taut_syntax.ExprKind.RecordLit { spread, fields } => {
-            let items: Vec<str> = Vec.new()
-            let i: u32 = 0u32
-            while i < fields.len {
-                let f = ast.field_inits[(fields.start + i).to_u64()]
-                items.push("${ast.idents[f.name.to_u64()].name}:${canon_lock_expr_d(ast, f.value, nd)}")
-                i = i + 1u32
-            }
-            sort_str_vec(mut items)
-            let b = std.bytes.Bytes.new()
-            b.push_str("Rec{")
-            if spread != taut_syntax.NO_ID {
-                b.push_str("..")
-                b.push_str(canon_lock_expr_d(ast, spread, nd))
-                b.push_byte(44u8)
-            }
-            let j: u64 = 0u64
-            while j < items.len() {
-                if j > 0u64 { b.push_byte(44u8) }
-                b.push_str(items[j])
-                j = j + 1u64
-            }
-            b.push_byte(125u8)
-            try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "Rec{}" }
-        },
-        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
-            let b = std.bytes.Bytes.new()
-            b.push_str("Call(")
-            b.push_str(canon_lock_expr_d(ast, callee, nd))
-            b.push_str(")(")
-            let i: u32 = 0u32
-            while i < args.len {
-                if i > 0u32 { b.push_byte(44u8) }
-                let a = ast.call_args[(args.start + i).to_u64()]
-                if a.kind == 1u8 && a.label != taut_syntax.NO_ID {
-                    b.push_str(ast.idents[a.label.to_u64()].name)
-                    b.push_byte(58u8)
-                }
-                b.push_str(canon_lock_expr_d(ast, a.value, nd))
-                i = i + 1u32
-            }
-            b.push_byte(41u8)
-            if trailing_block != taut_syntax.NO_ID {
-                b.push_byte(123u8)
-                b.push_str(canon_lock_expr_d(ast, trailing_block, nd))
-                b.push_byte(125u8)
-            }
-            try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "Call()" }
-        },
-        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
-            let b = std.bytes.Bytes.new()
-            b.push_str("Blk{")
-            let i: u32 = 0u32
-            while i < stmts.len {
-                if i > 0u32 { b.push_byte(59u8) }
-                let st = ast.stmts[(stmts.start + i).to_u64()]
-                match st.kind {
-                    taut_syntax.StmtKind.Let { pat, value, .. } => {
-                        b.push_str("let ")
-                        b.push_str(canon_lock_pat(ast, pat))
-                        b.push_byte(61u8)
-                        b.push_str(canon_lock_expr_d(ast, value, nd))
-                    },
-                    taut_syntax.StmtKind.Expr { expr } => {
-                        b.push_str("do ")
-                        b.push_str(canon_lock_expr_d(ast, expr, nd))
-                    },
-                }
-                i = i + 1u32
-            }
-            if tail != taut_syntax.NO_ID {
-                if stmts.len > 0u32 { b.push_byte(59u8) }
-                b.push_str(canon_lock_expr_d(ast, tail, nd))
-            }
-            b.push_byte(125u8)
-            try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "Blk{}" }
-        },
-        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
-            "If(${canon_lock_expr_d(ast, cond, nd)},${canon_lock_expr_d(ast, then_blk, nd)},${canon_lock_expr_d(ast, else_expr, nd)})"
-        },
-        taut_syntax.ExprKind.Match { scrutinee, arms } => {
-            let b = std.bytes.Bytes.new()
-            b.push_str("Match(")
-            b.push_str(canon_lock_expr_d(ast, scrutinee, nd))
-            b.push_str("){")
-            let i: u32 = 0u32
-            while i < arms.len {
-                if i > 0u32 { b.push_byte(44u8) }
-                let arm = ast.match_arms[(arms.start + i).to_u64()]
-                b.push_str(canon_lock_pat(ast, arm.pat))
-                b.push_str("=>")
-                b.push_str(canon_lock_expr_d(ast, arm.body, nd))
-                i = i + 1u32
-            }
-            b.push_byte(125u8)
-            try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "Match{}" }
-        },
-        taut_syntax.ExprKind.Fail { error } => "Fail(${canon_lock_expr_d(ast, error, nd)})",
-        taut_syntax.ExprKind.Assume { id, body } => "Assume(${id},${canon_lock_expr_d(ast, body, nd)})",
-        taut_syntax.ExprKind.Await { target } => "Await(${canon_lock_expr_d(ast, target, nd)})",
-        taut_syntax.ExprKind.TryProp { target } => "TryProp(${canon_lock_expr_d(ast, target, nd)})",
-        taut_syntax.ExprKind.For { pat, iter, key, body } => {
-            "For(${canon_lock_pat(ast, pat)},${canon_lock_expr_d(ast, iter, nd)},${canon_lock_expr_d(ast, key, nd)},${canon_lock_expr_d(ast, body, nd)})"
-        },
-        taut_syntax.ExprKind.TryCatch { body, arms } => {
-            let b = std.bytes.Bytes.new()
-            b.push_str("TryCatch(")
-            b.push_str(canon_lock_expr_d(ast, body, nd))
-            b.push_str("){")
-            let i: u32 = 0u32
-            while i < arms.len {
-                if i > 0u32 { b.push_byte(44u8) }
-                let arm = ast.match_arms[(arms.start + i).to_u64()]
-                b.push_str(canon_lock_pat(ast, arm.pat))
-                b.push_str("=>")
-                b.push_str(canon_lock_expr_d(ast, arm.body, nd))
-                i = i + 1u32
-            }
-            b.push_byte(125u8)
-            try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "TryCatch{}" }
-        },
-        taut_syntax.ExprKind.Lambda { params, body, .. } => {
-            let b = std.bytes.Bytes.new()
-            b.push_str("Lam(")
-            let i: u32 = 0u32
-            while i < params.len {
-                if i > 0u32 { b.push_byte(44u8) }
-                b.push_str(ast.idents[ast.lambda_params[(params.start + i).to_u64()].name.to_u64()].name)
-                i = i + 1u32
-            }
-            b.push_str(")=>")
-            b.push_str(canon_lock_expr_d(ast, body, nd))
-            try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "Lam()" }
-        },
-        _ => "Expr",
+priv fn sort_field_init_indices(ast: taut_syntax.Ast, fields: taut_syntax.SliceRange) -> Vec<u32> {
+    let idxs: Vec<u32> = Vec.with_capacity(fields.len.to_u64())
+    let keys: Vec<str> = Vec.with_capacity(fields.len.to_u64())
+    let i: u32 = 0u32
+    while i < fields.len {
+        let f = ast.field_inits[(fields.start + i).to_u64()]
+        idxs.push(i)
+        keys.push("${ast.idents[f.name.to_u64()].name}:")
+        i = i + 1u32
     }
+    let n = idxs.len()
+    let a: u64 = 0u64
+    while a < n {
+        let b = a + 1u64
+        while b < n {
+            if keys[b] < keys[a] {
+                let tk = keys[a].clone()
+                keys[a] = keys[b].clone()
+                keys[b] = tk
+                let ti = idxs[a]
+                idxs[a] = idxs[b]
+                idxs[b] = ti
+            }
+            b = b + 1u64
+        }
+        a = a + 1u64
+    }
+    idxs
+}
+
+/// Produces a deterministic, span-free canonical representation of an AST expression.
+/// Implemented iteratively with an explicit work stack and active-node cycle guard so deeply
+/// nested expressions/contracts are NEVER silently truncated at an arbitrary depth cutoff.
+pub fn canon_lock_expr(ast: taut_syntax.Ast, expr_id: u32) -> str {
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() { return "" }
+    let out = std.bytes.Bytes.new()
+    let stack: Vec<CanonExprTask> = Vec.new()
+    let visiting: std.Set<u32> = std.Set.new()
+    stack.push(CanonExprTask.Visit(expr_id))
+    while stack.len() > 0u64 {
+        let task = try { stack.pop()? } catch { std.NotFound { .. } => break }
+        match task {
+            CanonExprTask.Emit(s) => out.push_str(s),
+            CanonExprTask.Exit(eid) => { let _ = visiting.remove(eid) },
+            CanonExprTask.Visit(raw_id) => {
+                if raw_id == taut_syntax.NO_ID || raw_id.to_u64() >= ast.exprs.len() { continue }
+                let id = unwrap_paren_blk(ast, raw_id)
+                if id == taut_syntax.NO_ID || id.to_u64() >= ast.exprs.len() { continue }
+                if visiting.contains(id) { continue }
+                let _ = visiting.insert(id)
+                stack.push(CanonExprTask.Exit(id))
+                match ast.exprs[id.to_u64()].kind {
+                    taut_syntax.ExprKind.IntLit { raw } => out.push_str("Int(${raw})"),
+                    taut_syntax.ExprKind.DecLit { raw } => out.push_str("Dec(${raw})"),
+                    taut_syntax.ExprKind.FloatLit { raw } => out.push_str("F64(${raw})"),
+                    taut_syntax.ExprKind.BoolLit { val } => out.push_str(if val { "Bool(true)" } else { "Bool(false)" }),
+                    taut_syntax.ExprKind.StrLit { val } => out.push_str("Str(${val})"),
+                    taut_syntax.ExprKind.MultilineStrLit { val, .. } => out.push_str("Str(${val})"),
+                    taut_syntax.ExprKind.UnitLit => out.push_str("Unit"),
+                    taut_syntax.ExprKind.Unreachable => out.push_str("Unreachable"),
+                    taut_syntax.ExprKind.Var { name } => out.push_str("Var(${ast.idents[name.to_u64()].name})"),
+                    taut_syntax.ExprKind.PathExpr { path } => out.push_str("Path(${ast.path_str(path)})"),
+                    taut_syntax.ExprKind.Unary { op, operand } => {
+                        let os = match op { taut_syntax.UnOp.Neg => "-", taut_syntax.UnOp.Not => "!" }
+                        out.push_str("Un(${os},")
+                        stack.push(CanonExprTask.Emit(")"))
+                        stack.push(CanonExprTask.Visit(operand))
+                    },
+                    taut_syntax.ExprKind.Binary { op, left, right } => {
+                        out.push_str("Bin(${taut_syntax.BinOp.as_str(op)},")
+                        stack.push(CanonExprTask.Emit(")"))
+                        stack.push(CanonExprTask.Visit(right))
+                        stack.push(CanonExprTask.Emit(","))
+                        stack.push(CanonExprTask.Visit(left))
+                    },
+                    taut_syntax.ExprKind.Pipe { left, right } => {
+                        out.push_str("Pipe(")
+                        stack.push(CanonExprTask.Emit(")"))
+                        stack.push(CanonExprTask.Visit(right))
+                        stack.push(CanonExprTask.Emit(","))
+                        stack.push(CanonExprTask.Visit(left))
+                    },
+                    taut_syntax.ExprKind.Field { target, field } => {
+                        out.push_str("Field(")
+                        stack.push(CanonExprTask.Emit(".${ast.idents[field.to_u64()].name})"))
+                        stack.push(CanonExprTask.Visit(target))
+                    },
+                    taut_syntax.ExprKind.TupleIndex { target, index } => {
+                        out.push_str("TupIdx(")
+                        stack.push(CanonExprTask.Emit(".${index})"))
+                        stack.push(CanonExprTask.Visit(target))
+                    },
+                    taut_syntax.ExprKind.Index { target, index } => {
+                        out.push_str("Idx(")
+                        stack.push(CanonExprTask.Emit(")"))
+                        stack.push(CanonExprTask.Visit(index))
+                        stack.push(CanonExprTask.Emit(","))
+                        stack.push(CanonExprTask.Visit(target))
+                    },
+                    taut_syntax.ExprKind.Tuple { elems } => {
+                        out.push_str("Tup(")
+                        stack.push(CanonExprTask.Emit(")"))
+                        let i: u32 = elems.len
+                        while i > 0u32 {
+                            i = i - 1u32
+                            stack.push(CanonExprTask.Visit(ast.id_pool[(elems.start + i).to_u64()]))
+                            if i > 0u32 { stack.push(CanonExprTask.Emit(",")) }
+                        }
+                    },
+                    taut_syntax.ExprKind.Array { elems } => {
+                        out.push_str("Arr(")
+                        stack.push(CanonExprTask.Emit(")"))
+                        let i: u32 = elems.len
+                        while i > 0u32 {
+                            i = i - 1u32
+                            stack.push(CanonExprTask.Visit(ast.id_pool[(elems.start + i).to_u64()]))
+                            if i > 0u32 { stack.push(CanonExprTask.Emit(",")) }
+                        }
+                    },
+                    taut_syntax.ExprKind.StructLit { path, spread, fields } => {
+                        let sorted = sort_field_init_indices(ast, fields)
+                        out.push_str("Struct(")
+                        out.push_str(ast.path_str(path))
+                        out.push_str("){")
+                        stack.push(CanonExprTask.Emit("}"))
+                        let j: u64 = sorted.len()
+                        while j > 0u64 {
+                            j = j - 1u64
+                            let f = ast.field_inits[(fields.start + sorted[j]).to_u64()]
+                            stack.push(CanonExprTask.Visit(f.value))
+                            stack.push(CanonExprTask.Emit("${ast.idents[f.name.to_u64()].name}:"))
+                            if j > 0u64 { stack.push(CanonExprTask.Emit(",")) }
+                        }
+                        if spread != taut_syntax.NO_ID {
+                            stack.push(CanonExprTask.Emit(","))
+                            stack.push(CanonExprTask.Visit(spread))
+                            stack.push(CanonExprTask.Emit(".."))
+                        }
+                    },
+                    taut_syntax.ExprKind.RecordLit { spread, fields } => {
+                        let sorted = sort_field_init_indices(ast, fields)
+                        out.push_str("Rec{")
+                        stack.push(CanonExprTask.Emit("}"))
+                        let j: u64 = sorted.len()
+                        while j > 0u64 {
+                            j = j - 1u64
+                            let f = ast.field_inits[(fields.start + sorted[j]).to_u64()]
+                            stack.push(CanonExprTask.Visit(f.value))
+                            stack.push(CanonExprTask.Emit("${ast.idents[f.name.to_u64()].name}:"))
+                            if j > 0u64 { stack.push(CanonExprTask.Emit(",")) }
+                        }
+                        if spread != taut_syntax.NO_ID {
+                            stack.push(CanonExprTask.Emit(","))
+                            stack.push(CanonExprTask.Visit(spread))
+                            stack.push(CanonExprTask.Emit(".."))
+                        }
+                    },
+                    taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+                        out.push_str("Call(")
+                        if trailing_block != taut_syntax.NO_ID {
+                            stack.push(CanonExprTask.Emit("}"))
+                            stack.push(CanonExprTask.Visit(trailing_block))
+                            stack.push(CanonExprTask.Emit("{"))
+                        }
+                        stack.push(CanonExprTask.Emit(")"))
+                        let i: u32 = args.len
+                        while i > 0u32 {
+                            i = i - 1u32
+                            let a = ast.call_args[(args.start + i).to_u64()]
+                            stack.push(CanonExprTask.Visit(a.value))
+                            if a.kind == 1u8 && a.label != taut_syntax.NO_ID {
+                                stack.push(CanonExprTask.Emit("${ast.idents[a.label.to_u64()].name}:"))
+                            }
+                            if i > 0u32 { stack.push(CanonExprTask.Emit(",")) }
+                        }
+                        stack.push(CanonExprTask.Emit(")("))
+                        stack.push(CanonExprTask.Visit(callee))
+                    },
+                    taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+                        out.push_str("Blk{")
+                        stack.push(CanonExprTask.Emit("}"))
+                        if tail != taut_syntax.NO_ID {
+                            stack.push(CanonExprTask.Visit(tail))
+                            if stmts.len > 0u32 { stack.push(CanonExprTask.Emit(";")) }
+                        }
+                        let i: u32 = stmts.len
+                        while i > 0u32 {
+                            i = i - 1u32
+                            let st = ast.stmts[(stmts.start + i).to_u64()]
+                            match st.kind {
+                                taut_syntax.StmtKind.Let { pat, value, .. } => {
+                                    stack.push(CanonExprTask.Visit(value))
+                                    stack.push(CanonExprTask.Emit("let ${canon_lock_pat(ast, pat)}="))
+                                },
+                                taut_syntax.StmtKind.Expr { expr } => {
+                                    stack.push(CanonExprTask.Visit(expr))
+                                    stack.push(CanonExprTask.Emit("do "))
+                                },
+                            }
+                            if i > 0u32 { stack.push(CanonExprTask.Emit(";")) }
+                        }
+                    },
+                    taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+                        out.push_str("If(")
+                        stack.push(CanonExprTask.Emit(")"))
+                        stack.push(CanonExprTask.Visit(else_expr))
+                        stack.push(CanonExprTask.Emit(","))
+                        stack.push(CanonExprTask.Visit(then_blk))
+                        stack.push(CanonExprTask.Emit(","))
+                        stack.push(CanonExprTask.Visit(cond))
+                    },
+                    taut_syntax.ExprKind.Match { scrutinee, arms } => {
+                        out.push_str("Match(")
+                        stack.push(CanonExprTask.Emit("}"))
+                        let i: u32 = arms.len
+                        while i > 0u32 {
+                            i = i - 1u32
+                            let arm = ast.match_arms[(arms.start + i).to_u64()]
+                            stack.push(CanonExprTask.Visit(arm.body))
+                            stack.push(CanonExprTask.Emit("${canon_lock_pat(ast, arm.pat)}=>"))
+                            if i > 0u32 { stack.push(CanonExprTask.Emit(",")) }
+                        }
+                        stack.push(CanonExprTask.Emit("){"))
+                        stack.push(CanonExprTask.Visit(scrutinee))
+                    },
+                    taut_syntax.ExprKind.Fail { error } => {
+                        out.push_str("Fail(")
+                        stack.push(CanonExprTask.Emit(")"))
+                        stack.push(CanonExprTask.Visit(error))
+                    },
+                    taut_syntax.ExprKind.Assume { id: aid, body } => {
+                        out.push_str("Assume(${aid},")
+                        stack.push(CanonExprTask.Emit(")"))
+                        stack.push(CanonExprTask.Visit(body))
+                    },
+                    taut_syntax.ExprKind.Await { target } => {
+                        out.push_str("Await(")
+                        stack.push(CanonExprTask.Emit(")"))
+                        stack.push(CanonExprTask.Visit(target))
+                    },
+                    taut_syntax.ExprKind.TryProp { target } => {
+                        out.push_str("TryProp(")
+                        stack.push(CanonExprTask.Emit(")"))
+                        stack.push(CanonExprTask.Visit(target))
+                    },
+                    taut_syntax.ExprKind.For { pat, iter, key, body } => {
+                        out.push_str("For(${canon_lock_pat(ast, pat)},")
+                        stack.push(CanonExprTask.Emit(")"))
+                        stack.push(CanonExprTask.Visit(body))
+                        stack.push(CanonExprTask.Emit(","))
+                        stack.push(CanonExprTask.Visit(key))
+                        stack.push(CanonExprTask.Emit(","))
+                        stack.push(CanonExprTask.Visit(iter))
+                    },
+                    taut_syntax.ExprKind.TryCatch { body, arms } => {
+                        out.push_str("TryCatch(")
+                        stack.push(CanonExprTask.Emit("}"))
+                        let i: u32 = arms.len
+                        while i > 0u32 {
+                            i = i - 1u32
+                            let arm = ast.match_arms[(arms.start + i).to_u64()]
+                            stack.push(CanonExprTask.Visit(arm.body))
+                            stack.push(CanonExprTask.Emit("${canon_lock_pat(ast, arm.pat)}=>"))
+                            if i > 0u32 { stack.push(CanonExprTask.Emit(",")) }
+                        }
+                        stack.push(CanonExprTask.Emit("){"))
+                        stack.push(CanonExprTask.Visit(body))
+                    },
+                    taut_syntax.ExprKind.Lambda { params, body, .. } => {
+                        out.push_str("Lam(")
+                        let i: u32 = 0u32
+                        while i < params.len {
+                            if i > 0u32 { out.push_byte(44u8) }
+                            out.push_str(ast.idents[ast.lambda_params[(params.start + i).to_u64()].name.to_u64()].name)
+                            i = i + 1u32
+                        }
+                        out.push_str(")=>")
+                        stack.push(CanonExprTask.Visit(body))
+                    },
+                    _ => out.push_str("Expr"),
+                }
+            },
+        }
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
 }
 
 priv fn canon_lock_type(ast: taut_syntax.Ast, ty_id: u32) -> str {
@@ -1789,10 +1885,14 @@ pub fn build_lockfile_from_source(rel_path: view str, src: view str, vrep: Modul
     if tc_res.env.diagnostics.len() == 0u64 && tc_res.env.modules.len() > 0u64 && asts.len() > 0u64 {
         mods.push(build_module_lock(tc_res.env, 0u64, asts[0u64], vrep))
     }
-    ContractLockfile { schema_version: 1u32, modules: mods }
+    ContractLockfile { schema_version: 1u32, std_sha256: taut_core.PINNED_STD_SHA256.clone(), modules: mods }
 }
 
 pub fn build_lockfile(move modules: Vec<ModuleContractLock>) -> ContractLockfile {
+    build_lockfile_with_std(move modules, taut_core.PINNED_STD_SHA256)
+}
+
+pub fn build_lockfile_with_std(move modules: Vec<ModuleContractLock>, std_sha256: view str) -> ContractLockfile {
     let n = modules.len()
     let i: u64 = 0u64
     while i < n {
@@ -1807,7 +1907,8 @@ pub fn build_lockfile(move modules: Vec<ModuleContractLock>) -> ContractLockfile
         }
         i = i + 1u64
     }
-    ContractLockfile { schema_version: 1u32, modules }
+    let eff_sha: str = if std_sha256.len() > 0u64 { std_sha256.to_owned() } else { taut_core.PINNED_STD_SHA256.clone() }
+    ContractLockfile { schema_version: 1u32, std_sha256: eff_sha, modules }
 }
 
 pub fn clone_mod_lock(ml: ModuleContractLock) -> ModuleContractLock {
@@ -1874,6 +1975,10 @@ pub fn serialize_lockfile(lf: ContractLockfile) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"schemaVersion\":")
     out.push_str("${lf.schema_version}")
+    if lf.std_sha256.len() > 0u64 {
+        out.push_str(",\"std_sha256\":")
+        push_ljson_str(mut out, lf.std_sha256)
+    }
     out.push_str(",\"modules\":{")
     let mi: u64 = 0u64
     while mi < lf.modules.len() {
@@ -2384,6 +2489,7 @@ priv fn parse_mod_lock_obj(mut p: LJson) -> ModuleContractLock {
 pub fn parse_lockfile_checked(json: view str) -> Option<ContractLockfile> {
     let p = LJson { s: json.to_owned(), pos: 0u64 }
     let schema_ver: u32 = 0u32
+    let std_sha: str = ""
     let saw_schema = false
     let saw_modules = false
     let mods: Vec<ModuleContractLock> = Vec.new()
@@ -2397,6 +2503,8 @@ pub fn parse_lockfile_checked(json: view str) -> Option<ContractLockfile> {
             schema_ver = p.read_u32()
             if schema_ver == 0u32 { return Option.None }
             saw_schema = true
+        } else if key == "std_sha256" || key == "stdSha256" {
+            std_sha = match p.read_str() { Option.Some(sv) => sv, Option.None => return Option.None }
         } else if key == "modules" {
             if !p.expect(123u8) { return Option.None }
             saw_modules = true
@@ -2421,13 +2529,72 @@ pub fn parse_lockfile_checked(json: view str) -> Option<ContractLockfile> {
     p.skip_ws()
     if p.pos != p.s.len() { return Option.None }
     if !saw_schema || !saw_modules { return Option.None }
-    Option.Some(ContractLockfile { schema_version: schema_ver, modules: mods })
+    Option.Some(ContractLockfile { schema_version: schema_ver, std_sha256: std_sha, modules: mods })
 }
 
 /// Parses a `taut.contracts.lock` JSON string back into a `ContractLockfile`.
 pub fn parse_lockfile(json: view str) -> ContractLockfile {
     match parse_lockfile_checked(json) {
         Option.Some(lf) => lf,
-        Option.None => ContractLockfile { schema_version: 1u32, modules: Vec.new() },
+        Option.None => ContractLockfile { schema_version: 1u32, std_sha256: "", modules: Vec.new() },
     }
+}
+
+test "lockfile_std_sha256_and_deep_ast_no_truncation" {
+    // M1: ContractLockfile pins PINNED_STD_SHA256 by default, round-trips, and defaults "" on legacy JSON
+    let lf = build_lockfile(Vec.new())
+    assert(lf.std_sha256 == taut_core.PINNED_STD_SHA256)
+    let serialized = serialize_lockfile(lf)
+    assert(serialized.contains("\"std_sha256\":\"${taut_core.PINNED_STD_SHA256}\""))
+    let parsed = match parse_lockfile_checked(serialized) {
+        Option.Some(v) => v,
+        Option.None => { assert(false); build_lockfile(Vec.new()) },
+    }
+    assert(parsed.std_sha256 == taut_core.PINNED_STD_SHA256)
+    let legacy = match parse_lockfile_checked("{\"schemaVersion\":1,\"modules\":{}}\n") {
+        Option.Some(v) => v,
+        Option.None => { assert(false); build_lockfile(Vec.new()) },
+    }
+    assert(legacy.std_sha256 == "")
+
+    // M6: Deep expression (> 96 depth for Html.trusted scan, > 512 depth for canon_lock_expr) MUST NOT truncate!
+    let b1 = std.bytes.Bytes.new()
+    b1.push_str("module Deep.Html\nlevel L1\nrealm shared\npub fn f() -> Int = ")
+    let d1: u32 = 0u32
+    while d1 < 110u32 { b1.push_str("if true { "); d1 = d1 + 1u32 }
+    b1.push_str("Html.trusted(\"x\")")
+    let d2: u32 = 0u32
+    while d2 < 110u32 { b1.push_str(" } else { 0 }"); d2 = d2 + 1u32 }
+    b1.push_str("\n")
+    let src1 = try { std.bytes.Bytes.into_str(move b1)? } catch { std.Malformed { .. } => "" }
+    let ast1 = try { taut_syntax.parse_module(src1, false)? } catch { _ => { assert(false); return } }
+    let found_ht: bool = false
+    let di1: u64 = 0u64
+    while di1 < ast1.decls.len() {
+        match ast1.decls[di1] {
+            taut_syntax.TopDecl.Fn(fd) => { found_ht = lock_scan_has_html_trusted(ast1, fd.body, 0u32) },
+            _ => {},
+        }
+        di1 = di1 + 1u64
+    }
+    assert(found_ht)
+
+    // M6: > 560 deep left-associative expression canonicalization MUST preserve the innermost leaf (not truncate at depth 512!)
+    let b2 = std.bytes.Bytes.new()
+    b2.push_str("module Deep.Canon\nlevel L1\nrealm shared\npub fn g(x: Int) -> Int = 987654321")
+    let d3: u32 = 0u32
+    while d3 < 560u32 { b2.push_str(" + 1"); d3 = d3 + 1u32 }
+    b2.push_str("\n")
+    let src2 = try { std.bytes.Bytes.into_str(move b2)? } catch { std.Malformed { .. } => "" }
+    let ast2 = try { taut_syntax.parse_module(src2, false)? } catch { _ => { assert(false); return } }
+    let canon_s: str = ""
+    let di2: u64 = 0u64
+    while di2 < ast2.decls.len() {
+        match ast2.decls[di2] {
+            taut_syntax.TopDecl.Fn(fd) => { canon_s = canon_lock_expr(ast2, fd.body) },
+            _ => {},
+        }
+        di2 = di2 + 1u64
+    }
+    assert(canon_s.contains("Int(987654321)"))
 }

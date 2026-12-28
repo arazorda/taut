@@ -563,7 +563,7 @@ fn check_fn_as_value(
         return TY_NEVER
     }
     if finfo.where_var_names.len() == 0u64 {
-        let base_fv: TypeId = make_fn_type_from_info(mut ctx.env, finfo)
+        let base_fv: TypeId = make_fn_type_from_info_in(mut ctx.env, finfo, ctx.mod_idx)
         let cap_rs: RegionSetId = ctx.cap_regions_for_uses(finfo.uses_names.view_of(), finfo.mod_idx)
         let fv_tainted: TypeId = if cap_rs.raw != 0u32 {
             ctx.active_lam_cap_regions = ctx.env.pool.union_regions(ctx.active_lam_cap_regions, cap_rs)
@@ -622,7 +622,7 @@ fn check_fn_as_value(
                         }
                         wi = wi + 1u64
                     }
-                    let base_fn_ty: TypeId = make_fn_type_from_info(mut ctx.env, finfo)
+                    let base_fn_ty: TypeId = make_fn_type_from_info_in(mut ctx.env, finfo, ctx.mod_idx)
                     let inst_fn_ty: TypeId = substitute_ty(mut ctx.env.pool, base_fn_ty, subst)
                     let _ = ctx.check_assign(expected, inst_fn_ty, sp, "fn_value")
                     return stamp_implicit_outer_sinks(mut ctx.env.pool, ctx.env.payloads, expected)
@@ -6249,9 +6249,11 @@ fn check_lambda_expr(
                     let r1: RegionSetId = collect_ty_regions(mut ctx.env.pool, lty)
                     let r2: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, lty)
                     let r3: RegionSetId = collect_sink_regions_env(mut ctx.env.pool, ctx.env.payloads, lty)
+                    let r4: RegionSetId = ctx.collect_fn_uses_cap_regions(lty)
                     captured_regs = ctx.env.pool.union_regions(captured_regs, r1)
                     captured_regs = ctx.env.pool.union_regions(captured_regs, r2)
                     captured_regs = ctx.env.pool.union_regions(captured_regs, r3)
+                    captured_regs = ctx.env.pool.union_regions(captured_regs, r4)
                     match ctx.env.pool.kind(lty) {
                         TypeKind.ArrayBuilder { elem: _, reg } => {
                             let rs_b: RegionSetId = region_set_from_single(mut ctx.env.pool, reg)
@@ -6577,11 +6579,18 @@ fn is_known_core_member(mod_ns: view str, fnm: view str) -> bool {
     false
 }
 
-fn build_cap_op_allowed_uses(ctx: CheckCtx, op: view CapOpInfo) -> Vec<str> {
+fn build_cap_op_allowed_uses(ctx: CheckCtx, cap_mod_idx: u32, op: view CapOpInfo) -> Vec<str> {
     let out: Vec<str> = Vec.new()
     let oi: u64 = 0u64
     while oi < op.uses_names.len() {
-        out.push(op.uses_names[oi].clone())
+        let uq: str = ctx.resolve_cap_qname(op.uses_names[oi], cap_mod_idx)
+        let dup_o: bool = false
+        let ko: u64 = 0u64
+        while ko < out.len() {
+            if out[ko] == uq { dup_o = true; break }
+            ko = ko + 1u64
+        }
+        if !dup_o { out.push(uq) }
         oi = oi + 1u64
     }
     // Ambient non-mutation layer dependencies (e.g., `Host`, `Trace`) propagate from `U_layer`,
@@ -6590,13 +6599,14 @@ fn build_cap_op_allowed_uses(ctx: CheckCtx, op: view CapOpInfo) -> Vec<str> {
     while li < ctx.cur_layer_uses.len() {
         let lu: view str = ctx.cur_layer_uses[li]
         if lu != "Write" && lu != "NonIdempotent" && lu != "Async" {
+            let lu_q: str = ctx.resolve_cap_qname(lu, ctx.mod_idx)
             let dup: bool = false
             let k: u64 = 0u64
             while k < out.len() {
-                if out[k] == lu { dup = true; break }
+                if out[k] == lu_q { dup = true; break }
                 k = k + 1u64
             }
-            if !dup { out.push(lu.to_owned()) }
+            if !dup { out.push(lu_q) }
         }
         li = li + 1u64
     }
@@ -6628,7 +6638,7 @@ fn verify_cap_op_impl_effects(
     sp: taut_syntax.NodeSpan,
 ) {
     match ctx.env.pool.kind(got_ty) {
-        TypeKind.Fn { params: _, ret: _, fails: got_fails, uses: got_uses, regions: _ } => {
+        TypeKind.Fn { params: _, ret: op_ret, fails: got_fails, uses: got_uses, regions: _ } => {
             let ui: u32 = 0u32
             while ui < got_uses.len {
                 let gu: str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(got_uses, ui) }).to_owned()
@@ -6636,7 +6646,7 @@ fn verify_cap_op_impl_effects(
                 let ok_u: bool = false
                 let ai: u64 = 0u64
                 while ai < allowed_uses.len() {
-                    if allowed_uses[ai] == gu || ctx.resolve_cap_qname(allowed_uses[ai], ctx.mod_idx) == gu_q {
+                    if ctx.resolve_cap_qname(allowed_uses[ai], ctx.mod_idx) == gu_q {
                         ok_u = true
                         break
                     }
@@ -6675,6 +6685,22 @@ fn verify_cap_op_impl_effects(
                 }
                 fi = fi + 1u32
             }
+            // C3: A scoped layer's capability op implementation may NEVER return or launder the
+            // scoped layer's `scope: Scope(r)` handle, any task bound to `r`, or a closure/struct/ADT
+            // capturing `r` (otherwise callers could exfiltrate `scope` out of `with_scoped_layer`).
+            if ctx.cur_layer_scope_reg != 0u32 {
+                let r1: RegionSetId = collect_ty_regions(mut ctx.env.pool, op_ret)
+                let r2: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, op_ret)
+                let r3: RegionSetId = ctx.collect_fn_uses_cap_regions(op_ret)
+                let all_ret_r: RegionSetId = ctx.env.pool.union_regions(ctx.env.pool.union_regions(r1, r2), r3)
+                if region_set_has_gt(ctx.env.pool, all_ret_r, ctx.cur_layer_scope_reg - 1u32) {
+                    ctx.diag(
+                        "RegionEscape",
+                        sp,
+                        "Implementation of '${cap_name}.${op.name}' in a scoped layer cannot return a scope-bound value or closure",
+                    )
+                }
+            }
         },
         _ => {},
     }
@@ -6687,6 +6713,7 @@ pub fn check_cap_impl_expr(
     sp: taut_syntax.NodeSpan,
 ) -> TypeId {
     let cap_name: str = ctx.env.caps[cap_idx.to_u64()].name.clone()
+    let cap_mod_idx: u32 = ctx.env.caps[cap_idx.to_u64()].mod_idx
     let op_count: u64 = ctx.env.caps[cap_idx.to_u64()].ops.len()
     let unw: u32 = unwrap_paren_expr(ctx.ast, val_expr)
     match ctx.ast.exprs[unw.to_u64()].kind {
@@ -6715,7 +6742,7 @@ pub fn check_cap_impl_expr(
                     match op_pos_opt {
                         Option.Some(opi) => {
                             let op_copy: CapOpInfo = ctx.env.caps[cap_idx.to_u64()].ops[opi].clone()
-                            let allowed_uses: Vec<str> = build_cap_op_allowed_uses(ctx, op_copy)
+                            let allowed_uses: Vec<str> = build_cap_op_allowed_uses(ctx, cap_mod_idx, op_copy)
                             let exp_fn: TypeId = cap_op_expected_fn_ty(mut ctx, op_copy, allowed_uses.view_of())
                             let prev_in_op: bool = ctx.in_cap_op_impl
                             let prev_op_nm: str = ctx.cur_cap_op_name.clone()
@@ -6759,7 +6786,7 @@ pub fn check_cap_impl_expr(
     let oi: u64 = 0u64
     while oi < op_count {
         let op_copy: CapOpInfo = ctx.env.caps[cap_idx.to_u64()].ops[oi].clone()
-        let au: Vec<str> = build_cap_op_allowed_uses(ctx, op_copy)
+        let au: Vec<str> = build_cap_op_allowed_uses(ctx, cap_mod_idx, op_copy)
         let exp_fn: TypeId = cap_op_expected_fn_ty(mut ctx, op_copy, au.view_of())
         let sym: taut_base.Sym = ctx.env.interner.intern(op_copy.name)
         exp_fields.push(FieldEntry { name: sym, ty: exp_fn })
