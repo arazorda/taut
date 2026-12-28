@@ -1550,17 +1550,6 @@ fn comment_anchor_prefix(trimmed: view str) -> view str {
     if end == 0u64 { trimmed } else { trimmed[0u64..end] }
 }
 
-struct CommentBlock {
-    lines: Vec<str>,
-    anchor_full: str,
-    anchor_pfx: str,
-}
-
-struct InlineComment {
-    code_trim: str,
-    comment_trim: str,
-}
-
 fn split_lines_view(src: view str) -> Vec<str> {
     let out: Vec<str> = Vec.new()
     let b: [u8] = src
@@ -1581,148 +1570,166 @@ fn split_lines_view(src: view str) -> Vec<str> {
     out
 }
 
-/// Parses, canonically formats, and preserves `--` line and trailing comments (idempotent).
+struct RawComment {
+    text: str,
+    is_inline: bool,
+    tok_idx: u64,
+}
+
+fn collect_non_comma_tokens(ts: TokenStream) -> Vec<Token> {
+    let out: Vec<Token> = Vec.with_capacity(ts.tokens.len())
+    let i: u64 = 0u64
+    while i < ts.tokens.len() {
+        let tk: Token = ts.tokens[i]
+        if tk.kind != TokenKind.Comma && tk.kind != TokenKind.Eof {
+            out.push(tk)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Parses, canonically formats, and preserves `--` line and trailing comments
+/// using exact non-comma token-stream alignment (O(N), idempotent, zero misplacement).
 pub fn format_source(src: view str) -> str fails { SyntaxDiag } {
     let ast: Ast = parse_module(src, false)?
     let formatted: str = format_module(ast)
-    let src_lines: Vec<str> = split_lines_view(src)
+    let src_ts: TokenStream = tokenize(src)?
+    let src_toks: Vec<Token> = collect_non_comma_tokens(src_ts)
 
-    let blocks: Vec<CommentBlock> = Vec.new()
-    let inlines: Vec<InlineComment> = Vec.new()
-    let pending: Vec<str> = Vec.new()
-    let li: u64 = 0u64
-    while li < src_lines.len() {
-        let line: view str = src_lines[li]
-        let trimmed: view str = trim_ws_slice(line)
-        if trimmed.is_empty() {
-            li = li + 1u64
-            continue
-        }
-        match find_line_comment_start(line) {
-            .Some(ci) => {
-                let code_part: view str = trim_ws_slice(line[0u64..ci])
-                let cmt_part: view str = trim_ws_slice(line[ci..line.len()])
-                if code_part.is_empty() {
-                    pending.push(cmt_part.to_owned())
-                } else {
-                    if pending.len() > 0u64 {
-                        let pfx: view str = comment_anchor_prefix(code_part)
-                        blocks.push(CommentBlock {
-                            lines: pending,
-                            anchor_full: code_part.to_owned(),
-                            anchor_pfx: pfx.to_owned(),
-                        })
-                        pending = Vec.new()
+    let comments: Vec<RawComment> = Vec.new()
+    let b: [u8] = src
+    let n: u64 = b.len()
+    let line_start: u64 = 0u64
+    let t_cursor: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || b[i] == 10u8 {
+            let line_end: u64 = if i > line_start && b[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            let line: view str = src[line_start..line_end]
+            match find_line_comment_start(line) {
+                .Some(ci) => {
+                    let cmt_abs: u64 = line_start + ci
+                    while t_cursor < src_toks.len() && src_toks[t_cursor].start.to_u64() < cmt_abs {
+                        t_cursor = t_cursor + 1u64
                     }
-                    inlines.push(InlineComment {
-                        code_trim: code_part.to_owned(),
-                        comment_trim: cmt_part.to_owned(),
+                    let code_part: view str = trim_ws_slice(line[0u64..ci])
+                    let cmt_part: view str = trim_ws_slice(line[ci..line.len()])
+                    comments.push(RawComment {
+                        text: cmt_part.to_owned(),
+                        is_inline: !code_part.is_empty(),
+                        tok_idx: t_cursor,
                     })
-                }
-            },
-            .None => {
-                if pending.len() > 0u64 {
-                    let pfx: view str = comment_anchor_prefix(trimmed)
-                    blocks.push(CommentBlock {
-                        lines: pending,
-                        anchor_full: trimmed.to_owned(),
-                        anchor_pfx: pfx.to_owned(),
-                    })
-                    pending = Vec.new()
-                }
-            },
+                },
+                .None => {},
+            }
+            line_start = i + 1u64
         }
-        li = li + 1u64
+        i = i + 1u64
     }
-    if pending.len() > 0u64 {
-        blocks.push(CommentBlock {
-            lines: pending,
-            anchor_full: "",
-            anchor_pfx: "",
-        })
-    }
-    if blocks.len() == 0u64 && inlines.len() == 0u64 {
+    if comments.len() == 0u64 {
         return formatted
     }
 
     let fmt_lines: Vec<str> = split_lines_view(formatted)
-    let b_used: Vec<bool> = Vec.with_capacity(blocks.len())
-    let bi0: u64 = 0u64
-    while bi0 < blocks.len() { b_used.push(false); bi0 = bi0 + 1u64 }
-    let i_used: Vec<bool> = Vec.with_capacity(inlines.len())
-    let ii0: u64 = 0u64
-    while ii0 < inlines.len() { i_used.push(false); ii0 = ii0 + 1u64 }
+    let n_lines: u64 = fmt_lines.len()
+    let lead_by_line: Vec<Vec<str>> = Vec.with_capacity(n_lines)
+    let inline_by_line: Vec<Vec<str>> = Vec.with_capacity(n_lines)
+    let li0: u64 = 0u64
+    while li0 < n_lines {
+        lead_by_line.push(Vec.new())
+        inline_by_line.push(Vec.new())
+        li0 = li0 + 1u64
+    }
+    let eof_cmts: Vec<str> = Vec.new()
+
+    let fmt_ts_opt: Option<TokenStream> = try { Option.Some(tokenize(formatted)?) } catch { SyntaxDiag { .. } => Option.None }
+    let aligned: bool = false
+    match fmt_ts_opt {
+        .Some(fmt_ts) => {
+            let fmt_toks: Vec<Token> = collect_non_comma_tokens(fmt_ts)
+            if fmt_toks.len() == src_toks.len() {
+                aligned = true
+                let ci2: u64 = 0u64
+                while ci2 < comments.len() {
+                    let rc: view RawComment = comments[ci2]
+                    if !rc.is_inline {
+                        if rc.tok_idx < fmt_toks.len() {
+                            let tl: u64 = if fmt_toks[rc.tok_idx].line > 0u32 { (fmt_toks[rc.tok_idx].line - 1u32).to_u64() } else { 0u64 }
+                            if tl < n_lines {
+                                lead_by_line[tl].push(rc.text.clone())
+                            } else {
+                                eof_cmts.push(rc.text.clone())
+                            }
+                        } else {
+                            eof_cmts.push(rc.text.clone())
+                        }
+                    } else {
+                        if rc.tok_idx > 0u64 && (rc.tok_idx - 1u64) < fmt_toks.len() {
+                            let anc: Token = fmt_toks[rc.tok_idx - 1u64]
+                            let al: u64 = if anc.end_line > 0u32 { (anc.end_line - 1u32).to_u64() } else { 0u64 }
+                            let next_same_line: bool = rc.tok_idx < fmt_toks.len()
+                                && fmt_toks[rc.tok_idx].line > 0u32
+                                && (fmt_toks[rc.tok_idx].line - 1u32).to_u64() == al
+                            if al < n_lines {
+                                if next_same_line {
+                                    // Formatter collapsed tokens after inline comment onto the same line:
+                                    // lift above the line to stay syntactically valid, lossless, and idempotent.
+                                    lead_by_line[al].push(rc.text.clone())
+                                } else {
+                                    inline_by_line[al].push(rc.text.clone())
+                                }
+                            } else {
+                                eof_cmts.push(rc.text.clone())
+                            }
+                        } else {
+                            eof_cmts.push(rc.text.clone())
+                        }
+                    }
+                    ci2 = ci2 + 1u64
+                }
+            }
+        },
+        .None => {},
+    }
+
+    if !aligned {
+        let rc_i: u64 = 0u64
+        while rc_i < comments.len() {
+            eof_cmts.push(comments[rc_i].text.clone())
+            rc_i = rc_i + 1u64
+        }
+    }
 
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(formatted.len() + 256u64)
-    let b_cursor: u64 = 0u64
-    let i_cursor: u64 = 0u64
     let fi: u64 = 0u64
-    while fi < fmt_lines.len() {
+    while fi < n_lines {
         let fl: view str = fmt_lines[fi]
-        let ft: view str = trim_ws_slice(fl)
         let f_ind: view str = leading_ws_slice(fl)
-        if !ft.is_empty() {
-            // Inject matching full-line comment block(s) immediately before this line.
-            let scan_b: u64 = b_cursor
-            while scan_b < blocks.len() {
-                if !b_used[scan_b] && !blocks[scan_b].anchor_full.is_empty() {
-                    let af: view str = blocks[scan_b].anchor_full
-                    let ap: view str = blocks[scan_b].anchor_pfx
-                    let matched: bool = ft == af
-                        || (ap.len() >= 4u64 && ft.starts_with(ap))
-                    if matched {
-                        let cl_i: u64 = 0u64
-                        while cl_i < blocks[scan_b].lines.len() {
-                            out.push_str(f_ind)
-                            out.push_str(blocks[scan_b].lines[cl_i])
-                            out.push_byte(10u8)
-                            cl_i = cl_i + 1u64
-                        }
-                        b_used[scan_b] = true
-                        if scan_b == b_cursor {
-                            while b_cursor < blocks.len() && b_used[b_cursor] {
-                                b_cursor = b_cursor + 1u64
-                            }
-                        }
-                        break
-                    }
-                }
-                scan_b = scan_b + 1u64
-            }
+        let lcs: view Vec<str> = lead_by_line[fi]
+        let k: u64 = 0u64
+        while k < lcs.len() {
+            out.push_str(f_ind)
+            out.push_str(lcs[k])
+            out.push_byte(10u8)
+            k = k + 1u64
         }
         out.push_str(fl)
-        if !ft.is_empty() {
-            let scan_i: u64 = i_cursor
-            while scan_i < inlines.len() {
-                if !i_used[scan_i] && inlines[scan_i].code_trim == ft {
-                    out.push_str("  ")
-                    out.push_str(inlines[scan_i].comment_trim)
-                    i_used[scan_i] = true
-                    if scan_i == i_cursor {
-                        while i_cursor < inlines.len() && i_used[i_cursor] {
-                            i_cursor = i_cursor + 1u64
-                        }
-                    }
-                    break
-                }
-                scan_i = scan_i + 1u64
-            }
+        let ics: view Vec<str> = inline_by_line[fi]
+        let m: u64 = 0u64
+        while m < ics.len() {
+            out.push_str("  ")
+            out.push_str(ics[m])
+            m = m + 1u64
         }
         out.push_byte(10u8)
         fi = fi + 1u64
     }
-    // Emit any remaining unmatched / EOF comment blocks so ZERO comments are ever lost.
-    let rem_b: u64 = 0u64
-    while rem_b < blocks.len() {
-        if !b_used[rem_b] {
-            let cl_i: u64 = 0u64
-            while cl_i < blocks[rem_b].lines.len() {
-                out.push_str(blocks[rem_b].lines[cl_i])
-                out.push_byte(10u8)
-                cl_i = cl_i + 1u64
-            }
-        }
-        rem_b = rem_b + 1u64
+    let ek: u64 = 0u64
+    while ek < eof_cmts.len() {
+        out.push_str(eof_cmts[ek])
+        out.push_byte(10u8)
+        ek = ek + 1u64
     }
     try { out.to_str()? } catch { std.Malformed { .. } => formatted }
 }

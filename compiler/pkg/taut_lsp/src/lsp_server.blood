@@ -121,11 +121,32 @@ fn strip_trailing_slash(p: view str) -> str {
     }
 }
 
-fn make_rel_path(root: view str, full: view str) -> str {
+fn normalize_dir_rel(raw: view str) -> str {
+    let s: str = raw.trim()
+    while s.starts_with("./") {
+        s = s[2u64..].clone()
+    }
+    while s.len() > 1u64 && s.ends_with("/") {
+        s = s[0u64..(s.len() - 1u64)].clone()
+    }
+    if s == "." { "" } else { s }
+}
+
+fn make_rel_path_with_src(root: view str, full: view str, src_dir: view str) -> str {
+    let eff_src: str = normalize_dir_rel(src_dir)
+    if eff_src.len() == 0u64 { eff_src = "src" }
     if root.len() > 0u64 {
         let r: str = strip_trailing_slash(root)
+        let custom_pfx: str = "${r}/${eff_src}/"
+        if full.starts_with(custom_pfx) {
+            return "src/${full[custom_pfx.len()..]}"
+        }
         if full.starts_with("${r}/") {
-            return full[(r.len() + 1u64)..].clone()
+            let rel: str = full[(r.len() + 1u64)..].clone()
+            if eff_src != "src" && rel.starts_with("${eff_src}/") {
+                return "src/${rel[(eff_src.len() + 1u64)..]}"
+            }
+            return rel
         }
     }
     // Single-file fallback (no `root_path`): normalize `.../src/Foo.tt` -> `src/Foo.tt`
@@ -148,6 +169,10 @@ fn make_rel_path(root: view str, full: view str) -> str {
         .Some(pos) => full[pos..].clone(),
         .None => full.to_owned(),
     }
+}
+
+fn make_rel_path(root: view str, full: view str) -> str {
+    make_rel_path_with_src(root, full, "src")
 }
 
 fn join_root_path(root: view str, rel: view str) -> str {
@@ -344,6 +369,8 @@ fn build_workspace_snapshot(state: view LspState, focus_uri: view str) -> LspSna
     let contents: Vec<str> = Vec.new()
     let seen_paths: std.Set<str> = std.Set.new()
 
+    let eff_src: str = read_manifest_src_dir(state.root_path)
+
     // 1. Open in-memory overlays take precedence over disk.
     let oi: u64 = 0u64
     while oi < state.open_uris.len() {
@@ -351,7 +378,7 @@ fn build_workspace_snapshot(state: view LspState, focus_uri: view str) -> LspSna
         match state.open_docs.get_view(u.to_owned()) {
             .Some(txt) => {
                 let fp: str = uri_to_path(u)
-                let rp: str = make_rel_path(state.root_path, fp)
+                let rp: str = make_rel_path_with_src(state.root_path, fp, eff_src)
                 let _ = seen_paths.insert(fp.clone())
                 rel_paths.push(rp)
                 full_paths.push(fp)
@@ -363,10 +390,10 @@ fn build_workspace_snapshot(state: view LspState, focus_uri: view str) -> LspSna
         oi = oi + 1u64
     }
 
-    // 2. Load remaining on-disk `.tt` files under `root_path` (if set).
+    // 2. Load remaining on-disk `.tt` files under `${root_path}/${eff_src}` (if set).
     if state.root_path.len() > 0u64 {
         let disk_files: Vec<str> = try {
-            taut_core.collect_tt_files(state.root_path)?
+            taut_core.collect_tt_files_in_src(state.root_path, eff_src)?
         } catch {
             std.sys.IoError { .. } => Vec.new(),
         }
@@ -384,7 +411,7 @@ fn build_workspace_snapshot(state: view LspState, focus_uri: view str) -> LspSna
                 match txt_opt {
                     .Some(txt) => {
                         let _ = seen_paths.insert(fp.clone())
-                        rel_paths.push(rel.to_owned())
+                        rel_paths.push(make_rel_path_with_src(state.root_path, fp, eff_src))
                         full_paths.push(fp.clone())
                         uris.push(path_to_uri(fp))
                         contents.push(txt)
@@ -407,7 +434,7 @@ fn build_workspace_snapshot(state: view LspState, focus_uri: view str) -> LspSna
         }
         match txt_opt {
             .Some(txt) => {
-                rel_paths.push(make_rel_path(state.root_path, fp))
+                rel_paths.push(make_rel_path_with_src(state.root_path, fp, eff_src))
                 full_paths.push(fp)
                 uris.push(focus_uri.to_owned())
                 contents.push(txt)
@@ -466,22 +493,47 @@ fn evidence_tag_label(tag: u8, bare_proved: bool) -> str {
     }
 }
 
-fn read_manifest_cache_dir(root_path: view str) -> str needs { std.sys.Fs } {
-    if root_path.len() == 0u64 { return ".taut-cache" }
+fn strip_toml_inline_comment(raw: view str) -> str {
+    let b: [u8] = raw
+    let in_q: bool = false
+    let esc: bool = false
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch: u8 = b[i]
+        if in_q {
+            if esc {
+                esc = false
+            } else if ch == 92u8 {
+                esc = true
+            } else if ch == 34u8 {
+                in_q = false
+            }
+        } else if ch == 34u8 {
+            in_q = true
+        } else if ch == 35u8 {
+            return raw[0u64..i].trim()
+        }
+        i = i + 1u64
+    }
+    raw.trim()
+}
+
+fn read_manifest_build_key(root_path: view str, key: view str) -> Option<str> needs { std.sys.Fs } {
+    if root_path.len() == 0u64 { return .None }
     let r: str = strip_trailing_slash(root_path)
     let toml_path: str = "${r}/taut.toml"
     let txt: str = try {
         std.sys.Fs.read_text(toml_path)?
     } catch {
-        std.sys.IoError { .. } => return ".taut-cache",
-        std.Malformed { .. } => return ".taut-cache",
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
     }
     let in_build: bool = false
     let lines: Vec<str> = txt.lines()
     let li: u64 = 0u64
     while li < lines.len() {
-        let t: str = lines[li].trim()
-        if t.len() == 0u64 || t.starts_with("#") {
+        let t: str = strip_toml_inline_comment(lines[li])
+        if t.len() == 0u64 {
             li = li + 1u64
             continue
         }
@@ -490,7 +542,7 @@ fn read_manifest_cache_dir(root_path: view str) -> str needs { std.sys.Fs } {
             li = li + 1u64
             continue
         }
-        if in_build && t.starts_with("cache_dir") {
+        if in_build {
             let eq_pos: u64 = 0u64
             let found_eq: bool = false
             let k: u64 = 0u64
@@ -504,12 +556,12 @@ fn read_manifest_cache_dir(root_path: view str) -> str needs { std.sys.Fs } {
             }
             if found_eq {
                 let lhs: str = t[0u64..eq_pos].trim()
-                if lhs == "cache_dir" {
+                if lhs == key {
                     let rhs: str = t[(eq_pos + 1u64)..].trim()
                     if rhs.len() >= 2u64 && rhs.starts_with("\"") && rhs.ends_with("\"") {
                         let inner: str = rhs[1u64..(rhs.len() - 1u64)].clone()
                         if inner.len() > 0u64 {
-                            return inner
+                            return .Some(inner)
                         }
                     }
                 }
@@ -517,7 +569,100 @@ fn read_manifest_cache_dir(root_path: view str) -> str needs { std.sys.Fs } {
         }
         li = li + 1u64
     }
-    ".taut-cache"
+    .None
+}
+
+fn read_manifest_cache_dir(root_path: view str) -> str needs { std.sys.Fs } {
+    match read_manifest_build_key(root_path, "cache_dir") {
+        .Some(v) => {
+            let n: str = normalize_dir_rel(v)
+            if n.len() > 0u64 { n } else { ".taut-cache" }
+        }
+        .None => ".taut-cache",
+    }
+}
+
+fn read_manifest_src_dir(root_path: view str) -> str needs { std.sys.Fs } {
+    match read_manifest_build_key(root_path, "src_dir") {
+        .Some(v) => {
+            let n: str = normalize_dir_rel(v)
+            if n.len() > 0u64 { n } else { "src" }
+        }
+        .None => "src",
+    }
+}
+
+fn find_ast_by_mod_name(asts: view Vec<Option<taut_syntax.Ast>>, mod_name: view str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < asts.len() {
+        match asts[i] {
+            .Some(a) => {
+                if taut_syntax.Ast.path_str(a, a.header.name) == mod_name {
+                    return .Some(i)
+                }
+            }
+            .None => {},
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn is_tmi_fresh_transitive(
+    root_path: view str,
+    mod_name: view str,
+    cur_ast: view taut_syntax.Ast,
+    asts: view Vec<Option<taut_syntax.Ast>>,
+    mut visited: std.Set<str>,
+) -> bool needs { std.sys.Fs } {
+    if visited.contains(mod_name.to_owned()) {
+        return true
+    }
+    let _ = visited.insert(mod_name.to_owned())
+    let tmi: taut_cache.TmiEntry = match try_read_module_tmi(root_path, mod_name) {
+        .Some(t) => t,
+        .None => return false,
+    }
+    let cur_fp_ast: [u8; 32] = taut_cache.compute_fp_ast(cur_ast)
+    if !taut_cache.digest_eq(tmi.fps.fp_ast, cur_fp_ast) {
+        return false
+    }
+    let dep_names: Vec<str> = Vec.new()
+    let dep_tfps: Vec<[u8; 32]> = Vec.new()
+    let dep_tags: Vec<u8> = Vec.new()
+    let ii: u64 = 0u64
+    while ii < cur_ast.imports.len() {
+        let imp: str = taut_syntax.Ast.path_str(cur_ast, cur_ast.imports[ii].path)
+        if !imp.starts_with("Core.") && imp != mod_name {
+            let dep_idx: u64 = match find_ast_by_mod_name(asts, imp) {
+                .Some(idx) => idx,
+                .None => return false,
+            }
+            let dep_ast_fresh: bool = match asts[dep_idx] {
+                .Some(da) => is_tmi_fresh_transitive(root_path, imp, da, asts, mut visited),
+                .None => false,
+            }
+            if !dep_ast_fresh {
+                return false
+            }
+            match try_read_module_tmi(root_path, imp) {
+                .Some(dtmi) => {
+                    dep_names.push(imp)
+                    dep_tfps.push(dtmi.fps.fp_proof_transitive)
+                    dep_tags.push(dtmi.evidence_tag)
+                }
+                .None => return false,
+            }
+        }
+        ii = ii + 1u64
+    }
+    let expected_tfp: [u8; 32] = taut_cache.compute_fp_assurance_transitive(
+        tmi.fps.fp_proof_local,
+        dep_names.view_of(),
+        dep_tfps.view_of(),
+        dep_tags.view_of(),
+    )
+    taut_cache.digest_eq(tmi.fps.fp_proof_transitive, expected_tfp)
 }
 
 fn try_read_module_tmi(root_path: view str, mod_name: view str) -> Option<taut_cache.TmiEntry> needs { std.sys.Fs } {
@@ -542,12 +687,13 @@ fn tmi_badge_for_ast(
     root_path: view str,
     mod_name: view str,
     ast: view taut_syntax.Ast,
+    asts: view Vec<Option<taut_syntax.Ast>>,
     fn_name_opt: Option<view str>,
 ) -> str needs { std.sys.Fs } {
     match try_read_module_tmi(root_path, mod_name) {
         .Some(tmi) => {
-            let cur_fp_ast: [u8; 32] = taut_cache.compute_fp_ast(ast)
-            if !taut_cache.digest_eq(tmi.fps.fp_ast, cur_fp_ast) {
+            let visited: std.Set<str> = std.Set.new()
+            if !is_tmi_fresh_transitive(root_path, mod_name, ast, asts, mut visited) {
                 return "Stale (re-verify)"
             }
             if tmi.evidence_tag == taut_cache.EVIDENCE_PROVED {
@@ -891,6 +1037,7 @@ fn decl_is_pub(d: view taut_syntax.TopDecl) -> bool {
 fn format_decl_hover_md(
     root_path: view str,
     ast: view taut_syntax.Ast,
+    asts: view Vec<Option<taut_syntax.Ast>>,
     d: view taut_syntax.TopDecl,
 ) -> str needs { std.sys.Fs } {
     let mname: str = taut_syntax.Ast.path_str(ast, ast.header.name)
@@ -954,8 +1101,8 @@ fn format_decl_hover_md(
         _ => nm.clone(),
     }
     let badge: str = match d {
-        taut_syntax.TopDecl.Fn(f) => tmi_badge_for_ast(root_path, mname, ast, .Some(ast.idents[f.name.to_u64()].name)),
-        _ => tmi_badge_for_ast(root_path, mname, ast, .None),
+        taut_syntax.TopDecl.Fn(f) => tmi_badge_for_ast(root_path, mname, ast, asts, .Some(ast.idents[f.name.to_u64()].name)),
+        _ => tmi_badge_for_ast(root_path, mname, ast, asts, .None),
     }
     let extra: str = match d {
         taut_syntax.TopDecl.Fn(f) => {
@@ -1181,7 +1328,7 @@ fn handle_hover(state: view LspState, doc: view JsonDoc, id_raw: view str) -> st
     let res: ResolvedDecl = resolve_symbol(snap, asts, cur_idx, qual, sym) ?? return make_jsonrpc_response(id_raw, "null")
     match asts[res.ast_idx] {
         .Some(ast) => {
-            let md: str = format_decl_hover_md(state.root_path, ast, ast.decls[res.decl_idx])
+            let md: str = format_decl_hover_md(state.root_path, ast, asts, ast.decls[res.decl_idx])
             let mj: str = json_str(md)
             make_jsonrpc_response(id_raw, "{\"contents\":{\"kind\":\"markdown\",\"value\":${mj}}}")
         }
@@ -1446,11 +1593,12 @@ fn handle_code_lens(state: view LspState, doc: view JsonDoc, id_raw: view str) -
     let params: u32 = json_get(doc, doc.root, "params") ?? return make_jsonrpc_response(id_raw, "[]")
     let td: u32 = json_get(doc, params, "textDocument") ?? return make_jsonrpc_response(id_raw, "[]")
     let uri: str = json_as_str(doc, json_get(doc, td, "uri") ?? return make_jsonrpc_response(id_raw, "[]")) ?? return make_jsonrpc_response(id_raw, "[]")
-    let text: str = get_doc_text(state, uri) ?? return make_jsonrpc_response(id_raw, "[]")
-    let ast: taut_syntax.Ast = try {
-        taut_syntax.parse_module(text, false)?
-    } catch {
-        taut_syntax.SyntaxDiag { .. } => return make_jsonrpc_response(id_raw, "[]"),
+    let snap: LspSnapshot = build_workspace_snapshot(state, uri)
+    let cur_idx: u64 = find_uri_idx(snap, uri) ?? return make_jsonrpc_response(id_raw, "[]")
+    let asts: Vec<Option<taut_syntax.Ast>> = parse_snapshot_asts(snap)
+    let ast: taut_syntax.Ast = match asts[cur_idx] {
+        .Some(a) => a,
+        .None => return make_jsonrpc_response(id_raw, "[]"),
     }
     let mname: str = taut_syntax.Ast.path_str(ast, ast.header.name)
     let lvl: str = taut_syntax.AssuranceLevel.as_str(ast.header.level)
@@ -1458,7 +1606,7 @@ fn handle_code_lens(state: view LspState, doc: view JsonDoc, id_raw: view str) -
     let mod_badge: str = if ast.header.level is taut_syntax.AssuranceLevel.L0 || ast.header.level is taut_syntax.AssuranceLevel.L1 {
         "Runtime"
     } else {
-        tmi_badge_for_ast(state.root_path, mname, ast, .None)
+        tmi_badge_for_ast(state.root_path, mname, ast, asts, .None)
     }
 
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -1476,7 +1624,7 @@ fn handle_code_lens(state: view LspState, doc: view JsonDoc, id_raw: view str) -
                 let f_badge: str = if ast.header.level is taut_syntax.AssuranceLevel.L0 || ast.header.level is taut_syntax.AssuranceLevel.L1 {
                     "Runtime"
                 } else {
-                    tmi_badge_for_ast(state.root_path, mname, ast, .Some(fnm))
+                    tmi_badge_for_ast(state.root_path, mname, ast, asts, .Some(fnm))
                 }
                 let rng: str = fmt_span_range(f.span)
                 let title: str = json_str("${lvl} · realm ${realm} · ${f_badge}")

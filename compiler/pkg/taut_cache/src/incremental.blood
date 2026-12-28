@@ -1384,64 +1384,139 @@ fn extract_imports_from_ast(ast: taut_syntax.Ast) -> Vec<str> {
     imports
 }
 
-fn eff_opt_cache_ver(opt: taut_js.JsOptConfig, erasure_hash: view str, emit_sourcemap: bool) -> str {
-    let opt_mode: u8 = if opt.erase_proved_checks { 2u8 } else if opt.enable_opt { 1u8 } else { 0u8 }
-    let sm_sfx: view str = if emit_sourcemap { "" } else { ":sm=0" }
-    if opt_mode == 0u8 {
-        if emit_sourcemap { COMPILER_CACHE_VERSION } else { "${COMPILER_CACHE_VERSION}${sm_sfx}" }
-    } else {
-        "${COMPILER_CACHE_VERSION}:opt=${opt_mode}:es=${erasure_hash}${sm_sfx}"
+fn normalize_rel_dir_opt(src_dir: view str) -> str {
+    let s: view str = src_dir
+    while s.starts_with("./") || s.starts_with(".\\") {
+        s = s[2u64..s.len()]
     }
+    while s.len() > 1u64 && (s.byte(s.len() - 1u64) == 47u8 || s.byte(s.len() - 1u64) == 92u8) {
+        s = s[0u64..(s.len() - 1u64)]
+    }
+    if s.is_empty() { "src" } else { s.to_owned() }
 }
 
-fn rel_root_prefix(root: view str, out_dir: view str) -> str {
-    let r: view str = root
-    while r.starts_with("./") || r.starts_with(".\\") {
-        r = r[2u64..r.len()]
-    }
-    while r.len() > 1u64 && (r.byte(r.len() - 1u64) == 47u8 || r.byte(r.len() - 1u64) == 92u8) {
-        r = r[0u64..(r.len() - 1u64)]
-    }
-    let o: view str = out_dir
-    while o.starts_with("./") || o.starts_with(".\\") {
-        o = o[2u64..o.len()]
-    }
-    while o.len() > 1u64 && (o.byte(o.len() - 1u64) == 47u8 || o.byte(o.len() - 1u64) == 92u8) {
-        o = o[0u64..(o.len() - 1u64)]
-    }
-    let sub: view str = if o == r || o == "." {
-        ""
-    } else if (r == "." || r.is_empty()) && !o.starts_with("/") && !o.starts_with("..") {
-        o
-    } else if o.starts_with(r) && o.len() > r.len() && (o.byte(r.len()) == 47u8 || o.byte(r.len()) == 92u8) {
-        o[(r.len() + 1u64)..o.len()]
-    } else {
-        ""
-    }
-    if sub.is_empty() { return "" }
-    let segs: u64 = 0u64
+fn split_path_segs_norm(p: view str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n: u64 = p.len()
     let start: u64 = 0u64
     let i: u64 = 0u64
-    while i <= sub.len() {
-        if i == sub.len() || sub.byte(i) == 47u8 || sub.byte(i) == 92u8 {
+    while i <= n {
+        if i == n || p.byte(i) == 47u8 || p.byte(i) == 92u8 {
             if i > start {
-                let seg: view str = sub[start..i]
-                if seg != "." {
-                    segs = segs + 1u64
+                let seg: view str = p[start..i]
+                if seg == "." {
+                    // skip
+                } else if seg == ".." {
+                    if out.len() > 0u64 && out[out.len() - 1u64] != ".." {
+                        let _ = try { out.pop()? } catch { _ => "" }
+                    } else if !p.starts_with("/") {
+                        out.push("..")
+                    }
+                } else {
+                    out.push(seg.to_owned())
                 }
             }
             start = i + 1u64
         }
         i = i + 1u64
     }
-    if segs == 0u64 { return "" }
+    out
+}
+
+fn strip_macos_private(p: view str) -> view str {
+    if p.starts_with("/private/var/") || p.starts_with("/private/tmp/") || p == "/private/var" || p == "/private/tmp" {
+        p[8u64..p.len()]
+    } else {
+        p
+    }
+}
+
+fn actual_cwd() -> str needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.command("/bin/pwd")
+    std.sys.arg(mut cmd, "-P")
+    let out_opt: Option<str> = try {
+        let out = std.sys.Process.run_status(cmd)?
+        let ok: bool = match out.status {
+            std.sys.Exit.Code(c) => c.to_i32() == 0i32,
+            _ => false,
+        }
+        if ok {
+            let raw_out: str = out.stdout
+            let e: u64 = raw_out.len()
+            while e > 0u64 && (raw_out.byte(e - 1u64) == 10u8 || raw_out.byte(e - 1u64) == 13u8) {
+                e = e - 1u64
+            }
+            if e > 0u64 {
+                let p: str = raw_out[0u64..e].clone()
+                Option.Some(p)
+            } else {
+                Option.None
+            }
+        } else {
+            Option.None
+        }
+    } catch {
+        _ => Option.None,
+    }
+    match out_opt {
+        .Some(v) => v,
+        .None => match std.sys.Env.var("PWD") { .Some(v) => v, .None => "" },
+    }
+}
+
+fn rel_root_prefix_with_cwd(root: view str, out_dir: view str, cwd: view str) -> str {
+    let abs_r: str = if root.starts_with("/") || cwd.is_empty() {
+        root.to_owned()
+    } else {
+        "${cwd}/${root}"
+    }
+    let abs_o: str = if out_dir.starts_with("/") || cwd.is_empty() {
+        out_dir.to_owned()
+    } else {
+        "${cwd}/${out_dir}"
+    }
+    let r_segs: Vec<str> = split_path_segs_norm(strip_macos_private(abs_r))
+    let o_segs: Vec<str> = split_path_segs_norm(strip_macos_private(abs_o))
+    let common: u64 = 0u64
+    while common < r_segs.len() && common < o_segs.len() && r_segs[common] == o_segs[common] {
+        common = common + 1u64
+    }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let s: u64 = 0u64
-    while s < segs {
+    let ui: u64 = common
+    while ui < o_segs.len() {
         out.push_str("../")
-        s = s + 1u64
+        ui = ui + 1u64
+    }
+    let di: u64 = common
+    while di < r_segs.len() {
+        out.push_str(r_segs[di])
+        out.push_byte(47u8)
+        di = di + 1u64
     }
     try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+fn eff_opt_cache_ver(opt: taut_js.JsOptConfig, erasure_hash: view str, emit_sourcemap: bool, eff_src: view str, rel_pfx: view str) -> str {
+    let opt_mode: u8 = if opt.erase_proved_checks { 2u8 } else if opt.enable_opt { 1u8 } else { 0u8 }
+    let sm_sfx: view str = if emit_sourcemap { "" } else { ":sm=0" }
+    let path_sfx: str = if eff_src == "src" && rel_pfx.is_empty() {
+        ""
+    } else {
+        ":src=${eff_src}:sp=${rel_pfx}"
+    }
+    if opt_mode == 0u8 {
+        if emit_sourcemap && path_sfx.is_empty() {
+            COMPILER_CACHE_VERSION
+        } else {
+            "${COMPILER_CACHE_VERSION}${sm_sfx}${path_sfx}"
+        }
+    } else {
+        "${COMPILER_CACHE_VERSION}:opt=${opt_mode}:es=${erasure_hash}${sm_sfx}${path_sfx}"
+    }
+}
+
+fn rel_root_prefix(root: view str, out_dir: view str) -> str {
+    rel_root_prefix_with_cwd(root, out_dir, "")
 }
 
 fn patch_sourcemap_src_prefix(map_bytes: [u8], pfx: view str, src_dir: view str) -> std.bytes.Bytes {
@@ -1478,8 +1553,8 @@ fn patch_sourcemap_src_prefix(map_bytes: [u8], pfx: view str, src_dir: view str)
                 let lead_up: view str = if rest.starts_with("../") { "../" } else { "" }
                 let body: view str = if lead_up.is_empty() { rest } else { rest[3u64..rest.len()] }
                 out.push_str(raw[0u64..after])
-                out.push_str(pfx)
                 out.push_str(lead_up)
+                out.push_str(pfx)
                 if eff_src != "src" && body.starts_with("src/") {
                     if eff_src != "." {
                         out.push_str(eff_src)
@@ -1499,7 +1574,6 @@ fn patch_sourcemap_src_prefix(map_bytes: [u8], pfx: view str, src_dir: view str)
 }
 
 fn build_cold_uncached(
-    root: view str,
     paths: Vec<str>,
     contents: Vec<str>,
     out_dir: view str,
@@ -1509,6 +1583,7 @@ fn build_cold_uncached(
     emit_pkg_json: bool,
     pkg_name: view str,
     src_dir: view str,
+    sm_pfx: view str,
     timer: std.time.Timer,
 ) -> IncrementalBuildResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let res: taut_js.JsBuildResult = taut_js.build_js_files_only_ex_opt_sm(paths, contents, runtime_check_specs, std.Set.new(), false, false, opt, emit_sourcemap)
@@ -1544,7 +1619,6 @@ fn build_cold_uncached(
             write_bytes_atomic("${out_dir}/${f.dts_file_name}", f.dts.view_of())?
             write_bytes_atomic("${out_dir}/${f.dmts_file_name}", f.dts.view_of())?
             if emit_sourcemap {
-                let sm_pfx: str = rel_root_prefix(root, out_dir)
                 let pm_b: std.bytes.Bytes = patch_sourcemap_src_prefix(f.source_map.view_of(), sm_pfx, src_dir)
                 let im_b: std.bytes.Bytes = patch_sourcemap_src_prefix(f.internal_source_map.view_of(), sm_pfx, src_dir)
                 write_bytes_atomic("${out_dir}/${f.map_file_name}", pm_b.view_of())?
@@ -1585,7 +1659,7 @@ pub fn build_project_incremental(
     cache_dir: view str,
     cache_enabled: bool,
     runtime_check_specs: bool,
-) -> IncrementalBuildResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+) -> IncrementalBuildResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     build_project_incremental_opt(root, out_dir, cache_dir, cache_enabled, runtime_check_specs, taut_js.JsOptConfig.none(), "")?
 }
 
@@ -1597,7 +1671,7 @@ pub fn build_project_incremental_opt(
     runtime_check_specs: bool,
     opt: taut_js.JsOptConfig,
     erasure_hash: view str,
-) -> IncrementalBuildResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+) -> IncrementalBuildResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     build_project_incremental_ex(root, out_dir, cache_dir, cache_enabled, runtime_check_specs, opt, erasure_hash, true, false)?
 }
 
@@ -1611,7 +1685,7 @@ pub fn build_project_incremental_ex(
     erasure_hash: view str,
     emit_sourcemap: bool,
     emit_pkg_json: bool,
-) -> IncrementalBuildResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+) -> IncrementalBuildResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     build_project_incremental_v2(root, out_dir, cache_dir, cache_enabled, runtime_check_specs, opt, erasure_hash, emit_sourcemap, emit_pkg_json, "", "src")?
 }
 
@@ -1627,10 +1701,16 @@ pub fn build_project_incremental_v2(
     emit_pkg_json: bool,
     pkg_name: view str,
     src_dir: view str,
-) -> IncrementalBuildResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+) -> IncrementalBuildResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let timer: std.time.Timer = std.time.Timer.start()
-    let eff_ver: str = eff_opt_cache_ver(opt, erasure_hash, emit_sourcemap)
-    let eff_src: view str = if src_dir.is_empty() { "src" } else { src_dir }
+    let eff_src: str = normalize_rel_dir_opt(src_dir)
+    let cwd: str = if emit_sourcemap && (root.starts_with("/") != out_dir.starts_with("/")) {
+        actual_cwd()
+    } else {
+        ""
+    }
+    let sm_pfx: str = rel_root_prefix_with_cwd(root, out_dir, cwd)
+    let eff_ver: str = eff_opt_cache_ver(opt, erasure_hash, emit_sourcemap, eff_src, sm_pfx)
     let collected: Vec<str> = taut_core.collect_tt_files_in_src(root, eff_src)?
     taut_core.sort_strs(mut collected)
     let n: u64 = collected.len()
@@ -1677,7 +1757,7 @@ pub fn build_project_incremental_v2(
     }
 
     if !cache_enabled {
-        return build_cold_uncached(root, paths, contents, out_dir, runtime_check_specs, opt, emit_sourcemap, emit_pkg_json, pkg_name, eff_src, timer)?
+        return build_cold_uncached(paths, contents, out_dir, runtime_check_specs, opt, emit_sourcemap, emit_pkg_json, pkg_name, eff_src, sm_pfx, timer)?
     }
 
     // Phase 1: compute raw source digests, peek headers, load cached `.tmi`s,
@@ -2272,7 +2352,6 @@ pub fn build_project_incremental_v2(
                     write_bytes_atomic("${out_dir}/${f.internal_file_name}", f.internal_js.view_of())?
                     write_bytes_atomic("${out_dir}/${f.dts_file_name}", f.dts.view_of())?
                     write_bytes_atomic("${out_dir}/${f.dmts_file_name}", f.dts.view_of())?
-                    let sm_pfx: str = if emit_sourcemap { rel_root_prefix(root, out_dir) } else { "" }
                     let pm_b: std.bytes.Bytes = if emit_sourcemap {
                         patch_sourcemap_src_prefix(f.source_map.view_of(), sm_pfx, eff_src)
                     } else {

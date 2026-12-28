@@ -191,6 +191,10 @@ test "lsp_hover_definition_symbols_completion_fmt_codeaction_codelens" {
         // Write a real `.tmi` v3 cache entry proving `Billing.Fee.calc` is bare-Proved
         // (and `helper` is only module-level `Proved (module)`).
         let z32: [u8; 32] = taut_cache.zero_digest()
+        let empty_names: Vec<str> = Vec.new()
+        let empty_fps: Vec<[u8; 32]> = Vec.new()
+        let empty_tags: Vec<u8> = Vec.new()
+        let fee_tfp: [u8; 32] = taut_cache.compute_fp_assurance_transitive(z32, empty_names.view_of(), empty_fps.view_of(), empty_tags.view_of())
         let tmi_entry: taut_cache.TmiEntry = taut_cache.TmiEntry {
             module_name: "Billing.Fee",
             file_name: "Billing.Fee.mjs",
@@ -207,7 +211,7 @@ test "lsp_hover_definition_symbols_completion_fmt_codeaction_codelens" {
                 fp_contracts: z32,
                 fp_codegen: z32,
                 fp_proof_local: z32,
-                fp_proof_transitive: z32,
+                fp_proof_transitive: fee_tfp,
             },
             js_bytes: std.bytes.Bytes.new(),
             dts_bytes: std.bytes.Bytes.new(),
@@ -324,6 +328,100 @@ test "lsp_hover_definition_symbols_completion_fmt_codeaction_codelens" {
         assert !r_hov_stale.messages[0u64].contains("Proved (bare)")
 
         // Cleanup test dir.
+        let _ = try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+fn mk_test_tmi(mn: str, fpa: [u8; 32], fpt: [u8; 32], bare: Vec<str>) -> taut_cache.TmiEntry {
+    let z32: [u8; 32] = taut_cache.zero_digest()
+    taut_cache.TmiEntry {
+        module_name: mn.clone(),
+        file_name: "${mn}.mjs",
+        dts_file_name: "${mn}.d.ts",
+        map_file_name: "${mn}.mjs.map",
+        runtime_check_specs: false,
+        evidence_tag: taut_cache.EVIDENCE_PROVED,
+        proved_by_z3_only: true,
+        fps: taut_cache.ModuleFingerprints {
+            fp_source: z32,
+            fp_ast: fpa,
+            fp_exports: z32,
+            fp_deps_exports: z32,
+            fp_contracts: z32,
+            fp_codegen: z32,
+            fp_proof_local: z32,
+            fp_proof_transitive: fpt,
+        },
+        js_bytes: std.bytes.Bytes.new(),
+        dts_bytes: std.bytes.Bytes.new(),
+        map_bytes: std.bytes.Bytes.new(),
+        exports: Vec.new(),
+        hoisted_len_caps: Vec.new(),
+        bare_proved_fns: bare.clone(),
+    }
+}
+
+test "lsp_transitive_tmi_staleness_and_custom_src_dir_and_inline_toml_comment" {
+    provide { std.sys.SystemFs } {
+        let root: str = "/tmp/taut_lsp_c148_proj"
+        let _ = try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => {} }
+        std.sys.Fs.make_dir_all("${root}/lib")?
+        std.sys.Fs.make_dir_all("${root}/evidence")?
+        let toml_s: str = "[package]\nname = \"lsp148\"\n[build]\nsrc_dir = \"lib/\" # trailing slash + inline comment\ncache_dir = \"evidence\" # custom cache dir\n"
+        std.sys.Fs.write_atomic("${root}/taut.toml", std.bytes.of_str(toml_s).view_of())?
+
+        let a_src: str = "module A\nlevel L3\nrealm shared\npub fn one() -> Int = 1\n"
+        let b_src: str = "module B\nlevel L3\nrealm shared\nimport A\npub fn also_one() -> Int = A.one()\n"
+        std.sys.Fs.write_atomic("${root}/lib/A.tt", std.bytes.of_str(a_src).view_of())?
+        std.sys.Fs.write_atomic("${root}/lib/B.tt", std.bytes.of_str(b_src).view_of())?
+
+        let a_ast: taut_syntax.Ast = try { taut_syntax.parse_module(a_src, false)? } catch { _ => { assert false; return } }
+        let b_ast: taut_syntax.Ast = try { taut_syntax.parse_module(b_src, false)? } catch { _ => { assert false; return } }
+        let z32: [u8; 32] = taut_cache.zero_digest()
+        let a_fp: [u8; 32] = taut_cache.compute_fp_ast(a_ast)
+        let b_fp: [u8; 32] = taut_cache.compute_fp_ast(b_ast)
+        let empty_names: Vec<str> = Vec.new()
+        let empty_fps: Vec<[u8; 32]> = Vec.new()
+        let empty_tags: Vec<u8> = Vec.new()
+        let a_tfp: [u8; 32] = taut_cache.compute_fp_assurance_transitive(z32, empty_names.view_of(), empty_fps.view_of(), empty_tags.view_of())
+        let b_tfp: [u8; 32] = taut_cache.compute_fp_assurance_transitive(z32, ["A"], [a_tfp], [taut_cache.EVIDENCE_PROVED])
+
+        std.sys.Fs.write_atomic("${root}/evidence/${taut_cache.cache_file_name("A")}", taut_cache.encode_tmi(mk_test_tmi("A", a_fp, a_tfp, ["A.one"])).view_of())?
+        std.sys.Fs.write_atomic("${root}/evidence/${taut_cache.cache_file_name("B")}", taut_cache.encode_tmi(mk_test_tmi("B", b_fp, b_tfp, ["B.also_one"])).view_of())?
+
+        let st: LspState = LspState.new()
+        let _ = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":${json_str(path_to_uri(root))}}}")
+
+        // 1. Opening `lib/B.tt` with `src_dir = "lib/"` produces ZERO diagnostics!
+        let a_uri: str = path_to_uri("${root}/lib/A.tt")
+        let b_uri: str = path_to_uri("${root}/lib/B.tt")
+        let rb_open: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":${json_str(b_uri)},\"languageId\":\"taut\",\"version\":1,\"text\":${json_str(b_src)}}}}")
+        assert rb_open.messages[0u64].contains("\"diagnostics\":[]")
+
+        // 2. Inline `# comment` on `cache_dir` resolved properly -> `Proved (bare)` on `B.also_one`!
+        let r_cl_ok: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/codeLens\",\"params\":{\"textDocument\":{\"uri\":${json_str(b_uri)}}}}")
+        assert r_cl_ok.messages[0u64].contains("Proved (bare)")
+        let r_hov_ok: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":${json_str(b_uri)}},\"position\":{\"line\":4,\"character\":8}}}")
+        assert r_hov_ok.messages[0u64].contains("Proved (bare)")
+        let r_def: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":${json_str(b_uri)}},\"position\":{\"line\":4,\"character\":29}}}")
+        assert r_def.messages[0u64].contains("lib/A.tt")
+
+        // 3. Unsaved `didChange` edit to `A.tt` (`1 -> 2`) makes `B.also_one` IMMEDIATELY `Stale (re-verify)`!
+        let a_edited: str = "module A\nlevel L3\nrealm shared\npub fn one() -> Int = 2\n"
+        let _ = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":${json_str(a_uri)},\"languageId\":\"taut\",\"version\":1,\"text\":${json_str(a_edited)}}}}")
+        let r_cl_stale: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/codeLens\",\"params\":{\"textDocument\":{\"uri\":${json_str(b_uri)}}}}")
+        assert r_cl_stale.messages[0u64].contains("Stale (re-verify)")
+        assert !r_cl_stale.messages[0u64].contains("Proved (bare)")
+        let r_hov_stale: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":${json_str(b_uri)}},\"position\":{\"line\":4,\"character\":8}}}")
+        assert r_hov_stale.messages[0u64].contains("Stale (re-verify)")
+        assert !r_hov_stale.messages[0u64].contains("Proved (bare)")
+
+        // 4. Close overlay and modify `lib/A.tt` on disk -> still `Stale (re-verify)`!
+        let _ = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":${json_str(a_uri)}}}}")
+        std.sys.Fs.write_atomic("${root}/lib/A.tt", std.bytes.of_str(a_edited).view_of())?
+        let r_cl_disk: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/codeLens\",\"params\":{\"textDocument\":{\"uri\":${json_str(b_uri)}}}}")
+        assert r_cl_disk.messages[0u64].contains("Stale (re-verify)")
+
         let _ = try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => {} }
     }
 }

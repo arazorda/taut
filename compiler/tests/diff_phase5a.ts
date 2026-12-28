@@ -362,6 +362,29 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       check(!existsSync(join(projDist, "SmDemo.mjs.map")), `§1 --stdin --no-sourcemap must prune stale SmDemo.mjs.map`);
       check(existsSync(join(projDist, "package.json")), `§1 --stdin --emit-pkg-json must emit package.json`);
 
+      // Sibling `--out dist2` and absolute `--out "$PWD/absolute"` + moving `src -> lib` invalidation
+      const sibProj = join(tmp, "sib_proj");
+      const sibOut = join(tmp, "dist2");
+      const sibCache = join(tmp, "sib_cache");
+      writeProjFile(sibProj, "src/SmDemo.tt", ttSrc);
+      const bsib2 = runBin(bin, ["build", "--js", "--sourcemap", "--cache-dir", sibCache, "sib_proj", "--out", "dist2"], { cwd: tmp });
+      check(bsib2.status === 0, `§1 sibling dist2 build failed: ${bsib2.stderr}`);
+      const s2Pub = JSON.parse(readFileSync(join(sibOut, "SmDemo.mjs.map"), "utf8")) as { sources: string[] };
+      const s2Int = JSON.parse(readFileSync(join(sibOut, "_internal/SmDemo.mjs.map"), "utf8")) as { sources: string[] };
+      check(existsSync(join(sibOut, s2Pub.sources[0]!)), `§1 sibling dist2 public map '${s2Pub.sources[0]}' must resolve`);
+      check(existsSync(join(sibOut, "_internal", s2Int.sources[0]!)), `§1 sibling dist2 internal map '${s2Int.sources[0]}' must resolve`);
+      // Move `src -> lib` with same cache dir: sourcemaps MUST update to `lib/SmDemo.tt`!
+      const absOut = join(sibProj, "absolute");
+      writeProjFile(sibProj, "taut.toml", `[package]\nname = "sib"\n[build]\nsrc_dir = "lib/"\n`);
+      writeProjFile(sibProj, "lib/SmDemo.tt", ttSrc);
+      rmSync(join(sibProj, "src"), { recursive: true, force: true });
+      const bAbs = runBin(bin, ["build", "--js", "--sourcemap", "--cache-dir", sibCache, ".", "--out", absOut], { cwd: sibProj });
+      check(bAbs.status === 0, `§1 src_dir='lib/' + absolute --out failed: ${bAbs.stderr}`);
+      const absPub = JSON.parse(readFileSync(join(absOut, "SmDemo.mjs.map"), "utf8")) as { sources: string[] };
+      const absInt = JSON.parse(readFileSync(join(absOut, "_internal/SmDemo.mjs.map"), "utf8")) as { sources: string[] };
+      check(absPub.sources[0] === "../lib/SmDemo.tt" && existsSync(join(absOut, absPub.sources[0]!)), `§1 abs public map expected '../lib/SmDemo.tt', got '${absPub.sources[0]}'`);
+      check(absInt.sources[0] === "../../lib/SmDemo.tt" && existsSync(join(absOut, "_internal", absInt.sources[0]!)), `§1 abs internal map expected '../../lib/SmDemo.tt', got '${absInt.sources[0]}'`);
+
       console.log(`  [§1] VLQ v3 sourcemaps, --no-sourcemap pruning, cache isolation & stack traces: OK`);
     }
 
@@ -623,6 +646,40 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         lsp.kill();
       }
       console.log(`  [§3] Live tautc lsp JSON-RPC 2.0 (9/9 capabilities + .tmi badge + -32601 + exit 0): OK`);
+
+      // Commit 148: Transitive `.tmi` staleness (A -> B), `src_dir = "lib"`, and inline `#` comment in `cache_dir`
+      const tProj = join(tmp, "lsp_trans_proj");
+      writeProjFile(tProj, "taut.toml", `[package]\nname = "lsp-trans"\n[build]\nsrc_dir = "lib"\ncache_dir = "evidence" # inline comment\n`);
+      const aV1 = `module A\nlevel L3\nrealm shared\npub fn one() -> Int\n  ensures match outcome { Ok(v) => v == 1, Fail(_) => false }\n= 1\n`;
+      const aV2 = `module A\nlevel L3\nrealm shared\npub fn one() -> Int\n  ensures match outcome { Ok(v) => v == 2, Fail(_) => false }\n= 2\n`;
+      const bSrc = `module B\nlevel L3\nrealm shared\nimport A\npub fn also_one() -> Int\n  ensures match outcome { Ok(v) => v == 1, Fail(_) => false }\n= A.one()\n`;
+      writeProjFile(tProj, "lib/A.tt", aV1);
+      writeProjFile(tProj, "lib/B.tt", bSrc);
+      const tvr = runBin(bin, ["verify", tProj]);
+      check(tvr.status === 0 && existsSync(join(tProj, "evidence")), `§3 transitive verify w/ custom evidence cache failed: ${tvr.stderr}\n${tvr.stdout}`);
+      const tLsp = new LspClient(bin, ["--stdio"]);
+      try {
+        await tLsp.request("initialize", { processId: process.pid, rootUri: pathToFileURL(tProj).href, capabilities: {} });
+        tLsp.notify("initialized", {});
+        const aUri = pathToFileURL(join(tProj, "lib/A.tt")).href;
+        const bUri = pathToFileURL(join(tProj, "lib/B.tt")).href;
+        tLsp.notify("textDocument/didOpen", { textDocument: { uri: bUri, languageId: "taut", version: 1, text: bSrc } });
+        const bDiag = await tLsp.waitForNotification("textDocument/publishDiagnostics");
+        check(bDiag.params?.diagnostics?.length === 0, `§3 lib/B.tt expected 0 diagnostics w/ src_dir='lib': ${JSON.stringify(bDiag)}`);
+        const bHov1 = await tLsp.request("textDocument/hover", { textDocument: { uri: bUri }, position: { line: 4, character: 9 } });
+        check(String(bHov1.result?.contents?.value ?? "").includes("Proved"), `§3 lib/B.tt hover must find evidence/.tmi Proved badge: ${JSON.stringify(bHov1)}`);
+        // Unsaved didChange on A.tt MUST make B.also_one stale immediately (0 Z3!)
+        tLsp.notify("textDocument/didOpen", { textDocument: { uri: aUri, languageId: "taut", version: 1, text: aV2 } });
+        await tLsp.waitForNotification("textDocument/publishDiagnostics");
+        const bHov2 = await tLsp.request("textDocument/hover", { textDocument: { uri: bUri }, position: { line: 4, character: 9 } });
+        check(String(bHov2.result?.contents?.value ?? "").includes("Stale"), `§3 editing dependency A via didChange MUST mark B.also_one Stale, got: ${JSON.stringify(bHov2)}`);
+        await tLsp.request("shutdown", null);
+        tLsp.notify("exit", null);
+        await tLsp.waitForExit();
+      } finally {
+        tLsp.kill();
+      }
+      console.log(`  [§3b] LSP transitive FP7 staleness + src_dir='lib' + inline '#' cache_dir comment: OK`);
     }
 
     // =========================================================================
@@ -708,16 +765,39 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       check("./_taut_ui" in uiPj.exports, `§4 ui dist/package.json must export ./_taut_ui: ${JSON.stringify(Object.keys(uiPj.exports))}`);
       check(runBin(bin, ["fmt", "--write", join(uiDir, "src")]).status === 0, `§4 fmt --write on ui src failed`);
       check(runBin(bin, ["check", uiDir]).status === 0, `§4 ui check must pass after fmt --write`);
+      // Commit 148: `tautc test` on UI template with pure `test` block MUST emit `_taut_ui.mjs` and pass on Bun & Node!
+      const uiCounterPath = join(uiDir, "src/App/Counter.tt");
+      writeFileSync(uiCounterPath, readFileSync(uiCounterPath, "utf8") + `\ntest "smoke" = { true }\n`, "utf8");
+      const uiTest = runBin(bin, ["test", "--runtime", runtimeFlag, "--no-cache", "--json", uiDir]);
+      check(uiTest.status === 0, `§4 ui tautc test (${runtimeFlag}) failed: ${uiTest.stderr}\n${uiTest.stdout}`);
+      const uiTestJson = JSON.parse(uiTest.stdout.trim()) as { total: number; passed: number; failed: number };
+      check(uiTestJson.total === 1 && uiTestJson.passed === 1 && uiTestJson.failed === 0, `§4 ui tautc test unexpected JSON: ${uiTest.stdout}`);
 
-      // Custom `src_dir = "lib"` end-to-end across check/verify/test/build/lock
+      // Custom `src_dir = "lib"` end-to-end across check/verify/test/build/lock/run/query/mutate-spec/audit --diff
       const libDir = join(tmp, "custom-src");
       writeProjFile(libDir, "taut.toml", `[package]\nname = "lib-app"\n[build]\nsrc_dir = "lib"\ncache_dir = ".custom-cache"\n[verify]\nz3_only = true\nseed = 7\n`);
-      writeProjFile(libDir, "lib/Demo.tt", `module Demo\nlevel L3\nrealm shared\npub export fn inc(x: Int) -> Int\n  requires x >= 0 && x <= 10\n= x + 1\ntest "inc ok" = inc(x: 1) == 2\n`);
+      writeProjFile(libDir, "lib/Demo.tt", `module Demo\nlevel L3\nrealm shared\npub export fn inc(x: Int) -> Int\n  requires x >= 0 && x <= 10\n  ensures match outcome { Ok(v) => v == x + 1, Fail(_) => false }\n= x + 1\ntest "inc ok" = inc(x: 1) == 2\n`);
       check(runBin(bin, ["check", libDir]).status === 0, `§4 src_dir=lib check failed`);
       check(runBin(bin, ["verify", libDir]).status === 0, `§4 src_dir=lib verify failed`);
       check(runBin(bin, ["test", libDir]).status === 0, `§4 src_dir=lib test failed`);
       check(runBin(bin, ["build", "--js", libDir, "--out", join(libDir, "out")]).status === 0, `§4 src_dir=lib build failed`);
       check(existsSync(join(libDir, "out/Demo.mjs.map")), `§4 minimal taut.toml must keep sourcemaps ON by default`);
+      check(runBin(bin, ["run", libDir, "--fn", "Demo.inc", "--args", '[{"t":"Int","v":3}]']).status === 0, `§4 src_dir=lib run failed`);
+      const qLib = runBin(bin, ["query", "inc", "--json", libDir]);
+      check(qLib.status === 0 && qLib.stdout.includes("Demo.inc"), `§4 src_dir=lib query failed: ${qLib.stdout}\n${qLib.stderr}`);
+      const audPlain = runBin(bin, ["audit", "--diff", libDir, "--json", libDir]);
+      check(audPlain.status === 0 && !audPlain.stdout.includes("added"), `§4 src_dir=lib audit --diff failed: ${audPlain.stdout}\n${audPlain.stderr}`);
+      const audZ3 = runBin(bin, ["audit", "--diff", libDir, "--z3", libDir]);
+      check(audZ3.status === 0 && audZ3.stdout.includes("AUTO-APPROVED"), `§4 src_dir=lib audit --diff --z3 failed: ${audZ3.stdout}\n${audZ3.stderr}`);
+      check(runBin(bin, ["mutate-spec", "--max-mutants", "2", libDir]).status === 0, `§4 src_dir=lib mutate-spec failed`);
+      // `tautc cache clean` safety guard: MUST refuse `cache_dir = "src"` and `.` without deleting user source!
+      const unsafeDir = join(tmp, "unsafe-clean");
+      writeProjFile(unsafeDir, "taut.toml", `[package]\nname = "unsafe"\n[build]\ncache_dir = "src"\n`);
+      writeProjFile(unsafeDir, "src/Keep.tt", `module Keep\nlevel L1\nrealm shared\npub fn k() -> Int = 1\n`);
+      check(runBin(bin, ["cache", "clean"], { cwd: unsafeDir }).status === 1 && existsSync(join(unsafeDir, "src/Keep.tt")), `§4 cache clean must refuse cache_dir='src' and preserve src/Keep.tt`);
+      check(runBin(bin, ["cache", "clean", "."], { cwd: unsafeDir }).status === 1 && existsSync(join(unsafeDir, "src/Keep.tt")), `§4 cache clean '.' must exit 1 and preserve files`);
+      check(runBin(bin, ["cache", "clean", "src"], { cwd: unsafeDir }).status === 1 && existsSync(join(unsafeDir, "src/Keep.tt")), `§4 cache clean 'src' must exit 1 and preserve files`);
+      check(runBin(bin, ["cache", "clean", unsafeDir], { cwd: tmp }).status === 1 && existsSync(join(unsafeDir, "src/Keep.tt")), `§4 cache clean <proj-root> must exit 1 and preserve project`);
       // P147-D: running from `.` with `src_dir = "lib"` and nested `out_dir = "out/dist"` resolves sourcemaps to real `lib/Demo.tt`!
       const libNestDir = join(tmp, "custom-src-nested");
       writeProjFile(libNestDir, "taut.toml", `[package]\nname = "lib-nest"\n[build]\nsrc_dir = "lib"\nout_dir = "out/dist"\ncache_dir = ".custom-cache"\n`);
@@ -758,6 +838,34 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       check(readFileSync(fmtFile, "utf8").includes("-- Preserve this note"), `§4 fmt --write must preserve '--' comment`);
       const chkGood = runBin(bin, ["fmt", "--check", fmtFile]);
       check(chkGood.status === 0, `§4 fmt --check expected exit 0 after --write: ${JSON.stringify(chkGood)}`);
+      // Commit 148: token-stream aligned comment positions (inline, prefix, duplicate-line) + idempotency
+      const cmtCase = [
+        `module CmtPos`,
+        `level L1`,
+        `realm shared`,
+        `pub fn alpha_two() -> Int = 2`,
+        `-- doc for alpha`,
+        `pub fn alpha(x: Int) -> Int = {`,
+        `  let r = x + 1`,
+        `  r`,
+        `}`,
+        `pub fn beta(x: Int) -> Int = {`,
+        `  -- doc for beta r`,
+        `  let r = x + 1`,
+        `  r`,
+        `}`,
+        `pub fn add(a: Int, b: Int) -> Int = a+b -- SAFETY: keep me`,
+        `test "smoke" = { true } -- keep me`,
+        ``,
+      ].join("\n");
+      const cf1 = runBin(bin, ["fmt"], { input: cmtCase });
+      check(cf1.status === 0, `§4 fmt comment position case failed: ${cf1.stderr}`);
+      const outC = cf1.stdout;
+      check(outC.indexOf("-- doc for alpha") > outC.indexOf("alpha_two") && outC.indexOf("-- doc for alpha") < outC.indexOf("pub fn alpha("), `§4 '-- doc for alpha' drifted:\n${outC}`);
+      check(outC.indexOf("-- doc for beta r") > outC.indexOf("pub fn beta("), `§4 '-- doc for beta r' jumped to alpha:\n${outC}`);
+      check(outC.includes("-- SAFETY: keep me") && outC.includes("-- keep me"), `§4 inline comments dropped:\n${outC}`);
+      const cf2 = runBin(bin, ["fmt"], { input: outC });
+      check(cf2.status === 0 && cf2.stdout === outC, `§4 fmt with comments must be strictly idempotent`);
 
       console.log(`  [§4] tautc init (3 templates), taut.toml defaults/overrides, fmt & --version: OK`);
     }
