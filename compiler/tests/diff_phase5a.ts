@@ -1779,6 +1779,100 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         c159Lsp.kill();
       }
 
+      // Commit 160: `is_lparen_delim_head` guard in `is_redundant_outer_lparen`, `saw_arrow = false` on `Eq`/`FatArrow` for `opaque type Mapper` (CLI + LSP + `tautc check`)
+      const c160Src = [
+        `module C160Fmt`,
+        `level L1`,
+        `realm shared`,
+        `pub opaque type Mapper = fn(Int) -> Array(`,
+        `  Int, -- elements`,
+        `)`,
+        `pub fn a_fn(`,
+        `  a: (Array(((Int), ())), Int),`,
+        `  b: Int, -- count`,
+        `) -> Int = b`,
+        `pub fn o_d(`,
+        `  handlers: Array(((fn(Int) -> Int), Text, Int)), -- dispatch table`,
+        `  q: Int, -- tail`,
+        `) -> Int = q`,
+        `pub fn o_g(`,
+        `  k: fn((((Int), (Int)), (Int, Int))) -> Int, -- about k`,
+        `  q: Int, -- about q`,
+        `) -> Int = {`,
+        `  -- body note`,
+        `  q`,
+        `}`,
+        `pub fn o_h(`,
+        `  k: (Array(((Int), Int, Int)), fn() -> Int, Int), -- about hk`,
+        `) -> Int = {`,
+        `  -- body h`,
+        `  0`,
+        `}`,
+        `pub struct Box(t) { v: t }`,
+        `pub struct S {`,
+        `  items: Array(((Int), (Int, Int))), -- field_items`,
+        `  boxed: Box(((Bool), (Int, Int))), -- field_boxed`,
+        `}`,
+        `pub fn n_p(`,
+        `  a: Array(((Int), (Int, Int))), -- param_a`,
+        `  b: Box(((Int), Array(Int))), -- param_b`,
+        `) -> Int = 0`,
+        ``,
+      ].join("\n");
+      const c160f1 = runBin(bin, ["fmt"], { input: c160Src });
+      const c160f2 = runBin(bin, ["fmt"], { input: c160f1.stdout });
+      check(c160f1.status === 0 && c160f2.status === 0 && c160f1.stdout === c160f2.stdout, `§4 c160 fmt failed or not idempotent:\n${c160f1.stderr}\n${c160f1.stdout}`);
+      const c160Out = c160f1.stdout;
+      check(c160Out.includes("-> Array(Int)  -- elements"), `§4 c160 opaque type Mapper return-type comment drifted:\n${c160Out}`);
+      check(c160Out.includes("b: Int,  -- count\n"), `§4 c160 a_fn count comment drifted:\n${c160Out}`);
+      check(
+        c160Out.includes("-- dispatch table\n") &&
+          c160Out.includes("q: Int,  -- tail\n") &&
+          c160Out.includes("-- about k\n") &&
+          c160Out.includes("q: Int,  -- about q\n") &&
+          c160Out.includes("-- body note\n  q") &&
+          c160Out.includes("-- about hk\n") &&
+          c160Out.includes("-- body h\n  0"),
+        `§4 c160 opus delim-head comments drifted:\n${c160Out}`,
+      );
+      check(
+        c160Out.includes("-- field_items\n") &&
+          c160Out.includes("-- field_boxed\n") &&
+          c160Out.includes("-- param_a\n") &&
+          c160Out.includes("-- param_b\n"),
+        `§4 c160 neon delim-head comments drifted:\n${c160Out}`,
+      );
+
+      const c160Dir = join(tmp, "c160_proj");
+      writeProjFile(c160Dir, "src/C160Fmt.tt", c160Src);
+      const c160Pre = runBin(bin, ["check", c160Dir]);
+      check(c160Pre.status === 0, `§4 c160 pre-fmt tautc check failed:\n${c160Pre.stderr}\n${c160Pre.stdout}`);
+      check(runBin(bin, ["fmt", "--write", join(c160Dir, "src/C160Fmt.tt")]).status === 0, `§4 c160 fmt --write failed`);
+      const c160Post = runBin(bin, ["check", c160Dir]);
+      check(c160Post.status === 0, `§4 c160 post-fmt tautc check failed:\n${c160Post.stderr}\n${c160Post.stdout}`);
+      check(runBin(bin, ["fmt", "--check", join(c160Dir, "src/C160Fmt.tt")]).status === 0, `§4 c160 fmt --check after write must pass`);
+
+      const c160LspDir = join(tmp, "c160_lsp");
+      writeProjFile(c160LspDir, "src/C160Fmt.tt", c160Src);
+      const c160Lsp = new LspClient(bin, ["--stdio"]);
+      try {
+        await c160Lsp.request("initialize", { processId: process.pid, rootUri: pathToFileURL(c160LspDir).href, capabilities: {} });
+        c160Lsp.notify("initialized", {});
+        const c160Uri = pathToFileURL(join(c160LspDir, "src/C160Fmt.tt")).href;
+        c160Lsp.notify("textDocument/didOpen", { textDocument: { uri: c160Uri, languageId: "taut", version: 1, text: c160Src } });
+        await c160Lsp.waitForNotification("textDocument/publishDiagnostics");
+        const c160FmtResp = await c160Lsp.request("textDocument/formatting", {
+          textDocument: { uri: c160Uri },
+          options: { tabSize: 2, insertSpaces: true },
+        });
+        check(Array.isArray(c160FmtResp.result) && c160FmtResp.result[0]?.newText === c160Out, `§4 c160 LSP formatting diverged from CLI fmt`);
+        await c160Lsp.request("shutdown", null);
+        c160Lsp.notify("exit", null);
+        await c160Lsp.waitForExit();
+      } finally {
+        c160Lsp.kill();
+      }
+
       console.log(`  [§4] tautc init (3 templates), taut.toml defaults/overrides, fmt & --version: OK`);
     }
 
