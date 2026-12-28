@@ -562,7 +562,112 @@ pub fn bad() -> Int uses { Std.Sql.Db, Write } fails Std.Sql.SqlError =
         ["RegionEscape"],
       );
 
-      console.log(`  [§1] Std.Sql parse/fmt/check/0B-pure + 26 static mode/effect/privacy/smuggling/region negatives (${engine}): OK`);
+      // 1o. Pipe (`|>`) forms MUST NOT bypass ANY Std.Sql compile-time security or Tx(r) region hook!
+      expectCheckFail(
+        "pipe-sql-read-dml-smuggling",
+        `module App.Neg
+level L1
+realm server
+import Std.Sql
+pub fn bad() -> Std.Sql.Sql(Std.Sql.SqlRead) =
+  "DELETE FROM users" |> Std.Sql.read(params: [])
+`,
+        ["DynamicSinkText"],
+      );
+      expectCheckFail(
+        "pipe-sql-write-unclosed-quote",
+        `module App.Neg
+level L1
+realm server
+import Std.Sql
+pub fn bad() -> Std.Sql.Sql(Std.Sql.SqlWrite) =
+  "INSERT INTO t VALUES ('abc" |> Std.Sql.write(params: [])
+`,
+        ["DynamicSinkText"],
+      );
+      expectCheckFail(
+        "pipe-sql-read-into-all-non-select",
+        `module App.Neg
+level L1
+realm server
+import Std.Sql
+pub struct Row { id: Int, }
+pub fn bad() -> Array(Row) uses { Std.Sql.Db } fails Std.Sql.SqlError =
+  Std.Sql.read(sql: "WHERE id = 1", params: []) |> Std.Sql.all(row: Row.schema)?
+`,
+        ["DynamicSinkText"],
+      );
+      expectCheckFail(
+        "direct-all-with-piped-sql-read-non-select",
+        `module App.Neg
+level L1
+realm server
+import Std.Sql
+pub struct Row { id: Int, }
+pub fn bad() -> Array(Row) uses { Std.Sql.Db } fails Std.Sql.SqlError =
+  Std.Sql.all(q: "WHERE id = 1" |> Std.Sql.read(params: []), row: Row.schema)?
+`,
+        ["DynamicSinkText"],
+      );
+      expectCheckFail(
+        "pipe-after-commit-tx-capture",
+        `module App.Neg
+level L1
+realm server
+import Std.Sql
+pub fn bad() -> Int uses { Std.Sql.Db, Write } fails Std.Sql.SqlError =
+  Std.Sql.transaction(body: fn(tx) => {
+    tx |> Std.Sql.after_commit(f: fn() => {
+      let _ = tx
+      ()
+    })
+    1
+  })?
+`,
+        ["RegionEscape"],
+      );
+      expectCheckFail(
+        "pipe-transaction-tx-return-escape",
+        `module App.Neg
+level L1
+realm server
+import Std.Sql
+pub fn bad() -> Std.Sql.Tx(Std.Sql.TxScope) uses { Std.Sql.Db, Write } fails Std.Sql.SqlError =
+  (fn(tx: Std.Sql.Tx(Std.Sql.TxScope)) => tx) |> Std.Sql.transaction()?
+`,
+        ["RegionEscape"],
+      );
+      expectCheckFail(
+        "pipe-transaction-tx-outer-ref-escape",
+        `module App.Neg
+level L1
+realm server
+import Std.Sql
+pub fn bad() -> Unit uses { Std.Sql.Db, Write } fails Std.Sql.SqlError = {
+  let slot: Ref(Array(Std.Sql.Tx(Std.Sql.TxScope))) = Ref.new([])
+  (fn(tx: Std.Sql.Tx(Std.Sql.TxScope)) => {
+    Ref.set(slot, [tx])
+  }) |> Std.Sql.transaction()?
+}
+`,
+        ["RegionEscape"],
+      );
+      expectCheckFail(
+        "pipe-transaction-tx-closure-escape",
+        `module App.Neg
+level L1
+realm server
+import Std.Sql
+pub fn bad() -> (fn() -> Unit) uses { Std.Sql.Db, Write } fails Std.Sql.SqlError =
+  (fn(tx: Std.Sql.Tx(Std.Sql.TxScope)) => fn() => {
+    let _ = tx
+    ()
+  }) |> Std.Sql.transaction()?
+`,
+        ["RegionEscape"],
+      );
+
+      console.log(`  [§1] Std.Sql parse/fmt/check/0B-pure + 34 static mode/effect/privacy/smuggling/region/pipe negatives (${engine}): OK`);
     }
 
     // -------------------------------------------------------------------------

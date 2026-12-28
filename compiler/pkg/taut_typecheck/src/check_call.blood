@@ -4774,6 +4774,8 @@ fn check_scope_spawn(
                 } else {
                     ctx.diag("ScopeEscapeForbidden", sp, "Task or closure capturing an inner scope cannot be spawned into an outer scope")
                 }
+            } else if expr_or_ty_escapes_std_sql_tx(ctx, cb_ty, a1.value) {
+                ctx.diag("RegionEscape", sp, "Transaction handle 'Tx(r)' or closure capturing it cannot be spawned into a Scope")
             }
             ret
         },
@@ -4833,6 +4835,8 @@ fn check_scope_finalizer(
                 } else {
                     ctx.diag("ScopeEscapeForbidden", sp, "Cleanup closure capturing an inner scope cannot be registered on an outer scope")
                 }
+            } else if expr_or_ty_escapes_std_sql_tx(ctx, cb_ty, a1.value) {
+                ctx.diag("RegionEscape", sp, "Transaction handle 'Tx(r)' or closure capturing it cannot be registered on a Scope")
             }
         },
         _ => {
@@ -5118,6 +5122,8 @@ fn check_ref_set(
         } else {
             ctx.diag("ScopeEscapeForbidden", sp, "Cannot store value capturing an inner scope region into an outer Ref")
         }
+    } else if expr_or_ty_escapes_std_sql_tx(ctx, vty, a1.value) {
+        ctx.diag("RegionEscape", sp, "Cannot store transaction handle 'Tx(r)' or closure capturing it into a Ref")
     }
     TY_UNIT
 }
@@ -8324,45 +8330,143 @@ fn filter_region_set_lt(mut pool: TypePool, rs: RegionSetId, max_excl: u32) -> R
 }
 
 @inline(never)
+fn lookup_any_std_sql_tx_def(env: TypeEnv) -> Option<DefId> {
+    match env.mod_name_to_idx.get_view_str("Std.Sql") {
+        Option.Some(midx) => lookup_sql_tx_def(env, midx.to_owned()),
+        Option.None => Option.None,
+    }
+}
+
+@inline(never)
+fn expr_or_ty_escapes_std_sql_tx(ctx: CheckCtx, val_ty: TypeId, val_expr: u32) -> bool {
+    if ctx.mod_name == "Std.Sql" { return false }
+    let tx_def: DefId = match lookup_any_std_sql_tx_def(ctx.env) {
+        Option.Some(d) => d,
+        Option.None => return false,
+    }
+    if ty_contains_opaque_def(ctx.env.pool, ctx.env.payloads, val_ty, tx_def, false) {
+        return true
+    }
+    if val_expr == taut_syntax.NO_ID { return false }
+    let refs: std.Set<str> = std.Set.new()
+    collect_expr_refs(ctx.ast, val_expr, mut refs)
+    for rname in refs.items_view() {
+        match ctx.lookup_local(rname) {
+            Option.Some(lty) => {
+                if ty_contains_opaque_def(ctx.env.pool, ctx.env.payloads, lty, tx_def, false) {
+                    return true
+                }
+            },
+            Option.None => {},
+        }
+    }
+    false
+}
+
+@inline(never)
+fn resolve_std_sql_callee_fn_idx(ctx: CheckCtx, expr_id: u32) -> Option<u32> {
+    let cur: u32 = unwrap_paren_expr(ctx.ast, expr_id)
+    while true {
+        match ctx.ast.exprs[cur.to_u64()].kind {
+            taut_syntax.ExprKind.TryProp { target } => { cur = unwrap_paren_expr(ctx.ast, target) },
+            taut_syntax.ExprKind.Call { callee, .. } => { cur = unwrap_paren_expr(ctx.ast, callee) },
+            _ => break,
+        }
+    }
+    let rev: Vec<str> = Vec.new()
+    let chain_ok: bool = true
+    while true {
+        match ctx.ast.exprs[cur.to_u64()].kind {
+            taut_syntax.ExprKind.Var { name } => { rev.push(ctx.ast.idents[name.to_u64()].name.clone()); break },
+            taut_syntax.ExprKind.PathExpr { path } => {
+                let psegs: Vec<str> = path_to_segs(ctx.ast, path)
+                let psi: u64 = psegs.len()
+                while psi > 0u64 { psi = psi - 1u64; rev.push(psegs[psi].clone()) }
+                break
+            },
+            taut_syntax.ExprKind.Field { target, field } => {
+                rev.push(ctx.ast.idents[field.to_u64()].name.clone())
+                cur = unwrap_paren_expr(ctx.ast, target)
+            },
+            _ => { chain_ok = false; break },
+        }
+    }
+    if !chain_ok || rev.len() == 0u64 { return Option.None }
+    let segs: Vec<str> = Vec.new()
+    let ri: u64 = rev.len()
+    while ri > 0u64 { ri = ri - 1u64; segs.push(rev[ri].clone()) }
+    let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, segs)
+    if lk.found && !lk.is_private && lk.kind == DECL_KIND_FN && lk.idx.to_u64() < ctx.env.fns.len() {
+        let fi: view FnInfo = ctx.env.fns[lk.idx.to_u64()]
+        if fi.mod_idx.to_u64() < ctx.env.modules.len() && ctx.env.modules[fi.mod_idx.to_u64()].name == "Std.Sql" {
+            return Option.Some(lk.idx)
+        }
+    }
+    Option.None
+}
+
+@inline(never)
 fn extract_direct_sql_read_sql_arg(ctx: CheckCtx, expr_id: u32) -> Option<(u32, taut_syntax.NodeSpan)> {
+    if expr_id == taut_syntax.NO_ID { return Option.None }
     let inner_id: u32 = unwrap_paren_expr(ctx.ast, expr_id)
     match ctx.ast.exprs[inner_id.to_u64()].kind {
         taut_syntax.ExprKind.Call { callee, args } => {
             if args.len < 1u32 { return Option.None }
-            let cur: u32 = unwrap_paren_expr(ctx.ast, callee)
-            let rev: Vec<str> = Vec.new()
-            let chain_ok: bool = true
-            while true {
-                match ctx.ast.exprs[cur.to_u64()].kind {
-                    taut_syntax.ExprKind.Var { name } => { rev.push(ctx.ast.idents[name.to_u64()].name.clone()); break },
-                    taut_syntax.ExprKind.PathExpr { path } => {
-                        let psegs: Vec<str> = path_to_segs(ctx.ast, path)
-                        let psi: u64 = psegs.len()
-                        while psi > 0u64 { psi = psi - 1u64; rev.push(psegs[psi].clone()) }
-                        break
-                    },
-                    taut_syntax.ExprKind.Field { target, field } => {
-                        rev.push(ctx.ast.idents[field.to_u64()].name.clone())
-                        cur = unwrap_paren_expr(ctx.ast, target)
-                    },
-                    _ => { chain_ok = false; break },
-                }
+            match resolve_std_sql_callee_fn_idx(ctx, callee) {
+                Option.Some(fidx) => {
+                    if ctx.env.fns[fidx.to_u64()].name == "read" {
+                        let a0: view taut_syntax.CallArg = ctx.ast.call_args[args.start.to_u64()]
+                        return Option.Some((a0.value, a0.span))
+                    }
+                    Option.None
+                },
+                Option.None => Option.None,
             }
-            if !chain_ok || rev.len() == 0u64 { return Option.None }
-            let segs: Vec<str> = Vec.new()
-            let ri: u64 = rev.len()
-            while ri > 0u64 { ri = ri - 1u64; segs.push(rev[ri].clone()) }
-            let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, segs)
-            if lk.found && !lk.is_private && lk.kind == DECL_KIND_FN && lk.idx.to_u64() < ctx.env.fns.len() {
-                let fi: view FnInfo = ctx.env.fns[lk.idx.to_u64()]
-                if fi.name == "read" && fi.mod_idx.to_u64() < ctx.env.modules.len() && ctx.env.modules[fi.mod_idx.to_u64()].name == "Std.Sql" {
-                    let a0: view taut_syntax.CallArg = ctx.ast.call_args[args.start.to_u64()]
-                    return Option.Some((a0.value, a0.span))
-                }
+        },
+        taut_syntax.ExprKind.Pipe { left, right } => {
+            match resolve_std_sql_callee_fn_idx(ctx, right) {
+                Option.Some(fidx) => {
+                    if ctx.env.fns[fidx.to_u64()].name == "read" {
+                        return Option.Some((left, ctx.ast.exprs[left.to_u64()].span))
+                    }
+                    Option.None
+                },
+                Option.None => Option.None,
             }
-            Option.None
         },
         _ => Option.None,
+    }
+}
+
+@inline(never)
+fn build_sql_tx_body_hint(mut ctx: CheckCtx, fidx: u32, tx_fresh_reg: u32) -> TypeId {
+    let finfo: FnInfo = ctx.env.fns[fidx.to_u64()].clone()
+    if finfo.param_types.len() != 1u64 { return TypeId { raw: NO_TYPE } }
+    let qids: Vec<u32> = Vec.new()
+    collect_quant_var_ids(ctx.env.pool, finfo.param_types[0u64], mut qids)
+    let imap: SubstMap = SubstMap.new()
+    let p0: TypeId = if qids.len() > 0u64 {
+        instantiate_type_vars(mut ctx.env.pool, finfo.param_types[0u64], qids.view_of(), mut imap)
+    } else {
+        finfo.param_types[0u64]
+    }
+    let tx_rs: RegionSetId = region_set_from_single(mut ctx.env.pool, tx_fresh_reg)
+    match ctx.env.pool.kind(p0) {
+        TypeKind.Fn { params: fp_tx, ret: fr_tx, fails: ff_tx, uses: fu_tx, regions: frg_tx } => {
+            if fp_tx.len == 1u32 {
+                let tx_p0: TypeId = propagate_regions_into_ty(mut ctx.env.pool, ctx.env.pool.id_at(fp_tx, 0u32), tx_rs)
+                let ps_tx: [TypeId; 1] = [tx_p0]
+                let fs_tx: Vec<TypeId> = Vec.with_capacity(ff_tx.len.to_u64())
+                let fi_tx: u32 = 0u32
+                while fi_tx < ff_tx.len { fs_tx.push(ctx.env.pool.id_at(ff_tx, fi_tx)); fi_tx = fi_tx + 1u32 }
+                let us_tx: Vec<u32> = Vec.with_capacity(fu_tx.len.to_u64())
+                let ui_tx: u32 = 0u32
+                while ui_tx < fu_tx.len { us_tx.push(ctx.env.pool.u32_at(fu_tx, ui_tx)); ui_tx = ui_tx + 1u32 }
+                return ctx.env.pool.mk_fn(ps_tx, fr_tx, fs_tx.view_of(), us_tx.view_of(), frg_tx)
+            }
+            p0
+        },
+        _ => p0,
     }
 }
 
@@ -8370,44 +8474,50 @@ fn extract_direct_sql_read_sql_arg(ctx: CheckCtx, expr_id: u32) -> Option<(u32, 
 fn check_std_sql_call_hooks(
     mut ctx: CheckCtx,
     finfo: FnInfo,
+    has_pipe_lhs: bool,
+    pipe_lhs_expr: u32,
     args_sr: taut_syntax.SliceRange,
     arg_tys: [TypeId],
     arg_spans: [taut_syntax.NodeSpan],
 ) {
-    if args_sr.len < 1u32 { return }
+    let total_args: u64 = args_sr.len.to_u64() + (if has_pipe_lhs { 1u64 } else { 0u64 })
+    if total_args < 1u64 { return }
+    let a0_expr: u32 = if has_pipe_lhs { pipe_lhs_expr } else { ctx.ast.call_args[args_sr.start.to_u64()].value }
+    let a0_span: taut_syntax.NodeSpan = if has_pipe_lhs {
+        if pipe_lhs_expr != taut_syntax.NO_ID { ctx.ast.exprs[pipe_lhs_expr.to_u64()].span } else { arg_spans[0u64] }
+    } else {
+        ctx.ast.call_args[args_sr.start.to_u64()].span
+    }
     if finfo.name == "read" && arg_tys.len() >= 1u64 && is_static_text(ctx.env.pool, arg_tys[0u64]) {
-        let a0_sql: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
-        match collect_static_str_values(ctx, a0_sql.value) {
+        match collect_static_str_values(ctx, a0_expr) {
             Option.Some(lits) => {
                 let li: u64 = 0u64
                 while li < lits.len() {
                     match validate_sql_read_fragment(lits[li]) {
-                        Option.Some(msg) => { ctx.diag("DynamicSinkText", a0_sql.span, msg); break },
+                        Option.Some(msg) => { ctx.diag("DynamicSinkText", a0_span, msg); break },
                         Option.None => {},
                     }
                     li = li + 1u64
                 }
             },
-            Option.None => ctx.diag("DynamicSinkText", a0_sql.span, "Sql.read requires statically verifiable StaticText literal(s)"),
+            Option.None => ctx.diag("DynamicSinkText", a0_span, "Sql.read requires statically verifiable StaticText literal(s)"),
         }
     } else if finfo.name == "write" && arg_tys.len() >= 1u64 && is_static_text(ctx.env.pool, arg_tys[0u64]) {
-        let a0_sql: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
-        match collect_static_str_values(ctx, a0_sql.value) {
+        match collect_static_str_values(ctx, a0_expr) {
             Option.Some(lits) => {
                 let li: u64 = 0u64
                 while li < lits.len() {
                     match validate_sql_write_literal(lits[li]) {
-                        Option.Some(msg) => { ctx.diag("DynamicSinkText", a0_sql.span, msg); break },
+                        Option.Some(msg) => { ctx.diag("DynamicSinkText", a0_span, msg); break },
                         Option.None => {},
                     }
                     li = li + 1u64
                 }
             },
-            Option.None => ctx.diag("DynamicSinkText", a0_sql.span, "Sql.write requires statically verifiable StaticText literal(s)"),
+            Option.None => ctx.diag("DynamicSinkText", a0_span, "Sql.write requires statically verifiable StaticText literal(s)"),
         }
     } else if finfo.name == "all" || finfo.name == "one" || finfo.name == "maybe_one" {
-        let a0_q: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
-        match extract_direct_sql_read_sql_arg(ctx, a0_q.value) {
+        match extract_direct_sql_read_sql_arg(ctx, a0_expr) {
             Option.Some((sql_expr_id, sql_sp)) => {
                 match collect_static_str_values(ctx, sql_expr_id) {
                     Option.Some(lits) => {
@@ -8427,7 +8537,7 @@ fn check_std_sql_call_hooks(
             },
             Option.None => {},
         }
-    } else if finfo.name == "after_commit" && args_sr.len >= 2u32 && arg_tys.len() >= 2u64 {
+    } else if finfo.name == "after_commit" && total_args >= 2u64 && arg_tys.len() >= 2u64 {
         let tx_arg_rs: RegionSetId = ctx.env.pool.union_regions(
             collect_ty_regions(mut ctx.env.pool, arg_tys[0u64]),
             collect_nominal_captured_regions(mut ctx.env.pool, arg_tys[0u64]),
@@ -8465,7 +8575,8 @@ fn check_std_sql_call_hooks(
         if !tx_captured {
             match lookup_sql_tx_def(ctx.env, finfo.mod_idx) {
                 Option.Some(tx_def) => {
-                    let a1_cb: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
+                    let a1_idx: u32 = if has_pipe_lhs { args_sr.start } else { args_sr.start + 1u32 }
+                    let a1_cb: view taut_syntax.CallArg = ctx.ast.call_args[a1_idx.to_u64()]
                     let cb_refs: std.Set<str> = std.Set.new()
                     collect_expr_refs(ctx.ast, a1_cb.value, mut cb_refs)
                     for rname in cb_refs.items_view() {
@@ -8496,6 +8607,7 @@ fn check_std_sql_tx_escape(
     tx_fresh_reg: u32,
     ret_out: TypeId,
     arg_tys: [TypeId],
+    body_arg_expr: u32,
     sp: taut_syntax.NodeSpan,
 ) {
     let ret_tx_regs: RegionSetId = ctx.env.pool.union_regions(
@@ -8525,6 +8637,35 @@ fn check_std_sql_tx_escape(
             Option.None => {},
         }
     }
+    // Also catch explicitly-annotated `fn(tx: Tx(TxScope)) => fn() => ... tx ...` returning a closure capturing `tx`.
+    if !tx_escaped && body_arg_expr != taut_syntax.NO_ID {
+        let lam_id: u32 = unwrap_paren_expr(ctx.ast, body_arg_expr)
+        match ctx.ast.exprs[lam_id.to_u64()].kind {
+            taut_syntax.ExprKind.Lambda { params, body: lbody, .. } => {
+                if params.len == 1u32 {
+                    let tx_nm: str = ctx.ast.idents[ctx.ast.lambda_params[params.start.to_u64()].name.to_u64()].name.clone()
+                    let tail_id: u32 = unwrap_paren_expr(ctx.ast, lbody)
+                    while true {
+                        match ctx.ast.exprs[tail_id.to_u64()].kind {
+                            taut_syntax.ExprKind.Block { tail, .. } => {
+                                if tail != taut_syntax.NO_ID { tail_id = unwrap_paren_expr(ctx.ast, tail) } else { break }
+                            },
+                            _ => break,
+                        }
+                    }
+                    match ctx.ast.exprs[tail_id.to_u64()].kind {
+                        taut_syntax.ExprKind.Lambda { .. } => {
+                            let lrefs: std.Set<str> = std.Set.new()
+                            collect_expr_refs(ctx.ast, tail_id, mut lrefs)
+                            if lrefs.contains(tx_nm) { tx_escaped = true }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
     if tx_escaped {
         ctx.diag("RegionEscape", sp, "Transaction handle 'Tx(r)' or closure capturing it cannot escape 'Sql.transaction'")
     }
@@ -8547,14 +8688,18 @@ fn check_user_fn_call_pipe_ex(
     ctx.in_await_target = false
     let direct_pipe_lam: bool = ctx.pipe_lhs_is_lambda
     ctx.pipe_lhs_is_lambda = false
+    let direct_pipe_lhs_expr: u32 = ctx.pipe_lhs_expr
+    let direct_pipe_tx_reg: u32 = ctx.pipe_sql_tx_reg
+    ctx.pipe_sql_tx_reg = 0u32
     let finfo_mod_name: str = if finfo.mod_idx.to_u64() < ctx.env.modules.len() {
         ctx.env.modules[finfo.mod_idx.to_u64()].name.clone()
     } else {
         ""
     }
     let is_std_sql: bool = finfo_mod_name == "Std.Sql"
-    let is_sql_transaction: bool = is_std_sql && finfo.name == "transaction" && !has_pipe_lhs && finfo.param_types.len() == 1u64
+    let is_sql_transaction: bool = is_std_sql && finfo.name == "transaction" && finfo.param_types.len() == 1u64
     let tx_fresh_reg: u32 = 0u32
+    let pushed_tx_reg_here: bool = false
     let total_args: u64 = args_sr.len.to_u64() + (if has_pipe_lhs { 1u64 } else { 0u64 })
     if total_args != finfo.param_names.len() {
         ctx.diag("ArityMismatch", sp, "Function '${finfo.name}' expects ${finfo.param_names.len()} argument(s), got ${total_args}")
@@ -8581,9 +8726,14 @@ fn check_user_fn_call_pipe_ex(
     // Phase 6F: Allocate a fresh existential region `r` for `Tx(r)` in `Std.Sql.transaction`
     // so `tx` cannot escape via return, outer `Ref`, outer `Scope.spawn`, or `Sql.after_commit`.
     if is_sql_transaction && inst_params.len() == 1u64 {
-        tx_fresh_reg = ctx.alloc_region()
-        let _ = ctx.scoped_cap_regions.insert(tx_fresh_reg)
-        ctx.active_tx_regions.push(tx_fresh_reg)
+        if has_pipe_lhs && direct_pipe_tx_reg != 0u32 {
+            tx_fresh_reg = direct_pipe_tx_reg
+        } else {
+            tx_fresh_reg = ctx.alloc_region()
+            let _ = ctx.scoped_cap_regions.insert(tx_fresh_reg)
+            ctx.active_tx_regions.push(tx_fresh_reg)
+            pushed_tx_reg_here = true
+        }
         let tx_rs: RegionSetId = region_set_from_single(mut ctx.env.pool, tx_fresh_reg)
         match ctx.env.pool.kind(inst_params[0u64]) {
             TypeKind.Fn { params: fp_tx, ret: fr_tx, fails: ff_tx, uses: fu_tx, regions: frg_tx } => {
@@ -8911,11 +9061,11 @@ fn check_user_fn_call_pipe_ex(
         }
         i = i + 1u32
     }
-    if is_sql_transaction && tx_fresh_reg != 0u32 && ctx.active_tx_regions.len() > 0u64 {
+    if pushed_tx_reg_here && ctx.active_tx_regions.len() > 0u64 {
         let _ = try { ctx.active_tx_regions.pop()? } catch { _ => 0u32 }
     }
-    if is_std_sql && !has_pipe_lhs {
-        check_std_sql_call_hooks(mut ctx, finfo, args_sr, arg_tys.view_of(), arg_spans.view_of())
+    if is_std_sql {
+        check_std_sql_call_hooks(mut ctx, finfo, has_pipe_lhs, direct_pipe_lhs_expr, args_sr, arg_tys.view_of(), arg_spans.view_of())
     }
     // Post-unification validation: enforce nominal invariance on Opaque/Fn arguments,
     // contravariant/covariant assignability, and deferred defining-module opaque wraps
@@ -9309,7 +9459,14 @@ fn check_user_fn_call_pipe_ex(
     let ret_out: TypeId = substitute_ty(mut ctx.env.pool, inst_ret, subst)
     let ret_out: TypeId = propagate_implicit_builder_reg(mut ctx, ret_out, arg_tys.view_of())
     if is_sql_transaction && tx_fresh_reg != 0u32 {
-        check_std_sql_tx_escape(mut ctx, finfo, tx_fresh_reg, ret_out, arg_tys.view_of(), sp)
+        let body_expr_tx: u32 = if has_pipe_lhs {
+            direct_pipe_lhs_expr
+        } else if args_sr.len >= 1u32 {
+            ctx.ast.call_args[args_sr.start.to_u64()].value
+        } else {
+            taut_syntax.NO_ID
+        }
+        check_std_sql_tx_escape(mut ctx, finfo, tx_fresh_reg, ret_out, arg_tys.view_of(), body_expr_tx, sp)
     }
     let arg_reg_union: RegionSetId = RegionSetId { raw: 0u32 }
     let rui: u64 = 0u64
@@ -10585,12 +10742,34 @@ pub fn check_pipe_call(
     let direct_await_p: bool = ctx.in_await_target
     let prev_lam_lhs: bool = ctx.pipe_lhs_is_lambda
     let prev_lam_expr: u32 = ctx.pipe_lhs_expr
+    let prev_pipe_tx_reg: u32 = ctx.pipe_sql_tx_reg
     ctx.in_await_target = false
     ctx.retry_saw_non_idempotent = false
     // Forward `Domain.from_*` base type to ANY pipe LHS expression (blocks, `if`, `match`, parens;
     // matches Phase 0A `typecheck.ts:7587`, `Astra #7`).
     let lit_base_hint: TypeId = try_resolve_pipe_domain_base(ctx, right)
-    let lty: TypeId = check_expr(mut ctx, left, lit_base_hint)
+    let pipe_tx_reg_alloc: u32 = 0u32
+    let eff_lhs_hint: TypeId = if lit_base_hint.raw != NO_TYPE {
+        lit_base_hint
+    } else {
+        match resolve_std_sql_callee_fn_idx(ctx, right) {
+            Option.Some(fidx_p) => {
+                if ctx.env.fns[fidx_p.to_u64()].name == "transaction" {
+                    pipe_tx_reg_alloc = ctx.alloc_region()
+                    let _ = ctx.scoped_cap_regions.insert(pipe_tx_reg_alloc)
+                    ctx.active_tx_regions.push(pipe_tx_reg_alloc)
+                    build_sql_tx_body_hint(mut ctx, fidx_p, pipe_tx_reg_alloc)
+                } else {
+                    TypeId { raw: NO_TYPE }
+                }
+            },
+            Option.None => TypeId { raw: NO_TYPE },
+        }
+    }
+    let lty: TypeId = check_expr(mut ctx, left, eff_lhs_hint)
+    if pipe_tx_reg_alloc != 0u32 && ctx.active_tx_regions.len() > 0u64 {
+        let _ = try { ctx.active_tx_regions.pop()? } catch { _ => 0u32 }
+    }
     let left_saw_ni: bool = ctx.retry_saw_non_idempotent
     ctx.retry_saw_non_idempotent = prev_ni || left_saw_ni
     let left_is_block: bool = match ctx.ast.exprs[left.to_u64()].kind {
@@ -10602,6 +10781,7 @@ pub fn check_pipe_call(
         _ => false,
     }
     ctx.pipe_lhs_expr = left
+    ctx.pipe_sql_tx_reg = pipe_tx_reg_alloc
     let rhs_has_q: bool = match ctx.ast.exprs[right.to_u64()].kind {
         taut_syntax.ExprKind.TryProp { .. } => true,
         _ => false,
@@ -10613,6 +10793,7 @@ pub fn check_pipe_call(
     ctx.hint_only = false
     ctx.pipe_lhs_is_lambda = prev_lam_lhs
     ctx.pipe_lhs_expr = prev_lam_expr
+    ctx.pipe_sql_tx_reg = prev_pipe_tx_reg
     // Match Phase 0A `typecheck.ts:7555-7573`: only restore outer fallibility when the
     // pipe RHS itself carried a `?` (`(n |> boom?)?` rejects `TypeMismatch`, `n |> boom??`
     // propagates within `check_pipe_call_rhs_ex`, while `(n |> boom)?` keeps `last_expr_fallible = true`).
