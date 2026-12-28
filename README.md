@@ -25,44 +25,46 @@ blood build --release --opt 3 --lto thin taut_driver.main -o /usr/local/bin/taut
 ### Scaffold, Check, Verify, Build & Run LSP
 
 ```bash
-tautc init my-app --template core      # or: --template async | ui
+tautc init my-app --template core      # L3 verified ledger core (+ test)
+# or: --template ui                    # L3 verified counter machine + View(M)
+# or: --template async                 # L1 structured-concurrency server (Scope/Ref + DPOR simulate)
 cd my-app
 tautc check                            # reads taut.toml (or pass <project-root>)
 tautc fmt --check src                  # check formatting (or --write to format in place)
-tautc verify                           # Z3 verification + FP7 proof cache
-tautc test                             # run unit tests (or --sim --dpor --shrink)
+tautc verify                           # Z3 verification + FP7 proof cache (core/ui L3)
+tautc test                             # run unit tests (or --sim --dpor --shrink for async simulate)
 tautc build --js --verified --opt --sourcemap --emit-pkg-json --out dist
-tautc lsp                              # stdio LSP 3.17 server for editors
+tautc lsp --stdio                      # stdio LSP 3.17 server for editors
 ```
 
-## Measured Performance & Binary Stats (Phase 4 Freeze — `7aabe66`)
+## Measured Performance & Binary Stats (Phase 5A / v1.0.0 — Commit 147)
 
 Measured on `darwin/arm64` · `blood 0.0.25 (store vintage #e480e909)` · `Z3 5.5.0` · `bun 1.4.5` (JSC) · `node v26.15.1` (V8 `14.6.202.34-node.59`):
 
 | Metric | Measured Result |
 |---|---|
-| Release binary (`--opt 3 --lto thin`) | **`7.40 MiB`** (`7,756,642 B`), libc-only (`/usr/lib/libSystem.B.dylib`) |
-| Compiler test suite (`normal` / `--asan` / `--ubsan`) | **`155/155 PASS`** (0 leaks, 0 ASan/UBSan issues) |
+| Release binary (`--opt 3 --lto thin`) | **`7.63 MiB`** (`8,004,547 B`), libc-only (`/usr/lib/libSystem.B.dylib`) |
+| Compiler test suite (`normal` / `--asan` / `--ubsan`) | **`167/167 PASS`** (0 leaks, 0 ASan/UBSan issues) |
 | Sync-only UI/RPC/Async runtime overhead | **`0 B`** |
 | `_taut_async.mjs` / `_taut_sim.mjs` | `2,523 B` / `4,257 B` `gzip -9` |
 | `_taut_ui.mjs` / `_taut_rpc.mjs` | `4,666 B` / `1,348 B` `gzip -9` |
 | V8 `--trace-deopt` steady-state audit | **`0` deopts** in emitted core functions |
-| Phase 4 exit gate (`bun run test:phase4`) | **`69/69 PASS`** (`321.6 s`, `0` zombie `z3`) |
+| Phase 5A exit gate (`bun run test:phase5a`) | **`71/71 PASS`** (`317.9 s`, `0` zombie `z3`) |
 
 ### `bench_phase4.ts` (`--verified --opt` vs. Hand-Written Exact-Math Validated JS)
 
 | Workload | Bun (JSC) Def → Opt | Bun `Opt/Hand` | Node (V8) Def → Opt | Node `Opt/Hand` |
 |---|---:|---:|---:|---:|
-| `ledger.transfer (facade)` | `308.2 → 295.3 ns` | **`1.120x`** | `270.1 → 245.0 ns` | **`1.148x`** |
-| `inventory.reserve (facade)` | `32.6 → 32.4 ns` | **`1.312x`** | `76.2 → 74.9 ns` | **`1.371x`** |
-| `invoice.50 items (facade)` | `1,770.7 → 1,754.5 ns` | **`1.156x`** | `3,046.0 → 2,996.3 ns` | **`1.254x`** |
-| `ledger (internal fast path)` | `12.0 → 6.1 ns` (`1.95x`) | **`0.995x`** | `12.2 → 2.7 ns` (`4.43x`) | **`0.305x`** |
-| `inventory (internal fast path)` | `3.5 → 3.0 ns` (`1.19x`) | **`0.982x`** | `4.2 → 2.8 ns` (`1.53x`) | **`0.926x`** |
-| `invoice.50 (internal fast path)` | `53.4 → 40.3 ns` (`1.32x`) | **`0.783x`** | `59.8 → 30.4 ns` (`1.97x`) | **`0.674x`** |
-| `map \|> count_by (1k, fused)` | `19,190.6 → 810.2 ns` (`23.7x`) | **`1.121x`** | `3,723.4 → 524.9 ns` (`7.1x`) | **`0.856x`** |
-| `map \|> all (1k, fused)` | `14,451.0 → 729.3 ns` (`19.8x`) | **`0.951x`** | `3,518.7 → 502.2 ns` (`7.0x`) | **`0.955x`** |
+| `ledger.transfer (facade)` | `310.2 → 294.4 ns` | **`1.112x`** | `268.3 → 243.1 ns` | **`1.148x`** |
+| `inventory.reserve (facade)` | `33.0 → 32.6 ns` | **`1.309x`** | `77.0 → 74.7 ns` | **`1.382x`** |
+| `invoice.50 items (facade)` | `1,781.5 → 1,766.2 ns` | **`1.140x`** | `2,996.8 → 3,028.6 ns` | **`1.270x`** |
+| `ledger (internal fast path)` | `12.4 → 6.2 ns` (`2.00x`) | **`0.987x`** | `12.1 → 2.8 ns` (`4.41x`) | **`0.307x`** |
+| `inventory (internal fast path)` | `3.5 → 3.0 ns` (`1.17x`) | **`0.969x`** | `4.2 → 2.7 ns` (`1.55x`) | **`0.938x`** |
+| `invoice.50 (internal fast path)` | `52.4 → 43.3 ns` (`1.21x`) | **`0.848x`** | `56.3 → 30.5 ns` (`1.85x`) | **`0.677x`** |
+| `map \|> count_by (1k, fused)` | `19,011.0 → 739.8 ns` (`25.7x`) | **`0.988x`** | `3,854.9 → 553.6 ns` (`7.0x`) | **`0.990x`** |
+| `map \|> all (1k, fused)` | `14,544.3 → 715.6 ns` (`20.3x`) | **`1.078x`** | `3,559.2 → 560.3 ns` (`6.4x`) | **`0.985x`** |
 
-Peak `Opt/Hand`: **Bun `1.312x`**, **Node `1.371x`** (both well under the `1.50x` stretch target and `2.00x` hard gate).
+Peak `Opt/Hand`: **Bun `1.309x`**, **Node `1.382x`** (both well under the `1.50x` stretch target and `2.00x` hard gate).
 
 ## Guarantees vs. Non-Guarantees
 
@@ -82,6 +84,7 @@ Peak `Opt/Hand`: **Bun `1.312x`**, **Node `1.371x`** (both well under the `1.50x
 - [compiler/PHASE3A_REPORT.md](compiler/PHASE3A_REPORT.md) — Phase 3A: Structured Async, Static DI, FFI & DPOR Simulation (`phase3a-freeze` `e2c06ac`)
 - [compiler/PHASE3B_REPORT.md](compiler/PHASE3B_REPORT.md) — Phase 3B: `Taut UI`, React 19 Adapter, Shared `remote fn` & `import-jsx` (`phase3b-freeze` `5441241`)
 - [compiler/PHASE4_REPORT.md](compiler/PHASE4_REPORT.md) — Phase 4: Proof-Guided Optimization, Certified Loop Fusion & Facade Fast Paths (`phase4-freeze` `7aabe66`)
+- [compiler/PHASE5A_REPORT.md](compiler/PHASE5A_REPORT.md) — Phase 5A: v1.0 DX, `taut_lsp`, VLQ v3 Sourcemaps & Packaging (Commit 146/147)
 
 ## Prerequisites
 

@@ -149,12 +149,16 @@ class LspClient {
   private inbox: any[] = [];
   private nextId = 1;
 
-  constructor(bin: string) {
-    this.proc = spawn(bin, ["lsp"], { stdio: ["pipe", "pipe", "pipe"] });
+  constructor(bin: string, extraArgs: string[] = []) {
+    this.proc = spawn(bin, ["lsp", ...extraArgs], { stdio: ["pipe", "pipe", "pipe"] });
     this.proc.stdout!.on("data", (chunk: Buffer) => {
       this.buf = Buffer.concat([this.buf, chunk]);
       this.drain();
     });
+  }
+
+  writeBytes(raw: Buffer): void {
+    this.proc.stdin!.write(raw);
   }
 
   private drain(): void {
@@ -287,10 +291,12 @@ pub export fn boom(a: Int, b: Int) -> Int = {
         sourcesContent: string[];
         mappings: string;
       };
+      const pubMap = JSON.parse(readFileSync(pubMapPath, "utf8")) as { sources: string[] };
+      check(pubMap.sources.length >= 1 && pubMap.sources[0]!.includes("SmDemo.tt"), `§1 public map sources missing SmDemo.tt: ${JSON.stringify(pubMap.sources)}`);
       check(intMap.version === 3, `§1 sourcemap version must be 3`);
       check(intMap.file === "SmDemo.mjs", `§1 internal map file expected 'SmDemo.mjs', got '${intMap.file}'`);
       check(intMap.sourceRoot === "", `§1 sourcemap sourceRoot must be ''`);
-      check(intMap.sources.length >= 1 && intMap.sources[0]!.includes("SmDemo.tt"), `§1 sourcemap sources missing SmDemo.tt`);
+      check(intMap.sources.length >= 1 && intMap.sources[0]!.includes("SmDemo.tt"), `§1 internal map sources missing SmDemo.tt: ${JSON.stringify(intMap.sources)}`);
       check(intMap.sourcesContent.length >= 1 && intMap.sourcesContent[0]!.includes("pub export fn boom"), `§1 sourcesContent missing source`);
       const decoded = decodeVlqMappings(intMap.mappings);
       check(decoded.length > 0, `§1 decoded VLQ mappings must be non-empty`);
@@ -336,6 +342,25 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       check(b3.status === 0, `§1 re-enable --sourcemap failed`);
       check(existsSync(pubMapPath) && existsSync(intMapPath), `§1 re-enable --sourcemap must restore .mjs.map files`);
       check(readFileSync(join(out, "SmDemo.mjs"), "utf8").includes("sourceMappingURL="), `§1 re-enable --sourcemap must restore sourceMappingURL`);
+
+      // Sibling `proj/dist` layout: verify `sources` resolve to real `proj/src/SmDemo.tt`!
+      const projDist = join(proj, "dist");
+      const bsib = runBin(bin, ["build", "--js", "--sourcemap", "--cache-dir", cache, proj, "--out", projDist]);
+      check(bsib.status === 0, `§1 sibling dist build failed: ${bsib.stderr}`);
+      const sibPub = JSON.parse(readFileSync(join(projDist, "SmDemo.mjs.map"), "utf8")) as { sources: string[] };
+      const sibInt = JSON.parse(readFileSync(join(projDist, "_internal/SmDemo.mjs.map"), "utf8")) as { sources: string[] };
+      check(sibPub.sources[0] === "../src/SmDemo.tt", `§1 sibling dist public map expected '../src/SmDemo.tt', got '${sibPub.sources[0]}'`);
+      check(sibInt.sources[0] === "../../src/SmDemo.tt", `§1 sibling dist internal map expected '../../src/SmDemo.tt', got '${sibInt.sources[0]}'`);
+      check(existsSync(join(projDist, sibPub.sources[0]!)), `§1 public map source '${sibPub.sources[0]}' must resolve to existing file from dist/`);
+      check(existsSync(join(projDist, "_internal", sibInt.sources[0]!)), `§1 internal map source '${sibInt.sources[0]}' must resolve to existing file from dist/_internal/`);
+
+      // `--stdin --no-sourcemap` prunes stale compiler maps & `--stdin --emit-pkg-json` emits package.json
+      const bs1 = runBin(bin, ["build", "--js", "--stdin", "--sourcemap", "--out", projDist], { input: ttSrc });
+      check(bs1.status === 0 && existsSync(join(projDist, "SmDemo.mjs.map")), `§1 --stdin --sourcemap failed`);
+      const bs2 = runBin(bin, ["build", "--js", "--stdin", "--no-sourcemap", "--emit-pkg-json", "--out", projDist], { input: ttSrc });
+      check(bs2.status === 0, `§1 --stdin --no-sourcemap --emit-pkg-json failed: ${bs2.stderr}`);
+      check(!existsSync(join(projDist, "SmDemo.mjs.map")), `§1 --stdin --no-sourcemap must prune stale SmDemo.mjs.map`);
+      check(existsSync(join(projDist, "package.json")), `§1 --stdin --emit-pkg-json must emit package.json`);
 
       console.log(`  [§1] VLQ v3 sourcemaps, --no-sourcemap pruning, cache isolation & stack traces: OK`);
     }
@@ -404,6 +429,19 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
           `§2 Node expected ERR_PACKAGE_PATH_NOT_EXPORTED, got: ${badImp.stderr}`,
         );
       }
+
+      // Partial incremental rebuild MUST preserve ALL modules & custom pkg name in package.json!
+      writeProjFile(
+        proj,
+        "src/Billing/Math.tt",
+        `module Billing.Math\nlevel L1\nrealm shared\npub export fn add(a: Int, b: Int) -> Int = a + b + 0\n`,
+      );
+      const rInc = runBin(bin, ["build", "--js", proj, "--out", out]);
+      check(rInc.status === 0, `§2 incremental rebuild failed: ${rInc.stderr}`);
+      const pjInc = JSON.parse(readFileSync(pjPath, "utf8")) as { name: string; exports: Record<string, unknown> };
+      check(pjInc.name === "acme-billing", `§2 incremental package.json lost custom name: ${pjInc.name}`);
+      check("./Billing.Math" in pjInc.exports && "./Billing.Helper" in pjInc.exports, `§2 incremental package.json dropped unchanged module: ${JSON.stringify(Object.keys(pjInc.exports))}`);
+
       console.log(`  [§2] Realm-partitioned package.json exports (public OK, _internal blocked): OK`);
     }
 
@@ -426,7 +464,9 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       const rootUri = pathToFileURL(proj).href;
       const mainUri = pathToFileURL(join(proj, "src/LspMain.tt")).href;
       const utilUri = pathToFileURL(join(proj, "src/LspUtil.tt")).href;
-      const lsp = new LspClient(bin);
+      // `tautc lsp` accepts `--stdio` and rejects unknown flags with exit 2
+      check(runBin(bin, ["lsp", "--bogus"]).status === 2, `§3 lsp --bogus must exit 2`);
+      const lsp = new LspClient(bin, ["--stdio"]);
       try {
         const initResp = await lsp.request("initialize", { processId: process.pid, rootUri, capabilities: {} });
         check(initResp.result?.serverInfo?.name === "tautc-lsp", `§3 initialize serverInfo mismatch: ${JSON.stringify(initResp)}`);
@@ -524,6 +564,51 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         const arrLabels = (compArr.result?.items ?? compArr.result ?? []).map((x: any) => x.label);
         check(arrLabels.includes("map") && arrLabels.includes("fold"), `§3 dot completion on Array. missing map/fold: ${JSON.stringify(arrLabels)}`);
 
+        // comment-preserving LSP formatting
+        const commentUnfmt = `-- Preserve this note\nmodule LspMain\nlevel L3\nrealm shared\nimport LspUtil\npub export fn run(a: Int) -> Int\n  requires a >= 0 && a <= 50\n=   LspUtil.inc(x:   a)\n`;
+        lsp.notify("textDocument/didChange", {
+          textDocument: { uri: mainUri, version: 6 },
+          contentChanges: [{ text: commentUnfmt }],
+        });
+        await lsp.waitForNotification("textDocument/publishDiagnostics");
+        const fmtC = await lsp.request("textDocument/formatting", {
+          textDocument: { uri: mainUri },
+          options: { tabSize: 2, insertSpaces: true },
+        });
+        check(Array.isArray(fmtC.result) && String(fmtC.result[0]?.newText ?? "").includes("-- Preserve this note"), `§3 LSP formatting must preserve '--' comments: ${JSON.stringify(fmtC)}`);
+
+        // Stale `.tmi` detection after unsaved `didChange`
+        const staleSrc = `module LspUtil\nlevel L3\nrealm shared\npub export fn inc(x: Int) -> Int\n  requires x >= 0 && x <= 100\n= x + 2\n`;
+        lsp.notify("textDocument/didOpen", {
+          textDocument: { uri: utilUri, languageId: "taut", version: 1, text: staleSrc },
+        });
+        await lsp.waitForNotification("textDocument/publishDiagnostics");
+        const staleHov = await lsp.request("textDocument/hover", {
+          textDocument: { uri: utilUri },
+          position: { line: 3, character: 15 },
+        });
+        check(String(staleHov.result?.contents?.value ?? "").includes("Stale"), `§3 modified buffer hover must report Stale, got: ${JSON.stringify(staleHov)}`);
+
+        // UTF-16 `position.character` indexing (`"🚀é"` before `LspUtil.inc`)
+        const u16Src = `module LspMain\nlevel L3\nrealm shared\nimport LspUtil\npub export fn run(a: Int) -> Int\n  requires a >= 0 && a <= 50\n= if "🚀é" == "" { 0 } else { LspUtil.inc(x: a) }\n`;
+        lsp.notify("textDocument/didChange", {
+          textDocument: { uri: mainUri, version: 7 },
+          contentChanges: [{ text: u16Src }],
+        });
+        await lsp.waitForNotification("textDocument/publishDiagnostics");
+        const u16Prefix = `= if "🚀é" == "" { 0 } else { LspUtil.`;
+        const u16Hov = await lsp.request("textDocument/hover", {
+          textDocument: { uri: mainUri },
+          position: { line: 6, character: u16Prefix.length + 1 },
+        });
+        check(String(u16Hov.result?.contents?.value ?? "").includes("inc"), `§3 UTF-16 hover on LspUtil.inc failed: ${JSON.stringify(u16Hov)}`);
+
+        // Removed nonexistent `Array` builtins must not appear in completions
+        check(!arrLabels.includes("filter") && !arrLabels.includes("any") && !arrLabels.includes("is_empty"), `§3 Array completion leaked unimplemented builtin: ${JSON.stringify(arrLabels)}`);
+
+        // Recovery past invalid `Content-Length: abc` frame
+        lsp.writeBytes(Buffer.from(`Content-Length: abc\r\n\r\n{"junk":1}`, "utf8"));
+
         // Unknown request returns JSON-RPC -32601
         const unk = await lsp.request("taut/doesNotExist", {});
         check(unk.error?.code === -32601, `§3 unknown method expected -32601, got ${JSON.stringify(unk)}`);
@@ -565,10 +650,15 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       // Template: core
       const coreDir = join(tmp, "core-app");
       check(runBin(bin, ["init", coreDir, "--template", "core"]).status === 0, `§4 init core failed`);
-      // Non-clobber without --force
+      // Non-clobber without --force (including when only .gitignore or .tt exists!)
       check(runBin(bin, ["init", coreDir, "--template", "core"]).status === 1, `§4 init core must refuse to clobber without --force`);
+      const preflightDir = join(tmp, "preflight-app");
+      writeProjFile(preflightDir, ".gitignore", "# keep\n");
+      check(runBin(bin, ["init", preflightDir, "--template", "core"]).status === 1, `§4 init must refuse to clobber existing .gitignore`);
+      check(!existsSync(join(preflightDir, "taut.toml")), `§4 init preflight failure must not create taut.toml`);
       check(runBin(bin, ["init", coreDir, "--template", "core", "--force"]).status === 0, `§4 init core --force failed`);
       // Implicit `.` project root via taut.toml
+      check(runBin(bin, ["fmt", "--check", "src"], { cwd: coreDir }).status === 0, `§4 core template must be fmt --check clean`);
       check(runBin(bin, ["check"], { cwd: coreDir }).status === 0, `§4 core tautc check (implicit taut.toml) failed`);
       check(runBin(bin, ["verify"], { cwd: coreDir }).status === 0, `§4 core tautc verify (implicit taut.toml) failed`);
       check(runBin(bin, ["test"], { cwd: coreDir }).status === 0, `§4 core tautc test (implicit taut.toml) failed`);
@@ -578,43 +668,94 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       // CLI flag `--no-sourcemap` overrides taut.toml `sourcemap = true`
       check(runBin(bin, ["build", "--js", "--no-sourcemap"], { cwd: coreDir }).status === 0, `§4 CLI --no-sourcemap override failed`);
       check(!existsSync(join(coreDir, "dist/App.Ledger.mjs.map")), `§4 CLI --no-sourcemap must override taut.toml sourcemap=true`);
+      // `--erase-proved-checks` works when `verified = true` comes from taut.toml, and `--no-*` flags override taut.toml
+      check(runBin(bin, ["build", "--js", "--erase-proved-checks"], { cwd: coreDir }).status === 0, `§4 --erase-proved-checks with manifest verified=true failed`);
+      check(runBin(bin, ["build", "--js", "--no-opt", "--no-verified", "--no-emit-pkg-json", "--no-z3-only"], { cwd: coreDir }).status === 0, `§4 --no-* manifest override flags failed`);
+      // `tautc cache clean` uses `[build].cache_dir`
+      check(existsSync(join(coreDir, ".taut-cache")), `§4 expected core .taut-cache before clean`);
+      check(runBin(bin, ["cache", "clean"], { cwd: coreDir }).status === 0 && !existsSync(join(coreDir, ".taut-cache")), `§4 tautc cache clean must honor taut.toml cache_dir`);
+      // Breaking pure `test` block in `core` quickstart MUST fail ordinary `tautc test`!
+      const brokenCoreDir = join(tmp, "core-broken");
+      check(runBin(bin, ["init", brokenCoreDir, "--template", "core"]).status === 0, `§4 init broken core failed`);
+      const ledgerPath = join(brokenCoreDir, "src/App/Ledger.tt");
+      writeFileSync(ledgerPath, readFileSync(ledgerPath, "utf8").replace("p.from == 60", "p.from == 61"), "utf8");
+      const brokenTest = runBin(bin, ["test", "--json"], { cwd: brokenCoreDir });
+      check(brokenTest.status === 1, `§4 broken core tautc test must exit 1, got ${brokenTest.status}: ${brokenTest.stdout}`);
+      const brokenJson = JSON.parse(brokenTest.stdout.trim()) as { total: number; failed: number };
+      check(brokenJson.total >= 1 && brokenJson.failed >= 1, `§4 broken core tautc test expected total>=1,failed>=1, got ${brokenTest.stdout}`);
 
       // Template: async
       const asyncDir = join(tmp, "async-app");
       check(runBin(bin, ["init", asyncDir, "--template", "async"]).status === 0, `§4 init async failed`);
+      check(runBin(bin, ["fmt", "--check", join(asyncDir, "src")]).status === 0, `§4 async template must be fmt --check clean`);
       const ac = runBin(bin, ["check", asyncDir]);
       check(ac.status === 0, `§4 async check failed: ${ac.stderr}\n${ac.stdout}`);
       const at = runBin(bin, ["test", "--sim", asyncDir]);
       check(at.status === 0, `§4 async test --sim failed: ${at.stderr}\n${at.stdout}`);
       check(runBin(bin, ["build", "--js", asyncDir, "--out", join(asyncDir, "dist")]).status === 0, `§4 async build failed`);
 
-      // Template: ui
+      // Template: ui (+ fmt --write on multiline tuple still passes tautc check & exports ./_taut_ui!)
       const uiDir = join(tmp, "ui-app");
       check(runBin(bin, ["init", uiDir, "--template", "ui"]).status === 0, `§4 init ui failed`);
+      check(runBin(bin, ["fmt", "--check", join(uiDir, "src")]).status === 0, `§4 ui template must be fmt --check clean`);
       const uc = runBin(bin, ["check", uiDir]);
       check(uc.status === 0, `§4 ui check failed: ${uc.stderr}\n${uc.stdout}`);
       const uv = runBin(bin, ["verify", uiDir]);
       check(uv.status === 0, `§4 ui verify failed: ${uv.stderr}\n${uv.stdout}`);
       check(runBin(bin, ["audit", "--witnesses", uiDir]).status === 0, `§4 ui audit --witnesses failed`);
       check(runBin(bin, ["build", "--js", uiDir, "--out", join(uiDir, "dist")]).status === 0, `§4 ui build failed`);
+      const uiPj = JSON.parse(readFileSync(join(uiDir, "dist/package.json"), "utf8")) as { exports: Record<string, unknown> };
+      check("./_taut_ui" in uiPj.exports, `§4 ui dist/package.json must export ./_taut_ui: ${JSON.stringify(Object.keys(uiPj.exports))}`);
+      check(runBin(bin, ["fmt", "--write", join(uiDir, "src")]).status === 0, `§4 fmt --write on ui src failed`);
+      check(runBin(bin, ["check", uiDir]).status === 0, `§4 ui check must pass after fmt --write`);
 
-      // Malformed taut.toml rejected cleanly with exit 1
+      // Custom `src_dir = "lib"` end-to-end across check/verify/test/build/lock
+      const libDir = join(tmp, "custom-src");
+      writeProjFile(libDir, "taut.toml", `[package]\nname = "lib-app"\n[build]\nsrc_dir = "lib"\ncache_dir = ".custom-cache"\n[verify]\nz3_only = true\nseed = 7\n`);
+      writeProjFile(libDir, "lib/Demo.tt", `module Demo\nlevel L3\nrealm shared\npub export fn inc(x: Int) -> Int\n  requires x >= 0 && x <= 10\n= x + 1\ntest "inc ok" = inc(x: 1) == 2\n`);
+      check(runBin(bin, ["check", libDir]).status === 0, `§4 src_dir=lib check failed`);
+      check(runBin(bin, ["verify", libDir]).status === 0, `§4 src_dir=lib verify failed`);
+      check(runBin(bin, ["test", libDir]).status === 0, `§4 src_dir=lib test failed`);
+      check(runBin(bin, ["build", "--js", libDir, "--out", join(libDir, "out")]).status === 0, `§4 src_dir=lib build failed`);
+      check(existsSync(join(libDir, "out/Demo.mjs.map")), `§4 minimal taut.toml must keep sourcemaps ON by default`);
+      // P147-D: running from `.` with `src_dir = "lib"` and nested `out_dir = "out/dist"` resolves sourcemaps to real `lib/Demo.tt`!
+      const libNestDir = join(tmp, "custom-src-nested");
+      writeProjFile(libNestDir, "taut.toml", `[package]\nname = "lib-nest"\n[build]\nsrc_dir = "lib"\nout_dir = "out/dist"\ncache_dir = ".custom-cache"\n`);
+      writeProjFile(libNestDir, "lib/Demo.tt", `module Demo\nlevel L3\nrealm shared\npub export fn inc(x: Int) -> Int\n  requires x >= 0 && x <= 10\n= x + 1\n`);
+      check(runBin(bin, ["build", "--js"], { cwd: libNestDir }).status === 0, `§4 P147-D nested out_dir build from '.' failed`);
+      const libNestOut = join(libNestDir, "out/dist");
+      const lnPub = JSON.parse(readFileSync(join(libNestOut, "Demo.mjs.map"), "utf8")) as { sources: string[] };
+      const lnInt = JSON.parse(readFileSync(join(libNestOut, "_internal/Demo.mjs.map"), "utf8")) as { sources: string[] };
+      check(lnPub.sources[0] === "../../lib/Demo.tt", `§4 P147-D public map expected '../../lib/Demo.tt', got '${lnPub.sources[0]}'`);
+      check(lnInt.sources[0] === "../../../lib/Demo.tt", `§4 P147-D internal map expected '../../../lib/Demo.tt', got '${lnInt.sources[0]}'`);
+      check(existsSync(join(libNestOut, lnPub.sources[0]!)), `§4 P147-D public map source must resolve to real lib/Demo.tt`);
+      check(existsSync(join(libNestOut, "_internal", lnInt.sources[0]!)), `§4 P147-D internal map source must resolve to real lib/Demo.tt`);
+      check(runBin(bin, ["lock", libDir]).status === 0, `§4 src_dir=lib lock failed`);
+
+      // Malformed taut.toml rejected cleanly with exit 1 (unknown section, duplicate key, leading zero)
       const badTomlDir = join(tmp, "bad_toml");
       writeProjFile(badTomlDir, "taut.toml", "[unknown_sec]\nfoo = 1\n");
       const bt = runBin(bin, ["check", badTomlDir]);
       check(bt.status === 1 && bt.stderr.includes("taut.toml"), `§4 malformed taut.toml must exit 1 with error: ${JSON.stringify(bt)}`);
+      writeProjFile(badTomlDir, "taut.toml", "[build]\nverified = true\nverified = false\n");
+      check(runBin(bin, ["check", badTomlDir]).status === 1, `§4 duplicate key in taut.toml must exit 1`);
+      writeProjFile(badTomlDir, "taut.toml", "[verify]\nseed = 01\n");
+      check(runBin(bin, ["check", badTomlDir]).status === 1, `§4 leading zero in taut.toml must exit 1`);
 
-      // File/directory mode `tautc fmt` + stdin mode preserved
+      // File/directory mode `tautc fmt` + stdin mode + unknown flag + missing dir + comment preservation
       const fmtDir = join(tmp, "fmt_dir");
-      const ugly = `module FmtDemo\nlevel L1\nrealm shared\npub fn add(a: Int, b: Int) -> Int =   a   +   b\n`;
+      const ugly = `-- Preserve this note\nmodule FmtDemo\nlevel L1\nrealm shared\npub fn add(a: Int, b: Int) -> Int =   a   +   b\n`;
       const fmtFile = join(fmtDir, "src/FmtDemo.tt");
       writeProjFile(fmtDir, "src/FmtDemo.tt", ugly);
+      check(runBin(bin, ["fmt", "--chekc", fmtFile]).status === 2, `§4 fmt unknown flag --chekc must exit 2`);
+      check(runBin(bin, ["fmt", "--check", join(tmp, "does_not_exist_dir")]).status === 1, `§4 fmt missing dir must exit 1`);
       const stdinFmt = runBin(bin, ["fmt"], { input: ugly });
-      check(stdinFmt.status === 0 && stdinFmt.stdout.includes("a + b"), `§4 fmt stdin mode failed: ${stdinFmt.stderr}`);
-      const chkBad = runBin(bin, ["fmt", "--check", fmtDir]);
-      check(chkBad.status === 1 && chkBad.stdout.includes("FmtDemo.tt"), `§4 fmt --check expected exit 1 on unformatted dir: ${JSON.stringify(chkBad)}`);
-      const wr = runBin(bin, ["fmt", "--write", fmtDir]);
-      check(wr.status === 0, `§4 fmt --write failed: ${wr.stderr}`);
+      check(stdinFmt.status === 0 && stdinFmt.stdout.includes("a + b") && stdinFmt.stdout.includes("-- Preserve this note"), `§4 fmt stdin mode failed or dropped comment: ${stdinFmt.stdout}\n${stdinFmt.stderr}`);
+      const chkBad = runBin(bin, ["fmt", "--check", join(fmtDir, "src")]);
+      check(chkBad.status === 1 && chkBad.stdout.includes("FmtDemo.tt"), `§4 fmt --check src expected exit 1 on unformatted dir: ${JSON.stringify(chkBad)}`);
+      const wr = runBin(bin, ["fmt", "--write", join(fmtDir, "src")]);
+      check(wr.status === 0, `§4 fmt --write src failed: ${wr.stderr}`);
+      check(readFileSync(fmtFile, "utf8").includes("-- Preserve this note"), `§4 fmt --write must preserve '--' comment`);
       const chkGood = runBin(bin, ["fmt", "--check", fmtFile]);
       check(chkGood.status === 0, `§4 fmt --check expected exit 0 after --write: ${JSON.stringify(chkGood)}`);
 

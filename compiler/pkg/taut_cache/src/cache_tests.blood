@@ -123,7 +123,7 @@ test "cache_seven_fingerprint_invariance_rules" {
 }
 
 test "cache_gate3_version_and_fails_uses_id_pool_exports" {
-    assert COMPILER_CACHE_VERSION == "tautc-phase5a-c146"
+    assert COMPILER_CACHE_VERSION == "tautc-phase5a-c147"
     let s1 = "module M\nlevel L1\nrealm server\npub cap Db in realm server\npub cap Net in realm server\npub error E = | X\npub error F = | Y\npub export fn g(n: Int) -> Int fails E uses { Db } = { n }\n"
     let s2 = "module M\nlevel L1\nrealm server\npub cap Db in realm server\npub cap Net in realm server\npub error E = | X\npub error F = | Y\npub export fn g(n: Int) -> Int fails F uses { Db } = { n }\n"
     let s3 = "module M\nlevel L1\nrealm server\npub cap Db in realm server\npub cap Net in realm server\npub error E = | X\npub error F = | Y\npub export fn g(n: Int) -> Int fails E uses { Net } = { n }\n"
@@ -512,6 +512,10 @@ test "phase 5A.1: sourcemap toggle cache isolation, stale map pruning, and packa
         assert r1.ok
         assert (try { std.sys.Fs.exists("${out_dir}/App.Math.mjs.map")? } catch { _ => false })
         assert (try { std.sys.Fs.exists("${out_dir}/_internal/App.Math.mjs.map")? } catch { _ => false })
+        let pmap1: str = try { std.sys.Fs.read_text("${out_dir}/App.Math.mjs.map")? } catch { _ => "" }
+        let imap1: str = try { std.sys.Fs.read_text("${out_dir}/_internal/App.Math.mjs.map")? } catch { _ => "" }
+        assert pmap1.contains("\"sourceRoot\":\"\"") && pmap1.contains("\"sources\":[\"../src/App/Math.tt\"]")
+        assert imap1.contains("\"sourceRoot\":\"\"") && imap1.contains("\"sources\":[\"../../src/App/Math.tt\"]")
         let js1: str = try { std.sys.Fs.read_text("${out_dir}/App.Math.mjs")? } catch { _ => "" }
         assert js1.contains("//# sourceMappingURL=App.Math.mjs.map")
         let pkg: str = try { std.sys.Fs.read_text("${out_dir}/package.json")? } catch { _ => "" }
@@ -547,8 +551,60 @@ test "phase 5A.1: sourcemap toggle cache isolation, stale map pruning, and packa
         assert r4.ok
         assert (try { std.sys.Fs.exists("${out_dir}/App.Math.mjs.map")? } catch { _ => false })
         assert (try { std.sys.Fs.exists("${out_dir}/_internal/App.Math.mjs.map")? } catch { _ => false })
+        let pmap1: str = try { std.sys.Fs.read_text("${out_dir}/App.Math.mjs.map")? } catch { _ => "" }
+        let imap1: str = try { std.sys.Fs.read_text("${out_dir}/_internal/App.Math.mjs.map")? } catch { _ => "" }
+        assert pmap1.contains("\"sourceRoot\":\"\"") && pmap1.contains("\"sources\":[\"../src/App/Math.tt\"]")
+        assert imap1.contains("\"sourceRoot\":\"\"") && imap1.contains("\"sources\":[\"../../src/App/Math.tt\"]")
         let js4: str = try { std.sys.Fs.read_text("${out_dir}/App.Math.mjs")? } catch { _ => "" }
         assert js4.contains("//# sourceMappingURL=App.Math.mjs.map")
+
+        // 5. build_project_incremental_v2: custom pkg_name + custom src_dir ("lib") + partial rebuild keeps ALL exports!
+        let lib_dir: str = "${base}/v2/lib/App"
+        let v2_out: str = "${base}/v2/dist"
+        let v2_cache: str = "${base}/v2/.taut-cache"
+        let _ = try { std.sys.Fs.make_dir_all(lib_dir)? } catch { _ => { assert false; return } }
+        let a_src: [u8] = "module App.Alpha\nlevel L1\nrealm shared\npub export fn a(x: Int) -> Int = x + 1\n"
+        let b_src: [u8] = "module App.Beta\nlevel L1\nrealm shared\npub export fn b(x: Int) -> Int = x + 2\n"
+        let _ = try { std.sys.Fs.write_atomic("${lib_dir}/Alpha.tt", a_src)? } catch { _ => { assert false; return } }
+        let _ = try { std.sys.Fs.write_atomic("${lib_dir}/Beta.tt", b_src)? } catch { _ => { assert false; return } }
+        let rv1 = try { build_project_incremental_v2("${base}/v2", v2_out, v2_cache, true, false, taut_js.JsOptConfig.none(), "", true, true, "my-custom-pkg", "lib")? } catch { _ => { assert false; return } }
+        assert rv1.ok
+        let p_v1: str = try { std.sys.Fs.read_text("${v2_out}/package.json")? } catch { _ => "" }
+        assert p_v1.contains("\"name\": \"my-custom-pkg\"")
+        assert p_v1.contains("\"./App.Alpha\"")
+        assert p_v1.contains("\"./App.Beta\"")
+        assert !p_v1.contains("_internal")
+        // Body-only edit to Alpha -> partial rebuild MUST keep Beta in package.json exports!
+        let a_src2: [u8] = "module App.Alpha\nlevel L1\nrealm shared\npub export fn a(x: Int) -> Int = x + 10\n"
+        let _ = try { std.sys.Fs.write_atomic("${lib_dir}/Alpha.tt", a_src2)? } catch { _ => { assert false; return } }
+        let rv2 = try { build_project_incremental_v2("${base}/v2", v2_out, v2_cache, true, false, taut_js.JsOptConfig.none(), "", true, true, "my-custom-pkg", "lib")? } catch { _ => { assert false; return } }
+        assert rv2.ok
+        assert rv2.cache_hits == 1u32
+        assert rv2.cache_misses == 1u32
+        let p_v2: str = try { std.sys.Fs.read_text("${v2_out}/package.json")? } catch { _ => "" }
+        assert p_v2.contains("\"name\": \"my-custom-pkg\"")
+        assert p_v2.contains("\"./App.Alpha\"")
+        assert p_v2.contains("\"./App.Beta\"")
+        assert !p_v2.contains("_internal")
+
+        // 6. Direct emit_package_json_bytes_ex with include_ui_runtime=true exports ./_taut_ui only
+        let m_ui: Vec<str> = Vec.new()
+        m_ui.push("App.Counter")
+        let p_ui: str = try { std.bytes.Bytes.into_str(emit_package_json_bytes_ex("ui-app", m_ui, true))? } catch { _ => "" }
+        assert p_ui.contains("\"./App.Counter\"")
+        assert p_ui.contains("\"./_taut_ui\"")
+        assert p_ui.contains("\"import\": \"./_taut_ui.mjs\"")
+        assert !p_ui.contains("_internal")
+        assert !p_ui.contains("_runtime")
+
+        // 7. P147-D: rel_root_prefix strips `./` and patch_sourcemap_src_prefix restores custom src_dir ("lib")
+        assert rel_root_prefix(".", "./dist") == "../"
+        assert rel_root_prefix(".", "./out/dist") == "../../"
+        assert rel_root_prefix(".", "./a//./b") == "../../"
+        let pm_lib: str = try { std.bytes.Bytes.into_str(patch_sourcemap_src_prefix("{\"version\":3,\"sourceRoot\":\"\",\"sources\":[\"src/M.tt\"]}\n", "../../", "lib"))? } catch { _ => "" }
+        let im_lib: str = try { std.bytes.Bytes.into_str(patch_sourcemap_src_prefix("{\"version\":3,\"sourceRoot\":\"\",\"sources\":[\"../src/M.tt\"]}\n", "../../", "lib"))? } catch { _ => "" }
+        assert pm_lib.contains("\"sources\":[\"../../lib/M.tt\"]")
+        assert im_lib.contains("\"sources\":[\"../../../lib/M.tt\"]")
         let _ = try { td.close()? } catch { _ => () }
     }
 }

@@ -167,19 +167,54 @@ fn clamp_u32_sub1(v: u32) -> u32 {
     if v > 0u32 { v - 1u32 } else { 0u32 }
 }
 
+fn utf16_col_to_byte_offset(line: view str, utf16_col: u64) -> u64 {
+    let b: [u8] = line
+    let n: u64 = b.len()
+    let off: u64 = 0u64
+    let u16_pos: u64 = 0u64
+    while off < n && u16_pos < utf16_col {
+        let ch: u8 = b[off]
+        if ch < 128u8 {
+            off = off + 1u64
+            u16_pos = u16_pos + 1u64
+        } else {
+            let dec = std.text.decode_char(line, off)
+            let w: u64 = if dec.c > 0xffffu32 { 2u64 } else { 1u64 }
+            if dec.len == 0u64 {
+                off = off + 1u64
+                u16_pos = u16_pos + 1u64
+            } else {
+                off = off + dec.len
+                u16_pos = u16_pos + w
+            }
+        }
+    }
+    off
+}
+
 fn doc_end_pos(text: view str) -> (u32, u32) {
     let b: [u8] = text
+    let n: u64 = b.len()
     let line: u32 = 0u32
     let col: u32 = 0u32
-    let i: u64 = 0u64
-    while i < b.len() {
-        if b[i] == 10u8 {
+    let off: u64 = 0u64
+    while off < n {
+        let ch: u8 = b[off]
+        if ch == 10u8 {
             line = line + 1u32
             col = 0u32
-        } else {
+            off = off + 1u64
+        } else if ch == 13u8 {
+            off = off + 1u64
+        } else if ch < 128u8 {
             col = col + 1u32
+            off = off + 1u64
+        } else {
+            let dec = std.text.decode_char(text, off)
+            let w: u32 = if dec.c > 0xffffu32 { 2u32 } else { 1u32 }
+            col = col + w
+            off = off + (if dec.len == 0u64 { 1u64 } else { dec.len })
         }
-        i = i + 1u64
     }
     (line, col)
 }
@@ -227,7 +262,7 @@ fn is_ident_byte(ch: u8) -> bool {
         || ch == 95u8
 }
 
-/// Extracts `(qualifier, sym)` around `(line, ch)` (0-indexed).
+/// Extracts `(qualifier, sym)` around `(line, ch)` (0-indexed, UTF-16 code units per LSP 3.17).
 /// For `Billing.Ledger.transfer` with cursor on `transfer`, returns `("Billing.Ledger", "transfer")`.
 /// For `transfer`, returns `("", "transfer")`.
 fn word_at_cursor(text: view str, line: u32, ch: u32) -> (str, str) {
@@ -235,7 +270,7 @@ fn word_at_cursor(text: view str, line: u32, ch: u32) -> (str, str) {
     let b: [u8] = ln
     let n: u64 = b.len()
     if n == 0u64 { return ("", "") }
-    let pos: u64 = ch.to_u64()
+    let pos: u64 = utf16_col_to_byte_offset(ln, ch.to_u64())
     if pos > n { pos = n }
     if pos == n && pos > 0u64 { pos = pos - 1u64 }
     if !is_ident_byte(b[pos]) && pos > 0u64 && is_ident_byte(b[pos - 1u64]) {
@@ -266,12 +301,12 @@ fn word_at_cursor(text: view str, line: u32, ch: u32) -> (str, str) {
     ("", sym)
 }
 
-/// Extracts qualifier immediately before a trailing `.` for dot-trigger completion.
+/// Extracts qualifier immediately before a trailing `.` for dot-trigger completion (UTF-16 col).
 /// e.g. `Array.` with cursor after `.` -> `Some("Array")`; `Billing.Ledger.` -> `Some("Billing.Ledger")`.
 fn dot_prefix_before_cursor(text: view str, line: u32, ch: u32) -> Option<str> {
     let ln: str = line_slice_at(text, line)
     let b: [u8] = ln
-    let pos: u64 = ch.to_u64()
+    let pos: u64 = utf16_col_to_byte_offset(ln, ch.to_u64())
     if pos > b.len() { pos = b.len() }
     // Allow cursor right after `.` or mid-identifier after `.`.
     let k: u64 = pos
@@ -431,11 +466,70 @@ fn evidence_tag_label(tag: u8, bare_proved: bool) -> str {
     }
 }
 
+fn read_manifest_cache_dir(root_path: view str) -> str needs { std.sys.Fs } {
+    if root_path.len() == 0u64 { return ".taut-cache" }
+    let r: str = strip_trailing_slash(root_path)
+    let toml_path: str = "${r}/taut.toml"
+    let txt: str = try {
+        std.sys.Fs.read_text(toml_path)?
+    } catch {
+        std.sys.IoError { .. } => return ".taut-cache",
+        std.Malformed { .. } => return ".taut-cache",
+    }
+    let in_build: bool = false
+    let lines: Vec<str> = txt.lines()
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let t: str = lines[li].trim()
+        if t.len() == 0u64 || t.starts_with("#") {
+            li = li + 1u64
+            continue
+        }
+        if t.starts_with("[") && t.ends_with("]") {
+            in_build = t == "[build]"
+            li = li + 1u64
+            continue
+        }
+        if in_build && t.starts_with("cache_dir") {
+            let eq_pos: u64 = 0u64
+            let found_eq: bool = false
+            let k: u64 = 0u64
+            while k < t.len() {
+                if t.byte(k) == 61u8 {
+                    eq_pos = k
+                    found_eq = true
+                    break
+                }
+                k = k + 1u64
+            }
+            if found_eq {
+                let lhs: str = t[0u64..eq_pos].trim()
+                if lhs == "cache_dir" {
+                    let rhs: str = t[(eq_pos + 1u64)..].trim()
+                    if rhs.len() >= 2u64 && rhs.starts_with("\"") && rhs.ends_with("\"") {
+                        let inner: str = rhs[1u64..(rhs.len() - 1u64)].clone()
+                        if inner.len() > 0u64 {
+                            return inner
+                        }
+                    }
+                }
+            }
+        }
+        li = li + 1u64
+    }
+    ".taut-cache"
+}
+
 fn try_read_module_tmi(root_path: view str, mod_name: view str) -> Option<taut_cache.TmiEntry> needs { std.sys.Fs } {
     if root_path.len() == 0u64 || mod_name.len() == 0u64 { return .None }
     let r: str = strip_trailing_slash(root_path)
+    let cdir: str = read_manifest_cache_dir(root_path)
     let fname: str = taut_cache.cache_file_name(mod_name)
-    let path: str = "${r}/.taut-cache/${fname}"
+    let path: str = if cdir.starts_with("/") {
+        "${cdir}/${fname}"
+    } else {
+        "${r}/${cdir}/${fname}"
+    }
     let raw: Vec<u8> = try {
         std.sys.Fs.read(path)?
     } catch {
@@ -444,28 +538,36 @@ fn try_read_module_tmi(root_path: view str, mod_name: view str) -> Option<taut_c
     taut_cache.decode_tmi(raw.view_of())
 }
 
-fn tmi_badge_for_fn(root_path: view str, mod_name: view str, fn_name: view str) -> str needs { std.sys.Fs } {
+fn tmi_badge_for_ast(
+    root_path: view str,
+    mod_name: view str,
+    ast: view taut_syntax.Ast,
+    fn_name_opt: Option<view str>,
+) -> str needs { std.sys.Fs } {
     match try_read_module_tmi(root_path, mod_name) {
         .Some(tmi) => {
-            let qn: str = "${mod_name}.${fn_name}"
-            let is_bare: bool = false
-            let i: u64 = 0u64
-            while i < tmi.bare_proved_fns.len() {
-                if tmi.bare_proved_fns[i] == qn || tmi.bare_proved_fns[i] == fn_name {
-                    is_bare = true
-                    break
-                }
-                i = i + 1u64
+            let cur_fp_ast: [u8; 32] = taut_cache.compute_fp_ast(ast)
+            if !taut_cache.digest_eq(tmi.fps.fp_ast, cur_fp_ast) {
+                return "Stale (re-verify)"
             }
-            evidence_tag_label(tmi.evidence_tag, is_bare)
+            if tmi.evidence_tag == taut_cache.EVIDENCE_PROVED {
+                match fn_name_opt {
+                    .Some(fn_name) => {
+                        let qn: str = "${mod_name}.${fn_name}"
+                        let i: u64 = 0u64
+                        while i < tmi.bare_proved_fns.len() {
+                            if tmi.bare_proved_fns[i] == qn || tmi.bare_proved_fns[i] == fn_name {
+                                return "Proved (bare)"
+                            }
+                            i = i + 1u64
+                        }
+                        return "Proved (module)"
+                    }
+                    .None => return "Proved",
+                }
+            }
+            evidence_tag_label(tmi.evidence_tag, false)
         }
-        .None => "Unchecked",
-    }
-}
-
-fn tmi_badge_for_mod(root_path: view str, mod_name: view str) -> str needs { std.sys.Fs } {
-    match try_read_module_tmi(root_path, mod_name) {
-        .Some(tmi) => evidence_tag_label(tmi.evidence_tag, false),
         .None => "Unchecked",
     }
 }
@@ -852,8 +954,8 @@ fn format_decl_hover_md(
         _ => nm.clone(),
     }
     let badge: str = match d {
-        taut_syntax.TopDecl.Fn(f) => tmi_badge_for_fn(root_path, mname, ast.idents[f.name.to_u64()].name),
-        _ => tmi_badge_for_mod(root_path, mname),
+        taut_syntax.TopDecl.Fn(f) => tmi_badge_for_ast(root_path, mname, ast, .Some(ast.idents[f.name.to_u64()].name)),
+        _ => tmi_badge_for_ast(root_path, mname, ast, .None),
     }
     let extra: str = match d {
         taut_syntax.TopDecl.Fn(f) => {
@@ -1020,6 +1122,30 @@ fn handle_initialize(mut state: LspState, doc: view JsonDoc, id_raw: view str) -
                 .None => {},
             }
             if !root_set {
+                match json_get(doc, params, "workspaceFolders") {
+                    .Some(wf) => {
+                        if json_arr_len(doc, wf) > 0u32 {
+                            match json_arr_at(doc, wf, 0u32) {
+                                .Some(f0) => match json_get(doc, f0, "uri") {
+                                    .Some(fu) => match json_as_str(doc, fu) {
+                                        .Some(s) => {
+                                            if s.len() > 0u64 {
+                                                state.root_path = strip_trailing_slash(uri_to_path(s))
+                                                root_set = true
+                                            }
+                                        }
+                                        .None => {},
+                                    },
+                                    .None => {},
+                                },
+                                .None => {},
+                            }
+                        }
+                    }
+                    .None => {},
+                }
+            }
+            if !root_set {
                 match json_get(doc, params, "rootPath") {
                     .Some(rp) => match json_as_str(doc, rp) {
                         .Some(s) => {
@@ -1131,10 +1257,10 @@ fn push_comp_item(mut b: std.bytes.Bytes, mut count: u64, label: view str, kind:
 fn builtin_members_for(qual: view str) -> Vec<str> {
     let out: Vec<str> = Vec.new()
     if qual == "Array" || qual == "Core.Array" {
-        out.push("len"); out.push("is_empty"); out.push("get"); out.push("set")
+        out.push("len"); out.push("get"); out.push("set")
         out.push("push"); out.push("concat"); out.push("slice"); out.push("map")
-        out.push("fold"); out.push("filter"); out.push("count_by"); out.push("all")
-        out.push("any"); out.push("contains"); out.push("build"); out.push("sum_by")
+        out.push("fold"); out.push("count_by"); out.push("all")
+        out.push("contains"); out.push("build"); out.push("sum_by")
         out.push("prefix_sum_by"); out.push("MAX_LEN")
     } else if qual == "Decimal" || qual == "Core.Decimal" {
         out.push("mul"); out.push("div"); out.push("mul_int"); out.push("rescale")
@@ -1148,12 +1274,12 @@ fn builtin_members_for(qual: view str) -> Vec<str> {
     } else if qual == "Int32" || qual == "Core.Int32" {
         out.push("MIN"); out.push("MAX"); out.push("from_int"); out.push("to_int")
     } else if qual == "WrapInt32" || qual == "Core.WrapInt32" {
-        out.push("from_int"); out.push("to_int"); out.push("shl"); out.push("shr")
+        out.push("from_int"); out.push("to_int"); out.push("shr")
         out.push("ushr"); out.push("band"); out.push("bor"); out.push("bxor"); out.push("bnot")
     } else if qual == "Scope" || qual == "Core.Scope" {
-        out.push("run"); out.push("spawn"); out.push("await"); out.push("cancel")
+        out.push("spawn"); out.push("await")
     } else if qual == "Ref" || qual == "Core.Ref" {
-        out.push("new"); out.push("get"); out.push("set"); out.push("update")
+        out.push("new"); out.push("get"); out.push("set")
     } else if qual == "View" || qual == "Core.View" {
         out.push("text"); out.push("empty"); out.push("map")
     } else if qual == "Url" || qual == "Core.Url" {
@@ -1282,12 +1408,11 @@ fn handle_formatting(state: view LspState, doc: view JsonDoc, id_raw: view str) 
     let td: u32 = json_get(doc, params, "textDocument") ?? return make_jsonrpc_response(id_raw, "[]")
     let uri: str = json_as_str(doc, json_get(doc, td, "uri") ?? return make_jsonrpc_response(id_raw, "[]")) ?? return make_jsonrpc_response(id_raw, "[]")
     let text: str = get_doc_text(state, uri) ?? return make_jsonrpc_response(id_raw, "[]")
-    let ast: taut_syntax.Ast = try {
-        taut_syntax.parse_module(text, false)?
+    let formatted: str = try {
+        taut_syntax.format_source(text)?
     } catch {
         taut_syntax.SyntaxDiag { .. } => return make_jsonrpc_response(id_raw, "[]"),
     }
-    let formatted: str = taut_syntax.format_module(ast)
     if formatted == text {
         return make_jsonrpc_response(id_raw, "[]")
     }
@@ -1302,12 +1427,11 @@ fn handle_code_action(state: view LspState, doc: view JsonDoc, id_raw: view str)
     let td: u32 = json_get(doc, params, "textDocument") ?? return make_jsonrpc_response(id_raw, "[]")
     let uri: str = json_as_str(doc, json_get(doc, td, "uri") ?? return make_jsonrpc_response(id_raw, "[]")) ?? return make_jsonrpc_response(id_raw, "[]")
     let text: str = get_doc_text(state, uri) ?? return make_jsonrpc_response(id_raw, "[]")
-    let ast: taut_syntax.Ast = try {
-        taut_syntax.parse_module(text, false)?
+    let formatted: str = try {
+        taut_syntax.format_source(text)?
     } catch {
         taut_syntax.SyntaxDiag { .. } => return make_jsonrpc_response(id_raw, "[]"),
     }
-    let formatted: str = taut_syntax.format_module(ast)
     if formatted == text {
         return make_jsonrpc_response(id_raw, "[]")
     }
@@ -1334,7 +1458,7 @@ fn handle_code_lens(state: view LspState, doc: view JsonDoc, id_raw: view str) -
     let mod_badge: str = if ast.header.level is taut_syntax.AssuranceLevel.L0 || ast.header.level is taut_syntax.AssuranceLevel.L1 {
         "Runtime"
     } else {
-        tmi_badge_for_mod(state.root_path, mname)
+        tmi_badge_for_ast(state.root_path, mname, ast, .None)
     }
 
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -1352,7 +1476,7 @@ fn handle_code_lens(state: view LspState, doc: view JsonDoc, id_raw: view str) -
                 let f_badge: str = if ast.header.level is taut_syntax.AssuranceLevel.L0 || ast.header.level is taut_syntax.AssuranceLevel.L1 {
                     "Runtime"
                 } else {
-                    tmi_badge_for_fn(state.root_path, mname, fnm)
+                    tmi_badge_for_ast(state.root_path, mname, ast, .Some(fnm))
                 }
                 let rng: str = fmt_span_range(f.span)
                 let title: str = json_str("${lvl} · realm ${realm} · ${f_badge}")

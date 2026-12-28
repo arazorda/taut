@@ -59,8 +59,26 @@ pub struct TestSuiteResult {
     pub diagnostics: Vec<taut_typecheck.DeclDiag>,
 }
 
-fn load_project_files(root: view str) -> (Vec<str>, Vec<str>, Vec<taut_typecheck.DeclDiag>) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let collected: Vec<str> = taut_core.collect_tt_files(root)?
+fn normalize_virtual_src_path(rel: view str, src_dir: view str) -> str {
+    let clean: view str = src_dir
+    while clean.len() > 1u64 && (clean.byte(clean.len() - 1u64) == 47u8 || clean.byte(clean.len() - 1u64) == 92u8) {
+        clean = clean[0u64..(clean.len() - 1u64)]
+    }
+    if clean.len() == 0u64 || clean == "src" {
+        return rel.to_owned()
+    }
+    if clean == "." {
+        return "src/${rel}"
+    }
+    let pfx: str = "${clean}/"
+    if rel.starts_with(pfx) {
+        return "src/${rel[pfx.len()..rel.len()]}"
+    }
+    rel.to_owned()
+}
+
+fn load_project_files_in_src(root: view str, src_dir: view str) -> (Vec<str>, Vec<str>, Vec<taut_typecheck.DeclDiag>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let collected: Vec<str> = taut_core.collect_tt_files_in_src(root, src_dir)?
     taut_core.sort_strs(mut collected)
     let paths: Vec<str> = Vec.with_capacity(collected.len())
     let contents: Vec<str> = Vec.with_capacity(collected.len())
@@ -79,11 +97,15 @@ fn load_project_files(root: view str) -> (Vec<str>, Vec<str>, Vec<taut_typecheck
             },
             std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
         }
-        paths.push(rel)
+        paths.push(normalize_virtual_src_path(rel, src_dir))
         contents.push(text)
         i = i + 1u64
     }
     (paths, contents, diags)
+}
+
+fn load_project_files(root: view str) -> (Vec<str>, Vec<str>, Vec<taut_typecheck.DeclDiag>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    load_project_files_in_src(root, "src")?
 }
 
 pub fn run_project_fn(
@@ -319,12 +341,14 @@ fn extract_json_string_field(json: view str, key: view str) -> str {
     ""
 }
 
-pub fn run_project_tests(
+pub fn run_project_tests_in_src(
     root: view str,
+    src_dir: view str,
     cache_dir: view str,
     cache_enabled: bool,
-) -> TestSuiteResult needs { std.sys.Fs } fails { std.sys.IoError } {
-    let (paths, contents, load_diags) = load_project_files(root)?
+    runtime: view str,
+) -> TestSuiteResult needs { std.sys.Host } fails { std.sys.IoError } {
+    let (paths, contents, load_diags) = load_project_files_in_src(root, src_dir)?
     if load_diags.len() > 0u64 {
         return TestSuiteResult {
             ok: false,
@@ -451,6 +475,7 @@ pub fn run_project_tests(
     let failed: u32 = 0u32
     let cache_hits: u32 = 0u32
     let cache_misses: u32 = 0u32
+    let has_decl_tests: bool = false
 
     i = 0u64
     while i < n {
@@ -558,6 +583,9 @@ pub fn run_project_tests(
                         })
                     }
                 },
+                taut_syntax.TopDecl.Test(_) => {
+                    has_decl_tests = true
+                },
                 _ => (),
             }
             di = di + 1u64
@@ -569,16 +597,53 @@ pub fn run_project_tests(
         save_test_cache(cache_dir, cache_path, cache_out)?
     }
 
+    let final_diags: Vec<taut_typecheck.DeclDiag> = Vec.new()
+    if has_decl_tests {
+        let rt_s: str = if runtime.len() > 0u64 { runtime.to_owned() } else { "bun" }
+        let decl_opts = SimTestOptions {
+            enabled: false,
+            dpor: false,
+            shrink: false,
+            seed: 0u64,
+            max_schedules: 1u64,
+            inject_faults: false,
+            runtime: rt_s,
+        }
+        let decl_res = run_project_sim_tests_in_src(root, src_dir, cache_dir, cache_enabled, decl_opts)?
+        passed = passed + decl_res.passed
+        failed = failed + decl_res.failed
+        cache_hits = cache_hits + decl_res.cache_hits
+        cache_misses = cache_misses + decl_res.cache_misses
+        let dri: u64 = 0u64
+        while dri < decl_res.results.len() {
+            results.push(decl_res.results[dri].clone())
+            dri = dri + 1u64
+        }
+        let ddi: u64 = 0u64
+        while ddi < decl_res.diagnostics.len() {
+            final_diags.push(decl_res.diagnostics[ddi].clone())
+            ddi = ddi + 1u64
+        }
+    }
+
     TestSuiteResult {
-        ok: failed == 0u32,
+        ok: failed == 0u32 && final_diags.len() == 0u64,
         total: passed + failed,
         passed,
         failed,
         cache_hits,
         cache_misses,
         results,
-        diagnostics: Vec.new(),
+        diagnostics: final_diags,
     }
+}
+
+pub fn run_project_tests(
+    root: view str,
+    cache_dir: view str,
+    cache_enabled: bool,
+) -> TestSuiteResult needs { std.sys.Host } fails { std.sys.IoError } {
+    run_project_tests_in_src(root, "src", cache_dir, cache_enabled, "bun")?
 }
 
 fn trim_ascii_ws(s: view str) -> str {
@@ -825,13 +890,14 @@ fn cleanup_sim_temp_dir(tmp_dir: view str, written_files: view Vec<str>) needs {
     }
 }
 
-pub fn run_project_sim_tests(
+pub fn run_project_sim_tests_in_src(
     root: view str,
+    src_dir: view str,
     cache_dir: view str,
     cache_enabled: bool,
     opts: SimTestOptions,
 ) -> TestSuiteResult needs { std.sys.Host } fails { std.sys.IoError } {
-    let (paths, contents, load_diags) = load_project_files(root)?
+    let (paths, contents, load_diags) = load_project_files_in_src(root, src_dir)?
     if load_diags.len() > 0u64 {
         return TestSuiteResult {
             ok: false,
@@ -955,6 +1021,7 @@ pub fn run_project_sim_tests(
     let failed: u32 = 0u32
     let cache_hits: u32 = 0u32
     let cache_misses: u32 = 0u32
+    let has_decl_tests: bool = false
 
     let rt_bin: str = match std.sys.which(opts.runtime, std.sys.WhichMode.BinaryOnly) {
         .Some(p) => p,
@@ -973,7 +1040,11 @@ pub fn run_project_sim_tests(
         while di < ast.decls.len() {
             let entry_opt: Option<(str, str, bool)> = match ast.decls[di] {
                 taut_syntax.TopDecl.Simulate(sd) => {
-                    Option.Some((sd.name.clone(), "simulate", true))
+                    if opts.enabled {
+                        Option.Some((sd.name.clone(), "simulate", true))
+                    } else {
+                        Option.None
+                    }
                 },
                 taut_syntax.TopDecl.Test(td) => {
                     let is_p: bool = td.uses_clause.len == 0u32 && !trans_has_f
@@ -1345,4 +1416,13 @@ pub fn dump_test_suite_json(res: TestSuiteResult) -> str {
     }
     out.push_str("]}")
     try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{\"ok\":false,\"results\":[]}" }
+}
+
+pub fn run_project_sim_tests(
+    root: view str,
+    cache_dir: view str,
+    cache_enabled: bool,
+    opts: SimTestOptions,
+) -> TestSuiteResult needs { std.sys.Host } fails { std.sys.IoError } {
+    run_project_sim_tests_in_src(root, "src", cache_dir, cache_enabled, opts)?
 }

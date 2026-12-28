@@ -516,13 +516,68 @@ fn parse_content_length_headers(hdr: [u8]) -> Option<u64> {
     cl
 }
 
+fn starts_with_ci(buf: [u8], pos: u64, lit: [u8]) -> bool {
+    if pos + lit.len() > buf.len() { return false }
+    let i: u64 = 0u64
+    while i < lit.len() {
+        let ca: u8 = if buf[pos + i] >= 65u8 && buf[pos + i] <= 90u8 { buf[pos + i] + 32u8 } else { buf[pos + i] }
+        let cb: u8 = if lit[i] >= 65u8 && lit[i] <= 90u8 { lit[i] + 32u8 } else { lit[i] }
+        if ca != cb { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn find_next_lsp_header(buf: [u8], from: u64) -> Option<u64> {
+    let n: u64 = buf.len()
+    let i: u64 = from
+    while i < n {
+        if starts_with_ci(buf, i, "content-length:") || starts_with_ci(buf, i, "content-type:") {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
 /// Parses one `Content-Length` framed JSON-RPC message starting at `buf[start..]`.
-/// Supports `\r\n\r\n` and `\n\n` header terminators, multiple headers, and recovery
-/// on malformed headers (`FRAME_BAD_HEADER` reports how many bytes to skip).
+/// Supports `\r\n\r\n` and `\n\n` header terminators, multiple headers, and resync
+/// recovery on malformed headers (`Content-Length: abc`, junk prefix, etc.).
 pub fn parse_lsp_frame(buf: [u8], start: u64) -> FrameParseResult {
     let n: u64 = buf.len()
     if start >= n {
         return FrameParseResult { status: FRAME_NEED_MORE, body: "", consumed: 0u64 }
+    }
+    // Resync past any leading junk bytes until a recognized LSP header begins.
+    if !starts_with_ci(buf, start, "content-length:") && !starts_with_ci(buf, start, "content-type:") {
+        match find_next_lsp_header(buf, start + 1u64) {
+            .Some(next_h) => {
+                return FrameParseResult { status: FRAME_BAD_HEADER, body: "", consumed: next_h - start }
+            }
+            .None => {
+                // Only drop once we have a header terminator or runaway buffer without header.
+                let j: u64 = start
+                let saw_end: bool = false
+                while j < n {
+                    if j + 4u64 <= n
+                        && buf[j] == 13u8 && buf[j + 1u64] == 10u8
+                        && buf[j + 2u64] == 13u8 && buf[j + 3u64] == 10u8
+                    {
+                        saw_end = true
+                        return FrameParseResult { status: FRAME_BAD_HEADER, body: "", consumed: (j + 4u64) - start }
+                    }
+                    if j + 2u64 <= n && buf[j] == 10u8 && buf[j + 1u64] == 10u8 {
+                        saw_end = true
+                        return FrameParseResult { status: FRAME_BAD_HEADER, body: "", consumed: (j + 2u64) - start }
+                    }
+                    j = j + 1u64
+                }
+                if !saw_end && n - start > 65536u64 {
+                    return FrameParseResult { status: FRAME_BAD_HEADER, body: "", consumed: n - start }
+                }
+                return FrameParseResult { status: FRAME_NEED_MORE, body: "", consumed: 0u64 }
+            }
+        }
     }
     // Search for `\r\n\r\n` (or `\n\n`).
     let i: u64 = start
