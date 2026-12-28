@@ -236,6 +236,7 @@ pub fn mangle_js_field(name: view str) -> str {
     }
 }
 
+@inline(never)
 pub fn sanitize_js_sym(name: view str) -> str {
     if !name.contains(".") {
         return name.to_owned()
@@ -253,6 +254,7 @@ pub fn sanitize_js_sym(name: view str) -> str {
     try { std.bytes.Bytes.into_str(move out)? } catch { _ => name.to_owned() }
 }
 
+@inline(never)
 pub fn fn_raw_sym(mod_name: view str, fn_name: view str) -> str {
     "_fn$$${mangle_mod_prefix(mod_name)}$$${sanitize_js_sym(fn_name)}$$raw"
 }
@@ -293,6 +295,7 @@ pub fn check_inv_c_sym(mod_name: view str, ty_name: view str) -> str {
     "_checkDom$$${mangle_mod_prefix(mod_name)}$$${ty_name}"
 }
 
+@inline(never)
 fn qualify_mod_sym(ctx: JsEmitCtx, owner_mod_idx: u32, sym: view str) -> str {
     if owner_mod_idx == ctx.mod_idx {
         sym.to_owned()
@@ -414,103 +417,139 @@ pub fn ty_may_be_thenable(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId
     }
 }
 
-fn expr_contains_await(ast: taut_syntax.Ast, expr_id: u32) -> bool {
+@inline(never)
+pub fn resolve_layer_cap_key(env: taut_typecheck.TypeEnv, mod_idx: u32, cap_nm: view str) -> str {
+    let segs: Vec<str> = Vec.new()
+    segs.push(cap_nm.to_owned())
+    let lk = taut_typecheck.resolve_symbol_path(env, mod_idx, segs)
+    if lk.found && lk.kind == taut_typecheck.DECL_KIND_CAP {
+        let c: view taut_typecheck.CapInfo = env.caps[lk.idx.to_u64()]
+        return "${mod_name_of_idx(env, c.mod_idx)}.${c.name}"
+    }
+    cap_nm.to_owned()
+}
+
+@inline(never)
+fn layer_arg_uses_async_env(env: taut_typecheck.TypeEnv, mod_idx: u32, ast: taut_syntax.Ast, layer_expr: u32) -> bool {
+    let le = unwrap_paren_expr(ast, layer_expr)
+    if le == taut_syntax.NO_ID || le.to_u64() >= ast.exprs.len() { return false }
+    let segs: Vec<str> = match ast.exprs[le.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => {
+            let v: Vec<str> = Vec.new()
+            v.push(ast.idents[name.to_u64()].name.clone())
+            v
+        }
+        taut_syntax.ExprKind.PathExpr { path } => {
+            let p = ast.paths[path.to_u64()]
+            let v: Vec<str> = Vec.with_capacity(p.segs.len.to_u64())
+            let i: u32 = 0u32
+            while i < p.segs.len {
+                v.push(ast.idents[(p.segs.start + i).to_u64()].name.clone())
+                i = i + 1u32
+            }
+            v
+        }
+        _ => return false,
+    }
+    let lk = taut_typecheck.resolve_symbol_path(env, mod_idx, segs)
+    if !lk.found || lk.kind != taut_typecheck.DECL_KIND_LAYER { return false }
+    let linfo: view taut_typecheck.LayerInfo = env.layers[lk.idx.to_u64()]
+    let ui: u64 = 0u64
+    while ui < linfo.uses_names.len() {
+        if linfo.uses_names[ui] == "Async" { return true }
+        ui = ui + 1u64
+    }
+    false
+}
+
+@inline(never)
+pub fn expr_uses_async_env(env: taut_typecheck.TypeEnv, mod_idx: u32, ast: taut_syntax.Ast, expr_id: u32) -> bool {
     if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() { return false }
     match ast.exprs[expr_id.to_u64()].kind {
         taut_syntax.ExprKind.Await { .. } => true,
-        taut_syntax.ExprKind.Lambda { .. } => false, // stop at nested lambda boundaries
-        taut_syntax.ExprKind.Paren { inner } => expr_contains_await(ast, inner),
-        taut_syntax.ExprKind.Assume { body, .. } => expr_contains_await(ast, body),
-        taut_syntax.ExprKind.TryProp { target } => expr_contains_await(ast, target),
-        taut_syntax.ExprKind.Fail { error } => expr_contains_await(ast, error),
+        taut_syntax.ExprKind.Paren { inner } => expr_uses_async_env(env, mod_idx, ast, inner),
+        taut_syntax.ExprKind.Assume { body, .. } => expr_uses_async_env(env, mod_idx, ast, body),
+        taut_syntax.ExprKind.TryProp { target } => expr_uses_async_env(env, mod_idx, ast, target),
+        taut_syntax.ExprKind.Fail { error } => expr_uses_async_env(env, mod_idx, ast, error),
         taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            if expr_is_async_builtin_call(ast, expr_id) { return true }
             match ast.exprs[unwrap_paren_expr(ast, callee).to_u64()].kind {
                 taut_syntax.ExprKind.Var { name } => {
                     if ast.idents[name.to_u64()].name == "with_layer" && args.len == 2u32 {
-                        let cb_wl = unwrap_paren_expr(ast, ast.call_args[(args.start + 1u32).to_u64()].value)
-                        match ast.exprs[cb_wl.to_u64()].kind {
-                            taut_syntax.ExprKind.Lambda { body: wl_b, .. } => {
-                                if expr_contains_await(ast, wl_b) { return true }
-                            },
-                            _ => {},
+                        if layer_arg_uses_async_env(env, mod_idx, ast, ast.call_args[args.start.to_u64()].value) {
+                            return true
                         }
                     }
                 },
                 _ => {},
             }
-            if expr_contains_await(ast, callee) { return true }
-            if trailing_block != taut_syntax.NO_ID && expr_contains_await(ast, trailing_block) { return true }
+            if expr_uses_async_env(env, mod_idx, ast, callee) { return true }
+            if trailing_block != taut_syntax.NO_ID && expr_uses_async_env(env, mod_idx, ast, trailing_block) { return true }
             let i: u32 = 0u32
             while i < args.len {
-                if expr_contains_await(ast, ast.call_args[(args.start + i).to_u64()].value) { return true }
+                if expr_uses_async_env(env, mod_idx, ast, ast.call_args[(args.start + i).to_u64()].value) { return true }
                 i = i + 1u32
             }
             false
         }
-        taut_syntax.ExprKind.Pipe { left, right } => expr_contains_await(ast, left) || expr_contains_await(ast, right),
+        taut_syntax.ExprKind.Pipe { left, right } => expr_uses_async_env(env, mod_idx, ast, left) || expr_uses_async_env(env, mod_idx, ast, right),
         taut_syntax.ExprKind.Block { stmts, tail, .. } => {
             let i: u32 = 0u32
             while i < stmts.len {
                 match ast.stmts[(stmts.start + i).to_u64()].kind {
-                    taut_syntax.StmtKind.Let { value, .. } => if expr_contains_await(ast, value) { return true },
-                    taut_syntax.StmtKind.Expr { expr } => if expr_contains_await(ast, expr) { return true },
+                    taut_syntax.StmtKind.Let { value, .. } => if expr_uses_async_env(env, mod_idx, ast, value) { return true },
+                    taut_syntax.StmtKind.Expr { expr } => if expr_uses_async_env(env, mod_idx, ast, expr) { return true },
                 }
                 i = i + 1u32
             }
-            expr_contains_await(ast, tail)
+            expr_uses_async_env(env, mod_idx, ast, tail)
         }
         taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
-            expr_contains_await(ast, cond) || expr_contains_await(ast, then_blk) || expr_contains_await(ast, else_expr)
+            expr_uses_async_env(env, mod_idx, ast, cond)
+                || expr_uses_async_env(env, mod_idx, ast, then_blk)
+                || expr_uses_async_env(env, mod_idx, ast, else_expr)
         }
         taut_syntax.ExprKind.Match { scrutinee, arms } => {
-            if expr_contains_await(ast, scrutinee) { return true }
+            if expr_uses_async_env(env, mod_idx, ast, scrutinee) { return true }
             let i: u32 = 0u32
             while i < arms.len {
-                if expr_contains_await(ast, ast.match_arms[(arms.start + i).to_u64()].body) { return true }
+                if expr_uses_async_env(env, mod_idx, ast, ast.match_arms[(arms.start + i).to_u64()].body) { return true }
                 i = i + 1u32
             }
             false
         }
-        taut_syntax.ExprKind.TryCatch { body, arms } => {
-            if expr_contains_await(ast, body) { return true }
-            let i: u32 = 0u32
-            while i < arms.len {
-                if expr_contains_await(ast, ast.match_arms[(arms.start + i).to_u64()].body) { return true }
-                i = i + 1u32
-            }
-            false
-        }
-        taut_syntax.ExprKind.Binary { left, right, .. } => expr_contains_await(ast, left) || expr_contains_await(ast, right),
-        taut_syntax.ExprKind.Unary { operand, .. } => expr_contains_await(ast, operand),
+        taut_syntax.ExprKind.Lambda { body, .. } => expr_uses_async_env(env, mod_idx, ast, body),
+        taut_syntax.ExprKind.Binary { left, right, .. } => expr_uses_async_env(env, mod_idx, ast, left) || expr_uses_async_env(env, mod_idx, ast, right),
+        taut_syntax.ExprKind.Unary { operand, .. } => expr_uses_async_env(env, mod_idx, ast, operand),
         taut_syntax.ExprKind.Tuple { elems } | taut_syntax.ExprKind.Array { elems } => {
             let i: u32 = 0u32
             while i < elems.len {
-                if expr_contains_await(ast, ast.id_pool[(elems.start + i).to_u64()]) { return true }
+                if expr_uses_async_env(env, mod_idx, ast, ast.id_pool[(elems.start + i).to_u64()]) { return true }
                 i = i + 1u32
             }
             false
         }
-        taut_syntax.ExprKind.RecordLit { spread, fields } => {
-            if expr_contains_await(ast, spread) { return true }
+        taut_syntax.ExprKind.RecordLit { spread, fields } | taut_syntax.ExprKind.StructLit { spread, fields, .. } => {
+            if expr_uses_async_env(env, mod_idx, ast, spread) { return true }
             let i: u32 = 0u32
             while i < fields.len {
-                if expr_contains_await(ast, ast.field_inits[(fields.start + i).to_u64()].value) { return true }
+                if expr_uses_async_env(env, mod_idx, ast, ast.field_inits[(fields.start + i).to_u64()].value) { return true }
                 i = i + 1u32
             }
             false
         }
-        taut_syntax.ExprKind.StructLit { spread, fields, .. } => {
-            if expr_contains_await(ast, spread) { return true }
+        taut_syntax.ExprKind.Field { target, .. } | taut_syntax.ExprKind.TupleIndex { target, .. } => expr_uses_async_env(env, mod_idx, ast, target),
+        taut_syntax.ExprKind.Index { target, index } => expr_uses_async_env(env, mod_idx, ast, target) || expr_uses_async_env(env, mod_idx, ast, index),
+        taut_syntax.ExprKind.For { iter, body, .. } => expr_uses_async_env(env, mod_idx, ast, iter) || expr_uses_async_env(env, mod_idx, ast, body),
+        taut_syntax.ExprKind.TryCatch { body, arms } => {
+            if expr_uses_async_env(env, mod_idx, ast, body) { return true }
             let i: u32 = 0u32
-            while i < fields.len {
-                if expr_contains_await(ast, ast.field_inits[(fields.start + i).to_u64()].value) { return true }
+            while i < arms.len {
+                if expr_uses_async_env(env, mod_idx, ast, ast.match_arms[(arms.start + i).to_u64()].body) { return true }
                 i = i + 1u32
             }
             false
         }
-        taut_syntax.ExprKind.Field { target, .. } | taut_syntax.ExprKind.TupleIndex { target, .. } => expr_contains_await(ast, target),
-        taut_syntax.ExprKind.Index { target, index } => expr_contains_await(ast, target) || expr_contains_await(ast, index),
-        taut_syntax.ExprKind.For { iter, body, .. } => expr_contains_await(ast, iter) || expr_contains_await(ast, body),
         _ => false,
     }
 }
@@ -529,6 +568,9 @@ fn expr_contains_await_ctx(ctx: JsEmitCtx, expr_id: u32) -> bool {
             match ast.exprs[unwrap_paren_expr(ast, callee).to_u64()].kind {
                 taut_syntax.ExprKind.Var { name } => {
                     if ast.idents[name.to_u64()].name == "with_layer" && args.len == 2u32 {
+                        if layer_arg_uses_async_env(ctx.type_env, ctx.mod_idx, ast, ast.call_args[args.start.to_u64()].value) {
+                            return true
+                        }
                         let cb_wl = ast.call_args[(args.start + 1u32).to_u64()].value
                         if expr_cb_uses_async(ctx, cb_wl) { return true }
                     }
@@ -842,96 +884,6 @@ fn expr_is_async_builtin_call(ast: taut_syntax.Ast, expr_id: u32) -> bool {
     }
 }
 
-pub fn expr_uses_async(ast: taut_syntax.Ast, expr_id: u32) -> bool {
-    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() { return false }
-    match ast.exprs[expr_id.to_u64()].kind {
-        taut_syntax.ExprKind.Await { .. } => true,
-        taut_syntax.ExprKind.Paren { inner } => expr_uses_async(ast, inner),
-        taut_syntax.ExprKind.Assume { body, .. } => expr_uses_async(ast, body),
-        taut_syntax.ExprKind.TryProp { target } => expr_uses_async(ast, target),
-        taut_syntax.ExprKind.Fail { error } => expr_uses_async(ast, error),
-        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
-            if expr_is_async_builtin_call(ast, expr_id) { return true }
-            if expr_uses_async(ast, callee) { return true }
-            if trailing_block != taut_syntax.NO_ID && expr_uses_async(ast, trailing_block) { return true }
-            let i: u32 = 0u32
-            while i < args.len {
-                if expr_uses_async(ast, ast.call_args[(args.start + i).to_u64()].value) { return true }
-                i = i + 1u32
-            }
-            false
-        }
-        taut_syntax.ExprKind.Pipe { left, right } => expr_uses_async(ast, left) || expr_uses_async(ast, right),
-        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
-            let i: u32 = 0u32
-            while i < stmts.len {
-                match ast.stmts[(stmts.start + i).to_u64()].kind {
-                    taut_syntax.StmtKind.Let { value, .. } => if expr_uses_async(ast, value) { return true },
-                    taut_syntax.StmtKind.Expr { expr } => if expr_uses_async(ast, expr) { return true },
-                }
-                i = i + 1u32
-            }
-            expr_uses_async(ast, tail)
-        }
-        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
-            expr_uses_async(ast, cond) || expr_uses_async(ast, then_blk) || expr_uses_async(ast, else_expr)
-        }
-        taut_syntax.ExprKind.Match { scrutinee, arms } => {
-            if expr_uses_async(ast, scrutinee) { return true }
-            let i: u32 = 0u32
-            while i < arms.len {
-                let arm = ast.match_arms[(arms.start + i).to_u64()]
-                if expr_uses_async(ast, arm.body) { return true }
-                i = i + 1u32
-            }
-            false
-        }
-        taut_syntax.ExprKind.Lambda { body, .. } => expr_uses_async(ast, body),
-        taut_syntax.ExprKind.Binary { left, right, .. } => expr_uses_async(ast, left) || expr_uses_async(ast, right),
-        taut_syntax.ExprKind.Unary { operand, .. } => expr_uses_async(ast, operand),
-        taut_syntax.ExprKind.Tuple { elems } | taut_syntax.ExprKind.Array { elems } => {
-            let i: u32 = 0u32
-            while i < elems.len {
-                if expr_uses_async(ast, ast.id_pool[(elems.start + i).to_u64()]) { return true }
-                i = i + 1u32
-            }
-            false
-        }
-        taut_syntax.ExprKind.RecordLit { spread, fields } => {
-            if expr_uses_async(ast, spread) { return true }
-            let i: u32 = 0u32
-            while i < fields.len {
-                if expr_uses_async(ast, ast.field_inits[(fields.start + i).to_u64()].value) { return true }
-                i = i + 1u32
-            }
-            false
-        }
-        taut_syntax.ExprKind.StructLit { spread, fields, .. } => {
-            if expr_uses_async(ast, spread) { return true }
-            let i: u32 = 0u32
-            while i < fields.len {
-                if expr_uses_async(ast, ast.field_inits[(fields.start + i).to_u64()].value) { return true }
-                i = i + 1u32
-            }
-            false
-        }
-        taut_syntax.ExprKind.Field { target, .. } | taut_syntax.ExprKind.TupleIndex { target, .. } => expr_uses_async(ast, target),
-        taut_syntax.ExprKind.Index { target, index } => expr_uses_async(ast, target) || expr_uses_async(ast, index),
-        taut_syntax.ExprKind.For { iter, body, .. } => expr_uses_async(ast, iter) || expr_uses_async(ast, body),
-        taut_syntax.ExprKind.TryCatch { body, arms } => {
-            if expr_uses_async(ast, body) { return true }
-            let i: u32 = 0u32
-            while i < arms.len {
-                let arm = ast.match_arms[(arms.start + i).to_u64()]
-                if expr_uses_async(ast, arm.body) { return true }
-                i = i + 1u32
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
 @inline(never)
 fn emit_phase3a_cb(
     mut ctx: JsEmitCtx,
@@ -1037,6 +989,7 @@ fn emit_phase3a_cb(
     }
 }
 
+@inline(never)
 pub fn JsEmitCtx.expr_ty(ctx: JsEmitCtx, expr_id: u32) -> taut_typecheck.TypeId {
     if expr_id != taut_syntax.NO_ID && expr_id.to_u64() < ctx.expr_types.len() {
         let t = ctx.expr_types[expr_id.to_u64()]
@@ -1098,6 +1051,7 @@ pub fn JsEmitCtx.record_stmt_span(mut ctx: JsEmitCtx, stmt_id: u32, name: view s
     ctx.smap.record_span(ctx.ast.stmts[stmt_id.to_u64()].span, name)
 }
 
+@inline(never)
 pub fn JsEmitCtx.emit_str(mut ctx: JsEmitCtx, s: view str) {
     ctx.out.push_str(s)
 }
@@ -1192,6 +1146,7 @@ pub fn JsEmitCtx.write_indent(mut ctx: JsEmitCtx) {
     }
 }
 
+@inline(never)
 pub fn JsEmitCtx.writeln(mut ctx: JsEmitCtx, line: view str) {
     ctx.write_indent()
     ctx.out.push_str(line)
@@ -1474,6 +1429,7 @@ fn is_int_lit_w32(raw: view str) -> bool {
 // Lightweight Type & Nominal Lookup Helpers (for JS Op Dispatch)
 // ============================================================================
 
+@inline(never)
 fn unwrap_rep_ty(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> taut_typecheck.TypeId {
     let cur: taut_typecheck.TypeId = ty
     let guard: u32 = 0u32
@@ -13556,6 +13512,8 @@ fn emit_json_decode_js(mut ctx: JsEmitCtx, arg_ids: [u32], call_expr_id: u32) {
         ctx.narrow_helper_counter = jid + 1u32
         let mprefix = mangle_mod_prefix(ctx.mod_name)
         let jfg = FacadeGen.new(ctx.type_env, ctx.mod_name, mprefix, "${mprefix}$$jd$$${jid}", ctx.mod_idx, ctx.runtime_check_specs)
+        jfg.json_mode = true
+        let (exp_tag, exp_scale) = fg_schema_expected(ctx.type_env, jfg.pool, inner_ty)
         let need_b = fg_needs_budget(ctx.type_env, inner_ty, 0u32)
         let bjs: view str = if need_b { "_b" } else { "null" }
         let cs = fg_emit_ingress_call(mut jfg, ctx.type_env, inner_ty, "_p", "0", bjs, "false")
@@ -13567,14 +13525,230 @@ fn emit_json_decode_js(mut ctx: JsEmitCtx, arg_ids: [u32], call_expr_id: u32) {
             fi_j = fi_j + 1u64
         }
         let bpfx: view str = if need_b { "const _b = new _Budget(); " } else { "" }
-        ctx.narrow_helpers_out.push_str("function _jdec$$${jid}(_s, _raw) { if (typeof _raw !== \"string\" || _raw.length * 2 > 33554432) throw new _TautTrap(\"JsonDecodeError\", \"JSON payload exceeds 32 MiB limit\"); let _p; try { _p = JSON.parse(_raw); } catch { throw new _TautTrap(\"JsonDecodeError\", \"Invalid JSON\"); } ${bpfx}const _d = ${cs}; if (${gd}) throw new _TautTrap(\"JsonDecodeError\", _d.root(\"json\").message); return _d; }\n")
+        ctx.narrow_helpers_out.push_str("function _jdec$$${jid}(_s, _raw) { const _sv = _inSchema(_s, ${exp_tag}, ${exp_scale}, false); if (_sv._bf) throw _jsonDecodeFail(_sv.kind, _sv.message, \"schema\"); const _p = _jsonParseBounded(_raw); ${bpfx}const _d = ${cs}; if (${gd}) { const _be = _toBndErr(_d.root(\"json\")).error; throw _jsonDecodeFail(_be.kind, _be.message, _be.details.path); } return _d; }\n")
         ctx.out.push_str("_jdec$$${jid}(")
         emit_args_list(mut ctx, arg_ids)
         ctx.out.push_byte(41u8)
     } else {
-        ctx.out.push_str("((_s, _r) => { throw new _TautTrap(\"JsonDecodeError\", \"Concrete schema required\"); })(")
+        ctx.out.push_str("((_s, _r) => { throw _jsonDecodeFail(\"Taut.Boundary.InvalidSchema\", \"Concrete schema required\", \"schema\"); })(")
         emit_args_list(mut ctx, arg_ids)
         ctx.out.push_byte(41u8)
+    }
+}
+
+@inline(never)
+fn emit_debug_fmt_js(
+    mut ctx: JsEmitCtx,
+    mut pool: taut_typecheck.TypePool,
+    ty: taut_typecheck.TypeId,
+    val_js: view str,
+    mut seen: std.Map<u32, str>,
+    depth: u32,
+) -> str {
+    if depth > 48u32 || ty.raw == taut_typecheck.NO_TYPE {
+        return "_dbgAny(${val_js})"
+    }
+    match pool.kind(ty) {
+        taut_typecheck.TypeKind.Unit => "\"()\"",
+        taut_typecheck.TypeKind.Bool => "(${val_js} ? \"true\" : \"false\")",
+        taut_typecheck.TypeKind.Int | taut_typecheck.TypeKind.Int32 | taut_typecheck.TypeKind.WrapInt32 => "(\"\" + ((${val_js}) === 0 ? 0 : (${val_js})))",
+        taut_typecheck.TypeKind.BigInt => "(${val_js}).toString()",
+        taut_typecheck.TypeKind.Float64 | taut_typecheck.TypeKind.FiniteFloat => "_dbgF64(${val_js})",
+        taut_typecheck.TypeKind.Text | taut_typecheck.TypeKind.StaticText => "_dbgStr(${val_js})",
+        taut_typecheck.TypeKind.Decimal53 { scale } => "_fmtDec53(${val_js}, ${scale})",
+        taut_typecheck.TypeKind.DecimalBig { scale } => "_fmtDecBig(${val_js}, ${scale})",
+        taut_typecheck.TypeKind.RoundingMode => "((${val_js}) === 0 ? \"HalfEven\" : (${val_js}) === 1 ? \"Floor\" : (${val_js}) === 2 ? \"Ceil\" : \"Trunc\")",
+        taut_typecheck.TypeKind.Secret { .. } => "\"Secret(<redacted>)\"",
+        taut_typecheck.TypeKind.Domain { def, .. } => match ctx.type_env.domain_by_def.get_view(def.raw) {
+            .Some(di) => emit_debug_fmt_js(mut ctx, mut pool, ctx.type_env.domains[di.to_u64()].base_ty, val_js, mut seen, depth + 1u32),
+            .None => "_dbgAny(${val_js})",
+        },
+        taut_typecheck.TypeKind.Opaque { def, .. } => {
+            if def.raw == ctx.type_env.url_def.raw || def.raw == ctx.type_env.class_list_def.raw {
+                return "_dbgStr((${val_js}).value)"
+            }
+            match ctx.type_env.opaque_by_def.get_view(def.raw) {
+                .Some(oi) => {
+                    let op = ctx.type_env.opaques[oi.to_u64()]
+                    if op.is_foreign || op.base_ty.raw == taut_typecheck.NO_TYPE {
+                        return "_dbgAny(${val_js})"
+                    }
+                    let arg_tys = fg_collect_args(pool, ty)
+                    let inner_ty = if arg_tys.len() > 0u64 && op.type_params.len() > 0u64 {
+                        fg_subst_ty_rec(mut pool, op.base_ty, op.type_params.view_of(), arg_tys.view_of(), 0u32)
+                    } else {
+                        op.base_ty
+                    }
+                    emit_debug_fmt_js(mut ctx, mut pool, inner_ty, val_js, mut seen, depth + 1u32)
+                }
+                .None => "_dbgAny(${val_js})",
+            }
+        }
+        taut_typecheck.TypeKind.Array { elem } => {
+            let inner_s = emit_debug_fmt_js(mut ctx, mut pool, elem, "_e", mut seen, depth + 1u32)
+            "(\"[\" + (${val_js}).map((_e) => ${inner_s}).join(\",\") + \"]\")"
+        }
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            match seen.get_view(ty.raw) {
+                .Some(fnm) => return "${fnm}(${val_js})",
+                .None => {}
+            }
+            let did = ctx.narrow_helper_counter
+            ctx.narrow_helper_counter = did + 1u32
+            let fnm = "_dbgT$$${did}"
+            seen.insert(ty.raw, fnm.clone())
+            let b = std.bytes.Bytes.new()
+            b.push_str("function ${fnm}(_v) { return \"(\"")
+            let i: u32 = 0u32
+            while i < elems.len {
+                if i > 0u32 { b.push_str(" + \",\"") }
+                let ef = emit_debug_fmt_js(mut ctx, mut pool, pool.id_at(elems, i), "_v[${i}]", mut seen, depth + 1u32)
+                b.push_str(" + ${ef}")
+                i = i + 1u32
+            }
+            b.push_str(" + \")\"; }\n")
+            ctx.narrow_helpers_out.push_bytes(b.view_of())
+            "${fnm}(${val_js})"
+        }
+        taut_typecheck.TypeKind.Record { fields } => {
+            match seen.get_view(ty.raw) {
+                .Some(fnm) => return "${fnm}(${val_js})",
+                .None => {}
+            }
+            let did = ctx.narrow_helper_counter
+            ctx.narrow_helper_counter = did + 1u32
+            let fnm = "_dbgR$$${did}"
+            seen.insert(ty.raw, fnm.clone())
+            let b = std.bytes.Bytes.new()
+            b.push_str("function ${fnm}(_v) { return \"{\"")
+            let i: u32 = 0u32
+            while i < fields.len {
+                if i > 0u32 { b.push_str(" + \",\"") }
+                let fld = pool.field_at(fields, i)
+                let fn_orig = ctx.type_env.interner.resolve(fld.name)
+                let mf = mangle_js_field(fn_orig)
+                let acc = if is_simple_js_prop(mf) { "_v.${mf}" } else { "_v[${fg_json_str(mf)}]" }
+                let ef = emit_debug_fmt_js(mut ctx, mut pool, fld.ty, acc, mut seen, depth + 1u32)
+                b.push_str(" + ${fg_json_str("${fn_orig}:")} + ${ef}")
+                i = i + 1u32
+            }
+            b.push_str(" + \"}\"; }\n")
+            ctx.narrow_helpers_out.push_bytes(b.view_of())
+            "${fnm}(${val_js})"
+        }
+        taut_typecheck.TypeKind.Struct { def, .. } => {
+            match seen.get_view(ty.raw) {
+                .Some(fnm) => return "${fnm}(${val_js})",
+                .None => {}
+            }
+            match ctx.type_env.struct_by_def.get_view(def.raw) {
+                .Some(si) => {
+                    let s = ctx.type_env.structs[si.to_u64()]
+                    let did = ctx.narrow_helper_counter
+                    ctx.narrow_helper_counter = did + 1u32
+                    let fnm = "_dbgS$$${did}"
+                    seen.insert(ty.raw, fnm.clone())
+                    let arg_tys = fg_collect_args(pool, ty)
+                    let b = std.bytes.Bytes.new()
+                    b.push_str("function ${fnm}(_v) { return ${fg_json_str("${s.name}{")}")
+                    let i: u64 = 0u64
+                    while i < s.field_names.len() {
+                        if i > 0u64 { b.push_str(" + \",\"") }
+                        let fn_orig = s.field_names[i]
+                        let mf = mangle_js_field(fn_orig)
+                        let acc = if is_simple_js_prop(mf) { "_v.${mf}" } else { "_v[${fg_json_str(mf)}]" }
+                        let fty = fg_subst_ty_rec(mut pool, s.field_types[i], s.type_params.view_of(), arg_tys.view_of(), 0u32)
+                        let ef = emit_debug_fmt_js(mut ctx, mut pool, fty, acc, mut seen, depth + 1u32)
+                        b.push_str(" + ${fg_json_str("${fn_orig}:")} + ${ef}")
+                        i = i + 1u64
+                    }
+                    b.push_str(" + \"}\"; }\n")
+                    ctx.narrow_helpers_out.push_bytes(b.view_of())
+                    "${fnm}(${val_js})"
+                }
+                .None => "_dbgAny(${val_js})",
+            }
+        }
+        taut_typecheck.TypeKind.Adt { def, .. } => {
+            if def.raw == ctx.type_env.button_kind_def.raw {
+                return "(typeof (${val_js}) === \"string\" ? (${val_js}) : String((${val_js})?.tag ?? \"Button\"))"
+            }
+            if def.raw == ctx.type_env.img_alt_def.raw {
+                return "(((${val_js}) === \"Decorative\" || (${val_js})?.tag === \"Decorative\") ? \"Decorative\" : \"Description(\" + _dbgStr(String((${val_js})?.value ?? \"\")) + \")\")"
+            }
+            match seen.get_view(ty.raw) {
+                .Some(fnm) => return "${fnm}(${val_js})",
+                .None => {}
+            }
+            match fg_find_adt_idx(ctx.type_env, def) {
+                .Some(ai) => {
+                    let a = ctx.type_env.adts[ai]
+                    let did = ctx.narrow_helper_counter
+                    ctx.narrow_helper_counter = did + 1u32
+                    let fnm = "_dbgA$$${did}"
+                    seen.insert(ty.raw, fnm.clone())
+                    let arg_tys = fg_collect_args(pool, ty)
+                    let all_nullary: bool = true
+                    let vi: u64 = 0u64
+                    while vi < a.variants.len() {
+                        if a.variants[vi].is_tuple || a.variants[vi].is_record { all_nullary = false; break }
+                        vi = vi + 1u64
+                    }
+                    let b = std.bytes.Bytes.new()
+                    if all_nullary {
+                        b.push_str("const _dbgAN$$${did} = [")
+                        vi = 0u64
+                        while vi < a.variants.len() {
+                            if vi > 0u64 { b.push_str(", ") }
+                            b.push_str(fg_json_str(a.variants[vi].name))
+                            vi = vi + 1u64
+                        }
+                        b.push_str("];\nfunction ${fnm}(_v) { return _dbgAN$$${did}[_v] ?? String(_v); }\n")
+                    } else {
+                        b.push_str("function ${fnm}(_v) {\n")
+                        vi = 0u64
+                        while vi < a.variants.len() {
+                            let v = a.variants[vi]
+                            b.push_str(if vi == 0u64 { "  if (_v._tag === ${vi}) return " } else { "  if (_v._tag === ${vi}) return " })
+                            if !v.is_tuple && !v.is_record {
+                                b.push_str("${fg_json_str(v.name)};\n")
+                            } else if v.is_tuple {
+                                b.push_str(fg_json_str("${v.name}("))
+                                let ti: u64 = 0u64
+                                while ti < v.tuple_types.len() {
+                                    if ti > 0u64 { b.push_str(" + \",\"") }
+                                    let vt = fg_subst_ty_rec(mut pool, v.tuple_types[ti], a.type_params.view_of(), arg_tys.view_of(), 0u32)
+                                    let ef = emit_debug_fmt_js(mut ctx, mut pool, vt, "_v._${ti}", mut seen, depth + 1u32)
+                                    b.push_str(" + ${ef}")
+                                    ti = ti + 1u64
+                                }
+                                b.push_str(" + \")\";\n")
+                            } else {
+                                b.push_str(fg_json_str("${v.name}{"))
+                                let fi: u64 = 0u64
+                                while fi < v.field_names.len() {
+                                    if fi > 0u64 { b.push_str(" + \",\"") }
+                                    let fn_orig = v.field_names[fi]
+                                    let mf = mangle_js_field(fn_orig)
+                                    let acc = if is_simple_js_prop(mf) { "_v.${mf}" } else { "_v[${fg_json_str(mf)}]" }
+                                    let vt = fg_subst_ty_rec(mut pool, v.field_types[fi], a.type_params.view_of(), arg_tys.view_of(), 0u32)
+                                    let ef = emit_debug_fmt_js(mut ctx, mut pool, vt, acc, mut seen, depth + 1u32)
+                                    b.push_str(" + ${fg_json_str("${fn_orig}:")} + ${ef}")
+                                    fi = fi + 1u64
+                                }
+                                b.push_str(" + \"}\";\n")
+                            }
+                            vi = vi + 1u64
+                        }
+                        b.push_str("  return _dbgAny(_v);\n}\n")
+                    }
+                    ctx.narrow_helpers_out.push_bytes(b.view_of())
+                    "${fnm}(${val_js})"
+                }
+                .None => "_dbgAny(${val_js})",
+            }
+        }
+        _ => "_dbgAny(${val_js})",
     }
 }
 
@@ -13591,35 +13765,35 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
         return true
     }
     if mod_ns == "Sql" && fn_name == "query" && (arg_ids.len() == 1u64 || arg_ids.len() == 2u64) {
-        if arg_ids.len() == 1u64 && call_expr_id != taut_syntax.NO_ID && ctx.expr_ty(call_expr_id).raw == taut_typecheck.TY_STATIC_TEXT.raw {
-            emit_expr_js(mut ctx, arg_ids[0])
-            return true
+        if arg_ids.len() == 1u64 && call_expr_id != taut_syntax.NO_ID {
+            let sq_cty = ctx.expr_ty(call_expr_id)
+            if sq_cty.raw == taut_typecheck.TY_STATIC_TEXT.raw || sq_cty.raw == taut_typecheck.TY_TEXT.raw {
+                emit_expr_js(mut ctx, arg_ids[0])
+                return true
+            }
         }
-        ctx.out.push_str("Object.freeze({ sql: ")
-        emit_expr_js(mut ctx, arg_ids[0])
         if arg_ids.len() == 2u64 {
-            ctx.out.push_str(", params: Object.freeze(Array.from(")
-            emit_expr_js(mut ctx, arg_ids[1])
-            ctx.out.push_str(")) })")
+            let q0_s = capture_expr_js(mut ctx, arg_ids[0])
+            let q0_t = ctx.fresh_tmp()
+            ctx.pending_stmts.push_str("const ${q0_t} = ${q0_s};\n")
+            let q1_s = capture_expr_js(mut ctx, arg_ids[1])
+            ctx.out.push_str("Object.freeze({ sql: ${q0_t}, params: Object.freeze(Array.from(${q1_s})) })")
         } else {
+            ctx.out.push_str("Object.freeze({ sql: ")
+            emit_expr_js(mut ctx, arg_ids[0])
             ctx.out.push_str(", params: Object.freeze([]) })")
         }
         return true
     }
     if mod_ns == "Debug" && fn_name == "show" && arg_ids.len() == 1u64 {
         let dt0 = ctx.expr_ty(arg_ids[0])
-        match get_dec_scale(ctx.type_env, dt0) {
-            .Some(sc) => {
-                ctx.out.push_str(if is_dec_big_ty(ctx.type_env, dt0) { "_fmtDecBig(" } else { "_fmtDec53(" })
-                emit_expr_js(mut ctx, arg_ids[0])
-                ctx.out.push_str(", ${sc})")
-            }
-            .None => {
-                ctx.out.push_str("((_v) => _v === undefined ? \"()\" : typeof _v === \"bigint\" ? _v.toString() : JSON.stringify(_v, (_, _x) => typeof _x === \"bigint\" ? _x.toString() : _x))(")
-                emit_expr_js(mut ctx, arg_ids[0])
-                ctx.out.push_byte(41u8)
-            }
-        }
+        let v_s = capture_expr_js(mut ctx, arg_ids[0])
+        let vt = ctx.fresh_tmp()
+        ctx.pending_stmts.push_str("const ${vt} = ${v_s};\n")
+        let dpool = ctx.type_env.pool.clone()
+        let dseen: std.Map<u32, str> = std.Map.new()
+        let fmt_s = emit_debug_fmt_js(mut ctx, mut dpool, dt0, vt, mut dseen, 0u32)
+        ctx.out.push_str(fmt_s)
         return true
     }
     if mod_ns == "Json" && fn_name == "decode_string" && arg_ids.len() == 2u64 {
@@ -14389,7 +14563,11 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
                         let nm = ctx.ast.idents[lp.name.to_u64()].name
                         let js_nm = if nm == "_" { ctx.fresh_unused() } else { mangle_js_ident(nm) }
                         let saved_loop = ctx.loop_active
+                        let saved_ab_async = ctx.in_async_fn
+                        let saved_ab_box = ctx.box_async_return
                         ctx.loop_active = false
+                        ctx.in_async_fn = false
+                        ctx.box_async_return = false
                         ctx.push_scope()
                         ctx.bind_local(nm, js_nm, js_no_type(), true)
                         ctx.out.push_str("_arrayBuild((${js_nm}) => {\n")
@@ -14400,6 +14578,8 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
                         ctx.out.push_str("})")
                         ctx.pop_scope()
                         ctx.loop_active = saved_loop
+                        ctx.in_async_fn = saved_ab_async
+                        ctx.box_async_return = saved_ab_box
                         return true
                     }
                 }
@@ -15912,6 +16092,7 @@ pub fn ty_contains_fn(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) ->
 }
 
 /// Fast-path predicate: returns `true` iff `ty` is or transitively contains a `Domain`.
+@inline(never)
 pub fn ty_contains_domain(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool {
     if ty.raw == taut_typecheck.NO_TYPE { return false }
     let visiting: std.Set<u32> = std.Set.new()

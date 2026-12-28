@@ -7456,7 +7456,11 @@ fn Interp.eval_call_ns_field_arm(
                             }
                         }
                         if ns == "Sql" && field == "query" && (vals.len() == 1u64 || vals.len() == 2u64) {
-                            if vals.len() == 1u64 && (call_eff_ty.raw == taut_typecheck.TY_STATIC_TEXT.raw || exp_ty.raw == taut_typecheck.TY_STATIC_TEXT.raw) {
+                            let is_st_sql: bool = call_eff_ty.raw == taut_typecheck.TY_STATIC_TEXT.raw
+                                || call_eff_ty.raw == taut_typecheck.TY_TEXT.raw
+                                || exp_ty.raw == taut_typecheck.TY_STATIC_TEXT.raw
+                                || exp_ty.raw == taut_typecheck.TY_TEXT.raw
+                            if vals.len() == 1u64 && is_st_sql {
                                 return Option.Some(sig_ok(vals[0u64]))
                             }
                             let pval: ValId = if vals.len() == 2u64 {
@@ -7468,6 +7472,12 @@ fn Interp.eval_call_ns_field_arm(
                             let rnames: [str; 2] = ["params", "sql"]
                             let rvals: [ValId; 2] = [pval, vals[0u64]]
                             return Option.Some(sig_ok(rt.vp.mk_record(rnames, rvals)))
+                        }
+                        if ns == "Json" && field == "decode_string" && vals.len() == 2u64 {
+                            let raw_s: str = expect_text(rt.vp, vals[1u64])?
+                            let dec_ty = if call_eff_ty.raw != taut_typecheck.NO_TYPE { call_eff_ty } else { exp_ty }
+                            let dec_v = interp_json_decode_string(rt.env, mut rt.vp, vals[0u64], raw_s, dec_ty)?
+                            return Option.Some(sig_ok(dec_v))
                         }
                         let out = call_builtin(mut rt.vp, ns, field, vals.view_of(), rt.in_contract)?
                         return Option.Some(sig_ok(out))
@@ -7673,6 +7683,68 @@ fn Interp.eval_call_var_arm(
                     // do not evaluate ghost lemma arguments or body at runtime.
                     if name == "use_lemma" {
                         return Option.Some(sig_ok(V_UNIT))
+                    }
+                    if name == "with_layer" && args_r.len == 2u32 && !has_lhs {
+                        let lay_arg = rt.modules[rt.cur_mod_idx.to_u64()].args[args_r.start.to_u64()].value
+                        let cb_arg = rt.modules[rt.cur_mod_idx.to_u64()].args[(args_r.start + 1u32).to_u64()].value
+                        let (lmod_idx, lidx_opt): (u32, Option<u32>) = match rt.modules[rt.cur_mod_idx.to_u64()].exprs[lay_arg.raw.to_u64()] {
+                            CoreExpr.Var { name: lnm } => (rt.cur_mod_idx, rt.modules[rt.cur_mod_idx.to_u64()].find_layer(lnm)),
+                            CoreExpr.Path { segs } => {
+                                if segs.len() >= 2u64 {
+                                    let mb = std.bytes.Bytes.new()
+                                    let si: u64 = 0u64
+                                    while si + 1u64 < segs.len() {
+                                        if si > 0u64 { mb.push_byte(46u8) }
+                                        mb.push_str(segs[si])
+                                        si = si + 1u64
+                                    }
+                                    let mp = try { std.bytes.Bytes.into_str(move mb)? } catch { _ => "" }
+                                    let lm = segs[segs.len() - 1u64]
+                                    match rt.resolve_mod_idx(mp) {
+                                        .Some(tmi) => (tmi, rt.modules[tmi.to_u64()].find_layer(lm)),
+                                        .None => (rt.cur_mod_idx, .None),
+                                    }
+                                } else if segs.len() == 1u64 {
+                                    (rt.cur_mod_idx, rt.modules[rt.cur_mod_idx.to_u64()].find_layer(segs[0u64]))
+                                } else {
+                                    (rt.cur_mod_idx, .None)
+                                }
+                            }
+                            _ => (rt.cur_mod_idx, .None),
+                        }
+                        match lidx_opt {
+                            .Some(lidx) => {
+                                let saved_mod = rt.cur_mod_idx
+                                rt.cur_mod_idx = lmod_idx
+                                let has_be = rt.modules[lmod_idx.to_u64()].layers[lidx.to_u64()].has_body_expr
+                                let be_id = rt.modules[lmod_idx.to_u64()].layers[lidx.to_u64()].body_expr
+                                let blen = rt.modules[lmod_idx.to_u64()].layers[lidx.to_u64()].binding_exprs.len()
+                                if has_be && be_id.raw != NO_CORE {
+                                    let bs = rt.eval_expr(be_id, 0u32, false)?
+                                    rt.cur_mod_idx = saved_mod
+                                    if bs.kind != 0u8 { return Option.Some(bs) }
+                                } else {
+                                    let bi: u64 = 0u64
+                                    while bi < blen {
+                                        let eid_b = rt.modules[lmod_idx.to_u64()].layers[lidx.to_u64()].binding_exprs[bi]
+                                        let bs = rt.eval_expr(eid_b, 0u32, false)?
+                                        if bs.kind != 0u8 { rt.cur_mod_idx = saved_mod; return Option.Some(bs) }
+                                        bi = bi + 1u64
+                                    }
+                                    rt.cur_mod_idx = saved_mod
+                                }
+                            }
+                            .None => {}
+                        }
+                        let cb_sig = rt.eval_expr(cb_arg, env_id, false)?
+                        if cb_sig.kind != 0u8 { return Option.Some(cb_sig) }
+                        let cl_idx: u32 = match rt.vp.vals[cb_sig.val.raw.to_u64()] {
+                            Value.Closure { info_idx } => info_idx,
+                            _ => fail InterpTrap.new(TrapKind.TypeError, "with_layer expects a zero-argument body function"),
+                        }
+                        let empty_vs: Vec<ValId> = Vec.new()
+                        let cs_w = rt.call_closure(cl_idx, empty_vs)?
+                        return Option.Some(rt.narrow_closure_call_ret(cs_w, cb_arg, call_eff_ty)?)
                     }
                 },
             }

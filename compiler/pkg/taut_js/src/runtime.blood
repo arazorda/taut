@@ -189,6 +189,14 @@ pub fn runtime_export_names() -> Vec<str> {
     out.push("_inDecBig")
     out.push("_fmtDec53")
     out.push("_fmtDecBig")
+    out.push("_dbgStr")
+    out.push("_dbgF64")
+    out.push("_dbgAny")
+    out.push("_inSchema")
+    out.push("_outSchema")
+    out.push("_JNum")
+    out.push("_jsonDecodeFail")
+    out.push("_jsonParseBounded")
     out
 }
 
@@ -948,6 +956,7 @@ export function _inBigInt(raw, min, max, label, b, secret) {
   return v;
 }
 export function _inFloat(raw, finiteOnly, secret) {
+  if (raw instanceof _JNum) raw = raw.v;
   if (typeof raw !== "number") return _bfType(finiteOnly ? "FiniteFloat" : "Float64", secret);
   if (finiteOnly && !Number.isFinite(raw)) return _bfNum("FiniteFloat", secret);
   return finiteOnly && raw === 0 ? 0 : raw;
@@ -1041,6 +1050,280 @@ export function _fmtDecBig(c, scale) {
   const s = (neg ? -c : c).toString().padStart(scale + 1, "0");
   const split = s.length - scale;
   return (neg ? "-" : "") + s.slice(0, split) + "." + s.slice(split);
+}
+export function _dbgStr(s) {
+  let o = "\"";
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 34) o += "\\\"";
+    else if (c === 92) o += "\\\\";
+    else if (c === 8) o += "\\b";
+    else if (c === 12) o += "\\f";
+    else if (c === 10) o += "\\n";
+    else if (c === 13) o += "\\r";
+    else if (c === 9) o += "\\t";
+    else if (c < 32) o += "\\u" + c.toString(16).padStart(4, "0");
+    else o += s[i];
+  }
+  return o + "\"";
+}
+export function _dbgF64(x) {
+  if (Number.isNaN(x)) return "NaN";
+  if (x === Infinity) return "Infinity";
+  if (x === -Infinity) return "-Infinity";
+  if (Object.is(x, -0)) return "-0";
+  return "" + x;
+}
+export function _dbgAny(v) {
+  if (v === undefined) return "()";
+  if (v === null) return "null";
+  const t = typeof v;
+  if (t === "boolean") return v ? "true" : "false";
+  if (t === "number") return _dbgF64(v);
+  if (t === "bigint") return v.toString();
+  if (t === "string") return _dbgStr(v);
+  if (t === "function") return "<fn>";
+  if (Array.isArray(v)) {
+    let o = "[";
+    for (let i = 0; i < v.length; i++) { if (i > 0) o += ","; o += _dbgAny(v[i]); }
+    return o + "]";
+  }
+  if ((v._u === 1 || v._c === 1) && typeof v.value === "string") return _dbgStr(v.value);
+  const ks = Object.keys(v);
+  let o = "{", n = 0;
+  for (let i = 0; i < ks.length; i++) {
+    const k = ks[i];
+    if (k === "then" && v[k] === undefined) continue;
+    const uk = k.startsWith("$") ? k.slice(1) : k;
+    if (n > 0) o += ",";
+    o += uk + ":" + _dbgAny(v[k]);
+    n++;
+  }
+  return o + "}";
+}
+export function _inSchema(raw, expTag, expScale, secret) {
+  if (raw === null || typeof raw !== "object") return _bfType("Schema", secret);
+  const pr = Object.getPrototypeOf(raw);
+  if (pr !== Object.prototype && pr !== null) return _bfType("Schema", secret);
+  if (Object.hasOwn(raw, "__proto__")) return _bfProto("Schema", secret);
+  if (!Object.hasOwn(raw, "_tautSchema")) return _bfType("Schema", secret);
+  const d0 = Object.getOwnPropertyDescriptor(raw, "_tautSchema");
+  if (!d0 || !("value" in d0) || typeof d0.value !== "string") return _bfType("Schema", secret);
+  const tag = d0.value;
+  if (expTag !== null && tag !== expTag) return _bfType("Schema(" + expTag + ")", secret);
+  const ks = Object.keys(raw);
+  for (let i = 0; i < ks.length; i++) {
+    const k = ks[i];
+    if (k !== "_tautSchema" && k !== "scale") return _bfType("Schema", secret);
+    const dk = Object.getOwnPropertyDescriptor(raw, k);
+    if (!dk || !("value" in dk)) return _bfType("Schema", secret);
+  }
+  if (expScale !== null) {
+    if (!Object.hasOwn(raw, "scale")) return _bfType("Schema(" + expTag + "(" + expScale + "))", secret);
+    const ds = Object.getOwnPropertyDescriptor(raw, "scale");
+    if (!ds || ds.value !== expScale) return _bfType("Schema(" + expTag + "(" + expScale + "))", secret);
+    return Object.freeze({ _tautSchema: tag, scale: expScale });
+  }
+  if (Object.hasOwn(raw, "scale")) {
+    const ds = Object.getOwnPropertyDescriptor(raw, "scale");
+    if (!ds || typeof ds.value !== "number" || !Number.isSafeInteger(ds.value)) return _bfType("Schema", secret);
+    return Object.freeze({ _tautSchema: tag, scale: ds.value });
+  }
+  return Object.freeze({ _tautSchema: tag });
+}
+export function _outSchema(v) {
+  if (v !== null && typeof v === "object" && typeof v._tautSchema === "string") {
+    return Object.hasOwn(v, "scale") && typeof v.scale === "number"
+      ? Object.freeze({ _tautSchema: v._tautSchema, scale: v.scale })
+      : Object.freeze({ _tautSchema: v._tautSchema });
+  }
+  return Object.freeze({ _tautSchema: "Schema" });
+}
+export class _JNum {
+  constructor(v, raw) { this.v = v; this.raw = raw; }
+}
+Object.freeze(_JNum.prototype);
+export function _jsonDecodeFail(kind, message, path) {
+  const err = new _TautTrap("JsonDecodeError", message);
+  err.boundaryKind = kind;
+  err.path = path;
+  err.decodeError = Object.freeze({ kind, message, path });
+  return err;
+}
+function _jsonExactSafeInt(lex) {
+  let i = 0, neg = false;
+  if (lex.charCodeAt(0) === 45) { neg = true; i = 1; }
+  let intS = "", fracS = "", exp = 0;
+  const n = lex.length;
+  const i0 = i;
+  while (i < n && lex.charCodeAt(i) >= 48 && lex.charCodeAt(i) <= 57) i++;
+  intS = lex.slice(i0, i);
+  if (i < n && lex.charCodeAt(i) === 46) {
+    i++;
+    const f0 = i;
+    while (i < n && lex.charCodeAt(i) >= 48 && lex.charCodeAt(i) <= 57) i++;
+    fracS = lex.slice(f0, i);
+  }
+  if (i < n && (lex.charCodeAt(i) === 101 || lex.charCodeAt(i) === 69)) {
+    i++;
+    let eneg = false;
+    if (i < n && (lex.charCodeAt(i) === 43 || lex.charCodeAt(i) === 45)) { eneg = lex.charCodeAt(i) === 45; i++; }
+    let ev = 0;
+    while (i < n) { ev = Math.min(1000000, ev * 10 + (lex.charCodeAt(i) - 48)); i++; }
+    exp = eneg ? -ev : ev;
+  }
+  let ds = intS + fracS;
+  let eff = exp - fracS.length;
+  let lz = 0;
+  while (lz < ds.length && ds.charCodeAt(lz) === 48) lz++;
+  let tz = ds.length;
+  while (tz > lz && ds.charCodeAt(tz - 1) === 48) { tz--; eff++; }
+  if (lz === tz) return true;
+  if (eff < 0) return false;
+  const sig = ds.slice(lz, tz);
+  if (sig.length + eff > 16) return false;
+  const bv = BigInt(sig + "0".repeat(eff)) * (neg ? -1n : 1n);
+  return bv >= -9007199254740991n && bv <= 9007199254740991n;
+}
+export function _jsonParseBounded(raw) {
+  if (typeof raw !== "string") throw _jsonDecodeFail("Taut.Boundary.TypeMismatch", "Expected JSON string", "json");
+  const len = raw.length;
+  if (len > 16777216) throw _jsonDecodeFail("Taut.Boundary.StringLimitExceeded", "JSON string exceeds 2^24 UTF-16 code units", "json");
+  let utf8 = 0;
+  for (let i = 0; i < len; i++) {
+    const c = raw.charCodeAt(i);
+    if (c < 0x80) utf8 += 1;
+    else if (c < 0x800) utf8 += 2;
+    else if (c >= 0xd800 && c <= 0xdbff) {
+      if (i + 1 >= len) throw _jsonDecodeFail("Taut.Boundary.InvalidUtf16", "String contains lone UTF-16 surrogate", "json");
+      const c2 = raw.charCodeAt(++i);
+      if (c2 < 0xdc00 || c2 > 0xdfff) throw _jsonDecodeFail("Taut.Boundary.InvalidUtf16", "String contains lone UTF-16 surrogate", "json");
+      utf8 += 4;
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      throw _jsonDecodeFail("Taut.Boundary.InvalidUtf16", "String contains lone UTF-16 surrogate", "json");
+    } else utf8 += 3;
+    if (utf8 > 33554432) throw _jsonDecodeFail("Taut.Boundary.ByteLimitExceeded", "JSON payload exceeds 32 MiB UTF-8 limit", "json");
+  }
+  let p = 0, nodes = 0;
+  function ws() { while (p < len) { const c = raw.charCodeAt(p); if (c === 32 || c === 9 || c === 10 || c === 13) p++; else break; } }
+  function parseStr(path) {
+    p++;
+    let out = "", seg = p;
+    while (p < len) {
+      const c = raw.charCodeAt(p);
+      if (c === 34) {
+        out += raw.slice(seg, p);
+        p++;
+        if (out.length > 16777216) throw _jsonDecodeFail("Taut.Boundary.StringLimitExceeded", "String exceeds 2^24 UTF-16 limit", path);
+        if (!out.isWellFormed()) throw _jsonDecodeFail("Taut.Boundary.InvalidUtf16", "String contains lone UTF-16 surrogate", path);
+        return out;
+      }
+      if (c < 0x20) throw _jsonDecodeFail("Taut.Boundary.InvalidJson", "Unescaped control character in string", path);
+      if (c === 92) {
+        out += raw.slice(seg, p);
+        p++;
+        if (p >= len) throw _jsonDecodeFail("Taut.Boundary.InvalidJson", "Unterminated escape", path);
+        const e = raw.charCodeAt(p++);
+        if (e === 34) out += "\"";
+        else if (e === 92) out += "\\";
+        else if (e === 47) out += "/";
+        else if (e === 98) out += "\b";
+        else if (e === 102) out += "\f";
+        else if (e === 110) out += "\n";
+        else if (e === 114) out += "\r";
+        else if (e === 116) out += "\t";
+        else if (e === 117) {
+          if (p + 4 > len) throw _jsonDecodeFail("Taut.Boundary.InvalidJson", "Invalid unicode escape", path);
+          const h = raw.slice(p, p + 4);
+          if (!/^[0-9a-fA-F]{4}$/.test(h)) throw _jsonDecodeFail("Taut.Boundary.InvalidJson", "Invalid unicode escape", path);
+          p += 4;
+          out += String.fromCharCode(parseInt(h, 16));
+        } else throw _jsonDecodeFail("Taut.Boundary.InvalidJson", "Invalid escape sequence", path);
+        seg = p;
+      } else p++;
+    }
+    throw _jsonDecodeFail("Taut.Boundary.InvalidJson", "Unterminated string", path);
+  }
+  function parseVal(depth, path) {
+    ws();
+    if (++nodes > 250000) throw _jsonDecodeFail("Taut.Boundary.NodeLimitExceeded", "Maximum node count (250000) exceeded", path);
+    if (p >= len) throw _jsonDecodeFail("Taut.Boundary.InvalidJson", "Unexpected end of JSON", path);
+    const c = raw.charCodeAt(p);
+    if (c === 34) return parseStr(path);
+    if (c === 123) {
+      if (depth >= 32) throw _jsonDecodeFail("Taut.Boundary.DepthLimitExceeded", "Maximum nesting depth (32) exceeded", path);
+      p++; ws();
+      const obj = {};
+      if (p < len && raw.charCodeAt(p) === 125) { p++; return obj; }
+      while (true) {
+        ws();
+        if (p >= len || raw.charCodeAt(p) !== 34) throw _jsonDecodeFail("Taut.Boundary.InvalidJson", "Expected object key string", path);
+        const k = parseStr(path);
+        if (k === "__proto__") throw _jsonDecodeFail("Taut.Boundary.PrototypePollution", "Forbidden own '__proto__' property", path + "." + k);
+        if (Object.hasOwn(obj, k)) throw _jsonDecodeFail("Taut.Boundary.DuplicateKey", "Duplicate JSON object key '" + k + "'", path + "." + k);
+        ws();
+        if (p >= len || raw.charCodeAt(p) !== 58) throw _jsonDecodeFail("Taut.Boundary.InvalidJson", "Expected ':' after object key", path + "." + k);
+        p++;
+        obj[k] = parseVal(depth + 1, path + "." + k);
+        ws();
+        if (p >= len) throw _jsonDecodeFail("Taut.Boundary.InvalidJson", "Unterminated object", path);
+        const sep = raw.charCodeAt(p);
+        if (sep === 125) { p++; return obj; }
+        if (sep !== 44) throw _jsonDecodeFail("Taut.Boundary.InvalidJson", "Expected ',' or '}' in object", path);
+        p++;
+      }
+    }
+    if (c === 91) {
+      if (depth >= 32) throw _jsonDecodeFail("Taut.Boundary.DepthLimitExceeded", "Maximum nesting depth (32) exceeded", path);
+      p++; ws();
+      const arr = [];
+      if (p < len && raw.charCodeAt(p) === 93) { p++; return arr; }
+      while (true) {
+        if (arr.length >= 1000000) throw _jsonDecodeFail("Taut.Boundary.ArrayLimitExceeded", "Array length exceeds 1000000 limit", path);
+        arr.push(parseVal(depth + 1, path + "[" + arr.length + "]"));
+        ws();
+        if (p >= len) throw _jsonDecodeFail("Taut.Boundary.InvalidJson", "Unterminated array", path);
+        const sep = raw.charCodeAt(p);
+        if (sep === 93) { p++; return arr; }
+        if (sep !== 44) throw _jsonDecodeFail("Taut.Boundary.InvalidJson", "Expected ',' or ']' in array", path);
+        p++;
+      }
+    }
+    if (c === 116 && raw.startsWith("true", p)) { p += 4; return true; }
+    if (c === 102 && raw.startsWith("false", p)) { p += 5; return false; }
+    if (c === 110 && raw.startsWith("null", p)) { p += 4; return null; }
+    if (c === 45 || (c >= 48 && c <= 57)) {
+      const s0 = p;
+      if (raw.charCodeAt(p) === 45) p++;
+      if (p >= len) throw _jsonDecodeFail("Taut.Boundary.InvalidJson", "Invalid JSON number", path);
+      if (raw.charCodeAt(p) === 48) { p++; }
+      else if (raw.charCodeAt(p) >= 49 && raw.charCodeAt(p) <= 57) {
+        while (p < len && raw.charCodeAt(p) >= 48 && raw.charCodeAt(p) <= 57) p++;
+      } else throw _jsonDecodeFail("Taut.Boundary.InvalidJson", "Invalid JSON number", path);
+      if (p < len && raw.charCodeAt(p) === 46) {
+        p++;
+        const f0 = p;
+        while (p < len && raw.charCodeAt(p) >= 48 && raw.charCodeAt(p) <= 57) p++;
+        if (p === f0) throw _jsonDecodeFail("Taut.Boundary.InvalidJson", "Invalid JSON number fraction", path);
+      }
+      if (p < len && (raw.charCodeAt(p) === 101 || raw.charCodeAt(p) === 69)) {
+        p++;
+        if (p < len && (raw.charCodeAt(p) === 43 || raw.charCodeAt(p) === 45)) p++;
+        const e0 = p;
+        while (p < len && raw.charCodeAt(p) >= 48 && raw.charCodeAt(p) <= 57) p++;
+        if (p === e0) throw _jsonDecodeFail("Taut.Boundary.InvalidJson", "Invalid JSON number exponent", path);
+      }
+      const lex = raw.slice(s0, p);
+      const num = Number(lex);
+      if (!Number.isFinite(num)) throw _jsonDecodeFail("Taut.Boundary.InvalidNumber", "Non-finite JSON number", path);
+      return _jsonExactSafeInt(lex) ? num : new _JNum(num, lex);
+    }
+    throw _jsonDecodeFail("Taut.Boundary.InvalidJson", "Invalid JSON token", path);
+  }
+  const res = parseVal(0, "json");
+  ws();
+  if (p !== len) throw _jsonDecodeFail("Taut.Boundary.InvalidJson", "Trailing characters after JSON value", "json");
+  return res;
 }
 "#)
     out

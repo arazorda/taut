@@ -1683,7 +1683,13 @@ fn check_builtin_call(
                 Option.None => {},
             }
             match ctx.env.pool.kind(t1) {
-                TypeKind.Array { elem: _ } => { sql_params_ty = t1 },
+                TypeKind.Array { elem } => {
+                    if !is_admissible_sql_param(ctx.env, elem, 0u32) {
+                        let es: str = format_type(ctx.env.pool, ctx.env.interner, elem)
+                        ctx.diag("TypeMismatch", a1.span, "Sql.query params element type '${es}' is not an admissible SQL scalar parameter")
+                    }
+                    sql_params_ty = t1
+                },
                 TypeKind.Never => {},
                 _ => {
                     let s1: str = format_type(ctx.env.pool, ctx.env.interner, t1)
@@ -1691,7 +1697,8 @@ fn check_builtin_call(
                 },
             }
         }
-        if full_sink == "Sql.query" && (args_sr.len == 2u32 || expected.raw != TY_STATIC_TEXT.raw) {
+        let sql_wants_record: bool = args_sr.len == 2u32 || (expected.raw != NO_TYPE && (ctx.env.pool.kind(expected) is TypeKind.Record { .. }))
+        if full_sink == "Sql.query" && sql_wants_record {
             if args_sr.len == 1u32 && expected.raw != NO_TYPE {
                 match ctx.env.pool.kind(expected) {
                     TypeKind.Record { fields } => {
@@ -1736,7 +1743,18 @@ fn check_builtin_call(
         let rt: TypeId = check_expr(mut ctx, a1.value, TY_TEXT)
         let _ = ctx.check_assign(TY_TEXT, rt, a1.span, "Json.decode_string")
         match ctx.env.pool.kind(st) {
-            TypeKind.Schema { inner, .. } => return Option.Some(inner),
+            TypeKind.Schema { inner, .. } => {
+                match contains_forbidden_schema_ty(ctx.env, inner) {
+                    Option.Some(bad_nm) => {
+                        ctx.diag("InvalidSchema", a0.span, "Json.decode_string schema must not contain '${bad_nm}'")
+                    },
+                    Option.None => {},
+                }
+                if ty_has_type_var(ctx.env.pool, inner) {
+                    ctx.diag("InvalidSchema", a0.span, "Json.decode_string requires a concrete Schema type")
+                }
+                return Option.Some(inner)
+            },
             _ => {
                 let ss: str = format_type(ctx.env.pool, ctx.env.interner, st)
                 ctx.diag("InvalidSchema", a0.span, "Json.decode_string expects Schema(a, rd, re), got '${ss}'")
@@ -2667,14 +2685,61 @@ fn check_builtin_call(
         }
     }
 
-    if (q == "Text" || q == "Array" || q == "Int" || q == "Decimal" || q == "Float64")
+    if (q == "Text" || q == "Array" || q == "ArrayBuilder" || q == "Int" || q == "Int32" || q == "Decimal" || q == "Float64")
         && ctx.has_import("Core.${q}")
     {
+        // Do not intercept local `foreign npm ... as Text` / `foreign fn Text.put(...)` bindings!
+        let ff_chk: Vec<str> = Vec.new()
+        ff_chk.push("${q}.${fn_name}")
+        let ff_clk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, ff_chk)
+        if ff_clk.found && ff_clk.kind == DECL_KIND_FN {
+            return Option.None
+        }
         ctx.diag("UnknownField", sp, "Unknown function '${q}.${fn_name}' in module 'Core.${q}'")
         return Option.Some(TY_ERROR)
     }
 
     Option.None
+}
+
+@inline(never)
+fn is_admissible_sql_param(env: TypeEnv, ty: TypeId, depth: u32) -> bool {
+    if depth > 16u32 || ty.raw == NO_TYPE { return false }
+    match env.pool.kind(ty) {
+        TypeKind.Never => true,
+        TypeKind.Int => true,
+        TypeKind.Int32 => true,
+        TypeKind.WrapInt32 => true,
+        TypeKind.BigInt => true,
+        TypeKind.Decimal53 { .. } => true,
+        TypeKind.DecimalBig { .. } => true,
+        TypeKind.Float64 => true,
+        TypeKind.FiniteFloat => true,
+        TypeKind.Bool => true,
+        TypeKind.Text => true,
+        TypeKind.StaticText => true,
+        TypeKind.Domain { def, .. } => {
+            match env.domain_by_def.get_view(def.raw) {
+                .Some(di) => is_admissible_sql_param(env, env.domains[di.to_u64()].base_ty, depth + 1u32),
+                .None => false,
+            }
+        }
+        TypeKind.Opaque { def, .. } => {
+            if def.raw == env.url_def.raw || def.raw == env.class_list_def.raw { return false }
+            match env.opaque_by_def.get_view(def.raw) {
+                .Some(oi) => {
+                    let op: view OpaqueInfo = env.opaques[oi.to_u64()]
+                    if op.is_foreign || op.base_ty.raw == NO_TYPE {
+                        false
+                    } else {
+                        is_admissible_sql_param(env, op.base_ty, depth + 1u32)
+                    }
+                }
+                .None => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 fn extract_int_arg_u32(ast: taut_syntax.Ast, eid: u32) -> u32 {
@@ -8197,6 +8262,7 @@ fn check_pipe_fn_value_call(
             let pr_ret: TypeId = if all_rl.raw != 0u32 { propagate_regions_into_ty_env(mut ctx.env.pool, ctx.env.payloads, ret, all_rl) } else { ret }
             stamp_implicit_outer_sinks(mut ctx.env.pool, ctx.env.payloads, pr_ret)
         },
+        TypeKind.ErrorTy => TY_ERROR,
         TypeKind.Never => {
             ctx.diag("NonCallableType", sp, "Cannot call value of non-function type 'Never'")
             TY_ERROR

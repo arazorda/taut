@@ -654,6 +654,50 @@ pub fn call_builtin(
 }
 
 @inline(never)
+fn format_debug_str(s: view str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    b.push_byte(34u8)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c == 34u8 { b.push_str("\\\"") }
+        else if c == 92u8 { b.push_str("\\\\") }
+        else if c == 8u8 { b.push_str("\\b") }
+        else if c == 12u8 { b.push_str("\\f") }
+        else if c == 10u8 { b.push_str("\\n") }
+        else if c == 13u8 { b.push_str("\\r") }
+        else if c == 9u8 { b.push_str("\\t") }
+        else if c < 32u8 {
+            b.push_str("\\u00")
+            let hi: u8 = c >> 4u8
+            let lo: u8 = c & 15u8
+            b.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+            b.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+        } else {
+            b.push_byte(c)
+        }
+        i = i + 1u64
+    }
+    b.push_byte(34u8)
+    try { std.bytes.Bytes.into_str(move b)? } catch { _ => "\"\"" }
+}
+
+@inline(never)
+fn format_debug_f64(val: f64) -> str {
+    if val.is_nan() { return "NaN" }
+    if val.is_infinite() { return if val < 0.0f64 { "-Infinity" } else { "Infinity" } }
+    if val == 0.0f64 {
+        return if (val.to_bits() >> 63u64) == 1u64 { "-0" } else { "0" }
+    }
+    let s: str = "${val}"
+    if s.ends_with(".0") {
+        let trimmed: str = s[0u64..(s.len() - 2u64)].clone()
+        return trimmed
+    }
+    s
+}
+
+@inline(never)
 fn format_debug_val(vp: ValPool, id: ValId) -> str {
     match vp.vals[id.raw.to_u64()] {
         Value.Unit => "()",
@@ -662,11 +706,17 @@ fn format_debug_val(vp: ValPool, id: ValId) -> str {
         Value.Int32 { val } => "${val}",
         Value.Wrap32 { val } => "${val}",
         Value.BigInt { val } => try { val.to_str()? } catch { _ => "0" },
-        Value.Float64 { val } => "0x${f64_to_hex16(val)}",
-        Value.FiniteFloat { val } => "0x${f64_to_hex16(val)}",
-        Value.Text { val } => "\"${val}\"",
+        Value.Float64 { val } => format_debug_f64(val),
+        Value.FiniteFloat { val } => format_debug_f64(val),
+        Value.Text { val } => format_debug_str(val),
         Value.Dec53 { coeff, scale } => try { taut_base.format_decimal53(coeff, scale)? } catch { _ => "0" },
         Value.DecBig { coeff, scale } => try { taut_base.format_decimal_big(coeff, scale)? } catch { _ => "0" },
+        Value.RoundingMode { mode } => match mode {
+            taut_base.RoundingMode.HalfEven => "HalfEven",
+            taut_base.RoundingMode.Floor => "Floor",
+            taut_base.RoundingMode.Ceil => "Ceil",
+            taut_base.RoundingMode.Trunc => "Trunc",
+        },
         Value.Domain { inner, .. } => format_debug_val(vp, inner),
         Value.Opaque { inner, .. } => format_debug_val(vp, inner),
         Value.Secret { .. } => "Secret(<redacted>)",
@@ -682,6 +732,545 @@ fn format_debug_val(vp: ValPool, id: ValId) -> str {
             b.push_byte(93u8)
             try { std.bytes.Bytes.into_str(move b)? } catch { _ => "[]" }
         }
+        Value.Tuple { elems } => {
+            let b = std.bytes.Bytes.new()
+            b.push_byte(40u8)
+            let i: u32 = 0u32
+            while i < elems.len {
+                if i > 0u32 { b.push_byte(44u8) }
+                b.push_str(format_debug_val(vp, vp.id_at(elems, i)))
+                i = i + 1u32
+            }
+            b.push_byte(41u8)
+            try { std.bytes.Bytes.into_str(move b)? } catch { _ => "()" }
+        }
+        Value.Record { fields } => {
+            let b = std.bytes.Bytes.new()
+            b.push_byte(123u8)
+            let i: u32 = 0u32
+            while i < fields.len {
+                if i > 0u32 { b.push_byte(44u8) }
+                let f: view ValField = vp.fields[(fields.start + i).to_u64()]
+                b.push_str(f.name)
+                b.push_byte(58u8)
+                b.push_str(format_debug_val(vp, f.val))
+                i = i + 1u32
+            }
+            b.push_byte(125u8)
+            try { std.bytes.Bytes.into_str(move b)? } catch { _ => "{}" }
+        }
+        Value.Struct { def_name, fields, .. } => {
+            let short_nm: view str = try {
+                let p = def_name.rfind(".")?
+                def_name[(p + 1u64)..def_name.len()]
+            } catch {
+                std.NotFound { .. } => def_name,
+            }
+            let b = std.bytes.Bytes.new()
+            b.push_str(short_nm)
+            b.push_byte(123u8)
+            let i: u32 = 0u32
+            while i < fields.len {
+                if i > 0u32 { b.push_byte(44u8) }
+                let f: view ValField = vp.fields[(fields.start + i).to_u64()]
+                b.push_str(f.name)
+                b.push_byte(58u8)
+                b.push_str(format_debug_val(vp, f.val))
+                i = i + 1u32
+            }
+            b.push_byte(125u8)
+            try { std.bytes.Bytes.into_str(move b)? } catch { _ => "{}" }
+        }
+        Value.Variant { tag, payload, .. } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str(tag)
+            match payload {
+                VariantPayload.Nullary => {},
+                VariantPayload.Tuple { args } => {
+                    b.push_byte(40u8)
+                    let i: u32 = 0u32
+                    while i < args.len {
+                        if i > 0u32 { b.push_byte(44u8) }
+                        b.push_str(format_debug_val(vp, vp.id_at(args, i)))
+                        i = i + 1u32
+                    }
+                    b.push_byte(41u8)
+                }
+                VariantPayload.Record { fields } => {
+                    b.push_byte(123u8)
+                    let i: u32 = 0u32
+                    while i < fields.len {
+                        if i > 0u32 { b.push_byte(44u8) }
+                        let f: view ValField = vp.fields[(fields.start + i).to_u64()]
+                        b.push_str(f.name)
+                        b.push_byte(58u8)
+                        b.push_str(format_debug_val(vp, f.val))
+                        i = i + 1u32
+                    }
+                    b.push_byte(125u8)
+                }
+            }
+            try { std.bytes.Bytes.into_str(move b)? } catch { _ => tag.clone() }
+        }
+        Value.Closure { .. } => "<fn>",
         _ => "<value>",
     }
+}
+
+struct JDecState {
+    pub raw: str,
+    pub pos: u64,
+    pub nodes: u32,
+}
+
+fn jdec_ws(mut st: JDecState) {
+    while st.pos < st.raw.len() {
+        let c: u8 = st.raw.byte(st.pos)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { st.pos = st.pos + 1u64 } else { break }
+    }
+}
+
+@inline(never)
+fn jdec_parse_str(mut st: JDecState) -> str fails { InterpTrap } {
+    if st.pos >= st.raw.len() || st.raw.byte(st.pos) != 34u8 {
+        fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: expected JSON string")
+    }
+    st.pos = st.pos + 1u64
+    let b = std.bytes.Bytes.new()
+    while st.pos < st.raw.len() {
+        let c: u8 = st.raw.byte(st.pos)
+        if c == 34u8 {
+            st.pos = st.pos + 1u64
+            let s = try { std.bytes.Bytes.into_str(move b)? } catch { _ => fail InterpTrap.new(TrapKind.MalformedText, "JsonDecodeError: invalid UTF-8 string") }
+            if taut_base.text_utf16_len(s) > 16777216u64 {
+                fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: string exceeds 2^24 UTF-16 limit")
+            }
+            return s
+        }
+        if c < 32u8 {
+            fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: unescaped control character")
+        }
+        if c == 92u8 {
+            st.pos = st.pos + 1u64
+            if st.pos >= st.raw.len() { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: unterminated escape") }
+            let e: u8 = st.raw.byte(st.pos)
+            st.pos = st.pos + 1u64
+            if e == 34u8 { b.push_byte(34u8) }
+            else if e == 92u8 { b.push_byte(92u8) }
+            else if e == 47u8 { b.push_byte(47u8) }
+            else if e == 98u8 { b.push_byte(8u8) }
+            else if e == 102u8 { b.push_byte(12u8) }
+            else if e == 110u8 { b.push_byte(10u8) }
+            else if e == 114u8 { b.push_byte(13u8) }
+            else if e == 116u8 { b.push_byte(9u8) }
+            else if e == 117u8 {
+                if st.pos + 4u64 > st.raw.len() { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: invalid unicode escape") }
+                let cp: u32 = 0u32
+                let k: u64 = 0u64
+                while k < 4u64 {
+                    let h: u8 = st.raw.byte(st.pos + k)
+                    let d: u32 = if h >= 48u8 && h <= 57u8 { (h - 48u8).to_u32() }
+                        else if h >= 65u8 && h <= 70u8 { (h - 55u8).to_u32() }
+                        else if h >= 97u8 && h <= 102u8 { (h - 87u8).to_u32() }
+                        else { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: invalid hex in unicode escape") }
+                    cp = (cp << 4u32) | d
+                    k = k + 1u64
+                }
+                st.pos = st.pos + 4u64
+                if cp >= 0xD800u32 && cp <= 0xDFFFu32 {
+                    fail InterpTrap.new(TrapKind.MalformedText, "JsonDecodeError: lone UTF-16 surrogate")
+                }
+                if cp < 0x80u32 { b.push_byte(cp.to_u8()) }
+                else if cp < 0x800u32 {
+                    b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+                    b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+                } else {
+                    b.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+                    b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+                    b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+                }
+            } else {
+                fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: invalid escape")
+            }
+        } else {
+            b.push_byte(c)
+            st.pos = st.pos + 1u64
+        }
+    }
+    fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: unterminated string")
+}
+
+@inline(never)
+fn jdec_scan_num_lex(mut st: JDecState) -> str fails { InterpTrap } {
+    let s0: u64 = st.pos
+    if st.pos < st.raw.len() && st.raw.byte(st.pos) == 45u8 { st.pos = st.pos + 1u64 }
+    if st.pos >= st.raw.len() { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: invalid number") }
+    if st.raw.byte(st.pos) == 48u8 {
+        st.pos = st.pos + 1u64
+    } else if st.raw.byte(st.pos) >= 49u8 && st.raw.byte(st.pos) <= 57u8 {
+        while st.pos < st.raw.len() && st.raw.byte(st.pos) >= 48u8 && st.raw.byte(st.pos) <= 57u8 { st.pos = st.pos + 1u64 }
+    } else {
+        fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: invalid number")
+    }
+    if st.pos < st.raw.len() && st.raw.byte(st.pos) == 46u8 {
+        st.pos = st.pos + 1u64
+        let f0: u64 = st.pos
+        while st.pos < st.raw.len() && st.raw.byte(st.pos) >= 48u8 && st.raw.byte(st.pos) <= 57u8 { st.pos = st.pos + 1u64 }
+        if st.pos == f0 { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: invalid fraction") }
+    }
+    if st.pos < st.raw.len() && (st.raw.byte(st.pos) == 101u8 || st.raw.byte(st.pos) == 69u8) {
+        st.pos = st.pos + 1u64
+        if st.pos < st.raw.len() && (st.raw.byte(st.pos) == 43u8 || st.raw.byte(st.pos) == 45u8) { st.pos = st.pos + 1u64 }
+        let e0: u64 = st.pos
+        while st.pos < st.raw.len() && st.raw.byte(st.pos) >= 48u8 && st.raw.byte(st.pos) <= 57u8 { st.pos = st.pos + 1u64 }
+        if st.pos == e0 { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: invalid exponent") }
+    }
+    st.raw[s0..st.pos]
+}
+
+@inline(never)
+fn jdec_exact_int53(lex: view str) -> i64 fails { InterpTrap } {
+    let i: u64 = 0u64
+    let neg: bool = false
+    if lex.len() > 0u64 && lex.byte(0u64) == 45u8 { neg = true; i = 1u64 }
+    let i0: u64 = i
+    while i < lex.len() && lex.byte(i) >= 48u8 && lex.byte(i) <= 57u8 { i = i + 1u64 }
+    let int_s: view str = lex[i0..i]
+    let frac_s: view str = ""
+    if i < lex.len() && lex.byte(i) == 46u8 {
+        i = i + 1u64
+        let f0: u64 = i
+        while i < lex.len() && lex.byte(i) >= 48u8 && lex.byte(i) <= 57u8 { i = i + 1u64 }
+        frac_s = lex[f0..i]
+    }
+    let exp: i64 = 0i64
+    if i < lex.len() && (lex.byte(i) == 101u8 || lex.byte(i) == 69u8) {
+        i = i + 1u64
+        let eneg: bool = false
+        if i < lex.len() && (lex.byte(i) == 43u8 || lex.byte(i) == 45u8) {
+            eneg = lex.byte(i) == 45u8
+            i = i + 1u64
+        }
+        let ev: i64 = 0i64
+        while i < lex.len() {
+            let d: i64 = (lex.byte(i) - 48u8).to_i64()
+            ev = if ev > 100000i64 { 1000000i64 } else { ev * 10i64 + d }
+            i = i + 1u64
+        }
+        exp = if eneg { -ev } else { ev }
+    }
+    let db = std.bytes.Bytes.with_capacity(int_s.len() + frac_s.len())
+    db.push_str(int_s)
+    db.push_str(frac_s)
+    let ds = try { std.bytes.Bytes.into_str(move db)? } catch { _ => "" }
+    let eff: i64 = exp - frac_s.len().to_i64()
+    let lz: u64 = 0u64
+    while lz < ds.len() && ds.byte(lz) == 48u8 { lz = lz + 1u64 }
+    let tz: u64 = ds.len()
+    while tz > lz && ds.byte(tz - 1u64) == 48u8 { tz = tz - 1u64; eff = eff + 1i64 }
+    if lz == tz { return 0i64 }
+    if eff < 0i64 { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: non-integral number '${lex}'") }
+    let sig: view str = ds[lz..tz]
+    if sig.len().to_i64() + eff > 16i64 { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: integer out of Int53 range") }
+    let acc: i64 = 0i64
+    let si: u64 = 0u64
+    while si < sig.len() {
+        acc = acc * 10i64 + (sig.byte(si) - 48u8).to_i64()
+        si = si + 1u64
+    }
+    let ei: i64 = 0i64
+    while ei < eff {
+        acc = acc * 10i64
+        ei = ei + 1i64
+    }
+    let v: i64 = if neg { -acc } else { acc }
+    if v < -9007199254740991i64 || v > 9007199254740991i64 {
+        fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: integer out of Int53 range")
+    }
+    v
+}
+
+@inline(never)
+fn jdec_val(env: taut_typecheck.TypeEnv, mut vp: ValPool, mut st: JDecState, ty: taut_typecheck.TypeId, depth: u32) -> ValId fails { InterpTrap } {
+    jdec_ws(mut st)
+    st.nodes = st.nodes + 1u32
+    if st.nodes > 250000u32 { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: max node count (250000) exceeded") }
+    if depth >= 32u32 { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: max nesting depth (32) exceeded") }
+    if st.pos >= st.raw.len() { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: unexpected end of JSON") }
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Unit => {
+            if st.raw[st.pos..st.raw.len()].starts_with("null") { st.pos = st.pos + 4u64; return V_UNIT }
+            fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: expected null for Unit")
+        }
+        taut_typecheck.TypeKind.Bool => {
+            if st.raw[st.pos..st.raw.len()].starts_with("true") { st.pos = st.pos + 4u64; return V_TRUE }
+            if st.raw[st.pos..st.raw.len()].starts_with("false") { st.pos = st.pos + 5u64; return V_FALSE }
+            fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: expected boolean")
+        }
+        taut_typecheck.TypeKind.Int => {
+            let lex = jdec_scan_num_lex(mut st)?
+            return vp.mk_int(jdec_exact_int53(lex)?)
+        }
+        taut_typecheck.TypeKind.Int32 => {
+            let lex = jdec_scan_num_lex(mut st)?
+            let v = jdec_exact_int53(lex)?
+            if v < -2147483648i64 || v > 2147483647i64 { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: Int32 out of range") }
+            return vp.mk_int32(v)
+        }
+        taut_typecheck.TypeKind.WrapInt32 => {
+            let lex = jdec_scan_num_lex(mut st)?
+            let v = jdec_exact_int53(lex)?
+            if v < -2147483648i64 || v > 2147483647i64 { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: WrapInt32 out of range") }
+            return vp.mk_wrap32(v.to_i32())
+        }
+        taut_typecheck.TypeKind.Float64 | taut_typecheck.TypeKind.FiniteFloat => {
+            let lex = jdec_scan_num_lex(mut st)?
+            let f: f64 = try { std.num.parse_f64(lex)? } catch { _ => fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: invalid float '${lex}'") }
+            if !f.is_finite() { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: non-finite JSON number") }
+            return if env.pool.kind(ty) is taut_typecheck.TypeKind.FiniteFloat { vp.mk_finite_f64(f) } else { vp.mk_f64(f) }
+        }
+        taut_typecheck.TypeKind.Text => {
+            let s = jdec_parse_str(mut st)?
+            return vp.mk_text(s)
+        }
+        taut_typecheck.TypeKind.BigInt => {
+            let s = jdec_parse_str(mut st)?
+            let b = try { taut_base.BigInt.from_str(s)? } catch { _ => fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: invalid BigInt string") }
+            return vp.mk_bigint(move b)
+        }
+        taut_typecheck.TypeKind.Decimal53 { scale } => {
+            let s = jdec_parse_str(mut st)?
+            let coeff = try { taut_base.parse_decimal_strict(s, scale.to_u32())? } catch { _ => fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: invalid Decimal53 '${s}'") }
+            return vp.mk_dec53(coeff, scale.to_u32())
+        }
+        taut_typecheck.TypeKind.DecimalBig { scale } => {
+            let s = jdec_parse_str(mut st)?
+            let dot_pos: u64 = try { s.find(".")? } catch {
+                std.NotFound { .. } => fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: invalid DecimalBig '${s}'"),
+            }
+            if s.len() - dot_pos - 1u64 != scale.to_u64() {
+                fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: decimal scale mismatch")
+            }
+            let db = std.bytes.Bytes.with_capacity(s.len())
+            db.push_str(s[0u64..dot_pos])
+            db.push_str(s[(dot_pos + 1u64)..s.len()])
+            let joined = try { std.bytes.Bytes.into_str(move db)? } catch { _ => "" }
+            let coeff = try { taut_base.BigInt.from_str(joined)? } catch { _ => fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: invalid DecimalBig '${s}'") }
+            return vp.mk_dec_big(move coeff, scale)
+        }
+        taut_typecheck.TypeKind.Domain { def, .. } => {
+            match env.domain_by_def.get_view(def.raw) {
+                .Some(di) => {
+                    let d: view taut_typecheck.DomainInfo = env.domains[di.to_u64()]
+                    let iv = jdec_val(env, mut vp, mut st, d.base_ty, depth)?
+                    // Validate domain min/max bounds
+                    if !d.min_str.is_empty() && !d.max_str.is_empty() {
+                        match vp.vals[iv.raw.to_u64()] {
+                            Value.Int53 { val } | Value.Int32 { val } => {
+                                let lo = try { std.num.parse_i64(d.min_str)? } catch { _ => -9007199254740991i64 }
+                                let hi = try { std.num.parse_i64(d.max_str)? } catch { _ => 9007199254740991i64 }
+                                if val < lo || val > hi { fail InterpTrap.new(TrapKind.DomainBounds, "JsonDecodeError: domain '${d.name}' out of bounds") }
+                            }
+                            Value.Dec53 { coeff, .. } => {
+                                let lo = try { std.num.parse_i64(d.min_str)? } catch { _ => -9007199254740991i64 }
+                                let hi = try { std.num.parse_i64(d.max_str)? } catch { _ => 9007199254740991i64 }
+                                if coeff < lo || coeff > hi { fail InterpTrap.new(TrapKind.DomainBounds, "JsonDecodeError: domain '${d.name}' out of bounds") }
+                            }
+                            _ => {}
+                        }
+                    }
+                    return vp.mk_domain(d.name, def.raw, iv)
+                }
+                .None => fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: unknown domain"),
+            }
+        }
+        taut_typecheck.TypeKind.Array { elem } => {
+            if st.raw.byte(st.pos) != 91u8 { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: expected '['") }
+            st.pos = st.pos + 1u64
+            jdec_ws(mut st)
+            let items: Vec<ValId> = Vec.new()
+            if st.pos < st.raw.len() && st.raw.byte(st.pos) == 93u8 {
+                st.pos = st.pos + 1u64
+                return vp.mk_array(items.view_of())
+            }
+            while true {
+                if items.len() >= 1000000u64 { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: array length exceeds 1000000") }
+                items.push(jdec_val(env, mut vp, mut st, elem, depth + 1u32)?)
+                jdec_ws(mut st)
+                if st.pos >= st.raw.len() { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: unterminated array") }
+                let sep: u8 = st.raw.byte(st.pos)
+                if sep == 93u8 { st.pos = st.pos + 1u64; return vp.mk_array(items.view_of()) }
+                if sep != 44u8 { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: expected ',' or ']'") }
+                st.pos = st.pos + 1u64
+            }
+            vp.mk_array(items.view_of())
+        }
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            if st.raw.byte(st.pos) != 91u8 { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: expected '[' for tuple") }
+            st.pos = st.pos + 1u64
+            let items: Vec<ValId> = Vec.with_capacity(elems.len.to_u64())
+            let i: u32 = 0u32
+            while i < elems.len {
+                if i > 0u32 {
+                    jdec_ws(mut st)
+                    if st.pos >= st.raw.len() || st.raw.byte(st.pos) != 44u8 { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: expected ',' in tuple") }
+                    st.pos = st.pos + 1u64
+                }
+                items.push(jdec_val(env, mut vp, mut st, env.pool.id_at(elems, i), depth + 1u32)?)
+                i = i + 1u32
+            }
+            jdec_ws(mut st)
+            if st.pos >= st.raw.len() || st.raw.byte(st.pos) != 93u8 { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: expected ']' for tuple") }
+            st.pos = st.pos + 1u64
+            return vp.mk_tuple(items.view_of())
+        }
+        taut_typecheck.TypeKind.Record { fields } => {
+            if st.raw.byte(st.pos) != 123u8 { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: expected '{'") }
+            st.pos = st.pos + 1u64
+            jdec_ws(mut st)
+            let got: std.Map<str, ValId> = std.Map.new()
+            if st.pos < st.raw.len() && st.raw.byte(st.pos) == 125u8 {
+                st.pos = st.pos + 1u64
+            } else {
+                while true {
+                    jdec_ws(mut st)
+                    let k = jdec_parse_str(mut st)?
+                    if k == "__proto__" { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: forbidden __proto__") }
+                    if got.contains_str(k) { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: duplicate key '${k}'") }
+                    jdec_ws(mut st)
+                    if st.pos >= st.raw.len() || st.raw.byte(st.pos) != 58u8 { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: expected ':'") }
+                    st.pos = st.pos + 1u64
+                    let fty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+                    let fi: u32 = 0u32
+                    while fi < fields.len {
+                        let fe = env.pool.field_at(fields, fi)
+                        if env.interner.resolve(fe.name) == k { fty = fe.ty; break }
+                        fi = fi + 1u32
+                    }
+                    if fty.raw == taut_typecheck.NO_TYPE { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: unknown field '${k}'") }
+                    let fv = jdec_val(env, mut vp, mut st, fty, depth + 1u32)?
+                    got.insert(k, fv)
+                    jdec_ws(mut st)
+                    if st.pos >= st.raw.len() { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: unterminated object") }
+                    let sep: u8 = st.raw.byte(st.pos)
+                    if sep == 125u8 { st.pos = st.pos + 1u64; break }
+                    if sep != 44u8 { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: expected ',' or '}'") }
+                    st.pos = st.pos + 1u64
+                }
+            }
+            let rnames: Vec<str> = Vec.with_capacity(fields.len.to_u64())
+            let rvals: Vec<ValId> = Vec.with_capacity(fields.len.to_u64())
+            let fi2: u32 = 0u32
+            while fi2 < fields.len {
+                let fnm: str = env.interner.resolve(env.pool.field_at(fields, fi2).name).to_owned()
+                match got.get_view_str(fnm) {
+                    .Some(vv) => { rnames.push(fnm); rvals.push(vv.to_owned()) }
+                    .None => fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: missing field '${fnm}'"),
+                }
+                fi2 = fi2 + 1u32
+            }
+            return vp.mk_record(rnames.view_of(), rvals.view_of())
+        }
+        taut_typecheck.TypeKind.Struct { def, .. } => {
+            match env.struct_by_def.get_view(def.raw) {
+                .Some(si) => {
+                    let s: view taut_typecheck.StructInfo = env.structs[si.to_u64()]
+                    if st.raw.byte(st.pos) != 123u8 { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: expected '{'") }
+                    st.pos = st.pos + 1u64
+                    jdec_ws(mut st)
+                    let got: std.Map<str, ValId> = std.Map.new()
+                    if st.pos < st.raw.len() && st.raw.byte(st.pos) == 125u8 {
+                        st.pos = st.pos + 1u64
+                    } else {
+                        while true {
+                            jdec_ws(mut st)
+                            let k = jdec_parse_str(mut st)?
+                            if k == "__proto__" { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: forbidden __proto__") }
+                            if got.contains_str(k) { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: duplicate key '${k}'") }
+                            jdec_ws(mut st)
+                            if st.pos >= st.raw.len() || st.raw.byte(st.pos) != 58u8 { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: expected ':'") }
+                            st.pos = st.pos + 1u64
+                            let fty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+                            let fi: u64 = 0u64
+                            while fi < s.field_names.len() {
+                                if s.field_names[fi] == k { fty = s.field_types[fi]; break }
+                                fi = fi + 1u64
+                            }
+                            if fty.raw == taut_typecheck.NO_TYPE { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: unknown field '${k}'") }
+                            let fv = jdec_val(env, mut vp, mut st, fty, depth + 1u32)?
+                            got.insert(k, fv)
+                            jdec_ws(mut st)
+                            if st.pos >= st.raw.len() { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: unterminated object") }
+                            let sep: u8 = st.raw.byte(st.pos)
+                            if sep == 125u8 { st.pos = st.pos + 1u64; break }
+                            if sep != 44u8 { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: expected ',' or '}'") }
+                            st.pos = st.pos + 1u64
+                        }
+                    }
+                    let rnames: Vec<str> = Vec.with_capacity(s.field_names.len())
+                    let rvals: Vec<ValId> = Vec.with_capacity(s.field_names.len())
+                    let fi2: u64 = 0u64
+                    while fi2 < s.field_names.len() {
+                        let fnm: str = s.field_names[fi2].clone()
+                        match got.get_view_str(fnm) {
+                            .Some(vv) => { rnames.push(fnm); rvals.push(vv.to_owned()) }
+                            .None => fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: missing field '${fnm}'"),
+                        }
+                        fi2 = fi2 + 1u64
+                    }
+                    return vp.mk_struct(s.name, def.raw, rnames.view_of(), rvals.view_of())
+                }
+                .None => fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: unknown struct"),
+            }
+        }
+        _ => fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: unsupported schema target type in interpreter"),
+    }
+}
+
+@inline(never)
+pub fn interp_json_decode_string(
+    env: taut_typecheck.TypeEnv,
+    mut vp: ValPool,
+    schema_val: ValId,
+    raw: view str,
+    target_ty: taut_typecheck.TypeId,
+) -> ValId fails { InterpTrap } {
+    if raw.len() > 33554432u64 {
+        fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: JSON payload exceeds 32 MiB UTF-8 limit")
+    }
+    // Validate schema descriptor matches target_ty
+    match vp.vals[schema_val.raw.to_u64()] {
+        Value.Record { fields } => {
+            let tag_s: str = ""
+            let has_scale: bool = false
+            let sc_v: i64 = 0i64
+            let i: u32 = 0u32
+            while i < fields.len {
+                let f: view ValField = vp.fields[(fields.start + i).to_u64()]
+                if f.name == "_tautSchema" {
+                    match vp.vals[f.val.raw.to_u64()] { Value.Text { val } => tag_s = val.clone(), _ => {} }
+                } else if f.name == "scale" {
+                    match vp.vals[f.val.raw.to_u64()] { Value.Int53 { val } => { has_scale = true; sc_v = val }, _ => {} }
+                }
+                i = i + 1u32
+            }
+            if tag_s.is_empty() { fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: invalid schema descriptor") }
+            match env.pool.kind(target_ty) {
+                taut_typecheck.TypeKind.Decimal53 { scale } => {
+                    if tag_s != "Decimal53" || !has_scale || sc_v != scale.to_i64() {
+                        fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: schema mismatch for Decimal53(${scale})")
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: invalid schema descriptor"),
+    }
+    let st = JDecState { raw: raw.to_owned(), pos: 0u64, nodes: 0u32 }
+    let res = jdec_val(env, mut vp, mut st, target_ty, 0u32)?
+    jdec_ws(mut st)
+    if st.pos != st.raw.len() {
+        fail InterpTrap.new(TrapKind.TypeError, "JsonDecodeError: trailing characters after JSON value")
+    }
+    res
 }

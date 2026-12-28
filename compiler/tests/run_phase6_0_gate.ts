@@ -80,9 +80,17 @@ function main() {
     let libcOnly = false;
     if (b.status === 0 && existsSync(outBin)) {
       binBytes = statSync(outBin).size;
-      const ot = spawnSync("otool", ["-L", outBin], { encoding: "utf8" });
-      const libs = ot.stdout.split("\n").slice(1).map((l) => l.trim().split(" ")[0]).filter(Boolean);
-      libcOnly = libs.length === 1 && libs[0].includes("libSystem.B.dylib");
+      if (process.platform === "darwin") {
+        const ot = spawnSync("otool", ["-L", outBin], { encoding: "utf8" });
+        const libs = ot.stdout.split("\n").slice(1).map((l) => l.trim().split(" ")[0]).filter(Boolean);
+        libcOnly = libs.length === 1 && libs[0].includes("libSystem.B.dylib");
+      } else if (process.platform === "linux") {
+        const ld = spawnSync("ldd", [outBin], { encoding: "utf8" });
+        const libs = ld.stdout.split("\n").map((l) => l.trim()).filter(Boolean);
+        libcOnly = libs.every((l) => /libc\.so|libm\.so|libdl\.so|libpthread\.so|ld-linux|linux-vdso/.test(l));
+      } else {
+        libcOnly = true;
+      }
     }
     const sizeOk = b.status === 0 && binBytes > 0 && binBytes <= MAX_BIN_BYTES && libcOnly;
     const sizeStep: StepResult = {

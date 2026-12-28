@@ -39,6 +39,7 @@ pub struct FacadeGen {
     pub ingress_fns: Vec<str>,
     pub egress_fns: Vec<str>,
     pub uses_ui_runtime: bool,
+    pub json_mode: bool,
 }
 
 pub fn FacadeGen.new(
@@ -64,6 +65,7 @@ pub fn FacadeGen.new(
         ingress_fns: Vec.new(),
         egress_fns: Vec.new(),
         uses_ui_runtime: false,
+        json_mode: false,
     }
 }
 
@@ -348,6 +350,7 @@ fn ty_key_pool_rec(
     res
 }
 
+@inline(never)
 fn fg_ty_key(fg: FacadeGen, env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> str {
     let visiting: std.Set<u32> = std.Set.new()
     ty_key_pool_rec(env, fg.pool, ty, mut visiting)
@@ -359,6 +362,7 @@ pub fn ty_key(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, depth: u32
     ty_key_pool_rec(env, env.pool, ty, mut visiting)
 }
 
+@inline(never)
 fn fg_json_str(s: view str) -> str {
     let b = std.bytes.Bytes.new()
     let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
@@ -741,7 +745,12 @@ fn fg_needs_budget(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, depth
             }
             false
         }
-        taut_typecheck.TypeKind.Struct { def, .. } => {
+        taut_typecheck.TypeKind.Struct { def, args } => {
+            let ai: u32 = 0u32
+            while ai < args.len {
+                if fg_needs_budget(env, env.pool.id_at(args, ai), depth + 1u32) { return true }
+                ai = ai + 1u32
+            }
             match env.struct_by_def.get_view(def.raw) {
                 .Some(si) => {
                     let s = env.structs[si.to_u64()]
@@ -868,7 +877,11 @@ fn fg_emit_ingress_call(
         taut_typecheck.TypeKind.Bool => "_inBool(${raw_js}, ${secret_js})",
         taut_typecheck.TypeKind.Text => "_inText(${raw_js}, ${budget_js}, ${secret_js})",
         taut_typecheck.TypeKind.StaticText => "_inText(${raw_js}, ${budget_js}, ${secret_js})",
-        taut_typecheck.TypeKind.Unit => "((${raw_js} === undefined) ? undefined : _bfType(\"Unit\", ${secret_js}))",
+        taut_typecheck.TypeKind.Unit => if fg.json_mode {
+            "((${raw_js} === null) ? undefined : _bfType(\"Unit\", ${secret_js}))"
+        } else {
+            "((${raw_js} === undefined) ? undefined : _bfType(\"Unit\", ${secret_js}))"
+        },
         taut_typecheck.TypeKind.Decimal53 { scale } => "_inDec53(${raw_js}, ${scale}, -9007199254740991, 9007199254740991, \"Decimal53(${scale})\", ${budget_js}, ${secret_js})",
         taut_typecheck.TypeKind.DecimalBig { scale } => "_inDecBig(${raw_js}, ${scale}, null, null, \"DecimalBig(${scale})\", ${budget_js}, ${secret_js})",
         taut_typecheck.TypeKind.RoundingMode => {
@@ -977,13 +990,53 @@ fn fg_emit_ingress_call(
                 "((_vv) => (_vv !== null && typeof _vv === \"object\" && (_vv._k === \"E\" || _vv._k === \"T\" || _vv._k === \"F\" || _vv._k === \"H\" || _vv._k === \"X\")) ? _vv : _bfType(\"View\", ${secret_js}))(${raw_js})"
             }
         }
-        taut_typecheck.TypeKind.Schema { .. } => {
-            "((_sc) => (_sc !== null && typeof _sc === \"object\" && typeof _sc._tautSchema === \"string\") ? _sc : _bfType(\"Schema\", ${secret_js}))(${raw_js})"
+        taut_typecheck.TypeKind.Schema { inner, .. } => {
+            let (exp_tag, exp_scale) = fg_schema_expected(env, fg.pool, inner)
+            "_inSchema(${raw_js}, ${exp_tag}, ${exp_scale}, ${secret_js})"
         }
         _ => "_bfType(\"Unsupported\", ${secret_js})",
     }
 }
 
+@inline(never)
+fn fg_schema_expected(env: taut_typecheck.TypeEnv, pool: taut_typecheck.TypePool, inner: taut_typecheck.TypeId) -> (str, str) {
+    if inner.raw == taut_typecheck.NO_TYPE { return ("null", "null") }
+    match pool.kind(inner) {
+        taut_typecheck.TypeKind.Decimal53 { scale } => ("\"Decimal53\"", "${scale}"),
+        taut_typecheck.TypeKind.DecimalBig { scale } => ("\"DecimalBig\"", "${scale}"),
+        taut_typecheck.TypeKind.Struct { def, .. } => match env.struct_by_def.get_view(def.raw) {
+            .Some(si) => (fg_json_str(env.structs[si.to_u64()].name), "null"),
+            .None => ("null", "null"),
+        },
+        taut_typecheck.TypeKind.Adt { def, .. } => match fg_find_adt_idx(env, def) {
+            .Some(ai) => (fg_json_str(env.adts[ai].name), "null"),
+            .None => ("null", "null"),
+        },
+        taut_typecheck.TypeKind.Domain { def, .. } => match env.domain_by_def.get_view(def.raw) {
+            .Some(di) => (fg_json_str(env.domains[di.to_u64()].name), "null"),
+            .None => ("null", "null"),
+        },
+        taut_typecheck.TypeKind.Opaque { def, .. } => match env.opaque_by_def.get_view(def.raw) {
+            .Some(oi) => (fg_json_str(env.opaques[oi.to_u64()].name), "null"),
+            .None => ("null", "null"),
+        },
+        taut_typecheck.TypeKind.Int => ("\"Int\"", "null"),
+        taut_typecheck.TypeKind.Int32 => ("\"Int32\"", "null"),
+        taut_typecheck.TypeKind.WrapInt32 => ("\"WrapInt32\"", "null"),
+        taut_typecheck.TypeKind.BigInt => ("\"BigInt\"", "null"),
+        taut_typecheck.TypeKind.Float64 => ("\"Float64\"", "null"),
+        taut_typecheck.TypeKind.FiniteFloat => ("\"FiniteFloat\"", "null"),
+        taut_typecheck.TypeKind.Bool => ("\"Bool\"", "null"),
+        taut_typecheck.TypeKind.Text => ("\"Text\"", "null"),
+        taut_typecheck.TypeKind.Unit => ("\"Unit\"", "null"),
+        taut_typecheck.TypeKind.Array { .. } => ("\"Array\"", "null"),
+        taut_typecheck.TypeKind.Tuple { .. } => ("\"Tuple\"", "null"),
+        taut_typecheck.TypeKind.Record { .. } => ("\"Record\"", "null"),
+        _ => ("null", "null"),
+    }
+}
+
+@inline(never)
 fn ensure_domain_ingress(
     mut fg: FacadeGen,
     env: taut_typecheck.TypeEnv,
@@ -1028,6 +1081,7 @@ fn ensure_domain_ingress(
     fn_nm
 }
 
+@inline(never)
 fn ensure_opaque_ingress(
     mut fg: FacadeGen,
     env: taut_typecheck.TypeEnv,
@@ -1069,6 +1123,7 @@ fn ensure_opaque_ingress(
     fn_nm
 }
 
+@inline(never)
 fn ensure_struct_ingress(
     mut fg: FacadeGen,
     env: taut_typecheck.TypeEnv,
@@ -1143,6 +1198,26 @@ fn ensure_struct_ingress(
         b.push_str("  if (${guard}) return _f${fi}.field(${fg_json_str(fnm)});\n")
         fi = fi + 1u64
     }
+    if fg.json_mode {
+        b.push_str("  const _ks = Object.keys(raw);\n")
+        b.push_str("  if (_ks.length !== ${s.field_names.len()}) {\n")
+        b.push_str("    for (let _ki = 0; _ki < _ks.length; _ki++) {\n")
+        b.push_str("      const _ek = _ks[_ki];\n")
+        b.push_str("      if (")
+        if s.field_names.len() == 0u64 {
+            b.push_str("true")
+        } else {
+            let kfi: u64 = 0u64
+            while kfi < s.field_names.len() {
+                if kfi > 0u64 { b.push_str(" && ") }
+                b.push_str("_ek !== ${fg_json_str(s.field_names[kfi])}")
+                kfi = kfi + 1u64
+            }
+        }
+        b.push_str(") return _bfCap(\"Taut.Boundary.UnknownField\", \"Unknown field '\" + _ek + \"'\", ${fg_json_str(s.name)}, secret).field(_ek);\n")
+        b.push_str("    }\n")
+        b.push_str("  }\n")
+    }
     // Commit 143: All fields & domain bounds are already validated above; construct
     // the internal struct directly and only invoke `_checkStruct$` when cross-field
     // invariants exist (preserving exact `Taut.Boundary.InvariantViolation`).
@@ -1171,6 +1246,7 @@ fn ensure_struct_ingress(
     fn_nm
 }
 
+@inline(never)
 fn ensure_record_ingress(
     mut fg: FacadeGen,
     env: taut_typecheck.TypeEnv,
@@ -1208,6 +1284,27 @@ fn ensure_record_ingress(
         b.push_str("  if (${guard}) return _f${fi}.field(${fg_json_str(fnm)});\n")
         fi = fi + 1u32
     }
+    if fg.json_mode {
+        b.push_str("  const _ks = Object.keys(raw);\n")
+        b.push_str("  if (_ks.length !== ${fields.len}) {\n")
+        b.push_str("    for (let _ki = 0; _ki < _ks.length; _ki++) {\n")
+        b.push_str("      const _ek = _ks[_ki];\n")
+        b.push_str("      if (")
+        if fields.len == 0u32 {
+            b.push_str("true")
+        } else {
+            let kfi: u32 = 0u32
+            while kfi < fields.len {
+                if kfi > 0u32 { b.push_str(" && ") }
+                let fnm_k = env.interner.resolve(fg.pool.field_at(fields, kfi).name)
+                b.push_str("_ek !== ${fg_json_str(fnm_k)}")
+                kfi = kfi + 1u32
+            }
+        }
+        b.push_str(") return _bfCap(\"Taut.Boundary.UnknownField\", \"Unknown field '\" + _ek + \"'\", \"Record\", secret).field(_ek);\n")
+        b.push_str("    }\n")
+        b.push_str("  }\n")
+    }
     b.push_str("  return { ")
     fi = 0u32
     while fi < fields.len {
@@ -1222,6 +1319,7 @@ fn ensure_record_ingress(
     fn_nm
 }
 
+@inline(never)
 fn ensure_adt_ingress(
     mut fg: FacadeGen,
     env: taut_typecheck.TypeEnv,
@@ -1388,6 +1486,7 @@ fn ensure_adt_ingress(
     fn_nm
 }
 
+@inline(never)
 fn ensure_array_ingress(
     mut fg: FacadeGen,
     env: taut_typecheck.TypeEnv,
@@ -1431,6 +1530,7 @@ fn ensure_array_ingress(
     fn_nm
 }
 
+@inline(never)
 fn ensure_tuple_ingress(
     mut fg: FacadeGen,
     env: taut_typecheck.TypeEnv,
@@ -1600,10 +1700,12 @@ fn fg_emit_egress_call(
                 val_js.to_owned()
             }
         }
+        taut_typecheck.TypeKind.Schema { .. } => "_outSchema(${val_js})",
         _ => val_js.to_owned(),
     }
 }
 
+@inline(never)
 fn ensure_struct_egress(
     mut fg: FacadeGen,
     env: taut_typecheck.TypeEnv,
@@ -1672,6 +1774,7 @@ fn ensure_struct_egress(
     fn_nm
 }
 
+@inline(never)
 fn ensure_record_egress(
     mut fg: FacadeGen,
     env: taut_typecheck.TypeEnv,
@@ -1718,6 +1821,7 @@ fn ensure_record_egress(
     fn_nm
 }
 
+@inline(never)
 fn ensure_tuple_egress(
     mut fg: FacadeGen,
     env: taut_typecheck.TypeEnv,
@@ -1742,6 +1846,7 @@ fn ensure_tuple_egress(
     fn_nm
 }
 
+@inline(never)
 fn ensure_array_egress(
     mut fg: FacadeGen,
     env: taut_typecheck.TypeEnv,
@@ -2257,6 +2362,7 @@ fn fg_emit_nonreg_in_val_js(
     }
 }
 
+@inline(never)
 fn ensure_nonreg_adt_ingress(
     mut fg: FacadeGen,
     env: taut_typecheck.TypeEnv,
@@ -2378,6 +2484,7 @@ fn ensure_nonreg_adt_ingress(
     fn_nm
 }
 
+@inline(never)
 fn ensure_nonreg_struct_ingress(
     mut fg: FacadeGen,
     env: taut_typecheck.TypeEnv,
@@ -2424,6 +2531,7 @@ fn ensure_nonreg_struct_ingress(
     fn_nm
 }
 
+@inline(never)
 fn ensure_nonreg_struct_egress(
     mut fg: FacadeGen,
     env: taut_typecheck.TypeEnv,
@@ -2591,6 +2699,7 @@ fn fg_emit_nonreg_val_js(
     }
 }
 
+@inline(never)
 fn ensure_nonreg_adt_egress(
     mut fg: FacadeGen,
     env: taut_typecheck.TypeEnv,
@@ -2664,6 +2773,7 @@ fn ensure_nonreg_adt_egress(
     fn_nm
 }
 
+@inline(never)
 fn ensure_adt_egress(
     mut fg: FacadeGen,
     env: taut_typecheck.TypeEnv,

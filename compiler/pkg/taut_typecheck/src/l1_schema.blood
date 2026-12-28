@@ -73,6 +73,12 @@ pub fn resolve_schema_type_node(
     let inner: TypeId = resolve_type_node(mut env, ast, cur_mod_idx, file, a0.ty, mut type_params, mut param_var_ids, allow_implicit_vars)
     let rd: TypeId = resolve_type_node(mut env, ast, cur_mod_idx, file, a1.ty, mut type_params, mut param_var_ids, allow_implicit_vars)
     let re: TypeId = resolve_type_node(mut env, ast, cur_mod_idx, file, a2.ty, mut type_params, mut param_var_ids, allow_implicit_vars)
+    match contains_forbidden_schema_ty(env, inner) {
+        Option.Some(bad_nm) => {
+            env.push_diag("InvalidSchema", file, a0.span.line, a0.span.col, "Schema inner type must not contain '${bad_nm}'")
+        },
+        Option.None => {},
+    }
     if contains_secret(env.pool, env.payloads, rd) {
         env.push_diag("SecretInSchema", file, a1.span.line, a1.span.col, "Schema decode-error payload 'rd' must not contain Secret values")
     }
@@ -80,6 +86,139 @@ pub fn resolve_schema_type_node(
         env.push_diag("SecretInSchema", file, a2.span.line, a2.span.col, "Schema encode-error payload 're' must not contain Secret values")
     }
     env.pool.mk_schema(inner, rd, re)
+}
+
+/// Rejects trusted/capability/non-wire types (`StaticText`, `Url`, `ClassList`, `Html`, `ShellArg`,
+/// `Fn`, `Ref`, `Scope`, `Task`, `View`, `ArrayBuilder`, `Schema`) anywhere inside a `Schema`.
+@inline(never)
+pub fn contains_forbidden_schema_ty(env: TypeEnv, ty: TypeId) -> Option<str> {
+    let seen_tys: std.Set<u32> = std.Set.new()
+    let seen_defs: std.Set<u64> = std.Set.new()
+    contains_forbidden_schema_ty_rec(env, ty, mut seen_tys, mut seen_defs, 0u32)
+}
+
+@inline(never)
+fn contains_forbidden_schema_ty_rec(
+    env: TypeEnv,
+    ty: TypeId,
+    mut seen_tys: std.Set<u32>,
+    mut seen_defs: std.Set<u64>,
+    depth: u32,
+) -> Option<str> {
+    if depth > 48u32 || ty.raw == NO_TYPE { return Option.None }
+    if seen_tys.contains(ty.raw) { return Option.None }
+    seen_tys.insert(ty.raw)
+    match env.pool.kind(ty) {
+        TypeKind.StaticText => Option.Some("StaticText"),
+        TypeKind.Fn { .. } => Option.Some("Fn"),
+        TypeKind.Ref { .. } => Option.Some("Ref"),
+        TypeKind.Scope { .. } => Option.Some("Scope"),
+        TypeKind.Task { .. } => Option.Some("Task"),
+        TypeKind.View { .. } => Option.Some("View"),
+        TypeKind.ArrayBuilder { .. } => Option.Some("ArrayBuilder"),
+        TypeKind.Schema { .. } => Option.Some("Schema"),
+        TypeKind.Array { elem } => contains_forbidden_schema_ty_rec(env, elem, mut seen_tys, mut seen_defs, depth + 1u32),
+        TypeKind.Secret { inner } => contains_forbidden_schema_ty_rec(env, inner, mut seen_tys, mut seen_defs, depth + 1u32),
+        TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                match contains_forbidden_schema_ty_rec(env, env.pool.id_at(elems, i), mut seen_tys, mut seen_defs, depth + 1u32) {
+                    Option.Some(s) => return Option.Some(s),
+                    Option.None => {},
+                }
+                i = i + 1u32
+            }
+            Option.None
+        }
+        TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                match contains_forbidden_schema_ty_rec(env, env.pool.field_at(fields, i).ty, mut seen_tys, mut seen_defs, depth + 1u32) {
+                    Option.Some(s) => return Option.Some(s),
+                    Option.None => {},
+                }
+                i = i + 1u32
+            }
+            Option.None
+        }
+        TypeKind.Struct { def, args } => {
+            let ai: u32 = 0u32
+            while ai < args.len {
+                match contains_forbidden_schema_ty_rec(env, env.pool.id_at(args, ai), mut seen_tys, mut seen_defs, depth + 1u32) {
+                    Option.Some(s) => return Option.Some(s),
+                    Option.None => {},
+                }
+                ai = ai + 1u32
+            }
+            let dk: u64 = (1u64 << 32u64) | def.raw.to_u64()
+            if seen_defs.contains(dk) { return Option.None }
+            seen_defs.insert(dk)
+            match env.payloads.struct_fields.get_view(def.raw) {
+                .Some(fs) => {
+                    let i: u64 = 0u64
+                    while i < fs.len() {
+                        match contains_forbidden_schema_ty_rec(env, fs[i], mut seen_tys, mut seen_defs, depth + 1u32) {
+                            Option.Some(s) => return Option.Some(s),
+                            Option.None => {},
+                        }
+                        i = i + 1u64
+                    }
+                }
+                .None => {}
+            }
+            Option.None
+        }
+        TypeKind.Adt { def, args, .. } => {
+            let ai: u32 = 0u32
+            while ai < args.len {
+                match contains_forbidden_schema_ty_rec(env, env.pool.id_at(args, ai), mut seen_tys, mut seen_defs, depth + 1u32) {
+                    Option.Some(s) => return Option.Some(s),
+                    Option.None => {},
+                }
+                ai = ai + 1u32
+            }
+            let dk: u64 = (2u64 << 32u64) | def.raw.to_u64()
+            if seen_defs.contains(dk) { return Option.None }
+            seen_defs.insert(dk)
+            match env.payloads.adt_payloads.get_view(def.raw) {
+                .Some(ps) => {
+                    let i: u64 = 0u64
+                    while i < ps.len() {
+                        match contains_forbidden_schema_ty_rec(env, ps[i], mut seen_tys, mut seen_defs, depth + 1u32) {
+                            Option.Some(s) => return Option.Some(s),
+                            Option.None => {},
+                        }
+                        i = i + 1u64
+                    }
+                }
+                .None => {}
+            }
+            Option.None
+        }
+        TypeKind.Opaque { def, args } => {
+            if def.raw == env.url_def.raw { return Option.Some("Url") }
+            if def.raw == env.class_list_def.raw { return Option.Some("ClassList") }
+            let dnm: view str = env.pool.def_name(def)
+            if dnm == "Html" || dnm.ends_with(".Html") { return Option.Some("Html") }
+            if dnm == "ShellArg" || dnm.ends_with(".ShellArg") { return Option.Some("ShellArg") }
+            let ai: u32 = 0u32
+            while ai < args.len {
+                match contains_forbidden_schema_ty_rec(env, env.pool.id_at(args, ai), mut seen_tys, mut seen_defs, depth + 1u32) {
+                    Option.Some(s) => return Option.Some(s),
+                    Option.None => {},
+                }
+                ai = ai + 1u32
+            }
+            let dk: u64 = (4u64 << 32u64) | def.raw.to_u64()
+            if seen_defs.contains(dk) { return Option.None }
+            seen_defs.insert(dk)
+            match env.payloads.opaque_bases.get_view(def.raw) {
+                .Some(base) => contains_forbidden_schema_ty_rec(env, base.to_owned(), mut seen_tys, mut seen_defs, depth + 1u32),
+                .None => Option.None,
+            }
+        }
+        _ => Option.None,
+    }
 }
 
 /// Checks if `ty` is a `Schema(inner, rd, re)` type.
