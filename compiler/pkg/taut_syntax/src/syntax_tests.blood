@@ -1442,3 +1442,248 @@ test "fmt_commit163_last_cmt_on_line_stripped_paren_and_folded_uses" {
     assert(!o1.contains("-- ope0  -- ope1"))
     let _ = try { parse_module(o1, false)? } catch { _ => { assert(false); return () } }
 }
+
+test "phase6e_auth_decl_parsing" {
+    let src: str = "module App.Auth\nlevel L1\nrealm shared\n\npub auth Facilitator fails Unauthorized\n\n@doc(\"explicit principal\")\npub auth Admin -> AdminPrincipal fails Mod.Unauthorized\n\nauth Internal fails { Unauthorized, Forbidden }\n"
+    let ast: Ast = try { parse_module(src, false)? } catch { _ => { assert(false); return () } }
+    assert(ast.decls.len() == 3u64)
+
+    match ast.decls[0u64] {
+        TopDecl.Auth(a) => {
+            assert(a.is_pub)
+            assert(ast.idents[a.name.to_u64()].name == "Facilitator")
+            assert(a.principal_type == NO_ID)
+            assert(!a.fails_set)
+            assert(a.fails.len == 1u32)
+            assert(Ast.path_str(ast, ast.id_pool[a.fails.start.to_u64()]) == "Unauthorized")
+        },
+        _ => assert(false),
+    }
+    assert(TopDecl.kind_str(ast.decls[0u64]) == "AuthDecl")
+    assert(Ast.decl_name(ast, ast.decls[0u64]) == "Facilitator")
+
+    match ast.decls[1u64] {
+        TopDecl.Auth(a) => {
+            assert(a.is_pub)
+            assert(a.attrs.len == 1u32)
+            assert(ast.idents[a.name.to_u64()].name == "Admin")
+            assert(a.principal_type != NO_ID)
+            assert(!a.fails_set)
+            assert(a.fails.len == 1u32)
+            assert(Ast.path_str(ast, ast.id_pool[a.fails.start.to_u64()]) == "Mod.Unauthorized")
+        },
+        _ => assert(false),
+    }
+
+    match ast.decls[2u64] {
+        TopDecl.Auth(a) => {
+            assert(!a.is_pub)
+            assert(ast.idents[a.name.to_u64()].name == "Internal")
+            assert(a.principal_type == NO_ID)
+            assert(a.fails_set)
+            assert(a.fails.len == 2u32)
+            assert(Ast.path_str(ast, ast.id_pool[a.fails.start.to_u64()]) == "Unauthorized")
+            assert(Ast.path_str(ast, ast.id_pool[(a.fails.start + 1u32).to_u64()]) == "Forbidden")
+        },
+        _ => assert(false),
+    }
+
+    // Malformed auth declarations must fail cleanly.
+    let bad_cases: Vec<str> = Vec.new()
+    bad_cases.push("module M\nlevel L1\nrealm shared\npub auth lowercase fails Unauthorized\n")
+    bad_cases.push("module M\nlevel L1\nrealm shared\npub auth MissingFails\n")
+    bad_cases.push("module M\nlevel L1\nrealm shared\npub auth EmptyFails fails {}\n")
+    bad_cases.push("module M\nlevel L1\nrealm shared\npub auth RowVar fails x\n")
+    bad_cases.push("module M\nlevel L1\nrealm shared\npub auth SpreadRow fails { Unauthorized, ..x }\n")
+    bad_cases.push("module M\nlevel L1\nrealm shared\nexport auth Exported fails Unauthorized\n")
+    let bi: u64 = 0u64
+    while bi < bad_cases.len() {
+        let failed: bool = try {
+            let _ = parse_module(bad_cases[bi], false)?
+            false
+        } catch {
+            SyntaxDiag { .. } => true,
+        }
+        assert(failed)
+        bi = bi + 1u64
+    }
+}
+
+test "phase6e_remote_fn_http_auth_status_idempotent" {
+    let src: str = "module App.Routes\nlevel L1\nrealm shared\n\npub auth Facilitator fails Unauthorized\n\npub remote fn create_poll(input: CreatePollInput) -> PollDetail\n  fails { InvalidPoll, Unauthorized }\n  http POST \"/api/facilitator/polls\"\n  auth Facilitator\n  status {\n    ok: 201,\n    InvalidPoll: 400,\n    Mod.Auth.Unauthorized: 401,\n  }\n  idempotent false\n\npub remote fn stream_room(scope: Scope(r), code: JoinCode) -> Stream(r, RoomEvent)\n  fails { RoomNotFound, Unauthorized }\n  http GET \"/api/rooms/{code}/events\"\n  auth public\n  status { RoomNotFound: 404, Unauthorized: 401, }\n\npub remote fn update_poll(id: PollId) -> Unit\n  idempotent true\n  status { ok: 204, NotFound: 404 }\n  auth Auth.Facilitator\n  http PUT \"/api/polls/{id}\"\n  fails NotFound\n\npub remote fn patch_poll(id: PollId) -> Poll\n  http PATCH \"/api/polls/{id}\"\n  auth Facilitator\n  status {}\n\npub remote fn delete_poll(id: PollId) -> Unit\n  http DELETE \"/api/polls/{id}\"\n  auth Facilitator\n\npub remote fn head_poll(id: PollId) -> Unit\n  http HEAD \"/api/polls/{id}\"\n  auth public\n\npub remote fn rpc_only(x: Int) -> Int\n  auth Facilitator\n\npub remote fn legacy_rpc(x: Int) -> Int\n\nauth AfterStub fails Unauthorized\n"
+    let ast: Ast = try { parse_module(src, false)? } catch { _ => { assert(false); return () } }
+    assert(ast.decls.len() == 10u64)
+
+    // create_poll
+    match ast.decls[1u64] {
+        TopDecl.Fn(fd) => {
+            assert(fd.modifier == FnModifier.Remote)
+            assert(fd.body == NO_ID)
+            assert(fd.remote_meta != NO_ID)
+            let rm: view RemoteFnMeta = ast.remote_metas[fd.remote_meta.to_u64()]
+            assert(rm.has_http)
+            assert(rm.http_method == HttpMethod.Post)
+            assert(rm.http_path == "/api/facilitator/polls")
+            assert(rm.has_auth)
+            assert(!rm.auth_is_public)
+            assert(Ast.path_str(ast, rm.auth_policy) == "Facilitator")
+            assert(rm.has_status)
+            assert(rm.status_entries.len == 3u32)
+            let s0: view RemoteStatusEntry = ast.remote_status_entries[rm.status_entries.start.to_u64()]
+            assert(s0.is_ok && s0.code == 201u32)
+            let s1: view RemoteStatusEntry = ast.remote_status_entries[(rm.status_entries.start + 1u32).to_u64()]
+            assert(!s1.is_ok && Ast.path_str(ast, s1.error_path) == "InvalidPoll" && s1.code == 400u32)
+            let s2: view RemoteStatusEntry = ast.remote_status_entries[(rm.status_entries.start + 2u32).to_u64()]
+            assert(!s2.is_ok && Ast.path_str(ast, s2.error_path) == "Mod.Auth.Unauthorized" && s2.code == 401u32)
+            assert(rm.has_idempotent && !rm.idempotent)
+        },
+        _ => assert(false),
+    }
+
+    // stream_room (GET + auth public)
+    match ast.decls[2u64] {
+        TopDecl.Fn(fd) => {
+            let rm: view RemoteFnMeta = ast.remote_metas[fd.remote_meta.to_u64()]
+            assert(rm.has_http && rm.http_method == HttpMethod.Get && rm.http_path == "/api/rooms/{code}/events")
+            assert(rm.has_auth && rm.auth_is_public && rm.auth_policy == NO_ID)
+            assert(rm.has_status && rm.status_entries.len == 2u32)
+            assert(!rm.has_idempotent)
+        },
+        _ => assert(false),
+    }
+
+    // update_poll (reordered clauses + PUT + qualified auth)
+    match ast.decls[3u64] {
+        TopDecl.Fn(fd) => {
+            let rm: view RemoteFnMeta = ast.remote_metas[fd.remote_meta.to_u64()]
+            assert(rm.has_http && rm.http_method == HttpMethod.Put)
+            assert(rm.has_auth && !rm.auth_is_public && Ast.path_str(ast, rm.auth_policy) == "Auth.Facilitator")
+            assert(rm.has_status && rm.status_entries.len == 2u32)
+            assert(rm.has_idempotent && rm.idempotent)
+        },
+        _ => assert(false),
+    }
+
+    // patch_poll (PATCH + empty status)
+    match ast.decls[4u64] {
+        TopDecl.Fn(fd) => {
+            let rm: view RemoteFnMeta = ast.remote_metas[fd.remote_meta.to_u64()]
+            assert(rm.has_http && rm.http_method == HttpMethod.Patch)
+            assert(rm.has_status && rm.status_entries.len == 0u32)
+        },
+        _ => assert(false),
+    }
+
+    // delete_poll (DELETE)
+    match ast.decls[5u64] {
+        TopDecl.Fn(fd) => {
+            let rm: view RemoteFnMeta = ast.remote_metas[fd.remote_meta.to_u64()]
+            assert(rm.has_http && rm.http_method == HttpMethod.Delete)
+        },
+        _ => assert(false),
+    }
+
+    // head_poll (HEAD)
+    match ast.decls[6u64] {
+        TopDecl.Fn(fd) => {
+            let rm: view RemoteFnMeta = ast.remote_metas[fd.remote_meta.to_u64()]
+            assert(rm.has_http && rm.http_method == HttpMethod.Head)
+        },
+        _ => assert(false),
+    }
+
+    // rpc_only (auth only, no http)
+    match ast.decls[7u64] {
+        TopDecl.Fn(fd) => {
+            let rm: view RemoteFnMeta = ast.remote_metas[fd.remote_meta.to_u64()]
+            assert(!rm.has_http && rm.has_auth && !rm.auth_is_public)
+        },
+        _ => assert(false),
+    }
+
+    // legacy_rpc (no remote_meta) followed by top-level private `auth AfterStub fails Unauthorized`
+    match ast.decls[8u64] {
+        TopDecl.Fn(fd) => {
+            assert(fd.remote_meta == NO_ID)
+        },
+        _ => assert(false),
+    }
+    match ast.decls[9u64] {
+        TopDecl.Auth(a) => {
+            assert(!a.is_pub && ast.idents[a.name.to_u64()].name == "AfterStub")
+        },
+        _ => assert(false),
+    }
+}
+
+test "phase6e_remote_fn_malformed_diagnostics" {
+    let bad: Vec<str> = Vec.new()
+    bad.push("module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http OPTIONS \"/x\"\n  auth public\n")
+    bad.push("module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http get \"/x\"\n  auth public\n")
+    bad.push("module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http GET /x\n  auth public\n")
+    bad.push("module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http GET \"/x\"\n  auth private\n")
+    bad.push("module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http GET \"/x\"\n  auth public\n  status { badKey: 404 }\n")
+    bad.push("module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http GET \"/x\"\n  auth public\n  status { Err: 99 }\n")
+    bad.push("module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http GET \"/x\"\n  auth public\n  status { Err: 600 }\n")
+    bad.push("module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http GET \"/x\"\n  auth public\n  status { Err: 500_ms }\n")
+    bad.push("module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http GET \"/x\"\n  auth public\n  status { Err: \"404\" }\n")
+    bad.push("module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http GET \"/x\"\n  auth public\n  status { ok: 200, ok: 201 }\n")
+    bad.push("module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http GET \"/x\"\n  auth public\n  idempotent\n")
+    bad.push("module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http GET \"/x\"\n  auth public\n  idempotent yes\n")
+    bad.push("module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http GET \"/a\"\n  http POST \"/b\"\n  auth public\n")
+    bad.push("module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  auth public\n  auth Admin\n")
+    bad.push("module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  status { ok: 200 }\n  status { ok: 201 }\n")
+    bad.push("module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  idempotent true\n  idempotent false\n")
+    bad.push("module M\nlevel L1\nrealm shared\npub fn non_remote() -> Int\n  http GET \"/x\"\n= 1\n")
+    let i: u64 = 0u64
+    while i < bad.len() {
+        let failed: bool = try {
+            let _ = parse_module(bad[i], false)?
+            false
+        } catch {
+            SyntaxDiag { .. } => true,
+        }
+        assert(failed)
+        i = i + 1u64
+    }
+
+    // Multiline status missing trailing comma fails strictly and collects MissingTrailingComma lint.
+    let ml_bad: str = "module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http GET \"/x\"\n  auth public\n  status {\n    Err: 404\n  }\n"
+    let ml_strict_err: bool = try {
+        let _ = parse_module(ml_bad, false)?
+        false
+    } catch {
+        SyntaxDiag { code, .. } => code == SyntaxCode.MissingTrailingComma,
+    }
+    assert(ml_strict_err)
+    let ml_lint_ast: Ast = try { parse_module(ml_bad, true)? } catch { _ => { assert(false); return () } }
+    assert(ml_lint_ast.lints.len() == 1u64)
+    assert(ml_lint_ast.lints[0u64].code == SyntaxCode.MissingTrailingComma)
+}
+
+test "phase6e_contextual_keywords_backward_compat" {
+    let src: str = "module App.CtxWords\nlevel L1\nrealm shared\n\npub struct Resp {\n  http: Text,\n  auth: Text,\n  status: Int,\n  ok: Bool,\n  public: Bool,\n  idempotent: Bool,\n}\n\npub fn status(http: Text, auth: Text, ok: Bool, public: Bool, idempotent: Bool) -> Resp\n  requires ok || public || idempotent\n= {\n  let status = 200\n  let ok = ok && public && idempotent\n  let http = http\n  let auth = auth\n  Resp { http: http, auth: auth, status: status, ok: ok, public: public, idempotent: idempotent }\n}\n\npub remote fn check(status: Int, http: Int, auth: Int) -> Bool\n  requires status >= 200\n  requires http > 0\n  http GET \"/check\"\n  auth public\n  status { ok: 200 }\n  idempotent true\n"
+    let ast: Ast = try { parse_module(src, false)? } catch { _ => { assert(false); return () } }
+    assert(ast.decls.len() == 3u64)
+    let f1: str = try { format_source(src)? } catch { _ => { assert(false); return () } }
+    let f2: str = try { format_source(f1)? } catch { _ => { assert(false); return () } }
+    assert(f1 == f2)
+    let re_ast: Ast = try { parse_module(f1, true)? } catch { _ => { assert(false); return () } }
+    assert(re_ast.lints.len() == 0u64)
+}
+
+test "phase6e_fmt_canonical_and_comments_idempotent" {
+    let src: str = "module App.FmtHttp\nlevel L1\nrealm shared\n\n-- policy comment\npub auth Facilitator fails Unauthorized\npub auth Admin -> AdminPrincipal fails { Unauthorized, Forbidden }\n\npub remote fn create_poll(input: CreatePollInput) -> PollDetail\n  idempotent false -- not idempotent\n  status {\n    ok: 201,\n    InvalidPoll: 400,\n    Mod.Err.Unauthorized: 401,\n  } -- status map\n  auth Facilitator -- facilitator only\n  http POST \"/api/facilitator/polls\" -- endpoint\n  fails { InvalidPoll, Unauthorized }\n"
+    let f1: str = try { format_source(src)? } catch { _ => { assert(false); return () } }
+    let f2: str = try { format_source(f1)? } catch { _ => { assert(false); return () } }
+    assert(f1 == f2)
+    assert(f1.contains("-- policy comment\npub auth Facilitator fails Unauthorized\n"))
+    assert(f1.contains("pub auth Admin -> AdminPrincipal fails { Unauthorized, Forbidden }\n"))
+    assert(f1.contains("  fails { InvalidPoll, Unauthorized }\n"))
+    assert(f1.contains("  http POST \"/api/facilitator/polls\"  -- endpoint\n"))
+    assert(f1.contains("  auth Facilitator  -- facilitator only\n"))
+    assert(f1.contains("  status { ok: 201, InvalidPoll: 400, Mod.Err.Unauthorized: 401 }  -- status map\n"))
+    assert(f1.contains("  idempotent false  -- not idempotent\n"))
+    let re_ast: Ast = try { parse_module(f1, true)? } catch { _ => { assert(false); return () } }
+    assert(re_ast.lints.len() == 0u64)
+}

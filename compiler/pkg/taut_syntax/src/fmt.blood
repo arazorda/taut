@@ -1275,6 +1275,18 @@ fn fmt_decl(mut f: Fmt, ast: Ast, d: TopDecl) {
                 fmt_byte(mut f, 125u8)
             }
         },
+        TopDecl.Auth(x) => {
+            fmt_attrs(mut f, ast, x.attrs)
+            if x.is_pub { fmt_str(mut f, "pub ") }
+            fmt_str(mut f, "auth ")
+            fmt_ident(mut f, ast, x.name)
+            if x.principal_type != NO_ID {
+                fmt_str(mut f, " -> ")
+                fmt_type(mut f, ast, x.principal_type)
+            }
+            fmt_byte(mut f, 32u8)
+            fmt_fails_list(mut f, ast, x.fails_set, x.fails)
+        },
         TopDecl.Fn(x) => {
             fmt_attrs(mut f, ast, x.attrs)
             if x.is_pub { fmt_str(mut f, "pub ") }
@@ -1345,6 +1357,52 @@ fn fmt_decl(mut f: Fmt, ast: Ast, d: TopDecl) {
                 fmt_str(mut f, "unspecified ")
                 fmt_ident(mut f, ast, ast.id_pool[(x.unspecified.start + ui).to_u64()])
                 ui = ui + 1u32
+            }
+            if x.remote_meta != NO_ID {
+                let rm: view RemoteFnMeta = ast.remote_metas[x.remote_meta.to_u64()]
+                if rm.has_http {
+                    fmt_nl_indent(mut f)
+                    fmt_str(mut f, "http ")
+                    fmt_str(mut f, HttpMethod.as_str(rm.http_method))
+                    fmt_byte(mut f, 32u8)
+                    fmt_escaped_str(mut f, rm.http_path)
+                }
+                if rm.has_auth {
+                    fmt_nl_indent(mut f)
+                    fmt_str(mut f, "auth ")
+                    if rm.auth_is_public {
+                        fmt_str(mut f, "public")
+                    } else {
+                        fmt_path(mut f, ast, rm.auth_policy)
+                    }
+                }
+                if rm.has_status {
+                    fmt_nl_indent(mut f)
+                    fmt_str(mut f, "status ")
+                    if rm.status_entries.len == 0u32 {
+                        fmt_str(mut f, "{}")
+                    } else {
+                        fmt_str(mut f, "{ ")
+                        let si: u32 = 0u32
+                        while si < rm.status_entries.len {
+                            if si > 0u32 { fmt_str(mut f, ", ") }
+                            let se: view RemoteStatusEntry = ast.remote_status_entries[(rm.status_entries.start + si).to_u64()]
+                            if se.is_ok {
+                                fmt_str(mut f, "ok: ")
+                            } else {
+                                fmt_path(mut f, ast, se.error_path)
+                                fmt_str(mut f, ": ")
+                            }
+                            fmt_u64(mut f, se.code.to_u64())
+                            si = si + 1u32
+                        }
+                        fmt_str(mut f, " }")
+                    }
+                }
+                if rm.has_idempotent {
+                    fmt_nl_indent(mut f)
+                    fmt_str(mut f, if rm.idempotent { "idempotent true" } else { "idempotent false" })
+                }
             }
             f.indent = f.indent - 1u32
             if x.body != NO_ID {
@@ -1776,6 +1834,13 @@ fn is_decl_start_kind(toks: Vec<Token>, idx: u64, src: view str) -> bool {
                 true
             } else if w == "assume" {
                 idx + 1u64 < toks.len() && toks[idx + 1u64].kind != TokenKind.LParen
+            } else if w == "auth" {
+                idx + 2u64 < toks.len()
+                    && toks[idx + 1u64].kind == TokenKind.UpperIdent
+                    && (toks[idx + 2u64].kind == TokenKind.Arrow
+                        || (toks[idx + 2u64].kind == TokenKind.KwFails
+                            && toks[idx].col == 1u32
+                            && toks[idx + 2u64].line == toks[idx].line))
             } else {
                 false
             }
@@ -1977,6 +2042,21 @@ fn is_foreign_decl(toks: Vec<Token>, lo: u64, hi: u64) -> bool {
     i < hi && toks[i].kind == TokenKind.KwForeign
 }
 
+fn is_remote_fn_decl(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> bool {
+    let i: u64 = skip_leading_attrs(toks, lo, hi)
+    while i < hi && (toks[i].kind == TokenKind.KwPub || toks[i].kind == TokenKind.KwExport) {
+        i = i + 1u64
+    }
+    i + 1u64 < hi
+        && toks[i].kind == TokenKind.Ident
+        && tok_text(toks[i], src) == "remote"
+        && toks[i + 1u64].kind == TokenKind.KwFn
+}
+
+fn is_remote_clause_kw(w: view str) -> bool {
+    w == "http" || w == "auth" || w == "status" || w == "idempotent"
+}
+
 fn is_foreign_clause_kw(w: view str) -> bool {
     w == "via" || w == "access" || w == "idempotent" || w == "cancel"
         || w == "retains" || w == "encode" || w == "decode"
@@ -2010,6 +2090,7 @@ fn is_unspecified_clause(toks: Vec<Token>, src: view str, i: u64, lo: u64, hi: u
 fn has_top_level_contract(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> bool {
     let body_lo: u64 = skip_leading_attrs(toks, lo, hi)
     let is_for: bool = is_foreign_decl(toks, lo, hi)
+    let is_rem: bool = is_remote_fn_decl(toks, src, lo, hi)
     let p_depth: i32 = 0i32
     let b_depth: i32 = 0i32
     let k_depth: i32 = 0i32
@@ -2040,6 +2121,10 @@ fn has_top_level_contract(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> 
                         let w: view str = tok_text(tk, src)
                         if !is_for && seen_arrow && is_unspecified_clause(toks, src, i, body_lo, hi, w) {
                             return true
+                        } else if is_rem && seen_arrow && i > body_lo
+                            && can_end_prev_clause(toks[i - 1u64].kind)
+                            && is_remote_clause_kw(w) {
+                            return true
                         } else if is_for && seen_arrow && i > body_lo
                             && toks[i - 1u64].kind != TokenKind.Arrow
                             && toks[i - 1u64].kind != TokenKind.Dot
@@ -2069,6 +2154,7 @@ fn has_top_level_contract(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> 
 fn split_contract_blocks(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> Vec<TokBlock> {
     let body_lo: u64 = skip_leading_attrs(toks, lo, hi)
     let is_for: bool = is_foreign_decl(toks, lo, hi)
+    let is_rem: bool = is_remote_fn_decl(toks, src, lo, hi)
     let out: Vec<TokBlock> = Vec.new()
     let p_depth: i32 = 0i32
     let b_depth: i32 = 0i32
@@ -2164,6 +2250,11 @@ fn split_contract_blocks(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> V
                             new_key = "c:8:${c_uns}"
                             c_uns = c_uns + 1u32
                             skip_unspec_name = true
+                        } else if is_rem && seen_arrow && i > body_lo
+                            && can_end_prev_clause(toks[i - 1u64].kind)
+                            && is_remote_clause_kw(w) {
+                            in_fn_ty = false
+                            new_key = "rc:${w}"
                         } else if is_for && seen_arrow && i > body_lo
                             && toks[i - 1u64].kind != TokenKind.Arrow
                             && toks[i - 1u64].kind != TokenKind.Dot

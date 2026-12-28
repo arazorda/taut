@@ -845,6 +845,138 @@ fn parse_foreign_clauses(mut p: Parser) -> (SliceRange, NodeSpan, bool) fails { 
     (SliceRange { start, len }, last_sp, any)
 }
 
+fn parse_http_status_code(raw: view str, tok: Token) -> u32 fails { SyntaxDiag } {
+    let bytes: [u8] = raw
+    if bytes.len() == 0u64 || bytes.len() > 3u64 {
+        fail p_err_hint(
+            SyntaxCode.UnexpectedToken,
+            "Invalid HTTP status code '${raw}'",
+            tok,
+            "HTTP status codes must be 3-digit integers in 100..=599 (e.g. `200`, `201`, `204`, `404`).",
+        )
+    }
+    let val: u32 = 0u32
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b < 48u8 || b > 57u8 {
+            fail p_err_hint(
+                SyntaxCode.InvalidNumberLiteral,
+                "Invalid HTTP status code '${raw}'",
+                tok,
+                "HTTP status codes must be plain decimal integers without underscores or suffixes (e.g. `404`).",
+            )
+        }
+        val = val * 10u32 + (b - 48u8).to_u32()
+        i = i + 1u64
+    }
+    if val < 100u32 || val > 599u32 {
+        fail p_err_hint(
+            SyntaxCode.UnexpectedToken,
+            "HTTP status code '${raw}' is out of range (must be 100..=599)",
+            tok,
+            "Use a standard 3-digit HTTP status code such as `200`, `201`, `204`, `400`, `401`, `403`, `404`, `409`, or `500`.",
+        )
+    }
+    val
+}
+
+fn parse_http_method(p: Parser, tok: Token) -> HttpMethod fails { SyntaxDiag } {
+    if tok.kind == TokenKind.UpperIdent {
+        let m: view str = p_text(p, tok)
+        if m == "GET" { return HttpMethod.Get }
+        if m == "POST" { return HttpMethod.Post }
+        if m == "PUT" { return HttpMethod.Put }
+        if m == "PATCH" { return HttpMethod.Patch }
+        if m == "DELETE" { return HttpMethod.Delete }
+        if m == "HEAD" { return HttpMethod.Head }
+    }
+    let got: view str = p_text(p, tok)
+    fail p_err_hint(
+        SyntaxCode.UnexpectedToken,
+        "Invalid HTTP method '${got}'",
+        tok,
+        "HTTP method must be one of `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, or `HEAD`.",
+    )
+}
+
+fn is_next_top_level_auth_decl(p: Parser, prev_end_line: u32, has_auth: bool, has_fails: bool) -> bool {
+    let t0: Token = p_peek(p, 0i64)
+    let t1: Token = p_peek(p, 1i64)
+    let t2: Token = p_peek(p, 2i64)
+    if t1.kind != TokenKind.UpperIdent {
+        return false
+    }
+    if t2.kind == TokenKind.Arrow {
+        return true
+    }
+    if t2.kind == TokenKind.KwFails {
+        if has_auth || has_fails {
+            return true
+        }
+        if t0.line > prev_end_line && t0.col == 1u32 && t2.line == t0.line {
+            return true
+        }
+    }
+    false
+}
+
+fn parse_remote_status_clause(mut p: Parser) -> (SliceRange, NodeSpan) fails { SyntaxDiag } {
+    let kw: Token = p_expect_ctx(mut p, "status")?
+    let open: Token = p_expect(mut p, TokenKind.LBrace, "'{'")?
+    let entries: Vec<RemoteStatusEntry> = Vec.new()
+    let seen_ok: bool = false
+    let has_tc: bool = false
+    let first_sp: NodeSpan = NodeSpan.from_tok(open)
+    let last_sp: NodeSpan = first_sp
+    while !p_check(p, TokenKind.RBrace, 0i64) && !p_is_end(p) {
+        has_tc = false
+        let is_ok: bool = false
+        let error_path: u32 = NO_ID
+        let key_sp: NodeSpan = NodeSpan.from_tok(p_peek(p, 0i64))
+        if p_is_ctx(p, "ok", 0i64) {
+            let ok_tok: Token = p_advance(mut p)
+            if seen_ok {
+                fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'ok' entry in 'status' clause", ok_tok)
+            }
+            seen_ok = true
+            is_ok = true
+            key_sp = NodeSpan.from_tok(ok_tok)
+        } else if p_check(p, TokenKind.UpperIdent, 0i64) {
+            error_path = p_parse_upper_path(mut p)?
+            key_sp = p.ast.paths[error_path.to_u64()].span
+        } else {
+            fail p_err_hint(
+                SyntaxCode.ExpectedToken,
+                "Expected 'ok' or error path in 'status' clause",
+                p_peek(p, 0i64),
+                "Status entries map `ok` or an uppercase error/variant path to an HTTP status code, e.g. `ok: 201, NotFound: 404,`.",
+            )
+        }
+        let _ = p_expect(mut p, TokenKind.Colon, "':'")?
+        let code_tok: Token = p_expect(mut p, TokenKind.IntLit, "HTTP status code integer literal")?
+        let raw_code: str = p_text(p, code_tok).to_owned()
+        let code: u32 = parse_http_status_code(raw_code, code_tok)?
+        let esp: NodeSpan = NodeSpan.merge(key_sp, NodeSpan.from_tok(code_tok))
+        if entries.len() == 0u64 { first_sp = esp }
+        last_sp = esp
+        entries.push(RemoteStatusEntry { is_ok, error_path, code, raw_code, span: esp })
+        if p_match(mut p, TokenKind.Comma) {
+            has_tc = true
+        } else {
+            break
+        }
+    }
+    let close: Token = p_expect(mut p, TokenKind.RBrace, "'}'")?
+    p_check_trailing_comma(mut p, "remote status map", open, close, entries.len(), first_sp, last_sp, has_tc, false)?
+    let start: u32 = p.ast.remote_status_entries.len().to_u32()
+    let len: u32 = entries.len().to_u32()
+    for se in move entries {
+        p.ast.remote_status_entries.push(se)
+    }
+    (SliceRange { start, len }, NodeSpan.merge(NodeSpan.from_tok(kw), NodeSpan.from_tok(close)))
+}
+
 fn parse_fn_decl(
     mut p: Parser,
     attrs: SliceRange,
@@ -903,6 +1035,21 @@ fn parse_fn_decl(
     let ens_ids: Vec<u32> = Vec.new()
     let decreases: u32 = NO_ID
     let unspec_ids: Vec<u32> = Vec.new()
+    let empty_sp: NodeSpan = NodeSpan { start: 0u32, end: 0u32, line: 1u32, col: 1u32, end_line: 1u32, end_col: 1u32 }
+    let has_http: bool = false
+    let http_method: HttpMethod = HttpMethod.Get
+    let http_path: str = ""
+    let http_span: NodeSpan = empty_sp
+    let has_auth: bool = false
+    let auth_is_public: bool = false
+    let auth_policy: u32 = NO_ID
+    let auth_span: NodeSpan = empty_sp
+    let has_status: bool = false
+    let status_entries: SliceRange = SliceRange.empty()
+    let status_span: NodeSpan = empty_sp
+    let has_idempotent: bool = false
+    let idempotent: bool = false
+    let idempotent_span: NodeSpan = empty_sp
 
     loop {
         if p_check(p, TokenKind.KwFails, 0i64) {
@@ -942,9 +1089,109 @@ fn parse_fn_decl(
             let fid: u32 = p_expect_ident(mut p, "unspecified field name")?
             unspec_ids.push(fid)
             end_sp = p.ast.idents[fid.to_u64()].span
+        } else if modifier == FnModifier.Remote && p_is_ctx(p, "http", 0i64) {
+            let http_kw: Token = p_peek(p, 0i64)
+            if has_http {
+                fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate `http` clause in remote function signature", http_kw)
+            }
+            let _ = p_advance(mut p)
+            let m_tok: Token = p_peek(p, 0i64)
+            http_method = parse_http_method(p, m_tok)?
+            let _ = p_advance(mut p)
+            let path_tok: Token = p_expect(mut p, TokenKind.StringLit, "HTTP route path string literal")?
+            http_path = p.ts.strings[path_tok.aux.to_u64()].clone()
+            http_span = NodeSpan.merge(NodeSpan.from_tok(http_kw), NodeSpan.from_tok(path_tok))
+            has_http = true
+            end_sp = http_span
+        } else if modifier == FnModifier.Remote && p_is_ctx(p, "auth", 0i64) {
+            if is_next_top_level_auth_decl(p, end_sp.end_line, has_auth, has_fails) {
+                break
+            }
+            let auth_kw: Token = p_peek(p, 0i64)
+            if has_auth {
+                fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate `auth` clause in remote function signature", auth_kw)
+            }
+            let _ = p_advance(mut p)
+            if p_is_ctx(p, "public", 0i64) {
+                let pub_t: Token = p_advance(mut p)
+                auth_is_public = true
+                auth_policy = NO_ID
+                auth_span = NodeSpan.merge(NodeSpan.from_tok(auth_kw), NodeSpan.from_tok(pub_t))
+            } else if p_check(p, TokenKind.UpperIdent, 0i64) {
+                let pid: u32 = p_parse_upper_path(mut p)?
+                auth_is_public = false
+                auth_policy = pid
+                auth_span = NodeSpan.merge(NodeSpan.from_tok(auth_kw), p.ast.paths[pid.to_u64()].span)
+            } else {
+                fail p_err_hint(
+                    SyntaxCode.ExpectedToken,
+                    "Expected 'public' or auth policy name after 'auth'",
+                    p_peek(p, 0i64),
+                    "Use `auth public` or an uppercase auth policy path such as `auth Facilitator`.",
+                )
+            }
+            has_auth = true
+            end_sp = auth_span
+        } else if modifier == FnModifier.Remote && p_is_ctx(p, "status", 0i64) {
+            let st_kw: Token = p_peek(p, 0i64)
+            if has_status {
+                fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate `status` clause in remote function signature", st_kw)
+            }
+            let (sr, ssp) = parse_remote_status_clause(mut p)?
+            has_status = true
+            status_entries = sr
+            status_span = ssp
+            end_sp = ssp
+        } else if modifier == FnModifier.Remote && p_is_ctx(p, "idempotent", 0i64) {
+            let id_kw: Token = p_peek(p, 0i64)
+            if has_idempotent {
+                fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate `idempotent` clause in remote function signature", id_kw)
+            }
+            let _ = p_advance(mut p)
+            let val_tok: Token = p_peek(p, 0i64)
+            if val_tok.kind == TokenKind.KwTrue {
+                let _ = p_advance(mut p)
+                idempotent = true
+            } else if val_tok.kind == TokenKind.KwFalse {
+                let _ = p_advance(mut p)
+                idempotent = false
+            } else {
+                fail p_err_hint(
+                    SyntaxCode.ExpectedToken,
+                    "Expected 'true' or 'false' after 'idempotent'",
+                    val_tok,
+                    "Write `idempotent true` or `idempotent false`.",
+                )
+            }
+            has_idempotent = true
+            idempotent_span = NodeSpan.merge(NodeSpan.from_tok(id_kw), NodeSpan.from_tok(val_tok))
+            end_sp = idempotent_span
         } else {
             break
         }
+    }
+
+    let remote_meta: u32 = if has_http || has_auth || has_status || has_idempotent {
+        let rm_id: u32 = p.ast.remote_metas.len().to_u32()
+        p.ast.remote_metas.push(RemoteFnMeta {
+            has_http,
+            http_method,
+            http_path,
+            http_span,
+            has_auth,
+            auth_is_public,
+            auth_policy,
+            auth_span,
+            has_status,
+            status_entries,
+            status_span,
+            has_idempotent,
+            idempotent,
+            idempotent_span,
+        })
+        rm_id
+    } else {
+        NO_ID
     }
 
     let body: u32 = NO_ID
@@ -964,6 +1211,7 @@ fn parse_fn_decl(
         ens_clauses: p_push_id_slice(mut p, ens_ids),
         decreases,
         unspecified: p_push_id_slice(mut p, unspec_ids),
+        remote_meta,
         body,
         span: NodeSpan.merge(start_sp, end_sp),
     })
@@ -1410,6 +1658,49 @@ fn parse_top_decl(mut p: Parser) -> TopDecl fails { SyntaxDiag } {
             has_fails, fails_set, fails_clause: fails_sr,
             body,
             span: NodeSpan.merge(start_sp, end_sp),
+        })
+    }
+
+    // Phase 6E v3.4 §C contextual `auth PolicyName [-> PrincipalType] fails ErrorPath | { E1, E2 }`
+    if p_is_ctx(p, "auth", 0i64) {
+        let _ = p_advance(mut p)
+        let name: u32 = p_expect_upper(mut p, "auth policy name")?
+        let principal_type: u32 = NO_ID
+        if p_match(mut p, TokenKind.Arrow) {
+            principal_type = p_parse_type(mut p)?
+        }
+        let fails_tok: Token = p_peek(p, 0i64)
+        let (fails_set, fails_sr, fsp) = p_parse_fails_clause(mut p)?
+        if fails_sr.len == 0u32 {
+            fail p_err_hint(
+                SyntaxCode.ExpectedToken,
+                "Auth policy 'fails' clause must specify at least one error type",
+                fails_tok,
+                "Write e.g. `pub auth Facilitator fails Unauthorized`.",
+            )
+        }
+        let fi: u32 = 0u32
+        while fi < fails_sr.len {
+            let pid: u32 = p.ast.id_pool[(fails_sr.start + fi).to_u64()]
+            let (rinfo, _) = Ast.path_row_info(p.ast, pid)
+            if rinfo.is_row {
+                let psp: NodeSpan = p.ast.paths[pid.to_u64()].span
+                fail p_err_span(
+                    SyntaxCode.UnexpectedToken,
+                    "Failure row variables are not allowed in 'auth' policy declarations",
+                    psp,
+                )
+            }
+            fi = fi + 1u32
+        }
+        return TopDecl.Auth(AuthDecl {
+            attrs,
+            is_pub,
+            name,
+            principal_type,
+            fails_set,
+            fails: fails_sr,
+            span: NodeSpan.merge(start_sp, fsp),
         })
     }
 
