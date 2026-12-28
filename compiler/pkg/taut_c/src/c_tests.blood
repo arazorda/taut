@@ -150,16 +150,17 @@ test "c_emit_c167_spec_i128_add_sub_to_i53_and_rec_struct_inv" {
     assert res.ok
     assert res.out_c.contains("taut_i128")
 
-    let rec_s: str = "module RecInv\nlevel L1\nrealm shared\nimport Core.Array\npub struct Node { kids: Array(Node) }\n  invariant Array.len(self.kids) >= 0\npub export fn f(n: Node) -> Int = 0\n"
+    let rec_s: str = "module RecInv\nlevel L1\nrealm shared\nimport Core.Array\npub struct Node { kids: Array(Node) }\n  invariant Array.len(self.kids) >= 0\npub export fn f(n: Node) -> Int = Array.len(n.kids)\n"
     let pr: Vec<str> = Vec.new()
     let sr: Vec<str> = Vec.new()
     pr.push("src/RecInv.tt")
     sr.push(rec_s)
     let (tc_r, asts_r, _mr) = taut_typecheck.check_files_reuse_asts(pr, sr)
     let res_r = emit_project_c(asts_r.view_of(), mut tc_r.env, taut_verify.ProvedErasureSet.empty(), false, false, false)
-    assert !res_r.ok
-    assert res_r.diagnostics.len() > 0u64
-    assert res_r.diagnostics[0u64].code == "UnsupportedTargetFeature"
+    assert res_r.ok
+    assert res_r.out_h.contains("_s*")
+    assert res_r.out_c.contains("taut_box_free(")
+    assert res_r.out_c.contains("StructInvariant")
 }
 
 test "c_emit_rejects_js_only_targets_fail_closed" {
@@ -185,16 +186,22 @@ test "c_emit_rejects_js_only_targets_fail_closed" {
     assert res_f.diagnostics.len() > 0u64
     assert res_f.diagnostics[0u64].code == "UnsupportedTargetFeature"
 
-    let rec_src: str = "module BadRec\nlevel L1\nrealm shared\npub type Tree = | Leaf(Int) | Node(Array(Tree))\npub export fn f(t: Tree) -> Int = 0\n"
+    let rec_src: str = "module GoodRec\nlevel L1\nrealm shared\npub type Tree = | Leaf(Int) | Node(Array(Tree))\npub export fn f(t: Tree) -> Int = match t { Leaf(n) => n, Node(_) => 0 }\n"
     let pr: Vec<str> = Vec.new()
     let sr: Vec<str> = Vec.new()
-    pr.push("src/BadRec.tt")
+    pr.push("src/GoodRec.tt")
     sr.push(rec_src)
     let (tc_r, asts_r, _mr) = taut_typecheck.check_files_reuse_asts(pr, sr)
-    let res_r = emit_project_c(asts_r.view_of(), mut tc_r.env, taut_verify.ProvedErasureSet.empty(), false, false, false)
-    assert !res_r.ok
-    assert res_r.diagnostics.len() > 0u64
-    assert res_r.diagnostics[0u64].code == "UnsupportedTargetFeature"
+    assert tc_r.env.diagnostics.len() == 0u64
+    let etys_r: Vec<Vec<taut_typecheck.TypeId>> = Vec.new()
+    let r_etys_r: Vec<taut_typecheck.TypeId> = Vec.new()
+    let ei_r: u64 = 0u64
+    while ei_r < tc_r.reports[0u64].expr_types.len() { r_etys_r.push(tc_r.reports[0u64].expr_types[ei_r]); ei_r = ei_r + 1u64 }
+    etys_r.push(move r_etys_r)
+    let res_r = emit_project_c_with_types(asts_r.view_of(), mut tc_r.env, etys_r.view_of(), taut_verify.ProvedErasureSet.empty(), false, false, false)
+    assert res_r.ok
+    assert res_r.out_h.contains("_s*")
+    assert res_r.out_c.contains("taut_box_free(")
 
     let bi_src: str = "module BadBig\nlevel L1\nrealm shared\npub export fn f(x: BigInt) -> BigInt = x\n"
     let pb: Vec<str> = Vec.new()
@@ -217,4 +224,59 @@ test "c_emit_rejects_js_only_targets_fail_closed" {
     assert !res_s.ok
     assert res_s.diagnostics.len() > 0u64
     assert res_s.diagnostics[0u64].code == "UnsupportedTargetFeature"
+}
+
+test "c_emit_phase6b_generics_recursive_rc_iterative_drop_and_array_set" {
+    let src: str = r##"module GenRec
+level L1
+realm shared
+import Core.Array
+
+pub struct Pair(a, b) { first: a, second: b }
+pub type Opt(a) = | None | Some(a)
+pub type List(a) = | Nil | Cons { head: a, tail: List(a) }
+pub type Tree(k, v) = | Leaf | Node { key: k, val: v, left: Tree(k, v), right: Tree(k, v), size: Int }
+
+fn swap(p: Pair(a, b)) -> Pair(b, a) = Pair { first: p.second, second: p.first }
+fn t_size(t: Tree(k, v)) -> Int = match t { Leaf => 0, Node { size, .. } => size }
+fn t_ins(t: Tree(k, v), key: k, val: v) -> Tree(k, v) where k: Ord = match t {
+  Leaf => Tree.Node { key: key, val: val, left: Tree.Leaf, right: Tree.Leaf, size: 1 },
+  Node { key: nk, val: nv, left, right, size: _ } => if key < nk {
+    let nl = t_ins(t: left, key: key, val: val)
+    Tree.Node { key: nk, val: nv, left: nl, right: right, size: 1 + t_size(t: nl) + t_size(t: right) }
+  } else if key > nk {
+    let nr = t_ins(t: right, key: key, val: val)
+    Tree.Node { key: nk, val: nv, left: left, right: nr, size: 1 + t_size(t: left) + t_size(t: nr) }
+  } else {
+    Tree.Node { key: key, val: val, left: left, right: right, size: 1 + t_size(t: left) + t_size(t: right) }
+  },
+}
+
+pub export fn use_pair(p: Pair(Int, Text)) -> Pair(Text, Int) = swap(p: p)
+pub export fn use_opt(x: Opt(Opt(Int))) -> Int = match x { None => 0, Some(None) => 1, Some(Some(n)) => n }
+pub export fn use_list(xs: List(Int)) -> Int = match xs { Nil => 0, Cons { head, tail } => head + use_list(xs: tail) }
+pub export fn use_tree(k: Int, v: Text) -> Int = t_size(t: t_ins(t: Tree.Leaf, key: k, val: v))
+pub export fn use_arr_set(xs: Array(Int), i: Int, v: Int) -> Array(Int) = Array.set(xs, i, value: v)
+"##
+    let paths: Vec<str> = Vec.new()
+    let srcs: Vec<str> = Vec.new()
+    paths.push("src/GenRec.tt")
+    srcs.push(src)
+    let (tc_res, asts, _map) = taut_typecheck.check_files_reuse_asts(paths, srcs)
+    assert tc_res.env.diagnostics.len() == 0u64
+    let etys: Vec<Vec<taut_typecheck.TypeId>> = Vec.new()
+    let r_etys: Vec<taut_typecheck.TypeId> = Vec.new()
+    let ei: u64 = 0u64
+    while ei < tc_res.reports[0u64].expr_types.len() {
+        r_etys.push(tc_res.reports[0u64].expr_types[ei])
+        ei = ei + 1u64
+    }
+    etys.push(move r_etys)
+    let res = emit_project_c_with_types(asts.view_of(), mut tc_res.env, etys.view_of(), taut_verify.ProvedErasureSet.empty(), true, false, false)
+    assert res.ok
+    assert res.out_h.contains("_g0")
+    assert res.out_c.contains("_taut_nv_")
+    assert res.out_c.contains("_sbuf[64]")
+    assert res.out_c.contains("taut_arr_set_owned(")
+    assert res.out_c.contains("_m0(")
 }

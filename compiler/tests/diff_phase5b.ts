@@ -750,11 +750,9 @@ function runSuite(): void {
 
     // §7f. Fail-closed UnsupportedTargetFeature (no SIGSEGV, no invalid C)
     const fcCases = [
-      { name: "rec_adt", src: `module FcRec\nlevel L1\nrealm shared\npub type T = | Leaf(Int) | Node(Array(T))\npub export fn f(t: T) -> Int = 0\n` },
       { name: "bigint", src: `module FcBig\nlevel L1\nrealm shared\npub export fn f(x: BigInt) -> BigInt = x\n` },
       { name: "decbig", src: `module FcDecB\nlevel L1\nrealm shared\npub export fn f(x: DecimalBig(2)) -> DecimalBig(2) = x\n` },
       { name: "secret", src: `module FcSec\nlevel L1\nrealm shared\npub export fn f(x: Secret(Text)) -> Int = 0\n` },
-      { name: "gen_adt", src: `module FcGen\nlevel L1\nrealm shared\npub type Wrap(a) = | W(a)\npub export fn f(x: Wrap(Int)) -> Int = 0\n` },
     ];
     for (const fc of fcCases) {
       const fd = join(tmp, `fc_${fc.name}`);
@@ -762,6 +760,23 @@ function runSuite(): void {
       writeProjFile(fd, `src/${modName}.tt`, fc.src);
       const r = runBin(BIN, ["build", "--c", fd, "--out", join(tmp, `fc_${fc.name}_out`), "--json"]);
       check(r.status !== 0 && r.signal === null && r.stdout.includes("UnsupportedTargetFeature"), `§7f ${fc.name} must fail-closed (no signal): status=${r.status} sig=${r.signal} out=${r.stdout}`);
+    }
+    // Phase 6B-c99: Generic ADTs and recursive ADTs now compile natively under C99 + Perceus RC!
+    const liftedCases = [
+      { name: "rec_adt", fn: "FcRec.f", args: '[{"tag":"Node","values":[[{"tag":"Leaf","values":[42]}]]}]', expect: 0, src: `module FcRec\nlevel L1\nrealm shared\npub type T = | Leaf(Int) | Node(Array(T))\npub export fn f(t: T) -> Int = 0\n` },
+      { name: "gen_adt", fn: "FcGen.f", args: '[{"tag":"W","values":[7]}]', expect: 7, src: `module FcGen\nlevel L1\nrealm shared\npub type Wrap(a) = | W(a)\npub export fn f(x: Wrap(Int)) -> Int = match x { W(n) => n }\n` },
+    ];
+    for (const lc of liftedCases) {
+      const ld = join(tmp, `lifted_${lc.name}`);
+      const modName = /^module\s+(\S+)/m.exec(lc.src)![1]!;
+      writeProjFile(ld, `src/${modName}.tt`, lc.src);
+      const lOut = join(tmp, `lifted_${lc.name}_out`);
+      const r = runBin(BIN, ["build", "--native", ld, "--out", lOut, "--json"]);
+      check(r.status === 0 && r.signal === null, `§7f lifted ${lc.name} must compile natively: status=${r.status} out=${r.stdout} err=${r.stderr}`);
+      const bins = compileSan(lOut, `lifted_${lc.name}`);
+      const res = runNativeJson(bins.san, lc.fn, lc.args);
+      check(res.exit === 0 && res.out?.ok === true && res.out.value === lc.expect, `§7f lifted ${lc.name} runtime mismatch: ${res.rawOut} ${res.stderr}`);
+      assertNoLeak(res, `§7f lifted ${lc.name}`);
     }
     const mmLetDir = join(tmp, "fc_mm_let");
     writeProjFile(mmLetDir, "src/L/A.tt", `module L.A\nlevel L1\nrealm shared\npub let base_step: Int = 3\n`);
@@ -958,11 +973,16 @@ function runSuite(): void {
     check(runNativeJson(c166Bins.san, "C166.dec_order", '["10.00", true]').out?.error?.kind === "C166.E1.E1", "§7h dec_order fail when no overflow");
     check(runNativeJson(c166Bins.san, "C166.mangle_uniq", "[5]").out?.value === 111, "§7h mangle_uniq A.B_C vs A_B.C");
 
-    // Order-independent recursive ADT fail-closed check (constructor evaluated before Array(T))
+    // Phase 6B-c99: Order-independent recursive ADT construction + Perceus RC drop (constructor evaluated before Array(T))
     const recOrdDir = join(tmp, "fc_rec_ord");
-    writeProjFile(recOrdDir, "src/FcRecOrd.tt", `module FcRecOrd\nlevel L1\nrealm shared\npub type T = | L(Int) | N(Array(T))\npub export fn f(a: Int) -> Int = {\n  let _ = T.N([T.L(a), T.L(2)])\n  0\n}\n`);
-    const rRecOrd = runBin(BIN, ["build", "--c", recOrdDir, "--out", join(tmp, "fc_rec_ord_out"), "--json"]);
-    check(rRecOrd.status !== 0 && rRecOrd.signal === null && rRecOrd.stdout.includes("UnsupportedTargetFeature"), `§7h rec_ord must fail-closed: ${rRecOrd.stdout}`);
+    writeProjFile(recOrdDir, "src/FcRecOrd.tt", `module FcRecOrd\nlevel L1\nrealm shared\npub type T = | L(Int) | N(Array(T))\npub export fn f(a: Int) -> Int = {\n  let _ = T.N([T.L(a), T.L(2)])\n  a\n}\n`);
+    const recOrdOut = join(tmp, "fc_rec_ord_out");
+    const rRecOrd = runBin(BIN, ["build", "--native", recOrdDir, "--out", recOrdOut, "--json"]);
+    check(rRecOrd.status === 0 && rRecOrd.signal === null, `§7h rec_ord must compile natively: ${rRecOrd.stdout} ${rRecOrd.stderr}`);
+    const recOrdBins = compileSan(recOrdOut, "rec_ord");
+    const recOrdRun = runNativeJson(recOrdBins.san, "FcRecOrd.f", "[9]");
+    check(recOrdRun.exit === 0 && recOrdRun.out?.ok === true && recOrdRun.out.value === 9, `§7h rec_ord runtime mismatch: ${recOrdRun.rawOut} ${recOrdRun.stderr}`);
+    assertNoLeak(recOrdRun, "§7h rec_ord");
 
     // §7i. Non-RC struct/tuple equality in `requires` + injective module/symbol mangling
     const specEqDir = join(tmp, "c166_speceq");
@@ -1110,11 +1130,16 @@ function runSuite(): void {
     check(runNativeJson(c167Bins.w2, "C167.dec_neg_inv", '[{"a":"0.00","b":"0.00"}]').stderr.includes("StructInvariant"), "§7j dec_neg_inv 0 trap");
     check(runNativeJson(c167Bins.san, "C167.wildcard_werror", "[10]").out?.value === 13, "§7j wildcard_werror");
 
-    // Recursive struct with invariant must fail closed
+    // Phase 6B-c99: Recursive struct with invariant compiles natively & checks invariant cleanly
     const recStructInvDir = join(tmp, "fc_rec_struct_inv");
-    writeProjFile(recStructInvDir, "src/RecStructInv.tt", `module RecStructInv\nlevel L1\nrealm shared\nimport Core.Array\npub struct Node { kids: Array(Node) }\n  invariant Array.len(self.kids) >= 0\npub export fn f(n: Node) -> Int = 0\n`);
-    const rRecStInv = runBin(BIN, ["build", "--c", recStructInvDir, "--out", join(tmp, "fc_rec_struct_inv_out"), "--json"]);
-    check(rRecStInv.status !== 0 && rRecStInv.signal === null && rRecStInv.stdout.includes("UnsupportedTargetFeature"), `§7j rec_struct_inv must fail-closed: ${rRecStInv.stdout}`);
+    writeProjFile(recStructInvDir, "src/RecStructInv.tt", `module RecStructInv\nlevel L1\nrealm shared\nimport Core.Array\npub struct Node { kids: Array(Node) }\n  invariant Array.len(self.kids) >= 0\npub export fn f(n: Node) -> Int = Array.len(n.kids)\n`);
+    const recStructInvOut = join(tmp, "fc_rec_struct_inv_out");
+    const rRecStInv = runBin(BIN, ["build", "--native", recStructInvDir, "--out", recStructInvOut, "--json"]);
+    check(rRecStInv.status === 0 && rRecStInv.signal === null, `§7j rec_struct_inv must compile natively: ${rRecStInv.stdout} ${rRecStInv.stderr}`);
+    const recStBins = compileSan(recStructInvOut, "rec_struct_inv");
+    const recStRun = runNativeJson(recStBins.san, "RecStructInv.f", '[{"kids":[{"kids":[]},{"kids":[]}]}]');
+    check(recStRun.exit === 0 && recStRun.out?.ok === true && recStRun.out.value === 2, `§7j rec_struct_inv runtime mismatch: ${recStRun.rawOut} ${recStRun.stderr}`);
+    assertNoLeak(recStRun, "§7j rec_struct_inv");
 
     // §7k. Commit 168 regressions: taut_i128_to_i64 lossless 2^53 + all in_spec i64 boundary guards
     //      (let domain/opaque, Domain.from_int, index, Array.push/map/fold, fused map|>all),

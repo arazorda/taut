@@ -1,7 +1,8 @@
 namespace taut_c
 
-// Compact C99 type lowering, canonical Taut-type-keyed helpers, static string
-// literal interning, cycle-guarded fail-closed validation, and Perceus RC helpers.
+// Compact C99 type lowering, generic struct/ADT monomorphization,
+// recursive Perceus RC heap-boxing with iterative drop & iterative equality,
+// canonical Taut-type-keyed helpers, and static string literal interning.
 
 @inline(never)
 pub fn sb_to_str(move b: std.bytes.Bytes) -> str {
@@ -125,15 +126,196 @@ pub fn arr_elem_deref(ec: view str, arr_expr: view str, idx_expr: view str) -> s
     sb_to_str(move o)
 }
 
+// ============================================================================
+// Generic Type Parameter Substitution & Instantiation
+// ============================================================================
+
 @inline(never)
-pub fn unwrap_scalar_ty(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> taut_typecheck.TypeId {
+pub fn ty_has_type_var_rec(pool: taut_typecheck.TypePool, ty: taut_typecheck.TypeId, depth: u32) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE || depth > 24u32 { return false }
+    match pool.kind(ty) {
+        taut_typecheck.TypeKind.TypeVar { .. } => true,
+        taut_typecheck.TypeKind.Array { elem } => ty_has_type_var_rec(pool, elem, depth + 1u32),
+        taut_typecheck.TypeKind.Secret { inner } => ty_has_type_var_rec(pool, inner, depth + 1u32),
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len { if ty_has_type_var_rec(pool, pool.id_at(elems, i), depth + 1u32) { return true }; i = i + 1u32 }
+            false
+        }
+        taut_typecheck.TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len { if ty_has_type_var_rec(pool, pool.fields[(fields.start + i).to_u64()].ty, depth + 1u32) { return true }; i = i + 1u32 }
+            false
+        }
+        taut_typecheck.TypeKind.Struct { args, .. } => {
+            let i: u32 = 0u32
+            while i < args.len { if ty_has_type_var_rec(pool, pool.id_at(args, i), depth + 1u32) { return true }; i = i + 1u32 }
+            false
+        }
+        taut_typecheck.TypeKind.Adt { args, .. } => {
+            let i: u32 = 0u32
+            while i < args.len { if ty_has_type_var_rec(pool, pool.id_at(args, i), depth + 1u32) { return true }; i = i + 1u32 }
+            false
+        }
+        taut_typecheck.TypeKind.Opaque { args, .. } => {
+            let i: u32 = 0u32
+            while i < args.len { if ty_has_type_var_rec(pool, pool.id_at(args, i), depth + 1u32) { return true }; i = i + 1u32 }
+            false
+        }
+        taut_typecheck.TypeKind.Fn { params, ret, .. } => {
+            let i: u32 = 0u32
+            while i < params.len { if ty_has_type_var_rec(pool, pool.id_at(params, i), depth + 1u32) { return true }; i = i + 1u32 }
+            ty_has_type_var_rec(pool, ret, depth + 1u32)
+        }
+        _ => false,
+    }
+}
+
+pub fn ty_has_type_var(pool: taut_typecheck.TypePool, ty: taut_typecheck.TypeId) -> bool {
+    ty_has_type_var_rec(pool, ty, 0u32)
+}
+
+@inline(never)
+pub fn make_nominal_subst(
+    param_map: std.Map<u32, Vec<u32>>,
+    def_raw: u32,
+    args: taut_typecheck.TyRange,
+    pool: taut_typecheck.TypePool,
+) -> taut_typecheck.SubstMap {
+    let subst: taut_typecheck.SubstMap = taut_typecheck.SubstMap.new()
+    if args.len == 0u32 { return subst }
+    match param_map.get_view(def_raw) {
+        .Some(pids) => {
+            let i: u32 = 0u32
+            while i < args.len && i.to_u64() < pids.len() {
+                subst.set(pids[i.to_u64()], pool.id_at(args, i))
+                i = i + 1u32
+            }
+        }
+        .None => {},
+    }
+    subst
+}
+
+@inline(never)
+pub fn inst_opaque_base(
+    mut env: taut_typecheck.TypeEnv,
+    def: taut_typecheck.DefId,
+    args: taut_typecheck.TyRange,
+) -> taut_typecheck.TypeId {
+    match env.opaque_by_def.get_view(def.raw) {
+        .Some(idx) => {
+            let oi: u64 = idx.to_owned().to_u64()
+            let base: taut_typecheck.TypeId = env.opaques[oi].base_ty
+            if args.len == 0u32 { return base }
+            let subst = make_nominal_subst(env.payloads.opaque_param_ids, def.raw, args, env.pool)
+            taut_typecheck.substitute_ty(mut env.pool, base, subst)
+        }
+        .None => taut_typecheck.TY_INT,
+    }
+}
+
+@inline(never)
+pub fn inst_struct_fields(
+    mut env: taut_typecheck.TypeEnv,
+    def: taut_typecheck.DefId,
+    args: taut_typecheck.TyRange,
+) -> (Vec<str>, Vec<taut_typecheck.TypeId>) {
+    let fnames: Vec<str> = Vec.new()
+    let ftys: Vec<taut_typecheck.TypeId> = Vec.new()
+    let si_opt: Option<u32> = match env.struct_by_def.get_view(def.raw) { .Some(v) => .Some(v.to_owned()), .None => .None }
+    match si_opt {
+        .Some(si_u) => {
+            let si: u64 = si_u.to_u64()
+            let subst = make_nominal_subst(env.payloads.struct_param_ids, def.raw, args, env.pool)
+            let has_s: bool = subst.map.len() > 0u64
+            let n: u64 = env.structs[si].field_names.len()
+            let i: u64 = 0u64
+            while i < n {
+                fnames.push(env.structs[si].field_names[i].clone())
+                let raw_t: taut_typecheck.TypeId = env.structs[si].field_types[i]
+                let inst_t: taut_typecheck.TypeId = if has_s { taut_typecheck.substitute_ty(mut env.pool, raw_t, subst) } else { raw_t }
+                ftys.push(inst_t)
+                i = i + 1u64
+            }
+        }
+        .None => {},
+    }
+    (fnames, ftys)
+}
+
+@inline(never)
+pub fn inst_adt_variants(
+    mut env: taut_typecheck.TypeEnv,
+    def: taut_typecheck.DefId,
+    args: taut_typecheck.TyRange,
+) -> Vec<taut_typecheck.VariantInfo> {
+    let out: Vec<taut_typecheck.VariantInfo> = Vec.new()
+    if def.raw == env.outcome_def.raw && args.len == 2u32 {
+        let ok_t: taut_typecheck.TypeId = env.pool.id_at(args, 0u32)
+        let err_t: taut_typecheck.TypeId = env.pool.id_at(args, 1u32)
+        let v0_t: Vec<taut_typecheck.TypeId> = Vec.new(); v0_t.push(ok_t)
+        let v1_t: Vec<taut_typecheck.TypeId> = Vec.new(); v1_t.push(err_t)
+        out.push(taut_typecheck.VariantInfo { name: "Ok", is_tuple: true, is_record: false, tuple_types: v0_t, field_names: Vec.new(), field_types: Vec.new() })
+        out.push(taut_typecheck.VariantInfo { name: "Fail", is_tuple: true, is_record: false, tuple_types: v1_t, field_names: Vec.new(), field_types: Vec.new() })
+        return out
+    }
+    let ai_opt: Option<u32> = match env.adt_by_def.get_view(def.raw) { .Some(v) => .Some(v.to_owned()), .None => .None }
+    match ai_opt {
+        .Some(ai_u) => {
+            let ai: u64 = ai_u.to_u64()
+            let subst = make_nominal_subst(env.payloads.adt_param_ids, def.raw, args, env.pool)
+            let has_s: bool = subst.map.len() > 0u64
+            let vn: u64 = env.adts[ai].variants.len()
+            let vi: u64 = 0u64
+            while vi < vn {
+                let vname: str = env.adts[ai].variants[vi].name.clone()
+                let is_t: bool = env.adts[ai].variants[vi].is_tuple
+                let is_r: bool = env.adts[ai].variants[vi].is_record
+                let tt_len: u64 = env.adts[ai].variants[vi].tuple_types.len()
+                let tts: Vec<taut_typecheck.TypeId> = Vec.with_capacity(tt_len)
+                let ti: u64 = 0u64
+                while ti < tt_len {
+                    let rt: taut_typecheck.TypeId = env.adts[ai].variants[vi].tuple_types[ti]
+                    tts.push(if has_s { taut_typecheck.substitute_ty(mut env.pool, rt, subst) } else { rt })
+                    ti = ti + 1u64
+                }
+                let fn_len: u64 = env.adts[ai].variants[vi].field_names.len()
+                let fns: Vec<str> = Vec.with_capacity(fn_len)
+                let fts: Vec<taut_typecheck.TypeId> = Vec.with_capacity(fn_len)
+                let fi: u64 = 0u64
+                while fi < fn_len {
+                    fns.push(env.adts[ai].variants[vi].field_names[fi].clone())
+                    let rf: taut_typecheck.TypeId = env.adts[ai].variants[vi].field_types[fi]
+                    fts.push(if has_s { taut_typecheck.substitute_ty(mut env.pool, rf, subst) } else { rf })
+                    fi = fi + 1u64
+                }
+                out.push(taut_typecheck.VariantInfo {
+                    name: vname, is_tuple: is_t, is_record: is_r, tuple_types: tts, field_names: fns, field_types: fts,
+                })
+                vi = vi + 1u64
+            }
+        }
+        .None => {},
+    }
+    out
+}
+
+@inline(never)
+pub fn unwrap_scalar_ty(mut env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> taut_typecheck.TypeId {
     let cur: taut_typecheck.TypeId = ty; let guard: u32 = 0u32
     while guard < 16u32 {
         match env.pool.kind(cur) {
             taut_typecheck.TypeKind.Domain { def, .. } => match env.domain_by_def.get_view(def.raw) {
                 .Some(i) => { cur = env.domains[i.to_owned().to_u64()].base_ty }, .None => return cur },
-            taut_typecheck.TypeKind.Opaque { def, .. } => match env.opaque_by_def.get_view(def.raw) {
-                .Some(i) => { let op: view taut_typecheck.OpaqueInfo = env.opaques[i.to_owned().to_u64()]; if op.is_foreign { return cur }; cur = op.base_ty }, .None => return cur },
+            taut_typecheck.TypeKind.Opaque { def, args } => match env.opaque_by_def.get_view(def.raw) {
+                .Some(i) => {
+                    let oi: u64 = i.to_owned().to_u64()
+                    if env.opaques[oi].is_foreign { return cur }
+                    cur = if args.len > 0u32 { inst_opaque_base(mut env, def, args) } else { env.opaques[oi].base_ty }
+                }
+                .None => return cur,
+            },
             _ => return cur,
         }
         guard = guard + 1u32
@@ -142,25 +324,36 @@ pub fn unwrap_scalar_ty(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) 
 }
 
 @inline(never)
-pub fn decimal53_scale_of(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> u32 {
-    match env.pool.kind(unwrap_scalar_ty(env, ty)) { taut_typecheck.TypeKind.Decimal53 { scale } => scale.to_u32(), _ => 0u32 }
+pub fn decimal53_scale_of(mut env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> u32 {
+    match env.pool.kind(unwrap_scalar_ty(mut env, ty)) { taut_typecheck.TypeKind.Decimal53 { scale } => scale.to_u32(), _ => 0u32 }
 }
-pub fn is_decimal53_ty(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool { decimal53_scale_of(env, ty) > 0u32 }
+pub fn is_decimal53_ty(mut env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool { decimal53_scale_of(mut env, ty) > 0u32 }
 @inline(never)
-pub fn is_int32_ty(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool { env.pool.kind(unwrap_scalar_ty(env, ty)) is taut_typecheck.TypeKind.Int32 }
+pub fn is_int32_ty(mut env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool { env.pool.kind(unwrap_scalar_ty(mut env, ty)) is taut_typecheck.TypeKind.Int32 }
 @inline(never)
-pub fn is_wrap32_ty(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool { env.pool.kind(unwrap_scalar_ty(env, ty)) is taut_typecheck.TypeKind.WrapInt32 }
+pub fn is_wrap32_ty(mut env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool { env.pool.kind(unwrap_scalar_ty(mut env, ty)) is taut_typecheck.TypeKind.WrapInt32 }
 @inline(never)
-pub fn is_float_ty(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool {
-    match env.pool.kind(unwrap_scalar_ty(env, ty)) { taut_typecheck.TypeKind.Float64 => true, taut_typecheck.TypeKind.FiniteFloat => true, _ => false }
+pub fn is_float_ty(mut env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool {
+    match env.pool.kind(unwrap_scalar_ty(mut env, ty)) { taut_typecheck.TypeKind.Float64 => true, taut_typecheck.TypeKind.FiniteFloat => true, _ => false }
 }
 @inline(never)
-pub fn is_finite_float_ty(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool { env.pool.kind(unwrap_scalar_ty(env, ty)) is taut_typecheck.TypeKind.FiniteFloat }
-pub fn is_text_ty(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool {
-    match env.pool.kind(unwrap_scalar_ty(env, ty)) { taut_typecheck.TypeKind.Text => true, taut_typecheck.TypeKind.StaticText => true, _ => false }
+pub fn is_finite_float_ty(mut env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool { env.pool.kind(unwrap_scalar_ty(mut env, ty)) is taut_typecheck.TypeKind.FiniteFloat }
+pub fn is_text_ty(mut env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool {
+    match env.pool.kind(unwrap_scalar_ty(mut env, ty)) { taut_typecheck.TypeKind.Text => true, taut_typecheck.TypeKind.StaticText => true, _ => false }
 }
-pub fn array_elem_ty(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> taut_typecheck.TypeId {
-    match env.pool.kind(unwrap_scalar_ty(env, ty)) { taut_typecheck.TypeKind.Array { elem } => elem, _ => taut_typecheck.TY_ERROR }
+pub fn is_numeric_scalar_ty(mut env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool {
+    match env.pool.kind(unwrap_scalar_ty(mut env, ty)) {
+        taut_typecheck.TypeKind.Int => true,
+        taut_typecheck.TypeKind.Int32 => true,
+        taut_typecheck.TypeKind.WrapInt32 => true,
+        taut_typecheck.TypeKind.Decimal53 { .. } => true,
+        taut_typecheck.TypeKind.Float64 => true,
+        taut_typecheck.TypeKind.FiniteFloat => true,
+        _ => false,
+    }
+}
+pub fn array_elem_ty(mut env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> taut_typecheck.TypeId {
+    match env.pool.kind(unwrap_scalar_ty(mut env, ty)) { taut_typecheck.TypeKind.Array { elem } => elem, _ => taut_typecheck.TY_ERROR }
 }
 
 pub fn pow10_i64(s: u32) -> i64 { let p: i64 = 1i64; let i: u32 = 0u32; while i < s { p = p * 10i64; i = i + 1u32 }; p }
@@ -196,10 +389,201 @@ pub fn parse_int_i64(raw: view str) -> i64 {
     if neg { -acc } else { acc }
 }
 
-/// Canonical Taut-level type key (preserves `Domain`/`Decimal53(scale)`/`Array(T)`/`Tuple` distinctions!).
+// ============================================================================
+// Recursive Nominal Type Detection (Direct, Indirect, Mutual, Container-Wrapped)
+// ============================================================================
+
+@inline(never)
+fn def_reaches_target(
+    env: taut_typecheck.TypeEnv,
+    ty: taut_typecheck.TypeId,
+    target_def: u32,
+    mut vis_defs: std.Set<u32>,
+    depth: u32,
+) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE || depth > 48u32 { return false }
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Struct { def, args } => {
+            if def.raw == target_def { return true }
+            let ai: u32 = 0u32
+            while ai < args.len {
+                if def_reaches_target(env, env.pool.id_at(args, ai), target_def, mut vis_defs, depth + 1u32) { return true }
+                ai = ai + 1u32
+            }
+            if vis_defs.contains(def.raw) { return false }
+            vis_defs.insert(def.raw)
+            match env.struct_by_def.get_view(def.raw) {
+                .Some(idx) => {
+                    let st: view taut_typecheck.StructInfo = env.structs[idx.to_owned().to_u64()]
+                    let fi: u64 = 0u64
+                    while fi < st.field_types.len() {
+                        if def_reaches_target(env, st.field_types[fi], target_def, mut vis_defs, depth + 1u32) { return true }
+                        fi = fi + 1u64
+                    }
+                    false
+                }
+                .None => false,
+            }
+        }
+        taut_typecheck.TypeKind.Adt { def, args, .. } => {
+            if def.raw == target_def { return true }
+            let ai: u32 = 0u32
+            while ai < args.len {
+                if def_reaches_target(env, env.pool.id_at(args, ai), target_def, mut vis_defs, depth + 1u32) { return true }
+                ai = ai + 1u32
+            }
+            if vis_defs.contains(def.raw) { return false }
+            vis_defs.insert(def.raw)
+            match env.adt_by_def.get_view(def.raw) {
+                .Some(idx) => {
+                    let adt: view taut_typecheck.AdtInfo = env.adts[idx.to_owned().to_u64()]
+                    let vi: u64 = 0u64
+                    while vi < adt.variants.len() {
+                        let v: view taut_typecheck.VariantInfo = adt.variants[vi]
+                        let ti: u64 = 0u64
+                        while ti < v.tuple_types.len() {
+                            if def_reaches_target(env, v.tuple_types[ti], target_def, mut vis_defs, depth + 1u32) { return true }
+                            ti = ti + 1u64
+                        }
+                        let fi: u64 = 0u64
+                        while fi < v.field_types.len() {
+                            if def_reaches_target(env, v.field_types[fi], target_def, mut vis_defs, depth + 1u32) { return true }
+                            fi = fi + 1u64
+                        }
+                        vi = vi + 1u64
+                    }
+                    false
+                }
+                .None => false,
+            }
+        }
+        taut_typecheck.TypeKind.Array { elem } => def_reaches_target(env, elem, target_def, mut vis_defs, depth + 1u32),
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if def_reaches_target(env, env.pool.id_at(elems, i), target_def, mut vis_defs, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_typecheck.TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                if def_reaches_target(env, env.pool.fields[(fields.start + i).to_u64()].ty, target_def, mut vis_defs, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        }
+        taut_typecheck.TypeKind.Domain { def, .. } => match env.domain_by_def.get_view(def.raw) {
+            .Some(idx) => def_reaches_target(env, env.domains[idx.to_owned().to_u64()].base_ty, target_def, mut vis_defs, depth + 1u32),
+            .None => false,
+        },
+        taut_typecheck.TypeKind.Opaque { def, args } => {
+            let ai: u32 = 0u32
+            while ai < args.len {
+                if def_reaches_target(env, env.pool.id_at(args, ai), target_def, mut vis_defs, depth + 1u32) { return true }
+                ai = ai + 1u32
+            }
+            if vis_defs.contains(def.raw) { return false }
+            vis_defs.insert(def.raw)
+            match env.opaque_by_def.get_view(def.raw) {
+                .Some(idx) => def_reaches_target(env, env.opaques[idx.to_owned().to_u64()].base_ty, target_def, mut vis_defs, depth + 1u32),
+                .None => false,
+            }
+        }
+        taut_typecheck.TypeKind.Error { def } => {
+            if vis_defs.contains(def.raw) { return false }
+            vis_defs.insert(def.raw)
+            match env.error_by_def.get_view(def.raw) {
+                .Some(idx) => {
+                    let er: view taut_typecheck.ErrorInfo = env.errors[idx.to_owned().to_u64()]
+                    let vi: u64 = 0u64
+                    while vi < er.variants.len() {
+                        let v: view taut_typecheck.VariantInfo = er.variants[vi]
+                        let ti: u64 = 0u64
+                        while ti < v.tuple_types.len() { if def_reaches_target(env, v.tuple_types[ti], target_def, mut vis_defs, depth + 1u32) { return true }; ti = ti + 1u64 }
+                        let fi: u64 = 0u64
+                        while fi < v.field_types.len() { if def_reaches_target(env, v.field_types[fi], target_def, mut vis_defs, depth + 1u32) { return true }; fi = fi + 1u64 }
+                        vi = vi + 1u64
+                    }
+                    false
+                }
+                .None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+@inline(never)
+pub fn is_struct_def_recursive(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, def_raw: u32) -> bool {
+    match reg.rec_def_cache.get_view(def_raw) { .Some(v) => return v.to_owned(), .None => {} }
+    let res: bool = match env.struct_by_def.get_view(def_raw) {
+        .Some(idx) => {
+            let st: view taut_typecheck.StructInfo = env.structs[idx.to_owned().to_u64()]
+            let vis: std.Set<u32> = std.Set.new()
+            vis.insert(def_raw)
+            let found: bool = false
+            let fi: u64 = 0u64
+            while fi < st.field_types.len() {
+                if def_reaches_target(env, st.field_types[fi], def_raw, mut vis, 0u32) { found = true; break }
+                fi = fi + 1u64
+            }
+            found
+        }
+        .None => false,
+    }
+    reg.rec_def_cache.insert(def_raw, res)
+    res
+}
+
+@inline(never)
+pub fn is_adt_def_recursive(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, def_raw: u32) -> bool {
+    match reg.rec_def_cache.get_view(def_raw) { .Some(v) => return v.to_owned(), .None => {} }
+    let res: bool = match env.adt_by_def.get_view(def_raw) {
+        .Some(idx) => {
+            let adt: view taut_typecheck.AdtInfo = env.adts[idx.to_owned().to_u64()]
+            let vis: std.Set<u32> = std.Set.new()
+            vis.insert(def_raw)
+            let found: bool = false
+            let vi: u64 = 0u64
+            while vi < adt.variants.len() {
+                let v: view taut_typecheck.VariantInfo = adt.variants[vi]
+                let ti: u64 = 0u64
+                while ti < v.tuple_types.len() {
+                    if def_reaches_target(env, v.tuple_types[ti], def_raw, mut vis, 0u32) { found = true; break }
+                    ti = ti + 1u64
+                }
+                if found { break }
+                let fi: u64 = 0u64
+                while fi < v.field_types.len() {
+                    if def_reaches_target(env, v.field_types[fi], def_raw, mut vis, 0u32) { found = true; break }
+                    fi = fi + 1u64
+                }
+                if found { break }
+                vi = vi + 1u64
+            }
+            found
+        }
+        .None => false,
+    }
+    reg.rec_def_cache.insert(def_raw, res)
+    res
+}
+
+@inline(never)
+pub fn is_boxed_c_type(mut env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, ty: taut_typecheck.TypeId) -> bool {
+    match env.pool.kind(unwrap_scalar_ty(mut env, ty)) {
+        taut_typecheck.TypeKind.Struct { def, .. } => is_struct_def_recursive(env, mut reg, def.raw),
+        taut_typecheck.TypeKind.Adt { def, .. } => is_adt_def_recursive(env, mut reg, def.raw),
+        _ => false,
+    }
+}
+
+/// Canonical Taut-level type key (preserves generic args, `Domain`/`Decimal53(scale)`/`Array(T)`/`Tuple` distinctions!).
 @inline(never)
 pub fn canon_ty_key(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, depth: u32) -> str {
-    if depth > 16u32 { return "rec_lim" }
+    if depth > 24u32 { return "rec_lim" }
     match env.pool.kind(ty) {
         taut_typecheck.TypeKind.Int => "i53",
         taut_typecheck.TypeKind.Int32 => "i32",
@@ -215,11 +599,40 @@ pub fn canon_ty_key(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, dept
         taut_typecheck.TypeKind.StaticText => "s",
         taut_typecheck.TypeKind.Domain { def, .. } => match env.domain_by_def.get_view(def.raw) {
             .Some(i) => canon_ty_key(env, env.domains[i.to_owned().to_u64()].base_ty, depth + 1u32), .None => "i53" },
-        taut_typecheck.TypeKind.Opaque { def, .. } => match env.opaque_by_def.get_view(def.raw) {
-            .Some(i) => canon_ty_key(env, env.opaques[i.to_owned().to_u64()].base_ty, depth + 1u32), .None => "i53" },
+        taut_typecheck.TypeKind.Opaque { def, args } => {
+            if args.len == 0u32 {
+                match env.opaque_by_def.get_view(def.raw) {
+                    .Some(i) => canon_ty_key(env, env.opaques[i.to_owned().to_u64()].base_ty, depth + 1u32),
+                    .None => "i53",
+                }
+            } else {
+                let o = std.bytes.Bytes.new()
+                w4(mut o, "op", u64_s(def.raw.to_u64()), "_", u64_s(args.len.to_u64()))
+                o.push_byte(95u8)
+                let i: u32 = 0u32
+                while i < args.len { w2(mut o, canon_ty_key(env, env.pool.id_at(args, i), depth + 1u32), "_"); i = i + 1u32 }
+                o.push_str("eop"); sb_to_str(move o)
+            }
+        }
         taut_typecheck.TypeKind.Array { elem } => cat2("a_", canon_ty_key(env, elem, depth + 1u32)),
-        taut_typecheck.TypeKind.Struct { def, .. } => cat2("st", u64_s(def.raw.to_u64())),
-        taut_typecheck.TypeKind.Adt { def, .. } => cat2("ad", u64_s(def.raw.to_u64())),
+        taut_typecheck.TypeKind.Struct { def, args } => {
+            if args.len == 0u32 { return cat2("st", u64_s(def.raw.to_u64())) }
+            let o = std.bytes.Bytes.new()
+            w4(mut o, "st", u64_s(def.raw.to_u64()), "_", u64_s(args.len.to_u64()))
+            o.push_byte(95u8)
+            let i: u32 = 0u32
+            while i < args.len { w2(mut o, canon_ty_key(env, env.pool.id_at(args, i), depth + 1u32), "_"); i = i + 1u32 }
+            o.push_str("est"); sb_to_str(move o)
+        }
+        taut_typecheck.TypeKind.Adt { def, args, .. } => {
+            if args.len == 0u32 { return cat2("ad", u64_s(def.raw.to_u64())) }
+            let o = std.bytes.Bytes.new()
+            w4(mut o, "ad", u64_s(def.raw.to_u64()), "_", u64_s(args.len.to_u64()))
+            o.push_byte(95u8)
+            let i: u32 = 0u32
+            while i < args.len { w2(mut o, canon_ty_key(env, env.pool.id_at(args, i), depth + 1u32), "_"); i = i + 1u32 }
+            o.push_str("ead"); sb_to_str(move o)
+        }
         taut_typecheck.TypeKind.Error { def } => cat2("er", u64_s(def.raw.to_u64())),
         taut_typecheck.TypeKind.Tuple { elems } => {
             let o = std.bytes.Bytes.new(); w3(mut o, "tp", u64_s(elems.len.to_u64()), "_"); let i: u32 = 0u32
@@ -235,27 +648,35 @@ pub fn canon_ty_key(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, dept
             }
             o.push_str("erc"); sb_to_str(move o)
         }
+        taut_typecheck.TypeKind.TypeVar { id, .. } => cat2("tv", u64_s(id.to_u64())),
         _ => cat2("ty", u64_s(ty.raw.to_u64())),
     }
 }
 
 pub struct CTypeRegistry {
     pub type_names: std.Map<u32, str>,
-    pub rc_flags: std.Map<u32, bool>,
+    pub type_names_by_key: std.Map<str, str>,
+    pub rc_flags_by_key: std.Map<str, bool>,
+    pub rec_def_cache: std.Map<u32, bool>,
     pub emitted_keys: std.Set<str>,
-    pub visiting_defs: std.Set<u32>,
     pub str_lit_map: std.Map<str, str>,
     pub str_lits: std.bytes.Bytes,
     pub next_str_id: u32,
     pub decls_fwd: std.bytes.Bytes,
-    pub decls_body: std.bytes.Bytes,
+    pub decls_body_val: std.bytes.Bytes,
+    pub decls_body_box: std.bytes.Bytes,
+    pub nullary_singletons: std.bytes.Bytes,
+    pub helpers_fwd: std.bytes.Bytes,
     pub helpers_rc: std.bytes.Bytes,
     pub helpers_eq: std.bytes.Bytes,
     pub helpers_print: std.bytes.Bytes,
     pub helpers_inv: std.bytes.Bytes,
+    pub helpers_parse_fwd: std.bytes.Bytes,
     pub helpers_parse: std.bytes.Bytes,
     pub res_names: std.Map<str, str>,
     pub err_set_names: std.Map<str, str>,
+    pub mono_type_names: std.Map<str, str>,
+    pub next_mono_id: u32,
     pub next_tup_id: u32,
     pub next_rec_id: u32,
     pub next_res_id: u32,
@@ -267,12 +688,19 @@ pub struct CTypeRegistry {
 
 pub fn CTypeRegistry.new() -> CTypeRegistry {
     CTypeRegistry {
-        type_names: std.Map.new(), rc_flags: std.Map.new(), emitted_keys: std.Set.new(), visiting_defs: std.Set.new(),
+        type_names: std.Map.new(), type_names_by_key: std.Map.new(),
+        rc_flags_by_key: std.Map.new(), rec_def_cache: std.Map.new(),
+        emitted_keys: std.Set.new(),
         str_lit_map: std.Map.new(), str_lits: std.bytes.Bytes.new(), next_str_id: 0u32,
-        decls_fwd: std.bytes.Bytes.new(), decls_body: std.bytes.Bytes.new(), helpers_rc: std.bytes.Bytes.new(),
-        helpers_eq: std.bytes.Bytes.new(), helpers_print: std.bytes.Bytes.new(), helpers_inv: std.bytes.Bytes.new(),
-        helpers_parse: std.bytes.Bytes.new(), res_names: std.Map.new(), err_set_names: std.Map.new(),
-        next_tup_id: 0u32, next_rec_id: 0u32, next_res_id: 0u32, next_err_set_id: 0u32,
+        decls_fwd: std.bytes.Bytes.new(), decls_body_val: std.bytes.Bytes.new(),
+        decls_body_box: std.bytes.Bytes.new(), nullary_singletons: std.bytes.Bytes.new(),
+        helpers_fwd: std.bytes.Bytes.new(), helpers_rc: std.bytes.Bytes.new(),
+        helpers_eq: std.bytes.Bytes.new(), helpers_print: std.bytes.Bytes.new(),
+        helpers_inv: std.bytes.Bytes.new(), helpers_parse_fwd: std.bytes.Bytes.new(),
+        helpers_parse: std.bytes.Bytes.new(), res_names: std.Map.new(),
+        err_set_names: std.Map.new(), mono_type_names: std.Map.new(),
+        next_mono_id: 0u32, next_tup_id: 0u32, next_rec_id: 0u32,
+        next_res_id: 0u32, next_err_set_id: 0u32,
         helper_ids: std.Map.new(), next_helper_id: 0u32, diags: Vec.new(),
     }
 }
@@ -300,58 +728,83 @@ pub fn intern_str_lit(mut reg: CTypeRegistry, s: view str) -> str {
 }
 
 @inline(never)
-fn variants_have_rc(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, vs: [taut_typecheck.VariantInfo], mut vis: std.Set<u32>) -> bool {
+fn variants_have_rc(mut env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, vs: [taut_typecheck.VariantInfo], mut vis: std.Set<str>) -> bool {
     let vi: u64 = 0u64
     while vi < vs.len() {
-        let v: view taut_typecheck.VariantInfo = vs[vi]
-        let ti: u64 = 0u64; while ti < v.tuple_types.len() { if ty_is_rc(env, mut reg, v.tuple_types[ti], mut vis) { return true }; ti = ti + 1u64 }
-        let fi: u64 = 0u64; while fi < v.field_types.len() { if ty_is_rc(env, mut reg, v.field_types[fi], mut vis) { return true }; fi = fi + 1u64 }
+        let tt_n: u64 = vs[vi].tuple_types.len(); let ti: u64 = 0u64
+        while ti < tt_n { if ty_is_rc(mut env, mut reg, vs[vi].tuple_types[ti], mut vis) { return true }; ti = ti + 1u64 }
+        let ft_n: u64 = vs[vi].field_types.len(); let fi: u64 = 0u64
+        while fi < ft_n { if ty_is_rc(mut env, mut reg, vs[vi].field_types[fi], mut vis) { return true }; fi = fi + 1u64 }
         vi = vi + 1u64
     }
     false
 }
 
 @inline(never)
-pub fn ty_is_rc(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, ty: taut_typecheck.TypeId, mut vis: std.Set<u32>) -> bool {
-    match reg.rc_flags.get_view(ty.raw) { .Some(v) => return v.to_owned(), .None => {} }
-    if vis.contains(ty.raw) { return false }
-    vis.insert(ty.raw)
-    let res: bool = match env.pool.kind(ty) {
+pub fn ty_is_rc(mut env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, ty: taut_typecheck.TypeId, mut vis: std.Set<str>) -> bool {
+    let base_ty: taut_typecheck.TypeId = unwrap_scalar_ty(mut env, ty)
+    let ckey: str = canon_ty_key(env, base_ty, 0u32)
+    match reg.rc_flags_by_key.get_view_str(ckey) { .Some(v) => return v.to_owned(), .None => {} }
+    if vis.contains(ckey.clone()) { return false }
+    vis.insert(ckey.clone())
+    let res: bool = match env.pool.kind(base_ty) {
         taut_typecheck.TypeKind.Text => true,
         taut_typecheck.TypeKind.StaticText => true,
         taut_typecheck.TypeKind.Array { .. } => true,
-        taut_typecheck.TypeKind.Domain { def, .. } => match env.domain_by_def.get_view(def.raw) {
-            .Some(i) => ty_is_rc(env, mut reg, env.domains[i.to_owned().to_u64()].base_ty, mut vis), .None => false },
-        taut_typecheck.TypeKind.Opaque { def, .. } => match env.opaque_by_def.get_view(def.raw) {
-            .Some(i) => ty_is_rc(env, mut reg, env.opaques[i.to_owned().to_u64()].base_ty, mut vis), .None => false },
-        taut_typecheck.TypeKind.Tuple { elems } => { let f: bool = false; let i: u32 = 0u32; while i < elems.len { if ty_is_rc(env, mut reg, env.pool.id_at(elems, i), mut vis) { f = true; break }; i = i + 1u32 }; f },
-        taut_typecheck.TypeKind.Record { fields } => { let f: bool = false; let i: u32 = 0u32; while i < fields.len { if ty_is_rc(env, mut reg, env.pool.fields[(fields.start + i).to_u64()].ty, mut vis) { f = true; break }; i = i + 1u32 }; f },
-        taut_typecheck.TypeKind.Struct { def, .. } => match env.struct_by_def.get_view(def.raw) {
-            .Some(idx) => { let st: view taut_typecheck.StructInfo = env.structs[idx.to_owned().to_u64()]; let f: bool = false; let i: u64 = 0u64; while i < st.field_types.len() { if ty_is_rc(env, mut reg, st.field_types[i], mut vis) { f = true; break }; i = i + 1u64 }; f }, .None => false },
-        taut_typecheck.TypeKind.Adt { def, .. } => match env.adt_by_def.get_view(def.raw) {
-            .Some(idx) => variants_have_rc(env, mut reg, env.adts[idx.to_owned().to_u64()].variants.view_of(), mut vis), .None => false },
+        taut_typecheck.TypeKind.Tuple { elems } => { let f: bool = false; let i: u32 = 0u32; while i < elems.len { if ty_is_rc(mut env, mut reg, env.pool.id_at(elems, i), mut vis) { f = true; break }; i = i + 1u32 }; f },
+        taut_typecheck.TypeKind.Record { fields } => { let f: bool = false; let i: u32 = 0u32; while i < fields.len { if ty_is_rc(mut env, mut reg, env.pool.fields[(fields.start + i).to_u64()].ty, mut vis) { f = true; break }; i = i + 1u32 }; f },
+        taut_typecheck.TypeKind.Struct { def, args } => {
+            if is_struct_def_recursive(env, mut reg, def.raw) { true }
+            else {
+                let (_, ftys) = inst_struct_fields(mut env, def, args)
+                let f: bool = false; let i: u64 = 0u64
+                while i < ftys.len() { if ty_is_rc(mut env, mut reg, ftys[i], mut vis) { f = true; break }; i = i + 1u64 }
+                f
+            }
+        }
+        taut_typecheck.TypeKind.Adt { def, args, .. } => {
+            if is_adt_def_recursive(env, mut reg, def.raw) { true }
+            else {
+                let vs: Vec<taut_typecheck.VariantInfo> = inst_adt_variants(mut env, def, args)
+                variants_have_rc(mut env, mut reg, vs.view_of(), mut vis)
+            }
+        }
         taut_typecheck.TypeKind.Error { def } => match env.error_by_def.get_view(def.raw) {
-            .Some(idx) => variants_have_rc(env, mut reg, env.errors[idx.to_owned().to_u64()].variants.view_of(), mut vis), .None => false },
-        taut_typecheck.TypeKind.ErrorSet { errs } => { let f: bool = false; let i: u32 = 0u32; while i < errs.len { if ty_is_rc(env, mut reg, env.pool.id_at(errs, i), mut vis) { f = true; break }; i = i + 1u32 }; f },
+            .Some(idx) => {
+                let ei: u64 = idx.to_owned().to_u64()
+                let vn: u64 = env.errors[ei].variants.len(); let f: bool = false; let vi: u64 = 0u64
+                while vi < vn {
+                    let tn: u64 = env.errors[ei].variants[vi].tuple_types.len(); let ti: u64 = 0u64
+                    while ti < tn { if ty_is_rc(mut env, mut reg, env.errors[ei].variants[vi].tuple_types[ti], mut vis) { f = true; break }; ti = ti + 1u64 }
+                    if f { break }
+                    let fn_: u64 = env.errors[ei].variants[vi].field_types.len(); let fi: u64 = 0u64
+                    while fi < fn_ { if ty_is_rc(mut env, mut reg, env.errors[ei].variants[vi].field_types[fi], mut vis) { f = true; break }; fi = fi + 1u64 }
+                    if f { break }; vi = vi + 1u64
+                }
+                f
+            }
+            .None => false,
+        },
+        taut_typecheck.TypeKind.ErrorSet { errs } => { let f: bool = false; let i: u32 = 0u32; while i < errs.len { if ty_is_rc(mut env, mut reg, env.pool.id_at(errs, i), mut vis) { f = true; break }; i = i + 1u32 }; f },
         _ => false,
     }
-    reg.rc_flags.insert(ty.raw, res); res
+    reg.rc_flags_by_key.insert(ckey, res); res
 }
 
-pub fn is_rc_type(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, ty: taut_typecheck.TypeId) -> bool {
-    let vis: std.Set<u32> = std.Set.new(); ty_is_rc(env, mut reg, ty, mut vis)
+pub fn is_rc_type(mut env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, ty: taut_typecheck.TypeId) -> bool {
+    let vis: std.Set<str> = std.Set.new(); ty_is_rc(mut env, mut reg, ty, mut vis)
 }
 
 @inline(never)
-pub fn rc_op_stmt(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, ty: taut_typecheck.TypeId, expr: view str, is_inc: bool) -> str {
-    if !is_rc_type(env, mut reg, ty) { return "" }
-    let cn: str = ensure_c_type(env, mut reg, ty)
+pub fn rc_op_stmt(mut env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, ty: taut_typecheck.TypeId, expr: view str, is_inc: bool) -> str {
+    if !is_rc_type(mut env, mut reg, ty) { return "" }
+    let cn: str = ensure_c_type(mut env, mut reg, ty)
     let pfx: view str = if is_inc { if cn == "TautStr*" { "taut_str_inc(" } else if cn == "TautArr*" { "taut_arr_inc(" } else { "taut_inc_" } }
         else { if cn == "TautStr*" { "taut_str_dec(" } else if cn == "TautArr*" { "taut_arr_dec(" } else { "taut_dec_" } }
     if cn == "TautStr*" || cn == "TautArr*" { cat3(pfx, expr, ");") } else { cat5(pfx, cn, "(", expr, ");") }
 }
-pub fn emit_inc_stmt(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, ty: taut_typecheck.TypeId, expr: view str) -> str { rc_op_stmt(env, mut reg, ty, expr, true) }
-pub fn emit_dec_stmt(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, ty: taut_typecheck.TypeId, expr: view str) -> str { rc_op_stmt(env, mut reg, ty, expr, false) }
+pub fn emit_inc_stmt(mut env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, ty: taut_typecheck.TypeId, expr: view str) -> str { rc_op_stmt(mut env, mut reg, ty, expr, true) }
+pub fn emit_dec_stmt(mut env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, ty: taut_typecheck.TypeId, expr: view str) -> str { rc_op_stmt(mut env, mut reg, ty, expr, false) }
 
 @inline(never)
 pub fn reg_once(mut reg: CTypeRegistry, key: view str) -> bool {
@@ -360,15 +813,17 @@ pub fn reg_once(mut reg: CTypeRegistry, key: view str) -> bool {
 }
 
 @inline(never)
-pub fn ensure_arr_elem_cbs(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, elem_ty: taut_typecheck.TypeId) -> (str, str) {
-    if !is_rc_type(env, mut reg, elem_ty) { return ("NULL", "NULL") }
-    let ec: str = ensure_c_type(env, mut reg, elem_ty)
+pub fn ensure_arr_elem_cbs(mut env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, elem_ty: taut_typecheck.TypeId) -> (str, str) {
+    if !is_rc_type(mut env, mut reg, elem_ty) { return ("NULL", "NULL") }
+    let ec: str = ensure_c_type(mut env, mut reg, elem_ty)
     let hid: str = u64_s(helper_id_for(mut reg, cat2("ac:", canon_ty_key(env, elem_ty, 0u32))).to_u64())
     let inc_cb: str = cat2("taut_aci_", hid); let drop_cb: str = cat2("taut_acd_", hid)
     if reg_once(mut reg, cat2("ac:", hid)) {
+        w4(mut reg.helpers_fwd, "static TAUT_UNUSED void ", inc_cb, "(void* p);\nstatic TAUT_UNUSED void ", drop_cb)
+        reg.helpers_fwd.push_str("(void* p);\n")
         let dr: str = cat3("*(", ec, "*)p")
-        let is_: str = emit_inc_stmt(env, mut reg, elem_ty, dr)
-        let ds_: str = emit_dec_stmt(env, mut reg, elem_ty, dr)
+        let is_: str = emit_inc_stmt(mut env, mut reg, elem_ty, dr)
+        let ds_: str = emit_dec_stmt(mut env, mut reg, elem_ty, dr)
         w5(mut reg.helpers_rc, "static TAUT_UNUSED void ", inc_cb, "(void* p){", is_, "}\n")
         w5(mut reg.helpers_rc, "static TAUT_UNUSED void ", drop_cb, "(void* p){", ds_, "}\n")
     }
@@ -376,8 +831,8 @@ pub fn ensure_arr_elem_cbs(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, 
 }
 
 @inline(never)
-pub fn emit_eq_expr(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, ty: taut_typecheck.TypeId, lhs: view str, rhs: view str) -> str {
-    let base: taut_typecheck.TypeId = unwrap_scalar_ty(env, ty)
+pub fn emit_eq_expr(mut env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, ty: taut_typecheck.TypeId, lhs: view str, rhs: view str) -> str {
+    let base: taut_typecheck.TypeId = unwrap_scalar_ty(mut env, ty)
     match env.pool.kind(base) {
         taut_typecheck.TypeKind.Text => cat5("taut_str_eq(", lhs, ",", rhs, ")"),
         taut_typecheck.TypeKind.StaticText => cat5("taut_str_eq(", lhs, ",", rhs, ")"),
@@ -391,27 +846,72 @@ pub fn emit_eq_expr(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, ty: tau
         taut_typecheck.TypeKind.Float64 => cat3(lhs, "==", rhs),
         taut_typecheck.TypeKind.FiniteFloat => cat3(lhs, "==", rhs),
         taut_typecheck.TypeKind.Array { elem } => {
-            let ec: str = ensure_c_type(env, mut reg, elem)
+            let ec: str = ensure_c_type(mut env, mut reg, elem)
             let hid: str = u64_s(helper_id_for(mut reg, cat2("eqa:", canon_ty_key(env, elem, 0u32))).to_u64())
             let cbfn: str = cat2("taut_eqel_", hid)
             if reg_once(mut reg, cat2("eqa:", hid)) {
+                w3(mut reg.helpers_fwd, "static TAUT_UNUSED bool ", cbfn, "(const void* a,const void* b);\n")
                 let pt: str = if ec.ends_with("*") { cat2(ec, " const*") } else { cat3("const ", ec, "*") }
                 let ea: str = cat3("*(", pt, ")a"); let eb: str = cat3("*(", pt, ")b")
-                let eqb: str = emit_eq_expr(env, mut reg, elem, ea, eb)
+                let eqb: str = emit_eq_expr(mut env, mut reg, elem, ea, eb)
                 w5(mut reg.helpers_eq, "static TAUT_UNUSED bool ", cbfn, "(const void* a,const void* b){return ", eqb, ";}\n")
             }
             let o = std.bytes.Bytes.new(); w5(mut o, "taut_arr_eq(", lhs, ",", rhs, ","); w2(mut o, cbfn, ")"); sb_to_str(move o)
         }
         _ => {
-            let cn: str = ensure_c_type(env, mut reg, ty)
+            let cn: str = ensure_c_type(mut env, mut reg, ty)
             let o = std.bytes.Bytes.new(); w5(mut o, "taut_eq_", cn, "(", lhs, ","); w2(mut o, rhs, ")"); sb_to_str(move o)
         }
     }
 }
 
+/// Structural `Ord` comparison returning `int64_t` (`< 0`, `0`, `> 0`) for monomorphized `k: Ord`.
 @inline(never)
-pub fn emit_json_print_stmt(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, ty: taut_typecheck.TypeId, expr: view str) -> str {
-    let base: taut_typecheck.TypeId = unwrap_scalar_ty(env, ty)
+pub fn emit_cmp_expr(mut env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, ty: taut_typecheck.TypeId, lhs: view str, rhs: view str) -> str {
+    let base: taut_typecheck.TypeId = unwrap_scalar_ty(mut env, ty)
+    match env.pool.kind(base) {
+        taut_typecheck.TypeKind.Text => cat5("taut_str_compare_scalar(", lhs, ",", rhs, ")"),
+        taut_typecheck.TypeKind.StaticText => cat5("taut_str_compare_scalar(", lhs, ",", rhs, ")"),
+        taut_typecheck.TypeKind.Bool => cat5("((int64_t)(", lhs, ")-(int64_t)(", rhs, "))"),
+        taut_typecheck.TypeKind.Unit => "0LL",
+        taut_typecheck.TypeKind.Int | taut_typecheck.TypeKind.Int32 | taut_typecheck.TypeKind.WrapInt32
+        | taut_typecheck.TypeKind.Decimal53 { .. } | taut_typecheck.TypeKind.Float64 | taut_typecheck.TypeKind.FiniteFloat => {
+            let o = std.bytes.Bytes.new()
+            w5(mut o, "((", lhs, ")<(", rhs, ")?-1LL:((")
+            w4(mut o, lhs, ")>(", rhs, ")?1LL:0LL))")
+            sb_to_str(move o)
+        }
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            let cn: str = ensure_c_type(mut env, mut reg, base)
+            let cmp_fn: str = cat2("taut_cmp_", cn)
+            if reg_once(mut reg, cat2("cmp:", cn)) {
+                w5(mut reg.helpers_fwd, "static TAUT_UNUSED int64_t ", cmp_fn, "(", cn, " a,")
+                w2(mut reg.helpers_fwd, cn, " b);\n")
+                let cb = std.bytes.Bytes.new()
+                w5(mut cb, "static TAUT_UNUSED int64_t ", cmp_fn, "(", cn, " a,")
+                w2(mut cb, cn, " b){(void)a;(void)b;")
+                let i: u32 = 0u32
+                while i < elems.len {
+                    let ety: taut_typecheck.TypeId = env.pool.id_at(elems, i)
+                    let ce: str = emit_cmp_expr(mut env, mut reg, ety, cat2("a.e", u64_s(i.to_u64())), cat2("b.e", u64_s(i.to_u64())))
+                    w4(mut cb, "{int64_t _c=", ce, ";if(_c!=0LL)return _c;}", "")
+                    i = i + 1u32
+                }
+                cb.push_str("return 0LL;}\n")
+                reg.helpers_eq.push_str(sb_to_str(move cb))
+            }
+            cat5(cmp_fn, "(", lhs, ",", cat2(rhs, ")"))
+        }
+        _ => {
+            reg.fail("taut_c", "Unsupported Ord comparison type in C99 backend")
+            "0LL"
+        }
+    }
+}
+
+@inline(never)
+pub fn emit_json_print_stmt(mut env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, ty: taut_typecheck.TypeId, expr: view str) -> str {
+    let base: taut_typecheck.TypeId = unwrap_scalar_ty(mut env, ty)
     match env.pool.kind(base) {
         taut_typecheck.TypeKind.Int => cat3("taut_print_i64(", expr, ");"),
         taut_typecheck.TypeKind.Int32 => cat3("taut_print_i64((int64_t)(", expr, "));"),
@@ -424,29 +924,46 @@ pub fn emit_json_print_stmt(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry,
         taut_typecheck.TypeKind.Text => cat3("taut_print_str_json(", expr, ");"),
         taut_typecheck.TypeKind.StaticText => cat3("taut_print_str_json(", expr, ");"),
         taut_typecheck.TypeKind.Array { elem } => {
-            let ec: str = ensure_c_type(env, mut reg, elem)
+            let ec: str = ensure_c_type(mut env, mut reg, elem)
             let hid: str = u64_s(helper_id_for(mut reg, cat2("ap:", canon_ty_key(env, elem, 0u32))).to_u64())
             let fn_nm: str = cat2("taut_pa_", hid)
             if reg_once(mut reg, cat2("ap:", hid)) {
-                let bs: str = emit_json_print_stmt(env, mut reg, elem, arr_elem_deref(ec, "a", "_i"))
-                w4(mut reg.helpers_print, "static inline TAUT_UNUSED void ", fn_nm, "(TautArr* a){putchar('[');int64_t _n=taut_arr_len(a);for(int64_t _i=0;_i<_n;_i++){if(_i>0)putchar(',');", bs)
+                w3(mut reg.helpers_fwd, "static TAUT_UNUSED void ", fn_nm, "(TautArr* a);\n")
+                let bs: str = emit_json_print_stmt(mut env, mut reg, elem, arr_elem_deref(ec, "a", "_i"))
+                w4(mut reg.helpers_print, "static TAUT_UNUSED void ", fn_nm, "(TautArr* a){putchar('[');int64_t _n=taut_arr_len(a);for(int64_t _i=0;_i<_n;_i++){if(_i>0)putchar(',');", bs)
                 reg.helpers_print.push_str("}putchar(']');}\n")
             }
             cat4(fn_nm, "(", expr, ");")
         }
-        _ => cat5("taut_print_", ensure_c_type(env, mut reg, ty), "(", expr, ");"),
+        _ => cat5("taut_print_", ensure_c_type(mut env, mut reg, ty), "(", expr, ");"),
     }
 }
 
 @inline(never)
-pub fn ensure_c_type(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, ty: taut_typecheck.TypeId) -> str {
-    // Check recursive struct/ADT cycles BEFORE returning from the type-name cache!
-    match env.pool.kind(ty) {
-        taut_typecheck.TypeKind.Struct { def, .. } => if reg.visiting_defs.contains(def.raw) { reg.fail("taut_c", "Unsupported recursive struct in C99 backend"); return "int64_t" },
-        taut_typecheck.TypeKind.Adt { def, .. } => if reg.visiting_defs.contains(def.raw) { reg.fail("taut_c", "Unsupported recursive ADT in C99 backend"); return "int32_t" },
-        _ => {},
+fn alloc_nominal_cname(mut reg: CTypeRegistry, mn: view str, tname: view str, ckey: view str, is_generic: bool) -> str {
+    if !is_generic { return mangle_mod_type(mn, tname) }
+    match reg.mono_type_names.get_view_str(ckey) {
+        .Some(v) => return v.to_owned(),
+        .None => {},
     }
+    let id: u32 = reg.next_mono_id; reg.next_mono_id = id + 1u32
+    let cn: str = cat3(mangle_mod_type(mn, tname), "_g", u64_s(id.to_u64()))
+    reg.mono_type_names.insert(ckey.to_owned(), cn.clone())
+    cn
+}
+
+@inline(never)
+pub fn ensure_c_type(mut env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, ty: taut_typecheck.TypeId) -> str {
     match reg.type_names.get_view(ty.raw) { .Some(v) => return v.to_owned(), .None => {} }
+    let ckey: str = canon_ty_key(env, ty, 0u32)
+    match reg.type_names_by_key.get_view_str(ckey) {
+        .Some(v) => {
+            let cs: str = v.to_owned()
+            reg.type_names.insert(ty.raw, cs.clone())
+            return cs
+        }
+        .None => {}
+    }
     let name: str = match env.pool.kind(ty) {
         taut_typecheck.TypeKind.Int => "int64_t",
         taut_typecheck.TypeKind.Int32 => "int32_t",
@@ -460,34 +977,46 @@ pub fn ensure_c_type(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, ty: ta
         taut_typecheck.TypeKind.RoundingMode => "int32_t",
         taut_typecheck.TypeKind.Text => "TautStr*",
         taut_typecheck.TypeKind.StaticText => "TautStr*",
-        taut_typecheck.TypeKind.Array { elem } => { let _ = ensure_c_type(env, mut reg, elem); let _ = ensure_arr_elem_cbs(env, mut reg, elem); "TautArr*" }
+        taut_typecheck.TypeKind.Array { elem } => {
+            if ty_has_type_var(env.pool, elem) { reg.fail("taut_c", "Unsupported uninstantiated generic Array element in C99 backend"); return "TautArr*" }
+            let _ = ensure_c_type(mut env, mut reg, elem)
+            let _ = ensure_arr_elem_cbs(mut env, mut reg, elem)
+            "TautArr*"
+        }
         taut_typecheck.TypeKind.Domain { def, .. } => match env.domain_by_def.get_view(def.raw) {
-            .Some(i) => ensure_c_type(env, mut reg, env.domains[i.to_owned().to_u64()].base_ty), .None => { reg.fail("taut_c", "Unknown domain"); "int64_t" } },
-        taut_typecheck.TypeKind.Opaque { def, .. } => match env.opaque_by_def.get_view(def.raw) {
+            .Some(i) => ensure_c_type(mut env, mut reg, env.domains[i.to_owned().to_u64()].base_ty),
+            .None => { reg.fail("taut_c", "Unknown domain"); "int64_t" }
+        },
+        taut_typecheck.TypeKind.Opaque { def, args } => match env.opaque_by_def.get_view(def.raw) {
             .Some(i) => {
-                let op: view taut_typecheck.OpaqueInfo = env.opaques[i.to_owned().to_u64()]
-                if op.is_foreign { reg.fail("taut_c", cat2("Unsupported foreign opaque type: ", op.name)); "int64_t" }
-                else { ensure_c_type(env, mut reg, op.base_ty) }
+                let oi: u64 = i.to_owned().to_u64()
+                if env.opaques[oi].is_foreign {
+                    reg.fail("taut_c", cat2("Unsupported foreign opaque type: ", env.opaques[oi].name)); "int64_t"
+                } else {
+                    if ty_has_type_var(env.pool, ty) { reg.fail("taut_c", "Unsupported uninstantiated generic opaque in C99 backend"); return "int64_t" }
+                    let base: taut_typecheck.TypeId = inst_opaque_base(mut env, def, args)
+                    ensure_c_type(mut env, mut reg, base)
+                }
             }
             .None => { reg.fail("taut_c", "Unknown opaque type"); "int64_t" },
         },
         taut_typecheck.TypeKind.Tuple { elems } => {
             let fnames: Vec<str> = Vec.new(); let ftys: Vec<taut_typecheck.TypeId> = Vec.new()
-            let key: str = cat2("tp:", canon_ty_key(env, ty, 0u32))
+            let key: str = cat2("tp:", ckey)
             let i: u32 = 0u32
             while i < elems.len { fnames.push(cat2("e", u64_s(i.to_u64()))); ftys.push(env.pool.id_at(elems, i)); i = i + 1u32 }
             match reg.res_names.get_view_str(key) {
                 .Some(v) => v.to_owned(),
                 .None => {
                     let cn: str = cat2("TautTup_", u64_s(reg.next_tup_id.to_u64())); reg.next_tup_id = reg.next_tup_id + 1u32
-                    reg.res_names.insert(key, cn.clone()); reg.type_names.insert(ty.raw, cn.clone())
-                    emit_product_type(env, mut reg, cn, fnames.view_of(), ftys.view_of(), true, fnames.view_of()); cn
+                    reg.res_names.insert(key, cn.clone()); reg.type_names_by_key.insert(ckey.clone(), cn.clone()); reg.type_names.insert(ty.raw, cn.clone())
+                    emit_product_type(mut env, mut reg, cn, ckey, false, fnames.view_of(), ftys.view_of(), true, fnames.view_of()); cn
                 }
             }
         }
         taut_typecheck.TypeKind.Record { fields } => {
             let fnames: Vec<str> = Vec.new(); let mfnames: Vec<str> = Vec.new(); let ftys: Vec<taut_typecheck.TypeId> = Vec.new()
-            let key: str = cat2("rc:", canon_ty_key(env, ty, 0u32))
+            let key: str = cat2("rc:", ckey)
             let i: u32 = 0u32
             while i < fields.len {
                 let fe: taut_typecheck.FieldEntry = env.pool.fields[(fields.start + i).to_u64()]
@@ -498,188 +1027,572 @@ pub fn ensure_c_type(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, ty: ta
                 .Some(v) => v.to_owned(),
                 .None => {
                     let cn: str = cat2("TautRec_", u64_s(reg.next_rec_id.to_u64())); reg.next_rec_id = reg.next_rec_id + 1u32
-                    reg.res_names.insert(key, cn.clone()); reg.type_names.insert(ty.raw, cn.clone())
-                    emit_product_type(env, mut reg, cn, fnames.view_of(), ftys.view_of(), false, mfnames.view_of()); cn
+                    reg.res_names.insert(key, cn.clone()); reg.type_names_by_key.insert(ckey.clone(), cn.clone()); reg.type_names.insert(ty.raw, cn.clone())
+                    emit_product_type(mut env, mut reg, cn, ckey, false, fnames.view_of(), ftys.view_of(), false, mfnames.view_of()); cn
                 }
             }
         }
-        taut_typecheck.TypeKind.Struct { def, .. } => match env.struct_by_def.get_view(def.raw) {
-            .Some(idx) => {
-                let si: u64 = idx.to_owned().to_u64()
-                let mn: view str = env.modules[env.structs[si].mod_idx.to_u64()].name
-                if env.structs[si].type_params.len() > 0u64 { reg.fail(mn, cat2("Unsupported generic struct in C99 backend: ", env.structs[si].name)); return "int64_t" }
-                if reg.visiting_defs.contains(def.raw) { reg.fail(mn, cat2("Unsupported recursive struct in C99 backend: ", env.structs[si].name)); return "int64_t" }
-                let cn: str = mangle_mod_type(mn, env.structs[si].name)
-                reg.type_names.insert(ty.raw, cn.clone())
-                if reg_once(mut reg, cn.clone()) {
-                    reg.visiting_defs.insert(def.raw)
-                    emit_struct_type(env, mut reg, cn, si)
-                    let _ = reg.visiting_defs.remove(def.raw)
+        taut_typecheck.TypeKind.Struct { def, args } => {
+            let si_opt: Option<u32> = match env.struct_by_def.get_view(def.raw) { .Some(idx) => .Some(idx.to_owned()), .None => .None }
+            match si_opt {
+                .Some(idx_u) => {
+                    let si: u64 = idx_u.to_u64()
+                    let mn: str = env.modules[env.structs[si].mod_idx.to_u64()].name.clone()
+                    let sname: str = env.structs[si].name.clone()
+                    if ty_has_type_var(env.pool, ty) {
+                        reg.fail(mn, cat2("Unsupported uninstantiated generic struct in C99 backend: ", sname)); return "int64_t"
+                    }
+                    let is_gen: bool = env.structs[si].type_params.len() > 0u64 || args.len > 0u32
+                    let is_boxed: bool = is_struct_def_recursive(env, mut reg, def.raw)
+                    let cn: str = alloc_nominal_cname(mut reg, mn, sname, ckey, is_gen)
+                    reg.type_names_by_key.insert(ckey.clone(), cn.clone())
+                    reg.type_names.insert(ty.raw, cn.clone())
+                    if reg_once(mut reg, cat2("ty:", cn)) {
+                        emit_struct_type(mut env, mut reg, cn, ckey, def, args, is_boxed)
+                    }
+                    cn
                 }
-                cn
+                .None => { reg.fail("taut_c", "Unknown struct"); "int64_t" },
             }
-            .None => { reg.fail("taut_c", "Unknown struct"); "int64_t" },
-        },
-        taut_typecheck.TypeKind.Adt { def, .. } => match env.adt_by_def.get_view(def.raw) {
-            .Some(idx) => {
-                let ai: u64 = idx.to_owned().to_u64()
-                let mn: view str = env.modules[env.adts[ai].mod_idx.to_u64()].name
-                if env.adts[ai].type_params.len() > 0u64 { reg.fail(mn, cat2("Unsupported generic ADT in C99 backend: ", env.adts[ai].name)); return "int32_t" }
-                if reg.visiting_defs.contains(def.raw) { reg.fail(mn, cat2("Unsupported recursive ADT in C99 backend: ", env.adts[ai].name)); return "int32_t" }
-                let cn: str = mangle_mod_type(mn, env.adts[ai].name)
-                reg.type_names.insert(ty.raw, cn.clone())
-                if reg_once(mut reg, cn.clone()) {
-                    reg.visiting_defs.insert(def.raw)
-                    emit_tagged_union_type(env, mut reg, cn, mn, env.adts[ai].name, env.adts[ai].variants.view_of(), false)
-                    let _ = reg.visiting_defs.remove(def.raw)
+        }
+        taut_typecheck.TypeKind.Adt { def, args, .. } => {
+            if def.raw == env.outcome_def.raw {
+                if ty_has_type_var(env.pool, ty) {
+                    reg.fail("Core", "Unsupported uninstantiated Outcome in C99 backend"); return "int32_t"
                 }
-                cn
+                let cn: str = alloc_nominal_cname(mut reg, "Core", "Outcome", ckey, true)
+                reg.type_names_by_key.insert(ckey.clone(), cn.clone())
+                reg.type_names.insert(ty.raw, cn.clone())
+                if reg_once(mut reg, cat2("ty:", cn)) {
+                    let vs: Vec<taut_typecheck.VariantInfo> = inst_adt_variants(mut env, def, args)
+                    emit_tagged_union_type(mut env, mut reg, cn, ckey, false, "Core", "Outcome", vs.view_of(), false)
+                }
+                return cn
             }
-            .None => { reg.fail("taut_c", "Unknown ADT"); "int32_t" },
-        },
-        taut_typecheck.TypeKind.Error { def } => { let (cn, _) = ensure_error_def_c(env, mut reg, def); cn },
+            let ai_opt: Option<u32> = match env.adt_by_def.get_view(def.raw) { .Some(idx) => .Some(idx.to_owned()), .None => .None }
+            match ai_opt {
+                .Some(idx_u) => {
+                    let ai: u64 = idx_u.to_u64()
+                    let mn: str = env.modules[env.adts[ai].mod_idx.to_u64()].name.clone()
+                    let aname: str = env.adts[ai].name.clone()
+                    if ty_has_type_var(env.pool, ty) {
+                        reg.fail(mn, cat2("Unsupported uninstantiated generic ADT in C99 backend: ", aname)); return "int32_t"
+                    }
+                    let is_gen: bool = env.adts[ai].type_params.len() > 0u64 || args.len > 0u32
+                    let is_boxed: bool = is_adt_def_recursive(env, mut reg, def.raw)
+                    let cn: str = alloc_nominal_cname(mut reg, mn, aname, ckey, is_gen)
+                    reg.type_names_by_key.insert(ckey.clone(), cn.clone())
+                    reg.type_names.insert(ty.raw, cn.clone())
+                    if reg_once(mut reg, cat2("ty:", cn)) {
+                        let vs: Vec<taut_typecheck.VariantInfo> = inst_adt_variants(mut env, def, args)
+                        emit_tagged_union_type(mut env, mut reg, cn, ckey, is_boxed, mn, aname, vs.view_of(), false)
+                    }
+                    cn
+                }
+                .None => { reg.fail("taut_c", "Unknown ADT"); "int32_t" },
+            }
+        }
+        taut_typecheck.TypeKind.Error { def } => { let (cn, _) = ensure_error_def_c(mut env, mut reg, def); cn },
         _ => { reg.fail("taut_c", "Unsupported type in C99 backend (BigInt/DecimalBig/Secret/Fn/etc.)"); "int64_t" },
     }
+    reg.type_names_by_key.insert(ckey, name.clone())
     reg.type_names.insert(ty.raw, name.clone()); name
 }
 
-pub fn emit_struct_type(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, cname: view str, st_idx: u64) {
-    let fnames: Vec<str> = Vec.new(); let mfnames: Vec<str> = Vec.new(); let ftys: Vec<taut_typecheck.TypeId> = Vec.new()
+pub fn emit_struct_type(
+    mut env: taut_typecheck.TypeEnv,
+    mut reg: CTypeRegistry,
+    cname: view str,
+    self_ckey: view str,
+    def: taut_typecheck.DefId,
+    args: taut_typecheck.TyRange,
+    is_boxed: bool,
+) {
+    let (fnames, ftys) = inst_struct_fields(mut env, def, args)
+    let mfnames: Vec<str> = Vec.with_capacity(fnames.len())
     let i: u64 = 0u64
-    while i < env.structs[st_idx].field_names.len() {
-        let nm: str = env.structs[st_idx].field_names[i].clone()
-        mfnames.push(mangle_field_name(nm)); fnames.push(nm); ftys.push(env.structs[st_idx].field_types[i]); i = i + 1u64
-    }
-    emit_product_type(env, mut reg, cname, fnames.view_of(), ftys.view_of(), false, mfnames.view_of())
+    while i < fnames.len() { mfnames.push(mangle_field_name(fnames[i])); i = i + 1u64 }
+    emit_product_type(mut env, mut reg, cname, self_ckey, is_boxed, fnames.view_of(), ftys.view_of(), false, mfnames.view_of())
 }
 
 @inline(never)
-fn emit_product_type(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, cname: view str, fnames: [str], ftys: [taut_typecheck.TypeId], is_tup: bool, cfnames: [str]) {
-    let fc: Vec<str> = Vec.new(); let has_rc: bool = false; let i: u64 = 0u64
-    while i < ftys.len() { fc.push(ensure_c_type(env, mut reg, ftys[i])); if is_rc_type(env, mut reg, ftys[i]) { has_rc = true }; i = i + 1u64 }
-    w5(mut reg.decls_fwd, "typedef struct ", cname, " ", cname, ";\n")
-    w3(mut reg.decls_body, "struct ", cname, "{")
-    if fc.len() == 0u64 { reg.decls_body.push_str("uint8_t _e;") }
-    let j: u64 = 0u64; while j < fc.len() { w4(mut reg.decls_body, fc[j], " ", cfnames[j], ";"); j = j + 1u64 }
-    reg.decls_body.push_str("};\n")
-    if has_rc {
-        let pass: u8 = 0u8
-        while pass < 2u8 {
-            let is_inc: bool = pass == 0u8
-            let buf = std.bytes.Bytes.new()
-            w5(mut buf, "static inline TAUT_UNUSED void ", if is_inc { "taut_inc_" } else { "taut_dec_" }, cname, "(", cname)
-            buf.push_str(" v){")
-            let p: u64 = 0u64
-            while p < ftys.len() { let s: str = rc_op_stmt(env, mut reg, ftys[p], cat2("v.", cfnames[p]), is_inc); if s.len() > 0u64 { buf.push_str(s) }; p = p + 1u64 }
-            buf.push_str("}\n"); reg.helpers_rc.push_str(sb_to_str(move buf)); pass = pass + 1u8
+fn emit_wl_push_child(mut buf: std.bytes.Bytes, cname: view str, child_expr: view str) {
+    w5(mut buf, "{", cname, " _c=", child_expr, ";if(_c&&_c->rc!=TAUT_RC_IMMORTAL&&--_c->rc==0u){if(!_next){_next=_c;}else{if(_wlen==_wcap){size_t _nc=_wcap*2u;if(_heap){_wl=(")
+    w5(mut buf, cname, "*)taut_wl_realloc(_wl,_nc*sizeof(", cname, "));}else{_wl=(", cname)
+    w5(mut buf, "*)taut_wl_alloc(_nc*sizeof(", cname, "));memcpy(_wl,_sbuf,_wlen*sizeof(", cname, "));_heap=true;}_wcap=_nc;}_wl[_wlen++]=_c;}}}")
+}
+
+@inline(never)
+fn emit_wl_push_eq_pair(mut buf: std.bytes.Bytes, cname: view str, ca: view str, cb: view str) {
+    w5(mut buf, "{", cname, " _ca=", ca, ";")
+    w4(mut buf, cname, " _cb=", cb, ";if(_ca!=_cb){if(!_na){_na=_ca;_nb=_cb;}else{if(_wlen==_wcap){size_t _nc=_wcap*2u;if(_heap){_wa=(")
+    w5(mut buf, cname, "*)taut_wl_realloc(_wa,_nc*sizeof(", cname, "));_wb=(", cname)
+    w4(mut buf, "*)taut_wl_realloc(_wb,_nc*sizeof(", cname, "));}else{_wa=(", cname)
+    w4(mut buf, "*)taut_wl_alloc(_nc*sizeof(", cname, "));_wb=(", cname)
+    w5(mut buf, "*)taut_wl_alloc(_nc*sizeof(", cname, "));memcpy(_wa,_sa,_wlen*sizeof(", cname, "));memcpy(_wb,_sb,_wlen*sizeof(")
+    w2(mut buf, cname, "));_heap=true;}_wcap=_nc;}_wa[_wlen]=_ca;_wb[_wlen]=_cb;_wlen++;}}}")
+}
+
+@inline(never)
+fn emit_product_type(
+    mut env: taut_typecheck.TypeEnv,
+    mut reg: CTypeRegistry,
+    cname: view str,
+    self_ckey: view str,
+    is_boxed: bool,
+    fnames: [str],
+    ftys: [taut_typecheck.TypeId],
+    is_tup: bool,
+    cfnames: [str],
+) {
+    // Emit forward typedef BEFORE recursing into fields so self/mutual cycles see a complete pointer type!
+    if is_boxed {
+        w5(mut reg.decls_fwd, "typedef struct ", cname, "_s* ", cname, ";\n")
+        w5(mut reg.helpers_fwd, "static TAUT_UNUSED void taut_inc_", cname, "(", cname, " v);\n")
+        w5(mut reg.helpers_fwd, "static TAUT_UNUSED void taut_dec_", cname, "(", cname, " v);\n")
+        w5(mut reg.helpers_fwd, "static TAUT_UNUSED bool taut_eq_", cname, "(", cname, " a,")
+        w2(mut reg.helpers_fwd, cname, " b);\n")
+        w5(mut reg.helpers_fwd, "static TAUT_UNUSED void taut_print_", cname, "(", cname, " v);\n")
+    } else {
+        w5(mut reg.decls_fwd, "typedef struct ", cname, " ", cname, ";\n")
+    }
+
+    let fc: Vec<str> = Vec.new(); let has_rc: bool = is_boxed; let self_cnt: u64 = 0u64; let i: u64 = 0u64
+    while i < ftys.len() {
+        fc.push(ensure_c_type(mut env, mut reg, ftys[i]))
+        if is_rc_type(mut env, mut reg, ftys[i]) { has_rc = true }
+        if is_boxed && canon_ty_key(env, ftys[i], 0u32) == self_ckey { self_cnt = self_cnt + 1u64 }
+        i = i + 1u64
+    }
+
+    if !is_boxed {
+        if has_rc {
+            w5(mut reg.helpers_fwd, "static TAUT_UNUSED void taut_inc_", cname, "(", cname, " v);\n")
+            w5(mut reg.helpers_fwd, "static TAUT_UNUSED void taut_dec_", cname, "(", cname, " v);\n")
         }
+        w5(mut reg.helpers_fwd, "static TAUT_UNUSED bool taut_eq_", cname, "(", cname, " a,")
+        w2(mut reg.helpers_fwd, cname, " b);\n")
+        w5(mut reg.helpers_fwd, "static TAUT_UNUSED void taut_print_", cname, "(", cname, " v);\n")
     }
-    let eqb = std.bytes.Bytes.new()
-    w4(mut eqb, "static inline TAUT_UNUSED bool taut_eq_", cname, "(", cname)
-    w3(mut eqb, " a,", cname, " b){")
-    if ftys.len() == 0u64 { eqb.push_str("(void)a;(void)b;return true;}\n") }
-    else {
-        eqb.push_str("return ")
-        let m: u64 = 0u64
-        while m < ftys.len() { if m > 0u64 { eqb.push_str("&&") }; eqb.push_str(emit_eq_expr(env, mut reg, ftys[m], cat2("a.", cfnames[m]), cat2("b.", cfnames[m]))); m = m + 1u64 }
-        eqb.push_str(";}\n")
+
+    let body_b = std.bytes.Bytes.new()
+    if is_boxed {
+        w3(mut body_b, "struct ", cname, "_s{uint32_t rc;")
+    } else {
+        w3(mut body_b, "struct ", cname, "{")
+        if fc.len() == 0u64 { body_b.push_str("uint8_t _e;") }
     }
-    reg.helpers_eq.push_str(sb_to_str(move eqb))
-    let prb = std.bytes.Bytes.new()
-    w5(mut prb, "static inline TAUT_UNUSED void taut_print_", cname, "(", cname, " v){")
-    if ftys.len() == 0u64 { prb.push_str("(void)v;") }
-    prb.push_str(if is_tup { "putchar('[');" } else { "putchar('{');" })
-    let r: u64 = 0u64
-    while r < ftys.len() {
-        if r > 0u64 { prb.push_str("putchar(',');") }
-        if !is_tup { w3(mut prb, "fputs(", format_c_str_lit(cat3("\"", fnames[r], "\":")), ",stdout);") }
-        prb.push_str(emit_json_print_stmt(env, mut reg, ftys[r], cat2("v.", cfnames[r])))
-        r = r + 1u64
+    let j: u64 = 0u64; while j < fc.len() { w4(mut body_b, fc[j], " ", cfnames[j], ";"); j = j + 1u64 }
+    body_b.push_str("};\n")
+    if is_boxed { reg.decls_body_box.push_str(sb_to_str(move body_b)) }
+    else { reg.decls_body_val.push_str(sb_to_str(move body_b)) }
+
+    if is_boxed {
+        // Inc: O(1) refcount bump
+        let ib = std.bytes.Bytes.new()
+        w5(mut ib, "static TAUT_UNUSED void taut_inc_", cname, "(", cname, " v){if(v&&v->rc!=TAUT_RC_IMMORTAL)v->rc++;}\n")
+        reg.helpers_rc.push_str(sb_to_str(move ib))
+
+        // Dec: iterative tail-drop / worklist loop (zero C stack recursion!)
+        let db = std.bytes.Bytes.new()
+        w5(mut db, "static TAUT_UNUSED void taut_dec_", cname, "(", cname, " v){")
+        if self_cnt <= 1u64 {
+            db.push_str("while(v&&v->rc!=TAUT_RC_IMMORTAL&&--v->rc==0u){")
+            w2(mut db, cname, " _next=NULL;")
+            let p: u64 = 0u64
+            while p < ftys.len() {
+                if canon_ty_key(env, ftys[p], 0u32) == self_ckey {
+                    w3(mut db, "_next=v->", cfnames[p], ";")
+                } else {
+                    let s: str = emit_dec_stmt(mut env, mut reg, ftys[p], cat2("v->", cfnames[p]))
+                    if s.len() > 0u64 { db.push_str(s) }
+                }
+                p = p + 1u64
+            }
+            db.push_str("taut_box_free(v);v=_next;}}\n")
+        } else {
+            db.push_str("if(!v||v->rc==TAUT_RC_IMMORTAL||--v->rc!=0u)return;")
+            w5(mut db, cname, " _sbuf[64];", cname, "* _wl=_sbuf;size_t _wlen=0u,_wcap=64u;bool _heap=false;for(;;){", cname)
+            db.push_str(" _next=NULL;")
+            let p: u64 = 0u64
+            while p < ftys.len() {
+                if canon_ty_key(env, ftys[p], 0u32) == self_ckey {
+                    emit_wl_push_child(mut db, cname, cat2("v->", cfnames[p]))
+                } else {
+                    let s: str = emit_dec_stmt(mut env, mut reg, ftys[p], cat2("v->", cfnames[p]))
+                    if s.len() > 0u64 { db.push_str(s) }
+                }
+                p = p + 1u64
+            }
+            db.push_str("taut_box_free(v);if(_next){v=_next;}else if(_wlen>0u){v=_wl[--_wlen];}else break;}if(_heap)free(_wl);}\n")
+        }
+        reg.helpers_rc.push_str(sb_to_str(move db))
+
+        // Eq: iterative structural equality
+        let eqb = std.bytes.Bytes.new()
+        w5(mut eqb, "static TAUT_UNUSED bool taut_eq_", cname, "(", cname, " a,")
+        w2(mut eqb, cname, " b){")
+        if self_cnt <= 1u64 {
+            eqb.push_str("for(;;){if(a==b)return true;if(!a||!b)return false;")
+            let has_self_f: bool = false; let self_f: str = ""
+            let m: u64 = 0u64
+            while m < ftys.len() {
+                if canon_ty_key(env, ftys[m], 0u32) == self_ckey {
+                    has_self_f = true; self_f = cfnames[m].clone()
+                } else {
+                    let e: str = emit_eq_expr(mut env, mut reg, ftys[m], cat2("a->", cfnames[m]), cat2("b->", cfnames[m]))
+                    w3(mut eqb, "if(!(", e, "))return false;")
+                }
+                m = m + 1u64
+            }
+            if has_self_f { w5(mut eqb, "a=a->", self_f, ";b=b->", self_f, ";}}\n") }
+            else { eqb.push_str("return true;}}\n") }
+        } else {
+            eqb.push_str("if(a==b)return true;if(!a||!b)return false;")
+            w5(mut eqb, cname, " _sa[64],_sb[64];", cname, "* _wa=_sa;", cname)
+            eqb.push_str("* _wb=_sb;size_t _wlen=0u,_wcap=64u;bool _heap=false;for(;;){if(a!=b){if(!a||!b){if(_heap){free(_wa);free(_wb);}return false;}")
+            w5(mut eqb, cname, " _na=NULL,", "_nb=NULL;", "", "")
+            let m: u64 = 0u64
+            while m < ftys.len() {
+                if canon_ty_key(env, ftys[m], 0u32) == self_ckey {
+                    emit_wl_push_eq_pair(mut eqb, cname, cat2("a->", cfnames[m]), cat2("b->", cfnames[m]))
+                } else {
+                    let e: str = emit_eq_expr(mut env, mut reg, ftys[m], cat2("a->", cfnames[m]), cat2("b->", cfnames[m]))
+                    w3(mut eqb, "if(!(", e, ")){if(_heap){free(_wa);free(_wb);}return false;}")
+                }
+                m = m + 1u64
+            }
+            eqb.push_str("if(_na){a=_na;b=_nb;continue;}}if(_wlen>0u){_wlen--;a=_wa[_wlen];b=_wb[_wlen];}else break;}if(_heap){free(_wa);free(_wb);}return true;}\n")
+        }
+        reg.helpers_eq.push_str(sb_to_str(move eqb))
+
+        // Print
+        let prb = std.bytes.Bytes.new()
+        w5(mut prb, "static TAUT_UNUSED void taut_print_", cname, "(", cname, " v){if(!v){fputs(\"null\",stdout);return;}")
+        prb.push_str(if is_tup { "putchar('[');" } else { "putchar('{');" })
+        let r: u64 = 0u64
+        while r < ftys.len() {
+            if r > 0u64 { prb.push_str("putchar(',');") }
+            if !is_tup { w3(mut prb, "fputs(", format_c_str_lit(cat3("\"", fnames[r], "\":")), ",stdout);") }
+            prb.push_str(emit_json_print_stmt(mut env, mut reg, ftys[r], cat2("v->", cfnames[r])))
+            r = r + 1u64
+        }
+        prb.push_str(if is_tup { "putchar(']');}\n" } else { "putchar('}');}\n" })
+        reg.helpers_print.push_str(sb_to_str(move prb))
+    } else {
+        if has_rc {
+            let pass: u8 = 0u8
+            while pass < 2u8 {
+                let is_inc: bool = pass == 0u8
+                let buf = std.bytes.Bytes.new()
+                w5(mut buf, "static TAUT_UNUSED void ", if is_inc { "taut_inc_" } else { "taut_dec_" }, cname, "(", cname)
+                buf.push_str(" v){")
+                let p: u64 = 0u64
+                while p < ftys.len() { let s: str = rc_op_stmt(mut env, mut reg, ftys[p], cat2("v.", cfnames[p]), is_inc); if s.len() > 0u64 { buf.push_str(s) }; p = p + 1u64 }
+                buf.push_str("}\n"); reg.helpers_rc.push_str(sb_to_str(move buf)); pass = pass + 1u8
+            }
+        }
+        let eqb = std.bytes.Bytes.new()
+        w4(mut eqb, "static TAUT_UNUSED bool taut_eq_", cname, "(", cname)
+        w3(mut eqb, " a,", cname, " b){")
+        if ftys.len() == 0u64 { eqb.push_str("(void)a;(void)b;return true;}\n") }
+        else {
+            eqb.push_str("return ")
+            let m: u64 = 0u64
+            while m < ftys.len() { if m > 0u64 { eqb.push_str("&&") }; eqb.push_str(emit_eq_expr(mut env, mut reg, ftys[m], cat2("a.", cfnames[m]), cat2("b.", cfnames[m]))); m = m + 1u64 }
+            eqb.push_str(";}\n")
+        }
+        reg.helpers_eq.push_str(sb_to_str(move eqb))
+        let prb = std.bytes.Bytes.new()
+        w5(mut prb, "static TAUT_UNUSED void taut_print_", cname, "(", cname, " v){")
+        if ftys.len() == 0u64 { prb.push_str("(void)v;") }
+        prb.push_str(if is_tup { "putchar('[');" } else { "putchar('{');" })
+        let r: u64 = 0u64
+        while r < ftys.len() {
+            if r > 0u64 { prb.push_str("putchar(',');") }
+            if !is_tup { w3(mut prb, "fputs(", format_c_str_lit(cat3("\"", fnames[r], "\":")), ",stdout);") }
+            prb.push_str(emit_json_print_stmt(mut env, mut reg, ftys[r], cat2("v.", cfnames[r])))
+            r = r + 1u64
+        }
+        prb.push_str(if is_tup { "putchar(']');}\n" } else { "putchar('}');}\n" })
+        reg.helpers_print.push_str(sb_to_str(move prb))
     }
-    prb.push_str(if is_tup { "putchar(']');}\n" } else { "putchar('}');}\n" })
-    reg.helpers_print.push_str(sb_to_str(move prb))
 }
 
 @inline(never)
-fn emit_tagged_union_type(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, cname: view str, mod_name: view str, type_name: view str, variants: [taut_typecheck.VariantInfo], is_error: bool) {
+fn emit_tagged_union_type(
+    mut env: taut_typecheck.TypeEnv,
+    mut reg: CTypeRegistry,
+    cname: view str,
+    self_ckey: view str,
+    is_boxed: bool,
+    mod_name: view str,
+    type_name: view str,
+    variants: [taut_typecheck.VariantInfo],
+    is_error: bool,
+) {
+    // Forward typedef & helper prototypes BEFORE recursing into variant payloads!
+    if is_boxed {
+        w5(mut reg.decls_fwd, "typedef struct ", cname, "_s* ", cname, ";\n")
+        w5(mut reg.helpers_fwd, "static TAUT_UNUSED void taut_inc_", cname, "(", cname, " x);\n")
+        w5(mut reg.helpers_fwd, "static TAUT_UNUSED void taut_dec_", cname, "(", cname, " x);\n")
+        w5(mut reg.helpers_fwd, "static TAUT_UNUSED bool taut_eq_", cname, "(", cname, " a,")
+        w2(mut reg.helpers_fwd, cname, " b);\n")
+        w5(mut reg.helpers_fwd, "static TAUT_UNUSED void taut_print_", cname, "(", cname, " v);\n")
+    } else {
+        w5(mut reg.decls_fwd, "typedef struct ", cname, " ", cname, ";\n")
+    }
+
     let v_names: Vec<str> = Vec.new()
     let v_tt: Vec<Vec<taut_typecheck.TypeId>> = Vec.new(); let v_tc: Vec<Vec<str>> = Vec.new()
     let v_rn: Vec<Vec<str>> = Vec.new(); let v_rt: Vec<Vec<taut_typecheck.TypeId>> = Vec.new(); let v_rc: Vec<Vec<str>> = Vec.new()
-    let any_p: bool = false; let any_rc: bool = false; let vi: u64 = 0u64
+    let any_p: bool = false; let any_rc: bool = is_boxed; let max_self: u64 = 0u64; let vi: u64 = 0u64
     while vi < variants.len() {
-        let v: view taut_typecheck.VariantInfo = variants[vi]
-        v_names.push(v.name.clone())
+        let v_name: str = variants[vi].name.clone()
+        let tt_n: u64 = variants[vi].tuple_types.len()
+        let fn_n: u64 = variants[vi].field_names.len()
+        v_names.push(v_name)
         let tt: Vec<taut_typecheck.TypeId> = Vec.new(); let tc: Vec<str> = Vec.new()
+        let v_self: u64 = 0u64
         let ti: u64 = 0u64
-        while ti < v.tuple_types.len() { let t: taut_typecheck.TypeId = v.tuple_types[ti]; tt.push(t); tc.push(ensure_c_type(env, mut reg, t)); if is_rc_type(env, mut reg, t) { any_rc = true }; any_p = true; ti = ti + 1u64 }
+        while ti < tt_n {
+            let t: taut_typecheck.TypeId = variants[vi].tuple_types[ti]
+            tt.push(t); tc.push(ensure_c_type(mut env, mut reg, t))
+            if is_rc_type(mut env, mut reg, t) { any_rc = true }
+            if is_boxed && canon_ty_key(env, t, 0u32) == self_ckey { v_self = v_self + 1u64 }
+            any_p = true; ti = ti + 1u64
+        }
         let rn: Vec<str> = Vec.new(); let rt: Vec<taut_typecheck.TypeId> = Vec.new(); let rc: Vec<str> = Vec.new()
         let fi: u64 = 0u64
-        while fi < v.field_names.len() { let t: taut_typecheck.TypeId = v.field_types[fi]; rn.push(v.field_names[fi].clone()); rt.push(t); rc.push(ensure_c_type(env, mut reg, t)); if is_rc_type(env, mut reg, t) { any_rc = true }; any_p = true; fi = fi + 1u64 }
+        while fi < fn_n {
+            let t: taut_typecheck.TypeId = variants[vi].field_types[fi]
+            rn.push(variants[vi].field_names[fi].clone()); rt.push(t); rc.push(ensure_c_type(mut env, mut reg, t))
+            if is_rc_type(mut env, mut reg, t) { any_rc = true }
+            if is_boxed && canon_ty_key(env, t, 0u32) == self_ckey { v_self = v_self + 1u64 }
+            any_p = true; fi = fi + 1u64
+        }
+        if v_self > max_self { max_self = v_self }
         v_tt.push(move tt); v_tc.push(move tc); v_rn.push(move rn); v_rt.push(move rt); v_rc.push(move rc); vi = vi + 1u64
     }
-    w5(mut reg.decls_fwd, "typedef struct ", cname, " ", cname, ";\n")
-    w3(mut reg.decls_body, "struct ", cname, "{int32_t tag;")
+
+    if !is_boxed {
+        if any_rc {
+            w5(mut reg.helpers_fwd, "static TAUT_UNUSED void taut_inc_", cname, "(", cname, " x);\n")
+            w5(mut reg.helpers_fwd, "static TAUT_UNUSED void taut_dec_", cname, "(", cname, " x);\n")
+        }
+        w5(mut reg.helpers_fwd, "static TAUT_UNUSED bool taut_eq_", cname, "(", cname, " a,")
+        w2(mut reg.helpers_fwd, cname, " b);\n")
+        w5(mut reg.helpers_fwd, "static TAUT_UNUSED void taut_print_", cname, "(", cname, " v);\n")
+    }
+
+    let body_b = std.bytes.Bytes.new()
+    if is_boxed { w3(mut body_b, "struct ", cname, "_s{uint32_t rc;int32_t tag;") }
+    else { w3(mut body_b, "struct ", cname, "{int32_t tag;") }
     if any_p {
-        reg.decls_body.push_str("union{")
+        body_b.push_str("union{")
         let vj: u64 = 0u64
         while vj < v_names.len() {
             if v_tc[vj].len() > 0u64 || v_rc[vj].len() > 0u64 {
-                reg.decls_body.push_str("struct{")
-                let t: u64 = 0u64; while t < v_tc[vj].len() { w4(mut reg.decls_body, v_tc[vj][t], " a", u64_s(t), ";"); t = t + 1u64 }
-                let f: u64 = 0u64; while f < v_rc[vj].len() { w4(mut reg.decls_body, v_rc[vj][f], " ", mangle_field_name(v_rn[vj][f]), ";"); f = f + 1u64 }
-                w3(mut reg.decls_body, "}v", u64_s(vj), ";")
+                body_b.push_str("struct{")
+                let t: u64 = 0u64; while t < v_tc[vj].len() { w4(mut body_b, v_tc[vj][t], " a", u64_s(t), ";"); t = t + 1u64 }
+                let f: u64 = 0u64; while f < v_rc[vj].len() { w4(mut body_b, v_rc[vj][f], " ", mangle_field_name(v_rn[vj][f]), ";"); f = f + 1u64 }
+                w3(mut body_b, "}v", u64_s(vj), ";")
             }
             vj = vj + 1u64
         }
-        reg.decls_body.push_str("}v;")
+        body_b.push_str("}v;")
     }
-    reg.decls_body.push_str("};\n")
-    if any_rc {
-        let pass: u8 = 0u8
-        while pass < 2u8 {
-            let is_inc: bool = pass == 0u8
-            let buf = std.bytes.Bytes.new()
-            w5(mut buf, "static inline TAUT_UNUSED void ", if is_inc { "taut_inc_" } else { "taut_dec_" }, cname, "(", cname)
-            buf.push_str(" x){switch(x.tag){")
+    body_b.push_str("};\n")
+    if is_boxed {
+        reg.decls_body_box.push_str(sb_to_str(move body_b))
+        // Emit immortal static singletons for nullary variants (zero heap allocs for Nil/Leaf/None!)
+        let vn_i: u64 = 0u64
+        while vn_i < v_names.len() {
+            if v_tc[vn_i].len() == 0u64 && v_rc[vn_i].len() == 0u64 {
+                w6(mut reg.nullary_singletons, "static TAUT_UNUSED struct ", cname, "_s _taut_nv_", cname, "_", u64_s(vn_i))
+                w3(mut reg.nullary_singletons, "={.rc=TAUT_RC_IMMORTAL,.tag=", u64_s(vn_i), "};\n")
+            }
+            vn_i = vn_i + 1u64
+        }
+    } else {
+        reg.decls_body_val.push_str(sb_to_str(move body_b))
+    }
+
+    if is_boxed {
+        // Inc: O(1) refcount bump
+        let ib = std.bytes.Bytes.new()
+        w5(mut ib, "static TAUT_UNUSED void taut_inc_", cname, "(", cname, " x){if(x&&x->rc!=TAUT_RC_IMMORTAL)x->rc++;}\n")
+        reg.helpers_rc.push_str(sb_to_str(move ib))
+
+        // Dec: iterative tail-drop (<=1 self-child/variant) OR hybrid tail-drop + worklist (>=2 self-children/variant)
+        let db = std.bytes.Bytes.new()
+        w5(mut db, "static TAUT_UNUSED void taut_dec_", cname, "(", cname, " x){")
+        if max_self <= 1u64 {
+            db.push_str("while(x&&x->rc!=TAUT_RC_IMMORTAL&&--x->rc==0u){")
+            w2(mut db, cname, " _next=NULL;switch(x->tag){")
             let vk: u64 = 0u64
             while vk < v_names.len() {
-                let pfx: str = cat3("x.v.v", u64_s(vk), ".")
-                w3(mut buf, "case ", u64_s(vk), ":")
-                let t2: u64 = 0u64; while t2 < v_tt[vk].len() { buf.push_str(rc_op_stmt(env, mut reg, v_tt[vk][t2], cat3(pfx, "a", u64_s(t2)), is_inc)); t2 = t2 + 1u64 }
-                let f2: u64 = 0u64; while f2 < v_rt[vk].len() { buf.push_str(rc_op_stmt(env, mut reg, v_rt[vk][f2], cat2(pfx, mangle_field_name(v_rn[vk][f2])), is_inc)); f2 = f2 + 1u64 }
-                buf.push_str("break;"); vk = vk + 1u64
+                let pfx: str = cat3("x->v.v", u64_s(vk), ".")
+                w3(mut db, "case ", u64_s(vk), ":")
+                let t2: u64 = 0u64
+                while t2 < v_tt[vk].len() {
+                    let acc: str = cat3(pfx, "a", u64_s(t2))
+                    if canon_ty_key(env, v_tt[vk][t2], 0u32) == self_ckey { w3(mut db, "_next=", acc, ";") }
+                    else { db.push_str(emit_dec_stmt(mut env, mut reg, v_tt[vk][t2], acc)) }
+                    t2 = t2 + 1u64
+                }
+                let f2: u64 = 0u64
+                while f2 < v_rt[vk].len() {
+                    let acc: str = cat2(pfx, mangle_field_name(v_rn[vk][f2]))
+                    if canon_ty_key(env, v_rt[vk][f2], 0u32) == self_ckey { w3(mut db, "_next=", acc, ";") }
+                    else { db.push_str(emit_dec_stmt(mut env, mut reg, v_rt[vk][f2], acc)) }
+                    f2 = f2 + 1u64
+                }
+                db.push_str("break;"); vk = vk + 1u64
             }
-            buf.push_str("default:break;}}\n"); reg.helpers_rc.push_str(sb_to_str(move buf)); pass = pass + 1u8
+            db.push_str("default:break;}taut_box_free(x);x=_next;}}\n")
+        } else {
+            db.push_str("if(!x||x->rc==TAUT_RC_IMMORTAL||--x->rc!=0u)return;")
+            w5(mut db, cname, " _sbuf[64];", cname, "* _wl=_sbuf;size_t _wlen=0u,_wcap=64u;bool _heap=false;for(;;){", cname)
+            db.push_str(" _next=NULL;switch(x->tag){")
+            let vk: u64 = 0u64
+            while vk < v_names.len() {
+                let pfx: str = cat3("x->v.v", u64_s(vk), ".")
+                w3(mut db, "case ", u64_s(vk), ":")
+                let t2: u64 = 0u64
+                while t2 < v_tt[vk].len() {
+                    let acc: str = cat3(pfx, "a", u64_s(t2))
+                    if canon_ty_key(env, v_tt[vk][t2], 0u32) == self_ckey { emit_wl_push_child(mut db, cname, acc) }
+                    else { db.push_str(emit_dec_stmt(mut env, mut reg, v_tt[vk][t2], acc)) }
+                    t2 = t2 + 1u64
+                }
+                let f2: u64 = 0u64
+                while f2 < v_rt[vk].len() {
+                    let acc: str = cat2(pfx, mangle_field_name(v_rn[vk][f2]))
+                    if canon_ty_key(env, v_rt[vk][f2], 0u32) == self_ckey { emit_wl_push_child(mut db, cname, acc) }
+                    else { db.push_str(emit_dec_stmt(mut env, mut reg, v_rt[vk][f2], acc)) }
+                    f2 = f2 + 1u64
+                }
+                db.push_str("break;"); vk = vk + 1u64
+            }
+            db.push_str("default:break;}taut_box_free(x);if(_next){x=_next;}else if(_wlen>0u){x=_wl[--_wlen];}else break;}if(_heap)free(_wl);}\n")
         }
+        reg.helpers_rc.push_str(sb_to_str(move db))
+
+        // Eq: iterative structural equality (tail-loop or pair-worklist)
+        let eqb = std.bytes.Bytes.new()
+        w5(mut eqb, "static TAUT_UNUSED bool taut_eq_", cname, "(", cname, " a,")
+        w2(mut eqb, cname, " b){")
+        if max_self <= 1u64 {
+            eqb.push_str("for(;;){if(a==b)return true;if(!a||!b||a->tag!=b->tag)return false;switch(a->tag){")
+            let ve: u64 = 0u64
+            while ve < v_names.len() {
+                w3(mut eqb, "case ", u64_s(ve), ":{")
+                let has_sf: bool = false; let sf_acc_a: str = ""; let sf_acc_b: str = ""
+                let te: u64 = 0u64
+                while te < v_tt[ve].len() {
+                    let s: str = cat2("a", u64_s(te))
+                    let aa: str = cat4("a->v.v", u64_s(ve), ".", s); let bb: str = cat4("b->v.v", u64_s(ve), ".", s)
+                    if canon_ty_key(env, v_tt[ve][te], 0u32) == self_ckey { has_sf = true; sf_acc_a = aa; sf_acc_b = bb }
+                    else { w3(mut eqb, "if(!(", emit_eq_expr(mut env, mut reg, v_tt[ve][te], aa, bb), "))return false;") }
+                    te = te + 1u64
+                }
+                let fe: u64 = 0u64
+                while fe < v_rt[ve].len() {
+                    let mf: str = mangle_field_name(v_rn[ve][fe])
+                    let aa: str = cat4("a->v.v", u64_s(ve), ".", mf); let bb: str = cat4("b->v.v", u64_s(ve), ".", mf)
+                    if canon_ty_key(env, v_rt[ve][fe], 0u32) == self_ckey { has_sf = true; sf_acc_a = aa; sf_acc_b = bb }
+                    else { w3(mut eqb, "if(!(", emit_eq_expr(mut env, mut reg, v_rt[ve][fe], aa, bb), "))return false;") }
+                    fe = fe + 1u64
+                }
+                if has_sf { w5(mut eqb, "a=", sf_acc_a, ";b=", sf_acc_b, ";break;}") }
+                else { eqb.push_str("return true;}") }
+                ve = ve + 1u64
+            }
+            eqb.push_str("default:return false;}}}\n")
+        } else {
+            eqb.push_str("if(a==b)return true;if(!a||!b)return false;")
+            w5(mut eqb, cname, " _sa[64],_sb[64];", cname, "* _wa=_sa;", cname)
+            eqb.push_str("* _wb=_sb;size_t _wlen=0u,_wcap=64u;bool _heap=false;for(;;){if(a!=b){if(!a||!b||a->tag!=b->tag){if(_heap){free(_wa);free(_wb);}return false;}")
+            w3(mut eqb, cname, " _na=NULL,_nb=NULL;switch(a->tag){", "")
+            let ve: u64 = 0u64
+            while ve < v_names.len() {
+                w3(mut eqb, "case ", u64_s(ve), ":{")
+                let te: u64 = 0u64
+                while te < v_tt[ve].len() {
+                    let s: str = cat2("a", u64_s(te))
+                    let aa: str = cat4("a->v.v", u64_s(ve), ".", s); let bb: str = cat4("b->v.v", u64_s(ve), ".", s)
+                    if canon_ty_key(env, v_tt[ve][te], 0u32) == self_ckey { emit_wl_push_eq_pair(mut eqb, cname, aa, bb) }
+                    else { w3(mut eqb, "if(!(", emit_eq_expr(mut env, mut reg, v_tt[ve][te], aa, bb), ")){if(_heap){free(_wa);free(_wb);}return false;}") }
+                    te = te + 1u64
+                }
+                let fe: u64 = 0u64
+                while fe < v_rt[ve].len() {
+                    let mf: str = mangle_field_name(v_rn[ve][fe])
+                    let aa: str = cat4("a->v.v", u64_s(ve), ".", mf); let bb: str = cat4("b->v.v", u64_s(ve), ".", mf)
+                    if canon_ty_key(env, v_rt[ve][fe], 0u32) == self_ckey { emit_wl_push_eq_pair(mut eqb, cname, aa, bb) }
+                    else { w3(mut eqb, "if(!(", emit_eq_expr(mut env, mut reg, v_rt[ve][fe], aa, bb), ")){if(_heap){free(_wa);free(_wb);}return false;}") }
+                    fe = fe + 1u64
+                }
+                eqb.push_str("break;}"); ve = ve + 1u64
+            }
+            eqb.push_str("default:{if(_heap){free(_wa);free(_wb);}return false;}}if(_na){a=_na;b=_nb;continue;}}if(_wlen>0u){_wlen--;a=_wa[_wlen];b=_wb[_wlen];}else break;}if(_heap){free(_wa);free(_wb);}return true;}\n")
+        }
+        reg.helpers_eq.push_str(sb_to_str(move eqb))
+    } else {
+        if any_rc {
+            let pass: u8 = 0u8
+            while pass < 2u8 {
+                let is_inc: bool = pass == 0u8
+                let buf = std.bytes.Bytes.new()
+                w5(mut buf, "static TAUT_UNUSED void ", if is_inc { "taut_inc_" } else { "taut_dec_" }, cname, "(", cname)
+                buf.push_str(" x){switch(x.tag){")
+                let vk: u64 = 0u64
+                while vk < v_names.len() {
+                    let pfx: str = cat3("x.v.v", u64_s(vk), ".")
+                    w3(mut buf, "case ", u64_s(vk), ":")
+                    let t2: u64 = 0u64; while t2 < v_tt[vk].len() { buf.push_str(rc_op_stmt(mut env, mut reg, v_tt[vk][t2], cat3(pfx, "a", u64_s(t2)), is_inc)); t2 = t2 + 1u64 }
+                    let f2: u64 = 0u64; while f2 < v_rt[vk].len() { buf.push_str(rc_op_stmt(mut env, mut reg, v_rt[vk][f2], cat2(pfx, mangle_field_name(v_rn[vk][f2])), is_inc)); f2 = f2 + 1u64 }
+                    buf.push_str("break;"); vk = vk + 1u64
+                }
+                buf.push_str("default:break;}}\n"); reg.helpers_rc.push_str(sb_to_str(move buf)); pass = pass + 1u8
+            }
+        }
+        let eqb = std.bytes.Bytes.new()
+        w4(mut eqb, "static TAUT_UNUSED bool taut_eq_", cname, "(", cname)
+        w3(mut eqb, " a,", cname, " b){if(a.tag!=b.tag)return false;switch(a.tag){")
+        let ve: u64 = 0u64
+        while ve < v_names.len() {
+            w3(mut eqb, "case ", u64_s(ve), ":return ")
+            let any_e: bool = false
+            let te: u64 = 0u64
+            while te < v_tt[ve].len() {
+                if any_e { eqb.push_str("&&") }; any_e = true
+                let s: str = cat2("a", u64_s(te))
+                eqb.push_str(emit_eq_expr(mut env, mut reg, v_tt[ve][te], cat4("a.v.v", u64_s(ve), ".", s), cat4("b.v.v", u64_s(ve), ".", s))); te = te + 1u64
+            }
+            let fe: u64 = 0u64
+            while fe < v_rt[ve].len() {
+                if any_e { eqb.push_str("&&") }; any_e = true
+                let mf: str = mangle_field_name(v_rn[ve][fe])
+                eqb.push_str(emit_eq_expr(mut env, mut reg, v_rt[ve][fe], cat4("a.v.v", u64_s(ve), ".", mf), cat4("b.v.v", u64_s(ve), ".", mf))); fe = fe + 1u64
+            }
+            if !any_e { eqb.push_str("true") }; eqb.push_str(";"); ve = ve + 1u64
+        }
+        eqb.push_str("default:return false;}}\n"); reg.helpers_eq.push_str(sb_to_str(move eqb))
     }
-    let eqb = std.bytes.Bytes.new()
-    w4(mut eqb, "static inline TAUT_UNUSED bool taut_eq_", cname, "(", cname)
-    w3(mut eqb, " a,", cname, " b){if(a.tag!=b.tag)return false;switch(a.tag){")
-    let ve: u64 = 0u64
-    while ve < v_names.len() {
-        w3(mut eqb, "case ", u64_s(ve), ":return ")
-        let any_e: bool = false
-        let te: u64 = 0u64
-        while te < v_tt[ve].len() {
-            if any_e { eqb.push_str("&&") }; any_e = true
-            let s: str = cat2("a", u64_s(te))
-            eqb.push_str(emit_eq_expr(env, mut reg, v_tt[ve][te], cat4("a.v.v", u64_s(ve), ".", s), cat4("b.v.v", u64_s(ve), ".", s))); te = te + 1u64
-        }
-        let fe: u64 = 0u64
-        while fe < v_rt[ve].len() {
-            if any_e { eqb.push_str("&&") }; any_e = true
-            let mf: str = mangle_field_name(v_rn[ve][fe])
-            eqb.push_str(emit_eq_expr(env, mut reg, v_rt[ve][fe], cat4("a.v.v", u64_s(ve), ".", mf), cat4("b.v.v", u64_s(ve), ".", mf))); fe = fe + 1u64
-        }
-        if !any_e { eqb.push_str("true") }; eqb.push_str(";"); ve = ve + 1u64
-    }
-    eqb.push_str("default:return false;}}\n"); reg.helpers_eq.push_str(sb_to_str(move eqb))
+
+    // Print (works for both boxed and unboxed ADTs!)
+    let sep: view str = if is_boxed { "->" } else { "." }
     let prb = std.bytes.Bytes.new()
-    w5(mut prb, "static inline TAUT_UNUSED void taut_print_", cname, "(", cname, " v){switch(v.tag){")
+    w5(mut prb, "static TAUT_UNUSED void taut_print_", cname, "(", cname, " v){")
+    if is_boxed { prb.push_str("if(!v){fputs(\"null\",stdout);return;}") }
+    w3(mut prb, "switch(v", sep, "tag){")
     let vp: u64 = 0u64
     while vp < v_names.len() {
         w3(mut prb, "case ", u64_s(vp), ":")
         let vs: str = u64_s(vp)
+        let vpfx: str = cat4("v", sep, "v.v", vs)
         if is_error {
             let hdr: str = cat5("{\"kind\":\"", cat5(mod_name, ".", type_name, ".", v_names[vp]), "\",\"message\":\"", v_names[vp], "\",\"details\":{")
             w3(mut prb, "fputs(", format_c_str_lit(hdr), ",stdout);")
@@ -687,7 +1600,7 @@ fn emit_tagged_union_type(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, c
             while fp < v_rt[vp].len() {
                 if fp > 0u64 { prb.push_str("putchar(',');") }
                 w3(mut prb, "fputs(", format_c_str_lit(cat3("\"", v_rn[vp][fp], "\":")), ",stdout);")
-                prb.push_str(emit_json_print_stmt(env, mut reg, v_rt[vp][fp], cat4("v.v.v", vs, ".", mangle_field_name(v_rn[vp][fp]))))
+                prb.push_str(emit_json_print_stmt(mut env, mut reg, v_rt[vp][fp], cat3(vpfx, ".", mangle_field_name(v_rn[vp][fp]))))
                 fp = fp + 1u64
             }
             prb.push_str("fputs(\"}}\",stdout);")
@@ -696,7 +1609,7 @@ fn emit_tagged_union_type(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, c
             let tp: u64 = 0u64
             while tp < v_tt[vp].len() {
                 if tp > 0u64 { prb.push_str("putchar(',');") }
-                prb.push_str(emit_json_print_stmt(env, mut reg, v_tt[vp][tp], cat4("v.v.v", vs, ".a", u64_s(tp))))
+                prb.push_str(emit_json_print_stmt(mut env, mut reg, v_tt[vp][tp], cat3(vpfx, ".a", u64_s(tp))))
                 tp = tp + 1u64
             }
             prb.push_str("fputs(\"]}\",stdout);")
@@ -705,7 +1618,7 @@ fn emit_tagged_union_type(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, c
             let fp: u64 = 0u64
             while fp < v_rt[vp].len() {
                 w3(mut prb, "fputs(", format_c_str_lit(cat3(",\"", v_rn[vp][fp], "\":")), ",stdout);")
-                prb.push_str(emit_json_print_stmt(env, mut reg, v_rt[vp][fp], cat4("v.v.v", vs, ".", mangle_field_name(v_rn[vp][fp]))))
+                prb.push_str(emit_json_print_stmt(mut env, mut reg, v_rt[vp][fp], cat3(vpfx, ".", mangle_field_name(v_rn[vp][fp]))))
                 fp = fp + 1u64
             }
             prb.push_str("putchar('}');")
@@ -715,43 +1628,69 @@ fn emit_tagged_union_type(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, c
     prb.push_str("default:fputs(\"null\",stdout);break;}}\n"); reg.helpers_print.push_str(sb_to_str(move prb))
 }
 
-pub fn error_def_is_rc(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, def: taut_typecheck.DefId) -> bool {
-    match env.error_by_def.get_view(def.raw) {
-        .Some(idx) => { let vis: std.Set<u32> = std.Set.new(); variants_have_rc(env, mut reg, env.errors[idx.to_owned().to_u64()].variants.view_of(), mut vis) }
+pub fn error_def_is_rc(mut env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, def: taut_typecheck.DefId) -> bool {
+    let ei_opt: Option<u32> = match env.error_by_def.get_view(def.raw) { .Some(v) => .Some(v.to_owned()), .None => .None }
+    match ei_opt {
+        .Some(idx) => {
+            let ei: u64 = idx.to_u64()
+            let vis: std.Set<str> = std.Set.new()
+            let vn: u64 = env.errors[ei].variants.len(); let vi: u64 = 0u64
+            while vi < vn {
+                let tn: u64 = env.errors[ei].variants[vi].tuple_types.len(); let ti: u64 = 0u64
+                while ti < tn { if ty_is_rc(mut env, mut reg, env.errors[ei].variants[vi].tuple_types[ti], mut vis) { return true }; ti = ti + 1u64 }
+                let fn_: u64 = env.errors[ei].variants[vi].field_types.len(); let fi: u64 = 0u64
+                while fi < fn_ { if ty_is_rc(mut env, mut reg, env.errors[ei].variants[vi].field_types[fi], mut vis) { return true }; fi = fi + 1u64 }
+                vi = vi + 1u64
+            }
+            false
+        }
         .None => false,
     }
 }
 
 @inline(never)
-pub fn ensure_error_def_c(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, def: taut_typecheck.DefId) -> (str, bool) {
-    match env.error_by_def.get_view(def.raw) {
+pub fn ensure_error_def_c(mut env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, def: taut_typecheck.DefId) -> (str, bool) {
+    let ei_opt: Option<u32> = match env.error_by_def.get_view(def.raw) { .Some(v) => .Some(v.to_owned()), .None => .None }
+    match ei_opt {
         .Some(idx) => {
-            let ei: u64 = idx.to_owned().to_u64()
-            let mn: view str = env.modules[env.errors[ei].mod_idx.to_u64()].name
-            let cn: str = mangle_mod_type(mn, env.errors[ei].name)
-            if reg_once(mut reg, cn.clone()) {
-                emit_tagged_union_type(env, mut reg, cn, mn, env.errors[ei].name, env.errors[ei].variants.view_of(), true)
+            let ei: u64 = idx.to_u64()
+            let mn: str = env.modules[env.errors[ei].mod_idx.to_u64()].name.clone()
+            let en: str = env.errors[ei].name.clone()
+            let cn: str = mangle_mod_type(mn, en)
+            if reg_once(mut reg, cat2("ty:", cn)) {
+                let vs: Vec<taut_typecheck.VariantInfo> = Vec.new()
+                let vn: u64 = env.errors[ei].variants.len(); let vi: u64 = 0u64
+                while vi < vn {
+                    let v: view taut_typecheck.VariantInfo = env.errors[ei].variants[vi]
+                    let tts: Vec<taut_typecheck.TypeId> = Vec.new(); let ti: u64 = 0u64
+                    while ti < v.tuple_types.len() { tts.push(v.tuple_types[ti]); ti = ti + 1u64 }
+                    let fns: Vec<str> = Vec.new(); let fts: Vec<taut_typecheck.TypeId> = Vec.new(); let fi: u64 = 0u64
+                    while fi < v.field_names.len() { fns.push(v.field_names[fi].clone()); fts.push(v.field_types[fi]); fi = fi + 1u64 }
+                    vs.push(taut_typecheck.VariantInfo { name: v.name.clone(), is_tuple: v.is_tuple, is_record: v.is_record, tuple_types: tts, field_names: fns, field_types: fts })
+                    vi = vi + 1u64
+                }
+                emit_tagged_union_type(mut env, mut reg, cn, cat2("er", u64_s(def.raw.to_u64())), false, mn, en, vs.view_of(), true)
             }
-            (cn, error_def_is_rc(env, mut reg, def))
+            (cn, error_def_is_rc(mut env, mut reg, def))
         }
         .None => ("int32_t", false),
     }
 }
 
 @inline(never)
-pub fn ensure_result_type(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, ok_ty: taut_typecheck.TypeId, err_c: view str, err_rc: bool, err_dec: view str) -> str {
-    let ok_c: str = ensure_c_type(env, mut reg, ok_ty)
+pub fn ensure_result_type(mut env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, ok_ty: taut_typecheck.TypeId, err_c: view str, err_rc: bool, err_dec: view str) -> str {
+    let ok_c: str = ensure_c_type(mut env, mut reg, ok_ty)
     let key: str = cat4("res:", canon_ty_key(env, ok_ty, 0u32), "|", err_c)
     match reg.res_names.get_view_str(key) { .Some(v) => return v.to_owned(), .None => {} }
     let cn: str = cat2("TautRes_", u64_s(reg.next_res_id.to_u64())); reg.next_res_id = reg.next_res_id + 1u32
     reg.res_names.insert(key, cn.clone())
     w5(mut reg.decls_fwd, "typedef struct ", cn, " ", cn, ";\n")
-    w5(mut reg.decls_body, "struct ", cn, "{bool is_fail;union{", ok_c, " ok;")
-    w2(mut reg.decls_body, err_c, " err;}v;};\n")
-    let ok_rc: bool = is_rc_type(env, mut reg, ok_ty)
+    w5(mut reg.decls_body_val, "struct ", cn, "{bool is_fail;union{", ok_c, " ok;")
+    w2(mut reg.decls_body_val, err_c, " err;}v;};\n")
+    let ok_rc: bool = is_rc_type(mut env, mut reg, ok_ty)
     if ok_rc || err_rc {
-        let ok_d: str = if ok_rc { emit_dec_stmt(env, mut reg, ok_ty, "r.v.ok") } else { "" }
-        w5(mut reg.helpers_rc, "static inline TAUT_UNUSED void taut_dec_", cn, "(", cn, " r){")
+        let ok_d: str = if ok_rc { emit_dec_stmt(mut env, mut reg, ok_ty, "r.v.ok") } else { "" }
+        w5(mut reg.helpers_rc, "static TAUT_UNUSED void taut_dec_", cn, "(", cn, " r){")
         if err_rc { w3(mut reg.helpers_rc, "if(r.is_fail){", err_dec, "(r.v.err);}") }
         if ok_rc { if err_rc { w3(mut reg.helpers_rc, "else{", ok_d, "}") } else { w3(mut reg.helpers_rc, "if(!r.is_fail){", ok_d, "}") } }
         reg.helpers_rc.push_str("}\n")
@@ -759,9 +1698,9 @@ pub fn ensure_result_type(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, o
     cn
 }
 
-pub fn ensure_fn_error_type(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, fails_defs: [taut_typecheck.DefId]) -> (str, bool, str, str) {
+pub fn ensure_fn_error_type(mut env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry, fails_defs: [taut_typecheck.DefId]) -> (str, bool, str, str) {
     if fails_defs.len() == 1u64 {
-        let (cn, rc) = ensure_error_def_c(env, mut reg, fails_defs[0u64])
+        let (cn, rc) = ensure_error_def_c(mut env, mut reg, fails_defs[0u64])
         return (cn.clone(), rc, cat2("taut_dec_", cn), cat2("taut_print_", cn))
     }
     let sorted: Vec<u32> = Vec.with_capacity(fails_defs.len())
@@ -777,27 +1716,27 @@ pub fn ensure_fn_error_type(env: taut_typecheck.TypeEnv, mut reg: CTypeRegistry,
             let nm: str = cat2("TautES_", u64_s(reg.next_err_set_id.to_u64())); reg.next_err_set_id = reg.next_err_set_id + 1u32
             reg.err_set_names.insert(key, nm.clone())
             let ecs: Vec<str> = Vec.new(); let ercs: Vec<bool> = Vec.new(); let any_rc: bool = false
-            let k: u64 = 0u64; while k < sorted.len() { let (ec, rc) = ensure_error_def_c(env, mut reg, taut_typecheck.DefId { raw: sorted[k] }); if rc { any_rc = true }; ecs.push(ec); ercs.push(rc); k = k + 1u64 }
+            let k: u64 = 0u64; while k < sorted.len() { let (ec, rc) = ensure_error_def_c(mut env, mut reg, taut_typecheck.DefId { raw: sorted[k] }); if rc { any_rc = true }; ecs.push(ec); ercs.push(rc); k = k + 1u64 }
             w5(mut reg.decls_fwd, "typedef struct ", nm, " ", nm, ";\n")
-            w3(mut reg.decls_body, "struct ", nm, "{int32_t kind;union{")
-            let p: u64 = 0u64; while p < ecs.len() { w4(mut reg.decls_body, ecs[p], " e", u64_s(p), ";"); p = p + 1u64 }
-            reg.decls_body.push_str("}v;};\n")
+            w3(mut reg.decls_body_val, "struct ", nm, "{int32_t kind;union{")
+            let p: u64 = 0u64; while p < ecs.len() { w4(mut reg.decls_body_val, ecs[p], " e", u64_s(p), ";"); p = p + 1u64 }
+            reg.decls_body_val.push_str("}v;};\n")
             if any_rc {
                 let pass: u8 = 0u8
                 while pass < 2u8 {
                     let is_inc: bool = pass == 0u8
-                    w5(mut reg.helpers_rc, "static inline TAUT_UNUSED void ", if is_inc { "taut_inc_" } else { "taut_dec_" }, nm, "(", nm)
+                    w5(mut reg.helpers_rc, "static TAUT_UNUSED void ", if is_inc { "taut_inc_" } else { "taut_dec_" }, nm, "(", nm)
                     reg.helpers_rc.push_str(" x){switch(x.kind){")
                     let q: u64 = 0u64; while q < ecs.len() { if ercs[q] { w5(mut reg.helpers_rc, "case ", u64_s(q), ":", if is_inc { "taut_inc_" } else { "taut_dec_" }, ecs[q]); w3(mut reg.helpers_rc, "(x.v.e", u64_s(q), ");break;") }; q = q + 1u64 }
                     reg.helpers_rc.push_str("default:break;}}\n"); pass = pass + 1u8
                 }
             }
-            w5(mut reg.helpers_print, "static inline TAUT_UNUSED void taut_print_", nm, "(", nm, " v){switch(v.kind){")
+            w5(mut reg.helpers_print, "static TAUT_UNUSED void taut_print_", nm, "(", nm, " v){switch(v.kind){")
             let q3: u64 = 0u64; while q3 < ecs.len() { w5(mut reg.helpers_print, "case ", u64_s(q3), ":taut_print_", ecs[q3], "(v.v.e"); w2(mut reg.helpers_print, u64_s(q3), ");break;"); q3 = q3 + 1u64 }
             reg.helpers_print.push_str("default:fputs(\"null\",stdout);break;}}\n"); nm
         }
     }
     let any_rc_res: bool = false; let ci: u64 = 0u64
-    while ci < sorted.len() { if error_def_is_rc(env, mut reg, taut_typecheck.DefId { raw: sorted[ci] }) { any_rc_res = true }; ci = ci + 1u64 }
+    while ci < sorted.len() { if error_def_is_rc(mut env, mut reg, taut_typecheck.DefId { raw: sorted[ci] }) { any_rc_res = true }; ci = ci + 1u64 }
     (cn.clone(), any_rc_res, cat2("taut_dec_", cn), cat2("taut_print_", cn))
 }
