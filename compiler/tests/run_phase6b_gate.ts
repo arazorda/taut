@@ -2,7 +2,7 @@
  * Taut Phase 6B (+ 6B-c99 / 6C / 6D / 6F Core / 6E-syntax) — Unified Exit-Gate Runner (`run_phase6b_gate.ts`)
  *
  * Runs:
- *   1. Blood workspace checks & sanitizers (preferring `~/.blood/toolchains/v0.0.25/blood` if present):
+ *   1. Blood workspace checks & sanitizers (using `BLOOD_BIN`, `~/.blood/bin/blood`, or `PATH`):
  *        - `blood check --all-errors`, `blood test`, `blood test --asan`, `blood test --ubsan`
  *   2. Sidecar manifest integrity on BOTH Bun & Node:
  *        - `std/build_manifest.ts --check`
@@ -43,10 +43,9 @@ const STD_DIR = resolve(REPO_ROOT, "std");
 const MAX_OPT3_BYTES = 12 * 1024 * 1024; // 12.00 MiB Phase 6 libc-only cap at --opt 3
 const MAX_OPTZ_BYTES = 8 * 1024 * 1024;  // 8.00 MiB compact libc-only cap at --opt z
 
-const BLOOD_V025 = resolve(homedir(), ".blood/toolchains/v0.0.25/blood");
 const BLOOD_DEFAULT = resolve(homedir(), ".blood/bin/blood");
-const BLOOD_BIN = existsSync(BLOOD_V025)
-  ? BLOOD_V025
+const BLOOD_BIN = process.env.BLOOD_BIN
+  ? process.env.BLOOD_BIN
   : existsSync(BLOOD_DEFAULT)
     ? BLOOD_DEFAULT
     : "blood";
@@ -54,7 +53,7 @@ const BLOOD_BIN = existsSync(BLOOD_V025)
 // Prepend BLOOD_BIN's directory to PATH so child test scripts invoking `blood`
 // directly (e.g. `diff_phase6b_map_boundary.ts`) use the exact same toolchain.
 const CHILD_ENV: NodeJS.ProcessEnv =
-  BLOOD_BIN !== "blood"
+  BLOOD_BIN.includes("/")
     ? {
         ...process.env,
         PATH: `${dirname(BLOOD_BIN)}${delimiter}${process.env.PATH ?? ""}`,
