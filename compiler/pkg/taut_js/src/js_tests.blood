@@ -2647,3 +2647,91 @@ pub export fn run_scoped() -> Int =
     assert js_int.contains("return ((_ctx) => (")
     assert js_int.contains("_r = ((_ctx) => (")
 }
+
+test "js_gap_010_facade_egress_proto_roundtrip_codegen" {
+    let src = r#"module Gap010Codegen
+level L1
+realm shared
+
+pub struct Balance {
+  member_id: Text,
+  amount: Int,
+}
+
+pub struct Step {
+  then: Text,
+  count: Int,
+}
+
+pub type DeletionState =
+  | Active
+  | Pending(Int)
+  | Scheduled { at_day: Int, reason: Text }
+
+pub export fn make_balance(id: Text, amt: Int) -> Balance uses {} =
+  Balance { member_id: id, amount: amt }
+
+pub export fn read_balance(b: Balance) -> Int uses {} = b.amount
+
+pub export fn step_next(s: Step) -> Step uses {} =
+  Step { then: s.then, count: s.count + 1 }
+
+pub export fn transition(st: DeletionState) -> DeletionState uses {} =
+  match st {
+    Active => Pending(7),
+    Pending(d) => Scheduled { at_day: d, reason: "scheduled" },
+    Scheduled { .. } => Active,
+  }
+
+pub export fn echo_rec(r: { x: Int, y: Text }) -> { x: Int, y: Text } uses {} = r
+"#
+    let b = build_js_files(["src/Gap010Codegen.tt"], [src], false)
+    assert b.ok && b.diagnostics.len() == 0u64
+    let pub_js = bytes_to_str_lossy(b.files[0].js)
+    // Egress still freezes non-thenable prototypes (`then: undefined`, `constructor: undefined`).
+    assert pub_js.contains("Object.defineProperty(")
+    assert pub_js.contains("\"then\", { value: undefined, enumerable: false, writable: false, configurable: false }")
+    assert pub_js.contains("\"constructor\", { value: undefined, enumerable: false, writable: false, configurable: false }")
+    // Ingress accepts both plain objects and frozen Taut-egressed prototypes via `_inTautProto$$`.
+    assert pub_js.contains("function _inTautProto$$")
+    assert pub_js.contains("if (!Object.isFrozen(raw) || !Object.isFrozen(_pr)) return false;")
+    assert pub_js.contains("if (Object.getPrototypeOf(_pr) !== Object.prototype) return false;")
+    assert pub_js.contains("if (Object.getOwnPropertySymbols(_pr).length !== 0) return false;")
+    assert pub_js.contains("_pr !== Object.prototype && _pr !== null && !_inTautProto$$")
+    // Strict V8/JSC hygiene preserved.
+    assert !pub_js.contains("Object.create(null)")
+    assert !pub_js.contains("new Array(")
+
+    // Verify no stale bare prototype rejection remains in struct/record/ADT ingress.
+    assert !pub_js.contains("if (_pr !== Object.prototype && _pr !== null) return _bfType(")
+
+    // Also verify HTTP route decodeBody & remote handler validateArgs emit `_inTautProto$$`.
+    let src_api = r#"module Gap010Api
+level L1
+realm shared
+
+pub struct Payload { a: Int, b: Text }
+
+pub remote fn post_pair(a: Int, b: Text) -> Payload
+  http POST "/gap010"
+  auth public
+"#
+    let src_srv = r#"module Gap010Server
+level L1
+realm server
+import Gap010Api
+
+pub remote fn post_pair(a: Int, b: Text) -> Gap010Api.Payload = Gap010Api.Payload { a: a, b: b }
+
+@public
+pub remote fn rpc_pair(p: Gap010Api.Payload) -> Gap010Api.Payload = p
+"#
+    let b_srv = build_js_files(["src/Gap010Api.tt", "src/Gap010Server.tt"], [src_api, src_srv], false)
+    assert b_srv.ok && b_srv.diagnostics.len() == 0u64
+    let srv_pub = bytes_to_str_lossy(b_srv.files[1].js)
+    assert srv_pub.contains("function _inTautProto$$")
+    assert srv_pub.contains("decodeBody(raw)")
+    assert srv_pub.contains("validateArgs(raw)")
+    assert !srv_pub.contains("if (_pr !== Object.prototype && _pr !== null) return { ok: false")
+    assert !srv_pub.contains("Object.create(null)")
+}

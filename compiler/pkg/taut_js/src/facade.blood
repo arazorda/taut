@@ -6,7 +6,9 @@ namespace taut_js
 // Security & performance invariants:
 // - Single-read `Object.hasOwn` ingress into private locals inside `try { ... } catch`
 //   (NEVER inspects attacker-thrown error values in `catch`!).
-// - Strict plain-object check (`proto === Object.prototype || proto === null`).
+// - Strict plain-object check (`proto === Object.prototype || proto === null || _inTautProto(raw, proto)`),
+//   accepting plain objects and frozen Taut-egressed structs/ADTs/records across modules while
+//   rejecting built-ins, class instances, custom prototype chains, and forged non-frozen objects.
 // - Explicit `Object.hasOwn(raw, "__proto__")` rejection (`PrototypePollution`).
 // - Dense array check (`Object.hasOwn(raw, i)`) with single validated safe-int `length <= 1_000_000`.
 // - Astra Phase 0D Opt: `HoistedLenCap` (`raw.length <= N`) enforced BEFORE entering
@@ -559,6 +561,35 @@ fn fg_freeze_proto(cls_name: view str, has_then_field: bool) -> str {
     jw3(mut b, "Object.defineProperty(", cls_name, ".prototype, \"constructor\", { value: undefined, enumerable: false, writable: false, configurable: false });\n")
     jw3(mut b, "Object.freeze(", cls_name, ".prototype);\n")
     try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" }
+}
+
+/// Emits a per-facade helper validating frozen Taut-egressed prototypes
+/// (`fg_freeze_proto`, `_TagObj`/`_TagValObj`/`_TagValsObj`, machine snapshots)
+/// so values returned by one `pub export fn` round-trip seamlessly into another
+/// (same-module or cross-module) while rejecting built-ins, JS class instances,
+/// custom prototype chains, getters/symbols on prototypes, and forged non-frozen objects.
+pub fn ensure_fg_plain_proto_fn(mut fg: FacadeGen) -> str {
+    let fn_nm: str = "_inTautProto$$${fg.helper_ns}"
+    if !fg.generated_ingress.contains("__taut_proto") {
+        fg.generated_ingress.insert("__taut_proto")
+        let b = std.bytes.Bytes.new()
+        jw3(mut b, "function ", fn_nm, "(raw, _pr) {\n")
+        b.push_str("  if (!Object.isFrozen(raw) || !Object.isFrozen(_pr)) return false;\n")
+        b.push_str("  if (Object.getPrototypeOf(_pr) !== Object.prototype) return false;\n")
+        b.push_str("  if (Object.getOwnPropertySymbols(_pr).length !== 0) return false;\n")
+        b.push_str("  const _cd = Object.getOwnPropertyDescriptor(_pr, \"constructor\");\n")
+        b.push_str("  if (!_cd || !(\"value\" in _cd) || _cd.value !== undefined || _cd.enumerable || _cd.writable || _cd.configurable) return false;\n")
+        b.push_str("  const _pns = Object.getOwnPropertyNames(_pr);\n")
+        b.push_str("  if (_pns.length === 1) return true;\n")
+        b.push_str("  if (_pns.length === 2) {\n")
+        b.push_str("    const _td = Object.getOwnPropertyDescriptor(_pr, \"then\");\n")
+        b.push_str("    return !!(_td && \"value\" in _td && _td.value === undefined && !_td.enumerable && !_td.writable && !_td.configurable);\n")
+        b.push_str("  }\n")
+        b.push_str("  return false;\n")
+        b.push_str("}\n")
+        fg.ingress_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+    }
+    fn_nm
 }
 
 fn fg_unwrap_rep_ty(env: taut_typecheck.TypeEnv, pool: taut_typecheck.TypePool, ty: taut_typecheck.TypeId) -> taut_typecheck.TypeId {
@@ -1399,8 +1430,9 @@ fn ensure_struct_ingress(
     jwu(mut b, (MAX_BOUNDARY_NODES).to_u64())
     jw3(mut b, ") return _bfCap(\"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", ", fg_json_str(s.name), ", secret);\n")
     jw3(mut b, "  if (raw === null || typeof raw !== \"object\") return _bfType(", fg_json_str(s.name), ", secret);\n")
+    let pp_fn = ensure_fg_plain_proto_fn(mut fg)
     b.push_str("  const _pr = Object.getPrototypeOf(raw);\n")
-    jw3(mut b, "  if (_pr !== Object.prototype && _pr !== null) return _bfType(", fg_json_str(s.name), ", secret);\n")
+    jw5(mut b, "  if (_pr !== Object.prototype && _pr !== null && !", pp_fn, "(raw, _pr)) return _bfType(", fg_json_str(s.name), ", secret);\n")
     jw3(mut b, "  if (Object.hasOwn(raw, \"__proto__\")) return _bfProto(", fg_json_str(s.name), ", secret);\n")
     if !has_ctor_field {
         jw3(mut b, "  if (Object.hasOwn(raw, \"constructor\")) return _bfProto(", fg_json_str(s.name), ", secret);\n")
@@ -1521,8 +1553,9 @@ fn ensure_record_ingress(
     jwu(mut b, (MAX_BOUNDARY_NODES).to_u64())
     jw(mut b, ") return _bfCap(\"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", \"Record\", secret);\n")
     b.push_str("  if (raw === null || typeof raw !== \"object\") return _bfType(\"Record\", secret);\n")
+    let pp_fn = ensure_fg_plain_proto_fn(mut fg)
     b.push_str("  const _pr = Object.getPrototypeOf(raw);\n")
-    b.push_str("  if (_pr !== Object.prototype && _pr !== null) return _bfType(\"Record\", secret);\n")
+    jw3(mut b, "  if (_pr !== Object.prototype && _pr !== null && !", pp_fn, "(raw, _pr)) return _bfType(\"Record\", secret);\n")
     b.push_str("  if (Object.hasOwn(raw, \"__proto__\")) return _bfProto(\"Record\", secret);\n")
     if !has_ctor_field {
         b.push_str("  if (Object.hasOwn(raw, \"constructor\")) return _bfProto(\"Record\", secret);\n")
@@ -1702,8 +1735,9 @@ fn ensure_adt_ingress(
         cvi = cvi + 1u64
     }
     jw3(mut b, "  if (raw === null || typeof raw !== \"object\") return _bfType(", fg_json_str(a.name), ", secret);\n")
+    let pp_fn = ensure_fg_plain_proto_fn(mut fg)
     b.push_str("  const _pr = Object.getPrototypeOf(raw);\n")
-    jw3(mut b, "  if (_pr !== Object.prototype && _pr !== null) return _bfType(", fg_json_str(a.name), ", secret);\n")
+    jw5(mut b, "  if (_pr !== Object.prototype && _pr !== null && !", pp_fn, "(raw, _pr)) return _bfType(", fg_json_str(a.name), ", secret);\n")
     jw3(mut b, "  if (Object.hasOwn(raw, \"__proto__\")) return _bfProto(", fg_json_str(a.name), ", secret);\n")
     if !any_ctor_field {
         jw3(mut b, "  if (Object.hasOwn(raw, \"constructor\")) return _bfProto(", fg_json_str(a.name), ", secret);\n")
@@ -3214,7 +3248,8 @@ fn fg_emit_nonreg_in_val_js(
             jwu(mut b, (MAX_BOUNDARY_NODES).to_u64())
             jw(mut b, ") return _bfCap(\"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", \"Record\", _rs); ")
             b.push_str("if (_rr === null || typeof _rr !== \"object\") return _bfType(\"Record\", _rs); ")
-            b.push_str("const _rp = Object.getPrototypeOf(_rr); if (_rp !== Object.prototype && _rp !== null) return _bfType(\"Record\", _rs); ")
+            let pp_fn = ensure_fg_plain_proto_fn(mut fg)
+            jw3(mut b, "const _rp = Object.getPrototypeOf(_rr); if (_rp !== Object.prototype && _rp !== null && !", pp_fn, "(_rr, _rp)) return _bfType(\"Record\", _rs); ")
             b.push_str("if (Object.hasOwn(_rr, \"__proto__\")) return _bfProto(\"Record\", _rs); ")
             let i: u32 = 0u32
             while i < fields.len {
@@ -3363,8 +3398,9 @@ fn ensure_nonreg_adt_ingress(
         return fn_nm
     }
     jw3(mut b, "  if (raw === null || typeof raw !== \"object\") return _bfType(", fg_json_str(a.name), ", secret);\n")
+    let pp_fn = ensure_fg_plain_proto_fn(mut fg)
     b.push_str("  const _pr = Object.getPrototypeOf(raw);\n")
-    jw3(mut b, "  if (_pr !== Object.prototype && _pr !== null) return _bfType(", fg_json_str(a.name), ", secret);\n")
+    jw5(mut b, "  if (_pr !== Object.prototype && _pr !== null && !", pp_fn, "(raw, _pr)) return _bfType(", fg_json_str(a.name), ", secret);\n")
     jw3(mut b, "  if (Object.hasOwn(raw, \"__proto__\")) return _bfProto(", fg_json_str(a.name), ", secret);\n")
     jw3(mut b, "  if (!Object.hasOwn(raw, \"tag\")) return _bfMiss(\"tag\", ", fg_json_str(a.name), ", secret);\n")
     b.push_str("  const _tag = raw.tag;\n")
@@ -3498,8 +3534,9 @@ fn ensure_nonreg_struct_ingress(
     jwu(mut b, (MAX_BOUNDARY_NODES).to_u64())
     jw3(mut b, ") return _bfCap(\"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", ", fg_json_str(s.name), ", secret);\n")
     jw3(mut b, "  if (raw === null || typeof raw !== \"object\") return _bfType(", fg_json_str(s.name), ", secret);\n")
+    let pp_fn = ensure_fg_plain_proto_fn(mut fg)
     b.push_str("  const _pr = Object.getPrototypeOf(raw);\n")
-    jw3(mut b, "  if (_pr !== Object.prototype && _pr !== null) return _bfType(", fg_json_str(s.name), ", secret);\n")
+    jw5(mut b, "  if (_pr !== Object.prototype && _pr !== null && !", pp_fn, "(raw, _pr)) return _bfType(", fg_json_str(s.name), ", secret);\n")
     jw3(mut b, "  if (Object.hasOwn(raw, \"__proto__\")) return _bfProto(", fg_json_str(s.name), ", secret);\n")
     let fi: u64 = 0u64
     while fi < s.field_names.len() {
@@ -5253,8 +5290,9 @@ pub fn emit_remote_handler_facade(
     hb.push_str("  validateArgs(raw) {\n")
     hb.push_str("    if (!raw || typeof raw !== \"object\" || Array.isArray(raw)) return { ok: false };\n")
     hb.push_str("    try {\n")
+    let pp_fn = ensure_fg_plain_proto_fn(mut fg)
     hb.push_str("      const _pr = Object.getPrototypeOf(raw);\n")
-    hb.push_str("      if (_pr !== Object.prototype && _pr !== null) return { ok: false };\n")
+    jw3(mut hb, "      if (_pr !== Object.prototype && _pr !== null && !", pp_fn, "(raw, _pr)) return { ok: false };\n")
     hb.push_str("      if (Object.hasOwn(raw, \"__proto__\")) return { ok: false };\n")
     let has_ctor_param: bool = false
     let has_proto_param: bool = false
