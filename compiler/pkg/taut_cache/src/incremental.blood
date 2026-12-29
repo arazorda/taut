@@ -933,9 +933,27 @@ fn dts_bytes_rt_mask(b: view std.bytes.Bytes) -> u64 {
     out
 }
 
+fn std_companion_rt_mask_for_module(mod_name: view str) -> u64 {
+    if mod_name == "Std.HttpServer" || mod_name == "Std.Host.Server" {
+        return RT_BIT_HTTP_SRV
+    }
+    if mod_name == "Std.Ui.Router" {
+        return RT_BIT_ROUTER
+    }
+    if mod_name == "Std.Ui.Storage" {
+        return RT_BIT_STORAGE
+    }
+    0u64
+}
+
 @inline(never)
 fn entry_rt_mask(out_dir: view str, e: view TmiEntry) -> u64 needs { std.sys.Fs } {
-    let m: u64 = bytes_rt_mask(e.js_bytes) | dts_bytes_rt_mask(e.dts_bytes)
+    let m: u64 = bytes_rt_mask(e.js_bytes)
+        | dts_bytes_rt_mask(e.dts_bytes)
+        | std_companion_rt_mask_for_module(e.module_name)
+    if bytes_contains_str(e.js_bytes, "export const __tautHttpRoutes =") {
+        m = m | RT_BIT_HTTP_SRV
+    }
     let internal_p: str = "${out_dir}/_internal/${e.module_name}.mjs"
     let raw: str = try {
         std.sys.Fs.read_text(internal_p)?
@@ -946,7 +964,14 @@ fn entry_rt_mask(out_dir: view str, e: view TmiEntry) -> u64 needs { std.sys.Fs 
 }
 
 fn file_rt_mask(f: view taut_js.EmittedJsFile) -> u64 {
-    bytes_rt_mask(f.js) | bytes_rt_mask(f.internal_js) | dts_bytes_rt_mask(f.dts)
+    let m: u64 = bytes_rt_mask(f.js)
+        | bytes_rt_mask(f.internal_js)
+        | dts_bytes_rt_mask(f.dts)
+        | std_companion_rt_mask_for_module(f.module_name)
+    if bytes_contains_str(f.js, "export const __tautHttpRoutes =") {
+        m = m | RT_BIT_HTTP_SRV
+    }
+    m
 }
 
 @inline(never)
@@ -2104,7 +2129,7 @@ fn prune_tautc_sourcemaps(out_dir: view str, mut diags: Vec<taut_typecheck.DeclD
 fn write_out_stamp(cache_dir: view str, out_dir: view str, mut stamp_map: std.Map<str, str>, mod_names: view Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
     stamp_set(mut stamp_map, "@mods", join_sorted_mods(mod_names))
     let out = std.bytes.Bytes.new()
-    let meta_keys: [str; 31] = [
+    let meta_keys: [str; 32] = [
         "@runtime",
         "@async_runtime",
         "@ui_runtime",
@@ -2135,10 +2160,11 @@ fn write_out_stamp(cache_dir: view str, out_dir: view str, mut stamp_map: std.Ma
         "@linked_rt",
         "@rt_mask",
         "@package_json",
+        "@shims",
         "@mods",
     ]
     let ki: u64 = 0u64
-    while ki < 31u64 {
+    while ki < 32u64 {
         let mk: view str = meta_keys[ki]
         match stamp_get(stamp_map, mk) {
             .Some(mv) => {
@@ -2150,6 +2176,21 @@ fn write_out_stamp(cache_dir: view str, out_dir: view str, mut stamp_map: std.Ma
             .None => (),
         }
         ki = ki + 1u64
+    }
+    let shims_list: Vec<str> = parse_csv_stamp(stamp_map, "@shims")
+    let shi: u64 = 0u64
+    while shi < shims_list.len() {
+        let sk: str = "@shim:${shims_list[shi]}"
+        match stamp_get(stamp_map, sk) {
+            .Some(sv) => {
+                out.push_str(sk)
+                out.push_byte(9u8)
+                out.push_str(sv)
+                out.push_byte(10u8)
+            },
+            .None => (),
+        }
+        shi = shi + 1u64
     }
     let i: u64 = 0u64
     while i < mod_names.len() {
@@ -2910,6 +2951,854 @@ fn write_emitted_mod_files_bytes(
     }
 }
 
+// =============================================================================
+// GAP-014 — Tier-2 Dependency & Relative `foreign npm` FFI Shim Collector/Syncer
+// =============================================================================
+
+pub struct ShimPackageRoot {
+    pub pkg_name: str,
+    pub root_dir: str,
+    pub src_dir: str,
+    pub is_dep: bool,
+    pub mod_rel_paths: Vec<str>,
+    pub mod_contents: Vec<str>,
+}
+
+struct FfiShimCopy {
+    src_path: str,
+    dest_rel: str,
+    pkg_root: str,
+}
+
+struct FfiShimPlan {
+    ok: bool,
+    copies: Vec<FfiShimCopy>,
+    extra_std_rt_mask: u64,
+    diagnostics: Vec<taut_typecheck.DeclDiag>,
+}
+
+@inline(never)
+fn parse_csv_stamp(stamp_map: view std.Map<str, str>, key: view str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match stamp_get(stamp_map, key) {
+        .Some(raw) => {
+            let b: [u8] = raw
+            let ls: u64 = 0u64
+            let p: u64 = 0u64
+            while p <= b.len() {
+                if p == b.len() || b[p] == 44u8 {
+                    if p > ls { out.push(raw[ls..p].clone()) }
+                    ls = p + 1u64
+                }
+                p = p + 1u64
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+@inline(never)
+fn normalize_lex_path(p: view str) -> str {
+    let is_abs: bool = p.len() > 0u64 && p.byte(0u64) == 47u8
+    let segs: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    let n: u64 = p.len()
+    while i < n {
+        while i < n && p.byte(i) == 47u8 { i = i + 1u64 }
+        let end: u64 = i
+        while end < n && p.byte(end) != 47u8 { end = end + 1u64 }
+        if end > i {
+            let seg: view str = p[i..end]
+            if seg == "." {
+                // skip
+            } else if seg == ".." {
+                if segs.len() > 0u64 && segs[segs.len() - 1u64] != ".." {
+                    let _ = try { segs.pop()? } catch { _ => "" }
+                } else if !is_abs {
+                    segs.push("..")
+                }
+            } else {
+                segs.push(seg.to_owned())
+            }
+        }
+        i = end
+    }
+    let out = std.bytes.Bytes.new()
+    if is_abs { out.push_byte(47u8) }
+    let si: u64 = 0u64
+    while si < segs.len() {
+        if si > 0u64 { out.push_byte(47u8) }
+        out.push_str(segs[si])
+        si = si + 1u64
+    }
+    if !is_abs && segs.len() == 0u64 { return "." }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "." }
+}
+
+@inline(never)
+fn path_parent_dir(p: view str) -> str {
+    let norm: str = normalize_lex_path(p)
+    if norm == "/" || norm == "." { return norm }
+    let i: u64 = norm.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if norm.byte(i) == 47u8 {
+            if i == 0u64 { return "/" }
+            return norm[0u64..i].clone()
+        }
+    }
+    "."
+}
+
+@inline(never)
+fn path_is_within_root(cand: view str, pkg_root: view str) -> bool {
+    let c: str = normalize_lex_path(cand)
+    let r: str = normalize_lex_path(pkg_root)
+    if r == "." {
+        return !c.starts_with("/") && c != ".." && !c.starts_with("../")
+    }
+    if r == "/" {
+        return c.starts_with("/")
+    }
+    c == r || c.starts_with("${r}/")
+}
+
+@inline(never)
+fn is_safe_rel_dest(dest_rel: view str) -> bool {
+    if dest_rel.len() == 0u64 || dest_rel == "." || dest_rel.byte(0u64) == 47u8 {
+        return false
+    }
+    let i: u64 = 0u64
+    let n: u64 = dest_rel.len()
+    while i < n {
+        let ch: u8 = dest_rel.byte(i)
+        if ch == 92u8 || ch == 0u8 || ch == 44u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    if path_has_dotdot(dest_rel) {
+        return false
+    }
+    let norm: str = normalize_lex_path(dest_rel)
+    norm.len() > 0u64 && norm != "." && norm != ".." && !norm.starts_with("../") && !norm.starts_with("/")
+}
+
+fn is_regular_file_shim(p: view str) -> bool needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.stat(p.to_owned())?)
+    } catch {
+        _ => Option.None,
+    }
+    match st_opt {
+        .Some(st) => st.kind != std.sys.FileKind.Dir,
+        .None => false,
+    }
+}
+
+@inline(never)
+fn read_taut_quoted_str(b: [u8], mut pos: u64) -> Option<str> {
+    let n: u64 = b.len()
+    if pos >= n || b[pos] != 34u8 { return Option.None }
+    pos = pos + 1u64
+    let out = std.bytes.Bytes.new()
+    while pos < n {
+        let c: u8 = b[pos]
+        if c == 92u8 && pos + 1u64 < n {
+            let nx: u8 = b[pos + 1u64]
+            if nx == 34u8 { out.push_byte(34u8) }
+            else if nx == 92u8 { out.push_byte(92u8) }
+            else if nx == 110u8 { out.push_byte(10u8) }
+            else if nx == 114u8 { out.push_byte(13u8) }
+            else if nx == 116u8 { out.push_byte(9u8) }
+            else { out.push_byte(nx) }
+            pos = pos + 2u64
+            continue
+        }
+        if c == 34u8 {
+            pos = pos + 1u64
+            let s: str = try { std.bytes.Bytes.into_str(move out)? } catch { _ => return Option.None }
+            return Option.Some(s)
+        }
+        if c == 10u8 { return Option.None }
+        out.push_byte(c)
+        pos = pos + 1u64
+    }
+    Option.None
+}
+
+/// Comment- and string-aware scanner extracting all relative `foreign npm "./..."` / `"../..."`
+/// specifiers from a Taut `.tt` source file without needing a full AST parse.
+@inline(never)
+fn extract_foreign_npm_specs(src: view str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let b: [u8] = src
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        i = skip_ws_and_comments(b, i)
+        if i >= n { break }
+        let ch: u8 = b[i]
+        if ch == 34u8 {
+            let _ = read_taut_quoted_str(b, mut i)
+            continue
+        }
+        if is_ident_start(ch) {
+            let tok_opt: Option<str> = read_ident_tok(b, mut i)
+            match tok_opt {
+                .Some(tok) => {
+                    if tok == "foreign" {
+                        let p: u64 = skip_ws_and_comments(b, i)
+                        let tok2_opt: Option<str> = read_ident_tok(b, mut p)
+                        match tok2_opt {
+                            .Some(tok2) => {
+                                if tok2 == "npm" {
+                                    p = skip_ws_and_comments(b, p)
+                                    match read_taut_quoted_str(b, mut p) {
+                                        .Some(spec) => {
+                                            p = skip_ws_and_comments(b, p)
+                                            match read_ident_tok(b, mut p) {
+                                                .Some(as_kw) => {
+                                                    if as_kw == "as" {
+                                                        if spec.starts_with("./") || spec.starts_with("../") {
+                                                            out.push(spec)
+                                                        }
+                                                        i = p
+                                                    }
+                                                },
+                                                .None => {},
+                                            }
+                                        },
+                                        .None => {},
+                                    }
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                },
+                .None => { i = i + 1u64 },
+            }
+            continue
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn skip_js_ws_and_comments(b: [u8], start: u64) -> u64 {
+    let n: u64 = b.len()
+    let i: u64 = start
+    while i < n {
+        let c: u8 = b[i]
+        if js_ws_ch(c) {
+            i = i + 1u64
+        } else if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
+            i = i + 2u64
+            while i < n && b[i] != 10u8 { i = i + 1u64 }
+        } else if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 {
+            i = i + 2u64
+            while i + 1u64 < n && !(b[i] == 42u8 && b[i + 1u64] == 47u8) { i = i + 1u64 }
+            i = if i + 2u64 <= n { i + 2u64 } else { n }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+@inline(never)
+fn read_js_quoted_str(b: [u8], mut pos: u64) -> Option<str> {
+    let n: u64 = b.len()
+    if pos >= n { return Option.None }
+    let q: u8 = b[pos]
+    if q != 34u8 && q != 39u8 { return Option.None }
+    pos = pos + 1u64
+    let out = std.bytes.Bytes.new()
+    while pos < n {
+        let c: u8 = b[pos]
+        if c == 92u8 && pos + 1u64 < n {
+            out.push_byte(b[pos + 1u64])
+            pos = pos + 2u64
+            continue
+        }
+        if c == q {
+            pos = pos + 1u64
+            let s: str = try { std.bytes.Bytes.into_str(move out)? } catch { _ => return Option.None }
+            return Option.Some(s)
+        }
+        if c == 10u8 { return Option.None }
+        out.push_byte(c)
+        pos = pos + 1u64
+    }
+    Option.None
+}
+
+/// Scans top-level static ESM `import ... from "..."`, `import "..."`, and `export ... from "..."`
+/// declarations inside a JS shim file, skipping comments, strings, templates, and regexes.
+@inline(never)
+fn extract_js_relative_imports(js_src: view str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let b: [u8] = js_src
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    let stmt_start: bool = true
+    let regex_allowed: bool = true
+    let tpl_stack: Vec<u32> = Vec.new()
+    let cur_brace: u32 = 0u32
+    while i < n {
+        let ch: u8 = b[i]
+        if ch == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
+            i = i + 2u64
+            while i < n && b[i] != 10u8 { i = i + 1u64 }
+            continue
+        }
+        if ch == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 {
+            i = i + 2u64
+            while i + 1u64 < n && !(b[i] == 42u8 && b[i + 1u64] == 47u8) { i = i + 1u64 }
+            i = if i + 2u64 <= n { i + 2u64 } else { n }
+            continue
+        }
+        if ch == 47u8 && regex_allowed {
+            i = i + 1u64
+            let in_class: bool = false
+            while i < n {
+                let c: u8 = b[i]
+                if c == 92u8 { i = if i + 2u64 <= n { i + 2u64 } else { n }; continue }
+                if c == 91u8 { in_class = true; i = i + 1u64; continue }
+                if c == 93u8 { in_class = false; i = i + 1u64; continue }
+                if c == 47u8 && !in_class { i = i + 1u64; break }
+                if c == 10u8 { break }
+                i = i + 1u64
+            }
+            while i < n && js_ident_start_ch(b[i]) { i = i + 1u64 }
+            stmt_start = false
+            regex_allowed = false
+            continue
+        }
+        if ch == 34u8 || ch == 39u8 {
+            let q: u8 = ch
+            i = i + 1u64
+            while i < n {
+                let c: u8 = b[i]
+                if c == 92u8 { i = if i + 2u64 <= n { i + 2u64 } else { n }; continue }
+                if c == q { i = i + 1u64; break }
+                i = i + 1u64
+            }
+            stmt_start = false
+            regex_allowed = false
+            continue
+        }
+        if ch == 96u8 {
+            i = i + 1u64
+            while i < n {
+                let c: u8 = b[i]
+                if c == 92u8 { i = if i + 2u64 <= n { i + 2u64 } else { n }; continue }
+                if c == 36u8 && i + 1u64 < n && b[i + 1u64] == 123u8 {
+                    i = i + 2u64
+                    tpl_stack.push(cur_brace)
+                    cur_brace = cur_brace + 1u32
+                    regex_allowed = true
+                    break
+                }
+                if c == 96u8 { i = i + 1u64; regex_allowed = false; break }
+                i = i + 1u64
+            }
+            stmt_start = false
+            continue
+        }
+        if ch == 125u8 && tpl_stack.len() > 0u64 && cur_brace > 0u32 && (cur_brace - 1u32) == tpl_stack[tpl_stack.len() - 1u64] {
+            let _ = try { tpl_stack.pop()? } catch { _ => 0u32 }
+            cur_brace = cur_brace - 1u32
+            i = i + 1u64
+            while i < n {
+                let c: u8 = b[i]
+                if c == 92u8 { i = if i + 2u64 <= n { i + 2u64 } else { n }; continue }
+                if c == 36u8 && i + 1u64 < n && b[i + 1u64] == 123u8 {
+                    i = i + 2u64
+                    tpl_stack.push(cur_brace)
+                    cur_brace = cur_brace + 1u32
+                    regex_allowed = true
+                    break
+                }
+                if c == 96u8 { i = i + 1u64; regex_allowed = false; break }
+                i = i + 1u64
+            }
+            stmt_start = false
+            continue
+        }
+        if ch == 123u8 {
+            cur_brace = cur_brace + 1u32
+            i = i + 1u64
+            stmt_start = false
+            regex_allowed = true
+            continue
+        }
+        if ch == 125u8 {
+            if cur_brace > 0u32 { cur_brace = cur_brace - 1u32 }
+            i = i + 1u64
+            stmt_start = true
+            regex_allowed = true
+            continue
+        }
+        if ch == 59u8 || ch == 10u8 || ch == 13u8 {
+            i = i + 1u64
+            stmt_start = true
+            if ch == 59u8 { regex_allowed = true }
+            continue
+        }
+        if ch == 32u8 || ch == 9u8 {
+            i = i + 1u64
+            continue
+        }
+        if js_ident_start_ch(ch) {
+            let s: u64 = i
+            while i < n && js_ident_ch(b[i]) { i = i + 1u64 }
+            let word: view str = js_src[s..i]
+            if cur_brace == 0u32 && stmt_start && (word == "import" || word == "export") {
+                let p: u64 = skip_js_ws_and_comments(b, i)
+                if word == "import" && p < n && (b[p] == 34u8 || b[p] == 39u8) {
+                    match read_js_quoted_str(b, mut p) {
+                        .Some(spec) => {
+                            if spec.starts_with("./") || spec.starts_with("../") {
+                                out.push(spec)
+                            }
+                            i = p
+                            stmt_start = false
+                            regex_allowed = false
+                            continue
+                        },
+                        .None => {},
+                    }
+                } else if (word == "import" && p < n && b[p] != 40u8 && b[p] != 46u8)
+                    || (word == "export" && p < n && (b[p] == 42u8 || b[p] == 123u8))
+                {
+                    let depth: u32 = 0u32
+                    let scan: u64 = p
+                    while scan < n {
+                        scan = skip_js_ws_and_comments(b, scan)
+                        if scan >= n { break }
+                        let sc: u8 = b[scan]
+                        if sc == 123u8 { depth = depth + 1u32; scan = scan + 1u64; continue }
+                        if sc == 125u8 { if depth > 0u32 { depth = depth - 1u32 }; scan = scan + 1u64; continue }
+                        if depth == 0u32 && sc == 59u8 { break }
+                        if depth == 0u32 && starts_with_kw(js_src, scan, "from") {
+                            let fk: u64 = skip_js_ws_and_comments(b, scan + 4u64)
+                            match read_js_quoted_str(b, mut fk) {
+                                .Some(spec) => {
+                                    if spec.starts_with("./") || spec.starts_with("../") {
+                                        out.push(spec)
+                                    }
+                                    i = fk
+                                },
+                                .None => {},
+                            }
+                            break
+                        }
+                        if sc == 34u8 || sc == 39u8 {
+                            let _ = read_js_quoted_str(b, mut scan)
+                            continue
+                        }
+                        if js_ident_start_ch(sc) {
+                            while scan < n && js_ident_ch(b[scan]) { scan = scan + 1u64 }
+                            continue
+                        }
+                        scan = scan + 1u64
+                    }
+                }
+            }
+            stmt_start = false
+            regex_allowed = word_allows_regex(word)
+            continue
+        }
+        i = i + 1u64
+        stmt_start = false
+        regex_allowed = !(ch == 41u8 || ch == 93u8)
+    }
+    out
+}
+
+fn is_compiler_reserved_shim_dest(dest_rel: view str, mod_names_set: view std.Set<str>) -> bool {
+    if dest_rel == "_runtime.mjs" || dest_rel == "package.json" || dest_rel.starts_with("_taut_") {
+        return true
+    }
+    if !dest_rel.contains("/") {
+        match mod_name_from_out_file(dest_rel) {
+            .Some(mn) => if mod_names_set.contains(mn) { return true },
+            .None => {},
+        }
+    }
+    false
+}
+
+@inline(never)
+fn try_enqueue_shim(
+    src_path: view str,
+    dest_rel: view str,
+    pkg_root: view str,
+    origin_file: view str,
+    mod_names_set: view std.Set<str>,
+    mut dest_to_src: std.Map<str, str>,
+    mut queue: Vec<FfiShimCopy>,
+    mut diags: Vec<taut_typecheck.DeclDiag>,
+) {
+    let norm_src: str = normalize_lex_path(src_path)
+    let norm_dest: str = normalize_lex_path(dest_rel)
+    if !is_safe_rel_dest(norm_dest) {
+        diags.push(taut_typecheck.DeclDiag {
+            code: "InvalidForeignShimPath",
+            file: origin_file.to_owned(),
+            line: 1u32,
+            col: 1u32,
+            message: "Unsafe relative FFI shim destination '${dest_rel}'",
+        })
+        return
+    }
+    if is_compiler_reserved_shim_dest(norm_dest, mod_names_set) {
+        diags.push(taut_typecheck.DeclDiag {
+            code: "ShimNameCollision",
+            file: origin_file.to_owned(),
+            line: 1u32,
+            col: 1u32,
+            message: "FFI shim '${norm_dest}' (from '${norm_src}') collides with compiler-owned output file",
+        })
+        return
+    }
+    match dest_to_src.get_view(norm_dest.clone()) {
+        .Some(existing) => {
+            if existing != norm_src {
+                diags.push(taut_typecheck.DeclDiag {
+                    code: "ShimNameCollision",
+                    file: origin_file.to_owned(),
+                    line: 1u32,
+                    col: 1u32,
+                    message: "FFI shim destination '${norm_dest}' collides between '${existing}' and '${norm_src}'",
+                })
+            }
+            return
+        },
+        .None => {},
+    }
+    dest_to_src.insert(norm_dest.clone(), norm_src.clone())
+    queue.push(FfiShimCopy {
+        src_path: norm_src,
+        dest_rel: norm_dest,
+        pkg_root: normalize_lex_path(pkg_root),
+    })
+}
+
+@inline(never)
+fn sort_ffi_shim_copies(mut copies: Vec<FfiShimCopy>) {
+    let i: u64 = 1u64
+    while i < copies.len() {
+        let j: u64 = i
+        while j > 0u64 && copies[j].dest_rel < copies[j - 1u64].dest_rel {
+            let tmp = FfiShimCopy {
+                src_path: copies[j].src_path.clone(),
+                dest_rel: copies[j].dest_rel.clone(),
+                pkg_root: copies[j].pkg_root.clone(),
+            }
+            copies[j] = FfiShimCopy {
+                src_path: copies[j - 1u64].src_path.clone(),
+                dest_rel: copies[j - 1u64].dest_rel.clone(),
+                pkg_root: copies[j - 1u64].pkg_root.clone(),
+            }
+            copies[j - 1u64] = tmp
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+@inline(never)
+fn collect_ffi_shim_plan(
+    pkg_roots: view Vec<ShimPackageRoot>,
+    mod_names: view Vec<str>,
+) -> FfiShimPlan needs { std.sys.Fs } {
+    let mod_names_set: std.Set<str> = std.Set.new()
+    let mi: u64 = 0u64
+    while mi < mod_names.len() {
+        let _ = mod_names_set.insert(mod_names[mi].clone())
+        mi = mi + 1u64
+    }
+    let queue: Vec<FfiShimCopy> = Vec.new()
+    let dest_to_src: std.Map<str, str> = std.Map.new()
+    let diags: Vec<taut_typecheck.DeclDiag> = Vec.new()
+    let extra_std_mask: u64 = 0u64
+
+    // Pass A: Companion `runtime/*.mjs` in resolved `[dependencies]` packages
+    // (covers pure L3 policy packages like `taut-prom`, `taut-otel`, plus `taut-sql-pg`, `taut-cron`, etc.)
+    let pi: u64 = 0u64
+    while pi < pkg_roots.len() {
+        let pkg: view ShimPackageRoot = pkg_roots[pi]
+        let pkg_root: str = normalize_lex_path(pkg.root_dir)
+        if pkg.is_dep {
+            let rt_dir: str = normalize_lex_path("${pkg_root}/runtime")
+            let entries: Vec<std.sys.DirEntry> = try {
+                std.sys.Fs.list(rt_dir.clone())?
+            } catch {
+                _ => Vec.new(),
+            }
+            let rt_names: Vec<str> = Vec.new()
+            let ei: u64 = 0u64
+            while ei < entries.len() {
+                let ent: view std.sys.DirEntry = entries[ei]
+                if ent.kind != std.sys.FileKind.Dir
+                    && ent.name.ends_with(".mjs")
+                    && ent.name != "_runtime.mjs"
+                    && !ent.name.starts_with("_taut_")
+                {
+                    rt_names.push(ent.name.clone())
+                }
+                ei = ei + 1u64
+            }
+            taut_core.sort_strs(mut rt_names)
+            let rni: u64 = 0u64
+            while rni < rt_names.len() {
+                let fname: view str = rt_names[rni]
+                let src_p: str = "${rt_dir}/${fname}"
+                try_enqueue_shim(src_p, fname, pkg_root, "${pkg.pkg_name}/runtime/${fname}", mod_names_set, mut dest_to_src, mut queue, mut diags)
+                rni = rni + 1u64
+            }
+        }
+        pi = pi + 1u64
+    }
+
+    // Pass B: Relative `foreign npm "./..."` / `"../..."` across ALL packages (deps + root project)
+    pi = 0u64
+    while pi < pkg_roots.len() {
+        let pkg: view ShimPackageRoot = pkg_roots[pi]
+        let pkg_root: str = normalize_lex_path(pkg.root_dir)
+        let eff_src: str = normalize_rel_dir_opt(pkg.src_dir)
+        let fi: u64 = 0u64
+        while fi < pkg.mod_contents.len() && fi < pkg.mod_rel_paths.len() {
+            let mod_rel: view str = pkg.mod_rel_paths[fi]
+            let specs: Vec<str> = extract_foreign_npm_specs(pkg.mod_contents[fi])
+            let si: u64 = 0u64
+            while si < specs.len() {
+                let spec: view str = specs[si]
+                match extract_rt_spec_uid(spec) {
+                    .Some(uid) => {
+                        extra_std_mask = extra_std_mask | rt_bit_for_unit_id(uid)
+                        si = si + 1u64
+                        continue
+                    },
+                    .None => {},
+                }
+                let is_dotdot: bool = spec.starts_with("../")
+                let spec_rel: view str = if is_dotdot { spec[3u64..spec.len()] } else { spec[2u64..spec.len()] }
+                if !is_safe_rel_dest(spec_rel) {
+                    diags.push(taut_typecheck.DeclDiag {
+                        code: "InvalidForeignShimPath",
+                        file: mod_rel.to_owned(),
+                        line: 1u32,
+                        col: 1u32,
+                        message: "Relative foreign npm path '${spec}' escapes package root '${pkg_root}' or contains invalid segments",
+                    })
+                    si = si + 1u64
+                    continue
+                }
+                let dest_rel: str = if is_dotdot {
+                    normalize_lex_path(spec_rel)
+                } else {
+                    normalize_lex_path("_internal/${spec_rel}")
+                }
+                let real_rel: str = if mod_rel.starts_with("src/") {
+                    if eff_src == "." { mod_rel[4u64..mod_rel.len()].clone() } else { "${eff_src}/${mod_rel[4u64..mod_rel.len()]}" }
+                } else {
+                    mod_rel.to_owned()
+                }
+                let mod_dir: str = path_parent_dir(normalize_lex_path("${pkg_root}/${real_rel}"))
+                let c1: str = normalize_lex_path("${pkg_root}/runtime/${spec_rel}")
+                let c2: str = if is_dotdot {
+                    normalize_lex_path("${mod_dir}/../${spec_rel}")
+                } else {
+                    normalize_lex_path("${mod_dir}/${spec_rel}")
+                }
+                let c3: str = normalize_lex_path("${pkg_root}/${spec_rel}")
+                let resolved: str = ""
+                if path_is_within_root(c1, pkg_root) && is_regular_file_shim(c1) {
+                    resolved = c1
+                } else if path_is_within_root(c2, pkg_root) && is_regular_file_shim(c2) {
+                    resolved = c2
+                } else if path_is_within_root(c3, pkg_root) && is_regular_file_shim(c3) {
+                    resolved = c3
+                }
+                if resolved.len() > 0u64 {
+                    try_enqueue_shim(resolved, dest_rel, pkg_root, mod_rel, mod_names_set, mut dest_to_src, mut queue, mut diags)
+                } else if is_dotdot || pkg.is_dep {
+                    diags.push(taut_typecheck.DeclDiag {
+                        code: "MissingForeignShim",
+                        file: mod_rel.to_owned(),
+                        line: 1u32,
+                        col: 1u32,
+                        message: "Declared relative foreign npm shim '${spec}' not found on disk (checked '${c1}', '${c2}', '${c3}')",
+                    })
+                }
+                si = si + 1u64
+            }
+            fi = fi + 1u64
+        }
+        pi = pi + 1u64
+    }
+
+    // Pass C: Worklist BFS for sibling `.d.ts` and transitive JS-to-JS relative imports
+    let final_copies: Vec<FfiShimCopy> = Vec.new()
+    let qi: u64 = 0u64
+    while qi < queue.len() {
+        let item_src: str = queue[qi].src_path.clone()
+        let item_dest: str = queue[qi].dest_rel.clone()
+        let item_root: str = queue[qi].pkg_root.clone()
+        qi = qi + 1u64
+        final_copies.push(FfiShimCopy {
+            src_path: item_src.clone(),
+            dest_rel: item_dest.clone(),
+            pkg_root: item_root.clone(),
+        })
+        if item_src.ends_with(".mjs") && item_dest.ends_with(".mjs") {
+            let dts_src: str = "${item_src[0u64..(item_src.len() - 4u64)]}.d.ts"
+            let dts_dest: str = "${item_dest[0u64..(item_dest.len() - 4u64)]}.d.ts"
+            if path_is_within_root(dts_src, item_root) && is_regular_file_shim(dts_src) {
+                if !dest_to_src.contains(dts_dest.clone()) {
+                    try_enqueue_shim(dts_src, dts_dest, item_root, item_src, mod_names_set, mut dest_to_src, mut queue, mut diags)
+                }
+            }
+            let js_text: str = try {
+                std.sys.Fs.read_text(item_src.clone())?
+            } catch {
+                _ => "",
+            }
+            let rel_imps: Vec<str> = extract_js_relative_imports(js_text)
+            let ri: u64 = 0u64
+            while ri < rel_imps.len() {
+                let js_spec: view str = rel_imps[ri]
+                match extract_rt_spec_uid(js_spec) {
+                    .Some(uid) => {
+                        extra_std_mask = extra_std_mask | rt_bit_for_unit_id(uid)
+                        ri = ri + 1u64
+                        continue
+                    },
+                    .None => {},
+                }
+                let src_parent: str = path_parent_dir(item_src)
+                let dep_src: str = normalize_lex_path("${src_parent}/${js_spec}")
+                let dest_parent: str = path_parent_dir(item_dest)
+                let dep_dest_raw: str = if dest_parent == "." {
+                    js_spec.to_owned()
+                } else {
+                    "${dest_parent}/${js_spec}"
+                }
+                let dep_dest: str = normalize_lex_path(dep_dest_raw)
+                let in_root: bool = path_is_within_root(dep_src, item_root)
+                let safe_dest: bool = is_safe_rel_dest(dep_dest)
+                if in_root && safe_dest {
+                    if is_regular_file_shim(dep_src) {
+                        try_enqueue_shim(dep_src, dep_dest, item_root, item_src, mod_names_set, mut dest_to_src, mut queue, mut diags)
+                    } else if js_spec.starts_with("./") {
+                        diags.push(taut_typecheck.DeclDiag {
+                            code: "MissingForeignShim",
+                            file: item_src.clone(),
+                            line: 1u32,
+                            col: 1u32,
+                            message: "Relative import '${js_spec}' in FFI shim '${item_src}' not found at '${dep_src}'",
+                        })
+                    }
+                } else if js_spec.starts_with("./") {
+                    diags.push(taut_typecheck.DeclDiag {
+                        code: "InvalidForeignShimPath",
+                        file: item_src.clone(),
+                        line: 1u32,
+                        col: 1u32,
+                        message: "Relative import '${js_spec}' in FFI shim '${item_src}' escapes package root '${item_root}'",
+                    })
+                }
+                ri = ri + 1u64
+            }
+        }
+    }
+    sort_ffi_shim_copies(mut final_copies)
+    FfiShimPlan {
+        ok: diags.len() == 0u64,
+        copies: final_copies,
+        extra_std_rt_mask: extra_std_mask,
+        diagnostics: diags,
+    }
+}
+
+@inline(never)
+fn sync_ffi_shims(
+    out_dir: view str,
+    plan: view FfiShimPlan,
+    link_runtime: bool,
+    linked_fname: view str,
+    mut out_stamp: std.Map<str, str>,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let prev_shims: Vec<str> = parse_csv_stamp(out_stamp, "@shims")
+    let cur_dests: Vec<str> = Vec.with_capacity(plan.copies.len())
+    let cur_set: std.Set<str> = std.Set.new()
+    let changed: bool = false
+    let i: u64 = 0u64
+    while i < plan.copies.len() {
+        let item: view FfiShimCopy = plan.copies[i]
+        let raw_v: Vec<u8> = std.sys.Fs.read(item.src_path.clone())?
+        let eff_b: std.bytes.Bytes = if link_runtime && linked_fname.len() > 0u64 && item.dest_rel.ends_with(".mjs") {
+            let is_int_dest: bool = item.dest_rel.starts_with("_internal/")
+            rewrite_module_rt_imports(raw_v.view_of(), linked_fname, is_int_dest)
+        } else {
+            let buf = std.bytes.Bytes.with_capacity(raw_v.len())
+            buf.push_bytes(raw_v.view_of())
+            buf
+        }
+        let hex: str = digest_hex(taut_base.blake3_bytes(eff_b.view_of()))
+        let dest_full: str = "${out_dir}/${item.dest_rel}"
+        let sk: str = "@shim:${item.dest_rel}"
+        let up_to_date: bool = match stamp_get(out_stamp, sk) {
+            .Some(v) => v == hex && file_hash_matches(dest_full, hex),
+            .None => false,
+        }
+        if !up_to_date {
+            let pdir: str = path_parent_dir(dest_full)
+            if pdir != normalize_lex_path(out_dir) {
+                std.sys.Fs.make_dir_all(pdir)?
+            }
+            write_bytes_atomic(dest_full, eff_b.view_of())?
+            stamp_set(mut out_stamp, sk, hex)
+            changed = true
+        }
+        cur_dests.push(item.dest_rel.clone())
+        let _ = cur_set.insert(item.dest_rel.clone())
+        i = i + 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < prev_shims.len() {
+        let old_rel: view str = prev_shims[pi]
+        if !cur_set.contains(old_rel.to_owned()) {
+            let _ = stamp_del(mut out_stamp, "@shim:${old_rel}")
+            if is_safe_rel_dest(old_rel) {
+                let old_full: str = "${out_dir}/${old_rel}"
+                let ex: bool = try { std.sys.Fs.exists(old_full)? } catch { _ => false }
+                if ex {
+                    let _ = try { std.sys.Fs.remove(old_full)? } catch { _ => {} }
+                }
+            }
+            changed = true
+        }
+        pi = pi + 1u64
+    }
+    let new_csv: str = join_sorted_mods(cur_dests)
+    if new_csv.len() == 0u64 {
+        if stamp_del(mut out_stamp, "@shims") { changed = true }
+    } else {
+        let prev_csv: str = match stamp_get(out_stamp, "@shims") { .Some(v) => v, .None => "" }
+        if prev_csv != new_csv {
+            stamp_set(mut out_stamp, "@shims", new_csv)
+            changed = true
+        }
+    }
+    changed
+}
+
 @inline(never)
 fn build_cold_uncached(
     paths: Vec<str>,
@@ -2924,6 +3813,7 @@ fn build_cold_uncached(
     sm_pfx: view str,
     std_snap: view Option<taut_core.StdSnapshot>,
     link_runtime: bool,
+    pkg_roots: view Vec<ShimPackageRoot>,
     timer: std.time.Timer,
 ) -> IncrementalBuildResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let res: taut_js.JsBuildResult = taut_js.build_js_files_only_ex_opt_sm(paths, contents, runtime_check_specs, std.Set.new(), false, false, opt, emit_sourcemap)
@@ -2931,8 +3821,18 @@ fn build_cold_uncached(
     let unlink_diags: Vec<taut_typecheck.DeclDiag> = Vec.new()
     let rt_bytes_out: std.bytes.Bytes = std.bytes.Bytes.new()
     if res.ok {
+        let cold_mod_names: Vec<str> = Vec.with_capacity(res.files.len())
+        let cmi: u64 = 0u64
+        while cmi < res.files.len() {
+            cold_mod_names.push(res.files[cmi].module_name.clone())
+            cmi = cmi + 1u64
+        }
+        let shim_plan: FfiShimPlan = collect_ffi_shim_plan(pkg_roots, cold_mod_names)
+        if !shim_plan.ok {
+            return err_inc_result(shim_plan.diagnostics, false, "", timer.elapsed_ms())
+        }
         std.sys.Fs.make_dir_all("${out_dir}/_internal")?
-        let cold_mask: u64 = files_rt_mask(res.files)
+        let cold_mask: u64 = files_rt_mask(res.files) | shim_plan.extra_std_rt_mask
         if res.needs_async_runtime { cold_mask = cold_mask | RT_BIT_ASYNC }
         let dummy_stamp_u: std.Map<str, str> = std.Map.new()
         let linked_fname: str = ""
@@ -2947,6 +3847,7 @@ fn build_cold_uncached(
             write_bytes_atomic(rt_path, rt_bytes_out.view_of())?
             let _ = sync_runtimes_from_mask(out_dir, cold_mask, runtime_check_specs, false, std_snap, mut dummy_stamp_u)?
         }
+        let _ = sync_ffi_shims(out_dir, shim_plan, link_runtime, linked_fname, mut dummy_stamp_u)?
         let fi: u64 = 0u64
         while fi < res.files.len() {
             let f: view taut_js.EmittedJsFile = res.files[fi]
@@ -3163,20 +4064,30 @@ fn finish_warm_incremental(
     cached_entries: view Vec<Option<TmiEntry>>,
     std_snap: view Option<taut_core.StdSnapshot>,
     link_runtime: bool,
+    shim_plan: view FfiShimPlan,
     mut out_stamp: std.Map<str, str>,
     timer: std.time.Timer,
 ) -> IncrementalBuildResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let n: u64 = mod_names.len()
     std.sys.Fs.make_dir_all(cache_dir.to_owned())?
     std.sys.Fs.make_dir_all(out_dir.to_owned())?
-    let (warm_mask, mask_dirty): (u64, bool) = compute_warm_rt_mask(out_dir, cached_entries, mut out_stamp)
+    let (warm_mask_raw, mask_dirty_0): (u64, bool) = compute_warm_rt_mask(out_dir, cached_entries, mut out_stamp)
+    let warm_mask: u64 = warm_mask_raw | shim_plan.extra_std_rt_mask
+    let mask_dirty: bool = mask_dirty_0
+    if warm_mask != warm_mask_raw {
+        stamp_set(mut out_stamp, "@rt_mask", u64_to_stamp_str(warm_mask))
+        mask_dirty = true
+    }
+    let warm_linked_fname: str = ""
     let changed_rt: bool = if link_runtime {
-        let (_, cr, _) = sync_linked_runtime_from_mask(out_dir, warm_mask, runtime_check_specs, std_snap, mut out_stamp)?
+        let (lf, cr, _) = sync_linked_runtime_from_mask(out_dir, warm_mask, runtime_check_specs, std_snap, mut out_stamp)?
+        warm_linked_fname = lf
         cr
     } else {
         remove_stale_linked_runtimes(out_dir, "")
         sync_runtimes_from_mask(out_dir, warm_mask, runtime_check_specs, true, std_snap, mut out_stamp)?
     }
+    let changed_shims: bool = sync_ffi_shims(out_dir, shim_plan, link_runtime, warm_linked_fname, mut out_stamp)?
     let files: Vec<taut_js.EmittedJsFile> = Vec.with_capacity(n)
     let skipped: Vec<str> = Vec.with_capacity(n)
     let any_warm_async: bool = (warm_mask & RT_BIT_ASYNC) != 0u64
@@ -3213,7 +4124,7 @@ fn finish_warm_incremental(
         i = i + 1u64
     }
     let changed_pkg: bool = ensure_package_json_fresh(out_dir, pkg_name, skipped, emit_pkg_json, !link_runtime && (warm_mask & RT_BIT_UI) != 0u64, mut out_stamp)?
-    if mask_dirty || changed_rt || changed_pkg {
+    if mask_dirty || changed_rt || changed_pkg || changed_shims {
         write_out_stamp(cache_dir, out_dir, mut out_stamp, mod_names)?
     }
     let unlink_diags: Vec<taut_typecheck.DeclDiag> = Vec.new()
@@ -3302,6 +4213,57 @@ pub fn build_project_incremental_linked(
     std_snap: view Option<taut_core.StdSnapshot>,
     link_runtime: bool,
 ) -> IncrementalBuildResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let default_roots: Vec<ShimPackageRoot> = Vec.new()
+    default_roots.push(ShimPackageRoot {
+        pkg_name: pkg_name.to_owned(),
+        root_dir: root.to_owned(),
+        src_dir: src_dir.to_owned(),
+        is_dep: false,
+        mod_rel_paths: clone_strs(paths),
+        mod_contents: clone_strs(contents),
+    })
+    build_project_incremental_linked_with_shims(
+        root,
+        paths,
+        contents,
+        out_dir,
+        cache_dir,
+        cache_enabled,
+        runtime_check_specs,
+        opt,
+        erasure_hash,
+        emit_sourcemap,
+        emit_pkg_json,
+        pkg_name,
+        src_dir,
+        std_snap,
+        link_runtime,
+        default_roots,
+    )?
+}
+
+/// Full incremental / cold JS build with per-package FFI shim discovery & syncing
+/// (GAP-014: copies Tier-2 dependency `runtime/*.mjs`, relative `foreign npm` shims,
+/// sibling `.d.ts`, transitive JS-to-JS relative imports, and referenced `std` sidecars).
+@inline(never)
+pub fn build_project_incremental_linked_with_shims(
+    root: view str,
+    paths: Vec<str>,
+    contents: Vec<str>,
+    out_dir: view str,
+    cache_dir: view str,
+    cache_enabled: bool,
+    runtime_check_specs: bool,
+    opt: taut_js.JsOptConfig,
+    erasure_hash: view str,
+    emit_sourcemap: bool,
+    emit_pkg_json: bool,
+    pkg_name: view str,
+    src_dir: view str,
+    std_snap: view Option<taut_core.StdSnapshot>,
+    link_runtime: bool,
+    pkg_roots: Vec<ShimPackageRoot>,
+) -> IncrementalBuildResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let timer: std.time.Timer = std.time.Timer.start()
     let eff_src: str = normalize_rel_dir_opt(src_dir)
     let cwd: str = if emit_sourcemap && (root.starts_with("/") != out_dir.starts_with("/") || path_has_dotdot(root) || path_has_dotdot(out_dir)) {
@@ -3319,7 +4281,7 @@ pub fn build_project_incremental_linked(
     let i: u64 = 0u64
 
     if !cache_enabled {
-        return build_cold_uncached(paths, contents, out_dir, runtime_check_specs, opt, emit_sourcemap, emit_pkg_json, pkg_name, eff_src, sm_pfx, std_snap, link_runtime, timer)?
+        return build_cold_uncached(paths, contents, out_dir, runtime_check_specs, opt, emit_sourcemap, emit_pkg_json, pkg_name, eff_src, sm_pfx, std_snap, link_runtime, pkg_roots, timer)?
     }
 
     // Phase 1: compute raw source digests, peek headers, load cached `.tmi`s,
@@ -3399,6 +4361,20 @@ pub fn build_project_incremental_linked(
         all_warm = false
     }
 
+    let shim_plan: FfiShimPlan = collect_ffi_shim_plan(pkg_roots, mod_names)
+    if !shim_plan.ok {
+        return err_inc_result(shim_plan.diagnostics, true, cache_dir, timer.elapsed_ms())
+    }
+    if link_runtime && shim_plan.extra_std_rt_mask != 0u64 {
+        let prev_rt_m: u64 = match stamp_get(out_stamp, "@rt_mask") {
+            .Some(raw) => match parse_u64_stamp(raw) { .Some(v) => v, .None => 0u64 },
+            .None => 0u64,
+        }
+        if (prev_rt_m | shim_plan.extra_std_rt_mask) != prev_rt_m {
+            all_warm = false
+        }
+    }
+
     // Ultra-fast warm no-op path: 0 parses, 0 typechecks, 0 emits!
     if all_warm && n > 0u64 {
         return finish_warm_incremental(
@@ -3414,6 +4390,7 @@ pub fn build_project_incremental_linked(
             cached_entries,
             std_snap,
             link_runtime,
+            shim_plan,
             mut out_stamp,
             timer,
         )?
@@ -3653,6 +4630,7 @@ pub fn build_project_incremental_linked(
             cached_entries,
             std_snap,
             link_runtime,
+            shim_plan,
             mut out_stamp,
             timer,
         )?
@@ -3689,7 +4667,7 @@ pub fn build_project_incremental_linked(
     std.sys.Fs.make_dir_all("${out_dir}/_internal")?
 
     let prev_linked_fname: str = stamp_linked_rt_fname(out_stamp)
-    let inc_mask: u64 = files_rt_mask(res.files)
+    let inc_mask: u64 = files_rt_mask(res.files) | shim_plan.extra_std_rt_mask
     if res.needs_async_runtime { inc_mask = inc_mask | RT_BIT_ASYNC }
     let ia_i: u64 = 0u64
     while ia_i < n {
@@ -3739,6 +4717,7 @@ pub fn build_project_incremental_linked(
         }
         let _ = sync_runtimes_from_mask(out_dir, inc_mask, runtime_check_specs, false, std_snap, mut out_stamp)?
     }
+    let _ = sync_ffi_shims(out_dir, shim_plan, link_runtime, linked_fname, mut out_stamp)?
 
     let recompiled: Vec<str> = Vec.new()
     let skipped: Vec<str> = Vec.new()
@@ -4208,4 +5187,30 @@ test "p07 rewrite_linked_rt_imports_only preserves body string literals" {
     // Module with no imports at all must not be touched
     let no_imp: str = "export function a() { return \"_taut_rt.a64bcbc6097c.mjs\"; }\n"
     assert rewrite_linked_rt_imports_only(no_imp, old_rt, new_rt, true) == no_imp
+}
+
+test "gap014 extract_foreign_npm_specs and extract_js_relative_imports" {
+    let tt: str = "-- foreign npm \"../commented.mjs\" as C\n/* foreign npm \"../block.mjs\" as B */\nmodule M\nforeign npm \"pg\" as PgPkg\nforeign npm \"../taut_pg.mjs\" as PgRt\nforeign npm \"./local.mjs\" as Loc\npub fn s() -> Text = \"foreign npm \\\"../in_str.mjs\\\" as Fake\"\n"
+    let specs: Vec<str> = extract_foreign_npm_specs(tt)
+    assert specs.len() == 2u64
+    assert specs[0u64] == "../taut_pg.mjs"
+    assert specs[1u64] == "./local.mjs"
+
+    let js: str = "// import \"./commented.mjs\";\nimport { a } from \"./helper.mjs\";\nexport * from './reexp.mjs';\nimport './side.mjs';\nimport fs from \"node:fs\";\nexport function f() { return `import \"./tpl.mjs\"`; }\n"
+    let jspecs: Vec<str> = extract_js_relative_imports(js)
+    assert jspecs.len() == 3u64
+    assert jspecs[0u64] == "./helper.mjs"
+    assert jspecs[1u64] == "./reexp.mjs"
+    assert jspecs[2u64] == "./side.mjs"
+
+    assert path_is_within_root("/pkg/runtime/a.mjs", "/pkg")
+    assert !path_is_within_root("/pkg/../secret.mjs", "/pkg")
+    assert path_is_within_root("runtime/a.mjs", ".")
+    assert !path_is_within_root("../secret.mjs", ".")
+    assert is_safe_rel_dest("taut_pg.mjs")
+    assert is_safe_rel_dest("sub/helper.mjs")
+    assert !is_safe_rel_dest("../escape.mjs")
+    assert !is_safe_rel_dest("/abs.mjs")
+    assert std_companion_rt_mask_for_module("Std.HttpServer") == RT_BIT_HTTP_SRV
+    assert std_companion_rt_mask_for_module("Std.Host.Server") == RT_BIT_HTTP_SRV
 }
