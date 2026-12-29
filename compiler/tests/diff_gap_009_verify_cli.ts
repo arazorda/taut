@@ -7,6 +7,7 @@
  *   node compiler/tests/diff_gap_009_verify_cli.ts --bin <path-to-tautc>
  */
 
+import { countTestZ3 as countZ3Processes } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -47,12 +48,6 @@ function runCmd(cmd: string, args: string[], cwd?: string) {
     stdout: r.stdout ?? "",
     stderr: r.stderr ?? "",
   };
-}
-
-function countZ3Processes(): number {
-  const r = spawnSync("pgrep", ["-x", "z3"], { encoding: "utf8" });
-  if (r.status !== 0 || !r.stdout.trim()) return 0;
-  return r.stdout.trim().split("\n").filter((l) => l.trim().length > 0).length;
 }
 
 function writeProjFile(root: string, rel: string, content: string): void {

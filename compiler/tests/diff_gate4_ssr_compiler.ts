@@ -10,6 +10,7 @@
  *   node compiler/tests/diff_gate4_ssr_compiler.ts [--bin <path-to-tautc>]
  */
 
+import { countTestZ3 as countZombieZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
@@ -111,20 +112,6 @@ function buildJsProject(
     throw new Error(`tautc build --js failed:\nSTDOUT:\n${r.stdout}\nSTDERR:\n${r.stderr}`);
   }
   return { dir, outDir };
-}
-
-function countZombieZ3(): number {
-  const r = spawnSync("ps", ["-eo", "pid,ppid,comm"], { encoding: "utf8" });
-  if (r.status !== 0) return 0;
-  let count = 0;
-  for (const line of (r.stdout ?? "").split("\n")) {
-    const m = line.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);
-    if (!m) continue;
-    const comm = m[3].trim();
-    const ppid = Number(m[2]);
-    if ((comm === "z3" || comm.endsWith("/z3")) && (ppid === process.pid || ppid === 1)) count++;
-  }
-  return count;
 }
 
 // =============================================================================
@@ -496,12 +483,12 @@ pub view full_page(s: State) -> View(UiMsg) content { Flow, Sectioning, Heading,
         subtitle: `<b>bold & "quoted"</b>`,
         link_href: `https://example.com/?a=1&b="2"`,
         note: `Line 1\n</textarea><script>pwn()</script>`,
-        price: 1999, // Decimal53(2) = 19.99
+        price: "19.99", // Public Decimal53(2) input
         secret_pw: `SUPER_SECRET_PASSWORD_999`,
         locked: false,
         open_dlg: true,
         accent: `14px`,
-        mode: fullInt.mk_editing(`<em>draft & <tag></em>`),
+        mode: { tag: "Editing", value: `<em>draft & <tag></em>` },
         rows: [
           { id: 1, title: `Alpha & <Beta>`, qty: 3, selected: true },
           { id: 2, title: `</option><img src=x onerror=alert(1)>`, qty: 7, selected: false },
@@ -510,7 +497,7 @@ pub view full_page(s: State) -> View(UiMsg) content { Flow, Sectioning, Heading,
       };
 
       const ssrHtml: string = fullMod.full_pageSsr(xssState);
-      const vnode = fullInt._view$FullSsr$full_page(xssState);
+      const vnode = fullInt._view$FullSsr$full_page({ ...xssState, price: 1999, mode: fullInt.mk_editing(xssState.mode.value) });
       const oracleHtml: string = renderVNodeOracleHtml(vnode);
 
       // Strip lightweight comment hydration markers for DOM-structure string parity check
@@ -571,9 +558,9 @@ pub view full_page(s: State) -> View(UiMsg) content { Flow, Sectioning, Heading,
       check(jsUrlTrapped, "Dynamic javascript: URL in SSR must trap UnsafeUrl");
 
       // Second branch state (locked=true, Preview mode)
-      const lockedState = { ...xssState, locked: true, open_dlg: false, mode: fullInt.mk_preview() };
+      const lockedState = { ...xssState, locked: true, open_dlg: false, mode: { tag: "Preview" } };
       const ssrLocked = fullMod.full_pageSsr(lockedState);
-      const oracleLocked = renderVNodeOracleHtml(fullInt._view$FullSsr$full_page(lockedState));
+      const oracleLocked = renderVNodeOracleHtml(fullInt._view$FullSsr$full_page({ ...lockedState, price: 1999, mode: fullInt.mk_preview() }));
       check(
         stripComments(ssrLocked).replace(' type="text" inputmode="decimal"', "") === oracleLocked,
         `Locked/Preview branch parity mismatch:\n  SSR:    ${stripComments(ssrLocked)}\n  Oracle: ${oracleLocked}`,

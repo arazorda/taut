@@ -32,6 +32,7 @@
  *   node compiler/tests/diff_gate2_http_sim_rt.ts [--bin <path-to-tautc>]
  */
 
+import { countTestZ3 as countZombieZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -146,12 +147,6 @@ function findTautcBin(): string | null {
     if (existsSync(c)) return c;
   }
   return null;
-}
-
-function countZombieZ3(): number {
-  const r = spawnSync("pgrep", ["-x", "z3"], { encoding: "utf8" });
-  if (r.status !== 0 || !r.stdout.trim()) return 0;
-  return r.stdout.trim().split("\n").filter(Boolean).length;
 }
 
 function walkFiles(dir: string, out: string[] = []): string[] {

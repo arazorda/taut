@@ -15,7 +15,7 @@
  *      - End-to-end `tautc build --js --verified --ci` on all 4 L3 cores
  *        (`ledger.tt`, `inventory.tt`, `invoice.tt`, `checkout_machine.tt`), confirming bare `Proved` L3,
  *        `.mjs` + `.d.ts` emission, and runnable ESM module import
- *   6. Final zero zombie `z3` process check (`pgrep -x z3`)
+ *   6. Final zero zombie `z3` process check for this run
  *   7. Always removes `/tmp/tautc_phase2_gate_*` and scratch build dirs on exit
  *
  * Usage:

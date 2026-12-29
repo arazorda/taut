@@ -30,6 +30,7 @@
  *   node compiler/tests/bench_gate4_ssr.ts --bin <path-to-tautc> [--strict-gate4]
  */
 
+import { countTestZ3 as countZombieZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
@@ -138,12 +139,6 @@ function runBin(
   });
   if (r.error) throw r.error;
   return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
-}
-
-function countZombieZ3(): number {
-  const r = spawnSync("pgrep", ["-x", "z3"], { encoding: "utf8" });
-  if (r.status !== 0) return 0;
-  return r.stdout.trim().split("\n").filter(Boolean).length;
 }
 
 function countChromiumByPid(pid: number): number {

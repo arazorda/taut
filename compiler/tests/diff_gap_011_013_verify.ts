@@ -24,6 +24,7 @@
  *   node compiler/tests/diff_gap_011_013_verify.ts --bin <path-to-tautc>
  */
 
+import { countTestZ3 as countZombieZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
@@ -178,18 +179,6 @@ function findEmittedMjs(dir: string, suffix: string): string {
     }
   }
   return "";
-}
-
-function countZombieZ3(): number {
-  const ps = spawnSync("ps", ["-eo", "stat,comm"], { encoding: "utf8" });
-  if (ps.status !== 0) return 0;
-  let count = 0;
-  for (const line of ps.stdout.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    if (/\bZ\S*\s+.*z3/i.test(trimmed)) count++;
-  }
-  return count;
 }
 
 async function main() {

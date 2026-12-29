@@ -7,6 +7,7 @@
  *   node compiler/tests/diff_phase6b_smt.ts --bin <path-to-tautc>
  */
 
+import { countTestZ3 as countLiveZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -99,18 +100,6 @@ function writeProjFile(root: string, rel: string, content: string): void {
   const p = join(root, rel);
   mkdirSync(dirname(p), { recursive: true });
   writeFileSync(p, content, "utf8");
-}
-
-function countLiveZ3(): number {
-  const r = spawnSync("ps", ["-eo", "comm="], { encoding: "utf8" });
-  if (r.status !== 0) return 0;
-  let count = 0;
-  for (const line of (r.stdout ?? "").split(/\r?\n/)) {
-    const trimmed = line.trim();
-    const base = trimmed.includes("/") ? trimmed.slice(trimmed.lastIndexOf("/") + 1) : trimmed;
-    if (base === "z3") count++;
-  }
-  return count;
 }
 
 function verifyProject(bin: string, projDir: string, extraArgs: string[] = []): ProjectVerifyJson {

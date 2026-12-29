@@ -8,6 +8,7 @@
  *   node compiler/tests/diff_disc_cli.ts --bin <path-to-tautc>
  */
 
+import { countTestZ3 as countZombieZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
@@ -109,21 +110,6 @@ function writeProjFile(root: string, rel: string, content: string): void {
 
 function engineName(): string {
   return typeof (globalThis as Record<string, unknown>).Bun !== "undefined" ? "bun" : "node";
-}
-
-function countZombieZ3(): number {
-  const r = spawnSync("ps", ["-eo", "pid,ppid,comm"], { encoding: "utf8" });
-  if (r.status !== 0) return 0;
-  let count = 0;
-  for (const line of (r.stdout ?? "").split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const parts = trimmed.split(/\s+/);
-    if (parts.length >= 3 && parts[2].toLowerCase().includes("z3") && parts[1] === "1") {
-      count++;
-    }
-  }
-  return count;
 }
 
 function main() {

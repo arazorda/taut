@@ -7,6 +7,7 @@
  *   node compiler/tests/diff_gap_019_lock.ts --bin <path-to-tautc>
  */
 
+import { countTestZ3 as countZ3Processes } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -131,12 +132,6 @@ function runTautc(bin: string, args: string[], cwd?: string) {
     stdout: r.stdout ?? "",
     stderr: r.stderr ?? "",
   };
-}
-
-function countZ3Processes(): number {
-  const r = spawnSync("pgrep", ["-x", "z3"], { encoding: "utf8" });
-  if (r.status !== 0 || !r.stdout.trim()) return 0;
-  return r.stdout.trim().split("\n").filter((l) => l.trim().length > 0).length;
 }
 
 function writeFiles(root: string, files: Record<string, string>): void {

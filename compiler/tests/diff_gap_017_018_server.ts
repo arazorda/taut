@@ -29,6 +29,7 @@
  *   node compiler/tests/diff_gap_017_018_server.ts --bin <path-to-tautc>
  */
 
+import { countTestZ3 as countLiveZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -161,12 +162,6 @@ function runTautc(bin: string, args: string[], cwd = REPO_ROOT) {
     stdout: r.stdout ?? "",
     stderr: r.stderr ?? "",
   };
-}
-
-function countLiveZ3(): number {
-  const r = spawnSync("pgrep", ["-x", "z3"], { encoding: "utf8" });
-  if (r.status !== 0 || !r.stdout.trim()) return 0;
-  return r.stdout.trim().split(/\s+/).filter(Boolean).length;
 }
 
 function rawHttpGet(port: number, rawPath: string): Promise<{ status: number; body: string }> {

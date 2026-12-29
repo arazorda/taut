@@ -15,6 +15,7 @@
  *   node compiler/tests/diff_gate2_http_compiler.ts --bin compiler/tautc
  */
 
+import { countTestZ3 as countZ3Processes } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
@@ -101,15 +102,6 @@ function checkProjectDiags(
     ok: r.status === 0 && (parsed.diagnostics?.length ?? 0) === 0,
     diagnostics: parsed.diagnostics ?? [],
   };
-}
-
-function countZ3Processes(): number {
-  const r = spawnSync("pgrep", ["-x", "z3"], { encoding: "utf8" });
-  if (r.status !== 0) return 0;
-  return r.stdout
-    .trim()
-    .split("\n")
-    .filter((s) => s.trim().length > 0).length;
 }
 
 async function main(): Promise<void> {

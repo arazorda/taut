@@ -28,6 +28,7 @@
  *   node compiler/tests/diff_gate0_verify_manifest.ts [--bin <path-to-tautc>]
  */
 
+import { countTestZ3 as countLiveZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -142,12 +143,6 @@ interface ProjectVerifyJson {
 
 function findFn(rep: ProjectVerifyJson, mod: string, fn: string): FnVerifyJson | undefined {
   return rep.modules.find((m) => m.module === mod)?.functions.find((f) => f.fnName === fn);
-}
-
-function countLiveZ3(): number {
-  const r = spawnSync("pgrep", ["-x", "z3"], { encoding: "utf8" });
-  if (r.status !== 0 || !r.stdout.trim()) return 0;
-  return r.stdout.trim().split(/\s+/).filter(Boolean).length;
 }
 
 async function main(): Promise<void> {

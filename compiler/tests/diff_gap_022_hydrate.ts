@@ -461,6 +461,21 @@ pub struct State {
   flag: Bool,
 }
 
+pub view split(s: State) -> View(M) content { Flow, Phrasing } = {
+  div() {
+    text(s.first)
+    if s.flag { text("yes") } else { text(s.second) }
+  }
+}
+
+pub view split_match(s: State) -> View(M) content { Flow, Phrasing } = {
+  text(s.first)
+  match s.flag {
+    true => { text("yes") },
+    false => { text(s.second) },
+  }
+}
+
 pub view bare(s: State) -> View(M) content { Flow, Phrasing } = {
   text(s.first)
   text(s.second)
@@ -507,6 +522,10 @@ import * as EdgePub from "/proj-js/Edge.App.mjs";
 import * as EdgeInt from "/proj-js/_internal/Edge.App.mjs";
 import { hydrateDirect } from "/std-rt/_taut_hydrate.mjs";
 
+function publicRich(s) {
+  return { ...s, items: s.items.map(item => ({ ...item })), status: { tag: "Ready", value: "Alpha & <Beta>" } };
+}
+
 function makeCtrl(initState, stepFn) {
   let state = initState;
   let rev = 0;
@@ -543,7 +562,7 @@ window.__runGap022 = async function () {
   {
     const root = document.getElementById("probe-root");
     const initState = ProbeInt._mk$Probe_DApp$State(1);
-    const ssrHtml = ProbePub.probe_viewSsr(initState);
+    const ssrHtml = ProbePub.probe_viewSsr({ ...initState });
     parseSsrInto(ssrHtml, root);
 
     const ssrMain = root.querySelector("#m");
@@ -601,7 +620,7 @@ window.__runGap022 = async function () {
   {
     const root = document.getElementById("rich-root-host");
     const initState = RichInt._fn$Rich_DApp$init_rich$raw();
-    const ssrHtml = RichPub.rich_viewSsr(initState);
+    const ssrHtml = RichPub.rich_viewSsr(publicRich(initState));
     parseSsrInto(ssrHtml, root);
 
     // Capture exact SSR DOM node references BEFORE hydration!
@@ -732,7 +751,7 @@ window.__runGap022 = async function () {
   {
     const root = document.getElementById("no-init-patch");
     const initState = RichInt._fn$Rich_DApp$init_rich$raw();
-    parseSsrInto(RichPub.rich_viewSsr(initState), root);
+    parseSsrInto(RichPub.rich_viewSsr(publicRich(initState)), root);
     const ssrRow1 = root.querySelector("#row-1");
     const ctrl = makeCtrl(initState, (s, msg) => RichInt._fn$Rich_DApp$step_rich$raw(s, msg));
     const res = hydrateDirect(root, ctrl, RichInt["_dom$Rich_DApp$rich_view"], {
@@ -875,7 +894,7 @@ window.__runGap022 = async function () {
   {
     const host = document.getElementById("astra-reg-host");
     const initState = ProbeInt._mk$Probe_DApp$State(1);
-    const probeHtml = ProbePub.probe_viewSsr(initState);
+    const probeHtml = ProbePub.probe_viewSsr({ ...initState });
 
     // 5a. First-class hydrateProbeApp (P1-1 / Opus P0-1)
     parseSsrInto(probeHtml, host);
@@ -951,7 +970,7 @@ window.__runGap022 = async function () {
     //     and noPatch (initialPatch: false preserving all 3 pre-boot edits + textarea selection across Inc!)
     const richInit = RichInt._fn$Rich_DApp$init_rich$raw();
     const richStep = (s, msg) => RichInt._fn$Rich_DApp$step_rich$raw(s, msg);
-    const richSsr = RichPub.rich_viewSsr(richInit);
+    const richSsr = RichPub.rich_viewSsr(publicRich(richInit));
     results.richEdge = {};
     for (const key of ["lessBefore", "dropAll", "foreignObject", "noPatch"]) {
       let clientSt = richInit;
@@ -1024,6 +1043,48 @@ window.__runGap022 = async function () {
       }
     }
 
+    results.boundaries = [];
+    for (const name of ["split", "split_match"]) {
+      for (const [first, second] of [["A", "B"], ["", "B"], ["A", ""]]) {
+        const state = { first, second, flag: false };
+        host.innerHTML = EdgePub[name + "Ssr"](state);
+        const c = makeCtrl(state, s => ({ ...s, flag: !s.flag }));
+        const h = hydrateDirect(host, c, EdgePub[name + "Block"], { initialPatch: false, attachStream: false });
+        const before = host.textContent;
+        c.dispatch(0);
+        const yes = host.textContent;
+        c.dispatch(0);
+        const no = host.textContent;
+        h.destroy();
+        results.boundaries.push([name, h.adoptedInPlace, before, yes, no, first, second, host.innerHTML]);
+      }
+    }
+    for (const [pubMod, intMod] of [[RichPub, RichInt], [RichOptPub, RichOptInt]]) {
+      const state = publicRich(intMod._fn$Rich_DApp$init_rich$raw());
+      state.status.value = "Alpha";
+      const raw = pubMod.top_matchSsr(state);
+      if (raw !== '<span id="ready">Alpha</span>') throw Error("public tagged SSR: " + raw);
+      for (const stale of [false, true]) {
+        host.innerHTML = raw;
+        const orig = host.firstElementChild;
+        if (stale) orig.className = "stale";
+        const ctrl = makeCtrl(state, s => ({ ...s, status: {tag:"Busy", value:42} }));
+        const h = hydrateDirect(host, ctrl, pubMod.top_matchBlock, {initialPatch:false, attachStream:false});
+        if (h.adoptedInPlace === stale || (orig === host.firstElementChild) === stale ||
+            host.querySelector(".stale") || host.textContent !== "Alpha") throw Error("stale attribute or public hydration");
+        ctrl.dispatch(0);
+        if (host.textContent !== "42") throw Error("public tagged patch");
+        h.destroy();
+      }
+      const invalid = {...state, status: {tag:"Ready", value:22}};
+      const block = pubMod.top_matchBlock();
+      for (const call of [() => pubMod.top_matchSsr(invalid), () => block.patch(invalid), () => block.hydrate(host, null, invalid)]) {
+        let rejected = false;
+        try { call(); } catch (e) { rejected = !!e.boundaryError; }
+        if (!rejected) throw Error("invalid public state accepted");
+      }
+    }
+
     // 5f. Astra Round 2 P1-3: ALL 5 dynamic-root views (top_if, top_match, top_for, top_view, top_mix)
     //     across BOTH initialPatch: true/false AND BOTH normal (dist) & --opt builds!
     results.dynamicRoots = [];
@@ -1032,7 +1093,7 @@ window.__runGap022 = async function () {
         for (const initialPatch of [true, false]) {
           const st0 = intMod._fn$Rich_DApp$init_rich$raw();
           const c = makeCtrl(st0, (s, msg) => intMod._fn$Rich_DApp$step_rich$raw(s, msg));
-          const html = pubMod[name + "Ssr"](st0);
+          const html = pubMod[name + "Ssr"](publicRich(st0));
           host.innerHTML = html;
           const firstEl = host.firstElementChild;
           const before = host.textContent;
@@ -1073,7 +1134,7 @@ window.__runGap022 = async function () {
     // 5g. Extra/unowned sibling rejection on dynamic roots (top_if + extra button, top_for lessBefore/dropAll)
     {
       const st0 = RichInt._fn$Rich_DApp$init_rich$raw();
-      host.innerHTML = RichPub.top_ifSsr(st0) + '<button id="extra" type="button">stale</button>';
+      host.innerHTML = RichPub.top_ifSsr(publicRich(st0)) + '<button id="extra" type="button">stale</button>';
       const cExtra = makeCtrl(st0, (s, msg) => RichInt._fn$Rich_DApp$step_rich$raw(s, msg));
       const hExtra = hydrateDirect(host, cExtra, RichInt["_dom$Rich_DApp$top_if"], { attachStream: false });
       results.dynRootExtra = {
@@ -1084,7 +1145,7 @@ window.__runGap022 = async function () {
       hExtra.destroy();
       results.dynRootExtra.residue = host.innerHTML;
 
-      host.innerHTML = RichPub.top_forSsr(st0);
+      host.innerHTML = RichPub.top_forSsr(publicRich(st0));
       const lessSt = RichInt._fn$Rich_DApp$step_rich$raw(st0, new RichInt._A$Rich_DApp$RichMsg$DropItem(2));
       const cLess = makeCtrl(lessSt, (s, msg) => RichInt._fn$Rich_DApp$step_rich$raw(s, msg));
       const hLess = hydrateDirect(host, cLess, RichInt["_dom$Rich_DApp$top_for"], { attachStream: false });
@@ -1118,7 +1179,7 @@ window.__runGap022 = async function () {
       hPub.destroy();
 
       // Also verify payload variant + unit variant via public RichPub.top_ifBlock & RichPub.top_forBlock!
-      const rSt = RichInt._fn$Rich_DApp$init_rich$raw();
+      const rSt = publicRich(RichInt._fn$Rich_DApp$init_rich$raw());
       host.innerHTML = RichPub.top_ifSsr(rSt);
       const richCalls = [];
       const rPubCtrl = {
@@ -1176,7 +1237,7 @@ async function main(): Promise<void> {
   // 2. Verify SSR output directly on Node/Bun before launching Chromium
   const probePub = await import(`file://${join(outJs, "Probe.App.mjs")}`);
   const probeInt = await import(`file://${join(outJs, "_internal/Probe.App.mjs")}`);
-  const ssrProbe = probePub.probe_viewSsr(probeInt._mk$Probe_DApp$State(1));
+  const ssrProbe = probePub.probe_viewSsr({ count: 1 });
   check(
     ssrProbe === '<main id="m"><h1>Probe</h1><button type="button" id="b">1</button></main>',
     `Unexpected Probe SSR HTML: ${ssrProbe}`,
@@ -1343,6 +1404,11 @@ async function main(): Promise<void> {
       `noPatch lost pre-boot edits or selection on unrelated Inc: ${JSON.stringify(re.noPatch)}`,
     );
 
+    for (const row of r.boundaries) {
+      const [name, adopted, before, yes, no, first, second, residue] = row;
+      check(adopted && before === first + second && yes === first + "yes" &&
+        no === first + second && !residue, name + " split ownership " + JSON.stringify(row));
+    }
     for (const a of r.adjText) {
       if (a.name === "choice") {
         if (a.flag === true) {

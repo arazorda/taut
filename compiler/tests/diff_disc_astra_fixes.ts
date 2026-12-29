@@ -173,6 +173,26 @@ async function main(): Promise<void> {
 
   try {
     // =========================================================================
+    const empty = mkTmp("taut-no-modules-");
+    mkdirSync(join(empty, "src"));
+    for (const args of [["build", "--js", "--out", join(empty, "dist")], ["test"], ["verify"]]) {
+      for (const json of [true, false]) {
+        const r = runCmd(bin, [...args, ...(json ? ["--json"] : []), "src"], { cwd: empty, env: shareEnv });
+        check(r.status === 1 && (json ? JSON.parse(r.stdout).error === "NoModulesFound" :
+          r.stderr.includes("NoModulesFound")), "empty project " + args[0] + " " + r.stdout + r.stderr);
+      }
+    }
+    const match = spawnSync(bin, ["check", "--stdin", "--json"], {
+      env: shareEnv, encoding: "utf8",
+      input: "module Test\nlevel L1\npub fn bad() -> Int = match missing { true => 1, false => 2, }\n" +
+        "pub fn other(n: Int) -> Int = match n { true => 1, _ => 2, }\n",
+    });
+    const errors = JSON.parse(match.stdout).diagnostics;
+    check(match.status === 1 && errors.some((d: any) => d.code === "UnknownIdentifier") &&
+      !errors.some((d: any) => d.line === 3 && d.code === "PatternTypeMismatch") &&
+      errors.some((d: any) => d.line === 4 && d.code === "PatternTypeMismatch"),
+      "only suppress the failed scrutinee cascade: " + match.stdout);
+
     // §1. P2-8: `query --emitted` & `_taut_artifacts.json` public-only parity
     // =========================================================================
     {

@@ -38,6 +38,7 @@
  *   node compiler/tests/diff_gate1_e2e_apps.ts --bin <path-to-tautc>
  */
 
+import { countTestZ3 as countZombieZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import {
   cpSync,
@@ -177,12 +178,6 @@ function readReqBody(req: IncomingMessage): Promise<string> {
     req.on("end", () => res(Buffer.concat(chunks).toString("utf8")));
     req.on("error", rej);
   });
-}
-
-function countZombieZ3(): number {
-  const r = spawnSync("pgrep", ["-x", "z3"], { encoding: "utf8" });
-  if (r.status !== 0) return 0;
-  return r.stdout.trim().split("\n").filter(Boolean).length;
 }
 
 function countChromiumByPid(pid: number): number {

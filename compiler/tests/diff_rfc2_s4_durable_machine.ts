@@ -46,6 +46,7 @@
  *   node compiler/tests/diff_rfc2_s4_durable_machine.ts [--bin <path-to-tautc>]
  */
 
+import { countTestZ3 as countLiveZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -203,20 +204,6 @@ function runTautc(bin: string, args: string[], cwd?: string) {
   });
   if (r.error) throw r.error;
   return { status: r.status, signal: r.signal, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
-}
-
-function countLiveZ3(): number {
-  const r = spawnSync("ps", ["-eo", "ppid=,comm="], { encoding: "utf8" });
-  if (r.status !== 0 || !r.stdout) return 0;
-  let orphans = 0;
-  for (const line of r.stdout.split(/\r?\n/)) {
-    const m = /^\s*(\d+)\s+(.+)$/.exec(line);
-    if (!m) continue;
-    const ppid = Number(m[1]);
-    const comm = m[2].trim();
-    if (ppid === 1 && (comm === "z3" || comm.endsWith("/z3"))) orphans++;
-  }
-  return orphans;
 }
 
 interface VerifyJson {
