@@ -148,7 +148,7 @@ const RUNTIME_UNIT_SUMMARIES: Record<string, string> = {
   http: "Public typed HTTP JSON codec & fetch/sim transport runtime for Std.Http",
   http_client: "Public SSRF-protected outbound HTTP client runtime (validateUrlSsrf, liveRequest)",
   http_server: "Public Fetch HTTP/SSE server runtime (serveModules, createTautHttpServer, createSseResponse, checkCsrf)",
-  hydrate: "Public hydration & pre-hydration input preservation JS helpers (capturePreHydrationInputs, restorePreHydrationInputs, hydrateCursor, applyStreamedHole, resumeRegions; compiled-view in-place hydrateDirect is GAP-022 not-shipped)",
+  hydrate: "Public in-place DOM hydration & pre-hydration input preservation JS runtime (hydrateDirect on compiled <view>Block with clean mismatch fallback, capturePreHydrationInputs, restorePreHydrationInputs, hydrateCursor, applyStreamedHole, resumeRegions)",
   outbox: "Compiler-backing transactional outbox row decoder runtime for Std.Outbox",
   pool: "Compiler-backing bounded resource pool runtime for Std.Pool",
   router: "Public JS host Baseline 2026 Navigation API + History/Hash fallback router (createRouter; no .tt history/location wrapper yet)",
@@ -938,11 +938,11 @@ function buildEmittedEntries(): IndexEntry[] {
       kind: "emitted",
       status: "shipped",
       realm: "client",
-      summary: "Compiler-emitted flat monomorphic Direct Block-DOM factory for every pub view <name>",
+      summary: "Compiler-emitted flat monomorphic Direct Block-DOM factory (create/hydrate/patch/destroy) for every pub view <name>; supports in-place SSR hydration via hydrateDirect",
       import_or_cmd: "import { <view>Block } from './dist/<Mod>.mjs'",
       signature: "export function <view>Block(): DomBlock",
-      keywords: "dom,block,hydrate,view,client,emitted",
-      related: "runtime.hydrate.hydrateDirect,runtime.dom.mountDirect,topic.ssr,recipe.ssr",
+      keywords: "dom,block,hydrate,hydration,hydrateDirect,view,client,emitted",
+      related: "runtime.hydrate.hydrateDirect,ssr.compiled_hydration,runtime.dom.mountDirect,topic.ssr,recipe.ssr",
       file_or_example: "recipes/ssr.md",
     },
     {
@@ -993,6 +993,18 @@ function buildEmittedEntries(): IndexEntry[] {
       related: "emitted.__tautHttpRoutes,runtime.http_server.serveModules,topic.traps,topic.http",
       file_or_example: "topics/http.md",
     },
+    {
+      id: "ssr.compiled_hydration",
+      kind: "host",
+      status: "shipped",
+      realm: "client",
+      summary: "Compiled-view in-place DOM hydration is SHIPPED: emitted <view>Block (_dom$...) implements .hydrate(...), and hydrateDirect adopts SSR DOM nodes in-place (preserving identity & pre-hydration inputs) with clean zero-duplication fallback on mismatch",
+      import_or_cmd: "import { hydrateDirect } from './dist/_taut_hydrate.mjs'; hydrateDirect(rootEl, controller, pageBlock)",
+      signature: "hydrateDirect(rootEl, controller, <view>Block, opts?) -> { adoptedInPlace: boolean, destroy() }",
+      keywords: "hydration,hydrate,hydrateDirect,ssr,in-place,dom,shipped",
+      related: "runtime.hydrate.hydrateDirect,emitted.viewBlock,runtime.hydrate.capturePreHydrationInputs,topic.ssr,recipe.ssr",
+      file_or_example: "recipes/ssr.md",
+    },
   ];
 }
 
@@ -1033,18 +1045,6 @@ function buildNotShippedEntries(): IndexEntry[] {
       keywords: "localstorage,sessionstorage,storage,browser,indexeddb,not shipped",
       related: "runtime.storage.createVersionedStore,Std.Ui.Storage.LocalState,topic.browser,recipe.offline",
       file_or_example: "recipes/offline.md",
-    },
-    {
-      id: "ssr.compiled_hydration",
-      kind: "host",
-      status: "not-shipped",
-      realm: "client",
-      summary: "Compiled-view in-place DOM hydration (GAP-022) is NOT SHIPPED (1.0.0): emitted <view>Block lacks .hydrate(), so hydrateDirect duplicates DOM; clear root + mountDirect + capture/restore inputs instead",
-      import_or_cmd: "capturePreHydrationInputs -> rootEl.textContent = '' -> mountDirect -> restorePreHydrationInputs",
-      signature: "NOT SHIPPED (1.0.0 / GAP-022) — see recipes/ssr.md for safe SSR client boot",
-      keywords: "hydration,hydrate,hydrateDirect,ssr,gap-022,duplicate dom,not shipped",
-      related: "runtime.dom.mountDirect,runtime.hydrate.capturePreHydrationInputs,topic.ssr,topic.traps,recipe.ssr",
-      file_or_example: "recipes/ssr.md",
     },
     {
       id: "ssr.compiler_resumability",
@@ -1161,7 +1161,7 @@ tautc audit --ci --diff main             # verify contracts not weakened & wire 
 - **Materialize host runtimes in \`taut.toml\`:** \`[build] runtime_units = ["ssr", "hydrate", "router", "storage", "http_server"]\`
 
 ## Honesty Reminders (Zero Overclaiming!)
-- **Compiled-view hydration (GAP-022):** **NOT SHIPPED** — emitted \`<view>Block\` lacks \`.hydrate()\`, so calling \`hydrateDirect\` on an unwrapped compiled block duplicates DOM! Clear \`rootEl.textContent = ""\` and call \`mountDirect\` wrapped with \`capturePreHydrationInputs\`/\`restorePreHydrationInputs\`.
+- **Compiled-view in-place hydration:** **SHIPPED** — emitted \`<view>Block\` (\`_dom$...\`) implements \`.hydrate(...)\`; \`hydrateDirect(rootEl, controller, pageBlock)\` adopts SSR DOM nodes in-place (preserving node identity & pre-hydration input edits) with clean zero-duplication fallback on mismatch.
 - **Compiler resumability:** **NOT SHIPPED** — \`wrapResumableRegion\`/\`resumeRegions\` are manual JS runtime helpers only (no compiler \`data-taut-region\` / lazy chunk emission yet).
 - **\`serve_modules\` & SSE:** \`Std.HttpServer.serve_modules\` mounts HTTP/SSE + static/SPA routes only (call \`<view>Ssr\` from JS host glue). Compiled \`Stream(r, T)\` routes live in \`__tautHttpRoutes\` (\`isStream: true\`); \`__tautSseRoutes\` is an optional hand-written JS export.
 - **Browser APIs in \`.tt\`:** \`host.clipboard\`, \`host.history\`, and \`host.local_storage\` have NO \`.tt\` wrappers yet — use JS host units (\`_taut_router.mjs\`, \`_taut_storage.mjs\`) or \`foreign npm\` (\`tautc docs recipe.ffi\`).
@@ -1210,7 +1210,7 @@ function buildCapabilitiesMd(
 ## 1. Compiler Backends & Verification Surfaces
 - **Backends:** Reference interpreter (\`run\`), ES Modules + \`.d.mts\` + VLQ sourcemaps (\`--js\`), zero-React static SPA (\`--spa\`), C99 (\`--c\`), standalone libc-only binary (\`--native\`), WebAssembly 1.0 MVP (\`--wasm\`).
 - **Verification & Audit:** \`L0\`–\`L3\` levels, Z3 SMT (\`verify --ci\`) with \`.tmi\` FP7 proof cache, spec mutation (\`mutate-spec\`), deterministic DPOR + shrinking (\`test --sim --dpor --shrink --faults\`), UI witnesses/interactions/filmstrips & separated semantic+wire diffs (\`audit --ci --diff\`), LSP 3.17 (\`lsp\`), OpenAPI 3.1 export (\`openapi\`), JSX migration (\`import-jsx\`).
-- **Compiled View & HTTP Exports:** \`<view>Ssr\`, \`<view>Block\`, \`__tautSsrMeta\`, \`__tautHttpRoutes\` (\`isStream: true\` for SSE), \`__tautAuthVerifiers\` (plus hand-written JS \`__tautSseRoutes\` host convention in \`serveModules\`). Closed HTML5/SVG view registry: ${htmlCounts.htmlElems} HTML elements, ${htmlCounts.svgElems} SVG elements, ${htmlCounts.events} typed events.
+- **Compiled View & HTTP Exports:** \`<view>Ssr\`, \`<view>Block\` (with in-place SSR \`.hydrate()\` via \`hydrateDirect\`), \`__tautSsrMeta\`, \`__tautHttpRoutes\` (\`isStream: true\` for SSE), \`__tautAuthVerifiers\` (plus hand-written JS \`__tautSseRoutes\` host convention in \`serveModules\`). Closed HTML5/SVG view registry: ${htmlCounts.htmlElems} HTML elements, ${htmlCounts.svgElems} SVG elements, ${htmlCounts.events} typed events.
 
 ## 2. Standard Library & Intrinsics (${counts.intrinsics} Intrinsics · ${counts.std_decls} Public Decls)
 - **\`Core.*\` (${coreMods.length}):** ${coreMods.join(", ")}
@@ -1232,7 +1232,7 @@ function buildCapabilitiesMd(
 - **Standalone JS Tools (\`tautc tool path <name>\`):** \`taut-devtools\` (MCP server + Trace Inspector), \`taut-import-openapi\` (OpenAPI 3.1 & GraphQL -> \`.tt\`)
 
 ## 5. Explicit Non-Shipped & Honesty Notes (1.0.0)
-- **\`ssr.compiled_hydration\` (GAP-022):** **NOT SHIPPED** — compiled \`<view>Block\` lacks \`.hydrate()\`; clear root + \`mountDirect\` + \`capture/restorePreHydrationInputs\` (\`recipes/ssr.md\`).
+- **\`ssr.compiled_hydration\`:** **SHIPPED** — compiled \`<view>Block\` implements \`.hydrate(...)\`; \`hydrateDirect\` adopts SSR DOM nodes in-place with clean zero-duplication fallback on mismatch (\`recipes/ssr.md\`).
 - **\`ssr.compiler_resumability\`:** **NOT SHIPPED** — \`wrapResumableRegion\`/\`resumeRegions\` are manual JS runtime helpers only (no compiler chunk emission yet).
 - **\`Std.HttpServer.serve_modules\`:** Mounts HTTP/SSE + static/SPA only (\`<view>Ssr\` is called from JS host glue). \`__tautSseRoutes\` is an optional hand-written JS export; compiled SSE routes use \`__tautHttpRoutes\` (\`isStream: true\`).
 - **Browser \`.tt\` APIs (\`host.clipboard\`, \`host.history\`, \`host.local_storage\`):** **NOT SHIPPED** in \`.tt\` — wire \`_taut_router.mjs\` / \`_taut_storage.mjs\` or \`foreign npm\` (\`recipes/ffi.md\`).
@@ -1253,8 +1253,10 @@ function buildCapabilitiesMd(
 function main(): void {
   const args = process.argv.slice(2);
   let checkOnly = false;
+  let pinCatalog = false;
   for (const a of args) {
     if (a === "--check") checkOnly = true;
+    else if (a === "--pin") pinCatalog = true;
     else throw new Error(`Unknown argument: ${a}`);
   }
 
@@ -1693,9 +1695,20 @@ function main(): void {
         }
       }
     }
+    // Verify PINNED_CATALOG_SHA256 in compiler/pkg/taut_core/src/catalog.blood matches
+    const catalogBloodPath = join(REPO_ROOT, "compiler/pkg/taut_core/src/catalog.blood");
+    if (existsSync(catalogBloodPath)) {
+      const bloodSrc = readFileSync(catalogBloodPath, "utf8");
+      const m = bloodSrc.match(/pub const PINNED_CATALOG_SHA256:\s*str\s*=\s*"([0-9a-f]{0,64})"/);
+      if (!m || m[1] !== catalogSha256) {
+        errors.push(
+          `PINNED_CATALOG_SHA256 in catalog.blood (${m?.[1] || "<empty>"}) != catalog_sha256 (${catalogSha256})`,
+        );
+      }
+    }
     if (errors.length > 0) {
       for (const err of errors) console.error(`FAIL: ${err}`);
-      console.error("Run `bun docs/build_catalog.ts` (or `node docs/build_catalog.ts`) to regenerate.");
+      console.error("Run `bun docs/build_catalog.ts --pin` (or `node docs/build_catalog.ts --pin`) to regenerate.");
       process.exit(1);
     }
     console.log(
@@ -1738,6 +1751,22 @@ function main(): void {
   for (const rel of sortedOutPaths) {
     const st = statSync(join(REPO_ROOT, rel));
     if (!st.isFile()) throw new Error(`Failed to write ${rel}`);
+  }
+
+  if (pinCatalog) {
+    const catalogBloodPath = join(REPO_ROOT, "compiler/pkg/taut_core/src/catalog.blood");
+    if (!existsSync(catalogBloodPath)) {
+      throw new Error(`Cannot --pin: ${catalogBloodPath} does not exist`);
+    }
+    const bloodSrc = readFileSync(catalogBloodPath, "utf8");
+    const updated = bloodSrc.replace(
+      /pub const PINNED_CATALOG_SHA256:\s*str\s*=\s*"[0-9a-f]{0,64}"/,
+      `pub const PINNED_CATALOG_SHA256: str = "${catalogSha256}"`,
+    );
+    if (!updated.includes(`pub const PINNED_CATALOG_SHA256: str = "${catalogSha256}"`)) {
+      throw new Error(`Failed to update PINNED_CATALOG_SHA256 in ${catalogBloodPath}`);
+    }
+    writeFileSync(catalogBloodPath, updated, "utf8");
   }
 
   console.log(

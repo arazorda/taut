@@ -193,7 +193,7 @@ function main(): void {
     const bmCheck = runCmd(process.execPath, [BUILD_MANIFEST_SCRIPT, "--check"]);
     check(bmCheck.status === 0, `§1 build_manifest.ts --check failed on ${engine}: ${bmCheck.stdout}\n${bmCheck.stderr}`);
 
-    // Verify every file in `std/manifest.json` (14 Core/*.tt + 41 Std/**/*.tt + 44 runtime/* = 99 files)
+    // Verify every file in `std/manifest.json` (14 Core/*.tt + 41 Std/**/*.tt + 50 runtime/* = 105 files)
     const manifest = JSON.parse(manifestBytes.toString("utf8")) as {
       format_version: number;
       taut_spec_version: string;
@@ -201,12 +201,13 @@ function main(): void {
       runtime_units?: Array<{ id: string; path: string; specifier: string; is_sim: boolean; deps: string[]; exports: string[] }>;
     };
     check(manifest.format_version === 1, `§1 unexpected manifest format_version: ${manifest.format_version}`);
-    check(manifest.files.length === 99, `§1 expected 99 files in manifest.json, got ${manifest.files.length}`);
+    check(manifest.files.length === 105, `§1 expected 105 files in manifest.json, got ${manifest.files.length}`);
     check(
       Array.isArray(manifest.runtime_units) && manifest.runtime_units.length === 25,
       `§1 expected 25 runtime_units in manifest.json, got ${manifest.runtime_units?.length}`,
     );
     const expectedRuntimePaths = [
+      "runtime/_taut_async.d.ts",
       "runtime/_taut_async.mjs",
       "runtime/_taut_batch.d.ts",
       "runtime/_taut_batch.mjs",
@@ -234,13 +235,17 @@ function main(): void {
       "runtime/_taut_router.mjs",
       "runtime/_taut_rpc.d.ts",
       "runtime/_taut_rpc.mjs",
+      "runtime/_taut_runtime.d.ts",
       "runtime/_taut_runtime.mjs",
       "runtime/_taut_server.d.ts",
       "runtime/_taut_server.mjs",
+      "runtime/_taut_services.d.ts",
       "runtime/_taut_services.mjs",
+      "runtime/_taut_sim.d.ts",
       "runtime/_taut_sim.mjs",
       "runtime/_taut_sim_e2e.d.ts",
       "runtime/_taut_sim_e2e.mjs",
+      "runtime/_taut_sql.d.ts",
       "runtime/_taut_sql.mjs",
       "runtime/_taut_sse_client.d.ts",
       "runtime/_taut_sse_client.mjs",
@@ -248,6 +253,7 @@ function main(): void {
       "runtime/_taut_ssr.mjs",
       "runtime/_taut_storage.d.ts",
       "runtime/_taut_storage.mjs",
+      "runtime/_taut_stream.d.ts",
       "runtime/_taut_stream.mjs",
       "runtime/_taut_ui.d.ts",
       "runtime/_taut_ui.mjs",
@@ -270,7 +276,7 @@ function main(): void {
       check(fbytes.byteLength === entry.bytes, `§1 byte length mismatch for ${entry.path}`);
       check(sha256Hex(fbytes) === entry.sha256, `§1 sha256 mismatch for ${entry.path}`);
     }
-    console.log(`  [§1] spec --json registry (122 builtins incl. Scope.on_exit/on_exit_cause & WrapInt32) & 99-file pinned std_sha256 (${engine}): OK`);
+    console.log(`  [§1] spec --json registry (122 builtins incl. Scope.on_exit/on_exit_cause & WrapInt32) & 105-file pinned std_sha256 (${engine}): OK`);
 
     // -------------------------------------------------------------------------
     // §2. LSP dot-completion wired directly to `taut_core.intrinsics`

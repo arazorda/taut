@@ -1,4 +1,4 @@
-# Recipe: Two-Phase Streaming SSR, Safe Client Boot & Manual Resumability Helpers
+# Recipe: Two-Phase Streaming SSR, In-Place Hydration & Manual Resumability Helpers
 
 Materialize the runtime units in `taut.toml`:
 ```toml
@@ -52,31 +52,19 @@ export async function handlePage(req, loadFeed) {
 }
 ```
 
-## 2. Safe Client Boot over SSR HTML (`client_boot.mjs` — JS Host Glue)
-**Important (GAP-022):** Compiled `<view>Block` factories currently implement `create`/`patch`/`destroy` with NO `.hydrate(...)` method. Do **not** pass an unwrapped compiled `<view>Block` directly to `hydrateDirect` (that duplicates the SSR DOM tree!). Instead, capture pre-hydration input edits, clear `rootEl`, mount cleanly with `mountDirect`, and restore inputs:
+## 2. In-Place Client Hydration over SSR HTML (`client_boot.mjs` — JS Host Glue)
+Compiled `<view>Block` (`_dom$...`) factories implement `.hydrate(...)` alongside `create`/`patch`/`destroy`. `hydrateDirect` adopts the SSR DOM nodes in-place (`adoptedInPlace: true`, preserving exact DOM node identity and pre-hydration `<input>`/`<textarea>` typing), and cleanly clears + mounts a single fresh copy (`adoptedInPlace: false`, zero duplication) on SSR mismatch or empty root:
 
 ```js
-import { mountDirect } from "./dist/_taut_dom.mjs";
-import {
-  capturePreHydrationInputs,
-  restorePreHydrationInputs,
-} from "./dist/_taut_hydrate.mjs";
+import { hydrateDirect } from "./dist/_taut_hydrate.mjs";
 import { pageBlock } from "./dist/App.View.mjs";
 
 export function bootCompiledView(rootEl, controller) {
-  // 1. Preserve any typing/edits made before JS finished loading
-  const captured = capturePreHydrationInputs(rootEl);
-
-  // 2. Replace SSR markup cleanly (avoids GAP-022 duplicate DOM)
-  rootEl.textContent = "";
-  const mounted = mountDirect(rootEl, controller, () => pageBlock());
-
-  // 3. Restore pre-hydration input values and focus
-  const restored = restorePreHydrationInputs(rootEl, captured);
-  for (const edit of restored) {
-    controller.dispatch({ tag: "SyncInput", _0: edit.key, _1: edit.value });
-  }
-  return mounted;
+  // Adopts SSR DOM nodes in-place (preserving identity & pre-hydration input edits),
+  // with clean single-copy fallback if SSR markup is absent or mismatched.
+  const hydrated = hydrateDirect(rootEl, controller, pageBlock);
+  // hydrated.adoptedInPlace === true when SSR markup matched in-place
+  return hydrated;
 }
 ```
 

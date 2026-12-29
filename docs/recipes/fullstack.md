@@ -108,7 +108,7 @@ pub view page(state: App.Machine.State) -> View(App.Machine.UiMsg)
 
 ## 5. Thin JS Host Entrypoints (`server.mjs` & `client.mjs`)
 What is **Taut**: domain logic, state machine, HTTP contract/handlers, view HTML/DOM compilation.
-What is **JS host glue**: wiring `createTautHttpServer` + `createSsrResponse` on the server (since `serve_modules` handles API/SSE/static/SPA, not `.tt` SSR page routes yet) and clean `mountDirect` boot on the browser (clearing `rootEl` before mounting until GAP-022 compiled hydration lands).
+What is **JS host glue**: wiring `createTautHttpServer` + `createSsrResponse` on the server (since `serve_modules` handles API/SSE/static/SPA, not `.tt` SSR page routes yet) and in-place `hydrateDirect` hydration (with clean mismatch fallback) on the browser.
 
 ```js
 // server.mjs (Node 24+ or Bun 1.4+)
@@ -147,17 +147,13 @@ console.log(`Listening on ${srv.url}`);
 ```
 
 ```js
-// client.mjs (browser — avoids GAP-022 duplicate DOM on compiled blocks)
-import { mountDirect } from "./dist/_taut_dom.mjs";
-import { capturePreHydrationInputs, restorePreHydrationInputs } from "./dist/_taut_hydrate.mjs";
+// client.mjs (browser — in-place SSR hydration with clean mismatch fallback)
+import { hydrateDirect } from "./dist/_taut_hydrate.mjs";
 import { pageBlock } from "./dist/App.View.mjs";
 import { createController } from "./dist/App.Client.mjs";
 
 const rootEl = document.getElementById("app");
-const captured = capturePreHydrationInputs(rootEl);
-rootEl.textContent = "";
-mountDirect(rootEl, createController(), () => pageBlock());
-restorePreHydrationInputs(rootEl, captured);
+hydrateDirect(rootEl, createController(), pageBlock);
 ```
 
 ```sh

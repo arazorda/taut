@@ -6,10 +6,10 @@
 ## 1. Compiler Backends & Verification Surfaces
 - **Backends:** Reference interpreter (`run`), ES Modules + `.d.mts` + VLQ sourcemaps (`--js`), zero-React static SPA (`--spa`), C99 (`--c`), standalone libc-only binary (`--native`), WebAssembly 1.0 MVP (`--wasm`).
 - **Verification & Audit:** `L0`–`L3` levels, Z3 SMT (`verify --ci`) with `.tmi` FP7 proof cache, spec mutation (`mutate-spec`), deterministic DPOR + shrinking (`test --sim --dpor --shrink --faults`), UI witnesses/interactions/filmstrips & separated semantic+wire diffs (`audit --ci --diff`), LSP 3.17 (`lsp`), OpenAPI 3.1 export (`openapi`), JSX migration (`import-jsx`).
-- **Compiled View & HTTP Exports:** `<view>Ssr`, `<view>Block`, `__tautSsrMeta`, `__tautHttpRoutes` (`isStream: true` for SSE), `__tautAuthVerifiers` (plus hand-written JS `__tautSseRoutes` host convention in `serveModules`). Closed HTML5/SVG view registry: 64 HTML elements, 10 SVG elements, 19 typed events.
+- **Compiled View & HTTP Exports:** `<view>Ssr`, `<view>Block` (with in-place SSR `.hydrate()` via `hydrateDirect`), `__tautSsrMeta`, `__tautHttpRoutes` (`isStream: true` for SSE), `__tautAuthVerifiers` (plus hand-written JS `__tautSseRoutes` host convention in `serveModules`). Closed HTML5/SVG view registry: 64 HTML elements, 10 SVG elements, 19 typed events.
 
 ## 2. Standard Library & Intrinsics (134 Intrinsics · 782 Public Decls)
-- **`Core.*` (14):** Array, ArrayBuilder, Bytes, Decimal, Float64, Int, Int32, Map, Option, Outcome, Set, Text, Time, WrapInt32
+- **`Core.*` (9):** ArrayBuilder, Bytes, Float64, Int32, Map, Option, Outcome, Set, Time
 - **`Std.Ui.*` (11):** Form, Gesture, OpKey, Pending, Resource, Router, Sim, Ssr, Storage, Surface, VirtualList
 - **`Std.*` (30):** Batch, Cache, Channel, CircuitBreaker, Clock, Config, Crypto, Durable, Host.Client, Host.ClientHttp, Host.Server, Host.ServerHttp, Http, HttpClient, HttpServer, KeyedFeed, Log, Metrics, Outbox, Pool, PubSub, Random, RateLimiter, Schedule, Server, Sql, SqlAsync, Stream, Sync, Trace
 
@@ -28,7 +28,7 @@
 - **Standalone JS Tools (`tautc tool path <name>`):** `taut-devtools` (MCP server + Trace Inspector), `taut-import-openapi` (OpenAPI 3.1 & GraphQL -> `.tt`)
 
 ## 5. Explicit Non-Shipped & Honesty Notes (1.0.0)
-- **`ssr.compiled_hydration` (GAP-022):** **NOT SHIPPED** — compiled `<view>Block` lacks `.hydrate()`; clear root + `mountDirect` + `capture/restorePreHydrationInputs` (`recipes/ssr.md`).
+- **`ssr.compiled_hydration`:** **SHIPPED** — compiled `<view>Block` implements `.hydrate(...)`; `hydrateDirect` adopts SSR DOM nodes in-place with clean zero-duplication fallback on mismatch (`recipes/ssr.md`).
 - **`ssr.compiler_resumability`:** **NOT SHIPPED** — `wrapResumableRegion`/`resumeRegions` are manual JS runtime helpers only (no compiler chunk emission yet).
 - **`Std.HttpServer.serve_modules`:** Mounts HTTP/SSE + static/SPA only (`<view>Ssr` is called from JS host glue). `__tautSseRoutes` is an optional hand-written JS export; compiled SSE routes use `__tautHttpRoutes` (`isStream: true`).
 - **Browser `.tt` APIs (`host.clipboard`, `host.history`, `host.local_storage`):** **NOT SHIPPED** in `.tt` — wire `_taut_router.mjs` / `_taut_storage.mjs` or `foreign npm` (`recipes/ffi.md`).

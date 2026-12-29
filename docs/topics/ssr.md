@@ -4,7 +4,7 @@ Every `pub view` compiles to Direct-Bytes HTML SSR (`<view>Ssr`), Direct Block-D
 
 ## Compiler-Emitted View Symbols (`<Mod>.mjs` & `.d.mts`)
 - **`<view>Ssr(...args) -> string`:** Direct-Bytes HTML emitter with auto-escaping (`0 B` VDOM/React). Called from JS host glue (`server.mjs`); `Std.HttpServer.serve_modules` does not mount `.tt` SSR page routes yet.
-- **`<view>Block() -> DomBlock`:** Flat monomorphic Direct Block-DOM factory (`create`/`patch`/`destroy`).
+- **`<view>Block() -> DomBlock`:** Flat monomorphic Direct Block-DOM factory (`create`/`hydrate`/`patch`/`destroy`).
 - **`__tautSsrMeta`:** Frozen metadata classifying view regions (`Static | Resumable | Eager`) and read masks.
 
 Materialize runtime units in `taut.toml`:
@@ -21,13 +21,13 @@ runtime_units = ["ssr", "hydrate", "dom"]
   3. **Bots & CSP:** `isBotUserAgent(ua)` enables `waitForAll`. `renderObserverScriptTag()` uses constant hash `TAUT_STREAM_OBSERVER_SHA256` (`cspScriptSrcHeader()`).
 - **Fail-closed caching (`Std.Ui.Ssr.derive_cache_policy` / `cacheControlHeader`):** Public ONLY when `GET && public && !Write && !NonIdempotent && !privateCap`; else `private, no-store`.
 
-## Client Boot & Hydration Status (GAP-022 Warning!)
-- **Compiled-view in-place hydration is NOT SHIPPED yet (GAP-022):** Compiler-emitted `<view>Block` factories currently implement `create`/`patch`/`destroy` with **no** `.hydrate(...)` method. Passing an unwrapped compiled block to `hydrateDirect` duplicates the SSR DOM tree and falsely reports `adoptedInPlace: true`.
-- **Safe client boot over SSR HTML today:**
-  1. Call `capturePreHydrationInputs(rootEl)` from `_taut_hydrate.mjs`.
-  2. Clear `rootEl.textContent = ""` and mount via `mountDirect(rootEl, controller, () => pageBlock())` (`_taut_dom.mjs`).
-  3. Call `restorePreHydrationInputs(rootEl, captured)` so user typing before JS boot is preserved.
-- **`_taut_hydrate.mjs` JS helpers** (`hydrateDirect`, `hydrateCursor`, `createMovingModelReconciler`, `applyStreamedHole`) work today ONLY with custom hand-written blocks implementing `.hydrate(rootEl, dispatch, state, cursor)` (`Std.Ui.Ssr.decide_hole_adoption`).
+## In-Place Client Hydration (SHIPPED)
+- **Compiled-view hydration is SHIPPED:** `<view>Block` (`_dom$...`) implements `.hydrate(rootEl, dispatch, initState, ctx)` alongside `create`/`patch`/`destroy`.
+- **`hydrateDirect(rootEl, controller, pageBlock)`** (`_taut_hydrate.mjs`):
+  1. Adopts SSR DOM nodes in-place (`adoptedInPlace: true`), preserving exact identity across attrs/`style_vars`, `match`/`if`, keyed `for`, sub-views, SVG, and pre-hydration `<input>`/`<textarea>` edits (`capture/restorePreHydrationInputs`).
+  2. Attaches delegated events immediately (even with `initialPatch: false`).
+  3. On SSR mismatch, empty root, or non-hydrating custom blocks, clears `rootEl`, mounts a single copy (zero duplication), and returns `adoptedInPlace: false`.
+- **Streaming holes:** `hydrateCursor`, `createMovingModelReconciler`, `applyStreamedHole` (`Std.Ui.Ssr.decide_hole_adoption`).
 
 ## Resumability (JS Runtime Helper ONLY — Compiler Emission NOT SHIPPED)
 - **Compiler emission of `data-taut-region`, `moduleRef`, and lazy split chunks is NOT SHIPPED (1.0.0).**

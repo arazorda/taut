@@ -41,7 +41,7 @@ runtime_units = ["ssr", "dom", "hydrate", "router", "http_server"]
 
 ## Thin Host Entrypoints (`server.mjs` & `client.mjs`)
 - **`server.mjs`:** `Std.HttpServer.serve_modules` mounts compiled HTTP/SSE routes + static/SPA files (not `.tt` SSR page routes yet). To serve SSR pages alongside `/api/*`, wire `createTautHttpServer` (`_taut_http_server.mjs`), `createSsrResponse` (`_taut_ssr.mjs`), `__tautHttpRoutes`/`__tautAuthVerifiers` (`App.Server.mjs`), and `<view>Ssr` (`App.View.mjs`).
-- **`client.mjs`:** Capture pre-hydration inputs (`capturePreHydrationInputs`), clear `rootEl.textContent = ""`, mount via `mountDirect` (`_taut_dom.mjs`) with `<view>Block`, and restore inputs (`restorePreHydrationInputs`). (Do NOT call `hydrateDirect` directly on an unwrapped compiled `<view>Block` until GAP-022 lands!) Wire `createRouter` (`_taut_router.mjs`) as needed.
+- **`client.mjs`:** Hydrate SSR HTML in-place via `hydrateDirect(rootEl, controller, pageBlock)` (`_taut_hydrate.mjs`) — preserves exact SSR DOM node identity and pre-hydration `<input>`/`<textarea>` edits with clean zero-duplication fallback on mismatch (or `mountDirect` / `mount<App>` on empty roots). Wire `createRouter` (`_taut_router.mjs`) as needed.
 
 ## Build, Verify & Ship Loop
 ```sh

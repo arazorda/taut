@@ -667,8 +667,8 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         });
         check(String(u16Hov.result?.contents?.value ?? "").includes("inc"), `§3 UTF-16 hover on LspUtil.inc failed: ${JSON.stringify(u16Hov)}`);
 
-        // Removed nonexistent `Array` builtins must not appear in completions
-        check(!arrLabels.includes("filter") && !arrLabels.includes("any") && !arrLabels.includes("is_empty"), `§3 Array completion leaked unimplemented builtin: ${JSON.stringify(arrLabels)}`);
+        // Shipped Phase 6B `Array` builtins appear in completions; nonexistent `is_empty` must not leak
+        check(arrLabels.includes("filter") && arrLabels.includes("any") && !arrLabels.includes("is_empty"), `§3 Array completion mismatch (expected filter/any, no is_empty): ${JSON.stringify(arrLabels)}`);
 
         // Recovery past invalid `Content-Length: abc` frame
         lsp.writeBytes(Buffer.from(`Content-Length: abc\r\n\r\n{"junk":1}`, "utf8"));
@@ -802,8 +802,9 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       const tmp = mkTmp("taut_p5a_s4_");
       const ver = runBin(bin, ["--version"]);
       check(ver.status === 0 && ver.stdout.trim() === "tautc 1.0.0", `§4 --version expected 'tautc 1.0.0', got '${ver.stdout.trim()}'`);
-      const hlp = runBin(bin, ["--help"]);
-      check(hlp.status === 0 && hlp.stdout.includes("tautc init") && hlp.stdout.includes("tautc lsp") && hlp.stdout.includes("--sourcemap") && hlp.stdout.includes("--emit-pkg-json"), `§4 --help missing v1.0 commands`);
+      const hlp = runBin(bin, ["--help", "--all"]);
+      const bHlp = runBin(bin, ["build", "--help"]);
+      check(hlp.status === 0 && hlp.stdout.includes("init") && hlp.stdout.includes("lsp") && bHlp.status === 0 && bHlp.stdout.includes("--sourcemap") && bHlp.stdout.includes("--emit-pkg-json"), `§4 --help missing v1.0 commands`);
 
       // `tautc init` strict CLI arg guards & JSON escaping
       check(runBin(bin, ["init", "--name"], { cwd: tmp }).status === 2, `§4 init --name (missing value) must exit 2`);

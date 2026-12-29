@@ -51,7 +51,7 @@ tautc audit --ci --diff main             # verify contracts not weakened & wire 
 - **Materialize host runtimes in `taut.toml`:** `[build] runtime_units = ["ssr", "hydrate", "router", "storage", "http_server"]`
 
 ## Honesty Reminders (Zero Overclaiming!)
-- **Compiled-view hydration (GAP-022):** **NOT SHIPPED** — emitted `<view>Block` lacks `.hydrate()`, so calling `hydrateDirect` on an unwrapped compiled block duplicates DOM! Clear `rootEl.textContent = ""` and call `mountDirect` wrapped with `capturePreHydrationInputs`/`restorePreHydrationInputs`.
+- **Compiled-view in-place hydration:** **SHIPPED** — emitted `<view>Block` (`_dom$...`) implements `.hydrate(...)`; `hydrateDirect(rootEl, controller, pageBlock)` adopts SSR DOM nodes in-place (preserving node identity & pre-hydration input edits) with clean zero-duplication fallback on mismatch.
 - **Compiler resumability:** **NOT SHIPPED** — `wrapResumableRegion`/`resumeRegions` are manual JS runtime helpers only (no compiler `data-taut-region` / lazy chunk emission yet).
 - **`serve_modules` & SSE:** `Std.HttpServer.serve_modules` mounts HTTP/SSE + static/SPA routes only (call `<view>Ssr` from JS host glue). Compiled `Stream(r, T)` routes live in `__tautHttpRoutes` (`isStream: true`); `__tautSseRoutes` is an optional hand-written JS export.
 - **Browser APIs in `.tt`:** `host.clipboard`, `host.history`, and `host.local_storage` have NO `.tt` wrappers yet — use JS host units (`_taut_router.mjs`, `_taut_storage.mjs`) or `foreign npm` (`tautc docs recipe.ffi`).

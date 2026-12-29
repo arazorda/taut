@@ -6,7 +6,7 @@
  *
  *   1. Blood workspace checks & sanitizers (`BLOOD_BIN`, `~/.blood/bin/blood`, or `PATH`):
  *        - `blood check --all-errors`, `blood test`, `blood test --asan`, `blood test --ubsan`
- *   2. Sidecar manifest integrity (`98` files, `25` runtime_units, pinned SHA-256) on BOTH Bun & Node
+ *   2. Sidecar manifest integrity (`105` files, `25` runtime_units, pinned SHA-256) on BOTH Bun & Node
  *      + `_taut_dom.mjs <= 4,096 B` gz9 cap & full `std/runtime/*.mjs` size inventory
  *   3. Strictly libc-only release builds (`otool -L` / `ldd`):
  *        - `--release --opt 3 --lto thin` (`<= 12.00 MiB` cap) — single binary used by all suites
@@ -50,7 +50,7 @@ const WORKSHOP_OTEL_DIR = resolve(REPO_ROOT, "examples/workshop-otel");
 const MAX_OPT3_BYTES = 12 * 1024 * 1024; // 12.00 MiB libc-only cap at --opt 3
 const MAX_OPTZ_BYTES = 8 * 1024 * 1024;  // 8.00 MiB compact libc-only cap at --opt z
 const MAX_DOM_RT_GZ9 = 4096;             // 4.00 KiB gzip-9 cap for std/runtime/_taut_dom.mjs
-const EXPECTED_MANIFEST_FILES = 98;
+const EXPECTED_MANIFEST_FILES = 105;
 const EXPECTED_RUNTIME_UNITS = 25;
 const EXPECTED_PACKAGES_TOTAL = 21;
 
@@ -711,7 +711,7 @@ function main(): void {
     }
 
     // =========================================================================
-    // 2. Sidecar manifest integrity (98 files, 25 runtime_units, pinned SHA-256)
+    // 2. Sidecar manifest integrity (105 files, 25 runtime_units, pinned SHA-256)
     //    on BOTH Bun & Node + Gate 3/4/5 `_taut_dom.mjs <= 4,096 B` gz9 cap
     // =========================================================================
     const manifestScript = resolve(STD_DIR, "build_manifest.ts");
@@ -1414,6 +1414,15 @@ function main(): void {
     ]) {
       runDualGate5("REG", file, resolve(THIS_DIR, file), [outBinOpt3], [outBinOpt3], 300_000);
     }
+
+      runDualGate5(
+        "DISC",
+        "run_discovery_gate.ts",
+        resolve(THIS_DIR, "run_discovery_gate.ts"),
+        ["--bin", outBinOpt3],
+        ["--bin", outBinOpt3],
+        600_000,
+      );
 
     // =========================================================================
     // 8. Final zero zombie Z3 & zero orphan Chromium checks
