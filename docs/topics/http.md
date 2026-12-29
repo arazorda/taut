@@ -1,0 +1,51 @@
+# HTTP, Remote Functions, Auth & SSE
+
+Declare shared HTTP/SSE APIs once with `pub remote fn` in `realm shared` and implement in `realm server`. `tautc` enforces RFC 9110 method effects, auth policies, status maps, and emits server routes + typed client stubs.
+
+## Shared Contract (`realm shared`, `Api.tt`)
+```taut
+pub auth Session -> UserPrincipal fails Unauthorized
+
+pub remote fn get_item(id: Int) -> Item
+  fails { ItemErr }
+  http GET "/api/items/{id}"
+  auth public
+  status { ok: 200, ItemErr: 404 }
+
+pub remote fn create_item(input: CreateItem) -> Item
+  fails { ItemErr, Unauthorized }
+  http POST "/api/items"
+  auth Session
+  status { ok: 201, ItemErr.Invalid: 400, Unauthorized: 401 }
+  idempotent false
+
+pub remote fn watch_items(scope: Scope(r), id: Int) -> Stream(r, ItemEvent)
+  fails { ItemErr }
+  http GET "/api/items/{id}/events"
+  auth public
+  status { ItemErr: 404 }
+```
+- **RFC 9110 Effects:** `GET`/`HEAD` forbid `Write`/`NonIdempotent`; cookie-auth `POST`/`PUT`/`PATCH`/`DELETE` enforce fail-closed CSRF (`Origin` / `Sec-Fetch-Site: same-origin`).
+- **Emitted Client (`Api.mjs`):** `<fn>_http` descriptors, typed `fetch` callers, and SSE subscribers via `_taut_sse_client.mjs` (`subscribeSse`).
+
+## Server Implementation (`realm server`, `Server.tt`)
+```taut
+@auth_verifier(Api.Session)
+pub fn verify_session(tok: Text) -> Api.UserPrincipal fails Api.Unauthorized = ...
+
+pub remote fn create_item(user: Api.UserPrincipal, input: Api.CreateItem) -> Api.Item
+  fails { Api.ItemErr, Api.Unauthorized }
+= ...
+```
+- **Compiler-Emitted Exports (`Server.mjs` & `.d.mts`):**
+  - `__tautHttpRoutes`: frozen route descriptors (with `isStream: true` for `Stream(r, T)` endpoints).
+  - `__tautAuthVerifiers`: frozen map of `@auth_verifier(...)` functions.
+- **Hand-Written JS SSE Convention (`__tautSseRoutes`):** Not emitted by `tautc`; `_taut_http_server.mjs` (`serveModules`) ALSO mounts optional hand-written `export const __tautSseRoutes = [...]` from JS modules (setting `sse: true, isStream: true`).
+
+## Server Runner (`Std.HttpServer` / `_taut_http_server.mjs`)
+- **Pure Taut:** `Std.HttpServer.serve_modules(base_dir, route_modules, opts)` mounts compiled HTTP/SSE routes with `realpath` containment, static files, SPA fallback, `/healthz`, fail-closed bearer `/metrics`, OTLP flush, and graceful drain. (Does not mount `.tt` SSR page routes yet — call `<view>Ssr` from JS host glue with `createSsrResponse`.)
+- **JS Host:** `serveModules`, `createTautHttpServer`, `createHttpHandler`, `createSseResponse`, `serveHttp`, `parseMultipartStream`.
+
+## Outbound HTTP (`Std.HttpClient`, `realm server`)
+- SSRF-protected by default (blocks private/loopback/metadata IPs, non-HTTP(S), bad redirects); bounded `Core.Bytes` bodies, per-attempt/total deadlines, `Retry-After`, `OpKey` idempotency, `TracePropagation`.
+- OpenAPI 3.1: `tautc openapi <proj>` (export) | `tautc tool path taut-import-openapi` (import).

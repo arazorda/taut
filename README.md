@@ -11,7 +11,7 @@ Authoritative specification: [SPEC.md](SPEC.md) (**v3.3**).
 - **Structured Concurrency & Deterministic Simulation:** Explicit `Scope`/`Async`/`Ref` capabilities, zero runtime overhead on sync builds (`0 B`), pay-as-you-go `_taut_async.mjs` (`2,523 B` gz) & `_taut_sim.mjs` (`4,257 B` gz), and DPOR+shrinking simulation testing (`tautc test --sim --dpor --shrink`).
 - **Verified UI (`View(M)`) & Shared `remote fn`:** Finite HTML5 content-model bitset, compile-time XSS & a11y checks, zero-user-Hooks React 19 adapter (`_taut_ui.mjs` `4,666 B` gz), typed wire RPC (`_taut_rpc.mjs` `1,348 B` gz), View Witness Tables (`tautc audit --witnesses`), and hole-emitting JSX migration (`tautc import-jsx`).
 - **Proof-Guided JS Optimization (Phase 4):** Bare-`Proved` safety-check erasure inside pure sync `L2`/`L3` functions, downward-closed `L0`/`L1`/`view`/`Let`-alias taint tracking, certified pure `Array` loop fusion (`/* taut-fused */`), constant-scale `_d53MulHalfEven`, `while (true)` TCO with per-iteration closure snapshots, and zero-`BigInt` safe-number facade `requires` guards.
-- **v1.0 Developer Experience (Phase 5A):** `taut.toml` project manifest, `tautc init` (`core`/`async`/`ui` templates), file/directory `tautc fmt [--check|--write]`, VLQ v3 sourcemaps (`--sourcemap`), realm-partitioned `package.json` `"exports"` (`--emit-pkg-json`), and native Language Server Protocol (`tautc lsp`).
+- **v1.0 Developer Experience (Phase 5A):** `taut.toml` project manifest, `tautc init` (`core`/`async`/`ui`/`spa`/`fullstack` templates), offline capability catalog (`tautc docs` & [CAPABILITIES.md](CAPABILITIES.md)), file/directory `tautc fmt [--check|--write]`, VLQ v3 sourcemaps (`--sourcemap`), realm-partitioned `package.json` `"exports"` (`--emit-pkg-json`), and native Language Server Protocol (`tautc lsp`).
 - **Native C99 + Perceus RC Backend (Phase 5B):** `tautc build --c` (clean C99 ABI library) and `tautc build --native` (standalone libc-only binary via `cc -std=c99 -O2`), reusing the shared `CoreModule` IR and `ProvedErasureSet` bare-`Proved` check erasure with freestanding `taut_rt.h` (`23,847 B`, **`3.4–43.7x` faster** than JS facades on the 3 L3 cores).
 
 ## Quickstart
@@ -28,7 +28,10 @@ blood build --release --opt 3 --lto thin taut_driver.main -o /usr/local/bin/taut
 ```bash
 tautc init my-app --template core      # L3 verified ledger core (+ test)
 # or: --template ui                    # L3 verified counter machine + View(M)
+# or: --template spa                   # Zero-React pure client SPA (Machine + View + App)
+# or: --template fullstack             # 6-layer vertical slice (Domain/Machine/Api/Server/View/Client)
 # or: --template async                 # L1 structured-concurrency server (Scope/Ref + DPOR simulate)
+tautc docs                             # Offline capability map (or: tautc docs "<task>")
 cd my-app
 tautc check                            # reads taut.toml (or pass <project-root>)
 tautc fmt --check src                  # check formatting (or --write to format in place)
@@ -81,6 +84,7 @@ Peak `Opt/Hand`: **Bun `1.381x`**, **Node `1.361x`** (both well under the `1.50x
 
 ## Documentation & Frozen Phase Reports
 
+- [CAPABILITIES.md](CAPABILITIES.md) — Auto-generated Offline Capability Inventory (also searchable via `tautc docs`)
 - [SPEC.md](SPEC.md) — Authoritative Language & Verification Specification (v3.3)
 - [compiler/PHASE1_REPORT.md](compiler/PHASE1_REPORT.md) — Phase 1: Native Blood Compiler & JS Backend (`phase1-freeze` `a6b01b5`)
 - [compiler/PHASE2_REPORT.md](compiler/PHASE2_REPORT.md) — Phase 2: Z3 Verification Engine & State Machines (`phase2-freeze` `af9252a`)

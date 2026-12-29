@@ -2,6 +2,7 @@
 
 ## Ground Truth
 - **Frozen Spec:** Read [`SPEC.md`](SPEC.md) (**v3.3 — Frozen Phase-0 Baseline**) before designing or implementing any feature.
+- **Capability Discovery:** Consult [`CAPABILITIES.md`](CAPABILITIES.md) or run `tautc docs` / `tautc docs "<query>"` before writing helpers, adding dependencies, or assuming a feature is absent.
 - **Native Compiler Target:** Phase 1+ (`tautc`) is written directly in stock **Blood `0.0.22+`** (NO `blood-ml` translation layer) under `compiler/`.
 
 ## Phase 1 Engineering Rules (`compiler/`)
