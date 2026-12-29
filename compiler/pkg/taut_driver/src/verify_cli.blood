@@ -196,8 +196,66 @@ fn status_to_evidence_tag(s: taut_verify.EvidenceStatus) -> u8 {
     }
 }
 
+fn is_smt_gated_level(lvl: view str) -> bool {
+    lvl == "L2" || lvl == "L3"
+}
+
+fn is_smt_gated_ast_level(lvl: taut_syntax.AssuranceLevel) -> bool {
+    (lvl is taut_syntax.AssuranceLevel.L2) || (lvl is taut_syntax.AssuranceLevel.L3)
+}
+
+@inline(never)
+fn skipped_mod_vrep(mod_name: view str, level: view str, z3_ver: view str) -> taut_verify.ModuleVerifyReport {
+    taut_verify.ModuleVerifyReport {
+        module_name: mod_name.to_owned(),
+        level: level.to_owned(),
+        all_proved: true,
+        z3_version: z3_ver.to_owned(),
+        functions: Vec.new(),
+        total_duration_ms: 0u64,
+    }
+}
+
+fn can_reuse_skipped_fp7(
+    proof: view taut_cache.CachedModuleProof,
+    expected_fp7_key: [u8; 32],
+    expected_std_sha256: view str,
+    ci_mode: bool,
+) -> bool {
+    if ci_mode {
+        return false
+    }
+    if is_smt_gated_level(proof.level) {
+        return false
+    }
+    if proof.std_sha256 != expected_std_sha256 {
+        return false
+    }
+    if !proof.all_proved || proof.functions.len() != 0u64 {
+        return false
+    }
+    taut_cache.digest_eq(proof.fp7_key, expected_fp7_key)
+}
+
+@inline(never)
+fn join_strs_comma(xs: view Vec<str>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        out.push_str(xs[i])
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+}
+
 @inline(never)
 fn mod_evidence_tag(mrep: view taut_verify.ModuleVerifyReport) -> u8 {
+    if !is_smt_gated_level(mrep.level) {
+        return taut_cache.EVIDENCE_UNCHECKED
+    }
     if mrep.functions.len() == 0u64 {
         return if mrep.all_proved { taut_cache.EVIDENCE_PROVED } else { taut_cache.EVIDENCE_REFUTED }
     }
@@ -834,31 +892,86 @@ pub fn verify_project_with_std_snap(
     std_snap_opt: view Option<taut_core.StdSnapshot>,
 ) -> taut_verify.ProjectVerifyReport needs { std.sys.Host } fails { std.sys.IoError } {
     let (all_paths, all_srcs, std_pairs) = augment_with_reachable_std(rel_paths, contents, std_snap_opt)
-    if std_pairs.len() == 0u64 {
-        return taut_verify.verify_project(rel_paths, contents, opts)?
-    }
     let user_pairs: Vec<(str, str)> = Vec.with_capacity(rel_paths.len())
     let ui: u64 = 0u64
     while ui < rel_paths.len() && ui < contents.len() {
         user_pairs.push((rel_paths[ui].clone(), contents[ui].clone()))
         ui = ui + 1u64
     }
-    let graph: taut_core.ModuleGraph = taut_core.resolve_files_multi_root(std_pairs, user_pairs)
-    if graph.diagnostics.len() > 0u64 {
+    let graph: taut_core.ModuleGraph = if std_pairs.len() > 0u64 {
+        taut_core.resolve_files_multi_root(std_pairs, user_pairs)
+    } else {
+        taut_core.resolve_files(user_pairs)
+    }
+    if graph.diagnostics.len() > 0u64 || graph.topo_order.len() == 0u64 {
         return taut_verify.verify_project(all_paths, all_srcs, opts)?
     }
-    let user_mods: std.Set<str> = std.Set.new()
+    let gname_to_idx: std.Map<str, u64> = std.Map.new()
     let gi: u64 = 0u64
     while gi < graph.modules.len() {
-        if !graph.modules[gi].is_std {
-            ts_set_add(mut user_mods, graph.modules[gi].name)
-        }
+        ts_map_u64_set(mut gname_to_idx, graph.modules[gi].name, gi)
         gi = gi + 1u64
+    }
+    let user_mods: std.Set<str> = std.Set.new()
+    let smt_target_mods: std.Set<str> = std.Set.new()
+    let user_mod_names: Vec<str> = Vec.new()
+    let user_mod_levels: Vec<str> = Vec.new()
+    let ti: u64 = 0u64
+    while ti < graph.topo_order.len() {
+        let mname: view str = graph.topo_order[ti]
+        match ts_map_u64_get(gname_to_idx, mname) {
+            .Some(gidx) => {
+                if !graph.modules[gidx].is_std {
+                    let ast: view taut_syntax.Ast = graph.parsed_asts[gidx]
+                    let lvl_enum: taut_syntax.AssuranceLevel = ast.header.level
+                    let lvl_s: str = taut_syntax.AssuranceLevel.as_str(lvl_enum)
+                    ts_set_add(mut user_mods, mname)
+                    user_mod_names.push(mname.to_owned())
+                    user_mod_levels.push(lvl_s)
+                    if is_smt_gated_ast_level(lvl_enum) {
+                        ts_set_add(mut smt_target_mods, mname)
+                    }
+                }
+            },
+            .None => {},
+        }
+        ti = ti + 1u64
     }
     if user_mods.len() == 0u64 {
         return taut_verify.verify_project(all_paths, all_srcs, opts)?
     }
-    let rep: taut_verify.ProjectVerifyReport = taut_verify.verify_project_selected(all_paths, all_srcs, opts, user_mods.clone(), Vec.new())?
+    // SPEC §1.3: SMT verification gates L2/L3 modules only. If all user modules are L0/L1,
+    // typecheck the project (so ill-typed code still fails) and return skipped reports with 0 Z3 runs.
+    if smt_target_mods.len() == 0u64 {
+        let (tc_res, _asts, _p2a) = taut_typecheck.check_files_reuse_asts(all_paths, all_srcs)
+        if tc_res.env.diagnostics.len() > 0u64 || tc_res.env.modules.len() == 0u64 {
+            let diag_info: str = if tc_res.env.diagnostics.len() > 0u64 {
+                "typecheck error: ${tc_res.env.diagnostics[0u64].message}"
+            } else {
+                "typecheck error: no modules loaded"
+            }
+            return taut_verify.ProjectVerifyReport {
+                all_proved: false,
+                z3_version: diag_info,
+                modules: Vec.new(),
+                total_duration_ms: 0u64,
+            }
+        }
+        let z3_ver: str = taut_verify.get_z3_version(opts.z3_path)?
+        let skipped_mods: Vec<taut_verify.ModuleVerifyReport> = Vec.with_capacity(user_mod_names.len())
+        let si: u64 = 0u64
+        while si < user_mod_names.len() {
+            skipped_mods.push(skipped_mod_vrep(user_mod_names[si], user_mod_levels[si], z3_ver))
+            si = si + 1u64
+        }
+        return taut_verify.ProjectVerifyReport {
+            all_proved: true,
+            z3_version: z3_ver,
+            modules: skipped_mods,
+            total_duration_ms: 0u64,
+        }
+    }
+    let rep: taut_verify.ProjectVerifyReport = taut_verify.verify_project_selected(all_paths, all_srcs, opts, smt_target_mods.clone(), Vec.new())?
     filter_report_user_modules(rep, user_mods)
 }
 
@@ -1120,12 +1233,19 @@ pub fn verify_with_fp7_cache_std_snap(
         }
         let (is_changed, sfp): (bool, [u8; 32]) = match cached_proofs[si_i] {
             .Some(pr) => {
+                let is_skipped_lvl: bool = !is_smt_gated_level(infos[si_i].level)
                 let old_fe: [u8; 32] = fn_evidence_digest_from_proof(pr)
-                let cand: [u8; 32] = vcli_compute_difp(infos[si_i], pr.evidence_tag, old_fe, c_names, c_fps)
-                let ok_ev: bool = pr.evidence_tag == taut_cache.EVIDENCE_PROVED
-                    || pr.evidence_tag == taut_cache.EVIDENCE_PROVED_MODULO
-                    || pr.evidence_tag == taut_cache.EVIDENCE_EXHAUSTIVE
-                let ok_z3: bool = !eff_opts.z3_only || pr.proved_by_z3_only
+                let eff_pr_ev: u8 = if is_skipped_lvl { taut_cache.EVIDENCE_UNCHECKED } else { pr.evidence_tag }
+                let cand: [u8; 32] = vcli_compute_difp(infos[si_i], eff_pr_ev, old_fe, c_names, c_fps)
+                let ok_ev: bool = if is_skipped_lvl {
+                    !is_smt_gated_level(pr.level) && pr.all_proved && pr.functions.len() == 0u64
+                } else {
+                    is_smt_gated_level(pr.level)
+                        && (pr.evidence_tag == taut_cache.EVIDENCE_PROVED
+                            || pr.evidence_tag == taut_cache.EVIDENCE_PROVED_MODULO
+                            || pr.evidence_tag == taut_cache.EVIDENCE_EXHAUSTIVE)
+                }
+                let ok_z3: bool = is_skipped_lvl || !eff_opts.z3_only || pr.proved_by_z3_only
                 let ok_std: bool = pr.std_sha256 == std_sha256
                 let self_changed: bool = !ok_ev || !ok_z3 || !ok_std || (!any_dep_missing && !taut_cache.digest_eq(cand, pr.dep_interface_fp))
                 (any_dep_changed || self_changed, if any_dep_missing { pr.dep_interface_fp } else { cand })
@@ -1153,6 +1273,8 @@ pub fn verify_with_fp7_cache_std_snap(
         ri_init = ri_init + 1u64
     }
 
+    let ran_any_z3_wave: bool = false
+    let any_skipped_dirty: bool = false
     let wave_guard: u64 = 0u64
     while wave_guard <= n {
         let wave_dirty: Vec<u64> = Vec.new()
@@ -1196,39 +1318,61 @@ pub fn verify_with_fp7_cache_std_snap(
                 ji = ji + 1u64
             }
 
+            let smt_gated: bool = is_smt_gated_level(infos[idx].level)
             if all_deps_resolved {
                 let fp7_key: [u8; 32] = vcli_compute_fp7(
                     infos[idx], std_sha256, transparent_std_hash, dep_names, dep_iface_fps, dep_ev_tags, z3_ver, eff_opts,
                 )
-                let hit_rep_opt: Option<(taut_verify.ModuleVerifyReport, u8, [u8; 32])> = match cached_proofs[idx] {
-                    .Some(pr) => {
-                        if taut_cache.can_reuse_fp7_proof(pr, fp7_key, std_sha256, eff_opts.ci_mode, eff_opts.z3_only) {
-                            let rec = reconstruct_module_report_from_proof(pr)
-                            let fe_d = fn_evidence_digest_from_report(rec)
-                            let difp = vcli_compute_difp(infos[idx], pr.evidence_tag, fe_d, dep_names, dep_iface_fps)
-                            .Some((move rec, pr.evidence_tag, difp))
-                        } else {
-                            .None
-                        }
-                    },
-                    .None => .None,
+                if !smt_gated {
+                    // SPEC §1.3: L0/L1 modules are not SMT-gated — skip Z3 and reuse FP#7 entry when clean.
+                    let hit_skip: bool = match cached_proofs[idx] {
+                        .Some(pr) => can_reuse_skipped_fp7(pr, fp7_key, std_sha256, eff_opts.ci_mode),
+                        .None => false,
+                    }
+                    let srep: taut_verify.ModuleVerifyReport = skipped_mod_vrep(infos[idx].mod_name, infos[idx].level, z3_ver)
+                    let fe_d: [u8; 32] = fn_evidence_digest_from_report(srep)
+                    let difp: [u8; 32] = vcli_compute_difp(infos[idx], taut_cache.EVIDENCE_UNCHECKED, fe_d, dep_names, dep_iface_fps)
+                    resolved_reports[idx] = .Some(move srep)
+                    resolved_from_cache[idx] = hit_skip
+                    if !hit_skip {
+                        any_skipped_dirty = true
+                    }
+                    resolved_ev_tags[idx] = taut_cache.EVIDENCE_UNCHECKED
+                    resolved_dep_iface_fps[idx] = difp
+                    resolved_fp7_keys[idx] = fp7_key
+                    infos[idx].fp7_key = fp7_key
+                    infos[idx].dep_interface_fp = difp
+                } else {
+                    let hit_rep_opt: Option<(taut_verify.ModuleVerifyReport, u8, [u8; 32])> = match cached_proofs[idx] {
+                        .Some(pr) => {
+                            if is_smt_gated_level(pr.level) && taut_cache.can_reuse_fp7_proof(pr, fp7_key, std_sha256, eff_opts.ci_mode, eff_opts.z3_only) {
+                                let rec = reconstruct_module_report_from_proof(pr)
+                                let fe_d = fn_evidence_digest_from_report(rec)
+                                let difp = vcli_compute_difp(infos[idx], pr.evidence_tag, fe_d, dep_names, dep_iface_fps)
+                                .Some((move rec, pr.evidence_tag, difp))
+                            } else {
+                                .None
+                            }
+                        },
+                        .None => .None,
+                    }
+                    match hit_rep_opt {
+                        .Some((rec_rep, ev_tag, difp)) => {
+                            resolved_reports[idx] = .Some(move rec_rep)
+                            resolved_from_cache[idx] = true
+                            resolved_ev_tags[idx] = ev_tag
+                            resolved_dep_iface_fps[idx] = difp
+                            resolved_fp7_keys[idx] = fp7_key
+                            infos[idx].fp7_key = fp7_key
+                            infos[idx].dep_interface_fp = difp
+                        },
+                        .None => {
+                            wave_dirty.push(idx)
+                            ts_set_add(mut wave_dirty_set, infos[idx].mod_name)
+                        },
+                    }
                 }
-                match hit_rep_opt {
-                    .Some((rec_rep, ev_tag, difp)) => {
-                        resolved_reports[idx] = .Some(move rec_rep)
-                        resolved_from_cache[idx] = true
-                        resolved_ev_tags[idx] = ev_tag
-                        resolved_dep_iface_fps[idx] = difp
-                        resolved_fp7_keys[idx] = fp7_key
-                        infos[idx].fp7_key = fp7_key
-                        infos[idx].dep_interface_fp = difp
-                    },
-                    .None => {
-                        wave_dirty.push(idx)
-                        ts_set_add(mut wave_dirty_set, infos[idx].mod_name)
-                    },
-                }
-            } else if all_deps_available_in_wave && (any_dep_iface_definitely_changed || (cached_proofs[idx] is .None)) {
+            } else if smt_gated && all_deps_available_in_wave && (any_dep_iface_definitely_changed || (cached_proofs[idx] is .None)) {
                 // Guaranteed dirty AND every imported dependency is either already resolved (preseeded)
                 // or scheduled earlier in this same wave: safe to batch into the same Z3Session wave!
                 wave_dirty.push(idx)
@@ -1242,6 +1386,7 @@ pub fn verify_with_fp7_cache_std_snap(
         if wave_dirty.len() == 0u64 {
             break
         }
+        ran_any_z3_wave = true
 
         // Collect preseeded fn summaries for all already-resolved (cached) modules.
         let preseeded: Vec<taut_verify.PreseededFnInfo> = Vec.new()
@@ -1330,6 +1475,31 @@ pub fn verify_with_fp7_cache_std_snap(
             wi = wi + 1u64
         }
         wave_guard = wave_guard + 1u64
+    }
+
+    // If no Z3 wave ran (e.g., all L2/L3 modules hit cache or project has only L0/L1 modules)
+    // and any skipped L0/L1 module missed cache, still typecheck the project so ill-typed edits fail!
+    if !ran_any_z3_wave && any_skipped_dirty {
+        let (tc_chk, _tc_asts, _tc_p2a) = taut_typecheck.check_files_reuse_asts(all_paths.clone(), all_srcs.clone())
+        if tc_chk.env.diagnostics.len() > 0u64 || tc_chk.env.modules.len() == 0u64 {
+            let diag_info: str = if tc_chk.env.diagnostics.len() > 0u64 {
+                "typecheck error: ${tc_chk.env.diagnostics[0u64].message}"
+            } else {
+                "typecheck error: no modules loaded"
+            }
+            return CachedVerifyResult {
+                report: taut_verify.ProjectVerifyReport {
+                    all_proved: false,
+                    z3_version: diag_info,
+                    modules: Vec.new(),
+                    total_duration_ms: 0u64,
+                },
+                cache_hits: 0u64,
+                cache_misses: n,
+                from_cache: false,
+                fp7_infos: .None,
+            }
+        }
     }
 
     // Recompute legacy `fp_proof_transitive` in topological order for `taut_lsp` compatibility.
@@ -1448,20 +1618,95 @@ fn print_verify_human(rep: view taut_verify.ProjectVerifyReport, cache_hits: u64
     let mi: u64 = 0u64
     while mi < rep.modules.len() {
         let m: view taut_verify.ModuleVerifyReport = rep.modules[mi]
-        let ok_s: view str = if m.all_proved { "PROVED" } else { "FAILED" }
+        let ok_s: view str = if !is_smt_gated_level(m.level) && m.all_proved && m.functions.len() == 0u64 {
+            "SKIPPED"
+        } else if m.all_proved {
+            "PROVED"
+        } else {
+            "FAILED"
+        }
         std.sys.Stdio.write_out("${ok_s} ${m.module_name} (${m.level}, ${m.total_duration_ms} ms)\n")?
         let fi: u64 = 0u64
         while fi < m.functions.len() {
             let f: view taut_verify.FnVerifyReport = m.functions[fi]
             let st_s: str = taut_verify.EvidenceStatus.as_str(f.status)
             std.sys.Stdio.write_out("  ${st_s} ${f.fn_name} (${f.vcs.len()} VCs, ${f.total_duration_ms} ms)\n")?
+            let failed_vcs: u64 = 0u64
             let vi: u64 = 0u64
             while vi < f.vcs.len() {
                 let v: view taut_verify.VcResult = f.vcs[vi]
                 if !v.passed {
+                    failed_vcs = failed_vcs + 1u64
                     std.sys.Stdio.write_out("    [${v.discharged_by}] ${v.id}: ${v.description} ${v.error_message}\n")?
+                    if v.replay_detail.len() > 0u64 {
+                        std.sys.Stdio.write_out("      replay: ${v.replay_detail}\n")?
+                    }
                 }
                 vi = vi + 1u64
+            }
+            if !(f.status is taut_verify.EvidenceStatus.Proved) {
+                let printed_reason: bool = failed_vcs > 0u64
+                if !f.vacuity.passed {
+                    printed_reason = true
+                    let vmsg: view str = if f.vacuity.message.len() > 0u64 { f.vacuity.message } else { "precondition is unsatisfiable (vacuous)" }
+                    std.sys.Stdio.write_out("    vacuity: ${vmsg}\n")?
+                }
+                if !f.ok_reachable.passed {
+                    printed_reason = true
+                    let omsg: view str = if f.ok_reachable.message.len() > 0u64 { f.ok_reachable.message } else { "Ok outcome is unreachable" }
+                    std.sys.Stdio.write_out("    ok_reachable: ${omsg}\n")?
+                }
+                if !f.inhabitation.passed {
+                    printed_reason = true
+                    let imsg: view str = if f.inhabitation.message.len() > 0u64 { f.inhabitation.message } else { "type invariant is uninhabited" }
+                    std.sys.Stdio.write_out("    inhabitation: ${imsg}\n")?
+                }
+                let det_issue: bool = (f.status is taut_verify.EvidenceStatus.Underdetermined)
+                    || (f.determinacy.is_complete_attr && !(f.determinacy.status is taut_verify.DeterminacyStatus.Complete))
+                if det_issue {
+                    printed_reason = true
+                    let ds: str = taut_verify.DeterminacyStatus.as_str(f.determinacy.status)
+                    let dmsg: view str = if f.determinacy.message.len() > 0u64 { f.determinacy.message } else { "contract allows distinct outcomes" }
+                    std.sys.Stdio.write_out("    determinacy (${ds}): ${dmsg}\n")?
+                    let di: u64 = 0u64
+                    while di < f.determinacy.differences.len() {
+                        std.sys.Stdio.write_out("      diff: ${f.determinacy.differences[di]}\n")?
+                        di = di + 1u64
+                    }
+                }
+                if f.modular_spec_gaps.len() > 0u64 {
+                    printed_reason = true
+                    let gi: u64 = 0u64
+                    while gi < f.modular_spec_gaps.len() {
+                        std.sys.Stdio.write_out("    modular_spec_gap: ${f.modular_spec_gaps[gi]}\n")?
+                        gi = gi + 1u64
+                    }
+                }
+                if f.unverified_deps.len() > 0u64 {
+                    printed_reason = true
+                    let udeps: str = join_strs_comma(f.unverified_deps)
+                    std.sys.Stdio.write_out("    unverified_deps: ${udeps}\n")?
+                }
+                if f.assumed_deps.len() > 0u64 {
+                    printed_reason = true
+                    let adeps: str = join_strs_comma(f.assumed_deps)
+                    std.sys.Stdio.write_out("    assumed_deps: ${adeps}\n")?
+                }
+                if !printed_reason {
+                    let fallback: view str = match f.status {
+                        taut_verify.EvidenceStatus.Unknown => "solver/encoder returned Unknown with 0 failed VCs (unsupported builtin/construct in SMT fragment, effectful/Async uses, or inconclusive solver query)",
+                        taut_verify.EvidenceStatus.ProvedModulo => "function relies on assume(...) or unverified/assumed dependencies (TCB-tainted; not bare Proved)",
+                        taut_verify.EvidenceStatus.ResourceLimit => "Z3 rlimit exhausted before proof completed (increase --rlimit or simplify contracts)",
+                        taut_verify.EvidenceStatus.Vacuous => "precondition is unsatisfiable (vacuous contract)",
+                        taut_verify.EvidenceStatus.Underdetermined => "@complete contract is underdetermined (allows distinct outcomes for identical inputs)",
+                        taut_verify.EvidenceStatus.Unchecked => "function was not checked by SMT verification",
+                        taut_verify.EvidenceStatus.Refuted => "verification refuted (see failed VCs or type invariant checks)",
+                        taut_verify.EvidenceStatus.Proved => "",
+                    }
+                    if fallback.len() > 0u64 {
+                        std.sys.Stdio.write_out("    reason: ${fallback}\n")?
+                    }
+                }
             }
             fi = fi + 1u64
         }
