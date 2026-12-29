@@ -450,12 +450,22 @@ pub fn bad_raw_overflow(xs: Array(RawBox)) -> Array(RawBox)
   let c = Array.get(xs, 0)
   Array.set(xs, 0, value: RawBox { val: c.val + 1 })
 }
+
+pub fn bad_concat_leak(a: Array(Int), b: Array(Int)) -> Int
+  uses {}
+  requires Array.len(b) == 2_000_000_000
+= if Array.len(a) <= 1_000_000_000 {
+  Array.len(Array.concat(a, ys: b))
+} else {
+  100 / (Array.len(a) - 3_000_000_000)
+}
 `,
       );
       const rBad = verifyProjectJson(bin, dirBad, "src/Gap4/Bad.tt");
       check(rBad.status !== 0, "GAP-004 negative verify exits non-zero");
       check(findFn(rBad.json, "Gap4.Bad", "bad_neg_push")?.status === "Refuted", "GAP-004 bad_neg_push Refuted");
       check(findFn(rBad.json, "Gap4.Bad", "bad_raw_overflow")?.status === "Refuted", "GAP-004 bad_raw_overflow Refuted");
+      check(findFn(rBad.json, "Gap4.Bad", "bad_concat_leak")?.status === "Refuted", "GAP-004 bad_concat_leak Refuted (no branch leak)");
     }
 
     // =========================================================================
@@ -585,6 +595,23 @@ pub fn bad_branch_fold(xs: Array(Int), flag: Bool) -> Int
 } else {
   Array.fold(xs, init: 0, invariant (i, acc) => acc == i, step: fn(acc, _x) => acc + 1)
 }
+
+fn helper_id_int53(x: Int) -> Int
+  uses {}
+  ensures match outcome { Ok(r) => r <= 9007199254740991, Fail(_) => false }
+= {
+  let _ = Array.fold([1], init: 0, invariant (i, acc) => acc >= 0, step: fn(acc, _v) => acc)
+  x
+}
+
+pub fn bad_branch_leak(a: Int) -> Int
+  uses {}
+  requires a >= 0 && a <= 100
+= if a <= 10 {
+  helper_id_int53(x: a + 9007199254740981)
+} else {
+  100 / (a - 11)
+}
 `,
       );
       const rBad = verifyProjectJson(bin, dirBad, "src/Gap7/Bad.tt");
@@ -593,6 +620,7 @@ pub fn bad_branch_fold(xs: Array(Int), flag: Bool) -> Int
       const callerBad = findFn(rBad.json, "Gap7.Bad", "caller_of_broken");
       check(callerBad?.status !== "Proved", `GAP-007 caller_of_broken not bare Proved (got ${callerBad?.status})`);
       check(findFn(rBad.json, "Gap7.Bad", "bad_branch_fold")?.status === "Refuted", "GAP-007 bad_branch_fold Refuted");
+      check(findFn(rBad.json, "Gap7.Bad", "bad_branch_leak")?.status === "Refuted", "GAP-007 bad_branch_leak Refuted (no branch leak)");
     }
 
     // =========================================================================
